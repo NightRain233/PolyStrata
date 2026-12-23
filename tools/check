@@ -440,6 +440,39 @@ def write_pytest_summary(summary, junit, result, shard):
         out.write("\n".join(lines) + "\n\n")
 
 
+# Rough weights from the December 23 M4 py-tests JUnit totals, in units of
+# about three seconds (the mean of the remaining files). Discount the removed
+# runtime waits and omit the slow launcher tests skipped on Windows. Refresh
+# from the Actions slow-file summaries. Never use a runner-local timing cache:
+# the two jobs must agree on the partition, including on a single-job retry.
+PY_TEST_WEIGHTS = {
+    "test_update_with_model.py": 109,
+    "test_launch_tui_walk.py": 85,
+    "test_launch_tui.py": 78,
+    "test_tuiqa_wizard.py": 77,
+    "test_updater.py": 63,
+    "test_runtime.py": 43,
+    "test_tui_stress_screens.py": 31,
+    "test_tui_0217.py": 31,
+    "test_lifecycle_matrix.py": 29,
+    "test_engine_library.py": 25,
+    "test_fix_tui_0216.py": 22,
+    "test_fix2_tui_0216.py": 20,
+}
+
+
+def balance_test_files(files, weights):
+    """Place the longest files first, breaking ties by path and then shard."""
+    shards = ([], [])
+    totals = [0, 0]
+    costs = {f: weights.get(os.path.normpath(f), 1) for f in files}
+    for filename in sorted(files, key=lambda f: (-costs[f], f)):
+        index = 0 if totals[0] <= totals[1] else 1
+        shards[index].append(filename)
+        totals[index] += costs[filename]
+    return shards
+
+
 def step_pytest(name, targets, extra=(), cwd=None, dist="loadfile"):
     def run(ctx):
         r = Result(name)
@@ -453,7 +486,8 @@ def step_pytest(name, targets, extra=(), cwd=None, dist="loadfile"):
         if not paths:
             r.reason = "no test files found for " + " ".join(targets)
             return r
-        if ctx.shard:   # --shard I/N: every N-th test file (for a machine that allows only short jobs); the shards together are the whole step
+        balanced = name == "py-tests" and ctx.shard and ctx.shard[1] == 2
+        if ctx.shard:
             i, n = ctx.shard
             files = []
             for pth in paths:
@@ -464,7 +498,12 @@ def step_pytest(name, targets, extra=(), cwd=None, dist="loadfile"):
                     files.append(pth)
             skip_dirs = [os.path.normpath(x[len("--ignore="):]) for x in extra if x.startswith("--ignore=")]
             files = sorted({f for f in files if not any(os.path.normpath(f).startswith(d + os.sep) for d in skip_dirs)})
-            paths = files[i - 1::n]
+            if balanced:
+                weights = {os.path.join(TERMINAL, "tests", "terminal", f): cost
+                           for f, cost in PY_TEST_WEIGHTS.items()}
+                paths = balance_test_files(files, weights)[i - 1]
+            else:
+                paths = files[i - 1::n]
             r.reason = "shard %d/%d: %d of %d test files" % (i, n, len(paths), len(files))
             if not paths:
                 return r
@@ -477,6 +516,9 @@ def step_pytest(name, targets, extra=(), cwd=None, dist="loadfile"):
         if dist == "loadfile" and all(os.path.isfile(p) for p in paths):
             workers = min(workers, len(paths))
         xdist = ["-n", str(workers), "--dist", dist] if workers > 1 and have_module("xdist") else []
+        if balanced and xdist and is_ci(env):
+            # CI pins xdist 3.8. Keep the cost order instead of sorting by test count.
+            xdist.append("--no-loadscope-reorder")
         allow_retry = ctx.retry_flakes > 0 and env.get("STRATA_SNAPSHOT_UPDATE") != "1"
         if allow_retry:
             cache_dir = ctx.scratch.path(name + ".pytest_cache")
@@ -617,7 +659,7 @@ def main(argv=None):
     ap.add_argument("--json", help="also write the result to this file")
     ap.add_argument("--strict", action="store_true", help="exit 2 when a step could not run")
     ap.add_argument("--timeout-scale", type=float, default=1.0, help="multiply every step's timeout")
-    ap.add_argument("--shard", help="I/N: run every N-th test file of the Python steps (e.g. 1/4), for a machine with short job limits")
+    ap.add_argument("--shard", help="I/N: split Python steps by file (two-way py-tests balances slow files, otherwise every N-th file)")
     ap.add_argument("--jobs", type=int, default=None, help="build/test parallelism (1 runs pytest in a single process)")
     ap.add_argument("--retry-flakes", type=int, default=0,
                     help="serially retry up to N times when at most --retry-flakes-max-failed tests fail (default: 0)")

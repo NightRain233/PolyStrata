@@ -16855,6 +16855,1769 @@ void tail_fragment_lsm_compaction_cases() {
     }
 }
 
+void pin_auto_prefix_cow2_test() {
+    using Restored = Conversations<Fake>::Restored;
+    struct Cow2State {
+        struct Slab {
+            int64_t len = 0;
+            int refs = 0;
+            size_t reported_bytes = 0;
+            std::vector<uint64_t> sa;
+            std::vector<uint64_t> sb;
+        };
+        std::unordered_map<uint64_t, Slab> slabs;
+        uint64_t next_id = 1;
+        int keep_live_calls = 0;
+        int capture_calls = 0;
+        int retain_calls = 0;
+        int release_calls = 0;
+        int mount_calls = 0;
+        bool fail_keep_live = false;
+        bool fail_retain = false;
+        bool fail_mount = false;
+        size_t override_bytes = 0;
+        size_t override_capture_bytes = 0;
+        std::vector<std::pair<int64_t, int64_t>> save_ranges;
+        std::vector<std::pair<int64_t, int64_t>> load_ranges;
+    };
+
+    struct KvCowKeepLiveFake : Fake {
+        Cow2State* st = nullptr;
+        uint64_t bound_id = 0;
+        int64_t bound_len = 0;
+        int64_t idx_block = 4;
+        int64_t min_len = 64;
+        bool cow2_on = true;
+
+        void reset() {
+            Fake::reset();
+            bound_id = 0;
+            bound_len = 0;
+        }
+        void save_rows(int64_t from, int64_t n, uint8_t* dst) const {
+            if (st) st->save_ranges.push_back({from, n});
+            Fake::save_rows(from, n, dst);
+        }
+        void load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
+            if (st) st->load_ranges.push_back({first, n});
+            Fake::load_rows(src, from, count, first, n);
+        }
+        bool supports_kv_cow_prefix() const { return cow2_on; }
+        int64_t kv_cow_idx_block() const { return idx_block; }
+        int64_t kv_cow_min_len() const { return min_len; }
+        uint64_t capture_kv_cow_prefix(int64_t len, int64_t tail_end, uint8_t* tail_dst) {
+            if (!st || len <= 0 || (len % idx_block) != 0 || len <= min_len || tail_end < len || tail_end > at)
+                return 0;
+            ++st->capture_calls;
+            if (bound_id != 0) {
+                if (len != bound_len) return 0;
+                if (tail_dst && tail_end > len) save_rows(len, tail_end - len, tail_dst);
+                auto it = st->slabs.find(bound_id);
+                if (it == st->slabs.end()) return 0;
+                ++it->second.refs;
+                at = len;
+                return bound_id;
+            }
+            if (tail_dst && tail_end > len) save_rows(len, tail_end - len, tail_dst);
+            const uint64_t id = st->next_id++;
+            Cow2State::Slab sl;
+            sl.len = len;
+            sl.refs = 1;
+            sl.reported_bytes = st->override_bytes ? st->override_bytes : static_cast<size_t>(len) * row_bytes();
+            sl.sa.assign(a.begin(), a.begin() + static_cast<std::ptrdiff_t>(len));
+            sl.sb.assign(b.begin(), b.begin() + static_cast<std::ptrdiff_t>(len));
+            st->slabs.emplace(id, std::move(sl));
+            bound_id = id;
+            bound_len = len;
+            at = len;
+            return id;
+        }
+        uint64_t capture_kv_cow_prefix_keep_live(int64_t len) {
+            if (!st || bound_id != 0 || st->fail_keep_live) return 0;
+            if (len <= 0 || (len % idx_block) != 0 || len <= min_len || len > at) return 0;
+            ++st->keep_live_calls;
+            const uint64_t id = st->next_id++;
+            Cow2State::Slab sl;
+            sl.len = len;
+            sl.refs = 1;
+            sl.reported_bytes = st->override_bytes ? st->override_bytes : static_cast<size_t>(len) * row_bytes();
+            sl.sa.assign(a.begin(), a.begin() + static_cast<std::ptrdiff_t>(len));
+            sl.sb.assign(b.begin(), b.begin() + static_cast<std::ptrdiff_t>(len));
+            st->slabs.emplace(id, std::move(sl));
+            bound_id = id;
+            bound_len = len;
+            // Non-destructive: `at`, `h`, and suffix rows `[len, at)` remain intact.
+            return id;
+        }
+        bool mount_kv_cow_prefix(uint64_t id, int64_t len) {
+            if (!st) return false;
+            ++st->mount_calls;
+            if (st->fail_mount) return false;
+            const auto it = st->slabs.find(id);
+            if (it == st->slabs.end() || len <= 0 || len > it->second.len) return false;
+            std::copy_n(it->second.sa.begin(), len, a.begin());
+            std::copy_n(it->second.sb.begin(), len, b.begin());
+            bound_id = id;
+            bound_len = len;
+            return true;
+        }
+        bool has_kv_cow_prefix(uint64_t id) const {
+            if (!st) return false;
+            const auto it = st->slabs.find(id);
+            return it != st->slabs.end() && it->second.refs > 0;
+        }
+        size_t kv_cow_prefix_bytes(uint64_t id) const {
+            if (!st) return 0;
+            const auto it = st->slabs.find(id);
+            return it != st->slabs.end() ? it->second.reported_bytes : 0;
+        }
+        size_t kv_cow_capture_bytes() const noexcept {
+            if (!st) return 0;
+            return st->override_capture_bytes ? st->override_capture_bytes : static_cast<size_t>(at) * row_bytes();
+        }
+        bool retain_kv_cow_prefix(uint64_t id) noexcept {
+            if (!st || st->fail_retain) return false;
+            const auto it = st->slabs.find(id);
+            if (it == st->slabs.end() || it->second.refs <= 0) return false;
+            ++it->second.refs;
+            ++st->retain_calls;
+            return true;
+        }
+        void release_kv_cow_prefix(uint64_t id) noexcept {
+            if (!st) return;
+            const auto it = st->slabs.find(id);
+            if (it == st->slabs.end()) return;
+            ++st->release_calls;
+            if (--it->second.refs <= 0) st->slabs.erase(it);
+        }
+        uint64_t kv_cow_bound_id() const noexcept { return bound_id; }
+        int64_t kv_cow_bound_len() const noexcept { return bound_len; }
+    };
+
+    struct KvCowNoKeepLiveFake : Fake {
+        bool supports_kv_cow_prefix() const { return true; }
+        int64_t kv_cow_idx_block() const { return 4; }
+        int64_t kv_cow_min_len() const { return 64; }
+        uint64_t capture_kv_cow_prefix(int64_t, int64_t, uint8_t*) { return 0; }
+        bool mount_kv_cow_prefix(uint64_t, int64_t) { return false; }
+        bool has_kv_cow_prefix(uint64_t) const { return false; }
+        size_t kv_cow_prefix_bytes(uint64_t) const { return 0; }
+        bool retain_kv_cow_prefix(uint64_t) noexcept { return false; }
+        void release_kv_cow_prefix(uint64_t) noexcept {}
+        uint64_t kv_cow_bound_id() const noexcept { return 0; }
+    };
+
+    static_assert(strata::poly::detail::HasKvCowKeepLiveApi<KvCowKeepLiveFake>::value,
+                  "KvCowKeepLiveFake implements HasKvCowKeepLiveApi");
+    static_assert(strata::poly::detail::HasKvCowCaptureBytesApi<KvCowKeepLiveFake>::value,
+                  "KvCowKeepLiveFake implements HasKvCowCaptureBytesApi");
+    static_assert(!strata::poly::detail::HasKvCowKeepLiveApi<KvCowNoKeepLiveFake>::value,
+                  "KvCowNoKeepLiveFake omits HasKvCowKeepLiveApi");
+    static_assert(!strata::poly::detail::HasKvCowCaptureBytesApi<KvCowNoKeepLiveFake>::value,
+                  "KvCowNoKeepLiveFake omits HasKvCowCaptureBytesApi");
+
+    auto make_opts = [](int64_t auto_mib = 16, int64_t auto_min = 256, int slots = 4) {
+        CacheOptions o = options(64, slots);
+        o.park_min = 64;
+        o.every = 0;
+        o.checkpoints = 8;
+        o.park_checkpoints = 8;
+        o.auto_prefix_mib = auto_mib;
+        o.auto_prefix_min = auto_min;
+        o.auto_prefix_slots = 4;
+        return o;
+    };
+
+    const std::vector<int32_t> pfx = text(9100, 256);
+    const std::vector<int32_t> pfx_alt = text(9199, 256);
+
+    // 1. Keep-live capture at >= 256 -> Turn 2 branch_kv_cow hit + idempotent repeat + Turn 3 from_pinned after eviction.
+    {
+        Cow2State st;
+        {
+            ChatT<KvCowKeepLiveFake> c(make_opts());
+            c.e.st = &st;
+            std::vector<int32_t> t1 = pfx + text(9101, 140);
+            check(c.ask(t1, 2, -1, 256, /*auto_capture=*/true) == 0, "cow2 pin 1: prime turn 1");
+            check(st.keep_live_calls == 1, "cow2 pin 1: keep_live called once on turn 1");
+            check(st.save_ranges.empty(), "cow2 pin 1: zero host-RAM save_rows on turn 1");
+            check(c.e.at == static_cast<int64_t>(t1.size()), "cow2 pin 1: live engine pos_ preserved past prefix");
+            check(c.kept.auto_prefix_count() == 1, "cow2 pin 1: one auto_prefix entry stored");
+            const uint64_t id1 = c.e.kv_cow_bound_id();
+            check(id1 != 0 && c.e.kv_cow_bound_len() == 256, "cow2 pin 1: slab bound at 256");
+            check(st.slabs.at(id1).refs == 2, "cow2 pin 1: refcount=2 (turn 1 slot + auto_prefixes_)");
+
+            // 2. Idempotent repeat pin_auto_prefix(256) creates no duplicate capture or retain.
+            bool cap_new = true;
+            const int ret_before = st.retain_calls;
+            check(c.kept.pin_auto_prefix(256, &cap_new) == Restored::ok && !cap_new,
+                  "cow2 pin 2: idempotent repeat returns ok with captured_new=false");
+            check(st.keep_live_calls == 1 && st.retain_calls == ret_before && st.slabs.at(id1).refs == 2,
+                  "cow2 pin 2: no duplicate capture or refcount leak");
+
+            // Turn 2 sharing [0, 256) hits branch_kv_cow(256) with reusing=true (kv_cow_hit=1).
+            st.save_ranges.clear();
+            std::vector<int32_t> t2 = pfx + text(9102, 80);
+            const int64_t r2 = c.kept.resume(t2);
+            check(r2 == 256 && c.kept.last_resume_trace().kv_cow_hit, "cow2 pin 1: turn 2 hits branch_kv_cow(256)");
+            check(c.e.at == 256 && st.slabs.at(id1).refs == 3, "cow2 pin 1: refcount=3 (t1 + auto + t2)");
+            check(st.save_ranges.size() == 1 && st.save_ranges[0].first == 256,
+                  "cow2 pin 1: only suffix [256, end) saved, zero prefix copy");
+            c.e.eval(t2.data() + 256, static_cast<int64_t>(t2.size()) - 256);
+            c.kept.read(t2.data() + 256, static_cast<int64_t>(t2.size()) - 256);
+            c.kept.prompt_was(static_cast<int64_t>(t2.size()));
+            c.kept.release();
+
+            // 3. Evict Turn 1 and Turn 2 by dropping/resetting slots; auto_prefixes_ stays sole owner (refs == 1).
+            c.kept.drop();
+            check(c.kept.parked() == 1 && st.slabs.at(id1).refs == 2,
+                  "cow2 pin 3: dropped turn 2 (ref=2: parked turn 1 + auto_prefixes_)");
+            std::vector<int32_t> filler1 = text(9201, 120);
+            std::vector<int32_t> filler2 = text(9202, 120);
+            std::vector<int32_t> filler3 = text(9203, 120);
+            std::vector<int32_t> filler4 = text(9204, 120);
+            std::vector<int32_t> filler5 = text(9205, 120);
+            (void) c.ask(filler1, 1);
+            (void) c.ask(filler2, 1);
+            (void) c.ask(filler3, 1);
+            (void) c.ask(filler4, 1);
+            (void) c.ask(filler5, 1);
+            check(st.slabs.count(id1) == 1 && st.slabs.at(id1).refs == 1,
+                  "cow2 pin 3: auto_prefixes_ holds sole surviving slab ref=1 after slot evictions");
+
+            // Turn 3 hits auto_prefixes_ via from_pinned() (rows empty, kv_cow_id mounted & retained).
+            st.load_ranges.clear();
+            const int mounts_before = st.mount_calls;
+            std::vector<int32_t> t3 = pfx + text(9103, 60);
+            const int64_t r3 = c.kept.resume(t3);
+            check(r3 == 256 && st.mount_calls == mounts_before + 1, "cow2 pin 3: turn 3 mounts auto_prefixes_ slab");
+            check(st.load_ranges.empty(), "cow2 pin 3: zero host load_rows for CoW auto_prefix");
+            check(st.slabs.at(id1).refs == 2, "cow2 pin 3: refcount=2 (auto + turn 3)");
+
+            // Clear auto_prefixes_ and drop Turn 3 -> refcount balances to 0.
+            c.kept.clear_auto_prefixes();
+            check(st.slabs.count(id1) == 1 && st.slabs.at(id1).refs == 1,
+                  "cow2 pin 11: clear_auto_prefixes released auto ref, turn 3 keeps ref=1");
+            c.kept.drop();
+        }
+        check(st.slabs.empty(), "cow2 pin 11: all slab refcounts balanced to 0");
+    }
+
+    // 4. Unaligned `at` and `at <= cow2_min_len()` fall back cleanly to host-RAM pin_auto_prefix.
+    {
+        Cow2State st;
+        ChatT<KvCowKeepLiveFake> c(make_opts(16, 32));
+        c.e.st = &st;
+        std::vector<int32_t> t_unaligned = text(9110, 300);
+        check(c.ask(t_unaligned, 1, -1, 258, /*auto_capture=*/true) == 0, "cow2 pin 4a: unaligned prime");
+        check(st.keep_live_calls == 0 && !st.save_ranges.empty(), "cow2 pin 4a: unaligned falls back to host copy");
+
+        st.save_ranges.clear();
+        std::vector<int32_t> t_min = text(9111, 140);
+        check(c.ask(t_min, 1, -1, 64, /*auto_capture=*/true) == 0, "cow2 pin 4b: at == min_len prime");
+        check(st.keep_live_calls == 0 && !st.save_ranges.empty(), "cow2 pin 4b: at <= min_len falls back to host copy");
+    }
+
+    // 5. Pre-existing non-empty s.rows when s.kv_cow_id == 0 falls back cleanly without dropping rows.
+    {
+        Cow2State st;
+        ChatT<KvCowKeepLiveFake> c(make_opts());
+        c.e.st = &st;
+        std::vector<int32_t> t_base = pfx + text(9120, 120);
+        check(c.ask(t_base, 1, -1, 256, /*auto_capture=*/false) == 0, "cow2 pin 5: prime without auto_capture");
+        // Populate s.rows via host-RAM pin_auto_prefix with cow2 temporarily disabled.
+        c.e.cow2_on = false;
+        check(c.kept.pin_auto_prefix(256) == Restored::ok, "cow2 pin 5: host pin populates s.rows");
+        check(!st.save_ranges.empty(), "cow2 pin 5: s.rows populated by host save_rows");
+        c.kept.clear_auto_prefixes();
+        // Now re-enable cow2 and pin again: must NOT call keep_live or discard s.rows.
+        c.e.cow2_on = true;
+        st.keep_live_calls = 0;
+        check(c.kept.pin_auto_prefix(256) == Restored::ok, "cow2 pin 5: second pin falls back cleanly");
+        check(st.keep_live_calls == 0, "cow2 pin 5: keep_live skipped when s.rows non-empty");
+    }
+
+    // 6. s.kv_cow_id == 0 && cow2_bound_id() != 0 falls back cleanly without double-binding.
+    {
+        Cow2State st;
+        ChatT<KvCowKeepLiveFake> c(make_opts());
+        c.e.st = &st;
+        std::vector<int32_t> t_busy = pfx + text(9130, 80);
+        check(c.ask(t_busy, 1, -1, 256, /*auto_capture=*/false) == 0, "cow2 pin 6: prime");
+        c.e.bound_id = 999;
+        c.e.bound_len = 256;
+        check(c.kept.pin_auto_prefix(256) == Restored::ok, "cow2 pin 6: falls back cleanly with external bound_id");
+        check(st.keep_live_calls == 0 && !st.save_ranges.empty(),
+              "cow2 pin 6: skips keep_live when engine already holds another bound slab");
+    }
+
+    // 7. cow2_retain() failure after fresh keep_live capture leaves s owning ref #1 cleanly (no leak).
+    {
+        Cow2State st;
+        st.fail_retain = true;
+        {
+            ChatT<KvCowKeepLiveFake> c(make_opts());
+            c.e.st = &st;
+            std::vector<int32_t> t_ret = pfx + text(9140, 80);
+            check(c.ask(t_ret, 1, -1, 256, /*auto_capture=*/false) == 0, "cow2 pin 7: prime");
+            check(c.kept.pin_auto_prefix(256) == Restored::memory, "cow2 pin 7: retain failure returns memory");
+            check(st.keep_live_calls == 1 && c.kept.auto_prefix_count() == 0,
+                  "cow2 pin 7: no auto_prefixes_ entry added on retain failure");
+            const uint64_t id = c.e.kv_cow_bound_id();
+            check(id != 0 && st.slabs.at(id).refs == 1, "cow2 pin 7: s retains sole ref #1 cleanly");
+        }
+        check(st.slabs.empty(), "cow2 pin 7: dropping Conversations releases ref #1 (no leak)");
+    }
+
+    // 7b. cow2_retain() failure when already_bound == true leaves refcount unchanged.
+    {
+        Cow2State st;
+        {
+            ChatT<KvCowKeepLiveFake> c(make_opts());
+            c.e.st = &st;
+            std::vector<int32_t> t_rb = pfx + text(9145, 80);
+            check(c.ask(t_rb, 1, -1, 256, /*auto_capture=*/true) == 0, "cow2 pin 7b: prime");
+            const uint64_t id = c.e.kv_cow_bound_id();
+            c.kept.clear_auto_prefixes();
+            check(st.slabs.at(id).refs == 1, "cow2 pin 7b: ref=1 after clear");
+            st.fail_retain = true;
+            check(c.kept.pin_auto_prefix(256) == Restored::memory, "cow2 pin 7b: retain failure returns memory");
+            check(st.keep_live_calls == 1 && st.slabs.at(id).refs == 1 && c.kept.auto_prefix_count() == 0,
+                  "cow2 pin 7b: no re-capture and refcount unchanged");
+        }
+        check(st.slabs.empty(), "cow2 pin 7b: slab freed cleanly");
+    }
+
+    // 8. capture_kv_cow_prefix_keep_live() returning 0 falls back cleanly to host-RAM pin_auto_prefix.
+    {
+        Cow2State st;
+        st.fail_keep_live = true;
+        ChatT<KvCowKeepLiveFake> c(make_opts());
+        c.e.st = &st;
+        std::vector<int32_t> t_fail = pfx + text(9150, 80);
+        check(c.ask(t_fail, 1, -1, 256, /*auto_capture=*/true) == 0, "cow2 pin 8: prime with keep_live failure");
+        check(!st.save_ranges.empty() && c.kept.auto_prefix_count() == 1,
+              "cow2 pin 8: keep_live returning 0 falls back to host copy");
+    }
+
+    // 9. s.kv_cow_id != 0: mismatched `at` falls back cleanly; matching `at` reuses without re-capturing.
+    {
+        Cow2State st;
+        {
+            ChatT<KvCowKeepLiveFake> c(make_opts());
+            c.e.st = &st;
+            std::vector<int32_t> t_re = pfx + text(9160, 120);
+            check(c.ask(t_re, 1, -1, 256, /*auto_capture=*/false) == 0, "cow2 pin 9: prime");
+            check(c.kept.pin_auto_prefix(256) == Restored::ok && st.keep_live_calls == 1, "cow2 pin 9: initial capture");
+            const uint64_t id = c.e.kv_cow_bound_id();
+            // Clear auto_prefixes_ and re-pin while s still owns id at 256 (even if bound_id differs).
+            c.kept.clear_auto_prefixes();
+            check(st.slabs.at(id).refs == 1, "cow2 pin 9: s owns ref=1 after clear");
+            c.e.bound_id = 0;
+            check(c.kept.pin_auto_prefix(256) == Restored::ok, "cow2 pin 9: reuse existing s.kv_cow_id");
+            check(st.keep_live_calls == 1 && st.slabs.at(id).refs == 2,
+                  "cow2 pin 9: reused without re-capturing even when bound_id != id");
+            // Mismatched `at` (417 != s.kv_cow_len 256) falls back cleanly without re-capturing.
+            st.save_ranges.clear();
+            std::vector<int32_t> t_re2 = t_re + text(9161, 40);
+            c.e.eval(t_re2.data() + static_cast<std::ptrdiff_t>(t_re.size()), 40);
+            c.kept.before(static_cast<int64_t>(t_re.size()), false);
+            c.kept.read(t_re2.data() + static_cast<std::ptrdiff_t>(t_re.size()), 40);
+            std::vector<int32_t> extra_tok = {77};
+            const int64_t mark_pos = static_cast<int64_t>(t_re2.size());
+            c.kept.before(mark_pos, true);
+            c.e.eval(extra_tok.data(), 1);
+            c.kept.read(extra_tok.data(), 1);
+            check(c.kept.pin_auto_prefix(mark_pos) == Restored::ok, "cow2 pin 9: mismatched at falls back");
+            check(st.keep_live_calls == 1 && !st.save_ranges.empty(),
+                  "cow2 pin 9: mismatched at uses host copy without re-capturing");
+        }
+        check(st.slabs.empty(), "cow2 pin 9: refcounts balanced to 0");
+    }
+
+    // 10. drop_auto_prefix_at() releases kv_cow_id so refcount drops to 0.
+    {
+        Cow2State st;
+        {
+            ChatT<KvCowKeepLiveFake> c(make_opts());
+            c.e.st = &st;
+            std::vector<int32_t> t_drop = pfx + text(9170, 80);
+            check(c.ask(t_drop, 1, -1, 256, /*auto_capture=*/true) == 0, "cow2 pin 10: prime");
+            const uint64_t id = c.e.kv_cow_bound_id();
+            check(id != 0 && st.slabs.at(id).refs == 2, "cow2 pin 10: refcount=2");
+            c.kept.drop();
+            check(st.slabs.at(id).refs == 1, "cow2 pin 10: refcount=1 after cur dropped");
+            check(c.kept.drop_auto_prefix_at(pfx, 256), "cow2 pin 10: drop_auto_prefix_at removed entry");
+            check(st.slabs.empty(), "cow2 pin 10: slab freed immediately when drop_auto_prefix_at releases last ref");
+        }
+        check(st.slabs.empty(), "cow2 pin 10: no leak");
+    }
+
+    // 12. Different prefix of the same length (256) gets a distinct slab with zero collision.
+    {
+        Cow2State st;
+        {
+            ChatT<KvCowKeepLiveFake> c(make_opts());
+            c.e.st = &st;
+            std::vector<int32_t> a1 = pfx + text(9180, 60);
+            std::vector<int32_t> a2 = pfx_alt + text(9181, 60);
+            check(c.ask(a1, 1, -1, 256, /*auto_capture=*/true) == 0, "cow2 pin 12: prime pfx");
+            const uint64_t id1 = c.e.kv_cow_bound_id();
+            check(c.ask(a2, 1, -1, 256, /*auto_capture=*/true) == 0, "cow2 pin 12: prime pfx_alt");
+            const uint64_t id2 = c.e.kv_cow_bound_id();
+            check(id1 != 0 && id2 != 0 && id1 != id2, "cow2 pin 12: distinct prefixes produce distinct slabs");
+            check(c.kept.auto_prefix_count() == 2, "cow2 pin 12: both prefixes retained");
+            check(st.slabs.size() == 2, "cow2 pin 12: two live slabs tracked");
+            c.kept.clear_auto_prefixes();
+            c.kept.drop();
+        }
+        check(st.slabs.empty(), "cow2 pin 12: both slabs freed cleanly");
+    }
+
+    // 13. cow2_mount() failure with BasinKV cid == 0 erases the dead auto-prefix entry instead of returning resumed(0).
+    {
+        Cow2State st;
+        {
+            ChatT<KvCowKeepLiveFake> c(make_opts());
+            c.e.st = &st;
+            std::vector<int32_t> t_m = pfx + text(9190, 60);
+            check(c.ask(t_m, 1, -1, 256, /*auto_capture=*/true) == 0, "cow2 pin 13: prime");
+            c.kept.drop();
+            // Evict parked slot so resume hits auto_prefixes_ directly.
+            std::vector<int32_t> f1 = text(9301, 80), f2 = text(9302, 80), f3 = text(9303, 80), f4 = text(9304, 80);
+            (void) c.ask(f1, 1); (void) c.ask(f2, 1); (void) c.ask(f3, 1); (void) c.ask(f4, 1);
+            st.fail_mount = true;
+            std::vector<int32_t> t_m2 = pfx + text(9191, 60);
+            check(c.kept.resume(t_m2) == 0, "cow2 pin 13: mount failure resumes at 0");
+            check(c.kept.auto_prefix_count() == 0, "cow2 pin 13: dead kv_cow auto_prefix erased on mount failure");
+        }
+        check(st.slabs.empty(), "cow2 pin 13: slab freed on erase");
+    }
+
+    // 15. Pre-check budget rejects oversized prospective slab BEFORE calling keep_live (zero split, falls back cleanly).
+    {
+        Cow2State st;
+        st.override_capture_bytes = size_t(32) << 20;
+        {
+            ChatT<KvCowKeepLiveFake> c(make_opts(16, 256, 1));
+            c.e.st = &st;
+            std::vector<int32_t> t_short = pfx + text(9195, 100);
+            check(c.ask(t_short, 1, -1, 256, /*auto_capture=*/false) == 0, "cow2 pin 15: prime at 256");
+            check(c.kept.pin_auto_prefix(256) == Restored::ok, "cow2 pin 15: oversized slab falls back to host copy");
+            check(st.keep_live_calls == 0 && c.e.kv_cow_bound_id() == 0 && st.slabs.empty() && !st.save_ranges.empty(),
+                  "cow2 pin 15: zero split and no stranded slab when est_cow > budget");
+        }
+        check(st.slabs.empty(), "cow2 pin 15: no leak");
+    }
+
+    // 15b. auto_admit returning false blocks keep_live before splitting live buffers.
+    {
+        Cow2State st;
+        CacheOptions o = make_opts(16, 256, 1);
+        o.auto_prefix_admit = [](size_t) { return false; };
+        ChatT<KvCowKeepLiveFake> c(o);
+        c.e.st = &st;
+        std::vector<int32_t> t_deny = pfx + text(9196, 100);
+        check(c.ask(t_deny, 1, -1, 256, /*auto_capture=*/false) == 0, "cow2 pin 15b: prime");
+        check(c.kept.pin_auto_prefix(256) == Restored::memory, "cow2 pin 15b: denied auto_admit returns memory");
+        check(st.keep_live_calls == 0 && c.e.kv_cow_bound_id() == 0 && st.slabs.empty(),
+              "cow2 pin 15b: zero split when auto_admit denies est_cow");
+    }
+
+    // 15c. Post-capture oversized reported_bytes (e.g. buffer growth inside zero_draft_gap) keeps ref #1 on s cleanly.
+    {
+        Cow2State st;
+        st.override_bytes = size_t(32) << 20;
+        {
+            ChatT<KvCowKeepLiveFake> c(make_opts(16, 256, 1));
+            c.e.st = &st;
+            std::vector<int32_t> t_grow = pfx + text(9194, 100);
+            check(c.ask(t_grow, 1, -1, 256, /*auto_capture=*/false) == 0, "cow2 pin 15c: prime");
+            check(c.kept.pin_auto_prefix(256) == Restored::memory, "cow2 pin 15c: post-capture oversize returns memory");
+            const uint64_t id = c.e.kv_cow_bound_id();
+            check(id != 0 && st.slabs.at(id).refs == 1 && c.kept.auto_prefix_count() == 0,
+                  "cow2 pin 15c: s retains ref #1 cleanly");
+        }
+        check(st.slabs.empty(), "cow2 pin 15c: slab freed cleanly");
+    }
+
+    // 14. Dead kv_cow slab with empty rows returns 0, erases entry, AND preserves outgoing conversation A.
+    {
+        Cow2State st;
+        ChatT<KvCowKeepLiveFake> c(make_opts(16, 256, 2));
+        c.e.st = &st;
+        std::vector<int32_t> t_d = pfx + text(9197, 80);
+        check(c.ask(t_d, 1, -1, 256, /*auto_capture=*/true) == 0, "cow2 pin 14: prime at 256");
+        const uint64_t id = c.e.kv_cow_bound_id();
+        c.kept.drop();
+        std::vector<int32_t> conv_a = text(9401, 120);
+        std::vector<int32_t> f1 = text(9402, 80);
+        (void) c.ask(f1, 1);
+        check(c.ask(conv_a, 1) == 0, "cow2 pin 14: prime outgoing conv A");
+        st.slabs.erase(id);
+        std::vector<int32_t> t_d2 = pfx + text(9198, 80);
+        check(c.kept.resume(t_d2) == 0, "cow2 pin 14: dead slab with empty rows returns 0");
+        check(c.kept.auto_prefix_count() == 0, "cow2 pin 14: dead slab auto-prefix erased cleanly");
+        const int64_t back_a = c.kept.resume(conv_a);
+        check(back_a == static_cast<int64_t>(conv_a.size()) - 2,
+              "cow2 pin 14: outgoing conv A parked and preserved at its last mark (119) on dead-slab failure");
+    }
+
+    // 18. Hybrid kv_cow entry (kv_cow_len=256 + tail rows [256, mark_pos)): live restore + dead-slab gap + park conv A.
+    {
+        auto build_hybrid = [&](Cow2State& st, ChatT<KvCowKeepLiveFake>& c, std::vector<int32_t>& full_seq,
+                                uint64_t& id_out, int64_t& mark_out) {
+            std::vector<int32_t> base = pfx + text(9500, 40);
+            check(c.ask(base, 0, -1, 256, /*auto_capture=*/true) == 0, "cow2 pin 18: prime 256 CoW slab");
+            id_out = c.e.kv_cow_bound_id();
+            c.kept.clear_auto_prefixes();
+            std::vector<int32_t> ext = text(9501, 24);
+            c.e.eval(ext.data(), static_cast<int64_t>(ext.size()));
+            c.kept.read(ext.data(), static_cast<int64_t>(ext.size()));
+            full_seq = base + ext;
+            mark_out = static_cast<int64_t>(full_seq.size());
+            std::vector<int32_t> tail1 = {88};
+            c.kept.before(mark_out, true);
+            c.e.eval(tail1.data(), 1);
+            c.kept.read(tail1.data(), 1);
+            full_seq.push_back(88);
+            st.save_ranges.clear();
+            check(c.kept.pin_auto_prefix(mark_out) == Restored::ok, "cow2 pin 18: hybrid auto-prefix captured");
+            check(st.save_ranges.size() == 1 && st.save_ranges[0].first == 256,
+                  "cow2 pin 18: hybrid entry saved only tail rows starting at 256");
+            c.kept.drop();
+        };
+
+        // 18a. Live hybrid slab mounts [0, 256) and loads only [256, mark_out).
+        {
+            Cow2State st;
+            {
+                ChatT<KvCowKeepLiveFake> c(make_opts(16, 256, 2));
+                c.e.st = &st;
+                std::vector<int32_t> full_seq;
+                uint64_t id = 0;
+                int64_t mark_pos = 0;
+                build_hybrid(st, c, full_seq, id, mark_pos);
+                std::vector<int32_t> f1 = text(9510, 90), f2 = text(9511, 90);
+                (void) c.ask(f1, 1); (void) c.ask(f2, 1);
+                st.load_ranges.clear();
+                const int mounts_before = st.mount_calls;
+                std::vector<int32_t> query = std::vector<int32_t>(full_seq.begin(), full_seq.begin() + mark_pos) + text(9512, 20);
+                check(c.kept.resume(query) == mark_pos, "cow2 pin 18a: live hybrid restored to mark_pos");
+                check(st.mount_calls == mounts_before + 1 && st.load_ranges.size() == 1 &&
+                      st.load_ranges[0].first == 256 && st.load_ranges[0].second == mark_pos - 256,
+                      "cow2 pin 18a: mounted prefix and loaded only suffix rows");
+                c.kept.clear_auto_prefixes();
+                c.kept.drop();
+            }
+            check(st.slabs.empty(), "cow2 pin 18a: slab freed cleanly");
+        }
+
+        // 18b. Dead hybrid slab (rows[0].first == 256 > need_from == 0) returns 0, erases entry, and parks conv A.
+        {
+            Cow2State st;
+            ChatT<KvCowKeepLiveFake> c(make_opts(16, 256, 2));
+            c.e.st = &st;
+            std::vector<int32_t> full_seq;
+            uint64_t id = 0;
+            int64_t mark_pos = 0;
+            build_hybrid(st, c, full_seq, id, mark_pos);
+            std::vector<int32_t> conv_a = text(9520, 120);
+            check(c.ask(conv_a, 1) == 0, "cow2 pin 18b: prime outgoing conv A");
+            st.slabs.erase(id);
+            std::vector<int32_t> query = std::vector<int32_t>(full_seq.begin(), full_seq.begin() + mark_pos) + text(9521, 20);
+            check(c.kept.resume(query) == 0, "cow2 pin 18b: dead hybrid slab returns 0 instead of partial rows");
+            check(c.kept.auto_prefix_count() == 0, "cow2 pin 18b: dead hybrid entry erased");
+            const int64_t back_a = c.kept.resume(conv_a);
+            check(back_a == static_cast<int64_t>(conv_a.size()) - 2,
+                  "cow2 pin 18b: outgoing conv A preserved at its last mark (119) across dead hybrid failure");
+        }
+    }
+
+    // 19. disk_lazy upgrade with victim < lazy_idx (projected > budget) + dehydrate_auto_entry() on disk-backed kv_cow.
+    {
+        Cow2State st;
+        {
+            CacheOptions o = make_opts(1, 256, 2);   // 1 MiB budget
+            o.auto_prefix_slots = 2;
+            ChatT<KvCowKeepLiveFake> c(o);
+            c.e.st = &st;
+            st.override_capture_bytes = 600u << 10;
+            st.override_bytes = 600u << 10;
+            std::vector<int32_t> pfx_old = text(9600, 256);
+            std::vector<int32_t> t_old = pfx_old + text(9601, 40);
+            check(c.ask(t_old, 1, -1, 256, /*auto_capture=*/true) == 0, "cow2 pin 19: capture old slot 0 (600 KiB)");
+            const uint64_t id_old = c.e.kv_cow_bound_id();
+            // Prime `t_lazy` before registering its lazy index entry so resume() does not try to hydrate a dummy file.
+            std::vector<int32_t> t_lazy = pfx + text(9602, 40);
+            check(c.ask(t_lazy, 1, -1, 256, /*auto_capture=*/false) == 0, "cow2 pin 19: prime lazy sequence");
+            check(c.kept.register_disk_auto_prefix(pfx, "/tmp/cow2_lazy_upgrade.bin", 1024, {256}),
+                  "cow2 pin 19: register lazy entry at slot 1");
+            check(c.kept.auto_prefix_count() == 2 && c.kept.auto_prefix_disk_lazy_count() == 1,
+                  "cow2 pin 19: old slot 0 + lazy slot 1 registered");
+            // Upgrade lazy slot 1 with 600 KiB: projected (1200 KiB) > 1 MiB evicts victim=0 < lazy_idx=1!
+            bool cap_new = true;
+            std::string existing_disk;
+            check(c.kept.pin_auto_prefix(256, &cap_new, &existing_disk) == Restored::ok &&
+                  !cap_new && existing_disk == "/tmp/cow2_lazy_upgrade.bin",
+                  "cow2 pin 19: lazy entry upgraded in place after victim=0 eviction preserving disk_path");
+            const uint64_t id_lazy = c.e.kv_cow_bound_id();
+            check(id_lazy != 0 && id_lazy != id_old && c.kept.auto_prefix_count() == 1 &&
+                  c.kept.auto_prefix_disk_lazy_count() == 0,
+                  "cow2 pin 19: victim=0 evicted and upgraded entry is live kv_cow at index 0");
+            c.kept.drop();
+            c.kept.clear_auto_prefixes();
+            check(c.kept.auto_prefix_disk_lazy_count() == 1,
+                  "cow2 pin 19: clear_auto_prefixes dehydrated disk-backed kv_cow entry to disk_lazy");
+            check(st.slabs.count(id_lazy) == 0,
+                  "cow2 pin 19: dehydrate_auto_entry released kv_cow_id ref to 0");
+        }
+        check(st.slabs.empty(), "cow2 pin 19: all slabs freed cleanly");
+    }
+
+    // 16. Legacy engine omitting capture_kv_cow_prefix_keep_live compiles and falls back cleanly.
+    {
+        ChatT<KvCowNoKeepLiveFake> c(make_opts());
+        std::vector<int32_t> t_leg = pfx + text(9199, 60);
+        check(c.ask(t_leg, 1, -1, 256, /*auto_capture=*/true) == 0, "cow2 pin 16: legacy engine falls back cleanly");
+        check(c.kept.auto_prefix_count() == 1, "cow2 pin 16: host auto_prefix captured");
+    }
+
+    // 17. Short suffix (4 tokens past prefix) preserves suffix rows and pos=260 cleanly with zero save_rows.
+    {
+        Cow2State st;
+        {
+            ChatT<KvCowKeepLiveFake> c(make_opts());
+            c.e.st = &st;
+            std::vector<int32_t> t_eq2 = pfx + text(9210, 4);
+            check(c.ask(t_eq2, 0, -1, 256, /*auto_capture=*/true) == 0, "cow2 pin 17: prime 260 with prefix 256");
+            check(st.keep_live_calls == 1 && st.save_ranges.empty() && c.e.at == 260,
+                  "cow2 pin 17: keep_live preserves pos=260 with zero host save_rows");
+            // Continue decoding 2 tokens past 260 and verify engine state & sequence match.
+            const std::vector<int32_t> dec = {501, 502};
+            c.e.eval(dec.data(), 2);
+            c.kept.read(dec.data(), 2);
+            t_eq2.insert(t_eq2.end(), dec.begin(), dec.end());
+            check(c.e.holds(t_eq2) && c.kept.seq() == t_eq2, "cow2 pin 17: decode continues cleanly past 260");
+        }
+        check(st.slabs.empty(), "cow2 pin 17: slab freed cleanly");
+    }
+}
+
+struct MultiSeqFakeEngine {
+    struct SeqState {
+        uint64_t h = 1;
+        int64_t at = 0;
+        size_t kv_bytes = 0;
+        std::vector<uint64_t> a;
+        std::vector<uint64_t> b;
+    };
+
+    int n_seqs = 7;
+    int cur_seq = 0;
+    size_t kv_bytes_per_tok = 1024;
+    std::vector<SeqState> seqs;
+    mutable int64_t save_state_calls = 0;
+    mutable int64_t save_rows_calls = 0;
+    int64_t load_rows_calls = 0;
+    int64_t reset_calls = 0;
+    int64_t bind_calls = 0;
+    int64_t release_kv_calls = 0;
+    int64_t eval_tokens = 0;
+    bool throw_on_reset = false;
+    std::function<void()> on_release_kv_hook;
+
+    explicit MultiSeqFakeEngine(int n = 7) : n_seqs(n), seqs((size_t) n) {}
+
+    int sequences() const { return n_seqs; }
+    int bound() const { return cur_seq; }
+    void bind(int s) {
+        check(s >= 0 && s < n_seqs, "MultiSeqFakeEngine::bind in bounds");
+        if (s != cur_seq) {
+            cur_seq = s;
+            ++bind_calls;
+        }
+    }
+    int64_t pos() const { return seqs[(size_t) cur_seq].at; }
+    void reset() {
+        if (throw_on_reset) throw std::runtime_error("injected reset error");
+        SeqState& q = seqs[(size_t) cur_seq];
+        q.h = 1;
+        q.at = 0;
+        ++reset_calls;
+    }
+    size_t release_kv() {
+        SeqState& q = seqs[(size_t) cur_seq];
+        check(q.at == 0, "MultiSeqFakeEngine::release_kv requires reset sequence");
+        ++release_kv_calls;
+        if (on_release_kv_hook) on_release_kv_hook();
+        return std::exchange(q.kv_bytes, 0);
+    }
+    void eval(const int32_t* t, int64_t n) {
+        SeqState& q = seqs[(size_t) cur_seq];
+        const size_t need = (size_t) (q.at + n);
+        if (q.a.size() < need) {
+            q.a.resize(need);
+            q.b.resize(need);
+        }
+        for (int64_t i = 0; i < n; ++i, ++q.at, ++eval_tokens) {
+            q.a[(size_t) q.at] = q.h = mix(q.h, t[i]);
+            q.b[(size_t) q.at] = (uint64_t) t[i];
+        }
+        q.kv_bytes = std::max(q.kv_bytes, (size_t) q.at * kv_bytes_per_tok);
+    }
+    size_t state_bytes() const { return 8; }
+    void save_state(uint8_t* dst) const {
+        ++save_state_calls;
+        std::memcpy(dst, &seqs[(size_t) cur_seq].h, 8);
+    }
+    void load_state(const uint8_t* src, int64_t pos) {
+        SeqState& q = seqs[(size_t) cur_seq];
+        std::memcpy(&q.h, src, 8);
+        q.at = pos;
+    }
+    size_t row_bytes() const { return 16; }
+    void save_rows(int64_t first, int64_t n, uint8_t* dst) const {
+        const SeqState& q = seqs[(size_t) cur_seq];
+        check(first >= 0 && first + n <= (int64_t) q.a.size(), "MultiSeqFakeEngine::save_rows bounds");
+        ++save_rows_calls;
+        std::memcpy(dst, &q.a[(size_t) first], (size_t) n * 8);
+        std::memcpy(dst + n * 8, &q.b[(size_t) first], (size_t) n * 8);
+    }
+    void load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
+        SeqState& q = seqs[(size_t) cur_seq];
+        const size_t need = (size_t) (first + n);
+        if (q.a.size() < need) {
+            q.a.resize(need);
+            q.b.resize(need);
+        }
+        ++load_rows_calls;
+        std::memcpy(&q.a[(size_t) first], src + (first - from) * 8, (size_t) n * 8);
+        std::memcpy(&q.b[(size_t) first], src + count * 8 + (first - from) * 8, (size_t) n * 8);
+        q.kv_bytes = std::max(q.kv_bytes, need * kv_bytes_per_tok);
+    }
+    bool holds_seq(int s, const std::vector<int32_t>& ids) const {
+        const SeqState& q = seqs[(size_t) s];
+        if (q.at != (int64_t) ids.size() || q.a.size() < ids.size()) return false;
+        uint64_t x = 1;
+        for (size_t i = 0; i < ids.size(); ++i)
+            if (q.a[i] != (x = mix(x, ids[i])) || q.b[i] != (uint64_t) ids[i]) return false;
+        return q.h == x;
+    }
+    bool holds(const std::vector<int32_t>& ids) const { return holds_seq(cur_seq, ids); }
+};
+
+static_assert(!strata::poly::detail::HasMultiSeqApi<Fake>::value, "Fake stays single-seq");
+static_assert(strata::poly::detail::HasMultiSeqApi<MultiSeqFakeEngine>::value, "MultiSeqFakeEngine exposes multi-seq");
+static_assert(strata::poly::detail::HasReleaseKv<MultiSeqFakeEngine>::value, "MultiSeqFakeEngine exposes release_kv");
+
+void multi_resident_gpu_seq_pool_tests() {
+    auto ask_multi = [](MultiSeqFakeEngine& e, Conversations<MultiSeqFakeEngine>& kept, std::vector<int32_t>& ids,
+                        int reply = 3, int64_t turn = -1, int64_t prefix = -1, bool allow_exact = false,
+                        bool ephemeral = false) -> int64_t {
+        const int64_t n = (int64_t) ids.size();
+        const int64_t from = kept.resume(ids, allow_exact, ephemeral);
+        if (from < 0) return -1;
+        if (allow_exact && ephemeral && from == n) return from;
+        kept.turn_at(turn);
+        if (prefix > 0 && prefix < n) kept.prefix_at(prefix);
+        check(e.bound() == kept.cur_gpu_seq(), "multi-res: engine bound matches cur_gpu_seq");
+        check(e.pos() == from, "multi-res: engine pos matches resumed position");
+        for (int64_t i = from; i < n;) {
+            const bool last = (i == n - 1);
+            const int64_t room = std::min<int64_t>(n - 1 - i, 256);
+            const int64_t m = last ? 1 : kept.until_checkpoint(i, room);
+            kept.before(i, last);
+            e.eval(ids.data() + i, m);
+            kept.read(ids.data() + i, m);
+            i += m;
+        }
+        kept.prompt_was(n);
+        if (ephemeral) kept.mark_cur_ephemeral(true);
+        for (int r = 0; r < reply; ++r) {
+            const int32_t tok = 900000 + (int32_t) (e.pos() & 0xFFFF) + r;
+            e.eval(&tok, 1);
+            kept.read(&tok, 1);
+            ids.push_back(tok);
+        }
+        check(e.holds(ids), "multi-res: bit-exact engine state after ask");
+        check(kept.seq() == ids, "multi-res: kept.seq() matches ids");
+        return from;
+    };
+
+    // 1. Multi-resident A <-> B <-> C interleaving (gpu_resident_max = 7): 0 save_rows, 0 load_rows, O(1) bind, exact parity.
+    {
+        MultiSeqFakeEngine eng(7);
+        CacheOptions o;
+        o.checkpoints = 6;
+        o.every = 512;
+        o.park_mib = 64;
+        o.park_slots = 4;
+        o.park_min = 256;
+        o.gpu_resident_max = 7;
+        Conversations<MultiSeqFakeEngine> kept(eng, o);
+        check(kept.multi_gpu_enabled() && kept.gpu_resident_max() == 7, "multi-1: enabled with cap 7");
+
+        std::vector<int32_t> a = text(101, 600);
+        std::vector<int32_t> b = text(202, 700);
+        std::vector<int32_t> c = text(303, 650);
+        check(ask_multi(eng, kept, a, 4) == 0, "multi-1: cold A");
+        const int seq_a = kept.cur_gpu_seq();
+        check(ask_multi(eng, kept, b, 4) == 0, "multi-1: cold B");
+        const int seq_b = kept.cur_gpu_seq();
+        check(ask_multi(eng, kept, c, 4) == 0, "multi-1: cold C");
+        const int seq_c = kept.cur_gpu_seq();
+        check(seq_a != seq_b && seq_b != seq_c && seq_a != seq_c, "multi-1: A, B, C occupy distinct physical GPU seqs");
+        check(eng.save_rows_calls == 0 && eng.load_rows_calls == 0, "multi-1: 0 save_rows / 0 load_rows on cold A/B/C");
+        check(kept.parked() == 0 && kept.gpu_resident_count() == 3, "multi-1: 0 parked in RAM, 3 GPU-resident");
+
+        // Interleave follow-up turns across A <-> B <-> C <-> A: exact end-of-sequence GPU continuation!
+        for (int round = 0; round < 3; ++round) {
+            const int64_t len_a = (int64_t) a.size();
+            a = a + text(1000 + round, 20);
+            check(ask_multi(eng, kept, a, 3) == len_a, "multi-1: A continues directly from GPU tip");
+            check(kept.cur_gpu_seq() == seq_a, "multi-1: A stays pinned to seq_a");
+
+            const int64_t len_b = (int64_t) b.size();
+            b = b + text(2000 + round, 20);
+            check(ask_multi(eng, kept, b, 3) == len_b, "multi-1: B continues directly from GPU tip");
+            check(kept.cur_gpu_seq() == seq_b, "multi-1: B stays pinned to seq_b");
+
+            const int64_t len_c = (int64_t) c.size();
+            c = c + text(3000 + round, 20);
+            check(ask_multi(eng, kept, c, 3) == len_c, "multi-1: C continues directly from GPU tip");
+            check(kept.cur_gpu_seq() == seq_c, "multi-1: C stays pinned to seq_c");
+        }
+        check(eng.save_rows_calls == 0 && eng.load_rows_calls == 0, "multi-1: 0 save_rows / 0 load_rows across interleaving");
+        check(eng.holds_seq(seq_a, a) && eng.holds_seq(seq_b, b) && eng.holds_seq(seq_c, c),
+              "multi-1: all 3 physical sequences remain bit-exact simultaneously");
+    }
+
+    // 2. Short background request (< park_min) & ephemeral warmup protection: Tier 1/2 evicted before Tier 3 LRU.
+    {
+        MultiSeqFakeEngine eng(3);
+        CacheOptions o;
+        o.checkpoints = 4;
+        o.every = 4096;
+        o.park_mib = 0;    // RAM parking disabled so any Tier 3 eviction of long_a would be permanent (or refused for ephemeral)
+        o.park_slots = 2;
+        o.park_min = 1024;
+        o.gpu_resident_max = 3;
+        Conversations<MultiSeqFakeEngine> kept(eng, o);
+
+        // Slot 0: long protected dialog (>= 8192 tokens)
+        std::vector<int32_t> long_a = text(401, 9000);
+        check(ask_multi(eng, kept, long_a, 2) == 0, "multi-2: load long 9K dialog A");
+        const int seq_long_a = kept.cur_gpu_seq();
+
+        // Slot 1: short background request (< park_min = 1024)
+        std::vector<int32_t> short_bg = text(402, 200);
+        check(ask_multi(eng, kept, short_bg, 1) == 0, "multi-2: load short background request");
+        const int seq_short = kept.cur_gpu_seq();
+
+        // Slot 2: ephemeral warmup
+        std::vector<int32_t> eph = text(403, 1500);
+        check(ask_multi(eng, kept, eph, 0, -1, -1, true, /*ephemeral=*/true) == 0, "multi-2: load ephemeral warmup");
+        const int seq_eph = kept.cur_gpu_seq();
+        check(kept.gpu_resident_count() == 3, "multi-2: all 3 GPU slots filled");
+
+        // Next real dialog arrives -> must evict Tier 1 (ephemeral seq_eph), NOT older long_a!
+        std::vector<int32_t> long_b = text(404, 9000);
+        check(ask_multi(eng, kept, long_b, 2) == 0, "multi-2: long B replaces Tier 1 ephemeral");
+        check(kept.cur_gpu_seq() == seq_eph, "multi-2: Tier 1 ephemeral evicted first");
+        check(kept.best_resident_seq_for(long_a, true) == seq_long_a, "multi-2: long A still GPU-resident");
+
+        // Another real dialog arrives -> must evict Tier 2 (short_bg seq_short), NOT older long_a!
+        std::vector<int32_t> long_c = text(405, 9000);
+        check(ask_multi(eng, kept, long_c, 2) == 0, "multi-2: long C replaces Tier 2 short request");
+        check(kept.cur_gpu_seq() == seq_short, "multi-2: Tier 2 short evicted before Tier 3 LRU long A");
+        check(kept.best_resident_seq_for(long_a, true) == seq_long_a, "multi-2: long A STILL GPU-resident");
+
+        // Now all 3 slots hold 9K protected dialogs and park_mib == 0 -> ephemeral warmup MUST be refused (-1)!
+        std::vector<int32_t> eph2 = text(406, 500);
+        check(kept.resume(eph2, /*allow_exact=*/true, /*ephemeral=*/true) == -1,
+              "multi-2: ephemeral warmup refused instead of evicting protected 9K resident slots");
+        check(kept.best_resident_seq_for(long_a, true) == seq_long_a, "multi-2: long A untouched after ephemeral refusal");
+    }
+
+    // 3. Overflow (> 7 sessions): 8th session evicts LRU idle GPU seq to Host RAM (parked() == 1); returning restores bit-for-bit.
+    {
+        MultiSeqFakeEngine eng(7);
+        CacheOptions o;
+        o.checkpoints = 4;
+        o.every = 512;
+        o.park_mib = 64;
+        o.park_slots = 4;
+        o.park_min = 256;
+        o.gpu_resident_max = 7;
+        Conversations<MultiSeqFakeEngine> kept(eng, o);
+
+        std::vector<std::vector<int32_t>> rooms(8);
+        for (int r = 0; r < 7; ++r) {
+            rooms[(size_t) r] = text(500 + r, 600);
+            check(ask_multi(eng, kept, rooms[(size_t) r], 2) == 0, "multi-3: fill 7 GPU slots");
+        }
+        check(kept.gpu_resident_count() == 7 && kept.parked() == 0 && eng.save_rows_calls == 0,
+              "multi-3: 7 GPU-resident, 0 parked in RAM");
+
+        // 8th session overflows -> LRU room 0 is parked to Host RAM!
+        rooms[7] = text(507, 600);
+        check(ask_multi(eng, kept, rooms[7], 2) == 0, "multi-3: 8th room triggers LRU park to RAM");
+        check(kept.gpu_resident_count() == 7 && kept.parked() == 1 && eng.save_rows_calls == 1,
+              "multi-3: 7 GPU-resident + 1 RAM-parked");
+        check(kept.best_resident_seq_for(rooms[0], true) == -1, "multi-3: room 0 moved out of GPU");
+        for (int r = 1; r <= 7; ++r)
+            check(kept.best_resident_seq_for(rooms[(size_t) r], true) >= 0, "multi-3: rooms 1..7 remain on GPU");
+
+        // Return to room 0 -> restores from RAM (evicting LRU room 1 to RAM), bit-exact!
+        const int64_t r0_mark = 599;   // last prompt checkpoint before reply tokens
+        rooms[0] = rooms[0] + text(590, 20);
+        const int64_t got0 = ask_multi(eng, kept, rooms[0], 2);
+        check(got0 == r0_mark, "multi-3: room 0 restored from RAM checkpoint");
+        check(eng.load_rows_calls >= 1, "multi-3: load_rows called for RAM restore");
+        check(kept.gpu_resident_count() == 7 && kept.parked() == 1,
+              "multi-3: room 0 back on GPU + rooms 2..7 still on GPU (room 1 parked)");
+        // Rooms 2..7 still hit directly on GPU with 0 extra load_rows!
+        const int64_t loads_before = eng.load_rows_calls;
+        const int64_t saves_before = eng.save_rows_calls;
+        const int64_t len6 = (int64_t) rooms[6].size();
+        rooms[6] = rooms[6] + text(596, 15);
+        check(ask_multi(eng, kept, rooms[6], 2) == len6, "multi-3: room 6 still GPU-resident after overflow restore");
+        check(eng.load_rows_calls == loads_before && eng.save_rows_calls == saves_before,
+              "multi-3: zero RAM I/O for remaining GPU-resident room");
+    }
+
+    // 4. lock_cur_for_batch() / unlock_from_batch(): preserves marks (turn_at, prefix_at), exact continuation,
+    //    thinking-stripped in-place rollback (hdr_match == true -> 0 save_rows), divergent sibling branches (hdr_match == false).
+    {
+        MultiSeqFakeEngine eng(7);
+        CacheOptions o;
+        o.checkpoints = 6;
+        o.every = 512;
+        o.park_mib = 64;
+        o.park_slots = 4;
+        o.park_min = 256;
+        o.gpu_resident_max = 7;
+        Conversations<MultiSeqFakeEngine> kept(eng, o);
+
+        // Prompt with prefix_at=300 and turn_at=580, header tokens [777, 888] at 580..581 (assistant opener).
+        std::vector<int32_t> p = text(601, 580);
+        p.push_back(777);   // <|im_start|>
+        p.push_back(888);   // assistant
+        for (int k = 0; k < 18; ++k) p.push_back(6100 + k);   // prompt length = 600
+        check(ask_multi(eng, kept, p, 0, /*turn=*/580, /*prefix=*/300) == 0, "multi-4: initial prefill with turn_at=580");
+        const int locked_seq = kept.lock_cur_for_batch();
+        check(kept.cur_gpu_seq() != locked_seq, "multi-4: lock_cur_for_batch detaches cur_ to another seq");
+        check(kept.best_resident_seq_for(p, true) == -1, "multi-4: locked seq invisible to resume/best_resident_seq_for");
+        check(kept.max_reach(p, true) == 0, "multi-4: locked seq skipped by max_reach");
+
+        // Simulate batch decode on locked_seq (+10 tokens)
+        eng.bind(locked_seq);
+        std::vector<int32_t> held = p;
+        for (int k = 0; k < 10; ++k) {
+            const int32_t tok = 6200 + k;
+            eng.eval(&tok, 1);
+            held.push_back(tok);
+        }
+        eng.bind(kept.cur_gpu_seq());
+        check(kept.seq().empty(), "multi-4: cur_ parked on empty FREE seq while batch is active");
+        kept.unlock_from_batch(locked_seq, held, /*incomplete=*/false);
+        check(kept.cur_gpu_seq() == locked_seq && eng.bound() == locked_seq && kept.seq() == held,
+              "multi-4: unlock_from_batch re-attaches empty cur_ when no prefill seq is protected");
+        check(kept.pin_current("post_unlock_pin", /*resident=*/true) ==
+                  Conversations<MultiSeqFakeEngine>::Restored::ok,
+              "multi-4: immediate pin_current succeeds after unlock_from_batch re-attaches cur_");
+        check(kept.best_resident_seq_for(held, true) == locked_seq, "multi-4: unlocked seq visible on GPU");
+
+        // Verify unlock_from_batch does NOT disturb empty cur_ while ScopedProtectGpuSeq is active (between()).
+        {
+            const int re_locked = kept.lock_cur_for_batch();
+            const int empty_cur_seq = kept.cur_gpu_seq();
+            check(empty_cur_seq != re_locked && kept.seq().empty(),
+                  "multi-4: re-locked seq detaches cur_ to empty FREE seq");
+            {
+                Conversations<MultiSeqFakeEngine>::ScopedProtectGpuSeq guard(kept, empty_cur_seq);
+                kept.unlock_from_batch(re_locked, held, /*incomplete=*/false);
+                check(kept.cur_gpu_seq() == empty_cur_seq && eng.bound() == empty_cur_seq && kept.seq().empty(),
+                      "multi-4: unlock_from_batch does not disturb cur_ while ScopedProtectGpuSeq is active");
+            }
+        }
+
+        // 4a. Exact continuation hits len(held) directly on GPU with 0 save_rows!
+        std::vector<int32_t> exact_next = held + text(630, 12);
+        const int64_t saves0 = eng.save_rows_calls;
+        check(ask_multi(eng, kept, exact_next, 2, /*turn=*/610) == (int64_t) held.size(),
+              "multi-4a: exact continuation hits len(held) directly on GPU");
+        check(kept.cur_gpu_seq() == locked_seq && eng.save_rows_calls == saves0,
+              "multi-4a: stayed on locked_seq with 0 save_rows");
+
+        // Re-lock and unlock with a fresh turn_at=620, header [777, 888]
+        std::vector<int32_t> p2(held.begin(), held.begin() + 600);
+        p2.push_back(777);
+        p2.push_back(888);
+        for (int k = 0; k < 18; ++k) p2.push_back(6400 + k);   // len 620
+        // Build clean conversation B to test thinking-stripped turn_at rollback vs divergent sibling.
+        std::vector<int32_t> conv_b = text(650, 580);
+        conv_b.push_back(777);
+        conv_b.push_back(888);
+        for (int k = 0; k < 18; ++k) conv_b.push_back(6500 + k);   // len 600, turn_at=580
+        check(ask_multi(eng, kept, conv_b, 0, /*turn=*/580) == 0, "multi-4b: prefill conv B with turn_at=580");
+        const int seq_b = kept.lock_cur_for_batch();
+        eng.bind(seq_b);
+        std::vector<int32_t> held_b = conv_b;
+        for (int k = 0; k < 8; ++k) {
+            const int32_t tok = 6600 + k;
+            eng.eval(&tok, 1);
+            held_b.push_back(tok);
+        }
+        eng.bind(kept.cur_gpu_seq());
+        kept.unlock_from_batch(seq_b, held_b, false);
+
+        // 4b. Thinking-stripped next turn: matches up to turn_at=580 + header [777, 888], then differs -> IN-PLACE rollback!
+        std::vector<int32_t> stripped(conv_b.begin(), conv_b.begin() + 580);
+        stripped.push_back(777);
+        stripped.push_back(888);
+        for (int k = 0; k < 25; ++k) stripped.push_back(6700 + k);
+        const int64_t saves_before_strip = eng.save_rows_calls;
+        check(ask_multi(eng, kept, stripped, 2, /*turn=*/590) == 580,
+              "multi-4b: thinking-stripped rollback hits preserved turn_at=580");
+        check(kept.cur_gpu_seq() == seq_b && eng.save_rows_calls == saves_before_strip && kept.parked() == 0,
+              "multi-4b: confirmed hdr_match rolled back in-place with 0 save_rows / 0 park");
+
+        // 4c. Divergent sibling (same opener 777, DIFFERENT role 999 != 888 at turn_at=590) -> MUST branch (park parent)!
+        std::vector<int32_t> conv_c = text(680, 580);
+        conv_c.push_back(777);
+        conv_c.push_back(888);
+        for (int k = 0; k < 18; ++k) conv_c.push_back(6800 + k);
+        check(ask_multi(eng, kept, conv_c, 2, /*turn=*/580) == 0, "multi-4c: prefill conv C with turn_at=580");
+        std::vector<int32_t> sibling(conv_c.begin(), conv_c.begin() + 580);
+        sibling.push_back(777);
+        sibling.push_back(999);   // different role token -> hdr_match == false!
+        for (int k = 0; k < 25; ++k) sibling.push_back(6900 + k);
+        const int64_t saves_before_sib = eng.save_rows_calls;
+        check(ask_multi(eng, kept, sibling, 2) == 580, "multi-4c: divergent sibling hits turn_at=580");
+        check(eng.save_rows_calls > saves_before_sib && kept.parked() == 1,
+              "multi-4c: divergent sibling (!hdr_match) branched and parked parent to RAM");
+    }
+
+    // 5. drop_gpu_seq() (BasinKvBlockLost) and drop_all() (cvec switch): invariants stay 100% intact.
+    {
+        MultiSeqFakeEngine eng(7);
+        CacheOptions o;
+        o.checkpoints = 4;
+        o.every = 512;
+        o.park_mib = 64;
+        o.park_slots = 4;
+        o.park_min = 256;
+        o.gpu_resident_max = 7;
+        Conversations<MultiSeqFakeEngine> kept(eng, o);
+
+        std::vector<int32_t> a = text(701, 600);
+        std::vector<int32_t> b = text(702, 600);
+        std::vector<int32_t> c = text(703, 600);
+        ask_multi(eng, kept, a, 2);
+        const int seq_a = kept.cur_gpu_seq();
+        ask_multi(eng, kept, b, 2);
+        const int seq_b = kept.cur_gpu_seq();
+        ask_multi(eng, kept, c, 2);
+        const int seq_c = kept.cur_gpu_seq();
+
+        // Drop non-cur seq_a and cur seq_c
+        kept.drop_gpu_seq(seq_a);
+        eng.bind(seq_a);
+        eng.reset();
+        eng.bind(kept.cur_gpu_seq());
+        check(kept.best_resident_seq_for(a, true) == -1 && kept.best_resident_seq_for(b, true) == seq_b,
+              "multi-5: drop_gpu_seq(non-cur) drops only seq_a");
+        kept.drop_gpu_seq(seq_c);
+        eng.bind(seq_c);
+        eng.reset();
+        check(kept.cur_gpu_seq() == seq_c && kept.seq().empty(), "multi-5: drop_gpu_seq(cur) keeps cur_ bound to seq_c");
+        check(kept.best_resident_seq_for(b, true) == seq_b, "multi-5: seq_b unaffected");
+
+        // drop_all() resets cleanly to seq 0
+        kept.drop_all();
+        for (int s = 0; s < eng.sequences(); ++s) {
+            eng.bind(s);
+            eng.reset();
+        }
+        eng.bind(kept.cur_gpu_seq());
+        check(kept.cur_gpu_seq() == 0 && kept.gpu_resident_count() == 0 && kept.parked() == 0,
+              "multi-5: drop_all resets cur_gpu_seq=0 and clears all slots");
+        std::vector<int32_t> d = text(704, 600);
+        check(ask_multi(eng, kept, d, 2) == 0 && kept.cur_gpu_seq() == 0,
+              "multi-5: fresh conversation works cleanly after drop_all");
+    }
+
+    // 6. evict_idle_gpu_for_vram(need, protect_seq): LRU order, release_kv(), respects protect_seq, batch_locked,
+    //    re-entrancy, and ephemeral_guard_.
+    {
+        MultiSeqFakeEngine eng(7);
+        CacheOptions o;
+        o.checkpoints = 4;
+        o.every = 512;
+        o.park_mib = 64;
+        o.park_slots = 4;
+        o.park_min = 256;
+        o.gpu_resident_max = 7;
+        Conversations<MultiSeqFakeEngine> kept(eng, o);
+
+        std::vector<int32_t> s0 = text(801, 500);   // oldest idle (500 KiB KV)
+        std::vector<int32_t> s1 = text(802, 500);   // batch_locked!
+        std::vector<int32_t> s2 = text(803, 500);   // protected!
+        std::vector<int32_t> s3 = text(804, 500);   // newest idle
+        ask_multi(eng, kept, s0, 0);
+        const int seq0 = kept.cur_gpu_seq();
+        ask_multi(eng, kept, s1, 0);
+        const int seq1 = kept.lock_cur_for_batch();
+        ask_multi(eng, kept, s2, 0);
+        const int seq2 = kept.cur_gpu_seq();
+        ask_multi(eng, kept, s3, 0);
+        const int seq3 = kept.cur_gpu_seq();
+
+        // Test re-entrancy guard inside release_kv callback
+        size_t reentrant_ret = 999;
+        eng.on_release_kv_hook = [&]() {
+            reentrant_ret = kept.evict_idle_gpu_for_vram(SIZE_MAX, seq2);
+        };
+        // Need 400 KiB while protecting seq2 -> should evict ONLY oldest idle seq0 (500 KiB >= 400 KiB),
+        // keeping batch_locked seq1, protected seq2, and newer idle seq3!
+        const int orig_bound = eng.bound();
+        const size_t freed1 = kept.evict_idle_gpu_for_vram(400 * 1024, seq2);
+        eng.on_release_kv_hook = nullptr;
+        check(freed1 == 500 * 1024, "multi-6: freed exact KV bytes of oldest idle seq0");
+        check(eng.seqs[(size_t) seq0].kv_bytes == 0, "multi-6: oldest idle seq0 KV released");
+        check(reentrant_ret == 0, "multi-6: re-entrant evict_idle_gpu_for_vram returns 0");
+        check(eng.bound() == orig_bound, "multi-6: engine bound restored after evict_idle_gpu_for_vram");
+        check(kept.best_resident_seq_for(s0, true) == -1, "multi-6: seq0 evicted");
+        check(kept.best_resident_seq_for(s2, true) == seq2, "multi-6: protected seq2 preserved");
+        check(kept.best_resident_seq_for(s3, true) == seq3, "multi-6: newer idle seq3 preserved when deficit met");
+        check(eng.holds_seq(seq1, s1), "multi-6: batch_locked seq1 untouched");
+
+        // Suppressed under ScopedSuppressKvReclaim
+        {
+            Conversations<MultiSeqFakeEngine>::ScopedSuppressKvReclaim sup(kept, true);
+            check(kept.evict_idle_gpu_for_vram(SIZE_MAX, seq2) == 0,
+                  "multi-6: ScopedSuppressKvReclaim blocks GPU KV eviction");
+        }
+        // Evicting remaining with protect_seq=seq2 evicts seq3, still preserving seq2 and batch_locked seq1!
+        const size_t freed2 = kept.evict_idle_gpu_for_vram(SIZE_MAX, seq2);
+        check(freed2 == 500 * 1024, "multi-6: evicted remaining idle seq3");
+        check(kept.best_resident_seq_for(s2, true) == seq2 && eng.holds_seq(seq1, s1),
+              "multi-6: protect_seq and batch_locked remain intact");
+        kept.unlock_from_batch(seq1, s1, false);
+
+        // 6b. evict_one_idle_gpu_for_paged_pool() evicts strictly 1 victim at a time (Tier 1 -> Tier 2 -> Tier 3 LRU),
+        // honoring protect_seq, ScopedProtectGpuSeq, and batch_locked.
+        {
+            MultiSeqFakeEngine peng(7);
+            CacheOptions po;
+            po.checkpoints = 4;
+            po.every = 512;
+            po.park_mib = 64;
+            po.park_slots = 4;
+            po.park_min = 400;
+            po.gpu_resident_max = 7;
+            Conversations<MultiSeqFakeEngine> pkept(peng, po);
+
+            std::vector<int32_t> p_lru = text(820, 600);    // Tier 3 oldest
+            std::vector<int32_t> p_short = text(821, 200);  // Tier 2 (< park_min=400)
+            std::vector<int32_t> p_eph = text(822, 500);    // Tier 1 (ephemeral)
+            std::vector<int32_t> p_prot = text(823, 600);   // protected by ScopedProtectGpuSeq
+            std::vector<int32_t> p_lock = text(824, 600);   // batch_locked
+            std::vector<int32_t> p_new = text(825, 600);    // Tier 3 newest (protect_seq arg)
+
+            ask_multi(peng, pkept, p_lru, 0);
+            const int ps_lru = pkept.cur_gpu_seq();
+            ask_multi(peng, pkept, p_short, 0);
+            const int ps_short = pkept.cur_gpu_seq();
+            ask_multi(peng, pkept, p_eph, 0, -1, -1, /*allow_exact=*/false, /*ephemeral=*/true);
+            const int ps_eph = pkept.cur_gpu_seq();
+            ask_multi(peng, pkept, p_prot, 0);
+            const int ps_prot = pkept.cur_gpu_seq();
+            ask_multi(peng, pkept, p_lock, 0);
+            const int ps_lock = pkept.lock_cur_for_batch();
+            ask_multi(peng, pkept, p_new, 0);
+            const int ps_new = pkept.cur_gpu_seq();
+
+            Conversations<MultiSeqFakeEngine>::ScopedProtectGpuSeq guard(pkept, ps_prot);
+            // 1st call: evicts ONLY Tier 1 ephemeral (ps_eph)
+            check(pkept.evict_one_idle_gpu_for_paged_pool(ps_new) == 1, "multi-6b: evicts 1st victim (Tier 1)");
+            check(pkept.best_resident_seq_for(p_eph, true) == -1 && pkept.best_resident_seq_for(p_short, true) == ps_short &&
+                      pkept.best_resident_seq_for(p_lru, true) == ps_lru,
+                  "multi-6b: only Tier 1 ephemeral evicted on 1st call");
+            // 2nd call: evicts ONLY Tier 2 short (ps_short)
+            check(pkept.evict_one_idle_gpu_for_paged_pool(ps_new) == 1, "multi-6b: evicts 2nd victim (Tier 2)");
+            check(pkept.best_resident_seq_for(p_short, true) == -1 && pkept.best_resident_seq_for(p_lru, true) == ps_lru,
+                  "multi-6b: only Tier 2 short evicted on 2nd call");
+            // 3rd call: evicts ONLY Tier 3 LRU (ps_lru)
+            check(pkept.evict_one_idle_gpu_for_paged_pool(ps_new) == 1, "multi-6b: evicts 3rd victim (Tier 3 LRU)");
+            check(pkept.best_resident_seq_for(p_lru, true) == -1, "multi-6b: Tier 3 LRU evicted on 3rd call");
+            // 4th call: only ps_new (protect_seq), ps_prot (ScopedProtectGpuSeq), ps_lock (batch_locked) remain -> 0!
+            check(pkept.evict_one_idle_gpu_for_paged_pool(ps_new) == 0,
+                  "multi-6b: returns 0 when only protect_seq, ScopedProtectGpuSeq, and batch_locked remain");
+            check(pkept.best_resident_seq_for(p_new, true) == ps_new &&
+                      pkept.best_resident_seq_for(p_prot, true) == ps_prot && peng.holds_seq(ps_lock, p_lock),
+                  "multi-6b: protected and locked seqs completely untouched");
+            check(ps_eph >= 0 && ps_short >= 0 && ps_lru >= 0, "multi-6b: victim seq indices valid");
+            pkept.unlock_from_batch(ps_lock, p_lock, false);
+        }
+
+        // 6c. Tier -1 reaping: FREE and empty-unlocked sequences holding grown KV memory (reset without release_kv)
+        // are reaped via release_kv() BEFORE touching any live GPU-resident conversation (and even when no live
+        // victims exist).
+        {
+            MultiSeqFakeEngine reng(4);
+            CacheOptions ro;
+            ro.checkpoints = 4;
+            ro.every = 512;
+            ro.park_mib = 64;
+            ro.park_slots = 4;
+            ro.park_min = 256;
+            ro.gpu_resident_max = 4;
+            Conversations<MultiSeqFakeEngine> rkept(reng, ro);
+
+            std::vector<int32_t> live_a = text(840, 500);     // 500 KiB live resident
+            std::vector<int32_t> dropped_b = text(841, 600);  // 600 KiB -> dropped to FREE (kv_bytes retained!)
+            std::vector<int32_t> live_c = text(842, 500);     // 500 KiB active protected
+            ask_multi(reng, rkept, live_a, 0);
+            const int sa = rkept.cur_gpu_seq();
+            ask_multi(reng, rkept, dropped_b, 0);
+            const int sb = rkept.cur_gpu_seq();
+            ask_multi(reng, rkept, live_c, 0);
+            const int sc = rkept.cur_gpu_seq();
+
+            // Simulate end_slot() / drop_gpu_seq() + reset() WITHOUT release_kv(): sb is now FREE with 600 KiB grown KV!
+            rkept.drop_gpu_seq(sb);
+            reng.bind(sb);
+            reng.reset();
+            reng.bind(sc);
+            check(reng.seqs[(size_t) sb].kv_bytes == 600 * 1024, "multi-6c: FREE seq retains grown KV before reclaim");
+
+            // Request 500 KiB while protecting sc -> must reap FREE seq sb (600 KiB) and keep live_a untouched!
+            const size_t got = rkept.evict_idle_gpu_for_vram(500 * 1024, sc);
+            check(got == 600 * 1024, "multi-6c: Tier -1 reaped exact 600 KiB from FREE seq");
+            check(reng.seqs[(size_t) sb].kv_bytes == 0, "multi-6c: FREE seq KV released");
+            check(rkept.best_resident_seq_for(live_a, true) == sa && reng.holds_seq(sa, live_a),
+                  "multi-6c: live GPU-resident conversation A untouched when Tier -1 met deficit");
+            check(reng.bound() == sc, "multi-6c: bound restored to sc");
+
+            // Also verify Tier -1 works when NO live victims remain (only protected sc + empty-unlocked seq with KV).
+            rkept.drop_gpu_seq(sa);
+            reng.bind(sa);
+            reng.reset();
+            reng.bind(sc);
+            check(reng.seqs[(size_t) sa].kv_bytes == 500 * 1024, "multi-6c: second FREE seq holds 500 KiB");
+            const size_t got2 = rkept.evict_idle_gpu_for_vram(200 * 1024, sc);
+            check(got2 == 500 * 1024 && reng.seqs[(size_t) sa].kv_bytes == 0,
+                  "multi-6c: Tier -1 reaps FREE seq even when no live victims exist");
+            check(rkept.best_resident_seq_for(live_c, true) == sc, "multi-6c: protected sc untouched");
+        }
+
+        // 6d. evict_one_idle_gpu_for_paged_pool() parks Tier 2 long victims to Host RAM (when park_mib > 0) before
+        // resetting/releasing their GPU sequence so a subsequent resume() restores from RAM instead of cold re-prefill,
+        // while dropping Tier 0 (ephemeral) and Tier 1 (short < park_min) directly, and falling back to drop when park_mib == 0.
+        {
+            MultiSeqFakeEngine peng(5);
+            CacheOptions po;
+            po.checkpoints = 4;
+            po.every = 512;
+            po.park_mib = 64;
+            po.park_slots = 4;
+            po.park_min = 400;
+            po.gpu_resident_max = 5;
+            Conversations<MultiSeqFakeEngine> pkept(peng, po);
+
+            std::vector<int32_t> long_a = text(860, 600);   // Tier 2 (>= park_min=400), last mark at 599
+            std::vector<int32_t> short_b = text(861, 200);  // Tier 1 (< park_min=400)
+            std::vector<int32_t> eph_c = text(862, 500);    // Tier 0 (ephemeral)
+            std::vector<int32_t> active_d = text(863, 600); // protected active seq
+            ask_multi(peng, pkept, long_a, 0);
+            const int sa = pkept.cur_gpu_seq();
+            ask_multi(peng, pkept, short_b, 0);
+            const int sb = pkept.cur_gpu_seq();
+            ask_multi(peng, pkept, eph_c, 0, -1, -1, /*allow_exact=*/false, /*ephemeral=*/true);
+            const int sc = pkept.cur_gpu_seq();
+            ask_multi(peng, pkept, active_d, 0);
+            const int sd = pkept.cur_gpu_seq();
+
+            // 1st eviction: Tier 0 ephemeral dropped directly (no RAM park)
+            check(pkept.evict_one_idle_gpu_for_paged_pool(sd) == 1, "multi-6d: 1st eviction drops Tier 0 ephemeral");
+            check(pkept.parked() == 0 && peng.save_rows_calls == 0 && peng.seqs[(size_t) sc].kv_bytes == 0,
+                  "multi-6d: Tier 0 ephemeral dropped without parking to RAM");
+            // 2nd eviction: Tier 1 short dropped directly (no RAM park)
+            check(pkept.evict_one_idle_gpu_for_paged_pool(sd) == 1, "multi-6d: 2nd eviction drops Tier 1 short");
+            check(pkept.parked() == 0 && peng.save_rows_calls == 0 && peng.seqs[(size_t) sb].kv_bytes == 0,
+                  "multi-6d: Tier 1 short dropped without parking to RAM");
+            // 3rd eviction: Tier 2 long A is PARKED to Host RAM, then GPU seq reset + KV released!
+            check(pkept.evict_one_idle_gpu_for_paged_pool(sd) == 1, "multi-6d: 3rd eviction parks Tier 2 long A");
+            check(pkept.parked() == 1 && peng.save_rows_calls == 1,
+                  "multi-6d: Tier 2 long A parked to Host RAM before GPU reset");
+            check(pkept.best_resident_seq_for(long_a, true) == -1 && peng.seqs[(size_t) sa].kv_bytes == 0 &&
+                      peng.seqs[(size_t) sa].at == 0,
+                  "multi-6d: parked victim GPU seq detached, reset, and KV released");
+            check(peng.bound() == sd && pkept.cur_gpu_seq() == sd, "multi-6d: active bound/cur_ preserved");
+
+            // Resuming long A restores from Host RAM checkpoint (599) instead of cold re-prefill!
+            std::vector<int32_t> long_a_next = long_a + text(869, 20);
+            const int64_t got_a = ask_multi(peng, pkept, long_a_next, 0);
+            check(got_a == 599 && peng.load_rows_calls >= 1,
+                  "multi-6d: evicted Tier 2 long A restored bit-exact from Host RAM");
+
+            // Also verify protect_seq == -1 can park idle cur_ itself without breaking cur_ invariants!
+            const int cur_before_self_evict = pkept.cur_gpu_seq();
+            check(pkept.evict_one_idle_gpu_for_paged_pool(-1) == 1,
+                  "multi-6d: protect_seq=-1 can park oldest idle Tier 2 seq");
+            check(pkept.evict_one_idle_gpu_for_paged_pool(-1) == 1,
+                  "multi-6d: protect_seq=-1 can also park idle cur_ itself to RAM");
+            check(pkept.cur_gpu_seq() == cur_before_self_evict && pkept.seq().empty() && pkept.parked() == 2,
+                  "multi-6d: self-evicted cur_ stays on empty slot owning its seq while conversation is parked in RAM");
+            check(peng.seqs[(size_t) cur_before_self_evict].kv_bytes == 0,
+                  "multi-6d: self-evicted cur_ GPU KV released");
+
+            // With park_mib == 0, Tier 2 falls back cleanly to drop (0 parked, GPU KV still freed).
+            MultiSeqFakeEngine peng0(4);
+            CacheOptions po0 = po;
+            po0.park_mib = 0;
+            po0.gpu_resident_max = 4;
+            Conversations<MultiSeqFakeEngine> pkept0(peng0, po0);
+            std::vector<int32_t> l0 = text(870, 600);
+            std::vector<int32_t> l1 = text(871, 600);
+            ask_multi(peng0, pkept0, l0, 0);
+            const int s0 = pkept0.cur_gpu_seq();
+            ask_multi(peng0, pkept0, l1, 0);
+            const int s1 = pkept0.cur_gpu_seq();
+            check(pkept0.evict_one_idle_gpu_for_paged_pool(s1) == 1, "multi-6d: park_mib=0 still evicts Tier 2");
+            check(pkept0.parked() == 0 && peng0.save_rows_calls == 0 && peng0.seqs[(size_t) s0].kv_bytes == 0,
+                  "multi-6d: park_mib=0 falls back cleanly to drop");
+            std::vector<int32_t> l0_next = l0 + text(872, 10);
+            check(ask_multi(peng0, pkept0, l0_next, 0) == 0, "multi-6d: dropped seq cold-prefills when park_mib=0");
+        }
+
+        // 6e. evict_idle_gpu_for_vram(): allow_park_to_ram=true (discrete GPU) parks Tier 2 to Host RAM while
+        // allow_park_to_ram=false (unified memory) drops without allocating Host RAM blobs.
+        {
+            // Discrete GPU mode (allow_park_to_ram = true)
+            MultiSeqFakeEngine deng(4);
+            CacheOptions do_opt;
+            do_opt.checkpoints = 4;
+            do_opt.every = 512;
+            do_opt.park_mib = 64;
+            do_opt.park_slots = 4;
+            do_opt.park_min = 400;
+            do_opt.gpu_resident_max = 4;
+            Conversations<MultiSeqFakeEngine> dkept(deng, do_opt);
+            std::vector<int32_t> da = text(880, 600);
+            std::vector<int32_t> db = text(881, 600);
+            ask_multi(deng, dkept, da, 0);
+            const int dsa = dkept.cur_gpu_seq();
+            ask_multi(deng, dkept, db, 0);
+            const int dsb = dkept.cur_gpu_seq();
+
+            const size_t dfreed = dkept.evict_idle_gpu_for_vram(400 * 1024, dsb, /*release_kv=*/true,
+                                                                /*allow_park_to_ram=*/true);
+            check(dfreed == 600 * 1024 && deng.seqs[(size_t) dsa].kv_bytes == 0,
+                  "multi-6e: discrete VRAM reclaim frees exact GPU KV bytes");
+            check(dkept.parked() == 1 && deng.save_rows_calls == 1,
+                  "multi-6e: allow_park_to_ram=true parks Tier 2 long victim to Host RAM");
+            std::vector<int32_t> da_next = da + text(882, 15);
+            check(ask_multi(deng, dkept, da_next, 0) == 599 && deng.load_rows_calls >= 1,
+                  "multi-6e: discrete VRAM-evicted Tier 2 restores bit-exact from Host RAM");
+
+            // Unified memory mode (allow_park_to_ram = false)
+            MultiSeqFakeEngine ueng(4);
+            Conversations<MultiSeqFakeEngine> ukept(ueng, do_opt);
+            std::vector<int32_t> ua = text(885, 600);
+            std::vector<int32_t> ub = text(886, 600);
+            ask_multi(ueng, ukept, ua, 0);
+            const int usa = ukept.cur_gpu_seq();
+            ask_multi(ueng, ukept, ub, 0);
+            const int usb = ukept.cur_gpu_seq();
+
+            const size_t ufreed = ukept.evict_idle_gpu_for_vram(400 * 1024, usb, /*release_kv=*/true,
+                                                                /*allow_park_to_ram=*/false);
+            check(ufreed == 600 * 1024 && ueng.seqs[(size_t) usa].kv_bytes == 0,
+                  "multi-6e: unified-memory VRAM reclaim frees exact GPU KV bytes");
+            check(ukept.parked() == 0 && ukept.parked_bytes() == 0 && ueng.save_rows_calls == 0,
+                  "multi-6e: allow_park_to_ram=false drops without allocating Host RAM blobs");
+        }
+    }
+
+    // 7. acquire_seq_for_bco() + BYIELD (mark_cur_yielded + last_resumed_yielded_unread) + flush_to_disk().
+    {
+        MultiSeqFakeEngine eng(4);
+        int direct_flushes = 0;
+        std::vector<std::vector<int32_t>> flushed_seqs;
+        CacheOptions o;
+        o.checkpoints = 4;
+        o.every = 512;
+        o.park_mib = 64;
+        o.park_slots = 4;
+        o.park_min = 256;
+        o.gpu_resident_max = 4;
+        o.spill_disk_conv_direct = [&](const strata::poly::ConvSavedHeader&, uint64_t,
+                                       const std::vector<int32_t>& tokens,
+                                       const std::function<bool(const std::function<bool(const void*, size_t)>&)>& stream,
+                                       const std::vector<std::string>&) {
+            size_t total = 0;
+            const bool ok = stream([&](const void*, size_t n) {
+                total += n;
+                return true;
+            });
+            strata::poly::DiskConvSpillOutcome res;
+            if (ok && total > 0) {
+                ++direct_flushes;
+                flushed_seqs.push_back(tokens);
+                res.status = strata::poly::DiskConvSpillStatus::ready;
+                res.key = (uint64_t) direct_flushes;
+                res.path_utf8 = "/tmp/fake_multi_" + std::to_string(direct_flushes) + ".bin";
+            }
+            return res;
+        };
+        Conversations<MultiSeqFakeEngine> kept(eng, o);
+
+        // Prefill part of A and BYIELD it
+        std::vector<int32_t> a_part = text(901, 400);
+        ask_multi(eng, kept, a_part, 0);
+        const int seq_a = kept.cur_gpu_seq();
+        kept.mark_cur_yielded(1200);
+
+        // Prefill B on another GPU seq while A stays yielded on seq_a
+        std::vector<int32_t> b = text(902, 450);
+        ask_multi(eng, kept, b, 2);
+        const int seq_b = kept.cur_gpu_seq();
+        check(seq_b != seq_a, "multi-7: B got distinct seq while A stayed yielded on GPU");
+
+        // Verify acquire_seq_for_bco() exception safety: throwing inside reset() does not leak a batch_locked seq.
+        {
+            const int cur_before = kept.cur_gpu_seq();
+            eng.throw_on_reset = true;
+            bool threw = false;
+            try {
+                (void) kept.acquire_seq_for_bco({seq_a, seq_b});
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            eng.throw_on_reset = false;
+            check(threw, "multi-7b: injected reset exception propagated from acquire_seq_for_bco");
+            check(eng.bound() == cur_before && kept.cur_gpu_seq() == cur_before,
+                  "multi-7b: cur_gpu_seq and engine bound restored on acquire_seq_for_bco exception");
+            // The sequence can still be acquired cleanly on retry (proving it was NOT left batch_locked).
+            const int retry_bco = kept.acquire_seq_for_bco({seq_a, seq_b});
+            check(retry_bco >= 0 && retry_bco != seq_a && retry_bco != seq_b,
+                  "multi-7b: sequence remains unlocked and acquirable after exception");
+            kept.drop_gpu_seq(retry_bco);
+        }
+
+        // Acquire BCO seq excluding seq_a (main prompt's match)
+        const int bco_seq = kept.acquire_seq_for_bco({seq_a});
+        check(bco_seq >= 0 && bco_seq != seq_a && bco_seq != seq_b,
+              "multi-7: acquire_seq_for_bco avoids excluded seq_a and occupied seq_b");
+        check(eng.bound() == kept.cur_gpu_seq(), "multi-7: acquire_seq_for_bco restores binding to cur_gpu_seq");
+
+        // Resume A -> hits seq_a directly on GPU and restores yielded_unread == 1200!
+        std::vector<int32_t> a_full = a_part + text(903, 50);
+        const int64_t r_a = kept.resume(a_full);
+        check(r_a == (int64_t) a_part.size() && kept.cur_gpu_seq() == seq_a,
+              "multi-7: resumed yielded A directly on seq_a");
+        check(kept.last_resumed_yielded_unread() == 1200, "multi-7: last_resumed_yielded_unread preserved across BYIELD");
+        // Finish reading A
+        for (int64_t i = r_a; i < (int64_t) a_full.size(); ++i) {
+            kept.before(i, i + 1 == (int64_t) a_full.size());
+            eng.eval(&a_full[(size_t) i], 1);
+            kept.read(&a_full[(size_t) i], 1);
+        }
+        kept.prompt_was((int64_t) a_full.size());
+
+        // flush_to_disk() flushes BOTH GPU-resident conversations (A and B), skipping batch_locked bco_seq!
+        const auto fr = kept.flush_to_disk(/*timeout_ms=*/0, /*skip_current=*/false, /*drain_disk_tier=*/false);
+        check(fr.flushed == 2 && direct_flushes == 2,
+              "multi-7: flush_to_disk flushes all non-batch_locked GPU-resident conversations (A and B)");
+        check(eng.bound() == kept.cur_gpu_seq(), "multi-7: flush_to_disk restores active binding");
+        kept.drop_gpu_seq(bco_seq);
+    }
+
+    // 8. gpu_resident_max == 1 backward-compatibility test: strict legacy single-seq behavior on multi-seq engine.
+    {
+        MultiSeqFakeEngine eng(7);
+        CacheOptions o;
+        o.checkpoints = 4;
+        o.every = 512;
+        o.park_mib = 64;
+        o.park_slots = 4;
+        o.park_min = 256;
+        o.gpu_resident_max = 1;
+        Conversations<MultiSeqFakeEngine> kept(eng, o);
+        check(!kept.multi_gpu_enabled() && kept.gpu_resident_max() == 1 && kept.cur_gpu_seq() == 0,
+              "multi-8: gpu_resident_max==1 disables multi-resident pool");
+
+        std::vector<int32_t> a = text(950, 600);
+        std::vector<int32_t> b = text(951, 600);
+        check(ask_multi(eng, kept, a, 2) == 0 && kept.cur_gpu_seq() == 0, "multi-8: A runs on seq 0");
+        check(ask_multi(eng, kept, b, 2) == 0 && kept.cur_gpu_seq() == 0, "multi-8: B also runs on seq 0");
+        check(eng.bind_calls == 0 && eng.save_rows_calls == 1 && kept.parked() == 1,
+              "multi-8: legacy mode parks A to RAM and never binds other sequences");
+        check(kept.evict_idle_gpu_for_vram(SIZE_MAX, 0) == 0, "multi-8: GPU reclaim is a no-op when disabled");
+    }
+}
+
+struct MultiSeqKvCowFakeEngine : MultiSeqFakeEngine {
+    struct Slab {
+        int64_t pfx_len = 0;
+        size_t bytes = 0;
+        int cache_refs = 0;
+        int seq_refs = 0;
+        std::vector<uint64_t> a;
+        std::vector<uint64_t> b;
+    };
+    std::vector<uint64_t> seq_cow_id;
+    std::vector<int64_t> seq_cow_len;
+    std::unordered_map<uint64_t, Slab> slabs;
+    uint64_t next_slab_id = 1;
+    size_t live_slab_bytes = 0;
+    int64_t capture_calls = 0;
+    int64_t mount_calls = 0;
+
+    explicit MultiSeqKvCowFakeEngine(int n = 4)
+        : MultiSeqFakeEngine(n), seq_cow_id((size_t) n, 0), seq_cow_len((size_t) n, 0) {}
+
+    void maybe_free_slab(uint64_t id) {
+        auto it = slabs.find(id);
+        if (it == slabs.end()) return;
+        if (it->second.cache_refs <= 0 && it->second.seq_refs <= 0) {
+            live_slab_bytes -= std::min(live_slab_bytes, it->second.bytes);
+            slabs.erase(it);
+        }
+    }
+    void detach_seq_cow(int s) {
+        const uint64_t id = seq_cow_id[(size_t) s];
+        if (id == 0) return;
+        seq_cow_id[(size_t) s] = 0;
+        seq_cow_len[(size_t) s] = 0;
+        auto it = slabs.find(id);
+        if (it != slabs.end() && it->second.seq_refs > 0) {
+            --it->second.seq_refs;
+            maybe_free_slab(id);
+        }
+    }
+    void reset() {
+        detach_seq_cow(cur_seq);
+        MultiSeqFakeEngine::reset();
+    }
+    void copy_seq(int from, int to) {
+        check(from >= 0 && from < n_seqs && to >= 0 && to < n_seqs, "MultiSeqKvCowFakeEngine::copy_seq bounds");
+        if (from == to) return;
+        detach_seq_cow(to);
+        seqs[(size_t) to] = seqs[(size_t) from];
+        const uint64_t fid = seq_cow_id[(size_t) from];
+        if (fid != 0) {
+            auto it = slabs.find(fid);
+            check(it != slabs.end(), "copy_seq source slab live");
+            ++it->second.seq_refs;
+            seq_cow_id[(size_t) to] = fid;
+            seq_cow_len[(size_t) to] = seq_cow_len[(size_t) from];
+        }
+    }
+
+    bool supports_kv_cow_prefix() const { return true; }
+    int64_t kv_cow_idx_block() const { return 64; }
+    int64_t kv_cow_min_len() const { return 64; }
+    uint64_t kv_cow_bound_id() const { return seq_cow_id[(size_t) cur_seq]; }
+    int64_t kv_cow_bound_len() const { return seq_cow_len[(size_t) cur_seq]; }
+    bool has_kv_cow_prefix(uint64_t id) const {
+        auto it = slabs.find(id);
+        return it != slabs.end() && it->second.cache_refs > 0;
+    }
+    size_t kv_cow_prefix_bytes(uint64_t id) const {
+        auto it = slabs.find(id);
+        return it != slabs.end() ? it->second.bytes : 0;
+    }
+    size_t kv_cow_total_prefix_bytes() const { return live_slab_bytes; }
+    bool retain_kv_cow_prefix(uint64_t id) {
+        auto it = slabs.find(id);
+        if (it == slabs.end() || it->second.cache_refs <= 0) return false;
+        ++it->second.cache_refs;
+        return true;
+    }
+    void release_kv_cow_prefix(uint64_t id) {
+        auto it = slabs.find(id);
+        if (it == slabs.end()) return;
+        if (it->second.cache_refs > 0) --it->second.cache_refs;
+        maybe_free_slab(id);
+    }
+    uint64_t capture_kv_cow_prefix(int64_t at, int64_t tail_end, uint8_t* tail_dst) {
+        if (cur_seq < 0 || cur_seq >= n_seqs || at <= kv_cow_min_len() || (at % kv_cow_idx_block()) != 0) return 0;
+        SeqState& q = seqs[(size_t) cur_seq];
+        if (tail_end < at || tail_end > q.at) return 0;
+        ++capture_calls;
+        if (seq_cow_id[(size_t) cur_seq] != 0) {
+            if (at != seq_cow_len[(size_t) cur_seq]) return 0;
+            if (tail_dst && tail_end > at) save_rows(at, tail_end - at, tail_dst);
+            auto it = slabs.find(seq_cow_id[(size_t) cur_seq]);
+            check(it != slabs.end(), "reused slab live");
+            ++it->second.cache_refs;
+            q.at = at;
+            return it->first;
+        }
+        if (tail_dst && tail_end > at) save_rows(at, tail_end - at, tail_dst);
+        const uint64_t id = next_slab_id++;
+        Slab sl;
+        sl.pfx_len = at;
+        sl.bytes = (size_t) at * kv_bytes_per_tok;
+        sl.cache_refs = 1;
+        sl.seq_refs = 1;
+        sl.a.assign(q.a.begin(), q.a.begin() + (std::ptrdiff_t) at);
+        sl.b.assign(q.b.begin(), q.b.begin() + (std::ptrdiff_t) at);
+        live_slab_bytes += sl.bytes;
+        slabs.emplace(id, std::move(sl));
+        seq_cow_id[(size_t) cur_seq] = id;
+        seq_cow_len[(size_t) cur_seq] = at;
+        q.kv_bytes = (size_t) (tail_end - at) * kv_bytes_per_tok;
+        q.at = at;
+        return id;
+    }
+    bool mount_kv_cow_prefix(uint64_t id, int64_t len) {
+        auto it = slabs.find(id);
+        if (it == slabs.end() || it->second.cache_refs <= 0 || len < 0 || len > it->second.pfx_len) return false;
+        ++mount_calls;
+        if (seq_cow_id[(size_t) cur_seq] != id) {
+            detach_seq_cow(cur_seq);
+            ++it->second.seq_refs;
+            seq_cow_id[(size_t) cur_seq] = id;
+        }
+        seq_cow_len[(size_t) cur_seq] = len;
+        SeqState& q = seqs[(size_t) cur_seq];
+        q.a.assign(it->second.a.begin(), it->second.a.begin() + (std::ptrdiff_t) len);
+        q.b.assign(it->second.b.begin(), it->second.b.begin() + (std::ptrdiff_t) len);
+        q.kv_bytes = 0;
+        q.at = len;
+        return true;
+    }
+    size_t live_slabs() const { return slabs.size(); }
+};
+
+static_assert(strata::poly::detail::HasKvCowPrefixApi<MultiSeqKvCowFakeEngine>::value, "MultiSeqKvCowFakeEngine exposes KV CoW");
+static_assert(strata::poly::detail::HasKvCowTotalBytesApi<MultiSeqKvCowFakeEngine>::value, "MultiSeqKvCowFakeEngine exposes total prefix bytes");
+static_assert(strata::poly::detail::HasMultiSeqApi<MultiSeqKvCowFakeEngine>::value, "MultiSeqKvCowFakeEngine exposes multi-seq");
+
+void multi_resident_kv_cow_seam_tests() {
+    auto ask_cow = [](MultiSeqKvCowFakeEngine& eng, Conversations<MultiSeqKvCowFakeEngine>& kept,
+                      const std::vector<int32_t>& prompt, int reply, int64_t turn = -1) -> int64_t {
+        const int64_t at = kept.resume(prompt);
+        const int64_t n = (int64_t) prompt.size();
+        kept.turn_at(turn);
+        check(eng.bound() == kept.cur_gpu_seq(), "multi-cow: bound matches cur_gpu_seq");
+        check(eng.pos() == at, "multi-cow: pos matches resumed position");
+        for (int64_t p = at; p < n;) {
+            const bool last = (p == n - 1);
+            const int64_t room = std::min<int64_t>(n - 1 - p, 256);
+            const int64_t m = last ? 1 : kept.until_checkpoint(p, room);
+            kept.before(p, last);
+            eng.eval(prompt.data() + p, m);
+            kept.read(prompt.data() + p, m);
+            p += m;
+        }
+        kept.prompt_was(n);
+        for (int i = 0; i < reply; ++i) {
+            const int32_t tok = (int32_t) (50000 + i);
+            eng.eval(&tok, 1);
+            kept.read(&tok, 1);
+        }
+        return at;
+    };
+
+    MultiSeqKvCowFakeEngine eng(4);
+    {
+        CacheOptions o = options(64, 4);
+        o.every = 256;
+        o.park_min = 128;
+        o.gpu_resident_max = 3;
+        Conversations<MultiSeqKvCowFakeEngine> kept(eng, o);
+
+        // 1. Room A lives on seq 0; Room B (with 256-tok shared prefix) lives on seq 1.
+        std::vector<int32_t> room_a = text(1100, 320);
+        check(ask_cow(eng, kept, room_a, 2) == 0 && kept.cur_gpu_seq() == 0, "multi-cow-1: room A on seq 0");
+        std::vector<int32_t> room_a_full = room_a;
+        room_a_full.push_back(50000);
+        room_a_full.push_back(50001);
+
+        const std::vector<int32_t> pfx = text(1200, 256);
+        std::vector<int32_t> parent = pfx + text(1201, 160);
+        check(ask_cow(eng, kept, parent, 2) == 0 && kept.cur_gpu_seq() == 1, "multi-cow-1: parent on non-zero seq 1");
+        std::vector<int32_t> parent_full = parent;
+        parent_full.push_back(50000);
+        parent_full.push_back(50001);
+
+        // 2. Branch on non-zero seq 1 -> triggers branch_kv_cow() on seq 1!
+        std::vector<int32_t> child = pfx + text(1202, 128);
+        check(ask_cow(eng, kept, child, 2) == 256, "multi-cow-2: child branched at 256");
+        check(kept.last_resume_trace().kv_cow_hit, "multi-cow-2: branch_kv_cow hit on non-zero seq 1");
+        check(kept.cur_gpu_seq() == 1 && eng.bound() == 1, "multi-cow-2: gpu_seq ownership transferred on seq 1");
+        check(kept.parked() == 1 && eng.live_slabs() == 1, "multi-cow-2: parent parked with 1 live CoW slab");
+        const uint64_t slab_id = eng.kv_cow_bound_id();
+        check(slab_id != 0 && eng.slabs[slab_id].cache_refs == 2 && eng.slabs[slab_id].seq_refs == 1,
+              "multi-cow-2: CoW slab has exact cache_refs=2, seq_refs=1");
+        std::vector<int32_t> child_full = child;
+        child_full.push_back(50000);
+        child_full.push_back(50001);
+        check(eng.holds_seq(0, room_a_full) && eng.holds_seq(1, child_full),
+              "multi-cow-2: seq 0 untouched and seq 1 child bit-exact");
+
+        // 3. Resume parked parent -> multi_gpu enter() mounts CoW slab onto seq 2!
+        std::vector<int32_t> parent_t2 = parent_full + text(1203, 32);
+        const int64_t mounts_before = eng.mount_calls;
+        check(ask_cow(eng, kept, parent_t2, 1) == (int64_t) parent.size() - 1,
+              "multi-cow-3: enter() resumed parked CoW parent at checkpoint");
+        check(kept.cur_gpu_seq() == 2 && eng.mount_calls == mounts_before + 1,
+              "multi-cow-3: enter() mounted CoW slab onto physical seq 2");
+        std::vector<int32_t> parent_t2_full = parent_t2;
+        parent_t2_full.push_back(50000);
+        check(eng.holds_seq(2, parent_t2_full), "multi-cow-3: seq 2 parent restore bit-exact");
+
+        // 4. BCO-forked seq 3 shares slab via copy_seq(1, 3), then unlock_from_batch() syncs kv_cow_id!
+        const int bco_seq = kept.acquire_seq_for_bco({0, 1, 2});
+        check(bco_seq == 3, "multi-cow-4: BCO acquired free seq 3");
+        eng.copy_seq(1, bco_seq);
+        eng.bind(bco_seq);
+        std::vector<int32_t> bco_tail = text(1204, 16);
+        eng.eval(bco_tail.data(), (int64_t) bco_tail.size());
+        std::vector<int32_t> bco_held = child_full + bco_tail;
+        const int refs_before_unlock = eng.slabs[slab_id].cache_refs;
+        kept.unlock_from_batch(bco_seq, bco_held, /*incomplete=*/false);
+        check(eng.slabs[slab_id].cache_refs == refs_before_unlock + 1,
+              "multi-cow-4: unlock_from_batch retained CoW slab for forked BCO seq");
+
+        // 5. Drop seq 1 & seq 2; slab stays alive on seq 3 -> evict seq 3 frees slab & counts exact slab bytes!
+        const size_t slab_bytes = eng.kv_cow_prefix_bytes(slab_id);
+        check(slab_bytes == 256u * eng.kv_bytes_per_tok, "multi-cow-5: slab bytes matches 256 rows");
+        kept.drop_gpu_seq(1);
+        eng.bind(1);
+        eng.reset();
+        kept.drop_gpu_seq(2);
+        eng.bind(2);
+        eng.reset();
+        check(eng.live_slabs() == 1 && eng.slabs[slab_id].cache_refs == 1 && eng.slabs[slab_id].seq_refs == 1,
+              "multi-cow-5: slab kept alive solely by BCO seq 3");
+        // Tier -1 reaps empty seqs 1 & 2 first, preserving live seq 3 and its CoW slab.
+        const size_t freed_s1 = kept.evict_idle_gpu_for_vram(64u * 1024u, /*protect_seq=*/0, /*release_kv=*/true,
+                                                             /*allow_park_to_ram=*/false);
+        const size_t freed_s2 = kept.evict_idle_gpu_for_vram(64u * 1024u, /*protect_seq=*/0, /*release_kv=*/true,
+                                                             /*allow_park_to_ram=*/false);
+        check(freed_s1 > 0 && freed_s2 > 0 && eng.live_slabs() == 1,
+              "multi-cow-5: Tier -1 reaped empty seqs 1 & 2 first while keeping live CoW seq 3");
+        // Now empty seqs hold 0 bytes, so VRAM pressure must evict live seq 3 and account for its freed PfxSlab + suffix.
+        const size_t seq3_suffix_bytes = eng.seqs[3].kv_bytes;
+        const size_t freed = kept.evict_idle_gpu_for_vram(slab_bytes, /*protect_seq=*/0, /*release_kv=*/true,
+                                                          /*allow_park_to_ram=*/false);
+        check(freed == slab_bytes + seq3_suffix_bytes,
+              "multi-cow-5: evict_idle_gpu_for_vram accounted exact freed PfxSlab + suffix bytes");
+        check(eng.live_slabs() == 0 && eng.kv_cow_total_prefix_bytes() == 0,
+              "multi-cow-5: PfxSlab completely freed with 0 leaks");
+    }
+    check(eng.live_slabs() == 0 && eng.kv_cow_total_prefix_bytes() == 0,
+          "multi-cow-6: destructor leaves 0 leaked CoW slabs");
+}
+
 int main() {
     spill();
     spill_read_pin_releases_heap();
@@ -16930,6 +18693,9 @@ int main() {
     test_swa_burst_needs_extra();
     drop_auto_prefix_at_cases();
     tail_fragment_lsm_compaction_cases();
+    pin_auto_prefix_cow2_test();
+    multi_resident_gpu_seq_pool_tests();
+    multi_resident_kv_cow_seam_tests();
     std::printf("conversations_test: %d checks passed\n", checks);
     return 0;
 }

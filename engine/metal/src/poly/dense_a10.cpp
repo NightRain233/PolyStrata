@@ -222,6 +222,27 @@ int a10_small_n_flag_val_impl() noexcept {
     return env_val;
 }
 
+std::atomic<int> g_override_step_parallel_wave{-1};
+std::atomic<int> g_override_widem_verify{-1};
+
+bool step_parallel_wave_flag_on_impl() noexcept {
+    const int ov = g_override_step_parallel_wave.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool env_on = [] {
+        return metal_detail::parse_optional_bool_env("STRATA_METAL_STEP_PARALLEL_WAVE") == 1;
+    }();
+    return env_on;
+}
+
+bool widem_verify_flag_on_impl() noexcept {
+    const int ov = g_override_widem_verify.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool env_on = [] {
+        return metal_detail::parse_optional_bool_env("STRATA_METAL_WIDEM_VERIFY") == 1;
+    }();
+    return env_on;
+}
+
 constexpr const char* kSimtK8Kernels[] = {
     "poly_a10_dense_simt_k8_k1_r1",
     "poly_a10_dense_simt_k8_k1_r2",
@@ -1013,6 +1034,14 @@ int a10_small_n_flag_val() noexcept {
     return a10_small_n_flag_val_impl();
 }
 
+bool step_parallel_wave_flag_on() noexcept {
+    return step_parallel_wave_flag_on_impl();
+}
+
+bool widem_verify_flag_on() noexcept {
+    return widem_verify_flag_on_impl();
+}
+
 bool dense_a10_simt_k8_raw(const void* const* ws, const void* x_h, float* const* ys,
                            const int* n_outs, int count, int ni, int rows,
                            int nr_out, int k_sg, int r_cap, void* stream) {
@@ -1354,6 +1383,29 @@ bool metal_dense_a10_bf16_many_fits(int type, int ni, const int* n_outs, int cou
 
 int metal_a10_max_decode_rows() noexcept {
     return metal_a10_batch_r32_enabled() ? 32 : 16;
+}
+
+bool metal_step_parallel_wave_enabled() noexcept {
+    if (!step_parallel_wave_flag_on_impl()) return false;
+    const auto& topo = metal_detail::hw_topo();
+    if (!topo.is_apple10 || topo.gpu_gen < 17) return false;
+    return metal_dense_a10_enabled();
+}
+
+void metal_step_parallel_wave_set_override(int v) noexcept {
+    g_override_step_parallel_wave.store(v, std::memory_order_relaxed);
+}
+
+bool metal_widem_verify_enabled() noexcept {
+    if (!widem_verify_flag_on_impl()) return false;
+    if (!gpu::metal::optimize()) return false;
+    const auto& topo = metal_detail::hw_topo();
+    if (!topo.is_apple10 || topo.gpu_gen < 17) return false;
+    return true;
+}
+
+void metal_widem_verify_set_override(int v) noexcept {
+    g_override_widem_verify.store(v, std::memory_order_relaxed);
 }
 
 void warm_dense_a10_pipelines() {

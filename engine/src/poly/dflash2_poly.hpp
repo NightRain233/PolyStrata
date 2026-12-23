@@ -439,6 +439,18 @@ public:
     const PolyTreeSpec* last_tree() const { return nullptr; }
 #endif
 
+#if defined(STRATA_GPU_METAL)
+    /// Opt-in B<=16 Apple10 solo speculative tree selector (STRATA_METAL_TREE_VERIFY=1; greedy T=0).
+    void set_tree16_mode(bool on, int max_nodes = 8, float temp = 1.0f, float depth_decay = 0.96f, int max_width = 3);
+    bool tree16_mode() const;
+    /// Mapped pinned PolyTreeSpec16 populated by the last completed draft() / draft_finish() when tree16_mode() is on.
+    const PolyTreeSpec16* last_tree16() const;
+#else
+    void set_tree16_mode(bool, int = 8, float = 1.0f, float = 0.96f, int = 3) {}
+    bool tree16_mode() const { return false; }
+    const PolyTreeSpec16* last_tree16() const { return nullptr; }
+#endif
+
     /// Toggle CUDA/HIP graph execution (enabled by default; useful for diagnostics / profiling).
     void set_graphs_enabled(bool on);
 
@@ -535,6 +547,14 @@ void dispatch_df2_select_mini_tree_batch_test(
     const void* pred_cb, const void* succ_cb, const int32_t* anchor_meta,
     int32_t* out_buf, PolyTreeSpec* out_trees, int n_reqs, int64_t vocab_size,
     int rank, int nd, int tree_m, int max_width,
+    float out_mult, float softcap, float tree_temp, float depth_decay, void* stream);
+
+/// Direct Metal dispatcher for `df2_select_tree16_{bf16,q4}` (N in [2, 16], max_width in [2, 4]).
+void dispatch_df2_select_tree16_test(
+    bool codebook_q4, const float* hsel, const float* topval, const int32_t* toptok,
+    const void* pred_cb, const void* succ_cb, const int32_t* anchor_tok,
+    int32_t* out_tok, float* out_prob, PolyTreeSpec16* out_tree16, int64_t vocab_size,
+    int rank, int rows, int max_width, int target_nodes,
     float out_mult, float softcap, float tree_temp, float depth_decay, void* stream);
 }  // namespace metal_detail
 #endif

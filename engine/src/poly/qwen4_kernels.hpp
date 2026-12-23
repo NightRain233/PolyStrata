@@ -264,6 +264,53 @@ void q4_ple_conv_res_ro_tree(const float* conv_in, const float* gated, const flo
 void q4_tree_build_dense_sel(const PolyTreeSpec* d_tree, int32_t* sel_ids, int sel_cap, int32_t* sel_count,
                              int64_t pos, int rows, void* stream, const long long* at = nullptr);
 
+#if defined(STRATA_GPU_METAL)
+/// Tree16-aware read-only PLE dilated causal conv1d + SiLU + residual add (reads PolyTreeSpec16::ple_anc / anc).
+void q4_ple_conv_res_ro_tree16(const float* conv_in, const float* gated, const float* w_conv,
+                               const float* hist, float* ro_in, float* hidden,
+                               const PolyTreeSpec16* d_tree, int channels, int conv_k, int dil, int rows, void* stream);
+
+/// Builds dense ancestor sel_ids / sel_count for B<=16 solo tree verify (short/medium context pos + rows <= sel_cap).
+void q4_tree16_build_dense_sel(const PolyTreeSpec16* d_tree, int32_t* sel_ids, int sel_cap, int32_t* sel_count,
+                               int64_t pos, int rows, void* stream, const long long* at = nullptr);
+
+/// Single-seq Tree16 QSA indexer stash & speculative block pooling:
+/// copies idx_kraw -> ro_kraw_dst without mutating idx_raw_ring, computes speculative pooled block vectors
+/// in spec_pool_dst (when non-null) for nodes completing an idx_block along their ancestor path,
+/// and optionally writes per-row logical (pos + depth[u], turn0 + depth[u]) pairs into tree_at_out.
+void q4_tree16_idx_stash_pool(const float* idx_kraw, const float* w_k_norm, const float* idx_raw_ring,
+                              float* ro_kraw_dst, float* spec_pool_dst, const PolyTreeSpec16* d_tree,
+                              long long* tree_at_out, int idx_dim, int idx_block, int n_rot, float theta_scale,
+                              int64_t pos, int64_t turn0, int rows, float eps, void* stream,
+                              const long long* at = nullptr);
+
+/// Single-seq Tree16 speculative QSA indexer block scoring for blocks >= pos / idx_block.
+/// Supports both FP32 (score_is_u16 == false, float* score) and monotonic-U16 (score_is_u16 == true, uint16_t* score)
+/// matching encode_qsa_score_u16() bit-for-bit, masking non-ancestor / future speculative blocks.
+void q4_tree16_qsa_score_spec(const float* idx_q, const float* spec_pool, void* score,
+                              const PolyTreeSpec16* d_tree, int score_stride, int max_blocks,
+                              int idx_heads, int idx_dim, int idx_block, int64_t pos, int rows,
+                              bool score_is_u16, void* stream, const long long* at = nullptr);
+
+/// Single-seq Tree16 QSA sel_ids remapper: keeps committed positions (< pos) unchanged, remaps speculative
+/// positions p in [pos, pos + depth[u]] to pos + anc[u][p - pos], and compacts out any out-of-depth slots.
+void q4_tree16_remap_sel_ids(int32_t* sel_ids, int32_t* sel_count, const PolyTreeSpec16* d_tree,
+                             int sel_cap, int64_t pos, int rows, void* stream, const long long* at = nullptr);
+
+/// Single-seq Tree16 QSA indexer commit: copies accepted path.idx[0..n_keep-1] rows from ro_kraw_src
+/// into idx_raw_ring and updates idx_pool (FP32 or FP16 when pool_f16 == true) for newly completed blocks.
+void q4_tree16_idx_commit(const float* ro_kraw_src, const float* w_k_norm, float* idx_raw_ring,
+                          void* idx_pool, bool pool_f16, int idx_dim, int idx_block, int n_rot,
+                          float theta_scale, float eps, int64_t pos0, int64_t turn0, int n_keep,
+                          Q4CommitPath path, void* stream, int32_t pfx_blocks = 0);
+
+/// Host-table variant of q4_gdn_commit_all_layers for bound_ != 0 (commits into the bound sequence's state
+/// without mutating seq-0's device table d_gdn_ro_; supports n_keep <= 16 Q4CommitPath).
+void q4_gdn_commit_all_layers_host(const Q4GdnRoLayer* h_layers, int n_layers,
+                                   int s_dim, int v_heads, int k_heads, int n_keep,
+                                   const Q4CommitPath* path, void* stream, bool state_bf16 = false);
+#endif
+
 /// Single-launch KV compaction across all attention layers for accepted tree branch `path.idx[0..n_keep-1]`.
 /// kv_mode: 0=FP16, 1=Q8_0, 2=NVFP4, 3=Q4_0.
 void q4_kv_compact_all_layers(const Q4KvCompactLayer* d_layers, int n_layers, int kv_mode,
@@ -1531,7 +1578,8 @@ bool q4_qsa_decode_u16_supported(int score_stride, int max_blocks, int idx_heads
 /// Opt-in Apple10 1-dispatch FP16-index -> U16 QSA decode score (max_blocks > 16384 only).
 bool q4_qsa_score_decode_u16(const float* idx_q, const uint16_t* idx_pool_f16, uint16_t* score_u16,
                              int score_stride, int max_blocks, int idx_heads, int idx_dim, int idx_block,
-                             int64_t pos, int rows, void* stream, const long long* at = nullptr);
+                             int64_t pos, int rows, void* stream, const long long* at = nullptr,
+                             bool uniform_committed = false);
 
 /// Opt-in Apple10 2-stage 8-bank Zero-Bitset U16 QSA decode top-K (score_stride > 16384 only).
 bool q4_qsa_topk_decode_u16(const uint16_t* score_u16, int score_stride, int32_t* sel_ids, int sel_cap,

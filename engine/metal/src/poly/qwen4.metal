@@ -10402,7 +10402,6 @@ kernel void q4_ple_hist_commit_kernel(constant Q4Args& a [[buffer(0)]],
     const int hlen = a.n[1];
     const int n_keep = a.n[2];
     const bool use_path = (a.n[3] != 0);
-    const ulong path_bits = as_type<ulong>(a.pos);
 
     device const float* ro_in = static_cast<device const float*>(a.p[0]);
     device float* hist = static_cast<device float*>(a.p[1]);
@@ -10411,7 +10410,7 @@ kernel void q4_ple_hist_commit_kernel(constant Q4Args& a [[buffer(0)]],
     device float* hc_ptr = hist + ulong(c) * ulong(hlen);
     for (int r = 0; r < hlen; ++r) h[r] = hc_ptr[r];
     for (int step = 0; step < n_keep; ++step) {
-        const int row = use_path ? int((path_bits >> uint(step * 8)) & 0xFFul) : step;
+        const int row = use_path ? q4_path_at(a.stride, a.kv_rs, step) : step;
         for (int r = 0; r < hlen - 1; ++r) h[r] = h[r + 1];
         h[hlen - 1] = ro_in[ulong(row) * ulong(channels) + ulong(c)];
     }
@@ -10710,6 +10709,346 @@ kernel void q4_tree_build_dense_sel_kernel(constant Q4Args& a [[buffer(0)]],
     if (int(tid) <= dep) dst[p0 + int(tid)] = p0 + int(d_tree->anc[b][tid]);
     if (tid == 0u) sel_count[b] = p0 + dep + 1;
 }
+
+inline ushort q4_encode_qsa_score_u16(float sc, bool masked) {
+    if (masked || !(sc > 0.0f)) {
+        return (masked || !(sc == sc) || sc < 0.0f) ? ushort(0u) : ushort(1u);
+    }
+    const float clamped = min(sc, kHalfMax);
+    return ushort(1u + uint(as_type<ushort>(half(clamped))));
+}
+
+kernel void q4_ple_conv_res_ro_tree16_kernel(constant Q4Args& a [[buffer(0)]],
+                                             uint gid [[thread_position_in_grid]]) {
+    const int channels = a.n[0], conv_k = a.n[1], dil = a.n[2], rows = a.n[3];
+    const int c = int(gid);
+    if (c >= channels) return;
+    device const float* conv_in = static_cast<device const float*>(a.p[0]);
+    device const float* gated   = static_cast<device const float*>(a.p[1]);
+    device const float* w_conv  = static_cast<device const float*>(a.p[2]);
+    device const float* hist    = static_cast<device const float*>(a.p[3]);
+    device float* ro_in         = static_cast<device float*>(a.p[4]);
+    device float* hidden        = static_cast<device float*>(a.p[5]);
+    device const MetalPolyTreeSpec16* d_tree = static_cast<device const MetalPolyTreeSpec16*>(a.p[6]);
+
+    const int hlen = (conv_k - 1) * dil;
+    float h[16];
+    float xv[16];
+    device const float* hc_ptr = hist + ulong(c) * ulong(hlen);
+    for (int r = 0; r < hlen; ++r) h[r] = hc_ptr[r];
+    for (int t = 0; t < rows; ++t) {
+        const ulong idx = ulong(t) * ulong(channels) + ulong(c);
+        const float x_cur = conv_in[idx];
+        xv[t] = x_cur;
+        ro_in[idx] = x_cur;
+    }
+    device const float* wc = w_conv + ulong(c) * ulong(conv_k);
+    const bool use_ple_anc = (conv_k == 4 && dil == 3);
+    for (int t = 0; t < rows; ++t) {
+        const int dep = int(d_tree->depth[t]);
+        float sum = 0.0f;
+        if (use_ple_anc) {
+            for (int k = 0; k < 3; ++k) {
+                const int pa = int(d_tree->ple_anc[t][k]);
+                const float tap = (pa >= 0) ? xv[pa] : h[9 + pa];
+                sum = fma(tap, wc[k], sum);
+            }
+        } else {
+            for (int k = 0; k < conv_k - 1; ++k) {
+                const int lag = (conv_k - 1 - k) * dil;
+                const float tap = (dep >= lag) ? xv[int(d_tree->anc[t][dep - lag])] : h[hlen + dep - lag];
+                sum = fma(tap, wc[k], sum);
+            }
+        }
+        sum = fma(xv[t], wc[conv_k - 1], sum);
+        const ulong idx = ulong(t) * ulong(channels) + ulong(c);
+        const float act = sum * q4_sig(sum);
+        hidden[idx] += gated[idx] + act;
+    }
+}
+
+kernel void q4_tree16_build_dense_sel_kernel(constant Q4Args& a [[buffer(0)]],
+                                             uint b [[threadgroup_position_in_grid]],
+                                             uint tid [[thread_index_in_threadgroup]]) {
+    device const MetalPolyTreeSpec16* d_tree = static_cast<device const MetalPolyTreeSpec16*>(a.p[0]);
+    device int* sel_ids                      = static_cast<device int*>(a.p[1]);
+    device int* sel_count                    = static_cast<device int*>(a.p[2]);
+    device const long* at                    = static_cast<device const long*>(a.p[3]);
+    const int sel_cap = a.n[0];
+    const int p0 = int(at ? at[0] : a.pos);
+    const int lim0 = min(p0, sel_cap);
+    device int* dst = sel_ids + ulong(b) * ulong(sel_cap);
+    for (int k = int(tid); k < lim0; k += 256) dst[k] = k;
+    const int dep = int(d_tree->depth[b]);
+    if (int(tid) <= dep && p0 + int(tid) < sel_cap) {
+        dst[p0 + int(tid)] = p0 + int(d_tree->anc[b][tid]);
+    }
+    if (tid == 0u) sel_count[b] = min(p0 + dep + 1, sel_cap);
+}
+
+template <typename PoolT>
+inline void q4_tree16_norm_rope_store(float mean_val,
+                                      device const float* w_k_norm,
+                                      device PoolT* dst,
+                                      threadgroup float* s_vec,
+                                      threadgroup float* s_part,
+                                      uint d, int idx_dim, int n_rot,
+                                      long turn_first, float theta_scale, float eps) {
+    const float ss = simd_sum(mean_val * mean_val);
+    const uint lane = d & 31u;
+    const uint warp = d >> 5u;
+    if (lane == 0u) s_part[warp] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint n_warps = uint(idx_dim) >> 5u;
+    float total_ss = 0.0f;
+    for (uint w = 0u; w < n_warps; ++w) total_ss += s_part[w];
+    const float inv = rsqrt(total_ss / float(idx_dim) + eps);
+    s_vec[d] = mean_val * inv * w_k_norm[d];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint half_rot = uint(n_rot) >> 1u;
+    if (d < half_rot) {
+        const float theta = float(turn_first) * pow(theta_scale, float(d));
+        const float c = precise::cos(theta);
+        const float s = precise::sin(theta);
+        const float x0 = s_vec[d];
+        const float x1 = s_vec[d + half_rot];
+        store_pool_val(dst, d, x0 * c - x1 * s);
+        store_pool_val(dst, d + half_rot, x0 * s + x1 * c);
+    } else if (int(d) >= n_rot) {
+        store_pool_val(dst, d, s_vec[d]);
+    }
+}
+
+kernel void q4_tree16_idx_stash_pool_kernel(constant Q4Args& a [[buffer(0)]],
+                                            uint u_row [[threadgroup_position_in_grid]],
+                                            uint d [[thread_index_in_threadgroup]]) {
+    threadgroup float s_vec[256];
+    threadgroup float s_part[8];
+    const int u = int(u_row);
+    const int idx_dim = a.n[0];
+    const int idx_block = a.n[1];
+    const int n_rot = a.n[2];
+    const int rows = a.n[3];
+    const float theta_scale = a.f[0];
+    const float eps = a.f[1];
+    if (u >= rows || int(d) >= idx_dim) return;
+
+    device const float* idx_kraw = static_cast<device const float*>(a.p[0]);
+    device const float* w_k_norm = static_cast<device const float*>(a.p[1]);
+    device const float* ring = static_cast<device const float*>(a.p[2]);
+    device float* ro_kraw_dst = static_cast<device float*>(a.p[3]);
+    device float* spec_pool_dst = static_cast<device float*>(a.p[4]);
+    device const MetalPolyTreeSpec16* d_tree = static_cast<device const MetalPolyTreeSpec16*>(a.p[5]);
+    device const long* at = static_cast<device const long*>(a.p[6]);
+    device long* tree_at_out = static_cast<device long*>(a.p[7]);
+
+    ro_kraw_dst[ulong(u) * ulong(idx_dim) + ulong(d)] = idx_kraw[ulong(u) * ulong(idx_dim) + ulong(d)];
+
+    const long p0 = at ? at[0] : a.pos;
+    const long t0 = at ? at[1] : a.turn0;
+    const int dep = int(d_tree->depth[u]);
+    if (tree_at_out && d == 0u) {
+        tree_at_out[2 * u] = p0 + long(dep);
+        tree_at_out[2 * u + 1] = t0 + long(dep);
+    }
+    if (!spec_pool_dst) return;
+
+    const long p_u = p0 + long(dep);
+    if (p_u < long(idx_block - 1) || (p_u % long(idx_block)) != long(idx_block - 1)) return;
+
+    float sum = 0.0f;
+    for (int k = 0; k < idx_block; ++k) {
+        const long pk = p_u - long(idx_block - 1 - k);
+        device const float* src = (pk >= p0)
+            ? (idx_kraw + ulong(int(d_tree->anc[u][pk - p0])) * ulong(idx_dim))
+            : (ring + ulong(pk & (kIdxRawRing - 1)) * ulong(idx_dim));
+        sum += src[d];
+    }
+    const long turn_first = t0 + long(dep) - long(idx_block - 1);
+    q4_tree16_norm_rope_store(sum * (1.0f / float(idx_block)), w_k_norm,
+                              spec_pool_dst + ulong(u) * ulong(idx_dim),
+                              s_vec, s_part, d, idx_dim, n_rot, turn_first, theta_scale, eps);
+}
+
+template <bool U16_OUT>
+kernel void q4_tree16_qsa_score_spec_tmpl(constant Q4Args& a [[buffer(0)]],
+                                          uint b [[threadgroup_position_in_grid]],
+                                          uint tid [[thread_index_in_threadgroup]]) {
+    const int u = int(b);
+    const int score_stride = a.n[0];
+    const int max_blocks = a.n[1];
+    const int idx_heads = a.n[2];
+    const int idx_dim = a.n[3];
+    const int idx_block = a.n[4];
+    const bool aligned16 = (a.n[5] != 0);
+    const int rows = a.n[6];
+    if (u >= rows) return;
+
+    device const float* idx_q = static_cast<device const float*>(a.p[0]);
+    device const float* spec_pool = static_cast<device const float*>(a.p[1]);
+    device float* score_f32 = static_cast<device float*>(a.p[2]);
+    device ushort* score_u16 = static_cast<device ushort*>(a.p[2]);
+    device const MetalPolyTreeSpec16* d_tree = static_cast<device const MetalPolyTreeSpec16*>(a.p[3]);
+    device const long* at = static_cast<device const long*>(a.p[4]);
+
+    const long p0 = at ? at[0] : a.pos;
+    const int dep = int(d_tree->depth[u]);
+    const long n_comm = p0 / long(idx_block);
+    const long nv_u = (p0 + long(dep) + 1l) / long(idx_block);
+    const long nv_cap = min(long(max_blocks), (p0 + long(rows)) / long(idx_block));
+    const int n_span = int(max(0l, nv_cap - n_comm));
+    if (n_span <= 0) return;
+
+    const int w = int(tid >> 5u);
+    const uint l = tid & 31u;
+    const float inv_sqrt_d = rsqrt(float(idx_dim));
+    device const float* qt = idx_q + ulong(u) * ulong(idx_heads * idx_dim);
+
+    for (int s = w; s < n_span; s += 4) {
+        const long blk = n_comm + long(s);
+        if (blk >= long(max_blocks) || blk >= long(score_stride)) break;
+        const int d_end = int((blk + 1l) * long(idx_block) - 1l - p0);
+        if (blk >= nv_u || d_end < 0 || d_end > dep) {
+            if (l == 0u) {
+                if (U16_OUT) score_u16[ulong(u) * ulong(score_stride) + ulong(blk)] = ushort(0u);
+                else score_f32[ulong(u) * ulong(score_stride) + ulong(blk)] = -INFINITY;
+            }
+            continue;
+        }
+        const int v = int(d_tree->anc[u][d_end]);
+        device const float* kb = spec_pool + ulong(v) * ulong(idx_dim);
+        float total = 0.0f;
+        if (aligned16) {
+            const float4 k4 = *reinterpret_cast<device const float4*>(kb + l * 4u);
+            for (int h = 0; h < idx_heads; ++h) {
+                const float4 q4 = *reinterpret_cast<device const float4*>(qt + ulong(h) * 128ul + l * 4u);
+                float d = dot(k4, q4);
+                d = simd_sum(d);
+                total += (d > 0.0f ? d : 0.0f);
+            }
+        } else {
+            for (int h = 0; h < idx_heads; ++h) {
+                device const float* qh = qt + ulong(h) * ulong(idx_dim);
+                float d = 0.0f;
+                for (int i = int(l); i < idx_dim; i += 32) d = fma(kb[i], qh[i], d);
+                d = simd_sum(d);
+                total += (d > 0.0f ? d : 0.0f);
+            }
+        }
+        if (l == 0u) {
+            const float sc_val = total * inv_sqrt_d;
+            if (U16_OUT) score_u16[ulong(u) * ulong(score_stride) + ulong(blk)] = q4_encode_qsa_score_u16(sc_val, false);
+            else score_f32[ulong(u) * ulong(score_stride) + ulong(blk)] = sc_val;
+        }
+    }
+}
+template [[host_name("q4_tree16_qsa_score_spec_f32_kernel")]]
+kernel decltype(q4_tree16_qsa_score_spec_tmpl<false>) q4_tree16_qsa_score_spec_tmpl<false>;
+template [[host_name("q4_tree16_qsa_score_spec_u16_kernel")]]
+kernel decltype(q4_tree16_qsa_score_spec_tmpl<true>) q4_tree16_qsa_score_spec_tmpl<true>;
+
+kernel void q4_tree16_remap_sel_ids_kernel(constant Q4Args& a [[buffer(0)]],
+                                           uint b [[threadgroup_position_in_grid]],
+                                           uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup atomic_int s_has_invalid;
+    const int u = int(b);
+    const int sel_cap = a.n[0];
+    const int rows = a.n[1];
+    if (u >= rows) return;
+
+    device int* sel_ids = static_cast<device int*>(a.p[0]);
+    device int* sel_count = static_cast<device int*>(a.p[1]);
+    device const MetalPolyTreeSpec16* d_tree = static_cast<device const MetalPolyTreeSpec16*>(a.p[2]);
+    device const long* at = static_cast<device const long*>(a.p[3]);
+
+    if (tid == 0u) atomic_store_explicit(&s_has_invalid, 0, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const long p0 = at ? at[0] : a.pos;
+    const int dep = int(d_tree->depth[u]);
+    const int cnt = min(sel_count[u], sel_cap);
+    device int* dst = sel_ids + ulong(u) * ulong(sel_cap);
+    for (int j = int(tid); j < cnt; j += 256) {
+        const long c = long(dst[j]);
+        if (c >= p0) {
+            const long d = c - p0;
+            if (d <= long(dep)) {
+                dst[j] = int(p0 + long(int(d_tree->anc[u][d])));
+            } else {
+                dst[j] = -1;
+                atomic_store_explicit(&s_has_invalid, 1, memory_order_relaxed);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u && atomic_load_explicit(&s_has_invalid, memory_order_relaxed) != 0) {
+        int out_cnt = 0;
+        for (int j = 0; j < cnt; ++j) {
+            const int v = dst[j];
+            if (v >= 0) dst[out_cnt++] = v;
+        }
+        sel_count[u] = out_cnt;
+    }
+}
+
+template <typename PoolT>
+kernel void q4_tree16_idx_commit_tmpl(constant Q4Args& a [[buffer(0)]],
+                                      uint d [[thread_index_in_threadgroup]]) {
+    threadgroup float s_vec[256];
+    threadgroup float s_part[8];
+
+    const int idx_dim = a.n[0];
+    const int idx_block = a.n[1];
+    const int n_rot = a.n[2];
+    const int n_keep = a.n[3];
+    const float theta_scale = a.f[0];
+    const float eps = a.f[1];
+    if (n_keep <= 0 || idx_block <= 0 || int(d) >= idx_dim) return;
+
+    device const float* kraw_src = static_cast<device const float*>(a.p[0]);
+    device const float* w_k_norm = static_cast<device const float*>(a.p[1]);
+    device float* idx_raw_ring = static_cast<device float*>(a.p[2]);
+    device PoolT* idx_pool = static_cast<device PoolT*>(a.p[3]);
+
+    const long p0 = a.pos;
+    const long t0 = a.turn0;
+    const long pfx_b = (a.pfx_blocks > 0) ? long(a.pfx_blocks) : 0l;
+    if (pfx_b > 0 && p0 < pfx_b * long(idx_block)) return;
+
+    for (int step = 0; step < n_keep; ++step) {
+        const long p = p0 + long(step);
+        if (p >= long(idx_block - 1) && (p % long(idx_block)) == long(idx_block - 1)) {
+            const long b = p / long(idx_block);
+            if (!(pfx_b > 0 && b < pfx_b)) {
+                float sum = 0.0f;
+                for (int k = 0; k < idx_block; ++k) {
+                    const long pk = p - long(idx_block - 1 - k);
+                    device const float* src;
+                    if (pk >= p0) {
+                        const int src_row = q4_path_at(a.stride, a.kv_rs, int(pk - p0));
+                        src = kraw_src + ulong(src_row) * ulong(idx_dim);
+                    } else {
+                        src = idx_raw_ring + ulong(pk & (kIdxRawRing - 1)) * ulong(idx_dim);
+                    }
+                    sum += src[d];
+                }
+                const long turn_first = t0 + long(step) - long(idx_block - 1);
+                q4_tree16_norm_rope_store(sum * (1.0f / float(idx_block)), w_k_norm,
+                                          idx_pool + ulong(b - pfx_b) * ulong(idx_dim),
+                                          s_vec, s_part, d, idx_dim, n_rot, turn_first, theta_scale, eps);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+        const int cur_row = q4_path_at(a.stride, a.kv_rs, step);
+        idx_raw_ring[ulong(p & (kIdxRawRing - 1)) * ulong(idx_dim) + ulong(d)] =
+            kraw_src[ulong(cur_row) * ulong(idx_dim) + ulong(d)];
+    }
+}
+template [[host_name("q4_tree16_idx_commit_kernel")]]
+kernel decltype(q4_tree16_idx_commit_tmpl<float>) q4_tree16_idx_commit_tmpl<float>;
+template [[host_name("q4_tree16_idx_commit_f16_kernel")]]
+kernel decltype(q4_tree16_idx_commit_tmpl<half>) q4_tree16_idx_commit_tmpl<half>;
 
 kernel void q4_kv_compact_all_layers_kernel(constant Q4Args& a [[buffer(0)]],
                                             uint2 gid [[thread_position_in_grid]]) {

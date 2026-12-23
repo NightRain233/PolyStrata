@@ -2593,11 +2593,86 @@ struct MetalPendingFreeGuard {
 }  // namespace
 #endif
 
-bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim
+struct Engine::KvReclaimScope {
+    Engine& root;
+    bool ro_verify;
+    bool win_ro_verify;
+    bool tree_verify;
+    bool win_tree_verify;
+    bool tree16_verify;
+    bool win_tree16_verify;
+    bool tree16_request_allowed;
+    bool ro_step_verify_tree;
+    int burst_n;
+    bool burst_ro_verify;
+    std::vector<int> saved_bound;
+    explicit KvReclaimScope(Engine& eng)
+        : root(eng),
+          ro_verify(eng.ro_verify_),
+          win_ro_verify(eng.win_ro_verify_),
+          tree_verify(eng.tree_verify_),
+          win_tree_verify(eng.win_tree_verify_),
+          tree16_verify(eng.tree16_verify_),
+          win_tree16_verify(eng.win_tree16_verify_),
+          tree16_request_allowed(eng.tree16_request_allowed_),
+          ro_step_verify_tree(eng.ro_step_verify_tree_),
+          burst_n(eng.burst_n_),
+          burst_ro_verify(eng.burst_ro_verify_) {
+        for (Engine* e = &root; e; e = e->next_.get()) {
+            e->in_kv_reclaim_hook_ = true;
+            saved_bound.push_back(e->bound_);
+        }
+    }
+    ~KvReclaimScope() noexcept {
+        size_t stage = 0;
+        for (Engine* e = &root; e; e = e->next_.get(), ++stage) {
+            if (stage < saved_bound.size() && e->bound_ != saved_bound[stage]) {
+                try {
+                    OnCard here(e->device_, e->split_);
+                    e->hold(saved_bound[stage]);
+                } catch (...) {
+                }
+            }
+            e->in_kv_reclaim_hook_ = false;
+        }
+        root.ro_verify_ = ro_verify;
+        root.win_ro_verify_ = win_ro_verify;
+        root.tree_verify_ = tree_verify;
+        root.win_tree_verify_ = win_tree_verify;
+        root.tree16_verify_ = tree16_verify;
+        root.win_tree16_verify_ = win_tree16_verify;
+        root.tree16_request_allowed_ = tree16_request_allowed;
+        root.ro_step_verify_tree_ = ro_step_verify_tree;
+        root.burst_n_ = burst_n;
+        root.burst_ro_verify_ = burst_ro_verify;
+    }
+    KvReclaimScope(const KvReclaimScope&) = delete;
+    KvReclaimScope& operator=(const KvReclaimScope&) = delete;
+};
+
+void Engine::reserve_cold_all_with_reclaim(const int* seqs, const int* tokens, int n, int protect_seq) {
+    while (true) {
+        try {
+            reserve_cold_all(seqs, tokens, n);
+            return;
+        } catch (const KvFull&) {
+            if (!paged_kv_reclaim_hook_ || in_kv_reclaim_hook_ || win_ != 0 || seqs_.size() <= 1) throw;
+            size_t evicted = 0;
+            {
+                KvReclaimScope guard(*this);
+                evicted = paged_kv_reclaim_hook_(protect_seq);
+            }
+            if (evicted == 0) throw;
+        }
+    }
+}
+
+bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim, int protect_seq
 #if defined(STRATA_GPU_METAL)
                                 , MetalPendingFreeSnapshot* persist_pending
 #endif
 ) {
+    const int effective_protect = (protect_seq == -2) ? bound_ : protect_seq;
     // A claimed pool's rows are taken from what it holds (below), on HIP: measured on an RX 5700 XT under Windows.  On
     // CUDA, Windows NVIDIA included, the claimed pool answers the pressure check as before.
 #if defined(STRATA_USE_HIP)
@@ -2649,6 +2724,23 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim
             }
             hb = query_headroom();
             if (hb.room >= more) return finish(true);
+        }
+        if (hb.room < more && kv_reclaim_hook_ && !in_kv_reclaim_hook_ && win_ == 0 && seqs_.size() > 1) {
+            const std::optional<uint64_t> kv_pre_avail = metal_host_available();
+            const MetalVmStats kv_pre_vm = metal_vm_stats();
+            const MetalPendingFreeSnapshot kv_base_pending = metal_pending_free_;
+            size_t kv_freed = 0;
+            {
+                KvReclaimScope guard(*this);
+                kv_freed = kv_reclaim_hook_(more - hb.room, effective_protect);
+            }
+            if (kv_freed > 0) {
+                metal_sync_memory();
+                record_pending(metal_compose_pending_free_snapshot(
+                    kv_base_pending, kv_freed, /*pageable_freed_bytes=*/0, kv_pre_avail, kv_pre_vm));
+                hb = query_headroom();
+                if (hb.room >= more) return finish(true);
+            }
         }
         if (exp_ && !freeze_experts_ && metal_cache_bytes_ > 0) {
             const std::optional<uint64_t> pre_file_backed = metal_host_available();
@@ -2747,7 +2839,7 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim
                 carry_cut_ -= std::min(carry_cut_, used);
                 refresh_pool_budget();
             }
-            const size_t need_pool = more > vpool_bytes() ? more - vpool_bytes() : 0;
+            size_t need_pool = more > vpool_bytes() ? more - vpool_bytes() : 0;
             // A claimed pool's handles are allocated already: the card and Windows count them as used whether or not
             // they are mapped (on an RX 5700 XT, Windows' usage for the process stayed at 6,812 MiB while 1,068 MiB of
             // experts were unmapped into the pool).  Rows mapped from it take no VRAM that is not counted already, so
@@ -2755,7 +2847,19 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim
             // VRAM that other programs take is mind_vram()'s to give back, as it is without a growth.  Answering that
             // here as well took 1,068 MiB of experts for 44 MiB of rows on that card, and then refused the rows when
             // the free figure did not rise after the release.
-            const size_t need_shrink = held ? need_pool : std::max(need_pool, (size_t) dec.shrink_target_bytes);
+            size_t need_shrink = held ? need_pool : std::max(need_pool, (size_t) dec.shrink_target_bytes);
+            if (need_shrink > 0 && kv_reclaim_hook_ && !in_kv_reclaim_hook_ && win_ == 0 && seqs_.size() > 1) {
+                size_t kv_freed = 0;
+                {
+                    KvReclaimScope guard(*this);
+                    kv_freed = kv_reclaim_hook_(need_shrink, effective_protect);
+                }
+                if (kv_freed > 0) {
+                    refresh_pool_budget();
+                    need_pool = more > vpool_bytes() ? more - vpool_bytes() : 0;
+                    need_shrink = held ? need_pool : std::max(need_pool, (size_t) dec.shrink_target_bytes);
+                }
+            }
             if (exp_ && need_shrink > 0 && expert_cache_bytes() > 0) {
                 shrink_cache(need_shrink);
                 refresh_pool_budget();
@@ -2824,7 +2928,7 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim
     snap = query_vram_snapshot(more, /*force=*/true);
     dec = evaluate_vram_budget(cfg, snap);
 
-    if (allow_reclaim && (exp_ || carry_lent_ || stage_lent_)) {
+    if (allow_reclaim && (exp_ || carry_lent_ || stage_lent_ || kv_reclaim_hook_)) {
         size_t held = expert_cache_bytes() + other_rows();
         for (const Kv& k : kv_) held += k.mapped;
         for (const Kv& k : kv_lazy_) held += k.mapped;
@@ -2850,6 +2954,28 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim
         }
         if (dec.action == VramPressureAction::ShrinkAndFree) {
             cut = std::max(cut, (size_t) dec.shrink_target_bytes);
+        }
+        if (cut > 0 && kv_reclaim_hook_ && !in_kv_reclaim_hook_ && win_ == 0 && seqs_.size() > 1) {
+            size_t kv_freed = 0;
+            {
+                KvReclaimScope guard(*this);
+                kv_freed = kv_reclaim_hook_(cut, effective_protect);
+            }
+            if (kv_freed > 0) {
+                dxgi_reclaim_.note_reclaim(snap.dxgi_valid, snap.dxgi_usage_bytes, kv_freed);
+                held = expert_cache_bytes() + other_rows();
+                for (const Kv& k : kv_) held += k.mapped;
+                for (const Kv& k : kv_lazy_) held += k.mapped;
+                snap = query_vram_snapshot(more, /*force=*/true);
+                dec = evaluate_vram_budget(cfg, snap);
+                cut = held + more > budget_ ? held + more - budget_ : 0;
+                if (stage_pool_bytes_ > 0 && held + more > stage_pool_bytes_) {
+                    cut = std::max(cut, held + more - stage_pool_bytes_);
+                }
+                if (dec.action == VramPressureAction::ShrinkAndFree) {
+                    cut = std::max(cut, (size_t) dec.shrink_target_bytes);
+                }
+            }
         }
         if (exp_ && cut > 0 && expert_cache_bytes() > 0) {
             const size_t had_cache = expert_cache_bytes();
@@ -5175,6 +5301,24 @@ void Engine::metal_cover(int64_t end) {
     std::optional<uint64_t> cover_pre_file_backed;
     MetalVmStats cover_pre_vm{};
     size_t cache_freed = 0;
+    std::optional<MetalPendingFreeGuard> kv_free_guard;
+    if (hb.room < peak && kv_reclaim_hook_ && !in_kv_reclaim_hook_ && win_ == 0 && seqs_.size() > 1) {
+        const std::optional<uint64_t> kv_pre_file_backed = metal_host_available();
+        const MetalVmStats kv_pre_vm = metal_vm_stats();
+        const MetalPendingFreeSnapshot kv_base_pending = metal_pending_free_;
+        size_t kv_freed = 0;
+        {
+            KvReclaimScope guard(*this);
+            kv_freed = kv_reclaim_hook_(peak - hb.room, bound_);
+        }
+        if (kv_freed > 0) {
+            metal_sync_memory();
+            const MetalPendingFreeSnapshot snap = metal_compose_pending_free_snapshot(
+                kv_base_pending, kv_freed, /*pageable_freed_bytes=*/0, kv_pre_file_backed, kv_pre_vm);
+            kv_free_guard.emplace(metal_pending_free_, snap);
+            hb = query_headroom();
+        }
+    }
     std::optional<MetalPendingFreeGuard> wired_free_guard;
     if (hb.room < peak && exp_ && !freeze_experts_) {
         cover_pre_file_backed = metal_host_available();
@@ -5261,6 +5405,7 @@ void Engine::metal_cover(int64_t end) {
         }
     }
     wired_free_guard.reset();
+    kv_free_guard.reset();
     if (hb.room < peak) {
         if (exp_ && freeze_experts_)
             throw KvFull("balanced Metal KV growth needs memory held by frozen experts; reduce context or unfreeze the cache");
@@ -5574,8 +5719,10 @@ void Engine::take_bound(int s) {
 
 void Engine::hold(int s) {
     if (s == bound_) return;
+    const int prev = bound_;
     park_bound();
     take_bound(s);
+    on_bind(prev, s);
 }
 
 #if defined(STRATA_GPU_METAL)
@@ -5660,6 +5807,7 @@ void Engine::free_kv_cow_slab(PfxSlab& slab) noexcept {
         p = nullptr;
     }
     slab.cap.clear();
+    kv_cow_live_bytes_ -= std::min(kv_cow_live_bytes_, slab.bytes);
     slab.bytes = 0;
 }
 
@@ -5790,11 +5938,37 @@ void Engine::handle_kv_cow_pos_change(int64_t pos) {
         }
     }
 }
+bool Engine::validate_kv_cow_bufs(int64_t tail_end, int64_t check_align_at) const noexcept {
+    bool any_kv_cow = false;
+    for (const Buf& b : bufs_) {
+        if (!b.kv_cow) continue;
+        any_kv_cow = true;
+        if (!b.p || b.per <= 0 || b.bytes == 0) return false;
+        if (check_align_at >= 0 && (check_align_at % b.per) != 0) return false;
+        const size_t need = size_t((tail_end + b.per - 1) / b.per) * b.bytes;
+        if (b.capacity < need) return false;
+    }
+    return any_kv_cow;
+}
+
+std::shared_ptr<Engine::PfxSlab> Engine::init_kv_cow_slab(int64_t at, int64_t idx_blk, int64_t backing_rows) {
+    std::shared_ptr<PfxSlab> slab = std::make_shared<PfxSlab>();
+    slab->id = kv_cow_next_id_++;
+    slab->pfx_len = at;
+    slab->pfx_blocks = at / idx_blk;
+    slab->backing_rows = backing_rows;
+    slab->idx_block = (int32_t) idx_blk;
+    slab->cache_refs = 1;
+    slab->seq_refs = 1;
+    slab->p.assign(bufs_.size(), nullptr);
+    slab->cap.assign(bufs_.size(), 0);
+    return slab;
+}
 #endif
 
 uint64_t Engine::capture_kv_cow_prefix(int64_t at, int64_t tail_end, uint8_t* tail_dst) {
 #if defined(STRATA_GPU_METAL)
-    if (bound_ != 0 || !supports_kv_cow_prefix()) return 0;
+    if (bound_ < 0 || bound_ >= sequences() || !supports_kv_cow_prefix()) return 0;
     const int64_t idx_blk = kv_cow_idx_block();
     if (idx_blk <= 0 || at <= 0 || (at % idx_blk) != 0 || at <= kv_cow_min_len()) return 0;
     if (tail_end < at || tail_end > opt_.max_context || tail_end > pos_) return 0;
@@ -5819,15 +5993,7 @@ uint64_t Engine::capture_kv_cow_prefix(int64_t at, int64_t tail_end, uint8_t* ta
         return kv_cow_pfx_->id;
     }
 
-    bool any_kv_cow = false;
-    for (const Buf& b : bufs_) {
-        if (!b.kv_cow) continue;
-        any_kv_cow = true;
-        if (!b.p || b.per <= 0 || b.bytes == 0) return 0;
-        const size_t need = size_t((tail_end + b.per - 1) / b.per) * b.bytes;
-        if (b.capacity < need) return 0;
-    }
-    if (!any_kv_cow) return 0;
+    if (!validate_kv_cow_bufs(tail_end, -1)) return 0;
 
     if (draft_ && draft_pos_ < tail_end) {
         zero_draft_gap(draft_pos_, tail_end);
@@ -5839,16 +6005,7 @@ uint64_t Engine::capture_kv_cow_prefix(int64_t at, int64_t tail_end, uint8_t* ta
         save_card_rows(at, tail_end - at, tail_dst);
     }
 
-    std::shared_ptr<PfxSlab> slab = std::make_shared<PfxSlab>();
-    slab->id = kv_cow_next_id_++;
-    slab->pfx_len = at;
-    slab->pfx_blocks = at / idx_blk;
-    slab->backing_rows = tail_end;
-    slab->idx_block = (int32_t) idx_blk;
-    slab->cache_refs = 1;
-    slab->seq_refs = 1;
-    slab->p.assign(bufs_.size(), nullptr);
-    slab->cap.assign(bufs_.size(), 0);
+    std::shared_ptr<PfxSlab> slab = init_kv_cow_slab(at, idx_blk, tail_end);
 
     metal_invalidate_graphs();
     kv_cow_slabs_.emplace(slab->id, slab);
@@ -5864,6 +6021,7 @@ uint64_t Engine::capture_kv_cow_prefix(int64_t at, int64_t tail_end, uint8_t* ta
         b.capacity = 0;
     }
     const uint64_t slab_id = slab->id;
+    kv_cow_live_bytes_ += slab->bytes;
     kv_cow_pfx_ = std::move(slab);
     kv_cow_pfx_len_ = at;
     kv_cow_pfx_blocks_ = at / idx_blk;
@@ -5879,6 +6037,188 @@ uint64_t Engine::capture_kv_cow_prefix(int64_t at, int64_t tail_end, uint8_t* ta
     (void) at;
     (void) tail_end;
     (void) tail_dst;
+    return 0;
+#endif
+}
+
+size_t Engine::kv_cow_capture_bytes() const noexcept {
+#if defined(STRATA_GPU_METAL)
+    size_t total = 0;
+    for (const Buf& b : bufs_)
+        if (b.kv_cow) total += b.capacity;
+    return total;
+#else
+    return 0;
+#endif
+}
+
+uint64_t Engine::capture_kv_cow_prefix_keep_live(int64_t at) {
+#if defined(STRATA_GPU_METAL)
+    if (bound_ < 0 || bound_ >= sequences() || kv_cow_pfx_ || !supports_kv_cow_prefix()) return 0;
+    const int64_t idx_blk = kv_cow_idx_block();
+    if (idx_blk <= 0 || at <= 0 || (at % idx_blk) != 0 || at <= kv_cow_min_len()) return 0;
+    if (at > pos_ || pos_ > opt_.max_context) return 0;
+    if (!validate_kv_cow_bufs(pos_, at)) return 0;
+
+    int64_t saved_kv_rows = kv_rows_;
+    int64_t saved_kv_reach = kv_reach_;
+    int64_t saved_pos = pos_;
+    int64_t saved_draft_pos = draft_pos_;
+    int64_t saved_ahead_pos = ahead_pos_;
+
+    struct Replacement {
+        size_t index = 0;
+        size_t cap = 0;
+        size_t off = 0;
+        size_t copy_bytes = 0;
+        void* p = nullptr;
+    };
+    std::vector<Replacement> next;
+
+    const auto release_raw = [&](void* p) noexcept {
+        if (!p) return;
+        const auto it = std::find(dev_allocs_.begin(), dev_allocs_.end(), p);
+        if (it != dev_allocs_.end()) dev_allocs_.erase(it);
+        untrack_dev_alloc(p);
+        const cudaError_t err = cudaFree(p);
+        if (err != cudaSuccess) cudaGetLastError();
+    };
+
+    std::shared_ptr<PfxSlab> slab;
+    std::vector<void*> old_ptrs;
+    std::vector<size_t> old_caps;
+    try {
+        if (draft_ && draft_pos_ < pos_) {
+            zero_draft_gap(draft_pos_, pos_);
+        }
+        metal_sync_memory();
+        sync_st("capture_kv_cow_keep_live");
+        sync_kv_stream_for_cow();
+
+        saved_kv_rows = kv_rows_;
+        saved_kv_reach = kv_reach_;
+        saved_pos = pos_;
+        saved_draft_pos = draft_pos_;
+        saved_ahead_pos = ahead_pos_;
+
+        const int64_t rem_ctx = std::max<int64_t>(0, opt_.max_context - at);
+        const int64_t sfx_rows = rem_ctx > 0
+            ? std::min<int64_t>(rem_ctx, kv_rows_for(std::max<int64_t>(1, saved_pos - at)))
+            : 0;
+
+        for (size_t i = 0; i < bufs_.size(); ++i) {
+            const Buf& b = bufs_[i];
+            if (!b.kv_cow) continue;
+            Replacement r;
+            r.index = i;
+            r.cap = sfx_rows > 0 ? size_t((sfx_rows + b.per - 1) / b.per) * b.bytes : 0;
+            if (saved_pos > at) {
+                r.off = size_t(at / b.per) * b.bytes;
+                r.copy_bytes = size_t((saved_pos - at + b.per - 1) / b.per) * b.bytes;
+                if (r.off > b.capacity || r.copy_bytes > b.capacity - r.off || r.copy_bytes > r.cap) return 0;
+            }
+            next.push_back(r);
+        }
+
+        slab = init_kv_cow_slab(at, idx_blk, saved_pos);
+        old_ptrs.reserve(next.size());
+        old_caps.reserve(next.size());
+        for (const Replacement& r : next) {
+            old_ptrs.push_back(bufs_[r.index].p);
+            old_caps.push_back(bufs_[r.index].capacity);
+        }
+        kv_cow_slabs_.reserve(kv_cow_slabs_.size() + 1);
+        for (Replacement& r : next) {
+            if (r.cap == 0) continue;
+            const Buf& b = bufs_[r.index];
+            r.p = dmalloc(r.cap, "capturing KV CoW suffix");
+            if (r.copy_bytes > 0) {
+                ck(cudaMemcpyAsync(r.p, (const uint8_t*) b.p + r.off, r.copy_bytes,
+                                   cudaMemcpyDeviceToDevice, cs(st_)),
+                   "capturing KV CoW suffix");
+            }
+            if (b.draft && r.cap > r.copy_bytes) {
+                zero_vram((uint8_t*) r.p + r.copy_bytes, r.cap - r.copy_bytes);
+            }
+        }
+        if (!next.empty()) sync_st("capture_kv_cow_keep_live");
+    } catch (const std::exception&) {
+        (void) cudaStreamSynchronize(cs(st_));
+        for (const Replacement& r : next) release_raw(r.p);
+        kv_rows_ = saved_kv_rows;
+        kv_reach_ = saved_kv_reach;
+        pos_ = saved_pos;
+        draft_pos_ = saved_draft_pos;
+        ahead_pos_ = saved_ahead_pos;
+        return 0;
+    }
+
+    const uint64_t slab_id = slab->id;
+    try {
+        metal_invalidate_graphs();
+        kv_cow_slabs_.emplace(slab_id, slab);
+        for (size_t k = 0; k < next.size(); ++k) {
+            const Replacement& r = next[k];
+            Buf& b = bufs_[r.index];
+            slab->p[r.index] = b.p;
+            slab->cap[r.index] = b.capacity;
+            slab->bytes += b.capacity;
+            const auto it = std::find(dev_allocs_.begin(), dev_allocs_.end(), b.p);
+            if (it != dev_allocs_.end()) dev_allocs_.erase(it);
+            b.p = r.p;
+            b.capacity = r.cap;
+        }
+        kv_cow_pfx_ = slab;
+        kv_cow_pfx_len_ = at;
+        kv_cow_pfx_blocks_ = at / idx_blk;
+        // Clamp against saved_kv_rows so non-kv_cow buffers (e.g. idx_pool) remain bounded by kv_rows_.
+        kv_rows_ = std::min<int64_t>(saved_kv_rows, kv_cow_pfx_len_ + metal_kv_cow_sfx_rows_cap());
+        kv_reach_ = saved_kv_reach;
+        pos_ = saved_pos;
+        draft_pos_ = saved_draft_pos;
+        // A cached lookahead draft row at ahead_pos_ >= saved_pos was not copied into the suffix buffer.
+        ahead_pos_ = (draft_ && saved_ahead_pos >= saved_pos) ? -1 : saved_ahead_pos;
+        again_ = 0;
+        alloc_caches();
+        again_ = SIZE_MAX;
+        kv_cow_live_bytes_ += slab->bytes;
+        return slab_id;
+    } catch (const std::exception&) {
+        again_ = SIZE_MAX;
+        kv_cow_slabs_.erase(slab_id);
+        kv_cow_pfx_.reset();
+        kv_cow_pfx_len_ = 0;
+        kv_cow_pfx_blocks_ = 0;
+        for (size_t k = 0; k < next.size(); ++k) {
+            const size_t i = next[k].index;
+            bufs_[i].p = old_ptrs[k];
+            bufs_[i].capacity = old_caps[k];
+            slab->p[i] = nullptr;
+            slab->cap[i] = 0;
+            if (old_ptrs[k] &&
+                std::find(dev_allocs_.begin(), dev_allocs_.end(), old_ptrs[k]) == dev_allocs_.end()) {
+                dev_allocs_.push_back(old_ptrs[k]);
+            }
+        }
+        slab->bytes = 0;
+        kv_rows_ = saved_kv_rows;
+        kv_reach_ = saved_kv_reach;
+        pos_ = saved_pos;
+        draft_pos_ = saved_draft_pos;
+        ahead_pos_ = saved_ahead_pos;
+        try {
+            again_ = 0;
+            alloc_caches();
+            again_ = SIZE_MAX;
+        } catch (...) {
+            again_ = SIZE_MAX;
+            std::terminate();
+        }
+        for (const Replacement& r : next) release_raw(r.p);
+        return 0;
+    }
+#else
+    (void) at;
     return 0;
 #endif
 }
@@ -5948,10 +6288,7 @@ size_t Engine::kv_cow_prefix_bytes(uint64_t id) const {
 
 size_t Engine::kv_cow_total_prefix_bytes() const {
 #if defined(STRATA_GPU_METAL)
-    size_t total = 0;
-    for (const auto& kv : kv_cow_slabs_)
-        if (kv.second) total += kv.second->bytes;
-    return total;
+    return kv_cow_live_bytes_;
 #else
     return 0;
 #endif
@@ -6026,6 +6363,10 @@ void Engine::abandon_pending() {
     step_batch_pos0_.clear();
     step_batch_pad_.clear();
     win_ = 0;
+    win_ro_verify_ = false;
+    win_tree_verify_ = false;
+    win_tree16_verify_ = false;
+    tree16_request_allowed_ = true;
     on_abandon_step();
     if (next_) next_->abandon_pending();
 }
@@ -6091,8 +6432,6 @@ void Engine::copy_seq(int from, int to) {
             hold(from);
         }
         const int64_t draft_pos = draft_pos_;
-        const std::vector<Buf> src = bufs_;
-        const float* state = state_;
         const std::vector<Image> images = images_;
 #if defined(STRATA_GPU_METAL)
         const std::shared_ptr<PfxSlab> src_pfx = kv_cow_pfx_;
@@ -6110,6 +6449,11 @@ void Engine::copy_seq(int from, int to) {
         }
 #endif
         if (pos > 0) cover_pages(pos);   // paged BasinKV: copy_from() shares the cold blocks
+        // Re-fetch source pointers after cover_pages() in case kv_reclaim_hook_ touched sibling buffers.
+        if (seqs_[(size_t) from].pos < pos)
+            throw KvFull("copy_seq: source sequence was evicted during KV growth");
+        const std::vector<Buf>& src = seqs_[(size_t) from].bufs;
+        const float* state = seqs_[(size_t) from].state;
         for (size_t i = 0; i < bufs_.size(); ++i) {
             const Buf& b = src[i];
             size_t bytes = 0;
@@ -6269,6 +6613,7 @@ void Engine::copy_seq_many(int from, const std::vector<int>& dsts) {
 
     // Pass 2: Enqueue all src -> dst KV/buf/state D2D copies asynchronously on st_ with ONE final sync_st().
     hold(from);
+    if (pos_ < pos) throw KvFull("copy_seq_many: source sequence was evicted during KV growth");
     const std::vector<Buf> src = bufs_;
     const float* state = state_;
     for (int to : clean_dsts) {
@@ -6350,7 +6695,7 @@ void Engine::cover_rows(int64_t end) {
         // Paged BasinKV: prefill, solo decode and row loads promise their cold blocks before writing any.
         const int seq = bound_;
         const int tokens = (int) std::min<int64_t>(end - pos_, INT32_MAX);
-        reserve_cold_all(&seq, &tokens, 1);
+        reserve_cold_all_with_reclaim(&seq, &tokens, 1, bound_);
     }
 #if defined(STRATA_GPU_METAL)
     if (opt_.metal_balanced && opt_.kv_grow) {
@@ -6462,13 +6807,14 @@ void Engine::drop_all_recordings() {
     passes_.clear();
     pass_used_.clear();
     full_eval_passes_.clear();
+    full_window_passes_.clear();
     step_passes_.clear();
     step_used_.clear();   // (destroyed with graphs_ above)
     rec_made_.clear();
     tail_ = tail_picks_ = tail_picks_logits_ = nullptr;
     for (Seq& q : seqs_) {
         q.heads.clear(); q.passes.clear(); q.pass_used.clear(); q.full_eval_passes.clear();
-        q.tail = q.tail_picks = q.tail_picks_logits = nullptr;
+        q.full_window_passes.clear(); q.tail = q.tail_picks = q.tail_picks_logits = nullptr;
     }
     recorded_ = false;
     full_graph_synced_ = false;
@@ -8999,6 +9345,14 @@ int64_t Engine::vram_used_mib() const {
 #else
     return 0;
 #endif
+}
+
+int64_t Engine::vram_total_mib() const {
+    OnCard here(device_, split_);
+    size_t free_b = 0, total_b = 0;
+    ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+    const int64_t mib = (int64_t) (total_b >> 20);
+    return mib + (next_ ? next_->vram_total_mib() : 0);
 }
 
 std::string Engine::gpu_pci_bus_ids() const {
@@ -12709,6 +13063,14 @@ void Engine::reset_call_state() {
     reset_call();
 }
 
+bool Engine::metal_widem_verify_on() const noexcept {
+#if defined(STRATA_GPU_METAL)
+    return opt_.metal_optimize && poly::metal_widem_verify_enabled();
+#else
+    return false;
+#endif
+}
+
 size_t Engine::metal_stage_fit_bytes(size_t step_max, size_t down_max, int target_cold, bool ring,
                                      size_t min_bytes, size_t cap_bytes) noexcept {
     if (target_cold <= 0 || step_max + down_max == 0) return min_bytes;
@@ -15437,8 +15799,10 @@ void Engine::alloc() {
         hn_ = state_ + rec_dev_n_;
         h_guess_ = (Likeliest*) hmalloc(sizeof(Likeliest), "pinned memory");   // likeliest() writes it
     }
-    if (block_guess_ || draft_)
-        h_block_ = (Likeliest*) hmalloc((size_t) opt_.window * sizeof(Likeliest), "pinned memory");
+    if (block_guess_ || draft_) {
+        const int block_rows = std::max(opt_.window, tree16_window_cap());
+        h_block_ = (Likeliest*) hmalloc((size_t) block_rows * sizeof(Likeliest), "pinned memory");
+    }
 #if defined(STRATA_GPU_METAL)
     d_tok_ids_ = (int32_t*) dmalloc((size_t) rows_ * sizeof(int32_t), "token ids");
     h_tok_ids_ = (int32_t*) hmalloc((size_t) rows_ * sizeof(int32_t), "token ids");
@@ -15534,9 +15898,10 @@ void Engine::alloc() {
 #endif
     const int bw_cap = batch_window_rows_cap();
     const int bdf2_rows = step_ro_verify_supported() ? batch_df2_max_rows() : 0;
+    const int widem_rows = widem_verify_logit_rows(metal_widem_verify_on(), rows_);
     const size_t logit_rows =
-        (size_t) std::max({opt_.window, (use_batch_mtp ? 2 : 1) * (opt_.batch + 1), bw_cap, min_logit_rows,
-                           metal_multi_rows, bdf2_rows});
+        (size_t) std::max({opt_.window, tree16_window_cap(), (use_batch_mtp ? 2 : 1) * (opt_.batch + 1), bw_cap,
+                           min_logit_rows, metal_multi_rows, bdf2_rows, widem_rows});
     wlogits_rows_ = (int) logit_rows;
     wlogits_ = (float*) dmalloc(logit_rows * n_vocab_ * sizeof(float), "scratch");
     h_wlogits_ = (float*) hmalloc(logit_rows * n_vocab_ * sizeof(float), "pinned memory");
@@ -16066,21 +16431,27 @@ void Engine::save_profile() const {
 
 void Engine::reset() {
     full_graph_synced_ = false;
-    async_rank_last_written_ = 0;
+    if (!in_kv_reclaim_hook_) {
+        async_rank_last_written_ = 0;
 #if defined(STRATA_GPU_METAL)
-    st_host_srcs_idle_ = false;
+        st_host_srcs_idle_ = false;
 #endif
-    ro_verify_ = false;
-    win_ro_verify_ = false;
-    tree_verify_ = false;
-    win_tree_verify_ = false;
-    ro_step_verify_tree_ = false;
-    if (step_seqs_.empty()) {
-        step_win_ro_verify_tree_ = false;
-        step_trees_.clear();
+        ro_verify_ = false;
+        win_ro_verify_ = false;
+        tree_verify_ = false;
+        win_tree_verify_ = false;
+        tree16_verify_ = false;
+        win_tree16_verify_ = false;
+        tree16_request_allowed_ = true;
+        ro_step_verify_tree_ = false;
+        if (step_seqs_.empty()) {
+            step_win_ro_verify_tree_ = false;
+            step_trees_.clear();
+        }
+        burst_n_ = 0;
+        burst_ro_verify_ = false;
+        clear_fused_draft();
     }
-    burst_n_ = 0;
-    clear_fused_draft();
     OnCard here(device_, split_);
 #if defined(STRATA_GPU_METAL)
     if (kv_cow_pfx_) {
@@ -16095,9 +16466,9 @@ void Engine::reset() {
     ck(cudaMemsetAsync(state_, 0, state_dev_n_ * sizeof(float), cs(st_)), "reset");
     pos_ = draft_pos_ = 0;
     ahead_pos_ = -1;
-    if (kv_demoted_) promote_kv();   // a new conversation reads its prompt with the cache whole again
+    if (!in_kv_reclaim_hook_ && kv_demoted_) promote_kv();   // a new conversation reads its prompt with the cache whole again
 #if defined(STRATA_GPU_METAL)
-    if (!in_read_) {
+    if (!in_kv_reclaim_hook_ && !in_read_) {
         metal_prompt_active_ = false;
         metal_prompt_shrunk_bytes_ = 0;
         clear_end_read_prompt_use();
@@ -16827,6 +17198,14 @@ void Engine::set_host_min_free_bytes(uint64_t bytes) {
 
 void Engine::set_host_reclaim_hook(HostReclaimHook hook) {
     host_reclaim_hook_ = std::move(hook);
+}
+
+void Engine::set_kv_reclaim_hook(KvReclaimHook hook) {
+    kv_reclaim_hook_ = std::move(hook);
+}
+
+void Engine::set_paged_kv_reclaim_hook(PagedKvReclaimHook hook) {
+    paged_kv_reclaim_hook_ = std::move(hook);
 }
 
 void Engine::note_host_ram_ok() {
@@ -27021,7 +27400,9 @@ void Engine::run(const int32_t* tokens, int n) {
     // leave no snapshots of the recurrent state, so their launches are others.
     // (never with the scratch in a prompt batch's layout: the recordings hold the few tokens' buffers)
     const bool ro_burst_graph = ro_verify_ && burst_ro_verify_;
-    const int graph_max_n = ro_burst_graph ? std::max(opt_.window, 15) : opt_.window;
+    const int ro_graph_cap = ro_burst_graph_cap(metal_widem_verify_on());
+    const int graph_max_n = tree16_verify_ ? std::max(opt_.window, 16)
+                                           : (ro_burst_graph ? std::max(opt_.window, ro_graph_cap) : opt_.window);
     bool replay = opt_.graphs && can_record(n) && n <= graph_max_n &&
                   (windowed_ || ro_burst_graph || block_pass_ || n == 1) &&
                   !opt_.dump && !prompt_scratch_;
@@ -27042,7 +27423,8 @@ void Engine::run(const int32_t* tokens, int n) {
             const long long t0_turn = turn(pos_);
             for (int t = 0; t < n; ++t) {
                 h_at_[2 * t] = pos_ + t;
-                h_at_[2 * t + 1] = t0_turn + cur_tree_.depth[t];
+                h_at_[2 * t + 1] =
+                    t0_turn + (tree16_verify_ ? (long long) cur_tree16_.depth[t] : (long long) cur_tree_.depth[t]);
             }
         } else {
             for (int t = 0; t < n; ++t) {
@@ -27057,7 +27439,7 @@ void Engine::run(const int32_t* tokens, int n) {
     // tail(): what the layer does with the experts' sum.  `rec` numbers the recording of m tokens' launches: a
     // call's tokens together are [0, window) by their number, and a half of a window comes after those, by the
     // window's tokens and which half it is.  Which tokens leave their state is the window's, so its halves' too.
-    const size_t wn = (size_t) std::max(opt_.window, ro_verify_supported() ? 15 : 0);
+    const size_t wn = (size_t) std::max({opt_.window, ro_verify_supported() ? ro_graph_cap : 0, tree16_window_cap()});
     const size_t recs = 3 * wn + (size_t) opt_.batch + 1;   // step()'s rows after
     // A window's tokens together, where a token alone is routed on the card (the doorbell): moe() takes the card's
     // picks for them, as step() does for its rows, so each token gets the weights and experts it gets alone.
@@ -27262,7 +27644,7 @@ void Engine::run(const int32_t* tokens, int n) {
     if (block_pass_ && !whole) replay = false;
     if (whole) {
         std::vector<int> key{block_pass_ ? -n : n, bell_ ? (bell_defer_ ? 2 : (bell_chunk_rows_ > 0 ? 3 : 1)) : 0,
-                             tree_verify_ ? 2 : (ro_verify_ ? 1 : 0)};
+                             tree16_verify_ ? 3 : (tree_verify_ ? 2 : (ro_verify_ ? 1 : 0))};
 #if defined(STRATA_GPU_METAL)
         const int bell_chunk = bell_ ? metal_bell_chunk_size() : 0;
         if (bell_) key.push_back(bell_chunk);
@@ -28201,7 +28583,7 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
     ensure_ro_step_verify();
     if (ro_step_verify_tree_) ensure_ro_step_mini_tree();
     on_before_step_windows(seqs, n);
-    if (opt_.basinkv_pool_mib != 0) reserve_cold_all(seqs, counts, n);
+    if (opt_.basinkv_pool_mib != 0) reserve_cold_all_with_reclaim(seqs, counts, n, /*protect_seq=*/-1);
     in_step_guesses_ = any_spec;
 
     const size_t total_kv_more = projected_step_windows_kv_bytes(seqs, counts, n);
@@ -28214,7 +28596,7 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
     };
     if (total_kv_more > 0) {
         MetalPendingFreeSnapshot step_pending = metal_pending_free_;
-        bool fit = ensure_vram_for_kv(total_kv_more, /*allow_reclaim=*/true, &step_pending);
+        bool fit = ensure_vram_for_kv(total_kv_more, /*allow_reclaim=*/true, /*protect_seq=*/-1, &step_pending);
         apply_step_pending(step_pending);
         if (!fit) {
             const std::optional<uint64_t> er_pre_avail = metal_host_available();
@@ -28228,16 +28610,16 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
                     metal_pending_free_, er_freed, /*pageable_freed_bytes=*/0, er_pre_avail, er_pre_vm);
                 apply_step_pending(step_pending);
             }
-            fit = ensure_vram_for_kv(total_kv_more, /*allow_reclaim=*/true, &step_pending);
+            fit = ensure_vram_for_kv(total_kv_more, /*allow_reclaim=*/true, /*protect_seq=*/-1, &step_pending);
             apply_step_pending(step_pending);
             if (!fit)
                 throw KvFull("not enough VRAM for concurrent batch attention caches; existing rows are preserved");
         }
     }
 #else
-    if (total_kv_more > 0 && !ensure_vram_for_kv(total_kv_more, /*allow_reclaim=*/true)) {
+    if (total_kv_more > 0 && !ensure_vram_for_kv(total_kv_more, /*allow_reclaim=*/true, /*protect_seq=*/-1)) {
         end_read(/*allow_refill=*/false);
-        if (!ensure_vram_for_kv(total_kv_more, /*allow_reclaim=*/true))
+        if (!ensure_vram_for_kv(total_kv_more, /*allow_reclaim=*/true, /*protect_seq=*/-1))
             throw KvFull("not enough VRAM for concurrent batch attention caches; existing rows are preserved");
     }
 #endif
@@ -28463,6 +28845,9 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
                 const Row*& p;
                 ~RowsClear() { p = nullptr; }
             } rows_clear{rows_of_};
+#if defined(STRATA_GPU_METAL)
+            StepWaveGuard step_wave_guard(*this, poly::metal_step_parallel_wave_enabled() && !bell_);
+#endif
             for (int il = lo_; il < hi_; il = next_layer(il)) {
                 Layer& L = layers_[(size_t) il];
                 rows_of_ = rows.data();
@@ -28470,8 +28855,13 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
                 layer_head(L, il, R);
                 if (!tail_by_rows() || !L.moe) rows_of_ = nullptr;
                 if (!L.moe) continue;
-                moe_shared(L, il, R);
-                moe_card(L, il, R);
+#if defined(STRATA_GPU_METAL)
+                if (!moe_parallel_wave(L, il, R))
+#endif
+                {
+                    moe_shared(L, il, R);
+                    moe_card(L, il, R);
+                }
                 layer_tail(L, il, R);
                 rows_of_ = nullptr;
             }
@@ -28538,6 +28928,14 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
         for (int il = lo_; il < hi_; il = next_layer(il))
             stats_.gpu_experts += layers_[(size_t) il].moe ? R * n_used_ : 0;
     } else {
+#if defined(STRATA_GPU_METAL)
+        bool eager_wave = poly::metal_step_parallel_wave_enabled() && !opt_.dump && !replay && card && !bell_ && batch_heads();
+        for (int il = lo_; il < hi_ && eager_wave; ++il) {
+            const Layer& L = layers_[(size_t) il];
+            if (L.moe && (L.card != 1 || batched(L, R))) eager_wave = false;
+        }
+        StepWaveGuard step_wave_guard(*this, eager_wave);
+#endif
         for (int il = lo_; il < hi_; il = next_layer(il)) {
             Layer& L = layers_[(size_t) il];
             rows_of_ = rows.data();
@@ -28548,13 +28946,20 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
             if (batched(L, R)) {
                 moe_rows(L, il, R);
             } else {
-                ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
-                moe_shared(L, il, R);
-                const bool on_card = card && moe_card(L, il, R);
-                if (on_card) {
+#if defined(STRATA_GPU_METAL)
+                if (eager_wave && moe_parallel_wave(L, il, R)) {
                     stats_.gpu_experts += R * n_used_;
-                } else if (moe(L, il, R)) {
-                    moe_add(R);
+                } else
+#endif
+                {
+                    ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+                    moe_shared(L, il, R);
+                    const bool on_card = card && moe_card(L, il, R);
+                    if (on_card) {
+                        stats_.gpu_experts += R * n_used_;
+                    } else if (moe(L, il, R)) {
+                        moe_add(R);
+                    }
                 }
             }
             if (tail_by_rows()) {
@@ -28699,7 +29104,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
         std::vector<int> toks((size_t) n);
         for (int i = 0; i < n; ++i)
             toks[(size_t) i] = is_multi ? (1 + std::max(0, multi_n_drafts[i])) : (guesses && guesses[i] >= 0 ? 2 : 1);
-        reserve_cold_all(seqs, toks.data(), n);
+        reserve_cold_all_with_reclaim(seqs, toks.data(), n, /*protect_seq=*/-1);
     }
     // Only mark speculative-guess mode when at least one sequence actually carries a draft token.
     // Preserves Contract S1 for downstream consensus routing (which skips draft-polluted steps via !in_step_guesses_).
@@ -28714,7 +29119,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
     };
     if (total_kv_more > 0) {
         MetalPendingFreeSnapshot step_pending = metal_pending_free_;
-        bool fit = ensure_vram_for_kv(total_kv_more, /*allow_reclaim=*/true, &step_pending);
+        bool fit = ensure_vram_for_kv(total_kv_more, /*allow_reclaim=*/true, /*protect_seq=*/-1, &step_pending);
         apply_step_pending(step_pending);
         if (!fit) {
             const std::optional<uint64_t> er_pre_avail = metal_host_available();
@@ -28728,16 +29133,16 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
                     metal_pending_free_, er_freed, /*pageable_freed_bytes=*/0, er_pre_avail, er_pre_vm);
                 apply_step_pending(step_pending);
             }
-            fit = ensure_vram_for_kv(total_kv_more, /*allow_reclaim=*/true, &step_pending);
+            fit = ensure_vram_for_kv(total_kv_more, /*allow_reclaim=*/true, /*protect_seq=*/-1, &step_pending);
             apply_step_pending(step_pending);
             if (!fit)
                 throw KvFull("not enough VRAM for concurrent batch attention caches; existing rows are preserved");
         }
     }
 #else
-    if (total_kv_more > 0 && !ensure_vram_for_kv(total_kv_more, /*allow_reclaim=*/true)) {
+    if (total_kv_more > 0 && !ensure_vram_for_kv(total_kv_more, /*allow_reclaim=*/true, /*protect_seq=*/-1)) {
         end_read(/*allow_refill=*/false);
-        if (!ensure_vram_for_kv(total_kv_more, /*allow_reclaim=*/true))
+        if (!ensure_vram_for_kv(total_kv_more, /*allow_reclaim=*/true, /*protect_seq=*/-1))
             throw KvFull("not enough VRAM for concurrent batch attention caches; existing rows are preserved");
     }
 #endif
@@ -28885,7 +29290,8 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
     carry_in(0, R);
     copy2(h_at_, at_, R * 2 * (int) (sizeof(long long) / 4), nullptr, nullptr, 0, st_);
 
-    const size_t wn = (size_t) std::max(opt_.window, ro_verify_supported() ? 15 : 0);
+    const size_t wn = (size_t) std::max(
+        {opt_.window, ro_verify_supported() ? ro_burst_graph_cap(metal_widem_verify_on()) : 0, tree16_window_cap()});
     const size_t recs = 3 * wn + (size_t) opt_.batch + 1, rec = (size_t) R - 1;
     const bool replay = opt_.graphs && can_record(any_guess ? 2 : 1) && !opt_.dump && !prompt_scratch_;
     const auto replayed = [&](std::vector<void*>& made, size_t key, auto&& work) -> bool {
@@ -29050,6 +29456,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
                     const Row*& p;
                     ~RowsClear() { p = nullptr; }
                 } rows_clear{rows_of_};
+                StepWaveGuard step_wave_guard(*this, poly::metal_step_parallel_wave_enabled() && !bell_ && max_moe == 0);
                 for (int moe_done = 0; il < hi_;) {
                     Layer& L = layers_[(size_t) il];
                     rows_of_ = rows.data();
@@ -29075,8 +29482,10 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
                         metal_bell_slot_ = cur_slot;
                         metal_bell_prev_slot_ = (bell_defer_ && !direct_ && cur_slot > 0) ? (cur_slot - 1) : -1;
                     }
-                    moe_shared(L, il, R);
-                    moe_card(L, il, R, bell_defer_, prev_il, prev_pass, bell_defer_ && can_defer_step(il));
+                    if (!moe_parallel_wave(L, il, R)) {
+                        moe_shared(L, il, R);
+                        moe_card(L, il, R, bell_defer_, prev_il, prev_pass, bell_defer_ && can_defer_step(il));
+                    }
                     metal_bell_slot_ = -1;
                     metal_bell_prev_slot_ = -1;
                     prev_il = il;
@@ -29563,6 +29972,15 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
         }
     } step_defer_guard{*this, step_pending};
     int step_prev_il = -1, step_prev_pass = 0;
+#if defined(STRATA_GPU_METAL)
+    bool eager_step_wave = poly::metal_step_parallel_wave_enabled() && !opt_.dump && !halved && !whole &&
+                           !direct_bell && !replay && card && !bell_ && !defer_call && batch_heads();
+    for (int il = lo_; il < hi_ && eager_step_wave; ++il) {
+        const Layer& L = layers_[(size_t) il];
+        if (L.moe && (L.card != 1 || batched(L, R))) eager_step_wave = false;
+    }
+    StepWaveGuard eager_step_wave_guard(*this, eager_step_wave);
+#endif
     for (int il = lo_; il < hi_ && !halved && !whole && !direct_bell; il = next_layer(il)) {
         Layer& L = layers_[(size_t) il];
         if (batch_heads()) {
@@ -29624,6 +30042,12 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
             }
             moe_rows(L, il, R);
         } else {
+#if defined(STRATA_GPU_METAL)
+            if (eager_step_wave && moe_parallel_wave(L, il, R)) {
+                stats_.gpu_experts += R * n_used_;
+            } else
+#endif
+            {
             // Rows the host takes, where a token alone is routed on the card (the doorbell's route_card()): they take
             // the card's picks too (moe(), step_ids_).  The host's route() computes the gates' sigmoid with its own
             // exp, which can differ from the card's in the last bit, and a row would not get the weights, or now
@@ -29706,6 +30130,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
                 } else if (moe(L, il, R)) {
                     moe_add(R);
                 }
+            }
             }
         }
         if (tail_by_rows()) {   // the rows' own states: recorded by their sequences
@@ -30591,7 +31016,7 @@ void Engine::draft_many(const int* seqs, const int32_t* tokens, int n, int32_t* 
             // Paged BasinKV: reserve all selected draft sequences together before launching any draft
             // writes so a synchronizing reserve for a later sequence cannot clear earlier promises.
             std::vector<int> ones(draft_seqs.size(), 1);
-            reserve_cold_all(draft_seqs.data(), ones.data(), (int) draft_seqs.size());
+            reserve_cold_all_with_reclaim(draft_seqs.data(), ones.data(), (int) draft_seqs.size(), /*protect_seq=*/-1);
         }
         for (size_t r = 0; r < rows.size(); ++r) {
             hold(rows[r].seq);
@@ -30700,7 +31125,7 @@ void Engine::draft_many_chain(const int* seqs, const int32_t* tokens, int n, int
             std::vector<int> d_seqs(rows.size());
             std::vector<int> ones(rows.size(), 1);
             for (size_t r = 0; r < rows.size(); ++r) d_seqs[r] = rows[r].seq;
-            reserve_cold_all(d_seqs.data(), ones.data(), (int) d_seqs.size());
+            reserve_cold_all_with_reclaim(d_seqs.data(), ones.data(), (int) d_seqs.size(), /*protect_seq=*/-1);
         }
         for (size_t r = 0; r < rows.size(); ++r) {
             hold(rows[r].seq);
@@ -31175,7 +31600,7 @@ bool Engine::try_eval_full_graph(const int32_t* tokens, bool picks, bool keep_lo
 }
 
 bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, bool want_fuse,
-                                   const PolyTreeSpec* tree, bool keep_logits) {
+                                   const PolyTreeSpec* tree, bool keep_logits, const PolyTreeSpec16* tree16) {
 #if !defined(STRATA_GPU_METAL)
     (void) tokens;
     (void) t;
@@ -31183,6 +31608,7 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
     (void) want_fuse;
     (void) tree;
     (void) keep_logits;
+    (void) tree16;
     return false;
 #else
     const bool was_synced = std::exchange(full_graph_synced_, false);
@@ -31190,9 +31616,14 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
         prompt_scratch_ || !all_cached() || bell_on(t) || !window_full_graph_ready()) {
         return false;
     }
-    if (tree != nullptr && !tree->is_linear && t >= 2 && t <= 8 && tree_verify_active(t)) {
+    const int t16_cap = tree16_window_cap();
+    const bool use_tree16 =
+        t16_cap >= 2 && t == t16_cap && tree16 != nullptr && !tree16->is_linear &&
+        t <= 16 && tree16_verify_active(t);
+    if (!use_tree16 && tree != nullptr && !tree->is_linear && t >= 2 && t <= 8 && tree_verify_active(t)) {
         return false;
     }
+    const bool eff_want_fuse = want_fuse && !use_tree16;
     for (int i = 0; i < t; ++i) {
         if (image_at(pos_ + i)) return false;
         if (tokens[i] < 0 || tokens[i] >= n_vocab_)
@@ -31202,7 +31633,7 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
         throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
     lock_idle_.store(false, std::memory_order_relaxed);
     mind_card_vram(/*allow_grow=*/false, /*mid_gen=*/true);
-    cover(want_fuse && block_guess_ ? std::min<int64_t>(opt_.max_context, pos_ + t + draft_block_cap()) : (pos_ + t));
+    cover(eff_want_fuse && block_guess_ ? std::min<int64_t>(opt_.max_context, pos_ + t + draft_block_cap()) : (pos_ + t));
     graph_room();
     if (!all_cached() || rec_off_ > 0 || rec_short_) return false;
     if (!was_synced) sync_st("window");
@@ -31225,19 +31656,29 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
         if (L.card != 1) return false;
     }
 
-    const bool use_ro = !next_ && !pass_ && !halves_ && t >= 2 && ro_verify_active(t);
+    const bool use_ro = use_tree16 || (!next_ && !pass_ && !halves_ && t >= 2 && ro_verify_active(t));
+    if (use_tree16) {
+        cur_tree16_ = *tree16;
+        prepare_tree16_verify(*tree16);
+    }
     struct WinFlags {
         bool& win;
         bool& ro;
+        bool& tr;
+        bool& tr16;
         unsigned& bits;
         ~WinFlags() {
             win = false;
             ro = false;
+            tr = false;
+            tr16 = false;
             bits = 0;
         }
-    } win_flags{windowed_, ro_verify_, snap_bits_};
+    } win_flags{windowed_, ro_verify_, tree_verify_, tree16_verify_, snap_bits_};
     windowed_ = true;
     ro_verify_ = use_ro;
+    tree_verify_ = use_tree16;
+    tree16_verify_ = use_tree16;
     snap_bits_ = use_ro ? 0u : snap_tokens(t);
     snap_at_ = use_ro ? nullptr : snap_;
 
@@ -31251,7 +31692,7 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
     const size_t r_words = (size_t) t * (size_t) streams() * (size_t) n_embd_;
     const int at_words = t * 2 * (int) (sizeof(long long) / 4);
     const bool use_gpu_emb = d_tok_embd_ != nullptr && d_tok_ids_ != nullptr;
-    const bool stage_tok_ids = (use_gpu_emb || (want_fuse && picks)) && d_tok_ids_ != nullptr;
+    const bool stage_tok_ids = (use_gpu_emb || (eff_want_fuse && picks)) && d_tok_ids_ != nullptr;
     auto* at_hv = static_cast<long long*>(gpu::host_view(at_));
     auto* r_hv = static_cast<float*>(gpu::host_view(r_));
     auto* tid_hv = stage_tok_ids ? static_cast<int32_t*>(gpu::host_view(d_tok_ids_)) : nullptr;
@@ -31259,13 +31700,15 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
     const bool direct_wlogits = !picks && wlogits_host_ != nullptr && wlogits_host_ != h_wlogits_;
     const bool logits_uma = !picks && !direct_wlogits && gpu::host_view(wlogits_) != nullptr;
 
+    const long long t0_turn = use_tree16 ? turn(pos_) : 0;
     for (int i = 0; i < t; ++i) {
+        const long long trn = use_tree16 ? (t0_turn + (long long) cur_tree16_.depth[i]) : turn(pos_ + i);
         if (at_hv) {
             at_hv[2 * i] = pos_ + i;
-            at_hv[2 * i + 1] = turn(pos_ + i);
+            at_hv[2 * i + 1] = trn;
         } else {
             h_at_[2 * i] = pos_ + i;
-            h_at_[2 * i + 1] = turn(pos_ + i);
+            h_at_[2 * i + 1] = trn;
         }
     }
     if (stage_tok_ids) {
@@ -31288,7 +31731,8 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
                          stage_tok_ids ? (tid_hv ? 1 : 0) : 2,
                          (!use_gpu_emb && r_hv) ? 1 : 0,
                          (int) snap_bits_,
-                         (int) snap_dtype_};
+                         (int) snap_dtype_,
+                         use_tree16 ? 1 : 0};
     for (int il = lo_; il < hi_; ++il) key.push_back(head_key(il, t));
 
     auto it = full_window_passes_.find(key);
@@ -31350,9 +31794,10 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
     }
     std::copy(tokens, tokens + t, win_tok_);
     win_ro_verify_ = use_ro;
-    win_tree_verify_ = false;
+    win_tree_verify_ = use_tree16;
+    win_tree16_verify_ = use_tree16;
 #if defined(STRATA_GPU_METAL)
-    if (!(picks && want_fuse && can_fuse_draft())) on_trunk_done(pos_, t);
+    if (!(picks && eff_want_fuse && can_fuse_draft())) on_trunk_done(pos_, t);
 #else
     // CUDA and SYCL: Qwen4::fuse_draft_after_window() needs on_trunk_done() to set df2_early_n_/pos0_;
     // only Metal's fused draft commits taps itself.
@@ -31360,7 +31805,7 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
 #endif
     picks_ = picks;
     picks_has_logits_ = picks && keep_logits;
-    if (picks && want_fuse) fused_draft_ready_ = fuse_draft_after_window(tokens, t);
+    if (picks && eff_want_fuse) fused_draft_ready_ = fuse_draft_after_window(tokens, t);
     sync_st("window");
     if (fused_draft_ready_) on_fused_draft_synced();
     if (picks_uma) {
@@ -31742,7 +32187,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             r_seqs.push_back(lead);
             r_toks.push_back(n);
         }
-        if (!r_seqs.empty()) reserve_cold_all(r_seqs.data(), r_toks.data(), (int) r_seqs.size());
+        if (!r_seqs.empty()) reserve_cold_all_with_reclaim(r_seqs.data(), r_toks.data(), (int) r_seqs.size(), lead);
         for (int j = 0; j < n_co; ++j) {
             hold(co[j].seq);
             cover_pages(co[j].start_pos + co[j].n);
@@ -32944,7 +33389,7 @@ unsigned Engine::snap_tokens(int t) const {
 // The recurrent layers are the only ones a wrong guess would spoil: every other layer's row of a position is
 // written again when the position gets its real token.  So they leave the state as it was after tokens of the
 // window (snap_, snap_tokens()), and keep() puts back the one after the last token that was right.
-void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree) {
+void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree, const PolyTreeSpec16* tree16) {
     full_graph_synced_ = false;
 #if defined(STRATA_GPU_METAL)
     st_host_srcs_idle_ = false;
@@ -32953,26 +33398,39 @@ void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree) {
     const bool keep_logits = !next_ && std::exchange(eval_picks_keep_logits_, false) && picks;
     const bool want_fuse = !next_ && std::exchange(fuse_draft_, false);
     fused_draft_ready_ = false;
-    if (t < 1 || t > opt_.window) {
+    auto clear_next_picks = [&] {
         for (Engine* e = next_.get(); e; e = e->next_.get()) {
             e->eval_picks_ = false;
             e->eval_picks_keep_logits_ = false;
         }
+    };
+    const int win_lim = (tree16 != nullptr) ? std::max(opt_.window, tree16_window_cap()) : opt_.window;
+    if (t < 1 || t > win_lim) {
+        clear_next_picks();
+        if (t > opt_.window)
+            throw std::invalid_argument("window: t > opt_.window requires active Tree16 verify");
         throw std::logic_error("a window takes 1 to max_window() tokens");
     }
     if (!step_seqs_.empty()) {
-        for (Engine* e = next_.get(); e; e = e->next_.get()) {
-            e->eval_picks_ = false;
-            e->eval_picks_keep_logits_ = false;
-        }
+        clear_next_picks();
         throw std::logic_error("window: a step's rows are not kept yet (keep_step())");
     }
     OnCard here(device_, split_);
     end_read();
-    if (try_window_full_graph(tokens, t, picks, want_fuse, tree, keep_logits)) return;
+    const bool want_tree16 = !next_ && !pass_ && tree16 != nullptr && !tree16->is_linear &&
+                             t >= 2 && t <= 16 && tree16_verify_active(t);
+    if (t > opt_.window && !want_tree16) {
+        clear_next_picks();
+        throw std::invalid_argument("window: t > opt_.window requires active Tree16 verify");
+    }
+    if (try_window_full_graph(tokens, t, picks, want_fuse, tree, keep_logits, tree16)) return;
     full_graph_synced_ = false;
+    const bool want_tree8 = !want_tree16 && !next_ && !pass_ && tree != nullptr && !tree->is_linear &&
+                            t >= 2 && t <= 8 && tree_verify_active(t);
+    if (want_tree16 || want_tree8) halves_ = false;
     // the two ways are a choice only with experts on the CPU; a call that records launches says nothing of them
-    const bool timed = t > 1 && !card_routes() && !bell_on(t);
+    const bool timed = !want_tree16 && !want_tree8 && t > 1 && t <= opt_.window && t <= 8 &&
+                       !card_routes() && !bell_on(t);
     const bool recorded = std::exchange(recorded_, false);
     // Under a freeze the way is the measured times', not the request's: a frozen answer's sums are the ones its
     // first token's way gives, whichever way that was.
@@ -32987,19 +33445,24 @@ void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree) {
     // ran once a token in halves, and its answers lost words.
     if (timed && !freeze_experts_) halves_ = ahead_slots_ == 0 && reads_by_layer() && pick_way(t);
     const Clock::time_point t0 = Clock::now();
-    const bool use_tree = !next_ && !pass_ && !halves_ && tree != nullptr && !tree->is_linear && t >= 2 && t <= 8 &&
-                          tree_verify_active(t);
+    const bool use_tree16 = want_tree16 && !halves_;
+    const bool use_tree = use_tree16 || (want_tree8 && !halves_);
     const bool use_ro = use_tree || (!next_ && !pass_ && !halves_ && t >= 2 && ro_verify_active(t));
-    if (use_tree) {
+    const bool eff_want_fuse = want_fuse && !use_tree;
+    if (use_tree16) {
+        cur_tree16_ = *tree16;
+        prepare_tree16_verify(*tree16);
+    } else if (use_tree) {
         cur_tree_ = *tree;
         prepare_tree_verify(*tree);
     }
     windowed_ = true;
     ro_verify_ = use_ro;
     tree_verify_ = use_tree;
+    tree16_verify_ = use_tree16;
     snap_bits_ = use_ro ? 0u : snap_tokens(t);
     snap_at_ = use_ro ? nullptr : snap_;
-    if (want_fuse && block_guess_)
+    if (eff_want_fuse && block_guess_)
         cover(std::min<int64_t>(opt_.max_context, pos_ + t + draft_block_cap()));
     try {
         if (!pass_ && next_ && split_elastic_) cover_all(pos_ + t);
@@ -33012,6 +33475,7 @@ void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree) {
         windowed_ = false;
         ro_verify_ = false;
         tree_verify_ = false;
+        tree16_verify_ = false;
         snap_bits_ = 0;
         recorded_ = recorded_ || recorded;
         throw;
@@ -33019,8 +33483,10 @@ void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree) {
     windowed_ = false;
     ro_verify_ = false;
     tree_verify_ = false;
+    tree16_verify_ = false;
     win_ro_verify_ = use_ro;
     win_tree_verify_ = use_tree;
+    win_tree16_verify_ = use_tree16;
     snap_bits_ = 0;
     std::copy(tokens, tokens + t, win_tok_);
     if (next_) {   // a card's way is timed by its own layers
@@ -33033,7 +33499,7 @@ void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree) {
         return;
     }
 #if defined(STRATA_GPU_METAL)
-    if (!(picks && want_fuse && can_fuse_draft())) on_trunk_done(pos_, t);
+    if (!(picks && eff_want_fuse && can_fuse_draft())) on_trunk_done(pos_, t);
 #else
     // CUDA and SYCL: Qwen4::fuse_draft_after_window() needs on_trunk_done() to set df2_early_n_/pos0_;
     // only Metal's fused draft commits taps itself.
@@ -33057,7 +33523,7 @@ void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree) {
 #endif
             ck(cudaMemcpyAsync(h_picks_, d_picks_, (size_t) t * sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)),
                "logits");
-        if (want_fuse) fused_draft_ready_ = fuse_draft_after_window(tokens, t);
+        if (eff_want_fuse) fused_draft_ready_ = fuse_draft_after_window(tokens, t);
     } else {
         lin(output_, h, wlogits_, t);
         finish_logits(wlogits_, t);
@@ -33068,7 +33534,7 @@ void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree) {
 #endif
                 ck(cudaMemcpyAsync(h_picks_, d_picks_, (size_t) t * sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)),
                    "logits");
-            if (want_fuse) fused_draft_ready_ = fuse_draft_after_window(tokens, t);
+            if (eff_want_fuse) fused_draft_ready_ = fuse_draft_after_window(tokens, t);
         } else if (!wlogits_host_ || wlogits_host_ == h_wlogits_) {
             ck(cudaMemcpyAsync(h_wlogits_, wlogits_, (size_t) t * n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
                "logits");
@@ -33123,7 +33589,7 @@ void Engine::keep(int n, const PolyCommitPath* path) {
     OnCard here(device_, split_);
     // The next card reads the window's rows again for the tokens it puts through its layers again: a right token's
     // row is the same, whatever came after it.
-    int32_t kept_tok[8] = {};
+    int32_t kept_tok[16] = {};
     const int32_t* draft_tok_ptr = win_tok_;
     bool replayed_run = false;
     if (win_tree_verify_) {
@@ -33136,6 +33602,7 @@ void Engine::keep(int n, const PolyCommitPath* path) {
         for (int i = 0; i < n; ++i) kept_tok[i] = win_tok_[(int) p.idx[i]];
         draft_tok_ptr = kept_tok;
         win_tree_verify_ = false;
+        win_tree16_verify_ = false;
         win_ro_verify_ = false;
         commit_ro_verify_tree(n, p);
         if (n < win_) on_keep_truncate(pos_ + n, n, win_);
@@ -33274,7 +33741,8 @@ void Engine::burst_window(const int32_t* tokens, int t, bool picks,
         if (on_slice) (void) on_slice(0, t);
         return;
     }
-    const int slice_cap = std::max(1, std::min({wlogits_rows_, opt_.window, 8}));
+    const int slice_cap =
+        burst_window_slice_cap(wlogits_rows_, opt_.window, metal_widem_verify_on(), use_picks, d_picks_rows_);
     for (int off = 0; off < t; off += slice_cap) {
         const int m = std::min(slice_cap, t - off);
         if (use_picks && !keep_logits && try_bitplane_picks(h + (size_t) off * (size_t) n_embd_, m, d_picks_)) {

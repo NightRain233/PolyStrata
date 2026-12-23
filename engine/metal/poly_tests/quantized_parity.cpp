@@ -3384,6 +3384,7 @@ int main(int argc, char** argv){
                 p::metal_detail::set_hw_topo_override_for_test(nullptr);
                 p::metal_detail::set_m5_decode_for_test(-1);
                 p::metal_detail::set_iq4xs_fast_for_test(-1);
+                p::metal_detail::set_metal_autotune_override_for_test(-1);
                 g::metal::set_optimize(true);
             }
         } iq4_guard;
@@ -3527,10 +3528,11 @@ int main(int argc, char** argv){
                 }
             }
         }
-        // (3) Apple9 8-core topo: default OFF (fallback parity) + explicit STRATA_METAL_IQ4XS_FAST=1 opt-in parity
+        // (3) Pre-M4 Apple9 8-core topo: default OFF (fallback parity) + explicit STRATA_METAL_IQ4XS_FAST=1 opt-in parity
         {
             auto t8 = p::metal_detail::hw_topo();
             t8.is_apple10 = false;
+            t8.gpu_gen = 15;
             t8.gpu_cores = 8;
             p::metal_detail::set_hw_topo_override_for_test(&t8);
             p::metal_detail::set_m5_decode_for_test(0);
@@ -3553,6 +3555,80 @@ int main(int argc, char** argv){
                 for (int rows : {2, 3, 4, 5, 8})
                     check_dense(no, rows, "iq4_xs a9_8c opt_in=1");
             p::metal_detail::set_iq4xs_fast_for_test(-1);
+        }
+        // (3b) Apple9 M4 verified tier (gpu_gen=16, 8..16 GPU cores, <= 24 GiB): default ON with autotune=1,
+        // OFF with autotune=0 or override=0; unmeasured Apple9 tiers remain default OFF.
+        {
+            auto tm4 = p::metal_detail::hw_topo();
+            tm4.is_apple10 = false;
+            tm4.gpu_gen = 16;
+            tm4.host_ram_bytes = uint64_t(16) << 30;
+            p::metal_detail::set_m5_decode_for_test(0);
+            p::metal_detail::set_iq4xs_fast_for_test(-1);
+            p::metal_detail::set_metal_autotune_override_for_test(1);
+
+            for (int cores : {8, 10}) {
+                tm4.gpu_cores = cores;
+                p::metal_detail::set_hw_topo_override_for_test(&tm4);
+                if (!p::metal_detail::metal_iq4xs_fast_enabled()) {
+                    std::printf("FAIL: iq4_xs fast expected default ON on Apple9 M4 (gen=16, %dc, 16 GiB, autotune=1)\n",
+                                cores);
+                    ++bad;
+                }
+                char tag[48];
+                std::snprintf(tag, sizeof(tag), "iq4_xs a9_m4_%dc default_on", cores);
+                for (int no : {257, 2051})
+                    for (int rows : {2, 3, 4, 5, 8})
+                        check_dense(no, rows, tag);
+            }
+
+            p::metal_detail::set_metal_autotune_override_for_test(0);
+            if (p::metal_detail::metal_iq4xs_fast_enabled()) {
+                std::printf("FAIL: iq4_xs fast expected OFF on Apple9 M4 when autotune=0\n");
+                ++bad;
+            }
+            p::metal_detail::set_metal_autotune_override_for_test(1);
+            p::metal_detail::set_iq4xs_fast_for_test(0);
+            if (p::metal_detail::metal_iq4xs_fast_enabled()) {
+                std::printf("FAIL: iq4_xs fast expected OFF on Apple9 M4 with STRATA_METAL_IQ4XS_FAST=0\n");
+                ++bad;
+            }
+            p::metal_detail::set_iq4xs_fast_for_test(-1);
+
+            for (int cores : {8, 10}) {
+                auto t_gen15 = tm4; t_gen15.gpu_gen = 15; t_gen15.gpu_cores = cores;
+                p::metal_detail::set_hw_topo_override_for_test(&t_gen15);
+                if (p::metal_detail::metal_iq4xs_fast_enabled()) {
+                    std::printf("FAIL: iq4_xs fast expected default OFF on unmeasured Apple9 gpu_gen=15 (%dc)\n", cores);
+                    ++bad;
+                }
+            }
+            auto t_7c = tm4; t_7c.gpu_cores = 7;
+            p::metal_detail::set_hw_topo_override_for_test(&t_7c);
+            if (p::metal_detail::metal_iq4xs_fast_enabled()) {
+                std::printf("FAIL: iq4_xs fast expected default OFF on unmeasured Apple9 gpu_cores=7\n");
+                ++bad;
+            }
+            auto t_20c = tm4; t_20c.gpu_cores = 20;
+            p::metal_detail::set_hw_topo_override_for_test(&t_20c);
+            if (p::metal_detail::metal_iq4xs_fast_enabled()) {
+                std::printf("FAIL: iq4_xs fast expected default OFF on unmeasured Apple9 gpu_cores=20\n");
+                ++bad;
+            }
+            auto t_32g = tm4; t_32g.host_ram_bytes = uint64_t(32) << 30;
+            p::metal_detail::set_hw_topo_override_for_test(&t_32g);
+            if (p::metal_detail::metal_iq4xs_fast_enabled()) {
+                std::printf("FAIL: iq4_xs fast expected default OFF on unmeasured Apple9 32 GiB\n");
+                ++bad;
+            }
+            p::metal_detail::set_iq4xs_fast_for_test(1);
+            if (!p::metal_detail::metal_iq4xs_fast_enabled()) {
+                std::printf("FAIL: iq4_xs fast expected ON on unmeasured Apple9 32 GiB with explicit override=1\n");
+                ++bad;
+            }
+            p::metal_detail::set_iq4xs_fast_for_test(-1);
+            p::metal_detail::set_metal_autotune_override_for_test(-1);
+            p::metal_detail::set_hw_topo_override_for_test(nullptr);
         }
         // (4) Edge-case block_iq4_xs inputs: zero block, ls=0 (-32), ls=32 (0), ls=63 (+31), subnormal d, large d, extreme nibbles
         {

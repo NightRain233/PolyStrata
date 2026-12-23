@@ -42,6 +42,7 @@ struct QsaSegSlot;
 class Qwen4 final : public Engine {
     friend struct DraftHeadTestAccess;
     friend struct PleGlobalPrefetchTestAccess;
+    friend struct MultiSeqBindTestAccess;
 public:
     ~Qwen4() override;
     void prompt_begins(const int32_t* tokens, int64_t pos0, int64_t total_n) override;
@@ -130,6 +131,13 @@ protected:
     void prepare_tree_verify(const PolyTreeSpec& tree) override;
     void commit_ro_verify_tree(int n, const PolyCommitPath& path) override;
 #endif
+#if defined(STRATA_GPU_METAL)
+    bool tree16_verify_supported() const override;
+    int tree16_window_cap() const override;
+    const PolyTreeSpec16* block_tree16() const override;
+    bool tree16_verify_active(int t) const override;
+    void prepare_tree16_verify(const PolyTreeSpec16& tree) override;
+#endif
     void guess_block(int32_t token) override;
     void on_trunk_done(int64_t pos0, int n) override;
     void on_eval_done(int64_t pos0, int n) override;
@@ -209,7 +217,10 @@ protected:
     bool card_route_supported() const override { return true; }
     bool router_rows_to_host(int n) const override {
 #if defined(STRATA_GPU_METAL)
-        (void) n;
+        if ((q4_metal_parallel_waves_enabled() || q4_metal_fused_epilogue_enabled()) &&
+            step_parallel_wave_active(n) && !bell_ && all_cached() && !opt_.dump && opt_.profile.empty()) {
+            return false;
+        }
         if (q4_metal_fused_epilogue_enabled()) return !(whole_rec_ && !bell_ && all_cached());
         return !(whole_rec_ && (bells_on_ || ((full_graph_enabled() || mtp_chain_rec_) && !bell_)));
 #else
@@ -254,6 +265,7 @@ protected:
     int widest() const override;
     int streams() const override { return hc_; }
     void reset_call() override;
+    void reset_step_wave_state() override;
     void begin_step(const int32_t* tokens, int n) override;
 #if defined(STRATA_GPU_METAL)
     bool pick_guess(Likeliest* out) override;   // --draft-vocab-file: the curated rows' result mapped back to its token
@@ -267,6 +279,7 @@ protected:
 #endif
     void read_begins(const int32_t* tokens, int n) override;   // --ple-direct's prompt read-ahead
     void on_copy_seq(int from, int to) override;
+    void on_bind(int prev, int next) override;
     bool supports_cow_prefix() const override;
     uint64_t capture_cow_prefix(int64_t len) override;
     bool prepare_save_rows(int64_t end) override;
@@ -318,9 +331,9 @@ protected:
     bool moe_sum_later(int n) const override {
 #if defined(STRATA_GPU_METAL)
         return q4_metal_fused_epilogue_enabled() && opt_.metal_optimize && all_layers_moe_combine_ok_ &&
-               whole_rec_ && !mtp_chain_rec_ && !bell_ && all_cached() && !opt_.dump && !basinkv_on() &&
-               snap_bits_ == 0 && !gelu_ && !(situ_beta_ > 0.f) && sh_fo_ != nullptr && sg_ != nullptr &&
-               n >= 1 && n <= 31;
+               (whole_rec_ || step_parallel_wave_active(n)) && !mtp_chain_rec_ && !bell_ && all_cached() &&
+               !opt_.dump && !basinkv_on() && snap_bits_ == 0 && !gelu_ && !(situ_beta_ > 0.f) &&
+               sh_fo_ != nullptr && sg_ != nullptr && n >= 1 && n <= 31;
 #else
         return whole_rec_ && !mtp_chain_rec_ && !bell_ && !rows_of_ && !opt_.dump && n >= 1 && n <= 8;
 #endif
@@ -613,6 +626,7 @@ private:
                     bool use_cached_part_ss = false);
     bool can_sh_gu_swiglu_q8(const Layer& L, int il, int n) const;
     bool can_sh_lin_pair_wave(const Layer& L, int il, int n) const;
+    bool step_parallel_wave_active(int n) const;
     bool can_moe_parallel_wave(const Layer& L, int il, int n) const;
     bool can_moe_a10(const Layer& L, int il, int n) const;
     bool a10_ffn_skips_xq(const Layer& L, int il, int n) const;
@@ -905,7 +919,11 @@ private:
     Q4HkScratch hk_scratch_;
     long long* hk_at_off_ = nullptr;     ///< device positions of the later pieces of a recorded call that the cache takes in pieces
     int32_t* hk_ids_ = nullptr;          ///< [kHkRows * qsa_sel_cap_]
-    bool hk_ready_ = false;              ///< the cache entries have been emptied since they were allocated
+    std::vector<uint8_t> hk_ready_seq_;  ///< per-sequence flag: S.hk_ent has been emptied since seq_alloc()
+    bool hk_counters_init_ = false;      ///< shared hk_scratch_.counters clock initialized to 1 once
+    bool hk_ready_cur() const noexcept {
+        return bound_ >= 0 && (size_t) bound_ < hk_ready_seq_.size() && hk_ready_seq_[(size_t) bound_] != 0;
+    }
     static constexpr int kHkRows = 32;
     // A window of guessed tokens writes its rows into the ring before it is checked; the ones that are turned down leave
     // the oldest cells of the ring overwritten. The cells that close to the ring's old end come from the pinned rows.
@@ -971,6 +989,7 @@ private:
     uint32_t* qsa_mc_ctr_ = nullptr;   ///< [2 * slots]: each layer's clock and the call's count of cells added
     int qsa_mc_rows_ = 0;
     int64_t qsa_mc_hi_ = 0;
+    int qsa_mc_seq_ = -1;
     void qsa_mc_clear();
 
     // Opt-in BasinKV per-sequence sparse KV-cache offload & lookahead prefetch (--basinkv)
@@ -1189,6 +1208,7 @@ private:
     int seg_slot_stride_ = 0;
 #endif
     bool ro_verify_en_ = true;
+    bool ro_verify_explicit_ = false;
     int gdn_ro_count_ = 0;
     int gdn_ro_max_rows_ = 0;
     bool batch_ro_step_logged_ = false;
@@ -1222,6 +1242,20 @@ private:
     PolyTreeSpec* d_batch_trees_ = nullptr;
     long long* d_kv_at_ = nullptr;
     std::vector<PolyTreeSpec> batch_tree_hosts_;
+#if defined(STRATA_GPU_METAL)
+    bool tree16_en_ = false;
+    bool tree16_layers_ok_ = false;
+    bool tree16_has_dense_only_attn_ = false;
+    int tree16_max_nodes_ = 0;
+    int tree16_width_ = 3;
+    float tree16_temp_ = 1.0f;
+    float tree16_decay_ = 0.96f;
+    PolyTreeSpec16* d_tree16_ = nullptr;
+    PolyTreeSpec16* h_tree16_pin_ = nullptr;
+    long long* d_tree_at_ = nullptr;
+    void stash_tree16_idx_kraw(const Block& B, const CacheSlot& S, bool use_qsa, int64_t pos, int64_t first,
+                               int n, const long long* at);
+#endif
 #endif
     bool bells_on_ = false;
     bool all_card_routed_ = false;        ///< opt-in STRATA_QWEN4_BELL=1: GPU doorbell for partial-VRAM spill

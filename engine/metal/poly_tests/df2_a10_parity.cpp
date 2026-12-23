@@ -1038,6 +1038,173 @@ int test_apple10_gemms(g::Stream s, std::mt19937& rng, bool is_a10) {
     return bad;
 }
 
+int test_df2_gemm_q8_mma32_and_policy(g::Stream s, std::mt19937& rng) {
+    int bad = 0;
+    auto check_pick = [&](const md::MetalHwTopo& topo, uint64_t ram_bytes, int env, bool autotune, bool optimize,
+                          int ncols, int n_in, int total_rows, bool all_mult8,
+                          const char* exp_name, uint32_t exp_rptg, uint32_t exp_threads, const char* tag) {
+        uint32_t rptg = 0, threads = 0;
+        const char* got = md::df2_gemm_q8_kernel_name(topo, ram_bytes, env, autotune, optimize,
+                                                      ncols, n_in, total_rows, all_mult8, &rptg, &threads);
+        if (std::strcmp(got, exp_name) != 0 || rptg != exp_rptg || threads != exp_threads) {
+            std::printf("FAIL df2_q8_policy [%s]: got=%s(rptg=%u,thr=%u) expected=%s(rptg=%u,thr=%u)\n",
+                        tag, got, rptg, threads, exp_name, exp_rptg, exp_threads);
+            ++bad;
+        }
+    };
+
+    // 1) Tier policy verification across Apple9 M4, unmeasured Apple9, and Apple10
+    constexpr uint64_t k16G = uint64_t(16) << 30;
+    constexpr uint64_t k24G = uint64_t(24) << 30;
+    constexpr uint64_t k32G = uint64_t(32) << 30;
+    constexpr uint64_t k64G = uint64_t(64) << 30;
+
+    md::MetalHwTopo m4{};
+    m4.is_apple10 = false;
+    m4.gpu_gen = 16;
+    m4.gpu_cores = 10;
+    m4.host_ram_bytes = k16G;
+
+    // Apple9 M4 default ON (autotune=1) for both 8c (binned Air) and 10c (full base M4):
+    // 512..3072 -> mma32, 4096/8192 -> mma64, 256 -> k4
+    for (int cores : {8, 10}) {
+        md::MetalHwTopo m4_c = m4;
+        m4_c.gpu_cores = cores;
+        for (int rows : {512, 1024, 2048, 3072})
+            check_pick(m4_c, k16G, -1, true, true, 8, 2048, rows, true, "df2_gemm_q8_mma32", 32u, 128u, "m4_mma32");
+        for (int rows : {4096, 8192})
+            check_pick(m4_c, k16G, -1, true, true, 8, 2048, rows, true, "df2_gemm_q8_mma64", 64u, 128u, "m4_mma64");
+        check_pick(m4_c, k16G, -1, true, true, 8, 2048, 256, true, "df2_gemm_q8_k4", 1u, 128u, "m4_256_k4");
+    }
+    // Upper verified boundary (16c, 24 GiB) -> ON
+    md::MetalHwTopo m4_hi = m4;
+    m4_hi.gpu_cores = 16;
+    m4_hi.host_ram_bytes = k24G;
+    check_pick(m4_hi, k24G, -1, true, true, 4, 1024, 2048, true, "df2_gemm_q8_mma32", 32u, 128u, "m4_16c_24g");
+    // Rollback switches & guards on Apple9 M4
+    check_pick(m4, k16G, -1, false, true, 8, 2048, 2048, true, "df2_gemm_q8_2", 2u, 64u, "m4_autotune0");
+    check_pick(m4, k16G, -1, false, true, 8, 2048, 512, true, "df2_gemm_q8_k4", 1u, 128u, "m4_autotune0_512");
+    check_pick(m4, k16G, 0, true, true, 8, 2048, 2048, true, "df2_gemm_q8_2", 2u, 64u, "m4_env0_2048");
+    check_pick(m4, k16G, 0, true, true, 8, 2048, 8192, true, "df2_gemm_q8_2", 2u, 64u, "m4_env0_8192");
+    check_pick(m4, k16G, 1, false, true, 8, 2048, 2048, true, "df2_gemm_q8_mma32", 32u, 128u, "m4_env1_override");
+    check_pick(m4, k16G, -1, true, false, 8, 2048, 2048, true, "df2_gemm_q8", 4u, 128u, "m4_opt0");
+    check_pick(m4, k16G, -1, true, true, 8, 2048, 2048, false, "df2_gemm_q8_2", 2u, 64u, "m4_not_mult8");
+    check_pick(m4, k16G, -1, true, true, 3, 2048, 2048, true, "df2_gemm_q8_2", 2u, 64u, "m4_ncols3");
+    check_pick(m4, k16G, -1, true, true, 8, 128, 2048, true, "df2_gemm_q8_2", 2u, 64u, "m4_nin128");
+
+    // Unmeasured Apple9 tiers: default OFF (_2), explicit env=1 -> mma32/mma64
+    auto check_unmeasured_a9 = [&](md::MetalHwTopo t, uint64_t ram, const char* tag) {
+        check_pick(t, ram, -1, true, true, 8, 2048, 2048, true, "df2_gemm_q8_2", 2u, 64u, tag);
+        check_pick(t, ram, -1, true, true, 8, 2048, 8192, true, "df2_gemm_q8_2", 2u, 64u, tag);
+        check_pick(t, ram, 1, true, true, 8, 2048, 2048, true, "df2_gemm_q8_mma32", 32u, 128u, tag);
+        check_pick(t, ram, 1, true, true, 8, 2048, 4096, true, "df2_gemm_q8_mma64", 64u, 128u, tag);
+    };
+    { auto t = m4; t.gpu_gen = 15; t.gpu_cores = 8; check_unmeasured_a9(t, k16G, "a9_gen15_8c"); }
+    { auto t = m4; t.gpu_gen = 15; t.gpu_cores = 10; check_unmeasured_a9(t, k16G, "a9_gen15_10c"); }
+    { auto t = m4; t.gpu_cores = 7; check_unmeasured_a9(t, k16G, "a9_7c"); }
+    { auto t = m4; t.gpu_cores = 20; check_unmeasured_a9(t, k16G, "a9_20c"); }
+    { auto t = m4; t.host_ram_bytes = k32G; check_unmeasured_a9(t, k32G, "a9_32g"); }
+    { auto t = m4; t.host_ram_bytes = 0; check_unmeasured_a9(t, 0, "a9_ram0"); }
+
+    // Apple10: byte-identical to origin/main (2048/4096 -> _2, 8192 -> mma64, never mma32)
+    md::MetalHwTopo a10{};
+    a10.is_apple10 = true;
+    a10.gpu_gen = 17;
+    a10.gpu_cores = 20;
+    a10.host_ram_bytes = k64G;
+    check_pick(a10, k64G, -1, true, true, 8, 2048, 2048, true, "df2_gemm_q8_2", 2u, 64u, "a10_2048");
+    check_pick(a10, k64G, -1, true, true, 8, 2048, 4096, true, "df2_gemm_q8_2", 2u, 64u, "a10_4096");
+    check_pick(a10, k64G, -1, true, true, 8, 2048, 8192, true, "df2_gemm_q8_mma64", 64u, 128u, "a10_8192");
+    check_pick(a10, k64G, 1, true, true, 8, 2048, 2048, true, "df2_gemm_q8_2", 2u, 64u, "a10_env1_no_mma32");
+    check_pick(a10, k64G, -1, false, true, 8, 2048, 8192, true, "df2_gemm_q8_2", 2u, 64u, "a10_autotune0");
+    check_pick(a10, k64G, 0, true, true, 8, 2048, 8192, true, "df2_gemm_q8_2", 2u, 64u, "a10_env0");
+
+    // 2) Live GPU numerical parity: df2_gemm_q8_mma32 vs df2_gemm_q8_2 (runs on both Apple9 and Apple10!)
+    std::uniform_int_distribution<int> cdist(-127, 127);
+    std::uniform_real_distribution<float> sdist(0.002f, 0.015f);
+    struct Shape { std::vector<int> n_outs; const char* tag; };
+    const Shape shapes[] = {
+        {{512},             "512_1m"},
+        {{256, 256},        "512_2m"},
+        {{512, 512},        "1024_2m"},
+        {{1024, 512, 512},  "2048_3m"},
+        {{1024, 1024, 1024},"3072_3m"},
+        {{256, 264},        "520_tail2m"},
+        {{1024, 512, 520},  "2056_tail3m"},
+    };
+    constexpr int kGuardFloats = 16;
+    constexpr float kGuardVal = -98765.25f;
+
+    for (int n_in : {1024, 2048}) {
+        const int nb = n_in >> 5;
+        for (const auto& sh : shapes) {
+            const int n_mats = int(sh.n_outs.size());
+            int n_outs[3]{};
+            std::vector<std::unique_ptr<Buffer>> d_wq, d_wd;
+            const void* wq_p[3]{};
+            const void* wd_p[3]{};
+            for (int j = 0; j < n_mats; ++j) {
+                n_outs[j] = sh.n_outs[size_t(j)];
+                std::vector<int8_t> hq(size_t(n_outs[j]) * size_t(n_in));
+                std::vector<uint16_t> hd(size_t(n_outs[j]) * size_t(nb));
+                for (auto& c : hq) c = int8_t(cdist(rng));
+                for (auto& d : hd) d = ggml_fp32_to_fp16(sdist(rng));
+                d_wq.push_back(std::make_unique<Buffer>(hq.size()));
+                d_wq.back()->put(hq.data(), hq.size());
+                d_wd.push_back(std::make_unique<Buffer>(hd.size() * 2u));
+                d_wd.back()->put(hd.data(), hd.size() * 2u);
+                wq_p[j] = d_wq.back()->ptr;
+                wd_p[j] = d_wd.back()->ptr;
+            }
+            for (int ncols : {4, 6, 8}) {
+                auto h_x = rand_vec(size_t(ncols) * size_t(n_in), rng, -1.0f, 1.0f);
+                Buffer d_x(h_x);
+                Buffer d_xq(size_t(ncols) * size_t(n_in));
+                Buffer d_xd(size_t(ncols) * size_t(nb) * sizeof(float));
+                md::df2_baseline_quant_rows(d_x.as<float>(), n_in, d_xq.ptr, d_xd.as<float>(), ncols, s);
+
+                std::vector<std::unique_ptr<Buffer>> d_yref, d_ygot;
+                float* yref_p[3]{};
+                float* ygot_p[3]{};
+                for (int j = 0; j < n_mats; ++j) {
+                    const size_t n_el = size_t(ncols) * size_t(n_outs[j]);
+                    std::vector<float> init(n_el + kGuardFloats, NAN);
+                    for (int g_i = 0; g_i < kGuardFloats; ++g_i) init[n_el + size_t(g_i)] = kGuardVal;
+                    d_yref.push_back(std::make_unique<Buffer>(n_el * sizeof(float)));
+                    d_ygot.push_back(std::make_unique<Buffer>(init.size() * sizeof(float)));
+                    d_ygot.back()->put(init.data(), init.size() * sizeof(float));
+                    yref_p[j] = d_yref.back()->as<float>();
+                    ygot_p[j] = d_ygot.back()->as<float>();
+                }
+                md::df2_baseline_gemm_q8(wq_p, wd_p, d_xq.ptr, d_xd.as<float>(),
+                                         yref_p, n_outs, n_mats, n_in, ncols, "df2_gemm_q8_2", s);
+                md::df2_baseline_gemm_q8(wq_p, wd_p, d_xq.ptr, d_xd.as<float>(),
+                                         ygot_p, n_outs, n_mats, n_in, ncols, "df2_gemm_q8_mma32", s);
+                ck(g::stream_synchronize(s));
+                for (int j = 0; j < n_mats; ++j) {
+                    const size_t n_el = size_t(ncols) * size_t(n_outs[j]);
+                    auto got_full = d_ygot[j]->read<float>(n_el + kGuardFloats);
+                    int oob = 0;
+                    for (int g_i = 0; g_i < kGuardFloats; ++g_i)
+                        if (got_full[n_el + size_t(g_i)] != kGuardVal) ++oob;
+                    if (oob) {
+                        std::printf("FAIL mma32_%s(K=%d,M=%d,mat=%d): %d OOB guard writes\n",
+                                    sh.tag, n_in, ncols, j, oob);
+                        bad += oob;
+                    }
+                    std::vector<float> got(got_full.begin(), got_full.begin() + ptrdiff_t(n_el));
+                    char lbl[96];
+                    std::snprintf(lbl, sizeof lbl, "mma32_%s(K=%d,M=%d,mat=%d)", sh.tag, n_in, ncols, j);
+                    bad += compare_rel(got, d_yref[j]->read<float>(n_el), 1e-4f, lbl);
+                }
+            }
+        }
+    }
+
+    std::printf("df2_gemm_q8_mma32_and_policy: %s\n", bad ? "FAIL" : "OK");
+    return bad;
+}
+
 }  // namespace
 
 int main() {
@@ -1049,6 +1216,7 @@ int main() {
 
     int bad = 0;
     bad += test_policy_and_zero_vram(is_a10);
+    bad += test_df2_gemm_q8_mma32_and_policy(s, rng);
     bad += test_fp16_producers_parity(s, rng);
     bad += test_conv_vec_parity(s, rng);
     bad += test_synthetic_drafter_e2e(rng, is_a10);

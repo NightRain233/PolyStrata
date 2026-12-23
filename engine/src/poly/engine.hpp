@@ -450,7 +450,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 45;
+constexpr uint32_t kPolyEngineAbiRev = 46;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -769,7 +769,8 @@ public:
     int max_window() const { return opt_.window; }
     /// --partial-window widened this start's window (wide_cap.hpp): the draft block's guesses then go through WideCap.
     bool partial_window_on() const { return partial_window_on_; }
-    void window(const int32_t* tokens, int t, const PolyTreeSpec* tree = nullptr);
+    void window(const int32_t* tokens, int t, const PolyTreeSpec* tree = nullptr,
+                const PolyTreeSpec16* tree16 = nullptr);
     const float* logits_of(int i) const {
         return next_ ? next_->logits_of(i) : (wlogits_host_ ? wlogits_host_ : h_wlogits_) + (size_t) i * n_vocab_;
     }
@@ -897,6 +898,15 @@ public:
     virtual float tree_depth_decay() const { return 0.96f; }
     /// Non-null when the last guess_block() produced a B<=8 tree topology eligible for tree verify.
     virtual const PolyTreeSpec* block_tree() const { return nullptr; }
+    /// True when the engine supports B<=16 Metal Apple10 solo speculative tree verify (STRATA_METAL_TREE_VERIFY=1).
+    virtual bool tree16_verify_supported() const { return false; }
+    /// Target verify bucket size (0 when OFF/Apple9, else 8/12/16) for sizing h_block_/wlogits_rows_.
+    virtual int tree16_window_cap() const { return 0; }
+    bool can_tree16_verify(int t) const { return tree16_verify_active(t); }
+    /// Non-null when the last guess_block() produced a B<=16 tree topology eligible for Metal Apple10 solo tree verify.
+    virtual const PolyTreeSpec16* block_tree16() const { return nullptr; }
+    /// Request-level gate updated before draft() so T>0 / XGrammar / Leviathan / OOM-fallback requests stay linear.
+    void set_tree16_request_allowed(bool allow) { tree16_request_allowed_ = allow; }
     int block_drafts() const { return block_n_; }
     int32_t block_token(int i) const { return h_block_[i].token; }
     float block_prob(int i) const { return h_block_[i].prob; }
@@ -1013,6 +1023,7 @@ public:
     int reserve_mib() const { return reserve_mib_; }
     int64_t vram_free_mib() const;
     int64_t vram_used_mib() const;
+    int64_t vram_total_mib() const;
     /// Normalized PCI bus IDs ("domain:bus:dev.fn", comma-separated across split cards) of the GPUs this engine uses;
     /// empty on backends without PCI bus IDs (Metal/SYCL) or when unavailable.
     std::string gpu_pci_bus_ids() const;
@@ -1066,6 +1077,16 @@ public:
     /// and returns exact host heap bytes freed. Must never call back into Engine.
     using HostReclaimHook = std::function<size_t(size_t)>;
     void set_host_reclaim_hook(HostReclaimHook hook);
+    /// Optional KV VRAM reclaim callback invoked before shrinking the GPU expert cache when growing KV
+    /// (e.g. evicting idle GPU-resident conversations). Takes target deficit bytes and the sequence index to protect,
+    /// returning exact KV bytes freed. Re-entrancy is guarded by `in_kv_reclaim_hook_`.
+    using KvReclaimHook = std::function<size_t(size_t need_bytes, int protect_seq)>;
+    void set_kv_reclaim_hook(KvReclaimHook hook);
+    /// Optional paged BasinKV cold-pool reclaim callback invoked 1-by-1 when `reserve_cold_all()` hits `KvFull`.
+    /// Takes the sequence index to protect (`-1` when none beyond active batch/prefill guards), returning `1` if an
+    /// idle GPU sequence was evicted or `0` when none remain. Re-entrancy is guarded by `in_kv_reclaim_hook_`.
+    using PagedKvReclaimHook = std::function<size_t(int protect_seq)>;
+    void set_paged_kv_reclaim_hook(PagedKvReclaimHook hook);
     bool uses_mapped_cold_experts() const { return soft_mmap_ || (next_ && next_->uses_mapped_cold_experts()); }
     static int metal_auto_window(int default_window, bool has_recurrent, bool partial_cache, bool auto_enabled) {
         return (auto_enabled && has_recurrent && partial_cache && default_window > 2) ? 2 : default_window;
@@ -1289,6 +1310,8 @@ public:
     virtual int64_t kv_cow_idx_block() const { return 0; }
     virtual int64_t kv_cow_min_len() const { return 0; }
     uint64_t capture_kv_cow_prefix(int64_t at, int64_t tail_end, uint8_t* tail_dst);
+    uint64_t capture_kv_cow_prefix_keep_live(int64_t at);
+    size_t kv_cow_capture_bytes() const noexcept;
     bool mount_kv_cow_prefix(uint64_t id, int64_t len);
     bool has_kv_cow_prefix(uint64_t id) const;
     size_t kv_cow_prefix_bytes(uint64_t id) const;
@@ -1464,6 +1487,8 @@ protected:
     virtual int streams() const = 0;
     /// Clear any per-call state before run(), step(), or read_groups() starts (or unwinds).
     virtual void reset_call() {}
+    /// Clear transient parallel-wave / fused-epilogue state when a contiguous step wave pass exits or unwinds.
+    virtual void reset_step_wave_state() {}
     /// Optional host hook called in run() and step() after r_ (and at_) upload, before any layer or CUDA Graph launch.
     virtual void begin_step(const int32_t* tokens, int n) { (void) tokens; (void) n; }
     /// Called before any forward pass (eval, full-graph eval/window, burst_window, step/step_multi/step_batch,
@@ -1475,6 +1500,8 @@ protected:
     virtual void read_begins(const int32_t* tokens, int n) { (void) tokens; (void) n; }
     /// Optional hook called by copy_seq() to duplicate any architecture-private per-sequence host state.
     virtual void on_copy_seq(int from, int to) { (void) from; (void) to; }
+    /// Called after hold() switches bound_ from `prev` to `next` (prev != next).
+    virtual void on_bind(int prev, int next) { (void) prev; (void) next; }
     /// Promise the paged cold pool the blocks that appending tokens[i] tokens to seqs[i] may take, before any
     /// state changes; throws KvFull (rows preserved) when they cannot be had. No-op without a paged pool.
     virtual void reserve_cold(const int* seqs, const int* tokens, int n) { (void) seqs; (void) tokens; (void) n; }
@@ -1717,6 +1744,7 @@ protected:
     }
     bool whole_rec_ = false;         ///< a call's whole pass is being recorded (head, experts and tail of every layer)
     bool whole_chunk_end_ = false;   ///< last layer run of a split whole-pass chunk (blocks cross-layer fusion)
+    bool step_wave_pass_ = false;    ///< contiguous single-pass step()/step_multi()/step_windows() calling moe_parallel_wave() without per-layer graph splits
 #if defined(STRATA_GPU_METAL)
     bool planar_q8_ok_ = false;
     int planar_repack_tensors_ = 0;
@@ -2020,6 +2048,11 @@ protected:
         return false;
     }
     virtual void prepare_tree_verify(const PolyTreeSpec& tree) { (void) tree; }
+    virtual bool tree16_verify_active(int t) const {
+        (void) t;
+        return false;
+    }
+    virtual void prepare_tree16_verify(const PolyTreeSpec16& tree) { (void) tree; }
     virtual void commit_ro_verify_tree(int n, const PolyCommitPath& path) {
         (void) n;
         (void) path;
@@ -2164,7 +2197,7 @@ protected:
     void run(const int32_t* tokens, int n);
     bool try_eval_full_graph(const int32_t* tokens, bool picks, bool keep_logits);
     bool try_window_full_graph(const int32_t* tokens, int t, bool picks, bool want_fuse, const PolyTreeSpec* tree,
-                               bool keep_logits);
+                               bool keep_logits, const PolyTreeSpec16* tree16 = nullptr);
     bool pick_way(int t);
     void took_way(int t, double ms);
     void layer(int il, int n);
@@ -2238,6 +2271,27 @@ protected:
     bool ring_plan_for(const Layer& L, int* half);
     void drop_ring_next();
     void reset_call_state();
+    bool metal_widem_verify_on() const noexcept;
+#if defined(STRATA_GPU_METAL)
+    struct StepWaveGuard {
+        Engine& e;
+        bool prev = false;
+        bool active = false;
+        StepWaveGuard(Engine& eng, bool en) : e(eng), prev(eng.step_wave_pass_), active(en) {
+            if (active) {
+                e.reset_step_wave_state();
+                e.step_wave_pass_ = true;
+            }
+        }
+        ~StepWaveGuard() {
+            if (!active) return;
+            e.step_wave_pass_ = prev;
+            e.moe_left_ = false;
+            e.moe_left_scale_ = nullptr;
+            try { e.reset_step_wave_state(); } catch (...) {}
+        }
+    };
+#endif
 #if defined(STRATA_GPU_METAL)
     static int parse_metal_moe_dq_min_rows_env(const char* raw);
     void fit_metal_stage();
@@ -2416,7 +2470,7 @@ protected:
                    const int32_t* multi_drafts, const int* multi_n_drafts, int multi_stride);
     VramBudgetConfig vram_budget_config() const;
     VramBudgetSnapshot query_vram_snapshot(size_t extra_need_bytes, bool force);
-    bool ensure_vram_for_kv(size_t more, bool allow_reclaim
+    bool ensure_vram_for_kv(size_t more, bool allow_reclaim, int protect_seq = -2
 #if defined(STRATA_GPU_METAL)
                             , MetalPendingFreeSnapshot* persist_pending = nullptr
 #endif
@@ -3027,12 +3081,15 @@ protected:
     int64_t kv_cow_pfx_blocks_ = 0;
     std::unordered_map<uint64_t, std::shared_ptr<PfxSlab>> kv_cow_slabs_;
     uint64_t kv_cow_next_id_ = 1;
+    size_t kv_cow_live_bytes_ = 0;
     int64_t metal_kv_cow_sfx_rows_cap() const noexcept;
     int64_t metal_all_per_rows_cap() const noexcept;
     void free_kv_cow_slab(PfxSlab& slab) noexcept;
     void detach_bound_kv_cow_pfx() noexcept;
     bool attach_bound_kv_cow_pfx(const std::shared_ptr<PfxSlab>& slab, int64_t pfx_len, int64_t pfx_blocks) noexcept;
     void handle_kv_cow_pos_change(int64_t pos);
+    bool validate_kv_cow_bufs(int64_t tail_end, int64_t check_align_at) const noexcept;
+    std::shared_ptr<PfxSlab> init_kv_cow_slab(int64_t at, int64_t idx_blk, int64_t backing_rows);
 #endif
     size_t other_rows() const;
     size_t budget_ = 0;          ///< their VRAM and the expert cache's together, as the cache was filled
@@ -3052,7 +3109,7 @@ protected:
     // the last token of the sequence, and the outputs of the tokens of the call under way follow it.
     float* hn_ = nullptr;
     Likeliest* h_guess_ = nullptr;   ///< a guess and its probability, pinned
-    int32_t win_tok_[8] = {};           ///< the window's tokens, for keep()
+    int32_t win_tok_[16] = {};          ///< the window's tokens, for keep()
     int64_t ahead_pos_ = -1;            ///< draft() has left the block's row of this position as its token leaves it,
     int32_t ahead_tok_ = 0;             ///< which is this one
     float* snap_ = nullptr;      ///< window(): the recurrent state after tokens of it (snap_tokens()), snap_stride_ apart
@@ -3084,9 +3141,13 @@ protected:
     std::vector<int32_t> step_batch_tok_;
     std::vector<int64_t> step_batch_pos0_;
     std::vector<uint8_t> step_batch_pad_;
-    bool tree_verify_ = false;   ///< the call under way is a B<=8 tree verify window (implies ro_verify_)
+    bool tree_verify_ = false;   ///< the call under way is a tree verify window (implies ro_verify_)
     bool win_tree_verify_ = false; ///< pending window() used tree_verify_ and awaits commit_ro_verify_tree() in keep()
-    PolyTreeSpec cur_tree_{};    ///< host copy of active tree topology during window()
+    bool tree16_verify_ = false; ///< the call under way is a B<=16 Metal Apple10 solo tree verify window
+    bool win_tree16_verify_ = false; ///< pending window() used tree16_verify_
+    bool tree16_request_allowed_ = true; ///< per-request gate: false for T>0, active grammar, Leviathan, or OOM fallback
+    PolyTreeSpec cur_tree_{};    ///< host copy of active B<=8 tree topology during window()
+    PolyTreeSpec16 cur_tree16_{}; ///< host copy of active B<=16 tree topology during window()
     // step() with guesses: shared rollback buffer (aliased with snap_ when both are present)
     float* step_snap_ = nullptr;
     float* step_h_ = nullptr;           ///< draft_many() and keep_step(): the rows' model outputs, gathered
@@ -3425,6 +3486,7 @@ protected:
     friend struct MetalElasticReserveTestAccess;
     friend struct SaveExtraOnlyTestAccess;
     friend struct BatchMtpChainTestAccess;
+    friend struct MultiSeqBindTestAccess;
     bool next_read_ = false;                      ///< a read whose layers' last calls may copy the next one's experts
     uint8_t* next_pin_[2] = {nullptr, nullptr};   ///< the gathered experts, as the staging buffer lays them out
     size_t next_pin_bytes_ = 0;
@@ -3788,8 +3850,14 @@ protected:
     void fold_stage_use_and_rank(int written);
     StageKvCeiling kv_ceiling_card(int stage_idx, int64_t cap_tokens = -1) const;
     const Engine* stage_at(int stage) const;
+    bool in_kv_reclaim_hook() const noexcept { return in_kv_reclaim_hook_; }
 
 private:
+    struct KvReclaimScope;
+    KvReclaimHook kv_reclaim_hook_;
+    PagedKvReclaimHook paged_kv_reclaim_hook_;
+    bool in_kv_reclaim_hook_ = false;
+    void reserve_cold_all_with_reclaim(const int* seqs, const int* tokens, int n, int protect_seq);
     void recompute_outside_bytes() noexcept;
     void refresh_stage_uncached(size_t ram_avail = 0, size_t ram_headroom = 0);
     void activate_cold_pool(size_t slots, size_t alloc_bytes,

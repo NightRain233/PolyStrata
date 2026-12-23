@@ -125,6 +125,18 @@ bool metal_dense_a10_bf16_many_fits(int type, int ni, const int* n_outs, int cou
 /// else 16.
 int metal_a10_max_decode_rows() noexcept;
 
+/// Opt-in Apple10 concurrent step() / step_multi() / step_windows() FFN parallel wave + fused epilogue gate
+/// (STRATA_METAL_STEP_PARALLEL_WAVE, default 0). Strictly fail-closed on non-Apple10 / gpu_gen < 17 and
+/// requires metal_dense_a10_enabled().
+bool metal_step_parallel_wave_enabled() noexcept;
+void metal_step_parallel_wave_set_override(int v) noexcept;
+
+/// Opt-in Apple10 wide-M (M=9..16) burst_window verify lift (STRATA_METAL_WIDEM_VERIFY, default 0):
+/// lifts RO burst layer graph cap 15->16, ensures wlogits_rows_ >= min(rows_, 16), and widens burst_window
+/// LM head slice_cap to 16. Strictly fail-closed on non-Apple10 / gpu_gen < 17 (0 extra VRAM when OFF or Apple9).
+bool metal_widem_verify_enabled() noexcept;
+void metal_widem_verify_set_override(int v) noexcept;
+
 /// Compile all dense_a10 Metal 4 pipelines and pre-allocate fixed scratch (~2.75 MiB) once on Apple10
 /// when enabled. Zero-cost immediate return when disabled or on non-Apple10. Safe before ICB capture.
 void warm_dense_a10_pipelines();
@@ -235,6 +247,10 @@ bool dense_a10_simt_k8_flag_on() noexcept;
 /// Pure env/override/string parsers for STRATA_METAL_A10_SMALL_N (for policy tests on all Macs).
 int parse_a10_small_n_str(const char* raw) noexcept;
 int a10_small_n_flag_val() noexcept;
+
+/// Pure env/override checks for STRATA_METAL_STEP_PARALLEL_WAVE and STRATA_METAL_WIDEM_VERIFY (policy tests).
+bool step_parallel_wave_flag_on() noexcept;
+bool widem_verify_flag_on() noexcept;
 
 /// Direct pure-SIMT TileQ8_0_K8 launcher for live parity & micro-benchmark sweeping on all Macs.
 bool dense_a10_simt_k8_raw(const void* const* ws, const void* x_h, float* const* ys,
