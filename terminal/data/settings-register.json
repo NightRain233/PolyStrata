@@ -23284,6 +23284,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_DENSE_A10_B32",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/dense_a10_b32.cpp",
+     "line": 31,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in (=1, default OFF) Apple10 Metal 4 TM=32 (rows in [17, 64]) TileQ8_0_K8 dense decode GEMM (pipelined 16_k8 for sum_no < 4096, 32_k4 for sum_no >= 4096; requires STRATA_METAL_PLANAR_Q8_K8=1 and fails closed on non-Apple10).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_DENSE_A10_BF16",
    "backends": [
     "metal"
