@@ -6755,7 +6755,8 @@ float* DFlash2Drafter::batch_taps(std::string& err) {
 
 bool DFlash2Drafter::can_draft_slots(const BatchSlotItem* items, int n_items) const {
     if (!loaded() || !bound() || items == nullptr || n_items < 1 || n_items > kMaxBatchSlots) return false;
-    if (impl_->tree_on) return false;
+    // draft_slots() uses batch_work and batch_work->graphs exclusively and never reads or mutates tree_on / h_tree /
+    // solo exec[0..8], so it coexists with solo tree_mode() without tearing down solo graphs.
     const int ns = num_slot_rings();
     for (int i = 0; i < n_items; ++i) {
         if (items[i].slot < 0 || items[i].slot >= ns || items[i].n_new < 0 || items[i].pos0 < 0 ||

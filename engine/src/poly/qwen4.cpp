@@ -1120,6 +1120,7 @@ void Qwen4::load_geometry() {
 #if !defined(STRATA_GPU_SYCL)
     {
         const char* rv = std::getenv("STRATA_POLY_GDN_RO_VERIFY");
+        ro_verify_forced_ = (rv && rv[0] == '1');
 #if defined(STRATA_GPU_METAL)
         // Auto-enable GDN read-only verify on <= 24 GiB Macs (eliminates up to 379 MiB of recurrent state
         // snapshots, returning +180..+340 extra hot experts directly to the VRAM cache), whenever DFlash2
@@ -1129,7 +1130,7 @@ void Qwen4::load_geometry() {
         const bool want_batch_mtp_chain =
             opt_.batch > 0 && batch_mtp_enabled() && opt_.draft_model.empty() &&
             parse_metal_batch_mtp_k_env(std::getenv("STRATA_METAL_BATCH_MTP_K")) >= 2;
-        ro_verify_en_ = (rv && rv[0] == '1') ||
+        ro_verify_en_ = ro_verify_forced_ ||
                         (!(rv && rv[0] == '0') &&
                          (metal_small_ram_cap() != SIZE_MAX || !opt_.draft_model.empty() || want_batch_mtp_chain));
 #else
@@ -1172,6 +1173,7 @@ void Qwen4::load_geometry() {
         // SYCL: read-only GDN verify on by default, as on CUDA (=0 off); no tree verify yet (its kernels have no SYCL
         // code), so STRATA_POLY_TREE is not read
         const char* rv = std::getenv("STRATA_POLY_GDN_RO_VERIFY");
+        ro_verify_forced_ = (rv && rv[0] == '1');
         ro_verify_en_ = !(rv && rv[0] == '0');
     }
 #endif
@@ -2099,7 +2101,12 @@ bool Qwen4::load_dmtp_drafter(const std::string& dir) {
     pre_alloc_dmtp_bytes_ = d->vram_bytes();
     dmtp_ = std::move(d);
 
-    if (!ro_verify_supported() && opt_.window > kSnapPlaces + 1) {
+#if defined(STRATA_GPU_METAL)
+    const bool ro_suppresses_full_snaps = ro_verify_supported();
+#else
+    const bool ro_suppresses_full_snaps = ro_verify_supported() && opt_.batch == 0;
+#endif
+    if (!ro_suppresses_full_snaps && opt_.window > kSnapPlaces + 1) {
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
             const size_t extra = (size_t) (opt_.window - 1 - kSnapPlaces) * recurrent_floats() * sizeof(float);
@@ -2355,7 +2362,12 @@ void Qwen4::load_block_drafter() {
 #endif
                  (double) d->vram_bytes() / 1048576.0, d->ms_capture);
     df2_ = std::move(d);
-    if (!ro_verify_supported() && opt_.window > kSnapPlaces + 1) {
+#if defined(STRATA_GPU_METAL)
+    const bool ro_suppresses_full_snaps = ro_verify_supported();
+#else
+    const bool ro_suppresses_full_snaps = ro_verify_supported() && opt_.batch == 0;
+#endif
+    if (!ro_suppresses_full_snaps && opt_.window > kSnapPlaces + 1) {
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
             if (vram_physical_) free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
@@ -5619,6 +5631,14 @@ void Qwen4::on_loaded() {
         }
     }
 #endif
+#if !defined(STRATA_GPU_METAL)
+    // Post-cache admission for non-Metal --batch > 0 solo (seq 0) GDN RO verify + tree verify:
+    // runs after fill_expert_cache() and before optional bit-plane LM head so it never evicts routed experts.
+    if (opt_.batch > 0) {
+        alloc_ro_verify();
+        if (d_gdn_ro_ != nullptr) sync_st("ro_verify post-cache");
+    }
+#endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     // Auto-enable 4-bit bit-plane LM head AFTER fill_expert_cache() when all experts are resident and >=512 MiB
     // free VRAM remains (never steals expert cache slots on partial-VRAM cards; STRATA_POLY_LM_HEAD_SM120=0 disables).
@@ -5724,15 +5744,17 @@ void Qwen4::on_loaded() {
     }
 #endif
 #if !defined(STRATA_GPU_SYCL)
-    if (tree_en_ && !tree_force_ && !all_cached()) {
-        std::string err;
-        if (df2_ && df2_->tree_mode()) {
-            df2_->set_tree_mode(false, tree_temp_, tree_decay_, tree_width_);
-            (void) df2_->prepare(df2_->landing(), err);
-        }
-        if (dmtp_ && dmtp_->tree_mode()) {
-            dmtp_->set_tree_mode(false, tree_temp_, tree_decay_, tree_width_);
-            (void) dmtp_->prepare(err);
+    if ((df2_ && df2_->tree_mode()) || (dmtp_ && dmtp_->tree_mode())) {
+        if (!tree_verify_supported() || (!tree_force_ && !all_cached())) {
+            std::string err;
+            if (df2_ && df2_->tree_mode()) {
+                df2_->set_tree_mode(false, tree_temp_, tree_decay_, tree_width_);
+                (void) df2_->prepare(df2_->landing(), err);
+            }
+            if (dmtp_ && dmtp_->tree_mode()) {
+                dmtp_->set_tree_mode(false, tree_temp_, tree_decay_, tree_width_);
+                (void) dmtp_->prepare(err);
+            }
         }
     }
 #endif
@@ -13881,11 +13903,7 @@ void Qwen4::on_burst_rollback() {
 
 bool Qwen4::ro_verify_supported() const {
     if (!ro_verify_en_ || s_dim_ != 128 || n_gdn_slots_ <= 0 || opt_.window <= 1 || opt_.window > 16) return false;
-#if defined(STRATA_GPU_METAL)
     if (split_ || next_ || pass_ || loop_on()) return false;
-#else
-    if (split_ || next_ || pass_ || opt_.batch != 0 || loop_on()) return false;
-#endif
     for (const CacheSlot& S : slots_) {
         if (!runs(S.il)) continue;
         const Block& B = blocks_[(size_t) S.il];
@@ -13895,37 +13913,47 @@ bool Qwen4::ro_verify_supported() const {
 }
 
 bool Qwen4::ro_verify_active(int t) const {
+#if !defined(STRATA_GPU_METAL)
+    // Non-Metal d_gdn_ro_ caches raw seq-0 device pointers; never activate on bound_ != 0.
+    if (bound_ != 0) return false;
+#endif
     return ro_verify_en_ && d_gdn_ro_ != nullptr && t >= 2 && t <= gdn_ro_max_rows_ && !rows_of_ && !in_read_ &&
            !in_keep_replay_;
 }
 
 void Qwen4::alloc_ro_verify() {
     if (!ro_verify_supported() || d_gdn_ro_ != nullptr) return;
+#if !defined(STRATA_GPU_METAL)
+    if (bound_ != 0) return;
+    const bool deferred_batch = (opt_.batch > 0);
+    if (deferred_batch && !all_cached() && !ro_verify_forced_) {
+        std::fprintf(stderr,
+                     "strata-poly: qwen4: GDN read-only verify skipped under --batch > 0 "
+                     "(partial expert cache; set STRATA_POLY_GDN_RO_VERIFY=1 to force)\n");
+        return;
+    }
+#endif
     // Support up to 64 rows on >= 64 GiB Metal hosts (zero-replay wide-M RO burst verify for M=16..64)
     // and 15 rows on smaller unified-memory Macs (+28.7 MiB stash).
 #if defined(STRATA_GPU_METAL)
     const bool wide_ro_mac = metal_detail::hw_topo().host_ram_bytes >= (64ULL << 30);
     const int min_ro = ro_burst_graph_cap(metal_widem_verify_on());
-    gdn_ro_max_rows_ = wide_ro_mac ? std::max(std::min(rows_, 64), min_ro) : std::max(std::min(opt_.window, 16), min_ro);
-    if (tree16_window_cap() > 0) gdn_ro_max_rows_ = std::max(gdn_ro_max_rows_, tree16_window_cap());
-    if (opt_.batch > 0 && batch_df2_enabled()) gdn_ro_max_rows_ = std::max(gdn_ro_max_rows_, 32);
+    int max_rows = wide_ro_mac ? std::max(std::min(rows_, 64), min_ro) : std::max(std::min(opt_.window, 16), min_ro);
+    if (tree16_window_cap() > 0) max_rows = std::max(max_rows, tree16_window_cap());
+    if (opt_.batch > 0 && batch_df2_enabled()) max_rows = std::max(max_rows, 32);
     if (metal_batch_mtp_k_ >= 2 && opt_.batch > 0 && batch_mtp_enabled() && draft_ && !block_guess_ &&
         opt_.draft_model.empty() && !basinkv_on() && kv_ring() == 0) {
         const int chain_ro = std::min({rows_, 32, (opt_.batch + 1) * (1 + metal_batch_mtp_k_)});
-        if (chain_ro > gdn_ro_max_rows_) gdn_ro_max_rows_ = chain_ro;
+        if (chain_ro > max_rows) max_rows = chain_ro;
     }
-    h_gdn_ro_seq_.clear();
-    h_gdn_ro_seq_.reserve((size_t) n_gdn_slots_);
 #else
-    gdn_ro_max_rows_ = std::max(std::min(opt_.window, 16), 15);
+    const int max_rows = std::max(std::min(opt_.window, 16), 15);
 #endif
-    h_gdn_ro_.clear();
-    h_gdn_ro_.reserve((size_t) n_gdn_slots_);
 
     auto up64 = [](size_t v) -> size_t { return (v + 63u) & ~size_t(63u); };
-    const size_t raw_f = up64((size_t) gdn_ro_max_rows_ * (size_t) conv_dim_);
-    const size_t qkv_f = up64((size_t) gdn_ro_max_rows_ * (size_t) conv_dim_);
-    const size_t ab_f = up64((size_t) gdn_ro_max_rows_ * (size_t) v_heads_);
+    const size_t raw_f = up64((size_t) max_rows * (size_t) conv_dim_);
+    const size_t qkv_f = up64((size_t) max_rows * (size_t) conv_dim_);
+    const size_t ab_f = up64((size_t) max_rows * (size_t) v_heads_);
     const size_t per_layer_f = raw_f + qkv_f + 2 * ab_f;
 
     int count = 0;
@@ -13934,8 +13962,67 @@ void Qwen4::alloc_ro_verify() {
     }
     if (count <= 0) return;
 
-    gdn_ro_count_ = count;
     const size_t total_bytes = (size_t) count * per_layer_f * sizeof(float);
+    const size_t ple_bytes =
+        (has_ple_ && runs(ple_layer_)) ? ((size_t) max_rows * (size_t) hc_dim_ * sizeof(float)) : 0u;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    const bool want_tree_alloc = tree_en_ && !basinkv_on() && kv_ring() == 0 && opt_.window <= 8;
+    size_t tree_bytes = 0;
+    if (want_tree_alloc) {
+        size_t kv_cnt = 0;
+        size_t qsa_cnt = 0;
+        for (const CacheSlot& S : slots_) {
+            if (!runs(S.il) || S.il >= n_layer_) continue;
+            const Block& B = blocks_[(size_t) S.il];
+            if (B.gdn) continue;
+            ++kv_cnt;
+            if (B.idx_block > 0) ++qsa_cnt;
+        }
+        tree_bytes = sizeof(PolyTreeSpec) + kv_cnt * sizeof(Q4KvCompactLayer);
+        if (qsa_cnt > 0 && idx_dim_ > 0) {
+            tree_bytes += qsa_cnt * 8u * (size_t) idx_dim_ * sizeof(float);
+        }
+    }
+#elif !defined(STRATA_GPU_METAL)
+    const size_t tree_bytes = 0;
+#endif
+#if !defined(STRATA_GPU_METAL)
+    if (deferred_batch) {
+        const size_t need_bytes = total_bytes + (size_t) count * sizeof(Q4GdnRoLayer) + ple_bytes + tree_bytes;
+        const size_t min_margin = ro_verify_forced_ ? (size_t(128) << 20) : (size_t(256) << 20);
+        const size_t res_bytes = reserve_mib_ > 0 ? (size_t(reserve_mib_) << 20) : 0u;
+        const size_t post_cache = post_cache_vram_breakdown().total();
+        const size_t reserve_margin = std::max(min_margin, res_bytes) + post_cache;
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+            (void) cudaGetLastError();
+            std::fprintf(stderr,
+                         "strata-poly: qwen4: GDN read-only verify skipped under --batch > 0 "
+                         "(cudaMemGetInfo failed)\n");
+            return;
+        }
+        free_b = wddm_clamp_free_bytes(free_b);
+        if (vram_physical_) free_b = sizing_free_bytes(free_b);
+        free_b = linux_hip_uma_clamp_free(free_b, false);
+        if (free_b <= reserve_margin || (free_b - reserve_margin) < need_bytes) {
+            std::fprintf(stderr,
+                         "strata-poly: qwen4: GDN read-only verify skipped under --batch > 0 "
+                         "(need %.1f MiB + %.0f MiB reserve, %.1f MiB free)\n",
+                         (double) need_bytes / 1048576.0, (double) reserve_margin / 1048576.0,
+                         (double) free_b / 1048576.0);
+            return;
+        }
+    }
+#endif
+
+    gdn_ro_max_rows_ = max_rows;
+    gdn_ro_count_ = count;
+    h_gdn_ro_.clear();
+    h_gdn_ro_.reserve((size_t) n_gdn_slots_);
+#if defined(STRATA_GPU_METAL)
+    h_gdn_ro_seq_.clear();
+    h_gdn_ro_seq_.reserve((size_t) n_gdn_slots_);
+#endif
     gdn_ro_buf_ = (float*) dmalloc(total_bytes, "GDN read-only verify stash");
 
     float* cur = gdn_ro_buf_;
@@ -13965,22 +14052,26 @@ void Qwen4::alloc_ro_verify() {
     d_gdn_ro_ = (Q4GdnRoLayer*) dmalloc(h_gdn_ro_.size() * sizeof(Q4GdnRoLayer), "GDN read-only layer table");
     h2d(d_gdn_ro_, h_gdn_ro_.data(), h_gdn_ro_.size() * sizeof(Q4GdnRoLayer));
 
-    size_t ple_bytes = 0;
-    if (has_ple_ && runs(ple_layer_)) {
-        ple_bytes = (size_t) gdn_ro_max_rows_ * (size_t) hc_dim_ * sizeof(float);
+    if (ple_bytes > 0) {
         ple_ro_in_ = (float*) dmalloc(ple_bytes, "PLE read-only verify stash");
     }
 
     const size_t old_snaps = (size_t) std::max(0, opt_.window - 2) * rec_n_ * sizeof(float);
     std::fprintf(stderr,
                  "strata-poly: qwen4: GDN read-only verify active (%d layers, max_rows=%d, %.1f MiB stash; "
-                 "up to %.0f MiB snapshots eliminated)\n",
+                 "up to %.0f MiB snapshots eliminated%s)\n",
                  gdn_ro_count_, gdn_ro_max_rows_, (double) (total_bytes + ple_bytes) / 1048576.0,
-                 (double) old_snaps / 1048576.0);
+                 (double) old_snaps / 1048576.0,
+#if !defined(STRATA_GPU_METAL)
+                 deferred_batch ? ", post-cache, seq 0 only" : ""
+#else
+                 ""
+#endif
+                 );
 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     // Tree verify resources (160 B PolyTreeSpec + KV compact descriptors + 40 KiB QSA idx_kraw stash)
-    if (tree_en_ && !basinkv_on() && kv_ring() == 0 && opt_.window <= 8) {
+    if (want_tree_alloc) {
         d_tree_ = (PolyTreeSpec*) dmalloc(sizeof(PolyTreeSpec), "tree verify PolyTreeSpec");
         h_tree_pin_ = (PolyTreeSpec*) hmalloc(sizeof(PolyTreeSpec), "tree verify host PolyTreeSpec");
         fill_linear_poly_tree(*h_tree_pin_, opt_.window);
@@ -14130,6 +14221,10 @@ void Qwen4::alloc_ro_verify() {
 #if !defined(STRATA_GPU_SYCL)
 void Qwen4::refresh_kv_compact_table() {
     if (!d_kv_compact_ || kv_compact_count_ <= 0) return;
+#if !defined(STRATA_GPU_METAL)
+    // Non-Metal tree verify is seq-0-only; do not overwrite d_kv_compact_ during hold(s != 0).
+    if (bound_ != 0) return;
+#endif
     std::vector<Q4KvCompactLayer> kv_layers;
     kv_layers.reserve((size_t) kv_compact_count_);
     for (CacheSlot& S : slots_) {
@@ -14188,6 +14283,9 @@ void Qwen4::commit_ro_verify(int n) {
         q4_gdn_commit_all_layers(d_gdn_ro_, gdn_ro_count_, s_dim_, v_heads_, k_heads_, n, nullptr, st_, gdn_state_bf16_);
     }
 #else
+    if (bound_ != 0) {
+        throw std::logic_error("Qwen4::commit_ro_verify: non-Metal RO verify requires bound_ == 0");
+    }
     q4_gdn_commit_all_layers(d_gdn_ro_, gdn_ro_count_, s_dim_, v_heads_, k_heads_, n, nullptr, st_);
 #endif
     if (has_ple_ && runs(ple_layer_) && ple_ro_in_) {
@@ -15131,6 +15229,9 @@ bool Qwen4::tree_verify_supported() const {
 bool Qwen4::tree_verify_active(int t) const {
 #if defined(STRATA_GPU_METAL)
     if (seq_kv_cow_pfx_len(bound_) > 0) return false;
+#else
+    // Non-Metal tree verify shares seq-0 d_gdn_ro_ and d_kv_compact_; never activate on bound_ != 0.
+    if (bound_ != 0) return false;
 #endif
     if (!tree_verify_supported() || t < 2 || t > 8 || rows_of_ || in_read_ || in_keep_replay_ || !images_.empty())
         return false;
@@ -15152,6 +15253,12 @@ const PolyTreeSpec* Qwen4::block_tree() const {
 
 void Qwen4::prepare_tree_verify(const PolyTreeSpec& tree) {
     if (!d_tree_ || !h_tree_pin_) return;
+#if !defined(STRATA_GPU_METAL)
+    if (bound_ != 0) {
+        throw std::logic_error("Qwen4::prepare_tree_verify: non-Metal tree verify requires bound_ == 0");
+    }
+    refresh_kv_compact_table();
+#endif
     *h_tree_pin_ = tree;
     ck(cudaMemcpyAsync(d_tree_, h_tree_pin_, sizeof(PolyTreeSpec), cudaMemcpyHostToDevice, cs(st_)), "tree spec h2d");
 }
@@ -15236,6 +15343,9 @@ void Qwen4::commit_ro_verify_tree(int n, const PolyCommitPath& path) {
                                  gdn_state_bf16_);
     }
 #else
+    if (bound_ != 0) {
+        throw std::logic_error("Qwen4::commit_ro_verify_tree: non-Metal tree verify requires bound_ == 0");
+    }
     q4_gdn_commit_all_layers(d_gdn_ro_, gdn_ro_count_, s_dim_, v_heads_, k_heads_, n, &path, st_);
 #endif
     if (has_ple_ && runs(ple_layer_) && ple_ro_in_) {
