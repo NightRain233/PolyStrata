@@ -623,19 +623,57 @@ void Qwen4::drop_qwen4_metal_graphs() {
     for (auto& kv : mtp_chain_graphs_)
         if (kv.second) cudaGraphExecDestroy((cudaGraphExec_t) kv.second);
     mtp_chain_graphs_.clear();
-    for (auto& kv : draft_rows_graphs_)
-        if (kv.second) cudaGraphExecDestroy((cudaGraphExec_t) kv.second);
-    draft_rows_graphs_.clear();
-    draft_rows_graph_used_.clear();
+    drop_draft_rows_graphs();
     mtp_chain_n_ = 0;
     mtp_chain_pos_ = -1;
     mtp_chain_bound_ = -1;
 }
 #endif
 
+bool Qwen4::cuda_draft_graph_enabled() noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_POLY_CUDA_DRAFT_GRAPH");
+        return v != nullptr && std::strcmp(v, "1") == 0;
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
+
+#if defined(STRATA_GPU_METAL) || (!defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP))
+void Qwen4::drop_draft_rows_graphs() {
+    for (auto& kv : draft_rows_graphs_)
+        if (kv.second) cudaGraphExecDestroy((cudaGraphExec_t) kv.second);
+    draft_rows_graphs_.clear();
+    draft_rows_graph_used_.clear();
+}
+#endif
+
 void Qwen4::on_drop_recordings() {
 #if defined(STRATA_GPU_METAL)
     drop_qwen4_metal_graphs();
+#elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    drop_draft_rows_graphs();
+#endif
+}
+
+size_t Qwen4::arch_graph_count() const noexcept {
+#if defined(STRATA_GPU_METAL)
+    return mtp_chain_graphs_.size() + draft_rows_graphs_.size();
+#elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    return draft_rows_graphs_.size();
+#else
+    return 0;
+#endif
+}
+
+void Qwen4::clear_arch_graphs() {
+#if defined(STRATA_GPU_METAL)
+    drop_qwen4_metal_graphs();
+#elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    drop_draft_rows_graphs();
 #endif
 }
 
@@ -706,6 +744,8 @@ Qwen4::~Qwen4() {
     hk_io_pool_.reset();
     hk_io_pool_threads_ = 0;
     kv_cold_close();
+#elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    drop_draft_rows_graphs();
 #endif
     // the reads' landing places go before the reader, each queue on its own (a throw from one does not skip the other)
     try {
@@ -20757,14 +20797,21 @@ void Qwen4::draft_rows(const int32_t* tokens, int first, int n) {
 }
 
 #if !defined(STRATA_GPU_METAL)
-void Qwen4::curated_head(float* logits, int rows) {
+void Qwen4::curated_head(float* logits, int rows, bool fast_tc) {
 #if !defined(STRATA_GPU_SYCL) && !defined(STRATA_HIP_GFX906)
     if (!mtp_head_sub_) {
-        q4_draft_head_indexed_gemv(output_.p, output_.type, mtp_dvocab_, xn_, xq_, logits, n_embd_,
-                                   mtp_head_rows_, rows, st_);
+        if (fast_tc) {
+            q4_draft_head_indexed_gemv_fast(output_.p, output_.type, mtp_dvocab_, xn_, xq_, logits, n_embd_,
+                                            mtp_head_rows_, rows, st_);
+        } else {
+            q4_draft_head_indexed_gemv(output_.p, output_.type, mtp_dvocab_, xn_, xq_, logits, n_embd_,
+                                       mtp_head_rows_, rows, st_);
+        }
         if (output_.scale != 1.0f) axpy(logits, output_.scale, logits, rows * mtp_head_rows_, false, st_);
         return;
     }
+#else
+    (void) fast_tc;
 #endif
     Dev head = output_;
     head.p = mtp_head_sub_;
@@ -21065,7 +21112,14 @@ void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likelie
     CacheSlot& S = slots_[(size_t) n_layer_];
     const size_t e = (size_t) n_embd_;
     const size_t dh = (size_t) hc_dim_;
-    const int step_cap = std::max(1, std::min({8, buf_rows_ / 2, std::max(1, std::min(rows_, buf_rows_) / hc_)}));
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+    const bool cuda_fast = cuda_draft_graph_enabled();
+#else
+    constexpr bool cuda_fast = false;
+#endif
+    const int step_cap = cuda_fast
+                             ? std::max(1, std::min({8, buf_rows_ / 2, std::max(1, rows_ / hc_)}))
+                             : std::max(1, std::min({8, buf_rows_ / 2, std::max(1, std::min(rows_, buf_rows_) / hc_)}));
     const int home = bound_;
     struct RestoreBound {
         Qwen4& self;
@@ -21281,13 +21335,202 @@ void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likelie
         }
 #endif
 
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+        const bool cuda_draft_card =
+            cuda_fast && out != nullptr && all_cached() && L.moe && !L.slot.empty() && card_moe(m) && L.card != 0 &&
+            std::all_of(L.slot.begin(), L.slot.end(), [](void* p) { return p != nullptr; }) &&
+            kernels::native_mmvq_ids_supported((int) L.gu_type) &&
+            kernels::native_mmvq_ids_supported((int) L.u_type) &&
+            kernels::native_mmvq_ids_supported((int) L.d_type);
+        const bool can_graph =
+            cuda_fast && opt_.graphs && all_cached() && !bell_ && !basinkv_on() && kv_ring() == 0 &&
+            d_seg_slots_ != nullptr && S.seg_idx >= 0 && seg_slot_stride_ > 0 && q4_multi_seg_attn_enabled() &&
+            !B.gdn && !opt_.dump && !prompt_scratch_ && !head2_ &&
+            at == 0 && m == n && m >= 1 && m <= kQsaSegMaxRows &&
+            (out == nullptr || out == h_guesses_) &&
+            (out_h == nullptr || (out != nullptr && out_h == step_chain_h_)) &&
+            !(prompt_lent_ || work_lent_) && (m * hc_ <= kStageRows) && (m <= buf_rows_ / 2) && (m * hc_ <= rows_) &&
+            (!out || cuda_draft_card);
+        if (can_graph) {
+            const int head_tag = !out ? 0
+                                      : (mtp_head_q4_ ? (mtp_dvocab_ ? 2 : 1)
+                                                      : (mtp_dvocab_ ? (mtp_head_sub_ ? 4 : 3) : 5));
+            const int head_rows_tag = !out ? 0 : ((mtp_head_q4_ || mtp_dvocab_) ? mtp_head_rows_ : Engine::draft_rows());
+            std::vector<int> gkey{out ? (out_h ? 2 : 1) : 0, m, head_tag, head_rows_tag};
+            for (int i = 0; i < m; ++i) {
+                hold(rows[i].seq);
+                const int64_t keep_pos = pos_;
+                pos_ = rows[i].pos;
+                gkey.push_back(rows[i].seq);
+                gkey.push_back(head_key(n_layer_, 1));
+                pos_ = keep_pos;
+            }
+            auto git = draft_rows_graphs_.find(gkey);
+            void* g = git != draft_rows_graphs_.end() ? git->second : nullptr;
+            if (!g) {
+                bool cap_ok = true;
+                auto cap_work = [&] {
+                    struct RecGuard {
+                        bool& rec;
+                        bool& whole;
+                        bool& mtp;
+                        const Row*& ro;
+                        int& xn_f16_rows;
+                        int& xn_f16_stride;
+                        ~RecGuard() {
+                            rec = false;
+                            whole = false;
+                            mtp = false;
+                            ro = nullptr;
+                            xn_f16_rows = 0;
+                            xn_f16_stride = 0;
+                        }
+                    } rg{recording_, whole_rec_, mtp_chain_rec_, rows_of_, hip_xn_f16_rows_, hip_xn_f16_stride_};
+                    clear_hip_xn_f16();
+                    recording_ = true;
+                    whole_rec_ = true;
+                    mtp_chain_rec_ = true;
+                    q4_mtp_eh_concat(cur_, step_h_, fp(d_enorm_), fp(d_hnorm_), gr_xn_, n_embd_, hc_, m,
+                                     rms_eps_, st_);
+                    const int total_s = m * hc_;
+                    const int max_lin_rows = std::min(rows_, buf_rows_);
+                    if (total_s < kStageRows && total_s <= max_lin_rows && !(prompt_lent_ || work_lent_)) {
+                        lin(d_proj_, gr_xn_, r_, total_s);
+                    } else {
+                        const int sub = std::max(1, std::min({16, kStageRows - 1, max_lin_rows}));
+                        for (int s_off = 0; s_off < total_s; s_off += sub) {
+                            const int ms = std::min(sub, total_s - s_off);
+                            lin(d_proj_, gr_xn_ + (size_t) s_off * (size_t) (2 * n_embd_), r_ + (size_t) s_off * e, ms);
+                        }
+                    }
+                    gr_read(B.hc_attn, r_, xn_, xq_, gr_inj_attn_, m);
+                    rows_of_ = rows;
+                    n_rows_of_ = m;
+                    if (!out) attn_rows(B, S, n_layer_, m, /*store_only=*/true);
+                    else block_attend(rows[0].pos, m);
+                    rows_of_ = nullptr;
+                    if (out) {
+                        gr_read_after_write(B.hc_ffn, r_, ao_, gr_inj_attn_, xn_, xq_, gr_inj_ffn_, m);
+                        moe_router(L, m);
+                        moe_shared(L, n_layer_, m);
+                        tok_ = nullptr;
+                        if (!moe_card(L, n_layer_, m)) {
+                            cap_ok = false;
+                            return;
+                        }
+                        q4_gr_write(r_, fo_, gr_inj_ffn_, n_embd_, hc_, m, st_);
+                        if (out_h) copy2(r_, out_h, m * hc_dim_, nullptr, nullptr, 0, st_);
+                        gr_read(d_hc_head_, r_, xn_, xq_, nullptr, m);
+                        if (mtp_head_q4_) {
+                            q4_draft_head_gemv(mtp_head_q4_, xn_, mtp_head_q4_act_, wlogits_, n_embd_, mtp_head_rows_,
+                                               m, output_.scale, st_);
+                            finish_logits(wlogits_, m);
+                            if (mtp_dvocab_) {
+                                q4_likeliest_remap_batch(wlogits_, mtp_head_rows_, m, mtp_dvocab_, out, st_);
+                            } else {
+                                likeliest_rows(wlogits_, mtp_head_rows_, m, out, st_);
+                            }
+                        } else if (mtp_dvocab_) {
+                            curated_head(wlogits_, m, /*fast_tc=*/true);
+                            finish_logits(wlogits_, m);
+                            q4_likeliest_remap_batch(wlogits_, mtp_head_rows_, m, mtp_dvocab_, out, st_);
+                        } else {
+                            Dev head = output_;
+                            head.n_out = Engine::draft_rows();
+                            lin(head, xn_, wlogits_, m, xq_);
+                            finish_logits(wlogits_, m);
+                            likeliest_rows(wlogits_, head.n_out, m, out, st_);
+                        }
+                    }
+                };
+                if (cudaStreamBeginCapture(cs(st_), cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                    try {
+                        cap_work();
+                    } catch (...) {
+                        cap_ok = false;
+                        cudaGraph_t bad = nullptr;
+                        (void) cudaStreamEndCapture(cs(st_), &bad);
+                        if (bad) cudaGraphDestroy(bad);
+                        (void) cudaGetLastError();
+                        throw;
+                    }
+                    cudaGraph_t graph = nullptr;
+                    const cudaError_t ce = cudaStreamEndCapture(cs(st_), &graph);
+                    struct GraphGuard {
+                        cudaGraph_t g;
+                        ~GraphGuard() {
+                            if (g) cudaGraphDestroy(g);
+                        }
+                    } graph_guard{graph};
+                    if (cap_ok && ce == cudaSuccess && graph) {
+                        cudaGraphExec_t exec = nullptr;
+                        cudaError_t ie = cudaGraphInstantiate(&exec, graph, 0);
+                        if (ie == cudaErrorMemoryAllocation) {
+                            (void) cudaGetLastError();
+                            bool reclaimed = false;
+                            if (!draft_rows_graphs_.empty()) {
+                                sync_st("oom evict graph");
+                                drop_draft_rows_graphs();
+                                reclaimed = true;
+                            }
+                            if (drop_recordings() > 0) reclaimed = true;
+                            if (reclaimed) {
+                                exec = nullptr;
+                                ie = cudaGraphInstantiate(&exec, graph, 0);
+                            }
+                        }
+                        if (ie == cudaSuccess && exec) {
+                            constexpr size_t kMaxDraftRowsGraphs = 32;
+                            if (draft_rows_graphs_.size() >= kMaxDraftRowsGraphs) {
+                                auto victim = draft_rows_graphs_.end();
+                                uint64_t oldest = UINT64_MAX;
+                                for (auto it = draft_rows_graphs_.begin(); it != draft_rows_graphs_.end(); ++it) {
+                                    const auto u = draft_rows_graph_used_.find(it->second);
+                                    const uint64_t seen = u != draft_rows_graph_used_.end() ? u->second : 0;
+                                    if (seen < oldest) {
+                                        oldest = seen;
+                                        victim = it;
+                                    }
+                                }
+                                if (victim != draft_rows_graphs_.end()) {
+                                    sync_st("evict graph");
+                                    void* old_g = victim->second;
+                                    draft_rows_graphs_.erase(victim);
+                                    if (old_g) {
+                                        draft_rows_graph_used_.erase(old_g);
+                                        cudaGraphExecDestroy((cudaGraphExec_t) old_g);
+                                    }
+                                }
+                            }
+                            g = exec;
+                            draft_rows_graphs_[gkey] = g;
+                            recorded_ = true;
+                        } else {
+                            (void) cudaGetLastError();
+                        }
+                    } else {
+                        (void) cudaGetLastError();
+                    }
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
+            if (g) {
+                draft_rows_graph_used_[g] = ++draft_rows_graph_clock_;
+                on_graph_launch();
+                launch_graph(g, "draft_rows_of graph");
+                return;
+            }
+        }
+#endif
+
         q4_mtp_eh_concat(cur_, chunk_h, fp(d_enorm_), fp(d_hnorm_), gr_xn_, n_embd_, hc_, m, rms_eps_, st_);
         const int total_s = m * hc_;
         const int max_lin_rows = std::min(rows_, buf_rows_);
         if (total_s < kStageRows && total_s <= max_lin_rows && !(prompt_lent_ || work_lent_)) {
             lin(d_proj_, gr_xn_, r_, total_s);
         } else {
-            const int sub = std::max(1, std::min({8, kStageRows - 1, max_lin_rows}));
+            const int sub = std::max(1, std::min({cuda_fast ? 16 : 8, kStageRows - 1, max_lin_rows}));
             for (int s_off = 0; s_off < total_s; s_off += sub) {
                 const int ms = std::min(sub, total_s - s_off);
                 lin(d_proj_, gr_xn_ + (size_t) s_off * (size_t) (2 * n_embd_), r_ + (size_t) s_off * e, ms);
@@ -21315,6 +21558,8 @@ void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likelie
                                 kernels::native_mmvq_ids_supported((int) L.gu_type) &&
                                 kernels::native_mmvq_ids_supported((int) L.u_type) &&
                                 kernels::native_mmvq_ids_supported((int) L.d_type);
+#elif !defined(STRATA_GPU_SYCL)
+        const bool draft_card = cuda_draft_card;
 #else
         const bool draft_card = false;
 #endif
@@ -21346,9 +21591,13 @@ void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likelie
                                output_.scale, st_);
             finish_logits(wlogits_, m);
             if (mtp_dvocab_) {
-                for (int r = 0; r < m; ++r) {
-                    float* lg = wlogits_ + (size_t) r * (size_t) mtp_head_rows_;
-                    q4_likeliest_remap(lg, mtp_head_rows_, mtp_dvocab_, out + at + r, st_);
+                if (cuda_fast) {
+                    q4_likeliest_remap_batch(wlogits_, mtp_head_rows_, m, mtp_dvocab_, out + at, st_);
+                } else {
+                    for (int r = 0; r < m; ++r) {
+                        float* lg = wlogits_ + (size_t) r * (size_t) mtp_head_rows_;
+                        q4_likeliest_remap(lg, mtp_head_rows_, mtp_dvocab_, out + at + r, st_);
+                    }
                 }
             } else {
                 likeliest_rows(wlogits_, mtp_head_rows_, m, out + at, st_);
@@ -21356,11 +21605,15 @@ void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likelie
             continue;
         }
         if (mtp_dvocab_) {
-            curated_head(wlogits_, m);
+            curated_head(wlogits_, m, /*fast_tc=*/cuda_fast);
             finish_logits(wlogits_, m);
-            for (int r = 0; r < m; ++r) {
-                float* lg = wlogits_ + (size_t) r * (size_t) mtp_head_rows_;
-                q4_likeliest_remap(lg, mtp_head_rows_, mtp_dvocab_, out + at + r, st_);
+            if (cuda_fast) {
+                q4_likeliest_remap_batch(wlogits_, mtp_head_rows_, m, mtp_dvocab_, out + at, st_);
+            } else {
+                for (int r = 0; r < m; ++r) {
+                    float* lg = wlogits_ + (size_t) r * (size_t) mtp_head_rows_;
+                    q4_likeliest_remap(lg, mtp_head_rows_, mtp_dvocab_, out + at + r, st_);
+                }
             }
             continue;
         }

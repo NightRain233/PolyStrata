@@ -31750,7 +31750,16 @@ size_t Engine::drop_recordings() {
     std::set<void*> gone;
     for (const auto& [g, call] : rec_made_)
         if (call != rec_call_) gone.insert(g);
-    if (gone.empty()) return 0;
+    const size_t arch_n = arch_graph_count();
+    if (gone.empty()) {
+        if (arch_n == 0) return 0;
+        on_drop_recordings();
+        rec_dropped_ += arch_n;
+        std::fprintf(stderr, "strata-poly: recordings: dropped %zu arch recordings, %zu held; %zu dropped, %zu runs "
+                             "unrecorded in all\n",
+                     arch_n, rec_made_.size(), rec_dropped_, rec_unrecorded_);
+        return arch_n;
+    }
     const auto drop = [&](void*& g) {
         if (g && gone.count(g)) g = nullptr;
     };
@@ -31808,11 +31817,12 @@ size_t Engine::drop_recordings() {
         metal_bell_chunk_slots_.erase(g);
 #endif
     }
-    rec_dropped_ += gone.size();
+    const size_t dropped = gone.size() + arch_n;
+    rec_dropped_ += dropped;
     std::fprintf(stderr, "strata-poly: recordings: dropped %zu made before this call, %zu held; %zu dropped, %zu runs "
                          "unrecorded in all\n",
-                 gone.size(), rec_made_.size(), rec_dropped_, rec_unrecorded_);
-    return gone.size();
+                 dropped, rec_made_.size(), rec_dropped_, rec_unrecorded_);
+    return dropped;
 }
 
 // A call's start (run(), step()).  After a recording the card had no VRAM for, even with the older ones dropped, the

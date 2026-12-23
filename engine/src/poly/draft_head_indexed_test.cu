@@ -102,6 +102,10 @@ void run(int type, int width, const char* head_file, const char* vocab_file, cud
                 q4_draft_head_indexed_gemv(w.p, type, map.p, x.p, xq.p, indexed.p, width, count, m, st);
                 return;
             }
+            if (mode == 4) {
+                q4_draft_head_indexed_gemv_fast(w.p, type, map.p, x.p, xq.p, indexed.p, width, count, m, st);
+                return;
+            }
             const void* matrix = mode == 1 ? gathered.p : w.p;
             const int rows = mode == 3 ? 131072 : mode == 0 ? full : count;
             if (!floating) kernels::native_mmvq(type, matrix, xq.p, ref.p, width, rows, m, st);
@@ -132,12 +136,27 @@ void run(int type, int width, const char* head_file, const char* vocab_file, cud
             throw std::runtime_error("indexed/gathered parity");
         }
         if (head_file) {
+            launch(4);
+            check(cudaStreamSynchronize(st));
+            check(cudaMemcpy(b.data(), indexed.p, b.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            float max_abs = 0.0f, max_rel = 0.0f;
+            for (size_t i = 0; i < a.size(); ++i) {
+                const float ae = std::fabs(b[i] - a[i]);
+                const float re = ae / std::max(1.0f, std::fabs(a[i]));
+                max_abs = std::max(max_abs, ae);
+                max_rel = std::max(max_rel, re);
+                if (!std::isfinite(b[i]) || re > 2e-4f) {
+                    std::fprintf(stderr, "fast_tc mismatch m=%d i=%zu ref=%.6g got=%.6g rel=%.3e\n",
+                                 m, i, a[i], b[i], re);
+                    throw std::runtime_error("fast_tc parity");
+                }
+            }
             cudaEvent_t begin, end;
             check(cudaEventCreate(&begin)); check(cudaEventCreate(&end));
-            std::array<std::vector<float>, 4> times;
+            std::array<std::vector<float>, 5> times;
             for (int r = 0; r < 16; ++r) {
-                for (int j = 0; j < 4; ++j) {
-                    const int mode = (r + j) % 4;
+                for (int j = 0; j < 5; ++j) {
+                    const int mode = (r + j) % 5;
                     check(cudaEventRecord(begin, st));
                     for (int i = 0; i < 8; ++i) launch(mode);
                     check(cudaEventRecord(end, st)); check(cudaEventSynchronize(end));
@@ -148,14 +167,276 @@ void run(int type, int width, const char* head_file, const char* vocab_file, cud
             }
             check(cudaEventDestroy(begin)); check(cudaEventDestroy(end));
             for (auto& t : times) std::sort(t.begin(), t.end());
-            std::printf("Q6_K m=%d median_ms full=%.6f gathered=%.6f indexed=%.6f prefix=%.6f\n",
-                        m, times[0][7], times[1][7], times[2][7], times[3][7]);
+            std::printf("Q6_K m=%d median_ms full=%.6f gathered=%.6f indexed=%.6f fast_tc=%.6f prefix=%.6f "
+                        "(speedup=%.2fx max_abs=%.2e max_rel=%.2e)\n",
+                        m, times[0][7], times[1][7], times[2][7], times[4][7], times[3][7],
+                        times[2][7] / std::max(1e-9f, times[4][7]), max_abs, max_rel);
         }
     }
     std::vector<uint8_t> after(weights.size());
     check(cudaMemcpy(after.data(), w.p, after.size(), cudaMemcpyDeviceToHost));
     if (after != weights) throw std::runtime_error("target weight bytes changed");
     std::printf("PASS type=%d width=%d indexed logits, graph replay and source bytes\n", type, width);
+}
+
+void run_fast_tc(int type, int width, int count, bool bench, cudaStream_t st) {
+    constexpr int max_cols = 8;
+    const int full = std::max(count + 138, count * 2);
+    const size_t rb = kernels::native_mmvq_weight_bytes(type, width, 1);
+    std::vector<uint8_t> weights(size_t(full) * rb);
+    std::mt19937 rng(409 + type * 31 + width + count);
+    std::vector<int32_t> ids(full);
+    std::iota(ids.begin(), ids.end(), 0);
+    std::shuffle(ids.begin(), ids.end(), rng);
+    ids.resize(count);
+    for (auto& b : weights) b = static_cast<uint8_t>(rng());
+    const int block = type == 8 ? 34 : type == 12 ? 144 : type == 13 ? 176 : 210;
+    for (size_t i = 0; i < weights.size(); i += block) {
+        for (int j = 0; j < (type == 12 || type == 13 ? 2 : 1); ++j) {
+            const auto h = __float2half(std::uniform_real_distribution<float>(0.0002f, 0.015f)(rng));
+            std::memcpy(weights.data() + i + (type == 14 ? 208 : 2 * j), &h, 2);
+        }
+    }
+    Buffer<uint8_t> w(weights.size()), w_shift(weights.size() + 16), gathered(size_t(count) * rb),
+        xq(max_cols * kernels::native_q8_1_bytes(width));
+    Buffer<int32_t> map(count);
+    Buffer<float> x(size_t(max_cols) * width), ref(size_t(max_cols) * count), fast_out(size_t(max_cols) * count),
+        graph_out(size_t(max_cols) * count);
+    check(cudaMemcpyAsync(w.p, weights.data(), weights.size(), cudaMemcpyHostToDevice, st));
+    check(cudaMemcpyAsync(w_shift.p + 2, weights.data(), weights.size(), cudaMemcpyHostToDevice, st));
+    check(cudaMemcpyAsync(map.p, ids.data(), ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+    q4_draft_head_gather_rows(w.p, rb, map.p, count, gathered.p, st);
+    std::vector<float> acts(size_t(max_cols) * width);
+    for (float& f : acts) f = std::normal_distribution<float>()(rng);
+    check(cudaMemcpyAsync(x.p, acts.data(), acts.size() * sizeof(float), cudaMemcpyHostToDevice, st));
+    kernels::native_quantize_q8_1(x.p, xq.p, width, max_cols, st);
+
+    const std::vector<int> ms = bench ? std::vector<int>{1, 2, 4, 8} : std::vector<int>{1, 2, 3, 4, 7, 8};
+    float worst_abs = 0.0f, worst_rel = 0.0f;
+    for (int m : ms) {
+        const size_t n_out = size_t(count) * size_t(m);
+        kernels::native_mmvq(type, gathered.p, xq.p, ref.p, width, count, m, st);
+        check(cudaMemsetAsync(fast_out.p, 0, n_out * sizeof(float), st));
+        q4_draft_head_indexed_gemv_fast(w.p, type, map.p, x.p, xq.p, fast_out.p, width, count, m, st);
+        check(cudaStreamSynchronize(st));
+
+        std::vector<float> a(n_out), b(n_out), c(n_out);
+        check(cudaMemcpy(a.data(), ref.p, n_out * sizeof(float), cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(b.data(), fast_out.p, n_out * sizeof(float), cudaMemcpyDeviceToHost));
+        if (m == 1 && std::memcmp(a.data(), b.data(), n_out * sizeof(float)) != 0)
+            throw std::runtime_error("fast_tc m=1 fallback must be bit-exact");
+        double sum_sq = 0.0, diff_sq = 0.0;
+        for (size_t i = 0; i < n_out; ++i) {
+            const double ai = static_cast<double>(a[i]);
+            const double di = static_cast<double>(b[i]) - ai;
+            sum_sq += ai * ai;
+            diff_sq += di * di;
+        }
+        const float rms_a = n_out > 0 ? static_cast<float>(std::sqrt(sum_sq / static_cast<double>(n_out))) : 0.0f;
+        const double rel_l2 = (sum_sq > 0.0) ? std::sqrt(diff_sq / sum_sq) : std::sqrt(diff_sq);
+        const float scale_floor = std::max(1.0f, rms_a);
+        for (size_t i = 0; i < n_out; ++i) {
+            const float ae = std::fabs(b[i] - a[i]);
+            const float re = ae / std::max(scale_floor, std::fabs(a[i]));
+            worst_abs = std::max(worst_abs, ae);
+            worst_rel = std::max(worst_rel, re);
+            if (!std::isfinite(b[i]) || re > 2e-5f) {
+                std::fprintf(stderr, "fast_tc mismatch type=%d width=%d count=%d m=%d idx=%zu ref=%.6g got=%.6g rms=%.6g rel=%.3e rel_l2=%.3e\n",
+                             type, width, count, m, i, a[i], b[i], rms_a, re, rel_l2);
+                throw std::runtime_error("fast_tc parity");
+            }
+        }
+        if (rel_l2 >= 1e-5) {
+            std::fprintf(stderr, "fast_tc rel_l2 mismatch type=%d width=%d count=%d m=%d rel_l2=%.3e rms=%.6g\n",
+                         type, width, count, m, rel_l2, rms_a);
+            throw std::runtime_error("fast_tc rel_l2 parity");
+        }
+
+        // Exercise 2-byte-aligned (!aligned16) weight pointer staging fallback at m=4 and m=8
+        if (m == 4 || m == 8) {
+            check(cudaMemsetAsync(graph_out.p, 0, n_out * sizeof(float), st));
+            q4_draft_head_indexed_gemv_fast(w_shift.p + 2, type, map.p, x.p, xq.p, graph_out.p, width, count, m, st);
+            check(cudaStreamSynchronize(st));
+            check(cudaMemcpy(c.data(), graph_out.p, n_out * sizeof(float), cudaMemcpyDeviceToHost));
+            if (std::memcmp(b.data(), c.data(), n_out * sizeof(float)) != 0) {
+                std::fprintf(stderr, "fast_tc +2B unaligned mismatch type=%d width=%d count=%d m=%d\n",
+                             type, width, count, m);
+                throw std::runtime_error("fast_tc unaligned +2B parity");
+            }
+        }
+
+        // CUDA Graph capture + 3x replay bit-exactness against eager fast_tc output
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        check(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+        q4_draft_head_indexed_gemv_fast(w.p, type, map.p, x.p, xq.p, graph_out.p, width, count, m, st);
+        check(cudaStreamEndCapture(st, &graph));
+        check(cudaGraphInstantiate(&exec, graph, 0));
+        for (int rep = 0; rep < 3; ++rep) {
+            check(cudaMemsetAsync(graph_out.p, 0, n_out * sizeof(float), st));
+            check(cudaGraphLaunch(exec, st));
+            check(cudaStreamSynchronize(st));
+            check(cudaMemcpy(c.data(), graph_out.p, n_out * sizeof(float), cudaMemcpyDeviceToHost));
+            if (std::memcmp(b.data(), c.data(), n_out * sizeof(float)) != 0) {
+                std::fprintf(stderr, "fast_tc graph replay mismatch type=%d width=%d count=%d m=%d rep=%d\n",
+                             type, width, count, m, rep);
+                throw std::runtime_error("fast_tc graph replay parity");
+            }
+        }
+        check(cudaGraphExecDestroy(exec));
+        check(cudaGraphDestroy(graph));
+
+        if (bench) {
+            cudaEvent_t begin, end;
+            check(cudaEventCreate(&begin)); check(cudaEventCreate(&end));
+            std::vector<float> t_scalar, t_fast;
+            for (int r = 0; r < 16; ++r) {
+                for (int pass = 0; pass < 2; ++pass) {
+                    const bool use_fast = ((r + pass) & 1) != 0;
+                    check(cudaEventRecord(begin, st));
+                    for (int i = 0; i < 8; ++i) {
+                        if (use_fast)
+                            q4_draft_head_indexed_gemv_fast(w.p, type, map.p, x.p, xq.p, fast_out.p, width, count, m, st);
+                        else
+                            q4_draft_head_indexed_gemv(w.p, type, map.p, x.p, xq.p, fast_out.p, width, count, m, st);
+                    }
+                    check(cudaEventRecord(end, st));
+                    check(cudaEventSynchronize(end));
+                    float ms_el = 0.0f;
+                    check(cudaEventElapsedTime(&ms_el, begin, end));
+                    if (r) (use_fast ? t_fast : t_scalar).push_back(ms_el / 8.0f);
+                }
+            }
+            check(cudaEventDestroy(begin)); check(cudaEventDestroy(end));
+            std::sort(t_scalar.begin(), t_scalar.end());
+            std::sort(t_fast.begin(), t_fast.end());
+            const float med_s = t_scalar[t_scalar.size() / 2];
+            const float med_f = t_fast[t_fast.size() / 2];
+            std::printf("BENCH type=%d count=%d width=%d m=%d scalar_ms=%.6f fast_tc_ms=%.6f speedup=%.2fx\n",
+                        type, count, width, m, med_s, med_f, med_s / std::max(1e-9f, med_f));
+        }
+    }
+    std::vector<uint8_t> after(weights.size());
+    check(cudaMemcpy(after.data(), w.p, after.size(), cudaMemcpyDeviceToHost));
+    if (after != weights) throw std::runtime_error("fast_tc modified target weights");
+    std::printf("PASS fast_tc type=%d width=%d count=%d (max_abs=%.2e max_rel=%.2e, 3x graph replay exact)\n",
+                type, width, count, worst_abs, worst_rel);
+}
+
+void run_likeliest_remap_batch_test(cudaStream_t st) {
+    std::mt19937 rng(7331);
+    for (int n : {133, 32768}) {
+        std::vector<int32_t> vocab(n);
+        for (int i = 0; i < n; ++i) vocab[i] = 248319 - i;
+        Buffer<int32_t> d_vocab(n);
+        check(cudaMemcpyAsync(d_vocab.p, vocab.data(), vocab.size() * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+
+        for (int rows : {1, 4, 8}) {
+            for (int use_vocab : {1, 0}) {
+                const int32_t* vp = use_vocab ? d_vocab.p : nullptr;
+                std::vector<float> h_logits(size_t(rows) * size_t(n));
+                std::normal_distribution<float> dist(0.0f, 3.0f);
+                for (float& v : h_logits) v = dist(rng);
+
+                // Inject tie cases (lowest index must win) and all -Inf case
+                {
+                    float* r0 = h_logits.data();
+                    const float tie_val = 42.5f;
+                    r0[std::min(7, n - 1)] = tie_val;
+                    r0[std::min(91, n - 1)] = tie_val;
+                    r0[n - 1] = tie_val;
+                }
+                if (rows >= 4) {
+                    // Row 1: all -INFINITY (tests all -Inf handling AND non-16B-aligned row start when n=133)
+                    float* r1 = h_logits.data() + size_t(1) * size_t(n);
+                    std::fill(r1, r1 + n, -INFINITY);
+                    // Row 2: tie across non-4-aligned indices
+                    float* r2 = h_logits.data() + size_t(2) * size_t(n);
+                    r2[3] = 55.25f;
+                    r2[n - 2] = 55.25f;
+                }
+
+                Buffer<float> d_logits(h_logits.size());
+                Buffer<Likeliest> d_ref(rows), d_out(rows), d_graph(rows);
+                check(cudaMemcpyAsync(d_logits.p, h_logits.data(), h_logits.size() * sizeof(float),
+                                      cudaMemcpyHostToDevice, st));
+
+                for (int r = 0; r < rows; ++r) {
+                    q4_likeliest_remap(d_logits.p + size_t(r) * size_t(n), n, vp, d_ref.p + r, st);
+                }
+                check(cudaMemsetAsync(d_out.p, 0, size_t(rows) * sizeof(Likeliest), st));
+                q4_likeliest_remap_batch(d_logits.p, n, rows, vp, d_out.p, st);
+                check(cudaStreamSynchronize(st));
+
+                std::vector<Likeliest> h_ref(rows), h_out(rows), h_g(rows);
+                check(cudaMemcpy(h_ref.data(), d_ref.p, size_t(rows) * sizeof(Likeliest), cudaMemcpyDeviceToHost));
+                check(cudaMemcpy(h_out.data(), d_out.p, size_t(rows) * sizeof(Likeliest), cudaMemcpyDeviceToHost));
+
+                auto assert_exact = [&](const std::vector<Likeliest>& got, const char* tag) {
+                    for (int r = 0; r < rows; ++r) {
+                        if (got[r].token != h_ref[r].token ||
+                            std::memcmp(&got[r].prob, &h_ref[r].prob, sizeof(float)) != 0) {
+                            std::fprintf(stderr,
+                                         "remap_batch %s mismatch n=%d rows=%d vocab=%d row=%d "
+                                         "ref=(%d,%a) got=(%d,%a)\n",
+                                         tag, n, rows, use_vocab, r,
+                                         h_ref[r].token, h_ref[r].prob, got[r].token, got[r].prob);
+                            throw std::runtime_error("likeliest_remap_batch parity");
+                        }
+                    }
+                };
+                assert_exact(h_out, "eager");
+
+                // Also verify tie-break winner on row 0 and -Inf winner on row 1
+                const int exp0 = use_vocab ? vocab[std::min(7, n - 1)] : std::min(7, n - 1);
+                if (h_out[0].token != exp0) throw std::runtime_error("remap_batch row 0 tie-break failed");
+                if (rows >= 4) {
+                    const int exp1 = use_vocab ? vocab[0] : 0;
+                    if (h_out[1].token != exp1 || h_out[1].prob != 0.0f)
+                        throw std::runtime_error("remap_batch -Inf row failed");
+                }
+
+                // CUDA Graph capture + 3x replay bit-exactness
+                cudaGraph_t graph = nullptr;
+                cudaGraphExec_t exec = nullptr;
+                check(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+                q4_likeliest_remap_batch(d_logits.p, n, rows, vp, d_graph.p, st);
+                check(cudaStreamEndCapture(st, &graph));
+                check(cudaGraphInstantiate(&exec, graph, 0));
+                for (int rep = 0; rep < 3; ++rep) {
+                    check(cudaMemsetAsync(d_graph.p, 0, size_t(rows) * sizeof(Likeliest), st));
+                    check(cudaGraphLaunch(exec, st));
+                    check(cudaStreamSynchronize(st));
+                    check(cudaMemcpy(h_g.data(), d_graph.p, size_t(rows) * sizeof(Likeliest), cudaMemcpyDeviceToHost));
+                    assert_exact(h_g, "graph");
+                }
+                check(cudaGraphExecDestroy(exec));
+                check(cudaGraphDestroy(graph));
+            }
+        }
+    }
+    // Single-row all -Inf explicit check
+    {
+        constexpr int n = 133;
+        std::vector<float> infs(n, -INFINITY);
+        std::vector<int32_t> vocab(n);
+        for (int i = 0; i < n; ++i) vocab[i] = 1000 + i;
+        Buffer<float> d_infs(n);
+        Buffer<int32_t> d_vocab(n);
+        Buffer<Likeliest> d_ref(1), d_out(1);
+        check(cudaMemcpyAsync(d_infs.p, infs.data(), n * sizeof(float), cudaMemcpyHostToDevice, st));
+        check(cudaMemcpyAsync(d_vocab.p, vocab.data(), n * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+        q4_likeliest_remap(d_infs.p, n, d_vocab.p, d_ref.p, st);
+        q4_likeliest_remap_batch(d_infs.p, n, 1, d_vocab.p, d_out.p, st);
+        check(cudaStreamSynchronize(st));
+        Likeliest hr{}, ho{};
+        check(cudaMemcpy(&hr, d_ref.p, sizeof(Likeliest), cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(&ho, d_out.p, sizeof(Likeliest), cudaMemcpyDeviceToHost));
+        if (ho.token != hr.token || ho.token != 1000 ||
+            std::memcmp(&ho.prob, &hr.prob, sizeof(float)) != 0 || ho.prob != 0.0f)
+            throw std::runtime_error("remap_batch 1-row -Inf mismatch");
+    }
+    std::printf("PASS q4_likeliest_remap_batch bit-exact parity (n=133,32768; rows=1,4,8; ties,-Inf,graph)\n");
 }
 }  // namespace
 
@@ -171,8 +452,19 @@ int main(int argc, char** argv) {
                 run(type, 2048, nullptr, nullptr, st);
                 run(type, 768, nullptr, nullptr, st);
             }
-        } else if (argc == 4 && std::string(argv[1]) == "--bench") run(14, 2048, argv[2], argv[3], st);
-        else throw std::runtime_error("usage: poly_draft_head_indexed_test [--bench HEAD.q6_k draft_vocab.bin]");
+            for (int type : {8, 12, 13, 14}) {
+                run_fast_tc(type, 2048, 133, false, st);
+                run_fast_tc(type, 512, 133, false, st);
+                run_fast_tc(type, 2048, 4096, false, st);
+            }
+            run_likeliest_remap_batch_test(st);
+        } else if (argc == 2 && std::string(argv[1]) == "--bench") {
+            run_fast_tc(14, 2048, 32768, true, st);
+        } else if (argc == 4 && std::string(argv[1]) == "--bench") {
+            run(14, 2048, argv[2], argv[3], st);
+        } else {
+            throw std::runtime_error("usage: poly_draft_head_indexed_test [--bench [HEAD.q6_k draft_vocab.bin]]");
+        }
         check(cudaStreamDestroy(st));
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());
