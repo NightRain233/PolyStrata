@@ -173,6 +173,46 @@ class AdmitOrderTest(unittest.TestCase):
             e._coalesce(lead_cancel, [1] * 128)
         self.assertEqual([n for _, n in sent], [100])
 
+    def test_long_prefix_est_prioritizes_128k_warm_continuation_ahead_of_cold_waiters(self):
+        self.e.ended = False
+        base = list(range(100, 100 + 128265))
+        warm_turn2 = base + list(range(900000, 900000 + 176))
+        cold_a = list(range(500000, 500000 + 89557))
+        cold_b = list(range(700000, 700000 + 120000))
+
+        # Flag OFF: 128K warm continuation truncates at 65,536 -> unread 62,905 > 4,096 -> stays in arrival order.
+        with mock.patch.object(server, "ADMIT_SHORT_FIRST", 4096), \
+                mock.patch.object(server, "ADMIT_MAX_WAIT_S", 60.0), \
+                mock.patch.object(server, "ADMIT_LONG_PREFIX_EST", False):
+            self.e._clear_recent_seqs()
+            self.e._record_recent_seq(base, len(base))
+            self.assertEqual(len(self.e._recent_seqs), 1)
+            warm_est_off = self.e._estimate_waiter_unread(warm_turn2)
+            self.assertEqual(warm_est_off, 128441 - 65536)
+            order_off = self.queue(
+                ("cold_a", self.e._estimate_waiter_unread(cold_a)),
+                ("cold_b", self.e._estimate_waiter_unread(cold_b)),
+                ("warm_128k", warm_est_off),
+            )
+        self.assertEqual(order_off, ["cold_a", "cold_b", "warm_128k"])
+
+        # Flag ON: 128K warm continuation estimates 176 unread <= 4,096 -> jumps ahead of cold waiters.
+        self.order.clear()
+        with mock.patch.object(server, "ADMIT_SHORT_FIRST", 4096), \
+                mock.patch.object(server, "ADMIT_MAX_WAIT_S", 60.0), \
+                mock.patch.object(server, "ADMIT_LONG_PREFIX_EST", True):
+            self.e._clear_recent_seqs()
+            self.e._record_recent_seq(base, len(base))
+            self.assertEqual(len(self.e._recent_seqs), 1)
+            warm_est_on = self.e._estimate_waiter_unread(warm_turn2)
+            self.assertEqual(warm_est_on, 176)
+            order_on = self.queue(
+                ("cold_a", self.e._estimate_waiter_unread(cold_a)),
+                ("cold_b", self.e._estimate_waiter_unread(cold_b)),
+                ("warm_128k", warm_est_on),
+            )
+        self.assertEqual(order_on, ["warm_128k", "cold_a", "cold_b"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1276,6 +1276,56 @@ try:
     COALESCE_DECODE_CAP = max(0, int(os.environ.get("STRATA_COALESCE_DECODE_CAP") or 0))
 except ValueError:
     COALESCE_DECODE_CAP = 0
+# --batch: opt-in compact long-context prefix unread estimator (default 0 / off).
+# When enabled (STRATA_ADMIT_LONG_PREFIX_EST=1), expands KV-resident prefix tracking from 8x64K to 64x512K
+# using 256-token blake2b block hashes plus exact head/prompt-tail/end-tail windows so long-context warm
+# continuations (>64K) estimate accurate unread tokens for ADMIT_SHORT_FIRST and BYIELD with <1.5 MiB RAM.
+# Module override (`None` = read STRATA_ADMIT_LONG_PREFIX_EST from os.environ; True/False = explicit override).
+ADMIT_LONG_PREFIX_EST: bool | None = None
+
+
+def _admit_long_prefix_est_enabled() -> bool:
+    """Opt-in STRATA_ADMIT_LONG_PREFIX_EST (default False). Module override takes precedence over os.environ."""
+    if ADMIT_LONG_PREFIX_EST is not None:
+        return bool(ADMIT_LONG_PREFIX_EST)
+    return os.environ.get("STRATA_ADMIT_LONG_PREFIX_EST", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+class _RecentSeqEntry:
+    """Compact KV-resident sequence fingerprint for opt-in long-context waiter unread estimation."""
+    __slots__ = (
+        "first_tok",
+        "seq_len",
+        "prompt_len",
+        "block_hashes",
+        "head_block0",
+        "prompt_tail_off",
+        "prompt_tail",
+        "end_tail_off",
+        "end_tail",
+    )
+
+    def __init__(
+        self,
+        first_tok: int,
+        seq_len: int,
+        prompt_len: int,
+        block_hashes: array.array,
+        head_block0: array.array,
+        prompt_tail_off: int,
+        prompt_tail: array.array,
+        end_tail_off: int,
+        end_tail: array.array,
+    ) -> None:
+        self.first_tok = first_tok
+        self.seq_len = seq_len
+        self.prompt_len = prompt_len
+        self.block_hashes = block_hashes
+        self.head_block0 = head_block0
+        self.prompt_tail_off = prompt_tail_off
+        self.prompt_tail = prompt_tail
+        self.end_tail_off = end_tail_off
+        self.end_tail = end_tail
 
 
 VISION_READY_S = _timeout_env("STRATA_VISION_READY_S", 300.0)
@@ -2331,7 +2381,13 @@ class StrataEngine:
         self._compiled_grammars_gen = -1
         self.__dict__.setdefault("_grammar_stop_ids", ())
         self.__dict__.setdefault("_grammar_lock", threading.Lock())
-        self.__dict__.setdefault("_recent_seqs", collections.deque(maxlen=self.RECENT_SEQ_MAX))
+        self.__dict__.setdefault(
+            "_recent_seqs",
+            collections.deque(
+                maxlen=self.LONG_RECENT_SEQ_MAX if _admit_long_prefix_est_enabled() else self.RECENT_SEQ_MAX
+            ),
+        )
+        self.__dict__.setdefault("_slot_hint_epoch", 0)
         try:                            # a ready-made engine's BUILD.json says its version
             start_info["version"] = json.loads((Path(exe).parent / "BUILD.json").read_text()).get("version")
         except (OSError, ValueError):
@@ -2563,6 +2619,8 @@ class StrataEngine:
         # the slot that has its start (the engine checks it again); when the slot was last used
         self.slot_held: list[list[int]] = [[] for _ in range(self.batch)]
         self.slot_active_prompt: list[list[int]] = [[] for _ in range(self.batch)]   # prompt currently decoding in each slot
+        self._slot_held_epoch: list[int] = [-1] * self.batch
+        self._slot_active_epoch: list[int] = [-1] * self.batch
         self.slot_used = [0.0] * self.batch
         self.slot_live: list[dict | None] = [None] * self.batch   # /metrics: the request in each slot
         self._solo_live = None
@@ -3941,7 +3999,7 @@ class StrataEngine:
             self._silent(what)
 
     def _release_slot_when_done(self, slot: int, stream: list[int] | None = None, born: int | None = None, done=None,
-                                prompt_len: int = 0):
+                                prompt_len: int = 0, early_entry=None):
         """A slot whose consumer left (a stop token, a stop string, a disconnect): BSTOP it and free it once the engine
         says BDONE (in the background).  `stream`: the prompt and every token of it so far - with the tokens still to
         come before BDONE, all but the last are what the slot holds then (the next turn of its conversation).
@@ -3962,6 +4020,7 @@ class StrataEngine:
         except EngineDied:
             pass
         q, busy, held = self.slot_q[slot], self.slot_busy, self.slot_held   # this process's: restart() replaces them
+        held_ep = self.__dict__.get("_slot_held_epoch")
         active_prompts = self.__dict__.get("slot_active_prompt")
         co_ok_slots = self.__dict__.get("slot_co_ok")
         co_ok_ts = self.__dict__.get("slot_co_ok_ts")
@@ -3984,6 +4043,7 @@ class StrataEngine:
             end = time.monotonic() + self.QUARANTINE_S      # no-progress limit: every line of the slot starts it again
             tail = list(stream or [])
             confirmed = False
+            nonfinite = False
             while time.monotonic() < end:
                 try:
                     line = q.get(timeout=5.0)
@@ -4003,6 +4063,7 @@ class StrataEngine:
                 if line.startswith("BDONE "):
                     confirmed = True
                     if line.split()[3:4] == ["nonfinite"]:   # #879: the engine dropped the slot's state
+                        nonfinite = True
                         tail = []
                     break
             if not confirmed:
@@ -4010,10 +4071,17 @@ class StrataEngine:
                 # #4451: no BDONE in the quarantine from an engine that still runs: the slot is NOT handed on with its
                 # lines still to come - the engine is ended instead (a dead engine's slots are free by being gone)
                 self._end_out_of_step(born, "the engine did not end a stopped batch slot (BSTOP) in time")
-            held[slot] = tail[:-1] if stream and tail else []
-            if confirmed and held[slot] and prompt_len > 0:
-                self._record_recent_seq(held[slot], prompt_len, born=born)
+            if not confirmed or nonfinite:
+                self._unrecord_recent_seq(early_entry)
+            held_val = tail[:-1] if stream and tail else []
+            if confirmed and held_val and prompt_len > 0:
+                self._record_recent_seq(held_val, prompt_len, born=born)
             with self.slot_cv:
+                held[slot] = held_val
+                if confirmed and held_val and prompt_len > 0:
+                    self._stamp_slot_held_locked(slot, epoch_tbl=held_ep)
+                elif held_ep is not None and slot < len(held_ep):
+                    held_ep[slot] = -1
                 busy[slot] = False
                 if active_prompts is not None and slot < len(active_prompts):
                     active_prompts[slot] = []
@@ -4978,6 +5046,10 @@ class StrataEngine:
 
     RECENT_SEQ_MAX = 8                        # bounded cache of recent KV-resident sequences for waiter unread estimation
     RECENT_SEQ_MAX_TOKENS = 65536             # cap per stored entry (~<=2 MiB total as int32 arrays)
+    LONG_RECENT_SEQ_MAX = 64                  # opt-in (STRATA_ADMIT_LONG_PREFIX_EST=1) bounded entry count
+    LONG_RECENT_SEQ_MAX_TOKENS = 524288       # opt-in 512K token ceiling per compact entry
+    LONG_RECENT_SEQ_EXACT_LIMIT = 8192        # opt-in threshold below which exact int32 arrays are retained
+    LONG_RECENT_SEQ_BLOCK = 256               # opt-in tokens per 64-bit blake2b block hash
     WAIT_EST_MIN_LCP = 128                    # ignore short incidental prefix overlaps
     WAIT_EST_TAIL_MARGIN = 16                 # tolerate minor assistant-header/template delta on same-room turns
     WAIT_EST_CHECKPOINT_STEP = 2048           # conservative checkpoint floor for cross-room hits on non-radix engines
@@ -5003,34 +5075,205 @@ class StrataEngine:
                 hi = mid
         return lo
 
+    @classmethod
+    def _lcp_len_seq(cls, a, b, lim: int) -> int:
+        """Exact LCP of two token sequences up to `lim` without converting beyond the divergence point."""
+        lim = min(lim, len(a), len(b))
+        if lim <= 0 or a[0] != b[0]:
+            return 0
+        if isinstance(a, array.array) and isinstance(b, array.array) and a.typecode == b.typecode == "i":
+            return cls._lcp_len(memoryview(a)[:lim], memoryview(b)[:lim])
+        same_seq = type(a) is type(b) and isinstance(a, (list, tuple))
+        lo = 0
+        step = 256
+        while lo < lim:
+            hi = min(lim, lo + step)
+            eq = (a[lo:hi] == b[lo:hi]) if same_seq else (tuple(a[lo:hi]) == tuple(b[lo:hi]))
+            if eq:
+                lo = hi
+                step <<= 1
+            else:
+                l, r = lo, hi
+                while l + 1 < r:
+                    m = (l + r) // 2
+                    eq_m = (a[l:m] == b[l:m]) if same_seq else (tuple(a[l:m]) == tuple(b[l:m]))
+                    if eq_m:
+                        l = m
+                    else:
+                        r = m
+                return l
+        return lo
+
+    @staticmethod
+    def _hash_token_blocks(tok_mv: memoryview, block_size: int, max_blocks: int | None = None) -> array.array:
+        """Compute 64-bit blake2b hashes for each full `block_size`-token block of an int32 memoryview."""
+        nb = len(tok_mv) // block_size
+        if max_blocks is not None and nb > max_blocks:
+            nb = max_blocks
+        hashes = array.array("Q")
+        if nb <= 0:
+            return hashes
+        bmv = tok_mv.cast("B")
+        blk_bytes = block_size * tok_mv.itemsize
+        blake2b = hashlib.blake2b
+        hashes.frombytes(b"".join(
+            blake2b(bmv[off:off + blk_bytes], digest_size=8).digest()
+            for off in range(0, nb * blk_bytes, blk_bytes)
+        ))
+        return hashes
+
+    @classmethod
+    def _build_compact_recent_entry(cls, seq_arr: array.array, prompt_len: int) -> _RecentSeqEntry:
+        """Build a compact `_RecentSeqEntry` for a long (>8K) int32 token array."""
+        blk = cls.LONG_RECENT_SEQ_BLOCK
+        seq_len = len(seq_arr)
+        plen = int(prompt_len)
+        seq_mv = memoryview(seq_arr)
+        block_hashes = cls._hash_token_blocks(seq_mv, blk)
+        head_block0 = seq_arr[:blk]
+        p_ref = max(1, min(plen, seq_len))
+        p_blk = ((p_ref - 1) // blk) * blk
+        prompt_tail_off = max(0, p_blk - blk)
+        prompt_tail_end = min(seq_len, p_ref + blk)
+        prompt_tail = seq_arr[prompt_tail_off:prompt_tail_end]
+        end_tail_off = max(0, ((seq_len - 1) // blk) * blk)
+        end_tail = seq_arr[end_tail_off:seq_len]
+        return _RecentSeqEntry(
+            first_tok=int(seq_arr[0]),
+            seq_len=seq_len,
+            prompt_len=plen,
+            block_hashes=block_hashes,
+            head_block0=head_block0,
+            prompt_tail_off=prompt_tail_off,
+            prompt_tail=prompt_tail,
+            end_tail_off=end_tail_off,
+            end_tail=end_tail,
+        )
+
     def _recent_seqs_store(self) -> collections.deque:
+        want_max = self.LONG_RECENT_SEQ_MAX if _admit_long_prefix_est_enabled() else self.RECENT_SEQ_MAX
         recent = self.__dict__.get("_recent_seqs")
         if recent is None:
-            recent = self._recent_seqs = collections.deque(maxlen=self.RECENT_SEQ_MAX)
+            recent = self._recent_seqs = collections.deque(maxlen=want_max)
+        elif recent.maxlen != want_max:
+            recent = self._recent_seqs = collections.deque(recent, maxlen=want_max)
         return recent
 
-    def _record_recent_seq(self, seq, prompt_len: int, *, born: int | None = None, proc0=None) -> None:
-        """Record a KV-resident token sequence and its original prompt length for waiter unread estimation."""
-        if not seq or len(seq) < self.WAIT_EST_MIN_LCP or prompt_len <= 0:
+    def _stamp_slot_held_locked(self, slot: int, *, epoch_tbl: list[int] | None = None, valid: bool = True) -> None:
+        """Stamp `slot`'s held-sequence epoch under slot_cv (valid=False clears the slot to -1)."""
+        tbl = epoch_tbl if epoch_tbl is not None else self.__dict__.get("_slot_held_epoch")
+        if tbl is None:
+            held = self.__dict__.get("slot_held")
+            n = len(held) if held else (slot + 1)
+            tbl = self._slot_held_epoch = [-1] * max(n, slot + 1)
+        elif slot >= len(tbl):
+            tbl.extend([-1] * (slot + 1 - len(tbl)))
+        tbl[slot] = self.__dict__.get("_slot_hint_epoch", 0) if valid else -1
+
+    def _stamp_slot_active_locked(self, slot: int, *, epoch_tbl: list[int] | None = None, valid: bool = True) -> None:
+        """Stamp `slot`'s active-prompt epoch under slot_cv (valid=False clears the slot to -1)."""
+        tbl = epoch_tbl if epoch_tbl is not None else self.__dict__.get("_slot_active_epoch")
+        if tbl is None:
+            ap = self.__dict__.get("slot_active_prompt")
+            n = len(ap) if ap else (slot + 1)
+            tbl = self._slot_active_epoch = [-1] * max(n, slot + 1)
+        elif slot >= len(tbl):
+            tbl.extend([-1] * (slot + 1 - len(tbl)))
+        tbl[slot] = self.__dict__.get("_slot_hint_epoch", 0) if valid else -1
+
+    def _unrecord_recent_seq(self, entry) -> None:
+        """Remove a specific previously recorded entry from `_recent_seqs` (e.g. on ERR drain or nonfinite)."""
+        if entry is None:
             return
-        capped = array.array("i", seq[:self.RECENT_SEQ_MAX_TOKENS])
+        cv = getattr(self, "slot_cv", None)
+        with (cv if cv is not None else contextlib.nullcontext()):
+            recent = self.__dict__.get("_recent_seqs")
+            if not recent:
+                return
+            for idx, item in enumerate(recent):
+                if item is entry:
+                    del recent[idx]
+                    break
+
+    def _record_recent_seq(self, seq, prompt_len: int, *, born: int | None = None, proc0=None):
+        """Record a KV-resident token sequence and its original prompt length for waiter unread estimation.
+        Returns the stored entry object (or None if skipped)."""
+        if not seq or len(seq) < self.WAIT_EST_MIN_LCP or prompt_len <= 0:
+            return None
+        long_mode = _admit_long_prefix_est_enabled()
         plen = int(prompt_len)
+        if long_mode:
+            cap = self.LONG_RECENT_SEQ_MAX_TOKENS
+            try:
+                if isinstance(seq, array.array) and seq.typecode == "i":
+                    new_arr = seq[:cap]
+                else:
+                    new_arr = array.array("i", seq if len(seq) <= cap else seq[:cap])
+            except (OverflowError, TypeError):
+                return None
+            new_len = len(new_arr)
+            if new_len <= self.LONG_RECENT_SEQ_EXACT_LIMIT:
+                new_item = (new_arr, plen)
+                new_hashes_mv = None
+            else:
+                new_item = self._build_compact_recent_entry(new_arr, plen)
+                new_hashes_mv = memoryview(new_item.block_hashes)
+            cv = getattr(self, "slot_cv", None)
+            with (cv if cv is not None else contextlib.nullcontext()):
+                if getattr(self, "ended", False):
+                    return None
+                if born is not None and getattr(self, "gen", None) != born:
+                    return None
+                if proc0 is not None and getattr(self, "proc", None) is not proc0:
+                    return None
+                recent = self._recent_seqs_store()
+                new_mv = memoryview(new_arr)
+                new_first = int(new_arr[0])
+                for idx, old in enumerate(recent):
+                    if isinstance(old, _RecentSeqEntry):
+                        if (
+                            new_hashes_mv is not None
+                            and old.seq_len <= new_len
+                            and old.first_tok == new_first
+                            and new_hashes_mv[:len(old.block_hashes)] == memoryview(old.block_hashes)
+                            and new_mv[old.end_tail_off:old.end_tail_off + len(old.end_tail)] == memoryview(old.end_tail)
+                            and new_mv[:len(old.head_block0)] == memoryview(old.head_block0)
+                        ):
+                            del recent[idx]
+                            break
+                    elif isinstance(old, tuple) and len(old) == 2:
+                        old_seq = old[0]
+                        old_len = len(old_seq)
+                        if old_len <= new_len and old_seq[0] == new_first and new_mv[:old_len] == memoryview(old_seq):
+                            del recent[idx]
+                            break
+                recent.append(new_item)
+            return new_item
+        try:
+            capped = array.array("i", seq[:self.RECENT_SEQ_MAX_TOKENS])
+        except (OverflowError, TypeError):
+            return None
+        new_item = (capped, plen)
         cv = getattr(self, "slot_cv", None)
         with (cv if cv is not None else contextlib.nullcontext()):
             if getattr(self, "ended", False):
-                return
+                return None
             if born is not None and getattr(self, "gen", None) != born:
-                return
+                return None
             if proc0 is not None and getattr(self, "proc", None) is not proc0:
-                return
+                return None
             recent = self._recent_seqs_store()
             capped_mv = memoryview(capped)
-            for idx, (old_seq, _) in enumerate(recent):
+            for idx, item in enumerate(recent):
+                if not isinstance(item, tuple) or len(item) != 2:
+                    continue
+                old_seq = item[0]
                 old_len = len(old_seq)
                 if old_len <= len(capped) and capped_mv[:old_len] == memoryview(old_seq):
                     del recent[idx]
                     break
-            recent.append((capped, plen))
+            recent.append(new_item)
+        return new_item
 
     def _clear_recent_seqs(self, *, reset_cvec: bool = False) -> None:
         cv = getattr(self, "slot_cv", None)
@@ -5038,6 +5281,7 @@ class StrataEngine:
             recent = self.__dict__.get("_recent_seqs")
             if recent is not None:
                 recent.clear()
+            self._slot_hint_epoch = self.__dict__.get("_slot_hint_epoch", 0) + 1
             if reset_cvec:
                 self._last_cvec = None
 
@@ -5052,11 +5296,14 @@ class StrataEngine:
                 recent = self.__dict__.get("_recent_seqs")
                 if recent is not None:
                     recent.clear()
+                self._slot_hint_epoch = self.__dict__.get("_slot_hint_epoch", 0) + 1
 
     def _estimate_waiter_unread(self, prompt, embeddings=None, *, cvec: int | None = None) -> int:
         """Conservative unread-token estimate for a queued waiter, accounting for likely KV prefix reuse."""
         if embeddings or not prompt:
             return len(prompt) if prompt else 0
+        if _admit_long_prefix_est_enabled():
+            return self._estimate_waiter_unread_long(prompt, cvec=cvec)
         plen = len(prompt)
         cv = getattr(self, "slot_cv", None)
         with (cv if cv is not None else contextlib.nullcontext()):
@@ -5069,14 +5316,21 @@ class StrataEngine:
                 return plen
             snapshot = list(recent)
         p0 = prompt[0]
-        candidates = [(seq, seq_prompt_len) for seq, seq_prompt_len in snapshot if seq and seq[0] == p0]
+        candidates = [
+            (item[0], item[1])
+            for item in snapshot
+            if isinstance(item, tuple) and len(item) == 2 and item[0] and item[0][0] == p0
+        ]
         if not candidates:
             return plen
-        prompt_arr = (
-            prompt
-            if isinstance(prompt, array.array) and prompt.typecode == "i"
-            else array.array("i", prompt[:self.RECENT_SEQ_MAX_TOKENS])
-        )
+        try:
+            prompt_arr = (
+                prompt
+                if isinstance(prompt, array.array) and prompt.typecode == "i"
+                else array.array("i", prompt[:self.RECENT_SEQ_MAX_TOKENS])
+            )
+        except (OverflowError, TypeError):
+            return plen
         prompt_mv = memoryview(prompt_arr)
         radix_prefix = bool((getattr(self, "info", None) or {}).get("radix_prefix"))
         best_reused = 0
@@ -5092,6 +5346,182 @@ class StrataEngine:
                 est = (lcp // self.WAIT_EST_CHECKPOINT_STEP) * self.WAIT_EST_CHECKPOINT_STEP
             if est > best_reused:
                 best_reused = est
+        if best_reused <= 0:
+            return plen
+        return max(1, min(plen, plen - best_reused))
+
+    def _estimate_waiter_unread_long(self, prompt, *, cvec: int | None = None) -> int:
+        """Opt-in long-context unread estimator using compact 256-token blake2b block hashes + live slot hints."""
+        plen = len(prompt)
+        if plen < self.WAIT_EST_MIN_LCP:
+            return plen
+        p0 = prompt[0]
+        cv = getattr(self, "slot_cv", None)
+        recent_cands = []
+        live_slots: list[tuple[object, int]] = []
+        with (cv if cv is not None else contextlib.nullcontext()):
+            if cvec is not None:
+                prev_cvec = self.__dict__.get("_last_cvec")
+                if prev_cvec is not None and prev_cvec != (0 if cvec == 0 else 1):
+                    return plen
+            recent = self.__dict__.get("_recent_seqs")
+            if recent:
+                for item in recent:
+                    if isinstance(item, _RecentSeqEntry):
+                        if item.first_tok == p0:
+                            recent_cands.append(item)
+                    elif isinstance(item, tuple) and len(item) == 2 and item[0] and item[0][0] == p0:
+                        recent_cands.append(item)
+            cur_epoch = self.__dict__.get("_slot_hint_epoch", 0)
+            held_ep = self.__dict__.get("_slot_held_epoch")
+            slot_held = self.__dict__.get("slot_held")
+            if slot_held:
+                for b, h in enumerate(slot_held):
+                    if not h or len(h) < self.WAIT_EST_MIN_LCP or h[0] != p0:
+                        continue
+                    ep = held_ep[b] if (held_ep is not None and b < len(held_ep)) else None
+                    if ep is not None:
+                        if ep != cur_epoch:
+                            continue
+                    elif cur_epoch != 0:
+                        continue
+                    live_slots.append((h, len(h)))
+            active_prompts = self.__dict__.get("slot_active_prompt")
+            active_ep = self.__dict__.get("_slot_active_epoch")
+            if active_prompts:
+                slot_live = self.__dict__.get("slot_live")
+                for b, p in enumerate(active_prompts):
+                    if not p or len(p) < self.WAIT_EST_MIN_LCP or p[0] != p0:
+                        continue
+                    # Fail-closed: only trust slot_active_prompt once prefill finished (first_token set).
+                    if not (
+                        slot_live is not None
+                        and b < len(slot_live)
+                        and isinstance(slot_live[b], dict)
+                        and slot_live[b].get("first_token") is not None
+                    ):
+                        continue
+                    ep = active_ep[b] if (active_ep is not None and b < len(active_ep)) else None
+                    if ep is not None:
+                        if ep != cur_epoch:
+                            continue
+                    elif cur_epoch != 0:
+                        continue
+                    p_orig = len(p)
+                    pt = slot_live[b].get("prompt_tokens")
+                    if isinstance(pt, int) and 0 < pt <= p_orig:
+                        p_orig = pt
+                    live_slots.append((p, p_orig))
+        if not recent_cands and not live_slots:
+            return plen
+        blk = self.LONG_RECENT_SEQ_BLOCK
+        cap = self.LONG_RECENT_SEQ_MAX_TOKENS
+        head_n = min(plen, blk)
+        try:
+            if isinstance(prompt, array.array) and prompt.typecode == "i":
+                prompt_head_mv = memoryview(prompt)[:head_n]
+                prompt_mv: memoryview | None = memoryview(prompt)[:min(plen, cap)]
+            else:
+                prompt_head_arr = array.array("i", prompt[:head_n])
+                prompt_head_mv = memoryview(prompt_head_arr)
+                prompt_mv = None
+        except (OverflowError, TypeError):
+            return plen
+        radix_prefix = bool((getattr(self, "info", None) or {}).get("radix_prefix"))
+        best_reused = 0
+
+        def _consider_lcp(lcp: int, seq_prompt_len: int) -> None:
+            nonlocal best_reused
+            if lcp < self.WAIT_EST_MIN_LCP:
+                return
+            if lcp >= seq_prompt_len - self.WAIT_EST_TAIL_MARGIN:
+                est = lcp
+            elif radix_prefix:
+                est = lcp
+            else:
+                est = (lcp // self.WAIT_EST_CHECKPOINT_STEP) * self.WAIT_EST_CHECKPOINT_STEP
+            if est > best_reused:
+                best_reused = est
+
+        deep_short: list[tuple[array.array, int]] = []
+        deep_compact: list[_RecentSeqEntry] = []
+        for item in recent_cands:
+            if isinstance(item, _RecentSeqEntry):
+                hb_mv = memoryview(item.head_block0)
+                if plen <= blk or prompt_head_mv != hb_mv:
+                    _consider_lcp(self._lcp_len(prompt_head_mv, hb_mv), item.prompt_len)
+                else:
+                    deep_compact.append(item)
+            else:
+                seq_arr, seq_plen = item
+                seq_mv = memoryview(seq_arr)
+                if len(seq_arr) <= blk or plen <= blk or prompt_head_mv != seq_mv[:blk]:
+                    _consider_lcp(self._lcp_len(prompt_head_mv, seq_mv[:min(len(seq_arr), head_n)]), seq_plen)
+                else:
+                    deep_short.append((seq_arr, seq_plen))
+
+        def _ensure_prompt_mv(need: int) -> memoryview | None:
+            nonlocal prompt_mv
+            want = min(plen, cap, need)
+            if prompt_mv is None or len(prompt_mv) < want:
+                src = prompt if (plen <= cap and want >= plen - 4096) else prompt[:want]
+                try:
+                    prompt_mv = memoryview(array.array("i", src))
+                except (OverflowError, TypeError):
+                    return None
+            return prompt_mv
+
+        if deep_short:
+            max_short = max(len(s) for s, _ in deep_short)
+            pmv = _ensure_prompt_mv(max_short)
+            if pmv is None:
+                return plen
+            for seq_arr, seq_plen in deep_short:
+                if min(plen, len(seq_arr)) <= best_reused:
+                    continue
+                _consider_lcp(self._lcp_len(pmv, memoryview(seq_arr)), seq_plen)
+
+        if deep_compact:
+            max_seq = max(c.seq_len for c in deep_compact)
+            max_blks = max(len(c.block_hashes) for c in deep_compact)
+            pmv = _ensure_prompt_mv(max_seq)
+            if pmv is None:
+                return plen
+            prompt_hashes = self._hash_token_blocks(pmv, blk, max_blocks=max_blks)
+            prompt_hashes_mv = memoryview(prompt_hashes)
+            for cand in deep_compact:
+                lim = min(plen, cand.seq_len)
+                if lim <= best_reused:
+                    continue
+                matched_blocks = self._lcp_len(prompt_hashes_mv, memoryview(cand.block_hashes))
+                blk_lcp = matched_blocks * blk
+                lcp = min(blk_lcp, lim)
+                if lcp < lim:
+                    for win_off, win_arr in (
+                        (cand.prompt_tail_off, cand.prompt_tail),
+                        (cand.end_tail_off, cand.end_tail),
+                    ):
+                        win_end = win_off + len(win_arr)
+                        if win_off <= blk_lcp < win_end:
+                            rel = blk_lcp - win_off
+                            avail = min(lim - blk_lcp, win_end - blk_lcp)
+                            if avail > 0:
+                                extra = self._lcp_len(
+                                    pmv[blk_lcp:blk_lcp + avail],
+                                    memoryview(win_arr)[rel:rel + avail],
+                                )
+                                if blk_lcp + extra > lcp:
+                                    lcp = blk_lcp + extra
+                _consider_lcp(lcp, cand.prompt_len)
+
+        for h, h_plen in live_slots:
+            lim = min(plen, cap, len(h))
+            if lim <= best_reused:
+                continue
+            if 0 < best_reused < lim and prompt[best_reused] != h[best_reused]:
+                continue
+            _consider_lcp(self._lcp_len_seq(prompt, h, lim), h_plen)
+
         if best_reused <= 0:
             return plen
         return max(1, min(plen, plen - best_reused))
@@ -5343,6 +5773,8 @@ class StrataEngine:
         solo_miss_retried_at = -1
         bgen_miss_retried_at = -1
         admit_wait, admit_since, admit_said = False, 0.0, False   # #1603: waiting for a slot, since when, said
+        solo_early_entry = None
+        slot_early_entry = None
         try:
             while True:   # a request in a slot that is left alone goes back to the solo path, or resumes after a quantum pause
                 already_waited_co = False
@@ -5429,11 +5861,16 @@ class StrataEngine:
                             if reserved is not None:
                                 self._send_for(born, f"BYIELD {reserved}")
                     solo_retry = False
+                    solo_recorded = False
+                    solo_early_entry = None
                     try:
                         for x in self._control(cancel, arrived, stop_when=others, on_quiet=give_way,
                                                want_lp=want_lp, lines_q=lines_q, phase="prefill",
                                                prompt_len=len(prompt), live=solo_live):
                             if pending:
+                                if not solo_recorded and not embeddings and _admit_long_prefix_est_enabled():
+                                    solo_recorded = True
+                                    solo_early_entry = self._record_recent_seq(prompt, orig_len, born=born)
                                 solo_live["generated"] = len(out) + len(pending)
                                 if getattr(cancel, "_strata_yield_batches", False) and len(pending) > 1:
                                     batch = tuple(pending)
@@ -5525,7 +5962,10 @@ class StrataEngine:
                     if solo_live is not None:
                         solo_live["generated"] = len(out)
                     if self._done_finish() == "nonfinite":    # #879 (never promoted to a slot)
+                        self._unrecord_recent_seq(solo_early_entry)
+                        solo_early_entry = None
                         raise EngineNonFinite("the engine's logits became non-finite (#879)")
+                    solo_early_entry = None
                     if self._yielded is not None and reserved is not None and self._yielded[0] == reserved:
                         yielded_legs.append(self.last)
                         if initial_reused is None and isinstance(self.last, dict):
@@ -5663,9 +6103,15 @@ class StrataEngine:
                                     self.slot_live[slot]["initial_reused"] = initial_reused
                                     self.slot_live[slot]["prompt_reused"] = initial_reused
                         yielded_at = int(self._yielded[1])
-                        self.slot_held[slot] = list(prompt[:yielded_at])
+                        held_yielded = list(prompt[:yielded_at])
+                        with self.slot_cv:
+                            self.slot_held[slot] = held_yielded
+                            if not embeddings and yielded_at > 0:
+                                self._stamp_slot_held_locked(slot)
+                            else:
+                                self._stamp_slot_held_locked(slot, valid=False)
                         if not embeddings and yielded_at > 0:
-                            self._record_recent_seq(prompt[:yielded_at], yielded_at, born=born)
+                            self._record_recent_seq(held_yielded, yielded_at, born=born)
                         self._yielded = None
                         yields += 1
                         if has_decode_permit and self.gen == born:
@@ -5847,11 +6293,15 @@ class StrataEngine:
                     started = getattr(cancel, "_strata_queue_started", None)
                     if started is not None:
                         started()
-                    self.slot_held[slot] = []               # the admission overwrites what the slot held
                     with self.slot_cv:
+                        self.slot_held[slot] = []               # the admission overwrites what the slot held
                         active_prompts = self.__dict__.get("slot_active_prompt")
                         if active_prompts is not None and slot < len(active_prompts):
                             active_prompts[slot] = list(prompt)
+                            if not embeddings:
+                                self._stamp_slot_active_locked(slot)
+                            else:
+                                self._stamp_slot_active_locked(slot, valid=False)
                     adm_from = len(out)                     # (the admission's own token comes after these)
                     admission_pending, admission_before = True, self.last
                     phase = "admit"
@@ -5887,9 +6337,9 @@ class StrataEngine:
                             self._ctl_erred = False
                             phase = "none"
                             admission_pending = False
-                            self.slot_live[slot] = None
-                            self.slot_held[slot] = []
                             with self.slot_cv:
+                                self.slot_live[slot] = None
+                                self.slot_held[slot] = []
                                 active_prompts = self.__dict__.get("slot_active_prompt")
                                 if active_prompts is not None and slot < len(active_prompts):
                                     active_prompts[slot] = []
@@ -5923,9 +6373,9 @@ class StrataEngine:
                             self._ctl_erred = False
                             phase = "none"
                             admission_pending = False
-                            self.slot_live[slot] = None
-                            self.slot_held[slot] = []
                             with self.slot_cv:
+                                self.slot_live[slot] = None
+                                self.slot_held[slot] = []
                                 active_prompts = self.__dict__.get("slot_active_prompt")
                                 if active_prompts is not None and slot < len(active_prompts):
                                     active_prompts[slot] = []
@@ -5948,9 +6398,9 @@ class StrataEngine:
                         if refused > self.BGEN_REFUSALS_MAX:
                             raise GpuBusy("the engine's batch slots are not free right now; try again in a moment",
                                       retry_after=5) from e
-                        self.slot_live[slot] = None
-                        self.slot_held[slot] = []
                         with self.slot_cv:
+                            self.slot_live[slot] = None
+                            self.slot_held[slot] = []
                             active_prompts = self.__dict__.get("slot_active_prompt")
                             if active_prompts is not None and slot < len(active_prompts):
                                 active_prompts[slot] = []
@@ -5992,9 +6442,15 @@ class StrataEngine:
                         yielded_legs.append(self.last)
                         continue                            # gave way: again once the shorter request is in
                     if not cont and self._done_finish() in ("stop", "length", "hold"):
-                        self.slot_held[slot] = list(prompt)
+                        held_done = list(prompt)
+                        with self.slot_cv:
+                            self.slot_held[slot] = held_done
+                            if not embeddings:
+                                self._stamp_slot_held_locked(slot)
+                            else:
+                                self._stamp_slot_held_locked(slot, valid=False)
                         if not embeddings:
-                            self._record_recent_seq(prompt, orig_len, born=born)
+                            self._record_recent_seq(held_done, orig_len, born=born)
                     break
                 self.ctl.release()
                 holding = False
@@ -6002,8 +6458,9 @@ class StrataEngine:
                     return
                 # slot_read: a turn read in the slot itself has no admission token - the slot's first BT is the reply's first
                 adm_tok = len(out) > adm_from
+                slot_early_entry = None
                 if not embeddings and adm_tok:
-                    self._record_recent_seq(prompt, orig_len, born=born)
+                    slot_early_entry = self._record_recent_seq(prompt, orig_len, born=born)
                 if live.get("initial_reused") is not None:
                     initial_reused = live["initial_reused"]
                 elif isinstance(self.last, dict) and self.last.get("reused") is not None:
@@ -6068,6 +6525,8 @@ class StrataEngine:
                             first_at = time.time()
                         if live["first_token"] is None:
                             live.update(state="decoding", first_token=first_at)
+                            if not embeddings and _admit_long_prefix_est_enabled():
+                                slot_early_entry = self._record_recent_seq(prompt, orig_len, born=born)
                         bt_tracker = getattr(cancel, "_strata_progress", None)
                         if bt_tracker is not None:
                             bt_tracker.close()
@@ -6121,24 +6580,33 @@ class StrataEngine:
                         f = line.split()
                         self._apply_bdone(f)
                         admission_pending = False
+                        is_nonfinite = f[3:4] == ["nonfinite"]
                         # what the slot's sessions hold now: the prompt and every token fed (all but the last one)
-                        self.slot_held[slot] = list(prompt) + out[gen0:-1] if len(out) > gen0 else []
+                        held_val = [] if is_nonfinite else (list(prompt) + out[gen0:-1] if len(out) > gen0 else [])
                         if self.gen == born:
                             with self.slot_cv:
+                                self.slot_held[slot] = held_val
+                                if held_val and not embeddings:
+                                    self._stamp_slot_held_locked(slot)
+                                else:
+                                    self._stamp_slot_held_locked(slot, valid=False)
                                 active_prompts = self.__dict__.get("slot_active_prompt")
                                 if active_prompts is not None and slot < len(active_prompts):
                                     active_prompts[slot] = []
-                        if has_decode_permit and self.gen == born:
-                            with self.slot_cv:
-                                active_decode.discard(slot)
-                                has_decode_permit = False
-                                self.slot_cv.notify_all()
-                        if f[3:4] == ["nonfinite"]:              # #879: the engine dropped the slot's state
-                            self.slot_held[slot] = []
+                                if has_decode_permit:
+                                    active_decode.discard(slot)
+                                    has_decode_permit = False
+                                    self.slot_cv.notify_all()
+                        else:
+                            self.slot_held[slot] = held_val
+                        if is_nonfinite:                         # #879: the engine dropped the slot's state
+                            self._unrecord_recent_seq(slot_early_entry)
+                            slot_early_entry = None
                             raise EngineNonFinite("the engine's logits became non-finite (#879)")
                         self._raise_if_closed_under(f[3] if len(f) > 3 else None, cancel)   # #6055
                         if not embeddings and (self.slot_held[slot] or out or f[3:4] in (["stop"], ["length"], ["hold"])):
                             self._record_recent_seq(self.slot_held[slot] or prompt, orig_len, born=born)
+                        slot_early_entry = None
                         if (yielding_slice and f[3:4] == ["cancel"] and not cancel.is_set() and len(out) < int(max_new)
                                 and not (out and out[-1] in self.eos_ids)):
                             # Yielded our decode quantum to a waiting resident slot: retain this slot's KV cache
@@ -6166,9 +6634,9 @@ class StrataEngine:
                             # last token are in them) and decodes with MTP drafts again
                             carry_leg(carry, self.last)         # #1869: the solo path's DONE replaces these figures
                             carried_last = self.last
-                            self.slot_live[slot] = None
                             self.slot_used[slot] = time.time()
                             with self.slot_cv:
+                                self.slot_live[slot] = None
                                 self.slot_busy[slot] = False
                                 active_prompts = self.__dict__.get("slot_active_prompt")
                                 if active_prompts is not None and slot < len(active_prompts):
@@ -6198,19 +6666,29 @@ class StrataEngine:
             undrained = None                            # the line this request's exchange still owes, from an engine that runs
             try:
                 if phase in ("solo", "admit") and (self.gen != born or not self.alive()):
+                    self._unrecord_recent_seq(solo_early_entry)
+                    solo_early_entry = None
                     phase = "none"                      # #1012: its engine is gone: nothing to stop or drain
                 if phase in ("solo", "admit") and self._ctl_erred:
+                    self._unrecord_recent_seq(solo_early_entry)
+                    solo_early_entry = None
                     phase = "none"                      # #1059: it ended on the engine's ERR: no DONE to wait 300 s for
                 if phase == "solo":
                     self._send_for(born, "STOP")
                     drained = self._drain_control("DONE", born=born, lines_q=lines_q)
                     if drained is None and self.gen == born and self.alive():
+                        self._unrecord_recent_seq(solo_early_entry)
+                        solo_early_entry = None
                         undrained = "DONE"
                     elif (isinstance(drained, str) and drained.startswith("DONE") and not embeddings
                           and out and (self.last or {}).get("finish") != "nonfinite"):
                         self._record_recent_seq(
                             list(ids) + out[:-1] if len(out) > 1 else list(ids), orig_len, born=born,
                         )
+                        solo_early_entry = None
+                    else:
+                        self._unrecord_recent_seq(solo_early_entry)
+                        solo_early_entry = None
                 elif phase == "admit":
                     if len(out) == adm_from:            # still reading the prompt (no admission token yet): abort the read
                         self._send_for(born, "STOP")
@@ -6264,6 +6742,7 @@ class StrataEngine:
             busy, claims, held, used, live_slots = (
                 self.slot_busy, self.slot_claims, self.slot_held, self.slot_used, self.slot_live,
             )
+            held_ep = self.__dict__.get("_slot_held_epoch")
             active_prompts = self.__dict__.get("slot_active_prompt")
             co_ok_ts_tbl = self.__dict__.get("slot_co_ok_ts")
             same = self.gen == born
@@ -6280,14 +6759,23 @@ class StrataEngine:
                         pass
                     self.slot_cv.notify_all()
             if slot is not None and same and not handed and slot < len(busy):
-                live_slots[slot] = None
                 used[slot] = time.time()
                 if phase == "slot" and bdone_in:
-                    stream = list(prompt) + out[gen0:] if gen0 is not None and len(out) > gen0 else None
-                    held[slot] = stream[:-1] if stream else []     # as the BDONE wait leaves it
-                    if not embeddings and (held[slot] or out):
-                        self._record_recent_seq(held[slot] or prompt, orig_len, born=born)
+                    bdone_nonfinite = isinstance(self.last, dict) and self.last.get("finish") == "nonfinite"
+                    stream = (list(prompt) + out[gen0:] if gen0 is not None and len(out) > gen0 else None) if not bdone_nonfinite else None
+                    held_fin = stream[:-1] if stream else []       # as the BDONE wait leaves it
+                    if bdone_nonfinite:
+                        self._unrecord_recent_seq(slot_early_entry)
+                    elif not embeddings and (held_fin or out):
+                        self._record_recent_seq(held_fin or prompt, orig_len, born=born)
+                    slot_early_entry = None
                     with self.slot_cv:
+                        live_slots[slot] = None
+                        held[slot] = held_fin
+                        if held_fin and not embeddings:
+                            self._stamp_slot_held_locked(slot, epoch_tbl=held_ep)
+                        elif held_ep is not None and slot < len(held_ep):
+                            held_ep[slot] = -1
                         busy[slot] = False
                         if active_prompts is not None and slot < len(active_prompts):
                             active_prompts[slot] = []
@@ -6304,18 +6792,25 @@ class StrataEngine:
                         cvec_done_cb()                  # slot freed here: release the cvec gate now
                         cvec_gate_handled = True
                 elif phase == "slot":
-                    held[slot] = []
-                    if active_prompts is not None and slot < len(active_prompts):
-                        with self.slot_cv:
+                    with self.slot_cv:
+                        live_slots[slot] = None
+                        held[slot] = []
+                        if active_prompts is not None and slot < len(active_prompts):
                             active_prompts[slot] = []
                     stream = list(prompt) + out[gen0:] if gen0 is not None and len(out) > gen0 else None
                     self._release_slot_when_done(
                         slot, stream, born, done=cvec_done_cb, prompt_len=orig_len if not embeddings else 0,
+                        early_entry=slot_early_entry,
                     )   # keeps active_decode until BDONE
+                    slot_early_entry = None
                     if cvec_done_cb is not None:
                         cvec_gate_handled = True        # the background path now owns the gate release
                 else:
+                    if slot_early_entry is not None:
+                        self._unrecord_recent_seq(slot_early_entry)
+                        slot_early_entry = None
                     with self.slot_cv:
+                        live_slots[slot] = None
                         busy[slot] = False
                         if active_prompts is not None and slot < len(active_prompts):
                             active_prompts[slot] = []
@@ -6331,6 +6826,9 @@ class StrataEngine:
                     if cvec_done_cb is not None and not cvec_gate_handled:
                         cvec_done_cb()
                         cvec_gate_handled = True
+            elif slot_early_entry is not None:
+                self._unrecord_recent_seq(slot_early_entry)
+                slot_early_entry = None
             # Solo path, no slot, or an early exit: nothing owns a background release, so close the gate here.
             if cvec_done_cb is not None and not cvec_gate_handled:
                 cvec_done_cb()
@@ -6613,7 +7111,9 @@ class StrataEngine:
             self._send_gen("GEN", int(max_new), keys, ids, embeddings=embeddings, proc0=proc0, via_send=False)   # (a bad id stays the request's own ValueError)
         done = False
         solo_out: list[int] = []
-        solo_out_cap = max(0, self.RECENT_SEQ_MAX_TOKENS - len(ids)) if (not embeddings and not ephemeral) else 0
+        solo_early_entry = None
+        solo_seq_cap = self.LONG_RECENT_SEQ_MAX_TOKENS if _admit_long_prefix_est_enabled() else self.RECENT_SEQ_MAX_TOKENS
+        solo_out_cap = max(0, solo_seq_cap - len(ids)) if (not embeddings and not ephemeral) else 0
         # #481: how long the engine may stay silent from here.  Until the first line: the request's first prompt
         # chunk at the slowest prompt reading on top of silence_s; a PP line resets it to its own chunk's time.
         silence = float(self.silence_s or 0)
@@ -6682,6 +7182,8 @@ class StrataEngine:
                     continue
                 if line is None:
                     done = True
+                    self._unrecord_recent_seq(solo_early_entry)
+                    solo_early_entry = None
                     raise self._engine_died(proc0)
                 heard = time.monotonic()                  # any line is output: T, PP, RESUME, INFO ...
                 beat = heard
@@ -6698,6 +7200,8 @@ class StrataEngine:
                         if solo_live["first_token"] is None:
                             solo_live["state"] = "decoding"
                             solo_live["first_token"] = time.time()
+                            if not embeddings and not ephemeral and _admit_long_prefix_est_enabled():
+                                solo_early_entry = self._record_recent_seq(ids, len(ids), proc0=proc0)
                         solo_live["generated"] += 1
                     allow = silence
                     silence_grace_cap = silence
@@ -6773,15 +7277,20 @@ class StrataEngine:
                     self._parse_done(line)
                     done = True
                     if self.last.get("finish") == "nonfinite":   # #879
+                        self._unrecord_recent_seq(solo_early_entry)
+                        solo_early_entry = None
                         raise EngineNonFinite("the engine's logits became non-finite (#879)")
                     self._raise_if_closed_under(self.last.get("finish"), cancel)
                     if not embeddings and not ephemeral and (solo_out or (self.last or {}).get("finish") != "cancel"):
                         self._record_recent_seq(
                             list(ids) + solo_out[:-1] if len(solo_out) > 1 else list(ids), len(ids), proc0=proc0,
                         )
+                    solo_early_entry = None
                     return
                 elif line.startswith("ERR"):
                     done = True
+                    self._unrecord_recent_seq(solo_early_entry)
+                    solo_early_entry = None
                     self._raise_if_fatal_gpu(line)
                     msg = line[4:].strip()
                     if msg != "ephemeral_would_evict" and not msg.startswith("IMAGE_CACHE_MISS"):
@@ -6818,17 +7327,23 @@ class StrataEngine:
                         else:
                             line = lines_q.get(timeout=left)
                     except queue.Empty:
+                        self._unrecord_recent_seq(solo_early_entry)
+                        solo_early_entry = None
                         raise self._silent("the engine did not finish the request after it was stopped (STOP) "
                                            f"within {allow:.0f} s") from None
                     if line is None or line.startswith("ERR"):
+                        self._unrecord_recent_seq(solo_early_entry)
+                        solo_early_entry = None
                         break
                     if line.startswith("DONE"):
                         self._parse_done(line)
-                        if (not embeddings and not ephemeral and (solo_out or solo_phase == "decode")
-                                and (self.last or {}).get("finish") != "nonfinite"):
+                        if (self.last or {}).get("finish") == "nonfinite":
+                            self._unrecord_recent_seq(solo_early_entry)
+                        elif not embeddings and not ephemeral and (solo_out or solo_phase == "decode"):
                             self._record_recent_seq(
                                 list(ids) + solo_out[:-1] if len(solo_out) > 1 else list(ids), len(ids), proc0=proc0,
                             )
+                        solo_early_entry = None
                         break
                     if not self.can_stop:
                         heard = time.monotonic()
