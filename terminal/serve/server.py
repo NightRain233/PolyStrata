@@ -4841,13 +4841,23 @@ class StrataEngine:
             return sum(1 for t in tokens if not (callable(getattr(t, "is_set", None)) and t.is_set()))
         return int(getattr(self, "_tokenizing_reqs", 0) or 0)
 
-    def _tokenizing_should_wait_locked(self, exclude_token, lead_prefix_sig) -> bool:
+    def _tokenizing_should_wait_locked(self, exclude_token, lead_prefix_sig, *,
+                                       allow_shared_prefix: bool = True,
+                                       non_shared_budget: int | None = None) -> bool:
         """True if another in-flight tokenizing request could plausibly coalesce with this leader
-        (matching 4 KiB prefix signature, or short/unknown length <= COALESCE_TOKENS // 2). Caller holds slot_cv."""
+        (matching 4 KiB prefix signature when `allow_shared_prefix` is True, or short/unknown length
+        fitting the non-shared token budget). Caller holds slot_cv."""
+        if not allow_shared_prefix and non_shared_budget is not None and non_shared_budget < 32:
+            return False
         tokens = self.__dict__.get("_tokenizing_tokens")
         if not tokens:
             return int(getattr(self, "_tokenizing_reqs", 0) or 0) > 0
-        half_cap = COALESCE_TOKENS // 2
+        if non_shared_budget is None:
+            est_cap = COALESCE_TOKENS // 2
+        else:
+            est_cap = max(non_shared_budget, int(non_shared_budget * 1.25))
+            if allow_shared_prefix:
+                est_cap = max(est_cap, COALESCE_TOKENS // 2)
         if isinstance(tokens, dict):
             for tok, meta in tokens.items():
                 if tok is exclude_token:
@@ -4855,7 +4865,9 @@ class StrataEngine:
                 if callable(getattr(tok, "is_set", None)) and tok.is_set():
                     continue
                 sig, est_tokens = meta if isinstance(meta, tuple) and len(meta) == 2 else (None, None)
-                if (sig is not None and sig == lead_prefix_sig) or (est_tokens is None or est_tokens <= half_cap):
+                if allow_shared_prefix and sig is not None and sig == lead_prefix_sig:
+                    return True
+                if est_tokens is None or est_tokens <= est_cap:
                     return True
             return False
         for tok in tokens:
@@ -5316,6 +5328,17 @@ class StrataEngine:
             return False
         return int(info.get("shared_prefix_mib") or 0) > 0 or info.get("radix_prefix") == 1
 
+    def _coalesce_solo_wait_enabled(self) -> bool:
+        """Opt-in STRATA_COALESCE_SOLO_WAIT toggle (default off; 1/true/on/yes enables solo-wait
+        before solo GEN and in-flight tokenization coalescing whenever batch>1 and _co_n()>1,
+        regardless of STRATA_COALESCE_SHARED_PREFIX)."""
+        if self.batch <= 1 or self._co_n() <= 1:
+            return False
+        raw = os.environ.get("STRATA_COALESCE_SOLO_WAIT")
+        if raw is None or raw.strip() == "":
+            return False
+        return raw.strip().lower() in ("1", "true", "on", "yes")
+
     def _co_n(self) -> int:
         """The prompts one read takes together (STRATA_COALESCE_PREFILL).  Unset: an engine that says co_read=1
         (strata-poly) takes as many as it has batch slots: 16 chat requests of Qwen3.6 at 12 GB, each prompt read on
@@ -5343,20 +5366,41 @@ class StrataEngine:
                 if len(lead_prompt) >= COALESCE_DECODE_CAP // 2:
                     return 0
         shared_sp = self._coalesce_shared_prefix_enabled()
+        solo_wait = self._coalesce_solo_wait_enabled()
         wave_n = StrataEngine._coalesce_wave_size_for(self) if shared_sp else 0
         want_followers = min(co_n - 1, wave_n - 1) if wave_n >= 2 else (co_n - 1)
         lead_prefix_sig = getattr(cancel, "_strata_prefix_sig", None)
         lead_cvec = getattr(cancel, "_strata_cvec", None)
-        if shared_sp:
-            tok_until = time.monotonic() + 0.150
+
+        def has_non_shared_room_locked() -> bool:
+            if not any(not b for b in self.slot_busy):
+                return False
+            cap = self._effective_max_active_decode()
+            active_decode = self.__dict__.setdefault("active_decode_slots", set())
+            return (cap - len(active_decode)) > 0
+
+        if not shared_sp:
             with self.slot_cv:
-                while (self._tokenizing_should_wait_locked(cancel, lead_prefix_sig)
+                if not has_non_shared_room_locked():
+                    return 0
+        if shared_sp or solo_wait:
+            tok_until = time.monotonic() + 0.150
+            non_shared_budget = max(0, co_tok_lim - len(lead_prompt)) if solo_wait else None
+            with self.slot_cv:
+                while ((shared_sp or has_non_shared_room_locked())
+                       and self._tokenizing_should_wait_locked(
+                           cancel, lead_prefix_sig,
+                           allow_shared_prefix=shared_sp,
+                           non_shared_budget=non_shared_budget,
+                       )
                        and len(self.wait_lens) < want_followers
                        and not cancel.is_set()):
                     rem_tok = tok_until - time.monotonic()
                     if rem_tok <= 0:
                         break
                     self.slot_cv.wait(timeout=rem_tok)
+                if not shared_sp and not has_non_shared_room_locked():
+                    return 0
             if cancel.is_set():
                 return 0
         picked = []
@@ -6066,12 +6110,16 @@ class StrataEngine:
                     with self.slot_cv:
                         shared_sp_on = (not out and not embeddings and slot is None
                                         and self._co_n() > 1 and self._coalesce_shared_prefix_enabled())
-                        tok_inflight = self._tokenizing_active_locked() if shared_sp_on else 0
+                        solo_wait_on = (not out and not embeddings and slot is None
+                                        and self._co_n() > 1 and self._coalesce_solo_wait_enabled()
+                                        and len(prompt) + 32 <= COALESCE_TOKENS)
+                        co_wait_on = shared_sp_on or solo_wait_on
+                        tok_inflight = self._tokenizing_active_locked() if co_wait_on else 0
                         alone = (not any(self.slot_busy) and self.waiting == 0
                                  and not getattr(self, "wait_lens", ())
                                  and getattr(self, "ctl_waiters", 0) == 0
                                  and tok_inflight == 0)
-                        if alone and shared_sp_on and COALESCE_WAIT_MS > 0:
+                        if alone and co_wait_on and COALESCE_WAIT_MS > 0:
                             already_waited_co = True
                             co_until = time.monotonic() + COALESCE_WAIT_MS / 1000.0
                             while (not any(self.slot_busy) and self.waiting == 0

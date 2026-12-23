@@ -48990,6 +48990,73 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_PARTIAL_WRITING_CHUNK",
+   "backends": [
+    "cuda-hip",
+    "metal",
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/prefill_slice.hpp",
+     "line": 116,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 514
+    },
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 517
+    },
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 520
+    },
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 523
+    },
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 526
+    },
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 529
+    },
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 532
+    },
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 535
+    },
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 538
+    }
+   ],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Default OFF (0); opt-in prefill piece size in tokens ([1024, 8192], multiple of 64) for partial-cache MoE models while other --batch slots are decoding. Values > prompt_batch (e.g. 2048/4096 for --prompt-batch 1024) yield n_calls >= 2 and enter Engine::read() layer-major mode instead of re-streaming cold experts per 512-token slice while preserving between-piece decode bursts; values <= prompt_batch enlarge the single eval() slice up to prompt_batch (all-cached and dense models untouched).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_PASS_GRAPHS",
    "backends": [
     "cuda-hip"
