@@ -35214,7 +35214,8 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         : std::min(rows_, all);
     if (!short_no_stage_read) {
         if (opt_.prefill_cache_bias > 0.f && all >= moe_stage_min_rows()) sync_prefill_bias();
-        if (all >= moe_stage_min_rows()) take_prompt(prompt_need);
+        if (all >= moe_stage_min_rows() || (n_co > 0 && two_scratch_ && (!prompt_scratch_ || buf_rows_ < rows_)))
+            take_prompt(prompt_need);
     }
     for (const Image& im : images_)
         if (im.at < pos_ + n && im.at + im.n > pos_)
