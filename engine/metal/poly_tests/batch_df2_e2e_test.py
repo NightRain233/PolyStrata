@@ -326,7 +326,8 @@ def run_shared_prefix_batch(
 
         log.seek(0)
         stderr_txt = log.read()
-        if expect_active:
+        want_active = ("profile=apple10-64g+" in stderr_txt) if expect_active is None else bool(expect_active)
+        if want_active:
             assert "batch ro-gdn/ple verify active" in stderr_txt.lower(), (
                 f"Expected batch RO-GDN/PLE verify activation in stderr:\n{stderr_txt}"
             )
@@ -628,7 +629,8 @@ def run_bco_df2_shared_prefix(
             f"Expected batch RO-GDN/PLE verify active in BCO stderr:\n{stderr_txt}"
         )
         m = re.search(r"BCO DFlash2 warm taps uploaded \(([^)]+)\)", stderr_txt)
-        if expect_warm_taps:
+        want_warm = ("profile=apple10-64g+" in stderr_txt) if expect_warm_taps is None else bool(expect_warm_taps)
+        if want_warm:
             assert m is not None, f"Expected BCO DFlash2 warm taps uploaded log in stderr:\n{stderr_txt}"
             warm = {}
             for item in m.group(1).split(","):
@@ -985,12 +987,20 @@ def main() -> int:
                 f"  got : {got_pause_rb[name]}\n  base: {pause_base[name]}"
             )
 
-        # 5) Default-OFF (unset) and explicit STRATA_POLY_BATCH_DF2=0 rollback on Metal
-        for label, env_off in (("default_unset", {}), ("explicit_0", {"STRATA_POLY_BATCH_DF2": "0"})):
-            got_off = run_shared_prefix_batch(exe, model, df2_dir, shared_prompts, 24, env_off, expect_active=False, kv_flag=kv_flag)
+        # 5) Tier-aware default (unset), STRATA_METAL_AUTOTUNE=0 rollback, and explicit STRATA_POLY_BATCH_DF2=0 rollback on Metal
+        shared_base_at0 = [
+            run_single_baseline(exe, model, p, 24, kv_flag=kv_flag, env_overrides={"STRATA_METAL_AUTOTUNE": "0"})
+            for p in shared_prompts
+        ]
+        for label, env_off, want_act, want_base in (
+            ("default_unset", {}, None, shared_base),
+            ("autotune_0", {"STRATA_METAL_AUTOTUNE": "0"}, False, shared_base_at0),
+            ("explicit_0", {"STRATA_POLY_BATCH_DF2": "0"}, False, shared_base),
+        ):
+            got_off = run_shared_prefix_batch(exe, model, df2_dir, shared_prompts, 24, env_off, expect_active=want_act, kv_flag=kv_flag)
             for i in range(4):
-                assert got_off[i] == shared_base[i], (
-                    f"Rollback STRATA_POLY_BATCH_DF2 ({label}) mismatch slot {i}:\n  got : {got_off[i]}\n  base: {shared_base[i]}"
+                assert got_off[i] == want_base[i], (
+                    f"Rollback STRATA_POLY_BATCH_DF2 ({label}) mismatch slot {i}:\n  got : {got_off[i]}\n  base: {want_base[i]}"
                 )
 
         # 6) 4-way shared-prefix BCO + batch DFlash2 warm taps, fused step(B=4), parallel QSA pack, async copy_seq_batch
@@ -1003,8 +1013,16 @@ def main() -> int:
             run_single_baseline(exe, model, bco_prefix + suf, 20, max_ctx=512, prompt_batch=256, kv_flag=kv_flag)
             for suf in bco_sufs
         ]
+        bco_base_at0 = [
+            run_single_baseline(
+                exe, model, bco_prefix + suf, 20, max_ctx=512, prompt_batch=256, kv_flag=kv_flag,
+                env_overrides={"STRATA_METAL_AUTOTUNE": "0"},
+            )
+            for suf in bco_sufs
+        ]
         bco_cases = [
-            ("default_taps_off", {"STRATA_POLY_BATCH_DF2": "1"}, False),
+            ("default_taps_tier", {"STRATA_POLY_BATCH_DF2": "1"}, None, bco_base),
+            ("autotune_0_taps_off", {"STRATA_POLY_BATCH_DF2": "1", "STRATA_METAL_AUTOTUNE": "0"}, False, bco_base_at0),
             (
                 "all_on",
                 {
@@ -1017,19 +1035,20 @@ def main() -> int:
                     "STRATA_POLY_DCUT_FORCE_MAX": "1",
                 },
                 True,
+                bco_base,
             ),
-            ("bco_taps_off", {"STRATA_POLY_BATCH_DF2": "1", "STRATA_POLY_BCO_DF2_TAPS": "0"}, False),
-            ("fuse_off", {"STRATA_POLY_BATCH_DF2": "1", "STRATA_POLY_BCO_DF2_TAPS": "1", "STRATA_POLY_BCO_FUSE_FIRST_STEP": "0"}, True),
-            ("pack_qsa_par_off", {"STRATA_POLY_BATCH_DF2": "1", "STRATA_POLY_BCO_DF2_TAPS": "1", "STRATA_POLY_PACK_QSA_PAR": "0"}, True),
-            ("copy_batch_off", {"STRATA_POLY_BATCH_DF2": "1", "STRATA_POLY_BCO_DF2_TAPS": "1", "STRATA_METAL_COPY_SEQ_BATCH": "0"}, True),
+            ("bco_taps_off", {"STRATA_POLY_BATCH_DF2": "1", "STRATA_POLY_BCO_DF2_TAPS": "0"}, False, bco_base),
+            ("fuse_off", {"STRATA_POLY_BATCH_DF2": "1", "STRATA_POLY_BCO_DF2_TAPS": "1", "STRATA_POLY_BCO_FUSE_FIRST_STEP": "0"}, True, bco_base),
+            ("pack_qsa_par_off", {"STRATA_POLY_BATCH_DF2": "1", "STRATA_POLY_BCO_DF2_TAPS": "1", "STRATA_POLY_PACK_QSA_PAR": "0"}, True, bco_base),
+            ("copy_batch_off", {"STRATA_POLY_BATCH_DF2": "1", "STRATA_POLY_BCO_DF2_TAPS": "1", "STRATA_METAL_COPY_SEQ_BATCH": "0"}, True, bco_base),
         ]
-        for cname, cenv, want_warm in bco_cases:
+        for cname, cenv, want_warm, want_bco_base in bco_cases:
             got_bco = run_bco_df2_shared_prefix(
                 exe, model, df2_dir, bco_prefix, bco_sufs, 20, cenv, expect_warm_taps=want_warm, kv_flag=kv_flag
             )
             for i in range(4):
-                assert got_bco[i] == bco_base[i], (
-                    f"BCO+DF2 [{cname}] mismatch slot {i}:\n  got : {got_bco[i]}\n  base: {bco_base[i]}"
+                assert got_bco[i] == want_bco_base[i], (
+                    f"BCO+DF2 [{cname}] mismatch slot {i}:\n  got : {got_bco[i]}\n  base: {want_bco_base[i]}"
                 )
 
         # 7) Solo GEN chained DFlash2 (STRATA_METAL_SOLO_DF2_CHAIN=1 vs =0) on --batch 4 & --batch 0

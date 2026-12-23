@@ -41,28 +41,30 @@ bool prefill_a10_gdn_env() noexcept {
     return enabled;
 }
 
-bool gdn_v2_fp16_out_env() noexcept {
-    static const bool enabled = []() noexcept {
-        return metal_detail::parse_optional_bool_env("STRATA_METAL_GDN_V2_FP16_OUT") == 1;
-    }();
-    return enabled;
+int gdn_v2_fp16_out_env() noexcept {
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_GDN_V2_FP16_OUT");
+    return env;
 }
 
 bool fp16_out_selected() noexcept {
     const int ov = g_override_fp16_out.load(std::memory_order_acquire);
-    return (ov >= 0) ? (ov != 0) : gdn_v2_fp16_out_env();
+    if (ov >= 0) return ov != 0;
+    const int env = gdn_v2_fp16_out_env();
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().gdn_v2_fp16_out;
 }
 
-bool gdn_wy_v3_env() noexcept {
-    static const bool enabled = []() noexcept {
-        return metal_detail::parse_optional_bool_env("STRATA_METAL_GDN_WY_V3") == 1;
-    }();
-    return enabled;
+int gdn_wy_v3_env() noexcept {
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_GDN_WY_V3");
+    return env;
 }
 
 bool gdn_wy_v3_selected() noexcept {
     const int ov = g_override_wy_v3.load(std::memory_order_acquire);
-    return (ov >= 0) ? (ov != 0) : gdn_wy_v3_env();
+    if (ov >= 0) return ov != 0;
+    const int env = gdn_wy_v3_env();
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().gdn_wy_v3;
 }
 
 bool gdn_mpp_v2_ready() noexcept {

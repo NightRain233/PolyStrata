@@ -254,13 +254,26 @@ int test_gates() {
     check(p::metal_gdn_state_bf16_hw_supported(m4), "M4 (gen=16) should be true");
     check(p::metal_gdn_state_bf16_hw_supported(m5), "M5 (apple10) should be true");
 
-    // Default OFF checks (0 extra VRAM, 0 dispatch count).
-    check(!p::metal_gdn_state_bf16_enabled(), "STRATA_METAL_GDN_STATE_BF16 default must be OFF");
-    check(!p::metal_gdn_a10_seqs_adjoint_enabled(), "STRATA_METAL_GDN_A10_SEQS_ADJOINT default must be OFF");
-    check(md::gdn_a10_adjoint_seqs_dispatch_count_for_test() == 0, "default OFF seqs adjoint dispatch count == 0");
+    // Default checks (0 extra VRAM, 0 dispatch count):
+    // STRATA_METAL_GDN_STATE_BF16 remains opt-in (default OFF); SEQS_ADJOINT follows tier default + autotune=0 rollback.
+    const auto& topo = md::hw_topo();
+    const int env_bf16 = md::parse_optional_bool_env("STRATA_METAL_GDN_STATE_BF16");
+    if (env_bf16 < 0) {
+        check(!p::metal_gdn_state_bf16_enabled(), "STRATA_METAL_GDN_STATE_BF16 must default OFF");
+    }
+    const int env_sa = md::parse_optional_bool_env("STRATA_METAL_GDN_A10_SEQS_ADJOINT");
+    const bool want_sa = p::metal_gdn_a10_enabled() &&
+                         (env_sa >= 0 ? (env_sa != 0) : md::metal_tier_defaults_now().gdn_a10_seqs_adjoint);
+    check(p::metal_gdn_a10_seqs_adjoint_enabled() == want_sa,
+          "STRATA_METAL_GDN_A10_SEQS_ADJOINT default must match metal_tier_defaults_now()");
+    if (env_sa < 0) {
+        md::set_metal_autotune_override_for_test(0);
+        check(!p::metal_gdn_a10_seqs_adjoint_enabled(), "seqs_adjoint autotune=0 must roll back to OFF");
+        md::set_metal_autotune_override_for_test(-1);
+    }
+    check(md::gdn_a10_adjoint_seqs_dispatch_count_for_test() == 0, "initial seqs adjoint dispatch count == 0");
 
     // Override toggle check (enable probe on this M3/M4/M5 Mac).
-    const auto& topo = md::hw_topo();
     std::printf("  Host GPU: %s (gpu_gen=%d, is_apple10=%d)\n",
                 topo.device_name.c_str(), topo.gpu_gen, int(topo.is_apple10));
     p::metal_gdn_state_bf16_set_override(1);

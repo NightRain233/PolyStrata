@@ -5,6 +5,7 @@
 #include "test_utils.hpp"
 #include "mmq.hpp"
 #include "qwen4_kernels.hpp"
+#include "../src/poly/hw_topo.hpp"
 #include "../src/poly/quantized.hpp"
 #include "../src/poly/repack.hpp"
 #include "strata/gpu/metal.hpp"
@@ -250,6 +251,8 @@ int test_planar_mmvq_and_many_parity(g::Stream stream) {
 
 int test_planar_prefill_mmq_parity(g::Stream stream) {
     int bad = 0;
+    // Pin DenseI8 OFF so dw_ref and legacy dw_pl both exercise the FP16 MMQ path cleanly even on apple10-64g+.
+    p::metal_detail::set_dense_i8_mode(0, false, -1, -1, -1);
     const int ni = 1024;
     const int no = 512;
     auto wf = values(size_t(ni) * size_t(no), 0.3f);
@@ -285,6 +288,7 @@ int test_planar_prefill_mmq_parity(g::Stream stream) {
         }
     }
     p::metal_detail::allow_mm_rows(true);
+    p::metal_detail::set_dense_i8_mode(-1, false, -1, -1, -1);
     p::metal_planar_q8_unregister(dw_pl.ptr);
     return bad;
 }
@@ -506,6 +510,8 @@ int test_q8_k8_mmvq_and_many_parity(g::Stream stream) {
 
 int test_q8_k8_prefill_mmq_parity(g::Stream stream) {
     int bad = 0;
+    // Pin DenseI8 OFF so this test verifies FP16 MMQ parity cleanly; test_q8_k8_prefill_i8_parity tests INT8 modes 2 & 1.
+    p::metal_detail::set_dense_i8_mode(0, false, -1, -1, -1);
     const int ni = 1024;
     const int no = 512;
     auto wf = values(size_t(ni) * size_t(no), 0.3f);
@@ -542,6 +548,7 @@ int test_q8_k8_prefill_mmq_parity(g::Stream stream) {
         }
     }
     p::metal_detail::allow_mm_rows(true);
+    p::metal_detail::set_dense_i8_mode(-1, false, -1, -1, -1);
     p::metal_planar_pack_unregister_range(dw_k8.ptr, wb);
     return bad;
 }
@@ -685,6 +692,19 @@ int test_q8_k8_policy() {
         {"all", p::kPlanarQ8K8All},
         {"bogus", p::kPlanarQ8K8Off},
     };
+    unsetenv("STRATA_METAL_PLANAR_Q8_K8");
+    const int unset_k8 = p::metal_planar_q8_k8_mode();
+    if (unset_k8 != p::metal_detail::metal_tier_defaults_now().planar_q8_k8_mode) {
+        std::printf("FAIL q8_k8_mode unset: got=%d want=%d\n",
+                    unset_k8, p::metal_detail::metal_tier_defaults_now().planar_q8_k8_mode);
+        ++bad;
+    }
+    p::metal_detail::set_metal_autotune_override_for_test(0);
+    if (p::metal_planar_q8_k8_mode() != p::kPlanarQ8K8Off) {
+        std::printf("FAIL q8_k8_mode autotune=0 rollback: got=%d\n", p::metal_planar_q8_k8_mode());
+        ++bad;
+    }
+    p::metal_detail::set_metal_autotune_override_for_test(-1);
     for (const auto& tc : cases) {
         setenv("STRATA_METAL_PLANAR_Q8_K8", tc.val, 1);
         const int pm = p::metal_planar_q8_k8_mode();

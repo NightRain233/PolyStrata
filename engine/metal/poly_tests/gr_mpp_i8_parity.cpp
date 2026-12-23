@@ -10,6 +10,7 @@
 #include "test_utils.hpp"
 #include "../src/poly/gr_mpp_i8.hpp"
 #include "../src/poly/hw_topo.hpp"
+#include "../src/poly/moe_mpp_a10.hpp"
 #include "../src/poly/quantized.hpp"
 #include "../src/poly/repack.hpp"
 #include "mmq.hpp"
@@ -177,25 +178,33 @@ int test_policy_and_zero_vram(g::Stream s, bool is_a10) {
     };
 
     const bool has_m4 = (md::mm_backend() == md::MmBackend::Metal4Mpp);
+    const auto td = md::metal_tier_defaults_now();
     const int env_master = md::parse_optional_bool_env("STRATA_METAL_PREFILL_A10");
     const int env_gr = md::parse_optional_bool_env("STRATA_METAL_PREFILL_A10_GR");
     const int env_gr_i8 = md::parse_optional_bool_env("STRATA_METAL_GR_PREFILL_I8");
     const int env_gr_i8_v2 = md::parse_optional_bool_env("STRATA_METAL_GR_PREFILL_I8_V2");
-    const bool expect_master = is_a10 && (env_master == 1);
+    const bool expect_master = is_a10 && ((env_master >= 0) ? (env_master != 0) : td.prefill_a10);
     const bool expect_gr = has_m4 && expect_master && (env_gr < 0 ? true : (env_gr != 0));
-    const bool expect_gr_i8 = expect_gr && (env_gr_i8 == 1);
-    const bool expect_gr_i8_v2 = expect_gr_i8 && (env_gr_i8_v2 == 1);
+    const bool expect_gr_i8 = expect_gr && ((env_gr_i8 >= 0) ? (env_gr_i8 != 0) : td.gr_prefill_i8);
+    const bool expect_gr_i8_v2 = expect_gr_i8 && ((env_gr_i8_v2 >= 0) ? (env_gr_i8_v2 != 0) : td.gr_prefill_i8_v2);
 
     const size_t alloc_before = g::metal::current_allocated_bytes();
     expect(p::metal_prefill_a10_gr_enabled() == expect_gr, "startup metal_prefill_a10_gr_enabled() mismatch");
     expect(p::metal_gr_prefill_i8_enabled() == expect_gr_i8, "startup metal_gr_prefill_i8_enabled() mismatch");
     expect(p::metal_gr_prefill_i8_v2_enabled() == expect_gr_i8_v2, "startup metal_gr_prefill_i8_v2_enabled() mismatch");
     if (env_gr_i8 < 0) {
-        expect(!md::gr_prefill_i8_flag_on(), "STRATA_METAL_GR_PREFILL_I8 must default OFF");
+        expect(md::gr_prefill_i8_flag_on() == td.gr_prefill_i8,
+               "STRATA_METAL_GR_PREFILL_I8 default must match tier default");
     }
     if (env_gr_i8_v2 < 0) {
-        expect(!md::gr_prefill_i8_v2_flag_on(), "STRATA_METAL_GR_PREFILL_I8_V2 must default OFF");
+        expect(md::gr_prefill_i8_v2_flag_on() == td.gr_prefill_i8_v2,
+               "STRATA_METAL_GR_PREFILL_I8_V2 default must match tier default");
     }
+    md::set_metal_autotune_override_for_test(0);
+    if (env_gr_i8 < 0) expect(!md::gr_prefill_i8_flag_on(), "GR_PREFILL_I8 autotune=0 must roll back to OFF");
+    if (env_gr_i8_v2 < 0) expect(!md::gr_prefill_i8_v2_flag_on(), "GR_PREFILL_I8_V2 autotune=0 must roll back to OFF");
+    if (env_master < 0) expect(!p::metal_prefill_a10_gr_enabled(), "PREFILL_A10_GR autotune=0 must roll back to OFF");
+    md::set_metal_autotune_override_for_test(-1);
     p::warm_gr_mpp_i8_pipelines();
     const size_t alloc_after_warm = g::metal::current_allocated_bytes();
     expect(alloc_after_warm == alloc_before, "warm_gr_mpp_i8_pipelines() must allocate 0 persistent GPU bytes");
@@ -987,14 +996,21 @@ int test_norm_half_4s_i8_and_xcache(g::Stream s, bool is_a10) {
             std::printf("PASS xcache(e1) gr_prefill_i8=1 dq_cache_free releases DqStore (0 B) + clean rebuild\n");
         }
 
-        // (e2) Default OFF: dq_cache_free(s) MUST NOT release DqStore.
+        // (e2) Release triggers OFF: dq_cache_free(s) MUST preserve DqStore when dq_store_release_on_end_read_enabled()
+        //      is false (and on <=18 GiB Macs where #994 defaults release ON, explicit set_dq_store_release_for_test(0)
+        //      must preserve DqStore).
         p::metal_gr_prefill_i8_set_override(0);
+        p::metal_moe_mpp_a10_set_override(0);
         md::set_dense_i8_splitk_small_n_for_test(0);
+        const bool small_ram_rel = md::dq_store_release_on_end_read_enabled();
+        if (small_ram_rel) md::set_dq_store_release_for_test(0);
         mmq.mul(d_w1.ptr, 8, nr, nc, 0, 1, d_mq.ptr, nullptr, nullptr, rows, rows, d_y1.as(), nr, s);
         ck(g::stream_synchronize(s));
         const size_t cap_off_before = md::dq_store_cap_bytes();
         p::dq_cache_free(s);
         const size_t cap_off_after = md::dq_store_cap_bytes();
+        if (small_ram_rel) md::set_dq_store_release_for_test(-1);
+        p::metal_moe_mpp_a10_set_override(-1);
         if (cap_off_before == 0 || cap_off_after != cap_off_before) {
             std::printf("FAIL xcache(e2) default-OFF dq_cache_free modified DqStore: %zu -> %zu\n",
                         cap_off_before, cap_off_after);

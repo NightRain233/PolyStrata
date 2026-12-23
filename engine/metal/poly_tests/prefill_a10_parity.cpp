@@ -192,17 +192,30 @@ int test_startup_gate_and_zero_vram(bool is_a10) {
             ++bad;
         }
     };
+    const auto td = md::metal_tier_defaults_now();
     const int env_master = md::parse_optional_bool_env("STRATA_METAL_PREFILL_A10");
     const int env_dense = md::parse_optional_bool_env("STRATA_METAL_PREFILL_A10_DENSE");
     const int env_sk_small_n = md::parse_optional_bool_env("STRATA_METAL_DENSE_I8_SPLITK_SMALL_N");
     const char* env_i8 = std::getenv("STRATA_METAL_DENSE_I8");
-    const bool expect_master = is_a10 && (env_master == 1);
+    const bool expect_master = is_a10 && ((env_master >= 0) ? (env_master != 0) : td.prefill_a10);
     const bool expect_dense = expect_master && (env_dense < 0 ? true : (env_dense != 0));
+    const bool expect_sk_small_n = (env_sk_small_n >= 0) ? (env_sk_small_n != 0) : td.dense_i8_splitk_small_n;
 
     expect(md::metal_prefill_a10_enabled() == expect_master, "metal_prefill_a10_enabled() mismatch");
     expect(md::metal_prefill_a10_dense_enabled() == expect_dense, "metal_prefill_a10_dense_enabled() mismatch");
-    expect(md::dense_i8_splitk_small_n_enabled() == (env_sk_small_n == 1),
-           "dense_i8_splitk_small_n_enabled() mismatch (must default OFF)");
+    expect(md::dense_i8_splitk_small_n_enabled() == expect_sk_small_n,
+           "dense_i8_splitk_small_n_enabled() mismatch (must match env or tier default)");
+    if (env_master < 0 || env_sk_small_n < 0) {
+        md::set_metal_autotune_override_for_test(0);
+        if (env_master < 0) {
+            expect(!md::metal_prefill_a10_enabled(), "PREFILL_A10 autotune=0 must roll back to OFF");
+            expect(!md::metal_prefill_a10_dense_enabled(), "PREFILL_A10_DENSE autotune=0 must roll back to OFF");
+        }
+        if (env_sk_small_n < 0) {
+            expect(!md::dense_i8_splitk_small_n_enabled(), "SPLITK_SMALL_N autotune=0 must roll back to OFF");
+        }
+        md::set_metal_autotune_override_for_test(-1);
+    }
     if (!expect_dense && (!env_i8 || !*env_i8)) {
         expect(!md::dense_i8_x_cache_active(), "dense_i8_x_cache_active() must stay false when disabled");
     }
@@ -291,8 +304,10 @@ int test_policy_and_ablation() {
     md::set_dense_i8_splitk_small_n_for_test(1);
     expect(md::dense_i8_splitk_small_n_enabled(), "splitk_small_n override 1 must enable");
     md::set_dense_i8_splitk_small_n_for_test(-1);
-    expect(md::dense_i8_splitk_small_n_enabled() == (env_sk == 1),
-           "splitk_small_n override -1 must restore env default");
+    const bool expect_sk_cur =
+        (env_sk >= 0) ? (env_sk != 0) : md::metal_tier_defaults_now().dense_i8_splitk_small_n;
+    expect(md::dense_i8_splitk_small_n_enabled() == expect_sk_cur,
+           "splitk_small_n override -1 must restore env/tier default");
 
     md::set_hw_topo_override_for_test(nullptr);
     md::set_prefill_a10_for_test(-1);

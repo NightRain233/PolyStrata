@@ -14,6 +14,7 @@
 #include "strata/kernels/native_mmvq.hpp"
 #if defined(STRATA_GPU_METAL)
 #include "strata/gpu/metal.hpp"
+#include "../../metal/src/poly/hw_topo.hpp"
 #endif
 
 #include <cuda_runtime.h>
@@ -934,7 +935,11 @@ bool run_synthetic_suite() {
                                      lcos, lrmse, lmax);
                         auto kv_fp16_on = []() -> bool {
                             const char* raw = std::getenv("STRATA_POLY_DF2_KV_FP16");
+#if defined(STRATA_GPU_METAL)
+                            if (!raw || !*raw) return strata::poly::metal_detail::metal_tier_defaults_now().df2_kv_fp16;
+#else
                             if (!raw || !*raw) return false;
+#endif
                             auto eq_ci = [&](const char* lit) {
                                 for (size_t i = 0;; ++i) {
                                     unsigned char a = static_cast<unsigned char>(raw[i]);

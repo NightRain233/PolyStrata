@@ -502,7 +502,11 @@ int test_registry_and_guards() {
         // STRATA_METAL_PLANAR_Q6K parsing & gating checks
         EnvGuard g_q6k("STRATA_METAL_PLANAR_Q6K");
         unsetenv("STRATA_METAL_PLANAR_Q6K");
-        check_cond(p::metal_planar_q6k_mode() == p::kPlanarQ6KOff, "q6k unset -> off");
+        check_cond(p::metal_planar_q6k_mode() == p::metal_detail::metal_tier_defaults_now().planar_q6k_mode,
+                   "q6k unset -> tier default");
+        p::metal_detail::set_metal_autotune_override_for_test(0);
+        check_cond(p::metal_planar_q6k_mode() == p::kPlanarQ6KOff, "q6k unset + autotune=0 -> off");
+        p::metal_detail::set_metal_autotune_override_for_test(-1);
         setenv("STRATA_METAL_PLANAR_Q6K", "0", 1);
         check_cond(p::metal_planar_q6k_mode() == p::kPlanarQ6KOff, "q6k=0 -> off");
         setenv("STRATA_METAL_PLANAR_Q6K", "invalid", 1);

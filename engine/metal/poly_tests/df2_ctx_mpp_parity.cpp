@@ -223,9 +223,15 @@ int test_df2_ctx_mpp_policy(bool is_a10, g::Stream s) {
     expect(md::df2_ctx_mpp_pick_ksg(2048, no_sm, 1, 0) == 0, "ncols=0 must return 0");
 
     const bool has_m4 = (md::mm_backend() == md::MmBackend::Metal4Mpp);
-    const char* env = std::getenv("STRATA_METAL_DF2_CTX_MPP");
-    const bool env_on = (env != nullptr && std::strcmp(env, "1") == 0);
-    expect(md::df2_ctx_mpp_enabled() == (is_a10 && has_m4 && env_on), "default policy must match is_apple10 && m4 && env");
+    const int env_ctx = md::parse_optional_bool_env("STRATA_METAL_DF2_CTX_MPP");
+    const bool want_flag = (env_ctx >= 0) ? (env_ctx != 0) : md::metal_tier_defaults_now().df2_ctx_mpp;
+    expect(md::df2_ctx_mpp_enabled() == (is_a10 && has_m4 && want_flag),
+           "default policy must match is_apple10 && m4 && (env or tier default)");
+    if (env_ctx < 0) {
+        md::set_metal_autotune_override_for_test(0);
+        expect(!md::df2_ctx_mpp_enabled(), "df2_ctx_mpp autotune=0 must roll back to OFF");
+        md::set_metal_autotune_override_for_test(-1);
+    }
 
     const void* dummy[1] = {reinterpret_cast<const void*>(0x1000)};
     float* dummy_y[1] = {reinterpret_cast<float*>(0x2000)};

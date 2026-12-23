@@ -400,7 +400,7 @@ int test_policy_and_guards(g::Stream s, bool is_a10) {
         }
     };
 
-    // Default-OFF check (with overrides cleared to -1)
+    // Tier-aware default check (with overrides cleared to -1) + autotune=0 rollback
     p::metal_qsa_a10_fast_set_override(-1);
     p::metal_qsa_a10_fexp_set_override(-1);
     p::metal_qsa_a10_merge_v2_set_override(-1);
@@ -408,25 +408,44 @@ int test_policy_and_guards(g::Stream s, bool is_a10) {
     p::metal_qsa_seqs_split_boost_set_override(-1);
     p::metal_qsa_decode_shared_pfx_set_override(-1);
 
+    const auto td = md::metal_tier_defaults_now();
+    const bool a10_opt = is_a10 && g::metal::optimize();
     if (!std::getenv("STRATA_METAL_QSA_A10_FAST")) {
-        expect(!p::metal_qsa_a10_fast_enabled(), "QSA_A10_FAST must default OFF");
+        expect(p::metal_qsa_a10_fast_enabled() == (a10_opt && td.qsa_a10_fast),
+               "QSA_A10_FAST default must match tier default");
     }
     if (!std::getenv("STRATA_METAL_QSA_A10_FEXP")) {
-        expect(!p::metal_qsa_a10_fexp_enabled(), "QSA_A10_FEXP must default OFF");
+        expect(p::metal_qsa_a10_fexp_enabled() == (p::metal_qsa_a10_fast_enabled() && td.qsa_a10_fexp),
+               "QSA_A10_FEXP default must match tier default");
     }
     if (!std::getenv("STRATA_METAL_QSA_A10_MERGE_V2")) {
-        expect(!p::metal_qsa_a10_merge_v2_enabled(), "QSA_A10_MERGE_V2 must default OFF");
+        expect(p::metal_qsa_a10_merge_v2_enabled() == (p::metal_qsa_a10_fast_enabled() && td.qsa_a10_merge_v2),
+               "QSA_A10_MERGE_V2 default must match tier default");
     }
     if (!std::getenv("STRATA_METAL_QSA_A10_COW")) {
-        expect(!p::metal_qsa_a10_cow_enabled(), "QSA_A10_COW must default OFF");
+        expect(p::metal_qsa_a10_cow_enabled() == (p::metal_qsa_a10_fast_enabled() && td.qsa_a10_cow),
+               "QSA_A10_COW default must match tier default");
     }
     if (!std::getenv("STRATA_METAL_QSA_SEQS_SPLIT_BOOST")) {
-        expect(!p::metal_qsa_seqs_split_boost_enabled(), "QSA_SEQS_SPLIT_BOOST must default OFF");
-        expect(p::metal_qsa_seqs_split_boost() == 0, "seqs_split_boost must default 0");
+        const int want_boost = (p::metal_qsa_a10_fast_enabled() && p::metal_qsa_a10_merge_v2_enabled())
+                                   ? td.qsa_seqs_split_boost
+                                   : 0;
+        expect(p::metal_qsa_seqs_split_boost() == want_boost, "seqs_split_boost default must match tier default");
+        expect(p::metal_qsa_seqs_split_boost_enabled() == (want_boost > 0),
+               "QSA_SEQS_SPLIT_BOOST default enabled must match tier default");
     }
     if (!std::getenv("STRATA_METAL_QSA_DECODE_SHARED_PFX")) {
-        expect(!p::metal_qsa_decode_shared_pfx_enabled(), "QSA_DECODE_SHARED_PFX must default OFF");
+        expect(p::metal_qsa_decode_shared_pfx_enabled() == (a10_opt && td.qsa_decode_shared_pfx),
+               "QSA_DECODE_SHARED_PFX default must match tier default");
     }
+    md::set_metal_autotune_override_for_test(0);
+    if (!std::getenv("STRATA_METAL_QSA_A10_FAST")) expect(!p::metal_qsa_a10_fast_enabled(), "QSA_A10_FAST autotune=0 OFF");
+    if (!std::getenv("STRATA_METAL_QSA_A10_FEXP")) expect(!p::metal_qsa_a10_fexp_enabled(), "QSA_A10_FEXP autotune=0 OFF");
+    if (!std::getenv("STRATA_METAL_QSA_A10_MERGE_V2")) expect(!p::metal_qsa_a10_merge_v2_enabled(), "QSA_A10_MERGE_V2 autotune=0 OFF");
+    if (!std::getenv("STRATA_METAL_QSA_A10_COW")) expect(!p::metal_qsa_a10_cow_enabled(), "QSA_A10_COW autotune=0 OFF");
+    if (!std::getenv("STRATA_METAL_QSA_SEQS_SPLIT_BOOST")) expect(p::metal_qsa_seqs_split_boost() == 0, "QSA_SEQS_SPLIT_BOOST autotune=0 -> 0");
+    if (!std::getenv("STRATA_METAL_QSA_DECODE_SHARED_PFX")) expect(!p::metal_qsa_decode_shared_pfx_enabled(), "QSA_DECODE_SHARED_PFX autotune=0 OFF");
+    md::set_metal_autotune_override_for_test(-1);
 
     // parse_qsa_seqs_split_boost_env checks
     expect(md::parse_qsa_seqs_split_boost_env(nullptr) == 0, "boost null -> 0");
@@ -1582,7 +1601,11 @@ int test_multi_seq_cow_parity(g::Stream s, std::mt19937& rng, bool is_a10) {
         p::metal_qsa_a10_merge_v2_set_override(-1);
         p::metal_qsa_a10_cow_set_override(-1);
         if (!std::getenv("STRATA_METAL_QSA_A10_COW")) {
-            expect(!p::metal_qsa_a10_cow_enabled(), "cow default OFF");
+            const bool want_cow = p::metal_qsa_a10_fast_enabled() && md::metal_tier_defaults_now().qsa_a10_cow;
+            expect(p::metal_qsa_a10_cow_enabled() == want_cow, "cow default must match tier default");
+            md::set_metal_autotune_override_for_test(0);
+            expect(!p::metal_qsa_a10_cow_enabled(), "cow autotune=0 must roll back to OFF");
+            md::set_metal_autotune_override_for_test(-1);
         }
         if (!is_a10) {
             p::metal_qsa_a10_fast_set_override(1);

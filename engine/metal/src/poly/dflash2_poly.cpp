@@ -67,8 +67,9 @@ std::atomic<int> g_override_df2_ctx_mpp{-1};
 bool df2_ctx_mpp_flag_on_impl() noexcept {
     const int ov = g_override_df2_ctx_mpp.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = (metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_CTX_MPP") == 1);
-    return env_on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_CTX_MPP");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().df2_ctx_mpp;
 }
 
 constexpr const char* kDf2CtxMppLibName = "poly_dflash2_ctx_mpp";
@@ -503,7 +504,9 @@ void run_df2_kv_ring_batch(const char* name, const Df2KvRingBatchArgs& a, void* 
 }
 
 bool df2_attn_batch_enabled() noexcept {
-    return metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_ATTN_BATCH") == 1;
+    const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_ATTN_BATCH");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().df2_attn_batch;
 }
 
 // Opt-in / rollback switches for compact draft LM head (private Planar Q6_K, TileQ6K_N8, solo A10 head).
@@ -513,7 +516,9 @@ bool df2_planar_head_enabled() noexcept {
 }
 
 bool df2_head_tile_q6k_n8_enabled() noexcept {
-    return metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_HEAD_TILE_Q6K_N8") == 1;
+    const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_HEAD_TILE_Q6K_N8");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().df2_head_tile_q6k_n8;
 }
 
 bool df2_a10_solo_head_enabled() noexcept {
@@ -521,7 +526,7 @@ bool df2_a10_solo_head_enabled() noexcept {
 }
 
 // ============================================================================
-// DFlash2 Turbo Suite opt-in flags & overrides (ALL default OFF = 0)
+// DFlash2 Turbo Suite opt-in flags & overrides (tier-resolved via hw_topo)
 // ============================================================================
 // STRATA_METAL_DF2_SPLITK is a rollback switch inside STRATA_METAL_DF2_A10:
 // defaults to 1 when DF2_A10=1, 0 disables Split-K (forces sk=1), and is
@@ -536,7 +541,9 @@ std::atomic<int> g_override_df2_kv_fp16{-1};
 bool df2_a10_flag_on() noexcept {
     const int ov = g_override_df2_a10.load(std::memory_order_relaxed);
     if (ov >= 0) return ov == 1;
-    return metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_A10") == 1;
+    const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_A10");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().df2_a10;
 }
 
 bool df2_splitk_flag_on() noexcept {
@@ -548,19 +555,25 @@ bool df2_splitk_flag_on() noexcept {
 int df2_q8_v2_flag_val_impl() noexcept {
     const int ov = g_override_df2_q8_v2.load(std::memory_order_relaxed);
     if (ov >= 0) return (ov == 1) ? 1 : 0;
-    return (metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_Q8_V2") == 1) ? 1 : 0;
+    const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_Q8_V2");
+    if (env >= 0) return env != 0 ? 1 : 0;
+    return metal_detail::metal_tier_defaults_now().df2_q8_v2 ? 1 : 0;
 }
 
 bool df2_conv_vec_enabled_impl() noexcept {
     const int ov = g_override_df2_conv_vec.load(std::memory_order_relaxed);
     if (ov >= 0) return ov == 1;
-    return metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_CONV_VEC") == 1;
+    const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_CONV_VEC");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().df2_conv_vec;
 }
 
 bool df2_kv_fp16_enabled_impl() noexcept {
     const int ov = g_override_df2_kv_fp16.load(std::memory_order_relaxed);
     if (ov >= 0) return ov == 1;
-    return metal_detail::parse_optional_bool_env("STRATA_POLY_DF2_KV_FP16") == 1;
+    const int env = metal_detail::parse_optional_bool_env("STRATA_POLY_DF2_KV_FP16");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().df2_kv_fp16;
 }
 
 bool df2_conv_rms_vec_eligible(int H, int group, int dyn_stride, const void* xq_out, const void* xd_out,
