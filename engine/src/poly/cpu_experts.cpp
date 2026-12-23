@@ -168,9 +168,10 @@ int cpu_iq8_min_m(int type, bool has_dots) noexcept {
     }();
     if (env_min_m > 0) return env_min_m;
     // Types without a 4-row dot_rows_kernel (IQ2_XS, IQ3_S) or whose dot_rows_kernel tiles by <=2 / is slower
-    // than 8-row AVX2/VNNI (Q4_K, Q5_K, Q6_K, IQ4_XS) win starting at m >= 2; types with a fast 4-row dot_rows_kernel
-    // (Q3_K, IQ2_XXS, IQ3_XXS, IQ2_S) use t.dots for m=2..4 and switch to single-pass 8-row at m >= 5.
+    // than 8-row AVX2/VNNI (Q4_K, Q5_K, Q6_K, IQ4_XS) win starting at m >= 2; IQ3_XXS (18) also beats the 4-row
+    // kernel from m >= 2 when the VBMI+VNNI 8-row kernel is active.  Other 4-row formats switch at m >= 5.
     if (!has_dots || type == 12 || type == 13 || type == 14 || type == 17 || type == 21 || type == 23) return 2;
+    if (type == 18 && cpu_iq8_has_avx512vnni()) return 2;
     return 5;
 }
 
@@ -199,6 +200,14 @@ void products(const Rows& t, int n, int nr, int m, float (*s)[kUses], const uint
 }
 
 }  // namespace
+
+bool cpu_iq8_has_avx512vnni() noexcept {
+#ifdef STRATA_POLY_HAVE_CPU_IQ8_AVX512VNNI
+    return Q::isa_ok(Q::Isa::Avx2) && Q::isa_ok(Q::Isa::Avx512Vbmi);
+#else
+    return false;
+#endif
+}
 
 bool cpu_iq8_enabled() noexcept {
     const int ov = g_cpu_iq8_override.load(std::memory_order_relaxed);
@@ -240,6 +249,13 @@ bool cpu_iq8_supported(int type) noexcept {
 
 void cpu_iq8_dot_rows(int type, int n, int m, float* out, const uint8_t* w_row, const void* const* act_rows) noexcept {
 #ifdef STRATA_POLY_HAVE_CPU_IQ8
+#ifdef STRATA_POLY_HAVE_CPU_IQ8_AVX512VNNI
+    // IQ2_XS (17) is faster on the AVX2/AVX-VNNI vectorized shuffle path than 64-bit scalar ZMM grid assembly.
+    if (type != 17 && cpu_iq8_has_avx512vnni()) {
+        detail::cpu_iq8_dot_rows_avx512vnni(type, n, m, out, w_row, act_rows);
+        return;
+    }
+#endif
 #ifdef STRATA_POLY_HAVE_CPU_IQ8_VNNI
     if (Q::isa_ok(Q::Isa::AvxVnni)) {
         detail::cpu_iq8_dot_rows_avxvnni(type, n, m, out, w_row, act_rows);

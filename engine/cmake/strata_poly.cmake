@@ -101,6 +101,9 @@ if(STRATA_BUILD_TESTS)
   add_executable(poly_vram_budget_test src/poly/vram_budget_test.cpp)
   target_include_directories(poly_vram_budget_test PRIVATE include)
   add_test(NAME poly_vram_budget_test COMMAND poly_vram_budget_test)
+  add_executable(poly_wddm_hysteresis_test src/poly/wddm_hysteresis_test.cpp)
+  target_include_directories(poly_wddm_hysteresis_test PRIVATE src/poly)
+  add_test(NAME poly_wddm_hysteresis_test COMMAND poly_wddm_hysteresis_test)
   add_executable(poly_dspark_q8_test src/poly/dspark_q8_test.cpp)
   target_include_directories(poly_dspark_q8_test PRIVATE src/poly)
   add_test(NAME poly_dspark_q8_test COMMAND poly_dspark_q8_test)
@@ -163,6 +166,10 @@ endif()
 if(STRATA_BUILD_TESTS)
   add_executable(poly_bell_limits_test src/poly/bell_limits_test.cpp)
   add_test(NAME poly_bell_limits_test COMMAND poly_bell_limits_test)
+  add_executable(poly_bell_obs_test src/poly/bell_obs_test.cpp)
+  add_test(NAME poly_bell_obs_test COMMAND poly_bell_obs_test)
+  add_executable(poly_pinned_upload_test src/poly/pinned_upload_test.cpp)
+  add_test(NAME poly_pinned_upload_test COMMAND poly_pinned_upload_test)
   add_executable(poly_hip_value_split_policy_test src/poly/hip_value_split_policy_test.cpp)
   add_test(NAME poly_hip_value_split_policy_test COMMAND poly_hip_value_split_policy_test)
   add_executable(poly_device_pick_test src/poly/device_pick_test.cpp)
@@ -178,6 +185,9 @@ if(STRATA_BUILD_TESTS)
   add_executable(poly_basinkv_host_test src/poly/basinkv_host_test.cpp src/poly/basinkv.cpp)
   target_compile_definitions(poly_basinkv_host_test PRIVATE STRATA_BASINKV_HOST_ONLY=1)
   add_test(NAME poly_basinkv_host_test COMMAND poly_basinkv_host_test)
+  add_executable(poly_hk_chunked_mirror_test src/poly/hk_chunked_mirror_test.cpp)
+  target_include_directories(poly_hk_chunked_mirror_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+  add_test(NAME poly_hk_chunked_mirror_test COMMAND poly_hk_chunked_mirror_test)
   find_package(Threads REQUIRED)
   add_executable(poly_grammar_test src/poly/grammar_test.cpp src/poly/grammar.cpp)
   target_include_directories(poly_grammar_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
@@ -394,29 +404,44 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   target_link_libraries(strata_poly_moe_grouped PUBLIC ${_strata_poly_upstream_lib} ${_strata_gpu_runtime_target})
   target_link_libraries(strata_poly_mmq PUBLIC strata_poly_moe_grouped)
 
-  # Poly-owned IQ CPU expert dots: 2-4 activation rows for IQ2_XS, and the 8-token AVX2 / AVX-VNNI kernels.
+  # Poly-owned IQ CPU expert dots: 2-4 activation rows for IQ2_XS, and 8-token AVX2 / AVX-VNNI / AVX-512 VNNI+VBMI kernels.
   if(STRATA_CPU_X86)
     add_library(strata_poly_cpu_iq8 STATIC src/poly/cpu_iq_avx2_8row.cpp src/poly/cpu_iq2xs_avx2.cpp)
     target_include_directories(strata_poly_cpu_iq8 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_compile_definitions(strata_poly_cpu_iq8 PUBLIC STRATA_POLY_HAVE_CPU_IQ8=1)
     set_property(SOURCE src/poly/cpu_experts.cpp APPEND PROPERTY COMPILE_DEFINITIONS STRATA_POLY_HAVE_IQ2XS_AVX2=1)
     include(CheckCXXCompilerFlag)
-    check_cxx_compiler_flag(-mavxvnni STRATA_POLY_HAS_MAVXVNNI)
     if(MSVC)
       set_source_files_properties(src/poly/cpu_iq_avx2_8row.cpp src/poly/cpu_iq2xs_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
-      target_sources(strata_poly_cpu_iq8 PRIVATE src/poly/cpu_iq_avxvnni_8row.cpp)
-      target_compile_definitions(strata_poly_cpu_iq8 PUBLIC STRATA_POLY_HAVE_CPU_IQ8_VNNI=1)
+      target_sources(strata_poly_cpu_iq8 PRIVATE src/poly/cpu_iq_avxvnni_8row.cpp src/poly/cpu_iq_avx512vnni_8row.cpp)
+      target_compile_definitions(strata_poly_cpu_iq8 PUBLIC STRATA_POLY_HAVE_CPU_IQ8_VNNI=1 STRATA_POLY_HAVE_CPU_IQ8_AVX512VNNI=1)
       if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
         set_source_files_properties(src/poly/cpu_iq_avxvnni_8row.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2;/clang:-mavxvnni")
+        set_source_files_properties(src/poly/cpu_iq_avx512vnni_8row.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512;/clang:-mavx512vnni;/clang:-mavx512vbmi")
       else()
         set_source_files_properties(src/poly/cpu_iq_avxvnni_8row.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+        set_source_files_properties(src/poly/cpu_iq_avx512vnni_8row.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
       endif()
     else()
       set_source_files_properties(src/poly/cpu_iq_avx2_8row.cpp src/poly/cpu_iq2xs_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+      check_cxx_compiler_flag(-mavxvnni STRATA_POLY_HAS_MAVXVNNI)
       if(STRATA_POLY_HAS_MAVXVNNI)
         target_sources(strata_poly_cpu_iq8 PRIVATE src/poly/cpu_iq_avxvnni_8row.cpp)
         target_compile_definitions(strata_poly_cpu_iq8 PUBLIC STRATA_POLY_HAVE_CPU_IQ8_VNNI=1)
         set_source_files_properties(src/poly/cpu_iq_avxvnni_8row.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-mavxvnni")
+      endif()
+      check_cxx_compiler_flag(-mavx512f STRATA_POLY_HAS_MAVX512F)
+      check_cxx_compiler_flag(-mavx512dq STRATA_POLY_HAS_MAVX512DQ)
+      check_cxx_compiler_flag(-mavx512bw STRATA_POLY_HAS_MAVX512BW)
+      check_cxx_compiler_flag(-mavx512vl STRATA_POLY_HAS_MAVX512VL)
+      check_cxx_compiler_flag(-mavx512vnni STRATA_POLY_HAS_MAVX512VNNI)
+      check_cxx_compiler_flag(-mavx512vbmi STRATA_POLY_HAS_MAVX512VBMI)
+      if(STRATA_POLY_HAS_MAVX512F AND STRATA_POLY_HAS_MAVX512DQ AND STRATA_POLY_HAS_MAVX512BW AND
+         STRATA_POLY_HAS_MAVX512VL AND STRATA_POLY_HAS_MAVX512VNNI AND STRATA_POLY_HAS_MAVX512VBMI)
+        target_sources(strata_poly_cpu_iq8 PRIVATE src/poly/cpu_iq_avx512vnni_8row.cpp)
+        target_compile_definitions(strata_poly_cpu_iq8 PUBLIC STRATA_POLY_HAVE_CPU_IQ8_AVX512VNNI=1)
+        set_source_files_properties(src/poly/cpu_iq_avx512vnni_8row.cpp PROPERTIES COMPILE_OPTIONS
+          "-mavx512f;-mavx512dq;-mavx512bw;-mavx512vl;-mavx512vnni;-mavx512vbmi;-mavx2;-mfma;-mf16c")
       endif()
     endif()
   else()
@@ -485,7 +510,8 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   # Shared CUDA/HIP kernel static library for strata-poly and its full-engine tests:
   # avoids recompiling the heavy .cu units per binary and lets cuobjdump scan their
   # compiled stack usage once before engine.cpp compiles (STRATA_POLY_TRIM_STACK=1).
-  add_library(strata_poly_kernels STATIC src/poly/basinkv.cu src/poly/qwen4.cu src/poly/qwen4_hostkv.cu src/poly/qwen4_gr_fused.cu
+  add_library(strata_poly_kernels STATIC src/poly/basinkv.cu src/poly/qwen4.cu src/poly/qwen4_qsa_idx_f16.cu
+                                         src/poly/qwen4_hostkv.cu src/poly/qwen4_gr_fused.cu
                                          src/poly/qwen4_lm_head_sm120.cu src/poly/dense_tc.cu src/poly/inkling2.cu
                                          src/poly/dflash2_poly.cu src/poly/kernels.cu src/poly/kernels_dsv4.cu
                                          src/poly/wide_mmvq.cu)
@@ -891,6 +917,17 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   endif()
   add_test(NAME poly_qwen4_gr_fused_test COMMAND poly_qwen4_gr_fused_test)
   set_tests_properties(poly_qwen4_gr_fused_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  # Opt-in native FP16 QSA indexer idx_pool storage & scoring (STRATA_POLY_IDX_POOL_FP16=1): parity, Recall@512, --bench
+  add_executable(poly_qsa_idx_f16_test src/poly/qsa_idx_f16_test.cu src/poly/qwen4_qsa_idx_f16.cu src/poly/qwen4.cu src/poly/kernels.cu)
+  target_include_directories(poly_qsa_idx_f16_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                           ${_strata_gpu_include_directories})
+  target_link_libraries(poly_qsa_idx_f16_test PRIVATE ${_strata_poly_upstream_lib} ${_strata_gpu_blas_target}
+                                                      ${_strata_gpu_runtime_target})
+  if(TARGET strata_poly_qwen4_opt)
+    target_link_libraries(poly_qsa_idx_f16_test PRIVATE strata_poly_qwen4_opt)
+  endif()
+  add_test(NAME poly_qsa_idx_f16_test COMMAND poly_qsa_idx_f16_test)
+  set_tests_properties(poly_qsa_idx_f16_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   # Native strata-poly DFlash2 drafter (dflash2_poly.cu): synthetic causal/non-causal CPU reference parity across
   # BF16/Q8_0/Q4_0, tap-layer bounds validation, graph vs non-graph parity, plus optional real-weight parity & bench.
   add_executable(poly_dflash2_test src/poly/dflash2_poly_test.cu src/poly/dflash2_poly.cu src/poly/kernels.cu src/poly/wide_mmvq.cu)
@@ -915,11 +952,13 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   add_test(NAME poly_cpu_x4_test COMMAND poly_cpu_x4_test)
   add_test(NAME poly_cpu_x4_test_iq4xs_v2 COMMAND poly_cpu_x4_test)   # the opt-in IQ4_XS four-row kernel
   set_tests_properties(poly_cpu_x4_test_iq4xs_v2 PROPERTIES ENVIRONMENT "STRATA_QUANT_IQ4XS_X4_V2=1")
-  # 8-token AVX2 / AVX-VNNI IQ CPU expert dot kernels (STRATA_POLY_CPU_IQ8=1) parity & microbench, without a model
+  # 8-token AVX2 / AVX-VNNI / AVX-512 VNNI+VBMI CPU expert dot kernels (default ON; STRATA_POLY_CPU_IQ8=0 disables)
   add_executable(poly_cpu_iq8_test src/poly/cpu_iq8_test.cpp src/poly/cpu_experts.cpp)
   target_link_libraries(poly_cpu_iq8_test PRIVATE strata_poly_cpu_iq8 strata_quant Threads::Threads)
   add_test(NAME poly_cpu_iq8_test COMMAND poly_cpu_iq8_test)
   set_tests_properties(poly_cpu_iq8_test PROPERTIES SKIP_RETURN_CODE 77)
+  add_test(NAME poly_cpu_iq8_test_avx2 COMMAND poly_cpu_iq8_test)
+  set_tests_properties(poly_cpu_iq8_test_avx2 PROPERTIES ENVIRONMENT "STRATA_FORCE_ISA=avx2" SKIP_RETURN_CODE 77)
   # T-MAC CPU cold-expert microbenchmark (native cpu_experts vs Path A vs Path B across ISAs and thread counts)
   add_executable(tmac_bench tests/quant/tmac_bench.cpp src/poly/cpu_experts.cpp)
   target_include_directories(tmac_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)

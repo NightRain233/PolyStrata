@@ -502,6 +502,47 @@ void q4_qsa_gather_slots(const int32_t* sel_ids, int sel_cap, const int32_t* sel
 void q4_qsa_attend_g8(bool on);
 void q4_qsa_score_tiled(bool on);   // the tiled prompt kernel (default) or the warp-per-block one, for tests
 
+#if !defined(STRATA_GPU_SYCL)
+/// Native FP16 idx_pool variants (clamps pooled keys to [-65504, 65504] before FP16 store; halves
+/// idx_pool VRAM & scoring bandwidth on Metal and opt-in CUDA/HIP STRATA_POLY_IDX_POOL_FP16=1).
+void q4_idx_store_pool_f16(const float* idx_kraw, const float* w_k_norm, float* idx_raw_ring, uint16_t* idx_pool_f16,
+                           int idx_dim, int idx_block, int n_rot, float theta_scale, int sections,
+                           int64_t pos, int64_t turn0, int rows, float eps, void* stream,
+                           const long long* at = nullptr, const int32_t* block_axes = nullptr
+#if defined(STRATA_GPU_METAL)
+                           , int32_t pfx_blocks = 0
+#endif
+                           );
+
+struct Q4IdxSeqsF16 {
+#if defined(STRATA_GPU_METAL)
+    static constexpr int kMax = 64;
+#else
+    static constexpr int kMax = 32;
+#endif
+    float* raw_ring[kMax] = {};
+    uint16_t* pool[kMax] = {};
+};
+void q4_idx_store_pool_seqs_f16(const float* idx_kraw, const float* w_k_norm, const Q4IdxSeqsF16& seqs,
+                                const long long* at, int idx_dim, int idx_block, int n_rot, float theta_scale,
+                                int sections, int rows, float eps, void* stream
+#if defined(STRATA_GPU_METAL)
+                                , const int32_t* pfx_blocks = nullptr
+#endif
+                                );
+
+void q4_qsa_score_f16(const float* idx_q, const uint16_t* idx_pool_f16, float* score, int score_stride,
+                      int max_blocks, int idx_heads, int idx_dim, int idx_block,
+                      int64_t pos, int rows, void* stream, const long long* at = nullptr
+#if defined(STRATA_GPU_METAL)
+                      , const QsaKv2Seg* pfx = nullptr, bool uniform_committed = false
+#endif
+                      );
+#if !defined(STRATA_GPU_METAL)
+void q4_qsa_score_f16_tiled(bool on);   // tiled/decode fast paths (default) vs warp-per-block generic, for tests
+#endif
+#endif
+
 // ---- 4. MTP (blk.40) Input Fusion ----
 
 /// Builds eh_proj input [rows * hc, 2 * n_embd] from token embeddings e [rows, n_embd] and trunk residual
@@ -950,8 +991,9 @@ bool q4_qsa_attend_nvfp4_gated_try(const float* q, const uint8_t* k_nvfp4, const
                                    int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
                                    const QsaKv2Seg* pfx = nullptr);
 
-/// Opt-in release of uncaptured QsaMppStore scratch at end_read() (STRATA_METAL_QSA_TOPK_PART_RELEASE=1, default OFF).
-/// Works on both Apple9/M4 and Apple10; never frees buffers that were touched during graph capture.
+/// Release uncaptured QsaMppStore scratch at end_read() (STRATA_METAL_QSA_TOPK_PART_RELEASE; default ON on
+/// verified Apple9 M4 when STRATA_METAL_AUTOTUNE is enabled, default OFF on Apple10 and unmeasured Apple9/older
+/// tiers; =0 disables, =1 forces). Never frees buffers that were touched during graph capture.
 bool q4_metal_qsa_topk_part_release_enabled() noexcept;
 void set_qsa_topk_part_release_for_test(int mode) noexcept;
 void metal_qsa_topk_part_release_scratch(void* stream);
@@ -1493,29 +1535,6 @@ void q4_qsa_score_seqs_metal(const float* idx_q, const float* const* pools, floa
                              const float* const* pfx_pools = nullptr, const int32_t* pfx_blocks = nullptr,
                              const int32_t* max_blocks_row = nullptr);
 
-/// Native FP16 idx_pool variants on Metal (clamps pooled keys to [-65504, 65504] before FP16 store; halves
-/// idx_pool VRAM & scoring bandwidth and eliminates q4_qsa_pack_k staging in Metal 4 MPP prefill).
-void q4_idx_store_pool_f16(const float* idx_kraw, const float* w_k_norm, float* idx_raw_ring, uint16_t* idx_pool_f16,
-                           int idx_dim, int idx_block, int n_rot, float theta_scale, int sections,
-                           int64_t pos, int64_t turn0, int rows, float eps, void* stream,
-                           const long long* at = nullptr, const int32_t* block_axes = nullptr,
-                           int32_t pfx_blocks = 0);
-
-struct Q4IdxSeqsF16 {
-    static constexpr int kMax = 64;
-    float* raw_ring[kMax] = {};
-    uint16_t* pool[kMax] = {};
-};
-void q4_idx_store_pool_seqs_f16(const float* idx_kraw, const float* w_k_norm, const Q4IdxSeqsF16& seqs,
-                                const long long* at, int idx_dim, int idx_block, int n_rot, float theta_scale,
-                                int sections, int rows, float eps, void* stream,
-                                const int32_t* pfx_blocks = nullptr);
-
-void q4_qsa_score_f16(const float* idx_q, const uint16_t* idx_pool_f16, float* score, int score_stride,
-                      int max_blocks, int idx_heads, int idx_dim, int idx_block,
-                      int64_t pos, int rows, void* stream, const long long* at = nullptr,
-                      const QsaKv2Seg* pfx = nullptr, bool uniform_committed = false);
-
 void q4_qsa_score_seqs_metal_f16(const float* idx_q, const uint16_t* const* pools, float* score, int score_stride,
                                  int max_blocks, int idx_heads, int idx_dim, int idx_block, const long long* at,
                                  int rows, void* stream,
@@ -1701,6 +1720,46 @@ void q4_hk_totals(const Q4HkScratch& S, unsigned long long* misses, unsigned lon
 /// Empties a layer's cache (a sequence switch, a prompt-cache load, a truncation).
 void q4_hk_clear(uint64_t* ent, int slots, void* stream);
 bool q4_hk_supported();
+
+/// One plane of a shared multi-sequence host-KV layer (--batch > 0 + --kv-block-cache):
+/// `dev` holds [seq0_ring | ... | seqK_ring | shared_cache | bypass] contiguously in VRAM, while
+/// `host_chunks` is a fixed-address device pointer table [max_chunks] of 8192-row pinned host chunks.
+struct Q4HkChunkedPlane {
+    uint8_t* dev = nullptr;
+    uint8_t* const* host_chunks = nullptr;
+    int row_bytes = 0;
+    int host_row_bytes = 0;
+    int conv = 0;
+};
+
+/// One attention layer's shared multi-sequence block cache: 32-way set-associative 64-bit entries
+/// `(age << 32) | (epoch << 20) | (blk + 1)` with device-side epoch pointer for CUDA Graph safety.
+struct Q4HkSharedLayer {
+    uint64_t* ent = nullptr;
+    int n_planes = 0;
+    Q4HkChunkedPlane plane[4];
+};
+
+/// Multi-sequence shared block-cache translation: ring cells map to `ring_base + (cell % ring)`;
+/// cold blocks hit/insert in `[cache_base, cache_base + 4 * (slots + bypass))` tagged by `*d_epoch`.
+void q4_hk_translate_shared(const int32_t* sel_ids, int sel_cap, const int32_t* sel_count, int rows, int32_t* out_ids,
+                            long long ring_lo, const long long* at, int n_call, int slack, int ring, int ring_base,
+                            int cache_base, int slots, int bypass, const uint32_t* d_epoch, const Q4HkSharedLayer& L,
+                            const Q4HkScratch& S, void* stream);
+
+/// Mirrors `rows` newest rows from `ring_base + (cell % ring)` into the sequence's 8192-row chunked pinned mirror.
+void q4_hk_mirror_chunked(const Q4HkSharedLayer& L, const long long* at, long long pos, int rows, int ring,
+                          int ring_base, void* stream);
+
+/// Stores `rows` Q4_0 rows from `stage_k`/`stage_v` into the sequence's chunked pinned Q4_0 mirror and as Q8_0
+/// into `ring_base + (cell % ring)`.
+void q4_hk_q4_store_chunked(const block_q4_0* stage_k, const block_q4_0* stage_v, const long long* at, long long pos,
+                            int rows, int ring, int ring_base, int kvw, int8_t* k_codes, uint16_t* k_scales,
+                            int8_t* v_codes, uint16_t* v_scales, uint8_t* const* h_k_q4_chunks,
+                            uint8_t* const* h_v_q4_chunks, void* stream);
+
+/// Updates one sequence's device-side epoch word in stream order (zero host lifetime hazard, graph-safe).
+void q4_hk_set_epoch(uint32_t* d_epoch, uint32_t val, void* stream);
 
 #if defined(STRATA_GPU_METAL)
 /// Stage 1 of Metal hybrid file-backed host-KV block cache: probes 32-way set-associative `ent`, records misses in

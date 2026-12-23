@@ -2812,30 +2812,128 @@ public:
     }
     void set_max_vram_mib(int mib) { opt_.max_vram_mib = mib; }
     void* stream_ptr() const { return st_; }
-    void setup_deferred_mmq_fixture(size_t total_bytes) {
+    static bool test_skip_unused_mmq_enabled() noexcept { return Engine::metal_skip_unused_mmq_enabled(); }
+    static bool test_scratch_shrink_enabled() noexcept { return Engine::metal_scratch_shrink_enabled(); }
+    void setup_deferred_mmq_fixture(size_t total_bytes, bool has_mqx = true) {
         constexpr size_t kStep = 4096;
         metal_moe_mmq_total_ = total_bytes;
-        for (size_t i = 0; i < 6; ++i) metal_moe_mmq_at_[i] = std::min(i * kStep, total_bytes > kStep ? total_bytes - kStep : 0);
+        for (size_t i = 0; i < 7; ++i) {
+            metal_moe_mmq_at_[i] =
+                std::min(i * kStep, total_bytes > kStep ? total_bytes - kStep : 0);
+        }
         metal_moe_mmq_mixed_ = true;
-        metal_moe_mmq_captured_ = false;
+        metal_moe_mmq_has_mqx_ = has_mqx;
+        metal_moe_mmq_captured_.store(false, std::memory_order_release);
         metal_moe_mmq_base_ = nullptr;
         gu_ = hx_ = dx_ = nullptr;
         mq_ = mq2_ = mqu_ = nullptr;
+        if (has_mqx) mqx_ = nullptr;
+        mqx_bytes_ = kStep;
         metal_moe_mmq_deferred_.store(total_bytes > 0, std::memory_order_release);
     }
+    void set_mqx_resident_for_test(void* p) { mqx_ = p; }
+    void* mqx_ptr() const { return mqx_; }
+    void set_held_x_for_test(const float* x, const void* xq) {
+        held_x_ = x;
+        held_xq_ = xq;
+    }
+    const void* held_xq_ptr() const { return held_xq_; }
     void call_ensure_deferred_mmq() { ensure_metal_moe_mmq_buffers(); }
+    void call_ensure_mqx() { ensure_metal_mqx_buffer(); }
     void call_release_deferred_mmq() { release_metal_moe_mmq_buffers(); }
-    void set_deferred_mmq_captured(bool v) { metal_moe_mmq_captured_ = v; }
+    void call_invalidate_graphs() { metal_invalidate_graphs(); }
+    void set_deferred_mmq_captured(bool v) { metal_moe_mmq_captured_.store(v, std::memory_order_release); }
+    bool deferred_mmq_captured() const { return metal_moe_mmq_captured_.load(std::memory_order_acquire); }
     bool deferred_mmq_flag() const { return metal_moe_mmq_deferred_.load(std::memory_order_acquire); }
     void* deferred_mmq_base() const { return metal_moe_mmq_base_; }
     bool deferred_mmq_ptrs_cleared() const {
         return gu_ == nullptr && hx_ == nullptr && dx_ == nullptr &&
-               mq_ == nullptr && mq2_ == nullptr && mqu_ == nullptr;
+               mq_ == nullptr && mq2_ == nullptr && mqu_ == nullptr &&
+               (!metal_moe_mmq_has_mqx_ || mqx_ == nullptr);
     }
     bool deferred_mmq_ptrs_populated() const {
         return gu_ != nullptr && hx_ != nullptr && dx_ != nullptr &&
-               mq_ != nullptr && mq2_ != nullptr && mqu_ != nullptr;
+               mq_ != nullptr && mq2_ != nullptr && mqu_ != nullptr &&
+               (!metal_moe_mmq_has_mqx_ || mqx_ != nullptr);
     }
+
+    // Scratch shrink/regrow fixture state (mirrors Qwen4::assign_scratch() batch-only pointers + score_floats_).
+    bool scratch_fixture_on = false;
+    bool fail_next_batch_scratch_alloc = false;
+    bool fail_all_scratch_alloc = false;
+    int fail_drop_recordings_on_call = 0;  // 1-based call index to throw inside on_drop_recordings(); 0 = disabled
+    int drop_recordings_calls = 0;
+    size_t test_score_floats = 0;
+    float* test_score = nullptr;
+    float* test_awork = nullptr;
+    float* test_q8w = nullptr;
+    size_t test_work_halves = 0;
+    static constexpr size_t kTestBatchScoreFloats = 16384;
+    static constexpr size_t kTestFewScoreFloats = 2048;
+
+    void setup_scratch_shrink_fixture(int prompt_rows, uint64_t ram_bytes) {
+        scratch_fixture_on = true;
+        opt_.metal_balanced = true;
+        opt_.metal_optimize = true;
+        opt_.dump = false;
+        opt_.window = 8;
+        opt_.batch = 0;
+        mock_total_ram = ram_bytes;
+        rows_ = prompt_rows;
+        read_rows_ = prompt_rows;
+        n_embd_ = 64;
+        n_ff_ = 128;
+        n_ff_exp_ = 64;
+        n_ff_shexp_ = 64;
+        n_expert_ = 6;
+        n_used_ = 2;
+        n_vocab_ = 256;
+        bf16_max_ = 4096;
+        h_logits_ = (float*) hmalloc((size_t) n_vocab_ * sizeof(float), "test h_logits");
+
+        // Dry-count batch layout
+        buf_rows_ = rows_;
+        scratch_ = nullptr;
+        scratch_at_ = 0;
+        shared_scratch();
+        assign_scratch();
+        const size_t batch_floats = scratch_at_;
+
+        // Dry-count few layout
+        buf_rows_ = strata::poly::kStageRows - 1;
+        scratch_ = nullptr;
+        scratch_at_ = 0;
+        shared_scratch();
+        assign_scratch();
+        const size_t few_floats = scratch_at_;
+
+        metal_scratch_batch_floats_ = batch_floats;
+        metal_scratch_few_floats_ = few_floats;
+        metal_scratch_shrink_eligible_ = (batch_floats > few_floats);
+        metal_scratch_is_few_ = false;
+
+        // Allocate initial full batch scratch_ (0 Turn-1 peak increase).
+        buf_rows_ = rows_;
+        scratch_ = static_cast<float*>(metal_alloc_scratch(batch_floats * sizeof(float)));
+        scratch_at_ = 0;
+        shared_scratch();
+        assign_scratch();
+        refresh_metal_logits_host();
+    }
+    void call_take_prompt(int need_rows) { take_prompt(need_rows); }
+    int cur_buf_rows() const { return buf_rows_; }
+    float* scratch_ptr() const { return scratch_; }
+    float* r_ptr() const { return r_; }
+    float* wf_ptr() const { return wf_; }
+    float* logits_ptr() const { return logits_; }
+    const float* logits_host_ptr() const { return logits_host_; }
+    const float* h_logits_ptr() const { return h_logits_; }
+    bool scratch_is_few() const { return metal_scratch_is_few_; }
+    size_t scratch_batch_bytes() const { return metal_scratch_batch_floats_ * sizeof(float); }
+    size_t scratch_few_bytes() const { return metal_scratch_few_floats_ * sizeof(float); }
+    uint64_t tracked_dev_bytes() const { return dev_alloc_bytes_; }
+    bool prompt_active_flag() const { return metal_prompt_active_; }
+    size_t prompt_shrunk_bytes_val() const { return metal_prompt_shrunk_bytes_; }
     bool is_dev_tracked(void* p) const {
         return std::find(dev_allocs_.begin(), dev_allocs_.end(), p) != dev_allocs_.end() ||
                dev_alloc_sizes_.find(p) != dev_alloc_sizes_.end();
@@ -2998,7 +3096,39 @@ protected:
     size_t card_row_bytes() const override { return 0; }
     void save_card_rows(int64_t, int64_t, uint8_t*) override {}
     void load_card_rows(const uint8_t*, int64_t, int64_t, int64_t, int64_t) override {}
-    void assign_scratch() override {}
+    void* metal_alloc_scratch(size_t bytes) override {
+        if (fail_all_scratch_alloc) {
+            throw std::runtime_error("injected double OOM for Metal scratch");
+        }
+        if (fail_next_batch_scratch_alloc && bytes == metal_scratch_batch_floats_ * sizeof(float)) {
+            fail_next_batch_scratch_alloc = false;
+            throw std::runtime_error("injected OOM for Metal batch scratch regrow");
+        }
+        return dmalloc(bytes, "scratch");
+    }
+    void on_drop_recordings() override {
+        ++drop_recordings_calls;
+        if (fail_drop_recordings_on_call > 0 && drop_recordings_calls == fail_drop_recordings_on_call) {
+            fail_drop_recordings_on_call = 0;
+            throw std::runtime_error("injected shrink failure inside metal_proactive_prompt_headroom");
+        }
+    }
+    bool scratch_layouts() const override { return scratch_fixture_on; }
+    void assign_scratch() override {
+        if (!scratch_fixture_on) return;
+        const size_t sf = (buf_rows_ >= strata::poly::kStageRows) ? kTestBatchScoreFloats : kTestFewScoreFloats;
+        test_score = fbuf(sf);
+        if (scratch_ != nullptr) test_score_floats = sf;
+        if (buf_rows_ >= strata::poly::kStageRows) {
+            test_awork = fbuf((size_t) buf_rows_ * 64);
+            test_work_halves = 2048;
+            test_q8w = fbuf(test_work_halves);
+        } else {
+            test_awork = nullptr;
+            test_q8w = nullptr;
+            test_work_halves = 0;
+        }
+    }
     int widest() const override { return 1; }
     int streams() const override { return 1; }
     void layer_head(Layer&, int, int) override {}
@@ -3391,19 +3521,22 @@ void test_metal_temp_stage_reclaim_and_reseed() {
         require(md::dq_store_cap_bytes() == 0 && md::dq_store_retired_bytes() == 0,
                 "unleased end_read() must release DqStore");
 
-        // Verify deferred MMQ materialize -> end_read() release -> Turn-2 re-materialize -> capture pin guard.
-        eng.setup_deferred_mmq_fixture(64 * KiB);
-        require(eng.deferred_mmq_flag() && eng.deferred_mmq_base() == nullptr,
-                "deferred MMQ fixture starts unmaterialized");
-        eng.call_ensure_deferred_mmq();
+        // Verify deferred MMQ (7-slot incl. mqx_) materialize -> end_read() release -> Turn-2 re-materialize -> capture pin guard.
+        eng.setup_deferred_mmq_fixture(64 * KiB, /*has_mqx=*/true);
+        require(eng.deferred_mmq_flag() && eng.deferred_mmq_base() == nullptr && eng.mqx_ptr() == nullptr,
+                "deferred MMQ (7-slot) fixture starts unmaterialized with mqx_==nullptr");
+        eng.call_ensure_mqx();
         void* mmq_p1 = eng.deferred_mmq_base();
         require(!eng.deferred_mmq_flag() && mmq_p1 != nullptr && eng.deferred_mmq_ptrs_populated(),
-                "Turn-1 ensure_metal_moe_mmq_buffers() materializes and populates pointers");
+                "Turn-1 ensure_metal_mqx_buffer() materializes and populates all 7 pointers incl. mqx_");
         require(eng.is_dev_tracked(mmq_p1), "materialized deferred MMQ base must be tracked");
-
+        // Populate held_xq_ pointing to mqx_ and verify end_read() drops held_xq_ to avoid dangling pointer.
+        const float dummy_x = 1.0f;
+        eng.set_held_x_for_test(&dummy_x, eng.mqx_ptr());
         eng.end_read(/*allow_refill=*/false);
         require(eng.deferred_mmq_flag() && eng.deferred_mmq_base() == nullptr && eng.deferred_mmq_ptrs_cleared(),
-                "end_read() releases uncaptured deferred MMQ and resets deferred flag/pointers");
+                "end_read() releases uncaptured deferred MMQ and resets deferred flag/pointers incl. mqx_");
+        require(eng.held_xq_ptr() == nullptr, "release_metal_moe_mmq_buffers() must clear held_xq_ when freeing mqx_");
         require(!eng.is_dev_tracked(mmq_p1), "released deferred MMQ base must be untracked");
 
         eng.call_ensure_deferred_mmq();
@@ -3418,6 +3551,307 @@ void test_metal_temp_stage_reclaim_and_reseed() {
         eng.call_release_deferred_mmq();
         require(eng.deferred_mmq_flag() && eng.deferred_mmq_base() == nullptr && eng.deferred_mmq_ptrs_cleared(),
                 "uncaptured release_metal_moe_mmq_buffers() frees deferred MMQ after clearing capture flag");
+
+        // Verify already-materialized mqx_ gets pinned when ensure_metal_mqx_buffer() runs during stream capture,
+        // stays pinned across end_read(), and gets unpinned after metal_invalidate_graphs() so end_read() frees it.
+        eng.call_ensure_deferred_mmq();
+        void* mmq_p3 = eng.deferred_mmq_base();
+        require(!eng.deferred_mmq_flag() && mmq_p3 != nullptr && !eng.deferred_mmq_captured(),
+                "already-materialized MMQ starts uncaptured before capture");
+        {
+            auto s = static_cast<strata::gpu::Stream>(eng.stream_ptr());
+            require(strata::gpu::begin_capture(s) == strata::gpu::kSuccess, "begin_capture for mqx pin check");
+            eng.call_ensure_mqx();
+            strata::gpu::Graph gr{};
+            require(strata::gpu::end_capture(s, &gr) == strata::gpu::kSuccess, "end_capture for mqx pin check");
+            if (gr) strata::gpu::graph_destroy(gr);
+        }
+        require(eng.deferred_mmq_captured(),
+                "already-materialized mqx_ must be pinned when ensure_metal_mqx_buffer() runs during stream capture");
+        eng.end_read(/*allow_refill=*/false);
+        require(eng.deferred_mmq_base() == mmq_p3 && eng.deferred_mmq_ptrs_populated(),
+                "pinned already-materialized MMQ must stay resident across end_read()");
+        eng.call_invalidate_graphs();
+        require(!eng.deferred_mmq_captured(),
+                "metal_invalidate_graphs() must clear metal_moe_mmq_captured_ once all graphs are destroyed");
+        eng.end_read(/*allow_refill=*/false);
+        require(eng.deferred_mmq_flag() && eng.deferred_mmq_base() == nullptr && eng.deferred_mmq_ptrs_cleared(),
+                "end_read() after metal_invalidate_graphs() must reclaim unpinned MMQ scratch");
+
+        // Verify 6-slot Apple10 moe_mpp_a10 mode (has_mqx=false): ensure_metal_mqx_buffer() is a no-op and
+        // NEVER materializes unused MoE MMQ buffers while resident mqx_ stays untouched.
+        int dummy_resident_mqx = 42;
+        eng.set_mqx_resident_for_test(&dummy_resident_mqx);
+        eng.setup_deferred_mmq_fixture(64 * KiB, /*has_mqx=*/false);
+        require(eng.deferred_mmq_flag() && eng.deferred_mmq_base() == nullptr && eng.mqx_ptr() == &dummy_resident_mqx,
+                "6-slot A10 fixture keeps mqx_ resident and defers only 6 MoE buffers");
+        eng.call_ensure_mqx();
+        require(eng.deferred_mmq_flag() && eng.deferred_mmq_base() == nullptr,
+                "ensure_metal_mqx_buffer() must not materialize 6-slot MoE MMQ when has_mqx==false");
+        eng.set_mqx_resident_for_test(nullptr);
+    }
+
+    // 5. Policy matrix for STRATA_METAL_SKIP_UNUSED_MMQ & STRATA_METAL_SCRATCH_SHRINK (verified Apple9 M4 whitelist).
+    {
+        namespace md = strata::poly::metal_detail;
+        auto save_env = [](const char* k) -> std::pair<bool, std::string> {
+            const char* v = std::getenv(k);
+            return {v != nullptr, v ? std::string(v) : std::string()};
+        };
+        const auto saved_mmq = save_env("STRATA_METAL_SKIP_UNUSED_MMQ");
+        const auto saved_scr = save_env("STRATA_METAL_SCRATCH_SHRINK");
+        struct EnvGuard {
+            std::pair<bool, std::string> mmq, scr;
+            ~EnvGuard() {
+                md::set_metal_autotune_override_for_test(-1);
+                md::set_hw_topo_override_for_test(nullptr);
+                if (mmq.first) setenv("STRATA_METAL_SKIP_UNUSED_MMQ", mmq.second.c_str(), 1);
+                else unsetenv("STRATA_METAL_SKIP_UNUSED_MMQ");
+                if (scr.first) setenv("STRATA_METAL_SCRATCH_SHRINK", scr.second.c_str(), 1);
+                else unsetenv("STRATA_METAL_SCRATCH_SHRINK");
+            }
+        } eg{saved_mmq, saved_scr};
+
+        auto make_topo = [&](bool a10, int gen, int cores, uint64_t ram_gib) {
+            md::MetalHwTopo t{};
+            t.is_apple10 = a10;
+            t.gpu_gen = gen;
+            t.gpu_cores = cores;
+            t.host_ram_bytes = ram_gib * GiB;
+            return t;
+        };
+        const md::MetalHwTopo m4_16 = make_topo(false, 16, 10, 16);
+        const md::MetalHwTopo m4_24 = make_topo(false, 16, 10, 24);
+        const md::MetalHwTopo m3_16 = make_topo(false, 15, 10, 16);
+        const md::MetalHwTopo m4_32 = make_topo(false, 16, 10, 32);
+        const md::MetalHwTopo m4_pro = make_topo(false, 16, 20, 24);
+        const md::MetalHwTopo a10_64 = make_topo(true, 17, 20, 64);
+
+        unsetenv("STRATA_METAL_SKIP_UNUSED_MMQ");
+        unsetenv("STRATA_METAL_SCRATCH_SHRINK");
+        md::set_metal_autotune_override_for_test(1);
+
+        md::set_hw_topo_override_for_test(&m4_16);
+        require(MetalEndReadTestEngine::test_skip_unused_mmq_enabled(), "M4-16G default SKIP_UNUSED_MMQ ON");
+        require(MetalEndReadTestEngine::test_scratch_shrink_enabled(), "M4-16G default SCRATCH_SHRINK ON");
+
+        md::set_hw_topo_override_for_test(&m4_24);
+        require(MetalEndReadTestEngine::test_skip_unused_mmq_enabled(), "M4-24G default SKIP_UNUSED_MMQ ON");
+        require(MetalEndReadTestEngine::test_scratch_shrink_enabled(), "M4-24G default SCRATCH_SHRINK ON");
+
+        // STRATA_METAL_AUTOTUNE=0 rolls both back cleanly on M4-16G.
+        md::set_hw_topo_override_for_test(&m4_16);
+        md::set_metal_autotune_override_for_test(0);
+        require(!MetalEndReadTestEngine::test_skip_unused_mmq_enabled(), "AUTOTUNE=0 disables SKIP_UNUSED_MMQ");
+        require(!MetalEndReadTestEngine::test_scratch_shrink_enabled(), "AUTOTUNE=0 disables SCRATCH_SHRINK");
+        md::set_metal_autotune_override_for_test(1);
+
+        // Unmeasured Apple9 tiers and Apple10 MUST stay OFF (byte-identical baseline).
+        for (const md::MetalHwTopo* off_t : {&m3_16, &m4_32, &m4_pro, &a10_64}) {
+            md::set_hw_topo_override_for_test(off_t);
+            require(!MetalEndReadTestEngine::test_skip_unused_mmq_enabled(),
+                    "unmeasured Apple9 / Apple10 must default SKIP_UNUSED_MMQ OFF");
+            require(!MetalEndReadTestEngine::test_scratch_shrink_enabled(),
+                    "unmeasured Apple9 / Apple10 must default SCRATCH_SHRINK OFF");
+        }
+
+        // Explicit =1 enables on Apple10; explicit =0 disables on M4-16G.
+        md::set_hw_topo_override_for_test(&a10_64);
+        setenv("STRATA_METAL_SKIP_UNUSED_MMQ", "1", 1);
+        setenv("STRATA_METAL_SCRATCH_SHRINK", "1", 1);
+        require(MetalEndReadTestEngine::test_skip_unused_mmq_enabled(), "explicit =1 forces SKIP_UNUSED_MMQ on A10");
+        require(MetalEndReadTestEngine::test_scratch_shrink_enabled(), "explicit =1 forces SCRATCH_SHRINK on A10");
+
+        md::set_hw_topo_override_for_test(&m4_16);
+        setenv("STRATA_METAL_SKIP_UNUSED_MMQ", "0", 1);
+        setenv("STRATA_METAL_SCRATCH_SHRINK", "0", 1);
+        require(!MetalEndReadTestEngine::test_skip_unused_mmq_enabled(), "explicit =0 rolls back SKIP_UNUSED_MMQ on M4");
+        require(!MetalEndReadTestEngine::test_scratch_shrink_enabled(), "explicit =0 rolls back SCRATCH_SHRINK on M4");
+    }
+
+    // 6. Metal scratch_ 512 -> 31 shrink at end_read(), safe Turn-2 regrow at take_prompt(),
+    //    17..31 non-regrow, proactive cache shrink above cap, and OOM rollback.
+    {
+        MetalEndReadTestEngine eng;
+        eng.setup_scratch_shrink_fixture(/*prompt_rows=*/512, 16 * GiB);
+        const size_t batch_b = eng.scratch_batch_bytes();
+        const size_t few_b = eng.scratch_few_bytes();
+        require(batch_b > few_b, "512-row batch scratch must exceed 31-row few scratch");
+        float* const orig_scratch = eng.scratch_ptr();
+        const float* const orig_logits_host = eng.logits_host_ptr();
+        require(orig_scratch != nullptr && !eng.scratch_is_few() && eng.cur_buf_rows() == 512,
+                "initial scratch_ starts at 512 rows");
+        require(eng.wf_ptr() != nullptr && eng.test_awork != nullptr && eng.test_q8w != nullptr,
+                "initial 512-row scratch populates wf_, awork_, q8w_");
+        require(eng.test_score_floats == MetalEndReadTestEngine::kTestBatchScoreFloats,
+                "initial score_floats_ matches batch layout");
+        require(orig_logits_host == static_cast<const float*>(strata::gpu::host_view(eng.logits_ptr())),
+                "initial logits_host_ matches host_view(logits_)");
+
+        // (a) end_read() shrinks 512 -> 31, frees exact (batch_b - few_b), updates logits_host_, nulls batch ptrs.
+        const uint64_t dev_before = eng.tracked_dev_bytes();
+        eng.end_read(/*allow_refill=*/false);
+        const uint64_t dev_after = eng.tracked_dev_bytes();
+        float* const few_scratch = eng.scratch_ptr();
+        require(eng.scratch_is_few() && eng.cur_buf_rows() == strata::poly::kStageRows - 1,
+                "end_read() shrinks scratch_ to kStageRows - 1 (31)");
+        require(few_scratch != nullptr && eng.is_dev_tracked(few_scratch),
+                "shrunk 31-row scratch_ must be allocated and tracked");
+        require(orig_scratch == few_scratch || !eng.is_dev_tracked(orig_scratch),
+                "old 512-row scratch_ must be untracked after dfree_tracked");
+        require(dev_before - dev_after == (uint64_t) (batch_b - few_b),
+                "end_read() scratch shrink must free exact (batch_bytes - few_bytes)");
+        require(eng.test_score_floats == MetalEndReadTestEngine::kTestFewScoreFloats,
+                "shrink updates score_floats_ to few layout");
+        require(eng.wf_ptr() == nullptr && eng.test_awork == nullptr && eng.test_q8w == nullptr &&
+                    eng.test_work_halves == 0,
+                "shrink must clear dangling batch-only pointers (wf_, awork_, q8w_, work_halves_)");
+        require(eng.logits_host_ptr() == static_cast<const float*>(strata::gpu::host_view(eng.logits_ptr())),
+                "shrink must refresh logits_host_ to new buffer's host_view(logits_)");
+
+        // (b) take_prompt(need_rows) for need_rows in 17..31 must NOT regrow scratch_!
+        for (int nr : {17, 24, 31}) {
+            eng.call_take_prompt(nr);
+            require(eng.scratch_is_few() && eng.cur_buf_rows() == strata::poly::kStageRows - 1 &&
+                        eng.scratch_ptr() == few_scratch,
+                    "take_prompt(17..31) must keep 31-row scratch_ without regrowing");
+        }
+
+        // (c) Turn-2 take_prompt(512) triggers proactive cache shrink when used + batch_b > eff_small_cap,
+        //     regrows 31 -> 512, and restores wf_/awork_/q8w_/score_floats_/logits_host_.
+        eng.setup_reclaim_and_reseed_layers(/*with_draft=*/false);
+        eng.populate_slab(0, {0, 1});
+        eng.populate_slab(0, {2, 3});
+        const size_t slabs_before = eng.slab_count();
+        const size_t cache_before = eng.cache_bytes();
+        const size_t cap = eng.small_ram_cap();
+        require(cap != SIZE_MAX && slabs_before == 2, "16 GiB cap and 2 slabs ready for Turn-2 regrow");
+        eng.use_real_alloc_delta = false;
+        // Position non-cache usage so cur + batch_b exceeds cap by ~1 slab.
+        eng.mock_non_cache_metal = cap - cache_before - (batch_b > 64 * KiB ? batch_b - 64 * KiB : 0);
+        eng.set_prompt_shrink(/*active=*/false, 0);
+
+        eng.call_take_prompt(512);
+        require(!eng.scratch_is_few() && eng.cur_buf_rows() == 512 && eng.scratch_ptr() != nullptr,
+                "Turn-2 take_prompt(512) must regrow scratch_ back to 512 rows");
+        require(eng.is_dev_tracked(eng.scratch_ptr()), "regrown 512-row scratch_ must be tracked");
+        require(eng.wf_ptr() != nullptr && eng.test_awork != nullptr && eng.test_q8w != nullptr &&
+                    eng.test_work_halves == 2048,
+                "regrow must restore wf_, awork_, q8w_, work_halves_");
+        require(eng.test_score_floats == MetalEndReadTestEngine::kTestBatchScoreFloats,
+                "regrow must restore batch score_floats_");
+        require(eng.logits_host_ptr() == static_cast<const float*>(strata::gpu::host_view(eng.logits_ptr())),
+                "regrow must refresh logits_host_ to regrown buffer's host_view(logits_)");
+        require(eng.slab_count() < slabs_before && eng.cache_bytes() < cache_before,
+                "Turn-2 regrow above small_cap must proactively shrink expert cache slabs");
+        require(eng.prompt_active_flag() && eng.prompt_shrunk_bytes_val() == (cache_before - eng.cache_bytes()),
+                "Turn-2 regrow cache shrink must set metal_prompt_active_ and record exact shrunk bytes once");
+
+        // (d) OOM rollback on failed Turn-2 batch regrow restores valid 31-row scratch_ and propagates exception.
+        eng.end_read(/*allow_refill=*/false);
+        require(eng.scratch_is_few() && eng.cur_buf_rows() == strata::poly::kStageRows - 1,
+                "re-shrunk to 31 rows before OOM rollback check");
+        eng.mock_non_cache_metal = 0;  // keep slabs untouched during OOM check
+        eng.fail_next_batch_scratch_alloc = true;
+        bool threw_oom = false;
+        try {
+            eng.call_take_prompt(512);
+        } catch (const std::runtime_error&) {
+            threw_oom = true;
+        }
+        require(threw_oom, "injected batch scratch OOM must propagate out of take_prompt()");
+        require(eng.scratch_is_few() && eng.cur_buf_rows() == strata::poly::kStageRows - 1,
+                "OOM rollback must restore metal_scratch_is_few_==true and buf_rows_==31");
+        require(eng.scratch_ptr() != nullptr && eng.is_dev_tracked(eng.scratch_ptr()),
+                "OOM rollback must leave a valid tracked 31-row scratch_");
+        require(eng.wf_ptr() == nullptr && eng.test_awork == nullptr && eng.test_q8w == nullptr,
+                "OOM rollback must keep batch-only pointers cleared");
+        require(eng.logits_host_ptr() == static_cast<const float*>(strata::gpu::host_view(eng.logits_ptr())),
+                "OOM rollback must refresh logits_host_ to restored 31-row buffer");
+
+        // Verify engine recovers cleanly on a subsequent retry once memory is available.
+        eng.call_take_prompt(512);
+        require(!eng.scratch_is_few() && eng.cur_buf_rows() == 512 && eng.scratch_ptr() != nullptr,
+                "subsequent take_prompt(512) after OOM rollback must regrow cleanly");
+
+        // (e) Turn-2 short prompt take_prompt(20) (17..31): must proactively shrink expert cache headroom
+        //     and materialize deferred MMQ WITHOUT regrowing scratch_ from 31 to 512.
+        eng.end_read(/*allow_refill=*/false);
+        float* const few_short = eng.scratch_ptr();
+        require(eng.scratch_is_few() && eng.cur_buf_rows() == strata::poly::kStageRows - 1,
+                "31-row scratch ready before 17..31 short-prompt MMQ headroom check");
+        eng.setup_reclaim_and_reseed_layers(/*with_draft=*/false);
+        eng.populate_slab(0, {0, 1});
+        eng.populate_slab(0, {2, 3});
+        const size_t mmq_short_b = 128 * KiB;
+        eng.setup_deferred_mmq_fixture(mmq_short_b, /*has_mqx=*/true);
+        const size_t short_slabs_before = eng.slab_count();
+        const size_t short_cache_before = eng.cache_bytes();
+        eng.use_real_alloc_delta = false;
+        eng.mock_non_cache_metal = cap - short_cache_before - 64 * KiB;  // cur + 128 KiB exceeds cap by 64 KiB
+        eng.set_prompt_shrink(/*active=*/false, 0);
+        eng.call_take_prompt(20);
+        require(eng.scratch_is_few() && eng.cur_buf_rows() == strata::poly::kStageRows - 1 &&
+                    eng.scratch_ptr() == few_short,
+                "take_prompt(20) must keep 31-row scratch_ without regrowing");
+        require(!eng.deferred_mmq_flag() && eng.deferred_mmq_base() != nullptr && eng.deferred_mmq_ptrs_populated(),
+                "take_prompt(20) must materialize deferred MMQ before Layer 0 moe_rows()");
+        require(eng.slab_count() < short_slabs_before && eng.cache_bytes() < short_cache_before,
+                "take_prompt(20) above cap must proactively shrink expert cache headroom for deferred MMQ");
+        eng.end_read(/*allow_refill=*/false);
+        require(eng.deferred_mmq_flag() && eng.deferred_mmq_base() == nullptr,
+                "end_read() releases short-prompt deferred MMQ cleanly");
+
+        // (f) Rollback when headroom shrink throws inside regrow_metal_scratch_to_batch():
+        //     call #1 of on_drop_recordings() is regrow's pre-free metal_invalidate_graphs();
+        //     call #2 is inside metal_proactive_prompt_headroom() -> metal_shrink_cache() -> metal_invalidate_graphs().
+        eng.setup_reclaim_and_reseed_layers(/*with_draft=*/false);
+        eng.populate_slab(0, {0, 1});
+        eng.populate_slab(0, {2, 3});
+        eng.setup_deferred_mmq_fixture(0, /*has_mqx=*/false);
+        eng.use_real_alloc_delta = false;
+        eng.mock_non_cache_metal = cap - eng.cache_bytes() - (batch_b > 64 * KiB ? batch_b - 64 * KiB : 0);
+        eng.drop_recordings_calls = 0;
+        eng.fail_drop_recordings_on_call = 2;
+        bool threw_shrink = false;
+        try {
+            eng.call_take_prompt(512);
+        } catch (const std::runtime_error&) {
+            threw_shrink = true;
+        }
+        require(threw_shrink, "throw inside metal_proactive_prompt_headroom() must propagate");
+        require(eng.scratch_is_few() && eng.cur_buf_rows() == strata::poly::kStageRows - 1,
+                "headroom-shrink failure must roll back to valid 31-row scratch_");
+        require(eng.scratch_ptr() != nullptr && eng.is_dev_tracked(eng.scratch_ptr()),
+                "headroom-shrink rollback must leave a valid tracked 31-row scratch_");
+        require(eng.logits_host_ptr() == static_cast<const float*>(strata::gpu::host_view(eng.logits_ptr())),
+                "headroom-shrink rollback must refresh logits_host_");
+
+        // (g) Explicit STRATA_METAL_SCRATCH_SHRINK=1 on > 24 GiB && all_cached() shrinks via !want_free_prompt fallback.
+        eng.mock_non_cache_metal = 0;
+        eng.call_take_prompt(512);
+        require(!eng.scratch_is_few() && eng.cur_buf_rows() == 512, "512-row scratch active before >24 GiB fallback check");
+        eng.mock_total_ram = 64 * GiB;
+        eng.populate_slab(0, {4, 5});  // all 6 experts resident -> all_cached() == true, small_ram_cap() == SIZE_MAX
+        require(eng.small_ram_cap() == SIZE_MAX, "64 GiB must have SIZE_MAX small_ram_cap()");
+        eng.end_read(/*allow_refill=*/false);
+        require(eng.scratch_is_few() && eng.cur_buf_rows() == strata::poly::kStageRows - 1,
+                "explicit opt-in scratch shrink must also shrink on >24 GiB && all_cached() via fallback branch");
+
+        // (h) Double-OOM during regrow zeroes ALL derived scratch pointers (no dangling r_/logits_/score_/awork_).
+        eng.fail_all_scratch_alloc = true;
+        bool threw_double_oom = false;
+        try {
+            eng.call_take_prompt(512);
+        } catch (const std::runtime_error&) {
+            threw_double_oom = true;
+        }
+        eng.fail_all_scratch_alloc = false;
+        require(threw_double_oom, "double-OOM must propagate");
+        require(eng.scratch_ptr() == nullptr && eng.r_ptr() == nullptr && eng.wf_ptr() == nullptr &&
+                    eng.logits_ptr() == nullptr && eng.test_score == nullptr && eng.test_awork == nullptr &&
+                    eng.test_q8w == nullptr && eng.logits_host_ptr() == eng.h_logits_ptr(),
+                "double-OOM must zero all derived scratch pointers and fall logits_host_ back to h_logits_");
     }
 
     std::printf("  [PASS] test_metal_temp_stage_reclaim_and_reseed\n");

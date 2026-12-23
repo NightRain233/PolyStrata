@@ -27,6 +27,7 @@
 #include "poly_tree.hpp"
 #include "strata/poly/kernels.hpp"
 #include "strata/poly/vram_budget.hpp"
+#include "wddm_hysteresis.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -450,7 +451,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 46;
+constexpr uint32_t kPolyEngineAbiRev = 47;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -990,6 +991,7 @@ public:
     /// Resolve effective Metal prompt_batch from options, small-RAM cap, hw_topo, and STRATA_METAL_AUTOTUNE.
     static int resolve_metal_prompt_batch(const Options& opt, size_t small_ram_cap) noexcept;
 #endif
+    static constexpr int kBatchBlockRing = 1024;            ///< per-seq ring rows when --batch > 0 combines with --kv-block-cache
     static constexpr int kPrefillBiasMinTokens = 32;        ///< matches runtime.hpp's kStageRows
     static constexpr int kPrefillBiasMaxTokens = 1048576;   ///< upper bound for --prefill-cache-bias-max (0 = unlimited)
     float prefill_cache_bias() const { return opt_.prefill_cache_bias; }
@@ -1388,6 +1390,17 @@ protected:
     virtual void on_co_read_done() {}
     virtual void on_co_read_abort() {}
     virtual void on_end_read() {}
+    /// Lifecycle hooks for model-owned drafter side-caches keyed by the saved card state buffer & position.
+    virtual void on_state_saved(const uint8_t* state, size_t bytes, int64_t pos) {
+        (void) state;
+        (void) bytes;
+        (void) pos;
+    }
+    virtual void on_state_loaded(const uint8_t* state, size_t bytes, int64_t pos) {
+        (void) state;
+        (void) bytes;
+        (void) pos;
+    }
 #if defined(STRATA_GPU_METAL)
     virtual size_t metal_end_read_scratch_bytes() const noexcept { return 0; }
     virtual void release_metal_end_read_scratch() {}
@@ -1396,6 +1409,10 @@ protected:
     virtual void on_keep_replay(bool active) { (void) active; }
     virtual void on_reset() {}
     virtual void on_eval_abort() {}
+    /// Called by cover_rows() on bound_ whenever rows up to `end` are requested outside map-only pre-mapping.
+    virtual void on_cover(int64_t end) { (void) end; }
+    /// Whether this architecture/backend supports --batch > 0 combined with --kv-block-cache.
+    virtual bool supports_batch_hostkv() const noexcept { return false; }
     /// kv_demoted_ changed: the rows of the VRAM arrays take the other layout, refilled from the pinned rows
     virtual void kv_layout_changed() {}
     /// demote_kv(), before the layout changes: the pinned rows get every cell of the attention arrays (the cache is whole in VRAM)
@@ -2562,16 +2579,28 @@ protected:
     void use_scratch(bool batch);
 #if defined(STRATA_GPU_METAL)
     static bool metal_skip_unused_mmq_enabled() noexcept;
+    static bool metal_scratch_shrink_enabled(bool* explicit_on = nullptr) noexcept;
     std::atomic<bool> metal_moe_mmq_deferred_{false};
     bool metal_moe_mmq_mixed_ = false;
-    bool metal_moe_mmq_captured_ = false;
+    bool metal_moe_mmq_has_mqx_ = false;
+    std::atomic<bool> metal_moe_mmq_captured_{false};
     void* metal_moe_mmq_base_ = nullptr;
     size_t metal_moe_mmq_total_ = 0;
-    size_t metal_moe_mmq_at_[6] = {};
+    size_t metal_moe_mmq_at_[7] = {};
     std::mutex metal_moe_mmq_mu_;
     void dfree_tracked(void*& p);
     void ensure_metal_moe_mmq_buffers();
+    void ensure_metal_mqx_buffer();
     void release_metal_moe_mmq_buffers();
+    bool metal_scratch_shrink_eligible_ = false;
+    bool metal_scratch_is_few_ = false;
+    size_t metal_scratch_batch_floats_ = 0;
+    size_t metal_scratch_few_floats_ = 0;
+    virtual void* metal_alloc_scratch(size_t bytes) { return dmalloc(bytes, "scratch"); }
+    void refresh_metal_logits_host() noexcept;
+    void metal_proactive_prompt_headroom(size_t need_bytes);
+    void shrink_metal_scratch_to_few();
+    void regrow_metal_scratch_to_batch(size_t extra_need_bytes = 0);
 #endif
     void fill_now();
     void widen_stage(bool two_layers = false);
@@ -2585,6 +2614,7 @@ protected:
     size_t trim_card_kv(int64_t end);
     size_t release_card_kv();
     int64_t kv_rows_for(int64_t end) const;   ///< the rows cover() maps for `end`
+    size_t kv_bytes_needed_for(int64_t end) const;   ///< additional VRAM bytes needed to map `kv_` for `end` rows
     int64_t kv_grow() const;    ///< cover()'s step: kKvGrow, or kKvGrowBatch with batch slots off Metal
     int64_t kv_ahead() const;   ///< and the rows it maps past the call's
     void held_is_budget();
@@ -3046,6 +3076,7 @@ protected:
     int64_t vram_last_mid_poll_ms_ = -1;
     DxgiReclaimTracker dxgi_reclaim_;
     uint64_t wddm_cliff_cap_ = 0;  ///< proven highest DXGI local usage before WDDM budget snap-collapse (0 = unknown)
+    WddmCacheHysteresis wddm_hyst_; ///< WDDM post-shrink grow damping and stale cliff-cap recovery
     bool wddm_small_gpu_ = false;  ///< <= 10 GiB Windows WDDM GPU (tighter batch/runtime reserve accounting)
     size_t grain_ = 0;           ///< what the card maps VRAM in
     std::vector<Kv> kv_;         ///< the attention caches that grow with the sequence
@@ -3058,6 +3089,7 @@ protected:
         void* p = nullptr;
         size_t bytes = 0;   ///< a kv_alloc() buffer's for every `per` rows; a seq_alloc() one's, all of it
         int per = 0;        ///< 0: seq_alloc()'s
+        int64_t max_rows = 0; ///< row capacity of a growing buffer (0 => opt_.max_context)
 #if defined(STRATA_GPU_METAL)
         size_t capacity = 0; ///< allocated bytes, distinct from the logical context's address range
         bool kv_cow = false; ///< Q8_0 KV plane / QSA idx_pool eligible for 2-segment CoW prefix freezing
@@ -3069,6 +3101,7 @@ protected:
         int32_t ahead_tok = 0;
         float* state = nullptr;
         std::vector<Kv> kv;
+        std::vector<Kv> kv_lazy;
         std::vector<Buf> bufs;
 #if defined(STRATA_GPU_METAL)
         std::shared_ptr<PfxSlab> kv_cow_pfx;
@@ -3817,6 +3850,7 @@ protected:
     bool kv_staged_ = false, kv_demoted_ = false;   ///< --kv-block-stage-above
     bool kv_promoting_ = false;                     ///< promote_kv() is mapping the cache whole: cover() must not cut it again
     int kv_stage_resident_ = 0, kv_stage_cache_ = 0;   ///< what --kv-resident and --kv-block-cache asked, kept while the cache is whole
+    int kv_stage_init_resident_ = 0, kv_stage_init_cache_ = 0;   ///< original staged layout before tight-VRAM fallback
     int64_t draft_pos_ = 0;              ///< rows written into the draft block's caches (< pos_ after undrafted step())
     const int32_t* tok_ = nullptr;       ///< the tokens of the call under way, a row each as h_rl_ has them (route())
     std::vector<Image> images_;          ///< the sequence's pictures, by row

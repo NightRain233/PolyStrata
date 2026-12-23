@@ -32,6 +32,7 @@ struct MockHybridEngine {
     int64_t df2_warm_tokens = 0;
     int64_t df2_fused_pos0 = 0;
     int df2_fused_n = 0;
+    int last_keep_used_fused_hit = 0;
 
     explicit MockHybridEngine(int n_batch)
         : pos(size_t(n_batch + 1), 0), blk40_kv_pos(size_t(n_batch + 1), 0) {}
@@ -109,20 +110,22 @@ struct MockHybridEngine {
             df2_fused_pos0 = pos[size_t(bound)];
             df2_fused_n = fused_right + 1;
         } else {
+            // Mirrors Engine::window(): only clears fused_draft_ready_, not df2_fused_n_.
             fused_ready = false;
-            df2_fused_n = 0;
         }
     }
 
     void keep(int n) {
         if (n < 1 || n > win) throw std::logic_error("invalid keep");
         const int64_t p0 = pos[size_t(bound)];
+        last_keep_used_fused_hit = 0;
         // blk.40 stays warm on every DFlash2 round
         blk40_kv_pos[size_t(bound)] = p0 + n;
         if (df2_fused_n > 0) {
             const bool exact = (df2_fused_pos0 == p0 && n == df2_fused_n);
             df2_fused_n = 0;
             if (exact) {
+                last_keep_used_fused_hit = 1;
                 df2_synced_pos = p0 + n;
                 df2_warm_tokens += n;
             } else {
@@ -139,6 +142,13 @@ struct MockHybridEngine {
         }
         pos[size_t(bound)] = p0 + n;
         win = 0;
+    }
+
+    void abandon_pending() {
+        win = 0;
+        df2_fused_pos0 = 0;
+        df2_fused_n = 0;
+        fused_ready = false;
     }
 
     void step_batch(const std::vector<int>& seqs, const std::vector<int>& kept) {
@@ -335,6 +345,22 @@ int main() {
         }
         bad += check(caught && eng.win == 0 && eng.bound == 0,
                      "KvFull rollback preserves win==0 and RAII bound==0");
+
+        // Abandoning a solo fused-draft window clears df2_fused_n & fused_ready so a subsequent
+        // same-pos0 keep(n) cannot falsely hit stale fused-draft state.
+        eng.bind(1);
+        const int64_t abandon_pos0 = eng.pos[1];
+        eng.window(4, /*throw_kvfull=*/false, /*fuse_next=*/true, /*fused_right=*/2);
+        bad += check(eng.fused_ready && eng.df2_fused_n == 3 && eng.df2_fused_pos0 == abandon_pos0,
+                     "abandon setup: fused window populated df2_fused_n/pos0/fused_ready");
+        eng.abandon_pending();
+        bad += check(!eng.fused_ready && eng.df2_fused_n == 0 && eng.df2_fused_pos0 == 0 && eng.win == 0,
+                     "abandon_pending clears df2_fused_n, df2_fused_pos0, fused_ready, and win");
+        eng.window(4, /*throw_kvfull=*/false, /*fuse_next=*/false, /*fused_right=*/0);
+        eng.keep(3);
+        bad += check(eng.last_keep_used_fused_hit == 0 && eng.pos[1] == abandon_pos0 + 3 &&
+                         eng.df2_synced_pos == abandon_pos0 + 3 && !eng.fused_ready,
+                     "post-abandon same-pos0 keep(3) must not hit stale fused-draft fast-path");
     }
 
     // 4) Explicit =0 rollback switch

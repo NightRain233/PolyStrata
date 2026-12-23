@@ -392,17 +392,19 @@ void write_synthetic_inkling2(const fs::path& model_path, bool mixed_odd_quant =
     m.write(model_path);
 }
 
-void write_synthetic_qwen4_nvfp4(const fs::path& model_path, uint32_t idx_top_k = 16) {
-    constexpr uint32_t kLayers = 2, kEmbd = 256, kVocab = 64, kHc = 4, kHcLr = 64, kHcDim = kHc * kEmbd;
+void write_synthetic_qwen4_nvfp4(const fs::path& model_path, uint32_t idx_top_k = 16, bool with_draft = false, uint32_t idx_dim = 64) {
+    constexpr uint32_t kTrunk = 2, kEmbd = 256, kVocab = 64, kHc = 4, kHcLr = 64, kHcDim = kHc * kEmbd;
+    const uint32_t kLayers = with_draft ? (kTrunk + 1u) : kTrunk;
     constexpr uint32_t kExp = 4, kUsed = 2, kFfExp = 64, kFfSh = 64;
     constexpr uint32_t kHead = 16, kKv = 2, kDim = 256, kRot = 64;
     constexpr uint32_t kSDim = 64, kKHeads = 2, kVHeads = 4, kDInner = kVHeads * kSDim;
     constexpr uint32_t kConvDim = 2 * kKHeads * kSDim + kDInner, kConv = 4;
-    const uint32_t kIdxHeads = 4, kIdxDim = 64, kIdxTopK = idx_top_k;   // (a larger top-k: the attention reads more blocks a step)
+    const uint32_t kIdxHeads = 4, kIdxDim = idx_dim, kIdxTopK = idx_top_k;   // (a larger top-k: the attention reads more blocks a step)
 
     GgufBuilder m;
     m.add_str("general.architecture", "qwen4exp");
     m.add_u32("qwen4exp.block_count", kLayers);
+    if (with_draft) m.add_u32("qwen4exp.nextn_predict_layers", 1u);
     m.add_u32("qwen4exp.embedding_length", kEmbd);
     m.add_u32("qwen4exp.vocab_size", kVocab);
     m.add_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
@@ -423,8 +425,13 @@ void write_synthetic_qwen4_nvfp4(const fs::path& model_path, uint32_t idx_top_k 
     m.add_u32("qwen4exp.ssm.time_step_rank", kVHeads);
     m.add_u32("qwen4exp.ssm.inner_size", kDInner);
     m.add_u32("qwen4exp.ssm.conv_kernel", kConv);
-    m.add_u32_arr("qwen4exp.attention.recurrent_layers", {1u, 0u});
-    m.add_u32_arr("qwen4exp.attention.compress_ratios", {0u, 4u});
+    if (with_draft) {
+        m.add_u32_arr("qwen4exp.attention.recurrent_layers", {1u, 0u, 0u});
+        m.add_u32_arr("qwen4exp.attention.compress_ratios", {0u, 4u, 0u});
+    } else {
+        m.add_u32_arr("qwen4exp.attention.recurrent_layers", {1u, 0u});
+        m.add_u32_arr("qwen4exp.attention.compress_ratios", {0u, 4u});
+    }
     m.add_u32("qwen4exp.attention.indexer.head_count", kIdxHeads);
     m.add_u32("qwen4exp.attention.indexer.key_length", kIdxDim);
     m.add_u32("qwen4exp.attention.indexer.top_k", kIdxTopK);
@@ -463,10 +470,12 @@ void write_synthetic_qwen4_nvfp4(const fs::path& model_path, uint32_t idx_top_k 
             m.add_f32_tensor(p + "attn_q_norm.weight", {kDim}, 1.0f);
             m.add_f32_tensor(p + "attn_k_norm.weight", {kDim}, 1.0f);
             m.add_q8_0_tensor(p + "attn_output.weight", {kHead * kDim, kEmbd}, ++seed);
-            m.add_q8_0_tensor(p + "indexer.q_proj.weight", {kEmbd, kIdxHeads * kIdxDim}, ++seed);
-            m.add_q8_0_tensor(p + "indexer.k_proj.weight", {kEmbd, kIdxDim}, ++seed);
-            m.add_f32_tensor(p + "indexer.q_norm.weight", {kIdxDim}, 1.0f);
-            m.add_f32_tensor(p + "indexer.k_norm.weight", {kIdxDim}, 1.0f);
+            if (il == 1) {
+                m.add_q8_0_tensor(p + "indexer.q_proj.weight", {kEmbd, kIdxHeads * kIdxDim}, ++seed);
+                m.add_q8_0_tensor(p + "indexer.k_proj.weight", {kEmbd, kIdxDim}, ++seed);
+                m.add_f32_tensor(p + "indexer.q_norm.weight", {kIdxDim}, 1.0f);
+                m.add_f32_tensor(p + "indexer.k_norm.weight", {kIdxDim}, 1.0f);
+            }
         }
         m.add_f32_tensor(p + "ffn_gate_inp.weight", {kEmbd, kExp}, 0.01f);
         m.add_f32_tensor(p + "ffn_gate_inp_shexp.weight", {kEmbd}, 0.01f);
@@ -475,6 +484,15 @@ void write_synthetic_qwen4_nvfp4(const fs::path& model_path, uint32_t idx_top_k 
         m.add_q8_0_tensor(p + "ffn_down_shexp.weight", {kFfSh, kEmbd}, ++seed);
         m.add_q8_0_tensor(p + "ffn_gate_up_exps.weight", {kEmbd, 2 * kFfExp, kExp}, ++seed);
         m.add_q8_0_tensor(p + "ffn_down_exps.weight", {kFfExp, kEmbd, kExp}, ++seed);
+    }
+    if (with_draft) {
+        const std::string mp = "blk." + std::to_string(kTrunk) + ".";
+        m.add_q8_0_tensor(mp + "nextn.eh_proj.weight", {2u * kEmbd, kEmbd}, ++seed);
+        m.add_f32_tensor(mp + "nextn.enorm.weight", {kEmbd}, 1.0f);
+        m.add_f32_tensor(mp + "nextn.hnorm.weight", {kHcDim}, 1.0f);
+        m.add_f32_tensor(mp + "nextn.hc_head_norm.weight", {kHcDim}, 1.0f);
+        m.add_q8_0_tensor(mp + "nextn.hc_head_down.weight", {kHcDim, kHcLr}, ++seed);
+        m.add_q8_0_tensor(mp + "nextn.hc_head_up.weight", {kHcLr, kHcDim}, ++seed);
     }
     m.write(model_path);
 }
@@ -2679,6 +2697,519 @@ int main() {
 #endif
             }
         }
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        // 8e. Opt-in CUDA/HIP native FP16 QSA indexer idx_pool (STRATA_POLY_IDX_POOL_FP16=1, idx_dim=128):
+        //     solo --kv nvfp4 (SM80+) / q8_0 --kv-block-cache (prefill + decode + park/restore card-row round-trip +
+        //     FP32->FP16 cross-restore) and --batch 2 concurrent step (exercising d_seg_slots_ guard + seqs_f16).
+        {
+            const fs::path qwen4_idx128_path = tmp.path / "qwen4_idx128.gguf";
+            write_synthetic_qwen4_nvfp4(qwen4_idx128_path, 16, 128);
+            struct CudaIdxF16Guard {
+                explicit CudaIdxF16Guard(int mode) { Qwen4::cuda_idx_pool_fp16_override(mode); }
+                ~CudaIdxF16Guard() { Qwen4::cuda_idx_pool_fp16_override(-1); }
+            };
+            const KvFmt fmt = is_cuda_sm80 ? KvFmt::kNvfp4 : KvFmt::kQ8_0;
+            constexpr int kRing = 128, kCache = 32, kBypass = 16;
+            auto make_idx16_opts = [&](bool block_cache, int batch, bool graphs) {
+                Options o;
+                o.model = qwen4_idx128_path.string();
+                o.max_context = 512;
+                o.prompt_batch = 64;
+                o.graphs = graphs;
+                o.kv_grow = true;
+                o.batch = batch;
+                o.kv_format = fmt;
+                if (block_cache) {
+                    o.kv_resident = kRing + 4 * (kCache + kBypass);
+                    o.kv_block_cache = kCache;
+                    o.kv_block_bypass = kBypass;
+                    o.kv_stage_above = 0;
+                }
+                return o;
+            };
+            auto feed = [](Engine& e, const int32_t* ids, int n) {
+                for (int off = 0; off < n; off += 64) e.eval(ids + off, std::min(64, n - off), off + 64 >= n);
+            };
+            auto maxdiff = [](const float* a, const std::vector<float>& b) {
+                double md = 0.0;
+                for (size_t v = 0; v < b.size(); ++v) md = std::max(md, std::fabs((double) a[v] - (double) b[v]));
+                return md;
+            };
+            auto all_finite = [](const std::vector<float>& v) {
+                if (v.empty()) return false;
+                for (float x : v) if (!std::isfinite(x)) return false;
+                return true;
+            };
+
+            std::vector<int32_t> prompt_hk(160);
+            for (int i = 0; i < 160; ++i) prompt_hk[(size_t) i] = (i * 7 + 3) % 64;
+            const int32_t dec_toks[4] = {17, 29, 41, 13};
+
+            // Default OFF check before overriding
+            expect(!Qwen4::cuda_idx_pool_fp16_enabled() ||
+                   (std::getenv("STRATA_POLY_IDX_POOL_FP16") && std::getenv("STRATA_POLY_IDX_POOL_FP16")[0] == '1'),
+                   "QSA idx_pool FP16: default OFF when STRATA_POLY_IDX_POOL_FP16 is unset");
+
+            bool solo_ok = false, cross_ok = false, batch_ok = false;
+            double d_snap = -1.0, d_cross = -1.0, d_vs_f32 = -1.0, d_batch_solo = -1.0, d_batch_pair = -1.0;
+            try {
+                // FP32 baseline with --kv-block-cache
+                size_t rb_f32 = 0;
+                std::vector<uint8_t> f32_rows, f32_state;
+                std::vector<float> logits_f32;
+                {
+                    CudaIdxF16Guard g(0);
+                    auto eng = Engine::open(make_idx16_opts(/*block_cache=*/true, /*batch=*/0, /*graphs=*/true));
+                    rb_f32 = eng->row_bytes();
+                    feed(*eng, prompt_hk.data(), (int) prompt_hk.size());
+                    f32_rows.resize(prompt_hk.size() * rb_f32);
+                    f32_state.resize(eng->state_bytes());
+                    eng->save_rows(0, (int64_t) prompt_hk.size(), f32_rows.data());
+                    eng->save_state(f32_state.data());
+                    for (int32_t tok : dec_toks) eng->eval(&tok, 1, true);
+                    logits_f32.assign(eng->logits(), eng->logits() + eng->n_vocab());
+                }
+
+                // FP16 candidate: solo --kv-block-cache + park/restore + FP32->FP16 cross-restore
+                {
+                    CudaIdxF16Guard g(1);
+                    const char* cidx_env = std::getenv("STRATA_POLY_COMPACT_IDX_SAVE");
+                    const bool compact_idx_on = (cidx_env && cidx_env[0] == '1');
+                    auto eng = Engine::open(make_idx16_opts(/*block_cache=*/true, /*batch=*/0, /*graphs=*/true));
+                    const bool rb_match = (eng->row_bytes() == rb_f32);
+                    const bool rb_ok = compact_idx_on ? true : rb_match;
+                    feed(*eng, prompt_hk.data(), (int) prompt_hk.size());
+                    std::vector<uint8_t> f16_rows(prompt_hk.size() * eng->row_bytes());
+                    std::vector<uint8_t> f16_state(eng->state_bytes());
+                    eng->save_rows(0, (int64_t) prompt_hk.size(), f16_rows.data());
+                    eng->save_state(f16_state.data());
+                    for (int32_t tok : dec_toks) eng->eval(&tok, 1, true);
+                    std::vector<float> logits_f16(eng->logits(), eng->logits() + eng->n_vocab());
+
+                    // Self park/restore round-trip (FP16 -> FP32 card rows -> FP16)
+                    eng->reset();
+                    eng->load_rows(f16_rows.data(), 0, (int64_t) prompt_hk.size(), 0, (int64_t) prompt_hk.size());
+                    eng->load_state(f16_state.data(), (int64_t) prompt_hk.size());
+                    for (int32_t tok : dec_toks) eng->eval(&tok, 1, true);
+                    d_snap = maxdiff(eng->logits(), logits_f16);
+
+                    // Cross-mode restore: FP32 saved card rows -> FP16 engine (skipped if STRATA_POLY_COMPACT_IDX_SAVE=1
+                    // produced compact FP32 row width, which intentionally differs from non-compact FP16 row width).
+                    if (rb_match) {
+                        eng->reset();
+                        eng->load_rows(f32_rows.data(), 0, (int64_t) prompt_hk.size(), 0, (int64_t) prompt_hk.size());
+                        eng->load_state(f32_state.data(), (int64_t) prompt_hk.size());
+                        for (int32_t tok : dec_toks) eng->eval(&tok, 1, true);
+                        d_cross = maxdiff(eng->logits(), logits_f16);
+                        cross_ok = std::isfinite(d_cross) && d_cross < 1e-4;
+                    } else {
+                        cross_ok = compact_idx_on;
+                    }
+
+                    d_vs_f32 = maxdiff(logits_f16.data(), logits_f32);
+                    solo_ok = rb_ok && all_finite(logits_f32) && all_finite(logits_f16) &&
+                              std::isfinite(d_snap) && d_snap < 1e-4 &&
+                              std::isfinite(d_vs_f32) && d_vs_f32 < 0.5;
+                }
+
+                // FP16 candidate: --batch 2 concurrent step (ring == 0, exercises d_seg_slots_ guard + seqs_f16)
+                {
+                    CudaIdxF16Guard g(1);
+                    std::vector<int32_t> p48(48);
+                    for (int i = 0; i < 48; ++i) p48[(size_t) i] = (i * 11 + 5) % 64;
+                    std::vector<float> solo_r0;
+                    {
+                        auto solo = Engine::open(make_idx16_opts(/*block_cache=*/false, /*batch=*/0, /*graphs=*/false));
+                        solo->eval(p48.data(), (int) p48.size(), true);
+                        for (int32_t tok : dec_toks) solo->eval(&tok, 1, true);
+                        solo_r0.assign(solo->logits(), solo->logits() + solo->n_vocab());
+                    }
+                    auto eng = Engine::open(make_idx16_opts(/*block_cache=*/false, /*batch=*/2, /*graphs=*/false));
+                    eng->bind(0);
+                    eng->eval(p48.data(), (int) p48.size(), true);
+                    eng->bind(1);
+                    eng->eval(p48.data(), (int) p48.size(), true);
+                    for (int32_t tok : dec_toks) {
+                        const int seqs[2] = {0, 1};
+                        const int32_t toks[2] = {tok, tok};
+                        eng->step(seqs, toks, 2);
+                    }
+                    std::vector<float> l0(eng->logits_of(0), eng->logits_of(0) + eng->n_vocab());
+                    std::vector<float> l1(eng->logits_of(1), eng->logits_of(1) + eng->n_vocab());
+                    d_batch_solo = std::max(maxdiff(l0.data(), solo_r0), maxdiff(l1.data(), solo_r0));
+                    d_batch_pair = maxdiff(l0.data(), l1);
+                    batch_ok = all_finite(solo_r0) && all_finite(l0) && all_finite(l1) &&
+                               std::isfinite(d_batch_pair) && d_batch_pair < 1e-4 &&
+                               std::isfinite(d_batch_solo) && d_batch_solo < 1e-3;
+                }
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "  8e QSA idx_pool FP16 E2E failed: %s\n", e.what());
+            }
+            if (!(solo_ok && cross_ok && batch_ok)) {
+                std::fprintf(stderr, "  8e diag: d_snap=%.3e d_cross=%.3e d_vs_f32=%.3e d_batch_solo=%.3e d_batch_pair=%.3e\n",
+                             d_snap, d_cross, d_vs_f32, d_batch_solo, d_batch_pair);
+            }
+            expect(solo_ok, "QSA idx_pool FP16: solo block-cache prefill+decode+park/restore matches FP32 card-row contract");
+            expect(cross_ok, "QSA idx_pool FP16: FP32 saved card rows restore cleanly into FP16 idx_pool engine");
+            expect(batch_ok, "QSA idx_pool FP16: --batch 2 concurrent step matches solo FP16 logits");
+        }
+#endif
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        // 8d. Multi-sequence shared host-KV (--batch 2 --kv-block-cache 1024 --batch-mtp, pos > kBatchBlockRing):
+        //     greedy parity + close logits vs whole-VRAM baseline across NVFP4 & Q8_0 for staggered decode,
+        //     copy_seq + diverge + reset + reuse, park/restore (save_rows/load_rows), in-place load_state rewind
+        //     without reset(), and release_kv() + slot reuse.
+        {
+            const fs::path qwen4_bhk_path = tmp.path / "qwen4_batch_hk.gguf";
+            write_synthetic_qwen4_nvfp4(qwen4_bhk_path, /*idx_top_k=*/64, /*with_draft=*/true);
+            struct BhkFmt { KvFmt fmt; const char* name; };
+            std::vector<BhkFmt> bhk_fmts;
+            if (is_cuda_sm80) bhk_fmts.push_back({KvFmt::kNvfp4, "nvfp4"});
+            bhk_fmts.push_back({KvFmt::kQ8_0, "q8_0"});
+
+            const auto feed_chunks = [](Engine& e, const std::vector<int32_t>& ids) {
+                const int n = (int) ids.size();
+                for (int off = 0; off < n; off += 64)
+                    e.eval(ids.data() + off, std::min(64, n - off), off + 64 >= n);
+            };
+            const auto max_logit_diff = [](const std::vector<float>& a, const std::vector<float>& b) {
+                double md = 0.0;
+                const size_t n = std::min(a.size(), b.size());
+                for (size_t i = 0; i < n; ++i) md = std::max(md, std::fabs((double) a[i] - (double) b[i]));
+                return md;
+            };
+            std::vector<int32_t> prompt_a(1152), prompt_b(1100), prompt_c(1088);
+            for (size_t i = 0; i < prompt_a.size(); ++i) prompt_a[i] = (int32_t) ((i * 7 + 3) % 64);
+            for (size_t i = 0; i < prompt_b.size(); ++i) prompt_b[i] = (int32_t) ((i * 11 + 5) % 64);
+            for (size_t i = 0; i < prompt_c.size(); ++i) prompt_c[i] = (int32_t) ((i * 13 + 17) % 64);
+
+            // Helper: run N rounds of staggered 2-seq greedy decode with --batch-mtp (draft_many + step + keep_step).
+            struct DecTrace {
+                std::vector<int32_t> toks0, toks1;
+                std::vector<float> logits0, logits1;
+                int64_t pos0 = 0, pos1 = 0;
+                bool mtp_active = false;
+            };
+            const auto run_mtp_rounds = [&](Engine& eng, int32_t next0, int32_t next1, int rounds, DecTrace& tr) {
+                const int seqs[2] = {0, 1};
+                int32_t cur[2] = {next0, next1};
+                tr.mtp_active = eng.steps_guesses();
+                for (int r = 0; r < rounds; ++r) {
+                    int32_t guesses[2] = {-1, -1};
+                    if (tr.mtp_active) eng.draft_many(seqs, cur, 2, guesses);
+                    eng.step(seqs, cur, 2, tr.mtp_active ? guesses : nullptr);
+                    const int row0_idx = 0;
+                    const int row1_idx = (tr.mtp_active && guesses[0] >= 0) ? 2 : 1;
+                    const int32_t p0 = most_likely(eng.logits_of(row0_idx), eng.n_vocab());
+                    const int32_t p1 = most_likely(eng.logits_of(row1_idx), eng.n_vocab());
+                    int kept[2] = {1, 1};
+                    int32_t nxt[2] = {p0, p1};
+                    tr.toks0.push_back(p0);
+                    tr.toks1.push_back(p1);
+                    if (tr.mtp_active && guesses[0] >= 0 && p0 == guesses[0]) {
+                        kept[0] = 2;
+                        nxt[0] = most_likely(eng.logits_of(row0_idx + 1), eng.n_vocab());
+                        tr.toks0.push_back(nxt[0]);
+                    }
+                    if (tr.mtp_active && guesses[1] >= 0 && p1 == guesses[1]) {
+                        kept[1] = 2;
+                        nxt[1] = most_likely(eng.logits_of(row1_idx + 1), eng.n_vocab());
+                        tr.toks1.push_back(nxt[1]);
+                    }
+                    if (r + 1 == rounds) {
+                        const int last0 = row0_idx + (kept[0] - 1);
+                        const int last1 = row1_idx + (kept[1] - 1);
+                        tr.logits0.assign(eng.logits_of(last0), eng.logits_of(last0) + eng.n_vocab());
+                        tr.logits1.assign(eng.logits_of(last1), eng.logits_of(last1) + eng.n_vocab());
+                    }
+                    if (tr.mtp_active) eng.keep_step(kept);
+                    cur[0] = nxt[0];
+                    cur[1] = nxt[1];
+                }
+                eng.bind(0);
+                tr.pos0 = eng.pos();
+                eng.bind(1);
+                tr.pos1 = eng.pos();
+                eng.bind(0);
+            };
+
+            for (const BhkFmt& F : bhk_fmts) {
+                const std::string P = std::string("Batch host-KV (") + F.name + "): ";
+                const double tol = (F.fmt == KvFmt::kNvfp4) ? 1e-3 : 5e-3;
+                const auto make_bhk_opts = [&](bool hostkv) {
+                    Options o;
+                    o.model = qwen4_bhk_path.string();
+                    o.max_context = 2048;
+                    o.prompt_batch = 64;
+                    o.batch = 2;
+                    o.batch_mtp = true;
+                    o.graphs = true;
+                    o.kv_grow = true;
+                    o.kv_format = F.fmt;
+                    if (hostkv) {
+                        o.kv_block_cache = 1024;
+                        o.kv_resident = Engine::kBatchBlockRing;
+                        o.kv_block_bypass = 64;
+                        o.kv_stage_above = 0;
+                    }
+                    return o;
+                };
+
+                // 8d-1: Staggered multi-seq decode past kBatchBlockRing with --batch-mtp + CUDA graphs
+                {
+                    bool ok = false;
+                    double d0 = -1.0, d1 = -1.0;
+                    try {
+                        const auto run = [&](bool hostkv) {
+                            DecTrace tr;
+                            auto eng = Engine::open(make_bhk_opts(hostkv));
+                            eng->bind(0);
+                            feed_chunks(*eng, prompt_a);
+                            const int32_t t0 = most_likely(eng->logits(), eng->n_vocab());
+                            eng->bind(1);
+                            feed_chunks(*eng, prompt_b);
+                            const int32_t t1 = most_likely(eng->logits(), eng->n_vocab());
+                            eng->bind(0);
+                            tr.toks0.push_back(t0);
+                            tr.toks1.push_back(t1);
+                            run_mtp_rounds(*eng, t0, t1, 16, tr);
+                            return tr;
+                        };
+                        const DecTrace ref = run(false);
+                        const DecTrace got = run(true);
+                        d0 = max_logit_diff(got.logits0, ref.logits0);
+                        d1 = max_logit_diff(got.logits1, ref.logits1);
+                        ok = got.mtp_active && ref.mtp_active && got.pos0 == ref.pos0 && got.pos1 == ref.pos1 &&
+                             got.pos0 > 1152 && got.pos1 > 1100 && got.toks0 == ref.toks0 && got.toks1 == ref.toks1 &&
+                             !got.logits0.empty() && std::isfinite(got.logits0[0]) && std::isfinite(got.logits1[0]) &&
+                             d0 <= tol && d1 <= tol;
+                        if (!ok) {
+                            std::fprintf(stderr, "  8d-1 %smismatch: mtp=%d/%d pos0=%lld/%lld pos1=%lld/%lld "
+                                                 "toks0=%zu/%zu toks1=%zu/%zu d0=%g d1=%g\n",
+                                         P.c_str(), (int) got.mtp_active, (int) ref.mtp_active, (long long) got.pos0,
+                                         (long long) ref.pos0, (long long) got.pos1, (long long) ref.pos1,
+                                         got.toks0.size(), ref.toks0.size(), got.toks1.size(), ref.toks1.size(), d0, d1);
+                        }
+                    } catch (const std::exception& e) {
+                        std::fprintf(stderr, "  8d-1 %sstaggered decode failed: %s\n", P.c_str(), e.what());
+                    }
+                    expect(ok, (P + "8d-1 --batch 2 --kv-block-cache 1024 --batch-mtp matches whole-VRAM baseline past ring").c_str());
+                }
+
+                // 8d-2: copy_seq(0, 1) + diverge + reset(0) + reuse seq 0 -> zero stale cache cross-contamination
+                {
+                    bool ok = false;
+                    double d0 = -1.0, d1 = -1.0;
+                    try {
+                        const auto run = [&](bool hostkv) {
+                            DecTrace tr;
+                            auto eng = Engine::open(make_bhk_opts(hostkv));
+                            eng->bind(0);
+                            feed_chunks(*eng, prompt_a);
+                            eng->copy_seq(0, 1);
+                            const int seqs[2] = {0, 1};
+                            int32_t last0 = 1, last1 = 29;
+                            for (int r = 0; r < 8; ++r) {
+                                const int32_t feed_t[2] = {(int32_t) ((r * 3 + 1) % 64), (int32_t) ((r * 5 + 29) % 64)};
+                                eng->step(seqs, feed_t, 2);
+                                last0 = most_likely(eng->logits_of(0), eng->n_vocab());
+                                last1 = most_likely(eng->logits_of(1), eng->n_vocab());
+                            }
+                            // Reset seq 0 and reuse with completely different prompt > ring; seq 1 remains active.
+                            eng->bind(0);
+                            eng->reset();
+                            feed_chunks(*eng, prompt_c);
+                            last0 = most_likely(eng->logits(), eng->n_vocab());
+                            tr.toks0.push_back(last0);
+                            tr.toks1.push_back(last1);
+                            run_mtp_rounds(*eng, last0, last1, 10, tr);
+                            return tr;
+                        };
+                        const DecTrace ref = run(false);
+                        const DecTrace got = run(true);
+                        d0 = max_logit_diff(got.logits0, ref.logits0);
+                        d1 = max_logit_diff(got.logits1, ref.logits1);
+                        ok = got.pos0 == ref.pos0 && got.pos1 == ref.pos1 && got.toks0 == ref.toks0 &&
+                             got.toks1 == ref.toks1 && !got.logits0.empty() && std::isfinite(got.logits0[0]) &&
+                             std::isfinite(got.logits1[0]) && d0 <= tol && d1 <= tol;
+                        if (!ok) {
+                            std::fprintf(stderr, "  8d-2 %scopy/reset mismatch: pos0=%lld/%lld pos1=%lld/%lld "
+                                                 "d0=%g d1=%g\n",
+                                         P.c_str(), (long long) got.pos0, (long long) ref.pos0, (long long) got.pos1,
+                                         (long long) ref.pos1, d0, d1);
+                        }
+                    } catch (const std::exception& e) {
+                        std::fprintf(stderr, "  8d-2 %scopy_seq/reset failed: %s\n", P.c_str(), e.what());
+                    }
+                    expect(ok, (P + "8d-2 copy_seq(0,1) + diverge + reset(0) + reuse matches baseline with zero stale cache leak").c_str());
+                }
+
+                // 8d-3: save_rows/save_state (park seq 1) + clobber + reset + load_rows/load_state (restore) + continue decode
+                {
+                    bool ok = false;
+                    double d0 = -1.0, d1 = -1.0;
+                    try {
+                        const auto run = [&](bool hostkv, bool do_park_restore) {
+                            DecTrace tr;
+                            auto eng = Engine::open(make_bhk_opts(hostkv));
+                            eng->bind(0);
+                            feed_chunks(*eng, prompt_a);
+                            const int32_t t0 = most_likely(eng->logits(), eng->n_vocab());
+                            eng->bind(1);
+                            feed_chunks(*eng, prompt_b);
+                            const int32_t t1 = most_likely(eng->logits(), eng->n_vocab());
+                            if (do_park_restore) {
+                                const int64_t n1 = eng->pos();
+                                std::vector<uint8_t> rows_buf((size_t) n1 * eng->row_bytes());
+                                std::vector<uint8_t> state_buf(eng->state_bytes());
+                                eng->save_rows(0, n1, rows_buf.data());
+                                eng->save_state(state_buf.data());
+                                // Clobber seq 1 with unrelated long prompt & decode steps to exercise epoch invalidation.
+                                eng->reset();
+                                feed_chunks(*eng, prompt_c);
+                                for (int r = 0; r < 4; ++r) {
+                                    const int32_t ct = (int32_t) ((r * 7 + 2) % 64);
+                                    eng->eval(&ct, 1, true);
+                                }
+                                eng->reset();
+                                eng->load_rows(rows_buf.data(), 0, n1, 0, n1);
+                                eng->load_state(state_buf.data(), n1);
+                            }
+                            eng->bind(0);
+                            tr.toks0.push_back(t0);
+                            tr.toks1.push_back(t1);
+                            run_mtp_rounds(*eng, t0, t1, 10, tr);
+                            return tr;
+                        };
+                        const DecTrace ref = run(false, false);
+                        const DecTrace got = run(true, true);
+                        d0 = max_logit_diff(got.logits0, ref.logits0);
+                        d1 = max_logit_diff(got.logits1, ref.logits1);
+                        ok = got.pos0 == ref.pos0 && got.pos1 == ref.pos1 && got.toks0 == ref.toks0 &&
+                             got.toks1 == ref.toks1 && !got.logits0.empty() && std::isfinite(got.logits0[0]) &&
+                             std::isfinite(got.logits1[0]) && d0 <= tol && d1 <= tol;
+                        if (!ok) {
+                            std::fprintf(stderr, "  8d-3 %spark/restore mismatch: pos0=%lld/%lld pos1=%lld/%lld "
+                                                 "d0=%g d1=%g\n",
+                                         P.c_str(), (long long) got.pos0, (long long) ref.pos0, (long long) got.pos1,
+                                         (long long) ref.pos1, d0, d1);
+                        }
+                    } catch (const std::exception& e) {
+                        std::fprintf(stderr, "  8d-3 %spark/restore failed: %s\n", P.c_str(), e.what());
+                    }
+                    expect(ok, (P + "8d-3 save_rows/save_state (park) + clobber + load_rows/load_state (restore) matches baseline").c_str());
+                }
+
+                // 8d-4: in-place load_state (turn_at rewind) without reset() while sibling seq stays live
+                {
+                    bool ok = false;
+                    double d0 = -1.0, d1 = -1.0;
+                    try {
+                        const auto run = [&](bool hostkv, bool do_rewind) {
+                            DecTrace tr;
+                            auto eng = Engine::open(make_bhk_opts(hostkv));
+                            eng->bind(0);
+                            feed_chunks(*eng, prompt_a);
+                            const int64_t rewind_pos = eng->pos();
+                            std::vector<uint8_t> snap0(eng->state_bytes());
+                            if (do_rewind) eng->save_state(snap0.data());
+                            eng->bind(1);
+                            feed_chunks(*eng, prompt_b);
+                            const int32_t t1 = most_likely(eng->logits(), eng->n_vocab());
+                            if (do_rewind) {
+                                eng->bind(0);
+                                for (int r = 0; r < 40; ++r) {
+                                    const int32_t dt = (int32_t) ((r * 19 + 7) % 64);
+                                    eng->eval(&dt, 1, true);
+                                }
+                                // In-place rewind without reset(): must rebuild ring + bump epoch on seq 0 only.
+                                eng->load_state(snap0.data(), rewind_pos);
+                            }
+                            eng->bind(0);
+                            int32_t t0 = 0;
+                            for (int r = 0; r < 40; ++r) {
+                                const int32_t at = (int32_t) ((r * 23 + 11) % 64);
+                                eng->eval(&at, 1, true);
+                                t0 = most_likely(eng->logits(), eng->n_vocab());
+                            }
+                            tr.toks0.push_back(t0);
+                            tr.toks1.push_back(t1);
+                            run_mtp_rounds(*eng, t0, t1, 8, tr);
+                            return tr;
+                        };
+                        const DecTrace ref = run(false, false);
+                        const DecTrace got = run(true, true);
+                        d0 = max_logit_diff(got.logits0, ref.logits0);
+                        d1 = max_logit_diff(got.logits1, ref.logits1);
+                        ok = got.pos0 == ref.pos0 && got.pos1 == ref.pos1 && got.toks0 == ref.toks0 &&
+                             got.toks1 == ref.toks1 && !got.logits0.empty() && std::isfinite(got.logits0[0]) &&
+                             std::isfinite(got.logits1[0]) && d0 <= tol && d1 <= tol;
+                        if (!ok) {
+                            std::fprintf(stderr, "  8d-4 %sin-place rewind mismatch: pos0=%lld/%lld pos1=%lld/%lld "
+                                                 "d0=%g d1=%g\n",
+                                         P.c_str(), (long long) got.pos0, (long long) ref.pos0, (long long) got.pos1,
+                                         (long long) ref.pos1, d0, d1);
+                        }
+                    } catch (const std::exception& e) {
+                        std::fprintf(stderr, "  8d-4 %sin-place rewind failed: %s\n", P.c_str(), e.what());
+                    }
+                    expect(ok, (P + "8d-4 in-place load_state rewind without reset() matches baseline with sibling seq live").c_str());
+                }
+
+                // 8d-5: reset() + release_kv() on seq 1 + slot reuse while seq 0 stays live
+                {
+                    bool ok = false;
+                    double d0 = -1.0, d1 = -1.0;
+                    try {
+                        const auto run = [&](bool hostkv, bool do_release) {
+                            DecTrace tr;
+                            auto eng = Engine::open(make_bhk_opts(hostkv));
+                            eng->bind(0);
+                            feed_chunks(*eng, prompt_a);
+                            const int32_t t0_init = most_likely(eng->logits(), eng->n_vocab());
+                            eng->bind(1);
+                            feed_chunks(*eng, prompt_b);
+                            const int32_t t1_init = most_likely(eng->logits(), eng->n_vocab());
+                            const int seqs[2] = {0, 1};
+                            int32_t cur[2] = {t0_init, t1_init};
+                            for (int r = 0; r < 4; ++r) {
+                                eng->step(seqs, cur, 2);
+                                cur[0] = most_likely(eng->logits_of(0), eng->n_vocab());
+                                cur[1] = most_likely(eng->logits_of(1), eng->n_vocab());
+                            }
+                            eng->bind(1);
+                            eng->reset();
+                            if (do_release) (void) eng->release_kv();
+                            feed_chunks(*eng, prompt_c);
+                            cur[1] = most_likely(eng->logits(), eng->n_vocab());
+                            eng->bind(0);
+                            tr.toks0.push_back(cur[0]);
+                            tr.toks1.push_back(cur[1]);
+                            run_mtp_rounds(*eng, cur[0], cur[1], 8, tr);
+                            return tr;
+                        };
+                        const DecTrace ref = run(false, false);
+                        const DecTrace got = run(true, true);
+                        d0 = max_logit_diff(got.logits0, ref.logits0);
+                        d1 = max_logit_diff(got.logits1, ref.logits1);
+                        ok = got.pos0 == ref.pos0 && got.pos1 == ref.pos1 && got.toks0 == ref.toks0 &&
+                             got.toks1 == ref.toks1 && !got.logits0.empty() && std::isfinite(got.logits0[0]) &&
+                             std::isfinite(got.logits1[0]) && d0 <= tol && d1 <= tol;
+                        if (!ok) {
+                            std::fprintf(stderr, "  8d-5 %srelease_kv reuse mismatch: pos0=%lld/%lld pos1=%lld/%lld "
+                                                 "d0=%g d1=%g\n",
+                                         P.c_str(), (long long) got.pos0, (long long) ref.pos0, (long long) got.pos1,
+                                         (long long) ref.pos1, d0, d1);
+                        }
+                    } catch (const std::exception& e) {
+                        std::fprintf(stderr, "  8d-5 %srelease_kv reuse failed: %s\n", P.c_str(), e.what());
+                    }
+                    expect(ok, (P + "8d-5 reset() + release_kv() + slot reuse matches baseline with sibling seq live").c_str());
+                }
+            }
+        }
+#endif
     }
 
     // 9. Poly.12 Qwen4 curated draft vocab + 4-bit (Q4_0) draft head: default-OFF bit-exactness, high-ID remapping,

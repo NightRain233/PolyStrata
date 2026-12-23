@@ -2,6 +2,7 @@
 // Score V3 / V4 (monotonic uint16_t), Top-K V3 U16, STRATA_METAL_QSA_TOPK_PART_RELEASE (Apple9/M4 + Apple10),
 // and end-to-end --kv nvfp4 compatibility.
 #include "test_utils.hpp"
+#include "../src/poly/hw_topo.hpp"
 #include "../src/poly/quantized.hpp"
 #include "qwen4_kernels.hpp"
 #include "qwen4_kv_nvfp4.hpp"
@@ -1372,10 +1373,13 @@ int test_qsa_topk_part_release_and_capture_pin(g::Stream s) {
     } restore{prev_opt};
     g::metal::set_optimize(true);
 
-    // 1) Policy check: NO is_apple10() gate — honors env and override directly on Apple9/M4 and Apple10!
+    // 1) Policy check: Apple9 M4 tier default ON (when autotune ON), unmeasured Apple9 & Apple10 default OFF,
+    //    explicit env/override =0/=1 wins on both Apple9 and Apple10.
     {
-        const char* env = std::getenv("STRATA_METAL_QSA_TOPK_PART_RELEASE");
-        const bool expect_on = (env != nullptr && std::strcmp(env, "1") == 0);
+        const int env_state = md::parse_optional_bool_env("STRATA_METAL_QSA_TOPK_PART_RELEASE");
+        const bool expect_on = (env_state >= 0)
+                                   ? (env_state != 0)
+                                   : (md::metal_autotune_enabled() && md::is_apple9_m4_tier(md::hw_topo()));
         if (p::q4_metal_qsa_topk_part_release_enabled() != expect_on) {
             std::printf("[FAIL] QSA_TOPK_PART_RELEASE policy: got=%d expected=%d\n",
                         int(p::q4_metal_qsa_topk_part_release_enabled()), int(expect_on));
@@ -1517,8 +1521,67 @@ int test_qsa_policy_and_cpu_invariants() {
                md::set_qsa_prefill_v3_fast_for_test);
     check_flag("STRATA_METAL_QSA_SCORE_V3", p::q4_metal_qsa_score_v3_enabled, p::set_qsa_score_v3_for_test);
     check_flag("STRATA_METAL_QSA_SCORE_V4", md::qsa_score_v4_enabled, md::set_qsa_score_v4_for_test);
-    check_flag("STRATA_METAL_QSA_TOPK_PART_RELEASE", p::q4_metal_qsa_topk_part_release_enabled,
-               p::set_qsa_topk_part_release_for_test);
+
+    // Tier-matrix policy check for STRATA_METAL_QSA_TOPK_PART_RELEASE:
+    // Apple9 M4 (16 GiB) ON when autotune ON; M3/M4-32G/M4-Pro-20c/Apple10 OFF; AUTOTUNE=0 OFF; explicit =0/=1 wins.
+    {
+        const char* orig_env_raw = std::getenv("STRATA_METAL_QSA_TOPK_PART_RELEASE");
+        const bool had_env = orig_env_raw != nullptr;
+        const std::string orig_env = had_env ? orig_env_raw : "";
+        struct PolicyRestore {
+            bool had_env;
+            std::string orig_env;
+            ~PolicyRestore() {
+                p::set_qsa_topk_part_release_for_test(-1);
+                md::set_metal_autotune_override_for_test(-1);
+                md::set_hw_topo_override_for_test(nullptr);
+                if (had_env) setenv("STRATA_METAL_QSA_TOPK_PART_RELEASE", orig_env.c_str(), 1);
+                else unsetenv("STRATA_METAL_QSA_TOPK_PART_RELEASE");
+            }
+        } pr{had_env, orig_env};
+
+        constexpr uint64_t GiB = uint64_t(1) << 30;
+        auto make_topo = [&](bool a10, int gen, int cores, uint64_t ram_gib) {
+            md::MetalHwTopo t{};
+            t.is_apple10 = a10;
+            t.gpu_gen = gen;
+            t.gpu_cores = cores;
+            t.host_ram_bytes = ram_gib * GiB;
+            return t;
+        };
+        unsetenv("STRATA_METAL_QSA_TOPK_PART_RELEASE");
+        md::set_metal_autotune_override_for_test(1);
+
+        const md::MetalHwTopo m4_16 = make_topo(false, 16, 10, 16);
+        const md::MetalHwTopo m3_16 = make_topo(false, 15, 10, 16);
+        const md::MetalHwTopo m4_32 = make_topo(false, 16, 10, 32);
+        const md::MetalHwTopo m4_pro = make_topo(false, 16, 20, 24);
+        const md::MetalHwTopo a10_64 = make_topo(true, 17, 20, 64);
+
+        md::set_hw_topo_override_for_test(&m4_16);
+        if (!p::q4_metal_qsa_topk_part_release_enabled()) { std::printf("[FAIL] QSA_TOPK_PART_RELEASE M4-16G default ON\n"); ++bad; }
+        md::set_metal_autotune_override_for_test(0);
+        if (p::q4_metal_qsa_topk_part_release_enabled()) { std::printf("[FAIL] QSA_TOPK_PART_RELEASE AUTOTUNE=0 rollback\n"); ++bad; }
+        md::set_metal_autotune_override_for_test(1);
+        md::set_hw_topo_override_for_test(&m3_16);
+        if (p::q4_metal_qsa_topk_part_release_enabled()) { std::printf("[FAIL] QSA_TOPK_PART_RELEASE M3-16G default OFF\n"); ++bad; }
+        md::set_hw_topo_override_for_test(&m4_32);
+        if (p::q4_metal_qsa_topk_part_release_enabled()) { std::printf("[FAIL] QSA_TOPK_PART_RELEASE M4-32G default OFF\n"); ++bad; }
+        md::set_hw_topo_override_for_test(&m4_pro);
+        if (p::q4_metal_qsa_topk_part_release_enabled()) { std::printf("[FAIL] QSA_TOPK_PART_RELEASE M4-Pro-20c default OFF\n"); ++bad; }
+        md::set_hw_topo_override_for_test(&a10_64);
+        if (p::q4_metal_qsa_topk_part_release_enabled()) { std::printf("[FAIL] QSA_TOPK_PART_RELEASE A10-64G default OFF\n"); ++bad; }
+
+        setenv("STRATA_METAL_QSA_TOPK_PART_RELEASE", "1", 1);
+        if (!p::q4_metal_qsa_topk_part_release_enabled()) { std::printf("[FAIL] QSA_TOPK_PART_RELEASE explicit =1 on A10\n"); ++bad; }
+        md::set_hw_topo_override_for_test(&m4_16);
+        setenv("STRATA_METAL_QSA_TOPK_PART_RELEASE", "0", 1);
+        if (p::q4_metal_qsa_topk_part_release_enabled()) { std::printf("[FAIL] QSA_TOPK_PART_RELEASE explicit =0 on M4-16G\n"); ++bad; }
+        p::set_qsa_topk_part_release_for_test(1);
+        if (!p::q4_metal_qsa_topk_part_release_enabled()) { std::printf("[FAIL] QSA_TOPK_PART_RELEASE override(1)\n"); ++bad; }
+        p::set_qsa_topk_part_release_for_test(0);
+        if (p::q4_metal_qsa_topk_part_release_enabled()) { std::printf("[FAIL] QSA_TOPK_PART_RELEASE override(0)\n"); ++bad; }
+    }
 
     if (cpu_encode_qsa_score_u16(-0.0f, false) != 1u ||
         cpu_encode_qsa_score_u16(+0.0f, false) != 1u ||

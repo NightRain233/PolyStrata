@@ -505,10 +505,6 @@ bool df2_attn_batch_enabled() noexcept {
     return metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_ATTN_BATCH") == 1;
 }
 
-bool df2_batch_early_commit_enabled() noexcept {
-    return metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_BATCH_EARLY_COMMIT") == 1;
-}
-
 // Opt-in / rollback switches for compact draft LM head (private Planar Q6_K, TileQ6K_N8, solo A10 head).
 // (STRATA_METAL_DF2_COMPACT_HEAD is resolved inside bind_head() so non-Apple10 keeps 0 extra VRAM by default.)
 bool df2_planar_head_enabled() noexcept {
@@ -7581,7 +7577,8 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
     const bool allow_par_sel_head = (max_drafts_override > 0) || (q8_v2_mode > 0 && D > 16);
     cudaStream_t st = cs;
 
-    const bool use_kv_ring_batch = kv_fp16 && df2_batch_early_commit_enabled();
+    // Batch per-slot FP16 KV-ring scatter into 1 dispatch/layer independent of early-commit.
+    const bool use_kv_ring_batch = kv_fp16;
     if (use_kv_ring_batch && total_ctx > 0) {
         if (!ensure_batch_ctx_req(bw, err)) return false;
     }
@@ -7706,7 +7703,7 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
                         const size_t sizes[9] = {
                             kv_b, kv_b, size_t(kHd) * 4u, size_t(nn) * 4u, size_t(nn) * 128u * 4u,
                             kv_ring_b, kv_ring_b, (l == 0) ? size_t(kRing) * 8u : 0u, 4u};
-                        run_df2(kv_fp16 ? "df2_kv_ring_f16" : "df2_kv_ring", a, st,
+                        run_df2("df2_kv_ring", a, st,
                                 {uint32_t(nn), uint32_t(C.num_kv_heads), 1}, kHd,
                                 {a.p, 9, true, nullptr, modes, sizes});
                     }
