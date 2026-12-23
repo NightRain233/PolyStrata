@@ -1078,14 +1078,17 @@ public:
     using HostReclaimHook = std::function<size_t(size_t)>;
     void set_host_reclaim_hook(HostReclaimHook hook);
     /// Optional KV VRAM reclaim callback invoked before shrinking the GPU expert cache when growing KV
-    /// (e.g. evicting idle GPU-resident conversations). Takes target deficit bytes and the sequence index to protect,
-    /// returning exact KV bytes freed. Re-entrancy is guarded by `in_kv_reclaim_hook_`.
-    using KvReclaimHook = std::function<size_t(size_t need_bytes, int protect_seq)>;
+    /// (e.g. evicting idle GPU-resident conversations). Takes target deficit bytes, the primary sequence index to
+    /// protect (`-1` when none beyond active guards), and an optional array of active multi-seq participants to
+    /// protect; returns total KV bytes freed across the pipeline. Re-entrancy is guarded by `in_kv_reclaim_hook_`.
+    using KvReclaimHook =
+        std::function<size_t(size_t need_bytes, int protect_seq, const int* extra_protect, int n_extra_protect)>;
     void set_kv_reclaim_hook(KvReclaimHook hook);
     /// Optional paged BasinKV cold-pool reclaim callback invoked 1-by-1 when `reserve_cold_all()` hits `KvFull`.
-    /// Takes the sequence index to protect (`-1` when none beyond active batch/prefill guards), returning `1` if an
-    /// idle GPU sequence was evicted or `0` when none remain. Re-entrancy is guarded by `in_kv_reclaim_hook_`.
-    using PagedKvReclaimHook = std::function<size_t(int protect_seq)>;
+    /// Takes the primary sequence index to protect (`-1` when none beyond active guards) and an optional array of
+    /// active multi-seq participants to protect; returning `1` if an idle GPU sequence was evicted or `0` when none
+    /// remain. Re-entrancy is guarded by `in_kv_reclaim_hook_`.
+    using PagedKvReclaimHook = std::function<size_t(int protect_seq, const int* extra_protect, int n_extra_protect)>;
     void set_paged_kv_reclaim_hook(PagedKvReclaimHook hook);
     bool uses_mapped_cold_experts() const { return soft_mmap_ || (next_ && next_->uses_mapped_cold_experts()); }
     static int metal_auto_window(int default_window, bool has_recurrent, bool partial_cache, bool auto_enabled) {
@@ -3853,9 +3856,17 @@ protected:
 
 private:
     struct KvReclaimScope;
+    struct ActiveProtectScope;
+    Engine* root_ = this;
     KvReclaimHook kv_reclaim_hook_;
     PagedKvReclaimHook paged_kv_reclaim_hook_;
     bool in_kv_reclaim_hook_ = false;
+    size_t stage_kv_reclaimed_bytes_ = 0;
+    std::vector<int> active_protect_seqs_;
+    Engine& pipeline_root() noexcept { return root_ ? *root_ : *this; }
+    const Engine& pipeline_root() const noexcept { return root_ ? *root_ : *this; }
+    bool has_kv_reclaim_hook() const noexcept { return (bool) pipeline_root().kv_reclaim_hook_; }
+    size_t invoke_kv_reclaim_hook(size_t need_bytes, int protect_seq);
     void reserve_cold_all_with_reclaim(const int* seqs, const int* tokens, int n, int protect_seq);
     void recompute_outside_bytes() noexcept;
     void refresh_stage_uncached(size_t ram_avail = 0, size_t ram_headroom = 0);

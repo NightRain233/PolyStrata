@@ -17525,6 +17525,7 @@ struct MultiSeqFakeEngine {
     int64_t release_kv_calls = 0;
     int64_t eval_tokens = 0;
     bool throw_on_reset = false;
+    bool throw_on_save_rows = false;
     std::function<void()> on_release_kv_hook;
 
     explicit MultiSeqFakeEngine(int n = 7) : n_seqs(n), seqs((size_t) n) {}
@@ -17578,6 +17579,7 @@ struct MultiSeqFakeEngine {
     }
     size_t row_bytes() const { return 16; }
     void save_rows(int64_t first, int64_t n, uint8_t* dst) const {
+        if (throw_on_save_rows) throw std::runtime_error("injected save_rows error");
         const SeqState& q = seqs[(size_t) cur_seq];
         check(first >= 0 && first + n <= (int64_t) q.a.size(), "MultiSeqFakeEngine::save_rows bounds");
         ++save_rows_calls;
@@ -18358,6 +18360,166 @@ void multi_resident_gpu_seq_pool_tests() {
         check(eng.bind_calls == 0 && eng.save_rows_calls == 1 && kept.parked() == 1,
               "multi-8: legacy mode parks A to RAM and never binds other sequences");
         check(kept.evict_idle_gpu_for_vram(SIZE_MAX, 0) == 0, "multi-8: GPU reclaim is a no-op when disabled");
+    }
+
+    // 9. Multi-seq extra_protect mask protects empty Tier -1 padding sequences (step_batch) and active participants.
+    {
+        MultiSeqFakeEngine eng(5);
+        CacheOptions o;
+        o.checkpoints = 4;
+        o.every = 512;
+        o.park_mib = 64;
+        o.park_slots = 4;
+        o.park_min = 256;
+        o.gpu_resident_max = 5;
+        Conversations<MultiSeqFakeEngine> kept(eng, o);
+
+        std::vector<int32_t> a = text(960, 400);
+        std::vector<int32_t> b = text(961, 400);
+        std::vector<int32_t> c = text(962, 400);
+        check(ask_multi(eng, kept, a, 2) == 0, "multi-9: A resident");
+        const int seq_a = kept.cur_gpu_seq();
+        check(ask_multi(eng, kept, b, 2) == 0, "multi-9: B resident");
+        const int seq_b = kept.cur_gpu_seq();
+        check(ask_multi(eng, kept, c, 2) == 0, "multi-9: C resident");
+        const int seq_c = kept.cur_gpu_seq();
+
+        // Simulate two empty FREE/unlocked sequences that still hold grown KV (e.g. step_batch padding seq + idle seq).
+        int pad_seq = -1, idle_empty_seq = -1;
+        for (int s = 0; s < 5; ++s) {
+            if (s == seq_a || s == seq_b || s == seq_c) continue;
+            if (pad_seq < 0) pad_seq = s;
+            else idle_empty_seq = s;
+        }
+        check(pad_seq >= 0 && idle_empty_seq >= 0, "multi-9: two unused physical sequences available");
+        eng.seqs[(size_t) pad_seq].kv_bytes = 64u << 20;
+        eng.seqs[(size_t) idle_empty_seq].kv_bytes = 32u << 20;
+
+        // Protect {seq_a, pad_seq} via extra_protect while asking to reclaim everything else.
+        const int extra_prot[2] = {seq_a, pad_seq};
+        const size_t freed = kept.evict_idle_gpu_for_vram(
+            SIZE_MAX, /*protect_seq=*/-1, /*release_kv=*/true, /*allow_park_to_ram=*/false, extra_prot, 2);
+        check(freed > 0, "multi-9: VRAM reclaim freed unprotected empty + idle sequences");
+        check(eng.seqs[(size_t) pad_seq].kv_bytes == (64u << 20),
+              "multi-9: protected empty Tier -1 padding seq NOT unmapped");
+        check(eng.seqs[(size_t) idle_empty_seq].kv_bytes == 0,
+              "multi-9: unprotected empty Tier -1 seq WAS reaped");
+        check(eng.holds_seq(seq_a, a), "multi-9: protected seq_a stayed intact on GPU");
+        check(eng.seqs[(size_t) seq_b].at == 0 && eng.seqs[(size_t) seq_c].at == 0,
+              "multi-9: unprotected seq_b and seq_c were evicted");
+
+        // Re-populate seq_b and verify extra_protect also protects it during paged-pool eviction.
+        check(ask_multi(eng, kept, b, 2) == 0, "multi-9: B reloaded");
+        const int seq_b2 = kept.cur_gpu_seq();
+        const int extra_paged[2] = {seq_a, seq_b2};
+        check(kept.evict_idle_gpu_for_paged_pool(/*protect_seq=*/-1, SIZE_MAX, /*allow_park_to_ram=*/false,
+                                                 extra_paged, 2) == 0,
+              "multi-9: paged-pool reclaim respects extra_protect for all active participants");
+        check(eng.holds_seq(seq_a, a) && eng.holds_seq(seq_b2, b),
+              "multi-9: both extra_protect sequences survived paged-pool reclaim");
+    }
+
+    // 10. acquire_seq_for_bco() exception safety when Tier 2 park() throws inside save_rows().
+    {
+        MultiSeqFakeEngine eng(3);
+        CacheOptions o;
+        o.checkpoints = 4;
+        o.every = 512;
+        o.park_mib = 64;
+        o.park_slots = 4;
+        o.park_min = 256;
+        o.gpu_resident_max = 3;
+        Conversations<MultiSeqFakeEngine> kept(eng, o);
+
+        std::vector<int32_t> a = text(970, 600);
+        std::vector<int32_t> b = text(971, 600);
+        std::vector<int32_t> c = text(972, 600);
+        ask_multi(eng, kept, a, 2);
+        const int seq_a = kept.cur_gpu_seq();
+        ask_multi(eng, kept, b, 2);
+        const int seq_b = kept.cur_gpu_seq();
+        ask_multi(eng, kept, c, 2);
+        const int seq_c = kept.cur_gpu_seq();
+        check(seq_a != seq_b && seq_b != seq_c && seq_a != seq_c, "multi-10: all 3 sequences occupied");
+
+        eng.throw_on_save_rows = true;
+        bool threw = false;
+        try {
+            (void) kept.acquire_seq_for_bco({seq_c});
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        eng.throw_on_save_rows = false;
+        check(threw, "multi-10: injected save_rows exception propagated out of acquire_seq_for_bco");
+        check(kept.cur_gpu_seq() == seq_c && eng.bound() == seq_c,
+              "multi-10: cur_gpu_seq and engine bound restored cleanly after park() exception");
+        check(eng.holds_seq(seq_a, a) && eng.holds_seq(seq_b, b) && eng.holds_seq(seq_c, c),
+              "multi-10: all 3 conversations remain intact after failed BCO park");
+        // Retry succeeds without leaked locks (and parks seq_a cleanly).
+        const int bco_s = kept.acquire_seq_for_bco({seq_c});
+        check(bco_s == seq_a, "multi-10: retry acquires LRU seq_a cleanly after exception rollback");
+        kept.drop_gpu_seq(bco_s);
+    }
+
+    // 11. Abandoned BCOK (`bco_pending`) Tier 3 reclaim, lock_gen invalidation, and activate_bco_slot() protection.
+    {
+        MultiSeqFakeEngine eng(3);
+        CacheOptions o;
+        o.checkpoints = 4;
+        o.every = 512;
+        o.park_mib = 64;
+        o.park_slots = 4;
+        o.park_min = 256;
+        o.gpu_resident_max = 3;
+        Conversations<MultiSeqFakeEngine> kept(eng, o);
+
+        std::vector<int32_t> a = text(980, 400);
+        std::vector<int32_t> b = text(981, 400);
+        std::vector<int32_t> bco_toks = text(982, 350);
+        ask_multi(eng, kept, a, 2);
+        const int seq_a = kept.cur_gpu_seq();
+        ask_multi(eng, kept, b, 2);
+        const int seq_b = kept.cur_gpu_seq();
+
+        const int bco_s = kept.acquire_seq_for_bco({seq_a, seq_b});
+        check(bco_s >= 0 && bco_s != seq_a && bco_s != seq_b, "multi-11: acquired third seq for BCO");
+        eng.bind(bco_s);
+        eng.eval(bco_toks.data(), (int64_t) bco_toks.size());
+        eng.bind(kept.cur_gpu_seq());
+        const uint64_t gen1 = kept.gpu_seq_lock_gen(bco_s);
+        kept.mark_bco_pending(bco_s, bco_toks);
+        check(gen1 != 0 && kept.is_bco_token_valid(bco_s, gen1),
+              "multi-11: bco_pending token valid immediately after mark_bco_pending");
+
+        // Reclaiming small bytes protects seq_b, evicts regular idle seq_a FIRST, leaving bco_pending intact.
+        const size_t need_a = eng.seqs[(size_t) seq_a].kv_bytes;
+        const size_t freed1 = kept.evict_idle_gpu_for_vram(need_a, seq_b, /*release_kv=*/true, /*allow_park_to_ram=*/false);
+        check(freed1 >= need_a && eng.seqs[(size_t) seq_a].at == 0,
+              "multi-11: regular idle seq_a evicted before bco_pending");
+        check(kept.is_bco_token_valid(bco_s, gen1) && eng.holds_seq(bco_s, bco_toks),
+              "multi-11: bco_pending untouched while regular idle victim sufficed");
+
+        // With no regular idle victims left, Tier 3 reclaims abandoned bco_pending and invalidates gen1.
+        const size_t freed2 = kept.evict_idle_gpu_for_vram(SIZE_MAX, seq_b, /*release_kv=*/true, /*allow_park_to_ram=*/false);
+        check(freed2 > 0 && !kept.is_bco_token_valid(bco_s, gen1) && eng.seqs[(size_t) bco_s].at == 0,
+              "multi-11: Tier 3 reclaimed abandoned bco_pending and invalidated stale lock_gen");
+
+        // Active batch slot (after activate_bco_slot) is NEVER reclaimed even when no other victims remain.
+        const int bco_s2 = kept.acquire_seq_for_bco({seq_b});
+        check(bco_s2 >= 0 && bco_s2 != seq_b, "multi-11: acquired seq for activated BCO slot");
+        eng.bind(bco_s2);
+        eng.eval(bco_toks.data(), (int64_t) bco_toks.size());
+        eng.bind(kept.cur_gpu_seq());
+        const uint64_t gen2 = kept.gpu_seq_lock_gen(bco_s2);
+        kept.mark_bco_pending(bco_s2, bco_toks);
+        kept.activate_bco_slot(bco_s2);
+        check(kept.evict_idle_gpu_for_vram(SIZE_MAX, seq_b, /*release_kv=*/true, /*allow_park_to_ram=*/false) == 0,
+              "multi-11: activated BCO slot is never reclaimed by VRAM pressure");
+        check(kept.evict_idle_gpu_for_paged_pool(seq_b, SIZE_MAX, /*allow_park_to_ram=*/false) == 0,
+              "multi-11: activated BCO slot is never reclaimed by paged-pool pressure");
+        check(kept.is_bco_token_valid(bco_s2, gen2) && eng.holds_seq(bco_s2, bco_toks),
+              "multi-11: activated BCO slot remains locked and intact");
+        kept.drop_gpu_seq(bco_s2);
     }
 }
 

@@ -3093,6 +3093,8 @@ public:
         const size_t locked_idx = cur_;
         const int locked_seq = slots_[locked_idx].gpu_seq;
         slots_[locked_idx].batch_locked = true;
+        slots_[locked_idx].bco_pending = false;
+        slots_[locked_idx].lock_gen = ++next_lock_gen_;
         slots_[locked_idx].yielded_unread = 0;
         slots_[locked_idx].stamp = ++clock_;
         cur_fresh_ = false;
@@ -3148,6 +3150,8 @@ public:
         }
         slots_[idx].seq = std::move(held);
         slots_[idx].batch_locked = false;
+        slots_[idx].bco_pending = false;
+        slots_[idx].lock_gen = 0;
         slots_[idx].incomplete = incomplete;
         slots_[idx].yielded_unread = 0;
         slots_[idx].stamp = ++clock_;
@@ -3249,13 +3253,14 @@ public:
             }
         }
         size_t victim_idx = slots_.size();
-        int victim_tier = 3;
+        int victim_tier = 4;
         if (chosen < 0) {
             const int64_t short_lim = std::min(o_.park_min, kProtectedLongTokens);
             for (size_t i = 0; i < slots_.size(); ++i) {
                 const Slot& sl = slots_[i];
-                if (sl.gpu_seq < 0 || sl.batch_locked || is_excluded(sl.gpu_seq)) continue;
-                const int tier = sl.ephemeral ? 0 : (len(sl) < short_lim ? 1 : 2);
+                if (sl.gpu_seq < 0 || is_excluded(sl.gpu_seq)) continue;
+                if (sl.batch_locked && !sl.bco_pending) continue;
+                const int tier = sl.bco_pending ? 3 : (sl.ephemeral ? 0 : (len(sl) < short_lim ? 1 : 2));
                 if (tier < victim_tier ||
                     (tier == victim_tier && (victim_idx == slots_.size() || sl.stamp < slots_[victim_idx].stamp))) {
                     victim_tier = tier;
@@ -3334,8 +3339,46 @@ public:
         e_.reset();
 
         slots_[bco_idx].batch_locked = true;
+        slots_[bco_idx].bco_pending = false;
+        slots_[bco_idx].lock_gen = ++next_lock_gen_;
         slots_[bco_idx].stamp = ++clock_;
         return chosen;
+    }
+    /// Current lock generation token for `gpu_seq` (0 when not `batch_locked` or out of range).
+    uint64_t gpu_seq_lock_gen(int gpu_seq) const {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        if (gpu_seq < 0 || gpu_seq >= max_gpu_seqs_) return 0;
+        const size_t idx = seq_owner_[(size_t) gpu_seq];
+        if (idx >= slots_.size() || !slots_[idx].batch_locked) return 0;
+        return slots_[idx].lock_gen;
+    }
+    /// True iff `gpu_seq` is still `batch_locked` under the exact lock generation `gen`.
+    bool is_bco_token_valid(int gpu_seq, uint64_t gen) const {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        if (gen == 0 || gpu_seq < 0 || gpu_seq >= max_gpu_seqs_) return false;
+        const size_t idx = seq_owner_[(size_t) gpu_seq];
+        return idx < slots_.size() && slots_[idx].batch_locked && slots_[idx].lock_gen == gen;
+    }
+    /// Mark a finished `BCOK` slot as pending follower `BGEN` consumption (reclaimable as Tier 3 last resort
+    /// if abandoned before `BGEN` arrives).
+    void mark_bco_pending(int gpu_seq, std::vector<int32_t> held) {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        if (gpu_seq < 0 || gpu_seq >= max_gpu_seqs_) return;
+        const size_t idx = seq_owner_[(size_t) gpu_seq];
+        if (idx >= slots_.size() || !slots_[idx].batch_locked) return;
+        slots_[idx].seq = std::move(held);
+        slots_[idx].prompt = len(slots_[idx]);
+        slots_[idx].bco_pending = true;
+        slots_[idx].stamp = ++clock_;
+    }
+    /// Transition a `bco_pending` slot into active batch decode (`bco_pending = false`, non-evictable).
+    void activate_bco_slot(int gpu_seq) {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        if (gpu_seq < 0 || gpu_seq >= max_gpu_seqs_) return;
+        const size_t idx = seq_owner_[(size_t) gpu_seq];
+        if (idx >= slots_.size() || !slots_[idx].batch_locked) return;
+        slots_[idx].bco_pending = false;
+        slots_[idx].stamp = ++clock_;
     }
     /// Prepare a fresh GPU sequence on `cur_` before `from_slot()` copies an active batch slot into it,
     /// avoiding clobbering unrelated GPU-resident conversations.
@@ -3398,16 +3441,26 @@ public:
         Conversations& convs_;
         int prev_ = -1;
     };
-    /// Evict idle GPU-resident conversations (Tier 1 ephemeral -> Tier 2 short -> Tier 3 LRU) to reclaim
-    /// KV VRAM before shrinking the GPU expert cache. Never touches `protect_seq`, `protected_gpu_seq_`,
-    /// `batch_locked`, or `loading_slot_`. When `allow_park_to_ram` is true (discrete GPUs with separate Host RAM),
-    /// Tier 2 long victims are parked to Host RAM before resetting/releasing their GPU sequence; when false (unified
-    /// memory), victims are dropped directly. Returns exact KV bytes released via `release_kv()`.
+    /// Evict idle GPU-resident conversations (Tier -1 empty/FREE -> Tier 0 ephemeral -> Tier 1 short -> Tier 2 LRU ->
+    /// Tier 3 last-resort abandoned `bco_pending`) to reclaim KV VRAM before shrinking the GPU expert cache. Never
+    /// touches `protect_seq`, `protected_gpu_seq_`, `extra_protect[0..n_extra_protect-1]`, active `batch_locked`, or
+    /// `loading_slot_`. When `allow_park_to_ram` is true (discrete GPUs with separate Host RAM), Tier 2 long victims
+    /// are parked to Host RAM before resetting/releasing their GPU sequence; when false (unified memory), victims are
+    /// dropped directly. Returns exact KV bytes released via `release_kv()`.
     size_t evict_idle_gpu_for_vram(size_t need_bytes, int protect_seq, bool release_kv = true,
-                                   bool allow_park_to_ram = false) {
+                                   bool allow_park_to_ram = false, const int* extra_protect = nullptr,
+                                   int n_extra_protect = 0) {
         std::lock_guard<std::recursive_mutex> lk(m_);
         if (reclaiming_gpu_kv_ || ephemeral_guard_ || kv_reclaim_suppressed_ > 0 || !multi_gpu_enabled()) return 0;
         ScopedValueGuard reclaim_guard(reclaiming_gpu_kv_, true);
+
+        const auto is_protected = [&](int s) -> bool {
+            if (s == protect_seq || s == protected_gpu_seq_) return true;
+            for (int i = 0; i < n_extra_protect; ++i) {
+                if (extra_protect[i] == s) return true;
+            }
+            return false;
+        };
 
         int orig_bound = active_seq_;
         if constexpr (detail::HasMultiSeqApi<E>::value) orig_bound = e_.bound();
@@ -3442,7 +3495,7 @@ public:
         if (release_kv) {
             for (int s = 0; s < max_gpu_seqs_; ++s) {
                 if (need_bytes > 0 && freed >= need_bytes) break;
-                if (s == protect_seq || s == protected_gpu_seq_) continue;
+                if (is_protected(s)) continue;
                 const size_t owner = seq_owner_[(size_t) s];
                 if (owner < slots_.size()) {
                     if (slots_[owner].batch_locked || !slots_[owner].seq.empty() || owner == loading_slot_) continue;
@@ -3483,8 +3536,12 @@ public:
         const int64_t short_lim = std::min(o_.park_min, kProtectedLongTokens);
         for (size_t i = 0; i < slots_.size(); ++i) {
             const Slot& sl = slots_[i];
-            if (sl.gpu_seq < 0 || sl.batch_locked || sl.seq.empty()) continue;
-            if (sl.gpu_seq == protect_seq || sl.gpu_seq == protected_gpu_seq_ || i == loading_slot_) continue;
+            if (sl.gpu_seq < 0 || i == loading_slot_ || is_protected(sl.gpu_seq)) continue;
+            if (sl.batch_locked) {
+                if (sl.bco_pending) victims.push_back({sl.gpu_seq, 3, sl.stamp});
+                continue;
+            }
+            if (sl.seq.empty()) continue;
             const int tier = sl.ephemeral ? 0 : (len(sl) < short_lim ? 1 : 2);
             victims.push_back({sl.gpu_seq, tier, sl.stamp});
         }
@@ -3534,16 +3591,25 @@ public:
         }
         return freed;
     }
-    /// Evict up to `max_evict` idle non-locked GPU-resident conversations (Tier 1 ephemeral -> Tier 2 short ->
-    /// Tier 3 LRU, excluding `protect_seq` / `protected_gpu_seq_` / `loading_slot_`) to free paged BasinKV
-    /// cold-pool blocks. Parks eligible Tier 2 long conversations to Host RAM first when `allow_park_to_ram` is true.
-    /// Returns number of idle GPU sequences evicted.
-    size_t evict_idle_gpu_for_paged_pool(int protect_seq, size_t max_evict = SIZE_MAX, bool allow_park_to_ram = true) {
+    /// Evict up to `max_evict` idle non-locked GPU-resident conversations (Tier 0 ephemeral -> Tier 1 short ->
+    /// Tier 2 LRU -> Tier 3 last-resort `bco_pending`, excluding `protect_seq` / `protected_gpu_seq_` /
+    /// `extra_protect` / `loading_slot_`) to free paged BasinKV cold-pool blocks. Parks eligible Tier 2 long
+    /// conversations to Host RAM first when `allow_park_to_ram` is true. Returns number of GPU sequences evicted.
+    size_t evict_idle_gpu_for_paged_pool(int protect_seq, size_t max_evict = SIZE_MAX, bool allow_park_to_ram = true,
+                                         const int* extra_protect = nullptr, int n_extra_protect = 0) {
         std::lock_guard<std::recursive_mutex> lk(m_);
         if (max_evict == 0 || reclaiming_gpu_kv_ || ephemeral_guard_ || kv_reclaim_suppressed_ > 0 || !multi_gpu_enabled())
             return 0;
         ScopedValueGuard reclaim_guard(reclaiming_gpu_kv_, true);
         drain_pending_kv_cow_releases_locked();
+
+        const auto is_protected = [&](int s) -> bool {
+            if (s == protect_seq || s == protected_gpu_seq_) return true;
+            for (int i = 0; i < n_extra_protect; ++i) {
+                if (extra_protect[i] == s) return true;
+            }
+            return false;
+        };
 
         struct Victim {
             int gpu_seq;
@@ -3554,8 +3620,12 @@ public:
         const int64_t short_lim = std::min(o_.park_min, kProtectedLongTokens);
         for (size_t i = 0; i < slots_.size(); ++i) {
             const Slot& sl = slots_[i];
-            if (sl.gpu_seq < 0 || sl.batch_locked || sl.seq.empty()) continue;
-            if (sl.gpu_seq == protect_seq || sl.gpu_seq == protected_gpu_seq_ || i == loading_slot_) continue;
+            if (sl.gpu_seq < 0 || i == loading_slot_ || is_protected(sl.gpu_seq)) continue;
+            if (sl.batch_locked) {
+                if (sl.bco_pending) victims.push_back({sl.gpu_seq, 3, sl.stamp});
+                continue;
+            }
+            if (sl.seq.empty()) continue;
             const int tier = sl.ephemeral ? 0 : (len(sl) < short_lim ? 1 : 2);
             victims.push_back({sl.gpu_seq, tier, sl.stamp});
         }
@@ -3603,10 +3673,12 @@ public:
         }
         return evicted;
     }
-    /// Evict a single idle non-locked GPU-resident conversation (Tier 1 -> Tier 2 -> Tier 3 LRU) to free paged
-    /// BasinKV cold-pool blocks 1-by-1 inside `Engine::reserve_cold_all_with_reclaim()`. Returns 1 if evicted, else 0.
-    size_t evict_one_idle_gpu_for_paged_pool(int protect_seq) {
-        return evict_idle_gpu_for_paged_pool(protect_seq, /*max_evict=*/1, /*allow_park_to_ram=*/true);
+    /// Evict a single idle non-locked GPU-resident conversation (Tier 0 -> Tier 1 -> Tier 2 LRU -> Tier 3 `bco_pending`)
+    /// to free paged BasinKV cold-pool blocks 1-by-1 inside `Engine::reserve_cold_all_with_reclaim()`. Returns 1 or 0.
+    size_t evict_one_idle_gpu_for_paged_pool(int protect_seq, const int* extra_protect = nullptr,
+                                             int n_extra_protect = 0) {
+        return evict_idle_gpu_for_paged_pool(protect_seq, /*max_evict=*/1, /*allow_park_to_ram=*/true,
+                                             extra_protect, n_extra_protect);
     }
 
 private:
@@ -3646,7 +3718,9 @@ private:
         uint64_t stamp = 0;
         bool ephemeral = false;         // true for prefill_only resident="cache" warmups: never parked on switch
         int gpu_seq = -1;               // -1: RAM-parked or empty; 0..max_gpu_seqs_-1: live in engine on gpu_seq
-        bool batch_locked = false;      // true: owned by active BGEN or staged BCO; never resumed in-place or evicted
+        bool batch_locked = false;      // true: owned by active BGEN or staged BCO; never resumed in-place
+        bool bco_pending = false;       // true: finished BCOK waiting for follower BGEN (Tier 3 last-resort reclaimable)
+        uint64_t lock_gen = 0;          // monotonic token identifying this batch_locked ownership generation
         int64_t yielded_unread = 0;     // original unread count for BYIELD preemption when staying GPU-resident
     };
     struct DiskConvEntry {
@@ -6703,6 +6777,8 @@ private:
         }
         slots_[idx].gpu_seq = -1;
         slots_[idx].batch_locked = false;
+        slots_[idx].bco_pending = false;
+        slots_[idx].lock_gen = 0;
         slots_[idx].yielded_unread = 0;
     }
 
@@ -6718,6 +6794,8 @@ private:
         move_slot_into(slots_[idx], std::move(in));
         slots_[idx].gpu_seq = s;
         slots_[idx].batch_locked = false;
+        slots_[idx].bco_pending = false;
+        slots_[idx].lock_gen = 0;
         if (s >= 0 && (size_t) s < seq_owner_.size()) seq_owner_[(size_t) s] = idx;
     }
 
@@ -8270,6 +8348,7 @@ private:
     int64_t last_resumed_yielded_unread_ = 0;
     bool reclaiming_gpu_kv_ = false;
     int protected_gpu_seq_ = -1;
+    uint64_t next_lock_gen_ = 0;
 };
 
 }  // namespace strata::poly

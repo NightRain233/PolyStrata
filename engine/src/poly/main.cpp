@@ -905,11 +905,14 @@ struct Session {
                 // Discrete GPU: Host RAM is separate from VRAM, so Tier 2 long victims park cleanly to RAM.
                 constexpr bool kParkOnVramReclaim = true;
 #endif
-                eng->set_kv_reclaim_hook([&convs](size_t need, int protect_seq) {
-                    return convs.evict_idle_gpu_for_vram(need, protect_seq, /*release_kv=*/true, kParkOnVramReclaim);
+                eng->set_kv_reclaim_hook([&convs](size_t need, int protect_seq, const int* extra_protect,
+                                                  int n_extra_protect) {
+                    return convs.evict_idle_gpu_for_vram(need, protect_seq, /*release_kv=*/true, kParkOnVramReclaim,
+                                                         extra_protect, n_extra_protect);
                 });
-                eng->set_paged_kv_reclaim_hook([&convs](int protect_seq) {
-                    return convs.evict_one_idle_gpu_for_paged_pool(protect_seq);
+                eng->set_paged_kv_reclaim_hook([&convs](int protect_seq, const int* extra_protect,
+                                                        int n_extra_protect) {
+                    return convs.evict_one_idle_gpu_for_paged_pool(protect_seq, extra_protect, n_extra_protect);
                 });
             }
         }
@@ -2833,6 +2836,8 @@ struct Slot {
     std::vector<int32_t> held;      // what its sequence has read: the prompt and the tokens fed since
     std::vector<float> first;       // a prompt read ahead (BCO), all of it: the logits its first token is picked from
     int64_t co_reused = 0;          // shared-prefix tokens forked into this slot during BCO (0 for fresh start_pos=0 BCO)
+    uint64_t bco_lock_gen = 0;      // monotonic Conversations::Slot::lock_gen when holding a BCOK-pending seq
+    Clock::time_point bcok_at{};    // timestamp when BCOK was emitted (for stale abandoned BCOK unlock)
     int64_t yielded_unread = 0;     // original unread length before BYIELD preemption (preserves prefill bias gate)
     uint64_t origin_lineage = 0;    // non-zero only when copied from seq 0 via copy_seq (never BCO)
     int64_t origin_prompt = -1;     // pre-batch prompt boundary when copied from seq 0
@@ -4115,7 +4120,38 @@ int serve(Session& ss) {
             sl.first.clear();
         }
     };
+    const auto validate_bcok_slot = [&](size_t b) {
+        if (!ss.kept.multi_gpu_enabled() || b >= slots.size()) return;
+        Slot& sl = slots[b];
+        if (!sl.active && sl.bco_lock_gen != 0 && !ss.kept.is_bco_token_valid(sl.seq, sl.bco_lock_gen)) {
+            sl = Slot{};
+        }
+    };
+    const auto unlock_bcok_slot = [&](size_t b) {
+        validate_bcok_slot(b);
+        if (!ss.kept.multi_gpu_enabled() || b >= slots.size()) return;
+        Slot& sl = slots[b];
+        if (!sl.active && sl.seq >= 0 && !sl.first.empty()) {
+            const int seq = sl.seq;
+            std::vector<int32_t> held = std::move(sl.held);
+            sl = Slot{};
+            ss.kept.unlock_from_batch(seq, std::move(held), /*incomplete=*/false);
+        }
+    };
+    const auto reclaim_stale_bcok_slots = [&]() {
+        if (!ss.kept.multi_gpu_enabled()) return;
+        constexpr double kBcokStaleMs = 5000.0;
+        for (size_t b = 0; b < slots.size(); ++b) {
+            validate_bcok_slot(b);
+            Slot& sl = slots[b];
+            if (!sl.active && sl.seq >= 0 && !sl.first.empty() && sl.bco_lock_gen != 0 &&
+                ms_since(sl.bcok_at) >= kBcokStaleMs) {
+                unlock_bcok_slot(b);
+            }
+        }
+    };
     const auto end_slot = [&](size_t b, const char* fin = "length") {
+        validate_bcok_slot(b);
         Slot& sl = slots[b];
         const int seq = slot_seq(b);
         if (sl.active) emit_bdone(b, sl, fin);
@@ -4166,6 +4202,7 @@ int serve(Session& ss) {
             }
             size_t matched_b = slots.size();
             for (size_t b = 0; b < slots.size(); ++b) {
+                validate_bcok_slot(b);
                 if (slots[b].seq == q) {
                     matched_b = b;
                     break;
@@ -6354,6 +6391,7 @@ int serve(Session& ss) {
         ss.drain_completed_prefix_saves();
         size_t best = slots.size(), most = (size_t) std::max<int64_t>(0, ss.kept.max_reach(ids, allow_exact));
         for (size_t b = 0; b < slots.size(); ++b) {
+            validate_bcok_slot(b);
             if (slot_seq(b) < 0) continue;
             const std::vector<int32_t>& h = slots[b].held;
             if (!h.empty() && h.size() < ids.size() && common(h) == h.size() && h.size() > most) best = b, most = h.size();
@@ -6506,7 +6544,10 @@ int serve(Session& ss) {
                  return !(b >= 0 && b < (int) slots.size() && b == admit);
              })) {
             const int b = std::atoi(l.c_str() + 6);
-            if (b >= 0 && b < (int) slots.size() && slots[(size_t) b].active) slots[(size_t) b].stop = true;
+            if (b >= 0 && b < (int) slots.size()) {
+                if (slots[(size_t) b].active) slots[(size_t) b].stop = true;
+                else if (ss.kept.multi_gpu_enabled() && !slots[(size_t) b].first.empty()) unlock_bcok_slot((size_t) b);
+            }
         }
     };
     const auto trace_prefill_chunk = [&](int64_t at, int64_t total) {
@@ -6613,6 +6654,7 @@ int serve(Session& ss) {
         std::string line;
         if (!writing()) {
             if (!lines.pop_for(line, 250.0)) {
+                reclaim_stale_bcok_slots();
                 ss.drain_completed_prefix_saves();
                 ss.maybe_shrink_host_ram(false);
                 if (engine.mind_vram_idle([&]() { return lines.has_waiting(); }, 1)) {
@@ -6623,6 +6665,7 @@ int serve(Session& ss) {
             }
         } else if (!lines.try_pop(line) && !(co_due > 0 && lines.pop_for(line, kCoWaitMs))) {
             co_due = 0;   // (they stopped coming: the slots go on)
+            reclaim_stale_bcok_slots();
             if (!step(/*prefill_seq=*/-1)) return 1;
             ss.maybe_shrink_host_ram(false);
             continue;
@@ -6684,7 +6727,10 @@ int serve(Session& ss) {
         // other engine only; this one reads it to its end.
         if (line.rfind("BSTOP ", 0) == 0) {   // (for an idle slot: dropped; its admission starts it afresh)
             const int b = std::atoi(line.c_str() + 6);
-            if (b >= 0 && b < (int) slots.size() && slots[(size_t) b].active) slots[(size_t) b].stop = true;
+            if (b >= 0 && b < (int) slots.size()) {
+                if (slots[(size_t) b].active) slots[(size_t) b].stop = true;
+                else if (ss.kept.multi_gpu_enabled() && !slots[(size_t) b].first.empty()) unlock_bcok_slot((size_t) b);
+            }
             continue;
         }
         if (line.rfind("BYIELD", 0) == 0) continue;
@@ -7414,6 +7460,7 @@ int serve(Session& ss) {
         };
         // A BGEN whose slot holds its whole prompt, read with another's and its last token in the step after that
         // (Slot::first), reads nothing: its first token is picked from what that step left
+        if (admit >= 0 && (size_t) admit < slots.size()) validate_bcok_slot((size_t) admit);
         const bool ahead = admit >= 0 && !slots[(size_t) admit].first.empty() && slots[(size_t) admit].held == ids &&
                            pictures.at.empty();
         const int64_t ahead_co_reused = ahead ? slots[(size_t) admit].co_reused : 0;
@@ -7495,6 +7542,7 @@ int serve(Session& ss) {
                                         [&](const CoReq* u) { return u->slot == c.slot; }))
                             continue;
                         if (ss.kept.multi_gpu_enabled()) {
+                            validate_bcok_slot((size_t) c.slot);
                             if (slots[(size_t) c.slot].seq >= 0) end_slot((size_t) c.slot);
                             const int bco_seq = ss.kept.acquire_seq_for_bco(co_exclude);
                             if (bco_seq < 0) continue;
@@ -7530,6 +7578,7 @@ int serve(Session& ss) {
                         if (ss.kept.multi_gpu_enabled()) co_exclude.push_back(lead_seq);
                         const auto alloc_bco_seq = [&](const CoReq& c) -> int {
                             if (!ss.kept.multi_gpu_enabled()) return c.slot + 1;
+                            validate_bcok_slot((size_t) c.slot);
                             if (slots[(size_t) c.slot].seq >= 0) end_slot((size_t) c.slot);
                             const int bco_seq = ss.kept.acquire_seq_for_bco(co_exclude);
                             if (bco_seq < 0) return -1;
@@ -7859,6 +7908,7 @@ int serve(Session& ss) {
                 }
                 if (r.deferred_first_token) {
                     const int lead_seq = ss.kept.cur_gpu_seq();
+                    Conversations<Engine>::ScopedProtectGpuSeq protect_lead(ss.kept, lead_seq);
                     const bool can_fuse = admit >= 0 && co_ok && !co_used.empty() && !lines.stop.load() &&
                                           (int) co_used.size() + 1 <= std::min(engine.max_rows(), engine.sequences());
                     if (can_fuse) {
@@ -8091,29 +8141,39 @@ int serve(Session& ss) {
             if (failed) return 1;
             std::fprintf(stderr, "strata-poly: %s; dropping request state (nonfinite)\n", e.what());
             prefill_seq_lost = false;
-            const int cur_seq = ss.kept.cur_gpu_seq();
-            if (ss.kept.multi_gpu_enabled()) {
-                ss.kept.drop_gpu_seq(cur_seq);
-            } else {
-                ss.kept.drop();
-            }
-            if (!new_auto_prefix_ats.empty()) {
-                ss.shared_prefix_writer.flush();
-                ss.drain_completed_prefix_saves();
-                for (int64_t pat : new_auto_prefix_ats) ss.kept.drop_auto_prefix_at(ids, pat);
-            }
             engine.abandon_pending();
-            if (ahead && admit >= 0 && (size_t) admit < slots.size()) {
-                end_slot((size_t) admit);
-            }
-            try { engine.end_read(/*allow_refill=*/false); } catch (const std::exception& ce) {
-                if (is_fatal_gpu_exception(ce)) exit_poly_fatal_gpu(ce.what());
-            }
-            bind_cur();
-            try {
-                engine.reset();
-            } catch (const std::exception& ce) {
-                if (is_fatal_gpu_exception(ce)) exit_poly_fatal_gpu(ce.what());
+            if (ahead) {
+                // `ahead == true` consumed a pre-read BCOK slot (`slots[admit]`); `ss.kept.cur_gpu_seq()` holds an
+                // unrelated conversation and must not be dropped or reset.
+                if (admit >= 0 && (size_t) admit < slots.size()) {
+                    end_slot((size_t) admit);
+                }
+                try { engine.end_read(/*allow_refill=*/false); } catch (const std::exception& ce) {
+                    if (is_fatal_gpu_exception(ce)) exit_poly_fatal_gpu(ce.what());
+                }
+                bind_cur();
+            } else {
+                const int cur_seq = ss.kept.cur_gpu_seq();
+                if (ss.kept.multi_gpu_enabled()) {
+                    ss.kept.drop_gpu_seq(cur_seq);
+                } else {
+                    ss.kept.drop();
+                }
+                if (!new_auto_prefix_ats.empty()) {
+                    ss.shared_prefix_writer.flush();
+                    ss.drain_completed_prefix_saves();
+                    for (int64_t pat : new_auto_prefix_ats) ss.kept.drop_auto_prefix_at(ids, pat);
+                }
+                try { engine.end_read(/*allow_refill=*/false); } catch (const std::exception& ce) {
+                    if (is_fatal_gpu_exception(ce)) exit_poly_fatal_gpu(ce.what());
+                }
+                try {
+                    engine.bind(cur_seq);
+                    engine.reset();
+                } catch (const std::exception& ce) {
+                    if (is_fatal_gpu_exception(ce)) exit_poly_fatal_gpu(ce.what());
+                }
+                bind_cur();
             }
             ss.sync_policy_all_cached();
             const strata::poly::Stats& now = engine.stats();
@@ -8156,6 +8216,27 @@ int serve(Session& ss) {
             if (failed) {
                 pictures.release_views();
                 return 1;   // step() said ERR: the slots' sequences are in no known state
+            }
+            if (ahead) {
+                // `ahead == true` consumed a pre-read BCOK slot (`slots[admit]`); `ss.kept.cur_gpu_seq()` holds an
+                // unrelated conversation and must not be dropped or reset.
+                if (const auto* bl = dynamic_cast<const strata::poly::BasinKvBlockLost*>(&e)) lost(*bl, -1);
+                prefill_seq_lost = false;
+                pictures.release_views();
+                if (admit >= 0 && (size_t) admit < slots.size()) end_slot((size_t) admit);
+                admit = -1;
+                engine.abandon_pending();
+                try { engine.end_read(/*allow_refill=*/false); } catch (const std::exception& ce) {
+                    if (is_fatal_gpu_exception(ce)) exit_poly_fatal_gpu(ce.what());
+                }
+                bind_cur();
+                ss.sync_policy_all_cached();
+                try { maybe_emit_cache(); } catch (const std::exception& ce) {
+                    if (is_fatal_gpu_exception(ce)) exit_poly_fatal_gpu(ce.what());
+                }
+                std::printf("ERR %s\n", e.what());
+                std::fflush(stdout);
+                continue;
             }
             const int cur_seq = ss.kept.cur_gpu_seq();
             // --basinkv-pool-mib: other sequences the pool lost blocks of start again too (cur_seq below)
@@ -8264,6 +8345,7 @@ int serve(Session& ss) {
                     const int bco_seq = sl.seq;
                     sl = Slot{};
                     if (badm_goes_on) {
+                        if (bco_seq >= 0) ss.kept.activate_bco_slot(bco_seq);
                         sl.held = ids;
                         sl.origin_lineage = 0;
                         sl.origin_prompt = n;
@@ -8382,10 +8464,15 @@ int serve(Session& ss) {
             }
             for (size_t i = 0; i < co_used.size(); ++i) {
                 Slot& sl = slots[(size_t) co_used[i]->slot];
-                if (ss.kept.multi_gpu_enabled()) sl.seq = co_seqs[i];
                 sl.held = co_used[i]->ids;
                 sl.first = std::move(first_logits[i]);
                 sl.co_reused = i < co_reused_prefix.size() ? co_reused_prefix[i] : 0;
+                if (ss.kept.multi_gpu_enabled()) {
+                    sl.seq = co_seqs[i];
+                    sl.bco_lock_gen = ss.kept.gpu_seq_lock_gen(co_seqs[i]);
+                    sl.bcok_at = Clock::now();
+                    ss.kept.mark_bco_pending(co_seqs[i], sl.held);
+                }
                 std::printf("BCOK %d %zu\n", co_used[i]->slot, sl.held.size());
             }
             std::fflush(stdout);
