@@ -3710,6 +3710,7 @@ protected:
 #if !defined(STRATA_GPU_METAL)
     bool bell_thread_ = false;                    ///< STRATA_POLY_BELL_THREAD=1: answer doorbell rings on bell_aside_ (#688)
 #endif
+    bool bell_prearm_ = false;                    ///< STRATA_POLY_BELL_PREARM=1: pre-arm Layer::card=1 under CUDA/HIP doorbell
     bool bell_counts_ = false;                    ///< a call since follow() last read d_use_ rang: picks to read
     bool bell_pending_ = false;                   ///< a doorbell ring is queued on st_ and awaiting bell_serve() (#419)
     virtual bool bell_on(int n) const;

@@ -434,6 +434,10 @@ void Qwen4::begin_pass() {
     d_tok_one_ = nullptr;
     df2_mega_inflight_ = false;
     pre_alloc_screen_bytes_ = 0;
+#if !defined(STRATA_GPU_SYCL)
+    drop_draft_graphs();
+    draft_graph_failed_ = false;
+#endif
 #endif
     pre_alloc_dmtp_bytes_ = 0;
     full_snaps_ = false;
@@ -701,6 +705,9 @@ void Qwen4::on_drop_recordings() {
     drop_qwen4_metal_graphs();
 #elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
     drop_draft_rows_graphs();
+    (void) drop_draft_graphs();
+#elif !defined(STRATA_GPU_SYCL)
+    (void) drop_draft_graphs();
 #endif
 }
 
@@ -708,7 +715,9 @@ size_t Qwen4::arch_graph_count() const noexcept {
 #if defined(STRATA_GPU_METAL)
     return mtp_chain_graphs_.size() + draft_rows_graphs_.size();
 #elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
-    return draft_rows_graphs_.size();
+    return draft_rows_graphs_.size() + draft_graphs_.size();
+#elif !defined(STRATA_GPU_SYCL)
+    return draft_graphs_.size();
 #else
     return 0;
 #endif
@@ -719,8 +728,87 @@ void Qwen4::clear_arch_graphs() {
     drop_qwen4_metal_graphs();
 #elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
     drop_draft_rows_graphs();
+    (void) drop_draft_graphs();
+#elif !defined(STRATA_GPU_SYCL)
+    (void) drop_draft_graphs();
 #endif
 }
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+size_t Qwen4::drop_draft_graphs() noexcept {
+    if (draft_graphs_.empty()) return 0;
+#if defined(STRATA_USE_HIP)
+    if (st_ && !bell_pending_) (void) cudaStreamSynchronize(cs(st_));
+#endif
+    int cur_dev = -1;
+    const bool ctx_ok = (cudaGetDevice(&cur_dev) == cudaSuccess);
+    if (!ctx_ok) (void) cudaGetLastError();
+    size_t freed = 0;
+    for (auto& kv : draft_graphs_) {
+        if (kv.second && ctx_ok) {
+            (void) cudaGraphExecDestroy((cudaGraphExec_t) kv.second);
+            ++freed;
+        }
+    }
+    draft_graphs_.clear();
+    return freed;
+}
+
+template <class F>
+bool Qwen4::run_draft_graph(const DraftGraphKey& key, F&& work) {
+    if (draft_graph_failed_) return false;
+    auto it = draft_graphs_.find(key);
+    if (it != draft_graphs_.end() && it->second != nullptr) {
+        launch_graph(it->second, "draft graph");
+        return true;
+    }
+    if (rec_off_ > 0 || rec_short_ || draft_graphs_.size() >= kDraftGraphMaxEntries) return false;
+
+    cudaGraph_t g = nullptr;
+    hip_xn_f16_rows_ = 0;
+    const cudaError_t beg = cudaStreamBeginCapture(cs(st_), cudaStreamCaptureModeThreadLocal);
+    if (beg != cudaSuccess) {
+        (void) cudaGetLastError();
+        draft_graph_failed_ = true;
+        (void) drop_draft_graphs();
+        return false;
+    }
+    const bool prev_rec = recording_;
+    recording_ = true;
+    bool work_threw = false;
+    try {
+        work();
+    } catch (...) {
+        work_threw = true;
+    }
+    recording_ = prev_rec;
+    hip_xn_f16_rows_ = 0;
+    const cudaError_t end = cudaStreamEndCapture(cs(st_), &g);
+    if (work_threw || end != cudaSuccess || !g) {
+        if (g) (void) cudaGraphDestroy(g);
+        (void) cudaGetLastError();
+        draft_graph_failed_ = true;
+        (void) drop_draft_graphs();
+        return false;
+    }
+    cudaGraphExec_t exec = nullptr;
+    const cudaError_t inst = cudaGraphInstantiateWithFlags(&exec, g, 0);
+    (void) cudaGraphDestroy(g);
+    if (inst != cudaSuccess || !exec) {
+        (void) cudaGetLastError();
+        draft_graph_failed_ = true;
+        (void) drop_draft_graphs();
+        return false;
+    }
+#if defined(STRATA_USE_HIP)
+    (void) cudaStreamQuery(nullptr);
+#endif
+    draft_graphs_[key] = exec;
+    recorded_ = true;
+    launch_graph(exec, "draft graph");
+    return true;
+}
+#endif
 
 Qwen4::~Qwen4() {
     OnCard here(device_, split_);
@@ -775,6 +863,7 @@ Qwen4::~Qwen4() {
 #endif
     hk_mirror_.clear();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    drop_draft_graphs();
     try {   // the prompt gather's lent staging rows (a read given up leaves them mapped)
         lend_give();
         for (Mapped& m : qsa_gm_) vmm_free(m);
@@ -1383,6 +1472,14 @@ void Qwen4::load_geometry() {
         mega_graph_ = (mv && mv[0] == '1') || (!(mv && mv[0] == '0') && !opt_.draft_model.empty());
 #endif
     }
+#if !defined(STRATA_GPU_SYCL)
+    // STRATA_POLY_DRAFT_GRAPH: opt-in CUDA/HIP graph capture for position/token-independent non-MoE segments of
+    // Qwen4::draft_step() (pre-MoE, shared expert, post-MoE tail; routed MoE stays outside); default OFF.
+    {
+        const char* dv = std::getenv("STRATA_POLY_DRAFT_GRAPH");
+        draft_graph_ = draft_graph_flag_on(dv);
+    }
+#endif
 #endif
 #if !defined(STRATA_GPU_SYCL)
     {
@@ -21197,9 +21294,9 @@ void Qwen4::draft_step(int32_t token, int i) {
     ple_read_ahead(token, pos_ + i);   // the next window's rows of this token, read while the guesses are drafted
     draft_input_q4(&token, pos_ + i, i == 0 ? hn_ : own, 1, /*synced_metal=*/true);
     block_attend(pos_ + i, 1);
+#if defined(STRATA_GPU_METAL)
     gr_read_after_write(B.hc_ffn, r_, ao_, gr_inj_attn_, xn_, xq_, gr_inj_ffn_, 1);
     moe_router(L, 1);
-#if defined(STRATA_GPU_METAL)
     const bool draft_bell = !all_cached() && bell_on(1) && card_moe(1) && L.card != 0 &&
                             metal_bell_slots_ >= 1 &&
                             kernels::native_mmvq_ids_supported((int) L.gu_type) &&
@@ -21233,23 +21330,7 @@ void Qwen4::draft_step(int32_t token, int i) {
             tok_ = nullptr;
             if (moe(L, n_layer_, 1)) moe_add(1);
         }
-    } else
-#elif defined(STRATA_USE_HIP)
-    const bool draft_card = all_cached() && card_moe(1) && L.card != 0 &&
-                            std::all_of(L.slot.begin(), L.slot.end(), [](void* p) { return p != nullptr; }) &&
-                            kernels::native_mmvq_ids_supported((int) L.gu_type) &&
-                            kernels::native_mmvq_ids_supported((int) L.u_type) &&
-                            kernels::native_mmvq_ids_supported((int) L.d_type);
-#else
-    const bool draft_card = mega_graph_ && all_cached() && card_moe(1) && L.card != 0 &&
-#if defined(STRATA_POLY_HAS_KV_COW)
-                            seq_kv_cow_pfx_len(bound_) == 0 &&
-#endif
-                            kernels::native_mmvq_ids_supported((int) L.gu_type) &&
-                            kernels::native_mmvq_ids_supported((int) L.u_type) &&
-                            kernels::native_mmvq_ids_supported((int) L.d_type);
-#endif
-    {
+    } else {
         if (!draft_card) {
             if (!router_rows_to_host(1)) copy2(rl_, h_rl_, n_expert_, xn_, h_x_, n_embd_, st_);
             ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
@@ -21270,36 +21351,141 @@ void Qwen4::draft_step(int32_t token, int i) {
     // Final MTP head collapses 4 streams via nextn.hc_head_* then projects via shared output.weight
     gr_read(d_hc_head_, r_, xn_, xq_, nullptr, 1);
     if (dmtp_ && d_dmtp_h_mtp_) copy2(xn_, d_dmtp_h_mtp_, n_embd_, nullptr, nullptr, 0, st_);
-#if !defined(STRATA_GPU_METAL)
-    if (mtp_screen_active_) return;   // pick_guess() scores & samples directly via shared 2-bit DraftHeadScreen
-#endif
     if (head2_) return;   // pick_guess() scores the rows from xn_
-#if !defined(STRATA_GPU_METAL)
-    if (mtp_head_q4_) {
-        q4_draft_head_gemv(mtp_head_q4_, xn_, mtp_head_q4_act_, logits_, n_embd_, mtp_head_rows_, 1, output_.scale, st_);
-        finish_logits(logits_, 1);
-        mtp_logits_rows_ = mtp_head_rows_;
-        return;
-    }
-    if (mtp_dvocab_) {
-        curated_head(logits_, 1);
-        finish_logits(logits_, 1);
-        mtp_logits_rows_ = mtp_head_rows_;
-        return;
-    }
-#endif
-#if defined(STRATA_GPU_METAL)
     if (mtp_dvocab_) {   // pick_guess() maps the result back to tokens
         draft_head_indexed(1, logits_);
         return;
     }
-#endif
     Dev head = output_;
     head.n_out = Engine::draft_rows();
     lin(head, xn_, logits_, 1, xq_);
     finish_logits(logits_, 1);
-#if !defined(STRATA_GPU_METAL)
-    mtp_logits_rows_ = head.n_out;
+#else
+    const auto compute_draft_card = [&]() -> bool {
+#if defined(STRATA_USE_HIP)
+        return all_cached() && card_moe(1) && L.card != 0 &&
+               std::all_of(L.slot.begin(), L.slot.end(), [](void* p) { return p != nullptr; }) &&
+               kernels::native_mmvq_ids_supported((int) L.gu_type) &&
+               kernels::native_mmvq_ids_supported((int) L.u_type) &&
+               kernels::native_mmvq_ids_supported((int) L.d_type);
+#else
+        return mega_graph_ && all_cached() && card_moe(1) && L.card != 0 &&
+#if defined(STRATA_POLY_HAS_KV_COW)
+               seq_kv_cow_pfx_len(bound_) == 0 &&
+#endif
+               kernels::native_mmvq_ids_supported((int) L.gu_type) &&
+               kernels::native_mmvq_ids_supported((int) L.u_type) &&
+               kernels::native_mmvq_ids_supported((int) L.d_type);
+#endif
+    };
+#if !defined(STRATA_GPU_SYCL)
+    const DraftGraphEligibility dg_elig{
+        draft_graph_,
+        draft_graph_failed_,
+        /*cuda_or_hip=*/true,
+        opt_.graphs,
+        recording_,
+        opt_.dump,
+        split_,
+        prompt_scratch_,
+    };
+    const bool use_draft_graph = should_use_draft_graph(dg_elig);
+#endif
+    bool draft_card = false;
+#if !defined(STRATA_GPU_SYCL)
+    if (use_draft_graph) {
+        draft_card = compute_draft_card();
+        const bool r2h = router_rows_to_host(1);
+        const auto pre_moe_work = [&] {
+            gr_read_after_write(B.hc_ffn, r_, ao_, gr_inj_attn_, xn_, xq_, gr_inj_ffn_, 1);
+            moe_router(L, 1);
+            if (!draft_card && !r2h) copy2(rl_, h_rl_, n_expert_, xn_, h_x_, n_embd_, st_);
+        };
+        DraftGraphKey pre_key{};
+        pre_key.stage = kDraftStagePreMoe;
+        pre_key.router_to_host = r2h;
+        pre_key.copy_router_to_host = !draft_card || r2h;
+        pre_key.fuse_sh_gate = fuse_sh_gate(L, n_layer_, 1);
+        pre_key.hc = hc_;
+        if (!run_draft_graph(pre_key, pre_moe_work)) pre_moe_work();
+        // Record ev_ OUTSIDE Graph 1 so host cudaEventSynchronize(ev_) in moe() is safe on WDDM/CUDA
+        // and overlaps CPU router sync with moe_shared().
+        if (!draft_card) ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+
+        const auto shared_work = [&] { moe_shared(L, n_layer_, 1); };
+        DraftGraphKey sh_key{};
+        sh_key.stage = kDraftStageShared;
+        sh_key.fuse_sh_gate = fuse_sh_gate(L, n_layer_, 1);
+        sh_key.moe_sum_later = moe_sum_later(1);
+        sh_key.hc = hc_;
+        if (!run_draft_graph(sh_key, shared_work)) shared_work();
+    } else
+#endif
+    {
+        gr_read_after_write(B.hc_ffn, r_, ao_, gr_inj_attn_, xn_, xq_, gr_inj_ffn_, 1);
+        moe_router(L, 1);
+        draft_card = compute_draft_card();
+        if (!draft_card) {
+            if (!router_rows_to_host(1)) copy2(rl_, h_rl_, n_expert_, xn_, h_x_, n_embd_, st_);
+            ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+        }
+        moe_shared(L, n_layer_, 1);
+    }
+    tok_ = nullptr;
+    // Routed MoE stays outside any graph on partial cache (0 extra L40 VRAM).
+    if (!(draft_card && moe_card(L, n_layer_, 1))) {
+        if (draft_card) {
+            if (!router_rows_to_host(1)) copy2(rl_, h_rl_, n_expert_, xn_, h_x_, n_embd_, st_);
+            ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+        }
+        if (moe(L, n_layer_, 1)) moe_add(1);
+    }
+
+    const bool has_dmtp = (dmtp_ != nullptr && d_dmtp_h_mtp_ != nullptr);
+    const DraftHeadMode head_mode =
+        classify_draft_head_mode(mtp_screen_active_, head2_ != nullptr, mtp_head_q4_ != nullptr, mtp_dvocab_ != nullptr);
+    const int head_rows = head_mode == kDraftHeadNone
+                              ? 0
+                              : (head_mode == kDraftHeadFull ? Engine::draft_rows() : mtp_head_rows_);
+    const auto tail_work = [&] {
+        q4_gr_write(r_, fo_, gr_inj_ffn_, n_embd_, hc_, 1, st_);
+        // Save raw 4-stream residual for next chained draft step (i + 1)
+        copy2(r_, own, hc_dim_, nullptr, nullptr, 0, st_);
+        // Final MTP head collapses 4 streams via nextn.hc_head_* then projects via shared output.weight
+        gr_read(d_hc_head_, r_, xn_, xq_, nullptr, 1);
+        if (has_dmtp) copy2(xn_, d_dmtp_h_mtp_, n_embd_, nullptr, nullptr, 0, st_);
+        if (head_mode == kDraftHeadQ4) {
+            q4_draft_head_gemv(mtp_head_q4_, xn_, mtp_head_q4_act_, logits_, n_embd_, mtp_head_rows_, 1, output_.scale,
+                               st_);
+            finish_logits(logits_, 1);
+        } else if (head_mode == kDraftHeadCurated) {
+            curated_head(logits_, 1);
+            finish_logits(logits_, 1);
+        } else if (head_mode == kDraftHeadFull) {
+            Dev head = output_;
+            head.n_out = head_rows;
+            lin(head, xn_, logits_, 1, xq_);
+            finish_logits(logits_, 1);
+        }
+    };
+#if !defined(STRATA_GPU_SYCL)
+    if (use_draft_graph) {
+        DraftGraphKey tail_key{};
+        tail_key.stage = kDraftStageTail;
+        tail_key.has_dmtp = has_dmtp;
+        tail_key.head_mode = head_mode;
+        tail_key.head_rows = head_rows;
+        tail_key.curated_sub = (head_mode == kDraftHeadCurated && mtp_head_sub_ != nullptr);
+        tail_key.output_scale_ne1 = (output_.scale != 1.0f);
+        tail_key.hc = hc_;
+        tail_key.own_ptr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(own));
+        if (!run_draft_graph(tail_key, tail_work)) tail_work();
+    } else
+#endif
+    {
+        tail_work();
+    }
+    if (head_mode != kDraftHeadNone) mtp_logits_rows_ = head_rows;
 #endif
 }
 
