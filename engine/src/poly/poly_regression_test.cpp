@@ -2094,6 +2094,466 @@ void test_cuda_pinned_row_ring_parity(const fs::path& qwen4_s128_path) {
 }  // namespace
 #endif
 
+#if defined(STRATA_POLY_HAS_KV_COW) && !defined(STRATA_GPU_METAL)
+namespace {
+void test_cuda_kv_cow_prefix_sharing(const fs::path& tmp_dir) {
+    const fs::path model_path = tmp_dir / "qwen4_cuda_kv_cow.gguf";
+    const fs::path draft_model_path = tmp_dir / "qwen4_cuda_kv_cow_draft.gguf";
+    write_synthetic_qwen4_nvfp4(model_path, /*idx_top_k=*/16, /*with_draft=*/false, /*idx_dim=*/64);
+    write_synthetic_qwen4_nvfp4(draft_model_path, /*idx_top_k=*/16, /*with_draft=*/true, /*idx_dim=*/64);
+
+    // Fail-closed guard: CUDA 2-segment KV CoW requires FP32 idx_pool (must decline when STRATA_POLY_IDX_POOL_FP16=1).
+    {
+        bool fail_closed_ok = false;
+        try {
+            struct IdxF16Guard {
+                IdxF16Guard() { Qwen4::cuda_idx_pool_fp16_override(1); }
+                ~IdxF16Guard() { Qwen4::cuda_idx_pool_fp16_override(-1); }
+            } f16_guard;
+            ScopedEnv cow_on("STRATA_POLY_CUDA_KV_COW", "1");
+            Options o;
+            o.model = model_path.string();
+            o.max_context = 128;
+            o.prompt_batch = 32;
+            o.threads = 2;
+            o.draft = false;
+            o.kv_grow = true;
+            o.batch = 1;
+            o.kv_format = KvFmt::kNvfp4;
+            o.gpu_experts = true;
+            o.freeze_experts = true;
+            o.cpu_share = 0.0f;
+            auto eng = Engine::open(o);
+            fail_closed_ok = !eng->supports_kv_cow_prefix();
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  CUDA KV CoW + IDX_POOL_FP16 fail-closed check threw: %s\n", e.what());
+        }
+        expect(fail_closed_ok, "CUDA KV CoW fails closed when STRATA_POLY_IDX_POOL_FP16=1");
+    }
+
+    auto argmax_of = [](const float* p, int n) -> int32_t {
+        int32_t best = 0;
+        for (int i = 1; i < n; ++i)
+            if (p[i] > p[best]) best = i;
+        return best;
+    };
+    auto max_diff_of = [](const float* a, const float* b, int n) -> double {
+        double md = 0.0;
+        for (int i = 0; i < n; ++i) {
+            if (!std::isfinite(a[i]) || !std::isfinite(b[i])) return 1e30;
+            md = std::max(md, std::fabs((double) a[i] - (double) b[i]));
+        }
+        return md;
+    };
+    struct ScopedMultiSegOverride {
+        explicit ScopedMultiSegOverride(int mode) { q4_multi_seg_attn_override(mode); }
+        ~ScopedMultiSegOverride() { q4_multi_seg_attn_override(-1); }
+    };
+    struct ScopedFp32AttnOverrides {
+        explicit ScopedFp32AttnOverrides(bool active) : on(active) {
+            if (on) {
+                q4_qsa_v3_override(0);
+                fdec_xor_override(0);
+                q4_qsa_select_v2_override(0);
+            }
+        }
+        ~ScopedFp32AttnOverrides() {
+            if (on) {
+                q4_qsa_v3_override(-1);
+                fdec_xor_override(-1);
+                q4_qsa_select_v2_override(-1);
+            }
+        }
+        bool on = false;
+    };
+
+    struct CowCase {
+        KvFmt fmt;
+        int64_t pfx_at;
+        bool use_vpool;
+        bool with_draft;
+        bool single_seg_fallback;
+        bool cap_experts_for_trim;
+        bool fp32_exact;
+        const char* tag;
+    };
+    const CowCase cases[] = {
+        {KvFmt::kQ8_0,  24, false, false, false, false, true,  "CUDA KV CoW Q8_0 QSA pfx=24 (FP32 exact)"},
+        {KvFmt::kNvfp4, 24, false, false, false, false, true,  "CUDA KV CoW NVFP4 QSA pfx=24 (FP32 exact)"},
+        {KvFmt::kNvfp4, 12, false, false, false, false, true,  "CUDA KV CoW NVFP4 dense pfx=12 (FP32 exact)"},
+        {KvFmt::kNvfp4, 24, true,  false, false, true,  true,  "CUDA KV CoW NVFP4 QSA pfx=24 --vram-pool + trim_kv (FP32 exact)"},
+        {KvFmt::kNvfp4, 24, false, true,  false, false, true,  "CUDA KV CoW NVFP4 QSA pfx=24 + MTP draft (FP32 exact)"},
+        {KvFmt::kQ8_0,  24, false, false, true,  false, true,  "CUDA KV CoW Q8_0 QSA pfx=24 MULTI_SEG_ATTN=0 (FP32 exact)"},
+        {KvFmt::kNvfp4, 24, false, false, true,  false, true,  "CUDA KV CoW NVFP4 QSA pfx=24 MULTI_SEG_ATTN=0 (FP32 exact)"},
+        {KvFmt::kQ8_0,  24, false, false, false, false, false, "CUDA KV CoW Q8_0 QSA pfx=24 (default TC)"},
+        {KvFmt::kNvfp4, 24, false, false, false, false, false, "CUDA KV CoW NVFP4 QSA pfx=24 (default TC)"},
+    };
+
+    for (const CowCase& tc : cases) {
+        bool ok = false;
+        std::string fail_msg;
+        try {
+            ScopedEnv gpu_cap("STRATA_GPU_EXPERTS", tc.cap_experts_for_trim ? "2" : nullptr);
+            ScopedEnv seg_env("STRATA_POLY_MULTI_SEG_ATTN", tc.single_seg_fallback ? "0" : nullptr);
+            ScopedEnv qsa_v3_env("STRATA_QSA_V3", tc.fp32_exact ? "0" : nullptr);
+            ScopedEnv fdec_xor_env("STRATA_POLY_FDEC_XOR", tc.fp32_exact ? "0" : nullptr);
+            ScopedEnv qsa_sel_env("STRATA_QSA_SELECT_V2", tc.fp32_exact ? "0" : nullptr);
+            ScopedEnv fattn_env("STRATA_FATTN", tc.fp32_exact ? "0" : nullptr);
+            ScopedEnv fdec_env("STRATA_FDEC", tc.fp32_exact ? "0" : nullptr);
+            ScopedMultiSegOverride seg_ovr(tc.single_seg_fallback ? 0 : -1);
+            ScopedFp32AttnOverrides fp32_ovr(tc.fp32_exact);
+
+            const double step_tol = tc.fp32_exact ? 1e-4 : (tc.single_seg_fallback ? 1.5e-2 : 1e-3);
+            const double solo_tol = tc.fp32_exact ? 1e-4 : 1.5e-2;
+
+            Options o;
+            o.model = (tc.with_draft ? draft_model_path : model_path).string();
+            o.max_context = (tc.use_vpool || tc.cap_experts_for_trim) ? 8192 : 128;
+            o.prompt_batch = 32;
+            o.window = 4;
+            o.threads = 2;
+            o.draft = tc.with_draft;
+            o.graphs = true;
+            o.kv_grow = true;
+            o.vram_pool = tc.use_vpool;
+            o.vram_reserve_mib = 256;
+            o.batch = 2;  // 3 sequences: 0, 1, 2
+            o.kv_format = tc.fmt;
+            o.gpu_experts = true;
+            o.freeze_experts = true;
+            o.cpu_share = 0.0f;
+
+            std::unique_ptr<Engine> ref_eng;
+            {
+                ScopedEnv cow_off("STRATA_POLY_CUDA_KV_COW", nullptr);
+                ref_eng = Engine::open(o);
+            }
+            if (ref_eng->supports_kv_cow_prefix()) {
+                fail_msg = "default OFF engine reported supports_kv_cow_prefix() == true";
+                throw std::runtime_error(fail_msg);
+            }
+
+            std::unique_ptr<Engine> cow_eng;
+            {
+                ScopedEnv cow_on("STRATA_POLY_CUDA_KV_COW", "1");
+                cow_eng = Engine::open(o);
+            }
+            if (!cow_eng->supports_kv_cow_prefix() || cow_eng->kv_cow_idx_block() != 4) {
+                fail_msg = "opt-in CUDA KV CoW engine did not enable prefix sharing";
+                throw std::runtime_error(fail_msg);
+            }
+            if (tc.with_draft && (!cow_eng->drafts() || !ref_eng->drafts())) {
+                fail_msg = "MTP draft block did not load when o.draft = true";
+                throw std::runtime_error(fail_msg);
+            }
+            const size_t vpool_before = tc.use_vpool ? cow_eng->stage_vpool_bytes(0) : 0;
+            const int n_vocab = cow_eng->n_vocab();
+            const size_t sb = cow_eng->state_bytes();
+            const size_t rb = cow_eng->row_bytes();
+            auto check_logits = [&](const std::string& label, const float* cl, const float* rl, double tol) -> int32_t {
+                const int32_t ct = argmax_of(cl, n_vocab);
+                const int32_t rt = argmax_of(rl, n_vocab);
+                const double md = max_diff_of(cl, rl, n_vocab);
+                if (ct != rt || md >= tol) {
+                    fail_msg = label + " parity mismatch: ct=" + std::to_string(ct) +
+                               " rt=" + std::to_string(rt) + " md=" + std::to_string(md) +
+                               " tol=" + std::to_string(tol);
+                    throw std::runtime_error(fail_msg);
+                }
+                return rt;
+            };
+
+            const int64_t pfx_at = tc.pfx_at;
+            const int64_t align_pos = pfx_at - 4;
+            const int64_t unalign_pos = pfx_at - 5;
+            const int64_t live_tail_len = 6;  // unaligned live suffix (e.g. pos=30 > pfx_at=24)
+
+            std::vector<int32_t> shared_pfx((size_t) pfx_at);
+            for (int64_t i = 0; i < pfx_at; ++i) shared_pfx[(size_t) i] = (int32_t) ((i * 7 + 3) % 60 + 1);
+            std::vector<int32_t> live_tail((size_t) live_tail_len);
+            for (int64_t i = 0; i < live_tail_len; ++i) live_tail[(size_t) i] = (int32_t) ((i * 17 + 2) % 60 + 1);
+            std::vector<int32_t> suffix_a(10), suffix_b(13);
+            for (size_t i = 0; i < suffix_a.size(); ++i) suffix_a[i] = (int32_t) ((i * 11 + 5) % 60 + 1);
+            for (size_t i = 0; i < suffix_b.size(); ++i) suffix_b[i] = (int32_t) ((i * 13 + 9) % 60 + 1);
+
+            std::vector<uint8_t> cow_state_unalign(sb), cow_state_align(sb), cow_state_pfx(sb), cow_state_tail(sb);
+            std::vector<uint8_t> ref_state_unalign(sb), ref_state_align(sb), ref_state_pfx(sb);
+
+            // 1. Prefill shared prefix in 3 slices, save states, then advance by live_tail (pos_ = pfx_at + 6 > pfx_at)
+            //    so capture_kv_cow_prefix_keep_live(pfx_at) exercises live suffix copy + idx_pool partial block tail.
+            cow_eng->bind(0);
+            cow_eng->eval(shared_pfx.data(), (int) unalign_pos, false);
+            cow_eng->save_state(cow_state_unalign.data());
+            cow_eng->eval(shared_pfx.data() + unalign_pos, (int) (align_pos - unalign_pos), false);
+            cow_eng->save_state(cow_state_align.data());
+            cow_eng->eval(shared_pfx.data() + align_pos, (int) (pfx_at - align_pos), false);
+            cow_eng->save_state(cow_state_pfx.data());
+            cow_eng->eval(live_tail.data(), (int) live_tail.size(), false);
+            cow_eng->save_state(cow_state_tail.data());
+
+            ref_eng->bind(0);
+            ref_eng->eval(shared_pfx.data(), (int) unalign_pos, false);
+            ref_eng->save_state(ref_state_unalign.data());
+            ref_eng->eval(shared_pfx.data() + unalign_pos, (int) (align_pos - unalign_pos), false);
+            ref_eng->save_state(ref_state_align.data());
+            ref_eng->eval(shared_pfx.data() + align_pos, (int) (pfx_at - align_pos), false);
+            ref_eng->save_state(ref_state_pfx.data());
+            ref_eng->copy_seq(0, 1);  // ref seq 1 stops at pfx_at (mirrors mounted seq 1)
+            ref_eng->bind(0);
+            ref_eng->eval(live_tail.data(), (int) live_tail.size(), false);
+
+            const uint64_t slab_id = cow_eng->capture_kv_cow_prefix_keep_live(pfx_at);
+            const size_t slab_bytes = cow_eng->kv_cow_prefix_bytes(slab_id);
+            if (slab_id == 0 || cow_eng->pos() != pfx_at + live_tail_len ||
+                cow_eng->kv_cow_bound_id() != slab_id || cow_eng->kv_cow_bound_len() != pfx_at ||
+                !cow_eng->has_kv_cow_prefix(slab_id) || slab_bytes == 0 ||
+                cow_eng->kv_cow_total_prefix_bytes() != slab_bytes) {
+                fail_msg = "capture_kv_cow_prefix_keep_live(at < pos) postconditions failed";
+                throw std::runtime_error(fail_msg);
+            }
+
+            // 2. Fork seq 1 via zero-copy mount + divergent suffix reads; seq 0 continues from preserved live_tail.
+            cow_eng->bind(1);
+            if (!cow_eng->mount_kv_cow_prefix(slab_id, pfx_at) ||
+                cow_eng->kv_cow_bound_id() != slab_id || cow_eng->kv_cow_bound_len() != pfx_at) {
+                fail_msg = "mount_kv_cow_prefix on seq 1 failed";
+                throw std::runtime_error(fail_msg);
+            }
+            cow_eng->load_state(cow_state_pfx.data(), pfx_at);
+            cow_eng->read(suffix_b.data(), (int) suffix_b.size());
+            cow_eng->end_read();
+
+            cow_eng->bind(0);
+            cow_eng->read(suffix_a.data(), (int) suffix_a.size());
+            cow_eng->end_read();
+
+            ref_eng->bind(1);
+            ref_eng->read(suffix_b.data(), (int) suffix_b.size());
+            ref_eng->end_read();
+            ref_eng->bind(0);
+            ref_eng->read(suffix_a.data(), (int) suffix_a.size());
+            ref_eng->end_read();
+
+            // 2b. When MTP draft is enabled, verify draft() + window() + keep() parity on CoW-mounted seq 0 & seq 1.
+            if (tc.with_draft) {
+                for (int s : {0, 1}) {
+                    cow_eng->bind(s);
+                    ref_eng->bind(s);
+                    const int32_t anchor = (s == 0) ? 19 : 31;
+                    float cp = 0.0f, rp = 0.0f;
+                    const int32_t cg = cow_eng->draft(anchor, 0, &cp);
+                    const int32_t rg = ref_eng->draft(anchor, 0, &rp);
+                    if (cg != rg || std::fabs(cp - rp) >= 1e-3f) {
+                        fail_msg = "MTP draft() parity mismatch on seq " + std::to_string(s) +
+                                   " cg=" + std::to_string(cg) + " rg=" + std::to_string(rg);
+                        throw std::runtime_error(fail_msg);
+                    }
+                    const int32_t win[2] = {anchor, rg};
+                    cow_eng->window(win, 2);
+                    ref_eng->window(win, 2);
+                    for (int wi = 0; wi < 2; ++wi) {
+                        (void) check_logits("MTP window(2) seq=" + std::to_string(s) + " wi=" + std::to_string(wi),
+                                            cow_eng->logits_of(wi), ref_eng->logits_of(wi), solo_tol);
+                    }
+                    cow_eng->keep(2);
+                    ref_eng->keep(2);
+                }
+            }
+
+            // 3. Multi-sequence concurrent step({0, 1}) exercising d_seg_slots_ (or MULTI_SEG_ATTN=0 fallback).
+            const int seqs2[2] = {0, 1};
+            int32_t toks2[2] = {17, 29};
+            for (int step = 0; step < 6; ++step) {
+                cow_eng->step(seqs2, toks2, 2);
+                ref_eng->step(seqs2, toks2, 2);
+                for (int k = 0; k < 2; ++k) {
+                    toks2[k] = check_logits("step({0,1}) step=" + std::to_string(step) + " slot=" + std::to_string(k),
+                                            cow_eng->logits_of(k), ref_eng->logits_of(k), step_tol);
+                }
+            }
+
+            // 4. copy_seq(1, 2) shares the CoW slab with zero duplicate prefix bytes + 3-seq step({0, 1, 2}).
+            cow_eng->copy_seq(1, 2);
+            ref_eng->copy_seq(1, 2);
+            cow_eng->bind(2);
+            if (cow_eng->kv_cow_bound_id() != slab_id || cow_eng->kv_cow_bound_len() != pfx_at ||
+                cow_eng->kv_cow_total_prefix_bytes() != slab_bytes) {
+                fail_msg = "copy_seq(1, 2) did not preserve zero-copy CoW slab sharing";
+                throw std::runtime_error(fail_msg);
+            }
+            const int seqs3[3] = {0, 1, 2};
+            int32_t toks3[3] = {toks2[0], toks2[1], 41};
+            for (int step = 0; step < 3; ++step) {
+                cow_eng->step(seqs3, toks3, 3);
+                ref_eng->step(seqs3, toks3, 3);
+                for (int k = 0; k < 3; ++k) {
+                    toks3[k] = check_logits("step({0,1,2}) step=" + std::to_string(step) + " slot=" + std::to_string(k),
+                                            cow_eng->logits_of(k), ref_eng->logits_of(k), step_tol);
+                }
+            }
+
+            // 5. save_rows / load_rows spanning prefix+suffix boundary (both suffix-only CoW load and materializing load).
+            cow_eng->bind(0);
+            const int64_t pos0 = cow_eng->pos();
+            std::vector<uint8_t> saved_all_rows((size_t) pos0 * rb);
+            std::vector<uint8_t> saved_s0_state(sb);
+            cow_eng->save_rows(0, pos0, saved_all_rows.data());
+            cow_eng->save_state(saved_s0_state.data());
+
+            const int32_t probe_tok = 23;
+            ref_eng->bind(0);
+            ref_eng->eval(&probe_tok, 1, true);
+            const std::vector<float> ref_probe_logits(ref_eng->logits(), ref_eng->logits() + n_vocab);
+
+            // 5a. Suffix-only load_rows(first = pfx_at) into CoW-mounted seq 2 stays CoW and matches ref.
+            cow_eng->bind(2);
+            cow_eng->reset();
+            if (!cow_eng->mount_kv_cow_prefix(slab_id, pfx_at)) {
+                fail_msg = "remount on seq 2 for suffix load_rows failed";
+                throw std::runtime_error(fail_msg);
+            }
+            cow_eng->load_rows(saved_all_rows.data(), 0, pos0, pfx_at, pos0 - pfx_at);
+            cow_eng->load_state(saved_s0_state.data(), pos0);
+            if (cow_eng->kv_cow_bound_id() != slab_id || cow_eng->kv_cow_bound_len() != pfx_at) {
+                fail_msg = "suffix-only load_rows detached CoW slab unexpectedly";
+                throw std::runtime_error(fail_msg);
+            }
+            cow_eng->eval(&probe_tok, 1, true);
+            (void) check_logits("5a suffix-only load_rows", cow_eng->logits(), ref_probe_logits.data(), solo_tol);
+
+            // 5b. Full-range load_rows(first = 0 < pfx_at) materializes seq 2 without disturbing seq 0's shared slab.
+            cow_eng->bind(2);
+            cow_eng->reset();
+            if (!cow_eng->mount_kv_cow_prefix(slab_id, pfx_at)) {
+                fail_msg = "remount on seq 2 for materializing load_rows failed";
+                throw std::runtime_error(fail_msg);
+            }
+            cow_eng->load_rows(saved_all_rows.data(), 0, pos0, 0, pos0);
+            cow_eng->load_state(saved_s0_state.data(), pos0);
+            if (cow_eng->kv_cow_bound_id() != 0 || cow_eng->kv_cow_bound_len() != 0) {
+                fail_msg = "load_rows(first < pfx_len) failed to materialize CoW slab";
+                throw std::runtime_error(fail_msg);
+            }
+            cow_eng->eval(&probe_tok, 1, true);
+            (void) check_logits("5b materializing load_rows", cow_eng->logits(), ref_probe_logits.data(), solo_tol);
+
+            // 5c. trim_kv() on a CoW sequence (both live-suffix no-stall trim and post-rewind suffix unmap).
+            cow_eng->bind(0);
+            (void) cow_eng->trim_kv(cow_eng->pos());
+            if (cow_eng->kv_cow_bound_id() != slab_id) {
+                fail_msg = "seq 0 lost CoW slab after trim_kv(pos)";
+                throw std::runtime_error(fail_msg);
+            }
+            cow_eng->eval(&probe_tok, 1, true);
+            (void) check_logits("5c seq 0 after trim_kv(pos)", cow_eng->logits(), ref_probe_logits.data(), solo_tol);
+            cow_eng->load_state(cow_state_pfx.data(), pfx_at);
+            (void) cow_eng->trim_kv(pfx_at);
+            if (cow_eng->kv_cow_bound_id() != slab_id || cow_eng->kv_cow_bound_len() != pfx_at) {
+                fail_msg = "trim_kv(pfx_at) corrupted bound CoW slab";
+                throw std::runtime_error(fail_msg);
+            }
+            cow_eng->eval(&probe_tok, 1, true);
+            ref_eng->bind(0);
+            ref_eng->load_state(ref_state_pfx.data(), pfx_at);
+            ref_eng->eval(&probe_tok, 1, true);
+            (void) check_logits("5c seq 0 after trim_kv(pfx_at)", cow_eng->logits(), ref_eng->logits(), solo_tol);
+
+            // 5d. Non-keep-live capture_kv_cow_prefix(at, tail_end, tail_dst) + suffix reload parity.
+            cow_eng->bind(2);
+            cow_eng->reset();
+            cow_eng->eval(shared_pfx.data(), (int) shared_pfx.size(), false);
+            cow_eng->eval(live_tail.data(), (int) live_tail.size(), false);
+            std::vector<uint8_t> cap_tail((size_t) live_tail_len * rb);
+            const uint64_t slab2_id = cow_eng->capture_kv_cow_prefix(pfx_at, pfx_at + live_tail_len, cap_tail.data());
+            if (slab2_id == 0 || slab2_id == slab_id || cow_eng->pos() != pfx_at ||
+                cow_eng->kv_cow_bound_id() != slab2_id || cow_eng->kv_cow_bound_len() != pfx_at ||
+                !cow_eng->has_kv_cow_prefix(slab2_id) || cow_eng->kv_cow_prefix_bytes(slab2_id) == 0) {
+                fail_msg = "capture_kv_cow_prefix(at, tail_end, tail_dst) postconditions failed";
+                throw std::runtime_error(fail_msg);
+            }
+            cow_eng->load_rows(cap_tail.data(), pfx_at, live_tail_len, pfx_at, live_tail_len);
+            cow_eng->load_state(cow_state_tail.data(), pfx_at + live_tail_len);
+            if (cow_eng->kv_cow_bound_id() != slab2_id || cow_eng->kv_cow_bound_len() != pfx_at) {
+                fail_msg = "suffix reload after capture_kv_cow_prefix detached slab2";
+                throw std::runtime_error(fail_msg);
+            }
+            cow_eng->eval(&probe_tok, 1, true);
+            ref_eng->bind(2);
+            ref_eng->reset();
+            ref_eng->eval(shared_pfx.data(), (int) shared_pfx.size(), false);
+            ref_eng->eval(live_tail.data(), (int) live_tail.size(), false);
+            ref_eng->eval(&probe_tok, 1, true);
+            (void) check_logits("5d capture_kv_cow_prefix tail reload", cow_eng->logits(), ref_eng->logits(), solo_tol);
+
+            // 6. Aligned rewind < pfx_len stays CoW; unaligned rewind forces materialize_bound_kv_cow_prefix().
+            cow_eng->bind(1);
+            cow_eng->load_state(cow_state_align.data(), align_pos);
+            if (cow_eng->kv_cow_bound_id() != slab_id || cow_eng->kv_cow_bound_len() != align_pos) {
+                fail_msg = "aligned rewind < pfx_len did not stay CoW at aligned length";
+                throw std::runtime_error(fail_msg);
+            }
+            cow_eng->eval(&probe_tok, 1, true);
+            ref_eng->bind(1);
+            ref_eng->load_state(ref_state_align.data(), align_pos);
+            ref_eng->eval(&probe_tok, 1, true);
+            (void) check_logits("6 aligned rewind", cow_eng->logits(), ref_eng->logits(), solo_tol);
+
+            cow_eng->bind(1);
+            cow_eng->load_state(cow_state_unalign.data(), unalign_pos);
+            if (cow_eng->kv_cow_bound_id() != 0 || cow_eng->kv_cow_bound_len() != 0) {
+                fail_msg = "unaligned rewind did not materialize CoW slab";
+                throw std::runtime_error(fail_msg);
+            }
+            cow_eng->eval(&probe_tok, 1, true);
+            ref_eng->bind(1);
+            ref_eng->load_state(ref_state_unalign.data(), unalign_pos);
+            ref_eng->eval(&probe_tok, 1, true);
+            (void) check_logits("6 unaligned rewind materialized", cow_eng->logits(), ref_eng->logits(), solo_tol);
+
+            // 6b. Unaligned mount_kv_cow_prefix(slab_id, unalign_pos) materializes directly via materialize_kv_cow_slab.
+            cow_eng->bind(1);
+            cow_eng->reset();
+            if (!cow_eng->mount_kv_cow_prefix(slab_id, unalign_pos) ||
+                cow_eng->kv_cow_bound_id() != 0 || cow_eng->kv_cow_bound_len() != 0) {
+                fail_msg = "unaligned mount_kv_cow_prefix did not materialize cleanly";
+                throw std::runtime_error(fail_msg);
+            }
+            cow_eng->load_state(cow_state_unalign.data(), unalign_pos);
+            cow_eng->eval(&probe_tok, 1, true);
+            (void) check_logits("6b unaligned mount_kv_cow_prefix", cow_eng->logits(), ref_eng->logits(), solo_tol);
+
+            // 7. Full release & zero slab / VRAM pool leak.
+            for (int s = 0; s < 3; ++s) {
+                cow_eng->bind(s);
+                cow_eng->reset();
+                cow_eng->release_kv();
+            }
+            cow_eng->release_kv_cow_prefix(slab_id);
+            cow_eng->release_kv_cow_prefix(slab2_id);
+            if (cow_eng->has_kv_cow_prefix(slab_id) || cow_eng->has_kv_cow_prefix(slab2_id) ||
+                cow_eng->kv_cow_total_prefix_bytes() != 0) {
+                fail_msg = "slab leak after release_kv + release_kv_cow_prefix";
+                throw std::runtime_error(fail_msg);
+            }
+            if (tc.use_vpool && cow_eng->stage_vpool_bytes(0) < vpool_before) {
+                fail_msg = "vpool handle leak after release_kv_cow_prefix";
+                throw std::runtime_error(fail_msg);
+            }
+            if (cudaGetLastError() != cudaSuccess) {
+                fail_msg = "sticky CUDA error after CoW lifecycle";
+                throw std::runtime_error(fail_msg);
+            }
+            ok = true;
+        } catch (const std::exception& e) {
+            if (fail_msg.empty()) fail_msg = e.what();
+            std::fprintf(stderr, "  %s failed: %s\n", tc.tag, fail_msg.c_str());
+        }
+        expect(ok, tc.tag);
+    }
+}
+}  // namespace
+#endif
+
 int main() {
     // 1. Cross-TU ABI layout parity & mismatch detection (#439, #448, #492).
     {
@@ -9636,6 +10096,10 @@ int main() {
         write_synthetic_qwen4_s128(q4_ring_path);
         test_cuda_pinned_row_ring_parity(q4_ring_path);
     }
+#endif
+#if defined(STRATA_POLY_HAS_KV_COW) && !defined(STRATA_GPU_METAL)
+    // 27. CUDA VMM zero-copy 2-segment KV CoW prefix sharing (STRATA_POLY_CUDA_KV_COW=1, Q8_0 & NVFP4).
+    test_cuda_kv_cow_prefix_sharing(tmp.path);
 #endif
 
     std::printf("%d checks, %d failed\n", checks, failed);
