@@ -275,6 +275,7 @@ class SetupMultiGpuTests(unittest.TestCase):
                 )()
 
             with (
+                mock.patch.object(setup.sys, "platform", "win32" if setup.WIN else "linux"),
                 mock.patch.object(setup, "CONTROL", True),
                 mock.patch.object(setup, "_CONTROL_HOME", home),
                 mock.patch.object(setup, "data_folder_for", lambda a: (data, [])),

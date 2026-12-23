@@ -230,6 +230,7 @@ class ModelStep(Base):
             await press(pilot, "enter")
         return start
 
+    @mock.patch.dict("os.environ", TERM="xterm-256color", STRATA_GLYPHS="unicode")
     def test_the_list_shows_real_figures_and_the_recommendation(self):
         async def case(app, pilot, ctx):
             await press(pilot, "enter")
@@ -533,6 +534,7 @@ class PicturesParallelTuning(Base):
             self.assertIn("Fit to my graphics card (3)", text_of(app))
         self.run_app(case, ctx=make_ctx(HW_24))
 
+    @mock.patch.dict("os.environ", TERM="xterm-256color", STRATA_GLYPHS="unicode")
     def test_tuning_choices_and_the_answer_changing_tick(self):
         async def case(app, pilot, ctx):
             await press(pilot, *self.reach_pictures(), "enter", "enter")

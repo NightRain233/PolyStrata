@@ -6,6 +6,7 @@ from __future__ import annotations
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import setup as S  # noqa: E402
@@ -26,6 +27,7 @@ class PolyKvInkling(unittest.TestCase):
         self.assertEqual(S.POLY_KV["int8k"], ("gemma4",))
         self.assertNotIn("inkling", S.POLY_KV["int8"])
 
+    @mock.patch.object(S.sys, "platform", "win32" if S.WIN else "linux")
     def test_fp8_needs_ampere_on_nvidia(self):
         self.assertFalse(S.poly_kv_card("fp8", {"arch": "75"}, False))    # RTX 2080 (Turing), the reporter's card
         self.assertTrue(S.poly_kv_card("fp8", {"arch": "80"}, False))

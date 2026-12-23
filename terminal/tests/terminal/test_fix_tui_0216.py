@@ -181,6 +181,7 @@ class SmallWindow(Base):
                 return await coro(app, pilot, ctx)
         return asyncio.run(go())
 
+    @mock.patch.dict("os.environ", TERM="xterm-256color", STRATA_GLYPHS="unicode")
     def test_the_recommendation_stays_visible_beside_the_disk_verdict(self):
         async def case(app, pilot, ctx):
             await press(pilot, "enter")

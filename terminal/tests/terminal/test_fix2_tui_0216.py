@@ -212,6 +212,7 @@ class S2Nothing80ColumnsCut(Base):
                 self.assertIn(option.note, t, option.kind)
         small(self, case, make_ctx())
 
+    @mock.patch.dict("os.environ", TERM="xterm-256color", STRATA_GLYPHS="unicode")
     def test_the_advanced_rows_that_do_not_fit_end_with_an_ellipsis(self):
         async def case(app, pilot, ctx):
             await goto(pilot, app, "advanced")
@@ -222,6 +223,7 @@ class S2Nothing80ColumnsCut(Base):
             self.assertTrue(any(l.endswith("…") for l in lines), lines)
         small(self, case, make_ctx())
 
+    @mock.patch.dict("os.environ", TERM="xterm-256color", STRATA_GLYPHS="unicode")
     def test_the_list_keeps_the_mark_of_the_recommendation_when_a_scrollbar_takes_two_cells(self):
         async def case(app, pilot, ctx):
             await press(pilot, "enter")

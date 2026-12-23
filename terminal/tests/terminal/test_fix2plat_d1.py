@@ -69,7 +69,7 @@ class OnlyTheSmallFile(unittest.TestCase):
 
 class NamesTheFiles(unittest.TestCase):
     def test_nothing_there_offline_names_both_files_with_sizes(self):
-        with tempfile.TemporaryDirectory() as d, mock.patch.object(drafting_fetch, "online", return_value=False), \
+        with tempfile.TemporaryDirectory(prefix="shard-") as d, mock.patch.object(drafting_fetch, "online", return_value=False), \
                 mock.patch.object(drafting, "engine_has_selector_q4", return_value=True):
             with self.assertRaises(drafting_fetch.OfflineError) as caught:
                 drafting_fetch.ensure(d)
@@ -78,8 +78,9 @@ class NamesTheFiles(unittest.TestCase):
         self.assertIn("qwen3.8-flash-next-dflash2.q4_0.pack (522 MB)", note)
         self.assertIn("qwen3.8-flash-next-dflash2.q4_0-selq4.pack (340 MB)", note)
         self.assertIn("one of these files", note)
-        self.assertIn(str(Path(d) / "dflash2"), note)
-        self.assertNotIn("sha", note.lower())
+        folder = str(Path(d) / "dflash2")
+        self.assertIn(folder, note)
+        self.assertNotIn("sha", note.replace(folder, "").lower())
 
     def test_an_engine_that_cannot_read_the_small_file_is_not_told_to_copy_it(self):
         note = drafting_fetch.offline_files_note("/data", engine_reads_q4=False)
