@@ -1787,7 +1787,7 @@ inline void softmax32_v3_multi(threadgroup const float* sS, threadgroup const uc
 }
 
 // KV_FMT: 0 = F16, 1 = Q8_0, 2 = NVFP4-G16 (144 B/head at dim == 256).
-template <int KV_FMT, bool HAS_RING = true>
+template <int KV_FMT, bool HAS_RING = true, bool HAS_COW = false>
 kernel void q4_qsa_attend_batch_v3_mpp_kernel(constant Q4Args& a [[buffer(0)]],
                                               uint2 group [[threadgroup_position_in_grid]],
                                               ushort tid [[thread_index_in_threadgroup]]) {
@@ -1877,7 +1877,28 @@ kernel void q4_qsa_attend_batch_v3_mpp_kernel(constant Q4Args& a [[buffer(0)]],
     device const half* k_scales = (KV_FMT == 1) ? static_cast<device const half*>(a.p[4]) : nullptr;
     device const char* v_codes = (KV_FMT == 1) ? static_cast<device const char*>(a.p[5]) : nullptr;
     device const half* v_scales = (KV_FMT == 1) ? static_cast<device const half*>(a.p[6]) : nullptr;
-    const int eff_ring = HAS_RING ? ring : 0;
+    device const char* pfx_k_codes = nullptr;
+    device const half* pfx_k_scales = nullptr;
+    device const char* pfx_v_codes = nullptr;
+    device const half* pfx_v_scales = nullptr;
+    device const uchar* pfx_k_nv4 = nullptr;
+    device const uchar* pfx_v_nv4 = nullptr;
+    int pfx_len = 0;
+    if constexpr (HAS_COW) {
+        if constexpr (KV_FMT == 1) {
+            pfx_k_codes = static_cast<device const char*>(a.pfx_p[0]);
+            pfx_k_scales = static_cast<device const half*>(a.pfx_p[1]);
+            pfx_v_codes = static_cast<device const char*>(a.pfx_p[2]);
+            pfx_v_scales = static_cast<device const half*>(a.pfx_p[3]);
+            pfx_len = (a.pfx_len > 0) ? a.pfx_len : 0;
+        } else if constexpr (KV_FMT == 2) {
+            pfx_k_nv4 = static_cast<device const uchar*>(a.pfx_p[0]);
+            pfx_v_nv4 = static_cast<device const uchar*>(a.pfx_p[2]);
+            pfx_len = (a.pfx_len > 0) ? a.pfx_len : 0;
+        }
+    }
+    const int eff_ring = (HAS_COW && pfx_len > 0) ? 0 : (HAS_RING ? ring : 0);
+    const int sfx_ring = (HAS_COW && pfx_len > 0) ? (HAS_RING ? ring : 0) : 0;
 
     const ulong k_cs = (KV_FMT == 1) ? a.kv_rs : 0ul;
     const ulong k_ss = k_cs >> 5;
@@ -1951,9 +1972,10 @@ kernel void q4_qsa_attend_batch_v3_mpp_kernel(constant Q4Args& a [[buffer(0)]],
     uint4 f16_buf[4];
     Nvfp4HalfRow nv4_buf[4];
     if (n_sub > 0) {
-        prefetch_kv32x256_cells<KV_FMT>(k_f16, kv_f16_rs, k_codes, k_scales, nullptr, nullptr, 0, 0,
-                                        k_cs, k_ss, k_nv4, nullptr, n_kv, s_cells[0], n_sub, kvh, tid,
-                                        q8_buf, f16_buf, nv4_buf);
+        prefetch_kv32x256_cells<KV_FMT, HAS_COW>(k_f16, kv_f16_rs, k_codes, k_scales,
+                                                 pfx_k_codes, pfx_k_scales, pfx_len, sfx_ring,
+                                                 k_cs, k_ss, k_nv4, pfx_k_nv4, n_kv, s_cells[0], n_sub, kvh, tid,
+                                                 q8_buf, f16_buf, nv4_buf);
     }
 
     while (n_sub > 0) {
@@ -1965,9 +1987,10 @@ kernel void q4_qsa_attend_batch_v3_mpp_kernel(constant Q4Args& a [[buffer(0)]],
             op_qk.run(tQ, tKV, cS);
             cS.store(tS);
         }
-        prefetch_kv32x256_cells<KV_FMT>(v_f16, kv_f16_rs, v_codes, v_scales, nullptr, nullptr, 0, 0,
-                                        v_cs, v_ss, v_nv4, nullptr, n_kv, s_cells[cur], n_sub, kvh, tid,
-                                        q8_buf, f16_buf, nv4_buf);
+        prefetch_kv32x256_cells<KV_FMT, HAS_COW>(v_f16, kv_f16_rs, v_codes, v_scales,
+                                                 pfx_v_codes, pfx_v_scales, pfx_len, sfx_ring,
+                                                 v_cs, v_ss, v_nv4, pfx_v_nv4, n_kv, s_cells[cur], n_sub, kvh, tid,
+                                                 q8_buf, f16_buf, nv4_buf);
         const int nxt = cur ^ 1;
         if (warp == 0u) {
             const int nn = next_tile_v3_warp0<HAS_RING>(use_merge, sel_ids, sel_cap, qi0, qt_here, s_n_ids,
@@ -1998,9 +2021,10 @@ kernel void q4_qsa_attend_batch_v3_mpp_kernel(constant Q4Args& a [[buffer(0)]],
         cur = nxt;
         n_sub = s_n_sub[cur];
         if (n_sub > 0) {
-            prefetch_kv32x256_cells<KV_FMT>(k_f16, kv_f16_rs, k_codes, k_scales, nullptr, nullptr, 0, 0,
-                                            k_cs, k_ss, k_nv4, nullptr, n_kv, s_cells[cur], n_sub, kvh, tid,
-                                            q8_buf, f16_buf, nv4_buf);
+            prefetch_kv32x256_cells<KV_FMT, HAS_COW>(k_f16, kv_f16_rs, k_codes, k_scales,
+                                                     pfx_k_codes, pfx_k_scales, pfx_len, sfx_ring,
+                                                     k_cs, k_ss, k_nv4, pfx_k_nv4, n_kv, s_cells[cur], n_sub, kvh, tid,
+                                                     q8_buf, f16_buf, nv4_buf);
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
@@ -2038,3 +2062,11 @@ template [[host_name("q4_qsa_attend_batch_v3_mpp_q8_8_nopfx")]]
 kernel decltype(q4_qsa_attend_batch_v3_mpp_kernel<1, false>) q4_qsa_attend_batch_v3_mpp_kernel<1, false>;
 template [[host_name("q4_qsa_attend_batch_v3_mpp_nvfp4_8_nopfx")]]
 kernel decltype(q4_qsa_attend_batch_v3_mpp_kernel<2, false>) q4_qsa_attend_batch_v3_mpp_kernel<2, false>;
+template [[host_name("q4_qsa_attend_batch_v3_mpp_q8_8_cow")]]
+kernel decltype(q4_qsa_attend_batch_v3_mpp_kernel<1, true, true>) q4_qsa_attend_batch_v3_mpp_kernel<1, true, true>;
+template [[host_name("q4_qsa_attend_batch_v3_mpp_q8_8_cow_nopfx")]]
+kernel decltype(q4_qsa_attend_batch_v3_mpp_kernel<1, false, true>) q4_qsa_attend_batch_v3_mpp_kernel<1, false, true>;
+template [[host_name("q4_qsa_attend_batch_v3_mpp_nvfp4_8_cow")]]
+kernel decltype(q4_qsa_attend_batch_v3_mpp_kernel<2, true, true>) q4_qsa_attend_batch_v3_mpp_kernel<2, true, true>;
+template [[host_name("q4_qsa_attend_batch_v3_mpp_nvfp4_8_cow_nopfx")]]
+kernel decltype(q4_qsa_attend_batch_v3_mpp_kernel<2, false, true>) q4_qsa_attend_batch_v3_mpp_kernel<2, false, true>;

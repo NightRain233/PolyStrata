@@ -1050,15 +1050,19 @@ bool q4_qsa_score_v3_raw(const float* idx_q, const void* idx_pool, bool pool_f16
 bool q4_qsa_attend_v3_raw(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
                           const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                           float* out, float* part_buf, size_t part_floats,
-                          int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream);
+                          int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
+                          const QsaKv2Seg* pfx = nullptr);
 bool q4_qsa_attend_v3_nvfp4_raw(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
                                 const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                                 float* out, float* part_buf, size_t part_floats,
-                                int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream);
+                                int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
+                                const QsaKv2Seg* pfx = nullptr);
 void set_qsa_prefill_v3_for_test(int mode) noexcept;
 void set_qsa_prefill_v3_fast_for_test(int mode) noexcept;
+void set_qsa_v3_cow_for_test(int mode) noexcept;
 bool q4_qsa_prefill_v3_enabled() noexcept;
 bool q4_qsa_prefill_v3_fast_enabled() noexcept;
+bool q4_qsa_v3_cow_enabled() noexcept;
 bool qsa_score_v4_enabled() noexcept;
 void set_qsa_score_v4_for_test(int mode) noexcept;
 size_t q4_qsa_mpp_store_bytes() noexcept;
@@ -1684,6 +1688,8 @@ bool metal_qsa_a10_merge_v2_enabled() noexcept;
 void metal_qsa_a10_merge_v2_set_override(int v) noexcept;
 bool metal_qsa_a10_cow_enabled() noexcept;
 void metal_qsa_a10_cow_set_override(int v) noexcept;
+bool metal_qsa_a10_solo_cow_enabled() noexcept;
+void metal_qsa_a10_solo_cow_set_override(int v) noexcept;
 bool metal_qsa_seqs_split_boost_enabled() noexcept;
 void metal_qsa_seqs_split_boost_set_override(int v) noexcept;
 bool metal_qsa_decode_shared_pfx_enabled() noexcept;

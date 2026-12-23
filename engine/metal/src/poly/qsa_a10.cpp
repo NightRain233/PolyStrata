@@ -94,6 +94,7 @@ std::atomic<int> g_override_qsa_nvfp4_fast{-1};
 std::atomic<int> g_override_qsa_a10_fexp{-1};
 std::atomic<int> g_override_qsa_a10_merge_v2{-1};
 std::atomic<int> g_override_qsa_a10_cow{-1};
+std::atomic<int> g_override_qsa_a10_solo_cow{-1};
 std::atomic<int> g_override_qsa_seqs_split_boost{-1};
 std::atomic<int> g_override_qsa_decode_shared_pfx{-1};
 
@@ -1230,6 +1231,20 @@ bool metal_qsa_a10_cow_enabled() noexcept {
     return metal_detail::qsa_a10_cow_ready();
 }
 
+void metal_qsa_a10_solo_cow_set_override(int v) noexcept {
+    g_override_qsa_a10_solo_cow.store(v, std::memory_order_relaxed);
+}
+
+bool metal_qsa_a10_solo_cow_enabled() noexcept {
+    if (!metal_qsa_a10_fast_enabled() || !metal_qsa_a10_cow_enabled()) return false;
+    const int ov = g_override_qsa_a10_solo_cow.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool env_on = [] {
+        return metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_A10_SOLO_COW") == 1;
+    }();
+    return env_on;
+}
+
 void metal_qsa_seqs_split_boost_set_override(int v) noexcept {
     g_override_qsa_seqs_split_boost.store(v, std::memory_order_relaxed);
 }
@@ -1349,6 +1364,41 @@ bool q4_qsa_a10_attend_seqs(const float* q, const Q4MetalKvSeqs& seqs,
         qg, out_xh, out_f32, q8_out, part_buf, part_floats,
         dim, n_head, n_kv, scale, stream,
         metal_qsa_a10_fexp_enabled());
+}
+
+bool q4_qsa_a10_attend_solo_cow_try(const float* q, Kvq8 kq8, Kvq8 vq8, const QsaKv2Seg* pfx,
+                                    const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                                    const float* qg, void* out_xh, float* out_f32, void* q8_out,
+                                    float* part_buf, size_t part_floats,
+                                    int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream) {
+    if (!metal_qsa_a10_solo_cow_enabled()) return false;
+    if (ring != 0) return false;
+    if (rows < 1 || rows > 16 || rows > Q4MetalKvSeqs::kMax) return false;
+    if (dim != 256 || n_kv <= 0 || n_head <= 0 || (n_head % n_kv) != 0) return false;
+    if (!pfx || pfx->pfx_len <= 0) return false;
+    if (!kq8.codes || !kq8.scales || !vq8.codes || !vq8.scales) return false;
+    if (!pfx->k.codes || !pfx->k.scales || !pfx->v.codes || !pfx->v.scales) return false;
+    const size_t contig_rs = size_t(n_kv) * 256ULL;
+    if ((kq8.rs != 0 && kq8.rs != contig_rs) || (vq8.rs != 0 && vq8.rs != contig_rs)) return false;
+
+    Q4MetalKvSeqs seqs{};
+    seqs.n_rows = rows;
+    seqs.is_q8 = 1;
+    seqs.is_nvfp4 = 0;
+    for (int r = 0; r < rows; ++r) {
+        seqs.k_data[r] = const_cast<int8_t*>(kq8.codes);
+        seqs.k_scales[r] = const_cast<uint16_t*>(kq8.scales);
+        seqs.v_data[r] = const_cast<int8_t*>(vq8.codes);
+        seqs.v_scales[r] = const_cast<uint16_t*>(vq8.scales);
+        seqs.pfx_k_data[r] = pfx->k.codes;
+        seqs.pfx_k_scales[r] = pfx->k.scales;
+        seqs.pfx_v_data[r] = pfx->v.codes;
+        seqs.pfx_v_scales[r] = pfx->v.scales;
+        seqs.pfx_len[r] = pfx->pfx_len;
+    }
+    return q4_qsa_a10_attend_seqs(q, seqs, sel_ids, sel_cap, sel_count,
+                                  qg, out_xh, out_f32, q8_out, part_buf, part_floats,
+                                  dim, n_head, n_kv, scale, stream);
 }
 
 }  // namespace strata::poly
