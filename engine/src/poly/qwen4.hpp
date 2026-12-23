@@ -49,6 +49,7 @@ class Qwen4 final : public Engine {
 #if defined(STRATA_GPU_METAL)
     friend struct BatchMtpChainTestAccess;
 #endif
+    friend struct PinnedRowRingTestAccess;
 public:
     ~Qwen4() override;
     void prompt_begins(const int32_t* tokens, int64_t pos0, int64_t total_n) override;
@@ -1129,6 +1130,7 @@ private:
     float* h_df2_ring_ = nullptr;
     float* d_df2_ring_ = nullptr;   ///< Metal UMA device pointer aliasing h_df2_ring_ (0 extra RAM)
     static bool compact_idx_save_enabled() noexcept;
+    bool compact_idx_save_ = compact_idx_save_enabled();
     bool compact_idx_slot(const Block& B) const noexcept;
     bool any_compact_idx_slot() const noexcept;
     float* d_df2_stage_ = nullptr;
