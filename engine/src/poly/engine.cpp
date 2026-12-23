@@ -6,6 +6,7 @@
 #include "cold_lut_cache.hpp"
 #include "basinkv.hpp"
 #include "device_pick.hpp"
+#include "ple_global_prefetch.hpp"
 #include "q4k_quant.hpp"
 #include "sampler.hpp"
 #include "stage_copy.hpp"
@@ -13951,6 +13952,19 @@ void Engine::load(const Options& o) {
             std::fprintf(stderr,
                          "strata-poly: STRATA_POLY_AUTO_PLE_DIRECT=1: enabling --ple-direct to preserve host RAM for "
                          "cache-less cold-expert mirror\n");
+        }
+    }
+#endif
+#if defined(STRATA_GPU_METAL)
+    {
+        const MetaValue* ga = gg_->get("general.architecture");
+        const bool is_qwen4 = ga && ga->s == "qwen4exp";
+        if (should_metal_auto_ple_direct(/*is_metal=*/true, is_qwen4, opt_.ple_direct, opt_.ple_direct_explicit,
+                                         std::getenv("STRATA_PLE_DIRECT"), metal_host_total_bytes())) {
+            opt_.ple_direct = 1;
+            std::fprintf(stderr,
+                         "strata-poly: <= 18 GiB Metal unified memory: auto-enabling --ple-direct for qwen4exp "
+                         "(override with --ple-mmap or STRATA_PLE_DIRECT=0)\n");
         }
     }
 #endif

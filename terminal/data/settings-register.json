@@ -41985,12 +41985,19 @@
   {
    "name": "STRATA_PLE_DIRECT",
    "backends": [
-    "cuda-hip"
+    "cuda-hip",
+    "metal"
    ],
    "reads": [
     {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 13963,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/src/poly/main.cpp",
-     "line": 6874,
+     "line": 8997,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -42014,7 +42021,7 @@
    "last_date": "2026-12-11",
    "status": "opt-in",
    "owner": "poly",
-   "note": "Qwen4 PLE table I/O: 1 = direct row reader (as --ple-direct), 0 = map (default, as --ple-mmap), auto = direct when host RAM < table + 8 GiB. The flags override it.",
+   "note": "Qwen4 PLE table I/O: 1 = direct row reader (as --ple-direct; auto-enabled on <= 18 GiB Metal unified memory), 0 = map (default on > 18 GiB Macs and CUDA/HIP, as --ple-mmap), auto = direct when host RAM < table + 8 GiB. CLI flags override it.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -42071,6 +42078,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PLE_GLOBAL_PREFETCH",
+   "backends": [
+    "cuda-hip",
+    "metal",
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 785,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "poly",
+   "note": "Qwen4 prompt-wide PLE deduplication, single-window ascending-LBA PleReader::issue() with zero-reissue consumption, cross-window async prefetch, bounded prompt-scoped heavy-hitter cache, and opt-in --ple-mmap batch dedup + offset-sort (0/1/on/off/true/false). Default ON strictly on <= 18 GiB Metal Macs with --ple-direct (measured +42% 64K Prefill, 14.4x less PLE wait, +5.6% Decode on 16 GB M4); default OFF on > 18 GiB Macs, --ple-mmap, and CUDA/HIP/SYCL. Set 0 to roll back.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PLE_PROBE",
    "backends": [
     "cuda-hip",
@@ -42107,6 +42149,41 @@
    "status": "research",
    "owner": "program",
    "note": "[auto] diagnostic / trace / measurement switch by name or by code, not documented for users",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PLE_PROMPT_HOT_MIB",
+   "backends": [
+    "cuda-hip",
+    "metal",
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 786,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "32",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "MiB budget (0..512, default 32) for Qwen4's prompt-scoped PLE heavy-hitter row cache when STRATA_PLE_GLOBAL_PREFETCH is active; 0 disables the prompt hot cache and all memory is released on end_read/reset.",
    "retire_after": "",
    "retired_in": ""
   },

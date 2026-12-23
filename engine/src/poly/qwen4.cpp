@@ -57,6 +57,7 @@
 #include <array>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -389,6 +390,10 @@ Qwen4::~Qwen4() {
     kv_cold_close();
 #endif
     // the reads' landing places go before the reader, each queue on its own (a throw from one does not skip the other)
+    try {
+        ple_global_reset(/*emit_stats=*/false);
+    } catch (...) {
+    }
     try {
         ple_drain_ahead();
     } catch (...) {
@@ -769,6 +774,20 @@ void Qwen4::load_geometry() {
                          r == 0 ? "applied" : "failed");
         }
 #endif
+#if defined(STRATA_GPU_METAL)
+        constexpr bool kPleIsMetal = true;
+        const uint64_t ple_host_ram = metal_host_total_bytes();
+#else
+        constexpr bool kPleIsMetal = false;
+        const uint64_t ple_host_ram = 0;
+#endif
+        ple_global_prefetch_enabled_ = resolve_ple_global_prefetch_env(
+            std::getenv("STRATA_PLE_GLOBAL_PREFETCH"), kPleIsMetal, ple_direct_, ple_host_ram);
+        ple_prompt_hot_mib_ = parse_ple_prompt_hot_mib_env(std::getenv("STRATA_PLE_PROMPT_HOT_MIB"));
+        if (ple_global_prefetch_enabled_) {
+            std::fprintf(stderr, "strata-poly: qwen4: PLE global prefetch enabled (%s, prompt_hot_mib=%d)\n",
+                         ple_direct_ ? "direct" : "mmap", ple_prompt_hot_mib_);
+        }
         if (ple_gg_) {
             std::fprintf(stderr, "strata-poly: qwen4: PLE table from %s (%s, %llu rows, %.2f GiB, %s)\n",
                          ple_gg_->path().c_str(), pt->type_name(), (unsigned long long) ple_table_rows_,
@@ -2219,10 +2238,13 @@ void Qwen4::pack_load_state(const uint8_t* raw_src, uint8_t* dev_dst) const {
 size_t Qwen4::extra_bytes() const { return extra_bytes_; }
 
 size_t Qwen4::host_extra_bytes() const {
-    if (!ple_reader_ || !ple_reader_->is_open() || ple_row_bytes_ == 0) return 0;
-    const uint64_t cap = ple_reader_->cache_capacity();
-    const size_t entry_bytes = ple_row_bytes_ + sizeof(uint32_t);
-    return cap <= (uint64_t) (SIZE_MAX / entry_bytes) ? (size_t) cap * entry_bytes : SIZE_MAX;
+    size_t bytes = 0;
+    if (ple_reader_ && ple_reader_->is_open() && ple_row_bytes_ > 0) {
+        const uint64_t cap = ple_reader_->cache_capacity();
+        const size_t entry_bytes = ple_row_bytes_ + sizeof(uint32_t);
+        bytes = cap <= (uint64_t) (SIZE_MAX / entry_bytes) ? (size_t) cap * entry_bytes : SIZE_MAX;
+    }
+    return saturating_add_sz(bytes, ple_global_.hot.raw_capacity_bytes());
 }
 
 int Qwen4::widest() const {
@@ -4265,98 +4287,6 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
     }
 #endif
 
-    auto hash_token = [&](int t, int32_t tok0, auto&& get_prev) {
-        int64_t ctx[8];
-        ctx[0] = (int64_t) tok0;
-        bool cut = false;
-        for (int s = 1; s < ple_ngram_; ++s) {
-            const int32_t pt = cut ? -1 : get_prev(s);
-            cut = cut || pt < 0 || pt == ple_eos_;
-            ctx[s] = cut ? (int64_t) ple_eos_ : (int64_t) pt;
-        }
-        int64_t* dst = ple_idx_.data() + (size_t) t * (size_t) ple_n_heads_;
-        for (int ng = 2; ng <= ple_ngram_; ++ng) {
-            uint64_t mixed = (uint64_t) ctx[0] * ple_mult_[0];
-            for (int j = 1; j < ng; ++j) mixed ^= (uint64_t) ctx[j] * ple_mult_[(size_t) j];
-            const int base = (ng - 2) * ple_per_gram_;
-            for (int g = 0; g < ple_per_gram_; ++g) {
-                const int h = base + g;
-                dst[h] = (int64_t) (mixed % ple_vocab_sizes_[(size_t) h] + ple_offsets_[(size_t) h]);
-            }
-        }
-    };
-
-    if (rows_of_) {
-        std::vector<int32_t> cur((size_t) n);
-        for (int r = 0; r < n; ++r) cur[(size_t) r] = tokens[r];
-        for (int r = 0; r < n; ++r) {
-            const int seq = rows_of_[r].seq;
-            const int64_t p = rows_of_[r].pos;
-#if !defined(STRATA_GPU_SYCL)
-            if (ro_step_verify_tree_ && (size_t) seq < batch_tree_hosts_.size()) {
-                int seg_start = r;
-                while (seg_start > 0 && rows_of_[seg_start - 1].seq == seq) --seg_start;
-                const int u_loc = r - seg_start;
-                const PolyTreeSpec& ts = batch_tree_hosts_[(size_t) seq];
-                if (u_loc < 0 || u_loc >= (int) ts.n || u_loc >= 8)
-                    throw std::logic_error("Qwen4::prepare_ple mini-tree: node index out of range");
-                const int dep = (int) ts.depth[u_loc];
-                const int64_t seg_pos0 = rows_of_[seg_start].pos;
-                hash_token(r, cur[(size_t) r], [&](int s) -> int32_t {
-                    if (s <= dep) {
-                        return cur[(size_t) (seg_start + (int) ts.anc[u_loc][dep - s])];
-                    }
-                    const int64_t pp = seg_pos0 + dep - s;
-                    if (pp < 0) return -1;
-                    return ple_ring_[(size_t) seq][(size_t) (pp & (kPleRing - 1))];
-                });
-                continue;
-            }
-#endif
-            hash_token(r, cur[(size_t) r], [&](int s) -> int32_t {
-                const int64_t pp = p - s;
-                if (pp < 0) return -1;
-                for (int prev = r - 1; prev >= 0 && rows_of_[prev].seq == seq; --prev) {
-                    if (rows_of_[prev].pos == pp) return cur[(size_t) prev];
-                }
-                return ple_ring_[(size_t) seq][(size_t) (pp & (kPleRing - 1))];
-            });
-        }
-        if (!step_ro_verify_ && !ro_step_verify_) {
-            for (int r = 0; r < n; ++r) {
-                const int seq = rows_of_[r].seq;
-                const int64_t p = rows_of_[r].pos;
-                ple_ring_[(size_t) seq][(size_t) (p & (kPleRing - 1))] = cur[(size_t) r];
-            }
-        }
-    } else if (tree_verify_) {
-        auto& rg = ple_ring_[(size_t) bound_];
-        for (int t = 0; t < n; ++t) {
-            const int dep = (int) cur_tree_.depth[t];
-            hash_token(t, tokens[t], [&](int s) -> int32_t {
-                if (s <= dep) return tokens[(int) cur_tree_.anc[t][dep - s]];
-                const int64_t pp = pos_ + dep - s;
-                if (pp < 0) return -1;
-                return rg[(size_t) (pp & (kPleRing - 1))];
-            });
-        }
-    } else {
-        std::vector<int32_t> cur((size_t) n);
-        for (int t = 0; t < n; ++t) cur[(size_t) t] = image_at(pos_ + t) ? ple_img_ : tokens[t];
-        auto& rg = ple_ring_[(size_t) bound_];
-        for (int t = 0; t < n; ++t) {
-            const int64_t p = pos_ + t;
-            hash_token(t, cur[(size_t) t], [&](int s) -> int32_t {
-                const int64_t pp = p - s;
-                if (pp < 0) return -1;
-                if (pp >= pos_) return cur[(size_t) (pp - pos_)];
-                return rg[(size_t) (pp & (kPleRing - 1))];
-            });
-        }
-        const int first_save = std::max(0, n - kPleRing);
-        for (int t = first_save; t < n; ++t) rg[(size_t) ((pos_ + t) & (kPleRing - 1))] = cur[(size_t) t];
-    }
-
 #if defined(STRATA_GPU_METAL)
     // On unified memory, begin_step() runs immediately after cudaStreamSynchronize(st_), so small
     // PLE embeddings can be written directly into ple_emb_'s shared host view with zero copy2/event sync.
@@ -4368,59 +4298,306 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
     float* direct_dst = nullptr;
 #endif
     float* emb_dst = direct_dst ? direct_dst : h_ple_emb_;
-    if (ple_direct_) {
-        // the whole step's rows at once: the reader dedupes them, sorts them by page and runs its reads on its
-        // io thread, and collect blocks only for the ones the disk still owes - the same issue/collect pair the
-        // Flash Next engine runs for its own n-gram PLE, over the same table layout
-        ple_drain_ahead();   // the rows read ahead are in the row cache now
-        // a prompt's (read_begins()), only while this call is that read's: another sequence, or tokens that are not
-        // the read's (a read given up, then another request), and what it asked for is dropped
-        if (!ple_pr_tok_.empty()) {
-            const int64_t end = ple_pr_pos0_ + (int64_t) ple_pr_tok_.size();
-            bool same = !rows_of_ && bound_ == ple_pr_seq_ && pos_ >= ple_pr_pos0_ && pos_ + n <= end;
-            for (int t = 0; same && t < n; ++t) {
-                const int32_t want = image_at(pos_ + t) ? ple_img_ : tokens[t];
-                same = ple_pr_tok_[(size_t) (pos_ + t - ple_pr_pos0_)] == want;
-            }
-            if (!same) ple_ahead_reset();
-        }
-        if (!ple_pr_.empty() || ple_pr_next_ < ple_pr_pos0_ + (int64_t) ple_pr_tok_.size()) {   // a prompt's (read_begins())
-            ple_prompt_drain(pos_ + n);
-            const int64_t pr_end = ple_pr_pos0_ + (int64_t) ple_pr_tok_.size();
-            if (pos_ >= ple_pr_pos0_ && pos_ < pr_end) ple_prompt_issue(pos_ + n + kPleAheadToks);
-            if (ple_pr_.empty() && ple_pr_next_ >= pr_end) {   // the read's rows are all in
-                ple_pr_tok_.clear();
-                ple_pr_asked_.clear();
-                ple_pr_seq_ = -1;
-            }
-        }
-        std::vector<uint32_t> asked((size_t) n * (size_t) ple_n_heads_);
-        for (size_t i = 0; i < asked.size(); ++i) asked[i] = (uint32_t) ple_idx_[i];
-        const strata::ngram::PleReader::Ticket tk = ple_reader_->issue(asked.data(), asked.size(), h_ple_raw_);
-        std::string err;
-        if (!ple_reader_->collect(tk, err))
-            throw std::runtime_error("qwen4: the direct PLE table read failed: " + err);
-    }
-    auto dequant_tok = [&](int t) {
-        const int64_t* idx = ple_idx_.data() + (size_t) t * (size_t) ple_n_heads_;
-        float* dst = emb_dst + (size_t) t * (size_t) ple_dim_;
-        for (int h = 0; h < ple_n_heads_; ++h) {
-            const uint8_t* src = ple_direct_
-                                     ? h_ple_raw_ + ((size_t) t * (size_t) ple_n_heads_ + (size_t) h) * ple_row_bytes_
-                                     : ple_table_ + (size_t) idx[h] * ple_row_bytes_;
-            type_to_floats(ple_type_, src, dst + (size_t) h * (size_t) ple_head_dim_, ple_head_dim_);
-        }
-    };
     // Fault the rows through the PLE pool's width (see load_geometry): the gather is disk-time, and the pool's
     // queue depth is what sets the rate.  Falls back to the engine pool where no PLE pool was made.
     Workers* const gather = ple_workers_ ? ple_workers_.get() : workers_.get();
-    if (n >= 4 && gather) gather->run(n, dequant_tok);
-    else for (int t = 0; t < n; ++t) dequant_tok(t);
-    if (!ple_direct_ && ple_table_ && n > 0 && ple_n_heads_ > 0) {
-        const size_t total = saturating_mul_sz((size_t) ple_table_rows_, ple_row_bytes_);
-        const size_t rows_touched = saturating_mul_sz((size_t) n, (size_t) ple_n_heads_);
-        const size_t row_span = std::max(ple_row_bytes_, ple_os_page_bytes());
-        ple_warmer_.note_touched(saturating_mul_sz(rows_touched, row_span), total);
+
+    // Opt-in STRATA_PLE_GLOBAL_PREFETCH=1 (--ple-direct): consume pre-deduplicated PleWindowJob directly
+    // with O(1) tok_slots indirection and zero second PleReader::issue() call, overlapping the next window's
+    // SSD reads across Layers 2..39.
+    bool used_global_window = false;
+    if (ple_global_prefetch_enabled_ && ple_direct_ && ple_reader_ && ple_reader_->is_open() &&
+        (ple_global_.cur_win || ple_global_.next_win)) {
+        if (rows_of_ || tree_verify_ || step_ro_verify_ || ro_step_verify_) {
+            ple_global_reset(/*emit_stats=*/false);
+        } else {
+            ple_drain_ahead();
+            std::vector<int32_t> cur((size_t) n);
+            for (int t = 0; t < n; ++t) cur[(size_t) t] = image_at(pos_ + t) ? ple_img_ : tokens[t];
+            auto& rg = ple_ring_[(size_t) bound_];
+
+            PleWindowJob* cur_w = ple_global_.cur_win.get();
+            PleWindowJob* next_w = ple_global_.next_win.get();
+
+            auto run_single_win = [&](PleWindowJob& w) {
+                std::string err;
+                if (!collect_ple_window(w, err)) {
+                    ple_global_reset(/*emit_stats=*/false);
+                    throw std::runtime_error("qwen4: the direct PLE table read failed: " + err);
+                }
+                maybe_issue_next_ple_window();
+
+                const int first_save = std::max(0, n - kPleRing);
+                for (int t = first_save; t < n; ++t)
+                    rg[(size_t) ((pos_ + t) & (kPleRing - 1))] = cur[(size_t) t];
+
+                const size_t sub_off = (size_t) (pos_ - w.p0);
+                auto dequant_win = [&](int t) {
+                    float* dst = emb_dst + (size_t) t * (size_t) ple_dim_;
+                    for (int h = 0; h < ple_n_heads_; ++h) {
+                        const uint8_t* src =
+                            ple_window_row_ptr(w, ple_global_.hot, ple_row_bytes_, ple_n_heads_, sub_off, t, h);
+                        type_to_floats(ple_type_, src, dst + (size_t) h * (size_t) ple_head_dim_, ple_head_dim_);
+                    }
+                };
+                if (n >= 4 && gather) gather->run(n, dequant_win);
+                else for (int t = 0; t < n; ++t) dequant_win(t);
+            };
+
+            if (cur_w && cur_w->matches_slice(bound_, pos_, cur.data(), n, rg, ple_ngram_)) {
+                run_single_win(*cur_w);
+                used_global_window = true;
+            } else if (next_w && next_w->matches_slice(bound_, pos_, cur.data(), n, rg, ple_ngram_)) {
+                if (ple_global_.cur_win) {
+                    if (ple_global_.cur_win->has_ticket) {
+                        std::string drain_err;
+                        (void) ple_reader_->collect(strata::ngram::PleReader::Ticket{ple_global_.cur_win->ticket_id},
+                                                    drain_err);
+                        ple_global_.cur_win->has_ticket = false;
+                    }
+                    ple_global_.cur_win.reset();
+                }
+                ple_global_.cur_win = std::move(ple_global_.next_win);
+                run_single_win(*ple_global_.cur_win);
+                used_global_window = true;
+            } else if (cur_w && next_w && next_w->p0 == cur_w->p1 && pos_ >= cur_w->p0 && pos_ < cur_w->p1 &&
+                       pos_ + n > cur_w->p1 && pos_ + n <= next_w->p1) {
+                const int left_n = (int) (cur_w->p1 - pos_);
+                const int right_n = n - left_n;
+                bool match = cur_w->matches_slice(bound_, pos_, cur.data(), left_n, rg, ple_ngram_) &&
+                             next_w->seq == bound_;
+                for (int t = 0; match && t < right_n; ++t)
+                    match = next_w->tokens[(size_t) t] == cur[(size_t) (left_n + t)];
+                for (int s = 1; match && s < ple_ngram_; ++s) {
+                    const int64_t pp = next_w->p0 - s;
+                    if (pp < 0) continue;
+                    const int32_t actual =
+                        (pp >= pos_) ? cur[(size_t) (pp - pos_)] : rg[(size_t) (pp & (kPleRing - 1))];
+                    match = next_w->prev_ctx[(size_t) (s - 1)] == actual;
+                }
+                if (match) {
+                    std::string err;
+                    if (!collect_ple_window(*cur_w, err) || !collect_ple_window(*next_w, err)) {
+                        ple_global_reset(/*emit_stats=*/false);
+                        throw std::runtime_error("qwen4: the direct PLE table read failed: " + err);
+                    }
+                    const int first_save = std::max(0, n - kPleRing);
+                    for (int t = first_save; t < n; ++t)
+                        rg[(size_t) ((pos_ + t) & (kPleRing - 1))] = cur[(size_t) t];
+
+                    const size_t left_off = (size_t) (pos_ - cur_w->p0);
+                    auto dequant_split = [&](int t) {
+                        float* dst = emb_dst + (size_t) t * (size_t) ple_dim_;
+                        const bool is_left = t < left_n;
+                        const PleWindowJob& w = is_left ? *cur_w : *next_w;
+                        const size_t off = is_left ? left_off : 0;
+                        const int local_t = is_left ? t : (t - left_n);
+                        for (int h = 0; h < ple_n_heads_; ++h) {
+                            const uint8_t* src = ple_window_row_ptr(w, ple_global_.hot, ple_row_bytes_, ple_n_heads_,
+                                                                    off, local_t, h);
+                            type_to_floats(ple_type_, src, dst + (size_t) h * (size_t) ple_head_dim_, ple_head_dim_);
+                        }
+                    };
+                    if (n >= 4 && gather) gather->run(n, dequant_split);
+                    else for (int t = 0; t < n; ++t) dequant_split(t);
+
+                    ple_global_.cur_win = std::move(ple_global_.next_win);
+                    maybe_issue_next_ple_window();
+                    used_global_window = true;
+                } else {
+                    ple_global_reset(/*emit_stats=*/false);
+                }
+            } else {
+                ple_global_reset(/*emit_stats=*/false);
+            }
+        }
+    }
+
+    if (!used_global_window) {
+        auto hash_token = [&](int t, int32_t tok0, auto&& get_prev) {
+            int64_t ctx[8];
+            ctx[0] = (int64_t) tok0;
+            bool cut = false;
+            for (int s = 1; s < ple_ngram_; ++s) {
+                const int32_t pt = cut ? -1 : get_prev(s);
+                cut = cut || pt < 0 || pt == ple_eos_;
+                ctx[s] = cut ? (int64_t) ple_eos_ : (int64_t) pt;
+            }
+            int64_t* dst = ple_idx_.data() + (size_t) t * (size_t) ple_n_heads_;
+            for (int ng = 2; ng <= ple_ngram_; ++ng) {
+                uint64_t mixed = (uint64_t) ctx[0] * ple_mult_[0];
+                for (int j = 1; j < ng; ++j) mixed ^= (uint64_t) ctx[j] * ple_mult_[(size_t) j];
+                const int base = (ng - 2) * ple_per_gram_;
+                for (int g = 0; g < ple_per_gram_; ++g) {
+                    const int h = base + g;
+                    dst[h] = (int64_t) (mixed % ple_vocab_sizes_[(size_t) h] + ple_offsets_[(size_t) h]);
+                }
+            }
+        };
+
+        if (rows_of_) {
+            std::vector<int32_t> cur((size_t) n);
+            for (int r = 0; r < n; ++r) cur[(size_t) r] = tokens[r];
+            for (int r = 0; r < n; ++r) {
+                const int seq = rows_of_[r].seq;
+                const int64_t p = rows_of_[r].pos;
+#if !defined(STRATA_GPU_SYCL)
+                if (ro_step_verify_tree_ && (size_t) seq < batch_tree_hosts_.size()) {
+                    int seg_start = r;
+                    while (seg_start > 0 && rows_of_[seg_start - 1].seq == seq) --seg_start;
+                    const int u_loc = r - seg_start;
+                    const PolyTreeSpec& ts = batch_tree_hosts_[(size_t) seq];
+                    if (u_loc < 0 || u_loc >= (int) ts.n || u_loc >= 8)
+                        throw std::logic_error("Qwen4::prepare_ple mini-tree: node index out of range");
+                    const int dep = (int) ts.depth[u_loc];
+                    const int64_t seg_pos0 = rows_of_[seg_start].pos;
+                    hash_token(r, cur[(size_t) r], [&](int s) -> int32_t {
+                        if (s <= dep) {
+                            return cur[(size_t) (seg_start + (int) ts.anc[u_loc][dep - s])];
+                        }
+                        const int64_t pp = seg_pos0 + dep - s;
+                        if (pp < 0) return -1;
+                        return ple_ring_[(size_t) seq][(size_t) (pp & (kPleRing - 1))];
+                    });
+                    continue;
+                }
+#endif
+                hash_token(r, cur[(size_t) r], [&](int s) -> int32_t {
+                    const int64_t pp = p - s;
+                    if (pp < 0) return -1;
+                    for (int prev = r - 1; prev >= 0 && rows_of_[prev].seq == seq; --prev) {
+                        if (rows_of_[prev].pos == pp) return cur[(size_t) prev];
+                    }
+                    return ple_ring_[(size_t) seq][(size_t) (pp & (kPleRing - 1))];
+                });
+            }
+            if (!step_ro_verify_ && !ro_step_verify_) {
+                for (int r = 0; r < n; ++r) {
+                    const int seq = rows_of_[r].seq;
+                    const int64_t p = rows_of_[r].pos;
+                    ple_ring_[(size_t) seq][(size_t) (p & (kPleRing - 1))] = cur[(size_t) r];
+                }
+            }
+        } else if (tree_verify_) {
+            auto& rg = ple_ring_[(size_t) bound_];
+            for (int t = 0; t < n; ++t) {
+                const int dep = (int) cur_tree_.depth[t];
+                hash_token(t, tokens[t], [&](int s) -> int32_t {
+                    if (s <= dep) return tokens[(int) cur_tree_.anc[t][dep - s]];
+                    const int64_t pp = pos_ + dep - s;
+                    if (pp < 0) return -1;
+                    return rg[(size_t) (pp & (kPleRing - 1))];
+                });
+            }
+        } else {
+            std::vector<int32_t> cur((size_t) n);
+            for (int t = 0; t < n; ++t) cur[(size_t) t] = image_at(pos_ + t) ? ple_img_ : tokens[t];
+            auto& rg = ple_ring_[(size_t) bound_];
+            for (int t = 0; t < n; ++t) {
+                const int64_t p = pos_ + t;
+                hash_token(t, cur[(size_t) t], [&](int s) -> int32_t {
+                    const int64_t pp = p - s;
+                    if (pp < 0) return -1;
+                    if (pp >= pos_) return cur[(size_t) (pp - pos_)];
+                    return rg[(size_t) (pp & (kPleRing - 1))];
+                });
+            }
+            const int first_save = std::max(0, n - kPleRing);
+            for (int t = first_save; t < n; ++t) rg[(size_t) ((pos_ + t) & (kPleRing - 1))] = cur[(size_t) t];
+        }
+
+        if (ple_direct_) {
+            // the whole step's rows at once: the reader dedupes them, sorts them by page and runs its reads on its
+            // io thread, and collect blocks only for the ones the disk still owes - the same issue/collect pair the
+            // Flash Next engine runs for its own n-gram PLE, over the same table layout
+            ple_drain_ahead();   // the rows read ahead are in the row cache now
+            // a prompt's (read_begins()), only while this call is that read's: another sequence, or tokens that are not
+            // the read's (a read given up, then another request), and what it asked for is dropped
+            if (!ple_pr_tok_.empty()) {
+                const int64_t end = ple_pr_pos0_ + (int64_t) ple_pr_tok_.size();
+                bool same = !rows_of_ && bound_ == ple_pr_seq_ && pos_ >= ple_pr_pos0_ && pos_ + n <= end;
+                for (int t = 0; same && t < n; ++t) {
+                    const int32_t want = image_at(pos_ + t) ? ple_img_ : tokens[t];
+                    same = ple_pr_tok_[(size_t) (pos_ + t - ple_pr_pos0_)] == want;
+                }
+                if (!same) ple_ahead_reset();
+            }
+            if (!ple_pr_.empty() || ple_pr_next_ < ple_pr_pos0_ + (int64_t) ple_pr_tok_.size()) {   // a prompt's (read_begins())
+                ple_prompt_drain(pos_ + n);
+                const int64_t pr_end = ple_pr_pos0_ + (int64_t) ple_pr_tok_.size();
+                if (pos_ >= ple_pr_pos0_ && pos_ < pr_end) ple_prompt_issue(pos_ + n + kPleAheadToks);
+                if (ple_pr_.empty() && ple_pr_next_ >= pr_end) {   // the read's rows are all in
+                    ple_pr_tok_.clear();
+                    ple_pr_asked_.clear();
+                    ple_pr_seq_ = -1;
+                }
+            }
+            std::vector<uint32_t> asked((size_t) n * (size_t) ple_n_heads_);
+            for (size_t i = 0; i < asked.size(); ++i) asked[i] = (uint32_t) ple_idx_[i];
+            const strata::ngram::PleReader::Ticket tk = ple_reader_->issue(asked.data(), asked.size(), h_ple_raw_);
+            std::string err;
+            if (!ple_reader_->collect(tk, err))
+                throw std::runtime_error("qwen4: the direct PLE table read failed: " + err);
+        }
+        if (!ple_direct_ && ple_table_ && ple_global_prefetch_enabled_ && n >= kStageRows) {
+            const size_t total_refs = (size_t) n * (size_t) ple_n_heads_;
+            std::vector<uint64_t> unique_rows;
+            std::vector<uint32_t> slots;
+            dedup_sort_ple_rows(ple_idx_.data(), total_refs, unique_rows, slots);
+            const size_t u_count = unique_rows.size();
+            std::vector<uint8_t> mmap_raw(u_count * ple_row_bytes_);
+            constexpr size_t kCopyBlock = 32;
+            const int n_blocks = (int) ((u_count + kCopyBlock - 1) / kCopyBlock);
+            auto copy_block = [&](int b) {
+                const size_t u0 = (size_t) b * kCopyBlock;
+                const size_t u1 = std::min(u_count, u0 + kCopyBlock);
+                for (size_t u = u0; u < u1; ++u) {
+                    const uint64_t row = unique_rows[u];
+                    uint8_t* dst_raw = mmap_raw.data() + u * ple_row_bytes_;
+                    if (row < ple_table_rows_)
+                        std::memcpy(dst_raw, ple_table_ + (size_t) row * ple_row_bytes_, ple_row_bytes_);
+                    else
+                        std::memset(dst_raw, 0, ple_row_bytes_);
+                }
+            };
+            if (n_blocks >= 2 && gather) gather->run(n_blocks, copy_block);
+            else for (int b = 0; b < n_blocks; ++b) copy_block(b);
+
+            auto dequant_mmap_dedup = [&](int t) {
+                float* dst = emb_dst + (size_t) t * (size_t) ple_dim_;
+                const uint32_t* tslots = slots.data() + (size_t) t * (size_t) ple_n_heads_;
+                for (int h = 0; h < ple_n_heads_; ++h) {
+                    const uint8_t* src = mmap_raw.data() + (size_t) tslots[h] * ple_row_bytes_;
+                    type_to_floats(ple_type_, src, dst + (size_t) h * (size_t) ple_head_dim_, ple_head_dim_);
+                }
+            };
+            if (n >= 4 && gather) gather->run(n, dequant_mmap_dedup);
+            else for (int t = 0; t < n; ++t) dequant_mmap_dedup(t);
+
+            ple_global_.stats.active = true;
+            ++ple_global_.stats.mmap_batches;
+            ple_global_.stats.mmap_total_refs += (uint64_t) total_refs;
+            ple_global_.stats.mmap_unique_rows += (uint64_t) u_count;
+        } else {
+            auto dequant_tok = [&](int t) {
+                const int64_t* idx = ple_idx_.data() + (size_t) t * (size_t) ple_n_heads_;
+                float* dst = emb_dst + (size_t) t * (size_t) ple_dim_;
+                for (int h = 0; h < ple_n_heads_; ++h) {
+                    const uint8_t* src = ple_direct_
+                                             ? h_ple_raw_ + ((size_t) t * (size_t) ple_n_heads_ + (size_t) h) * ple_row_bytes_
+                                             : ple_table_ + (size_t) idx[h] * ple_row_bytes_;
+                    type_to_floats(ple_type_, src, dst + (size_t) h * (size_t) ple_head_dim_, ple_head_dim_);
+                }
+            };
+            if (n >= 4 && gather) gather->run(n, dequant_tok);
+            else for (int t = 0; t < n; ++t) dequant_tok(t);
+        }
+        if (!ple_direct_ && ple_table_ && n > 0 && ple_n_heads_ > 0) {
+            const size_t total = saturating_mul_sz((size_t) ple_table_rows_, ple_row_bytes_);
+            const size_t rows_touched = saturating_mul_sz((size_t) n, (size_t) ple_n_heads_);
+            const size_t row_span = std::max(ple_row_bytes_, ple_os_page_bytes());
+            ple_warmer_.note_touched(saturating_mul_sz(rows_touched, row_span), total);
+        }
     }
 
     if (direct_dst || !upload_gpu) {
@@ -4560,9 +4737,220 @@ bool Qwen4::qsa_gather_fits(int64_t cells) const {
     return true;
 }
 
+PleHashConfig Qwen4::ple_hash_config() const noexcept {
+    PleHashConfig cfg;
+    cfg.ngram = ple_ngram_;
+    cfg.per_gram = ple_per_gram_;
+    cfg.n_heads = ple_n_heads_;
+    cfg.eos = ple_eos_;
+    cfg.table_rows = ple_table_rows_;
+    cfg.row_bytes = ple_row_bytes_;
+    cfg.mult = ple_mult_.empty() ? nullptr : ple_mult_.data();
+    cfg.offsets = ple_offsets_.empty() ? nullptr : ple_offsets_.data();
+    cfg.vocab_sizes = ple_vocab_sizes_.empty() ? nullptr : ple_vocab_sizes_.data();
+    return cfg;
+}
+
+int Qwen4::ple_window_stride() const {
+    int stride = std::max(read_rows_, rows_);
+#if defined(STRATA_GPU_METAL)
+    if (opt_.moe_agg && all_cached()) {
+        const int aw = agg_max_window();
+        if (aw >= kStageRows && aw < stride) stride = aw;
+    }
+#endif
+    return std::max(stride, kStageRows);
+}
+
+std::unique_ptr<PleWindowJob> Qwen4::build_and_issue_ple_window_slice(int64_t p0, const int32_t* norm_tokens, int n,
+                                                                      const std::array<int32_t, 8>& prev_ctx, int seq) {
+    auto win = build_ple_window_job(ple_hash_config(), p0, norm_tokens, n, prev_ctx, seq, ple_global_.hot);
+    if (!win) return nullptr;
+    ++ple_global_.stats.windows;
+    ple_global_.stats.hot_hit_refs += win->hot_hit_refs;
+    ple_global_.stats.hot_hit_unique += win->hot_hit_unique;
+    if (win->unique_rows.empty()) {
+        win->has_ticket = false;
+        win->collected = true;
+    } else {
+        const strata::ngram::PleReader::Ticket tk =
+            ple_reader_->issue(win->unique_rows.data(), win->unique_rows.size(), win->raw.data());
+        win->ticket_id = tk.id;
+        win->has_ticket = true;
+        win->collected = false;
+        ++ple_global_.stats.issue_calls;
+        ple_global_.stats.unique_rows_read += (uint64_t) win->unique_rows.size();
+    }
+    return win;
+}
+
+std::unique_ptr<PleWindowJob> Qwen4::build_and_issue_ple_prompt_window(int64_t p0, int64_t p1) {
+    const int64_t prompt_end = ple_global_.prompt_pos0 + (int64_t) ple_global_.prompt_tokens.size();
+    if (p0 < ple_global_.prompt_pos0 || p1 <= p0 || p1 > prompt_end) return nullptr;
+    const int n = (int) (p1 - p0);
+    std::array<int32_t, 8> prev_ctx{};
+    prev_ctx.fill(-1);
+    for (int s = 1; s < ple_ngram_; ++s) {
+        const int64_t pp = p0 - s;
+        if (pp < 0) prev_ctx[(size_t) (s - 1)] = -1;
+        else if (pp >= ple_global_.prompt_pos0)
+            prev_ctx[(size_t) (s - 1)] = ple_global_.prompt_tokens[(size_t) (pp - ple_global_.prompt_pos0)];
+        else
+            prev_ctx[(size_t) (s - 1)] = ple_global_.prompt_prev_ctx[(size_t) (ple_global_.prompt_pos0 - pp - 1)];
+    }
+    return build_and_issue_ple_window_slice(
+        p0, ple_global_.prompt_tokens.data() + (size_t) (p0 - ple_global_.prompt_pos0), n, prev_ctx,
+        ple_global_.prompt_seq);
+}
+
+bool Qwen4::collect_ple_window(PleWindowJob& win, std::string& err) {
+    if (win.collected) return true;
+    if (win.has_ticket) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool ok = ple_reader_->collect(strata::ngram::PleReader::Ticket{win.ticket_id}, err);
+        const auto t1 = std::chrono::steady_clock::now();
+        win.has_ticket = false;
+        ple_global_.stats.collect_wait_us += std::chrono::duration<double, std::micro>(t1 - t0).count();
+        if (!ok) return false;
+    }
+    win.collected = true;
+    ple_global_.hot.apply_fills(win);
+    win.hot_fills.clear();
+    return true;
+}
+
+void Qwen4::maybe_issue_next_ple_window() {
+    if (ple_global_.next_win || !ple_global_.cur_win || ple_global_.prompt_tokens.empty() ||
+        ple_global_.win_stride <= 0)
+        return;
+    const int64_t prompt_end = ple_global_.prompt_pos0 + (int64_t) ple_global_.prompt_tokens.size();
+    const int64_t np0 = ple_global_.cur_win->p1;
+    if (np0 < ple_global_.prompt_pos0 || np0 >= prompt_end) return;
+    const int64_t np1 = std::min<int64_t>(prompt_end, np0 + (int64_t) ple_global_.win_stride);
+    ple_global_.next_win = build_and_issue_ple_prompt_window(np0, np1);
+}
+
+void Qwen4::ple_global_reset(bool emit_stats) {
+    auto drain_win = [&](std::unique_ptr<PleWindowJob>& w) {
+        if (!w) return;
+        if (w->has_ticket && ple_reader_ && ple_reader_->is_open()) {
+            std::string err;
+            (void) ple_reader_->collect(strata::ngram::PleReader::Ticket{w->ticket_id}, err);
+        }
+        w->has_ticket = false;
+        w.reset();
+    };
+    drain_win(ple_global_.cur_win);
+    drain_win(ple_global_.next_win);
+    if (emit_stats && ple_global_prefetch_enabled_ && ple_global_.stats.active) {
+        if (ple_direct_ && ple_global_.stats.windows > 0) {
+            std::fprintf(stderr,
+                         "strata-poly: qwen4: PLE global prefetch: %llu windows, %llu issue() calls, "
+                         "%llu unique rows read, %llu hot-cache hits (%llu unique), collect waited %.1f ms\n",
+                         (unsigned long long) ple_global_.stats.windows,
+                         (unsigned long long) ple_global_.stats.issue_calls,
+                         (unsigned long long) ple_global_.stats.unique_rows_read,
+                         (unsigned long long) ple_global_.stats.hot_hit_refs,
+                         (unsigned long long) ple_global_.stats.hot_hit_unique,
+                         ple_global_.stats.collect_wait_us / 1000.0);
+        } else if (!ple_direct_ && ple_global_.stats.mmap_batches > 0) {
+            std::fprintf(stderr,
+                         "strata-poly: qwen4: PLE mmap batch dedup: %llu batches, %llu row refs -> %llu unique rows\n",
+                         (unsigned long long) ple_global_.stats.mmap_batches,
+                         (unsigned long long) ple_global_.stats.mmap_total_refs,
+                         (unsigned long long) ple_global_.stats.mmap_unique_rows);
+        }
+    }
+    ple_global_.clear_prompt_state();
+}
+
+void Qwen4::prompt_begins(const int32_t* tokens, int64_t pos0, int64_t total_n) {
+    if (next_) next_->prompt_begins(tokens, pos0, total_n);
+    if (!ple_global_prefetch_enabled_) return;
+    ple_global_reset(/*emit_stats=*/false);
+    if (!ple_direct_ || !ple_reader_ || !ple_reader_->is_open() || !has_ple_ || !runs(ple_layer_) ||
+        !tokens || total_n < kStageRows || pos0 != pos_ || ple_n_heads_ <= 0 || ple_row_bytes_ == 0) {
+        return;
+    }
+    ple_ahead_reset();
+
+    ple_global_.prompt_pos0 = pos0;
+    ple_global_.prompt_seq = bound_;
+    ple_global_.win_stride = ple_window_stride();
+    ple_global_.prompt_tokens.resize((size_t) total_n);
+    if (images_.empty()) {
+        std::memcpy(ple_global_.prompt_tokens.data(), tokens, (size_t) total_n * sizeof(int32_t));
+    } else {
+        for (int64_t t = 0; t < total_n; ++t)
+            ple_global_.prompt_tokens[(size_t) t] = image_at(pos0 + t) ? ple_img_ : tokens[(size_t) t];
+    }
+    ple_global_.prompt_prev_ctx.fill(-1);
+    const auto& rg = ple_ring_[(size_t) bound_];
+    for (int s = 1; s < ple_ngram_; ++s) {
+        const int64_t pp = pos0 - s;
+        ple_global_.prompt_prev_ctx[(size_t) (s - 1)] = pp >= 0 ? rg[(size_t) (pp & (kPleRing - 1))] : -1;
+    }
+
+    if (total_n > ple_global_.win_stride && ple_prompt_hot_mib_ > 0) {
+        ple_global_.hot.plan(ple_hash_config(), ple_global_.prompt_tokens.data(), total_n, pos0,
+                             ple_global_.prompt_prev_ctx, ple_global_.win_stride, ple_prompt_hot_mib_);
+    }
+
+    ple_global_.stats.active = true;
+    const int64_t w0_end = std::min<int64_t>(pos0 + total_n, pos0 + (int64_t) ple_global_.win_stride);
+    ple_global_.cur_win = build_and_issue_ple_prompt_window(pos0, w0_end);
+}
+
 void Qwen4::read_begins(const int32_t* tokens, int n) {
     if (pos_ < qsa_mc_hi_) qsa_mc_clear();   // the read rewrites cells the cache holds
     if (qsa_gather_on() && pos_ + n > kv_ring()) qsa_gather_rows(pos_ + n);
+    if (ple_global_prefetch_enabled_) {
+        if (!ple_direct_ || !ple_reader_ || !ple_reader_->is_open() || !has_ple_ || !runs(ple_layer_) || n < 2)
+            return;
+        ple_ahead_reset();
+        const int64_t r0 = pos_;
+        const int64_t r1 = pos_ + n;
+        const auto& rg = ple_ring_[(size_t) bound_];
+        auto matches_prefix = [&](const PleWindowJob* w) -> bool {
+            if (!w || w->seq != bound_ || r0 < w->p0 || r0 >= w->p1) return false;
+            if (!w->matches_prev_ctx(r0, rg, ple_ngram_)) return false;
+            const int64_t overlap_end = std::min(r1, w->p1);
+            const int overlap_n = (int) (overlap_end - r0);
+            const size_t off = (size_t) (r0 - w->p0);
+            for (int t = 0; t < overlap_n; ++t) {
+                const int32_t want = image_at(r0 + t) ? ple_img_ : tokens[t];
+                if (w->tokens[off + (size_t) t] != want) return false;
+            }
+            return true;
+        };
+        if (matches_prefix(ple_global_.cur_win.get())) return;
+        if (matches_prefix(ple_global_.next_win.get())) {
+            if (ple_global_.cur_win) {
+                if (ple_global_.cur_win->has_ticket) {
+                    std::string err;
+                    (void) ple_reader_->collect(strata::ngram::PleReader::Ticket{ple_global_.cur_win->ticket_id}, err);
+                    ple_global_.cur_win->has_ticket = false;
+                }
+                ple_global_.cur_win.reset();
+            }
+            ple_global_.cur_win = std::move(ple_global_.next_win);
+            return;
+        }
+        ple_global_reset(/*emit_stats=*/false);
+        if (n >= kStageRows) {
+            std::vector<int32_t> norm((size_t) n);
+            for (int t = 0; t < n; ++t) norm[(size_t) t] = image_at(pos_ + t) ? ple_img_ : tokens[t];
+            std::array<int32_t, 8> prev_ctx{};
+            prev_ctx.fill(-1);
+            for (int s = 1; s < ple_ngram_; ++s) {
+                const int64_t pp = pos_ - s;
+                prev_ctx[(size_t) (s - 1)] = pp >= 0 ? rg[(size_t) (pp & (kPleRing - 1))] : -1;
+            }
+            ple_global_.stats.active = true;
+            ple_global_.cur_win = build_and_issue_ple_window_slice(pos_, norm.data(), n, prev_ctx, bound_);
+        }
+        return;
+    }
     if (!ple_direct_ || !ple_ahead_ || !has_ple_ || !runs(ple_layer_) || n < 2) return;
     ple_ahead_reset();
     ple_pr_seq_ = bound_;
@@ -11723,6 +12111,7 @@ void Qwen4::on_read_done(int64_t pos0, int n) {
 
 void Qwen4::on_end_read() {
     prompt_end_hint_ = -1;
+    ple_global_reset(/*emit_stats=*/true);
 #if defined(STRATA_GPU_METAL)
     co_df2_active_ = false;
 #endif
@@ -12526,6 +12915,7 @@ void Qwen4::restore_whole_from_host(int64_t pos) {
 void Qwen4::on_eval_abort() {
     if (kv_stream_) ck(cudaStreamSynchronize(cs(kv_stream_)), "abort kv_stream");
     prefetched_il_ = -1;
+    ple_global_reset(/*emit_stats=*/false);
 #if defined(STRATA_GPU_METAL)
     df2_tap_ev_pre_recorded_ = false;
 #endif
@@ -12554,6 +12944,7 @@ void Qwen4::on_reset() {
     }
 #endif
     if (hostkv_on()) hk_clear_all();
+    ple_global_reset(/*emit_stats=*/false);
     ple_ahead_reset();   // a read given up, or the decode window's: nothing of it is the next request's
 #if defined(STRATA_GPU_METAL)
     if (bound_ == mtp_chain_bound_) {

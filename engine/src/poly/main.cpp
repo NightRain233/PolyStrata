@@ -1350,6 +1350,12 @@ struct Session {
             } cache_sync_guard{*this, on_cache_change, engine.cached_experts()};
             engine.prepare_prompt_kv(n);
         }
+        if (!pictures_any && co_read.empty()) {
+            const int64_t unread_read = n - 1 - r.resume;
+            if (unread_read >= strata::poly::kStageRows && engine.pos() == r.resume) {
+                engine.prompt_begins(ids.data() + r.resume, engine.pos(), unread_read);
+            }
+        }
         const auto finish_read = [&](bool allow_refill) {
             const int had = engine.cached_experts();
             engine.end_read(allow_refill);
@@ -8989,6 +8995,7 @@ int main(int argc, char** argv) {
         o.max_vram_mib = parsed_mib;
     }
     if (const char* v = std::getenv("STRATA_PLE_DIRECT"); v && *v) {   // --ple-direct / --ple-mmap override it
+        o.ple_direct_explicit = true;
         std::string m(v);
         for (char& c : m) c = (char) std::tolower((unsigned char) c);
         if (m == "1" || m == "on" || m == "true") o.ple_direct = 1;
@@ -9213,8 +9220,8 @@ int main(int argc, char** argv) {
             }
             o.basinkv_beta = x;
         }
-        else if (a == "--ple-direct") o.ple_direct = 1;
-        else if (a == "--ple-mmap") o.ple_direct = 0;
+        else if (a == "--ple-direct") { o.ple_direct = 1; o.ple_direct_explicit = true; }
+        else if (a == "--ple-mmap") { o.ple_direct = 0; o.ple_direct_explicit = true; }
         else if (a == "--ple-gguf") o.ple_gguf = val();
         else if (a == "--kv") {
             const std::string fmt = val();

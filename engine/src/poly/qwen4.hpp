@@ -14,6 +14,7 @@
 #include "dmtp_poly.hpp"
 #include "engine.hpp"
 #include "gdn_mma_control.hpp"
+#include "ple_global_prefetch.hpp"
 #include "ple_warmer.hpp"
 #include "qwen4_kernels.hpp"
 #include "qwen4_kv_nvfp4.hpp"
@@ -40,8 +41,10 @@ struct QsaSegSlot;
 
 class Qwen4 final : public Engine {
     friend struct DraftHeadTestAccess;
+    friend struct PleGlobalPrefetchTestAccess;
 public:
     ~Qwen4() override;
+    void prompt_begins(const int32_t* tokens, int64_t pos0, int64_t total_n) override;
     size_t card_row_bytes() const override;
     std::string row_format_tag() const override;
     void save_card_rows(int64_t first, int64_t n, uint8_t* dst) override;
@@ -641,6 +644,15 @@ private:
     void ple_prompt_drain(int64_t end);
     /// Waits for every read ahead and forgets the prompt's (on_reset(), or a read that is not the call's).
     void ple_ahead_reset();
+    /// Opt-in prompt-wide PLE dedup + single-window ascending-LBA batching + heavy-hitter cache (STRATA_PLE_GLOBAL_PREFETCH=1).
+    PleHashConfig ple_hash_config() const noexcept;
+    int ple_window_stride() const;
+    std::unique_ptr<PleWindowJob> build_and_issue_ple_window_slice(int64_t p0, const int32_t* norm_tokens, int n,
+                                                                   const std::array<int32_t, 8>& prev_ctx, int seq);
+    std::unique_ptr<PleWindowJob> build_and_issue_ple_prompt_window(int64_t p0, int64_t p1);
+    bool collect_ple_window(PleWindowJob& win, std::string& err);
+    void maybe_issue_next_ple_window();
+    void ple_global_reset(bool emit_stats);
     void ple(Block& B, int n);
     void gdn(Block& B, CacheSlot& S, int n);
     void attn(Block& B, CacheSlot& S, int il, int64_t pos, int n);
@@ -786,8 +798,11 @@ private:
     int64_t ple_pr_pos0_ = 0, ple_pr_next_ = 0;   ///< the read's first position, and the next one to ask for
     int ple_pr_seq_ = -1;                         ///< the sequence the read is for (bound_ at read_begins())
     std::unordered_set<uint32_t> ple_pr_asked_;   ///< the rows the read's chunks asked for (each asked once a read)
+    bool ple_global_prefetch_enabled_ = false;    ///< opt-in STRATA_PLE_GLOBAL_PREFETCH=1 (default ON on <= 18 GiB Metal --ple-direct)
+    int ple_prompt_hot_mib_ = kPleDefaultPromptHotMib;   ///< STRATA_PLE_PROMPT_HOT_MIB (0..512, default 32)
+    PleGlobalPrefetchState ple_global_;           ///< prompt-wide PLE window jobs & hot cache (destroyed AFTER ple_reader_)
     /// Last of the PLE members, so that it is destroyed first: its I/O thread stops before the landing places above
-    /// (ple_ahead_raw_, ple_pr_) are freed.
+    /// (ple_ahead_raw_, ple_pr_, ple_global_) are freed.
     std::unique_ptr<strata::ngram::PleReader> ple_reader_;   ///< rows straight from disk (--ple-direct); null when mapped
     bool ple_direct_ = false;        ///< the reader is open; ple_table_ stays null with it
     void* head2_ = nullptr;          ///< the output matrix's 2-bit copy for the draft block's guesses (pick_guess())

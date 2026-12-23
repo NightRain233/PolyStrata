@@ -249,6 +249,7 @@ struct Options {
 #else
     int ple_direct = 0;
 #endif
+    bool ple_direct_explicit = false; ///< true when --ple-direct / --ple-mmap or STRATA_PLE_DIRECT was explicitly set
     std::string ple_gguf;         ///< --ple-gguf PATH (opt-in, qwen4exp): take per_layer_token_embd.weight from this
                                   ///< GGUF instead of the model's shards (format and width read from the file)
     bool freeze_experts = false;  ///< the experts' split held still for the whole run, as STRATA_FREEZE_EXPERTS=1
@@ -449,7 +450,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 44;
+constexpr uint32_t kPolyEngineAbiRev = 45;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -745,6 +746,11 @@ public:
     /// Optional hint from caller before a multi-chunk prompt read loop giving the total target prompt length,
     /// allowing sliding-window drafters (DFlash2/DMTP) to skip D2H/context work for tokens outside the final window.
     virtual void set_prompt_end_hint(int64_t end_pos) { (void) end_pos; }
+    /// Optional whole-prompt lookahead hook called before a chunked read() loop with the unread prompt slice
+    /// `[pos0 .. pos0 + total_n)`, enabling prompt-wide PLE deduplication and cross-window async prefetch.
+    virtual void prompt_begins(const int32_t* tokens, int64_t pos0, int64_t total_n) {
+        if (next_) next_->prompt_begins(tokens, pos0, total_n);
+    }
 
     /// Whether the architecture reads pictures.
     virtual bool sees() const { return false; }
