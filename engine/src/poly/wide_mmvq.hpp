@@ -18,6 +18,13 @@ bool enabled() noexcept;
 /// Test override: -1 = read env, 0 = force OFF, 1 = force ON.
 void set_override(int mode) noexcept;
 
+/// True when STRATA_POLY_WIDE_FAST_N32=1 is set on CUDA (or overridden via set_fast_wide_override for tests).
+/// Enables wide-M fast unmasked tiled K-quant MMA (NTILES=2/4) for ncols > 8 (default OFF).
+bool fast_wide_enabled() noexcept;
+
+/// Test override for STRATA_POLY_WIDE_FAST_N32: -1 = read env (default OFF), 0 = force OFF, 1 = force ON.
+void set_fast_wide_override(int mode) noexcept;
+
 /// True when the active CUDA GPU is SM80+ and has wide masked-MMA kernels compiled for SM80+.
 bool device_supported() noexcept;
 

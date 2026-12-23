@@ -5560,6 +5560,138 @@ q4_gr_up_q6k_mma_nt_kernel(const Q6KB* __restrict__ w_up, const QB* __restrict__
     (void) n_embd; (void) hc; (void) hc_lr; (void) rows;
 #endif
 }
+
+// Lossless Tensor Core (m16n8k32 INT8) Q8_0 GR up-projection + sigmoid gate + stream mean for rows=3..16 (sm_80+).
+// NTILES=1 handles rows 3..8 (16 embd rows/CTA, 4 warps = 128 threads); NTILES=2 handles rows 9..16 in one weight read.
+// Uses double-buffered 4-block Q8_0 SMEM staging across streams c=0..hc-1 and K-blocks (requires hc_lr % 128 == 0).
+template <int NTILES>
+__global__ void __launch_bounds__(128, 2)
+q4_gr_up_q8_mma_nt_kernel(const Q80B* __restrict__ w_up, const QB* lo_xq_,
+                          const float* xn_, float* mixed_,
+                          int n_embd, int hc, int hc_lr, int rows) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    __shared__ alignas(16) uint16_t w_s[2][16][4 * 17];
+    __shared__ float smem[4][16][NTILES * 8];
+
+    const int tid = int(threadIdx.x);
+    const int wp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    const int d0 = int(blockIdx.x) * 16;
+    const int nb_q8 = hc_lr >> 5;
+    const int nb4 = nb_q8 >> 2;
+
+    const int r_ld = tid >> 3;
+    const int l8 = tid & 7;
+    auto stage4 = [&](int c, int kb0, int st) {
+        const size_t wrow = (size_t) c * (size_t) n_embd + (size_t) (d0 + r_ld);
+        const uint16_t* src = reinterpret_cast<const uint16_t*>(w_up + wrow * (size_t) nb_q8 + (size_t) kb0);
+        uint16_t* dst = w_s[st][r_ld];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) dst[i * 8 + l8] = src[i * 8 + l8];
+        if (l8 < 4) dst[64 + l8] = src[64 + l8];
+    };
+
+    const int total_steps = hc * nb4;
+    if (total_steps > 0) {
+        stage4(0, 0, 0);
+        __syncthreads();
+    }
+
+    pdl_wait();
+    pdl_trigger();
+    const QB* STRATA_PDL_RESTRICT lo_xq = lo_xq_;
+    const float* STRATA_PDL_RESTRICT xn = xn_;
+    float* __restrict__ mixed = mixed_;
+
+    const int er = tid & 15;
+    const int ec0 = tid >> 4;
+    float mix_reg[NTILES];
+#pragma unroll
+    for (int nt = 0; nt < NTILES; ++nt) mix_reg[nt] = 0.0f;
+
+    int step = 0;
+    for (int c = 0; c < hc; ++c) {
+        float acc[NTILES][4];
+#pragma unroll
+        for (int nt = 0; nt < NTILES; ++nt) {
+            acc[nt][0] = 0.0f; acc[nt][1] = 0.0f; acc[nt][2] = 0.0f; acc[nt][3] = 0.0f;
+        }
+        for (int k4 = 0; k4 < nb4; ++k4, ++step) {
+            const int cur = step & 1;
+            const int nxt = cur ^ 1;
+            const Q80B* ba = reinterpret_cast<const Q80B*>(w_s[cur][g] + wp * 17);
+            const Q80B* bb = reinterpret_cast<const Q80B*>(w_s[cur][g + 8] + wp * 17);
+            const uint32_t a0 = uint32_t(load_int_b2(ba->qs, t));
+            const uint32_t a2 = uint32_t(load_int_b2(ba->qs, 4 + t));
+            const uint32_t a1 = uint32_t(load_int_b2(bb->qs, t));
+            const uint32_t a3 = uint32_t(load_int_b2(bb->qs, 4 + t));
+            const float da = __half2float(ba->d);
+            const float db = __half2float(bb->d);
+
+            if (step + 1 < total_steps) {
+                const int nc = (k4 + 1 < nb4) ? c : (c + 1);
+                const int nkb0 = (k4 + 1 < nb4) ? ((k4 + 1) << 2) : 0;
+                stage4(nc, nkb0, nxt);
+            }
+
+            const int kbx = (k4 << 2) + wp;
+#pragma unroll
+            for (int nt = 0; nt < NTILES; ++nt) {
+                const int cb = nt * 8;
+                const int cg = cb + g;
+                const QB* xg = cg < rows ? (lo_xq + (size_t) cg * (size_t) nb_q8 + (size_t) kbx) : nullptr;
+                const uint32_t b0 = xg ? reinterpret_cast<const uint32_t*>(xg->qs)[t] : 0u;
+                const uint32_t b1 = xg ? reinterpret_cast<const uint32_t*>(xg->qs)[4 + t] : 0u;
+                int d[4];
+                asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
+                    : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(0));
+                const int c0_idx = min(cb + 2 * t, rows - 1);
+                const int c1_idx = min(cb + 2 * t + 1, rows - 1);
+                const float dx0 = __low2float(lo_xq[(size_t) c0_idx * (size_t) nb_q8 + (size_t) kbx].ds);
+                const float dx1 = __low2float(lo_xq[(size_t) c1_idx * (size_t) nb_q8 + (size_t) kbx].ds);
+                acc[nt][0] = fmaf(da * dx0, float(d[0]), acc[nt][0]);
+                acc[nt][1] = fmaf(da * dx1, float(d[1]), acc[nt][1]);
+                acc[nt][2] = fmaf(db * dx0, float(d[2]), acc[nt][2]);
+                acc[nt][3] = fmaf(db * dx1, float(d[3]), acc[nt][3]);
+            }
+
+            if (k4 + 1 < nb4) __syncthreads();
+        }
+#pragma unroll
+        for (int nt = 0; nt < NTILES; ++nt) {
+            const int cb = nt * 8;
+            smem[wp][g][cb + 2 * t] = acc[nt][0];
+            smem[wp][g][cb + 2 * t + 1] = acc[nt][1];
+            smem[wp][g + 8][cb + 2 * t] = acc[nt][2];
+            smem[wp][g + 8][cb + 2 * t + 1] = acc[nt][3];
+        }
+        __syncthreads();
+#pragma unroll
+        for (int nt = 0; nt < NTILES; ++nt) {
+            const int ec = nt * 8 + ec0;
+            if (ec < rows) {
+                const float gv = (smem[0][er][ec] + smem[1][er][ec]) + (smem[2][er][ec] + smem[3][er][ec]);
+                const float xv = xn[((size_t) ec * hc + c) * n_embd + (size_t) (d0 + er)];
+                mix_reg[nt] = fmaf(xv, q4_sigmoid(gv), mix_reg[nt]);
+            }
+        }
+        if (c + 1 < hc) __syncthreads();
+    }
+
+#pragma unroll
+    for (int nt = 0; nt < NTILES; ++nt) {
+        const int ec = nt * 8 + ec0;
+        if (ec < rows) {
+            mixed[(size_t) ec * n_embd + (size_t) (d0 + er)] = mix_reg[nt] * (1.0f / float(hc));
+        }
+    }
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#else
+    (void) w_up; (void) lo_xq_; (void) xn_; (void) mixed_;
+    (void) n_embd; (void) hc; (void) hc_lr; (void) rows;
+#endif
+}
 #endif
 
 template <int MAX_T, bool QUANT>
@@ -8805,7 +8937,7 @@ bool q4_gr_up_gate_mean_quant(int w_type, const void* w_up, const void* lo_xq, c
             return true;
         }
         if (w_type == kTypeQ8_0_Id || w_type == kTypeQ8Planes_Id) {
-#if defined(__HIPCC__) || defined(STRATA_USE_HIP)
+#if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
             const bool planes = (w_type == kTypeQ8Planes_Id);
             if ((!lo_xq && !lo_f32) || (hc_lr % 32) != 0) return false;
             if (planes && ((reinterpret_cast<uintptr_t>(w_up) & 15u) != 0u)) return false;
@@ -8840,8 +8972,37 @@ bool q4_gr_up_gate_mean_quant(int w_type, const void* w_up, const void* lo_xq, c
             }
 #else
             if (w_type == kTypeQ8Planes_Id) return false;
-            if (rows > 8) return false;
             if (!lo_xq || (hc_lr % 32) != 0) return false;
+            static const bool gr_up_q8_mma_on = [] {
+                const char* v = std::getenv("STRATA_POLY_GR_UP_Q8_MMA");
+                return v && v[0] == '1';
+            }();
+            const int ov = g_gr_fast_override.load(std::memory_order_relaxed);
+            if (((gr_up_q8_mma_on && ov < 0) || ov == 3) && rows >= 3 && rows <= 16 &&
+                (n_embd % 16) == 0 && (hc_lr % 128) == 0 && q4_device_sm80()) {
+                static const bool gr_up_q8_mma_kernel_sm80 = [] {
+                    cudaFuncAttributes attr1{}, attr2{};
+                    if (cudaFuncGetAttributes(&attr1, q4_gr_up_q8_mma_nt_kernel<1>) != cudaSuccess ||
+                        cudaFuncGetAttributes(&attr2, q4_gr_up_q8_mma_nt_kernel<2>) != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        return false;
+                    }
+                    return attr1.ptxVersion >= 80 && attr2.ptxVersion >= 80;
+                }();
+                if (gr_up_q8_mma_kernel_sm80) {
+                    if (rows <= 8) {
+                        launch_pdl(q4_gr_up_q8_mma_nt_kernel<1>, dim3(n_embd >> 4), dim3(128), 0, cs(stream),
+                                   (const Q80B*) w_up, (const QB*) lo_xq, xn, mixed, n_embd, hc, hc_lr, rows);
+                    } else {
+                        launch_pdl(q4_gr_up_q8_mma_nt_kernel<2>, dim3(n_embd >> 4), dim3(128), 0, cs(stream),
+                                   (const Q80B*) w_up, (const QB*) lo_xq, xn, mixed, n_embd, hc, hc_lr, rows);
+                    }
+                    launched("q4_gr_up_q8_mma");
+                    finish_fast_mixed_q8();
+                    return true;
+                }
+            }
+            if (rows > 8) return false;
             if (wide_sm) {
                 if (rows == 1) launch_gr_up_q8<1>(w_up, lo_xq, nullptr, xn, mixed, nullptr, nullptr, blocks4, n_embd, hc, hc_lr, rows, stream);
                 else if (rows <= 2) launch_gr_up_q8<2>(w_up, lo_xq, nullptr, xn, mixed, nullptr, nullptr, blocks4, n_embd, hc, hc_lr, rows, stream);
@@ -8859,6 +9020,7 @@ bool q4_gr_up_gate_mean_quant(int w_type, const void* w_up, const void* lo_xq, c
 #endif
             return true;
         }
+        if (rows > 8) return false;
         if (w_type == kTypeQ4_K_Id) {
             if (rows > 8) return false;
             if (!lo_xq || (hc_lr % 256) != 0) return false;
