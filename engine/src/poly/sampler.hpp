@@ -4,6 +4,7 @@
 #ifndef STRATA_POLY_SAMPLER_STANDALONE
 #include "engine.hpp"
 #endif
+#include "gpu_topk.hpp"
 
 #if defined(_MSC_VER)
 #include <intrin.h>
@@ -225,6 +226,24 @@ public:
         return cand_[std::discrete_distribution<size_t>(p_.begin(), p_.end())(rng)].id;
     }
 
+    /// Lossless O(64) fast path over GPU exact top-64 candidates.
+    /// Returns true and writes exact sampled token to `tok_out` (with identical RNG consumption to pick())
+    /// whenever the strict boundary certificate holds; returns false without touching `rng` so the caller
+    /// can transparently fall back to full-vocab logits.
+    bool try_pick_from_topk(const TopKRow& tk, int n_vocab, const Sampling& s, const std::vector<int32_t>& history,
+                            std::mt19937_64& rng, int32_t& tok_out, const int32_t* grammar_mask = nullptr) {
+        int32_t greedy_tok = 0;
+        bool dist_ready = false;
+        if (!try_build_target_dist_from_topk(tk, n_vocab, s, history, greedy_tok, dist_ready, grammar_mask))
+            return false;
+        if (!dist_ready) {
+            tok_out = greedy_tok;
+            return true;
+        }
+        tok_out = (int32_t) cand_[std::discrete_distribution<size_t>(p_.begin(), p_.end())(rng)].id;
+        return true;
+    }
+
     /// Exact Leviathan lossless speculative rejection sampling (Basalt 0a8fc0ca / b8953f40 / #1485).
     /// Computes the exact filtered target distribution p(x) (after logit_bias, repetition/freq/presence penalties,
     /// top_k, top_p, min_p, temperature), accepts `draft_token` with probability min(1, p(d) / q(d)), and on
@@ -241,7 +260,33 @@ public:
             tok_out = greedy_tok;
             return tok_out == draft_token;
         }
+        return verify_leviathan_built(n_vocab, rng, draft_token, q_ids, q_p, q_n, tok_out);
+    }
 
+    /// Lossless O(64) fast path for verify_leviathan() over GPU exact top-64 candidates.
+    /// Returns true and writes `tok_out` / `accepted_out` (with bit-identical RNG consumption to verify_leviathan())
+    /// when the strict boundary certificate holds; returns false without touching `rng` to trigger fallback.
+    bool try_verify_leviathan_from_topk(const TopKRow& tk, int n_vocab, const Sampling& s,
+                                        const std::vector<int32_t>& history, std::mt19937_64& rng,
+                                        int32_t draft_token, const int32_t* q_ids, const float* q_p, int q_n,
+                                        int32_t& tok_out, bool& accepted_out,
+                                        const int32_t* grammar_mask = nullptr) {
+        int32_t greedy_tok = 0;
+        bool dist_ready = false;
+        if (!try_build_target_dist_from_topk(tk, n_vocab, s, history, greedy_tok, dist_ready, grammar_mask))
+            return false;
+        if (!dist_ready) {
+            tok_out = greedy_tok;
+            accepted_out = (tok_out == draft_token);
+            return true;
+        }
+        accepted_out = verify_leviathan_built(n_vocab, rng, draft_token, q_ids, q_p, q_n, tok_out);
+        return true;
+    }
+
+private:
+    bool verify_leviathan_built(int n_vocab, std::mt19937_64& rng, int32_t draft_token,
+                                const int32_t* q_ids, const float* q_p, int q_n, int32_t& tok_out) {
         // Normalize proposal distribution q in double precision (merging any duplicate ids).
         // Fast stack path for q_n <= 32 (covers both MTP one-hot q_n==1 and DFlash2 q_n==16 with zero heap alloc).
         constexpr int kSmallQ = 32;
@@ -404,7 +449,6 @@ public:
         return false;
     }
 
-private:
     struct Cand {
         float logit;
         int id;
@@ -894,6 +938,11 @@ private:
             if (bad_count > 0) record_nonfinite_sanitized("sampler", bad_count, &nonfinite_stats_);
         }
 
+        finalize_target_dist(s, top_p_applied);
+        return true;
+    }
+
+    void finalize_target_dist(const Sampling& s, bool top_p_applied = false) {
         if (s.top_p < 1.f && !top_p_applied) {
             softmax();
             double cum = 0.0;
@@ -915,6 +964,125 @@ private:
         }
         for (Cand& c : cand_) c.logit /= s.temperature;
         softmax();
+    }
+
+    bool try_build_target_dist_from_topk(const TopKRow& tk, int n_vocab, const Sampling& s,
+                                         const std::vector<int32_t>& history, int32_t& greedy_tok,
+                                         bool& dist_ready, const int32_t* grammar_mask = nullptr) {
+        if (grammar_mask != nullptr) return false;
+        if ((tk.flags & (kTopKOverflow | kTopKNonFinite)) != 0u) return false;
+        if (n_vocab <= 0 || tk.count <= 0 || tk.count > TopKRow::kCap || tk.count > n_vocab) return false;
+        const int m = tk.count;
+        if (s.temperature > 0.f && (s.top_k <= 0 || s.top_k > m)) return false;
+
+        const bool pen = penalizes(s);
+        if (pen && (!std::isfinite(s.penalty_repeat) || !std::isfinite(s.penalty_freq) ||
+                    !std::isfinite(s.penalty_present) || !(s.penalty_repeat >= 1.f) || !(s.penalty_freq >= 0.f) ||
+                    !(s.penalty_present >= 0.f)))
+            return false;
+
+        const bool biased = !s.logit_bias.empty();
+        const bool use_stamp = pen || s.logit_bias.size() > 8u;
+
+        cand_.resize((size_t) m);
+        uint32_t gen = 0u;
+        if (use_stamp) {
+            if (topk_stamp_.size() < (size_t) n_vocab) {
+                topk_stamp_.assign((size_t) n_vocab, 0u);
+                topk_slot_.resize((size_t) n_vocab);
+                topk_gen_ = 0u;
+            }
+            ++topk_gen_;
+            if (topk_gen_ == 0u) {
+                std::fill(topk_stamp_.begin(), topk_stamp_.end(), 0u);
+                topk_gen_ = 1u;
+            }
+            gen = topk_gen_;
+        }
+
+        for (int i = 0; i < m; ++i) {
+            const int32_t id = tk.ids[i];
+            const float val = tk.vals[i];
+            if (id < 0 || id >= n_vocab || !std::isfinite(val)) return false;
+            if (use_stamp) {
+                if (topk_stamp_[(size_t) id] == gen) return false;
+                topk_stamp_[(size_t) id] = gen;
+                topk_slot_[(size_t) id] = (uint8_t) i;
+            }
+            cand_[(size_t) i] = {val, id};
+        }
+
+        if (biased) {
+            for (const auto& [id, bias] : s.logit_bias) {
+                if (!std::isfinite(bias) || id < 0 || id >= n_vocab) continue;
+                int slot = -1;
+                if (use_stamp) {
+                    if (topk_stamp_[(size_t) id] == gen) slot = (int) topk_slot_[(size_t) id];
+                } else {
+                    for (int i = 0; i < m; ++i) {
+                        if (cand_[(size_t) i].id == id) {
+                            slot = i;
+                            break;
+                        }
+                    }
+                }
+                if (slot >= 0) {
+                    float& l = cand_[(size_t) slot].logit;
+                    l = (bias <= -100.f) ? -INFINITY : (l + bias);
+                } else if (bias > 0.f) {
+                    return false;
+                }
+            }
+        }
+
+        if (pen) {
+            const size_t n =
+                s.penalty_last_n < 0 ? history.size() : std::min(history.size(), (size_t) s.penalty_last_n);
+            int counts[TopKRow::kCap] = {};
+            for (size_t i = history.size() - n; i < history.size(); ++i) {
+                const int32_t id = history[i];
+                if (id >= 0 && id < n_vocab && topk_stamp_[(size_t) id] == gen) {
+                    ++counts[topk_slot_[(size_t) id]];
+                }
+            }
+            for (int i = 0; i < m; ++i) {
+                const int count = counts[i];
+                if (count == 0) continue;
+                float& l = cand_[(size_t) i].logit;
+                if (!std::isfinite(l)) continue;
+                if (s.penalty_repeat > 0.f && s.penalty_repeat != 1.f) {
+                    l = l <= 0.f ? l * s.penalty_repeat : l / s.penalty_repeat;
+                }
+                l -= (float) count * s.penalty_freq + s.penalty_present;
+            }
+        }
+
+        if (biased || pen) {
+            for (int i = 0; i < m; ++i) {
+                const float l = cand_[(size_t) i].logit;
+                if (!std::isfinite(l) && l != -INFINITY) return false;
+            }
+        }
+
+        auto by_logit = [](const Cand& a, const Cand& b) {
+            return a.logit != b.logit ? a.logit > b.logit : a.id < b.id;
+        };
+        std::sort(cand_.begin(), cand_.end(), by_logit);
+
+        const int k_req = (s.temperature <= 0.f) ? 1 : std::min(s.top_k, n_vocab);
+        if (k_req <= 0 || (int) cand_.size() < k_req) return false;
+        const float kth_logit = cand_[(size_t) (k_req - 1)].logit;
+        if (!std::isfinite(kth_logit)) return false;
+        if (m < n_vocab && !(kth_logit > tk.vals[m - 1])) return false;
+
+        cand_.resize((size_t) k_req);
+        if (s.temperature <= 0.f) {
+            greedy_tok = (int32_t) cand_[0].id;
+            dist_ready = false;
+            return true;
+        }
+        finalize_target_dist(s);
+        dist_ready = true;
         return true;
     }
 
@@ -972,6 +1140,9 @@ private:
     std::vector<double> res_;
     std::unordered_map<int32_t, int> seen_;
     std::unordered_map<int32_t, double> q_map_;
+    std::vector<uint32_t> topk_stamp_;
+    std::vector<uint8_t> topk_slot_;
+    uint32_t topk_gen_ = 0;
     NonFiniteLogitStats nonfinite_stats_;
     int fast_topp_mode_ = -1;
 };
