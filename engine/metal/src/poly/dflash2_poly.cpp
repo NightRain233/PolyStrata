@@ -8,6 +8,7 @@
 #include "dflash2_poly.hpp"
 #include "dflash2_ctx_mpp_test.hpp"
 #include "dense_a10.hpp"
+#include "df2_batch_a10.hpp"
 #include "dflash2_a10_test.hpp"
 #include "draft_head_q4.hpp"
 #include "qwen4_ple_mtp.hpp"
@@ -1707,6 +1708,8 @@ template [[host_name("df2_a10_q8_coop_pad_16_k8_sk")]]
 kernel decltype(df2_a10_q8_coop_pad<16, 8, true>) df2_a10_q8_coop_pad<16, 8, true>;
 template [[host_name("df2_a10_q8_coop_pad_m32_16_k8_sk")]]
 kernel decltype(df2_a10_q8_coop_pad_m32<16, 8, true>) df2_a10_q8_coop_pad_m32<16, 8, true>;
+template [[host_name("df2_a10_q8_coop_pad_m32_16_k8")]]
+kernel decltype(df2_a10_q8_coop_pad_m32<16, 8, false>) df2_a10_q8_coop_pad_m32<16, 8, false>;
 template [[host_name("df2_a10_q8_coop_pad_m32_32_k4")]]
 kernel decltype(df2_a10_q8_coop_pad_m32<32, 4, false>) df2_a10_q8_coop_pad_m32<32, 4, false>;
 )MSL";
@@ -1736,6 +1739,12 @@ bool df2_a10_v2_pipelines_ready() noexcept {
     return ok;
 }
 
+bool df2_a10_v2_m32_nosk_ready() noexcept {
+    if (!metal_detail::hw_topo().is_apple10) return false;
+    static const bool ok = df2_v2_pipe_ok("df2_a10_q8_coop_pad_m32_16_k8", 256u);
+    return ok;
+}
+
 int df2_q8_v2_mode_impl() noexcept {
     if (df2_q8_v2_flag_val_impl() != 1) return 0;
     if (!df2_a10_enabled_impl()) return 0;
@@ -1746,6 +1755,10 @@ int df2_q8_v2_mode_impl() noexcept {
 int df2_a10_q8_v2_max_tile(int mode, int n_in, int total_rows, uint32_t total_tiles_16) noexcept {
     if (mode != 1) return 16;
     if (total_rows >= 10000 && (n_in % 128) == 0) return 32;
+    if (metal_df2_batch_m32_nosk_enabled() && df2_a10_v2_m32_nosk_ready() &&
+        total_rows >= 2048 && (n_in % 256) == 0) {
+        return 32;
+    }
     if (total_rows >= 1024 && df2_splitk_flag_on() &&
         total_tiles_16 <= kDf2MaxSkTilesPad && (n_in % 512) == 0) {
         return 32;
@@ -1772,6 +1785,10 @@ Df2A10V2Plan df2_a10_q8_v2_select(int mode, int n_in, int total_rows, uint32_t t
 
     if (total_rows >= 10000 && (n_in % 128) == 0) {
         return {Df2A10V2Plan::kCoopPadM32, 32, 4, 1};
+    }
+    if (metal_df2_batch_m32_nosk_enabled() && df2_a10_v2_m32_nosk_ready() &&
+        total_rows >= 2048 && (n_in % 256) == 0) {
+        return {Df2A10V2Plan::kCoopPadM32, 16, 8, 1};
     }
     if (total_rows >= 1024) {
         if (df2_splitk_flag_on() && total_tiles_16 <= kDf2MaxSkTilesPad && (n_in % 512) == 0) {
@@ -1804,6 +1821,8 @@ bool dispatch_df2_a10_q8_v2_kernel(const void* const* w_q, const void* const* w_
         m_tiles = 1u;
         if (tn == 16 && k_sg == 8 && sk == int(kDf2MaxSkPad) && (n_in % 512) == 0) {
             kname = "df2_a10_q8_coop_pad_m32_16_k8_sk";
+        } else if (tn == 16 && k_sg == 8 && sk == 1 && (n_in % 256) == 0) {
+            kname = "df2_a10_q8_coop_pad_m32_16_k8";
         } else if (tn == 32 && k_sg == 4 && sk == 1 && (n_in % 128) == 0) {
             kname = "df2_a10_q8_coop_pad_m32_32_k4";
         } else {
@@ -1813,7 +1832,8 @@ bool dispatch_df2_a10_q8_v2_kernel(const void* const* w_q, const void* const* w_
         return false;
     }
 
-    if (!df2_a10_v2_pipelines_ready()) return false;
+    const bool is_m32_nosk_k = (kind == 1 && tn == 16 && k_sg == 8 && sk == 1);
+    if (is_m32_nosk_k ? !df2_a10_v2_m32_nosk_ready() : !df2_a10_v2_pipelines_ready()) return false;
     const uint32_t threads = uint32_t(k_sg * 32);
 
     const int nb = n_in >> 5;
@@ -2673,6 +2693,8 @@ struct DFlash2Drafter::Impl {
     int graph_ctx_mpp = 0;
     RuntimeModeKey graph_mode{};
     bool graph_mode_valid = false;
+    bool graph_batch_a10_mpp = false;
+    bool graph_batch_m32_nosk = false;
     bool graphs_head_planar_q6k = false;
     bool graphs_head_tile_q6k_n8 = false;
     int64_t graphs_head_pad_rows = 0;
@@ -2756,6 +2778,8 @@ struct DFlash2Drafter::Impl {
         int embed_kind = 0;
         bool kv_fp16 = false;
         bool df2_attn_batch = false;
+        bool df2_batch_a10_mpp = false;
+        bool df2_batch_m32_nosk = false;
         bool df2_a10 = false;
         bool dense_a10 = false;
         int df2_q8_v2 = 0;
@@ -2774,6 +2798,7 @@ struct DFlash2Drafter::Impl {
                 planar_q6k_tm32_ft1 != o.planar_q6k_tm32_ft1 || head_q6k_n8_reg != o.head_q6k_n8_reg ||
                 n_dvocab != o.n_dvocab || embed_kind != o.embed_kind ||
                 kv_fp16 != o.kv_fp16 || df2_attn_batch != o.df2_attn_batch ||
+                df2_batch_a10_mpp != o.df2_batch_a10_mpp || df2_batch_m32_nosk != o.df2_batch_m32_nosk ||
                 df2_a10 != o.df2_a10 || dense_a10 != o.dense_a10 ||
                 df2_q8_v2 != o.df2_q8_v2 || df2_conv_vec != o.df2_conv_vec ||
                 df2_ctx_mpp != o.df2_ctx_mpp || par_sel_head != o.par_sel_head ||
@@ -2800,12 +2825,14 @@ struct DFlash2Drafter::Impl {
         bool kv_fp16 = false;
         bool df2_a10 = false;
         int df2_q8_v2 = 0;
+        bool df2_batch_m32_nosk = false;
         bool df2_ctx_mpp = false;
         int slots[kMaxBatchReqs] = {};
         bool operator==(const BatchCommitGraphKey& o) const noexcept {
             if (taps_dev != o.taps_dev || n_reqs != o.n_reqs || total_ctx != o.total_ctx ||
                 kv_fp16 != o.kv_fp16 || df2_a10 != o.df2_a10 ||
-                df2_q8_v2 != o.df2_q8_v2 || df2_ctx_mpp != o.df2_ctx_mpp)
+                df2_q8_v2 != o.df2_q8_v2 || df2_batch_m32_nosk != o.df2_batch_m32_nosk ||
+                df2_ctx_mpp != o.df2_ctx_mpp)
                 return false;
             for (int i = 0; i < n_reqs; ++i) {
                 if (slots[i] != o.slots[i]) return false;
@@ -3495,6 +3522,8 @@ struct DFlash2Drafter::Impl {
         graph_attn_batch = false;
         graph_mode = RuntimeModeKey{};
         graph_mode_valid = false;
+        graph_batch_a10_mpp = false;
+        graph_batch_m32_nosk = false;
         n_rings = 1;
         max_epoch = 1;
         for (int i = 0; i < kMsMaxRings; ++i) ms_slot_epoch[i] = 1;
@@ -3599,13 +3628,19 @@ struct DFlash2Drafter::Impl {
 
     void sync_runtime_mode() {
         const RuntimeModeKey cur = current_runtime_mode();
-        if (!graph_mode_valid || graph_mode != cur) {
+        const bool cur_batch_a10_mpp = can_attn_batch_f16() && metal_df2_batch_a10_mpp_enabled();
+        const bool cur_batch_m32_nosk = (cur.df2_q8_v2 > 0) && metal_df2_batch_m32_nosk_enabled();
+        if (!graph_mode_valid || graph_mode != cur ||
+            graph_batch_a10_mpp != cur_batch_a10_mpp ||
+            graph_batch_m32_nosk != cur_batch_m32_nosk) {
             if (commit_cs) (void) cudaStreamSynchronize(commit_cs);
             early_inflight = false;
             if (cs) (void) cudaStreamSynchronize(cs);
             ctx_pending = false;
             drop_graphs();
             graph_mode = cur;
+            graph_batch_a10_mpp = cur_batch_a10_mpp;
+            graph_batch_m32_nosk = cur_batch_m32_nosk;
             graph_mode_valid = true;
         }
         if (cur.df2_a10) {
@@ -4154,9 +4189,26 @@ struct DFlash2Drafter::Impl {
             add_res(a.vring[i], gpu::metal::Access::R, kv_ring_b);
             add_res(a.tag[i], gpu::metal::Access::R, size_t(kRing) * 8u);
         }
-        run_df2_attn_batch("df2_attn_part_batch_f16", a, st,
-                           {uint32_t(n_reqs * n_tiles), uint32_t(kMaxAttnChunks), 1u}, 256u,
-                           {ptrs, nres, true, nullptr, modes, sizes});
+        bool ran_mpp = false;
+        if (metal_df2_batch_a10_mpp_enabled() && n_reqs <= 8) {
+            Df2BatchAttnMppArgs ma{};
+            ma.q = a.q; ma.kblk = a.kblk; ma.vblk = a.vblk; ma.meta = a.meta; ma.part = a.part;
+            ma.spec_k = a.spec_k; ma.spec_v = a.spec_v;
+            for (int i = 0; i < 8; ++i) {
+                ma.kring[i] = a.kring[i];
+                ma.vring[i] = a.vring[i];
+                ma.tag[i] = a.tag[i];
+            }
+            ma.ring_slots = a.ring_slots; ma.window = a.window; ma.n_heads = a.n_heads; ma.n_kv = a.n_kv;
+            ma.q_tiles = a.q_tiles; ma.n_blk = a.n_blk; ma.is_causal = a.is_causal; ma.n_spec = a.n_spec;
+            ma.n_reqs = a.n_reqs; ma.meta_stride = a.meta_stride; ma.s_off = a.s_off; ma.ep_off = a.ep_off;
+            ran_mpp = metal_df2_batch_attn_mpp_try(ma, st, {ptrs, nres, true, nullptr, modes, sizes});
+        }
+        if (!ran_mpp) {
+            run_df2_attn_batch("df2_attn_part_batch_f16", a, st,
+                               {uint32_t(n_reqs * n_tiles), uint32_t(kMaxAttnChunks), 1u}, 256u,
+                               {ptrs, nres, true, nullptr, modes, sizes});
+        }
     }
 
     void launch_attn_merge_batch(int n_reqs, const float* part_in, const int32_t* meta_dev,
@@ -6083,6 +6135,13 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
     if (impl_->wquant == WeightQuant::kQ8_0) {
         (void) df2_ctx_mpp_enabled_impl();
     }
+    if (impl_->can_attn_batch_f16()) {
+        (void) metal_df2_batch_a10_mpp_enabled();
+    }
+    if (impl_->wquant == WeightQuant::kQ8_0 && df2_a10_enabled_impl() &&
+        df2_q8_v2_flag_val_impl() == 1 && metal_df2_batch_m32_nosk_enabled()) {
+        (void) df2_a10_v2_m32_nosk_ready();
+    }
     impl_->graph_ctx_mpp = (impl_->wquant == WeightQuant::kQ8_0 && df2_ctx_mpp_enabled_impl()) ? 1 : 0;
     impl_->loaded = true;
     return true;
@@ -7824,6 +7883,7 @@ bool DFlash2Drafter::commit_batch_after(void* ev_after, const float* batch_taps_
             key.kv_fp16 = impl_->kv_fp16;
             key.df2_a10 = (impl_->wquant == WeightQuant::kQ8_0) && df2_a10_enabled_impl();
             key.df2_q8_v2 = key.df2_a10 ? df2_q8_v2_mode_impl() : 0;
+            key.df2_batch_m32_nosk = (key.df2_q8_v2 > 0) && metal_df2_batch_m32_nosk_enabled();
             key.df2_ctx_mpp = (impl_->wquant == WeightQuant::kQ8_0) && df2_ctx_mpp_enabled_impl();
             for (int i = 0; i < n_reqs; ++i) key.slots[i] = reqs[i].slot;
 
@@ -8640,6 +8700,8 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
             key.embed_kind = static_cast<int>(embed_kind);
             key.kv_fp16 = kv_fp16;
             key.df2_attn_batch = can_attn_batch_f16();
+            key.df2_batch_a10_mpp = key.df2_attn_batch && metal_df2_batch_a10_mpp_enabled();
+            key.df2_batch_m32_nosk = (q8_v2_mode > 0) && metal_df2_batch_m32_nosk_enabled();
             key.df2_a10 = (wquant == WeightQuant::kQ8_0) && df2_a10_enabled_impl();
             key.dense_a10 = poly::metal_dense_a10_enabled();
             key.df2_q8_v2 = q8_v2_mode;
@@ -9203,9 +9265,26 @@ bool df2_test_attn_batch_f16(const float* q, const void* const* krings, const vo
             add_res(a.vring[i], gpu::metal::Access::R, kv_ring_b);
             add_res(a.tag[i], gpu::metal::Access::R, size_t(ring_slots) * 8u);
         }
-        run_df2_attn_batch("df2_attn_part_batch_f16", a, stream,
-                           {uint32_t(n_reqs * n_tiles), uint32_t(kMaxAttnChunks), 1u}, 256u,
-                           {ptrs, nres, true, nullptr, modes, sizes});
+        bool ran_mpp = false;
+        if (metal_df2_batch_a10_mpp_enabled() && n_reqs <= 8) {
+            Df2BatchAttnMppArgs ma{};
+            ma.q = a.q; ma.kblk = a.kblk; ma.vblk = a.vblk; ma.meta = a.meta; ma.part = a.part;
+            ma.spec_k = a.spec_k; ma.spec_v = a.spec_v;
+            for (int i = 0; i < 8; ++i) {
+                ma.kring[i] = a.kring[i];
+                ma.vring[i] = a.vring[i];
+                ma.tag[i] = a.tag[i];
+            }
+            ma.ring_slots = a.ring_slots; ma.window = a.window; ma.n_heads = a.n_heads; ma.n_kv = a.n_kv;
+            ma.q_tiles = a.q_tiles; ma.n_blk = a.n_blk; ma.is_causal = a.is_causal; ma.n_spec = a.n_spec;
+            ma.n_reqs = a.n_reqs; ma.meta_stride = a.meta_stride; ma.s_off = a.s_off; ma.ep_off = a.ep_off;
+            ran_mpp = metal_df2_batch_attn_mpp_try(ma, stream, {ptrs, nres, true, nullptr, modes, sizes});
+        }
+        if (!ran_mpp) {
+            run_df2_attn_batch("df2_attn_part_batch_f16", a, stream,
+                               {uint32_t(n_reqs * n_tiles), uint32_t(kMaxAttnChunks), 1u}, 256u,
+                               {ptrs, nres, true, nullptr, modes, sizes});
+        }
     }
     {
         Df2Args a;
@@ -9380,6 +9459,7 @@ const char* df2_a10_v2_pick_label(int mode, int n_in, int total_rows, int ncols)
     }
     if (plan.kind == Df2A10V2Plan::kCoopPadM32) {
         if (plan.tn == 32 && plan.k_sg == 4) return "pad_m32_32_k4";
+        if (plan.sk == 1) return "pad_m32_16_k8";
         return "pad_m32_16_k8_s2";
     }
     return "none";
