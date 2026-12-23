@@ -1081,7 +1081,7 @@ int metal_router_a10_select_sk(int n_embd) noexcept {
 bool metal_router_a10_fits(int gate_type, int n_embd, int n_expert, int rows) noexcept {
     if (!metal_router_a10_enabled()) return false;
     if (gate_type != 0 && gate_type != 30) return false;
-    if (rows < 4 || rows > metal_a10_max_decode_rows()) return false;
+    if (rows < metal_a10_small_n_moe_min_rows() || rows > metal_a10_max_decode_rows()) return false;
     if (n_expert < 1 || n_expert > kMaxRouterTiles * 16) return false;
     if (n_embd < 128 || (n_embd % 128) != 0) return false;
     return true;

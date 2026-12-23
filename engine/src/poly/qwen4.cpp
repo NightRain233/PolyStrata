@@ -1327,11 +1327,12 @@ bool Qwen4::a10_can_fuse_list(const Dev* const* ws, int count, int n) const noex
         return false;
     }
     const bool a10_on = poly::metal_dense_a10_enabled();
-    const bool simt_on = !a10_on && poly::metal_dense_simt_k8_standalone_enabled();
-    if (!a10_on && !simt_on) return false;
+    const bool simt_small_on = poly::metal_dense_simt_k8_small_n_enabled();
+    if (!a10_on && !simt_small_on) return false;
     if (a10_on) {
         const int a10_max = poly::metal_a10_max_decode_rows();
-        if (n < 4 || n > a10_max) return false;
+        if (n > a10_max) return false;
+        if (n < 4 && !simt_small_on) return false;
     } else if (n > 8) {
         return false;
     }
@@ -1348,18 +1349,19 @@ bool Qwen4::a10_can_fuse_list(const Dev* const* ws, int count, int n) const noex
         wps[i] = w->p;
         n_outs[i] = w->n_out;
     }
-    if (a10_on) return poly::metal_dense_a10_many_fits(t0, n_in, n_outs, count, n);
+    if (a10_on && n >= 4) return poly::metal_dense_a10_many_fits(t0, n_in, n_outs, count, n);
     return poly::metal_dense_simt_k8_many_fits(t0, wps, n_in, n_outs, count, n);
 }
 
 bool Qwen4::a10_attn_skips_xq(const Block& B, int n) const noexcept {
     if (!opt_.metal_optimize || n < 1 || n >= kStageRows) return false;
     const bool a10_on = poly::metal_dense_a10_enabled();
-    const bool simt_on = !a10_on && poly::metal_dense_simt_k8_standalone_enabled();
-    if (!a10_on && !simt_on) return false;
+    const bool simt_small_on = poly::metal_dense_simt_k8_small_n_enabled();
+    if (!a10_on && !simt_small_on) return false;
     if (a10_on) {
         const int a10_max = poly::metal_a10_max_decode_rows();
-        if (n < 4 || n > a10_max) return false;
+        if (n > a10_max) return false;
+        if (n < 4 && !simt_small_on) return false;
     } else if (n > 8) {
         return false;
     }
@@ -5680,7 +5682,7 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
                                 !mat_uses_q8_1(B.beta_alpha, n);
             if (!gdn_xh && opt_.metal_optimize && n < kStageRows && (wqkv_a10 || ba_a10) &&
                 ((poly::metal_dense_a10_enabled() && n >= 4 && n <= poly::metal_a10_max_decode_rows()) ||
-                 (poly::metal_dense_simt_k8_standalone_enabled() && n >= 1 && n <= 8))) {
+                 (poly::metal_dense_simt_k8_small_n_enabled() && n >= 1 && n <= 8))) {
                 gdn_xh = prepare_a10_half_x(xn_, n_embd_, n);
             }
             const bool par_gdn = q4_metal_parallel_waves_enabled() && n < kStageRows &&
@@ -5760,7 +5762,8 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
                 if (opt_.metal_optimize && !q_wo && !opt_.dump && B.wo.p && B.wo.scale == 1.0f &&
                     B.wo.n_in == d_inner_ && B.wo.n_out == n_embd_ &&
                     !poly::metal_planar_q8_is_registered(B.wo.p) &&
-                    poly::metal_dense_a10_fits((int) B.wo.type, d_inner_, n_embd_, n) &&
+                    (poly::metal_dense_a10_fits((int) B.wo.type, d_inner_, n_embd_, n) ||
+                     poly::metal_dense_simt_k8_fits((int) B.wo.type, B.wo.p, d_inner_, n_embd_, n)) &&
                     (poly::metal_gdn_a10_seqs_adjoint_enabled(gdn_state_bf16_) || poly::metal_gdn_a10_seqs_enabled())) {
                     Q4GdnRoSeqs segs{};
                     segs.n = conv.n;
@@ -5833,7 +5836,8 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
                 B.wo.n_in == d_inner_ && B.wo.n_out == n_embd_ &&
                 !poly::metal_planar_q8_is_registered(B.wo.p) &&
                 poly::metal_gdn_a10_enabled() &&
-                poly::metal_dense_a10_fits((int) B.wo.type, d_inner_, n_embd_, n)) {
+                (poly::metal_dense_a10_fits((int) B.wo.type, d_inner_, n_embd_, n) ||
+                 poly::metal_dense_simt_k8_fits((int) B.wo.type, B.wo.p, d_inner_, n_embd_, n))) {
                 drop_held_x();
                 if (void* wo_xh = poly::metal_gdn_a10_decode_ro(
                         qkv_gate_, beta_alpha_, fp(B.conv), S.past,
@@ -5861,7 +5865,8 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
             B.wo.n_in == d_inner_ && B.wo.n_out == n_embd_ &&
             !poly::metal_planar_q8_is_registered(B.wo.p) &&
             poly::metal_gdn_a10_enabled() &&
-            poly::metal_dense_a10_fits((int) B.wo.type, d_inner_, n_embd_, n)) {
+            (poly::metal_dense_a10_fits((int) B.wo.type, d_inner_, n_embd_, n) ||
+             poly::metal_dense_simt_k8_fits((int) B.wo.type, B.wo.p, d_inner_, n_embd_, n))) {
             drop_held_x();
             if (void* wo_xh = poly::metal_gdn_a10_decode_mutable(
                     qkv_gate_, beta_alpha_, fp(B.conv), S.past, qkv_, alpha_, beta_,
@@ -5974,7 +5979,8 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
                 if (opt_.metal_optimize && !q_wo && !opt_.dump && B.wo.p && B.wo.scale == 1.0f &&
                     B.wo.n_in == d_inner_ && B.wo.n_out == n_embd_ &&
                     !poly::metal_planar_q8_is_registered(B.wo.p) &&
-                    poly::metal_dense_a10_fits((int) B.wo.type, d_inner_, n_embd_, n) &&
+                    (poly::metal_dense_a10_fits((int) B.wo.type, d_inner_, n_embd_, n) ||
+                     poly::metal_dense_simt_k8_fits((int) B.wo.type, B.wo.p, d_inner_, n_embd_, n)) &&
                     (poly::metal_gdn_a10_seqs_adjoint_enabled(gdn_state_bf16_) || poly::metal_gdn_a10_seqs_enabled())) {
                     Q4GdnRoSeqs segs{};
                     segs.n = conv.n;
@@ -8101,7 +8107,7 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
     if (par_waves) {
         if (!attn_xh && opt_.metal_optimize &&
             ((poly::metal_dense_a10_enabled() && n >= 4 && n <= poly::metal_a10_max_decode_rows()) ||
-             (poly::metal_dense_simt_k8_standalone_enabled() && n >= 1 && n <= 8))) {
+             (poly::metal_dense_simt_k8_small_n_enabled() && n >= 1 && n <= 8))) {
             auto uses_a10 = [&](const Dev& d) {
                 return d.p && d.type != kTypeF32 && d.type != kTypeBF16 && d.scale == 1.0f &&
                        !poly::metal_planar_q8_is_registered(d.p) &&
@@ -10100,13 +10106,16 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
             const bool want_router_a10 =
                 opt_.metal_optimize && poly::metal_router_a10_enabled() && fuse_sh_gate(L, il, n) &&
                 poly::metal_router_a10_fits((int) L.gate_inp.type, n_embd_, n_expert_, n);
-            if (!ffn_xh && !use_fused_sh && router_no_a10 && (skip_ffn_xq || can_moe_a10(L, il, n) || want_router_a10)) {
+            const Dev* sh_ws[2] = {&L.sh_gate, &L.sh_up};
+            const bool want_sh_a10 = !use_fused_sh && a10_can_fuse_list(sh_ws, 2, n);
+            if (!ffn_xh && !use_fused_sh && router_no_a10 &&
+                (want_sh_a10 || skip_ffn_xq || can_moe_a10(L, il, n) || want_router_a10)) {
                 ffn_xh = poly::metal_dense_a10_to_half(xn_, n_embd_, n, st_, /*use_sh_slot=*/false);
             }
             ffn_xh_ = ffn_xh;
             ffn_xq_skipped_ = skip_ffn_xq;
             {
-                gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_), true);
+                gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_), router_no_a10 || !want_sh_a10);
                 router_scores_wave(L, n, ffn_xh);
                 if (use_fused_sh && launch_sh_gu_swiglu_q8(L, il, n)) {
                     sh_gu_mode_ = 1;
@@ -10724,7 +10733,7 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
             opt_.metal_optimize && poly::metal_gr_a10_v3_norm_enabled() && !layer_major_read_ && !loop_on() &&
             !whole_chunk_end_ && !opt_.dump && il + 1 < hi_ && !blocks_[(size_t) (il + 1)].has_ple &&
             moe_left_scale_ == nullptr && hc_ == 4 && (n_embd_ % 128) == 0 && n_embd_ <= 4096 &&
-            n >= 4 && n <= 32;
+            n >= poly::metal_a10_small_n_moe_min_rows() && n <= 32;
         if (try_a10_ss &&
             poly::metal_gr_a10_moe_combine_gr_write_ss(r_, sh_fo_, sg_, d_, d_wts_, gr_inj_ffn_,
                                                        tap_dst, tap_stride, n_embd_, n_used_, hc_, n, st_)) {

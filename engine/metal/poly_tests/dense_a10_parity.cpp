@@ -4489,6 +4489,215 @@ int test_apple9_dense_simt_k8_standalone(g::Stream s) {
     return bad;
 }
 
+int test_a10_small_n_policy_and_parity(g::Stream s, bool is_a10) {
+    int bad = 0;
+    auto expect = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("FAIL a10_small_n: %s\n", msg);
+            ++bad;
+        }
+    };
+
+    // Pure string parser clamping checks (valid 0..3, invalid/negative -> 0, >3 -> 3).
+    expect(md::parse_a10_small_n_str(nullptr) == 0, "null -> 0");
+    expect(md::parse_a10_small_n_str("") == 0, "empty -> 0");
+    expect(md::parse_a10_small_n_str("abc") == 0, "non-numeric -> 0");
+    expect(md::parse_a10_small_n_str("1x") == 0, "trailing junk -> 0");
+    expect(md::parse_a10_small_n_str("-1") == 0, "negative -> 0");
+    expect(md::parse_a10_small_n_str("0") == 0, "0 -> 0");
+    expect(md::parse_a10_small_n_str("1") == 1, "1 -> 1");
+    expect(md::parse_a10_small_n_str("2") == 2, "2 -> 2");
+    expect(md::parse_a10_small_n_str("3") == 3, "3 -> 3");
+    expect(md::parse_a10_small_n_str("4") == 3, "4 -> clamped 3");
+    expect(md::parse_a10_small_n_str("99") == 3, "99 -> clamped 3");
+
+    if (!is_a10) {
+        // Law A9M4-L02: non-Apple10 / gpu_gen < 17 MUST fail closed to 0 even when override=1..3.
+        for (int ov : {0, 1, 2, 3, 7}) {
+            p::metal_a10_small_n_set_override(ov);
+            expect(p::metal_a10_small_n_mode() == 0, "non-Apple10 mode must stay 0");
+            expect(p::metal_a10_small_n_moe_min_rows() == 4, "non-Apple10 moe_min_rows must stay 4");
+        }
+        p::metal_a10_small_n_set_override(-1);
+        if (bad == 0) {
+            std::printf("PASS non-Apple10 STRATA_METAL_A10_SMALL_N fail-closed policy\n");
+        }
+        return bad;
+    }
+
+    // Simulated Apple9 (gpu_gen=16, is_apple10=false) fail-closed check on Apple10 host.
+    {
+        const md::MetalHwTopo orig = md::hw_topo();
+        md::MetalHwTopo fake_a9 = orig;
+        fake_a9.is_apple10 = false;
+        fake_a9.gpu_gen = 16;
+        md::set_hw_topo_override_for_test(&fake_a9);
+        p::metal_a10_small_n_set_override(3);
+        expect(p::metal_a10_small_n_mode() == 0, "simulated Apple9 must fail closed to 0");
+        expect(p::metal_a10_small_n_moe_min_rows() == 4, "simulated Apple9 moe_min_rows must be 4");
+        md::MetalHwTopo fake_gen16 = orig;
+        fake_gen16.is_apple10 = true;
+        fake_gen16.gpu_gen = 16;
+        md::set_hw_topo_override_for_test(&fake_gen16);
+        expect(p::metal_a10_small_n_mode() == 0, "gpu_gen=16 must fail closed to 0");
+        md::set_hw_topo_override_for_test(nullptr);
+        p::metal_a10_small_n_set_override(-1);
+    }
+
+    // Optimize=false fail-closed check.
+    p::metal_a10_small_n_set_override(3);
+    g::metal::set_optimize(false);
+    expect(p::metal_a10_small_n_mode() == 0, "optimize=false must force mode 0");
+    expect(p::metal_a10_small_n_moe_min_rows() == 4, "optimize=false must keep moe_min_rows=4");
+    g::metal::set_optimize(true);
+
+    // Mode 0/1/2/3/5 clamping & moe_min_rows mapping on Apple10.
+    p::metal_a10_small_n_set_override(0);
+    expect(p::metal_a10_small_n_mode() == 0 && p::metal_a10_small_n_moe_min_rows() == 4, "mode 0 -> min 4");
+    p::metal_a10_small_n_set_override(1);
+    expect(p::metal_a10_small_n_mode() == 1 && p::metal_a10_small_n_moe_min_rows() == 4, "mode 1 -> min 4");
+    p::metal_a10_small_n_set_override(2);
+    expect(p::metal_a10_small_n_mode() == 2 && p::metal_a10_small_n_moe_min_rows() == 2, "mode 2 -> min 2");
+    p::metal_a10_small_n_set_override(3);
+    expect(p::metal_a10_small_n_mode() == 3 && p::metal_a10_small_n_moe_min_rows() == 1, "mode 3 -> min 1");
+    p::metal_a10_small_n_set_override(5);
+    expect(p::metal_a10_small_n_mode() == 3 && p::metal_a10_small_n_moe_min_rows() == 1, "mode 5 -> clamped 3 / min 1");
+
+    // Prepare registered TileQ8_0_K8 weights + unregistered raw Q8_0 weights for fits & live GPU parity.
+    std::mt19937 rng(93042u);
+    constexpr int ni = 2048;
+    constexpr int no0 = 1024;
+    constexpr int no1 = 512;
+    auto w0_raw = make_quant_weights(8, ni, no0, rng);
+    auto w1_raw = make_quant_weights(8, ni, no1, rng);
+    Buffer dw0_raw(w0_raw.size()), dw0_k8(w0_raw.size()), dw1_k8(w1_raw.size());
+    dw0_raw.put(w0_raw.data(), w0_raw.size());
+    dw0_k8.put(w0_raw.data(), w0_raw.size());
+    dw1_k8.put(w1_raw.data(), w1_raw.size());
+    p::repack_q8_0_to_k8_inplace_gpu(dw0_k8.ptr, ni, no0, s);
+    p::repack_q8_0_to_k8_inplace_gpu(dw1_k8.ptr, ni, no1, s);
+    ck(g::stream_synchronize(s));
+
+    p::metal_planar_pack_register(dw0_k8.ptr, w0_raw.size(), p::PlanarPackFormat::Q8_0_K8, ni, no0);
+    p::metal_planar_pack_register(dw1_k8.ptr, w1_raw.size(), p::PlanarPackFormat::Q8_0_K8, ni, no1);
+
+    const void* ws_ok[2] = {dw0_k8.ptr, dw1_k8.ptr};
+    const void* ws_mix[2] = {dw0_k8.ptr, dw0_raw.ptr};
+    const void* ws_raw[2] = {dw0_raw.ptr, dw0_raw.ptr};
+    const int n_outs[2] = {no0, no1};
+
+    p::metal_dense_a10_simt_k8_set_override(1);
+
+    // Mode 0 (default-OFF invariant): rows 1..3 MUST return false when dense_a10 is active.
+    p::metal_a10_small_n_set_override(0);
+    expect(!p::metal_dense_simt_k8_small_n_enabled(), "mode 0: small_n_enabled must be false on Apple10");
+    for (int r : {1, 2, 3}) {
+        expect(!p::metal_dense_simt_k8_fits(8, dw0_k8.ptr, ni, no0, r), "mode 0: simt_k8_fits must reject rows 1..3");
+        expect(!p::metal_dense_simt_k8_many_fits(8, ws_ok, ni, n_outs, 2, r), "mode 0: simt_k8_many_fits must reject rows 1..3");
+        expect(!p::metal_dense_a10_fits(8, ni, no0, r), "mode 0: dense_a10_fits must reject rows 1..3");
+    }
+
+    // Mode 1/2/3: SIMT-K8 unlocked strictly for Q8_0_K8 at rows 1..3; raw Q8_0 / non-Q8_0 / rows>=4 rejected.
+    for (int mode : {1, 2, 3}) {
+        p::metal_a10_small_n_set_override(mode);
+        expect(p::metal_dense_simt_k8_small_n_enabled(), "mode>=1: small_n_enabled must be true when simt_k8=1");
+        for (int r : {1, 2, 3}) {
+            expect(p::metal_dense_simt_k8_fits(8, dw0_k8.ptr, ni, no0, r), "mode>=1: Q8_0_K8 must fit rows 1..3");
+            expect(p::metal_dense_simt_k8_many_fits(8, ws_ok, ni, n_outs, 2, r), "mode>=1: Q8_0_K8 many must fit rows 1..3");
+            // Red-Team Guardrail #1: raw non-planar Q8_0 (including 248K LM Head) and non-Q8_0 MUST be rejected!
+            expect(!p::metal_dense_simt_k8_fits(8, dw0_raw.ptr, ni, no0, r), "mode>=1: raw Q8_0 must be rejected by simt_k8_fits");
+            expect(!p::metal_dense_simt_k8_many_fits(8, ws_mix, ni, n_outs, 2, r), "mode>=1: mixed K8/raw must be rejected");
+            expect(!p::metal_dense_simt_k8_many_fits(8, ws_raw, ni, n_outs, 2, r), "mode>=1: raw pair must be rejected");
+            expect(!p::metal_dense_simt_k8_fits(14, dw0_k8.ptr, ni, no0, r), "mode>=1: Q6_K must be rejected");
+            expect(!p::metal_dense_simt_k8_fits(12, dw0_k8.ptr, ni, no0, r), "mode>=1: Q4_K must be rejected");
+            expect(!p::metal_dense_simt_k8_fits(30, dw0_k8.ptr, ni, no0, r), "mode>=1: BF16 must be rejected");
+            expect(!p::metal_dense_a10_fits(8, ni, 248320, r), "mode>=1: dense_a10_fits must keep rejecting raw 248K Q8_0 LM head at rows 1..3");
+            expect(!p::metal_dense_a10_fits(8, ni, no0, r), "mode>=1: dense_a10_fits must keep rejecting rows 1..3");
+            expect(!p::metal_dense_a10_many_fits(8, ni, n_outs, 2, r), "mode>=1: dense_a10_many_fits must keep rejecting rows 1..3");
+        }
+        // rows >= 4 stays on metal_dense_a10_fits (not metal_dense_simt_k8_fits).
+        expect(!p::metal_dense_simt_k8_fits(8, dw0_k8.ptr, ni, no0, 4), "mode>=1: Apple10 simt_k8_fits must stay scoped to rows 1..3");
+        expect(!p::metal_dense_simt_k8_many_fits(8, ws_ok, ni, n_outs, 2, 4), "mode>=1: Apple10 simt_k8_many_fits must stay scoped to rows 1..3");
+    }
+
+    // SIMT_K8=0 disables small_n SIMT-K8 even when mode >= 1.
+    p::metal_a10_small_n_set_override(1);
+    p::metal_dense_a10_simt_k8_set_override(0);
+    expect(!p::metal_dense_simt_k8_small_n_enabled(), "simt_k8=0 must disable small_n SIMT-K8");
+    expect(!p::metal_dense_simt_k8_fits(8, dw0_k8.ptr, ni, no0, 2), "simt_k8=0 must reject Q8_0_K8 at rows=2");
+    p::metal_dense_a10_simt_k8_set_override(1);
+
+    // Live GPU parity on Apple10 for rows = 1, 2, 3 (single + multi + swiglu_to_half + raw rejection).
+    auto x_all = values(size_t(3) * size_t(ni), 0.75f);
+    Buffer dx(x_all);
+    Buffer dy0(size_t(3) * size_t(no0) * sizeof(float));
+    Buffer dy1(size_t(3) * size_t(no1) * sizeof(float));
+    for (int rows : {1, 2, 3}) {
+        void* xh = p::metal_dense_a10_to_half(dx.as(), ni, rows, s, false);
+        if (!xh) {
+            std::printf("FAIL a10_small_n: to_half returned nullptr (rows=%d)\n", rows);
+            ++bad;
+            continue;
+        }
+        ck(g::memset_async(dy0.ptr, 0xFF, size_t(rows) * size_t(no0) * sizeof(float), s));
+        if (!p::metal_dense_a10_mul_f16(8, dw0_k8.ptr, xh, dy0.as(), ni, no0, rows, s)) {
+            std::printf("FAIL a10_small_n: mul_f16 failed on Q8_0_K8 (rows=%d)\n", rows);
+            ++bad;
+            continue;
+        }
+        ck(g::stream_synchronize(s));
+        auto ref0 = ref_gemm_f32(8, w0_raw.data(), ni, no0, x_all.data(), rows);
+        auto st0 = check_err(dy0.read(ref0.size()), ref0);
+        if (!st0.ok) {
+            std::printf("FAIL a10_small_n mul_f16(rows=%d): max_abs=%g rel_err=%.3e\n",
+                        rows, st0.max_abs, st0.rel_err);
+            ++bad;
+        }
+
+        ck(g::memset_async(dy0.ptr, 0xFF, size_t(rows) * size_t(no0) * sizeof(float), s));
+        ck(g::memset_async(dy1.ptr, 0xFF, size_t(rows) * size_t(no1) * sizeof(float), s));
+        float* ys[2] = {dy0.as(), dy1.as()};
+        if (!p::metal_dense_a10_mul_many_f16(8, ws_ok, xh, ys, n_outs, 2, ni, rows, s)) {
+            std::printf("FAIL a10_small_n: mul_many_f16 failed on Q8_0_K8 (rows=%d)\n", rows);
+            ++bad;
+            continue;
+        }
+        ck(g::stream_synchronize(s));
+        auto ref1 = ref_gemm_f32(8, w1_raw.data(), ni, no1, x_all.data(), rows);
+        auto st0m = check_err(dy0.read(ref0.size()), ref0);
+        auto st1m = check_err(dy1.read(ref1.size()), ref1);
+        if (!st0m.ok || !st1m.ok) {
+            std::printf("FAIL a10_small_n mul_many_f16(rows=%d): rel0=%.3e rel1=%.3e\n",
+                        rows, st0m.rel_err, st1m.rel_err);
+            ++bad;
+        }
+
+        // Raw non-planar Q8_0 MUST return false at rows=1..3 (never falls through to ksg_coop).
+        expect(!p::metal_dense_a10_mul_f16(8, dw0_raw.ptr, xh, dy0.as(), ni, no0, rows, s),
+               "mul_f16 must reject raw Q8_0 at rows 1..3");
+        expect(!p::metal_dense_a10_mul_many_f16(8, ws_mix, xh, ys, n_outs, 2, ni, rows, s),
+               "mul_many_f16 must reject mixed K8/raw at rows 1..3");
+
+        // swiglu_to_half must succeed cleanly for rows=1..3 on Apple10 scratch.
+        auto g_vec = values(size_t(rows) * size_t(no1), 0.9f);
+        auto u_vec = values(size_t(rows) * size_t(no1), 0.4f);
+        Buffer dg(g_vec), du(u_vec);
+        void* sh_xh = p::metal_dense_a10_swiglu_to_half(dg.as(), du.as(), no1, rows, 0.0f, s);
+        expect(sh_xh != nullptr, "swiglu_to_half must succeed for rows 1..3 on Apple10");
+        ck(g::stream_synchronize(s));
+    }
+
+    p::metal_planar_pack_unregister_range(dw0_k8.ptr, w0_raw.size());
+    p::metal_planar_pack_unregister_range(dw1_k8.ptr, w1_raw.size());
+    p::metal_a10_small_n_set_override(-1);
+    p::metal_dense_a10_simt_k8_set_override(-1);
+
+    if (bad == 0) {
+        std::printf("PASS Apple10 STRATA_METAL_A10_SMALL_N policy, raw-Q8 guardrail, & rows=1..3 SIMT-K8 parity\n");
+    }
+    return bad;
+}
+
 int main(int argc, char** argv) {
     bool do_bench = false;
     for (int i = 1; i < argc; ++i) {
@@ -4553,6 +4762,7 @@ int main(int argc, char** argv) {
             ++bad;
         }
         bad += test_apple9_dense_simt_k8_standalone(s);
+        bad += test_a10_small_n_policy_and_parity(s, false);
         bad += test_l25_dense_simt_k8_parity(s);
         bad += test_l31_dense_k8_large_rows_parity(s);
         bad += check_compile_all_pipelines();
@@ -4613,6 +4823,7 @@ int main(int argc, char** argv) {
             bad += test_apple10_tm32_large_parity(s, rng);
             bad += test_planar_q6k_tm32_ft1(s, true, rng);
             bad += test_l25_dense_simt_k8_parity(s);
+            bad += test_a10_small_n_policy_and_parity(s, true);
             bad += test_l25_fmt6_tn32_hoist_parity(s, rng);
             bad += test_l31_dense_k8_large_rows_parity(s);
             if (do_bench) {

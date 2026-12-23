@@ -820,6 +820,26 @@ int test_apple10_policy() {
     expect(p::metal_router_a10_fits(30, 2048, 256, 24), "BF16 2048x256 M=24 must fit under A10_BATCH_R32");
     expect(p::metal_router_a10_fits(0, 4096, 512, 32), "F32 4096x512 M=32 must fit under A10_BATCH_R32");
     expect(p::metal_router_a10_fits(30, 128, 1, 8), "BF16 128x1 M=8 must fit");
+    // Default-OFF (mode 0) + STRATA_METAL_A10_SMALL_N mode 0/1/2/3 eligibility checks.
+    p::metal_a10_small_n_set_override(0);
+    expect(!p::metal_router_a10_fits(30, 2048, 256, 1), "mode 0: M=1 must be rejected");
+    expect(!p::metal_router_a10_fits(30, 2048, 256, 2), "mode 0: M=2 must be rejected");
+    expect(!p::metal_router_a10_fits(30, 2048, 256, 3), "mode 0: M=3 must be rejected");
+    p::metal_a10_small_n_set_override(1);
+    expect(!p::metal_router_a10_fits(30, 2048, 256, 1), "mode 1: M=1 must be rejected");
+    expect(!p::metal_router_a10_fits(30, 2048, 256, 2), "mode 1: M=2 must be rejected");
+    expect(!p::metal_router_a10_fits(30, 2048, 256, 3), "mode 1: M=3 must be rejected");
+    expect(p::metal_router_a10_fits(30, 2048, 256, 4), "mode 1: M=4 must fit");
+    p::metal_a10_small_n_set_override(2);
+    expect(!p::metal_router_a10_fits(30, 2048, 256, 1), "mode 2: M=1 must be rejected");
+    expect(p::metal_router_a10_fits(30, 2048, 256, 2), "mode 2: M=2 must fit");
+    expect(p::metal_router_a10_fits(30, 2048, 256, 3), "mode 2: M=3 must fit");
+    p::metal_a10_small_n_set_override(3);
+    expect(p::metal_router_a10_fits(30, 2048, 256, 1), "mode 3: M=1 must fit");
+    expect(p::metal_router_a10_fits(30, 2048, 256, 2), "mode 3: M=2 must fit");
+    expect(p::metal_router_a10_fits(30, 2048, 256, 3), "mode 3: M=3 must fit");
+    p::metal_a10_small_n_set_override(0);
+
     expect(!p::metal_router_a10_fits(8, 2048, 256, 8), "Q8_0 router must be rejected");
     expect(!p::metal_router_a10_fits(30, 2048, 256, 3), "M=3 must be rejected");
     expect(!p::metal_router_a10_fits(30, 2048, 256, 33), "M=33 must be rejected");
@@ -844,6 +864,7 @@ int test_apple10_policy() {
     expect(!p::metal_router_a10_route_group_fits(256, 16, 17, 0, true, false, false), "rows*used>256 rejected");
     expect(!p::metal_router_a10_route_group_fits(256, 8, 33, 0, true, false, false), "rows>32 rejected");
 
+    p::metal_a10_small_n_set_override(-1);
     p::metal_dense_a10_set_override(-1);
     p::metal_router_a10_set_override(-1);
     if (bad == 0) std::printf("PASS Apple10 router_a10 policy, A10=0/ROUTER_A10=0 zero-VRAM, & eligibility checks\n");
@@ -1386,6 +1407,109 @@ int test_apple10_router_shgate_parity(g::Stream s) {
         std::printf("PASS Apple10 poly_a10_router_shgate_{bf16,f32} parity (%d cases, SK=1/2/4, 0xFF poison): "
                     "worst rl_rel=%.3e sg_rel=%.3e top8=%d/%d\n",
                     total_checks, worst_rl_rel, worst_sg_rel, top8_exact_rows, top8_checked_rows);
+    }
+    return bad;
+}
+
+int test_apple10_small_n_router_parity(g::Stream s) {
+    int bad = 0;
+    int total_checks = 0;
+    float worst_rl_rel = 0.0f;
+    float worst_sg_rel = 0.0f;
+
+    const int n_embd = 2048;
+    const int n_expert = 256;
+    std::mt19937 rng(61042u);
+    std::normal_distribution<float> wdist(0.0f, 0.25f);
+    std::vector<float> w_f32(size_t(n_expert) * size_t(n_embd));
+    std::vector<uint16_t> w_bf16(w_f32.size());
+    std::vector<float> w_bf16_as_f32(w_f32.size());
+    for (size_t i = 0; i < w_f32.size(); ++i) {
+        w_f32[i] = wdist(rng);
+        w_bf16[i] = f32_to_bf16_rne(w_f32[i]);
+        w_bf16_as_f32[i] = bf16_to_f32(w_bf16[i]);
+    }
+    std::vector<float> w_sh(static_cast<size_t>(n_embd));
+    for (float& v : w_sh) v = wdist(rng);
+
+    Buffer d_w_f32(w_f32);
+    Buffer d_w_bf16(w_bf16.size() * sizeof(uint16_t));
+    d_w_bf16.put(w_bf16.data(), w_bf16.size() * sizeof(uint16_t));
+    Buffer d_w_sh(w_sh);
+
+    struct PathCfg {
+        const char* name;
+        int v2;
+        int sk;
+        int v3;
+    };
+    const PathCfg cfgs[] = {
+        {"v1_auto", 0, 0, 0},
+        {"v2_sk1",  1, 1, 0},
+        {"v2_sk2",  1, 2, 0},
+        {"v3_simt", 0, 0, 1},
+    };
+
+    // Verify mode=2 rejects rows=1 while mode=3 accepts rows=1..3 through metal_router_a10_shgate.
+    p::metal_a10_small_n_set_override(2);
+    {
+        auto x1 = make_unit_rms_x(1, n_embd, 61099u);
+        Buffer d_x1(x1), d_rl1(size_t(n_expert) * sizeof(float)), d_sg1(sizeof(float));
+        void* xh1 = p::metal_dense_a10_to_half(d_x1.as(), n_embd, 1, s, false);
+        if (xh1 && p::metal_router_a10_shgate(d_w_bf16.ptr, true, d_w_sh.as(), xh1, d_x1.as(),
+                                              d_rl1.as(), d_sg1.as(), n_embd, n_expert, 1, s)) {
+            std::printf("FAIL small_n router: mode 2 must reject rows=1 in metal_router_a10_shgate\n");
+            ++bad;
+        }
+        ck(g::stream_synchronize(s));
+    }
+
+    p::metal_a10_small_n_set_override(3);
+    for (const auto& cfg : cfgs) {
+        ScopedRouterV2Sk path_guard(cfg.v2, cfg.sk, cfg.v3);
+        for (bool is_bf16 : {true, false}) {
+            for (int rows : {1, 2, 3}) {
+                auto x_host = make_unit_rms_x(rows, n_embd, uint32_t(62000 + total_checks));
+                std::vector<float> rl_ref, sg_ref;
+                ref_router_shgate_f32(is_bf16 ? w_bf16_as_f32 : w_f32, w_sh, x_host,
+                                      n_embd, n_expert, rows, rl_ref, sg_ref);
+
+                Buffer d_x(x_host);
+                Buffer d_rl(size_t(rows) * size_t(n_expert) * sizeof(float));
+                Buffer d_sg(size_t(rows) * sizeof(float));
+                ck(g::memset_async(d_rl.ptr, 0xFF, size_t(rows) * size_t(n_expert) * sizeof(float), s));
+                ck(g::memset_async(d_sg.ptr, 0xFF, size_t(rows) * sizeof(float), s));
+
+                void* xh = p::metal_dense_a10_to_half(d_x.as(), n_embd, rows, s, false);
+                const void* wg_ptr = is_bf16 ? d_w_bf16.ptr : d_w_f32.ptr;
+                const bool ok = xh && p::metal_router_a10_shgate(wg_ptr, is_bf16, d_w_sh.as(), xh, d_x.as(),
+                                                                 d_rl.as(), d_sg.as(), n_embd, n_expert, rows, s);
+                ck(g::stream_synchronize(s));
+                ++total_checks;
+                if (!ok) {
+                    std::printf("FAIL small_n router(%s %s M=%d): dispatch returned false\n",
+                                cfg.name, is_bf16 ? "bf16" : "f32", rows);
+                    ++bad;
+                    continue;
+                }
+                const auto st_rl = eval_l2_err(d_rl.read(rl_ref.size()), rl_ref);
+                const auto st_sg = eval_l2_err(d_sg.read(sg_ref.size()), sg_ref);
+                worst_rl_rel = std::max(worst_rl_rel, st_rl.rel_err);
+                worst_sg_rel = std::max(worst_sg_rel, st_sg.rel_err);
+                if (!st_rl.finite || st_rl.rel_err >= 2e-3f || !st_sg.finite || st_sg.rel_err >= 1e-5f) {
+                    std::printf("FAIL small_n router(%s %s M=%d): rl_rel=%.3e sg_rel=%.3e\n",
+                                cfg.name, is_bf16 ? "bf16" : "f32", rows, st_rl.rel_err, st_sg.rel_err);
+                    ++bad;
+                }
+            }
+        }
+    }
+    p::metal_a10_small_n_set_override(-1);
+
+    if (bad == 0) {
+        std::printf("PASS Apple10 router_a10 small_n parity (M=1..3 across v1/v2/v3, bf16/f32): "
+                    "%d cases, worst rl_rel=%.3e sg_rel=%.3e\n",
+                    total_checks, worst_rl_rel, worst_sg_rel);
     }
     return bad;
 }
@@ -2252,6 +2376,14 @@ int main(int argc, char** argv) {
             std::printf("FAIL non-Apple10: metal_router_a10_fits returned true\n");
             ++bad;
         }
+        p::metal_a10_small_n_set_override(3);
+        for (int r : {1, 2, 3}) {
+            if (p::metal_router_a10_fits(30, 2048, 256, r)) {
+                std::printf("FAIL non-Apple10: metal_router_a10_fits returned true at rows=%d with small_n=3\n", r);
+                ++bad;
+            }
+        }
+        p::metal_a10_small_n_set_override(-1);
         if (p::metal_router_a10_shgate(nullptr, true, nullptr, nullptr, nullptr, nullptr, nullptr,
                                        2048, 256, 8, s)) {
             std::printf("FAIL non-Apple10: metal_router_a10_shgate returned true\n");
@@ -2320,6 +2452,7 @@ int main(int argc, char** argv) {
         if (p::metal_router_a10_enabled()) {
             bad += test_route_group_desc_v3_parity(s);
             bad += test_apple10_router_shgate_parity(s);
+            bad += test_apple10_small_n_router_parity(s);
             bad += test_apple10_splitk_stress_1000(s);
             bad += test_apple10_graph_replay(s);
             bad += test_apple10_router_shgate_v2_parity(s);

@@ -631,6 +631,26 @@ int test_apple10_policy() {
     expect(p::metal_moe_a10_fits(12, 14, 2048, 512, 24, 8), "Q4_K/Q6_K M=24 must fit under A10_BATCH_R32");
     expect(p::metal_moe_a10_fits(12, 14, 2048, 512, 32, 8), "Q4_K/Q6_K M=32 (rr=256) must fit under A10_BATCH_R32");
 
+    // Default-OFF (mode 0) + STRATA_METAL_A10_SMALL_N mode 0/1/2/3 eligibility checks.
+    p::metal_a10_small_n_set_override(0);
+    expect(!p::metal_moe_a10_fits(12, 14, 2048, 512, 1, 8), "mode 0: M=1 must be rejected");
+    expect(!p::metal_moe_a10_fits(12, 14, 2048, 512, 2, 8), "mode 0: M=2 must be rejected");
+    expect(!p::metal_moe_a10_fits(12, 14, 2048, 512, 3, 8), "mode 0: M=3 must be rejected");
+    p::metal_a10_small_n_set_override(1);
+    expect(!p::metal_moe_a10_fits(12, 14, 2048, 512, 1, 8), "mode 1: M=1 must be rejected");
+    expect(!p::metal_moe_a10_fits(12, 14, 2048, 512, 2, 8), "mode 1: M=2 must be rejected");
+    expect(!p::metal_moe_a10_fits(12, 14, 2048, 512, 3, 8), "mode 1: M=3 must be rejected");
+    expect(p::metal_moe_a10_fits(12, 14, 2048, 512, 4, 8), "mode 1: M=4 must fit");
+    p::metal_a10_small_n_set_override(2);
+    expect(!p::metal_moe_a10_fits(12, 14, 2048, 512, 1, 8), "mode 2: M=1 must be rejected");
+    expect(p::metal_moe_a10_fits(12, 14, 2048, 512, 2, 8), "mode 2: M=2 must fit");
+    expect(p::metal_moe_a10_fits(12, 14, 2048, 512, 3, 8), "mode 2: M=3 must fit");
+    p::metal_a10_small_n_set_override(3);
+    expect(p::metal_moe_a10_fits(12, 14, 2048, 512, 1, 8), "mode 3: M=1 must fit");
+    expect(p::metal_moe_a10_fits(12, 14, 2048, 512, 2, 8), "mode 3: M=2 must fit");
+    expect(p::metal_moe_a10_fits(12, 14, 2048, 512, 3, 8), "mode 3: M=3 must fit");
+    p::metal_a10_small_n_set_override(0);
+
     // Rejected cases
     expect(!p::metal_moe_a10_fits(8, 14, 2048, 512, 8, 8), "Q8_0 gu must be rejected");
     expect(!p::metal_moe_a10_fits(12, 8, 2048, 512, 8, 8), "Q8_0 down must be rejected");
@@ -658,6 +678,7 @@ int test_apple10_policy() {
     expect(p::metal_moe_a10_fits(12, 14, 4096, 512, 16, 16), "NOGATHER=1 must not require x_grp_h");
     md::metal_moe_a10_set_nogather_override(-1);
 
+    p::metal_a10_small_n_set_override(-1);
     p::metal_dense_a10_set_override(-1);
     if (bad == 0) std::printf("PASS Apple10 moe_a10 policy, disabled zero-VRAM, & eligibility checks\n");
     return bad;
@@ -1226,6 +1247,115 @@ int test_apple10_moe_parity(g::Stream s, bool nogather, const std::vector<int>& 
     return bad;
 }
 
+int test_apple10_small_n_moe_parity(g::Stream s, bool nogather) {
+    struct FmtCase {
+        const char* name;
+        int gu_type;
+        int d_type;
+        int ni;
+        int n_ff;
+    };
+    const FmtCase fmt_cases[] = {
+        {"Q4_K/Q6_K", 12, 14, 1024, 512},
+        {"Q5_K/Q5_K", 13, 13, 1024, 512},
+        {"Q6_K/Q6_K", 14, 14, 1024, 512},
+    };
+    constexpr float kRelTol = 3e-3f;
+    int bad = 0;
+    int total_checks = 0;
+    float worst_rel = 0.0f;
+
+    p::metal_a10_small_n_set_override(3);
+    md::metal_moe_a10_set_nogather_override(nogather ? 1 : 0);
+
+    Buffer d_grp(k::kMmvqIdsGroupBytes);
+    for (size_t fi = 0; fi < std::size(fmt_cases); ++fi) {
+        const auto& fc = fmt_cases[fi];
+        auto bank = ExpertBank::build(fc.gu_type, fc.d_type, fc.ni, fc.n_ff, 32, 8, uint32_t(7100 + fi * 97));
+
+        struct RunSpec {
+            const char* tag;
+            int M;
+            int n_used;
+            std::vector<int32_t> ids;
+        };
+        std::vector<RunSpec> runs;
+        for (int M : {1, 2, 3}) {
+            const int rr = M * 8;
+            // All-distinct experts (pure m==1 0-TGSM path).
+            std::vector<int32_t> distinct_ids(static_cast<size_t>(rr));
+            for (int i = 0; i < rr; ++i) distinct_ids[size_t(i)] = i % 32;
+            runs.push_back({"distinct_m1", M, 8, distinct_ids});
+            // Shared experts across tokens (exercises m==2 and m==3 COOP_K4 paths alongside m==1).
+            if (M >= 2) {
+                std::vector<int32_t> shared_ids(static_cast<size_t>(rr));
+                for (int t = 0; t < M; ++t) {
+                    for (int k = 0; k < 8; ++k) {
+                        shared_ids[size_t(t * 8 + k)] = (k < 4) ? k : (4 + t * 4 + (k - 4));
+                    }
+                }
+                runs.push_back({"shared_m23", M, 8, shared_ids});
+            }
+        }
+
+        for (const auto& rs : runs) {
+            if (!p::metal_moe_a10_fits(fc.gu_type, fc.d_type, fc.ni, fc.n_ff, rs.M, rs.n_used)) {
+                std::printf("FAIL small_n moe_a10_fits(%s %s M=%d): expected true in mode 3\n",
+                            fc.name, rs.tag, rs.M);
+                ++bad;
+                continue;
+            }
+            const int rr = rs.M * rs.n_used;
+            auto x_host = make_unit_rms_x(rs.M, fc.ni, uint32_t(7500 + total_checks));
+            auto ref = ref_moe_f32(bank, x_host, rs.ids, rs.n_used);
+
+            Buffer d_x(x_host);
+            Buffer d_ids(size_t(rr) * sizeof(int32_t));
+            d_ids.put(rs.ids.data(), size_t(rr) * sizeof(int32_t));
+            Buffer d_out(size_t(rr) * size_t(fc.ni) * sizeof(float));
+
+            void* xh = p::metal_dense_a10_to_half(d_x.as(), fc.ni, rs.M, s, false);
+            p::metal_moe_a10_group_sort_desc(d_ids.as<int32_t>(), rr, d_grp.ptr, s);
+
+            for (int dn_wide : {16, 32, 64}) {
+                md::metal_moe_a10_set_dn_wide_override(dn_wide);
+                ck(g::memset_async(d_out.ptr, 0xFF, size_t(rr) * size_t(fc.ni) * sizeof(float), s));
+                const bool ok_gu = xh && p::metal_moe_a10_gu(fc.gu_type, bank.table_ptr(), bank.gu_bytes,
+                                                             d_grp.ptr, xh, fc.ni, fc.n_ff, rs.M, rs.n_used, s);
+                const bool ok_dn = ok_gu && p::metal_moe_a10_down(fc.d_type, bank.table_ptr(), bank.down_off,
+                                                                  d_grp.ptr, d_out.as(), fc.n_ff, fc.ni, rs.M, rs.n_used, s);
+                if (!ok_dn) {
+                    std::printf("FAIL small_n %s %s M=%d (nogather=%d dn_wide=%d): dispatch returned false\n",
+                                fc.name, rs.tag, rs.M, int(nogather), dn_wide);
+                    ++bad;
+                    ++total_checks;
+                    continue;
+                }
+                ck(g::stream_synchronize(s));
+                auto got = d_out.read(size_t(rr) * size_t(fc.ni));
+                auto st = eval_l2_err(got, ref);
+                worst_rel = std::max(worst_rel, st.rel_err);
+                ++total_checks;
+                if (!st.finite || st.rel_err >= kRelTol) {
+                    std::printf("FAIL small_n %s %s M=%d (nogather=%d dn_wide=%d): finite=%d max_abs=%g rel_err=%.3e\n",
+                                fc.name, rs.tag, rs.M, int(nogather), dn_wide,
+                                int(st.finite), st.max_abs, st.rel_err);
+                    ++bad;
+                }
+            }
+        }
+    }
+
+    md::metal_moe_a10_set_nogather_override(-1);
+    md::metal_moe_a10_set_dn_wide_override(-1);
+    p::metal_a10_small_n_set_override(-1);
+    if (bad == 0) {
+        std::printf("PASS Apple10 moe_a10 small_n parity (M=1..3, nogather=%d): %d/%d cases, worst rel_err=%.3e\n",
+                    int(nogather), total_checks, total_checks, worst_rel);
+    }
+    return bad;
+}
+
 int test_apple10_graph_replay_cfg(g::Stream s, bool nogather, int dn_wide) {
     md::metal_moe_a10_set_nogather_override(nogather ? 1 : 0);
     md::metal_moe_a10_set_dn_wide_override(dn_wide);
@@ -1616,6 +1746,14 @@ int main(int argc, char** argv) {
             std::printf("FAIL non-Apple10: metal_moe_a10_fits returned true\n");
             ++bad;
         }
+        p::metal_a10_small_n_set_override(3);
+        for (int m : {1, 2, 3}) {
+            if (p::metal_moe_a10_fits(12, 14, 2048, 512, m, 8)) {
+                std::printf("FAIL non-Apple10: metal_moe_a10_fits returned true at M=%d with small_n=3\n", m);
+                ++bad;
+            }
+        }
+        p::metal_a10_small_n_set_override(-1);
         if (p::metal_moe_a10_gu(12, nullptr, 0, nullptr, nullptr, 2048, 512, 8, 8, s)) {
             std::printf("FAIL non-Apple10: metal_moe_a10_gu returned true\n");
             ++bad;
@@ -1662,6 +1800,7 @@ int main(int argc, char** argv) {
             bad += test_apple10_gu_m2r_parity(s);
             bad += test_apple10_dn_wide_parity(s);
             bad += test_apple10_moe_parity(s, /*nogather=*/true, {32, 64, 16});
+            bad += test_apple10_small_n_moe_parity(s, /*nogather=*/true);
             bad += test_apple10_graph_replay(s);
 
             const size_t post_ng_bytes = md::moe_a10_scratch_allocated_bytes();
@@ -1676,6 +1815,7 @@ int main(int argc, char** argv) {
 
             // Rollback path (NOGATHER=0): verifies legacy gather_x_f16 + lazy x_grp_h allocation (+1.0 MiB).
             bad += test_apple10_moe_parity(s, /*nogather=*/false, {32});
+            bad += test_apple10_small_n_moe_parity(s, /*nogather=*/false);
             const size_t post_leg_bytes = md::moe_a10_scratch_allocated_bytes();
             if (post_leg_bytes != kExpectedMidBytes + kExpectedXGrpBytes) {
                 std::printf("FAIL Apple10 NOGATHER=0 lazy x_grp_h scratch: got %zu bytes (expected %zu)\n",

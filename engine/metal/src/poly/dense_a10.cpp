@@ -197,6 +197,31 @@ bool dense_a10_simt_k8_flag_on_impl() noexcept {
     return env_on;
 }
 
+std::atomic<int> g_override_a10_small_n{-1};
+
+int parse_a10_small_n_val(long v) noexcept {
+    if (v <= 0) return 0;
+    if (v >= 3) return 3;
+    return int(v);
+}
+
+int parse_a10_small_n_env(const char* raw) noexcept {
+    if (!raw || !*raw) return 0;
+    char* end = nullptr;
+    const long v = std::strtol(raw, &end, 10);
+    if (end == raw || (end && *end != '\0')) return 0;
+    return parse_a10_small_n_val(v);
+}
+
+int a10_small_n_flag_val_impl() noexcept {
+    const int ov = g_override_a10_small_n.load(std::memory_order_relaxed);
+    if (ov >= 0) return parse_a10_small_n_val(long(ov));
+    static const int env_val = [] {
+        return parse_a10_small_n_env(std::getenv("STRATA_METAL_A10_SMALL_N"));
+    }();
+    return env_val;
+}
+
 constexpr const char* kSimtK8Kernels[] = {
     "poly_a10_dense_simt_k8_k1_r1",
     "poly_a10_dense_simt_k8_k1_r2",
@@ -980,6 +1005,14 @@ bool dense_a10_simt_k8_flag_on() noexcept {
     return dense_a10_simt_k8_flag_on_impl();
 }
 
+int parse_a10_small_n_str(const char* raw) noexcept {
+    return parse_a10_small_n_env(raw);
+}
+
+int a10_small_n_flag_val() noexcept {
+    return a10_small_n_flag_val_impl();
+}
+
 bool dense_a10_simt_k8_raw(const void* const* ws, const void* x_h, float* const* ys,
                            const int* n_outs, int count, int ni, int rows,
                            int nr_out, int k_sg, int r_cap, void* stream) {
@@ -1225,22 +1258,71 @@ bool metal_dense_simt_k8_standalone_enabled() noexcept {
     return dense_a10_simt_k8_ready() && dense_a10_util_ready();
 }
 
+int metal_a10_small_n_mode() noexcept {
+    if (!gpu::metal::optimize()) return 0;
+    const auto& topo = metal_detail::hw_topo();
+    if (!topo.is_apple10 || topo.gpu_gen < 17) return 0;
+    return a10_small_n_flag_val_impl();
+}
+
+void metal_a10_small_n_set_override(int v) noexcept {
+    g_override_a10_small_n.store(v, std::memory_order_relaxed);
+}
+
+int metal_a10_small_n_moe_min_rows() noexcept {
+    const int mode = metal_a10_small_n_mode();
+    if (mode >= 3) return 1;
+    if (mode == 2) return 2;
+    return 4;
+}
+
+bool metal_dense_simt_k8_small_n_enabled() noexcept {
+    if (metal_dense_simt_k8_standalone_enabled()) return true;
+    return metal_a10_small_n_mode() >= 1 &&
+           metal_dense_a10_enabled() &&
+           metal_dense_a10_simt_k8_enabled() &&
+           dense_a10_simt_k8_ready() &&
+           dense_a10_util_ready();
+}
+
 bool metal_dense_simt_k8_fits(int type, const void* w, int ni, int no, int rows) noexcept {
-    if (!metal_dense_simt_k8_standalone_enabled()) return false;
-    if (type != 8 || !w || no <= 0 || rows < 1 || rows > 8) return false;
+    const bool standalone = metal_dense_simt_k8_standalone_enabled();
+    const bool a10_small = !standalone &&
+                           metal_a10_small_n_mode() >= 1 &&
+                           metal_dense_a10_enabled() &&
+                           metal_dense_a10_simt_k8_enabled() &&
+                           dense_a10_simt_k8_ready() &&
+                           dense_a10_util_ready();
+    if (!standalone && !a10_small) return false;
+    const int max_rows = standalone ? 8 : 3;
+    if (type != 8 || !w || no <= 0 || rows < 1 || rows > max_rows) return false;
     if (ni < 256 || (ni % 256) != 0) return false;
     if ((reinterpret_cast<uintptr_t>(w) & 15ULL) != 0ULL) return false;
-    if (uint64_t(rows) * uint64_t(ni) * 2ULL > kSimtXhMainBytes) return false;
+    const size_t cap_main = standalone
+        ? kSimtXhMainBytes
+        : (size_t(metal_a10_batch_r32_enabled() ? kMaxMTiles : 1u) * kXhMainTileBytes);
+    if (uint64_t(rows) * uint64_t(ni) * 2ULL > cap_main) return false;
     if (!metal_planar_pack_registry_active()) return false;
     return metal_planar_pack_query(w) == PlanarPackFormat::Q8_0_K8;
 }
 
 bool metal_dense_simt_k8_many_fits(int type, const void* const* ws, int ni, const int* n_outs,
                                    int count, int rows) noexcept {
-    if (!metal_dense_simt_k8_standalone_enabled()) return false;
-    if (type != 8 || !ws || !n_outs || count < 1 || count > 8 || rows < 1 || rows > 8) return false;
+    const bool standalone = metal_dense_simt_k8_standalone_enabled();
+    const bool a10_small = !standalone &&
+                           metal_a10_small_n_mode() >= 1 &&
+                           metal_dense_a10_enabled() &&
+                           metal_dense_a10_simt_k8_enabled() &&
+                           dense_a10_simt_k8_ready() &&
+                           dense_a10_util_ready();
+    if (!standalone && !a10_small) return false;
+    const int max_rows = standalone ? 8 : 3;
+    if (type != 8 || !ws || !n_outs || count < 1 || count > 8 || rows < 1 || rows > max_rows) return false;
     if (ni < 256 || (ni % 256) != 0) return false;
-    if (uint64_t(rows) * uint64_t(ni) * 2ULL > kSimtXhMainBytes) return false;
+    const size_t cap_main = standalone
+        ? kSimtXhMainBytes
+        : (size_t(metal_a10_batch_r32_enabled() ? kMaxMTiles : 1u) * kXhMainTileBytes);
+    if (uint64_t(rows) * uint64_t(ni) * 2ULL > cap_main) return false;
     if (!metal_planar_pack_registry_active()) return false;
     for (int j = 0; j < count; ++j) {
         if (!ws[j] || n_outs[j] <= 0) return false;
@@ -1436,6 +1518,7 @@ void warm_dense_a10_pipelines() {
                                   q8k8_mode == kPlanarQ8K8All);
     if (want_dense_q8k8 && dense_a10_simt_k8_flag_on_impl()) {
         (void) dense_a10_simt_k8_ready();
+        (void) dense_a10_util_ready();
     }
     if (want_dense_q8k8) {
         const auto& src = metal_detail::dense_a10_source();

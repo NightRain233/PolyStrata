@@ -93,6 +93,24 @@ void metal_dense_a10_simt_k8_set_override(int v) noexcept;
 /// Strictly default OFF (requires STRATA_METAL_DENSE_A10_SIMT_K8=1, gpu_gen >= 16, !metal_dense_a10_enabled(),
 /// optimize, and ready SIMT+util pipelines). Allocates 0 bytes and compiles 0 pipelines when OFF.
 bool metal_dense_simt_k8_standalone_enabled() noexcept;
+
+/// Opt-in Apple10 small-N (rows 1..3) decode gate (STRATA_METAL_A10_SMALL_N, default 0):
+///   0 = OFF (100% byte-identical to origin/main across all hardware)
+///   1 = Apple10 Dense SIMT-K8 (strictly TileQ8_0_K8) + GDN fused B.wo at rows 1..3
+///   2 = Mode 1 + lowers moe_a10 / router_a10 / try_a10_ss min rows from 4 to 2
+///   3 = Mode 1 + lowers moe_a10 / router_a10 / try_a10_ss min rows from 4 to 1
+/// Always returns 0 on non-Apple10 / gpu_gen < 17 or when gpu::metal::optimize() is false.
+int metal_a10_small_n_mode() noexcept;
+void metal_a10_small_n_set_override(int v) noexcept;
+
+/// Active minimum row count for moe_a10, router_a10, and gr_a10 moe_combine_gr_write_ss:
+/// 4 when mode <= 1, 2 when mode == 2, 1 when mode >= 3.
+int metal_a10_small_n_moe_min_rows() noexcept;
+
+/// True when pure-SIMT TileQ8_0_K8 is enabled for small rows (Apple9+ standalone rows 1..8, or
+/// Apple10 STRATA_METAL_A10_SMALL_N >= 1 with dense_a10 + simt_k8 + util pipelines ready for rows 1..3).
+bool metal_dense_simt_k8_small_n_enabled() noexcept;
+
 bool metal_dense_simt_k8_fits(int type, const void* w, int ni, int no, int rows) noexcept;
 bool metal_dense_simt_k8_many_fits(int type, const void* const* ws, int ni, const int* n_outs,
                                    int count, int rows) noexcept;
@@ -213,6 +231,10 @@ bool dense_a10_bf16_k8_r32_flag_on() noexcept;
 
 /// Pure env/override check for STRATA_METAL_DENSE_A10_SIMT_K8 (for policy tests on all Macs).
 bool dense_a10_simt_k8_flag_on() noexcept;
+
+/// Pure env/override/string parsers for STRATA_METAL_A10_SMALL_N (for policy tests on all Macs).
+int parse_a10_small_n_str(const char* raw) noexcept;
+int a10_small_n_flag_val() noexcept;
 
 /// Direct pure-SIMT TileQ8_0_K8 launcher for live parity & micro-benchmark sweeping on all Macs.
 bool dense_a10_simt_k8_raw(const void* const* ws, const void* x_h, float* const* ys,

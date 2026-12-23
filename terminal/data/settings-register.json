@@ -22202,6 +22202,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_A10_SMALL_N",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/dense_a10.cpp",
+     "line": 220,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Apple10 (gpu_gen >= 17) small-N decode gate for rows 1..3 (0=off [default], 1=Dense SIMT-K8 strictly on TileQ8_0_K8 + GDN fused B.wo, 2=+moe_a10/router_a10/gr_a10 combine min rows 2, 3=+moe_a10/router_a10/gr_a10 combine min rows 1; fails closed to 0 on Apple9/M4).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_AGG_DEFER_GR",
    "backends": [
     "metal"

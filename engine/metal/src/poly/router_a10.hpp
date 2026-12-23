@@ -58,7 +58,8 @@ void metal_router_a10_set_sk_override(int v) noexcept;
 void warm_router_a10_pipelines();
 
 /// Eligibility check for Apple10 COOP_K4 router (+ optional shared-expert gate).
-/// Requires gate_type in {F32 (0), BF16 (30)}, rows in [4, 32] (<=16 if STRATA_METAL_A10_BATCH_R32=0),
+/// Requires gate_type in {F32 (0), BF16 (30)}, rows in [metal_a10_small_n_moe_min_rows(), 32]
+/// (min 4 by default, 2 under STRATA_METAL_A10_SMALL_N=2, 1 under =3; max <=16 if STRATA_METAL_A10_BATCH_R32=0),
 /// n_expert in [1, 512], n_embd % 128 == 0.
 bool metal_router_a10_fits(int gate_type, int n_embd, int n_expert, int rows) noexcept;
 
