@@ -96,6 +96,10 @@ int metal_q8_fast_mode() noexcept;
 /// M5 decode fast-path toggle (STRATA_METAL_M5_DECODE, unset = is_apple10()) and test override (-1/0/1).
 bool metal_m5_decode_enabled();
 void set_m5_decode_for_test(int mode) noexcept;
+/// Specialized multi-row IQ4_XS decode kernels (STRATA_METAL_IQ4XS_FAST, unset = Apple10 && > 24 GiB)
+/// and test override (-1 = env/auto, 0 = off, 1 = on).
+bool metal_iq4xs_fast_enabled();
+void set_iq4xs_fast_for_test(int mode) noexcept;
 /// Opt-in Apple10 Metal 4 prefill acceleration (STRATA_METAL_PREFILL_A10, default 0).
 /// Gated on hw_topo().is_apple10 && gpu::metal::optimize() (unless test force_non_a10 is set).
 bool metal_prefill_a10_enabled() noexcept;
