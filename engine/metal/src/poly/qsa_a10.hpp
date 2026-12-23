@@ -32,6 +32,11 @@ int qsa_a10_pick_splits_seqs(int rows, int n_head, int n_kv, int dim,
 /// otherwise 0 (off), 1 (auto default target = 16), or an explicit target split count in [2, 64].
 int metal_qsa_seqs_split_boost() noexcept;
 
+/// Opt-in Apple10 2-segment Q8_0 KV Copy-on-Write multi-sequence QSA attend toggle
+/// (STRATA_METAL_QSA_A10_COW, default OFF / 0; requires metal_qsa_a10_fast_enabled()).
+bool metal_qsa_a10_cow_enabled() noexcept;
+void metal_qsa_a10_cow_set_override(int v) noexcept;
+
 /// Opt-in gated single-sequence QSA attend (supports out_f32, out_xh, q8_out, q8_out+out_f32, out_xh+out_f32).
 /// Returns true iff launched; false to fall back safely to existing paths.
 bool q4_qsa_a10_attend(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
@@ -47,6 +52,12 @@ bool qsa_a10_fexp_ready() noexcept;
 
 /// Lazily compiles the 3 8-warp FP32 merge_v2 kernels (0 B GPU alloc).
 bool qsa_a10_merge_v2_ready() noexcept;
+
+/// Lazily compiles the 2 CoW multi-seq split kernels + 3 qsa_a10 merge kernels (0 B GPU alloc).
+bool qsa_a10_cow_ready() noexcept;
+
+/// Lazily compiles the _cow_fexp multi-seq split kernel + 3 qsa_a10 merge kernels (0 B GPU alloc).
+bool qsa_a10_cow_fexp_ready() noexcept;
 
 /// Parse STRATA_METAL_QSA_SEQS_SPLIT_BOOST value: unset/empty/0/off/false/no -> 0;
 /// 1/on/true/yes -> 1; positive integer 2..64 -> that integer; any other invalid string -> 0.

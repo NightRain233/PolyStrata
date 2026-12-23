@@ -10,6 +10,7 @@
 // Exit 0: all checks passed; 77: no GPU device available.
 #include "basinkv.hpp"
 #include "engine.hpp"
+#include "guesses.hpp"
 #include "basinkv_paged.hpp"
 #include "runtime.hpp"
 #include "inkling2_bell_test.hpp"
@@ -1118,8 +1119,45 @@ int main() {
     {
         Options o;
         expect(o.batch == 0 && o.kv_format == KvFmt::kFp16 && o.draft && !o.basinkv &&
-               o.dmtp_dir.empty() && o.dmtp_weights.empty() && o.dmtp_full_window == -1 && o.dmtp_conf_cut < 0.f,
-               "Options defaults: batch=0, kv=fp16, draft=true, basinkv=false, dmtp=off");
+               o.dmtp_dir.empty() && o.dmtp_weights.empty() && o.dmtp_full_window == -1 && o.dmtp_conf_cut < 0.f &&
+               o.dflash2_conf_cut == -2.f,
+               "Options defaults: batch=0, kv=fp16, draft=true, basinkv=false, dmtp=off, dflash2_conf_cut=-2");
+        {
+            bool valid = false;
+            expect(parse_df2_conf_cut_env(nullptr, &valid) == 0.f && valid &&
+                   parse_df2_conf_cut_env("", &valid) == 0.f && valid &&
+                   parse_df2_conf_cut_env("off", &valid) == 0.f && valid &&
+                   parse_df2_conf_cut_env("0", &valid) == 0.f && valid &&
+                   parse_df2_conf_cut_env("auto", &valid) == -1.f && valid &&
+                   parse_df2_conf_cut_env("ON", &valid) == -1.f && valid &&
+                   std::fabs(parse_df2_conf_cut_env("0.55", &valid) - 0.55f) < 1e-6f && valid &&
+                   parse_df2_conf_cut_env("-0.1", &valid) == 0.f && !valid &&
+                   parse_df2_conf_cut_env("1.5", &valid) == 0.f && !valid &&
+                   parse_df2_conf_cut_env("invalid", &valid) == 0.f && !valid,
+                   "parse_df2_conf_cut_env handles default-off, auto, float, and invalid values");
+            expect(std::fabs(resolve_df2_conf_cut_auto(10, false) - 0.55f) < 1e-6f &&
+                   std::fabs(resolve_df2_conf_cut_auto(20, true) - 0.50f) < 1e-6f &&
+                   std::fabs(resolve_df2_conf_cut_auto(32, true) - 0.35f) < 1e-6f &&
+                   resolve_df2_conf_cut_auto(64, true) == 0.f &&
+                   resolve_df2_conf_cut_auto(0, true) == 0.f,
+                   "resolve_df2_conf_cut_auto maps partial-cache and GPU core tiers cleanly");
+            Qwen4 eng;
+            {
+                ScopedEnv sc("STRATA_POLY_DF2_CONF_CUT", nullptr);
+                expect(eng.effective_dflash2_conf_cut() == 0.f,
+                       "effective_dflash2_conf_cut defaults OFF when CLI and env are unset");
+            }
+            {
+                ScopedEnv sc("STRATA_POLY_DF2_CONF_CUT", "0.50");
+                expect(std::fabs(eng.effective_dflash2_conf_cut() - 0.50f) < 1e-6f,
+                       "effective_dflash2_conf_cut honors STRATA_POLY_DF2_CONF_CUT float");
+            }
+            {
+                ScopedEnv sc("STRATA_POLY_DF2_CONF_CUT", "bad_val");
+                expect(eng.effective_dflash2_conf_cut() == 0.f,
+                       "effective_dflash2_conf_cut fails closed to 0.f on invalid env");
+            }
+        }
         bool ok = true;
         try {
             check_options_abi(o, "poly_regression_test");

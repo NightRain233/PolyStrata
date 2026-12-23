@@ -22575,6 +22575,68 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_BATCH_MTP_K",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 13073,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 886,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Chained multi-way native MTP draft depth per sequence on Metal (1 = default legacy k=1 draft_many + step + keep_step; 2 or 3 = opt-in draft_many_chain + step_multi + keep_step_multi; clamped to 1..3, invalid values fall back to 1).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_BATCH_MTP_MIN_PROB",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 13074,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": "0.35",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Minimum cumulative draft probability cutoff in [0.0, 1.0] for chained native batch MTP hops j >= 1 (default 0.35; 0 disables pruning and drafts full STRATA_METAL_BATCH_MTP_K tokens).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_BATCH_NVFP4",
    "backends": [
     "metal"
@@ -26081,6 +26143,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_IQ4XS_FAST",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/quantized.cpp",
+     "line": 1379,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "rollback",
+   "owner": "metal/poly",
+   "note": "Enable specialized multi-row fast_r*, mma256, and 1r4 Metal decode kernels for IQ4_XS. Default ON strictly on Apple10 with > 24 GiB unified memory (measured +20.9% 4-way 16K, +17.5% 64K Decode, +2.8% 4K Decode on 64 GB M5 Pro); default OFF (opt-in via =1) on Apple9 and <= 24 GiB Macs to avoid PSO/cache overhead on 16 GB M4; set =0 to roll back to poly_mulr2_iq4_xs_1.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_K09",
    "backends": [
     "metal"
@@ -26392,6 +26487,39 @@
    "status": "opt-in",
    "owner": "metal/engine",
    "note": "[auto] documented for users (docs/MAC.md:272)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_KV_COLD_NOCACHE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 11899,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": "",
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "poly/metal",
+   "note": "Set 1/on/true to enable F_NOCACHE on the unlinked Metal cold-KV offload temp file (default 0/off/false uses clean UBC page cache with F_RDAHEAD=0; invalid values fail fast via parse_metal_bool_env in engine/src/poly/qwen4.cpp).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -29002,6 +29130,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_QSA_A10_COW",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/qsa_a10.cpp",
+     "line": 1085,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in 2-segment Q8_0 KV Copy-on-Write support for Apple10 0-TGSM 0-barrier multi-sequence QSA decode attention (default OFF =0; requires STRATA_METAL_QSA_A10_FAST=1).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_QSA_A10_FAST",
    "backends": [
     "metal"
@@ -29009,7 +29170,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/qsa_a10.cpp",
-     "line": 846,
+     "line": 1025,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
@@ -29042,7 +29203,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/qsa_a10.cpp",
-     "line": 866,
+     "line": 1045,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
@@ -29075,7 +29236,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/qsa_a10.cpp",
-     "line": 886,
+     "line": 1065,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
@@ -29108,7 +29269,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/qsa_a10.cpp",
-     "line": 927,
+     "line": 1126,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
@@ -29385,7 +29546,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/qsa_a10.cpp",
-     "line": 905,
+     "line": 1104,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -43768,6 +43929,39 @@
    "status": "rollback",
    "owner": "poly",
    "note": "strata-poly DFlash2: =0 disables 2-block self-speculative chaining (spec_kv scratch)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_DF2_CONF_CUT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 5583,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "DFlash2 cumulative confidence cutoff override (default off): 0/off/false/no disables, auto/on/true/yes selects hardware-tier threshold (0.55 partial-cache, 0.50 <=24 GPU cores, 0.35 25..40 cores, 0 >40 cores/all-cached non-Metal), or float in (0, 1] sets explicit threshold (same as --dflash2-conf-cut; engine/src/poly/engine.cpp, guesses.hpp, main.cpp)",
    "retire_after": "",
    "retired_in": ""
   },

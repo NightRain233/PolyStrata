@@ -1630,6 +1630,7 @@ public:
         step_snap_slots_ = kSeqs;
         step_snap_ = static_cast<float*>(dmalloc(size_t(kSeqs) * snap_stride_ * sizeof(float), "step snap"));
         snap_ = step_snap_;
+        step_h_rows_ = 2 * kSeqs;
         step_h_ = static_cast<float*>(dmalloc(size_t(2 * kSeqs) * kEmbd * sizeof(float), "step h"));
         h_guesses_ = static_cast<strata::poly::Likeliest*>(
             hmalloc(size_t(kSeqs) * sizeof(strata::poly::Likeliest), "step guesses"));
@@ -1740,7 +1741,7 @@ protected:
         last_can_record_n_ = n;
         return true;
     }
-    void draft_rows_of(const Row*, const int32_t*, int, strata::poly::Likeliest*) override {}
+    void draft_rows_of(const Row*, const int32_t*, int, strata::poly::Likeliest*, float*) override {}
     void slots_moved() override {
         if (!(opt_.cache_bias > 0.f)) return;
         const size_t ne = size_t(n_expert_);

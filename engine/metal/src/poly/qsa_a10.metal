@@ -55,6 +55,33 @@ struct QsaA10SeqsSplitArgs {
 };
 static_assert(sizeof(QsaA10SeqsSplitArgs) == 1112, "QsaA10SeqsSplitArgs size mismatch");
 
+struct QsaA10SeqsCowSplitArgs {
+    device const void* q;
+    device const void* sel_ids;
+    device const void* sel_count;
+    device void*       part_acc;
+    device void*       part_m;
+    device void*       part_l;
+    device const void* k_data[32];
+    device const void* k_scales[32];
+    device const void* v_data[32];
+    device const void* v_scales[32];
+    device const void* pfx_k_data[32];
+    device const void* pfx_k_scales[32];
+    device const void* pfx_v_data[32];
+    device const void* pfx_v_scales[32];
+    ulong              k_cs;
+    ulong              v_cs;
+    int                pfx_len[32];
+    int                sel_cap;
+    int                n_splits;
+    int                n_head;
+    int                n_kv;
+    int                rows;
+    float              scale;
+};
+static_assert(sizeof(QsaA10SeqsCowSplitArgs) == 2264, "QsaA10SeqsCowSplitArgs size mismatch");
+
 struct QsaA10MergeArgs {
     device const void* part_acc;
     device const void* part_m;
@@ -94,7 +121,7 @@ inline void qsa_a10_q8_put(device uchar* row_q, int elem_idx, float xi) {
 
 // Shared 0-TGSM 0-barrier split-attend core for dim == 256, G in [1, 16].
 // Grid: {rows, n_kv, n_splits}, Threads: {32 * n_gqa, 1, 1}, n_gqa = (G + 3) / 4.
-template <bool IS_Q8, bool FULL4, bool HAS_RING, bool FAST_EXP = false>
+template <bool IS_Q8, bool FULL4, bool HAS_RING, bool FAST_EXP = false, bool HAS_COW = false>
 inline void q4_qsa_a10_attend_split_core(
     device const float* q_ptr,
     device const void*  k_data,
@@ -108,7 +135,12 @@ inline void q4_qsa_a10_attend_split_core(
     device float*       part_l,
     ulong k_cs, ulong v_cs,
     int sel_cap, int n_splits, int n_head, int n_kv, int rows, int ring, float scale,
-    uint3 group, uint tid)
+    uint3 group, uint tid,
+    device const void*  pfx_k_data   = nullptr,
+    device const void*  pfx_k_scales = nullptr,
+    device const void*  pfx_v_data   = nullptr,
+    device const void*  pfx_v_scales = nullptr,
+    int pfx_len = 0)
 {
     const int qi       = int(group.x);
     const int kvh      = int(group.y);
@@ -179,12 +211,16 @@ inline void q4_qsa_a10_attend_split_core(
     const float scale_log2e = scale * kQsaLog2E;
     const ulong sel_row     = ulong(qi) * ulong(sel_cap);
 
-    device const uchar* kc    = static_cast<device const uchar*>(k_data);
-    device const half*  ks    = static_cast<device const half*>(k_scales);
-    device const uchar* vc    = static_cast<device const uchar*>(v_data);
-    device const half*  vs    = static_cast<device const half*>(v_scales);
-    device const half*  k_f16 = static_cast<device const half*>(k_data);
-    device const half*  v_f16 = static_cast<device const half*>(v_data);
+    device const uchar* kc     = static_cast<device const uchar*>(k_data);
+    device const half*  ks     = static_cast<device const half*>(k_scales);
+    device const uchar* vc     = static_cast<device const uchar*>(v_data);
+    device const half*  vs     = static_cast<device const half*>(v_scales);
+    device const half*  k_f16  = static_cast<device const half*>(k_data);
+    device const half*  v_f16  = static_cast<device const half*>(v_data);
+    device const uchar* pfx_kc = HAS_COW ? static_cast<device const uchar*>(pfx_k_data) : kc;
+    device const half*  pfx_ks = HAS_COW ? static_cast<device const half*>(pfx_k_scales) : ks;
+    device const uchar* pfx_vc = HAS_COW ? static_cast<device const uchar*>(pfx_v_data) : vc;
+    device const half*  pfx_vs = HAS_COW ? static_cast<device const half*>(pfx_v_scales) : vs;
 
     const ulong k_ss          = k_cs >> 5;
     const ulong v_ss          = v_cs >> 5;
@@ -210,19 +246,36 @@ inline void q4_qsa_a10_attend_split_core(
         half  ksc[4];
         half4 kh0[4];
         half4 kh1[4];
+        bool  in_pfx_arr[4];
+        ulong row_arr[4];
 #pragma clang loop unroll(full)
         for (int b = 0; b < 4; ++b) {
             if (cell[b] >= 0) {
-                const ulong row = ulong(cell[b]);
-                if (IS_Q8) {
-                    kw[b]  = *reinterpret_cast<device const uint2*>(kc + row * k_cs + kv_head_off + ulong(d0));
-                    ksc[b] = ks[row * k_ss + kvs_head_off + ulong(sb)];
+                if (HAS_COW && IS_Q8) {
+                    const bool  in_pfx = (pfx_len > 0 && cell[b] < pfx_len);
+                    const ulong row    = ulong(in_pfx ? cell[b] : (cell[b] - pfx_len));
+                    in_pfx_arr[b] = in_pfx;
+                    row_arr[b]    = row;
+                    device const uchar* kc_seg = in_pfx ? pfx_kc : kc;
+                    device const half*  ks_seg = in_pfx ? pfx_ks : ks;
+                    kw[b]  = *reinterpret_cast<device const uint2*>(kc_seg + row * k_cs + kv_head_off + ulong(d0));
+                    ksc[b] = ks_seg[row * k_ss + kvs_head_off + ulong(sb)];
                 } else {
-                    device const half* kp = k_f16 + row * kv_f16_stride + kv_head_off + ulong(d0);
-                    kh0[b] = *reinterpret_cast<device const half4*>(kp);
-                    kh1[b] = *reinterpret_cast<device const half4*>(kp + 4);
+                    const ulong row = ulong(cell[b]);
+                    in_pfx_arr[b] = false;
+                    row_arr[b]    = row;
+                    if (IS_Q8) {
+                        kw[b]  = *reinterpret_cast<device const uint2*>(kc + row * k_cs + kv_head_off + ulong(d0));
+                        ksc[b] = ks[row * k_ss + kvs_head_off + ulong(sb)];
+                    } else {
+                        device const half* kp = k_f16 + row * kv_f16_stride + kv_head_off + ulong(d0);
+                        kh0[b] = *reinterpret_cast<device const half4*>(kp);
+                        kh1[b] = *reinterpret_cast<device const half4*>(kp + 4);
+                    }
                 }
             } else {
+                in_pfx_arr[b] = false;
+                row_arr[b]    = 0ul;
                 if (IS_Q8) {
                     kw[b]  = uint2(0u);
                     ksc[b] = half(0.0h);
@@ -274,14 +327,22 @@ inline void q4_qsa_a10_attend_split_core(
 #pragma clang loop unroll(full)
         for (int b = 0; b < 4; ++b) {
             if (cell[b] >= 0) {
-                const ulong row = ulong(cell[b]);
-                if (IS_Q8) {
-                    vw[b]  = *reinterpret_cast<device const uint2*>(vc + row * v_cs + kv_head_off + ulong(d0));
-                    vsc[b] = vs[row * v_ss + kvs_head_off + ulong(sb)];
+                if (HAS_COW && IS_Q8) {
+                    const ulong row = row_arr[b];
+                    device const uchar* vc_seg = in_pfx_arr[b] ? pfx_vc : vc;
+                    device const half*  vs_seg = in_pfx_arr[b] ? pfx_vs : vs;
+                    vw[b]  = *reinterpret_cast<device const uint2*>(vc_seg + row * v_cs + kv_head_off + ulong(d0));
+                    vsc[b] = vs_seg[row * v_ss + kvs_head_off + ulong(sb)];
                 } else {
-                    device const half* vp = v_f16 + row * kv_f16_stride + kv_head_off + ulong(d0);
-                    vh0[b] = *reinterpret_cast<device const half4*>(vp);
-                    vh1[b] = *reinterpret_cast<device const half4*>(vp + 4);
+                    const ulong row = ulong(cell[b]);
+                    if (IS_Q8) {
+                        vw[b]  = *reinterpret_cast<device const uint2*>(vc + row * v_cs + kv_head_off + ulong(d0));
+                        vsc[b] = vs[row * v_ss + kvs_head_off + ulong(sb)];
+                    } else {
+                        device const half* vp = v_f16 + row * kv_f16_stride + kv_head_off + ulong(d0);
+                        vh0[b] = *reinterpret_cast<device const half4*>(vp);
+                        vh1[b] = *reinterpret_cast<device const half4*>(vp + 4);
+                    }
                 }
             } else {
                 if (IS_Q8) {
@@ -358,26 +419,43 @@ inline void q4_qsa_a10_attend_split_core(
         int cid = sel_ids[sel_row + ulong(c)];
         if (cid < 0) continue;
         if (HAS_RING && ring > 0) cid %= ring;
-        const ulong row = ulong(cid);
 
         float4 k0, k1, v0, v1;
         float ks_f = 1.0f, vs_f = 1.0f;
-        if (IS_Q8) {
-            const uint2 kw = *reinterpret_cast<device const uint2*>(kc + row * k_cs + kv_head_off + ulong(d0));
-            ks_f = float(ks[row * k_ss + kvs_head_off + ulong(sb)]);
+        if (HAS_COW && IS_Q8) {
+            const bool  in_pfx = (pfx_len > 0 && cid < pfx_len);
+            const ulong row    = ulong(in_pfx ? cid : (cid - pfx_len));
+            device const uchar* kc_seg = in_pfx ? pfx_kc : kc;
+            device const half*  ks_seg = in_pfx ? pfx_ks : ks;
+            device const uchar* vc_seg = in_pfx ? pfx_vc : vc;
+            device const half*  vs_seg = in_pfx ? pfx_vs : vs;
+            const uint2 kw = *reinterpret_cast<device const uint2*>(kc_seg + row * k_cs + kv_head_off + ulong(d0));
+            ks_f = float(ks_seg[row * k_ss + kvs_head_off + ulong(sb)]);
             k0   = float4(as_type<char4>(kw.x));
             k1   = float4(as_type<char4>(kw.y));
-            const uint2 vw = *reinterpret_cast<device const uint2*>(vc + row * v_cs + kv_head_off + ulong(d0));
-            vs_f = float(vs[row * v_ss + kvs_head_off + ulong(sb)]);
+            const uint2 vw = *reinterpret_cast<device const uint2*>(vc_seg + row * v_cs + kv_head_off + ulong(d0));
+            vs_f = float(vs_seg[row * v_ss + kvs_head_off + ulong(sb)]);
             v0   = float4(as_type<char4>(vw.x));
             v1   = float4(as_type<char4>(vw.y));
         } else {
-            device const half* kp = k_f16 + row * kv_f16_stride + kv_head_off + ulong(d0);
-            k0 = float4(*reinterpret_cast<device const half4*>(kp));
-            k1 = float4(*reinterpret_cast<device const half4*>(kp + 4));
-            device const half* vp = v_f16 + row * kv_f16_stride + kv_head_off + ulong(d0);
-            v0 = float4(*reinterpret_cast<device const half4*>(vp));
-            v1 = float4(*reinterpret_cast<device const half4*>(vp + 4));
+            const ulong row = ulong(cid);
+            if (IS_Q8) {
+                const uint2 kw = *reinterpret_cast<device const uint2*>(kc + row * k_cs + kv_head_off + ulong(d0));
+                ks_f = float(ks[row * k_ss + kvs_head_off + ulong(sb)]);
+                k0   = float4(as_type<char4>(kw.x));
+                k1   = float4(as_type<char4>(kw.y));
+                const uint2 vw = *reinterpret_cast<device const uint2*>(vc + row * v_cs + kv_head_off + ulong(d0));
+                vs_f = float(vs[row * v_ss + kvs_head_off + ulong(sb)]);
+                v0   = float4(as_type<char4>(vw.x));
+                v1   = float4(as_type<char4>(vw.y));
+            } else {
+                device const half* kp = k_f16 + row * kv_f16_stride + kv_head_off + ulong(d0);
+                k0 = float4(*reinterpret_cast<device const half4*>(kp));
+                k1 = float4(*reinterpret_cast<device const half4*>(kp + 4));
+                device const half* vp = v_f16 + row * kv_f16_stride + kv_head_off + ulong(d0);
+                v0 = float4(*reinterpret_cast<device const half4*>(vp));
+                v1 = float4(*reinterpret_cast<device const half4*>(vp + 4));
+            }
         }
 
 #pragma clang loop unroll(full)
@@ -509,6 +587,37 @@ kernel void q4_qsa_a10_attend_seqs_split_q8_full4_fexp(constant QsaA10SeqsSplitA
         a.k_cs, a.v_cs, a.sel_cap, a.n_splits, a.n_head, a.n_kv, a.rows, 0, a.scale,
         group, tid);
 }
+
+// Opt-in 2-segment Q8_0 KV Copy-on-Write multi-seq split kernels (STRATA_METAL_QSA_A10_COW=1).
+template <bool FULL4, bool FAST_EXP>
+kernel void q4_qsa_a10_attend_seqs_split_q8_cow_kernel(constant QsaA10SeqsCowSplitArgs& a [[buffer(0)]],
+                                                       uint3 group [[threadgroup_position_in_grid]],
+                                                       uint tid [[thread_index_in_threadgroup]]) {
+    const int qi = int(group.x);
+    if (qi >= a.rows) return;
+    q4_qsa_a10_attend_split_core<true, FULL4, false, FAST_EXP, true>(
+        static_cast<device const float*>(a.q),
+        a.k_data[qi], a.k_scales[qi], a.v_data[qi], a.v_scales[qi],
+        static_cast<device const int*>(a.sel_ids),
+        static_cast<device const int*>(a.sel_count),
+        static_cast<device float*>(a.part_acc),
+        static_cast<device float*>(a.part_m),
+        static_cast<device float*>(a.part_l),
+        a.k_cs, a.v_cs, a.sel_cap, a.n_splits, a.n_head, a.n_kv, a.rows, 0, a.scale,
+        group, tid,
+        a.pfx_k_data[qi], a.pfx_k_scales[qi], a.pfx_v_data[qi], a.pfx_v_scales[qi],
+        a.pfx_len[qi]);
+}
+
+template [[host_name("q4_qsa_a10_attend_seqs_split_q8_full4_cow")]]
+kernel decltype(q4_qsa_a10_attend_seqs_split_q8_cow_kernel<true, false>)
+    q4_qsa_a10_attend_seqs_split_q8_cow_kernel<true, false>;
+template [[host_name("q4_qsa_a10_attend_seqs_split_q8_gen_cow")]]
+kernel decltype(q4_qsa_a10_attend_seqs_split_q8_cow_kernel<false, false>)
+    q4_qsa_a10_attend_seqs_split_q8_cow_kernel<false, false>;
+template [[host_name("q4_qsa_a10_attend_seqs_split_q8_full4_cow_fexp")]]
+kernel decltype(q4_qsa_a10_attend_seqs_split_q8_cow_kernel<true, true>)
+    q4_qsa_a10_attend_seqs_split_q8_cow_kernel<true, true>;
 
 // Warp-parallel ungated FP32 merge: Grid {n_head, rows, 1}, Threads 32, 0 B TGSM, 0 barriers, n_splits in [1, 64].
 kernel void q4_qsa_a10_merge_f32(constant QsaA10MergeArgs& a [[buffer(0)]],
