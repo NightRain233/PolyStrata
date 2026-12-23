@@ -46,6 +46,8 @@ std::atomic<int> g_override_gr_a10_v5_sk{-1};
 std::atomic<int> g_override_gr_a10_pad_arrive{-1};
 std::atomic<int> g_override_gr_a10_v5_gz2{-1};
 std::atomic<int> g_override_gr_a10_down_inj_simt_k8{-1};
+std::atomic<int> g_override_gr_a10_sk_fuse{-1};
+std::atomic<bool> g_sk_fuse_ready_probed{false};
 
 bool gr_a10_flag_on() noexcept {
     const int ov = g_override_gr_a10.load(std::memory_order_relaxed);
@@ -134,6 +136,15 @@ bool gr_a10_down_inj_simt_k8_explicit_on_impl() noexcept {
     return gr_a10_down_inj_simt_k8_env() > 0;
 }
 
+bool gr_a10_sk_fuse_flag_on_impl() noexcept {
+    const int ov = g_override_gr_a10_sk_fuse.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool env_on = [] {
+        return metal_detail::parse_optional_bool_env("STRATA_METAL_GR_A10_SK_FUSE") == 1;
+    }();
+    return env_on;
+}
+
 struct GrA10NormArgs {
     const void* r_io = nullptr;
     const void* block_out = nullptr;
@@ -219,6 +230,36 @@ struct GrA10InjV5Args {
     int32_t pad = 0;
 };
 static_assert(sizeof(GrA10InjV5Args) == 48);
+
+struct GrA10DownSk8PartArgs {
+    const void* w_down = nullptr;
+    const void* w_inj = nullptr;
+    void* xn_h = nullptr;
+    void* down_part = nullptr;
+    uint64_t row_bytes = 0;
+    int32_t hc_dim = 0;
+    int32_t hc_lr = 0;
+    int32_t hc = 0;
+    int32_t rows = 0;
+    int32_t has_inj = 0;
+    int32_t pad = 0;
+};
+static_assert(sizeof(GrA10DownSk8PartArgs) == 64);
+
+struct GrA10UpReduceSk8Args {
+    const void* w_up = nullptr;
+    const void* down_part = nullptr;
+    const void* xn_h = nullptr;
+    float* out_mixed = nullptr;
+    void* out_xh = nullptr;
+    float* out_inj = nullptr;
+    uint64_t row_bytes = 0;
+    int32_t n_embd = 0;
+    int32_t hc_lr = 0;
+    int32_t hc = 0;
+    int32_t rows = 0;
+};
+static_assert(sizeof(GrA10UpReduceSk8Args) == 72);
 
 // Fixed, non-aliasing, process-lifetime device scratch (~1.82 MiB on Apple10 when enabled;
 // strictly 0 bytes on non-Apple10 or when disabled).
@@ -611,6 +652,26 @@ bool gr_a10_norm_ready() noexcept {
     return ok;
 }
 
+bool gr_a10_sk_fuse_ready() noexcept {
+    static const bool ok = [] {
+        g_sk_fuse_ready_probed.store(true, std::memory_order_release);
+        try {
+            std::string err;
+            const auto& src = metal_detail::gr_a10_source();
+            auto* p_down = strata::poly::metal_detail::pipeline(
+                kLibName, src.c_str(), "poly_a10_gr_down_inj_sk8_part_k8", err, true);
+            auto* p_up = strata::poly::metal_detail::pipeline(
+                kLibName, src.c_str(), "poly_a10_gr_up_v5_reduce_sk8_k8", err, true);
+            return p_down != nullptr && p_up != nullptr &&
+                   gpu::metal::max_threads(p_down) >= 128u &&
+                   gpu::metal::max_threads(p_up) >= 256u;
+        } catch (...) {
+            return false;
+        }
+    }();
+    return ok;
+}
+
 int select_down_sk(int hc_dim) noexcept {
     if ((hc_dim % (32 * 4 * 8)) == 0) return 8;
     if ((hc_dim % (32 * 4 * 4)) == 0) return 4;
@@ -695,6 +756,14 @@ bool gr_a10_v5_gz2_flag_on() noexcept {
 
 bool gr_a10_down_inj_simt_k8_flag_on() noexcept {
     return gr_a10_down_inj_simt_k8_flag_on_impl();
+}
+
+bool gr_a10_sk_fuse_flag_on() noexcept {
+    return gr_a10_sk_fuse_flag_on_impl();
+}
+
+bool gr_a10_sk_fuse_ready_probed() noexcept {
+    return g_sk_fuse_ready_probed.load(std::memory_order_acquire);
 }
 
 void gr_a10_norm_write_h_raw(float* r_io, const float* block_out, const float* prev_inject,
@@ -1024,6 +1093,116 @@ void gr_a10_up_simt_k8_raw(const void* w_up, const void* lo_h, const void* xn_h,
              {ptrs, nres, true, nullptr, modes, sizes}, 0u, /*fast_math=*/true);
 }
 
+void gr_a10_sk8_fuse_raw(const void* w_down, const void* w_inj, bool has_inject,
+                         const void* w_up, const void* xn_h, void* down_part,
+                         float* out_mixed, float* out_inj, void* out_xh,
+                         int n_embd, int hc, int hc_lr, int rows, void* stream) {
+    constexpr int kSk = 8;
+    if (!w_down || !w_up || !xn_h || !down_part || !out_mixed) return;
+    if (hc != 4 || hc_lr != 256 || rows < 1 || rows > 16) return;
+    const int hc_dim = hc * n_embd;
+    if (n_embd < 32 || (n_embd % 32) != 0 || (hc_dim % (256 * kSk)) != 0) return;
+
+    const bool need_inj = has_inject && (out_inj != nullptr);
+    const void* eff_w_inj = need_inj ? w_inj : nullptr;
+    if ((reinterpret_cast<uintptr_t>(w_down) & 15ULL) != 0ULL) return;
+    if ((reinterpret_cast<uintptr_t>(w_up) & 15ULL) != 0ULL) return;
+    if ((reinterpret_cast<uintptr_t>(down_part) & 15ULL) != 0ULL) return;
+    if ((reinterpret_cast<uintptr_t>(xn_h) & 7ULL) != 0ULL) return;
+    if (eff_w_inj && (reinterpret_cast<uintptr_t>(eff_w_inj) & 15ULL) != 0ULL) return;
+
+    const int n_out = need_inj ? (hc_lr + hc) : hc_lr;
+    const uint64_t down_rb = quant::row_bytes(8, hc_dim);
+    const uint64_t up_rb = quant::row_bytes(8, hc_lr);
+    const size_t w0_b = size_t(down_rb) * size_t(eff_w_inj ? hc_lr : n_out);
+    const size_t w1_b = eff_w_inj ? (size_t(down_rb) * size_t(hc)) : 0ULL;
+    const size_t xn_b = 2ULL * size_t(rows) * size_t(hc_dim);
+    const size_t part_b = size_t(kSk) * size_t(rows) * size_t(n_out) * sizeof(float);
+
+    // Kernel 2: Atomic-free Split-K (sk=8) Apple10 MPP Down (+Inject) -> L2-hot FP32 down_part
+    {
+        GrA10DownSk8PartArgs ad{};
+        ad.w_down = w_down;
+        ad.w_inj = eff_w_inj;
+        ad.xn_h = const_cast<void*>(xn_h);
+        ad.down_part = down_part;
+        ad.row_bytes = down_rb;
+        ad.hc_dim = hc_dim;
+        ad.hc_lr = hc_lr;
+        ad.hc = hc;
+        ad.rows = rows;
+        ad.has_inj = need_inj ? 1 : 0;
+
+        if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+            gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode,
+                                        uint64_t(w0_b + w1_b + xn_b + part_b),
+                                        2ULL * uint64_t(rows) * uint64_t(n_out) * uint64_t(hc_dim)});
+        }
+
+        const void* ptrs[4]{};
+        gpu::metal::Access modes[4]{};
+        size_t sizes[4]{};
+        size_t nres = 0;
+        ptrs[nres] = w_down; modes[nres] = gpu::metal::Access::R; sizes[nres++] = w0_b;
+        if (eff_w_inj) {
+            ptrs[nres] = eff_w_inj; modes[nres] = gpu::metal::Access::R; sizes[nres++] = w1_b;
+        }
+        ptrs[nres] = xn_h;      modes[nres] = gpu::metal::Access::R; sizes[nres++] = xn_b;
+        ptrs[nres] = down_part; modes[nres] = gpu::metal::Access::W; sizes[nres++] = part_b;
+
+        const uint32_t n_tiles = uint32_t(hc_lr / 16 + (need_inj ? 1 : 0));
+        dispatch(kLibName, gr_a10_source(), "poly_a10_gr_down_inj_sk8_part_k8", ad, stream,
+                 {n_tiles, uint32_t(kSk), 1u}, 128u,
+                 {ptrs, nres, true, nullptr, modes, sizes}, 0u, /*fast_math=*/true);
+    }
+
+    // Kernel 3: Prologue-fused Split-K (sk=8) reduction + inline TG-0 out_inj + Apple10 MPP Up + gate-mean
+    {
+        const size_t up_b = size_t(up_rb) * size_t(hc_dim);
+        const size_t out_b = 4ULL * size_t(rows) * size_t(n_embd);
+        const size_t xh_b = out_xh ? (2ULL * size_t(rows) * size_t(n_embd)) : 0ULL;
+        const size_t inj_b = need_inj ? (4ULL * size_t(rows) * size_t(hc)) : 0ULL;
+
+        GrA10UpReduceSk8Args au{};
+        au.w_up = w_up;
+        au.down_part = down_part;
+        au.xn_h = xn_h;
+        au.out_mixed = out_mixed;
+        au.out_xh = out_xh;
+        au.out_inj = need_inj ? out_inj : nullptr;
+        au.row_bytes = up_rb;
+        au.n_embd = n_embd;
+        au.hc_lr = hc_lr;
+        au.hc = hc;
+        au.rows = rows;
+
+        if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+            gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode,
+                                        uint64_t(up_b + part_b + xn_b + out_b + xh_b + inj_b),
+                                        2ULL * uint64_t(rows) * uint64_t(hc_dim) * uint64_t(hc_lr)});
+        }
+
+        const void* ptrs[6]{};
+        gpu::metal::Access modes[6]{};
+        size_t sizes[6]{};
+        size_t nres = 0;
+        ptrs[nres] = w_up;      modes[nres] = gpu::metal::Access::R; sizes[nres++] = up_b;
+        ptrs[nres] = down_part; modes[nres] = gpu::metal::Access::R; sizes[nres++] = part_b;
+        ptrs[nres] = xn_h;      modes[nres] = gpu::metal::Access::R; sizes[nres++] = xn_b;
+        ptrs[nres] = out_mixed; modes[nres] = gpu::metal::Access::W; sizes[nres++] = out_b;
+        if (out_xh) {
+            ptrs[nres] = out_xh; modes[nres] = gpu::metal::Access::W; sizes[nres++] = xh_b;
+        }
+        if (need_inj) {
+            ptrs[nres] = out_inj; modes[nres] = gpu::metal::Access::W; sizes[nres++] = inj_b;
+        }
+
+        dispatch(kLibName, gr_a10_source(), "poly_a10_gr_up_v5_reduce_sk8_k8", au, stream,
+                 {uint32_t((n_embd + 15) / 16), 1u, 1u}, 256u,
+                 {ptrs, nres, true, nullptr, modes, sizes}, 0u, /*fast_math=*/true);
+    }
+}
+
 }  // namespace metal_detail
 
 bool metal_gr_a10_enabled() noexcept {
@@ -1099,6 +1278,16 @@ void metal_gr_a10_set_down_inj_simt_k8_override(int v) noexcept {
     g_override_gr_a10_down_inj_simt_k8.store(v, std::memory_order_relaxed);
 }
 
+bool metal_gr_a10_sk_fuse_enabled() noexcept {
+    if (!metal_gr_a10_enabled()) return false;
+    if (!gr_a10_sk_fuse_flag_on_impl()) return false;
+    return gr_a10_sk_fuse_ready();
+}
+
+void metal_gr_a10_set_sk_fuse_override(int v) noexcept {
+    g_override_gr_a10_sk_fuse.store(v, std::memory_order_relaxed);
+}
+
 bool metal_gr_simt_k8_standalone_enabled() noexcept {
     if (metal_gr_a10_enabled()) return false;
     if (!gpu::metal::optimize()) return false;
@@ -1157,6 +1346,9 @@ void warm_gr_a10_pipelines() {
     if (gr_a10_v5_flag_on() || gr_a10_down_inj_simt_k8_flag_on_impl() ||
         metal_planar_pack_enabled() || metal_planar_pack_registry_active()) {
         (void) gr_a10_v5_ready();
+    }
+    if (gr_a10_sk_fuse_flag_on_impl()) {
+        (void) gr_a10_sk_fuse_ready();
     }
     if (gr_a10_down_inj_simt_k8_flag_on_impl()) {
         (void) gr_a10_simt_k8_ready();
@@ -1347,6 +1539,36 @@ bool metal_gr_a10_read(int w_down_type, const void* w_down,
             r_io, block_out, prev_inject, w_norm, sc.xn_h, n_embd, rows, eps, stream);
     }
 
+    // Opt-in atomic-free Split-K (sk=8) Apple10 MPP Down+Inject + Prologue-Fused Up (STRATA_METAL_GR_A10_SK_FUSE=1).
+    // Strictly gated to rows in [9, 16] so M <= 8 stays byte-identical on prod SIMT down+up;
+    // evaluate shape/format/alignment guards before metal_gr_a10_sk_fuse_enabled() so ineligible calls
+    // never trigger lazy PSO compilation.
+    void* const dst_xh = out_xh_ptr ? sc.out_xh : nullptr;
+    constexpr int kSkFuseK = 8;
+    const size_t sk_fuse_part_bytes =
+        size_t(kSkFuseK) * size_t(rows) * size_t(n_out) * sizeof(float);
+    const bool sk_fuse_eligible =
+        rows >= 9 && rows <= 16 &&
+        down_k8 && up_k8 && (!need_inj || inj_k8) &&
+        hc == 4 && hc_lr == 256 &&
+        (hc_dim % (256 * kSkFuseK)) == 0 &&
+        sk_fuse_part_bytes <= kDownPartBytes &&
+        (reinterpret_cast<uintptr_t>(w_down) & 15ULL) == 0ULL &&
+        (reinterpret_cast<uintptr_t>(w_up) & 15ULL) == 0ULL &&
+        (!need_inj || (reinterpret_cast<uintptr_t>(v5_w_inj) & 15ULL) == 0ULL) &&
+        (reinterpret_cast<uintptr_t>(sc.down_part) & 15ULL) == 0ULL &&
+        (reinterpret_cast<uintptr_t>(sc.xn_h) & 7ULL) == 0ULL;
+    const bool use_sk_fuse = sk_fuse_eligible && metal_gr_a10_sk_fuse_enabled();
+
+    if (use_sk_fuse) {
+        metal_detail::gr_a10_sk8_fuse_raw(
+            w_down, eff_w_inj, need_inj, w_up,
+            sc.xn_h, sc.down_part, out_mixed, eff_out_inj, dst_xh,
+            n_embd, hc, hc_lr, rows, stream);
+        if (out_xh_ptr) *out_xh_ptr = dst_xh;
+        return true;
+    }
+
     // Kernel 2: Down (+Inject) -> sc.lo_h (+eff_out_inj)
     const size_t xn_b = 2ULL * size_t(rows) * size_t(hc_dim);
     const size_t lo_b = 2ULL * size_t(rows) * size_t(hc_lr);
@@ -1472,7 +1694,6 @@ bool metal_gr_a10_read(int w_down_type, const void* w_down,
     }
 
     // Kernel 3: Single-dispatch 4-stream Q8_0 / TileQ8_0_K8 up + gate-mean -> out_mixed (+ optional direct FP16 out_xh)
-    void* const dst_xh = out_xh_ptr ? sc.out_xh : nullptr;
     const bool use_simt_k8_up =
         metal_gr_a10_down_inj_simt_k8_enabled() &&
         up_k8 && rows <= 8 &&
