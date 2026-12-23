@@ -33,7 +33,9 @@ def alive(app) -> bool:
 
 
 async def settle(pilot, n=2):
-    await pilot.pause(0.05 * n)
+    # Let Textual process pending messages without imposing a wall-clock delay.
+    # Callers that need a specific state still wait for that state explicitly.
+    await pilot.pause(0)
 
 
 async def dismiss_extras(app, pilot):

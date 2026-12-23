@@ -28,7 +28,7 @@ async def settled(pilot, check, timeout=30.0):
             check()
             return
         except Exception:
-            await pilot.pause(0.05)
+            await pilot.pause(0)
 
 
 class Base(unittest.TestCase):
