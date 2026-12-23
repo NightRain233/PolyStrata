@@ -90,6 +90,9 @@
 #endif
 
 #include "strata/core/vision_shm.hpp"
+#if defined(STRATA_GPU_METAL)
+#include "../../metal/src/poly/hw_topo.hpp"
+#endif
 
 #ifndef STRATA_VERSION
 #define STRATA_VERSION "dev"
@@ -4009,17 +4012,28 @@ int serve(Session& ss) {
     std::vector<std::vector<int32_t>> batch_out_toks;
     size_t batch_mtp_rr = 0;
     const int adapt_env = strata::poly::parse_batch_adapt_budget_env(std::getenv("STRATA_POLY_BATCH_ADAPT_BUDGET"));
-    const bool adapt_budget_on = (adapt_env == 1);
     const int waterfill_env =
         strata::poly::parse_batch_adapt_budget_env(std::getenv("STRATA_POLY_BATCH_BUDGET_WATERFILL"));
-    const bool waterfill_budget_on = (waterfill_env == 1);
     const int adapt_nd_env =
         strata::poly::parse_batch_adapt_budget_env(std::getenv("STRATA_POLY_BATCH_DF2_ADAPT_ND"));
+#if defined(STRATA_GPU_METAL)
+    const auto batch_tier_d = strata::poly::metal_detail::metal_tier_defaults_now();
+    const bool adapt_budget_on = (adapt_env >= 0) ? (adapt_env != 0) : batch_tier_d.batch_adapt_budget;
+    const bool waterfill_budget_on = (waterfill_env >= 0) ? (waterfill_env != 0) : batch_tier_d.batch_budget_waterfill;
+    const bool adapt_nd_on = (adapt_nd_env >= 0) ? (adapt_nd_env != 0) : batch_tier_d.batch_df2_adapt_nd;
+    static const int bco_fuse_first_step_env =
+        strata::poly::metal_detail::parse_optional_bool_env("STRATA_POLY_BCO_FUSE_FIRST_STEP");
+    const bool bco_fuse_first_step_en =
+        (bco_fuse_first_step_env >= 0) ? (bco_fuse_first_step_env != 0) : batch_tier_d.bco_fuse_first_step;
+#else
+    const bool adapt_budget_on = (adapt_env == 1);
+    const bool waterfill_budget_on = (waterfill_env == 1);
     const bool adapt_nd_on = (adapt_nd_env == 1);
     static const bool bco_fuse_first_step_en = [] {
         const char* v = std::getenv("STRATA_POLY_BCO_FUSE_FIRST_STEP");
         return v && v[0] == '1';
     }();
+#endif
     strata::poly::ConcaveStepCostModel batch_cost_model(
         engine.n_expert(), engine.n_used(),
         std::max(1, engine.step_windows_max_rows()), /*fresh_rounds=*/64);
@@ -11100,9 +11114,15 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata-poly: conversation cache off: not enough free RAM to park conversations "
                                      "(--conversation-cache-mib N asks for one anyway)\n");
         }
+#if defined(STRATA_GPU_METAL)
+        const bool align_cache_every_default =
+            strata::poly::metal_detail::metal_tier_defaults_now().align_cache_every;
+#else
+        const bool align_cache_every_default = false;
+#endif
         cache.o.every = strata::poly::align_cache_every_for_max_rows(
             cache.o.every, engine.max_rows(), prompt_cache_every_explicit,
-            strata::poly::PrefillSliceConfig::env_truthy("STRATA_POLY_ALIGN_CACHE_EVERY", false));
+            strata::poly::PrefillSliceConfig::env_truthy("STRATA_POLY_ALIGN_CACHE_EVERY", align_cache_every_default));
         if (engine.sequences() <= 1 || !want_serve) {
             cache.o.gpu_resident_max = 1;
         } else if (cache.gpu_resident_slots >= 1) {
@@ -11132,6 +11152,13 @@ int main(int argc, char** argv) {
                          "(--gpu-resident-slots 1 disables)\n",
                          cache.o.gpu_resident_max, engine.sequences());
         }
+#if defined(STRATA_GPU_METAL)
+        {
+            const auto tier_d = strata::poly::metal_detail::metal_tier_defaults_now();
+            if (tier_d.radix_tail_mark) cache.o.radix_tail_mark = true;
+            if (tier_d.prefix_zero_copy) cache.o.prefix_zero_copy = true;
+        }
+#endif
         Session ss(engine, eos, cache, lookup);
         ss.configure_spec(req_mtp_window, want_leviathan, want_stochastic_mtp, draw_temp_scale, mtp_draw_temp_scale,
                           want_lookup_aimd, batch_mtp_cap);

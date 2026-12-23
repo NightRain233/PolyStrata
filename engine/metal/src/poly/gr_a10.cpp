@@ -80,11 +80,9 @@ bool gr_a10_v3_norm_flag_on() noexcept {
 bool gr_a10_v5_flag_on() noexcept {
     const int ov = g_override_gr_a10_v5.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
-        const int v = metal_detail::parse_optional_bool_env("STRATA_METAL_GR_A10_V5");
-        return v > 0;
-    }();
-    return env_on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_GR_A10_V5");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().gr_a10_v5;
 }
 
 int gr_a10_v5_sk_pref() noexcept {
@@ -104,28 +102,36 @@ int gr_a10_v5_sk_pref() noexcept {
 bool gr_a10_pad_arrive_flag_on_impl() noexcept {
     const int ov = g_override_gr_a10_pad_arrive.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
-        return metal_detail::parse_optional_bool_env("STRATA_METAL_GR_A10_PAD_ARRIVE") == 1;
-    }();
-    return env_on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_GR_A10_PAD_ARRIVE");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().gr_a10_pad_arrive;
 }
 
 bool gr_a10_v5_gz2_flag_on_impl() noexcept {
     const int ov = g_override_gr_a10_v5_gz2.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
-        return metal_detail::parse_optional_bool_env("STRATA_METAL_GR_A10_V5_GZ2") == 1;
-    }();
-    return env_on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_GR_A10_V5_GZ2");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().gr_a10_v5_gz2;
+}
+
+int gr_a10_down_inj_simt_k8_env() noexcept {
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_GR_A10_DOWN_INJ_SIMT_K8");
+    return env;
 }
 
 bool gr_a10_down_inj_simt_k8_flag_on_impl() noexcept {
     const int ov = g_override_gr_a10_down_inj_simt_k8.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
-        return metal_detail::parse_optional_bool_env("STRATA_METAL_GR_A10_DOWN_INJ_SIMT_K8") == 1;
-    }();
-    return env_on;
+    const int env = gr_a10_down_inj_simt_k8_env();
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().gr_a10_down_inj_simt_k8;
+}
+
+bool gr_a10_down_inj_simt_k8_explicit_on_impl() noexcept {
+    const int ov = g_override_gr_a10_down_inj_simt_k8.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    return gr_a10_down_inj_simt_k8_env() > 0;
 }
 
 struct GrA10NormArgs {
@@ -1097,7 +1103,9 @@ bool metal_gr_simt_k8_standalone_enabled() noexcept {
     if (metal_gr_a10_enabled()) return false;
     if (!gpu::metal::optimize()) return false;
     if (metal_detail::hw_topo().gpu_gen < 16) return false;
-    if (!gr_a10_down_inj_simt_k8_flag_on_impl()) return false;
+    // Standalone SIMT-K8 (when GR_A10 is disabled) requires explicit override or env opt-in,
+    // never tier-default fallback, so STRATA_METAL_GR_A10=0 rolls back cleanly with 0 scratch.
+    if (!gr_a10_down_inj_simt_k8_explicit_on_impl()) return false;
     return gr_a10_simt_k8_ready() && gr_a10_norm_ready();
 }
 

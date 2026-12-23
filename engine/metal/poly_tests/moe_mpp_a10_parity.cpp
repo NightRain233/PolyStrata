@@ -428,9 +428,27 @@ int test_policy_and_zero_vram(g::Stream s) {
     expect(md::moe_mpp_a10_scratch_allocated_bytes() == 0, "warm_moe_mpp_a10_pipelines(mode=4) must allocate 0 scratch");
     if (!std::getenv("STRATA_METAL_PREFILL_A10_MOE")) {
         p::metal_moe_mpp_a10_set_override(-1);
+        // On non_a10 (forced PREFILL_A10=1), tier default stays 2.
         expect(p::metal_moe_mpp_a10_mode() == (has_m4 ? 2 : 0),
-               has_m4 ? "default active mode must remain 2 (unpadded-gather dev x tg FP16)"
-                      : "default active mode must stay 0 without Metal 4 MPP");
+               has_m4 ? "non-Apple10 default active mode must remain 2"
+                      : "non-Apple10 default active mode must stay 0 without Metal 4 MPP");
+        // Simulate verified Apple10 >= 64 GiB tier: default active mode must be 4 and roll back to 2 under autotune=0!
+        md::MetalHwTopo a10_64g = md::hw_topo();
+        a10_64g.is_apple10 = true;
+        a10_64g.gpu_gen = 17;
+        a10_64g.gpu_cores = 64;
+        a10_64g.host_ram_bytes = uint64_t(256) << 30;
+        md::set_hw_topo_override_for_test(&a10_64g);
+        md::set_metal_autotune_override_for_test(1);
+        expect(p::metal_moe_mpp_a10_mode() == (has_m4 ? 4 : 0),
+               has_m4 ? "apple10-64g+ default active mode must be 4"
+                      : "apple10-64g+ mode must stay 0 without Metal 4 MPP");
+        md::set_metal_autotune_override_for_test(0);
+        expect(p::metal_moe_mpp_a10_mode() == (has_m4 ? 2 : 0),
+               has_m4 ? "apple10-64g+ autotune=0 must roll back default active mode to 2"
+                      : "apple10-64g+ autotune=0 mode must stay 0 without Metal 4 MPP");
+        md::set_metal_autotune_override_for_test(-1);
+        md::set_hw_topo_override_for_test(&non_a10);
     } else {
         std::string ev(std::getenv("STRATA_METAL_PREFILL_A10_MOE"));
         for (char& ch : ev) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));

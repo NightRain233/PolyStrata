@@ -3706,9 +3706,6 @@ void test_metal_temp_stage_reclaim_and_reseed() {
         } ov_guard;
 
         md::MetalHwTopo topo = md::hw_topo();
-        const bool legacy_955 = strata::poly::metal_moe_mpp_a10_mode() >= 3 ||
-                                md::dense_i8_splitk_small_n_enabled() ||
-                                strata::poly::metal_gr_prefill_i8_enabled();
 
         md::set_dq_store_release_for_test(-1);
         topo.host_ram_bytes = 16 * GiB;
@@ -3721,6 +3718,9 @@ void test_metal_temp_stage_reclaim_and_reseed() {
 
         topo.host_ram_bytes = 24 * GiB;
         md::set_hw_topo_override_for_test(&topo);
+        const bool legacy_955 = strata::poly::metal_moe_mpp_a10_mode() >= 3 ||
+                                md::dense_i8_splitk_small_n_enabled() ||
+                                strata::poly::metal_gr_prefill_i8_enabled();
         require(md::dq_store_release_on_end_read_enabled() == legacy_955,
                 "24 GiB unset preserves #955 dq_store_release condition");
 
@@ -3850,6 +3850,7 @@ void test_metal_temp_stage_reclaim_and_reseed() {
         const md::MetalHwTopo m3_16 = make_topo(false, 15, 10, 16);
         const md::MetalHwTopo m4_32 = make_topo(false, 16, 10, 32);
         const md::MetalHwTopo m4_pro = make_topo(false, 16, 20, 24);
+        const md::MetalHwTopo a10_48 = make_topo(true, 17, 20, 48);
         const md::MetalHwTopo a10_64 = make_topo(true, 17, 20, 64);
 
         unsetenv("STRATA_METAL_SKIP_UNUSED_MMQ");
@@ -3871,21 +3872,32 @@ void test_metal_temp_stage_reclaim_and_reseed() {
         require(!MetalEndReadTestEngine::test_scratch_shrink_enabled(), "AUTOTUNE=0 disables SCRATCH_SHRINK");
         md::set_metal_autotune_override_for_test(1);
 
-        // Unmeasured Apple9 tiers and Apple10 MUST stay OFF (byte-identical baseline).
-        for (const md::MetalHwTopo* off_t : {&m3_16, &m4_32, &m4_pro, &a10_64}) {
+        // Unmeasured Apple9 and unmeasured Apple10 (<64 GiB) MUST stay OFF (byte-identical baseline).
+        for (const md::MetalHwTopo* off_t : {&m3_16, &m4_32, &m4_pro, &a10_48}) {
             md::set_hw_topo_override_for_test(off_t);
             require(!MetalEndReadTestEngine::test_skip_unused_mmq_enabled(),
-                    "unmeasured Apple9 / Apple10 must default SKIP_UNUSED_MMQ OFF");
+                    "unmeasured Apple9 / Apple10-<64G must default SKIP_UNUSED_MMQ OFF");
             require(!MetalEndReadTestEngine::test_scratch_shrink_enabled(),
-                    "unmeasured Apple9 / Apple10 must default SCRATCH_SHRINK OFF");
+                    "unmeasured Apple9 / Apple10-<64G must default SCRATCH_SHRINK OFF");
         }
 
-        // Explicit =1 enables on Apple10; explicit =0 disables on M4-16G.
+        // Verified Apple10 >= 64 GiB defaults SKIP_UNUSED_MMQ ON (with AUTOTUNE=0 rollback), SCRATCH_SHRINK OFF.
         md::set_hw_topo_override_for_test(&a10_64);
+        require(MetalEndReadTestEngine::test_skip_unused_mmq_enabled(), "A10-64G default SKIP_UNUSED_MMQ ON");
+        require(!MetalEndReadTestEngine::test_scratch_shrink_enabled(), "A10-64G default SCRATCH_SHRINK OFF");
+        md::set_metal_autotune_override_for_test(0);
+        require(!MetalEndReadTestEngine::test_skip_unused_mmq_enabled(), "A10-64G AUTOTUNE=0 disables SKIP_UNUSED_MMQ");
+        md::set_metal_autotune_override_for_test(1);
+
+        // Explicit =1 enables on unmeasured Apple10 / Apple10-64G; explicit =0 disables on M4-16G / Apple10-64G.
+        md::set_hw_topo_override_for_test(&a10_48);
         setenv("STRATA_METAL_SKIP_UNUSED_MMQ", "1", 1);
+        require(MetalEndReadTestEngine::test_skip_unused_mmq_enabled(), "explicit =1 forces SKIP_UNUSED_MMQ on A10-48G");
+        md::set_hw_topo_override_for_test(&a10_64);
         setenv("STRATA_METAL_SCRATCH_SHRINK", "1", 1);
-        require(MetalEndReadTestEngine::test_skip_unused_mmq_enabled(), "explicit =1 forces SKIP_UNUSED_MMQ on A10");
-        require(MetalEndReadTestEngine::test_scratch_shrink_enabled(), "explicit =1 forces SCRATCH_SHRINK on A10");
+        require(MetalEndReadTestEngine::test_scratch_shrink_enabled(), "explicit =1 forces SCRATCH_SHRINK on A10-64G");
+        setenv("STRATA_METAL_SKIP_UNUSED_MMQ", "0", 1);
+        require(!MetalEndReadTestEngine::test_skip_unused_mmq_enabled(), "explicit =0 disables SKIP_UNUSED_MMQ on A10-64G");
 
         md::set_hw_topo_override_for_test(&m4_16);
         setenv("STRATA_METAL_SKIP_UNUSED_MMQ", "0", 1);

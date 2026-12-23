@@ -53,10 +53,9 @@ std::atomic<int> g_override_simt_k8{-1};
 bool dense_a10_flag_on() noexcept {
     const int ov = g_override_dense_a10.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
-        return metal_detail::parse_optional_bool_env("STRATA_METAL_DENSE_A10") == 1;
-    }();
-    return env_on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_DENSE_A10");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().dense_a10;
 }
 
 bool splitk_a10_flag_on_impl() noexcept {
@@ -89,10 +88,9 @@ bool dense_a10_tm32_flag_on_impl() noexcept {
 bool dense_a10_tm32_large_flag_on_impl() noexcept {
     const int ov = g_override_tm32_large.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
-        return metal_detail::parse_optional_bool_env("STRATA_METAL_DENSE_A10_TM32_LARGE") == 1;
-    }();
-    return env_on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_DENSE_A10_TM32_LARGE");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().dense_a10_tm32_large;
 }
 
 int parse_q6k_v2_val(long v) noexcept {
@@ -104,39 +102,38 @@ int dense_a10_q6k_v2_flag_val_impl() noexcept {
     if (ov >= 0) return parse_q6k_v2_val(long(ov));
     static const int env_val = [] {
         const char* raw = std::getenv("STRATA_METAL_DENSE_A10_Q6K_V2");
+        if (!raw || !*raw) return -1;
         char* end = nullptr;
-        const long v = (raw && *raw) ? std::strtol(raw, &end, 10) : 0;
-        if (!raw || !*raw || end == raw || (end && *end != '\0')) return 0;
+        const long v = std::strtol(raw, &end, 10);
+        if (end == raw || (end && *end != '\0')) return 0;
         return parse_q6k_v2_val(v);
     }();
-    return env_val;
+    if (env_val >= 0) return env_val;
+    return metal_detail::metal_tier_defaults_now().dense_a10_q6k_v2_mode;
 }
 
 bool dense_a10_tn32_hoist_flag_on_impl() noexcept {
     const int ov = g_override_tn32_hoist.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
-        return metal_detail::parse_optional_bool_env("STRATA_METAL_DENSE_A10_TN32_HOIST") == 1;
-    }();
-    return env_on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_DENSE_A10_TN32_HOIST");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().dense_a10_tn32_hoist;
 }
 
 bool dense_a10_fast_math_flag_on_impl() noexcept {
     const int ov = g_override_fast_math.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
-        return metal_detail::parse_optional_bool_env("STRATA_METAL_DENSE_A10_FAST_MATH") == 1;
-    }();
-    return env_on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_DENSE_A10_FAST_MATH");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().dense_a10_fast_math;
 }
 
 bool dense_a10_pad_arrive_flag_on_impl() noexcept {
     const int ov = g_override_pad_arrive.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
-        return metal_detail::parse_optional_bool_env("STRATA_METAL_DENSE_A10_PAD_ARRIVE") == 1;
-    }();
-    return env_on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_DENSE_A10_PAD_ARRIVE");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().dense_a10_pad_arrive;
 }
 
 int parse_no_sk2_val(long v) noexcept {
@@ -156,45 +153,55 @@ int dense_a10_no_sk2_flag_val_impl() noexcept {
     const int ov = g_override_no_sk2.load(std::memory_order_relaxed);
     if (ov >= 0) return parse_no_sk2_val(long(ov));
     static const int env_val = [] {
-        return parse_no_sk2_env(std::getenv("STRATA_METAL_DENSE_A10_NO_SK2"));
+        const char* raw = std::getenv("STRATA_METAL_DENSE_A10_NO_SK2");
+        if (!raw || !*raw) return -1;
+        return parse_no_sk2_env(raw);
     }();
-    return env_val;
+    if (env_val >= 0) return env_val;
+    return metal_detail::metal_tier_defaults_now().dense_a10_no_sk2_mode;
 }
 
 bool dense_a10_bf16_flag_on_impl() noexcept {
     const int ov = g_override_bf16.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
-        return metal_detail::parse_optional_bool_env("STRATA_METAL_DENSE_A10_BF16") == 1;
-    }();
-    return env_on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_DENSE_A10_BF16");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().dense_a10_bf16;
 }
 
 bool dense_a10_bf16_k8_r16_flag_on_impl() noexcept {
     const int ov = g_override_bf16_k8_r16.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
-        return metal_detail::parse_optional_bool_env("STRATA_METAL_DENSE_A10_BF16_K8_R16") == 1;
-    }();
-    return env_on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_DENSE_A10_BF16_K8_R16");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().dense_a10_bf16_k8_r16;
 }
 
 bool dense_a10_bf16_k8_r32_flag_on_impl() noexcept {
     const int ov = g_override_bf16_k8_r32.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
-        return metal_detail::parse_optional_bool_env("STRATA_METAL_DENSE_A10_BF16_K8_R32") == 1;
-    }();
-    return env_on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_DENSE_A10_BF16_K8_R32");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().dense_a10_bf16_k8_r32;
+}
+
+int dense_a10_simt_k8_env() noexcept {
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_DENSE_A10_SIMT_K8");
+    return env;
 }
 
 bool dense_a10_simt_k8_flag_on_impl() noexcept {
     const int ov = g_override_simt_k8.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
-        return metal_detail::parse_optional_bool_env("STRATA_METAL_DENSE_A10_SIMT_K8") == 1;
-    }();
-    return env_on;
+    const int env = dense_a10_simt_k8_env();
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().dense_a10_simt_k8;
+}
+
+bool dense_a10_simt_k8_explicit_on_impl() noexcept {
+    const int ov = g_override_simt_k8.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    return dense_a10_simt_k8_env() > 0;
 }
 
 std::atomic<int> g_override_a10_small_n{-1};
@@ -217,9 +224,12 @@ int a10_small_n_flag_val_impl() noexcept {
     const int ov = g_override_a10_small_n.load(std::memory_order_relaxed);
     if (ov >= 0) return parse_a10_small_n_val(long(ov));
     static const int env_val = [] {
-        return parse_a10_small_n_env(std::getenv("STRATA_METAL_A10_SMALL_N"));
+        const char* raw = std::getenv("STRATA_METAL_A10_SMALL_N");
+        if (!raw || !*raw) return -1;
+        return parse_a10_small_n_env(raw);
     }();
-    return env_val;
+    if (env_val >= 0) return env_val;
+    return metal_detail::metal_tier_defaults_now().a10_small_n_mode;
 }
 
 std::atomic<int> g_override_step_parallel_wave{-1};
@@ -230,19 +240,17 @@ std::atomic<bool> g_widem_ready_probed{false};
 bool step_parallel_wave_flag_on_impl() noexcept {
     const int ov = g_override_step_parallel_wave.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
-        return metal_detail::parse_optional_bool_env("STRATA_METAL_STEP_PARALLEL_WAVE") == 1;
-    }();
-    return env_on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_STEP_PARALLEL_WAVE");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().step_parallel_wave;
 }
 
 bool widem_verify_flag_on_impl() noexcept {
     const int ov = g_override_widem_verify.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
-        return metal_detail::parse_optional_bool_env("STRATA_METAL_WIDEM_VERIFY") == 1;
-    }();
-    return env_on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_WIDEM_VERIFY");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().widem_verify;
 }
 
 bool dense_a10_widem_flag_on_impl() noexcept {
@@ -1422,7 +1430,9 @@ bool metal_dense_simt_k8_standalone_enabled() noexcept {
     if (metal_dense_a10_enabled()) return false;
     if (!gpu::metal::optimize()) return false;
     if (metal_detail::hw_topo().gpu_gen < 16) return false;
-    if (!dense_a10_simt_k8_flag_on_impl()) return false;
+    // Standalone SIMT-K8 (when DENSE_A10 is disabled) requires explicit override or env opt-in,
+    // never tier-default fallback, so STRATA_METAL_DENSE_A10=0 rolls back cleanly with 0 scratch.
+    if (!dense_a10_simt_k8_explicit_on_impl()) return false;
     return dense_a10_simt_k8_ready() && dense_a10_util_ready();
 }
 

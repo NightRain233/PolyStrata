@@ -188,18 +188,21 @@ int test_policy_and_zero_vram(g::Stream s, bool is_a10) {
            "PREFILL_A10_GDN=0 warm must allocate 0 GdnMppStore bytes");
 
     // 3) PREFILL_A10=1 + PREFILL_A10_GDN=1 (forced on for test) must enable gdn_mpp_v2 iff Metal 4 MPP is active;
-    //    STRATA_METAL_GDN_WY_V3 must default OFF when env is unset, and honor override(1/0/-1).
+    //    STRATA_METAL_GDN_WY_V3 must follow env or tier default, roll back under autotune=0, and honor override(1/0/-1).
     const bool has_m4 = (md::mm_backend() == md::MmBackend::Metal4Mpp);
+    const auto td = md::metal_tier_defaults_now();
+    const bool want_wy_v3_flag = (env_wy_v3 >= 0) ? (env_wy_v3 != 0) : td.gdn_wy_v3;
     p::metal_prefill_a10_gdn_set_override(1);
     p::metal_gdn_wy_v3_set_override(-1);
     expect(p::metal_prefill_a10_gdn_enabled() == has_m4,
            has_m4 ? "forced PREFILL_A10=1 + PREFILL_A10_GDN=1 must enable"
                   : "GDN v2 must stay disabled without Metal 4 MPP");
+    expect(p::metal_gdn_wy_v3_enabled() == (has_m4 && want_wy_v3_flag),
+           "STRATA_METAL_GDN_WY_V3 override=-1 must match has_m4 && (env or tier default)");
     if (env_wy_v3 < 0) {
-        expect(!p::metal_gdn_wy_v3_enabled(), "STRATA_METAL_GDN_WY_V3 must default OFF when env is unset");
-    } else {
-        expect(p::metal_gdn_wy_v3_enabled() == (has_m4 && env_wy_v3 == 1),
-               "STRATA_METAL_GDN_WY_V3 override=-1 must match has_m4 && env");
+        md::set_metal_autotune_override_for_test(0);
+        expect(!p::metal_gdn_wy_v3_enabled(), "STRATA_METAL_GDN_WY_V3 autotune=0 must roll back to OFF");
+        md::set_metal_autotune_override_for_test(-1);
     }
     p::metal_gdn_wy_v3_set_override(0);
     expect(!p::metal_gdn_wy_v3_enabled(), "wy_v3 override=0 must disable");
@@ -208,8 +211,8 @@ int test_policy_and_zero_vram(g::Stream s, bool is_a10) {
            has_m4 ? "wy_v3 override=1 must enable when PREFILL_A10=1 + GDN=1"
                   : "wy_v3 must stay disabled without Metal 4 MPP");
     p::metal_gdn_wy_v3_set_override(-1);
-    expect(p::metal_gdn_wy_v3_enabled() == (has_m4 && env_wy_v3 == 1),
-           "wy_v3 override=-1 must restore env default");
+    expect(p::metal_gdn_wy_v3_enabled() == (has_m4 && want_wy_v3_flag),
+           "wy_v3 override=-1 must restore env/tier default");
 
     // 4) Reset overrides and check real device default policy + zero-VRAM on non-Apple10.
     md::set_prefill_a10_for_test(-1, -1, false);
@@ -231,11 +234,18 @@ int test_policy_and_zero_vram(g::Stream s, bool is_a10) {
         expect(md::gdn_mpp_store_allocated_bytes() == initial_store_bytes,
                "non-Apple10: GdnMppStore must remain 0 extra bytes after policy checks");
     } else {
-        const bool expected_env = has_m4 && (env_master == 1) && (env_gdn != 0);
+        const bool want_master = (env_master >= 0) ? (env_master != 0) : td.prefill_a10;
+        const bool expected_env = has_m4 && want_master && (env_gdn != 0);
         expect(p::metal_prefill_a10_gdn_enabled() == expected_env,
                "Apple10: default metal_prefill_a10_gdn_enabled() must match has_m4 && PREFILL_A10 && (GDN != 0)");
-        expect(p::metal_gdn_wy_v3_enabled() == (expected_env && env_wy_v3 == 1),
-               "Apple10: default metal_gdn_wy_v3_enabled() must match GDN && (WY_V3 == 1)");
+        expect(p::metal_gdn_wy_v3_enabled() == (expected_env && want_wy_v3_flag),
+               "Apple10: default metal_gdn_wy_v3_enabled() must match GDN && WY_V3");
+        if (env_master < 0) {
+            md::set_metal_autotune_override_for_test(0);
+            expect(!p::metal_prefill_a10_gdn_enabled(), "Apple10: autotune=0 must disable GDN v2");
+            expect(!p::metal_gdn_wy_v3_enabled(), "Apple10: autotune=0 must disable WY_V3");
+            md::set_metal_autotune_override_for_test(-1);
+        }
     }
 
     // 5) Verify v2 workspace eliminates s_chunks and V3 adds 0 extra workspace bytes.
@@ -433,12 +443,17 @@ int test_fp16_out_parity(g::Stream s) {
     const size_t initial_store_bytes = md::gdn_mpp_store_allocated_bytes();
     PolicyOverrideGuard guard;
 
-    // 1) Default policy check (when env is unset, fp16_out must default to false) + override gating.
+    // 1) Tier-aware default policy check + autotune=0 rollback + override gating.
     const char* fp16_env = std::getenv("STRATA_METAL_GDN_V2_FP16_OUT");
     const bool fp16_env_set = (fp16_env != nullptr && *fp16_env != '\0');
     if (!fp16_env_set) {
+        const bool want_fp16 = p::metal_prefill_a10_gdn_enabled() && md::metal_tier_defaults_now().gdn_v2_fp16_out;
+        expect(p::metal_gdn_mpp_v2_fp16_out_enabled() == want_fp16,
+               "default metal_gdn_mpp_v2_fp16_out_enabled() must match tier default when env is unset");
+        md::set_metal_autotune_override_for_test(0);
         expect(!p::metal_gdn_mpp_v2_fp16_out_enabled(),
-               "default metal_gdn_mpp_v2_fp16_out_enabled() must be false when env is unset");
+               "metal_gdn_mpp_v2_fp16_out_enabled() must roll back to false under autotune=0");
+        md::set_metal_autotune_override_for_test(-1);
     }
 
     md::set_prefill_a10_for_test(1, -1, true);

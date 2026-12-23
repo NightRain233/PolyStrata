@@ -26,8 +26,6 @@ namespace strata::poly {
 namespace {
 
 constexpr const char* kLibName = "poly_moe_mpp_a10";
-// Default active mode on Apple10 when STRATA_METAL_PREFILL_A10=1 and STRATA_METAL_PREFILL_A10_MOE is unset.
-constexpr int kDefaultActiveMode = 2;
 
 std::atomic<int> g_override_mode{-1};
 
@@ -1561,7 +1559,7 @@ int metal_moe_mpp_a10_mode() noexcept {
     if (!metal_detail::metal_prefill_a10_enabled()) return 0;
     const int ov = g_override_mode.load(std::memory_order_acquire);
     int want = (ov >= 0) ? ov : env_prefill_a10_moe_mode();
-    if (want < 0) want = kDefaultActiveMode;
+    if (want < 0) want = metal_detail::metal_tier_defaults_now().prefill_a10_moe_mode;
     if (want == 1 || want == 2) return moe_mpp_a10_ready() ? want : 0;
     if (want == 3) return moe_mpp_a10_i8_ready() ? 3 : 0;
     if (want == 4) return moe_mpp_a10_i8_v4_ready() ? 4 : 0;

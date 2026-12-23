@@ -710,36 +710,39 @@ bool qsa_topk_part_release_enabled_impl() noexcept {
     if (__builtin_expect(ov >= 0, 0)) return ov != 0;
     const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_TOPK_PART_RELEASE");
     if (env >= 0) return env != 0;
-    return metal_detail::metal_autotune_enabled() &&
-           metal_detail::is_apple9_m4_tier(metal_detail::hw_topo());
+    return metal_detail::metal_tier_defaults_now().qsa_topk_part_release;
 }
 
 bool qsa_prefill_v3_enabled() noexcept {
     const int ov = g_qsa_prefill_v3_override.load(std::memory_order_acquire);
     if (__builtin_expect(ov >= 0, 0)) return ov != 0;
-    static const bool on = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_PREFILL_V3") == 1;
-    return on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_PREFILL_V3");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().qsa_prefill_v3;
 }
 
 bool qsa_prefill_v3_fast_enabled() noexcept {
     const int ov = g_qsa_prefill_v3_fast_override.load(std::memory_order_acquire);
     if (__builtin_expect(ov >= 0, 0)) return ov != 0;
-    static const bool on = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_PREFILL_V3_FAST") == 1;
-    return on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_PREFILL_V3_FAST");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().qsa_prefill_v3_fast;
 }
 
 bool qsa_score_v3_enabled_impl() noexcept {
     const int ov = g_qsa_score_v3_override.load(std::memory_order_acquire);
     if (__builtin_expect(ov >= 0, 0)) return ov != 0;
-    static const bool on = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_SCORE_V3") == 1;
-    return on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_SCORE_V3");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().qsa_score_v3;
 }
 
 bool qsa_score_v4_enabled_impl() noexcept {
     const int ov = g_qsa_score_v4_override.load(std::memory_order_acquire);
     if (__builtin_expect(ov >= 0, 0)) return ov != 0;
-    static const bool on = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_SCORE_V4") == 1;
-    return on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_SCORE_V4");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().qsa_score_v4;
 }
 
 bool qsa_mpp_v3_ready() {
@@ -4027,8 +4030,7 @@ bool q4_metal_qsa_topk_decode_par_enabled() noexcept {
     if (__builtin_expect(ov >= 0, 0)) return ov != 0;
     static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_TOPK_DECODE_PAR");
     if (env >= 0) return env != 0;
-    return metal_detail::metal_autotune_enabled() &&
-           metal_detail::is_apple9_m4_tier(metal_detail::hw_topo());
+    return metal_detail::metal_tier_defaults_now().qsa_topk_decode_par;
 }
 
 void q4_metal_qsa_topk_dp_prewarm(void* stream) {
@@ -4056,7 +4058,7 @@ bool q4_metal_qsa_decode_u16_enabled() noexcept {
         on = (ov != 0);
     } else {
         static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_DECODE_U16");
-        on = (env == 1);
+        on = (env >= 0) ? (env != 0) : metal_detail::metal_tier_defaults_now().qsa_decode_u16;
     }
     if (!on) return false;
     return qsa_mpp_ready() && qsa_decode_u16_ready();

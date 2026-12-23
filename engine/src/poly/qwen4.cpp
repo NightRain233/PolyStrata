@@ -130,6 +130,11 @@ bool q4_sycl_defer_gr() {
 #endif
 
 bool q4_align_cache_every_enabled() noexcept {
+#if defined(STRATA_GPU_METAL)
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_POLY_ALIGN_CACHE_EVERY");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().align_cache_every;
+#else
     static const bool on = [] {
         const char* v = std::getenv("STRATA_POLY_ALIGN_CACHE_EVERY");
         if (!v || !v[0]) return false;
@@ -138,6 +143,7 @@ bool q4_align_cache_every_enabled() noexcept {
         return s == "1" || s == "true" || s == "on" || s == "yes";
     }();
     return on;
+#endif
 }
 
 #if defined(STRATA_POLY_HIP_F16_WMMA)
@@ -10785,10 +10791,10 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
             lin_pair(B.idx_q_proj, B.idx_k_proj, xn_, idx_qraw_, idx_kraw_, n, attn_xq, false, attn_xh);
         }
 #if defined(STRATA_GPU_METAL)
-        static const bool batch_idx_seqs_en = [] {
-            const char* v = std::getenv("STRATA_METAL_BATCH_IDX_SEQS");
-            return v && v[0] == '1';
-        }();
+        static const int batch_idx_seqs_env = metal_detail::parse_optional_bool_env("STRATA_METAL_BATCH_IDX_SEQS");
+        const bool batch_idx_seqs_en = (batch_idx_seqs_env >= 0)
+                                           ? (batch_idx_seqs_env != 0)
+                                           : metal_detail::metal_tier_defaults_now().batch_idx_seqs;
         if (ro_step_verify_tree_) {
             if (!qsa_ro_kraw_ || S.qsa_ro_idx < 0 || !d_batch_trees_ || n > qsa_ro_max_rows_)
                 throw std::runtime_error("Qwen4::attn_rows mini-tree: QSA stash buffers unavailable");
@@ -12190,10 +12196,17 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
 }
 
 bool Qwen4::layer_head_pack(Layer& L, int il, const Pack& pk, float* pack_r) {
+#if defined(STRATA_GPU_METAL)
+    static const int pack_head_batch_env = metal_detail::parse_optional_bool_env("STRATA_POLY_PACK_HEAD_BATCH");
+    const bool pack_head_batch_en = (pack_head_batch_env >= 0)
+                                        ? (pack_head_batch_env != 0)
+                                        : metal_detail::metal_tier_defaults_now().pack_head_batch;
+#else
     static const bool pack_head_batch_en = [] {
         const char* v = std::getenv("STRATA_POLY_PACK_HEAD_BATCH");
         return v && v[0] == '1';
     }();
+#endif
     if (!pack_head_batch_en) return false;
     if (pk.n < 2 || pk.m <= 0 || pk.m > buf_rows_ || pk.m > rows_) return false;
     if (il < 0 || il >= n_layer_ || opt_.dump || Engine::pass_ != nullptr || loop_on() || recording_ || rows_of_ || snap_bits_)
@@ -13491,11 +13504,9 @@ void Qwen4::upload_df2_ring(int64_t pos0, int64_t n) {
 
 #if defined(STRATA_GPU_METAL)
 bool Qwen4::bco_df2_taps_enabled() noexcept {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_POLY_BCO_DF2_TAPS");
-        return v && v[0] == '1';
-    }();
-    return on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_POLY_BCO_DF2_TAPS");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().bco_df2_taps;
 }
 
 int64_t Qwen4::bco_df2_tail_len() noexcept {
@@ -13519,19 +13530,13 @@ bool Qwen4::metal_solo_df2_chain_enabled() noexcept {
 }
 
 bool Qwen4::pack_qsa_par_enabled() noexcept {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_POLY_PACK_QSA_PAR");
-        return v && v[0] == '1';
-    }();
-    return on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_POLY_PACK_QSA_PAR");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().pack_qsa_par;
 }
 
 bool Qwen4::batch_df2_enabled() noexcept {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_POLY_BATCH_DF2");
-        return v && std::strcmp(v, "1") == 0;
-    }();
-    return on;
+    return metal_detail::metal_batch_df2_enabled();
 }
 
 bool Qwen4::df2_batch_early_commit_enabled() noexcept {
@@ -13543,21 +13548,20 @@ bool Qwen4::df2_batch_early_commit_enabled() noexcept {
 }
 
 bool Qwen4::batch_mini_tree_enabled() noexcept {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_POLY_BATCH_MINI_TREE");
-        return v && std::strcmp(v, "1") == 0;
-    }();
-    return on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_POLY_BATCH_MINI_TREE");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().batch_mini_tree;
 }
 
 int Qwen4::batch_mini_tree_m_env() noexcept {
-    static const int val = [] {
+    static const int env_val = [] {
         if (const char* v = std::getenv("STRATA_POLY_BATCH_MINI_TREE_M"); v && *v) {
             return std::clamp((int) std::strtol(v, nullptr, 10), 4, 6);
         }
-        return 5;
+        return -1;
     }();
-    return val;
+    if (env_val >= 0) return env_val;
+    return metal_detail::metal_tier_defaults_now().batch_mini_tree_m;
 }
 
 int Qwen4::batch_mini_tree_width_env() noexcept {
@@ -18286,6 +18290,7 @@ bool Qwen4::allow_planar_q8_tensor(const std::string& name) const {
 }
 
 void Qwen4::maybe_repack_planar_q8_k8() {
+    if (poly::metal_planar_q8_k8_explicit_off()) return;
     const int mode = poly::metal_planar_q8_k8_mode();
     const bool want_hc_simt_k8 =
         poly::metal_gr_a10_down_inj_simt_k8_enabled() || poly::metal_gr_simt_k8_standalone_enabled();

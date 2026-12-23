@@ -277,6 +277,125 @@ bool auto_moe_mpp(const MetalHwTopo& topo, bool optimize) noexcept {
     return optimize && topo.is_apple10 && metal_autotune_enabled();
 }
 
+MetalTierDefaults metal_tier_defaults(const MetalHwTopo& topo, bool autotune) noexcept {
+    MetalTierDefaults d{};
+    if (!autotune) return d;
+
+    if (is_apple9_m4_tier(topo)) {
+        d.skip_unused_mmq = true;
+        d.qsa_topk_part_release = true;
+        d.qsa_topk_decode_par = true;
+        return d;
+    }
+
+    if (is_apple10_verified_tier(topo)) {
+        // Zero-VRAM & Load
+        d.skip_unused_mmq = true;
+        d.qsa_topk_part_release = true;
+        d.fast_load_auto = true;
+        d.full_graph = true;
+
+        // Apple10 Decode Core (Dense / MoE / GR / Router / Planar)
+        d.dense_a10 = true;
+        d.dense_a10_pad_arrive = true;
+        d.dense_a10_tn32_hoist = true;
+        d.dense_a10_fast_math = true;
+        d.dense_a10_no_sk2_mode = 2;      // m17
+        d.dense_a10_q6k_v2_mode = 1;      // nw4_pipe
+        d.dense_a10_bf16 = true;
+        d.dense_a10_bf16_k8_r16 = true;
+        d.dense_a10_bf16_k8_r32 = true;
+        d.dense_a10_tm32_large = true;
+        d.dense_a10_simt_k8 = true;
+        d.a10_small_n_mode = 3;
+        d.step_parallel_wave = true;
+        d.widem_verify = true;
+        d.gr_a10_v5 = true;
+        d.gr_a10_v5_gz2 = true;
+        d.gr_a10_pad_arrive = true;
+        d.gr_a10_down_inj_simt_k8 = true;
+        d.router_a10_v3 = true;
+        d.route_desc_v3 = true;
+        d.planar_q8_k8_mode = 2;          // kPlanarQ8K8Dense
+        d.planar_q6k_mode = 3;            // kPlanarQ6KAll
+        d.planar_q6k_tm32_ft1 = true;
+        d.df2_head_tile_q6k_n8 = true;
+
+        // Apple10 GDN / DF2 / QSA Decode
+        d.gdn_a10_mode = 2;
+        d.gdn_commit_v2 = true;
+        d.gdn_a10_pad_head_done = true;
+        d.gdn_a10_seqs = true;
+        d.gdn_a10_tree_adjoint = true;
+        d.gdn_a10_seqs_adjoint = true;
+        d.df2_a10 = true;
+        d.df2_q8_v2 = true;
+        d.df2_conv_vec = true;
+        d.df2_kv_fp16 = true;
+        d.qsa_a10_fast = true;
+        d.qsa_a10_fexp = true;
+        d.qsa_a10_merge_v2 = true;
+        d.qsa_topk_decode_par = true;
+        d.qsa_decode_shared_pfx = true;
+        d.qsa_decode_u16 = true;
+        d.qsa_seqs_split_boost = 1;
+        d.qsa_a10_cow = true;
+
+        // Apple10 INT8 / MPP Prefill Suite
+        d.prefill_a10 = true;
+        d.prefill_a10_moe_mode = 4;
+        d.gr_prefill_i8 = true;
+        d.gr_prefill_i8_v2 = true;
+        d.gdn_v2_fp16_out = true;
+        d.gdn_wy_v3 = true;
+        d.qsa_prefill_v3 = true;
+        d.qsa_prefill_v3_fast = true;
+        d.qsa_score_v3 = true;
+        d.qsa_score_v4 = true;
+        d.dense_i8_splitk_small_n = true;
+        d.df2_ctx_mpp = true;
+        d.align_cache_every = true;
+
+        // Apple10 Concurrent Batch DFlash2 + Mini-Tree Suite (Metal-only)
+        d.batch_df2 = true;
+        d.batch_adapt_budget = true;
+        d.batch_df2_adapt_nd = true;
+        d.batch_budget_waterfill = true;
+        d.radix_tail_mark = true;
+        d.prefix_zero_copy = true;
+        d.bco_fuse_first_step = true;
+        d.bco_df2_taps = true;
+        d.pack_head_batch = true;
+        d.pack_qsa_par = true;
+        d.copy_seq_batch = true;
+        d.df2_attn_batch = true;
+        d.batch_overlap = true;
+        d.batch_mini_tree = true;
+        d.batch_mini_tree_m = 4;
+        d.batch_idx_seqs = true;
+        return d;
+    }
+
+    return d;
+}
+
+MetalTierDefaults metal_tier_defaults_now() noexcept {
+    return metal_tier_defaults(hw_topo(), metal_autotune_enabled());
+}
+
+const char* metal_tier_profile_name(const MetalHwTopo& topo, bool autotune) noexcept {
+    if (!autotune) return "off";
+    if (is_apple10_verified_tier(topo)) return "apple10-64g+";
+    if (is_apple9_m4_tier(topo)) return "apple9-m4-16g";
+    return "baseline";
+}
+
+bool metal_batch_df2_enabled() noexcept {
+    static const int env = parse_optional_bool_env("STRATA_POLY_BATCH_DF2");
+    if (env >= 0) return env != 0;
+    return metal_tier_defaults_now().batch_df2;
+}
+
 void log_metal_hw_topo() {
     const MetalHwTopo& t = hw_topo();
     gpu::DeviceProp prop{};
@@ -289,11 +408,13 @@ void log_metal_hw_topo() {
         src_note = (ov && *ov) ? " (override)" : " (fallback)";
     }
     const char var_ch = (t.gpu_var >= 32 && t.gpu_var <= 126) ? t.gpu_var : '?';
+    const bool at = metal_autotune_enabled();
     std::fprintf(stderr,
-                 "strata-poly: Metal topology: %s (%s, %d GPU cores%s, %d mGPUs, gen=%d, var=%c, RAM=%.1f GiB, autotune=%s)\n",
+                 "strata-poly: Metal topology: %s (%s, %d GPU cores%s, %d mGPUs, gen=%d, var=%c, RAM=%.1f GiB, autotune=%s, profile=%s)\n",
                  name, arch, t.gpu_cores, src_note, t.num_mgpus, t.gpu_gen, var_ch,
                  double(t.host_ram_bytes) / double(uint64_t(1) << 30),
-                 metal_autotune_enabled() ? "on" : "off");
+                 at ? "on" : "off",
+                 metal_tier_profile_name(t, at));
 }
 
 }  // namespace strata::poly::metal_detail

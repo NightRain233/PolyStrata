@@ -854,7 +854,7 @@ PlanarPackFormat metal_planar_pack_query(const void* dev_ptr) noexcept {
 
 int metal_planar_q8_k8_mode() noexcept {
     const char* raw = std::getenv("STRATA_METAL_PLANAR_Q8_K8");
-    if (!raw || !*raw) return kPlanarQ8K8Off;
+    if (!raw || !*raw) return metal_detail::metal_tier_defaults_now().planar_q8_k8_mode;
     std::string s(raw);
     for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
     if (s == "0" || s == "off" || s == "false" || s == "no") return kPlanarQ8K8Off;
@@ -863,6 +863,12 @@ int metal_planar_q8_k8_mode() noexcept {
     if (s == "dense_narrow" || s == "narrow") return kPlanarQ8K8DenseNarrow;
     if (s == "1" || s == "all") return kPlanarQ8K8All;
     return kPlanarQ8K8Off;
+}
+
+bool metal_planar_q8_k8_explicit_off() noexcept {
+    const char* raw = std::getenv("STRATA_METAL_PLANAR_Q8_K8");
+    if (!raw || !*raw) return false;
+    return metal_planar_q8_k8_mode() == kPlanarQ8K8Off;
 }
 
 bool metal_planar_q8_k8_env_allowed(bool metal_optimize, bool has_dense_requant, bool warn) noexcept {
@@ -1011,7 +1017,7 @@ void planar_q8_k8_mmvq_many(const kernels::NativeMmvqMany& m, int ni, int rows, 
 
 int metal_planar_q6k_mode() noexcept {
     const char* raw = std::getenv("STRATA_METAL_PLANAR_Q6K");
-    if (!raw || !*raw) return kPlanarQ6KOff;
+    if (!raw || !*raw) return metal_detail::metal_tier_defaults_now().planar_q6k_mode;
     std::string s(raw);
     for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
     if (s == "0" || s == "off" || s == "false" || s == "no") return kPlanarQ6KOff;
@@ -1025,8 +1031,9 @@ namespace metal_detail {
 bool planar_q6k_tm32_ft1_flag_on() noexcept {
     const int ov = g_override_planar_q6k_tm32_ft1.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = env_is_one("STRATA_METAL_PLANAR_Q6K_TM32_FT1");
-    return env_on;
+    static const int env = parse_optional_bool_env("STRATA_METAL_PLANAR_Q6K_TM32_FT1");
+    if (env >= 0) return env != 0;
+    return metal_tier_defaults_now().planar_q6k_tm32_ft1;
 }
 }  // namespace metal_detail
 
@@ -1049,6 +1056,7 @@ int metal_planar_q6k_allowed(bool metal_optimize, bool all_cached, bool has_dens
     else if (is_split) reason = "multi-card split";
     else if (env_is_one("STRATA_METAL_PLANAR_Q8")) reason = "STRATA_METAL_PLANAR_Q8=1";
     else if (env_is_one("STRATA_METAL_MPP_VERIFY")) reason = "STRATA_METAL_MPP_VERIFY=1";
+    else if (metal_detail::mm_backend() == metal_detail::MmBackend::None) reason = "STRATA_METAL_MM=0";
     if (reason) {
         if (warn) {
             std::fprintf(stderr,

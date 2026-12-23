@@ -112,20 +112,34 @@ int test_policy_and_zero_vram(bool is_a10) {
     };
     ResetOverrides guard;
 
-    // Default-OFF verification
+    // Tier-aware default verification + autotune=0 rollback
+    const auto td = md::metal_tier_defaults_now();
+    const bool a10_opt = is_a10 && g::metal::optimize();
     if (!std::getenv("STRATA_METAL_DF2_A10")) {
-        expect(!md::df2_a10_enabled(), "DF2_A10 must default OFF");
-        expect(!md::df2_splitk_enabled(), "DF2_SPLITK must be inactive when DF2_A10=0");
+        expect(md::df2_a10_enabled() == (a10_opt && td.df2_a10), "DF2_A10 default must match tier default");
+        if (!md::df2_a10_enabled()) {
+            expect(!md::df2_splitk_enabled(), "DF2_SPLITK must be inactive when DF2_A10=0");
+        }
     }
     if (!std::getenv("STRATA_METAL_DF2_Q8_V2")) {
-        expect(md::df2_q8_v2_mode() == 0, "DF2_Q8_V2 must default OFF");
+        const int want_v2 = (md::df2_a10_enabled() && td.df2_q8_v2) ? 1 : 0;
+        expect(md::df2_q8_v2_mode() == want_v2, "DF2_Q8_V2 default must match tier default");
     }
     if (!std::getenv("STRATA_METAL_DF2_CONV_VEC")) {
-        expect(!md::df2_conv_vec_enabled(), "DF2_CONV_VEC must default OFF");
+        expect(md::df2_conv_vec_enabled() == td.df2_conv_vec, "DF2_CONV_VEC default must match tier default");
     }
     if (!std::getenv("STRATA_POLY_DF2_KV_FP16")) {
-        expect(!md::df2_kv_fp16_enabled(), "DF2_KV_FP16 must default OFF");
+        expect(md::df2_kv_fp16_enabled() == td.df2_kv_fp16, "DF2_KV_FP16 default must match tier default");
     }
+    md::set_metal_autotune_override_for_test(0);
+    if (!std::getenv("STRATA_METAL_DF2_A10")) {
+        expect(!md::df2_a10_enabled(), "DF2_A10 autotune=0 must roll back to OFF");
+        expect(!md::df2_splitk_enabled(), "DF2_SPLITK must be inactive under autotune=0");
+    }
+    if (!std::getenv("STRATA_METAL_DF2_Q8_V2")) expect(md::df2_q8_v2_mode() == 0, "DF2_Q8_V2 autotune=0 OFF");
+    if (!std::getenv("STRATA_METAL_DF2_CONV_VEC")) expect(!md::df2_conv_vec_enabled(), "DF2_CONV_VEC autotune=0 OFF");
+    if (!std::getenv("STRATA_POLY_DF2_KV_FP16")) expect(!md::df2_kv_fp16_enabled(), "DF2_KV_FP16 autotune=0 OFF");
+    md::set_metal_autotune_override_for_test(-1);
 
     // Cross-chip toggle checks
     md::df2_conv_vec_set_override(1);

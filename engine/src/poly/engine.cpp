@@ -1937,8 +1937,7 @@ void Engine::clear_tracked_dev_allocs() {
 bool Engine::metal_skip_unused_mmq_enabled() noexcept {
     const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_SKIP_UNUSED_MMQ");
     if (env >= 0) return env != 0;
-    return metal_detail::metal_autotune_enabled() &&
-           metal_detail::is_apple9_m4_tier(metal_detail::hw_topo());
+    return metal_detail::metal_tier_defaults_now().skip_unused_mmq;
 }
 
 bool Engine::metal_scratch_shrink_enabled(bool* explicit_on) noexcept {
@@ -6833,11 +6832,9 @@ void Engine::copy_seq(int from, int to) {
 
 bool Engine::metal_copy_seq_batch_enabled() noexcept {
 #if defined(STRATA_GPU_METAL)
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_METAL_COPY_SEQ_BATCH");
-        return v && v[0] == '1';
-    }();
-    return on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_COPY_SEQ_BATCH");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().copy_seq_batch;
 #else
     return false;
 #endif
@@ -10800,9 +10797,12 @@ void Engine::fill_expert_cache() {
             }
 
             const char* fast_env = std::getenv("STRATA_METAL_FAST_LOAD");
+            const char* fast_spec = (fast_env && *fast_env)
+                                        ? fast_env
+                                        : (metal_detail::metal_tier_defaults_now().fast_load_auto ? "auto" : nullptr);
             const MetalFastLoadConfig fast_cfg =
-                (fast_env && *fast_env)
-                    ? parse_metal_fast_load_env(fast_env, std::thread::hardware_concurrency())
+                fast_spec
+                    ? parse_metal_fast_load_env(fast_spec, std::thread::hardware_concurrency())
                     : MetalFastLoadConfig{};
             const MetalFastLoadDropMode fast_drop = resolve_metal_fast_load_drop_mode(
                 fast_cfg,
@@ -16751,10 +16751,17 @@ void Engine::maybe_repack_planar_q6k(bool allow_head) {
         scratch_delta = (long long) gpu::metal::current_allocated_bytes() - (long long) sc_before;
     }
     const char* raw_env = std::getenv("STRATA_METAL_PLANAR_Q6K");
+    const char* mode_label = (raw_env && *raw_env)
+                                 ? raw_env
+                                 : (mode == kPlanarQ6KAll
+                                        ? "all"
+                                        : (mode == kPlanarQ6KMoe
+                                               ? "moe"
+                                               : (mode == kPlanarQ6KHead ? "head" : "auto")));
     std::fprintf(stderr,
                  "strata-poly: STRATA_METAL_PLANAR_Q6K=%s active: moe=%d layers, head=%s, repacked=%.1f MiB in %.1f ms, "
                  "repack_live_delta=%lld B, head_f16_scratch=%lld B\n",
-                 raw_env ? raw_env : "0", repacked_moe_layers,
+                 mode_label, repacked_moe_layers,
                  (head_repacked || output_planar_q6_n8_) ? "on" : "off",
                  (double) repacked_bytes / 1048576.0, ms, live_delta, scratch_delta);
 }
@@ -32877,15 +32884,21 @@ void Engine::carry_in(int64_t from, int n) {
 }
 
 bool Engine::full_graph_enabled() noexcept {
+#if defined(STRATA_GPU_METAL)
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_POLY_FULL_GRAPH");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().full_graph;
+#else
     static const bool on = [] {
         const char* v = std::getenv("STRATA_POLY_FULL_GRAPH");
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
         return !(v && v[0] == '0');
 #else
         return v && v[0] == '1';
 #endif
     }();
     return on;
+#endif
 }
 
 bool Engine::prefill_fast_enabled() noexcept {
@@ -32919,11 +32932,9 @@ bool Engine::metal_gpu_embed_enabled() noexcept {
 }
 
 bool Engine::metal_batch_overlap_enabled() noexcept {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_METAL_BATCH_OVERLAP");
-        return v && *v && v[0] == '1';
-    }();
-    return on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_BATCH_OVERLAP");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().batch_overlap;
 }
 
 bool Engine::metal_zero_blit_picks() const noexcept {

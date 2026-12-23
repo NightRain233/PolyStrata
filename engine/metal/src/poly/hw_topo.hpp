@@ -78,6 +78,15 @@ bool metal_prefill_fuse_enabled() noexcept;
 /// Default MPP policy. Dispatch also requires a successful cooperative layout probe.
 bool auto_moe_mpp(const MetalHwTopo& topo, bool optimize) noexcept;
 
+// ---- Verified hardware-tier whitelist predicates (zero extrapolation to unmeasured tiers) ----
+
+/// Verified Apple10 hardware tier (gpu_gen >= 17, >= 16 GPU cores, >= 64 GiB host RAM).
+inline bool is_apple10_verified_tier(const MetalHwTopo& topo) noexcept {
+    return topo.is_apple10 && topo.gpu_gen >= 17 &&
+           topo.gpu_cores >= 16 &&
+           topo.host_ram_bytes >= (uint64_t(64) << 30);
+}
+
 /// Verified Apple9 M4 hardware tier (gpu_gen >= 16, 8..16 GPU cores, <= 24 GiB host RAM).
 inline bool is_apple9_m4_tier(const MetalHwTopo& topo) noexcept {
     const uint64_t ram_bytes = topo.host_ram_bytes;
@@ -92,6 +101,107 @@ inline bool metal_kv_cold_interleave_policy(int env_tri, bool autotune_on,
     if (env_tri >= 0) return env_tri != 0;
     return autotune_on && is_apple9_m4_tier(topo);
 }
+
+/// Centralized, declarative per-tier defaults for Metal opt-in features.
+/// All fields default-initialize to the exact pre-Phase-4 baseline (off / legacy modes).
+struct MetalTierDefaults {
+    // Zero-VRAM & Load
+    bool skip_unused_mmq = false;
+    bool qsa_topk_part_release = false;
+    bool fast_load_auto = false;
+    bool full_graph = false;
+
+    // Apple10 Decode Core (Dense / MoE / GR / Router / Planar)
+    bool dense_a10 = false;
+    bool dense_a10_pad_arrive = false;
+    bool dense_a10_tn32_hoist = false;
+    bool dense_a10_fast_math = false;
+    int dense_a10_no_sk2_mode = 0;       // 0 = off, 2 = m17
+    int dense_a10_q6k_v2_mode = 0;       // 0 = off, 1 = nw4_pipe
+    bool dense_a10_bf16 = false;
+    bool dense_a10_bf16_k8_r16 = false;
+    bool dense_a10_bf16_k8_r32 = false;
+    bool dense_a10_tm32_large = false;
+    bool dense_a10_simt_k8 = false;
+    int a10_small_n_mode = 0;            // 0 = off, 3 = full small-N unlock
+    bool step_parallel_wave = false;
+    bool widem_verify = false;
+    bool gr_a10_v5 = false;
+    bool gr_a10_v5_gz2 = false;
+    bool gr_a10_pad_arrive = false;
+    bool gr_a10_down_inj_simt_k8 = false;
+    bool router_a10_v3 = false;
+    bool route_desc_v3 = false;
+    int planar_q8_k8_mode = 0;           // 0 = kPlanarQ8K8Off, 2 = kPlanarQ8K8Dense
+    int planar_q6k_mode = 0;             // 0 = kPlanarQ6KOff, 3 = kPlanarQ6KAll
+    bool planar_q6k_tm32_ft1 = false;
+    bool df2_head_tile_q6k_n8 = false;
+
+    // Apple10 GDN / DF2 / QSA Decode
+    int gdn_a10_mode = 1;                // pre-Phase-4 default 1; apple10-64g+ = 2
+    bool gdn_commit_v2 = false;
+    bool gdn_a10_pad_head_done = false;
+    bool gdn_a10_seqs = false;
+    bool gdn_a10_tree_adjoint = false;
+    bool gdn_a10_seqs_adjoint = false;
+    bool df2_a10 = false;
+    bool df2_q8_v2 = false;
+    bool df2_conv_vec = false;
+    bool df2_kv_fp16 = false;
+    bool qsa_a10_fast = false;
+    bool qsa_a10_fexp = false;
+    bool qsa_a10_merge_v2 = false;
+    bool qsa_topk_decode_par = false;
+    bool qsa_decode_shared_pfx = false;
+    bool qsa_decode_u16 = false;
+    int qsa_seqs_split_boost = 0;        // 0 = off, 1 = auto
+    bool qsa_a10_cow = false;
+
+    // Apple10 INT8 / MPP Prefill Suite
+    bool prefill_a10 = false;
+    int prefill_a10_moe_mode = 2;        // pre-Phase-4 default 2; apple10-64g+ = 4
+    bool gr_prefill_i8 = false;
+    bool gr_prefill_i8_v2 = false;
+    bool gdn_v2_fp16_out = false;
+    bool gdn_wy_v3 = false;
+    bool qsa_prefill_v3 = false;
+    bool qsa_prefill_v3_fast = false;
+    bool qsa_score_v3 = false;
+    bool qsa_score_v4 = false;
+    bool dense_i8_splitk_small_n = false;
+    bool df2_ctx_mpp = false;
+    bool align_cache_every = false;
+
+    // Apple10 Concurrent Batch DFlash2 + Mini-Tree Suite (Metal-only)
+    bool batch_df2 = false;
+    bool batch_adapt_budget = false;
+    bool batch_df2_adapt_nd = false;
+    bool batch_budget_waterfill = false;
+    bool radix_tail_mark = false;
+    bool prefix_zero_copy = false;
+    bool bco_fuse_first_step = false;
+    bool bco_df2_taps = false;
+    bool pack_head_batch = false;
+    bool pack_qsa_par = false;
+    bool copy_seq_batch = false;
+    bool df2_attn_batch = false;
+    bool batch_overlap = false;
+    bool batch_mini_tree = false;
+    int batch_mini_tree_m = 5;           // pre-Phase-4 default 5; apple10-64g+ = 4
+    bool batch_idx_seqs = false;
+};
+
+/// Resolve tier defaults for a given hardware topology and autotune state.
+MetalTierDefaults metal_tier_defaults(const MetalHwTopo& topo, bool autotune) noexcept;
+
+/// Resolve tier defaults dynamically for the active hw_topo() and metal_autotune_enabled().
+MetalTierDefaults metal_tier_defaults_now() noexcept;
+
+/// Human-readable tier profile label: "off", "apple10-64g+", "apple9-m4-16g", or "baseline".
+const char* metal_tier_profile_name(const MetalHwTopo& topo, bool autotune) noexcept;
+
+/// Unified Metal STRATA_POLY_BATCH_DF2 resolver: explicit env > metal_tier_defaults_now().batch_df2.
+bool metal_batch_df2_enabled() noexcept;
 
 /// Print one concise startup topology summary line to stderr.
 void log_metal_hw_topo();
