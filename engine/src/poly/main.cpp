@@ -9,6 +9,7 @@
 #include "basinkv.hpp"
 #include "batch_budget.hpp"
 #include "batch_df2_buckets.hpp"
+#include "batch_df2_policy.hpp"
 #include "bell_obs.hpp"
 #include "dflash2_poly.hpp"
 #include "engine.hpp"
@@ -5629,15 +5630,15 @@ int serve(Session& ss) {
             }
         }
 #endif
-        static const bool batch_df2_in_prefill = [] {
-            const char* v = std::getenv("STRATA_POLY_BATCH_DF2_IN_PREFILL");
-            if (!v || !*v) return false;
-            return std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 ||
-                   std::strcmp(v, "TRUE") == 0 || std::strcmp(v, "on") == 0 ||
-                   std::strcmp(v, "ON") == 0 || std::strcmp(v, "yes") == 0;
-        }();
+        static const bool batch_df2_in_prefill =
+            strata::poly::batch_df2_env_truthy(std::getenv("STRATA_POLY_BATCH_DF2_IN_PREFILL"));
+        static const bool batch_df2_single_in_prefill =
+            strata::poly::batch_df2_env_truthy(std::getenv("STRATA_POLY_BATCH_DF2_SINGLE_IN_PREFILL"));
+        const size_t batch_df2_min_seqs = strata::poly::batch_df2_min_decode_seqs(
+            prefill_seq, batch_df2_in_prefill, batch_df2_single_in_prefill);
         const bool batch_df2 = (prefill_seq < 0 || batch_df2_in_prefill) &&
-                               engine.steps_windows() && engine.supports_batch_df2() && seqs.size() >= 2 &&
+                               engine.steps_windows() && engine.supports_batch_df2() &&
+                               seqs.size() >= batch_df2_min_seqs &&
                                (int) seqs.size() <= engine.step_windows_max_rows();
         // --basinkv-pool-mib: a step the shared cold pool cannot take first gives it the blocks that finished slots
         // still hold for a later request (once), then ends the step's answers as below

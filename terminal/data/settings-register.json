@@ -44083,6 +44083,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_BATCH_DF2_SINGLE_IN_PREFILL",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 5437,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly-engine",
+   "note": "Default OFF (0); when paired with STRATA_POLY_BATCH_DF2_IN_PREFILL=1, allows a single active decode slot (n_act=1) to use linear batch DFlash2 step_windows() verify during another request's chunked prefill.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_BATCH_FIXED_GRAPH",
    "backends": [
     "cuda-hip"

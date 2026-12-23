@@ -148,11 +148,15 @@ def clean_env(overrides):
             "STRATA_POLY_BATCH_BUDGET_WATERFILL",
             "STRATA_POLY_BATCH_DF2",
             "STRATA_POLY_BATCH_DF2_IN_PREFILL",
+            "STRATA_POLY_BATCH_DF2_SINGLE_IN_PREFILL",
+            "STRATA_POLY_BATCH_DECODE_CAP_MS",
             "STRATA_POLY_BATCH_MINI_TREE",
             "STRATA_POLY_BATCH_MINI_TREE_M",
             "STRATA_POLY_BATCH_MINI_TREE_WIDTH",
             "STRATA_POLY_BCO_DF2_TAPS",
             "STRATA_POLY_BCO_FUSE_FIRST_STEP",
+            "STRATA_POLY_MIXED_BATCH",
+            "STRATA_POLY_PREFILL_DECODE_GAP_MS",
             "STRATA_POLY_PACK_HEAD_BATCH",
             "STRATA_POLY_PACK_QSA_PAR",
             "STRATA_POLY_HYBRID_DF2",
@@ -504,6 +508,86 @@ def run_prefill_pause_then_resume(exe: str, model: str, df2_dir: str, reqs, env_
             f"Expected batch RO-GDN/PLE verify activation in prefill-pause stderr:\n{stderr_txt}"
         )
         return results
+    except Exception:
+        log.seek(0)
+        print(log.read(), file=sys.stderr)
+        raise
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        log.close()
+
+
+def run_single_slot_prefill_pause_then_resume(
+    exe: str, model: str, df2_dir: str, reqs, env_overrides, kv_flag: str = "--kv-whole"
+):
+    """Exercise single active decode slot (n_act=1) during another request's chunked prefill -> n_act=2."""
+    # Bound each between() decode burst to 1 step via decode_gap_ms + tiny batch_decode_cap_ms
+    # (prefill_slice.hpp guarantees steps_done == 0 runs, then caps at 0.01 ms) while keeping
+    # --prompt-batch 32 chunks intact, preventing tiny-model cold-start prefill spikes from
+    # draining slot 0 before slot 1 finishes prefill and joins at active_slots == 2.
+    env = {
+        **env_overrides,
+        "STRATA_TRACE_EVENTS": "1",
+        "STRATA_POLY_PREFILL_DECODE_GAP_MS": "20",
+        "STRATA_POLY_BATCH_DECODE_CAP_MS": "0.01",
+    }
+    proc, q, log = start_serve(exe, model, df2_dir, env, kv_flag=kv_flag)
+    try:
+        read_until_ready(q)
+        active_req_in_slot = {0: reqs[0][0], 1: reqs[1][0]}
+        results = {}
+        ttraces = []
+        pending_first = None
+
+        def handle_line(line):
+            nonlocal pending_first
+            assert line is not None, f"engine ended early; results={list(results.keys())}"
+            assert not line.startswith("ERR"), f"ERR: {line}"
+            assert not line.startswith("SERR"), f"SERR: {line}"
+            if line.startswith("TTRACE "):
+                ttraces.append(json.loads(line[len("TTRACE "):]))
+            elif line.startswith("T "):
+                pending_first = int(line.split()[1])
+            elif line.startswith("BADM "):
+                parts = line.split()
+                s = int(parts[1])
+                act = int(parts[2])
+                assert pending_first is not None, f"BADM without T: {line}"
+                results[active_req_in_slot[s]] = [pending_first]
+                pending_first = None
+                if act == 0:
+                    del active_req_in_slot[s]
+            elif line.startswith("BT "):
+                parts = line.split()
+                s = int(parts[1])
+                results[active_req_in_slot[s]].append(int(parts[2]))
+            elif line.startswith("BDONE "):
+                s = int(line.split()[1])
+                del active_req_in_slot[s]
+
+        # Queue short slot 0 followed immediately by long slot 1 (> prompt_batch=32) so slot 0 is the
+        # sole active decode slot (n_act=1) while slot 1 executes chunked prefill (prefill_seq >= 0).
+        proc.stdin.write(
+            f"BGEN 0 {reqs[0][2]} temperature=0 {fmt(reqs[0][1])}\n"
+            f"BGEN 1 {reqs[1][2]} temperature=0 {fmt(reqs[1][1])}\n"
+        )
+        proc.stdin.flush()
+
+        while len(results) < len(reqs) or active_req_in_slot:
+            handle_line(q.get(timeout=90))
+
+        proc.stdin.write("QUIT\n")
+        proc.stdin.flush()
+        assert proc.wait(timeout=30) == 0
+
+        log.seek(0)
+        stderr_txt = log.read()
+        assert "batch ro-gdn/ple verify active" in stderr_txt.lower(), (
+            f"Expected batch RO-GDN/PLE verify activation in single-slot prefill-pause stderr:\n{stderr_txt}"
+        )
+        return results, ttraces
     except Exception:
         log.seek(0)
         print(log.read(), file=sys.stderr)
@@ -986,6 +1070,78 @@ def main() -> int:
                 f"STRATA_POLY_BATCH_DF2_IN_PREFILL=1 mismatch [{name}]:\n"
                 f"  got : {got_pause_rb[name]}\n  base: {pause_base[name]}"
             )
+
+        single_pause_reqs = [
+            ("single_pause_slot0", pause_reqs[0][1], 64),
+            pause_reqs[2],
+        ]
+        single_pause_base = {
+            single_pause_reqs[0][0]: run_single_baseline(
+                exe, model, single_pause_reqs[0][1], single_pause_reqs[0][2], kv_flag=kv_flag
+            ),
+            pause_reqs[2][0]: pause_base[pause_reqs[2][0]],
+        }
+        for label, s_env, expect_single_drafts in (
+            ("single_in_prefill_on", {**env_in_pf, "STRATA_POLY_BATCH_DF2_SINGLE_IN_PREFILL": "1"}, True),
+            ("single_in_prefill_default_off", env_in_pf, False),
+            (
+                "single_does_not_override_in_prefill_off",
+                {**env_on, "STRATA_POLY_BATCH_DF2_IN_PREFILL": "0", "STRATA_POLY_BATCH_DF2_SINGLE_IN_PREFILL": "1"},
+                False,
+            ),
+        ):
+            got_sp, tr_sp = run_single_slot_prefill_pause_then_resume(
+                exe, model, df2_dir, single_pause_reqs, s_env, kv_flag=kv_flag
+            )
+            for name, _, _ in single_pause_reqs:
+                assert got_sp[name] == single_pause_base[name], (
+                    f"{label} mismatch [{name}]:\n"
+                    f"  got : {got_sp[name]}\n  base: {single_pause_base[name]}"
+                )
+            single_pf_wins = []
+            multi_slot_wins = []
+            in_chunked_prefill = False
+            prefill_phase_done = False
+            for t in tr_sp:
+                kind = t.get("kind")
+                if kind == "prefill_chunk":
+                    done_tok = t.get("tokens_done", 0)
+                    tot_tok = t.get("tokens_total", 0)
+                    if not prefill_phase_done and done_tok < tot_tok:
+                        in_chunked_prefill = True
+                    elif in_chunked_prefill and done_tok >= tot_tok:
+                        prefill_phase_done = True
+                elif kind == "request_done":
+                    if in_chunked_prefill:
+                        prefill_phase_done = True
+                elif kind == "decode_window" and t.get("batch"):
+                    active = t.get("active_slots", 0)
+                    if active >= 2:
+                        if in_chunked_prefill:
+                            prefill_phase_done = True
+                            multi_slot_wins.append(t)
+                    elif (
+                        in_chunked_prefill
+                        and not prefill_phase_done
+                        and active == 1
+                        and not t.get("solo_df2")
+                    ):
+                        single_pf_wins.append(t)
+            assert single_pf_wins, (
+                f"{label}: expected non-solo active_slots=1 decode_window during chunked prefill: {tr_sp}"
+            )
+            assert multi_slot_wins, (
+                f"{label}: expected active_slots>=2 decode_window transition after slot 1 finished prefill: {tr_sp}"
+            )
+            if expect_single_drafts:
+                assert any(
+                    t.get("drafts_offered", 0) > 0 and t.get("batch_rows", 0) > t.get("steps", 0)
+                    for t in single_pf_wins
+                ), f"{label}: expected DFlash2 drafts offered in single-slot prefill decode_window: {single_pf_wins}"
+            else:
+                assert all(t.get("drafts_offered", 0) == 0 for t in single_pf_wins), (
+                    f"{label}: expected 0 drafts offered in single-slot prefill decode_window: {single_pf_wins}"
+                )
 
         # 5) Tier-aware default (unset), STRATA_METAL_AUTOTUNE=0 rollback, and explicit STRATA_POLY_BATCH_DF2=0 rollback on Metal
         shared_base_at0 = [
