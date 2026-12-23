@@ -45,10 +45,24 @@ bool q4_qsa_a10_attend(const float* q, const uint16_t* keys, const uint16_t* val
                        float* part_buf, size_t part_floats,
                        int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream);
 
+/// Opt-in gated single-sequence NVFP4-G16 QSA attend (supports out_f32, out_xh, q8_out, q8_out+out_f32, out_xh+out_f32).
+/// Returns true iff launched; false to fall back safely to existing paths.
+bool q4_qsa_a10_attend_nvfp4_try(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
+                                 const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                                 const float* qg, void* out_xh, float* out_f32, void* q8_out,
+                                 float* part_buf, size_t part_floats,
+                                 int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream);
+
 namespace metal_detail {
 
 /// Lazily compiles the 2 specialized _fexp kernels + 3 qsa_a10 merge kernels (0 B GPU alloc).
 bool qsa_a10_fexp_ready() noexcept;
+
+/// Lazily compiles the 2 NVFP4 split kernels + 3 qsa_a10 base merge kernels (0 B GPU alloc).
+bool qsa_a10_nvfp4_ready() noexcept;
+
+/// Lazily compiles the specialized NVFP4 _fexp kernel + 3 qsa_a10 base merge kernels (0 B GPU alloc).
+bool qsa_a10_nvfp4_fexp_ready() noexcept;
 
 /// Lazily compiles the 3 8-warp FP32 merge_v2 kernels (0 B GPU alloc).
 bool qsa_a10_merge_v2_ready() noexcept;
@@ -102,6 +116,22 @@ bool qsa_a10_attend_splits_for_test(const float* q, const uint16_t* keys, const 
                                     float* part_buf, size_t part_floats,
                                     int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
                                     bool fexp = true, int force_splits = 0, bool merge_v2 = false);
+
+/// Direct raw launcher for NVFP4-G16 unit parity on BOTH non-Apple10 and Apple10.
+bool qsa_a10_attend_nvfp4_raw(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
+                              const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                              const float* qg, void* out_xh, float* out_f32, void* q8_out,
+                              float* part_buf, size_t part_floats,
+                              int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
+                              bool fexp = false);
+
+/// Test-only NVFP4 launcher overriding n_splits (0 = auto) and merge_v2 (8-warp merge + high-splits).
+bool qsa_a10_attend_nvfp4_splits_for_test(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
+                                          const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                                          const float* qg, void* out_xh, float* out_f32, void* q8_out,
+                                          float* part_buf, size_t part_floats,
+                                          int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
+                                          bool fexp = true, int force_splits = 0, bool merge_v2 = false);
 
 }  // namespace metal_detail
 }  // namespace strata::poly

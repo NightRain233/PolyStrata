@@ -29369,7 +29369,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/qsa_a10.cpp",
-     "line": 1085,
+     "line": 1209,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
@@ -29402,7 +29402,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/qsa_a10.cpp",
-     "line": 1025,
+     "line": 1149,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
@@ -29423,7 +29423,7 @@
    "last_date": "",
    "status": "opt-in",
    "owner": "metal/poly",
-   "note": "Opt-in Apple10 0-TGSM 0-barrier QSA decode attention for Q8_0 and FP16 KV caches (default OFF =0; =1 enables on Apple10 when Metal optimization is enabled).",
+   "note": "Opt-in Apple10 0-TGSM 0-barrier QSA decode attention for Q8_0, FP16, and NVFP4-G16 KV caches (default OFF =0; =1 enables on Apple10 when Metal optimization is enabled).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -29435,7 +29435,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/qsa_a10.cpp",
-     "line": 1045,
+     "line": 1169,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
@@ -29456,7 +29456,7 @@
    "last_date": "",
    "status": "opt-in",
    "owner": "metal/poly",
-   "note": "Opt-in fast::exp2 online softmax variant for Q8_0 QSA decode kernels (default OFF =0; requires STRATA_METAL_QSA_A10_FAST=1).",
+   "note": "Opt-in fast::exp2 online softmax variant for Q8_0 and NVFP4-G16 QSA decode kernels (default OFF =0; requires STRATA_METAL_QSA_A10_FAST=1).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -29468,7 +29468,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/qsa_a10.cpp",
-     "line": 1065,
+     "line": 1189,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
@@ -29501,7 +29501,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/qsa_a10.cpp",
-     "line": 1126,
+     "line": 1250,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
@@ -29778,7 +29778,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/qsa_a10.cpp",
-     "line": 1104,
+     "line": 1228,
      "backend": "metal",
      "fn": "getenv"
     }

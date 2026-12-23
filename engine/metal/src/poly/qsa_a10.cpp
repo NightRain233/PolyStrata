@@ -38,6 +38,27 @@ constexpr const char* kFexpQsaA10Kernels[] = {
     "q4_qsa_a10_merge_gate_q8",
 };
 
+constexpr const char* kNvfp4QsaA10Kernels[] = {
+    "q4_qsa_a10_attend_split_nvfp4_full4",
+    "q4_qsa_a10_attend_split_nvfp4_gen",
+    "q4_qsa_a10_merge_f32",
+    "q4_qsa_a10_merge_gate_half",
+    "q4_qsa_a10_merge_gate_q8",
+};
+
+constexpr const char* kNvfp4FexpQsaA10Kernels[] = {
+    "q4_qsa_a10_attend_split_nvfp4_full4_fexp",
+    "q4_qsa_a10_merge_f32",
+    "q4_qsa_a10_merge_gate_half",
+    "q4_qsa_a10_merge_gate_q8",
+};
+
+enum class QsaA10KvFmt {
+    F16 = 0,
+    Q8 = 1,
+    Nvfp4 = 2,
+};
+
 constexpr const char* kMergeV2Kernels[] = {
     "q4_qsa_a10_merge_f32_w8",
     "q4_qsa_a10_merge_gate_half_w8",
@@ -397,6 +418,42 @@ bool qsa_a10_fexp_ready() noexcept {
     return ok;
 }
 
+bool qsa_a10_nvfp4_ready() noexcept {
+    static const bool ok = [] {
+        try {
+            const auto& src = qsa_a10_source();
+            std::string err;
+            for (const char* k : kNvfp4QsaA10Kernels) {
+                if (strata::poly::metal_detail::pipeline(kLibName, src.c_str(), k, err, /*fast_math=*/false) == nullptr) {
+                    return false;
+                }
+            }
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }();
+    return ok;
+}
+
+bool qsa_a10_nvfp4_fexp_ready() noexcept {
+    static const bool ok = [] {
+        try {
+            const auto& src = qsa_a10_source();
+            std::string err;
+            for (const char* k : kNvfp4FexpQsaA10Kernels) {
+                if (strata::poly::metal_detail::pipeline(kLibName, src.c_str(), k, err, /*fast_math=*/false) == nullptr) {
+                    return false;
+                }
+            }
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }();
+    return ok;
+}
+
 bool qsa_a10_merge_v2_ready() noexcept {
     static const bool ok = [] {
         try {
@@ -640,32 +697,39 @@ bool qsa_a10_score_shared_pfx_raw(const float* idx_q, const QsaA10SharedPfxScore
     return true;
 }
 
-bool qsa_a10_attend_splits_for_test(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
-                                    const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
-                                    const float* qg, void* out_xh, float* out_f32, void* q8_out,
-                                    float* part_buf, size_t part_floats,
-                                    int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
-                                    bool fexp, int force_splits, bool merge_v2) {
+static bool qsa_a10_attend_impl(QsaA10KvFmt fmt,
+                                const float* q,
+                                const void* k_data, const void* k_scales, uint64_t k_cs_in,
+                                const void* v_data, const void* v_scales, uint64_t v_cs_in,
+                                const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                                const float* qg, void* out_xh, float* out_f32, void* q8_out,
+                                float* part_buf, size_t part_floats,
+                                int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
+                                bool fexp, int force_splits, bool merge_v2) {
     bool want_xh = false, want_q8 = false, want_f32 = false;
     if (!check_common_guards(q, sel_ids, sel_count, qg, out_xh, out_f32, q8_out, part_buf,
                              dim, n_head, n_kv, rows, sel_cap, want_xh, want_q8, want_f32)) {
         return false;
     }
 
-    const bool is_q8 = (kq8.codes != nullptr && vq8.codes != nullptr);
     uint64_t k_cs = 0;
     uint64_t v_cs = 0;
-    if (is_q8) {
-        if (!kq8.scales || !vq8.scales) return false;
-        if (((uintptr_t(kq8.codes) | uintptr_t(vq8.codes)) & 7u) != 0u) return false;
-        if (((uintptr_t(kq8.scales) | uintptr_t(vq8.scales)) & 1u) != 0u) return false;
-        k_cs = kq8.rs ? kq8.rs : uint64_t(n_kv) * 256ULL;
-        v_cs = vq8.rs ? vq8.rs : uint64_t(n_kv) * 256ULL;
+    if (fmt == QsaA10KvFmt::Q8) {
+        if (!k_data || !v_data || !k_scales || !v_scales) return false;
+        if (((uintptr_t(k_data) | uintptr_t(v_data)) & 7u) != 0u) return false;
+        if (((uintptr_t(k_scales) | uintptr_t(v_scales)) & 1u) != 0u) return false;
+        k_cs = k_cs_in ? k_cs_in : uint64_t(n_kv) * 256ULL;
+        v_cs = v_cs_in ? v_cs_in : uint64_t(n_kv) * 256ULL;
         if (((k_cs & 31ULL) != 0ULL) || ((v_cs & 31ULL) != 0ULL)) return false;
         if (k_cs < uint64_t(n_kv) * 256ULL || v_cs < uint64_t(n_kv) * 256ULL) return false;
+    } else if (fmt == QsaA10KvFmt::Nvfp4) {
+        if (!k_data || !v_data) return false;
+        if (((uintptr_t(k_data) | uintptr_t(v_data)) & 3u) != 0u) return false;
+        k_cs = uint64_t(n_kv) * 144ULL;
+        v_cs = uint64_t(n_kv) * 144ULL;
     } else {
-        if (!keys || !vals) return false;
-        if (((uintptr_t(keys) | uintptr_t(vals)) & 7u) != 0u) return false;
+        if (!k_data || !v_data) return false;
+        if (((uintptr_t(k_data) | uintptr_t(v_data)) & 7u) != 0u) return false;
     }
 
     const int gpu_cores = std::max(1, hw_topo().gpu_cores);
@@ -677,8 +741,11 @@ bool qsa_a10_attend_splits_for_test(const float* q, const uint16_t* keys, const 
     const int n_gqa = (G + 3) / 4;
     const bool full4 = ((G & 3) == 0);
     const bool merge_v2_on = merge_v2 && qsa_a10_merge_v2_ready();
-    const bool use_fexp = fexp && is_q8 && full4 && (ring == 0) && qsa_a10_fexp_ready();
-    if (!use_fexp && !qsa_a10_ready()) return false;
+    const bool use_fexp = fexp && full4 && (ring == 0) &&
+        ((fmt == QsaA10KvFmt::Q8 && qsa_a10_fexp_ready()) ||
+         (fmt == QsaA10KvFmt::Nvfp4 && qsa_a10_nvfp4_fexp_ready()));
+    const bool base_ready = (fmt == QsaA10KvFmt::Nvfp4) ? qsa_a10_nvfp4_ready() : qsa_a10_ready();
+    if (!use_fexp && !base_ready) return false;
 
     int n_splits = 0;
     if (force_splits > 0) {
@@ -701,10 +768,10 @@ bool qsa_a10_attend_splits_for_test(const float* q, const uint16_t* keys, const 
 
     QsaA10SplitArgs a{};
     a.q = q;
-    a.k_data = is_q8 ? static_cast<const void*>(kq8.codes) : static_cast<const void*>(keys);
-    a.k_scales = is_q8 ? static_cast<const void*>(kq8.scales) : nullptr;
-    a.v_data = is_q8 ? static_cast<const void*>(vq8.codes) : static_cast<const void*>(vals);
-    a.v_scales = is_q8 ? static_cast<const void*>(vq8.scales) : nullptr;
+    a.k_data = k_data;
+    a.k_scales = (fmt == QsaA10KvFmt::Q8) ? k_scales : nullptr;
+    a.v_data = v_data;
+    a.v_scales = (fmt == QsaA10KvFmt::Q8) ? v_scales : nullptr;
     a.sel_ids = sel_ids;
     a.sel_count = sel_count;
     a.part_acc = part_acc;
@@ -727,8 +794,11 @@ bool qsa_a10_attend_splits_for_test(const float* q, const uint16_t* keys, const 
     const size_t ml_b = 4ULL * ml_floats;
 
     if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        const uint64_t kv_b = is_q8 ? (2ULL * uint64_t(sel_cap) * uint64_t(n_kv) * 272ULL)
-                                    : (4ULL * uint64_t(sel_cap) * uint64_t(n_kv) * 256ULL);
+        const uint64_t kv_b = (fmt == QsaA10KvFmt::Q8)
+            ? (2ULL * uint64_t(sel_cap) * uint64_t(n_kv) * 272ULL)
+            : (fmt == QsaA10KvFmt::Nvfp4)
+                  ? (2ULL * uint64_t(sel_cap) * uint64_t(n_kv) * 144ULL)
+                  : (4ULL * uint64_t(sel_cap) * uint64_t(n_kv) * 256ULL);
         gpu::metal::prof_push_hint({gpu::metal::ProfCat::Attention,
                                     q_b + ids_b + cnt_b + acc_b + 2ULL * ml_b + kv_b,
                                     4ULL * uint64_t(rows) * uint64_t(n_head) * uint64_t(sel_cap) * 256ULL});
@@ -741,7 +811,7 @@ bool qsa_a10_attend_splits_for_test(const float* q, const uint16_t* keys, const 
     refs[nr] = q;         modes[nr] = gpu::metal::Access::R; sizes[nr++] = q_b;
     refs[nr] = a.k_data;  modes[nr] = gpu::metal::Access::R; sizes[nr++] = 0ULL;
     refs[nr] = a.v_data;  modes[nr] = gpu::metal::Access::R; sizes[nr++] = 0ULL;
-    if (is_q8) {
+    if (fmt == QsaA10KvFmt::Q8) {
         refs[nr] = a.k_scales; modes[nr] = gpu::metal::Access::R; sizes[nr++] = 0ULL;
         refs[nr] = a.v_scales; modes[nr] = gpu::metal::Access::R; sizes[nr++] = 0ULL;
     }
@@ -751,11 +821,16 @@ bool qsa_a10_attend_splits_for_test(const float* q, const uint16_t* keys, const 
     refs[nr] = part_m;    modes[nr] = gpu::metal::Access::W; sizes[nr++] = ml_b;
     refs[nr] = part_l;    modes[nr] = gpu::metal::Access::W; sizes[nr++] = ml_b;
 
-    const char* ksplit = use_fexp
-        ? "q4_qsa_a10_attend_split_q8_full4_fexp"
-        : (is_q8
-               ? (full4 ? "q4_qsa_a10_attend_split_q8_full4" : "q4_qsa_a10_attend_split_q8_gen")
-               : (full4 ? "q4_qsa_a10_attend_split_f16_full4" : "q4_qsa_a10_attend_split_f16_gen"));
+    const char* ksplit = nullptr;
+    if (fmt == QsaA10KvFmt::Q8) {
+        ksplit = use_fexp ? "q4_qsa_a10_attend_split_q8_full4_fexp"
+                          : (full4 ? "q4_qsa_a10_attend_split_q8_full4" : "q4_qsa_a10_attend_split_q8_gen");
+    } else if (fmt == QsaA10KvFmt::Nvfp4) {
+        ksplit = use_fexp ? "q4_qsa_a10_attend_split_nvfp4_full4_fexp"
+                          : (full4 ? "q4_qsa_a10_attend_split_nvfp4_full4" : "q4_qsa_a10_attend_split_nvfp4_gen");
+    } else {
+        ksplit = full4 ? "q4_qsa_a10_attend_split_f16_full4" : "q4_qsa_a10_attend_split_f16_gen";
+    }
 
     dispatch(kLibName, qsa_a10_source(), ksplit, a, stream,
              {uint32_t(rows), uint32_t(n_kv), uint32_t(n_splits)}, uint32_t(32 * n_gqa),
@@ -765,6 +840,54 @@ bool qsa_a10_attend_splits_for_test(const float* q, const uint16_t* keys, const 
                          qg, out_xh, out_f32, q8_out, want_xh, want_q8,
                          n_splits, n_head, rows, stream, merge_v2_on);
     return true;
+}
+
+bool qsa_a10_attend_splits_for_test(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
+                                    const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                                    const float* qg, void* out_xh, float* out_f32, void* q8_out,
+                                    float* part_buf, size_t part_floats,
+                                    int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
+                                    bool fexp, int force_splits, bool merge_v2) {
+    const bool is_q8 = (kq8.codes != nullptr && vq8.codes != nullptr);
+    return qsa_a10_attend_impl(
+        is_q8 ? QsaA10KvFmt::Q8 : QsaA10KvFmt::F16,
+        q,
+        is_q8 ? static_cast<const void*>(kq8.codes) : static_cast<const void*>(keys),
+        is_q8 ? static_cast<const void*>(kq8.scales) : nullptr,
+        is_q8 ? kq8.rs : 0ULL,
+        is_q8 ? static_cast<const void*>(vq8.codes) : static_cast<const void*>(vals),
+        is_q8 ? static_cast<const void*>(vq8.scales) : nullptr,
+        is_q8 ? vq8.rs : 0ULL,
+        sel_ids, sel_cap, sel_count, qg, out_xh, out_f32, q8_out,
+        part_buf, part_floats, dim, n_head, n_kv, rows, scale, ring, stream,
+        fexp, force_splits, merge_v2);
+}
+
+bool qsa_a10_attend_nvfp4_splits_for_test(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
+                                          const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                                          const float* qg, void* out_xh, float* out_f32, void* q8_out,
+                                          float* part_buf, size_t part_floats,
+                                          int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
+                                          bool fexp, int force_splits, bool merge_v2) {
+    return qsa_a10_attend_impl(
+        QsaA10KvFmt::Nvfp4,
+        q, k_nvfp4, nullptr, 0ULL, v_nvfp4, nullptr, 0ULL,
+        sel_ids, sel_cap, sel_count, qg, out_xh, out_f32, q8_out,
+        part_buf, part_floats, dim, n_head, n_kv, rows, scale, ring, stream,
+        fexp, force_splits, merge_v2);
+}
+
+bool qsa_a10_attend_nvfp4_raw(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
+                              const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                              const float* qg, void* out_xh, float* out_f32, void* q8_out,
+                              float* part_buf, size_t part_floats,
+                              int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
+                              bool fexp) {
+    return qsa_a10_attend_nvfp4_splits_for_test(
+        q, k_nvfp4, v_nvfp4, sel_ids, sel_cap, sel_count,
+        qg, out_xh, out_f32, q8_out, part_buf, part_floats,
+        dim, n_head, n_kv, rows, scale, ring, stream, fexp,
+        /*force_splits=*/0, metal_qsa_a10_merge_v2_enabled());
 }
 
 bool qsa_a10_attend_raw(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
@@ -1138,7 +1261,11 @@ void q4_qsa_a10_warm_pipelines() {
     }
     if (!metal_qsa_a10_fast_enabled()) return;
     (void) qsa_a10_ready();
-    if (metal_qsa_a10_fexp_enabled()) (void) metal_detail::qsa_a10_fexp_ready();
+    (void) metal_detail::qsa_a10_nvfp4_ready();
+    if (metal_qsa_a10_fexp_enabled()) {
+        (void) metal_detail::qsa_a10_fexp_ready();
+        (void) metal_detail::qsa_a10_nvfp4_fexp_ready();
+    }
     if (metal_qsa_a10_merge_v2_enabled()) (void) metal_detail::qsa_a10_merge_v2_ready();
     if (metal_qsa_a10_cow_enabled()) {
         (void) metal_detail::qsa_a10_cow_ready();
@@ -1164,6 +1291,19 @@ bool q4_qsa_a10_attend(const float* q, const uint16_t* keys, const uint16_t* val
     if (!metal_qsa_a10_fast_enabled()) return false;
     return metal_detail::qsa_a10_attend_raw(
         q, keys, vals, kq8, vq8, sel_ids, sel_cap, sel_count,
+        qg, out_xh, out_f32, q8_out, part_buf, part_floats,
+        dim, n_head, n_kv, rows, scale, ring, stream,
+        metal_qsa_a10_fexp_enabled());
+}
+
+bool q4_qsa_a10_attend_nvfp4_try(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
+                                 const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                                 const float* qg, void* out_xh, float* out_f32, void* q8_out,
+                                 float* part_buf, size_t part_floats,
+                                 int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream) {
+    if (!metal_qsa_a10_fast_enabled()) return false;
+    return metal_detail::qsa_a10_attend_nvfp4_raw(
+        q, k_nvfp4, v_nvfp4, sel_ids, sel_cap, sel_count,
         qg, out_xh, out_f32, q8_out, part_buf, part_floats,
         dim, n_head, n_kv, rows, scale, ring, stream,
         metal_qsa_a10_fexp_enabled());

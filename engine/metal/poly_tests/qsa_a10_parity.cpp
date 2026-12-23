@@ -9,11 +9,13 @@
 #include "../src/poly/launch.hpp"
 #include "../src/poly/qsa_a10.hpp"
 #include "qwen4_kernels.hpp"
+#include "qwen4_kv_nvfp4.hpp"
 #include "strata/gpu/metal.hpp"
 
 #include "ggml.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -41,6 +43,8 @@ constexpr const char* kSimtPipelines[] = {
     "q4_qsa_a10_attend_split_q8_gen",
     "q4_qsa_a10_attend_split_f16_full4",
     "q4_qsa_a10_attend_split_f16_gen",
+    "q4_qsa_a10_attend_split_nvfp4_full4",
+    "q4_qsa_a10_attend_split_nvfp4_gen",
     "q4_qsa_a10_attend_seqs_split_q8_full4",
     "q4_qsa_a10_attend_seqs_split_q8_gen",
     "q4_qsa_a10_attend_seqs_split_f16_full4",
@@ -49,6 +53,7 @@ constexpr const char* kSimtPipelines[] = {
     "q4_qsa_a10_merge_gate_half",
     "q4_qsa_a10_merge_gate_q8",
     "q4_qsa_a10_attend_split_q8_full4_fexp",
+    "q4_qsa_a10_attend_split_nvfp4_full4_fexp",
     "q4_qsa_a10_attend_seqs_split_q8_full4_fexp",
     "q4_qsa_a10_merge_f32_w8",
     "q4_qsa_a10_merge_gate_half_w8",
@@ -77,16 +82,28 @@ struct HostKvPool {
     int n_cells = 0;
     int n_kv = 0;
     bool is_q8 = true;
+    bool is_nvfp4 = false;
     size_t k_cs = 0;
     size_t v_cs = 0;
+    size_t nvfp4_rb = 0;
     std::vector<int8_t> k_codes;
     std::vector<uint16_t> k_scales;
     std::vector<int8_t> v_codes;
     std::vector<uint16_t> v_scales;
     std::vector<uint16_t> k_f16;
     std::vector<uint16_t> v_f16;
+    std::vector<uint8_t> k_nvfp4;
+    std::vector<uint8_t> v_nvfp4;
 
     double get_k(int row, int kvh, int d) const {
+        if (is_nvfp4) {
+            const size_t hb = p::kv_nvfp4_bytes_per_head(kDim);
+            const uint8_t* base = k_nvfp4.data() + size_t(row) * nvfp4_rb + size_t(kvh) * hb;
+            const uint8_t byte = base[size_t(d >> 1)];
+            const uint8_t nib = (d & 1) ? (byte >> 4) : (byte & 0xFu);
+            const float sf = p::kv_nvfp4_ue4m3_to_f32(base[128u + size_t(d >> 4)]);
+            return double(p::kv_nvfp4_e2m1_to_f32(nib)) * double(sf);
+        }
         if (is_q8) {
             const size_t k_ss = k_cs >> 5;
             const int8_t c = k_codes[size_t(row) * k_cs + size_t(kvh * kDim + d)];
@@ -97,6 +114,14 @@ struct HostKvPool {
     }
 
     double get_v(int row, int kvh, int d) const {
+        if (is_nvfp4) {
+            const size_t hb = p::kv_nvfp4_bytes_per_head(kDim);
+            const uint8_t* base = v_nvfp4.data() + size_t(row) * nvfp4_rb + size_t(kvh) * hb;
+            const uint8_t byte = base[size_t(d >> 1)];
+            const uint8_t nib = (d & 1) ? (byte >> 4) : (byte & 0xFu);
+            const float sf = p::kv_nvfp4_ue4m3_to_f32(base[128u + size_t(d >> 4)]);
+            return double(p::kv_nvfp4_e2m1_to_f32(nib)) * double(sf);
+        }
         if (is_q8) {
             const size_t v_ss = v_cs >> 5;
             const int8_t c = v_codes[size_t(row) * v_cs + size_t(kvh * kDim + d)];
@@ -106,6 +131,43 @@ struct HostKvPool {
         return double(ggml_fp16_to_fp32(v_f16[(size_t(row) * size_t(n_kv) + size_t(kvh)) * size_t(kDim) + size_t(d)]));
     }
 };
+
+HostKvPool make_nvfp4_pool(int n_cells, int n_kv, std::mt19937& rng, float val_scale = 0.7f) {
+    HostKvPool kv;
+    kv.n_cells = n_cells;
+    kv.n_kv = n_kv;
+    kv.is_q8 = false;
+    kv.is_nvfp4 = true;
+    const size_t hb = p::kv_nvfp4_bytes_per_head(kDim);
+    kv.nvfp4_rb = p::kv_nvfp4_bytes_per_row(n_kv, kDim);
+    kv.k_nvfp4.assign(size_t(n_cells) * kv.nvfp4_rb, uint8_t(0));
+    kv.v_nvfp4.assign(size_t(n_cells) * kv.nvfp4_rb, uint8_t(0));
+    std::uniform_real_distribution<float> fdist(-val_scale, val_scale);
+    std::vector<float> tmp(kDim, 0.0f);
+    for (int r = 0; r < n_cells; ++r) {
+        for (int h = 0; h < n_kv; ++h) {
+            for (int d = 0; d < kDim; ++d) tmp[d] = fdist(rng);
+            p::kv_nvfp4_quantize_head_host(
+                tmp.data(), kDim, kv.k_nvfp4.data() + size_t(r) * kv.nvfp4_rb + size_t(h) * hb);
+            for (int d = 0; d < kDim; ++d) tmp[d] = fdist(rng);
+            p::kv_nvfp4_quantize_head_host(
+                tmp.data(), kDim, kv.v_nvfp4.data() + size_t(r) * kv.nvfp4_rb + size_t(h) * hb);
+        }
+    }
+    // Inject edge-case UE4M3 scale bytes into cell 0 (zero, min subnormal, max subnormal, min normal, NaN, negative).
+    if (n_cells > 0) {
+        const uint8_t edge_sc[6] = {0x00u, 0x01u, 0x07u, 0x08u, 0x7Fu, 0x80u};
+        for (int h = 0; h < n_kv; ++h) {
+            uint8_t* kp = kv.k_nvfp4.data() + size_t(h) * hb;
+            uint8_t* vp = kv.v_nvfp4.data() + size_t(h) * hb;
+            for (int g = 0; g < 6; ++g) {
+                kp[128u + size_t(g)] = edge_sc[g];
+                vp[128u + size_t(g)] = edge_sc[5 - g];
+            }
+        }
+    }
+    return kv;
+}
 
 HostKvPool make_kv_pool(int n_cells, int n_kv, bool is_q8, std::mt19937& rng,
                         size_t extra_k_stride = 0, size_t extra_v_stride = 0, float val_scale = 0.7f) {
@@ -204,16 +266,19 @@ std::vector<float> cpu_ref_attend(const std::vector<float>& q, const HostKvPool&
             double mx = -std::numeric_limits<double>::infinity();
             for (int j = 0; j < cnt; ++j) {
                 int cell = sel_ids[size_t(r) * size_t(sel_cap) + size_t(j)];
+                if (cell < 0) continue;
                 if (ring > 0) cell %= ring;
                 double dot = 0.0;
                 for (int d = 0; d < kDim; ++d) dot += double(qp[d]) * kv.get_k(cell, kvh, d);
                 scores[j] = dot * double(scale);
                 mx = std::max(mx, scores[j]);
             }
+            if (!std::isfinite(mx)) continue;
             double denom = 0.0;
             std::vector<double> acc(kDim, 0.0);
             for (int j = 0; j < cnt; ++j) {
                 int cell = sel_ids[size_t(r) * size_t(sel_cap) + size_t(j)];
+                if (cell < 0) continue;
                 if (ring > 0) cell %= ring;
                 const double w = std::exp(scores[j] - mx);
                 denom += w;
@@ -444,6 +509,10 @@ int test_policy_and_guards(g::Stream s, bool is_a10) {
                                    nullptr, nullptr, nullptr, nullptr, nullptr, 0,
                                    256, 16, 2, 1, 1.0f, 0, s),
            "attend_raw null pointers must return false");
+    expect(!md::qsa_a10_attend_nvfp4_raw(nullptr, nullptr, nullptr, nullptr, 64, nullptr,
+                                         nullptr, nullptr, nullptr, nullptr, nullptr, 0,
+                                         256, 16, 2, 1, 1.0f, 0, s),
+           "attend_nvfp4_raw null pointers must return false");
     p::Q4MetalKvSeqs empty_seqs{};
     expect(!md::qsa_a10_attend_seqs_raw(nullptr, empty_seqs, nullptr, 64, nullptr,
                                         nullptr, nullptr, nullptr, nullptr, nullptr, 0,
@@ -467,6 +536,14 @@ int test_pipeline_compile() {
     }
     if (!md::qsa_a10_fexp_ready()) {
         std::printf("FAIL compile: qsa_a10_fexp_ready() returned false\n");
+        ++bad;
+    }
+    if (!md::qsa_a10_nvfp4_ready()) {
+        std::printf("FAIL compile: qsa_a10_nvfp4_ready() returned false\n");
+        ++bad;
+    }
+    if (!md::qsa_a10_nvfp4_fexp_ready()) {
+        std::printf("FAIL compile: qsa_a10_nvfp4_fexp_ready() returned false\n");
         ++bad;
     }
     if (!md::qsa_a10_merge_v2_ready()) {
@@ -636,6 +713,605 @@ int test_single_seq_parity(g::Stream s, std::mt19937& rng) {
         }
     }
     std::printf("single_seq_parity (+fexp +merge_v2): %s\n", bad ? "FAIL" : "OK");
+    return bad;
+}
+
+int test_nvfp4_parity_and_guards(g::Stream s, std::mt19937& rng) {
+    int bad = 0;
+    const float scale = 1.0f / std::sqrt(float(kDim));
+    const int sel_cap = 2052;
+    const int n_cells = 320;
+    const size_t part_floats = size_t(16) * 16u * 64u * size_t(kDim + 2);
+    Buffer d_part(part_floats * sizeof(float));
+
+    // Negative guards: misaligned k_nvfp4 / v_nvfp4 (2B offset) and part_floats too small.
+    {
+        const int n_head = 16, n_kv = 2, rows = 1;
+        const size_t rb = p::kv_nvfp4_bytes_per_row(n_kv, kDim);
+        Buffer d_k(rb * 8u + 16u), d_v(rb * 8u + 16u);
+        Buffer d_q(size_t(n_head) * size_t(kDim) * sizeof(float));
+        Buffer d_out(size_t(n_head) * size_t(kDim) * sizeof(float));
+        Buffer d_ids(size_t(sel_cap) * sizeof(int32_t));
+        Buffer d_cnt(sizeof(int32_t));
+        const size_t per_split = size_t(rows) * size_t(n_head) * size_t(kDim + 2);
+        auto* k_mis = d_k.as<uint8_t>() + 2;
+        auto* v_mis = d_v.as<uint8_t>() + 2;
+        if (md::qsa_a10_attend_nvfp4_raw(d_q.as<float>(), k_mis, d_v.as<uint8_t>(),
+                                         d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                                         nullptr, nullptr, d_out.as<float>(), nullptr,
+                                         d_part.as<float>(), part_floats,
+                                         kDim, n_head, n_kv, rows, scale, 0, s)) {
+            std::printf("FAIL nvfp4 guard: 2B-misaligned k_nvfp4 must return false\n");
+            ++bad;
+        }
+        if (md::qsa_a10_attend_nvfp4_raw(d_q.as<float>(), d_k.as<uint8_t>(), v_mis,
+                                         d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                                         nullptr, nullptr, d_out.as<float>(), nullptr,
+                                         d_part.as<float>(), part_floats,
+                                         kDim, n_head, n_kv, rows, scale, 0, s)) {
+            std::printf("FAIL nvfp4 guard: 2B-misaligned v_nvfp4 must return false\n");
+            ++bad;
+        }
+        if (md::qsa_a10_attend_nvfp4_raw(d_q.as<float>(), d_k.as<uint8_t>(), d_v.as<uint8_t>(),
+                                         d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                                         nullptr, nullptr, d_out.as<float>(), nullptr,
+                                         d_part.as<float>(), per_split - 1u,
+                                         kDim, n_head, n_kv, rows, scale, 0, s)) {
+            std::printf("FAIL nvfp4 guard: part_floats < per_split must return false\n");
+            ++bad;
+        }
+        if (md::qsa_a10_attend_nvfp4_raw(d_q.as<float>(), d_k.as<uint8_t>(), d_v.as<uint8_t>(),
+                                         d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                                         nullptr, nullptr, d_out.as<float>(), nullptr,
+                                         d_part.as<float>(), 0u,
+                                         kDim, n_head, n_kv, rows, scale, 0, s)) {
+            std::printf("FAIL nvfp4 guard: part_floats == 0 must return false\n");
+            ++bad;
+        }
+    }
+
+    struct GeomCase {
+        int n_head;
+        int n_kv;
+        bool full_rows;
+    };
+    const GeomCase geoms[] = {
+        {16, 2, true},   // G=8 (Qwen4, full4)
+        {8, 2, false},   // G=4 (full4)
+        {12, 2, false},  // G=6 (gen)
+        {2, 2, false},   // G=1 (gen)
+    };
+    const int ring_cases[] = {0, 200};
+    const int q4_rows[] = {1, 2, 4, 8, 16};
+    const int gen_rows[] = {1, 4};
+
+    for (const GeomCase& gc : geoms) {
+        const int n_head = gc.n_head;
+        const int n_kv = gc.n_kv;
+        const int G = n_head / n_kv;
+        const int d_inner = n_head * kDim;
+        HostKvPool hkv = make_nvfp4_pool(n_cells, n_kv, rng);
+        Buffer d_k(hkv.k_nvfp4.size());
+        d_k.put(hkv.k_nvfp4.data(), hkv.k_nvfp4.size());
+        Buffer d_v(hkv.v_nvfp4.size());
+        d_v.put(hkv.v_nvfp4.data(), hkv.v_nvfp4.size());
+
+        const int* row_ptr = gc.full_rows ? q4_rows : gen_rows;
+        const int n_row_cases = gc.full_rows ? 5 : 2;
+
+        for (int ring : ring_cases) {
+            for (int ri = 0; ri < n_row_cases; ++ri) {
+                const int rows = row_ptr[ri];
+                std::vector<float> h_q = rand_vec(size_t(rows) * size_t(d_inner), rng, -0.5f, 0.5f);
+                std::vector<float> h_qg = rand_vec(size_t(rows) * size_t(2 * d_inner), rng, -1.5f, 1.5f);
+                std::vector<int32_t> h_cnt(static_cast<size_t>(rows), 0);
+                std::vector<int32_t> h_ids(size_t(rows) * size_t(sel_cap), 0);
+                const int edge_cnts[] = {0, 1, 3, 4, 5, 7, 64, 255, 513, 2052};
+                const int max_id = (ring > 0) ? (ring * 2 - 1) : (n_cells - 1);
+                std::uniform_int_distribution<int> id_dist(0, max_id);
+
+                for (int r = 0; r < rows; ++r) {
+                    const int cnt = edge_cnts[(r + rows + ring) % 10];
+                    h_cnt[r] = cnt;
+                    for (int j = 0; j < cnt; ++j) {
+                        h_ids[size_t(r) * size_t(sel_cap) + size_t(j)] = id_dist(rng);
+                    }
+                    // Ensure cell 0 (edge-case UE4M3 scales) is exercised.
+                    if (cnt >= 1 && r == 0) {
+                        h_ids[0] = 0;
+                    }
+                    // Inject negative sentinels: all-neg block of 4, mixed single neg, and tail neg.
+                    if (cnt >= 16) {
+                        h_ids[size_t(r) * size_t(sel_cap) + 4u] = -1;
+                        h_ids[size_t(r) * size_t(sel_cap) + 5u] = -1;
+                        h_ids[size_t(r) * size_t(sel_cap) + 6u] = -1;
+                        h_ids[size_t(r) * size_t(sel_cap) + 7u] = -1;
+                        h_ids[size_t(r) * size_t(sel_cap) + 9u] = -1;
+                        h_ids[size_t(r) * size_t(sel_cap) + size_t(cnt - 1)] = -1;
+                    }
+                }
+                // Make one row entirely negative sentinels when rows >= 4 (must yield exact zeros).
+                if (rows >= 4) {
+                    h_cnt[rows - 1] = 11;
+                    for (int j = 0; j < 11; ++j) {
+                        h_ids[size_t(rows - 1) * size_t(sel_cap) + size_t(j)] = -1;
+                    }
+                }
+
+                Buffer d_q(h_q);
+                Buffer d_qg(h_qg);
+                Buffer d_ids(h_ids.size() * sizeof(int32_t));
+                d_ids.put(h_ids.data(), h_ids.size() * sizeof(int32_t));
+                Buffer d_cnt(h_cnt.size() * sizeof(int32_t));
+                d_cnt.put(h_cnt.data(), h_cnt.size() * sizeof(int32_t));
+
+                const std::vector<float> ref_f32 =
+                    cpu_ref_attend(h_q, hkv, h_ids, sel_cap, h_cnt, n_head, n_kv, rows, scale, ring);
+                const std::vector<float> ref_gated = apply_gate_ref(ref_f32, h_qg, rows, n_head);
+
+                const size_t out_n = size_t(rows) * size_t(d_inner);
+                const size_t q8_b = size_t(rows) * q8_1_row_bytes(d_inner);
+                Buffer d_out_f32(out_n * sizeof(float));
+                Buffer d_out_xh(out_n * sizeof(uint16_t));
+                Buffer d_out_q8(q8_b);
+                ck(g::memset_device(d_out_f32.ptr, 0xFF, out_n * sizeof(float)));
+                ck(g::memset_device(d_out_xh.ptr, 0xFF, out_n * sizeof(uint16_t)));
+                ck(g::memset_device(d_out_q8.ptr, 0xFF, q8_b));
+
+                bool ok1 = md::qsa_a10_attend_nvfp4_raw(
+                    d_q.as<float>(), d_k.as<uint8_t>(), d_v.as<uint8_t>(),
+                    d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                    nullptr, nullptr, d_out_f32.as<float>(), nullptr,
+                    d_part.as<float>(), part_floats, kDim, n_head, n_kv, rows, scale, ring, s, /*fexp=*/false);
+                bool ok2 = md::qsa_a10_attend_nvfp4_raw(
+                    d_q.as<float>(), d_k.as<uint8_t>(), d_v.as<uint8_t>(),
+                    d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                    d_qg.as<float>(), d_out_xh.ptr, nullptr, nullptr,
+                    d_part.as<float>(), part_floats, kDim, n_head, n_kv, rows, scale, ring, s, /*fexp=*/false);
+                bool ok3 = md::qsa_a10_attend_nvfp4_raw(
+                    d_q.as<float>(), d_k.as<uint8_t>(), d_v.as<uint8_t>(),
+                    d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                    d_qg.as<float>(), nullptr, nullptr, d_out_q8.ptr,
+                    d_part.as<float>(), part_floats, kDim, n_head, n_kv, rows, scale, ring, s, /*fexp=*/false);
+                if (!ok1 || !ok2 || !ok3) {
+                    std::printf("FAIL nvfp4 launch (G=%d ring=%d M=%d)\n", G, ring, rows);
+                    ++bad;
+                    continue;
+                }
+                ck(g::stream_synchronize(s));
+
+                auto got_f32 = d_out_f32.read<float>(out_n);
+                auto got_xh_u16 = d_out_xh.read<uint16_t>(out_n);
+                std::vector<float> got_xh(out_n);
+                for (size_t i = 0; i < out_n; ++i) got_xh[i] = ggml_fp16_to_fp32(got_xh_u16[i]);
+                auto got_q8 = decode_q8_1_rows(d_out_q8.read<uint8_t>(q8_b), rows, d_inner);
+
+                char lbl[128];
+                std::snprintf(lbl, sizeof lbl, "nvfp4_f32(G=%d,ring=%d,M=%d)", G, ring, rows);
+                bad += check_rel(got_f32, ref_f32, 3e-4f, lbl);
+                std::snprintf(lbl, sizeof lbl, "nvfp4_xh(G=%d,ring=%d,M=%d)", G, ring, rows);
+                bad += check_rel(got_xh, ref_gated, 2e-3f, lbl);
+                std::snprintf(lbl, sizeof lbl, "nvfp4_q8(G=%d,ring=%d,M=%d)", G, ring, rows);
+                bad += check_rel(got_q8, ref_gated, 2.5e-2f, lbl);
+
+                // Fused gate_q8 + out_f32 path
+                ck(g::memset_device(d_out_f32.ptr, 0xFF, out_n * sizeof(float)));
+                ck(g::memset_device(d_out_q8.ptr, 0xFF, q8_b));
+                if (!md::qsa_a10_attend_nvfp4_raw(
+                        d_q.as<float>(), d_k.as<uint8_t>(), d_v.as<uint8_t>(),
+                        d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                        d_qg.as<float>(), nullptr, d_out_f32.as<float>(), d_out_q8.ptr,
+                        d_part.as<float>(), part_floats, kDim, n_head, n_kv, rows, scale, ring, s, /*fexp=*/false)) {
+                    std::printf("FAIL nvfp4 fused q8+f32 launch (G=%d ring=%d M=%d)\n", G, ring, rows);
+                    ++bad;
+                    continue;
+                }
+                ck(g::stream_synchronize(s));
+                auto fused_f32 = d_out_f32.read<float>(out_n);
+                auto fused_q8 = decode_q8_1_rows(d_out_q8.read<uint8_t>(q8_b), rows, d_inner);
+                std::snprintf(lbl, sizeof lbl, "nvfp4_fused_f32(G=%d,ring=%d,M=%d)", G, ring, rows);
+                bad += check_rel(fused_f32, ref_f32, 3e-4f, lbl);
+                std::snprintf(lbl, sizeof lbl, "nvfp4_fused_q8(G=%d,ring=%d,M=%d)", G, ring, rows);
+                bad += check_rel(fused_q8, ref_gated, 2.5e-2f, lbl);
+
+                // Check exact zeros for all-negative-sentinel row.
+                if (rows >= 4) {
+                    const size_t r0 = size_t(rows - 1) * size_t(d_inner);
+                    for (size_t i = 0; i < size_t(d_inner); ++i) {
+                        if (got_f32[r0 + i] != 0.0f || got_xh[r0 + i] != 0.0f || fused_q8[r0 + i] != 0.0f) {
+                            std::printf("FAIL nvfp4 all-neg row not zero (G=%d ring=%d M=%d idx=%zu)\n",
+                                        G, ring, rows, i);
+                            ++bad;
+                            break;
+                        }
+                    }
+                }
+
+                // merge_v2 (_w8) + optional fexp with high splits (16 / 32 / 64) on G=8 ring=0.
+                if (G == 8 && ring == 0 && (rows == 1 || rows == 4 || rows == 16)) {
+                    const int split_cases[] = {16, 32, 64};
+                    for (int fexp_i = 0; fexp_i < 2; ++fexp_i) {
+                        const bool use_fexp = (fexp_i != 0);
+                        for (int ns : split_cases) {
+                            if (size_t(rows) * size_t(n_head) * size_t(ns) * size_t(kDim + 2) > part_floats) continue;
+                            ck(g::memset_device(d_out_f32.ptr, 0xFF, out_n * sizeof(float)));
+                            ck(g::memset_device(d_out_xh.ptr, 0xFF, out_n * sizeof(uint16_t)));
+                            ck(g::memset_device(d_out_q8.ptr, 0xFF, q8_b));
+                            bool m1 = md::qsa_a10_attend_nvfp4_splits_for_test(
+                                d_q.as<float>(), d_k.as<uint8_t>(), d_v.as<uint8_t>(),
+                                d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                                nullptr, nullptr, d_out_f32.as<float>(), nullptr,
+                                d_part.as<float>(), part_floats, kDim, n_head, n_kv, rows, scale, 0, s,
+                                use_fexp, ns, /*merge_v2=*/true);
+                            bool m2 = md::qsa_a10_attend_nvfp4_splits_for_test(
+                                d_q.as<float>(), d_k.as<uint8_t>(), d_v.as<uint8_t>(),
+                                d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                                d_qg.as<float>(), d_out_xh.ptr, d_out_f32.as<float>(), nullptr,
+                                d_part.as<float>(), part_floats, kDim, n_head, n_kv, rows, scale, 0, s,
+                                use_fexp, ns, /*merge_v2=*/true);
+                            bool m3 = md::qsa_a10_attend_nvfp4_splits_for_test(
+                                d_q.as<float>(), d_k.as<uint8_t>(), d_v.as<uint8_t>(),
+                                d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                                d_qg.as<float>(), nullptr, nullptr, d_out_q8.ptr,
+                                d_part.as<float>(), part_floats, kDim, n_head, n_kv, rows, scale, 0, s,
+                                use_fexp, ns, /*merge_v2=*/true);
+                            if (!m1 || !m2 || !m3) {
+                                std::printf("FAIL nvfp4 w8 launch (fexp=%d M=%d ns=%d)\n", int(use_fexp), rows, ns);
+                                ++bad;
+                                continue;
+                            }
+                            ck(g::stream_synchronize(s));
+                            auto gf = d_out_f32.read<float>(out_n);
+                            auto gxh_u16 = d_out_xh.read<uint16_t>(out_n);
+                            std::vector<float> gxh(out_n);
+                            for (size_t i = 0; i < out_n; ++i) gxh[i] = ggml_fp16_to_fp32(gxh_u16[i]);
+                            auto gq8 = decode_q8_1_rows(d_out_q8.read<uint8_t>(q8_b), rows, d_inner);
+                            const float ftol = use_fexp ? 1.5e-3f : 3e-4f;
+                            std::snprintf(lbl, sizeof lbl, "nvfp4_w8_f32(fexp=%d,M=%d,ns=%d)", int(use_fexp), rows, ns);
+                            bad += check_rel(gf, ref_f32, ftol, lbl);
+                            std::snprintf(lbl, sizeof lbl, "nvfp4_w8_xh(fexp=%d,M=%d,ns=%d)", int(use_fexp), rows, ns);
+                            bad += check_rel(gxh, ref_gated, use_fexp ? 2.5e-3f : 2e-3f, lbl);
+                            std::snprintf(lbl, sizeof lbl, "nvfp4_w8_q8(fexp=%d,M=%d,ns=%d)", int(use_fexp), rows, ns);
+                            bad += check_rel(gq8, ref_gated, 2.5e-2f, lbl);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std::printf("nvfp4_parity_and_guards (full4+gen+ring+sentinel+w8+fexp): %s\n", bad ? "FAIL" : "OK");
+    return bad;
+}
+
+int test_nvfp4_cow_fail_closed(g::Stream s, std::mt19937& rng) {
+    int bad = 0;
+    const int n_head = 16, n_kv = 2, d_inner = n_head * kDim;
+    const float scale = 1.0f / std::sqrt(float(kDim));
+    const int sel_cap = 256;
+    const int pfx_len = 64;
+    const int sfx_cells = 64;
+    const size_t part_floats = size_t(16) * size_t(n_head) * 64u * size_t(kDim + 2);
+    Buffer d_part(part_floats * sizeof(float));
+
+    HostKvPool hpfx = make_nvfp4_pool(pfx_len, n_kv, rng, 0.9f);
+    HostKvPool hsfx = make_nvfp4_pool(sfx_cells, n_kv, rng, 0.35f);
+    Buffer d_k_pfx(hpfx.k_nvfp4.size());
+    d_k_pfx.put(hpfx.k_nvfp4.data(), hpfx.k_nvfp4.size());
+    Buffer d_v_pfx(hpfx.v_nvfp4.size());
+    d_v_pfx.put(hpfx.v_nvfp4.data(), hpfx.v_nvfp4.size());
+    Buffer d_k_sfx(hsfx.k_nvfp4.size());
+    d_k_sfx.put(hsfx.k_nvfp4.data(), hsfx.k_nvfp4.size());
+    Buffer d_v_sfx(hsfx.v_nvfp4.size());
+    d_v_sfx.put(hsfx.v_nvfp4.data(), hsfx.v_nvfp4.size());
+
+    p::QsaKv2Seg pfx{};
+    pfx.k_nvfp4 = d_k_pfx.as<uint8_t>();
+    pfx.v_nvfp4 = d_v_pfx.as<uint8_t>();
+    pfx.pfx_len = pfx_len;
+
+    const int row_cases[] = {1, 4};
+    for (int rows : row_cases) {
+        const size_t out_n = size_t(rows) * size_t(d_inner);
+        const size_t q8_b = size_t(rows) * q8_1_row_bytes(d_inner);
+        std::vector<float> h_q = rand_vec(out_n, rng, -0.5f, 0.5f);
+        std::vector<float> h_qg = rand_vec(size_t(rows) * size_t(2 * d_inner), rng, -1.5f, 1.5f);
+        std::vector<int32_t> h_cnt(static_cast<size_t>(rows), 37);
+        std::vector<int32_t> h_ids(size_t(rows) * size_t(sel_cap), -1);
+        std::vector<int32_t> h_ids_pfx_only(size_t(rows) * size_t(sel_cap), -1);
+
+        std::uniform_int_distribution<int> id_dist(0, pfx_len + sfx_cells - 1);
+        std::uniform_int_distribution<int> pfx_dist(0, pfx_len - 1);
+        std::vector<float> ref_f32(out_n, 0.0f);
+        std::vector<float> ref_pfx_only(out_n, 0.0f);
+        for (int r = 0; r < rows; ++r) {
+            int32_t* row_ids = h_ids.data() + size_t(r) * size_t(sel_cap);
+            int32_t* row_pfx_ids = h_ids_pfx_only.data() + size_t(r) * size_t(sel_cap);
+            for (int j = 0; j < h_cnt[r]; ++j) {
+                row_ids[j] = (j % 11 == 5) ? -1 : id_dist(rng);
+                row_pfx_ids[j] = (j % 11 == 5) ? -1 : pfx_dist(rng);
+            }
+            // Pin prefix, exact boundary, and suffix indices.
+            row_ids[0] = 0;
+            row_ids[1] = pfx_len - 1;
+            row_ids[2] = pfx_len;
+            row_ids[3] = pfx_len + 1;
+            row_ids[4] = pfx_len + sfx_cells - 1;
+            row_pfx_ids[0] = 0;
+            row_pfx_ids[1] = pfx_len - 1;
+
+            auto r1 = cpu_ref_attend_cow_row(h_q.data() + size_t(r) * size_t(d_inner),
+                                             &hpfx, hsfx, pfx_len, row_ids, h_cnt[r],
+                                             n_head, n_kv, scale);
+            std::memcpy(ref_f32.data() + size_t(r) * size_t(d_inner), r1.data(), size_t(d_inner) * sizeof(float));
+            auto r2 = cpu_ref_attend_cow_row(h_q.data() + size_t(r) * size_t(d_inner),
+                                             &hpfx, hsfx, pfx_len, row_pfx_ids, h_cnt[r],
+                                             n_head, n_kv, scale);
+            std::memcpy(ref_pfx_only.data() + size_t(r) * size_t(d_inner), r2.data(), size_t(d_inner) * sizeof(float));
+        }
+        const std::vector<float> ref_gated = apply_gate_ref(ref_f32, h_qg, rows, n_head);
+        const std::vector<float> ref_pfx_gated = apply_gate_ref(ref_pfx_only, h_qg, rows, n_head);
+
+        Buffer d_q(h_q), d_qg(h_qg);
+        Buffer d_ids(h_ids.size() * sizeof(int32_t));
+        d_ids.put(h_ids.data(), h_ids.size() * sizeof(int32_t));
+        Buffer d_ids_pfx(h_ids_pfx_only.size() * sizeof(int32_t));
+        d_ids_pfx.put(h_ids_pfx_only.data(), h_ids_pfx_only.size() * sizeof(int32_t));
+        Buffer d_cnt(h_cnt.size() * sizeof(int32_t));
+        d_cnt.put(h_cnt.data(), h_cnt.size() * sizeof(int32_t));
+        Buffer d_out_base(out_n * sizeof(float)), d_out_fast(out_n * sizeof(float));
+        Buffer d_q8_base(q8_b), d_q8_fast(q8_b);
+
+        auto run_case = [&](const char* tag, const uint8_t* k_sfx_ptr, const uint8_t* v_sfx_ptr,
+                            const int32_t* ids_ptr, const std::vector<float>& ref_u,
+                            const std::vector<float>& ref_g) {
+            // 1) q4_qsa_attend_nvfp4(..., &pfx): FAST=0 vs FAST=1 must be bit-exact and match CoW ref.
+            ck(g::memset_device(d_out_base.ptr, 0xFF, out_n * sizeof(float)));
+            ck(g::memset_device(d_out_fast.ptr, 0xFF, out_n * sizeof(float)));
+            p::metal_qsa_a10_fast_set_override(0);
+            p::metal_qsa_a10_merge_v2_set_override(0);
+            p::metal_qsa_a10_fexp_set_override(0);
+            p::q4_qsa_attend_nvfp4(d_q.as<float>(), k_sfx_ptr, v_sfx_ptr,
+                                   ids_ptr, sel_cap, d_cnt.as<int32_t>(),
+                                   d_out_base.as<float>(), d_part.as<float>(), part_floats,
+                                   kDim, n_head, n_kv, rows, scale, 0, s, &pfx);
+            ck(g::stream_synchronize(s));
+
+            p::metal_qsa_a10_fast_set_override(1);
+            p::metal_qsa_a10_merge_v2_set_override(1);
+            p::metal_qsa_a10_fexp_set_override(1);
+            p::q4_qsa_attend_nvfp4(d_q.as<float>(), k_sfx_ptr, v_sfx_ptr,
+                                   ids_ptr, sel_cap, d_cnt.as<int32_t>(),
+                                   d_out_fast.as<float>(), d_part.as<float>(), part_floats,
+                                   kDim, n_head, n_kv, rows, scale, 0, s, &pfx);
+            ck(g::stream_synchronize(s));
+
+            auto got_base = d_out_base.read<float>(out_n);
+            auto got_fast = d_out_fast.read<float>(out_n);
+            char lbl[128];
+            std::snprintf(lbl, sizeof lbl, "nvfp4_cow_attend_%s(M=%d)", tag, rows);
+            bad += check_rel(got_fast, ref_u, 3e-4f, lbl);
+            if (std::memcmp(got_base.data(), got_fast.data(), out_n * sizeof(float)) != 0) {
+                std::printf("FAIL %s: FAST=1 diverged from FAST=0 CoW output\n", lbl);
+                ++bad;
+            }
+
+            // 2) q4_qsa_attend_nvfp4_gated_try(..., &pfx): FAST=0 vs FAST=1 must be bit-exact and match CoW ref.
+            ck(g::memset_device(d_out_base.ptr, 0xFF, out_n * sizeof(float)));
+            ck(g::memset_device(d_out_fast.ptr, 0xFF, out_n * sizeof(float)));
+            ck(g::memset_device(d_q8_base.ptr, 0xFF, q8_b));
+            ck(g::memset_device(d_q8_fast.ptr, 0xFF, q8_b));
+            p::metal_qsa_a10_fast_set_override(0);
+            p::metal_qsa_a10_merge_v2_set_override(0);
+            p::metal_qsa_a10_fexp_set_override(0);
+            const bool ok_base = p::q4_qsa_attend_nvfp4_gated_try(
+                d_q.as<float>(), k_sfx_ptr, v_sfx_ptr,
+                ids_ptr, sel_cap, d_cnt.as<int32_t>(),
+                d_out_base.as<float>(), d_qg.as<float>(), d_q8_base.ptr,
+                d_part.as<float>(), part_floats,
+                kDim, n_head, n_kv, rows, scale, 0, s, &pfx);
+            ck(g::stream_synchronize(s));
+
+            p::metal_qsa_a10_fast_set_override(1);
+            p::metal_qsa_a10_merge_v2_set_override(1);
+            p::metal_qsa_a10_fexp_set_override(1);
+            const bool ok_fast = p::q4_qsa_attend_nvfp4_gated_try(
+                d_q.as<float>(), k_sfx_ptr, v_sfx_ptr,
+                ids_ptr, sel_cap, d_cnt.as<int32_t>(),
+                d_out_fast.as<float>(), d_qg.as<float>(), d_q8_fast.ptr,
+                d_part.as<float>(), part_floats,
+                kDim, n_head, n_kv, rows, scale, 0, s, &pfx);
+            ck(g::stream_synchronize(s));
+
+            if (ok_fast != ok_base) {
+                std::printf("FAIL nvfp4_cow_gated_%s(M=%d): FAST=1 return %d != FAST=0 return %d\n",
+                            tag, rows, int(ok_fast), int(ok_base));
+                ++bad;
+            } else if (ok_base) {
+                auto g_base = d_out_base.read<float>(out_n);
+                auto g_fast = d_out_fast.read<float>(out_n);
+                auto q8_base_raw = d_q8_base.read<uint8_t>(q8_b);
+                auto q8_fast_raw = d_q8_fast.read<uint8_t>(q8_b);
+                std::snprintf(lbl, sizeof lbl, "nvfp4_cow_gated_f32_%s(M=%d)", tag, rows);
+                bad += check_rel(g_fast, ref_u, 3e-4f, lbl);
+                if (std::memcmp(g_base.data(), g_fast.data(), out_n * sizeof(float)) != 0) {
+                    std::printf("FAIL %s: FAST=1 diverged from FAST=0 CoW f32\n", lbl);
+                    ++bad;
+                }
+                auto q8_fast = decode_q8_1_rows(q8_fast_raw, rows, d_inner);
+                std::snprintf(lbl, sizeof lbl, "nvfp4_cow_gated_q8_%s(M=%d)", tag, rows);
+                bad += check_rel(q8_fast, ref_g, 2.5e-2f, lbl);
+                if (std::memcmp(q8_base_raw.data(), q8_fast_raw.data(), q8_b) != 0) {
+                    std::printf("FAIL %s: FAST=1 diverged from FAST=0 CoW q8\n", lbl);
+                    ++bad;
+                }
+            }
+        };
+
+        run_case("2seg", d_k_sfx.as<uint8_t>(), d_v_sfx.as<uint8_t>(),
+                 d_ids.as<int32_t>(), ref_f32, ref_gated);
+        run_case("pfx_only_null_sfx", nullptr, nullptr,
+                 d_ids_pfx.as<int32_t>(), ref_pfx_only, ref_pfx_gated);
+    }
+
+    // Also verify multi-seq qsa_a10_attend_seqs_raw rejects is_nvfp4 != 0 (defers to #982 native batch NVFP4).
+    {
+        p::Q4MetalKvSeqs seqs{};
+        seqs.n_rows = 2;
+        seqs.is_nvfp4 = 1;
+        seqs.k_data[0] = d_k_sfx.ptr;
+        seqs.v_data[0] = d_v_sfx.ptr;
+        seqs.k_data[1] = d_k_sfx.ptr;
+        seqs.v_data[1] = d_v_sfx.ptr;
+        Buffer d_q(size_t(2) * size_t(d_inner) * sizeof(float));
+        Buffer d_ids(size_t(2) * size_t(sel_cap) * sizeof(int32_t));
+        Buffer d_cnt(size_t(2) * sizeof(int32_t));
+        Buffer d_out(size_t(2) * size_t(d_inner) * sizeof(float));
+        if (md::qsa_a10_attend_seqs_raw(d_q.as<float>(), seqs, d_ids.as<int32_t>(), sel_cap,
+                                        d_cnt.as<int32_t>(), nullptr, nullptr, d_out.as<float>(), nullptr,
+                                        d_part.as<float>(), part_floats, kDim, n_head, n_kv, scale, s)) {
+            std::printf("FAIL nvfp4_cow_fail_closed: qsa_a10_attend_seqs_raw must reject is_nvfp4 != 0\n");
+            ++bad;
+        }
+    }
+
+    p::metal_qsa_a10_fast_set_override(-1);
+    p::metal_qsa_a10_merge_v2_set_override(-1);
+    p::metal_qsa_a10_fexp_set_override(-1);
+    std::printf("nvfp4_cow_fail_closed (has_cow + FAST=1 bit-exact): %s\n", bad ? "FAIL" : "OK");
+    return bad;
+}
+
+int test_nvfp4_micro_bench(g::Stream s, std::mt19937& rng, bool is_a10) {
+    if (!is_a10) {
+        std::printf("nvfp4_micro_bench: SKIP on non-Apple10\n");
+        return 0;
+    }
+    const int n_head = 16, n_kv = 2, sel_cap = 2051, n_cells = 262144;
+    const int d_inner = n_head * kDim;
+    const float scale = 1.0f / std::sqrt(float(kDim));
+    const size_t rb = p::kv_nvfp4_bytes_per_row(n_kv, kDim);
+    const size_t pool_bytes = size_t(n_cells) * rb;
+    const size_t part_floats = size_t(16) * size_t(n_head) * 64u * size_t(kDim + 2);
+
+    // Tile a 1024-row quantized pattern into 262144 rows for realistic 256K DRAM locality with fast setup.
+    const int tile_rows = 1024;
+    HostKvPool tile = make_nvfp4_pool(tile_rows, n_kv, rng);
+    std::vector<uint8_t> h_k(pool_bytes), h_v(pool_bytes);
+    const size_t tile_bytes = size_t(tile_rows) * rb;
+    for (size_t off = 0; off < pool_bytes; off += tile_bytes) {
+        const size_t chunk = std::min(tile_bytes, pool_bytes - off);
+        std::memcpy(h_k.data() + off, tile.k_nvfp4.data(), chunk);
+        std::memcpy(h_v.data() + off, tile.v_nvfp4.data(), chunk);
+    }
+    Buffer d_k(pool_bytes);
+    d_k.put(h_k.data(), pool_bytes);
+    Buffer d_v(pool_bytes);
+    d_v.put(h_v.data(), pool_bytes);
+    Buffer d_part(part_floats * sizeof(float));
+
+    const int bench_rows[] = {4, 1};
+    int bad = 0;
+    const int kWarm = 5;
+    const int kReps = 30;
+
+    struct Cfg {
+        const char* name;
+        int fast;
+        int mv2;
+        int fexp;
+    };
+    const Cfg cfgs[] = {
+        {"base(FAST=0)", 0, 0, 0},
+        {"a10(FAST=1,MV2=0)", 1, 0, 0},
+        {"a10+mv2(FEXP=0)", 1, 1, 0},
+        {"a10+mv2+fexp", 1, 1, 1},
+    };
+
+    for (int rows : bench_rows) {
+        const double kv_bytes = 2.0 * double(rows) * double(sel_cap) * double(n_kv) * 144.0;
+        std::vector<float> h_q = rand_vec(size_t(rows) * size_t(d_inner), rng, -0.5f, 0.5f);
+        std::vector<float> h_qg = rand_vec(size_t(rows) * size_t(2 * d_inner), rng, -1.5f, 1.5f);
+        std::vector<int32_t> h_cnt(static_cast<size_t>(rows), sel_cap);
+        std::vector<int32_t> h_ids(size_t(rows) * size_t(sel_cap), 0);
+        // Bucketed random draws yield strictly ascending unique IDs across [0, n_cells - 1] (matches Top-K output).
+        const int bucket = n_cells / sel_cap;
+        std::uniform_int_distribution<int> off_dist(0, bucket - 1);
+        for (int r = 0; r < rows; ++r) {
+            int32_t* row_p = h_ids.data() + size_t(r) * size_t(sel_cap);
+            for (int j = 0; j < sel_cap; ++j) row_p[j] = j * bucket + off_dist(rng);
+        }
+
+        const size_t q8_b = size_t(rows) * q8_1_row_bytes(d_inner);
+        Buffer d_q(h_q), d_qg(h_qg);
+        Buffer d_ids(h_ids.size() * sizeof(int32_t));
+        d_ids.put(h_ids.data(), h_ids.size() * sizeof(int32_t));
+        Buffer d_cnt(h_cnt.size() * sizeof(int32_t));
+        d_cnt.put(h_cnt.data(), h_cnt.size() * sizeof(int32_t));
+        Buffer d_q8(q8_b);
+
+        double base_ms = 0.0;
+        std::vector<float> base_q8;
+        bool skipped = false;
+        for (size_t ci = 0; ci < sizeof(cfgs) / sizeof(cfgs[0]); ++ci) {
+            const Cfg& cfg = cfgs[ci];
+            p::metal_qsa_a10_fast_set_override(cfg.fast);
+            p::metal_qsa_a10_merge_v2_set_override(cfg.mv2);
+            p::metal_qsa_a10_fexp_set_override(cfg.fexp);
+            ck(g::memset_device(d_q8.ptr, 0xFF, q8_b));
+
+            bool ok = true;
+            for (int w = 0; w < kWarm; ++w) {
+                ok = ok && p::q4_qsa_attend_nvfp4_gated_try(
+                               d_q.as<float>(), d_k.as<uint8_t>(), d_v.as<uint8_t>(),
+                               d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                               nullptr, d_qg.as<float>(), d_q8.ptr, d_part.as<float>(), part_floats,
+                               kDim, n_head, n_kv, rows, scale, 0, s);
+            }
+            ck(g::stream_synchronize(s));
+            if (!ok) {
+                if (ci == 0) {
+                    std::printf("nvfp4_micro_bench(M=%d): SKIP (gated_try disabled)\n", rows);
+                    skipped = true;
+                    break;
+                }
+                std::printf("FAIL nvfp4_micro_bench %s M=%d returned false\n", cfg.name, rows);
+                ++bad;
+                continue;
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int rep = 0; rep < kReps; ++rep) {
+                (void) p::q4_qsa_attend_nvfp4_gated_try(
+                    d_q.as<float>(), d_k.as<uint8_t>(), d_v.as<uint8_t>(),
+                    d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                    nullptr, d_qg.as<float>(), d_q8.ptr, d_part.as<float>(), part_floats,
+                    kDim, n_head, n_kv, rows, scale, 0, s);
+            }
+            ck(g::stream_synchronize(s));
+            const double ms = std::chrono::duration<double, std::milli>(
+                                  std::chrono::steady_clock::now() - t0)
+                                  .count() /
+                              double(kReps);
+            const double gbps = (kv_bytes / (ms * 1e-3)) / 1e9;
+            if (ci == 0) {
+                base_ms = ms;
+                base_q8 = decode_q8_1_rows(d_q8.read<uint8_t>(q8_b), rows, d_inner);
+                std::printf("nvfp4_micro_bench(M=%d,256K,sel=%d) %-18s: %.4f ms (%.1f GB/s)\n",
+                            rows, sel_cap, cfg.name, ms, gbps);
+            } else {
+                auto cand_q8 = decode_q8_1_rows(d_q8.read<uint8_t>(q8_b), rows, d_inner);
+                char lbl[96];
+                std::snprintf(lbl, sizeof lbl, "nvfp4_bench_vs_base(M=%d,%s)", rows, cfg.name);
+                bad += check_rel(cand_q8, base_q8, 2.5e-2f, lbl);
+                std::printf("nvfp4_micro_bench(M=%d,256K,sel=%d) %-18s: %.4f ms (%.1f GB/s, %.2fx)\n",
+                            rows, sel_cap, cfg.name, ms, gbps, base_ms / ms);
+            }
+        }
+        if (skipped) break;
+    }
+
+    p::metal_qsa_a10_fast_set_override(-1);
+    p::metal_qsa_a10_merge_v2_set_override(-1);
+    p::metal_qsa_a10_fexp_set_override(-1);
     return bad;
 }
 
@@ -1440,6 +2116,9 @@ int main() {
     bad += test_policy_and_guards(s, is_a10);
     bad += test_pipeline_compile();
     bad += test_single_seq_parity(s, rng);
+    bad += test_nvfp4_parity_and_guards(s, rng);
+    bad += test_nvfp4_cow_fail_closed(s, rng);
+    bad += test_nvfp4_micro_bench(s, rng, is_a10);
     bad += test_multi_seq_parity(s, rng);
     bad += test_multi_seq_cow_parity(s, rng, is_a10);
     bad += test_graph_capture_replay(s, rng);
