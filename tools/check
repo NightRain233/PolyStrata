@@ -465,10 +465,11 @@ def balance_test_files(files, weights):
     """Place the longest files first, breaking ties by path and then shard."""
     shards = ([], [])
     totals = [0, 0]
-    for filename in sorted(files, key=lambda f: (-weights.get(f, 1), f)):
+    costs = {f: weights.get(os.path.normpath(f), 1) for f in files}
+    for filename in sorted(files, key=lambda f: (-costs[f], f)):
         index = 0 if totals[0] <= totals[1] else 1
         shards[index].append(filename)
-        totals[index] += weights.get(filename, 1)
+        totals[index] += costs[filename]
     return shards
 
 

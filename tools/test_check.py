@@ -9,6 +9,7 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import ntpath
 import os
 import subprocess
 import sys
@@ -937,6 +938,16 @@ class CmakeDefineAndShard(unittest.TestCase):
         self.assertLessEqual(abs(len(set(left) - weights.keys()) - len(set(right) - weights.keys())), 1)
         self.assertEqual(CHK.balance_test_files(list(reversed(files)), weights), (left, right))
         self.assertEqual(CHK.balance_test_files(files, {}), (files[::2], files[1::2]))
+
+    def test_mixed_windows_separators_use_the_same_shard_weights(self):
+        # The py-tests target contains a slash. glob appends backslashes on Windows.
+        root = r"D:\work\terminal/tests"
+        files = [ntpath.join(root, "terminal", name) for name in ("test_a.py", "test_b.py", "test_slow.py")]
+        weights = {ntpath.normpath(files[-1]): 20}
+        with mock.patch.object(CHK.os, "path", ntpath):
+            left, right = CHK.balance_test_files(files, weights)
+        self.assertEqual(left, files[-1:])
+        self.assertEqual(right, files[:2])
 
     def test_py_tests_two_way_shard_partitions_real_tree_disjointly_without_snapshot(self):
         ignore_arg = "--ignore=" + os.path.join(CHK.ROOT, "terminal", "tests", "snapshot")
