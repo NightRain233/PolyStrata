@@ -1537,6 +1537,31 @@ __global__ void store_q8_at_kernel(const float* __restrict__ x, int8_t* __restri
     for (int j = 0; j < 32; ++j) cr[j] = kv_q8_quant_rint(xr[j], id);
 }
 
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__) && !defined(STRATA_NO_GPU)
+__global__ void store_q8_at_pfx_kernel(const float* __restrict__ x, int8_t* __restrict__ codes,
+                                       half* __restrict__ scales, int n, int rows, int nb,
+                                       const long long* __restrict__ at, int ring, long long pfx_len, size_t rs) {
+    const int gb = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gb >= nb * rows) return;
+    const int trow = gb / nb, blk = gb % nb;
+    const long long logical = *at + trow;
+    if (pfx_len > 0 && logical < pfx_len) return;
+    const long long local = pfx_len > 0 ? (logical - pfx_len) : logical;
+    const long long row = ring > 0 ? local % ring : local;
+    const float* xr = x + (size_t) trow * n + blk * 32;
+    float amax = 0.f;
+#pragma unroll
+    for (int j = 0; j < 32; ++j) amax = fmaxf(amax, fabsf(xr[j]));
+    const float d = kv_q8_clamp_scale(amax);
+    const float id = d > 0.f ? 1.0f / d : 0.0f;
+    scales[(size_t) row * (rs / 32) + blk] = __float2half(d);
+    int8_t* cr = codes + (size_t) row * rs + blk * 32;
+#pragma unroll
+    for (int j = 0; j < 32; ++j) cr[j] = kv_q8_quant_rint(xr[j], id);
+}
+#endif
+
 // How many cache rows token `tok` of a call from position pos attends to: every row up to its own while it is
 // dense, then its list.
 __host__ __device__ inline int dsa_keys(int tok, long long pos, int dense_rows, int top_rows, int kpool) {
@@ -5273,6 +5298,24 @@ void store_q8_at(const float* x, int8_t* codes, uint16_t* scales, int n, const l
     store_q8_at_kernel<<<grid(all, 256), 256, 0, cs(stream)>>>(x, codes, (half*) scales, n, rows, nb, at, ring,
                                                                rs ? rs : (size_t) n);
 }
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__) && !defined(STRATA_NO_GPU)
+void store_q8_at_pfx(const float* x, int8_t* codes, uint16_t* scales, int n, const long long* at,
+                     int rows, int ring, int64_t pfx_len, void* stream, size_t rs) {
+    if ((n & 31) != 0 || (rs & 31) != 0) throw std::invalid_argument("store_q8_at_pfx: n or rs is not a multiple of 32");
+    const int nb = n >> 5;
+    const size_t all = (size_t) nb * rows;
+    if (!all) return;
+    if (pfx_len <= 0) {
+        store_q8_at_kernel<<<grid(all, 256), 256, 0, cs(stream)>>>(x, codes, (half*) scales, n, rows, nb, at, ring,
+                                                                   rs ? rs : (size_t) n);
+        return;
+    }
+    store_q8_at_pfx_kernel<<<grid(all, 256), 256, 0, cs(stream)>>>(
+        x, codes, (half*) scales, n, rows, nb, at, ring, (long long) pfx_len, rs ? rs : (size_t) n);
+}
+#endif
 
 void store_q4(const float* x, block_q4_0* out, int n, int64_t pos, int rows, void* stream) {
     if ((n & 31) != 0) throw std::invalid_argument("store_q4: n is not a multiple of 32");

@@ -706,9 +706,965 @@ void run_gdn_seqs_test(cudaStream_t st) {
     std::printf("  PASS q4_gdn_decode_fused_seqs (8 segs, 12 rows, mixed m=1/2 + snaps) max_diff=%.2e\n", odiff);
 }
 
+// ============================================================================
+// 2-Segment Zero-Copy KV CoW Parity & Latency Benchmark
+// ============================================================================
+
+void alloc_slot_pool(SlotPools& p, int kv_mode, int cap_rows, int n_kv, int hd,
+                     bool with_idx, int idx_dim, int idx_blks) {
+    const int kv_dim = n_kv * hd;
+    const int nb_kv = kv_dim / 32;
+    const size_t nv4_row_b = kv_nvfp4_bytes_per_row(n_kv, hd);
+    if (kv_mode == kQsaSegFp16) {
+        p.k_f16.alloc((size_t) cap_rows * kv_dim);
+        p.v_f16.alloc((size_t) cap_rows * kv_dim);
+    } else if (kv_mode == kQsaSegQ8_0) {
+        p.k_q8.alloc((size_t) cap_rows * kv_dim);
+        p.v_q8.alloc((size_t) cap_rows * kv_dim);
+        p.k_sc.alloc((size_t) cap_rows * nb_kv);
+        p.v_sc.alloc((size_t) cap_rows * nb_kv);
+    } else if (kv_mode == kQsaSegQ4_0) {
+        p.k_q4.alloc((size_t) cap_rows * nb_kv);
+        p.v_q4.alloc((size_t) cap_rows * nb_kv);
+        p.k_q8.alloc((size_t) cap_rows * kv_dim);
+        p.v_q8.alloc((size_t) cap_rows * kv_dim);
+        p.k_sc.alloc((size_t) cap_rows * nb_kv);
+        p.v_sc.alloc((size_t) cap_rows * nb_kv);
+    } else {
+        p.k_nv4.alloc((size_t) cap_rows * nv4_row_b);
+        p.v_nv4.alloc((size_t) cap_rows * nv4_row_b);
+    }
+    if (with_idx) {
+        p.idx_pool.alloc((size_t) idx_blks * idx_dim);
+        p.idx_raw_ring.alloc((size_t) 32 * idx_dim);
+    }
+}
+
+void fill_pool_rows(SlotPools& p, int kv_mode, const float* d_k, const float* d_v,
+                    int dst_row, int n_rows, int n_kv, int hd, cudaStream_t st) {
+    if (n_rows <= 0) return;
+    const int kv_dim = n_kv * hd;
+    if (kv_mode == kQsaSegFp16) {
+        store_f16(d_k, p.k_f16.ptr, kv_dim, dst_row, n_rows, st);
+        store_f16(d_v, p.v_f16.ptr, kv_dim, dst_row, n_rows, st);
+    } else if (kv_mode == kQsaSegQ8_0) {
+        store_q8(d_k, p.k_q8.ptr, p.k_sc.ptr, kv_dim, dst_row, n_rows, st, 0);
+        store_q8(d_v, p.v_q8.ptr, p.v_sc.ptr, kv_dim, dst_row, n_rows, st, 0);
+    } else if (kv_mode == kQsaSegQ4_0) {
+        store_q4(d_k, p.k_q4.ptr, kv_dim, dst_row, n_rows, st);
+        store_q4(d_v, p.v_q4.ptr, kv_dim, dst_row, n_rows, st);
+        dequant_q4_to_q8(p.k_q4.ptr + (size_t) dst_row * (kv_dim / 32),
+                         p.k_q8.ptr + (size_t) dst_row * kv_dim,
+                         p.k_sc.ptr + (size_t) dst_row * (kv_dim / 32), kv_dim, n_rows, st);
+        dequant_q4_to_q8(p.v_q4.ptr + (size_t) dst_row * (kv_dim / 32),
+                         p.v_q8.ptr + (size_t) dst_row * kv_dim,
+                         p.v_sc.ptr + (size_t) dst_row * (kv_dim / 32), kv_dim, n_rows, st);
+    } else {
+        q4_kv_store_nvfp4(d_k, d_v, p.k_nv4.ptr, p.v_nv4.ptr, n_kv, hd, dst_row, n_rows, st, 0);
+    }
+}
+
+void copy_pool_rows_d2d(SlotPools& dst, int dst_row, const SlotPools& src, int src_row, int n_rows,
+                        int kv_mode, int n_kv, int hd, cudaStream_t st) {
+    if (n_rows <= 0) return;
+    const int kv_dim = n_kv * hd;
+    const int nb_kv = kv_dim / 32;
+    const size_t nv4_row_b = kv_nvfp4_bytes_per_row(n_kv, hd);
+    if (kv_mode == kQsaSegFp16) {
+        const size_t b = (size_t) n_rows * kv_dim * sizeof(uint16_t);
+        CK(cudaMemcpyAsync(dst.k_f16.ptr + (size_t) dst_row * kv_dim,
+                           src.k_f16.ptr + (size_t) src_row * kv_dim, b, cudaMemcpyDeviceToDevice, st));
+        CK(cudaMemcpyAsync(dst.v_f16.ptr + (size_t) dst_row * kv_dim,
+                           src.v_f16.ptr + (size_t) src_row * kv_dim, b, cudaMemcpyDeviceToDevice, st));
+    } else if (kv_mode == kQsaSegQ8_0) {
+        const size_t bc = (size_t) n_rows * kv_dim * sizeof(int8_t);
+        const size_t bs = (size_t) n_rows * nb_kv * sizeof(uint16_t);
+        CK(cudaMemcpyAsync(dst.k_q8.ptr + (size_t) dst_row * kv_dim,
+                           src.k_q8.ptr + (size_t) src_row * kv_dim, bc, cudaMemcpyDeviceToDevice, st));
+        CK(cudaMemcpyAsync(dst.v_q8.ptr + (size_t) dst_row * kv_dim,
+                           src.v_q8.ptr + (size_t) src_row * kv_dim, bc, cudaMemcpyDeviceToDevice, st));
+        CK(cudaMemcpyAsync(dst.k_sc.ptr + (size_t) dst_row * nb_kv,
+                           src.k_sc.ptr + (size_t) src_row * nb_kv, bs, cudaMemcpyDeviceToDevice, st));
+        CK(cudaMemcpyAsync(dst.v_sc.ptr + (size_t) dst_row * nb_kv,
+                           src.v_sc.ptr + (size_t) src_row * nb_kv, bs, cudaMemcpyDeviceToDevice, st));
+    } else if (kv_mode == kQsaSegQ4_0) {
+        const size_t bq = (size_t) n_rows * nb_kv * sizeof(block_q4_0);
+        const size_t bc = (size_t) n_rows * kv_dim * sizeof(int8_t);
+        const size_t bs = (size_t) n_rows * nb_kv * sizeof(uint16_t);
+        CK(cudaMemcpyAsync(dst.k_q4.ptr + (size_t) dst_row * nb_kv,
+                           src.k_q4.ptr + (size_t) src_row * nb_kv, bq, cudaMemcpyDeviceToDevice, st));
+        CK(cudaMemcpyAsync(dst.v_q4.ptr + (size_t) dst_row * nb_kv,
+                           src.v_q4.ptr + (size_t) src_row * nb_kv, bq, cudaMemcpyDeviceToDevice, st));
+        CK(cudaMemcpyAsync(dst.k_q8.ptr + (size_t) dst_row * kv_dim,
+                           src.k_q8.ptr + (size_t) src_row * kv_dim, bc, cudaMemcpyDeviceToDevice, st));
+        CK(cudaMemcpyAsync(dst.v_q8.ptr + (size_t) dst_row * kv_dim,
+                           src.v_q8.ptr + (size_t) src_row * kv_dim, bc, cudaMemcpyDeviceToDevice, st));
+        CK(cudaMemcpyAsync(dst.k_sc.ptr + (size_t) dst_row * nb_kv,
+                           src.k_sc.ptr + (size_t) src_row * nb_kv, bs, cudaMemcpyDeviceToDevice, st));
+        CK(cudaMemcpyAsync(dst.v_sc.ptr + (size_t) dst_row * nb_kv,
+                           src.v_sc.ptr + (size_t) src_row * nb_kv, bs, cudaMemcpyDeviceToDevice, st));
+    } else {
+        const size_t bn = (size_t) n_rows * nv4_row_b;
+        CK(cudaMemcpyAsync(dst.k_nv4.ptr + (size_t) dst_row * nv4_row_b,
+                           src.k_nv4.ptr + (size_t) src_row * nv4_row_b, bn, cudaMemcpyDeviceToDevice, st));
+        CK(cudaMemcpyAsync(dst.v_nv4.ptr + (size_t) dst_row * nv4_row_b,
+                           src.v_nv4.ptr + (size_t) src_row * nv4_row_b, bn, cudaMemcpyDeviceToDevice, st));
+    }
+}
+
+void bind_seg_slot(QsaSegSlot& sl, const SlotPools& tail, const SlotPools* pfx,
+                   int kv_mode, int64_t pfx_len, int32_t pfx_blocks) {
+    sl = QsaSegSlot{};
+    if (kv_mode == kQsaSegFp16) {
+        sl.k_primary = tail.k_f16.ptr;
+        sl.v_primary = tail.v_f16.ptr;
+    } else if (kv_mode == kQsaSegQ8_0) {
+        sl.k_primary = tail.k_q8.ptr;
+        sl.v_primary = tail.v_q8.ptr;
+        sl.k_aux = tail.k_sc.ptr;
+        sl.v_aux = tail.v_sc.ptr;
+    } else if (kv_mode == kQsaSegQ4_0) {
+        sl.k_primary = tail.k_q4.ptr;
+        sl.v_primary = tail.v_q4.ptr;
+        sl.k_aux = tail.k_sc.ptr;
+        sl.v_aux = tail.v_sc.ptr;
+        sl.k_q8_shadow = tail.k_q8.ptr;
+        sl.v_q8_shadow = tail.v_q8.ptr;
+    } else {
+        sl.k_primary = tail.k_nv4.ptr;
+        sl.v_primary = tail.v_nv4.ptr;
+    }
+    sl.idx_pool = tail.idx_pool.ptr;
+    sl.idx_raw_ring = tail.idx_raw_ring.ptr;
+
+    if (pfx && pfx_len > 0) {
+        if (kv_mode == kQsaSegFp16) {
+            sl.pfx_k_primary = pfx->k_f16.ptr;
+            sl.pfx_v_primary = pfx->v_f16.ptr;
+        } else if (kv_mode == kQsaSegQ8_0) {
+            sl.pfx_k_primary = pfx->k_q8.ptr;
+            sl.pfx_v_primary = pfx->v_q8.ptr;
+            sl.pfx_k_aux = pfx->k_sc.ptr;
+            sl.pfx_v_aux = pfx->v_sc.ptr;
+        } else if (kv_mode == kQsaSegQ4_0) {
+            sl.pfx_k_primary = pfx->k_q4.ptr;
+            sl.pfx_v_primary = pfx->v_q4.ptr;
+            sl.pfx_k_aux = pfx->k_sc.ptr;
+            sl.pfx_v_aux = pfx->v_sc.ptr;
+        } else {
+            sl.pfx_k_primary = pfx->k_nv4.ptr;
+            sl.pfx_v_primary = pfx->v_nv4.ptr;
+        }
+        sl.pfx_idx_pool = pfx->idx_pool.ptr;
+        sl.pfx_len = pfx_len;
+        sl.pfx_blocks = pfx_blocks;
+    }
+}
+
+struct PoolSnapshot {
+    std::vector<uint16_t> k_f16, v_f16;
+    std::vector<int8_t>   k_q8, v_q8;
+    std::vector<uint16_t> k_sc, v_sc;
+    std::vector<uint8_t>  k_nv4, v_nv4;
+    std::vector<float>    idx_pool;
+};
+
+PoolSnapshot snap_pool(const SlotPools& p, int kv_mode, bool with_idx) {
+    PoolSnapshot s;
+    if (kv_mode == kQsaSegFp16) {
+        s.k_f16 = p.k_f16.download(p.k_f16.count);
+        s.v_f16 = p.v_f16.download(p.v_f16.count);
+    } else if (kv_mode == kQsaSegQ8_0) {
+        s.k_q8 = p.k_q8.download(p.k_q8.count);
+        s.v_q8 = p.v_q8.download(p.v_q8.count);
+        s.k_sc = p.k_sc.download(p.k_sc.count);
+        s.v_sc = p.v_sc.download(p.v_sc.count);
+    } else if (kv_mode == kQsaSegNvfp4) {
+        s.k_nv4 = p.k_nv4.download(p.k_nv4.count);
+        s.v_nv4 = p.v_nv4.download(p.v_nv4.count);
+    }
+    if (with_idx) s.idx_pool = p.idx_pool.download(p.idx_pool.count);
+    return s;
+}
+
+void assert_pool_unchanged(const SlotPools& p, const PoolSnapshot& ref, int kv_mode, bool with_idx,
+                           const char* label) {
+    const PoolSnapshot cur = snap_pool(p, kv_mode, with_idx);
+    auto eq = [&](const auto& a, const auto& b, const char* what) {
+        if (a.size() != b.size() || std::memcmp(a.data(), b.data(), a.size() * sizeof(a[0])) != 0) {
+            std::fprintf(stderr, "FAIL: immutable prefix %s mutated in %s (kv=%s)\n",
+                         what, label, kv_mode_name(kv_mode));
+            std::exit(1);
+        }
+    };
+    if (kv_mode == kQsaSegFp16) {
+        eq(ref.k_f16, cur.k_f16, "k_f16");
+        eq(ref.v_f16, cur.v_f16, "v_f16");
+    } else if (kv_mode == kQsaSegQ8_0) {
+        eq(ref.k_q8, cur.k_q8, "k_q8");
+        eq(ref.v_q8, cur.v_q8, "v_q8");
+        eq(ref.k_sc, cur.k_sc, "k_sc");
+        eq(ref.v_sc, cur.v_sc, "v_sc");
+    } else if (kv_mode == kQsaSegNvfp4) {
+        eq(ref.k_nv4, cur.k_nv4, "k_nv4");
+        eq(ref.v_nv4, cur.v_nv4, "v_nv4");
+    }
+    if (with_idx) eq(ref.idx_pool, cur.idx_pool, "idx_pool");
+}
+
+void run_cow_2seg_case(cudaStream_t st, const char* label, int kv_mode,
+                       const std::vector<int>& slot_pfx, const std::vector<int>& slot_tail,
+                       const std::vector<int>& slot_win, bool sparse_case, bool test_graph,
+                       int n_head, int n_kv, int hd, int idx_heads, int idx_dim, int idx_block, int top_blocks,
+                       bool use_tc) {
+    const int n_slots = (int) slot_pfx.size();
+    const int kv_dim = n_kv * hd;
+    const int nb_kv = kv_dim / 32;
+    const size_t nv4_row_b = kv_nvfp4_bytes_per_row(n_kv, hd);
+    const float scale = 1.0f / std::sqrt((float) hd);
+
+    int shared_pfx_len = 0;
+    for (int pl : slot_pfx) {
+        if (pl > 0) {
+            if (shared_pfx_len == 0) shared_pfx_len = pl;
+            if (pl != shared_pfx_len || (pl % idx_block) != 0) {
+                std::fprintf(stderr, "FAIL: invalid test prefix geometry in %s\n", label);
+                std::exit(1);
+            }
+        }
+    }
+    const int shared_pfx_blocks = shared_pfx_len / idx_block;
+
+    std::vector<RowSpec> rows;
+    long long max_len = 0;
+    for (int s = 0; s < n_slots; ++s) {
+        const long long pos0 = (long long) slot_pfx[(size_t) s] + (long long) slot_tail[(size_t) s];
+        for (int w = 0; w < slot_win[(size_t) s]; ++w) {
+            rows.push_back({s, pos0 + w});
+            max_len = std::max(max_len, pos0 + w + 1);
+        }
+    }
+    const int n_rows = (int) rows.size();
+    const int cap_extra = 8;
+    const int max_blocks = ((int) max_len + cap_extra + idx_block - 1) / idx_block;
+    const int sel_cap = top_blocks * idx_block + idx_block;
+
+    std::mt19937 rng(7077u + (unsigned) kv_mode * 211u + (unsigned) n_slots * 17u +
+                     (sparse_case ? 31u : 0u) + (use_tc ? 59u : 0u));
+    std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+
+    // 1. Build ONE shared immutable prefix buffer [0, shared_pfx_len) shared by all CoW slots.
+    SlotPools shared_pfx;
+    DevBuf<float> d_tmp_k, d_tmp_v;
+    if (shared_pfx_len > 0) {
+        alloc_slot_pool(shared_pfx, kv_mode, shared_pfx_len, n_kv, hd, sparse_case, idx_dim, shared_pfx_blocks);
+        std::vector<float> hk((size_t) shared_pfx_len * kv_dim), hv((size_t) shared_pfx_len * kv_dim);
+        for (float& x : hk) x = dist(rng);
+        for (float& x : hv) x = dist(rng);
+        d_tmp_k.upload(hk);
+        d_tmp_v.upload(hv);
+        fill_pool_rows(shared_pfx, kv_mode, d_tmp_k.ptr, d_tmp_v.ptr, 0, shared_pfx_len, n_kv, hd, st);
+        if (sparse_case && shared_pfx_blocks > 0) {
+            std::vector<float> hpool((size_t) shared_pfx_blocks * idx_dim);
+            for (float& x : hpool) x = dist(rng);
+            shared_pfx.idx_pool.upload(hpool);
+        }
+        CK(cudaStreamSynchronize(st));
+    }
+    const PoolSnapshot pfx_snap = shared_pfx_len > 0 ? snap_pool(shared_pfx, kv_mode, sparse_case) : PoolSnapshot{};
+
+    // 2. Build contiguous reference pools (`ref_pools`) and tail-only CoW pools (`cow_tail_pools`).
+    std::vector<SlotPools> ref_pools((size_t) n_slots);
+    std::vector<SlotPools> cow_tail_pools((size_t) n_slots);
+    std::vector<QsaSegSlot> h_ref_slots((size_t) n_slots);
+    std::vector<QsaSegSlot> h_cow_slots((size_t) n_slots);
+    std::vector<int> tail_blks_caps((size_t) n_slots, 0);
+
+    for (int s = 0; s < n_slots; ++s) {
+        const int plen = slot_pfx[(size_t) s];
+        const int pblks = plen / idx_block;
+        const int tlen = slot_tail[(size_t) s];
+        const int tcap = tlen + slot_win[(size_t) s] + cap_extra;
+        const int rcap = plen + tcap;
+        const int tblks_cap = (tcap + idx_block - 1) / idx_block;
+        const int rblks_cap = pblks + tblks_cap;
+        tail_blks_caps[(size_t) s] = tblks_cap;
+
+        alloc_slot_pool(ref_pools[(size_t) s], kv_mode, rcap, n_kv, hd, sparse_case, idx_dim, rblks_cap);
+        alloc_slot_pool(cow_tail_pools[(size_t) s], kv_mode, tcap, n_kv, hd, sparse_case, idx_dim, tblks_cap);
+
+        if (plen > 0) {
+            copy_pool_rows_d2d(ref_pools[(size_t) s], 0, shared_pfx, 0, plen, kv_mode, n_kv, hd, st);
+            if (sparse_case && pblks > 0) {
+                CK(cudaMemcpyAsync(ref_pools[(size_t) s].idx_pool.ptr, shared_pfx.idx_pool.ptr,
+                                   (size_t) pblks * idx_dim * sizeof(float), cudaMemcpyDeviceToDevice, st));
+            }
+        }
+        if (tlen > 0) {
+            std::vector<float> hk((size_t) tlen * kv_dim), hv((size_t) tlen * kv_dim);
+            for (float& x : hk) x = dist(rng);
+            for (float& x : hv) x = dist(rng);
+            d_tmp_k.upload(hk);
+            d_tmp_v.upload(hv);
+            fill_pool_rows(ref_pools[(size_t) s], kv_mode, d_tmp_k.ptr, d_tmp_v.ptr, plen, tlen, n_kv, hd, st);
+            fill_pool_rows(cow_tail_pools[(size_t) s], kv_mode, d_tmp_k.ptr, d_tmp_v.ptr, 0, tlen, n_kv, hd, st);
+        }
+        if (sparse_case) {
+            const int tblks_init = tlen / idx_block;
+            if (tblks_init > 0) {
+                std::vector<float> htpool((size_t) tblks_init * idx_dim);
+                for (float& x : htpool) x = dist(rng);
+                DevBuf<float> d_tp;
+                d_tp.upload(htpool);
+                const size_t bytes = (size_t) tblks_init * idx_dim * sizeof(float);
+                CK(cudaMemcpyAsync(ref_pools[(size_t) s].idx_pool.ptr + (size_t) pblks * idx_dim,
+                                   d_tp.ptr, bytes, cudaMemcpyDeviceToDevice, st));
+                CK(cudaMemcpyAsync(cow_tail_pools[(size_t) s].idx_pool.ptr,
+                                   d_tp.ptr, bytes, cudaMemcpyDeviceToDevice, st));
+                CK(cudaStreamSynchronize(st));
+            }
+            std::vector<float> hring((size_t) 32 * idx_dim);
+            for (float& x : hring) x = dist(rng);
+            ref_pools[(size_t) s].idx_raw_ring.upload(hring);
+            cow_tail_pools[(size_t) s].idx_raw_ring.upload(hring);
+        }
+        CK(cudaStreamSynchronize(st));
+
+        bind_seg_slot(h_ref_slots[(size_t) s], ref_pools[(size_t) s], nullptr, kv_mode, 0, 0);
+        bind_seg_slot(h_cow_slots[(size_t) s], cow_tail_pools[(size_t) s],
+                      plen > 0 ? &shared_pfx : nullptr, kv_mode, plen, pblks);
+    }
+
+    DevBuf<QsaSegSlot> d_ref_slots((size_t) n_slots), d_cow_slots((size_t) n_slots);
+    d_ref_slots.upload(h_ref_slots);
+    d_cow_slots.upload(h_cow_slots);
+
+    // 3. Prepare batch inputs.
+    std::vector<float> h_q((size_t) n_rows * n_head * hd);
+    std::vector<float> h_qg((size_t) n_rows * n_head * 2 * hd);
+    std::vector<float> h_k((size_t) n_rows * kv_dim);
+    std::vector<float> h_v((size_t) n_rows * kv_dim);
+    std::vector<float> h_idx_q((size_t) n_rows * idx_heads * idx_dim);
+    std::vector<float> h_idx_kraw((size_t) n_rows * idx_dim);
+    std::vector<float> h_idx_knorm((size_t) idx_dim, 1.0f);
+    for (float& x : h_q) x = dist(rng);
+    for (float& x : h_qg) x = dist(rng);
+    for (float& x : h_k) x = dist(rng);
+    for (float& x : h_v) x = dist(rng);
+    for (float& x : h_idx_q) x = dist(rng);
+    for (float& x : h_idx_kraw) x = dist(rng);
+
+    std::vector<long long> h_at((size_t) 2 * n_rows);
+    QsaSegRowMap row_map{};
+    for (int r = 0; r < n_rows; ++r) {
+        row_map.slot[r] = (uint8_t) rows[(size_t) r].slot;
+        h_at[(size_t) (2 * r)] = rows[(size_t) r].pos;
+        h_at[(size_t) (2 * r + 1)] = rows[(size_t) r].pos;
+    }
+
+    DevBuf<float> d_q, d_qg, d_k, d_v, d_idx_q, d_idx_kraw, d_idx_knorm;
+    d_q.upload(h_q); d_qg.upload(h_qg); d_k.upload(h_k); d_v.upload(h_v);
+    d_idx_q.upload(h_idx_q); d_idx_kraw.upload(h_idx_kraw); d_idx_knorm.upload(h_idx_knorm);
+    DevBuf<long long> d_at;
+    d_at.upload(h_at);
+
+    const int max_kv_cells = sparse_case ? sel_cap : ((int) max_len + 2);
+    const size_t part_floats = std::max<size_t>(
+        (size_t) n_rows * (size_t) max_blocks,
+        (size_t) std::max(n_rows, 16) * (size_t) n_head *
+            (size_t) ((max_kv_cells + 63) / 64) * (size_t) (hd + 2));
+    DevBuf<float> d_scratch(part_floats);
+    DevBuf<float> d_score_ref((size_t) n_rows * (size_t) max_blocks);
+    DevBuf<float> d_score_cow((size_t) n_rows * (size_t) max_blocks);
+    DevBuf<int32_t> d_sel_ids_ref((size_t) n_rows * sel_cap), d_sel_ids_cow((size_t) n_rows * sel_cap);
+    DevBuf<int32_t> d_sel_cnt_ref((size_t) n_rows), d_sel_cnt_cow((size_t) n_rows);
+    DevBuf<float> d_out_ref((size_t) n_rows * n_head * hd), d_out_ref_g((size_t) n_rows * n_head * hd);
+    DevBuf<float> d_out_cow((size_t) n_rows * n_head * hd), d_out_cow_g((size_t) n_rows * n_head * hd);
+    const size_t q8_bytes = (size_t) n_rows * ((size_t) n_head * hd / 32) * 36;
+    DevBuf<uint8_t> d_q8_ref(q8_bytes), d_q8_cow(q8_bytes);
+
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    q4_qsa_v3_override(use_tc ? 1 : 2);
+#endif
+
+    auto run_pipeline = [&](const QsaSegSlot* slots_ptr, bool any_cow,
+                            float* score_ptr, int32_t* sel_ids_ptr, int32_t* sel_cnt_ptr,
+                            float* out_raw, float* out_gated, uint8_t* q8_ptr) {
+        if (sparse_case) {
+            q4_idx_store_pool_seg(d_idx_kraw.ptr, d_idx_knorm.ptr, slots_ptr, row_map, d_at.ptr,
+                                  idx_dim, idx_block, 64, 0.99f, 1, n_rows, 1e-6f, st);
+        }
+        q4_kv_store_seg(d_k.ptr, d_v.ptr, slots_ptr, row_map, d_at.ptr, kv_mode, n_kv, hd, 0, n_rows, st);
+        if (sparse_case) {
+            q4_qsa_score_seg(d_idx_q.ptr, slots_ptr, row_map, d_at.ptr, score_ptr,
+                             max_blocks, max_blocks, top_blocks, idx_heads, idx_dim, idx_block, n_rows, st);
+            q4_qsa_topk_seg(score_ptr, max_blocks, sel_ids_ptr, sel_cap, sel_cnt_ptr,
+                            top_blocks, idx_block, d_at.ptr, n_rows, st);
+        }
+        bool ok = true;
+        if (out_raw) {
+            ok = ok && q4_seg_attend(d_q.ptr, slots_ptr, row_map, d_at.ptr,
+                                     sparse_case ? sel_ids_ptr : nullptr, sel_cap,
+                                     sparse_case ? sel_cnt_ptr : nullptr,
+                                     out_raw, d_scratch.ptr, part_floats,
+                                     kv_mode, sparse_case, max_kv_cells, hd, n_head, n_kv, 0, n_rows, scale, st,
+                                     nullptr, nullptr, nullptr, any_cow);
+        }
+        if (out_gated) {
+            ok = ok && q4_seg_attend(d_q.ptr, slots_ptr, row_map, d_at.ptr,
+                                     sparse_case ? sel_ids_ptr : nullptr, sel_cap,
+                                     sparse_case ? sel_cnt_ptr : nullptr,
+                                     out_gated, d_scratch.ptr, part_floats,
+                                     kv_mode, sparse_case, max_kv_cells, hd, n_head, n_kv, 0, n_rows, scale, st,
+                                     d_qg.ptr, q8_ptr, nullptr, any_cow);
+        }
+        if (!ok) {
+            std::fprintf(stderr, "FAIL: q4_seg_attend returned false in %s kv=%s any_cow=%d\n",
+                         label, kv_mode_name(kv_mode), (int) any_cow);
+            std::exit(1);
+        }
+    };
+
+    // 4. Eager Contiguous (`any_cow=false`) vs 2-Segment CoW (`any_cow=true`).
+    CK(cudaMemsetAsync(d_score_ref.ptr, 0, d_score_ref.count * sizeof(float), st));
+    CK(cudaMemsetAsync(d_score_cow.ptr, 0, d_score_cow.count * sizeof(float), st));
+    run_pipeline(d_ref_slots.ptr, false, d_score_ref.ptr, d_sel_ids_ref.ptr, d_sel_cnt_ref.ptr,
+                 d_out_ref.ptr, d_out_ref_g.ptr, d_q8_ref.ptr);
+    run_pipeline(d_cow_slots.ptr, true, d_score_cow.ptr, d_sel_ids_cow.ptr, d_sel_cnt_cow.ptr,
+                 d_out_cow.ptr, d_out_cow_g.ptr, d_q8_cow.ptr);
+    CK(cudaStreamSynchronize(st));
+
+    // 5. Bit-exact tail KV store & indexer pool/ring parity against contiguous slices!
+    for (int s = 0; s < n_slots; ++s) {
+        const int plen = slot_pfx[(size_t) s];
+        const int pblks = plen / idx_block;
+        const int tail_end = slot_tail[(size_t) s] + slot_win[(size_t) s];
+        const SlotPools& rp = ref_pools[(size_t) s];
+        const SlotPools& cp = cow_tail_pools[(size_t) s];
+        auto check_slice = [&](const auto& ref_v, size_t ref_off, const auto& cow_v, size_t n_elem, const char* what) {
+            if (ref_off + n_elem > ref_v.size() || n_elem > cow_v.size() ||
+                std::memcmp(ref_v.data() + ref_off, cow_v.data(), n_elem * sizeof(ref_v[0])) != 0) {
+                std::fprintf(stderr, "FAIL: CoW %s store mismatch in %s kv=%s slot=%d (plen=%d tail_end=%d)\n",
+                             what, label, kv_mode_name(kv_mode), s, plen, tail_end);
+                std::exit(1);
+            }
+        };
+        if (kv_mode == kQsaSegFp16) {
+            check_slice(rp.k_f16.download(rp.k_f16.count), (size_t) plen * kv_dim,
+                        cp.k_f16.download(cp.k_f16.count), (size_t) tail_end * kv_dim, "k_f16");
+            check_slice(rp.v_f16.download(rp.v_f16.count), (size_t) plen * kv_dim,
+                        cp.v_f16.download(cp.v_f16.count), (size_t) tail_end * kv_dim, "v_f16");
+        } else if (kv_mode == kQsaSegQ8_0) {
+            check_slice(rp.k_q8.download(rp.k_q8.count), (size_t) plen * kv_dim,
+                        cp.k_q8.download(cp.k_q8.count), (size_t) tail_end * kv_dim, "k_q8");
+            check_slice(rp.v_q8.download(rp.v_q8.count), (size_t) plen * kv_dim,
+                        cp.v_q8.download(cp.v_q8.count), (size_t) tail_end * kv_dim, "v_q8");
+            check_slice(rp.k_sc.download(rp.k_sc.count), (size_t) plen * nb_kv,
+                        cp.k_sc.download(cp.k_sc.count), (size_t) tail_end * nb_kv, "k_sc");
+            check_slice(rp.v_sc.download(rp.v_sc.count), (size_t) plen * nb_kv,
+                        cp.v_sc.download(cp.v_sc.count), (size_t) tail_end * nb_kv, "v_sc");
+        } else if (kv_mode == kQsaSegNvfp4) {
+            check_slice(rp.k_nv4.download(rp.k_nv4.count), (size_t) plen * nv4_row_b,
+                        cp.k_nv4.download(cp.k_nv4.count), (size_t) tail_end * nv4_row_b, "k_nv4");
+            check_slice(rp.v_nv4.download(rp.v_nv4.count), (size_t) plen * nv4_row_b,
+                        cp.v_nv4.download(cp.v_nv4.count), (size_t) tail_end * nv4_row_b, "v_nv4");
+        }
+        if (sparse_case) {
+            check_slice(rp.idx_pool.download(rp.idx_pool.count), (size_t) pblks * idx_dim,
+                        cp.idx_pool.download(cp.idx_pool.count), (size_t) tail_blks_caps[(size_t) s] * idx_dim,
+                        "idx_pool");
+            check_slice(rp.idx_raw_ring.download(rp.idx_raw_ring.count), 0,
+                        cp.idx_raw_ring.download(cp.idx_raw_ring.count), cp.idx_raw_ring.count, "idx_raw_ring");
+        }
+    }
+
+    // 6. Bit-exact QSA score & top-K parity.
+    if (sparse_case) {
+        const auto sc_ref = d_score_ref.download(d_score_ref.count);
+        const auto sc_cow = d_score_cow.download(d_score_cow.count);
+        if (std::memcmp(sc_ref.data(), sc_cow.data(), sc_ref.size() * sizeof(float)) != 0) {
+            std::fprintf(stderr, "FAIL: CoW q4_qsa_score_seg not bit-exact in %s kv=%s\n",
+                         label, kv_mode_name(kv_mode));
+            std::exit(1);
+        }
+        const auto cnt_ref = d_sel_cnt_ref.download((size_t) n_rows);
+        const auto cnt_cow = d_sel_cnt_cow.download((size_t) n_rows);
+        const auto ids_ref = d_sel_ids_ref.download((size_t) n_rows * sel_cap);
+        const auto ids_cow = d_sel_ids_cow.download((size_t) n_rows * sel_cap);
+        for (int r = 0; r < n_rows; ++r) {
+            if (cnt_ref[(size_t) r] != cnt_cow[(size_t) r]) {
+                std::fprintf(stderr, "FAIL: CoW sel_count mismatch row %d in %s: ref=%d cow=%d\n",
+                             r, label, cnt_ref[(size_t) r], cnt_cow[(size_t) r]);
+                std::exit(1);
+            }
+            for (int j = 0; j < cnt_ref[(size_t) r]; ++j) {
+                if (ids_ref[(size_t) r * sel_cap + j] != ids_cow[(size_t) r * sel_cap + j]) {
+                    std::fprintf(stderr, "FAIL: CoW sel_ids mismatch row %d idx %d in %s: ref=%d cow=%d\n",
+                                 r, j, label, ids_ref[(size_t) r * sel_cap + j], ids_cow[(size_t) r * sel_cap + j]);
+                    std::exit(1);
+                }
+            }
+        }
+    }
+
+    // 7. Attention parity (<= 1e-5 max abs diff; unfused, gated, and Q8_1).
+    const auto out_ref = d_out_ref.download(d_out_ref.count);
+    const auto out_cow = d_out_cow.download(d_out_cow.count);
+    const auto out_ref_g = d_out_ref_g.download(d_out_ref_g.count);
+    const auto out_cow_g = d_out_cow_g.download(d_out_cow_g.count);
+    const auto q8_ref = d_q8_ref.download(q8_bytes);
+    const auto q8_cow = d_q8_cow.download(q8_bytes);
+    const float diff_raw = max_abs_diff(out_ref, out_cow);
+    const float diff_gated = max_abs_diff(out_ref_g, out_cow_g);
+    if (diff_raw > 1e-5f || diff_gated > 1e-5f ||
+        (diff_gated == 0.0f && std::memcmp(q8_ref.data(), q8_cow.data(), q8_bytes) != 0)) {
+        std::fprintf(stderr, "FAIL: CoW attend parity in %s kv=%s tc=%d diff_raw=%.3e diff_gated=%.3e\n",
+                     label, kv_mode_name(kv_mode), (int) use_tc, diff_raw, diff_gated);
+        std::exit(1);
+    }
+
+    // 8. CUDA Graph capture + Replay 1 (identical at) + Replay 2 (+1 advance without re-capture).
+    if (test_graph) {
+        DevBuf<float> d_out_g((size_t) n_rows * n_head * hd);
+        DevBuf<uint8_t> d_q8_g(q8_bytes);
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+
+        CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+        run_pipeline(d_cow_slots.ptr, true, d_score_cow.ptr, d_sel_ids_cow.ptr, d_sel_cnt_cow.ptr,
+                     nullptr, d_out_g.ptr, d_q8_g.ptr);
+        CK(cudaStreamEndCapture(st, &graph));
+        CK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+
+        // Replay 1: identical positions -> BIT-EXACT with eager CoW.
+        CK(cudaGraphLaunch(exec, st));
+        CK(cudaStreamSynchronize(st));
+        const auto og1 = d_out_g.download(d_out_g.count);
+        const auto q8_g1 = d_q8_g.download(q8_bytes);
+        if (std::memcmp(out_cow_g.data(), og1.data(), og1.size() * sizeof(float)) != 0 ||
+            std::memcmp(q8_cow.data(), q8_g1.data(), q8_bytes) != 0) {
+            std::fprintf(stderr, "FAIL: CoW CUDA Graph replay 1 != eager in %s kv=%s tc=%d\n",
+                         label, kv_mode_name(kv_mode), (int) use_tc);
+            std::exit(1);
+        }
+
+        // Replay 2: advance `at` by +1 without re-capturing graph!
+        for (int r = 0; r < n_rows; ++r) {
+            h_at[(size_t) (2 * r)] += 1;
+            h_at[(size_t) (2 * r + 1)] += 1;
+        }
+        d_at.upload(h_at);
+        CK(cudaMemsetAsync(d_score_ref.ptr, 0, d_score_ref.count * sizeof(float), st));
+        CK(cudaMemsetAsync(d_score_cow.ptr, 0, d_score_cow.count * sizeof(float), st));
+        run_pipeline(d_ref_slots.ptr, false, d_score_ref.ptr, d_sel_ids_ref.ptr, d_sel_cnt_ref.ptr,
+                     nullptr, d_out_ref_g.ptr, d_q8_ref.ptr);
+        run_pipeline(d_cow_slots.ptr, true, d_score_cow.ptr, d_sel_ids_cow.ptr, d_sel_cnt_cow.ptr,
+                     nullptr, d_out_cow_g.ptr, d_q8_cow.ptr);
+        CK(cudaStreamSynchronize(st));
+        const auto ore2 = d_out_ref_g.download(d_out_ref_g.count);
+        const auto oce2 = d_out_cow_g.download(d_out_cow_g.count);
+        const auto q8_e2 = d_q8_cow.download(q8_bytes);
+        if (max_abs_diff(ore2, oce2) > 1e-5f) {
+            std::fprintf(stderr, "FAIL: CoW eager +1 != contiguous ref in %s kv=%s tc=%d diff=%.3e\n",
+                         label, kv_mode_name(kv_mode), (int) use_tc, max_abs_diff(ore2, oce2));
+            std::exit(1);
+        }
+
+        CK(cudaGraphLaunch(exec, st));
+        CK(cudaStreamSynchronize(st));
+        const auto og2 = d_out_g.download(d_out_g.count);
+        const auto q8_g2 = d_q8_g.download(q8_bytes);
+        if (std::memcmp(oce2.data(), og2.data(), og2.size() * sizeof(float)) != 0 ||
+            std::memcmp(q8_e2.data(), q8_g2.data(), q8_bytes) != 0) {
+            std::fprintf(stderr, "FAIL: CoW CUDA Graph replay 2 (+1) != eager in %s kv=%s tc=%d\n",
+                         label, kv_mode_name(kv_mode), (int) use_tc);
+            std::exit(1);
+        }
+        CK(cudaGraphExecDestroy(exec));
+        CK(cudaGraphDestroy(graph));
+    }
+
+    // 9. Verify shared prefix stayed 100% immutable!
+    if (shared_pfx_len > 0) {
+        assert_pool_unchanged(shared_pfx, pfx_snap, kv_mode, sparse_case, label);
+    }
+
+    std::printf("  PASS CoW-2seg %-12s kv=%-5s slots=%d rows=%2d sparse=%d tc=%d graph=%d  raw=%.2e gated=%.2e\n",
+                label, kv_mode_name(kv_mode), n_slots, n_rows, (int) sparse_case, (int) use_tc, (int) test_graph,
+                diff_raw, diff_gated);
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    q4_qsa_v3_override(-1);
+#endif
+}
+
+void run_cow_prefix_guard_test(cudaStream_t st) {
+    const int n_kv = 2, hd = 256, kv_dim = n_kv * hd;
+    const int idx_dim = 128, idx_block = 4;
+    const int pfx_len = 64, pfx_blocks = pfx_len / idx_block;
+    const int tail_cap = 16, tail_blks = tail_cap / idx_block;
+
+    for (int kv_mode : {kQsaSegFp16, kQsaSegQ8_0, kQsaSegNvfp4}) {
+        SlotPools pfx;
+        alloc_slot_pool(pfx, kv_mode, pfx_len, n_kv, hd, true, idx_dim, pfx_blocks);
+        auto fill_byte = [](auto& buf, int val) {
+            if (buf.ptr && buf.count) CK(cudaMemset(buf.ptr, val, buf.count * sizeof(buf.ptr[0])));
+        };
+        auto fill_pool_byte = [&](SlotPools& p, int val) {
+            fill_byte(p.k_f16, val); fill_byte(p.v_f16, val);
+            fill_byte(p.k_q8, val);  fill_byte(p.v_q8, val);
+            fill_byte(p.k_sc, val);  fill_byte(p.v_sc, val);
+            fill_byte(p.k_nv4, val); fill_byte(p.v_nv4, val);
+            fill_byte(p.idx_pool, val); fill_byte(p.idx_raw_ring, val);
+        };
+        fill_pool_byte(pfx, 0x5A);
+        const PoolSnapshot pfx_snap = snap_pool(pfx, kv_mode, true);
+
+        // Slot 0: valid suffix pos=67 (completes tail block 0); Slot 1: invalid pos=63 (<pfx_len, block boundary);
+        // Slot 2: invalid pos=62 (<pfx_len, mid-block).
+        std::vector<SlotPools> tails(3);
+        std::vector<QsaSegSlot> h_slots(3);
+        for (int s = 0; s < 3; ++s) {
+            alloc_slot_pool(tails[(size_t) s], kv_mode, tail_cap, n_kv, hd, true, idx_dim, tail_blks);
+            fill_pool_byte(tails[(size_t) s], 0xA5);
+            bind_seg_slot(h_slots[(size_t) s], tails[(size_t) s], &pfx, kv_mode, pfx_len, pfx_blocks);
+        }
+        const PoolSnapshot guard1_snap = snap_pool(tails[1], kv_mode, true);
+        const PoolSnapshot guard2_snap = snap_pool(tails[2], kv_mode, true);
+        const auto ring1_snap = tails[1].idx_raw_ring.download(tails[1].idx_raw_ring.count);
+        const auto ring2_snap = tails[2].idx_raw_ring.download(tails[2].idx_raw_ring.count);
+
+        DevBuf<QsaSegSlot> d_slots(3);
+        d_slots.upload(h_slots);
+        DevBuf<float> d_k, d_v, d_idx_kraw, d_idx_knorm;
+        d_k.upload(std::vector<float>((size_t) 3 * kv_dim, 0.75f));
+        d_v.upload(std::vector<float>((size_t) 3 * kv_dim, -0.5f));
+        d_idx_kraw.upload(std::vector<float>((size_t) 3 * idx_dim, 0.25f));
+        d_idx_knorm.upload(std::vector<float>((size_t) idx_dim, 1.0f));
+        DevBuf<long long> d_at;
+        d_at.upload(std::vector<long long>{67, 67, 63, 63, 62, 62});
+        QsaSegRowMap row_map{};
+        row_map.slot[0] = 0; row_map.slot[1] = 1; row_map.slot[2] = 2;
+
+        q4_idx_store_pool_seg(d_idx_kraw.ptr, d_idx_knorm.ptr, d_slots.ptr, row_map, d_at.ptr,
+                              idx_dim, idx_block, 64, 0.99f, 1, 3, 1e-6f, st);
+        q4_kv_store_seg(d_k.ptr, d_v.ptr, d_slots.ptr, row_map, d_at.ptr, kv_mode, n_kv, hd, 0, 3, st);
+        CK(cudaStreamSynchronize(st));
+
+        assert_pool_unchanged(pfx, pfx_snap, kv_mode, true, "guard-pfx");
+        assert_pool_unchanged(tails[1], guard1_snap, kv_mode, true, "guard-slot1-blk-end");
+        assert_pool_unchanged(tails[2], guard2_snap, kv_mode, true, "guard-slot2-mid-blk");
+        const auto ring1_cur = tails[1].idx_raw_ring.download(tails[1].idx_raw_ring.count);
+        const auto ring2_cur = tails[2].idx_raw_ring.download(tails[2].idx_raw_ring.count);
+        if (std::memcmp(ring1_snap.data(), ring1_cur.data(), ring1_snap.size() * sizeof(float)) != 0 ||
+            std::memcmp(ring2_snap.data(), ring2_cur.data(), ring2_snap.size() * sizeof(float)) != 0) {
+            std::fprintf(stderr, "FAIL: CoW guard mutated idx_raw_ring for pos < pfx_len (kv=%s)\n",
+                         kv_mode_name(kv_mode));
+            std::exit(1);
+        }
+        // Verify valid slot 0 (pos=67 -> lpos=3, lb=0) actually wrote non-sentinel data into tail block 0.
+        const auto slot0_pool = tails[0].idx_pool.download((size_t) idx_dim);
+        uint32_t sent_bits = 0xA5A5A5A5u;
+        bool wrote_blk0 = false;
+        for (float v : slot0_pool) {
+            uint32_t b = 0;
+            std::memcpy(&b, &v, 4);
+            if (b != sent_bits) { wrote_blk0 = true; break; }
+        }
+        if (!wrote_blk0) {
+            std::fprintf(stderr, "FAIL: CoW guard erroneously blocked valid slot 0 tail block 0 write (kv=%s)\n",
+                         kv_mode_name(kv_mode));
+            std::exit(1);
+        }
+    }
+    std::printf("  PASS CoW-2seg prefix-write guard (pos < pfx_len blocked cleanly for fp16/q8_0/nvfp4)\n");
+}
+
+void run_cow_2seg_bench(cudaStream_t st) {
+    // 2-segment CoW Latency Microbenchmark: exact Qwen4-35B-A3B shape (n_head=16, n_kv=2, hd=256, G=8)
+    // C=8 slots, n_rows=8 (1 tok/slot) & 16 (2 tok/slot MTP=2), q8_0 & nvfp4,
+    // Dense (pos=2048, pfx=1536, tail=512) and Sparse QSA (pos=8704, pfx=8192, tail=512, idx_block=4, top_blocks=512).
+    const int n_slots = 8;
+    const int n_head = 16, n_kv = 2, hd = 256;
+    const int kv_dim = n_kv * hd;
+    const int idx_heads = 4, idx_dim = 128, idx_block = 4, top_blocks = 512;
+    const float scale = 1.0f / std::sqrt((float) hd);
+    const int warmup_iters = 20, timed_iters = 200;
+
+    struct BenchCase {
+        const char* name;
+        bool sparse;
+        int total_pos;
+        int pfx_len;
+    };
+    const BenchCase cases[] = {
+        {"dense-2k",   false, 2048, 1536},
+        {"qsa-8k+512", true,  8704, 8192},
+    };
+
+    std::printf("\n=== 2-Segment CoW Microbenchmark (C=%d, n_head=%d, n_kv=%d, hd=%d, %d warmup + %d iters) ===\n",
+                n_slots, n_head, n_kv, hd, warmup_iters, timed_iters);
+    std::printf("  %-10s %-5s rows tc | contig_us  cow2seg_us (overhead_pct) | cow_iso_us (iso_ovh_pct)\n",
+                "case", "kv");
+
+    cudaEvent_t ev_start = nullptr, ev_stop = nullptr;
+    CK(cudaEventCreate(&ev_start));
+    CK(cudaEventCreate(&ev_stop));
+
+    std::mt19937 rng(9901u);
+    std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+
+    for (const BenchCase& bc : cases) {
+        const int tail_len = bc.total_pos - bc.pfx_len;
+        const int pfx_blocks = bc.pfx_len / idx_block;
+        const int total_blocks = (bc.total_pos + idx_block - 1) / idx_block;
+        const int tail_blocks = (tail_len + idx_block - 1) / idx_block;
+        const int sel_cap = top_blocks * idx_block + idx_block;
+        const int max_kv_cells = bc.sparse ? sel_cap : bc.total_pos;
+
+        for (int kv_mode : {kQsaSegQ8_0, kQsaSegNvfp4}) {
+            // Allocate shared prefix, 8 isolated prefixes (same footprint as contiguous), 8 contiguous pools, 8 tails.
+            SlotPools shared_pfx;
+            alloc_slot_pool(shared_pfx, kv_mode, bc.pfx_len, n_kv, hd, bc.sparse, idx_dim, pfx_blocks);
+            {
+                std::vector<float> hk((size_t) bc.pfx_len * kv_dim), hv((size_t) bc.pfx_len * kv_dim);
+                for (float& x : hk) x = dist(rng);
+                for (float& x : hv) x = dist(rng);
+                DevBuf<float> dk, dv;
+                dk.upload(hk); dv.upload(hv);
+                fill_pool_rows(shared_pfx, kv_mode, dk.ptr, dv.ptr, 0, bc.pfx_len, n_kv, hd, st);
+                if (bc.sparse) {
+                    std::vector<float> hp((size_t) pfx_blocks * idx_dim);
+                    for (float& x : hp) x = dist(rng);
+                    shared_pfx.idx_pool.upload(hp);
+                }
+                CK(cudaStreamSynchronize(st));
+            }
+
+            std::vector<SlotPools> contig_pools((size_t) n_slots);
+            std::vector<SlotPools> iso_pfx_pools((size_t) n_slots);
+            std::vector<SlotPools> tail_pools((size_t) n_slots);
+            std::vector<QsaSegSlot> h_contig((size_t) n_slots);
+            std::vector<QsaSegSlot> h_shared((size_t) n_slots);
+            std::vector<QsaSegSlot> h_iso((size_t) n_slots);
+
+            for (int s = 0; s < n_slots; ++s) {
+                alloc_slot_pool(contig_pools[(size_t) s], kv_mode, bc.total_pos, n_kv, hd, bc.sparse, idx_dim, total_blocks);
+                alloc_slot_pool(iso_pfx_pools[(size_t) s], kv_mode, bc.pfx_len, n_kv, hd, bc.sparse, idx_dim, pfx_blocks);
+                alloc_slot_pool(tail_pools[(size_t) s], kv_mode, tail_len, n_kv, hd, bc.sparse, idx_dim, tail_blocks);
+
+                copy_pool_rows_d2d(contig_pools[(size_t) s], 0, shared_pfx, 0, bc.pfx_len, kv_mode, n_kv, hd, st);
+                copy_pool_rows_d2d(iso_pfx_pools[(size_t) s], 0, shared_pfx, 0, bc.pfx_len, kv_mode, n_kv, hd, st);
+                {
+                    std::vector<float> hk((size_t) tail_len * kv_dim), hv((size_t) tail_len * kv_dim);
+                    for (float& x : hk) x = dist(rng);
+                    for (float& x : hv) x = dist(rng);
+                    DevBuf<float> dk, dv;
+                    dk.upload(hk); dv.upload(hv);
+                    fill_pool_rows(contig_pools[(size_t) s], kv_mode, dk.ptr, dv.ptr, bc.pfx_len, tail_len, n_kv, hd, st);
+                    fill_pool_rows(tail_pools[(size_t) s], kv_mode, dk.ptr, dv.ptr, 0, tail_len, n_kv, hd, st);
+                    CK(cudaStreamSynchronize(st));
+                }
+                if (bc.sparse) {
+                    CK(cudaMemcpyAsync(contig_pools[(size_t) s].idx_pool.ptr, shared_pfx.idx_pool.ptr,
+                                       (size_t) pfx_blocks * idx_dim * sizeof(float), cudaMemcpyDeviceToDevice, st));
+                    CK(cudaMemcpyAsync(iso_pfx_pools[(size_t) s].idx_pool.ptr, shared_pfx.idx_pool.ptr,
+                                       (size_t) pfx_blocks * idx_dim * sizeof(float), cudaMemcpyDeviceToDevice, st));
+                    std::vector<float> htp((size_t) tail_blocks * idx_dim);
+                    for (float& x : htp) x = dist(rng);
+                    DevBuf<float> dtp;
+                    dtp.upload(htp);
+                    CK(cudaMemcpyAsync(contig_pools[(size_t) s].idx_pool.ptr + (size_t) pfx_blocks * idx_dim,
+                                       dtp.ptr, (size_t) tail_blocks * idx_dim * sizeof(float),
+                                       cudaMemcpyDeviceToDevice, st));
+                    CK(cudaMemcpyAsync(tail_pools[(size_t) s].idx_pool.ptr, dtp.ptr,
+                                       (size_t) tail_blocks * idx_dim * sizeof(float), cudaMemcpyDeviceToDevice, st));
+                    CK(cudaStreamSynchronize(st));
+                }
+                CK(cudaStreamSynchronize(st));
+
+                bind_seg_slot(h_contig[(size_t) s], contig_pools[(size_t) s], nullptr, kv_mode, 0, 0);
+                bind_seg_slot(h_shared[(size_t) s], tail_pools[(size_t) s], &shared_pfx, kv_mode, bc.pfx_len, pfx_blocks);
+                bind_seg_slot(h_iso[(size_t) s], tail_pools[(size_t) s], &iso_pfx_pools[(size_t) s],
+                              kv_mode, bc.pfx_len, pfx_blocks);
+            }
+
+            DevBuf<QsaSegSlot> d_contig((size_t) n_slots), d_shared((size_t) n_slots), d_iso((size_t) n_slots);
+            d_contig.upload(h_contig); d_shared.upload(h_shared); d_iso.upload(h_iso);
+
+            for (int n_rows : {8, 16}) {
+                const int tok_per_slot = n_rows / n_slots;
+                QsaSegRowMap row_map{};
+                std::vector<long long> h_at((size_t) 2 * n_rows);
+                for (int s = 0; s < n_slots; ++s) {
+                    for (int w = 0; w < tok_per_slot; ++w) {
+                        const int r = s * tok_per_slot + w;
+                        const long long pos = (long long) bc.total_pos - tok_per_slot + w;
+                        row_map.slot[r] = (uint8_t) s;
+                        h_at[(size_t) (2 * r)] = pos;
+                        h_at[(size_t) (2 * r + 1)] = pos;
+                    }
+                }
+                DevBuf<long long> d_at;
+                d_at.upload(h_at);
+
+                std::vector<float> h_q((size_t) n_rows * n_head * hd);
+                std::vector<float> h_qg((size_t) n_rows * n_head * 2 * hd);
+                std::vector<float> h_idx_q((size_t) n_rows * idx_heads * idx_dim);
+                for (float& x : h_q) x = dist(rng);
+                for (float& x : h_qg) x = dist(rng);
+                for (float& x : h_idx_q) x = dist(rng);
+                DevBuf<float> d_q, d_qg, d_idx_q;
+                d_q.upload(h_q); d_qg.upload(h_qg); d_idx_q.upload(h_idx_q);
+
+                const size_t part_floats = std::max<size_t>(
+                    (size_t) n_rows * (size_t) total_blocks,
+                    (size_t) n_rows * (size_t) n_head * (size_t) ((max_kv_cells + 63) / 64) * (size_t) (hd + 2));
+                DevBuf<float> d_scratch(part_floats);
+                DevBuf<int32_t> d_sel_ids((size_t) n_rows * sel_cap);
+                DevBuf<int32_t> d_sel_cnt((size_t) n_rows);
+                DevBuf<float> d_out_c((size_t) n_rows * n_head * hd);
+                DevBuf<float> d_out_s((size_t) n_rows * n_head * hd);
+                DevBuf<float> d_out_i((size_t) n_rows * n_head * hd);
+                const size_t q8_bytes = (size_t) n_rows * ((size_t) n_head * hd / 32) * 36;
+                DevBuf<uint8_t> d_q8(q8_bytes);
+
+                if (bc.sparse) {
+                    q4_qsa_score_seg(d_idx_q.ptr, d_shared.ptr, row_map, d_at.ptr, d_scratch.ptr,
+                                     total_blocks, total_blocks, top_blocks, idx_heads, idx_dim, idx_block, n_rows, st);
+                    q4_qsa_topk_seg(d_scratch.ptr, total_blocks, d_sel_ids.ptr, sel_cap, d_sel_cnt.ptr,
+                                    top_blocks, idx_block, d_at.ptr, n_rows, st);
+                    CK(cudaStreamSynchronize(st));
+                }
+
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+                for (bool use_tc : {true, false}) {
+                    q4_qsa_v3_override(use_tc ? 1 : 2);
+#else
+                for (bool use_tc : {false}) {
+#endif
+                    auto run_one = [&](const QsaSegSlot* slots_ptr, float* out_ptr, bool any_cow) {
+                        const bool ok = q4_seg_attend(
+                            d_q.ptr, slots_ptr, row_map, d_at.ptr,
+                            bc.sparse ? d_sel_ids.ptr : nullptr, sel_cap,
+                            bc.sparse ? d_sel_cnt.ptr : nullptr,
+                            out_ptr, d_scratch.ptr, part_floats,
+                            kv_mode, bc.sparse, max_kv_cells, hd, n_head, n_kv, 0, n_rows, scale, st,
+                            d_qg.ptr, d_q8.ptr, nullptr, any_cow);
+                        if (!ok) {
+                            std::fprintf(stderr, "FAIL: bench q4_seg_attend returned false\n");
+                            std::exit(1);
+                        }
+                    };
+
+                    // Sanity-check parity before timing!
+                    run_one(d_contig.ptr, d_out_c.ptr, false);
+                    run_one(d_shared.ptr, d_out_s.ptr, true);
+                    run_one(d_iso.ptr, d_out_i.ptr, true);
+                    CK(cudaStreamSynchronize(st));
+                    const auto oc = d_out_c.download(d_out_c.count);
+                    const auto os = d_out_s.download(d_out_s.count);
+                    const auto oi = d_out_i.download(d_out_i.count);
+                    if (max_abs_diff(oc, os) > 1e-5f || max_abs_diff(oc, oi) > 1e-5f) {
+                        std::fprintf(stderr, "FAIL: bench parity mismatch case=%s kv=%s rows=%d tc=%d\n",
+                                     bc.name, kv_mode_name(kv_mode), n_rows, (int) use_tc);
+                        std::exit(1);
+                    }
+
+                    auto time_us = [&](const QsaSegSlot* slots_ptr, float* out_ptr, bool any_cow) -> double {
+                        for (int it = 0; it < warmup_iters; ++it) run_one(slots_ptr, out_ptr, any_cow);
+                        CK(cudaStreamSynchronize(st));
+                        CK(cudaEventRecord(ev_start, st));
+                        for (int it = 0; it < timed_iters; ++it) run_one(slots_ptr, out_ptr, any_cow);
+                        CK(cudaEventRecord(ev_stop, st));
+                        CK(cudaEventSynchronize(ev_stop));
+                        float ms = 0.0f;
+                        CK(cudaEventElapsedTime(&ms, ev_start, ev_stop));
+                        return (double) ms * 1000.0 / (double) timed_iters;
+                    };
+
+                    const double contig_us = time_us(d_contig.ptr, d_out_c.ptr, false);
+                    const double shared_us = time_us(d_shared.ptr, d_out_s.ptr, true);
+                    const double iso_us    = time_us(d_iso.ptr, d_out_i.ptr, true);
+                    const double shared_ovh = (shared_us - contig_us) / contig_us * 100.0;
+                    const double iso_ovh    = (iso_us - contig_us) / contig_us * 100.0;
+
+                    std::printf("  %-10s %-5s %4d  %d | %9.2f  %10.2f (%+11.2f%%) | %10.2f (%+10.2f%%)\n",
+                                bc.name, kv_mode_name(kv_mode), n_rows, (int) use_tc,
+                                contig_us, shared_us, shared_ovh, iso_us, iso_ovh);
+                }
+            }
+        }
+    }
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    q4_qsa_v3_override(-1);
+#endif
+    CK(cudaEventDestroy(ev_start));
+    CK(cudaEventDestroy(ev_stop));
+}
+
+void run_cow_2seg_tests(cudaStream_t st, bool run_bench) {
+    // Qwen4-35B-A3B exact shape: n_head=16, n_kv=2 (G=8), hd=256, idx_heads=4, idx_dim=128, idx_block=4, top_blocks=512
+    // (Note: kIdxRawRing == 32 in qwen4.cu, so idx_block=4, top_blocks=512 gives 2048 selected cells per row.)
+    const int n_head = 16, n_kv = 2, hd = 256;
+    const int idx_heads = 4, idx_dim = 128, idx_block = 4, top_blocks = 512;
+
+    std::printf("\n--- 2-Segment Zero-Copy KV CoW Parity ---\n");
+    run_cow_prefix_guard_test(st);
+
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    for (bool use_tc : {false, true}) {
+#else
+    for (bool use_tc : {false}) {
+#endif
+        for (int kv_mode : {kQsaSegQ8_0, kQsaSegNvfp4, kQsaSegFp16}) {
+            // 1. Dense: pfx_len=512, n_slots=8, heterogeneous tails 64..256, mixed 1..3 tokens/slot + Graph
+            run_cow_2seg_case(st, "dense-8x", kv_mode,
+                              {512, 512, 512, 512, 512, 512, 512, 512},
+                              {64, 96, 128, 160, 192, 208, 224, 256},
+                              {1, 2, 3, 1, 2, 3, 2, 1},
+                              false, true, n_head, n_kv, hd, idx_heads, idx_dim, idx_block, top_blocks, use_tc);
+
+            // 2. Sparse QSA: pfx_len=8192, n_slots=8, heterogeneous tails 63..512 (hits block boundaries), mixed 1..3 + Graph
+            run_cow_2seg_case(st, "sparse-8x", kv_mode,
+                              {8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192},
+                              {63, 96, 127, 192, 255, 320, 383, 512},
+                              {1, 2, 3, 1, 2, 3, 2, 1},
+                              true, true, n_head, n_kv, hd, idx_heads, idx_dim, idx_block, top_blocks, use_tc);
+
+            // 3. Mixed batch: 4 CoW slots sharing 1 immutable prefix (pfx_len=8192, including tail=3 -> lb=0 completion)
+            //    + 4 contiguous slots (pfx_len=0, pfx_*=nullptr, both short dense and long QSA) in ONE launch!
+            run_cow_2seg_case(st, "mixed-4+4", kv_mode,
+                              {8192, 0, 8192, 0, 8192, 0, 8192, 0},
+                              {3, 63, 63, 512, 192, 2047, 511, 8400},
+                              {2, 1, 3, 2, 1, 3, 2, 1},
+                              true, true, n_head, n_kv, hd, idx_heads, idx_dim, idx_block, top_blocks, use_tc);
+        }
+    }
+
+    // 4. Generic fallback (`q4_seg_attend_generic`, hd=128) mixed CoW + contiguous sparse parity.
+    for (int kv_mode : {kQsaSegQ8_0, kQsaSegNvfp4, kQsaSegFp16}) {
+        run_cow_2seg_case(st, "generic-128", kv_mode,
+                          {128, 0, 128, 0},
+                          {3, 31, 95, 256},
+                          {2, 1, 3, 2},
+                          true, false, 16, 2, 128, 2, 64, 4, 32, false);
+    }
+
+    if (run_bench) {
+        run_cow_2seg_bench(st);
+    }
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    bool run_bench = false;
+    bool bench_only = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--bench") == 0) run_bench = true;
+        else if (std::strcmp(argv[i], "--bench-only") == 0) { run_bench = true; bench_only = true; }
+    }
+
     int dev = 0;
     CK(cudaGetDevice(&dev));
     cudaDeviceProp prop{};
@@ -721,6 +1677,13 @@ int main() {
 
     cudaStream_t st = nullptr;
     CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+
+    if (bench_only) {
+        run_cow_2seg_bench(st);
+        CK(cudaStreamDestroy(st));
+        q4_multi_seg_attn_override(-1);
+        return 0;
+    }
 
     // Real Qwen4-35B-A3B geometry: n_head=32, n_kv=4 (G=8), hd=256, idx_heads=4, idx_dim=128, idx_block=4, top_blocks=512.
     const int n_head = 32, n_kv = 4, hd = 256;
@@ -765,6 +1728,9 @@ int main() {
 
     // 3. Fused multi-sequence GDN decode parity.
     run_gdn_seqs_test(st);
+
+    // 4. 2-Segment Zero-Copy KV CoW parity (+ optional --bench microbenchmark).
+    run_cow_2seg_tests(st, run_bench);
 
     CK(cudaStreamDestroy(st));
     q4_multi_seg_attn_override(-1);

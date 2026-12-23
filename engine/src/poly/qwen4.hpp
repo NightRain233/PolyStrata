@@ -334,11 +334,16 @@ protected:
     bool has_cow_prefix(uint64_t id) const override;
     size_t cow_prefix_bytes(uint64_t id) const override;
     void release_cow_prefix(uint64_t id) override;
-#if defined(STRATA_GPU_METAL)
+#if defined(STRATA_POLY_HAS_KV_COW)
     bool supports_kv_cow_prefix() const override;
     int64_t kv_cow_idx_block() const override;
     int64_t kv_cow_min_len() const override;
     void sync_kv_stream_for_cow() override;
+#if !defined(STRATA_GPU_METAL)
+    void on_kv_cow_changed() override;
+#endif
+#endif
+#if defined(STRATA_GPU_METAL)
     bool export_kv_cow_row_spans(uint64_t id, int64_t at, size_t piece_rows,
                                  std::vector<KvCowRawSpan>& out,
                                  std::vector<uint8_t>& aux_out) const override;
@@ -516,7 +521,7 @@ private:
         int seg_idx = -1;
         int gdn_ro_idx = -1;
         int qsa_ro_idx = -1;
-#if defined(STRATA_GPU_METAL)
+#if defined(STRATA_POLY_HAS_KV_COW)
         size_t kc_buf_idx = SIZE_MAX;
         size_t ks_buf_idx = SIZE_MAX;
         size_t vc_buf_idx = SIZE_MAX;
@@ -640,6 +645,9 @@ private:
         if (kv_cow_pfx_ || !kv_cow_slabs_.empty()) return false;
         return hk_cache() > 0 && kv_ring_alloc() > 0 && hk_format() && opt_.kv_format != KvFmt::kQ4_0;
 #else
+#if defined(STRATA_POLY_HAS_KV_COW)
+        if (kv_cow_pfx_ || !kv_cow_slabs_.empty()) return false;
+#endif
         return hk_cache() > 0 && kv_ring_alloc() > 0 && hk_format();
 #endif
     }
@@ -650,6 +658,9 @@ private:
         if (kv_cow_pfx_ || !kv_cow_slabs_.empty()) return false;
         return hk_cache() > 0 && kv_ring() > 0 && hk_format() && opt_.kv_format != KvFmt::kQ4_0;
 #else
+#if defined(STRATA_POLY_HAS_KV_COW)
+        if (kv_cow_pfx_ || !kv_cow_slabs_.empty()) return false;
+#endif
         return hk_cache() > 0 && kv_ring() > 0 && hk_format();
 #endif
     }
@@ -831,16 +842,24 @@ private:
     void idx_store_pool_raw(const float* idx_kraw, const float* w_k_norm, float* idx_raw_ring, void* idx_pool,
                             int idx_block, int64_t pos, int64_t turn0, int rows,
                             const long long* at = nullptr, const int32_t* block_axes = nullptr
-#if defined(STRATA_GPU_METAL)
+#if defined(STRATA_POLY_HAS_KV_COW)
                             , int32_t pfx_blocks = 0
 #endif
                             ) const;
     void qsa_score_pool(const float* idx_q, const void* pool_base, float* score, int score_stride,
                         int max_blocks, int idx_block, int64_t pos, int rows, const long long* at = nullptr
-#if defined(STRATA_GPU_METAL)
+#if defined(STRATA_POLY_HAS_KV_COW)
                         , const QsaKv2Seg* pfx = nullptr, bool uniform_committed = false
 #endif
                         ) const;
+#if defined(STRATA_POLY_HAS_KV_COW)
+    static bool kv_cow_env_enabled() noexcept;
+    bool kv_cow_env_on_ = kv_cow_env_enabled();
+    bool kv_cow_eligible_at_alloc() const noexcept;
+    int64_t uniform_qsa_idx_block() const noexcept;
+    QsaKv2Seg kv2seg_of(int seq, const CacheSlot& S) const noexcept;
+    static const QsaKv2Seg* kv2seg_ptr(const QsaKv2Seg& seg) noexcept { return seg.pfx_len > 0 ? &seg : nullptr; }
+#endif
 #if defined(STRATA_GPU_METAL)
     static bool metal_idx_pool_fp16_enabled() noexcept;
     static bool metal_kv_cold_interleave_enabled() noexcept;
@@ -848,13 +867,8 @@ private:
     static bool metal_mtp_chain_enabled() noexcept;
     static int metal_mtp_chain_k() noexcept;
     static bool metal_df2_fuse_next_enabled() noexcept;
-    static bool kv_cow_env_enabled() noexcept;
     static int metal_kv_cold_io_threads() noexcept;
     static bool metal_qsa_hk_qkv_overlap_enabled() noexcept;
-    bool kv_cow_eligible_at_alloc() const noexcept;
-    int64_t uniform_qsa_idx_block() const noexcept;
-    QsaKv2Seg kv2seg_of(int seq, const CacheSlot& S) const noexcept;
-    static const QsaKv2Seg* kv2seg_ptr(const QsaKv2Seg& seg) noexcept { return seg.pfx_len > 0 ? &seg : nullptr; }
     void drop_qwen4_metal_graphs();
 #elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
     static bool cuda_gdn_state_bf16_enabled() noexcept;
@@ -1359,6 +1373,7 @@ private:
 #elif !defined(STRATA_GPU_SYCL)
     bool step_multi_seg_max_room_ok(int R) const noexcept;
 #endif
+    void sync_seg_slots_table();
 #endif
     bool ro_verify_en_ = true;
     bool ro_verify_explicit_ = false;

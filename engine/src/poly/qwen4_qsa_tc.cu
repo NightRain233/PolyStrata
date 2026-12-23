@@ -3346,7 +3346,7 @@ struct SegDecArgs {
     QB* q8_out;
 };
 
-template <int KV_MODE, int G_MAX, bool SPARSE>
+template <int KV_MODE, int G_MAX, bool SPARSE, bool TWO_SEG>
 __global__ void __launch_bounds__(DEC_THREADS, (KV_MODE != 0 && G_MAX <= 8) ? 2 : 1)
 attn_chunk_v2_seg_kernel(SegDecArgs a) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -3365,7 +3365,7 @@ attn_chunk_v2_seg_kernel(SegDecArgs a) {
     if (n_here <= 0) return;
 
     const uint8_t sid = a.d_row_map ? a.d_row_map->slot[a.row_off + qi] : a.row_map.slot[qi];
-    const QsaSegSlot sl = a.slots[sid];
+    const QsaSegSlot* const slp = &a.slots[sid];
     const int32_t* ids = SPARSE ? (a.sel_ids + (size_t) qi * (size_t) a.sel_cap) : nullptr;
     const int cell = (t < n_here) ? (SPARSE ? ((c0 + t < a.sel_cap) ? ids[c0 + t] : -1) : (c0 + t)) : -1;
 
@@ -3392,6 +3392,18 @@ attn_chunk_v2_seg_kernel(SegDecArgs a) {
     if (t < DEC_CHUNK) sm.row[t] = (t < n_here && cell >= 0) ? (long long) cell : -1LL;
     __syncthreads();
 
+    const void* const k_pri = slp->k_primary;
+    const void* const v_pri = slp->v_primary;
+    const void* pfx_k_pri = nullptr;
+    const void* pfx_v_pri = nullptr;
+    long long pfx_len = 0;
+    if constexpr (TWO_SEG) {
+        pfx_k_pri = slp->pfx_k_primary;
+        pfx_v_pri = slp->pfx_v_primary;
+        const long long pl = (long long) slp->pfx_len;
+        pfx_len = pl > 0 ? pl : 0LL;
+    }
+
     constexpr int ROW = ChunkSmem<KV_MODE, G_MAX>::ROW;
     constexpr int PER = ROW / 16;
     for (int i = t; i < DEC_CHUNK * PER; i += DEC_THREADS) {
@@ -3401,22 +3413,35 @@ attn_chunk_v2_seg_kernel(SegDecArgs a) {
             *reinterpret_cast<uint4*>(&sm.v[c][j * 16]) = make_uint4(0, 0, 0, 0);
             continue;
         }
+        size_t lr;
+        const void* kp_base;
+        const void* vp_base;
+        if constexpr (TWO_SEG) {
+            const bool in_pfx = (r < pfx_len);
+            lr = (size_t) (in_pfx ? r : (r - pfx_len));
+            kp_base = in_pfx ? pfx_k_pri : k_pri;
+            vp_base = in_pfx ? pfx_v_pri : v_pri;
+        } else {
+            lr = (size_t) r;
+            kp_base = k_pri;
+            vp_base = v_pri;
+        }
         if constexpr (KV_MODE == 0) {
-            const size_t off = ((size_t) r * (size_t) n_kv + (size_t) kvh) * HD;
-            const uint16_t* kf = static_cast<const uint16_t*>(sl.k_primary);
-            const uint16_t* vf = static_cast<const uint16_t*>(sl.v_primary);
+            const size_t off = (lr * (size_t) n_kv + (size_t) kvh) * HD;
+            const uint16_t* kf = static_cast<const uint16_t*>(kp_base);
+            const uint16_t* vf = static_cast<const uint16_t*>(vp_base);
             cp_async16(&sm.k[c][j * 16], reinterpret_cast<const unsigned char*>(kf + off) + j * 16);
             cp_async16(&sm.v[c][j * 16], reinterpret_cast<const unsigned char*>(vf + off) + j * 16);
         } else if constexpr (KV_MODE == 2 || KV_MODE == 3) {
-            const size_t off = ((size_t) r * (size_t) n_kv + (size_t) kvh) * NV4_ROWB;
-            const uint8_t* kp = static_cast<const uint8_t*>(sl.k_primary);
-            const uint8_t* vp = static_cast<const uint8_t*>(sl.v_primary);
+            const size_t off = (lr * (size_t) n_kv + (size_t) kvh) * NV4_ROWB;
+            const uint8_t* kp = static_cast<const uint8_t*>(kp_base);
+            const uint8_t* vp = static_cast<const uint8_t*>(vp_base);
             cp_async16(&sm.k[c][j * 16], kp + off + j * 16);
             cp_async16(&sm.v[c][j * 16], vp + off + j * 16);
         } else {
-            const size_t off = (size_t) r * a.q8_cs + (size_t) kvh * HD;
-            const int8_t* kq = static_cast<const int8_t*>(sl.k_primary);
-            const int8_t* vq = static_cast<const int8_t*>(sl.v_primary);
+            const size_t off = lr * a.q8_cs + (size_t) kvh * HD;
+            const int8_t* kq = static_cast<const int8_t*>(kp_base);
+            const int8_t* vq = static_cast<const int8_t*>(vp_base);
             cp_async16(&sm.k[c][j * 16], kq + off + j * 16);
             cp_async16(&sm.v[c][j * 16], vq + off + j * 16);
         }
@@ -3426,11 +3451,20 @@ attn_chunk_v2_seg_kernel(SegDecArgs a) {
             const int c = t & (DEC_CHUNK - 1);
             const long long r = sm.row[c];
             if (r >= 0) {
-                const size_t soff = (size_t) r * a.q8_ss + (size_t) kvh * NSC_Q8;
-                const uint16_t* ksc = static_cast<const uint16_t*>(sl.k_aux);
-                const uint16_t* vsc = static_cast<const uint16_t*>(sl.v_aux);
-                if (t < DEC_CHUNK) cp_async16(&sm.ks[c][0], ksc + soff);
-                else cp_async16(&sm.vs[c][0], vsc + soff);
+                size_t lr;
+                const uint16_t* sc_base;
+                if constexpr (TWO_SEG) {
+                    const bool in_pfx = (r < pfx_len);
+                    lr = (size_t) (in_pfx ? r : (r - pfx_len));
+                    if (t < DEC_CHUNK) sc_base = static_cast<const uint16_t*>(in_pfx ? slp->pfx_k_aux : slp->k_aux);
+                    else sc_base = static_cast<const uint16_t*>(in_pfx ? slp->pfx_v_aux : slp->v_aux);
+                } else {
+                    lr = (size_t) r;
+                    sc_base = static_cast<const uint16_t*>((t < DEC_CHUNK) ? slp->k_aux : slp->v_aux);
+                }
+                const size_t soff = lr * a.q8_ss + (size_t) kvh * NSC_Q8;
+                if (t < DEC_CHUNK) cp_async16(&sm.ks[c][0], sc_base + soff);
+                else cp_async16(&sm.vs[c][0], sc_base + soff);
             } else if (t >= DEC_CHUNK) {
                 *reinterpret_cast<uint4*>(&sm.vs[c][0]) = make_uint4(0, 0, 0, 0);
             }
@@ -3572,7 +3606,7 @@ attn_chunk_v2_seg_kernel(SegDecArgs a) {
 #endif
 }
 
-template <int KV_MODE, bool SPARSE, int RP, int NW, int STG>
+template <int KV_MODE, bool SPARSE, int RP, int NW, int STG, bool TWO_SEG>
 __global__ void __launch_bounds__(32 * NW)
 verify_attn_seg_kernel(SegDecArgs a) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -3593,7 +3627,7 @@ verify_attn_seg_kernel(SegDecArgs a) {
     if (e0 >= n_ids) return;
 
     const uint8_t sid = a.d_row_map ? a.d_row_map->slot[a.row_off + row] : a.row_map.slot[row];
-    const QsaSegSlot sl = a.slots[sid];
+    const QsaSegSlot* const slp = &a.slots[sid];
     const int ntiles = min(VTPS, (n_ids - e0 + VT - 1) / VT);
     const int32_t* ids = SPARSE ? (a.sel_ids + (size_t) row * (size_t) a.sel_cap) : nullptr;
     const int g = warp >> 1, w = warp & 1;
@@ -3623,14 +3657,33 @@ verify_attn_seg_kernel(SegDecArgs a) {
 
     auto stage = [&](int i, bool key) {
         const long long* rr = sm.row + i * VT;
+        long long pfx_len = 0;
+        if constexpr (TWO_SEG) {
+            const long long pl = (long long) slp->pfx_len;
+            pfx_len = pl > 0 ? pl : 0LL;
+        }
         if constexpr (KV_MODE == 0) {
             __half(*dst)[VROW] = key ? sm.k_tile[i % STG] : sm.v_tile[i % STG];
-            const uint16_t* src = static_cast<const uint16_t*>(key ? sl.k_primary : sl.v_primary);
+            const uint16_t* const tail_src = static_cast<const uint16_t*>(key ? slp->k_primary : slp->v_primary);
+            const uint16_t* pfx_src = nullptr;
+            if constexpr (TWO_SEG) {
+                pfx_src = static_cast<const uint16_t*>(key ? slp->pfx_k_primary : slp->pfx_v_primary);
+            }
             for (int j = t; j < VT * (HD / 8); j += NT) {
                 const int c = j / (HD / 8), o = j % (HD / 8);
                 const long long r = rr[c];
                 if (r >= 0) {
-                    const size_t off = ((size_t) r * (size_t) n_kv + (size_t) kvh) * HD + (size_t) o * 8;
+                    size_t lr;
+                    const uint16_t* src;
+                    if constexpr (TWO_SEG) {
+                        const bool in_pfx = (r < pfx_len);
+                        lr = (size_t) (in_pfx ? r : (r - pfx_len));
+                        src = in_pfx ? pfx_src : tail_src;
+                    } else {
+                        lr = (size_t) r;
+                        src = tail_src;
+                    }
+                    const size_t off = (lr * (size_t) n_kv + (size_t) kvh) * HD + (size_t) o * 8;
                     cp_async16(&dst[c][o * 8], src + off);
                 } else {
                     *reinterpret_cast<uint4*>(&dst[c][o * 8]) = make_uint4(0, 0, 0, 0);
@@ -3639,22 +3692,50 @@ verify_attn_seg_kernel(SegDecArgs a) {
         } else if constexpr (KV_MODE == 1) {
             int8_t(*dst)[HD] = key ? sm.kc[i % STG] : sm.vc[i % STG];
             uint16_t(*dsc)[NSC_Q8] = key ? sm.ks[i % STG] : sm.vs[i % STG];
-            const int8_t* src = static_cast<const int8_t*>(key ? sl.k_primary : sl.v_primary);
-            const uint16_t* ssc = static_cast<const uint16_t*>(key ? sl.k_aux : sl.v_aux);
+            const int8_t* const tail_src = static_cast<const int8_t*>(key ? slp->k_primary : slp->v_primary);
+            const int8_t* pfx_src = nullptr;
+            if constexpr (TWO_SEG) {
+                pfx_src = static_cast<const int8_t*>(key ? slp->pfx_k_primary : slp->pfx_v_primary);
+            }
             for (int j = t; j < VT * (HD / 16); j += NT) {
                 const int c = j / (HD / 16), o = j % (HD / 16);
                 const long long r = rr[c];
                 if (r >= 0) {
-                    const size_t off = (size_t) r * a.q8_cs + (size_t) kvh * HD + (size_t) o * 16;
+                    size_t lr;
+                    const int8_t* src;
+                    if constexpr (TWO_SEG) {
+                        const bool in_pfx = (r < pfx_len);
+                        lr = (size_t) (in_pfx ? r : (r - pfx_len));
+                        src = in_pfx ? pfx_src : tail_src;
+                    } else {
+                        lr = (size_t) r;
+                        src = tail_src;
+                    }
+                    const size_t off = lr * a.q8_cs + (size_t) kvh * HD + (size_t) o * 16;
                     cp_async16(&dst[c][o * 16], src + off);
                 } else {
                     *reinterpret_cast<uint4*>(&dst[c][o * 16]) = make_uint4(0, 0, 0, 0);
                 }
             }
+            const uint16_t* const tail_ssc = static_cast<const uint16_t*>(key ? slp->k_aux : slp->v_aux);
+            const uint16_t* pfx_ssc = nullptr;
+            if constexpr (TWO_SEG) {
+                pfx_ssc = static_cast<const uint16_t*>(key ? slp->pfx_k_aux : slp->pfx_v_aux);
+            }
             for (int c = t; c < VT; c += NT) {
                 const long long r = rr[c];
                 if (r >= 0) {
-                    const size_t soff = (size_t) r * a.q8_ss + (size_t) kvh * NSC_Q8;
+                    size_t lr;
+                    const uint16_t* ssc;
+                    if constexpr (TWO_SEG) {
+                        const bool in_pfx = (r < pfx_len);
+                        lr = (size_t) (in_pfx ? r : (r - pfx_len));
+                        ssc = in_pfx ? pfx_ssc : tail_ssc;
+                    } else {
+                        lr = (size_t) r;
+                        ssc = tail_ssc;
+                    }
+                    const size_t soff = lr * a.q8_ss + (size_t) kvh * NSC_Q8;
                     cp_async16(&dsc[c][0], ssc + soff);
                 } else {
                     *reinterpret_cast<uint4*>(&dsc[c][0]) = make_uint4(0, 0, 0, 0);
@@ -3662,13 +3743,27 @@ verify_attn_seg_kernel(SegDecArgs a) {
             }
         } else {
             uint8_t(*dst)[NV4_ROWB] = key ? sm.kc[i % STG] : sm.vc[i % STG];
-            const uint8_t* src = static_cast<const uint8_t*>(key ? sl.k_primary : sl.v_primary);
+            const uint8_t* const tail_src = static_cast<const uint8_t*>(key ? slp->k_primary : slp->v_primary);
+            const uint8_t* pfx_src = nullptr;
+            if constexpr (TWO_SEG) {
+                pfx_src = static_cast<const uint8_t*>(key ? slp->pfx_k_primary : slp->pfx_v_primary);
+            }
             constexpr int PER = NV4_ROWB / 16;
             for (int j = t; j < VT * PER; j += NT) {
                 const int c = j / PER, o = j % PER;
                 const long long r = rr[c];
                 if (r >= 0) {
-                    const size_t off = ((size_t) r * (size_t) n_kv + (size_t) kvh) * NV4_ROWB + (size_t) o * 16;
+                    size_t lr;
+                    const uint8_t* src;
+                    if constexpr (TWO_SEG) {
+                        const bool in_pfx = (r < pfx_len);
+                        lr = (size_t) (in_pfx ? r : (r - pfx_len));
+                        src = in_pfx ? pfx_src : tail_src;
+                    } else {
+                        lr = (size_t) r;
+                        src = tail_src;
+                    }
+                    const size_t off = (lr * (size_t) n_kv + (size_t) kvh) * NV4_ROWB + (size_t) o * 16;
                     cp_async16(&dst[c][o * 16], src + off);
                 } else {
                     *reinterpret_cast<uint4*>(&dst[c][o * 16]) = make_uint4(0, 0, 0, 0);
@@ -3979,18 +4074,20 @@ qsa_merge_seg_kernel(SegDecArgs a, int chunk_size) {
     }
 }
 
-template <int KV_MODE, int G_MAX, bool SPARSE>
+template <int KV_MODE, int G_MAX, bool SPARSE, bool TWO_SEG>
 bool opt_in_seg_chunk(int dev) {
     static std::atomic<bool> done[64];
     constexpr size_t bytes = sizeof(ChunkSmem<KV_MODE, G_MAX>);
-    return opt_in_smem_once(dev, done, attn_chunk_v2_seg_kernel<KV_MODE, G_MAX, SPARSE>, bytes, /*prefer_smem=*/true);
+    return opt_in_smem_once(dev, done, attn_chunk_v2_seg_kernel<KV_MODE, G_MAX, SPARSE, TWO_SEG>, bytes,
+                            /*prefer_smem=*/true);
 }
 
-template <int KV_MODE, bool SPARSE>
+template <int KV_MODE, bool SPARSE, bool TWO_SEG>
 bool opt_in_seg_verify(int dev) {
     static std::atomic<bool> done[64];
     constexpr size_t bytes = sizeof(VSmem<KV_MODE, 1>);
-    return opt_in_smem_once(dev, done, verify_attn_seg_kernel<KV_MODE, SPARSE, 2, 4, 1>, bytes, /*prefer_smem=*/true);
+    return opt_in_smem_once(dev, done, verify_attn_seg_kernel<KV_MODE, SPARSE, 2, 4, 1, TWO_SEG>, bytes,
+                            /*prefer_smem=*/true);
 }
 
 template <bool SPARSE, bool BASE2>
@@ -3999,38 +4096,93 @@ bool opt_in_seg_merge(int dev, size_t mbytes) {
     return opt_in_smem_grow(dev, mcap, qsa_merge_seg_kernel<SPARSE, BASE2>, mbytes);
 }
 
-template <int KV_MODE, int G_MAX, bool SPARSE>
+template <int KV_MODE, int G_MAX, bool SPARSE, bool TWO_SEG>
 bool launch_seg_chunk_v2(SegDecArgs a, int rows, int dev, cudaStream_t st) {
     constexpr size_t bytes = sizeof(ChunkSmem<KV_MODE, G_MAX>);
-    if (!opt_in_seg_chunk<KV_MODE, G_MAX, SPARSE>(dev)) return false;
+    if (!opt_in_seg_chunk<KV_MODE, G_MAX, SPARSE, TWO_SEG>(dev)) return false;
     const size_t mbytes = 2 * (size_t) a.n_chunks * sizeof(float);
     if (!opt_in_seg_merge<SPARSE, false>(dev, mbytes)) return false;
     const dim3 grid((unsigned) a.n_chunks, (unsigned) a.n_kv, (unsigned) rows);
-    launch_pdl(attn_chunk_v2_seg_kernel<KV_MODE, G_MAX, SPARSE>, grid, dim3(DEC_THREADS), bytes, st, a);
+    launch_pdl(attn_chunk_v2_seg_kernel<KV_MODE, G_MAX, SPARSE, TWO_SEG>, grid, dim3(DEC_THREADS), bytes, st, a);
     launch_pdl(qsa_merge_seg_kernel<SPARSE, false>, dim3((unsigned) a.n_head, (unsigned) rows), dim3(DEC_THREADS),
                mbytes, st, a, DEC_CHUNK);
     checked_launch("attn_chunk_v2_seg");
     return true;
 }
 
-template <int KV_MODE, bool SPARSE>
+template <int KV_MODE, bool SPARSE, bool TWO_SEG>
 bool launch_seg_verify(SegDecArgs a, int rows, int dev, cudaStream_t st) {
     constexpr size_t bytes = sizeof(VSmem<KV_MODE, 1>);
-    if (!opt_in_seg_verify<KV_MODE, SPARSE>(dev)) return false;
+    if (!opt_in_seg_verify<KV_MODE, SPARSE, TWO_SEG>(dev)) return false;
     const size_t mbytes = 2 * (size_t) a.n_chunks * sizeof(float);
     if (!opt_in_seg_merge<SPARSE, true>(dev, mbytes)) return false;
     const dim3 grid((unsigned) a.n_chunks, (unsigned) a.n_kv, (unsigned) rows);
-    launch_pdl(verify_attn_seg_kernel<KV_MODE, SPARSE, 2, 4, 1>, grid, dim3(128), bytes, st, a);
+    launch_pdl(verify_attn_seg_kernel<KV_MODE, SPARSE, 2, 4, 1, TWO_SEG>, grid, dim3(128), bytes, st, a);
     launch_pdl(qsa_merge_seg_kernel<SPARSE, true>, dim3((unsigned) a.n_head, (unsigned) rows), dim3(DEC_THREADS),
                mbytes, st, a, VSPAN);
     checked_launch("verify_attn_seg");
     return true;
 }
 
-template <int KV_MODE, bool SPARSE>
+template <int KV_MODE, bool SPARSE, bool TWO_SEG>
 bool dispatch_seg_chunk_g(SegDecArgs a, int rows, int dev, cudaStream_t st) {
-    if (a.G <= 8) return launch_seg_chunk_v2<KV_MODE, 8, SPARSE>(a, rows, dev, st);
-    return launch_seg_chunk_v2<KV_MODE, 16, SPARSE>(a, rows, dev, st);
+    if (a.G <= 8) return launch_seg_chunk_v2<KV_MODE, 8, SPARSE, TWO_SEG>(a, rows, dev, st);
+    return launch_seg_chunk_v2<KV_MODE, 16, SPARSE, TWO_SEG>(a, rows, dev, st);
+}
+
+template <bool TWO_SEG>
+bool dispatch_seg_attend(bool use_tc_verify, bool sparse, int kv_mode, SegDecArgs da, int nr, int dev,
+                         cudaStream_t st) {
+    if (use_tc_verify) {
+        if (sparse) {
+            if (kv_mode == kQsaSegFp16) return launch_seg_verify<0, true, TWO_SEG>(da, nr, dev, st);
+            if (kv_mode == kQsaSegQ8_0) return launch_seg_verify<1, true, TWO_SEG>(da, nr, dev, st);
+            if (kv_mode == kQsaSegNvfp4) return launch_seg_verify<2, true, TWO_SEG>(da, nr, dev, st);
+            return launch_seg_verify<3, true, TWO_SEG>(da, nr, dev, st);
+        }
+        if (kv_mode == kQsaSegFp16) return launch_seg_verify<0, false, TWO_SEG>(da, nr, dev, st);
+        if (kv_mode == kQsaSegQ8_0) return launch_seg_verify<1, false, TWO_SEG>(da, nr, dev, st);
+        if (kv_mode == kQsaSegNvfp4) return launch_seg_verify<2, false, TWO_SEG>(da, nr, dev, st);
+        return launch_seg_verify<3, false, TWO_SEG>(da, nr, dev, st);
+    }
+    if (sparse) {
+        if (kv_mode == kQsaSegFp16) return dispatch_seg_chunk_g<0, true, TWO_SEG>(da, nr, dev, st);
+        if (kv_mode == kQsaSegQ8_0) return dispatch_seg_chunk_g<1, true, TWO_SEG>(da, nr, dev, st);
+        if (kv_mode == kQsaSegNvfp4) return dispatch_seg_chunk_g<2, true, TWO_SEG>(da, nr, dev, st);
+        return dispatch_seg_chunk_g<3, true, TWO_SEG>(da, nr, dev, st);
+    }
+    if (kv_mode == kQsaSegFp16) return dispatch_seg_chunk_g<0, false, TWO_SEG>(da, nr, dev, st);
+    if (kv_mode == kQsaSegQ8_0) return dispatch_seg_chunk_g<1, false, TWO_SEG>(da, nr, dev, st);
+    if (kv_mode == kQsaSegNvfp4) return dispatch_seg_chunk_g<2, false, TWO_SEG>(da, nr, dev, st);
+    return dispatch_seg_chunk_g<3, false, TWO_SEG>(da, nr, dev, st);
+}
+
+template <bool TWO_SEG>
+void warmup_seg_kernels(int dev) {
+    (void) opt_in_seg_chunk<0, 8, false, TWO_SEG>(dev);
+    (void) opt_in_seg_chunk<0, 8, true, TWO_SEG>(dev);
+    (void) opt_in_seg_chunk<0, 16, false, TWO_SEG>(dev);
+    (void) opt_in_seg_chunk<0, 16, true, TWO_SEG>(dev);
+    (void) opt_in_seg_chunk<1, 8, false, TWO_SEG>(dev);
+    (void) opt_in_seg_chunk<1, 8, true, TWO_SEG>(dev);
+    (void) opt_in_seg_chunk<1, 16, false, TWO_SEG>(dev);
+    (void) opt_in_seg_chunk<1, 16, true, TWO_SEG>(dev);
+    (void) opt_in_seg_chunk<2, 8, false, TWO_SEG>(dev);
+    (void) opt_in_seg_chunk<2, 8, true, TWO_SEG>(dev);
+    (void) opt_in_seg_chunk<2, 16, false, TWO_SEG>(dev);
+    (void) opt_in_seg_chunk<2, 16, true, TWO_SEG>(dev);
+    (void) opt_in_seg_chunk<3, 8, false, TWO_SEG>(dev);
+    (void) opt_in_seg_chunk<3, 8, true, TWO_SEG>(dev);
+    (void) opt_in_seg_chunk<3, 16, false, TWO_SEG>(dev);
+    (void) opt_in_seg_chunk<3, 16, true, TWO_SEG>(dev);
+    (void) opt_in_seg_verify<0, false, TWO_SEG>(dev);
+    (void) opt_in_seg_verify<0, true, TWO_SEG>(dev);
+    (void) opt_in_seg_verify<1, false, TWO_SEG>(dev);
+    (void) opt_in_seg_verify<1, true, TWO_SEG>(dev);
+    (void) opt_in_seg_verify<2, false, TWO_SEG>(dev);
+    (void) opt_in_seg_verify<2, true, TWO_SEG>(dev);
+    (void) opt_in_seg_verify<3, false, TWO_SEG>(dev);
+    (void) opt_in_seg_verify<3, true, TWO_SEG>(dev);
 }
 
 }  // namespace
@@ -4066,30 +4218,8 @@ void q4_seg_attn_warmup(int dev) {
     }
     if (cur != dev) cudaSetDevice(dev);
     // Pre-initialize ALL SMEM attributes (> 32 KiB for Blackwell sm_120) BEFORE CUDA Graph capture!
-    (void) opt_in_seg_chunk<0, 8, false>(dev);
-    (void) opt_in_seg_chunk<0, 8, true>(dev);
-    (void) opt_in_seg_chunk<0, 16, false>(dev);
-    (void) opt_in_seg_chunk<0, 16, true>(dev);
-    (void) opt_in_seg_chunk<1, 8, false>(dev);
-    (void) opt_in_seg_chunk<1, 8, true>(dev);
-    (void) opt_in_seg_chunk<1, 16, false>(dev);
-    (void) opt_in_seg_chunk<1, 16, true>(dev);
-    (void) opt_in_seg_chunk<2, 8, false>(dev);
-    (void) opt_in_seg_chunk<2, 8, true>(dev);
-    (void) opt_in_seg_chunk<2, 16, false>(dev);
-    (void) opt_in_seg_chunk<2, 16, true>(dev);
-    (void) opt_in_seg_chunk<3, 8, false>(dev);
-    (void) opt_in_seg_chunk<3, 8, true>(dev);
-    (void) opt_in_seg_chunk<3, 16, false>(dev);
-    (void) opt_in_seg_chunk<3, 16, true>(dev);
-    (void) opt_in_seg_verify<0, false>(dev);
-    (void) opt_in_seg_verify<0, true>(dev);
-    (void) opt_in_seg_verify<1, false>(dev);
-    (void) opt_in_seg_verify<1, true>(dev);
-    (void) opt_in_seg_verify<2, false>(dev);
-    (void) opt_in_seg_verify<2, true>(dev);
-    (void) opt_in_seg_verify<3, false>(dev);
-    (void) opt_in_seg_verify<3, true>(dev);
+    warmup_seg_kernels<false>(dev);
+    warmup_seg_kernels<true>(dev);
     (void) opt_in_seg_merge<false, false>(dev, 64 * 1024);
     (void) opt_in_seg_merge<true, false>(dev, 64 * 1024);
     (void) opt_in_seg_merge<false, true>(dev, 64 * 1024);
@@ -4102,7 +4232,7 @@ bool q4_seg_attend_tc(const float* q, const QsaSegSlot* d_slots, QsaSegRowMap ro
                       float* out, float* part_buf, size_t part_floats,
                       int kv_mode, bool sparse, int max_kv_cells, int dim, int n_head, int n_kv,
                       size_t q8_rs, int rows, float scale, void* stream,
-                      const float* qg, void* q8_out, const QsaSegRowMap* d_row_map) {
+                      const float* qg, void* q8_out, const QsaSegRowMap* d_row_map, bool any_cow) {
     if (rows <= 0 || rows > kQsaSegMaxRows || !q || !d_slots) return false;
     if (!sparse && !at) return false;
     if (sparse && (!sel_ids || !sel_count || sel_cap <= 0)) return false;
@@ -4164,30 +4294,8 @@ bool q4_seg_attend_tc(const float* q, const QsaSegSlot* d_slots, QsaSegRowMap ro
         da.qg = qg ? (qg + (size_t) q0 * (2 * hq)) : nullptr;
         da.q8_out = q8_out ? (reinterpret_cast<QB*>(q8_out) + (size_t) q0 * (hq >> 5)) : nullptr;
 
-        bool ok = false;
-        if (use_tc_verify) {
-            if (sparse) {
-                if (kv_mode == kQsaSegFp16) ok = launch_seg_verify<0, true>(da, nr, dev, st);
-                else if (kv_mode == kQsaSegQ8_0) ok = launch_seg_verify<1, true>(da, nr, dev, st);
-                else if (kv_mode == kQsaSegNvfp4) ok = launch_seg_verify<2, true>(da, nr, dev, st);
-                else ok = launch_seg_verify<3, true>(da, nr, dev, st);
-            } else {
-                if (kv_mode == kQsaSegFp16) ok = launch_seg_verify<0, false>(da, nr, dev, st);
-                else if (kv_mode == kQsaSegQ8_0) ok = launch_seg_verify<1, false>(da, nr, dev, st);
-                else if (kv_mode == kQsaSegNvfp4) ok = launch_seg_verify<2, false>(da, nr, dev, st);
-                else ok = launch_seg_verify<3, false>(da, nr, dev, st);
-            }
-        } else if (sparse) {
-            if (kv_mode == kQsaSegFp16) ok = dispatch_seg_chunk_g<0, true>(da, nr, dev, st);
-            else if (kv_mode == kQsaSegQ8_0) ok = dispatch_seg_chunk_g<1, true>(da, nr, dev, st);
-            else if (kv_mode == kQsaSegNvfp4) ok = dispatch_seg_chunk_g<2, true>(da, nr, dev, st);
-            else ok = dispatch_seg_chunk_g<3, true>(da, nr, dev, st);
-        } else {
-            if (kv_mode == kQsaSegFp16) ok = dispatch_seg_chunk_g<0, false>(da, nr, dev, st);
-            else if (kv_mode == kQsaSegQ8_0) ok = dispatch_seg_chunk_g<1, false>(da, nr, dev, st);
-            else if (kv_mode == kQsaSegNvfp4) ok = dispatch_seg_chunk_g<2, false>(da, nr, dev, st);
-            else ok = dispatch_seg_chunk_g<3, false>(da, nr, dev, st);
-        }
+        const bool ok = any_cow ? dispatch_seg_attend<true>(use_tc_verify, sparse, kv_mode, da, nr, dev, st)
+                                : dispatch_seg_attend<false>(use_tc_verify, sparse, kv_mode, da, nr, dev, st);
         if (!ok) return false;
     }
     return true;
