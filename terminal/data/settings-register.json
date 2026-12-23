@@ -31281,6 +31281,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_TREE16_OVERLAP",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 113,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Metal Tree16 pre-commit overlap (default OFF =0; compacts df2_->landing() first if needed, pre-records ev_df2_tap_, and submits commit_ro_verify_tree() asynchronously so DFlash2 drafting overlaps with GDN/PLE/KV/QSA idx commits).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_TREE_MAX_N",
    "backends": [
     "metal"
