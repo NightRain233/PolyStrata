@@ -36,6 +36,7 @@
 #include "dense_tc.hpp"
 #include "hc_fp8.hpp"
 #include "moe_mxfp8.hpp"
+#include "pinned_upload.hpp"
 #include "prefill_q8_gemm.hpp"
 #include "wide_mmvq.hpp"
 #endif
@@ -10878,7 +10879,207 @@ void Engine::fill_expert_cache() {
     std::jthread ahead;
     int ahead_il = -1;
 #endif
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    constexpr size_t kPinChunk = size_t(16) << 20;
+    struct CudaPinnedOps {
+        cudaStream_t stream = nullptr;
+        cudaEvent_t ev[2] = {nullptr, nullptr};
+        bool ev_ok = false;
+
+        explicit CudaPinnedOps(cudaStream_t st, bool want_events) : stream(st) {
+            if (!want_events) return;
+            if (cudaEventCreateWithFlags(&ev[0], cudaEventDisableTiming) == cudaSuccess &&
+                cudaEventCreateWithFlags(&ev[1], cudaEventDisableTiming) == cudaSuccess) {
+                ev_ok = true;
+            } else {
+                (void) cudaGetLastError();
+                for (int s = 0; s < 2; ++s) {
+                    if (ev[s]) {
+                        (void) cudaEventDestroy(ev[s]);
+                        ev[s] = nullptr;
+                    }
+                }
+            }
+        }
+        ~CudaPinnedOps() noexcept {
+            for (int s = 0; s < 2; ++s) {
+                if (ev[s]) {
+                    (void) cudaEventDestroy(ev[s]);
+                    ev[s] = nullptr;
+                }
+            }
+        }
+        CudaPinnedOps(const CudaPinnedOps&) = delete;
+        CudaPinnedOps& operator=(const CudaPinnedOps&) = delete;
+        CudaPinnedOps(CudaPinnedOps&& o) noexcept
+            : stream(o.stream), ev{o.ev[0], o.ev[1]}, ev_ok(o.ev_ok) {
+            o.ev[0] = nullptr;
+            o.ev[1] = nullptr;
+            o.ev_ok = false;
+        }
+        CudaPinnedOps& operator=(CudaPinnedOps&&) = delete;
+
+        uint8_t* alloc(size_t bytes) noexcept {
+            if (!ev_ok || bytes == 0) return nullptr;
+            void* ptr = nullptr;
+            if (cudaMallocHost(&ptr, bytes) != cudaSuccess || ptr == nullptr) {
+                (void) cudaGetLastError();
+                return nullptr;
+            }
+            return static_cast<uint8_t*>(ptr);
+        }
+        void free(uint8_t* ptr) noexcept {
+            if (ptr) (void) cudaFreeHost(ptr);
+        }
+        void wait_slot(int slot) {
+            ck(cudaEventSynchronize(ev[slot]), "pinned expert cache upload wait");
+        }
+        void submit_slot(int slot, uint8_t* dev_dst, const uint8_t* host_src, size_t bytes) {
+            ck(cudaMemcpyAsync(dev_dst, host_src, bytes, cudaMemcpyHostToDevice, stream),
+               "pinned expert cache upload");
+            const cudaError_t er = cudaEventRecord(ev[slot], stream);
+            if (er != cudaSuccess) {
+                (void) cudaStreamSynchronize(stream);
+                ck(er, "pinned expert cache upload event");
+            }
+        }
+        void sync_all() noexcept {
+            if (stream) (void) cudaStreamSynchronize(stream);
+        }
+    };
+
+    size_t pinned_layer_bytes = 0;
+    for (size_t li0 = 0; li0 < taken.size();) {
+        const int il = taken[li0].il;
+        size_t li1 = li0 + 1;
+        while (li1 < taken.size() && taken[li1].il == il) ++li1;
+        if (!layers_[(size_t) il].mxfp8_slots && (li1 - li0) >= 2 && taken[li0].bytes <= kPinChunk) {
+            for (size_t k = li0; k < li1; ++k) {
+                if (taken[k].bytes <= kPinChunk) pinned_layer_bytes += taken[k].bytes;
+            }
+        }
+        li0 = li1;
+    }
+    const bool any_pinned_layer = pinned_layer_bytes > 0;
+
+    PinnedDoubleUploader<CudaPinnedOps> uploader(any_pinned_layer ? kPinChunk : 0,
+                                                 CudaPinnedOps(cs(st_), any_pinned_layer));
+    constexpr size_t kMinParallelPackBytes = size_t(32) << 20;
+    std::unique_ptr<Workers> tmp_workers;
+    if (uploader.ready() && workers_ == nullptr && pinned_layer_bytes >= kMinParallelPackBytes) {
+        const int avail_threads = opt_.threads > 0 ? opt_.threads : default_threads(opt_.stay_near);
+        const int pack_threads = std::clamp(avail_threads, 1, 8);
+        if (pack_threads > 1) tmp_workers = std::make_unique<Workers>(pack_threads);
+    }
+    Workers* const pack_workers = workers_ ? workers_.get() : tmp_workers.get();
+    int pin_slot = 0;
+    std::vector<size_t> layer_bytes;
+    std::vector<PinnedBatchRange> batches;
+    std::vector<PinnedExpertSlot> batch_slots;
     std::vector<uint8_t> mx_tmp;
+
+    const auto upload_one_h2d = [&](const Cand& c, Layer& L) {
+        uint8_t* s = exp_ + exp_at_;
+        exp_at_ += c.bytes;
+        const size_t e = (size_t) c.e;
+        const uint8_t* g_src = L.exp_gate + e * L.gu_stride;
+        const uint8_t* u_src = L.exp_up + e * L.u_stride;
+        const uint8_t* d_src = L.exp_down + e * L.d_bytes;
+        if (L.mxfp8_slots) {
+            const size_t total_mx = 2 * L.mxfp8_gu_bytes + L.mxfp8_d_bytes;
+            if (mx_tmp.size() < total_mx) mx_tmp.resize(total_mx);
+            moe_mxfp8::convert_q8_0_host(g_src, mx_tmp.data(), n_ff_exp_, n_embd_);
+            moe_mxfp8::convert_q8_0_host(u_src, mx_tmp.data() + L.mxfp8_gu_bytes, n_ff_exp_, n_embd_);
+            moe_mxfp8::convert_q8_0_host(d_src, mx_tmp.data() + 2 * L.mxfp8_gu_bytes, n_embd_, n_ff_exp_);
+            h2d(s, mx_tmp.data(), total_mx);
+        } else {
+            h2d(s, g_src, L.gu_bytes);
+            h2d(s + L.gu_bytes, u_src, L.u_bytes);
+            h2d(s + L.gu2(), d_src, L.d_bytes);
+        }
+        L.slot[e] = s;
+        invalidate_trim_dropped(c.il, c.e);
+        ++cached_;
+        slots_table_dirty_ = true;
+    };
+
+    for (size_t li0 = 0; li0 < taken.size();) {
+        const int il = taken[li0].il;
+        size_t li1 = li0 + 1;
+        while (li1 < taken.size() && taken[li1].il == il) ++li1;
+        Layer& L = layers_[(size_t) il];
+        if (il != at_il) {
+            uploaded(at_il);
+            at_il = il;
+            if (read_ahead_on()) {
+                if (ahead_il == il) ahead.join();
+                else read_layer(il);
+                ahead_il = -1;
+                if (li1 < taken.size()) {
+                    ahead_il = taken[li1].il;
+                    ahead = std::jthread(read_layer, ahead_il);
+                }
+            }
+        }
+        const size_t layer_n = li1 - li0;
+        if (!uploader.ready() || L.mxfp8_slots || layer_n < 2 || taken[li0].bytes > kPinChunk) {
+            for (size_t k = li0; k < li1; ++k) upload_one_h2d(taken[k], L);
+        } else {
+            layer_bytes.resize(layer_n);
+            for (size_t k = 0; k < layer_n; ++k) layer_bytes[k] = taken[li0 + k].bytes;
+            plan_pinned_batches(layer_bytes.data(), layer_n, kPinChunk, batches);
+            for (const PinnedBatchRange& b : batches) {
+                if (b.bytes > kPinChunk) {
+                    for (size_t j = 0; j < b.count; ++j) upload_one_h2d(taken[li0 + b.first + j], L);
+                    continue;
+                }
+                const size_t batch_exp_off = exp_at_;
+                batch_slots.resize(b.count);
+                size_t rel_off = 0;
+                for (size_t j = 0; j < b.count; ++j) {
+                    const Cand& c = taken[li0 + b.first + j];
+                    const size_t e = (size_t) c.e;
+                    batch_slots[j] = PinnedExpertSlot{
+                        rel_off,
+                        c.bytes,
+                        L.exp_gate + e * L.gu_stride,
+                        L.gu_bytes,
+                        L.exp_up + e * L.u_stride,
+                        L.u_bytes,
+                        L.exp_down + e * L.d_bytes,
+                        L.d_bytes,
+                    };
+                    rel_off += c.bytes;
+                }
+                uint8_t* pin = uploader.begin_slot(pin_slot);
+                if (pack_workers != nullptr && pack_workers->threads() > 1 && b.count > 1 &&
+                    b.count <= static_cast<size_t>(INT_MAX)) {
+                    pack_workers->run(static_cast<int>(b.count), [&](int j) {
+                        pack_pinned_expert_slot(pin, batch_slots[(size_t) j]);
+                    });
+                } else {
+                    for (size_t j = 0; j < b.count; ++j) {
+                        pack_pinned_expert_slot(pin, batch_slots[j]);
+                    }
+                }
+                uploader.submit(pin_slot, exp_ + batch_exp_off, b.bytes);
+                pin_slot ^= 1;
+                for (size_t j = 0; j < b.count; ++j) {
+                    const Cand& c = taken[li0 + b.first + j];
+                    uint8_t* s = exp_ + batch_exp_off + batch_slots[j].dst_off;
+                    L.slot[(size_t) c.e] = s;
+                    invalidate_trim_dropped(c.il, c.e);
+                    ++cached_;
+                }
+                exp_at_ = batch_exp_off + b.bytes;
+                slots_table_dirty_ = true;
+            }
+        }
+        li0 = li1;
+    }
+    uploaded(at_il);
+    uploader.finish();
+#else
     for (const Cand& c : taken) {
         Layer& L = layers_[(size_t) c.il];
 #if !defined(STRATA_GPU_METAL)
@@ -10904,21 +11105,9 @@ void Engine::fill_expert_cache() {
         const uint8_t* g_src = L.exp_gate + e * L.gu_stride;
         const uint8_t* u_src = L.exp_up + e * L.u_stride;
         const uint8_t* d_src = L.exp_down + e * L.d_bytes;
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-        if (L.mxfp8_slots) {
-            const size_t total_mx = 2 * L.mxfp8_gu_bytes + L.mxfp8_d_bytes;
-            if (mx_tmp.size() < total_mx) mx_tmp.resize(total_mx);
-            moe_mxfp8::convert_q8_0_host(g_src, mx_tmp.data(), n_ff_exp_, n_embd_);
-            moe_mxfp8::convert_q8_0_host(u_src, mx_tmp.data() + L.mxfp8_gu_bytes, n_ff_exp_, n_embd_);
-            moe_mxfp8::convert_q8_0_host(d_src, mx_tmp.data() + 2 * L.mxfp8_gu_bytes, n_embd_, n_ff_exp_);
-            h2d(s, mx_tmp.data(), total_mx);
-        } else
-#endif
-        {
-            h2d(s, g_src, L.gu_bytes);
-            h2d(s + L.gu_bytes, u_src, L.u_bytes);
-            h2d(s + L.gu2(), d_src, L.d_bytes);
-        }
+        h2d(s, g_src, L.gu_bytes);
+        h2d(s + L.gu_bytes, u_src, L.u_bytes);
+        h2d(s + L.gu2(), d_src, L.d_bytes);
 #if defined(STRATA_GPU_METAL)
         if (opt_.metal_balanced) {
             const size_t used = L.gu2() + L.d_bytes;
@@ -10938,6 +11127,7 @@ void Engine::fill_expert_cache() {
     }
 #if !defined(STRATA_GPU_METAL)
     uploaded(at_il);
+#endif
 #endif
     // STRATA_GPU_EXPERTS: which experts the cache holds, an FNV-style hash of its (layer, expert) pairs (FNV-1a's
     // constants, one 32-bit value a step).  Only there is the set fixed for the run; experts of several sizes are
