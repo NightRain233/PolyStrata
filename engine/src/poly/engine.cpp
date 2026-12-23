@@ -3,6 +3,7 @@
 #include "engine.hpp"
 #include "batch_df2_buckets.hpp"
 #include "bell_limits.hpp"
+#include "bell_obs.hpp"
 #include "cold_lut_cache.hpp"
 #include "basinkv.hpp"
 #include "device_pick.hpp"
@@ -21460,7 +21461,7 @@ void Engine::bell_serve() {
     // A minute with neither a ring nor the card's end (a ring this thread never sees, a launch never submitted): the
     // card's waits end as on a failed job, and the call throws, where the process hung before.
     Clock::time_point moved = Clock::now();
-    for (unsigned spins = 0;; ++spins) {
+    for (unsigned spins = 0;;) {
         const uint32_t r = h_bell_->ring;
         if (r != bell_seen_) {
             std::atomic_thread_fence(std::memory_order_acquire);
@@ -21475,6 +21476,7 @@ void Engine::bell_serve() {
                     throw;
                 }
                 moved = Clock::now();
+                spins = kBellPostRingSpin;
                 continue;
             }
             bell_seen_ = r;
@@ -21490,6 +21492,7 @@ void Engine::bell_serve() {
                 h_bell_->ack = r;
             }
             moved = Clock::now();
+            spins = kBellPostRingSpin;
             continue;
         }
         if (h_bell2_) {
@@ -21510,22 +21513,26 @@ void Engine::bell_serve() {
                     h_bell2_->ack = r2;
                 }
                 moved = Clock::now();
+                spins = kBellPostRingSpin;
                 continue;
             }
         }
-        const cudaError_t q = cudaEventQuery((cudaEvent_t) ev_bell_);
-        if (q == cudaSuccess) {
-            bell_pending_ = false;
-            return;
+        if (bell_query_due(spins)) {
+            const cudaError_t q = cudaEventQuery((cudaEvent_t) ev_bell_);
+            if (q == cudaSuccess) {
+                bell_pending_ = false;
+                return;
+            }
+            if (q != cudaErrorNotReady) {
+                bell_pending_ = false;
+                ck(q, "the doorbell");
+            }
         }
-        if (q != cudaErrorNotReady) {
-            bell_pending_ = false;
-            ck(q, "the doorbell");
-        }
-        if (spins % 4096 == 0 && Clock::now() - moved > std::chrono::seconds(60)) {
+        if (bell_watchdog_due(spins) && Clock::now() - moved > std::chrono::seconds(60)) {
             bell_unwind();
             throw std::runtime_error("the doorbell: no ring and no end from the card in 60 s");
         }
+        ++spins;
         strata_cpu_pause();
     }
 #endif
