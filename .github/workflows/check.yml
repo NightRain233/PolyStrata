@@ -160,9 +160,10 @@ jobs:
         include:
           - { name: 'Python tests/ (1/2)', only: py-tests, shard: '1/2' }
           - { name: 'Python tests/ (2/2)', only: py-tests, shard: '2/2' }
+          # Queue the short build with the two long shards for earlier compiler feedback.
+          - { name: 'cpu CMake preset (MSVC)', only: cmake-cpu }
           - { name: 'Python terminal/serve/', only: py-serve }
           - { name: 'Python terminal/tools/', only: py-tools }
-          - { name: 'cpu CMake preset (MSVC)', only: cmake-cpu }
     steps:
       - uses: actions/checkout@v4
         with:

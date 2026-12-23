@@ -103,6 +103,14 @@ class StepPytestCommand(unittest.TestCase):
             i = cmd.index("-n")
             self.assertEqual(cmd[i:i + 4], ["-n", "4", "--dist", "loadfile"], step)
 
+    def test_two_way_ci_shards_dispatch_slow_files_first_only_with_xdist(self):
+        for jobs, installed in ((4, True), (4, False), (1, True)):
+            _, cmd = self._run_step("py-tests", jobs=jobs, has_xdist=installed,
+                                    shard=(1, 2), env_over={"CI": "true"})
+            self.assertEqual("--no-loadscope-reorder" in cmd, installed and jobs > 1)
+        _, cmd = self._run_step("py-tests", jobs=4, shard=(2, 3), env_over={"CI": "true"})
+        self.assertNotIn("--no-loadscope-reorder", cmd)
+
     def test_snapshot_uses_worksteal_by_default_and_serial_when_updating(self):
         res, cmd = self._run_step("snapshot", env_over={"CI": "true"}, cpus=4)
         self.assertEqual(res.status, "passed")
@@ -918,6 +926,18 @@ class CmakeDefineAndShard(unittest.TestCase):
                 proc = subprocess.run([sys.executable, check_script, *argv], capture_output=True, text=True)
                 self.assertEqual(proc.returncode, 2, (argv, proc.stderr))
 
+    def test_weighted_shards_keep_long_files_apart_and_cover_unknown_files(self):
+        files = ["a", "b", "c", "d", "e", "f"]
+        weights = {"a": 80, "c": 60, "e": 20, "removed": 300}
+        left, right = CHK.balance_test_files(files, weights)
+        self.assertEqual(sorted(left + right), files)
+        self.assertIn("a", left)
+        self.assertIn("c", right)
+        self.assertIn("e", right)
+        self.assertLessEqual(abs(len(set(left) - weights.keys()) - len(set(right) - weights.keys())), 1)
+        self.assertEqual(CHK.balance_test_files(list(reversed(files)), weights), (left, right))
+        self.assertEqual(CHK.balance_test_files(files, {}), (files[::2], files[1::2]))
+
     def test_py_tests_two_way_shard_partitions_real_tree_disjointly_without_snapshot(self):
         ignore_arg = "--ignore=" + os.path.join(CHK.ROOT, "terminal", "tests", "snapshot")
         captured = {}
@@ -944,8 +964,8 @@ class CmakeDefineAndShard(unittest.TestCase):
         self.assertGreater(len(shard2), 0)
         self.assertEqual(len(shard1), len(set(shard1)))
         self.assertEqual(len(shard2), len(set(shard2)))
-        self.assertEqual(shard1, sorted(shard1))
-        self.assertEqual(shard2, sorted(shard2))
+        self.assertEqual(Path(shard1[0]).name, "test_update_with_model.py")
+        self.assertEqual(Path(shard2[0]).name, "test_launch_tui_walk.py")
         self.assertEqual(set(shard1) & set(shard2), set())
 
         tests_root = ROOT / "terminal" / "tests"
@@ -1009,6 +1029,7 @@ class CmakeDefineAndShard(unittest.TestCase):
                                  set(triggers["paths"]) | {".github/workflows/check-macos.yml"})
             inc = win["strategy"]["matrix"]["include"]
             self.assertEqual([(e["only"], e.get("shard")) for e in inc[:2]], [("py-tests", "1/2"), ("py-tests", "2/2")])
+            self.assertEqual(inc[2]["only"], "cmake-cpu")
             self.assertEqual({e["only"] for e in inc}, {"py-tests", "py-serve", "py-tools", "cmake-cpu"})
 
 
