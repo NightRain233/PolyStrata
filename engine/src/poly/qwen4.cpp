@@ -54,6 +54,7 @@
 #include "../../metal/src/poly/gdn_a10.hpp"
 #include "../../metal/src/poly/moe_a10.hpp"
 #include "../../metal/src/poly/gr_a10.hpp"
+#include "../../metal/src/poly/gr_a10_b32.hpp"
 #include "../../metal/src/poly/router_a10.hpp"
 #include "../../metal/src/poly/qsa_a10.hpp"
 #endif
@@ -4606,6 +4607,24 @@ bool Qwen4::try_gr_a10(const GrWeights& w, float* r_io, const float* block_out, 
                        float* out_mixed, void* out_xq, float* out_inj, int n, void** out_xh,
                        bool use_cached_part_ss) {
     if (out_xh) *out_xh = nullptr;
+    if (opt_.metal_optimize && !use_cached_part_ss && out_xq == nullptr &&
+        n >= 17 && n <= 64 && poly::metal_gr_a10_b32_enabled() &&
+        w.norm.p && w.up.p && w.up.scale == 1.0f) {
+        const bool hm = (w.down_inject.p != nullptr);
+        const Dev& wd0 = hm ? w.down_inject : w.down;
+        const bool hi = hm || (w.inject.p != nullptr);
+        if (wd0.p && wd0.scale == 1.0f && (hm || !w.inject.p || w.inject.scale == 1.0f) &&
+            poly::metal_gr_a10_b32_read(
+                (int) wd0.type, wd0.p,
+                (!hm && w.inject.p) ? (int) w.inject.type : 0,
+                (!hm && w.inject.p) ? w.inject.p : nullptr,
+                hi, (int) w.up.type, w.up.p,
+                r_io, block_out, prev_inj, fp(w.norm),
+                out_mixed, out_inj, out_xh,
+                n_embd_, hc_, hc_lr_, n, rms_eps_, st_)) {
+            return true;
+        }
+    }
     const bool a10_on = poly::metal_gr_a10_enabled();
     const bool simt_standalone = !a10_on && poly::metal_gr_simt_k8_standalone_enabled();
     if (!opt_.metal_optimize || (!a10_on && !simt_standalone)) return false;
@@ -6030,6 +6049,7 @@ void Qwen4::on_loaded() {
 #endif
 #if defined(STRATA_GPU_METAL)
     q4_qsa_a10_warm_pipelines();
+    poly::warm_gr_a10_b32_pipelines();
     prewarm_metal_qsa_topk_dp();
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
@@ -8952,6 +8972,7 @@ void Qwen4::on_before_capture() {
     fdec_xor_warmup(device_);
 #if defined(STRATA_GPU_METAL)
     q4_qsa_a10_warm_pipelines();
+    poly::warm_gr_a10_b32_pipelines();
     prewarm_metal_qsa_topk_dp();
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
@@ -17964,14 +17985,16 @@ void Qwen4::maybe_repack_planar_q8_k8() {
     const bool do_hc = ((mode & poly::kPlanarQ8K8Hc) != 0) || want_hc_simt_k8;
     const bool do_dense = (mode & (poly::kPlanarQ8K8Dense | poly::kPlanarQ8K8DenseNarrow)) != 0;
     const bool narrow_only = (mode == poly::kPlanarQ8K8DenseNarrow);
-    const bool hc_ok = do_hc && (poly::metal_gr_a10_enabled() || poly::metal_gr_simt_k8_standalone_enabled());
+    const bool hc_ok = do_hc && (poly::metal_gr_a10_enabled() || poly::metal_gr_simt_k8_standalone_enabled() ||
+                                 poly::metal_gr_a10_b32_enabled());
     const bool dense_ok = do_dense && (poly::metal_dense_a10_enabled() ||
                                        poly::metal_dense_simt_k8_standalone_enabled() ||
                                        (opt_.metal_optimize && metal_detail::hw_topo().gpu_gen >= 16));
     if (do_hc && !hc_ok) {
         std::fprintf(stderr,
                      "strata-poly: STRATA_METAL_PLANAR_Q8_K8 skipping hc_* "
-                     "(neither metal_gr_a10_enabled() nor metal_gr_simt_k8_standalone_enabled())\n");
+                     "(neither metal_gr_a10_enabled(), metal_gr_simt_k8_standalone_enabled(), "
+                     "nor metal_gr_a10_b32_enabled())\n");
     }
     if (do_dense && !dense_ok) {
         std::fprintf(stderr,
