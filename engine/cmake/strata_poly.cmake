@@ -960,6 +960,8 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   set_tests_properties(poly_dflash2_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
   add_executable(poly_batch_df2_buckets_test src/poly/batch_df2_buckets_test.cpp)
   add_test(NAME poly_batch_df2_buckets_test COMMAND poly_batch_df2_buckets_test)
+  add_executable(poly_batch_df2_policy_test src/poly/batch_df2_policy_test.cpp)
+  add_test(NAME poly_batch_df2_policy_test COMMAND poly_batch_df2_policy_test)
   # the pool of the CPU experts, without a model
   add_executable(poly_workers_test src/poly/workers_test.cpp src/poly/cpu_experts.cpp)
   target_link_libraries(poly_workers_test PRIVATE strata_poly_cpu_iq8 strata_quant Threads::Threads)
