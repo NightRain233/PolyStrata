@@ -323,7 +323,8 @@ class SpillFiles(unittest.TestCase):
 
     def test_write_claim_creates_a_directory_the_engine_has_not_made_yet(self):
         new_dir = str(Path(self.dir) / "late" / "conv")
-        self.assertTrue(S._write_engine_claim(new_dir, 4321))
+        with mock.patch.object(S, "_pid_start_time", lambda pid: None):
+            self.assertTrue(S._write_engine_claim(new_dir, 4321))
         self.assertEqual(S._read_engine_claim(new_dir),
                          {"host": socket.gethostname(), "engines": [{"pid": 4321, "server": os.getpid()}]})
         self.assertTrue(S._claim_is_mine(new_dir, 4321))
@@ -711,10 +712,26 @@ class ClosePathSim(unittest.TestCase):
         eng = self.engine(proc)
         eng._conv_disk_lock_fd = S._acquire_dir_lock(self.tmp.name)
         try:
-            with mock.patch.object(S, "spill_files", sc):
+            with mock.patch.object(S, "spill_files", sc), mock.patch.object(S, "_pid_start_time", lambda pid: None):
                 S.StrataEngine._wait_quit(eng)
             self.assertEqual(S._read_engine_claim(self.tmp.name),
                              {"host": socket.gethostname(), "engines": [{"pid": 77, "server": os.getpid()}]})
+        finally:
+            S._release_dir_lock(eng._conv_disk_lock_fd)
+
+    def test_wait_quit_claim_records_start_time_when_known(self):
+        t0 = self.clock.t
+        proc = ClockProc(self.clock, exit_at=t0 + 2.0)
+        sc = SpillScript(self.clock, [(t0, ())])
+        eng = self.engine(proc)
+        eng._conv_disk_lock_fd = S._acquire_dir_lock(self.tmp.name)
+        try:
+            with mock.patch.object(S, "spill_files", sc), \
+                    mock.patch.object(S, "_pid_start_time", lambda pid: 1700000000.25 if pid == 77 else None):
+                S.StrataEngine._wait_quit(eng)
+            self.assertEqual(S._read_engine_claim(self.tmp.name),
+                             {"host": socket.gethostname(),
+                              "engines": [{"pid": 77, "server": os.getpid(), "started": 1700000000.25}]})
         finally:
             S._release_dir_lock(eng._conv_disk_lock_fd)
 
