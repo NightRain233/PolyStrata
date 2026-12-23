@@ -44993,6 +44993,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_CUDA_KV_COW",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 489,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "cuda/poly",
+   "note": "Default OFF (0); set =1 to enable CUDA VMM zero-copy 2-segment Copy-on-Write KV prefix slabs on Qwen4 (--kv-grow with VMM) for --kv q8_0 (uniform-QSA layers) and --kv nvfp4 (QSA and dense layers including blk.40 MTP draft; fails closed on fp16/q4_0/ring/BasinKV/STRATA_POLY_IDX_POOL_FP16=1).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_DCUT_FORCE_MAX",
    "backends": [
     "cuda-hip"

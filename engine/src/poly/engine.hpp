@@ -29,6 +29,14 @@
 #include "strata/poly/vram_budget.hpp"
 #include "wddm_hysteresis.hpp"
 
+#if !defined(STRATA_POLY_HAS_KV_COW)
+#if defined(STRATA_GPU_METAL) || (!defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+                                  !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && \
+                                  !defined(__HIPCC__) && !defined(STRATA_NO_GPU))
+#define STRATA_POLY_HAS_KV_COW 1
+#endif
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
@@ -470,7 +478,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 57;
+constexpr uint32_t kPolyEngineAbiRev = 58;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -1353,8 +1361,8 @@ public:
     /// Opt-in paged BasinKV: promise the blocks that saving rows [0, end) of the bound sequence may take (a pad
     /// of the MTP layer, a tail flush); false when the pool cannot give them. Default: nothing to promise.
     virtual bool prepare_save_rows(int64_t end) { (void) end; return true; }
-    /// Opt-in Metal 2-segment CoW Q8_0 KV prefix slabs (STRATA_METAL_KV_COW=1, default OFF).
-    /// Separate from BasinKV's cow_prefix API above so BasinKV and Metal KV CoW never interfere.
+    /// Opt-in 2-segment CoW KV prefix slabs (Metal: STRATA_METAL_KV_COW=1; CUDA: STRATA_POLY_CUDA_KV_COW=1, default OFF).
+    /// Separate from BasinKV's cow_prefix API above so BasinKV and 2-segment KV CoW never interfere.
     virtual bool supports_kv_cow_prefix() const { return false; }
     virtual int64_t kv_cow_idx_block() const { return 0; }
     virtual int64_t kv_cow_min_len() const { return 0; }
@@ -2466,7 +2474,23 @@ protected:
         explicit DraftAllocGuard(bool& f, bool on = true) : flag(f), prev(f) { flag = on; }
         ~DraftAllocGuard() { flag = prev; }
     };
-#if defined(STRATA_GPU_METAL)
+    // VRAM mapped onto addresses reserved for the most it can be, a piece at a time (CUDA's virtual memory
+    // management): it grows and shrinks at its end and keeps its address, which recorded launches hold.
+    struct Mapped {
+        unsigned long long base = 0;   ///< a CUdeviceptr
+        size_t reserved = 0, mapped = 0;
+        size_t piece0 = 0;    ///< the piece size an equal-piece cache kept when it was cut to nothing
+        bool equal = false;   ///< its pieces are all of one size even where the other reservations' are not (the expert cache)
+        std::vector<std::pair<unsigned long long, size_t>> pieces;   ///< allocation handles and their bytes, in order
+    };
+    struct Kv : Mapped {
+        size_t bytes = 0;   ///< for every `per` rows
+        int per = 1;
+#if defined(STRATA_POLY_HAS_KV_COW) && !defined(STRATA_GPU_METAL)
+        bool kv_cow = false;
+#endif
+    };
+#if defined(STRATA_POLY_HAS_KV_COW)
     bool alloc_for_kv_cow_ = false;
     struct KvCowAllocGuard {
         bool& flag;
@@ -2492,8 +2516,12 @@ protected:
         int seq_refs = 0;
         std::vector<void*> p;
         std::vector<size_t> cap;
+#if !defined(STRATA_GPU_METAL)
+        std::vector<Kv> vmm_kv;
+#endif
     };
     virtual void sync_kv_stream_for_cow() {}
+    virtual void on_kv_cow_changed() {}
     size_t kv_cow_next_buf_idx() const noexcept { return again_ != SIZE_MAX ? again_ : bufs_.size(); }
     int64_t seq_kv_cow_pfx_len(int s) const noexcept;
     int64_t seq_kv_cow_pfx_blocks(int s) const noexcept;
@@ -2506,20 +2534,6 @@ protected:
     size_t kv_unmapped_bytes(int64_t rows);   // what cover_rows() maps for `rows` rows beyond what is mapped
     /// cover() for rows whose cold blocks are not written here (copy_seq(), a CoW mount): no paged BasinKV promise.
     void cover_pages(int64_t end);
-
-    // VRAM mapped onto addresses reserved for the most it can be, a piece at a time (CUDA's virtual memory
-    // management): it grows and shrinks at its end and keeps its address, which recorded launches hold.
-    struct Mapped {
-        unsigned long long base = 0;   ///< a CUdeviceptr
-        size_t reserved = 0, mapped = 0;
-        size_t piece0 = 0;    ///< the piece size an equal-piece cache kept when it was cut to nothing
-        bool equal = false;   ///< its pieces are all of one size even where the other reservations' are not (the expert cache)
-        std::vector<std::pair<unsigned long long, size_t>> pieces;   ///< allocation handles and their bytes, in order
-    };
-    struct Kv : Mapped {
-        size_t bytes = 0;   ///< for every `per` rows
-        int per = 1;
-    };
     void vmm_reserve(Mapped& m, size_t bytes);
     void vmm_map(Mapped& m, size_t bytes, size_t piece, const char* what);
     size_t wddm_clamp_free_bytes(size_t free_b) const;
@@ -3137,7 +3151,12 @@ protected:
         int64_t max_rows = 0; ///< row capacity of a growing buffer (0 => opt_.max_context)
 #if defined(STRATA_GPU_METAL)
         size_t capacity = 0; ///< allocated bytes, distinct from the logical context's address range
-        bool kv_cow = false; ///< Q8_0 KV plane / QSA idx_pool eligible for 2-segment CoW prefix freezing
+#endif
+#if defined(STRATA_POLY_HAS_KV_COW)
+#if !defined(STRATA_GPU_METAL)
+        size_t kv_idx = SIZE_MAX; ///< index into kv_ when VMM-backed (SIZE_MAX otherwise)
+#endif
+        bool kv_cow = false; ///< KV plane / QSA idx_pool eligible for 2-segment CoW prefix freezing
 #endif
         bool draft = false; ///< draft-block buffer (il == n_layer_); cleared on undrafted batch->solo recovery
     };
@@ -3148,7 +3167,7 @@ protected:
         std::vector<Kv> kv;
         std::vector<Kv> kv_lazy;
         std::vector<Buf> bufs;
-#if defined(STRATA_GPU_METAL)
+#if defined(STRATA_POLY_HAS_KV_COW)
         std::shared_ptr<PfxSlab> kv_cow_pfx;
         int64_t kv_cow_pfx_len = 0;
         int64_t kv_cow_pfx_blocks = 0;
@@ -3179,18 +3198,23 @@ protected:
     void park_bound();
     void take_bound(int s);
     void hold(int s);   ///< bind() on this card alone
-#if defined(STRATA_GPU_METAL)
+#if defined(STRATA_POLY_HAS_KV_COW)
     std::shared_ptr<PfxSlab> kv_cow_pfx_;
     int64_t kv_cow_pfx_len_ = 0;
     int64_t kv_cow_pfx_blocks_ = 0;
     std::unordered_map<uint64_t, std::shared_ptr<PfxSlab>> kv_cow_slabs_;
     uint64_t kv_cow_next_id_ = 1;
     size_t kv_cow_live_bytes_ = 0;
+#if defined(STRATA_GPU_METAL)
     int64_t metal_kv_cow_sfx_rows_cap() const noexcept;
     int64_t metal_all_per_rows_cap() const noexcept;
+#else
+    int64_t cuda_kv_rows_cap(bool has_cow, int64_t pfx_len) const noexcept;
+#endif
     void free_kv_cow_slab(PfxSlab& slab) noexcept;
     void detach_bound_kv_cow_pfx() noexcept;
     bool attach_bound_kv_cow_pfx(const std::shared_ptr<PfxSlab>& slab, int64_t pfx_len, int64_t pfx_blocks) noexcept;
+    void materialize_kv_cow_slab(const std::shared_ptr<PfxSlab>& slab, int64_t keep_pos);
     void handle_kv_cow_pos_change(int64_t pos);
     bool validate_kv_cow_bufs(int64_t tail_end, int64_t check_align_at) const noexcept;
     std::shared_ptr<PfxSlab> init_kv_cow_slab(int64_t at, int64_t idx_blk, int64_t backing_rows);
