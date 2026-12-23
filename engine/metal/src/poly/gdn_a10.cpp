@@ -282,9 +282,9 @@ bool gdn_a10_ready(bool state_bf16 = false) noexcept {
             const char* k0 = bf16 ? "poly_a10_gdn_fused_ro_p8_bf16" : "poly_a10_gdn_fused_ro_p8";
             const char* k1 = bf16 ? "poly_a10_gdn_state_out_h_ro_p16_bf16" : "poly_a10_gdn_state_out_h_ro_p16";
             const char* k2 = bf16 ? "poly_a10_gdn_state_out_h_mut_p16_bf16" : "poly_a10_gdn_state_out_h_mut_p16";
-            return gpu::metal::pipeline(lib, src.c_str(), k0, err) != nullptr &&
-                   gpu::metal::pipeline(lib, src.c_str(), k1, err) != nullptr &&
-                   gpu::metal::pipeline(lib, src.c_str(), k2, err) != nullptr;
+            return strata::poly::metal_detail::pipeline(lib, src.c_str(), k0, err) != nullptr &&
+                   strata::poly::metal_detail::pipeline(lib, src.c_str(), k1, err) != nullptr &&
+                   strata::poly::metal_detail::pipeline(lib, src.c_str(), k2, err) != nullptr;
         } catch (...) {
             return false;
         }
@@ -306,7 +306,7 @@ bool gdn_commit_v2_ready(bool state_bf16 = false) noexcept {
                                    : metal_detail::gdn_a10_commit_v2_source();
             const char* kn = bf16 ? "q4_gdn_commit_all_layers_v2_kernel_bf16"
                                   : "q4_gdn_commit_all_layers_v2_kernel";
-            auto* p = gpu::metal::pipeline(lib, src.c_str(), kn, err, /*fast_math=*/true);
+            auto* p = strata::poly::metal_detail::pipeline(lib, src.c_str(), kn, err, /*fast_math=*/true);
             return p != nullptr && gpu::metal::max_threads(p) >= 128u;
         } catch (...) {
             return false;
@@ -329,9 +329,9 @@ bool gdn_a10_adjoint_ready(bool state_bf16 = false) noexcept {
                                    : metal_detail::gdn_a10_adjoint_source();
             const char* k2 = bf16 ? "poly_a10_gdn_adjoint_s2_v2_p16_bf16"
                                   : "poly_a10_gdn_adjoint_s2_v2_p16";
-            auto* p1 = gpu::metal::pipeline(lib, src.c_str(),
+            auto* p1 = strata::poly::metal_detail::pipeline(lib, src.c_str(),
                                             "poly_a10_gdn_conv_l2_gates_ro_tree16_tgsm", err, /*fast_math=*/true);
-            auto* p2 = gpu::metal::pipeline(lib, src.c_str(), k2, err, /*fast_math=*/true);
+            auto* p2 = strata::poly::metal_detail::pipeline(lib, src.c_str(), k2, err, /*fast_math=*/true);
             return p1 != nullptr && gpu::metal::max_threads(p1) >= 128u &&
                    p2 != nullptr && gpu::metal::max_threads(p2) >= 128u;
         } catch (...) {
@@ -357,10 +357,10 @@ bool gdn_a10_adjoint_seqs_ready(bool state_bf16 = false) noexcept {
                                    : "poly_a10_gdn_adjoint_seqs_s2_p16";
             const char* k8 = bf16 ? "poly_a10_gdn_adjoint_seqs_s2_p8_bf16"
                                   : "poly_a10_gdn_adjoint_seqs_s2_p8";
-            auto* p1 = gpu::metal::pipeline(lib, src.c_str(),
+            auto* p1 = strata::poly::metal_detail::pipeline(lib, src.c_str(),
                                             "poly_a10_gdn_conv_l2_gates_ro_seqs_tree_tgsm", err, /*fast_math=*/true);
-            auto* p16 = gpu::metal::pipeline(lib, src.c_str(), k16, err, /*fast_math=*/true);
-            auto* p8 = gpu::metal::pipeline(lib, src.c_str(), k8, err, /*fast_math=*/true);
+            auto* p16 = strata::poly::metal_detail::pipeline(lib, src.c_str(), k16, err, /*fast_math=*/true);
+            auto* p8 = strata::poly::metal_detail::pipeline(lib, src.c_str(), k8, err, /*fast_math=*/true);
             return p1 != nullptr && gpu::metal::max_threads(p1) >= 128u &&
                    p16 != nullptr && gpu::metal::max_threads(p16) >= 128u &&
                    p8 != nullptr && gpu::metal::max_threads(p8) >= 128u;
@@ -390,7 +390,7 @@ kernel void poly_gdn_bf16_probe(device const bfloat4* in [[buffer(0)]],
 )";
         try {
             std::string err;
-            return gpu::metal::pipeline("poly_gdn_bf16_probe", kProbeSrc, "poly_gdn_bf16_probe", err) != nullptr;
+            return strata::poly::metal_detail::pipeline("poly_gdn_bf16_probe", kProbeSrc, "poly_gdn_bf16_probe", err) != nullptr;
         } catch (...) {
             return false;
         }
@@ -406,7 +406,7 @@ bool gdn_a10_tree16_ready(bool state_bf16 = false) noexcept {
             const auto& src = bf16 ? metal_detail::gdn_a10_bf16_source() : metal_detail::gdn_a10_source();
             const char* kn = bf16 ? "poly_a10_gdn_state_out_h_ro_tree16_p32_bf16"
                                   : "poly_a10_gdn_state_out_h_ro_tree16_p32";
-            auto* p = gpu::metal::pipeline(lib, src.c_str(), kn, err);
+            auto* p = strata::poly::metal_detail::pipeline(lib, src.c_str(), kn, err);
             return p != nullptr && gpu::metal::max_threads(p) >= 128u;
         } catch (...) {
             return false;
@@ -426,7 +426,7 @@ bool gdn_a10_tree16_compact_ready(int mode, bool state_bf16 = false) noexcept {
             std::string err;
             const char* lib = bf16 ? kLibNameBf16 : kLibName;
             const auto& src = bf16 ? metal_detail::gdn_a10_bf16_source() : metal_detail::gdn_a10_source();
-            auto* p = gpu::metal::pipeline(lib, src.c_str(), kname, err);
+            auto* p = strata::poly::metal_detail::pipeline(lib, src.c_str(), kname, err);
             return p != nullptr && gpu::metal::max_threads(p) >= 128u;
         } catch (...) {
             return false;
@@ -488,7 +488,7 @@ bool gdn_a10_seqs_tree_ready(bool state_bf16 = false) noexcept {
             };
             const char* const* ks = bf16 ? kTreeKernelsBf16 : kTreeKernelsFp32;
             for (int i = 0; i < 4; ++i) {
-                auto* p = gpu::metal::pipeline(lib, src.c_str(), ks[i], err);
+                auto* p = strata::poly::metal_detail::pipeline(lib, src.c_str(), ks[i], err);
                 if (p == nullptr || gpu::metal::max_threads(p) < 128u) return false;
             }
             return true;
@@ -1737,7 +1737,7 @@ void warm_gdn_a10_pipelines() {
                 "poly_a10_gdn_state_out_h_mut_p16",
             };
             for (const char* k : kKernels) {
-                gpu::metal::pipeline(kLibName, src.c_str(), k, err);
+                strata::poly::metal_detail::pipeline(kLibName, src.c_str(), k, err);
             }
             return true;
         }();
@@ -1753,7 +1753,7 @@ void warm_gdn_a10_pipelines() {
                     "poly_a10_gdn_state_out_h_mut_p16_bf16",
                 };
                 for (const char* k : kKernelsBf16) {
-                    gpu::metal::pipeline(kLibNameBf16, src.c_str(), k, err);
+                    strata::poly::metal_detail::pipeline(kLibNameBf16, src.c_str(), k, err);
                 }
                 return true;
             }();
@@ -1786,7 +1786,7 @@ void warm_gdn_a10_pipelines() {
                     "poly_a10_gdn_fused_ro_seqs_p16",
                 };
                 for (const char* k : kSeqsKernels) {
-                    gpu::metal::pipeline(kLibName, src.c_str(), k, err);
+                    strata::poly::metal_detail::pipeline(kLibName, src.c_str(), k, err);
                 }
                 return true;
             }();
@@ -1800,7 +1800,7 @@ void warm_gdn_a10_pipelines() {
                         "poly_a10_gdn_fused_ro_seqs_p16_bf16",
                     };
                     for (const char* k : kSeqsKernelsBf16) {
-                        gpu::metal::pipeline(kLibNameBf16, src.c_str(), k, err);
+                        strata::poly::metal_detail::pipeline(kLibNameBf16, src.c_str(), k, err);
                     }
                     return true;
                 }();
@@ -1812,7 +1812,7 @@ void warm_gdn_a10_pipelines() {
         static const bool warmed_commit_v2 = [] {
             const auto& src = metal_detail::gdn_a10_commit_v2_source();
             std::string err;
-            (void) gpu::metal::pipeline(kLibNameCommitV2, src.c_str(),
+            (void) strata::poly::metal_detail::pipeline(kLibNameCommitV2, src.c_str(),
                                         "q4_gdn_commit_all_layers_v2_kernel", err, /*fast_math=*/true);
             return true;
         }();

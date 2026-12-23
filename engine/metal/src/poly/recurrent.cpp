@@ -32,13 +32,13 @@ bool gdn_mpp_ready() {
         const std::string& src = gdn_mpp_source();
         if (src.empty()) return false;
         std::string err;
-        return gpu::metal::pipeline("poly_gdn_mpp", src.c_str(), "poly_gdn_wy_norm_pack", err) != nullptr &&
-               gpu::metal::pipeline("poly_gdn_mpp", src.c_str(), "poly_gdn_conv4_norm_pack", err) != nullptr &&
-               gpu::metal::pipeline("poly_gdn_mpp", src.c_str(), "poly_gdn_conv4_state_update", err) != nullptr &&
-               gpu::metal::pipeline("poly_gdn_mpp", src.c_str(), "poly_gdn_wy_prepare", err) != nullptr &&
-               gpu::metal::pipeline("poly_gdn_mpp", src.c_str(), "poly_gdn_wy_state_scan", err) != nullptr &&
-               gpu::metal::pipeline("poly_gdn_mpp", src.c_str(), "poly_gdn_wy_state_scan_v32", err) != nullptr &&
-               gpu::metal::pipeline("poly_gdn_mpp", src.c_str(), "poly_gdn_wy_out_fused", err) != nullptr;
+        return strata::poly::metal_detail::pipeline("poly_gdn_mpp", src.c_str(), "poly_gdn_wy_norm_pack", err) != nullptr &&
+               strata::poly::metal_detail::pipeline("poly_gdn_mpp", src.c_str(), "poly_gdn_conv4_norm_pack", err) != nullptr &&
+               strata::poly::metal_detail::pipeline("poly_gdn_mpp", src.c_str(), "poly_gdn_conv4_state_update", err) != nullptr &&
+               strata::poly::metal_detail::pipeline("poly_gdn_mpp", src.c_str(), "poly_gdn_wy_prepare", err) != nullptr &&
+               strata::poly::metal_detail::pipeline("poly_gdn_mpp", src.c_str(), "poly_gdn_wy_state_scan", err) != nullptr &&
+               strata::poly::metal_detail::pipeline("poly_gdn_mpp", src.c_str(), "poly_gdn_wy_state_scan_v32", err) != nullptr &&
+               strata::poly::metal_detail::pipeline("poly_gdn_mpp", src.c_str(), "poly_gdn_wy_out_fused", err) != nullptr;
     }();
     return ok;
 }
@@ -56,8 +56,8 @@ bool gdn_mpp_bf16_ready() {
         const std::string& src = gdn_mpp_bf16_source();
         if (src.empty()) return false;
         std::string err;
-        return gpu::metal::pipeline("poly_gdn_mpp_bf16", src.c_str(), "poly_gdn_wy_state_scan_bf16", err) != nullptr &&
-               gpu::metal::pipeline("poly_gdn_mpp_bf16", src.c_str(), "poly_gdn_wy_state_scan_v32_bf16", err) != nullptr;
+        return strata::poly::metal_detail::pipeline("poly_gdn_mpp_bf16", src.c_str(), "poly_gdn_wy_state_scan_bf16", err) != nullptr &&
+               strata::poly::metal_detail::pipeline("poly_gdn_mpp_bf16", src.c_str(), "poly_gdn_wy_state_scan_v32_bf16", err) != nullptr;
     }();
     return ok;
 }

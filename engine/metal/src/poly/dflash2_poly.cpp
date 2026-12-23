@@ -292,7 +292,7 @@ const std::string& df2_ctx_mpp_source_impl() {
 bool df2_ctx_mpp_pipe_ok(const char* name, uint32_t need_threads) noexcept {
     try {
         std::string err;
-        auto* p = gpu::metal::pipeline(kDf2CtxMppLibName, df2_ctx_mpp_source_impl().c_str(),
+        auto* p = strata::poly::metal_detail::pipeline(kDf2CtxMppLibName, df2_ctx_mpp_source_impl().c_str(),
                                        name, err, /*fast_math=*/true);
         return p != nullptr && gpu::metal::max_threads(p) >= need_threads;
     } catch (...) {
@@ -996,7 +996,7 @@ bool df2_a10_pipelines_ready() noexcept {
             std::string err;
             const auto& src = df2_a10_source_impl();
             for (const char* k : kDf2A10Pipelines) {
-                if (!gpu::metal::pipeline(kDf2A10LibName, src.c_str(), k, err)) {
+                if (!strata::poly::metal_detail::pipeline(kDf2A10LibName, src.c_str(), k, err)) {
                     return false;
                 }
             }
@@ -1671,7 +1671,7 @@ const std::string& df2_a10_v2_source_impl() {
 bool df2_v2_pipe_ok(const char* name, uint32_t need_threads) noexcept {
     try {
         std::string err;
-        auto* p = gpu::metal::pipeline(kDf2A10V2LibName, df2_a10_v2_source_impl().c_str(),
+        auto* p = strata::poly::metal_detail::pipeline(kDf2A10V2LibName, df2_a10_v2_source_impl().c_str(),
                                        name, err, /*fast_math=*/true);
         return p != nullptr && gpu::metal::max_threads(p) >= need_threads;
     } catch (...) {

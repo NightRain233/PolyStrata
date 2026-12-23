@@ -115,7 +115,7 @@ const std::string& moe_mpp_source() {
 bool moe_mpp_ready() {
     static const bool ok = [] {
         std::string err;
-        return gpu::metal::pipeline("poly_moe_mpp", moe_mpp_source().c_str(), "poly_moe_plan_scan", err) != nullptr;
+        return strata::poly::metal_detail::pipeline("poly_moe_mpp", moe_mpp_source().c_str(), "poly_moe_plan_scan", err) != nullptr;
     }();
     return ok;
 }
@@ -125,9 +125,9 @@ bool moe_mpp_tg_exact_ready() noexcept {
         try {
             std::string err;
             const auto& src = moe_mpp_source();
-            const bool gu_ok = gpu::metal::pipeline("poly_moe_mpp", src.c_str(),
+            const bool gu_ok = strata::poly::metal_detail::pipeline("poly_moe_mpp", src.c_str(),
                                                     "poly_moe_gu_tg_exact_q4_K_64_32_64_4", err) != nullptr;
-            const bool dn_ok = gpu::metal::pipeline("poly_moe_mpp", src.c_str(),
+            const bool dn_ok = strata::poly::metal_detail::pipeline("poly_moe_mpp", src.c_str(),
                                                     "poly_moe_down_tg_ye_exact_q4_K_64_64_64_4", err) != nullptr;
             return gu_ok && dn_ok;
         } catch (...) {
@@ -170,7 +170,7 @@ bool probe_coop_k4_hw() {
     const char* tiles[3] = {"poly_coop_layout_16", "poly_coop_layout_32", "poly_coop_layout_64"};
     MTL::ComputePipelineState* pipes[3]{};
     for (int t = 0; t < 3; ++t) {
-        pipes[t] = gpu::metal::pipeline("poly_coop_probe", kCoopProbeSource, tiles[t], err);
+        pipes[t] = strata::poly::metal_detail::pipeline("poly_coop_probe", kCoopProbeSource, tiles[t], err);
         if (!pipes[t]) return false;
     }
     constexpr size_t kInts = 32 * 128 * 4;
@@ -880,7 +880,7 @@ void warm_moe_mpp_pipelines() {
         std::string err;
         for (const char* k : {"poly_moe_plan_hist", "poly_moe_plan_scan", "poly_moe_clear_tok",
                               "poly_moe_plan_place", "poly_moe_gather_f16", "poly_moe_combine"}) {
-            gpu::metal::pipeline("poly_moe_mpp", src.c_str(), k, err);
+            strata::poly::metal_detail::pipeline("poly_moe_mpp", src.c_str(), k, err);
         }
         if (moe_mpp_enabled()) {
             if (moe_mpp_tg_enabled()) {
@@ -892,8 +892,8 @@ void warm_moe_mpp_pipelines() {
                 for (const char* t : {"q4_K", "q5_K", "q6_K", "q8_0", "iq3_xxs", "iq3_s", "iq4_xs", "nvfp4"}) {
                     const std::string gu_k = std::string("poly_moe_gu_tg_") + t + gu_suf;
                     const std::string dn_k = std::string(dn_pfx) + t + dn_suf;
-                    gpu::metal::pipeline("poly_moe_mpp", src.c_str(), gu_k.c_str(), err);
-                    gpu::metal::pipeline("poly_moe_mpp", src.c_str(), dn_k.c_str(), err);
+                    strata::poly::metal_detail::pipeline("poly_moe_mpp", src.c_str(), gu_k.c_str(), err);
+                    strata::poly::metal_detail::pipeline("poly_moe_mpp", src.c_str(), dn_k.c_str(), err);
                 }
             } else {
                 for (const char* t : {"q4_K", "q5_K", "q6_K", "q8_0", "iq3_xxs", "iq3_s"}) {
@@ -901,8 +901,8 @@ void warm_moe_mpp_pipelines() {
                     const bool wide = (tv == "q4_K" || tv == "q5_K" || tv == "q6_K" || tv == "q8_0");
                     const std::string gu_k = std::string("poly_moe_gu6_") + t + (wide ? "_4_32_4" : "_4_16_4");
                     const std::string dn_k = std::string("poly_moe_down6_") + t + (wide ? "_4_64_2" : "_4_32_4");
-                    gpu::metal::pipeline("poly_moe_mpp", src.c_str(), gu_k.c_str(), err);
-                    gpu::metal::pipeline("poly_moe_mpp", src.c_str(), dn_k.c_str(), err);
+                    strata::poly::metal_detail::pipeline("poly_moe_mpp", src.c_str(), gu_k.c_str(), err);
+                    strata::poly::metal_detail::pipeline("poly_moe_mpp", src.c_str(), dn_k.c_str(), err);
                 }
             }
         }

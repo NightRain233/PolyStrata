@@ -233,7 +233,7 @@ bool dense_a10_simt_k8_ready() noexcept {
             std::string err;
             const auto& src = metal_detail::dense_a10_simt_source();
             for (const char* k : kSimtK8Kernels) {
-                auto* pipe = gpu::metal::pipeline(kSimtLibName, src.c_str(), k, err, /*fast_math=*/true);
+                auto* pipe = strata::poly::metal_detail::pipeline(kSimtLibName, src.c_str(), k, err, /*fast_math=*/true);
                 if (!pipe || gpu::metal::max_threads(pipe) < 128u) {
                     return false;
                 }
@@ -251,8 +251,8 @@ bool dense_a10_util_ready() noexcept {
         try {
             std::string err;
             const auto& src = metal_detail::dense_a10_simt_source();
-            auto* p0 = gpu::metal::pipeline(kSimtLibName, src.c_str(), "poly_a10_f32_to_half", err, /*fast_math=*/false);
-            auto* p1 = gpu::metal::pipeline(kSimtLibName, src.c_str(), "poly_a10_swiglu_to_half", err, /*fast_math=*/false);
+            auto* p0 = strata::poly::metal_detail::pipeline(kSimtLibName, src.c_str(), "poly_a10_f32_to_half", err, /*fast_math=*/false);
+            auto* p1 = strata::poly::metal_detail::pipeline(kSimtLibName, src.c_str(), "poly_a10_swiglu_to_half", err, /*fast_math=*/false);
             return p0 != nullptr && p1 != nullptr &&
                    gpu::metal::max_threads(p0) >= 256u &&
                    gpu::metal::max_threads(p1) >= 256u;
@@ -500,7 +500,7 @@ bool dense_a10_ready() noexcept {
         try {
             std::string err;
             const auto& src = metal_detail::dense_a10_source();
-            return gpu::metal::pipeline(kLibName, src.c_str(), "poly_a10_ksg_coop_q8_0_16_k4_d", err) != nullptr;
+            return strata::poly::metal_detail::pipeline(kLibName, src.c_str(), "poly_a10_ksg_coop_q8_0_16_k4_d", err) != nullptr;
         } catch (...) {
             return false;
         }
@@ -515,8 +515,8 @@ bool dense_a10_q6k_v2_probe_mode(int mode) noexcept {
         constexpr uint32_t kNeedThreads = 128u;  // NW = 4
         const char* k_raw = (mode == 2) ? "poly_a10_nw4_lopipe_q6_K_d" : "poly_a10_nw4_q6_K_d";
         const char* k_pl  = (mode == 2) ? "poly_a10_nw4_lopipe_planar_q6_K_d" : "poly_a10_nw4_planar_q6_K_d";
-        auto* p_raw = gpu::metal::pipeline(kQ6kV2LibName, src.c_str(), k_raw, err, /*fast_math=*/true);
-        auto* p_pl  = gpu::metal::pipeline(kQ6kV2LibName, src.c_str(), k_pl, err, /*fast_math=*/true);
+        auto* p_raw = strata::poly::metal_detail::pipeline(kQ6kV2LibName, src.c_str(), k_raw, err, /*fast_math=*/true);
+        auto* p_pl  = strata::poly::metal_detail::pipeline(kQ6kV2LibName, src.c_str(), k_pl, err, /*fast_math=*/true);
         return p_raw != nullptr && p_pl != nullptr &&
                gpu::metal::max_threads(p_raw) >= kNeedThreads &&
                gpu::metal::max_threads(p_pl) >= kNeedThreads;
@@ -758,7 +758,7 @@ bool dispatch_many_cfg(int type, const void* const* ws, const void* x_h, float* 
                   tag, cfg.tn, cfg.k_sg, (cfg.sk > 1) ? "sk" : "d",
                   use_hoist ? "_hoist" : "");
     std::string err;
-    auto* pipe = gpu::metal::pipeline(kLibName, metal_detail::dense_a10_source().c_str(), kname, err, fast_math);
+    auto* pipe = strata::poly::metal_detail::pipeline(kLibName, metal_detail::dense_a10_source().c_str(), kname, err, fast_math);
     if (!pipe || gpu::metal::max_threads(pipe) < threads) {
         return false;
     }
@@ -1291,7 +1291,7 @@ void warm_dense_a10_pipelines() {
             "poly_a10_repack_q6k_planar",
         };
         for (const char* k : kUtilKernels) {
-            gpu::metal::pipeline(kSimtLibName, simt_src.c_str(), k, err);
+            strata::poly::metal_detail::pipeline(kSimtLibName, simt_src.c_str(), k, err);
         }
         static constexpr const char* kKernels[] = {
             "poly_a10_ksg_coop_q8_0_32_k4_d",
@@ -1311,7 +1311,7 @@ void warm_dense_a10_pipelines() {
             "poly_a10_ksg_coop_planar_q6_K_16_k4_d",
         };
         for (const char* k : kKernels) {
-            gpu::metal::pipeline(kLibName, src.c_str(), k, err);
+            strata::poly::metal_detail::pipeline(kLibName, src.c_str(), k, err);
         }
         if (dense_a10_tm32_flag_on_impl() && a10_batch_r32_flag_on_impl()) {
             static constexpr const char* kTm32Kernels[] = {
@@ -1332,7 +1332,7 @@ void warm_dense_a10_pipelines() {
                 "poly_a10_ksg_coop_tm32_planar_q6_K_16_k4_d",
             };
             for (const char* k : kTm32Kernels) {
-                gpu::metal::pipeline(kLibName, src.c_str(), k, err);
+                strata::poly::metal_detail::pipeline(kLibName, src.c_str(), k, err);
             }
         }
         (void) dense_a10_scratch().ensure();
@@ -1368,7 +1368,7 @@ void warm_dense_a10_pipelines() {
             "poly_a10_ksg_coop_planar_q6_K_16_k4_d",
         };
         for (const char* k : kFmGemmKernels) {
-            gpu::metal::pipeline(kLibName, src.c_str(), k, err, /*fast_math=*/true);
+            strata::poly::metal_detail::pipeline(kLibName, src.c_str(), k, err, /*fast_math=*/true);
         }
         if (dense_a10_tm32_flag_on_impl() && a10_batch_r32_flag_on_impl()) {
             static constexpr const char* kFmTm32Kernels[] = {
@@ -1389,7 +1389,7 @@ void warm_dense_a10_pipelines() {
                 "poly_a10_ksg_coop_tm32_planar_q6_K_16_k4_d",
             };
             for (const char* k : kFmTm32Kernels) {
-                gpu::metal::pipeline(kLibName, src.c_str(), k, err, /*fast_math=*/true);
+                strata::poly::metal_detail::pipeline(kLibName, src.c_str(), k, err, /*fast_math=*/true);
             }
         }
     }
@@ -1397,22 +1397,22 @@ void warm_dense_a10_pipelines() {
         const auto& src = metal_detail::dense_a10_source();
         const bool fm = dense_a10_fast_math_flag_on_impl();
         std::string err;
-        gpu::metal::pipeline(kLibName, src.c_str(), "poly_a10_ksg_coop_q8_0_32_k4_d_hoist", err, fm);
+        strata::poly::metal_detail::pipeline(kLibName, src.c_str(), "poly_a10_ksg_coop_q8_0_32_k4_d_hoist", err, fm);
         if (dense_a10_tm32_flag_on_impl() && a10_batch_r32_flag_on_impl()) {
-            gpu::metal::pipeline(kLibName, src.c_str(), "poly_a10_ksg_coop_tm32_q8_0_32_k4_d_hoist", err, fm);
+            strata::poly::metal_detail::pipeline(kLibName, src.c_str(), "poly_a10_ksg_coop_tm32_q8_0_32_k4_d_hoist", err, fm);
         }
     }
     if (dense_a10_tm32_large_flag_on_impl() && a10_batch_r32_flag_on_impl()) {
         const auto& src = metal_detail::dense_a10_source();
         std::string err;
-        gpu::metal::pipeline(kLibName, src.c_str(), "poly_a10_ksg_coop_tm32_q8_0_32_k4_d", err);
+        strata::poly::metal_detail::pipeline(kLibName, src.c_str(), "poly_a10_ksg_coop_tm32_q8_0_32_k4_d", err);
         if (dense_a10_fast_math_flag_on_impl()) {
-            gpu::metal::pipeline(kLibName, src.c_str(), "poly_a10_ksg_coop_tm32_q8_0_32_k4_d", err,
+            strata::poly::metal_detail::pipeline(kLibName, src.c_str(), "poly_a10_ksg_coop_tm32_q8_0_32_k4_d", err,
                                  /*fast_math=*/true);
         }
         if (dense_a10_tn32_hoist_flag_on_impl()) {
             const bool fm = dense_a10_fast_math_flag_on_impl();
-            gpu::metal::pipeline(kLibName, src.c_str(), "poly_a10_ksg_coop_tm32_q8_0_32_k4_d_hoist", err, fm);
+            strata::poly::metal_detail::pipeline(kLibName, src.c_str(), "poly_a10_ksg_coop_tm32_q8_0_32_k4_d_hoist", err, fm);
         }
     }
     if (dense_a10_pad_arrive_flag_on_impl()) {
@@ -1427,7 +1427,7 @@ void warm_dense_a10_pipelines() {
             "poly_a10_ksg_coop_bf16_32_k4_d",
         };
         for (const char* k : kBf16Kernels) {
-            gpu::metal::pipeline(kLibName, src.c_str(), k, err, /*fast_math=*/false);
+            strata::poly::metal_detail::pipeline(kLibName, src.c_str(), k, err, /*fast_math=*/false);
         }
     }
     const int q8k8_mode = metal_planar_q8_k8_mode();
@@ -1451,8 +1451,8 @@ void warm_dense_a10_pipelines() {
             "poly_a10_ksg_coop_q8_0_k8_16_k8_sk",
         };
         for (const char* k : kQ8K8Kernels) {
-            gpu::metal::pipeline(kLibName, src.c_str(), k, err, /*fast_math=*/false);
-            if (fm) gpu::metal::pipeline(kLibName, src.c_str(), k, err, /*fast_math=*/true);
+            strata::poly::metal_detail::pipeline(kLibName, src.c_str(), k, err, /*fast_math=*/false);
+            if (fm) strata::poly::metal_detail::pipeline(kLibName, src.c_str(), k, err, /*fast_math=*/true);
         }
         if ((dense_a10_tm32_flag_on_impl() || dense_a10_tm32_large_flag_on_impl()) &&
             a10_batch_r32_flag_on_impl()) {
@@ -1466,8 +1466,8 @@ void warm_dense_a10_pipelines() {
                 "poly_a10_ksg_coop_tm32_q8_0_k8_16_k8_sk",
             };
             for (const char* k : kQ8K8Tm32Kernels) {
-                gpu::metal::pipeline(kLibName, src.c_str(), k, err, /*fast_math=*/false);
-                if (fm) gpu::metal::pipeline(kLibName, src.c_str(), k, err, /*fast_math=*/true);
+                strata::poly::metal_detail::pipeline(kLibName, src.c_str(), k, err, /*fast_math=*/false);
+                if (fm) strata::poly::metal_detail::pipeline(kLibName, src.c_str(), k, err, /*fast_math=*/true);
             }
         }
     }

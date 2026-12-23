@@ -197,7 +197,7 @@ bool qsa_a10_ready() noexcept {
             const auto& src = metal_detail::qsa_a10_source();
             std::string err;
             for (const char* k : kAllQsaA10Kernels) {
-                if (gpu::metal::pipeline(kLibName, src.c_str(), k, err, /*fast_math=*/false) == nullptr) {
+                if (strata::poly::metal_detail::pipeline(kLibName, src.c_str(), k, err, /*fast_math=*/false) == nullptr) {
                     return false;
                 }
             }
@@ -385,7 +385,7 @@ bool qsa_a10_fexp_ready() noexcept {
             const auto& src = qsa_a10_source();
             std::string err;
             for (const char* k : kFexpQsaA10Kernels) {
-                if (gpu::metal::pipeline(kLibName, src.c_str(), k, err, /*fast_math=*/false) == nullptr) {
+                if (strata::poly::metal_detail::pipeline(kLibName, src.c_str(), k, err, /*fast_math=*/false) == nullptr) {
                     return false;
                 }
             }
@@ -403,7 +403,7 @@ bool qsa_a10_merge_v2_ready() noexcept {
             const auto& src = qsa_a10_source();
             std::string err;
             for (const char* k : kMergeV2Kernels) {
-                if (gpu::metal::pipeline(kLibName, src.c_str(), k, err, /*fast_math=*/false) == nullptr) {
+                if (strata::poly::metal_detail::pipeline(kLibName, src.c_str(), k, err, /*fast_math=*/false) == nullptr) {
                     return false;
                 }
             }
@@ -421,7 +421,7 @@ bool qsa_a10_cow_ready() noexcept {
             const auto& src = qsa_a10_source();
             std::string err;
             for (const char* k : kCowQsaA10Kernels) {
-                if (gpu::metal::pipeline(kLibName, src.c_str(), k, err, /*fast_math=*/false) == nullptr) {
+                if (strata::poly::metal_detail::pipeline(kLibName, src.c_str(), k, err, /*fast_math=*/false) == nullptr) {
                     return false;
                 }
             }
@@ -439,7 +439,7 @@ bool qsa_a10_cow_fexp_ready() noexcept {
             const auto& src = qsa_a10_source();
             std::string err;
             for (const char* k : kCowFexpQsaA10Kernels) {
-                if (gpu::metal::pipeline(kLibName, src.c_str(), k, err, /*fast_math=*/false) == nullptr) {
+                if (strata::poly::metal_detail::pipeline(kLibName, src.c_str(), k, err, /*fast_math=*/false) == nullptr) {
                     return false;
                 }
             }
@@ -496,7 +496,7 @@ bool qsa_a10_shared_pfx_ready() noexcept {
             const auto& src = qsa_a10_mpp_source();
             std::string err;
             for (const char* k : kSharedPfxKernels) {
-                auto* p = gpu::metal::pipeline(kMppLibName, src.c_str(), k, err, /*fast_math=*/false);
+                auto* p = strata::poly::metal_detail::pipeline(kMppLibName, src.c_str(), k, err, /*fast_math=*/false);
                 if (p == nullptr || gpu::metal::max_threads(p) < 128u) {
                     return false;
                 }

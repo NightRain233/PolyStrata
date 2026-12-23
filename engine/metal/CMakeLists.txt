@@ -123,7 +123,7 @@ target_link_libraries(strata_gpu_metal PUBLIC "-framework Metal" "-framework Fou
 # the same stream and graph runtime as strata. Full-model validation is pending.
 option(STRATA_METAL_POLY "Build the strata-poly Metal kernel port and checks" OFF)
 if(STRATA_METAL_POLY)
-  add_library(strata_poly_metal_kernels STATIC src/poly/hw_topo.cpp src/poly/online_tune.cpp src/poly/basic.cpp src/poly/attention.cpp src/poly/recurrent.cpp src/poly/advanced.cpp)
+  add_library(strata_poly_metal_kernels STATIC src/poly/hw_topo.cpp src/poly/online_tune.cpp src/poly/pipeline_cache.cpp src/poly/basic.cpp src/poly/attention.cpp src/poly/recurrent.cpp src/poly/advanced.cpp)
   target_compile_definitions(strata_poly_metal_kernels PRIVATE
     STRATA_POLY_BASIC_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/basic.metal"
     STRATA_POLY_ATTENTION_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/attention.metal"
@@ -145,7 +145,12 @@ if(STRATA_METAL_POLY)
   target_link_libraries(poly_dsv4_metal_test PRIVATE strata_poly_metal_kernels)
   add_executable(poly_advanced_parity poly_tests/advanced_parity.cpp)
   target_link_libraries(poly_advanced_parity PRIVATE strata_poly_metal_kernels)
+  add_executable(poly_pipeline_cache_test poly_tests/pipeline_cache_test.cpp)
+  target_include_directories(poly_pipeline_cache_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+  target_link_libraries(poly_pipeline_cache_test PRIVATE strata_poly_metal_kernels)
   if(BUILD_TESTING)
+    add_test(NAME poly_pipeline_cache_test COMMAND poly_pipeline_cache_test)
+    set_tests_properties(poly_pipeline_cache_test PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120)
     add_test(NAME poly_advanced_parity COMMAND poly_advanced_parity)
     set_tests_properties(poly_advanced_parity PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120)
     add_test(NAME poly_dsv4_metal_test COMMAND poly_dsv4_metal_test)

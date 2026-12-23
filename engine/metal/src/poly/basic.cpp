@@ -40,7 +40,7 @@ void launch(const char* name, const Args& input, void* stream, gpu::metal::Grid 
     }
     static const std::string source = metal_detail::read_source(STRATA_POLY_BASIC_SOURCE);
     std::string error;
-    auto* pipeline = gpu::metal::pipeline("poly_basic", source.c_str(), name, error);
+    auto* pipeline = strata::poly::metal_detail::pipeline("poly_basic", source.c_str(), name, error);
     if (!pipeline) throw std::runtime_error(error);
     if constexpr (std::is_same_v<Args, BasicArgs>) if (!resources.complete) resources = {args.p,4,true};
     auto rc = gpu::metal::dispatch(static_cast<gpu::Stream>(stream), pipeline, &args, sizeof(args), groups,

@@ -448,7 +448,7 @@ bool gr_a10_ready() noexcept {
         try {
             std::string err;
             const auto& src = metal_detail::gr_a10_source();
-            return gpu::metal::pipeline(kLibName, src.c_str(), "poly_a10_gr_down_q8_0", err, false) != nullptr;
+            return strata::poly::metal_detail::pipeline(kLibName, src.c_str(), "poly_a10_gr_down_q8_0", err, false) != nullptr;
         } catch (...) {
             return false;
         }
@@ -461,7 +461,7 @@ bool gr_a10_v3_ready() noexcept {
         try {
             std::string err;
             const auto& src = metal_detail::gr_a10_source();
-            return gpu::metal::pipeline(kLibName, src.c_str(), "poly_a10_gr_down_v3_fast_q8_0_m16", err, true) != nullptr;
+            return strata::poly::metal_detail::pipeline(kLibName, src.c_str(), "poly_a10_gr_down_v3_fast_q8_0_m16", err, true) != nullptr;
         } catch (...) {
             return false;
         }
@@ -489,13 +489,13 @@ bool gr_a10_v5_ready() noexcept {
             std::string err;
             const auto& simt_src = metal_detail::gr_a10_simt_source();
             for (const char* k : kV5SimtKernels) {
-                if (gpu::metal::pipeline(kSimtLibName, simt_src.c_str(), k, err, true) == nullptr) {
+                if (strata::poly::metal_detail::pipeline(kSimtLibName, simt_src.c_str(), k, err, true) == nullptr) {
                     return false;
                 }
             }
             const auto& src = metal_detail::gr_a10_source();
             for (const char* k : kV5MppKernels) {
-                if (gpu::metal::pipeline(kLibName, src.c_str(), k, err, true) == nullptr) {
+                if (strata::poly::metal_detail::pipeline(kLibName, src.c_str(), k, err, true) == nullptr) {
                     return false;
                 }
             }
@@ -525,13 +525,13 @@ bool gr_a10_v5_gz2_ready() noexcept {
             std::string err;
             const auto& simt_src = metal_detail::gr_a10_simt_source();
             for (const char* k : kV5Gz2SimtKernels) {
-                if (gpu::metal::pipeline(kSimtLibName, simt_src.c_str(), k, err, true) == nullptr) {
+                if (strata::poly::metal_detail::pipeline(kSimtLibName, simt_src.c_str(), k, err, true) == nullptr) {
                     return false;
                 }
             }
             const auto& src = metal_detail::gr_a10_source();
             for (const char* k : kV5Gz2MppKernels) {
-                if (gpu::metal::pipeline(kLibName, src.c_str(), k, err, true) == nullptr) {
+                if (strata::poly::metal_detail::pipeline(kLibName, src.c_str(), k, err, true) == nullptr) {
                     return false;
                 }
             }
@@ -575,7 +575,7 @@ bool gr_a10_simt_k8_ready() noexcept {
             std::string err;
             const auto& src = metal_detail::gr_a10_simt_source();
             for (const auto& k : kSimtK8Kernels) {
-                auto* p = gpu::metal::pipeline(kSimtLibName, src.c_str(), k.name, err, true);
+                auto* p = strata::poly::metal_detail::pipeline(kSimtLibName, src.c_str(), k.name, err, true);
                 if (p == nullptr || gpu::metal::max_threads(p) < k.min_threads) {
                     return false;
                 }
@@ -593,8 +593,8 @@ bool gr_a10_norm_ready() noexcept {
         try {
             std::string err;
             const auto& src = metal_detail::gr_a10_simt_source();
-            auto* p0 = gpu::metal::pipeline(kSimtLibName, src.c_str(), "poly_a10_gr_norm_write_h_a0", err, false);
-            auto* p1 = gpu::metal::pipeline(kSimtLibName, src.c_str(), "poly_a10_gr_norm_write_h_a1", err, false);
+            auto* p0 = strata::poly::metal_detail::pipeline(kSimtLibName, src.c_str(), "poly_a10_gr_norm_write_h_a0", err, false);
+            auto* p1 = strata::poly::metal_detail::pipeline(kSimtLibName, src.c_str(), "poly_a10_gr_norm_write_h_a1", err, false);
             return p0 != nullptr && p1 != nullptr &&
                    gpu::metal::max_threads(p0) >= 256u &&
                    gpu::metal::max_threads(p1) >= 256u;
@@ -1117,14 +1117,14 @@ void warm_gr_a10_pipelines() {
             "poly_a10_gr_norm_write_h_a1",
         };
         for (const char* k : kV1SimtKernels) {
-            gpu::metal::pipeline(kSimtLibName, simt_src.c_str(), k, err, false);
+            strata::poly::metal_detail::pipeline(kSimtLibName, simt_src.c_str(), k, err, false);
         }
         static constexpr const char* kV1MppKernels[] = {
             "poly_a10_gr_down_q8_0",
             "poly_a10_gr_up_q8_0",
         };
         for (const char* k : kV1MppKernels) {
-            gpu::metal::pipeline(kLibName, src.c_str(), k, err, false);
+            strata::poly::metal_detail::pipeline(kLibName, src.c_str(), k, err, false);
         }
         static constexpr const char* kV3SimtKernels[] = {
             "poly_a10_moe_combine_gr_write_ss_0",
@@ -1132,7 +1132,7 @@ void warm_gr_a10_pipelines() {
             "poly_a10_gr_apply_norm_h",
         };
         for (const char* k : kV3SimtKernels) {
-            gpu::metal::pipeline(kSimtLibName, simt_src.c_str(), k, err, true);
+            strata::poly::metal_detail::pipeline(kSimtLibName, simt_src.c_str(), k, err, true);
         }
         static constexpr const char* kV3MppKernels[] = {
             "poly_a10_gr_down_v3_fast_q8_0_m16",
@@ -1140,7 +1140,7 @@ void warm_gr_a10_pipelines() {
             "poly_a10_gr_up_v3a_q8_0",
         };
         for (const char* k : kV3MppKernels) {
-            gpu::metal::pipeline(kLibName, src.c_str(), k, err, true);
+            strata::poly::metal_detail::pipeline(kLibName, src.c_str(), k, err, true);
         }
         (void) gr_a10_scratch().ensure();
         return true;

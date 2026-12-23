@@ -304,9 +304,9 @@ bool flash_mma_ready() {
     static const bool ready=[] {
         std::string error;
         const char* src=flash_mma_source().c_str();
-        return gpu::metal::pipeline("poly_flash_mma",src,"poly_flash_256_mma_0",error)!=nullptr &&
-               gpu::metal::pipeline("poly_flash_mma",src,"poly_flash_128_mma_0",error)!=nullptr &&
-               gpu::metal::pipeline("poly_flash_mma",src,"poly_flash_64_mma_0",error)!=nullptr;
+        return strata::poly::metal_detail::pipeline("poly_flash_mma",src,"poly_flash_256_mma_0",error)!=nullptr &&
+               strata::poly::metal_detail::pipeline("poly_flash_mma",src,"poly_flash_128_mma_0",error)!=nullptr &&
+               strata::poly::metal_detail::pipeline("poly_flash_mma",src,"poly_flash_64_mma_0",error)!=nullptr;
     }();
     return ready;
 }
@@ -315,7 +315,7 @@ bool flash_mpp_ready() {
         const char* no_mpp=std::getenv("STRATA_METAL_FLASH_NO_MPP");
         if(no_mpp && std::string(no_mpp)=="1") return false;
         std::string error;
-        return gpu::metal::pipeline("poly_flash",flash_mpp_source().c_str(),"poly_flash_g_64_1_0",error)!=nullptr;
+        return strata::poly::metal_detail::pipeline("poly_flash",flash_mpp_source().c_str(),"poly_flash_g_64_1_0",error)!=nullptr;
     }();
     return ready;
 }
@@ -324,12 +324,12 @@ bool flash256_fast_ready() {
         if(!flash_mpp_ready()) return false;
         std::string error;
         const char* src=flash_mpp_source().c_str();
-        return gpu::metal::pipeline("poly_flash",src,"poly_flash_pack_q_256",error)!=nullptr &&
-               gpu::metal::pipeline("poly_flash",src,"poly_flash_256_32x32_sg4_0",error)!=nullptr &&
-               gpu::metal::pipeline("poly_flash",src,"poly_flash_256_32x32a_sg4_0",error)!=nullptr &&
-               gpu::metal::pipeline("poly_flash",src,"poly_flash_256_dkv_32x32_sg4",error)!=nullptr &&
-               gpu::metal::pipeline("poly_flash",src,"poly_flash_256_dkv_64x64_sg8",error)!=nullptr &&
-               gpu::metal::pipeline("poly_flash",src,"poly_flash_256_tgq_32x32_sg4",error)!=nullptr;
+        return strata::poly::metal_detail::pipeline("poly_flash",src,"poly_flash_pack_q_256",error)!=nullptr &&
+               strata::poly::metal_detail::pipeline("poly_flash",src,"poly_flash_256_32x32_sg4_0",error)!=nullptr &&
+               strata::poly::metal_detail::pipeline("poly_flash",src,"poly_flash_256_32x32a_sg4_0",error)!=nullptr &&
+               strata::poly::metal_detail::pipeline("poly_flash",src,"poly_flash_256_dkv_32x32_sg4",error)!=nullptr &&
+               strata::poly::metal_detail::pipeline("poly_flash",src,"poly_flash_256_dkv_64x64_sg8",error)!=nullptr &&
+               strata::poly::metal_detail::pipeline("poly_flash",src,"poly_flash_256_tgq_32x32_sg4",error)!=nullptr;
     }();
     return ready;
 }
@@ -338,10 +338,10 @@ bool flash128_fast_ready() {
         if(!flash_mpp_ready()) return false;
         std::string error;
         const char* src=flash_mpp_source().c_str();
-        return gpu::metal::pipeline("poly_flash",src,"poly_flash_pack_q_128",error)!=nullptr &&
-               gpu::metal::pipeline("poly_flash",src,"poly_flash_128_32x32d_0",error)!=nullptr &&
-               gpu::metal::pipeline("poly_flash",src,"poly_flash_128_64x64_0",error)!=nullptr &&
-               gpu::metal::pipeline("poly_flash",src,"poly_flash_128_32x64_0",error)!=nullptr;
+        return strata::poly::metal_detail::pipeline("poly_flash",src,"poly_flash_pack_q_128",error)!=nullptr &&
+               strata::poly::metal_detail::pipeline("poly_flash",src,"poly_flash_128_32x32d_0",error)!=nullptr &&
+               strata::poly::metal_detail::pipeline("poly_flash",src,"poly_flash_128_64x64_0",error)!=nullptr &&
+               strata::poly::metal_detail::pipeline("poly_flash",src,"poly_flash_128_32x64_0",error)!=nullptr;
     }();
     return ready;
 }

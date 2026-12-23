@@ -62,6 +62,7 @@
 #include "../../metal/src/poly/bell_compat.hpp"
 #include "../../metal/src/poly/quantized.hpp"
 #include "../../metal/src/poly/hw_topo.hpp"
+#include "../../metal/src/poly/pipeline_cache.hpp"
 #include "../../metal/src/poly/moe_mpp.hpp"
 #include "../../metal/src/poly/moe_mpp_a10.hpp"
 #include "../../metal/src/poly/gr_mpp_i8.hpp"
@@ -7464,6 +7465,9 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
         OnCard here(e->device_, e->split_);
         e->on_loaded();
     }
+#if defined(STRATA_GPU_METAL)
+    metal_detail::flush_pipeline_archives();
+#endif
     int k = 0;
     for (const Engine* e = first.get(); e; e = e->next_.get(), ++k)
         std::fprintf(stderr, "strata-poly: layers %d to %d on card %d: %d of %d routed experts in VRAM (%.1f GiB)\n",
@@ -14490,6 +14494,9 @@ void Engine::load(const Options& o) {
     }
 #endif
     if (!split_) on_loaded();
+#if defined(STRATA_GPU_METAL)
+    if (!split_) metal_detail::flush_pipeline_archives();
+#endif
 }
 
 #if defined(STRATA_GPU_METAL)
@@ -16105,6 +16112,7 @@ void Engine::warmup_serve_graphs() {
         pool_drain();
         guard.done = true;
         std::fprintf(stderr, "strata-poly: Metal serve warmup completed in %.0f ms\n", ms_since(t0));
+        metal_detail::flush_pipeline_archives();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "strata-poly: Metal serve warmup skipped: %s\n", e.what());
     }

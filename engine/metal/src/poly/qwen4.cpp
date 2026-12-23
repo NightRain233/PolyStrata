@@ -247,18 +247,18 @@ bool qsa_mpp_ready() {
         const std::string& src = qsa_mpp_source();
         if (src.empty()) return false;
         std::string err;
-        return gpu::metal::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_score_mpp_32x64", err) != nullptr &&
-               gpu::metal::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_score_mpp_16x32", err) != nullptr &&
-               gpu::metal::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_score_mpp_32x64_f16", err) != nullptr &&
-               gpu::metal::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_score_mpp_16x32_f16", err) != nullptr &&
-               gpu::metal::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_pack_k", err) != nullptr &&
-               gpu::metal::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_pack_k_f16", err) != nullptr &&
-               gpu::metal::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_score_mpp_64x64_f16k", err) != nullptr &&
-               gpu::metal::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_pack_q", err) != nullptr &&
-               gpu::metal::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_attend_union_split_mpp_q8", err) != nullptr &&
-               gpu::metal::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_attend_union_split_mpp_f16", err) != nullptr &&
-               gpu::metal::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_attend_union_split_mpp_nvfp4", err) != nullptr &&
-               gpu::metal::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_attend_union_split_mpp_nvfp4_cow", err) != nullptr;
+        return strata::poly::metal_detail::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_score_mpp_32x64", err) != nullptr &&
+               strata::poly::metal_detail::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_score_mpp_16x32", err) != nullptr &&
+               strata::poly::metal_detail::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_score_mpp_32x64_f16", err) != nullptr &&
+               strata::poly::metal_detail::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_score_mpp_16x32_f16", err) != nullptr &&
+               strata::poly::metal_detail::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_pack_k", err) != nullptr &&
+               strata::poly::metal_detail::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_pack_k_f16", err) != nullptr &&
+               strata::poly::metal_detail::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_score_mpp_64x64_f16k", err) != nullptr &&
+               strata::poly::metal_detail::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_pack_q", err) != nullptr &&
+               strata::poly::metal_detail::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_attend_union_split_mpp_q8", err) != nullptr &&
+               strata::poly::metal_detail::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_attend_union_split_mpp_f16", err) != nullptr &&
+               strata::poly::metal_detail::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_attend_union_split_mpp_nvfp4", err) != nullptr &&
+               strata::poly::metal_detail::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_attend_union_split_mpp_nvfp4_cow", err) != nullptr;
     }();
     return ok;
 }
@@ -599,7 +599,7 @@ QsaTopkDpScratch& qsa_topk_dp_scratch() {
 uint32_t qwen4_pipe_max_threads(const char* name) noexcept {
     try {
         std::string err;
-        auto* p = gpu::metal::pipeline("poly_qwen4", qwen4_source().c_str(), name, err);
+        auto* p = strata::poly::metal_detail::pipeline("poly_qwen4", qwen4_source().c_str(), name, err);
         return p ? gpu::metal::max_threads(p) : 0u;
     } catch (...) {
         return 0u;
@@ -639,7 +639,7 @@ bool qsa_dec_u16_score_ready() noexcept {
             const std::string& src = qsa_mpp_source();
             if (src.empty()) return false;
             std::string err;
-            auto* p = gpu::metal::pipeline("poly_qsa_mpp", src.c_str(),
+            auto* p = strata::poly::metal_detail::pipeline("poly_qsa_mpp", src.c_str(),
                                            "q4_qsa_score_mpp_dec_devk_sqall_u16_16x64", err);
             return p != nullptr && gpu::metal::max_threads(p) >= 128u;
         } catch (...) {
@@ -732,9 +732,9 @@ bool qsa_mpp_v3_ready() {
         const std::string& src = qsa_mpp_source();
         if (src.empty()) return false;
         std::string err;
-        auto* p_pack = gpu::metal::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_pack_q", err);
-        auto* p_q8   = gpu::metal::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_attend_batch_v3_mpp_q8_8", err);
-        auto* p_f16  = gpu::metal::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_attend_batch_v3_mpp_f16_8", err);
+        auto* p_pack = strata::poly::metal_detail::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_pack_q", err);
+        auto* p_q8   = strata::poly::metal_detail::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_attend_batch_v3_mpp_q8_8", err);
+        auto* p_f16  = strata::poly::metal_detail::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_attend_batch_v3_mpp_f16_8", err);
         return p_pack != nullptr && p_q8 != nullptr && p_f16 != nullptr &&
                gpu::metal::max_threads(p_pack) >= 256u &&
                gpu::metal::max_threads(p_q8) >= 256u &&
@@ -748,7 +748,7 @@ bool qsa_mpp_v3_fast_ready() {
         const std::string& src = qsa_mpp_source();
         if (src.empty()) return false;
         std::string err;
-        auto* p_nopfx = gpu::metal::pipeline("poly_qsa_mpp", src.c_str(),
+        auto* p_nopfx = strata::poly::metal_detail::pipeline("poly_qsa_mpp", src.c_str(),
                                              "q4_qsa_attend_batch_v3_mpp_q8_8_nopfx", err);
         return p_nopfx != nullptr && gpu::metal::max_threads(p_nopfx) >= 256u;
     }();
@@ -760,7 +760,7 @@ bool qsa_pack_idx_q_ready() {
         const std::string& src = qsa_mpp_source();
         if (src.empty()) return false;
         std::string err;
-        auto* p = gpu::metal::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_pack_idx_q", err);
+        auto* p = strata::poly::metal_detail::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_pack_idx_q", err);
         return p != nullptr && gpu::metal::max_threads(p) >= 256u;
     }();
     return ok;
@@ -805,7 +805,7 @@ bool qsa_score_v3_slot_ready(QsaScoreV3Slot slot) {
     bool ok = false;
     if (!src.empty()) {
         std::string err;
-        auto* p = gpu::metal::pipeline("poly_qsa_mpp", src.c_str(), kQsaScoreV3KernelNames[idx], err);
+        auto* p = strata::poly::metal_detail::pipeline("poly_qsa_mpp", src.c_str(), kQsaScoreV3KernelNames[idx], err);
         ok = (p != nullptr && gpu::metal::max_threads(p) >= 128u);
     }
     cache[idx].v.store(ok ? 1 : 0, std::memory_order_release);
@@ -831,8 +831,8 @@ bool qsa_score_v3_u16_ready_for(bool f16_idx) {
 bool qsa_topk_v3_u16_ready() {
     static const bool ok = [] {
         std::string err;
-        auto* p4 = gpu::metal::pipeline("poly_qwen4", qwen4_source().c_str(), "q4_qsa_topk_u16_small_4", err);
-        auto* p2 = gpu::metal::pipeline("poly_qwen4", qwen4_source().c_str(), "q4_qsa_topk_u16_2pass", err);
+        auto* p4 = strata::poly::metal_detail::pipeline("poly_qwen4", qwen4_source().c_str(), "q4_qsa_topk_u16_small_4", err);
+        auto* p2 = strata::poly::metal_detail::pipeline("poly_qwen4", qwen4_source().c_str(), "q4_qsa_topk_u16_2pass", err);
         return p4 != nullptr && p2 != nullptr &&
                gpu::metal::max_threads(p4) >= 256u &&
                gpu::metal::max_threads(p2) >= 256u;
@@ -886,9 +886,9 @@ bool gr_mpp_ready() {
         const std::string& src = gr_mpp_source();
         if (src.empty()) return false;
         std::string err;
-        return gpu::metal::pipeline("poly_gr_mpp", src.c_str(), "q4_gr_pack_lo", err) != nullptr &&
-               gpu::metal::pipeline("poly_gr_mpp", src.c_str(), "q4_gr_up_mean_mpp_f16", err) != nullptr &&
-               gpu::metal::pipeline("poly_gr_mpp", src.c_str(), "q4_gr_up_mean_mpp_bf16", err) != nullptr;
+        return strata::poly::metal_detail::pipeline("poly_gr_mpp", src.c_str(), "q4_gr_pack_lo", err) != nullptr &&
+               strata::poly::metal_detail::pipeline("poly_gr_mpp", src.c_str(), "q4_gr_up_mean_mpp_f16", err) != nullptr &&
+               strata::poly::metal_detail::pipeline("poly_gr_mpp", src.c_str(), "q4_gr_up_mean_mpp_bf16", err) != nullptr;
     }();
     return ok;
 }

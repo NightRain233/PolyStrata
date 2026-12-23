@@ -492,7 +492,7 @@ bool router_a10_ready() noexcept {
         try {
             std::string err;
             const auto& src = metal_detail::router_a10_source();
-            return gpu::metal::pipeline(kLibName, src.c_str(), "poly_a10_router_shgate_bf16", err) != nullptr;
+            return strata::poly::metal_detail::pipeline(kLibName, src.c_str(), "poly_a10_router_shgate_bf16", err) != nullptr;
         } catch (...) {
             return false;
         }
@@ -509,7 +509,7 @@ bool dispatch_route_group_desc(const char* kname, const float* logits, int exper
     if (rows < 1 || rows > 32 || int64_t(rows) * int64_t(used) > 256) return false;
 
     std::string err;
-    auto* pipe = gpu::metal::pipeline(kLibName, metal_detail::router_a10_source().c_str(), kname, err);
+    auto* pipe = strata::poly::metal_detail::pipeline(kLibName, metal_detail::router_a10_source().c_str(), kname, err);
     if (!pipe || gpu::metal::max_threads(pipe) < threads) return false;
 
     RouterA10RouteGroupArgs a{};
@@ -979,7 +979,7 @@ void warm_router_a10_pipelines() {
             "poly_a10_route_group_desc_v2",
         };
         for (const char* k : kRouteKernels) {
-            gpu::metal::pipeline(kLibName, src.c_str(), k, err);
+            strata::poly::metal_detail::pipeline(kLibName, src.c_str(), k, err);
         }
         return true;
     }();
@@ -994,7 +994,7 @@ void warm_router_a10_pipelines() {
                 "poly_a10_route_group_desc_v3_r32",
             };
             for (const char* k : kRouteV3Kernels) {
-                gpu::metal::pipeline(kLibName, src.c_str(), k, err);
+                strata::poly::metal_detail::pipeline(kLibName, src.c_str(), k, err);
             }
             return true;
         }();
@@ -1010,7 +1010,7 @@ void warm_router_a10_pipelines() {
                 "poly_a10_router_shgate_v3_f32_r4",
             };
             for (const char* k : kV3Kernels) {
-                gpu::metal::pipeline(kLibNameV3, src.c_str(), k, err, /*fast_math=*/true);
+                strata::poly::metal_detail::pipeline(kLibNameV3, src.c_str(), k, err, /*fast_math=*/true);
             }
             return true;
         }();
@@ -1026,7 +1026,7 @@ void warm_router_a10_pipelines() {
             "poly_a10_router_shgate_f32",
         };
         for (const char* k : kKernels) {
-            gpu::metal::pipeline(kLibName, src.c_str(), k, err);
+            strata::poly::metal_detail::pipeline(kLibName, src.c_str(), k, err);
         }
         (void) router_a10_scratch().ensure();
         return true;
@@ -1051,7 +1051,7 @@ void warm_router_a10_pipelines() {
                 "poly_a10_router_shgate_v2_f32_k4_r32_sk",
             };
             for (const char* k : kV2Kernels) {
-                gpu::metal::pipeline(kLibName, src.c_str(), k, err, /*fast_math=*/true);
+                strata::poly::metal_detail::pipeline(kLibName, src.c_str(), k, err, /*fast_math=*/true);
             }
             return true;
         }();

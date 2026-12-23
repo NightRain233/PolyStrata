@@ -718,7 +718,7 @@ bool metal_planar_pack_a10_available() noexcept {
     static const bool ok = [] {
         try {
             std::string err;
-            return gpu::metal::pipeline("poly_repack_a10", repack_a10_source().c_str(),
+            return strata::poly::metal_detail::pipeline("poly_repack_a10", repack_a10_source().c_str(),
                                         "poly_a10_q8_0_k8_gemm_k2", err) != nullptr;
         } catch (...) {
             return false;
@@ -738,7 +738,7 @@ bool metal_planar_q6_n8_msl_ready() noexcept {
                 "poly_gemv_q6_k_n8_f16_idx_nr4",
             };
             for (const char* k : kKernels) {
-                if (gpu::metal::pipeline("poly_repack_q8", src.c_str(), k, err) == nullptr) {
+                if (strata::poly::metal_detail::pipeline("poly_repack_q8", src.c_str(), k, err) == nullptr) {
                     return false;
                 }
             }
@@ -1852,7 +1852,7 @@ bool verify_planar_pack_a10_pipelines_compile(std::string* err_out) {
         for (bool fm : {false, true}) {
             for (const char* k : kKernels) {
                 std::string err;
-                if (!gpu::metal::pipeline("poly_repack_a10", src.c_str(), k, err, fm)) {
+                if (!strata::poly::metal_detail::pipeline("poly_repack_a10", src.c_str(), k, err, fm)) {
                     if (err_out) *err_out = std::string(k) + " (fm=" + (fm ? "1" : "0") + "): " + err;
                     return false;
                 }

@@ -62,7 +62,7 @@ bool mm_m4_ready() {
     static const bool ready=[] {
         try {
             std::string error;
-            return gpu::metal::pipeline("poly_mm",mm_source().c_str(),"poly_mm_q4_K_64_64_64_4",error)!=nullptr;
+            return strata::poly::metal_detail::pipeline("poly_mm",mm_source().c_str(),"poly_mm_q4_K_64_64_64_4",error)!=nullptr;
         } catch (...) {
             return false;
         }
@@ -74,7 +74,7 @@ bool mm_m3_ready() {
     static const bool ready=[] {
         try {
             std::string error;
-            return gpu::metal::pipeline("poly_mm_m3",mm_m3_source().c_str(),"poly_mm_m3_q4_K_64_64_32_4",error)!=nullptr;
+            return strata::poly::metal_detail::pipeline("poly_mm_m3",mm_m3_source().c_str(),"poly_mm_m3_q4_K_64_64_32_4",error)!=nullptr;
         } catch (...) {
             return false;
         }
@@ -2496,7 +2496,7 @@ Mmq::Mmq() {
     std::string error;
     for(int t=0;t<64;++t) if(quant_name(t))
         for(const char* tile:{"","_1"})
-            gpu::metal::pipeline("poly_quantized",source.c_str(),(std::string("poly_mul_")+quant_name(t)+tile).c_str(),error);
+            strata::poly::metal_detail::pipeline("poly_quantized",source.c_str(),(std::string("poly_mul_")+quant_name(t)+tile).c_str(),error);
     for(const char* k:{"poly_mul_q8_0_fast","poly_mul_q8_0_fast2","poly_mul_q8_0_fast4_2","poly_mul_q8_0_fast4",
                        "poly_mulr2_q8_0_fast_r2","poly_mulr2_q8_0_fast_r3","poly_mulr2_q8_0_fast_r4","poly_mulr2_q8_0_fast_r8","poly_mulr2_q8_0_mma256",
                        "poly_mul_q8_0_k4","poly_mulr2_q8_0_k4r4","poly_mulr2_q8_0_k4r8",
@@ -2528,23 +2528,23 @@ Mmq::Mmq() {
                        "poly_dense_gu_geglu_q8_q5_K_r1","poly_dense_gu_geglu_q8_q5_K_mma",
                        "poly_dense_gu_geglu_q8_q6_K_r1","poly_dense_gu_geglu_q8_q6_K_mma",
                        "poly_dense_gu_geglu_q8_q8_0_r1","poly_dense_gu_geglu_q8_q8_0_mma"})
-        gpu::metal::pipeline("poly_quantized",source.c_str(),k,error);
+        strata::poly::metal_detail::pipeline("poly_quantized",source.c_str(),k,error);
     if(metal_iq4xs_fast_enabled()) {
         for(const char* k:{"poly_mulr2_iq4_xs_fast_r2","poly_mulr2_iq4_xs_fast_r3","poly_mulr2_iq4_xs_fast_r4",
                            "poly_mulr2_iq4_xs_fast_r8","poly_mulr2_iq4_xs_mma256","poly_mulr2_iq4_xs_1r4",
                            "poly_mulr2_iq4_xs_1"})
-            gpu::metal::pipeline("poly_quantized",source.c_str(),k,error);
+            strata::poly::metal_detail::pipeline("poly_quantized",source.c_str(),k,error);
     }
     if(metal_iq3s_k1_enabled()) {
         for(const char* k:{"poly_mul_iq2_xxs_k1","poly_mul_iq3_s_k1",
                            "poly_mul_iq2_xxs_k1g","poly_mul_iq3_s_k1g",
                            "poly_mul_iq2_xxs_k1_gu_swiglu_q8","poly_mul_iq3_s_k1_gu_swiglu_q8",
                            "poly_mul_iq2_xxs_k1g_gu_swiglu_q8","poly_mul_iq3_s_k1g_gu_swiglu_q8"})
-            gpu::metal::pipeline("poly_quantized",source.c_str(),k,error);
+            strata::poly::metal_detail::pipeline("poly_quantized",source.c_str(),k,error);
         if(metal_m5_decode_enabled()) {
             for(const char* k:{"poly_mul_iq2_xxs_k1s","poly_mul_iq3_s_k1s",
                                "poly_mul_iq2_xxs_k1gs","poly_mul_iq3_s_k1gs"})
-                gpu::metal::pipeline("poly_quantized",source.c_str(),k,error);
+                strata::poly::metal_detail::pipeline("poly_quantized",source.c_str(),k,error);
         }
     }
     if(metal_q568_k1_mode() > 0) {
@@ -2552,7 +2552,7 @@ Mmq::Mmq() {
                            "poly_mul_q5_K_k1g","poly_mul_q6_K_k1g","poly_mul_q8_0_k1g",
                            "poly_mul_q5_K_k1_gu_swiglu_q8","poly_mul_q6_K_k1_gu_swiglu_q8","poly_mul_q8_0_k1_gu_swiglu_q8",
                            "poly_mul_q5_K_k1g_gu_swiglu_q8","poly_mul_q6_K_k1g_gu_swiglu_q8","poly_mul_q8_0_k1g_gu_swiglu_q8"})
-            gpu::metal::pipeline("poly_quantized",source.c_str(),k,error);
+            strata::poly::metal_detail::pipeline("poly_quantized",source.c_str(),k,error);
     }
     if(metal_m5_decode_enabled()) {
         for(const char* k:{"poly_mul_q8_0_fast1","poly_mul_q6_K_fast1","poly_mul_q5_K_fast4_a10",
@@ -2568,10 +2568,10 @@ Mmq::Mmq() {
                            "poly_mulr2_q5_K_fast_r8_4","poly_mulr2_q6_K_fast_r8_4",
                            "poly_mul_iq2_s_k1s","poly_mul_iq2_xs_k1s","poly_mul_iq3_xxs_k1s",
                            "poly_mul_iq2_s_k1gs","poly_mul_iq2_xs_k1gs","poly_mul_iq3_xxs_k1gs"})
-            gpu::metal::pipeline("poly_quantized",source.c_str(),k,error);
+            strata::poly::metal_detail::pipeline("poly_quantized",source.c_str(),k,error);
         if(metal_iq4xs_fast_enabled()) {
             for(const char* k:{"poly_mulr2_iq4_xs_mma256_32","poly_mulr2_iq4_xs_fast_r8_4"})
-                gpu::metal::pipeline("poly_quantized",source.c_str(),k,error);
+                strata::poly::metal_detail::pipeline("poly_quantized",source.c_str(),k,error);
         }
     }
     if(metal_iq3_mma_enabled()) {
@@ -2580,43 +2580,43 @@ Mmq::Mmq() {
                            "poly_mul_iq3_xxs_k1g_mma","poly_mul_iq3_s_k1g_mma",
                            "poly_mulr2_iq3_xxs_mma256","poly_mulr2_iq3_xxs_mma256_32",
                            "poly_mulr2_iq3_s_mma256","poly_mulr2_iq3_s_mma256_32"})
-            gpu::metal::pipeline("poly_quantized",source.c_str(),k,error);
+            strata::poly::metal_detail::pipeline("poly_quantized",source.c_str(),k,error);
     }
     if(metal_q8_ks4_enabled()) {
-        gpu::metal::pipeline("poly_quantized",source.c_str(),"poly_mulr2_q8_0_mma256_ks4",error);
+        strata::poly::metal_detail::pipeline("poly_quantized",source.c_str(),"poly_mulr2_q8_0_mma256_ks4",error);
         if(mulr16_mode() > 0)
-            gpu::metal::pipeline("poly_quantized",source.c_str(),"poly_mulr2_q8_0_mma256_ks4_r16",error);
+            strata::poly::metal_detail::pipeline("poly_quantized",source.c_str(),"poly_mulr2_q8_0_mma256_ks4_r16",error);
     }
     if(mulr16_mode() > 0) {
         for(const char* k:{"poly_mulr2_q8_0_mma256_r16","poly_mulr2_q8_0_mma256_32_r16","poly_mulr2_q8_0_k4r16",
                            "poly_mulr2_q4_K_mma256_r16","poly_mulr2_q4_K_mma256_32_r16",
                            "poly_mulr2_q5_K_mma256_r16","poly_mulr2_q5_K_mma256_32_r16",
                            "poly_mulr2_q6_K_mma256_r16","poly_mulr2_q6_K_mma256_32_r16"})
-            gpu::metal::pipeline("poly_quantized",source.c_str(),k,error);
+            strata::poly::metal_detail::pipeline("poly_quantized",source.c_str(),k,error);
         if(metal_iq3_mma_enabled()) {
             for(const char* k:{"poly_mulr2_iq3_xxs_mma256_r16","poly_mulr2_iq3_xxs_mma256_32_r16",
                                "poly_mulr2_iq3_s_mma256_r16","poly_mulr2_iq3_s_mma256_32_r16"})
-                gpu::metal::pipeline("poly_quantized",source.c_str(),k,error);
+                strata::poly::metal_detail::pipeline("poly_quantized",source.c_str(),k,error);
         }
     }
     if(!is_apple10() && !k1_config().disabled) {
         for(const char* name:{"q2_0","iq1_s","iq2_s","iq2_xxs","iq2_xs","iq3_s","iq3_xxs",
                               "iq4_nl","iq4_xs","nvfp4","q5_K","q4_K"})
             for(const char* suffix:{"_4","_4_l8"})
-                gpu::metal::pipeline("poly_quantized",source.c_str(),
+                strata::poly::metal_detail::pipeline("poly_quantized",source.c_str(),
                                      (std::string("poly_mul_k1_")+name+suffix).c_str(),error);
     }
     if(k09_mode()==K09Mode::On || (k09_mode()==K09Mode::Auto && !is_apple10())) {
         for(const char* name:{"q8_0","q4_K","q5_K","q6_K","q2_0","nvfp4","iq4_nl","iq4_xs","iq3_s","iq2_s"})
             for(const char* pfx:{"poly_mul_k0_","poly_mul_k9_"})
                 for(const char* suffix:{"_4","_4_l8"})
-                    gpu::metal::pipeline("poly_quantized",source.c_str(),
+                    strata::poly::metal_detail::pipeline("poly_quantized",source.c_str(),
                                          (std::string(pfx)+name+suffix).c_str(),error);
     }
     if(!(std::getenv("STRATA_METAL_FUSED_GU_SITU") && std::string_view(std::getenv("STRATA_METAL_FUSED_GU_SITU"))=="0")) {
         for(const char* name:{"q2_0","iq1_s","iq2_s","iq2_xxs","iq2_xs","iq3_s","iq3_xxs",
                               "iq4_nl","iq4_xs","nvfp4","q5_K","q4_K","q6_K","q8_0"})
-            gpu::metal::pipeline("poly_quantized",source.c_str(),
+            strata::poly::metal_detail::pipeline("poly_quantized",source.c_str(),
                                  (std::string("poly_mul_k1_gu_situ_q8_")+name+"_l8").c_str(),error);
     }
     const DenseI8Mode i8_mode = dense_i8_active_config().mode;
@@ -2624,16 +2624,16 @@ Mmq::Mmq() {
         if(i8_mode == DenseI8Mode::K256) {
             for(const char* k:{"poly_half_to_i8_k256","poly_gemm_i8_k256_64_64",
                                "poly_gemm_i8_k256_128_32","poly_gemm_i8_k256_32_128"})
-                gpu::metal::pipeline("poly_mm",mm_source().c_str(),k,error);
+                strata::poly::metal_detail::pipeline("poly_mm",mm_source().c_str(),k,error);
         } else {
             for(const char* k:{"poly_half_to_i8_row","poly_gemm_i8_row_64_32_4",
                                "poly_gemm_i8_row_64_64_4","poly_gemm_i8_row_128_64_4"})
-                gpu::metal::pipeline("poly_mm",mm_source().c_str(),k,error);
+                strata::poly::metal_detail::pipeline("poly_mm",mm_source().c_str(),k,error);
             if(metal_prefill_a10_dense_enabled() || dense_i8_splitk_small_n_enabled()) {
                 for(const char* k:{"poly_gemm_i8_row_splitk_64_64_4",
                                    "poly_gemm_i8_row_splitk_128_64_4",
                                    "poly_gemm_i8_splitk_reduce"})
-                    gpu::metal::pipeline("poly_mm",mm_source().c_str(),k,error);
+                    strata::poly::metal_detail::pipeline("poly_mm",mm_source().c_str(),k,error);
             }
         }
     }
@@ -2646,11 +2646,11 @@ Mmq::Mmq() {
             if(gemm64_enabled() && coop_k4()) {
                 const auto& mmsrc=mm_source();
                 for(const char* k:{"poly_gemm_half_half_64_32_4","poly_gemm_half_half_64_64_4","poly_gemm_half_half_128_64_4"})
-                    gpu::metal::pipeline("poly_mm",mmsrc.c_str(),k,error);
+                    strata::poly::metal_detail::pipeline("poly_mm",mmsrc.c_str(),k,error);
             }
             if(is_apple10()) {
                 const auto& mmsrc=mm_source();
-                gpu::metal::pipeline("poly_mm",mmsrc.c_str(),"poly_gemm_half_half_64_32_2",error);
+                strata::poly::metal_detail::pipeline("poly_mm",mmsrc.c_str(),"poly_gemm_half_half_64_32_2",error);
                 prewarm_gdn_mpp();
                 prewarm_qsa_mpp();
                 prewarm_gr_mpp();
@@ -2660,7 +2660,7 @@ Mmq::Mmq() {
                 for(const char* k:{"poly_gemm_half_half_sk_64_64_4","poly_gemm_half_half_sk_64_32_4",
                                    "poly_gemm_half_bfloat_sk_64_64_4","poly_gemm_half_bfloat_sk_64_32_4",
                                    "poly_gemm_sk_reduce"})
-                    gpu::metal::pipeline("poly_mm",mmsrc.c_str(),k,error);
+                    strata::poly::metal_detail::pipeline("poly_mm",mmsrc.c_str(),k,error);
             }
         } else if(backend == MmBackend::Metal3Simdgroup) {
             const auto& m3src=mm_m3_source();
@@ -2670,11 +2670,11 @@ Mmq::Mmq() {
                                "poly_gemm_m3_half_bfloat_16_32_1","poly_gemm_m3_half_bfloat_16_64_2",
                                "poly_gemm_m3_half_bfloat_64_64_4",
                                "poly_gemm_m3_float_64_32_4","poly_gemm_m3_float_64_64_4"})
-                gpu::metal::pipeline("poly_mm_m3",m3src.c_str(),k,error);
+                strata::poly::metal_detail::pipeline("poly_mm_m3",m3src.c_str(),k,error);
             for(const char* t:{"q4_K","q5_K","q6_K","q8_0","iq3_xxs","iq3_s","iq4_xs","nvfp4"}) {
-                gpu::metal::pipeline("poly_mm_m3",m3src.c_str(),(std::string("poly_dq_m3_")+t).c_str(),error);
+                strata::poly::metal_detail::pipeline("poly_mm_m3",m3src.c_str(),(std::string("poly_dq_m3_")+t).c_str(),error);
                 for(const char* tile:{"_8_64_32_2","_16_64_32_2","_32_64_32_4","_64_64_32_4"})
-                    gpu::metal::pipeline("poly_mm_m3",m3src.c_str(),(std::string("poly_mm_m3_")+t+tile).c_str(),error);
+                    strata::poly::metal_detail::pipeline("poly_mm_m3",m3src.c_str(),(std::string("poly_mm_m3_")+t+tile).c_str(),error);
             }
         }
     }

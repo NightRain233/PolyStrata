@@ -72,7 +72,7 @@ bool gdn_mpp_v2_ready() noexcept {
             if (src.empty()) return false;
             std::string err;
             for (const char* fn : kPipelines) {
-                if (gpu::metal::pipeline(kLibName, src.c_str(), fn, err) == nullptr) {
+                if (strata::poly::metal_detail::pipeline(kLibName, src.c_str(), fn, err) == nullptr) {
                     return false;
                 }
             }
@@ -90,7 +90,7 @@ bool gdn_mpp_v2_h16_ready() noexcept {
             const std::string& src = metal_detail::gdn_mpp_v2_source();
             if (src.empty()) return false;
             std::string err;
-            return gpu::metal::pipeline(kLibName, src.c_str(), kPipelineH16, err) != nullptr;
+            return strata::poly::metal_detail::pipeline(kLibName, src.c_str(), kPipelineH16, err) != nullptr;
         } catch (...) {
             return false;
         }
@@ -113,7 +113,7 @@ bool gdn_mpp_v2_bf16_ready() noexcept {
             const std::string& src = gdn_mpp_v2_bf16_source();
             if (src.empty()) return false;
             std::string err;
-            auto* p = gpu::metal::pipeline(kLibNameBf16, src.c_str(), kPipelineScanBf16, err, /*fast_math=*/false);
+            auto* p = strata::poly::metal_detail::pipeline(kLibNameBf16, src.c_str(), kPipelineScanBf16, err, /*fast_math=*/false);
             return p != nullptr && gpu::metal::max_threads(p) >= 128u;
         } catch (...) {
             return false;
@@ -128,7 +128,7 @@ bool gdn_mpp_v3_ready() noexcept {
             const std::string& src = metal_detail::gdn_mpp_v2_source();
             if (src.empty()) return false;
             std::string err;
-            auto* p = gpu::metal::pipeline(kLibName, src.c_str(), kPipelineScanV3, err, /*fast_math=*/false);
+            auto* p = strata::poly::metal_detail::pipeline(kLibName, src.c_str(), kPipelineScanV3, err, /*fast_math=*/false);
             return p != nullptr && gpu::metal::max_threads(p) >= 128u;
         } catch (...) {
             return false;
@@ -143,7 +143,7 @@ bool gdn_mpp_v3_bf16_ready() noexcept {
             const std::string& src = gdn_mpp_v2_bf16_source();
             if (src.empty()) return false;
             std::string err;
-            auto* p = gpu::metal::pipeline(kLibNameBf16, src.c_str(), kPipelineScanV3Bf16, err, /*fast_math=*/false);
+            auto* p = strata::poly::metal_detail::pipeline(kLibNameBf16, src.c_str(), kPipelineScanV3Bf16, err, /*fast_math=*/false);
             return p != nullptr && gpu::metal::max_threads(p) >= 128u;
         } catch (...) {
             return false;
