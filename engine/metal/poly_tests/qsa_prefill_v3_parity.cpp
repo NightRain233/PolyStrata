@@ -156,6 +156,10 @@ int test_compile_all_kernels() {
         {"q4_qsa_attend_batch_v3_mpp_nvfp4_8",            256u},
         {"q4_qsa_attend_batch_v3_mpp_q8_8_nopfx",         256u},
         {"q4_qsa_attend_batch_v3_mpp_nvfp4_8_nopfx",      256u},
+        {"q4_qsa_attend_batch_v3_mpp_q8_8_cow",           256u},
+        {"q4_qsa_attend_batch_v3_mpp_q8_8_cow_nopfx",     256u},
+        {"q4_qsa_attend_batch_v3_mpp_nvfp4_8_cow",        256u},
+        {"q4_qsa_attend_batch_v3_mpp_nvfp4_8_cow_nopfx",  256u},
     };
     int bad = 0;
     const std::string& src = md::qsa_mpp_source();
@@ -201,6 +205,8 @@ int test_qsa_prefill_v3_and_fast_parity(g::Stream s) {
         ~Restore() {
             md::set_qsa_prefill_v3_for_test(-1);
             md::set_qsa_prefill_v3_fast_for_test(-1);
+            md::set_qsa_v3_cow_for_test(-1);
+            md::set_hw_topo_override_for_test(nullptr);
             g::metal::set_optimize(prev_opt);
         }
     } restore{prev_opt};
@@ -620,6 +626,7 @@ int test_qsa_prefill_v3_and_fast_parity(g::Stream s) {
         Buffer d_out_cow_v3(q_h.size() * sizeof(float));
         md::set_qsa_prefill_v3_for_test(0);
         md::set_qsa_prefill_v3_fast_for_test(0);
+        md::set_qsa_v3_cow_for_test(0);
         ck(g::memset_async(d_out_cow_off.ptr, 0xFF, q_h.size() * sizeof(float), s));
         p::q4_qsa_attend_nvfp4(dq.as(), dk_sfx.as<uint8_t>(), dv_sfx.as<uint8_t>(),
                                d_ids_aligned.as<int32_t>(), kCap, d_cnt.as<int32_t>(),
@@ -628,6 +635,7 @@ int test_qsa_prefill_v3_and_fast_parity(g::Stream s) {
 
         md::set_qsa_prefill_v3_for_test(1);
         md::set_qsa_prefill_v3_fast_for_test(1);
+        md::set_qsa_v3_cow_for_test(0);
         ck(g::memset_async(d_out_cow_v3.ptr, 0xFF, q_h.size() * sizeof(float), s));
         p::q4_qsa_attend_nvfp4(dq.as(), dk_sfx.as<uint8_t>(), dv_sfx.as<uint8_t>(),
                                d_ids_aligned.as<int32_t>(), kCap, d_cnt.as<int32_t>(),
@@ -651,6 +659,696 @@ int test_qsa_prefill_v3_and_fast_parity(g::Stream s) {
     std::printf("[%s] test_qsa_prefill_v3_and_fast_parity (q8/f16/nvfp4, ring=0/200, multi-chunk, off4, nopfx, cow-bypass, 0 B alloc; %d failures)\n",
                 v3_bad == 0 ? "PASS" : "FAIL", v3_bad);
     bad += v3_bad;
+    return bad;
+}
+
+int test_qsa_prefill_v3_cow_parity(g::Stream s) {
+    int bad = 0;
+    const bool prev_opt = g::metal::optimize();
+    struct Restore {
+        bool prev_opt;
+        ~Restore() {
+            md::set_qsa_prefill_v3_for_test(-1);
+            md::set_qsa_prefill_v3_fast_for_test(-1);
+            md::set_qsa_v3_cow_for_test(-1);
+            md::set_hw_topo_override_for_test(nullptr);
+            g::metal::set_optimize(prev_opt);
+        }
+    } restore{prev_opt};
+    g::metal::set_optimize(true);
+
+    constexpr int kDim = 256;
+    constexpr int kNKv = 2;
+    constexpr int kPfxLen = 192;
+    constexpr int kSfxCells = 192;
+    constexpr int kTotalCells = kPfxLen + kSfxCells;
+    constexpr int kRing = 113;  // Strictly < kPfxLen to catch premature tok %= ring before cell < pfx_len!
+    constexpr int kCap = 259;
+    constexpr float kMaxAbsTol = 5e-3f;
+    constexpr double kMinCos = 0.99999;
+    const float scale = 1.0f / std::sqrt(float(kDim));
+    const int kv_elems = kNKv * kDim;
+    const int kv_scales = kv_elems / 32;
+    const size_t nv4_hb = p::kv_nvfp4_bytes_per_head(kDim);
+
+    std::mt19937 rng(0x3B1A2026u);
+    std::uniform_real_distribution<float> dist_pfx(-1.0f, 1.0f);
+    std::uniform_real_distribution<float> dist_sfx(-0.6f, 0.9f);
+
+    // Distinct prefix and suffix pools (both Q8_0 and NVFP4) so segment confusion is immediately detected.
+    std::vector<float> kp_src(size_t(kPfxLen) * size_t(kv_elems));
+    std::vector<float> vp_src(size_t(kPfxLen) * size_t(kv_elems));
+    std::vector<float> ks_src(size_t(kSfxCells) * size_t(kv_elems));
+    std::vector<float> vs_src(size_t(kSfxCells) * size_t(kv_elems));
+    for (float& x : kp_src) x = dist_pfx(rng);
+    for (float& x : vp_src) x = dist_pfx(rng);
+    for (float& x : ks_src) x = dist_sfx(rng);
+    for (float& x : vs_src) x = dist_sfx(rng);
+
+    Buffer dkp_src(kp_src), dvp_src(vp_src), dks_src(ks_src), dvs_src(vs_src);
+
+    // Contiguous Q8_0 prefix + suffix
+    const size_t pfx_q8_cb = size_t(kPfxLen) * size_t(kv_elems);
+    const size_t pfx_q8_sb = size_t(kPfxLen) * size_t(kv_scales) * 2ULL;
+    const size_t sfx_q8_cb = size_t(kSfxCells) * size_t(kv_elems);
+    const size_t sfx_q8_sb = size_t(kSfxCells) * size_t(kv_scales) * 2ULL;
+    Buffer kp_c(pfx_q8_cb), kp_s(pfx_q8_sb), vp_c(pfx_q8_cb), vp_s(pfx_q8_sb);
+    Buffer ks_c(sfx_q8_cb), ks_s(sfx_q8_sb), vs_c(sfx_q8_cb), vs_s(sfx_q8_sb);
+    p::store_q8(dkp_src.as(), kp_c.as<int8_t>(), kp_s.as<uint16_t>(), kv_elems, 0, kPfxLen, s);
+    p::store_q8(dvp_src.as(), vp_c.as<int8_t>(), vp_s.as<uint16_t>(), kv_elems, 0, kPfxLen, s);
+    p::store_q8(dks_src.as(), ks_c.as<int8_t>(), ks_s.as<uint16_t>(), kv_elems, 0, kSfxCells, s);
+    p::store_q8(dvs_src.as(), vs_c.as<int8_t>(), vs_s.as<uint16_t>(), kv_elems, 0, kSfxCells, s);
+
+    // Non-default padded stride Q8_0 prefix + suffix (k_rs = kv_elems + 64, v_rs = kv_elems + 128)
+    // Built by repacking contiguous GPU-quantized rows with canary padding bytes so stride bugs fail loudly.
+    ck(g::stream_synchronize(s));
+    const size_t pad_k_rs = size_t(kv_elems) + 64ULL;
+    const size_t pad_v_rs = size_t(kv_elems) + 128ULL;
+    const size_t pad_k_ss = pad_k_rs >> 5;
+    const size_t pad_v_ss = pad_v_rs >> 5;
+    auto repack_padded = [&](const Buffer& c_src, const Buffer& s_src, int n_rows, size_t dst_rs,
+                             Buffer& c_dst, Buffer& s_dst) {
+        const auto ch = c_src.read<int8_t>(size_t(n_rows) * size_t(kv_elems));
+        const auto sh = s_src.read<uint16_t>(size_t(n_rows) * size_t(kv_scales));
+        const size_t dst_ss = dst_rs >> 5;
+        std::vector<int8_t> cp(size_t(n_rows) * dst_rs, int8_t(127));
+        std::vector<uint16_t> sp(size_t(n_rows) * dst_ss, uint16_t(0x7BFFu));
+        for (int r = 0; r < n_rows; ++r) {
+            std::memcpy(cp.data() + size_t(r) * dst_rs, ch.data() + size_t(r) * size_t(kv_elems), size_t(kv_elems));
+            std::memcpy(sp.data() + size_t(r) * dst_ss, sh.data() + size_t(r) * size_t(kv_scales),
+                        size_t(kv_scales) * sizeof(uint16_t));
+        }
+        c_dst.put(cp.data(), cp.size());
+        s_dst.put(sp.data(), sp.size() * sizeof(uint16_t));
+    };
+    Buffer kp_c_pad(size_t(kPfxLen) * pad_k_rs), kp_s_pad(size_t(kPfxLen) * pad_k_ss * 2ULL);
+    Buffer vp_c_pad(size_t(kPfxLen) * pad_v_rs), vp_s_pad(size_t(kPfxLen) * pad_v_ss * 2ULL);
+    Buffer ks_c_pad(size_t(kSfxCells) * pad_k_rs), ks_s_pad(size_t(kSfxCells) * pad_k_ss * 2ULL);
+    Buffer vs_c_pad(size_t(kSfxCells) * pad_v_rs), vs_s_pad(size_t(kSfxCells) * pad_v_ss * 2ULL);
+    repack_padded(kp_c, kp_s, kPfxLen, pad_k_rs, kp_c_pad, kp_s_pad);
+    repack_padded(vp_c, vp_s, kPfxLen, pad_v_rs, vp_c_pad, vp_s_pad);
+    repack_padded(ks_c, ks_s, kSfxCells, pad_k_rs, ks_c_pad, ks_s_pad);
+    repack_padded(vs_c, vs_s, kSfxCells, pad_v_rs, vs_c_pad, vs_s_pad);
+
+    // NVFP4 prefix + suffix
+    const size_t pfx_nv4_b = size_t(kPfxLen) * size_t(kNKv) * nv4_hb;
+    const size_t sfx_nv4_b = size_t(kSfxCells) * size_t(kNKv) * nv4_hb;
+    Buffer dk_nv4_p(pfx_nv4_b), dv_nv4_p(pfx_nv4_b), dk_nv4_s(sfx_nv4_b), dv_nv4_s(sfx_nv4_b);
+    p::q4_kv_store_nvfp4(dkp_src.as(), dvp_src.as(), dk_nv4_p.as<uint8_t>(), dv_nv4_p.as<uint8_t>(),
+                         kNKv, kDim, /*pos=*/0, kPfxLen, s, /*ring=*/0);
+    p::q4_kv_store_nvfp4(dks_src.as(), dvs_src.as(), dk_nv4_s.as<uint8_t>(), dv_nv4_s.as<uint8_t>(),
+                         kNKv, kDim, /*pos=*/0, kSfxCells, s, /*ring=*/0);
+    ck(g::stream_synchronize(s));
+
+    // Dequantize prefix + suffix for CPU FP64 reference
+    auto deq_q8 = [&](const Buffer& c_buf, const Buffer& s_buf, int n_rows) {
+        const auto ch = c_buf.read<int8_t>(size_t(n_rows) * size_t(kv_elems));
+        const auto sh = s_buf.read<uint16_t>(size_t(n_rows) * size_t(kv_scales));
+        std::vector<float> out(size_t(n_rows) * size_t(kv_elems));
+        for (int r = 0; r < n_rows; ++r) {
+            for (int e = 0; e < kv_elems; ++e) {
+                const size_t ci = size_t(r) * size_t(kv_elems) + size_t(e);
+                const size_t si = size_t(r) * size_t(kv_scales) + size_t(e / 32);
+                _Float16 sf;
+                std::memcpy(&sf, &sh[si], 2);
+                out[ci] = float(ch[ci]) * float(sf);
+            }
+        }
+        return out;
+    };
+    auto deq_nv4 = [&](const Buffer& nv_buf, int n_rows) {
+        const auto raw = nv_buf.read<uint8_t>(size_t(n_rows) * size_t(kNKv) * nv4_hb);
+        std::vector<float> out(size_t(n_rows) * size_t(kv_elems));
+        for (int r = 0; r < n_rows; ++r) {
+            for (int kvh = 0; kvh < kNKv; ++kvh) {
+                const size_t src_off = (size_t(r) * size_t(kNKv) + size_t(kvh)) * nv4_hb;
+                const size_t dst_off = (size_t(r) * size_t(kNKv) + size_t(kvh)) * size_t(kDim);
+                p::kv_nvfp4_dequantize_head_host(raw.data() + src_off, kDim, out.data() + dst_off);
+            }
+        }
+        return out;
+    };
+
+    const auto kp_q8_deq = deq_q8(kp_c, kp_s, kPfxLen);
+    const auto vp_q8_deq = deq_q8(vp_c, vp_s, kPfxLen);
+    const auto ks_q8_deq = deq_q8(ks_c, ks_s, kSfxCells);
+    const auto vs_q8_deq = deq_q8(vs_c, vs_s, kSfxCells);
+    const auto kp_nv4_deq = deq_nv4(dk_nv4_p, kPfxLen);
+    const auto vp_nv4_deq = deq_nv4(dv_nv4_p, kPfxLen);
+    const auto ks_nv4_deq = deq_nv4(dk_nv4_s, kSfxCells);
+    const auto vs_nv4_deq = deq_nv4(dv_nv4_s, kSfxCells);
+
+    p::Kvq8 kq8_sfx = {ks_c.as<int8_t>(), ks_s.as<uint16_t>(), size_t(kv_elems)};
+    p::Kvq8 vq8_sfx = {vs_c.as<int8_t>(), vs_s.as<uint16_t>(), size_t(kv_elems)};
+    p::Kvq8 kq8_sfx_pad = {ks_c_pad.as<int8_t>(), ks_s_pad.as<uint16_t>(), pad_k_rs};
+    p::Kvq8 vq8_sfx_pad = {vs_c_pad.as<int8_t>(), vs_s_pad.as<uint16_t>(), pad_v_rs};
+
+    p::QsaKv2Seg pfx_q8{};
+    pfx_q8.k = {kp_c.as<int8_t>(), kp_s.as<uint16_t>()};
+    pfx_q8.v = {vp_c.as<int8_t>(), vp_s.as<uint16_t>()};
+    pfx_q8.pfx_len = kPfxLen;
+
+    p::QsaKv2Seg pfx_q8_pad{};
+    pfx_q8_pad.k = {kp_c_pad.as<int8_t>(), kp_s_pad.as<uint16_t>()};
+    pfx_q8_pad.v = {vp_c_pad.as<int8_t>(), vp_s_pad.as<uint16_t>()};
+    pfx_q8_pad.pfx_len = kPfxLen;
+
+    p::QsaKv2Seg pfx_nv4{};
+    pfx_nv4.k_nvfp4 = dk_nv4_p.as<uint8_t>();
+    pfx_nv4.v_nvfp4 = dv_nv4_p.as<uint8_t>();
+    pfx_nv4.pfx_len = kPfxLen;
+
+    auto cpu_cow_ref = [&](const std::vector<float>& q_h,
+                           const std::vector<float>& kp_deq, const std::vector<float>& vp_deq,
+                           const std::vector<float>& ks_deq, const std::vector<float>& vs_deq,
+                           const std::vector<int32_t>& ids, const std::vector<int32_t>& cnt,
+                           int rows, int n_head, int sel_cap, int ring) -> std::vector<float> {
+        const int G = n_head / kNKv;
+        std::vector<float> out(size_t(rows) * size_t(n_head) * kDim, 0.0f);
+        std::vector<double> logits, acc(kDim);
+        std::vector<std::pair<bool, int>> eff;
+        for (int r = 0; r < rows; ++r) {
+            const int n = std::clamp(cnt[size_t(r)], 0, std::max(0, sel_cap));
+            if (n <= 0) continue;
+            eff.clear();
+            for (int j = 0; j < n; ++j) {
+                const int cell = ids[size_t(r) * size_t(sel_cap) + size_t(j)];
+                if (cell < 0) continue;
+                const bool in_pfx = (cell < kPfxLen);
+                int r_idx = in_pfx ? cell : (cell - kPfxLen);
+                if (!in_pfx && ring > 0) r_idx %= ring;
+                eff.push_back({in_pfx, r_idx});
+            }
+            if (eff.empty()) continue;
+            logits.resize(eff.size());
+            for (int h = 0; h < n_head; ++h) {
+                const int kvh = h / G;
+                const float* qh = q_h.data() + (size_t(r) * size_t(n_head) + size_t(h)) * kDim;
+                double m = -std::numeric_limits<double>::infinity();
+                for (size_t j = 0; j < eff.size(); ++j) {
+                    const auto& ksrc = eff[j].first ? kp_deq : ks_deq;
+                    const float* kh = ksrc.data() + (size_t(eff[j].second) * kNKv + size_t(kvh)) * kDim;
+                    double dot = 0.0;
+                    for (int d = 0; d < kDim; ++d) dot += double(qh[d]) * double(kh[d]);
+                    logits[j] = dot * double(scale);
+                    if (logits[j] > m) m = logits[j];
+                }
+                double l = 0.0;
+                std::fill(acc.begin(), acc.end(), 0.0);
+                for (size_t j = 0; j < eff.size(); ++j) {
+                    const double w = std::exp(logits[j] - m);
+                    l += w;
+                    const auto& vsrc = eff[j].first ? vp_deq : vs_deq;
+                    const float* vh = vsrc.data() + (size_t(eff[j].second) * kNKv + size_t(kvh)) * kDim;
+                    for (int d = 0; d < kDim; ++d) acc[size_t(d)] += w * double(vh[d]);
+                }
+                const double inv_l = (l > 0.0) ? (1.0 / l) : 0.0;
+                float* oh = out.data() + (size_t(r) * size_t(n_head) + size_t(h)) * kDim;
+                for (int d = 0; d < kDim; ++d) oh[d] = float(acc[size_t(d)] * inv_l);
+            }
+        }
+        return out;
+    };
+
+    auto check_cow_out = [&](const std::vector<float>& got, const std::vector<float>& ref,
+                             const std::vector<int32_t>& ids, const std::vector<int32_t>& cnt,
+                             int rows, int n_head, int sel_cap, const char* label,
+                             float tol = kMaxAbsTol) -> int {
+        int errs = 0;
+        float max_abs = 0.0f;
+        double dot = 0.0, ng = 0.0, nr = 0.0;
+        bool has_nz = false;
+        for (int r = 0; r < rows; ++r) {
+            const int n = std::clamp(cnt[size_t(r)], 0, std::max(0, sel_cap));
+            bool any_valid = false;
+            for (int j = 0; j < n; ++j) {
+                if (ids[size_t(r) * size_t(sel_cap) + size_t(j)] >= 0) {
+                    any_valid = true;
+                    break;
+                }
+            }
+            const size_t row_off = size_t(r) * size_t(n_head) * kDim;
+            const size_t row_len = size_t(n_head) * kDim;
+            for (size_t i = 0; i < row_len; ++i) {
+                const float gv = got[row_off + i];
+                const float rv = ref[row_off + i];
+                if (!std::isfinite(gv)) { ++errs; continue; }
+                if (!any_valid) {
+                    if (gv != 0.0f) ++errs;
+                    continue;
+                }
+                has_nz = true;
+                max_abs = std::max(max_abs, std::abs(gv - rv));
+                dot += double(gv) * double(rv);
+                ng += double(gv) * double(gv);
+                nr += double(rv) * double(rv);
+            }
+        }
+        const double cos_sim = has_nz
+            ? ((ng > 0.0 && nr > 0.0) ? (dot / (std::sqrt(ng) * std::sqrt(nr))) : 0.0)
+            : 1.0;
+        if (max_abs > tol || cos_sim < kMinCos) ++errs;
+        if (errs > 0) {
+            std::printf("[FAIL] %s: max_abs=%g cos=%.7f errs=%d\n", label, max_abs, cos_sim, errs);
+        }
+        return errs;
+    };
+
+    auto build_cow_sel = [&](int rows, bool allow_neg, std::vector<int32_t>& ids_h, std::vector<int32_t>& cnt_h) {
+        ids_h.assign(size_t(rows) * kCap, 0);
+        cnt_h.assign(size_t(rows), 0);
+        auto set_row = [&](int r, const std::vector<int32_t>& v, int override_cnt = -1) {
+            if (r >= rows) return;
+            const int n = std::min<int>(int(v.size()), kCap);
+            cnt_h[size_t(r)] = (override_cnt >= 0) ? override_cnt : n;
+            for (int j = 0; j < n; ++j) ids_h[size_t(r) * kCap + size_t(j)] = v[size_t(j)];
+        };
+        auto range_vec = [&](int lo, int hi, int step = 1) {
+            std::vector<int32_t> v;
+            for (int x = lo; x < hi && int(v.size()) < kCap; x += step) v.push_back(x);
+            return v;
+        };
+        // Row 0..1: empty pair
+        set_row(0, {});
+        set_row(1, {});
+        // Row 2..3: purely in prefix (including indices >= kRing = 113 and boundary kPfxLen - 1!)
+        set_row(2, range_vec(0, 96));
+        set_row(3, range_vec(100, kPfxLen));
+        // Row 4..5: purely in suffix (including indices wrapping past kPfxLen + kRing!)
+        set_row(4, range_vec(kPfxLen, kPfxLen + 64));
+        set_row(5, range_vec(kPfxLen + 90, kTotalCells));
+        // Row 6..7: half-empty + straddling pfx_len exact boundary
+        set_row(6, {});
+        set_row(7, {0, kRing, kPfxLen - 2, kPfxLen - 1, kPfxLen, kPfxLen + 1, kPfxLen + kRing, kTotalCells - 1});
+        // Row 8..9: long sorted straddling pfx_len across multiple 32-token tiles
+        set_row(8, range_vec(96, 352));
+        set_row(9, range_vec(120, kTotalCells), allow_neg ? (kCap + 11) : -1);  // sel_count > sel_cap clamp when allow_neg
+        // Row 10..11: interleaved prefix & suffix sorted pairs (tests 2-row parallel merge)
+        set_row(10, range_vec(64, 340, 2));
+        set_row(11, range_vec(65, 341, 2));
+        // Row 12..13: unsorted crossing pfx_len (forces fallback path inside V3 CoW)
+        set_row(12, {kTotalCells - 1, kPfxLen + kRing, kPfxLen, kPfxLen - 1, kRing + 5, 10, 0, kPfxLen + 3});
+        set_row(13, {kPfxLen - 1, kPfxLen + 40, 150, kPfxLen, 120, kPfxLen + 115, 3});
+        // Row 14..15: duplicates straddling pfx_len (forces fallback path)
+        set_row(14, {kRing, kRing, kPfxLen - 1, kPfxLen - 1, kPfxLen, kPfxLen, kPfxLen + kRing, kPfxLen + kRing});
+        set_row(15, {180, 180, 191, 192, 192, 305, 305});
+        // Row 16..17: negatives + all-negatives when allow_neg (else valid non-negative unsorted for legacy Q8 GPU ref)
+        if (allow_neg) {
+            set_row(16, {-1, 120, -1, kPfxLen - 1, kPfxLen, -5, kPfxLen + kRing + 7, -1});
+            set_row(17, {-1, -2, -1, -3});
+        } else {
+            set_row(16, {kPfxLen + kRing + 7, 120, kPfxLen - 1, kPfxLen, 5});
+            set_row(17, {});
+        }
+        // Row 18..rows-1: mix of prefix-only, suffix-only, straddling, empty, single-token, odd tail row
+        for (int r = 18; r < rows; ++r) {
+            const int pat = (r - 18) % 6;
+            if (pat == 0) set_row(r, range_vec(110 + (r % 17), 260 + (r % 23)));
+            else if (pat == 1) set_row(r, range_vec(120, 185, 2));
+            else if (pat == 2) set_row(r, range_vec(kPfxLen + (r % 29), kTotalCells, 3));
+            else if (pat == 3) set_row(r, {kPfxLen - 1, kPfxLen});
+            else if (pat == 4) set_row(r, {});
+            else set_row(r, range_vec(32, 320, 2));
+        }
+    };
+
+    // 1) Default-OFF rollback + fail-closed guards (rows = 33, G = 8).
+    {
+        constexpr int kRows = 33;
+        constexpr int kNHead = kNKv * 8;
+        std::vector<float> q_h(size_t(kRows) * kNHead * kDim);
+        for (float& x : q_h) x = dist_pfx(rng);
+        std::vector<int32_t> ids_h, cnt_h;
+        build_cow_sel(kRows, /*allow_neg=*/false, ids_h, cnt_h);
+
+        Buffer dq(q_h);
+        Buffer dids(ids_h.size() * sizeof(int32_t));
+        dids.put(ids_h.data(), ids_h.size() * sizeof(int32_t));
+        Buffer dcnt(cnt_h.size() * sizeof(int32_t));
+        dcnt.put(cnt_h.data(), cnt_h.size() * sizeof(int32_t));
+        Buffer dout_ref(q_h.size() * sizeof(float));
+        Buffer dout_off(q_h.size() * sizeof(float));
+        const size_t part_floats = size_t(kNKv) * 64ULL * 8ULL * 256ULL / 2ULL;
+        Buffer dpart(part_floats * sizeof(float));
+
+        // V3_COW=0 must fail closed in raw launchers and match V3=0 bit-for-bit in public launchers.
+        md::set_qsa_prefill_v3_for_test(1);
+        md::set_qsa_prefill_v3_fast_for_test(1);
+        md::set_qsa_v3_cow_for_test(0);
+        if (md::q4_qsa_attend_v3_raw(dq.as(), nullptr, nullptr, kq8_sfx, vq8_sfx, dids.as<int32_t>(), kCap,
+                                     dcnt.as<int32_t>(), dout_off.as(), dpart.as(), part_floats,
+                                     kDim, kNHead, kNKv, kRows, scale, 0, s, &pfx_q8)) {
+            std::printf("[FAIL] v3_cow default-OFF rollback: q8 raw returned true when V3_COW=0\n");
+            ++bad;
+        }
+        if (md::q4_qsa_attend_v3_nvfp4_raw(dq.as(), dk_nv4_s.as<uint8_t>(), dv_nv4_s.as<uint8_t>(),
+                                           dids.as<int32_t>(), kCap, dcnt.as<int32_t>(),
+                                           dout_off.as(), dpart.as(), part_floats,
+                                           kDim, kNHead, kNKv, kRows, scale, 0, s, &pfx_nv4)) {
+            std::printf("[FAIL] v3_cow default-OFF rollback: nvfp4 raw returned true when V3_COW=0\n");
+            ++bad;
+        }
+        // Public q4_qsa_attend with V3=1, V3_COW=0 must match V3=0 bit-for-bit.
+        md::set_qsa_prefill_v3_for_test(0);
+        ck(g::memset_async(dout_ref.ptr, 0xFF, q_h.size() * sizeof(float), s));
+        p::q4_qsa_attend(dq.as(), nullptr, nullptr, kq8_sfx, vq8_sfx, dids.as<int32_t>(), kCap,
+                         dcnt.as<int32_t>(), dout_ref.as(), dpart.as(), part_floats,
+                         kDim, kNHead, kNKv, kRows, scale, 0, s, &pfx_q8);
+        md::set_qsa_prefill_v3_for_test(1);
+        md::set_qsa_v3_cow_for_test(0);
+        ck(g::memset_async(dout_off.ptr, 0xFF, q_h.size() * sizeof(float), s));
+        p::q4_qsa_attend(dq.as(), nullptr, nullptr, kq8_sfx, vq8_sfx, dids.as<int32_t>(), kCap,
+                         dcnt.as<int32_t>(), dout_off.as(), dpart.as(), part_floats,
+                         kDim, kNHead, kNKv, kRows, scale, 0, s, &pfx_q8);
+        ck(g::stream_synchronize(s));
+        if (dout_ref.read(q_h.size()) != dout_off.read(q_h.size())) {
+            std::printf("[FAIL] v3_cow default-OFF rollback: q4_qsa_attend(V3=1,COW=0) diverged from V3=0\n");
+            ++bad;
+        }
+
+        // Fail-closed pointer / alignment / negative-pfx_len / F16 / suffix-less NVFP4 guards when V3_COW=1.
+        md::set_qsa_v3_cow_for_test(1);
+        auto check_reject_q8 = [&](p::Kvq8 kq, p::Kvq8 vq, const p::QsaKv2Seg& seg, const char* msg) {
+            if (md::q4_qsa_attend_v3_raw(dq.as(), nullptr, nullptr, kq, vq, dids.as<int32_t>(), kCap,
+                                         dcnt.as<int32_t>(), dout_off.as(), dpart.as(), part_floats,
+                                         kDim, kNHead, kNKv, kRows, scale, 0, s, &seg)) {
+                std::printf("[FAIL] v3_cow guard Q8 did not reject: %s\n", msg);
+                ++bad;
+            }
+        };
+        {
+            p::QsaKv2Seg seg = pfx_q8; seg.k.codes = nullptr;
+            check_reject_q8(kq8_sfx, vq8_sfx, seg, "null pfx.k.codes");
+        }
+        {
+            p::QsaKv2Seg seg = pfx_q8; seg.k.scales = nullptr;
+            check_reject_q8(kq8_sfx, vq8_sfx, seg, "null pfx.k.scales");
+        }
+        {
+            p::QsaKv2Seg seg = pfx_q8; seg.v.codes = nullptr;
+            check_reject_q8(kq8_sfx, vq8_sfx, seg, "null pfx.v.codes");
+        }
+        {
+            p::QsaKv2Seg seg = pfx_q8; seg.v.scales = nullptr;
+            check_reject_q8(kq8_sfx, vq8_sfx, seg, "null pfx.v.scales");
+        }
+        {
+            p::QsaKv2Seg seg = pfx_q8; seg.k.codes = kp_c.as<int8_t>() + 4;
+            check_reject_q8(kq8_sfx, vq8_sfx, seg, "misaligned pfx.k.codes (+4)");
+        }
+        {
+            p::QsaKv2Seg seg = pfx_q8; seg.v.codes = vp_c.as<int8_t>() + 4;
+            check_reject_q8(kq8_sfx, vq8_sfx, seg, "misaligned pfx.v.codes (+4)");
+        }
+        {
+            p::QsaKv2Seg seg = pfx_q8;
+            seg.k.scales = reinterpret_cast<const uint16_t*>(reinterpret_cast<const uint8_t*>(kp_s.ptr) + 1);
+            check_reject_q8(kq8_sfx, vq8_sfx, seg, "misaligned pfx.k.scales (+1)");
+        }
+        {
+            p::QsaKv2Seg seg = pfx_q8; seg.pfx_len = -4;
+            check_reject_q8(kq8_sfx, vq8_sfx, seg, "negative pfx_len");
+        }
+        {
+            p::Kvq8 bad_rs = kq8_sfx; bad_rs.rs = size_t(kv_elems) + 16ULL;
+            check_reject_q8(bad_rs, vq8_sfx, pfx_q8, "non-32-aligned kv_rs");
+        }
+        // F16 with has_cow must reject cleanly
+        if (md::q4_qsa_attend_v3_raw(dq.as(), kp_s.as<uint16_t>(), vp_s.as<uint16_t>(), {}, {},
+                                     dids.as<int32_t>(), kCap, dcnt.as<int32_t>(),
+                                     dout_off.as(), dpart.as(), part_floats,
+                                     kDim, kNHead, kNKv, kRows, scale, 0, s, &pfx_q8)) {
+            std::printf("[FAIL] v3_cow guard did not reject F16 + has_cow\n");
+            ++bad;
+        }
+        // NVFP4 fail-closed guards
+        auto check_reject_nv4 = [&](const uint8_t* ks, const uint8_t* vs, const p::QsaKv2Seg& seg, const char* msg) {
+            if (md::q4_qsa_attend_v3_nvfp4_raw(dq.as(), ks, vs, dids.as<int32_t>(), kCap, dcnt.as<int32_t>(),
+                                               dout_off.as(), dpart.as(), part_floats,
+                                               kDim, kNHead, kNKv, kRows, scale, 0, s, &seg)) {
+                std::printf("[FAIL] v3_cow guard NVFP4 did not reject: %s\n", msg);
+                ++bad;
+            }
+        };
+        {
+            p::QsaKv2Seg seg = pfx_nv4; seg.k_nvfp4 = nullptr;
+            check_reject_nv4(dk_nv4_s.as<uint8_t>(), dv_nv4_s.as<uint8_t>(), seg, "null pfx.k_nvfp4");
+        }
+        {
+            p::QsaKv2Seg seg = pfx_nv4; seg.v_nvfp4 = nullptr;
+            check_reject_nv4(dk_nv4_s.as<uint8_t>(), dv_nv4_s.as<uint8_t>(), seg, "null pfx.v_nvfp4");
+        }
+        {
+            p::QsaKv2Seg seg = pfx_nv4; seg.k_nvfp4 = dk_nv4_p.as<uint8_t>() + 2;
+            check_reject_nv4(dk_nv4_s.as<uint8_t>(), dv_nv4_s.as<uint8_t>(), seg, "misaligned pfx.k_nvfp4 (+2)");
+        }
+        {
+            p::QsaKv2Seg seg = pfx_nv4; seg.v_nvfp4 = dv_nv4_p.as<uint8_t>() + 2;
+            check_reject_nv4(dk_nv4_s.as<uint8_t>(), dv_nv4_s.as<uint8_t>(), seg, "misaligned pfx.v_nvfp4 (+2)");
+        }
+        check_reject_nv4(nullptr, dv_nv4_s.as<uint8_t>(), pfx_nv4, "null suffix k_nvfp4");
+        check_reject_nv4(dk_nv4_s.as<uint8_t>(), nullptr, pfx_nv4, "null suffix v_nvfp4");
+        check_reject_nv4(dk_nv4_s.as<uint8_t>() + 2, dv_nv4_s.as<uint8_t>(), pfx_nv4, "misaligned suffix k_nvfp4 (+2)");
+        {
+            p::QsaKv2Seg seg = pfx_nv4; seg.pfx_len = -1;
+            check_reject_nv4(dk_nv4_s.as<uint8_t>(), dv_nv4_s.as<uint8_t>(), seg, "negative pfx_len");
+        }
+    }
+
+    // 2) Full numerical parity matrix: Q8_0 (contig + padded kv_rs) & NVFP4, G=8 & G=4,
+    //    rows=33 (odd tail qt_here==1) & rows=64, multi-chunk (small part_buf) & single-chunk (big part_buf),
+    //    ring=0 (_cow and _cow_nopfx) & ring=113 (< pfx_len!).
+    const size_t part_big_floats = size_t(kNKv) * 128ULL * 8ULL * 256ULL / 2ULL;
+    const size_t part_small_floats = size_t(kNKv) * 8ULL * 8ULL * 256ULL / 2ULL;  // forces chunk_cap = 8!
+    Buffer dpart_big(part_big_floats * sizeof(float));
+    Buffer dpart_small(part_small_floats * sizeof(float));
+
+    const size_t store_before = md::q4_qsa_mpp_store_bytes();
+    const bool orig_is_a10 = md::hw_topo().is_apple10;
+    const char* qsa_mpp_env = std::getenv("STRATA_METAL_QSA_MPP");
+    const bool mpp_env_disabled = (qsa_mpp_env != nullptr && qsa_mpp_env[0] != '\0' && std::strcmp(qsa_mpp_env, "0") == 0);
+    md::MetalHwTopo a10_topo{};
+    a10_topo.is_apple10 = true;
+    a10_topo.gpu_gen = 17;
+    a10_topo.gpu_cores = 40;
+    a10_topo.host_ram_bytes = uint64_t(64) << 30;
+    const int g_cases[] = {8, 4};
+    const int row_cases[] = {33, 64};
+
+    for (int G : g_cases) {
+        const int n_head = kNKv * G;
+        for (int rows : row_cases) {
+            std::vector<float> q_h(size_t(rows) * size_t(n_head) * kDim);
+            for (float& x : q_h) x = dist_pfx(rng);
+            std::vector<int32_t> ids_h, cnt_h;
+            std::vector<int32_t> ids_nn_h, cnt_nn_h;
+            build_cow_sel(rows, /*allow_neg=*/true, ids_h, cnt_h);
+            build_cow_sel(rows, /*allow_neg=*/false, ids_nn_h, cnt_nn_h);
+
+            Buffer dq(q_h);
+            Buffer dids(ids_h.size() * sizeof(int32_t));
+            dids.put(ids_h.data(), ids_h.size() * sizeof(int32_t));
+            Buffer dcnt(cnt_h.size() * sizeof(int32_t));
+            dcnt.put(cnt_h.data(), cnt_h.size() * sizeof(int32_t));
+            Buffer dids_nn(ids_nn_h.size() * sizeof(int32_t));
+            dids_nn.put(ids_nn_h.data(), ids_nn_h.size() * sizeof(int32_t));
+            Buffer dcnt_nn(cnt_nn_h.size() * sizeof(int32_t));
+            dcnt_nn.put(cnt_nn_h.data(), cnt_nn_h.size() * sizeof(int32_t));
+            Buffer dout_ref(q_h.size() * sizeof(float));
+            Buffer dout_cow(q_h.size() * sizeof(float));
+            Buffer dout_fast(q_h.size() * sizeof(float));
+            Buffer dout_raw(q_h.size() * sizeof(float));
+
+            for (int ring : {0, kRing}) {
+                const auto cpu_q8 = cpu_cow_ref(q_h, kp_q8_deq, vp_q8_deq, ks_q8_deq, vs_q8_deq,
+                                                ids_h, cnt_h, rows, n_head, kCap, ring);
+                const auto cpu_nv4 = cpu_cow_ref(q_h, kp_nv4_deq, vp_nv4_deq, ks_nv4_deq, vs_nv4_deq,
+                                                 ids_h, cnt_h, rows, n_head, kCap, ring);
+
+                // mode 0 = Q8 contig, mode 1 = Q8 non-default kv_rs, mode 2 = NVFP4
+                for (int mode = 0; mode < 3; ++mode) {
+                    if (mode == 1 && G == 4 && rows == 64) continue;  // covered on G=8/33,64 and G=4/33
+                    const char* mname = (mode == 0) ? "q8" : (mode == 1 ? "q8_padrs" : "nvfp4");
+                    const p::Kvq8 kq = (mode == 1) ? kq8_sfx_pad : kq8_sfx;
+                    const p::Kvq8 vq = (mode == 1) ? vq8_sfx_pad : vq8_sfx;
+                    const p::QsaKv2Seg& seg = (mode == 2) ? pfx_nv4 : ((mode == 1) ? pfx_q8_pad : pfx_q8);
+                    const auto& cpu_ref = (mode == 2) ? cpu_nv4 : cpu_q8;
+
+                    // Reference GPU run with V3=0, V3_COW=0 (uses non-negative sel_ids for legacy Q8 batch kernel)
+                    if (!orig_is_a10) md::set_hw_topo_override_for_test(nullptr);
+                    md::set_qsa_prefill_v3_for_test(0);
+                    md::set_qsa_prefill_v3_fast_for_test(0);
+                    md::set_qsa_v3_cow_for_test(0);
+                    ck(g::memset_async(dout_ref.ptr, 0xFF, q_h.size() * sizeof(float), s));
+                    if (mode == 2) {
+                        p::q4_qsa_attend_nvfp4(dq.as(), dk_nv4_s.as<uint8_t>(), dv_nv4_s.as<uint8_t>(),
+                                               dids.as<int32_t>(), kCap, dcnt.as<int32_t>(),
+                                               dout_ref.as(), dpart_big.as(), part_big_floats,
+                                               kDim, n_head, kNKv, rows, scale, ring, s, &seg);
+                    } else {
+                        p::q4_qsa_attend(dq.as(), nullptr, nullptr, kq, vq,
+                                         dids_nn.as<int32_t>(), kCap, dcnt_nn.as<int32_t>(),
+                                         dout_ref.as(), dpart_big.as(), part_big_floats,
+                                         kDim, n_head, kNKv, rows, scale, ring, s, &seg);
+                    }
+                    ck(g::stream_synchronize(s));
+                    const auto gpu_ref = dout_ref.read(q_h.size());
+
+                    // Enable Apple10 topo on Apple9 M4 so qsa_mpp_enabled() is true for public NVFP4 hook too.
+                    if (!orig_is_a10) md::set_hw_topo_override_for_test(&a10_topo);
+
+                    for (int small_part : {0, 1}) {
+                        float* pb = small_part ? dpart_small.as() : dpart_big.as();
+                        const size_t pf = small_part ? part_small_floats : part_big_floats;
+                        const int chunk_cap = small_part ? 8 : 128;
+                        const uint64_t exp_dispatches = 2ULL * uint64_t((rows + chunk_cap - 1) / chunk_cap);
+
+                        // (a) Direct raw V3 CoW call (_cow and _cow_nopfx): MUST return true and dispatch 2*chunks kernels.
+                        md::set_qsa_prefill_v3_for_test(1);
+                        md::set_qsa_v3_cow_for_test(1);
+                        for (int fast_raw : {0, 1}) {
+                            md::set_qsa_prefill_v3_fast_for_test(fast_raw);
+                            ck(g::memset_async(dout_raw.ptr, 0xFF, q_h.size() * sizeof(float), s));
+                            const uint64_t d0 = g::metal::stats().dispatches;
+                            bool raw_ok = false;
+                            if (mode == 2) {
+                                raw_ok = md::q4_qsa_attend_v3_nvfp4_raw(
+                                    dq.as(), dk_nv4_s.as<uint8_t>(), dv_nv4_s.as<uint8_t>(),
+                                    dids.as<int32_t>(), kCap, dcnt.as<int32_t>(),
+                                    dout_raw.as(), pb, pf, kDim, n_head, kNKv, rows, scale, ring, s, &seg);
+                            } else {
+                                raw_ok = md::q4_qsa_attend_v3_raw(
+                                    dq.as(), nullptr, nullptr, kq, vq,
+                                    dids.as<int32_t>(), kCap, dcnt.as<int32_t>(),
+                                    dout_raw.as(), pb, pf, kDim, n_head, kNKv, rows, scale, ring, s, &seg);
+                            }
+                            ck(g::stream_synchronize(s));
+                            const uint64_t dd = g::metal::stats().dispatches - d0;
+                            if (!raw_ok || dd != exp_dispatches) {
+                                std::printf("[FAIL] v3_cow_raw(%s,G=%d,R=%d,ring=%d,sm=%d,fast=%d): ok=%d dispatches=%llu exp=%llu\n",
+                                            mname, G, rows, ring, small_part, fast_raw, int(raw_ok),
+                                            (unsigned long long) dd, (unsigned long long) exp_dispatches);
+                                ++bad;
+                            } else if (small_part == 0) {
+                                char rlbl[128];
+                                std::snprintf(rlbl, sizeof(rlbl), "v3_cow_raw_vs_cpu(%s,G=%d,R=%d,ring=%d,fast=%d)",
+                                              mname, G, rows, ring, fast_raw);
+                                bad += check_cow_out(dout_raw.read(q_h.size()), cpu_ref, ids_h, cnt_h,
+                                                     rows, n_head, kCap, rlbl);
+                            }
+                        }
+
+                        // (b) Public dispatcher V3 CoW (_cow): assert exact 2*chunks dispatches (never 1-dispatch legacy fallback).
+                        md::set_qsa_prefill_v3_for_test(1);
+                        md::set_qsa_prefill_v3_fast_for_test(0);
+                        md::set_qsa_v3_cow_for_test(1);
+                        ck(g::memset_async(dout_cow.ptr, 0xFF, q_h.size() * sizeof(float), s));
+                        const uint64_t d_cow0 = g::metal::stats().dispatches;
+                        if (mode == 2) {
+                            p::q4_qsa_attend_nvfp4(dq.as(), dk_nv4_s.as<uint8_t>(), dv_nv4_s.as<uint8_t>(),
+                                                   dids.as<int32_t>(), kCap, dcnt.as<int32_t>(),
+                                                   dout_cow.as(), pb, pf,
+                                                   kDim, n_head, kNKv, rows, scale, ring, s, &seg);
+                        } else {
+                            p::q4_qsa_attend(dq.as(), nullptr, nullptr, kq, vq,
+                                             dids.as<int32_t>(), kCap, dcnt.as<int32_t>(),
+                                             dout_cow.as(), pb, pf,
+                                             kDim, n_head, kNKv, rows, scale, ring, s, &seg);
+                        }
+                        const uint64_t d_cow_delta = g::metal::stats().dispatches - d_cow0;
+                        if ((mode != 2 || !mpp_env_disabled) && d_cow_delta != exp_dispatches) {
+                            std::printf("[FAIL] v3_cow public dispatch count (%s,G=%d,R=%d,ring=%d,sm=%d): got=%llu exp=%llu (fallback suspected)\n",
+                                        mname, G, rows, ring, small_part,
+                                        (unsigned long long) d_cow_delta, (unsigned long long) exp_dispatches);
+                            ++bad;
+                        }
+
+                        // (c) Public dispatcher V3 CoW Fast (_cow_nopfx when ring == 0; _cow when ring > 0)
+                        md::set_qsa_prefill_v3_fast_for_test(1);
+                        ck(g::memset_async(dout_fast.ptr, 0xFF, q_h.size() * sizeof(float), s));
+                        const uint64_t d_fast0 = g::metal::stats().dispatches;
+                        if (mode == 2) {
+                            p::q4_qsa_attend_nvfp4(dq.as(), dk_nv4_s.as<uint8_t>(), dv_nv4_s.as<uint8_t>(),
+                                                   dids.as<int32_t>(), kCap, dcnt.as<int32_t>(),
+                                                   dout_fast.as(), pb, pf,
+                                                   kDim, n_head, kNKv, rows, scale, ring, s, &seg);
+                        } else {
+                            p::q4_qsa_attend(dq.as(), nullptr, nullptr, kq, vq,
+                                             dids.as<int32_t>(), kCap, dcnt.as<int32_t>(),
+                                             dout_fast.as(), pb, pf,
+                                             kDim, n_head, kNKv, rows, scale, ring, s, &seg);
+                        }
+                        const uint64_t d_fast_delta = g::metal::stats().dispatches - d_fast0;
+                        if ((mode != 2 || !mpp_env_disabled) && d_fast_delta != exp_dispatches) {
+                            std::printf("[FAIL] v3_cow_fast public dispatch count (%s,G=%d,R=%d,ring=%d,sm=%d): got=%llu exp=%llu (fallback suspected)\n",
+                                        mname, G, rows, ring, small_part,
+                                        (unsigned long long) d_fast_delta, (unsigned long long) exp_dispatches);
+                            ++bad;
+                        }
+                        ck(g::stream_synchronize(s));
+
+                        const auto got_cow = dout_cow.read(q_h.size());
+                        const auto got_fast = dout_fast.read(q_h.size());
+                        char lbl[128];
+                        std::snprintf(lbl, sizeof(lbl), "v3_cow_vs_cpu(%s,G=%d,R=%d,ring=%d,sm=%d)",
+                                      mname, G, rows, ring, small_part);
+                        bad += check_cow_out(got_cow, cpu_ref, ids_h, cnt_h, rows, n_head, kCap, lbl);
+                        std::snprintf(lbl, sizeof(lbl), "v3_cow_fast_vs_cpu(%s,G=%d,R=%d,ring=%d,sm=%d)",
+                                      mname, G, rows, ring, small_part);
+                        bad += check_cow_out(got_fast, cpu_ref, ids_h, cnt_h, rows, n_head, kCap, lbl);
+
+                        // Direct GPU-vs-GPU parity against V3=0 baseline
+                        if (mode == 2) {
+                            std::snprintf(lbl, sizeof(lbl), "v3_cow_vs_gpu(%s,G=%d,R=%d,ring=%d,sm=%d)",
+                                          mname, G, rows, ring, small_part);
+                            bad += check_cow_out(got_cow, gpu_ref, ids_h, cnt_h, rows, n_head, kCap, lbl);
+                        } else if (small_part == 0) {
+                            md::set_qsa_prefill_v3_fast_for_test(0);
+                            ck(g::memset_async(dout_cow.ptr, 0xFF, q_h.size() * sizeof(float), s));
+                            const uint64_t d_nn0 = g::metal::stats().dispatches;
+                            p::q4_qsa_attend(dq.as(), nullptr, nullptr, kq, vq,
+                                             dids_nn.as<int32_t>(), kCap, dcnt_nn.as<int32_t>(),
+                                             dout_cow.as(), pb, pf,
+                                             kDim, n_head, kNKv, rows, scale, ring, s, &seg);
+                            ck(g::stream_synchronize(s));
+                            const uint64_t d_nn_delta = g::metal::stats().dispatches - d_nn0;
+                            if (d_nn_delta != exp_dispatches) {
+                                std::printf("[FAIL] v3_cow_nn dispatch count (%s,G=%d,R=%d,ring=%d): got=%llu exp=%llu\n",
+                                            mname, G, rows, ring,
+                                            (unsigned long long) d_nn_delta, (unsigned long long) exp_dispatches);
+                                ++bad;
+                            }
+                            const auto got_cow_nn = dout_cow.read(q_h.size());
+                            std::snprintf(lbl, sizeof(lbl), "v3_cow_vs_gpu(%s,G=%d,R=%d,ring=%d,sm=%d)",
+                                          mname, G, rows, ring, small_part);
+                            bad += check_cow_out(got_cow_nn, gpu_ref, ids_nn_h, cnt_nn_h, rows, n_head, kCap, lbl);
+                        }
+
+                        float diff_cf = 0.0f;
+                        for (size_t i = 0; i < got_cow.size(); ++i) {
+                            diff_cf = std::max(diff_cf, std::abs(got_fast[i] - got_cow[i]));
+                        }
+                        if (diff_cf > 1e-6f) {
+                            std::printf("[FAIL] v3_cow_fast vs v3_cow (%s,G=%d,R=%d,ring=%d,sm=%d): max_diff=%g\n",
+                                        mname, G, rows, ring, small_part, diff_cf);
+                            ++bad;
+                        }
+                    }
+                    if (!orig_is_a10) md::set_hw_topo_override_for_test(nullptr);
+                }
+            }
+        }
+    }
+
+    const size_t store_after = md::q4_qsa_mpp_store_bytes();
+    if (store_after != store_before) {
+        std::printf("[FAIL] v3_cow zero_store_alloc: delta=%zd\n",
+                    static_cast<ptrdiff_t>(store_after) - static_cast<ptrdiff_t>(store_before));
+        ++bad;
+    }
+
+    std::printf("[%s] test_qsa_prefill_v3_cow_parity (q8/q8_padrs/nvfp4, G=4/8, R=33/64, ring=0/113, multi-chunk, fallback, nopfx, guards; %d failures)\n",
+                bad == 0 ? "PASS" : "FAIL", bad);
     return bad;
 }
 
@@ -1558,6 +2256,8 @@ int test_qsa_policy_and_cpu_invariants() {
                md::q4_qsa_prefill_v3_enabled, md::set_qsa_prefill_v3_for_test);
     check_flag("STRATA_METAL_QSA_PREFILL_V3_FAST", td.qsa_prefill_v3_fast,
                md::q4_qsa_prefill_v3_fast_enabled, md::set_qsa_prefill_v3_fast_for_test);
+    check_flag("STRATA_METAL_QSA_V3_COW", false,
+               md::q4_qsa_v3_cow_enabled, md::set_qsa_v3_cow_for_test);
     check_flag("STRATA_METAL_QSA_SCORE_V3", td.qsa_score_v3,
                p::q4_metal_qsa_score_v3_enabled, p::set_qsa_score_v3_for_test);
     check_flag("STRATA_METAL_QSA_SCORE_V4", td.qsa_score_v4,
@@ -1704,6 +2404,7 @@ int main() {
     }
     bad += test_compile_all_kernels();
     bad += test_qsa_prefill_v3_and_fast_parity(s);
+    bad += test_qsa_prefill_v3_cow_parity(s);
     bad += test_qsa_score_v3_v4_and_topk_u16_parity(s);
     bad += test_qsa_score_v3_v4_with_nvfp4_kv_parity(s);
     bad += test_qsa_topk_part_release_and_capture_pin(s);
