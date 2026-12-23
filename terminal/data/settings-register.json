@@ -25755,6 +25755,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_GDN_STEP_ADJOINT",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/gdn_step_adjoint.hpp",
+     "line": 48,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Apple10 multi-sequence step-verify GDN adjoint routing (default OFF =0; =1/true/on enables; requires STRATA_METAL_GDN_A10_SEQS_ADJOINT=1).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_GDN_STRIDED",
    "backends": [
     "metal"

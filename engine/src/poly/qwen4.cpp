@@ -38,6 +38,7 @@
 
 #include "strata/poly/kernels.hpp"
 #if defined(STRATA_GPU_METAL)
+#include "gdn_step_adjoint.hpp"
 #include "qwen4_ple_mtp.hpp"
 #include "strata/gpu/metal.hpp"
 #include "../../metal/src/poly/bell_compat.hpp"
@@ -6538,6 +6539,35 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
                     ++segs.n;
                 }
                 const Q4GdnRoLayer& rl = h_gdn_ro_[(size_t) S.gdn_ro_idx];
+                if (gdn_step_adjoint_enabled()) {
+                    const bool wo_dense_fits =
+                        poly::metal_dense_a10_fits((int) B.wo.type, d_inner_, n_embd_, n) ||
+                        poly::metal_dense_simt_k8_fits((int) B.wo.type, B.wo.p, d_inner_, n_embd_, n);
+                    if (gdn_step_adjoint_wo_eligible(
+                            opt_.metal_optimize, n < kStageRows, q_wo, opt_.dump, B.wo.p != nullptr, B.wo.scale,
+                            B.wo.n_in, B.wo.n_out, d_inner_, n_embd_,
+                            B.wo.p != nullptr && poly::metal_planar_q8_is_registered(B.wo.p),
+                            wo_dense_fits,
+                            poly::metal_gdn_a10_seqs_adjoint_enabled(gdn_state_bf16_))) {
+                        int tree_ids[Q4GdnRoSeqs::kMaxSeqs]{};
+                        if (ro_step_verify_tree_) {
+                            if (!d_batch_trees_)
+                                throw std::runtime_error("Qwen4::gdn mini-tree: missing d_batch_trees_");
+                            for (int si = 0; si < segs.n; ++si) tree_ids[si] = rows_of_[segs.first[si]].seq;
+                        }
+                        drop_held_x();
+                        if (void* wo_xh = poly::metal_gdn_a10_decode_ro_seqs_adjoint(
+                                qkv_gate_, beta_alpha_, fp(B.conv), segs,
+                                rl.raw_qkv, rl.qkv, rl.alpha, rl.beta,
+                                fp(B.dt), fp(B.a), fp(B.o_norm), gated_,
+                                ro_step_verify_tree_ ? d_batch_trees_ : nullptr,
+                                ro_step_verify_tree_ ? tree_ids : nullptr,
+                                s_dim_, v_heads_, k_heads_, n, rms_eps_, st_, gdn_state_bf16_)) {
+                            lin_half(B.wo, gated_, ao_, n, wo_xh);
+                            return;
+                        }
+                    }
+                }
                 if (ro_step_verify_tree_) {
                     if (!d_batch_trees_)
                         throw std::runtime_error("Qwen4::gdn mini-tree: missing d_batch_trees_");
