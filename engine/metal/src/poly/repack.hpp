@@ -6,6 +6,7 @@
 
 namespace strata::kernels {
 struct NativeMmvqMany;
+struct MmvqSlots;
 }
 
 namespace strata::poly {
@@ -196,6 +197,14 @@ void planar_q6_n8_ids_q8_1(const void* const* table, const int32_t* ids, uint64_
                            const void* x_q8_1, size_t x_stride, int x_every,
                            float* y, size_t y_stride, int count, int ni, int no,
                            void* stream, bool fast_math = false);
+
+/// Pure-MSL TileQ6K_N8 GEMV reading Q8_1 activations (for native_mmvq / rows >= 1 fallback).
+void planar_q6_n8_mmvq(const void* w_n8, const void* x_q8_1, float* y, int ni, int no, int rows,
+                       void* stream, bool fast_math = false);
+
+/// Pure-MSL TileQ6K_N8 multi-slot GEMV reading Q8_1 activations (count=1..8 independent slots in one dispatch).
+void planar_q6_n8_mmvq_slots(const kernels::MmvqSlots& a, int count, int ni, int no,
+                             void* stream, bool fast_math = false);
 
 /// Convenience FP32-input wrappers (convert small 1..32 row activations to FP16, then dispatch
 /// planar_q6_n8_gemm_f16[_indexed]). Reuses metal_dense_a10_to_half when available, else tiny stream ring.

@@ -98,7 +98,7 @@ static inline void rpk_decode_q6_pair_h(uint qla, uint qlb, uint qha, uint qhb,
 // Every 32-lane SIMD group issues 100% coalesced 128-bit uint4 loads across 512 contiguous weight bytes with zero gaps.
 
 struct PlanarQ8Args {
-    const device void* p[24];   // kind==0: p[0]=w, p[1]=x, p[2]=y; kind==9: p[3*j + 0..2] for j < count
+    const device void* p[24];   // kind==0: p[0]=w, p[1]=x, p[2]=y; kind==8/9: p[3*j + 0..2] for j < count
     ulong xstride;
     ulong ystride;
     uint outputs[8];            // kind==9: per-matrix n_out (up to 8 matrices)
@@ -106,9 +106,10 @@ struct PlanarQ8Args {
     int no;
     int rows;
     int count;
-    int kind;                   // 0 = single matrix, 9 = native_mmvq_many (up to 8 matrices)
+    int kind;                   // 0 = single matrix, 8 = native_mmvq_slots, 9 = native_mmvq_many (up to 8 matrices)
     int pad;
 };
+static_assert(sizeof(PlanarQ8Args) == 264, "PlanarQ8Args size mismatch");
 
 struct PlanarRepackArgs {
     const device void* src;
@@ -1232,6 +1233,63 @@ static inline float rpk_dot_q6k_n8_16lane_q8_1(device const uint4* body, half d_
     return float(d_h) * sum;
 }
 
+static inline void rpk_q6k_n8_stripe_q8_1(device const uchar* w_base,
+                                          device const uchar* x_row,
+                                          device float* y_row,
+                                          int stripe_row0,
+                                          int ni,
+                                          int no,
+                                          ushort lane) {
+    const int nb = ni >> 8;
+    const uint ix   = uint(lane) >> 4u;
+    const uint ltid = uint(lane) & 15u;
+    const uint n6   = ltid >> 3u;
+    const uint l4   = ltid & 7u;
+    const uint is   = l4 >> 2u;
+    const uint q    = l4 & 3u;
+
+    float acc[8];
+#pragma clang loop unroll(full)
+    for (int r = 0; r < 8; ++r) acc[r] = 0.0f;
+
+    if (stripe_row0 + 8 <= (no & ~7)) {
+        device const uchar* tile = w_base + (ulong(stripe_row0 >> 3) * ulong(nb) + ulong(ix)) * 1680ul;
+        for (int sb = int(ix); sb < nb; sb += 2) {
+            device const uchar* x_sb = x_row + ulong(8 * sb + int(4u * n6)) * 36ul;
+            device const half* d_tile = reinterpret_cast<device const half*>(tile + 1664ul);
+#pragma clang loop unroll(full)
+            for (int r = 0; r < 8; ++r) {
+                device const uint4* body = reinterpret_cast<device const uint4*>(tile + ulong(r) * 208ul);
+                acc[r] += rpk_dot_q6k_n8_16lane_q8_1(body, d_tile[r], n6, is, q, x_sb);
+            }
+            tile += 3360ul;
+        }
+    } else {
+        for (int r = 0; r < 8; ++r) {
+            if (stripe_row0 + r < no) {
+                device const uchar* bp = nullptr;
+                device const uchar* dp = nullptr;
+                ulong bs = 0ul, ds = 0ul;
+                rpk_q6_row_setup(w_base, stripe_row0 + r, no, nb, int(ix), bp, bs, dp, ds);
+                for (int sb = int(ix); sb < nb; sb += 2) {
+                    device const uchar* x_sb = x_row + ulong(8 * sb + int(4u * n6)) * 36ul;
+                    const half d_h = *reinterpret_cast<device const half*>(dp);
+                    acc[r] += rpk_dot_q6k_n8_16lane_q8_1(reinterpret_cast<device const uint4*>(bp),
+                                                         d_h, n6, is, q, x_sb);
+                    bp += bs * 2ul;
+                    dp += ds * 2ul;
+                }
+            }
+        }
+    }
+
+#pragma clang loop unroll(full)
+    for (int r = 0; r < 8; ++r) {
+        const float tot = simd_sum(acc[r]);
+        if (lane == 0u && stripe_row0 + r < no) y_row[r] = tot;
+    }
+}
+
 kernel void poly_mul_q6_k_n8_ids_q8_1(constant PlanarIdsQ8_1Args& a [[buffer(0)]],
                                       uint2 tg [[threadgroup_position_in_grid]],
                                       ushort sg [[simdgroup_index_in_threadgroup]],
@@ -1255,54 +1313,41 @@ kernel void poly_mul_q6_k_n8_ids_q8_1(constant PlanarIdsQ8_1Args& a [[buffer(0)]
     const int x_idx = (a.x_every > 1) ? (c / a.x_every) : c;
     device const uchar* x_row = static_cast<device const uchar*>(a.p[2]) + ulong(x_idx) * a.x_stride;
 
-    const int nb = a.ni >> 8;
-    const uint ix   = uint(lane) >> 4u;
-    const uint ltid = uint(lane) & 15u;
-    const uint n6   = ltid >> 3u;
-    const uint l4   = ltid & 7u;
-    const uint is   = l4 >> 2u;
-    const uint q    = l4 & 3u;
+    rpk_q6k_n8_stripe_q8_1(w_base, x_row, y_row, stripe_row0, a.ni, a.no, lane);
+}
 
-    float acc[8];
-#pragma clang loop unroll(full)
-    for (int r = 0; r < 8; ++r) acc[r] = 0.0f;
+// ---- 6c. TileQ6K_N8 Direct & Multi-Slot Q8_1 GEMV (native_mmvq / native_mmvq_slots, pure MSL) ----
+// Grid: {ceil(no / 32), rows (or count), 1}, Threads: 128 (4 simdgroups, each owns 1 full 8-row stripe).
+kernel void poly_mul_q6_k_n8_mmvq_q8_1(constant PlanarQ8Args& a [[buffer(0)]],
+                                       uint2 tg [[threadgroup_position_in_grid]],
+                                       ushort sg [[simdgroup_index_in_threadgroup]],
+                                       ushort lane [[thread_index_in_simdgroup]]) {
+    const int row_m = int(tg.y);
+    if (row_m >= a.rows) return;
+    const int stripe_row0 = int(tg.x) * 32 + int(sg) * 8;
+    if (stripe_row0 >= a.no) return;
 
-    if (stripe_row0 + 8 <= (a.no & ~7)) {
-        device const uchar* tile = w_base + (ulong(stripe_row0 >> 3) * ulong(nb) + ulong(ix)) * 1680ul;
-        for (int sb = int(ix); sb < nb; sb += 2) {
-            device const uchar* x_sb = x_row + ulong(8 * sb + int(4u * n6)) * 36ul;
-            device const half* d_tile = reinterpret_cast<device const half*>(tile + 1664ul);
-#pragma clang loop unroll(full)
-            for (int r = 0; r < 8; ++r) {
-                device const uint4* body = reinterpret_cast<device const uint4*>(tile + ulong(r) * 208ul);
-                acc[r] += rpk_dot_q6k_n8_16lane_q8_1(body, d_tile[r], n6, is, q, x_sb);
-            }
-            tile += 3360ul;
-        }
-    } else {
-        for (int r = 0; r < 8; ++r) {
-            if (stripe_row0 + r < a.no) {
-                device const uchar* bp = nullptr;
-                device const uchar* dp = nullptr;
-                ulong bs = 0ul, ds = 0ul;
-                rpk_q6_row_setup(w_base, stripe_row0 + r, a.no, nb, int(ix), bp, bs, dp, ds);
-                for (int sb = int(ix); sb < nb; sb += 2) {
-                    device const uchar* x_sb = x_row + ulong(8 * sb + int(4u * n6)) * 36ul;
-                    const half d_h = *reinterpret_cast<device const half*>(dp);
-                    acc[r] += rpk_dot_q6k_n8_16lane_q8_1(reinterpret_cast<device const uint4*>(bp),
-                                                         d_h, n6, is, q, x_sb);
-                    bp += bs * 2ul;
-                    dp += ds * 2ul;
-                }
-            }
-        }
-    }
+    device const uchar* w_base = static_cast<device const uchar*>(a.p[0]);
+    device const uchar* x_row  = static_cast<device const uchar*>(a.p[1]) + ulong(row_m) * a.xstride;
+    device float* y_row        = static_cast<device float*>(const_cast<device void*>(a.p[2]))
+                               + ulong(row_m) * a.ystride + ulong(stripe_row0);
+    rpk_q6k_n8_stripe_q8_1(w_base, x_row, y_row, stripe_row0, a.ni, a.no, lane);
+}
 
-#pragma clang loop unroll(full)
-    for (int r = 0; r < 8; ++r) {
-        const float tot = simd_sum(acc[r]);
-        if (lane == 0u && stripe_row0 + r < a.no) y_row[r] = tot;
-    }
+kernel void poly_mul_q6_k_n8_mmvq_slots_q8_1(constant PlanarQ8Args& a [[buffer(0)]],
+                                             uint2 tg [[threadgroup_position_in_grid]],
+                                             ushort sg [[simdgroup_index_in_threadgroup]],
+                                             ushort lane [[thread_index_in_simdgroup]]) {
+    const int s = int(tg.y);
+    if (s >= a.count) return;
+    const int stripe_row0 = int(tg.x) * 32 + int(sg) * 8;
+    if (stripe_row0 >= a.no) return;
+
+    device const uchar* w_base = static_cast<device const uchar*>(a.p[3 * s + 0]);
+    device const uchar* x_row  = static_cast<device const uchar*>(a.p[3 * s + 1]);
+    device float* y_row        = static_cast<device float*>(const_cast<device void*>(a.p[3 * s + 2]))
+                               + ulong(stripe_row0);
+    rpk_q6k_n8_stripe_q8_1(w_base, x_row, y_row, stripe_row0, a.ni, a.no, lane);
 }
 
 template <int NR, bool MOE>

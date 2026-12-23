@@ -1699,6 +1699,114 @@ void planar_q6_n8_ids_q8_1(const void* const* table, const int32_t* ids, uint64_
                            {a.p, 4u, true, table, modes, sizes, true}, 0, fast_math);
 }
 
+void planar_q6_n8_mmvq(const void* w_n8, const void* x_q8_1, float* y, int ni, int no, int rows,
+                       void* stream, bool fast_math) {
+    if (!w_n8 || !x_q8_1 || !y || ni <= 0 || (ni % 256) != 0 || no <= 0 || rows <= 0) {
+        throw std::invalid_argument("planar_q6_n8_mmvq: bad arguments");
+    }
+    if ((reinterpret_cast<uintptr_t>(w_n8) & 15ULL) != 0ULL) {
+        throw std::invalid_argument("planar_q6_n8_mmvq: w_n8 must be 16-byte aligned");
+    }
+    if ((reinterpret_cast<uintptr_t>(x_q8_1) & 3ULL) != 0ULL) {
+        throw std::invalid_argument("planar_q6_n8_mmvq: x_q8_1 must be 4-byte aligned");
+    }
+    if (metal_planar_pack_registry_active()) {
+        int64_t n_out_reg = 0;
+        if (metal_planar_pack_query_entry(w_n8, nullptr, &n_out_reg) == PlanarPackFormat::Q6_K_N8 &&
+            n_out_reg > 0 && no != n_out_reg && ((n_out_reg & 7) != 0 || (no & 7) != 0)) {
+            metal_planar_q6_n8_abort_unsupported("planar_q6_n8_mmvq(unaligned row slice)", w_n8);
+        }
+    }
+    const size_t x_row = kernels::native_q8_1_bytes(ni);
+    const size_t w_b = size_t(no) * size_t(ni / 256) * 210ULL;
+    const size_t x_b = kernels::native_q8_1_bytes(ni, rows);
+    const size_t y_b = 4ULL * size_t(no) * size_t(rows);
+
+    PlanarQ8Args a{};
+    a.p[0] = w_n8;
+    a.p[1] = x_q8_1;
+    a.p[2] = y;
+    a.xstride = x_row;
+    a.ystride = uint64_t(no);
+    a.ni = ni;
+    a.no = no;
+    a.rows = rows;
+    a.count = 1;
+    a.kind = 0;
+
+    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode,
+                                    uint64_t(w_b) + uint64_t(x_b) + uint64_t(y_b),
+                                    2ULL * uint64_t(rows) * uint64_t(ni) * uint64_t(no)});
+    }
+    const gpu::metal::Access modes[3] = {
+        gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W};
+    const size_t sizes[3] = {w_b, x_b, y_b};
+    metal_detail::dispatch("poly_repack_q8", repack_source(), "poly_mul_q6_k_n8_mmvq_q8_1", a, stream,
+                           {uint32_t((no + 31) / 32), uint32_t(rows), 1u}, 128u,
+                           {a.p, 3u, true, nullptr, modes, sizes, true}, 0, fast_math);
+}
+
+void planar_q6_n8_mmvq_slots(const kernels::MmvqSlots& a, int count, int ni, int no,
+                             void* stream, bool fast_math) {
+    if (count <= 0) return;
+    if (count > 8 || ni <= 0 || (ni % 256) != 0 || no <= 0) {
+        throw std::invalid_argument("planar_q6_n8_mmvq_slots: bad arguments");
+    }
+    for (int i = 0; i < count; ++i) {
+        if (!a.w[i] || !a.x[i] || !a.y[i]) {
+            throw std::invalid_argument("planar_q6_n8_mmvq_slots: null slot pointer");
+        }
+        if ((reinterpret_cast<uintptr_t>(a.w[i]) & 15ULL) != 0ULL) {
+            throw std::invalid_argument("planar_q6_n8_mmvq_slots: w_n8 must be 16-byte aligned");
+        }
+        if ((reinterpret_cast<uintptr_t>(a.x[i]) & 3ULL) != 0ULL) {
+            throw std::invalid_argument("planar_q6_n8_mmvq_slots: x_q8_1 must be 4-byte aligned");
+        }
+    }
+    if (metal_planar_pack_registry_active()) {
+        for (int i = 0; i < count; ++i) {
+            int64_t n_out_reg = 0;
+            if (metal_planar_pack_query_entry(a.w[i], nullptr, &n_out_reg) == PlanarPackFormat::Q6_K_N8 &&
+                n_out_reg > 0 && no != n_out_reg && ((n_out_reg & 7) != 0 || (no & 7) != 0)) {
+                metal_planar_q6_n8_abort_unsupported("planar_q6_n8_mmvq_slots(unaligned row slice)", a.w[i]);
+            }
+        }
+    }
+    const size_t w_b = size_t(no) * size_t(ni / 256) * 210ULL;
+    const size_t x_b = kernels::native_q8_1_bytes(ni, 1);
+    const size_t y_b = 4ULL * size_t(no);
+
+    PlanarQ8Args q{};
+    q.ni = ni;
+    q.no = no;
+    q.rows = count;
+    q.count = count;
+    q.kind = 8;
+
+    gpu::metal::Access modes[24]{};
+    size_t sizes[24]{};
+    for (int i = 0; i < count; ++i) {
+        q.p[3 * i + 0] = a.w[i];
+        q.p[3 * i + 1] = a.x[i];
+        q.p[3 * i + 2] = a.y[i];
+        modes[3 * i + 0] = gpu::metal::Access::R;
+        modes[3 * i + 1] = gpu::metal::Access::R;
+        modes[3 * i + 2] = gpu::metal::Access::W;
+        sizes[3 * i + 0] = w_b;
+        sizes[3 * i + 1] = x_b;
+        sizes[3 * i + 2] = y_b;
+    }
+    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+        const uint64_t b = uint64_t(count) * (uint64_t(w_b) + uint64_t(x_b) + uint64_t(y_b));
+        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode, b,
+                                    2ULL * uint64_t(count) * uint64_t(ni) * uint64_t(no)});
+    }
+    metal_detail::dispatch("poly_repack_q8", repack_source(), "poly_mul_q6_k_n8_mmvq_slots_q8_1", q, stream,
+                           {uint32_t((no + 31) / 32), uint32_t(count), 1u}, 128u,
+                           {q.p, size_t(3 * count), true, nullptr, modes, sizes, true}, 0, fast_math);
+}
+
 namespace {
 
 // Tiny lazily-allocated per-stream FP16 activation staging ring for FP32 -> FP16 head fallbacks
