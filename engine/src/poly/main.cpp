@@ -22,6 +22,7 @@
 #include "prefill_slice.hpp"
 #include "poly_memory_defaults.hpp"
 #include "shared_prefix_writer.hpp"
+#include "vision_pictures.hpp"
 #include "wide_cap.hpp"
 #include "strata/artifact/gguf_split.hpp"
 #include "strata/core/conversation_file.hpp"
@@ -368,142 +369,11 @@ bool parse_ids(const char* s, std::vector<int32_t>& out) {
     return !out.empty();
 }
 
-uint64_t fnv1a(const void* p, size_t n, uint64_t h = 1469598103934665603ull) {
-    const uint8_t* b = (const uint8_t*) p;
-    for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ull;
-    return h;
-}
+using Pictures = strata::poly::PicturesT<strata::poly::Image>;
 
-// A request's pictures: strata-vision's records (tools/vision/strata_vision.cpp), one after the other in the
-// order of the prompt.
-struct Pictures {
-    std::vector<float> rows;
-    std::vector<strata::vision_shm::ShmView> views;
-    std::vector<strata::poly::Image> at;
-
-    void release_views() {
-        at.clear();
-        views.clear();
-    }
-};
-
-// Reads a request's pictures and finds their places: each takes the next run of `pad` in ids, a token a row.
-// Those ids then become numbers below zero made from the picture, so that the conversation cache tells a picture
-// from another one of the same size.  Returns what is wrong, or nothing.
 std::string take_pictures(const std::string& path, int32_t pad, int n_embd, std::vector<int32_t>& ids, Pictures& out,
                           const std::vector<uint64_t>& img_keys = {}) {
-    struct Record {
-        int n, nx;
-        size_t off;
-        const float* ptr;
-        size_t seg_idx;
-        int rec_in_seg;
-    };
-    std::vector<Record> records;
-    std::vector<int> seg_recs;
-    out = Pictures{};
-    const bool is_shm = path.rfind("shm:", 0) == 0;
-    if (is_shm) {
-        const std::string spec = path.substr(4);
-        if (spec.empty()) return "empty shm picture spec";
-        size_t pos = 0;
-        while (pos <= spec.size()) {
-            const size_t comma = spec.find(',', pos);
-            const std::string seg = comma == std::string::npos ? spec.substr(pos) : spec.substr(pos, comma - pos);
-            const size_t col = seg.rfind(':');
-            if (col == std::string::npos || col == 0 || col + 1 >= seg.size())
-                return "bad shm picture segment: " + seg;
-            const std::string name = seg.substr(0, col);
-            const std::string bstr = seg.substr(col + 1);
-            char* end = nullptr;
-            const unsigned long long nbytes_ull = std::strtoull(bstr.c_str(), &end, 10);
-            if (end == bstr.c_str() || *end != '\0' || nbytes_ull < 20 || nbytes_ull > (1ULL << 31))
-                return "bad shm picture byte count: " + seg;
-            const size_t nbytes = (size_t) nbytes_ull;
-            strata::vision_shm::ShmView view;
-            std::string verr;
-            if (!strata::vision_shm::ShmView::open(name, nbytes, view, verr)) return verr;
-            const uint8_t* base = (const uint8_t*) view.ptr;
-            const size_t seg_idx = seg_recs.size();
-            int rec_cnt = 0;
-            size_t off = 0;
-            while (off < nbytes) {
-                if (nbytes - off < 20) return "truncated SVE1 header in shm " + name;
-                int32_t hdr[5];
-                std::memcpy(hdr, base + off, sizeof hdr);
-                if (hdr[0] != 0x31455653 || hdr[1] < 1 || hdr[1] > (1 << 20) || hdr[2] < 1 || hdr[3] < 1 ||
-                    (int64_t) hdr[2] * hdr[3] != hdr[1] || hdr[4] != n_embd) {
-                    return "bad embeddings shm (expected strata-vision records of width " + std::to_string(n_embd) + ")";
-                }
-                const size_t fbytes = (size_t) hdr[1] * (size_t) n_embd * sizeof(float);
-                if (nbytes - off - 20 < fbytes) return "short embeddings shm " + name;
-                records.push_back({hdr[1], hdr[2], 0, (const float*) (base + off + 20), seg_idx, rec_cnt});
-                ++rec_cnt;
-                off += 20 + fbytes;
-            }
-            if (rec_cnt == 0) return "empty embeddings shm " + name;
-            seg_recs.push_back(rec_cnt);
-            out.views.push_back(std::move(view));
-            if (comma == std::string::npos) break;
-            pos = comma + 1;
-        }
-    } else {
-        std::FILE* f = std::fopen(path.c_str(), "rb");
-        if (!f) return "cannot open " + path;
-        std::string err;
-        for (;;) {
-            int32_t hdr[5];   // 'SVE1', rows, rows of a line, lines, a row's floats
-            const size_t got = std::fread(hdr, sizeof(int32_t), 5, f);
-            if (got == 0) break;
-            if (got != 5 || hdr[0] != 0x31455653 || hdr[1] < 1 || hdr[1] > 1 << 20 || hdr[2] < 1 || hdr[3] < 1 ||
-                (int64_t) hdr[2] * hdr[3] != hdr[1] || hdr[4] != n_embd) {
-                err = "bad embeddings file (expected strata-vision records of width " + std::to_string(n_embd) + ")";
-                break;
-            }
-            const size_t off = out.rows.size(), count = (size_t) hdr[1] * (size_t) n_embd;
-            out.rows.resize(off + count);
-            if (std::fread(out.rows.data() + off, sizeof(float), count, f) != count) {
-                err = "short embeddings file";
-                break;
-            }
-            records.push_back({hdr[1], hdr[2], off, nullptr, 0, (int) records.size()});
-        }
-        std::fclose(f);
-        if (!err.empty()) return err;
-    }
-
-    size_t i = 0;
-    for (size_t k = 0; k < records.size(); ++k) {
-        const Record& r = records[k];
-        while (i < ids.size() && ids[i] != pad) ++i;
-        for (int j = 0; j < r.n; ++j)
-            if (i + (size_t) j >= ids.size() || ids[i + (size_t) j] != pad)
-                return "picture " + std::to_string(k + 1) + " has " + std::to_string(r.n) +
-                       " rows and the prompt fewer places for it";
-        const float* rows = is_shm ? r.ptr : (out.rows.data() + r.off);
-        const int32_t grid[2] = {r.n, r.nx};
-        uint64_t h = fnv1a(grid, sizeof grid);
-        if (is_shm && img_keys.size() == seg_recs.size() && !seg_recs.empty()) {
-            if (seg_recs[r.seg_idx] == 1) {
-                h = fnv1a(&img_keys[r.seg_idx], sizeof(uint64_t), h);
-            } else {
-                const uint64_t kp[2] = {img_keys[r.seg_idx], (uint64_t) r.rec_in_seg};
-                h = fnv1a(kp, sizeof kp, h);
-            }
-        } else if (!is_shm && img_keys.size() == records.size() && !records.empty()) {
-            h = fnv1a(&img_keys[k], sizeof(uint64_t), h);
-        } else {
-            h = fnv1a(rows, (size_t) r.n * (size_t) n_embd * sizeof(float), h);
-        }
-        for (int j = 0; j < r.n; ++j)
-            ids[i + (size_t) j] = -1 - (int32_t) ((h + (uint64_t) j * 0x9E3779B97F4A7C15ull) >> 33);
-        out.at.push_back({(int64_t) i, r.n, r.nx, rows});
-        i += (size_t) r.n;
-    }
-    if (std::find(ids.begin() + (std::ptrdiff_t) i, ids.end(), pad) != ids.end())
-        return "the prompt has more pictures than the embeddings file";
-    if (!ids.empty() && ids.back() < 0) return "a prompt cannot end in a picture";
-    return {};
+    return strata::poly::take_pictures_impl<strata::poly::Image>(path, pad, n_embd, ids, out, img_keys);
 }
 
 struct GrammarFrame {
@@ -660,7 +530,7 @@ private:
 
     static bool is_bin_cmd(const std::string& l) {
         return l.rfind("GEN ", 0) == 0 || l.rfind("BGEN ", 0) == 0 || l.rfind("GENI ", 0) == 0 ||
-               l.rfind("BGENI ", 0) == 0 || l.rfind("BCO ", 0) == 0;
+               l.rfind("BGENI ", 0) == 0 || l.rfind("BCO ", 0) == 0 || l.rfind("PROBE_PREFIX ", 0) == 0;
     }
 
     void read() {
@@ -1230,6 +1100,7 @@ struct Session {
         double prompt_ms = 0, decode_ms = 0;
         const char* finish = "length";
         bool ephemeral_refused = false;
+        int64_t image_cache_miss_idx = -1;
         bool deferred_first_token = false;       // true when leader's final eval(1) was deferred to fuse with BCO step
         bool deferred_on_prefill_done = false;   // defer capture_prefix() until after DONE/BCOK/BADM flush
     };
@@ -1256,7 +1127,6 @@ struct Session {
         Conversations<Engine>::ScopedSuppressKvReclaim suppress_kv_reclaim(kept, ephemeral);
         const int64_t n = (int64_t) ids.size();
         Clock::time_point t0 = Clock::now(), shown = t0;   // bringing a parked conversation back is prompt time
-        engine.images(pictures.at.data(), (int) pictures.at.size());
         drain_completed_prefix_saves();
         r.resume = kept.resume(ids, prefill_only, ephemeral);
         if (r.resume < 0) {
@@ -1264,6 +1134,13 @@ struct Session {
             r.finish = "ephemeral_would_evict";
             return r;
         }
+        const int64_t miss_img = strata::poly::find_first_missing_uncached_image(pictures.at, r.resume);
+        if (miss_img >= 0) {
+            r.image_cache_miss_idx = miss_img;
+            r.finish = "image_cache_miss";
+            return r;
+        }
+        engine.images(pictures.at.data(), (int) pictures.at.size());
         if (prefill_only && ephemeral && r.resume == n) {
             asked += n;
             reused += r.resume;
@@ -2743,6 +2620,12 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
     return parse_ids(p, ids);
 }
 
+// PROBE_PREFIX [image_pad=<pad>] [img_meta=<n>:<nx>:<key16>[,...]] (<id,id,...> | bin=<N>)
+std::string parse_probe_prefix(const std::string& line, int32_t& pad, std::vector<strata::poly::ImageMeta>& metas,
+                               std::vector<int32_t>& ids, const std::vector<int32_t>* bin_ids = nullptr) {
+    return strata::poly::parse_probe_prefix_impl(line, pad, metas, ids, bin_ids, parse_ids);
+}
+
 // A batch slot (--batch): a request that goes on in a sequence of its own, slot b in sequence b + 1, written with
 // the others a token each at a time (Engine::step()).  Its prompt is read in sequence 0, which the conversation
 // cache knows, and copied over.
@@ -2754,6 +2637,7 @@ struct Slot {
     Sampling s;
     std::mt19937_64 rng{std::random_device{}()};
     std::vector<int32_t> held;      // what its sequence has read: the prompt and the tokens fed since
+    std::vector<strata::poly::Image> images;   // metadata-only image spans (rows=nullptr) for Solo IMRoPE continuation
     std::vector<float> first;       // a prompt read ahead (BCO), all of it: the logits its first token is picked from
     int64_t co_reused = 0;          // shared-prefix tokens forked into this slot during BCO (0 for fresh start_pos=0 BCO)
     int64_t yielded_unread = 0;     // original unread length before BYIELD preemption (preserves prefill bias gate)
@@ -3772,7 +3656,7 @@ int serve(Session& ss) {
     const int cached_experts = engine.cached_experts();
     std::printf("INFO context=%d expert_slots=%d experts=%d all_cached=%d expert_cache_mib=%lld pool_workers=%d conversation_cache_mib=%lld "
                 "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_used_mib=%lld vram_elastic=1 "
-                "batch_slots=%d slot_cache=%d co_read=%d co_wave=1 sessions=1 cache_flush=1 vision_shm=1 bin_tok=1 logit_bias=1 think_budget=1 pinned_tokens=%lld pinned_slots=%zu disk_pins=1 "
+                "batch_slots=%d slot_cache=%d co_read=%d co_wave=1 sessions=1 cache_flush=1 vision_shm=1 probe_prefix=1 bin_tok=1 logit_bias=1 think_budget=1 pinned_tokens=%lld pinned_slots=%zu disk_pins=1 "
                 "shared_prefix_mib=%lld prefix_at=%d shared_prefix_persist=%d radix_prefix=%d prefill_cache_bias=%.6g prefill_cache_bias_max=%d prefill_prefetch=%d "
                 "grammar=%d grammar_tool=%d stage_fit=%d moe_agg=%d ephemeral_prefill=1 ephemeral_transactional=1 engine=" STRATA_VERSION,
                 engine.max_context(), cached_experts, total_experts,
@@ -6104,11 +5988,26 @@ int serve(Session& ss) {
         maybe_emit_cache();
         return true;
     };
+    // Read-only prefix reach query across both the conversation cache and batch slots (no state mutation).
+    const auto probe_reach = [&](const std::vector<int32_t>& pids, bool allow_exact) -> int64_t {
+        ss.drain_completed_prefix_saves();
+        int64_t best = std::max<int64_t>(0, ss.kept.max_reach(pids, allow_exact));
+        for (size_t b = 0; b < slots.size(); ++b) {
+            const std::vector<int32_t>& h = slots[b].held;
+            if (h.empty() || (!allow_exact && h.size() >= pids.size()) || (allow_exact && h.size() > pids.size()))
+                continue;
+            size_t m = 0;
+            while (m < h.size() && m < pids.size() && h[m] == pids[m]) ++m;
+            if (m == h.size() && (int64_t) m > best) best = (int64_t) m;
+        }
+        return best;
+    };
     // A prompt that goes on from what a slot's sequence holds, further than from what sequence 0 holds, starts
     // from a copy of that: a request that left its slot to write alone again (with guesses), or the next turn of
     // a conversation a slot answered.
-    const auto from_slot = [&](const std::vector<int32_t>& ids, int64_t* yielded_unread_out = nullptr,
-                               size_t* yielded_slot_out = nullptr, bool allow_exact = false) {
+    const auto from_slot = [&](const std::vector<int32_t>& ids, Pictures* pictures_out = nullptr,
+                               int64_t* yielded_unread_out = nullptr, size_t* yielded_slot_out = nullptr,
+                               bool allow_exact = false) {
         const auto common = [&](const std::vector<int32_t>& a) {
             size_t n = 0;
             while (n < a.size() && n < ids.size() && a[n] == ids[n]) ++n;
@@ -6121,6 +6020,9 @@ int serve(Session& ss) {
             if (!h.empty() && h.size() < ids.size() && common(h) == h.size() && h.size() > most) best = b, most = h.size();
         }
         if (best == slots.size()) return;
+        const int64_t matched_n = (int64_t) slots[best].held.size();
+        const std::vector<strata::poly::Image> slot_images =
+            strata::poly::clip_images_to_prefix(slots[best].images, matched_n);
         if (yielded_unread_out) *yielded_unread_out = slots[best].yielded_unread;
         if (yielded_slot_out) *yielded_slot_out = best;
         engine.bind(0);
@@ -6171,6 +6073,10 @@ int serve(Session& ss) {
         if (release_kv_on_idle() && !any_active_slot() && !slots[best].active && !writing()) {
             reclaim_slot(best);
             engine.bind(0);
+        }
+        engine.images(slot_images.data(), (int) slot_images.size());
+        if (!slot_images.empty() && pictures_out && pictures_out->at.empty()) {
+            pictures_out->at = slot_images;
         }
     };
     int admit = -1, gives_to = -1;
@@ -6433,6 +6339,31 @@ int serve(Session& ss) {
                 }
             }
             if (cr.slot >= 0 && cr.slot < (int) slots.size() && cr.ids.size() >= 3) co_pending.push_back(std::move(cr));
+            continue;
+        }
+        // PROBE_PREFIX [image_pad=<pad>] [img_meta=<n>:<nx>:<key16>[,...]] (<id,id,...> | bin=<N>):
+        // read-only prefix cache reach query; performs zero GPU work and mutates zero state.
+        if (line == "PROBE_PREFIX" || line.rfind("PROBE_PREFIX ", 0) == 0) {
+            int32_t probe_pad = -1;
+            std::vector<strata::poly::ImageMeta> probe_metas;
+            std::vector<int32_t> probe_ids;
+            std::string perr = parse_probe_prefix(line, probe_pad, probe_metas, probe_ids, &bin_ids);
+            if (perr.empty() && probe_pad >= engine.n_vocab()) perr = "image_pad is outside the vocabulary";
+            if (perr.empty() &&
+                std::any_of(probe_ids.begin(), probe_ids.end(),
+                            [&](int32_t t) { return t < 0 || t >= engine.n_vocab(); })) {
+                perr = "a token id is outside the vocabulary";
+            }
+            if (perr.empty() && !probe_metas.empty()) {
+                perr = strata::poly::patch_image_runs_from_meta(probe_ids, probe_pad, probe_metas);
+            }
+            if (!perr.empty()) {
+                std::printf("ERR PROBE_PREFIX: %s\n", sanitize_proto_err(perr).c_str());
+            } else {
+                const int64_t rpos = probe_reach(probe_ids, /*allow_exact=*/false);
+                std::printf("PROBE %lld\n", (long long) rpos);
+            }
+            std::fflush(stdout);
             continue;
         }
         lines.clear_stale_stop(line);   // a STOP that came between requests is stale unless for a queued GEN (#8275)
@@ -7074,12 +7005,26 @@ int serve(Session& ss) {
             std::fflush(stdout);
             continue;
         }
+        std::vector<strata::poly::Image> req_image_meta;
+        req_image_meta.reserve(pictures.at.size());
+        for (const auto& im : pictures.at) req_image_meta.push_back({im.at, im.n, im.nx, nullptr});
 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
         // Per-request cvec switch: a loaded vector follows cvec=0|1; drop the held conversation when it flips,
         // so no residual computed with the other setting is reused.  cvec_set_enabled syncs all devices, so only
         // call it on a change (between requests, never inside a graph).
         const bool want_cvec = strata::kernels::cvec().loaded() ? (req_cvec != 0) : true;
+        if (!pictures.at.empty()) {
+            const int64_t pred_resume = (want_cvec != cvec_cached) ? 0 : probe_reach(ids, req_prefill_only);
+            const int64_t pre_miss = strata::poly::find_first_missing_uncached_image(pictures.at, pred_resume);
+            if (pre_miss >= 0) {
+                pictures.release_views();
+                admit = -1;
+                std::printf("ERR IMAGE_CACHE_MISS %lld\n", (long long) pre_miss);
+                std::fflush(stdout);
+                continue;
+            }
+        }
         if (want_cvec != cvec_cached) {
             if (req_ephemeral) {
                 pictures.release_views();
@@ -7101,6 +7046,17 @@ int serve(Session& ss) {
 #else
         (void) req_cvec;
         (void) cvec_cached;
+        if (!pictures.at.empty()) {
+            const int64_t pre_miss =
+                strata::poly::find_first_missing_uncached_image(pictures.at, probe_reach(ids, req_prefill_only));
+            if (pre_miss >= 0) {
+                pictures.release_views();
+                admit = -1;
+                std::printf("ERR IMAGE_CACHE_MISS %lld\n", (long long) pre_miss);
+                std::fflush(stdout);
+                continue;
+            }
+        }
 #endif
         const strata::poly::Stats before = engine.stats();
         resume = 0;
@@ -7149,7 +7105,7 @@ int serve(Session& ss) {
                 r.finish = ss.is_eos(first) ? "stop" : lines.stop.load() ? "cancel" : "length";
             } else {
                 engine.bind(0);
-                if (!req_ephemeral) from_slot(ids, &resumed_yielded_unread, &yielded_slot, req_prefill_only);
+                if (!req_ephemeral) from_slot(ids, &pictures, &resumed_yielded_unread, &yielded_slot, req_prefill_only);
                 if (resumed_yielded_unread == 0 && admit >= 0 && (size_t) admit < slots.size() &&
                     slots[(size_t) admit].yielded_unread > 0 && slots[(size_t) admit].held.size() < ids.size() &&
                     std::equal(slots[(size_t) admit].held.begin(), slots[(size_t) admit].held.end(), ids.begin())) {
@@ -7454,6 +7410,13 @@ int serve(Session& ss) {
                     std::fflush(stdout);
                     continue;
                 }
+                if (r.image_cache_miss_idx >= 0) {
+                    pictures.release_views();
+                    admit = -1;
+                    std::printf("ERR IMAGE_CACHE_MISS %lld\n", (long long) r.image_cache_miss_idx);
+                    std::fflush(stdout);
+                    continue;
+                }
                 if (r.deferred_first_token) {
                     const bool can_fuse = admit >= 0 && co_ok && !co_used.empty() && !lines.stop.load() &&
                                           (int) co_used.size() + 1 <= std::min(engine.max_rows(), engine.sequences());
@@ -7529,6 +7492,7 @@ int serve(Session& ss) {
                                 }
                                 Slot& sl = slots[(size_t) admit];
                                 sl.held = ids;
+                                sl.images = strata::poly::clip_images_to_prefix(req_image_meta, (int64_t) sl.held.size());
                                 sl.origin_lineage = ss.kept.current_lineage();
                                 sl.origin_prompt = n;
                                 sl.incomplete_prefill = false;
@@ -7637,6 +7601,8 @@ int serve(Session& ss) {
                 engine.copy_seq(0, gives_to + 1);
                 slots[(size_t) gives_to] = Slot{};
                 slots[(size_t) gives_to].held = ss.kept.seq();
+                slots[(size_t) gives_to].images =
+                    strata::poly::clip_images_to_prefix(req_image_meta, (int64_t) slots[(size_t) gives_to].held.size());
                 slots[(size_t) gives_to].yielded_unread = orig_unread;
                 slots[(size_t) gives_to].origin_lineage = ss.kept.current_lineage();
                 slots[(size_t) gives_to].origin_prompt = ss.kept.current_turn_prompt_end();
@@ -7796,6 +7762,7 @@ int serve(Session& ss) {
                 try {
                     if (!ahead) engine.copy_seq(0, admit + 1);   // (one read ahead is in its slot's sequence already)
                     sl.held = ahead ? ids : ss.kept.seq();
+                    sl.images = strata::poly::clip_images_to_prefix(req_image_meta, (int64_t) sl.held.size());
                     sl.origin_lineage = ahead ? 0 : ss.kept.current_lineage();
                     sl.origin_prompt = ahead ? n : ss.kept.current_turn_prompt_end();
                     sl.incomplete_prefill = false;
@@ -7887,6 +7854,7 @@ int serve(Session& ss) {
             for (size_t i = 0; i < co_used.size(); ++i) {
                 Slot& sl = slots[(size_t) co_used[i]->slot];
                 sl.held = co_used[i]->ids;
+                sl.images.clear();
                 sl.first = std::move(first_logits[i]);
                 sl.co_reused = i < co_reused_prefix.size() ? co_reused_prefix[i] : 0;
                 std::printf("BCOK %d %zu\n", co_used[i]->slot, sl.held.size());

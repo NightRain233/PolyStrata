@@ -681,6 +681,18 @@ Qwen4::~Qwen4() {
     }
     if (kv_store_ev_) cudaEventDestroy((cudaEvent_t) kv_store_ev_);
     if (kv_stream_) cudaStreamDestroy(cs(kv_stream_));
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    for (int i = 0; i < 2; ++i) {
+        if (ev_axes_[i]) {
+            cudaEventDestroy((cudaEvent_t) ev_axes_[i]);
+            ev_axes_[i] = nullptr;
+        }
+        if (ev_blk_axes_[i]) {
+            cudaEventDestroy((cudaEvent_t) ev_blk_axes_[i]);
+            ev_blk_axes_[i] = nullptr;
+        }
+    }
+#endif
 }
 
 void Qwen4::check_draft_block() {
@@ -3088,6 +3100,22 @@ void Qwen4::alloc_caches() {
     blk_axes_ = (int32_t*) dmalloc((size_t) rows_ * 3 * sizeof(int32_t), "a call's indexer block rotary positions");
     h_axes_.resize((size_t) rows_ * 3);
     h_blk_axes_.resize((size_t) rows_ * 3);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    for (int i = 0; i < 2; ++i) {
+        h_axes_pin_[i] = (int32_t*) hmalloc((size_t) rows_ * 3 * sizeof(int32_t), "pinned rotary positions");
+        h_blk_axes_pin_[i] =
+            (int32_t*) hmalloc((size_t) rows_ * 3 * sizeof(int32_t), "pinned indexer block rotary positions");
+        cudaEvent_t ev = nullptr, bev = nullptr;
+        ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "ev_axes");
+        ev_axes_[i] = ev;
+        ck(cudaEventCreateWithFlags(&bev, cudaEventDisableTiming), "ev_blk_axes");
+        ev_blk_axes_[i] = bev;
+        ev_axes_armed_[i] = false;
+        ev_blk_axes_armed_[i] = false;
+    }
+    axes_slot_ = 0;
+    blk_axes_slot_ = 0;
+#endif
 #if !defined(STRATA_GPU_METAL)
     const size_t cnt_bytes =
         (size_t) std::max({16, (hc_lr_ + 31) / 32 + 1, (n_embd_ + 31) / 32}) * sizeof(unsigned);
@@ -6730,10 +6758,25 @@ const int32_t* Qwen4::turns(int64_t pos, int n, int64_t* first) {
     });
     if (!pictures) return nullptr;
     if (axes_pos_ != pos || axes_n_ != n || axes_set_ != images_set_) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        const int slot = axes_slot_;
+        axes_slot_ ^= 1;
+        if (ev_axes_armed_[slot]) {
+            ck(cudaEventSynchronize((cudaEvent_t) ev_axes_[slot]), "rotary positions event");
+            ev_axes_armed_[slot] = false;
+        }
+        int32_t* dst = h_axes_pin_[slot];
+        for (int t = 0; t < n; ++t) turn_of(pos + t, dst + (size_t) t * 3);
+        ck(cudaMemcpyAsync(axes_, dst, (size_t) n * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, cs(st_)),
+           "rotary positions");
+        ck(cudaEventRecord((cudaEvent_t) ev_axes_[slot], cs(st_)), "rotary positions event");
+        ev_axes_armed_[slot] = true;
+#else
         for (int t = 0; t < n; ++t) turn_of(pos + t, h_axes_.data() + (size_t) t * 3);
         ck(cudaStreamSynchronize(cs(st_)), "rotary positions");
         ck(cudaMemcpy(axes_, h_axes_.data(), (size_t) n * 3 * sizeof(int32_t), cudaMemcpyHostToDevice),
            "rotary positions");
+#endif
         axes_pos_ = pos;
         axes_n_ = n;
         axes_set_ = images_set_;
@@ -6746,6 +6789,24 @@ const int32_t* Qwen4::block_turns(int64_t pos, int n, int idx_block) {
         return im.at < pos + n && im.at + im.n > pos - (idx_block - 1);
     });
     if (!pictures) return nullptr;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    const int slot = blk_axes_slot_;
+    blk_axes_slot_ ^= 1;
+    if (ev_blk_axes_armed_[slot]) {
+        ck(cudaEventSynchronize((cudaEvent_t) ev_blk_axes_[slot]), "block rotary positions event");
+        ev_blk_axes_armed_[slot] = false;
+    }
+    int32_t* dst = h_blk_axes_pin_[slot];
+    for (int t = 0; t < n; ++t) {
+        const int64_t p = pos + t;
+        const int64_t first_p = std::max<int64_t>(0, p - (idx_block - 1));
+        turn_of(first_p, dst + (size_t) t * 3);
+    }
+    ck(cudaMemcpyAsync(blk_axes_, dst, (size_t) n * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, cs(st_)),
+       "block rotary positions");
+    ck(cudaEventRecord((cudaEvent_t) ev_blk_axes_[slot], cs(st_)), "block rotary positions event");
+    ev_blk_axes_armed_[slot] = true;
+#else
     for (int t = 0; t < n; ++t) {
         const int64_t p = pos + t;
         const int64_t first_p = std::max<int64_t>(0, p - (idx_block - 1));
@@ -6754,6 +6815,7 @@ const int32_t* Qwen4::block_turns(int64_t pos, int n, int idx_block) {
     ck(cudaStreamSynchronize(cs(st_)), "block rotary positions");
     ck(cudaMemcpy(blk_axes_, h_blk_axes_.data(), (size_t) n * 3 * sizeof(int32_t), cudaMemcpyHostToDevice),
        "block rotary positions");
+#endif
     return blk_axes_;
 }
 
@@ -10773,7 +10835,10 @@ bool Qwen4::layer_head_pack(Layer& L, int il, const Pack& pk, float* pack_r) {
             return false;
         }
         if (call.seq != bound_) hold(call.seq);
-        if (!images_.empty()) {
+        const int64_t img_lo = (!B.gdn && B.idx_block > 0) ? (call.pos - (B.idx_block - 1)) : call.pos;
+        if (std::any_of(images_.begin(), images_.end(), [&](const Image& im) {
+                return im.at < call.pos + call.m && im.at + im.n > img_lo;
+            })) {
             has_img = true;
             break;
         }
@@ -11003,6 +11068,7 @@ bool Qwen4::layer_head_pack(Layer& L, int il, const Pack& pk, float* pack_r) {
             int max_call_m = 0;
             CacheSlot call_slots[kMaxParCalls]{};
             QsaKv2Seg call_pfx[kMaxParCalls]{};
+            int64_t call_turn[kMaxParCalls]{};
             for (int idx = 0; idx < pk.n && par_ok; ++idx) {
                 const Call& call = calls_[(size_t) (pk.first + idx)];
                 for (int j = 0; j < idx; ++j) {
@@ -11026,6 +11092,7 @@ bool Qwen4::layer_head_pack(Layer& L, int il, const Pack& pk, float* pack_r) {
                 if (call.seq != bound_) hold(call.seq);
                 call_slots[idx] = active_slot(il);
                 call_pfx[idx] = kv2seg_of(call.seq, call_slots[idx]);
+                call_turn[idx] = turn(call.pos);
             }
             if (bound_ != saved_bound) hold(saved_bound);
             const int top_blocks = qsa_top_blocks(B.idx_block);
@@ -11037,7 +11104,7 @@ bool Qwen4::layer_head_pack(Layer& L, int il, const Pack& pk, float* pack_r) {
                     const size_t call_off = (size_t) (call.at - pk.at);
                     const CacheSlot& S = call_slots[idx];
                     idx_store_pool_raw(idx_kraw_ + call_off * (size_t) idx_dim_, fp(B.idx_k_norm),
-                                       S.idx_raw_ring, idx_pool_ptr(S), B.idx_block, call.pos, call.pos, call.m,
+                                       S.idx_raw_ring, idx_pool_ptr(S), B.idx_block, call.pos, call_turn[idx], call.m,
                                        nullptr, nullptr, call_pfx[idx].pfx_blocks);
                 }
                 {
@@ -11047,13 +11114,13 @@ bool Qwen4::layer_head_pack(Layer& L, int il, const Pack& pk, float* pack_r) {
                         const size_t call_off = (size_t) (call.at - pk.at);
                         head_norm_rope(qg_ + call_off * (2 * hq), 2 * head_dim_, fp(B.q_norm),
                                        q_ + call_off * hq, head_dim_, n_head_, n_rot_, theta_scale_,
-                                       call.pos, call.m, rms_eps_, st_, nullptr, nullptr, sections_, nullptr);
+                                       call_turn[idx], call.m, rms_eps_, st_, nullptr, nullptr, sections_, nullptr);
                         head_norm_rope(kraw_ + call_off * kv_s, head_dim_, fp(B.k_norm),
                                        k_ + call_off * kv_s, head_dim_, n_kv_, n_rot_, theta_scale_,
-                                       call.pos, call.m, rms_eps_, st_, nullptr, nullptr, sections_, nullptr);
+                                       call_turn[idx], call.m, rms_eps_, st_, nullptr, nullptr, sections_, nullptr);
                         head_norm_rope(idx_qraw_ + call_off * iq, idx_dim_, fp(B.idx_q_norm),
                                        idx_q_ + call_off * iq, idx_dim_, idx_heads_, n_rot_, theta_scale_,
-                                       call.pos, call.m, rms_eps_, st_, nullptr, nullptr, sections_, nullptr);
+                                       call_turn[idx], call.m, rms_eps_, st_, nullptr, nullptr, sections_, nullptr);
                     }
                 }
                 {
@@ -11157,6 +11224,7 @@ bool Qwen4::layer_head_pack(Layer& L, int il, const Pack& pk, float* pack_r) {
             const int m = call.m;
             const int64_t cpos = call.pos;
             if (call.seq != bound_) hold(call.seq);
+            const int64_t cturn = turn(cpos);
             CacheSlot& S = active_slot(il);
 #if defined(STRATA_GPU_METAL)
             const QsaKv2Seg pfx_seg = kv2seg_of(call.seq, S);
@@ -11174,16 +11242,16 @@ bool Qwen4::layer_head_pack(Layer& L, int il, const Pack& pk, float* pack_r) {
 
             if (B.idx_block > 0) {
                 idx_store_pool_raw(c_idx_kraw, fp(B.idx_k_norm), S.idx_raw_ring, idx_pool_ptr(S),
-                                   B.idx_block, cpos, cpos, m, nullptr, nullptr
+                                   B.idx_block, cpos, cturn, m, nullptr, nullptr
 #if defined(STRATA_GPU_METAL)
                                    , pfx_seg.pfx_blocks
 #endif
                                    );
             }
             head_norm_rope(c_qg, 2 * head_dim_, fp(B.q_norm), c_q, head_dim_, n_head_, n_rot_, theta_scale_,
-                           cpos, m, rms_eps_, st_, nullptr, nullptr, sections_, nullptr);
+                           cturn, m, rms_eps_, st_, nullptr, nullptr, sections_, nullptr);
             head_norm_rope(c_kraw, head_dim_, fp(B.k_norm), c_k, head_dim_, n_kv_, n_rot_, theta_scale_,
-                           cpos, m, rms_eps_, st_, nullptr, nullptr, sections_, nullptr);
+                           cturn, m, rms_eps_, st_, nullptr, nullptr, sections_, nullptr);
 
             if (opt_.kv_format == KvFmt::kQ4_0) {
                 const int nb = kv_stride / 32;
@@ -11230,7 +11298,7 @@ bool Qwen4::layer_head_pack(Layer& L, int il, const Pack& pk, float* pack_r) {
 #endif
             if (use_qsa) {
                 head_norm_rope(c_idx_qraw, idx_dim_, fp(B.idx_q_norm), c_idx_q, idx_dim_, idx_heads_, n_rot_,
-                               theta_scale_, cpos, m, rms_eps_, st_, nullptr, nullptr, sections_, nullptr);
+                               theta_scale_, cturn, m, rms_eps_, st_, nullptr, nullptr, sections_, nullptr);
                 const int top_blocks = qsa_top_blocks(B.idx_block);
                 const int max_blocks = (int) ((cpos + m) / B.idx_block);
                 const int q_chunk = std::max(1, std::min(m, (int) (score_floats_ / std::max(1, max_blocks))));
@@ -16429,6 +16497,7 @@ void Qwen4::draft_input_q4(const int32_t* tokens, int64_t row, const float* h, i
         }
         const auto one = [&](int t) { input(tokens[t], row + t, h_r_ + (size_t) t * e); };
         if (n >= 64 && workers_) {
+            check_image_rows(row, n);
             for (int t = 0; t < n; ++t)
                 if ((tokens[t] < 0 || tokens[t] >= n_vocab_) && !image_at(row + t))
                     throw std::runtime_error("a token id is outside the vocabulary");

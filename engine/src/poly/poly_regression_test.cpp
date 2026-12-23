@@ -6481,6 +6481,117 @@ int main() {
         }
     }
 
+    // 24. Metadata-only images (rows == nullptr) for KV-cached historical images + Qwen4 async IMRoPE:
+    //     * Engine::images() accepts rows == nullptr while still rejecting invalid grid / out-of-order spans.
+    //     * Evaluating a row inside an image with rows == nullptr throws "missing embeddings for uncached image".
+    //     * Evaluating tokens AFTER a KV-cached image whose rows were replaced with nullptr produces logits
+    //       matching full-rows evaluation (proving IMRoPE parity with metadata-only historical images).
+    {
+        const fs::path q4_meta_path = tmp.path / "qwen4_meta_images.gguf";
+        write_synthetic_qwen4_draft(q4_meta_path);
+        bool meta_accept_ok = false;
+        bool meta_reject_bad_ok = false;
+        bool null_input_throws_ok = false;
+        bool null_input_mt_throws_ok = false;
+        bool imrope_parity_ok = false;
+        try {
+            ScopedEnv no_cap("STRATA_GPU_EXPERTS", nullptr);
+            Options o;
+            o.model = q4_meta_path.string();
+            o.max_context = 256;
+            o.prompt_batch = 128;
+            o.window = 4;
+            o.threads = 2;
+            o.draft = false;
+            o.graphs = false;
+            o.kv_grow = false;
+            o.gpu_experts = true;
+            o.freeze_experts = true;
+            o.cpu_share = 0.0f;
+
+            auto eng = Engine::open(o);
+            const int n_embd = eng->n_embd();
+            const std::vector<float> img_rows((size_t) 4 * (size_t) n_embd, 0.125f);
+            const Image meta_im{2, 4, 2, nullptr};
+            const Image real_im{2, 4, 2, img_rows.data()};
+
+            // Accept metadata-only image
+            eng->images(&meta_im, 1);
+            meta_accept_ok = true;
+
+            // Reject invalid grid (n % nx != 0) and out-of-order spans even with rows == nullptr
+            bool threw_grid = false, threw_order = false;
+            try {
+                const Image bad_grid{2, 4, 3, nullptr};
+                eng->images(&bad_grid, 1);
+            } catch (const std::logic_error&) {
+                threw_grid = true;
+            }
+            try {
+                const Image bad_order[2] = {{6, 4, 2, nullptr}, {2, 4, 2, nullptr}};
+                eng->images(bad_order, 2);
+            } catch (const std::logic_error&) {
+                threw_order = true;
+            }
+            meta_reject_bad_ok = threw_grid && threw_order;
+
+            // Evaluating an uncached image row with rows == nullptr must throw cleanly (single-threaded n < 64)
+            eng->reset();
+            eng->images(&meta_im, 1);
+            const std::vector<int32_t> prefix = {3, 5, -1, -2, -3, -4, 7};
+            try {
+                eng->eval(prefix.data(), (int) prefix.size(), true);
+            } catch (const std::runtime_error& e) {
+                null_input_throws_ok = std::strstr(e.what(), "missing embeddings for uncached image") != nullptr;
+            }
+
+            // Multi-threaded embed_rows path (n >= 64 with threads == 2) must throw on main thread, never SIGABRT
+            eng->reset();
+            eng->images(&meta_im, 1);
+            std::vector<int32_t> long_prefix(68, 7);
+            long_prefix[0] = 3;
+            long_prefix[1] = 5;
+            long_prefix[2] = -1;
+            long_prefix[3] = -2;
+            long_prefix[4] = -3;
+            long_prefix[5] = -4;
+            try {
+                eng->eval(long_prefix.data(), (int) long_prefix.size(), true);
+            } catch (const std::runtime_error& e) {
+                null_input_mt_throws_ok = std::strstr(e.what(), "missing embeddings for uncached image") != nullptr;
+            }
+
+            // IMRoPE parity: prefill with real rows, then decode continuation with real rows vs metadata-only rows
+            eng->reset();
+            eng->images(&real_im, 1);
+            eng->eval(prefix.data(), (int) prefix.size(), false);
+            const std::vector<int32_t> cont = {11, 13, 17};
+            eng->eval(cont.data(), (int) cont.size(), true);
+            const std::vector<float> ref_logits(eng->logits(), eng->logits() + eng->n_vocab());
+
+            eng->reset();
+            eng->images(&real_im, 1);
+            eng->eval(prefix.data(), (int) prefix.size(), false);
+            eng->images(&meta_im, 1);
+            eng->eval(cont.data(), (int) cont.size(), true);
+            const std::vector<float> meta_logits(eng->logits(), eng->logits() + eng->n_vocab());
+
+            double max_diff = 0.0;
+            for (size_t i = 0; i < ref_logits.size(); ++i)
+                max_diff = std::max(max_diff, std::fabs((double) ref_logits[i] - (double) meta_logits[i]));
+            imrope_parity_ok = std::isfinite(max_diff) && max_diff < 1e-4;
+            if (!imrope_parity_ok)
+                std::fprintf(stderr, "  meta-only image IMRoPE parity failed: max_diff=%g\n", max_diff);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  meta-only image test threw: %s\n", e.what());
+        }
+        expect(meta_accept_ok, "Engine::images accepts rows == nullptr");
+        expect(meta_reject_bad_ok, "Engine::images rejects bad grid / out-of-order spans with rows == nullptr");
+        expect(null_input_throws_ok, "Engine::input throws on uncached rows == nullptr image");
+        expect(null_input_mt_throws_ok, "Engine::embed_rows(n>=64) throws catchable error on main thread (no SIGABRT)");
+        expect(imrope_parity_ok, "Qwen4 metadata-only historical image IMRoPE parity matches full rows");
+    }
+
     std::printf("%d checks, %d failed\n", checks, failed);
     return failed ? 1 : 0;
 }

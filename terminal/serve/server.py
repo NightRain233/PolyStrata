@@ -180,10 +180,13 @@ from serve.server_parts.end_tokens import (  # noqa: F401  (moved unchanged, fil
     end_token_ids,
 )
 from serve.server_parts.vision_shm import (
+    VisionMetaRef,
+    VisionMixedRef,
     VisionShmEntry,
     VisionShmIn,
     VisionShmRef,
     next_shm_name,
+    read_sve1_single_header,
     shm_available,
     shm_enabled,
     write_mixed_temporary,
@@ -2891,7 +2894,7 @@ class StrataEngine:
     # Process-local capability flags must come strictly from the restarted process's own INFO line,
     # never carried forward from a predecessor binary across restart().
     _RESTART_FRESH_INFO_KEYS = frozenset((
-        "ephemeral_prefill", "ephemeral_transactional", "all_cached", "think_budget",
+        "ephemeral_prefill", "ephemeral_transactional", "all_cached", "think_budget", "probe_prefix",
     ))
 
     @staticmethod
@@ -4835,11 +4838,68 @@ class StrataEngine:
     SOLO_AGAIN_MAX = 2      # how often a request left alone in a slot goes back to the solo path
     SOLO_AGAIN_MIN_LEFT = 32  # ... only with at least this many tokens still allowed (max_tokens)
 
+    def probe_prefix(self, ids: list[int], image_pad: int, img_meta: list[tuple[int, int, str]],
+                     cancel=None, timeout: float = 30.0, ctl_wait_s: float = 2.0) -> int | None:
+        """Read-only prefix KV-cache reach query (`PROBE_PREFIX`). Returns matched token count or None."""
+        if not self.alive() or not (self.info or {}).get("probe_prefix"):
+            return None
+        if not ids or not img_meta:
+            return None
+        if cancel is not None and cancel.is_set():
+            raise ClientGone()
+        meta_str = ",".join(f"{int(n)}:{int(nx)}:{k}" for n, nx, k in img_meta)
+        header = f"PROBE_PREFIX image_pad={int(image_pad)} img_meta={meta_str}"
+        ctl_deadline = time.monotonic() + max(0.05, float(ctl_wait_s))
+        try:
+            with self._exclusive_control(
+                busy_exc=GpuBusy, cancel=cancel, deadline=ctl_deadline, wake_solo=bool(self.batch),
+            ):
+                if not self.alive() or not (self.info or {}).get("probe_prefix"):
+                    return None
+                if cancel is not None and cancel.is_set():
+                    raise ClientGone()
+                proc0 = self.proc
+                lines_q = self.lines
+                self._send_tokens(header, ids, proc0=proc0)
+                resp_timeout = max(1.0, float(timeout))
+                deadline = time.monotonic() + resp_timeout
+                while True:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        if (self.proc is proc0 and not getattr(self, "ended", False)
+                                and (proc0 is None or proc0.poll() is None)):
+                            raise self._silent(f"the engine did not answer PROBE_PREFIX within {resp_timeout:.0f} s")
+                        return None
+                    try:
+                        line = lines_q.get(timeout=min(left, 0.5))
+                    except queue.Empty:
+                        if (self.proc is not proc0 or getattr(self, "ended", False)
+                                or (proc0 is not None and proc0.poll() is not None)):
+                            return None
+                        continue
+                    if line is None:
+                        return None
+                    text = line.strip()
+                    if text.startswith("PROBE "):
+                        parts = text.split()
+                        if len(parts) >= 2:
+                            try:
+                                return max(0, int(parts[1]))
+                            except ValueError:
+                                return None
+                        return None
+                    if text.startswith("ERR"):
+                        self._raise_if_fatal_gpu(text)
+                        return None
+        except (GpuBusy, QueueWaitExpired, EngineDied, EngineClosing, EngineSilent):
+            return None
+
     def _may_go_solo(self, left: int, times: int, embeddings) -> bool:
         """A request decoding in a slot that is alone now (no other slot busy, nobody waiting) goes back to the solo
         path with its MTP drafts: the engine continues it from the slot's sessions (its slot cache; INFO
         slot_cache=1).  STRATA_PARALLEL_SOLO=0 keeps it in the slot."""
-        if (embeddings or times >= self.SOLO_AGAIN_MAX or left < self.SOLO_AGAIN_MIN_LEFT or
+        allow_img_solo = bool((self.info or {}).get("probe_prefix"))
+        if ((embeddings and not allow_img_solo) or times >= self.SOLO_AGAIN_MAX or left < self.SOLO_AGAIN_MIN_LEFT or
                 not (self.info or {}).get("slot_cache") or os.environ.get("STRATA_PARALLEL_SOLO") == "0"):
             return False
         if self.slot_read and self._several_chats():        # its next turn is read in this slot: it stays
@@ -6120,6 +6180,9 @@ class StrataEngine:
                             if reused0 is None:
                                 reused0 = (self.last or {}).get("reused")
                             prompt, left = list(ids) + out, int(max_new) - len(out)
+                            # Keep `embeddings` intact on Solo return (already retained for the full request):
+                            # KV-cached images are already `meta:` from prepare(), while newly encoded or sliced
+                            # images remain safely available if the slot is evicted before Solo GENI resumes.
                             if bin_ok:
                                 prompt_bytes = self._encode_bin_tokens(prompt)
                                 cancel._strata_prompt_bytes = prompt_bytes
@@ -6189,6 +6252,8 @@ class StrataEngine:
             earlier_reads = yielded_legs[:-1] if ended_on_yield else yielded_legs
             if earlier_reads and isinstance(self.last, dict):
                 self.last = prefill_leg_stats(earlier_reads, self.last, len(ids))
+            if solo_again > 0 and isinstance(self.last, dict):
+                self.last = {**self.last, "solo_switches": solo_again}
             if holding:
                 self.ctl.release()
             if admit_wait:
@@ -6719,7 +6784,7 @@ class StrataEngine:
                     done = True
                     self._raise_if_fatal_gpu(line)
                     msg = line[4:].strip()
-                    if msg != "ephemeral_would_evict":
+                    if msg != "ephemeral_would_evict" and not msg.startswith("IMAGE_CACHE_MISS"):
                         self._swallow_trailing_done(lines_q)  # an engine that ended the request on ERR may still print its DONE
                     raise ValueError(msg)
         finally:
@@ -7243,6 +7308,7 @@ class Vision:
         self.stopped = True
         self.lock = threading.Lock()
         self.cache: dict[str, tuple[Path, int]] = {}
+        self.meta_cache: collections.OrderedDict[str, tuple[int, int, int]] = collections.OrderedDict()
         # opt-in (the vision section's "elastic": true, with the config's "vram_elastic"): the encoder starts with the
         # first picture and stops after elastic_idle_s without one; while it runs, the engine's expert cache keeps
         # elastic_mib of VRAM free for it (Service._vision_up / _vision_idle_down)
@@ -7527,7 +7593,8 @@ class Vision:
         except (ValueError, OSError):
             return False                                # encode() says what is wrong with it
 
-    def encode_cached_all(self, sources: list, cancel=None) -> list[tuple[Path | VisionShmEntry, int]] | None:
+    def encode_cached_all(self, sources: list, cancel=None, held_shm: list | None = None,
+                          held_temps: list | None = None) -> list[tuple[Path | VisionShmEntry, int]] | None:
         """Return cached (entry, tokens) for every picture of `sources` without starting the encoder or taking
         the engine turn, or None if any picture is not cached (or unreadable, so encode() reports the error)."""
         box = getattr(self, "max_size", None)
@@ -7548,7 +7615,10 @@ class Vision:
             out: list[tuple[Path | VisionShmEntry, int]] = []
             for k in keys:
                 self.cache[k] = self.cache.pop(k)       # keep LRU order fresh
-                out.append(self.cache[k])
+                obj, toks = self.cache[k]
+                if held_shm is not None and held_temps is not None:
+                    obj = self._retain_locked(obj, held_shm, held_temps, key16=k[:16])
+                out.append((obj, toks))
             return out
 
     def restart(self):
@@ -7800,6 +7870,99 @@ class Vision:
         im.save(out, format="PNG", compress_level=1)
         return out.getvalue()
 
+    META_CACHE_MAX = 10_000
+
+    @staticmethod
+    def _cache_max() -> int:
+        raw = os.environ.get("STRATA_VISION_CACHE_MAX")
+        if raw is None or not str(raw).strip():
+            return 64
+        try:
+            return max(1, int(str(raw).strip()))
+        except ValueError:
+            return 64
+
+    def _record_meta_locked(self, key16: str, out_obj, tokens: int) -> tuple[int, int, int] | None:
+        hdr = read_sve1_single_header(out_obj)
+        if hdr is None or hdr[0] != int(tokens):
+            return None
+        if isinstance(out_obj, VisionShmEntry):
+            out_obj.meta = hdr
+        mc = self.__dict__.setdefault("meta_cache", collections.OrderedDict())
+        mc[key16] = hdr
+        mc.move_to_end(key16)
+        while len(mc) > self.META_CACHE_MAX:
+            mc.popitem(last=False)
+        return hdr
+
+    def prepare_keys(self, sources: list, cancel=None) -> list[tuple[bytes, str, str]]:
+        """Load and normalize each source, returning `[(norm_bytes, key32, key16), ...]`."""
+        box = getattr(self, "max_size", None)
+        out: list[tuple[bytes, str, str]] = []
+        for src in sources:
+            if cancel is not None and cancel.is_set():
+                raise ClientGone()
+            raw = src if isinstance(src, bytes) else self.load(src)
+            data = self.normalize(raw, box) if box else self.normalize(raw)
+            key32 = hashlib.sha256(data).hexdigest()[:32]
+            out.append((data, key32, key32[:16]))
+        return out
+
+    def has_meta(self, source: str | bytes) -> bool:
+        """True if `source` is readable and its `(n, nx, ny)` grid is known in `meta_cache` or `cache`."""
+        raw = source if isinstance(source, bytes) else self.load(source)
+        box = getattr(self, "max_size", None)
+        data = self.normalize(raw, box) if box else self.normalize(raw)
+        key32 = hashlib.sha256(data).hexdigest()[:32]
+        return self.lookup_meta_entry(key32, key32[:16]) is not None
+
+    def lookup_meta_entry(self, key32: str, key16: str) -> tuple[int, int, int] | None:
+        """Return `(n, nx, ny)` from `meta_cache` (or populate it from `cache` SVE1 header), else None."""
+        with self.lock:
+            mc = self.__dict__.setdefault("meta_cache", collections.OrderedDict())
+            hit = mc.get(key16)
+            if hit is not None:
+                mc.move_to_end(key16)
+                return hit
+            self._ensure_dir()
+            cached = self.cache.get(key32)
+            if cached is not None:
+                return self._record_meta_locked(key16, cached[0], cached[1])
+            return None
+
+    def _stage_file_locked(self, src_path: Path, key16: str | None = None) -> Path:
+        prefix = key16 if key16 else src_path.stem[:16]
+        dst = self.dir / f"{prefix}-req-{uuid.uuid4().hex[:12]}.sve"
+        try:
+            os.link(src_path, dst)
+        except OSError:
+            shutil.copyfile(src_path, dst)
+        return dst
+
+    def _retain_locked(self, obj, held_shm: list, held_temps: list, key16: str | None = None):
+        """Pin an in-flight cache object while holding `self.lock` so concurrent eviction cannot close/unlink it."""
+        if isinstance(obj, VisionShmEntry):
+            obj.retain()
+            held_shm.append(obj)
+            return obj
+        staged = self._stage_file_locked(Path(obj), key16=key16)
+        held_temps.append(staged)
+        return staged
+
+    def lookup_emb_cached(self, key32: str, held_shm: list | None = None,
+                          held_temps: list | None = None) -> tuple[Path | VisionShmEntry, int] | None:
+        """Return `(entry_or_path, tokens)` from `self.cache` if resident, refreshing LRU.
+        When `held_shm` and `held_temps` are supplied, retains SHM / stages `.sve` under `self.lock`."""
+        with self.lock:
+            self._ensure_dir()
+            if key32 in self.cache:
+                self.cache[key32] = self.cache.pop(key32)
+                obj, toks = self.cache[key32]
+                if held_shm is not None and held_temps is not None:
+                    obj = self._retain_locked(obj, held_shm, held_temps, key16=key32[:16])
+                return (obj, toks)
+            return None
+
     def encode_all(self, sources: list, cancel=None) -> list[tuple[Path, int]]:
         """encode() for every image of one request: the files of this request's earlier images are never evicted to
         make room for a later one (#1072: with more than 64 unique images the first was deleted before the request
@@ -7811,6 +7974,11 @@ class Vision:
             out.append(self.encode(src, keep=[p for p, _ in out]))
         return out
 
+    def encode_prepared(self, data: bytes, key: str, keep=(), held_shm: list | None = None,
+                        held_temps: list | None = None) -> tuple[Path | VisionShmEntry, int]:
+        """Encode already-normalized bytes with precomputed 32-hex key."""
+        return self._encode_normalized(data, key, keep=keep, held_shm=held_shm, held_temps=held_temps)
+
     def encode(self, source: str | bytes, keep=()) -> tuple[Path | VisionShmEntry, int]:
         """-> (embeddings file or VisionShmEntry, number of image tokens).  `source`: what load() reads, or the
         image's bytes.  `keep`: objects/files the caller still needs (never evicted by this call)."""
@@ -7818,13 +7986,25 @@ class Vision:
         box = getattr(self, "max_size", None)
         data = self.normalize(raw, box) if box else self.normalize(raw)
         key = hashlib.sha256(data).hexdigest()[:32]
+        return self._encode_normalized(data, key, keep=keep)
+
+    def _encode_normalized(self, data: bytes, key: str, keep=(), held_shm: list | None = None,
+                           held_temps: list | None = None) -> tuple[Path | VisionShmEntry, int]:
         with self.lock:
             if self._ensure_dir() and self.alive():
                 self.restart()              # #5755: that reader's cwd is the removed folder, so the file written below is
                                             # invisible to it and every picture would fail until the server is restarted
             if key in self.cache:
                 self.cache[key] = self.cache.pop(key)                  # most recently used last
-                return self.cache[key]
+                out_obj, tokens = self.cache[key]
+                mc = self.__dict__.setdefault("meta_cache", collections.OrderedDict())
+                if key[:16] not in mc:
+                    self._record_meta_locked(key[:16], out_obj, tokens)
+                else:
+                    mc.move_to_end(key[:16])
+                if held_shm is not None and held_temps is not None:
+                    out_obj = self._retain_locked(out_obj, held_shm, held_temps, key16=key[:16])
+                return (out_obj, tokens)
             if self.proc is None or self.proc.stdin is None:           # an elastic encoder not started yet, or one that was unloaded
                 raise ValueError("the picture reader is not running")
             if getattr(self, "supports_shm", False) and shm_enabled() and shm_available():
@@ -7889,11 +8069,13 @@ class Vision:
                 tokens = int(line.split()[1])
                 out_obj = out
             self.cache[key] = (out_obj, tokens)
+            self._record_meta_locked(key[:16], out_obj, tokens)
             self.warn_if_over_limit(tokens)
+            cache_max = self._cache_max()
             held_ids = {id(p) for p in keep} | {id(out_obj)}
             held_strs = {str(p) for p in keep} | {str(out_obj)}
             for old in list(self.cache):                               # oldest first, but never one still in use
-                if len(self.cache) <= 64:
+                if len(self.cache) <= cache_max:
                     break
                 cand = self.cache[old][0]
                 if id(cand) not in held_ids and str(cand) not in held_strs:
@@ -7902,7 +8084,10 @@ class Vision:
                         evicted_obj.mark_evicted()
                     else:
                         evicted_obj.unlink(missing_ok=True)
-            return self.cache[key]
+            ret_obj, ret_toks = self.cache[key]
+            if held_shm is not None and held_temps is not None:
+                ret_obj = self._retain_locked(ret_obj, held_shm, held_temps, key16=key[:16])
+            return (ret_obj, ret_toks)
 
     def warn_if_over_limit(self, tokens: int) -> None:
         """I7: one picture that became more than 4 times the limit is logged with the numbers, so the next report has them (the reader's own
@@ -7946,6 +8131,8 @@ class Vision:
                 obj.mark_evicted()
         if hasattr(self, "cache"):
             self.cache.clear()
+        if hasattr(self, "meta_cache"):
+            self.meta_cache.clear()
         shutil.rmtree(self.dir, ignore_errors=True)
 
     def __del__(self):
@@ -12849,14 +13036,264 @@ class Service:
         finally:
             self.fifo.release()
 
+    def _concurrent_vision_encode_enabled(self) -> bool:
+        """Opt-in concurrent GPU vision encoding (`STRATA_VISION_CONCURRENT_ENCODE=1`).
+        Never active on macOS, elastic vision, or CPU-only vision."""
+        return (
+            os.environ.get("STRATA_VISION_CONCURRENT_ENCODE") == "1"
+            and sys.platform != "darwin"
+            and self.vision is not None
+            and not getattr(self.vision, "elastic", False)
+            and not getattr(self.vision, "cpu_only", False)
+        )
+
+    def _probe_prefix_supported(self) -> bool:
+        return (
+            bool((getattr(self.engine, "info", None) or {}).get("probe_prefix"))
+            and hasattr(self.engine, "probe_prefix")
+            and self.loaded()
+            and not getattr(self.engine, "starting", False)
+        )
+
+    def _probe_prefix_safe(self, ids: list[int], pad: int, img_meta: list[tuple[int, int, str]],
+                           cancel=None) -> int | None:
+        if not self._probe_prefix_supported():
+            return None
+        if not getattr(self.engine, "batch", 0):
+            with self._turn(cancel):
+                return self.engine.probe_prefix(ids, pad, img_meta, cancel=cancel)
+        return self.engine.probe_prefix(ids, pad, img_meta, cancel=cancel)
+
+    @staticmethod
+    def _release_held_vision(held_shm: list, held_temps: list) -> None:
+        for e in held_shm:
+            try:
+                e.release()
+            except Exception:  # noqa: BLE001
+                pass
+        held_shm.clear()
+        for p in held_temps:
+            try:
+                Path(p).unlink(missing_ok=True)
+            except OSError:
+                pass
+        held_temps.clear()
+
+    def _stage_file_for_mix(self, src_path: Path, key16: str | None = None) -> Path:
+        prefix = key16 if key16 else src_path.stem[:16]
+        dst = self.vision.dir / f"{prefix}-req-{uuid.uuid4().hex[:12]}.sve"
+        try:
+            os.link(src_path, dst)
+        except OSError:
+            shutil.copyfile(src_path, dst)
+        return dst
+
+    def _build_embeddings_ref(self, encoded: list, pad: int, keys: list[str] | None = None,
+                              held_temps: list[Path] | None = None):
+        """Build the request's embeddings object (`VisionMixedRef`, `VisionShmRef`, or temporary `.sve` Path)
+        and matching 16-hex `img_keys` list."""
+        engine_shm = bool((getattr(self.engine, "info", None) or {}).get("vision_shm")) and shm_enabled()
+        has_meta = any(isinstance(p, VisionMetaRef) for p, _ in encoded)
+        if keys is None:
+            keys = [
+                p.key16 if isinstance(p, (VisionShmEntry, VisionMetaRef)) else Path(p).stem[:16]
+                for p, _ in encoded
+            ]
+        if has_meta:
+            mix_items = []
+            owned_temps: list[Path] = []
+            transferred_from_held: set[Path] = set()
+            held_set = set(held_temps or ())
+            try:
+                for idx, (p, _) in enumerate(encoded):
+                    if isinstance(p, VisionMetaRef):
+                        mix_items.append(p)
+                    elif isinstance(p, VisionShmEntry):
+                        if engine_shm:
+                            mix_items.append(p)
+                        else:
+                            k16 = keys[idx] if idx < len(keys) else p.key16
+                            tmp = self.vision.dir / f"{k16}-req-{uuid.uuid4().hex[:12]}.sve"
+                            try:
+                                write_mixed_temporary(tmp, [p])
+                            except BaseException:
+                                try:
+                                    tmp.unlink(missing_ok=True)
+                                except OSError:
+                                    pass
+                                raise
+                            owned_temps.append(tmp)
+                            mix_items.append(tmp)
+                    else:
+                        pp = Path(p)
+                        if pp in held_set:
+                            # Already staged under vision.lock; transfer ownership to VisionMixedRef on success.
+                            transferred_from_held.add(pp)
+                            owned_temps.append(pp)
+                            mix_items.append(pp)
+                        else:
+                            k16 = keys[idx] if idx < len(keys) else None
+                            staged = self._stage_file_for_mix(pp, key16=k16)
+                            owned_temps.append(staged)
+                            mix_items.append(staged)
+                ref = VisionMixedRef(mix_items, temp_files=owned_temps)
+                if held_temps is not None and transferred_from_held:
+                    held_temps[:] = [p for p in held_temps if p not in transferred_from_held]
+                return ref, list(keys)
+            except BaseException:
+                # Only unlink newly created temps here; VisionMixedRef.__init__ unlinks owned_temps if it failed,
+                # and caller's finally unlinks anything remaining in held_temps.
+                for tf in owned_temps:
+                    if tf not in transferred_from_held:
+                        try:
+                            tf.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                raise
+        all_shm = all(isinstance(p, VisionShmEntry) for p, _ in encoded)
+        if engine_shm and all_shm:
+            return VisionShmRef([p for p, _ in encoded]), [p.key16 for p, _ in encoded]
+        total_bytes = sum(p.nbytes if isinstance(p, VisionShmEntry) else Path(p).stat().st_size for p, _ in encoded)
+        combined = combined_embeddings_path(self.vision.dir, total_bytes)
+        try:
+            if any(isinstance(p, VisionShmEntry) for p, _ in encoded):
+                write_mixed_temporary(combined, [p for p, _ in encoded])
+            else:
+                write_temporary(combined, [p for p, _ in encoded])
+        except BaseException:
+            try:
+                combined.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        return combined, list(keys)
+
+    def _encode_vision_items(self, norm_items: list[tuple[bytes, str, str]], indices: list[int],
+                             keep_objs: list, cancel, telemetry: dict,
+                             holding_fifo: bool = False,
+                             held_shm: list | None = None, held_temps: list | None = None) -> dict[int, tuple]:
+        """Encode only `indices` of `norm_items`, respecting quiesce / concurrent-encode rules."""
+        if not indices:
+            return {}
+        concurrent = self._concurrent_vision_encode_enabled()
+        use_quiesce = (not concurrent) and (not getattr(self.vision, "cpu_only", False))
+        # Honor monkeypatched/overridden encode_all in tests; use encode_prepared for default Vision to avoid re-hashing.
+        use_prepared = (
+            hasattr(self.vision, "encode_prepared")
+            and type(self.vision).encode_all is Vision.encode_all
+            and "encode_all" not in getattr(self.vision, "__dict__", {})
+        )
+
+        def _do_encode() -> dict[int, tuple]:
+            out_map: dict[int, tuple] = {}
+            if use_prepared:
+                kept = list(keep_objs)
+                for idx in indices:
+                    if cancel is not None and cancel.is_set():
+                        raise ClientGone()
+                    data, key32, _ = norm_items[idx]
+                    res = self.vision.encode_prepared(
+                        data, key32, keep=kept, held_shm=held_shm, held_temps=held_temps,
+                    )
+                    out_map[idx] = res
+                    kept.append(res[0])
+            else:
+                sub_sources = [norm_items[idx][0] for idx in indices]
+                enc = (self.vision.encode_all(sub_sources, cancel) if hasattr(self.vision, "encode_all")
+                       else [self.vision.encode(src) for src in sub_sources])
+                for idx, res in zip(indices, enc):
+                    obj = res[0]
+                    if held_shm is not None and isinstance(obj, VisionShmEntry):
+                        obj.retain()
+                        held_shm.append(obj)
+                    out_map[idx] = res
+            return out_map
+
+        if concurrent:
+            if hasattr(self.vision, "alive") and not self.vision.alive():
+                turn_ctx = contextlib.nullcontext() if holding_fifo else self._turn(cancel)
+                with turn_ctx:
+                    if not self.vision.alive():
+                        self._vision_up(cancel)
+            try:
+                return _do_encode()
+            finally:
+                self.last_image_at = time.time()
+
+        self.warm_stop.set()
+        turn_ctx = contextlib.nullcontext() if holding_fifo else self._turn(cancel)
+        with turn_ctx:
+            q_t0 = time.perf_counter() if use_quiesce else None
+            quiesce_ctx = self._quiesce_batch(cancel) if use_quiesce else contextlib.nullcontext()
+            with quiesce_ctx:
+                if q_t0 is not None:
+                    telemetry["quiesce_ms"] = telemetry.get("quiesce_ms", 0.0) + (time.perf_counter() - q_t0) * 1000.0
+                try:
+                    need_up = not all(
+                        self.vision.lookup_emb_cached(norm_items[idx][1]) is not None
+                        for idx in indices
+                    ) if hasattr(self.vision, "lookup_emb_cached") else True
+                    if need_up:
+                        self._vision_up(cancel)
+                    try:
+                        return _do_encode()
+                    finally:
+                        self.last_image_at = time.time()
+                finally:
+                    self._vision_release_after_encode()
+
+    def _materialize_full_embeddings(self, lazy_fallback: dict, cancel, telemetry: dict,
+                                     holding_fifo: bool = False):
+        """Race fallback for ERR IMAGE_CACHE_MISS: encode any metadata-only images and rebuild full embeddings."""
+        t0 = time.perf_counter()
+        norm_items = lazy_fallback["norm_items"]
+        pad = lazy_fallback["pad"]
+        metas = lazy_fallback["metas"]
+        encoded: list = [None] * len(norm_items)
+        missing: list[int] = []
+        keep_objs: list = []
+        held_shm: list[VisionShmEntry] = []
+        held_temps: list[Path] = []
+        try:
+            for k, (_, key32, _) in enumerate(norm_items):
+                hit = (
+                    self.vision.lookup_emb_cached(key32, held_shm=held_shm, held_temps=held_temps)
+                    if hasattr(self.vision, "lookup_emb_cached") else None
+                )
+                if hit is not None:
+                    encoded[k] = hit
+                    keep_objs.append(hit[0])
+                    telemetry["vision_hit"] = telemetry.get("vision_hit", 0) + 1
+                else:
+                    missing.append(k)
+            if missing:
+                fresh = self._encode_vision_items(
+                    norm_items, missing, keep_objs, cancel, telemetry,
+                    holding_fifo=holding_fifo, held_shm=held_shm, held_temps=held_temps,
+                )
+                for idx, res in fresh.items():
+                    encoded[idx] = res
+                telemetry["vision_miss"] = telemetry.get("vision_miss", 0) + len(missing)
+            telemetry["vision_ms"] = telemetry.get("vision_ms", 0.0) + (time.perf_counter() - t0) * 1000.0
+            emb_ref, _ = self._build_embeddings_ref(
+                encoded, pad, keys=[it[2] for it in norm_items],
+                held_temps=held_temps,
+            )
+            return emb_ref
+        finally:
+            self._release_held_vision(held_shm, held_temps)
+
     def _note_unreadable_tool_images(self, messages, cancel=None):
         """A picture a tool returned (Claude Code's Read of an image file) that this server cannot read - it has no
         image encoder, or the encoder refuses that picture - becomes a short note in its place instead of a 400.
         Clients resend the whole history every turn, so one unreadable tool picture would fail every later request of
         the conversation; a picture the user sends keeps the 400.  A picture that encodes stays in the cache, so the
         prompt's own encode below finds it."""
+        telemetry = getattr(self.embeddings, "telemetry", None)
+        encoded_keys_out = getattr(self.embeddings, "tool_encoded_keys", None)
         fetched = {}                     # a URL's bytes, so prepare() does not download the same picture again
         uncached: list[tuple[list, int, str | bytes]] = []
+        probe_ok = self._probe_prefix_supported()
         for m in messages:
             content = m.get("content")
             if m.get("role") != "tool" or not isinstance(content, list):
@@ -12880,6 +13317,10 @@ class Service:
                                 if hasattr(self.vision, "encode_cached_all")
                                 else (hasattr(self.vision, "all_cached") and self.vision.all_cached([src]))
                             )
+                            if not cached_hit and probe_ok and hasattr(self.vision, "has_meta"):
+                                # Readable + previously encoded: defer to prepare()'s PROBE_PREFIX check
+                                # so KV-cached historical tool images are not re-encoded after emb_cache eviction.
+                                cached_hit = self.vision.has_meta(src)
                             if not cached_hit:
                                 uncached.append((content, n, src))
                         else:
@@ -12893,25 +13334,67 @@ class Service:
                     print(f"[strata] a picture a tool returned was left out of the prompt: {why}", flush=True)
                     content[n] = {"type": "text", "text": f"[image omitted: {why}]"}
         if uncached:
-            with self._turn(cancel):  # the encoder takes its turn with the requests (see below)
-                use_quiesce = not getattr(self.vision, "cpu_only", False)
-                quiesce_ctx = self._quiesce_batch(cancel) if use_quiesce else contextlib.nullcontext()
-                with quiesce_ctx:
+            t0 = time.perf_counter()
+
+            def _record_tool_encoded(src_item) -> None:
+                if telemetry is not None:
+                    telemetry["vision_miss"] = telemetry.get("vision_miss", 0) + 1
+                if encoded_keys_out is not None:
                     try:
-                        for content, n, src in uncached:
-                            if cancel is not None and cancel.is_set():
-                                raise ClientGone()
+                        raw_b = src_item if isinstance(src_item, bytes) else Vision.load(src_item)
+                        box = getattr(self.vision, "max_size", None)
+                        norm_b = Vision.normalize(raw_b, box) if box else Vision.normalize(raw_b)
+                        encoded_keys_out.add(hashlib.sha256(norm_b).hexdigest()[:32])
+                    except (ValueError, OSError):
+                        pass
+
+            concurrent = self._concurrent_vision_encode_enabled()
+            use_quiesce = (not concurrent) and (not getattr(self.vision, "cpu_only", False))
+            try:
+                if concurrent:
+                    if hasattr(self.vision, "alive") and not self.vision.alive():
+                        with self._turn(cancel):
+                            if not self.vision.alive():
+                                self._vision_up(cancel)
+                    for content, n, src in uncached:
+                        if cancel is not None and cancel.is_set():
+                            raise ClientGone()
+                        try:
+                            self.vision.encode(src)
+                            _record_tool_encoded(src)
+                        except ModelBusy:
+                            raise
+                        except (ValueError, OSError, RuntimeError) as e:
+                            print(f"[strata] a picture a tool returned was left out of the prompt: {e}", flush=True)
+                            content[n] = {"type": "text", "text": f"[image omitted: {e}]"}
+                else:
+                    with self._turn(cancel):  # the encoder takes its turn with the requests (see below)
+                        q_t0 = time.perf_counter() if use_quiesce else None
+                        quiesce_ctx = self._quiesce_batch(cancel) if use_quiesce else contextlib.nullcontext()
+                        with quiesce_ctx:
+                            if q_t0 is not None and telemetry is not None:
+                                telemetry["quiesce_ms"] = telemetry.get("quiesce_ms", 0.0) + (
+                                    time.perf_counter() - q_t0
+                                ) * 1000.0
                             try:
-                                if not (hasattr(self.vision, "all_cached") and self.vision.all_cached([src])):
-                                    self._vision_up(cancel)   # an elastic encoder is not running until a picture needs it
-                                self.vision.encode(src)
-                            except ModelBusy:
-                                raise
-                            except (ValueError, OSError, RuntimeError) as e:    # RuntimeError: the encoder did not start
-                                print(f"[strata] a picture a tool returned was left out of the prompt: {e}", flush=True)
-                                content[n] = {"type": "text", "text": f"[image omitted: {e}]"}
-                    finally:
-                        self._vision_release_after_encode()
+                                for content, n, src in uncached:
+                                    if cancel is not None and cancel.is_set():
+                                        raise ClientGone()
+                                    try:
+                                        if not (hasattr(self.vision, "all_cached") and self.vision.all_cached([src])):
+                                            self._vision_up(cancel)   # an elastic encoder is not running until a picture needs it
+                                        self.vision.encode(src)
+                                        _record_tool_encoded(src)
+                                    except ModelBusy:
+                                        raise
+                                    except (ValueError, OSError, RuntimeError) as e:    # RuntimeError: the encoder did not start
+                                        print(f"[strata] a picture a tool returned was left out of the prompt: {e}", flush=True)
+                                        content[n] = {"type": "text", "text": f"[image omitted: {e}]"}
+                            finally:
+                                self._vision_release_after_encode()
+            finally:
+                if telemetry is not None:
+                    telemetry["vision_ms"] = telemetry.get("vision_ms", 0.0) + (time.perf_counter() - t0) * 1000.0
         return fetched
 
     def drop_oldest_turns(self, messages, tools, kwargs, ids, max_new):
@@ -12985,6 +13468,16 @@ class Service:
         # `cancel` (#1999): set when the client hangs up; the downloads, the wait for the turn and the encodes stop
         # between pictures and raise ClientGone
         self.embeddings.recovery_rerender = None
+        vision_telemetry = {
+            "vision_ms": 0.0,
+            "vision_hit": 0,
+            "vision_miss": 0,
+            "vision_kv_skip": 0,
+            "quiesce_ms": 0.0,
+        }
+        self.embeddings.telemetry = vision_telemetry
+        tool_encoded_keys: set[str] = set()
+        self.embeddings.tool_encoded_keys = tool_encoded_keys
         # Cached tool images are references in browser history, never arbitrary file paths or huge base64 strings.
         for message in messages:
             for part in message.get("content", []) if isinstance(message.get("content"), list) else []:
@@ -13050,6 +13543,7 @@ class Service:
             truncated = len(ids) != prev_len
         self.embeddings.path = None
         self.embeddings.keys = None
+        self.embeddings.lazy_fallback = None
         self.embeddings.hy4 = self._drop_hy4_images(getattr(self.embeddings, "hy4", None))      # an earlier pass of this request left its files: gone first
         if images and self.hy4:                                       # Hy4-Flash: the engine reads the pictures itself (INFO images=1); never the separate picture reader
             if (getattr(self.engine, "info", None) or {}).get("images") != 1:
@@ -13059,170 +13553,297 @@ class Service:
             self.embeddings.hy4 = hy4_kind.write_images(
                 images, lambda s: fetched[s] if s in fetched else Vision.load(s), Vision.normalize, cancel)
             images = []
-        if images:
-            if self.offline and any(src.startswith(("http://", "https://")) for src in images):
-                raise ValueError("offline mode cannot download an image URL; send a data: image instead")
-            if self.vision is None:
-                raise ValueError("this server was started without the vision encoder (run setup again and choose "
-                                 "'vision'), so it cannot read images")
-            mark, before, around = self.image_marks
+        norm_items = None
+        img_metas = None
+        held_shm: list[VisionShmEntry] = []
+        held_temps: list[Path] = []
+        try:
+            if images:
+                if self.offline and any(src.startswith(("http://", "https://")) for src in images):
+                    raise ValueError("offline mode cannot download an image URL; send a data: image instead")
+                if self.vision is None:
+                    raise ValueError("this server was started without the vision encoder (run setup again and choose "
+                                     "'vision'), so it cannot read images")
+                mark, before, around = self.image_marks
 
-            def one(text):
-                return self.tok.encode(text, parse_special=True)[0]
+                def one(text):
+                    return self.tok.encode(text, parse_special=True)[0]
 
-            pad, start = one(mark), one(before) if before else None
-            # An image URL is downloaded first, outside the FIFO: under it, a slow server held every other request
-            # for as long as urlopen waited.
-            def fetch(src):
-                if cancel is not None and cancel.is_set():
-                    raise ClientGone()
-                return fetched[src] if src in fetched else Vision.download(src) \
-                    if src.startswith(("http://", "https://")) else src
-            images = [fetch(src) for src in images]
-        if images:                                      # (pad and start are the model's own marks, from image_marks above)
-            # Fast path when every image is already cached (e.g. multi-turn history or repeated images):
-            # no GPU encoder work or VRAM resize is needed, so never stall on active --batch text slots.
-            encoded = None
-            if hasattr(self.vision, "encode_cached_all"):
-                encoded = self.vision.encode_cached_all(images, cancel)
-            elif hasattr(self.vision, "all_cached") and self.vision.all_cached(images):
-                try:
-                    encoded = (self.vision.encode_all(images, cancel) if hasattr(self.vision, "encode_all")
-                               else [self.vision.encode(src) for src in images])
-                except ValueError:
+                pad, start = one(mark), one(before) if before else None
+                # An image URL is downloaded first, outside the FIFO: under it, a slow server held every other request
+                # for as long as urlopen waited.
+                def fetch(src):
+                    if cancel is not None and cancel.is_set():
+                        raise ClientGone()
+                    return fetched[src] if src in fetched else Vision.download(src) \
+                        if src.startswith(("http://", "https://")) else src
+                images = [fetch(src) for src in images]
+            if images:                                      # (pad and start are the model's own marks, from image_marks above)
+                vision_t0 = time.perf_counter()
+                literal = self.tok.encode(mark, parse_special=False)
+                begin, end = ([one(around[0])], [one(around[1])]) if around else ([], [])
+
+                def expand_pads(token_counts: list[int]) -> tuple[list[int], list[tuple[int, int]]]:
+                    out_ids: list[int] = []
+                    spans: list[tuple[int, int]] = []
+                    k = 0
+                    for j, t in enumerate(ids):
+                        if t == pad and (k < len(token_counts) if start is None else j > 0 and ids[j - 1] == start):
+                            if k == len(token_counts):
+                                raise ValueError("the prompt and its images do not match")
+                            out_ids += begin
+                            at = len(out_ids)
+                            cnt = int(token_counts[k])
+                            out_ids += [pad] * cnt
+                            spans.append((at, cnt))
+                            out_ids += end
+                            k += 1
+                        elif t == pad:
+                            out_ids += literal
+                        else:
+                            out_ids.append(t)
+                    if k != len(token_counts):
+                        raise ValueError("the prompt and its images do not match")
+                    return out_ids, spans
+
+                probe_ok = self._probe_prefix_supported()
+                supports_meta_flow = (
+                    hasattr(self.vision, "prepare_keys")
+                    and hasattr(self.vision, "lookup_meta_entry")
+                    and hasattr(self.vision, "lookup_emb_cached")
+                )
+                if probe_ok and supports_meta_flow:
+                    norm_items = self.vision.prepare_keys(images, cancel)
+                    img_metas = [self.vision.lookup_meta_entry(k32, k16) for _, k32, k16 in norm_items]
+                    encoded: list = [None] * len(norm_items)
+                    # Phase 1: encode only images with unknown grid metadata (brand-new images never seen before).
+                    unknown_idx = [k for k, m in enumerate(img_metas) if m is None]
+                    if unknown_idx:
+                        fresh_u = self._encode_vision_items(
+                            norm_items, unknown_idx, [], cancel, vision_telemetry,
+                            held_shm=held_shm, held_temps=held_temps,
+                        )
+                        for idx, res in fresh_u.items():
+                            encoded[idx] = res
+                            img_metas[idx] = self.vision.lookup_meta_entry(norm_items[idx][1], norm_items[idx][2])
+                        vision_telemetry["vision_miss"] += len(unknown_idx)
+                    if all(m is not None for m in img_metas):
+                        # Phase 2: every image's (n, nx) is known -> probe engine KV cache to skip historical images!
+                        expanded_ids, spans = expand_pads([m[0] for m in img_metas])
+                        if any(e is None for e in encoded):
+                            probe_meta = [(img_metas[k][0], img_metas[k][1], norm_items[k][2])
+                                          for k in range(len(norm_items))]
+                            resume_pos = self._probe_prefix_safe(expanded_ids, pad, probe_meta, cancel=cancel)
+                            if resume_pos is None:
+                                resume_pos = 0
+                            missing_idx: list[int] = []
+                            keep_objs: list = [e[0] for e in encoded if e is not None]
+                            for k in range(len(norm_items)):
+                                if encoded[k] is not None:
+                                    continue
+                                at, cnt = spans[k]
+                                if at + cnt <= resume_pos:
+                                    encoded[k] = (
+                                        VisionMetaRef(norm_items[k][2], cnt, img_metas[k][1], img_metas[k][2]),
+                                        cnt,
+                                    )
+                                    vision_telemetry["vision_kv_skip"] += 1
+                                else:
+                                    hit = self.vision.lookup_emb_cached(
+                                        norm_items[k][1], held_shm=held_shm, held_temps=held_temps,
+                                    )
+                                    if hit is not None:
+                                        encoded[k] = hit
+                                        keep_objs.append(hit[0])
+                                        if norm_items[k][1] not in tool_encoded_keys:
+                                            vision_telemetry["vision_hit"] += 1
+                                    else:
+                                        missing_idx.append(k)
+                            if missing_idx:
+                                fresh_m = self._encode_vision_items(
+                                    norm_items, missing_idx, keep_objs, cancel, vision_telemetry,
+                                    held_shm=held_shm, held_temps=held_temps,
+                                )
+                                for idx, res in fresh_m.items():
+                                    encoded[idx] = res
+                                vision_telemetry["vision_miss"] += len(missing_idx)
+                            else:
+                                self.last_image_at = time.time()
+                        ids = expanded_ids
+                    else:
+                        # Multi-record / non-single-SVE1 image: encode remaining items without meta skipping.
+                        rem_idx = [k for k, e in enumerate(encoded) if e is None]
+                        keep_objs = [e[0] for e in encoded if e is not None]
+                        miss_rem: list[int] = []
+                        for k in rem_idx:
+                            hit = self.vision.lookup_emb_cached(
+                                norm_items[k][1], held_shm=held_shm, held_temps=held_temps,
+                            )
+                            if hit is not None:
+                                encoded[k] = hit
+                                keep_objs.append(hit[0])
+                                if norm_items[k][1] not in tool_encoded_keys:
+                                    vision_telemetry["vision_hit"] += 1
+                            else:
+                                miss_rem.append(k)
+                        if miss_rem:
+                            fresh_r = self._encode_vision_items(
+                                norm_items, miss_rem, keep_objs, cancel, vision_telemetry,
+                                held_shm=held_shm, held_temps=held_temps,
+                            )
+                            for idx, res in fresh_r.items():
+                                encoded[idx] = res
+                            vision_telemetry["vision_miss"] += len(miss_rem)
+                        else:
+                            self.last_image_at = time.time()
+                        ids, _ = expand_pads([e[1] for e in encoded])
+                else:
+                    # Fast path when every image is already cached (e.g. multi-turn history or repeated images):
+                    # no GPU encoder work or VRAM resize is needed, so never stall on active --batch text slots.
                     encoded = None
-            if encoded is not None:
-                self.last_image_at = time.time()
-            else:
-                # Encode only while the engine is idle: the engine and the image encoder (a separate process) must not
-                # run on the GPU at the same time - an encode during a running request left that request stuck at
-                # "reading the prompt" with CPU and GPU busy, for good (reproduced).  So encoding takes its turn in the
-                # same FIFO as the requests.
-                self.warm_stop.set()
-                with self._turn(cancel):
-                    use_quiesce = not getattr(self.vision, "cpu_only", False)
-                    quiesce_ctx = self._quiesce_batch(cancel) if use_quiesce else contextlib.nullcontext()
-                    with quiesce_ctx:
+                    if hasattr(self.vision, "encode_cached_all"):
+                        real_cached_all = (
+                            type(self.vision).encode_cached_all is Vision.encode_cached_all
+                            and "encode_cached_all" not in getattr(self.vision, "__dict__", {})
+                        )
+                        encoded = (
+                            self.vision.encode_cached_all(images, cancel, held_shm=held_shm, held_temps=held_temps)
+                            if real_cached_all else self.vision.encode_cached_all(images, cancel)
+                        )
+                    elif hasattr(self.vision, "all_cached") and self.vision.all_cached(images):
                         try:
-                            if not (hasattr(self.vision, "all_cached") and self.vision.all_cached(images)):
-                                self._vision_up(cancel)
+                            encoded = (self.vision.encode_all(images, cancel) if hasattr(self.vision, "encode_all")
+                                       else [self.vision.encode(src) for src in images])
+                        except ValueError:
+                            encoded = None
+                    if encoded is not None:
+                        self.last_image_at = time.time()
+                        already_tool = 0
+                        if tool_encoded_keys and hasattr(self.vision, "prepare_keys"):
+                            try:
+                                already_tool = sum(
+                                    1 for _, k32, _ in self.vision.prepare_keys(images, cancel)
+                                    if k32 in tool_encoded_keys
+                                )
+                            except (ValueError, OSError):
+                                already_tool = 0
+                        vision_telemetry["vision_hit"] += max(0, len(encoded) - already_tool)
+                    else:
+                        # Encode only while the engine is idle unless opt-in concurrent vision encoding is active.
+                        concurrent = self._concurrent_vision_encode_enabled()
+                        use_quiesce = (not concurrent) and (not getattr(self.vision, "cpu_only", False))
+                        if concurrent:
+                            if hasattr(self.vision, "alive") and not self.vision.alive():
+                                with self._turn(cancel):
+                                    if not self.vision.alive():
+                                        self._vision_up(cancel)
                             try:
                                 encoded = (self.vision.encode_all(images, cancel) if hasattr(self.vision, "encode_all")
                                            else [self.vision.encode(src) for src in images])
                             finally:
                                 self.last_image_at = time.time()
-                        finally:
-                            self._vision_release_after_encode()
-            # one <|image_pad|> per image -> one per image token.  Only the markers the template writes for an image
-            # (right after <|vision_start|>) are images: the same text inside a message (an agent reading these docs,
-            # #150) is kept as plain text, or it took an image's place and the counts no longer matched.  A template
-            # that writes the marker alone (Gemma 4's) leaves nothing to tell the two by: the first ones are the
-            # images, and the model's own tokens go around each image's rows here, as llama.cpp puts them.
-            literal = self.tok.encode(mark, parse_special=False)
-            begin, end = ([one(around[0])], [one(around[1])]) if around else ([], [])
-            out, k = [], 0
-            for j, t in enumerate(ids):
-                if t == pad and (k < len(encoded) if start is None else j > 0 and ids[j - 1] == start):
-                    # more pairs than images: text parts that cut both markers apart (the literal marks keep whole ones text)
-                    if k == len(encoded):
-                        raise ValueError("the prompt and its images do not match")
-                    out += begin + [pad] * encoded[k][1] + end
-                    k += 1
-                elif t == pad:
-                    out += literal
-                else:
-                    out.append(t)
-            if k != len(encoded):
-                raise ValueError("the prompt and its images do not match")
-            ids = out
-        ctx = self.engine.max_context
-        if ctx <= 0:
-            if getattr(self.engine, "starting", False):   # #344: (re)starting, not a prompt that is too long
-                raise EngineStarting("the engine is starting (a minute or two); try again shortly")
-            # a failed restart leaves max_context 0: check against the last known context, so the request reaches
-            # run() - which starts the engine again - instead of failing with "exceeds the context (0)" forever
-            ctx = getattr(self.engine, "known_ctx", 0)
+                        else:
+                            self.warm_stop.set()
+                            with self._turn(cancel):
+                                q_t0 = time.perf_counter() if use_quiesce else None
+                                quiesce_ctx = self._quiesce_batch(cancel) if use_quiesce else contextlib.nullcontext()
+                                with quiesce_ctx:
+                                    if q_t0 is not None:
+                                        vision_telemetry["quiesce_ms"] += (time.perf_counter() - q_t0) * 1000.0
+                                    try:
+                                        if not (hasattr(self.vision, "all_cached") and self.vision.all_cached(images)):
+                                            self._vision_up(cancel)
+                                        try:
+                                            encoded = (self.vision.encode_all(images, cancel)
+                                                       if hasattr(self.vision, "encode_all")
+                                                       else [self.vision.encode(src) for src in images])
+                                        finally:
+                                            self.last_image_at = time.time()
+                                    finally:
+                                        self._vision_release_after_encode()
+                        vision_telemetry["vision_miss"] += len(encoded)
+                    ids, _ = expand_pads([e[1] for e in encoded])
+                vision_telemetry["vision_ms"] += (time.perf_counter() - vision_t0) * 1000.0
+            ctx = self.engine.max_context
             if ctx <= 0:
-                raise EngineStarting("the engine is starting (a minute or two); try again shortly")
-        pin_spec = parse_strata_pin(req) if isinstance(req, dict) else None
-        pin_prefill_only = False
-        if pin_spec is not None and isinstance(req, dict):
-            limit_new = token_limit(req.get("max_completion_tokens"), "max_completion_tokens")
-            limit_old = token_limit(req.get("max_tokens"), "max_tokens")
-            explicit_zero = (limit_new == 0) or (limit_new is None and limit_old == 0)
-            pin_prefill_only = (
-                (pin_spec["resident"] == "cache")
-                or (pin_spec["prefill_only"] is True)
-                or (pin_spec["prefill_only"] is None and explicit_zero)
-            )
-            prefix_ids = self.resolve_pin_prefix(messages, tools, kwargs, ids, anchor=pin_spec["anchor"],
-                                                 has_images=bool(images))
-            req["_strata_pin_resolved"] = {**pin_spec, "prefill_only": pin_prefill_only, "prefix_ids": prefix_ids}
-            if pin_prefill_only:
-                if len(prefix_ids) > ctx:
+                if getattr(self.engine, "starting", False):   # #344: (re)starting, not a prompt that is too long
+                    raise EngineStarting("the engine is starting (a minute or two); try again shortly")
+                # a failed restart leaves max_context 0: check against the last known context, so the request reaches
+                # run() - which starts the engine again - instead of failing with "exceeds the context (0)" forever
+                ctx = getattr(self.engine, "known_ctx", 0)
+                if ctx <= 0:
+                    raise EngineStarting("the engine is starting (a minute or two); try again shortly")
+            pin_spec = parse_strata_pin(req) if isinstance(req, dict) else None
+            pin_prefill_only = False
+            if pin_spec is not None and isinstance(req, dict):
+                limit_new = token_limit(req.get("max_completion_tokens"), "max_completion_tokens")
+                limit_old = token_limit(req.get("max_tokens"), "max_tokens")
+                explicit_zero = (limit_new == 0) or (limit_new is None and limit_old == 0)
+                pin_prefill_only = (
+                    (pin_spec["resident"] == "cache")
+                    or (pin_spec["prefill_only"] is True)
+                    or (pin_spec["prefill_only"] is None and explicit_zero)
+                )
+                prefix_ids = self.resolve_pin_prefix(messages, tools, kwargs, ids, anchor=pin_spec["anchor"],
+                                                     has_images=bool(images))
+                req["_strata_pin_resolved"] = {**pin_spec, "prefill_only": pin_prefill_only, "prefix_ids": prefix_ids}
+                if pin_prefill_only:
+                    if len(prefix_ids) > ctx:
+                        self.forget_prompt(encoded_ids)
+                        raise ContextOverflow("request exceeds the context window: "
+                                              f"pinned prefix ({len(prefix_ids)} tokens) exceeds context ({ctx})",
+                                              prompt=len(prefix_ids), context=ctx)
+                    return ids, thinking_on, 0
+            room = ctx - CTX_SLACK - len(ids)
+            fit = self.fit_max_tokens or self.drop_oldest
+            if max_new is None or max_new <= 0 or (fit and room < 1):
+                if room < 1:
+                    # A prompt refused for the context is not kept (#567): the client cannot resend it unchanged.  The
+                    # other refusals (engine starting, images) keep it: the same prompt comes back and its encode is reused.
                     self.forget_prompt(encoded_ids)
                     raise ContextOverflow("request exceeds the context window: "
-                                          f"pinned prefix ({len(prefix_ids)} tokens) exceeds context ({ctx})",
-                                          prompt=len(prefix_ids), context=ctx)
-                return ids, thinking_on, 0
-        room = ctx - CTX_SLACK - len(ids)
-        fit = self.fit_max_tokens or self.drop_oldest
-        if max_new is None or max_new <= 0 or (fit and room < 1):
-            if room < 1:
-                # A prompt refused for the context is not kept (#567): the client cannot resend it unchanged.  The
-                # other refusals (engine starting, images) keep it: the same prompt comes back and its encode is reused.
-                self.forget_prompt(encoded_ids)
-                raise ContextOverflow("request exceeds the context window: "
-                                      f"prompt ({len(ids)} tokens) leaves no room to answer in the context "
-                                      f"({ctx}); requests are never truncated", prompt=len(ids), context=ctx)
-            max_new = room
-        elif max_new > room:
-            floor = fit_floor(ctx)
-            if fit and room < floor:
-                # #5924: a clamp to a few hundred tokens left a thinking model no room to answer (or to write a tool
-                # call); agents resent the turn and wrote the same truncated sentence again and again.  The context is
-                # all but full: a 400 that says so makes the client compact (Claude Code reads "prompt is too long").
-                self.forget_prompt(encoded_ids)
-                raise ContextOverflow("request exceeds the context window: "
-                                      f"the prompt ({len(ids)} tokens) leaves {max(0, room)} of the {ctx}-token "
-                                      f"context, fewer than the {floor} an answer needs; PolyStrata never truncates "
-                                      f"requests. Shorten the conversation, or send max_tokens {max(0, room)} or less",
-                                      prompt=len(ids), context=ctx, max_new=max_new, min_room=floor)
-            if not fit:
-                self.forget_prompt(encoded_ids)
-                raise ContextOverflow("request exceeds the context window: "
-                                      f"prompt ({len(ids)} tokens) + max tokens ({max_new}) exceeds the context "
-                                      f"({ctx}); requests are never truncated. Send a smaller "
-                                      f"max_tokens (at most {max(0, room)} here), or add \"fit_max_tokens\": true to the "
-                                      "model's strata-<model>.json to shorten it to the room left (#545)",
-                                      prompt=len(ids), context=ctx, max_new=max_new)
-            print(f"[strata] max_tokens {max_new} shortened to {max(1, room)}: the prompt ({len(ids)} tokens) leaves that much "
-                  f"of the context ({ctx}); \"fit_max_tokens\": false answers 400 instead", flush=True)
-            max_new = max(1, room)          # a shorter completion beats a 400 (the default)
-        if images:
-            engine_shm = bool((getattr(self.engine, "info", None) or {}).get("vision_shm")) and shm_enabled()
-            all_shm = all(isinstance(p, VisionShmEntry) for p, _ in encoded)
-            if engine_shm and all_shm:
-                shm_ref = VisionShmRef([p for p, _ in encoded])
-                self.embeddings.path = shm_ref
+                                          f"prompt ({len(ids)} tokens) leaves no room to answer in the context "
+                                          f"({ctx}); requests are never truncated", prompt=len(ids), context=ctx)
+                max_new = room
+            elif max_new > room:
+                floor = fit_floor(ctx)
+                if fit and room < floor:
+                    # #5924: a clamp to a few hundred tokens left a thinking model no room to answer (or to write a tool
+                    # call); agents resent the turn and wrote the same truncated sentence again and again.  The context is
+                    # all but full: a 400 that says so makes the client compact (Claude Code reads "prompt is too long").
+                    self.forget_prompt(encoded_ids)
+                    raise ContextOverflow("request exceeds the context window: "
+                                          f"the prompt ({len(ids)} tokens) leaves {max(0, room)} of the {ctx}-token "
+                                          f"context, fewer than the {floor} an answer needs; PolyStrata never truncates "
+                                          f"requests. Shorten the conversation, or send max_tokens {max(0, room)} or less",
+                                          prompt=len(ids), context=ctx, max_new=max_new, min_room=floor)
+                if not fit:
+                    self.forget_prompt(encoded_ids)
+                    raise ContextOverflow("request exceeds the context window: "
+                                          f"prompt ({len(ids)} tokens) + max tokens ({max_new}) exceeds the context "
+                                          f"({ctx}); requests are never truncated. Send a smaller "
+                                          f"max_tokens (at most {max(0, room)} here), or add \"fit_max_tokens\": true to the "
+                                          "model's strata-<model>.json to shorten it to the room left (#545)",
+                                          prompt=len(ids), context=ctx, max_new=max_new)
+                print(f"[strata] max_tokens {max_new} shortened to {max(1, room)}: the prompt ({len(ids)} tokens) leaves that much "
+                      f"of the context ({ctx}); \"fit_max_tokens\": false answers 400 instead", flush=True)
+                max_new = max(1, room)          # a shorter completion beats a 400 (the default)
+            if images:
+                emb_keys_in = [it[2] for it in norm_items] if norm_items is not None else None
+                emb_ref, emb_keys = self._build_embeddings_ref(
+                    encoded, pad, keys=emb_keys_in, held_temps=held_temps,
+                )
+                self.embeddings.path = emb_ref
                 self.embeddings.pad = pad
-                self.embeddings.keys = [p.key16 for p, _ in encoded]
-            else:
-                # The request's images in one file for GENI (~10 MB a picture), written once nothing above refuses the
-                # request: one refused after it (the engine starting, no room) left it in the vision directory for good,
-                # one more for every retry of a 503.  run() deletes it; drop_embeddings() if run() never starts.
-                total_bytes = sum(p.nbytes if isinstance(p, VisionShmEntry) else Path(p).stat().st_size for p, _ in encoded)
-                combined = combined_embeddings_path(self.vision.dir, total_bytes)
-                self.embeddings.path = combined             # first, so a half-written one is found as well
-                self.embeddings.pad = pad                   # strata-poly finds the images' rows by their token
-                # #2228: each picture's key is its normalized bytes' hash (the encoder's file name), so the engine's
-                # conversation cache matches a picture by what it is, not by its embedding floats: a picture encoded again
-                # (an encoder restart, the cache's eviction) with other bits still matches its checkpoints
-                self.embeddings.keys = [p.key16 if isinstance(p, VisionShmEntry) else Path(p).stem[:16] for p, _ in encoded]
-                if any(isinstance(p, VisionShmEntry) for p, _ in encoded):
-                    write_mixed_temporary(combined, [p for p, _ in encoded])
-                else:
-                    write_temporary(combined, [p for p, _ in encoded])
+                self.embeddings.keys = emb_keys
+                if norm_items is not None and any(isinstance(p, VisionMetaRef) for p, _ in encoded):
+                    self.embeddings.lazy_fallback = {
+                        "norm_items": norm_items,
+                        "pad": pad,
+                        "metas": img_metas,
+                    }
+        finally:
+            self._release_held_vision(held_shm, held_temps)
         if req is not None and req.get("strata_prefix") is not None:
             req["strata_prefix"] = self.resolve_prefix(req["strata_prefix"], messages, tools, kwargs, ids, bool(images))
         if cache_marks_out is not None:
@@ -13931,6 +14552,8 @@ class Service:
         then nothing else would.  The handler calls this when a request is done."""
         path, self.embeddings.path = getattr(self.embeddings, "path", None), None
         self.embeddings.recovery_rerender = None
+        self.embeddings.lazy_fallback = None
+        self.embeddings.telemetry = None
         if path is not None:
             if hasattr(path, "release"):
                 path.release()
@@ -14400,6 +15023,7 @@ class Service:
         tail = ""                                       # the last characters written (the newlines before a call)
         answered, close_retried = False, False          # #1053: content or a call came out; the thinking was closed
         nf_retried = False                              # #879: the request was sent again after non-finite logits
+        img_miss_retried = False                        # race fallback: KV evicted between PROBE_PREFIX and GENI
         timings, before = None, None                    # this request's timings; the engine's `last` before it
         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
         recovery_attempted = False
@@ -14414,6 +15038,16 @@ class Service:
         raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
         admission_rejected = False                      # #3040: the engine's batch slots refused it before it read anything
         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
+        lazy_fallback, self.embeddings.lazy_fallback = getattr(self.embeddings, "lazy_fallback", None), None
+        vision_telemetry, self.embeddings.telemetry = getattr(self.embeddings, "telemetry", None), None
+        if not isinstance(vision_telemetry, dict):
+            vision_telemetry = {
+                "vision_ms": 0.0,
+                "vision_hit": 0,
+                "vision_miss": 0,
+                "vision_kv_skip": 0,
+                "quiesce_ms": 0.0,
+            }
         rec_entry, self.embeddings.recovery_rerender = getattr(self.embeddings, "recovery_rerender", None), None
         if not thinking:
             rec_entry = None
@@ -14438,6 +15072,8 @@ class Service:
         timed_out = False
         trace = getattr(self.request_trace, "record", None)
         waiting = time.perf_counter()
+        queue_wait_ms: float | None = None
+        fallback_queue_wait_ms: float | None = None
         first_engine_token_s = None  # this request, from entering the engine queue; includes queue/prefill
         # #465: with "parallel" (the engine's batch slots) requests run at once: each keeps its own status and rate
         # window (self.status says busy while any runs); one at a time they are self.status / self.rate, as before
@@ -14450,6 +15086,9 @@ class Service:
         if deadline is not None:
             setattr(cancel, "_strata_queue_deadline", deadline)
         def queue_started():
+            nonlocal queue_wait_ms
+            if queue_wait_ms is None:
+                queue_wait_ms = max(0.0, (time.perf_counter() - waiting) * 1000.0)
             with self.status_lock:
                 row = self.terminal_requests.get(request_id)
                 if row is not None and row["state"] != "reading":
@@ -14760,12 +15399,15 @@ class Service:
                         sse_fast = getattr(cancel, "_strata_sse_fast", None)
                         if sse_fast is not None:
                             cancel._strata_yield_batches = True
+                        if fallback_queue_wait_ms is None:
+                            fallback_queue_wait_ms = max(0.0, (time.perf_counter() - waiting) * 1000.0)
                         gen = self.engine.generate(prompt, max_new - n, pass_sampling, cancel, embeddings=emb) if emb \
                             else self.engine.generate(prompt, max_new - n, pass_sampling, cancel)
                         recover_prompt, loop_wrap_score = None, None
                         seg, wrap, leaving = [], False, False   # this pass's tokens; wrap up the thinking; closed
                         script_unlocked = False                 # auto script_filter unlocked a script mid-reply (#1967)
                         nonfinite = False               # #879: the engine ended this pass on non-finite logits
+                        image_cache_miss = False        # KV evicted between PROBE_PREFIX and GENI
                         opens = False                   # the thinking is over: write the forced call's opening
                         try:
                             # A value the frontend holds back (a tool call's array or object argument is sent
@@ -15103,9 +15745,13 @@ class Service:
                             timed_out = True
                             raise
                         except ValueError as e:             # the engine's ERR line (it may have ended after it)
-                            finish = "error"
-                            print(f"[strata] the engine reported an error: {e}", flush=True)
-                            raise
+                            if (str(e).startswith("IMAGE_CACHE_MISS") and not img_miss_retried
+                                    and lazy_fallback is not None and n == 0 and not cancel.is_set()):
+                                image_cache_miss = True
+                            else:
+                                finish = "error"
+                                print(f"[strata] the engine reported an error: {e}", flush=True)
+                                raise
                         except GeneratorExit:               # the client went away: an engine that never acknowledges
                             leaving = True                  # the STOP below is ended, but no error replaces this
                             raise
@@ -15127,6 +15773,37 @@ class Service:
                             segment_done = getattr(self.engine, "last", None)
                             if segment_done is not None and segment_done is not segment_before:
                                 segments.append(dict(segment_done))
+                        if image_cache_miss and not cancel.is_set():
+                            img_miss_retried = True
+                            del segments[segments_before:]
+                            retry_tracker = getattr(cancel, "_strata_progress", None)
+                            if retry_tracker is not None:
+                                retry_tracker.reset_for_retry()
+                            saved_live = None
+                            if par:
+                                with self.status_lock:
+                                    saved_live = self.live_reqs.pop(id(st), None)
+                                    self._vision_cond.notify_all()
+                            old_emb = emb
+                            new_emb = self._materialize_full_embeddings(
+                                lazy_fallback, cancel, vision_telemetry, holding_fifo=not par,
+                            )
+                            emb = new_emb
+                            if old_emb:
+                                if hasattr(old_emb, "release"):
+                                    old_emb.release()
+                                else:
+                                    Path(old_emb).unlink(missing_ok=True)
+                            if par and saved_live is not None:
+                                with self.status_lock:
+                                    while self._vision_quiescing:
+                                        if cancel.is_set():
+                                            raise QueueCancelled("the client disconnected while retrying image encode")
+                                        self._vision_cond.wait(timeout=0.1)
+                                    self.live_reqs[id(st)] = saved_live
+                            print("[strata] image KV cache evicted before prefill; encoded missing images and "
+                                  "retrying once", flush=True)
+                            continue
                         if nonfinite and not cancel.is_set():
                             # #879: the engine emitted none of the poisoned window's tokens and reads its next prompt
                             # from token 0.  Nothing sent yet: the same request once more, unseen by the client
@@ -15420,6 +16097,40 @@ class Service:
                             rate_txt = f"{rate:.1f} tok/s" if rate is not None else "no speed"
                             print(f"[strata] done: {n} tokens in {el:.0f} s ({rate_txt}) "
                                   f"({finish}, cancel={cancel.is_set()}){hit_msg}", flush=True)
+                            slo_log_on = (
+                                os.environ.get("STRATA_SLO_LOG") == "1"
+                                or bool(getattr(self.engine, "binary_trace_events", False))
+                                or bool((getattr(self, "cfg", None) or {}).get("trace_events"))
+                            )
+                            if slo_log_on:
+                                p_ms = float(last.get("prompt_ms") or 0.0)
+                                p_read = last.get("prompt_read")
+                                if p_read is None:
+                                    p_read = max(0, seen - int(last.get("reused") or 0))
+                                d_ms = float(last.get("decode_ms") or 0.0)
+                                eng_gen = int(last.get("generated") if last.get("generated") is not None else n)
+                                d_off = int(last.get("drafts_offered") or 0)
+                                d_acc = int(last.get("drafts_accepted") or 0)
+                                d_rounds = max(1, eng_gen - d_acc) if (d_off > 0 and eng_gen > 0) else 0
+                                solo_sw = sum(int(s.get("solo_switches") or 0) for s in segments)
+                                slo_payload = {
+                                    "queue_wait_ms": round(
+                                        float(queue_wait_ms if queue_wait_ms is not None else (fallback_queue_wait_ms or 0.0)),
+                                        2,
+                                    ),
+                                    "vision_ms": round(float(vision_telemetry.get("vision_ms") or 0.0), 2),
+                                    "vision_hit": int(vision_telemetry.get("vision_hit") or 0),
+                                    "vision_miss": int(vision_telemetry.get("vision_miss") or 0),
+                                    "vision_kv_skip": int(vision_telemetry.get("vision_kv_skip") or 0),
+                                    "quiesce_ms": round(float(vision_telemetry.get("quiesce_ms") or 0.0), 2),
+                                    "prefill_ms": round(p_ms, 2),
+                                    "prefill_tps": round(p_read / (p_ms / 1000.0), 2) if (p_ms > 0 and p_read > 0) else 0.0,
+                                    "decode_ms": round(d_ms, 2),
+                                    "decode_tps": round(eng_gen / (d_ms / 1000.0), 2) if (d_ms > 0 and eng_gen > 0) else 0.0,
+                                    "solo_switches": solo_sw,
+                                    "d_per_r": round(d_acc / d_rounds, 3) if d_rounds > 0 else 0.0,
+                                }
+                                print("[strata] slo: " + json.dumps(slo_payload, separators=(",", ":")), flush=True)
                             if finish == "length" and parser.state in ("reasoning", "rcall") and by_context:
                                 print(f"[strata] the reply reached the end of the context while still thinking, so it "
                                       f"has no answer: only {max_new} tokens were left of the {ctx}. A larger "

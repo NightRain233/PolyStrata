@@ -2045,6 +2045,7 @@ protected:
         (void) n_seqs;
     }
     const Image* image_at(int64_t row) const;
+    void check_image_rows(int64_t pos, int n) const;
     bool input(int32_t token, int64_t row, float* dst) const;
     void embed_rows(const int32_t* tokens, int64_t pos, int n, float* rows) const;
     void lin(const Dev& w, const float* x, float* y, int n, const void* xq = nullptr, int rows_per_x = 0);

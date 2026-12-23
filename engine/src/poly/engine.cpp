@@ -17178,7 +17178,7 @@ void Engine::embed(int32_t token, float* dst) const {
 void Engine::images(const Image* im, int n) {
     for (int i = 0; i < n; ++i) {
         const Image& a = im[i];
-        if (a.n < 1 || a.nx < 1 || a.n % a.nx != 0 || !a.rows || a.at < (i ? im[i - 1].at + im[i - 1].n : 0))
+        if (a.n < 1 || a.nx < 1 || a.n % a.nx != 0 || a.at < (i ? im[i - 1].at + im[i - 1].n : 0))
             throw std::logic_error("images: a picture's rows are not a grid, or the pictures are out of order");
     }
     images_.assign(im, im + n);
@@ -17192,10 +17192,17 @@ const Image* Engine::image_at(int64_t row) const {
     return nullptr;
 }
 
+void Engine::check_image_rows(int64_t pos, int n) const {
+    for (const Image& im : images_)
+        if (im.at < pos + n && im.at + im.n > pos && !im.rows)
+            throw std::runtime_error("missing embeddings for uncached image");
+}
+
 // What the model reads at a row of the sequence: a picture's row there, else the token's embedding.  True for a
 // picture's row, which goes in as the encoder made it (llama.cpp scales token embeddings only).
 bool Engine::input(int32_t token, int64_t row, float* dst) const {
     if (const Image* im = image_at(row)) {
+        if (!im->rows) throw std::runtime_error("missing embeddings for uncached image");
         std::memcpy(dst, im->rows + (size_t) (row - im->at) * n_embd_, (size_t) n_embd_ * sizeof(float));
         return true;
     }
@@ -17208,6 +17215,7 @@ bool Engine::input(int32_t token, int64_t row, float* dst) const {
 // every residual stream.  A row is a dequantized row of the embeddings: on one thread a 2,048-token call's rows
 // took 5-9 ms of Qwen3.6's, which the card waited out, so the CPU threads take a row each (0.4-0.7 ms).
 void Engine::embed_rows(const int32_t* tokens, int64_t pos, int n, float* rows) const {
+    check_image_rows(pos, n);
     for (int t = 0; t < n; ++t)
         if ((tokens[t] < 0 || tokens[t] >= n_vocab_) && !image_at(pos + t))
             throw std::runtime_error("a token id is outside the vocabulary");
@@ -33360,6 +33368,7 @@ float* Engine::draft_input(const int32_t* tokens, int64_t row, const float* h, i
     // card up between its draft turns
     const auto one = [&](int t) { input(tokens[t], row + t, h_r_ + (size_t) t * e); };
     if (n >= 64 && workers_) {
+        check_image_rows(row, n);
         for (int t = 0; t < n; ++t)
             if ((tokens[t] < 0 || tokens[t] >= n_vocab_) && !image_at(row + t))
                 throw std::runtime_error("a token id is outside the vocabulary");

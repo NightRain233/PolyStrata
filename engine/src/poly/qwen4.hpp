@@ -846,6 +846,14 @@ private:
     int32_t* axes_ = nullptr;
     int32_t* blk_axes_ = nullptr;
     std::vector<int32_t> h_axes_, h_blk_axes_;
+    int32_t* h_axes_pin_[2] = {nullptr, nullptr};
+    int32_t* h_blk_axes_pin_[2] = {nullptr, nullptr};
+    void* ev_axes_[2] = {nullptr, nullptr};
+    void* ev_blk_axes_[2] = {nullptr, nullptr};
+    bool ev_axes_armed_[2] = {false, false};
+    bool ev_blk_axes_armed_[2] = {false, false};
+    int axes_slot_ = 0;
+    int blk_axes_slot_ = 0;
     int64_t axes_pos_ = -1;
     int axes_n_ = 0;
     uint64_t axes_set_ = 0;
