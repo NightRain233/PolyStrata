@@ -94,6 +94,8 @@ constexpr PipelineCheck kAllPipelines[] = {
     {"poly_a10_gr_up_simt_k8_r6", true},
     {"poly_a10_gr_up_simt_k8_r7", true},
     {"poly_a10_gr_up_simt_k8_r8", true},
+    {"poly_a10_gr_down_inj_simt_k8_ksg8_r12", true},
+    {"poly_a10_gr_up_v5_q8_k8_pipe", true},
 };
 
 struct ScopedPlanarPackReg {
@@ -646,23 +648,28 @@ int test_apple10_policy(g::Stream s) {
     p::metal_gr_a10_set_override(-1);
     p::metal_gr_a10_v3_set_override(-1);
     p::metal_gr_a10_v3_norm_set_override(-1);
+    p::metal_gr_a10_widem_set_override(-1);
     expect(!p::metal_gr_a10_enabled(), "dense_a10 override(0) must disable gr_a10");
     expect(!p::metal_gr_a10_v3_enabled(), "dense_a10 override(0) must disable gr_a10_v3");
     expect(!p::metal_gr_a10_v3_norm_enabled(), "dense_a10 override(0) must disable gr_a10_v3_norm");
+    expect(!p::metal_gr_a10_widem_enabled(), "dense_a10 override(0) must disable gr_a10_widem");
     expect(!p::metal_gr_a10_fits(8, 0, nullptr, true, 8, 2048, 4, 256, 8), "fits must be false when disabled");
     p::warm_gr_a10_pipelines();
     expect(md::gr_a10_scratch_allocated_bytes() == 0, "disabled warm_gr_a10_pipelines must allocate 0 bytes");
 
-    // Independent STRATA_METAL_GR_A10=0 ablation: disables gr_a10/v3/v3_norm with 0 scratch while dense_a10 stays enabled.
+    // Independent STRATA_METAL_GR_A10=0 ablation: disables gr_a10/v3/v3_norm/widem with 0 scratch while dense_a10 stays enabled.
     p::metal_dense_a10_set_override(1);
     p::metal_gr_a10_set_override(0);
+    p::metal_gr_a10_widem_set_override(1);
     expect(p::metal_dense_a10_enabled(), "dense_a10 must stay enabled when gr_a10 is disabled");
     expect(!p::metal_gr_a10_enabled(), "STRATA_METAL_GR_A10=0 override must disable gr_a10");
     expect(!p::metal_gr_a10_v3_enabled(), "STRATA_METAL_GR_A10=0 override must disable gr_a10_v3");
     expect(!p::metal_gr_a10_v3_norm_enabled(), "STRATA_METAL_GR_A10=0 override must disable gr_a10_v3_norm");
+    expect(!p::metal_gr_a10_widem_enabled(), "STRATA_METAL_GR_A10=0 override must disable gr_a10_widem");
     expect(!p::metal_gr_a10_fits(8, 0, nullptr, true, 8, 2048, 4, 256, 8), "fits must be false when gr_a10=0");
     p::warm_gr_a10_pipelines();
     expect(md::gr_a10_scratch_allocated_bytes() == 0, "gr_a10=0 warm_gr_a10_pipelines must allocate 0 bytes");
+    p::metal_gr_a10_widem_set_override(-1);
 
     // Independent v3 & v3_norm switches
     p::metal_gr_a10_set_override(1);
@@ -784,6 +791,24 @@ int test_apple10_policy(g::Stream s) {
     expect(!p::metal_gr_a10_v5_gz2_enabled(), "optimize=false must disable v5_gz2");
     g::metal::set_optimize(true);
     p::metal_gr_a10_set_v5_gz2_override(-1);
+
+    // WIDEM policy checks (opt-in, default OFF unless STRATA_METAL_GR_A10_WIDEM=1)
+    p::metal_gr_a10_widem_set_override(-1);
+    const int env_widem = md::parse_optional_bool_env("STRATA_METAL_GR_A10_WIDEM");
+    expect(md::gr_a10_widem_flag_on() == (env_widem == 1), "widem flag default must follow env == 1");
+    p::metal_gr_a10_widem_set_override(0);
+    expect(!md::gr_a10_widem_flag_on(), "widem override(0) must set flag OFF");
+    expect(!p::metal_gr_a10_widem_enabled(), "widem override(0) must disable widem");
+    p::metal_gr_a10_widem_set_override(1);
+    expect(md::gr_a10_widem_flag_on(), "widem override(1) must set flag ON");
+    expect(p::metal_gr_a10_widem_enabled(), "widem override(1) must enable widem on Apple10");
+    p::metal_gr_a10_set_override(0);
+    expect(!p::metal_gr_a10_widem_enabled(), "GR_A10=0 must disable widem");
+    p::metal_gr_a10_set_override(1);
+    g::metal::set_optimize(false);
+    expect(!p::metal_gr_a10_widem_enabled(), "optimize=false must disable widem");
+    g::metal::set_optimize(true);
+    p::metal_gr_a10_widem_set_override(-1);
 
     g::metal::set_optimize(true);
     p::metal_gr_a10_set_pad_arrive_override_for_test(-1);
@@ -3866,14 +3891,807 @@ int test_apple9_gr_simt_k8_standalone(g::Stream s) {
     return bad;
 }
 
+// =================================================================================================
+// Apple10 Wide-M (M=9..16) TileQ8_0_K8 GR Down+Inject (exact 12-row) & Pipelined Up Parity + Bench
+// =================================================================================================
+
+int test_widem_parity(g::Stream s, bool is_a10) {
+    int bad = 0;
+    int down_checks = 0;
+    int up_checks = 0;
+    constexpr int hc = 4;
+    std::mt19937 rng(340202u);
+
+    // 1. Default-OFF & non-Apple10 policy checks.
+    {
+        const char* raw_env = std::getenv("STRATA_METAL_GR_A10_WIDEM");
+        p::metal_gr_a10_widem_set_override(-1);
+        if (!raw_env || !*raw_env) {
+            if (md::gr_a10_widem_flag_on() || p::metal_gr_a10_widem_enabled()) {
+                std::printf("FAIL widem policy: STRATA_METAL_GR_A10_WIDEM must default OFF\n");
+                ++bad;
+            }
+        }
+        p::metal_gr_a10_widem_set_override(0);
+        if (md::gr_a10_widem_flag_on() || p::metal_gr_a10_widem_enabled()) {
+            std::printf("FAIL widem policy: override(0) must disable widem\n");
+            ++bad;
+        }
+        p::metal_gr_a10_widem_set_override(1);
+        if (!md::gr_a10_widem_flag_on()) {
+            std::printf("FAIL widem policy: override(1) flag_on must be true\n");
+            ++bad;
+        }
+        if (!is_a10 && p::metal_gr_a10_widem_enabled()) {
+            std::printf("FAIL widem policy: non-Apple10 must keep widem disabled\n");
+            ++bad;
+        }
+        p::metal_gr_a10_widem_set_override(-1);
+    }
+
+    // 2. Down+Inject exact-12 parity: simt_1pass_r12 (M4 & Apple10) across n_embd={2048, 1024}, hc_lr={256, 512}.
+    struct DownShape {
+        int n_embd;
+        int hc_lr;
+    };
+    const DownShape down_shapes[] = {
+        {2048, 256},
+        {1024, 256},
+        {1024, 512},
+    };
+    for (const auto& sh : down_shapes) {
+        constexpr int rows = 12;
+        const int hc_dim = hc * sh.n_embd;
+        const int hc_lr = sh.hc_lr;
+        auto wd_merged = make_q8_weight(hc_dim, hc_lr + hc, rng, 0.08f);
+        auto wi_sep = make_q8_weight(hc_dim, hc, rng, 0.08f);
+
+        Buffer d_wd_k8(wd_merged.raw.size());
+        d_wd_k8.put(wd_merged.raw.data(), wd_merged.raw.size());
+        p::repack_q8_0_to_k8_inplace_gpu(d_wd_k8.ptr, hc_dim, hc_lr + hc, s);
+
+        Buffer d_wi_k8(wi_sep.raw.size());
+        d_wi_k8.put(wi_sep.raw.data(), wi_sep.raw.size());
+        p::repack_q8_0_to_k8_inplace_gpu(d_wi_k8.ptr, hc_dim, hc, s);
+        ck(g::stream_synchronize(s));
+
+        auto xn_f = rand_vec(size_t(rows) * size_t(hc_dim), rng, 1.0f);
+        std::vector<uint16_t> xn_u16(xn_f.size());
+        std::vector<float> xn_q(xn_f.size());
+        for (size_t i = 0; i < xn_f.size(); ++i) {
+            xn_u16[i] = ggml_fp32_to_fp16(xn_f[i]);
+            xn_q[i] = ggml_fp16_to_fp32(xn_u16[i]);
+        }
+        Buffer d_xnh(xn_u16.size() * sizeof(uint16_t));
+        d_xnh.put(xn_u16.data(), xn_u16.size() * sizeof(uint16_t));
+
+        std::vector<float> ref_lo(size_t(rows) * size_t(hc_lr), 0.0f);
+        std::vector<float> ref_inj_merged(size_t(rows) * size_t(hc), 0.0f);
+        std::vector<float> ref_inj_sep(size_t(rows) * size_t(hc), 0.0f);
+        for (int r = 0; r < rows; ++r) {
+            const float* xr = xn_q.data() + size_t(r) * size_t(hc_dim);
+            for (int c = 0; c < hc_lr; ++c) {
+                double acc = 0.0;
+                const float* wr = wd_merged.fp32.data() + size_t(c) * size_t(hc_dim);
+                for (int k_i = 0; k_i < hc_dim; ++k_i) acc += double(wr[k_i]) * double(xr[k_i]);
+                const double v = acc * 0.25;
+                const float silu = std::clamp(float(v * sig64(v)), -65504.0f, 65504.0f);
+                ref_lo[size_t(r) * size_t(hc_lr) + size_t(c)] = ggml_fp16_to_fp32(ggml_fp32_to_fp16(silu));
+            }
+            for (int j = 0; j < hc; ++j) {
+                double acc_m = 0.0, acc_s = 0.0;
+                const float* wrm = wd_merged.fp32.data() + size_t(hc_lr + j) * size_t(hc_dim);
+                const float* wrs = wi_sep.fp32.data() + size_t(j) * size_t(hc_dim);
+                for (int k_i = 0; k_i < hc_dim; ++k_i) {
+                    acc_m += double(wrm[k_i]) * double(xr[k_i]);
+                    acc_s += double(wrs[k_i]) * double(xr[k_i]);
+                }
+                ref_inj_merged[size_t(r) * size_t(hc) + size_t(j)] = float(acc_m);
+                ref_inj_sep[size_t(r) * size_t(hc) + size_t(j)] = float(acc_s);
+            }
+        }
+
+        Buffer d_lo(ref_lo.size() * sizeof(uint16_t));
+        Buffer d_inj(size_t(rows) * size_t(hc) * sizeof(float));
+
+        struct Cfg { bool has_inj; bool sep; };
+        const Cfg cfgs[] = {
+            {true,  false},
+            {true,  true},
+            {false, false},
+        };
+        for (const auto& c : cfgs) {
+            ck(g::memset_async(d_lo.ptr, 0xFF, ref_lo.size() * sizeof(uint16_t), s));
+            ck(g::memset_async(d_inj.ptr, 0xFF, size_t(rows) * size_t(hc) * sizeof(float), s));
+            md::gr_a10_down_inj_simt_k8_raw(
+                d_wd_k8.ptr, c.sep ? d_wi_k8.ptr : nullptr, c.has_inj,
+                d_xnh.ptr, d_lo.ptr, c.has_inj ? d_inj.as() : nullptr,
+                hc_dim, hc, hc_lr, rows, s);
+            ck(g::stream_synchronize(s));
+            auto base_lo_u16 = d_lo.read<uint16_t>(ref_lo.size());
+            std::vector<float> base_lo(ref_lo.size());
+            for (size_t i = 0; i < ref_lo.size(); ++i) base_lo[i] = ggml_fp16_to_fp32(base_lo_u16[i]);
+            auto base_inj = c.has_inj ? d_inj.read(size_t(rows) * size_t(hc)) : std::vector<float>{};
+
+            ck(g::memset_async(d_lo.ptr, 0xFF, ref_lo.size() * sizeof(uint16_t), s));
+            ck(g::memset_async(d_inj.ptr, 0xFF, size_t(rows) * size_t(hc) * sizeof(float), s));
+            md::gr_a10_down_inj_simt_k8_r12_raw(
+                d_wd_k8.ptr, c.sep ? d_wi_k8.ptr : nullptr, c.has_inj,
+                d_xnh.ptr, d_lo.ptr, c.has_inj ? d_inj.as() : nullptr,
+                hc_dim, hc, hc_lr, rows, s);
+            ck(g::stream_synchronize(s));
+
+            auto got_lo_u16 = d_lo.read<uint16_t>(ref_lo.size());
+            std::vector<float> got_lo(ref_lo.size());
+            for (size_t i = 0; i < ref_lo.size(); ++i) got_lo[i] = ggml_fp16_to_fp32(got_lo_u16[i]);
+            auto el = eval_l2_err(got_lo, ref_lo);
+            auto elb = eval_l2_err(got_lo, base_lo);
+            if (!el.finite || el.rel_err > 2.5e-3f || !elb.finite || elb.rel_err > 2.5e-3f) {
+                std::printf("FAIL widem simt_1pass_r12 lo ne=%d lr=%d inj=%d sep=%d: vs_fp64=%.3e vs_base=%.3e\n",
+                            sh.n_embd, hc_lr, int(c.has_inj), int(c.sep), el.rel_err, elb.rel_err);
+                ++bad;
+            }
+            if (c.has_inj) {
+                auto got_inj = d_inj.read(size_t(rows) * size_t(hc));
+                auto ei = eval_l2_err(got_inj, c.sep ? ref_inj_sep : ref_inj_merged);
+                auto eib = eval_l2_err(got_inj, base_inj);
+                if (!ei.finite || ei.rel_err > 2e-3f || !eib.finite || eib.rel_err > 2e-3f) {
+                    std::printf("FAIL widem simt_1pass_r12 inj ne=%d lr=%d sep=%d: vs_fp64=%.3e vs_base=%.3e\n",
+                                sh.n_embd, hc_lr, int(c.sep), ei.rel_err, eib.rel_err);
+                    ++bad;
+                }
+            }
+            ++down_checks;
+        }
+    }
+
+    // 3. Up + Gate-Mean parity: up_v5_pipe (Apple10 only) across n_embd={2048, 1024, 264},
+    //    hc_lr={256 (nsb=1), 512 (nsb=2), 768 (nsb=3 cross-superblock prefetch)}, rows={1..16, 24 (r0>0 barrier)}.
+    if (is_a10) {
+        struct UpShape {
+            int n_embd;
+            int hc_lr;
+        };
+        const UpShape up_shapes[] = {
+            {2048, 256},
+            {1024, 256},
+            {1024, 512},
+            {1024, 768},
+            {264,  256},
+        };
+        const int up_rows_list[] = {1, 4, 9, 10, 12, 15, 16, 24};
+
+        for (const auto& sh : up_shapes) {
+            const int n_embd = sh.n_embd;
+            const int hc_lr = sh.hc_lr;
+            const int hc_dim = hc * n_embd;
+            auto wu = make_q8_weight(hc_lr, hc_dim, rng, 0.08f);
+            Buffer d_wu_k8(wu.raw.size());
+            d_wu_k8.put(wu.raw.data(), wu.raw.size());
+            p::repack_q8_0_to_k8_inplace_gpu(d_wu_k8.ptr, hc_lr, hc_dim, s);
+            ck(g::stream_synchronize(s));
+
+            for (int rows : up_rows_list) {
+                if ((rows == 1 || rows == 4) && !(n_embd == 1024 && hc_lr == 256)) continue;
+                if (rows == 24 && !(n_embd == 2048 || hc_lr == 768)) continue;
+                if (hc_lr == 768 && rows != 9 && rows != 12 && rows != 16 && rows != 24) continue;
+
+                auto lo_f = rand_vec(size_t(rows) * size_t(hc_lr), rng, 1.2f);
+                auto xn_f = rand_vec(size_t(rows) * size_t(hc_dim), rng, 1.0f);
+                std::vector<uint16_t> lo_u16(lo_f.size()), xn_u16(xn_f.size());
+                std::vector<float> lo_q(lo_f.size()), xn_q(xn_f.size());
+                for (size_t i = 0; i < lo_f.size(); ++i) {
+                    lo_u16[i] = ggml_fp32_to_fp16(lo_f[i]);
+                    lo_q[i] = ggml_fp16_to_fp32(lo_u16[i]);
+                }
+                for (size_t i = 0; i < xn_f.size(); ++i) {
+                    xn_u16[i] = ggml_fp32_to_fp16(xn_f[i]);
+                    xn_q[i] = ggml_fp16_to_fp32(xn_u16[i]);
+                }
+                Buffer d_loh(lo_u16.size() * sizeof(uint16_t));
+                d_loh.put(lo_u16.data(), lo_u16.size() * sizeof(uint16_t));
+                Buffer d_xnh(xn_u16.size() * sizeof(uint16_t));
+                d_xnh.put(xn_u16.data(), xn_u16.size() * sizeof(uint16_t));
+
+                std::vector<float> ref_mix(size_t(rows) * size_t(n_embd), 0.0f);
+                std::vector<float> ref_xh(size_t(rows) * size_t(n_embd), 0.0f);
+                for (int r = 0; r < rows; ++r) {
+                    for (int d = 0; d < n_embd; ++d) {
+                        double acc = 0.0;
+                        for (int c = 0; c < hc; ++c) {
+                            const float* wr = wu.fp32.data() + (size_t(c) * size_t(n_embd) + size_t(d)) * size_t(hc_lr);
+                            double gv = 0.0;
+                            for (int k_i = 0; k_i < hc_lr; ++k_i) {
+                                gv += double(wr[k_i]) * double(lo_q[size_t(r) * size_t(hc_lr) + size_t(k_i)]);
+                            }
+                            acc += double(xn_q[(size_t(r) * 4 + size_t(c)) * size_t(n_embd) + size_t(d)]) * sig64(gv);
+                        }
+                        const float mv = float(acc * 0.25);
+                        ref_mix[size_t(r) * size_t(n_embd) + size_t(d)] = mv;
+                        ref_xh[size_t(r) * size_t(n_embd) + size_t(d)] =
+                            ggml_fp16_to_fp32(ggml_fp32_to_fp16(std::clamp(mv, -65504.0f, 65504.0f)));
+                    }
+                }
+
+                Buffer d_mix(ref_mix.size() * sizeof(float));
+                Buffer d_xh(ref_xh.size() * sizeof(uint16_t));
+
+                for (bool with_xh : {false, true}) {
+                    ck(g::memset_async(d_mix.ptr, 0xFF, ref_mix.size() * sizeof(float), s));
+                    ck(g::memset_async(d_xh.ptr, 0xFF, ref_xh.size() * sizeof(uint16_t), s));
+                    md::gr_a10_up_v5_k8_pipe_raw(
+                        d_wu_k8.ptr, d_loh.ptr, d_xnh.ptr,
+                        d_mix.as(), with_xh ? d_xh.ptr : nullptr,
+                        n_embd, hc_lr, rows, s);
+                    ck(g::stream_synchronize(s));
+
+                    auto got_mix = d_mix.read(ref_mix.size());
+                    auto em = eval_l2_err(got_mix, ref_mix);
+                    if (!em.finite || em.rel_err > 2e-3f) {
+                        std::printf("FAIL widem up_v5_pipe mix ne=%d lr=%d r=%d xh=%d: max=%g rel=%.3e\n",
+                                    n_embd, hc_lr, rows, int(with_xh), em.max_abs, em.rel_err);
+                        ++bad;
+                    }
+                    if (with_xh) {
+                        auto got_xh_u16 = d_xh.read<uint16_t>(ref_xh.size());
+                        std::vector<float> got_xh(ref_xh.size());
+                        int round_bad = 0;
+                        for (size_t i = 0; i < ref_xh.size(); ++i) {
+                            got_xh[i] = ggml_fp16_to_fp32(got_xh_u16[i]);
+                            const uint16_t exp_u16 = ggml_fp32_to_fp16(std::clamp(got_mix[i], -65504.0f, 65504.0f));
+                            if (got_xh_u16[i] != exp_u16) ++round_bad;
+                        }
+                        auto ex = eval_l2_err(got_xh, ref_xh);
+                        if (!ex.finite || ex.rel_err > 2e-3f || round_bad > 0) {
+                            std::printf("FAIL widem up_v5_pipe xh ne=%d lr=%d r=%d: rel=%.3e round_mis=%d\n",
+                                        n_embd, hc_lr, rows, ex.rel_err, round_bad);
+                            ++bad;
+                        }
+                    }
+                    ++up_checks;
+                }
+            }
+        }
+    }
+
+    // 4. Apple10 full metal_gr_a10_read integration: WIDEM=0 byte-identical & 0-VRAM check,
+    //    WIDEM=1 parity (both DOWN_INJ_SIMT_K8=1 and standalone DOWN_INJ_SIMT_K8=0),
+    //    and ICB Graph capture + 3x bitwise replay at M=12 & M=10.
+    if (is_a10) {
+        p::metal_dense_a10_set_override(1);
+        p::metal_gr_a10_set_override(1);
+        p::metal_gr_a10_v3_set_override(1);
+        p::metal_gr_a10_set_v5_override(0);
+        p::metal_gr_a10_set_down_inj_simt_k8_override(1);
+        p::metal_gr_a10_widem_set_override(0);
+        p::warm_gr_a10_pipelines();
+        const size_t scratch_before = md::gr_a10_scratch_allocated_bytes();
+
+        constexpr int n_embd = 2048, hc_lr = 256, hc_dim = hc * n_embd;
+        constexpr float eps = 1e-6f;
+        auto wd = make_q8_weight(hc_dim, hc_lr + hc, rng, 0.08f);
+        auto wi = make_q8_weight(hc_dim, hc, rng, 0.08f);
+        auto wu = make_q8_weight(hc_lr, hc_dim, rng, 0.08f);
+        auto wn = rand_vec(size_t(hc_dim), rng, 0.25f);
+        for (float& v : wn) v += 1.0f;
+
+        Buffer d_wd_k8(wd.raw.size()), d_wi_k8(wi.raw.size()), d_wu_k8(wu.raw.size()), d_wn(wn);
+        d_wd_k8.put(wd.raw.data(), wd.raw.size());
+        d_wi_k8.put(wi.raw.data(), wi.raw.size());
+        d_wu_k8.put(wu.raw.data(), wu.raw.size());
+        p::repack_q8_0_to_k8_inplace_gpu(d_wd_k8.ptr, hc_dim, hc_lr + hc, s);
+        p::repack_q8_0_to_k8_inplace_gpu(d_wi_k8.ptr, hc_dim, hc, s);
+        p::repack_q8_0_to_k8_inplace_gpu(d_wu_k8.ptr, hc_lr, hc_dim, s);
+        ck(g::stream_synchronize(s));
+
+        ScopedPlanarPackReg reg_d(d_wd_k8.ptr, wd.raw.size(), p::PlanarPackFormat::Q8_0_K8, hc_dim, hc_lr + hc);
+        ScopedPlanarPackReg reg_i(d_wi_k8.ptr, wi.raw.size(), p::PlanarPackFormat::Q8_0_K8, hc_dim, hc);
+        ScopedPlanarPackReg reg_u(d_wu_k8.ptr, wu.raw.size(), p::PlanarPackFormat::Q8_0_K8, hc_lr, hc_dim);
+
+        auto r0_8 = rand_vec(8ULL * size_t(hc_dim), rng, 0.8f);
+        auto r0_10 = rand_vec(10ULL * size_t(hc_dim), rng, 0.8f);
+        auto r0_12 = rand_vec(12ULL * size_t(hc_dim), rng, 0.8f);
+        auto bo_12 = rand_vec(12ULL * size_t(n_embd), rng, 0.5f);
+        auto pinj_12 = rand_vec(12ULL * size_t(hc), rng, 1.0f);
+        Buffer d_bo12(bo_12), d_pinj12(pinj_12);
+
+        auto run_read_capture = [&](const std::vector<float>& r_init, int rows,
+                                    std::vector<float>& out_m, std::vector<float>& out_i,
+                                    std::vector<uint16_t>& out_x) -> bool {
+            const size_t m_el = size_t(rows) * size_t(n_embd);
+            const size_t i_el = size_t(rows) * size_t(hc);
+            Buffer dr(r_init), dm(m_el * sizeof(float)), di(i_el * sizeof(float));
+            ck(g::memset_async(dm.ptr, 0xFF, m_el * sizeof(float), s));
+            ck(g::memset_async(di.ptr, 0xFF, i_el * sizeof(float), s));
+            void* xh = nullptr;
+            const bool ok = p::metal_gr_a10_read(
+                8, d_wd_k8.ptr, 0, nullptr, true, 8, d_wu_k8.ptr,
+                dr.as(), nullptr, nullptr, d_wn.as(), dm.as(), di.as(), &xh,
+                n_embd, hc, hc_lr, rows, eps, s, false);
+            ck(g::stream_synchronize(s));
+            if (!ok || !xh) return false;
+            out_m = dm.read(m_el);
+            out_i = di.read(i_el);
+            out_x.resize(m_el);
+            ck(g::memcpy_sync(out_x.data(), xh, m_el * sizeof(uint16_t), g::kDeviceToHost));
+            return true;
+        };
+
+        std::vector<float> m8_off, i8_off, m10_off, i10_off, m12_off, i12_off;
+        std::vector<uint16_t> x8_off, x10_off, x12_off;
+        if (!run_read_capture(r0_8, 8, m8_off, i8_off, x8_off) ||
+            !run_read_capture(r0_10, 10, m10_off, i10_off, x10_off) ||
+            !run_read_capture(r0_12, 12, m12_off, i12_off, x12_off)) {
+            std::printf("FAIL widem Apple10: WIDEM=0 baseline capture failed\n");
+            ++bad;
+        }
+
+        // Enable WIDEM=1 and verify 0 extra VRAM
+        p::metal_gr_a10_widem_set_override(1);
+        if (!p::metal_gr_a10_widem_enabled()) {
+            std::printf("FAIL widem Apple10: override(1) did not enable metal_gr_a10_widem_enabled()\n");
+            ++bad;
+        }
+        p::warm_gr_a10_pipelines();
+        if (md::gr_a10_scratch_allocated_bytes() != scratch_before) {
+            std::printf("FAIL widem Apple10: warm_gr_a10_pipelines grew scratch %zu -> %zu\n",
+                        scratch_before, md::gr_a10_scratch_allocated_bytes());
+            ++bad;
+        }
+
+        // M=8 must stay bitwise identical when WIDEM=1; at M=10 down+inj stays bitwise identical (simt_1pass_r12 is rows==12 only)
+        std::vector<float> m8_on, i8_on, m10_on, i10_on;
+        std::vector<uint16_t> x8_on, x10_on;
+        if (!run_read_capture(r0_8, 8, m8_on, i8_on, x8_on) ||
+            std::memcmp(m8_on.data(), m8_off.data(), m8_off.size() * sizeof(float)) != 0 ||
+            std::memcmp(i8_on.data(), i8_off.data(), i8_off.size() * sizeof(float)) != 0 ||
+            std::memcmp(x8_on.data(), x8_off.data(), x8_off.size() * sizeof(uint16_t)) != 0) {
+            std::printf("FAIL widem Apple10: M=8 output changed under WIDEM=1\n");
+            ++bad;
+        }
+        if (!run_read_capture(r0_10, 10, m10_on, i10_on, x10_on) ||
+            std::memcmp(i10_on.data(), i10_off.data(), i10_off.size() * sizeof(float)) != 0) {
+            std::printf("FAIL widem Apple10: M=10 out_inj changed under WIDEM=1 (simt_1pass_r12 must only route rows==12)\n");
+            ++bad;
+        }
+
+        // Parity across M in {9, 10, 12, 15, 16}, merged+sep w_inj, has_inject=0/1, apply=0/1, out_xh=null/nonnull
+        for (int rows : {9, 10, 12, 15, 16}) {
+            struct RCase { bool apply; bool has_inj; bool sep; bool want_xh; };
+            const RCase cases[] = {
+                {false, true,  false, true},
+                {true,  true,  true,  true},
+                {false, false, false, false},
+            };
+            for (const auto& rc : cases) {
+                if (rows != 12 && (rc.sep || !rc.has_inj)) continue;
+                auto r0 = rand_vec(size_t(rows) * size_t(hc_dim), rng, 0.8f);
+                auto bo = rand_vec(size_t(rows) * size_t(n_embd), rng, 0.5f);
+                auto pinj = rand_vec(size_t(rows) * size_t(hc), rng, 1.0f);
+                std::vector<float> r_ref, inj_ref, mix_ref;
+                run_fp64_gr_ref(r0, bo, pinj, wn, wd.fp32, wi.fp32, wu.fp32,
+                                rc.apply, rc.has_inj, rc.sep,
+                                n_embd, hc, hc_lr, rows, eps, r_ref, inj_ref, mix_ref);
+                Buffer dr(r0), dbo(bo), dpinj(pinj);
+                Buffer dmix(mix_ref.size() * sizeof(float)), dinj(inj_ref.size() * sizeof(float));
+                ck(g::memset_async(dmix.ptr, 0xFF, mix_ref.size() * sizeof(float), s));
+                ck(g::memset_async(dinj.ptr, 0xFF, inj_ref.size() * sizeof(float), s));
+                void* xh_ptr = nullptr;
+                const bool ok = p::metal_gr_a10_read(
+                    8, d_wd_k8.ptr, rc.sep ? 8 : 0, rc.sep ? d_wi_k8.ptr : nullptr, rc.has_inj, 8, d_wu_k8.ptr,
+                    dr.as(), rc.apply ? dbo.as() : nullptr, rc.apply ? dpinj.as() : nullptr,
+                    d_wn.as(), dmix.as(), rc.has_inj ? dinj.as() : nullptr,
+                    rc.want_xh ? &xh_ptr : nullptr,
+                    n_embd, hc, hc_lr, rows, eps, s, false);
+                ck(g::stream_synchronize(s));
+                if (!ok || (rc.want_xh && !xh_ptr) || !md::gr_a10_down_arrive_all_zero()) {
+                    std::printf("FAIL widem Apple10 read r=%d a=%d inj=%d sep=%d: ok=%d xh=%p arr0=%d\n",
+                                rows, int(rc.apply), int(rc.has_inj), int(rc.sep),
+                                int(ok), xh_ptr, int(md::gr_a10_down_arrive_all_zero()));
+                    ++bad;
+                    continue;
+                }
+                auto em = eval_l2_err(dmix.read(mix_ref.size()), mix_ref);
+                if (!em.finite || em.rel_err >= 3e-3f) {
+                    std::printf("FAIL widem Apple10 read mix r=%d a=%d sep=%d: rel=%.3e\n",
+                                rows, int(rc.apply), int(rc.sep), em.rel_err);
+                    ++bad;
+                }
+                if (rc.has_inj) {
+                    auto ei = eval_l2_err(dinj.read(inj_ref.size()), inj_ref);
+                    if (!ei.finite || ei.rel_err >= 3e-3f) {
+                        std::printf("FAIL widem Apple10 read inj r=%d a=%d sep=%d: rel=%.3e\n",
+                                    rows, int(rc.apply), int(rc.sep), ei.rel_err);
+                        ++bad;
+                    }
+                }
+            }
+        }
+
+        // Standalone WIDEM=1 with DOWN_INJ_SIMT_K8=0 & V5=0 (verifies v5 fallback for non-12 down + wide-M up + pre-warm)
+        {
+            p::metal_gr_a10_set_down_inj_simt_k8_override(0);
+            p::metal_gr_a10_set_v5_override(0);
+            p::warm_gr_a10_pipelines();
+            for (int rows : {10, 12, 16}) {
+                auto r0 = rand_vec(size_t(rows) * size_t(hc_dim), rng, 0.8f);
+                std::vector<float> r_ref, inj_ref, mix_ref;
+                run_fp64_gr_ref(r0, {}, {}, wn, wd.fp32, wi.fp32, wu.fp32,
+                                /*apply=*/false, /*has_inject=*/true, /*separate_inj=*/false,
+                                n_embd, hc, hc_lr, rows, eps, r_ref, inj_ref, mix_ref);
+                Buffer dr(r0), dmix(mix_ref.size() * sizeof(float)), dinj(inj_ref.size() * sizeof(float));
+                ck(g::memset_async(dmix.ptr, 0xFF, mix_ref.size() * sizeof(float), s));
+                ck(g::memset_async(dinj.ptr, 0xFF, inj_ref.size() * sizeof(float), s));
+                void* xh_ptr = nullptr;
+                const bool ok = p::metal_gr_a10_read(
+                    8, d_wd_k8.ptr, 0, nullptr, true, 8, d_wu_k8.ptr,
+                    dr.as(), nullptr, nullptr, d_wn.as(), dmix.as(), dinj.as(), &xh_ptr,
+                    n_embd, hc, hc_lr, rows, eps, s, false);
+                ck(g::stream_synchronize(s));
+                if (!ok || !xh_ptr || !md::gr_a10_down_arrive_all_zero()) {
+                    std::printf("FAIL widem standalone (SIMT_K8=0) r=%d: ok=%d xh=%p arr0=%d\n",
+                                rows, int(ok), xh_ptr, int(md::gr_a10_down_arrive_all_zero()));
+                    ++bad;
+                    continue;
+                }
+                auto em = eval_l2_err(dmix.read(mix_ref.size()), mix_ref);
+                auto ei = eval_l2_err(dinj.read(inj_ref.size()), inj_ref);
+                if (!em.finite || em.rel_err >= 3e-3f || !ei.finite || ei.rel_err >= 3e-3f) {
+                    std::printf("FAIL widem standalone (SIMT_K8=0) r=%d: mix_rel=%.3e inj_rel=%.3e\n",
+                                rows, em.rel_err, ei.rel_err);
+                    ++bad;
+                }
+            }
+            p::metal_gr_a10_set_down_inj_simt_k8_override(1);
+        }
+
+        // Full metal_gr_a10_read ICB Graph capture & 3x bitwise-identical replay at M=12 (apply=0/1) & M=10 (apply=0)
+        struct IcbCase { int rows; bool apply; };
+        const IcbCase icb_cases[] = {{12, false}, {12, true}, {10, false}};
+        for (const auto& ic : icb_cases) {
+            const int rows = ic.rows;
+            const auto& r_init = (rows == 12) ? r0_12 : r0_10;
+            const size_t r_el = size_t(rows) * size_t(hc_dim);
+            const size_t m_el = size_t(rows) * size_t(n_embd);
+            const size_t i_el = size_t(rows) * size_t(hc);
+            Buffer d_r_e(r_init), d_r_g(r_init);
+            Buffer d_mix(m_el * sizeof(float)), d_inj(i_el * sizeof(float));
+            void* xh_e = nullptr;
+            ck(g::memset_async(d_mix.ptr, 0xFF, m_el * sizeof(float), s));
+            ck(g::memset_async(d_inj.ptr, 0xFF, i_el * sizeof(float), s));
+            const bool e_ok = p::metal_gr_a10_read(
+                8, d_wd_k8.ptr, 0, nullptr, true, 8, d_wu_k8.ptr,
+                d_r_e.as(), ic.apply ? d_bo12.as() : nullptr, ic.apply ? d_pinj12.as() : nullptr,
+                d_wn.as(), d_mix.as(), d_inj.as(), &xh_e,
+                n_embd, hc, hc_lr, rows, eps, s, false);
+            ck(g::stream_synchronize(s));
+            auto e_r = d_r_e.read(r_el);
+            auto e_mix = d_mix.read(m_el);
+            auto e_inj = d_inj.read(i_el);
+            std::vector<uint16_t> e_xh(m_el);
+            if (e_ok && xh_e) ck(g::memcpy_sync(e_xh.data(), xh_e, m_el * sizeof(uint16_t), g::kDeviceToHost));
+
+            void* xh_c = nullptr;
+            ck(g::begin_capture(s));
+            const bool c_ok = p::metal_gr_a10_read(
+                8, d_wd_k8.ptr, 0, nullptr, true, 8, d_wu_k8.ptr,
+                d_r_g.as(), ic.apply ? d_bo12.as() : nullptr, ic.apply ? d_pinj12.as() : nullptr,
+                d_wn.as(), d_mix.as(), d_inj.as(), &xh_c,
+                n_embd, hc, hc_lr, rows, eps, s, false);
+            g::Graph gr{};
+            ck(g::end_capture(s, &gr));
+            if (!e_ok || !c_ok || !xh_e || !xh_c) {
+                g::graph_destroy(gr);
+                std::printf("FAIL widem Apple10 ICB M=%d apply=%d: e_ok=%d c_ok=%d\n",
+                            rows, int(ic.apply), int(e_ok), int(c_ok));
+                ++bad;
+            } else {
+                g::GraphExec ex{};
+                ck(g::graph_instantiate(&ex, gr));
+                for (int rep = 0; rep < 3; ++rep) {
+                    d_r_g.put(r_init.data(), r_el * sizeof(float));
+                    ck(g::memset_async(d_mix.ptr, 0xFF, m_el * sizeof(float), s));
+                    ck(g::memset_async(d_inj.ptr, 0xFF, i_el * sizeof(float), s));
+                    ck(g::memset_async(xh_c, 0xFF, m_el * sizeof(uint16_t), s));
+                    ck(g::graph_launch(ex, s));
+                    ck(g::stream_synchronize(s));
+                    auto g_r = d_r_g.read(r_el);
+                    auto g_mix = d_mix.read(m_el);
+                    auto g_inj = d_inj.read(i_el);
+                    std::vector<uint16_t> g_xh(m_el);
+                    ck(g::memcpy_sync(g_xh.data(), xh_c, m_el * sizeof(uint16_t), g::kDeviceToHost));
+                    if (std::memcmp(g_r.data(), e_r.data(), r_el * sizeof(float)) != 0 ||
+                        std::memcmp(g_mix.data(), e_mix.data(), m_el * sizeof(float)) != 0 ||
+                        std::memcmp(g_inj.data(), e_inj.data(), i_el * sizeof(float)) != 0 ||
+                        std::memcmp(g_xh.data(), e_xh.data(), m_el * sizeof(uint16_t)) != 0 ||
+                        !md::gr_a10_down_arrive_all_zero()) {
+                        std::printf("FAIL widem Apple10 ICB M=%d apply=%d rep=%d: mismatch or non-zero arrive\n",
+                                    rows, int(ic.apply), rep);
+                        ++bad;
+                    }
+                }
+                g::graph_exec_destroy(ex);
+                g::graph_destroy(gr);
+            }
+        }
+
+        // Toggle back to WIDEM=0 and confirm M=12 is bitwise identical to original WIDEM=0 baseline
+        p::metal_gr_a10_widem_set_override(0);
+        std::vector<float> m12_off2, i12_off2;
+        std::vector<uint16_t> x12_off2;
+        if (!run_read_capture(r0_12, 12, m12_off2, i12_off2, x12_off2) ||
+            std::memcmp(m12_off2.data(), m12_off.data(), m12_off.size() * sizeof(float)) != 0 ||
+            std::memcmp(i12_off2.data(), i12_off.data(), i12_off.size() * sizeof(float)) != 0 ||
+            std::memcmp(x12_off2.data(), x12_off.data(), x12_off.size() * sizeof(uint16_t)) != 0) {
+            std::printf("FAIL widem Apple10: WIDEM=0 round-trip at M=12 not bitwise identical\n");
+            ++bad;
+        }
+        if (md::gr_a10_scratch_allocated_bytes() != scratch_before) {
+            std::printf("FAIL widem Apple10: scratch grew %zu -> %zu during parity/ICB\n",
+                        scratch_before, md::gr_a10_scratch_allocated_bytes());
+            ++bad;
+        }
+
+        p::metal_gr_a10_widem_set_override(-1);
+        p::metal_gr_a10_set_down_inj_simt_k8_override(-1);
+        p::metal_gr_a10_set_v5_override(-1);
+        p::metal_gr_a10_v3_set_override(-1);
+        p::metal_gr_a10_set_override(-1);
+        p::metal_dense_a10_set_override(-1);
+    }
+
+    if (bad == 0) {
+        std::printf("PASS Apple10 GR wide-M parity: down=%d cases (simt_1pass_r12) + up=%d cases (%s), is_a10=%d\n",
+                    down_checks, up_checks, is_a10 ? "up_v5_pipe" : "n/a on non-A10", int(is_a10));
+    }
+    return bad;
+}
+
+// DRAM-cold (>= 420 MiB rotating pools, 200 layers) benchmark for Apple10 wide-M GR kernels (simt_1pass_r12 + up_v5_pipe).
+int run_widem_bench(g::Stream s, bool is_a10) {
+    constexpr int kLayers = 200;  // down: 200 * 2.158 MiB = 431.6 MiB; up: 200 * 2.125 MiB = 425.0 MiB (>= 420 MiB)
+    constexpr int n_embd = 2048;
+    constexpr int hc = 4;
+    constexpr int hc_lr = 256;
+    constexpr int hc_dim = hc * n_embd;  // 8192
+    constexpr int n_out = hc_lr + hc;    // 260
+    constexpr int kMaxBenchRows = 16;
+    constexpr int kRounds = 5;
+    constexpr double kCallsPerRd = 81.0;
+
+    static constexpr int kSweepM[] = {6, 8, 10, 12, 16};
+    constexpr size_t kNM = std::size(kSweepM);
+
+    std::mt19937 rng(340299u);
+    auto wd_one = make_q8_weight(hc_dim, n_out, rng, 0.08f);
+    auto wu_one = make_q8_weight(hc_lr, hc_dim, rng, 0.08f);
+    const size_t wd_bytes = wd_one.raw.size();
+    const size_t wu_bytes = wu_one.raw.size();
+    const uint64_t up_rb = q::row_bytes(8, hc_lr);
+
+    auto xn_f = rand_vec(size_t(kMaxBenchRows) * size_t(hc_dim), rng, 1.0f);
+    auto lo_f = rand_vec(size_t(kMaxBenchRows) * size_t(hc_lr), rng, 1.0f);
+    std::vector<uint16_t> xn_u16(xn_f.size()), lo_u16(lo_f.size());
+    for (size_t i = 0; i < xn_f.size(); ++i) xn_u16[i] = ggml_fp32_to_fp16(xn_f[i]);
+    for (size_t i = 0; i < lo_f.size(); ++i) lo_u16[i] = ggml_fp32_to_fp16(lo_f[i]);
+    Buffer d_xnh(xn_u16.size() * 2ULL), d_loh(lo_u16.size() * 2ULL);
+    d_xnh.put(xn_u16.data(), xn_u16.size() * 2ULL);
+    d_loh.put(lo_u16.data(), lo_u16.size() * 2ULL);
+    Buffer d_inj(size_t(kMaxBenchRows) * size_t(hc) * 4ULL);
+    Buffer d_mix(size_t(kMaxBenchRows) * size_t(n_embd) * 4ULL);
+    Buffer d_xh(size_t(kMaxBenchRows) * size_t(n_embd) * 2ULL);
+
+    auto bench_median_us = [&](auto&& fn) {
+        for (int l = 0; l < kLayers; ++l) fn(l);
+        ck(g::stream_synchronize(s));
+
+        double rds[kRounds]{};
+        for (int rd = 0; rd < kRounds; ++rd) {
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int l = 0; l < kLayers; ++l) fn(l);
+            ck(g::stream_synchronize(s));
+            const auto t1 = std::chrono::steady_clock::now();
+            rds[rd] = std::chrono::duration<double, std::micro>(t1 - t0).count() / double(kLayers);
+        }
+        std::sort(rds, rds + kRounds);
+        return rds[kRounds / 2];
+    };
+
+    double dn_prod[kNM]{}, dn_widem[kNM]{};
+    double up_prod[kNM]{}, up_widem[kNM]{};
+
+    // ---- Stage 1: DRAM-cold gr_down_inj [260, 8192] pool (>= 420 MiB) ----
+    {
+        const size_t pool_bytes = size_t(kLayers) * wd_bytes;
+        Buffer wd_pool(pool_bytes);
+        if (void* hv = g::host_view(wd_pool.ptr)) {
+            auto* dst = static_cast<uint8_t*>(hv);
+            for (int l = 0; l < kLayers; ++l) {
+                std::memcpy(dst + size_t(l) * wd_bytes, wd_one.raw.data(), wd_bytes);
+            }
+        } else {
+            for (int l = 0; l < kLayers; ++l) {
+                ck(g::memcpy_sync(static_cast<uint8_t*>(wd_pool.ptr) + size_t(l) * wd_bytes,
+                                  wd_one.raw.data(), wd_bytes, g::kHostToDevice));
+            }
+        }
+        p::repack_q8_0_to_k8_inplace_gpu(wd_pool.ptr, hc_dim, n_out, s, kLayers, wd_bytes);
+        ck(g::stream_synchronize(s));
+
+        auto layer_ptr = [&](int l) -> const void* {
+            return static_cast<const uint8_t*>(wd_pool.ptr) + size_t(l) * wd_bytes;
+        };
+
+        // Full pool warmup pass before M=6 so first-touch page faults and GPU clock ramp do not distort M=6.
+        for (int l = 0; l < kLayers; ++l) {
+            md::gr_a10_down_inj_simt_k8_raw(
+                layer_ptr(l), nullptr, true, d_xnh.ptr, d_loh.ptr, d_inj.as(),
+                hc_dim, hc, hc_lr, 6, s);
+        }
+        ck(g::stream_synchronize(s));
+
+        std::printf("\n=== Apple10 GR Wide-M DRAM-Cold Down+Inject [260, 8192] "
+                    "(%d layers = %.1f MiB, is_a10=%d) ===\n",
+                    kLayers, double(pool_bytes) / (1024.0 * 1024.0), int(is_a10));
+        std::printf("%-4s | %-18s | %9s | %8s | %10s | %8s\n",
+                    "M", "variant", "us/call", "GB/s", "81x ms/rd", "vs_prod");
+
+        for (size_t mi = 0; mi < kNM; ++mi) {
+            const int rows = kSweepM[mi];
+            const size_t xn_b = 2ULL * size_t(rows) * size_t(hc_dim);
+            const size_t lo_b = 2ULL * size_t(rows) * size_t(hc_lr);
+            const size_t inj_b = 4ULL * size_t(rows) * size_t(hc);
+            const double io_b = double(wd_bytes + xn_b + lo_b + inj_b);
+
+            const double p_us = bench_median_us([&](int l) {
+                md::gr_a10_down_inj_simt_k8_raw(
+                    layer_ptr(l), nullptr, true, d_xnh.ptr, d_loh.ptr, d_inj.as(),
+                    hc_dim, hc, hc_lr, rows, s);
+            });
+            dn_prod[mi] = p_us;
+            dn_widem[mi] = p_us;
+            std::printf("%-4d | %-18s | %7.2fus | %6.1fGB | %8.3fms | %7.2fx\n",
+                        rows, "prod_simt_k8", p_us, io_b / (p_us * 1e3), p_us * kCallsPerRd / 1e3, 1.0);
+
+            if (rows == 12) {
+                const double r12_us = bench_median_us([&](int l) {
+                    md::gr_a10_down_inj_simt_k8_r12_raw(
+                        layer_ptr(l), nullptr, true, d_xnh.ptr, d_loh.ptr, d_inj.as(),
+                        hc_dim, hc, hc_lr, rows, s);
+                });
+                dn_widem[mi] = r12_us;
+                std::printf("%-4d | %-18s | %7.2fus | %6.1fGB | %8.3fms | %7.2fx\n",
+                            rows, "simt_1pass_r12",
+                            r12_us, io_b / (r12_us * 1e3), r12_us * kCallsPerRd / 1e3, p_us / r12_us);
+            }
+        }
+    }
+
+    // ---- Stage 2: DRAM-cold gr_up [8192, 256] pool (>= 420 MiB) ----
+    {
+        const size_t pool_bytes = size_t(kLayers) * wu_bytes;
+        Buffer wu_pool(pool_bytes);
+        if (void* hv = g::host_view(wu_pool.ptr)) {
+            auto* dst = static_cast<uint8_t*>(hv);
+            for (int l = 0; l < kLayers; ++l) {
+                std::memcpy(dst + size_t(l) * wu_bytes, wu_one.raw.data(), wu_bytes);
+            }
+        } else {
+            for (int l = 0; l < kLayers; ++l) {
+                ck(g::memcpy_sync(static_cast<uint8_t*>(wu_pool.ptr) + size_t(l) * wu_bytes,
+                                  wu_one.raw.data(), wu_bytes, g::kHostToDevice));
+            }
+        }
+        p::repack_q8_0_to_k8_inplace_gpu(wu_pool.ptr, hc_lr, hc_dim, s, kLayers, wu_bytes);
+        ck(g::stream_synchronize(s));
+
+        auto layer_ptr = [&](int l) -> const void* {
+            return static_cast<const uint8_t*>(wu_pool.ptr) + size_t(l) * wu_bytes;
+        };
+
+        // Full pool warmup pass before M=6 so first-touch page faults and GPU clock ramp do not distort M=6.
+        for (int l = 0; l < kLayers; ++l) {
+            md::gr_a10_up_simt_k8_raw(
+                layer_ptr(l), d_loh.ptr, d_xnh.ptr, d_mix.as(), d_xh.ptr,
+                n_embd, hc_lr, 6, s);
+        }
+        ck(g::stream_synchronize(s));
+
+        std::printf("\n=== Apple10 GR Wide-M DRAM-Cold Up + Gate-Mean [8192, 256] "
+                    "(%d layers = %.1f MiB, is_a10=%d) ===\n",
+                    kLayers, double(pool_bytes) / (1024.0 * 1024.0), int(is_a10));
+        std::printf("%-4s | %-18s | %9s | %8s | %10s | %8s\n",
+                    "M", "variant", "us/call", "GB/s", "81x ms/rd", "vs_prod");
+
+        for (size_t mi = 0; mi < kNM; ++mi) {
+            const int rows = kSweepM[mi];
+            const size_t xn_b = 2ULL * size_t(rows) * size_t(hc_dim);
+            const size_t lo_b = 2ULL * size_t(rows) * size_t(hc_lr);
+            const size_t out_b = 4ULL * size_t(rows) * size_t(n_embd);
+            const size_t xh_b = 2ULL * size_t(rows) * size_t(n_embd);
+            const double io_b = double(wu_bytes + lo_b + xn_b + out_b + xh_b);
+
+            double ref_us = 0.0;
+            if (rows <= 8) {
+                const double ps_us = bench_median_us([&](int l) {
+                    md::gr_a10_up_simt_k8_raw(
+                        layer_ptr(l), d_loh.ptr, d_xnh.ptr, d_mix.as(), d_xh.ptr,
+                        n_embd, hc_lr, rows, s);
+                });
+                ref_us = ps_us;
+                up_prod[mi] = ps_us;
+                up_widem[mi] = ps_us;
+                std::printf("%-4d | %-18s | %7.2fus | %6.1fGB | %8.3fms | %7.2fx\n",
+                            rows, "prod_up_simt_k8", ps_us, io_b / (ps_us * 1e3), ps_us * kCallsPerRd / 1e3, 1.0);
+            }
+
+            if (is_a10) {
+                const double pv_us = bench_median_us([&](int l) {
+                    const void* wu_p = layer_ptr(l);
+                    L32UpRawArgs au{};
+                    au.w_up = wu_p;
+                    au.lo_h = d_loh.ptr;
+                    au.xn_h = d_xnh.ptr;
+                    au.out_mixed = d_mix.as();
+                    au.out_xh = d_xh.ptr;
+                    au.row_bytes = up_rb;
+                    au.n_embd = n_embd;
+                    au.hc_lr = hc_lr;
+                    au.rows = rows;
+                    const void* ptrs[5] = {wu_p, d_loh.ptr, d_xnh.ptr, d_mix.ptr, d_xh.ptr};
+                    const g::metal::Access modes[5] = {
+                        g::metal::Access::R, g::metal::Access::R, g::metal::Access::R,
+                        g::metal::Access::W, g::metal::Access::W};
+                    const size_t sizes[5] = {wu_bytes, lo_b, xn_b, out_b, xh_b};
+                    md::dispatch("poly_gr_a10", md::gr_a10_source(), "poly_a10_gr_up_v5_q8_k8", au, s,
+                                 {uint32_t((n_embd + 15) / 16), 1u, 1u}, 256u,
+                                 {ptrs, 5u, true, nullptr, modes, sizes}, 0u, /*fast_math=*/true);
+                });
+                if (ref_us <= 0.0) {
+                    ref_us = pv_us;
+                    up_prod[mi] = pv_us;
+                }
+                std::printf("%-4d | %-18s | %7.2fus | %6.1fGB | %8.3fms | %7.2fx\n",
+                            rows, "prod_up_v5_k8", pv_us, io_b / (pv_us * 1e3), pv_us * kCallsPerRd / 1e3, ref_us / pv_us);
+
+                const double pipe_us = bench_median_us([&](int l) {
+                    md::gr_a10_up_v5_k8_pipe_raw(
+                        layer_ptr(l), d_loh.ptr, d_xnh.ptr, d_mix.as(), d_xh.ptr,
+                        n_embd, hc_lr, rows, s);
+                });
+                if (rows >= 9) up_widem[mi] = pipe_us;
+                std::printf("%-4d | %-18s | %7.2fus | %6.1fGB | %8.3fms | %7.2fx\n",
+                            rows, "up_v5_pipe", pipe_us, io_b / (pipe_us * 1e3), pipe_us * kCallsPerRd / 1e3, ref_us / pipe_us);
+            }
+        }
+    }
+
+    // ---- Stage 3: Combined 81x (down + up) ms/rd summary ----
+    std::printf("\n=== Apple10 GR Wide-M Combined 81x (down + up) ms/rd Summary (simt_1pass_r12@12 + up_v5_pipe@9..16) ===\n");
+    std::printf("%-4s | %9s | %9s | %10s\n", "M", "prod_ms", "widem_ms", "delta");
+    for (size_t mi = 0; mi < kNM; ++mi) {
+        if (!is_a10 && kSweepM[mi] > 8) {
+            std::printf("%-4d | %9s | %9s | %10s\n", kSweepM[mi], "n/a", "n/a", "(A10 MPP)");
+            continue;
+        }
+        const double prod_ms = (dn_prod[mi] + up_prod[mi]) * kCallsPerRd / 1e3;
+        const double widem_ms = (dn_widem[mi] + up_widem[mi]) * kCallsPerRd / 1e3;
+        std::printf("%-4d | %7.3fms | %7.3fms | %+8.3fms\n",
+                    kSweepM[mi], prod_ms, widem_ms, widem_ms - prod_ms);
+    }
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     bool do_bench = false;
     bool do_bench_l32 = false;
+    bool do_bench_widem = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string_view(argv[i]) == "--bench") do_bench = true;
         if (std::string_view(argv[i]) == "--bench-l32") do_bench_l32 = true;
+        if (std::string_view(argv[i]) == "--bench-widem") do_bench_widem = true;
     }
 
     g::Stream s = nullptr;
@@ -3882,15 +4700,23 @@ int main(int argc, char** argv) {
 
     int bad = 0;
     const bool is_a10 = md::is_apple10();
-    std::printf("gr_a10_parity: is_apple10=%d, optimize=%d, dense_a10=%d, gr_a10=%d, v3=%d, v3_norm=%d, v5=%d, v5_sk=%d, simt_k8=%d\n",
+    std::printf("gr_a10_parity: is_apple10=%d, optimize=%d, dense_a10=%d, gr_a10=%d, v3=%d, v3_norm=%d, v5=%d, v5_sk=%d, simt_k8=%d, widem=%d\n",
                 int(is_a10), int(g::metal::optimize()), int(p::metal_dense_a10_enabled()),
                 int(p::metal_gr_a10_enabled()), int(p::metal_gr_a10_v3_enabled()),
                 int(p::metal_gr_a10_v3_norm_enabled()), int(p::gr_a10_v5_enabled()),
-                p::metal_gr_a10_v5_sk(), int(p::metal_gr_a10_down_inj_simt_k8_enabled()));
+                p::metal_gr_a10_v5_sk(), int(p::metal_gr_a10_down_inj_simt_k8_enabled()),
+                int(p::metal_gr_a10_widem_enabled()));
 
     if (do_bench_l32) {
         bad += check_compile_all_pipelines();
         if (bad == 0) bad += run_l32_bench(s, is_a10);
+        ck(g::stream_destroy(s));
+        std::printf("%s: %d failures\n", bad == 0 ? "PASS" : "FAIL", bad);
+        return bad == 0 ? 0 : 1;
+    }
+    if (do_bench_widem) {
+        bad += check_compile_all_pipelines();
+        if (bad == 0) bad += run_widem_bench(s, is_a10);
         ck(g::stream_destroy(s));
         std::printf("%s: %d failures\n", bad == 0 ? "PASS" : "FAIL", bad);
         return bad == 0 ? 0 : 1;
@@ -3976,6 +4802,26 @@ int main(int argc, char** argv) {
         }
         p::metal_gr_a10_set_v5_gz2_override(-1);
         p::metal_gr_a10_set_down_inj_simt_k8_override(-1);
+        for (int wm_ov : {0, 1}) {
+            p::metal_gr_a10_set_override(1);
+            p::metal_gr_a10_widem_set_override(wm_ov);
+            if (p::metal_gr_a10_widem_enabled()) {
+                std::printf("FAIL non-Apple10: widem override(%d) enabled widem\n", wm_ov);
+                ++bad;
+            }
+            if (md::gr_a10_widem_flag_on() != (wm_ov != 0)) {
+                std::printf("FAIL non-Apple10: widem flag mismatch (%d != %d)\n",
+                            int(md::gr_a10_widem_flag_on()), wm_ov);
+                ++bad;
+            }
+            p::warm_gr_a10_pipelines();
+            if (md::gr_a10_scratch_allocated_bytes() != 0) {
+                std::printf("FAIL non-Apple10: widem override(%d) allocated %zu bytes\n",
+                            wm_ov, md::gr_a10_scratch_allocated_bytes());
+                ++bad;
+            }
+        }
+        p::metal_gr_a10_widem_set_override(-1);
         p::metal_gr_a10_set_pad_arrive_override_for_test(-1);
         p::metal_gr_a10_set_v5_sk_override(-1);
         p::metal_gr_a10_set_v5_override(-1);
@@ -3991,6 +4837,7 @@ int main(int argc, char** argv) {
         bad += test_moe_combine_ss_and_apply_norm_parity(s);
         bad += test_inj_v5_parity(s);
         bad += test_down_inj_simt_k8_parity(s, /*is_a10=*/false);
+        bad += test_widem_parity(s, /*is_a10=*/false);
         bad += test_q4_gr_q8_k8_safe_reject(s);
         bad += check_compile_all_pipelines();
         if (do_bench) {
@@ -4067,11 +4914,15 @@ int main(int argc, char** argv) {
             bad += test_apple10_v5_gz2_parity(s, pad_arrive);
         }
 
+        // Apple10 wide-M (M=9..16) TileQ8_0_K8 GR kernels parity, WIDEM=0 policy, & ICB 3x replay
+        bad += test_widem_parity(s, /*is_a10=*/true);
+
         if (do_bench) {
             run_apple10_bench(s);
             bad += run_apple10_v5_cold_bench(s);
             bad += run_l32_bench(s, /*is_a10=*/true);
         }
+        p::metal_gr_a10_widem_set_override(-1);
         p::metal_gr_a10_set_pad_arrive_override_for_test(-1);
         p::metal_gr_a10_set_down_inj_simt_k8_override(-1);
         p::metal_gr_a10_set_v5_gz2_override(-1);

@@ -46,6 +46,7 @@ std::atomic<int> g_override_gr_a10_v5_sk{-1};
 std::atomic<int> g_override_gr_a10_pad_arrive{-1};
 std::atomic<int> g_override_gr_a10_v5_gz2{-1};
 std::atomic<int> g_override_gr_a10_down_inj_simt_k8{-1};
+std::atomic<int> g_override_gr_a10_widem{-1};
 std::atomic<int> g_override_gr_a10_sk_fuse{-1};
 std::atomic<bool> g_sk_fuse_ready_probed{false};
 
@@ -134,6 +135,15 @@ bool gr_a10_down_inj_simt_k8_explicit_on_impl() noexcept {
     const int ov = g_override_gr_a10_down_inj_simt_k8.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
     return gr_a10_down_inj_simt_k8_env() > 0;
+}
+
+bool gr_a10_widem_flag_on_impl() noexcept {
+    const int ov = g_override_gr_a10_widem.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool env_on = [] {
+        return metal_detail::parse_optional_bool_env("STRATA_METAL_GR_A10_WIDEM") == 1;
+    }();
+    return env_on;
 }
 
 bool gr_a10_sk_fuse_flag_on_impl() noexcept {
@@ -635,6 +645,30 @@ bool gr_a10_simt_k8_ready() noexcept {
     return ok;
 }
 
+bool gr_a10_widem_ready() noexcept {
+    static const bool ok = [] {
+        try {
+            std::string err;
+            const auto& simt_src = metal_detail::gr_a10_simt_source();
+            auto* p_dn = strata::poly::metal_detail::pipeline(
+                kSimtLibName, simt_src.c_str(), "poly_a10_gr_down_inj_simt_k8_ksg8_r12", err, true);
+            if (p_dn == nullptr || gpu::metal::max_threads(p_dn) < 256u) {
+                return false;
+            }
+            const auto& mpp_src = metal_detail::gr_a10_source();
+            auto* p_up = strata::poly::metal_detail::pipeline(
+                kLibName, mpp_src.c_str(), "poly_a10_gr_up_v5_q8_k8_pipe", err, true);
+            if (p_up == nullptr || gpu::metal::max_threads(p_up) < 256u) {
+                return false;
+            }
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }();
+    return ok;
+}
+
 bool gr_a10_norm_ready() noexcept {
     static const bool ok = [] {
         try {
@@ -756,6 +790,10 @@ bool gr_a10_v5_gz2_flag_on() noexcept {
 
 bool gr_a10_down_inj_simt_k8_flag_on() noexcept {
     return gr_a10_down_inj_simt_k8_flag_on_impl();
+}
+
+bool gr_a10_widem_flag_on() noexcept {
+    return gr_a10_widem_flag_on_impl();
 }
 
 bool gr_a10_sk_fuse_flag_on() noexcept {
@@ -948,9 +986,12 @@ void gr_a10_inj_v5_raw(bool is_k8, const void* w_inj, const void* xn_h, float* o
              {ptrs, 3u, true, nullptr, modes, sizes}, 0u, /*fast_math=*/true);
 }
 
-void gr_a10_down_inj_simt_k8_raw(const void* w_down, const void* w_inj, bool has_inject,
-                                 const void* xn_h, void* lo_h, float* out_inj,
-                                 int hc_dim, int hc, int hc_lr, int rows, void* stream) {
+namespace {
+
+void dispatch_gr_down_inj_simt_k8(const char* kname, uint32_t grid_y, uint32_t threads,
+                                  const void* w_down, const void* w_inj, bool has_inject,
+                                  const void* xn_h, void* lo_h, float* out_inj,
+                                  int hc_dim, int hc, int hc_lr, int rows, void* stream) {
     if (!w_down || !xn_h || !lo_h) return;
     if (hc_dim < 256 || (hc_dim % 256) != 0 || hc_lr <= 0 || rows <= 0) return;
     const bool need_inj = has_inject && (out_inj != nullptr);
@@ -1003,45 +1044,20 @@ void gr_a10_down_inj_simt_k8_raw(const void* w_down, const void* w_inj, bool has
         ptrs[nres] = out_inj; modes[nres] = gpu::metal::Access::W; sizes[nres++] = inj_b;
     }
 
-    static constexpr const char* kSmallR[8] = {
-        "poly_a10_gr_down_inj_simt_k8_ksg4_r1", "poly_a10_gr_down_inj_simt_k8_ksg4_r2",
-        "poly_a10_gr_down_inj_simt_k8_ksg4_r3", "poly_a10_gr_down_inj_simt_k8_ksg4_r4",
-        "poly_a10_gr_down_inj_simt_k8_ksg4_r5", "poly_a10_gr_down_inj_simt_k8_ksg4_r6",
-        "poly_a10_gr_down_inj_simt_k8_ksg8_r7", "poly_a10_gr_down_inj_simt_k8_ksg8_r8",
-    };
-
-    const char* kname = nullptr;
-    uint32_t grid_y = 1u;
-    uint32_t threads = 128u;
-    if (rows <= 6) {
-        kname = kSmallR[rows - 1];
-        grid_y = 1u;
-        threads = 128u;
-    } else if (rows <= 8) {
-        kname = kSmallR[rows - 1];
-        grid_y = 1u;
-        threads = 256u;
-    } else if (rows <= 16) {
-        kname = "poly_a10_gr_down_inj_simt_k8_ksg4_m8";
-        grid_y = uint32_t((rows + 7) / 8);
-        threads = 128u;
-    } else {
-        kname = "poly_a10_gr_down_inj_simt_k8_ksg2_m4";
-        grid_y = uint32_t((rows + 3) / 4);
-        threads = 64u;
-    }
     dispatch(kSimtLibName, gr_a10_simt_source(), kname, ad, stream,
              {uint32_t(n_out), grid_y, 1u}, threads,
              {ptrs, nres, true, nullptr, modes, sizes}, 0u, /*fast_math=*/true);
 }
 
-void gr_a10_up_simt_k8_raw(const void* w_up, const void* lo_h, const void* xn_h,
-                           float* out_mixed, void* out_xh,
-                           int n_embd, int hc_lr, int rows, void* stream) {
+void dispatch_gr_up_k8(const char* lib, const std::string& src, const char* kname,
+                       bool require_lo_align8, int max_rows,
+                       const void* w_up, const void* lo_h, const void* xn_h,
+                       float* out_mixed, void* out_xh,
+                       int n_embd, int hc_lr, int rows, void* stream) {
     if (!w_up || !lo_h || !xn_h || !out_mixed) return;
-    if (n_embd <= 0 || hc_lr < 256 || (hc_lr % 256) != 0 || rows < 1 || rows > 8) return;
+    if (n_embd <= 0 || hc_lr < 256 || (hc_lr % 256) != 0 || rows < 1 || rows > max_rows) return;
     if ((reinterpret_cast<uintptr_t>(w_up) & 15ULL) != 0ULL) return;
-    if ((reinterpret_cast<uintptr_t>(lo_h) & 7ULL) != 0ULL) return;
+    if (require_lo_align8 && (reinterpret_cast<uintptr_t>(lo_h) & 7ULL) != 0ULL) return;
 
     const uint64_t up_rb = quant::row_bytes(8, hc_lr);
     const int hc_dim = 4 * n_embd;
@@ -1081,16 +1097,79 @@ void gr_a10_up_simt_k8_raw(const void* w_up, const void* lo_h, const void* xn_h,
         ptrs[nres] = out_xh; modes[nres] = gpu::metal::Access::W; sizes[nres++] = xh_b;
     }
 
+    dispatch(lib, src, kname, au, stream,
+             {uint32_t((n_embd + 15) / 16), 1u, 1u}, 256u,
+             {ptrs, nres, true, nullptr, modes, sizes}, 0u, /*fast_math=*/true);
+}
+
+}  // namespace
+
+void gr_a10_down_inj_simt_k8_raw(const void* w_down, const void* w_inj, bool has_inject,
+                                 const void* xn_h, void* lo_h, float* out_inj,
+                                 int hc_dim, int hc, int hc_lr, int rows, void* stream) {
+    if (rows <= 0) return;
+
+    static constexpr const char* kSmallR[8] = {
+        "poly_a10_gr_down_inj_simt_k8_ksg4_r1", "poly_a10_gr_down_inj_simt_k8_ksg4_r2",
+        "poly_a10_gr_down_inj_simt_k8_ksg4_r3", "poly_a10_gr_down_inj_simt_k8_ksg4_r4",
+        "poly_a10_gr_down_inj_simt_k8_ksg4_r5", "poly_a10_gr_down_inj_simt_k8_ksg4_r6",
+        "poly_a10_gr_down_inj_simt_k8_ksg8_r7", "poly_a10_gr_down_inj_simt_k8_ksg8_r8",
+    };
+
+    const char* kname = nullptr;
+    uint32_t grid_y = 1u;
+    uint32_t threads = 128u;
+    if (rows <= 6) {
+        kname = kSmallR[rows - 1];
+        grid_y = 1u;
+        threads = 128u;
+    } else if (rows <= 8) {
+        kname = kSmallR[rows - 1];
+        grid_y = 1u;
+        threads = 256u;
+    } else if (rows <= 16) {
+        kname = "poly_a10_gr_down_inj_simt_k8_ksg4_m8";
+        grid_y = uint32_t((rows + 7) / 8);
+        threads = 128u;
+    } else {
+        kname = "poly_a10_gr_down_inj_simt_k8_ksg2_m4";
+        grid_y = uint32_t((rows + 3) / 4);
+        threads = 64u;
+    }
+    dispatch_gr_down_inj_simt_k8(kname, grid_y, threads, w_down, w_inj, has_inject,
+                                 xn_h, lo_h, out_inj, hc_dim, hc, hc_lr, rows, stream);
+}
+
+void gr_a10_up_simt_k8_raw(const void* w_up, const void* lo_h, const void* xn_h,
+                           float* out_mixed, void* out_xh,
+                           int n_embd, int hc_lr, int rows, void* stream) {
+    if (rows < 1 || rows > 8) return;
     static constexpr const char* kUpR[8] = {
         "poly_a10_gr_up_simt_k8_r1", "poly_a10_gr_up_simt_k8_r2",
         "poly_a10_gr_up_simt_k8_r3", "poly_a10_gr_up_simt_k8_r4",
         "poly_a10_gr_up_simt_k8_r5", "poly_a10_gr_up_simt_k8_r6",
         "poly_a10_gr_up_simt_k8_r7", "poly_a10_gr_up_simt_k8_r8",
     };
+    dispatch_gr_up_k8(kSimtLibName, gr_a10_simt_source(), kUpR[rows - 1],
+                      /*require_lo_align8=*/true, 8,
+                      w_up, lo_h, xn_h, out_mixed, out_xh, n_embd, hc_lr, rows, stream);
+}
 
-    dispatch(kSimtLibName, gr_a10_simt_source(), kUpR[rows - 1], au, stream,
-             {uint32_t((n_embd + 15) / 16), 1u, 1u}, 256u,
-             {ptrs, nres, true, nullptr, modes, sizes}, 0u, /*fast_math=*/true);
+void gr_a10_down_inj_simt_k8_r12_raw(const void* w_down, const void* w_inj, bool has_inject,
+                                     const void* xn_h, void* lo_h, float* out_inj,
+                                     int hc_dim, int hc, int hc_lr, int rows, void* stream) {
+    if (rows != 12) return;
+    dispatch_gr_down_inj_simt_k8("poly_a10_gr_down_inj_simt_k8_ksg8_r12", 1u, 256u,
+                                 w_down, w_inj, has_inject, xn_h, lo_h, out_inj,
+                                 hc_dim, hc, hc_lr, rows, stream);
+}
+
+void gr_a10_up_v5_k8_pipe_raw(const void* w_up, const void* lo_h, const void* xn_h,
+                              float* out_mixed, void* out_xh,
+                              int n_embd, int hc_lr, int rows, void* stream) {
+    dispatch_gr_up_k8(kLibName, gr_a10_source(), "poly_a10_gr_up_v5_q8_k8_pipe",
+                      /*require_lo_align8=*/false, kMaxRows,
+                      w_up, lo_h, xn_h, out_mixed, out_xh, n_embd, hc_lr, rows, stream);
 }
 
 void gr_a10_sk8_fuse_raw(const void* w_down, const void* w_inj, bool has_inject,
@@ -1278,6 +1357,16 @@ void metal_gr_a10_set_down_inj_simt_k8_override(int v) noexcept {
     g_override_gr_a10_down_inj_simt_k8.store(v, std::memory_order_relaxed);
 }
 
+bool metal_gr_a10_widem_enabled() noexcept {
+    if (!metal_gr_a10_enabled()) return false;
+    if (!gr_a10_widem_flag_on_impl()) return false;
+    return gr_a10_widem_ready();
+}
+
+void metal_gr_a10_widem_set_override(int v) noexcept {
+    g_override_gr_a10_widem.store(v, std::memory_order_relaxed);
+}
+
 bool metal_gr_a10_sk_fuse_enabled() noexcept {
     if (!metal_gr_a10_enabled()) return false;
     if (!gr_a10_sk_fuse_flag_on_impl()) return false;
@@ -1344,6 +1433,7 @@ void warm_gr_a10_pipelines() {
     }();
     (void) warmed;
     if (gr_a10_v5_flag_on() || gr_a10_down_inj_simt_k8_flag_on_impl() ||
+        gr_a10_widem_flag_on_impl() ||
         metal_planar_pack_enabled() || metal_planar_pack_registry_active()) {
         (void) gr_a10_v5_ready();
     }
@@ -1352,6 +1442,9 @@ void warm_gr_a10_pipelines() {
     }
     if (gr_a10_down_inj_simt_k8_flag_on_impl()) {
         (void) gr_a10_simt_k8_ready();
+    }
+    if (gr_a10_widem_flag_on_impl()) {
+        (void) gr_a10_widem_ready();
     }
     if (gr_a10_v5_flag_on() && gr_a10_v5_gz2_flag_on_impl()) {
         (void) gr_a10_v5_gz2_ready();
@@ -1373,7 +1466,8 @@ bool metal_gr_a10_fits(int w_down_type, int w_inj_type, const void* w_inj, bool 
     const int hc_dim = hc * n_embd;
     const bool wide_rows =
         metal_gr_a10_v3_enabled() ||
-        ((gr_a10_v5_enabled() || (metal_gr_a10_down_inj_simt_k8_enabled() && gr_a10_v5_ready())) &&
+        ((gr_a10_v5_enabled() ||
+          ((metal_gr_a10_down_inj_simt_k8_enabled() || metal_gr_a10_widem_enabled()) && gr_a10_v5_ready())) &&
          (hc_lr % 16) == 0 && hc_dim >= 256 && (hc_dim % 256) == 0);
     if (wide_rows) {
         if (rows < 1 || rows > kMaxRows) return false;
@@ -1489,7 +1583,9 @@ bool metal_gr_a10_read(int w_down_type, const void* w_down,
 
     const bool v5_shape_ok =
         (rows >= 1 && rows <= kMaxRows && (hc_lr % 16) == 0 && hc_dim >= 256 && (hc_dim % 256) == 0);
-    const bool want_v5 = gr_a10_v5_enabled() || any_k8 || metal_gr_a10_down_inj_simt_k8_enabled();
+    const bool want_v5 =
+        gr_a10_v5_enabled() || any_k8 ||
+        metal_gr_a10_down_inj_simt_k8_enabled() || metal_gr_a10_widem_enabled();
     const bool use_v5 = want_v5 && v5_shape_ok && gr_a10_v5_ready();
     if (any_k8 && !use_v5) {
         // Never misread TileQ8_0_K8 weights via raw Q8_0 v1/v3 kernels.
@@ -1579,6 +1675,14 @@ bool metal_gr_a10_read(int w_down_type, const void* w_down,
                               : 0ULL;
     const size_t arr_b = (sk > 1) ? (size_t(n_tiles) * sizeof(uint32_t)) : 0ULL;
 
+    const bool use_widem_down_inj =
+        metal_gr_a10_widem_enabled() &&
+        rows == 12 &&
+        down_k8 && (!need_inj || inj_k8) &&
+        hc_dim >= 256 && (hc_dim % 256) == 0 &&
+        (reinterpret_cast<uintptr_t>(w_down) & 15ULL) == 0ULL &&
+        (!need_inj || (reinterpret_cast<uintptr_t>(v5_w_inj) & 15ULL) == 0ULL);
+
     const bool use_simt_k8_down_inj =
         metal_gr_a10_down_inj_simt_k8_enabled() &&
         down_k8 && (!need_inj || inj_k8) &&
@@ -1586,7 +1690,11 @@ bool metal_gr_a10_read(int w_down_type, const void* w_down,
         (reinterpret_cast<uintptr_t>(w_down) & 15ULL) == 0ULL &&
         (!need_inj || (reinterpret_cast<uintptr_t>(v5_w_inj) & 15ULL) == 0ULL);
 
-    if (use_simt_k8_down_inj) {
+    if (use_widem_down_inj) {
+        metal_detail::gr_a10_down_inj_simt_k8_r12_raw(
+            w_down, eff_w_inj, need_inj, sc.xn_h, sc.lo_h, eff_out_inj,
+            hc_dim, hc, hc_lr, rows, stream);
+    } else if (use_simt_k8_down_inj) {
         metal_detail::gr_a10_down_inj_simt_k8_raw(
             w_down, eff_w_inj, need_inj, sc.xn_h, sc.lo_h, eff_out_inj,
             hc_dim, hc, hc_lr, rows, stream);
@@ -1694,13 +1802,23 @@ bool metal_gr_a10_read(int w_down_type, const void* w_down,
     }
 
     // Kernel 3: Single-dispatch 4-stream Q8_0 / TileQ8_0_K8 up + gate-mean -> out_mixed (+ optional direct FP16 out_xh)
+    const bool use_widem_up =
+        metal_gr_a10_widem_enabled() &&
+        rows >= 9 && rows <= 16 &&
+        up_k8 &&
+        hc_lr >= 256 && (hc_lr % 256) == 0 &&
+        (reinterpret_cast<uintptr_t>(w_up) & 15ULL) == 0ULL;
+
     const bool use_simt_k8_up =
         metal_gr_a10_down_inj_simt_k8_enabled() &&
         up_k8 && rows <= 8 &&
         hc_lr >= 256 && (hc_lr % 256) == 0 &&
         (reinterpret_cast<uintptr_t>(w_up) & 15ULL) == 0ULL;
 
-    if (use_simt_k8_up) {
+    if (use_widem_up) {
+        metal_detail::gr_a10_up_v5_k8_pipe_raw(
+            w_up, sc.lo_h, sc.xn_h, out_mixed, dst_xh, n_embd, hc_lr, rows, stream);
+    } else if (use_simt_k8_up) {
         metal_detail::gr_a10_up_simt_k8_raw(
             w_up, sc.lo_h, sc.xn_h, out_mixed, dst_xh, n_embd, hc_lr, rows, stream);
     } else {

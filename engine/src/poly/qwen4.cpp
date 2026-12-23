@@ -18847,6 +18847,7 @@ void Qwen4::maybe_repack_planar_q8_k8() {
     const int mode = poly::metal_planar_q8_k8_mode();
     const bool want_hc_simt_k8 =
         poly::metal_gr_a10_down_inj_simt_k8_enabled() ||
+        poly::metal_gr_a10_widem_enabled() ||
         poly::metal_gr_simt_k8_standalone_enabled() ||
         poly::metal_gr_a10_sk_fuse_enabled();
     if (mode == poly::kPlanarQ8K8Off && !want_hc_simt_k8) return;
