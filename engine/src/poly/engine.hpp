@@ -1478,6 +1478,9 @@ protected:
     }
     virtual void on_abandon_step() {}
     virtual void on_drop_recordings() {}
+    /// Number of architecture-private graphs (outside graphs_/rec_made_) currently held and reclaimable by
+    /// on_drop_recordings().
+    virtual size_t arch_graph_count() const noexcept { return 0; }
     /// Whether the model has a top-level output_norm.weight tensor (false for Qwen4, which uses output_hc_*).
     virtual bool has_output_norm() const { return true; }
     /// Width in floats of one row stored in hn_ for the draft block (n_embd_ by default; hc * n_embd_ for Qwen4).

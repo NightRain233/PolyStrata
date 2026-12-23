@@ -714,6 +714,48 @@ __global__ void dhq4_likeliest_remap_kernel(const float* __restrict__ x, int n, 
     out->prob = sum > 0.0f ? (1.0f / sum) : 0.0f;
 }
 
+__global__ void dhq4_likeliest_remap_batch_kernel(const float* __restrict__ logits, int n,
+                                                  const int32_t* __restrict__ vocab_dev, Likeliest* __restrict__ out) {
+    __shared__ float part[32];
+    __shared__ int first[32];
+    const int row = (int) blockIdx.x;
+    const float* __restrict__ x = logits + (size_t) row * (size_t) n;
+    const int n4 = ((uintptr_t) x & 15) == 0 ? n / 4 : 0;
+    const float4* __restrict__ x4 = reinterpret_cast<const float4*>(x);
+    float m = -INFINITY;
+#pragma unroll 4
+    for (int i = threadIdx.x; i < n4; i += blockDim.x) {
+        const float4 v = x4[i];
+        m = fmaxf(m, fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w)));
+    }
+    for (int i = 4 * n4 + threadIdx.x; i < n; i += blockDim.x) m = fmaxf(m, x[i]);
+    m = dhq4_block_max_f32(m, part);
+    int at = n;
+    float sum = 0.0f;
+    const auto one = [&](float v, int i) {
+        if (v == m) at = min(at, i);
+        if (v > m - 20.0f) sum += expf(v - m);
+    };
+#pragma unroll 4
+    for (int i = threadIdx.x; i < n4; i += blockDim.x) {
+        const float4 v = x4[i];
+        one(v.x, 4 * i);
+        one(v.y, 4 * i + 1);
+        one(v.z, 4 * i + 2);
+        one(v.w, 4 * i + 3);
+    }
+    for (int i = 4 * n4 + threadIdx.x; i < n; i += blockDim.x) one(x[i], i);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) at = min(at, __shfl_xor_sync(0xffffffffu, at, o, 32));
+    if ((threadIdx.x & 31) == 0) first[threadIdx.x >> 5] = at;
+    sum = dhq4_block_sum_f32(sum, part);
+    if (threadIdx.x != 0) return;
+    for (int k = 1; k < int(blockDim.x) / 32; ++k) at = min(at, first[k]);
+    const int idx = at < n ? at : 0;
+    out[row].token = vocab_dev ? vocab_dev[idx] : idx;
+    out[row].prob = sum > 0.0f ? (1.0f / sum) : 0.0f;
+}
+
 }  // namespace
 
 #if !defined(STRATA_HIP_GFX906)
@@ -942,6 +984,15 @@ void q4_likeliest_remap(const float* logits, int n, const int32_t* vocab_dev, Li
         throw std::invalid_argument("q4_likeliest_remap: invalid pointer or n");
     dhq4_likeliest_remap_kernel<<<1, 1024, 0, dhq4_cs(stream)>>>(logits, n, vocab_dev, out);
     dhq4_launched("q4_likeliest_remap");
+}
+
+void q4_likeliest_remap_batch(const float* logits, int n, int rows, const int32_t* vocab_dev, Likeliest* out,
+                               void* stream) {
+    if (rows <= 0) return;
+    if (!logits || !out || n <= 0)
+        throw std::invalid_argument("q4_likeliest_remap_batch: invalid pointer or n");
+    dhq4_likeliest_remap_batch_kernel<<<(unsigned) rows, 1024, 0, dhq4_cs(stream)>>>(logits, n, vocab_dev, out);
+    dhq4_launched("q4_likeliest_remap_batch");
 }
 
 }  // namespace strata::poly
