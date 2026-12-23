@@ -1254,6 +1254,7 @@ private:
     bool full_snaps_ = false;
 
 #if defined(STRATA_GPU_METAL)
+    void prewarm_metal_qsa_topk_dp();
     // Zero-copy GPU PLE (STRATA_METAL_GPU_PLE=1, >=32 GiB unified memory)
     const void* d_ple_table_ = nullptr;
     uint64_t* d_ple_mult_ = nullptr;

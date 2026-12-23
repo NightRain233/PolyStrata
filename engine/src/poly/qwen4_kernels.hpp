@@ -862,10 +862,13 @@ bool q4_metal_parallel_waves_enabled() noexcept;
 /// Returns true iff STRATA_METAL_FUSED_EPILOGUE=1 is set (default 0, opt-in).
 bool q4_metal_fused_epilogue_enabled() noexcept;
 
-/// Metal decode optimization toggles (0 = off, 1 = force on, unset = autotune && m5_decode, i.e. auto-ON on apple10):
-/// - STRATA_METAL_GR_V2: single-pass FP32 GR norm_stage_f + pipelined down_direct + 4-stream-parallel up_v2 (rows == 1).
-/// - STRATA_METAL_QSA_TOPK_SMALL: register-cached parallel QSA top-K for score_stride <= 4096.
-/// - STRATA_METAL_QSA_MERGE_GATE_Q8: fuse QSA split-attend merge + sigmoid gate + Q8_1 quantization.
+/// Metal decode optimization toggles (0 = off, 1 = force on):
+/// - STRATA_METAL_GR_V2: single-pass FP32 GR norm_stage_f + pipelined down_direct + 4-stream-parallel up_v2 (rows == 1;
+///   unset = autotune && m5_decode).
+/// - STRATA_METAL_QSA_TOPK_SMALL: register-cached parallel QSA top-K for score_stride <= 4096
+///   (unset = autotune && m5_decode).
+/// - STRATA_METAL_QSA_MERGE_GATE_Q8: fuse QSA split-attend merge + sigmoid gate + Q8_1 quantization
+///   (unset = autotune && (m5_decode || verified Apple9 M4 tier)).
 bool q4_metal_gr_v2_enabled() noexcept;
 bool q4_metal_qsa_topk_small_enabled() noexcept;
 bool q4_metal_qsa_merge_gate_q8_enabled() noexcept;
@@ -1563,9 +1566,22 @@ void metal_qsa_seqs_split_boost_set_override(int v) noexcept;
 bool metal_qsa_decode_shared_pfx_enabled() noexcept;
 void metal_qsa_decode_shared_pfx_set_override(int v) noexcept;
 
-/// Opt-in cross-chip parallel decode QSA top-K toggle (STRATA_METAL_QSA_TOPK_DECODE_PAR, default OFF / 0).
+/// Vectorized 0-TGSM 0-barrier NVFP4-G16 QSA decode attend toggle
+/// (STRATA_METAL_QSA_NVFP4_FAST: 0 = off, 1 = on, unset = autotune && verified Apple9 M4 tier).
+bool metal_qsa_nvfp4_fast_enabled() noexcept;
+void metal_qsa_nvfp4_fast_set_override(int v) noexcept;
+
+/// Cross-chip parallel decode QSA top-K toggle
+/// (STRATA_METAL_QSA_TOPK_DECODE_PAR: 0 = off, 1 = on, unset = autotune && verified Apple9 M4 tier).
 bool q4_metal_qsa_topk_decode_par_enabled() noexcept;
 void set_qsa_topk_decode_par_for_test(int mode) noexcept;
+/// Pre-allocate and zero the 128 KiB QSA_TOPK_DECODE_PAR histogram scratch outside Metal ICB capture.
+void q4_metal_qsa_topk_dp_prewarm(void* stream);
+
+/// 0-TGSM register-resident 2-row SIMT FP16 QSA indexer score toggle (rows == 2, idx_heads == 4, idx_dim == 128)
+/// (STRATA_METAL_QSA_SCORE_SIMT_R: 0 = off, 1 = on, unset = autotune && verified Apple9 M4 tier).
+bool q4_metal_qsa_score_simt_r_enabled() noexcept;
+void q4_metal_qsa_score_simt_r_set_override(int v) noexcept;
 
 /// Opt-in Apple10 1-dispatch U16 QSA decode score + 2-stage U16 top-K toggle (STRATA_METAL_QSA_DECODE_U16, default OFF / 0).
 bool q4_metal_qsa_decode_u16_enabled() noexcept;
@@ -1615,7 +1631,7 @@ bool q4_qsa_a10_attend_seqs(const float* q, const Q4MetalKvSeqs& seqs,
                             float* part_buf, size_t part_floats,
                             int dim, int n_head, int n_kv, float scale, void* stream);
 
-/// Pre-compile enabled Apple10 QSA decode pipelines (no-op when disabled or on non-Apple10; 0 GPU bytes).
+/// Pre-compile enabled QSA decode pipelines (no-op when disabled; 0 GPU bytes).
 void q4_qsa_a10_warm_pipelines();
 #endif
 

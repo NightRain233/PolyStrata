@@ -90,6 +90,7 @@ constexpr const char* kSharedPfxKernels[] = {
 };
 
 std::atomic<int> g_override_qsa_a10_fast{-1};
+std::atomic<int> g_override_qsa_nvfp4_fast{-1};
 std::atomic<int> g_override_qsa_a10_fexp{-1};
 std::atomic<int> g_override_qsa_a10_merge_v2{-1};
 std::atomic<int> g_override_qsa_a10_cow{-1};
@@ -1154,6 +1155,29 @@ bool metal_qsa_a10_fast_enabled() noexcept {
     return qsa_a10_ready();
 }
 
+void metal_qsa_nvfp4_fast_set_override(int v) noexcept {
+    g_override_qsa_nvfp4_fast.store(v, std::memory_order_relaxed);
+}
+
+bool metal_qsa_nvfp4_fast_enabled() noexcept {
+    if (!gpu::metal::optimize()) return false;
+    const int ov = g_override_qsa_nvfp4_fast.load(std::memory_order_relaxed);
+    bool on = false;
+    if (ov >= 0) {
+        on = (ov != 0);
+    } else {
+        static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_NVFP4_FAST");
+        if (env >= 0) {
+            on = (env != 0);
+        } else {
+            on = metal_detail::metal_autotune_enabled() &&
+                 metal_detail::is_apple9_m4_tier(metal_detail::hw_topo());
+        }
+    }
+    if (!on) return false;
+    return metal_detail::qsa_a10_nvfp4_ready();
+}
+
 void metal_qsa_a10_fexp_set_override(int v) noexcept {
     g_override_qsa_a10_fexp.store(v, std::memory_order_relaxed);
 }
@@ -1259,6 +1283,9 @@ void q4_qsa_a10_warm_pipelines() {
     if (metal_qsa_decode_shared_pfx_enabled()) {
         (void) metal_detail::qsa_a10_shared_pfx_ready();
     }
+    if (metal_qsa_nvfp4_fast_enabled()) {
+        (void) metal_detail::qsa_a10_nvfp4_ready();
+    }
     if (!metal_qsa_a10_fast_enabled()) return;
     (void) qsa_a10_ready();
     (void) metal_detail::qsa_a10_nvfp4_ready();
@@ -1301,7 +1328,7 @@ bool q4_qsa_a10_attend_nvfp4_try(const float* q, const uint8_t* k_nvfp4, const u
                                  const float* qg, void* out_xh, float* out_f32, void* q8_out,
                                  float* part_buf, size_t part_floats,
                                  int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream) {
-    if (!metal_qsa_a10_fast_enabled()) return false;
+    if (!metal_qsa_a10_fast_enabled() && !metal_qsa_nvfp4_fast_enabled()) return false;
     return metal_detail::qsa_a10_attend_nvfp4_raw(
         q, k_nvfp4, v_nvfp4, sel_ids, sel_cap, sel_count,
         qg, out_xh, out_f32, q8_out, part_buf, part_floats,

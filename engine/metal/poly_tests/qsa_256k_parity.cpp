@@ -7,6 +7,7 @@
 // on BOTH Apple9 (M4) and Apple10, plus full U16 score+topk on Apple10.
 #include "test_utils.hpp"
 #include "../src/poly/hw_topo.hpp"
+#include "../src/poly/quantized.hpp"
 #include "qwen4_kernels.hpp"
 #include "qwen4_kv_nvfp4.hpp"
 #include "strata/gpu/metal.hpp"
@@ -14,12 +15,14 @@
 #include "ggml.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <numeric>
 #include <random>
 #include <string>
@@ -129,20 +132,133 @@ int test_policy_and_zero_alloc(g::Stream s, bool is_a10) {
     expect(md::q4_qsa_topk_part_scratch_bytes() == 0, "initial part scratch must be 0");
 
     p::set_qsa_topk_decode_par_for_test(-1);
+    p::set_qsa_merge_gate_q8_for_test(-1);
+    p::q4_metal_qsa_score_simt_r_set_override(-1);
     p::set_qsa_decode_u16_for_test(-1);
-    if (!std::getenv("STRATA_METAL_QSA_TOPK_DECODE_PAR")) {
-        expect(!p::q4_metal_qsa_topk_decode_par_enabled(), "QSA_TOPK_DECODE_PAR must default OFF");
-    }
+
+    auto make_topo = [](bool a10, int gen, int cores, uint64_t ram_gib) {
+        md::MetalHwTopo t{};
+        t.is_apple10 = a10;
+        t.gpu_gen = gen;
+        t.gpu_cores = cores;
+        t.host_ram_bytes = ram_gib << 30;
+        return t;
+    };
+    const md::MetalHwTopo a9_m4_on[] = {
+        make_topo(false, 16, 8, 16),
+        make_topo(false, 16, 10, 16),
+        make_topo(false, 16, 16, 24),
+    };
+    const md::MetalHwTopo a9_unmeasured[] = {
+        make_topo(false, 15, 10, 16),  // M3 (gen < 16)
+        make_topo(false, 16, 10, 32),  // M4 32G (> 24 GiB)
+        make_topo(false, 16, 20, 24),  // M4 20c (> 16 cores)
+        make_topo(false, 16, 7, 16),   // < 8 cores
+        make_topo(false, 16, 10, 0),   // unknown RAM
+    };
+    const md::MetalHwTopo a10_tiers[] = {
+        make_topo(true, 17, 10, 16),
+        make_topo(true, 17, 40, 64),
+    };
+
+    auto check_a9_m4_policy = [&](const char* env_name, auto set_ov, auto fn, bool apple10_auto_on) {
+        const bool env_unset = (md::parse_optional_bool_env(env_name) < 0);
+        const bool m5_unset = (md::parse_optional_bool_env("STRATA_METAL_M5_DECODE") < 0);
+        set_ov(-1);
+        md::set_m5_decode_for_test(-1);
+        if (env_unset && (!apple10_auto_on || m5_unset)) {
+            md::set_metal_autotune_override_for_test(1);
+            for (const auto& t : a9_m4_on) {
+                md::set_hw_topo_override_for_test(&t);
+                if (!fn()) {
+                    std::printf("FAIL policy %s: expected ON on verified Apple9 M4 (gen=%d c=%d ram=%lluG)\n",
+                                env_name, t.gpu_gen, t.gpu_cores,
+                                static_cast<unsigned long long>(t.host_ram_bytes >> 30));
+                    ++bad;
+                }
+            }
+            for (const auto& t : a9_unmeasured) {
+                md::set_hw_topo_override_for_test(&t);
+                if (fn()) {
+                    std::printf("FAIL policy %s: expected OFF on unmeasured Apple9 (gen=%d c=%d ram=%lluG)\n",
+                                env_name, t.gpu_gen, t.gpu_cores,
+                                static_cast<unsigned long long>(t.host_ram_bytes >> 30));
+                    ++bad;
+                }
+            }
+            for (const auto& t : a10_tiers) {
+                md::set_hw_topo_override_for_test(&t);
+                if (fn() != apple10_auto_on) {
+                    std::printf("FAIL policy %s: expected %s on Apple10\n",
+                                env_name, apple10_auto_on ? "ON" : "OFF");
+                    ++bad;
+                }
+            }
+            if (apple10_auto_on) {
+                md::set_hw_topo_override_for_test(&a10_tiers[1]);
+                md::set_m5_decode_for_test(0);
+                if (fn()) {
+                    std::printf("FAIL policy %s: expected OFF on Apple10 when m5_decode=0\n", env_name);
+                    ++bad;
+                }
+                md::set_m5_decode_for_test(-1);
+            }
+            md::set_hw_topo_override_for_test(&a9_m4_on[1]);
+            md::set_metal_autotune_override_for_test(0);
+            if (fn()) {
+                std::printf("FAIL policy %s: expected OFF when autotune=0\n", env_name);
+                ++bad;
+            }
+        }
+        md::set_metal_autotune_override_for_test(1);
+        md::set_hw_topo_override_for_test(&a9_m4_on[1]);
+        set_ov(0);
+        if (fn()) {
+            std::printf("FAIL policy %s: override=0 must disable\n", env_name);
+            ++bad;
+        }
+        md::set_hw_topo_override_for_test(&a9_unmeasured[0]);
+        set_ov(1);
+        if (!fn()) {
+            std::printf("FAIL policy %s: override=1 must enable\n", env_name);
+            ++bad;
+        }
+        g::metal::set_optimize(false);
+        if (fn()) {
+            std::printf("FAIL policy %s: optimize=false must disable\n", env_name);
+            ++bad;
+        }
+        g::metal::set_optimize(true);
+
+        set_ov(-1);
+        md::set_m5_decode_for_test(-1);
+        md::set_metal_autotune_override_for_test(-1);
+        md::set_hw_topo_override_for_test(nullptr);
+    };
+
+    check_a9_m4_policy("STRATA_METAL_QSA_TOPK_DECODE_PAR",
+                       p::set_qsa_topk_decode_par_for_test,
+                       p::q4_metal_qsa_topk_decode_par_enabled,
+                       /*apple10_auto_on=*/false);
+    check_a9_m4_policy("STRATA_METAL_QSA_MERGE_GATE_Q8",
+                       p::set_qsa_merge_gate_q8_for_test,
+                       p::q4_metal_qsa_merge_gate_q8_enabled,
+                       /*apple10_auto_on=*/true);
+    check_a9_m4_policy("STRATA_METAL_QSA_SCORE_SIMT_R",
+                       p::q4_metal_qsa_score_simt_r_set_override,
+                       p::q4_metal_qsa_score_simt_r_enabled,
+                       /*apple10_auto_on=*/false);
+
     if (!std::getenv("STRATA_METAL_QSA_DECODE_U16")) {
         expect(!p::q4_metal_qsa_decode_u16_enabled(), "QSA_DECODE_U16 must default OFF");
     }
 
-    p::set_qsa_topk_decode_par_for_test(1);
-    expect(p::q4_metal_qsa_topk_decode_par_enabled(), "QSA_TOPK_DECODE_PAR override=1 must enable");
-    g::metal::set_optimize(false);
-    expect(!p::q4_metal_qsa_topk_decode_par_enabled(), "optimize=false must disable QSA_TOPK_DECODE_PAR");
-    g::metal::set_optimize(true);
+    // Zero-alloc check: prewarm when disabled must allocate 0 bytes
+    p::set_qsa_topk_decode_par_for_test(0);
+    p::q4_metal_qsa_topk_dp_prewarm(s);
+    expect(md::q4_qsa_topk_dp_scratch_bytes() == 0, "prewarm when disabled must allocate 0 bytes");
 
+    p::set_qsa_topk_decode_par_for_test(1);
     // Zero-alloc check: <= 4096 and <= 16384 blocks must allocate 0 DP scratch bytes
     for (int stride : {4096, 8192, 16384}) {
         const int rows = 4, top_blocks = 64, idx_block = 4;
@@ -297,6 +413,68 @@ int test_topk_decode_par_parity(g::Stream s, std::mt19937& rng) {
         ++bad;
     }
 
+    // Verify q4_metal_qsa_topk_dp_prewarm(stream) + 256K (score_stride=65536) Metal ICB Graph capture
+    // captures the 2-stage DP path directly WITHOUT any prior eager q4_qsa_topk call or fallback to large_2pass.
+    {
+        const int stride = 65536, rows = 4, top_b = 512, sel_cap = top_b * idx_block + idx_block;
+        std::vector<float> h_s(size_t(rows) * size_t(stride));
+        std::uniform_real_distribution<float> dist(-1.0f, 10.0f);
+        for (float& v : h_s) v = dist(rng);
+        Buffer d_s(h_s);
+        Buffer d_at(2u * sizeof(long long));
+        Buffer d_ids_got(size_t(rows) * size_t(sel_cap) * sizeof(int32_t));
+        Buffer d_cnt_got(size_t(rows) * sizeof(int32_t));
+        Buffer d_ids_ref(size_t(rows) * size_t(sel_cap) * sizeof(int32_t));
+        Buffer d_cnt_ref(size_t(rows) * sizeof(int32_t));
+
+        p::set_qsa_topk_decode_par_for_test(1);
+        p::q4_metal_qsa_topk_dp_prewarm(s);
+        if (md::q4_qsa_topk_dp_scratch_bytes() != 131072u) {
+            std::printf("FAIL dp_prewarm_256k: expected 131072 scratch bytes, got %zu\n",
+                        md::q4_qsa_topk_dp_scratch_bytes());
+            ++bad;
+        }
+        g::Graph graph = nullptr;
+        g::GraphExec exec = nullptr;
+        ck(g::begin_capture(s));
+        p::q4_qsa_topk(d_s.as<float>(), stride, d_ids_got.as<int32_t>(), sel_cap,
+                       d_cnt_got.as<int32_t>(), top_b, idx_block, 0, rows, s, d_at.as<long long>());
+        ck(g::end_capture(s, &graph));
+        // If capture fell back to large_2pass, captured_in_graph would still be false and release() would free to 0.
+        md::release_qsa_topk_dp_scratch(s);
+        if (md::q4_qsa_topk_dp_scratch_bytes() != 131072u) {
+            std::printf("FAIL dp_prewarm_256k: ICB capture fell back to large_2pass (scratch=%zu)\n",
+                        md::q4_qsa_topk_dp_scratch_bytes());
+            ++bad;
+        }
+        ck(g::graph_instantiate(&exec, graph));
+        ck(g::graph_destroy(graph));
+
+        const int64_t pos_iters[3] = {
+            int64_t(stride - 500) * idx_block + 1,
+            int64_t(stride - 4) * idx_block + 3,
+            int64_t(top_b - 5) * idx_block + 2,
+        };
+        for (int it = 0; it < 3; ++it) {
+            const long long at_val[2] = {pos_iters[it], 0};
+            d_at.put(at_val, sizeof(at_val));
+            ck(g::graph_launch(exec, s));
+            p::set_qsa_topk_decode_par_for_test(0);
+            p::q4_qsa_topk(d_s.as<float>(), stride, d_ids_ref.as<int32_t>(), sel_cap,
+                           d_cnt_ref.as<int32_t>(), top_b, idx_block, 0, rows, s, d_at.as<long long>());
+            p::set_qsa_topk_decode_par_for_test(1);
+            ck(g::stream_synchronize(s));
+            char lbl[96];
+            std::snprintf(lbl, sizeof lbl, "dp_topk_prewarm_256k_graph(it=%d)", it);
+            bad += compare_sel(d_ids_got.read<int32_t>(size_t(rows) * size_t(sel_cap)),
+                               d_cnt_got.read<int32_t>(size_t(rows)),
+                               d_ids_ref.read<int32_t>(size_t(rows) * size_t(sel_cap)),
+                               d_cnt_ref.read<int32_t>(size_t(rows)),
+                               rows, sel_cap, lbl);
+        }
+        ck(g::graph_exec_destroy(exec));
+    }
+
     // Metal ICB Graph capture + 3x replay for both 1-dispatch (8192) and 2-stage (32768)
     for (int stride : {8192, 32768}) {
         const int rows = 4, top_b = 512, sel_cap = top_b * idx_block + idx_block;
@@ -311,14 +489,8 @@ int test_topk_decode_par_parity(g::Stream s, std::mt19937& rng) {
         Buffer d_cnt_ref(size_t(rows) * sizeof(int32_t));
 
         p::set_qsa_topk_decode_par_for_test(1);
-        // Warm 2-stage DP scratch eagerly before ICB capture (QsaTopkDpScratch intentionally refuses
-        // malloc+memset mid-capture and falls back to stock large_2pass unless pre-warmed).
         if (stride > 16384) {
-            const long long warm_at[2] = {int64_t(stride - 500) * idx_block + 1, 0};
-            d_at.put(warm_at, sizeof(warm_at));
-            p::q4_qsa_topk(d_s.as<float>(), stride, d_ids_got.as<int32_t>(), sel_cap,
-                           d_cnt_got.as<int32_t>(), top_b, idx_block, 0, rows, s, d_at.as<long long>());
-            ck(g::stream_synchronize(s));
+            p::q4_metal_qsa_topk_dp_prewarm(s);
         }
         g::Graph graph = nullptr;
         g::GraphExec exec = nullptr;
@@ -775,6 +947,309 @@ int test_nvfp4_stacking_and_u16_score(g::Stream s, std::mt19937& rng, bool is_a1
     return bad;
 }
 
+int compare_f32_zero_ulp(const std::vector<float>& got, const std::vector<float>& ref, const char* label) {
+    if (got.size() != ref.size()) {
+        std::printf("FAIL %s: size mismatch got=%zu ref=%zu\n", label, got.size(), ref.size());
+        return 1;
+    }
+    if (std::memcmp(got.data(), ref.data(), ref.size() * sizeof(float)) == 0) return 0;
+    int diffs = 0;
+    size_t first = 0;
+    uint32_t gb = 0, rb = 0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        uint32_t g0 = 0, r0 = 0;
+        std::memcpy(&g0, &got[i], 4u);
+        std::memcpy(&r0, &ref[i], 4u);
+        if (g0 != r0) {
+            if (diffs == 0) {
+                first = i;
+                gb = g0;
+                rb = r0;
+            }
+            ++diffs;
+        }
+    }
+    std::printf("FAIL %s: %d/%zu 0-ULP bit diffs (first idx=%zu got=0x%08x(%g) ref=0x%08x(%g))\n",
+                label, diffs, ref.size(), first, gb, got[first], rb, ref[first]);
+    return 1;
+}
+
+int test_score_simt_r_parity_and_bench(g::Stream s, std::mt19937& rng) {
+    int bad = 0;
+    const int idx_heads = 4, idx_dim = 128, idx_block = 4;
+    const int kMaxRows = 4;
+    const int kMaxBlocks = 65536;
+    const int kMaxStride = kMaxBlocks + 16;
+
+    // Force QSA MPP OFF during this test so q4_qsa_score_f16_r2 and batch_mma_f16 execute on BOTH Apple9 & Apple10.
+    const char* prev_mpp_env = std::getenv("STRATA_METAL_QSA_MPP");
+    const bool had_mpp = (prev_mpp_env != nullptr);
+    const std::string prev_mpp = had_mpp ? std::string(prev_mpp_env) : std::string();
+    auto restore_env = [&]() {
+        if (had_mpp) setenv("STRATA_METAL_QSA_MPP", prev_mpp.c_str(), 1);
+        else unsetenv("STRATA_METAL_QSA_MPP");
+        p::q4_metal_qsa_score_simt_r_set_override(-1);
+        g::metal::set_optimize(true);
+    };
+    setenv("STRATA_METAL_QSA_MPP", "0", 1);
+
+    std::uniform_real_distribution<float> dist(-0.75f, 0.75f);
+    std::vector<float> h_q(size_t(kMaxRows) * size_t(idx_heads) * size_t(idx_dim));
+    for (float& v : h_q) v = dist(rng);
+    Buffer d_q(h_q);
+
+    // Reusable 65536-block FP16 pool with NaN-poisoned tail blocks [65534, 65536) for causal boundary checks.
+    std::vector<uint16_t> h_pool_64k(size_t(kMaxBlocks) * size_t(idx_dim));
+    for (size_t i = 0; i < h_pool_64k.size(); ++i) h_pool_64k[i] = ggml_fp32_to_fp16(dist(rng));
+    for (int b = kMaxBlocks - 2; b < kMaxBlocks; ++b) {
+        for (int d = 0; d < idx_dim; ++d) h_pool_64k[size_t(b) * size_t(idx_dim) + size_t(d)] = 0x7E00u;
+    }
+    Buffer d_pool_64k(h_pool_64k.size() * sizeof(uint16_t));
+    d_pool_64k.put(h_pool_64k.data(), h_pool_64k.size() * sizeof(uint16_t));
+
+    Buffer d_sc_ref(size_t(kMaxRows) * size_t(kMaxStride) * sizeof(float));
+    Buffer d_sc_got(size_t(kMaxRows) * size_t(kMaxStride) * sizeof(float));
+    Buffer d_at(2u * sizeof(long long));
+
+    const int blk_cases[] = {512, 16384, 65536};
+
+    // 1) Exhaustive 0-ULP parity for rows == 2 (q4_qsa_score_f16_r2 vs q4_qsa_score_f16_kernel)
+    //    across max_blocks={512,16384,65536}, uniform_committed={false,true}, causal boundary + NaN tail,
+    //    host pos & device at!=nullptr.
+    for (int max_blocks : blk_cases) {
+        const int score_stride = (max_blocks == kMaxBlocks) ? max_blocks : (max_blocks + 13);
+        const int64_t pos = int64_t(max_blocks - 4) * int64_t(idx_block) + 2;
+        const long long at_val[2] = {pos, 0};
+        d_at.put(at_val, sizeof(at_val));
+
+        std::unique_ptr<Buffer> d_pool_sub;
+        const uint16_t* pool_ptr = d_pool_64k.as<uint16_t>();
+        if (max_blocks != kMaxBlocks) {
+            std::vector<uint16_t> sub(h_pool_64k.begin(), h_pool_64k.begin() + ptrdiff_t(size_t(max_blocks) * idx_dim));
+            for (int b = max_blocks - 2; b < max_blocks; ++b) {
+                for (int d = 0; d < idx_dim; ++d) sub[size_t(b) * size_t(idx_dim) + size_t(d)] = 0x7E00u;
+            }
+            d_pool_sub = std::make_unique<Buffer>(sub.size() * sizeof(uint16_t));
+            d_pool_sub->put(sub.data(), sub.size() * sizeof(uint16_t));
+            pool_ptr = d_pool_sub->as<uint16_t>();
+        }
+
+        const int rows = 2;
+        const size_t sc_n = size_t(rows) * size_t(score_stride);
+        std::vector<float> init_sc(sc_n, 987.5f);
+        for (bool uniform_committed : {false, true}) {
+            for (bool use_at : {false, true}) {
+                d_sc_ref.put(init_sc.data(), sc_n * sizeof(float));
+                d_sc_got.put(init_sc.data(), sc_n * sizeof(float));
+
+                const long long* at_p = use_at ? d_at.as<long long>() : nullptr;
+                const int64_t call_pos = use_at ? 0 : pos;
+
+                // Reference: q4_qsa_score_f16_kernel (optimize=false)
+                g::metal::set_optimize(false);
+                p::q4_qsa_score_f16(d_q.as<float>(), pool_ptr, d_sc_ref.as<float>(),
+                                    score_stride, max_blocks, idx_heads, idx_dim, idx_block,
+                                    call_pos, rows, s, at_p, nullptr, uniform_committed);
+                // Candidate: q4_qsa_score_f16_r2 (rows == 2)
+                g::metal::set_optimize(true);
+                p::q4_metal_qsa_score_simt_r_set_override(1);
+                p::q4_qsa_score_f16(d_q.as<float>(), pool_ptr, d_sc_got.as<float>(),
+                                    score_stride, max_blocks, idx_heads, idx_dim, idx_block,
+                                    call_pos, rows, s, at_p, nullptr, uniform_committed);
+                ck(g::stream_synchronize(s));
+
+                char lbl[128];
+                std::snprintf(lbl, sizeof lbl, "score_simt_r2(M=2,B=%d,uni=%d,at=%d)",
+                              max_blocks, int(uniform_committed), int(use_at));
+                bad += compare_f32_zero_ulp(d_sc_got.read<float>(sc_n), d_sc_ref.read<float>(sc_n), lbl);
+            }
+        }
+    }
+
+    // 1b) Verify rows == 4 stays 0-ULP on q4_qsa_score_batch_mma_f16 regardless of simt_r override (0 vs 1).
+    for (int max_blocks : {512, 65536}) {
+        const int rows = 4;
+        const size_t sc_n = size_t(rows) * size_t(max_blocks);
+        const int64_t pos = int64_t(max_blocks - 4) * int64_t(idx_block) + 2;
+        g::metal::set_optimize(true);
+        p::q4_metal_qsa_score_simt_r_set_override(0);
+        p::q4_qsa_score_f16(d_q.as<float>(), d_pool_64k.as<uint16_t>(), d_sc_ref.as<float>(),
+                            max_blocks, max_blocks, idx_heads, idx_dim, idx_block, pos, rows, s);
+        p::q4_metal_qsa_score_simt_r_set_override(1);
+        p::q4_qsa_score_f16(d_q.as<float>(), d_pool_64k.as<uint16_t>(), d_sc_got.as<float>(),
+                            max_blocks, max_blocks, idx_heads, idx_dim, idx_block, pos, rows, s);
+        ck(g::stream_synchronize(s));
+        char lbl[96];
+        std::snprintf(lbl, sizeof lbl, "score_rows4_stays_mma(B=%d)", max_blocks);
+        bad += compare_f32_zero_ulp(d_sc_got.read<float>(sc_n), d_sc_ref.read<float>(sc_n), lbl);
+    }
+
+    // 2) 2-segment CoW (pfx_blocks > 0) 0-ULP parity for rows == 2 across 512 / 16384 / 65536 blocks
+    struct CowCase { int max_blocks; int pfx_blocks; };
+    const CowCase cow_cases[] = {
+        {512,   127},
+        {16384, 4099},
+        {65536, 32771},
+    };
+    for (const auto& cc : cow_cases) {
+        const size_t pfx_elems = size_t(cc.pfx_blocks) * size_t(idx_dim);
+        const size_t sfx_elems = size_t(cc.max_blocks - cc.pfx_blocks) * size_t(idx_dim);
+        std::vector<uint16_t> flat(h_pool_64k.begin(), h_pool_64k.begin() + ptrdiff_t(pfx_elems + sfx_elems));
+        // Poison future tail blocks beyond pos
+        const int64_t pos = int64_t(cc.max_blocks - 4) * int64_t(idx_block) + 2;
+        for (int b = cc.max_blocks - 2; b < cc.max_blocks; ++b) {
+            for (int d = 0; d < idx_dim; ++d) flat[size_t(b) * size_t(idx_dim) + size_t(d)] = 0x7E00u;
+        }
+        Buffer d_flat(flat.size() * sizeof(uint16_t));
+        d_flat.put(flat.data(), flat.size() * sizeof(uint16_t));
+        Buffer d_pfx(pfx_elems * sizeof(uint16_t));
+        d_pfx.put(flat.data(), pfx_elems * sizeof(uint16_t));
+        Buffer d_sfx(sfx_elems * sizeof(uint16_t));
+        d_sfx.put(flat.data() + pfx_elems, sfx_elems * sizeof(uint16_t));
+
+        p::QsaKv2Seg seg{};
+        seg.idx_pool = d_pfx.ptr;
+        seg.pfx_len = int32_t(cc.pfx_blocks * idx_block);
+        seg.pfx_blocks = cc.pfx_blocks;
+
+        const long long at_val[2] = {pos, 0};
+        d_at.put(at_val, sizeof(at_val));
+
+        const int rows = 2;
+        const size_t sc_n = size_t(rows) * size_t(cc.max_blocks);
+        for (bool uniform_committed : {false, true}) {
+            g::metal::set_optimize(false);
+            p::q4_qsa_score_f16(d_q.as<float>(), d_flat.as<uint16_t>(), d_sc_ref.as<float>(),
+                                cc.max_blocks, cc.max_blocks, idx_heads, idx_dim, idx_block,
+                                0, rows, s, d_at.as<long long>(), nullptr, uniform_committed);
+            g::metal::set_optimize(true);
+            p::q4_metal_qsa_score_simt_r_set_override(1);
+            p::q4_qsa_score_f16(d_q.as<float>(), d_sfx.as<uint16_t>(), d_sc_got.as<float>(),
+                                cc.max_blocks, cc.max_blocks, idx_heads, idx_dim, idx_block,
+                                0, rows, s, d_at.as<long long>(), &seg, uniform_committed);
+            ck(g::stream_synchronize(s));
+
+            char lbl[128];
+            std::snprintf(lbl, sizeof lbl, "score_simt_r2_cow(M=2,B=%d,pfx=%d,uni=%d)",
+                          cc.max_blocks, cc.pfx_blocks, int(uniform_committed));
+            bad += compare_f32_zero_ulp(d_sc_got.read<float>(sc_n), d_sc_ref.read<float>(sc_n), lbl);
+        }
+    }
+
+    // 3) Metal ICB Graph capture + 3x mutated at replay (rows == 2 -> r2, 65536 blocks + CoW)
+    {
+        const int max_blocks = kMaxBlocks;
+        const int pfx_blocks = 32771;
+        const size_t pfx_elems = size_t(pfx_blocks) * size_t(idx_dim);
+        const size_t sfx_elems = size_t(max_blocks - pfx_blocks) * size_t(idx_dim);
+        Buffer d_pfx(pfx_elems * sizeof(uint16_t));
+        d_pfx.put(h_pool_64k.data(), pfx_elems * sizeof(uint16_t));
+        Buffer d_sfx(sfx_elems * sizeof(uint16_t));
+        d_sfx.put(h_pool_64k.data() + pfx_elems, sfx_elems * sizeof(uint16_t));
+
+        p::QsaKv2Seg seg{};
+        seg.idx_pool = d_pfx.ptr;
+        seg.pfx_len = int32_t(pfx_blocks * idx_block);
+        seg.pfx_blocks = pfx_blocks;
+
+        const int64_t pos_iters[3] = {
+            100,                                           // prefix-only
+            int64_t(pfx_blocks) * idx_block + 1,           // exact CoW prefix/suffix boundary
+            int64_t(max_blocks - 4) * idx_block + 2,       // near-256K causal boundary
+        };
+
+        const int rows = 2;
+        const size_t sc_n = size_t(rows) * size_t(max_blocks);
+        g::metal::set_optimize(true);
+        p::q4_metal_qsa_score_simt_r_set_override(1);
+        g::Graph graph = nullptr;
+        g::GraphExec exec = nullptr;
+        ck(g::begin_capture(s));
+        p::q4_qsa_score_f16(d_q.as<float>(), d_sfx.as<uint16_t>(), d_sc_got.as<float>(),
+                            max_blocks, max_blocks, idx_heads, idx_dim, idx_block,
+                            0, rows, s, d_at.as<long long>(), &seg, false);
+        ck(g::end_capture(s, &graph));
+        ck(g::graph_instantiate(&exec, graph));
+        ck(g::graph_destroy(graph));
+
+        for (int it = 0; it < 3; ++it) {
+            const long long at_val[2] = {pos_iters[it], 0};
+            d_at.put(at_val, sizeof(at_val));
+            ck(g::graph_launch(exec, s));
+
+            g::metal::set_optimize(false);
+            p::q4_qsa_score_f16(d_q.as<float>(), d_pool_64k.as<uint16_t>(), d_sc_ref.as<float>(),
+                                max_blocks, max_blocks, idx_heads, idx_dim, idx_block,
+                                0, rows, s, d_at.as<long long>(), nullptr, false);
+            g::metal::set_optimize(true);
+            ck(g::stream_synchronize(s));
+
+            char lbl[96];
+            std::snprintf(lbl, sizeof lbl, "score_simt_r2_icb(M=2,it=%d)", it);
+            bad += compare_f32_zero_ulp(d_sc_got.read<float>(sc_n), d_sc_ref.read<float>(sc_n), lbl);
+        }
+        ck(g::graph_exec_destroy(exec));
+    }
+
+    // 4) Microbenchmark: q4_qsa_score_batch_mma_f16 vs q4_qsa_score_f16_r2 at max_blocks=65536, rows=2
+    {
+        const int max_blocks = kMaxBlocks;
+        const int rows = 2;
+        const int64_t pos = int64_t(max_blocks - 4) * int64_t(idx_block) + 2;
+        const int kWarm = 5;
+        const int kReps = 30;
+        const double k_bytes = 2.0 * double(max_blocks) * double(idx_dim);
+        const double score_bytes = 4.0 * double(rows) * double(max_blocks);
+        const double total_bytes = k_bytes + score_bytes;
+
+        g::metal::set_optimize(true);
+        p::q4_metal_qsa_score_simt_r_set_override(0);
+        for (int w = 0; w < kWarm; ++w) {
+            p::q4_qsa_score_f16(d_q.as<float>(), d_pool_64k.as<uint16_t>(), d_sc_ref.as<float>(),
+                                max_blocks, max_blocks, idx_heads, idx_dim, idx_block, pos, rows, s);
+        }
+        ck(g::stream_synchronize(s));
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int rep = 0; rep < kReps; ++rep) {
+            p::q4_qsa_score_f16(d_q.as<float>(), d_pool_64k.as<uint16_t>(), d_sc_ref.as<float>(),
+                                max_blocks, max_blocks, idx_heads, idx_dim, idx_block, pos, rows, s);
+        }
+        ck(g::stream_synchronize(s));
+        const double mma_ms = std::chrono::duration<double, std::milli>(
+                                  std::chrono::steady_clock::now() - t0)
+                                  .count() /
+                              double(kReps);
+
+        p::q4_metal_qsa_score_simt_r_set_override(1);
+        for (int w = 0; w < kWarm; ++w) {
+            p::q4_qsa_score_f16(d_q.as<float>(), d_pool_64k.as<uint16_t>(), d_sc_got.as<float>(),
+                                max_blocks, max_blocks, idx_heads, idx_dim, idx_block, pos, rows, s);
+        }
+        ck(g::stream_synchronize(s));
+        const auto t1 = std::chrono::steady_clock::now();
+        for (int rep = 0; rep < kReps; ++rep) {
+            p::q4_qsa_score_f16(d_q.as<float>(), d_pool_64k.as<uint16_t>(), d_sc_got.as<float>(),
+                                max_blocks, max_blocks, idx_heads, idx_dim, idx_block, pos, rows, s);
+        }
+        ck(g::stream_synchronize(s));
+        const double simt_r_ms = std::chrono::duration<double, std::milli>(
+                                     std::chrono::steady_clock::now() - t1)
+                                     .count() /
+                                 double(kReps);
+
+        std::printf("qsa_score_256k_bench(M=%d,B=%d): mma_ms=%.4f (%.1f GB/s) simt_r2_ms=%.4f (%.1f GB/s, %.2fx)\n",
+                    rows, max_blocks,
+                    mma_ms, (total_bytes / (mma_ms * 1e-3)) / 1e9,
+                    simt_r_ms, (total_bytes / (simt_r_ms * 1e-3)) / 1e9,
+                    mma_ms / simt_r_ms);
+    }
+
+    restore_env();
+    std::printf("score_simt_r_parity_and_bench (0-ULP r2 + rows=4 MMA + CoW + ICB + 256K bench): %s\n",
+                bad ? "FAIL" : "OK");
+    return bad;
+}
+
 }  // namespace
 
 int main() {
@@ -789,6 +1264,7 @@ int main() {
     bad += test_topk_decode_par_parity(s, rng);
     bad += test_u16_topk_parity(s, rng);
     bad += test_nvfp4_stacking_and_u16_score(s, rng, is_a10);
+    bad += test_score_simt_r_parity_and_bench(s, rng);
 
     ck(g::stream_destroy(s));
     std::printf("poly_qsa_256k_parity: %s\n", bad ? "FAIL" : "PASS");

@@ -504,6 +504,68 @@ int test_policy_and_guards(g::Stream s, bool is_a10) {
     p::metal_qsa_seqs_split_boost_set_override(-1);
     p::metal_qsa_decode_shared_pfx_set_override(-1);
 
+    // Policy matrix for metal_qsa_nvfp4_fast_enabled() (STRATA_METAL_QSA_NVFP4_FAST)
+    {
+        auto make_topo = [](bool a10, int gen, int cores, uint64_t ram_gib) {
+            md::MetalHwTopo t{};
+            t.is_apple10 = a10;
+            t.gpu_gen = gen;
+            t.gpu_cores = cores;
+            t.host_ram_bytes = ram_gib << 30;
+            return t;
+        };
+        const bool env_unset = (md::parse_optional_bool_env("STRATA_METAL_QSA_NVFP4_FAST") < 0);
+        p::metal_qsa_nvfp4_fast_set_override(-1);
+        if (env_unset) {
+            md::set_metal_autotune_override_for_test(1);
+            const md::MetalHwTopo on_tiers[] = {
+                make_topo(false, 16, 8, 16),
+                make_topo(false, 16, 10, 16),
+                make_topo(false, 16, 16, 24),
+            };
+            for (const auto& t : on_tiers) {
+                md::set_hw_topo_override_for_test(&t);
+                expect(p::metal_qsa_nvfp4_fast_enabled(), "nvfp4_fast: verified Apple9 M4 tier must default ON");
+            }
+            const md::MetalHwTopo off_tiers[] = {
+                make_topo(false, 15, 10, 16),  // M3 (gen < 16)
+                make_topo(false, 16, 10, 32),  // M4 32G (> 24 GiB)
+                make_topo(false, 16, 20, 24),  // M4 20c (> 16 cores)
+                make_topo(false, 16, 7, 16),   // < 8 cores
+                make_topo(false, 16, 10, 0),   // unknown RAM
+                make_topo(true, 17, 10, 16),   // Apple10
+                make_topo(true, 17, 40, 64),   // Apple10 Max
+            };
+            for (const auto& t : off_tiers) {
+                md::set_hw_topo_override_for_test(&t);
+                expect(!p::metal_qsa_nvfp4_fast_enabled(), "nvfp4_fast: unmeasured Apple9 / Apple10 must default OFF");
+            }
+            const md::MetalHwTopo m4_16g = make_topo(false, 16, 10, 16);
+            md::set_hw_topo_override_for_test(&m4_16g);
+            md::set_metal_autotune_override_for_test(0);
+            expect(!p::metal_qsa_nvfp4_fast_enabled(), "nvfp4_fast: autotune=0 must disable");
+        }
+        const md::MetalHwTopo m4_16g = make_topo(false, 16, 10, 16);
+        const md::MetalHwTopo m3_16g = make_topo(false, 15, 10, 16);
+        const md::MetalHwTopo a10_64g = make_topo(true, 17, 40, 64);
+        md::set_metal_autotune_override_for_test(1);
+        md::set_hw_topo_override_for_test(&m4_16g);
+        p::metal_qsa_nvfp4_fast_set_override(0);
+        expect(!p::metal_qsa_nvfp4_fast_enabled(), "nvfp4_fast: override=0 must disable on verified M4");
+        md::set_hw_topo_override_for_test(&m3_16g);
+        p::metal_qsa_nvfp4_fast_set_override(1);
+        expect(p::metal_qsa_nvfp4_fast_enabled(), "nvfp4_fast: override=1 must enable on M3");
+        md::set_hw_topo_override_for_test(&a10_64g);
+        expect(p::metal_qsa_nvfp4_fast_enabled(), "nvfp4_fast: override=1 must enable on Apple10");
+        g::metal::set_optimize(false);
+        expect(!p::metal_qsa_nvfp4_fast_enabled(), "nvfp4_fast: optimize=false must disable");
+        g::metal::set_optimize(true);
+
+        p::metal_qsa_nvfp4_fast_set_override(-1);
+        md::set_metal_autotune_override_for_test(-1);
+        md::set_hw_topo_override_for_test(nullptr);
+    }
+
     // Negative guards on raw launchers
     expect(!md::qsa_a10_attend_raw(nullptr, nullptr, nullptr, {}, {}, nullptr, 64, nullptr,
                                    nullptr, nullptr, nullptr, nullptr, nullptr, 0,
@@ -558,6 +620,9 @@ int test_pipeline_compile() {
         std::printf("FAIL compile: qsa_a10_cow_fexp_ready() returned false\n");
         ++bad;
     }
+    p::metal_qsa_nvfp4_fast_set_override(1);
+    p::q4_qsa_a10_warm_pipelines();
+    p::metal_qsa_nvfp4_fast_set_override(-1);
     std::printf("pipeline_compile (%zu SIMT kernels): %s\n",
                 sizeof(kSimtPipelines) / sizeof(kSimtPipelines[0]), bad ? "FAIL" : "OK");
     return bad;
@@ -1068,6 +1133,7 @@ int test_nvfp4_cow_fail_closed(g::Stream s, std::mt19937& rng) {
             ck(g::memset_device(d_out_base.ptr, 0xFF, out_n * sizeof(float)));
             ck(g::memset_device(d_out_fast.ptr, 0xFF, out_n * sizeof(float)));
             p::metal_qsa_a10_fast_set_override(0);
+            p::metal_qsa_nvfp4_fast_set_override(0);
             p::metal_qsa_a10_merge_v2_set_override(0);
             p::metal_qsa_a10_fexp_set_override(0);
             p::q4_qsa_attend_nvfp4(d_q.as<float>(), k_sfx_ptr, v_sfx_ptr,
@@ -1077,6 +1143,7 @@ int test_nvfp4_cow_fail_closed(g::Stream s, std::mt19937& rng) {
             ck(g::stream_synchronize(s));
 
             p::metal_qsa_a10_fast_set_override(1);
+            p::metal_qsa_nvfp4_fast_set_override(1);
             p::metal_qsa_a10_merge_v2_set_override(1);
             p::metal_qsa_a10_fexp_set_override(1);
             p::q4_qsa_attend_nvfp4(d_q.as<float>(), k_sfx_ptr, v_sfx_ptr,
@@ -1100,7 +1167,9 @@ int test_nvfp4_cow_fail_closed(g::Stream s, std::mt19937& rng) {
             ck(g::memset_device(d_out_fast.ptr, 0xFF, out_n * sizeof(float)));
             ck(g::memset_device(d_q8_base.ptr, 0xFF, q8_b));
             ck(g::memset_device(d_q8_fast.ptr, 0xFF, q8_b));
+            p::set_qsa_merge_gate_q8_for_test(1);
             p::metal_qsa_a10_fast_set_override(0);
+            p::metal_qsa_nvfp4_fast_set_override(0);
             p::metal_qsa_a10_merge_v2_set_override(0);
             p::metal_qsa_a10_fexp_set_override(0);
             const bool ok_base = p::q4_qsa_attend_nvfp4_gated_try(
@@ -1112,6 +1181,7 @@ int test_nvfp4_cow_fail_closed(g::Stream s, std::mt19937& rng) {
             ck(g::stream_synchronize(s));
 
             p::metal_qsa_a10_fast_set_override(1);
+            p::metal_qsa_nvfp4_fast_set_override(1);
             p::metal_qsa_a10_merge_v2_set_override(1);
             p::metal_qsa_a10_fexp_set_override(1);
             const bool ok_fast = p::q4_qsa_attend_nvfp4_gated_try(
@@ -1121,6 +1191,7 @@ int test_nvfp4_cow_fail_closed(g::Stream s, std::mt19937& rng) {
                 d_part.as<float>(), part_floats,
                 kDim, n_head, n_kv, rows, scale, 0, s, &pfx);
             ck(g::stream_synchronize(s));
+            p::set_qsa_merge_gate_q8_for_test(-1);
 
             if (ok_fast != ok_base) {
                 std::printf("FAIL nvfp4_cow_gated_%s(M=%d): FAST=1 return %d != FAST=0 return %d\n",
@@ -1175,17 +1246,15 @@ int test_nvfp4_cow_fail_closed(g::Stream s, std::mt19937& rng) {
     }
 
     p::metal_qsa_a10_fast_set_override(-1);
+    p::metal_qsa_nvfp4_fast_set_override(-1);
     p::metal_qsa_a10_merge_v2_set_override(-1);
     p::metal_qsa_a10_fexp_set_override(-1);
+    p::set_qsa_merge_gate_q8_for_test(-1);
     std::printf("nvfp4_cow_fail_closed (has_cow + FAST=1 bit-exact): %s\n", bad ? "FAIL" : "OK");
     return bad;
 }
 
 int test_nvfp4_micro_bench(g::Stream s, std::mt19937& rng, bool is_a10) {
-    if (!is_a10) {
-        std::printf("nvfp4_micro_bench: SKIP on non-Apple10\n");
-        return 0;
-    }
     const int n_head = 16, n_kv = 2, sel_cap = 2051, n_cells = 262144;
     const int d_inner = n_head * kDim;
     const float scale = 1.0f / std::sqrt(float(kDim));
@@ -1209,7 +1278,7 @@ int test_nvfp4_micro_bench(g::Stream s, std::mt19937& rng, bool is_a10) {
     d_v.put(h_v.data(), pool_bytes);
     Buffer d_part(part_floats * sizeof(float));
 
-    const int bench_rows[] = {4, 1};
+    const int bench_rows[] = {1, 2, 4};
     int bad = 0;
     const int kWarm = 5;
     const int kReps = 30;
@@ -1217,16 +1286,20 @@ int test_nvfp4_micro_bench(g::Stream s, std::mt19937& rng, bool is_a10) {
     struct Cfg {
         const char* name;
         int fast;
+        int nvfp4_fast;
         int mv2;
         int fexp;
+        bool a10_only;
     };
     const Cfg cfgs[] = {
-        {"base(FAST=0)", 0, 0, 0},
-        {"a10(FAST=1,MV2=0)", 1, 0, 0},
-        {"a10+mv2(FEXP=0)", 1, 1, 0},
-        {"a10+mv2+fexp", 1, 1, 1},
+        {"legacy_split",     0, 0, 0, 0, false},
+        {"qsa_nvfp4_fast",   0, 1, 0, 0, false},
+        {"a10(FAST=1,MV2=0)",1, 0, 0, 0, true},
+        {"a10+mv2(FEXP=0)",  1, 0, 1, 0, true},
+        {"a10+mv2+fexp",     1, 0, 1, 1, true},
     };
 
+    p::set_qsa_merge_gate_q8_for_test(1);
     for (int rows : bench_rows) {
         const double kv_bytes = 2.0 * double(rows) * double(sel_cap) * double(n_kv) * 144.0;
         std::vector<float> h_q = rand_vec(size_t(rows) * size_t(d_inner), rng, -0.5f, 0.5f);
@@ -1249,12 +1322,15 @@ int test_nvfp4_micro_bench(g::Stream s, std::mt19937& rng, bool is_a10) {
         d_cnt.put(h_cnt.data(), h_cnt.size() * sizeof(int32_t));
         Buffer d_q8(q8_b);
 
-        double base_ms = 0.0;
+        double legacy_split_ms = 0.0;
+        double qsa_nvfp4_fast_ms = 0.0;
         std::vector<float> base_q8;
         bool skipped = false;
         for (size_t ci = 0; ci < sizeof(cfgs) / sizeof(cfgs[0]); ++ci) {
             const Cfg& cfg = cfgs[ci];
+            if (cfg.a10_only && !is_a10) continue;
             p::metal_qsa_a10_fast_set_override(cfg.fast);
+            p::metal_qsa_nvfp4_fast_set_override(cfg.nvfp4_fast);
             p::metal_qsa_a10_merge_v2_set_override(cfg.mv2);
             p::metal_qsa_a10_fexp_set_override(cfg.fexp);
             ck(g::memset_device(d_q8.ptr, 0xFF, q8_b));
@@ -1293,25 +1369,32 @@ int test_nvfp4_micro_bench(g::Stream s, std::mt19937& rng, bool is_a10) {
                               double(kReps);
             const double gbps = (kv_bytes / (ms * 1e-3)) / 1e9;
             if (ci == 0) {
-                base_ms = ms;
+                legacy_split_ms = ms;
                 base_q8 = decode_q8_1_rows(d_q8.read<uint8_t>(q8_b), rows, d_inner);
                 std::printf("nvfp4_micro_bench(M=%d,256K,sel=%d) %-18s: %.4f ms (%.1f GB/s)\n",
                             rows, sel_cap, cfg.name, ms, gbps);
             } else {
+                if (ci == 1) qsa_nvfp4_fast_ms = ms;
                 auto cand_q8 = decode_q8_1_rows(d_q8.read<uint8_t>(q8_b), rows, d_inner);
                 char lbl[96];
                 std::snprintf(lbl, sizeof lbl, "nvfp4_bench_vs_base(M=%d,%s)", rows, cfg.name);
                 bad += check_rel(cand_q8, base_q8, 2.5e-2f, lbl);
                 std::printf("nvfp4_micro_bench(M=%d,256K,sel=%d) %-18s: %.4f ms (%.1f GB/s, %.2fx)\n",
-                            rows, sel_cap, cfg.name, ms, gbps, base_ms / ms);
+                            rows, sel_cap, cfg.name, ms, gbps, legacy_split_ms / ms);
             }
         }
         if (skipped) break;
+        if (legacy_split_ms > 0.0 && qsa_nvfp4_fast_ms > 0.0) {
+            std::printf("nvfp4_micro_bench(M=%d,256K,sel=%d) summary: legacy_split_ms=%.4f qsa_nvfp4_fast_ms=%.4f (%.2fx)\n",
+                        rows, sel_cap, legacy_split_ms, qsa_nvfp4_fast_ms, legacy_split_ms / qsa_nvfp4_fast_ms);
+        }
     }
 
     p::metal_qsa_a10_fast_set_override(-1);
+    p::metal_qsa_nvfp4_fast_set_override(-1);
     p::metal_qsa_a10_merge_v2_set_override(-1);
     p::metal_qsa_a10_fexp_set_override(-1);
+    p::set_qsa_merge_gate_q8_for_test(-1);
     return bad;
 }
 

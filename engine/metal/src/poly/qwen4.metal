@@ -1018,6 +1018,99 @@ kernel decltype(q4_qsa_score_tmpl<float>) q4_qsa_score_tmpl<float>;
 template [[host_name("q4_qsa_score_f16_kernel")]]
 kernel decltype(q4_qsa_score_tmpl<half>) q4_qsa_score_tmpl<half>;
 
+// 0-TGSM register-resident 2-row SIMT FP16 QSA indexer score for idx_dim == 128, idx_heads == 4.
+// Reads each pooled FP16 block key once across 2 query rows, holding Q in float4[2][4] registers
+// with 0 B TGSM and 0 barriers, producing 0-ULP bit-identical scores to q4_qsa_score_f16_kernel.
+// Grid: {ceil(max_blocks / (8 * bpw)), ceil(rows / 2), 1}, Threads: 256 (8 warps).
+kernel void q4_qsa_score_f16_r2(constant Q4Args& a [[buffer(0)]],
+                                uint2 group [[threadgroup_position_in_grid]],
+                                uint tid [[thread_index_in_threadgroup]]) {
+    constexpr int R = 2;
+    const int score_stride = a.n[0];
+    const int max_blocks = a.n[1];
+    const int idx_dim = a.n[3];
+    const int idx_block = a.n[4];
+    const int rows = a.n[5];
+    const int bpw = (a.n[6] > 0) ? a.n[6] : 1;
+    const bool uniform_committed = (a.n[7] != 0);
+
+    const uint warp = tid >> 5u;
+    const uint lane = tid & 31u;
+    const int b_base = int(group.x) * (8 * bpw) + int(warp);
+    const int t0 = int(group.y) * R;
+    if (t0 >= rows) return;
+
+    device const float* q_ptr = static_cast<device const float*>(a.p[0]);
+    device const half* k_pool = static_cast<device const half*>(a.p[1]);
+    device float* score = static_cast<device float*>(a.p[2]);
+    device const long* at = static_cast<device const long*>(a.p[3]);
+    device const half* pfx_k_pool = static_cast<device const half*>(a.pfx_p[0]);
+    const int pfx_blocks = a.pfx_blocks;
+    const long base_pos = at ? at[0] : a.pos;
+
+    float4 q_reg[R][4];
+    long nv[R];
+    long nv_max = 0l;
+#pragma clang loop unroll(full)
+    for (int r = 0; r < R; ++r) {
+        const int t = t0 + r;
+        if (t < rows) {
+            const long nvr = uniform_committed ? (base_pos / long(idx_block))
+                                               : ((base_pos + long(t) + 1l) / long(idx_block));
+            nv[r] = nvr;
+            if (nvr > nv_max) nv_max = nvr;
+            device const float* qt = q_ptr + ulong(t) * 512ul;
+#pragma clang loop unroll(full)
+            for (int h = 0; h < 4; ++h) {
+                q_reg[r][h] = *reinterpret_cast<device const float4*>(qt + ulong(h) * 128ul + lane * 4u);
+            }
+        } else {
+            nv[r] = 0l;
+#pragma clang loop unroll(full)
+            for (int h = 0; h < 4; ++h) {
+                q_reg[r][h] = float4(0.0f);
+            }
+        }
+    }
+
+    const float inv_sqrt_d = rsqrt(float(idx_dim));
+    for (int bk = 0; bk < bpw; ++bk) {
+        const int b = b_base + bk * 8;
+        if (b >= max_blocks) return;
+        if (long(b) >= nv_max) {
+            if (lane == 0u) {
+#pragma clang loop unroll(full)
+                for (int r = 0; r < R; ++r) {
+                    const int t = t0 + r;
+                    if (t < rows) score[ulong(t) * ulong(score_stride) + ulong(b)] = -INFINITY;
+                }
+            }
+            continue;
+        }
+        device const half* kb = (pfx_blocks > 0 && b < pfx_blocks)
+            ? (pfx_k_pool + ulong(b) * 128ul)
+            : (k_pool + ulong(b - pfx_blocks) * 128ul);
+        const float4 k4 = load_pool_f4(kb, lane * 4u);
+#pragma clang loop unroll(full)
+        for (int r = 0; r < R; ++r) {
+            const int t = t0 + r;
+            if (t >= rows) break;
+            if (long(b) >= nv[r]) {
+                if (lane == 0u) score[ulong(t) * ulong(score_stride) + ulong(b)] = -INFINITY;
+            } else {
+                float total = 0.0f;
+#pragma clang loop unroll(full)
+                for (int h = 0; h < 4; ++h) {
+                    float d = dot(k4, q_reg[r][h]);
+                    d = simd_sum(d);
+                    total += (d > 0.0f ? d : 0.0f);
+                }
+                if (lane == 0u) score[ulong(t) * ulong(score_stride) + ulong(b)] = total * inv_sqrt_d;
+            }
+        }
+    }
+}
+
 // High-throughput simdgroup_matrix batch QSA indexer scoring for idx_dim == 128.
 // 128 threads = 4 simdgroups (2x2 layout of 8x16 sub-tiles -> 16x32 tile per TG).
 // Grid: {ceil(max_blocks / 32), ceil(rows / 16), 1}, Threads: 128.

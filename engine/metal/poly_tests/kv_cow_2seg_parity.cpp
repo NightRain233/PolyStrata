@@ -1340,6 +1340,10 @@ bool test_nvfp4_2seg(std::mt19937& rng) {
         d_cnt.put(cnt_h.data(), cnt_h.size() * 4ULL);
         {
             ScopedEnv mpp_env("STRATA_METAL_QSA_MPP", "1");
+            struct Nvfp4FastOffGuard {
+                Nvfp4FastOffGuard() { p::metal_qsa_nvfp4_fast_set_override(0); }
+                ~Nvfp4FastOffGuard() { p::metal_qsa_nvfp4_fast_set_override(-1); }
+            } nvfp4_fast_off;
             p::q4_qsa_attend_nvfp4(dq.as(), kn_full.as<uint8_t>(), vn_full.as<uint8_t>(),
                                    d_ids.as<int32_t>(), kSelCap, d_cnt.as<int32_t>(),
                                    o_ref.as(), d_part.as(), part_floats, kDim, kNHead, kNKv, kRows, scale, 0, nullptr);

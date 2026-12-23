@@ -61,6 +61,14 @@ bool metal_prefill_fuse_enabled() noexcept;
 /// Default MPP policy. Dispatch also requires a successful cooperative layout probe.
 bool auto_moe_mpp(const MetalHwTopo& topo, bool optimize) noexcept;
 
+/// Verified Apple9 M4 hardware tier (gpu_gen >= 16, 8..16 GPU cores, <= 24 GiB host RAM).
+inline bool is_apple9_m4_tier(const MetalHwTopo& topo) noexcept {
+    const uint64_t ram_bytes = topo.host_ram_bytes;
+    return !topo.is_apple10 && topo.gpu_gen >= 16 &&
+           topo.gpu_cores >= 8 && topo.gpu_cores <= 16 &&
+           ram_bytes > 0 && ram_bytes <= (uint64_t(24) << 30);
+}
+
 /// Print one concise startup topology summary line to stderr.
 void log_metal_hw_topo();
 

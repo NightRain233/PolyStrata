@@ -29682,7 +29682,7 @@
    "last_date": "",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Apple10 fused QSA split-attend merge + sigmoid gate + Q8_1 quantization kernel on Metal decode (default ON on Apple10 when STRATA_METAL_AUTOTUNE and STRATA_METAL_M5_DECODE are enabled; =0 disables).",
+   "note": "Fused QSA split-attend merge + sigmoid gate + Q8_1 quantization kernel on Metal decode (default ON on Apple10 when STRATA_METAL_AUTOTUNE and STRATA_METAL_M5_DECODE are enabled, and on verified Apple9 M4 tier [gpu_gen>=16, 8..16 cores, <=24 GiB RAM] when STRATA_METAL_AUTOTUNE is enabled; =0 disables).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -29716,6 +29716,39 @@
    "status": "rollback",
    "owner": "metal/poly",
    "note": "Metal 4 matmul2d QSA indexer scoring and streaming union-token QSA attention on Apple10 (default ON on apple10; =0 disables).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_QSA_NVFP4_FAST",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/qsa_a10.cpp",
+     "line": 1169,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "rollback",
+   "owner": "metal/poly",
+   "note": "Vectorized 0-TGSM 0-barrier NVFP4-G16 QSA decode attend (default ON on verified Apple9 M4 tier [gpu_gen>=16, 8..16 cores, <=24 GiB RAM] when STRATA_METAL_AUTOTUNE is enabled; OFF on unmeasured Apple9 and Apple10; =0 disables, =1 forces ON).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -29772,6 +29805,39 @@
    "status": "opt-in",
    "owner": "metal/poly",
    "note": "Opt-in ring-free Q8_0/NVFP4 fast variant of QSA Prefill V3 when ring == 0; default OFF.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_QSA_SCORE_SIMT_R",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/qwen4.cpp",
+     "line": 4043,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "rollback",
+   "owner": "metal/poly",
+   "note": "0-TGSM register-resident 2-row SIMT FP16 QSA indexer score (rows == 2, idx_heads == 4, idx_dim == 128; default ON on verified Apple9 M4 tier [gpu_gen>=16, 8..16 cores, <=24 GiB RAM] when STRATA_METAL_AUTOTUNE is enabled; OFF on unmeasured Apple9 and Apple10; =0 disables, =1 forces ON).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -29891,9 +29957,9 @@
    "since": null,
    "last_commit": "",
    "last_date": "",
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "metal/poly",
-   "note": "Opt-in cross-chip parallel QSA decode top-K on Metal (1-dispatch bitset for 4097..16384 blocks and 2-stage histogram+select for >16384 blocks; default OFF =0, =1 enables).",
+   "note": "Cross-chip parallel QSA decode top-K on Metal (1-dispatch bitset for 4097..16384 blocks and 2-stage histogram+select for >16384 blocks with pre-capture scratch prewarm; default ON on verified Apple9 M4 tier [gpu_gen>=16, 8..16 cores, <=24 GiB RAM] when STRATA_METAL_AUTOTUNE is enabled; OFF on unmeasured Apple9 and Apple10; =0 disables, =1 forces ON).",
    "retire_after": "",
    "retired_in": ""
   },

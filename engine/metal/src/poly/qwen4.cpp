@@ -633,6 +633,19 @@ const QsaTopkDpCaps& qsa_topk_dp_caps() noexcept {
     return caps;
 }
 
+struct QsaScoreSimtRCaps {
+    bool r2_ready = false;
+};
+
+const QsaScoreSimtRCaps& qsa_score_simt_r_caps() noexcept {
+    static const QsaScoreSimtRCaps caps = [] {
+        QsaScoreSimtRCaps c{};
+        c.r2_ready = qwen4_pipe_max_threads("q4_qsa_score_f16_r2") >= 256u;
+        return c;
+    }();
+    return caps;
+}
+
 bool qsa_dec_u16_score_ready() noexcept {
     static const bool ok = [] {
         try {
@@ -1846,6 +1859,17 @@ void q4_qsa_score_impl(const float* idx_q, const void* idx_pool, bool pool_f16, 
             }
             return;
         }
+        if (pool_f16 && idx_dim == 128 && idx_heads == 4 && rows == 2 &&
+            max_blocks >= 512 && aligned16 && q4_metal_qsa_score_simt_r_enabled() &&
+            qsa_score_simt_r_caps().r2_ready) {
+            const int bpw = (max_blocks >= 8192) ? 8 : 4;
+            a.n[6] = bpw;
+            push_score_hint(k_elem_b * uint64_t(max_blocks) * uint64_t(idx_dim));
+            run("q4_qsa_score_f16_r2", a, stream,
+                {grid_div(size_t(max_blocks), size_t(8 * bpw)), 1, 1}, 256,
+                {refs, n_refs, true, nullptr, modes, sizes});
+            return;
+        }
         push_score_hint(k_elem_b * uint64_t(max_blocks) * uint64_t(idx_dim));
         run(pool_f16 ? "q4_qsa_score_batch_mma_f16" : "q4_qsa_score_batch_mma", a, stream,
             {grid_div(size_t(max_blocks), 32), grid_div(size_t(rows), 16), 1}, 128,
@@ -2580,7 +2604,7 @@ void q4_qsa_attend_nvfp4(const float* q, const uint8_t* k_nvfp4, const uint8_t* 
         throw std::invalid_argument("q4_qsa_attend_nvfp4: null NVFP4 pools");
     }
 
-    if (!has_cow && metal_qsa_a10_fast_enabled() &&
+    if (!has_cow && (metal_qsa_a10_fast_enabled() || (rows <= 16 && metal_qsa_nvfp4_fast_enabled())) &&
         q4_qsa_a10_attend_nvfp4_try(q, k_nvfp4, v_nvfp4, sel_ids, sel_cap, sel_count,
                                     nullptr, nullptr, out, nullptr, part_buf, part_floats,
                                     dim, n_head, n_kv, rows, scale, ring, stream)) {
@@ -2789,7 +2813,7 @@ bool q4_qsa_attend_nvfp4_gated_try(const float* q, const uint8_t* k_nvfp4, const
         return false;
     }
 
-    if (!has_cow && metal_qsa_a10_fast_enabled() &&
+    if (!has_cow && (metal_qsa_a10_fast_enabled() || metal_qsa_nvfp4_fast_enabled()) &&
         q4_qsa_a10_attend_nvfp4_try(q, k_nvfp4, v_nvfp4, sel_ids, sel_cap, sel_count,
                                     qg, nullptr, out, q8, part_buf, part_floats,
                                     dim, n_head, n_kv, rows, scale, ring, stream)) {
@@ -3948,6 +3972,7 @@ std::atomic<int> g_qsa_topk_small_override{-1};
 std::atomic<int> g_qsa_merge_gate_q8_override{-1};
 std::atomic<int> g_qsa_topk_decode_par_override{-1};
 std::atomic<int> g_qsa_decode_u16_override{-1};
+std::atomic<int> g_qsa_score_simt_r_override{-1};
 }  // namespace
 
 void set_gr_v2_for_test(int mode) noexcept { g_gr_v2_override.store(mode, std::memory_order_release); }
@@ -3962,6 +3987,9 @@ void set_qsa_topk_decode_par_for_test(int mode) noexcept {
 }
 void set_qsa_decode_u16_for_test(int mode) noexcept {
     g_qsa_decode_u16_override.store(mode, std::memory_order_release);
+}
+void q4_metal_qsa_score_simt_r_set_override(int v) noexcept {
+    g_qsa_score_simt_r_override.store(v, std::memory_order_release);
 }
 
 bool q4_metal_gr_v2_enabled() noexcept {
@@ -3981,11 +4009,14 @@ bool q4_metal_qsa_topk_small_enabled() noexcept {
 }
 
 bool q4_metal_qsa_merge_gate_q8_enabled() noexcept {
+    if (!gpu::metal::optimize()) return false;
     const int ov = g_qsa_merge_gate_q8_override.load(std::memory_order_acquire);
     if (__builtin_expect(ov >= 0, 0)) return ov != 0;
     static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_MERGE_GATE_Q8");
     if (env >= 0) return env != 0;
-    return metal_detail::metal_autotune_enabled() && metal_detail::metal_m5_decode_enabled();
+    return metal_detail::metal_autotune_enabled() &&
+           (metal_detail::metal_m5_decode_enabled() ||
+            metal_detail::is_apple9_m4_tier(metal_detail::hw_topo()));
 }
 
 bool q4_metal_qsa_topk_decode_par_enabled() noexcept {
@@ -3993,7 +4024,26 @@ bool q4_metal_qsa_topk_decode_par_enabled() noexcept {
     const int ov = g_qsa_topk_decode_par_override.load(std::memory_order_acquire);
     if (__builtin_expect(ov >= 0, 0)) return ov != 0;
     static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_TOPK_DECODE_PAR");
-    return env == 1;
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_autotune_enabled() &&
+           metal_detail::is_apple9_m4_tier(metal_detail::hw_topo());
+}
+
+void q4_metal_qsa_topk_dp_prewarm(void* stream) {
+    if (!stream || !q4_metal_qsa_topk_decode_par_enabled()) return;
+    if (!qsa_topk_dp_caps().ready) return;
+    if (gpu::stream_capturing(static_cast<gpu::Stream>(stream))) return;
+    (void) qsa_topk_dp_scratch().acquire(stream, /*capturing=*/false);
+}
+
+bool q4_metal_qsa_score_simt_r_enabled() noexcept {
+    if (!gpu::metal::optimize()) return false;
+    const int ov = g_qsa_score_simt_r_override.load(std::memory_order_acquire);
+    if (__builtin_expect(ov >= 0, 0)) return ov != 0;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_SCORE_SIMT_R");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_autotune_enabled() &&
+           metal_detail::is_apple9_m4_tier(metal_detail::hw_topo());
 }
 
 bool q4_metal_qsa_decode_u16_enabled() noexcept {

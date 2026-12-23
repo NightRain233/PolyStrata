@@ -5541,6 +5541,7 @@ void Qwen4::on_loaded() {
     fdec_xor_warmup(device_);
 #if defined(STRATA_GPU_METAL)
     q4_qsa_a10_warm_pipelines();
+    prewarm_metal_qsa_topk_dp();
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     q4_seg_attn_warmup(device_);
@@ -8117,10 +8118,23 @@ bool Qwen4::can_record(int n) const {
     return n >= 1 && n < kStageRows && !basinkv_qsa_on() && pool && pool->is_using_uva();
 }
 
+#if defined(STRATA_GPU_METAL)
+void Qwen4::prewarm_metal_qsa_topk_dp() {
+    int min_idx_block = 0;
+    for (const auto& B : blocks_) {
+        if (B.idx_block > 0 && (min_idx_block == 0 || B.idx_block < min_idx_block)) min_idx_block = B.idx_block;
+    }
+    if (min_idx_block > 0 && (int64_t) opt_.max_context > (int64_t) 16384 * min_idx_block) {
+        q4_metal_qsa_topk_dp_prewarm(st_);
+    }
+}
+#endif
+
 void Qwen4::on_before_capture() {
     fdec_xor_warmup(device_);
 #if defined(STRATA_GPU_METAL)
     q4_qsa_a10_warm_pipelines();
+    prewarm_metal_qsa_topk_dp();
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     q4_seg_attn_warmup(device_);

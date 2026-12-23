@@ -2390,6 +2390,7 @@ int test_cow_two_segment_zero_ulp(g::Stream s) {
 
                 for (int mpp_on : {0, 1}) {
                     setenv("STRATA_METAL_QSA_MPP", mpp_on ? "1" : "0", 1);
+                    p::metal_qsa_nvfp4_fast_set_override(0);
                     p::set_qsa_merge_gate_q8_for_test(1);
                     p::q4_qsa_attend_nvfp4(dQ20.as(), dKn_all.as<uint8_t>(), dVn_all.as<uint8_t>(),
                                            dIds.as<int32_t>(), sel_cap, dCnt.as<int32_t>(),
@@ -2409,6 +2410,7 @@ int test_cow_two_segment_zero_ulp(g::Stream s) {
                         dGotG.as(), dQG4.as(), dQ8Got.ptr, dPart.as(), part_f,
                         dim, n_head, n_kv, rows, scale, 0, s, &seg);
                     p::set_qsa_merge_gate_q8_for_test(-1);
+                    p::metal_qsa_nvfp4_fast_set_override(-1);
                     ck(g::stream_synchronize(s));
                     char lbl[96];
                     std::snprintf(lbl, sizeof(lbl), "cow qsa_attend %s%s pfx=%d",
@@ -2618,6 +2620,10 @@ int test_cow_two_segment_zero_ulp(g::Stream s) {
             seg_u.k_nvfp4 = dKpfx12.as<uint8_t>();
             seg_u.v_nvfp4 = dVpfx12.as<uint8_t>();
             seg_u.pfx_len = 4099;
+            struct Nvfp4FastOffGuard {
+                Nvfp4FastOffGuard() { p::metal_qsa_nvfp4_fast_set_override(0); }
+                ~Nvfp4FastOffGuard() { p::metal_qsa_nvfp4_fast_set_override(-1); }
+            } nvfp4_fast_off;
             g::Graph gr = nullptr;
             g::GraphExec gx = nullptr;
             ck(g::begin_capture(s));
@@ -2872,6 +2878,10 @@ int bench_cow_gate0(g::Stream s) {
         const bool had_mpp = (prev_mpp != nullptr);
         const std::string saved_mpp = had_mpp ? std::string(prev_mpp) : std::string();
         setenv("STRATA_METAL_QSA_MPP", "1", 1);
+        struct Nvfp4FastOffGuard {
+            Nvfp4FastOffGuard() { p::metal_qsa_nvfp4_fast_set_override(0); }
+            ~Nvfp4FastOffGuard() { p::metal_qsa_nvfp4_fast_set_override(-1); }
+        } nvfp4_fast_off;
 
         constexpr int kUnionRows = 3;
         const size_t u_q_n = size_t(kUnionRows) * size_t(kHead) * size_t(kDim);

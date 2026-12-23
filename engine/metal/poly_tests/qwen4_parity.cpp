@@ -2532,12 +2532,15 @@ int test_qsa_topk_small_and_attend_gated(g::Stream s) {
     std::mt19937 rng(202604);
 
     // 9a) Verify hw_topo + STRATA_METAL_AUTOTUNE + STRATA_METAL_M5_DECODE default gating when env vars are unset.
-    auto check_auto_gate = [&](const char* env_name, auto set_ov, auto fn) {
+    auto check_auto_gate = [&](const char* env_name, auto set_ov, auto fn, bool a9_m4_auto_on) {
         if (p::metal_detail::parse_optional_bool_env(env_name) >= 0) return;
         if (p::metal_detail::parse_optional_bool_env("STRATA_METAL_M5_DECODE") >= 0) return;
         set_ov(-1);
         p::metal_detail::MetalHwTopo t = p::metal_detail::hw_topo();
         t.is_apple10 = true;
+        t.gpu_gen = 17;
+        t.gpu_cores = 40;
+        t.host_ram_bytes = uint64_t(64) << 30;
         p::metal_detail::set_hw_topo_override_for_test(&t);
         p::metal_detail::set_metal_autotune_override_for_test(1);
         p::metal_detail::set_m5_decode_for_test(-1);
@@ -2557,18 +2560,30 @@ int test_qsa_topk_small_and_attend_gated(g::Stream s) {
             ++bad;
         }
         p::metal_detail::set_m5_decode_for_test(-1);
+        // Unmeasured non-Apple10 (M3 gen=15) must stay OFF.
         t.is_apple10 = false;
+        t.gpu_gen = 15;
+        t.gpu_cores = 10;
+        t.host_ram_bytes = uint64_t(16) << 30;
         p::metal_detail::set_hw_topo_override_for_test(&t);
         if (fn()) {
-            std::printf("FAIL %s gate: expected false on simulated non-apple10\n", env_name);
+            std::printf("FAIL %s gate: expected false on simulated unmeasured non-apple10\n", env_name);
+            ++bad;
+        }
+        // Verified Apple9 M4 tier (gen=16, 10c, 16 GiB).
+        t.gpu_gen = 16;
+        p::metal_detail::set_hw_topo_override_for_test(&t);
+        if (fn() != a9_m4_auto_on) {
+            std::printf("FAIL %s gate: expected %s on simulated Apple9 M4 tier\n",
+                        env_name, a9_m4_auto_on ? "true" : "false");
             ++bad;
         }
         p::metal_detail::set_m5_decode_for_test(-1);
         p::metal_detail::set_metal_autotune_override_for_test(-1);
         p::metal_detail::set_hw_topo_override_for_test(nullptr);
     };
-    check_auto_gate("STRATA_METAL_QSA_TOPK_SMALL", p::set_qsa_topk_small_for_test, p::q4_metal_qsa_topk_small_enabled);
-    check_auto_gate("STRATA_METAL_QSA_MERGE_GATE_Q8", p::set_qsa_merge_gate_q8_for_test, p::q4_metal_qsa_merge_gate_q8_enabled);
+    check_auto_gate("STRATA_METAL_QSA_TOPK_SMALL", p::set_qsa_topk_small_for_test, p::q4_metal_qsa_topk_small_enabled, false);
+    check_auto_gate("STRATA_METAL_QSA_MERGE_GATE_Q8", p::set_qsa_merge_gate_q8_for_test, p::q4_metal_qsa_merge_gate_q8_enabled, true);
 
     // 9b) q4_qsa_topk_small_{4,16} bit-exact parity vs q4_qsa_topk_kernel across shapes, ties, NaN/Inf/-0/+0, at!=null, graph replay.
     {
