@@ -464,12 +464,14 @@ public:
 
 #if defined(STRATA_GPU_METAL)
     /// Opt-in B<=16 Apple10 solo speculative tree selector (STRATA_METAL_TREE_VERIFY=1; greedy T=0).
-    void set_tree16_mode(bool on, int max_nodes = 8, float temp = 1.0f, float depth_decay = 0.96f, int max_width = 3);
+    void set_tree16_mode(bool on, int max_nodes = 8, float temp = 1.0f, float depth_decay = 0.96f, int max_width = 3,
+                         int width_d0 = 0, int width_d1 = 0, int width_d2 = 0, int off_spine_permille = 0);
     bool tree16_mode() const;
     /// Mapped pinned PolyTreeSpec16 populated by the last completed draft() / draft_finish() when tree16_mode() is on.
     const PolyTreeSpec16* last_tree16() const;
 #else
-    void set_tree16_mode(bool, int = 8, float = 1.0f, float = 0.96f, int = 3) {}
+    void set_tree16_mode(bool, int = 8, float = 1.0f, float = 0.96f, int = 3,
+                         int = 0, int = 0, int = 0, int = 0) {}
     bool tree16_mode() const { return false; }
     const PolyTreeSpec16* last_tree16() const { return nullptr; }
 #endif
@@ -579,7 +581,22 @@ void dispatch_df2_select_tree16_test(
     int32_t* out_tok, float* out_prob, PolyTreeSpec16* out_tree16, int64_t vocab_size,
     int rank, int rows, int max_width, int target_nodes,
     float out_mult, float softcap, float tree_temp, float depth_decay, void* stream,
+    int width_d0 = 0, int width_d1 = 0, int width_d2 = 0, int off_spine_permille = 0,
     const int32_t* draw_meta = nullptr, int32_t* out_q_ids = nullptr, float* out_q_p = nullptr);
+
+inline void dispatch_df2_select_tree16_test(
+    bool codebook_q4, const float* hsel, const float* topval, const int32_t* toptok,
+    const void* pred_cb, const void* succ_cb, const int32_t* anchor_tok,
+    int32_t* out_tok, float* out_prob, PolyTreeSpec16* out_tree16, int64_t vocab_size,
+    int rank, int rows, int max_width, int target_nodes,
+    float out_mult, float softcap, float tree_temp, float depth_decay, void* stream,
+    const int32_t* draw_meta, int32_t* out_q_ids = nullptr, float* out_q_p = nullptr) {
+    dispatch_df2_select_tree16_test(
+        codebook_q4, hsel, topval, toptok, pred_cb, succ_cb, anchor_tok,
+        out_tok, out_prob, out_tree16, vocab_size, rank, rows, max_width, target_nodes,
+        out_mult, softcap, tree_temp, depth_decay, stream,
+        0, 0, 0, 0, draw_meta, out_q_ids, out_q_p);
+}
 
 /// Direct Metal dispatcher for `df2_select_{bf16,q4}` with optional Leviathan `draw_meta` / `out_q_ids` / `out_q_p`.
 void dispatch_df2_select_test(

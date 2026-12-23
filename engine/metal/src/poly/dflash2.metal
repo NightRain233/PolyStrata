@@ -3083,6 +3083,8 @@ kernel void df2_select_tree16_kernel(constant Df2Args& a [[buffer(0)]], uint tid
     threadgroup char raw_par[16];
     threadgroup uchar raw_dep[16];
     threadgroup uchar raw_nch[16];
+    threadgroup uchar raw_on_spine[16];
+    threadgroup uchar raw_top_cand[16];
     threadgroup float raw_prob[16];
     threadgroup int expand_u;
     threadgroup int n_actual;
@@ -3106,10 +3108,12 @@ kernel void df2_select_tree16_kernel(constant Df2Args& a [[buffer(0)]], uint tid
     device float* out_q_p = static_cast<device float*>(a.p[11]);
     const long vocab_size = a.i64[0];
     const int rank = a.n[0], rows = a.n[1], max_width = a.n[2], target_nodes = a.n[3];
+    const int raw_w0 = a.n[4], raw_w1 = a.n[5], raw_w2 = a.n[6], raw_off_pm = a.n[7];
     const float out_mult = a.f[0], softcap = a.f[1], tree_temp = a.f[2], depth_decay = a.f[3];
 
     const float draw_temp = draw_meta ? as_type<float>(draw_meta[0]) : 0.0f;
-    const bool use_tree = (rows >= 2 && rows <= 7 && target_nodes >= 2 && tree_temp > 0.0f && max_width >= 2 && draw_temp <= 0.0f);
+    const bool use_tree = (rows >= 2 && rows <= 7 && target_nodes >= 2 && tree_temp > 0.0f &&
+                           (max_width >= 2 || raw_w0 >= 2) && draw_temp <= 0.0f);
 
     if (!use_tree) {
         const int lin_rows = clamp(min(rows, max(0, target_nodes - 1)), 0, 7);
@@ -3157,6 +3161,11 @@ kernel void df2_select_tree16_kernel(constant Df2Args& a [[buffer(0)]], uint tid
     const int clamped_target = clamp(target_nodes, 2, 16);
     const int max_drafts_to_add = clamped_target - 1;
     const int width_cap = clamp(max_width, 2, 4);
+    const bool depth_adapt = (raw_w0 > 0);
+    const int width_d0 = depth_adapt ? clamp(raw_w0, 2, 8) : width_cap;
+    const int width_d1 = (depth_adapt && raw_w1 > 0) ? clamp(raw_w1, 1, 6) : width_cap;
+    const int width_d2 = (depth_adapt && raw_w2 > 0) ? clamp(raw_w2, 1, 4) : width_cap;
+    const float off_spine = (raw_off_pm > 0) ? (float(clamp(raw_off_pm, 200, 1000)) * 0.001f) : 1.0f;
 
     if (tid == 0u) {
         int anc = *anchor_tok;
@@ -3165,6 +3174,8 @@ kernel void df2_select_tree16_kernel(constant Df2Args& a [[buffer(0)]], uint tid
         raw_par[0] = char(-1);
         raw_dep[0] = uchar(0);
         raw_nch[0] = uchar(0);
+        raw_on_spine[0] = uchar(1);
+        raw_top_cand[0] = uchar(0);
         raw_prob[0] = 1.0f;
         expand_u = 0;
         n_actual = 1;
@@ -3178,10 +3189,15 @@ kernel void df2_select_tree16_kernel(constant Df2Args& a [[buffer(0)]], uint tid
             df2_score_candidates<Q4>(raw_tok[u], int(raw_dep[u]), rank, vocab_size, out_mult, softcap,
                                      hp, unary, tok, pred_cb, succ_cb, vp, sc, tid);
             if (tid == 0u) {
+                int best_j = 0;
                 float bv = sc[0];
                 for (int j = 1; j < kTopK; ++j) {
-                    if (sc[j] > bv) bv = sc[j];
+                    if (sc[j] > bv) {
+                        bv = sc[j];
+                        best_j = j;
+                    }
                 }
+                raw_top_cand[u] = uchar(best_j);
                 float sum_e = 0.0f;
                 float ex[kTopK];
                 for (int j = 0; j < kTopK; ++j) {
@@ -3190,8 +3206,15 @@ kernel void df2_select_tree16_kernel(constant Df2Args& a [[buffer(0)]], uint tid
                     sum_e += e;
                 }
                 const float scale_p = (sum_e > 0.0f) ? ((raw_prob[u] * depth_decay) / sum_e) : 0.0f;
+                const bool u_spine = (raw_on_spine[u] != 0u);
                 for (int j = 0; j < kTopK; ++j) {
-                    cand_prob[u][j] = (sc[j] == -INFINITY) ? -1.0f : (ex[j] * scale_p);
+                    if (sc[j] == -INFINITY) {
+                        cand_prob[u][j] = -1.0f;
+                    } else {
+                        float p = ex[j] * scale_p;
+                        if (off_spine < 1.0f && (!u_spine || j != best_j)) p *= off_spine;
+                        cand_prob[u][j] = p;
+                    }
                     cand_used[u][j] = 0;
                 }
             }
@@ -3203,7 +3226,10 @@ kernel void df2_select_tree16_kernel(constant Df2Args& a [[buffer(0)]], uint tid
             float best_p = -0.5f;
             const int cur_n = n_actual;
             for (int ui = 0; ui < cur_n; ++ui) {
-                if (int(raw_dep[ui]) >= rows || int(raw_nch[ui]) >= width_cap) continue;
+                const int dep_u = int(raw_dep[ui]);
+                const int cap_u = depth_adapt ? ((dep_u == 0) ? width_d0 : ((dep_u == 1) ? width_d1 : width_d2))
+                                              : width_cap;
+                if (dep_u >= rows || int(raw_nch[ui]) >= cap_u) continue;
                 for (int j = 0; j < kTopK; ++j) {
                     if (cand_used[ui][j]) continue;
                     const float p = cand_prob[ui][j];
@@ -3227,6 +3253,9 @@ kernel void df2_select_tree16_kernel(constant Df2Args& a [[buffer(0)]], uint tid
                 raw_par[v] = char(best_u);
                 raw_dep[v] = uchar(s_par + 1);
                 raw_nch[v] = uchar(0);
+                raw_on_spine[v] = (raw_on_spine[best_u] != 0u && best_c == int(raw_top_cand[best_u])) ? uchar(1)
+                                                                                                       : uchar(0);
+                raw_top_cand[v] = uchar(0);
                 raw_prob[v] = best_p > 0.0f ? best_p : 0.0f;
                 n_actual = v + 1;
                 expand_u = (int(raw_dep[v]) < rows && step + 1 < max_drafts_to_add) ? v : -1;

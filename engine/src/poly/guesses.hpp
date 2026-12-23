@@ -16,6 +16,7 @@
 // Nothing here knows the model or the engine.
 #pragma once
 
+#include "poly_tree.hpp"
 #include "strata/spec/draft_policy.hpp"
 
 #include <algorithm>
@@ -596,6 +597,122 @@ public:
         }
     }
 
+    /// Test-only runtime override for tree16_adapt_enabled(): -1 = env, 0 = off, 1 = on.
+    static void set_tree16_adapt_override_for_test(int mode) noexcept { tree16_adapt_override_() = mode; }
+
+    /// Opt-in Apple10 Metal depth-adaptive Tree16 selector + 3-bucket {4, 8, 12} controller (default OFF).
+    static bool tree16_adapt_enabled() noexcept {
+        const int ov = tree16_adapt_override_();
+        if (ov >= 0) return ov != 0;
+#if defined(STRATA_GPU_METAL)
+        static const bool on = [] {
+            const char* v = std::getenv("STRATA_METAL_TREE16_ADAPT");
+            return v != nullptr && v[0] == '1';
+        }();
+        return on;
+#else
+        return false;
+#endif
+    }
+
+    /// Estimated round time (verify+draft+keep, ms) for fixed Tree16 ICB buckets b in {4, 8, 12}.
+    /// Unmeasured buckets scale smoothly from any measured bucket via prior ratios (1.00 : 1.09 : 1.18)
+    /// so cold-start rounds never thrash or probe bogus bucket sizes.
+    double tree16_bucket_ms(int b) const noexcept {
+        const int idx = tree16_adapt_bucket_idx_(b);
+        if (idx < 0) return kTree16PriorMs[1];
+        if (t16_measured_[idx]) return t16_ms_[idx];
+        int anchor = -1;
+        int best_dist = 99;
+        for (int i = 0; i < 3; ++i) {
+            if (!t16_measured_[i]) continue;
+            const int d = std::abs(i - idx);
+            if (d < best_dist) {
+                best_dist = d;
+                anchor = i;
+            }
+        }
+        if (anchor >= 0) {
+            return t16_ms_[anchor] * (kTree16PriorRatio[idx] / kTree16PriorRatio[anchor]);
+        }
+        return kTree16PriorMs[idx];
+    }
+
+    int tree16_bucket_seen(int b) const noexcept {
+        const int idx = tree16_adapt_bucket_idx_(b);
+        return idx >= 0 ? t16_seen_[idx] : 0;
+    }
+
+    bool tree16_bucket_measured(int b) const noexcept {
+        const int idx = tree16_adapt_bucket_idx_(b);
+        return idx >= 0 && t16_measured_[idx];
+    }
+
+    /// Observe actual round time for a Tree16 fixed bucket b in {4, 8, 12}.
+    /// Ignores ICB-capture (`recorded`), cold-swap (`warmup`), each bucket's very first observation
+    /// (`t16_seen_[idx] == 0`), and transient `> 2x` latency spikes so cold captures never pollute the EMA.
+    void observe_tree16_bucket(int b, double round_ms, bool recorded, bool warmup) noexcept {
+        const int idx = tree16_adapt_bucket_idx_(b);
+        if (idx < 0) return;
+        if (recorded || warmup || !std::isfinite(round_ms) || round_ms <= 0.1) return;
+        if (t16_seen_[idx] == 0) {
+            ++t16_seen_[idx];
+            return;
+        }
+        const double ref = tree16_bucket_ms(b);
+        if (!t16_measured_[idx]) {
+            if (round_ms > 2.0 * ref && t16_high_streak_[idx] < 2) {
+                ++t16_high_streak_[idx];
+                return;
+            }
+            t16_ms_[idx] = round_ms;
+            t16_measured_[idx] = true;
+            t16_high_streak_[idx] = 0;
+            ++t16_seen_[idx];
+            return;
+        }
+        if (round_ms > 2.0 * t16_ms_[idx] && t16_high_streak_[idx] < 2) {
+            ++t16_high_streak_[idx];
+            return;
+        }
+        t16_high_streak_[idx] = 0;
+        const double sample = std::clamp(round_ms, 0.5 * t16_ms_[idx], 2.0 * t16_ms_[idx]);
+        t16_ms_[idx] += 0.15 * (sample - t16_ms_[idx]);
+        ++t16_seen_[idx];
+    }
+
+    /// Update online per-depth acceptance calibration from a verified PolyTreeSpec16 window.
+    /// `depth[0..n-1]` is `tree.depth`, `prob[0..n-1]` holds cumulative hit probabilities (`prob[0] = 1.0f`,
+    /// `prob[b] = dp[b - 1]` for `b >= 1`), and `accepted_depth` is the accepted draft count (`right`).
+    /// When `stopped_early` is true (EOS/max_new cut verification short), only accepted depths are updated.
+    void observe_tree16_depths(const uint8_t* depth, const float* prob, int n, int accepted_depth,
+                               bool stopped_early = false) noexcept {
+        if (!depth || !prob || n <= 1) return;
+        const int lim = std::min(n, PolyTreeSpec16::kMaxN);
+        double sum_p[kMaxD] = {};
+        int cnt[kMaxD] = {};
+        int max_d = 0;
+        for (int b = 1; b < lim; ++b) {
+            const int dep = (int) depth[b];
+            if (dep >= 1 && dep <= kMaxD) {
+                const int di = dep - 1;
+                const double p = std::isfinite(prob[b]) ? std::clamp((double) prob[b], 0.0, 1.0) : 0.0;
+                sum_p[di] += p;
+                ++cnt[di];
+                if (dep > max_d) max_d = dep;
+            }
+        }
+        const int update_lim = stopped_early ? std::min(max_d, accepted_depth) : max_d;
+        for (int dep = 1; dep <= update_lim; ++dep) {
+            const int di = dep - 1;
+            if (cnt[di] <= 0) continue;
+            const double q = std::clamp(sum_p[di], 0.01, 0.999);
+            const double y = (accepted_depth >= dep) ? 1.0 : 0.0;
+            pred_sum_[di] = pred_sum_[di] * 0.95 + q;
+            acc_sum_[di] = acc_sum_[di] * 0.95 + y;
+        }
+    }
+
     /// The round is over: a window of t tokens wrote `wrote` of them in `ms`.  Returns the time as it counts,
     /// which is the policy's too: none for a round that recorded launches or had cold-expert swap warm-up churn,
     /// which took many rounds' time and would otherwise pollute `ms_[t]` or falsely trip `gate`.
@@ -628,6 +745,15 @@ public:
     }
 
 private:
+    static constexpr double kTree16PriorMs[3] = {13.8, 15.0, 16.3};
+    static constexpr double kTree16PriorRatio[3] = {1.00, 1.09, 1.18};
+    static int tree16_adapt_bucket_idx_(int b) noexcept {
+        return (b == 4) ? 0 : ((b == 8) ? 1 : ((b == 12) ? 2 : -1));
+    }
+    static int& tree16_adapt_override_() noexcept {
+        static int mode = -1;
+        return mode;
+    }
     static int& dcut_force_max_override_() noexcept {
         static int mode = -1;
         return mode;
@@ -697,6 +823,134 @@ private:
     double round_ask_ms_ = 0.0;
     double one_ = 1.0, more_ = kUnmeasured, sure_ = 1.0, tokens_ = 1.0;
     double default_min_slope_ = 0.16;
+    // online fixed-bucket {4, 8, 12} round-time EMA for opt-in STRATA_METAL_TREE16_ADAPT=1
+    double t16_ms_[3] = {kTree16PriorMs[0], kTree16PriorMs[1], kTree16PriorMs[2]};
+    int t16_seen_[3] = {};
+    int t16_high_streak_[3] = {};
+    bool t16_measured_[3] = {};
 };
+
+/// Select the highest expected-tokens/ms fixed Tree16 ICB bucket B in {4, 8, 12} (<= bt16.n and <= max_allowed)
+/// by greedily growing nested best-first connected subtrees rooted at node 0.
+/// Writes the chosen node indices (in `bt16` DFS numbering) into `sel_order_out[0..B-1]` if non-null.
+/// Never emits unbucketed sizes (5, 6, 7, 9, 10, 11, 13..15) when `bt16.n >= 4 && max_allowed >= 4`.
+/// Falls back to `bt16.n` if `bt16.n < 4 && bt16.n <= max_allowed`, else `0`.
+inline int choose_tree16_bucket(const PolyTreeSpec16& bt16, const float* bt_prob, int max_allowed,
+                                const Guesses& guesses, int* sel_order_out = nullptr) noexcept {
+    const int tn = std::clamp((int) bt16.n, 0, PolyTreeSpec16::kMaxN);
+    if (tn <= 0 || max_allowed <= 0 || !bt_prob) return 0;
+    if (tn < 4 || max_allowed < 4) {
+        if (tn <= max_allowed) {
+            if (sel_order_out) {
+                for (int i = 0; i < tn; ++i) sel_order_out[i] = i;
+            }
+            return tn;
+        }
+        return 0;
+    }
+
+    bool in_sub[PolyTreeSpec16::kMaxN] = {};
+    int sel_order[PolyTreeSpec16::kMaxN] = {};
+    double exp_at[PolyTreeSpec16::kMaxN + 1] = {};
+    in_sub[0] = true;
+    sel_order[0] = 0;
+    exp_at[1] = 1.0;
+
+    int built = 1;
+    for (int sz = 2; sz <= tn; ++sz) {
+        int best_b = -1;
+        double best_p = -1.0;
+        for (int b = 1; b < tn; ++b) {
+            if (in_sub[b]) continue;
+            const int par = (int) bt16.parent[b];
+            if (par < 0 || par >= tn || !in_sub[par]) continue;
+            const int dep = (int) bt16.depth[b];
+            const double raw_p = std::isfinite(bt_prob[b]) ? std::max(0.0, (double) bt_prob[b]) : 0.0;
+            const double cal_p = std::clamp(raw_p * guesses.depth_cal(std::max(0, dep - 1)), 0.0, 0.995);
+            if (cal_p > best_p) {
+                best_p = cal_p;
+                best_b = b;
+            }
+        }
+        if (best_b < 0) break;
+        in_sub[best_b] = true;
+        sel_order[sz - 1] = best_b;
+        exp_at[sz] = exp_at[sz - 1] + best_p;
+        built = sz;
+    }
+
+    const bool has4 = (4 <= built && 4 <= max_allowed);
+    const bool has8 = (8 <= built && 8 <= max_allowed);
+    const bool has12 = (12 <= built && 12 <= max_allowed);
+    int best_B = 0;
+    if (!has8) {
+        best_B = has4 ? 4 : 0;
+    } else {
+        // Anchor cold start smoothly on B=8 and require a clear margin before triggering an unmeasured bucket capture.
+        const double r8 = exp_at[8] / std::max(1e-6, guesses.tree16_bucket_ms(8));
+        best_B = 8;
+        double best_rate = r8;
+        if (has12) {
+            const double r12 = exp_at[12] / std::max(1e-6, guesses.tree16_bucket_ms(12));
+            const double m12 = guesses.tree16_bucket_measured(12) ? 1.00 : 1.03;
+            if (r12 > m12 * r8) {
+                best_B = 12;
+                best_rate = r12;
+            }
+        }
+        if (has4 && guesses.tree16_bucket_seen(8) >= 1) {
+            const double r4 = exp_at[4] / std::max(1e-6, guesses.tree16_bucket_ms(4));
+            const double m4 = guesses.tree16_bucket_measured(4) ? 1.01 : 1.05;
+            if (r4 > m4 * r8 && r4 > best_rate) {
+                best_B = 4;
+                best_rate = r4;
+            }
+        }
+    }
+    if (best_B <= 0) return 0;
+    if (sel_order_out) {
+        for (int i = 0; i < best_B; ++i) sel_order_out[i] = sel_order[i];
+    }
+    return best_B;
+}
+
+/// Select the optimal fixed bucket B in {4, 8, 12} (<= min(bt16.n, max_allowed)) and, when B < bt16.n,
+/// rebuild a canonical DFS PolyTreeSpec16 into `pruned_out` with remapped draft tokens/probs in `out_d`/`out_dp`.
+/// Returns `&bt16` when B == bt16.n, `&pruned_out` when pruned, or `nullptr` if no valid bucket fits.
+inline const PolyTreeSpec16* select_and_prune_tree16_bucket(
+    const PolyTreeSpec16& bt16, const int32_t* bt_tok, const float* bt_prob, int max_allowed,
+    const Guesses& guesses, PolyTreeSpec16& pruned_out, int32_t* out_d, float* out_dp, int& out_t) noexcept {
+    const int tn = std::clamp((int) bt16.n, 0, PolyTreeSpec16::kMaxN);
+    if (tn < 4 || max_allowed < 4 || !bt_tok || !bt_prob || !out_d || !out_dp) return nullptr;
+    int sel_order[PolyTreeSpec16::kMaxN] = {};
+    const int best_B = choose_tree16_bucket(bt16, bt_prob, max_allowed, guesses, sel_order);
+    if ((best_B != 4 && best_B != 8 && best_B != 12) || best_B > tn || best_B > max_allowed) return nullptr;
+    if (best_B == tn) {
+        for (int b = 1; b < tn; ++b) {
+            out_d[b - 1] = bt_tok[b];
+            out_dp[b - 1] = bt_prob[b];
+        }
+        out_t = tn;
+        return &bt16;
+    }
+    int old_to_sub[PolyTreeSpec16::kMaxN];
+    for (int i = 0; i < PolyTreeSpec16::kMaxN; ++i) old_to_sub[i] = -1;
+    int8_t raw_par[PolyTreeSpec16::kMaxN] = {};
+    for (int i = 0; i < best_B; ++i) {
+        const int ob = sel_order[i];
+        old_to_sub[ob] = i;
+        raw_par[i] = (i == 0) ? (int8_t) -1 : (int8_t) old_to_sub[(int) bt16.parent[ob]];
+    }
+    int new_to_sub[PolyTreeSpec16::kMaxN] = {};
+    rebuild_poly_tree16_dfs(raw_par, best_B, &pruned_out, nullptr, new_to_sub);
+    if ((int) pruned_out.n != best_B || pruned_out.n < 2) return nullptr;
+    for (int b = 1; b < best_B; ++b) {
+        const int ob = sel_order[new_to_sub[b]];
+        out_d[b - 1] = bt_tok[ob];
+        out_dp[b - 1] = bt_prob[ob];
+    }
+    out_t = best_B;
+    return &pruned_out;
+}
 
 }  // namespace strata::poly

@@ -2592,12 +2592,20 @@ struct DFlash2Drafter::Impl {
         bool df2_select_fast = false;
         bool tree16_on = false;
         int tree16_max_nodes = 8;
+        int tree16_width_d0 = 0;
+        int tree16_width_d1 = 0;
+        int tree16_width_d2 = 0;
+        int tree16_off_spine_permille = 0;
         bool operator==(const RuntimeModeKey& o) const noexcept {
             return df2_a10 == o.df2_a10 && df2_splitk == o.df2_splitk &&
                    df2_q8_v2 == o.df2_q8_v2 && df2_conv_vec == o.df2_conv_vec &&
                    kv_fp16 == o.kv_fp16 && df2_attn_mpp == o.df2_attn_mpp &&
                    df2_select_fast == o.df2_select_fast &&
-                   tree16_on == o.tree16_on && tree16_max_nodes == o.tree16_max_nodes;
+                   tree16_on == o.tree16_on && tree16_max_nodes == o.tree16_max_nodes &&
+                   tree16_width_d0 == o.tree16_width_d0 &&
+                   tree16_width_d1 == o.tree16_width_d1 &&
+                   tree16_width_d2 == o.tree16_width_d2 &&
+                   tree16_off_spine_permille == o.tree16_off_spine_permille;
         }
         bool operator!=(const RuntimeModeKey& o) const noexcept { return !(*this == o); }
     };
@@ -2745,6 +2753,10 @@ struct DFlash2Drafter::Impl {
     float tree16_temp = 1.0f;
     float tree16_decay = 0.96f;
     int tree16_max_width = 3;
+    int tree16_width_d0 = 0;
+    int tree16_width_d1 = 0;
+    int tree16_width_d2 = 0;
+    int tree16_off_spine_permille = 0;
     PolyTreeSpec16* h_tree16 = nullptr;
     PolyTreeSpec16* d_tree16 = nullptr;
     int32_t* d_slot_epochs = nullptr;   // persistent per-slot epochs [kMaxBatchSlots] for race-free async context
@@ -3564,6 +3576,10 @@ struct DFlash2Drafter::Impl {
         k.df2_select_fast = df2_select_fast_enabled_impl();
         k.tree16_on = tree16_on && d_tree16 != nullptr;
         k.tree16_max_nodes = k.tree16_on ? tree16_max_nodes : 0;
+        k.tree16_width_d0 = k.tree16_on ? tree16_width_d0 : 0;
+        k.tree16_width_d1 = k.tree16_on ? tree16_width_d1 : 0;
+        k.tree16_width_d2 = k.tree16_on ? tree16_width_d2 : 0;
+        k.tree16_off_spine_permille = k.tree16_on ? tree16_off_spine_permille : 0;
         return k;
     }
 
@@ -4669,6 +4685,10 @@ struct DFlash2Drafter::Impl {
                     a.p[11] = (slot == 0) ? out_q_p : nullptr;
                     a.n[2] = tree16_max_width;
                     a.n[3] = tree16_max_nodes;
+                    a.n[4] = tree16_width_d0;
+                    a.n[5] = tree16_width_d1;
+                    a.n[6] = tree16_width_d2;
+                    a.n[7] = tree16_off_spine_permille;
                     a.f[2] = tree16_temp;
                     a.f[3] = tree16_decay;
                     const gpu::metal::Access modes[12] = {
@@ -7149,11 +7169,16 @@ const PolyTreeSpec* DFlash2Drafter::last_tree() const {
     return (impl_->tree_on && impl_->h_tree) ? impl_->h_tree : nullptr;
 }
 
-void DFlash2Drafter::set_tree16_mode(bool on, int max_nodes, float temp, float depth_decay, int max_width) {
+void DFlash2Drafter::set_tree16_mode(bool on, int max_nodes, float temp, float depth_decay, int max_width,
+                                     int width_d0, int width_d1, int width_d2, int off_spine_permille) {
     max_nodes = std::clamp(max_nodes, 2, PolyTreeSpec16::kMaxN);
     temp = std::clamp(temp, 0.05f, 4.0f);
     depth_decay = std::clamp(depth_decay, 0.50f, 1.0f);
     max_width = std::clamp(max_width, 2, 4);
+    width_d0 = (width_d0 > 0) ? std::clamp(width_d0, 2, 8) : 0;
+    width_d1 = (width_d1 > 0) ? std::clamp(width_d1, 1, 6) : 0;
+    width_d2 = (width_d2 > 0) ? std::clamp(width_d2, 1, 4) : 0;
+    off_spine_permille = (off_spine_permille > 0) ? std::clamp(off_spine_permille, 200, 1000) : 0;
     if (on && !impl_->h_tree16) {
         void *hd = nullptr, *dd = nullptr;
         if (!alloc_mapped(sizeof(PolyTreeSpec16), &hd, &dd)) {
@@ -7167,7 +7192,9 @@ void DFlash2Drafter::set_tree16_mode(bool on, int max_nodes, float temp, float d
     const bool eff_on = on && impl_->h_tree16 != nullptr;
     if (impl_->tree16_on == eff_on && impl_->tree16_max_nodes == max_nodes &&
         impl_->tree16_temp == temp && impl_->tree16_decay == depth_decay &&
-        impl_->tree16_max_width == max_width)
+        impl_->tree16_max_width == max_width && impl_->tree16_width_d0 == width_d0 &&
+        impl_->tree16_width_d1 == width_d1 && impl_->tree16_width_d2 == width_d2 &&
+        impl_->tree16_off_spine_permille == off_spine_permille)
         return;
     if (impl_->device >= 0) {
         if (impl_->cs) cudaStreamSynchronize(impl_->cs);
@@ -7178,6 +7205,10 @@ void DFlash2Drafter::set_tree16_mode(bool on, int max_nodes, float temp, float d
     impl_->tree16_temp = temp;
     impl_->tree16_decay = depth_decay;
     impl_->tree16_max_width = max_width;
+    impl_->tree16_width_d0 = width_d0;
+    impl_->tree16_width_d1 = width_d1;
+    impl_->tree16_width_d2 = width_d2;
+    impl_->tree16_off_spine_permille = off_spine_permille;
 }
 
 bool DFlash2Drafter::tree16_mode() const { return impl_->tree16_on && impl_->h_tree16 != nullptr; }
@@ -9150,6 +9181,7 @@ void dispatch_df2_select_tree16_test(
     int32_t* out_tok, float* out_prob, PolyTreeSpec16* out_tree16, int64_t vocab_size,
     int rank, int rows, int max_width, int target_nodes,
     float out_mult, float softcap, float tree_temp, float depth_decay, void* stream,
+    int width_d0, int width_d1, int width_d2, int off_spine_permille,
     const int32_t* draw_meta, int32_t* out_q_ids, float* out_q_p) {
     if (rank != 256)
         throw std::invalid_argument("dispatch_df2_select_tree16_test: requires rank == 256");
@@ -9174,6 +9206,10 @@ void dispatch_df2_select_tree16_test(
     a.n[1] = rows;
     a.n[2] = max_width;
     a.n[3] = target_nodes;
+    a.n[4] = width_d0;
+    a.n[5] = width_d1;
+    a.n[6] = width_d2;
+    a.n[7] = off_spine_permille;
     a.f[0] = out_mult;
     a.f[1] = softcap;
     a.f[2] = tree_temp;

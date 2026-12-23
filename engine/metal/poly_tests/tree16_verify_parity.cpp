@@ -1,6 +1,7 @@
 // metal/poly_tests/tree16_verify_parity.cpp - CPU reference parity tests for Metal solo PolyTreeSpec16 verify kernels.
 #include "test_utils.hpp"
 #include "dflash2_poly.hpp"
+#include "guesses.hpp"
 #include "poly_tree.hpp"
 #include "qwen4_kernels.hpp"
 #include "strata/gpu/metal.hpp"
@@ -62,7 +63,8 @@ void cpu_df2_select_tree16(bool q4, const std::vector<float>& hp, const std::vec
                            const std::vector<uint8_t>& succ_q4, int32_t anchor, int64_t vocab_size,
                            int rank, int rows, int max_width, int target_nodes,
                            float out_mult, float softcap, float tree_temp, float depth_decay,
-                           std::vector<int32_t>& out_tok, std::vector<float>& out_prob, p::PolyTreeSpec16& out_tree) {
+                           std::vector<int32_t>& out_tok, std::vector<float>& out_prob, p::PolyTreeSpec16& out_tree,
+                           int raw_w0 = 0, int raw_w1 = 0, int raw_w2 = 0, int raw_off_pm = 0) {
     constexpr int kTopK = 16;
     out_tok.assign(16, 0);
     out_prob.assign(16, 0.0f);
@@ -94,7 +96,8 @@ void cpu_df2_select_tree16(bool q4, const std::vector<float>& hp, const std::vec
         }
     };
 
-    const bool use_tree = (rows >= 2 && rows <= 7 && target_nodes >= 2 && tree_temp > 0.0f && max_width >= 2);
+    const bool use_tree = (rows >= 2 && rows <= 7 && target_nodes >= 2 && tree_temp > 0.0f &&
+                           (max_width >= 2 || raw_w0 >= 2));
     int32_t anc = (anchor >= 0 && int64_t(anchor) < vocab_size) ? anchor : 0;
 
     if (!use_tree) {
@@ -125,6 +128,11 @@ void cpu_df2_select_tree16(bool q4, const std::vector<float>& hp, const std::vec
     const int clamped_target = std::clamp(target_nodes, 2, 16);
     const int max_drafts_to_add = clamped_target - 1;
     const int width_cap = std::clamp(max_width, 2, 4);
+    const bool depth_adapt = (raw_w0 > 0);
+    const int width_d0 = depth_adapt ? std::clamp(raw_w0, 2, 8) : width_cap;
+    const int width_d1 = (depth_adapt && raw_w1 > 0) ? std::clamp(raw_w1, 1, 6) : width_cap;
+    const int width_d2 = (depth_adapt && raw_w2 > 0) ? std::clamp(raw_w2, 1, 4) : width_cap;
+    const float off_spine = (raw_off_pm > 0) ? (float(std::clamp(raw_off_pm, 200, 1000)) * 0.001f) : 1.0f;
 
     float cand_prob[16][kTopK] = {};
     uint8_t cand_used[16][kTopK] = {};
@@ -132,12 +140,16 @@ void cpu_df2_select_tree16(bool q4, const std::vector<float>& hp, const std::vec
     int8_t raw_par[16] = {};
     uint8_t raw_dep[16] = {};
     uint8_t raw_nch[16] = {};
+    uint8_t raw_on_spine[16] = {};
+    uint8_t raw_top_cand[16] = {};
     float raw_prob[16] = {};
 
     raw_tok[0] = anc;
     raw_par[0] = -1;
     raw_dep[0] = 0;
     raw_nch[0] = 0;
+    raw_on_spine[0] = 1;
+    raw_top_cand[0] = 0;
     raw_prob[0] = 1.0f;
     int expand_u = 0;
     int n_actual = 1;
@@ -149,8 +161,15 @@ void cpu_df2_select_tree16(bool q4, const std::vector<float>& hp, const std::vec
             const int s = int(raw_dep[u]);
             float sc[kTopK];
             score_row(s, raw_tok[u], sc);
+            int best_j = 0;
             float bv = sc[0];
-            for (int j = 1; j < kTopK; ++j) bv = std::max(bv, sc[j]);
+            for (int j = 1; j < kTopK; ++j) {
+                if (sc[j] > bv) {
+                    bv = sc[j];
+                    best_j = j;
+                }
+            }
+            raw_top_cand[u] = uint8_t(best_j);
             float sum_e = 0.0f;
             float ex[kTopK];
             for (int j = 0; j < kTopK; ++j) {
@@ -159,15 +178,25 @@ void cpu_df2_select_tree16(bool q4, const std::vector<float>& hp, const std::vec
                 sum_e += e;
             }
             const float scale_p = (sum_e > 0.0f) ? ((raw_prob[u] * depth_decay) / sum_e) : 0.0f;
+            const bool u_spine = (raw_on_spine[u] != 0u);
             for (int j = 0; j < kTopK; ++j) {
-                cand_prob[u][j] = std::isinf(sc[j]) ? -1.0f : (ex[j] * scale_p);
+                if (std::isinf(sc[j])) {
+                    cand_prob[u][j] = -1.0f;
+                } else {
+                    float cp = ex[j] * scale_p;
+                    if (off_spine < 1.0f && (!u_spine || j != best_j)) cp *= off_spine;
+                    cand_prob[u][j] = cp;
+                }
                 cand_used[u][j] = 0;
             }
         }
         int best_u = -1, best_c = -1;
         float best_p = -0.5f;
         for (int ui = 0; ui < n_actual; ++ui) {
-            if (int(raw_dep[ui]) >= rows || int(raw_nch[ui]) >= width_cap) continue;
+            const int dep_u = int(raw_dep[ui]);
+            const int cap_u = depth_adapt ? ((dep_u == 0) ? width_d0 : ((dep_u == 1) ? width_d1 : width_d2))
+                                          : width_cap;
+            if (dep_u >= rows || int(raw_nch[ui]) >= cap_u) continue;
             for (int j = 0; j < kTopK; ++j) {
                 if (cand_used[ui][j]) continue;
                 const float cp = cand_prob[ui][j];
@@ -189,6 +218,8 @@ void cpu_df2_select_tree16(bool q4, const std::vector<float>& hp, const std::vec
         raw_par[v] = int8_t(best_u);
         raw_dep[v] = uint8_t(s_par + 1);
         raw_nch[v] = 0;
+        raw_on_spine[v] = (raw_on_spine[best_u] != 0u && best_c == int(raw_top_cand[best_u])) ? uint8_t(1) : uint8_t(0);
+        raw_top_cand[v] = 0;
         raw_prob[v] = best_p > 0.0f ? best_p : 0.0f;
         n_actual = v + 1;
         expand_u = (int(raw_dep[v]) < rows && step + 1 < max_drafts_to_add) ? v : -1;
@@ -1142,6 +1173,476 @@ int test_gdn_commit_host_bound_seq(g::Stream s) {
     return bad;
 }
 
+int test_df2_select_tree16_depth_adaptive(g::Stream s) {
+    int bad = 0;
+    constexpr int kRank = 256;
+    constexpr int kTopK = 16;
+    constexpr int64_t kVocab = 128;
+    constexpr int kMaxRows = 7;
+
+    std::mt19937 rng(9001);
+    std::uniform_real_distribution<float> dist(-0.6f, 0.6f);
+    std::vector<float> hp(kMaxRows * kRank);
+    std::vector<float> unary(kMaxRows * kTopK);
+    std::vector<int32_t> tok(kMaxRows * kTopK);
+    for (float& x : hp) x = dist(rng);
+    for (int r = 0; r < kMaxRows; ++r) {
+        for (int j = 0; j < kTopK; ++j) {
+            // Row 0 (root): 6 close competitive candidates so depth-0 width=6 triggers;
+            // Deeper rows: moderate spread so depth-1 cap=3 and depth>=2 cap=2 are exercised.
+            const float step_u = (r == 0 && j < 6) ? (2.2f - 0.05f * float(j))
+                                                   : (1.6f - 0.22f * float(j));
+            unary[size_t(r) * kTopK + size_t(j)] = step_u + 0.02f * dist(rng);
+            tok[size_t(r) * kTopK + size_t(j)] = int32_t((r * 19 + j * 5 + 1) % int(kVocab));
+        }
+    }
+
+    std::vector<uint16_t> pred_bf16(size_t(kVocab) * kRank);
+    std::vector<uint16_t> succ_bf16(size_t(kVocab) * kRank);
+    for (auto& h : pred_bf16) h = f32_to_bf16(dist(rng) * 0.25f);
+    for (auto& h : succ_bf16) h = f32_to_bf16(dist(rng) * 0.25f);
+
+    const size_t q4_row_b = size_t(kRank >> 5) * 18u;
+    std::vector<uint8_t> pred_q4(size_t(kVocab) * q4_row_b);
+    std::vector<uint8_t> succ_q4(size_t(kVocab) * q4_row_b);
+    auto fill_q4 = [&](std::vector<uint8_t>& buf) {
+        for (int64_t v = 0; v < kVocab; ++v) {
+            for (int b = 0; b < (kRank >> 5); ++b) {
+                uint8_t* blk = buf.data() + size_t(v) * q4_row_b + size_t(b) * 18u;
+                uint16_t dh = strata::quant::fp32_to_fp16(0.002f + 0.0005f * float((v + b) % 5));
+                std::memcpy(blk, &dh, 2);
+                for (int k = 0; k < 16; ++k) {
+                    const uint8_t lo = uint8_t((v * 5 + b * 3 + k * 7) & 15);
+                    const uint8_t hi = uint8_t((v * 3 + b * 7 + k * 5 + 2) & 15);
+                    blk[2 + k] = uint8_t(lo | (hi << 4));
+                }
+            }
+        }
+    };
+    fill_q4(pred_q4);
+    fill_q4(succ_q4);
+
+    Buffer d_hp(hp), d_unary(unary), d_tok(tok.size() * sizeof(int32_t));
+    d_tok.put(tok.data(), tok.size() * sizeof(int32_t));
+    Buffer d_pbf(pred_bf16.size() * 2), d_sbf(succ_bf16.size() * 2);
+    d_pbf.put(pred_bf16.data(), pred_bf16.size() * 2);
+    d_sbf.put(succ_bf16.data(), succ_bf16.size() * 2);
+    Buffer d_pq4(pred_q4.size()), d_sq4(succ_q4.size());
+    d_pq4.put(pred_q4.data(), pred_q4.size());
+    d_sq4.put(succ_q4.data(), succ_q4.size());
+    int32_t anchor = 11;
+    Buffer d_anc(sizeof(int32_t));
+    d_anc.put(&anchor, sizeof(int32_t));
+    Buffer d_out_tok(16 * sizeof(int32_t)), d_out_prob(16 * sizeof(float));
+    Buffer d_out_tree(sizeof(p::PolyTreeSpec16));
+
+    // (1) Verify n[4]==0 produces bit-exact legacy output for bf16 & q4.
+    for (int cb_q4 = 0; cb_q4 <= 1; ++cb_q4) {
+        p::metal_detail::dispatch_df2_select_tree16_test(
+            cb_q4 != 0, d_hp.as(), d_unary.as(), d_tok.as<int32_t>(),
+            cb_q4 ? d_pq4.ptr : d_pbf.ptr, cb_q4 ? d_sq4.ptr : d_sbf.ptr,
+            d_anc.as<int32_t>(), d_out_tok.as<int32_t>(), d_out_prob.as(),
+            d_out_tree.as<p::PolyTreeSpec16>(), kVocab, kRank, kMaxRows, 3, 12,
+            1.0f, 30.0f, 1.0f, 0.96f, s, 0, 0, 0, 0);
+        ck(g::stream_synchronize(s));
+        std::vector<int32_t> ref_tok;
+        std::vector<float> ref_prob;
+        p::PolyTreeSpec16 ref_tree{};
+        cpu_df2_select_tree16(cb_q4 != 0, hp, unary, tok, pred_bf16, succ_bf16, pred_q4, succ_q4,
+                              anchor, kVocab, kRank, kMaxRows, 3, 12, 1.0f, 30.0f, 1.0f, 0.96f,
+                              ref_tok, ref_prob, ref_tree, 0, 0, 0, 0);
+        auto got_tok = d_out_tok.read<int32_t>(16);
+        auto got_prob = d_out_prob.read(16);
+        p::PolyTreeSpec16 got_tree = d_out_tree.read<p::PolyTreeSpec16>(1)[0];
+        bad += compare_tree16(got_tree, ref_tree, cb_q4 ? "df2_tree16_legacy_q4" : "df2_tree16_legacy_bf16");
+        if (got_tok != ref_tok) { std::printf("FAIL df2_tree16_legacy tok mismatch\n"); ++bad; }
+        bad += compare(got_prob, ref_prob, cb_q4 ? "df2_tree16_legacy_q4_prob" : "df2_tree16_legacy_bf16_prob", 1e-4f);
+    }
+
+    // (2) Verify depth-adaptive (w0=6, w1=3, w2=2, off_spine=750) GPU vs CPU parity + width caps + DFS/mask invariants.
+    for (int cb_q4 = 0; cb_q4 <= 1; ++cb_q4) {
+        for (int target_n : {8, 12}) {
+            p::metal_detail::dispatch_df2_select_tree16_test(
+                cb_q4 != 0, d_hp.as(), d_unary.as(), d_tok.as<int32_t>(),
+                cb_q4 ? d_pq4.ptr : d_pbf.ptr, cb_q4 ? d_sq4.ptr : d_sbf.ptr,
+                d_anc.as<int32_t>(), d_out_tok.as<int32_t>(), d_out_prob.as(),
+                d_out_tree.as<p::PolyTreeSpec16>(), kVocab, kRank, kMaxRows, 3, target_n,
+                1.0f, 30.0f, 1.0f, 0.90f, s, 6, 3, 2, 750);
+            ck(g::stream_synchronize(s));
+
+            std::vector<int32_t> ref_tok;
+            std::vector<float> ref_prob;
+            p::PolyTreeSpec16 ref_tree{};
+            cpu_df2_select_tree16(cb_q4 != 0, hp, unary, tok, pred_bf16, succ_bf16, pred_q4, succ_q4,
+                                  anchor, kVocab, kRank, kMaxRows, 3, target_n, 1.0f, 30.0f, 1.0f, 0.90f,
+                                  ref_tok, ref_prob, ref_tree, 6, 3, 2, 750);
+            auto got_tok = d_out_tok.read<int32_t>(16);
+            auto got_prob = d_out_prob.read(16);
+            p::PolyTreeSpec16 got_tree = d_out_tree.read<p::PolyTreeSpec16>(1)[0];
+
+            char lbl[96];
+            std::snprintf(lbl, sizeof(lbl), "df2_tree16_adapt_%s_N%d", cb_q4 ? "q4" : "bf16", target_n);
+            bad += compare_tree16(got_tree, ref_tree, lbl);
+            if (got_tok != ref_tok) { std::printf("FAIL %s: out_tok mismatch\n", lbl); ++bad; }
+            bad += compare(got_prob, ref_prob, lbl, 1e-4f);
+
+            // Check per-depth child caps and DFS/mask invariants.
+            int nch[16] = {};
+            for (int b = 1; b < int(got_tree.n); ++b) {
+                const int par = int(got_tree.parent[b]);
+                if (par < 0 || par >= b) {
+                    std::printf("FAIL %s: invalid DFS parent[%d]=%d\n", lbl, b, par);
+                    ++bad;
+                    continue;
+                }
+                ++nch[par];
+                if (int(got_tree.depth[b]) != int(got_tree.depth[par]) + 1) {
+                    std::printf("FAIL %s: depth mismatch at %d\n", lbl, b);
+                    ++bad;
+                }
+                const uint16_t exp_mask = uint16_t(got_tree.mask[par] | (1u << b));
+                if (got_tree.mask[b] != exp_mask) {
+                    std::printf("FAIL %s: mask mismatch at %d\n", lbl, b);
+                    ++bad;
+                }
+            }
+            if (target_n == 12 && nch[0] <= 3) {
+                std::printf("FAIL %s: expected root children > 3 under w0=6, got %d\n", lbl, nch[0]);
+                ++bad;
+            }
+            for (int b = 0; b < int(got_tree.n); ++b) {
+                const int dep = int(got_tree.depth[b]);
+                const int cap = (dep == 0) ? 6 : ((dep == 1) ? 3 : 2);
+                if (nch[b] > cap) {
+                    std::printf("FAIL %s: node %d (dep=%d) has %d children > cap %d\n", lbl, b, dep, nch[b], cap);
+                    ++bad;
+                }
+            }
+        }
+    }
+
+    // (3) Verify off_spine=750 penalizes off-spine probability relative to off_spine=1000 while keeping spine intact.
+    {
+        p::metal_detail::dispatch_df2_select_tree16_test(
+            false, d_hp.as(), d_unary.as(), d_tok.as<int32_t>(), d_pbf.ptr, d_sbf.ptr,
+            d_anc.as<int32_t>(), d_out_tok.as<int32_t>(), d_out_prob.as(),
+            d_out_tree.as<p::PolyTreeSpec16>(), kVocab, kRank, kMaxRows, 3, 12,
+            1.0f, 30.0f, 1.0f, 0.90f, s, 6, 3, 2, 1000);
+        ck(g::stream_synchronize(s));
+        auto p_no_pen = d_out_prob.read(16);
+        auto t_no_pen = d_out_tree.read<p::PolyTreeSpec16>(1)[0];
+
+        p::metal_detail::dispatch_df2_select_tree16_test(
+            false, d_hp.as(), d_unary.as(), d_tok.as<int32_t>(), d_pbf.ptr, d_sbf.ptr,
+            d_anc.as<int32_t>(), d_out_tok.as<int32_t>(), d_out_prob.as(),
+            d_out_tree.as<p::PolyTreeSpec16>(), kVocab, kRank, kMaxRows, 3, 12,
+            1.0f, 30.0f, 1.0f, 0.90f, s, 6, 3, 2, 750);
+        ck(g::stream_synchronize(s));
+        auto p_pen = d_out_prob.read(16);
+        auto t_pen = d_out_tree.read<p::PolyTreeSpec16>(1)[0];
+
+        // Node 1 (top spine child of root) has identical probability under both; 2nd child of root is scaled by 0.75.
+        if (std::fabs(p_pen[0] - p_no_pen[0]) > 1e-5f) {
+            std::printf("FAIL df2_tree16_off_spine: spine child prob changed (%g vs %g)\n", p_pen[0], p_no_pen[0]);
+            ++bad;
+        }
+        int second_root_child_pen = -1, second_root_child_nopen = -1;
+        for (int b = 2; b < int(t_pen.n); ++b) {
+            if (t_pen.parent[b] == 0) { second_root_child_pen = b; break; }
+        }
+        for (int b = 2; b < int(t_no_pen.n); ++b) {
+            if (t_no_pen.parent[b] == 0) { second_root_child_nopen = b; break; }
+        }
+        if (second_root_child_pen < 0 || second_root_child_nopen < 0) {
+            std::printf("FAIL df2_tree16_off_spine: missing 2nd root child\n");
+            ++bad;
+        } else {
+            const float ratio = p_pen[size_t(second_root_child_pen - 1)] /
+                                std::max(1e-7f, p_no_pen[size_t(second_root_child_nopen - 1)]);
+            if (std::fabs(ratio - 0.75f) > 1e-3f) {
+                std::printf("FAIL df2_tree16_off_spine: expected 0.75 ratio, got %.5f\n", ratio);
+                ++bad;
+            }
+        }
+    }
+
+    std::printf("test_df2_select_tree16_depth_adaptive: %s\n", bad == 0 ? "PASS" : "FAIL");
+    return bad;
+}
+
+int test_tree16_3bucket_pruning() {
+    int bad = 0;
+
+    // Build a 12-node branching tree in DFS order:
+    // 0 -> 1 -> 2 -> 3 -> 4 (spine)
+    //   -> 5 -> 6
+    //   -> 7 -> 8
+    //   -> 9
+    //   1 -> 10
+    //   2 -> 11
+    const int8_t raw_par12[12] = {-1, 0, 1, 2, 3, 0, 5, 0, 7, 0, 1, 2};
+    p::PolyTreeSpec16 t12{};
+    p::rebuild_poly_tree16_dfs(raw_par12, 12, &t12);
+    int32_t tok12[12];
+    for (int i = 0; i < 12; ++i) tok12[i] = 100 + i;
+
+    auto verify_tree16_invariants = [&](const p::PolyTreeSpec16& ts, const char* lbl) {
+        if (ts.n < 2 || ts.n > 16 || ts.parent[0] != -1 || ts.depth[0] != 0 || ts.mask[0] != 1u) {
+            std::printf("FAIL %s: root invariant failed (n=%u)\n", lbl, ts.n);
+            ++bad;
+            return;
+        }
+        int nch[16] = {};
+        for (int b = 1; b < int(ts.n); ++b) {
+            const int par = int(ts.parent[b]);
+            if (par < 0 || par >= b) {
+                std::printf("FAIL %s: non-DFS parent[%d]=%d\n", lbl, b, par);
+                ++bad;
+                continue;
+            }
+            ++nch[par];
+            if (int(ts.depth[b]) != int(ts.depth[par]) + 1) {
+                std::printf("FAIL %s: bad depth at %d\n", lbl, b);
+                ++bad;
+            }
+            if (ts.mask[b] != uint16_t(ts.mask[par] | (1u << b))) {
+                std::printf("FAIL %s: bad mask at %d\n", lbl, b);
+                ++bad;
+            }
+        }
+        int expected_bslots = 0;
+        for (int b = 0; b < int(ts.n); ++b) {
+            if (nch[b] >= 2) ++expected_bslots;
+        }
+        if (int(ts.max_branch_slot) != expected_bslots) {
+            std::printf("FAIL %s: max_branch_slot=%u expected %d\n", lbl, ts.max_branch_slot, expected_bslots);
+            ++bad;
+        }
+    };
+
+    // (1) Never emit unbucketed dynamic sizes across max_allowed in 4..16 and tn in {8, 12, 16}.
+    p::Guesses g_base;
+    float p_sweep[16];
+    p_sweep[0] = 1.0f;
+    for (int i = 1; i < 16; ++i) p_sweep[i] = 0.45f - 0.02f * float(i);
+    for (int tn : {8, 12, 16}) {
+        int8_t rp[16] = {};
+        rp[0] = -1;
+        for (int i = 1; i < tn; ++i) rp[i] = int8_t((i - 1) / 2);
+        p::PolyTreeSpec16 ts{};
+        p::rebuild_poly_tree16_dfs(rp, tn, &ts);
+        for (int max_a = 4; max_a <= 16; ++max_a) {
+            int sel[16] = {};
+            const int B = p::choose_tree16_bucket(ts, p_sweep, max_a, g_base, sel);
+            if (B != 4 && B != 8 && B != 12) {
+                std::printf("FAIL choose_tree16_bucket emitted unbucketed B=%d (tn=%d max_a=%d)\n", B, tn, max_a);
+                ++bad;
+            }
+            if (B > tn || B > max_a) {
+                std::printf("FAIL choose_tree16_bucket B=%d exceeds min(tn=%d, max_a=%d)\n", B, tn, max_a);
+                ++bad;
+            }
+        }
+    }
+
+    // (2) Cold-start anchor on B=8 (seen(8)==0) followed by post-warmup B=4 transition + DFS linear collapse safety.
+    {
+        float p_low[12] = {1.0f, 0.35f, 0.12f, 0.05f, 0.01f, 0.01f, 0.01f, 0.01f, 0.01f, 0.01f, 0.01f, 0.01f};
+        p::PolyTreeSpec16 pruned{};
+        int32_t out_d[16] = {};
+        float out_dp[16] = {};
+        int out_t = 0;
+        // Cold start (seen(8) == 0): must anchor on B=8 instead of immediately burning a B=4 capture.
+        p::Guesses g_cold;
+        const p::PolyTreeSpec16* sel_cold =
+            p::select_and_prune_tree16_bucket(t12, tok12, p_low, 12, g_cold, pruned, out_d, out_dp, out_t);
+        if (!sel_cold || out_t != 8 || g_cold.tree16_bucket_seen(8) != 0) {
+            std::printf("FAIL cold-start expected B=8 anchor, got out_t=%d\n", out_t);
+            ++bad;
+        }
+        // After B=8 has been seen once, low-confidence tree with >5% edge transitions cleanly to B=4.
+        g_cold.observe_tree16_bucket(8, 15.0, /*recorded=*/false, /*warmup=*/false);
+        if (g_cold.tree16_bucket_seen(8) != 1 || g_cold.tree16_bucket_measured(8)) {
+            std::printf("FAIL expected seen(8)==1 and measured(8)==false after first obs\n");
+            ++bad;
+        }
+        const p::PolyTreeSpec16* sel =
+            p::select_and_prune_tree16_bucket(t12, tok12, p_low, 12, g_cold, pruned, out_d, out_dp, out_t);
+        if (!sel || out_t != 4 || sel != &pruned) {
+            std::printf("FAIL post-warmup low-confidence expected B=4 pruned, got out_t=%d\n", out_t);
+            ++bad;
+        } else {
+            verify_tree16_invariants(*sel, "pruned_B4_low");
+            // Top 3 nodes form straight spine 0->1->2->3 (is_linear == 1) with exact tokens {101, 102, 103}.
+            if (sel->is_linear != 1 || out_d[0] != 101 || out_d[1] != 102 || out_d[2] != 103) {
+                std::printf("FAIL low-confidence B=4 unexpected linear=%u toks=%d,%d,%d\n",
+                            sel->is_linear, out_d[0], out_d[1], out_d[2]);
+                ++bad;
+            }
+        }
+        // Verify unmeasured B=4 hysteresis (1.05) vs measured B=4 hysteresis (1.01):
+        // With exp_at[4]=2.00 (r4=0.14493) and exp_at[8]=2.12 (r8=0.14133), r4/r8 = 1.0254 (between 1.01 and 1.05).
+        float p_hyst4[12] = {1.0f, 0.50f, 0.30f, 0.20f, 0.03f, 0.03f, 0.03f, 0.03f, 0.01f, 0.01f, 0.01f, 0.01f};
+        const int b_unmeas4 = p::choose_tree16_bucket(t12, p_hyst4, 12, g_cold);
+        if (b_unmeas4 != 8) {
+            std::printf("FAIL B=4 unmeasured hysteresis expected 8, got %d\n", b_unmeas4);
+            ++bad;
+        }
+        g_cold.observe_tree16_bucket(4, 13.8, false, false);
+        g_cold.observe_tree16_bucket(4, 13.8, false, false);
+        g_cold.observe_tree16_bucket(8, 15.0, false, false);
+        if (!g_cold.tree16_bucket_measured(4) || !g_cold.tree16_bucket_measured(8)) {
+            std::printf("FAIL expected B=4 and B=8 measured\n");
+            ++bad;
+        }
+        const int b_meas4 = p::choose_tree16_bucket(t12, p_hyst4, 12, g_cold);
+        if (b_meas4 != 4) {
+            std::printf("FAIL B=4 measured hysteresis expected 4, got %d\n", b_meas4);
+            ++bad;
+        }
+    }
+
+    // (3) Medium-confidence tree -> chooses B=8; verify branching pruned DFS repack preserves exact parent->child tokens.
+    {
+        // Nodes at DFS indices 1..7 have strong probs; indices 8..11 are tiny.
+        float p_med[12] = {1.0f, 0.80f, 0.65f, 0.45f, 0.30f, 0.25f, 0.22f, 0.20f, 0.01f, 0.01f, 0.01f, 0.01f};
+        p::PolyTreeSpec16 pruned{};
+        int32_t out_d[16] = {};
+        float out_dp[16] = {};
+        int out_t = 0;
+        const p::PolyTreeSpec16* sel =
+            p::select_and_prune_tree16_bucket(t12, tok12, p_med, 12, g_base, pruned, out_d, out_dp, out_t);
+        if (!sel || out_t != 8 || sel != &pruned) {
+            std::printf("FAIL medium-confidence expected B=8 pruned, got out_t=%d\n", out_t);
+            ++bad;
+        } else {
+            verify_tree16_invariants(*sel, "pruned_B8_med");
+            // Verify every edge (parent_tok -> child_tok) in pruned exists in original t12.
+            for (int b = 1; b < out_t; ++b) {
+                const int32_t ctok = out_d[b - 1];
+                const int par = int(sel->parent[b]);
+                const int32_t ptok = (par == 0) ? tok12[0] : out_d[par - 1];
+                const int orig_c = ctok - 100;
+                const int orig_p = (orig_c >= 1 && orig_c < 12) ? int(t12.parent[orig_c]) : -2;
+                if (orig_p < 0 || tok12[orig_p] != ptok || std::fabs(out_dp[b - 1] - p_med[orig_c]) > 1e-6f) {
+                    std::printf("FAIL pruned_B8_med edge mismatch at b=%d (tok=%d par_tok=%d)\n", b, ctok, ptok);
+                    ++bad;
+                }
+            }
+        }
+    }
+
+    // (4) High-confidence bushy tree -> chooses B=12 (direct &t12) + B=12 unmeasured 1.03 hysteresis vs measured 1.00.
+    {
+        float p_hi[12] = {1.0f, 0.70f, 0.55f, 0.45f, 0.35f, 0.30f, 0.28f, 0.25f, 0.24f, 0.22f, 0.22f, 0.20f};
+        p::PolyTreeSpec16 pruned{};
+        int32_t out_d[16] = {};
+        float out_dp[16] = {};
+        int out_t = 0;
+        const p::PolyTreeSpec16* sel =
+            p::select_and_prune_tree16_bucket(t12, tok12, p_hi, 12, g_base, pruned, out_d, out_dp, out_t);
+        if (sel != &t12 || out_t != 12) {
+            std::printf("FAIL high-confidence expected B=12 direct (&t12), got out_t=%d\n", out_t);
+            ++bad;
+        }
+        // Marginal B=12 tree: exp_at[8]=3.50 (r8=0.23333), exp_at[12]=3.86 (r12=0.23681), r12/r8 = 1.0149 (in (1.00, 1.03)).
+        p::Guesses g_h12;
+        float p_marg12[12] = {1.0f, 0.60f, 0.50f, 0.40f, 0.30f, 0.25f, 0.25f, 0.20f, 0.09f, 0.09f, 0.09f, 0.09f};
+        const int b_unmeas12 = p::choose_tree16_bucket(t12, p_marg12, 12, g_h12);
+        if (b_unmeas12 != 8) {
+            std::printf("FAIL B=12 unmeasured hysteresis expected 8, got %d\n", b_unmeas12);
+            ++bad;
+        }
+        g_h12.observe_tree16_bucket(12, 16.3, false, false);
+        g_h12.observe_tree16_bucket(12, 16.3, false, false);
+        g_h12.observe_tree16_bucket(8, 15.0, false, false);
+        g_h12.observe_tree16_bucket(8, 15.0, false, false);
+        const int b_meas12 = p::choose_tree16_bucket(t12, p_marg12, 12, g_h12);
+        if (b_meas12 != 12) {
+            std::printf("FAIL B=12 measured expected 12, got %d\n", b_meas12);
+            ++bad;
+        }
+    }
+
+    // (5) Online bucket EMA calibration: ignores recorded/warmup, skips first observation & spikes, scales unmeasured buckets.
+    {
+        p::Guesses g;
+        const double p4_0 = g.tree16_bucket_ms(4);
+        const double p8_0 = g.tree16_bucket_ms(8);
+        const double p12_0 = g.tree16_bucket_ms(12);
+        // Recorded and warmup rounds must be completely ignored.
+        g.observe_tree16_bucket(8, 95.0, /*recorded=*/true, /*warmup=*/false);
+        g.observe_tree16_bucket(8, 85.0, /*recorded=*/false, /*warmup=*/true);
+        // Very first non-recorded observation per bucket (seen == 0) must be skipped (cold capture protection).
+        g.observe_tree16_bucket(8, 72.0, /*recorded=*/false, /*warmup=*/false);
+        if (std::fabs(g.tree16_bucket_ms(8) - p8_0) > 1e-9 || std::fabs(g.tree16_bucket_ms(4) - p4_0) > 1e-9 ||
+            std::fabs(g.tree16_bucket_ms(12) - p12_0) > 1e-9) {
+            std::printf("FAIL observe_tree16_bucket polluted by recorded/warmup/first-obs\n");
+            ++bad;
+        }
+        // Transient >2x spike before measurement must also be skipped.
+        g.observe_tree16_bucket(8, 60.0, false, false);
+        if (std::fabs(g.tree16_bucket_ms(8) - p8_0) > 1e-9) {
+            std::printf("FAIL observe_tree16_bucket polluted by >2x spike\n");
+            ++bad;
+        }
+        // First steady observation initializes b=8 and scales unmeasured b=4 & b=12 via 1.00 : 1.09 : 1.18.
+        g.observe_tree16_bucket(8, 10.9, false, false);
+        if (std::fabs(g.tree16_bucket_ms(8) - 10.9) > 1e-6 ||
+            std::fabs(g.tree16_bucket_ms(4) - 10.0) > 1e-5 ||
+            std::fabs(g.tree16_bucket_ms(12) - 11.8) > 1e-5) {
+            std::printf("FAIL observe_tree16_bucket scaling mismatch: b4=%.4f b8=%.4f b12=%.4f\n",
+                        g.tree16_bucket_ms(4), g.tree16_bucket_ms(8), g.tree16_bucket_ms(12));
+            ++bad;
+        }
+        // Subsequent steady observation moves EMA by alpha=0.15; one-shot outlier >2x is ignored.
+        g.observe_tree16_bucket(8, 11.9, false, false);
+        const double exp_ema = 10.9 + 0.15 * (11.9 - 10.9);
+        if (std::fabs(g.tree16_bucket_ms(8) - exp_ema) > 1e-6) {
+            std::printf("FAIL observe_tree16_bucket EMA mismatch: got %.6f exp %.6f\n",
+                        g.tree16_bucket_ms(8), exp_ema);
+            ++bad;
+        }
+        g.observe_tree16_bucket(8, 80.0, false, false);
+        if (std::fabs(g.tree16_bucket_ms(8) - exp_ema) > 1e-6) {
+            std::printf("FAIL observe_tree16_bucket post-measure outlier polluted EMA\n");
+            ++bad;
+        }
+    }
+
+    // (6) Online per-depth acceptance calibration + test override toggle.
+    {
+        p::Guesses g;
+        float p_cal[12] = {1.0f, 0.50f, 0.40f, 0.30f, 0.25f, 0.20f, 0.15f, 0.10f, 0.10f, 0.10f, 0.10f, 0.10f};
+        const double d0_init = g.depth_cal(0);
+        const double d2_init = g.depth_cal(2);
+        // Repeatedly accept depth 1 only (miss depth 2, 3, ...): depth 0 rises, depth 2 falls.
+        for (int r = 0; r < 20; ++r) {
+            g.observe_tree16_depths(t12.depth, p_cal, 12, /*accepted_depth=*/1, /*stopped_early=*/false);
+        }
+        if (!(g.depth_cal(0) > d0_init) || !(g.depth_cal(2) < d2_init)) {
+            std::printf("FAIL observe_tree16_depths cal did not move as expected (d0: %.4f->%.4f, d2: %.4f->%.4f)\n",
+                        d0_init, g.depth_cal(0), d2_init, g.depth_cal(2));
+            ++bad;
+        }
+        // Early stop at depth 1 must NOT penalize depth 2.
+        const double d2_before = g.depth_cal(2);
+        g.observe_tree16_depths(t12.depth, p_cal, 12, /*accepted_depth=*/1, /*stopped_early=*/true);
+        if (std::fabs(g.depth_cal(2) - d2_before) > 1e-9) {
+            std::printf("FAIL observe_tree16_depths stopped_early penalized untested depth 2\n");
+            ++bad;
+        }
+        p::Guesses::set_tree16_adapt_override_for_test(1);
+        if (!p::Guesses::tree16_adapt_enabled()) { std::printf("FAIL adapt override=1\n"); ++bad; }
+        p::Guesses::set_tree16_adapt_override_for_test(0);
+        if (p::Guesses::tree16_adapt_enabled()) { std::printf("FAIL adapt override=0\n"); ++bad; }
+        p::Guesses::set_tree16_adapt_override_for_test(-1);
+    }
+
+    std::printf("test_tree16_3bucket_pruning: %s\n", bad == 0 ? "PASS" : "FAIL");
+    return bad;
+}
+
 }  // namespace
 
 int main() {
@@ -1149,6 +1650,8 @@ int main() {
     ck(g::stream_create(&s));
     int bad = 0;
     bad += test_df2_select_tree16(s);
+    bad += test_df2_select_tree16_depth_adaptive(s);
+    bad += test_tree16_3bucket_pruning();
     bad += test_ple_conv_and_commit_tree16(s);
     bad += test_dense_sel_tree16(s);
     bad += test_sparse_qsa_tree16_trio_and_commit(s);
