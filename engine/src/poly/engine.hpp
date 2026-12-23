@@ -449,7 +449,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 43;
+constexpr uint32_t kPolyEngineAbiRev = 44;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -649,8 +649,9 @@ public:
     /// read() loop (Metal balanced + kv_grow only; no-op elsewhere or when `end` is out of range or already covered).
     void prepare_prompt_kv(int64_t end);
     /// The prompt's reads are done: the expert cache takes back what Options::stage_read_mib lent the staging
-    /// buffer.  window() and step() do it too, if the caller has not.  Pass allow_refill=false on paths about to
-    /// yield or reset (e.g. BYIELD / error cleanup) so Metal skips reloading expert slabs from disk.
+    /// buffer, and balanced Metal releases temporary prefill buffers and optionally reclaims/warm-reseeds VRAM.
+    /// window() and step() do it too, if the caller has not.  Pass allow_refill=false on paths about to
+    /// yield or reset (e.g. cancel / BYIELD / error cleanup) so Metal skips reloading expert slabs from disk.
     void end_read(bool allow_refill = true);
     /// Synchronize the compute stream across this card and any later layer-split stages.
     void sync_stream(const char* what = "sync");
@@ -723,6 +724,11 @@ public:
 #if defined(STRATA_GPU_METAL)
     static uint64_t metal_system_ram_bytes();
     static bool parse_metal_bool_env(const char* raw, const char* name);
+    static int parse_metal_end_read_stage_free_env(const char* raw);
+    static int parse_metal_end_read_unclamp_env(const char* raw);
+    static int parse_metal_end_read_reseed_env(const char* raw);
+    static int parse_metal_end_read_reseed_max_env(const char* raw);
+    static int parse_metal_pool_reseed_inplace_env(const char* raw);
     static int parse_metal_moe_agg_window_env(const char* raw, uint64_t total_ram_bytes);
     static int parse_metal_moe_agg_window_env(const char* raw);
     struct AggWindow {
@@ -2477,7 +2483,8 @@ protected:
         uint64_t prev_swap_bytes,
         uint64_t low_swap_bytes,
         const char** reason_out = nullptr,
-        uint64_t prev_swapout_bytes = UINT64_MAX) noexcept;
+        uint64_t prev_swapout_bytes = UINT64_MAX,
+        bool in_place = false) noexcept;
     virtual MetalVmStats metal_vm_stats() const;
     virtual uint64_t metal_now_ms() const;
     void metal_refresh_vm_baseline(const MetalVmStats* fallback = nullptr);
@@ -2524,6 +2531,13 @@ protected:
     virtual void metal_resize_cache(size_t limit);
     bool metal_mind_memory(bool allow_grow = true, bool mid_gen = false, int max_slabs = 0,
                            const std::function<bool()>& should_yield = {});
+    bool metal_end_read_stage_free_enabled() const noexcept;
+    size_t release_metal_temp_stage();
+    bool metal_end_read_unclamp_enabled() const noexcept;
+    bool metal_end_read_reseed_enabled() const noexcept;
+    bool metal_pool_reseed_inplace_enabled() const noexcept;
+    void clear_end_read_prompt_use() noexcept;
+    int metal_end_read_reseed();
     std::vector<MetalExpertSlab> metal_slabs_;
     std::vector<std::vector<uint8_t*>> metal_free_slots_; // indexed by L.trade (size class), recycled empty slots inside kept slabs
     size_t metal_cache_limit_ = SIZE_MAX;
@@ -2545,6 +2559,18 @@ protected:
     bool metal_host_warning_ = false;
     bool metal_small_cap_logged_ = false;
     int metal_whole_chunk_ = 0;
+    int metal_end_read_stage_free_env_ = -1;
+    bool metal_stage_temp_released_ = false;
+    bool in_ensure_stage_ = false;
+    bool metal_prompt_active_ = false;
+    size_t metal_prompt_shrunk_bytes_ = 0;
+    int metal_end_read_unclamp_env_ = -1;
+    int metal_end_read_reseed_env_ = -1;
+    int metal_end_read_reseed_max_ = kMetalEndReadReseedDefaultMax;
+    int metal_pool_reseed_inplace_env_ = -1;
+    std::vector<float> end_read_prompt_use_;
+    int64_t end_read_prompt_rows_ = 0;
+    int64_t metal_end_read_reseed_swaps_ = 0;
     struct StageCopyItem {
         int32_t expert = 0;
         int32_t j = 0;
@@ -3508,10 +3534,15 @@ protected:
     std::unique_ptr<AsyncRank> async_rank_;
     int64_t async_rank_hits_ = 0;
     int64_t async_rank_misses_ = 0;
+    int async_rank_last_written_ = 0;     ///< last decode step/window/eval written count for async ranker prediction
     void start_async_ranker();
     void stop_async_ranker();
     void kick_async_rank(int predicted_written);
     bool take_async_rank(int written, int n_free, std::vector<SwapPair>& out);
+    bool draft_has_moe() const noexcept;
+    bool needs_fold_use() const noexcept;
+    bool queue_fold_use();
+    void finish_fold_use(bool queued);
     void rank_swaps_fast(const std::vector<float>& recent, const std::vector<uint8_t>& resident,
                          const std::vector<uint8_t>& coming, int n_free, std::vector<SwapPair>& out);
     bool should_win_direct_mirror() const;

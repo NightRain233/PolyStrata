@@ -208,9 +208,10 @@ public:
     static bool eval_pool_reseed_allowed(bool backed_off, size_t avail, size_t min_free, uint64_t total_ram,
                                          const MetalVmStats& vm, uint64_t prev_swap, uint64_t low_swap,
                                          const char** reason_out = nullptr,
-                                         uint64_t prev_swapout = UINT64_MAX) {
+                                         uint64_t prev_swapout = UINT64_MAX,
+                                         bool in_place = false) {
         return metal_pool_reseed_allowed(backed_off, avail, min_free, total_ram, vm, prev_swap, low_swap, reason_out,
-                                         prev_swapout);
+                                         prev_swapout, in_place);
     }
     static int eval_adaptive_swap_cap(int base_cap, std::optional<uint64_t> avail_bytes,
                                       uint64_t min_free_bytes, int in_flight) {
@@ -257,6 +258,7 @@ public:
         for (size_t i = 0; i < n_slots; ++i) pool_state_[i].store(0, std::memory_order_relaxed);
         if (!workers_) workers_ = std::make_shared<strata::poly::Workers>(1);
     }
+    void set_pool_reseed_inplace_env(int v) { metal_pool_reseed_inplace_env_ = v; }
     void set_swap_baseline(uint64_t prev_swap, uint64_t low_swap, uint64_t prev_swapout = UINT64_MAX) {
         metal_swap_prev_bytes_ = prev_swap;
         metal_swap_low_bytes_ = low_swap;
@@ -4578,13 +4580,55 @@ int main() {
                             &preason, 0) && std::strcmp(preason, "vm-pressure") == 0,
                         "CRITICAL pressure with !vm.valid must still deny with vm-pressure");
 
-                // WARN (2) WITH active swapout_bytes jump (+33 MiB) triggers swap-growing deny.
+                // WARN (2) WITH mild swapout_bytes jump (+33 MiB):
+                // in_place=false denies with swap-growing; in_place=true allows (0 bytes new heap),
+                // while CRITICAL, low-ram, rekeep_backed_off, swap>=12GiB, wired+comp>65%, and severe swapout (>128 MiB) still deny!
                 const MemoryEngine::MetalVmStats vm_warn_so_jump{
                     2 * kGiB, 2 * kGiB, 5 * kGiB, swap_8_5g, true, 2, 133 * kMiB};
                 require(!MemoryEngine::eval_pool_reseed_allowed(
                             false, 2 * kGiB, 1280 * kMiB, total16, vm_warn_so_jump, swap_8_5g, swap_8_5g,
-                            &preason, 100 * kMiB) && std::strcmp(preason, "swap-growing") == 0,
-                        "WARN + flat 8.5 GiB swap + swapout jump > 32 MiB must deny with swap-growing");
+                            &preason, 100 * kMiB, /*in_place=*/false) && std::strcmp(preason, "swap-growing") == 0,
+                        "in_place=false: WARN + flat 8.5 GiB swap + swapout jump > 32 MiB must deny with swap-growing");
+                require(MemoryEngine::eval_pool_reseed_allowed(
+                            false, 2 * kGiB, 1280 * kMiB, total16, vm_warn_so_jump, swap_8_5g, swap_8_5g,
+                            &preason, 100 * kMiB, /*in_place=*/true) && !preason,
+                        "in_place=true: mild swapout jump (+33 MiB) under non-critical pressure & healthy RAM must allow");
+                // Mild swap_used jump (+48 MiB) below calm ceiling: denied when in_place=false, allowed when in_place=true.
+                const MemoryEngine::MetalVmStats vm_warn_swap_jump{
+                    2 * kGiB, 2 * kGiB, 5 * kGiB, swap_8_5g + 48 * kMiB, true, 2, 100 * kMiB};
+                require(!MemoryEngine::eval_pool_reseed_allowed(
+                            false, 2 * kGiB, 1280 * kMiB, total16, vm_warn_swap_jump, swap_8_5g, swap_8_5g,
+                            &preason, 100 * kMiB, /*in_place=*/false) && std::strcmp(preason, "swap-growing") == 0,
+                        "in_place=false: swap_used jump (+48 MiB) must deny with swap-growing");
+                require(MemoryEngine::eval_pool_reseed_allowed(
+                            false, 2 * kGiB, 1280 * kMiB, total16, vm_warn_swap_jump, swap_8_5g, swap_8_5g,
+                            &preason, 100 * kMiB, /*in_place=*/true) && !preason,
+                        "in_place=true: mild swap_used jump (+48 MiB) below calm ceiling must allow");
+                // in_place=true MUST still block on rekeep_backed_off, low-ram, CRITICAL, swap>=12GiB, and severe swapout (>128 MiB).
+                require(!MemoryEngine::eval_pool_reseed_allowed(
+                            true, 2 * kGiB, 1280 * kMiB, total16, vm_warn_so_jump, swap_8_5g, swap_8_5g,
+                            &preason, 100 * kMiB, /*in_place=*/true) && std::strcmp(preason, "rekeep-shrunk") == 0,
+                        "in_place=true must still block when rekeep_backed_off");
+                require(!MemoryEngine::eval_pool_reseed_allowed(
+                            false, 900 * kMiB, 1280 * kMiB, total16, vm_warn_so_jump, swap_8_5g, swap_8_5g,
+                            &preason, 100 * kMiB, /*in_place=*/true) && std::strcmp(preason, "low-ram") == 0,
+                        "in_place=true must still block when avail < host_min_free_bytes");
+                require(!MemoryEngine::eval_pool_reseed_allowed(
+                            false, 2 * kGiB, 1280 * kMiB, total16, vm_crit_reseed, 2 * kGiB, 2 * kGiB,
+                            &preason, 100 * kMiB, /*in_place=*/true) && std::strcmp(preason, "vm-pressure") == 0,
+                        "in_place=true must still block under CRITICAL pressure");
+                const MemoryEngine::MetalVmStats vm_warn_12g_ip{
+                    2 * kGiB, 2 * kGiB, 5 * kGiB, swap_12g, true, 2, 133 * kMiB};
+                require(!MemoryEngine::eval_pool_reseed_allowed(
+                            false, 2 * kGiB, 1280 * kMiB, total16, vm_warn_12g_ip, swap_8_5g, swap_8_5g,
+                            &preason, 100 * kMiB, /*in_place=*/true) && std::strcmp(preason, "swap>=12GiB") == 0,
+                        "in_place=true must still block when swap >= calm ceiling");
+                const MemoryEngine::MetalVmStats vm_warn_severe_so{
+                    2 * kGiB, 2 * kGiB, 5 * kGiB, swap_8_5g, true, 2, 230 * kMiB};
+                require(!MemoryEngine::eval_pool_reseed_allowed(
+                            false, 2 * kGiB, 1280 * kMiB, total16, vm_warn_severe_so, swap_8_5g, swap_8_5g,
+                            &preason, 100 * kMiB, /*in_place=*/true) && std::strcmp(preason, "swap-growing") == 0,
+                        "in_place=true must still block under severe swapout thrash (> 128 MiB)");
 
                 // E2E rekeep() + pool_reseed(): calm 8.5 GiB under WARN (2) allows both and leaves baselines untouched.
                 MemoryEngine prs;
@@ -4619,19 +4663,101 @@ int main() {
                 require(prs.reseed_skips() == 2 && prs.swapout_prev() == 100 * kMiB,
                         "pool_reseed() must directly skip under CRITICAL pressure without mutating swapout_prev");
 
-                // E2E WARN (2) + active swapout jump (> 32 MiB) denies rekeep() and skips pool_reseed().
+                // E2E production sequence rekeep() -> pool_reseed() under WARN (2) + mild swapout (+33 MiB)
+                // with allocated resident pool_ (pool_ != nullptr && pool_bytes_ > 0):
+                // - pool_uncached_ = true: rekeep() passes in_place_only=true -> does NOT back off, pool_reseed() SUCCEEDS.
+                // - pool_uncached_ = false: rekeep() backs off ("swap-growing", skips kept_ page faulting),
+                //   but in-place pool_reseed() STILL SUCCEEDS (0-allocation slot overwrite)!
                 prs.set_reseed_fixture(1280 * kMiB, 4096);
+                prs.set_pool_uncached(true);
                 prs.mock_vm_stats = {2600 * kMiB, 1900 * kMiB, 5 * kGiB, swap_8_5g, true, 2, 133 * kMiB};
                 prs.call_rekeep();
-                require(prs.rekeep_backed_off_flag() && prs.swapout_prev() == 100 * kMiB,
-                        "rekeep() must back off on WARN + swapout jump without mutating swapout_prev");
+                require(!prs.rekeep_backed_off_flag() && prs.swapout_prev() == 100 * kMiB,
+                        "rekeep() with pool_uncached_ + resident pool_ must not falsely back off on mild +33 MiB swapout");
                 prs.call_pool_reseed();
-                require(prs.reseed_skips() == 3 && prs.swapout_prev() == 100 * kMiB,
-                        "pool_reseed() must skip after swapout-jump rekeep() backoff");
+                require(prs.reseed_skips() == 2 && prs.swapout_prev() == 100 * kMiB,
+                        "production rekeep()->pool_reseed() (pool_uncached_=true) must succeed on mild +33 MiB swapout");
+
                 prs.set_reseed_fixture(1280 * kMiB, 4096);
+                prs.set_pool_uncached(false);
+                prs.mock_vm_stats = {2600 * kMiB, 1900 * kMiB, 5 * kGiB, swap_8_5g, true, 2, 133 * kMiB};
+                prs.call_rekeep();
+                require(prs.rekeep_backed_off_flag() && prs.rekeep_backoff_reason() &&
+                            std::strcmp(prs.rekeep_backoff_reason(), "swap-growing") == 0 &&
+                            prs.swapout_prev() == 100 * kMiB,
+                        "rekeep() with !pool_uncached_ must back off with swap-growing to avoid kept_ page faults");
                 prs.call_pool_reseed();
-                require(prs.reseed_skips() == 4 && prs.swapout_prev() == 100 * kMiB,
-                        "pool_reseed() must directly skip on WARN + swapout jump without mutating swapout_prev");
+                require(prs.reseed_skips() == 2 && prs.swapout_prev() == 100 * kMiB,
+                        "production rekeep()->pool_reseed() (pool_uncached_=false, resident pool_) must still succeed in-place on mild +33 MiB swapout");
+
+                // E2E production sequence rekeep() -> pool_reseed() under severe +130 MiB swapout (> 128 MiB thrash):
+                // BOTH pool_uncached_=true and pool_uncached_=false MUST back off in rekeep() AND skip pool_reseed()!
+                for (bool uncached_mode : {true, false}) {
+                    const uint64_t skips_before = prs.reseed_skips();
+                    prs.set_reseed_fixture(1280 * kMiB, 4096);
+                    prs.set_pool_uncached(uncached_mode);
+                    prs.mock_vm_stats = {2600 * kMiB, 1900 * kMiB, 5 * kGiB, swap_8_5g, true, 2, 230 * kMiB};
+                    prs.call_rekeep();
+                    require(prs.rekeep_backed_off_flag() && prs.swapout_prev() == 100 * kMiB,
+                            "rekeep() must back off under severe +130 MiB swapout thrash (> 128 MiB)");
+                    prs.call_pool_reseed();
+                    require(prs.reseed_skips() == skips_before + 1 && prs.swapout_prev() == 100 * kMiB,
+                            "production rekeep()->pool_reseed() must skip under severe +130 MiB swapout thrash");
+                }
+
+                // E2E production sequence rekeep() -> pool_reseed() under low-ram (avail < floor):
+                // rekeep() backs off with low-ram AND pool_reseed() MUST skip even with resident pool_!
+                {
+                    const uint64_t skips_before = prs.reseed_skips();
+                    prs.set_reseed_fixture(1280 * kMiB, 4096);
+                    prs.set_pool_uncached(true);
+                    prs.small_host = 512 * kMiB;
+                    prs.mock_vm_stats = {2600 * kMiB, 1900 * kMiB, 5 * kGiB, swap_8_5g, true, 2, 100 * kMiB};
+                    prs.call_rekeep();
+                    require(prs.rekeep_backed_off_flag() && prs.rekeep_backoff_reason() &&
+                                std::strcmp(prs.rekeep_backoff_reason(), "low-ram") == 0,
+                            "rekeep() must back off with low-ram when avail < floor");
+                    prs.call_pool_reseed();
+                    require(prs.reseed_skips() == skips_before + 1,
+                            "production rekeep()->pool_reseed() must skip under low-ram even with resident pool_");
+                    prs.small_host = 4000 * kMiB;
+                }
+
+                // STRATA_METAL_POOL_RESEED_INPLACE=0 rollback (16 GiB) and >18 GiB default (24 GiB) both
+                // preserve legacy backoff + skip on mild +33 MiB swapout; =1 explicitly opts in on 24 GiB.
+                {
+                    const uint64_t skips_before = prs.reseed_skips();
+                    prs.set_reseed_fixture(1280 * kMiB, 4096);
+                    prs.set_pool_uncached(true);
+                    prs.set_pool_reseed_inplace_env(0);
+                    prs.mock_vm_stats = {2600 * kMiB, 1900 * kMiB, 5 * kGiB, swap_8_5g, true, 2, 133 * kMiB};
+                    prs.call_rekeep();
+                    require(prs.rekeep_backed_off_flag(), "STRATA_METAL_POOL_RESEED_INPLACE=0 must back off in rekeep()");
+                    prs.call_pool_reseed();
+                    require(prs.reseed_skips() == skips_before + 1,
+                            "STRATA_METAL_POOL_RESEED_INPLACE=0 must skip pool_reseed() on mild swapout");
+
+                    prs.set_reseed_fixture(1280 * kMiB, 4096);
+                    prs.set_pool_uncached(true);
+                    prs.total_ram = uint64_t(24) << 30;
+                    prs.set_pool_reseed_inplace_env(-1);
+                    prs.call_rekeep();
+                    require(prs.rekeep_backed_off_flag(), "24 GiB (>18 GiB whitelist) defaults in-place pool_reseed OFF");
+                    prs.call_pool_reseed();
+                    require(prs.reseed_skips() == skips_before + 2,
+                            "24 GiB default must skip pool_reseed() on mild swapout");
+
+                    prs.set_reseed_fixture(1280 * kMiB, 4096);
+                    prs.set_pool_uncached(true);
+                    prs.set_pool_reseed_inplace_env(1);
+                    prs.call_rekeep();
+                    require(!prs.rekeep_backed_off_flag(), "STRATA_METAL_POOL_RESEED_INPLACE=1 opts in on 24 GiB");
+                    prs.call_pool_reseed();
+                    require(prs.reseed_skips() == skips_before + 2,
+                            "STRATA_METAL_POOL_RESEED_INPLACE=1 must succeed on 24 GiB under mild swapout");
+                    prs.total_ram = total16;
+                    prs.set_pool_reseed_inplace_env(-1);
+                }
 
                 // 6e. metal_mind_memory() under NORMAL/WARN 8.5 GiB calm swap vs CRITICAL pressure vs swapout jump.
                 MemoryEngine pm;
@@ -5199,18 +5325,26 @@ int main() {
             require(rc.cached_experts() >= 45 && rc.cached_experts() <= 50,
                     "Wave1 P0-3D: explicit metal_cache_limit_ double-subtracted kMetalRefillCushion");
 
-            // (C) P1-5A: rekeep() preserves root denial reason in rekeep_backoff_reason_.
+            // (C) P1-5A: rekeep() preserves root denial reason in rekeep_backoff_reason_
+            //     (both for !pool_uncached_ under mild swapout and for pool_uncached_ under severe >128 MiB thrash).
             MemoryEngine rr;
             rr.total_ram = total16;
             rr.setup_bounded_reseed_pool(1280 * kMiB, 4, size_t(1) << 20);
             rr.set_swap_baseline(sw_flat, sw_flat, 100 * kMiB);
             rr.host = 850 * kMiB;
             rr.small_host = 4000 * kMiB;
+            rr.set_pool_uncached(false);
             rr.mock_vm_stats = {2600 * kMiB, 1900 * kMiB, 5 * kGiB, sw_flat, true, 2, 140 * kMiB};
             rr.call_rekeep();
             require(rr.rekeep_backed_off_flag() && rr.rekeep_backoff_reason() != nullptr &&
                         std::strcmp(rr.rekeep_backoff_reason(), "swap-growing") == 0,
-                    "Wave1 P1-5A: rekeep() did not preserve swap-growing backoff reason");
+                    "Wave1 P1-5A: rekeep() (!pool_uncached_) did not preserve swap-growing backoff reason");
+            rr.set_pool_uncached(true);
+            rr.mock_vm_stats = {2600 * kMiB, 1900 * kMiB, 5 * kGiB, sw_flat, true, 2, 240 * kMiB};
+            rr.call_rekeep();
+            require(rr.rekeep_backed_off_flag() && rr.rekeep_backoff_reason() != nullptr &&
+                        std::strcmp(rr.rekeep_backoff_reason(), "swap-growing") == 0,
+                    "Wave1 P1-5A: rekeep() (pool_uncached_ + severe thrash) did not preserve swap-growing backoff reason");
 
             // (D) P0-1: defensive bell_on() guard when !can_record(n) and direct-bell cannot run.
             struct EnvSave {

@@ -1417,8 +1417,8 @@ kernel void q4_qsa_attend_union_mpp_kernel(constant Q4Args& a [[buffer(0)]],
         device const int* my_ids = (warp == 0u && int(lane) < qt_here)
             ? (sel_ids + ulong(qi0 + int(lane)) * ulong(sel_cap))
             : nullptr;
-        int ptr = (warp == 0u && lane < 4u) ? s_ptr[lane] : 0;
-        const int end = (warp == 0u && lane < 4u) ? s_end[lane] : 0;
+        int ptr = (warp == 0u && int(lane) < qt_here) ? s_ptr[lane] : 0;
+        const int end = (warp == 0u && int(lane) < qt_here) ? s_end[lane] : 0;
         int buf[4];
         int b_idx = 0;
         int b_cnt = 0;
