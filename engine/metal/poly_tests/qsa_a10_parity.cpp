@@ -53,6 +53,9 @@ constexpr const char* kSimtPipelines[] = {
     "q4_qsa_a10_merge_f32_w8",
     "q4_qsa_a10_merge_gate_half_w8",
     "q4_qsa_a10_merge_gate_q8_w8",
+    "q4_qsa_a10_attend_seqs_split_q8_full4_cow",
+    "q4_qsa_a10_attend_seqs_split_q8_gen_cow",
+    "q4_qsa_a10_attend_seqs_split_q8_full4_cow_fexp",
 };
 
 inline size_t q8_1_row_bytes(int cols) {
@@ -224,6 +227,48 @@ std::vector<float> cpu_ref_attend(const std::vector<float>& q, const HostKvPool&
     return out;
 }
 
+std::vector<float> cpu_ref_attend_cow_row(const float* q_row, const HostKvPool* pfx, const HostKvPool& sfx,
+                                          int pfx_len, const int32_t* sel_ids, int cnt,
+                                          int n_head, int n_kv, float scale) {
+    const int G = n_head / n_kv;
+    std::vector<float> out(size_t(n_head) * size_t(kDim), 0.0f);
+    if (cnt <= 0) return out;
+    for (int h = 0; h < n_head; ++h) {
+        const int kvh = h / G;
+        const float* qp = q_row + size_t(h) * size_t(kDim);
+        std::vector<double> scores(static_cast<size_t>(cnt), -std::numeric_limits<double>::infinity());
+        double mx = -std::numeric_limits<double>::infinity();
+        for (int j = 0; j < cnt; ++j) {
+            const int cell = sel_ids[j];
+            if (cell < 0) continue;
+            const bool in_pfx = (pfx_len > 0 && cell < pfx_len);
+            const int row = in_pfx ? cell : (cell - pfx_len);
+            const HostKvPool& kv = in_pfx ? *pfx : sfx;
+            double dot = 0.0;
+            for (int d = 0; d < kDim; ++d) dot += double(qp[d]) * kv.get_k(row, kvh, d);
+            scores[j] = dot * double(scale);
+            mx = std::max(mx, scores[j]);
+        }
+        if (!std::isfinite(mx)) continue;
+        double denom = 0.0;
+        std::vector<double> acc(kDim, 0.0);
+        for (int j = 0; j < cnt; ++j) {
+            const int cell = sel_ids[j];
+            if (cell < 0) continue;
+            const bool in_pfx = (pfx_len > 0 && cell < pfx_len);
+            const int row = in_pfx ? cell : (cell - pfx_len);
+            const HostKvPool& kv = in_pfx ? *pfx : sfx;
+            const double w = std::exp(scores[j] - mx);
+            denom += w;
+            for (int d = 0; d < kDim; ++d) acc[d] += w * kv.get_v(row, kvh, d);
+        }
+        const double inv = (denom > 0.0) ? (1.0 / denom) : 0.0;
+        float* op = out.data() + size_t(h) * size_t(kDim);
+        for (int d = 0; d < kDim; ++d) op[d] = float(acc[d] * inv);
+    }
+    return out;
+}
+
 std::vector<float> decode_q8_1_rows(const std::vector<uint8_t>& raw, int rows, int d_inner) {
     const int nblk = d_inner >> 5;
     std::vector<float> out(size_t(rows) * size_t(d_inner), 0.0f);
@@ -294,6 +339,7 @@ int test_policy_and_guards(g::Stream s, bool is_a10) {
     p::metal_qsa_a10_fast_set_override(-1);
     p::metal_qsa_a10_fexp_set_override(-1);
     p::metal_qsa_a10_merge_v2_set_override(-1);
+    p::metal_qsa_a10_cow_set_override(-1);
     p::metal_qsa_seqs_split_boost_set_override(-1);
     p::metal_qsa_decode_shared_pfx_set_override(-1);
 
@@ -305,6 +351,9 @@ int test_policy_and_guards(g::Stream s, bool is_a10) {
     }
     if (!std::getenv("STRATA_METAL_QSA_A10_MERGE_V2")) {
         expect(!p::metal_qsa_a10_merge_v2_enabled(), "QSA_A10_MERGE_V2 must default OFF");
+    }
+    if (!std::getenv("STRATA_METAL_QSA_A10_COW")) {
+        expect(!p::metal_qsa_a10_cow_enabled(), "QSA_A10_COW must default OFF");
     }
     if (!std::getenv("STRATA_METAL_QSA_SEQS_SPLIT_BOOST")) {
         expect(!p::metal_qsa_seqs_split_boost_enabled(), "QSA_SEQS_SPLIT_BOOST must default OFF");
@@ -345,11 +394,13 @@ int test_policy_and_guards(g::Stream s, bool is_a10) {
         p::metal_qsa_a10_fast_set_override(1);
         p::metal_qsa_a10_fexp_set_override(1);
         p::metal_qsa_a10_merge_v2_set_override(1);
+        p::metal_qsa_a10_cow_set_override(1);
         p::metal_qsa_seqs_split_boost_set_override(16);
         p::metal_qsa_decode_shared_pfx_set_override(1);
         expect(!p::metal_qsa_a10_fast_enabled(), "non-Apple10: fast must stay OFF even with override=1");
         expect(!p::metal_qsa_a10_fexp_enabled(), "non-Apple10: fexp must stay OFF even with override=1");
         expect(!p::metal_qsa_a10_merge_v2_enabled(), "non-Apple10: merge_v2 must stay OFF even with override=1");
+        expect(!p::metal_qsa_a10_cow_enabled(), "non-Apple10: cow must stay OFF even with override=1");
         expect(!p::metal_qsa_seqs_split_boost_enabled(), "non-Apple10: boost must stay OFF even with override=1");
         expect(!p::metal_qsa_decode_shared_pfx_enabled(), "non-Apple10: shared_pfx must stay OFF even with override=1");
         expect(md::q4_qsa_mpp_store_bytes() == 0, "non-Apple10: QsaMppStore must remain 0 bytes");
@@ -357,18 +408,24 @@ int test_policy_and_guards(g::Stream s, bool is_a10) {
         p::metal_qsa_a10_fast_set_override(0);
         p::metal_qsa_a10_fexp_set_override(1);
         p::metal_qsa_a10_merge_v2_set_override(1);
+        p::metal_qsa_a10_cow_set_override(1);
         p::metal_qsa_seqs_split_boost_set_override(16);
         expect(!p::metal_qsa_a10_fast_enabled(), "Apple10: fast=0 disables fast");
         expect(!p::metal_qsa_a10_fexp_enabled(), "Apple10: fast=0 disables fexp");
         expect(!p::metal_qsa_a10_merge_v2_enabled(), "Apple10: fast=0 disables merge_v2");
+        expect(!p::metal_qsa_a10_cow_enabled(), "Apple10: fast=0 disables cow");
         expect(!p::metal_qsa_seqs_split_boost_enabled(), "Apple10: fast=0 disables seqs_split_boost");
 
         p::metal_qsa_a10_fast_set_override(1);
         expect(p::metal_qsa_a10_fast_enabled(), "Apple10: fast=1 enables fast");
         expect(p::metal_qsa_a10_fexp_enabled(), "Apple10: fast=1+fexp=1 enables fexp");
         expect(p::metal_qsa_a10_merge_v2_enabled(), "Apple10: fast=1+merge_v2=1 enables merge_v2");
+        expect(p::metal_qsa_a10_cow_enabled(), "Apple10: fast=1+cow=1 enables cow");
         expect(p::metal_qsa_seqs_split_boost_enabled(), "Apple10: fast=1+merge_v2=1+boost=16 enables boost");
         expect(p::metal_qsa_seqs_split_boost() == 16, "Apple10: boost value == 16");
+
+        p::metal_qsa_a10_cow_set_override(0);
+        expect(!p::metal_qsa_a10_cow_enabled(), "Apple10: cow=0 disables cow");
 
         p::metal_qsa_a10_merge_v2_set_override(0);
         expect(!p::metal_qsa_seqs_split_boost_enabled(), "Apple10: merge_v2=0 disables seqs_split_boost");
@@ -378,6 +435,7 @@ int test_policy_and_guards(g::Stream s, bool is_a10) {
     p::metal_qsa_a10_fast_set_override(-1);
     p::metal_qsa_a10_fexp_set_override(-1);
     p::metal_qsa_a10_merge_v2_set_override(-1);
+    p::metal_qsa_a10_cow_set_override(-1);
     p::metal_qsa_seqs_split_boost_set_override(-1);
     p::metal_qsa_decode_shared_pfx_set_override(-1);
 
@@ -413,6 +471,14 @@ int test_pipeline_compile() {
     }
     if (!md::qsa_a10_merge_v2_ready()) {
         std::printf("FAIL compile: qsa_a10_merge_v2_ready() returned false\n");
+        ++bad;
+    }
+    if (!md::qsa_a10_cow_ready()) {
+        std::printf("FAIL compile: qsa_a10_cow_ready() returned false\n");
+        ++bad;
+    }
+    if (!md::qsa_a10_cow_fexp_ready()) {
+        std::printf("FAIL compile: qsa_a10_cow_fexp_ready() returned false\n");
         ++bad;
     }
     std::printf("pipeline_compile (%zu SIMT kernels): %s\n",
@@ -695,6 +761,452 @@ int test_multi_seq_parity(g::Stream s, std::mt19937& rng) {
     return bad;
 }
 
+int test_multi_seq_cow_parity(g::Stream s, std::mt19937& rng, bool is_a10) {
+    int bad = 0;
+    auto expect = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("FAIL cow: %s\n", msg);
+            ++bad;
+        }
+    };
+
+    const float scale = 1.0f / std::sqrt(float(kDim));
+    const int sel_cap = 1024;
+    const int pfx_cells = 256;
+    const int sfx_cells = 512;
+    const size_t part_floats = size_t(32) * size_t(16) * 32u * size_t(kDim + 2);
+    Buffer d_part(part_floats * sizeof(float));
+
+    // 1. Policy/override + hostile/invalid input guards (G=8, rows=4)
+    {
+        const int n_head = 16, n_kv = 2, rows = 4;
+        const int d_inner = n_head * kDim;
+        HostKvPool hpfx = make_kv_pool(pfx_cells, n_kv, /*is_q8=*/true, rng, 0, 0, 0.9f);
+        HostKvPool hsfx = make_kv_pool(sfx_cells, n_kv, /*is_q8=*/true, rng, 0, 0, 0.5f);
+        HostKvPool hf16 = make_kv_pool(sfx_cells, n_kv, /*is_q8=*/false, rng);
+        DevKvPool dpfx(hpfx), dsfx(hsfx), df16(hf16);
+
+        std::vector<float> h_q = rand_vec(size_t(rows) * size_t(d_inner), rng, -0.5f, 0.5f);
+        std::vector<int32_t> h_cnt = {16, 16, 16, 16};
+        std::vector<int32_t> h_ids(size_t(rows) * size_t(sel_cap), 0);
+        for (int r = 0; r < rows; ++r) {
+            for (int j = 0; j < 16; ++j) h_ids[size_t(r) * size_t(sel_cap) + size_t(j)] = j;
+        }
+        Buffer d_q(h_q);
+        Buffer d_ids(h_ids.size() * sizeof(int32_t));
+        d_ids.put(h_ids.data(), h_ids.size() * sizeof(int32_t));
+        Buffer d_cnt(h_cnt.size() * sizeof(int32_t));
+        d_cnt.put(h_cnt.data(), h_cnt.size() * sizeof(int32_t));
+        Buffer d_out(size_t(rows) * size_t(d_inner) * sizeof(float));
+
+        const int pfx_lens[4] = {0, 64, 128, 256};
+        p::Q4MetalKvSeqs valid_cow{};
+        valid_cow.n_rows = rows;
+        valid_cow.is_q8 = 1;
+        for (int r = 0; r < rows; ++r) {
+            valid_cow.k_data[r] = dsfx.k_buf.ptr;
+            valid_cow.k_scales[r] = dsfx.k_sc.ptr;
+            valid_cow.v_data[r] = dsfx.v_buf.ptr;
+            valid_cow.v_scales[r] = dsfx.v_sc.ptr;
+            valid_cow.pfx_len[r] = pfx_lens[r];
+            if (pfx_lens[r] > 0) {
+                valid_cow.pfx_k_data[r] = dpfx.k_buf.ptr;
+                valid_cow.pfx_k_scales[r] = dpfx.k_sc.ptr;
+                valid_cow.pfx_v_data[r] = dpfx.v_buf.ptr;
+                valid_cow.pfx_v_scales[r] = dpfx.v_sc.ptr;
+            }
+        }
+
+        // Public gate tests
+        p::metal_qsa_a10_fast_set_override(-1);
+        p::metal_qsa_a10_fexp_set_override(-1);
+        p::metal_qsa_a10_merge_v2_set_override(-1);
+        p::metal_qsa_a10_cow_set_override(-1);
+        if (!std::getenv("STRATA_METAL_QSA_A10_COW")) {
+            expect(!p::metal_qsa_a10_cow_enabled(), "cow default OFF");
+        }
+        if (!is_a10) {
+            p::metal_qsa_a10_fast_set_override(1);
+            p::metal_qsa_a10_cow_set_override(1);
+            expect(!p::metal_qsa_a10_cow_enabled(), "non-Apple10: cow stays OFF");
+            expect(!p::q4_qsa_a10_attend_seqs(d_q.as<float>(), valid_cow, d_ids.as<int32_t>(), sel_cap,
+                                              d_cnt.as<int32_t>(), nullptr, nullptr, d_out.as<float>(), nullptr,
+                                              d_part.as<float>(), part_floats, kDim, n_head, n_kv, scale, s),
+                   "non-Apple10: public attend_seqs fails closed for CoW");
+        } else {
+            p::metal_qsa_a10_fast_set_override(0);
+            p::metal_qsa_a10_cow_set_override(1);
+            expect(!p::metal_qsa_a10_cow_enabled(), "Apple10: fast=0 blocks cow");
+            expect(!p::q4_qsa_a10_attend_seqs(d_q.as<float>(), valid_cow, d_ids.as<int32_t>(), sel_cap,
+                                              d_cnt.as<int32_t>(), nullptr, nullptr, d_out.as<float>(), nullptr,
+                                              d_part.as<float>(), part_floats, kDim, n_head, n_kv, scale, s),
+                   "Apple10: fast=0 blocks public attend_seqs CoW");
+
+            p::metal_qsa_a10_fast_set_override(1);
+            p::metal_qsa_a10_cow_set_override(0);
+            expect(!p::metal_qsa_a10_cow_enabled(), "Apple10: cow=0 disables cow");
+            expect(!p::q4_qsa_a10_attend_seqs(d_q.as<float>(), valid_cow, d_ids.as<int32_t>(), sel_cap,
+                                              d_cnt.as<int32_t>(), nullptr, nullptr, d_out.as<float>(), nullptr,
+                                              d_part.as<float>(), part_floats, kDim, n_head, n_kv, scale, s),
+                   "Apple10: cow=0 blocks public attend_seqs CoW");
+
+            p::metal_qsa_a10_cow_set_override(1);
+            expect(p::metal_qsa_a10_cow_enabled(), "Apple10: fast=1+cow=1 enables cow");
+            expect(p::q4_qsa_a10_attend_seqs(d_q.as<float>(), valid_cow, d_ids.as<int32_t>(), sel_cap,
+                                             d_cnt.as<int32_t>(), nullptr, nullptr, d_out.as<float>(), nullptr,
+                                             d_part.as<float>(), part_floats, kDim, n_head, n_kv, scale, s),
+                   "Apple10: fast=1+cow=1 launches public attend_seqs CoW");
+            ck(g::stream_synchronize(s));
+
+            p::Q4MetalKvSeqs neg_pub = valid_cow;
+            neg_pub.pfx_len[2] = -4;
+            expect(!p::q4_qsa_a10_attend_seqs(d_q.as<float>(), neg_pub, d_ids.as<int32_t>(), sel_cap,
+                                              d_cnt.as<int32_t>(), nullptr, nullptr, d_out.as<float>(), nullptr,
+                                              d_part.as<float>(), part_floats, kDim, n_head, n_kv, scale, s),
+                   "Apple10: public attend_seqs rejects negative pfx_len");
+        }
+        p::metal_qsa_a10_fast_set_override(-1);
+        p::metal_qsa_a10_fexp_set_override(-1);
+        p::metal_qsa_a10_merge_v2_set_override(-1);
+        p::metal_qsa_a10_cow_set_override(-1);
+
+        // Hostile/invalid guards on raw launcher
+        auto raw_call = [&](const p::Q4MetalKvSeqs& sq) {
+            return md::qsa_a10_attend_seqs_raw(d_q.as<float>(), sq, d_ids.as<int32_t>(), sel_cap,
+                                               d_cnt.as<int32_t>(), nullptr, nullptr, d_out.as<float>(), nullptr,
+                                               d_part.as<float>(), part_floats, kDim, n_head, n_kv, scale, s);
+        };
+        {
+            p::Q4MetalKvSeqs sq = valid_cow;
+            sq.pfx_len[1] = -1;
+            expect(!raw_call(sq), "raw guard: pfx_len < 0 returns false");
+        }
+        {
+            p::Q4MetalKvSeqs sq = valid_cow;
+            sq.pfx_k_data[1] = nullptr;
+            expect(!raw_call(sq), "raw guard: null pfx_k_data with pfx_len > 0 returns false");
+        }
+        {
+            p::Q4MetalKvSeqs sq = valid_cow;
+            sq.pfx_k_scales[1] = nullptr;
+            expect(!raw_call(sq), "raw guard: null pfx_k_scales with pfx_len > 0 returns false");
+        }
+        {
+            p::Q4MetalKvSeqs sq = valid_cow;
+            sq.pfx_v_data[1] = nullptr;
+            expect(!raw_call(sq), "raw guard: null pfx_v_data with pfx_len > 0 returns false");
+        }
+        {
+            p::Q4MetalKvSeqs sq = valid_cow;
+            sq.pfx_v_scales[1] = nullptr;
+            expect(!raw_call(sq), "raw guard: null pfx_v_scales with pfx_len > 0 returns false");
+        }
+        {
+            p::Q4MetalKvSeqs sq = valid_cow;
+            sq.pfx_k_data[1] = static_cast<const uint8_t*>(dpfx.k_buf.ptr) + 4;
+            expect(!raw_call(sq), "raw guard: misaligned pfx_k_data returns false");
+        }
+        {
+            p::Q4MetalKvSeqs sq = valid_cow;
+            sq.pfx_k_scales[1] = static_cast<const uint8_t*>(dpfx.k_sc.ptr) + 1;
+            expect(!raw_call(sq), "raw guard: misaligned pfx_k_scales returns false");
+        }
+        {
+            p::Q4MetalKvSeqs sq{};
+            sq.n_rows = rows;
+            sq.is_q8 = 0;
+            for (int r = 0; r < rows; ++r) {
+                sq.k_data[r] = df16.k_buf.ptr;
+                sq.v_data[r] = df16.v_buf.ptr;
+                sq.pfx_len[r] = pfx_lens[r];
+                if (pfx_lens[r] > 0) {
+                    sq.pfx_k_data[r] = df16.k_buf.ptr;
+                    sq.pfx_k_scales[r] = dpfx.k_sc.ptr;
+                    sq.pfx_v_data[r] = df16.v_buf.ptr;
+                    sq.pfx_v_scales[r] = dpfx.v_sc.ptr;
+                }
+            }
+            expect(!raw_call(sq), "raw guard: is_q8 == false with pfx_len > 0 returns false");
+        }
+    }
+
+    // 2. Numerical parity on mixed CoW + non-CoW rows across G=8 (full4_cow, full4_cow_fexp) and G=6 (gen_cow)
+    const int n_head_cases[] = {16, 12};  // G=8 (full4) and G=6 (gen)
+    const int n_kv = 2;
+    for (int n_head : n_head_cases) {
+        const int G = n_head / n_kv;
+        const int d_inner = n_head * kDim;
+        const int rows = 8;
+
+        // 2 distinct prefix pools (shared across multiple rows) + 4 distinct suffix pools
+        std::vector<HostKvPool> hpfx_pools;
+        std::vector<std::unique_ptr<DevKvPool>> dpfx_pools;
+        for (int i = 0; i < 2; ++i) {
+            hpfx_pools.push_back(make_kv_pool(pfx_cells, n_kv, /*is_q8=*/true, rng, 0, 0, 0.95f - 0.15f * float(i)));
+            dpfx_pools.push_back(std::make_unique<DevKvPool>(hpfx_pools.back()));
+        }
+        std::vector<HostKvPool> hsfx_pools;
+        std::vector<std::unique_ptr<DevKvPool>> dsfx_pools;
+        for (int i = 0; i < 4; ++i) {
+            hsfx_pools.push_back(make_kv_pool(sfx_cells, n_kv, /*is_q8=*/true, rng, 0, 0, 0.45f + 0.08f * float(i)));
+            dsfx_pools.push_back(std::make_unique<DevKvPool>(hsfx_pools.back()));
+        }
+
+        const int pfx_lens[8] = {0, 64, 128, 256, 0, 64, 128, 256};
+        const int pfx_idx[8]  = {-1, 0, 1, 0, -1, 0, 1, 0};
+        const int cnt_arr[8]  = {259, 0, 13, 515, 3, 7, 1024, 10};
+
+        std::vector<float> h_q = rand_vec(size_t(rows) * size_t(d_inner), rng, -0.5f, 0.5f);
+        std::vector<float> h_qg = rand_vec(size_t(rows) * size_t(2 * d_inner), rng, -1.5f, 1.5f);
+        std::vector<int32_t> h_cnt(cnt_arr, cnt_arr + rows);
+        std::vector<int32_t> h_ids(size_t(rows) * size_t(sel_cap), -1);
+
+        p::Q4MetalKvSeqs seqs{};
+        seqs.n_rows = rows;
+        seqs.is_q8 = 1;
+        std::vector<float> ref_f32(size_t(rows) * size_t(d_inner), 0.0f);
+
+        for (int r = 0; r < rows; ++r) {
+            const int sidx = r % 4;
+            const int pl = pfx_lens[r];
+            seqs.k_data[r] = dsfx_pools[sidx]->k_buf.ptr;
+            seqs.k_scales[r] = dsfx_pools[sidx]->k_sc.ptr;
+            seqs.v_data[r] = dsfx_pools[sidx]->v_buf.ptr;
+            seqs.v_scales[r] = dsfx_pools[sidx]->v_sc.ptr;
+            seqs.pfx_len[r] = pl;
+            const HostKvPool* hpfx_ptr = nullptr;
+            if (pl > 0) {
+                const int pi = pfx_idx[r];
+                hpfx_ptr = &hpfx_pools[pi];
+                seqs.pfx_k_data[r] = dpfx_pools[pi]->k_buf.ptr;
+                seqs.pfx_k_scales[r] = dpfx_pools[pi]->k_sc.ptr;
+                seqs.pfx_v_data[r] = dpfx_pools[pi]->v_buf.ptr;
+                seqs.pfx_v_scales[r] = dpfx_pools[pi]->v_sc.ptr;
+            } else {
+                // Explicitly leave prefix pointers nullptr when pfx_len == 0
+                seqs.pfx_k_data[r] = nullptr;
+                seqs.pfx_k_scales[r] = nullptr;
+                seqs.pfx_v_data[r] = nullptr;
+                seqs.pfx_v_scales[r] = nullptr;
+            }
+
+            int32_t* row_ids = h_ids.data() + size_t(r) * size_t(sel_cap);
+            const int cnt = h_cnt[r];
+            const int max_logical = pl + sfx_cells - 1;
+            std::uniform_int_distribution<int> id_dist(0, max_logical);
+
+            if (r == 7) {
+                // All negative sentinels row
+                for (int j = 0; j < cnt; ++j) row_ids[j] = -1;
+            } else if (r == 4) {
+                // Scalar-tail-only (cnt = 3, pfx_len = 0)
+                row_ids[0] = 0;
+                row_ids[1] = -1;
+                row_ids[2] = 17;
+            } else if (r == 5) {
+                // 1 main loop (4) + 3 scalar tail spanning prefix, boundary, suffix, sentinel
+                row_ids[0] = 0;
+                row_ids[1] = pl - 1;
+                row_ids[2] = pl;
+                row_ids[3] = pl + 1;
+                row_ids[4] = -1;
+                row_ids[5] = pl - 1;
+                row_ids[6] = pl + 42;
+            } else if (cnt > 0) {
+                for (int j = 0; j < cnt; ++j) {
+                    row_ids[j] = (j % 17 == 11) ? -1 : id_dist(rng);
+                }
+                if (pl > 0 && cnt >= 13) {
+                    // Explicit prefix, exact boundary, suffix, and aligned 4x sentinel skip
+                    row_ids[0] = 0;
+                    row_ids[1] = pl - 1;
+                    row_ids[2] = pl;
+                    row_ids[3] = pl + 1;
+                    row_ids[4] = -1;
+                    row_ids[5] = -1;
+                    row_ids[6] = -1;
+                    row_ids[7] = -1;
+                    row_ids[8] = pl + 37;
+                    row_ids[9] = -1;
+                    row_ids[10] = pl / 2;
+                    row_ids[11] = pl + sfx_cells - 1;
+                    // Exercise exact boundary / prefix / sentinel in scalar tail when cnt % 4 != 0
+                    row_ids[cnt - 1] = pl;
+                    if (cnt >= 15) {
+                        row_ids[cnt - 2] = pl - 1;
+                        row_ids[cnt - 3] = -1;
+                    }
+                }
+            }
+
+            auto r1 = cpu_ref_attend_cow_row(h_q.data() + size_t(r) * size_t(d_inner),
+                                             hpfx_ptr, hsfx_pools[sidx], pl,
+                                             row_ids, cnt, n_head, n_kv, scale);
+            std::memcpy(ref_f32.data() + size_t(r) * size_t(d_inner), r1.data(), size_t(d_inner) * sizeof(float));
+        }
+        const std::vector<float> ref_gated = apply_gate_ref(ref_f32, h_qg, rows, n_head);
+
+        Buffer d_q(h_q);
+        Buffer d_qg(h_qg);
+        Buffer d_ids(h_ids.size() * sizeof(int32_t));
+        d_ids.put(h_ids.data(), h_ids.size() * sizeof(int32_t));
+        Buffer d_cnt(h_cnt.size() * sizeof(int32_t));
+        d_cnt.put(h_cnt.data(), h_cnt.size() * sizeof(int32_t));
+
+        const size_t out_n = size_t(rows) * size_t(d_inner);
+        const size_t q8_b = size_t(rows) * q8_1_row_bytes(d_inner);
+        Buffer d_out_f32(out_n * sizeof(float));
+        Buffer d_out_xh(out_n * sizeof(uint16_t));
+        Buffer d_out_q8(q8_b);
+
+        struct Cfg { bool fexp; int merge_v2; int boost; };
+        const Cfg cfgs[] = {
+            {false, 0, 0},
+            {false, 1, 16},
+            {true,  0, 0},
+            {true,  1, 16},
+        };
+        for (const Cfg& cfg : cfgs) {
+            ck(g::memset_device(d_out_f32.ptr, 0xFF, out_n * sizeof(float)));
+            ck(g::memset_device(d_out_xh.ptr, 0xFF, out_n * sizeof(uint16_t)));
+            ck(g::memset_device(d_out_q8.ptr, 0xFF, q8_b));
+            bool ok1 = md::qsa_a10_attend_seqs_raw(
+                d_q.as<float>(), seqs, d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                nullptr, nullptr, d_out_f32.as<float>(), nullptr, d_part.as<float>(), part_floats,
+                kDim, n_head, n_kv, scale, s, cfg.fexp, cfg.merge_v2, cfg.boost);
+            bool ok2 = md::qsa_a10_attend_seqs_raw(
+                d_q.as<float>(), seqs, d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                d_qg.as<float>(), d_out_xh.ptr, nullptr, nullptr, d_part.as<float>(), part_floats,
+                kDim, n_head, n_kv, scale, s, cfg.fexp, cfg.merge_v2, cfg.boost);
+            bool ok3 = md::qsa_a10_attend_seqs_raw(
+                d_q.as<float>(), seqs, d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                d_qg.as<float>(), nullptr, nullptr, d_out_q8.ptr, d_part.as<float>(), part_floats,
+                kDim, n_head, n_kv, scale, s, cfg.fexp, cfg.merge_v2, cfg.boost);
+            if (!ok1 || !ok2 || !ok3) {
+                std::printf("FAIL cow launch (G=%d fexp=%d mv2=%d boost=%d)\n",
+                            G, int(cfg.fexp), cfg.merge_v2, cfg.boost);
+                ++bad;
+                continue;
+            }
+            ck(g::stream_synchronize(s));
+            auto gf = d_out_f32.read<float>(out_n);
+            auto gxh_u16 = d_out_xh.read<uint16_t>(out_n);
+            std::vector<float> gxh(out_n);
+            for (size_t i = 0; i < out_n; ++i) gxh[i] = ggml_fp16_to_fp32(gxh_u16[i]);
+            auto gq8 = decode_q8_1_rows(d_out_q8.read<uint8_t>(q8_b), rows, d_inner);
+
+            const bool fexp_active = cfg.fexp && ((G & 3) == 0);
+            char lbl[128];
+            std::snprintf(lbl, sizeof lbl, "cow_f32(G=%d,fexp=%d,mv2=%d,boost=%d)",
+                          G, int(cfg.fexp), cfg.merge_v2, cfg.boost);
+            bad += check_rel(gf, ref_f32, fexp_active ? 1.5e-3f : 3e-4f, lbl);
+            std::snprintf(lbl, sizeof lbl, "cow_xh(G=%d,fexp=%d,mv2=%d,boost=%d)",
+                          G, int(cfg.fexp), cfg.merge_v2, cfg.boost);
+            bad += check_rel(gxh, ref_gated, 2.5e-3f, lbl);
+            std::snprintf(lbl, sizeof lbl, "cow_q8(G=%d,fexp=%d,mv2=%d,boost=%d)",
+                          G, int(cfg.fexp), cfg.merge_v2, cfg.boost);
+            bad += check_rel(gq8, ref_gated, 2.5e-2f, lbl);
+        }
+    }
+
+    // 3. Metal Graph capture + 3x mutated replay with 2-segment CoW buffers (verifying prefix buffer residency)
+    {
+        const int n_head = 16, rows = 4;
+        const int d_inner = n_head * kDim;
+        HostKvPool hpfx0 = make_kv_pool(pfx_cells, n_kv, /*is_q8=*/true, rng, 0, 0, 0.9f);
+        HostKvPool hpfx1 = make_kv_pool(pfx_cells, n_kv, /*is_q8=*/true, rng, 0, 0, 0.8f);
+        DevKvPool dpfx0(hpfx0), dpfx1(hpfx1);
+        std::vector<HostKvPool> hsfx;
+        std::vector<std::unique_ptr<DevKvPool>> dsfx;
+        for (int r = 0; r < rows; ++r) {
+            hsfx.push_back(make_kv_pool(sfx_cells, n_kv, /*is_q8=*/true, rng, 0, 0, 0.5f));
+            dsfx.push_back(std::make_unique<DevKvPool>(hsfx.back()));
+        }
+
+        const int pfx_lens[4] = {0, 64, 128, 256};
+        const HostKvPool* hpfx_ptrs[4] = {nullptr, &hpfx0, &hpfx1, &hpfx0};
+        const DevKvPool* dpfx_ptrs[4]  = {nullptr, &dpfx0, &dpfx1, &dpfx0};
+
+        p::Q4MetalKvSeqs seqs{};
+        seqs.n_rows = rows;
+        seqs.is_q8 = 1;
+        for (int r = 0; r < rows; ++r) {
+            seqs.k_data[r] = dsfx[r]->k_buf.ptr;
+            seqs.k_scales[r] = dsfx[r]->k_sc.ptr;
+            seqs.v_data[r] = dsfx[r]->v_buf.ptr;
+            seqs.v_scales[r] = dsfx[r]->v_sc.ptr;
+            seqs.pfx_len[r] = pfx_lens[r];
+            if (pfx_lens[r] > 0) {
+                seqs.pfx_k_data[r] = dpfx_ptrs[r]->k_buf.ptr;
+                seqs.pfx_k_scales[r] = dpfx_ptrs[r]->k_sc.ptr;
+                seqs.pfx_v_data[r] = dpfx_ptrs[r]->v_buf.ptr;
+                seqs.pfx_v_scales[r] = dpfx_ptrs[r]->v_sc.ptr;
+            }
+        }
+
+        std::vector<float> h_q = rand_vec(size_t(rows) * size_t(d_inner), rng, -0.5f, 0.5f);
+        std::vector<int32_t> h_ids(size_t(rows) * size_t(sel_cap), -1);
+        std::vector<int32_t> h_cnt = {32, 64, 128, 256};
+        Buffer d_q(h_q);
+        Buffer d_ids(h_ids.size() * sizeof(int32_t));
+        Buffer d_cnt(h_cnt.size() * sizeof(int32_t));
+        Buffer d_out(size_t(rows) * size_t(d_inner) * sizeof(float));
+
+        g::Graph graph = nullptr;
+        g::GraphExec exec = nullptr;
+        ck(g::begin_capture(s));
+        const bool launched = md::qsa_a10_attend_seqs_raw(
+            d_q.as<float>(), seqs, d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+            nullptr, nullptr, d_out.as<float>(), nullptr, d_part.as<float>(), part_floats,
+            kDim, n_head, n_kv, scale, s, /*fexp=*/true, /*force_merge_v2=*/1, /*force_boost=*/16);
+        ck(g::end_capture(s, &graph));
+        if (!launched || !graph) {
+            std::printf("FAIL cow graph_replay: capture failed\n");
+            ++bad;
+        } else {
+            ck(g::graph_instantiate(&exec, graph));
+            ck(g::graph_destroy(graph));
+
+            const int cnt_iters[3][4] = {{0, 17, 259, 515}, {129, 0, 5, 1024}, {3, 131, 513, 9}};
+            for (int it = 0; it < 3; ++it) {
+                std::vector<float> ref(size_t(rows) * size_t(d_inner), 0.0f);
+                for (int r = 0; r < rows; ++r) {
+                    h_cnt[r] = cnt_iters[it][r];
+                    const int pl = pfx_lens[r];
+                    int32_t* row_ids = h_ids.data() + size_t(r) * size_t(sel_cap);
+                    std::uniform_int_distribution<int> id_dist(0, pl + sfx_cells - 1);
+                    for (int j = 0; j < h_cnt[r]; ++j) {
+                        row_ids[j] = (j % 19 == 5) ? -1 : id_dist(rng);
+                    }
+                    if (pl > 0 && h_cnt[r] >= 5) {
+                        row_ids[0] = 0;
+                        row_ids[1] = pl - 1;
+                        row_ids[2] = pl;
+                        row_ids[3] = pl + 1;
+                        row_ids[h_cnt[r] - 1] = (it == 0) ? (pl - 1) : ((it == 1) ? pl : -1);
+                    }
+                    auto r1 = cpu_ref_attend_cow_row(h_q.data() + size_t(r) * size_t(d_inner),
+                                                     hpfx_ptrs[r], hsfx[r], pl,
+                                                     row_ids, h_cnt[r], n_head, n_kv, scale);
+                    std::memcpy(ref.data() + size_t(r) * size_t(d_inner), r1.data(), size_t(d_inner) * sizeof(float));
+                }
+                d_ids.put(h_ids.data(), h_ids.size() * sizeof(int32_t));
+                d_cnt.put(h_cnt.data(), h_cnt.size() * sizeof(int32_t));
+                ck(g::graph_launch(exec, s));
+                ck(g::stream_synchronize(s));
+                auto got = d_out.read<float>(size_t(rows) * size_t(d_inner));
+                char lbl[64];
+                std::snprintf(lbl, sizeof lbl, "cow_graph_replay_iter%d", it);
+                bad += check_rel(got, ref, 1.5e-3f, lbl);
+            }
+            ck(g::graph_exec_destroy(exec));
+        }
+    }
+
+    std::printf("multi_seq_cow_parity (+G=8/G=6 +fexp +mv2 +ICB): %s\n", bad ? "FAIL" : "OK");
+    return bad;
+}
+
 int test_graph_capture_replay(g::Stream s, std::mt19937& rng) {
     int bad = 0;
     const int n_head = 16, n_kv = 2, rows = 4, sel_cap = 512, n_cells = 1024;
@@ -929,6 +1441,7 @@ int main() {
     bad += test_pipeline_compile();
     bad += test_single_seq_parity(s, rng);
     bad += test_multi_seq_parity(s, rng);
+    bad += test_multi_seq_cow_parity(s, rng, is_a10);
     bad += test_graph_capture_replay(s, rng);
     bad += test_shared_pfx_score(s, rng, is_a10);
 

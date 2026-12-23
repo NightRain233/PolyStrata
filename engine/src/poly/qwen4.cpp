@@ -8710,7 +8710,8 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
                     off = end;
                 }
                 bool a10_done = false;
-                if (!any_pfx_kv && !ro_step_verify_tree_ && metal_qsa_a10_fast_enabled()) {
+                if ((!ro_step_verify_tree_ || metal_qsa_a10_cow_enabled()) && metal_qsa_a10_fast_enabled() &&
+                    (!any_pfx_kv || metal_qsa_a10_cow_enabled())) {
                     if (q_wo) {
                         a10_done = q4_qsa_a10_attend_seqs(q_ + (size_t) blk_off * hq, kv_seqs,
                                                           qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,

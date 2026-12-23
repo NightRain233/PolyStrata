@@ -1409,6 +1409,8 @@ bool metal_qsa_a10_fexp_enabled() noexcept;
 void metal_qsa_a10_fexp_set_override(int v) noexcept;
 bool metal_qsa_a10_merge_v2_enabled() noexcept;
 void metal_qsa_a10_merge_v2_set_override(int v) noexcept;
+bool metal_qsa_a10_cow_enabled() noexcept;
+void metal_qsa_a10_cow_set_override(int v) noexcept;
 bool metal_qsa_seqs_split_boost_enabled() noexcept;
 void metal_qsa_seqs_split_boost_set_override(int v) noexcept;
 bool metal_qsa_decode_shared_pfx_enabled() noexcept;
