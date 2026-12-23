@@ -2258,6 +2258,7 @@ protected:
     const void* prepare_half_x(const float* x, int64_t cols, int n, bool require_mm_rows = true);
 #if defined(STRATA_GPU_METAL)
     const void* prepare_a10_half_x(const float* x, int ni, int n);
+    const void* prepare_a10_b32_half_x(const float* x, int ni, int n);
 #endif
     /// The layer's ExpertScales for rows of the experts ids[r] (on the card), or none.
     ExpertScales expert_scales(const Layer& L, const int32_t* ids = nullptr) const;
