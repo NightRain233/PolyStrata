@@ -25980,6 +25980,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_GR_A10_WIDEM",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/gr_a10.cpp",
+     "line": 136,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in (=1, default OFF) Apple10 wide-M TileQ8_0_K8 gr_a10 kernels: exact-12 single-pass SIMT down+inject (rows==12) and software-pipelined MPP up (rows 9..16) under STRATA_METAL_GR_A10=1.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_GR_FUSED",
    "backends": [
     "metal"

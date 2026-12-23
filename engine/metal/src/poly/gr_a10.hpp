@@ -75,6 +75,16 @@ bool metal_gr_a10_down_inj_simt_k8_enabled() noexcept;
 /// Test-only runtime override for STRATA_METAL_GR_A10_DOWN_INJ_SIMT_K8 (-1 = env default, 0 = off, 1 = on).
 void metal_gr_a10_set_down_inj_simt_k8_override(int v) noexcept;
 
+/// Opt-in gate (STRATA_METAL_GR_A10_WIDEM, default OFF, 0-VRAM):
+/// Apple10 wide-M (rows in [9, 16]) TileQ8_0_K8 GR kernels: exact-12 single-pass SIMT Down+Inject
+/// (rows == 12) and software-pipelined MPP Up (rows in [9, 16]).
+/// Requires metal_gr_a10_enabled() && flag ON && gr_a10_widem_ready().
+/// When OFF or on non-Apple10: 0 extra pipelines compiled and 0 extra GPU bytes allocated.
+bool metal_gr_a10_widem_enabled() noexcept;
+
+/// Test-only runtime override for STRATA_METAL_GR_A10_WIDEM (-1 = env default, 0 = off, 1 = on).
+void metal_gr_a10_widem_set_override(int v) noexcept;
+
 /// Standalone pure-SIMT TileQ8_0_K8 GR gate for non-Apple10 Apple9+ (M4+) GPUs.
 /// Strictly default OFF (requires STRATA_METAL_GR_A10_DOWN_INJ_SIMT_K8=1, gpu_gen >= 16,
 /// !metal_gr_a10_enabled(), optimize, and ready SIMT+norm pipelines). Allocates 0 bytes when OFF.
@@ -158,6 +168,9 @@ bool gr_a10_v5_gz2_flag_on() noexcept;
 /// Pure env/override check for STRATA_METAL_GR_A10_DOWN_INJ_SIMT_K8 (for policy tests on all Macs).
 bool gr_a10_down_inj_simt_k8_flag_on() noexcept;
 
+/// Pure env/override check for STRATA_METAL_GR_A10_WIDEM (for policy tests on all Macs).
+bool gr_a10_widem_flag_on() noexcept;
+
 /// Direct utility kernel launchers into caller-supplied device buffers (for unit parity tests on M4 & Apple10).
 void gr_a10_norm_write_h_raw(float* r_io, const float* block_out, const float* prev_inject,
                              const float* w_norm, void* xn_h,
@@ -184,6 +197,16 @@ void gr_a10_down_inj_simt_k8_raw(const void* w_down, const void* w_inj, bool has
 void gr_a10_up_simt_k8_raw(const void* w_up, const void* lo_h, const void* xn_h,
                            float* out_mixed, void* out_xh,
                            int n_embd, int hc_lr, int rows, void* stream);
+
+/// Exact-12 single-pass grid_y=1 Pure-SIMT TileQ8_0_K8 GR Down+Inject (rows == 12, 0 atomics; M4 & Apple10).
+void gr_a10_down_inj_simt_k8_r12_raw(const void* w_down, const void* w_inj, bool has_inject,
+                                     const void* xn_h, void* lo_h, float* out_inj,
+                                     int hc_dim, int hc, int hc_lr, int rows, void* stream);
+
+/// Software-pipelined MPP matmul2d<16,16,32> TileQ8_0_K8 GR Up + gate-mean (rows in [1, 32], Apple10 only).
+void gr_a10_up_v5_k8_pipe_raw(const void* w_up, const void* lo_h, const void* xn_h,
+                              float* out_mixed, void* out_xh,
+                              int n_embd, int hc_lr, int rows, void* stream);
 
 }  // namespace metal_detail
 }  // namespace strata::poly
