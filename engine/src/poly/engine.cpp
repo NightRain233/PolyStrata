@@ -56,6 +56,7 @@
 #include "poly_stack_limit_decl.hpp"
 #include "strata/core/conversation_memory.hpp"
 #if defined(STRATA_GPU_METAL)
+#include "metal_fast_load.hpp"
 #include "qwen4_ple_mtp.hpp"
 #include "strata/gpu/metal.hpp"
 #include "strata/poly/metal_repack.hpp"
@@ -234,6 +235,20 @@ void drop_file_pages(const void* p, size_t n) {
     (void) n;
 #endif
 }
+
+#if defined(STRATA_GPU_METAL)
+void madvise_dontneed_pages(const void* p, size_t n) {
+#if defined(__APPLE__)
+    constexpr uintptr_t kPage = 16384;
+    const uintptr_t a = ((uintptr_t) p + kPage - 1) & ~(kPage - 1);
+    const uintptr_t b = ((uintptr_t) p + n) & ~(kPage - 1);
+    if (b > a) (void) madvise((void*) a, b - a, MADV_DONTNEED);
+#else
+    (void) p;
+    (void) n;
+#endif
+}
+#endif
 
 #if defined(STRATA_USE_HIP)
 bool is_hip_igpu(int dev) {
@@ -9101,6 +9116,38 @@ void Engine::fill_expert_cache() {
                           [](const Cand& a, const Cand& b) { return a.il != b.il ? a.il < b.il : a.e < b.e; });
             }
 
+            const char* fast_env = std::getenv("STRATA_METAL_FAST_LOAD");
+            const MetalFastLoadConfig fast_cfg =
+                (fast_env && *fast_env)
+                    ? parse_metal_fast_load_env(fast_env, std::thread::hardware_concurrency())
+                    : MetalFastLoadConfig{};
+            const MetalFastLoadDropMode fast_drop = resolve_metal_fast_load_drop_mode(
+                fast_cfg,
+                fast_cfg.threads > 0 ? (metal_small_ram_cap() != SIZE_MAX) : false,
+                fast_cfg.threads > 0
+                    ? metal_fast_load_madvise_safe(static_cast<size_t>(metal_host_total_bytes()),
+                                                   metal_cap, eff_total_budget)
+                    : false);
+            const auto fast_t0 = fast_cfg.threads > 0 ? std::chrono::steady_clock::now()
+                                                      : std::chrono::steady_clock::time_point{};
+            size_t fast_slabs = 0;
+            struct FastSlabCopyItem {
+                size_t slab_off;
+                const uint8_t* g_src;
+                const uint8_t* u_src;
+                const uint8_t* d_src;
+                size_t gu_bytes;
+                size_t u_bytes;
+                size_t gu2;
+                size_t d_bytes;
+                size_t c_bytes;
+            };
+            std::vector<FastSlabCopyItem> fast_items;
+            std::unique_ptr<Workers> fast_pool;
+            if (fast_cfg.threads > 1 && taken.size() > 1) {
+                fast_pool = std::make_unique<Workers>(fast_cfg.threads);
+            }
+
             bool used_async_h2d = false;
             try {
                 size_t ti = 0;
@@ -9155,44 +9202,119 @@ void Engine::fill_expert_cache() {
                     };
                     SlabFillGuard slab_guard{this, slab_base, {}, false};
                     MetalExpertSlab slab{slab_base, slab_cap, 0};
-                    for (size_t k = ti; k < batch_end; ++k) {
-                        const Cand& c = taken[k];
-                        Layer& L = layers_[(size_t) c.il];
-                        uint8_t* s = slab.base + slab.used;
-                        slab.used += c.bytes;
-                        const size_t e = (size_t) c.e;
-                        const uint8_t* g_src = L.exp_gate + e * L.gu_stride;
-                        const uint8_t* u_src = L.exp_up + e * L.u_stride;
-                        const uint8_t* d_src = L.exp_down + e * L.d_bytes;
-                        if (uint8_t* hv = static_cast<uint8_t*>(gpu::host_view(s))) {
-                            std::memcpy(hv, g_src, L.gu_bytes);
-                            std::memcpy(hv + L.gu_bytes, u_src, L.u_bytes);
-                            std::memcpy(hv + L.gu2(), d_src, L.d_bytes);
-                            const size_t used_b = L.gu2() + L.d_bytes;
-                            if (c.bytes > used_b) std::memset(hv + used_b, 0, c.bytes - used_b);
-                        } else {
-                            h2d(s, g_src, L.gu_bytes);
-                            h2d(s + L.gu_bytes, u_src, L.u_bytes);
-                            h2d(s + L.gu2(), d_src, L.d_bytes);
-                            const size_t used_b = L.gu2() + L.d_bytes;
-                            if (c.bytes > used_b) zero_vram(s + used_b, c.bytes - used_b);
-                            used_async_h2d = true;
+                    uint8_t* slab_hv =
+                        fast_cfg.threads > 0 ? static_cast<uint8_t*>(gpu::host_view(slab.base)) : nullptr;
+                    if (slab_hv) {
+                        const size_t n_batch = batch_end - ti;
+                        fast_items.clear();
+                        fast_items.reserve(n_batch);
+                        std::vector<std::pair<const void*, size_t>> slab_raw_ranges;
+                        slab_raw_ranges.reserve(n_batch * 3);
+                        for (size_t k = ti; k < batch_end; ++k) {
+                            const Cand& c = taken[k];
+                            const Layer& L = layers_[(size_t) c.il];
+                            const size_t off = slab.used;
+                            slab.used += c.bytes;
+                            const size_t e = (size_t) c.e;
+                            const uint8_t* g_src = L.exp_gate + e * L.gu_stride;
+                            const uint8_t* u_src = L.exp_up + e * L.u_stride;
+                            const uint8_t* d_src = L.exp_down + e * L.d_bytes;
+                            fast_items.push_back(
+                                {off, g_src, u_src, d_src, L.gu_bytes, L.u_bytes, L.gu2(), L.d_bytes, c.bytes});
+                            if (L.gu_bytes > 0) slab_raw_ranges.emplace_back(g_src, L.gu_bytes);
+                            if (L.u_bytes > 0) slab_raw_ranges.emplace_back(u_src, L.u_bytes);
+                            if (L.d_bytes > 0) slab_raw_ranges.emplace_back(d_src, L.d_bytes);
                         }
-                        drop_file_pages(g_src, L.gu_bytes);
-                        drop_file_pages(u_src, L.u_bytes);
-                        drop_file_pages(d_src, L.d_bytes);
-                        L.slot[e] = s;
-                        invalidate_trim_dropped(c.il, c.e);
-                        ++cached_;
-                        exp_at_ += c.bytes;
-                        slab_guard.loaded.push_back(c);
-                    }
-                    if (slab.capacity > slab.used) {
-                        if (void* hv = gpu::host_view(slab.base + slab.used))
-                            std::memset(hv, 0, slab.capacity - slab.used);
-                        else {
-                            zero_vram(slab.base + slab.used, slab.capacity - slab.used);
-                            used_async_h2d = true;
+                        const size_t chunk_size =
+                            fast_items.size() >= static_cast<size_t>(fast_cfg.threads) * 4 ? 4 : 1;
+                        const size_t n_chunks = (fast_items.size() + chunk_size - 1) / chunk_size;
+                        const auto copy_chunk = [&](size_t chunk_idx) noexcept {
+                            const size_t beg = chunk_idx * chunk_size;
+                            const size_t end = std::min(beg + chunk_size, fast_items.size());
+                            for (size_t i = beg; i < end; ++i) {
+                                const FastSlabCopyItem& it = fast_items[i];
+                                uint8_t* dst = slab_hv + it.slab_off;
+                                if (it.gu_bytes > 0) std::memcpy(dst, it.g_src, it.gu_bytes);
+                                if (it.u_bytes > 0) std::memcpy(dst + it.gu_bytes, it.u_src, it.u_bytes);
+                                if (it.d_bytes > 0) std::memcpy(dst + it.gu2, it.d_src, it.d_bytes);
+                                const size_t used_b = it.gu2 + it.d_bytes;
+                                if (it.c_bytes > used_b) std::memset(dst + used_b, 0, it.c_bytes - used_b);
+                            }
+                        };
+                        if (fast_pool && n_chunks > 1) {
+                            fast_pool->run(static_cast<int>(n_chunks),
+                                           [&](int ci) { copy_chunk(static_cast<size_t>(ci)); });
+                        } else {
+                            for (size_t ci = 0; ci < n_chunks; ++ci) copy_chunk(ci);
+                        }
+                        if (slab.capacity > slab.used) {
+                            std::memset(slab_hv + slab.used, 0, slab.capacity - slab.used);
+                        }
+                        if (fast_drop != MetalFastLoadDropMode::Off && !slab_raw_ranges.empty()) {
+                            const std::vector<PageRange> drop_ranges =
+                                coalesce_page_ranges(std::move(slab_raw_ranges));
+                            for (const PageRange& r : drop_ranges) {
+                                const void* addr = reinterpret_cast<const void*>(r.start);
+                                const size_t len = static_cast<size_t>(r.end - r.start);
+                                if (fast_drop == MetalFastLoadDropMode::PerSlabMsync) drop_file_pages(addr, len);
+                                else if (fast_drop == MetalFastLoadDropMode::PerSlabMadvise)
+                                    madvise_dontneed_pages(addr, len);
+                            }
+                        }
+                        slab_guard.loaded.reserve(n_batch);
+                        size_t slot_off = 0;
+                        for (size_t k = ti; k < batch_end; ++k) {
+                            const Cand& c = taken[k];
+                            Layer& L = layers_[(size_t) c.il];
+                            uint8_t* s = slab.base + slot_off;
+                            slot_off += c.bytes;
+                            L.slot[(size_t) c.e] = s;
+                            invalidate_trim_dropped(c.il, c.e);
+                            ++cached_;
+                            exp_at_ += c.bytes;
+                            slab_guard.loaded.push_back(c);
+                        }
+                        ++fast_slabs;
+                    } else {
+                        for (size_t k = ti; k < batch_end; ++k) {
+                            const Cand& c = taken[k];
+                            Layer& L = layers_[(size_t) c.il];
+                            uint8_t* s = slab.base + slab.used;
+                            slab.used += c.bytes;
+                            const size_t e = (size_t) c.e;
+                            const uint8_t* g_src = L.exp_gate + e * L.gu_stride;
+                            const uint8_t* u_src = L.exp_up + e * L.u_stride;
+                            const uint8_t* d_src = L.exp_down + e * L.d_bytes;
+                            if (uint8_t* hv = static_cast<uint8_t*>(gpu::host_view(s))) {
+                                std::memcpy(hv, g_src, L.gu_bytes);
+                                std::memcpy(hv + L.gu_bytes, u_src, L.u_bytes);
+                                std::memcpy(hv + L.gu2(), d_src, L.d_bytes);
+                                const size_t used_b = L.gu2() + L.d_bytes;
+                                if (c.bytes > used_b) std::memset(hv + used_b, 0, c.bytes - used_b);
+                            } else {
+                                h2d(s, g_src, L.gu_bytes);
+                                h2d(s + L.gu_bytes, u_src, L.u_bytes);
+                                h2d(s + L.gu2(), d_src, L.d_bytes);
+                                const size_t used_b = L.gu2() + L.d_bytes;
+                                if (c.bytes > used_b) zero_vram(s + used_b, c.bytes - used_b);
+                                used_async_h2d = true;
+                            }
+                            drop_file_pages(g_src, L.gu_bytes);
+                            drop_file_pages(u_src, L.u_bytes);
+                            drop_file_pages(d_src, L.d_bytes);
+                            L.slot[e] = s;
+                            invalidate_trim_dropped(c.il, c.e);
+                            ++cached_;
+                            exp_at_ += c.bytes;
+                            slab_guard.loaded.push_back(c);
+                        }
+                        if (slab.capacity > slab.used) {
+                            if (void* hv = gpu::host_view(slab.base + slab.used))
+                                std::memset(hv, 0, slab.capacity - slab.used);
+                            else {
+                                zero_vram(slab.base + slab.used, slab.capacity - slab.used);
+                                used_async_h2d = true;
+                            }
                         }
                     }
                     metal_slabs_.push_back(slab);
@@ -9201,6 +9323,7 @@ void Engine::fill_expert_cache() {
                     ti = batch_end;
                 }
             } catch (...) {
+                fast_pool.reset();
                 (void) cudaStreamSynchronize(cs(st_));
                 exp_ = metal_slabs_.empty() ? nullptr : metal_slabs_.front().base;
                 metal_free_slots_.assign((size_t) std::max(0, n_trade_), {});
@@ -9208,8 +9331,16 @@ void Engine::fill_expert_cache() {
                 slots_table_dirty_ = true;
                 throw;
             }
+            fast_pool.reset();
             if (used_async_h2d) sync_st("the expert cache");
             else std::atomic_thread_fence(std::memory_order_release);
+            if (fast_cfg.threads > 0) {
+                const double elapsed_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - fast_t0).count();
+                std::fprintf(stderr,
+                             "strata-poly: Metal fast-load active: threads=%d, drop=%s, slabs=%zu, ms=%.1f\n",
+                             fast_cfg.threads, metal_fast_load_drop_mode_name(fast_drop), fast_slabs, elapsed_ms);
+            }
             exp_ = metal_slabs_.empty() ? nullptr : metal_slabs_.front().base;
             metal_free_slots_.assign((size_t) std::max(0, n_trade_), {});
             metal_register_slab_indirect();
