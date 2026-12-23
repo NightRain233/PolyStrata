@@ -1206,6 +1206,34 @@ public:
     static bool should_use_all_cached_policy(int cached_experts, int total_experts, bool pre_sm80) noexcept {
         return total_experts > 0 && cached_experts >= total_experts && !pre_sm80;
     }
+    /// Parse opt-in STRATA_POLY_INSTANT_SAM15 mode:
+    /// 0 = greedy only (default; also returned for unset, empty, or invalid input),
+    /// 1 = also allow sampled instant SAM M=15 when all routed experts are cached on non-pre-SM80 GPUs,
+    /// 2 = allow sampled instant SAM M=15 unconditionally for benchmarking/ablation.
+    static int parse_instant_sam15_env(const char* v) noexcept {
+        if (!v) return 0;
+        const auto is_ws = [](char c) noexcept {
+            return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+        };
+        while (*v && is_ws(*v)) ++v;
+        if (!*v) return 0;
+        if (v[0] != '1' && v[0] != '2') return 0;
+        const int mode = v[0] - '0';
+        for (const char* p = v + 1; *p; ++p) {
+            if (!is_ws(*p)) return 0;
+        }
+        return mode;
+    }
+    /// Whether instant SAM M=15 burst is permitted for the given mode, sampling temperature, and cache state.
+    /// Greedy (temperature <= 0) is always permitted regardless of mode; sampled decode requires opt-in mode 1
+    /// (all routed experts cached on non-pre-SM80 GPUs) or mode 2 (unconditional).
+    static bool should_allow_instant_sam15(int mode, float temperature,
+                                           int cached_experts, int total_experts, bool pre_sm80) noexcept {
+        if (temperature <= 0.0f) return true;
+        if (mode == 2) return true;
+        if (mode == 1) return should_use_all_cached_policy(cached_experts, total_experts, pre_sm80);
+        return false;
+    }
     /// Whether this architecture's route_card() applies Options::cache_bias on the card (via slots_moved()),
     /// allowing bell_on() and picks_like_alone() when --cache-bias > 0.
     virtual bool card_cache_bias() const { return false; }

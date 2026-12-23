@@ -806,6 +806,73 @@ struct StageNextTestAccess {
         return true;
     }
 
+    static bool check_instant_sam15_policy() {
+        using E = Engine;
+        // parse_instant_sam15_env: strict {1, 2} with optional ASCII whitespace; all else fails closed to 0.
+        if (E::parse_instant_sam15_env(nullptr) != 0) return false;
+        if (E::parse_instant_sam15_env("") != 0) return false;
+        if (E::parse_instant_sam15_env("   \t\r\n") != 0) return false;
+        if (E::parse_instant_sam15_env("0") != 0) return false;
+        if (E::parse_instant_sam15_env("1") != 1) return false;
+        if (E::parse_instant_sam15_env("2") != 2) return false;
+        if (E::parse_instant_sam15_env(" 1 ") != 1) return false;
+        if (E::parse_instant_sam15_env("\t2\n") != 2) return false;
+        if (E::parse_instant_sam15_env("\r 1\t\n") != 1) return false;
+        if (E::parse_instant_sam15_env("-1") != 0) return false;
+        if (E::parse_instant_sam15_env("3") != 0) return false;
+        if (E::parse_instant_sam15_env("10") != 0) return false;
+        if (E::parse_instant_sam15_env("1a") != 0) return false;
+        if (E::parse_instant_sam15_env("1abc") != 0) return false;
+        if (E::parse_instant_sam15_env("true") != 0) return false;
+        if (E::parse_instant_sam15_env("abc") != 0) return false;
+
+        // Greedy (temperature <= 0): always permitted regardless of mode or cache/arch state.
+        for (float temp : {0.0f, -0.1f}) {
+            for (int mode : {0, 1, 2, -1}) {
+                if (!E::should_allow_instant_sam15(mode, temp, /*cached=*/10496, /*total=*/10496, /*pre_sm80=*/false))
+                    return false;
+                if (!E::should_allow_instant_sam15(mode, temp, /*cached=*/10000, /*total=*/10496, /*pre_sm80=*/true))
+                    return false;
+                if (!E::should_allow_instant_sam15(mode, temp, /*cached=*/0, /*total=*/0, /*pre_sm80=*/true))
+                    return false;
+            }
+        }
+
+        // Sampled decode (temperature > 0 or NaN):
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        for (float temp : {0.6f, qnan}) {
+            // Mode 0 (default): always false even when all-cached and non-pre-SM80.
+            if (E::should_allow_instant_sam15(/*mode=*/0, temp, /*cached=*/10496, /*total=*/10496, /*pre_sm80=*/false))
+                return false;
+            // Mode 1 (opt-in all-cached non-pre-SM80): true iff cached >= total > 0 && !pre_sm80.
+            if (!E::should_allow_instant_sam15(/*mode=*/1, temp, /*cached=*/10496, /*total=*/10496, /*pre_sm80=*/false))
+                return false;
+            if (!E::should_allow_instant_sam15(/*mode=*/1, temp, /*cached=*/10500, /*total=*/10496, /*pre_sm80=*/false))
+                return false;
+            if (E::should_allow_instant_sam15(/*mode=*/1, temp, /*cached=*/10000, /*total=*/10496, /*pre_sm80=*/false))
+                return false;
+            if (E::should_allow_instant_sam15(/*mode=*/1, temp, /*cached=*/10496, /*total=*/10496, /*pre_sm80=*/true))
+                return false;
+            if (E::should_allow_instant_sam15(/*mode=*/1, temp, /*cached=*/0, /*total=*/0, /*pre_sm80=*/false))
+                return false;
+            // Mode 2 (opt-in unconditional): always true even on partial VRAM, pre-SM80, or total == 0.
+            if (!E::should_allow_instant_sam15(/*mode=*/2, temp, /*cached=*/10496, /*total=*/10496, /*pre_sm80=*/false))
+                return false;
+            if (!E::should_allow_instant_sam15(/*mode=*/2, temp, /*cached=*/10000, /*total=*/10496, /*pre_sm80=*/false))
+                return false;
+            if (!E::should_allow_instant_sam15(/*mode=*/2, temp, /*cached=*/10496, /*total=*/10496, /*pre_sm80=*/true))
+                return false;
+            if (!E::should_allow_instant_sam15(/*mode=*/2, temp, /*cached=*/0, /*total=*/0, /*pre_sm80=*/true))
+                return false;
+            // Invalid modes fail closed to false.
+            for (int bad_mode : {-1, 3}) {
+                if (E::should_allow_instant_sam15(bad_mode, temp, /*cached=*/10496, /*total=*/10496, /*pre_sm80=*/false))
+                    return false;
+            }
+        }
+        return true;
+    }
+
     static bool check_all_cached_resize_preserves_cache(Engine& e, int32_t tok) {
         if (!e.all_cached()) return false;
         e.reset();
@@ -5953,6 +6020,8 @@ int main() {
                "poly: --dflash2 disabled by --batch > 0 or --layer-split falls back to embedded MTP");
         expect(StageNextTestAccess::check_pre_sm80_spec_policy(),
                "#818: pre-SM80 CUDA keeps Qwen4 default mtp_window=4 and kShape DraftPolicy");
+        expect(StageNextTestAccess::check_instant_sam15_policy(),
+               "poly: STRATA_POLY_INSTANT_SAM15 parses mode and gates sampled instant SAM M=15 burst");
     }
 
     // 21. Runtime regressions for all_cached() expert cache lifecycle and PCI bus ID reporting:
