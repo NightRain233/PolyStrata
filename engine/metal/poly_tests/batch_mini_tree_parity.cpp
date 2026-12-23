@@ -6,11 +6,15 @@
 //   Test 3d: q4_kv_store_seqs_metal physical u_local slots + KV_COW prefix guard
 //   Test 4: All 5 path-commit kernels (GDN, PLE, KV FP16/Q8_0, QSA idx FP32/FP16, row compact) vs CPU
 //   Test 5: dispatch_df2_select_mini_tree_batch_test (BF16 & Q4, tree_m=5/6, linear fallbacks, CPU parity)
+//   Test 6: Opt-in shared-prefix QSA indexer scoring for multi-seq mini-tree verify (policy, guards, live GPU parity)
 //
 // Runs on all Apple Silicon Macs (M4, M5 Pro, M5 Ultra) with zero GGUF files required.
 #include "test_utils.hpp"
 #include "dflash2_poly.hpp"
+#include "hw_topo.hpp"
 #include "poly_tree.hpp"
+#include "qsa_a10.hpp"
+#include "qsa_tree_shared_pfx.hpp"
 #include "qwen4_kernels.hpp"
 #include "strata/gpu/metal.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -2218,6 +2222,926 @@ int test5_df2_select_mini_tree_batch(g::Stream s) {
     return bad;
 }
 
+// ============================================================================
+// Test 6: Opt-in shared-prefix QSA indexer scoring for multi-seq mini-trees
+// ============================================================================
+struct ScopedA10SharedPfxEnv {
+    bool prev_opt;
+    bool topo_overridden;
+    ScopedA10SharedPfxEnv() : prev_opt(g::metal::optimize()), topo_overridden(false) {
+        g::metal::set_optimize(true);
+        if (!md::hw_topo().is_apple10) {
+            md::MetalHwTopo a10 = md::hw_topo();
+            a10.is_apple10 = true;
+            if (a10.gpu_gen < 17) a10.gpu_gen = 17;
+            md::set_hw_topo_override_for_test(&a10);
+            topo_overridden = true;
+        }
+        p::metal_qsa_decode_shared_pfx_set_override(1);
+        p::set_qsa_tree_shared_pfx_for_test(1);
+    }
+    ~ScopedA10SharedPfxEnv() {
+        p::set_qsa_tree_shared_pfx_for_test(-1);
+        p::metal_qsa_decode_shared_pfx_set_override(-1);
+        if (topo_overridden) {
+            md::set_hw_topo_override_for_test(nullptr);
+        }
+        g::metal::set_optimize(prev_opt);
+    }
+};
+
+int test_qsa_tree_shared_pfx_score_parity(g::Stream s) {
+    int bad = 0;
+    auto expect = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("FAIL Test 6: %s\n", msg);
+            ++bad;
+        }
+    };
+
+    // ---- 6a) Toggle policy & env parser checks ----
+    {
+        p::set_qsa_tree_shared_pfx_for_test(-1);
+        const char* raw_env = std::getenv("STRATA_METAL_QSA_TREE_SHARED_PFX");
+        const bool expected_env = p::parse_qsa_tree_shared_pfx_env(raw_env);
+        if (!raw_env || !*raw_env) {
+            expect(!p::qsa_tree_shared_pfx_enabled(), "default OFF when STRATA_METAL_QSA_TREE_SHARED_PFX unset");
+        } else {
+            expect(p::qsa_tree_shared_pfx_enabled() == expected_env,
+                   "env-backed qsa_tree_shared_pfx_enabled() matches parser");
+        }
+
+        expect(!p::parse_qsa_tree_shared_pfx_env(nullptr), "env parser null -> false");
+        expect(!p::parse_qsa_tree_shared_pfx_env(""), "env parser empty -> false");
+        expect(!p::parse_qsa_tree_shared_pfx_env("0"), "env parser 0 -> false");
+        expect(!p::parse_qsa_tree_shared_pfx_env("false"), "env parser false -> false");
+        expect(!p::parse_qsa_tree_shared_pfx_env("off"), "env parser off -> false");
+        expect(!p::parse_qsa_tree_shared_pfx_env("no"), "env parser no -> false");
+        expect(!p::parse_qsa_tree_shared_pfx_env("2"), "env parser 2 -> false");
+        expect(!p::parse_qsa_tree_shared_pfx_env("bogus"), "env parser bogus -> false");
+        expect(p::parse_qsa_tree_shared_pfx_env("1"), "env parser 1 -> true");
+        expect(p::parse_qsa_tree_shared_pfx_env("true"), "env parser true -> true");
+        expect(p::parse_qsa_tree_shared_pfx_env("TRUE"), "env parser TRUE -> true");
+        expect(p::parse_qsa_tree_shared_pfx_env("on"), "env parser on -> true");
+        expect(p::parse_qsa_tree_shared_pfx_env("ON"), "env parser ON -> true");
+        expect(p::parse_qsa_tree_shared_pfx_env("yes"), "env parser yes -> true");
+        expect(p::parse_qsa_tree_shared_pfx_env("YES"), "env parser YES -> true");
+
+        p::set_qsa_tree_shared_pfx_for_test(1);
+        expect(p::qsa_tree_shared_pfx_enabled(), "override 1 enables toggle");
+        p::set_qsa_tree_shared_pfx_for_test(0);
+        expect(!p::qsa_tree_shared_pfx_enabled(), "override 0 disables toggle");
+        p::set_qsa_tree_shared_pfx_for_test(-1);
+        expect(p::qsa_tree_shared_pfx_enabled() == expected_env, "override -1 rolls back to env");
+
+        // Non-Apple10 stay-OFF check: even when both toggles are forced ON, prerequisite stays OFF on non-Apple10.
+        {
+            struct ScopedNonA10 {
+                md::MetalHwTopo non_a10;
+                ScopedNonA10() : non_a10(md::hw_topo()) {
+                    non_a10.is_apple10 = false;
+                    md::set_hw_topo_override_for_test(&non_a10);
+                    p::set_qsa_tree_shared_pfx_for_test(1);
+                    p::metal_qsa_decode_shared_pfx_set_override(1);
+                }
+                ~ScopedNonA10() {
+                    p::metal_qsa_decode_shared_pfx_set_override(-1);
+                    p::set_qsa_tree_shared_pfx_for_test(-1);
+                    md::set_hw_topo_override_for_test(nullptr);
+                }
+            } non_a10_guard;
+            expect(p::qsa_tree_shared_pfx_enabled(), "non-Apple10: tree toggle override=1 reads true");
+            expect(!p::metal_qsa_decode_shared_pfx_enabled(),
+                   "non-Apple10: decode shared_pfx prerequisite must stay OFF");
+        }
+    }
+
+    // ---- 6b) Pure descriptor builder positive & negative guard checks ----
+    {
+        alignas(16) uint8_t pfx_a[16]{};
+        alignas(16) uint8_t pfx_b[16]{};
+        alignas(16) uint8_t sfx_0[16]{};
+        alignas(16) uint8_t sfx_1[16]{};
+        alignas(16) uint8_t sfx_other[16]{};
+        long long dummy_at[128]{};
+        for (int i = 0; i < 64; ++i) {
+            dummy_at[2 * i] = 100 + i * 3;
+            dummy_at[2 * i + 1] = 200 + i * 3;
+        }
+        auto row_pos = [&](int g_idx) noexcept -> int64_t { return 500 + int64_t(g_idx) * 7; };
+
+        auto make_valid_tdesc = []() {
+            p::Q4TreeSeqsDesc td{};
+            td.n_seqs = 2;
+            td.first[0] = 0;
+            td.rows[0] = 4;
+            td.first[1] = 4;
+            td.rows[1] = 4;
+            return td;
+        };
+
+        const void* pools_base[64]{};
+        const void* pfx_base[64]{};
+        int32_t pfx_blks_base[64]{};
+        auto reset_arrays = [&](int off) {
+            for (int i = 0; i < 64; ++i) {
+                pools_base[i] = nullptr;
+                pfx_base[i] = nullptr;
+                pfx_blks_base[i] = 0;
+            }
+            for (int r = 0; r < 4; ++r) {
+                pools_base[off + r] = sfx_0;
+                pfx_base[off + r] = pfx_a;
+                pfx_blks_base[off + r] = 32;
+            }
+            for (int r = 4; r < 8; ++r) {
+                pools_base[off + r] = sfx_1;
+                pfx_base[off + r] = pfx_a;
+                pfx_blks_base[off + r] = 32;
+            }
+        };
+
+        // Positive check with non-zero off and g_off (2-seg CoW, at != nullptr)
+        {
+            const int off = 3;
+            const int g_off = 5;
+            reset_arrays(off);
+            const auto td = make_valid_tdesc();
+            p::QsaA10SharedPfxScoreDesc out{};
+            const bool ok = p::build_qsa_tree_shared_pfx_desc(
+                8, off, g_off, /*any_pfx=*/true, /*max_blocks_all=*/64, td,
+                pools_base, pfx_base, pfx_blks_base, row_pos, dummy_at, out);
+            expect(ok, "valid 2-seg CoW builder returns true");
+            expect(out.pfx_idx_pool == pfx_a && out.pfx_blocks == 32 && out.total_rows == 8 &&
+                       out.uniform_committed == 1 && out.n_segs == 2,
+                   "valid 2-seg CoW header fields");
+            expect(out.seg_first[0] == 0 && out.seg_rows[0] == 4 && out.sfx_idx_pool[0] == sfx_0 &&
+                       out.seg_at[0] == dummy_at + 2 * (g_off + 0) && out.seg_pos[0] == row_pos(g_off + 0),
+                   "valid 2-seg CoW seg 0 fields");
+            expect(out.seg_first[1] == 4 && out.seg_rows[1] == 4 && out.sfx_idx_pool[1] == sfx_1 &&
+                       out.seg_at[1] == dummy_at + 2 * (g_off + 4) && out.seg_pos[1] == row_pos(g_off + 4),
+                   "valid 2-seg CoW seg 1 fields");
+        }
+
+        // Positive check: !any_pfx (prefix-only shared pool, at == nullptr)
+        {
+            reset_arrays(0);
+            for (int r = 0; r < 8; ++r) pools_base[r] = pfx_a;
+            const auto td = make_valid_tdesc();
+            p::QsaA10SharedPfxScoreDesc out{};
+            const bool ok = p::build_qsa_tree_shared_pfx_desc(
+                8, 0, 0, /*any_pfx=*/false, /*max_blocks_all=*/48, td,
+                pools_base, nullptr, nullptr, row_pos, nullptr, out);
+            expect(ok, "valid !any_pfx builder returns true");
+            expect(out.pfx_idx_pool == pfx_a && out.pfx_blocks == 48 && out.uniform_committed == 1 &&
+                       out.sfx_idx_pool[0] == nullptr && out.sfx_idx_pool[1] == nullptr &&
+                       out.seg_at[0] == nullptr && out.seg_at[1] == nullptr,
+                   "valid !any_pfx fields");
+        }
+
+        // Positive check: any_pfx with max_blocks_all <= pfx_blocks allows null sfx_pool
+        {
+            reset_arrays(0);
+            for (int r = 0; r < 8; ++r) pools_base[r] = nullptr;
+            const auto td = make_valid_tdesc();
+            p::QsaA10SharedPfxScoreDesc out{};
+            expect(p::build_qsa_tree_shared_pfx_desc(8, 0, 0, true, 32, td,
+                                                     pools_base, pfx_base, pfx_blks_base, row_pos, dummy_at, out),
+                   "any_pfx with max_blocks <= pfx_blocks allows null sfx_pool");
+        }
+
+        // Negative guard cases
+        p::QsaA10SharedPfxScoreDesc out{};
+        reset_arrays(0);
+        {
+            auto td = make_valid_tdesc();
+            expect(!p::build_qsa_tree_shared_pfx_desc(1, 0, 0, true, 64, td, pools_base, pfx_base, pfx_blks_base, row_pos, dummy_at, out),
+                   "guard m < 2");
+            expect(!p::build_qsa_tree_shared_pfx_desc(33, 0, 0, true, 64, td, pools_base, pfx_base, pfx_blks_base, row_pos, dummy_at, out),
+                   "guard m > 32");
+            expect(!p::build_qsa_tree_shared_pfx_desc(8, 0, 0, true, 0, td, pools_base, pfx_base, pfx_blks_base, row_pos, dummy_at, out),
+                   "guard max_blocks_all <= 0");
+            expect(!p::build_qsa_tree_shared_pfx_desc(8, -1, 0, true, 64, td, pools_base, pfx_base, pfx_blks_base, row_pos, dummy_at, out),
+                   "guard off < 0");
+            expect(!p::build_qsa_tree_shared_pfx_desc(8, 0, -1, true, 64, td, pools_base, pfx_base, pfx_blks_base, row_pos, dummy_at, out),
+                   "guard g_off < 0");
+        }
+        {
+            p::Q4TreeSeqsDesc td{};
+            td.n_seqs = 1;
+            td.first[0] = 0;
+            td.rows[0] = 8;
+            expect(!p::build_qsa_tree_shared_pfx_desc(8, 0, 0, true, 64, td, pools_base, pfx_base, pfx_blks_base, row_pos, dummy_at, out),
+                   "guard n_seqs < 2");
+        }
+        {
+            p::Q4TreeSeqsDesc td{};
+            td.n_seqs = 17;
+            for (int i = 0; i < 17; ++i) {
+                td.first[i] = i;
+                td.rows[i] = 1;
+                pools_base[i] = sfx_0;
+                pfx_base[i] = pfx_a;
+                pfx_blks_base[i] = 32;
+            }
+            expect(!p::build_qsa_tree_shared_pfx_desc(17, 0, 0, true, 64, td, pools_base, pfx_base, pfx_blks_base, row_pos, dummy_at, out),
+                   "guard n_seqs > 16");
+        }
+        {
+            p::Q4TreeSeqsDesc td{};
+            td.n_seqs = 2;
+            td.first[0] = 0;
+            td.rows[0] = 17;
+            td.first[1] = 17;
+            td.rows[1] = 3;
+            for (int i = 0; i < 20; ++i) {
+                pools_base[i] = sfx_0;
+                pfx_base[i] = pfx_a;
+                pfx_blks_base[i] = 32;
+            }
+            expect(!p::build_qsa_tree_shared_pfx_desc(20, 0, 0, true, 64, td, pools_base, pfx_base, pfx_blks_base, row_pos, dummy_at, out),
+                   "guard s_rows > 16");
+        }
+        {
+            // Non-partitioning segments: gap, overlap, sum mismatch, negative first, zero rows
+            reset_arrays(0);
+            p::Q4TreeSeqsDesc td_gap{};
+            td_gap.n_seqs = 2; td_gap.first[0] = 0; td_gap.rows[0] = 3; td_gap.first[1] = 4; td_gap.rows[1] = 4;
+            expect(!p::build_qsa_tree_shared_pfx_desc(8, 0, 0, true, 64, td_gap, pools_base, pfx_base, pfx_blks_base, row_pos, dummy_at, out),
+                   "guard non-partitioning gap");
+
+            p::Q4TreeSeqsDesc td_ovl{};
+            td_ovl.n_seqs = 2; td_ovl.first[0] = 0; td_ovl.rows[0] = 4; td_ovl.first[1] = 3; td_ovl.rows[1] = 4;
+            expect(!p::build_qsa_tree_shared_pfx_desc(8, 0, 0, true, 64, td_ovl, pools_base, pfx_base, pfx_blks_base, row_pos, dummy_at, out),
+                   "guard non-partitioning overlap");
+
+            p::Q4TreeSeqsDesc td_oob{};
+            td_oob.n_seqs = 2; td_oob.first[0] = 0; td_oob.rows[0] = 4; td_oob.first[1] = 5; td_oob.rows[1] = 4;
+            expect(!p::build_qsa_tree_shared_pfx_desc(8, 0, 0, true, 64, td_oob, pools_base, pfx_base, pfx_blks_base, row_pos, dummy_at, out),
+                   "guard non-partitioning oob");
+
+            p::Q4TreeSeqsDesc td_neg{};
+            td_neg.n_seqs = 2; td_neg.first[0] = -1; td_neg.rows[0] = 4; td_neg.first[1] = 4; td_neg.rows[1] = 4;
+            expect(!p::build_qsa_tree_shared_pfx_desc(8, 0, 0, true, 64, td_neg, pools_base, pfx_base, pfx_blks_base, row_pos, dummy_at, out),
+                   "guard negative first");
+
+            p::Q4TreeSeqsDesc td_zero{};
+            td_zero.n_seqs = 2; td_zero.first[0] = 0; td_zero.rows[0] = 0; td_zero.first[1] = 0; td_zero.rows[1] = 8;
+            expect(!p::build_qsa_tree_shared_pfx_desc(8, 0, 0, true, 64, td_zero, pools_base, pfx_base, pfx_blks_base, row_pos, dummy_at, out),
+                   "guard s_rows < 1");
+        }
+        {
+            // Mismatched pfx_pool
+            reset_arrays(0);
+            pfx_base[5] = pfx_b;
+            auto td = make_valid_tdesc();
+            expect(!p::build_qsa_tree_shared_pfx_desc(8, 0, 0, true, 64, td, pools_base, pfx_base, pfx_blks_base, row_pos, dummy_at, out),
+                   "guard mismatched pfx_pool");
+        }
+        {
+            // Null pfx_pool
+            reset_arrays(0);
+            for (int r = 0; r < 8; ++r) pfx_base[r] = nullptr;
+            auto td = make_valid_tdesc();
+            expect(!p::build_qsa_tree_shared_pfx_desc(8, 0, 0, true, 64, td, pools_base, pfx_base, pfx_blks_base, row_pos, dummy_at, out),
+                   "guard null pfx_pool");
+        }
+        {
+            // Mismatched pfx_blocks & zero pfx_blocks
+            reset_arrays(0);
+            pfx_blks_base[5] = 33;
+            auto td = make_valid_tdesc();
+            expect(!p::build_qsa_tree_shared_pfx_desc(8, 0, 0, true, 64, td, pools_base, pfx_base, pfx_blks_base, row_pos, dummy_at, out),
+                   "guard mismatched pfx_blocks");
+            reset_arrays(0);
+            for (int r = 0; r < 8; ++r) pfx_blks_base[r] = 0;
+            expect(!p::build_qsa_tree_shared_pfx_desc(8, 0, 0, true, 64, td, pools_base, pfx_base, pfx_blks_base, row_pos, dummy_at, out),
+                   "guard zero pfx_blocks");
+        }
+        {
+            // Intra-segment mismatched sfx_pool
+            reset_arrays(0);
+            pools_base[5] = sfx_other;
+            auto td = make_valid_tdesc();
+            expect(!p::build_qsa_tree_shared_pfx_desc(8, 0, 0, true, 64, td, pools_base, pfx_base, pfx_blks_base, row_pos, dummy_at, out),
+                   "guard intra-seg mismatched sfx_pool");
+        }
+        {
+            // Missing sfx_pool when max_blocks_all > pfx_blocks
+            reset_arrays(0);
+            for (int r = 4; r < 8; ++r) pools_base[r] = nullptr;
+            auto td = make_valid_tdesc();
+            expect(!p::build_qsa_tree_shared_pfx_desc(8, 0, 0, true, 64, td, pools_base, pfx_base, pfx_blks_base, row_pos, dummy_at, out),
+                   "guard missing sfx_pool when max_blocks > pfx_blocks");
+        }
+        {
+            // !any_pfx mismatched pool & null pool
+            reset_arrays(0);
+            for (int r = 0; r < 8; ++r) pools_base[r] = pfx_a;
+            pools_base[4] = pfx_b;
+            auto td = make_valid_tdesc();
+            expect(!p::build_qsa_tree_shared_pfx_desc(8, 0, 0, false, 64, td, pools_base, nullptr, nullptr, row_pos, dummy_at, out),
+                   "guard !any_pfx mismatched pool");
+            for (int r = 0; r < 8; ++r) pools_base[r] = nullptr;
+            expect(!p::build_qsa_tree_shared_pfx_desc(8, 0, 0, false, 64, td, pools_base, nullptr, nullptr, row_pos, dummy_at, out),
+                   "guard !any_pfx null pool");
+        }
+    }
+
+    // ---- 6c) Live Metal GPU parity (M=4 B=16, M={7,8,6,7} B=28, and unaligned/dynamic-d_at boundary suite) ----
+    if (!md::qsa_a10_shared_pfx_ready()) {
+        std::printf("  [Test 6c] SKIP: Metal 4 MPP shared-prefix pipeline unavailable on this host\n");
+    } else {
+        ScopedA10SharedPfxEnv a10_guard;
+        if (!p::metal_qsa_decode_shared_pfx_enabled()) {
+            std::printf("FAIL Test 6: metal_qsa_decode_shared_pfx_enabled() remained false under Apple10 override\n");
+            ++bad;
+        } else {
+            std::mt19937 rng(20263219u);
+            struct ShapeCase {
+                const char* name;
+                int idx_heads;
+                std::vector<p::PolyTreeSpec> trees;
+            };
+            const std::vector<ShapeCase> shapes = {
+                {
+                    "M4_B16",
+                    4,
+                    {
+                        make_tree({-1, 0, 1, 0}),
+                        make_tree({-1, 0, 1, 2}),
+                        make_tree({-1, 0, 1, 1}),
+                        make_tree({-1, 0, 0, 2}),
+                    },
+                },
+                {
+                    "M7867_B28",
+                    16,
+                    {
+                        make_tree({-1, 0, 1, 2, 1, 4, 0}),
+                        make_tree({-1, 0, 1, 2, 3, 1, 5, 0}),
+                        make_tree({-1, 0, 1, 2, 1, 0}),
+                        make_tree({-1, 0, 1, 2, 0, 4, 5}),
+                    },
+                },
+            };
+
+            constexpr int n_seqs = 4;
+            constexpr int idx_dim = 128;
+            constexpr int idx_block = 4;
+            constexpr int idx_ring = 128;
+            constexpr int n_rot = 64;
+            constexpr int sections = 1;
+            constexpr float theta_scale = 0.85f;
+            constexpr float eps = 1e-6f;
+
+            for (const auto& sh : shapes) {
+                int first[n_seqs]{};
+                int rows[n_seqs]{};
+                int total_rows = 0;
+                for (int si = 0; si < n_seqs; ++si) {
+                    bad += verify_tree_spec(sh.trees[size_t(si)], 8, 2, sh.name);
+                    first[si] = total_rows;
+                    rows[si] = int(sh.trees[size_t(si)].n);
+                    total_rows += rows[si];
+                }
+                Buffer d_trees(size_t(n_seqs) * sizeof(p::PolyTreeSpec));
+                d_trees.put(sh.trees.data(), size_t(n_seqs) * sizeof(p::PolyTreeSpec));
+
+                for (bool f16_idx : {true, false}) {
+                    for (bool any_pfx : {true, false}) {
+                        const int pfx_blocks = 128;
+                        const int sfx_blocks = any_pfx ? 64 : 0;
+                        const int max_blocks = pfx_blocks + sfx_blocks;
+                        const int score_stride = (max_blocks + 3) & ~3;
+
+                        // Straddle idx_block=4 boundaries so speculative blocks [n_comm, nv) are exercised,
+                        // and in 2-seg CoW include seq 0 right on the pfx boundary (n_comm == pfx_blocks).
+                        const int64_t pos0_cow[n_seqs] = {512, 575, 638, 701};
+                        const int64_t pos0_pfx[n_seqs] = {254, 319, 381, 445};
+                        const int64_t* pos0 = any_pfx ? pos0_cow : pos0_pfx;
+                        const int64_t turn0[n_seqs] = {
+                            pos0[0] + 16, pos0[1] + 16, pos0[2] + 16, pos0[3] + 16
+                        };
+
+                        std::vector<long long> h_at(size_t(total_rows) * 2ULL, 0);
+                        std::vector<int64_t> row_pos_vec(size_t(total_rows), 0);
+                        p::Q4TreeSeqsDesc desc{};
+                        desc.n_seqs = n_seqs;
+                        desc.d_trees = d_trees.as<p::PolyTreeSpec>();
+                        for (int si = 0; si < n_seqs; ++si) {
+                            desc.first[si] = first[si];
+                            desc.rows[si] = rows[si];
+                            desc.tree_idx[si] = si;
+                            for (int u = 0; u < rows[si]; ++u) {
+                                const int r = first[si] + u;
+                                const int dep = int(sh.trees[size_t(si)].depth[u]);
+                                row_pos_vec[size_t(r)] = pos0[si] + dep;
+                                h_at[size_t(2 * r + 0)] = pos0[si] + dep;
+                                h_at[size_t(2 * r + 1)] = turn0[si] + dep;
+                            }
+                        }
+                        Buffer d_at(size_t(total_rows) * 16ULL);
+                        d_at.put(h_at.data(), size_t(total_rows) * 16ULL);
+                        desc.at = d_at.as<long long>();
+
+                        auto h_wnorm = rand_vec(idx_dim, rng, 0.7f, 1.3f);
+                        auto h_kraw = rand_vec(size_t(total_rows) * idx_dim, rng, -0.5f, 0.5f);
+                        auto h_iq = rand_vec(size_t(total_rows) * size_t(sh.idx_heads) * idx_dim, rng, -0.45f, 0.45f);
+                        auto h_pfx_pool = rand_vec(size_t(pfx_blocks) * idx_dim, rng, -0.5f, 0.5f);
+                        auto d_pfx_pool = upload_idx_pool(h_pfx_pool, f16_idx);
+
+                        std::vector<std::vector<float>> h_rings(n_seqs), h_sfx_pools(n_seqs);
+                        std::vector<std::unique_ptr<Buffer>> d_rings, d_sfx_pools;
+                        const float* ring_ptrs[n_seqs]{};
+                        for (int si = 0; si < n_seqs; ++si) {
+                            h_rings[size_t(si)] = rand_vec(size_t(idx_ring) * idx_dim, rng, -0.5f, 0.5f);
+                            d_rings.push_back(std::make_unique<Buffer>(h_rings[size_t(si)]));
+                            ring_ptrs[si] = d_rings.back()->as();
+                            if (any_pfx) {
+                                h_sfx_pools[size_t(si)] = rand_vec(size_t(sfx_blocks) * idx_dim, rng, -0.5f, 0.5f);
+                                d_sfx_pools.push_back(upload_idx_pool(h_sfx_pools[size_t(si)], f16_idx));
+                            }
+                        }
+
+                        Buffer d_wnorm(h_wnorm), d_kraw(h_kraw), d_iq(h_iq);
+                        Buffer d_ro_kraw(size_t(total_rows) * idx_dim * 4ULL);
+                        Buffer d_spec_pool(size_t(total_rows) * idx_dim * 4ULL);
+                        ck(g::memset_async(d_spec_pool.ptr, 0, size_t(total_rows) * idx_dim * 4ULL, s));
+                        p::q4_tree_idx_stash_pool_seqs(d_kraw.as(), d_wnorm.as(), ring_ptrs, d_ro_kraw.as(),
+                                                       d_spec_pool.as(), desc, idx_dim, idx_block, n_rot,
+                                                       theta_scale, sections, total_rows, eps, s);
+                        ck(g::stream_synchronize(s));
+
+                        const void* pools_raw[p::QsaA10SharedPfxScoreDesc::kMaxRows]{};
+                        const void* pfx_pools_raw[p::QsaA10SharedPfxScoreDesc::kMaxRows]{};
+                        int32_t pfx_blocks_row[p::QsaA10SharedPfxScoreDesc::kMaxRows]{};
+                        for (int si = 0; si < n_seqs; ++si) {
+                            for (int u = 0; u < rows[si]; ++u) {
+                                const int r = first[si] + u;
+                                if (any_pfx) {
+                                    pools_raw[r] = d_sfx_pools[size_t(si)]->ptr;
+                                    pfx_pools_raw[r] = d_pfx_pool->ptr;
+                                    pfx_blocks_row[r] = pfx_blocks;
+                                } else {
+                                    pools_raw[r] = d_pfx_pool->ptr;
+                                    pfx_pools_raw[r] = nullptr;
+                                    pfx_blocks_row[r] = 0;
+                                }
+                            }
+                        }
+
+                        p::QsaA10SharedPfxScoreDesc t_desc{};
+                        const bool built = p::build_qsa_tree_shared_pfx_desc(
+                            total_rows, 0, 0, any_pfx, max_blocks, desc,
+                            pools_raw, pfx_pools_raw, pfx_blocks_row,
+                            [&](int idx) noexcept { return row_pos_vec[size_t(idx)]; },
+                            d_at.as<long long>(), t_desc);
+                        if (!built) {
+                            std::printf("FAIL Test 6 (%s f16=%d cow=%d): build_qsa_tree_shared_pfx_desc returned false\n",
+                                        sh.name, int(f16_idx), int(any_pfx));
+                            ++bad;
+                            continue;
+                        }
+
+                        const size_t sc_bytes = size_t(total_rows) * size_t(score_stride) * sizeof(float);
+                        Buffer d_score_a(sc_bytes), d_score_b(sc_bytes);
+                        ck(g::memset_async(d_score_a.ptr, 0xFF, sc_bytes, s));
+                        ck(g::memset_async(d_score_b.ptr, 0xFF, sc_bytes, s));
+                        ck(g::stream_synchronize(s));
+
+                        // Path A: shared-prefix score + spec overlay
+                        const uint64_t disp_a0 = g::metal::stats().dispatches;
+                        const bool ok_a = p::q4_qsa_a10_score_shared_pfx(
+                            d_iq.as(), t_desc, d_score_a.as(), score_stride, max_blocks,
+                            sh.idx_heads, idx_dim, idx_block, f16_idx, s);
+                        const uint64_t disp_a = g::metal::stats().dispatches - disp_a0;
+                        p::q4_tree_qsa_score_spec_seqs(d_iq.as(), d_spec_pool.as(), d_score_a.as(), desc,
+                                                       score_stride, max_blocks, sh.idx_heads, idx_dim,
+                                                       idx_block, total_rows, s);
+                        ck(g::stream_synchronize(s));
+
+                        // Path B: per-seq q4_qsa_score[_f16](uniform_committed=true) + spec overlay
+                        const uint64_t disp_b0 = g::metal::stats().dispatches;
+                        for (int si = 0; si < n_seqs; ++si) {
+                            p::QsaKv2Seg g_pfx{};
+                            if (any_pfx) {
+                                g_pfx.idx_pool = d_pfx_pool->ptr;
+                                g_pfx.pfx_blocks = pfx_blocks;
+                            }
+                            const p::QsaKv2Seg* pfx_ptr = any_pfx ? &g_pfx : nullptr;
+                            const void* pool_ptr = any_pfx ? d_sfx_pools[size_t(si)]->ptr : d_pfx_pool->ptr;
+                            if (f16_idx) {
+                                p::q4_qsa_score_f16(d_iq.as() + size_t(first[si]) * size_t(sh.idx_heads) * idx_dim,
+                                                    static_cast<const uint16_t*>(pool_ptr),
+                                                    d_score_b.as() + size_t(first[si]) * size_t(score_stride),
+                                                    score_stride, max_blocks, sh.idx_heads, idx_dim, idx_block,
+                                                    pos0[si], rows[si], s, d_at.as<long long>() + size_t(2 * first[si]),
+                                                    pfx_ptr, /*uniform_committed=*/true);
+                            } else {
+                                p::q4_qsa_score(d_iq.as() + size_t(first[si]) * size_t(sh.idx_heads) * idx_dim,
+                                                static_cast<const float*>(pool_ptr),
+                                                d_score_b.as() + size_t(first[si]) * size_t(score_stride),
+                                                score_stride, max_blocks, sh.idx_heads, idx_dim, idx_block,
+                                                pos0[si], rows[si], s, d_at.as<long long>() + size_t(2 * first[si]),
+                                                pfx_ptr, /*uniform_committed=*/true);
+                            }
+                        }
+                        const uint64_t disp_b = g::metal::stats().dispatches - disp_b0;
+                        p::q4_tree_qsa_score_spec_seqs(d_iq.as(), d_spec_pool.as(), d_score_b.as(), desc,
+                                                       score_stride, max_blocks, sh.idx_heads, idx_dim,
+                                                       idx_block, total_rows, s);
+                        ck(g::stream_synchronize(s));
+
+                        const uint64_t exp_disp_a = any_pfx ? 2ULL : 1ULL;
+                        if (!ok_a || disp_a != exp_disp_a || disp_b != uint64_t(n_seqs)) {
+                            std::printf("FAIL Test 6 (%s f16=%d cow=%d): ok_a=%d disp_a=%llu (exp %llu) disp_b=%llu (exp %d)\n",
+                                        sh.name, int(f16_idx), int(any_pfx), int(ok_a),
+                                        (unsigned long long) disp_a, (unsigned long long) exp_disp_a,
+                                        (unsigned long long) disp_b, n_seqs);
+                            ++bad;
+                            continue;
+                        }
+
+                        auto got_a = d_score_a.read(size_t(total_rows) * size_t(score_stride));
+                        auto got_b = d_score_b.read(size_t(total_rows) * size_t(score_stride));
+                        auto got_spec = d_spec_pool.read(size_t(total_rows) * idx_dim);
+                        const double inv_sqrt_d = 1.0 / std::sqrt(double(idx_dim));
+                        float max_abs_diff = 0.0f;
+                        float max_cpu_diff = 0.0f;
+                        float max_score_val = 0.0f;
+                        int n_spec_checked = 0;
+                        int mask_err = 0;
+                        int nonfin_err = 0;
+                        for (int si = 0; si < n_seqs; ++si) {
+                            const auto& ts = sh.trees[size_t(si)];
+                            const int n_comm = int(pos0[si] / idx_block);
+                            for (int u = 0; u < rows[si]; ++u) {
+                                const int r = first[si] + u;
+                                const int dep = int(ts.depth[u]);
+                                const int nv = int((pos0[si] + dep + 1) / idx_block);
+                                for (int b = 0; b < max_blocks; ++b) {
+                                    const float va = got_a[size_t(r) * size_t(score_stride) + size_t(b)];
+                                    const float vb = got_b[size_t(r) * size_t(score_stride) + size_t(b)];
+                                    const bool a_ninf = (std::isinf(va) && va < 0.0f);
+                                    const bool b_ninf = (std::isinf(vb) && vb < 0.0f);
+                                    const bool exp_ninf = (b >= nv);
+                                    if (a_ninf != exp_ninf || b_ninf != exp_ninf || a_ninf != b_ninf) {
+                                        if (mask_err < 4) {
+                                            std::printf("FAIL Test 6 (%s f16=%d cow=%d) mask r=%d b=%d va=%g vb=%g exp_ninf=%d\n",
+                                                        sh.name, int(f16_idx), int(any_pfx), r, b, va, vb, int(exp_ninf));
+                                        }
+                                        ++mask_err;
+                                        continue;
+                                    }
+                                    if (!exp_ninf) {
+                                        if (!std::isfinite(va) || !std::isfinite(vb)) {
+                                            ++nonfin_err;
+                                            continue;
+                                        }
+                                        max_abs_diff = std::max(max_abs_diff, std::fabs(va - vb));
+                                        max_score_val = std::max(max_score_val, va);
+
+                                        const float* kb = nullptr;
+                                        if (b < n_comm) {
+                                            if (any_pfx && b >= pfx_blocks) {
+                                                kb = h_sfx_pools[size_t(si)].data() + size_t(b - pfx_blocks) * idx_dim;
+                                            } else {
+                                                kb = h_pfx_pool.data() + size_t(b) * idx_dim;
+                                            }
+                                        } else {
+                                            const int d_end = (b + 1) * idx_block - 1 - int(pos0[si]);
+                                            kb = got_spec.data() + size_t(first[si] + int(ts.anc[u][d_end])) * idx_dim;
+                                            ++n_spec_checked;
+                                        }
+                                        double tot = 0.0;
+                                        for (int h = 0; h < sh.idx_heads; ++h) {
+                                            const float* qh = h_iq.data() + (size_t(r) * size_t(sh.idx_heads) + size_t(h)) * idx_dim;
+                                            double dot = 0.0;
+                                            for (int d = 0; d < idx_dim; ++d) dot += double(qh[d]) * double(kb[d]);
+                                            if (dot > 0.0) tot += dot;
+                                        }
+                                        const float cpu_ref = float(tot * inv_sqrt_d);
+                                        max_cpu_diff = std::max(max_cpu_diff, std::fabs(va - cpu_ref));
+                                    }
+                                }
+                            }
+                        }
+                        const float tol = f16_idx ? 1e-2f : 1e-3f;
+                        const float cpu_tol = 2e-2f;
+                        if (mask_err > 0 || nonfin_err > 0 || max_abs_diff > tol ||
+                            max_cpu_diff > cpu_tol || max_score_val <= 0.1f || n_spec_checked <= 0) {
+                            std::printf("FAIL Test 6 (%s f16=%d cow=%d): mask_err=%d nonfin=%d max_abs=%g (tol=%g) cpu_diff=%g max_val=%g n_spec=%d\n",
+                                        sh.name, int(f16_idx), int(any_pfx), mask_err, nonfin_err,
+                                        max_abs_diff, tol, max_cpu_diff, max_score_val, n_spec_checked);
+                            ++bad;
+                        } else {
+                            std::printf("  Test 6 %s (%s, %s): max_abs=%g cpu_diff=%g max_val=%.3f n_spec=%d disp=%llu vs %llu (OK)\n",
+                                        sh.name, f16_idx ? "f16idx" : "f32idx",
+                                        any_pfx ? "2seg-cow" : "pfx-only",
+                                        max_abs_diff, max_cpu_diff, max_score_val, n_spec_checked,
+                                        (unsigned long long) disp_a, (unsigned long long) disp_b);
+                        }
+                    }
+                }
+            }
+
+            // ---- 6c-ext) Unaligned blocks (67/101), padded score_stride (128), non-zero off/g_off,
+            //              dynamic d_at overriding stale seg_pos, short-prompt n_comm==0, and mixed <pfx/>pfx ----
+            {
+                const std::vector<p::PolyTreeSpec> btrees = {
+                    make_tree({-1, 0, 1, 2, 0}),       // M=5, depth up to 3 (completes block 0 from pos0=2)
+                    make_tree({-1, 0, 1, 2, 1, 0}),    // M=6, 2 forks
+                    make_tree({-1, 0, 1, 2}),          // M=4, linear depth 3 (completes block 67 from pos0=268)
+                    make_tree({-1, 0, 1, 2, 0, 4}),    // M=6, root fork + side chain
+                };
+                constexpr int b_idx_heads = 4;
+                constexpr int b_pfx_blocks = 67;
+                constexpr int b_max_blocks = 101;
+                constexpr int b_score_stride = 128;
+                constexpr int b_off = 3;
+                constexpr int b_g_off = 5;
+                // seq 0: pos0=2 (n_comm=0 < idx_block), seq 1: pos0=131 (n_comm=32 < pfx_blocks=67),
+                // seq 2: pos0=268 (n_comm=67 == pfx_blocks), seq 3: pos0=357 (n_comm=89 > pfx_blocks).
+                const int64_t b_pos0[n_seqs] = {2, 131, 268, 357};
+                const int64_t b_turn0[n_seqs] = {2, 131, 268, 357};
+
+                int first[n_seqs]{};
+                int rows[n_seqs]{};
+                int total_rows = 0;
+                for (int si = 0; si < n_seqs; ++si) {
+                    bad += verify_tree_spec(btrees[size_t(si)], 8, 2, "UNALIGNED_BND");
+                    first[si] = total_rows;
+                    rows[si] = int(btrees[size_t(si)].n);
+                    total_rows += rows[si];
+                }
+                Buffer d_trees(size_t(n_seqs) * sizeof(p::PolyTreeSpec));
+                d_trees.put(btrees.data(), size_t(n_seqs) * sizeof(p::PolyTreeSpec));
+
+                for (bool f16_idx : {true, false}) {
+                    for (bool any_pfx : {true, false}) {
+                        const int pfx_blocks = any_pfx ? b_pfx_blocks : b_max_blocks;
+                        const int sfx_blocks = any_pfx ? (b_max_blocks - b_pfx_blocks) : 0;
+                        const int padded_rows = b_g_off + total_rows;
+
+                        // Pad leading b_g_off rows of d_at, d_iq, d_kraw, d_spec_pool with bogus sentinels,
+                        // and fill host row_pos_vec with deliberately stale (+64 tokens = +16 blocks) positions
+                        // so any kernel reading seg_pos instead of live d_at immediately fails mask/value parity.
+                        std::vector<long long> h_at(size_t(padded_rows) * 2ULL, 999999LL);
+                        std::vector<int64_t> stale_row_pos(size_t(padded_rows), 999999LL);
+                        p::Q4TreeSeqsDesc desc{};
+                        desc.n_seqs = n_seqs;
+                        desc.d_trees = d_trees.as<p::PolyTreeSpec>();
+                        for (int si = 0; si < n_seqs; ++si) {
+                            desc.first[si] = first[si];
+                            desc.rows[si] = rows[si];
+                            desc.tree_idx[si] = si;
+                            for (int u = 0; u < rows[si]; ++u) {
+                                const int r = first[si] + u;
+                                const int gr = b_g_off + r;
+                                const int dep = int(btrees[size_t(si)].depth[u]);
+                                stale_row_pos[size_t(gr)] = b_pos0[si] + dep + 64;
+                                h_at[size_t(2 * gr + 0)] = b_pos0[si] + dep;
+                                h_at[size_t(2 * gr + 1)] = b_turn0[si] + dep;
+                            }
+                        }
+                        Buffer d_at(size_t(padded_rows) * 16ULL);
+                        d_at.put(h_at.data(), size_t(padded_rows) * 16ULL);
+                        desc.at = d_at.as<long long>() + 2 * b_g_off;
+
+                        auto h_wnorm = rand_vec(idx_dim, rng, 0.7f, 1.3f);
+                        auto h_kraw = rand_vec(size_t(total_rows) * idx_dim, rng, -0.5f, 0.5f);
+                        auto h_iq_pad = rand_vec(size_t(padded_rows) * size_t(b_idx_heads) * idx_dim, rng, -0.45f, 0.45f);
+                        auto h_pfx_pool = rand_vec(size_t(pfx_blocks) * idx_dim, rng, -0.5f, 0.5f);
+                        auto d_pfx_pool = upload_idx_pool(h_pfx_pool, f16_idx);
+
+                        std::vector<std::vector<float>> h_rings(n_seqs), h_sfx_pools(n_seqs);
+                        std::vector<std::unique_ptr<Buffer>> d_rings, d_sfx_pools;
+                        const float* ring_ptrs[n_seqs]{};
+                        for (int si = 0; si < n_seqs; ++si) {
+                            h_rings[size_t(si)] = rand_vec(size_t(idx_ring) * idx_dim, rng, -0.5f, 0.5f);
+                            d_rings.push_back(std::make_unique<Buffer>(h_rings[size_t(si)]));
+                            ring_ptrs[si] = d_rings.back()->as();
+                            if (any_pfx) {
+                                h_sfx_pools[size_t(si)] = rand_vec(size_t(sfx_blocks) * idx_dim, rng, -0.5f, 0.5f);
+                                d_sfx_pools.push_back(upload_idx_pool(h_sfx_pools[size_t(si)], f16_idx));
+                            }
+                        }
+
+                        Buffer d_wnorm(h_wnorm), d_kraw(h_kraw), d_iq_pad(h_iq_pad);
+                        Buffer d_ro_kraw(size_t(total_rows) * idx_dim * 4ULL);
+                        Buffer d_spec_pool(size_t(total_rows) * idx_dim * 4ULL);
+                        ck(g::memset_async(d_spec_pool.ptr, 0, size_t(total_rows) * idx_dim * 4ULL, s));
+                        p::q4_tree_idx_stash_pool_seqs(d_kraw.as(), d_wnorm.as(), ring_ptrs, d_ro_kraw.as(),
+                                                       d_spec_pool.as(), desc, idx_dim, idx_block, n_rot,
+                                                       theta_scale, sections, total_rows, eps, s);
+                        ck(g::stream_synchronize(s));
+
+                        // Populate pools_raw / pfx_pools_raw / pfx_blocks_row starting at non-zero b_off;
+                        // poison [0, b_off) to catch any off-indexing bug.
+                        alignas(16) uint8_t bogus_pool[16]{};
+                        const void* pools_raw[32]{};
+                        const void* pfx_pools_raw[32]{};
+                        int32_t pfx_blocks_row[32]{};
+                        for (int i = 0; i < b_off; ++i) {
+                            pools_raw[i] = bogus_pool;
+                            pfx_pools_raw[i] = bogus_pool;
+                            pfx_blocks_row[i] = 999;
+                        }
+                        for (int si = 0; si < n_seqs; ++si) {
+                            for (int u = 0; u < rows[si]; ++u) {
+                                const int r = first[si] + u;
+                                if (any_pfx) {
+                                    pools_raw[b_off + r] = d_sfx_pools[size_t(si)]->ptr;
+                                    pfx_pools_raw[b_off + r] = d_pfx_pool->ptr;
+                                    pfx_blocks_row[b_off + r] = b_pfx_blocks;
+                                } else {
+                                    pools_raw[b_off + r] = d_pfx_pool->ptr;
+                                    pfx_pools_raw[b_off + r] = nullptr;
+                                    pfx_blocks_row[b_off + r] = 0;
+                                }
+                            }
+                        }
+
+                        p::QsaA10SharedPfxScoreDesc t_desc{};
+                        const bool built = p::build_qsa_tree_shared_pfx_desc(
+                            total_rows, b_off, b_g_off, any_pfx, b_max_blocks, desc,
+                            pools_raw, pfx_pools_raw, pfx_blocks_row,
+                            [&](int idx) noexcept { return stale_row_pos[size_t(idx)]; },
+                            d_at.as<long long>(), t_desc);
+                        if (!built) {
+                            std::printf("FAIL Test 6 (UNALIGNED_BND f16=%d cow=%d): build_qsa_tree_shared_pfx_desc returned false\n",
+                                        int(f16_idx), int(any_pfx));
+                            ++bad;
+                            continue;
+                        }
+
+                        const size_t iq_row_f = size_t(b_idx_heads) * idx_dim;
+                        const float* d_iq_slice = d_iq_pad.as() + size_t(b_g_off) * iq_row_f;
+                        const size_t sc_bytes = size_t(total_rows) * size_t(b_score_stride) * sizeof(float);
+                        Buffer d_score_a(sc_bytes), d_score_b(sc_bytes);
+                        ck(g::memset_async(d_score_a.ptr, 0x5A, sc_bytes, s));
+                        ck(g::memset_async(d_score_b.ptr, 0x5A, sc_bytes, s));
+                        ck(g::stream_synchronize(s));
+
+                        // Path A: shared-prefix score + spec overlay
+                        const uint64_t disp_a0 = g::metal::stats().dispatches;
+                        const bool ok_a = p::q4_qsa_a10_score_shared_pfx(
+                            d_iq_slice, t_desc, d_score_a.as(), b_score_stride, b_max_blocks,
+                            b_idx_heads, idx_dim, idx_block, f16_idx, s);
+                        const uint64_t disp_a = g::metal::stats().dispatches - disp_a0;
+                        p::q4_tree_qsa_score_spec_seqs(d_iq_slice, d_spec_pool.as(), d_score_a.as(), desc,
+                                                       b_score_stride, b_max_blocks, b_idx_heads, idx_dim,
+                                                       idx_block, total_rows, s);
+                        ck(g::stream_synchronize(s));
+
+                        // Path B: per-seq q4_qsa_score[_f16] with same stale host pos and live d_at + spec overlay
+                        const uint64_t disp_b0 = g::metal::stats().dispatches;
+                        for (int si = 0; si < n_seqs; ++si) {
+                            p::QsaKv2Seg g_pfx{};
+                            if (any_pfx) {
+                                g_pfx.idx_pool = d_pfx_pool->ptr;
+                                g_pfx.pfx_blocks = b_pfx_blocks;
+                            }
+                            const p::QsaKv2Seg* pfx_ptr = any_pfx ? &g_pfx : nullptr;
+                            const void* pool_ptr = any_pfx ? d_sfx_pools[size_t(si)]->ptr : d_pfx_pool->ptr;
+                            const long long* seg_at_ptr = d_at.as<long long>() + size_t(2 * (b_g_off + first[si]));
+                            const int64_t stale_pos = stale_row_pos[size_t(b_g_off + first[si])];
+                            if (f16_idx) {
+                                p::q4_qsa_score_f16(d_iq_slice + size_t(first[si]) * iq_row_f,
+                                                    static_cast<const uint16_t*>(pool_ptr),
+                                                    d_score_b.as() + size_t(first[si]) * size_t(b_score_stride),
+                                                    b_score_stride, b_max_blocks, b_idx_heads, idx_dim, idx_block,
+                                                    stale_pos, rows[si], s, seg_at_ptr,
+                                                    pfx_ptr, /*uniform_committed=*/true);
+                            } else {
+                                p::q4_qsa_score(d_iq_slice + size_t(first[si]) * iq_row_f,
+                                                static_cast<const float*>(pool_ptr),
+                                                d_score_b.as() + size_t(first[si]) * size_t(b_score_stride),
+                                                b_score_stride, b_max_blocks, b_idx_heads, idx_dim, idx_block,
+                                                stale_pos, rows[si], s, seg_at_ptr,
+                                                pfx_ptr, /*uniform_committed=*/true);
+                            }
+                        }
+                        const uint64_t disp_b = g::metal::stats().dispatches - disp_b0;
+                        p::q4_tree_qsa_score_spec_seqs(d_iq_slice, d_spec_pool.as(), d_score_b.as(), desc,
+                                                       b_score_stride, b_max_blocks, b_idx_heads, idx_dim,
+                                                       idx_block, total_rows, s);
+                        ck(g::stream_synchronize(s));
+
+                        const uint64_t exp_disp_a = any_pfx ? 2ULL : 1ULL;
+                        if (!ok_a || disp_a != exp_disp_a || disp_b != uint64_t(n_seqs)) {
+                            std::printf("FAIL Test 6 (UNALIGNED_BND f16=%d cow=%d): ok_a=%d disp_a=%llu (exp %llu) disp_b=%llu (exp %d)\n",
+                                        int(f16_idx), int(any_pfx), int(ok_a),
+                                        (unsigned long long) disp_a, (unsigned long long) exp_disp_a,
+                                        (unsigned long long) disp_b, n_seqs);
+                            ++bad;
+                            continue;
+                        }
+
+                        auto got_a = d_score_a.read(size_t(total_rows) * size_t(b_score_stride));
+                        auto got_b = d_score_b.read(size_t(total_rows) * size_t(b_score_stride));
+                        auto got_spec = d_spec_pool.read(size_t(total_rows) * idx_dim);
+                        const double inv_sqrt_d = 1.0 / std::sqrt(double(idx_dim));
+                        float max_abs_diff = 0.0f;
+                        float max_cpu_diff = 0.0f;
+                        float max_score_val = 0.0f;
+                        int n_spec_checked = 0;
+                        int mask_err = 0;
+                        int nonfin_err = 0;
+                        int pad_err = 0;
+                        for (int si = 0; si < n_seqs; ++si) {
+                            const auto& ts = btrees[size_t(si)];
+                            const int n_comm = int(b_pos0[si] / idx_block);
+                            for (int u = 0; u < rows[si]; ++u) {
+                                const int r = first[si] + u;
+                                const int gr = b_g_off + r;
+                                const int dep = int(ts.depth[u]);
+                                const int nv = int((b_pos0[si] + dep + 1) / idx_block);
+                                for (int b = 0; b < b_max_blocks; ++b) {
+                                    const float va = got_a[size_t(r) * size_t(b_score_stride) + size_t(b)];
+                                    const float vb = got_b[size_t(r) * size_t(b_score_stride) + size_t(b)];
+                                    const bool a_ninf = (std::isinf(va) && va < 0.0f);
+                                    const bool b_ninf = (std::isinf(vb) && vb < 0.0f);
+                                    const bool exp_ninf = (b >= nv);
+                                    if (a_ninf != exp_ninf || b_ninf != exp_ninf || a_ninf != b_ninf) {
+                                        if (mask_err < 4) {
+                                            std::printf("FAIL Test 6 (UNALIGNED_BND f16=%d cow=%d) mask r=%d b=%d va=%g vb=%g exp_ninf=%d\n",
+                                                        int(f16_idx), int(any_pfx), r, b, va, vb, int(exp_ninf));
+                                        }
+                                        ++mask_err;
+                                        continue;
+                                    }
+                                    if (!exp_ninf) {
+                                        if (!std::isfinite(va) || !std::isfinite(vb)) {
+                                            ++nonfin_err;
+                                            continue;
+                                        }
+                                        max_abs_diff = std::max(max_abs_diff, std::fabs(va - vb));
+                                        max_score_val = std::max(max_score_val, va);
+
+                                        const float* kb = nullptr;
+                                        if (b < n_comm) {
+                                            if (any_pfx && b >= b_pfx_blocks) {
+                                                kb = h_sfx_pools[size_t(si)].data() + size_t(b - b_pfx_blocks) * idx_dim;
+                                            } else {
+                                                kb = h_pfx_pool.data() + size_t(b) * idx_dim;
+                                            }
+                                        } else {
+                                            const int d_end = (b + 1) * idx_block - 1 - int(b_pos0[si]);
+                                            kb = got_spec.data() + size_t(first[si] + int(ts.anc[u][d_end])) * idx_dim;
+                                            ++n_spec_checked;
+                                        }
+                                        double tot = 0.0;
+                                        for (int h = 0; h < b_idx_heads; ++h) {
+                                            const float* qh = h_iq_pad.data() +
+                                                              (size_t(gr) * size_t(b_idx_heads) + size_t(h)) * idx_dim;
+                                            double dot = 0.0;
+                                            for (int d = 0; d < idx_dim; ++d) dot += double(qh[d]) * double(kb[d]);
+                                            if (dot > 0.0) tot += dot;
+                                        }
+                                        const float cpu_ref = float(tot * inv_sqrt_d);
+                                        max_cpu_diff = std::max(max_cpu_diff, std::fabs(va - cpu_ref));
+                                    }
+                                }
+                                // Padding columns [b_max_blocks, b_score_stride) must remain untouched at 0x5A5A5A5A.
+                                for (int b = b_max_blocks; b < b_score_stride; ++b) {
+                                    uint32_t bits_a = 0u, bits_b = 0u;
+                                    std::memcpy(&bits_a, &got_a[size_t(r) * size_t(b_score_stride) + size_t(b)], 4);
+                                    std::memcpy(&bits_b, &got_b[size_t(r) * size_t(b_score_stride) + size_t(b)], 4);
+                                    if (bits_a != 0x5A5A5A5Au || bits_b != 0x5A5A5A5Au) {
+                                        ++pad_err;
+                                    }
+                                }
+                            }
+                        }
+                        const float tol = f16_idx ? 1e-2f : 1e-3f;
+                        const float cpu_tol = 2e-2f;
+                        if (mask_err > 0 || nonfin_err > 0 || pad_err > 0 || max_abs_diff > tol ||
+                            max_cpu_diff > cpu_tol || max_score_val <= 0.1f || n_spec_checked <= 0) {
+                            std::printf("FAIL Test 6 (UNALIGNED_BND f16=%d cow=%d): mask_err=%d nonfin=%d pad_err=%d max_abs=%g cpu_diff=%g max_val=%g n_spec=%d\n",
+                                        int(f16_idx), int(any_pfx), mask_err, nonfin_err, pad_err,
+                                        max_abs_diff, max_cpu_diff, max_score_val, n_spec_checked);
+                            ++bad;
+                        } else {
+                            std::printf("  Test 6 UNALIGNED_BND (%s, %s, off=%d g_off=%d pfx=%d max=%d str=%d): max_abs=%g cpu_diff=%g n_spec=%d disp=%llu vs %llu (OK)\n",
+                                        f16_idx ? "f16idx" : "f32idx",
+                                        any_pfx ? "2seg-cow" : "pfx-only",
+                                        b_off, b_g_off, pfx_blocks, b_max_blocks, b_score_stride,
+                                        max_abs_diff, max_cpu_diff, n_spec_checked,
+                                        (unsigned long long) disp_a, (unsigned long long) disp_b);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    std::printf("[Test 6] QSA tree shared-prefix scoring (policy + guards + GPU parity): %s (%d failures)\n",
+                bad == 0 ? "PASS" : "FAIL", bad);
+    return bad;
+}
+
 }  // namespace
 
 int main() {
@@ -2231,9 +3155,10 @@ int main() {
     total_bad += test3d_kv_store_seqs_tree(s);
     total_bad += test4_path_commit_kernels(s);
     total_bad += test5_df2_select_mini_tree_batch(s);
+    total_bad += test_qsa_tree_shared_pfx_score_parity(s);
 
     ck(g::stream_destroy(s));
     std::printf("\n=== poly_batch_mini_tree_parity SUMMARY: %s (total_failures=%d) ===\n",
-                total_bad == 0 ? "ALL 6 TESTS PASSED" : "FAILED", total_bad);
+                total_bad == 0 ? "ALL 7 TESTS PASSED" : "FAILED", total_bad);
     return total_bad == 0 ? 0 : 1;
 }

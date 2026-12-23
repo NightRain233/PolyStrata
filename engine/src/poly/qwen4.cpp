@@ -40,6 +40,7 @@
 
 #include "strata/poly/kernels.hpp"
 #if defined(STRATA_GPU_METAL)
+#include "qsa_tree_shared_pfx.hpp"
 #include "qwen4_ple_mtp.hpp"
 #include "strata/gpu/metal.hpp"
 #include "../../metal/src/poly/bell_compat.hpp"
@@ -11307,7 +11308,21 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
                             sub_tdesc.rows[si] = len;
                             sub_tdesc.tree_idx[si] = seq;
                         }
-                        {
+                        bool shared_pfx_done = false;
+                        if (qsa_tree_shared_pfx_enabled() && metal_qsa_decode_shared_pfx_enabled()) {
+                            QsaA10SharedPfxScoreDesc t_desc{};
+                            if (build_qsa_tree_shared_pfx_desc(
+                                    m, off, g_off, any_pfx, max_blocks_all, sub_tdesc,
+                                    pools_raw, pfx_pools_raw, pfx_blocks_row,
+                                    [&](int row_idx) noexcept { return rows_of_[row_idx].pos; },
+                                    at, t_desc)) {
+                                shared_pfx_done = q4_qsa_a10_score_shared_pfx(
+                                    idx_q_ + (size_t) g_off * iq, t_desc, score_, score_stride,
+                                    max_blocks_all, idx_heads_, idx_dim_, B.idx_block,
+                                    idx_pool_fp16(), st_);
+                            }
+                        }
+                        if (!shared_pfx_done) {
                             gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_), sub_tdesc.n_seqs > 1);
                             for (int si = 0; si < sub_tdesc.n_seqs; ++si) {
                                 const int loc = sub_tdesc.first[si];

@@ -30973,6 +30973,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_QSA_TREE_SHARED_PFX",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qsa_tree_shared_pfx.hpp",
+     "line": 47,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Apple10 Metal 4 single-tile shared-prefix QSA indexer scoring for multi-sequence mini-tree verification (default OFF =0; accepts 1/true/on/yes; requires STRATA_METAL_QSA_DECODE_SHARED_PFX=1).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_QUANTIZE_ONCE",
    "backends": [
     "metal"
