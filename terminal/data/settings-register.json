@@ -29682,7 +29682,7 @@
    "doc_mentions": [],
    "status": "opt-in",
    "owner": "metal/poly",
-   "note": "Opt-in Metal 4 QSA Prefill V3 batched attention for FP16/Q8_0 KV caches (rows > 16; does not alter NVFP4 KV); default OFF.",
+   "note": "Opt-in Metal 4 QSA Prefill V3 batched attention for FP16/Q8_0/NVFP4 KV caches (rows > 16); default OFF.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -29710,7 +29710,7 @@
    "doc_mentions": [],
    "status": "opt-in",
    "owner": "metal/poly",
-   "note": "Opt-in ring-free Q8_0 fast variant of QSA Prefill V3 when ring == 0; default OFF.",
+   "note": "Opt-in ring-free Q8_0/NVFP4 fast variant of QSA Prefill V3 when ring == 0; default OFF.",
    "retire_after": "",
    "retired_in": ""
   },

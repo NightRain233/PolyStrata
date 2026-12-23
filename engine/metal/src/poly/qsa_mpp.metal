@@ -1751,58 +1751,6 @@ inline int next_tile_v3_warp0(bool use_merge,
     return n_sub;
 }
 
-template <bool IS_Q8>
-inline void prefetch_kv32_v3(device const half* f16_ptr, ulong f16_rs,
-                             device const char* q8_codes, device const half* q8_scales,
-                             ulong cs, ulong ss,
-                             threadgroup const int* cells, int n_sub,
-                             int kvh, ushort tid,
-                             thread Q8HalfRow (&q8_buf)[4], thread uint4 (&f16_buf)[4]) {
-    const uint warp = tid >> 5u;
-    const uint lane = tid & 31u;
-    const ulong col_off = ulong(kvh * 256) + ulong(lane * 8u);
-    const ulong sc_off = ulong(kvh * 8) + ulong(lane >> 2u);
-#pragma clang loop unroll(full)
-    for (int rr = 0; rr < 4; ++rr) {
-        const int r_loc = int(warp) * 4 + rr;
-        const int cell = (r_loc < n_sub) ? cells[r_loc] : -1;
-        if (cell >= 0) {
-            const ulong row = ulong(cell);
-            if constexpr (IS_Q8) {
-                q8_buf[rr].raw = *reinterpret_cast<device const uint2*>(q8_codes + row * cs + col_off);
-                q8_buf[rr].sc = q8_scales[row * ss + sc_off];
-            } else {
-                f16_buf[rr] = *reinterpret_cast<device const uint4*>(f16_ptr + row * f16_rs + col_off);
-            }
-        } else {
-            if constexpr (IS_Q8) {
-                q8_buf[rr].raw = uint2(0u);
-                q8_buf[rr].sc = half(0.0h);
-            } else {
-                f16_buf[rr] = uint4(0u);
-            }
-        }
-    }
-}
-
-template <bool IS_Q8>
-inline void store_kv32_v3(thread const Q8HalfRow (&q8_buf)[4], thread const uint4 (&f16_buf)[4],
-                          threadgroup half* sKV, ushort tid) {
-    const uint warp = tid >> 5u;
-    const uint lane = tid & 31u;
-#pragma clang loop unroll(full)
-    for (int rr = 0; rr < 4; ++rr) {
-        const int r_loc = int(warp) * 4 + rr;
-        threadgroup half* dst = sKV + r_loc * 256 + int(lane * 8u);
-        if constexpr (IS_Q8) {
-            *reinterpret_cast<threadgroup half4*>(dst) = half4(as_type<char4>(q8_buf[rr].raw.x)) * q8_buf[rr].sc;
-            *reinterpret_cast<threadgroup half4*>(dst + 4) = half4(as_type<char4>(q8_buf[rr].raw.y)) * q8_buf[rr].sc;
-        } else {
-            *reinterpret_cast<threadgroup uint4*>(dst) = f16_buf[rr];
-        }
-    }
-}
-
 inline void softmax32_v3_multi(threadgroup const float* sS, threadgroup const uchar* qmask, int n_sub,
                                int G, int qt_here, float scale_log2, uint warp, uint lane,
                                thread float (&m_run)[2], thread float (&l_run)[2],
@@ -1838,7 +1786,8 @@ inline void softmax32_v3_multi(threadgroup const float* sS, threadgroup const uc
     if (lane == 0u) s_sg_changed[warp] = sg_chg;
 }
 
-template <bool IS_Q8, bool HAS_RING = true>
+// KV_FMT: 0 = F16, 1 = Q8_0, 2 = NVFP4-G16 (144 B/head at dim == 256).
+template <int KV_FMT, bool HAS_RING = true>
 kernel void q4_qsa_attend_batch_v3_mpp_kernel(constant Q4Args& a [[buffer(0)]],
                                               uint2 group [[threadgroup_position_in_grid]],
                                               ushort tid [[thread_index_in_threadgroup]]) {
@@ -1920,19 +1869,21 @@ kernel void q4_qsa_attend_batch_v3_mpp_kernel(constant Q4Args& a [[buffer(0)]],
         return;
     }
 
-    device const half* k_f16 = IS_Q8 ? nullptr : static_cast<device const half*>(a.p[1]);
-    device const half* v_f16 = IS_Q8 ? nullptr : static_cast<device const half*>(a.p[2]);
-    device const char* k_codes = static_cast<device const char*>(a.p[3]);
-    device const half* k_scales = static_cast<device const half*>(a.p[4]);
-    device const char* v_codes = static_cast<device const char*>(a.p[5]);
-    device const half* v_scales = static_cast<device const half*>(a.p[6]);
+    device const half* k_f16 = (KV_FMT == 0) ? static_cast<device const half*>(a.p[1]) : nullptr;
+    device const half* v_f16 = (KV_FMT == 0) ? static_cast<device const half*>(a.p[2]) : nullptr;
+    device const uchar* k_nv4 = (KV_FMT == 2) ? static_cast<device const uchar*>(a.p[1]) : nullptr;
+    device const uchar* v_nv4 = (KV_FMT == 2) ? static_cast<device const uchar*>(a.p[2]) : nullptr;
+    device const char* k_codes = (KV_FMT == 1) ? static_cast<device const char*>(a.p[3]) : nullptr;
+    device const half* k_scales = (KV_FMT == 1) ? static_cast<device const half*>(a.p[4]) : nullptr;
+    device const char* v_codes = (KV_FMT == 1) ? static_cast<device const char*>(a.p[5]) : nullptr;
+    device const half* v_scales = (KV_FMT == 1) ? static_cast<device const half*>(a.p[6]) : nullptr;
     const int eff_ring = HAS_RING ? ring : 0;
 
-    const ulong k_cs = a.kv_rs;
+    const ulong k_cs = (KV_FMT == 1) ? a.kv_rs : 0ul;
     const ulong k_ss = k_cs >> 5;
-    const ulong v_cs = a.v_rs;
+    const ulong v_cs = (KV_FMT == 1) ? a.v_rs : 0ul;
     const ulong v_ss = v_cs >> 5;
-    const ulong kv_f16_rs = ulong(n_kv) * 256ul;
+    const ulong kv_f16_rs = (KV_FMT == 0) ? (ulong(n_kv) * 256ul) : 0ul;
 
     device half* q_h_base = static_cast<device half*>(a.p[13]) +
                             (ulong(kvh) * ulong(rows_pad) + ulong(qi0)) * 8ul * 256ul;
@@ -1998,13 +1949,15 @@ kernel void q4_qsa_attend_batch_v3_mpp_kernel(constant Q4Args& a [[buffer(0)]],
 
     Q8HalfRow q8_buf[4];
     uint4 f16_buf[4];
+    Nvfp4HalfRow nv4_buf[4];
     if (n_sub > 0) {
-        prefetch_kv32_v3<IS_Q8>(k_f16, kv_f16_rs, k_codes, k_scales, k_cs, k_ss,
-                                s_cells[0], n_sub, kvh, tid, q8_buf, f16_buf);
+        prefetch_kv32x256_cells<KV_FMT>(k_f16, kv_f16_rs, k_codes, k_scales, nullptr, nullptr, 0, 0,
+                                        k_cs, k_ss, k_nv4, nullptr, n_kv, s_cells[0], n_sub, kvh, tid,
+                                        q8_buf, f16_buf, nv4_buf);
     }
 
     while (n_sub > 0) {
-        store_kv32_v3<IS_Q8>(q8_buf, f16_buf, sKV, tid);
+        store_kv32x256<KV_FMT>(q8_buf, f16_buf, nv4_buf, sKV, tid);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         {
@@ -2012,8 +1965,9 @@ kernel void q4_qsa_attend_batch_v3_mpp_kernel(constant Q4Args& a [[buffer(0)]],
             op_qk.run(tQ, tKV, cS);
             cS.store(tS);
         }
-        prefetch_kv32_v3<IS_Q8>(v_f16, kv_f16_rs, v_codes, v_scales, v_cs, v_ss,
-                                s_cells[cur], n_sub, kvh, tid, q8_buf, f16_buf);
+        prefetch_kv32x256_cells<KV_FMT>(v_f16, kv_f16_rs, v_codes, v_scales, nullptr, nullptr, 0, 0,
+                                        v_cs, v_ss, v_nv4, nullptr, n_kv, s_cells[cur], n_sub, kvh, tid,
+                                        q8_buf, f16_buf, nv4_buf);
         const int nxt = cur ^ 1;
         if (warp == 0u) {
             const int nn = next_tile_v3_warp0<HAS_RING>(use_merge, sel_ids, sel_cap, qi0, qt_here, s_n_ids,
@@ -2023,7 +1977,7 @@ kernel void q4_qsa_attend_batch_v3_mpp_kernel(constant Q4Args& a [[buffer(0)]],
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        store_kv32_v3<IS_Q8>(q8_buf, f16_buf, sKV, tid);
+        store_kv32x256<KV_FMT>(q8_buf, f16_buf, nv4_buf, sKV, tid);
         softmax32_v3_multi(sS, s_qmask[cur], n_sub, G, qt_here, scale_log2, warp, lane,
                            m_run, l_run, sP, s_alpha, s_sg_changed);
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2044,8 +1998,9 @@ kernel void q4_qsa_attend_batch_v3_mpp_kernel(constant Q4Args& a [[buffer(0)]],
         cur = nxt;
         n_sub = s_n_sub[cur];
         if (n_sub > 0) {
-            prefetch_kv32_v3<IS_Q8>(k_f16, kv_f16_rs, k_codes, k_scales, k_cs, k_ss,
-                                    s_cells[cur], n_sub, kvh, tid, q8_buf, f16_buf);
+            prefetch_kv32x256_cells<KV_FMT>(k_f16, kv_f16_rs, k_codes, k_scales, nullptr, nullptr, 0, 0,
+                                            k_cs, k_ss, k_nv4, nullptr, n_kv, s_cells[cur], n_sub, kvh, tid,
+                                            q8_buf, f16_buf, nv4_buf);
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
@@ -2074,8 +2029,12 @@ kernel void q4_qsa_attend_batch_v3_mpp_kernel(constant Q4Args& a [[buffer(0)]],
 }
 
 template [[host_name("q4_qsa_attend_batch_v3_mpp_q8_8")]]
-kernel decltype(q4_qsa_attend_batch_v3_mpp_kernel<true, true>) q4_qsa_attend_batch_v3_mpp_kernel<true, true>;
+kernel decltype(q4_qsa_attend_batch_v3_mpp_kernel<1, true>) q4_qsa_attend_batch_v3_mpp_kernel<1, true>;
 template [[host_name("q4_qsa_attend_batch_v3_mpp_f16_8")]]
-kernel decltype(q4_qsa_attend_batch_v3_mpp_kernel<false, true>) q4_qsa_attend_batch_v3_mpp_kernel<false, true>;
+kernel decltype(q4_qsa_attend_batch_v3_mpp_kernel<0, true>) q4_qsa_attend_batch_v3_mpp_kernel<0, true>;
+template [[host_name("q4_qsa_attend_batch_v3_mpp_nvfp4_8")]]
+kernel decltype(q4_qsa_attend_batch_v3_mpp_kernel<2, true>) q4_qsa_attend_batch_v3_mpp_kernel<2, true>;
 template [[host_name("q4_qsa_attend_batch_v3_mpp_q8_8_nopfx")]]
-kernel decltype(q4_qsa_attend_batch_v3_mpp_kernel<true, false>) q4_qsa_attend_batch_v3_mpp_kernel<true, false>;
+kernel decltype(q4_qsa_attend_batch_v3_mpp_kernel<1, false>) q4_qsa_attend_batch_v3_mpp_kernel<1, false>;
+template [[host_name("q4_qsa_attend_batch_v3_mpp_nvfp4_8_nopfx")]]
+kernel decltype(q4_qsa_attend_batch_v3_mpp_kernel<2, false>) q4_qsa_attend_batch_v3_mpp_kernel<2, false>;

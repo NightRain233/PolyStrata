@@ -31614,13 +31614,27 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
 #if defined(STRATA_GPU_METAL)
     // Prefer GPU routing when every expert is resident, unless long-prompt aggregation or INT8 aggregation applies.
     bool moe_mpp_prefill = false;
-    const bool prefer_agg_long =
-        !metal_moe_mpp_a10_enabled() &&
+    const bool a10_enabled = metal_moe_mpp_a10_enabled();
+    const bool can_check_mpp =
+        opt_.moe_agg && n_calls >= 2 && all_cached() && d_slots_ && !opt_.dump && !gelu_ && situ_beta_ <= 0.f;
+    const bool want_agg_long =
         prefer_metal_agg_over_mpp(all, metal_host_total_bytes(), metal_detail::hw_topo().is_apple10,
                                   metal_detail::moe_mpp_explicit(), metal_detail::metal_autotune_enabled());
-    if (opt_.moe_agg && n_calls >= 2 && all_cached() && d_slots_ && !prefer_agg_long &&
-        !opt_.dump && !gelu_ && situ_beta_ <= 0.f &&
-        (metal_detail::moe_mpp_enabled() || metal_moe_mpp_a10_enabled())) {
+    bool has_a10_moe_layer = false;
+    if (want_agg_long && a10_enabled && can_check_mpp) {
+        for (int il = lo_; il < hi_; ++il) {
+            const Layer& L = layers_[(size_t) il];
+            if (!L.moe || !L.mmq || L.mixed() || !L.h_s_gate.empty() || !L.h_s_up.empty() || !L.h_s_down.empty())
+                continue;
+            if (metal_moe_mpp_a10_ready_for((int) L.gu_type, (int) L.d_type, n_expert_, n_embd_, n_ff_exp_,
+                                            L.planar_q6_n8)) {
+                has_a10_moe_layer = true;
+                break;
+            }
+        }
+    }
+    const bool prefer_agg_long = !has_a10_moe_layer && want_agg_long;
+    if (can_check_mpp && !prefer_agg_long && (metal_detail::moe_mpp_enabled() || a10_enabled)) {
         for (int il = lo_; il < hi_; ++il) {
             const Layer& L = layers_[(size_t) il];
             if (!L.moe || !L.mmq || L.mixed() || !L.h_s_gate.empty() || !L.h_s_up.empty() || !L.h_s_down.empty())
