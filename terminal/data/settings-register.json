@@ -30452,7 +30452,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/qsa_a10.cpp",
-     "line": 1435,
+     "line": 1450,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
@@ -30469,6 +30469,39 @@
    "status": "opt-in",
    "owner": "metal/poly",
    "note": "Opt-in Apple10 0-TGSM 0-barrier multi-sequence NVFP4-G16 QSA decode attention for both 1-segment and 2-segment KV Copy-on-Write (default OFF =0; requires STRATA_METAL_QSA_A10_FAST=1, plus STRATA_METAL_QSA_A10_COW=1 for 2-segment CoW).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_QSA_A10_SOLO_COW",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/qsa_a10.cpp",
+     "line": 1388,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in 2-segment Q8_0 KV Copy-on-Write support for Apple10 0-TGSM 0-barrier single-sequence QSA decode attention (default OFF =0; requires STRATA_METAL_QSA_A10_FAST=1 and STRATA_METAL_QSA_A10_COW=1).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -30997,6 +31030,39 @@
    "status": "rollback",
    "owner": "metal/poly",
    "note": "Apple10 register-cached parallel QSA top-K kernel for score_stride <= 4096 on Metal decode (default ON on Apple10 when STRATA_METAL_AUTOTUNE and STRATA_METAL_M5_DECODE are enabled; =0 disables).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_QSA_V3_COW",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/qwen4.cpp",
+     "line": 735,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in 2-segment Q8_0/NVFP4 KV Copy-on-Write support for Metal 4 QSA Prefill V3 batched attention (rows > 16; default OFF =0; requires STRATA_METAL_QSA_PREFILL_V3=1).",
    "retire_after": "",
    "retired_in": ""
   },
