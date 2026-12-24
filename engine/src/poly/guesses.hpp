@@ -20,10 +20,41 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 
 namespace strata::poly {
+
+inline constexpr int kStreamWarmupMaxRounds = 64;
+
+/// Parse STRATA_METAL_STREAM_WARMUP_ROUNDS:
+/// - nullptr, empty, non-digit characters (including spaces or signs), or value <= 0 -> 0 (Default-OFF)
+/// - positive integer -> clamped to [1, kStreamWarmupMaxRounds]
+inline int parse_stream_warmup_rounds_env(const char* raw) noexcept {
+    if (!raw || !*raw) return 0;
+    int val = 0;
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(raw); *p; ++p) {
+        if (*p < '0' || *p > '9') return 0;
+        const int d = static_cast<int>(*p - '0');
+        if (val > kStreamWarmupMaxRounds) continue;
+        val = val * 10 + d;
+        if (val > kStreamWarmupMaxRounds) val = kStreamWarmupMaxRounds + 1;
+    }
+    if (val <= 0) return 0;
+    return val > kStreamWarmupMaxRounds ? kStreamWarmupMaxRounds : val;
+}
+
+/// Warmup predicate for Guesses::end():
+/// - Default-OFF (warmup_rounds <= 0) or all_cached: legacy swap-delta check (swaps_now > swaps0).
+/// - Opt-in partial-cache streaming (warmup_rounds > 0 && !all_cached): only the first `warmup_rounds`
+///   decode steps of a request count as warmup, so continuous cold-expert swapping does not permanently
+///   discard verify/draft latency samples.
+inline bool is_stream_warmup_round(int warmup_rounds, bool all_cached, int64_t decode_step,
+                                   int64_t swaps_now, int64_t swaps0) noexcept {
+    if (warmup_rounds <= 0 || all_cached) return swaps_now > swaps0;
+    return decode_step <= static_cast<int64_t>(warmup_rounds);
+}
 
 /// DFlash2 cumulative confidence cap: return the longest prefix of `p[0..n-1]` whose cumulative
 /// probability product stays >= `conf_cut`. Returns `n` unchanged when `conf_cut <= 0` or non-finite.
