@@ -4,6 +4,7 @@
 #include "strata/poly/kernels.hpp"
 #include "bell.cuh"
 #include "bell_limits.hpp"
+#include "bf16_wide_gemv.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 #include "gdn_head_map.hpp"
@@ -22,6 +23,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cfloat>
 #include <climits>
 #include <cmath>
@@ -295,6 +297,153 @@ inline bool gemv_rows_bf16_vec8_fit(const void* w1, const void* w2, const float*
 }
 #endif
 
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+std::atomic<int> g_bf16_wide_gemv_override{-1};
+
+__device__ __forceinline__ float bf16_vec8_dot8(uint4 raw, float4 a, float4 b) {
+    return fmaf(__uint_as_float(raw.x << 16), a.x,
+           fmaf(__uint_as_float(raw.x & 0xffff0000u), a.y,
+           fmaf(__uint_as_float(raw.y << 16), a.z,
+           fmaf(__uint_as_float(raw.y & 0xffff0000u), a.w,
+           fmaf(__uint_as_float(raw.z << 16), b.x,
+           fmaf(__uint_as_float(raw.z & 0xffff0000u), b.y,
+           fmaf(__uint_as_float(raw.w << 16), b.z,
+                __uint_as_float(raw.w & 0xffff0000u) * b.w)))))));
+}
+
+// Opt-in wide (1 <= rows <= 64) 1-output-row/CTA vectorized BF16 GEMV (2048 B smem).
+// Ideal for narrow matrices (n_out < 1024, e.g. routers and indexers) where 1 row/CTA saturates SMs.
+__global__ void __launch_bounds__(256)
+gemv_rows_bf16_vec8_wide_kernel(const uint16_t* __restrict__ w1, const uint16_t* __restrict__ w2,
+                                const float* __restrict__ x, float* __restrict__ y1, float* __restrict__ y2,
+                                int n_in, int n_out1, int n_out2, int rows) {
+    __shared__ float part[8][kBf16WideGemvMaxRows];
+    const bool second = int(blockIdx.x) >= n_out1;
+    const int o = second ? int(blockIdx.x) - n_out1 : int(blockIdx.x);
+    const int n_out = second ? n_out2 : n_out1;
+    const int n8 = n_in >> 3;
+    const int tid = int(threadIdx.x);
+    float w0 = 0.0f, w1v = 0.0f, w2v = 0.0f, w3 = 0.0f, w4 = 0.0f, w5 = 0.0f, w6 = 0.0f, w7 = 0.0f;
+    if (tid < n8) {
+        const uint4 raw = reinterpret_cast<const uint4*>((second ? w2 : w1) + size_t(o) * n_in)[tid];
+        w0 = __uint_as_float(raw.x << 16);
+        w1v = __uint_as_float(raw.x & 0xffff0000u);
+        w2v = __uint_as_float(raw.y << 16);
+        w3 = __uint_as_float(raw.y & 0xffff0000u);
+        w4 = __uint_as_float(raw.z << 16);
+        w5 = __uint_as_float(raw.z & 0xffff0000u);
+        w6 = __uint_as_float(raw.w << 16);
+        w7 = __uint_as_float(raw.w & 0xffff0000u);
+    }
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const size_t x_stride4 = size_t(n_in) >> 2;
+    const float4* x4 = reinterpret_cast<const float4*>(x) + (tid << 1);
+    for (int t = 0; t < rows; ++t) {
+        float acc = 0.0f;
+        if (tid < n8) {
+            const float4* xr = x4 + size_t(t) * x_stride4;
+            const float4 a = __ldg(xr), b = __ldg(xr + 1);
+            acc = fmaf(w0, a.x, fmaf(w1v, a.y, fmaf(w2v, a.z, fmaf(w3, a.w,
+                  fmaf(w4, b.x, fmaf(w5, b.y, fmaf(w6, b.z, w7 * b.w)))))));
+        }
+        acc = warp_sum(acc);
+        if (lane == 0) part[warp][t] = acc;
+    }
+    __syncthreads();
+    const int nw = int(blockDim.x) >> 5;
+    for (int t = tid; t < rows; t += int(blockDim.x)) {
+        float s = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            if (k < nw) s += part[k][t];
+        }
+        (second ? y2 : y1)[size_t(t) * n_out + o] = s;
+    }
+}
+
+// Opt-in wide (1 <= rows <= 64) 4-output-rows/CTA vectorized BF16 GEMV (8192 B smem).
+// Reads x once per 4 output rows for wide matrices (n_out1 + n_out2 >= 1024, rows >= 8), supporting both
+// single (n_out2 == 0) and paired (n_out2 > 0) launches without mixing w1 and w2 inside a CTA.
+__global__ void __launch_bounds__(256)
+gemv_rows_bf16_vec8_4out_kernel(const uint16_t* __restrict__ w1, const uint16_t* __restrict__ w2,
+                                const float* __restrict__ x, float* __restrict__ y1, float* __restrict__ y2,
+                                int n_in, int n_out1, int n_out2, int rows) {
+    __shared__ float part[8][4][kBf16WideGemvMaxRows];
+    const int b1 = (n_out1 + 3) >> 2;
+    const bool second = int(blockIdx.x) >= b1;
+    const int o0 = (second ? int(blockIdx.x) - b1 : int(blockIdx.x)) * 4;
+    const int n_out = second ? n_out2 : n_out1;
+    const uint16_t* wb = second ? w2 : w1;
+    float* yb = second ? y2 : y1;
+    const int n8 = n_in >> 3;
+    const int tid = int(threadIdx.x);
+    uint4 rw[4] = {};
+    if (tid < n8) {
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            if (o0 + r < n_out) {
+                rw[r] = reinterpret_cast<const uint4*>(wb + size_t(o0 + r) * n_in)[tid];
+            }
+        }
+    }
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const size_t x_stride4 = size_t(n_in) >> 2;
+    const float4* x4 = reinterpret_cast<const float4*>(x) + (tid << 1);
+    for (int t = 0; t < rows; ++t) {
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        if (tid < n8) {
+            const float4* xr = x4 + size_t(t) * x_stride4;
+            const float4 xa = __ldg(xr), xb = __ldg(xr + 1);
+            a0 = bf16_vec8_dot8(rw[0], xa, xb);
+            a1 = bf16_vec8_dot8(rw[1], xa, xb);
+            a2 = bf16_vec8_dot8(rw[2], xa, xb);
+            a3 = bf16_vec8_dot8(rw[3], xa, xb);
+        }
+        a0 = warp_sum(a0);
+        a1 = warp_sum(a1);
+        a2 = warp_sum(a2);
+        a3 = warp_sum(a3);
+        if (lane == 0) {
+            part[warp][0][t] = a0;
+            part[warp][1][t] = a1;
+            part[warp][2][t] = a2;
+            part[warp][3][t] = a3;
+        }
+    }
+    __syncthreads();
+    const int nw = int(blockDim.x) >> 5;
+    for (int idx = tid; idx < 4 * rows; idx += int(blockDim.x)) {
+        const int r = idx / rows;
+        const int t = idx - r * rows;
+        if (o0 + r < n_out) {
+            float s = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                if (k < nw) s += part[k][r][t];
+            }
+            yb[size_t(t) * n_out + o0 + r] = s;
+        }
+    }
+}
+
+inline void launch_gemv_rows_bf16_wide(const uint16_t* w1, const uint16_t* w2, const float* x,
+                                       float* y1, float* y2, int n_in, int n_out1, int n_out2,
+                                       int rows, cudaStream_t stream) {
+    const int t8 = ((n_in >> 3) + 31) & ~31;
+    if (n_out1 + n_out2 >= 1024 && rows >= 8) {
+        const int b1 = (n_out1 + 3) >> 2;
+        const int b2 = (n_out2 + 3) >> 2;
+        gemv_rows_bf16_vec8_4out_kernel<<<b1 + b2, t8, 0, stream>>>(
+            w1, w2, x, y1, y2, n_in, n_out1, n_out2, rows);
+    } else {
+        gemv_rows_bf16_vec8_wide_kernel<<<n_out1 + n_out2, t8, 0, stream>>>(
+            w1, w2, x, y1, y2, n_in, n_out1, n_out2, rows);
+    }
+}
+#endif
+
 }  // namespace
 
 // The threads of a block that sums over n values.  A thread reads its values one after the other, and a kernel
@@ -565,6 +714,15 @@ void gemv(const W* w, const float* x, float* y, int n_in, int n_out, int rows_pe
     }
 #endif
     const int threads = n_in >= 128 ? sum_threads(n_in) : 32;
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if constexpr (std::is_same_v<W, uint16_t>) {
+        if (rows_per_x == n_out && cuda_bf16_wide_gemv_enabled() &&
+            cuda_bf16_wide_gemv_fit(w, nullptr, x, n_in, n_out, 0, rows)) {
+            launch_gemv_rows_bf16_wide(w, w, x, y, y, n_in, n_out, 0, rows, (cudaStream_t) stream);
+            return;
+        }
+    }
+#endif
 #if !defined(STRATA_HIP_GFX906)
     if constexpr (std::is_same_v<W, uint16_t>) {
         if (rows_per_x == n_out && gemv_rows_bf16_vec8_fit(w, w, x, n_in, rows)) {
@@ -4426,6 +4584,22 @@ void blas_set_workspace(void* blas, void* ws, size_t bytes) {
 #endif
 }
 
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+bool cuda_bf16_wide_gemv_enabled() noexcept {
+    const int ov = g_bf16_wide_gemv_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool env_on = [] {
+        const char* v = std::getenv("STRATA_POLY_CUDA_BF16_WIDE_GEMV");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    return env_on;
+}
+
+void cuda_bf16_wide_gemv_override(int mode) noexcept {
+    g_bf16_wide_gemv_override.store(mode, std::memory_order_relaxed);
+}
+#endif
+
 void gemv_f32(const float* w, const float* x, float* y, int n_in, int n_out, int rows_per_x, int rows, void* stream) {
     gemv(w, x, y, n_in, n_out, rows_per_x, rows, stream);
 }
@@ -4447,6 +4621,16 @@ void gemv_pair(int type, const void* w1, const void* w2, const float* x, float* 
     }
 #endif
     const int threads = n_in >= 128 ? sum_threads(n_in) : 32;
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (type == 1 && cuda_bf16_wide_gemv_enabled() &&
+        cuda_bf16_wide_gemv_fit(w1, w2, x, n_in, n_out1, n_out2, rows)) {
+        launch_gemv_rows_bf16_wide((const uint16_t*) w1, (const uint16_t*) w2, x, y1, y2,
+                                   n_in, n_out1, n_out2, rows, cs(stream));
+        if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+            throw std::runtime_error(std::string("gemv_pair: ") + cudaGetErrorString(e));
+        return;
+    }
+#endif
 #if !defined(STRATA_HIP_GFX906)
     if (type == 1 && gemv_rows_bf16_vec8_fit(w1, w2, x, n_in, rows)) {
         const int t8 = ((n_in >> 3) + 31) & ~31;
