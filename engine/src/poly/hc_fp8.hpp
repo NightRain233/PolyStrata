@@ -102,6 +102,13 @@ bool env_enabled() noexcept;
 /// Test override: -1 = read env, 0 = force OFF, 1 = force ON.
 void set_override(int mode) noexcept;
 
+/// True when STRATA_POLY_HC_FP8_UP_TC=1 is set in the environment (or overridden via up_tc_override for tests).
+/// Default OFF; always false on HIP, Metal, and SYCL.
+bool up_tc_enabled() noexcept;
+
+/// Test override for STRATA_POLY_HC_FP8_UP_TC: -1 = read env, 0 = force OFF, 1 = force ON.
+void up_tc_override(int mode) noexcept;
+
 /// Pre-initializes kernel attributes on the active device before CUDA Graph capture (no-op if unsupported).
 void warm() noexcept;
 
@@ -161,5 +168,15 @@ bool down_silu_encode_pdl(const void* w_down_fp8, const void* act_buf, float* gr
 /// Requires `1 <= rows <= kMaxDecodeRows`, `n_embd % 32 == 0`, `hc_lr % 32 == 0`, `1 <= hc <= 8`.
 bool up_gate_mean_pdl(const void* w_up_fp8, const float* gr_lo, const float* gr_xn,
                       float* out_mixed, void* out_xq, int n_embd, int hc, int hc_lr, int rows, void* stream);
+
+/// Fused Qwen4 HC prefill up projection + gated stream mean using native FP8 E4M3 Tensor Cores (m16n8k32)
+/// directly on row-scaled FP8 `wup_codes` + `wup_scales` (recomputing xn from r, rs, w_norm without materializing
+/// the FP32 gate or BF16 weight copy). Reuses caller `scratch` for per-row E4M3-quantized `lo`
+/// (`n * K + align16(n * sizeof(float))` bytes). Returns false (so caller falls back cleanly) when opt-in
+/// `STRATA_POLY_HC_FP8_UP_TC` is off, device < sm_89 or HIP, or shape/alignment/scratch preconditions fail.
+bool gr_up_mean_tc(const float* lo, const uint8_t* wup_codes, const float* wup_scales,
+                   const float* r, const float* rs, const float* w_norm,
+                   float* mixed, void* mixed_xq, void* scratch, size_t scratch_bytes,
+                   int n, int n_embd, int K, int hc, void* stream);
 
 }  // namespace strata::poly::hc_fp8

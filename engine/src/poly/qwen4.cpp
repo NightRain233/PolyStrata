@@ -5394,6 +5394,16 @@ bool Qwen4::gr_up_fused(const GrWeights& w, const float* r, float* out_mixed, vo
                         const float* w_norm) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
     if (w.up.type == hc_fp8::kTypeHcFp8) {
+        if (hc_fp8::up_tc_enabled()) {
+            const size_t gr_wup_bytes = (((size_t) hc_dim_ * (size_t) hc_lr_ + 1) / 2) * sizeof(float);
+            if (hc_fp8::gr_up_mean_tc(gr_lo_, static_cast<const uint8_t*>(w.up.p),
+                                      hc_fp8::weight_scales(w.up.p, hc_dim_, hc_lr_),
+                                      r, rs ? rs : gr_inv_, w_norm ? w_norm : fp(w.norm),
+                                      out_mixed, out_xq, gr_wup_, gr_wup_bytes,
+                                      n, n_embd_, hc_lr_, hc_, st_)) {
+                return true;
+            }
+        }
         hc_fp8::dequant_bf16(w.up.p, hc_dim_, hc_lr_, gr_wup_, st_);
     } else {
         strata::kernels::dequant_bf16((int) w.up.type, w.up.p, 0, hc_dim_, hc_lr_, gr_wup_, st_);

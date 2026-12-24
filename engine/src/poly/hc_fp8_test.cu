@@ -8,6 +8,7 @@
 //  4. CUDA Graph capture + multi-replay bit-exact parity vs non-graph eager execution (including split-K reset).
 //  5. Microbenchmark timing (us/call and GB/s) on Ada sm_89 and Blackwell sm_120a.
 #include "hc_fp8.hpp"
+#include "qwen4_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/pdl.hpp"
 
@@ -22,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <random>
 #include <vector>
 
@@ -876,29 +878,547 @@ void test_merged_down_inject_layout_parity() {
     cudaFree(d_cnt);
 }
 
+struct TestQ8Block {
+    __half d;
+    __half s;
+    int8_t qs[32];
+};
+static_assert(sizeof(TestQ8Block) == 36, "block_q8_1 layout");
+
+void dequant_q8_1_rows(const std::vector<uint8_t>& raw, int n_rows, int n_embd, std::vector<float>& out,
+                       bool& all_finite) {
+    const int n_blk = n_embd >> 5;
+    out.resize(static_cast<size_t>(n_rows) * static_cast<size_t>(n_embd));
+    all_finite = true;
+    const auto* blks = reinterpret_cast<const TestQ8Block*>(raw.data());
+    for (int r = 0; r < n_rows; ++r) {
+        for (int b = 0; b < n_blk; ++b) {
+            const TestQ8Block& blk = blks[static_cast<size_t>(r) * static_cast<size_t>(n_blk) + static_cast<size_t>(b)];
+            const float d = __half2float(blk.d);
+            const float s = __half2float(blk.s);
+            if (!std::isfinite(d) || !std::isfinite(s)) all_finite = false;
+            float* dst = out.data() + static_cast<size_t>(r) * static_cast<size_t>(n_embd) + static_cast<size_t>(b) * 32u;
+            for (int i = 0; i < 32; ++i) {
+                dst[i] = d * static_cast<float>(blk.qs[i]);
+            }
+        }
+    }
+}
+
+void ref_gr_up_mean_rows(const float* lo, const uint8_t* wup_codes, const float* wup_scales,
+                         const float* r, const float* rs, const float* w_norm,
+                         const std::vector<int>& check_rows, int n_embd, int K,
+                         std::vector<float>& ref_fp32, std::vector<float>& ref_qlo) {
+    namespace H = strata::poly::hc_fp8;
+    constexpr int kHc = 4;
+    const size_t nr = check_rows.size();
+    ref_fp32.assign(nr * static_cast<size_t>(n_embd), 0.0f);
+    ref_qlo.assign(nr * static_cast<size_t>(n_embd), 0.0f);
+
+    std::vector<uint8_t> lo_q_codes(static_cast<size_t>(K));
+    std::vector<float> lo_q_vals(static_cast<size_t>(K));
+
+    for (size_t ri = 0; ri < nr; ++ri) {
+        const int t = check_rows[ri];
+        const float* lo_row = lo + static_cast<size_t>(t) * static_cast<size_t>(K);
+        float lo_scale = 0.0f;
+        H::quantize_rows_host(lo_row, 1, K, lo_q_codes.data(), &lo_scale);
+        for (int k = 0; k < K; ++k) {
+            lo_q_vals[static_cast<size_t>(k)] = H::e4m3_to_float(lo_q_codes[static_cast<size_t>(k)]) * lo_scale;
+        }
+
+        for (int d = 0; d < n_embd; ++d) {
+            double acc_fp32 = 0.0;
+            double acc_qlo = 0.0;
+            for (int c = 0; c < kHc; ++c) {
+                const size_t w_row = static_cast<size_t>(c) * static_cast<size_t>(n_embd) + static_cast<size_t>(d);
+                const uint8_t* wc = wup_codes + w_row * static_cast<size_t>(K);
+                const float ws = wup_scales[w_row];
+                double g_fp32 = 0.0;
+                double g_qlo = 0.0;
+                for (int k = 0; k < K; ++k) {
+                    const double wv = static_cast<double>(H::e4m3_to_float(wc[k])) * static_cast<double>(ws);
+                    g_fp32 += static_cast<double>(lo_row[k]) * wv;
+                    g_qlo += static_cast<double>(lo_q_vals[static_cast<size_t>(k)]) * wv;
+                }
+                const double sig_fp32 = 1.0 / (1.0 + std::exp(-g_fp32));
+                const double sig_qlo = 1.0 / (1.0 + std::exp(-g_qlo));
+                const size_t r_idx = (static_cast<size_t>(t) * kHc + static_cast<size_t>(c)) *
+                                         static_cast<size_t>(n_embd) +
+                                     static_cast<size_t>(d);
+                const double xn = static_cast<double>(r[r_idx]) *
+                                  static_cast<double>(rs[static_cast<size_t>(t) * kHc + static_cast<size_t>(c)]) *
+                                  static_cast<double>(w_norm[w_row]);
+                acc_fp32 += xn * sig_fp32;
+                acc_qlo += xn * sig_qlo;
+            }
+            ref_fp32[ri * static_cast<size_t>(n_embd) + static_cast<size_t>(d)] =
+                static_cast<float>(acc_fp32 * 0.25);
+            ref_qlo[ri * static_cast<size_t>(n_embd) + static_cast<size_t>(d)] =
+                static_cast<float>(acc_qlo * 0.25);
+        }
+    }
+}
+
+void test_gr_up_mean_tc() {
+    namespace H = strata::poly::hc_fp8;
+    constexpr int kHc = 4;
+    constexpr int kEmbd = 2048;
+    constexpr int kHcDim = kHc * kEmbd;
+    constexpr int kMaxN = 1024;
+    constexpr int kMaxK = 512;
+
+    std::mt19937 rng(424242);
+    std::normal_distribution<float> dist_lo(0.0f, 0.25f);
+    std::normal_distribution<float> dist_w(0.0f, 0.05f);
+    std::normal_distribution<float> dist_r(0.0f, 0.65f);
+    std::uniform_real_distribution<float> dist_rs(0.6f, 1.6f);
+
+    const size_t max_w_bytes = H::packed_bytes(kHcDim, kMaxK);
+    const size_t max_scratch = static_cast<size_t>(kMaxN) * static_cast<size_t>(kMaxK) +
+                               ((static_cast<size_t>(kMaxN) * sizeof(float) + 15u) & ~size_t(15));
+    const size_t max_xq_bytes = static_cast<size_t>(kMaxN) * strata::kernels::native_q8_1_bytes(kEmbd);
+
+    float *d_lo = nullptr, *d_r = nullptr, *d_rs = nullptr, *d_wn = nullptr;
+    float *d_mix_noq = nullptr, *d_mix_q = nullptr;
+    void *d_wup = nullptr, *d_scratch = nullptr, *d_xq = nullptr, *d_ref_xq = nullptr;
+
+    ck(cudaMalloc(&d_lo, static_cast<size_t>(kMaxN) * static_cast<size_t>(kMaxK) * sizeof(float)), "up_tc lo");
+    ck(cudaMalloc(&d_wup, max_w_bytes), "up_tc wup");
+    ck(cudaMalloc(&d_r, static_cast<size_t>(kMaxN) * static_cast<size_t>(kHcDim) * sizeof(float)), "up_tc r");
+    ck(cudaMalloc(&d_rs, static_cast<size_t>(kMaxN) * kHc * sizeof(float)), "up_tc rs");
+    ck(cudaMalloc(&d_wn, static_cast<size_t>(kHcDim) * sizeof(float)), "up_tc wn");
+    ck(cudaMalloc(&d_mix_noq, static_cast<size_t>(kMaxN) * static_cast<size_t>(kEmbd) * sizeof(float)), "up_tc mix0");
+    ck(cudaMalloc(&d_mix_q, static_cast<size_t>(kMaxN) * static_cast<size_t>(kEmbd) * sizeof(float)), "up_tc mix1");
+    ck(cudaMalloc(&d_scratch, max_scratch), "up_tc scratch");
+    ck(cudaMalloc(&d_xq, max_xq_bytes), "up_tc xq");
+    ck(cudaMalloc(&d_ref_xq, max_xq_bytes), "up_tc ref_xq");
+
+    cudaStream_t st = nullptr;
+    ck(cudaStreamCreate(&st), "up_tc stream");
+
+    // 1. Precondition, override, alignment, and scratch-capacity checks
+    {
+        const int n = 17, K = 256;
+        const uint8_t* wc = static_cast<const uint8_t*>(d_wup);
+        const float* ws = H::weight_scales(d_wup, kHcDim, K);
+        const size_t need = static_cast<size_t>(n) * static_cast<size_t>(K) +
+                            ((static_cast<size_t>(n) * sizeof(float) + 15u) & ~size_t(15));
+
+        H::up_tc_override(0);
+        expect(!H::up_tc_enabled(), "up_tc_override(0) disables up_tc_enabled()");
+        expect(!H::gr_up_mean_tc(d_lo, wc, ws, d_r, d_rs, d_wn, d_mix_noq, nullptr, d_scratch, need,
+                                 n, kEmbd, K, kHc, st),
+               "gr_up_mean_tc returns false when STRATA_POLY_HC_FP8_UP_TC is disabled");
+
+        H::up_tc_override(1);
+        expect(H::up_tc_enabled(), "up_tc_override(1) enables up_tc_enabled()");
+        expect(!H::gr_up_mean_tc(d_lo, wc, ws, d_r, d_rs, d_wn, d_mix_noq, nullptr, d_scratch, need - 1,
+                                 n, kEmbd, K, kHc, st),
+               "gr_up_mean_tc rejects insufficient scratch (need - 1)");
+        expect(!H::gr_up_mean_tc(d_lo, wc, ws, d_r, d_rs, d_wn, d_mix_noq, nullptr, d_scratch, 0,
+                                 n, kEmbd, K, kHc, st),
+               "gr_up_mean_tc rejects zero scratch");
+        expect(!H::gr_up_mean_tc(d_lo, wc, ws, d_r, d_rs, d_wn, d_mix_noq, nullptr, d_scratch, need,
+                                 n, kEmbd, K, 2, st),
+               "gr_up_mean_tc rejects hc != 4");
+        expect(!H::gr_up_mean_tc(d_lo, wc, ws, d_r, d_rs, d_wn, d_mix_noq, nullptr, d_scratch, need,
+                                 n, kEmbd, 32, kHc, st),
+               "gr_up_mean_tc rejects K < 64");
+        expect(!H::gr_up_mean_tc(d_lo, wc, ws, d_r, d_rs, d_wn, d_mix_noq, nullptr, d_scratch, need,
+                                 n, kEmbd, 96, kHc, st),
+               "gr_up_mean_tc rejects K % 64 != 0");
+        expect(!H::gr_up_mean_tc(d_lo, wc, ws, d_r, d_rs, d_wn, d_mix_noq, nullptr, d_scratch, need,
+                                 n, kEmbd - 16, K, kHc, st),
+               "gr_up_mean_tc rejects n_embd % 32 != 0");
+        expect(!H::gr_up_mean_tc(d_lo, wc, ws, d_r, d_rs, d_wn, d_mix_noq, nullptr, d_scratch, need,
+                                 0, kEmbd, K, kHc, st),
+               "gr_up_mean_tc rejects n <= 0");
+        expect(!H::gr_up_mean_tc(d_lo + 1, wc, ws, d_r, d_rs, d_wn, d_mix_noq, nullptr, d_scratch, need,
+                                 n, kEmbd, K, kHc, st),
+               "gr_up_mean_tc rejects misaligned lo");
+        expect(!H::gr_up_mean_tc(d_lo, wc + 1, ws, d_r, d_rs, d_wn, d_mix_noq, nullptr, d_scratch, need,
+                                 n, kEmbd, K, kHc, st),
+               "gr_up_mean_tc rejects misaligned wup_codes");
+        expect(!H::gr_up_mean_tc(d_lo, wc, ws + 1, d_r, d_rs, d_wn, d_mix_noq, nullptr, d_scratch, need,
+                                 n, kEmbd, K, kHc, st),
+               "gr_up_mean_tc rejects misaligned wup_scales");
+        expect(!H::gr_up_mean_tc(d_lo, wc, ws, d_r + 1, d_rs, d_wn, d_mix_noq, nullptr, d_scratch, need,
+                                 n, kEmbd, K, kHc, st),
+               "gr_up_mean_tc rejects misaligned r");
+        expect(!H::gr_up_mean_tc(d_lo, wc, ws, d_r, d_rs + 1, d_wn, d_mix_noq, nullptr, d_scratch, need,
+                                 n, kEmbd, K, kHc, st),
+               "gr_up_mean_tc rejects misaligned rs");
+        expect(!H::gr_up_mean_tc(d_lo, wc, ws, d_r, d_rs, d_wn + 1, d_mix_noq, nullptr, d_scratch, need,
+                                 n, kEmbd, K, kHc, st),
+               "gr_up_mean_tc rejects misaligned w_norm");
+        expect(!H::gr_up_mean_tc(d_lo, wc, ws, d_r, d_rs, d_wn, d_mix_noq + 1, nullptr, d_scratch, need,
+                                 n, kEmbd, K, kHc, st),
+               "gr_up_mean_tc rejects misaligned mixed");
+        expect(!H::gr_up_mean_tc(d_lo, wc, ws, d_r, d_rs, d_wn, d_mix_noq, nullptr,
+                                 static_cast<uint8_t*>(d_scratch) + 4, need, n, kEmbd, K, kHc, st),
+               "gr_up_mean_tc rejects misaligned scratch");
+        expect(!H::gr_up_mean_tc(d_lo, wc, ws, d_r, d_rs, d_wn, d_mix_q,
+                                 static_cast<uint8_t*>(d_xq) + 1, d_scratch, need, n, kEmbd, K, kHc, st),
+               "gr_up_mean_tc rejects misaligned mixed_xq");
+    }
+
+    // 2. Accuracy & Q8_1 parity across shapes (QUANT=false and QUANT=true)
+    struct Case {
+        const char* name;
+        int n;
+        int K;
+        bool zero_some_rows;
+        bool zero_all_rows;
+    };
+    const Case cases[] = {
+        {"K=64 n=1", 1, 64, false, false},
+        {"K=64 n=17", 17, 64, false, false},
+        {"K=64 n=129", 129, 64, false, false},
+        {"K=128 n=7", 7, 128, false, false},
+        {"K=128 n=128", 128, 128, false, false},
+        {"K=256 n=1", 1, 256, false, false},
+        {"K=256 n=7", 7, 256, false, false},
+        {"K=256 n=17", 17, 256, false, false},
+        {"K=256 n=127", 127, 256, false, false},
+        {"K=256 n=128", 128, 256, false, false},
+        {"K=256 n=129", 129, 256, false, false},
+        {"K=256 n=1024", 1024, 256, false, false},
+        {"K=512 n=17", 17, 512, false, false},
+        {"K=256 n=129 zero-mix", 129, 256, true, false},
+        {"K=256 n=17 all-zero", 17, 256, false, true},
+    };
+
+    std::vector<float> hwn(static_cast<size_t>(kHcDim));
+    for (float& v : hwn) v = 1.0f + 0.2f * dist_r(rng);
+    ck(cudaMemcpy(d_wn, hwn.data(), hwn.size() * sizeof(float), cudaMemcpyHostToDevice), "h2d wn");
+
+    int last_K = -1;
+    std::vector<uint8_t> hwp;
+    for (const Case& tc : cases) {
+        if (tc.K != last_K) {
+            std::vector<float> hw(static_cast<size_t>(kHcDim) * static_cast<size_t>(tc.K));
+            for (float& v : hw) v = dist_w(rng);
+            const size_t wb = H::packed_bytes(kHcDim, tc.K);
+            hwp.assign(wb, 0);
+            H::quantize_rows_host(hw.data(), kHcDim, tc.K, hwp.data(),
+                                  H::weight_scales_mut(hwp.data(), kHcDim, tc.K));
+            ck(cudaMemcpy(d_wup, hwp.data(), wb, cudaMemcpyHostToDevice), "h2d wup");
+            last_K = tc.K;
+        }
+
+        const size_t lo_elems = static_cast<size_t>(tc.n) * static_cast<size_t>(tc.K);
+        const size_t r_elems = static_cast<size_t>(tc.n) * static_cast<size_t>(kHcDim);
+        const size_t rs_elems = static_cast<size_t>(tc.n) * kHc;
+        const size_t mix_elems = static_cast<size_t>(tc.n) * static_cast<size_t>(kEmbd);
+        const size_t xq_bytes = static_cast<size_t>(tc.n) * strata::kernels::native_q8_1_bytes(kEmbd);
+        const size_t need_scratch = lo_elems + ((static_cast<size_t>(tc.n) * sizeof(float) + 15u) & ~size_t(15));
+
+        std::vector<float> hlo(lo_elems, 0.0f);
+        if (!tc.zero_all_rows) {
+            for (float& v : hlo) v = dist_lo(rng);
+            if (tc.zero_some_rows) {
+                const int zrows[] = {0, 7, 8, 15, 16, 127, 128};
+                for (int zr : zrows) {
+                    if (zr < tc.n) {
+                        std::fill(hlo.begin() + static_cast<size_t>(zr) * static_cast<size_t>(tc.K),
+                                  hlo.begin() + static_cast<size_t>(zr + 1) * static_cast<size_t>(tc.K), 0.0f);
+                    }
+                }
+            }
+        } else if (tc.n >= 2) {
+            // Also include a subnormal row (1e-40f) alongside all-zero rows to verify zero NaN/Inf.
+            std::fill(hlo.begin() + static_cast<size_t>(tc.K),
+                      hlo.begin() + static_cast<size_t>(2 * tc.K), 1e-40f);
+        }
+
+        std::vector<float> hr(r_elems), hrs(rs_elems);
+        for (float& v : hr) v = dist_r(rng);
+        for (float& v : hrs) v = dist_rs(rng);
+
+        ck(cudaMemcpyAsync(d_lo, hlo.data(), lo_elems * sizeof(float), cudaMemcpyHostToDevice, st), "h2d lo");
+        ck(cudaMemcpyAsync(d_r, hr.data(), r_elems * sizeof(float), cudaMemcpyHostToDevice, st), "h2d r");
+        ck(cudaMemcpyAsync(d_rs, hrs.data(), rs_elems * sizeof(float), cudaMemcpyHostToDevice, st), "h2d rs");
+        ck(cudaMemsetAsync(d_mix_noq, 0x5A, mix_elems * sizeof(float), st), "poison mix0");
+        ck(cudaMemsetAsync(d_mix_q, 0xA5, mix_elems * sizeof(float), st), "poison mix1");
+        ck(cudaMemsetAsync(d_xq, 0xCC, xq_bytes, st), "poison xq");
+
+        const uint8_t* d_wc = static_cast<const uint8_t*>(d_wup);
+        const float* d_ws = H::weight_scales(d_wup, kHcDim, tc.K);
+
+        // Pass exact minimum scratch size (`need_scratch`) to verify tight boundary safety.
+        const bool ok0 = H::gr_up_mean_tc(d_lo, d_wc, d_ws, d_r, d_rs, d_wn, d_mix_noq, nullptr,
+                                          d_scratch, need_scratch, tc.n, kEmbd, tc.K, kHc, st);
+        const bool ok1 = H::gr_up_mean_tc(d_lo, d_wc, d_ws, d_r, d_rs, d_wn, d_mix_q, d_xq,
+                                          d_scratch, need_scratch, tc.n, kEmbd, tc.K, kHc, st);
+        const size_t q8_row_bytes = strata::kernels::native_q8_1_bytes(kEmbd);
+        for (int r0 = 0; r0 < tc.n; r0 += 32) {
+            const int chunk = std::min(32, tc.n - r0);
+            strata::kernels::native_quantize_q8_1(
+                d_mix_q + static_cast<size_t>(r0) * static_cast<size_t>(kEmbd),
+                static_cast<uint8_t*>(d_ref_xq) + static_cast<size_t>(r0) * q8_row_bytes,
+                kEmbd, chunk, st);
+        }
+        ck(cudaStreamSynchronize(st), "sync up_tc");
+        expect(ok0 && ok1, tc.name);
+
+        std::vector<float> got_noq(mix_elems), got_q(mix_elems);
+        std::vector<uint8_t> got_xq(xq_bytes), ref_xq(xq_bytes);
+        ck(cudaMemcpy(got_noq.data(), d_mix_noq, mix_elems * sizeof(float), cudaMemcpyDeviceToHost), "d2h mix0");
+        ck(cudaMemcpy(got_q.data(), d_mix_q, mix_elems * sizeof(float), cudaMemcpyDeviceToHost), "d2h mix1");
+        ck(cudaMemcpy(got_xq.data(), d_xq, xq_bytes, cudaMemcpyDeviceToHost), "d2h xq");
+        ck(cudaMemcpy(ref_xq.data(), d_ref_xq, xq_bytes, cudaMemcpyDeviceToHost), "d2h ref_xq");
+
+        bool finite_mix = true;
+        for (size_t i = 0; i < mix_elems; ++i) {
+            if (!std::isfinite(got_noq[i]) || !std::isfinite(got_q[i])) {
+                finite_mix = false;
+                break;
+            }
+        }
+        const bool mix_exact = (std::memcmp(got_noq.data(), got_q.data(), mix_elems * sizeof(float)) == 0);
+        const bool q8_exact = (std::memcmp(got_xq.data(), ref_xq.data(), xq_bytes) == 0);
+
+        std::vector<float> got_xq_f32;
+        bool finite_xq = true;
+        dequant_q8_1_rows(got_xq, tc.n, kEmbd, got_xq_f32, finite_xq);
+
+        // Select rows to compare against exact FP32 CPU reference (all rows for small n; CTA & warp boundaries for large n)
+        std::vector<int> check_rows;
+        if (tc.n <= 32) {
+            for (int r = 0; r < tc.n; ++r) check_rows.push_back(r);
+        } else {
+            auto add_row = [&](int r) {
+                if (r >= 0 && r < tc.n &&
+                    std::find(check_rows.begin(), check_rows.end(), r) == check_rows.end()) {
+                    check_rows.push_back(r);
+                }
+            };
+            for (int r = 0; r < 16; ++r) add_row(r);
+            for (int b = 0; b < tc.n; b += 128) {
+                add_row(b);
+                add_row(b + 7);
+                add_row(b + 8);
+                add_row(b + 15);
+                add_row(b + 63);
+                add_row(b + 64);
+                add_row(b + 127);
+            }
+            for (int r = std::max(0, tc.n - 8); r < tc.n; ++r) add_row(r);
+        }
+
+        std::vector<float> ref_fp32, ref_qlo;
+        ref_gr_up_mean_rows(hlo.data(), hwp.data(), H::weight_scales(hwp.data(), kHcDim, tc.K),
+                            hr.data(), hrs.data(), hwn.data(), check_rows, kEmbd, tc.K, ref_fp32, ref_qlo);
+
+        std::vector<float> sub_mix(check_rows.size() * static_cast<size_t>(kEmbd));
+        std::vector<float> sub_xq(check_rows.size() * static_cast<size_t>(kEmbd));
+        for (size_t ri = 0; ri < check_rows.size(); ++ri) {
+            const size_t src_off = static_cast<size_t>(check_rows[ri]) * static_cast<size_t>(kEmbd);
+            const size_t dst_off = ri * static_cast<size_t>(kEmbd);
+            std::memcpy(sub_mix.data() + dst_off, got_q.data() + src_off, static_cast<size_t>(kEmbd) * sizeof(float));
+            std::memcpy(sub_xq.data() + dst_off, got_xq_f32.data() + src_off, static_cast<size_t>(kEmbd) * sizeof(float));
+        }
+
+        const Metrics m_fp32 = compare_f32(sub_mix.data(), ref_fp32.data(), sub_mix.size());
+        const Metrics m_qlo = compare_f32(sub_mix.data(), ref_qlo.data(), sub_mix.size());
+        const Metrics m_xq = compare_f32(sub_xq.data(), ref_fp32.data(), sub_xq.size());
+
+        std::printf("[hc_fp8] gr_up_mean_tc %-20s: fp32_rel=%.2e qlo_rel=%.2e xq_rel=%.2e mix_eq=%d q8_eq=%d fin=%d/%d\n",
+                    tc.name, m_fp32.rel_l2, m_qlo.rel_l2, m_xq.rel_l2,
+                    mix_exact ? 1 : 0, q8_exact ? 1 : 0, finite_mix ? 1 : 0, finite_xq ? 1 : 0);
+        expect(finite_mix && finite_xq, "gr_up_mean_tc emits finite outputs (no NaN/Inf)");
+        expect(mix_exact, "gr_up_mean_tc QUANT=true and QUANT=false emit identical FP32 mixed");
+        expect(q8_exact, "gr_up_mean_tc QUANT=true Q8_1 matches native_quantize_q8_1 bit-for-bit");
+        expect(m_fp32.rel_l2 < 5e-3, "gr_up_mean_tc mixed rel_l2 < 5e-3 vs exact FP32 reference");
+        expect(m_qlo.rel_l2 < 1e-5, "gr_up_mean_tc mixed rel_l2 < 1e-5 vs quantized-lo FP32 reference");
+        expect(m_xq.rel_l2 < 1e-2, "gr_up_mean_tc mixed_xq dequant rel_l2 < 1e-2 vs exact FP32 reference");
+    }
+
+    H::up_tc_override(-1);
+
+    cudaStreamDestroy(st);
+    cudaFree(d_lo);
+    cudaFree(d_wup);
+    cudaFree(d_r);
+    cudaFree(d_rs);
+    cudaFree(d_wn);
+    cudaFree(d_mix_noq);
+    cudaFree(d_mix_q);
+    cudaFree(d_scratch);
+    cudaFree(d_xq);
+    cudaFree(d_ref_xq);
+}
+
+void bench_gr_up_mean_tc() {
+    namespace H = strata::poly::hc_fp8;
+    constexpr int kHc = 4;
+    constexpr int kEmbd = 2048;
+    constexpr int kHcDim = kHc * kEmbd;
+    constexpr int kN = 1024;
+    constexpr int kK = 256;
+
+    std::mt19937 rng(202612);
+    std::normal_distribution<float> dist_lo(0.0f, 0.25f);
+    std::normal_distribution<float> dist_w(0.0f, 0.05f);
+    std::normal_distribution<float> dist_r(0.0f, 0.65f);
+    std::uniform_real_distribution<float> dist_rs(0.6f, 1.6f);
+
+    std::vector<float> hlo(static_cast<size_t>(kN) * kK);
+    std::vector<uint16_t> hlob(static_cast<size_t>(kN) * kK);
+    std::vector<float> hw(static_cast<size_t>(kHcDim) * kK);
+    std::vector<float> hr(static_cast<size_t>(kN) * kHcDim);
+    std::vector<float> hrs(static_cast<size_t>(kN) * kHc);
+    std::vector<float> hwn(static_cast<size_t>(kHcDim));
+    for (size_t i = 0; i < hlo.size(); ++i) {
+        hlo[i] = dist_lo(rng);
+        hlob[i] = f32_to_bf16_rn_host(hlo[i]);
+    }
+    for (float& v : hw) v = dist_w(rng);
+    for (float& v : hr) v = dist_r(rng);
+    for (float& v : hrs) v = dist_rs(rng);
+    for (float& v : hwn) v = 1.0f + 0.2f * dist_r(rng);
+
+    const size_t wb = H::packed_bytes(kHcDim, kK);
+    std::vector<uint8_t> hwp(wb, 0);
+    H::quantize_rows_host(hw.data(), kHcDim, kK, hwp.data(), H::weight_scales_mut(hwp.data(), kHcDim, kK));
+
+    const size_t wup_bf16_bytes = static_cast<size_t>(kHcDim) * kK * sizeof(uint16_t);
+    const size_t mix_bytes = static_cast<size_t>(kN) * kEmbd * sizeof(float);
+    const size_t xq_bytes = static_cast<size_t>(kN) * strata::kernels::native_q8_1_bytes(kEmbd);
+
+    float *d_lo = nullptr, *d_r = nullptr, *d_rs = nullptr, *d_wn = nullptr, *d_mix_bf16 = nullptr, *d_mix_fp8 = nullptr;
+    uint16_t *d_lob = nullptr, *d_wup_bf16 = nullptr;
+    void *d_wup = nullptr, *d_xq = nullptr;
+
+    ck(cudaMalloc(&d_lo, hlo.size() * sizeof(float)), "bench lo");
+    ck(cudaMalloc(&d_lob, hlob.size() * sizeof(uint16_t)), "bench lob");
+    ck(cudaMalloc(&d_wup, wb), "bench wup");
+    ck(cudaMalloc(&d_wup_bf16, wup_bf16_bytes), "bench wup_bf16");
+    ck(cudaMalloc(&d_r, hr.size() * sizeof(float)), "bench r");
+    ck(cudaMalloc(&d_rs, hrs.size() * sizeof(float)), "bench rs");
+    ck(cudaMalloc(&d_wn, hwn.size() * sizeof(float)), "bench wn");
+    ck(cudaMalloc(&d_mix_bf16, mix_bytes), "bench mix_bf16");
+    ck(cudaMalloc(&d_mix_fp8, mix_bytes), "bench mix_fp8");
+    ck(cudaMalloc(&d_xq, xq_bytes), "bench xq");
+
+    ck(cudaMemcpy(d_lo, hlo.data(), hlo.size() * sizeof(float), cudaMemcpyHostToDevice), "bench h2d lo");
+    ck(cudaMemcpy(d_lob, hlob.data(), hlob.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "bench h2d lob");
+    ck(cudaMemcpy(d_wup, hwp.data(), wb, cudaMemcpyHostToDevice), "bench h2d wup");
+    ck(cudaMemcpy(d_r, hr.data(), hr.size() * sizeof(float), cudaMemcpyHostToDevice), "bench h2d r");
+    ck(cudaMemcpy(d_rs, hrs.data(), hrs.size() * sizeof(float), cudaMemcpyHostToDevice), "bench h2d rs");
+    ck(cudaMemcpy(d_wn, hwn.data(), hwn.size() * sizeof(float), cudaMemcpyHostToDevice), "bench h2d wn");
+
+    cudaStream_t st = nullptr;
+    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+    ck(cudaStreamCreate(&st), "bench stream");
+    ck(cudaEventCreate(&ev0), "bench ev0");
+    ck(cudaEventCreate(&ev1), "bench ev1");
+
+    const uint8_t* d_wc = static_cast<const uint8_t*>(d_wup);
+    const float* d_ws = H::weight_scales(d_wup, kHcDim, kK);
+    H::up_tc_override(1);
+
+    for (int qmode = 0; qmode < 2; ++qmode) {
+        void* xq = qmode ? d_xq : nullptr;
+        constexpr int kWarm = 20;
+        constexpr int kIters = 200;
+
+        for (int i = 0; i < kWarm; ++i) {
+            H::dequant_bf16(d_wup, kHcDim, kK, d_wup_bf16, st);
+            strata::poly::q4_gr_up_mean_tc(d_lob, d_wup_bf16, d_r, d_rs, d_wn, d_mix_bf16, xq, kN, kEmbd, kHc, kK, st);
+        }
+        ck(cudaStreamSynchronize(st), "bench warm bf16");
+        ck(cudaEventRecord(ev0, st), "bench rec0 bf16");
+        for (int i = 0; i < kIters; ++i) {
+            H::dequant_bf16(d_wup, kHcDim, kK, d_wup_bf16, st);
+            strata::poly::q4_gr_up_mean_tc(d_lob, d_wup_bf16, d_r, d_rs, d_wn, d_mix_bf16, xq, kN, kEmbd, kHc, kK, st);
+        }
+        ck(cudaEventRecord(ev1, st), "bench rec1 bf16");
+        ck(cudaEventSynchronize(ev1), "bench sync bf16");
+        float bf16_total_ms = 0.0f;
+        ck(cudaEventElapsedTime(&bf16_total_ms, ev0, ev1), "bench elapsed bf16");
+
+        for (int i = 0; i < kWarm; ++i) {
+            H::gr_up_mean_tc(d_lo, d_wc, d_ws, d_r, d_rs, d_wn, d_mix_fp8, xq, d_wup_bf16, wup_bf16_bytes,
+                             kN, kEmbd, kK, kHc, st);
+        }
+        ck(cudaStreamSynchronize(st), "bench warm fp8");
+        ck(cudaEventRecord(ev0, st), "bench rec0 fp8");
+        for (int i = 0; i < kIters; ++i) {
+            H::gr_up_mean_tc(d_lo, d_wc, d_ws, d_r, d_rs, d_wn, d_mix_fp8, xq, d_wup_bf16, wup_bf16_bytes,
+                             kN, kEmbd, kK, kHc, st);
+        }
+        ck(cudaEventRecord(ev1, st), "bench rec1 fp8");
+        ck(cudaEventSynchronize(ev1), "bench sync fp8");
+        float fp8_total_ms = 0.0f;
+        ck(cudaEventElapsedTime(&fp8_total_ms, ev0, ev1), "bench elapsed fp8");
+
+        std::vector<float> got_bf16(static_cast<size_t>(kN) * kEmbd), got_fp8(static_cast<size_t>(kN) * kEmbd);
+        ck(cudaMemcpy(got_bf16.data(), d_mix_bf16, mix_bytes, cudaMemcpyDeviceToHost), "bench d2h bf16");
+        ck(cudaMemcpy(got_fp8.data(), d_mix_fp8, mix_bytes, cudaMemcpyDeviceToHost), "bench d2h fp8");
+        const Metrics m = compare_f32(got_fp8.data(), got_bf16.data(), got_fp8.size());
+
+        const double bf16_ms = bf16_total_ms / static_cast<double>(kIters);
+        const double fp8_ms = fp8_total_ms / static_cast<double>(kIters);
+        const double flops = 2.0 * static_cast<double>(kN) * static_cast<double>(kHcDim) * static_cast<double>(kK);
+        std::printf("[hc_fp8] --bench gr_up_mean_tc (n=%d embd=%d K=%d QUANT=%d): "
+                    "dequant+BF16=%.4f ms (%.1f TF/s) vs FP8=%.4f ms (%.1f TF/s) | speedup=%.3fx | rel_l2=%.2e\n",
+                    kN, kEmbd, kK, qmode, bf16_ms, (flops / (bf16_ms * 1e-3)) / 1e12,
+                    fp8_ms, (flops / (fp8_ms * 1e-3)) / 1e12, bf16_ms / fp8_ms, m.rel_l2);
+    }
+
+    H::up_tc_override(-1);
+
+    cudaEventDestroy(ev0);
+    cudaEventDestroy(ev1);
+    cudaStreamDestroy(st);
+    cudaFree(d_lo);
+    cudaFree(d_lob);
+    cudaFree(d_wup);
+    cudaFree(d_wup_bf16);
+    cudaFree(d_r);
+    cudaFree(d_rs);
+    cudaFree(d_wn);
+    cudaFree(d_mix_bf16);
+    cudaFree(d_mix_fp8);
+    cudaFree(d_xq);
+}
+
 }  // namespace
 
-int main() {
-    int n_dev = 0;
-    if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev <= 0) {
-        std::printf("hc_fp8_test: no CUDA device; skipping\n");
-        return 0;
+int main(int argc, char** argv) {
+    try {
+        bool run_bench = false;
+        for (int i = 1; i < argc; ++i) {
+            if (std::strcmp(argv[i], "--bench") == 0) run_bench = true;
+        }
+        int n_dev = 0;
+        if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev <= 0) {
+            std::printf("hc_fp8_test: no CUDA device; skipping\n");
+            return 0;
+        }
+        cudaDeviceProp prop{};
+        ck(cudaGetDeviceProperties(&prop, 0), "get props");
+        std::printf("hc_fp8_test: GPU %s (sm_%d%d), supported=%d\n",
+                    prop.name, prop.major, prop.minor, strata::poly::hc_fp8::device_supported() ? 1 : 0);
+        if (!strata::poly::hc_fp8::device_supported()) {
+            std::printf("hc_fp8_test: device < sm_89; skipping FP8 TC checks cleanly\n");
+            return 0;
+        }
+        strata::poly::hc_fp8::warm();
+        test_e4m3_conversion();
+        test_dequant_bf16();
+        test_norm_encode_no_xn_and_inv();
+        test_merged_down_inject_layout_parity();
+        test_gemm_shapes();
+        test_fused_decode_chain_and_graph();
+        test_gr_up_mean_tc();
+        if (run_bench) bench_gr_up_mean_tc();
+        std::printf("hc_fp8_test: %d checks, %d failed\n", g_checks, g_failed);
+        return g_failed ? 1 : 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "hc_fp8_test EXCEPTION: %s\n", e.what());
+        return 1;
     }
-    cudaDeviceProp prop{};
-    ck(cudaGetDeviceProperties(&prop, 0), "get props");
-    std::printf("hc_fp8_test: GPU %s (sm_%d%d), supported=%d\n",
-                prop.name, prop.major, prop.minor, strata::poly::hc_fp8::device_supported() ? 1 : 0);
-    if (!strata::poly::hc_fp8::device_supported()) {
-        std::printf("hc_fp8_test: device < sm_89; skipping FP8 TC checks cleanly\n");
-        return 0;
-    }
-    strata::poly::hc_fp8::warm();
-    test_e4m3_conversion();
-    test_dequant_bf16();
-    test_norm_encode_no_xn_and_inv();
-    test_merged_down_inject_layout_parity();
-    test_gemm_shapes();
-    test_fused_decode_chain_and_graph();
-    std::printf("hc_fp8_test: %d checks, %d failed\n", g_checks, g_failed);
-    return g_failed ? 1 : 0;
 }
