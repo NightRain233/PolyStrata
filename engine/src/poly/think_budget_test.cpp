@@ -544,6 +544,202 @@ int main() {
         check(ss85 > 1800000000 && ss85 < INT_MAX, "INT_MAX with soft_ratio=0.85 stays finite and in range");
     }
 
+    // 13. Opt-in fixed soft-bias tail-window cap (soft_tail_max_tokens) & env parser.
+    {
+        auto legacy_soft_start = [](int budget, float ratio) -> int {
+            if (budget <= 0) return 0;
+            const double prod = std::floor(static_cast<double>(budget) * static_cast<double>(ratio));
+            return static_cast<int>(std::clamp(prod, 0.0, static_cast<double>(budget)));
+        };
+
+        // 13a: soft_tail_max_tokens = 0 matches legacy pure-ratio across budgets and ratios.
+        const int budgets[] = {0, 1, 10, 100, 1000, 16384, 24576, INT_MAX};
+        const float ratios[] = {0.0f, 0.5f, 0.85f, 1.0f};
+        for (int b : budgets) {
+            for (float r : ratios) {
+                ThinkBudgetConfig cfg;
+                cfg.budget = b;
+                cfg.end_ids = {151668};
+                cfg.soft_ratio = r;
+                cfg.soft_tail_max_tokens = 0;
+                ThinkBudgetState st(cfg);
+                check(st.soft_start() == legacy_soft_start(b, r), "tail_max=0 matches legacy soft_start");
+
+                // Negative soft_tail_max_tokens clamps to 0 (legacy behavior).
+                cfg.soft_tail_max_tokens = -42;
+                ThinkBudgetState st_neg(cfg);
+                check(st_neg.soft_tail_max_tokens == 0, "negative tail_max clamps to 0");
+                check(st_neg.soft_start() == legacy_soft_start(b, r), "negative tail_max matches legacy soft_start");
+            }
+        }
+
+        // 13b: budget = 0, tail_max = 128 -> soft_start == 0, no underflow, max_spec_window(16) == 1.
+        {
+            ThinkBudgetConfig cfg;
+            cfg.budget = 0;
+            cfg.end_ids = {151668};
+            cfg.soft_tail_max_tokens = 128;
+            ThinkBudgetState st(cfg);
+            check(st.soft_start() == 0, "budget=0 tail_max=128 -> soft_start=0");
+            check(st.max_spec_window(16) == 1, "budget=0 tail_max=128 -> max_spec_window(16)=1");
+        }
+
+        // 13c: budget < tail_max.
+        {
+            ThinkBudgetConfig cfg;
+            cfg.budget = 100;
+            cfg.end_ids = {151668};
+            cfg.soft_ratio = 0.85f;
+            cfg.soft_tail_max_tokens = 128;
+            ThinkBudgetState st(cfg);
+            check(st.soft_start() == 85, "budget=100 ratio=0.85 tail_max=128 -> soft_start=85");
+
+            cfg.soft_ratio = 0.0f;
+            ThinkBudgetState st0(cfg);
+            check(st0.soft_start() == 0, "budget=100 ratio=0.0 tail_max=128 -> soft_start=0");
+        }
+
+        // 13d: budget = 128, soft_ratio = 0.85, tail_max = 128 -> floor(128 * 0.85) = 108.
+        {
+            ThinkBudgetConfig cfg;
+            cfg.budget = 128;
+            cfg.end_ids = {151668};
+            cfg.soft_ratio = 0.85f;
+            cfg.soft_tail_max_tokens = 128;
+            ThinkBudgetState st(cfg);
+            check(st.soft_start() == 108, "budget=128 ratio=0.85 tail_max=128 -> soft_start=108");
+        }
+
+        // 13e: budget = 16384, soft_ratio = 0.85, tail_max = 128 -> soft_start = 16256 and full window checks.
+        {
+            ThinkBudgetConfig cfg;
+            cfg.budget = 16384;
+            cfg.end_ids = {151668};
+            cfg.soft_ratio = 0.85f;
+            cfg.soft_bias = 6.0f;
+            cfg.soft_tail_max_tokens = 128;
+            ThinkBudgetState st(cfg);
+            int32_t tok = -1;
+            float bias = 0.0f;
+            check(st.soft_start() == 16256, "budget=16384 ratio=0.85 tail_max=128 -> soft_start=16256");
+            check(st.max_spec_window(16) == 16 && !st.needs_host_sampling(),
+                  "16384/128: full window 16 and no host sampling at 0");
+
+            st.think_tokens = 16240;
+            check(st.max_spec_window(16) == 16 && !st.needs_host_sampling(),
+                  "16384/128: full window 16 and no host sampling at 16240");
+
+            st.think_tokens = 16250;
+            check(st.max_spec_window(16) == 6 && !st.needs_host_sampling(),
+                  "16384/128: clamped window 6 at 16250");
+
+            st.think_tokens = 16255;
+            check(st.max_spec_window(16) == 1 && !st.needs_host_sampling(),
+                  "16384/128: clamped window 1 and no host sampling at 16255");
+
+            st.think_tokens = 16256;
+            check(st.needs_host_sampling() && st.max_spec_window(16) == 1,
+                  "16384/128: at 16256 forces host sampling and window 1");
+            check(st.pending_soft_bias(tok, bias) && tok == 151668 && near(bias, 6.0f * (1.0f / 128.0f)),
+                  "16384/128: at 16256 bias is soft_bias * 1/128");
+
+            st.think_tokens = 16383;
+            check(st.pending_soft_bias(tok, bias) && tok == 151668 && near(bias, 6.0f),
+                  "16384/128: at 16383 bias is soft_bias");
+
+            st.observe(42);
+            check(st.think_tokens == 16384 && st.injecting && st.next_forced_token(tok) && tok == 151668,
+                  "16384/128: at 16384 hard injection triggers");
+        }
+
+        // 13f: budget = 24576, soft_ratio = 0.85, tail_max = 128 -> soft_start = 24448.
+        {
+            ThinkBudgetConfig cfg;
+            cfg.budget = 24576;
+            cfg.end_ids = {151668};
+            cfg.soft_ratio = 0.85f;
+            cfg.soft_tail_max_tokens = 128;
+            ThinkBudgetState st(cfg);
+            check(st.soft_start() == 24448, "budget=24576 ratio=0.85 tail_max=128 -> soft_start=24448");
+        }
+
+        // 13g: soft_ratio = 1.0, tail_max = 128 -> soft_start == budget.
+        {
+            ThinkBudgetConfig cfg;
+            cfg.budget = 16384;
+            cfg.end_ids = {151668};
+            cfg.soft_ratio = 1.0f;
+            cfg.soft_tail_max_tokens = 128;
+            ThinkBudgetState st(cfg);
+            check(st.soft_start() == 16384, "soft_ratio=1.0 tail_max=128 -> soft_start==budget");
+        }
+
+        // 13h: INT_MAX overflow safety with soft_tail_max_tokens.
+        {
+            ThinkBudgetConfig cfg;
+            cfg.budget = INT_MAX;
+            cfg.end_ids = {151668};
+            cfg.soft_ratio = 0.85f;
+            cfg.soft_tail_max_tokens = 128;
+            ThinkBudgetState st(cfg);
+            check(st.soft_start() == INT_MAX - 128, "INT_MAX tail_max=128 -> INT_MAX - 128");
+
+            cfg.soft_tail_max_tokens = INT_MAX;
+            ThinkBudgetState st_max(cfg);
+            check(st_max.soft_start() == legacy_soft_start(INT_MAX, 0.85f),
+                  "INT_MAX tail_max=INT_MAX -> floor(INT_MAX * soft_ratio)");
+        }
+
+        // 13i: Continuation leg with soft_tail_max_tokens=128, budget=16384, elapsed=16260, end_ids={10,20}, end_match=1.
+        {
+            ThinkBudgetConfig cfg;
+            cfg.budget = 16384;
+            cfg.end_ids = {10, 20};
+            cfg.soft_ratio = 0.85f;
+            cfg.soft_bias = 6.0f;
+            cfg.soft_tail_max_tokens = 128;
+            cfg.initial_think_tokens = 16260;
+            cfg.initial_end_match = 1;
+            ThinkBudgetState st(cfg);
+            int32_t tok = -1;
+            float bias = 0.0f;
+            check(st.pending_soft_bias(tok, bias) && tok == 20 && near(bias, 6.0f * (5.0f / 128.0f)),
+                  "continuation tail_max=128 emits exact bias soft_bias*5/128 on token 20");
+        }
+
+        // 13j: initially_open=false, open_ids={5,6,7}, budget=16384, tail_max=128.
+        {
+            ThinkBudgetConfig cfg;
+            cfg.budget = 16384;
+            cfg.open_ids = {5, 6, 7};
+            cfg.end_ids = {99};
+            cfg.initially_open = false;
+            cfg.soft_ratio = 0.85f;
+            cfg.soft_bias = 6.0f;
+            cfg.soft_tail_max_tokens = 128;
+            ThinkBudgetState st(cfg);
+            check(st.max_spec_window(16260) == 16259,
+                  "initially_open=false tail_max=128: max_spec_window(16260)==16259");
+            check(st.max_spec_window(16259) == 16259,
+                  "initially_open=false tail_max=128: max_spec_window(16259)==16259");
+        }
+
+        // 13k: parse_think_tail_max_env parsing and rejection cases.
+        check(parse_think_tail_max_env(nullptr) == 0, "env nullptr -> 0");
+        check(parse_think_tail_max_env("") == 0, "env empty -> 0");
+        check(parse_think_tail_max_env("   ") == 0, "env spaces -> 0");
+        check(parse_think_tail_max_env("0") == 0, "env 0 -> 0");
+        check(parse_think_tail_max_env("128") == 128, "env 128 -> 128");
+        check(parse_think_tail_max_env(" 128 ") == 128, "env ' 128 ' -> 128");
+        check(parse_think_tail_max_env("-1") == 0, "env -1 -> 0");
+        check(parse_think_tail_max_env("+128") == 0, "env +128 -> 0");
+        check(parse_think_tail_max_env("abc") == 0, "env abc -> 0");
+        check(parse_think_tail_max_env("12a") == 0, "env 12a -> 0");
+        check(parse_think_tail_max_env("9999999999999") == 0, "env huge -> 0");
+        check(parse_think_tail_max_env("2147483647") == INT_MAX, "env INT_MAX -> INT_MAX");
+        check(parse_think_tail_max_env("2147483648") == 0, "env INT_MAX+1 -> 0");
+    }
+
     std::printf("%s\n", g_fail == 0 ? "think_budget_test: all passed" : "think_budget_test: FAILED");
     return g_fail == 0 ? 0 : 1;
 }

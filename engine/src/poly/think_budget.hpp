@@ -25,6 +25,7 @@ struct ThinkBudgetConfig {
     bool initially_open = true;
     float soft_ratio = 0.85f;         // clamped to [0.0f, 1.0f]
     float soft_bias = 6.0f;           // clamped to [0.0f, 100.0f]
+    int soft_tail_max_tokens = 0;     // 0: disabled (legacy pure-ratio); > 0: cap soft-bias tail window length in tokens
     // Continuation-leg initial progress (default 0 on leg 0; preserves exact soft ramp & KMP/prefix progress).
     int initial_think_tokens = 0;
     int initial_end_match = 0;
@@ -91,6 +92,22 @@ inline bool parse_think_id_list(const char* raw, std::vector<int32_t>& out) {
     }
 }
 
+/// Parse STRATA_NATIVE_THINK_BUDGET_TAIL_MAX: strictly ASCII digits with optional surrounding ASCII spaces.
+/// Returns 0 on nullptr, empty, negative, signed, trailing garbage, non-digits, or overflow above INT_MAX.
+inline int parse_think_tail_max_env(const char* raw) noexcept {
+    if (!raw || *raw == '\0') return 0;
+    const char* s = raw;
+    while (*s == ' ') ++s;
+    if (!std::isdigit(static_cast<unsigned char>(*s))) return 0;
+    errno = 0;
+    char* end = nullptr;
+    const long long v = std::strtoll(s, &end, 10);
+    if (errno == ERANGE || end == s || v < 0 || v > INT_MAX) return 0;
+    while (*end == ' ') ++end;
+    if (*end != '\0') return 0;
+    return static_cast<int>(v);
+}
+
 /// Independent per-request / per-slot soft + hard thinking budget state machine.
 ///
 /// Lifecycle per generated token:
@@ -118,6 +135,7 @@ struct ThinkBudgetState {
     bool initially_open = true;
     float soft_ratio = 0.85f;
     float soft_bias = 6.0f;
+    int soft_tail_max_tokens = 0;
 
     bool in_think = false;
     int think_tokens = 0;
@@ -138,6 +156,7 @@ struct ThinkBudgetState {
         initially_open = cfg.initially_open;
         soft_ratio = std::isfinite(cfg.soft_ratio) ? std::clamp(cfg.soft_ratio, 0.0f, 1.0f) : 0.85f;
         soft_bias = std::isfinite(cfg.soft_bias) ? std::clamp(cfg.soft_bias, 0.0f, 100.0f) : 6.0f;
+        soft_tail_max_tokens = std::max(0, cfg.soft_tail_max_tokens);
 
         end_lps_ = build_lps(end_ids);
 
@@ -187,7 +206,12 @@ struct ThinkBudgetState {
         if (budget <= 0) return 0;
         const double prod = std::floor(static_cast<double>(budget) * static_cast<double>(soft_ratio));
         const double clamped = std::clamp(prod, 0.0, static_cast<double>(budget));
-        return static_cast<int>(clamped);
+        int ss = static_cast<int>(clamped);
+        if (soft_tail_max_tokens > 0) {
+            const int tail_cap = std::min(budget, soft_tail_max_tokens);
+            ss = std::max(ss, budget - tail_cap);
+        }
+        return ss;
     }
 
     bool next_forced_token(int32_t& out) const noexcept {

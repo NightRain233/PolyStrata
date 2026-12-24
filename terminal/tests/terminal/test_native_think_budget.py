@@ -637,6 +637,98 @@ class TestNativeThinkBudgetUnit(unittest.TestCase):
             self.assertEqual(svc_old.status.get("thinking_budget"), 3072)
             self.assertNotIn("think_budget=", eng_old.calls[0]["wire"])
 
+    def test_soft_tail_max_default_off_omits_wire_key(self):
+        eng = _NativeBudgetMockEngine(self.tok, advertise=True)
+        svc = Service(eng, self.tok, self.tpl, model_name="qwen4-35b-a3b")
+        svc.answer_room = False
+        parser = OutputParser(thinking=True, call_format="function", compact_think=True)
+
+        env_clean = {k: v for k, v in os.environ.items() if k != "STRATA_NATIVE_THINK_BUDGET_TAIL_MAX"}
+        env_clean["STRATA_NATIVE_THINK_BUDGET"] = "1"
+        with mock.patch.dict(os.environ, env_clean, clear=True):
+            self.assertEqual(S.native_think_budget_tail_max(), 0)
+            spec = svc._native_think_budget_spec(parser, 16384)
+            self.assertNotIn("soft_tail_max", spec)
+            wire = StrataEngine._think_budget_wire_keys(spec)
+            self.assertNotIn("think_soft_tail_max=", wire)
+            # Explicit 0 under env 0 also emits nothing (byte-identical).
+            self.assertNotIn("think_soft_tail_max=", StrataEngine._think_budget_wire_keys({**spec, "soft_tail_max": 0}))
+
+        with mock.patch.dict(os.environ, {"STRATA_NATIVE_THINK_BUDGET": "1", "STRATA_NATIVE_THINK_BUDGET_TAIL_MAX": "0"}, clear=False):
+            self.assertEqual(S.native_think_budget_tail_max(), 0)
+            spec0 = svc._native_think_budget_spec(parser, 16384)
+            self.assertNotIn("soft_tail_max", spec0)
+            self.assertNotIn("think_soft_tail_max=", StrataEngine._think_budget_wire_keys(spec0))
+
+    def test_soft_tail_max_env_emits_and_preserves_across_continuation(self):
+        eng = _NativeBudgetMockEngine(self.tok, advertise=True)
+        svc = Service(eng, self.tok, self.tpl, model_name="qwen4-35b-a3b")
+        svc.answer_room = False
+        parser = OutputParser(thinking=True, call_format="function", compact_think=True)
+
+        with mock.patch.dict(os.environ, {"STRATA_NATIVE_THINK_BUDGET": "1", "STRATA_NATIVE_THINK_BUDGET_TAIL_MAX": "128"}, clear=False):
+            self.assertEqual(S.native_think_budget_tail_max(), 128)
+            spec = svc._native_think_budget_spec(parser, 16384)
+            self.assertEqual(spec["soft_tail_max"], 128)
+            wire = StrataEngine._think_budget_wire_keys(spec)
+            self.assertIn(" think_soft_tail_max=128", wire)
+
+            # Continuation leg preserves soft_tail_max through _advance_think_budget_cfg.
+            leg1 = _advance_think_budget_cfg(spec, [1, 2, 3, 4])
+            self.assertEqual(leg1["soft_tail_max"], 128)
+            self.assertIn(" think_soft_tail_max=128", StrataEngine._think_budget_wire_keys(leg1))
+
+            # Explicit soft_tail_max=0 under non-zero env emits think_soft_tail_max=0 to override engine fallback.
+            wire_override = StrataEngine._think_budget_wire_keys({**spec, "soft_tail_max": 0})
+            self.assertIn(" think_soft_tail_max=0", wire_override)
+
+            # initially_open=False path also receives soft_tail_max when env > 0.
+            parser_closed = OutputParser(thinking=True, call_format="gemma", opened=False)
+            svc.call_format = "gemma"
+            spec_closed = svc._native_think_budget_spec(parser_closed, 16384)
+            self.assertFalse(spec_closed["initially_open"])
+            self.assertEqual(spec_closed["soft_tail_max"], 128)
+            self.assertIn(" think_soft_tail_max=128", StrataEngine._think_budget_wire_keys(spec_closed))
+            # Waiting continuation leg also preserves soft_tail_max.
+            self.assertGreater(len(spec_closed["open_ids"]), 1)
+            mid_open = _advance_think_budget_cfg(spec_closed, list(spec_closed["open_ids"][:1]))
+            self.assertIsNotNone(mid_open)
+            self.assertEqual(mid_open["soft_tail_max"], 128)
+
+            # Full svc.run passes think_soft_tail_max=128 on the wire.
+            svc.call_format = "function"
+            ids, thinking, max_new = svc.prepare(
+                [{"role": "user", "content": "hi"}], None, {}, 2048, req={"thinking_budget": 24},
+            )
+            list(svc.run(ids, thinking, None, max_new, {"thinking_budget": 24}, threading.Event()))
+            self.assertIn(" think_soft_tail_max=128", eng.calls[0]["wire"])
+
+    def test_soft_tail_max_invalid_and_huge_env_values(self):
+        eng = _NativeBudgetMockEngine(self.tok, advertise=True)
+        svc = Service(eng, self.tok, self.tpl, model_name="qwen4-35b-a3b")
+        parser = OutputParser(thinking=True, call_format="function", compact_think=True)
+
+        for bad in ("-5", "abc", "²", "١", "+128", "12a", "", "   ", "0"):
+            with mock.patch.dict(os.environ, {"STRATA_NATIVE_THINK_BUDGET_TAIL_MAX": bad}, clear=False):
+                self.assertEqual(S.native_think_budget_tail_max(), 0, f"bad={bad!r}")
+                spec = svc._native_think_budget_spec(parser, 16384)
+                self.assertNotIn("soft_tail_max", spec, f"bad={bad!r}")
+                self.assertNotIn("think_soft_tail_max=", StrataEngine._think_budget_wire_keys(spec), f"bad={bad!r}")
+
+        for huge in ("9999999999999", "9" * 5000):
+            with mock.patch.dict(os.environ, {"STRATA_NATIVE_THINK_BUDGET_TAIL_MAX": huge}, clear=False):
+                self.assertEqual(S.native_think_budget_tail_max(), S._THINK_BUDGET_INT32_MAX)
+                spec = svc._native_think_budget_spec(parser, 16384)
+                self.assertEqual(spec["soft_tail_max"], S._THINK_BUDGET_INT32_MAX)
+                self.assertIn(f" think_soft_tail_max={S._THINK_BUDGET_INT32_MAX}", StrataEngine._think_budget_wire_keys(spec))
+
+        # Direct wire-key clamp when caller supplies huge int in dict.
+        spec_huge = svc._native_think_budget_spec(parser, 16384)
+        self.assertIn(
+            f" think_soft_tail_max={S._THINK_BUDGET_INT32_MAX}",
+            StrataEngine._think_budget_wire_keys({**spec_huge, "soft_tail_max": 3_000_000_000}),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
