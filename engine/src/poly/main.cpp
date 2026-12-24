@@ -1471,15 +1471,20 @@ struct Session {
             }
             return true;
         };
+        bool co_aborted = false;
         if (chunk_co) {
             if (r.resume == n && !co_rem.empty()) {
-                (void) drain_co_only(r.resume);
+                if (!drain_co_only(r.resume)) {
+                    co_aborted = true;
+                    co_done = false;
+                    r.finish = "cancel";
+                }
             }
         } else if (r.resume == n && !co_read.empty() && !stop.load()) {
             co_done = engine.read(ids.data(), 0, nullptr, 0, nullptr, co_read.data(), (int) co_read.size());
             co_read.clear();
         }
-        for (int64_t i = r.resume; i < n;) {
+        for (int64_t i = r.resume; !co_aborted && i < n;) {
             if (stop.load() || g_sig_quit != 0) {
                 co_rem.clear();
                 r.finish = "cancel";
@@ -1566,7 +1571,12 @@ struct Session {
             } else {
                 if (chunk_co) {
                     if (last && !co_rem.empty()) {
-                        if (!drain_co_only(i)) break;
+                        if (!drain_co_only(i)) {
+                            co_aborted = true;
+                            co_done = false;
+                            r.finish = "cancel";
+                            break;
+                        }
                     } else if (!last && !co_rem.empty()) {
                         // Defensive fallback: co_read requires pictures.at.empty() so !text should not occur.
                         co_rem.clear();
@@ -1621,13 +1631,14 @@ struct Session {
                 break;
             }
         }
-        finish_read(/*allow_refill=*/std::strcmp(r.finish, "cancel") != 0 && !stop.load() && g_sig_quit == 0);
-        if (fused_last_done && std::strcmp(r.finish, "cancel") != 0 && !stop.load() && g_sig_quit == 0) {
+        const bool cancelled = co_aborted || std::strcmp(r.finish, "cancel") == 0;
+        finish_read(/*allow_refill=*/!cancelled && !stop.load() && g_sig_quit == 0);
+        if (fused_last_done && !cancelled && !stop.load() && g_sig_quit == 0) {
             kept.after_prompt(n, engine.logits(), (size_t) engine.n_vocab());
         }
         kept.prompt_was(r.deferred_first_token ? (n - 1) : n);
         r.prompt_ms = ms_since(t0);
-        if (std::strcmp(r.finish, "cancel") == 0) return r;
+        if (cancelled) return r;
         // the prefix snapshot reads the attention rows: take it while the cache is still whole in VRAM (--kv-block-stage-above).
         // On KV CoW + deferred-first-token fused BCO, defer capture_prefix() until after DONE/BCOK/BADM flush
         // so its snapshot copy stays off HTTP TTFT.
