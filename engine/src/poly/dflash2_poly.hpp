@@ -38,9 +38,9 @@ public:
 #endif
     static constexpr int kMaxDrafts = 7;    ///< max drafted tokens per round
 #if defined(STRATA_GPU_METAL)
-    static constexpr int kMaxBatchSlots = 65;   ///< max independent per-sequence KV ring slots (slot 0 + lazy 1..64)
-    static constexpr int kMaxBatchReqs = 16;    ///< max simultaneous sequences per draft_batch() call (R64 opt-in)
-    static constexpr int kBatchLandingRows = 64; ///< device tap landing rows for batch verify (R64 opt-in; 32 when off)
+    static constexpr int kMaxBatchSlots = 65;    ///< max independent per-sequence KV ring slots (slot 0 + lazy 1..64)
+    static constexpr int kMaxBatchReqs = 64;     ///< max simultaneous sequences per draft_batch() call (R256 opt-in; 16 for R64; 8 when off)
+    static constexpr int kBatchLandingRows = 256; ///< device tap landing rows for batch verify (R256 opt-in; 64 for R64; 32 when off)
 #else
     static constexpr int kMaxBatchSlots = 8;
     static constexpr int kMaxBatchReqs = 8;     ///< max simultaneous sequences per draft_batch() call

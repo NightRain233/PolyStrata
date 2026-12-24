@@ -235,9 +235,11 @@ int a10_small_n_flag_val_impl() noexcept {
 std::atomic<int> g_override_step_parallel_wave{-1};
 std::atomic<int> g_override_widem_verify{-1};
 std::atomic<int> g_override_step_r64{-1};
+std::atomic<int> g_override_step_r256{-1};
 std::atomic<int> g_override_widem{-1};
 std::atomic<bool> g_widem_ready_probed{false};
 std::atomic<bool> g_step_r64_ram_warned{false};
+std::atomic<bool> g_step_r256_ram_warned{false};
 
 bool step_parallel_wave_flag_on_impl() noexcept {
     const int ov = g_override_step_parallel_wave.load(std::memory_order_relaxed);
@@ -1584,6 +1586,33 @@ bool metal_step_r64_enabled() noexcept {
 
 void metal_step_r64_set_override(int v) noexcept {
     g_override_step_r64.store(v, std::memory_order_relaxed);
+}
+
+bool metal_step_r256_enabled() noexcept {
+    constexpr uint64_t kMinRamBytes = uint64_t(96) << 30;
+    const int ov = g_override_step_r256.load(std::memory_order_relaxed);
+    bool want = false;
+    if (ov >= 0) {
+        want = (ov != 0);
+    } else {
+        static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_STEP_R256");
+        want = (env == 1);
+    }
+    if (!want) return false;
+    const auto& topo = metal_detail::hw_topo();
+    if (topo.host_ram_bytes < kMinRamBytes) {
+        if (!g_step_r256_ram_warned.exchange(true, std::memory_order_relaxed)) {
+            std::fprintf(stderr,
+                         "strata-poly: STRATA_METAL_STEP_R256=1 ignored: host RAM %.1f GiB < 96.0 GiB minimum\n",
+                         double(topo.host_ram_bytes) / double(uint64_t(1) << 30));
+        }
+        return false;
+    }
+    return true;
+}
+
+void metal_step_r256_set_override(int v) noexcept {
+    g_override_step_r256.store(v, std::memory_order_relaxed);
 }
 
 bool metal_dense_a10_widem_enabled() noexcept {

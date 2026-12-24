@@ -15375,6 +15375,14 @@ bool Engine::metal_step_r64_enabled() noexcept {
 #endif
 }
 
+bool Engine::metal_step_r256_enabled() noexcept {
+#if defined(STRATA_GPU_METAL)
+    return poly::metal_step_r256_enabled();
+#else
+    return false;
+#endif
+}
+
 size_t Engine::metal_stage_fit_bytes(size_t step_max, size_t down_max, int target_cold, bool ring,
                                      size_t min_bytes, size_t cap_bytes) noexcept {
     if (target_cold <= 0 || step_max + down_max == 0) return min_bytes;
@@ -18322,7 +18330,8 @@ void Engine::alloc() {
     // step_batch()'s, and sliced all-logits evaluation
     const int min_logit_rows = opt_.all_logits ? std::min(rows_, 32) : 0;
 #if defined(STRATA_GPU_METAL)
-    const int metal_multi_cap = poly::metal_step_r64_enabled() ? 64 : (kStageRows - 1);
+    const int metal_multi_cap =
+        poly::metal_step_r256_enabled() ? 256 : (poly::metal_step_r64_enabled() ? 64 : (kStageRows - 1));
     const int metal_multi_rows = std::max(
         (opt_.batch > 0 && !opt_.draft_model.empty() && !split_ && !next_) ? std::min(rows_, metal_multi_cap) : 0,
         metal_chain_mtp_rows);
@@ -21504,10 +21513,13 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
     }
 #if defined(STRATA_GPU_METAL)
     if (output_planar_q6_n8_ && w.p == output_.p && w.type == 14u &&
-        (n < kStageRows || (in_step_ && poly::metal_step_r64_enabled() && n <= 64)) &&
+        (n < kStageRows ||
+         (in_step_ && ((poly::metal_step_r256_enabled() && n <= 256) ||
+                        (poly::metal_step_r64_enabled() && n <= 64)))) &&
         (rows_per_x == 0 || rows_per_x == w.n_out) && w.p != nullptr) {
         const bool fm = poly::metal_fast_math_enabled();
-        const int max_chunk = poly::metal_step_r64_enabled() ? 64 : 32;
+        const int max_chunk =
+            poly::metal_step_r256_enabled() ? 256 : (poly::metal_step_r64_enabled() ? 64 : 32);
         for (int r0 = 0; r0 < n; r0 += max_chunk) {
             const int chunk = std::min(max_chunk, n - r0);
             float* const yr = y + (size_t) r0 * (size_t) w.n_out;
@@ -33068,6 +33080,7 @@ bool Engine::metal_step_moe_card() const {
 
 int Engine::step_rows_alone() const {
 #if defined(STRATA_GPU_METAL)
+    if (poly::metal_step_r256_enabled()) return std::min(rows_, 256);
     if (poly::metal_step_r64_enabled()) return std::min(rows_, 64);
     if (metal_step_moe_card()) return std::min(rows_, 32);
 #elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
@@ -33082,12 +33095,13 @@ bool Engine::steps_windows() const {
 
 int Engine::step_windows_max_rows() const {
 #if defined(STRATA_GPU_METAL)
-    const bool r64 = poly::metal_step_r64_enabled();
-    const int stage_lim = r64 ? 64 : (kStageRows - 1);
-    const int hard_lim = r64 ? 64 : 31;
+    const bool r256 = poly::metal_step_r256_enabled();
+    const bool r64 = !r256 && poly::metal_step_r64_enabled();
+    const int stage_lim = r256 ? 256 : (r64 ? 64 : (kStageRows - 1));
+    const int hard_lim = r256 ? 256 : (r64 ? 64 : 31);
     int lim = std::min({step_rows_alone(), wlogits_rows_, rows_, buf_rows_, stage_lim, hard_lim});
     // At R >= 32, step_windows() takes the non-card moe_rows() path, so card_rows() / n_used_ only bounds R < 32.
-    if (!r64 && n_used_ > 0 && card_rows() > 0) lim = std::min(lim, std::max(1, card_rows() / n_used_));
+    if (!r256 && !r64 && n_used_ > 0 && card_rows() > 0) lim = std::min(lim, std::max(1, card_rows() / n_used_));
 #else
     int lim = std::min({step_rows_alone(), wlogits_rows_, rows_, buf_rows_, kStageRows - 1, 31});
     if (n_used_ > 0 && card_rows() > 0) lim = std::min(lim, std::max(1, card_rows() / n_used_));
