@@ -1487,6 +1487,17 @@ bool q4_seg_attend(const float* q, const QsaSegSlot* d_slots, QsaSegRowMap row_m
                    size_t q8_rs, int rows, float scale, void* stream,
                    const float* qg = nullptr, void* q8_out = nullptr);
 
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+/// CUDA SM80+ Tensor Core / split-K fast path for multi-segment attention (`qwen4_qsa_tc.cu`).
+/// Returns true if launched, false to fall back to `q4_seg_attend_generic`.
+bool q4_seg_attend_tc(const float* q, const QsaSegSlot* d_slots, QsaSegRowMap row_map,
+                      const long long* at, const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                      float* out, float* part_buf, size_t part_floats,
+                      int kv_mode, bool sparse, int max_kv_cells, int dim, int n_head, int n_kv,
+                      size_t q8_rs, int rows, float scale, void* stream,
+                      const float* qg = nullptr, void* q8_out = nullptr);
+#endif
+
 /// Generic (arbitrary head_dim / pre-SM80 / HIP) single-launch multi-segment attention fallback.
 bool q4_seg_attend_generic(const float* q, const QsaSegSlot* d_slots, QsaSegRowMap row_map,
                            const long long* at, const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,

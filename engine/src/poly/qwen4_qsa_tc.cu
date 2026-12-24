@@ -3481,12 +3481,12 @@ void q4_seg_attn_warmup(int dev) {
     if (cur != dev) cudaSetDevice(cur);
 }
 
-bool q4_seg_attend(const float* q, const QsaSegSlot* d_slots, QsaSegRowMap row_map,
-                   const long long* at, const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
-                   float* out, float* part_buf, size_t part_floats,
-                   int kv_mode, bool sparse, int max_kv_cells, int dim, int n_head, int n_kv,
-                   size_t q8_rs, int rows, float scale, void* stream,
-                   const float* qg, void* q8_out) {
+bool q4_seg_attend_tc(const float* q, const QsaSegSlot* d_slots, QsaSegRowMap row_map,
+                      const long long* at, const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                      float* out, float* part_buf, size_t part_floats,
+                      int kv_mode, bool sparse, int max_kv_cells, int dim, int n_head, int n_kv,
+                      size_t q8_rs, int rows, float scale, void* stream,
+                      const float* qg, void* q8_out) {
     if (rows <= 0 || rows > kQsaSegMaxRows || !q || !d_slots) return false;
     if (!sparse && !at) return false;
     if (sparse && (!sel_ids || !sel_count || sel_cap <= 0)) return false;
@@ -3497,15 +3497,13 @@ bool q4_seg_attend(const float* q, const QsaSegSlot* d_slots, QsaSegRowMap row_m
     const bool sm80 = device_is_sm80(dev);
     if (!sm80 || dim != HD || G < 1 || G > 16 || !part_buf || max_kv_cells <= 0 ||
         !a16(q) || (out && !a16(out)) || (qg && !a16(qg)) || (q8_out && !qg)) {
-        return q4_seg_attend_generic(q, d_slots, row_map, at, sel_ids, sel_cap, sel_count,
-                                     out, kv_mode, sparse, dim, n_head, n_kv, q8_rs, rows, scale, stream, qg, q8_out);
+        return false;
     }
 
     const size_t q8_cs = q8_rs ? q8_rs : (size_t) n_kv * HD;
     const size_t q8_ss = q8_cs >> 5;
     if (kv_mode == kQsaSegQ8_0 && ((q8_cs & 15u) != 0 || ((q8_ss * sizeof(uint16_t)) & 15u) != 0)) {
-        return q4_seg_attend_generic(q, d_slots, row_map, at, sel_ids, sel_cap, sel_count,
-                                     out, kv_mode, sparse, dim, n_head, n_kv, q8_rs, rows, scale, stream, qg, q8_out);
+        return false;
     }
 
     // Prefer Tensor Core verify_attn_seg (mma.m16n8k16, VSPAN=128) for G == 8 when STRATA_QSA_V3=1 on sparse QSA
@@ -3515,8 +3513,7 @@ bool q4_seg_attend(const float* q, const QsaSegSlot* d_slots, QsaSegRowMap row_m
     const int n_chunks = std::max(1, (max_kv_cells + chunk_sz - 1) / chunk_sz);
     const size_t stride = (size_t) n_chunks * (size_t) n_head * (size_t) (HD + 2);
     if (part_floats < stride) {
-        return q4_seg_attend_generic(q, d_slots, row_map, at, sel_ids, sel_cap, sel_count,
-                                     out, kv_mode, sparse, dim, n_head, n_kv, q8_rs, rows, scale, stream, qg, q8_out);
+        return false;
     }
 
     const int max_rows_pass = std::max(1, (int) std::min<size_t>((size_t) rows, part_floats / stride));

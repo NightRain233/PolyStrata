@@ -14156,6 +14156,26 @@ bool q4_hip_hc_mix_fused(int combine_mode,
     launched("q4_hip_hc_mix_fused");
     return true;
 }
+#else
+bool q4_seg_attend(const float* q, const QsaSegSlot* d_slots, QsaSegRowMap row_map,
+                   const long long* at, const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                   float* out, float* part_buf, size_t part_floats,
+                   int kv_mode, bool sparse, int max_kv_cells, int dim, int n_head, int n_kv,
+                   size_t q8_rs, int rows, float scale, void* stream,
+                   const float* qg, void* q8_out) {
+    if (rows <= 0 || rows > kQsaSegMaxRows || !q || !d_slots) return false;
+    if (!sparse && !at) return false;
+    if (sparse && (!sel_ids || !sel_count || sel_cap <= 0)) return false;
+    if (kv_mode < kQsaSegFp16 || kv_mode > kQsaSegQ4_0) return false;
+    if (n_kv <= 0 || n_head <= 0 || (n_head % n_kv) != 0) return false;
+    if (q4_seg_attend_tc(q, d_slots, row_map, at, sel_ids, sel_cap, sel_count,
+                         out, part_buf, part_floats, kv_mode, sparse, max_kv_cells,
+                         dim, n_head, n_kv, q8_rs, rows, scale, stream, qg, q8_out)) {
+        return true;
+    }
+    return q4_seg_attend_generic(q, d_slots, row_map, at, sel_ids, sel_cap, sel_count,
+                                 out, kv_mode, sparse, dim, n_head, n_kv, q8_rs, rows, scale, stream, qg, q8_out);
+}
 #endif
 
 }  // namespace strata::poly
