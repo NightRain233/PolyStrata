@@ -45850,6 +45850,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_CUDA_GDN_STATE_BF16",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 2668,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "1: store Qwen4 GDN recurrent state S.s in compact BF16 on CUDA SM80+ (halving S.s VRAM from 60 to 30 MiB/seq and halving decode state global-memory bandwidth while keeping all in-register recurrence math and checkpoints in FP32; default OFF; inactive on SM75/HIP/Metal/SYCL).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_CUDA_GR_PLANES_MMA",
    "backends": [
     "cuda"
