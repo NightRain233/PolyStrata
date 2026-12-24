@@ -4021,7 +4021,7 @@ bool q4_metal_qsa_merge_gate_q8_enabled() noexcept {
     if (env >= 0) return env != 0;
     return metal_detail::metal_autotune_enabled() &&
            (metal_detail::metal_m5_decode_enabled() ||
-            metal_detail::is_apple9_m4_tier(metal_detail::hw_topo()));
+            metal_detail::is_apple9_verified_tier(metal_detail::hw_topo()));
 }
 
 bool q4_metal_qsa_topk_decode_par_enabled() noexcept {
@@ -4047,7 +4047,7 @@ bool q4_metal_qsa_score_simt_r_enabled() noexcept {
     static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_SCORE_SIMT_R");
     if (env >= 0) return env != 0;
     return metal_detail::metal_autotune_enabled() &&
-           metal_detail::is_apple9_m4_tier(metal_detail::hw_topo());
+           metal_detail::is_apple9_verified_tier(metal_detail::hw_topo());
 }
 
 bool q4_metal_qsa_decode_u16_enabled() noexcept {

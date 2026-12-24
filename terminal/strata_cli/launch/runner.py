@@ -528,7 +528,7 @@ WEB_SETTINGS_KEYS = ("reasoning_budget_tokens", "fit_max_tokens", "anthropic_thi
                      "aliases", "idle_unload_s", "lazy_load", "engine_silence_s", "api_monitor",
                      # PolyStrata's settings
                      "drop_oldest", "truncate_middle", "preserve_thinking", "switch_on_request",
-                     "trace_events", "thinking_max_codeblocks", "script_filter",
+                     "trace_events", "exact_top_k", "thinking_max_codeblocks", "script_filter",
                      "conversation_cache_disk_mib", "conversation_cache_disk_queue_mib",
                      "conversation_cache_disk_min_tokens", "conversation_cache_prefault_mib")
 WEB_SAMPLING_KEYS = ("temperature", "top_p", "top_k", "min_p")     # the editable keys of the "sampling" block

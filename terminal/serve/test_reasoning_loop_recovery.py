@@ -5,9 +5,10 @@ import unittest
 from itertools import islice
 from pathlib import Path
 
-from serve.server import (Service, ByteTokenizer, MockEngine, HIGH_EFFORT, LOW_EFFORT, LOOP_HESITATION_THRESHOLD,
-                          LOOP_WRAP_CHECK_EVERY, REASONING_WRAP_UP, focused_recovery_prompt, model_settings,
-                          reasoning_hesitation_score, reasoning_repeat_coverage, run_config)
+from serve.server import (Service, ByteTokenizer, MockEngine, HIGH_EFFORT, LOW_EFFORT, LOOP_COVERAGE,
+                          LOOP_HESITATION_THRESHOLD, LOOP_TOKEN_KEEP, LOOP_WRAP_CHECK_EVERY, REASONING_WRAP_UP,
+                          focused_recovery_prompt, model_settings, reasoning_hesitation_score,
+                          reasoning_repeat_coverage, reasoning_token_loop_period, run_config)
 
 
 ACTION_STUBS = "\n\n".join([
@@ -1040,6 +1041,216 @@ class LazyRecoveryCallbackTests(unittest.TestCase):
         self.assertTrue(self.tok.decode(engine.calls[1][0]).startswith('<|im_start|>system\nReasoning effort is set to low.'))
         calls = [ev.call for kind, ev in events if kind == 'event' and ev.kind == 'tool_call']
         self.assertEqual([(c.name, c.arguments) for c in calls], [('lookup', {'q': 'hello'})])
+
+
+class _VocabTokenizer:
+    """Minimal word/subword tokenizer for testing exact token-ID periods directly."""
+
+    def __init__(self, pieces):
+        self._pieces = list(pieces)
+
+    def decode(self, ids):
+        return ''.join(self._pieces[i] for i in ids)
+
+
+class BilingualTokenLoopBreakerTests(unittest.TestCase):
+    def setUp(self):
+        self.tok = Tokenizer()
+        self.ids = self.tok.encode(
+            '<|im_start|>user\n请分析并回答问题<|im_end|>\n<|im_start|>assistant\n<think>\n',
+            parse_special=True,
+        )
+
+    def test_cjk_repeat_coverage_detects_repeated_paragraph_and_ignores_novel(self):
+        # 750+ distinct CJK characters repeated 3x exceeds the 2000-unit window without relying on tail period <= 64
+        para = (
+            '我们需要重新核对当前模块在边界条件下的行为，特别是输入序列较长时缓存前缀是否一致，'
+            '以及异步调度过程中状态切换是否会引入额外的回退开销。首先检查配置文件中的默认阈值，'
+            '其次核实不同分页策略对吞吐量的影响，然后比对单路与多路并发下的延迟分布差异，'
+            '最后结合日志统计确认是否存在隐含的重复推理步骤导致整体响应变慢。'
+            '如果中间结果出现偏差，应当逐步排查分词器切分边界、流式解析缓冲以及上下文截断规则，'
+            '确保最终给出的结论完整准确、逻辑自洽且没有遗漏任何关键细节。'
+            '此外还要验证英文标识符如alpha_one、beta_two、gamma_three在混合语境下的稳定性，'
+            '以及多轮工具调用返回结果后状态机重置是否正确，避免旧状态残留影响后续判断。'
+            '让我们再从头梳理一遍输入构造、参数传递、错误处理与超时回收的完整链路，'
+            '确认每个环节在异常断连或主动取消时都能及时释放资源而不阻塞后续请求。'
+            '同时检查统计指标的累计口径，保证预填充与解码耗时拆分清晰，不把重试段混入首轮耗时。'
+            '对于长文本场景下的多字节字符切分问题，需要保证不会在字符中间插入结束标记导致乱码。'
+            '综上，我们再仔细复查每一条推导前提与约束条件，确认所有假设都有代码与测试作为依据。'
+        )
+        # Ensure paragraph itself is > 64 chars so tail-period check doesn't mask the 12-gram CJK path
+        self.assertGreater(len(para), 300)
+        self.assertGreaterEqual(reasoning_repeat_coverage(para * 5), LOOP_COVERAGE)
+
+        # Non-repeating Chinese reasoning (> 2200 CJK chars) must return 0.0
+        pool = [chr(c) for c in range(0x4E00, 0x4E00 + 2600)]
+        novel_cjk = ''.join(pool)
+        self.assertEqual(reasoning_repeat_coverage(novel_cjk), 0.0)
+
+    def test_cjk_hesitation_score_detects_stubs_and_ignores_structured_and_novel(self):
+        cjk_stubs = '\n\n'.join([
+            '让我运行。', '我来写一下。', '现在执行。', '让我来做。',
+            '我来运行调试命令。', '我来写一下。', '好的。', '让我执行。',
+            '让我来做。', '我来运行。', '正在写命令。', '让我执行。',
+            '好的。', '让我来做。', '我来运行调试。', '我来写一下。',
+            '执行中。', '让我来做。', '好的。', '让我运行命令。',
+        ])
+        self.assertGreaterEqual(reasoning_hesitation_score(cjk_stubs), LOOP_HESITATION_THRESHOLD)
+
+        # Repeated single Chinese hesitation stub
+        self.assertGreaterEqual(reasoning_hesitation_score('等一下。\n' * 16), LOOP_HESITATION_THRESHOLD)
+
+        # Structured Chinese lists, numbered steps, code, JSON, and novel prose must return 0.0
+        cases = {
+            'cjk_enum_dunhao': '\n'.join(f'{i}、检查构建结果' for i in range(1, 20)),
+            'cjk_enum_di_bu': '\n'.join(f'第{i}步 检查日志输出' for i in range(1, 20)),
+            'cjk_enum_di_tiao': '\n'.join(f'第 {i} 条 核对参数配置' for i in range(1, 20)),
+            'cjk_enum_dot': '\n'.join(f'{i}. 检查当前状态' for i in range(1, 20)),
+            'cjk_json': '[\n' + '"好的。",\n' * 20 + '"收到。"\n]',
+            'cjk_code': 'result = compute("测试")\n' * 20,
+            'cjk_fence': '```python\n' + '打印结果\n再次确认\n' * 10 + '```',
+            'cjk_novel_prose': '\n'.join(
+                f'检查{a}并核对{b}是否正常。'
+                for a in ('日志', '缓存', '网络', '配置')
+                for b in ('吞吐', '延迟', '内存', '状态')
+            ),
+        }
+        for name, text in cases.items():
+            with self.subTest(name=name):
+                self.assertEqual(reasoning_hesitation_score(text), 0.0)
+
+    def test_token_loop_period_detects_english_cjk_mixed_and_p2_multiples(self):
+        # 1. Exact English token loop (p = 10)
+        en_tok = _VocabTokenizer(['Check', ' the', ' parser', ' state', ' again', ' for', ' edge', ' cases', ' now', '.'])
+        en_ids = list(range(10)) * 12
+        self.assertEqual(reasoning_token_loop_period(en_ids, en_tok), 10)
+
+        # 2. Exact Chinese token loop (p = 6)
+        zh_tok = _VocabTokenizer(['重新', '检查', '当前', '状态', '是否', '一致'])
+        zh_ids = list(range(6)) * 18
+        self.assertEqual(reasoning_token_loop_period(zh_ids, zh_tok), 6)
+
+        # 3. Mixed English + Chinese loop with long period (p = 140, 3 cycles = 420 tokens)
+        mixed_pieces = [f'步骤{i}check' for i in range(140)]
+        mixed_tok = _VocabTokenizer(mixed_pieces)
+        mixed_ids = list(range(140)) * 3
+        self.assertEqual(reasoning_token_loop_period(mixed_ids, mixed_tok), 140)
+
+        # 4. Short p=2 bilingual loop caught directly at primitive period p=2 (>= 4 alnum chars)
+        p2_tok = _VocabTokenizer(['好的', '再看'])
+        p2_ids = [0, 1] * 60
+        self.assertEqual(reasoning_token_loop_period(p2_ids, p2_tok), 2)
+
+        # 5. Prefix noise before periodic suffix is still caught
+        prefixed = [999] * 50  # not decoded because suffix only references 0..5
+        self.assertEqual(reasoning_token_loop_period(prefixed + zh_ids, zh_tok), 6)
+
+    def test_token_loop_period_ignores_trivial_tables_matrices_short_symbols_and_diverse(self):
+        # 1. Shorter than LOOP_TOKEN_MIN_SPAN (96)
+        tok = _VocabTokenizer(['alpha', 'beta', 'gamma', 'delta'])
+        self.assertIsNone(reasoning_token_loop_period([0, 1, 2, 3] * 20, tok))
+
+        # 2. Whitespace / punctuation / markdown table separator
+        md_tok = _VocabTokenizer(['|', ' --- ', '|', ' --- ', '|\n'])
+        self.assertIsNone(reasoning_token_loop_period([0, 1, 2, 3, 4] * 30, md_tok))
+
+        ws_tok = _VocabTokenizer([' ', '  ', '\n', '\t'])
+        self.assertIsNone(reasoning_token_loop_period([0, 1, 2, 3] * 30, ws_tok))
+
+        # 3. Zero matrix / pure numeric-punctuation loop
+        mat_tok = _VocabTokenizer(['[', '0', ', ', '0', ', ', '0', ', ', '0', '],\n'])
+        self.assertIsNone(reasoning_token_loop_period(list(range(9)) * 20, mat_tok))
+
+        num_tok = _VocabTokenizer(['1.0', ' + ', '2.5', ' = ', '3.5', ';\n'])
+        self.assertIsNone(reasoning_token_loop_period(list(range(6)) * 25, num_tok))
+
+        # 4. Pure symbols / short-symbol loop with < 4 alnum chars across valid periods
+        sym_tok = _VocabTokenizer([' -> ', ' :: ', ' == ', ' != '])
+        self.assertIsNone(reasoning_token_loop_period([0, 1, 2, 3] * 30, sym_tok))
+
+        # Period 32 with only 1 alnum char ('a') across 3 cycles (96 tokens -> max_p=32, only 1 alnum in unit)
+        sparse_pieces = ['a'] + [' | '] * 31
+        sparse_tok = _VocabTokenizer(sparse_pieces)
+        self.assertIsNone(reasoning_token_loop_period(list(range(32)) * 3, sparse_tok))
+
+        # 5. Primitive-period bypass counterexamples (must stop on primitive p, never fall through to 2p/3p/4p)
+        single_tok = _VocabTokenizer(['a'])
+        self.assertIsNone(reasoning_token_loop_period([0] * 96, single_tok))
+
+        cell_x_tok = _VocabTokenizer(['| ', 'x', ' ', '|\n'])
+        self.assertIsNone(reasoning_token_loop_period([0, 1, 2, 3] * 30, cell_x_tok))
+
+        cell_na_tok = _VocabTokenizer(['|', ' ', 'N', '/', 'A', ' '])
+        self.assertIsNone(reasoning_token_loop_period([0, 1, 2, 3, 4, 5] * 20, cell_na_tok))
+
+        # 12 cycles (384 tokens) of period 32 with only 1 alnum char: must stop at primitive p=32, not p=128
+        self.assertIsNone(reasoning_token_loop_period(list(range(32)) * 12, sparse_tok))
+
+        # 6. Diverse non-repeating sequence
+        div_tok = _VocabTokenizer([f'word{i}' for i in range(400)])
+        self.assertIsNone(reasoning_token_loop_period(list(range(400)), div_tok))
+
+    def test_wrap_catches_cjk_verbatim_loop_early_via_token_period_without_mutating_sampling(self):
+        # Single long Chinese line (~120 bytes per repeat, repeated 12x -> ~1440 bytes < 2000 CJK units,
+        # and single line -> hesitation_score == 0.0, so token-ID periodicity is what triggers early wrap!).
+        unit = '让我再仔细核对一次刚才的中间步骤是否有遗漏或者偏差，确认逻辑链路完整无误。'
+        cjk_loop = unit * 15
+        self.assertEqual(reasoning_repeat_coverage(cjk_loop), 0.0)
+        self.assertEqual(reasoning_hesitation_score(cjk_loop), 0.0)
+
+        sampler = {'temperature': 0.7, 'top_p': 0.9, 'presence_penalty': 0.0}
+        original_sampler = sampler.copy()
+        engine = RecordingEngine(self.tok, [cjk_loop, '最终答案是42。'])
+        service = Service(engine, self.tok, None)
+        service.apply_settings(model_settings({'reasoning_loop_recovery': 'wrap', 'answer_room': False}))
+        events = list(service.run(self.ids, True, [], 4096, sampler, threading.Event()))
+
+        self.assertEqual(len(engine.calls), 2)
+        self.assertEqual(events[-1][1]['reasoning_recoveries'], 1)
+        self.assertEqual(events[-1][1]['finish'], 'stop')
+        # Caught well before the full loop completes
+        self.assertLess(len(engine.calls[1][0]) - len(self.ids), len(self.tok.encode(cjk_loop)))
+        self.assertEqual(sampler, original_sampler)
+        self.assertIs(engine.sampling_objects[0], engine.sampling_objects[1])
+        self.assertEqual(engine.sampling_calls[0], engine.sampling_calls[1])
+        self.assertEqual(service.status['reasoning_repeat_coverage'], 1.0)
+        self.assertEqual(service.status['reasoning_hesitation_score'], 0.0)
+        content = ''.join(e.text or '' for kind, e in events if kind == 'event' and e.kind == 'content')
+        self.assertEqual(content, '最终答案是42。')
+
+        # Default-OFF (reasoning_loop_recovery=False) stays byte-identical: 1 pass, no wrap
+        engine_off = RecordingEngine(self.tok, [cjk_loop])
+        service_off = Service(engine_off, self.tok, None)
+        service_off.answer_room = False
+        events_off = list(service_off.run(self.ids, True, [], 4096, sampler, threading.Event()))
+        self.assertEqual(len(engine_off.calls), 1)
+        self.assertEqual(events_off[-1][1]['reasoning_recoveries'], 0)
+        self.assertGreater(LOOP_TOKEN_KEEP, 0)
+
+    def test_wrap_catches_verbatim_loop_with_embedded_rcall_in_think(self):
+        # An embedded <tool_call>...</tool_call> inside <think> enters parser.state == "rcall" on every cycle;
+        # reasoning_ids must NOT be cleared on "rcall" so token-ID periodicity still detects and wraps the loop.
+        tools = [{'name': 'lookup', 'input_schema': {'type': 'object', 'properties': {'q': {'type': 'string'}}}}]
+        unit = (
+            'Checking call <tool_call>\n<function=lookup>\n<parameter=q>\nx\n</parameter>\n'
+            '</function>\n</tool_call> again. '
+        )
+        rcall_loop = unit * 12
+        self.assertEqual(reasoning_repeat_coverage(rcall_loop), 0.0)
+        self.assertEqual(reasoning_hesitation_score(rcall_loop), 0.0)
+
+        engine = RecordingEngine(self.tok, [rcall_loop, 'Wrapped answer.'])
+        service = Service(engine, self.tok, None)
+        service.apply_settings(model_settings({'reasoning_loop_recovery': 'wrap', 'answer_room': False}))
+        events = list(service.run(self.ids, True, tools, 4096, {}, threading.Event()))
+
+        self.assertEqual(len(engine.calls), 2)
+        self.assertEqual(events[-1][1]['reasoning_recoveries'], 1)
+        self.assertEqual(events[-1][1]['finish'], 'stop')
+        self.assertLess(len(engine.calls[1][0]) - len(self.ids), len(self.tok.encode(rcall_loop)))
+        self.assertEqual(service.status['reasoning_repeat_coverage'], 1.0)
+        content = ''.join(e.text or '' for kind, e in events if kind == 'event' and e.kind == 'content')
+        self.assertEqual(content, 'Wrapped answer.')
 
 
 if __name__ == '__main__':

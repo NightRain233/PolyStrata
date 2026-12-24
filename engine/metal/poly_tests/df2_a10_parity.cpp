@@ -1110,6 +1110,37 @@ int test_df2_gemm_q8_mma32_and_policy(g::Stream s, std::mt19937& rng) {
     check_pick(m4, k16G, -1, true, true, 3, 2048, 2048, true, "df2_gemm_q8_2", 2u, 64u, "m4_ncols3");
     check_pick(m4, k16G, -1, true, true, 8, 128, 2048, true, "df2_gemm_q8_2", 2u, 64u, "m4_nin128");
 
+    // Apple9 M3 24 GiB verified tier (gpu_gen=15, 8..10c, >18..<=24 GiB): default ON (mma32/mma64) with
+    // autotune=1, clean rollback with autotune=0 or env=0, and synthetic ram_bytes override support.
+    constexpr uint64_t k18G = uint64_t(18) << 30;
+    md::MetalHwTopo m3_24g{};
+    m3_24g.is_apple10 = false;
+    m3_24g.gpu_gen = 15;
+    m3_24g.gpu_cores = 10;
+    m3_24g.host_ram_bytes = k24G;
+    for (int cores : {8, 10}) {
+        md::MetalHwTopo m3_c = m3_24g;
+        m3_c.gpu_cores = cores;
+        for (int rows : {512, 1024, 2048, 3072})
+            check_pick(m3_c, k24G, -1, true, true, 8, 2048, rows, true, "df2_gemm_q8_mma32", 32u, 128u, "m3_24g_mma32");
+        for (int rows : {4096, 8192})
+            check_pick(m3_c, k24G, -1, true, true, 8, 2048, rows, true, "df2_gemm_q8_mma64", 64u, 128u, "m3_24g_mma64");
+        check_pick(m3_c, k24G, -1, true, true, 8, 2048, 256, true, "df2_gemm_q8_k4", 1u, 128u, "m3_24g_256_k4");
+    }
+    check_pick(m3_24g, k24G, -1, false, true, 8, 2048, 2048, true, "df2_gemm_q8_2", 2u, 64u, "m3_24g_autotune0");
+    check_pick(m3_24g, k24G, -1, false, true, 8, 2048, 8192, true, "df2_gemm_q8_2", 2u, 64u, "m3_24g_autotune0_8192");
+    check_pick(m3_24g, k24G, 0, true, true, 8, 2048, 2048, true, "df2_gemm_q8_2", 2u, 64u, "m3_24g_env0_2048");
+    check_pick(m3_24g, k24G, 0, true, true, 8, 2048, 8192, true, "df2_gemm_q8_2", 2u, 64u, "m3_24g_env0_8192");
+    check_pick(m3_24g, k24G, 1, false, true, 8, 2048, 2048, true, "df2_gemm_q8_mma32", 32u, 128u, "m3_24g_env1_override");
+    // Synthetic ram_bytes argument overrides topo.host_ram_bytes in both directions.
+    {
+        auto t = m3_24g;
+        t.host_ram_bytes = k16G;
+        check_pick(t, k24G, -1, true, true, 8, 2048, 2048, true, "df2_gemm_q8_mma32", 32u, 128u, "m3_synth_ram24g");
+        check_pick(m3_24g, k16G, -1, true, true, 8, 2048, 2048, true, "df2_gemm_q8_2", 2u, 64u, "m3_synth_ram16g");
+        check_pick(m3_24g, k18G, -1, true, true, 8, 2048, 2048, true, "df2_gemm_q8_2", 2u, 64u, "m3_synth_ram18g");
+    }
+
     // Unmeasured Apple9 tiers: default OFF (_2), explicit env=1 -> mma32/mma64
     auto check_unmeasured_a9 = [&](md::MetalHwTopo t, uint64_t ram, const char* tag) {
         check_pick(t, ram, -1, true, true, 8, 2048, 2048, true, "df2_gemm_q8_2", 2u, 64u, tag);
@@ -1117,8 +1148,16 @@ int test_df2_gemm_q8_mma32_and_policy(g::Stream s, std::mt19937& rng) {
         check_pick(t, ram, 1, true, true, 8, 2048, 2048, true, "df2_gemm_q8_mma32", 32u, 128u, tag);
         check_pick(t, ram, 1, true, true, 8, 2048, 4096, true, "df2_gemm_q8_mma64", 64u, 128u, tag);
     };
-    { auto t = m4; t.gpu_gen = 15; t.gpu_cores = 8; check_unmeasured_a9(t, k16G, "a9_gen15_8c"); }
-    { auto t = m4; t.gpu_gen = 15; t.gpu_cores = 10; check_unmeasured_a9(t, k16G, "a9_gen15_10c"); }
+    { auto t = m4; t.gpu_gen = 15; t.gpu_cores = 8; check_unmeasured_a9(t, k16G, "a9_gen15_8c_16g"); }
+    { auto t = m4; t.gpu_gen = 15; t.gpu_cores = 10; check_unmeasured_a9(t, k16G, "a9_gen15_10c_16g"); }
+    { auto t = m3_24g; t.host_ram_bytes = k18G; check_unmeasured_a9(t, k18G, "a9_gen15_10c_18g"); }
+    { auto t = m3_24g; t.gpu_cores = 14; t.host_ram_bytes = k18G; check_unmeasured_a9(t, k18G, "a9_gen15_14c_18g"); }
+    { auto t = m3_24g; t.gpu_cores = 14; check_unmeasured_a9(t, k24G, "a9_gen15_14c_24g"); }
+    { auto t = m3_24g; t.gpu_cores = 16; check_unmeasured_a9(t, k24G, "a9_gen15_16c_24g"); }
+    { auto t = m3_24g; t.gpu_cores = 18; check_unmeasured_a9(t, k24G, "a9_gen15_18c_24g"); }
+    { auto t = m3_24g; t.gpu_cores = 7; check_unmeasured_a9(t, k24G, "a9_gen15_7c_24g"); }
+    { auto t = m3_24g; t.host_ram_bytes = k32G; check_unmeasured_a9(t, k32G, "a9_gen15_10c_32g"); }
+    { auto t = m3_24g; t.gpu_gen = 14; check_unmeasured_a9(t, k24G, "a9_gen14_10c_24g"); }
     { auto t = m4; t.gpu_cores = 7; check_unmeasured_a9(t, k16G, "a9_7c"); }
     { auto t = m4; t.gpu_cores = 20; check_unmeasured_a9(t, k16G, "a9_20c"); }
     { auto t = m4; t.host_ram_bytes = k32G; check_unmeasured_a9(t, k32G, "a9_32g"); }

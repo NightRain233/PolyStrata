@@ -4,14 +4,17 @@
 #include "batch_df2_buckets.hpp"
 #include "bell_limits.hpp"
 #include "bell_obs.hpp"
+#include "bf16_wide_gemv.hpp"
 #include "cold_lut_cache.hpp"
 #include "basinkv.hpp"
+#include "demote_reclaim.hpp"
 #include "device_pick.hpp"
 #include "nvfp4_swiglu_fuse_policy.hpp"
 #include "ple_global_prefetch.hpp"
 #include "q4k_quant.hpp"
 #include "sampler.hpp"
 #include "stage_copy.hpp"
+#include "stage_lend_decode.hpp"
 #include "temp_mmap_buf.hpp"
 #include "win_direct_io.hpp"
 #include "win_read_ahead.hpp"
@@ -1985,7 +1988,7 @@ bool Engine::metal_scratch_shrink_enabled(bool* explicit_on) noexcept {
     if (explicit_on) *explicit_on = (env == 1);
     if (env >= 0) return env != 0;
     return metal_detail::metal_autotune_enabled() &&
-           metal_detail::is_apple9_m4_tier(metal_detail::hw_topo());
+           metal_detail::is_apple9_verified_tier(metal_detail::hw_topo());
 }
 
 int Engine::metal_short_read_no_stage_max() const noexcept {
@@ -7419,38 +7422,52 @@ void Engine::cover(int64_t end) {
         pos_ >= opt_.kv_stage_above && end > kv_rows_ && !kv_.empty()) {
         const int64_t target_whole_rows = kv_rows_for(end);
         if (kv_stage_resident_ > 0 && target_whole_rows > kv_stage_resident_) {
-            const size_t more = kv_bytes_needed_for(end);
-            if (more > 0) {
-                size_t eff_need = more;
-                size_t avail_free = more;
-                if (pool_on_ && pool_claimed_) {
-                    avail_free = vpool_bytes();
-                } else {
-                    const VramBudgetConfig cfg = vram_budget_config();
-                    const size_t have_pool = pool_on_ ? vpool_bytes() : 0;
-                    const size_t from_pool = std::min(have_pool, more);
-                    VramBudgetSnapshot snap = query_vram_snapshot(more - from_pool, /*force=*/true);
-                    if (pool_on_) snap.vpool_bytes = have_pool - from_pool;
-                    const VramPressureDecision dec = evaluate_vram_budget(cfg, snap);
-                    if (!dec.can_cover_need) {
-                        const size_t deficit =
-                            (size_t) std::min<uint64_t>(dec.shrink_target_bytes, (uint64_t) SIZE_MAX);
-                        eff_need = std::max(more, deficit);
-                        avail_free = eff_need > deficit ? (eff_need - deficit) : 0;
-                    }
+            if (should_proactive_demote_on_resident_overflow(demote_reclaim_, kv_demote_skipped_, kv_staged_,
+                                                             kv_demoted_, kv_promoting_, pos_, target_whole_rows,
+                                                             kv_stage_resident_)) {
+                std::fprintf(stderr,
+                             "strata-poly: proactive demote_kv at %lld tokens (generation target %lld rows > "
+                             "resident %d)\n",
+                             (long long) pos_, (long long) target_whole_rows, kv_stage_resident_);
+                try {
+                    demote_kv(/*force=*/true);
+                } catch (const KvFull&) {
+                    // Fall through to cover_rows() and its reactive demote/rollback path if demotion could not fit yet.
                 }
-                if (should_proactive_demote_kv(pos_, target_whole_rows, kv_stage_resident_, opt_.kv_stage_above,
-                                               eff_need, avail_free, expert_cache_bytes(),
-                                               /*min_free_headroom_bytes=*/0)) {
-                    std::fprintf(stderr,
-                                 "strata-poly: proactive demote_kv at %lld tokens (need %zu MiB for %lld rows > "
-                                 "resident %d, free=%zu MiB, experts=%zu MiB)\n",
-                                 (long long) pos_, eff_need >> 20, (long long) target_whole_rows, kv_stage_resident_,
-                                 avail_free >> 20, expert_cache_bytes() >> 20);
-                    try {
-                        demote_kv(/*force=*/true);
-                    } catch (const KvFull&) {
-                        // Fall through to cover_rows() and its reactive demote/rollback path if demotion could not fit yet.
+            } else {
+                const size_t more = kv_bytes_needed_for(end);
+                if (more > 0) {
+                    size_t eff_need = more;
+                    size_t avail_free = more;
+                    if (pool_on_ && pool_claimed_) {
+                        avail_free = vpool_bytes();
+                    } else {
+                        const VramBudgetConfig cfg = vram_budget_config();
+                        const size_t have_pool = pool_on_ ? vpool_bytes() : 0;
+                        const size_t from_pool = std::min(have_pool, more);
+                        VramBudgetSnapshot snap = query_vram_snapshot(more - from_pool, /*force=*/true);
+                        if (pool_on_) snap.vpool_bytes = have_pool - from_pool;
+                        const VramPressureDecision dec = evaluate_vram_budget(cfg, snap);
+                        if (!dec.can_cover_need) {
+                            const size_t deficit =
+                                (size_t) std::min<uint64_t>(dec.shrink_target_bytes, (uint64_t) SIZE_MAX);
+                            eff_need = std::max(more, deficit);
+                            avail_free = eff_need > deficit ? (eff_need - deficit) : 0;
+                        }
+                    }
+                    if (should_proactive_demote_kv(pos_, target_whole_rows, kv_stage_resident_, opt_.kv_stage_above,
+                                                   eff_need, avail_free, expert_cache_bytes(),
+                                                   /*min_free_headroom_bytes=*/0)) {
+                        std::fprintf(stderr,
+                                     "strata-poly: proactive demote_kv at %lld tokens (need %zu MiB for %lld rows > "
+                                     "resident %d, free=%zu MiB, experts=%zu MiB)\n",
+                                     (long long) pos_, eff_need >> 20, (long long) target_whole_rows, kv_stage_resident_,
+                                     avail_free >> 20, expert_cache_bytes() >> 20);
+                        try {
+                            demote_kv(/*force=*/true);
+                        } catch (const KvFull&) {
+                            // Fall through to cover_rows() and its reactive demote/rollback path if demotion could not fit yet.
+                        }
                     }
                 }
             }
@@ -7631,10 +7648,23 @@ void Engine::drop_all_recordings() {
 }
 
 void Engine::demote_kv(bool force) {
-    if (!kv_staged_ || kv_demoted_ || (!force && pos_ < opt_.kv_stage_above)) return;
+    if (!kv_staged_ || kv_demoted_) return;
+    if (!force && pos_ < opt_.kv_stage_above) {
+        if (demote_reclaim_ && pos_ > 0) kv_demote_skipped_ = true;
+        return;
+    }
+    if (demote_reclaim_) {
+        const int64_t whole_rows_needed = kv_rows_for(pos_);
+        if (should_skip_demote_for_resident_fit(demote_reclaim_, force, whole_rows_needed, kv_rows_,
+                                                 kv_stage_resident_)) {
+            kv_demote_skipped_ = true;
+            return;
+        }
+    }
     const auto t0 = std::chrono::steady_clock::now();
+    const int64_t sync_rows = demote_kv_live_rows(demote_reclaim_, pos_, load_rows_hi_);
     ck(cudaDeviceSynchronize(), "demoting the attention cache");
-    kv_to_host(pos_);   // the whole cache is in VRAM and nothing was written through: the pinned rows get it now
+    kv_to_host(sync_rows);   // the whole cache is in VRAM and nothing was written through: the pinned rows get it now
     const size_t exp_start = expert_cache_bytes();
 
     struct DemoteRollbackGuard {
@@ -7778,25 +7808,108 @@ void Engine::demote_kv(bool force) {
                                              : last_kvfull_msg);
     }
     rollback.disarm();
+    kv_demote_skipped_ = false;
     kv_layout_changed();
-    const size_t freed = trim_kv(pos_);
+    const size_t freed = trim_kv(sync_rows);
     const int had = cached_experts();
     const bool experts_shrunk_in_fallback = fell_back && (expert_cache_bytes() < exp_start);
+    const auto snapshot_cuts = [](const Engine* e) -> PendingLoanCuts {
+        PendingLoanCuts c{};
+        c.stage_cut = e->stage_cut_;
+        c.prompt_cut = e->prompt_cut_;
+        c.carry_cut = e->carry_cut_;
+        c.lend_cut = e->lend_cut_;
+        c.stage_mapped = e->stage_lent_;
+        c.prompt_mapped =
+            (e->prompt_lends_ && !e->prompt_lent_) || (e->work_map_.base != 0 && !e->work_lent_);
+        c.carry_mapped = e->carry_lent_;
+        c.lend_mapped = !e->lent_maps_.empty();
+        return c;
+    };
+    const auto store_cuts = [](Engine* e, const PendingLoanCuts& c) {
+        e->stage_cut_ = c.stage_cut;
+        e->prompt_cut_ = c.prompt_cut;
+        e->carry_cut_ = c.carry_cut;
+        e->lend_cut_ = c.lend_cut;
+    };
+    struct CardCutBaseline {
+        Engine* eng = nullptr;
+        size_t before_bytes = 0;
+        size_t before_all_cuts = 0;
+    };
+    std::vector<CardCutBaseline> cut_baselines;
+    bool has_pending_unlent_cuts = false;
+    if (demote_reclaim_) {
+        for (Engine* e = this; e; e = e->next_.get()) {
+            if (e->freeze_experts_ || (!e->exp_ && !e->slab_experts_enabled()) || e->all_cached()) continue;
+            const PendingLoanCuts cuts = snapshot_cuts(e);
+            if (sum_unlent_cuts(cuts) > 0) {
+                has_pending_unlent_cuts = true;
+                cut_baselines.push_back({e, e->expert_cache_bytes(), sum_all_cuts(cuts)});
+            }
+        }
+    }
     // mind_card_vram() leaves its first call of a run alone (nothing is recorded before the first request): this is a
     // request's, and the VRAM the cut gave back is for the expert cache
     if (minds_ == 0) minds_ = 1;
     // The poll limiter lets a poll through when the KV step grew or its interval has passed, and a cut makes the step smaller: a cut
     // that follows a poll within the interval (the forced cut of cover() comes straight after the one that found the card full)
     // would give the VRAM back to nobody.  The cut changes the card's free VRAM by gigabytes: poll now.
-    const bool should_refill = freed > 0 || experts_shrunk_in_fallback;
+    const bool should_refill = freed > 0 || experts_shrunk_in_fallback || has_pending_unlent_cuts;
     if (should_refill)
         for (Engine* e = this; e; e = e->next_.get()) e->vram_limiter_.reset();
     if (should_refill) mind_vram();
     if (should_refill && cached_experts() == had)
         for (Engine* e = this; e; e = e->next_.get()) e->grow_from_pool();
+    if (demote_reclaim_ && !cut_baselines.empty()) {
+        for (const CardCutBaseline& b : cut_baselines) {
+            Engine* e = b.eng;
+            if (e->freeze_experts_ || (!e->exp_ && !e->slab_experts_enabled()) || e->all_cached()) continue;
+            PendingLoanCuts cuts = snapshot_cuts(e);
+            const size_t after_all_cuts = sum_all_cuts(cuts);
+            const size_t uncredited = compute_uncredited_refill_growth(
+                b.before_bytes, e->expert_cache_bytes(), b.before_all_cuts, after_all_cuts);
+            if (uncredited > 0) {
+                deduct_unlent_cuts(cuts, uncredited);
+                store_cuts(e, cuts);
+            }
+            const size_t remaining = sum_unlent_cuts(cuts);
+            if (remaining == 0) continue;
+            OnCard here(e->device_, e->split_);
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+            const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            if (!e->vram_physical_ && e->wddm_hyst_.in_shrink_cooldown(now_ms)) continue;
+            const uint64_t shrink_seq_before = e->wddm_hyst_.shrink_seq();
+#endif
+            size_t grow = compute_post_demote_cut_grow(remaining, e->reclaimable_cache_headroom());
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+            if (!e->vram_physical_ && grow > 0) {
+                grow = e->wddm_hyst_.filter_grow_bytes(now_ms, grow);
+            }
+#endif
+            if (grow == 0) continue;
+            const size_t before_grow = e->expert_cache_bytes();
+            e->grow_cache(grow, /*later=*/false);
+            const size_t after_grow = e->expert_cache_bytes();
+            const size_t actual_grow = after_grow > before_grow ? (after_grow - before_grow) : 0;
+            if (actual_grow > 0) {
+                if (!e->pool_on_ || !e->pool_claimed_) {
+                    e->dxgi_reclaim_.note_alloc(actual_grow);
+                }
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+                if (!e->vram_physical_ && e->wddm_hyst_.shrink_seq() == shrink_seq_before) {
+                    e->wddm_hyst_.note_grow(now_ms, actual_grow);
+                }
+#endif
+                deduct_unlent_cuts(cuts, actual_grow);
+                store_cuts(e, cuts);
+            }
+        }
+    }
     std::fprintf(stderr, "strata-poly: the attention cache is cut to its %d-row ring and the block cache at %lld tokens "
                          "(%.0f ms): %.2f GiB given back, the expert cache %d -> %d experts\n",
-                 opt_.kv_resident - 4 * (opt_.kv_block_cache + opt_.kv_block_bypass), (long long) pos_,
+                 opt_.kv_resident - 4 * (opt_.kv_block_cache + opt_.kv_block_bypass), (long long) sync_rows,
                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
                  double(freed) / double(1ull << 30), had, cached_experts());
 }
@@ -7857,6 +7970,7 @@ bool Engine::promote_kv() {
         return false;
     }
     kv_promoting_ = false;
+    kv_demote_skipped_ = false;
     if (kv_stage_init_resident_ > 0 && kv_stage_init_cache_ > 0) {
         kv_stage_resident_ = kv_stage_init_resident_;
         kv_stage_cache_ = kv_stage_init_cache_;
@@ -8277,6 +8391,7 @@ size_t Engine::release_kv() {
 
 size_t Engine::release_card_kv() {
     if (pos_ != 0 || win_ != 0) throw std::logic_error("release_kv: sequence is not reset");
+    kv_demote_skipped_ = false;
 #if defined(STRATA_GPU_METAL)
     size_t cow_freed = 0;
     if (kv_cow_pfx_) {
@@ -11791,6 +11906,11 @@ void Engine::ensure_stage() {
             const size_t need = up_to(stage_narrow_ + 256 + kTail, pg_);
             if (need > vpool_bytes()) shrink_cache(need - vpool_bytes());
         }
+        if (stage_lend_decode_ && stage_decode_floor_ > 0) {
+            // Map in two VMM pieces ([0, floor) and [floor, narrow)) so vmm_unmap(stage_map_, floor + 256 + kTail)
+            // releases the tail piece cleanly during decode without releasing stage_map_.base.
+            vmm_map(stage_map_, stage_decode_floor_ + 256 + kTail, SIZE_MAX, "the expert staging buffer");
+        }
         vmm_map(stage_map_, stage_narrow_ + 256 + kTail, SIZE_MAX, "the expert staging buffer");
         stage_ = (uint8_t*) stage_map_.base;
     } else {
@@ -12315,9 +12435,9 @@ void Engine::resize_card_cache(int mib) {
 #else
         constexpr bool mxfp8_mode_changed = false;
 #endif
-        if (exp_ != nullptr && all_cached() && !prompt_lent_ && !work_lent_ && !loan_ret_.active() &&
-            !swaps_in_flight() && refill_.empty() && !(stage_trims_ && stage_ && stage_full_ > stage_bytes_) &&
-            !mxfp8_mode_changed) {
+        if (exp_ != nullptr && all_cached() && !prompt_lent_ && !work_lent_ && !stage_decode_lent_ &&
+            !loan_ret_.active() && !swaps_in_flight() && refill_.empty() &&
+            !(stage_trims_ && stage_ && stage_full_ > stage_bytes_) && !mxfp8_mode_changed) {
             const int asked_mib = mib < 0 ? asked_reserve_mib_ : mib;
             size_t free_b = 0, total_b = 0;
             ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
@@ -12469,6 +12589,7 @@ void Engine::resize_card_cache(int mib) {
         prompt_cut_ = 0;
         stage_cut_ = 0;
         carry_cut_ = 0;
+        if (stage_decode_lent_) restore_stage_from_decode();
         if (stage_trims_ && stage_ && stage_full_ > stage_bytes_) {
             vmm_map(stage_map_, stage_map_.reserved, kArenaPiece, "the expert staging buffer");
             stage_bytes_ = stage_narrow_ = stage_wide_ = stage_full_;
@@ -12664,6 +12785,7 @@ void Engine::resize_card_cache(int mib) {
             if (claimed > 0) vram_limiter_.reset();
         }
     }
+    if (stage_decode_lent_) restore_stage_from_decode();
     if (stage_trims_ && stage_ && stage_full_ > stage_bytes_) {   // the whole layer again, cut for the new cache below
         if (up_) ck(cudaStreamSynchronize(cs(up_)), "resize");
         vmm_map(stage_map_, stage_map_.reserved, kArenaPiece, "the expert staging buffer");
@@ -13339,7 +13461,10 @@ void Engine::widen_stage(bool two_layers) {
     finish_async_loan_return(true);
     // STRATA_POLY_STAGE_NEXT: two layers' width only for a read whose layers copy the next one's experts (read())
     size_t wide = two_layers || !stage_wide1_ ? stage_wide_ : std::min(stage_wide_, stage_wide1_);
-    if (stage_lent_ || wide <= stage_narrow_) return;
+    if (stage_lent_ || wide <= stage_narrow_) {
+        if (stage_decode_lent_) restore_stage_from_decode();
+        return;
+    }
     if (up_) ck(cudaStreamSynchronize(cs(up_)), "the expert staging buffer");
     sync_st("the expert staging buffer");
 #if defined(STRATA_GPU_METAL)
@@ -13347,7 +13472,13 @@ void Engine::widen_stage(bool two_layers) {
     metal_stage_clear_halves();
 #endif
     drop_ring_next();
-    const size_t want = up_to(wide + 256 + kTail, pool_on_ ? pg_ : grain_) - stage_map_.mapped;
+    const size_t unit = pool_on_ ? pg_ : grain_;
+    const size_t want_wide = up_to(wide + 256 + kTail, unit);
+    const size_t narrow_mapped = up_to(stage_narrow_ + 256 + kTail, unit);
+    const bool was_decode_lent = stage_decode_lent_;
+    const size_t decode_restore_bytes =
+        (was_decode_lent && narrow_mapped > stage_map_.mapped) ? (narrow_mapped - stage_map_.mapped) : 0;
+    const size_t want = want_wide > stage_map_.mapped ? want_wide - stage_map_.mapped : 0;
     size_t free_b = 0, total_b = 0;
     ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
     free_b = wddm_clamp_free_bytes(free_b);
@@ -13355,12 +13486,13 @@ void Engine::widen_stage(bool two_layers) {
     free_b = linux_hip_uma_clamp_free(free_b, false);
     if (pool_on_) free_b = vpool_bytes();   // what the card has is the pool's
     const size_t quarter = pool_on_ ? 0 : (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
+    size_t shrunk = 0;
     if (exp_ && free_b < want + quarter) {
         const size_t had = expert_cache_bytes();
         shrink_cache(want + quarter - free_b);
         held_is_budget();
         const size_t now = expert_cache_bytes();
-        stage_cut_ += had > now ? had - now : 0;
+        shrunk = had > now ? had - now : 0;
     }
     if (pool_on_ && pool_claimed_ && vpool_bytes() < want) {
         size_t claimed = 0;
@@ -13375,11 +13507,17 @@ void Engine::widen_stage(bool two_layers) {
     const size_t prev_stage = stage_map_.mapped;
     stage_lent_ = true;   // narrow_stage() gives back what was cut even if the map below fails
     try {
+        if (was_decode_lent && stage_map_.mapped < narrow_mapped) {
+            // Restore [floor, narrow) as its own piece first so narrow_stage() can unmap back to stage_narrow_ cleanly.
+            vmm_map(stage_map_, stage_narrow_ + 256 + kTail, SIZE_MAX, "the expert staging buffer");
+            stage_bytes_ = stage_narrow_;
+            stage_decode_lent_ = false;
+        }
         vmm_map(stage_map_, wide + 256 + kTail, SIZE_MAX, "the expert staging buffer");
     } catch (const std::runtime_error&) {
         // STRATA_POLY_STAGE_NEXT's two layers did not fit (a frozen cache gives none back): one layer, as without it
         bool one = false;
-        if (stage_wide1_ > stage_narrow_ && stage_wide1_ < wide) {
+        if (!stage_decode_lent_ && stage_wide1_ > stage_narrow_ && stage_wide1_ < wide) {
             try {
                 vmm_map(stage_map_, stage_wide1_ + 256 + kTail, SIZE_MAX, "the expert staging buffer");
                 wide = stage_wide1_;
@@ -13388,13 +13526,42 @@ void Engine::widen_stage(bool two_layers) {
             }
         }
         if (!one) {
+            if ((!pool_on_ || !pool_claimed_) && stage_map_.mapped > prev_stage)
+                dxgi_reclaim_.note_alloc(stage_map_.mapped - prev_stage);
+            if (stage_decode_lent_) {
+                // Narrow restore failed before reaching stage_narrow_: keep stage_bytes_ consistent with floor
+                // and return all shrunk bytes directly without leaving residual stage_cut_.
+                const WidenStageCutSplit split = split_widen_stage_cut(shrunk, decode_restore_bytes, false);
+                vmm_unmap(stage_map_, stage_decode_floor_ + 256 + kTail);
+                stage_bytes_ = stage_decode_floor_;
+                stage_lent_ = false;
+                if (split.decode_restore_cut > 0 && exp_ && !freeze_experts_) {
+                    const size_t give_back = std::min(split.decode_restore_cut, reclaimable_cache_headroom());
+                    if (give_back > 0) {
+                        const size_t before_grow = expert_cache_bytes();
+                        grow_cache(give_back, true);
+                        const size_t after_grow = expert_cache_bytes();
+                        if ((!pool_on_ || !pool_claimed_) && after_grow > before_grow)
+                            dxgi_reclaim_.note_alloc(after_grow - before_grow);
+                    } else {
+                        held_is_budget();
+                    }
+                }
+                narrow_stage();
+                return;
+            }
+            const WidenStageCutSplit split = split_widen_stage_cut(shrunk, decode_restore_bytes, true);
+            stage_cut_ += split.wide_cut;
             narrow_stage();
             return;
         }
     }
+    const WidenStageCutSplit split = split_widen_stage_cut(shrunk, decode_restore_bytes, true);
+    stage_cut_ += split.wide_cut;
     if ((!pool_on_ || !pool_claimed_) && stage_map_.mapped > prev_stage)
         dxgi_reclaim_.note_alloc(stage_map_.mapped - prev_stage);
     stage_bytes_ = wide;
+    stage_decode_lent_ = false;
     stage_two_ = wide > stage_wide1_ && stage_wide1_ > 0;
     staged_il_ = -1;
     ring_il_ = -1;
@@ -13436,6 +13603,144 @@ void Engine::narrow_stage() {
     } else {
         stage_cut_ = 0;
     }
+}
+
+void Engine::lend_stage_for_decode() {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(STRATA_VMM_RELEASE_WITH_ADDRESSES)
+    const size_t unit = pool_on_ ? pg_ : grain_;
+    StageLendEndReadInput in{};
+    in.allow_refill = true;
+    in.stage_lend_decode = stage_lend_decode_;
+    in.vmm = vmm_;
+    in.split = split_;
+    in.all_cached = all_cached();
+    in.recording = recording_;
+    in.stage_lent = stage_lent_;
+    in.stage_decode_lent = stage_decode_lent_;
+    in.in_read = in_read_;
+    in.has_exp = exp_ != nullptr && !slab_experts_enabled();
+    in.freeze_experts = freeze_experts_;
+    in.card_far = card_far_;
+    in.ahead_slots = ahead_slots_;
+    in.stage_decode_floor = stage_decode_floor_;
+    in.stage_mapped = stage_map_.mapped;
+    in.stage_tail_pad = 256 + kTail;
+    in.grain = unit;
+    if (!stage_map_.base || !should_lend_stage_on_end_read(in)) return;
+    finish_async_loan_return(true);
+    // Re-check after landing any in-flight async loan returns: if the cache is now full or has no missing experts,
+    // leave stage_narrow_ mapped intact.
+    if (all_cached()) return;
+    size_t missing_bytes = 0;
+    for (const Layer& L : layers_) {
+        if (L.trade < 0) continue;
+        for (int e = 0; e < n_expert_; ++e) {
+            if (!L.slot[(size_t) e]) missing_bytes += L.slot_bytes;
+        }
+    }
+    if (missing_bytes == 0) return;
+    if (up_) ck(cudaStreamSynchronize(cs(up_)), "stage decode lend");
+    sync_st("stage decode lend");
+    drop_ring_next();
+    staged_il_ = -1;
+    ring_il_ = -1;
+    for (Ahead& g : ahead_) g.il = -1;
+    const size_t before_mapped = stage_map_.mapped;
+    VramBudgetSnapshot pre_snap{};
+    if (!pool_on_ || !pool_claimed_) pre_snap = query_vram_snapshot(0, /*force=*/true);
+    vmm_unmap(stage_map_, stage_decode_floor_ + 256 + kTail);
+    const size_t freed = before_mapped > stage_map_.mapped ? before_mapped - stage_map_.mapped : 0;
+    if (freed == 0) return;
+    if (!pool_on_ || !pool_claimed_) {
+        dxgi_reclaim_.note_reclaim(pre_snap.dxgi_valid, pre_snap.dxgi_usage_bytes, freed);
+    }
+    stage_bytes_ = stage_decode_floor_;
+    stage_decode_lent_ = true;
+    const size_t grow = std::min(freed, reclaimable_cache_headroom());
+    if (grow > 0) {
+        const size_t before_grow = expert_cache_bytes();
+        grow_cache(grow, true);
+        const size_t after_grow = expert_cache_bytes();
+        const size_t actual_grown = after_grow > before_grow ? after_grow - before_grow : 0;
+        if ((!pool_on_ || !pool_claimed_) && actual_grown > 0) dxgi_reclaim_.note_alloc(actual_grown);
+        if (stage_cut_ > 0 && actual_grown > 0) stage_cut_ -= std::min(stage_cut_, actual_grown);
+    } else {
+        held_is_budget();
+    }
+#endif
+}
+
+void Engine::restore_stage_from_decode() {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(STRATA_VMM_RELEASE_WITH_ADDRESSES)
+    if (!stage_decode_lent_ || !stage_map_.base) return;
+    if (recording_) return;
+    finish_async_loan_return(true);
+    if (up_) ck(cudaStreamSynchronize(cs(up_)), "stage decode restore");
+    sync_st("stage decode restore");
+    drop_ring_next();
+    staged_il_ = -1;
+    ring_il_ = -1;
+    for (Ahead& g : ahead_) g.il = -1;
+    const size_t unit = pool_on_ ? pg_ : grain_;
+    const size_t want_narrow = up_to(stage_narrow_ + 256 + kTail, unit);
+    const size_t want = want_narrow > stage_map_.mapped ? want_narrow - stage_map_.mapped : 0;
+    size_t shrunk = 0;
+    if (want > 0) {
+        size_t free_b = 0, total_b = 0;
+        ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+        free_b = wddm_clamp_free_bytes(free_b);
+        if (vram_physical_) free_b = sizing_free_bytes(free_b);
+        free_b = linux_hip_uma_clamp_free(free_b, false);
+        if (pool_on_) free_b = vpool_bytes();
+        const size_t quarter = pool_on_ ? 0 : (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
+        if (exp_ && free_b < want + quarter) {
+            const size_t had = expert_cache_bytes();
+            shrink_cache(want + quarter - free_b);
+            held_is_budget();
+            const size_t now = expert_cache_bytes();
+            shrunk = had > now ? had - now : 0;
+            // Do not add `shrunk` to `stage_cut_`: `[floor, narrow)` VRAM was previously lent by
+            // `lend_stage_for_decode()` and will be returned on the next `end_read()` -> `lend_stage_for_decode()`,
+            // not by `narrow_stage()`.
+        }
+        if (pool_on_ && pool_claimed_ && vpool_bytes() < want) {
+            size_t claimed = 0;
+            const VramBudgetConfig cfg = vram_budget_config();
+            const VramBudgetSnapshot snap = query_vram_snapshot(want - vpool_bytes(), /*force=*/true);
+            const VramPressureDecision dec = evaluate_vram_budget(cfg, snap);
+            size_t target_pool = std::max(pool_cap_bytes_, vpool_bytes() + (want - vpool_bytes()));
+            if (stage_pool_bytes_ > 0) target_pool = std::min(target_pool, up_to(stage_pool_bytes_, pg_));
+            vpool_claim_to_budget((size_t) dec.effective_margin_bytes, target_pool, claimed);
+            dxgi_reclaim_.note_alloc(claimed);
+        }
+    }
+    const size_t prev_stage = stage_map_.mapped;
+    try {
+        vmm_map(stage_map_, stage_narrow_ + 256 + kTail, SIZE_MAX, "the expert staging buffer");
+    } catch (const std::runtime_error&) {
+        // Keep stage_bytes_ strictly consistent with actual mapped bytes on OOM and give back shrunk cache if possible.
+        vmm_unmap(stage_map_, stage_decode_floor_ + 256 + kTail);
+        stage_bytes_ = stage_decode_floor_;
+        stage_decode_lent_ = true;
+        if (shrunk > 0 && exp_ && !freeze_experts_) {
+            const size_t give_back = std::min(shrunk, reclaimable_cache_headroom());
+            if (give_back > 0) {
+                const size_t before_grow = expert_cache_bytes();
+                grow_cache(give_back, true);
+                const size_t after_grow = expert_cache_bytes();
+                if ((!pool_on_ || !pool_claimed_) && after_grow > before_grow)
+                    dxgi_reclaim_.note_alloc(after_grow - before_grow);
+            } else {
+                held_is_budget();
+            }
+        }
+        return;
+    }
+    if ((!pool_on_ || !pool_claimed_) && stage_map_.mapped > prev_stage)
+        dxgi_reclaim_.note_alloc(stage_map_.mapped - prev_stage);
+    stage_bytes_ = stage_narrow_;
+    stage_decode_lent_ = false;
+#endif
 }
 
 void Engine::end_read(bool allow_refill) {
@@ -13710,16 +14015,76 @@ void Engine::end_read(bool allow_refill) {
                 unmapped_any = true;
             }
         }
-        if ((exp_ || slab_experts_enabled()) && reclaim > 0) {
-            const size_t grow = std::min(reclaim, reclaimable_cache_headroom());
+        size_t decode_freed = 0;
+#if !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(STRATA_VMM_RELEASE_WITH_ADDRESSES)
+        if (allow_refill && stage_map_.base) {
+            const size_t unit = pool_on_ ? pg_ : grain_;
+            StageLendEndReadInput sin{};
+            sin.allow_refill = allow_refill;
+            sin.stage_lend_decode = stage_lend_decode_;
+            sin.vmm = vmm_;
+            sin.split = split_;
+            sin.all_cached = all_cached();
+            sin.recording = recording_;
+            sin.stage_lent = stage_lent_;
+            sin.stage_decode_lent = stage_decode_lent_;
+            sin.in_read = in_read_;
+            sin.has_exp = exp_ != nullptr && !slab_experts_enabled();
+            sin.freeze_experts = freeze_experts_;
+            sin.card_far = card_far_;
+            sin.ahead_slots = ahead_slots_;
+            sin.stage_decode_floor = stage_decode_floor_;
+            sin.stage_mapped = stage_map_.mapped;
+            sin.stage_tail_pad = 256 + kTail;
+            sin.grain = unit;
+            if (should_lend_stage_on_end_read(sin)) {
+                finish_async_loan_return(true);
+                // Only lend [floor, narrow) if missing experts still exceed what regular `reclaim` can already refill.
+                size_t missing_bytes = 0;
+                if (!all_cached()) {
+                    for (const Layer& L : layers_) {
+                        if (L.trade < 0) continue;
+                        for (int e = 0; e < n_expert_; ++e) {
+                            if (!L.slot[(size_t) e]) missing_bytes += L.slot_bytes;
+                        }
+                    }
+                }
+                if (!all_cached() && missing_bytes > reclaim) {
+                    ck(cudaStreamSynchronize(cs(up_)), "stage decode lend");
+                    sync_st("stage decode lend");
+                    drop_ring_next();
+                    staged_il_ = -1;
+                    ring_il_ = -1;
+                    for (Ahead& g : ahead_) g.il = -1;
+                    const size_t before_mapped = stage_map_.mapped;
+                    VramBudgetSnapshot pre_snap{};
+                    if (!pool_on_ || !pool_claimed_) pre_snap = query_vram_snapshot(0, /*force=*/true);
+                    vmm_unmap(stage_map_, stage_decode_floor_ + 256 + kTail);
+                    decode_freed = before_mapped > stage_map_.mapped ? before_mapped - stage_map_.mapped : 0;
+                    if (decode_freed > 0) {
+                        if (!pool_on_ || !pool_claimed_) {
+                            dxgi_reclaim_.note_reclaim(pre_snap.dxgi_valid, pre_snap.dxgi_usage_bytes, decode_freed);
+                        }
+                        stage_bytes_ = stage_decode_floor_;
+                        stage_decode_lent_ = true;
+                        unmapped_any = true;
+                    }
+                }
+            }
+        }
+#endif
+        const size_t total_reclaim = reclaim + decode_freed;
+        if ((exp_ || slab_experts_enabled()) && total_reclaim > 0) {
+            const size_t grow = std::min(total_reclaim, reclaimable_cache_headroom());
             if (grow > 0) {
                 const size_t before_grow = expert_cache_bytes();
                 grow_cache(grow, true);
                 const size_t after_grow = expert_cache_bytes();
                 if ((!pool_on_ || !pool_claimed_) && after_grow > before_grow) dxgi_reclaim_.note_alloc(after_grow - before_grow);
             } else held_is_budget();
-            if (reclaim > grow) {
-                stage_cut_ += reclaim - grow;
+            const size_t residual = residual_stage_cut_after_merged_reclaim(reclaim, grow);
+            if (residual > 0) {
+                stage_cut_ += residual;
                 vram_limiter_.reset();
             }
         } else if (exp_ && unmapped_any) {
@@ -13737,6 +14102,7 @@ void Engine::end_read(bool allow_refill) {
     if (carry_lent_ || carry_cut_ > 0) carry_give();
     prompt_cut_ += extra_cut;
     if (prompt_lends_) lend_prompt();
+    if (allow_refill) lend_stage_for_decode();
     if (next_) next_->end_read(allow_refill);
 }
 
@@ -14490,6 +14856,14 @@ bool Engine::metal_widem_verify_on() const noexcept {
 bool Engine::metal_step_r64_enabled() noexcept {
 #if defined(STRATA_GPU_METAL)
     return poly::metal_step_r64_enabled();
+#else
+    return false;
+#endif
+}
+
+bool Engine::metal_step_r256_enabled() noexcept {
+#if defined(STRATA_GPU_METAL)
+    return poly::metal_step_r256_enabled();
 #else
     return false;
 #endif
@@ -15621,7 +15995,9 @@ void Engine::load(const Options& o) {
             opt_.kv_resident = opt_.kv_block_cache = opt_.kv_stage_above = 0;
         }
     }
-    kv_staged_ = kv_demoted_ = false;
+    kv_staged_ = kv_demoted_ = kv_demote_skipped_ = false;
+    load_rows_hi_ = 0;
+    demote_reclaim_ = demote_reclaim_flag_on(std::getenv("STRATA_POLY_DEMOTE_RECLAIM"));
     if (opt_.kv_block_cache > 0 && opt_.kv_resident >= opt_.max_context) {
         // the ring, cache and bypass hold the whole context: nothing would ever be cut (and a staged cut would find no mirror to
         // restore from), so the cache is off and the plain whole cache is used
@@ -15968,6 +16344,10 @@ void Engine::load(const Options& o) {
     // STRATA_POLY_STAGE_NEXT=1: --stage-next 1
     if (const char* v = std::getenv("STRATA_POLY_STAGE_NEXT"); v && *v) opt_.stage_next = v[0] != '0';
     else if (prefill_fast_enabled()) opt_.stage_next = true;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(STRATA_VMM_RELEASE_WITH_ADDRESSES)
+    // STRATA_POLY_STAGE_LEND_DECODE=1: opt-in VMM decode-time lending of narrow stage_map_ down to >=16 MiB floor.
+    stage_lend_decode_ = parse_stage_lend_decode_env(std::getenv("STRATA_POLY_STAGE_LEND_DECODE"));
+#endif
     // STRATA_VRAM_PHYSICAL=1: --vram-physical (opt-in; default off).  STRATA_VRAM_POOL_PHYSICAL=1, the older name, is
     // the same; when both are set the new name decides.
     opt_.vram_physical = resolve_vram_physical_opt(opt_.vram_physical);
@@ -16436,7 +16816,12 @@ void Engine::load(const Options& o) {
         opt_.window = (!has_recurrent || snaps_spread()) ? 8 : 4;
 #if defined(STRATA_GPU_METAL)
         if (auto_window && has_recurrent && metal_predict_partial_cache()) {
-            const int next_w = metal_auto_window(opt_.window, has_recurrent, true, auto_window);
+            const int partial_cap_env = (opt_.partial_window == 0)
+                ? parse_metal_partial_auto_window_env(std::getenv("STRATA_METAL_PARTIAL_AUTO_WINDOW"))
+                : 0;
+            const int resolved_cap = resolve_metal_partial_auto_window_cap(
+                partial_cap_env, metal_detail::hw_topo().is_apple10, /*partial_cache=*/true);
+            const int next_w = metal_auto_window(opt_.window, has_recurrent, true, auto_window, resolved_cap);
             const int wide_w = partial_window(opt_.window, next_w, snaps_spread(), opt_.partial_window, kSnapPlaces);
             if (wide_w != next_w) {
                 opt_.window = wide_w;
@@ -16445,6 +16830,20 @@ void Engine::load(const Options& o) {
                              "strata-poly: partial-cache Metal unified memory: auto --window %d (--partial-window; "
                              "the draft block's guesses start at 2 tokens and widen while they are right)\n",
                              opt_.window);
+            } else if (partial_cap_env > 0) {
+                opt_.window = next_w;
+                if (partial_cap_env > resolved_cap) {
+                    std::fprintf(stderr,
+                                 "strata-poly: partial-cache Metal unified memory: auto --window %d "
+                                 "(STRATA_METAL_PARTIAL_AUTO_WINDOW=%d clamped to %d on Apple9 partial-cache; "
+                                 "override with --window N or STRATA_AUTO_WINDOW=0)\n",
+                                 opt_.window, partial_cap_env, resolved_cap);
+                } else {
+                    std::fprintf(stderr,
+                                 "strata-poly: partial-cache Metal unified memory: auto --window %d "
+                                 "(STRATA_METAL_PARTIAL_AUTO_WINDOW=%d; override with --window N or STRATA_AUTO_WINDOW=0)\n",
+                                 opt_.window, partial_cap_env);
+                }
             } else if (next_w != opt_.window) {
                 opt_.window = next_w;
                 std::fprintf(stderr,
@@ -17438,7 +17837,8 @@ void Engine::alloc() {
     // step_batch()'s, and sliced all-logits evaluation
     const int min_logit_rows = opt_.all_logits ? std::min(rows_, 32) : 0;
 #if defined(STRATA_GPU_METAL)
-    const int metal_multi_cap = poly::metal_step_r64_enabled() ? 64 : (kStageRows - 1);
+    const int metal_multi_cap =
+        poly::metal_step_r256_enabled() ? 256 : (poly::metal_step_r64_enabled() ? 64 : (kStageRows - 1));
     const int metal_multi_rows = std::max(
         (opt_.batch > 0 && !opt_.draft_model.empty() && !split_ && !next_) ? std::min(rows_, metal_multi_cap) : 0,
         metal_chain_mtp_rows);
@@ -17958,6 +18358,14 @@ void Engine::alloc() {
                                    std::min((size_t) read_mib << 20, layers_wide * (size_t) n_expert_ * one_expert));
             stage_wide1_ = std::max(stage_bytes_, std::min((size_t) read_mib << 20, (size_t) n_expert_ * one_expert));
         }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(STRATA_VMM_RELEASE_WITH_ADDRESSES)
+        stage_decode_floor_ = 0;
+        stage_decode_lent_ = false;
+        if (stage_lend_decode_ && widens && stage_wide_ > stage_narrow_) {
+            const size_t unit = pool_on_ ? pg_ : grain_;
+            stage_decode_floor_ = compute_stage_decode_floor_bytes(stage_narrow_, one_expert, 256 + kTail, unit);
+        }
+#endif
 #if defined(STRATA_VMM_RELEASE_WITH_ADDRESSES) && !defined(STRATA_GPU_METAL)
         // trim_stage(): mapped in pieces, which it gives back once the cache is filled.  Not a cudaMalloc it frees and
         // makes again smaller: on ROCm 7.2.4 (an RX 9070 XT) the expert cache's addresses then could not be reserved
@@ -18058,6 +18466,8 @@ void Engine::reset() {
     ck(cudaMemsetAsync(state_, 0, state_dev_n_ * sizeof(float), cs(st_)), "reset");
     pos_ = draft_pos_ = 0;
     ahead_pos_ = -1;
+    kv_demote_skipped_ = false;
+    load_rows_hi_ = 0;
     if (!in_kv_reclaim_hook_ && kv_demoted_) promote_kv();   // a new conversation reads its prompt with the cache whole again
 #if defined(STRATA_GPU_METAL)
     if (!in_kv_reclaim_hook_ && !in_read_) {
@@ -18248,6 +18658,8 @@ void Engine::save_last(uint8_t* dst) {
 
 void Engine::load_state(const uint8_t* src, int64_t pos) {
     full_graph_synced_ = false;
+    kv_demote_skipped_ = false;
+    load_rows_hi_ = 0;
 #if defined(STRATA_GPU_METAL)
     st_host_srcs_idle_ = false;
 #endif
@@ -18366,9 +18778,18 @@ void Engine::save_rows(int64_t first, int64_t n, uint8_t* dst) {
 
 void Engine::load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
     full_graph_synced_ = false;
+    kv_demote_skipped_ = false;
 #if defined(STRATA_GPU_METAL)
     st_host_srcs_idle_ = false;
 #endif
+    struct LoadRowsHiGuard {
+        int64_t& hi;
+        int64_t prev;
+        LoadRowsHiGuard(int64_t& slot, int64_t next_hi) noexcept : hi(slot), prev(slot) { hi = next_hi; }
+        ~LoadRowsHiGuard() noexcept { hi = prev; }
+        LoadRowsHiGuard(const LoadRowsHiGuard&) = delete;
+        LoadRowsHiGuard& operator=(const LoadRowsHiGuard&) = delete;
+    } load_rows_hi_guard(load_rows_hi_, std::max<int64_t>(0, first));
     OnCard here(device_, split_);
     load_card_rows(src, from, count, first, n);
     if (next_) next_->load_rows(src + (size_t) count * card_row_bytes(), from, count, first, n);
@@ -19911,7 +20332,16 @@ void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, f
         return;
     }
 #else
-    if (w1.type == w2.type && (w1.type == kTypeF32 || w1.type == kTypeBF16) && w1.n_in == w2.n_in && n < kStageRows &&
+#if !defined(STRATA_GPU_SYCL)
+    const bool cuda_wide_bf16_pair =
+        w1.type == kTypeBF16 && w2.type == kTypeBF16 && (recording_ || !dense_tc_) &&
+        cuda_bf16_wide_gemv_enabled() && w1.n_out > 0 && w2.n_out > 0 &&
+        cuda_bf16_wide_gemv_fit(w1.p, w2.p, x, w1.n_in, w1.n_out, w2.n_out, n);
+#else
+    constexpr bool cuda_wide_bf16_pair = false;
+#endif
+    if (w1.type == w2.type && (w1.type == kTypeF32 || w1.type == kTypeBF16) && w1.n_in == w2.n_in &&
+        (n < kStageRows || cuda_wide_bf16_pair) &&
         w1.scale == 1.0f && w2.scale == 1.0f) {
         gemv_pair(w1.type == kTypeBF16 ? 1 : 0, w1.p, w2.p, x, y1, y2, w1.n_in, w1.n_out, w2.n_out, n, st_);
         return;
@@ -20245,6 +20675,12 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
     if (dense_tc_ && !recording_ && (rows_per_x == 0 || rows_per_x == w.n_out) &&
         dense_tc_->mul(blas_, (int) w.type, w.p, w.n_in, w.n_out, x, y, n, st_))
         return;
+    if (w.type == kTypeBF16 && cuda_bf16_wide_gemv_enabled() &&
+        (rows_per_x == 0 || rows_per_x == w.n_out) &&
+        cuda_bf16_wide_gemv_fit(w.p, nullptr, x, w.n_in, w.n_out, 0, n)) {
+        gemv_bf16((const uint16_t*) w.p, x, y, w.n_in, w.n_out, w.n_out, n, st_);
+        return;
+    }
 #if !defined(STRATA_POLY_HIP_F16_WMMA)
     if (w.type == prefill_q8::kTypeQ8Planes) {
         const void* qin = xq_is_half ? nullptr : xq;
@@ -20474,10 +20910,13 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
     }
 #if defined(STRATA_GPU_METAL)
     if (output_planar_q6_n8_ && w.p == output_.p && w.type == 14u &&
-        (n < kStageRows || (in_step_ && poly::metal_step_r64_enabled() && n <= 64)) &&
+        (n < kStageRows ||
+         (in_step_ && ((poly::metal_step_r256_enabled() && n <= 256) ||
+                        (poly::metal_step_r64_enabled() && n <= 64)))) &&
         (rows_per_x == 0 || rows_per_x == w.n_out) && w.p != nullptr) {
         const bool fm = poly::metal_fast_math_enabled();
-        const int max_chunk = poly::metal_step_r64_enabled() ? 64 : 32;
+        const int max_chunk =
+            poly::metal_step_r256_enabled() ? 256 : (poly::metal_step_r64_enabled() ? 64 : 32);
         for (int r0 = 0; r0 < n; r0 += max_chunk) {
             const int chunk = std::min(max_chunk, n - r0);
             float* const yr = y + (size_t) r0 * (size_t) w.n_out;
@@ -23386,6 +23825,11 @@ bool Engine::metal_bell_card_rows_enabled() noexcept {
     return v && std::strcmp(v, "1") == 0;
 }
 
+bool Engine::metal_step_bell_enabled() noexcept {
+    const char* v = std::getenv("STRATA_METAL_STEP_BELL");
+    return v && std::strcmp(v, "1") == 0;
+}
+
 bool Engine::metal_bell_direct(int n, const int* seqs, int n_seqs, int tokens_per_seq,
                                const std::function<void(Layer&, int)>& head,
                                const std::function<void(Layer&, int)>& tail, const std::function<void()>& last) {
@@ -23473,31 +23917,41 @@ bool Engine::bell_on(int n) const {
     // outlast GPU moe_shared+moe_card and stall MTLSharedEvent::encodeWait (~1.4 ms/layer AGX wakeup penalty,
     // regressing multi-row step() by 13-32% on M4). Gate step() doorbell to opt-in deferral (bell_defer_ avoids
     // immediate waits: +26.7%..+37.3% on M4), high-core Macs (>= 12 workers; +24.1%..+106.8% on 21-worker M5 Ultra),
-    // or explicit STRATA_METAL_BELL_FORCE=1.
+    // opt-in STRATA_METAL_STEP_BELL=1 (lifts only the low-worker non-deferred step() gate while preserving
+    // cache/recording guards), or explicit STRATA_METAL_BELL_FORCE=1.
     const char* force = std::getenv("STRATA_METAL_BELL_FORCE");
     const bool bell_force = force && std::strcmp(force, "1") == 0;
+    const bool step_bell_optin = metal_step_bell_enabled();
     const bool low_workers = !workers_ || workers_->threads() < 12;
-    const bool step_bell_ok = !in_step_ ||
-                              (opt_.defer_rank >= 0 && !tail_by_rows() && metal_bell_defer_ok()) ||
-                              !low_workers || bell_force;
+    const bool defer_step_ok = opt_.defer_rank >= 0 && !tail_by_rows() && metal_bell_defer_ok();
     const int rec_n = in_step_ ? (in_step_guesses_ ? 2 : 1) : n;
     const bool will_record = opt_.graphs && can_record(rec_n);
+    bool step_will_record = will_record;
+    if (in_step_ && step_will_record) {
+        step_will_record = batch_heads() && !next_ && !prompt_scratch_;
+        for (int il = lo_; il < hi_ && step_will_record; ++il) {
+            const Layer& L = layers_[(size_t) il];
+            step_will_record = L.fixed && (!L.moe || (picks_like_alone(L) && !batched(L, n)));
+        }
+    }
     const bool defer_eligible =
         opt_.defer_rank >= 0 && metal_bell_defer_ok() && (!in_step_ || !tail_by_rows());
     const bool will_direct =
         !next_ && defer_eligible && metal_bell_direct_enabled() && can_direct_bell(n);
-    // Defensive guard: if neither whole-pass graph recording nor chunked direct doorbell can run,
-    // never fall through to 40 synchronous 1-slot moe_card() submits with defer_cur=false on step()
-    // or low-core deferred Macs (unless STRATA_METAL_BELL_FORCE=1).
-    if (!bell_force && !will_record && !will_direct && (in_step_ || (opt_.defer_rank >= 0 && low_workers))) {
+    // Defensive guard: enforce step() worker/opt-in gating and, if neither whole-pass graph recording nor chunked
+    // direct doorbell can run, never fall through to 40 synchronous 1-slot moe_card() submits with defer_cur=false
+    // on step() or low-core deferred Macs (unless STRATA_METAL_BELL_FORCE=1).
+    if (!metal_bell_step_allowed(in_step_, low_workers, defer_step_ok, step_bell_optin, bell_force,
+                                 step_will_record, will_direct, opt_.defer_rank >= 0)) {
         return false;
     }
     return metal_bell::kHasNativeBell<gpu::Stream> && opt_.metal_optimize && gpu::metal::prof_level() < 2 &&
            metal_bell_ready_ &&
-           metal_bell_cache_ok() && step_bell_ok &&
+           metal_bell_cache_ok() &&
            (opt_.defer_rank < 0 || metal_bell_defer_ok()) &&
            d_metal_bell_ != nullptr && d_slots_ != nullptr &&
-           !all_cached() && !rows_of_ && !split_ && !block_pass_ && !opt_.dump &&
+           // step_windows() (ro_step_verify_) never activates bell_ or calls bell_serve().
+           !all_cached() && !rows_of_ && !ro_step_verify_ && !split_ && !block_pass_ && !opt_.dump &&
            ((opt_.cache_bias <= 0.f && opt_.consensus_bias <= 0.f) || card_cache_bias()) &&
            n >= 1 && n <= kMetalBellMaxRows && n < kStageRows &&
            metal_bell_jobs_fit(n, n_used_, card_rows(), buf_rows_, kMetalBellMaxJobs,
@@ -24720,6 +25174,18 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
 #if defined(STRATA_GPU_METAL)
     if (!stage_) ensure_stage();
 #endif
+    const size_t step = L.gu_step, down_at = pad((size_t) m * step);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(STRATA_VMM_RELEASE_WITH_ADDRESSES)
+    if (stage_decode_lent_) {
+        const size_t need = at + down_at + (size_t) m * L.d_bytes + kTail;
+        if (stage_needs_restore_for_bytes(stage_decode_lent_, stage_bytes_, need, 256 + kTail)) {
+            restore_stage_from_decode();
+            if (stage_needs_restore_for_bytes(stage_decode_lent_, stage_bytes_, need, 256 + kTail)) {
+                throw std::runtime_error("expert staging buffer could not restore from decode lend");
+            }
+        }
+    }
+#endif
     uint8_t* const sb = stage_ + at;   // stage_ring: the half of the buffer the round goes to
     staged_il_ = -1;   // whatever the buffer held
     if (!ring_staging_) {   // (the ring's own copies keep what the halves hold)
@@ -24751,7 +25217,6 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
         if (g.read) ck(cudaStreamWaitEvent(cs(stream), (cudaEvent_t) g.read, 0), "expert staging");
         g.il = -1;
     }
-    const size_t step = L.gu_step, down_at = pad((size_t) m * step);
 #if defined(STRATA_GPU_METAL)
     if (!ring_staging_) {
         metal_stage_drain();
@@ -26508,6 +26973,8 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     finish_async_loan_return(true);
     if (prompt_lent_ || work_lent_)
         throw std::logic_error("a prompt's experts with their buffers lent to the expert cache");
+    if (stage_decode_lent_ && n >= kStageRows && !all_cached() && mmq_ && !recording_)
+        restore_stage_from_decode();
 #if defined(STRATA_GPU_METAL)
     metal_prompt_active_ = true;
     if (!all_cached() && mmq_) ensure_stage();
@@ -31433,6 +31900,7 @@ bool Engine::metal_step_moe_card() const {
 
 int Engine::step_rows_alone() const {
 #if defined(STRATA_GPU_METAL)
+    if (poly::metal_step_r256_enabled()) return std::min(rows_, 256);
     if (poly::metal_step_r64_enabled()) return std::min(rows_, 64);
     if (metal_step_moe_card()) return std::min(rows_, 32);
 #endif
@@ -31445,12 +31913,13 @@ bool Engine::steps_windows() const {
 
 int Engine::step_windows_max_rows() const {
 #if defined(STRATA_GPU_METAL)
-    const bool r64 = poly::metal_step_r64_enabled();
-    const int stage_lim = r64 ? 64 : (kStageRows - 1);
-    const int hard_lim = r64 ? 64 : 31;
+    const bool r256 = poly::metal_step_r256_enabled();
+    const bool r64 = !r256 && poly::metal_step_r64_enabled();
+    const int stage_lim = r256 ? 256 : (r64 ? 64 : (kStageRows - 1));
+    const int hard_lim = r256 ? 256 : (r64 ? 64 : 31);
     int lim = std::min({step_rows_alone(), wlogits_rows_, rows_, buf_rows_, stage_lim, hard_lim});
     // At R >= 32, step_windows() takes the non-card moe_rows() path, so card_rows() / n_used_ only bounds R < 32.
-    if (!r64 && n_used_ > 0 && card_rows() > 0) lim = std::min(lim, std::max(1, card_rows() / n_used_));
+    if (!r256 && !r64 && n_used_ > 0 && card_rows() > 0) lim = std::min(lim, std::max(1, card_rows() / n_used_));
 #else
     int lim = std::min({step_rows_alone(), wlogits_rows_, rows_, buf_rows_, kStageRows - 1, 31});
     if (n_used_ > 0 && card_rows() > 0) lim = std::min(lim, std::max(1, card_rows() / n_used_));
@@ -35170,6 +35639,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                   const std::function<bool(int, int)>* turn, const CoRead* co, int n_co,
                   bool want_last_logits) {
     full_graph_synced_ = false;
+    kv_demote_skipped_ = false;
 #if defined(STRATA_GPU_METAL)
     st_host_srcs_idle_ = false;
 #endif
@@ -35214,7 +35684,8 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         : std::min(rows_, all);
     if (!short_no_stage_read) {
         if (opt_.prefill_cache_bias > 0.f && all >= moe_stage_min_rows()) sync_prefill_bias();
-        if (all >= moe_stage_min_rows()) take_prompt(prompt_need);
+        if (all >= moe_stage_min_rows() || (n_co > 0 && two_scratch_ && (!prompt_scratch_ || buf_rows_ < rows_)))
+            take_prompt(prompt_need);
     }
     for (const Image& im : images_)
         if (im.at < pos_ + n && im.at + im.n > pos_)
@@ -35432,6 +35903,8 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         (short_no_stage_read || want_last_logits || n_calls == 1 || read_rows_ <= rows_ || !mmq_ ||
          (all_cached() && !allow_agg_all_cached) ||
          (!allow_agg_all_cached && all < opt_.stage_ahead) || !(reads_by_layer() || groups))) {
+        if (stage_decode_lent_ && all >= kStageRows && !all_cached() && mmq_ && !recording_)
+            restore_stage_from_decode();
         turn = share_to(n_layer_);   // eval() takes the calls through the cards after this one
         // On several cards the next one takes a call on a thread of its own, while this one runs the call after
         // it.  Each card runs the calls as eval() does, in the same order.

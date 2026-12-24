@@ -32,6 +32,7 @@
 #include "strata/poly/kernels.hpp"
 #include "strata/poly/vram_budget.hpp"
 #include "wddm_hysteresis.hpp"
+#include "wide_cap.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -1148,8 +1149,9 @@ public:
     using PagedKvReclaimHook = std::function<size_t(int protect_seq, const int* extra_protect, int n_extra_protect)>;
     void set_paged_kv_reclaim_hook(PagedKvReclaimHook hook);
     bool uses_mapped_cold_experts() const { return soft_mmap_ || (next_ && next_->uses_mapped_cold_experts()); }
-    static int metal_auto_window(int default_window, bool has_recurrent, bool partial_cache, bool auto_enabled) {
-        return (auto_enabled && has_recurrent && partial_cache && default_window > 2) ? 2 : default_window;
+    static int metal_auto_window(int default_window, bool has_recurrent, bool partial_cache, bool auto_enabled,
+                                 int partial_cap = 2) noexcept {
+        return metal_auto_window_cap(default_window, has_recurrent, partial_cache, auto_enabled, partial_cap);
     }
 
     /// Options::batch + 1 sequences, each with its own position, recurrent state, attention rows and pictures.  One
@@ -1272,6 +1274,8 @@ public:
     virtual bool metal_bell_defer_ok() const { return true; }
     /// Whether Metal concurrent batch step_windows() R=33..64 unlock is active (STRATA_METAL_STEP_R64=1, >= 96 GiB RAM).
     static bool metal_step_r64_enabled() noexcept;
+    /// Whether Metal concurrent batch step_windows() R=65..256 unlock is active (STRATA_METAL_STEP_R256=1, >= 96 GiB RAM).
+    static bool metal_step_r256_enabled() noexcept;
     /// Core Engine layout as compiled into engine.cpp (for check_tu_abi() cross-TU verification).
     PolyEngineAbiLayout core_abi_layout() const noexcept;
     /// True on CUDA GPUs with compute capability < 8.0 (e.g. Turing sm_75, which lack SM80+ Tensor-Core
@@ -2722,6 +2726,8 @@ protected:
     void fill_now();
     void widen_stage(bool two_layers = false);
     void narrow_stage();
+    void lend_stage_for_decode();
+    void restore_stage_from_decode();
     void trim_stage();
     void resize_card_cache(int mib);   ///< resize_cache() and mind_vram() for this engine's card
     bool mind_card_vram(bool allow_grow = true, bool mid_gen = false);
@@ -3605,6 +3611,7 @@ protected:
     void metal_bell_serve_range(int start_slot, int end_slot);
     static bool metal_bell_direct_enabled() noexcept;
     static bool metal_bell_card_rows_enabled() noexcept;
+    static bool metal_step_bell_enabled() noexcept;
     /// Direct-chunked Metal Doorbell (default on unless STRATA_METAL_BELL_DIRECT=0): a call that is not recorded whole
     /// (--no-graphs, BasinKV QSA, or warmup tokens) with the doorbell and --defer-rank sends MoE layers in chunks of
     /// metal_bell_chunk_size() through the slots instead of one submit and wait a layer.  False with nothing queued
@@ -3758,6 +3765,9 @@ protected:
     Mapped stage_map_;                            ///< stage_'s VRAM when it can grow for a read (stage_read_mib)
     size_t stage_narrow_ = 0, stage_wide_ = 0;    ///< stage_bytes_ outside a read and inside one
     bool stage_lent_ = false;                     ///< the expert cache has lent the buffer VRAM (widen_stage())
+    bool stage_lend_decode_ = false;              ///< opt-in STRATA_POLY_STAGE_LEND_DECODE=1
+    bool stage_decode_lent_ = false;              ///< stage_map_ shrunk to stage_decode_floor_ during decode
+    size_t stage_decode_floor_ = 0;               ///< usable decode floor bytes kept mapped while decode-lent
     bool stage_trims_ = false;                    ///< stage_map_ in pieces that trim_stage() cuts after the fill
     size_t stage_full_ = 0;                       ///< its size before the cut, mapped again for resize_cache()
     size_t stage_cut_ = 0;                        ///< what the cache gave up for it, which it takes back
@@ -4027,6 +4037,9 @@ protected:
     int64_t pos_ = 0;
     bool kv_staged_ = false, kv_demoted_ = false;   ///< --kv-block-stage-above
     bool kv_promoting_ = false;                     ///< promote_kv() is mapping the cache whole: cover() must not cut it again
+    bool demote_reclaim_ = false;                   ///< STRATA_POLY_DEMOTE_RECLAIM=1: skip short-context demote_kv & drain un-lent cuts post-demote
+    bool kv_demote_skipped_ = false;                ///< post-prefill demote_kv() skipped for resident fit; cover() force-demotes on overflow
+    int64_t load_rows_hi_ = 0;                      ///< upper row bound already written to VRAM by prior load_rows() chunks
     int kv_stage_resident_ = 0, kv_stage_cache_ = 0;   ///< what --kv-resident and --kv-block-cache asked, kept while the cache is whole
     int kv_stage_init_resident_ = 0, kv_stage_init_cache_ = 0;   ///< original staged layout before tight-VRAM fallback
     int64_t draft_pos_ = 0;              ///< rows written into the draft block's caches (< pos_ after undrafted step())

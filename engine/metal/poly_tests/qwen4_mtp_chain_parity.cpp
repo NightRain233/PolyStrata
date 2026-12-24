@@ -199,6 +199,15 @@ int test_df2_fused_accept(g::Stream s) {
         d_picks.put(picks.data(), picks.size() * sizeof(p::Likeliest));
         d_wtok.put(w.data(), w.size() * sizeof(int32_t));
 
+        // Pre-poison meta[19..23] (draw_temp/seed/counter) to verify q4_df2_eval_accept clears stale draw metadata.
+        std::vector<int32_t> poison(32, 0x13572468);
+        poison[19] = 0x3f800000;  // 1.0f draw_temp
+        poison[20] = 0x11223344;
+        poison[21] = 0x55667788;
+        poison[22] = int32_t(0x99aabbccu);
+        poison[23] = int32_t(0xdeadbeefu);
+        d_meta.put(poison.data(), poison.size() * sizeof(int32_t));
+
         p::q4_df2_eval_accept(d_picks.as<p::Likeliest>(), d_wtok.as<int32_t>(), d_meta.as<int32_t>(),
                               d_acc.as<int32_t>(), t, pos0, epoch, mask_tok, s);
         ck(g::stream_synchronize(s));
@@ -234,6 +243,13 @@ int test_df2_fused_accept(g::Stream s) {
             std::printf("df2_eval_accept right=%d FAIL hdr: (%d,%d,%d,%d)\n",
                         expect_right, meta[16], meta[17], meta[18], meta[24]);
             ++bad;
+        }
+        for (int i = 19; i <= 23; ++i) {
+            if (meta[size_t(i)] != 0) {
+                std::printf("df2_eval_accept right=%d FAIL draw_meta[%d]=0x%08x expect=0\n",
+                            expect_right, i, uint32_t(meta[size_t(i)]));
+                ++bad;
+            }
         }
         for (int i = 1; i < 8; ++i) {
             if (meta[size_t(24 + i)] != mask_tok) {

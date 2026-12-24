@@ -1,6 +1,6 @@
 // src/poly/kv_cold_interleave_test.cpp - Unit tests for KvColdLayout (planar vs compact
 // row-interleaved), VM-page gap-coalescing miss-run planner, real-file equivalence across
-// flush/restore/zero/checkpoint/hk_attend, and Apple9 M4 tier + tri-state env policy.
+// flush/restore/zero/checkpoint/hk_attend, and verified Apple9 tier + tri-state env policy.
 #include "kv_cold_layout.hpp"
 #include "../../metal/src/poly/hw_topo.hpp"
 
@@ -1001,23 +1001,39 @@ void test_tier_and_env_policy() {
     CHECK(is_apple9_m4_tier(m4_10c_16g));
     CHECK(is_apple9_m4_tier(m4_16c_24g));
 
+    // Verified Apple9 M3 24 GiB tier: gpu_gen == 15, 8..10 GPU cores, 18 GiB < RAM <= 24 GiB, !is_apple10.
+    const MetalHwTopo m3_8c_24g  = make_topo(false, 15,  8, uint64_t(24) << 30);
+    const MetalHwTopo m3_10c_24g = make_topo(false, 15, 10, uint64_t(24) << 30);
+    for (const MetalHwTopo& t : {m3_8c_24g, m3_10c_24g}) {
+        CHECK(!is_apple9_m4_tier(t));
+        CHECK(is_apple9_m3_24g_tier(t));
+        CHECK(is_apple9_verified_tier(t));
+    }
+
     // Unmeasured tiers & Apple10 MUST return false (byte-identical default baseline).
     const MetalHwTopo m5_10c_16g     = make_topo(true,  17, 10, uint64_t(16) << 30);
     const MetalHwTopo m5_max_64g     = make_topo(true,  17, 40, uint64_t(64) << 30);
     const MetalHwTopo m3_10c_16g     = make_topo(false, 15, 10, uint64_t(16) << 30);
+    const MetalHwTopo m3_10c_18g     = make_topo(false, 15, 10, uint64_t(18) << 30);
+    const MetalHwTopo m3_pro_14c_18g = make_topo(false, 15, 14, uint64_t(18) << 30);
+    const MetalHwTopo m3_14c_24g     = make_topo(false, 15, 14, uint64_t(24) << 30);
+    const MetalHwTopo m3_16c_24g     = make_topo(false, 15, 16, uint64_t(24) << 30);
+    const MetalHwTopo m3_18c_24g     = make_topo(false, 15, 18, uint64_t(24) << 30);
+    const MetalHwTopo m3_7c_24g      = make_topo(false, 15,  7, uint64_t(24) << 30);
+    const MetalHwTopo m3_10c_32g     = make_topo(false, 15, 10, uint64_t(32) << 30);
+    const MetalHwTopo m2_10c_24g     = make_topo(false, 14, 10, uint64_t(24) << 30);
     const MetalHwTopo m4_pro_20c_24g = make_topo(false, 16, 20, uint64_t(24) << 30);
     const MetalHwTopo m4_10c_32g     = make_topo(false, 16, 10, uint64_t(32) << 30);
     const MetalHwTopo m4_over_24g    = make_topo(false, 16, 10, (uint64_t(24) << 30) + 1);
     const MetalHwTopo m4_7c_16g      = make_topo(false, 16,  7, uint64_t(16) << 30);
     const MetalHwTopo m4_zero_ram    = make_topo(false, 16, 10, 0);
-    CHECK(!is_apple9_m4_tier(m5_10c_16g));
-    CHECK(!is_apple9_m4_tier(m5_max_64g));
-    CHECK(!is_apple9_m4_tier(m3_10c_16g));
-    CHECK(!is_apple9_m4_tier(m4_pro_20c_24g));
-    CHECK(!is_apple9_m4_tier(m4_10c_32g));
-    CHECK(!is_apple9_m4_tier(m4_over_24g));
-    CHECK(!is_apple9_m4_tier(m4_7c_16g));
-    CHECK(!is_apple9_m4_tier(m4_zero_ram));
+    for (const MetalHwTopo& t : {m5_10c_16g, m5_max_64g, m3_10c_16g, m3_10c_18g, m3_pro_14c_18g, m3_14c_24g,
+                                 m3_16c_24g, m3_18c_24g, m3_7c_24g, m3_10c_32g, m2_10c_24g, m4_pro_20c_24g,
+                                 m4_10c_32g, m4_over_24g, m4_7c_16g, m4_zero_ram}) {
+        CHECK(!is_apple9_m4_tier(t));
+        CHECK(!is_apple9_m3_24g_tier(t));
+        CHECK(!is_apple9_verified_tier(t));
+    }
 
     // Tri-state parser semantics
     CHECK(parse_optional_bool_str(nullptr) == -1);
@@ -1032,16 +1048,28 @@ void test_tier_and_env_policy() {
     // Policy matrix: auto (-1), rollback (0), force-on (1), and STRATA_METAL_AUTOTUNE=0 rollback.
     CHECK(metal_kv_cold_interleave_policy(-1, true,  m4_10c_16g));
     CHECK(!metal_kv_cold_interleave_policy(-1, false, m4_10c_16g));  // STRATA_METAL_AUTOTUNE=0 rollback
+    CHECK(metal_kv_cold_interleave_policy(-1, true,  m3_8c_24g));    // M3 24 GiB (8c) default ON
+    CHECK(metal_kv_cold_interleave_policy(-1, true,  m3_10c_24g));   // M3 24 GiB (10c) default ON
+    CHECK(!metal_kv_cold_interleave_policy(-1, false, m3_10c_24g));  // M3 24 GiB STRATA_METAL_AUTOTUNE=0 rollback
     CHECK(!metal_kv_cold_interleave_policy(-1, true,  m5_10c_16g));  // Apple10 default OFF
-    CHECK(!metal_kv_cold_interleave_policy(-1, true,  m3_10c_16g));  // older Apple9 default OFF
+    CHECK(!metal_kv_cold_interleave_policy(-1, true,  m3_10c_16g));  // M3 16 GiB unmeasured default OFF
+    CHECK(!metal_kv_cold_interleave_policy(-1, true,  m3_10c_18g));  // M3 18 GiB boundary default OFF
+    CHECK(!metal_kv_cold_interleave_policy(-1, true,  m3_pro_14c_18g)); // M3 Pro 14c 18 GiB unmeasured default OFF
+    CHECK(!metal_kv_cold_interleave_policy(-1, true,  m3_14c_24g));  // M3 Pro 14c 24 GiB unmeasured default OFF
+    CHECK(!metal_kv_cold_interleave_policy(-1, true,  m3_16c_24g));  // M3 16c 24 GiB unmeasured default OFF
+    CHECK(!metal_kv_cold_interleave_policy(-1, true,  m3_18c_24g));  // M3 Pro 18c unmeasured default OFF
+    CHECK(!metal_kv_cold_interleave_policy(-1, true,  m3_10c_32g));  // M3 >24 GiB unmeasured default OFF
+    CHECK(!metal_kv_cold_interleave_policy(-1, true,  m2_10c_24g));  // M2 24 GiB unmeasured default OFF
     CHECK(!metal_kv_cold_interleave_policy(-1, true,  m4_10c_32g));  // >24 GiB unmeasured tier default OFF
 
-    // Explicit =0 rollback overrides M4 tier
+    // Explicit =0 rollback overrides verified Apple9 tiers
     CHECK(!metal_kv_cold_interleave_policy(0, true, m4_10c_16g));
+    CHECK(!metal_kv_cold_interleave_policy(0, true, m3_10c_24g));
     CHECK(!metal_kv_cold_interleave_policy(0, true, m5_10c_16g));
 
     // Explicit =1 overrides Apple10, unmeasured Apple9, and autotune=0
     CHECK(metal_kv_cold_interleave_policy(1, false, m4_10c_16g));
+    CHECK(metal_kv_cold_interleave_policy(1, false, m3_10c_24g));
     CHECK(metal_kv_cold_interleave_policy(1, true,  m5_10c_16g));
     CHECK(metal_kv_cold_interleave_policy(1, false, m3_10c_16g));
     CHECK(metal_kv_cold_interleave_policy(1, true,  m4_10c_32g));

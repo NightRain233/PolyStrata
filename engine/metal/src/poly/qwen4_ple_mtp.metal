@@ -329,6 +329,11 @@ kernel void q4_df2_eval_accept(constant PleMtpArgs& a [[buffer(0)]],
     meta[16] = anchor;
     meta[17] = next_s;
     meta[18] = epoch;
+    meta[19] = 0;
+    meta[20] = 0;
+    meta[21] = 0;
+    meta[22] = 0;
+    meta[23] = 0;
     meta[24] = anchor;
     for (int i = 1; i < 8; ++i) meta[24 + i] = mask_tok;
     if (acc_out) {

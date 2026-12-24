@@ -2,7 +2,8 @@
 //
 // Activated only when STRATA_POLY_IDX_POOL_FP16=1 (default OFF). Halves QSA idx_pool VRAM footprint and
 // scoring bandwidth while preserving FP32 block-mean + RMSNorm + RoPE + scoring arithmetic.
-// Pure CUDA/HIP C++ (no CUDA-only inline PTX) so CUDA and wave32 HIP build identically.
+// Opt-in CUDA SM80+ Tensor Core prompt scoring (STRATA_POLY_IDX_POOL_FP16_TC=1, default OFF) is strictly
+// guarded for CUDA SM80+ so HIP and SM75 builds compile cleanly without inline PTX.
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 
 #include "qwen4_kernels.hpp"
@@ -14,6 +15,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -404,10 +406,228 @@ q4_qsa_score_f16_generic_kernel(const float* __restrict__ idx_q, const uint16_t*
 }
 
 std::atomic<bool> g_qsa_score_f16_tiled{true};
+std::atomic<int> g_qsa_score_f16_tc_override{-1};
+
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+bool q4_qsa_score_f16_tc_enabled() {
+    const int ov = g_qsa_score_f16_tc_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool env_on = [] {
+        const char* v = std::getenv("STRATA_POLY_IDX_POOL_FP16_TC");
+        return v && v[0] == '1' && v[1] == '\0';
+    }();
+    return env_on;
+}
+
+bool device_sm_info(int& dev_out, int& major_out, int& sms_out) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        cudaGetLastError();
+        return false;
+    }
+    dev_out = dev;
+    static std::atomic<int> sm_major[64];
+    static std::atomic<int> sm_count[64];
+    int maj = sm_major[dev].load(std::memory_order_relaxed);
+    int sms = sm_count[dev].load(std::memory_order_relaxed);
+    if (maj == 0 || sms == 0) {
+        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+        if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sms <= 0) {
+            cudaGetLastError();
+            sms = 64;
+        }
+        sm_major[dev].store(maj, std::memory_order_relaxed);
+        sm_count[dev].store(sms, std::memory_order_relaxed);
+    }
+    major_out = maj;
+    sms_out = sms;
+    return true;
+}
+
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__device__ __forceinline__ uint32_t f16x2_cvt_clamped(float lo, float hi) {
+    constexpr float kF16Max = 65504.0f;
+    const float clo = lo < -kF16Max ? -kF16Max : (lo > kF16Max ? kF16Max : lo);
+    const float chi = hi < -kF16Max ? -kF16Max : (hi > kF16Max ? kF16Max : hi);
+    const __half2 h = __floats2half2_rn(clo, chi);
+    return *reinterpret_cast<const uint32_t*>(&h);
+}
+
+__device__ __forceinline__ void mma_f16_sel(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                 "{%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+#endif
+
+constexpr int kTcIdxDim = 128;
+constexpr int kTcIdxHeads = 4;
+constexpr int kTcQt = 32;
+constexpr int kTcNb = 64;
+constexpr int kTcKs = kTcIdxDim + 8;
+constexpr int kTcSmem = 2 * kTcNb * kTcKs * (int) sizeof(uint16_t);  // 34,816 B (<= 48 KiB, 2 CTAs/SM on sm_120)
+
+// Opt-in SM80+ Tensor Core FP16 prompt scorer (STRATA_POLY_IDX_POOL_FP16_TC=1).
+// Tile geometry: 32 queries (128 head rows = 8 warps x 16 rows/warp) x 64 pooled blocks, 2-stage double-buffered
+// SMEM streaming 16B uint4 directly from FP16 idx_pool_f16 with zero format conversion.
+__global__ void __launch_bounds__(256, 2)
+q4_qsa_score_f16_tc_kernel(const float* __restrict__ idx_q, const uint16_t* __restrict__ idx_pool_f16,
+                           float* __restrict__ score, int score_stride, int max_blocks,
+                           int idx_block, long long pos, const long long* __restrict__ at, int rows) {
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    extern __shared__ __align__(16) uint16_t ksm[];
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5, gid = lane >> 2, lid = lane & 3;
+    const int q0 = (int) blockIdx.y * kTcQt;
+    if (q0 >= rows) return;
+    const long long p0 = at ? at[0] : pos;
+    const int q_end = q0 + kTcQt < rows ? q0 + kTcQt : rows;
+    const long long hi_nv = (p0 + q_end) / idx_block;
+    const int64_t hi = (int64_t) max_blocks < (int64_t) hi_nv ? (int64_t) max_blocks : (int64_t) hi_nv;
+    const int64_t first = (int64_t) blockIdx.x * kTcNb;
+    const int64_t stride = (int64_t) gridDim.x * kTcNb;
+    const float inv_sqrt_d = rsqrtf((float) kTcIdxDim);
+
+    uint32_t qa[kTcIdxDim / 16][4];
+    long long nbid[2];
+    int qrow[2];
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const int r = warp * 16 + gid + half * 8;
+        qrow[half] = q0 + (r >> 2);
+        nbid[half] = qrow[half] < rows ? ((p0 + qrow[half] + 1) / idx_block) : 0LL;
+        const float* qp = idx_q + (size_t) (qrow[half] < rows ? qrow[half] : 0) * kTcIdxHeads * kTcIdxDim +
+                          (size_t) (r & 3) * kTcIdxDim;
+#pragma unroll
+        for (int k = 0; k < kTcIdxDim / 16; ++k) {
+#pragma unroll
+            for (int col = 0; col < 2; ++col) {
+                float2 v = make_float2(0.f, 0.f);
+                if (qrow[half] < rows) v = *reinterpret_cast<const float2*>(qp + k * 16 + lid * 2 + col * 8);
+                qa[k][half + 2 * col] = f16x2_cvt_clamped(v.x, v.y);
+            }
+        }
+    }
+
+    constexpr int kPf = (kTcNb * kTcIdxDim / 8) / 256;
+    static_assert(kPf == 4, "expected 4 uint4 loads per thread for 64x128 FP16 tile");
+    uint4 pf[kPf];
+    auto load = [&](int64_t b0) {
+#pragma unroll
+        for (int i = 0; i < kPf; ++i) {
+            const int e = i * 256 + t;
+            const int row = e / (kTcIdxDim / 8);
+            const int c = (e % (kTcIdxDim / 8)) * 8;
+            pf[i] = (b0 + row < hi)
+                ? __ldg(reinterpret_cast<const uint4*>(idx_pool_f16 + (size_t) (b0 + row) * kTcIdxDim + c))
+                : make_uint4(0u, 0u, 0u, 0u);
+        }
+    };
+    auto store = [&](int buf) {
+        uint16_t* dst = ksm + buf * kTcNb * kTcKs;
+#pragma unroll
+        for (int i = 0; i < kPf; ++i) {
+            const int e = i * 256 + t;
+            const int row = e / (kTcIdxDim / 8);
+            const int c = (e % (kTcIdxDim / 8)) * 8;
+            *reinterpret_cast<uint4*>(dst + row * kTcKs + c) = pf[i];
+        }
+    };
+
+    if (first < hi) {
+        load(first);
+        store(0);
+    }
+    __syncthreads();
+
+    int buf = 0;
+    for (int64_t b0 = first; b0 < max_blocks; b0 += stride) {
+        if (b0 >= hi) {
+            // Fill masked tail [b0, min(b0 + kTcNb, max_blocks)) with -INFINITY; leave score_stride padding untouched.
+            const int64_t rem = (int64_t) max_blocks - b0;
+            const int nb_here = (int) (rem < (int64_t) kTcNb ? rem : (int64_t) kTcNb);
+            const int q_cnt = q_end - q0;
+            for (int e = t; e < q_cnt * nb_here; e += 256) {
+                const int qr = e / nb_here;
+                const int bc = e - qr * nb_here;
+                score[(size_t) (q0 + qr) * score_stride + b0 + bc] = -INFINITY;
+            }
+            continue;
+        }
+        const bool more = (b0 + stride < hi);
+        if (more) load(b0 + stride);
+        const uint16_t* keys = ksm + buf * kTcNb * kTcKs;
+        float acc[kTcNb / 8][4];
+#pragma unroll
+        for (int n = 0; n < kTcNb / 8; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.f;
+#pragma unroll
+        for (int k = 0; k < kTcIdxDim / 16; ++k) {
+#pragma unroll
+            for (int n = 0; n < kTcNb / 8; ++n) {
+                const uint16_t* kr = keys + (n * 8 + gid) * kTcKs + k * 16 + lid * 2;
+                mma_f16_sel(acc[n], qa[k], *reinterpret_cast<const uint32_t*>(kr),
+                            *reinterpret_cast<const uint32_t*>(kr + 8));
+            }
+        }
+#pragma unroll
+        for (int n = 0; n < kTcNb / 8; ++n) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float v = fmaxf(acc[n][j], 0.f);
+                v += __shfl_xor_sync(0xffffffffu, v, 4);
+                v += __shfl_xor_sync(0xffffffffu, v, 8);
+                const int half = j >> 1;
+                const int64_t b = b0 + n * 8 + lid * 2 + (j & 1);
+                if ((gid & 3) == 0 && qrow[half] < rows && b < max_blocks) {
+                    score[(size_t) qrow[half] * score_stride + b] = (b < nbid[half]) ? (v * inv_sqrt_d) : -INFINITY;
+                }
+            }
+        }
+        if (more) store(1 - buf);
+        __syncthreads();
+        buf = 1 - buf;
+    }
+#else
+    (void) idx_q;
+    (void) idx_pool_f16;
+    (void) score;
+    (void) score_stride;
+    (void) max_blocks;
+    (void) idx_block;
+    (void) pos;
+    (void) at;
+    (void) rows;
+    __trap();
+#endif
+}
+
+bool f16_tc_kernel_ready(int dev) {
+    static std::atomic<int> ready[64];
+    int v = ready[dev].load(std::memory_order_acquire);
+    if (v == 0) {
+        cudaFuncAttributes fa{};
+        const cudaError_t e = cudaFuncGetAttributes(&fa, q4_qsa_score_f16_tc_kernel);
+        if (e != cudaSuccess) {
+            cudaGetLastError();
+            if (e == cudaErrorStreamCaptureUnsupported) return false;
+            ready[dev].store(-1, std::memory_order_release);
+            return false;
+        }
+        v = (fa.ptxVersion >= 80 && fa.binaryVersion >= 80) ? 1 : -1;
+        ready[dev].store(v, std::memory_order_release);
+    }
+    return v > 0;
+}
+#endif
 
 }  // namespace
 
 void q4_qsa_score_f16_tiled(bool on) { g_qsa_score_f16_tiled.store(on, std::memory_order_relaxed); }
+
+void q4_qsa_score_f16_tc_override(int mode) { g_qsa_score_f16_tc_override.store(mode, std::memory_order_relaxed); }
 
 void q4_idx_store_pool_f16(const float* idx_kraw, const float* w_k_norm, float* idx_raw_ring, uint16_t* idx_pool_f16,
                            int idx_dim, int idx_block, int n_rot, float theta_scale, int sections,
@@ -491,6 +711,25 @@ void q4_qsa_score_f16(const float* idx_q, const uint16_t* idx_pool_f16, float* s
                              ((reinterpret_cast<uintptr_t>(idx_pool_f16) & 7u) == 0u) &&
                              ((reinterpret_cast<uintptr_t>(idx_q) & 15u) == 0u);
     const bool fast_on = g_qsa_score_f16_tiled.load(std::memory_order_relaxed);
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    if (fast_on && q4_qsa_score_f16_tc_enabled() && rows >= 16 &&
+        idx_heads == kTcIdxHeads && idx_dim == kTcIdxDim &&
+        (((reinterpret_cast<uintptr_t>(idx_q) | reinterpret_cast<uintptr_t>(idx_pool_f16)) & 15u) == 0u)) {
+        int dev = 0, major = 0, sms = 0;
+        if (device_sm_info(dev, major, sms) && major >= 8 && f16_tc_kernel_ready(dev)) {
+            const int tiles = (rows + kTcQt - 1) / kTcQt;
+            const int stages = (max_blocks + kTcNb - 1) / kTcNb;
+            const int max_stripes = (stages / 8) > 1 ? (stages / 8) : 1;
+            int stripes = (4 * sms + tiles - 1) / tiles;
+            if (stripes > max_stripes) stripes = max_stripes;
+            if (stripes < 1) stripes = 1;
+            q4_qsa_score_f16_tc_kernel<<<dim3((unsigned) stripes, (unsigned) tiles), 256, kTcSmem, cs(stream)>>>(
+                idx_q, idx_pool_f16, score, score_stride, max_blocks, idx_block, (long long) pos, at, rows);
+            launched("q4_qsa_score_f16_tc");
+            return;
+        }
+    }
+#endif
     if (fast_on && aligned_128 && rows <= 16) {
         q4_qsa_score_f16_decode_kernel<<<grid_div(max_blocks, 8), 256, 0, cs(stream)>>>(
             idx_q, idx_pool_f16, score, score_stride, max_blocks, rows, idx_heads, idx_dim, idx_block,

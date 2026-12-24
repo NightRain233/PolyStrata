@@ -24,6 +24,24 @@ constexpr bool metal_bell_jobs_fit(int rows, int used, int card_rows, int buf_ro
     return rows <= buf_rows && bell_jobs_fit(rows, used, card_rows, job_cap);
 }
 
+// Metal step() doorbell admission policy (pure predicate, cross-backend testable).
+// Unlike STRATA_METAL_BELL_FORCE=1, opt-in STRATA_METAL_STEP_BELL=1 lifts only the
+// low-worker (< 12) non-deferred (!defer_requested) step() gate, while still requiring
+// metal_bell_cache_ok() and either graph recording (will_record) or chunked direct
+// doorbell (will_direct).
+constexpr bool metal_bell_step_allowed(bool in_step, bool low_workers, bool defer_step_ok,
+                                       bool step_bell_optin, bool bell_force,
+                                       bool will_record, bool will_direct,
+                                       bool defer_requested) {
+    const bool step_bell_ok = !in_step || defer_step_ok || !low_workers ||
+                              (step_bell_optin && !defer_requested) || bell_force;
+    if (!step_bell_ok) return false;
+    if (!bell_force && !will_record && !will_direct && (in_step || (defer_requested && low_workers))) {
+        return false;
+    }
+    return true;
+}
+
 // A verify window shares its best rank for each expert. Unrelated sequences
 // have independent deadlines even when two of them miss the same expert.
 #if defined(__CUDACC__) || defined(__HIPCC__)

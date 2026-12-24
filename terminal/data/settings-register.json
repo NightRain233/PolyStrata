@@ -22649,7 +22649,7 @@
    "last_date": "2026-12-23",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Enable automatic verified hardware-tier Metal defaults (apple9-m4-16g, apple10-64g+, and capability promotions). Set to 0 to disable all auto-promotion and roll back to baseline defaults. Explicit feature settings always take priority.",
+   "note": "Enable automatic verified hardware-tier Metal defaults (apple9-m4-16g, apple9-m3-24g, apple10-64g+, and capability promotions). Set to 0 to disable all auto-promotion and roll back to baseline defaults. Explicit feature settings always take priority.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -24474,9 +24474,9 @@
    "since": null,
    "last_commit": "8facef7e16",
    "last_date": "2026-12-11",
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "metal/poly",
-   "note": "Metal DFlash2 Q8_0 simdgroup MMA GEMM kernels (default ON on Apple10 [mma64 for total_rows>=8192] and verified Apple9 M4 [gpu_gen>=16, 8..16 GPU cores, <=24 GiB RAM: mma32 for 512..4095, mma64 for >=4096] when STRATA_METAL_AUTOTUNE is enabled, off otherwise; =0 disables, =1 forces).",
+   "note": "Metal DFlash2 Q8_0 simdgroup MMA GEMM kernels (default ON on Apple10 [mma64 for total_rows>=8192] and verified Apple9 tiers [apple9-m4-16g: gpu_gen>=16, 8..16 GPU cores, <=24 GiB RAM; apple9-m3-24g: gpu_gen==15, 8..10 GPU cores, >18..<=24 GiB RAM; mma32 for 512..4095, mma64 for >=4096] when STRATA_METAL_AUTOTUNE is enabled, off otherwise; =0 disables, =1 forces).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -26518,6 +26518,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_GR_A10_SK_FUSE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/gr_a10.cpp",
+     "line": 137,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "bool",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in (=1, default 0 OFF) Apple10 atomic-free Split-K (sk=8) MPP TileQ8_0_K8 GR down+inject with prologue-fused reduction and inline out_inj write in GR up for rows 9..16 (hc=4, hc_lr=256); automatically enables TileQ8_0_K8 repack of HC weights (when --metal-optimize is set without --dense-requant); rows <= 8 remain byte-identical on default path; fails closed on non-Apple10 or ineligible shapes.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_GR_A10_V3",
    "backends": [
     "metal"
@@ -27150,7 +27178,7 @@
    "last_date": "2026-12-23",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Enable specialized multi-row fast_r*, mma256, and 1r4 Metal decode kernels for IQ4_XS. Default ON on Apple10 with > 24 GiB unified memory (when STRATA_METAL_AUTOTUNE is enabled) (measured +20.9% 4-way 16K, +17.5% 64K Decode, +2.8% 4K Decode on 64 GB M5 Pro) and on verified Apple9 M4 (gpu_gen>=16, 8..16 GPU cores, <= 24 GiB RAM) when STRATA_METAL_AUTOTUNE is enabled (measured 87.74 GB/s vs 23.8-39.1 GB/s, 0 extra VRAM on 16 GB M4); default OFF (opt-in via =1) on unmeasured Apple9/older and Apple10 <= 24 GiB Macs; set =0 to roll back to poly_mulr2_iq4_xs_1.",
+   "note": "Enable specialized multi-row fast_r*, mma256, and 1r4 Metal decode kernels for IQ4_XS. Default ON on Apple10 with > 24 GiB unified memory (when STRATA_METAL_AUTOTUNE is enabled) (measured +20.9% 4-way 16K, +17.5% 64K Decode, +2.8% 4K Decode on 64 GB M5 Pro) and on verified Apple9 tiers (apple9-m4-16g: gpu_gen>=16, 8..16 GPU cores, <= 24 GiB RAM; apple9-m3-24g: gpu_gen==15, 8..10 GPU cores, > 18..<= 24 GiB RAM) when STRATA_METAL_AUTOTUNE is enabled (measured 87.74 GB/s vs 23.8-39.1 GB/s, 0 extra VRAM on 16 GB M4); default OFF (opt-in via =1) on unmeasured Apple9/older and Apple10 <= 24 GiB Macs; set =0 to roll back to poly_mulr2_iq4_xs_1.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -27498,7 +27526,7 @@
    "last_date": "",
    "status": "rollback",
    "owner": "poly/metal",
-   "note": "Compact row-interleaved [K_row, V_row] layout + 16 KiB VM-page gap coalescing for Metal file-backed cold KV in engine/src/poly/qwen4.cpp:442 (unset/empty (auto): ON on verified Apple9 M4 <= 24 GiB when STRATA_METAL_AUTOTUNE!=0, OFF on Apple10 and unmeasured tiers; =0 forces legacy planar layout + contiguous-only runs; =1 forces interleaved layout + gap coalescing).",
+   "note": "Compact row-interleaved [K_row, V_row] layout + 16 KiB VM-page gap coalescing for Metal file-backed cold KV in engine/src/poly/qwen4.cpp:442 (unset/empty (auto): ON on verified Apple9 tiers [apple9-m4-16g, apple9-m3-24g] when STRATA_METAL_AUTOTUNE!=0, OFF on Apple10 and unmeasured tiers; =0 forces legacy planar layout + contiguous-only runs; =1 forces interleaved layout + gap coalescing).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -29187,6 +29215,39 @@
    "retired_in": "0.2.13"
   },
   {
+   "name": "STRATA_METAL_PARTIAL_AUTO_WINDOW",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 15958,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly/metal",
+   "note": "Metal partial-cache auto-window cap when --window is omitted and STRATA_AUTO_WINDOW is enabled (0/unset/<2 = default-OFF legacy cap 2; 2..8 = opt-in cap up to kPartialWindowMax).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_PLANAR_PACK",
    "backends": [
     "metal"
@@ -30478,6 +30539,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_QSA_A10_NVFP4_SEQS",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/qsa_a10.cpp",
+     "line": 1435,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Apple10 0-TGSM 0-barrier multi-sequence NVFP4-G16 QSA decode attention for both 1-segment and 2-segment KV Copy-on-Write (default OFF =0; requires STRATA_METAL_QSA_A10_FAST=1, plus STRATA_METAL_QSA_A10_COW=1 for 2-segment CoW).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_QSA_DECODE_SHARED_PFX",
    "backends": [
     "metal"
@@ -30638,7 +30727,7 @@
    "last_date": "2026-12-23",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Fused QSA split-attend merge + sigmoid gate + Q8_1 quantization kernel on Metal decode (default ON on Apple10 when STRATA_METAL_AUTOTUNE and STRATA_METAL_M5_DECODE are enabled, and on verified Apple9 M4 tier [gpu_gen>=16, 8..16 cores, <=24 GiB RAM] when STRATA_METAL_AUTOTUNE is enabled; =0 disables).",
+   "note": "Fused QSA split-attend merge + sigmoid gate + Q8_1 quantization kernel on Metal decode (default ON on Apple10 when STRATA_METAL_AUTOTUNE and STRATA_METAL_M5_DECODE are enabled, and on verified Apple9 tiers [apple9-m4-16g, apple9-m3-24g] when STRATA_METAL_AUTOTUNE is enabled; =0 disables).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -30704,7 +30793,7 @@
    "last_date": "2026-12-23",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Vectorized 0-TGSM 0-barrier NVFP4-G16 QSA decode attend (default ON on verified Apple9 M4 tier [gpu_gen>=16, 8..16 cores, <=24 GiB RAM] when STRATA_METAL_AUTOTUNE is enabled; OFF on unmeasured Apple9 and Apple10; =0 disables, =1 forces ON).",
+   "note": "Vectorized 0-TGSM 0-barrier NVFP4-G16 QSA decode attend (default ON on verified Apple9 tiers [apple9-m4-16g, apple9-m3-24g] when STRATA_METAL_AUTOTUNE is enabled; OFF on unmeasured Apple9 and Apple10; =0 disables, =1 forces ON).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -30803,7 +30892,7 @@
    "last_date": "2026-12-23",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "0-TGSM register-resident 2-row SIMT FP16 QSA indexer score (rows == 2, idx_heads == 4, idx_dim == 128; default ON on verified Apple9 M4 tier [gpu_gen>=16, 8..16 cores, <=24 GiB RAM] when STRATA_METAL_AUTOTUNE is enabled; OFF on unmeasured Apple9 and Apple10; =0 disables, =1 forces ON).",
+   "note": "0-TGSM register-resident 2-row SIMT FP16 QSA indexer score (rows == 2, idx_heads == 4, idx_dim == 128; default ON on verified Apple9 tiers [apple9-m4-16g, apple9-m3-24g] when STRATA_METAL_AUTOTUNE is enabled; OFF on unmeasured Apple9 and Apple10; =0 disables, =1 forces ON).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -30935,7 +31024,7 @@
    "last_date": "2026-12-23",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Cross-chip parallel QSA decode top-K on Metal (1-dispatch bitset for 4097..16384 blocks and 2-stage histogram+select for >16384 blocks with pre-capture scratch prewarm). Default ON on Metal verified Apple9 M4 (apple9-m4-16g) and verified Apple10 >= 64 GiB (apple10-64g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "Cross-chip parallel QSA decode top-K on Metal (1-dispatch bitset for 4097..16384 blocks and 2-stage histogram+select for >16384 blocks with pre-capture scratch prewarm). Default ON on Metal verified Apple9 tiers (apple9-m4-16g, apple9-m3-24g) and verified Apple10 >= 64 GiB (apple10-64g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -30968,7 +31057,7 @@
    "last_date": "2026-12-23",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Release uncaptured QsaMppStore scratch buffers at end_read() on Metal. Default ON on verified Apple9 M4 (apple9-m4-16g) and verified Apple10 >= 64 GiB (apple10-64g+) under STRATA_METAL_AUTOTUNE; OFF on other tiers. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back; =1 forces.",
+   "note": "Release uncaptured QsaMppStore scratch buffers at end_read() on Metal. Default ON on verified Apple9 tiers (apple9-m4-16g, apple9-m3-24g) and verified Apple10 >= 64 GiB (apple10-64g+) under STRATA_METAL_AUTOTUNE; OFF on other tiers. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back; =1 forces.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -31002,6 +31091,34 @@
    "status": "rollback",
    "owner": "metal/poly",
    "note": "Apple10 register-cached parallel QSA top-K kernel for score_stride <= 4096 on Metal decode (default ON on Apple10 when STRATA_METAL_AUTOTUNE and STRATA_METAL_M5_DECODE are enabled; =0 disables).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_QSA_TREE_SHARED_PFX",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qsa_tree_shared_pfx.hpp",
+     "line": 47,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Apple10 Metal 4 single-tile shared-prefix QSA indexer scoring for multi-sequence mini-tree verification (default OFF =0; accepts 1/true/on/yes; requires STRATA_METAL_QSA_DECODE_SHARED_PFX=1).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -31432,7 +31549,7 @@
    "last_date": "2026-12-23",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Shrink Metal prompt scratch_ from prompt-batch rows to 31 decode rows at end_read() (free-then-alloc inside reclaim window) and safely regrow on >=32-row prompts with proactive cache trim and OOM rollback. Default ON on verified Apple9 M4 (gpu_gen>=16, 8..16 GPU cores, <=24 GiB RAM) when STRATA_METAL_AUTOTUNE is enabled; default OFF on Apple10 and unmeasured Apple9/older tiers; =0 disables, =1 forces.",
+   "note": "Shrink Metal prompt scratch_ from prompt-batch rows to 31 decode rows at end_read() (free-then-alloc inside reclaim window) and safely regrow on >=32-row prompts with proactive cache trim and OOM rollback. Default ON on verified Apple9 tiers (apple9-m4-16g, apple9-m3-24g) when STRATA_METAL_AUTOTUNE is enabled; default OFF on Apple10 and unmeasured Apple9/older tiers; =0 disables, =1 forces.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -31622,7 +31739,7 @@
    "last_date": "2026-12-23",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Deferred allocation and end_read() release of Metal MoE MMQ scratch buffers (including mqx_ when Apple10 moe_mpp_a10 is inactive); preserves zero-alloc of MoE MMQ on Apple10 with moe_mpp_a10. Default ON on verified Apple9 M4 (apple9-m4-16g) and verified Apple10 >= 64 GiB (apple10-64g+) under STRATA_METAL_AUTOTUNE; OFF on other tiers. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back; =1 forces.",
+   "note": "Deferred allocation and end_read() release of Metal MoE MMQ scratch buffers (including mqx_ when Apple10 moe_mpp_a10 is inactive); preserves zero-alloc of MoE MMQ on Apple10 with moe_mpp_a10. Default ON on verified Apple9 tiers (apple9-m4-16g, apple9-m3-24g) and verified Apple10 >= 64 GiB (apple10-64g+) under STRATA_METAL_AUTOTUNE; OFF on other tiers. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back; =1 forces.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -32132,6 +32249,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_STEP_BELL",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 22389,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "poly/metal",
+   "note": "1: lifts only the low-worker (< 12) non-deferred step() gate in Metal Engine::bell_on(n) while keeping metal_bell_cache_ok() and graph-recording or direct-doorbell guards intact (default OFF; engine/src/poly/engine.cpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_STEP_MOE_CARD",
    "backends": [
     "metal"
@@ -32202,6 +32352,39 @@
    "status": "rollback",
    "owner": "metal/poly",
    "note": "Opt-in Apple10 (gpu_gen >= 17, requires STRATA_METAL_DENSE_A10=1) unlock for concurrent step()/step_multi()/step_windows() FFN parallel wave overlap, gr_a10 FFN XQ skip, and moe_combine_gr_write_ss fused epilogue (default 0; fails closed on Apple9). Default ON on Metal verified Apple10 >= 64 GiB (apple10-64g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_STEP_R256",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/dense_a10.cpp",
+     "line": 1598,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Metal concurrent batch step_windows() R=65..256 unlock (default 0; fails closed when host RAM < 96 GiB). Widens step_windows()/RO stash to 256 rows, DF2 batch drafting to 64 seqs / 256 landing rows, enables grid.y SLC-reuse TM=64 TileQ6K_N8 draft head for rows > 64, and selects sk2_64x64 INT8 dense tiles for small-nr R=128..256.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -32311,6 +32494,39 @@
    "status": "research",
    "owner": "metal/engine",
    "note": "[reviewed] \"timing only (WRONG answers): every missing expert is pointed at slot 0\"; benchmark diagnostic. [src/metal (code comment)]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_STREAM_WARMUP_ROUNDS",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 733,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly/metal",
+   "note": "Metal partial-cache streaming warmup round cap for Guesses::end() (0/unset/invalid = default-OFF legacy swap-delta check; 1..64 = treat only the first N decode steps per request as warmup when experts are partially cached).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -44625,6 +44841,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_BCO_CHUNK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 271,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly-engine",
+   "note": "Default OFF (0); set =1 to chunk BCO (co_read) lead and follower prefill tokens into bounded pieces with decode-burst yields between pieces when --batch slots are active.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_BCO_DF2_TAIL",
    "backends": [
     "metal"
@@ -45610,6 +45854,40 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_CUDA_BF16_WIDE_GEMV",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/bf16_wide_gemv_test.cu",
+     "line": 123,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/kernels.cu",
+     "line": 4592,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in wide BF16 multi-row GEMV on CUDA (default OFF): enables 1-row/CTA vec8_wide and 4-row/CTA vec8_4out kernels for 1 <= rows <= 64 inside CUDA Graphs for single gemv_bf16 and paired gemv_pair.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_CUDA_CANON_WKEY",
    "backends": [
     "cuda-hip"
@@ -45634,6 +45912,39 @@
    "status": "opt-in",
    "owner": "poly",
    "note": "1: canonicalize whole-step CUDA/HIP graph cache keys (wkey) by batch-wide max room_key + GDN mode + CoW mask instead of per-row, per-layer head_key() tuples on Qwen4 multi-segment batch attention (default OFF; always inactive on Metal/SYCL; engine/src/poly/canon_wkey.hpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_CUDA_GR_PLANES_MMA",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4_gr_planes_mma.cu",
+     "line": 542,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "cuda/poly",
+   "note": "strata-poly CUDA SM80+ Qwen4: =1 enables in-place q8_planes INT8 Tensor Core GR down/up kernels and float4+sub-warp Q8_1 gr_norm fast path (default OFF, 0 MiB extra VRAM)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -45768,6 +46079,39 @@
    "status": "rollback",
    "owner": "poly",
    "note": "strata-poly Qwen4: =0 disables deferred FFN GR residual write fusion into next layer hc_attn",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_DEMOTE_RECLAIM",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 15227,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Default OFF (0); set =1 to skip non-forced demote_kv() when whole KV fits within kv_stage_resident (with proactive demote on decode overflow) and drain un-lent pending loan cuts back into the expert cache immediately after post-prefill KV trim (engine/src/poly/engine.cpp).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -49132,6 +49476,40 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_IDX_POOL_FP16_TC",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qsa_idx_f16_test.cu",
+     "line": 96,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/qwen4_qsa_idx_f16.cu",
+     "line": 416,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in CUDA SM80+ Tensor Core FP16 QSA indexer prompt scorer (default OFF =0; =1 uses m16n8k16 FP16 MMA when STRATA_POLY_IDX_POOL_FP16=1 and rows>=16, leaving the SIMT tiled path bit-exact when OFF).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_INKLING_BELL_MULTI",
    "backends": [
     "cuda",
@@ -50512,6 +50890,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_QSA_PAIR_NVFP4",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4_qsa_tc.cu",
+     "line": 111,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "unset is off",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "1: opt-in 2-query paired NVFP4 QSA prompt attention kernel on CUDA SM80+ (G==8, unbounded 4-warp streaming merge over sorted sel_ids; default OFF; engine/src/poly/qwen4_qsa_tc.cu)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_QSA_UNION",
    "backends": [
     "cuda-hip"
@@ -51061,6 +51467,34 @@
    "status": "rollback",
    "owner": "",
    "note": "HIP on Linux (VMM builds): 0 keeps strata-poly's expert staging buffer at a whole layer for the run, as before it was cut to the most experts a call copies once the expert cache is filled (Engine::trim_stage()). Not STRATA_STAGE_TRIM, which is the program engine's split-stack weight trim.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_STAGE_LEND_DECODE",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 15835,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "1: on single-card CUDA VMM builds (guarded by !STRATA_GPU_METAL && !STRATA_GPU_SYCL && !STRATA_USE_HIP && !STRATA_VMM_RELEASE_WITH_ADDRESSES), end_read() unmaps the narrow expert staging buffer down to a >= 16 MiB (or one-expert) floor while keeping stage_'s virtual address intact and lends the freed VRAM to the expert cache during decode, restoring stage_narrow_ on demand before prefill staging. Default off.",
    "retire_after": "",
    "retired_in": ""
   },

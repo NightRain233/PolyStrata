@@ -565,7 +565,8 @@ void q4_qsa_score_f16(const float* idx_q, const uint16_t* idx_pool_f16, float* s
 #endif
                       );
 #if !defined(STRATA_GPU_METAL)
-void q4_qsa_score_f16_tiled(bool on);   // tiled/decode fast paths (default) vs warp-per-block generic, for tests
+void q4_qsa_score_f16_tiled(bool on);         // tiled/decode fast paths (default) vs warp-per-block generic, for tests
+void q4_qsa_score_f16_tc_override(int mode);  // -1=env (STRATA_POLY_IDX_POOL_FP16_TC), 0=off, 1=on, for tests
 #endif
 #endif
 
@@ -939,7 +940,7 @@ bool q4_metal_fused_epilogue_enabled() noexcept;
 /// - STRATA_METAL_QSA_TOPK_SMALL: register-cached parallel QSA top-K for score_stride <= 4096
 ///   (unset = autotune && m5_decode).
 /// - STRATA_METAL_QSA_MERGE_GATE_Q8: fuse QSA split-attend merge + sigmoid gate + Q8_1 quantization
-///   (unset = autotune && (m5_decode || verified Apple9 M4 tier)).
+///   (unset = autotune && (m5_decode || verified Apple9 tier [apple9-m4-16g, apple9-m3-24g])).
 bool q4_metal_gr_v2_enabled() noexcept;
 bool q4_metal_qsa_topk_small_enabled() noexcept;
 bool q4_metal_qsa_merge_gate_q8_enabled() noexcept;
@@ -1020,8 +1021,9 @@ bool q4_qsa_attend_nvfp4_gated_try(const float* q, const uint8_t* k_nvfp4, const
                                    const QsaKv2Seg* pfx = nullptr);
 
 /// Release uncaptured QsaMppStore scratch at end_read() (STRATA_METAL_QSA_TOPK_PART_RELEASE; default ON on
-/// verified Apple9 M4 when STRATA_METAL_AUTOTUNE is enabled, default OFF on Apple10 and unmeasured Apple9/older
-/// tiers; =0 disables, =1 forces). Never frees buffers that were touched during graph capture.
+/// verified Apple9 tiers [apple9-m4-16g, apple9-m3-24g] and verified Apple10 >= 64 GiB [apple10-64g+] when
+/// STRATA_METAL_AUTOTUNE is enabled, default OFF on unmeasured tiers; =0 disables, =1 forces). Never frees
+/// buffers that were touched during graph capture.
 bool q4_metal_qsa_topk_part_release_enabled() noexcept;
 void set_qsa_topk_part_release_for_test(int mode) noexcept;
 void metal_qsa_topk_part_release_scratch(void* stream);
@@ -1184,6 +1186,8 @@ void q4_qsa_attend_nvfp4(const float* q, const uint8_t* k_nvfp4, const uint8_t* 
                          int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream
 #if defined(STRATA_GPU_METAL)
                          , const QsaKv2Seg* pfx = nullptr
+#elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+                         , bool sel_sorted = true
 #endif
                          );
 
@@ -1270,14 +1274,23 @@ bool q4_qsa_v3_enabled();
 /// Test override for STRATA_QSA_V3: -1 = read env, 0 = force off, 1 = on (verify_attn + prompt warp), 2 = attn_chunk_v2.
 void q4_qsa_v3_override(int mode);
 
+/// Returns true when opt-in 2-query paired NVFP4 QSA prompt attention (STRATA_POLY_QSA_PAIR_NVFP4=1) is enabled.
+bool q4_qsa_pair_nvfp4_enabled() noexcept;
+
+/// Test override for STRATA_POLY_QSA_PAIR_NVFP4: -1 = read env, 0 = force off, 1 = force on.
+void q4_qsa_pair_nvfp4_override(int mode) noexcept;
+
 /// Opt-in v3 sparse QSA attention over FP16, Kvq8, or unrotated NVFP4-G16 pools with optional fused sigmoid gate
 /// (`qg != nullptr`) and fused Q8_1 quantization (`q8_out != nullptr`). Returns true if launched, false to fall back.
+/// `sel_sorted`: true (default) when every query's `sel_ids` row is strictly ascending (as emitted by q4_qsa_topk /
+/// q4_qsa_topk_v2); pass false when `sel_ids` was remapped into non-monotonic slots (e.g. host-KV block cache).
 bool q4_qsa_attend_v3(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
                       const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
                       const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                       float* out, float* part_buf, size_t part_floats,
                       int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
-                      const float* qg = nullptr, void* q8_out = nullptr, int kv_len_hint = 0);
+                      const float* qg = nullptr, void* q8_out = nullptr, int kv_len_hint = 0,
+                      bool sel_sorted = true);
 
 /// Opt-in v3 warp-specialized TC dense causal prompt attention directly over unrotated NVFP4-G16 K/V pools
 /// (replaces fattn_nvfp4's FP16 scratch materialization when STRATA_QSA_V3=1, with optional fused gate + Q8_1).
@@ -1654,19 +1667,19 @@ bool metal_qsa_decode_shared_pfx_enabled() noexcept;
 void metal_qsa_decode_shared_pfx_set_override(int v) noexcept;
 
 /// Vectorized 0-TGSM 0-barrier NVFP4-G16 QSA decode attend toggle
-/// (STRATA_METAL_QSA_NVFP4_FAST: 0 = off, 1 = on, unset = autotune && verified Apple9 M4 tier).
+/// (STRATA_METAL_QSA_NVFP4_FAST: 0 = off, 1 = on, unset = autotune && verified Apple9 tier [apple9-m4-16g, apple9-m3-24g]).
 bool metal_qsa_nvfp4_fast_enabled() noexcept;
 void metal_qsa_nvfp4_fast_set_override(int v) noexcept;
 
 /// Cross-chip parallel decode QSA top-K toggle
-/// (STRATA_METAL_QSA_TOPK_DECODE_PAR: 0 = off, 1 = on, unset = autotune && verified Apple9 M4 tier).
+/// (STRATA_METAL_QSA_TOPK_DECODE_PAR: 0 = off, 1 = on, unset = autotune && (apple9-m4-16g || apple9-m3-24g || apple10-64g+)).
 bool q4_metal_qsa_topk_decode_par_enabled() noexcept;
 void set_qsa_topk_decode_par_for_test(int mode) noexcept;
 /// Pre-allocate and zero the 128 KiB QSA_TOPK_DECODE_PAR histogram scratch outside Metal ICB capture.
 void q4_metal_qsa_topk_dp_prewarm(void* stream);
 
 /// 0-TGSM register-resident 2-row SIMT FP16 QSA indexer score toggle (rows == 2, idx_heads == 4, idx_dim == 128)
-/// (STRATA_METAL_QSA_SCORE_SIMT_R: 0 = off, 1 = on, unset = autotune && verified Apple9 M4 tier).
+/// (STRATA_METAL_QSA_SCORE_SIMT_R: 0 = off, 1 = on, unset = autotune && verified Apple9 tier [apple9-m4-16g, apple9-m3-24g]).
 bool q4_metal_qsa_score_simt_r_enabled() noexcept;
 void q4_metal_qsa_score_simt_r_set_override(int v) noexcept;
 

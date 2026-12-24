@@ -88,18 +88,42 @@ inline bool is_apple10_verified_tier(const MetalHwTopo& topo) noexcept {
 }
 
 /// Verified Apple9 M4 hardware tier (gpu_gen >= 16, 8..16 GPU cores, <= 24 GiB host RAM).
-inline bool is_apple9_m4_tier(const MetalHwTopo& topo) noexcept {
-    const uint64_t ram_bytes = topo.host_ram_bytes;
+inline bool is_apple9_m4_tier(const MetalHwTopo& topo, uint64_t ram_bytes) noexcept {
     return !topo.is_apple10 && topo.gpu_gen >= 16 &&
            topo.gpu_cores >= 8 && topo.gpu_cores <= 16 &&
            ram_bytes > 0 && ram_bytes <= (uint64_t(24) << 30);
+}
+
+inline bool is_apple9_m4_tier(const MetalHwTopo& topo) noexcept {
+    return is_apple9_m4_tier(topo, topo.host_ram_bytes);
+}
+
+/// Verified Apple9 M3 24 GiB hardware tier (gpu_gen == 15, 8..10 GPU cores, > 18..<= 24 GiB host RAM).
+/// Excludes unmeasured M3 <= 16 GiB and M3 Pro 14-core / 18 GiB SKUs.
+inline bool is_apple9_m3_24g_tier(const MetalHwTopo& topo, uint64_t ram_bytes) noexcept {
+    return !topo.is_apple10 && topo.gpu_gen == 15 &&
+           topo.gpu_cores >= 8 && topo.gpu_cores <= 10 &&
+           ram_bytes > (uint64_t(18) << 30) && ram_bytes <= (uint64_t(24) << 30);
+}
+
+inline bool is_apple9_m3_24g_tier(const MetalHwTopo& topo) noexcept {
+    return is_apple9_m3_24g_tier(topo, topo.host_ram_bytes);
+}
+
+/// Union of hardware-verified Apple9 tiers (M4 <= 24 GiB and M3 24 GiB).
+inline bool is_apple9_verified_tier(const MetalHwTopo& topo, uint64_t ram_bytes) noexcept {
+    return is_apple9_m4_tier(topo, ram_bytes) || is_apple9_m3_24g_tier(topo, ram_bytes);
+}
+
+inline bool is_apple9_verified_tier(const MetalHwTopo& topo) noexcept {
+    return is_apple9_verified_tier(topo, topo.host_ram_bytes);
 }
 
 /// Tri-state policy resolution for STRATA_METAL_KV_COLD_INTERLEAVE (-1=auto, 0=off, 1=on).
 inline bool metal_kv_cold_interleave_policy(int env_tri, bool autotune_on,
                                             const MetalHwTopo& topo) noexcept {
     if (env_tri >= 0) return env_tri != 0;
-    return autotune_on && is_apple9_m4_tier(topo);
+    return autotune_on && is_apple9_verified_tier(topo);
 }
 
 /// Centralized, declarative per-tier defaults for Metal opt-in features.
@@ -197,7 +221,7 @@ MetalTierDefaults metal_tier_defaults(const MetalHwTopo& topo, bool autotune) no
 /// Resolve tier defaults dynamically for the active hw_topo() and metal_autotune_enabled().
 MetalTierDefaults metal_tier_defaults_now() noexcept;
 
-/// Human-readable tier profile label: "off", "apple10-64g+", "apple9-m4-16g", or "baseline".
+/// Human-readable tier profile label: "off", "apple10-64g+", "apple9-m4-16g", "apple9-m3-24g", or "baseline".
 const char* metal_tier_profile_name(const MetalHwTopo& topo, bool autotune) noexcept;
 
 /// Unified Metal STRATA_POLY_BATCH_DF2 resolver: explicit env > metal_tier_defaults_now().batch_df2.

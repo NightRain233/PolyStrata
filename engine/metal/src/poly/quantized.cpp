@@ -1654,7 +1654,7 @@ bool metal_iq3_mma_enabled() {
     return want && is_apple10();
 }
 // Specialized multi-row fast_r* / mma256 / 1r4 decode kernels for IQ4_XS (23):
-// default ON on Apple10 > 24 GiB and verified Apple9 M4 (gpu_gen>=16, 8..16 GPU cores, <= 24 GiB RAM)
+// default ON on Apple10 > 24 GiB and verified Apple9 tiers (apple9-m4-16g, apple9-m3-24g)
 // when STRATA_METAL_AUTOTUNE is enabled; default OFF on unmeasured Apple9/older and Apple10 <= 24 GiB;
 // STRATA_METAL_IQ4XS_FAST=0/1 overrides.
 void set_iq4xs_fast_for_test(int mode) noexcept {
@@ -1666,11 +1666,11 @@ bool metal_iq4xs_fast_enabled() {
     static const int env = parse_optional_bool_env("STRATA_METAL_IQ4XS_FAST");
     if (env >= 0) return env != 0;
     const auto& topo = hw_topo();
-    const uint64_t ram = topo.host_ram_bytes ? topo.host_ram_bytes : dq_host_ram_bytes();
-    if (topo.is_apple10) return metal_autotune_enabled() && ram > (uint64_t(24) << 30);
-    return metal_autotune_enabled() && topo.gpu_gen >= 16 &&
-           topo.gpu_cores >= 8 && topo.gpu_cores <= 16 &&
-           ram > 0 && ram <= (uint64_t(24) << 30);
+    if (topo.is_apple10) {
+        const uint64_t ram = topo.host_ram_bytes ? topo.host_ram_bytes : dq_host_ram_bytes();
+        return metal_autotune_enabled() && ram > (uint64_t(24) << 30);
+    }
+    return metal_autotune_enabled() && is_apple9_verified_tier(topo);
 }
 // Apple10 4-warp K-split 256-K lossless MMA for Q8_0 (8 outputs/TG, 128 threads/TG).
 bool metal_q8_ks4_enabled() {
@@ -3189,8 +3189,14 @@ bool try_dense_i8_mul(const DenseI8Config& cfg, const void* w, int type, int64_t
                 total >= 256 && nr <= 512 && nc >= 4096 && can_splitk &&
                 (tgs_128_64 * 2ULL) >= min_tgs &&
                 (tgs_128_64 < min_tgs || (tgs_128_64 < min_tgs * 2ULL && (tgs_128_64 % gpu_cores) != 0ULL));
+            const bool splitk_r256_small_n =
+                metal_step_r256_enabled() && can_splitk && total >= 128 && total <= 256 &&
+                ((nr <= 512 && nc >= 2048) ||
+                 (nr <= 2048 && nc >= 4096 && tgs_64_64 < min_tgs * 2ULL));
             if (splitk_small_n) {
                 gemm_tm = 128; gemm_tn = 64; gemm_sk = 2; gemm_kname = "poly_gemm_i8_row_splitk_128_64_4";
+            } else if (splitk_r256_small_n) {
+                gemm_tm = 64; gemm_tn = 64; gemm_sk = 2; gemm_kname = "poly_gemm_i8_row_splitk_64_64_4";
             } else if (total >= 256 && tgs_128_64 >= min_tgs) {
                 gemm_tm = 128; gemm_tn = 64; gemm_kname = "poly_gemm_i8_row_128_64_4";
             } else if (tgs_64_64 >= min_tgs) {
@@ -3560,8 +3566,9 @@ void Mmq::mul(const void* w,int type,int64_t nr,int64_t nc,size_t stride,int n,c
                 poly::metal_planar_q6_n8_abort_unsupported("Mmq::mul(non-FP16 input)",w);
             }
             const bool fm=poly::metal_fast_math_enabled();
-            for(int64_t at=0; at<total; at+=32) {
-                const int chunk=int(std::min<int64_t>(32,total-at));
+            const int64_t max_chunk=metal_step_r256_enabled()?256:(metal_step_r64_enabled()?64:32);
+            for(int64_t at=0; at<total; at+=max_chunk) {
+                const int chunk=int(std::min<int64_t>(max_chunk,total-at));
                 poly::planar_q6_n8_gemm_f16(
                     w,static_cast<const uint16_t*>(x)+size_t(at)*size_t(nc),
                     y+size_t(at)*size_t(nr),int(nc),int(nr),chunk,s,fm);

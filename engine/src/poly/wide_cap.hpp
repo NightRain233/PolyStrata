@@ -27,7 +27,49 @@
 
 namespace strata::poly {
 
-constexpr int kPartialWindowMax = 8;   ///< --partial-window: 0 (off) or 2 to this
+constexpr int kPartialWindowMax = 8;                        ///< --partial-window: 0 (off) or 2 to this
+inline constexpr int kApple9PartialAutoWindowSafeMax = 4;   ///< safe partial-cache auto-window upper bound on Apple9
+
+/// Parse STRATA_METAL_PARTIAL_AUTO_WINDOW:
+/// - nullptr, empty, non-digit characters (including spaces or signs), or value < 2 -> 0 (Default-OFF, legacy cap 2)
+/// - integer >= 2 -> clamped to [2, kPartialWindowMax]
+inline int parse_metal_partial_auto_window_env(const char* raw) noexcept {
+    if (!raw || !*raw) return 0;
+    int val = 0;
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(raw); *p; ++p) {
+        if (*p < '0' || *p > '9') return 0;
+        const int d = static_cast<int>(*p - '0');
+        if (val > kPartialWindowMax) continue;
+        val = val * 10 + d;
+        if (val > kPartialWindowMax) val = kPartialWindowMax + 1;
+    }
+    if (val < 2) return 0;
+    return val > kPartialWindowMax ? kPartialWindowMax : val;
+}
+
+/// Resolve the effective STRATA_METAL_PARTIAL_AUTO_WINDOW cap from the parsed env value,
+/// hardware generation, and partial-cache state.
+/// - env_cap < 2 -> 2 (legacy default)
+/// - clamped to [2, kPartialWindowMax]
+/// - on Apple9 (!is_apple10) partial-cache streaming, further capped to kApple9PartialAutoWindowSafeMax (4)
+///   while leaving Apple10 and all-cached regimes unclamped up to kPartialWindowMax.
+inline int resolve_metal_partial_auto_window_cap(int env_cap, bool is_apple10, bool partial_cache) noexcept {
+    if (env_cap < 2) return 2;
+    int cap = std::clamp(env_cap, 2, kPartialWindowMax);
+    if (!is_apple10 && partial_cache && cap > kApple9PartialAutoWindowSafeMax) {
+        cap = kApple9PartialAutoWindowSafeMax;
+    }
+    return cap;
+}
+
+/// Partial-cache Metal auto-window cap applied when --window is omitted and STRATA_AUTO_WINDOW is enabled.
+/// Default partial_cap = 2 matches legacy behavior; opt-in STRATA_METAL_PARTIAL_AUTO_WINDOW widens the cap up to
+/// kPartialWindowMax without ever exceeding default_window.
+inline int metal_auto_window_cap(int default_window, bool has_recurrent, bool partial_cache, bool auto_enabled,
+                                 int partial_cap = 2) noexcept {
+    const int cap = std::clamp(partial_cap, 2, kPartialWindowMax);
+    return (auto_enabled && has_recurrent && partial_cache && default_window > cap) ? cap : default_window;
+}
 
 /// The window a start takes with --partial-window `asked` (0: off) where Engine::metal_auto_window() took `auto_w`
 /// in place of the model's own `default_w`.  `spread`: Engine::snaps_spread(); a model without it is held to

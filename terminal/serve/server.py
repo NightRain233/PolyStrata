@@ -118,6 +118,7 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     LOOP_HISTORY_WORDS,
     LOOP_TAIL_CHARS,
     LOOP_TAIL_PERIOD,
+    LOOP_TOKEN_KEEP,
     LOOP_WRAP_CHECK_EVERY,
     LOW_EFFORT,
     PAR_COUNTERS,
@@ -143,6 +144,7 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     listen_problem,
     reasoning_hesitation_score,
     reasoning_repeat_coverage,
+    reasoning_token_loop_period,
     rttime_limit_note,
     write_temporary,
 )
@@ -2696,6 +2698,70 @@ def configured_decode_cap(cfg: dict) -> tuple[int | str | None, int | None]:
     return parse_max_active_decode(raw_cap), parse_decode_quantum(raw_q)
 
 
+_TOP_K_INT32_MAX = 2_147_483_647
+
+
+def _parse_bool_env(raw) -> bool:
+    """Parse a bool-ish env value; empty or unknown values fail closed to False."""
+    if raw is None:
+        return False
+    return str(raw).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _env_lookup(key: str, env: dict | None = None) -> str | None:
+    """Look up `key` in explicit child `env` first, falling back to `os.environ`."""
+    if env is not None and key in env:
+        val = env[key]
+        return None if val is None else str(val)
+    return os.environ.get(key)
+
+
+def parse_exact_top_k(raw) -> bool | None:
+    """Validate optional boolean `exact_top_k` run-config setting (None = unset)."""
+    if raw is None:
+        return None
+    if not isinstance(raw, bool):
+        raise ValueError(f"exact_top_k must be true or false, not {raw!r}")
+    return raw
+
+
+def configured_exact_top_k(cfg: dict) -> bool | None:
+    """Read and strictly validate optional `exact_top_k` from a run config dict."""
+    return parse_exact_top_k(cfg.get("exact_top_k"))
+
+
+def resolve_exact_top_k(
+    poly: bool,
+    exact_top_k: bool | None = None,
+    env: dict | None = None,
+) -> tuple[bool, bool]:
+    """Resolve `(enabled, should_warn)` for opt-in exact `top_k` wire passthrough (`top_k=0` / `top_k > 64`).
+
+    Strictly scoped to `strata-poly` (`poly=True`). Non-poly engines always fail closed to `False` and
+    request a single warning when exact `top_k` was explicitly asked for via config or `STRATA_SERVE_EXACT_TOP_K`.
+
+    `STRATA_SERVE_EXACT_TOP_K` is a server-side toggle (explicit `env` overrides `os.environ`, otherwise
+    falls back to `os.environ`). `STRATA_POLY_FAST_TOPP` is read strictly from the child's effective
+    environment (`os.environ if env is None else env`), matching `subprocess.Popen(..., env=env)` so
+    auto-coupling stays synchronized with what the `strata-poly` child actually sees.
+    """
+    explicit = parse_exact_top_k(exact_top_k)
+    serve_raw = _env_lookup("STRATA_SERVE_EXACT_TOP_K", env)
+    serve_set = serve_raw is not None and serve_raw.strip() != ""
+    serve_on = _parse_bool_env(serve_raw) if serve_set else False
+    if not poly:
+        warn = (explicit is True) or (explicit is None and serve_on)
+        return False, warn
+    if explicit is not None:
+        return explicit, False
+    if serve_set:
+        return serve_on, False
+    child = os.environ if env is None else env        # an explicit env replaces the parent's (as Popen(env=...) does)
+    if _parse_bool_env(child.get("STRATA_POLY_FAST_TOPP")):
+        return True, False
+    return False, False
+
+
 _GRAMMAR_KEYS = (
     GRAMMAR_KEY, GRAMMAR_TRIG_KEY, GRAMMAR_BAN_KEY, GRAMMAR_SPEC_KEY, GRAMMAR_TOOL_KEY, GRAMMAR_REPLAY_KEY,
 )
@@ -2706,6 +2772,12 @@ _THINK_BUDGET_INT32_MAX = 2_147_483_647
 def native_think_budget_enabled() -> bool:
     """Opt-in switch for engine-native soft/hard thinking budget (default off)."""
     raw = os.environ.get("STRATA_NATIVE_THINK_BUDGET", "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
+def clean_stop_drain_enabled() -> bool:
+    """Opt-in switch for solo Clean-Stop zero-overshoot drain on continuation cuts (default off)."""
+    raw = os.environ.get("STRATA_CLEAN_STOP_DRAIN", "").strip().lower()
     return raw in ("1", "true", "yes", "on")
 
 
@@ -2921,8 +2993,9 @@ class StrataEngine:
     def __init__(self, exe: str, args: list[str], cwd: str | None = None, log: str | None = None,
                  env: dict | None = None, lazy: bool = False, cpus: list[int] | None = None, _attempt: int = 0,
                  retry_args: list[str] | None = None, retry_vram_args: list[str] | None = None,
-                 max_active_decode: int | str | None = None, decode_quantum: int | None = None):
-        # Preserve scheduler cap settings across restart() (which re-calls __init__(*self.spawn)).
+                 max_active_decode: int | str | None = None, decode_quantum: int | None = None,
+                 exact_top_k: bool | None = None):
+        # Preserve scheduler cap and exact_top_k settings across restart() (which re-calls __init__(*self.spawn)).
         if max_active_decode is not None:
             self.max_active_decode = parse_max_active_decode(max_active_decode)
         else:
@@ -2931,6 +3004,10 @@ class StrataEngine:
             self.decode_quantum = parse_decode_quantum(decode_quantum)
         else:
             self.__dict__.setdefault("decode_quantum", None)
+        if exact_top_k is not None:
+            self._exact_top_k_explicit = parse_exact_top_k(exact_top_k)
+        else:
+            self.__dict__.setdefault("_exact_top_k_explicit", None)
         # retry_args: the arguments to start again with, once, when this start ends before the engine is ready (an Auto start that picked DFlash2: mtp_retry_args)
         # retry_vram_args: the same start with no drafter (nodraft_retry_args), used instead when the engine ended because a card ran out of memory: swapping DFlash2 for
         # the MTP takes MORE memory from a card that is already short, so that direction is never taken then
@@ -2938,6 +3015,14 @@ class StrataEngine:
         # the all-cards split engine (sFNX, strata-split-N[-arch]): its GEN parser accepts fewer keys than PolyStrata's engine (tests/split/test_split_gen_keys.py pins them)
         self.split_engine = os.path.basename(str(exe)).startswith("strata-split")
         self.hy4_engine = hy4_kind.is_hy4_exe(exe)     # the Hy4-Flash engine (serve/hy4_kind.py): one request at a time, no logprobs, no logit bias
+        self.poly_engine = (not self.split_engine and not self.hy4_engine
+                            and poly_engine({"exe": str(exe or "")}))
+        self.exact_top_k, _warn_exact_top_k = resolve_exact_top_k(
+            self.poly_engine, self._exact_top_k_explicit, env
+        )
+        if _warn_exact_top_k and not getattr(self, "_exact_top_k_warned", False):
+            self._exact_top_k_warned = True
+            print("[strata] exact_top_k is only supported by strata-poly; keeping top_k<=64 clamp", flush=True)
         self.session_save_reclaim = '--session-save-reclaim' in args
         self.conv_cache_mib, self.conv_disk_dir = engine_spill_budget(args, env, cwd)   # what a graceful QUIT may have to spill (close())
         try:
@@ -4071,7 +4156,7 @@ class StrataEngine:
         return f" pen_from={orig_len - 1}"
 
     @staticmethod
-    def sampling_keys(sampling: dict, *, hy4: bool = False, split: bool = False) -> str:
+    def sampling_keys(sampling: dict, *, hy4: bool = False, split: bool = False, exact_top_k: bool = False) -> str:
         keys = ""
         t = sampling.get("temperature")
         if isinstance(t, (int, float)) and float(t) > 0.0:
@@ -4081,8 +4166,11 @@ class StrataEngine:
             keys += f" top_p={float(tp)!r}"
         tk = sampling.get("top_k")
         if isinstance(tk, int) and not isinstance(tk, bool) and tk >= 0:
-            # the engine's sampled path keeps at most 64 candidates: 0 ("off") and wider lists get all 64
-            keys += f" top_k={tk if 1 <= tk <= 64 else 64}"
+            if exact_top_k and not hy4 and not split:
+                keys += f" top_k={min(tk, _TOP_K_INT32_MAX)}"
+            else:
+                # the engine's sampled path keeps at most 64 candidates: 0 ("off") and wider lists get all 64
+                keys += f" top_k={tk if 1 <= tk <= 64 else 64}"
         mp = sampling.get("min_p")
         if isinstance(mp, (int, float)) and 0.0 < float(mp) <= 1.0:
             keys += f" min_p={float(mp)!r}"
@@ -6350,11 +6438,13 @@ class StrataEngine:
                 base_greplay = raw_gr
 
         def _build_keys0(eff_sampling) -> str:
+            sk_kw = {"hy4": hy4, "split": split}
+            if getattr(self, "exact_top_k", False):
+                sk_kw["exact_top_k"] = True
             k0 = self.sampling_keys(
                 {k: v for k, v in (eff_sampling or {}).items()
                  if k not in (HOLD_KEY, THINK_BUDGET_KEY, PREFIX_AT_KEY, EXTRA_MARKS_KEY, GRAMMAR_SPEC_KEY, GRAMMAR_REPLAY_KEY)},
-                hy4=hy4,
-                split=split,
+                **sk_kw,
             )   # (hold=, think_budget=, and greplay= go on per leg: leg_keys below)
             # turn_at as the one-request path sends it: the engine reads a prompt in calls that stop at that checkpoint,
             # and Inkling 2's greedy answer depends on how a prompt's rows are grouped into calls
@@ -7816,9 +7906,12 @@ class StrataEngine:
         split = getattr(self, 'split_engine', False)
         if prefill_only and sampling:
             sampling = {k: v for k, v in sampling.items() if k not in _GRAMMAR_KEYS}
+        sk_kw = {"hy4": hy4, "split": split}
+        if getattr(self, "exact_top_k", False):
+            sk_kw["exact_top_k"] = True
         keys = (self.sampling_keys(
                     {k: v for k, v in (sampling or {}).items() if k not in (PREFIX_AT_KEY, EXTRA_MARKS_KEY)},
-                    hy4=hy4, split=split)
+                    **sk_kw)
                 + ("" if hy4 else self.turn_key(ids))
                 + ("" if embeddings else self.prefix_key(sampling, ids))
                 + ("" if embeddings else self.extra_marks_key(sampling, ids)))
@@ -7837,6 +7930,19 @@ class StrataEngine:
         else:
             self._send_gen("GEN", int(max_new), keys, ids, embeddings=embeddings, proc0=proc0, via_send=False)   # (a bad id stays the request's own ValueError)
         done = False
+        stop_sent = [False]
+
+        def send_stop() -> None:
+            if stop_sent[0] or done or not self.can_stop or self.proc is not proc0 or proc0 is None:
+                return
+            stop_sent[0] = True
+            try:
+                with (wlock if wlock is not None else contextlib.nullcontext()):
+                    proc0.stdin.write(stop_line)
+                    proc0.stdin.flush()
+            except (OSError, ValueError):
+                pass
+
         solo_out: list[int] = []
         solo_early_entry = None
         solo_seq_cap = self.LONG_RECENT_SEQ_MAX_TOKENS if _admit_long_prefix_est_enabled() else self.RECENT_SEQ_MAX_TOKENS
@@ -7861,6 +7967,8 @@ class StrataEngine:
             "prompt_read": 0, "prompt_reused": 0, "initial_reused": None,
             "generated": 0, "started": time.time(), "first_token": None,
         }
+        if cancel is not None:
+            cancel._strata_send_clean_stop = send_stop
         self._solo_live = solo_live
         try:
             while True:
@@ -8024,22 +8132,16 @@ class StrataEngine:
                         self._swallow_trailing_done(lines_q)  # an engine that ended the request on ERR may still print its DONE
                     raise ValueError(msg)
         finally:
+            if cancel is not None:
+                cancel._strata_send_clean_stop = None
             if solo_live is not None and getattr(self, "_solo_live", None) is solo_live:
                 self._solo_live = None
             if not done:                                  # the consumer stopped early: stop the engine, drain to DONE
                 # the engine can be ended or restarted on another thread meanwhile: Engine.close() closes stdin (a
                 # write then raises ValueError) before it clears `proc` (None then) - the STOP has nobody to reach, and
                 # the request's own outcome must not be replaced by that error
-                proc = self.proc
-                if proc is not proc0:        # #5573: a restart replaced the engine; a STOP would end its successor's request
-                    proc = None
-                if self.can_stop and proc is not None:
-                    try:
-                        with (wlock if wlock is not None else contextlib.nullcontext()):
-                            proc.stdin.write(stop_line)
-                            proc.stdin.flush()
-                    except (OSError, ValueError):
-                        pass
+                # #5573: a restart replaced the engine; a STOP would end its successor's request
+                send_stop()
                 # #481: never an untimed wait here - it holds the request FIFO, and an engine that lost step never
                 # answers.  An engine that honours STOP gets the current allowance in all (a STOP during a prompt
                 # chunk is seen after it); an older one runs on to max_new, so each line only has to come in time.
@@ -10904,6 +11006,7 @@ class Service:
         self.drop_oldest = False                      # #17 (opt-in): a conversation too long loses its oldest turns
         self.truncate_middle = False                  # opt-in: keep a prompt's beginning and ending when it will not fit
         self.preserve_thinking = False                # #25 (opt-in): earlier turns keep their thinking in the prompt
+        self.preserve_thinking_configured = False     # the config explicitly set preserve_thinking (true or false)
         self.reasoning_memory: collections.OrderedDict[str, str] = collections.OrderedDict()   # remember_reasoning()
         # Prefix-preserving restore for reasoning_content dropped by OpenAI/Anthropic clients on follow-up turns.
         # Keyed by SHA-256 of (preceding canonical conversation prefix, normalized assistant answer + tool calls)
@@ -14089,6 +14192,23 @@ class Service:
                     self._tpl_cache_put(self._render_inc_cache, (n_msg, cache_key), (_freeze_val(filtered), prompt[:-len(gen_suffix)]))
         return prompt
 
+    def _preserve_thinking_default_kw(self) -> dict[str, bool]:
+        if self.preserve_thinking:
+            return {"preserve_thinking": True}
+        if getattr(self, "preserve_thinking_configured", False):
+            return {"preserve_thinking": False}
+        return {}
+
+    def _effective_preserve_thinking(self, kwargs: dict) -> bool:
+        req = kwargs.get("preserve_thinking")
+        if isinstance(req, bool):
+            return req
+        if self.preserve_thinking:
+            return True
+        if getattr(self, "preserve_thinking_configured", False):
+            return False
+        return bool(self.qwen4)
+
     def render_prompt(self, messages, tools, kwargs) -> str:
         """The template rendered.  #458: with `effort_end`, a request with a non-default effort (low, medium or no
         thinking) is rendered as a default one up to the answer - the same prompt start, so the conversation cache
@@ -14101,8 +14221,8 @@ class Service:
         effort = kwargs.get("reasoning_effort")
         off = kwargs.get("enable_thinking") is False or str(effort or "").strip().lower() in ("off", "none")
         # said either way: Gemma's template thinks only when told to, the others unless told not to.  The config's
-        # preserve_thinking is the default; a request's chat_template_kwargs can still turn it off.
-        kwargs = {**self.template_tokens, **({"preserve_thinking": True} if self.preserve_thinking else {}), **kwargs,
+        # preserve_thinking is the default; a request's chat_template_kwargs can still override it.
+        kwargs = {**self.template_tokens, **self._preserve_thinking_default_kw(), **kwargs,
                   "enable_thinking": not off}
         if off:
             kwargs.pop("reasoning_effort", None)
@@ -14413,7 +14533,8 @@ class Service:
         the control tokens the template writes are control tokens.  `store=False` (a token count) reuses the kept
         prompts without adding or replacing one."""
         exact_key = (self._prompt_cache_scope(), _freeze_val(messages), _freeze_val(tools), _freeze_val(kwargs),
-                     bool(self.effort_end and not self.qwen4), bool(self.preserve_thinking))
+                     bool(self.effort_end and not self.qwen4), bool(self.preserve_thinking),
+                     bool(getattr(self, "preserve_thinking_configured", False)))
         hit_ids = None
         hit_sig = None
         with self._prompt_cache_lock:
@@ -15005,7 +15126,11 @@ class Service:
                    if want_anthropic_marks else [])
         conv_digest = b""
         if getattr(self, "restore_reasoning_enabled", True) and hasattr(self, "_reasoning_lock"):
-            if kwargs.get("preserve_thinking") is False:
+            if kwargs.get("preserve_thinking") is False or (
+                kwargs.get("preserve_thinking") is None
+                and not self.preserve_thinking
+                and getattr(self, "preserve_thinking_configured", False)
+            ):
                 conv_digest = self._conv_digest(messages)
             else:
                 messages, conv_digest = self._restore_reasoning_and_digest(messages)
@@ -15400,9 +15525,9 @@ class Service:
         elif self.hy4:
             kw = hy4_dialect.template_kwargs(kwargs)
         elif effort_at_end:
-            kw = {**self.template_tokens, **({"preserve_thinking": True} if self.preserve_thinking else {}), **kw}
+            kw = {**self.template_tokens, **self._preserve_thinking_default_kw(), **kw}
         else:
-            kw = {**self.template_tokens, **({"preserve_thinking": True} if self.preserve_thinking else {}), **kw,
+            kw = {**self.template_tokens, **self._preserve_thinking_default_kw(), **kw,
                   "enable_thinking": not off}
             if off:
                 kw.pop("reasoning_effort", None)
@@ -15567,12 +15692,7 @@ class Service:
             return True
 
         full_last_user = max((idx for idx, m in enumerate(messages) if _is_query_user(m)), default=-1)
-        eff_preserve = (
-            (kwargs.get("preserve_thinking") is not False)
-            if self.qwen4
-            else (kwargs.get("preserve_thinking") is True
-                  or (self.preserve_thinking and kwargs.get("preserve_thinking") is not False))
-        )
+        eff_preserve = self._effective_preserve_thinking(kwargs)
 
         def _strip_past_reasoning(msgs):
             if eff_preserve or full_last_user < 0:
@@ -16521,11 +16641,15 @@ class Service:
         img_miss_retried = False                        # race fallback: KV evicted between PROBE_PREFIX and GENI
         timings, before = None, None                    # this request's timings; the engine's `last` before it
         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
+        reasoning_ids: list[int] = []
         recovery_attempted = False
         loop_recovery = self.reasoning_loop_recovery
         wrap_loops = loop_recovery == "wrap"
         loop_check_step = LOOP_WRAP_CHECK_EVERY if wrap_loops else LOOP_CHECK_EVERY
         looped, next_loop_check = False, loop_check_step        # #728: reasoning that loops
+        drain_align_retries = 0
+        wrap_pending = False
+        wrap_pending_meta = None
         loop_guard = DegenerateLoopGuard(self.tok) if self.degenerate_loop_guard else None
         degenerate_loop: str | None = None
         last_unread = 0
@@ -16794,14 +16918,14 @@ class Service:
                                 extra_marks = sorted({p for p in marks if p != prefix_at})[-4:]
                         native_think_cfg = (
                             self._native_think_budget_spec(parser, int(budget), elapsed=thought)
-                            if (native_budget_ok and budget is not None) else None
+                            if (native_budget_ok and budget is not None and not wrap_pending) else None
                         )
                         native_budget_active = native_think_cfg is not None
                         native_backstop = (
                             int(budget) + len(native_think_cfg.get("inject_ids") or native_think_cfg["end_ids"]) + 4
                             if (native_budget_active and budget is not None) else None
                         )
-                        held = (not native_budget_active) and hold_end is not None and budget is not None
+                        held = (not native_budget_active) and (not wrap_pending) and hold_end is not None and budget is not None
                         internal_keys = (HOLD_KEY, THINK_BUDGET_KEY, PREFIX_AT_KEY, EXTRA_MARKS_KEY, *_GRAMMAR_KEYS)
                         if (held or native_budget_active or prefix_at is not None or extra_marks
                                 or (sampling and any(k in sampling for k in internal_keys))):
@@ -16892,18 +17016,40 @@ class Service:
                             if merged_bias:
                                 pass_sampling = {**(pass_sampling or {}), "logit_bias": merged_bias}
                         sse_fast = getattr(cancel, "_strata_sse_fast", None)
-                        if sse_fast is not None:
+                        if sse_fast is not None and not wrap_pending:
                             cancel._strata_yield_batches = True
                         if fallback_queue_wait_ms is None:
                             fallback_queue_wait_ms = max(0.0, (time.perf_counter() - waiting) * 1000.0)
+                        clean_stop_ok = bool(
+                            clean_stop_drain_enabled()
+                            and not getattr(self.engine, "batch", 0)
+                            and getattr(self.engine, "can_stop", False)
+                            and not held
+                            and not force
+                            and not (grammar_spec is not None and not is_tool_grammar)
+                        )
                         gen = self.engine.generate(prompt, max_new - n, pass_sampling, cancel, embeddings=emb) if emb \
                             else self.engine.generate(prompt, max_new - n, pass_sampling, cancel)
-                        recover_prompt, loop_wrap_score = None, None
+                        recover_prompt, loop_wrap_score, loop_wrap_period = None, None, None
                         seg, wrap, leaving = [], False, False   # this pass's tokens; wrap up the thinking; closed
                         script_unlocked = False                 # auto script_filter unlocked a script mid-reply (#1967)
                         nonfinite = False               # #879: the engine ended this pass on non-finite logits
                         image_cache_miss = False        # KV evicted between PROBE_PREFIX and GENI
                         opens = False                   # the thinking is over: write the forced call's opening
+                        draining_stop = False
+                        natural_think_closed = False
+
+                        def _trigger_continuation() -> bool:
+                            """Initiate opt-in solo Clean-Stop Drain; return True if the caller should break now."""
+                            nonlocal draining_stop
+                            if clean_stop_ok and not cancel.is_set():
+                                stop_fn = getattr(cancel, "_strata_send_clean_stop", None)
+                                if callable(stop_fn):
+                                    stop_fn()
+                                    cancel._strata_yield_batches = False
+                                    draining_stop = True
+                                    return False
+                            return True
                         try:
                             # A value the frontend holds back (a tool call's array or object argument is sent
                             # whole, once complete) can keep the stream silent for minutes while tokens are
@@ -16932,6 +17078,8 @@ class Service:
                                     if (
                                         sse_fast is not None
                                         and sse_fast["opened"]
+                                        and not draining_stop
+                                        and not wrap_pending
                                         and not force
                                         and not script_guard.on
                                         and detok.fast_path_ok()
@@ -17005,6 +17153,10 @@ class Service:
                                                             thought += consumed
                                                         if loop_recovery:
                                                             reasoning_text += joined
+                                                        if wrap_loops:
+                                                            reasoning_ids.extend(used)
+                                                            if len(reasoning_ids) > LOOP_TOKEN_KEEP * 2:
+                                                                del reasoning_ids[:-LOOP_TOKEN_KEEP]
                                                     else:
                                                         hold.record_plain_sent(joined)
                                                         answered = True
@@ -17034,6 +17186,8 @@ class Service:
                                 stop_gen = False
                                 for t in rem_toks:
                                     if n >= max_new:
+                                        if draining_stop:
+                                            wrap = opens = script_unlocked = natural_think_closed = False
                                         stop_gen = True
                                         break
                                     n += 1
@@ -17050,8 +17204,12 @@ class Service:
                                     if t in self.stop_ids:
                                         if force and parser.state == "reasoning" and parser.buf == parser.think_end:
                                             opens = True    # #537: the held </think> was the end: the call opens there
+                                            if draining_stop:
+                                                wrap = script_unlocked = natural_think_closed = False
                                             stop_gen = True
                                             break
+                                        if draining_stop:
+                                            wrap = opens = script_unlocked = natural_think_closed = False
                                         finish = "stop"
                                         raw_ids.append(t)
                                         stop_gen = True
@@ -17062,6 +17220,8 @@ class Service:
                                     run_len = run_len + 1 if t == run_tok else 1
                                     run_tok = t
                                     if self.repeat_stop_tokens and run_len >= self.repeat_stop_tokens:
+                                        if draining_stop:
+                                            wrap = opens = script_unlocked = natural_think_closed = False
                                         repeated = True     # #606: a degenerate output, not an answer: end it here
                                         stop_gen = True
                                         break
@@ -17069,12 +17229,19 @@ class Service:
                                     if script_guard.on:
                                         if script_guard.hard_ban and not engine_bias_ok:
                                             piece = script_guard.strip_hard_banned(piece)
-                                        elif script_guard.observe_token(script_vocab, t, piece):
+                                        elif not draining_stop and script_guard.observe_token(script_vocab, t, piece):
                                             if engine_bias_ok:
                                                 script_unlocked = True
                                     tail = (tail + piece)[-2:]
                                     prev_state = parser.state
                                     evs = cut(parser.feed(piece))
+                                    if wrap_loops:
+                                        if parser.state in ("reasoning", "rcall"):
+                                            reasoning_ids.append(t)
+                                            if len(reasoning_ids) > LOOP_TOKEN_KEEP * 2:
+                                                del reasoning_ids[:-LOOP_TOKEN_KEEP]
+                                        elif reasoning_ids:
+                                            reasoning_ids.clear()
                                     if evs:
                                         pending_note_evs.extend(evs)
                                     now_pc = time.perf_counter()
@@ -17097,16 +17264,45 @@ class Service:
                                         last_out = now_pc
                                         yield "ping", None
                                     if stops is not None and stops.hit is not None:
+                                        if draining_stop:
+                                            wrap = opens = script_unlocked = natural_think_closed = False
                                         finish = "stop"         # gen.close() below STOPs the engine, as for a stop token
                                         stop_gen = True
                                         break
-                                    if script_unlocked and parser.clean and not detok.pending():
-                                        stop_gen = True
-                                        break
+                                    if draining_stop:
+                                        if wrap and parser.state not in ("reasoning", "rcall"):
+                                            wrap = False
+                                            loop_wrap_score = None
+                                            loop_wrap_period = None
+                                            wrap_reason = ""
+                                            wrap_pending = False
+                                            wrap_pending_meta = None
+                                            budget = st["thinking_budget"] = None
+                                            natural_think_closed = True
+                                    if wrap_pending and not draining_stop:
+                                        if parser.state not in ("reasoning", "rcall"):
+                                            wrap_pending = False
+                                            wrap_pending_meta = None
+                                            wrap_reason = ""
+                                            budget = st["thinking_budget"] = None
+                                        elif parser.state == "reasoning" and parser.clean and not detok.pending():
+                                            if budget is not None:
+                                                thought += 1
+                                            if wrap_pending_meta is not None:
+                                                loop_wrap_score, loop_wrap_period, wrap_reason = wrap_pending_meta
+                                            wrap_pending = False
+                                            wrap_pending_meta = None
+                                            wrap = True
+                                            stop_gen = True
+                                            break
+                                    if not draining_stop and script_unlocked and parser.clean and not detok.pending():
+                                        if _trigger_continuation():
+                                            stop_gen = True
+                                            break
                                     if parser.state != "reasoning":
                                         if think_fences or think_fence_carry:
                                             think_fences, think_fence_carry = 0, ""
-                                    elif max_codeblocks > 0 and piece:
+                                    elif not draining_stop and max_codeblocks > 0 and piece:
                                         scan = think_fence_carry + piece
                                         pos_f = 0
                                         while True:
@@ -17122,8 +17318,9 @@ class Service:
                                             wrap = True
                                             wrap_reason = f"completed {think_fences // 2} code blocks"
                                             think_fences, think_fence_carry = 0, ""
-                                            stop_gen = True
-                                            break
+                                            if _trigger_continuation():
+                                                stop_gen = True
+                                                break
                                     if loop_guard is not None:
                                         if prev_state in ("reasoning", "rcall") and parser.state not in ("reasoning", "rcall"):
                                             loop_guard.reset()
@@ -17145,6 +17342,8 @@ class Service:
                                                 t, piece, state=guard_state, malformed_tool=new_unread
                                             )
                                             if guard_hit is not None:
+                                                if draining_stop:
+                                                    wrap = opens = script_unlocked = natural_think_closed = False
                                                 degenerate_loop = guard_hit
                                                 finish = "length"
                                                 stop_gen = True
@@ -17155,19 +17354,31 @@ class Service:
                                             and parser.state not in ("reasoning", "rcall"))
                                     ):
                                         rec_entry = None
-                                    if (loop_recovery and not recovery_count and not recovery_attempted
-                                            and parser.state == "reasoning"
+                                    if (not draining_stop and loop_recovery and not recovery_count
+                                            and not recovery_attempted and parser.state == "reasoning"
                                             and n >= next_loop_check and not parser.buf and not parser.pending
                                             and not detok.pending() and (not wrap_loops or parser.clean)):
                                         next_loop_check = n + loop_check_step
                                         repeat_coverage = reasoning_repeat_coverage(reasoning_text)
                                         if wrap_loops:
                                             hesitation_score = reasoning_hesitation_score(reasoning_text)
+                                            token_loop_period = None
+                                            if (repeat_coverage < LOOP_COVERAGE
+                                                    and hesitation_score < LOOP_HESITATION_THRESHOLD):
+                                                token_loop_period = reasoning_token_loop_period(
+                                                    reasoning_ids, self.tok
+                                                )
+                                                if token_loop_period is not None:
+                                                    repeat_coverage = 1.0
                                             if (repeat_coverage >= LOOP_COVERAGE
-                                                    or hesitation_score >= LOOP_HESITATION_THRESHOLD):
+                                                    or hesitation_score >= LOOP_HESITATION_THRESHOLD
+                                                    or token_loop_period is not None):
                                                 loop_wrap_score = hesitation_score
-                                                wrap = stop_gen = True   # leave both token loops before continuing
-                                                break
+                                                loop_wrap_period = token_loop_period
+                                                wrap = True
+                                                if _trigger_continuation():
+                                                    stop_gen = True   # leave both token loops before continuing
+                                                    break
                                         elif repeat_coverage >= LOOP_COVERAGE:
                                             if loop_recovery == "stop":
                                                 looped = True        # #728: end the reply here, as for a repeated token
@@ -17201,22 +17412,28 @@ class Service:
                                                     break
                                             else:
                                                 rec_entry = None
-                                    if budget and not native_budget_active and parser.state == "reasoning":
-                                        thought += 1
+                                    if budget and not native_budget_active and parser.state in ("reasoning", "rcall"):
+                                        if parser.state == "reasoning" or draining_stop:
+                                            thought += 1
                                         # at a clean point: no tag held back, no character split across tokens
-                                        if thought >= budget and parser.clean and not detok.pending():
+                                        if (not draining_stop and parser.state == "reasoning"
+                                                and thought >= budget and parser.clean and not detok.pending()):
                                             wrap = True
-                                            stop_gen = True
-                                            break
-                                    elif native_budget_active and budget is not None and parser.state == "reasoning":
-                                        thought += 1
+                                            if _trigger_continuation():
+                                                stop_gen = True
+                                                break
+                                    elif native_budget_active and budget is not None and parser.state in ("reasoning", "rcall"):
+                                        if parser.state == "reasoning" or draining_stop:
+                                            thought += 1
                                         # Python backstop if the engine disarms early (e.g. quoted </think>
                                         # with quotes_end=True) while OutputParser stays in reasoning.
-                                        if (native_backstop is not None and thought >= native_backstop
+                                        if (not draining_stop and parser.state == "reasoning"
+                                                and native_backstop is not None and thought >= native_backstop
                                                 and parser.clean and not detok.pending()):
                                             wrap = True
-                                            stop_gen = True
-                                            break
+                                            if _trigger_continuation():
+                                                stop_gen = True
+                                                break
                                     if force:
                                         if any(ev.kind in ("tool_start", "tool_call") for ev in evs):
                                             force = None    # the model is writing a call of its own
@@ -17225,6 +17442,8 @@ class Service:
                                             stop_gen = True
                                             break
                                     if cancel.is_set():
+                                        if draining_stop:
+                                            wrap = opens = script_unlocked = natural_think_closed = False
                                         stop_gen = True
                                         break
                                 if stop_gen:
@@ -17384,6 +17603,21 @@ class Service:
                             # tokens, a tag held back) or the reasoning count is short: on from the live session
                             prompt = prompt + seg
                             continue
+                        if (natural_think_closed and not opens and not cancel.is_set()
+                                and finish != "stop" and not repeated and not looped
+                                and degenerate_loop is None and n < max_new):
+                            prompt = prompt + seg
+                            continue
+                        if (draining_stop and wrap and parser.state in ("reasoning", "rcall")
+                                and (parser.state == "rcall" or not (parser.clean and not detok.pending()))
+                                and drain_align_retries < 1 and not cancel.is_set()
+                                and finish != "stop" and not repeated and not looped
+                                and degenerate_loop is None and n < max_new):
+                            drain_align_retries += 1
+                            wrap_pending = True
+                            wrap_pending_meta = (loop_wrap_score, loop_wrap_period, wrap_reason)
+                            prompt = prompt + seg
+                            continue
                         if (hold.armed and not hold.calls and finish == "stop" and not (wrap or opens)
                                 and not cancel.is_set() and not repeated and not looped and degenerate_loop is None
                                 and parser.state != "reasoning"
@@ -17476,8 +17710,9 @@ class Service:
                                 recovery_count += 1
                                 self._record_reasoning_recovery(st, trace, recovery_count, repeat_coverage,
                                                                 hesitation_score=loop_wrap_score)
+                                period_msg = f", token_period={loop_wrap_period}" if loop_wrap_period is not None else ""
                                 print(f"[strata] reasoning loop detected at {n} tokens "
-                                      f"(ngram={repeat_coverage:.3f}, hesitation={loop_wrap_score:.3f}): "
+                                      f"(ngram={repeat_coverage:.3f}, hesitation={loop_wrap_score:.3f}{period_msg}): "
                                       "wrapping up thinking (reasoning_loop_recovery: \"wrap\")", flush=True)
                             elif wrap_reason:
                                 print(f"[strata] thinking {wrap_reason}: wrapping up the thinking", flush=True)
@@ -20396,9 +20631,11 @@ def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, 
     normal layer-split config under "split_fallback": if that engine refuses or fails to come up, say so in one plain line and start the
     normal one instead, so a start never fails because of the option. Any other config starts exactly as before."""
     fb = cfg.get("split_fallback")
+    exact_top_k = configured_exact_top_k(cfg)
     try:
         return StrataEngine(exe, engine_args(cfg, exe) + (effort_end or []), cwd=cfg.get("cwd"), log=cfg.get("log"), env=env, lazy=lazy,
-                            retry_args=mtp_retry_args(cfg, exe, effort_end), retry_vram_args=nodraft_retry_args(cfg, exe, effort_end))
+                            retry_args=mtp_retry_args(cfg, exe, effort_end), retry_vram_args=nodraft_retry_args(cfg, exe, effort_end),
+                            exact_top_k=exact_top_k)
     except Exception as e:
         if not isinstance(fb, dict) or not fb.get("exe"):
             raise
@@ -20426,7 +20663,8 @@ def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, 
     configure_batch_telemetry_env(env2, cfg2, batch_telemetry)
     effort2 = effort_end_args(cfg2, exe2, tok)
     engine = StrataEngine(exe2, engine_args(cfg2, exe2) + (effort2 or []), cwd=cfg2.get("cwd"), log=cfg2.get("log"), env=env2, lazy=lazy,
-                          retry_args=mtp_retry_args(cfg2, exe2, effort2), retry_vram_args=nodraft_retry_args(cfg2, exe2, effort2))
+                          retry_args=mtp_retry_args(cfg2, exe2, effort2), retry_vram_args=nodraft_retry_args(cfg2, exe2, effort2),
+                          exact_top_k=configured_exact_top_k(cfg2))
     with getattr(engine, "_info_lock", contextlib.nullcontext()):
         engine.info = {**engine.info, "split_fallback": True}
     return engine
@@ -20455,7 +20693,8 @@ def start_replicas(cfg: dict, groups: list[list[int]], exe: str, effort_end: lis
         try:
             engines[i] = StrataEngine(exe, engine_args(rc, exe) + effort_end, cwd=rc.get("cwd"), log=rc.get("log"),
                                       env=child_env(rc, offline=offline), lazy=lazy, cpus=cpus[i] if cpus else None,
-                                      retry_args=mtp_retry_args(rc, exe, effort_end), retry_vram_args=nodraft_retry_args(rc, exe, effort_end))
+                                      retry_args=mtp_retry_args(rc, exe, effort_end), retry_vram_args=nodraft_retry_args(rc, exe, effort_end),
+                                      exact_top_k=configured_exact_top_k(rc))
         except BaseException as e:        # noqa: BLE001
             errors.append((i, e))
     rc0 = rp.replica_cfg(cfg, 0, groups[0])
@@ -20522,7 +20761,8 @@ def start_split(cfg: dict, spec: dict, exe: str, effort_end: list[str], lazy: bo
             if role == "prefill":
                 warn_budget_over_ram(engine_args(rc, announce=False) if "args" in rc else [])
             engines[role] = StrataEngine(exe, engine_args(rc, exe) + effort_end, cwd=rc.get("cwd"), log=rc.get("log"),
-                                         env=child_env(rc, offline=offline), lazy=lazy, retry_args=mtp_retry_args(rc, exe, effort_end), retry_vram_args=nodraft_retry_args(rc, exe, effort_end))
+                                         env=child_env(rc, offline=offline), lazy=lazy, retry_args=mtp_retry_args(rc, exe, effort_end), retry_vram_args=nodraft_retry_args(rc, exe, effort_end),
+                                         exact_top_k=configured_exact_top_k(rc))
     except BaseException:
         for e in engines.values():
             try:
@@ -20757,6 +20997,7 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
         "drop_oldest": cfg.get("drop_oldest") is True,                       # #17: opt-in, off by default
         "truncate_middle": cfg.get("truncate_middle") is True,               # opt-in, off by default
         "preserve_thinking": cfg.get("preserve_thinking") is True,           # #25: opt-in, off by default
+        "preserve_thinking_configured": isinstance(cfg.get("preserve_thinking"), bool),
         "config_effort": effort,
         "codex_thread_titles": cfg.get("codex_thread_titles") is True,       # #923: opt-in, off by default
         "codex_compaction_cache": cfg.get("codex_compaction_cache") is True,  # #924: opt-in, off by default
@@ -20887,6 +21128,7 @@ def start_model(cfg: dict, tok, lazy: bool = False):
         silence = engine_silence_s(cfg)             # #481: checked before the (minutes-long) start
         apply_ready_timeout(cfg)
         max_active_decode, decode_quantum = configured_decode_cap(cfg)
+        configured_exact_top_k(cfg)
     except ValueError as e:
         raise SystemExit(f"[strata] config {e}")
     try:
@@ -21274,6 +21516,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         ap.error("batch_telemetry must be true or false")
     if "trace_events" in cfg and cfg["trace_events"] is not None and type(cfg["trace_events"]) is not bool:
         ap.error("trace_events must be true or false")
+    if "exact_top_k" in cfg and cfg["exact_top_k"] is not None and type(cfg["exact_top_k"]) is not bool:
+        ap.error("exact_top_k must be true or false")
     try:
         ready_path = ready_file.preflight(a.ready_file) if a.ready_file else None
     except ValueError as e:

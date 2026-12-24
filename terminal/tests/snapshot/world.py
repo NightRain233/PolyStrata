@@ -37,7 +37,8 @@ ENGINE_STUB = (b"STRATA ENGINE STUB (config snapshot)\n--mtp-draft-vocab FILE (o
 
 #: Environment variables a developer or CI may have set that would leak into a start; the world starts from a clean list.
 CLEAR = ("STRATA_SETTINGS_FILE", "STRATA_CONNECTION_DIR", "CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "STRATA_API_KEY",
-         "STRATA_ENGINE_BACKEND", "STRATA_DFLASH2_TUNED_URL", "STRATA_UPDATE_FEED", "STRATA_NO_ACQUIRE", "STRATA_COMPONENTS_DIR")
+         "STRATA_ENGINE_BACKEND", "STRATA_DFLASH2_TUNED_URL", "STRATA_UPDATE_FEED", "STRATA_NO_ACQUIRE", "STRATA_COMPONENTS_DIR",
+         "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH")
 
 
 def context_for(machine: Machine, model_set: ModelSet) -> int:
@@ -149,6 +150,10 @@ class World:
         """What the telemetry reader would answer for the ONE card (None for a shared-memory chip, as drafting.card_vram_mib does)."""
         return self.machine.vram_mib or None
 
+    def sys_as(self) -> _SysAs:
+        """A sys proxy whose platform is the simulated machine's rather than the test host's."""
+        return _SysAs({"windows": "win32", "linux": "linux", "macos": "darwin"}[self.machine.os])
+
     @contextlib.contextmanager
     def patched(self):
         """The Python side of the machine class: engine family, cards, card memory, platform, environment.  Nothing else is replaced."""
@@ -227,13 +232,15 @@ class World:
                 pass
             if m.os == "macos":
                 st.enter_context(mock.patch.object(sys, "platform", "darwin"))
-            # Two rules read the system they run on and are the simulated machine's, not the test host's: childenv's glibc arena cap (P11, Linux only) and the launch
-            # catalog's "no pictures on an Intel Arc on Linux" (T14). Their `sys` answers the machine's platform; everything else is the real sys.
+            # Rules that read sys.platform for the simulated machine, not the test host: childenv's glibc arena cap (P11, Linux only), the launch
+            # catalog's "no pictures on an Intel Arc on Linux" (T14), and the launch runner's Mac setup_args filter. Their `sys` answers the machine's platform;
+            # everything else is the real sys.
             from strata_control import childenv
-            from strata_cli.launch import catalog as launch_catalog
-            as_machine = _SysAs({"windows": "win32", "linux": "linux", "macos": "darwin"}[m.os])
+            from strata_cli.launch import catalog as launch_catalog, runner as launch_runner
+            as_machine = self.sys_as()
             st.enter_context(mock.patch.object(childenv, "sys", as_machine))
             st.enter_context(mock.patch.object(launch_catalog, "sys", as_machine))
+            st.enter_context(mock.patch.object(launch_runner, "sys", as_machine))
             yield self
         os.environ.clear()
         os.environ.update(saved_env)

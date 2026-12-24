@@ -13,7 +13,10 @@
 
 using strata::poly::Guesses;
 using strata::poly::df2_conf_cap;
+using strata::poly::is_stream_warmup_round;
+using strata::poly::kStreamWarmupMaxRounds;
 using strata::poly::parse_df2_conf_cut_env;
+using strata::poly::parse_stream_warmup_rounds_env;
 using strata::poly::resolve_df2_conf_cut_auto;
 using strata::spec::DraftPolicy;
 
@@ -414,6 +417,136 @@ int main() {
               "soft_reset_for_request preserves learned window latency", g.estimate_window_ms(5) - est5_before);
         check(g.gate.pays && g.gate.rounds == 0,
               "soft_reset_for_request keeps warmed positive gate and resets gate.rounds", g.gate.rounds);
+    }
+
+    // Opt-in Metal partial-cache streaming warmup round cap (parse_stream_warmup_rounds_env, is_stream_warmup_round).
+    {
+        check(parse_stream_warmup_rounds_env(nullptr) == 0, "parse_stream_warmup_rounds_env: nullptr -> 0",
+              parse_stream_warmup_rounds_env(nullptr));
+        check(parse_stream_warmup_rounds_env("") == 0, "parse_stream_warmup_rounds_env: empty -> 0",
+              parse_stream_warmup_rounds_env(""));
+        check(parse_stream_warmup_rounds_env("0") == 0, "parse_stream_warmup_rounds_env: 0 -> 0",
+              parse_stream_warmup_rounds_env("0"));
+        check(parse_stream_warmup_rounds_env("000") == 0, "parse_stream_warmup_rounds_env: 000 -> 0",
+              parse_stream_warmup_rounds_env("000"));
+        check(parse_stream_warmup_rounds_env("-1") == 0, "parse_stream_warmup_rounds_env: -1 -> 0",
+              parse_stream_warmup_rounds_env("-1"));
+        check(parse_stream_warmup_rounds_env("+4") == 0, "parse_stream_warmup_rounds_env: +4 -> 0",
+              parse_stream_warmup_rounds_env("+4"));
+        check(parse_stream_warmup_rounds_env(" 4") == 0, "parse_stream_warmup_rounds_env: leading space -> 0",
+              parse_stream_warmup_rounds_env(" 4"));
+        check(parse_stream_warmup_rounds_env("4 ") == 0, "parse_stream_warmup_rounds_env: trailing space -> 0",
+              parse_stream_warmup_rounds_env("4 "));
+        check(parse_stream_warmup_rounds_env("4abc") == 0, "parse_stream_warmup_rounds_env: 4abc -> 0",
+              parse_stream_warmup_rounds_env("4abc"));
+        check(parse_stream_warmup_rounds_env("abc") == 0, "parse_stream_warmup_rounds_env: abc -> 0",
+              parse_stream_warmup_rounds_env("abc"));
+        check(parse_stream_warmup_rounds_env("1") == 1, "parse_stream_warmup_rounds_env: 1 -> 1",
+              parse_stream_warmup_rounds_env("1"));
+        check(parse_stream_warmup_rounds_env("04") == 4, "parse_stream_warmup_rounds_env: 04 -> 4",
+              parse_stream_warmup_rounds_env("04"));
+        check(parse_stream_warmup_rounds_env("4") == 4, "parse_stream_warmup_rounds_env: 4 -> 4",
+              parse_stream_warmup_rounds_env("4"));
+        check(parse_stream_warmup_rounds_env("64") == kStreamWarmupMaxRounds,
+              "parse_stream_warmup_rounds_env: 64 -> kStreamWarmupMaxRounds",
+              parse_stream_warmup_rounds_env("64"));
+        check(parse_stream_warmup_rounds_env("65") == kStreamWarmupMaxRounds,
+              "parse_stream_warmup_rounds_env: 65 clamps to kStreamWarmupMaxRounds",
+              parse_stream_warmup_rounds_env("65"));
+        check(parse_stream_warmup_rounds_env("999999999999999999999999") == kStreamWarmupMaxRounds,
+              "parse_stream_warmup_rounds_env: huge digit string clamps without overflow",
+              parse_stream_warmup_rounds_env("999999999999999999999999"));
+        check(parse_stream_warmup_rounds_env("999999999999999999999999x") == 0,
+              "parse_stream_warmup_rounds_env: huge digit string with trailing non-digit -> 0",
+              parse_stream_warmup_rounds_env("999999999999999999999999x"));
+
+        // Default-OFF (warmup_rounds == 0): matches swaps_now > swaps0 regardless of all_cached or decode_step.
+        for (bool all_cached : {false, true}) {
+            for (int64_t step : {int64_t{1}, int64_t{4}, int64_t{5}, int64_t{100}}) {
+                check(!is_stream_warmup_round(0, all_cached, step, 10, 10),
+                      "is_stream_warmup_round(0): swaps_now == swaps0 -> false", (double) step);
+                check(is_stream_warmup_round(0, all_cached, step, 11, 10),
+                      "is_stream_warmup_round(0): swaps_now > swaps0 -> true", (double) step);
+            }
+        }
+
+        // all_cached == true with warmup_rounds == 4: still matches swaps_now > swaps0.
+        for (int64_t step : {int64_t{1}, int64_t{4}, int64_t{5}, int64_t{20}}) {
+            check(!is_stream_warmup_round(4, true, step, 10, 10),
+                  "is_stream_warmup_round(4, all_cached): swaps_now == swaps0 -> false", (double) step);
+            check(is_stream_warmup_round(4, true, step, 12, 10),
+                  "is_stream_warmup_round(4, all_cached): swaps_now > swaps0 -> true", (double) step);
+        }
+
+        // all_cached == false with warmup_rounds == 4: step <= 4 -> true (even without swaps),
+        // step >= 5 -> false (even with swaps), and multi-request reset (step == 1) -> true again.
+        for (int64_t step = 1; step <= 4; ++step) {
+            check(is_stream_warmup_round(4, false, step, 10, 10),
+                  "is_stream_warmup_round(4, partial): step <= 4 -> true even when swaps unchanged", (double) step);
+            check(is_stream_warmup_round(4, false, step, 18, 10),
+                  "is_stream_warmup_round(4, partial): step <= 4 -> true when swaps increased", (double) step);
+        }
+        for (int64_t step : {int64_t{5}, int64_t{6}, int64_t{20}}) {
+            check(!is_stream_warmup_round(4, false, step, 10, 10),
+                  "is_stream_warmup_round(4, partial): step >= 5 -> false when swaps unchanged", (double) step);
+            check(!is_stream_warmup_round(4, false, step, 18, 10),
+                  "is_stream_warmup_round(4, partial): step >= 5 -> false even when swaps increased", (double) step);
+        }
+        check(is_stream_warmup_round(4, false, 1, 50, 50),
+              "is_stream_warmup_round(4, partial): next request reset decode_step=1 -> true", 1.0);
+
+        // Integration test with Guesses: 20 partial-cache rounds where cold experts swap every round.
+        struct ForceMaxGuard {
+            ~ForceMaxGuard() { Guesses::set_dcut_force_max_for_test(-1); }
+        } guard;
+        Guesses::set_dcut_force_max_for_test(0);
+
+        Guesses g_off, g_on;
+        DraftPolicy pol_off{8}, pol_on{8};
+        const float probs[4] = {0.90f, 0.72f, 0.58f, 0.48f};
+        int64_t swaps = 0;
+        int last_k_off = 0, last_k_on = 0;
+        for (int64_t step = 1; step <= 20; ++step) {
+            const int64_t swaps0 = swaps;
+            swaps += 12;   // continuous partial-cache expert swap churn every decode step
+
+            (void) g_off.begin(true, pol_off, true);
+            (void) g_on.begin(true, pol_on, true);
+            const int k_off = g_off.choose_block(probs, 4, 2.0);
+            const int k_on = g_on.choose_block(probs, 4, 2.0);
+            last_k_off = k_off;
+            last_k_on = k_on;
+
+            // Steep partial-cache verify curve: 20 ms base + 18 ms per extra draft token, plus 2 ms draft cost.
+            const double ms_off = 20.0 + 18.0 * double(k_off) + 2.0;
+            const double ms_on = 20.0 + 18.0 * double(k_on) + 2.0;
+            const bool wu_off = is_stream_warmup_round(0, false, step, swaps, swaps0);
+            const bool wu_on = is_stream_warmup_round(4, false, step, swaps, swaps0);
+
+            const double counted_off = g_off.end(1 + k_off, 1 + std::min(k_off, 1), ms_off, false, false, wu_off);
+            const double counted_on = g_on.end(1 + k_on, 1 + std::min(k_on, 1), ms_on, false, false, wu_on);
+            pol_off.observe(false, 1 + k_off, std::min(k_off, 1), 0, counted_off);
+            pol_on.observe(false, 1 + k_on, std::min(k_on, 1), 0, counted_on);
+
+            check(counted_off == 0.0, "partial-cache warmup=0: Guesses::end() returns 0.0 every round", counted_off);
+            check(!g_off.has_ask_ms(), "partial-cache warmup=0: ask_ms_ remains unpopulated", g_off.ask_ms());
+            if (step <= 4) {
+                check(counted_on == 0.0, "partial-cache warmup=4: rounds 1..4 return 0.0", counted_on);
+                check(!g_on.has_ask_ms(), "partial-cache warmup=4: rounds 1..4 do not populate ask_ms_", g_on.ask_ms());
+            } else {
+                check(counted_on > 0.0, "partial-cache warmup=4: rounds 5..20 record non-zero latency", counted_on);
+                check(g_on.has_ask_ms(), "partial-cache warmup=4: rounds 5..20 populate ask_ms_", g_on.ask_ms());
+            }
+        }
+        check(g_on.estimate_window_ms(5) > 50.0,
+              "partial-cache warmup=4: learned window latency reflects real streaming verify cost",
+              g_on.estimate_window_ms(5));
+        check(g_off.estimate_window_ms(5) < 5.0,
+              "partial-cache warmup=0: blinded Guesses stays stuck at uncalibrated prior",
+              g_off.estimate_window_ms(5));
+        check(last_k_on < last_k_off,
+              "partial-cache warmup=4: choose_block adapts to steep learned verify curve vs blinded default",
+              double(last_k_off - last_k_on));
     }
     std::printf("guesses_test: %d checks passed\n", checks);
     return 0;

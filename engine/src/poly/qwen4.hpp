@@ -699,6 +699,7 @@ private:
     bool gr_up_fused(const GrWeights& w, const float* r, float* out_mixed, void* out_xq, int n,
                      const float* rs = nullptr, const float* w_norm = nullptr);
     bool gr_up_fusable(const GrWeights& w, int n) const;
+    bool gr_planes_mma_pair_ok(const GrWeights& w) const noexcept;
     bool try_gr_fused(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
                       float* out_mixed, void* out_xq, float* out_inj, int n,
                       const Q4GrMoeCombine* moe_combine = nullptr);
@@ -987,6 +988,7 @@ private:
     int hip_routed_layer_ = -1;
     int hip_routed_rows_ = 0;
     void* gr_lo_q8_ = nullptr;
+    int gr_lo_q8_cap_ = 0;
     float *gr_fused_part_ = nullptr, *gr_fused_ssg_ = nullptr;
     float* hc_fp8_part_ = nullptr;
     unsigned* hc_fp8_cnt_ = nullptr;
@@ -1209,6 +1211,7 @@ private:
     };
     std::vector<Df2SeqState> df2_seqs_;
     float* df2_batch_landing_ = nullptr;
+    int df2_batch_landing_cap_ = 0;
     struct CoDf2Entry {
         int seq = -1;
         int64_t start_pos = 0;
