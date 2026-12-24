@@ -1184,6 +1184,8 @@ void q4_qsa_attend_nvfp4(const float* q, const uint8_t* k_nvfp4, const uint8_t* 
                          int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream
 #if defined(STRATA_GPU_METAL)
                          , const QsaKv2Seg* pfx = nullptr
+#elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+                         , bool sel_sorted = true
 #endif
                          );
 
@@ -1270,14 +1272,23 @@ bool q4_qsa_v3_enabled();
 /// Test override for STRATA_QSA_V3: -1 = read env, 0 = force off, 1 = on (verify_attn + prompt warp), 2 = attn_chunk_v2.
 void q4_qsa_v3_override(int mode);
 
+/// Returns true when opt-in 2-query paired NVFP4 QSA prompt attention (STRATA_POLY_QSA_PAIR_NVFP4=1) is enabled.
+bool q4_qsa_pair_nvfp4_enabled() noexcept;
+
+/// Test override for STRATA_POLY_QSA_PAIR_NVFP4: -1 = read env, 0 = force off, 1 = force on.
+void q4_qsa_pair_nvfp4_override(int mode) noexcept;
+
 /// Opt-in v3 sparse QSA attention over FP16, Kvq8, or unrotated NVFP4-G16 pools with optional fused sigmoid gate
 /// (`qg != nullptr`) and fused Q8_1 quantization (`q8_out != nullptr`). Returns true if launched, false to fall back.
+/// `sel_sorted`: true (default) when every query's `sel_ids` row is strictly ascending (as emitted by q4_qsa_topk /
+/// q4_qsa_topk_v2); pass false when `sel_ids` was remapped into non-monotonic slots (e.g. host-KV block cache).
 bool q4_qsa_attend_v3(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
                       const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
                       const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                       float* out, float* part_buf, size_t part_floats,
                       int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
-                      const float* qg = nullptr, void* q8_out = nullptr, int kv_len_hint = 0);
+                      const float* qg = nullptr, void* q8_out = nullptr, int kv_len_hint = 0,
+                      bool sel_sorted = true);
 
 /// Opt-in v3 warp-specialized TC dense causal prompt attention directly over unrotated NVFP4-G16 K/V pools
 /// (replaces fattn_nvfp4's FP16 scratch materialization when STRATA_QSA_V3=1, with optional fused gate + Q8_1).

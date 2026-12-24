@@ -49927,6 +49927,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_QSA_PAIR_NVFP4",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4_qsa_tc.cu",
+     "line": 111,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "unset is off",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "1: opt-in 2-query paired NVFP4 QSA prompt attention kernel on CUDA SM80+ (G==8, unbounded 4-warp streaming merge over sorted sel_ids; default OFF; engine/src/poly/qwen4_qsa_tc.cu)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_QSA_UNION",
    "backends": [
     "cuda-hip"
