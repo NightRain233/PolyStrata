@@ -46204,6 +46204,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_CUDA_GR_PREFILL_OPT",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cu",
+     "line": 7360,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "cuda/poly",
+   "note": "Opt-in (default OFF; =1 enables): Qwen4 CUDA Gated-Residual prefill fast path skipping unused Q8_1 quantization on batched prefill (engaging float4 q4_gr_gate_mean_kernel and QUANT=false q4_gr_up_mean_tc_kernel) and enabling the 2-float4 register path for n_embd==2048 in q4_gr_norm_kernel (engine/src/poly/qwen4.cpp, engine/src/poly/qwen4.cu).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_CUDA_KV_COW",
    "backends": [
     "cuda"

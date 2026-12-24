@@ -25,6 +25,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -210,6 +211,9 @@ constexpr int kTypeQ6_K_Id = 14;
 constexpr int kTypeBF16_Id = 30;
 
 std::atomic<int> g_gr_fast_override{-1};
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+std::atomic<int> g_cuda_gr_prefill_opt_override{-1};
+#endif
 
 int q4_device_sm_count() {
     static std::atomic<int> mp_cache[64] = {};   // 0: unqueried, -1: unavailable, >0: SM count
@@ -7347,6 +7351,22 @@ void q4_draft_head_indexed_gemv_fast(const void* w, uint32_t type, const int32_t
 
 // ---- Host Launch Wrappers ----
 
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+bool q4_cuda_gr_prefill_opt_enabled() noexcept {
+    const int ov = g_cuda_gr_prefill_opt_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool env_on = [] {
+        const char* v = std::getenv("STRATA_POLY_CUDA_GR_PREFILL_OPT");
+        return v != nullptr && std::strcmp(v, "1") == 0;
+    }();
+    return env_on;
+}
+
+void q4_cuda_gr_prefill_opt_override(int mode) noexcept {
+    g_cuda_gr_prefill_opt_override.store(mode, std::memory_order_relaxed);
+}
+#endif
+
 void q4_gr_norm_quant(const float* r, const float* w_norm, float* xn, void* xq,
                       int n_embd, int hc, int rows, float eps, void* stream, void* i8m_xq, void* xn_f16,
                       int gr_xn_stride) {
@@ -7371,7 +7391,7 @@ void q4_gr_norm_quant(const float* r, const float* w_norm, float* xn, void* xq,
 #endif
     }
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-    const bool cuda_vec4 = q4_gr_planes_mma_enabled() && n_embd == 2048;
+    const bool cuda_vec4 = (q4_gr_planes_mma_enabled() || q4_cuda_gr_prefill_opt_enabled()) && n_embd == 2048;
 #else
     constexpr bool cuda_vec4 = false;
 #endif
@@ -7436,7 +7456,7 @@ void q4_gr_write_norm_quant(float* r, const float* block_out, const float* prev_
 #endif
     }
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-    const bool cuda_vec4 = q4_gr_planes_mma_enabled() && n_embd == 2048;
+    const bool cuda_vec4 = (q4_gr_planes_mma_enabled() || q4_cuda_gr_prefill_opt_enabled()) && n_embd == 2048;
 #else
     constexpr bool cuda_vec4 = false;
 #endif
@@ -7476,7 +7496,7 @@ void q4_gr_norm_rs_quant(float* r, const float* block_out, const float* prev_inj
     const dim3 grid(rows * hc), block(256);
     float* bo = const_cast<float*>(block_out);
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-    const bool cuda_vec4 = q4_gr_planes_mma_enabled() && n_embd == 2048;
+    const bool cuda_vec4 = (q4_gr_planes_mma_enabled() || q4_cuda_gr_prefill_opt_enabled()) && n_embd == 2048;
 #else
     constexpr bool cuda_vec4 = false;
 #endif
