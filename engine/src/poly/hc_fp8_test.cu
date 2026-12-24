@@ -522,6 +522,360 @@ void test_fused_decode_chain_and_graph() {
     cudaFree(d_cnt);
 }
 
+uint16_t f32_to_bf16_rn_host(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, sizeof(u));
+    if ((u & 0x7fffffffu) > 0x7f800000u) return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
+}
+
+void test_dequant_bf16() {
+    namespace H = strata::poly::hc_fp8;
+    std::mt19937 rng(2026);
+    std::normal_distribution<float> dist(0.0f, 0.45f);
+
+    struct Shape {
+        const char* name;
+        int n_out, n_in;
+    };
+    const Shape shapes[] = {
+        {"qwen4-up vec8 (8192x256)", 8192, 256},
+        {"unaligned scalar (17x36)", 17, 36},
+    };
+
+    for (const Shape& sh : shapes) {
+        const size_t elems = static_cast<size_t>(sh.n_out) * static_cast<size_t>(sh.n_in);
+        std::vector<float> hw(elems);
+        for (float& v : hw) v = dist(rng);
+        // Row 0: all zeros -> exercises scale == 0.0f.
+        std::fill(hw.begin(), hw.begin() + sh.n_in, 0.0f);
+
+        const size_t wb = H::packed_bytes(sh.n_out, sh.n_in);
+        std::vector<uint8_t> hwp(wb, 0);
+        float* hscales = H::weight_scales_mut(hwp.data(), sh.n_out, sh.n_in);
+        H::quantize_rows_host(hw.data(), sh.n_out, sh.n_in, hwp.data(), hscales);
+
+        // On row 1 of the 256-wide case, test every single non-NaN E4M3 code byte (0x00..0x7E, 0x80..0xFE).
+        if (sh.n_out >= 2 && sh.n_in >= 256) {
+            uint8_t* row1 = hwp.data() + static_cast<size_t>(sh.n_in);
+            int idx = 0;
+            for (int b = 0; b < 256; ++b) {
+                if (b == 0x7F || b == 0xFF) continue;
+                row1[idx++] = static_cast<uint8_t>(b);
+            }
+            while (idx < sh.n_in) row1[idx++] = 0u;
+            hscales[1] = 0.0175f;
+        }
+
+        std::vector<uint16_t> ref_bf16(elems);
+        for (int r = 0; r < sh.n_out; ++r) {
+            const float s = hscales[r];
+            for (int c = 0; c < sh.n_in; ++c) {
+                const size_t off = static_cast<size_t>(r) * static_cast<size_t>(sh.n_in) + static_cast<size_t>(c);
+                ref_bf16[off] = f32_to_bf16_rn_host(H::e4m3_to_float(hwp[off]) * s);
+            }
+        }
+
+        void* d_w = nullptr;
+        uint16_t* d_bf16 = nullptr;
+        ck(cudaMalloc(&d_w, wb), "malloc dequant w");
+        ck(cudaMalloc(&d_bf16, elems * sizeof(uint16_t)), "malloc dequant dst");
+        ck(cudaMemcpy(d_w, hwp.data(), wb, cudaMemcpyHostToDevice), "h2d dequant w");
+
+        H::dequant_bf16(d_w, sh.n_out, sh.n_in, d_bf16, nullptr);
+        ck(cudaDeviceSynchronize(), "sync dequant_bf16");
+
+        std::vector<uint16_t> got_bf16(elems);
+        ck(cudaMemcpy(got_bf16.data(), d_bf16, elems * sizeof(uint16_t), cudaMemcpyDeviceToHost), "d2h dequant");
+        cudaFree(d_w);
+        cudaFree(d_bf16);
+
+        int mismatches = 0;
+        for (size_t i = 0; i < elems; ++i) {
+            if (got_bf16[i] != ref_bf16[i]) {
+                if (mismatches < 5) {
+                    std::fprintf(stderr, "  dequant_bf16 mismatch (%s) idx=%zu got=0x%04x ref=0x%04x\n",
+                                 sh.name, i, got_bf16[i], ref_bf16[i]);
+                }
+                ++mismatches;
+            }
+        }
+        std::printf("[hc_fp8] dequant_bf16 %-26s: %d mismatches\n", sh.name, mismatches);
+        expect(mismatches == 0, sh.name);
+    }
+}
+
+void test_norm_encode_no_xn_and_inv() {
+    namespace H = strata::poly::hc_fp8;
+    std::mt19937 rng(31415);
+    std::normal_distribution<float> dist(0.0f, 0.35f);
+    const float eps = 1e-6f;
+
+    struct Case {
+        const char* name;
+        int n_embd, hc, rows;
+    };
+    const Case cases[] = {
+        {"fast-path n=1", 2048, 4, 1},
+        {"fast-path n=8", 2048, 4, 8},
+        {"fast-path n=64", 2048, 4, 64},
+        {"general-path n_embd=2560 n=4", 2560, 4, 4},
+    };
+
+    cudaStream_t st = nullptr;
+    ck(cudaStreamCreate(&st), "stream norm_inv");
+
+    for (const Case& tc : cases) {
+        const int hc_dim = tc.hc * tc.n_embd;
+        const size_t r_elems = static_cast<size_t>(tc.rows) * static_cast<size_t>(hc_dim);
+        const size_t act_sz = H::act_bytes(tc.rows, hc_dim);
+        const size_t inv_elems = static_cast<size_t>(tc.rows) * static_cast<size_t>(tc.hc);
+
+        std::vector<float> hw_norm(static_cast<size_t>(hc_dim));
+        std::vector<float> hr(r_elems);
+        std::vector<float> hbo(static_cast<size_t>(tc.rows) * static_cast<size_t>(tc.n_embd));
+        std::vector<float> hpinj(inv_elems);
+        for (float& v : hw_norm) v = 1.0f + 0.25f * dist(rng);
+        for (float& v : hr) v = dist(rng);
+        for (float& v : hbo) v = dist(rng);
+        for (float& v : hpinj) v = dist(rng);
+
+        float *d_w_norm = nullptr, *d_r_a = nullptr, *d_r_b = nullptr;
+        float *d_bo = nullptr, *d_pinj = nullptr, *d_xn_a = nullptr, *d_inv_b = nullptr;
+        void *d_act_a = nullptr, *d_act_b = nullptr;
+        ck(cudaMalloc(&d_w_norm, hw_norm.size() * sizeof(float)), "norm_inv w_norm");
+        ck(cudaMalloc(&d_r_a, r_elems * sizeof(float)), "norm_inv r_a");
+        ck(cudaMalloc(&d_r_b, r_elems * sizeof(float)), "norm_inv r_b");
+        ck(cudaMalloc(&d_bo, hbo.size() * sizeof(float)), "norm_inv bo");
+        ck(cudaMalloc(&d_pinj, hpinj.size() * sizeof(float)), "norm_inv pinj");
+        ck(cudaMalloc(&d_xn_a, r_elems * sizeof(float)), "norm_inv xn_a");
+        ck(cudaMalloc(&d_inv_b, inv_elems * sizeof(float)), "norm_inv inv_b");
+        ck(cudaMalloc(&d_act_a, act_sz), "norm_inv act_a");
+        ck(cudaMalloc(&d_act_b, act_sz), "norm_inv act_b");
+
+        ck(cudaMemcpy(d_w_norm, hw_norm.data(), hw_norm.size() * sizeof(float), cudaMemcpyHostToDevice), "h2d wn");
+        ck(cudaMemcpy(d_bo, hbo.data(), hbo.size() * sizeof(float), cudaMemcpyHostToDevice), "h2d bo");
+        ck(cudaMemcpy(d_pinj, hpinj.data(), hpinj.size() * sizeof(float), cudaMemcpyHostToDevice), "h2d pinj");
+
+        for (int wp = 0; wp < 2; ++wp) {
+            ck(cudaMemcpy(d_r_a, hr.data(), r_elems * sizeof(float), cudaMemcpyHostToDevice), "h2d r_a");
+            ck(cudaMemcpy(d_r_b, hr.data(), r_elems * sizeof(float), cudaMemcpyHostToDevice), "h2d r_b");
+            ck(cudaMemset(d_act_a, 0xA5, act_sz), "poison act_a");
+            ck(cudaMemset(d_act_b, 0x5A, act_sz), "poison act_b");
+            ck(cudaMemset(d_inv_b, 0, inv_elems * sizeof(float)), "zero inv_b");
+
+            const float* bo = wp ? d_bo : nullptr;
+            const float* pinj = wp ? d_pinj : nullptr;
+            H::norm_encode(d_r_a, bo, pinj, d_w_norm, d_xn_a, d_act_a, tc.n_embd, tc.hc, tc.rows, eps, st);
+            H::norm_encode(d_r_b, bo, pinj, d_w_norm, nullptr, d_act_b, tc.n_embd, tc.hc, tc.rows, eps, st, d_inv_b);
+            ck(cudaStreamSynchronize(st), "sync norm_inv");
+
+            std::vector<float> got_r_a(r_elems), got_r_b(r_elems), got_xn_a(r_elems), got_inv_b(inv_elems);
+            std::vector<uint8_t> got_act_a(act_sz), got_act_b(act_sz);
+            ck(cudaMemcpy(got_r_a.data(), d_r_a, r_elems * sizeof(float), cudaMemcpyDeviceToHost), "d2h r_a");
+            ck(cudaMemcpy(got_r_b.data(), d_r_b, r_elems * sizeof(float), cudaMemcpyDeviceToHost), "d2h r_b");
+            ck(cudaMemcpy(got_xn_a.data(), d_xn_a, r_elems * sizeof(float), cudaMemcpyDeviceToHost), "d2h xn_a");
+            ck(cudaMemcpy(got_inv_b.data(), d_inv_b, inv_elems * sizeof(float), cudaMemcpyDeviceToHost), "d2h inv_b");
+            ck(cudaMemcpy(got_act_a.data(), d_act_a, act_sz, cudaMemcpyDeviceToHost), "d2h act_a");
+            ck(cudaMemcpy(got_act_b.data(), d_act_b, act_sz, cudaMemcpyDeviceToHost), "d2h act_b");
+
+            const bool r_exact = (std::memcmp(got_r_a.data(), got_r_b.data(), r_elems * sizeof(float)) == 0);
+            const bool act_exact = (std::memcmp(got_act_a.data(), got_act_b.data(), act_sz) == 0);
+
+            std::vector<float> ref_inv(inv_elems);
+            std::vector<float> rec_xn(r_elems);
+            for (int t = 0; t < tc.rows; ++t) {
+                for (int c = 0; c < tc.hc; ++c) {
+                    const size_t b_idx = static_cast<size_t>(t) * static_cast<size_t>(tc.hc) + static_cast<size_t>(c);
+                    const size_t base = b_idx * static_cast<size_t>(tc.n_embd);
+                    double ss = 0.0;
+                    for (int d = 0; d < tc.n_embd; ++d) {
+                        const double rv = got_r_b[base + static_cast<size_t>(d)];
+                        ss += rv * rv;
+                    }
+                    ref_inv[b_idx] = static_cast<float>(1.0 / std::sqrt(ss / static_cast<double>(tc.n_embd) + eps));
+                    const float inv = got_inv_b[b_idx];
+                    for (int d = 0; d < tc.n_embd; ++d) {
+                        rec_xn[base + static_cast<size_t>(d)] =
+                            got_r_b[base + static_cast<size_t>(d)] * inv *
+                            hw_norm[static_cast<size_t>(c) * static_cast<size_t>(tc.n_embd) + static_cast<size_t>(d)];
+                    }
+                }
+            }
+            const Metrics m_inv = compare_f32(got_inv_b.data(), ref_inv.data(), inv_elems);
+            const Metrics m_xn = compare_f32(rec_xn.data(), got_xn_a.data(), r_elems);
+            std::printf("[hc_fp8] norm_encode(xn=null) %-28s wp=%d: r_exact=%d act_exact=%d inv_rel=%.2e xn_rel=%.2e\n",
+                        tc.name, wp, r_exact ? 1 : 0, act_exact ? 1 : 0, m_inv.rel_l2, m_xn.rel_l2);
+            expect(r_exact, "norm_encode(xn=null) produces bit-exact r_io");
+            expect(act_exact, "norm_encode(xn=null) produces bit-exact act_buf");
+            expect(m_inv.rel_l2 < 1e-6 && m_inv.max_abs < 1e-5, "norm_encode out_inv matches FP64 reference");
+            expect(m_xn.cos_sim > 0.9999999 && m_xn.rel_l2 < 1e-6, "r_io * out_inv * w_norm matches xn");
+        }
+
+        cudaFree(d_w_norm);
+        cudaFree(d_r_a);
+        cudaFree(d_r_b);
+        cudaFree(d_bo);
+        cudaFree(d_pinj);
+        cudaFree(d_xn_a);
+        cudaFree(d_inv_b);
+        cudaFree(d_act_a);
+        cudaFree(d_act_b);
+    }
+    cudaStreamDestroy(st);
+}
+
+void test_merged_down_inject_layout_parity() {
+    namespace H = strata::poly::hc_fp8;
+    const int hc_dim = 8192;
+    const int hc_lr = 256;
+    const int hc = 4;
+    const int n_merged = hc_lr + hc;
+
+    std::mt19937 rng(9876);
+    std::normal_distribution<float> dist_down(0.0f, 0.12f);
+    std::normal_distribution<float> dist_inj(0.0f, 0.65f);
+
+    std::vector<float> hw_down(static_cast<size_t>(hc_lr) * hc_dim);
+    std::vector<float> hw_inj(static_cast<size_t>(hc) * hc_dim);
+    for (float& v : hw_down) v = dist_down(rng);
+    for (float& v : hw_inj) v = dist_inj(rng);
+
+    const size_t wb_down = H::packed_bytes(hc_lr, hc_dim);
+    const size_t wb_inj = H::packed_bytes(hc, hc_dim);
+    const size_t wb_merged = H::packed_bytes(n_merged, hc_dim);
+
+    std::vector<uint8_t> hwp_down(wb_down, 0), hwp_inj(wb_inj, 0), hwp_merged(wb_merged, 0);
+    H::quantize_rows_host(hw_down.data(), hc_lr, hc_dim, hwp_down.data(),
+                          H::weight_scales_mut(hwp_down.data(), hc_lr, hc_dim));
+    H::quantize_rows_host(hw_inj.data(), hc, hc_dim, hwp_inj.data(),
+                          H::weight_scales_mut(hwp_inj.data(), hc, hc_dim));
+
+    // Exact same load-time pair layout as Engine::upload_hc_fp8_pair().
+    float* merged_scales = H::weight_scales_mut(hwp_merged.data(), n_merged, hc_dim);
+    H::quantize_rows_host(hw_down.data(), hc_lr, hc_dim, hwp_merged.data(), merged_scales);
+    H::quantize_rows_host(hw_inj.data(), hc, hc_dim,
+                          hwp_merged.data() + static_cast<size_t>(hc_lr) * hc_dim,
+                          merged_scales + hc_lr);
+
+    const bool codes_down_eq =
+        (std::memcmp(hwp_merged.data(), hwp_down.data(), static_cast<size_t>(hc_lr) * hc_dim) == 0);
+    const bool codes_inj_eq =
+        (std::memcmp(hwp_merged.data() + static_cast<size_t>(hc_lr) * hc_dim, hwp_inj.data(),
+                     static_cast<size_t>(hc) * hc_dim) == 0);
+    const bool scales_down_eq =
+        (std::memcmp(merged_scales, H::weight_scales(hwp_down.data(), hc_lr, hc_dim),
+                     static_cast<size_t>(hc_lr) * sizeof(float)) == 0);
+    const bool scales_inj_eq =
+        (std::memcmp(merged_scales + hc_lr, H::weight_scales(hwp_inj.data(), hc, hc_dim),
+                     static_cast<size_t>(hc) * sizeof(float)) == 0);
+    expect(codes_down_eq && codes_inj_eq && scales_down_eq && scales_inj_eq,
+           "merged down+inject FP8 packed layout matches separate down and inject byte-for-byte");
+
+    void *d_w_down = nullptr, *d_w_inj = nullptr, *d_w_merged = nullptr, *d_act = nullptr;
+    float *d_x = nullptr, *d_y_down = nullptr, *d_y_inj = nullptr, *d_y_merged = nullptr;
+    float *d_lo_pdl = nullptr, *d_inj_pdl = nullptr, *d_part = nullptr;
+    unsigned* d_cnt = nullptr;
+
+    const int max_rows = 64;
+    ck(cudaMalloc(&d_w_down, wb_down), "layout w_down");
+    ck(cudaMalloc(&d_w_inj, wb_inj), "layout w_inj");
+    ck(cudaMalloc(&d_w_merged, wb_merged), "layout w_merged");
+    ck(cudaMalloc(&d_act, H::act_bytes(max_rows, hc_dim)), "layout act");
+    ck(cudaMalloc(&d_x, static_cast<size_t>(max_rows) * hc_dim * sizeof(float)), "layout x");
+    ck(cudaMalloc(&d_y_down, static_cast<size_t>(max_rows) * hc_lr * sizeof(float)), "layout y_down");
+    ck(cudaMalloc(&d_y_inj, static_cast<size_t>(max_rows) * hc * sizeof(float)), "layout y_inj");
+    ck(cudaMalloc(&d_y_merged, static_cast<size_t>(max_rows) * n_merged * sizeof(float)), "layout y_merged");
+    ck(cudaMalloc(&d_lo_pdl, static_cast<size_t>(H::kMaxDecodeRows) * hc_lr * sizeof(float)), "layout lo_pdl");
+    ck(cudaMalloc(&d_inj_pdl, static_cast<size_t>(H::kMaxDecodeRows) * hc * sizeof(float)), "layout inj_pdl");
+    ck(cudaMalloc(&d_part, H::decode_part_bytes(H::kMaxDecodeRows, hc_lr, hc)), "layout part");
+    ck(cudaMalloc(&d_cnt, H::decode_cnt_bytes(hc_lr, hc)), "layout cnt");
+    ck(cudaMemset(d_cnt, 0, H::decode_cnt_bytes(hc_lr, hc)), "zero layout cnt");
+
+    ck(cudaMemcpy(d_w_down, hwp_down.data(), wb_down, cudaMemcpyHostToDevice), "h2d w_down");
+    ck(cudaMemcpy(d_w_inj, hwp_inj.data(), wb_inj, cudaMemcpyHostToDevice), "h2d w_inj");
+    ck(cudaMemcpy(d_w_merged, hwp_merged.data(), wb_merged, cudaMemcpyHostToDevice), "h2d w_merged");
+
+    std::vector<float> hx(static_cast<size_t>(max_rows) * hc_dim);
+    for (float& v : hx) v = dist_down(rng) * 3.0f;
+    ck(cudaMemcpy(d_x, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice), "h2d x");
+
+    // 1. Prefill wide GEMM parity (rows = 64): merged [64, 260] vs separate [64, 256] + [64, 4].
+    H::quantize_act_f32(d_x, d_act, max_rows, hc_dim, nullptr);
+    H::gemm_encoded(d_w_merged, d_act, d_y_merged, hc_dim, n_merged, max_rows, nullptr);
+    H::gemm_encoded(d_w_down, d_act, d_y_down, hc_dim, hc_lr, max_rows, nullptr);
+    H::gemm_encoded(d_w_inj, d_act, d_y_inj, hc_dim, hc, max_rows, nullptr);
+    ck(cudaDeviceSynchronize(), "sync layout prefill");
+
+    std::vector<float> hy_merged(static_cast<size_t>(max_rows) * n_merged);
+    std::vector<float> hy_down(static_cast<size_t>(max_rows) * hc_lr);
+    std::vector<float> hy_inj(static_cast<size_t>(max_rows) * hc);
+    ck(cudaMemcpy(hy_merged.data(), d_y_merged, hy_merged.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h ym");
+    ck(cudaMemcpy(hy_down.data(), d_y_down, hy_down.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h yd");
+    ck(cudaMemcpy(hy_inj.data(), d_y_inj, hy_inj.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h yi");
+
+    std::vector<float> merged_down_slice(hy_down.size()), merged_inj_slice(hy_inj.size());
+    for (int t = 0; t < max_rows; ++t) {
+        std::memcpy(merged_down_slice.data() + static_cast<size_t>(t) * hc_lr,
+                    hy_merged.data() + static_cast<size_t>(t) * n_merged,
+                    static_cast<size_t>(hc_lr) * sizeof(float));
+        std::memcpy(merged_inj_slice.data() + static_cast<size_t>(t) * hc,
+                    hy_merged.data() + static_cast<size_t>(t) * n_merged + hc_lr,
+                    static_cast<size_t>(hc) * sizeof(float));
+    }
+    const Metrics md_pre = compare_f32(merged_down_slice.data(), hy_down.data(), hy_down.size());
+    const Metrics mi_pre = compare_f32(merged_inj_slice.data(), hy_inj.data(), hy_inj.size());
+    std::printf("[hc_fp8] merged vs separate prefill n=%d: down rel=%.2e | inj rel=%.2e\n",
+                max_rows, md_pre.rel_l2, mi_pre.rel_l2);
+    expect(md_pre.cos_sim > 0.999999 && md_pre.rel_l2 < 1e-5, "merged vs separate prefill down parity");
+    expect(mi_pre.cos_sim > 0.999999 && mi_pre.rel_l2 < 1e-5, "merged vs separate prefill inject parity");
+
+    // 2. Decode PDL parity (rows = 1, 8): down_silu_encode_pdl on merged weights vs separate gemm_encoded.
+    for (int rows : {1, 8}) {
+        H::quantize_act_f32(d_x, d_act, rows, hc_dim, nullptr);
+        const bool ok_pdl = H::down_silu_encode_pdl(d_w_merged, d_act, d_lo_pdl, nullptr, d_inj_pdl,
+                                                    d_part, d_cnt, hc_dim, hc_lr, hc, true, rows, nullptr);
+        H::gemm_encoded(d_w_down, d_act, d_y_down, hc_dim, hc_lr, rows, nullptr);
+        H::gemm_encoded(d_w_inj, d_act, d_y_inj, hc_dim, hc, rows, nullptr);
+        ck(cudaDeviceSynchronize(), "sync layout decode");
+        expect(ok_pdl, "down_silu_encode_pdl launches on merged pair weights");
+
+        std::vector<float> got_lo(static_cast<size_t>(rows) * hc_lr);
+        std::vector<float> got_inj(static_cast<size_t>(rows) * hc);
+        std::vector<float> sep_down(static_cast<size_t>(rows) * hc_lr);
+        std::vector<float> sep_inj(static_cast<size_t>(rows) * hc);
+        ck(cudaMemcpy(got_lo.data(), d_lo_pdl, got_lo.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h lo_pdl");
+        ck(cudaMemcpy(got_inj.data(), d_inj_pdl, got_inj.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h inj_pdl");
+        ck(cudaMemcpy(sep_down.data(), d_y_down, sep_down.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h sep_d");
+        ck(cudaMemcpy(sep_inj.data(), d_y_inj, sep_inj.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h sep_i");
+
+        for (float& v : sep_down) {
+            const float u = v / static_cast<float>(hc);
+            v = u / (1.0f + std::exp(-u));
+        }
+        const Metrics md_dec = compare_f32(got_lo.data(), sep_down.data(), got_lo.size());
+        const Metrics mi_dec = compare_f32(got_inj.data(), sep_inj.data(), got_inj.size());
+        std::printf("[hc_fp8] merged PDL decode vs separate n=%d: lo rel=%.2e | inj rel=%.2e\n",
+                    rows, md_dec.rel_l2, mi_dec.rel_l2);
+        expect(md_dec.cos_sim > 0.99999 && md_dec.rel_l2 < 1e-4, "merged PDL decode lo parity");
+        expect(mi_dec.cos_sim > 0.99999 && mi_dec.rel_l2 < 1e-4, "merged PDL decode inject parity");
+    }
+
+    cudaFree(d_w_down);
+    cudaFree(d_w_inj);
+    cudaFree(d_w_merged);
+    cudaFree(d_act);
+    cudaFree(d_x);
+    cudaFree(d_y_down);
+    cudaFree(d_y_inj);
+    cudaFree(d_y_merged);
+    cudaFree(d_lo_pdl);
+    cudaFree(d_inj_pdl);
+    cudaFree(d_part);
+    cudaFree(d_cnt);
+}
+
 }  // namespace
 
 int main() {
@@ -540,6 +894,9 @@ int main() {
     }
     strata::poly::hc_fp8::warm();
     test_e4m3_conversion();
+    test_dequant_bf16();
+    test_norm_encode_no_xn_and_inv();
+    test_merged_down_inject_layout_parity();
     test_gemm_shapes();
     test_fused_decode_chain_and_graph();
     std::printf("hc_fp8_test: %d checks, %d failed\n", g_checks, g_failed);

@@ -2151,6 +2151,10 @@ protected:
                float (*fix)(float) = nullptr);
     Dev upload_as(const TensorInfo* t, const std::string& name, int64_t n_in, int64_t n_out, Want want,
                   float (*fix)(float));
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    Dev upload_hc_fp8_pair(const TensorInfo* t1, const std::string& name1, int64_t n_out1,
+                           const TensorInfo* t2, const std::string& name2, int64_t n_out2, int64_t n_in);
+#endif
     float global_scale(const TensorInfo& t) const;
     const TensorInfo* tensor(int il, const char* name) const;
     const TensorInfo* tensor_in(const Shards& source, int il, const char* name) const;
