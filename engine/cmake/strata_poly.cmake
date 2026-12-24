@@ -1183,6 +1183,15 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     add_test(NAME prefill_q8_gemm_test COMMAND prefill_q8_gemm_test)
     set_tests_properties(prefill_q8_gemm_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 
+    add_executable(prefill_q8_wide_tc_test src/poly/prefill_q8_wide_tc_test.cu)
+    target_include_directories(prefill_q8_wide_tc_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                               ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                                                               ${_strata_gpu_include_directories})
+    target_link_libraries(prefill_q8_wide_tc_test PRIVATE strata_poly_kernels ${_strata_poly_upstream_lib}
+                                                          ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+    add_test(NAME prefill_q8_wide_tc_test COMMAND prefill_q8_wide_tc_test)
+    set_tests_properties(prefill_q8_wide_tc_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
     # W2-B: FP8 HC rows, wide masked-MMA MMVQ, and Blackwell sm_120a MXFP8 routed experts tests
     add_executable(hc_fp8_test src/poly/hc_fp8_test.cu)
     target_include_directories(hc_fp8_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include

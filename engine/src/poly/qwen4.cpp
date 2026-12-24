@@ -1998,6 +1998,9 @@ void Qwen4::repack_q8_planes() {
     sync_st("q8_planes repack done");
     cudaFree(tmp);
     prefill_q8::warm_mmvq();
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    if (prefill_q8::q8p_wide_tc_enabled()) prefill_q8::warmup_wide_tc(device_);
+#endif
     if (repacked > 0) {
         std::fprintf(stderr,
                      "strata-poly: qwen4: repacked %zu Q8_0 dense tensors -> q8_planes in-place (%.1f MiB weights, "
@@ -9014,6 +9017,7 @@ void Qwen4::on_before_capture() {
     q4_seg_attn_warmup(device_);
 #if !defined(STRATA_USE_HIP)
     q4_qsa_v3_warmup(device_);
+    if (prefill_q8::q8p_wide_tc_enabled()) prefill_q8::warmup_wide_tc(device_);
 #endif
 #endif
     for (auto& p : basinkvs_) {
@@ -18542,15 +18546,25 @@ void Qwen4::moe_shared(const Layer& L, int il, int n) {
     static const int shexp_fused_mode = [] {
         const char* v = std::getenv("STRATA_POLY_SHEXP_FUSED");
         if (v && *v) return std::atoi(v);
-        return 1;  // 0=off, 1=default (ncols 4..16), 2=all ncols 1..16
+        return 1;  // 0=off, 1=default (ncols 4..16, or 4..64 with STRATA_POLY_Q8P_WIDE_TC=1), 2=all ncols from 1
     }();
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    const int shexp_fused_max_n = prefill_q8::q8p_wide_tc_enabled() ? 64 : 16;
+    // At eager n > 16, guard against dense_tc_ taking non-q8_planes sh_down and reading stale FP32 h_.
+    const bool sh_down_uses_dense_tc =
+        (n > 16) && dense_tc_ && !recording_ &&
+        dense_tc_->supported((int) L.sh_down.type, L.sh_down.n_in, L.sh_down.n_out, n);
+#else
+    const int shexp_fused_max_n = 16;
+    const bool sh_down_uses_dense_tc = false;
+#endif
     const bool can_shexp_fused =
-        shexp_fused_mode > 0 && q_down && xq_ && q8_ &&
+        shexp_fused_mode > 0 && q_down && !sh_down_uses_dense_tc && xq_ && q8_ &&
         L.sh_gate.p && L.sh_up.p &&
         L.sh_gate.type == prefill_q8::kTypeQ8Planes && L.sh_up.type == prefill_q8::kTypeQ8Planes &&
         L.sh_gate.n_in == n_embd_ && L.sh_up.n_in == n_embd_ &&
         L.sh_gate.n_out == n_ff_shexp_ && L.sh_up.n_out == n_ff_shexp_ &&
-        n >= (shexp_fused_mode >= 2 ? 1 : 4) && n <= 16;
+        n >= (shexp_fused_mode >= 2 ? 1 : 4) && n <= shexp_fused_max_n;
     if (can_shexp_fused &&
         prefill_q8::mmvq_swiglu_q8_1(L.sh_gate.p, L.sh_gate.scale, L.sh_up.p, L.sh_up.scale,
                                      xq_, q8_, n_embd_, n_ff_shexp_, n, clamp_shexp_[(size_t) il], st_)) {

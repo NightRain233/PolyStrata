@@ -59,6 +59,13 @@ bool q8_planes_enabled() noexcept;
 /// Test override for STRATA_POLY_Q8_PLANES: -1 = read env, 0 = force OFF, 1 = force ON.
 void q8_planes_override(int mode) noexcept;
 
+/// True when STRATA_POLY_Q8P_WIDE_TC opt-in wide COLS=32/64 q8_planes INT8 TC decode is enabled
+/// (default OFF; =1 on CUDA SM80+ lifts mmvq_multi and mmvq_swiglu_q8_1 ceilings from 16 to 64).
+bool q8p_wide_tc_enabled() noexcept;
+
+/// Test override for STRATA_POLY_Q8P_WIDE_TC: -1 = read env, 0 = force OFF, 1 = force ON.
+void q8p_wide_tc_override(int mode) noexcept;
+
 /// Pointer to the row-major FP16 scales plane inside a packed q8_planes buffer [rows x cols].
 inline const uint16_t* q8_planes_scales(const void* planes, int64_t rows, int64_t cols) noexcept {
     return reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(planes) +
@@ -76,8 +83,13 @@ struct DecodeMat {
 /// Pre-warms dynamic shared memory attributes for q8_planes decode kernels on an idle device (CUDA Graph capture safe).
 void warm_mmvq() noexcept;
 
+/// Pre-warms dynamic shared memory attributes for wide COLS=32/64 q8_planes INT8 TC decode kernels on `dev`
+/// (`dev < 0` uses the active CUDA device). Call before CUDA Graph capture so cudaFuncSetAttribute never runs inside capture.
+void warmup_wide_tc(int dev) noexcept;
+
 /// Multi-matrix fused q8_planes decode MMVQ (1..kMaxDecodeMats independent matrices sharing `x_q8_1`).
-/// `n_in` must be a multiple of 256; `ncols >= 1` (1..3 via warp DP4A, 4..16 via SM80+ INT8 TC, >16 chunked).
+/// `n_in` must be a multiple of 256; `ncols >= 1` (1..3 via warp DP4A, 4..16 or 4..64 with STRATA_POLY_Q8P_WIDE_TC=1
+/// via SM80+ INT8 TC, wider batches chunked).
 void mmvq_multi(const DecodeMat* mats, int n_mats, const void* x_q8_1, int n_in, int ncols, void* stream);
 
 /// Convenience wrapper for a single q8_planes matrix decode MMVQ.
