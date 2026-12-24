@@ -1007,6 +1007,10 @@ public:
     void save_rows(int64_t first, int64_t n, uint8_t* dst);
     /// Rows [first, first + n) out of what save_rows wrote for [from, from + count).
     void load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n);
+    /// Parse STRATA_POLY_PINNED_ROW_RING (0/unset/invalid = disabled; 1 = 64 MiB; N >= 16 = clamp(N, 16, 64) MiB).
+    static size_t parse_pinned_row_ring_env(const char* raw) noexcept;
+    /// Active per-half pinned staging ring size in bytes for CUDA save_rows()/load_rows() (0 when disabled).
+    static size_t pinned_row_ring_bytes() noexcept;
 
     const Stats& stats() const;
     virtual PleTableStats ple_table_stats() const {
@@ -3352,6 +3356,34 @@ protected:
     uint64_t host_min_free_bytes_ = uint64_t(2560) << 20;   ///< target free host RAM headroom for F2 shrink / mark_buffers
     HostReclaimHook host_reclaim_hook_;
     void copy_parallel(const uint8_t* from, uint8_t* to, size_t bytes) const;
+    struct RowCopySpan {
+        void* dev = nullptr;
+        size_t host_off = 0;
+        size_t bytes = 0;
+    };
+    struct InterleavedQ8Layer {
+        size_t k_code_off = 0;
+        size_t v_code_off = 0;
+        size_t k_scale_off = 0;
+        size_t v_scale_off = 0;
+    };
+    bool ensure_row_ring(size_t want_bytes);
+    void free_row_ring() noexcept;
+    bool save_spans_pinned(const std::vector<RowCopySpan>& spans, uint8_t* dst, size_t total_bytes,
+                           size_t stage_override = 0);
+    bool load_spans_pinned(const std::vector<RowCopySpan>& spans, const uint8_t* src, size_t total_bytes,
+                           size_t stage_override = 0);
+    bool save_q8_interleaved_pinned(const void* base_codes, const void* base_scales,
+                                    size_t kv_rs, size_t crow, size_t srow,
+                                    const std::vector<InterleavedQ8Layer>& layers,
+                                    int64_t first, int64_t n, uint8_t* dst,
+                                    size_t stage_override = 0);
+    bool load_q8_interleaved_pinned(void* base_codes, void* base_scales,
+                                    size_t kv_rs, size_t crow, size_t srow,
+                                    const std::vector<InterleavedQ8Layer>& layers,
+                                    const uint8_t* src, int64_t from, int64_t count,
+                                    int64_t first, int64_t n,
+                                    size_t stage_override = 0);
     void pack_card_state(const uint8_t* raw, uint8_t* dst) const;
     void save_raw_state(uint8_t* dst);
     void state_out(const uint8_t* from, uint8_t* to);
@@ -3620,6 +3652,7 @@ protected:
     friend struct SaveExtraOnlyTestAccess;
     friend struct BatchMtpChainTestAccess;
     friend struct MultiSeqBindTestAccess;
+    friend struct PinnedRowRingTestAccess;
     bool next_read_ = false;                      ///< a read whose layers' last calls may copy the next one's experts
     uint8_t* next_pin_[2] = {nullptr, nullptr};   ///< the gathered experts, as the staging buffer lays them out
     size_t next_pin_bytes_ = 0;
@@ -3991,6 +4024,12 @@ protected:
     StageKvCeiling kv_ceiling_card(int stage_idx, int64_t cap_tokens = -1) const;
     const Engine* stage_at(int stage) const;
     bool in_kv_reclaim_hook() const noexcept { return in_kv_reclaim_hook_; }
+
+    // Opt-in CUDA double-buffered pinned staging ring for save_rows()/load_rows() (STRATA_POLY_PINNED_ROW_RING).
+    void* row_ring_[2] = {nullptr, nullptr};
+    size_t row_ring_bytes_ = 0;
+    bool row_ring_failed_ = false;
+    size_t row_ring_stage_override_ = 0;
 
 private:
     struct KvReclaimScope;

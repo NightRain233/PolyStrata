@@ -184,6 +184,54 @@ struct WarmPinTestAccess {
 }
 #endif
 
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+namespace strata::poly {
+struct PinnedRowRingTestAccess {
+    using Span = Engine::RowCopySpan;
+    using InterleavedLayer = Engine::InterleavedQ8Layer;
+    static void set_stage_override(Engine& e, size_t bytes) noexcept {
+        e.row_ring_stage_override_ = bytes;
+    }
+    static bool has_ring(const Engine& e) noexcept {
+        return e.row_ring_[0] != nullptr && e.row_ring_[1] != nullptr && e.row_ring_bytes_ > 0;
+    }
+    static size_t ring_bytes(const Engine& e) noexcept {
+        return e.row_ring_bytes_;
+    }
+    static size_t qwen4_kv_rs(const Engine& e) noexcept {
+        const auto* q4 = dynamic_cast<const Qwen4*>(&e);
+        return q4 ? q4->kv_rs_ : 0u;
+    }
+    static bool save_spans(Engine& e, const std::vector<Span>& spans, uint8_t* dst,
+                           size_t total_bytes, size_t stage_override = 0) {
+        return e.save_spans_pinned(spans, dst, total_bytes, stage_override);
+    }
+    static bool load_spans(Engine& e, const std::vector<Span>& spans, const uint8_t* src,
+                           size_t total_bytes, size_t stage_override = 0) {
+        return e.load_spans_pinned(spans, src, total_bytes, stage_override);
+    }
+    static bool save_q8_interleaved(Engine& e, const void* base_codes, const void* base_scales,
+                                    size_t kv_rs, size_t crow, size_t srow,
+                                    const std::vector<InterleavedLayer>& layers,
+                                    int64_t first, int64_t n, uint8_t* dst,
+                                    size_t stage_override = 0) {
+        return e.save_q8_interleaved_pinned(base_codes, base_scales, kv_rs, crow, srow, layers,
+                                            first, n, dst, stage_override);
+    }
+    static bool load_q8_interleaved(Engine& e, void* base_codes, void* base_scales,
+                                    size_t kv_rs, size_t crow, size_t srow,
+                                    const std::vector<InterleavedLayer>& layers,
+                                    const uint8_t* src, int64_t from, int64_t count,
+                                    int64_t first, int64_t n,
+                                    size_t stage_override = 0) {
+        return e.load_q8_interleaved_pinned(base_codes, base_scales, kv_rs, crow, srow, layers,
+                                            src, from, count, first, n, stage_override);
+    }
+};
+}  // namespace strata::poly
+#endif
+
 namespace {
 
 using namespace strata::poly;
@@ -1561,6 +1609,490 @@ struct Qwen4RaceTestAccess {
     }
 };
 }  // namespace strata::poly
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+namespace {
+
+void test_cuda_pinned_row_ring_parity(const fs::path& qwen4_s128_path) {
+    // 1. Env var parsing & default-OFF checks.
+    bool env_parse_ok = false;
+    {
+        bool ok = true;
+        {
+            ScopedEnv e("STRATA_POLY_PINNED_ROW_RING", nullptr);
+            ok = ok && Engine::pinned_row_ring_bytes() == 0;
+        }
+        for (const char* bad : {"0", "", "   ", "-1", "-64", "abc", "16abc", "15", "2", "1.5"}) {
+            ScopedEnv e("STRATA_POLY_PINNED_ROW_RING", bad);
+            ok = ok && Engine::parse_pinned_row_ring_env(bad) == 0 && Engine::pinned_row_ring_bytes() == 0;
+        }
+        {
+            ScopedEnv e("STRATA_POLY_PINNED_ROW_RING", "1");
+            ok = ok && Engine::pinned_row_ring_bytes() == (size_t(64) << 20);
+        }
+        {
+            ScopedEnv e("STRATA_POLY_PINNED_ROW_RING", "16");
+            ok = ok && Engine::pinned_row_ring_bytes() == (size_t(16) << 20);
+        }
+        {
+            ScopedEnv e("STRATA_POLY_PINNED_ROW_RING", "32");
+            ok = ok && Engine::pinned_row_ring_bytes() == (size_t(32) << 20);
+        }
+        {
+            ScopedEnv e("STRATA_POLY_PINNED_ROW_RING", "64");
+            ok = ok && Engine::pinned_row_ring_bytes() == (size_t(64) << 20);
+        }
+        {
+            ScopedEnv e("STRATA_POLY_PINNED_ROW_RING", "128");
+            ok = ok && Engine::pinned_row_ring_bytes() == (size_t(64) << 20);
+        }
+        env_parse_ok = ok;
+    }
+    expect(env_parse_ok,
+           "CUDA pinned row ring: env parser disables invalid/zero values and clamps 1 / 16..64 MiB");
+
+    // 2. Direct multi-chunk save_spans_pinned / load_spans_pinned unit test (stage_override = 64 KiB, > 512 KiB
+    //    across 4 device spans including single span > 3x chunk, adjacent coalesced spans, zero-byte span, and gaps).
+    bool span_unit_ok = false;
+    try {
+        ScopedEnv no_cap("STRATA_GPU_EXPERTS", nullptr);
+        ScopedEnv ring_on("STRATA_POLY_PINNED_ROW_RING", "1");
+        Options o;
+        o.model = qwen4_s128_path.string();
+        o.max_context = 128;
+        o.prompt_batch = 64;
+        o.threads = 4;
+        o.graphs = false;
+        o.kv_grow = false;
+        o.kv_format = KvFmt::kQ8_0;
+        auto eng = Engine::open(o);
+
+        struct DevBuf {
+            void* p = nullptr;
+            ~DevBuf() {
+                if (p) cudaFree(p);
+            }
+        };
+        const size_t sz[4] = {
+            (size_t(192) << 10) + 73u,
+            (size_t(27) << 10) + 19u,
+            (size_t(145) << 10) + 511u,
+            (size_t(210) << 10) + 11u,
+        };
+        const size_t gap1 = (size_t(4) << 10) + 37u;
+        const size_t gap2 = 777u;
+        const size_t tail_gap = 123u;
+        const size_t off[4] = {
+            0u,
+            sz[0],
+            sz[0] + sz[1] + gap1,
+            sz[0] + sz[1] + gap1 + sz[2] + gap2,
+        };
+        const size_t total_buf_bytes = off[3] + sz[3] + tail_gap;
+        DevBuf dev[4];
+        bool alloc_ok = true;
+        for (int k = 0; k < 4; ++k) {
+            if (cudaMalloc(&dev[k].p, sz[k]) != cudaSuccess) alloc_ok = false;
+        }
+        std::vector<uint8_t> ref(total_buf_bytes, 0xA5u);
+        for (int k = 0; k < 4; ++k) {
+            for (size_t i = 0; i < sz[k]; ++i) {
+                ref[off[k] + i] = static_cast<uint8_t>(((i * 131u) ^ (i >> 5) ^ (size_t(k + 1) * 53u)) & 0xffu);
+            }
+            if (alloc_ok && cudaMemcpy(dev[k].p, ref.data() + off[k], sz[k], cudaMemcpyHostToDevice) != cudaSuccess)
+                alloc_ok = false;
+        }
+        std::vector<PinnedRowRingTestAccess::Span> spans = {
+            {dev[0].p, off[0], sz[0]},
+            {dev[1].p, off[1], sz[1]},
+            {dev[1].p, off[1] + sz[1], 0u},
+            {dev[2].p, off[2], sz[2]},
+            {dev[3].p, off[3], sz[3]},
+        };
+        constexpr size_t kStageOverride = size_t(64) << 10;
+        std::vector<uint8_t> got(total_buf_bytes, 0x5Au);
+        const bool saved = alloc_ok &&
+                           PinnedRowRingTestAccess::save_spans(*eng, spans, got.data(), total_buf_bytes, kStageOverride);
+        bool save_exact = saved && PinnedRowRingTestAccess::has_ring(*eng);
+        for (int k = 0; k < 4 && save_exact; ++k) {
+            if (std::memcmp(got.data() + off[k], ref.data() + off[k], sz[k]) != 0) save_exact = false;
+        }
+        // Verify all gap bytes in destination stayed untouched (0x5A).
+        auto check_gap = [&](size_t g0, size_t len) {
+            for (size_t i = 0; i < len; ++i) {
+                if (got[g0 + i] != 0x5Au) return false;
+            }
+            return true;
+        };
+        save_exact = save_exact && check_gap(off[1] + sz[1], gap1) &&
+                     check_gap(off[2] + sz[2], gap2) && check_gap(off[3] + sz[3], tail_gap);
+
+        // Overwrite device buffers with poison byte, restore through load_spans_pinned, verify bit-exact readback.
+        bool load_exact = save_exact;
+        for (int k = 0; k < 4 && load_exact; ++k) {
+            if (cudaMemset(dev[k].p, 0x33, sz[k]) != cudaSuccess) load_exact = false;
+        }
+        if (load_exact) {
+            load_exact = PinnedRowRingTestAccess::load_spans(*eng, spans, ref.data(), total_buf_bytes, kStageOverride);
+        }
+        for (int k = 0; k < 4 && load_exact; ++k) {
+            std::vector<uint8_t> rb(sz[k], 0u);
+            if (cudaMemcpy(rb.data(), dev[k].p, sz[k], cudaMemcpyDeviceToHost) != cudaSuccess) load_exact = false;
+            else if (std::memcmp(rb.data(), ref.data() + off[k], sz[k]) != 0) load_exact = false;
+        }
+
+        // Verify null host buffer is rejected even for empty/0-byte spans.
+        const std::vector<PinnedRowRingTestAccess::Span> empty_spans;
+        const bool null_rejected =
+            !PinnedRowRingTestAccess::save_spans(*eng, empty_spans, nullptr, 0, kStageOverride) &&
+            !PinnedRowRingTestAccess::load_spans(*eng, empty_spans, nullptr, 0, kStageOverride);
+
+        // Verify shrink_host_ram() releases the ring and a later save lazily reallocates and remains bit-exact.
+        bool shrink_rebind_ok = load_exact && null_rejected;
+        if (shrink_rebind_ok) {
+            const size_t freed = eng->shrink_host_ram(SIZE_MAX);
+            shrink_rebind_ok = freed >= 2u * kStageOverride && !PinnedRowRingTestAccess::has_ring(*eng);
+            std::fill(got.begin(), got.end(), 0x5Au);
+            shrink_rebind_ok = shrink_rebind_ok &&
+                               PinnedRowRingTestAccess::save_spans(*eng, spans, got.data(), total_buf_bytes,
+                                                                   kStageOverride) &&
+                               PinnedRowRingTestAccess::has_ring(*eng);
+            for (int k = 0; k < 4 && shrink_rebind_ok; ++k) {
+                if (std::memcmp(got.data() + off[k], ref.data() + off[k], sz[k]) != 0) shrink_rebind_ok = false;
+            }
+        }
+
+        // Direct multi-layer (3 interleaved layers) save_q8_interleaved_pinned / load_q8_interleaved_pinned
+        // unit test exercising multi-chunk double buffering AND non-zero from/first partial slice restore.
+        bool interleaved_3l_ok = shrink_rebind_ok;
+        if (interleaved_3l_ok) {
+            constexpr size_t kLayers = 3u, kCrow = 256u, kSrow = 16u;
+            constexpr size_t kKvRs = kLayers * 2u * kCrow;
+            constexpr size_t kPs = kLayers * 2u * kSrow;
+            constexpr int64_t kRows = 150;
+            constexpr size_t kIlStage = size_t(16) << 10;
+            DevBuf d_codes, d_scales;
+            interleaved_3l_ok =
+                cudaMalloc(&d_codes.p, (size_t) kRows * kKvRs) == cudaSuccess &&
+                cudaMalloc(&d_scales.p, (size_t) kRows * kPs) == cudaSuccess;
+            std::vector<uint8_t> h_codes((size_t) kRows * kKvRs), h_scales((size_t) kRows * kPs);
+            for (size_t i = 0; i < h_codes.size(); ++i) h_codes[i] = static_cast<uint8_t>((i * 73u + 11u) & 0xffu);
+            for (size_t i = 0; i < h_scales.size(); ++i) h_scales[i] = static_cast<uint8_t>((i * 41u + 3u) & 0xffu);
+            if (interleaved_3l_ok) {
+                interleaved_3l_ok =
+                    cudaMemcpy(d_codes.p, h_codes.data(), h_codes.size(), cudaMemcpyHostToDevice) == cudaSuccess &&
+                    cudaMemcpy(d_scales.p, h_scales.data(), h_scales.size(), cudaMemcpyHostToDevice) == cudaSuccess;
+            }
+            std::vector<PinnedRowRingTestAccess::InterleavedLayer> layers;
+            for (size_t li = 0; li < kLayers; ++li) {
+                layers.push_back({li * 2u * kCrow, li * 2u * kCrow + kCrow,
+                                  li * 2u * kSrow, li * 2u * kSrow + kSrow});
+            }
+            // Build golden de-interleaved full [0, kRows) and partial [13, 103) layouts on host.
+            auto make_deinterleaved = [&](int64_t first, int64_t n) {
+                std::vector<uint8_t> out((size_t) n * (kKvRs + kPs), 0u);
+                size_t p = 0;
+                for (size_t li = 0; li < kLayers; ++li) {
+                    const auto& L = layers[li];
+                    for (int64_t r = 0; r < n; ++r) {
+                        std::memcpy(out.data() + p, h_codes.data() + (size_t) (first + r) * kKvRs + L.k_code_off, kCrow);
+                        p += kCrow;
+                    }
+                    for (int64_t r = 0; r < n; ++r) {
+                        std::memcpy(out.data() + p, h_scales.data() + (size_t) (first + r) * kPs + L.k_scale_off, kSrow);
+                        p += kSrow;
+                    }
+                    for (int64_t r = 0; r < n; ++r) {
+                        std::memcpy(out.data() + p, h_codes.data() + (size_t) (first + r) * kKvRs + L.v_code_off, kCrow);
+                        p += kCrow;
+                    }
+                    for (int64_t r = 0; r < n; ++r) {
+                        std::memcpy(out.data() + p, h_scales.data() + (size_t) (first + r) * kPs + L.v_scale_off, kSrow);
+                        p += kSrow;
+                    }
+                }
+                return out;
+            };
+            const std::vector<uint8_t> exp_full = make_deinterleaved(0, kRows);
+            const std::vector<uint8_t> exp_part = make_deinterleaved(13, 90);
+            std::vector<uint8_t> got_full(exp_full.size(), 0x5Au), got_part(exp_part.size(), 0x5Au);
+            interleaved_3l_ok =
+                interleaved_3l_ok &&
+                PinnedRowRingTestAccess::save_q8_interleaved(*eng, d_codes.p, d_scales.p, kKvRs, kCrow, kSrow,
+                                                             layers, 0, kRows, got_full.data(), kIlStage) &&
+                std::memcmp(got_full.data(), exp_full.data(), exp_full.size()) == 0 &&
+                PinnedRowRingTestAccess::save_q8_interleaved(*eng, d_codes.p, d_scales.p, kKvRs, kCrow, kSrow,
+                                                             layers, 13, 90, got_part.data(), kIlStage) &&
+                std::memcmp(got_part.data(), exp_part.data(), exp_part.size()) == 0;
+            // Poison device, restore full [0, kRows), then poison [29, 76) and restore from partial [from=13, count=90, first=29, n=47].
+            if (interleaved_3l_ok) {
+                interleaved_3l_ok =
+                    cudaMemset(d_codes.p, 0x33, h_codes.size()) == cudaSuccess &&
+                    cudaMemset(d_scales.p, 0x33, h_scales.size()) == cudaSuccess &&
+                    PinnedRowRingTestAccess::load_q8_interleaved(*eng, d_codes.p, d_scales.p, kKvRs, kCrow, kSrow,
+                                                                 layers, exp_full.data(), 0, kRows, 0, kRows, kIlStage) &&
+                    cudaMemset((uint8_t*) d_codes.p + 29u * kKvRs, 0x77, 47u * kKvRs) == cudaSuccess &&
+                    cudaMemset((uint8_t*) d_scales.p + 29u * kPs, 0x77, 47u * kPs) == cudaSuccess &&
+                    PinnedRowRingTestAccess::load_q8_interleaved(*eng, d_codes.p, d_scales.p, kKvRs, kCrow, kSrow,
+                                                                 layers, exp_part.data(), 13, 90, 29, 47, kIlStage);
+            }
+            if (interleaved_3l_ok) {
+                std::vector<uint8_t> rb_c(h_codes.size(), 0u), rb_s(h_scales.size(), 0u);
+                interleaved_3l_ok =
+                    cudaMemcpy(rb_c.data(), d_codes.p, h_codes.size(), cudaMemcpyDeviceToHost) == cudaSuccess &&
+                    cudaMemcpy(rb_s.data(), d_scales.p, h_scales.size(), cudaMemcpyDeviceToHost) == cudaSuccess &&
+                    std::memcmp(rb_c.data(), h_codes.data(), h_codes.size()) == 0 &&
+                    std::memcmp(rb_s.data(), h_scales.data(), h_scales.size()) == 0;
+            }
+        }
+        span_unit_ok = interleaved_3l_ok;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "  CUDA pinned row ring span unit test threw: %s\n", e.what());
+    }
+    expect(span_unit_ok,
+           "CUDA pinned row ring: save/load spans + 3-layer interleaved Q8 multi-chunk (gaps, from!=0, null guard, shrink) bit-exact");
+
+    // 3. End-to-end Qwen4 synthetic parity for KvFmt::kQ8_0 (interleaved kv_rs_ > 0), KvFmt::kFp16 (kv_rs_ == 0),
+    //    and (on SM80+) KvFmt::kNvfp4 (kv_rs_ == 0) with STRATA_POLY_COMPACT_IDX_SAVE=0/1 and CUDA idx_pool_fp16.
+    int dev = 0, major = 0;
+    const bool sm80_ok = cudaGetDevice(&dev) == cudaSuccess &&
+                         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                         major >= 8;
+    struct Case {
+        KvFmt fmt;
+        const char* name;
+        bool compact_idx;
+        bool idx_f16;
+    };
+    std::vector<Case> cases = {
+        {KvFmt::kQ8_0, "q8_0", false, false},
+        {KvFmt::kQ8_0, "q8_0", true, false},
+        {KvFmt::kQ8_0, "q8_0", true, true},
+        {KvFmt::kFp16, "fp16", false, false},
+        {KvFmt::kFp16, "fp16", true, false},
+    };
+    if (sm80_ok) {
+        cases.push_back({KvFmt::kNvfp4, "nvfp4", false, false});
+        cases.push_back({KvFmt::kNvfp4, "nvfp4", true, false});
+        cases.push_back({KvFmt::kNvfp4, "nvfp4", true, true});
+    }
+
+    struct RingIdxF16Guard {
+        explicit RingIdxF16Guard(int mode) { Qwen4::cuda_idx_pool_fp16_override(mode); }
+        ~RingIdxF16Guard() { Qwen4::cuda_idx_pool_fp16_override(-1); }
+    };
+
+    std::vector<int32_t> prompt(64), alt_prompt(64);
+    for (int i = 0; i < 64; ++i) {
+        prompt[(size_t) i] = (i * 7 + 3) % 64;
+        alt_prompt[(size_t) i] = (i * 13 + 29) % 64;
+    }
+    const int seq0 = 0;
+    const int32_t dec_tok = 19;
+
+    for (const Case& c : cases) {
+        bool case_ok = false;
+        try {
+            ScopedEnv no_cap("STRATA_GPU_EXPERTS", nullptr);
+            ScopedEnv env_cidx("STRATA_POLY_COMPACT_IDX_SAVE", c.compact_idx ? "1" : "0");
+            ScopedEnv env_ring_off("STRATA_POLY_PINNED_ROW_RING", "0");
+            RingIdxF16Guard idx_f16_guard(c.idx_f16 ? 1 : 0);
+
+            Options o;
+            o.model = qwen4_s128_path.string();
+            o.max_context = 128;
+            o.prompt_batch = 64;
+            o.batch = 1;
+            o.threads = 4;
+            o.graphs = false;
+            o.kv_grow = false;
+            o.kv_format = c.fmt;
+            auto eng = Engine::open(o);
+
+            const size_t kv_rs = PinnedRowRingTestAccess::qwen4_kv_rs(*eng);
+            const bool kv_rs_ok = (c.fmt == KvFmt::kQ8_0) ? (kv_rs > 0) : (kv_rs == 0);
+            const std::string tag0 = eng->row_format_tag();
+            const size_t rb0 = eng->row_bytes();
+            const bool expect_compact = c.compact_idx && !c.idx_f16;
+            const bool tag_ok = (tag0.find("cidx1") != std::string::npos) == expect_compact;
+            // Verify compact_idx_save_ is latched per-instance and immutable after Engine::open().
+            bool latch_ok = false;
+            {
+                ScopedEnv flip("STRATA_POLY_COMPACT_IDX_SAVE", c.compact_idx ? "0" : "1");
+                latch_ok = eng->row_format_tag() == tag0 && eng->row_bytes() == rb0;
+            }
+            // Force 4 KiB stage chunks so 64 synthetic rows span ~10-17 double-buffered chunks.
+            PinnedRowRingTestAccess::set_stage_override(*eng, 4096u);
+
+            eng->eval(prompt.data(), (int) prompt.size(), false);
+            std::vector<uint8_t> state_ref(eng->state_bytes());
+            eng->save_state(state_ref.data());
+
+            const size_t full_bytes = 64u * eng->row_bytes();
+            std::vector<uint8_t> rows_legacy(full_bytes, 0xCCu);
+            std::vector<uint8_t> rows_ring(full_bytes, 0xDDu);
+            eng->save_rows(0, 64, rows_legacy.data());
+            const bool legacy_no_ring = !PinnedRowRingTestAccess::has_ring(*eng);
+
+            {
+                ScopedEnv env_ring_on("STRATA_POLY_PINNED_ROW_RING", "1");
+                eng->save_rows(0, 64, rows_ring.data());
+            }
+            const bool ring_allocated = PinnedRowRingTestAccess::has_ring(*eng);
+            const bool full_save_exact = std::memcmp(rows_legacy.data(), rows_ring.data(), full_bytes) == 0;
+
+            // Partial-range non-block-aligned save parity (first=7, n=45).
+            const size_t part_bytes = 45u * eng->row_bytes();
+            std::vector<uint8_t> part_legacy(part_bytes, 0x11u), part_ring(part_bytes, 0x22u);
+            eng->save_rows(7, 45, part_legacy.data());
+            {
+                ScopedEnv env_ring_on("STRATA_POLY_PINNED_ROW_RING", "1");
+                eng->save_rows(7, 45, part_ring.data());
+            }
+            const bool part_save_exact = std::memcmp(part_legacy.data(), part_ring.data(), part_bytes) == 0;
+
+            // Pure-zero compact idx_pool slice (first=0, n=2 <= idx_block - 1 = 3).
+            const size_t tiny_bytes = 2u * eng->row_bytes();
+            std::vector<uint8_t> tiny_legacy(tiny_bytes, 0x77u), tiny_ring(tiny_bytes, 0x77u);
+            eng->save_rows(0, 2, tiny_legacy.data());
+            {
+                ScopedEnv env_ring_on("STRATA_POLY_PINNED_ROW_RING", "1");
+                eng->save_rows(0, 2, tiny_ring.data());
+            }
+            bool tiny_save_exact = std::memcmp(tiny_legacy.data(), tiny_ring.data(), tiny_bytes) == 0;
+            if (tiny_save_exact && expect_compact) {
+                // Synthetic Qwen4 has idx_dim=128, idx_block=4 -> 2 rows * (128/4)*4 = 256 trailing zero bytes.
+                constexpr size_t kCompactZeroTail = 2u * (128u / 4u) * sizeof(float);
+                if (tiny_bytes < kCompactZeroTail) tiny_save_exact = false;
+                for (size_t i = tiny_bytes - kCompactZeroTail; i < tiny_bytes && tiny_save_exact; ++i) {
+                    if (tiny_ring[i] != 0u) tiny_save_exact = false;
+                }
+            }
+
+            // Capture alt_prompt rows for targeted clobbering, plus reference continuation via legacy load_rows.
+            eng->reset();
+            eng->eval(alt_prompt.data(), (int) alt_prompt.size(), false);
+            std::vector<uint8_t> alt_rows(full_bytes, 0xAAu);
+            eng->save_rows(0, 64, alt_rows.data());
+            eng->reset();
+            eng->load_rows(rows_legacy.data(), 0, 64, 0, 64);
+            eng->load_state(state_ref.data(), 64);
+            eng->step(&seq0, &dec_tok, 1);
+            const std::vector<float> ref_logits(eng->logits_of(0), eng->logits_of(0) + eng->n_vocab());
+            bool ref_finite = !ref_logits.empty();
+            for (float x : ref_logits) ref_finite = ref_finite && std::isfinite(x);
+
+            // Full pinned-ring restore after clobbering VRAM with alt_prompt.
+            eng->reset();
+            eng->eval(alt_prompt.data(), (int) alt_prompt.size(), false);
+            eng->reset();
+            {
+                ScopedEnv env_ring_on("STRATA_POLY_PINNED_ROW_RING", "1");
+                eng->load_rows(rows_ring.data(), 0, 64, 0, 64);
+            }
+            eng->load_state(state_ref.data(), 64);
+            std::vector<uint8_t> rows_after_load(full_bytes, 0xEEu);
+            eng->save_rows(0, 64, rows_after_load.data());
+            const bool full_load_bytes_exact = std::memcmp(rows_after_load.data(), rows_legacy.data(), full_bytes) == 0;
+            eng->step(&seq0, &dec_tok, 1);
+            float max_abs_full = 0.0f;
+            bool full_finite = ref_finite;
+            for (int v = 0; v < eng->n_vocab(); ++v) {
+                const float lv = eng->logits_of(0)[v];
+                full_finite = full_finite && std::isfinite(lv);
+                max_abs_full = std::max(max_abs_full, std::fabs(lv - ref_logits[(size_t) v]));
+            }
+            const bool full_logits_exact =
+                full_finite && max_abs_full == 0.0f &&
+                std::memcmp(eng->logits_of(0), ref_logits.data(), (size_t) eng->n_vocab() * sizeof(float)) == 0;
+
+            // Split partial-slice pinned-ring restore ([0, 21) then [21, 64) from [0, 64)) after clobbering VRAM.
+            eng->reset();
+            eng->eval(alt_prompt.data(), (int) alt_prompt.size(), false);
+            eng->reset();
+            {
+                ScopedEnv env_ring_on("STRATA_POLY_PINNED_ROW_RING", "1");
+                eng->load_rows(rows_ring.data(), 0, 64, 0, 21);
+                eng->load_rows(rows_ring.data(), 0, 64, 21, 43);
+            }
+            eng->load_state(state_ref.data(), 64);
+            std::vector<uint8_t> rows_after_split(full_bytes, 0xFFu);
+            eng->save_rows(0, 64, rows_after_split.data());
+            const bool split_load_bytes_exact = std::memcmp(rows_after_split.data(), rows_legacy.data(), full_bytes) == 0;
+            eng->step(&seq0, &dec_tok, 1);
+            float max_abs_split = 0.0f;
+            bool split_finite = ref_finite;
+            for (int v = 0; v < eng->n_vocab(); ++v) {
+                const float lv = eng->logits_of(0)[v];
+                split_finite = split_finite && std::isfinite(lv);
+                max_abs_split = std::max(max_abs_split, std::fabs(lv - ref_logits[(size_t) v]));
+            }
+            const bool split_logits_exact =
+                split_finite && max_abs_split == 0.0f &&
+                std::memcmp(eng->logits_of(0), ref_logits.data(), (size_t) eng->n_vocab() * sizeof(float)) == 0;
+
+            // Non-zero from!=0 partial-slice restore (from=7, count=45, first=11, n=20) + pure-zero tiny slice load.
+            eng->reset();
+            eng->load_rows(rows_legacy.data(), 0, 64, 0, 64);
+            eng->load_rows(alt_rows.data(), 0, 64, 11, 20);
+            eng->load_rows(alt_rows.data(), 0, 64, 0, 2);
+            std::vector<uint8_t> rows_clobbered(full_bytes, 0u);
+            eng->save_rows(0, 64, rows_clobbered.data());
+            const bool clobber_changed = std::memcmp(rows_clobbered.data(), rows_legacy.data(), full_bytes) != 0;
+            {
+                ScopedEnv env_ring_on("STRATA_POLY_PINNED_ROW_RING", "1");
+                eng->load_rows(part_ring.data(), 7, 45, 11, 20);
+                eng->load_rows(tiny_ring.data(), 0, 2, 0, 2);
+            }
+            eng->load_state(state_ref.data(), 64);
+            std::vector<uint8_t> rows_after_from_nz(full_bytes, 0xBBu);
+            eng->save_rows(0, 64, rows_after_from_nz.data());
+            const bool from_nz_bytes_exact =
+                clobber_changed && std::memcmp(rows_after_from_nz.data(), rows_legacy.data(), full_bytes) == 0;
+            eng->step(&seq0, &dec_tok, 1);
+            float max_abs_from_nz = 0.0f;
+            bool from_nz_finite = ref_finite;
+            for (int v = 0; v < eng->n_vocab(); ++v) {
+                const float lv = eng->logits_of(0)[v];
+                from_nz_finite = from_nz_finite && std::isfinite(lv);
+                max_abs_from_nz = std::max(max_abs_from_nz, std::fabs(lv - ref_logits[(size_t) v]));
+            }
+            const bool from_nz_logits_exact =
+                from_nz_finite && max_abs_from_nz == 0.0f &&
+                std::memcmp(eng->logits_of(0), ref_logits.data(), (size_t) eng->n_vocab() * sizeof(float)) == 0;
+
+            case_ok = kv_rs_ok && tag_ok && latch_ok && legacy_no_ring && ring_allocated &&
+                      full_save_exact && part_save_exact && tiny_save_exact &&
+                      full_load_bytes_exact && full_logits_exact &&
+                      split_load_bytes_exact && split_logits_exact &&
+                      from_nz_bytes_exact && from_nz_logits_exact;
+            if (!case_ok) {
+                std::fprintf(stderr,
+                             "  CUDA pinned row ring %s compact=%d idx_f16=%d failed: kv_rs=%zu(ok=%d) tag=%d latch=%d "
+                             "legacy_no_ring=%d ring=%d save=%d part_save=%d tiny_save=%d load_bytes=%d "
+                             "logits=%d(%.3e) split_bytes=%d split_logits=%d(%.3e) from_nz=%d/%d(%.3e)\n",
+                             c.name, (int) c.compact_idx, (int) c.idx_f16, kv_rs, (int) kv_rs_ok, (int) tag_ok,
+                             (int) latch_ok, (int) legacy_no_ring, (int) ring_allocated, (int) full_save_exact,
+                             (int) part_save_exact, (int) tiny_save_exact, (int) full_load_bytes_exact,
+                             (int) full_logits_exact, max_abs_full, (int) split_load_bytes_exact,
+                             (int) split_logits_exact, max_abs_split, (int) from_nz_bytes_exact,
+                             (int) from_nz_logits_exact, max_abs_from_nz);
+            }
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  CUDA pinned row ring %s compact=%d idx_f16=%d threw: %s\n",
+                         c.name, (int) c.compact_idx, (int) c.idx_f16, e.what());
+        }
+        const std::string label = std::string("CUDA pinned row ring: Qwen4 ") + c.name +
+                                  (c.compact_idx ? " compact_idx=1" : " compact_idx=0") +
+                                  (c.idx_f16 ? " idx_f16=1" : "") +
+                                  " save_rows/load_rows/step bit-exact parity";
+        expect(case_ok, label.c_str());
+    }
+}
+
+}  // namespace
+#endif
 
 int main() {
     // 1. Cross-TU ABI layout parity & mismatch detection (#439, #448, #492).
@@ -8640,7 +9172,6 @@ int main() {
         expect(imrope_parity_ok, "Qwen4 metadata-only historical image IMRoPE parity matches full rows");
     }
 
-
     // 22. #841: normalize trailing singleton dimensions (e.g. [cols, rows, 1, 1] -> [cols, rows]) emitted by recent
     //     llama.cpp llama-quantize builds across Inkling-2-Mini, Qwen4 (incl. omitted vocab_size), and --ple-gguf.
     {
@@ -9096,6 +9627,16 @@ int main() {
         }
         expect(follow_573_ok, "#573: follow() dispatch_pair fences swap_st_ behind st_ via s->freed even when card_far_=false");
     }
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    // 26. Opt-in CUDA double-buffered pinned staging ring for save_rows() / load_rows() (STRATA_POLY_PINNED_ROW_RING).
+    {
+        const fs::path q4_ring_path = tmp.path / "qwen4_pinned_ring.gguf";
+        write_synthetic_qwen4_s128(q4_ring_path);
+        test_cuda_pinned_row_ring_parity(q4_ring_path);
+    }
+#endif
 
     std::printf("%d checks, %d failed\n", checks, failed);
     return failed ? 1 : 0;

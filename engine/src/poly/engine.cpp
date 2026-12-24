@@ -1848,6 +1848,7 @@ Engine::~Engine() {
     vpool_.clear();
     free_h_res();
     free_next_pin();
+    free_row_ring();
     if (vram_physical_owned_) {
         vram_physical_owned_ = false;
         if (vram_physical_owners().fetch_sub(1, std::memory_order_relaxed) == 1)
@@ -17994,6 +17995,579 @@ void Engine::load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t 
     if (next_) next_->load_rows(src + (size_t) count * card_row_bytes(), from, count, first, n);
 }
 
+size_t Engine::parse_pinned_row_ring_env(const char* raw) noexcept {
+    if (!raw) return 0;
+    const auto is_ws = [](char c) noexcept {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+    };
+    while (*raw && is_ws(*raw)) ++raw;
+    if (!*raw || *raw < '0' || *raw > '9') return 0;
+    errno = 0;
+    char* end = nullptr;
+    const long long val = std::strtoll(raw, &end, 10);
+    if (end == raw || errno == ERANGE) return 0;
+    while (*end && is_ws(*end)) ++end;
+    if (*end != '\0') return 0;
+    if (val == 1) return size_t(64) << 20;
+    if (val >= 16) return static_cast<size_t>(std::clamp<long long>(val, 16, 64)) << 20;
+    return 0;
+}
+
+size_t Engine::pinned_row_ring_bytes() noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    return parse_pinned_row_ring_env(std::getenv("STRATA_POLY_PINNED_ROW_RING"));
+#else
+    return 0;
+#endif
+}
+
+void Engine::free_row_ring() noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    for (int i = 0; i < 2; ++i) {
+        if (row_ring_[i]) {
+            if (cudaFreeHost(row_ring_[i]) != cudaSuccess) (void) cudaGetLastError();
+            row_ring_[i] = nullptr;
+        }
+    }
+    row_ring_bytes_ = 0;
+#endif
+}
+
+bool Engine::ensure_row_ring(size_t want_bytes) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    if (want_bytes == 0 || want_bytes > (SIZE_MAX / 4u) || row_ring_failed_) return false;
+    if (row_ring_[0] && row_ring_[1] && row_ring_bytes_ >= want_bytes) return true;
+    const size_t avail = ram_available();
+    const size_t existing = (row_ring_[0] ? row_ring_bytes_ : 0u) + (row_ring_[1] ? row_ring_bytes_ : 0u);
+    const size_t eff_avail = (avail <= SIZE_MAX - existing) ? (avail + existing) : SIZE_MAX;
+    if (eff_avail <= host_min_free_bytes_ || (eff_avail - host_min_free_bytes_) < 4u * want_bytes) return false;
+    free_row_ring();
+    void* p0 = nullptr;
+    void* p1 = nullptr;
+    if (cudaHostAlloc(&p0, want_bytes, cudaHostAllocDefault) != cudaSuccess) {
+        (void) cudaGetLastError();
+        row_ring_failed_ = true;
+        return false;
+    }
+    if (cudaHostAlloc(&p1, want_bytes, cudaHostAllocDefault) != cudaSuccess) {
+        (void) cudaGetLastError();
+        if (cudaFreeHost(p0) != cudaSuccess) (void) cudaGetLastError();
+        row_ring_failed_ = true;
+        return false;
+    }
+    row_ring_[0] = p0;
+    row_ring_[1] = p1;
+    row_ring_bytes_ = want_bytes;
+    return true;
+#else
+    (void) want_bytes;
+    return false;
+#endif
+}
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+namespace {
+
+struct RowRingOp {
+    void* dev = nullptr;
+    size_t host_off = 0;
+    size_t stage_off = 0;
+    size_t bytes = 0;
+};
+
+struct RowRingChunk {
+    size_t op_begin = 0;
+    size_t op_end = 0;
+};
+
+struct RowRingEventGuard {
+    cudaStream_t stream = nullptr;
+    cudaEvent_t ev[2] = {nullptr, nullptr};
+    bool need_sync_on_exit = false;
+    ~RowRingEventGuard() noexcept {
+        if (need_sync_on_exit && stream) {
+            if (cudaStreamSynchronize(stream) != cudaSuccess) (void) cudaGetLastError();
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (ev[i]) {
+                if (cudaEventDestroy(ev[i]) != cudaSuccess) (void) cudaGetLastError();
+                ev[i] = nullptr;
+            }
+        }
+    }
+};
+
+template <typename SpanVec>
+bool validate_row_ring_spans(const SpanVec& spans, size_t total_bytes, size_t& copy_bytes_out) noexcept {
+    size_t copy_bytes = 0;
+    for (const auto& sp : spans) {
+        if (sp.bytes == 0) continue;
+        if (!sp.dev || sp.host_off > total_bytes || sp.bytes > total_bytes - sp.host_off) return false;
+        if (sp.bytes > SIZE_MAX - copy_bytes) return false;
+        copy_bytes += sp.bytes;
+    }
+    copy_bytes_out = copy_bytes;
+    return true;
+}
+
+template <typename SpanVec>
+void pack_row_ring_chunks(const SpanVec& spans, size_t stage_bytes,
+                          std::vector<RowRingOp>& ops, std::vector<RowRingChunk>& chunks) {
+    ops.clear();
+    chunks.clear();
+    ops.reserve(spans.size() + 8);
+    size_t cur_off = 0;
+    size_t chunk_begin = 0;
+    for (const auto& sp : spans) {
+        if (sp.bytes == 0) continue;
+        size_t rem = sp.bytes;
+        size_t delta = 0;
+        while (rem > 0) {
+            if (cur_off == stage_bytes) {
+                chunks.push_back({chunk_begin, ops.size()});
+                chunk_begin = ops.size();
+                cur_off = 0;
+            }
+            const size_t take = std::min(rem, stage_bytes - cur_off);
+            ops.push_back({
+                static_cast<uint8_t*>(sp.dev) + delta,
+                sp.host_off + delta,
+                cur_off,
+                take,
+            });
+            cur_off += take;
+            delta += take;
+            rem -= take;
+        }
+    }
+    if (ops.size() > chunk_begin) {
+        chunks.push_back({chunk_begin, ops.size()});
+    }
+}
+
+template <typename Fn>
+void for_each_coalesced_run(const std::vector<RowRingOp>& ops, const RowRingChunk& ch, Fn&& fn) {
+    size_t i = ch.op_begin;
+    while (i < ch.op_end) {
+        const size_t base_stage = ops[i].stage_off;
+        const size_t base_host = ops[i].host_off;
+        size_t run = ops[i].bytes;
+        ++i;
+        while (i < ch.op_end &&
+               ops[i].stage_off == base_stage + run &&
+               ops[i].host_off == base_host + run) {
+            run += ops[i].bytes;
+            ++i;
+        }
+        fn(base_stage, base_host, run);
+    }
+}
+
+}  // namespace
+#endif
+
+bool Engine::save_spans_pinned(const std::vector<RowCopySpan>& spans, uint8_t* dst, size_t total_bytes,
+                               size_t stage_override) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    const size_t eff_override = stage_override > 0 ? stage_override : row_ring_stage_override_;
+    const size_t cfg_bytes = pinned_row_ring_bytes();
+    if (cfg_bytes == 0 && stage_override == 0) return false;
+    const size_t stage_bytes = eff_override > 0 ? eff_override : cfg_bytes;
+    if (stage_bytes == 0) return false;
+
+    size_t copy_bytes = 0;
+    if (!validate_row_ring_spans(spans, total_bytes, copy_bytes)) return false;
+    if (!st_ || !dst) return false;
+    if (copy_bytes == 0) return true;
+    if (eff_override == 0 && copy_bytes < (size_t(4) << 20)) return false;
+
+    OnCard here(device_, split_);
+    if (!ensure_row_ring(stage_bytes)) return false;
+
+    std::vector<RowRingOp> ops;
+    std::vector<RowRingChunk> chunks;
+    pack_row_ring_chunks(spans, stage_bytes, ops, chunks);
+    if (chunks.empty()) return true;
+
+    RowRingEventGuard guard;
+    guard.stream = cs(st_);
+    ck(cudaEventCreateWithFlags(&guard.ev[0], cudaEventDisableTiming), "save_spans_pinned event");
+    ck(cudaEventCreateWithFlags(&guard.ev[1], cudaEventDisableTiming), "save_spans_pinned event");
+
+    const auto issue_chunk = [&](size_t ci) {
+        const int b = (int) (ci & 1);
+        uint8_t* ring = static_cast<uint8_t*>(row_ring_[b]);
+        const RowRingChunk& ch = chunks[ci];
+        for (size_t i = ch.op_begin; i < ch.op_end; ++i) {
+            const RowRingOp& op = ops[i];
+            ck(cudaMemcpyAsync(ring + op.stage_off, op.dev, op.bytes, cudaMemcpyDeviceToHost, cs(st_)),
+               "save_spans_pinned d2h");
+        }
+        ck(cudaEventRecord(guard.ev[b], cs(st_)), "save_spans_pinned record");
+    };
+
+    guard.need_sync_on_exit = true;
+    issue_chunk(0);
+    for (size_t ci = 0; ci < chunks.size(); ++ci) {
+        const int b = (int) (ci & 1);
+        if (ci + 1 < chunks.size()) issue_chunk(ci + 1);
+        ck(cudaEventSynchronize(guard.ev[b]), "save_spans_pinned wait");
+        const uint8_t* ring = static_cast<const uint8_t*>(row_ring_[b]);
+        for_each_coalesced_run(ops, chunks[ci], [&](size_t base_stage, size_t base_host, size_t run) {
+            copy_parallel(ring + base_stage, dst + base_host, run);
+        });
+    }
+    guard.need_sync_on_exit = false;
+    return true;
+#else
+    (void) spans;
+    (void) dst;
+    (void) total_bytes;
+    (void) stage_override;
+    return false;
+#endif
+}
+
+bool Engine::load_spans_pinned(const std::vector<RowCopySpan>& spans, const uint8_t* src, size_t total_bytes,
+                               size_t stage_override) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    const size_t eff_override = stage_override > 0 ? stage_override : row_ring_stage_override_;
+    const size_t cfg_bytes = pinned_row_ring_bytes();
+    if (cfg_bytes == 0 && stage_override == 0) return false;
+    const size_t stage_bytes = eff_override > 0 ? eff_override : cfg_bytes;
+    if (stage_bytes == 0) return false;
+
+    size_t copy_bytes = 0;
+    if (!validate_row_ring_spans(spans, total_bytes, copy_bytes)) return false;
+    if (!st_ || !src) return false;
+    if (copy_bytes == 0) return true;
+    if (eff_override == 0 && copy_bytes < (size_t(4) << 20)) return false;
+
+    OnCard here(device_, split_);
+    if (!ensure_row_ring(stage_bytes)) return false;
+
+    std::vector<RowRingOp> ops;
+    std::vector<RowRingChunk> chunks;
+    pack_row_ring_chunks(spans, stage_bytes, ops, chunks);
+    if (chunks.empty()) return true;
+
+    RowRingEventGuard guard;
+    guard.stream = cs(st_);
+    ck(cudaEventCreateWithFlags(&guard.ev[0], cudaEventDisableTiming), "load_spans_pinned event");
+    ck(cudaEventCreateWithFlags(&guard.ev[1], cudaEventDisableTiming), "load_spans_pinned event");
+
+    bool inflight[2] = {false, false};
+    guard.need_sync_on_exit = true;
+    for (size_t ci = 0; ci < chunks.size(); ++ci) {
+        const int b = (int) (ci & 1);
+        if (inflight[b]) {
+            ck(cudaEventSynchronize(guard.ev[b]), "load_spans_pinned reuse");
+            inflight[b] = false;
+        }
+        uint8_t* ring = static_cast<uint8_t*>(row_ring_[b]);
+        for_each_coalesced_run(ops, chunks[ci], [&](size_t base_stage, size_t base_host, size_t run) {
+            copy_parallel(src + base_host, ring + base_stage, run);
+        });
+        const RowRingChunk& ch = chunks[ci];
+        for (size_t i = ch.op_begin; i < ch.op_end; ++i) {
+            const RowRingOp& op = ops[i];
+            ck(cudaMemcpyAsync(op.dev, ring + op.stage_off, op.bytes, cudaMemcpyHostToDevice, cs(st_)),
+               "load_spans_pinned h2d");
+        }
+        ck(cudaEventRecord(guard.ev[b], cs(st_)), "load_spans_pinned record");
+        inflight[b] = true;
+    }
+    sync_st("load_spans_pinned");
+    guard.need_sync_on_exit = false;
+    return true;
+#else
+    (void) spans;
+    (void) src;
+    (void) total_bytes;
+    (void) stage_override;
+    return false;
+#endif
+}
+
+bool Engine::save_q8_interleaved_pinned(const void* base_codes, const void* base_scales,
+                                        size_t kv_rs, size_t crow, size_t srow,
+                                        const std::vector<InterleavedQ8Layer>& layers,
+                                        int64_t first, int64_t n, uint8_t* dst,
+                                        size_t stage_override) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    const size_t eff_override = stage_override > 0 ? stage_override : row_ring_stage_override_;
+    const size_t cfg_bytes = pinned_row_ring_bytes();
+    if (cfg_bytes == 0 && stage_override == 0) return false;
+    const size_t stage_bytes = eff_override > 0 ? eff_override : cfg_bytes;
+    if (stage_bytes == 0 || !st_ || !dst || !base_codes || !base_scales) return false;
+    if (first < 0 || n <= 0 || layers.empty() || crow == 0 || srow == 0 || kv_rs == 0 || (kv_rs % 32u) != 0)
+        return false;
+
+    const size_t ps = (kv_rs / 32u) * sizeof(uint16_t);
+    if (ps == 0 || ps > SIZE_MAX - kv_rs) return false;
+    const size_t row_packed = kv_rs + ps;
+    const size_t n_u = static_cast<size_t>(n);
+    if (n_u > SIZE_MAX / row_packed) return false;
+    const size_t total_copy_bytes = n_u * row_packed;
+    if (eff_override == 0 && total_copy_bytes < (size_t(4) << 20)) return false;
+
+    if (crow > SIZE_MAX - srow) return false;
+    const size_t plane_pair = crow + srow;
+    if (plane_pair > SIZE_MAX / 2u || n_u > SIZE_MAX / (2u * plane_pair)) return false;
+    const size_t layer_stride = n_u * (2u * plane_pair);
+    if (layers.size() > SIZE_MAX / layer_stride) return false;
+
+    for (const InterleavedQ8Layer& L : layers) {
+        if (L.k_code_off > kv_rs || crow > kv_rs - L.k_code_off ||
+            L.v_code_off > kv_rs || crow > kv_rs - L.v_code_off ||
+            L.k_scale_off > ps || srow > ps - L.k_scale_off ||
+            L.v_scale_off > ps || srow > ps - L.v_scale_off) {
+            return false;
+        }
+    }
+
+    const size_t ring_need = std::max(stage_bytes, row_packed);
+    OnCard here(device_, split_);
+    if (!ensure_row_ring(ring_need)) return false;
+
+    const int64_t chunk_rows = std::max<int64_t>(1, static_cast<int64_t>(stage_bytes / row_packed));
+    const size_t n_chunks = static_cast<size_t>((n + chunk_rows - 1) / chunk_rows);
+
+    RowRingEventGuard guard;
+    guard.stream = cs(st_);
+    ck(cudaEventCreateWithFlags(&guard.ev[0], cudaEventDisableTiming), "save_q8_interleaved_pinned event");
+    ck(cudaEventCreateWithFlags(&guard.ev[1], cudaEventDisableTiming), "save_q8_interleaved_pinned event");
+
+    const uint8_t* dev_codes = static_cast<const uint8_t*>(base_codes);
+    const uint8_t* dev_scales = static_cast<const uint8_t*>(base_scales);
+    const auto issue_chunk = [&](size_t ci) {
+        const int b = static_cast<int>(ci & 1u);
+        const int64_t r0 = static_cast<int64_t>(ci) * chunk_rows;
+        const int64_t m = std::min<int64_t>(chunk_rows, n - r0);
+        const size_t c_bytes = static_cast<size_t>(m) * kv_rs;
+        const size_t s_bytes = static_cast<size_t>(m) * ps;
+        uint8_t* ring = static_cast<uint8_t*>(row_ring_[b]);
+        ck(cudaMemcpyAsync(ring, dev_codes + static_cast<size_t>(first + r0) * kv_rs, c_bytes,
+                           cudaMemcpyDeviceToHost, cs(st_)),
+           "save_q8_interleaved_pinned codes");
+        ck(cudaMemcpyAsync(ring + c_bytes, dev_scales + static_cast<size_t>(first + r0) * ps, s_bytes,
+                           cudaMemcpyDeviceToHost, cs(st_)),
+           "save_q8_interleaved_pinned scales");
+        ck(cudaEventRecord(guard.ev[b], cs(st_)), "save_q8_interleaved_pinned record");
+    };
+
+    const size_t ks_rel = n_u * crow;
+    const size_t vc_rel = n_u * plane_pair;
+    const size_t vs_rel = n_u * (plane_pair + crow);
+    const int n_threads = std::max(1, threads());
+
+    guard.need_sync_on_exit = true;
+    issue_chunk(0);
+    for (size_t ci = 0; ci < n_chunks; ++ci) {
+        const int b = static_cast<int>(ci & 1u);
+        if (ci + 1 < n_chunks) issue_chunk(ci + 1);
+        ck(cudaEventSynchronize(guard.ev[b]), "save_q8_interleaved_pinned wait");
+
+        const int64_t r0 = static_cast<int64_t>(ci) * chunk_rows;
+        const int64_t m = std::min<int64_t>(chunk_rows, n - r0);
+        const uint8_t* ring_c = static_cast<const uint8_t*>(row_ring_[b]);
+        const uint8_t* ring_s = ring_c + static_cast<size_t>(m) * kv_rs;
+        const int n_slices = static_cast<int>(std::min<int64_t>(m, n_threads));
+        const auto scatter = [&](int t) {
+            const int64_t rl = (m * t) / n_slices;
+            const int64_t rh = (m * (t + 1)) / n_slices;
+            constexpr int64_t kTile = 64;
+            for (int64_t rt = rl; rt < rh; rt += kTile) {
+                const int64_t re = std::min<int64_t>(rt + kTile, rh);
+                for (size_t li = 0; li < layers.size(); ++li) {
+                    const InterleavedQ8Layer& L = layers[li];
+                    uint8_t* lb = dst + li * layer_stride;
+                    uint8_t* d_kc = lb + static_cast<size_t>(r0 + rt) * crow;
+                    uint8_t* d_ks = lb + ks_rel + static_cast<size_t>(r0 + rt) * srow;
+                    uint8_t* d_vc = lb + vc_rel + static_cast<size_t>(r0 + rt) * crow;
+                    uint8_t* d_vs = lb + vs_rel + static_cast<size_t>(r0 + rt) * srow;
+                    for (int64_t r = rt; r < re; ++r) {
+                        const uint8_t* rc = ring_c + static_cast<size_t>(r) * kv_rs;
+                        const uint8_t* rs = ring_s + static_cast<size_t>(r) * ps;
+                        std::memcpy(d_kc, rc + L.k_code_off, crow);
+                        d_kc += crow;
+                        std::memcpy(d_ks, rs + L.k_scale_off, srow);
+                        d_ks += srow;
+                        std::memcpy(d_vc, rc + L.v_code_off, crow);
+                        d_vc += crow;
+                        std::memcpy(d_vs, rs + L.v_scale_off, srow);
+                        d_vs += srow;
+                    }
+                }
+            }
+        };
+        if (workers_ && n_slices > 1) workers_->run(n_slices, scatter);
+        else scatter(0);
+    }
+    guard.need_sync_on_exit = false;
+    return true;
+#else
+    (void) base_codes;
+    (void) base_scales;
+    (void) kv_rs;
+    (void) crow;
+    (void) srow;
+    (void) layers;
+    (void) first;
+    (void) n;
+    (void) dst;
+    (void) stage_override;
+    return false;
+#endif
+}
+
+bool Engine::load_q8_interleaved_pinned(void* base_codes, void* base_scales,
+                                        size_t kv_rs, size_t crow, size_t srow,
+                                        const std::vector<InterleavedQ8Layer>& layers,
+                                        const uint8_t* src, int64_t from, int64_t count,
+                                        int64_t first, int64_t n,
+                                        size_t stage_override) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    const size_t eff_override = stage_override > 0 ? stage_override : row_ring_stage_override_;
+    const size_t cfg_bytes = pinned_row_ring_bytes();
+    if (cfg_bytes == 0 && stage_override == 0) return false;
+    const size_t stage_bytes = eff_override > 0 ? eff_override : cfg_bytes;
+    if (stage_bytes == 0 || !st_ || !src || !base_codes || !base_scales) return false;
+    if (from < 0 || first < from || n <= 0 || count < n || first + n > from + count ||
+        layers.empty() || crow == 0 || srow == 0 || kv_rs == 0 || (kv_rs % 32u) != 0)
+        return false;
+
+    const size_t ps = (kv_rs / 32u) * sizeof(uint16_t);
+    if (ps == 0 || ps > SIZE_MAX - kv_rs) return false;
+    const size_t row_packed = kv_rs + ps;
+    const size_t n_u = static_cast<size_t>(n);
+    const size_t cnt_u = static_cast<size_t>(count);
+    if (n_u > SIZE_MAX / row_packed) return false;
+    const size_t total_copy_bytes = n_u * row_packed;
+    if (eff_override == 0 && total_copy_bytes < (size_t(4) << 20)) return false;
+
+    // H2D uploads full contiguous rows [0, kv_rs) and [0, ps), so verify exact full non-overlapping coverage.
+    if (crow > SIZE_MAX / 2u || srow > SIZE_MAX / 2u) return false;
+    if (layers.size() > SIZE_MAX / (2u * crow) || layers.size() * (2u * crow) != kv_rs) return false;
+    if (layers.size() > SIZE_MAX / (2u * srow) || layers.size() * (2u * srow) != ps) return false;
+    for (size_t li = 0; li < layers.size(); ++li) {
+        const InterleavedQ8Layer& L = layers[li];
+        if (L.k_code_off != li * (2u * crow) || L.v_code_off != li * (2u * crow) + crow ||
+            L.k_scale_off != li * (2u * srow) || L.v_scale_off != li * (2u * srow) + srow) {
+            return false;
+        }
+    }
+
+    if (crow > SIZE_MAX - srow) return false;
+    const size_t plane_pair = crow + srow;
+    if (plane_pair > SIZE_MAX / 2u || cnt_u > SIZE_MAX / (2u * plane_pair)) return false;
+    const size_t layer_stride = cnt_u * (2u * plane_pair);
+    if (layers.size() > SIZE_MAX / layer_stride) return false;
+
+    const size_t ring_need = std::max(stage_bytes, row_packed);
+    OnCard here(device_, split_);
+    if (!ensure_row_ring(ring_need)) return false;
+
+    const int64_t chunk_rows = std::max<int64_t>(1, static_cast<int64_t>(stage_bytes / row_packed));
+    const size_t n_chunks = static_cast<size_t>((n + chunk_rows - 1) / chunk_rows);
+
+    RowRingEventGuard guard;
+    guard.stream = cs(st_);
+    ck(cudaEventCreateWithFlags(&guard.ev[0], cudaEventDisableTiming), "load_q8_interleaved_pinned event");
+    ck(cudaEventCreateWithFlags(&guard.ev[1], cudaEventDisableTiming), "load_q8_interleaved_pinned event");
+
+    uint8_t* dev_codes = static_cast<uint8_t*>(base_codes);
+    uint8_t* dev_scales = static_cast<uint8_t*>(base_scales);
+    const size_t skip = static_cast<size_t>(first - from);
+    const size_t ks_rel = cnt_u * crow;
+    const size_t vc_rel = cnt_u * plane_pair;
+    const size_t vs_rel = cnt_u * (plane_pair + crow);
+    const int n_threads = std::max(1, threads());
+
+    bool inflight[2] = {false, false};
+    guard.need_sync_on_exit = true;
+    for (size_t ci = 0; ci < n_chunks; ++ci) {
+        const int b = static_cast<int>(ci & 1u);
+        if (inflight[b]) {
+            ck(cudaEventSynchronize(guard.ev[b]), "load_q8_interleaved_pinned reuse");
+            inflight[b] = false;
+        }
+        const int64_t r0 = static_cast<int64_t>(ci) * chunk_rows;
+        const int64_t m = std::min<int64_t>(chunk_rows, n - r0);
+        const size_t c_bytes = static_cast<size_t>(m) * kv_rs;
+        const size_t s_bytes = static_cast<size_t>(m) * ps;
+        uint8_t* ring_c = static_cast<uint8_t*>(row_ring_[b]);
+        uint8_t* ring_s = ring_c + c_bytes;
+
+        const int n_slices = static_cast<int>(std::min<int64_t>(m, n_threads));
+        const auto gather = [&](int t) {
+            const int64_t rl = (m * t) / n_slices;
+            const int64_t rh = (m * (t + 1)) / n_slices;
+            constexpr int64_t kTile = 64;
+            for (int64_t rt = rl; rt < rh; rt += kTile) {
+                const int64_t re = std::min<int64_t>(rt + kTile, rh);
+                for (size_t li = 0; li < layers.size(); ++li) {
+                    const InterleavedQ8Layer& L = layers[li];
+                    const uint8_t* lb = src + li * layer_stride;
+                    const uint8_t* s_kc = lb + (skip + static_cast<size_t>(r0 + rt)) * crow;
+                    const uint8_t* s_ks = lb + ks_rel + (skip + static_cast<size_t>(r0 + rt)) * srow;
+                    const uint8_t* s_vc = lb + vc_rel + (skip + static_cast<size_t>(r0 + rt)) * crow;
+                    const uint8_t* s_vs = lb + vs_rel + (skip + static_cast<size_t>(r0 + rt)) * srow;
+                    for (int64_t r = rt; r < re; ++r) {
+                        uint8_t* rc = ring_c + static_cast<size_t>(r) * kv_rs;
+                        uint8_t* rs = ring_s + static_cast<size_t>(r) * ps;
+                        std::memcpy(rc + L.k_code_off, s_kc, crow);
+                        s_kc += crow;
+                        std::memcpy(rs + L.k_scale_off, s_ks, srow);
+                        s_ks += srow;
+                        std::memcpy(rc + L.v_code_off, s_vc, crow);
+                        s_vc += crow;
+                        std::memcpy(rs + L.v_scale_off, s_vs, srow);
+                        s_vs += srow;
+                    }
+                }
+            }
+        };
+        if (workers_ && n_slices > 1) workers_->run(n_slices, gather);
+        else gather(0);
+
+        ck(cudaMemcpyAsync(dev_codes + static_cast<size_t>(first + r0) * kv_rs, ring_c, c_bytes,
+                           cudaMemcpyHostToDevice, cs(st_)),
+           "load_q8_interleaved_pinned codes");
+        ck(cudaMemcpyAsync(dev_scales + static_cast<size_t>(first + r0) * ps, ring_s, s_bytes,
+                           cudaMemcpyHostToDevice, cs(st_)),
+           "load_q8_interleaved_pinned scales");
+        ck(cudaEventRecord(guard.ev[b], cs(st_)), "load_q8_interleaved_pinned record");
+        inflight[b] = true;
+    }
+    sync_st("load_q8_interleaved_pinned");
+    guard.need_sync_on_exit = false;
+    return true;
+#else
+    (void) base_codes;
+    (void) base_scales;
+    (void) kv_rs;
+    (void) crow;
+    (void) srow;
+    (void) layers;
+    (void) src;
+    (void) from;
+    (void) count;
+    (void) first;
+    (void) n;
+    (void) stage_override;
+    return false;
+#endif
+}
+
 // The CPU reads an expert the card has only after an answer moves it out of the cache (follow() gives away the
 // slot of the least used one), and a page brought back while an answer is written costs that answer: with every
 // cached expert's pages dropped at load, LFM2.5's first short chat moved 624 of its 838 cached experts out and
@@ -18455,7 +19029,7 @@ size_t Engine::shrink_host_ram(size_t target_bytes) {
     drop_next_gather();
     if (!in_read_) {
         OnCard here(device_, split_);
-        if (!h_marks_.empty() || h_res_buf_.ptr) {
+        if (!h_marks_.empty() || h_res_buf_.ptr || row_ring_[0] || row_ring_[1]) {
             sync_st("host RAM shrink");
         }
         for (uint8_t* p : h_marks_) {
@@ -18474,6 +19048,12 @@ size_t Engine::shrink_host_ram(size_t target_bytes) {
                 if (next_pin_[k]) freed += next_pin_bytes_;
             }
             free_next_pin();
+        }
+        if (row_ring_[0] || row_ring_[1]) {
+            for (int k = 0; k < 2; ++k) {
+                if (row_ring_[k]) freed += row_ring_bytes_;
+            }
+            free_row_ring();
         }
 #if defined(STRATA_GPU_METAL)
         const size_t agg_b = agg_buffers_bytes();
