@@ -2430,6 +2430,54 @@ __global__ void moe_sum_vec4_kernel(const float4* __restrict__ x4, const float* 
     acc4[out_idx] = make_float4(a.x + s0, a.y + s1, a.z + s2, a.w + s3);
 }
 
+__global__ void moe_gather_add_kernel(const float* __restrict__ dx, const int32_t* __restrict__ tok_ids,
+                                      const int32_t* __restrict__ tok_off, const int32_t* __restrict__ row_idx,
+                                      const float* __restrict__ row_w, float* __restrict__ acc,
+                                      int n_embd, int n_tok) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= n_embd) return;
+    for (int i = blockIdx.y; i < n_tok; i += gridDim.y) {
+        const int p0 = __ldg(tok_off + i);
+        const int p1 = __ldg(tok_off + i + 1);
+        if (p0 >= p1) continue;
+        const size_t tok = static_cast<size_t>(__ldg(tok_ids + i));
+        float sum = 0.0f;
+        for (int p = p0; p < p1; ++p) {
+            const size_t r = static_cast<size_t>(__ldg(row_idx + p));
+            const float w = __ldg(row_w + p);
+            sum = fmaf(dx[r * static_cast<size_t>(n_embd) + c], w, sum);
+        }
+        acc[tok * static_cast<size_t>(n_embd) + c] += sum;
+    }
+}
+
+__global__ void moe_gather_add_vec4_kernel(const float4* __restrict__ dx4, const int32_t* __restrict__ tok_ids,
+                                           const int32_t* __restrict__ tok_off, const int32_t* __restrict__ row_idx,
+                                           const float* __restrict__ row_w, float4* __restrict__ acc4,
+                                           int n4, int n_tok) {
+    const int c4 = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c4 >= n4) return;
+    for (int i = blockIdx.y; i < n_tok; i += gridDim.y) {
+        const int p0 = __ldg(tok_off + i);
+        const int p1 = __ldg(tok_off + i + 1);
+        if (p0 >= p1) continue;
+        const size_t tok = static_cast<size_t>(__ldg(tok_ids + i));
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        for (int p = p0; p < p1; ++p) {
+            const size_t r = static_cast<size_t>(__ldg(row_idx + p));
+            const float w = __ldg(row_w + p);
+            const float4 xv = dx4[r * static_cast<size_t>(n4) + c4];
+            s0 = fmaf(xv.x, w, s0);
+            s1 = fmaf(xv.y, w, s1);
+            s2 = fmaf(xv.z, w, s2);
+            s3 = fmaf(xv.w, w, s3);
+        }
+        const size_t out_idx = tok * static_cast<size_t>(n4) + c4;
+        const float4 a = acc4[out_idx];
+        acc4[out_idx] = make_float4(a.x + s0, a.y + s1, a.z + s2, a.w + s3);
+    }
+}
+
 __global__ void add_bias_kernel(const float* __restrict__ b, float* __restrict__ acc, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) acc[size_t(blockIdx.y) * n + i] += b[i];
@@ -5615,6 +5663,26 @@ void moe_sum(const float* x, const float* w, float* acc, int n, int n_used, int 
         return;
     }
     moe_sum_kernel<<<dim3(grid(n, 256), rows), 256, 0, cs(stream)>>>(x, w, acc, n, n_used);
+}
+
+void moe_gather_add(const float* dx, const int32_t* tok_ids, const int32_t* tok_off,
+                    const int32_t* row_idx, const float* row_w, float* acc,
+                    int n_embd, int n_tok, int n_rows, int acc_rows, void* stream) {
+    if (n_embd <= 0 || n_tok <= 0 || n_rows <= 0) return;
+    if (acc_rows <= 0) throw std::invalid_argument("moe_gather_add: invalid acc_rows");
+    if (!dx || !tok_ids || !tok_off || !row_idx || !row_w || !acc)
+        throw std::invalid_argument("moe_gather_add: null pointer");
+    const int gy = std::min(n_tok, 65535);
+    if ((n_embd & 3) == 0 &&
+        ((reinterpret_cast<uintptr_t>(dx) | reinterpret_cast<uintptr_t>(acc)) & 15u) == 0u) {
+        const int n4 = n_embd >> 2;
+        moe_gather_add_vec4_kernel<<<dim3(grid(static_cast<size_t>(n4), 256), gy), 256, 0, cs(stream)>>>(
+            reinterpret_cast<const float4*>(dx), tok_ids, tok_off, row_idx, row_w,
+            reinterpret_cast<float4*>(acc), n4, n_tok);
+        return;
+    }
+    moe_gather_add_kernel<<<dim3(grid(static_cast<size_t>(n_embd), 256), gy), 256, 0, cs(stream)>>>(
+        dx, tok_ids, tok_off, row_idx, row_w, acc, n_embd, n_tok);
 }
 
 void add_bias(const float* b, float* acc, int n, int rows, void* stream) {

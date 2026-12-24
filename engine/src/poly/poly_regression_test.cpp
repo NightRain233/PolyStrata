@@ -9953,6 +9953,120 @@ int main(int argc, char** argv) {
     }
 #endif
 
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    // 28. CUDA/HIP moe_gather_add kernel parity: float4 fast path (n_embd=2048), scalar fallback (n_embd=259),
+    //     unaligned pointer fallback, empty range (p0 == p1), single/multi-row, non-contiguous tok_ids, zero-work.
+    if (!only_26) {
+        auto run_gather_case = [&](int n_embd, bool unaligned_dx, const char* label) -> bool {
+            const int acc_rows = 64;
+            // Unique non-contiguous token indices covering multi-row, single-row, and empty range (p0 == p1).
+            const std::vector<int32_t> h_tok_ids = {37, 2, 61, 0, 19, 44, 11, 53};
+            const std::vector<int> counts = {5, 1, 0, 8, 3, 0, 2, 4};
+            const int n_tok = static_cast<int>(h_tok_ids.size());
+            std::vector<int32_t> h_tok_off(static_cast<size_t>(n_tok + 1), 0);
+            int n_rows = 0;
+            for (int i = 0; i < n_tok; ++i) {
+                h_tok_off[static_cast<size_t>(i)] = n_rows;
+                n_rows += counts[static_cast<size_t>(i)];
+            }
+            h_tok_off[static_cast<size_t>(n_tok)] = n_rows;
+
+            std::mt19937 rng(20261224u + static_cast<uint32_t>(n_embd) + (unaligned_dx ? 7u : 0u));
+            std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+            std::vector<int32_t> h_row_idx(static_cast<size_t>(n_rows));
+            for (int r = 0; r < n_rows; ++r) h_row_idx[static_cast<size_t>(r)] = r;
+            std::shuffle(h_row_idx.begin(), h_row_idx.end(), rng);
+
+            std::vector<float> h_row_w(static_cast<size_t>(n_rows));
+            for (float& w : h_row_w) w = dist(rng);
+
+            const int dx_pad = unaligned_dx ? 1 : 0;
+            std::vector<float> h_dx(static_cast<size_t>(n_rows) * static_cast<size_t>(n_embd) +
+                                    static_cast<size_t>(dx_pad));
+            for (float& v : h_dx) v = dist(rng);
+
+            std::vector<float> h_acc_init(static_cast<size_t>(acc_rows) * static_cast<size_t>(n_embd));
+            for (float& v : h_acc_init) v = dist(rng);
+
+            // Scalar CPU reference
+            std::vector<float> h_ref = h_acc_init;
+            for (int i = 0; i < n_tok; ++i) {
+                const int p0 = h_tok_off[static_cast<size_t>(i)];
+                const int p1 = h_tok_off[static_cast<size_t>(i + 1)];
+                if (p0 >= p1) continue;
+                const size_t tok = static_cast<size_t>(h_tok_ids[static_cast<size_t>(i)]);
+                for (int c = 0; c < n_embd; ++c) {
+                    float sum = 0.0f;
+                    for (int p = p0; p < p1; ++p) {
+                        const size_t r = static_cast<size_t>(h_row_idx[static_cast<size_t>(p)]);
+                        sum = std::fmaf(h_dx[static_cast<size_t>(dx_pad) + r * static_cast<size_t>(n_embd) +
+                                             static_cast<size_t>(c)],
+                                        h_row_w[static_cast<size_t>(p)], sum);
+                    }
+                    h_ref[tok * static_cast<size_t>(n_embd) + static_cast<size_t>(c)] += sum;
+                }
+            }
+
+            float *d_dx = nullptr, *d_row_w = nullptr, *d_acc = nullptr;
+            int32_t *d_tok_ids = nullptr, *d_tok_off = nullptr, *d_row_idx = nullptr;
+            bool ok = true;
+            if (cudaMalloc(&d_dx, h_dx.size() * sizeof(float)) != cudaSuccess ||
+                cudaMalloc(&d_tok_ids, h_tok_ids.size() * sizeof(int32_t)) != cudaSuccess ||
+                cudaMalloc(&d_tok_off, h_tok_off.size() * sizeof(int32_t)) != cudaSuccess ||
+                cudaMalloc(&d_row_idx, h_row_idx.size() * sizeof(int32_t)) != cudaSuccess ||
+                cudaMalloc(&d_row_w, h_row_w.size() * sizeof(float)) != cudaSuccess ||
+                cudaMalloc(&d_acc, h_acc_init.size() * sizeof(float)) != cudaSuccess) {
+                ok = false;
+            }
+            if (ok) {
+                cudaMemcpy(d_dx, h_dx.data(), h_dx.size() * sizeof(float), cudaMemcpyHostToDevice);
+                cudaMemcpy(d_tok_ids, h_tok_ids.data(), h_tok_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+                cudaMemcpy(d_tok_off, h_tok_off.data(), h_tok_off.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+                cudaMemcpy(d_row_idx, h_row_idx.data(), h_row_idx.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+                cudaMemcpy(d_row_w, h_row_w.data(), h_row_w.size() * sizeof(float), cudaMemcpyHostToDevice);
+                cudaMemcpy(d_acc, h_acc_init.data(), h_acc_init.size() * sizeof(float), cudaMemcpyHostToDevice);
+
+                moe_gather_add(d_dx + dx_pad, d_tok_ids, d_tok_off, d_row_idx, d_row_w, d_acc,
+                               n_embd, n_tok, n_rows, acc_rows, nullptr);
+                // Zero-work calls must be no-ops leaving acc untouched.
+                moe_gather_add(d_dx + dx_pad, d_tok_ids, d_tok_off, d_row_idx, d_row_w, d_acc,
+                               n_embd, 0, n_rows, acc_rows, nullptr);
+                moe_gather_add(d_dx + dx_pad, d_tok_ids, d_tok_off, d_row_idx, d_row_w, d_acc,
+                               n_embd, n_tok, 0, acc_rows, nullptr);
+
+                if (cudaDeviceSynchronize() != cudaSuccess) {
+                    ok = false;
+                } else {
+                    std::vector<float> h_got(h_acc_init.size(), 0.0f);
+                    cudaMemcpy(h_got.data(), d_acc, h_got.size() * sizeof(float), cudaMemcpyDeviceToHost);
+                    float max_err = 0.0f;
+                    for (size_t idx = 0; idx < h_got.size(); ++idx) {
+                        max_err = std::max(max_err, std::fabs(h_got[idx] - h_ref[idx]));
+                    }
+                    if (!(max_err < 1e-5f)) {
+                        std::fprintf(stderr, "  moe_gather_add %s max_err=%.6g\n", label, max_err);
+                        ok = false;
+                    }
+                }
+            }
+            cudaFree(d_dx);
+            cudaFree(d_tok_ids);
+            cudaFree(d_tok_off);
+            cudaFree(d_row_idx);
+            cudaFree(d_row_w);
+            cudaFree(d_acc);
+            return ok;
+        };
+
+        expect(run_gather_case(2048, false, "vec4-2048"),
+               "moe_gather_add: float4 fast path (n_embd=2048) matches CPU reference");
+        expect(run_gather_case(259, false, "scalar-259"),
+               "moe_gather_add: scalar fallback (n_embd=259) matches CPU reference");
+        expect(run_gather_case(64, true, "unaligned-64"),
+               "moe_gather_add: unaligned pointer fallback matches CPU reference");
+    }
+#endif
+
     std::printf("%d checks, %d failed\n", checks, failed);
     return failed ? 1 : 0;
 }

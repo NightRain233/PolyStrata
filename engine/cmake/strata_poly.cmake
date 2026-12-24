@@ -1415,6 +1415,9 @@ if(STRATA_BUILD_TESTS)
   add_executable(poly_bulk_pin_mirror_test src/poly/bulk_pin_mirror_test.cpp)
   target_include_directories(poly_bulk_pin_mirror_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
   add_test(NAME poly_bulk_pin_mirror_test COMMAND poly_bulk_pin_mirror_test)
+  add_executable(poly_cuda_moe_agg_test src/poly/cuda_moe_agg_test.cpp)
+  target_include_directories(poly_cuda_moe_agg_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+  add_test(NAME poly_cuda_moe_agg_test COMMAND poly_cuda_moe_agg_test)
 endif()
 
 # Opt-in multi-arch compiler parallelism & Ninja GPU compile job pool (all default 0 / disabled).
