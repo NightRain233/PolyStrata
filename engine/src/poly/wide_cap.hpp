@@ -27,7 +27,8 @@
 
 namespace strata::poly {
 
-constexpr int kPartialWindowMax = 8;   ///< --partial-window: 0 (off) or 2 to this
+constexpr int kPartialWindowMax = 8;                        ///< --partial-window: 0 (off) or 2 to this
+inline constexpr int kApple9PartialAutoWindowSafeMax = 4;   ///< safe partial-cache auto-window upper bound on Apple9
 
 /// Parse STRATA_METAL_PARTIAL_AUTO_WINDOW:
 /// - nullptr, empty, non-digit characters (including spaces or signs), or value < 2 -> 0 (Default-OFF, legacy cap 2)
@@ -44,6 +45,21 @@ inline int parse_metal_partial_auto_window_env(const char* raw) noexcept {
     }
     if (val < 2) return 0;
     return val > kPartialWindowMax ? kPartialWindowMax : val;
+}
+
+/// Resolve the effective STRATA_METAL_PARTIAL_AUTO_WINDOW cap from the parsed env value,
+/// hardware generation, and partial-cache state.
+/// - env_cap < 2 -> 2 (legacy default)
+/// - clamped to [2, kPartialWindowMax]
+/// - on Apple9 (!is_apple10) partial-cache streaming, further capped to kApple9PartialAutoWindowSafeMax (4)
+///   while leaving Apple10 and all-cached regimes unclamped up to kPartialWindowMax.
+inline int resolve_metal_partial_auto_window_cap(int env_cap, bool is_apple10, bool partial_cache) noexcept {
+    if (env_cap < 2) return 2;
+    int cap = std::clamp(env_cap, 2, kPartialWindowMax);
+    if (!is_apple10 && partial_cache && cap > kApple9PartialAutoWindowSafeMax) {
+        cap = kApple9PartialAutoWindowSafeMax;
+    }
+    return cap;
 }
 
 /// Partial-cache Metal auto-window cap applied when --window is omitted and STRATA_AUTO_WINDOW is enabled.

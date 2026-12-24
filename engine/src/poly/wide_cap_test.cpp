@@ -6,10 +6,12 @@
 
 using strata::poly::burst_window_cap;
 using strata::poly::burst_window_slice_cap;
+using strata::poly::kApple9PartialAutoWindowSafeMax;
 using strata::poly::kPartialWindowMax;
 using strata::poly::metal_auto_window_cap;
 using strata::poly::parse_metal_partial_auto_window_env;
 using strata::poly::partial_window;
+using strata::poly::resolve_metal_partial_auto_window_cap;
 using strata::poly::ro_burst_graph_cap;
 using strata::poly::WideCap;
 using strata::poly::widem_verify_logit_rows;
@@ -63,10 +65,37 @@ void test_metal_partial_auto_window() {
     CHECK(parse_metal_partial_auto_window_env("2") == 2);
     CHECK(parse_metal_partial_auto_window_env("3") == 3);
     CHECK(parse_metal_partial_auto_window_env("4") == 4);
+    CHECK(parse_metal_partial_auto_window_env("6") == 6);
     CHECK(parse_metal_partial_auto_window_env("8") == kPartialWindowMax);
     CHECK(parse_metal_partial_auto_window_env("9") == kPartialWindowMax);
     CHECK(parse_metal_partial_auto_window_env("99999999999999999999999") == kPartialWindowMax);
     CHECK(parse_metal_partial_auto_window_env("99999999999999999999999x") == 0);
+
+    // resolve_metal_partial_auto_window_cap: decision-layer Apple9 partial-cache clamp to <= 4;
+    // Apple10 and all-cached paths stay unclamped up to kPartialWindowMax (8).
+    static_assert(kApple9PartialAutoWindowSafeMax == 4);
+    CHECK(resolve_metal_partial_auto_window_cap(-1, false, true) == 2);
+    CHECK(resolve_metal_partial_auto_window_cap(0, false, true) == 2);
+    CHECK(resolve_metal_partial_auto_window_cap(1, false, true) == 2);
+    CHECK(resolve_metal_partial_auto_window_cap(0, true, true) == 2);
+    CHECK(resolve_metal_partial_auto_window_cap(1, false, false) == 2);
+    // Apple9 partial-cache: 2/3/4 preserved, 5/6/8/16 clamped to 4.
+    CHECK(resolve_metal_partial_auto_window_cap(2, /*is_apple10=*/false, /*partial_cache=*/true) == 2);
+    CHECK(resolve_metal_partial_auto_window_cap(3, /*is_apple10=*/false, /*partial_cache=*/true) == 3);
+    CHECK(resolve_metal_partial_auto_window_cap(4, /*is_apple10=*/false, /*partial_cache=*/true) == 4);
+    CHECK(resolve_metal_partial_auto_window_cap(5, /*is_apple10=*/false, /*partial_cache=*/true) == 4);
+    CHECK(resolve_metal_partial_auto_window_cap(6, /*is_apple10=*/false, /*partial_cache=*/true) == 4);
+    CHECK(resolve_metal_partial_auto_window_cap(8, /*is_apple10=*/false, /*partial_cache=*/true) == 4);
+    CHECK(resolve_metal_partial_auto_window_cap(16, /*is_apple10=*/false, /*partial_cache=*/true) == 4);
+    // Apple10 partial-cache: unclamped up to kPartialWindowMax (8).
+    CHECK(resolve_metal_partial_auto_window_cap(4, /*is_apple10=*/true, /*partial_cache=*/true) == 4);
+    CHECK(resolve_metal_partial_auto_window_cap(6, /*is_apple10=*/true, /*partial_cache=*/true) == 6);
+    CHECK(resolve_metal_partial_auto_window_cap(8, /*is_apple10=*/true, /*partial_cache=*/true) == 8);
+    CHECK(resolve_metal_partial_auto_window_cap(16, /*is_apple10=*/true, /*partial_cache=*/true) == kPartialWindowMax);
+    // All-cached (!partial_cache): unclamped up to kPartialWindowMax (8) even on Apple9.
+    CHECK(resolve_metal_partial_auto_window_cap(6, /*is_apple10=*/false, /*partial_cache=*/false) == 6);
+    CHECK(resolve_metal_partial_auto_window_cap(8, /*is_apple10=*/false, /*partial_cache=*/false) == 8);
+    CHECK(resolve_metal_partial_auto_window_cap(16, /*is_apple10=*/false, /*partial_cache=*/false) == kPartialWindowMax);
 
     // metal_auto_window_cap: 4-arg default compatibility (legacy partial_cap = 2).
     CHECK(metal_auto_window_cap(8, true, true, true) == 2);
