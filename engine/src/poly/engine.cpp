@@ -3434,6 +3434,7 @@ void Engine::vmm_map(Mapped& m, size_t bytes, size_t piece, const char* what) {
         // arena_ is zeroed immediately by fill_expert_cache() / grow_cache(); stage_map_ is written before read.
         const bool skip_zero = (&m == &stage_map_) || (&m == &arena_);
 
+        const size_t call_start_mapped = m.mapped;
         const size_t call_start_pieces = m.pieces.size();
         auto rollback_to = [&](size_t target_pieces) {
             while (m.pieces.size() > target_pieces) {
@@ -3527,9 +3528,7 @@ void Engine::vmm_map(Mapped& m, size_t bytes, size_t piece, const char* what) {
 
             if (m.mapped > start_mapped) {
                 const CUresult acc = cuMemSetAccess(m.base + start_mapped, m.mapped - start_mapped, &access, 1);
-                if (acc == CUDA_SUCCESS) {
-                    if (!skip_zero) zero_vram((void*) (m.base + start_mapped), m.mapped - start_mapped);
-                } else {
+                if (acc != CUDA_SUCCESS) {
                     (void) cudaGetLastError();
                     // Fall back to per-piece cuMemSetAccess so a single failing handle does not roll back
                     // and destroy an already-mappable prefix (e.g. --vram-physical #579 or partial arena_).
@@ -3549,11 +3548,7 @@ void Engine::vmm_map(Mapped& m, size_t bytes, size_t piece, const char* what) {
                         committed_end += pn;
                         committed_pieces = i + 1;
                     }
-                    if (!piece_failed) {
-                        if (!skip_zero && committed_end > start_mapped) {
-                            zero_vram((void*) (m.base + start_mapped), committed_end - start_mapped);
-                        }
-                    } else {
+                    if (piece_failed) {
                         // Return ONLY the failing and uncommitted tail pieces to the pool; keep the
                         // committed prefix [start_pieces, committed_pieces) mapped.
                         rollback_to(committed_pieces);
@@ -3568,9 +3563,6 @@ void Engine::vmm_map(Mapped& m, size_t bytes, size_t piece, const char* what) {
                                              "strata-poly: --vram-physical: Windows would not map %zu MiB of the "
                                              "pool's handles for %s; %zu MiB made again\n",
                                              gave >> 20, what, vpool_bytes() >> 20);
-                                if (!skip_zero && committed_end > start_mapped) {
-                                    zero_vram((void*) (m.base + start_mapped), committed_end - start_mapped);
-                                }
                                 continue;
                             }
                             std::fprintf(stderr,
@@ -3578,11 +3570,7 @@ void Engine::vmm_map(Mapped& m, size_t bytes, size_t piece, const char* what) {
                                          "the pool's unmapped handles given back\n",
                                          what, gave >> 20);
                         }
-                        if (&m != &arena_) {
-                            rollback_to(call_start_pieces);
-                        } else if (!skip_zero && committed_end > start_mapped) {
-                            zero_vram((void*) (m.base + start_mapped), committed_end - start_mapped);
-                        }
+                        if (&m != &arena_) rollback_to(call_start_pieces);
                         throw std::runtime_error("no VRAM for " + std::string(what) + " (" +
                                                  std::to_string(failed_n >> 20) + " MiB more)");
                     }
@@ -3592,6 +3580,9 @@ void Engine::vmm_map(Mapped& m, size_t bytes, size_t piece, const char* what) {
             if (short_n > 0) {
                 throw std::runtime_error("no VRAM for " + std::string(what) + " (" + std::to_string(short_n >> 20) +
                                          " MiB more)");
+            }
+            if (!skip_zero && m.mapped > call_start_mapped) {
+                zero_vram((void*) (m.base + call_start_mapped), m.mapped - call_start_mapped);
             }
             return;
         }
