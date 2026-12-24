@@ -3180,6 +3180,412 @@ int test_dflash2_step_r64_batch16(const std::string& model_dir) {
     return bad;
 }
 
+int test_dflash2_ring_snapshot_and_policy(const std::string& model_dir) {
+    using p::DFlash2Drafter;
+    namespace md = strata::poly::metal_detail;
+
+    int bad = 0;
+    auto check = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("FAIL test_dflash2_ring_snapshot_and_policy: %s\n", msg);
+            ++bad;
+        }
+    };
+
+    // 1) Policy tests: strictly Default-OFF, fail-closed < 64 GiB RAM (0 B allocated), opt-in >= 64 GiB.
+    {
+        struct PolicyGuard {
+            ~PolicyGuard() {
+                md::set_metal_df2_ring_cache_for_test(-1);
+                md::set_hw_topo_override_for_test(nullptr);
+            }
+        } guard;
+
+        md::MetalHwTopo topo_16g{};
+        topo_16g.host_ram_bytes = uint64_t(16) << 30;
+        md::MetalHwTopo topo_63g{};
+        topo_63g.host_ram_bytes = (uint64_t(64) << 30) - 1u;
+        md::MetalHwTopo topo_64g{};
+        topo_64g.host_ram_bytes = uint64_t(64) << 30;
+
+        md::set_hw_topo_override_for_test(&topo_64g);
+        {
+            ScopedEnv unset_env("STRATA_METAL_DF2_RING_CACHE", nullptr);
+            md::set_metal_df2_ring_cache_for_test(-1);
+            check(!md::metal_df2_ring_cache_enabled(), "default-OFF when env unset on >= 64 GiB");
+        }
+        {
+            ScopedEnv off_env("STRATA_METAL_DF2_RING_CACHE", "0");
+            md::set_metal_df2_ring_cache_for_test(-1);
+            check(!md::metal_df2_ring_cache_enabled(), "env=0 disables on >= 64 GiB");
+        }
+        {
+            ScopedEnv on_env("STRATA_METAL_DF2_RING_CACHE", "1");
+            md::set_metal_df2_ring_cache_for_test(-1);
+            check(md::metal_df2_ring_cache_enabled(), "env=1 enables on >= 64 GiB");
+            md::set_metal_df2_ring_cache_for_test(0);
+            check(!md::metal_df2_ring_cache_enabled(), "override=0 disables even when env=1");
+        }
+        {
+            ScopedEnv on_env("STRATA_METAL_DF2_RING_CACHE", "1");
+            md::set_metal_df2_ring_cache_for_test(-1);
+            md::set_hw_topo_override_for_test(&topo_16g);
+            check(!md::metal_df2_ring_cache_enabled(), "env=1 fails closed on 16 GiB");
+            md::set_metal_df2_ring_cache_for_test(1);
+            check(!md::metal_df2_ring_cache_enabled(), "override=1 fails closed on 16 GiB");
+            md::set_hw_topo_override_for_test(&topo_63g);
+            check(!md::metal_df2_ring_cache_enabled(), "override=1 fails closed on < 64 GiB");
+            md::set_hw_topo_override_for_test(&topo_64g);
+            check(md::metal_df2_ring_cache_enabled(), "override=1 enables on 64 GiB");
+        }
+    }
+
+    // 2) Unloaded drafter returns 0 bytes and rejects save/load.
+    {
+        DFlash2Drafter unloaded;
+        std::string err;
+        int32_t ep = 0;
+        uint8_t dummy[8] = {};
+        check(unloaded.slot_ring_bytes() == 0, "unloaded slot_ring_bytes == 0");
+        check(!unloaded.save_slot_ring_host(0, dummy, ep, err), "unloaded save rejected");
+        check(!unloaded.load_slot_ring_host(0, dummy, 1, err), "unloaded load rejected");
+    }
+
+    // 3) Round-trip save/load across slot 0 and lazy extra slot 3 (plus fresh slot 5) for both FP16 & FP32 KV.
+    constexpr int N = 512, V = 256, TAP_N = 2 * N;
+    auto h_embed = rand_f32(size_t(V) * N, 8801u, 0.4f);
+    auto h_head = rand_f32(size_t(V) * N, 8802u, 0.3f);
+    Buffer d_embed(h_embed), d_head(h_head);
+
+    float max_perr = 0.0f;
+    int tok_mm = 0;
+
+    for (int kv_fp16 : {1, 0}) {
+        ScopedEnv kv_env("STRATA_POLY_DF2_KV_FP16", kv_fp16 ? "1" : "0");
+        ScopedEnv ab_env("STRATA_METAL_DF2_ATTN_BATCH", kv_fp16 ? "1" : "0");
+
+        DFlash2Drafter d;
+        DFlash2Drafter::LoadOptions opts;
+        opts.quant = DFlash2Drafter::WeightQuant::kBF16;
+        std::string err;
+        if (!d.load(model_dir, 0, err, opts) ||
+            !d.bind_device_embed(d_embed.ptr, p::kTypeF32, V, err) ||
+            !d.bind_head(d_head.ptr, p::kTypeF32, V, {}, err) ||
+            !d.prepare(nullptr, err)) {
+            std::printf("FAIL ring_snapshot(fp16=%d) setup: %s\n", kv_fp16, err.c_str());
+            return 1;
+        }
+        d.set_graphs_enabled(true);
+
+        const size_t elem_b = kv_fp16 ? sizeof(uint16_t) : sizeof(float);
+        const size_t expect_bytes = size_t(d.config().num_layers) * 2u * size_t(DFlash2Drafter::kRing) *
+                                        size_t(d.config().num_kv_heads) * 128u * elem_b +
+                                    size_t(DFlash2Drafter::kRing) * sizeof(int64_t);
+        const size_t rbytes = d.slot_ring_bytes();
+        check(rbytes == expect_bytes && rbytes > 0, "slot_ring_bytes matches expected formula");
+
+        std::vector<uint8_t> buf0(rbytes, 0), buf3(rbytes, 0);
+        int32_t ep0 = -1, ep3 = -1;
+
+        // Invalid args and unallocated extra slot checks.
+        check(!d.save_slot_ring_host(0, nullptr, ep0, err), "save null dst rejected");
+        check(!d.save_slot_ring_host(-1, buf0.data(), ep0, err), "save negative slot rejected");
+        check(!d.save_slot_ring_host(DFlash2Drafter::kMaxBatchSlots, buf0.data(), ep0, err), "save oob slot rejected");
+        check(!d.save_slot_ring_host(3, buf3.data(), ep3, err), "save unallocated extra slot 3 rejected");
+        check(!d.load_slot_ring_host(0, nullptr, 1, err), "load null src rejected");
+        check(!d.load_slot_ring_host(-1, buf0.data(), 1, err), "load negative slot rejected");
+        check(!d.load_slot_ring_host(DFlash2Drafter::kMaxBatchSlots, buf0.data(), 1, err), "load oob slot rejected");
+        check(!d.load_slot_ring_host(0, buf0.data(), -1, err), "load negative epoch_in rejected");
+        check(!d.load_slot_ring_host(0, buf0.data(), INT32_MIN, err), "load INT32_MIN epoch_in rejected");
+        check(!d.load_slot_ring_host(0, buf0.data(), INT32_MAX - 1, err), "load INT32_MAX-1 epoch_in rejected");
+        check(!d.load_slot_ring_host(0, buf0.data(), INT32_MAX, err), "load INT32_MAX epoch_in rejected");
+
+        // Ingest 48 distinct context tokens into slot 0 and slot 3.
+        constexpr int n_ctx = 48;
+        Buffer d_taps0(rand_f32(size_t(n_ctx) * TAP_N, 8810u + uint32_t(kv_fp16), 0.5f));
+        Buffer d_taps3(rand_f32(size_t(n_ctx) * TAP_N, 8820u + uint32_t(kv_fp16), 0.5f));
+        if (!d.context_slot(0, d_taps0.as(), n_ctx, 0, err) ||
+            !d.context_slot(3, d_taps3.as(), n_ctx, 0, err)) {
+            std::printf("FAIL ring_snapshot(fp16=%d) context_slot: %s\n", kv_fp16, err.c_str());
+            return 1;
+        }
+
+        const int nd = d.block_size() - 1;
+        std::vector<int32_t> ref_t0(nd, -1), ref_t3(nd, -1);
+        std::vector<float> ref_p0(nd, -1.0f), ref_p3(nd, -1.0f);
+        if (!d.draft_slot(0, nullptr, 0, n_ctx, 17, ref_t0.data(), ref_p0.data(), err) ||
+            !d.draft_slot(3, nullptr, 0, n_ctx, 29, ref_t3.data(), ref_p3.data(), err)) {
+            std::printf("FAIL ring_snapshot(fp16=%d) ref draft_slot: %s\n", kv_fp16, err.c_str());
+            return 1;
+        }
+
+        // Save both rings to host snapshots.
+        if (!d.save_slot_ring_host(0, buf0.data(), ep0, err) ||
+            !d.save_slot_ring_host(3, buf3.data(), ep3, err)) {
+            std::printf("FAIL ring_snapshot(fp16=%d) save_slot_ring_host: %s\n", kv_fp16, err.c_str());
+            return 1;
+        }
+
+        // Reset both slots multiple times (advancing epochs) and overwrite with different context so rings are dirty.
+        for (int r = 0; r < 3; ++r) {
+            d.reset_slot(0);
+            d.reset_slot(3);
+        }
+        Buffer d_noise(rand_f32(size_t(n_ctx) * TAP_N, 8899u + uint32_t(kv_fp16), 0.7f));
+        if (!d.context_slot(0, d_noise.as(), n_ctx, 0, err) ||
+            !d.context_slot(3, d_noise.as(), n_ctx, 0, err)) {
+            std::printf("FAIL ring_snapshot(fp16=%d) noise context_slot: %s\n", kv_fp16, err.c_str());
+            return 1;
+        }
+
+        // Reload slot 0, slot 3, AND fresh lazy slot 5 (with buf0) from host snapshots.
+        if (!d.load_slot_ring_host(0, buf0.data(), ep0, err) ||
+            !d.load_slot_ring_host(3, buf3.data(), ep3, err) ||
+            !d.load_slot_ring_host(5, buf0.data(), ep0, err)) {
+            std::printf("FAIL ring_snapshot(fp16=%d) load_slot_ring_host: %s\n", kv_fp16, err.c_str());
+            return 1;
+        }
+
+        // Verify exact draft_slot() parity (max_perr == 0.0f) on slot 0, slot 3, and fresh slot 5.
+        std::vector<int32_t> got_t0(nd, -1), got_t3(nd, -1), got_t5(nd, -1);
+        std::vector<float> got_p0(nd, -1.0f), got_p3(nd, -1.0f), got_p5(nd, -1.0f);
+        if (!d.draft_slot(0, nullptr, 0, n_ctx, 17, got_t0.data(), got_p0.data(), err) ||
+            !d.draft_slot(3, nullptr, 0, n_ctx, 29, got_t3.data(), got_p3.data(), err) ||
+            !d.draft_slot(5, nullptr, 0, n_ctx, 17, got_t5.data(), got_p5.data(), err)) {
+            std::printf("FAIL ring_snapshot(fp16=%d) restored draft_slot: %s\n", kv_fp16, err.c_str());
+            return 1;
+        }
+        for (int j = 0; j < nd; ++j) {
+            if (got_t0[j] != ref_t0[j]) ++tok_mm;
+            if (got_t3[j] != ref_t3[j]) ++tok_mm;
+            if (got_t5[j] != ref_t0[j]) ++tok_mm;
+            max_perr = std::max(max_perr, std::fabs(got_p0[j] - ref_p0[j]));
+            max_perr = std::max(max_perr, std::fabs(got_p3[j] - ref_p3[j]));
+            max_perr = std::max(max_perr, std::fabs(got_p5[j] - ref_p0[j]));
+        }
+
+        // Verify draft_batch() on restored slots (exercises d_slot_epochs & batched attention).
+        float* land = d.batch_landing(err);
+        if (!land) {
+            std::printf("FAIL ring_snapshot(fp16=%d) batch_landing: %s\n", kv_fp16, err.c_str());
+            return 1;
+        }
+        DFlash2Drafter::BatchSlotReq breqs[3] = {
+            {0, 0, 0, n_ctx, 17},
+            {3, 0, 0, n_ctx, 29},
+            {5, 0, 0, n_ctx, 17},
+        };
+        std::vector<int32_t> bt(3 * nd, -1);
+        std::vector<float> bp(3 * nd, -1.0f);
+        if (!d.draft_batch(land, breqs, 3, bt.data(), bp.data(), nd, err)) {
+            std::printf("FAIL ring_snapshot(fp16=%d) restored draft_batch: %s\n", kv_fp16, err.c_str());
+            return 1;
+        }
+        for (int j = 0; j < nd; ++j) {
+            if (bt[0 * nd + j] != ref_t0[j]) ++tok_mm;
+            if (bt[1 * nd + j] != ref_t3[j]) ++tok_mm;
+            if (bt[2 * nd + j] != ref_t0[j]) ++tok_mm;
+            max_perr = std::max(max_perr, std::fabs(bp[0 * nd + j] - ref_p0[j]));
+            max_perr = std::max(max_perr, std::fabs(bp[1 * nd + j] - ref_p3[j]));
+            max_perr = std::max(max_perr, std::fabs(bp[2 * nd + j] - ref_p0[j]));
+        }
+
+        // Verify reset() after reload still invalidates cleanly (epoch monotonicity preserved).
+        d.reset();
+        std::vector<int32_t> cold_t(nd, -1), post_t(nd, -1);
+        std::vector<float> cold_p(nd, -1.0f), post_p(nd, -1.0f);
+        if (!d.draft_slot(0, nullptr, 0, n_ctx, 17, post_t.data(), post_p.data(), err)) {
+            std::printf("FAIL ring_snapshot(fp16=%d) post-reset draft_slot: %s\n", kv_fp16, err.c_str());
+            return 1;
+        }
+        DFlash2Drafter d_cold;
+        if (!d_cold.load(model_dir, 0, err, opts) ||
+            !d_cold.bind_device_embed(d_embed.ptr, p::kTypeF32, V, err) ||
+            !d_cold.bind_head(d_head.ptr, p::kTypeF32, V, {}, err) ||
+            !d_cold.draft_slot(0, nullptr, 0, n_ctx, 17, cold_t.data(), cold_p.data(), err)) {
+            std::printf("FAIL ring_snapshot(fp16=%d) cold ref: %s\n", kv_fp16, err.c_str());
+            return 1;
+        }
+        for (int j = 0; j < nd; ++j) {
+            if (post_t[j] != cold_t[j]) ++tok_mm;
+            max_perr = std::max(max_perr, std::fabs(post_p[j] - cold_p[j]));
+        }
+
+        // Verify mid-read snapshot tail-tag invalidation: snapshot at synced=48 with tags [36..48)
+        // invalidated to -1 must draft bit-identically (max_perr == 0.0) to a clean ring at pos=36.
+        {
+            constexpr int n_full = 48;
+            constexpr int n_mark = 36;
+            auto h_full = rand_f32(size_t(n_full) * TAP_N, 8870u + uint32_t(kv_fp16), 0.5f);
+            Buffer d_full(h_full);
+            Buffer d_pfx(std::vector<float>(h_full.begin(), h_full.begin() + ptrdiff_t(size_t(n_mark) * TAP_N)));
+
+            d.reset_slot(0);
+            if (!d.context_slot(0, d_pfx.as(), n_mark, 0, err)) {
+                std::printf("FAIL ring_snapshot(fp16=%d) tail-trim ref ctx: %s\n", kv_fp16, err.c_str());
+                return 1;
+            }
+            std::vector<int32_t> mark_ref_t(nd, -1), mark_got_t(nd, -1);
+            std::vector<float> mark_ref_p(nd, -1.0f), mark_got_p(nd, -1.0f);
+            if (!d.draft_slot(0, nullptr, 0, n_mark, 41, mark_ref_t.data(), mark_ref_p.data(), err)) {
+                std::printf("FAIL ring_snapshot(fp16=%d) tail-trim ref draft: %s\n", kv_fp16, err.c_str());
+                return 1;
+            }
+
+            d.reset_slot(0);
+            if (!d.context_slot(0, d_full.as(), n_full, 0, err)) {
+                std::printf("FAIL ring_snapshot(fp16=%d) tail-trim full ctx: %s\n", kv_fp16, err.c_str());
+                return 1;
+            }
+            std::vector<uint8_t> buf_trim(rbytes, 0);
+            int32_t ep_trim = -1;
+            if (!d.save_slot_ring_host(0, buf_trim.data(), ep_trim, err)) {
+                std::printf("FAIL ring_snapshot(fp16=%d) tail-trim save: %s\n", kv_fp16, err.c_str());
+                return 1;
+            }
+            const size_t tag_bytes = size_t(DFlash2Drafter::kRing) * sizeof(int64_t);
+            auto* tag_host = reinterpret_cast<int64_t*>(buf_trim.data() + (rbytes - tag_bytes));
+            const int64_t actual_warm = p::sanitize_df2_ring_tags_at_pos(tag_host, n_mark, n_full, 2048, ep_trim);
+            check(actual_warm == n_mark, "sanitize_df2_ring_tags_at_pos exact warm count on tail trim");
+            d.reset_slot(0);
+            if (!d.load_slot_ring_host(0, buf_trim.data(), ep_trim, err) ||
+                !d.draft_slot(0, nullptr, 0, n_mark, 41, mark_got_t.data(), mark_got_p.data(), err)) {
+                std::printf("FAIL ring_snapshot(fp16=%d) tail-trim load/draft: %s\n", kv_fp16, err.c_str());
+                return 1;
+            }
+            for (int j = 0; j < nd; ++j) {
+                if (mark_got_t[j] != mark_ref_t[j]) ++tok_mm;
+                max_perr = std::max(max_perr, std::fabs(mark_got_p[j] - mark_ref_p[j]));
+            }
+        }
+    }
+
+    // 3b) Direct unit tests for sanitize_df2_ring_tags_at_pos (empty, under-filled, Swiss-cheese gap, kRing wrap, wrong epoch/slot).
+    {
+        constexpr int64_t kRing = DFlash2Drafter::kRing;
+        auto mk_tag = [](int32_t ep, int64_t pos) -> int64_t {
+            return static_cast<int64_t>((uint64_t(uint32_t(ep)) << 32) | (uint64_t(pos) & 0xFFFFFFFFULL));
+        };
+
+        // Invalid arguments fail closed to 0.
+        std::vector<int64_t> tags(size_t(kRing), -1);
+        check(p::sanitize_df2_ring_tags_at_pos(nullptr, 100, 100, 2048, 1) == 0, "sanitize null tag_host");
+        check(p::sanitize_df2_ring_tags_at_pos(tags.data(), 0, 10, 2048, 1) == 0, "sanitize pos<=0");
+        check(p::sanitize_df2_ring_tags_at_pos(tags.data(), 100, 99, 2048, 1) == 0, "sanitize synced<pos");
+        check(p::sanitize_df2_ring_tags_at_pos(tags.data(), 100, 100, 0, 1) == 0, "sanitize keep<=0");
+        check(p::sanitize_df2_ring_tags_at_pos(tags.data(), 100, 100, 2048, -1) == 0, "sanitize epoch<0");
+
+        // Empty ring -> 0.
+        check(p::sanitize_df2_ring_tags_at_pos(tags.data(), 500, 500, 2048, 3) == 0, "sanitize empty ring == 0");
+
+        // Under-filled ring: 8 valid tokens, then 31 valid tokens (< 32 threshold).
+        for (int64_t fill : {int64_t(8), int64_t(31)}) {
+            std::fill(tags.begin(), tags.end(), int64_t(-1));
+            for (int64_t p = 100 - fill; p < 100; ++p) tags[size_t(p % kRing)] = mk_tag(4, p);
+            const int64_t got = p::sanitize_df2_ring_tags_at_pos(tags.data(), 100, 100, 2048, 4);
+            check(got == fill, "sanitize under-filled ring exact warm count");
+            for (int64_t s = 0; s < kRing; ++s) {
+                const bool want = (s >= 100 - fill && s < 100);
+                check(want ? (tags[size_t(s)] == mk_tag(4, s)) : (tags[size_t(s)] == -1),
+                      "sanitize under-filled ring slot state");
+            }
+        }
+
+        // Swiss-cheese gapped ring: [0, 100) + hole [100, 553) + [553, 1000) -> returns 447 & wipes [0, 100) to -1.
+        {
+            std::fill(tags.begin(), tags.end(), int64_t(-1));
+            for (int64_t p = 0; p < 100; ++p) tags[size_t(p % kRing)] = mk_tag(7, p);
+            for (int64_t p = 553; p < 1000; ++p) tags[size_t(p % kRing)] = mk_tag(7, p);
+            // Also inject a wrong-epoch tag and a wrong-slot tag outside the valid suffix.
+            tags[1200] = mk_tag(6, 1200);
+            tags[1300] = mk_tag(7, 800);
+            const int64_t got = p::sanitize_df2_ring_tags_at_pos(tags.data(), 1000, 1000, 2048, 7);
+            check(got == 447, "sanitize swiss-cheese returns 447");
+            for (int64_t s = 0; s < kRing; ++s) {
+                if (s >= 553 && s < 1000) {
+                    check(tags[size_t(s)] == mk_tag(7, s), "sanitize swiss-cheese preserves contiguous suffix");
+                } else {
+                    check(tags[size_t(s)] == -1, "sanitize swiss-cheese wipes pre-hole/wrong-epoch/wrong-slot tags");
+                }
+            }
+        }
+
+        // kRing wraparound: pos=2050, synced=2080 across kRing=2064 with [32, 2080) populated.
+        // Must return 2018 (= 2050 - 32), preserve [32, 2050), and wipe [2050, 2080) (slots 2050..2063 & 0..15).
+        {
+            std::fill(tags.begin(), tags.end(), int64_t(-1));
+            for (int64_t p = 32; p < 2080; ++p) tags[size_t(p % kRing)] = mk_tag(5, p);
+            const int64_t got = p::sanitize_df2_ring_tags_at_pos(tags.data(), 2050, 2080, 2048, 5);
+            check(got == 2018, "sanitize kRing wraparound returns 2018");
+            for (int64_t s = 0; s < kRing; ++s) {
+                if (s >= 32 && s < 2050) {
+                    check(tags[size_t(s)] == mk_tag(5, s), "sanitize wraparound preserves [32, 2050)");
+                } else {
+                    check(tags[size_t(s)] == -1, "sanitize wraparound wipes [2050, 2080) and [16, 32)");
+                }
+            }
+        }
+    }
+
+    // 4) Legacy contiguous multi-slot (`init_slot_rings`) round-trip on slot 0 and slot 2.
+    {
+        ScopedEnv kv_env("STRATA_POLY_DF2_KV_FP16", "1");
+        DFlash2Drafter d_ms;
+        DFlash2Drafter::LoadOptions opts;
+        opts.quant = DFlash2Drafter::WeightQuant::kBF16;
+        std::string err;
+        if (!d_ms.load(model_dir, 0, err, opts) ||
+            !d_ms.bind_device_embed(d_embed.ptr, p::kTypeF32, V, err) ||
+            !d_ms.bind_head(d_head.ptr, p::kTypeF32, V, {}, err) ||
+            !d_ms.init_slot_rings(4, err)) {
+            std::printf("FAIL ring_snapshot(ms) setup: %s\n", err.c_str());
+            return 1;
+        }
+        const size_t rbytes = d_ms.slot_ring_bytes();
+        std::vector<uint8_t> buf2(rbytes, 0);
+        int32_t ep2 = -1;
+        check(!d_ms.save_slot_ring_host(4, buf2.data(), ep2, err), "ms save oob rejected");
+        check(!d_ms.load_slot_ring_host(4, buf2.data(), 1, err), "ms load oob rejected");
+
+        constexpr int n_ctx = 32;
+        const int nd = d_ms.block_size() - 1;
+        Buffer d_taps2(rand_f32(size_t(n_ctx) * TAP_N, 8855u, 0.5f));
+        if (!d_ms.context_slot(2, d_taps2.as(), n_ctx, 0, err)) {
+            std::printf("FAIL ring_snapshot(ms) context_slot(2): %s\n", err.c_str());
+            return 1;
+        }
+        std::vector<int32_t> ref_t2(nd, -1), got_t2(nd, -1);
+        std::vector<float> ref_p2(nd, -1.0f), got_p2(nd, -1.0f);
+        DFlash2Drafter::SlotDraftItem item{2, nullptr, 0, n_ctx, 23, ref_t2.data(), ref_p2.data()};
+        if (!d_ms.draft_slots(&item, 1, nd, err) ||
+            !d_ms.save_slot_ring_host(2, buf2.data(), ep2, err)) {
+            std::printf("FAIL ring_snapshot(ms) ref/save: %s\n", err.c_str());
+            return 1;
+        }
+        d_ms.reset_slot(2);
+        if (!d_ms.load_slot_ring_host(2, buf2.data(), ep2, err)) {
+            std::printf("FAIL ring_snapshot(ms) load: %s\n", err.c_str());
+            return 1;
+        }
+        item.drafts = got_t2.data();
+        item.probs = got_p2.data();
+        if (!d_ms.draft_slots(&item, 1, nd, err)) {
+            std::printf("FAIL ring_snapshot(ms) restored draft_slots: %s\n", err.c_str());
+            return 1;
+        }
+        for (int j = 0; j < nd; ++j) {
+            if (got_t2[j] != ref_t2[j]) ++tok_mm;
+            max_perr = std::max(max_perr, std::fabs(got_p2[j] - ref_p2[j]));
+        }
+    }
+
+    if (tok_mm > 0 || max_perr > 0.0f) ++bad;
+    std::printf("[%s] DFlash2 Metal ring snapshot round-trip + STRATA_METAL_DF2_RING_CACHE policy: "
+                "tok_mm=%d max_perr=%.2e bad=%d\n",
+                bad == 0 ? "PASS" : "FAIL", tok_mm, max_perr, bad);
+    return bad;
+}
+
 }  // namespace
 
 int main() {
@@ -3218,6 +3624,7 @@ int main() {
     bad += test_df2_mini_tree_and_graph_key_isolation(tmp_dir);
     bad += test_dflash2_batch_q6k_compact_head_a10();
     bad += test_dflash2_step_r64_batch16(tmp_dir);
+    bad += test_dflash2_ring_snapshot_and_policy(tmp_dir);
 
     std::error_code ec;
     std::filesystem::remove_all(tmp_dir, ec);

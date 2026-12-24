@@ -547,6 +547,8 @@ std::atomic<int> g_override_df2_conv_vec{-1};
 std::atomic<int> g_override_df2_kv_fp16{-1};
 std::atomic<int> g_override_df2_attn_mpp{-1};
 std::atomic<int> g_override_df2_select_fast{-1};
+std::atomic<int> g_override_df2_ring_cache{-1};
+std::atomic<bool> g_df2_ring_cache_ram_warned{false};
 
 bool df2_a10_flag_on() noexcept {
     const int ov = g_override_df2_a10.load(std::memory_order_relaxed);
@@ -7307,6 +7309,166 @@ bool DFlash2Drafter::copy_slot_ring(int from_slot, int to_slot, std::string& err
     return true;
 }
 
+size_t DFlash2Drafter::slot_ring_bytes() const {
+    if (!impl_ || !impl_->loaded) return 0;
+    return size_t(impl_->cfg.num_layers) * 2u * impl_->kv_ring_bytes() + size_t(kRing) * sizeof(int64_t);
+}
+
+bool DFlash2Drafter::save_slot_ring_host(int slot, void* host_dst, int32_t& epoch_out, std::string& err) {
+    if (!impl_ || !impl_->loaded) {
+        err = "dflash2_poly: not loaded";
+        return false;
+    }
+    const bool use_ms = (impl_->n_rings > 1);
+    if (!host_dst || slot < 0 || (use_ms ? (slot >= impl_->n_rings) : (slot >= kMaxBatchSlots))) {
+        err = "dflash2_poly: save_slot_ring_host invalid args";
+        return false;
+    }
+    if (!use_ms && slot > 0 && !impl_->extra_slots[slot].owned) {
+        err = "dflash2_poly: save_slot_ring_host slot not allocated";
+        return false;
+    }
+    if (!early_commit_sync(err) || !context_wait(err)) return false;
+    if (cudaStreamSynchronize(impl_->cs) != cudaSuccess) {
+        err = std::string("dflash2_poly: save_slot_ring_host sync: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    impl_->launched = false;
+
+    const size_t kv_bytes = impl_->kv_ring_bytes();
+    const size_t tag_bytes = size_t(kRing) * sizeof(int64_t);
+    const size_t kv_off = use_ms ? size_t(slot) * kv_bytes : 0u;
+    const size_t tag_off = use_ms ? size_t(slot) * tag_bytes : 0u;
+
+    auto copy_d2h = [&](void* dst, const void* dev_base, size_t byte_off, size_t nbytes, const char* what) -> bool {
+        if (const void* hv = gpu::host_view(dev_base)) {
+            std::memcpy(dst, static_cast<const uint8_t*>(hv) + byte_off, nbytes);
+            return true;
+        }
+        const uint8_t* src_dev = static_cast<const uint8_t*>(dev_base) + byte_off;
+        if (cudaMemcpy(dst, src_dev, nbytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            err = std::string("dflash2_poly: save_slot_ring_host ") + what + ": " +
+                  cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        return true;
+    };
+
+    uint8_t* p = static_cast<uint8_t*>(host_dst);
+    for (int l = 0; l < impl_->cfg.num_layers; ++l) {
+        const void* k_base = use_ms ? static_cast<const void*>(impl_->kring[l])
+                                    : static_cast<const void*>(impl_->slot_kring(slot, l));
+        const void* v_base = use_ms ? static_cast<const void*>(impl_->vring[l])
+                                    : static_cast<const void*>(impl_->slot_vring(slot, l));
+        if (!copy_d2h(p, k_base, kv_off, kv_bytes, "k") ||
+            !copy_d2h(p + kv_bytes, v_base, kv_off, kv_bytes, "v")) {
+            return false;
+        }
+        p += 2u * kv_bytes;
+    }
+    const void* tag_base = use_ms ? static_cast<const void*>(impl_->tag)
+                                  : static_cast<const void*>(impl_->slot_tag(slot));
+    if (!copy_d2h(p, tag_base, tag_off, tag_bytes, "tag")) return false;
+    epoch_out = use_ms ? impl_->ms_slot_epoch[slot] : impl_->slot_epoch(slot);
+    return true;
+}
+
+bool DFlash2Drafter::load_slot_ring_host(int slot, const void* host_src, int32_t epoch_in, std::string& err) {
+    if (!impl_ || !impl_->loaded) {
+        err = "dflash2_poly: not loaded";
+        return false;
+    }
+    const bool use_ms = (impl_->n_rings > 1);
+    if (!host_src || slot < 0 || (use_ms ? (slot >= impl_->n_rings) : (slot >= kMaxBatchSlots))) {
+        err = "dflash2_poly: load_slot_ring_host invalid args";
+        return false;
+    }
+    if (epoch_in < 0 || epoch_in >= INT32_MAX - 1) {
+        err = "dflash2_poly: load_slot_ring_host invalid epoch_in";
+        return false;
+    }
+    if (!early_commit_sync(err) || !context_wait(err)) return false;
+    if (cudaStreamSynchronize(impl_->cs) != cudaSuccess) {
+        err = std::string("dflash2_poly: load_slot_ring_host sync: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    impl_->launched = false;
+    if (!use_ms && slot > 0) {
+        if (!impl_->ensure_slot(slot, err)) return false;
+    }
+
+    const size_t kv_bytes = impl_->kv_ring_bytes();
+    const size_t tag_bytes = size_t(kRing) * sizeof(int64_t);
+    const size_t kv_off = use_ms ? size_t(slot) * kv_bytes : 0u;
+    const size_t tag_off = use_ms ? size_t(slot) * tag_bytes : 0u;
+
+    auto rollback_partial = [&]() {
+        void* tb = use_ms ? static_cast<void*>(impl_->tag)
+                          : static_cast<void*>(impl_->slot_tag(slot));
+        if (tb) {
+            if (void* hv = gpu::host_view(tb)) {
+                std::memset(static_cast<uint8_t*>(hv) + tag_off, 0xff, tag_bytes);
+            } else {
+                uint8_t* dst_dev = static_cast<uint8_t*>(tb) + tag_off;
+                (void) cudaMemsetAsync(dst_dev, 0xff, tag_bytes, impl_->cs);
+                (void) cudaStreamSynchronize(impl_->cs);
+            }
+        }
+        reset_slot(slot);
+    };
+
+    auto copy_h2d = [&](void* dev_base, size_t byte_off, const void* src, size_t nbytes, const char* what) -> bool {
+        if (void* hv = gpu::host_view(dev_base)) {
+            std::memcpy(static_cast<uint8_t*>(hv) + byte_off, src, nbytes);
+            return true;
+        }
+        uint8_t* dst_dev = static_cast<uint8_t*>(dev_base) + byte_off;
+        if (cudaMemcpy(dst_dev, src, nbytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = std::string("dflash2_poly: load_slot_ring_host ") + what + ": " +
+                  cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        return true;
+    };
+
+    const uint8_t* p = static_cast<const uint8_t*>(host_src);
+    for (int l = 0; l < impl_->cfg.num_layers; ++l) {
+        void* k_base = use_ms ? static_cast<void*>(impl_->kring[l])
+                              : static_cast<void*>(impl_->slot_kring(slot, l));
+        void* v_base = use_ms ? static_cast<void*>(impl_->vring[l])
+                              : static_cast<void*>(impl_->slot_vring(slot, l));
+        if (!copy_h2d(k_base, kv_off, p, kv_bytes, "k") ||
+            !copy_h2d(v_base, kv_off, p + kv_bytes, kv_bytes, "v")) {
+            rollback_partial();
+            return false;
+        }
+        p += 2u * kv_bytes;
+    }
+    void* tag_base = use_ms ? static_cast<void*>(impl_->tag)
+                            : static_cast<void*>(impl_->slot_tag(slot));
+    if (!copy_h2d(tag_base, tag_off, p, tag_bytes, "tag")) {
+        rollback_partial();
+        return false;
+    }
+
+    if (use_ms) {
+        impl_->ms_slot_epoch[slot] = epoch_in;
+        if (impl_->max_epoch < epoch_in) impl_->max_epoch = epoch_in;
+        if (slot == 0) {
+            impl_->epoch = epoch_in;
+            impl_->write_slot_epoch_dev(0);
+        }
+    } else {
+        impl_->slot_epoch(slot) = epoch_in;
+        if (slot == 0) {
+            impl_->ms_slot_epoch[0] = epoch_in;
+            if (impl_->max_epoch < epoch_in) impl_->max_epoch = epoch_in;
+        }
+        impl_->write_slot_epoch_dev(slot);
+    }
+    return true;
+}
+
 bool DFlash2Drafter::copy_slot(int from_slot, int to_slot, std::string& err) {
     if (!impl_->loaded) {
         err = "dflash2_poly: copy_slot requires loaded drafter";
@@ -9852,6 +10014,28 @@ void dispatch_df2_select_tree16_fast_test(
     run_df2(codebook_q4 ? "df2_select_tree16_fast_q4" : "df2_select_tree16_fast_bf16",
             a, stream, {1u, 1u, 1u}, 256u,
             {a.p, out_tree16 ? 9u : 8u, true, nullptr, modes, sizes});
+}
+
+bool metal_df2_ring_cache_enabled() noexcept {
+    constexpr uint64_t kMinRamBytes = uint64_t(64) << 30;
+    const int ov = g_override_df2_ring_cache.load(std::memory_order_relaxed);
+    const bool want = (ov >= 0) ? (ov != 0)
+                                : (metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_RING_CACHE") == 1);
+    if (!want) return false;
+    const auto& topo = metal_detail::hw_topo();
+    if (topo.host_ram_bytes < kMinRamBytes) {
+        if (!g_df2_ring_cache_ram_warned.exchange(true, std::memory_order_relaxed)) {
+            std::fprintf(stderr,
+                         "strata-poly: STRATA_METAL_DF2_RING_CACHE=1 ignored: host RAM %.1f GiB < 64.0 GiB minimum\n",
+                         double(topo.host_ram_bytes) / double(uint64_t(1) << 30));
+        }
+        return false;
+    }
+    return true;
+}
+
+void set_metal_df2_ring_cache_for_test(int mode) noexcept {
+    g_override_df2_ring_cache.store(mode, std::memory_order_relaxed);
 }
 
 }  // namespace metal_detail

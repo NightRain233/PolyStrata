@@ -20552,9 +20552,138 @@ uint64_t df2_state_fingerprint(const uint8_t* state, size_t bytes, int64_t pos) 
 }
 }  // namespace
 
+#if defined(STRATA_GPU_METAL)
+bool Qwen4::wants_mid_read_state_saved() const noexcept {
+    return df2_ != nullptr && metal_detail::metal_df2_ring_cache_enabled();
+}
+#endif
+
 void Qwen4::on_state_saved(const uint8_t* state, size_t bytes, int64_t pos) {
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if defined(STRATA_GPU_METAL)
+    if (!metal_detail::metal_df2_ring_cache_enabled()) return;
+#endif
+#if !defined(STRATA_GPU_SYCL)
     if (!df2_ || !state || bytes == 0 || pos < 32) return;
+#if defined(STRATA_GPU_METAL)
+    const size_t rbytes = df2_->slot_ring_bytes();
+    if (rbytes == 0) return;
+
+    int mode = 0;  // 0 = solo, 1 = win_batch, 2 = multi
+    int slot = 0;
+    int64_t synced = df2_synced_pos_;
+    int64_t warm = df2_warm_tokens_;
+    if (metal_win_batch_df2_active()) {
+        mode = 1;
+        ensure_df2_seqs();
+        if (bound_ < 0 || bound_ >= (int) df2_seqs_.size() || bound_ >= DFlash2Drafter::kMaxBatchSlots) return;
+        if (co_df2_deferred_upload_) {
+            for (const auto& e : co_df2_seqs_) {
+                if (e.seq == bound_) {
+                    launch_co_df2_deferred_async();
+                    break;
+                }
+            }
+        }
+        slot = bound_;
+        synced = df2_seqs_[(size_t) bound_].synced_pos;
+        warm = df2_seqs_[(size_t) bound_].warm_tokens;
+    } else if (df2_multi_on_) {
+        mode = 2;
+        if (bound_ < 0 || bound_ >= (int) df2_slots_.size() || bound_ >= df2_->n_slot_rings()) return;
+        slot = bound_;
+        synced = df2_slots_[(size_t) bound_].synced_pos;
+        warm = df2_slots_[(size_t) bound_].warm_tokens;
+    } else {
+        if (df2_owner_seq_ != bound_ && df2_owner_seq_ >= 0) return;
+        slot = 0;
+        synced = df2_synced_pos_;
+        warm = df2_warm_tokens_;
+    }
+
+    const int64_t keep = df2_->config().use_sliding_window ? df2_->config().sliding_window : DFlash2Drafter::kRing;
+    const int64_t delta = synced - pos;
+    const int64_t max_warm_at_pos =
+        (delta == 0) ? std::min<int64_t>(pos, std::min<int64_t>(warm, keep))
+                     : std::min<int64_t>(pos, std::min<int64_t>(warm, keep) - delta);
+    if (delta < 0 || delta >= keep || max_warm_at_pos < 32) return;
+
+    const uint64_t key = df2_state_fingerprint(state, bytes, pos);
+    Df2RingSnap* existing = nullptr;
+    for (auto& e : df2_ring_cache_) {
+        if (e.key == key && e.pos == pos && e.buf.size() == rbytes) {
+            existing = &e;
+            break;
+        }
+    }
+    if (existing && existing->warm_tokens >= max_warm_at_pos) {
+        existing->stamp = ++df2_ring_cache_clock_;
+        return;
+    }
+
+    if (mode == 1) {
+        invalidate_df2_batch_early();
+        if (bound_ == 0 && df2_early_n_ > 0) {
+            std::string e;
+            (void) df2_->early_commit_sync(e);
+            df2_early_n_ = 0;
+        }
+        flush_df2_seq_pending(bound_);
+        if (df2_ring_dirty_ && df2_ring_start_ >= 0 && df2_ring_end_ > df2_ring_start_) {
+            upload_df2_ring_slot(bound_, df2_ring_start_, df2_ring_end_ - df2_ring_start_);
+        }
+    } else if (mode == 2) {
+        flush_df2_landing(bound_);
+        flush_df2_multi_taps(bound_);
+        if (df2_ring_dirty_ && df2_ring_start_ >= 0 && df2_ring_end_ > df2_ring_start_) {
+            upload_df2_ring(df2_ring_start_, df2_ring_end_ - df2_ring_start_);
+        }
+    } else {
+        if (df2_early_n_ > 0) {
+            std::string e;
+            (void) df2_->early_commit_sync(e);
+            df2_early_n_ = 0;
+        }
+        if (df2_pending_n_ > 0) flush_df2_pending();
+        if (df2_ring_dirty_ && df2_ring_start_ >= 0 && df2_ring_end_ > df2_ring_start_) {
+            upload_df2_ring(df2_ring_start_, df2_ring_end_ - df2_ring_start_);
+        }
+    }
+
+    if (df2_ring_save_tmp_.size() != rbytes) df2_ring_save_tmp_.resize(rbytes);
+    int32_t epoch = 1;
+    std::string err;
+    if (!df2_->save_slot_ring_host(slot, df2_ring_save_tmp_.data(), epoch, err)) return;
+
+    const size_t tag_bytes = size_t(DFlash2Drafter::kRing) * sizeof(int64_t);
+    if (rbytes < tag_bytes) return;
+    auto* tag_host = reinterpret_cast<int64_t*>(df2_ring_save_tmp_.data() + (rbytes - tag_bytes));
+    const int64_t actual_warm = sanitize_df2_ring_tags_at_pos(tag_host, pos, synced, keep, epoch);
+    if (actual_warm < 32) return;
+
+    if (existing && existing->warm_tokens >= actual_warm) {
+        existing->stamp = ++df2_ring_cache_clock_;
+        return;
+    }
+
+    Df2RingSnap* target = existing;
+    if (!target) {
+        if (df2_ring_cache_.size() < kDf2RingCacheMax) {
+            df2_ring_cache_.emplace_back();
+            target = &df2_ring_cache_.back();
+        } else {
+            target = &df2_ring_cache_[0];
+            for (auto& e : df2_ring_cache_) {
+                if (e.stamp < target->stamp) target = &e;
+            }
+        }
+    }
+    std::swap(target->buf, df2_ring_save_tmp_);
+    target->key = key;
+    target->pos = pos;
+    target->warm_tokens = actual_warm;
+    target->epoch = epoch;
+    target->stamp = ++df2_ring_cache_clock_;
+#else
     if (batch_df2_on_ || df2_owner_seq_ == bound_) {
         if (df2_pending_n_ > 0) flush_df2_pending();
         if (df2_ring_dirty_ && df2_ring_start_ >= 0 && df2_ring_end_ > df2_ring_start_)
@@ -20605,6 +20734,7 @@ void Qwen4::on_state_saved(const uint8_t* state, size_t bytes, int64_t pos) {
     target->warm_tokens = warm;
     target->epoch = epoch;
     target->stamp = ++df2_ring_cache_clock_;
+#endif
 #else
     (void) state;
     (void) bytes;
@@ -20613,7 +20743,10 @@ void Qwen4::on_state_saved(const uint8_t* state, size_t bytes, int64_t pos) {
 }
 
 void Qwen4::on_state_loaded(const uint8_t* state, size_t bytes, int64_t pos) {
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if defined(STRATA_GPU_METAL)
+    if (!metal_detail::metal_df2_ring_cache_enabled()) return;
+#endif
+#if !defined(STRATA_GPU_SYCL)
     if (!df2_ || !state || bytes == 0 || pos < 32 || df2_ring_cache_.empty()) return;
     const size_t rbytes = df2_->slot_ring_bytes();
     if (rbytes == 0) return;
@@ -20626,6 +20759,44 @@ void Qwen4::on_state_loaded(const uint8_t* state, size_t bytes, int64_t pos) {
         }
     }
     if (!hit) return;
+#if defined(STRATA_GPU_METAL)
+    int slot = -1;
+    if (metal_win_batch_df2_active()) {
+        if (bound_ < 0 || bound_ >= DFlash2Drafter::kMaxBatchSlots) return;
+        slot = bound_;
+    } else if (df2_multi_on_) {
+        if (bound_ < 0 || bound_ >= df2_->n_slot_rings()) return;
+        slot = bound_;
+    } else {
+        slot = 0;
+    }
+    std::string err;
+    if (!df2_->load_slot_ring_host(slot, hit->buf.data(), hit->epoch, err)) return;
+    hit->stamp = ++df2_ring_cache_clock_;
+    if (metal_win_batch_df2_active()) {
+        ensure_df2_seqs();
+        if (bound_ >= 0 && bound_ < (int) df2_seqs_.size()) {
+            df2_seqs_[(size_t) bound_] = Df2SeqState{};
+            df2_seqs_[(size_t) bound_].synced_pos = pos;
+            df2_seqs_[(size_t) bound_].warm_tokens = hit->warm_tokens;
+        }
+        if (bound_ == 0) {
+            df2_owner_seq_ = 0;
+            df2_synced_pos_ = pos;
+            df2_warm_tokens_ = hit->warm_tokens;
+        }
+    } else if (df2_multi_on_) {
+        if (bound_ >= 0 && bound_ < (int) df2_slots_.size()) {
+            df2_slots_[(size_t) bound_] = Df2SlotState{};
+            df2_slots_[(size_t) bound_].synced_pos = pos;
+            df2_slots_[(size_t) bound_].warm_tokens = hit->warm_tokens;
+        }
+    } else {
+        df2_owner_seq_ = bound_;
+        df2_synced_pos_ = pos;
+        df2_warm_tokens_ = hit->warm_tokens;
+    }
+#else
     const int slot = (batch_df2_on_ && bound_ >= 0 && bound_ < df2_->num_slot_rings()) ? bound_ : 0;
     std::string err;
     if (!df2_->load_slot_ring_host(slot, hit->buf.data(), hit->epoch, err)) return;
@@ -20643,6 +20814,7 @@ void Qwen4::on_state_loaded(const uint8_t* state, size_t bytes, int64_t pos) {
         df2_synced_pos_ = pos;
         df2_warm_tokens_ = hit->warm_tokens;
     }
+#endif
 #else
     (void) state;
     (void) bytes;

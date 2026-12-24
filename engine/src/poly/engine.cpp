@@ -35555,6 +35555,16 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         }
         behind.wait();
         settle.now();
+#if defined(STRATA_GPU_METAL)
+        if (n > 0 && !checkpoint_packed() && wants_mid_read_state_saved()) {
+            const int64_t read_pos0 = pos_ - n;
+            for (int m = 0; m < n_marks; ++m) {
+                if (marks[m].state && marks[m].at > 0 && marks[m].at <= n) {
+                    on_state_saved(marks[m].state, card_state_bytes(), read_pos0 + marks[m].at);
+                }
+            }
+        }
+#endif
         return true;
     }
     // STRATA_POLY_STAGE_NEXT: where a call's row tables go to the card by a kernel (kernel_tables_): a copy of them
@@ -36322,8 +36332,9 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     else if (n > 0) {
         on_read_done(pos0, n);
         if (!checkpoint_packed()) {
+            const bool mid_read = wants_mid_read_state_saved();
             for (int m = 0; m < n_marks; ++m)
-                if (marks[m].state && marks[m].at == n)
+                if (marks[m].state && (marks[m].at == n || (mid_read && marks[m].at > 0 && marks[m].at < n)))
                     on_state_saved(marks[m].state, card_state_bytes(), pos0 + marks[m].at);
         }
     }
@@ -36448,8 +36459,9 @@ bool Engine::read_groups(const Mark* marks, int n_marks, const std::function<boo
     if (n > 0) {
         on_read_done(pos0, n);
         if (!checkpoint_packed()) {
+            const bool mid_read = wants_mid_read_state_saved();
             for (int m = 0; m < n_marks; ++m)
-                if (marks[m].state && marks[m].at == n)
+                if (marks[m].state && (marks[m].at == n || (mid_read && marks[m].at > 0 && marks[m].at < n)))
                     on_state_saved(marks[m].state, card_state_bytes(), pos0 + marks[m].at);
         }
     }

@@ -169,6 +169,9 @@ protected:
     void on_co_read_done() override;
     void on_co_read_abort() override;
     void on_end_read() override;
+#if defined(STRATA_GPU_METAL)
+    bool wants_mid_read_state_saved() const noexcept override;
+#endif
     void on_state_saved(const uint8_t* state, size_t bytes, int64_t pos) override;
     void on_state_loaded(const uint8_t* state, size_t bytes, int64_t pos) override;
 #if defined(STRATA_GPU_METAL)
@@ -1448,7 +1451,7 @@ private:
     float* d_batch_df2_step_taps_ = nullptr;
     std::vector<int64_t> df2_slot_synced_pos_;
     std::vector<int64_t> df2_slot_warm_tokens_;
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_SYCL)
     struct Df2RingSnap {
         uint64_t key = 0;
         int64_t pos = -1;
@@ -1460,6 +1463,9 @@ private:
     static constexpr size_t kDf2RingCacheMax = 4;
     std::vector<Df2RingSnap> df2_ring_cache_;
     uint64_t df2_ring_cache_clock_ = 0;
+#if defined(STRATA_GPU_METAL)
+    std::vector<uint8_t> df2_ring_save_tmp_;
+#endif
 #endif
 };
 
