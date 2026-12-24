@@ -2827,6 +2827,17 @@ void Mmq::mul_at(const void* w, const int64_t* at, int ggml_type, int64_t w_rows
     });
 }
 
+bool Mmq::mul_scatter(const void*, int, int64_t, int64_t, size_t, int, const void*, const int32_t*, const int32_t*,
+                      const float*, int64_t, int64_t, float*, int64_t, void*, const int32_t*) const {
+    return false;
+}
+
+bool Mmq::mul_at_scatter(const void*, const int64_t*, int, int64_t, int64_t, int, const void*, const int32_t*,
+                         const int32_t*, const float*, int64_t, int64_t, float*, int64_t, void*,
+                         const int32_t*) const {
+    return false;
+}
+
 // the dense path's halves: the matrix and the rows (none for the experts' products, which go by ids)
 Mmq::Work Mmq::work(int ggml_type, int64_t w_rows, int64_t w_cols, int64_t rows, bool by_ids, int64_t) {
     Work wk;

@@ -21,6 +21,7 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
+#include "nvfp4_down_scatter_policy.hpp"
 #include "nvfp4_x2.hpp"
 #include "nvfp4_x2_quant.hpp"
 
@@ -270,8 +271,10 @@ struct MulArgs {
 // FAST=true (opt-in STRATA_POLY_NVFP4_FAST=1): hoists token row pointers out of the K-step loop and pairs 4 lanes
 // per token (two 32-byte L2 sector-aligned 64B cp.async transactions per token + 1 warp-packed 16B remainder chunk),
 // delivering the exact same bytes to the exact same shared-memory addresses (0-ULP bit-exact vs FAST=false).
-template <bool FAST>
-__global__ __launch_bounds__(kThreads, 1) void mul_kernel(const MulArgs a) {
+// STAGES=2 (opt-in STRATA_POLY_NVFP4_DOWN_SCATTER=1): uses 38,912 B shared memory for 2 CTAs/SM occupancy on sm_120
+// while keeping the MMA accumulation order 0-ULP bit-exact with STAGES=3.
+template <bool FAST, int STAGES>
+__global__ __launch_bounds__(kThreads, STAGES == 2 ? 2 : 1) void mul_kernel(const MulArgs a) {
 #ifdef STRATA_X2_FP4
     extern __shared__ __align__(16) uint8_t sm[];
     const int e = blockIdx.z;
@@ -331,17 +334,17 @@ __global__ __launch_bounds__(kThreads, 1) void mul_kernel(const MulArgs a) {
     };
 
     float acc[2][4][4] = {};
-    for (int s = 0; s < kStages - 1; ++s) {
+    for (int s = 0; s < STAGES - 1; ++s) {
         if (s < a.steps) load(s, s);
         commit();
     }
     const int wr0 = warp_rows(warp), wt0 = warp_toks(warp);
     for (int step = 0; step < a.steps; ++step) {
-        wait_groups<kStages - 2>();
+        wait_groups<STAGES - 2>();
         __syncthreads();   // the stage is in, and every warp is done with the one the next copy overwrites
-        if (step + kStages - 1 < a.steps) load((step + kStages - 1) % kStages, step + kStages - 1);
+        if (step + STAGES - 1 < a.steps) load((step + STAGES - 1) % STAGES, step + STAGES - 1);
         commit();
-        const int st = step % kStages;
+        const int st = step % STAGES;
 #pragma unroll
         for (int blk = 0; blk < kBlocksPerStep; ++blk) {
             uint32_t A[2][4], sa[2];
@@ -392,7 +395,146 @@ __global__ __launch_bounds__(kThreads, 1) void mul_kernel(const MulArgs a) {
 #endif
 }
 
+struct ScatterArgs {
+    const uint8_t* w;      // matrix e at w + (at ? at[e] : e * stride)
+    const int64_t* at;     // optional device byte offsets (64-bit, >4 GiB caches safe)
+    size_t stride;
+    size_t w_row;          // bytes of a weight row
+    int w_rows;
+    int steps;             // kK-value steps along a row
+    const uint8_t* xq;
+    size_t x_row;          // bytes of an activation row (both terms)
+    const float* gs;       // the rows' scales
+    const int32_t* bounds;
+    const int32_t* row_tok;
+    const float* row_w;
+    const int32_t* from;   // row i reads row from[i] of xq, or row i without it
+    int total_rows;
+    float* dst;
+    int64_t ld;
+};
+
+// Identical cp.async + Blackwell m16n8k64 FP4 MMA mainloop and SMEM output transpose as mul_kernel,
+// followed by a coalesced weighted atomicAdd epilogue into row row_tok[r] of dst.
+template <bool FAST, int STAGES>
+__global__ __launch_bounds__(kThreads, STAGES == 2 ? 2 : 1) void mul_scatter_kernel(const ScatterArgs a) {
+#ifdef STRATA_X2_FP4
+    extern __shared__ __align__(16) uint8_t sm[];
+    const int e = blockIdx.z;
+    const int b0 = a.bounds ? a.bounds[e] : 0, b1 = a.bounds ? a.bounds[e + 1] : a.total_rows;
+    const int t0 = b0 + (int) blockIdx.y * kN;
+    if (t0 >= b1) return;
+    const int r0 = (int) blockIdx.x * kM;
+    const uint8_t* w = a.at ? (a.w + a.at[e]) : (a.w + (size_t) e * a.stride);
+    const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
+
+    const int tok4 = tid >> 2;
+    const int sub4 = tid & 3;
+    const uint8_t* x_base4 = nullptr;
+    const uint8_t* x_base1 = nullptr;
+    if constexpr (FAST) {
+        int xr4 = min(t0 + tok4, b1 - 1);
+        if (a.from) xr4 = a.from[xr4];
+        x_base4 = a.xq + (size_t) xr4 * a.x_row;
+        if (tid < kN) {
+            int xr1 = min(t0 + tid, b1 - 1);
+            if (a.from) xr1 = a.from[xr1];
+            x_base1 = a.xq + (size_t) xr1 * a.x_row;
+        }
+    }
+
+    const auto load = [&](int stage, int step) {
+        for (int i = tid; i < kWPieces; i += kThreads) {
+            int row, byte;
+            w_piece(i, row, byte);
+            const int wr = min(r0 + row, a.w_rows - 1);
+            copy8(sm + w_smem(stage, row, 0) + byte,
+                  w + (size_t) wr * a.w_row + (size_t) step * (kBlocksPerStep * kBlockBytes) + byte);
+        }
+        if constexpr (FAST) {
+            const size_t step_off = (size_t) step * kTStride;
+            const uint8_t* src4 = x_base4 + step_off;
+            const int shift4 = (int) (((uintptr_t) src4 >> 4) & 1u);
+            uint8_t* dst4 = sm + t_smem(stage, tok4, 0, 0);
+            const int c0 = shift4 + sub4;
+            const int c1 = shift4 + 4 + sub4;
+            copy16(dst4 + 16 * c0, src4 + 16 * c0);
+            copy16(dst4 + 16 * c1, src4 + 16 * c1);
+            if (tid < kN) {
+                const uint8_t* src1 = x_base1 + step_off;
+                const int c_rem = (((uintptr_t) src1 >> 4) & 1u) ? 0 : 8;
+                copy16(sm + t_smem(stage, tid, 0, 0) + 16 * c_rem, src1 + 16 * c_rem);
+            }
+        } else {
+            for (int i = tid; i < kTPieces; i += kThreads) {
+                int tok, byte;
+                t_piece(i, tok, byte);
+                int xr = min(t0 + tok, b1 - 1);
+                if (a.from) xr = a.from[xr];
+                copy16(sm + t_smem(stage, tok, 0, 0) + byte, a.xq + (size_t) xr * a.x_row + (size_t) step * kTStride + byte);
+            }
+        }
+    };
+
+    float acc[2][4][4] = {};
+    for (int s = 0; s < STAGES - 1; ++s) {
+        if (s < a.steps) load(s, s);
+        commit();
+    }
+    const int wr0 = warp_rows(warp), wt0 = warp_toks(warp);
+    for (int step = 0; step < a.steps; ++step) {
+        wait_groups<STAGES - 2>();
+        __syncthreads();   // the stage is in, and every warp is done with the one the next copy overwrites
+        if (step + STAGES - 1 < a.steps) load((step + STAGES - 1) % STAGES, step + STAGES - 1);
+        commit();
+        const int st = step % STAGES;
+#pragma unroll
+        for (int blk = 0; blk < kBlocksPerStep; ++blk) {
+            uint32_t A[2][4], sa[2];
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt) {
+                const uint8_t* p = sm + w_smem(st, wr0 + 16 * mt, blk);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) A[mt][i] = ld32(p + a_row(lane, i) * kWStride + 4 * a_word(lane, i));
+                sa[mt] = ld32(p + a_scale_row(lane) * kWStride);
+            }
+#pragma unroll
+            for (int term = 0; term < 2; ++term)
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    const uint8_t* p = sm + t_smem(st, wt0 + 8 * nt + lane / 4, blk, term);
+                    const uint32_t B0 = ld32(p + 4 * b_word(lane, 0)), B1 = ld32(p + 4 * b_word(lane, 1)), sb = ld32(p);
+#pragma unroll
+                    for (int mt = 0; mt < 2; ++mt) mma(acc[mt][nt], A[mt], B0, B1, sa[mt], sb);
+                }
+        }
+    }
+    wait_groups<0>();
+    __syncthreads();
+
+    float* out = (float*) sm;
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+                out[(wt0 + 8 * nt + c_col(lane, i)) * kOutStride + wr0 + 16 * mt + c_row(lane, i)] = acc[mt][nt][i];
+    __syncthreads();
+    const int cols = min(kM, a.w_rows - r0);
+    for (int tok = warp; tok < kN && t0 + tok < b1; tok += kThreads / 32) {
+        const int r = t0 + tok;
+        const float gw = a.gs[a.from ? a.from[r] : r] * a.row_w[r];
+        const int dst_tok = a.row_tok[r];
+        float* d = a.dst + (int64_t) dst_tok * a.ld + r0;
+        const float* o = out + tok * kOutStride;
+        for (int c = lane; c < cols; c += 32) atomicAdd(d + c, o[c] * gw);
+    }
+#endif
+}
+
 std::atomic<int> g_fast_override{-1};
+std::atomic<int> g_stages2_override{-1};
 
 void launch_mul(const void* w, const int64_t* at, int64_t w_rows, int64_t w_cols, size_t stride, int n, const void* xq,
                 const int32_t* bounds, const int32_t* ids, int64_t total_rows, int64_t max_rows, float* dst,
@@ -419,11 +561,54 @@ void launch_mul(const void* w, const int64_t* at, int64_t w_rows, int64_t w_cols
     a.ld = ld_dst;
     a.vec = (uintptr_t) dst % 16 == 0 && ld_dst % 4 == 0;
     const dim3 grid((unsigned) ((w_rows + kM - 1) / kM), (unsigned) ((max_rows + kN - 1) / kN), (unsigned) n);
-    if (nvfp4_x2_fast_enabled())
-        mul_kernel<true><<<grid, kThreads, kSmemBytes, (cudaStream_t) stream>>>(a);
-    else
-        mul_kernel<false><<<grid, kThreads, kSmemBytes, (cudaStream_t) stream>>>(a);
+    const bool fast = nvfp4_x2_fast_enabled();
+    if (nvfp4_x2_stages2_enabled()) {
+        if (fast)
+            mul_kernel<true, kStages2><<<grid, kThreads, kSmemBytes2, (cudaStream_t) stream>>>(a);
+        else
+            mul_kernel<false, kStages2><<<grid, kThreads, kSmemBytes2, (cudaStream_t) stream>>>(a);
+    } else {
+        if (fast)
+            mul_kernel<true, kStages><<<grid, kThreads, kSmemBytes, (cudaStream_t) stream>>>(a);
+        else
+            mul_kernel<false, kStages><<<grid, kThreads, kSmemBytes, (cudaStream_t) stream>>>(a);
+    }
     ck(cudaGetLastError(), at ? "product at offsets" : "product");
+}
+
+void launch_mul_scatter(const void* w, const int64_t* at, int64_t w_rows, int64_t w_cols, size_t stride, int n,
+                        const void* xq, const int32_t* bounds, const int32_t* row_tok, const float* row_w,
+                        int64_t total_rows, int64_t max_rows, float* dst, int64_t ld_dst, void* stream,
+                        const int32_t* from) {
+    if (n <= 0 || max_rows <= 0 || w_rows <= 0) return;
+    if (!w || !xq || !row_tok || !row_w || !dst || w_cols <= 0 || w_cols % kK != 0 || (uintptr_t) w % 8 != 0 ||
+        (!at && n > 1 && stride % 8 != 0))
+        throw std::runtime_error("nvfp4 x2 scatter: invalid arguments or matrix of " + std::to_string(w_cols) +
+                                 " columns not 8-byte aligned");
+    const size_t w_row = (size_t) (w_cols / kBlock) * kBlockBytes;
+    ScatterArgs a;
+    a.w = (const uint8_t*) w;
+    a.at = at;
+    a.stride = stride;
+    a.w_row = w_row;
+    a.w_rows = (int) w_rows;
+    a.steps = (int) (w_cols / kK);
+    a.xq = (const uint8_t*) xq;
+    a.x_row = row_bytes(w_cols);
+    a.gs = row_scales(xq, total_rows, w_cols);
+    a.bounds = bounds;
+    a.row_tok = row_tok;
+    a.row_w = row_w;
+    a.from = from;
+    a.total_rows = (int) total_rows;
+    a.dst = dst;
+    a.ld = ld_dst;
+    const dim3 grid((unsigned) ((w_rows + kM - 1) / kM), (unsigned) ((max_rows + kN - 1) / kN), (unsigned) n);
+    if (nvfp4_x2_fast_enabled())
+        mul_scatter_kernel<true, kStages2><<<grid, kThreads, kSmemBytes2, (cudaStream_t) stream>>>(a);
+    else
+        mul_scatter_kernel<false, kStages2><<<grid, kThreads, kSmemBytes2, (cudaStream_t) stream>>>(a);
+    ck(cudaGetLastError(), at ? "scatter product at offsets" : "scatter product");
 }
 
 }  // namespace
@@ -439,6 +624,14 @@ bool nvfp4_x2_fast_enabled() {
 }
 
 void nvfp4_x2_set_fast_override(int mode) { g_fast_override.store(mode, std::memory_order_relaxed); }
+
+bool nvfp4_x2_stages2_enabled() {
+    const int ov = g_stages2_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    return nvfp4_down_scatter_enabled();
+}
+
+void nvfp4_x2_set_stages2_override(int mode) { g_stages2_override.store(mode, std::memory_order_relaxed); }
 
 // Asked once a device, and only for a matrix mmq_own.cu's x2_rows() lets through (an NVFP4 matrix, and the variable
 // asks for the products).  Without the 12xa image the probe itself fails or reports 0; that error is cleared, and an
@@ -456,8 +649,13 @@ bool nvfp4_x2_built() {
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
         bool has = false;
         cudaFuncAttributes fa;
-        if (major == 12 && cudaFuncGetAttributes(&fa, (const void*) mul_kernel<false>) == cudaSuccess &&
-            cudaFuncGetAttributes(&fa, (const void*) mul_kernel<true>) == cudaSuccess) {
+        if (major == 12 &&
+            cudaFuncGetAttributes(&fa, (const void*) mul_kernel<false, kStages>) == cudaSuccess &&
+            cudaFuncGetAttributes(&fa, (const void*) mul_kernel<true, kStages>) == cudaSuccess &&
+            cudaFuncGetAttributes(&fa, (const void*) mul_kernel<false, kStages2>) == cudaSuccess &&
+            cudaFuncGetAttributes(&fa, (const void*) mul_kernel<true, kStages2>) == cudaSuccess &&
+            cudaFuncGetAttributes(&fa, (const void*) mul_scatter_kernel<false, kStages2>) == cudaSuccess &&
+            cudaFuncGetAttributes(&fa, (const void*) mul_scatter_kernel<true, kStages2>) == cudaSuccess) {
             int* d = nullptr;
             int h = 0;
             if (cudaMalloc(&d, sizeof(int)) == cudaSuccess) {
@@ -466,10 +664,18 @@ bool nvfp4_x2_built() {
                 cudaFree(d);
             }
             has = has &&
-                  cudaFuncSetAttribute((const void*) mul_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                       kSmemBytes) == cudaSuccess &&
-                  cudaFuncSetAttribute((const void*) mul_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                       kSmemBytes) == cudaSuccess;
+                  cudaFuncSetAttribute((const void*) mul_kernel<false, kStages>,
+                                       cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes) == cudaSuccess &&
+                  cudaFuncSetAttribute((const void*) mul_kernel<true, kStages>,
+                                       cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes) == cudaSuccess &&
+                  cudaFuncSetAttribute((const void*) mul_kernel<false, kStages2>,
+                                       cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes2) == cudaSuccess &&
+                  cudaFuncSetAttribute((const void*) mul_kernel<true, kStages2>,
+                                       cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes2) == cudaSuccess &&
+                  cudaFuncSetAttribute((const void*) mul_scatter_kernel<false, kStages2>,
+                                       cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes2) == cudaSuccess &&
+                  cudaFuncSetAttribute((const void*) mul_scatter_kernel<true, kStages2>,
+                                       cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes2) == cudaSuccess;
         }
         if (!pending) cudaGetLastError();
         known[dev].store(has ? 2 : 1);
@@ -524,6 +730,22 @@ void nvfp4_x2_mul_at(const void* w, const int64_t* at, int64_t w_rows, int64_t w
                      const int32_t* bounds, const int32_t* ids, int64_t total_rows, int64_t max_rows, float* dst,
                      int64_t ld_dst, void* stream, const int32_t* from) {
     launch_mul(w, at, w_rows, w_cols, 0, n, xq, bounds, ids, total_rows, max_rows, dst, ld_dst, stream, from);
+}
+
+void nvfp4_x2_mul_scatter(const void* w, int64_t w_rows, int64_t w_cols, size_t stride, int n, const void* xq,
+                          const int32_t* bounds, const int32_t* row_tok, const float* row_w, int64_t total_rows,
+                          int64_t max_rows, float* dst, int64_t ld_dst, void* stream, const int32_t* from) {
+    launch_mul_scatter(w, nullptr, w_rows, w_cols, stride, n, xq, bounds, row_tok, row_w, total_rows, max_rows, dst,
+                       ld_dst, stream, from);
+}
+
+void nvfp4_x2_mul_at_scatter(const void* w, const int64_t* at, int64_t w_rows, int64_t w_cols, int n, const void* xq,
+                             const int32_t* bounds, const int32_t* row_tok, const float* row_w, int64_t total_rows,
+                             int64_t max_rows, float* dst, int64_t ld_dst, void* stream, const int32_t* from) {
+    if (n > 0 && max_rows > 0 && w_rows > 0 && !at)
+        throw std::runtime_error("nvfp4 x2 scatter: null offsets");
+    launch_mul_scatter(w, at, w_rows, w_cols, 0, n, xq, bounds, row_tok, row_w, total_rows, max_rows, dst, ld_dst,
+                       stream, from);
 }
 
 }  // namespace strata::poly

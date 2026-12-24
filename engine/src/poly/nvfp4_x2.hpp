@@ -80,15 +80,17 @@ STRATA_X2_HD const float* row_scales(const void* xq, int64_t rows, int64_t cols)
 // both it and the code reads apart.  57 KiB (58,368 bytes) with 3 stages, one block a multiprocessor on sm_120
 // (99 KiB at most for a block, 100 KiB a multiprocessor).
 
-constexpr int kM = 128, kN = 64, kK = 128, kStages = 3, kThreads = 256;
+constexpr int kM = 128, kN = 64, kK = 128, kStages = 3, kStages2 = 2, kThreads = 256;
 constexpr int kBlocksPerStep = kK / kBlock;
 constexpr int kWStride = 80, kTStride = kBlocksPerStep * kPairBytes;
 constexpr int kWStage = kM * kWStride, kTStage = kN * kTStride;
 constexpr int kStageBytes = kWStage + kTStage;
 constexpr int kSmemBytes = kStages * kStageBytes;
+constexpr int kSmemBytes2 = kStages2 * kStageBytes;
 // the output tile, tokens by weight rows, staged in the pipeline's memory for whole-row stores
 constexpr int kOutStride = kM + 4;
 static_assert(kN * kOutStride * (int) sizeof(float) <= kSmemBytes, "the output tile fits the pipeline's memory");
+static_assert(kN * kOutStride * (int) sizeof(float) <= kSmemBytes2, "output tile fits 2-stage pipeline memory");
 static_assert(kStageBytes % 16 == 0 && kWStage % 16 == 0, "cp.async destinations stay 16-byte aligned");
 
 STRATA_X2_HD int w_smem(int stage, int row, int blk) {
@@ -156,10 +158,25 @@ void nvfp4_x2_mul(const void* w, int64_t w_rows, int64_t w_cols, size_t stride, 
 void nvfp4_x2_mul_at(const void* w, const int64_t* at, int64_t w_rows, int64_t w_cols, int n, const void* xq,
                      const int32_t* bounds, const int32_t* ids, int64_t total_rows, int64_t max_rows, float* dst,
                      int64_t ld_dst, void* stream, const int32_t* from);
+/// Mmq::mul_scatter()'s product for NVFP4 matrices: computes the product like nvfp4_x2_mul(), then atomically
+/// accumulates row r scaled by row_w[r] into row row_tok[r] of dst (ld_dst floats a row).
+void nvfp4_x2_mul_scatter(const void* w, int64_t w_rows, int64_t w_cols, size_t stride, int n, const void* xq,
+                          const int32_t* bounds, const int32_t* row_tok, const float* row_w, int64_t total_rows,
+                          int64_t max_rows, float* dst, int64_t ld_dst, void* stream, const int32_t* from);
+/// Mmq::mul_at_scatter()'s product for NVFP4 matrices at arbitrary 64-bit byte offsets `at[0..n-1]` from `w`,
+/// fusing the weighted atomic scatter-add into row row_tok[r] of dst.
+void nvfp4_x2_mul_at_scatter(const void* w, const int64_t* at, int64_t w_rows, int64_t w_cols, int n, const void* xq,
+                             const int32_t* bounds, const int32_t* row_tok, const float* row_w, int64_t total_rows,
+                             int64_t max_rows, float* dst, int64_t ld_dst, void* stream, const int32_t* from);
 /// Opt-in STRATA_POLY_NVFP4_FAST=1 (default OFF): 32-byte sector-coalesced activation cp.async producer and
 /// Mmq::mul_at() pointer-table dispatch on Blackwell sm_120.
 bool nvfp4_x2_fast_enabled();
 /// For tests: override fast producer selection (-1 = follow STRATA_POLY_NVFP4_FAST env, 0 = stock, 1 = fast).
 void nvfp4_x2_set_fast_override(int mode);
+/// Opt-in 2-stage pipeline (38,912 B SMEM, 2 CTAs/SM on Blackwell sm_120), controlled by
+/// STRATA_POLY_NVFP4_DOWN_SCATTER=1 (default OFF).
+bool nvfp4_x2_stages2_enabled();
+/// For tests: override pipeline stage count (-1 = follow nvfp4_down_scatter_enabled(), 0 = STAGES=3, 1 = STAGES=2).
+void nvfp4_x2_set_stages2_override(int mode);
 
 }  // namespace strata::poly

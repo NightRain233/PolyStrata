@@ -161,6 +161,17 @@ void Mmq::mul_at(const void*, const int64_t*, int, int64_t, int64_t, int, const 
     throw std::logic_error("strata-poly prompt product: matrices at offsets need int8() (mmq_own.cu)");
 }
 
+bool Mmq::mul_scatter(const void*, int, int64_t, int64_t, size_t, int, const void*, const int32_t*, const int32_t*,
+                      const float*, int64_t, int64_t, float*, int64_t, void*, const int32_t*) const {
+    return false;
+}
+
+bool Mmq::mul_at_scatter(const void*, const int64_t*, int, int64_t, int64_t, int, const void*, const int32_t*,
+                         const int32_t*, const float*, int64_t, int64_t, float*, int64_t, void*,
+                         const int32_t*) const {
+    return false;
+}
+
 void Mmq::give(float*, size_t, void*, size_t, void*) {}
 
 void Mmq::mul(const void* w, int type, int64_t w_rows, int64_t w_cols, size_t stride, int n, const void* xq,
