@@ -22,6 +22,7 @@
 #include "gdn_state_bf16.hpp"
 #include "qwen4_kernels.hpp"
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#include "canon_wkey.hpp"
 #include "dense_tc.hpp"
 #include "hc_fp8.hpp"
 #include "moe_grouped.hpp"
@@ -8930,6 +8931,50 @@ int Qwen4::tail_key(int il, int) const {
 #endif
     if (!loop_on()) return base;
     return pass_of(il) + base;
+}
+
+bool Qwen4::step_wkey_uses_max_room(int R) const {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (!poly::cuda_canon_wkey_enabled()) return false;
+    if (basinkv_on() || kv_ring() != 0 || idx_pool_fp16() ||
+        d_seg_slots_ == nullptr || seg_slot_stride_ <= 0 || seg_slot_stride_ < sequences() ||
+        sequences() <= 0 || sequences() > 255 || !q4_multi_seg_attn_enabled() ||
+        loop_on() || tree_verify_ || tree16_verify_ || ro_step_verify_tree_ ||
+        R < 1 || R > kQsaSegMaxRows ||
+        q_ == nullptr || at_ == nullptr || head_dim_ <= 0 || head_dim_ > 512 || (head_dim_ & 31) != 0 ||
+        n_kv_ <= 0 || n_head_ <= 0 || (n_head_ % n_kv_) != 0) {
+        return false;
+    }
+    if (lo_ < 0 || hi_ > (int) blocks_.size() || hi_ > (int) slots_.size()) return false;
+    for (int il = lo_; il < hi_; ++il) {
+        const Block& B = blocks_[(size_t) il];
+        if (!B.gdn) {
+            const CacheSlot& S = active_slot(il);
+            if (S.seg_idx < 0 || S.seg_idx >= n_attn_slots_) return false;
+            if (B.idx_block <= 0) {
+                // Dense (non-QSA) layers scale merge SMEM with n_chunks = ceil(max_sized / chunk_sz); cap at
+                // 512K (<= 8192 chunks, <= 64 KiB SMEM warmed by q4_seg_attn_warmup()) so q4_seg_attend() cannot
+                // decline into the per-slot room(m) fallback.
+                if (opt_.max_context > 524288) return false;
+            } else if (qsa_sel_ids_ == nullptr || qsa_sel_count_ == nullptr || qsa_sel_cap_ <= 0) {
+                return false;
+            }
+        }
+    }
+    return true;
+#else
+    (void) R;
+    return false;
+#endif
+}
+
+int Qwen4::step_wkey_gdn_mode_key() const {
+    if (tree16_verify_) return 5;
+    if (ro_step_verify_) return 4;
+    if (tree_verify_) return 2;
+    if (step_ro_verify_) return 3;
+    if (ro_verify_) return 1;
+    return 0;
 }
 
 void Qwen4::hk_clear_all() {
