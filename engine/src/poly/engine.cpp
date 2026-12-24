@@ -20454,6 +20454,25 @@ void Engine::embed_rows(const int32_t* tokens, int64_t pos, int n, float* rows) 
         for (int t = 0; t < n; ++t) one(t);
 }
 
+// Single-stream variant of embed_rows(): writes stride n_embd_ (stream 0 only) so callers can upload 1x
+// and broadcast across residual streams on the GPU without redundant CPU stream replication.
+void Engine::embed_rows_single(const int32_t* tokens, int64_t pos, int n, float* dst_1s) const {
+    check_image_rows(pos, n);
+    for (int t = 0; t < n; ++t)
+        if ((tokens[t] < 0 || tokens[t] >= n_vocab_) && !image_at(pos + t))
+            throw std::runtime_error("a token id is outside the vocabulary");
+    const size_t e_row = (size_t) n_embd_;
+    const float scale = embed_scale();
+    const auto one = [&](int t) {
+        float* r = dst_1s + (size_t) t * e_row;
+        if (!input(tokens[t], pos + t, r) && scale != 1.f)
+            for (size_t i = 0; i < e_row; ++i) r[i] *= scale;
+    };
+    if (n >= 64 && workers_) workers_->run(n, one);
+    else
+        for (int t = 0; t < n; ++t) one(t);
+}
+
 void Engine::dbg(const char* name, int il, const float* dev, int n) {
     if (!opt_.dump) return;
     std::vector<float> h((size_t) n);
@@ -38082,14 +38101,99 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                         const int lp = p - w.p0;
                         return lp < 2 ? (r0 + (size_t) lp * part) : (cuda_agg_r_ + (size_t) (lp - 2) * part);
                     };
-                    for (int p = w.p0; p < w.p1; ++p) {
-                        const Pack& pk = packs_[(size_t) p];
-                        const Call& call = calls_[(size_t) pk.first];
-                        if (call.seq != bound_) hold(call.seq);
-                        embed_rows(call.tok, call.pos, call.m, h_r_);
-                        ck(cudaMemcpyAsync(slot_ptr(p), h_r_, (size_t) pk.m * r_bytes, cudaMemcpyHostToDevice, cs(st_)),
-                           "embed");
-                        sync_st("embed");
+                    bool win_embed_bcast_ok = cuda_agg_embed_bcast_enabled() && streams() > 1 && cur_ != nullptr &&
+                                              h_r_ != nullptr && rows_ > 0 && buf_rows_ >= rows_ && n_embd_ > 0;
+                    if (win_embed_bcast_ok) {
+                        for (int p = w.p0; p < w.p1; ++p) {
+                            const Pack& pk = packs_[(size_t) p];
+                            const Call& call = calls_[(size_t) pk.first];
+                            if (pk.n != 1 || call.m != pk.m || pk.m <= 0 || pk.m > rows_) {
+                                win_embed_bcast_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (win_embed_bcast_ok) {
+                        struct EmbedBcastPipe {
+                            void* stream = nullptr;
+                            cudaEvent_t ev[2] = {nullptr, nullptr};
+                            bool recorded[2] = {false, false};
+
+                            explicit EmbedBcastPipe(void* s) : stream(s) {
+                                for (int i = 0; i < 2; ++i) {
+                                    if (const cudaError_t e = cudaEventCreateWithFlags(&ev[i], cudaEventDisableTiming);
+                                        e != cudaSuccess) {
+                                        cleanup_noexcept();
+                                        throw std::runtime_error(std::string("embed bcast event: ") +
+                                                                 cudaGetErrorString(e));
+                                    }
+                                }
+                            }
+                            void sync_all_checked() {
+                                for (int i = 0; i < 2; ++i) {
+                                    if (recorded[i]) {
+                                        ck(cudaEventSynchronize(ev[i]), "embed bcast");
+                                        recorded[i] = false;
+                                    }
+                                }
+                            }
+                            ~EmbedBcastPipe() { cleanup_noexcept(); }
+
+                            EmbedBcastPipe(const EmbedBcastPipe&) = delete;
+                            EmbedBcastPipe& operator=(const EmbedBcastPipe&) = delete;
+
+                        private:
+                            void cleanup_noexcept() noexcept {
+                                if ((recorded[0] || recorded[1]) && stream != nullptr) {
+                                    (void) cudaStreamSynchronize(cs(stream));
+                                    recorded[0] = false;
+                                    recorded[1] = false;
+                                }
+                                for (int i = 0; i < 2; ++i) {
+                                    if (ev[i] != nullptr) {
+                                        (void) cudaEventDestroy(ev[i]);
+                                        ev[i] = nullptr;
+                                    }
+                                }
+                            }
+                        } embed_pipe{st_};
+
+                        float* const d_tmp_1s = cur_;
+                        const size_t slot_floats = (size_t) rows_ * e_row;
+                        for (int p = w.p0; p < w.p1; ++p) {
+                            const Pack& pk = packs_[(size_t) p];
+                            const Call& call = calls_[(size_t) pk.first];
+                            if (call.seq != bound_) hold(call.seq);
+                            const int slot = (p - w.p0) & 1;
+                            float* const h_slot = h_r_ + (size_t) slot * slot_floats;
+                            if (embed_pipe.recorded[slot]) {
+                                ck(cudaEventSynchronize(embed_pipe.ev[slot]), "embed bcast");
+                                embed_pipe.recorded[slot] = false;
+                            }
+                            embed_rows_single(call.tok, call.pos, call.m, h_slot);
+                            ck(cudaMemcpyAsync(d_tmp_1s, h_slot, (size_t) pk.m * e_row * sizeof(float),
+                                               cudaMemcpyHostToDevice, cs(st_)),
+                               "embed bcast");
+                            ck(cudaEventRecord(embed_pipe.ev[slot], cs(st_)), "embed bcast");
+                            embed_pipe.recorded[slot] = true;
+                            broadcast_streams_f32(d_tmp_1s, slot_ptr(p), pk.m, n_embd_, streams(), st_);
+                            if (const cudaError_t q = cudaEventQuery(embed_pipe.ev[slot]);
+                                q != cudaSuccess && q != cudaErrorNotReady) {
+                                ck(q, "embed bcast");
+                            }
+                        }
+                        embed_pipe.sync_all_checked();
+                    } else {
+                        for (int p = w.p0; p < w.p1; ++p) {
+                            const Pack& pk = packs_[(size_t) p];
+                            const Call& call = calls_[(size_t) pk.first];
+                            if (call.seq != bound_) hold(call.seq);
+                            embed_rows(call.tok, call.pos, call.m, h_r_);
+                            ck(cudaMemcpyAsync(slot_ptr(p), h_r_, (size_t) pk.m * r_bytes, cudaMemcpyHostToDevice,
+                                               cs(st_)),
+                               "embed");
+                            sync_st("embed");
+                        }
                     }
                     if (bound_ != lead) hold(lead);
 
