@@ -3022,6 +3022,8 @@ bool Mmq::reads_by_index(int,int64_t cols) {
 bool Mmq::int8(int,int64_t) { return false; }   // rows in q8_1 or fp16 here, never gemm_iq_i8_quantize's
 bool Mmq::nvfp4(int,int64_t) { return false; }
 bool Mmq::nvfp4_fast() { return false; }
+bool Mmq::swiglu_nvfp4(const float*, void*, int, int, int64_t, float, float, float, const int32_t*, const float*,
+                       const float*, void*) { return false; }
 namespace {
 bool is_apple9_iq_sg2_type(int type) {
     return type == 16 || type == 17 || type == 18 || type == 19 ||

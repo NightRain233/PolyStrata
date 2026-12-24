@@ -51119,6 +51119,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_NVFP4_SWIGLU_FUSE",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/nvfp4_swiglu_fuse_policy.hpp",
+     "line": 40,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in (default OFF; accepts 1/true/on/yes ASCII case-insensitively): fuse SwiGLU + clamp directly into two-term NVFP4 activation quantization on Blackwell sm_120 (STRATA_PREFILL_NVFP4=w4a4x2), eliminating the FP32 hx_ HBM round-trip between gate/up and down projections (bit-exact 0-ULP vs swiglu_clamp_rows + nvfp4_x2_quantize; engine/src/poly/mmq_nvfp4_x2.cu).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_OMNI_TREE",
    "backends": [
     "cuda-hip"

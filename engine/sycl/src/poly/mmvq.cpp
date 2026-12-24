@@ -2601,6 +2601,8 @@ bool Mmq::reads_by_index(int, int64_t) { return false; }
 bool Mmq::int8(int ggml_type, int64_t w_cols) { return mmq_block(ggml_type) && w_cols % 32 == 0; }
 bool Mmq::nvfp4(int, int64_t) { return false; }
 bool Mmq::nvfp4_fast() { return false; }
+bool Mmq::swiglu_nvfp4(const float*, void*, int, int, int64_t, float, float, float, const int32_t*, const float*,
+                       const float*, void*) { return false; }
 
 // The rows as halves (the XMX and dense products' input) at xq_halves_at(); the Q8_1 blocks before them are written
 // only for the integer kernel, from the halves (q8_1_from_halves), by the product that takes it.

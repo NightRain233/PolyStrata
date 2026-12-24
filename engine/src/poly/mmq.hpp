@@ -37,6 +37,13 @@ public:
     /// True when STRATA_POLY_NVFP4_FAST=1 opt-in Blackwell NVFP4 prefill fast path is active.
     static bool nvfp4_fast();
 
+    /// Fused SwiGLU + clamp -> two-term NVFP4 activation quantization (STRATA_POLY_NVFP4_SWIGLU_FUSE=1).
+    /// Returns true if the fused Blackwell sm_120 NVFP4 path launched (writing `xq` directly from interleaved
+    /// [rows, 2 * n_ff] gate|up rows); returns false when !nvfp4(ggml_type, n_ff) or on non-sm_120 / non-CUDA builds.
+    static bool swiglu_nvfp4(const float* gu, void* xq, int ggml_type, int n_ff, int64_t rows, float limit,
+                             float g_scale, float u_scale, const int32_t* ex_ids, const float* g_scales,
+                             const float* u_scales, void* stream);
+
     /// The rows of a product with a matrix of ggml_type: row i of xq is row ids[i] of x, or row i when ids is null.
     /// x has ld floats a row, 16-byte aligned.  The rows are interleaved in xq, so a product takes the xq of one
     /// call whole.
