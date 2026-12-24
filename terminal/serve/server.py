@@ -11006,6 +11006,7 @@ class Service:
         self.drop_oldest = False                      # #17 (opt-in): a conversation too long loses its oldest turns
         self.truncate_middle = False                  # opt-in: keep a prompt's beginning and ending when it will not fit
         self.preserve_thinking = False                # #25 (opt-in): earlier turns keep their thinking in the prompt
+        self.preserve_thinking_configured = False     # the config explicitly set preserve_thinking (true or false)
         self.reasoning_memory: collections.OrderedDict[str, str] = collections.OrderedDict()   # remember_reasoning()
         # Prefix-preserving restore for reasoning_content dropped by OpenAI/Anthropic clients on follow-up turns.
         # Keyed by SHA-256 of (preceding canonical conversation prefix, normalized assistant answer + tool calls)
@@ -14191,6 +14192,23 @@ class Service:
                     self._tpl_cache_put(self._render_inc_cache, (n_msg, cache_key), (_freeze_val(filtered), prompt[:-len(gen_suffix)]))
         return prompt
 
+    def _preserve_thinking_default_kw(self) -> dict[str, bool]:
+        if self.preserve_thinking:
+            return {"preserve_thinking": True}
+        if getattr(self, "preserve_thinking_configured", False):
+            return {"preserve_thinking": False}
+        return {}
+
+    def _effective_preserve_thinking(self, kwargs: dict) -> bool:
+        req = kwargs.get("preserve_thinking")
+        if isinstance(req, bool):
+            return req
+        if self.preserve_thinking:
+            return True
+        if getattr(self, "preserve_thinking_configured", False):
+            return False
+        return bool(self.qwen4)
+
     def render_prompt(self, messages, tools, kwargs) -> str:
         """The template rendered.  #458: with `effort_end`, a request with a non-default effort (low, medium or no
         thinking) is rendered as a default one up to the answer - the same prompt start, so the conversation cache
@@ -14203,8 +14221,8 @@ class Service:
         effort = kwargs.get("reasoning_effort")
         off = kwargs.get("enable_thinking") is False or str(effort or "").strip().lower() in ("off", "none")
         # said either way: Gemma's template thinks only when told to, the others unless told not to.  The config's
-        # preserve_thinking is the default; a request's chat_template_kwargs can still turn it off.
-        kwargs = {**self.template_tokens, **({"preserve_thinking": True} if self.preserve_thinking else {}), **kwargs,
+        # preserve_thinking is the default; a request's chat_template_kwargs can still override it.
+        kwargs = {**self.template_tokens, **self._preserve_thinking_default_kw(), **kwargs,
                   "enable_thinking": not off}
         if off:
             kwargs.pop("reasoning_effort", None)
@@ -14515,7 +14533,8 @@ class Service:
         the control tokens the template writes are control tokens.  `store=False` (a token count) reuses the kept
         prompts without adding or replacing one."""
         exact_key = (self._prompt_cache_scope(), _freeze_val(messages), _freeze_val(tools), _freeze_val(kwargs),
-                     bool(self.effort_end and not self.qwen4), bool(self.preserve_thinking))
+                     bool(self.effort_end and not self.qwen4), bool(self.preserve_thinking),
+                     bool(getattr(self, "preserve_thinking_configured", False)))
         hit_ids = None
         hit_sig = None
         with self._prompt_cache_lock:
@@ -15107,7 +15126,11 @@ class Service:
                    if want_anthropic_marks else [])
         conv_digest = b""
         if getattr(self, "restore_reasoning_enabled", True) and hasattr(self, "_reasoning_lock"):
-            if kwargs.get("preserve_thinking") is False:
+            if kwargs.get("preserve_thinking") is False or (
+                kwargs.get("preserve_thinking") is None
+                and not self.preserve_thinking
+                and getattr(self, "preserve_thinking_configured", False)
+            ):
                 conv_digest = self._conv_digest(messages)
             else:
                 messages, conv_digest = self._restore_reasoning_and_digest(messages)
@@ -15502,9 +15525,9 @@ class Service:
         elif self.hy4:
             kw = hy4_dialect.template_kwargs(kwargs)
         elif effort_at_end:
-            kw = {**self.template_tokens, **({"preserve_thinking": True} if self.preserve_thinking else {}), **kw}
+            kw = {**self.template_tokens, **self._preserve_thinking_default_kw(), **kw}
         else:
-            kw = {**self.template_tokens, **({"preserve_thinking": True} if self.preserve_thinking else {}), **kw,
+            kw = {**self.template_tokens, **self._preserve_thinking_default_kw(), **kw,
                   "enable_thinking": not off}
             if off:
                 kw.pop("reasoning_effort", None)
@@ -15669,12 +15692,7 @@ class Service:
             return True
 
         full_last_user = max((idx for idx, m in enumerate(messages) if _is_query_user(m)), default=-1)
-        eff_preserve = (
-            (kwargs.get("preserve_thinking") is not False)
-            if self.qwen4
-            else (kwargs.get("preserve_thinking") is True
-                  or (self.preserve_thinking and kwargs.get("preserve_thinking") is not False))
-        )
+        eff_preserve = self._effective_preserve_thinking(kwargs)
 
         def _strip_past_reasoning(msgs):
             if eff_preserve or full_last_user < 0:
@@ -20979,6 +20997,7 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
         "drop_oldest": cfg.get("drop_oldest") is True,                       # #17: opt-in, off by default
         "truncate_middle": cfg.get("truncate_middle") is True,               # opt-in, off by default
         "preserve_thinking": cfg.get("preserve_thinking") is True,           # #25: opt-in, off by default
+        "preserve_thinking_configured": isinstance(cfg.get("preserve_thinking"), bool),
         "config_effort": effort,
         "codex_thread_titles": cfg.get("codex_thread_titles") is True,       # #923: opt-in, off by default
         "codex_compaction_cache": cfg.get("codex_compaction_cache") is True,  # #924: opt-in, off by default
