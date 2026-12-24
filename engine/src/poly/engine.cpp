@@ -19498,7 +19498,7 @@ bool Engine::cuda_step_r64_active() const noexcept {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
     return compute_cuda_step_r64_active(cuda_step_r64_enabled(), all_cached(), split_, next_ != nullptr, opt_.dump,
                                         opt_.batch, rows_, buf_rows_, n_used_, card_rows(), kPolyMoeMaxGroupSlots,
-                                        wlogits_rows_, d_picks_rows_);
+                                        wlogits_rows_, d_picks_rows_, cuda_step_r64_companions_ready());
 #else
     return false;
 #endif
