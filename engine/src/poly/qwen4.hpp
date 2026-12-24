@@ -16,6 +16,7 @@
 #include "engine.hpp"
 #include "gdn_mma_control.hpp"
 #include "hk_chunked_mirror.hpp"
+#include "kv_cold_io_pool.hpp"
 #include "kv_cold_layout.hpp"
 #include "ple_global_prefetch.hpp"
 #include "ple_warmer.hpp"
@@ -31,6 +32,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <thread>
@@ -534,7 +536,8 @@ private:
     bool hk_attend(CacheSlot& S, const float* q, float* out, int m, int64_t pos, int n, const long long* at,
                    const int32_t* sel_ids = nullptr, const int32_t* sel_count = nullptr,
                    const float* qg_sub = nullptr, void* q8_sub = nullptr, bool* gated_done = nullptr,
-                   bool* overflow_out = nullptr);
+                   bool* overflow_out = nullptr,
+                   const std::function<void(bool do_submit)>* after_claim = nullptr);
     /// A recorded step's K/V rows into the ring and the pinned mirror, from the device's position
     void store_hk(CacheSlot& S, int n);
     void hk_init_state();
@@ -850,6 +853,8 @@ private:
 #if defined(STRATA_GPU_METAL)
     static bool metal_idx_pool_fp16_enabled() noexcept;
     static bool metal_kv_cold_interleave_enabled() noexcept;
+    static int metal_kv_cold_io_threads() noexcept;
+    static bool metal_qsa_hk_qkv_overlap_enabled() noexcept;
     static bool metal_gpu_ple_enabled() noexcept;
     static bool metal_mtp_chain_enabled() noexcept;
     static int metal_mtp_chain_k() noexcept;
@@ -1065,6 +1070,8 @@ private:
     int n_kv_cold_layers_ = 0;
     KvColdLayout kv_cold_layout_;
     int64_t kv_cold_file_bytes_ = 0;
+    std::unique_ptr<KvColdIoPool> hk_io_pool_;
+    int hk_io_pool_threads_ = 0;
     void kv_cold_open(int n_layers);
     void kv_cold_close() noexcept;
     int64_t kv_cold_offset(int cold_layer_idx, int plane, int64_t row) const noexcept;
