@@ -192,6 +192,15 @@ struct ScopedSuppressDenseI8 {
     ScopedSuppressDenseI8(const ScopedSuppressDenseI8&) = delete;
     ScopedSuppressDenseI8& operator=(const ScopedSuppressDenseI8&) = delete;
 };
+/// Thread-local RAII guard to exclude mutable/reused expert slabs from PersistentWCache
+/// (still allowing LayerDqCache / dq_store fallback).
+struct ScopedSuppressPersistentWCache {
+    bool prev = false;
+    explicit ScopedSuppressPersistentWCache(bool suppress = true) noexcept;
+    ~ScopedSuppressPersistentWCache() noexcept;
+    ScopedSuppressPersistentWCache(const ScopedSuppressPersistentWCache&) = delete;
+    ScopedSuppressPersistentWCache& operator=(const ScopedSuppressPersistentWCache&) = delete;
+};
 /// Whether SameX should assign epochs for INT8 reuse on this device.
 bool dense_i8_x_cache_active() noexcept;
 /// Test counters for dense INT8 X_i8 cache verification.
@@ -253,6 +262,21 @@ struct DqCacheStats {
 };
 DqCacheStats dq_cache_stats();
 void dq_cache_reset_stats();
+/// Opt-in persistent cross-step dense INT8 W_i8 dequant cache (STRATA_METAL_DENSE_I8_WCACHE=1,
+/// gated on Apple10 && host_ram_bytes >= 96 GiB; STRATA_METAL_DENSE_I8_WCACHE_MIB in [64, 8192], default 2048).
+bool metal_dense_i8_wcache_enabled() noexcept;
+/// Override for tests: -1 = env default, 0 = off, 1 = on (still subject to hardware gate).
+void metal_dense_i8_wcache_set_override(int v) noexcept;
+/// Invalidate any cached W_i8 entries whose source weight range overlaps [base, base + bytes).
+/// O(1) atomic fast-path no-op when inactive/empty.
+void metal_dense_i8_wcache_invalidate_range(const void* base, size_t bytes) noexcept;
+/// Clear all cached W_i8 entries and reset arena cursor. O(1) atomic fast-path no-op when inactive/empty.
+void metal_dense_i8_wcache_clear() noexcept;
+/// Drop all cached W_i8 entries owned by `stream`; if cache becomes empty, free the arena and reset state.
+/// O(1) atomic fast-path no-op when inactive and no arena is allocated.
+void metal_dense_i8_wcache_release_stream(void* stream) noexcept;
+DqCacheStats metal_dense_i8_wcache_stats();
+void metal_dense_i8_wcache_reset_stats() noexcept;
 void prewarm_gdn_mpp();
 void prewarm_qsa_mpp();
 void prewarm_gr_mpp();
