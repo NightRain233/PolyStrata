@@ -20087,7 +20087,13 @@ void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
     bool kv_done = false;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
     !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
-    if (pinned_row_ring_bytes() > 0 && ring == 0 && !basinkv_on()) {
+    const bool cow_active =
+#if defined(STRATA_POLY_HAS_KV_COW)
+        seq_kv_cow_pfx_len(bound_) > 0;
+#else
+        false;
+#endif
+    if (pinned_row_ring_bytes() > 0 && ring == 0 && !basinkv_on() && !cow_active) {
         const bool is_nvfp4 = nvfp4_kv();
         const bool is_q8_interleaved = (opt_.kv_format == KvFmt::kQ8_0 && kv_rs_ > 0);
         const bool is_q8_flat = (opt_.kv_format == KvFmt::kQ8_0 && kv_rs_ == 0);
@@ -20954,7 +20960,13 @@ void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int6
     bool kv_done = false;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
     !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
-    if (pinned_row_ring_bytes() > 0 && ring == 0 && !basinkv_on()) {
+    const bool cow_active =
+#if defined(STRATA_POLY_HAS_KV_COW)
+        seq_kv_cow_pfx_len(bound_) > 0;
+#else
+        false;
+#endif
+    if (pinned_row_ring_bytes() > 0 && ring == 0 && !basinkv_on() && !cow_active) {
         const bool is_nvfp4 = nvfp4_kv();
         const bool is_q8_interleaved = (opt_.kv_format == KvFmt::kQ8_0 && kv_rs_ > 0);
         const bool is_q8_flat = (opt_.kv_format == KvFmt::kQ8_0 && kv_rs_ == 0);
