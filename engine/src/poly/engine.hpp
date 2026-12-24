@@ -3483,6 +3483,7 @@ protected:
     bool metal_bell_ring_layer(Layer& L, int il, int n, int slot_idx, bool defer_cur = false);
     void metal_bell_serve_range(int start_slot, int end_slot);
     static bool metal_bell_direct_enabled() noexcept;
+    static bool metal_bell_card_rows_enabled() noexcept;
     /// Direct-chunked Metal Doorbell (default on unless STRATA_METAL_BELL_DIRECT=0): a call that is not recorded whole
     /// (--no-graphs, BasinKV QSA, or warmup tokens) with the doorbell and --defer-rank sends MoE layers in chunks of
     /// metal_bell_chunk_size() through the slots instead of one submit and wait a layer.  False with nothing queued
