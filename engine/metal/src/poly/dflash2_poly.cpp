@@ -430,9 +430,9 @@ struct Df2AttnBatchArgs {
     void* part = nullptr;
     const void* spec_k = nullptr;
     const void* spec_v = nullptr;
-    const void* kring[16]{};
-    const void* vring[16]{};
-    const void* tag[16]{};
+    const void* kring[64]{};
+    const void* vring[64]{};
+    const void* tag[64]{};
     int32_t ring_slots = 0;
     int32_t window = 0;
     int32_t n_heads = 0;
@@ -446,7 +446,7 @@ struct Df2AttnBatchArgs {
     int32_t s_off = 0;
     int32_t ep_off = 0;
 };
-static_assert(sizeof(Df2AttnBatchArgs) == 488);
+static_assert(sizeof(Df2AttnBatchArgs) == 1640);
 
 struct Df2KvRingBatchArgs {
     const void* kin = nullptr;
@@ -456,9 +456,9 @@ struct Df2KvRingBatchArgs {
     const void* row_req = nullptr;
     const void* table = nullptr;
     const void* req_epoch = nullptr;
-    void* kring[16]{};
-    void* vring[16]{};
-    void* tag[16]{};
+    void* kring[64]{};
+    void* vring[64]{};
+    void* tag[64]{};
     int32_t slots = 0;
     int32_t heads = 0;
     int32_t n_reqs = 0;
@@ -466,14 +466,16 @@ struct Df2KvRingBatchArgs {
     int32_t epoch_off = 0;
     float eps = 0.0f;
 };
-static_assert(sizeof(Df2KvRingBatchArgs) == 464);
+static_assert(sizeof(Df2KvRingBatchArgs) == 1616);
 
 inline int active_max_batch_reqs() noexcept {
-    return poly::metal_step_r64_enabled() ? DFlash2Drafter::kMaxBatchReqs : 8;
+    if (poly::metal_step_r256_enabled()) return DFlash2Drafter::kMaxBatchReqs;
+    return poly::metal_step_r64_enabled() ? 16 : 8;
 }
 
 inline int active_batch_landing_rows() noexcept {
-    return poly::metal_step_r64_enabled() ? DFlash2Drafter::kBatchLandingRows : 32;
+    if (poly::metal_step_r256_enabled()) return DFlash2Drafter::kBatchLandingRows;
+    return poly::metal_step_r64_enabled() ? 64 : 32;
 }
 
 inline size_t align256(size_t n) { return (n + 255u) & ~size_t(255u); }
@@ -2777,6 +2779,7 @@ struct DFlash2Drafter::Impl {
         bool par_sel_head = false;
         bool df2_mini_tree = false;
         bool step_r64 = false;
+        bool step_r256 = false;
         int tree_m = 0;
         int slots[kMaxBatchReqs] = {};
         bool operator==(const BatchGraphKey& o) const noexcept {
@@ -2789,7 +2792,8 @@ struct DFlash2Drafter::Impl {
                 df2_a10 != o.df2_a10 || dense_a10 != o.dense_a10 ||
                 df2_q8_v2 != o.df2_q8_v2 || df2_conv_vec != o.df2_conv_vec ||
                 df2_ctx_mpp != o.df2_ctx_mpp || par_sel_head != o.par_sel_head ||
-                df2_mini_tree != o.df2_mini_tree || step_r64 != o.step_r64 || tree_m != o.tree_m)
+                df2_mini_tree != o.df2_mini_tree || step_r64 != o.step_r64 ||
+                step_r256 != o.step_r256 || tree_m != o.tree_m)
                 return false;
             for (int i = 0; i < n_reqs; ++i) {
                 if (slots[i] != o.slots[i]) return false;
@@ -4150,9 +4154,9 @@ struct DFlash2Drafter::Impl {
         a.s_off = s_off;
         a.ep_off = ep_off;
 
-        const void* ptrs[64]{};
-        gpu::metal::Access modes[64]{};
-        size_t sizes[64]{};
+        const void* ptrs[208]{};
+        gpu::metal::Access modes[208]{};
+        size_t sizes[208]{};
         size_t nres = 0;
         auto add_res = [&](const void* p, gpu::metal::Access m, size_t sz) {
             if (!p) return;
@@ -4261,9 +4265,9 @@ struct DFlash2Drafter::Impl {
         a.epoch_off = epoch_off;
         a.eps = cfg.rms_norm_eps;
 
-        const void* ptrs[64]{};
-        gpu::metal::Access modes[64]{};
-        size_t sizes[64]{};
+        const void* ptrs[208]{};
+        gpu::metal::Access modes[208]{};
+        size_t sizes[208]{};
         size_t nres = 0;
         auto add_res = [&](const void* p, gpu::metal::Access m, size_t sz) {
             if (!p) return;
@@ -8508,8 +8512,9 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
                         : (D <= 8 || (wquant == WeightQuant::kQ8_0 && gpu::metal::optimize() && (N & 63) == 0));
             const bool par_sel_head_en = allow_par_sel_head && sel_single_disp;
 
-            const bool r64_head = poly::metal_step_r64_enabled();
-            const int head_tile_step = r64_head ? 64 : 32;
+            const bool r256_head = poly::metal_step_r256_enabled();
+            const bool r64_head = !r256_head && poly::metal_step_r64_enabled();
+            const int head_tile_step = r256_head ? 256 : (r64_head ? 64 : 32);
             if (head_tile_q6k_n8) {
                 if (a10_head) {
                     const bool head_single_disp = (D <= head_tile_step);
@@ -8762,7 +8767,8 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
             key.df2_ctx_mpp = (wquant == WeightQuant::kQ8_0) && df2_ctx_mpp_enabled_impl();
             key.par_sel_head = allow_par_sel_head;
             key.df2_mini_tree = mini_tree;
-            key.step_r64 = poly::metal_step_r64_enabled();
+            key.step_r256 = poly::metal_step_r256_enabled();
+            key.step_r64 = !key.step_r256 && poly::metal_step_r64_enabled();
             key.tree_m = clamped_tree_m;
             for (int i = 0; i < n_reqs; ++i) key.slots[i] = reqs[i].slot;
 
@@ -9404,9 +9410,9 @@ bool df2_test_attn_batch_f16(const float* q, const void* const* krings, const vo
         a.s_off = s_off;
         a.ep_off = ep_off;
 
-        const void* ptrs[64]{};
-        gpu::metal::Access modes[64]{};
-        size_t sizes[64]{};
+        const void* ptrs[208]{};
+        gpu::metal::Access modes[208]{};
+        size_t sizes[208]{};
         size_t nres = 0;
         auto add_res = [&](const void* p, gpu::metal::Access m, size_t sz) {
             if (!p) return;

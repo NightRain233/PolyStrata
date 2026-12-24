@@ -1432,10 +1432,13 @@ void dispatch_q6_f16_impl(bool is_planar, bool is_indexed, const void* w,
                           const int32_t* row_ids, int no, int no_full,
                           const void* x_f16, float* y_f32,
                           int ni, int rows, void* stream, bool fast_math) {
+    const bool r256_rows_allowed = is_planar && !is_indexed && rows > 64 && rows <= 256 &&
+                                   metal_step_r256_enabled();
     const bool r64_rows_allowed = is_planar && !is_indexed && rows > 32 && rows <= 64 &&
-                                  metal_step_r64_enabled();
+                                  (metal_step_r64_enabled() || metal_step_r256_enabled());
+    const int max_rows = r256_rows_allowed ? 256 : (r64_rows_allowed ? 64 : 32);
     if (!w || !x_f16 || !y_f32 || ni < 256 || (ni % 256) != 0 || no <= 0 || no_full <= 0 ||
-        rows < 1 || rows > (r64_rows_allowed ? 64 : 32)) {
+        rows < 1 || rows > max_rows) {
         throw std::invalid_argument("planar/raw q6_k gemm_f16: bad arguments");
     }
     if (rows > 16 && !is_planar) {
@@ -1455,8 +1458,9 @@ void dispatch_q6_f16_impl(bool is_planar, bool is_indexed, const void* w,
     }
 
     const bool use_a10 = (rows >= 2 && metal_planar_pack_a10_available());
+    const bool use_a10_tm64_gy = use_a10 && r256_rows_allowed;
     const bool use_a10_tm64 = use_a10 && r64_rows_allowed;
-    if (rows > 32 && !use_a10_tm64) {
+    if (rows > 32 && !use_a10_tm64 && !use_a10_tm64_gy) {
         for (int r0 = 0; r0 < rows; r0 += 32) {
             const int chunk = std::min(32, rows - r0);
             dispatch_q6_f16_impl(is_planar, is_indexed, w, row_ids, no, no_full,
@@ -1520,6 +1524,28 @@ void dispatch_q6_f16_impl(bool is_planar, bool is_indexed, const void* w,
     }
 
     if (use_a10) {
+        if (use_a10_tm64_gy) {
+            constexpr int ksg = 2;
+            const int full_blocks = rows / 64;
+            const int rem = rows % 64;
+            const size_t full_rows = size_t(full_blocks) * 64u;
+            // Disjoint [0, full_rows) byte ranges for grid.y blocks (tail [full_rows, rows) runs next).
+            size_t gy_sizes[6]{};
+            for (size_t i = 0; i < nres; ++i) gy_sizes[i] = sizes[i];
+            gy_sizes[1] = full_rows * size_t(ni) * 2ULL;
+            gy_sizes[2] = full_rows * size_t(no) * sizeof(float);
+            metal_detail::dispatch("poly_repack_a10", repack_a10_source(),
+                                   "poly_a10_q6_k_n8_gemm_tm64_gy_k2", a, stream,
+                                   {uint32_t(full_blocks), gx, 1u}, uint32_t(ksg * 32),
+                                   {refs, nres, true, nullptr, modes, gy_sizes}, 0, fast_math);
+            if (rem > 0) {
+                dispatch_q6_f16_impl(is_planar, is_indexed, w, row_ids, no, no_full,
+                                     static_cast<const uint16_t*>(x_f16) + full_rows * size_t(ni),
+                                     y_f32 + full_rows * size_t(no),
+                                     ni, rem, stream, fast_math);
+            }
+            return;
+        }
         if (use_a10_tm64) {
             constexpr int ksg = 2;
             metal_detail::dispatch("poly_repack_a10", repack_a10_source(),
@@ -1945,7 +1971,7 @@ void planar_q6_n8_gemm_f32(const void* w_n8, const float* x_f32, float* y_f32,
             metal_planar_q6_n8_abort_unsupported("planar_q6_n8_gemm_f32(unaligned row slice)", w_n8);
         }
     }
-    const int max_chunk = metal_step_r64_enabled() ? 64 : 32;
+    const int max_chunk = metal_step_r256_enabled() ? 256 : (metal_step_r64_enabled() ? 64 : 32);
     for (int at = 0; at < rows; at += max_chunk) {
         const int chunk = std::min(max_chunk, rows - at);
         void* xh = convert_f32_x_to_f16(x_f32 + size_t(at) * size_t(ni), ni, chunk, stream);
@@ -1973,7 +1999,7 @@ namespace metal_detail {
 bool verify_planar_pack_a10_pipelines_compile(std::string* err_out) {
 #if defined(__APPLE__)
     if (__builtin_available(macOS 26.0, *)) {
-        static constexpr const char* kKernels[22] = {
+        static constexpr const char* kKernels[23] = {
             "poly_a10_q8_0_k8_gemm_k2",
             "poly_a10_q8_0_k8_gemm_k4",
             "poly_a10_q8_0_k8_gemm_k8",
@@ -1992,6 +2018,7 @@ bool verify_planar_pack_a10_pipelines_compile(std::string* err_out) {
             "poly_a10_q6_k_n8_gemm_tm32_idx_k4",
             "poly_a10_q6_k_n8_gemm_tm32_ft1_k2",
             "poly_a10_q6_k_n8_gemm_tm64_k2",
+            "poly_a10_q6_k_n8_gemm_tm64_gy_k2",
             "poly_a10_raw_q6_k_gemm_k2",
             "poly_a10_raw_q6_k_gemm_k4",
             "poly_a10_raw_q6_k_gemm_moe_k2",

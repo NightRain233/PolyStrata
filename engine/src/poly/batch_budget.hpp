@@ -64,7 +64,7 @@ inline int parse_batch_adapt_budget_env(const char* v) noexcept {
 /// via exact 3-variable active-set Non-Negative Least Squares (NNLS).
 class ConcaveStepCostModel {
 public:
-    static constexpr int kMaxRows = 64;
+    static constexpr int kMaxRows = 256;
     static constexpr double kPriorConcaveRatio = 0.15;
 
     struct Params {
@@ -87,6 +87,10 @@ public:
         max_rows_ = std::clamp(max_rows, 1, kMaxRows);
         fresh_rounds_ = std::clamp(fresh_rounds, 4, 10000);
         reset();
+    }
+
+    void set_max_rows(int max_rows) noexcept {
+        max_rows_ = std::clamp(max_rows, 1, kMaxRows);
     }
 
     void reset() noexcept {
@@ -649,10 +653,12 @@ public:
                     const int actual_extra =
                         greedy_marginal_sweep(B, max_extra, base_E, cap, gain, chosen_lane, cum_E);
                     const int r_max = B + actual_extra;
-                    static constexpr int kBuckets[] = {16, 24, 31, 48, 64};
-                    int cand_rs[6] = {};
+                    static constexpr int kBuckets[] = {16, 24, 31, 48, 64, 96, 128, 192, 256};
+                    const int bucket_cap = std::min(r_cap, std::max(64, cost_model.max_rows()));
+                    int cand_rs[10] = {};
                     int n_cands = 0;
                     for (int b_r : kBuckets) {
+                        if (b_r > bucket_cap) break;
                         const int cr = std::clamp(b_r, B, r_max);
                         if (cr <= B) continue;
                         if (n_cands == 0 || cand_rs[n_cands - 1] != cr) {

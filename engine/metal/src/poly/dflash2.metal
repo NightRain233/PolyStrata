@@ -787,9 +787,9 @@ struct Df2KvRingBatchArgs {
     device const int* row_req;
     device const float* table;
     device const int* req_epoch;
-    device half* kring[16];
-    device half* vring[16];
-    device long* tag[16];
+    device half* kring[64];
+    device half* vring[64];
+    device long* tag[64];
     int slots;
     int heads;
     int n_reqs;
@@ -797,7 +797,7 @@ struct Df2KvRingBatchArgs {
     int epoch_off;
     float eps;
 };
-static_assert(sizeof(Df2KvRingBatchArgs) == 464, "Df2KvRingBatchArgs size mismatch");
+static_assert(sizeof(Df2KvRingBatchArgs) == 1616, "Df2KvRingBatchArgs size mismatch");
 
 kernel void df2_kv_ring_batch_f16(constant Df2KvRingBatchArgs& a [[buffer(0)]],
                                   uint2 tg [[threadgroup_position_in_grid]],
@@ -1156,9 +1156,9 @@ struct Df2AttnBatchArgs {
     device void* part;
     device void* spec_k;
     device void* spec_v;
-    device void* kring[16];
-    device void* vring[16];
-    device void* tag[16];
+    device void* kring[64];
+    device void* vring[64];
+    device void* tag[64];
     int ring_slots;
     int window;
     int n_heads;
@@ -1172,7 +1172,7 @@ struct Df2AttnBatchArgs {
     int s_off;
     int ep_off;
 };
-static_assert(sizeof(Df2AttnBatchArgs) == 488, "Df2AttnBatchArgs size mismatch");
+static_assert(sizeof(Df2AttnBatchArgs) == 1640, "Df2AttnBatchArgs size mismatch");
 
 kernel void df2_attn_part_batch_f16(constant Df2AttnBatchArgs& a [[buffer(0)]],
                                     uint2 tg [[threadgroup_position_in_grid]],
