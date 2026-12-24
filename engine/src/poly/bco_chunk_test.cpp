@@ -331,6 +331,52 @@ void test_mid_drain_abort_leaves_co_done_false() {
         CHECK(c.start_pos == 256);
         CHECK(c.n == 744);
     }
+
+    // Zero-lead (r.resume == n) mid-drain abort: drain_co_only returns false after partial pieces,
+    // leaving co_done == false, co_rem cleared on cancel, and preventing entry into decode.
+    {
+        const std::vector<int32_t> empty_lead;
+        const DrainStats zero_lead_partial =
+            simulate_drain(empty_lead, followers, /*piece_budget=*/512, /*max_read=*/8192, /*stop_after_pieces=*/2);
+        CHECK(zero_lead_partial.lead_read == 0);
+        CHECK(zero_lead_partial.pieces == 2);
+        CHECK(!zero_lead_partial.co_done);
+
+        std::vector<MockCoRead> z_rem;
+        for (const auto& f : followers) {
+            z_rem.push_back({f.seq, f.tokens.data(), static_cast<int>(f.tokens.size()), f.start_pos});
+        }
+        bool z_co_done = false;
+        bool z_aborted = false;
+        int z_pieces = 0;
+        auto drain_co_only_abort = [&](int fail_on_piece) -> bool {
+            std::vector<MockCoRead> z_piece;
+            std::vector<size_t> z_idx;
+            while (!z_rem.empty()) {
+                int64_t dummy_lead = 0;
+                strata::poly::plan_bco_piece(0, z_rem, /*piece_budget=*/512, /*max_read=*/8192, dummy_lead, z_piece,
+                                             z_idx);
+                CHECK(dummy_lead == 0);
+                CHECK(!z_piece.empty());
+                if (++z_pieces == fail_on_piece) {
+                    z_rem.clear();
+                    z_co_done = false;
+                    return false;
+                }
+                strata::poly::commit_bco_piece(z_rem, z_piece, z_idx);
+                if (z_rem.empty()) z_co_done = true;
+            }
+            return true;
+        };
+        if (!drain_co_only_abort(/*fail_on_piece=*/2)) {
+            z_aborted = true;
+            z_co_done = false;
+        }
+        CHECK(z_aborted);
+        CHECK(!z_co_done);
+        CHECK(z_rem.empty());
+        CHECK(z_pieces == 2);
+    }
 }
 
 void test_degenerate_inputs() {
