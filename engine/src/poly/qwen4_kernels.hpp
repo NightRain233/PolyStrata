@@ -1425,7 +1425,7 @@ struct QsaSegRowMap {
 
 /// Multi-sequence descriptor for fused GDN decode across concurrent batch slots (1 or 2 rows per seq + optional snap).
 struct Q4GdnSegs {
-    static constexpr int kMax = 32;
+    static constexpr int kMax = 64;
     int    n_segs = 0;
     int    first[kMax] = {};
     int    rows[kMax] = {};
@@ -1434,6 +1434,7 @@ struct Q4GdnSegs {
     float* snap_past[kMax] = {};
     float* snap_state[kMax] = {};
 };
+static_assert(sizeof(Q4GdnSegs) <= 3072, "Q4GdnSegs must fit kernel parameter budget");
 
 /// Returns true when STRATA_POLY_MULTI_SEG_ATTN is active (default ON on CUDA SM80+, =0 rolls back to per-slot loop).
 bool q4_multi_seg_attn_enabled();
@@ -1506,7 +1507,7 @@ bool q4_seg_attend_generic(const float* q, const QsaSegSlot* d_slots, QsaSegRowM
                            size_t q8_rs, int rows, float scale, void* stream,
                            const float* qg = nullptr, void* q8_out = nullptr);
 
-/// Fused multi-sequence GDN decode for concurrent batch steps (up to 32 sequences, 1 or 2 rows/seq + optional snap).
+/// Fused multi-sequence GDN decode for concurrent batch steps (up to 64 sequences, 1 or 2 rows/seq + optional snap).
 /// Replaces 2x q4_split_2d + conv4_silu_seqs + gdn_step_seqs_sigmoid + Q8_1 quant (7 launches -> 3 launches).
 void q4_gdn_decode_fused_seqs(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
                               const Q4GdnSegs& segs, float* qkv_tmp, float* alpha_tmp, float* beta_tmp,
@@ -1562,6 +1563,17 @@ void q4_ple_hist_commit_segs(const float* ro_in, size_t ple_hist_off, const Q4Ba
 /// Compact committed batch verify tap rows from `step_taps` into contiguous `dst_taps` in one launch.
 void q4_gather_batch_df2_taps(const float* step_taps, float* dst_taps, const Q4TapGatherMap& map,
                               int tap_floats, void* stream);
+
+#if !defined(STRATA_GPU_SYCL)
+/// True when `tok_type` and `n_embd` are supported by CUDA/HIP `q4_embed_gather`.
+bool q4_embed_gather_supported(uint32_t tok_type, int n_embd) noexcept;
+
+/// GPU token_embd gather + dequantize + optional scale + multi-stream broadcast (CUDA/HIP).
+/// Output layout: `[rows, streams, n_embd]` FP32 (matching Metal's `q4_embed_gather` in `qwen4_ple_mtp.hpp`).
+void q4_embed_gather(const void* tok_embd_dev, uint32_t tok_type, size_t row_bytes, uint64_t n_vocab,
+                     const int32_t* d_tokens, float* out, int n_embd, int streams, int rows, float scale,
+                     void* stream);
+#endif
 #else
 struct Q4MetalKvSeqs {
     static constexpr int kMax = 32;
