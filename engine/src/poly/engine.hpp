@@ -16,6 +16,7 @@
 
 #include "checkpoint_dtype.hpp"
 #include "cpu_experts.hpp"
+#include "cuda_moe_agg.hpp"
 #include "gpu_topk.hpp"
 #include "host_res_alloc.hpp"
 #include "metal_balanced_budget.hpp"
@@ -74,6 +75,13 @@ struct PoolClassPlan;
 enum class LinuxNumaReason : int;
 #if defined(STRATA_GPU_METAL)
 void clear_dense_i8_prequant() noexcept;
+#endif
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+/// Race-free gather-accumulate across unique token rows `tok_ids[0..n_tok)` (CUDA/HIP; matches Metal signature):
+///   acc[tok_ids[i]][c] += sum_{p = tok_off[i]}^{tok_off[i+1]-1} row_w[p] * dx[row_idx[p]][c]
+void moe_gather_add(const float* dx, const int32_t* tok_ids, const int32_t* tok_off,
+                    const int32_t* row_idx, const float* row_w, float* acc,
+                    int n_embd, int n_tok, int n_rows, int acc_rows, void* stream);
 #endif
 
 /// The attention caches could not grow to the rows asked for (balanced Metal: not memory enough beside the experts).
@@ -678,6 +686,8 @@ public:
     virtual bool can_read_with_logits() const noexcept {
 #if defined(STRATA_GPU_METAL)
         return !next_ && !split_ && all_cached() && !(opt_.moe_agg && supports_moe_agg());
+#elif !defined(STRATA_GPU_SYCL)
+        return !next_ && !split_ && all_cached() && !(cuda_moe_agg_enabled_ && vmm_ && supports_moe_agg());
 #else
         return !next_ && !split_ && all_cached();
 #endif
@@ -3596,6 +3606,18 @@ protected:
     std::vector<int32_t> ring_ahead_;             ///< stage_ring: those experts, in the halves' order
     unsigned ring_held_base_ = 0;                 ///< stage_ring: the half the first of them is in, by parity
     bool metal_stage_ring_ = false;               ///< Metal UMA ping-pong staging ring (defaults on with Metal optimization)
+    bool layer_major_read_ = false;               ///< residuals must be written before the next pack reuses scratch
+    bool agg_layer_head_ = false;                 ///< Phase A routes even a short tail into the window's tables
+    std::vector<uint32_t> agg_tok_mark_;
+    std::vector<int32_t> agg_tok_pos_;
+    uint32_t agg_tok_epoch_ = 0;
+    std::vector<int32_t> agg_row_tok_;
+    std::vector<float> agg_row_w_;
+    std::vector<int32_t> agg_exp_off_;
+    std::vector<int32_t> agg_exp_cnt_;
+    std::vector<int32_t> agg_csr_tok_;
+    std::vector<int32_t> agg_csr_cnt_;
+    std::vector<int32_t> agg_csr_cur_;
 #if defined(STRATA_GPU_METAL)
     // Metal async double-buffered stage_ worker state (uses stagers_, never workers_).
     std::mutex mstage_mu_;
@@ -3612,8 +3634,6 @@ protected:
     int read_next_moe_il_ = -1;                   ///< main thread only: next MoE layer for cross-layer pre-staging on last pack
     std::vector<StageCopyItem> mstage_order_;     ///< mstage_thread_ only: scratch sort order for metal_stage_copy()
     bool metal_dq_cache_used_ = false;
-    bool layer_major_read_ = false;               ///< residuals must be written before the next pack reuses scratch
-    bool agg_layer_head_ = false;                 ///< Phase A routes even a short tail into the window's tables
     int metal_moe_dq_min_rows_ = 0;               ///< opt-in STRATA_METAL_MOE_DQ_MIN_ROWS (>= 0, default 0 = off)
     bool metal_moe_dq_explicit_ = false;          ///< true when STRATA_METAL_MOE_DQ_MIN_ROWS was explicitly set in env
     metal_detail::OnlineTwoWayBandit moe_dq_bandit_;   ///< in-situ EMA bandit for MOE_DQ vs poly_mm on >=16c all-cached
@@ -3651,20 +3671,47 @@ protected:
     int32_t* agg_iota_ = nullptr;
     std::vector<int32_t> agg_ids_;
     std::vector<float> agg_wts_;
-    std::vector<uint32_t> agg_tok_mark_;
-    std::vector<int32_t> agg_tok_pos_;
-    uint32_t agg_tok_epoch_ = 0;
-    std::vector<int32_t> agg_row_tok_;
-    std::vector<float> agg_row_w_;
-    std::vector<int32_t> agg_exp_off_;
-    std::vector<int32_t> agg_exp_cnt_;
-    std::vector<int32_t> agg_csr_tok_;
-    std::vector<int32_t> agg_csr_cnt_;
-    std::vector<int32_t> agg_csr_cur_;
     std::vector<int32_t> agg_sub_ex_;
     std::vector<int32_t> agg_sub_off_;
     std::vector<int32_t> agg_sub_len_;
     std::vector<int64_t> agg_sub_at_;
+#elif !defined(STRATA_GPU_SYCL)
+    // Opt-in CUDA/HIP large-M token-aggregated MoE prefill (STRATA_POLY_CUDA_MOE_AGG=1).
+    bool cuda_moe_agg_enabled_ = false;
+    Mapped cuda_agg_map_{};                       ///< temporary VMM loan buffer, unmapped by cuda_agg_give() / end_read()
+    bool cuda_agg_lent_ = false;
+    size_t cuda_agg_cut_ = 0;
+    CudaAggVramLayout cuda_agg_layout_{};
+    float* cuda_agg_r_ = nullptr;
+    uint8_t* cuda_agg_xq_ = nullptr;
+    float* cuda_agg_fo_ = nullptr;
+    float* cuda_agg_tail_ = nullptr;
+    int32_t* cuda_agg_d_ids_ = nullptr;
+    float* cuda_agg_d_wts_ = nullptr;
+    uint8_t* cuda_agg_d_tab_ = nullptr;
+    int32_t* cuda_agg_h_ids_ = nullptr;
+    float* cuda_agg_h_wts_ = nullptr;
+    float* cuda_agg_h_rl_ = nullptr;
+    uint8_t* cuda_agg_h_tab_ = nullptr;
+    int cuda_agg_h_rows_ = 0;
+    int cuda_agg_h_rl_rows_ = 0;
+    size_t cuda_agg_h_tab_bytes_ = 0;
+    void* ev_agg_in_[kCudaAggRingSlots] = {};
+    void* ev_agg_out_[kCudaAggRingSlots] = {};
+    void* ev_agg_tab_[kCudaAggTabSlots] = {};
+    int cuda_agg_tab_seq_ = 0;
+    bool cuda_agg_layers_ok() const;
+    void clear_cuda_agg_dev_ptrs() noexcept;
+    bool cuda_agg_take(size_t bytes, size_t most);
+    void cuda_agg_give();
+    bool ensure_cuda_agg_buffers(int max_win_rows, int tail_floats, bool single_window, int n_packs,
+                                 size_t part_floats, int rr_cap);
+    void ensure_cuda_agg_h_rl(int max_win_rows);
+    void free_cuda_agg_host_buffers() noexcept;
+    void cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_card,
+                           const std::vector<uint8_t>& pack_on_card, const std::vector<int>& pack_local_at,
+                           const std::vector<int>& pack_m_win,
+                           const std::function<bool()>& wait_cold_stage, int rr_cap);
 #endif
     int ring_next_il_ = -1;                       ///< stage_ring: the next layer whose experts are on their way into a
                                                   ///< half (Options::stage_next), or -1
