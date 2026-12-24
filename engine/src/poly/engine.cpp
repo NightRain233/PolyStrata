@@ -1962,6 +1962,14 @@ Engine::~Engine() {
         e = nullptr;
     }
 #endif
+    for (void*& e : ev_agg_ring_ready_) {
+        if (e) cudaEventDestroy((cudaEvent_t) e);
+        e = nullptr;
+    }
+    for (void*& e : ev_agg_ring_free_) {
+        if (e) cudaEventDestroy((cudaEvent_t) e);
+        e = nullptr;
+    }
 #endif
     for (const Ahead& g : ahead_) {
         for (void* e : {g.up, g.read})
@@ -17056,7 +17064,10 @@ void Engine::load(const Options& o) {
 #if !defined(STRATA_GPU_SYCL)
     // Opt-in CUDA/HIP large-M token-aggregated MoE prefill (default OFF; active only for exact "1").
     cuda_moe_agg_enabled_ = cuda_moe_agg_flag_on(std::getenv("STRATA_POLY_CUDA_MOE_AGG"));
-    cuda_agg_win_outer_cap_ = parse_cuda_agg_win_outer(std::getenv("STRATA_POLY_CUDA_AGG_WIN_OUTER"));
+    cuda_agg_ring_stage_ = parse_cuda_agg_ring_stage(std::getenv("STRATA_POLY_CUDA_AGG_RING_STAGE"));
+    cuda_agg_win_outer_cap_ = parse_cuda_agg_win_outer(
+        std::getenv("STRATA_POLY_CUDA_AGG_WIN_OUTER"),
+        cuda_agg_ring_stage_ > 0 ? kCudaAggWinOuterRingMax : kCudaAggWinOuterMax);
 #endif
     // STRATA_POLY_BELL_MULTI: multi-row GPU doorbell (up to kBellMaxRows / bell_cap_jobs_); default ON on CUDA.
     {
@@ -25820,6 +25831,28 @@ void Engine::win_release_cold_layer_pages(int il) const {
         return;
     const Layer& FL = layers_[(size_t) il];
     if (!FL.moe || FL.slot.empty()) return;
+    if (cuda_agg_ring_stage_ > 0) {
+        const bool locks_ready = locks_ready_.load(std::memory_order_acquire);
+        const auto should_drop = [&](int e) -> bool {
+            const size_t x = (size_t) il * (size_t) n_expert_ + (size_t) e;
+            return !FL.slot[(size_t) e] && !kept_[x] && !mirror(il, e) &&
+                   (!locks_ready || locked_.empty() || !locked_[x]);
+        };
+        bool any_drop = false;
+        for (int e = 0; e < n_expert_; ++e) {
+            if (should_drop(e)) {
+                any_drop = true;
+                break;
+            }
+        }
+        if (!any_drop) return;
+        // #573: drain in-flight GPU/DMA streams before releasing cold mapped pages on Windows.
+        if (up_) ck(cudaStreamSynchronize(cs(up_)), "win_release_cold_layer_pages");
+        if (st_) ck(cudaStreamSynchronize(cs(st_)), "win_release_cold_layer_pages");
+        if (swap_st_) ck(cudaStreamSynchronize(cs(swap_st_)), "win_release_cold_layer_pages");
+        expert_runs(FL, n_expert_, should_drop, drop_pages);
+        return;
+    }
     // #573: drain in-flight GPU/DMA streams before releasing cold mapped pages on Windows.
     if (up_) ck(cudaStreamSynchronize(cs(up_)), "win_release_cold_layer_pages");
     if (st_) ck(cudaStreamSynchronize(cs(st_)), "win_release_cold_layer_pages");
@@ -31186,6 +31219,22 @@ bool Engine::cuda_agg_layers_ok() const {
     return any_moe;
 }
 
+bool Engine::cuda_agg_direct_quant_ok() const {
+    const int lim = std::min(hi_, n_layer_);
+    bool any_moe = false;
+    for (int il = lo_; il < lim; ++il) {
+        const Layer& L = layers_[(size_t) il];
+        if (!L.moe) continue;
+        any_moe = true;
+        if (!Mmq::supports_quantize_slice((int) L.gu_type, n_embd_)) return false;
+    }
+    return any_moe;
+}
+
+bool Engine::cuda_agg_ring_nonblocking_stage() const noexcept {
+    return !mirror_of_.empty();
+}
+
 void Engine::free_cuda_agg_host_buffers() noexcept {
     auto release_pin = [&](auto*& ptr) noexcept {
         if (!ptr) return;
@@ -31445,6 +31494,10 @@ bool Engine::ensure_cuda_agg_buffers(int max_win_rows, int tail_floats, bool sin
             for (void*& e : ev_save_d2h_) ensure_ev(e);
         }
 #endif
+        if (cuda_agg_ring_stage_ >= 2) {
+            for (void*& e : ev_agg_ring_ready_) ensure_ev(e);
+            for (void*& e : ev_agg_ring_free_) ensure_ev(e);
+        }
     } catch (...) {
         cuda_agg_give();
         throw;
@@ -31455,7 +31508,8 @@ bool Engine::ensure_cuda_agg_buffers(int max_win_rows, int tail_floats, bool sin
 void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_card,
                                const std::vector<uint8_t>& pack_on_card, const std::vector<int>& pack_local_at,
                                const std::vector<int>& pack_m_win,
-                               const std::function<bool()>& wait_cold_stage, int rr_cap) {
+                               const std::function<bool()>& wait_cold_stage, int rr_cap,
+                               const CudaAggRingStageHooks* ring_hooks) {
     if (prompt_lent_ || work_lent_)
         throw std::logic_error("cuda_moe_rows_agg: prompt buffers lent to expert cache");
     const Clock::time_point t0 = Clock::now();
@@ -31821,6 +31875,29 @@ void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_car
         }
     };
 
+    const auto run_overflow = [&](const std::vector<CudaAggExpertEntry>& overflow) {
+        if (overflow.empty()) return;
+        const int per_round = (int) (stage_bytes_ / (step + L.d_bytes));
+        if (per_round <= 0) throw std::logic_error("cuda_moe_rows_agg: staging buffer holds no experts");
+        std::vector<int32_t> round_exp;
+        std::vector<CudaAggExpertEntry> round_entries;
+        for (size_t at = 0; at < overflow.size(); at += (size_t) per_round) {
+            const int m = (int) std::min<size_t>((size_t) per_round, overflow.size() - at);
+            round_exp.resize((size_t) m);
+            round_entries.resize((size_t) m);
+            for (int j = 0; j < m; ++j) {
+                round_exp[(size_t) j] = overflow[at + (size_t) j].expert_id;
+                round_entries[(size_t) j] = {overflow[at + (size_t) j].expert_id,
+                                             overflow[at + (size_t) j].count, j};
+            }
+            stage(L, round_exp.data(), m, st_, /*alone=*/false);
+            staged_.clear();
+            const size_t down_at = pad((size_t) m * step);
+            run_subbatches(plan_cuda_agg_subbatches(round_entries, rr_cap), /*is_cached=*/false,
+                           stage_, stage_ + down_at, step, L.d_bytes);
+        }
+    };
+
     // 1. Cached experts first (overlaps GPU compute on st_ with cold-expert staging on up_).
     std::vector<CudaAggExpertEntry> cached_entries;
     cached_entries.reserve((size_t) n_expert_);
@@ -31829,6 +31906,53 @@ void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_car
             cached_entries.push_back({e, count_[(size_t) e], 0});
         }
     }
+
+    if (ring_hooks && !all_cached()) {
+        const int n_ahead = (int) L.ahead.size();
+        sent_.assign((size_t) n_expert_, 0);
+        for (int j = 0; j < n_ahead; ++j) sent_[(size_t) L.ahead[(size_t) j]] = 1;
+        std::vector<CudaAggExpertEntry> overflow;
+        for (int e = 0; e < n_expert_; ++e) {
+            if (!L.slot[(size_t) e] && !sent_[(size_t) e] && count_[(size_t) e] > 0) {
+                overflow.push_back({e, count_[(size_t) e], 0});
+            }
+        }
+        const bool has_overflow = !overflow.empty();
+        if (ring_hooks->before_cached) ring_hooks->before_cached(has_overflow);
+        if (!cached_entries.empty()) {
+            run_subbatches(plan_cuda_agg_subbatches(cached_entries, rr_cap), /*is_cached=*/true, nullptr, nullptr, 0, 0);
+        }
+        std::vector<CudaAggExpertEntry> chunk_entries;
+        for (int ci = 0; ci < ring_hooks->num_chunks; ++ci) {
+            const CudaAggRingSlotChunk cur = ring_hooks->acquire_chunk(ci, has_overflow);
+            ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_agg_ring_ready_[cur.slot], 0), "cuda_agg ring ready");
+            chunk_entries.clear();
+            chunk_entries.reserve((size_t) cur.count);
+            for (int j = 0; j < cur.count; ++j) {
+                const int32_t e = L.ahead[(size_t) (cur.offset + j)];
+                if (!L.slot[(size_t) e] && count_[(size_t) e] > 0) {
+                    chunk_entries.push_back({e, count_[(size_t) e], j});
+                }
+            }
+            if (!chunk_entries.empty()) {
+                uint8_t* const sb = stage_ + (size_t) cur.slot * ring_hooks->slot_stride;
+                const size_t down_at = pad((size_t) cur.count * step);
+                run_subbatches(plan_cuda_agg_subbatches(chunk_entries, rr_cap), /*is_cached=*/false,
+                               sb, sb + down_at, step, L.d_bytes);
+            }
+            ck(cudaEventRecord((cudaEvent_t) ev_agg_ring_free_[cur.slot], cs(st_)), "cuda_agg ring free");
+            if (ring_hooks->release_chunk) ring_hooks->release_chunk(cur.slot, has_overflow);
+        }
+        if (has_overflow) {
+            if (ring_hooks->before_overflow) ring_hooks->before_overflow();
+            run_overflow(overflow);
+        }
+        if (ring_hooks->num_chunks > 0 || has_overflow) {
+            ck(cudaEventRecord((cudaEvent_t) ev_free_, cs(st_)), "cuda_agg stage free");
+        }
+        return;
+    }
+
     if (!cached_entries.empty()) {
         run_subbatches(plan_cuda_agg_subbatches(cached_entries, rr_cap), /*is_cached=*/true, nullptr, nullptr, 0, 0);
     }
@@ -31858,27 +31982,7 @@ void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_car
             run_subbatches(plan_cuda_agg_subbatches(in_ahead, rr_cap), /*is_cached=*/false,
                            stage_, stage_ + down_at, step, L.d_bytes);
         }
-        if (!overflow.empty()) {
-            const int per_round = (int) (stage_bytes_ / (step + L.d_bytes));
-            if (per_round <= 0) throw std::logic_error("cuda_moe_rows_agg: staging buffer holds no experts");
-            std::vector<int32_t> round_exp;
-            std::vector<CudaAggExpertEntry> round_entries;
-            for (size_t at = 0; at < overflow.size(); at += (size_t) per_round) {
-                const int m = (int) std::min<size_t>((size_t) per_round, overflow.size() - at);
-                round_exp.resize((size_t) m);
-                round_entries.resize((size_t) m);
-                for (int j = 0; j < m; ++j) {
-                    round_exp[(size_t) j] = overflow[at + (size_t) j].expert_id;
-                    round_entries[(size_t) j] = {overflow[at + (size_t) j].expert_id,
-                                                 overflow[at + (size_t) j].count, j};
-                }
-                stage(L, round_exp.data(), m, st_, /*alone=*/false);
-                staged_.clear();
-                const size_t down_at = pad((size_t) m * step);
-                run_subbatches(plan_cuda_agg_subbatches(round_entries, rr_cap), /*is_cached=*/false,
-                               stage_, stage_ + down_at, step, L.d_bytes);
-            }
-        }
+        run_overflow(overflow);
         if (!in_ahead.empty() || !overflow.empty() || staged_on_up) {
             ck(cudaEventRecord((cudaEvent_t) ev_free_, cs(st_)), "cuda_agg stage free");
         }
@@ -37740,13 +37844,16 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         const int max_p = use_win_outer
                               ? std::max(kCudaAggMaxPacksPerWin, (cuda_agg_win_outer_cap_ + 255) / 256)
                               : kCudaAggMaxPacksPerWin;
-        cuda_agg_wins = partition_cuda_agg_windows(cuda_agg_pack_m.data(), n_packs, max_w, max_p);
+        cuda_agg_wins = (cuda_agg_ring_stage_ > 0 && use_win_outer)
+                            ? partition_cuda_agg_windows_balanced(cuda_agg_pack_m.data(), n_packs, max_w, max_p)
+                            : partition_cuda_agg_windows(cuda_agg_pack_m.data(), n_packs, max_w, max_p);
         for (const CudaAggWindow& w : cuda_agg_wins) {
             cuda_agg_max_win = std::max(cuda_agg_max_win, w.tokens);
             cuda_agg_max_win_packs = std::max(cuda_agg_max_win_packs, w.p1 - w.p0);
             if (w.p1 - w.p0 >= 2 && w.tokens >= kStageRows) cuda_agg_has_win = true;
         }
     };
+    const bool cuda_agg_direct_quant = cuda_agg_shape_ok && cuda_agg_ring_stage_ > 0 && cuda_agg_direct_quant_ok();
     if (cuda_agg_shape_ok) {
         cuda_agg_pack_m.resize((size_t) n_packs);
         for (int p = 0; p < n_packs; ++p) cuda_agg_pack_m[(size_t) p] = packs_[(size_t) p].m;
@@ -37755,7 +37862,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     const int64_t cuda_agg_dx_cap = (int64_t) eff_prompt_rows * (int64_t) n_used_;
     const auto cuda_agg_plan_valid = [&](bool use_win_outer) {
         return cuda_agg_shape_ok && cuda_agg_has_win && cuda_agg_max_win > 0 && rows_ * n_used_ > 0 &&
-               (use_win_outer || (int64_t) cuda_agg_max_win <= cuda_agg_dx_cap);
+               (use_win_outer || cuda_agg_direct_quant || (int64_t) cuda_agg_max_win <= cuda_agg_dx_cap);
     };
     const bool cuda_agg_plan_ok = cuda_agg_plan_valid(want_win_outer);
     const bool allow_agg_all_cached = all_cached() && cuda_agg_plan_ok;
@@ -37981,7 +38088,8 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             }();
             const auto try_alloc_agg = [&]() -> bool {
                 const bool single_win = (cuda_agg_wins.size() == 1);
-                const bool need_xn = want_win_outer && ((int64_t) cuda_agg_max_win > cuda_agg_dx_cap);
+                const bool need_xn =
+                    !cuda_agg_direct_quant && want_win_outer && ((int64_t) cuda_agg_max_win > cuda_agg_dx_cap);
                 return ensure_cuda_agg_buffers(cuda_agg_max_win, cuda_agg_tail_floats, single_win,
                                                cuda_agg_max_win_packs, part, cuda_agg_rr_cap, want_win_outer,
                                                need_xn, cuda_agg_dx_cap, any_mark_state);
@@ -38438,10 +38546,13 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             auto run_cuda_agg_window_layer = [&](Layer& L, int il, int k, const CudaAggWindow& w,
                                                  bool prev_deferred, bool allow_defer,
                                                  auto&& pack_r, auto&& on_pack_enter,
-                                                 auto&& on_phase_b_start, auto&& on_pack_exit) -> bool {
-                // Start async cold-expert staging on aside_ + stagers_ BEFORE Phase A so it overlaps both
-                // Phase A and cached experts (no-op on Case B windows 1..N when already_staged).
-                async_stage.start(L, il);
+                                                 auto&& on_phase_b_start, auto&& on_pack_exit,
+                                                 const CudaAggRingStageHooks* ring_hooks = nullptr) -> bool {
+                if (!ring_hooks) {
+                    // Start async cold-expert staging on aside_ + stagers_ BEFORE Phase A so it overlaps both
+                    // Phase A and cached experts (no-op on Case B windows 1..N when already_staged).
+                    async_stage.start(L, il);
+                }
 
                 const int win_at0 = packs_[(size_t) w.p0].at;
                 const int win_tokens = w.tokens;
@@ -38454,7 +38565,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 pack_m_win.resize((size_t) n_win_packs);
                 bool all_on_card = !pbias;
 
-                // Phase A: per-pack layer_head + mark save + tail save + win_xn copy + router (+ moe_shared for packs < last)
+                // Phase A: per-pack layer_head + mark save + tail save + xn quantize/copy + router (+ moe_shared for packs < last)
                 for (int p = w.p0; p < w.p1; ++p) {
                     const Pack& pk = packs_[(size_t) p];
                     const Call& call = calls_[(size_t) pk.first];
@@ -38541,10 +38652,17 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                                            cudaMemcpyDeviceToDevice, cs(st_)),
                            "cuda_agg tail save");
                     }
-                    ck(cudaMemcpyAsync(win_xn + (size_t) local_at * (size_t) n_embd_, xn_,
-                                       (size_t) call.m * (size_t) n_embd_ * sizeof(float),
-                                       cudaMemcpyDeviceToDevice, cs(st_)),
-                       "cuda_agg xn copy");
+                    if (cuda_agg_direct_quant) {
+                        if (p + 1 < w.p1) {
+                            Mmq::quantize_slice(xn_, nullptr, cuda_agg_xq_, (int) L.gu_type, n_embd_, n_embd_, call.m,
+                                                local_at, win_tokens, st_);
+                        }
+                    } else {
+                        ck(cudaMemcpyAsync(win_xn + (size_t) local_at * (size_t) n_embd_, xn_,
+                                           (size_t) call.m * (size_t) n_embd_ * sizeof(float),
+                                           cudaMemcpyDeviceToDevice, cs(st_)),
+                           "cuda_agg xn copy");
+                    }
                     router_scores(L, call.m);
                     bool routed_card = false;
                     if (!pbias) {
@@ -38568,8 +38686,8 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                     }
                 }
 
-                // End of Phase A: routing D2H + event record FIRST, then last pack's moe_shared + whole-window
-                // activation quantize so st_ stays busy while the CPU syncs ev_ and builds MoE CSR tables.
+                // End of Phase A: routing D2H + event record FIRST, then last pack's moe_shared + activation
+                // quantize so st_ stays busy while the CPU syncs ev_ and builds MoE CSR tables.
                 if (all_on_card) {
                     ck(cudaMemcpyAsync(cuda_agg_h_ids_, cuda_agg_d_ids_,
                                        (size_t) win_tokens * (size_t) n_used_ * sizeof(int32_t),
@@ -38598,11 +38716,17 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                     const Pack& last_pk = packs_[(size_t) (w.p1 - 1)];
                     const Call& last_call = calls_[(size_t) last_pk.first];
                     const int last_local_at = last_pk.at - win_at0;
+                    if (cuda_agg_direct_quant) {
+                        Mmq::quantize_slice(xn_, nullptr, cuda_agg_xq_, (int) L.gu_type, n_embd_, n_embd_, last_call.m,
+                                            last_local_at, win_tokens, st_);
+                    }
                     fo_ = cuda_agg_fo_ + (size_t) last_local_at * (size_t) n_embd_;
                     moe_shared(L, il, last_call.m);
                     fo_ = fo0;
                 }
-                Mmq::quantize(win_xn, nullptr, cuda_agg_xq_, (int) L.gu_type, n_embd_, n_embd_, win_tokens, st_);
+                if (!cuda_agg_direct_quant) {
+                    Mmq::quantize(win_xn, nullptr, cuda_agg_xq_, (int) L.gu_type, n_embd_, n_embd_, win_tokens, st_);
+                }
 
                 // Prefetch next 2 packs onto rs_ (Case B) BEFORE cuda_moe_rows_agg() syncs ev_.
                 on_phase_b_start();
@@ -38611,7 +38735,9 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 tok_ = tokens ? tokens + win_at0 : nullptr;
                 cuda_moe_rows_agg(
                     L, il, win_tokens, all_on_card, pack_on_card, pack_local_at, pack_m_win,
-                    [&]() -> bool { return async_stage.wait_and_sync_st(); }, cuda_agg_rr_cap);
+                    ring_hooks ? std::function<bool()>{}
+                               : std::function<bool()>{[&]() -> bool { return async_stage.wait_and_sync_st(); }},
+                    cuda_agg_rr_cap, ring_hooks);
 
                 // Phase C: defer residual write into next layer's layer_head when allowed & safe, else materialize
                 const bool defer_this =
@@ -38764,6 +38890,205 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                     }
                     if (bound_ != lead) hold(lead);
 
+                    const bool win_ring_on = win_is_agg && cuda_agg_ring_stage_ >= 2 && !all_cached() &&
+                                             stage_ != nullptr && up_ != nullptr && cuda_agg_ring_nonblocking_stage();
+                    const size_t ring_slot_stride =
+                        win_ring_on ? cuda_agg_ring_slot_stride(stage_bytes_, cuda_agg_ring_stage_) : 0;
+
+                    struct RingStagePipe {
+                        Engine& e;
+                        int K = 0;
+                        size_t slot_stride = 0;
+                        int n_layers = 0;
+                        int next_slot = 0;
+                        int in_flight = 0;
+                        bool slot_used[kCudaAggRingStageMax] = {};
+                        bool slot_busy[kCudaAggRingStageMax] = {};
+                        bool need_ev_free_on_fresh = false;
+                        bool any_up_work = false;
+                        std::vector<uint8_t> planned;
+                        std::vector<std::vector<CudaAggRingChunk>> layer_chunks;
+                        std::vector<int> layer_enqueued;
+                        std::vector<std::vector<CudaAggRingSlotChunk>> queued;
+
+                        RingStagePipe(Engine& eng, int k_slots, size_t stride, int n_lay)
+                            : e(eng),
+                              K(k_slots),
+                              slot_stride(stride),
+                              n_layers(n_lay),
+                              planned((size_t) std::max(0, n_lay), 0u),
+                              layer_chunks((size_t) std::max(0, n_lay)),
+                              layer_enqueued((size_t) std::max(0, n_lay), 0),
+                              queued((size_t) std::max(0, n_lay)) {}
+
+                        int per_slot_for(int il) const noexcept {
+                            if (K < 2 || slot_stride == 0 || il < 0 || il >= n_layers) return 0;
+                            const Layer& L = e.layers_[(size_t) il];
+                            if (!L.moe || !L.mmq) return 0;
+                            return cuda_agg_ring_per_slot(slot_stride, L.gu_step, L.d_bytes, kTail);
+                        }
+
+                        bool layer_eligible(int il) const noexcept {
+                            return K >= 2 && per_slot_for(il) >= 1 && !e.all_cached() &&
+                                   e.cuda_agg_ring_nonblocking_stage();
+                        }
+
+                        void ensure_planned(int il) {
+                            if (il < 0 || il >= n_layers || planned[(size_t) il]) return;
+                            Layer& L = e.layers_[(size_t) il];
+                            e.plan_ahead(L, il);
+                            const int per_slot = per_slot_for(il);
+                            layer_chunks[(size_t) il] = plan_cuda_agg_ring_chunks((int) L.ahead.size(), per_slot);
+                            layer_enqueued[(size_t) il] = 0;
+                            queued[(size_t) il].clear();
+                            planned[(size_t) il] = 1u;
+                        }
+
+                        bool can_enqueue() const noexcept {
+                            if (K < 2 || in_flight >= K) return false;
+                            const int s = next_slot % K;
+                            return !slot_busy[s];
+                        }
+
+                        void enqueue_chunk(int target_il, int chunk_off, int chunk_cnt) {
+                            if (K < 2 || in_flight >= K) {
+                                throw std::logic_error("cuda_agg ring stage: ring full");
+                            }
+                            const int s = next_slot % K;
+                            if (slot_busy[s]) {
+                                throw std::logic_error("cuda_agg ring stage: slot still busy");
+                            }
+                            if (slot_used[s]) {
+                                ck(cudaStreamWaitEvent(cs(e.up_), (cudaEvent_t) e.ev_agg_ring_free_[s], 0),
+                                   "cuda_agg ring free wait");
+                            } else if (need_ev_free_on_fresh && e.ev_free_) {
+                                ck(cudaStreamWaitEvent(cs(e.up_), (cudaEvent_t) e.ev_free_, 0),
+                                   "cuda_agg ring ev_free wait");
+                                need_ev_free_on_fresh = false;
+                            }
+                            struct RingFlagGuard {
+                                bool& flag;
+                                bool prev;
+                                explicit RingFlagGuard(bool& f) : flag(f), prev(f) { flag = true; }
+                                ~RingFlagGuard() { flag = prev; }
+                            } ring_guard(e.ring_staging_);
+                            e.ring_il_ = -1;
+                            any_up_work = true;
+                            Layer& target_L = e.layers_[(size_t) target_il];
+                            e.stage(target_L, target_L.ahead.data() + chunk_off, chunk_cnt, e.up_, /*alone=*/false,
+                                    (size_t) s * slot_stride);
+                            ck(cudaEventRecord((cudaEvent_t) e.ev_agg_ring_ready_[s], cs(e.up_)),
+                               "cuda_agg ring ready");
+                            ++next_slot;
+                            ++in_flight;
+                            slot_busy[s] = true;
+                            queued[(size_t) target_il].push_back({s, chunk_off, chunk_cnt});
+                            ++layer_enqueued[(size_t) target_il];
+                        }
+
+                        bool enqueue_next_for(int target_il) {
+                            if (target_il < 0 || target_il >= n_layers) return false;
+                            ensure_planned(target_il);
+                            const int idx = layer_enqueued[(size_t) target_il];
+                            const auto& ch = layer_chunks[(size_t) target_il];
+                            if (idx >= (int) ch.size() || !can_enqueue()) return false;
+                            enqueue_chunk(target_il, ch[(size_t) idx].offset, ch[(size_t) idx].count);
+                            return true;
+                        }
+
+                        void prepare_layer(int il) {
+                            ensure_planned(il);
+                            const int want_init = std::min((int) layer_chunks[(size_t) il].size(), K - 1);
+                            while (layer_enqueued[(size_t) il] < want_init && can_enqueue()) {
+                                enqueue_next_for(il);
+                            }
+                        }
+
+                        void fill_lookahead(int cur_il, int next_il, int max_in_flight) {
+                            const int cap = std::min(K, max_in_flight);
+                            while (in_flight < cap && can_enqueue()) {
+                                if (enqueue_next_for(cur_il)) continue;
+                                if (next_il >= 0 && layer_eligible(next_il) && enqueue_next_for(next_il)) continue;
+                                break;
+                            }
+                        }
+
+                        CudaAggRingSlotChunk acquire_chunk(int il, int ci, int next_il, bool has_overflow) {
+                            const int la_il = has_overflow ? -1 : next_il;
+                            while (layer_enqueued[(size_t) il] <= ci) {
+                                if (!enqueue_next_for(il)) {
+                                    throw std::logic_error("cuda_agg ring stage: failed to enqueue current chunk");
+                                }
+                            }
+                            fill_lookahead(il, la_il, K);
+                            return queued[(size_t) il][(size_t) ci];
+                        }
+
+                        void release_chunk(int il, int slot, int next_il, bool has_overflow) {
+                            slot_busy[slot] = false;
+                            slot_used[slot] = true;
+                            if (in_flight > 0) --in_flight;
+                            const int la_il = has_overflow ? -1 : next_il;
+                            fill_lookahead(il, la_il, K);
+                        }
+
+                        void finish_layer(int il) {
+                            if (il >= 0 && il < n_layers) queued[(size_t) il].clear();
+                        }
+
+                        void mark_up_drained() noexcept { any_up_work = false; }
+
+                        void reset_for_overflow() {
+                            if (in_flight > 0 && e.up_) {
+                                ck(cudaStreamSynchronize(cs(e.up_)), "cuda_agg ring overflow drain");
+                                any_up_work = false;
+                            }
+                            reset_state();
+                        }
+
+                        void drain_for_non_ring() {
+                            if (K < 2) return;
+                            if ((in_flight > 0 || any_up_work) && e.up_) {
+                                ck(cudaStreamSynchronize(cs(e.up_)), "cuda_agg ring drain");
+                                any_up_work = false;
+                            }
+                            reset_state();
+                        }
+
+                        ~RingStagePipe() {
+                            if (K < 2) return;
+                            e.ring_staging_ = false;
+                            e.ring_il_ = -1;
+                            e.staged_il_ = -1;
+                            e.staged_.clear();
+                            if (any_up_work && e.up_) {
+                                cudaStreamSynchronize(cs(e.up_));
+                            }
+                        }
+
+                    private:
+                        void reset_state() {
+                            in_flight = 0;
+                            next_slot = 0;
+                            for (int s = 0; s < kCudaAggRingStageMax; ++s) {
+                                slot_used[s] = false;
+                                slot_busy[s] = false;
+                            }
+                            for (int j = 0; j < n_layers; ++j) {
+                                queued[(size_t) j].clear();
+                                layer_enqueued[(size_t) j] = 0;
+                                planned[(size_t) j] = 0u;
+                                layer_chunks[(size_t) j].clear();
+                            }
+                            e.ring_staging_ = false;
+                            e.ring_il_ = -1;
+                            e.staged_il_ = -1;
+                            e.staged_.clear();
+                            need_ev_free_on_fresh = true;
+                        }
+                    } ring_pipe{*this, win_ring_on ? cuda_agg_ring_stage_ : 0, ring_slot_stride,
+                                win_ring_on ? n_layer_ : 0};
+
                     bool prev_deferred = false;
                     for (int k = 0; k < turns; ++k) {
                         const int il = lo_ + k;
@@ -38773,7 +39098,10 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
 #if !defined(STRATA_USE_HIP)
                             defer_save_flush.flush(/*sync_stream=*/true);
 #endif
-                            if (up_) ck(cudaStreamSynchronize(cs(up_)), "read");
+                            if (up_) {
+                                ck(cudaStreamSynchronize(cs(up_)), "read");
+                                ring_pipe.mark_up_drained();
+                            }
                             sync_st("read");
                             shared_ahead_ = false;
                             rebind.now(false);
@@ -38789,18 +39117,51 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                             prefetch_next_moe_layer(il);
                         }
                         if (win_is_agg && il < n_layer_ && layers_[(size_t) il].moe && layers_[(size_t) il].mmq) {
-                            prev_deferred = run_cuda_agg_window_layer(
-                                layers_[(size_t) il], il, k, w, prev_deferred, /*allow_defer=*/true, slot_ptr,
-                                [](int) {}, []() {}, [](int) {});
+                            if (ring_pipe.layer_eligible(il)) {
+                                ring_pipe.prepare_layer(il);
+                                const int next_ring_il =
+                                    (k + 1 < turns && il + 1 < n_layer_ && ring_pipe.layer_eligible(il + 1))
+                                        ? (il + 1)
+                                        : -1;
+                                CudaAggRingStageHooks hooks;
+                                hooks.num_chunks = (int) ring_pipe.layer_chunks[(size_t) il].size();
+                                hooks.slot_stride = ring_pipe.slot_stride;
+                                hooks.before_cached = [&](bool has_overflow) {
+                                    ring_pipe.fill_lookahead(il, has_overflow ? -1 : next_ring_il, ring_pipe.K);
+                                };
+                                hooks.acquire_chunk = [&](int ci, bool has_overflow) -> CudaAggRingSlotChunk {
+                                    return ring_pipe.acquire_chunk(il, ci, next_ring_il, has_overflow);
+                                };
+                                hooks.release_chunk = [&](int slot, bool has_overflow) {
+                                    ring_pipe.release_chunk(il, slot, next_ring_il, has_overflow);
+                                };
+                                hooks.before_overflow = [&]() { ring_pipe.reset_for_overflow(); };
+                                prev_deferred = run_cuda_agg_window_layer(
+                                    layers_[(size_t) il], il, k, w, prev_deferred, /*allow_defer=*/true, slot_ptr,
+                                    [](int) {}, []() {}, [](int) {}, &hooks);
+                                ring_pipe.finish_layer(il);
+                            } else {
+                                ring_pipe.drain_for_non_ring();
+                                prev_deferred = run_cuda_agg_window_layer(
+                                    layers_[(size_t) il], il, k, w, prev_deferred, /*allow_defer=*/true, slot_ptr,
+                                    [](int) {}, []() {}, [](int) {}, nullptr);
+                            }
                         } else {
                             if (prev_deferred) {
                                 throw std::logic_error("cuda_agg: deferred tail active entering non-MoE or draft turn");
                             }
+                            ring_pipe.drain_for_non_ring();
                             for (int p = w.p0; p < w.p1; ++p) run_non_moe_pack(il, k, p, slot_ptr(p));
                         }
 #if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
                         if (wi + 1 == n_wins && win_layer_release && il < n_layer_ && layers_[(size_t) il].moe) {
-                            win_release_cold_layer_pages(il);
+                            const uint64_t min_free_2x =
+                                host_min_free_bytes_ <= (UINT64_MAX / 2u) ? (host_min_free_bytes_ * 2u) : UINT64_MAX;
+                            const uint64_t keep_floor = std::max<uint64_t>(uint64_t(4) << 30, min_free_2x);
+                            if (!(cuda_agg_ring_stage_ > 0 &&
+                                  static_cast<uint64_t>(ram_available_phys()) >= keep_floor)) {
+                                win_release_cold_layer_pages(il);
+                            }
                         }
 #endif
                     }
@@ -38810,7 +39171,10 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
 #if !defined(STRATA_USE_HIP)
                         defer_save_flush.flush();
 #endif
-                        if (up_) ck(cudaStreamSynchronize(cs(up_)), "read");
+                        if (up_) {
+                            ck(cudaStreamSynchronize(cs(up_)), "read");
+                            ring_pipe.mark_up_drained();
+                        }
                         sync_st("read");
                     }
                 }

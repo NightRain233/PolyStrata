@@ -3785,6 +3785,7 @@ protected:
     // Opt-in CUDA/HIP large-M token-aggregated MoE prefill (STRATA_POLY_CUDA_MOE_AGG=1).
     bool cuda_moe_agg_enabled_ = false;
     int cuda_agg_win_outer_cap_ = 0;
+    int cuda_agg_ring_stage_ = 0;
     Mapped cuda_agg_map_{};                       ///< temporary VMM loan buffer, unmapped by cuda_agg_give() / end_read()
     bool cuda_agg_lent_ = false;
     size_t cuda_agg_cut_ = 0;
@@ -3807,6 +3808,8 @@ protected:
     void* ev_agg_in_[kCudaAggRingSlots] = {};
     void* ev_agg_out_[kCudaAggRingSlots] = {};
     void* ev_agg_tab_[kCudaAggTabSlots] = {};
+    void* ev_agg_ring_ready_[kCudaAggRingStageMax] = {};
+    void* ev_agg_ring_free_[kCudaAggRingStageMax] = {};
     int cuda_agg_tab_seq_ = 0;
 #if !defined(STRATA_USE_HIP)
     // Opt-in deferred save_layer() D2H via 4-slot (2-slot fallback) D2D snapshot carved from cuda_agg_map_
@@ -3825,7 +3828,22 @@ protected:
     void* ev_save_d2d_[kCudaAggSaveSnapSlots] = {};
     void* ev_save_d2h_[kCudaAggSaveSnapSlots] = {};
 #endif
+    struct CudaAggRingSlotChunk {
+        int slot = 0;
+        int offset = 0;
+        int count = 0;
+    };
+    struct CudaAggRingStageHooks {
+        int num_chunks = 0;
+        size_t slot_stride = 0;
+        std::function<void(bool has_overflow)> before_cached;
+        std::function<CudaAggRingSlotChunk(int ci, bool has_overflow)> acquire_chunk;
+        std::function<void(int slot, bool has_overflow)> release_chunk;
+        std::function<void()> before_overflow;
+    };
     bool cuda_agg_layers_ok() const;
+    bool cuda_agg_direct_quant_ok() const;
+    bool cuda_agg_ring_nonblocking_stage() const noexcept;
     void clear_cuda_agg_dev_ptrs() noexcept;
     bool cuda_agg_take(size_t bytes, size_t most);
     void cuda_agg_give();
@@ -3837,7 +3855,8 @@ protected:
     void cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_card,
                            const std::vector<uint8_t>& pack_on_card, const std::vector<int>& pack_local_at,
                            const std::vector<int>& pack_m_win,
-                           const std::function<bool()>& wait_cold_stage, int rr_cap);
+                           const std::function<bool()>& wait_cold_stage, int rr_cap,
+                           const CudaAggRingStageHooks* ring_hooks = nullptr);
 #endif
     int ring_next_il_ = -1;                       ///< stage_ring: the next layer whose experts are on their way into a
                                                   ///< half (Options::stage_next), or -1

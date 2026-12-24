@@ -49,6 +49,11 @@ public:
     /// call whole.
     static void quantize(const float* x, const int32_t* ids, void* xq, int ggml_type, int64_t cols, int64_t ld,
                          int64_t rows, void* stream);
+    /// True when quantize_slice() can write pack slices directly into a pre-sized total_rows xq buffer (e.g. NVFP4 x2).
+    static bool supports_quantize_slice(int ggml_type, int64_t cols);
+    /// Quantize `pack_rows` rows of x directly into [row_offset, row_offset + pack_rows) of a `total_rows` xq buffer.
+    static void quantize_slice(const float* x, const int32_t* ids, void* xq, int ggml_type, int64_t cols, int64_t ld,
+                               int64_t pack_rows, int64_t row_offset, int64_t total_rows, void* stream);
 
     /// ids values past a matrix's last row that mul() may read: llama.cpp's tiles load the ids of a whole tile of up
     /// to 128 rows, also where the matrix has fewer.  They are read, never used.

@@ -22,6 +22,7 @@ void check(bool ok, const char* msg) {
 
 void test_flag_parser() {
     using strata::poly::cuda_moe_agg_flag_on;
+    using strata::poly::parse_cuda_agg_ring_stage;
     using strata::poly::parse_cuda_agg_win_outer;
 
     check(!cuda_moe_agg_flag_on(nullptr), "flag nullptr -> false");
@@ -33,7 +34,10 @@ void test_flag_parser() {
     check(!cuda_moe_agg_flag_on("true"), "flag 'true' -> false");
     check(!cuda_moe_agg_flag_on(" 1"), "flag ' 1' -> false");
 
-    // STRATA_POLY_CUDA_AGG_WIN_OUTER parser
+    // STRATA_POLY_CUDA_AGG_WIN_OUTER parser: default cap 16384 (RING_STAGE=0) and ring cap 20480 (RING_STAGE>0)
+    using strata::poly::kCudaAggWinOuterMax;
+    using strata::poly::kCudaAggWinOuterRingMax;
+    check(kCudaAggWinOuterMax == 16384 && kCudaAggWinOuterRingMax == 20480, "win_outer cap constants");
     check(parse_cuda_agg_win_outer(nullptr) == 0, "win_outer nullptr -> 0");
     check(parse_cuda_agg_win_outer("") == 0, "win_outer empty -> 0");
     check(parse_cuda_agg_win_outer("0") == 0, "win_outer '0' -> 0");
@@ -44,10 +48,22 @@ void test_flag_parser() {
     check(parse_cuda_agg_win_outer("8192") == 8192, "win_outer '8192' -> 8192");
     check(parse_cuda_agg_win_outer("12288") == 12288, "win_outer '12288' -> 12288");
     check(parse_cuda_agg_win_outer("16384") == 16384, "win_outer '16384' -> 16384");
+    check(parse_cuda_agg_win_outer("17408") == 16384, "win_outer default '17408' clamped -> 16384");
+    check(parse_cuda_agg_win_outer("20480") == 16384, "win_outer default '20480' clamped -> 16384");
+    check(parse_cuda_agg_win_outer("99999") == 16384, "win_outer default '99999' clamped -> 16384");
+    check(parse_cuda_agg_win_outer("999999999999999999999999") == 16384,
+          "win_outer default huge digits clamped -> 16384");
+    check(parse_cuda_agg_win_outer("17408", kCudaAggWinOuterRingMax) == 17408, "win_outer ring '17408' -> 17408");
+    check(parse_cuda_agg_win_outer("18432", kCudaAggWinOuterRingMax) == 18432, "win_outer ring '18432' -> 18432");
+    check(parse_cuda_agg_win_outer("20480", kCudaAggWinOuterRingMax) == 20480, "win_outer ring '20480' -> 20480");
+    check(parse_cuda_agg_win_outer("20481", kCudaAggWinOuterRingMax) == 20480,
+          "win_outer ring '20481' clamped -> 20480");
+    check(parse_cuda_agg_win_outer("99999", kCudaAggWinOuterRingMax) == 20480,
+          "win_outer ring '99999' clamped -> 20480");
+    check(parse_cuda_agg_win_outer("999999999999999999999999", kCudaAggWinOuterRingMax) == 20480,
+          "win_outer ring huge digits clamped -> 20480");
     check(parse_cuda_agg_win_outer("512") == 2048, "win_outer '512' clamped -> 2048");
     check(parse_cuda_agg_win_outer("2") == 2048, "win_outer '2' clamped -> 2048");
-    check(parse_cuda_agg_win_outer("99999") == 16384, "win_outer '99999' clamped -> 16384");
-    check(parse_cuda_agg_win_outer("999999999999999999999999") == 16384, "win_outer huge digits clamped -> 16384");
     check(parse_cuda_agg_win_outer("999999999999999999999999abc") == 0, "win_outer huge digits + garbage -> 0");
     check(parse_cuda_agg_win_outer("abc") == 0, "win_outer 'abc' -> 0");
     check(parse_cuda_agg_win_outer("-1") == 0, "win_outer '-1' -> 0");
@@ -56,6 +72,25 @@ void test_flag_parser() {
     check(parse_cuda_agg_win_outer("4096x") == 0, "win_outer trailing garbage -> 0");
     check(parse_cuda_agg_win_outer(" 4096") == 0, "win_outer leading space -> 0");
     check(parse_cuda_agg_win_outer("4096 ") == 0, "win_outer trailing space -> 0");
+
+    // STRATA_POLY_CUDA_AGG_RING_STAGE parser (0/unset=off, 1->3, 2..4->2..4, >4->4)
+    check(parse_cuda_agg_ring_stage(nullptr) == 0, "ring_stage nullptr -> 0");
+    check(parse_cuda_agg_ring_stage("") == 0, "ring_stage empty -> 0");
+    check(parse_cuda_agg_ring_stage("0") == 0, "ring_stage '0' -> 0");
+    check(parse_cuda_agg_ring_stage("00") == 0, "ring_stage '00' -> 0");
+    check(parse_cuda_agg_ring_stage("1") == 3, "ring_stage '1' -> 3");
+    check(parse_cuda_agg_ring_stage("2") == 2, "ring_stage '2' -> 2");
+    check(parse_cuda_agg_ring_stage("3") == 3, "ring_stage '3' -> 3");
+    check(parse_cuda_agg_ring_stage("4") == 4, "ring_stage '4' -> 4");
+    check(parse_cuda_agg_ring_stage("5") == 4, "ring_stage '5' clamped -> 4");
+    check(parse_cuda_agg_ring_stage("999999999999999999999999") == 4, "ring_stage huge digits clamped -> 4");
+    check(parse_cuda_agg_ring_stage("999999999999999999999999abc") == 0, "ring_stage huge digits + garbage -> 0");
+    check(parse_cuda_agg_ring_stage("abc") == 0, "ring_stage 'abc' -> 0");
+    check(parse_cuda_agg_ring_stage("-1") == 0, "ring_stage '-1' -> 0");
+    check(parse_cuda_agg_ring_stage("+2") == 0, "ring_stage '+2' -> 0");
+    check(parse_cuda_agg_ring_stage("2x") == 0, "ring_stage trailing garbage -> 0");
+    check(parse_cuda_agg_ring_stage(" 3") == 0, "ring_stage leading space -> 0");
+    check(parse_cuda_agg_ring_stage("3 ") == 0, "ring_stage trailing space -> 0");
 }
 
 void test_window_partitioning() {
@@ -157,6 +192,357 @@ void test_window_partitioning() {
     // 64K (84 packs of 768 -> 64512 tokens) at W=8192 (10 packs/win) and W=12288 (16 packs/win)
     verify_win_outer_partition(84, 768, 768, 8192, 10);
     verify_win_outer_partition(84, 768, 768, 12288, 16);
+}
+
+void test_ring_stage_chunks() {
+    using namespace strata::poly;
+
+    // Edge cases: empty / invalid
+    check(plan_cuda_agg_ring_chunks(0, 64).empty(), "ring chunks n_ahead=0 -> empty");
+    check(plan_cuda_agg_ring_chunks(-5, 64).empty(), "ring chunks n_ahead<0 -> empty");
+    check(plan_cuda_agg_ring_chunks(100, 0).empty(), "ring chunks per_slot=0 -> empty");
+    check(plan_cuda_agg_ring_chunks(100, -1).empty(), "ring chunks per_slot<0 -> empty");
+
+    // n_ahead = 1
+    {
+        const auto ch = plan_cuda_agg_ring_chunks(1, 1);
+        check(ch.size() == 1 && ch[0].offset == 0 && ch[0].count == 1, "ring chunks (1, 1)");
+        const auto ch2 = plan_cuda_agg_ring_chunks(1, 64);
+        check(ch2.size() == 1 && ch2[0].offset == 0 && ch2[0].count == 1, "ring chunks (1, 64)");
+    }
+
+    // n_ahead = 199, per_slot = 56 -> 4 balanced chunks: 50, 50, 50, 49 (no tiny trailing crumb!)
+    {
+        const auto ch = plan_cuda_agg_ring_chunks(199, 56);
+        check(ch.size() == 4, "ring chunks (199, 56) -> 4 chunks");
+        check(ch[0].offset == 0 && ch[0].count == 50, "ring chunks (199, 56) c0");
+        check(ch[1].offset == 50 && ch[1].count == 50, "ring chunks (199, 56) c1");
+        check(ch[2].offset == 100 && ch[2].count == 50, "ring chunks (199, 56) c2");
+        check(ch[3].offset == 150 && ch[3].count == 49, "ring chunks (199, 56) c3");
+    }
+
+    // n_ahead = 256, per_slot = 64 -> 4 exact chunks of 64
+    {
+        const auto ch = plan_cuda_agg_ring_chunks(256, 64);
+        check(ch.size() == 4, "ring chunks (256, 64) -> 4 chunks");
+        for (int i = 0; i < 4; ++i) {
+            check(ch[static_cast<size_t>(i)].offset == i * 64 && ch[static_cast<size_t>(i)].count == 64,
+                  "ring chunks (256, 64) exact");
+        }
+    }
+
+    // Exhaustive sweep: balance (max - min <= 1), <= per_slot, contiguous [0, n_ahead), exact count
+    bool sweep_ok = true;
+    for (int n_ahead = 1; n_ahead <= 260; ++n_ahead) {
+        for (int per_slot = 1; per_slot <= 70; ++per_slot) {
+            const auto ch = plan_cuda_agg_ring_chunks(n_ahead, per_slot);
+            const int expect_c = (n_ahead + per_slot - 1) / per_slot;
+            if (static_cast<int>(ch.size()) != expect_c) {
+                sweep_ok = false;
+                break;
+            }
+            int off = 0;
+            int mn = n_ahead + 1;
+            int mx = 0;
+            for (const auto& c : ch) {
+                if (c.offset != off || c.count <= 0 || c.count > per_slot) {
+                    sweep_ok = false;
+                    break;
+                }
+                off += c.count;
+                mn = std::min(mn, c.count);
+                mx = std::max(mx, c.count);
+            }
+            if (off != n_ahead || (mx - mn) > 1) {
+                sweep_ok = false;
+                break;
+            }
+        }
+        if (!sweep_ok) break;
+    }
+    check(sweep_ok, "ring chunks exhaustive sweep n_ahead=[1..260] x per_slot=[1..70] balanced & exact");
+
+    // Slot stride & per_slot math: strictly inside [s * stride, (s + 1) * stride) and K * stride <= stage_bytes
+    const size_t gu_step = 1179648u;  // 1024 * 1152 bytes (256B aligned)
+    const size_t d_bytes = 589824u;   // 2048 * 288 bytes
+    const size_t stage_bytes = size_t(338) << 20;
+    check(cuda_agg_ring_slot_stride(stage_bytes, 1) == 0, "slot_stride k=1 -> 0");
+    check(cuda_agg_ring_slot_stride(stage_bytes, 5) == 0, "slot_stride k=5 -> 0");
+    check(cuda_agg_ring_per_slot(512, gu_step, d_bytes, 256) == 0, "per_slot tiny stride -> 0");
+    for (int K = 2; K <= kCudaAggRingStageMax; ++K) {
+        const size_t stride = cuda_agg_ring_slot_stride(stage_bytes, K);
+        const int per = cuda_agg_ring_per_slot(stride, gu_step, d_bytes, 256);
+        check(stride > 0 && (stride % 256u) == 0 && stride * static_cast<size_t>(K) <= stage_bytes,
+              "ring slot_stride 256B aligned and K*stride <= stage_bytes");
+        check(per >= 1, "ring per_slot >= 1 for 338 MiB stage");
+        const size_t down_at = cuda_agg_align_up(static_cast<size_t>(per) * gu_step, 256u);
+        const size_t end_bytes = down_at + static_cast<size_t>(per) * d_bytes + 256u;
+        check(end_bytes <= stride, "ring per_slot write + down pad + kTail strictly fits in slot_stride");
+    }
+
+    // Exhaustive FIFO ring state-machine simulation for K in {2, 3, 4} across mixed chunk counts,
+    // non-ring layers, and overflow layers: verify strict RAW/WAR & single-pending-event alternation.
+    bool pipe_ok = true;
+    for (int K = 2; K <= kCudaAggRingStageMax; ++K) {
+        struct LayerSpec {
+            int n_ahead;
+            int per_slot;
+            bool ring_ok;
+            bool has_overflow;
+        };
+        const std::vector<LayerSpec> layers = {
+            {0, 50, true, false},    // 0 cold experts, lookahead into L1
+            {199, 56, true, false},  // 4 chunks
+            {20, 56, true, false},   // 1 chunk (< K)
+            {170, 56, true, true},   // 4 chunks + overflow
+            {150, 56, true, false},  // post-overflow resume
+            {100, 0, false, false},  // non-ring layer
+            {256, 64, true, false},  // 4 chunks
+            {300, 45, true, false},  // 7 chunks
+            {0, 50, true, false},    // final layer 0 chunks
+        };
+        const int nL = static_cast<int>(layers.size());
+        struct SlotEntry {
+            int il = -1;
+            int ci = -1;
+            int slot = -1;
+            int off = 0;
+            int cnt = 0;
+        };
+        int next_slot = 0;
+        int in_flight = 0;
+        bool slot_used[kCudaAggRingStageMax] = {};
+        bool slot_busy[kCudaAggRingStageMax] = {};
+        bool ready_pending[kCudaAggRingStageMax] = {};
+        bool free_recorded[kCudaAggRingStageMax] = {};
+        std::vector<uint8_t> planned(static_cast<size_t>(nL), 0u);
+        std::vector<std::vector<CudaAggRingChunk>> lchunks(static_cast<size_t>(nL));
+        std::vector<int> enqueued(static_cast<size_t>(nL), 0);
+        std::vector<std::vector<SlotEntry>> queued(static_cast<size_t>(nL));
+
+        auto ensure_planned = [&](int il) {
+            if (planned[static_cast<size_t>(il)]) return;
+            lchunks[static_cast<size_t>(il)] =
+                plan_cuda_agg_ring_chunks(layers[static_cast<size_t>(il)].n_ahead,
+                                          layers[static_cast<size_t>(il)].per_slot);
+            enqueued[static_cast<size_t>(il)] = 0;
+            queued[static_cast<size_t>(il)].clear();
+            planned[static_cast<size_t>(il)] = 1u;
+        };
+        auto can_enq = [&]() { return in_flight < K && !slot_busy[next_slot % K]; };
+        auto enq_next = [&](int target_il) -> bool {
+            if (target_il < 0 || target_il >= nL || !layers[static_cast<size_t>(target_il)].ring_ok) return false;
+            ensure_planned(target_il);
+            const int idx = enqueued[static_cast<size_t>(target_il)];
+            const auto& ch = lchunks[static_cast<size_t>(target_il)];
+            if (idx >= static_cast<int>(ch.size()) || !can_enq()) return false;
+            const int s = next_slot % K;
+            if (slot_busy[s] || ready_pending[s]) {
+                pipe_ok = false;
+                return false;
+            }
+            if (slot_used[s] && !free_recorded[s]) {
+                pipe_ok = false;
+                return false;
+            }
+            free_recorded[s] = false;  // consumed by up_ wait
+            ready_pending[s] = true;   // recorded on up_
+            slot_busy[s] = true;
+            ++next_slot;
+            ++in_flight;
+            queued[static_cast<size_t>(target_il)].push_back(
+                {target_il, idx, s, ch[static_cast<size_t>(idx)].offset, ch[static_cast<size_t>(idx)].count});
+            ++enqueued[static_cast<size_t>(target_il)];
+            return true;
+        };
+        auto fill_la = [&](int cur_il, int next_il) {
+            while (in_flight < K && can_enq()) {
+                if (enq_next(cur_il)) continue;
+                if (next_il >= 0 && enq_next(next_il)) continue;
+                break;
+            }
+        };
+        auto reset_all = [&]() {
+            in_flight = 0;
+            next_slot = 0;
+            for (int s = 0; s < kCudaAggRingStageMax; ++s) {
+                slot_used[s] = false;
+                slot_busy[s] = false;
+                ready_pending[s] = false;
+                free_recorded[s] = false;
+            }
+            for (int j = 0; j < nL; ++j) {
+                queued[static_cast<size_t>(j)].clear();
+                enqueued[static_cast<size_t>(j)] = 0;
+                planned[static_cast<size_t>(j)] = 0u;
+                lchunks[static_cast<size_t>(j)].clear();
+            }
+        };
+
+        for (int il = 0; il < nL && pipe_ok; ++il) {
+            if (!layers[static_cast<size_t>(il)].ring_ok) {
+                if (in_flight != 0) pipe_ok = false;
+                reset_all();
+                continue;
+            }
+            ensure_planned(il);
+            const int want_init = std::min(static_cast<int>(lchunks[static_cast<size_t>(il)].size()), K - 1);
+            while (enqueued[static_cast<size_t>(il)] < want_init && can_enq()) enq_next(il);
+
+            const int next_il =
+                (il + 1 < nL && layers[static_cast<size_t>(il + 1)].ring_ok) ? (il + 1) : -1;
+            const bool ov = layers[static_cast<size_t>(il)].has_overflow;
+            fill_la(il, ov ? -1 : next_il);
+
+            const int num_chunks = static_cast<int>(lchunks[static_cast<size_t>(il)].size());
+            int covered = 0;
+            for (int ci = 0; ci < num_chunks && pipe_ok; ++ci) {
+                while (enqueued[static_cast<size_t>(il)] <= ci) {
+                    if (!enq_next(il)) pipe_ok = false;
+                }
+                fill_la(il, ov ? -1 : next_il);
+                const SlotEntry cur = queued[static_cast<size_t>(il)][static_cast<size_t>(ci)];
+                if (cur.il != il || cur.ci != ci || cur.off != covered || !ready_pending[cur.slot] ||
+                    !slot_busy[cur.slot]) {
+                    pipe_ok = false;
+                    break;
+                }
+                ready_pending[cur.slot] = false;
+                free_recorded[cur.slot] = true;
+                slot_busy[cur.slot] = false;
+                slot_used[cur.slot] = true;
+                --in_flight;
+                covered += cur.cnt;
+                fill_la(il, ov ? -1 : next_il);
+            }
+            if (covered != layers[static_cast<size_t>(il)].n_ahead) pipe_ok = false;
+            if (ov) {
+                if (in_flight != 0) pipe_ok = false;
+                reset_all();
+            }
+            queued[static_cast<size_t>(il)].clear();
+        }
+        if (in_flight != 0) pipe_ok = false;
+    }
+    check(pipe_ok, "ring stage FIFO pipe state-machine invariants across K=2..4, 0-chunk, overflow, and non-ring layers");
+}
+
+void test_balanced_window_partitioning() {
+    using namespace strata::poly;
+
+    // Empty / null
+    check(partition_cuda_agg_windows_balanced(nullptr, 4).empty(), "balanced null -> empty");
+    int dummy = 1024;
+    check(partition_cuda_agg_windows_balanced(&dummy, 0).empty(), "balanced n_packs=0 -> empty");
+
+    auto verify_balanced = [&](const std::vector<int>& pm, int max_w, int max_p, const char* label) {
+        const int n_packs = static_cast<int>(pm.size());
+        const auto gr = partition_cuda_agg_windows(pm.data(), n_packs, max_w, max_p);
+        const auto ba = partition_cuda_agg_windows_balanced(pm.data(), n_packs, max_w, max_p);
+        check(ba.size() == gr.size(), label);
+        if (ba.empty()) return ba;
+        check(ba.front().p0 == 0 && ba.back().p1 == n_packs, "balanced covers [0, n_packs)");
+        int64_t total_in = 0;
+        for (int m : pm) total_in += (m > 0 ? m : 0);
+        int64_t total_out = 0;
+        int gr_max = 0;
+        for (const auto& w : gr) gr_max = std::max(gr_max, w.tokens);
+        int ba_max = 0;
+        for (size_t i = 0; i < ba.size(); ++i) {
+            const auto& w = ba[i];
+            if (i > 0) check(w.p0 == ba[i - 1].p1, "balanced windows contiguous");
+            const int wp = w.p1 - w.p0;
+            check(wp >= 1 && wp <= max_p, "balanced pack count within [1, max_packs]");
+            int sum = 0;
+            for (int p = w.p0; p < w.p1; ++p) sum += (pm[static_cast<size_t>(p)] > 0 ? pm[static_cast<size_t>(p)] : 0);
+            check(sum == w.tokens, "balanced window token sum exact");
+            check(wp == 1 || w.tokens <= max_w, "balanced multi-pack window <= max_window");
+            ba_max = std::max(ba_max, w.tokens);
+            total_out += w.tokens;
+        }
+        check(total_out == total_in, "balanced total tokens conserved");
+        check(ba_max <= gr_max, "balanced max window <= greedy max window");
+        return ba;
+    };
+
+    // 32,957 tokens @ max_window=17408 (42x768 + 701 -> 2 balanced ~16.5K windows)
+    {
+        std::vector<int> pm(43, 768);
+        pm.back() = 701;  // 42*768 + 701 = 32957
+        const int max_p = std::max(kCudaAggMaxPacksPerWin, (17408 + 255) / 256);
+        const auto wins = verify_balanced(pm, 17408, max_p, "32,957 (768p) @ 17408 -> 2 windows");
+        check(wins.size() == 2, "32,957 (768p) @ 17408 exact 2 windows");
+        check(wins[0].tokens == 16128 && wins[1].tokens == 16829, "32,957 (768p) @ 17408 balanced 16128 / 16829");
+    }
+
+    // 32,957 tokens @ max_window=17408 (32x1024 + 189 -> 2 balanced ~16.5K windows)
+    {
+        std::vector<int> pm(33, 1024);
+        pm.back() = 189;  // 32*1024 + 189 = 32957
+        const int max_p = std::max(kCudaAggMaxPacksPerWin, (17408 + 255) / 256);
+        const auto wins = verify_balanced(pm, 17408, max_p, "32,957 (1024p) @ 17408 -> 2 windows");
+        check(wins.size() == 2, "32,957 (1024p) @ 17408 exact 2 windows");
+        check(wins[0].tokens == 16384 && wins[1].tokens == 16573, "32,957 (1024p) @ 17408 balanced 16384 / 16573");
+    }
+
+    // 64,261 tokens @ max_window=16384 (62x1024 + 773 -> 4 balanced ~16K windows)
+    {
+        std::vector<int> pm(63, 1024);
+        pm.back() = 773;  // 62*1024 + 773 = 64261
+        const int max_p = std::max(kCudaAggMaxPacksPerWin, (16384 + 255) / 256);
+        const auto wins = verify_balanced(pm, 16384, max_p, "64,261 (1024p) @ 16384 -> 4 windows");
+        check(wins.size() == 4, "64,261 (1024p) @ 16384 exact 4 windows");
+        for (const auto& w : wins) {
+            check(w.tokens >= 15360 && w.tokens <= 16384, "64,261 (1024p) @ 16384 every window ~16K");
+        }
+    }
+
+    // 64,261 tokens @ max_window=16384 (83x768 + 517 -> 4 balanced ~16K windows)
+    {
+        std::vector<int> pm(84, 768);
+        pm.back() = 517;  // 83*768 + 517 = 64261
+        const int max_p = std::max(kCudaAggMaxPacksPerWin, (16384 + 255) / 256);
+        const auto wins = verify_balanced(pm, 16384, max_p, "64,261 (768p) @ 16384 -> 4 windows");
+        check(wins.size() == 4, "64,261 (768p) @ 16384 exact 4 windows");
+        for (const auto& w : wins) {
+            check(w.tokens >= 15360 && w.tokens <= 16384, "64,261 (768p) @ 16384 every window ~16K");
+        }
+    }
+
+    // Multi-hop balance: 13 x 1000 @ max_window=4000 -> [3000, 3000, 3000, 4000] (no 1000-token tail crumb)
+    {
+        std::vector<int> pm(13, 1000);
+        const auto wins = verify_balanced(pm, 4000, 6, "13x1000 @ 4000 -> 4 windows");
+        check(wins.size() == 4, "13x1000 @ 4000 exact 4 windows");
+        int mn = 4000;
+        for (const auto& w : wins) mn = std::min(mn, w.tokens);
+        check(mn == 3000, "13x1000 @ 4000 balanced min=3000 (no 1000 crumb)");
+    }
+
+    // Oversized single pack (> max_window)
+    {
+        const auto wins = verify_balanced({1024, 5000, 1024, 1024}, 4096, 6, "balanced oversized pack");
+        check(wins.size() == 3 && wins[1].p0 == 1 && wins[1].p1 == 2 && wins[1].tokens == 5000,
+              "balanced oversized pack stays solo 1-pack window");
+    }
+
+    // max_packs cap enforced cleanly
+    {
+        std::vector<int> pm(13, 512);
+        const auto wins = verify_balanced(pm, 4096, 4, "balanced max_packs=4 cap");
+        check(wins.size() == 4, "13x512 max_packs=4 -> 4 windows");
+        int mn_p = 13, mx_p = 0;
+        for (const auto& w : wins) {
+            mn_p = std::min(mn_p, w.p1 - w.p0);
+            mx_p = std::max(mx_p, w.p1 - w.p0);
+        }
+        check(mn_p == 3 && mx_p == 4, "13x512 max_packs=4 balanced 3..4 packs per window");
+    }
+
+    // Zero-token packs edge cases
+    verify_balanced({1000, 0, 1000}, 1000, 2, "balanced zero pack middle");
+    verify_balanced({0, 5000, 0}, 4096, 6, "balanced zero packs around oversized");
+    verify_balanced({0, 0, 0, 0}, 4096, 2, "balanced all-zero packs");
 }
 
 void test_coarse_subbatches() {
@@ -526,6 +912,29 @@ void test_vram_layout_alignment() {
     check(Lwo_2p.extra_r_slots == 0 && Lwo_2p.bytes_r == 0 && Lwo_2p.bytes_xn == 0,
           "win_outer 2-pack window has 0 extra_r_slots and 0 bytes_xn");
 
+    // Direct-quant Window-Outer at W=17408 and W=20480: need_xn_buf=false -> bytes_xn==0, 256B aligned, saves W*n_embd*4
+    for (int max_w : {17408, 20480}) {
+        const int wp = (max_w + 1023) / 1024;
+        const size_t xq_w = static_cast<size_t>(max_w) * static_cast<size_t>(n_embd) * 2u +
+                            static_cast<size_t>(max_w) * 4u;
+        const auto L_no = compute_cuda_agg_vram_layout(max_w, n_embd, 4, 8, 256, 8192, 128, xq_w,
+                                                       /*single_window=*/false, wp, part_floats,
+                                                       /*win_outer=*/true, /*need_xn_buf=*/false);
+        const auto L_yes = compute_cuda_agg_vram_layout(max_w, n_embd, 4, 8, 256, 8192, 128, xq_w,
+                                                        /*single_window=*/false, wp, part_floats,
+                                                        /*win_outer=*/true, /*need_xn_buf=*/true);
+        const size_t xn_saved = static_cast<size_t>(max_w) * static_cast<size_t>(n_embd) * sizeof(float);
+        check(L_no.off_xn == 0 && L_no.bytes_xn == 0, "direct-quant win_outer need_xn_buf=false -> bytes_xn==0");
+        check((L_no.off_r % 256) == 0 && (L_no.off_xq % 256) == 0 && (L_no.off_fo % 256) == 0 &&
+                  (L_no.off_tail % 256) == 0 && (L_no.off_d_ids % 256) == 0 && (L_no.off_d_wts % 256) == 0 &&
+                  (L_no.off_d_tab % 256) == 0 && (L_no.total_bytes % 256) == 0,
+              "direct-quant win_outer layout all 256-byte aligned");
+        check(L_no.off_d_tab + L_no.bytes_d_tab <= L_no.total_bytes,
+              "direct-quant win_outer total_bytes covers all sections");
+        check(L_yes.total_bytes - L_no.total_bytes >= xn_saved,
+              "direct-quant win_outer saves at least max_win_rows * n_embd * 4 bytes");
+    }
+
     // W=2048 Window-Outer reservation max(wo, lo) must never under-reserve below the 4096 Layer-Outer fallback
     {
         const int wo_cap = parse_cuda_agg_win_outer("2048");
@@ -566,6 +975,8 @@ void test_vram_layout_alignment() {
 int main() {
     test_flag_parser();
     test_window_partitioning();
+    test_ring_stage_chunks();
+    test_balanced_window_partitioning();
     test_coarse_subbatches();
     test_out_sync_helper();
     test_ring_disjointness_exhaustive();
