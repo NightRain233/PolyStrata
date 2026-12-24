@@ -122,6 +122,10 @@ inline size_t decode_cnt_bytes(int hc_lr, int hc) noexcept {
 /// Quantizes FP32 rows [rows, cols] (`cols % 32 == 0`) into packed FP8 E4M3 codes + per-128 FP32 scales in `act_buf`.
 void quantize_act_f32(const float* x, void* act_buf, int rows, int cols, void* stream);
 
+/// Dequantizes a packed row-scaled FP8 E4M3 weight matrix [n_out, n_in] into contiguous BF16 [n_out, n_in]
+/// (`e4m3_to_float(code) * scale[row]`, round-to-nearest-even).
+void dequant_bf16(const void* w_fp8, int n_out, int n_in, uint16_t* dst_bf16, void* stream);
+
 /// General row-scaled FP8 E4M3 GEMM using pre-quantized activations in `act_buf`:
 ///   y[rows, n_out] = act[rows, n_in] * W_fp8[n_out, n_in]^T.
 /// Automatically selects 64x128 FP8 TC (2 CTAs/SM) for wide/prefill and narrow TC tile for small `rows`.
@@ -133,12 +137,17 @@ void gemm(const void* w_fp8, const float* x, void* act_buf, float* y, int n_in, 
 /// Fused Qwen4 HC residual-write (optional) + per-stream RMSNorm + E4M3 activation encoding:
 ///   When `block_out != nullptr && prev_inject != nullptr`:
 ///     r_io[t, c, d] += block_out[t, d] * 2 * sigmoid(prev_inject[t, c] / hc)
-///   Always writes:
+///   When `xn != nullptr`:
 ///     xn[t, c, d] = r_io[t, c, d] * rsqrt(mean(r_io[t, c]^2) + eps) * w_norm[c, d]
-///     act_buf     = E4M3 + per-128 FP32 scale encoding of xn[0..rows-1, 0..hc*n_embd-1]
+///   When `out_inv != nullptr`:
+///     out_inv[t * hc + c] = rsqrt(mean(r_io[t, c]^2) + eps)
+///   Always writes:
+///     act_buf     = E4M3 + per-128 FP32 scale encoding of normalized r_io * w_norm [0..rows-1, 0..hc*n_embd-1]
+/// Note: `xn == nullptr` requires `(n_embd % 128) == 0`.
 /// Safe for CUDA Graph capture and PDL.
 void norm_encode(float* r_io, const float* block_out, const float* prev_inject, const float* w_norm,
-                 float* xn, void* act_buf, int n_embd, int hc, int rows, float eps, void* stream);
+                 float* xn, void* act_buf, int n_embd, int hc, int rows, float eps, void* stream,
+                 float* out_inv = nullptr);
 
 /// Fused Qwen4 HC FP8 decode down(+inject) projection with PDL weight preload, deterministic split-K,
 /// SiLU(y / hc), optional `out_inj` split, and optional direct Q8_1 quantization of `gr_lo` (for hybrid Q6_K up).
