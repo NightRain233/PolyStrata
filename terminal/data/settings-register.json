@@ -45073,6 +45073,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_BELL_SPIN_BACKOFF",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/bell_obs.hpp",
+     "line": 91,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in (default OFF; accepts 1/true/yes/on ASCII case-insensitively): adaptive exponential backoff for cudaEventQuery() polling inside Engine::bell_serve() (stride 64 through spin 256, 256 through 4096, 1024 beyond 4096; resets to spin 1 after each doorbell ring), reducing driver query overhead during long hybrid CPU+GPU decode steps while keeping the fixed 64-spin path unchanged when OFF (engine/src/poly/bell_obs.hpp, engine/src/poly/engine.cpp).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_BELL_THREAD",
    "backends": [
     "cuda-hip"

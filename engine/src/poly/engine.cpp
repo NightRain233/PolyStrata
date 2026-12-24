@@ -24166,6 +24166,7 @@ void Engine::bell_serve() {
     // A minute with neither a ring nor the card's end (a ring this thread never sees, a launch never submitted): the
     // card's waits end as on a failed job, and the call throws, where the process hung before.
     Clock::time_point moved = Clock::now();
+    const bool use_backoff = bell_spin_backoff_enabled();
     for (unsigned spins = 0;;) {
         const uint32_t r = h_bell_->ring;
         if (r != bell_seen_) {
@@ -24222,7 +24223,7 @@ void Engine::bell_serve() {
                 continue;
             }
         }
-        if (bell_query_due(spins)) {
+        if (use_backoff ? bell_query_due_backoff(spins) : bell_query_due(spins)) {
             const cudaError_t q = cudaEventQuery((cudaEvent_t) ev_bell_);
             if (q == cudaSuccess) {
                 bell_pending_ = false;
