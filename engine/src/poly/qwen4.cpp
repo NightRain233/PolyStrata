@@ -60,6 +60,7 @@
 #endif
 #ifdef STRATA_POLY_GDN_MMA
 #include "gdn_mma.hpp"
+#include "strata/kernels/gdn_mma_policy.hpp"
 #endif
 
 #include <algorithm>
@@ -658,6 +659,13 @@ Qwen4::~Qwen4() {
         } catch (...) {
         }
         h_step_meta_ = nullptr;
+    }
+#endif
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    if (d_gdn_mma_f32_s_) {
+        (void) cudaFree(d_gdn_mma_f32_s_);
+        d_gdn_mma_f32_s_ = nullptr;
+        d_gdn_mma_f32_s_elems_ = 0;
     }
 #endif
     hk_mirror_.clear();
@@ -2754,6 +2762,32 @@ size_t Qwen4::recurrent_floats() const {
     return n;
 }
 
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+bool Qwen4::cuda_gdn_state_bf16_enabled() noexcept {
+    const char* v = std::getenv("STRATA_POLY_CUDA_GDN_STATE_BF16");
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+
+float* Qwen4::ensure_gdn_mma_f32_s() {
+    const size_t need = (size_t) v_heads_ * (size_t) s_dim_ * (size_t) s_dim_;
+    if (need == 0) return nullptr;
+    if (d_gdn_mma_f32_s_ && d_gdn_mma_f32_s_elems_ >= need) return d_gdn_mma_f32_s_;
+    if (d_gdn_mma_f32_s_) {
+        (void) cudaFree(d_gdn_mma_f32_s_);
+        d_gdn_mma_f32_s_ = nullptr;
+        d_gdn_mma_f32_s_elems_ = 0;
+    }
+    float* p = nullptr;
+    if (cudaMalloc(&p, need * sizeof(float)) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    d_gdn_mma_f32_s_ = p;
+    d_gdn_mma_f32_s_elems_ = need;
+    return d_gdn_mma_f32_s_;
+}
+#endif
+
 void Qwen4::init_state_layout() {
     gdn_state_bf16_ = false;
 #if defined(STRATA_GPU_METAL)
@@ -2773,6 +2807,33 @@ void Qwen4::init_state_layout() {
         std::fprintf(stderr,
                      "strata-poly: qwen4: STRATA_METAL_GDN_STATE_BF16=1 skipped (ineligible layout/mode); using FP32 S.s\n");
     }
+#elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    if (!cuda_gdn_state_bf16_enabled()) return;
+    int dev = device_;
+    if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        dev = -1;
+    }
+    int major = 0;
+    const bool sm80 =
+        dev >= 0 && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+        major >= 8;
+    if (!sm80) (void) cudaGetLastError();
+    const size_t s_n = size_t(v_heads_) * size_t(s_dim_) * size_t(s_dim_);
+    const size_t past_n = size_t(3) * size_t(conv_dim_);
+    const size_t ple_n = (has_ple_ && runs(ple_layer_)) ? (size_t(ple_hist_len_) * size_t(hc_dim_)) : 0u;
+    if (sm80 && !split_ && !next_ && !pass_ && s_dim_ == 128 && v_heads_ > 0 && k_heads_ > 0 &&
+        (s_n % 4u) == 0u && (past_n % 2u) == 0u && (ple_n % 2u) == 0u && n_gdn_slots_ > 0) {
+        gdn_state_bf16_ = true;
+        const double f32_mib = double(size_t(n_gdn_slots_) * s_n * sizeof(float)) / 1048576.0;
+        const double bf16_mib = f32_mib * 0.5;
+        std::fprintf(stderr,
+                     "strata-poly: qwen4: STRATA_POLY_CUDA_GDN_STATE_BF16=1 active (%d GDN slots, S.s %.2f -> %.2f MiB/seq; checkpoints stay FP32)\n",
+                     n_gdn_slots_, f32_mib, bf16_mib);
+    } else {
+        std::fprintf(stderr,
+                     "strata-poly: qwen4: STRATA_POLY_CUDA_GDN_STATE_BF16=1 skipped (ineligible GPU/layout/mode; requires CUDA SM80+, unsplit, s_dim=128); using FP32 S.s\n");
+    }
 #endif
 }
 
@@ -2787,10 +2848,99 @@ size_t Qwen4::recurrent_device_floats() const {
 void Qwen4::unpack_saved_state(uint8_t* raw_dst) const {
     if (!gdn_state_bf16_ || !raw_dst) return;
     const size_t s_n = size_t(v_heads_) * size_t(s_dim_) * size_t(s_dim_);
+    std::vector<size_t> gdn_s_offs;
+    gdn_s_offs.reserve((size_t) n_gdn_slots_);
     for (const CacheSlot& S : slots_) {
         if (!runs(S.il) || !blocks_[(size_t) S.il].gdn || !S.s) continue;
-        unpack_gdn_s_bf16_to_f32_inplace(raw_dst + S.logical_s_off * sizeof(float), s_n);
+        gdn_s_offs.push_back(S.logical_s_off);
     }
+    const int n_gdn = (int) gdn_s_offs.size();
+    const auto task = [&](int i) noexcept {
+        unpack_gdn_s_bf16_to_f32_inplace(raw_dst + gdn_s_offs[(size_t) i] * sizeof(float), s_n);
+    };
+    if (workers_ && n_gdn > 1) workers_->run(n_gdn, task);
+    else
+        for (int i = 0; i < n_gdn; ++i) task(i);
+}
+
+void Qwen4::unpack_saved_state_to(const uint8_t* raw_src, uint8_t* raw_dst) const {
+    if (!raw_src || !raw_dst) return;
+    const size_t raw_bytes = card_raw_state_bytes();
+    if (!gdn_state_bf16_) {
+        if (raw_src != raw_dst) copy_parallel(raw_src, raw_dst, raw_bytes);
+        return;
+    }
+    if (raw_src == raw_dst) {
+        unpack_saved_state(raw_dst);
+        return;
+    }
+    const uintptr_t src_lo = reinterpret_cast<uintptr_t>(raw_src);
+    const uintptr_t dst_lo = reinterpret_cast<uintptr_t>(raw_dst);
+    const bool overlaps = (src_lo < dst_lo) ? (dst_lo - src_lo < raw_bytes) : (src_lo - dst_lo < raw_bytes);
+    if (overlaps) {
+        std::memmove(raw_dst, raw_src, raw_bytes);
+        unpack_saved_state(raw_dst);
+        return;
+    }
+
+    const size_t past_n = size_t(3) * size_t(conv_dim_);
+    const size_t s_n = size_t(v_heads_) * size_t(s_dim_) * size_t(s_dim_);
+    const size_t ple_n = size_t(ple_hist_len_) * size_t(hc_dim_);
+    struct GdnSlotOff {
+        size_t past_off;
+        size_t s_off;
+    };
+    std::vector<GdnSlotOff> gdn_slots;
+    gdn_slots.reserve((size_t) n_gdn_slots_);
+    bool has_ple_slot = false;
+    size_t covered_floats = 0;
+    for (const CacheSlot& S : slots_) {
+        if (!runs(S.il)) continue;
+        const Block& B = blocks_[(size_t) S.il];
+        if (S.pass == 0 && B.has_ple && B.ple_hist) {
+            has_ple_slot = true;
+            covered_floats += ple_n;
+        }
+        if (B.gdn && S.past && S.s) {
+            gdn_slots.push_back(GdnSlotOff{S.logical_past_off, S.logical_s_off});
+            covered_floats += past_n + s_n;
+        }
+    }
+    const size_t rec_bytes = rec_n_ * sizeof(float);
+    if (covered_floats != rec_n_ || rec_bytes > raw_bytes)
+        throw std::logic_error("Qwen4::unpack_saved_state_to: recurrent layout coverage mismatch");
+    if (has_ple_slot && ple_logical_off_ + ple_n > rec_n_)
+        throw std::logic_error("Qwen4::unpack_saved_state_to: ple_hist logical range out of bounds");
+    for (const GdnSlotOff& g : gdn_slots) {
+        if (g.past_off + past_n > rec_n_ || g.s_off + s_n > rec_n_)
+            throw std::logic_error("Qwen4::unpack_saved_state_to: GDN logical range out of bounds");
+    }
+
+    const size_t tail_bytes = raw_bytes - rec_bytes;
+    const bool inline_tail = tail_bytes <= (size_t(2) << 20);
+    const int n_gdn = (int) gdn_slots.size();
+    const bool need_misc = has_ple_slot || (inline_tail && tail_bytes > 0);
+    const int n_tasks = n_gdn + (need_misc ? 1 : 0);
+    const auto task = [&](int i) noexcept {
+        if (i < n_gdn) {
+            const GdnSlotOff g = gdn_slots[(size_t) i];
+            std::memcpy(raw_dst + g.past_off * sizeof(float), raw_src + g.past_off * sizeof(float),
+                        past_n * sizeof(float));
+            unpack_gdn_s_bf16_to_f32(raw_src + g.s_off * sizeof(float), raw_dst + g.s_off * sizeof(float), s_n);
+        } else {
+            if (has_ple_slot) {
+                std::memcpy(raw_dst + ple_logical_off_ * sizeof(float), raw_src + ple_logical_off_ * sizeof(float),
+                            ple_n * sizeof(float));
+            }
+            if (inline_tail && tail_bytes > 0) {
+                std::memcpy(raw_dst + rec_bytes, raw_src + rec_bytes, tail_bytes);
+            }
+        }
+    };
+    if (workers_ && n_tasks > 1) workers_->run(n_tasks, task);
+    else
+        for (int i = 0; i < n_tasks; ++i) task(i);
+    if (!inline_tail && tail_bytes > 0) copy_parallel(raw_src + rec_bytes, raw_dst + rec_bytes, tail_bytes);
 }
 
 void Qwen4::pack_load_state(const uint8_t* raw_src, uint8_t* dev_dst) const {
@@ -2798,32 +2948,126 @@ void Qwen4::pack_load_state(const uint8_t* raw_src, uint8_t* dev_dst) const {
     const size_t past_n = size_t(3) * size_t(conv_dim_);
     const size_t s_n = size_t(v_heads_) * size_t(s_dim_) * size_t(s_dim_);
     const size_t ple_n = size_t(ple_hist_len_) * size_t(hc_dim_);
-    // Process in ascending offset order so raw_src == dev_dst (in-place) is strictly non-overlapping (dev_off <= log_off).
+    const size_t dh = draft_ ? (size_t) draft_h_floats() : 0u;
+
+    struct GdnPackSlot {
+        size_t past_dev_off;
+        size_t past_log_off;
+        size_t s_dev_off;
+        size_t s_log_off;
+    };
+    std::vector<GdnPackSlot> gdn_slots;
+    gdn_slots.reserve((size_t) n_gdn_slots_);
+    bool has_ple_slot = false;
+    size_t ple_dev_off = 0;
     for (const CacheSlot& S : slots_) {
         if (!runs(S.il)) continue;
         const Block& B = blocks_[(size_t) S.il];
         if (S.pass == 0 && B.has_ple && B.ple_hist) {
-            const size_t dev_off = (size_t) (B.ple_hist - state_);
-            if (dev_off > ple_logical_off_)
+            ple_dev_off = (size_t) (B.ple_hist - state_);
+            if (ple_dev_off > ple_logical_off_)
                 throw std::logic_error("Qwen4::pack_load_state: ple_hist dev_off > logical_off");
-            std::memmove(dev_dst + dev_off * sizeof(float), raw_src + ple_logical_off_ * sizeof(float),
-                         ple_n * sizeof(float));
+            has_ple_slot = true;
         }
         if (B.gdn && S.past && S.s) {
             const size_t past_dev_off = (size_t) (S.past - state_);
             const size_t s_dev_off = (size_t) (S.s - state_);
             if (past_dev_off > S.logical_past_off || s_dev_off > S.logical_s_off)
                 throw std::logic_error("Qwen4::pack_load_state: GDN dev_off > logical_off");
+            gdn_slots.push_back(GdnPackSlot{past_dev_off, S.logical_past_off, s_dev_off, S.logical_s_off});
+        }
+    }
+    if (draft_ && rec_dev_n_ > rec_n_)
+        throw std::logic_error("Qwen4::pack_load_state: rec_dev_n_ > rec_n_");
+
+    const size_t src_bytes = state_n_ * sizeof(float);
+    const size_t dst_bytes = state_dev_n_ * sizeof(float);
+    const uintptr_t src_lo = reinterpret_cast<uintptr_t>(raw_src);
+    const uintptr_t dst_lo = reinterpret_cast<uintptr_t>(dev_dst);
+    const bool non_overlapping =
+        (src_lo < dst_lo) ? (dst_lo - src_lo >= src_bytes) : (src_lo - dst_lo >= dst_bytes);
+    const int n_gdn = (int) gdn_slots.size();
+
+    if (non_overlapping) {
+        const bool need_misc = has_ple_slot || (draft_ && dh > 0);
+        const int n_tasks = n_gdn + (need_misc ? 1 : 0);
+        const auto task = [&](int i) noexcept {
+            if (i < n_gdn) {
+                const GdnPackSlot g = gdn_slots[(size_t) i];
+                std::memcpy(dev_dst + g.past_dev_off * sizeof(float), raw_src + g.past_log_off * sizeof(float),
+                            past_n * sizeof(float));
+                pack_gdn_s_f32_to_bf16(raw_src + g.s_log_off * sizeof(float), dev_dst + g.s_dev_off * sizeof(float),
+                                       s_n);
+            } else {
+                if (has_ple_slot) {
+                    std::memcpy(dev_dst + ple_dev_off * sizeof(float), raw_src + ple_logical_off_ * sizeof(float),
+                                ple_n * sizeof(float));
+                }
+                if (draft_ && dh > 0) {
+                    std::memcpy(dev_dst + rec_dev_n_ * sizeof(float), raw_src + rec_n_ * sizeof(float),
+                                dh * sizeof(float));
+                }
+            }
+        };
+        if (workers_ && n_tasks > 1) workers_->run(n_tasks, task);
+        else
+            for (int i = 0; i < n_tasks; ++i) task(i);
+        return;
+    }
+
+    if (raw_src == dev_dst) {
+        // Step 1: pack each disjoint GDN S.s in-place at its own logical offset in parallel.
+        const auto pack_task = [&](int i) noexcept {
+            uint8_t* s_ptr = dev_dst + gdn_slots[(size_t) i].s_log_off * sizeof(float);
+            pack_gdn_s_f32_to_bf16(s_ptr, s_ptr, s_n);
+        };
+        if (workers_ && n_gdn > 1) workers_->run(n_gdn, pack_task);
+        else
+            for (int i = 0; i < n_gdn; ++i) pack_task(i);
+
+        // Step 2: compact regions in ascending allocation order (strictly dev_off <= log_off).
+        for (const CacheSlot& S : slots_) {
+            if (!runs(S.il)) continue;
+            const Block& B = blocks_[(size_t) S.il];
+            if (S.pass == 0 && B.has_ple && B.ple_hist) {
+                const size_t dev_off = (size_t) (B.ple_hist - state_);
+                std::memmove(dev_dst + dev_off * sizeof(float), dev_dst + ple_logical_off_ * sizeof(float),
+                             ple_n * sizeof(float));
+            }
+            if (B.gdn && S.past && S.s) {
+                const size_t past_dev_off = (size_t) (S.past - state_);
+                const size_t s_dev_off = (size_t) (S.s - state_);
+                std::memmove(dev_dst + past_dev_off * sizeof(float), dev_dst + S.logical_past_off * sizeof(float),
+                             past_n * sizeof(float));
+                std::memmove(dev_dst + s_dev_off * sizeof(float), dev_dst + S.logical_s_off * sizeof(float),
+                             s_n * sizeof(uint16_t));
+            }
+        }
+        if (draft_ && dh > 0) {
+            std::memmove(dev_dst + rec_dev_n_ * sizeof(float), dev_dst + rec_n_ * sizeof(float), dh * sizeof(float));
+        }
+        return;
+    }
+
+    // General partial overlap fallback (raw_src != dev_dst and overlapping): process sequentially in ascending order.
+    for (const CacheSlot& S : slots_) {
+        if (!runs(S.il)) continue;
+        const Block& B = blocks_[(size_t) S.il];
+        if (S.pass == 0 && B.has_ple && B.ple_hist) {
+            const size_t dev_off = (size_t) (B.ple_hist - state_);
+            std::memmove(dev_dst + dev_off * sizeof(float), raw_src + ple_logical_off_ * sizeof(float),
+                         ple_n * sizeof(float));
+        }
+        if (B.gdn && S.past && S.s) {
+            const size_t past_dev_off = (size_t) (S.past - state_);
+            const size_t s_dev_off = (size_t) (S.s - state_);
             std::memmove(dev_dst + past_dev_off * sizeof(float), raw_src + S.logical_past_off * sizeof(float),
                          past_n * sizeof(float));
             pack_gdn_s_f32_to_bf16(raw_src + S.logical_s_off * sizeof(float),
                                    dev_dst + s_dev_off * sizeof(float), s_n);
         }
     }
-    if (draft_) {
-        const size_t dh = (size_t) draft_h_floats();
-        if (rec_dev_n_ > rec_n_)
-            throw std::logic_error("Qwen4::pack_load_state: rec_dev_n_ > rec_n_");
+    if (draft_ && dh > 0) {
         std::memmove(dev_dst + rec_dev_n_ * sizeof(float), raw_src + rec_n_ * sizeof(float), dh * sizeof(float));
     }
 }
@@ -6999,7 +7243,11 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
 #else
             q4_gdn_decode_fused_seqs(qkv_gate_, beta_alpha_, fp(B.conv), conv, qkv_, alpha_, beta_,
                                      fp(B.dt), fp(B.a), delta, fp(B.o_norm), gated_, q_wo ? q8_ : nullptr,
-                                     s_dim_, v_heads_, k_heads_, n, rms_eps_, st_);
+                                     s_dim_, v_heads_, k_heads_, n, rms_eps_, st_
+#if !defined(STRATA_GPU_SYCL)
+                                     , gdn_state_bf16_
+#endif
+                                     );
 #endif
             lin(B.wo, gated_, ao_, n, q_wo ? q8_ : nullptr);
             return;
@@ -7037,11 +7285,7 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
             q4_gdn_decode_fused_ro_tree(qkv_gate_, beta_alpha_, fp(B.conv), S.past,
                                         rl.raw_qkv, rl.qkv, rl.alpha, rl.beta,
                                         fp(B.dt), fp(B.a), S.s, fp(B.o_norm), gated_, q_wo ? q8_ : nullptr, d_tree_,
-                                        s_dim_, v_heads_, k_heads_, n, rms_eps_, st_
-#if defined(STRATA_GPU_METAL)
-                                        , gdn_state_bf16_
-#endif
-                                        );
+                                        s_dim_, v_heads_, k_heads_, n, rms_eps_, st_, gdn_state_bf16_);
             lin(B.wo, gated_, ao_, n, q_wo ? q8_ : nullptr);
             return;
         }
@@ -7070,7 +7314,7 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
                                    rl.raw_qkv, rl.qkv, rl.alpha, rl.beta,
                                    fp(B.dt), fp(B.a), S.s, fp(B.o_norm), gated_, q_wo ? q8_ : nullptr,
                                    s_dim_, v_heads_, k_heads_, n, rms_eps_, st_
-#if defined(STRATA_GPU_METAL)
+#if !defined(STRATA_GPU_SYCL)
                                    , gdn_state_bf16_
 #endif
                                    );
@@ -7104,6 +7348,8 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
                             , gdn_state_bf16_
 #elif defined(STRATA_USE_HIP)
                             , hip_gdn_pair_cnt_
+#elif !defined(STRATA_GPU_SYCL)
+                            , gdn_state_bf16_
 #endif
                             );
         lin(B.wo, gated_, ao_, n, q_wo ? q8_ : nullptr);
@@ -7146,11 +7392,11 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
                 const Q4BatchGdnRoLayer& rl = h_batch_gdn_ro_[(size_t) S.gdn_ro_idx];
                 q4_gdn_decode_fused_seqs_ro(qkv_gate_, beta_alpha_, fp(B.conv), segs, rl.raw_qkv, rl.qkv, rl.alpha,
                                             rl.beta, fp(B.dt), fp(B.a), fp(B.o_norm), gated_, q_wo ? q8_ : nullptr,
-                                            s_dim_, v_heads_, k_heads_, n, rms_eps_, st_);
+                                            s_dim_, v_heads_, k_heads_, n, rms_eps_, st_, gdn_state_bf16_);
             } else {
                 q4_gdn_decode_fused_seqs(qkv_gate_, beta_alpha_, fp(B.conv), segs, qkv_, alpha_, beta_,
                                          fp(B.dt), fp(B.a), fp(B.o_norm), gated_, q_wo ? q8_ : nullptr,
-                                         s_dim_, v_heads_, k_heads_, n, rms_eps_, st_);
+                                         s_dim_, v_heads_, k_heads_, n, rms_eps_, st_, gdn_state_bf16_);
             }
             lin(B.wo, gated_, ao_, n, q_wo ? q8_ : nullptr);
             return;
@@ -7519,6 +7765,32 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
             }
         }
 #endif
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+        if (gdn_state_bf16_) {
+            const size_t work_bytes = (size_t) buf_rows_ * (size_t) conv_dim_ * sizeof(float);
+            const bool prompt_ok =
+                s_dim_ == 128 && k_heads_ == 16 && (v_heads_ == 32 || v_heads_ == 48) &&
+                qkv_src && z_src && a_src && b_src && fp(B.conv) && S.past && fp(B.dt) && fp(B.a) && S.s &&
+                fp(B.o_norm) && gated_ && alpha_ && beta_ && qkv_ &&
+                (reinterpret_cast<uintptr_t>(qkv_src) & 15u) == 0u && (qkv_str & 3) == 0 &&
+                (reinterpret_cast<uintptr_t>(fp(B.conv)) & 15u) == 0u &&
+                work_bytes >= q4_gdn_prompt_work_bytes(n, v_heads_);
+            if (prompt_ok) {
+                if (float* f32_s = ensure_gdn_mma_f32_s()) {
+                    const size_t s_n = (size_t) v_heads_ * (size_t) s_dim_ * (size_t) s_dim_;
+                    q4_bf16_to_f32(S.s, f32_s, s_n, st_);
+                    if (q4_gdn_prompt_fused(qkv_src, qkv_str, z_src, z_str, a_src, b_src, ab_str,
+                                            fp(B.conv), S.past, fp(B.dt), fp(B.a), f32_s, fp(B.o_norm), gated_,
+                                            alpha_, beta_, qkv_, work_bytes,
+                                            s_dim_, v_heads_, k_heads_, n, rms_eps_, true, st_)) {
+                        q4_f32_to_bf16(f32_s, S.s, s_n, st_);
+                        lin(B.wo, gated_, ao_, n);
+                        return;
+                    }
+                }
+            }
+        } else
+#endif
         if (q4_gdn_prompt_fused(qkv_src, qkv_str, z_src, z_str, a_src, b_src, ab_str,
                                 fp(B.conv), S.past, fp(B.dt), fp(B.a), S.s, fp(B.o_norm), gated_,
                                 alpha_, beta_, qkv_, (size_t) buf_rows_ * (size_t) conv_dim_ * sizeof(float),
@@ -7637,6 +7909,12 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
         }
         if (n <= SeqStates::kMax) {
             conv4_silu_seqs(proj, conv, fp(B.conv), qkv_, conv_dim_, st_);
+#if !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+            if (gdn_state_bf16_) {
+                cuda_gdn_step_seqs_sigmoid_bf16(qkv_, alpha, beta, fp(B.dt), fp(B.a), delta, z, fp(B.o_norm), gated_,
+                                                s_dim_, v_heads_, k_heads_, n, rms_eps_, st_);
+            } else
+#endif
             gdn_step_seqs_sigmoid(qkv_, alpha, beta, fp(B.dt), fp(B.a), delta, z, fp(B.o_norm), gated_,
                                   s_dim_, v_heads_, k_heads_, n, rms_eps_, st_);
             lin(B.wo, gated_, ao_, n);
@@ -7685,6 +7963,13 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
                                                 z + d, fp(B.o_norm), gated_ + d, s_dim_, v_heads_, k_heads_, m,
                                                 rms_eps_, st_, snap ? snap_ptr(snap, (size_t) (S.s - state_)) : nullptr,
                                                 snap_stride_, snap ? 1u : 0u, (int) snap_dtype_, d_snap_ovf_);
+                } else
+#elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+                if (gdn_state_bf16_) {
+                    cuda_gdn_step_sigmoid_bf16(qkv_ + c, alpha + h, beta + h, fp(B.dt), fp(B.a), seq_state(s, S.s),
+                                               z + d, fp(B.o_norm), gated_ + d, s_dim_, v_heads_, k_heads_, m,
+                                               rms_eps_, st_, snap ? snap_ptr(snap, (size_t) (S.s - state_)) : nullptr,
+                                               snap_stride_, snap ? 1u : 0u, (int) snap_dtype_, d_snap_ovf_);
                 } else
 #endif
                 gdn_step_sigmoid(qkv_ + c, alpha + h, beta + h, fp(B.dt), fp(B.a), seq_state(s, S.s), z + d,
@@ -7753,9 +8038,27 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
                snap_bits_ ? snap_ptr(snap_at_, (size_t) (S.past - state_)) : nullptr, snap_stride_, snap_bits_,
                (int) snap_dtype_, d_snap_ovf_);
 #ifdef STRATA_POLY_GDN_MMA
-    if (!(gdn_mma_.enabled() && !recording_ &&
-          gdn_mma_step_sigmoid(qkv_, alpha, beta, fp(B.dt), fp(B.a), S.s, z, fp(B.o_norm), gated_,
-                               s_dim_, v_heads_, k_heads_, n, rms_eps_, st_, snap_bits_ != 0)))
+    bool mma_done = false;
+    if (gdn_mma_.enabled() && !recording_) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+        if (gdn_state_bf16_) {
+            if (strata::kernels::gdn_mma_shape(s_dim_, v_heads_, k_heads_, n, snap_bits_ != 0)) {
+                if (float* f32_s = ensure_gdn_mma_f32_s()) {
+                    const size_t s_n = (size_t) v_heads_ * (size_t) s_dim_ * (size_t) s_dim_;
+                    q4_bf16_to_f32(S.s, f32_s, s_n, st_);
+                    mma_done = gdn_mma_step_sigmoid(qkv_, alpha, beta, fp(B.dt), fp(B.a), f32_s, z, fp(B.o_norm), gated_,
+                                                    s_dim_, v_heads_, k_heads_, n, rms_eps_, st_, snap_bits_ != 0);
+                    if (mma_done) q4_f32_to_bf16(f32_s, S.s, s_n, st_);
+                }
+            }
+        } else
+#endif
+        {
+            mma_done = gdn_mma_step_sigmoid(qkv_, alpha, beta, fp(B.dt), fp(B.a), S.s, z, fp(B.o_norm), gated_,
+                                            s_dim_, v_heads_, k_heads_, n, rms_eps_, st_, snap_bits_ != 0);
+        }
+    }
+    if (!mma_done) {
 #endif
 #if defined(STRATA_GPU_METAL)
     if (gdn_state_bf16_) {
@@ -7764,11 +8067,21 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
                                     snap_bits_ ? snap_ptr(snap_at_, (size_t) (S.s - state_)) : nullptr, snap_stride_,
                                     snap_bits_, (int) snap_dtype_, d_snap_ovf_);
     } else
+#elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    if (gdn_state_bf16_) {
+        cuda_gdn_step_sigmoid_bf16(qkv_, alpha, beta, fp(B.dt), fp(B.a), S.s, z, fp(B.o_norm), gated_,
+                                   s_dim_, v_heads_, k_heads_, n, rms_eps_, st_,
+                                   snap_bits_ ? snap_ptr(snap_at_, (size_t) (S.s - state_)) : nullptr, snap_stride_,
+                                   snap_bits_, (int) snap_dtype_, d_snap_ovf_);
+    } else
 #endif
     gdn_step_sigmoid(qkv_, alpha, beta, fp(B.dt), fp(B.a), S.s, z, fp(B.o_norm), gated_,
                      s_dim_, v_heads_, k_heads_, n, rms_eps_, st_,
                      snap_bits_ ? snap_ptr(snap_at_, (size_t) (S.s - state_)) : nullptr, snap_stride_, snap_bits_,
                      (int) snap_dtype_, d_snap_ovf_);
+#ifdef STRATA_POLY_GDN_MMA
+    }
+#endif
     lin(B.wo, gated_, ao_, n);
 }
 
@@ -12788,11 +13101,34 @@ bool Qwen4::layer_head_pack(Layer& L, int il, const Pack& pk, float* pack_r) {
             bool call_done = false;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
             if (m >= 16 && B.beta_alpha.p && q4_gdn_prompt_enabled()) {
-                call_done = q4_gdn_prompt_fused(
-                    qkv_src, qkv_str, z_src, z_str, a_src, b_src, ab_str,
-                    fp(B.conv), S.past, fp(B.dt), fp(B.a), S.s, fp(B.o_norm), gated_dst,
-                    alpha_, beta_, qkv_, (size_t) buf_rows_ * (size_t) conv_dim_ * sizeof(float),
-                    s_dim_, v_heads_, k_heads_, m, rms_eps_, true, st_);
+                const size_t work_bytes = (size_t) buf_rows_ * (size_t) conv_dim_ * sizeof(float);
+                if (gdn_state_bf16_) {
+                    const bool prompt_ok =
+                        s_dim_ == 128 && k_heads_ == 16 && (v_heads_ == 32 || v_heads_ == 48) &&
+                        qkv_src && z_src && a_src && b_src && fp(B.conv) && S.past && fp(B.dt) && fp(B.a) && S.s &&
+                        fp(B.o_norm) && gated_dst && alpha_ && beta_ && qkv_ &&
+                        (reinterpret_cast<uintptr_t>(qkv_src) & 15u) == 0u && (qkv_str & 3) == 0 &&
+                        (reinterpret_cast<uintptr_t>(fp(B.conv)) & 15u) == 0u &&
+                        work_bytes >= q4_gdn_prompt_work_bytes(m, v_heads_);
+                    if (prompt_ok) {
+                        if (float* f32_s = ensure_gdn_mma_f32_s()) {
+                            const size_t s_n = (size_t) v_heads_ * (size_t) s_dim_ * (size_t) s_dim_;
+                            q4_bf16_to_f32(S.s, f32_s, s_n, st_);
+                            call_done = q4_gdn_prompt_fused(
+                                qkv_src, qkv_str, z_src, z_str, a_src, b_src, ab_str,
+                                fp(B.conv), S.past, fp(B.dt), fp(B.a), f32_s, fp(B.o_norm), gated_dst,
+                                alpha_, beta_, qkv_, work_bytes,
+                                s_dim_, v_heads_, k_heads_, m, rms_eps_, true, st_);
+                            if (call_done) q4_f32_to_bf16(f32_s, S.s, s_n, st_);
+                        }
+                    }
+                } else {
+                    call_done = q4_gdn_prompt_fused(
+                        qkv_src, qkv_str, z_src, z_str, a_src, b_src, ab_str,
+                        fp(B.conv), S.past, fp(B.dt), fp(B.a), S.s, fp(B.o_norm), gated_dst,
+                        alpha_, beta_, qkv_, work_bytes,
+                        s_dim_, v_heads_, k_heads_, m, rms_eps_, true, st_);
+                }
             }
 #elif defined(STRATA_GPU_METAL)
             if (opt_.metal_optimize && poly::metal_prefill_a10_gdn_enabled() && m >= 16 && s_dim_ == 128 &&
@@ -12820,6 +13156,10 @@ bool Qwen4::layer_head_pack(Layer& L, int il, const Pack& pk, float* pack_r) {
                                     s_dim_, v_heads_, k_heads_, m, rms_eps_, st_, nullptr, nullptr,
                                     0, 0, (int) snap_dtype_, d_snap_ovf_
 #if defined(STRATA_GPU_METAL)
+                                    , gdn_state_bf16_
+#elif defined(STRATA_USE_HIP)
+                                    , nullptr
+#elif !defined(STRATA_GPU_SYCL)
                                     , gdn_state_bf16_
 #endif
                                     );
@@ -12852,9 +13192,29 @@ bool Qwen4::layer_head_pack(Layer& L, int il, const Pack& pk, float* pack_r) {
                 conv4_silu(c_proj, S.past, fp(B.conv), c_qkv, conv_dim_, m, st_, nullptr, 0, 0,
                            (int) snap_dtype_, d_snap_ovf_);
 #ifdef STRATA_POLY_GDN_MMA
-                if (!(gdn_mma_.enabled() &&
-                      gdn_mma_step_sigmoid(c_qkv, c_alpha, c_beta, fp(B.dt), fp(B.a), S.s, c_z, fp(B.o_norm),
-                                           gated_dst, s_dim_, v_heads_, k_heads_, m, rms_eps_, st_, false)))
+                bool mma_done = false;
+                if (gdn_mma_.enabled()) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+                    if (gdn_state_bf16_) {
+                        if (strata::kernels::gdn_mma_shape(s_dim_, v_heads_, k_heads_, m, false)) {
+                            if (float* f32_s = ensure_gdn_mma_f32_s()) {
+                                const size_t s_n = (size_t) v_heads_ * (size_t) s_dim_ * (size_t) s_dim_;
+                                q4_bf16_to_f32(S.s, f32_s, s_n, st_);
+                                mma_done = gdn_mma_step_sigmoid(c_qkv, c_alpha, c_beta, fp(B.dt), fp(B.a), f32_s, c_z,
+                                                                fp(B.o_norm), gated_dst, s_dim_, v_heads_, k_heads_, m,
+                                                                rms_eps_, st_, false);
+                                if (mma_done) q4_f32_to_bf16(f32_s, S.s, s_n, st_);
+                            }
+                        }
+                    } else
+#endif
+                    {
+                        mma_done = gdn_mma_step_sigmoid(c_qkv, c_alpha, c_beta, fp(B.dt), fp(B.a), S.s, c_z,
+                                                        fp(B.o_norm), gated_dst, s_dim_, v_heads_, k_heads_, m,
+                                                        rms_eps_, st_, false);
+                    }
+                }
+                if (!mma_done) {
 #endif
 #if defined(STRATA_GPU_METAL)
                 if (gdn_state_bf16_) {
@@ -12862,10 +13222,19 @@ bool Qwen4::layer_head_pack(Layer& L, int il, const Pack& pk, float* pack_r) {
                                                 gated_dst, s_dim_, v_heads_, k_heads_, m, rms_eps_, st_, nullptr, 0, 0,
                                                 (int) snap_dtype_, d_snap_ovf_);
                 } else
+#elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+                if (gdn_state_bf16_) {
+                    cuda_gdn_step_sigmoid_bf16(c_qkv, c_alpha, c_beta, fp(B.dt), fp(B.a), S.s, c_z, fp(B.o_norm),
+                                               gated_dst, s_dim_, v_heads_, k_heads_, m, rms_eps_, st_, nullptr, 0, 0,
+                                               (int) snap_dtype_, d_snap_ovf_);
+                } else
 #endif
                 gdn_step_sigmoid(c_qkv, c_alpha, c_beta, fp(B.dt), fp(B.a), S.s, c_z, fp(B.o_norm), gated_dst,
                                  s_dim_, v_heads_, k_heads_, m, rms_eps_, st_, nullptr, 0, 0,
                                  (int) snap_dtype_, d_snap_ovf_);
+#ifdef STRATA_POLY_GDN_MMA
+                }
+#endif
             }
         }
         if (bound_ != saved_bound) hold(saved_bound);
@@ -16741,7 +17110,11 @@ void Qwen4::commit_ro_verify(int n) {
     }
 #else
     const Q4GdnRoLayer* ro_layers = d_gdn_ro_ + (size_t) bound_ * (size_t) gdn_ro_count_;
-    q4_gdn_commit_all_layers(ro_layers, gdn_ro_count_, s_dim_, v_heads_, k_heads_, n, nullptr, st_);
+    q4_gdn_commit_all_layers(ro_layers, gdn_ro_count_, s_dim_, v_heads_, k_heads_, n, nullptr, st_
+#if !defined(STRATA_GPU_SYCL)
+                             , gdn_state_bf16_
+#endif
+                             );
 #endif
     if (has_ple_ && runs(ple_layer_) && ple_ro_in_) {
         q4_ple_hist_commit(ple_ro_in_, blocks_[(size_t) ple_layer_].ple_hist, hc_dim_, ple_conv_k_, ple_dil_, n,
@@ -17636,7 +18009,8 @@ void Qwen4::commit_step_ro_verify(const int* seqs, const int* first, const int* 
         segs.state_base[idx] = (s == bound_) ? state_ : seqs_[(size_t) s].state;
     }
     if (!any_keep) return;
-    q4_gdn_commit_segs_all_layers(d_batch_gdn_ro_, batch_gdn_ro_count_, segs, s_dim_, v_heads_, k_heads_, st_);
+    q4_gdn_commit_segs_all_layers(d_batch_gdn_ro_, batch_gdn_ro_count_, segs, s_dim_, v_heads_, k_heads_, st_,
+                                  gdn_state_bf16_);
     if (has_ple_ && runs(ple_layer_) && batch_ple_ro_in_) {
         const size_t ple_off = (size_t) (blocks_[(size_t) ple_layer_].ple_hist - state_);
         q4_ple_hist_commit_segs(batch_ple_ro_in_, ple_off, segs, hc_dim_, ple_conv_k_, ple_dil_, st_);
@@ -17859,7 +18233,7 @@ void Qwen4::commit_ro_verify_tree(int n, const PolyCommitPath& path) {
     }
 #else
     const Q4GdnRoLayer* ro_layers = d_gdn_ro_ + (size_t) bound_ * (size_t) gdn_ro_count_;
-    q4_gdn_commit_all_layers(ro_layers, gdn_ro_count_, s_dim_, v_heads_, k_heads_, n, &path, st_);
+    q4_gdn_commit_all_layers(ro_layers, gdn_ro_count_, s_dim_, v_heads_, k_heads_, n, &path, st_, gdn_state_bf16_);
 #endif
     if (has_ple_ && runs(ple_layer_) && ple_ro_in_) {
         q4_ple_hist_commit(ple_ro_in_, blocks_[(size_t) ple_layer_].ple_hist, hc_dim_, ple_conv_k_, ple_dil_, n,

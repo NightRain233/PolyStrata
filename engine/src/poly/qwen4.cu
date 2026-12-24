@@ -60,6 +60,142 @@ __device__ __forceinline__ uint16_t q4_bf16_rne(float v) {
     return (uint16_t) ((u + 0x00007fffu + ((u >> 16) & 1u)) >> 16);
 }
 
+__device__ __forceinline__ float2 q4_bf16x2_to_f32x2(uint32_t packed) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(__HIPCC__)
+    __nv_bfloat162 b2;
+    memcpy(&b2, &packed, sizeof(b2));
+    return __bfloat1622float2(b2);
+#else
+    return make_float2(__uint_as_float((packed & 0xffffu) << 16),
+                       __uint_as_float(packed & 0xffff0000u));
+#endif
+}
+
+__device__ __forceinline__ uint32_t q4_f32x2_to_bf16x2_rn(float lo, float hi) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(__HIPCC__)
+    const __nv_bfloat162 b2 = __float22bfloat162_rn(make_float2(lo, hi));
+    uint32_t packed;
+    memcpy(&packed, &b2, sizeof(packed));
+    return packed;
+#else
+    return (uint32_t) q4_bf16_rne(lo) | ((uint32_t) q4_bf16_rne(hi) << 16);
+#endif
+}
+
+__device__ __forceinline__ void q4_gdn_load_bf16x4(const uint16_t* col, int lane, float (&c)[4]) {
+    uint2 u;
+    if ((reinterpret_cast<uintptr_t>(col) & 7u) == 0u) {
+        u = reinterpret_cast<const uint2*>(col)[lane];
+    } else {
+        const uint32_t* p32 = reinterpret_cast<const uint32_t*>(col) + 2 * lane;
+        u.x = p32[0];
+        u.y = p32[1];
+    }
+    const float2 f01 = q4_bf16x2_to_f32x2(u.x);
+    const float2 f23 = q4_bf16x2_to_f32x2(u.y);
+    c[0] = f01.x;
+    c[1] = f01.y;
+    c[2] = f23.x;
+    c[3] = f23.y;
+}
+
+__device__ __forceinline__ void q4_gdn_store_bf16x4(uint16_t* col, int lane, const float (&c)[4], bool streaming = false) {
+    const uint2 u = make_uint2(q4_f32x2_to_bf16x2_rn(c[0], c[1]), q4_f32x2_to_bf16x2_rn(c[2], c[3]));
+    if ((reinterpret_cast<uintptr_t>(col) & 7u) == 0u) {
+#if defined(__CUDA_ARCH__) && !defined(__HIPCC__)
+        if (streaming) __stcs(reinterpret_cast<uint2*>(col) + lane, u);
+        else reinterpret_cast<uint2*>(col)[lane] = u;
+#else
+        (void) streaming;
+        reinterpret_cast<uint2*>(col)[lane] = u;
+#endif
+    } else {
+        uint32_t* p32 = reinterpret_cast<uint32_t*>(col) + 2 * lane;
+#if defined(__CUDA_ARCH__) && !defined(__HIPCC__)
+        if (streaming) {
+            __stcs(p32 + 0, u.x);
+            __stcs(p32 + 1, u.y);
+        } else {
+            p32[0] = u.x;
+            p32[1] = u.y;
+        }
+#else
+        (void) streaming;
+        p32[0] = u.x;
+        p32[1] = u.y;
+#endif
+    }
+}
+
+__device__ __forceinline__ void q4_gdn_fetch_qk4(const float* x, size_t keys, int hk, int dim, int lane,
+                                                 float (&q)[4], float (&kk)[4]) {
+    const float* xq = x + (size_t) hk * (size_t) dim;
+    const float* xk = x + keys + (size_t) hk * (size_t) dim;
+    if ((reinterpret_cast<uintptr_t>(xq) & 15u) == 0u && (reinterpret_cast<uintptr_t>(xk) & 15u) == 0u) {
+        const float4 qv = reinterpret_cast<const float4*>(xq)[lane];
+        const float4 kv = reinterpret_cast<const float4*>(xk)[lane];
+        q[0] = qv.x; q[1] = qv.y; q[2] = qv.z; q[3] = qv.w;
+        kk[0] = kv.x; kk[1] = kv.y; kk[2] = kv.z; kk[3] = kv.w;
+    } else {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            q[k] = xq[4 * lane + k];
+            kk[k] = xk[4 * lane + k];
+        }
+    }
+}
+
+__device__ __forceinline__ void q4_gdn_fetch_k4(const float* x, size_t keys, int hk, int dim, int lane,
+                                                float (&kk)[4]) {
+    const float* xk = x + keys + (size_t) hk * (size_t) dim;
+    if ((reinterpret_cast<uintptr_t>(xk) & 15u) == 0u) {
+        const float4 kv = reinterpret_cast<const float4*>(xk)[lane];
+        kk[0] = kv.x; kk[1] = kv.y; kk[2] = kv.z; kk[3] = kv.w;
+    } else {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) kk[k] = xk[4 * lane + k];
+    }
+}
+
+__global__ void __launch_bounds__(256)
+q4_bf16_to_f32_vec4_kernel(const uint2* __restrict__ src, float4* __restrict__ dst, size_t n4) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    const uint2 u = src[i];
+    const float2 f01 = q4_bf16x2_to_f32x2(u.x);
+    const float2 f23 = q4_bf16x2_to_f32x2(u.y);
+    dst[i] = make_float4(f01.x, f01.y, f23.x, f23.y);
+}
+
+__global__ void __launch_bounds__(256)
+q4_bf16_to_f32_scalar_kernel(const uint16_t* __restrict__ src, float* __restrict__ dst, size_t n) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    dst[i] = __uint_as_float((uint32_t) src[i] << 16);
+}
+
+__global__ void __launch_bounds__(256)
+q4_f32_to_bf16_vec4_kernel(const float4* __restrict__ src, uint2* __restrict__ dst, size_t n4) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    const float4 v = src[i];
+    dst[i] = make_uint2(q4_f32x2_to_bf16x2_rn(v.x, v.y), q4_f32x2_to_bf16x2_rn(v.z, v.w));
+}
+
+__global__ void __launch_bounds__(256)
+q4_f32_to_bf16_scalar_kernel(const float* __restrict__ src, uint16_t* __restrict__ dst, size_t n) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(__HIPCC__)
+    const __nv_bfloat16 b = __float2bfloat16_rn(src[i]);
+    uint16_t u;
+    memcpy(&u, &b, sizeof(u));
+    dst[i] = u;
+#else
+    dst[i] = q4_bf16_rne(src[i]);
+#endif
+}
+
 __device__ __forceinline__ int q4_xor_lane_i(int v, int offset) {
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
     defined(__gfx1150__) || defined(__gfx1151__)
@@ -3514,7 +3650,9 @@ q4_gdn_conv_l2_gates_seqs_kernel(const float* qkv_gate, const float* beta_alpha,
 }
 
 // Register-resident double-buffered GDN state update (exact same state layout & math as poly gdn_state_reg_kernel).
-template <int PER>
+// When STATE_BF16 == true (PER == 4, CUDA SM80+), S.s and snapshots are stored as packed BF16 (uint16_t) in the same
+// half-size footprint while all in-register recurrence math stays in FP32.
+template <int PER, bool STATE_BF16 = false>
 __device__ __forceinline__ void q4_gdn_state_reg_body(
         const float* qkv, const float* decay, const float* share, float* s, float* out,
         int dim, int n_head, int k_heads, int rows, void* snap, size_t stride, unsigned snaps,
@@ -3528,8 +3666,50 @@ __device__ __forceinline__ void q4_gdn_state_reg_body(
     const size_t d_inner = (size_t) dim * n_head;
     const size_t row_n = 2 * keys + d_inner;
     const size_t mine = ((size_t) h * dim + j) * dim;
-    float* col = s + mine;
     float c[PER];
+    if constexpr (STATE_BF16 && PER == 4) {
+        uint16_t* col_b = reinterpret_cast<uint16_t*>(s) + mine;
+        q4_gdn_load_bf16x4(col_b, lane, c);
+
+        float qa[4], ka[4], va = 0.0f, da = 0.0f, sa = 0.0f;
+        auto fetch = [&](int row, float (&q)[4], float (&kk)[4], float& v, float& dc, float& sh) {
+            const float* x = qkv + (size_t) row * row_n;
+            q4_gdn_fetch_qk4(x, keys, hk, dim, lane, q, kk);
+            v = x[2 * keys + (size_t) h * dim + j];
+            dc = decay[(size_t) row * n_head + h];
+            sh = share[(size_t) row * n_head + h];
+        };
+        if (rows > 0) fetch(0, qa, ka, va, da, sa);
+        for (int row = 0; row < rows; ++row) {
+            float qb[4], kb[4], vb = 0.0f, db = 0.0f, sb = 0.0f;
+            if (row + 1 < rows) fetch(row + 1, qb, kb, vb, db, sb);
+            float sk = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) sk = fmaf(da * c[k], ka[k], sk);
+            sk = warp_sum(sk);
+            const float delta = (va - sk) * sa;
+            float o = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float nv = fmaf(da, c[k], ka[k] * delta);
+                c[k] = nv;
+                o = fmaf(nv, qa[k], o);
+            }
+            if (void* m = snap_slot_of(snap, stride, snaps, row, /*snap_fmt=*/0)) {
+                q4_gdn_store_bf16x4(reinterpret_cast<uint16_t*>(m) + mine, lane, c, /*streaming=*/true);
+            }
+            o = warp_sum(o);
+            if (lane == 0) out[(size_t) row * d_inner + (size_t) h * dim + j] = o;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) qa[k] = qb[k], ka[k] = kb[k];
+            va = vb;
+            da = db;
+            sa = sb;
+        }
+        q4_gdn_store_bf16x4(col_b, lane, c, /*streaming=*/false);
+        return;
+    }
+    float* col = s + mine;
 #pragma unroll
     for (int k = 0; k < PER; ++k) c[k] = col[lane + k * WARP];
 
@@ -3586,7 +3766,7 @@ __device__ __forceinline__ void q4_gdn_state_reg_body(
     for (int k = 0; k < PER; ++k) col[lane + k * WARP] = c[k];
 }
 
-template <int PER>
+template <int PER, bool STATE_BF16 = false>
 __global__ void __launch_bounds__(128)
 q4_gdn_state_reg_kernel(const float* qkv, const float* decay,
                         const float* share, float* s, float* out,
@@ -3594,11 +3774,11 @@ q4_gdn_state_reg_kernel(const float* qkv, const float* decay,
                         void* snap, size_t stride, unsigned snaps, int snap_fmt, uint32_t* snap_ovf) {
     pdl_trigger();
     pdl_wait();
-    q4_gdn_state_reg_body<PER>(qkv, decay, share, s, out, dim, n_head, k_heads, rows, snap, stride, snaps,
-                               snap_fmt, snap_ovf);
+    q4_gdn_state_reg_body<PER, STATE_BF16>(qkv, decay, share, s, out, dim, n_head, k_heads, rows, snap, stride, snaps,
+                                           snap_fmt, snap_ovf);
 }
 
-template <int PER>
+template <int PER, bool STATE_BF16 = false>
 __global__ void __launch_bounds__(128)
 q4_gdn_state_reg_seqs_kernel(const float* qkv, const float* decay,
                              const float* share, const SeqStates seqs, float* out,
@@ -3609,9 +3789,9 @@ q4_gdn_state_reg_seqs_kernel(const float* qkv, const float* decay,
     const size_t row0 = (size_t) seqs.first[k];
     const size_t row_n = (2 * (size_t) k_heads + n_head) * dim;
     const size_t d_inner = (size_t) dim * n_head;
-    q4_gdn_state_reg_body<PER>(qkv + row0 * row_n, decay + row0 * (size_t) n_head, share + row0 * (size_t) n_head,
-                               seqs.state[k], out + row0 * d_inner, dim, n_head, k_heads, seqs.rows[k],
-                               seqs.snap[k], 0, seqs.snap[k] ? 1u : 0u, seqs.snap_fmt, seqs.snap_ovf);
+    q4_gdn_state_reg_body<PER, STATE_BF16>(qkv + row0 * row_n, decay + row0 * (size_t) n_head, share + row0 * (size_t) n_head,
+                                           seqs.state[k], out + row0 * d_inner, dim, n_head, k_heads, seqs.rows[k],
+                                           seqs.snap[k], 0, seqs.snap[k] ? 1u : 0u, seqs.snap_fmt, seqs.snap_ovf);
 }
 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
@@ -3678,7 +3858,7 @@ q4_gdn_conv_l2_gates_ro_kernel(const float* __restrict__ qkv_gate, const float* 
 
 // Read-only register-resident GDN state update: 0-ULP identical outputs to q4_gdn_state_reg_kernel,
 // but performs zero DRAM writes to live state `s` or snapshots.
-template <int PER>
+template <int PER, bool STATE_BF16 = false>
 __global__ void __launch_bounds__(128)
 q4_gdn_state_reg_ro_kernel(const float* __restrict__ qkv, const float* __restrict__ decay,
                            const float* __restrict__ share, const float* __restrict__ s,
@@ -3694,8 +3874,46 @@ q4_gdn_state_reg_ro_kernel(const float* __restrict__ qkv, const float* __restric
     const size_t d_inner = (size_t) dim * n_head;
     const size_t row_n = 2 * keys + d_inner;
     const size_t mine = ((size_t) h * dim + j) * dim;
-    const float* col = s + mine;
     float c[PER];
+    if constexpr (STATE_BF16 && PER == 4) {
+        const uint16_t* col_b = reinterpret_cast<const uint16_t*>(s) + mine;
+        q4_gdn_load_bf16x4(col_b, lane, c);
+
+        float qa[4], ka[4], va = 0.0f, da = 0.0f, sa = 0.0f;
+        auto fetch = [&](int row, float (&q)[4], float (&kk)[4], float& v, float& dc, float& sh) {
+            const float* x = qkv + (size_t) row * row_n;
+            q4_gdn_fetch_qk4(x, keys, hk, dim, lane, q, kk);
+            v = x[2 * keys + (size_t) h * dim + j];
+            dc = decay[(size_t) row * n_head + h];
+            sh = share[(size_t) row * n_head + h];
+        };
+        if (rows > 0) fetch(0, qa, ka, va, da, sa);
+        for (int row = 0; row < rows; ++row) {
+            float qb[4], kb[4], vb = 0.0f, db = 0.0f, sb = 0.0f;
+            if (row + 1 < rows) fetch(row + 1, qb, kb, vb, db, sb);
+            float sk = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) sk = fmaf(da * c[k], ka[k], sk);
+            sk = warp_sum(sk);
+            const float delta = (va - sk) * sa;
+            float o = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float nv = fmaf(da, c[k], ka[k] * delta);
+                c[k] = nv;
+                o = fmaf(nv, qa[k], o);
+            }
+            o = warp_sum(o);
+            if (lane == 0) out[(size_t) row * d_inner + (size_t) h * dim + j] = o;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) qa[k] = qb[k], ka[k] = kb[k];
+            va = vb;
+            da = db;
+            sa = sb;
+        }
+        return;
+    }
+    const float* col = s + mine;
 #pragma unroll
     for (int k = 0; k < PER; ++k) c[k] = col[lane + k * WARP];
 
@@ -3738,8 +3956,19 @@ q4_gdn_state_reg_ro_kernel(const float* __restrict__ qkv, const float* __restric
 }
 
 // Single-launch commit of ALL GDN layers' `state` and conv `past` for `n_keep` accepted tokens
+__device__ __forceinline__ int q4_commit_path_at(const Q4CommitPath& path, int step) {
+    uint64_t lo = 0, hi = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        lo |= (uint64_t) (uint8_t) path.idx[i] << (i * 8);
+        hi |= (uint64_t) (uint8_t) path.idx[i + 8] << (i * 8);
+    }
+    const uint64_t word = (step < 8) ? lo : hi;
+    return (int) (int8_t) ((word >> ((step & 7) * 8)) & 0xffu);
+}
+
 // (linear rows 0..n_keep-1 when !use_path, or path.idx[0..n_keep-1] when use_path).
-template <int PER>
+template <int PER, bool STATE_BF16 = false>
 __global__ void __launch_bounds__(128)
 q4_gdn_commit_all_layers_kernel(const Q4GdnRoLayer* __restrict__ layers,
                                 int dim, int n_head, int k_heads, int n_keep,
@@ -3755,7 +3984,12 @@ q4_gdn_commit_all_layers_kernel(const Q4GdnRoLayer* __restrict__ layers,
         float* st = info.past + (size_t) c * 3;
         float s0 = st[0], s1 = st[1], s2 = st[2];
         for (int step = 0; step < n_keep; ++step) {
-            const int row = use_path ? (int) path.idx[step] : step;
+            int row;
+            if constexpr (STATE_BF16) {
+                row = use_path ? q4_commit_path_at(path, step) : step;
+            } else {
+                row = use_path ? (int) path.idx[step] : step;
+            }
             const float v = info.raw_qkv[(size_t) row * conv_dim + c];
             s0 = s1;
             s1 = s2;
@@ -3775,6 +4009,28 @@ q4_gdn_commit_all_layers_kernel(const Q4GdnRoLayer* __restrict__ layers,
     const size_t d_inner = (size_t) dim * n_head;
     const size_t row_n = 2 * keys + d_inner;
     const size_t mine = ((size_t) h * dim + j) * dim;
+    if constexpr (STATE_BF16 && PER == 4) {
+        uint16_t* col_b = reinterpret_cast<uint16_t*>(info.state) + mine;
+        float c[4];
+        q4_gdn_load_bf16x4(col_b, lane, c);
+        for (int step = 0; step < n_keep; ++step) {
+            const int row = use_path ? q4_commit_path_at(path, step) : step;
+            const float* x = info.qkv + (size_t) row * row_n;
+            float ka[4];
+            q4_gdn_fetch_k4(x, keys, hk, dim, lane, ka);
+            const float va = x[2 * keys + (size_t) h * dim + j];
+            const float da = info.alpha[(size_t) row * n_head + h];
+            const float sa = info.beta[(size_t) row * n_head + h];
+            float sk = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) sk = fmaf(da * c[k], ka[k], sk);
+            sk = warp_sum(sk);
+            const float delta = (va - sk) * sa;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) c[k] = fmaf(da, c[k], ka[k] * delta);
+        }
+        q4_gdn_store_bf16x4(col_b, lane, c, /*streaming=*/false);
+    } else {
     float* col = info.state + mine;
 #if defined(__HIPCC__)
     if constexpr (PER == 4 && WARP == 32) {
@@ -3821,6 +4077,7 @@ q4_gdn_commit_all_layers_kernel(const Q4GdnRoLayer* __restrict__ layers,
     }
 #pragma unroll
     for (int k = 0; k < PER; ++k) col[lane + k * WARP] = c[k];
+    }
 }
 
 // Tree-aware read-only fused GDN conv4+SiLU + Q/K L2 norm + alpha/beta gates (B <= 8).
@@ -3894,7 +4151,7 @@ q4_gdn_conv_l2_gates_ro_tree_kernel(const float* __restrict__ qkv_gate, const fl
 
 // Tree-aware read-only register-resident GDN state update (B <= 8 pre-order DFS tree).
 // Uses 6 KiB static SMEM for thread-private branch checkpoints (up to 3 branching nodes for B<=8; zero barriers!).
-template <int PER>
+template <int PER, bool STATE_BF16 = false>
 __global__ void __launch_bounds__(128)
 q4_gdn_state_reg_ro_tree_kernel(const float* __restrict__ qkv, const float* __restrict__ decay,
                                 const float* __restrict__ share, const float* __restrict__ s,
@@ -3912,8 +4169,62 @@ q4_gdn_state_reg_ro_tree_kernel(const float* __restrict__ qkv, const float* __re
     const size_t d_inner = (size_t) dim * n_head;
     const size_t row_n = 2 * keys + d_inner;
     const size_t mine = ((size_t) h * dim + j) * dim;
-    const float* col = s + mine;
     float c[PER];
+    if constexpr (STATE_BF16 && PER == 4) {
+        const uint16_t* col_b = reinterpret_cast<const uint16_t*>(s) + mine;
+        q4_gdn_load_bf16x4(col_b, lane, c);
+
+        const bool is_tree = (d_tree != nullptr && !d_tree->is_linear);
+        float qa[4], ka[4], va = 0.0f, da = 0.0f, sa = 0.0f;
+        auto fetch = [&](int row, float (&q)[4], float (&kk)[4], float& v, float& dc, float& sh) {
+            const float* x = qkv + (size_t) row * row_n;
+            q4_gdn_fetch_qk4(x, keys, hk, dim, lane, q, kk);
+            v = x[2 * keys + (size_t) h * dim + j];
+            dc = decay[(size_t) row * n_head + h];
+            sh = share[(size_t) row * n_head + h];
+        };
+        if (rows > 0) fetch(0, qa, ka, va, da, sa);
+        for (int row = 0; row < rows; ++row) {
+            if (is_tree && row > 0) {
+                const int par = (int) d_tree->parent[row];
+                if (par != row - 1) {
+                    const int slot = (int) d_tree->branch_slot[par];
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) c[k] = s_branch_c[slot][k][threadIdx.x];
+                }
+            }
+            float qb[4], kb[4], vb = 0.0f, db = 0.0f, sb = 0.0f;
+            if (row + 1 < rows) fetch(row + 1, qb, kb, vb, db, sb);
+            float sk = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) sk = fmaf(da * c[k], ka[k], sk);
+            sk = warp_sum(sk);
+            const float delta = (va - sk) * sa;
+            float o = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float nv = fmaf(da, c[k], ka[k] * delta);
+                c[k] = nv;
+                o = fmaf(nv, qa[k], o);
+            }
+            o = warp_sum(o);
+            if (lane == 0) out[(size_t) row * d_inner + (size_t) h * dim + j] = o;
+            if (is_tree) {
+                const int bslot = (int) d_tree->branch_slot[row];
+                if (bslot >= 0) {
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) s_branch_c[bslot][k][threadIdx.x] = c[k];
+                }
+            }
+#pragma unroll
+            for (int k = 0; k < 4; ++k) qa[k] = qb[k], ka[k] = kb[k];
+            va = vb;
+            da = db;
+            sa = sb;
+        }
+        return;
+    }
+    const float* col = s + mine;
 #pragma unroll
     for (int k = 0; k < PER; ++k) c[k] = col[lane + k * WARP];
 
@@ -7728,11 +8039,17 @@ void q4_gdn_decode_fused(const float* qkv_gate, const float* beta_alpha, const f
                          size_t stride, unsigned snaps, int snap_fmt, uint32_t* snap_ovf
 #if defined(STRATA_USE_HIP) || defined(__HIPCC__)
                          , unsigned* pair_cnt
+#else
+                         , bool state_bf16
 #endif
 ) {
     if (rows <= 0) return;
     if (s_dim != 128)
         throw std::invalid_argument("q4_gdn_decode_fused: requires s_dim == 128");
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    if (state_bf16 && snap_state && snaps && snap_fmt != 0)
+        throw std::invalid_argument("q4_gdn_decode_fused: state_bf16 requires snap_fmt == 0 (compact BF16 layout)");
+#endif
     const int conv_heads = 2 * k_heads + v_heads;
     const int conv_dim = conv_heads * s_dim;
     const unsigned sn_p = snap_past ? snaps : 0u;
@@ -7796,9 +8113,16 @@ void q4_gdn_decode_fused(const float* qkv_gate, const float* beta_alpha, const f
     const int columns = std::min(s_dim, 128 / WARP);
     const int blocks = v_heads * ((s_dim + columns - 1) / columns);
     const int threads = columns * WARP;
-    launch_pdl(q4_gdn_state_reg_kernel<4>, dim3(blocks), dim3(threads), 0, cs(stream),
-               qkv_tmp, alpha_tmp, beta_tmp, state, out, s_dim, v_heads, k_heads, rows, snap_state, stride, sn_s,
-               snap_fmt, snap_ovf);
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    if (state_bf16)
+        launch_pdl(q4_gdn_state_reg_kernel<4, true>, dim3(blocks), dim3(threads), 0, cs(stream),
+                   qkv_tmp, alpha_tmp, beta_tmp, state, out, s_dim, v_heads, k_heads, rows, snap_state, stride, sn_s,
+                   snap_fmt, snap_ovf);
+    else
+#endif
+        launch_pdl(q4_gdn_state_reg_kernel<4, false>, dim3(blocks), dim3(threads), 0, cs(stream),
+                   qkv_tmp, alpha_tmp, beta_tmp, state, out, s_dim, v_heads, k_heads, rows, snap_state, stride, sn_s,
+                   snap_fmt, snap_ovf);
     launched("q4_gdn_state_reg");
 
     if (out_xq)
@@ -7815,10 +8139,14 @@ void q4_gdn_decode_fused_ro(const float* qkv_gate, const float* beta_alpha, cons
                             const float* past, float* ro_raw_qkv, float* ro_qkv, float* ro_alpha, float* ro_beta,
                             const float* dt, const float* a, const float* state, const float* o_norm,
                             float* out, void* out_xq, int s_dim, int v_heads, int k_heads, int rows,
-                            float eps, void* stream) {
+                            float eps, void* stream, bool state_bf16) {
     if (rows <= 0) return;
     if (s_dim != 128)
         throw std::invalid_argument("q4_gdn_decode_fused_ro: requires s_dim == 128");
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+    if (state_bf16)
+        throw std::invalid_argument("q4_gdn_decode_fused_ro: state_bf16 is only supported on CUDA SM80+");
+#endif
     const int conv_heads = 2 * k_heads + v_heads;
     const int conv_dim = conv_heads * s_dim;
 
@@ -7828,7 +8156,7 @@ void q4_gdn_decode_fused_ro(const float* qkv_gate, const float* beta_alpha, cons
     launched("q4_gdn_conv_l2_gates_ro");
 
 #if defined(STRATA_USE_HIP) || defined(__HIPCC__)
-    if (rows <= 8 && q4_hip_is_wave32()) {
+    if (!state_bf16 && rows <= 8 && q4_hip_is_wave32()) {
         const SeqStates no_a{};
         const Q4GdnSegs no_b{};
         if (out_xq)
@@ -7847,8 +8175,14 @@ void q4_gdn_decode_fused_ro(const float* qkv_gate, const float* beta_alpha, cons
     const int columns = std::min(s_dim, 128 / WARP);
     const int blocks = v_heads * ((s_dim + columns - 1) / columns);
     const int threads = columns * WARP;
-    launch_pdl(q4_gdn_state_reg_ro_kernel<4>, dim3(blocks), dim3(threads), 0, cs(stream),
-               ro_qkv, ro_alpha, ro_beta, state, out, s_dim, v_heads, k_heads, rows);
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    if (state_bf16)
+        launch_pdl(q4_gdn_state_reg_ro_kernel<4, true>, dim3(blocks), dim3(threads), 0, cs(stream),
+                   ro_qkv, ro_alpha, ro_beta, state, out, s_dim, v_heads, k_heads, rows);
+    else
+#endif
+        launch_pdl(q4_gdn_state_reg_ro_kernel<4, false>, dim3(blocks), dim3(threads), 0, cs(stream),
+                   ro_qkv, ro_alpha, ro_beta, state, out, s_dim, v_heads, k_heads, rows);
     launched("q4_gdn_state_reg_ro");
 
     if (out_xq)
@@ -7862,19 +8196,30 @@ void q4_gdn_decode_fused_ro(const float* qkv_gate, const float* beta_alpha, cons
 
 void q4_gdn_commit_all_layers(const Q4GdnRoLayer* d_layers, int n_layers,
                               int s_dim, int v_heads, int k_heads, int n_keep,
-                              const Q4CommitPath* path, void* stream) {
+                              const Q4CommitPath* path, void* stream, bool state_bf16) {
     if (n_layers <= 0 || n_keep <= 0) return;
     if (s_dim != 128)
         throw std::invalid_argument("q4_gdn_commit_all_layers: requires s_dim == 128");
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+    if (state_bf16)
+        throw std::invalid_argument("q4_gdn_commit_all_layers: state_bf16 is only supported on CUDA SM80+");
+#endif
     const int columns = std::min(s_dim, 128 / WARP);
     const int state_blocks = v_heads * ((s_dim + columns - 1) / columns);
     const int conv_heads = 2 * k_heads + v_heads;
     const int threads = columns * WARP;   // 128 == s_dim
     Q4CommitPath p{};
     if (path) p = *path;
-    q4_gdn_commit_all_layers_kernel<4><<<dim3((unsigned) (state_blocks + conv_heads), (unsigned) n_layers),
-                                         dim3((unsigned) threads), 0, cs(stream)>>>(
-        d_layers, s_dim, v_heads, k_heads, n_keep, state_blocks, p, path != nullptr);
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    if (state_bf16)
+        q4_gdn_commit_all_layers_kernel<4, true><<<dim3((unsigned) (state_blocks + conv_heads), (unsigned) n_layers),
+                                                   dim3((unsigned) threads), 0, cs(stream)>>>(
+            d_layers, s_dim, v_heads, k_heads, n_keep, state_blocks, p, path != nullptr);
+    else
+#endif
+        q4_gdn_commit_all_layers_kernel<4, false><<<dim3((unsigned) (state_blocks + conv_heads), (unsigned) n_layers),
+                                                    dim3((unsigned) threads), 0, cs(stream)>>>(
+            d_layers, s_dim, v_heads, k_heads, n_keep, state_blocks, p, path != nullptr);
     launched("q4_gdn_commit_all_layers");
 }
 
@@ -7882,10 +8227,15 @@ void q4_gdn_decode_fused_ro_tree(const float* qkv_gate, const float* beta_alpha,
                                  const float* past, float* ro_raw_qkv, float* ro_qkv, float* ro_alpha, float* ro_beta,
                                  const float* dt, const float* a, const float* state, const float* o_norm,
                                  float* out, void* out_xq, const PolyTreeSpec* d_tree,
-                                 int s_dim, int v_heads, int k_heads, int rows, float eps, void* stream) {
+                                 int s_dim, int v_heads, int k_heads, int rows, float eps, void* stream,
+                                 bool state_bf16) {
     if (rows <= 0) return;
     if (s_dim != 128 || rows > 8)
         throw std::invalid_argument("q4_gdn_decode_fused_ro_tree: requires s_dim == 128 and rows <= 8");
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+    if (state_bf16)
+        throw std::invalid_argument("q4_gdn_decode_fused_ro_tree: state_bf16 is only supported on CUDA SM80+");
+#endif
     const int conv_heads = 2 * k_heads + v_heads;
     const int conv_dim = conv_heads * s_dim;
 
@@ -7897,8 +8247,14 @@ void q4_gdn_decode_fused_ro_tree(const float* qkv_gate, const float* beta_alpha,
     const int columns = std::min(s_dim, 128 / WARP);
     const int blocks = v_heads * ((s_dim + columns - 1) / columns);
     const int threads = columns * WARP;
-    launch_pdl(q4_gdn_state_reg_ro_tree_kernel<4>, dim3(blocks), dim3(threads), 0, cs(stream),
-               ro_qkv, ro_alpha, ro_beta, state, out, d_tree, s_dim, v_heads, k_heads, rows);
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    if (state_bf16)
+        launch_pdl(q4_gdn_state_reg_ro_tree_kernel<4, true>, dim3(blocks), dim3(threads), 0, cs(stream),
+                   ro_qkv, ro_alpha, ro_beta, state, out, d_tree, s_dim, v_heads, k_heads, rows);
+    else
+#endif
+        launch_pdl(q4_gdn_state_reg_ro_tree_kernel<4, false>, dim3(blocks), dim3(threads), 0, cs(stream),
+                   ro_qkv, ro_alpha, ro_beta, state, out, d_tree, s_dim, v_heads, k_heads, rows);
     launched("q4_gdn_state_reg_ro_tree");
 
     if (out_xq)
@@ -7915,12 +8271,24 @@ void q4_gdn_decode_fused_seqs(const float* qkv_gate, const float* beta_alpha, co
                               const SeqStates& seqs_conv, float* qkv_tmp, float* alpha_tmp, float* beta_tmp,
                               const float* dt, const float* a, const SeqStates& seqs_gdn, const float* o_norm,
                               float* out, void* out_xq, int s_dim, int v_heads, int k_heads, int rows,
-                              float eps, void* stream) {
+                              float eps, void* stream, bool state_bf16) {
     if (rows <= 0) return;
     if (s_dim != 128)
         throw std::invalid_argument("q4_gdn_decode_fused_seqs: requires s_dim == 128");
     if (seqs_conv.n < 1 || seqs_conv.n > SeqStates::kMax || seqs_gdn.n != seqs_conv.n)
         throw std::invalid_argument("q4_gdn_decode_fused_seqs: 1 to 32 sequences");
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+    if (state_bf16)
+        throw std::invalid_argument("q4_gdn_decode_fused_seqs: state_bf16 is only supported on CUDA SM80+");
+#else
+    if (state_bf16 && seqs_gdn.snap_fmt != 0) {
+        for (int k = 0; k < seqs_gdn.n; ++k) {
+            if (seqs_gdn.snap[k] != nullptr)
+                throw std::invalid_argument(
+                    "q4_gdn_decode_fused_seqs: state_bf16 requires snap_fmt == 0 (compact BF16 layout)");
+        }
+    }
+#endif
     const int conv_heads = 2 * k_heads + v_heads;
     const int conv_dim = conv_heads * s_dim;
 
@@ -7929,7 +8297,7 @@ void q4_gdn_decode_fused_seqs(const float* qkv_gate, const float* beta_alpha, co
         const char* v = std::getenv("STRATA_POLY_HIP_GDN_1LAUNCH");
         return !(v && v[0] == '0');
     }();
-    if (hip_gdn_1launch && seqs_gdn.n >= 2 && v_heads > 0 && k_heads > 0 && (v_heads % k_heads) == 0 &&
+    if (!state_bf16 && hip_gdn_1launch && seqs_gdn.n >= 2 && v_heads > 0 && k_heads > 0 && (v_heads % k_heads) == 0 &&
         q4_hip_is_wave32()) {
         bool ok_1l = true;
         int max_m = 0;
@@ -7978,7 +8346,7 @@ void q4_gdn_decode_fused_seqs(const float* qkv_gate, const float* beta_alpha, co
     launched("q4_gdn_conv_l2_gates_seqs");
 
 #if defined(STRATA_USE_HIP) || defined(__HIPCC__)
-    if (q4_hip_is_wave32()) {
+    if (!state_bf16 && q4_hip_is_wave32()) {
         bool hip_fused_ok = true;
         for (int k = 0; k < seqs_gdn.n; ++k) {
             if (seqs_gdn.rows[k] > 8 || seqs_gdn.snap[k] != nullptr) {
@@ -8007,9 +8375,16 @@ void q4_gdn_decode_fused_seqs(const float* qkv_gate, const float* beta_alpha, co
     const int columns = std::min(s_dim, 128 / WARP);
     const int blocks = v_heads * ((s_dim + columns - 1) / columns);
     const int threads = columns * WARP;
-    launch_pdl(q4_gdn_state_reg_seqs_kernel<4>, dim3((unsigned) blocks, (unsigned) seqs_gdn.n),
-               dim3((unsigned) threads), 0, cs(stream),
-               qkv_tmp, alpha_tmp, beta_tmp, seqs_gdn, out, s_dim, v_heads, k_heads);
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    if (state_bf16)
+        launch_pdl(q4_gdn_state_reg_seqs_kernel<4, true>, dim3((unsigned) blocks, (unsigned) seqs_gdn.n),
+                   dim3((unsigned) threads), 0, cs(stream),
+                   qkv_tmp, alpha_tmp, beta_tmp, seqs_gdn, out, s_dim, v_heads, k_heads);
+    else
+#endif
+        launch_pdl(q4_gdn_state_reg_seqs_kernel<4, false>, dim3((unsigned) blocks, (unsigned) seqs_gdn.n),
+                   dim3((unsigned) threads), 0, cs(stream),
+                   qkv_tmp, alpha_tmp, beta_tmp, seqs_gdn, out, s_dim, v_heads, k_heads);
     launched("q4_gdn_state_reg_seqs");
 
     if (out_xq)
@@ -8019,6 +8394,34 @@ void q4_gdn_decode_fused_seqs(const float* qkv_gate, const float* beta_alpha, co
         launch_pdl(q4_gdn_out_sigmoid_quant_kernel<false>, dim3((unsigned) (rows * v_heads)), dim3((unsigned) s_dim),
                    0, cs(stream), out, qkv_gate, o_norm, (QB*) nullptr, s_dim, v_heads, conv_dim, eps);
     launched("q4_gdn_out_sigmoid_quant");
+}
+
+void q4_bf16_to_f32(const void* src_bf16, float* dst_f32, size_t n, void* stream) {
+    if (n == 0) return;
+    if ((n & 3u) == 0u && (reinterpret_cast<uintptr_t>(src_bf16) & 7u) == 0u &&
+        (reinterpret_cast<uintptr_t>(dst_f32) & 15u) == 0u) {
+        const size_t n4 = n >> 2;
+        q4_bf16_to_f32_vec4_kernel<<<grid_div(n4, 256), 256, 0, cs(stream)>>>(
+            static_cast<const uint2*>(src_bf16), reinterpret_cast<float4*>(dst_f32), n4);
+    } else {
+        q4_bf16_to_f32_scalar_kernel<<<grid_div(n, 256), 256, 0, cs(stream)>>>(
+            static_cast<const uint16_t*>(src_bf16), dst_f32, n);
+    }
+    launched("q4_bf16_to_f32");
+}
+
+void q4_f32_to_bf16(const float* src_f32, void* dst_bf16, size_t n, void* stream) {
+    if (n == 0) return;
+    if ((n & 3u) == 0u && (reinterpret_cast<uintptr_t>(src_f32) & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(dst_bf16) & 7u) == 0u) {
+        const size_t n4 = n >> 2;
+        q4_f32_to_bf16_vec4_kernel<<<grid_div(n4, 256), 256, 0, cs(stream)>>>(
+            reinterpret_cast<const float4*>(src_f32), static_cast<uint2*>(dst_bf16), n4);
+    } else {
+        q4_f32_to_bf16_scalar_kernel<<<grid_div(n, 256), 256, 0, cs(stream)>>>(
+            src_f32, static_cast<uint16_t*>(dst_bf16), n);
+    }
+    launched("q4_f32_to_bf16");
 }
 
 void q4_swiglu_clamp_q8_1(const float* gate, const float* up, void* q8, int n, int rows, float limit, void* stream) {
@@ -11342,7 +11745,7 @@ q4_gdn_conv_l2_gates_segs_kernel(const float* __restrict__ qkv_gate, const float
     st[2] = s2;
 }
 
-template <int PER>
+template <int PER, bool STATE_BF16 = false>
 __global__ void __launch_bounds__(128)
 q4_gdn_state_reg_segs_kernel(const float* __restrict__ qkv, const float* __restrict__ decay,
                              const float* __restrict__ share, const Q4GdnSegs segs, float* __restrict__ out,
@@ -11361,9 +11764,52 @@ q4_gdn_state_reg_segs_kernel(const float* __restrict__ qkv, const float* __restr
     const size_t d_inner = (size_t) dim * (size_t) n_head;
     const size_t row_n = 2 * keys + d_inner;
     const size_t mine = ((size_t) h * (size_t) dim + (size_t) j) * (size_t) dim;
+    float c[PER];
+    if constexpr (STATE_BF16 && PER == 4) {
+        uint16_t* col_b = reinterpret_cast<uint16_t*>(segs.state[sg]) + mine;
+        uint16_t* snap_base_b = reinterpret_cast<uint16_t*>(segs.snap_state[sg]);
+        q4_gdn_load_bf16x4(col_b, lane, c);
+
+        float qa[4], ka[4], va = 0.0f, da = 0.0f, sa = 0.0f;
+        auto fetch = [&](int row, float (&q)[4], float (&kk)[4], float& v, float& dc, float& sh) {
+            const float* x = qkv + (size_t) row * row_n;
+            q4_gdn_fetch_qk4(x, keys, hk, dim, lane, q, kk);
+            v = x[2 * keys + (size_t) h * (size_t) dim + j];
+            dc = decay[(size_t) row * (size_t) n_head + h];
+            sh = share[(size_t) row * (size_t) n_head + h];
+        };
+        if (m > 0) fetch(r0, qa, ka, va, da, sa);
+        for (int lt = 0; lt < m; ++lt) {
+            float qb[4], kb[4], vb = 0.0f, db = 0.0f, sb = 0.0f;
+            if (lt + 1 < m) fetch(r0 + lt + 1, qb, kb, vb, db, sb);
+            float sk = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) sk = fmaf(da * c[k], ka[k], sk);
+            sk = warp_sum(sk);
+            const float delta = (va - sk) * sa;
+            float o = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float nv = fmaf(da, c[k], ka[k] * delta);
+                c[k] = nv;
+                o = fmaf(nv, qa[k], o);
+            }
+            if (lt == 0 && snap_base_b) {
+                q4_gdn_store_bf16x4(snap_base_b + mine, lane, c, /*streaming=*/true);
+            }
+            o = warp_sum(o);
+            if (lane == 0) out[(size_t) (r0 + lt) * d_inner + (size_t) h * (size_t) dim + j] = o;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) qa[k] = qb[k], ka[k] = kb[k];
+            va = vb;
+            da = db;
+            sa = sb;
+        }
+        q4_gdn_store_bf16x4(col_b, lane, c, /*streaming=*/false);
+        return;
+    }
     float* col = segs.state[sg] + mine;
     float* snap_base = segs.snap_state[sg];
-    float c[PER];
 #pragma unroll
     for (int k = 0; k < PER; ++k) c[k] = col[lane + k * WARP];
 
@@ -11587,10 +12033,14 @@ void q4_gdn_decode_fused_seqs(const float* qkv_gate, const float* beta_alpha, co
                               const Q4GdnSegs& segs, float* qkv_tmp, float* alpha_tmp, float* beta_tmp,
                               const float* dt, const float* a, const float* o_norm,
                               float* out, void* out_xq, int s_dim, int v_heads, int k_heads, int total_rows,
-                              float eps, void* stream) {
+                              float eps, void* stream, bool state_bf16) {
     if (total_rows <= 0 || segs.n_segs <= 0) return;
     if (s_dim != 128 || segs.n_segs > Q4GdnSegs::kMax)
         throw std::invalid_argument("q4_gdn_decode_fused_seqs: requires s_dim == 128 and n_segs <= 32");
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+    if (state_bf16)
+        throw std::invalid_argument("q4_gdn_decode_fused_seqs: state_bf16 is only supported on CUDA SM80+");
+#endif
     const int conv_heads = 2 * k_heads + v_heads;
     const int conv_dim = conv_heads * s_dim;
 
@@ -11603,7 +12053,7 @@ void q4_gdn_decode_fused_seqs(const float* qkv_gate, const float* beta_alpha, co
     const int blocks = v_heads * ((s_dim + columns - 1) / columns);
     const int threads = columns * WARP;
 #if defined(STRATA_USE_HIP) || defined(__HIPCC__)
-    if (q4_hip_is_wave32()) {
+    if (!state_bf16 && q4_hip_is_wave32()) {
         bool hip_fused_ok = true;
         for (int k = 0; k < segs.n_segs; ++k) {
             if (segs.rows[k] > 8 || segs.snap_state[k] != nullptr) {
@@ -11628,8 +12078,14 @@ void q4_gdn_decode_fused_seqs(const float* qkv_gate, const float* beta_alpha, co
         }
     }
 #endif
-    launch_pdl(q4_gdn_state_reg_segs_kernel<4>, dim3(blocks, segs.n_segs), dim3(threads), 0, cs(stream),
-               qkv_tmp, alpha_tmp, beta_tmp, segs, out, s_dim, v_heads, k_heads);
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    if (state_bf16)
+        launch_pdl(q4_gdn_state_reg_segs_kernel<4, true>, dim3(blocks, segs.n_segs), dim3(threads), 0, cs(stream),
+                   qkv_tmp, alpha_tmp, beta_tmp, segs, out, s_dim, v_heads, k_heads);
+    else
+#endif
+        launch_pdl(q4_gdn_state_reg_segs_kernel<4, false>, dim3(blocks, segs.n_segs), dim3(threads), 0, cs(stream),
+                   qkv_tmp, alpha_tmp, beta_tmp, segs, out, s_dim, v_heads, k_heads);
     launched("q4_gdn_state_reg_segs");
 
     if (out_xq)
@@ -11708,7 +12164,7 @@ q4_gdn_conv_l2_gates_segs_ro_kernel(const float* __restrict__ qkv_gate, const fl
     }
 }
 
-template <int PER>
+template <int PER, bool STATE_BF16 = false>
 __global__ void __launch_bounds__(128)
 q4_gdn_state_reg_segs_ro_kernel(const float* __restrict__ qkv, const float* __restrict__ decay,
                                 const float* __restrict__ share, const Q4GdnSegs segs, float* __restrict__ out,
@@ -11727,8 +12183,46 @@ q4_gdn_state_reg_segs_ro_kernel(const float* __restrict__ qkv, const float* __re
     const size_t d_inner = (size_t) dim * (size_t) n_head;
     const size_t row_n = 2 * keys + d_inner;
     const size_t mine = ((size_t) h * (size_t) dim + (size_t) j) * (size_t) dim;
-    const float* col = segs.state[sg] + mine;
     float c[PER];
+    if constexpr (STATE_BF16 && PER == 4) {
+        const uint16_t* col_b = reinterpret_cast<const uint16_t*>(segs.state[sg]) + mine;
+        q4_gdn_load_bf16x4(col_b, lane, c);
+
+        float qa[4], ka[4], va = 0.0f, da = 0.0f, sa = 0.0f;
+        auto fetch = [&](int row, float (&q)[4], float (&kk)[4], float& v, float& dc, float& sh) {
+            const float* x = qkv + (size_t) row * row_n;
+            q4_gdn_fetch_qk4(x, keys, hk, dim, lane, q, kk);
+            v = x[2 * keys + (size_t) h * (size_t) dim + j];
+            dc = decay[(size_t) row * (size_t) n_head + h];
+            sh = share[(size_t) row * (size_t) n_head + h];
+        };
+        if (m > 0) fetch(r0, qa, ka, va, da, sa);
+        for (int lt = 0; lt < m; ++lt) {
+            float qb[4], kb[4], vb = 0.0f, db = 0.0f, sb = 0.0f;
+            if (lt + 1 < m) fetch(r0 + lt + 1, qb, kb, vb, db, sb);
+            float sk = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) sk = fmaf(da * c[k], ka[k], sk);
+            sk = warp_sum(sk);
+            const float delta = (va - sk) * sa;
+            float o = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float nv = fmaf(da, c[k], ka[k] * delta);
+                c[k] = nv;
+                o = fmaf(nv, qa[k], o);
+            }
+            o = warp_sum(o);
+            if (lane == 0) out[(size_t) (r0 + lt) * d_inner + (size_t) h * (size_t) dim + j] = o;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) qa[k] = qb[k], ka[k] = kb[k];
+            va = vb;
+            da = db;
+            sa = sb;
+        }
+        return;
+    }
+    const float* col = segs.state[sg] + mine;
 #pragma unroll
     for (int k = 0; k < PER; ++k) c[k] = col[lane + k * WARP];
 
@@ -11770,7 +12264,7 @@ q4_gdn_state_reg_segs_ro_kernel(const float* __restrict__ qkv, const float* __re
     }
 }
 
-template <int PER>
+template <int PER, bool STATE_BF16 = false>
 __global__ void __launch_bounds__(128)
 q4_gdn_commit_segs_all_layers_kernel(const Q4BatchGdnRoLayer* __restrict__ layers, const Q4BatchCommitSegs segs,
                                      int dim, int n_head, int k_heads, int state_blocks) {
@@ -11809,6 +12303,30 @@ q4_gdn_commit_segs_all_layers_kernel(const Q4BatchGdnRoLayer* __restrict__ layer
     const size_t d_inner = (size_t) dim * (size_t) n_head;
     const size_t row_n = 2 * keys + d_inner;
     const size_t mine = ((size_t) h * (size_t) dim + (size_t) j) * (size_t) dim;
+    if constexpr (STATE_BF16 && PER == 4) {
+        // info.state_off is in float units from Engine::state_; advance float* first, then index uint16_t elements!
+        uint16_t* col_b = reinterpret_cast<uint16_t*>(sbase + info.state_off) + mine;
+        float c[4];
+        q4_gdn_load_bf16x4(col_b, lane, c);
+        for (int step = 0; step < n_keep; ++step) {
+            const int row = r0 + step;
+            const float* x = info.qkv + (size_t) row * row_n;
+            float ka[4];
+            q4_gdn_fetch_k4(x, keys, hk, dim, lane, ka);
+            const float va = x[2 * keys + (size_t) h * (size_t) dim + j];
+            const float da = info.alpha[(size_t) row * (size_t) n_head + h];
+            const float sa = info.beta[(size_t) row * (size_t) n_head + h];
+            float sk = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) sk = fmaf(da * c[k], ka[k], sk);
+            sk = warp_sum(sk);
+            const float delta = (va - sk) * sa;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) c[k] = fmaf(da, c[k], ka[k] * delta);
+        }
+        q4_gdn_store_bf16x4(col_b, lane, c, /*streaming=*/false);
+        return;
+    }
     float* col = sbase + info.state_off + mine;
 #if defined(__HIPCC__)
     if constexpr (PER == 4 && WARP == 32) {
@@ -11927,10 +12445,14 @@ void q4_gdn_decode_fused_seqs_ro(const float* qkv_gate, const float* beta_alpha,
                                  const Q4GdnSegs& segs, float* ro_raw_qkv, float* ro_qkv, float* ro_alpha,
                                  float* ro_beta, const float* dt, const float* a, const float* o_norm,
                                  float* out, void* out_xq, int s_dim, int v_heads, int k_heads, int total_rows,
-                                 float eps, void* stream) {
+                                 float eps, void* stream, bool state_bf16) {
     if (total_rows <= 0 || segs.n_segs <= 0) return;
     if (s_dim != 128 || segs.n_segs > Q4GdnSegs::kMax)
         throw std::invalid_argument("q4_gdn_decode_fused_seqs_ro: requires s_dim == 128 and n_segs <= 32");
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+    if (state_bf16)
+        throw std::invalid_argument("q4_gdn_decode_fused_seqs_ro: state_bf16 is only supported on CUDA SM80+");
+#endif
     const int conv_heads = 2 * k_heads + v_heads;
     const int conv_dim = conv_heads * s_dim;
 
@@ -11940,7 +12462,7 @@ void q4_gdn_decode_fused_seqs_ro(const float* qkv_gate, const float* beta_alpha,
     launched("q4_gdn_conv_l2_gates_segs_ro");
 
 #if defined(STRATA_USE_HIP) || defined(__HIPCC__)
-    if (q4_hip_is_wave32()) {
+    if (!state_bf16 && q4_hip_is_wave32()) {
         bool hip_fused_ok = true;
         for (int k = 0; k < segs.n_segs; ++k) {
             if (segs.rows[k] > 8) {
@@ -11969,8 +12491,14 @@ void q4_gdn_decode_fused_seqs_ro(const float* qkv_gate, const float* beta_alpha,
     const int columns = std::min(s_dim, 128 / WARP);
     const int blocks = v_heads * ((s_dim + columns - 1) / columns);
     const int threads = columns * WARP;
-    launch_pdl(q4_gdn_state_reg_segs_ro_kernel<4>, dim3(blocks, segs.n_segs), dim3(threads), 0, cs(stream),
-               ro_qkv, ro_alpha, ro_beta, segs, out, s_dim, v_heads, k_heads);
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    if (state_bf16)
+        launch_pdl(q4_gdn_state_reg_segs_ro_kernel<4, true>, dim3(blocks, segs.n_segs), dim3(threads), 0, cs(stream),
+                   ro_qkv, ro_alpha, ro_beta, segs, out, s_dim, v_heads, k_heads);
+    else
+#endif
+        launch_pdl(q4_gdn_state_reg_segs_ro_kernel<4, false>, dim3(blocks, segs.n_segs), dim3(threads), 0, cs(stream),
+                   ro_qkv, ro_alpha, ro_beta, segs, out, s_dim, v_heads, k_heads);
     launched("q4_gdn_state_reg_segs_ro");
 
     if (out_xq)
@@ -11983,18 +12511,30 @@ void q4_gdn_decode_fused_seqs_ro(const float* qkv_gate, const float* beta_alpha,
 }
 
 void q4_gdn_commit_segs_all_layers(const Q4BatchGdnRoLayer* d_layers, int n_layers, const Q4BatchCommitSegs& segs,
-                                   int s_dim, int v_heads, int k_heads, void* stream) {
+                                   int s_dim, int v_heads, int k_heads, void* stream, bool state_bf16) {
     if (n_layers <= 0 || segs.n_segs <= 0) return;
     if (s_dim != 128 || segs.n_segs > Q4BatchCommitSegs::kMax)
         throw std::invalid_argument("q4_gdn_commit_segs_all_layers: requires s_dim == 128 and n_segs <= 32");
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+    if (state_bf16)
+        throw std::invalid_argument("q4_gdn_commit_segs_all_layers: state_bf16 is only supported on CUDA SM80+");
+#endif
     const int columns = std::min(s_dim, 128 / WARP);
     const int state_blocks = v_heads * ((s_dim + columns - 1) / columns);
     const int conv_heads = 2 * k_heads + v_heads;
     const int threads = columns * WARP;
-    q4_gdn_commit_segs_all_layers_kernel<4><<<dim3((unsigned) (state_blocks + conv_heads), (unsigned) n_layers,
-                                                   (unsigned) segs.n_segs),
-                                              dim3((unsigned) threads), 0, cs(stream)>>>(
-        d_layers, segs, s_dim, v_heads, k_heads, state_blocks);
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    if (state_bf16)
+        q4_gdn_commit_segs_all_layers_kernel<4, true><<<dim3((unsigned) (state_blocks + conv_heads), (unsigned) n_layers,
+                                                             (unsigned) segs.n_segs),
+                                                        dim3((unsigned) threads), 0, cs(stream)>>>(
+            d_layers, segs, s_dim, v_heads, k_heads, state_blocks);
+    else
+#endif
+        q4_gdn_commit_segs_all_layers_kernel<4, false><<<dim3((unsigned) (state_blocks + conv_heads), (unsigned) n_layers,
+                                                              (unsigned) segs.n_segs),
+                                                         dim3((unsigned) threads), 0, cs(stream)>>>(
+            d_layers, segs, s_dim, v_heads, k_heads, state_blocks);
     launched("q4_gdn_commit_segs_all_layers");
 }
 

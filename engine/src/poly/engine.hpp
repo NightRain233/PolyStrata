@@ -1551,6 +1551,12 @@ protected:
     virtual bool compact_gdn_state_bf16() const { return false; }
     /// Converts compact BF16 GDN S.s regions inside a logical-sized raw checkpoint buffer to FP32 in-place.
     virtual void unpack_saved_state(uint8_t* raw_dst) const { (void) raw_dst; }
+    /// Unpacks compact BF16 GDN S.s regions from logical-sized raw staging buffer `raw_src` directly into `raw_dst`.
+    virtual void unpack_saved_state_to(const uint8_t* raw_src, uint8_t* raw_dst) const {
+        if (!raw_src || !raw_dst) return;
+        if (raw_src != raw_dst) copy_parallel(raw_src, raw_dst, card_raw_state_bytes());
+        unpack_saved_state(raw_dst);
+    }
     /// Packs logical FP32 checkpoint buffer `raw_src` into compact device layout `dev_dst` (must support raw_src == dev_dst).
     virtual void pack_load_state(const uint8_t* raw_src, uint8_t* dev_dst) const { (void) raw_src; (void) dev_dst; }
     /// Whether the recurrent layers leave their state after any tokens of a call, and not only after its first

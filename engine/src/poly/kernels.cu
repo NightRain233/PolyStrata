@@ -2,6 +2,7 @@
 // ggml ops it builds.  Where a kernel takes several tokens, blockIdx.y is the token unless it says otherwise.
 #define STRATA_Q81_FASTMATH_DIV 1
 #include "strata/poly/kernels.hpp"
+#include "qwen4_kernels.hpp"
 #include "bell.cuh"
 #include "bell_limits.hpp"
 #include "bf16_wide_gemv.hpp"
@@ -15,6 +16,9 @@
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+#include <cuda_bf16.h>
+#endif
 #include <cuda_runtime.h>
 #if defined(STRATA_USE_HIP)
 #include "hip_prefill_gemm.cuh"
@@ -4148,12 +4152,62 @@ __global__ void gdn_log_gates_kernel(float* __restrict__ alpha, float* __restric
 
 #endif
 
+__device__ __forceinline__ float2 poly_bf16x2_to_f32x2(uint32_t packed) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(__HIPCC__)
+    __nv_bfloat162 b2;
+    memcpy(&b2, &packed, sizeof(b2));
+    return __bfloat1622float2(b2);
+#else
+    return make_float2(__uint_as_float((packed & 0xffffu) << 16),
+                       __uint_as_float(packed & 0xffff0000u));
+#endif
+}
+
+__device__ __forceinline__ uint32_t poly_f32x2_to_bf16x2_rn(float lo, float hi) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(__HIPCC__)
+    const __nv_bfloat162 b2 = __float22bfloat162_rn(make_float2(lo, hi));
+    uint32_t packed;
+    memcpy(&packed, &b2, sizeof(packed));
+    return packed;
+#else
+    return (uint32_t) poly_snap_pack_bf16(lo) | ((uint32_t) poly_snap_pack_bf16(hi) << 16);
+#endif
+}
+
+__device__ __forceinline__ void poly_gdn_load_bf16x4(const uint16_t* col, int lane, float (&c)[4]) {
+    uint2 u;
+    if ((reinterpret_cast<uintptr_t>(col) & 7u) == 0u) {
+        u = reinterpret_cast<const uint2*>(col)[lane];
+    } else {
+        const uint32_t* p32 = reinterpret_cast<const uint32_t*>(col) + 2 * lane;
+        u.x = p32[0];
+        u.y = p32[1];
+    }
+    const float2 f01 = poly_bf16x2_to_f32x2(u.x);
+    const float2 f23 = poly_bf16x2_to_f32x2(u.y);
+    c[0] = f01.x;
+    c[1] = f01.y;
+    c[2] = f23.x;
+    c[3] = f23.y;
+}
+
+__device__ __forceinline__ void poly_gdn_store_bf16x4(uint16_t* col, int lane, const float (&c)[4]) {
+    const uint2 u = make_uint2(poly_f32x2_to_bf16x2_rn(c[0], c[1]), poly_f32x2_to_bf16x2_rn(c[2], c[3]));
+    if ((reinterpret_cast<uintptr_t>(col) & 7u) == 0u) {
+        reinterpret_cast<uint2*>(col)[lane] = u;
+    } else {
+        uint32_t* p32 = reinterpret_cast<uint32_t*>(col) + 2 * lane;
+        p32[0] = u.x;
+        p32[1] = u.y;
+    }
+}
+
 // The state's update, a warp a column: the blocks of a head share its columns among their warps, and a lane holds
 // every 32nd value of its warp's column, so a column is read and written as whole lines and its two sums are a
 // few terms a lane and a sum over the warp.  The block walks the tokens, and no warp waits for another.
 // s[i + dim * j] holds key dimension i of column j.  out gets the output before its norm.  decay and share are
 // what gdn_gates_kernel left.  dim is a multiple of 32.
-template <GdnHeadMap MAP>
+template <GdnHeadMap MAP, bool STATE_BF16 = false>
 __device__ __forceinline__ void gdn_state_body(const float* __restrict__ qkv, const float* __restrict__ decay,
                                                const float* __restrict__ share, float* __restrict__ s,
                                                float* __restrict__ out, int dim, int n_head, int k_heads, int rows,
@@ -4166,6 +4220,36 @@ __device__ __forceinline__ void gdn_state_body(const float* __restrict__ qkv, co
     if (j >= dim) return;   // a whole warp: the last block of a head whose columns do not fill it
     const size_t keys = size_t(dim) * k_heads, d_inner = size_t(dim) * n_head, row_n = 2 * keys + d_inner;
     const size_t mine = (size_t(h) * dim + j) * dim;
+    if constexpr (STATE_BF16) {
+        uint16_t* col_b = reinterpret_cast<uint16_t*>(s) + mine;
+        for (int row = 0; row < rows; ++row) {
+            const float* x = qkv + size_t(row) * row_n;
+            const float* qn = x + size_t(hk) * dim;
+            const float* kn = x + keys + size_t(hk) * dim;
+            const float v = x[2 * keys + size_t(h) * dim + j];
+            const float dc = decay[size_t(row) * n_head + h];
+            float sk = 0.0f;
+            for (int i = lane; i < dim; i += WARP) {
+                const float cv = __uint_as_float((uint32_t) col_b[i] << 16);
+                sk += cv * dc * kn[i];
+            }
+            sk = warp_sum(sk);
+            const float d = (v - sk) * share[size_t(row) * n_head + h];
+            float o = 0.0f;
+            void* m = snap_slot_of(snap, stride, snaps, row, /*snap_fmt=*/0);
+            uint16_t* mh = m ? (static_cast<uint16_t*>(m) + mine) : nullptr;
+            for (int i = lane; i < dim; i += WARP) {
+                const float cv = __uint_as_float((uint32_t) col_b[i] << 16);
+                const float n = cv * dc + kn[i] * d;
+                const uint16_t nb = poly_snap_pack_bf16(n);
+                col_b[i] = nb;
+                if (mh) mh[i] = nb;
+                o += n * qn[i];
+            }
+            o = warp_sum(o);
+            if (lane == 0) out[size_t(row) * d_inner + size_t(h) * dim + j] = o;
+        }
+    } else {
     float* col = s + mine;
     bool ovf = false;
     for (int row = 0; row < rows; ++row) {
@@ -4193,15 +4277,16 @@ __device__ __forceinline__ void gdn_state_body(const float* __restrict__ qkv, co
         if (lane == 0) out[size_t(row) * d_inner + size_t(h) * dim + j] = o;
     }
     if (ovf && snap_ovf) atomicOr(snap_ovf, 1u);
+    }
 }
 
-template <GdnHeadMap MAP>
+template <GdnHeadMap MAP, bool STATE_BF16 = false>
 __global__ void gdn_state_kernel(const float* __restrict__ qkv, const float* __restrict__ decay,
                                  const float* __restrict__ share, float* __restrict__ s, float* __restrict__ out,
                                  int dim, int n_head, int k_heads, int rows, void* __restrict__ snap, size_t stride,
                                  unsigned snaps, int snap_fmt, uint32_t* snap_ovf) {
-    gdn_state_body<MAP>(qkv, decay, share, s, out, dim, n_head, k_heads, rows, snap, stride, snaps, snap_fmt,
-                        snap_ovf);
+    gdn_state_body<MAP, STATE_BF16>(qkv, decay, share, s, out, dim, n_head, k_heads, rows, snap, stride, snaps,
+                                    snap_fmt, snap_ovf);
 }
 
 // gdn_state_kernel with the warp's column in registers, PER values a lane, for the whole walk over the tokens:
@@ -4209,7 +4294,7 @@ __global__ void gdn_state_kernel(const float* __restrict__ qkv, const float* __r
 // token's inputs are read while the token before is computed: a walk that waited for each token's reads took
 // about a microsecond a token, the latency of those reads.  A block is 32 warps, so the bound: without it PER 8
 // took 79 registers a thread on sm_70 and 71 on sm_75, more than a 1024-thread launch can have.
-template <int PER, GdnHeadMap MAP>
+template <int PER, GdnHeadMap MAP, bool STATE_BF16 = false>
 __device__ __forceinline__ void gdn_state_reg_body(const float* __restrict__ qkv, const float* __restrict__ decay,
                                                    const float* __restrict__ share, float* __restrict__ s,
                                                    float* __restrict__ out, int dim, int n_head, int k_heads, int rows,
@@ -4222,8 +4307,104 @@ __device__ __forceinline__ void gdn_state_reg_body(const float* __restrict__ qkv
     if (j >= dim) return;
     const size_t keys = size_t(dim) * k_heads, d_inner = size_t(dim) * n_head, row_n = 2 * keys + d_inner;
     const size_t mine = (size_t(h) * dim + j) * dim;
-    float* col = s + mine;
     float c[PER];
+    if constexpr (STATE_BF16) {
+        uint16_t* col_b = reinterpret_cast<uint16_t*>(s) + mine;
+        if constexpr (PER == 4) {
+            poly_gdn_load_bf16x4(col_b, lane, c);
+            float qa[4], ka[4], va = 0.0f, da = 0.0f, sa = 0.0f;
+            auto fetch = [&](int row, float (&q)[4], float (&kk)[4], float& v, float& dc, float& sh) {
+                const float* x = qkv + size_t(row) * row_n;
+                const float* xq = x + size_t(hk) * dim;
+                const float* xk = x + keys + size_t(hk) * dim;
+                if ((reinterpret_cast<uintptr_t>(xq) & 15u) == 0u && (reinterpret_cast<uintptr_t>(xk) & 15u) == 0u) {
+                    const float4 qv = reinterpret_cast<const float4*>(xq)[lane];
+                    const float4 kv = reinterpret_cast<const float4*>(xk)[lane];
+                    q[0] = qv.x; q[1] = qv.y; q[2] = qv.z; q[3] = qv.w;
+                    kk[0] = kv.x; kk[1] = kv.y; kk[2] = kv.z; kk[3] = kv.w;
+                } else {
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        q[k] = xq[4 * lane + k];
+                        kk[k] = xk[4 * lane + k];
+                    }
+                }
+                v = x[2 * keys + size_t(h) * dim + j];
+                dc = decay[size_t(row) * n_head + h];
+                sh = share[size_t(row) * n_head + h];
+            };
+            if (rows > 0) fetch(0, qa, ka, va, da, sa);
+            for (int row = 0; row < rows; ++row) {
+                float qb[4], kb[4], vb = 0.0f, db = 0.0f, sb = 0.0f;
+                if (row + 1 < rows) fetch(row + 1, qb, kb, vb, db, sb);
+                float sk = 0.0f;
+#pragma unroll
+                for (int k = 0; k < 4; ++k) sk = __fmaf_rn(__fmul_rn(da, c[k]), ka[k], sk);
+                sk = warp_sum(sk);
+                const float d = __fmul_rn(__fsub_rn(va, sk), sa);
+                float o = 0.0f;
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const float n = __fmaf_rn(da, c[k], __fmul_rn(ka[k], d));
+                    c[k] = n;
+                    o = __fmaf_rn(n, qa[k], o);
+                }
+                if (void* m = snap_slot_of(snap, stride, snaps, row, /*snap_fmt=*/0)) {
+                    poly_gdn_store_bf16x4(static_cast<uint16_t*>(m) + mine, lane, c);
+                }
+                o = warp_sum(o);
+                if (lane == 0) out[size_t(row) * d_inner + size_t(h) * dim + j] = o;
+#pragma unroll
+                for (int k = 0; k < 4; ++k) qa[k] = qb[k], ka[k] = kb[k];
+                va = vb, da = db, sa = sb;
+            }
+            poly_gdn_store_bf16x4(col_b, lane, c);
+        } else {
+#pragma unroll
+        for (int k = 0; k < PER; ++k) c[k] = __uint_as_float((uint32_t) col_b[lane + k * WARP] << 16);
+        float qa[PER], ka[PER], va = 0.0f, da = 0.0f, sa = 0.0f;
+        auto fetch = [&](int row, float* q, float* kk, float& v, float& dc, float& sh) {
+            const float* x = qkv + size_t(row) * row_n;
+#pragma unroll
+            for (int k = 0; k < PER; ++k) {
+                q[k] = x[size_t(hk) * dim + lane + k * WARP];
+                kk[k] = x[keys + size_t(hk) * dim + lane + k * WARP];
+            }
+            v = x[2 * keys + size_t(h) * dim + j];
+            dc = decay[size_t(row) * n_head + h];
+            sh = share[size_t(row) * n_head + h];
+        };
+        if (rows > 0) fetch(0, qa, ka, va, da, sa);
+        for (int row = 0; row < rows; ++row) {
+            float qb[PER], kb[PER], vb = 0.0f, db = 0.0f, sb = 0.0f;
+            if (row + 1 < rows) fetch(row + 1, qb, kb, vb, db, sb);
+            float sk = 0.0f;
+#pragma unroll
+            for (int k = 0; k < PER; ++k) sk = __fmaf_rn(__fmul_rn(da, c[k]), ka[k], sk);
+            sk = warp_sum(sk);
+            const float d = __fmul_rn(__fsub_rn(va, sk), sa);
+            float o = 0.0f;
+            void* m = snap_slot_of(snap, stride, snaps, row, /*snap_fmt=*/0);
+            uint16_t* mh = m ? (static_cast<uint16_t*>(m) + mine) : nullptr;
+#pragma unroll
+            for (int k = 0; k < PER; ++k) {
+                const int i = lane + k * WARP;
+                const float n = __fmaf_rn(da, c[k], __fmul_rn(ka[k], d));
+                c[k] = n;
+                if (mh) mh[i] = poly_snap_pack_bf16(n);
+                o = __fmaf_rn(n, qa[k], o);
+            }
+            o = warp_sum(o);
+            if (lane == 0) out[size_t(row) * d_inner + size_t(h) * dim + j] = o;
+#pragma unroll
+            for (int k = 0; k < PER; ++k) qa[k] = qb[k], ka[k] = kb[k];
+            va = vb, da = db, sa = sb;
+        }
+#pragma unroll
+        for (int k = 0; k < PER; ++k) col_b[lane + k * WARP] = poly_snap_pack_bf16(c[k]);
+        }
+    } else {
+    float* col = s + mine;
 #pragma unroll
     for (int k = 0; k < PER; ++k) c[k] = col[lane + k * WARP];
     // a token's inputs: its query and key values of this lane, its value of the column, its decay and share
@@ -4272,15 +4453,16 @@ __device__ __forceinline__ void gdn_state_reg_body(const float* __restrict__ qkv
     if (ovf && snap_ovf) atomicOr(snap_ovf, 1u);
 #pragma unroll
     for (int k = 0; k < PER; ++k) col[lane + k * WARP] = c[k];
+    }
 }
 
-template <int PER, GdnHeadMap MAP>
+template <int PER, GdnHeadMap MAP, bool STATE_BF16 = false>
 __global__ void __launch_bounds__(1024)
 gdn_state_reg_kernel(const float* __restrict__ qkv, const float* __restrict__ decay, const float* __restrict__ share,
                      float* __restrict__ s, float* __restrict__ out, int dim, int n_head, int k_heads, int rows,
                      void* __restrict__ snap, size_t stride, unsigned snaps, int snap_fmt, uint32_t* snap_ovf) {
-    gdn_state_reg_body<PER, MAP>(qkv, decay, share, s, out, dim, n_head, k_heads, rows, snap, stride, snaps, snap_fmt,
-                                 snap_ovf);
+    gdn_state_reg_body<PER, MAP, STATE_BF16>(qkv, decay, share, s, out, dim, n_head, k_heads, rows, snap, stride,
+                                             snaps, snap_fmt, snap_ovf);
 }
 
 // gdn_state_reg_body with NC columns a warp (j .. j + NC - 1 of the same head): their walks are independent and
@@ -4372,7 +4554,7 @@ gdn_state_multi_kernel(const float* __restrict__ qkv, const float* __restrict__ 
 
 // The state's update for each sequence of a step, blockIdx.y the sequence: gdn_state_reg_kernel's code (PER > 0) or
 // gdn_state_kernel's on its rows and state.
-template <int PER, GdnHeadMap MAP>
+template <int PER, GdnHeadMap MAP, bool STATE_BF16 = false>
 __global__ void __launch_bounds__(1024)
 gdn_state_seqs_kernel(const float* __restrict__ qkv, const float* __restrict__ decay, const float* __restrict__ share,
                       const SeqStates seqs, float* __restrict__ out, int dim, int n_head, int k_heads) {
@@ -4385,11 +4567,11 @@ gdn_state_seqs_kernel(const float* __restrict__ qkv, const float* __restrict__ d
     float* o = out + row0 * d_inner;
     const unsigned sn = seqs.snap[k] ? 1u : 0u;
     if constexpr (PER > 0)
-        gdn_state_reg_body<PER, MAP>(q, dc, sh, seqs.state[k], o, dim, n_head, k_heads, seqs.rows[k], seqs.snap[k], 0,
-                                     sn, seqs.snap_fmt, seqs.snap_ovf);
+        gdn_state_reg_body<PER, MAP, STATE_BF16>(q, dc, sh, seqs.state[k], o, dim, n_head, k_heads, seqs.rows[k],
+                                                 seqs.snap[k], 0, sn, seqs.snap_fmt, seqs.snap_ovf);
     else
-        gdn_state_body<MAP>(q, dc, sh, seqs.state[k], o, dim, n_head, k_heads, seqs.rows[k], seqs.snap[k], 0, sn,
-                            seqs.snap_fmt, seqs.snap_ovf);
+        gdn_state_body<MAP, STATE_BF16>(q, dc, sh, seqs.state[k], o, dim, n_head, k_heads, seqs.rows[k], seqs.snap[k],
+                                        0, sn, seqs.snap_fmt, seqs.snap_ovf);
 }
 
 // One block a token and value head: the output's norm, its weights and the gate.
@@ -6854,7 +7036,7 @@ bool gdn_mma_step_sigmoid(float* qkv, float* alpha, float* beta, const float* dt
 }
 #endif
 
-template <bool SIGMOID, GdnHeadMap MAP>
+template <bool SIGMOID, GdnHeadMap MAP, bool STATE_BF16 = false>
 static void gdn_step_impl(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s,
                           const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows,
                           float norm_eps, void* stream, void* snap, size_t stride, unsigned snaps, int snap_fmt,
@@ -6873,21 +7055,21 @@ static void gdn_step_impl(float* qkv, float* alpha, float* beta, const float* dt
     const int blocks = n_head * ((dim + columns - 1) / columns), threads = columns * WARP;
     const unsigned sn = snap ? snaps : 0u;
     switch (dim / WARP) {
-    case 1: gdn_state_reg_kernel<1, MAP><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads,
+    case 1: gdn_state_reg_kernel<1, MAP, STATE_BF16><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads,
                                                                           rows, snap, stride, sn, snap_fmt, snap_ovf); break;
-    case 2: gdn_state_reg_kernel<2, MAP><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads,
+    case 2: gdn_state_reg_kernel<2, MAP, STATE_BF16><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads,
                                                                           rows, snap, stride, sn, snap_fmt, snap_ovf); break;
     case 4:
-        if (pairs && dim % 16 == 0 && (snap_fmt == 0 || !snap || !sn)) {
+        if (!STATE_BF16 && pairs && dim % 16 == 0 && (snap_fmt == 0 || !snap || !sn)) {
             gdn_state_multi_kernel<4, 2, MAP><<<n_head * (dim / 16), 8 * WARP, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head,
                                                                                           k_heads, rows, static_cast<float*>(snap), stride, sn);
             break;
         }
-        gdn_state_reg_kernel<4, MAP><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads,
+        gdn_state_reg_kernel<4, MAP, STATE_BF16><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads,
                                                                           rows, snap, stride, sn, snap_fmt, snap_ovf); break;
-    case 8: gdn_state_reg_kernel<8, MAP><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads,
+    case 8: gdn_state_reg_kernel<8, MAP, STATE_BF16><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads,
                                                                           rows, snap, stride, sn, snap_fmt, snap_ovf); break;
-    default: gdn_state_kernel<MAP><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads, rows,
+    default: gdn_state_kernel<MAP, STATE_BF16><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads, rows,
                                                                   snap, stride, sn, snap_fmt, snap_ovf);
     }
     gdn_out_kernel<SIGMOID><<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps);
@@ -6905,6 +7087,16 @@ void gdn_step_sigmoid(float* qkv, float* alpha, float* beta, const float* dt, co
                       void* stream, void* snap, size_t stride, unsigned snaps, int snap_fmt, uint32_t* snap_ovf) {
     gdn_step_impl<true, GdnHeadMap::modulo>(qkv, alpha, beta, dt, a, s, z, o_norm, out, dim, n_head, k_heads, rows,
                                             norm_eps, stream, snap, stride, snaps, snap_fmt, snap_ovf);
+}
+
+void cuda_gdn_step_sigmoid_bf16(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s,
+                                const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads,
+                                int rows, float norm_eps, void* stream, void* snap, size_t stride, unsigned snaps,
+                                int snap_fmt, uint32_t* snap_ovf) {
+    if (snap && snaps && snap_fmt != 0)
+        throw std::invalid_argument("cuda_gdn_step_sigmoid_bf16: state_bf16 requires snap_fmt == 0 (compact BF16 layout)");
+    gdn_step_impl<true, GdnHeadMap::modulo, true>(qkv, alpha, beta, dt, a, s, z, o_norm, out, dim, n_head, k_heads,
+                                                  rows, norm_eps, stream, snap, stride, snaps, snap_fmt, snap_ovf);
 }
 
 // gdn_step() with the architecture's head map (gdn_head_map.hpp).  Qwen35's own map is the modulo, so its calls
@@ -6934,7 +7126,7 @@ void conv4_silu_seqs(const float* x, const SeqStates& seqs, const float* w, floa
     conv4_silu_seqs_kernel<<<dim3(grid(channels, 256), seqs.n), 256, 0, cs(stream)>>>(x, seqs, w, out, channels);
 }
 
-template <bool SIGMOID, GdnHeadMap MAP>
+template <bool SIGMOID, GdnHeadMap MAP, bool STATE_BF16 = false>
 static void gdn_step_seqs_impl(float* qkv, float* alpha, float* beta, const float* dt, const float* a,
                                const SeqStates& seqs, const float* z, const float* o_norm, float* out, int dim,
                                int n_head, int k_heads, int rows, float norm_eps, void* stream) {
@@ -6947,11 +7139,11 @@ static void gdn_step_seqs_impl(float* qkv, float* alpha, float* beta, const floa
     const dim3 blocks(unsigned(n_head * ((dim + columns - 1) / columns)), unsigned(seqs.n));
     const int threads = columns * WARP;
     switch (dim / WARP) {
-    case 1: gdn_state_seqs_kernel<1, MAP><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, seqs, out, dim, n_head, k_heads); break;
-    case 2: gdn_state_seqs_kernel<2, MAP><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, seqs, out, dim, n_head, k_heads); break;
-    case 4: gdn_state_seqs_kernel<4, MAP><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, seqs, out, dim, n_head, k_heads); break;
-    case 8: gdn_state_seqs_kernel<8, MAP><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, seqs, out, dim, n_head, k_heads); break;
-    default: gdn_state_seqs_kernel<0, MAP><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, seqs, out, dim, n_head, k_heads);
+    case 1: gdn_state_seqs_kernel<1, MAP, STATE_BF16><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, seqs, out, dim, n_head, k_heads); break;
+    case 2: gdn_state_seqs_kernel<2, MAP, STATE_BF16><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, seqs, out, dim, n_head, k_heads); break;
+    case 4: gdn_state_seqs_kernel<4, MAP, STATE_BF16><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, seqs, out, dim, n_head, k_heads); break;
+    case 8: gdn_state_seqs_kernel<8, MAP, STATE_BF16><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, seqs, out, dim, n_head, k_heads); break;
+    default: gdn_state_seqs_kernel<0, MAP, STATE_BF16><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, seqs, out, dim, n_head, k_heads);
     }
     gdn_out_kernel<SIGMOID><<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps);
 }
@@ -6968,6 +7160,20 @@ void gdn_step_seqs_sigmoid(float* qkv, float* alpha, float* beta, const float* d
                            int n_head, int k_heads, int rows, float norm_eps, void* stream) {
     gdn_step_seqs_impl<true, GdnHeadMap::modulo>(qkv, alpha, beta, dt, a, seqs, z, o_norm, out, dim, n_head, k_heads,
                                                  rows, norm_eps, stream);
+}
+
+void cuda_gdn_step_seqs_sigmoid_bf16(float* qkv, float* alpha, float* beta, const float* dt, const float* a,
+                                     const SeqStates& seqs, const float* z, const float* o_norm, float* out, int dim,
+                                     int n_head, int k_heads, int rows, float norm_eps, void* stream) {
+    if (seqs.snap_fmt != 0) {
+        for (int k = 0; k < seqs.n && k < SeqStates::kMax; ++k) {
+            if (seqs.snap[k] != nullptr)
+                throw std::invalid_argument(
+                    "cuda_gdn_step_seqs_sigmoid_bf16: state_bf16 requires snap_fmt == 0 (compact BF16 layout)");
+        }
+    }
+    gdn_step_seqs_impl<true, GdnHeadMap::modulo, true>(qkv, alpha, beta, dt, a, seqs, z, o_norm, out, dim, n_head,
+                                                       k_heads, rows, norm_eps, stream);
 }
 
 // gdn_step_seqs() with the architecture's head map (gdn_head_map.hpp), as gdn_step_mapped() is to gdn_step().

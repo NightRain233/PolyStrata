@@ -596,6 +596,8 @@ void q4_gdn_decode_fused(const float* qkv_gate, const float* beta_alpha, const f
                          , bool state_bf16 = false
 #elif defined(STRATA_USE_HIP) || defined(__HIPCC__)
                          , unsigned* pair_cnt = nullptr
+#elif !defined(STRATA_GPU_SYCL)
+                         , bool state_bf16 = false
 #endif
 );
 
@@ -606,7 +608,7 @@ void q4_gdn_decode_fused_ro(const float* qkv_gate, const float* beta_alpha, cons
                             const float* dt, const float* a, const float* state, const float* o_norm,
                             float* out, void* out_xq, int s_dim, int v_heads, int k_heads, int rows,
                             float eps, void* stream
-#if defined(STRATA_GPU_METAL)
+#if !defined(STRATA_GPU_SYCL)
                             , bool state_bf16 = false
 #endif
 );
@@ -616,7 +618,7 @@ void q4_gdn_decode_fused_ro(const float* qkv_gate, const float* beta_alpha, cons
 void q4_gdn_commit_all_layers(const Q4GdnRoLayer* d_layers, int n_layers,
                               int s_dim, int v_heads, int k_heads, int n_keep,
                               const Q4CommitPath* path, void* stream
-#if defined(STRATA_GPU_METAL)
+#if !defined(STRATA_GPU_SYCL)
                               , bool state_bf16 = false
 #endif
 );
@@ -627,11 +629,8 @@ void q4_gdn_decode_fused_ro_tree(const float* qkv_gate, const float* beta_alpha,
                                  const float* past, float* ro_raw_qkv, float* ro_qkv, float* ro_alpha, float* ro_beta,
                                  const float* dt, const float* a, const float* state, const float* o_norm,
                                  float* out, void* out_xq, const PolyTreeSpec* d_tree,
-                                 int s_dim, int v_heads, int k_heads, int rows, float eps, void* stream
-#if defined(STRATA_GPU_METAL)
-                                 , bool state_bf16 = false
-#endif
-);
+                                 int s_dim, int v_heads, int k_heads, int rows, float eps, void* stream,
+                                 bool state_bf16 = false);
 #endif
 
 #if defined(STRATA_GPU_METAL)
@@ -673,7 +672,27 @@ void q4_gdn_decode_fused_seqs(const float* qkv_gate, const float* beta_alpha, co
                               const SeqStates& seqs_conv, float* qkv_tmp, float* alpha_tmp, float* beta_tmp,
                               const float* dt, const float* a, const SeqStates& seqs_gdn, const float* o_norm,
                               float* out, void* out_xq, int s_dim, int v_heads, int k_heads, int rows,
-                              float eps, void* stream);
+                              float eps, void* stream
+#if !defined(STRATA_GPU_SYCL)
+                              , bool state_bf16 = false
+#endif
+);
+
+#if !defined(STRATA_GPU_SYCL)
+/// Vectorized BF16 <-> FP32 conversion for opt-in CUDA BF16 GDN recurrent state (S.s).
+void q4_bf16_to_f32(const void* src_bf16, float* dst_f32, size_t n, void* stream);
+void q4_f32_to_bf16(const float* src_f32, void* dst_bf16, size_t n, void* stream);
+
+/// Opt-in BF16 recurrent state (`S.s` stored as BF16, FP32 compute) variants of CUDA GDN fallback step kernels.
+void cuda_gdn_step_sigmoid_bf16(float* qkv, float* alpha, float* beta, const float* dt, const float* a,
+                                float* s, const float* z, const float* o_norm, float* out,
+                                int dim, int n_head, int k_heads, int rows, float norm_eps, void* stream,
+                                void* snap = nullptr, size_t stride = 0, unsigned snaps = 0,
+                                int snap_fmt = 0, uint32_t* snap_ovf = nullptr);
+void cuda_gdn_step_seqs_sigmoid_bf16(float* qkv, float* alpha, float* beta, const float* dt, const float* a,
+                                     const SeqStates& seqs, const float* z, const float* o_norm, float* out,
+                                     int dim, int n_head, int k_heads, int rows, float norm_eps, void* stream);
+#endif
 #endif
 
 #if defined(STRATA_GPU_METAL)
@@ -1542,7 +1561,7 @@ void q4_gdn_decode_fused_seqs(const float* qkv_gate, const float* beta_alpha, co
                               const Q4GdnSegs& segs, float* qkv_tmp, float* alpha_tmp, float* beta_tmp,
                               const float* dt, const float* a, const float* o_norm,
                               float* out, void* out_xq, int s_dim, int v_heads, int k_heads, int total_rows,
-                              float eps, void* stream);
+                              float eps, void* stream, bool state_bf16 = false);
 
 /// Per-layer read-only stash descriptor for multi-slot batch speculative verify (Engine::step_batch).
 struct Q4BatchGdnRoLayer {
@@ -1575,11 +1594,11 @@ void q4_gdn_decode_fused_seqs_ro(const float* qkv_gate, const float* beta_alpha,
                                  const Q4GdnSegs& segs, float* ro_raw_qkv, float* ro_qkv, float* ro_alpha,
                                  float* ro_beta, const float* dt, const float* a, const float* o_norm,
                                  float* out, void* out_xq, int s_dim, int v_heads, int k_heads, int total_rows,
-                                 float eps, void* stream);
+                                 float eps, void* stream, bool state_bf16 = false);
 
 /// Single-launch commit of ALL GDN layers across ALL batch segments with exact per-segment keep[sg] (0 = no-op).
 void q4_gdn_commit_segs_all_layers(const Q4BatchGdnRoLayer* d_layers, int n_layers, const Q4BatchCommitSegs& segs,
-                                   int s_dim, int v_heads, int k_heads, void* stream);
+                                   int s_dim, int v_heads, int k_heads, void* stream, bool state_bf16 = false);
 
 /// Read-only multi-sequence PLE dilated causal conv + SiLU + residual add (never mutates per-slot ple_hist).
 void q4_ple_conv_res_segs_ro(const float* conv_in, const float* gated, const float* w_conv, const SeqStates& seqs,

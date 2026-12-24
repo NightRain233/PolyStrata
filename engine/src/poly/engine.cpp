@@ -17877,7 +17877,7 @@ void Engine::alloc() {
     }
     if (compact_gdn_state_bf16() && snap_dtype_ != SnapDtype::kF32) {
         std::fprintf(stderr,
-                     "strata-poly: --snap-dtype %s is not used with STRATA_METAL_GDN_STATE_BF16=1; using f32 (compact BF16 layout)\n",
+                     "strata-poly: --snap-dtype %s is not used with compact BF16 GDN state; using f32 (compact BF16 layout)\n",
                      snap_dtype_ == SnapDtype::kFP16 ? "fp16" : "bf16");
         snap_dtype_ = SnapDtype::kF32;
     }
@@ -18644,8 +18644,16 @@ void Engine::save_state(uint8_t* dst) {
         if (runs(il)) save_layer(il, pos_, h_state_);
     save_last(h_state_);
     sync_st("save state");
-    if (compact_gdn_state_bf16()) unpack_saved_state(h_state_);
-    pack_card_state(h_state_, dst);
+    if (compact_gdn_state_bf16()) {
+        if (!checkpoint_packed()) {
+            unpack_saved_state_to(h_state_, dst);
+        } else {
+            unpack_saved_state(h_state_);
+            pack_card_state(h_state_, dst);
+        }
+    } else {
+        pack_card_state(h_state_, dst);
+    }
     on_state_saved(dst, card_state_bytes(), pos_);
     if (next_) next_->save_state(dst + card_state_bytes());
 }
@@ -18665,8 +18673,8 @@ void Engine::save_raw_state(uint8_t* dst) {
         if (runs(il)) save_layer(il, pos_, h_state_);
     save_last(h_state_);
     sync_st("save state");
-    if (compact_gdn_state_bf16()) unpack_saved_state(h_state_);
-    state_out(h_state_, dst);
+    if (compact_gdn_state_bf16()) unpack_saved_state_to(h_state_, dst);
+    else state_out(h_state_, dst);
     if (next_) next_->save_raw_state(dst + raw_bytes);
 }
 
@@ -36128,8 +36136,8 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         uint8_t* stage_to = nullptr;
         const std::function<void()> state_copy = [&] {
             ck(cudaEventSynchronize((cudaEvent_t) ev_saved_), "read");
-            if (compact_gdn_state_bf16()) unpack_saved_state(stage);
-            state_out(stage, stage_to);
+            if (compact_gdn_state_bf16()) unpack_saved_state_to(stage, stage_to);
+            else state_out(stage, stage_to);
         };
         struct Settle {   // the copy is done before the checkpoint is anyone's, however the read ends
             Aside* a;
@@ -36213,8 +36221,8 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                         settle.on = true;
                     } else {
                         sync_st("in-pass read mark");
-                        if (compact_gdn_state_bf16()) unpack_saved_state(h_state_);
-                        state_out(h_state_, stage_to);
+                        if (compact_gdn_state_bf16()) unpack_saved_state_to(h_state_, stage_to);
+                        else state_out(h_state_, stage_to);
                     }
                 }
             }
@@ -36956,8 +36964,8 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         sync_st("read");
         for (int m = 0; m < n_marks; ++m) {
             if (staged[(size_t) m]) {
-                if (compact_gdn_state_bf16()) unpack_saved_state(staged[(size_t) m]);
-                state_out(staged[(size_t) m], marks[m].state);
+                if (compact_gdn_state_bf16()) unpack_saved_state_to(staged[(size_t) m], marks[m].state);
+                else state_out(staged[(size_t) m], marks[m].state);
             } else if (marks[m].state && compact_gdn_state_bf16()) {
                 unpack_saved_state(marks[m].state);
             }
@@ -37118,8 +37126,8 @@ bool Engine::read_groups(const Mark* marks, int n_marks, const std::function<boo
         sync_st("read");
         for (int m = 0; m < n_marks; ++m) {
             if (staged[(size_t) m]) {
-                if (compact_gdn_state_bf16()) unpack_saved_state(staged[(size_t) m]);
-                state_out(staged[(size_t) m], marks[m].state);
+                if (compact_gdn_state_bf16()) unpack_saved_state_to(staged[(size_t) m], marks[m].state);
+                else state_out(staged[(size_t) m], marks[m].state);
             } else if (marks[m].state && compact_gdn_state_bf16()) {
                 unpack_saved_state(marks[m].state);
             }
