@@ -51544,6 +51544,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_PLE_WIN_STRIDE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 5690,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in Qwen4 PLE global-prefetch window stride on non-Metal backends (0/unset=off, byte-identical to read_rows_; positive integer clamped to [kStageRows, read_rows_]; 'auto' aligns to STRATA_POLY_CUDA_AGG_WIN_OUTER when STRATA_POLY_CUDA_MOE_AGG=1 is active). Enables cross-window prompt hot-cache and async next-window prefetch on long prompts.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_POST_CACHE_BUDGET",
    "backends": [
     "cuda-hip"
