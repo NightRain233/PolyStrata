@@ -84,6 +84,13 @@ public:
                   int type2, const void* w2, float scale2, int n_out2,
                   int n_in, const float* x, float* y1, float* y2, int n, void* stream);
 
+    /// Fused 2-segment raw Q8_0 prefill GEMM sharing one quantized activation plane, allowing narrow
+    /// segments (`n_out1 >= 1`, `n_out2 >= 1`, e.g. unmerged gated-residual down + inject).
+    /// Returns false without modifying `y1`/`y2` if unsupported or VRAM headroom is insufficient.
+    bool mul_q8_0_pair(const void* w1, float scale1, int n_out1,
+                       const void* w2, float scale2, int n_out2,
+                       int n_in, const float* x, float* y1, float* y2, int n, void* stream);
+
     /// Fused 1..3 q8_planes prefill GEMM sharing one quantized activation plane (e.g. Q/K/V or QKV_gate + beta_alpha).
     bool mul_q8_planes_multi(const void* const* ws, const float* scales, const int* n_outs, float* const* ys,
                              int n_seg, int n_in, const float* x, int n, void* stream);
