@@ -1619,16 +1619,8 @@ protected:
     /// A read's tokens, all of them, before its first call (read(), one sequence at pos_): an architecture may start
     /// fetching what the calls will need of them.
     virtual void read_begins(const int32_t* tokens, int n) { (void) tokens; (void) n; }
-    /// Optional hook called by copy_seq() / copy_seq_many() immediately before copying `state_` from `from` to `to`.
-    virtual void on_before_copy_seq(int from, int to) { (void) from; (void) to; }
     /// Optional hook called by copy_seq() to duplicate any architecture-private per-sequence host state.
     virtual void on_copy_seq(int from, int to) { (void) from; (void) to; }
-    /// Optional hook to disable whole-graph capture/replay inside step_windows() (e.g. while lazy commits are active).
-    virtual bool disable_step_windows_graph() const { return false; }
-    /// Optional hook called at the start of eval() immediately before try_eval_full_graph().
-    virtual void on_before_eval() {}
-    /// Optional hook called inside burst_window() immediately before save_snap().
-    virtual void on_before_burst_window() {}
     /// Called after hold() switches bound_ from `prev` to `next` (prev != next).
     virtual void on_bind(int prev, int next) { (void) prev; (void) next; }
     /// Promise the paged cold pool the blocks that appending tokens[i] tokens to seqs[i] may take, before any
