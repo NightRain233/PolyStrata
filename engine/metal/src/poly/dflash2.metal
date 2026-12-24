@@ -3583,7 +3583,7 @@ kernel void df2_select_tree16_fast_kernel(constant Df2Args& a [[buffer(0)]],
                 if (tid == 0u) {
                     int pick = bj;
                     if (draw_temp > 0.0f) {
-                        pick = df2_stochastic_pick(i, bj, max_v, draw_temp, sc, tok, draw_meta, out_q_ids, out_q_p);
+                        pick = df2_stochastic_pick(i, bj, bv, draw_temp, sc, tok, draw_meta, out_q_ids, out_q_p);
                     }
                     const int tk = tok[i * kTopK + pick];
                     out_tok[i] = tk;

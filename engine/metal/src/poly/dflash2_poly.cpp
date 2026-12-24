@@ -10162,7 +10162,8 @@ void dispatch_df2_select_tree16_fast_test(
     const void* pred_cb, const void* succ_cb, const int32_t* anchor_tok,
     int32_t* out_tok, float* out_prob, PolyTreeSpec16* out_tree16, int64_t vocab_size,
     int rank, int rows, int max_width, int target_nodes,
-    float out_mult, float softcap, float tree_temp, float depth_decay, void* stream) {
+    float out_mult, float softcap, float tree_temp, float depth_decay, void* stream,
+    const int32_t* draw_meta, int32_t* out_q_ids, float* out_q_p) {
     if (rank != 256)
         throw std::invalid_argument("dispatch_df2_select_tree16_fast_test: requires rank == 256");
     if (rows < 0 || rows > 7)
@@ -10178,6 +10179,9 @@ void dispatch_df2_select_tree16_fast_test(
     a.p[6] = out_tok;
     a.p[7] = out_prob;
     a.p[8] = out_tree16;
+    a.p[9] = draw_meta;
+    a.p[10] = out_q_ids;
+    a.p[11] = out_q_p;
     a.i64[0] = vocab_size;
     a.n[0] = rank;
     a.n[1] = rows;
@@ -10190,18 +10194,21 @@ void dispatch_df2_select_tree16_fast_test(
 
     const size_t cb_b = codebook_q4 ? size_t(vocab_size) * size_t(rank >> 5) * 18u
                                     : size_t(vocab_size) * size_t(rank) * 2u;
-    const gpu::metal::Access modes[9] = {
+    const size_t q_bytes = size_t(DFlash2Drafter::kMaxDrafts) * size_t(DFlash2Drafter::kTopK) * 4u;
+    const gpu::metal::Access modes[12] = {
         gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
         gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
-        gpu::metal::Access::W, gpu::metal::Access::W, gpu::metal::Access::W};
-    const size_t sizes[9] = {
+        gpu::metal::Access::W, gpu::metal::Access::W, gpu::metal::Access::W,
+        gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::W};
+    const size_t sizes[12] = {
         size_t(std::max(rows, 1)) * size_t(rank) * 4u,
         size_t(std::max(rows, 1)) * size_t(DFlash2Drafter::kTopK) * 4u,
         size_t(std::max(rows, 1)) * size_t(DFlash2Drafter::kTopK) * 4u,
-        cb_b, cb_b, 4u, 64u, 64u, out_tree16 ? sizeof(PolyTreeSpec16) : 0u};
+        cb_b, cb_b, 4u, 64u, 64u, out_tree16 ? sizeof(PolyTreeSpec16) : 0u,
+        draw_meta ? 20u : 0u, out_q_ids ? q_bytes : 0u, out_q_p ? q_bytes : 0u};
     run_df2(codebook_q4 ? "df2_select_tree16_fast_q4" : "df2_select_tree16_fast_bf16",
             a, stream, {1u, 1u, 1u}, 256u,
-            {a.p, out_tree16 ? 9u : 8u, true, nullptr, modes, sizes});
+            {a.p, 12u, true, nullptr, modes, sizes});
 }
 
 }  // namespace metal_detail
