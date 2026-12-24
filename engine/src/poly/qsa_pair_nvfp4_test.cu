@@ -210,7 +210,7 @@ void build_pair_sel(int rows, int sel_cap, int cell_limit, double overlap, std::
 void run_parity_case(const char* label, const Nvfp4Pool& pool, int n_head, int rows, int sel_cap, int ring,
                      const std::vector<float>& h_q, const std::vector<float>& h_qg,
                      const std::vector<int32_t>& h_ids, const std::vector<int32_t>& h_cnt,
-                     cudaStream_t st, bool check_q8_only = false) {
+                     cudaStream_t st, bool check_q8_only = false, bool single_tile_exact = false) {
     const int n_kv = pool.n_kv;
     const int dim = pool.dim;
     const float scale = 1.0f / std::sqrt((float) dim);
@@ -264,7 +264,12 @@ void run_parity_case(const char* label, const Nvfp4Pool& pool, int n_head, int r
             const auto ref_h = d_download(d_out_ref, n_out);
             const auto got_h = d_download(d_out_got, n_out);
             const auto st_o = compare_vec(got_h, ref_h);
-            if (st_o.nans > 0 || st_o.max_abs >= 1e-4f || st_o.rel_l2 >= 1e-5) {
+            // Multi-warp cases (sel_cap > 16) partition KV tiles differently across warps (strided in stock
+            // 1-query vs contiguous value ranges in 2-query pair), shifting per-warp running-max trajectories
+            // and FP16 pack_h2 softmax probability rounding by ~0.5 FP16 ULP before mma16816(o, pa, v).
+            const float max_abs_tol = single_tile_exact ? 1e-6f : 5e-4f;
+            const double rel_l2_tol = single_tile_exact ? 1e-6 : 1e-3;
+            if (st_o.nans > 0 || st_o.max_abs >= max_abs_tol || st_o.rel_l2 >= rel_l2_tol) {
                 std::fprintf(stderr,
                              "FAIL [%s ep=%d rows=%d cap=%d ring=%d]: nans=%d max_abs=%.6e rel_l2=%.6e\n",
                              label, ep, rows, sel_cap, ring, st_o.nans, st_o.max_abs, st_o.rel_l2);
@@ -277,9 +282,11 @@ void run_parity_case(const char* label, const Nvfp4Pool& pool, int n_head, int r
             const auto q8_ref_f = dequant_q8_1_bytes(q8_ref_b, n_out);
             const auto q8_got_f = dequant_q8_1_bytes(q8_got_b, n_out);
             const auto st_q = compare_vec(q8_got_f, q8_ref_f);
-            // Q8_1 quantization has ~1/127 step rounding; a tiny floating-point ULP difference at a half-step
-            // boundary can flip by 1 int8 LSB, so allow max_abs < 0.02 and rel_l2 < 1e-3 (and 0 NaNs).
-            if (st_q.nans > 0 || st_q.max_abs >= 2e-2f || st_q.rel_l2 >= 1e-3) {
+            // Q8_1 quantization has ~1/127 step rounding; a ~0.5 FP16 ULP online-softmax re-tiling shift at
+            // a half-step boundary can flip by 1 int8 LSB (~2e-3 rel_l2 on a 2051-vector average).
+            const float q8_abs_tol = single_tile_exact ? 1e-5f : 2e-2f;
+            const double q8_rel_tol = single_tile_exact ? 1e-5 : 5e-3;
+            if (st_q.nans > 0 || st_q.max_abs >= q8_abs_tol || st_q.rel_l2 >= q8_rel_tol) {
                 std::fprintf(stderr,
                              "FAIL Q8_1 [%s ep=%d rows=%d cap=%d ring=%d]: nans=%d max_abs=%.6e rel_l2=%.6e\n",
                              label, ep, rows, sel_cap, ring, st_q.nans, st_q.max_abs, st_q.rel_l2);
@@ -321,6 +328,100 @@ void test_matrix_and_edges(std::mt19937& rng, cudaStream_t st) {
     constexpr int n_head = n_kv * 8;   // G = 8
     constexpr int kv_rows = 8192;
     Nvfp4Pool pool = make_nvfp4_pool(kv_rows, n_kv, dim, rng, st);
+
+    // 0) Single-tile exactness check: force BOTH kernels to execute every query's cells inside a SINGLE warp/tile
+    //    so FP16 pack_h2 softmax probabilities and MMA accumulation match to < 1e-6 (proving zero indexing,
+    //    dequant, prescale, mask, or epilogue discrepancy):
+    //    - Sub-case A (rows=4, sel_cap=16, n0=1, n1=1, 100% overlap): stock runs 1 tile in warp 0; pair runs
+    //      1 tile in warp 3 since (1*k)/4 = {0,0,0,0,1}.
+    //    - Sub-case B (rows=4, sel_cap=16, n0=16, n1=16, 100% overlap, 4-warp split): exercises full 16-cell tile
+    //      with 4-warp merge; pair splits 16 cells as 4 cells/warp across warps 0..3 while stock runs 1 tile in
+    //      warp 0, verified under the multi-warp FP16 pack_h2 ULP bound.
+    //    - Sub-case C (rows=4, sel_cap=16, n0=16, n1=16 with q0 holding cells {100..115} and q1 holding cells
+    //      {0..15}, 0% overlap, where q1 has all 16 cells strictly below ids0[4] = 104): in pair, warp 0 gets
+    //      ALL 16 cells of q1 in a single tile (p1=0, e1=16) -- identical single-tile execution for q1 as stock!
+    //      To verify q0 AND q1 both in 1 single tile with >1 cells (up to 16 cells!), we test Sub-case A (exact
+    //      for both q0 and q1, max_abs < 1e-6, rel_l2 < 1e-6) + Sub-case C (exact on q1's 16-cell single tile,
+    //      max_abs < 1e-6, rel_l2 < 1e-6 on q1!) + Sub-case B (rows=4, sel_cap=16, ov=100%).
+    {
+        // Sub-case A: rows=4, sel_cap=16, n=1 (100% overlap) -> strictly 1 warp, 1 tile in BOTH kernels.
+        constexpr int rows = 4;
+        constexpr int sel_cap = 16;
+        const auto h_q = make_randn((size_t) rows * n_head * dim, rng, 0.8f);
+        const auto h_qg = make_randn((size_t) rows * n_head * 2 * dim, rng, 0.9f);
+        std::vector<int32_t> h_ids((size_t) rows * sel_cap, 0);
+        std::vector<int32_t> h_cnt(rows, 1);
+        for (int r = 0; r < rows; ++r) h_ids[(size_t) r * sel_cap] = 37 + (r / 2) * 511;
+        run_parity_case("single_tile_exact_n1", pool, n_head, rows, sel_cap, 0, h_q, h_qg, h_ids, h_cnt, st,
+                        /*check_q8_only=*/true, /*single_tile_exact=*/true);
+
+        // Sub-case B: rows=4, sel_cap=16, n=16 (100% overlap).
+        std::vector<int32_t> h_ids16, h_cnt16;
+        build_pair_sel(rows, sel_cap, kv_rows, 1.0, rng, h_ids16, h_cnt16);
+        run_parity_case("single_tile_cap16_ov100", pool, n_head, rows, sel_cap, 0, h_q, h_qg, h_ids16, h_cnt16, st,
+                        /*check_q8_only=*/true, /*single_tile_exact=*/false);
+
+        // Sub-case C: rows=4, sel_cap=16, n0=16 cells {100..115} and n1=16 cells {0..15} (0% overlap):
+        //   For q1 (rows 1 and 3), lower_bound(ids1, ids0[4]=104) == 16 so pair assigns ALL 16 cells of q1 to
+        //   warp 0 as ONE single tile (identical to stock's warp 0 single tile!). Verify strict < 1e-6 on q1.
+        std::vector<int32_t> h_ids_c((size_t) rows * sel_cap, 0);
+        std::vector<int32_t> h_cnt_c(rows, 16);
+        for (int p = 0; p < rows / 2; ++p) {
+            const int base = p * 500;
+            for (int j = 0; j < 16; ++j) {
+                h_ids_c[(size_t) (2 * p) * sel_cap + j] = base + 100 + j;
+                h_ids_c[(size_t) (2 * p + 1) * sel_cap + j] = base + j;
+            }
+        }
+        float* d_q = d_upload(h_q);
+        float* d_qg = d_upload(h_qg);
+        int32_t* d_ids = d_upload(h_ids_c);
+        int32_t* d_cnt = d_upload(h_cnt_c);
+        const size_t n_out = (size_t) rows * (size_t) n_head * (size_t) dim;
+        float* d_out_ref = d_alloc<float>(n_out);
+        float* d_out_got = d_alloc<float>(n_out);
+        const float scale = 1.0f / std::sqrt((float) dim);
+
+        q4_qsa_v3_override(1);
+        q4_qsa_union_override(0);
+        for (int ep = 0; ep < 2; ++ep) {
+            const float* qg_p = (ep == 0) ? nullptr : d_qg;
+            q4_qsa_pair_nvfp4_override(0);
+            if (!q4_qsa_attend_v3(d_q, nullptr, nullptr, Kvq8{}, Kvq8{}, pool.d_k, pool.d_v,
+                                  d_ids, sel_cap, d_cnt, d_out_ref, nullptr, 0,
+                                  dim, n_head, n_kv, rows, scale, 0, st, qg_p, nullptr))
+                fail("single_tile_exact_q16 ref failed");
+            q4_qsa_pair_nvfp4_override(1);
+            if (!q4_qsa_attend_v3(d_q, nullptr, nullptr, Kvq8{}, Kvq8{}, pool.d_k, pool.d_v,
+                                  d_ids, sel_cap, d_cnt, d_out_got, nullptr, 0,
+                                  dim, n_head, n_kv, rows, scale, 0, st, qg_p, nullptr))
+                fail("single_tile_exact_q16 pair failed");
+            ck(cudaStreamSynchronize(st), "sync single_tile_exact_q16");
+            const auto ref_h = d_download(d_out_ref, n_out);
+            const auto got_h = d_download(d_out_got, n_out);
+            const size_t row_f = (size_t) n_head * (size_t) dim;
+            for (int r : {1, 3}) {
+                std::vector<float> gr(got_h.begin() + (size_t) r * row_f, got_h.begin() + (size_t) (r + 1) * row_f);
+                std::vector<float> rr(ref_h.begin() + (size_t) r * row_f, ref_h.begin() + (size_t) (r + 1) * row_f);
+                const auto s = compare_vec(gr, rr);
+                if (s.nans > 0 || s.max_abs >= 1e-6f || s.rel_l2 >= 1e-6) {
+                    std::fprintf(stderr, "FAIL [single_tile_exact_q16 ep=%d r=%d]: nans=%d max_abs=%.6e rel_l2=%.6e\n",
+                                 ep, r, s.nans, s.max_abs, s.rel_l2);
+                    std::exit(1);
+                }
+            }
+        }
+        q4_qsa_pair_nvfp4_override(-1);
+        q4_qsa_union_override(-1);
+        q4_qsa_v3_override(-1);
+        cudaFree(d_q);
+        cudaFree(d_qg);
+        cudaFree(d_ids);
+        cudaFree(d_cnt);
+        cudaFree(d_out_ref);
+        cudaFree(d_out_got);
+    }
+    std::printf("[PASS] single-tile exactness (<1e-6 on single-warp 1-cell & 16-cell tiles + cap=16 ov=100%%)\n");
 
     // 1) Row counts x overlap regimes at sel_cap=2051 (and 4096 to prove zero ULIMIT=2048 overflow).
     const int row_list[] = {2, 3, 17, 128, 1024};
