@@ -6155,8 +6155,17 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
             for (int t = 0; t < n; ++t) cur[(size_t) t] = image_at(pos_ + t) ? ple_img_ : tokens[t];
             auto& rg = ple_ring_[(size_t) bound_];
 
-            PleWindowJob* cur_w = ple_global_.cur_win.get();
-            PleWindowJob* next_w = ple_global_.next_win.get();
+            auto drain_and_drop_cur = [&]() {
+                if (ple_global_.cur_win) {
+                    if (ple_global_.cur_win->has_ticket) {
+                        std::string drain_err;
+                        (void) ple_reader_->collect(strata::ngram::PleReader::Ticket{ple_global_.cur_win->ticket_id},
+                                                    drain_err);
+                        ple_global_.cur_win->has_ticket = false;
+                    }
+                    ple_global_.cur_win.reset();
+                }
+            };
 
             auto run_single_win = [&](PleWindowJob& w) {
                 std::string err;
@@ -6183,69 +6192,68 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
                 else for (int t = 0; t < n; ++t) dequant_win(t);
             };
 
-            if (cur_w && cur_w->matches_slice(bound_, pos_, cur.data(), n, rg, ple_ngram_)) {
-                run_single_win(*cur_w);
-                used_global_window = true;
-            } else if (next_w && next_w->matches_slice(bound_, pos_, cur.data(), n, rg, ple_ngram_)) {
-                if (ple_global_.cur_win) {
-                    if (ple_global_.cur_win->has_ticket) {
-                        std::string drain_err;
-                        (void) ple_reader_->collect(strata::ngram::PleReader::Ticket{ple_global_.cur_win->ticket_id},
-                                                    drain_err);
-                        ple_global_.cur_win->has_ticket = false;
+            auto run_crossing_wins = [&]() {
+                int done = 0;
+                while (done < n) {
+                    PleWindowJob* w = ple_global_.cur_win.get();
+                    if (!w || pos_ + done < w->p0 || pos_ + done >= w->p1) {
+                        ple_global_reset(/*emit_stats=*/false);
+                        throw std::logic_error("qwen4: PLE global window cursor drifted during boundary crossing");
                     }
-                    ple_global_.cur_win.reset();
-                }
-                ple_global_.cur_win = std::move(ple_global_.next_win);
-                run_single_win(*ple_global_.cur_win);
-                used_global_window = true;
-            } else if (cur_w && next_w && next_w->p0 == cur_w->p1 && pos_ >= cur_w->p0 && pos_ < cur_w->p1 &&
-                       pos_ + n > cur_w->p1 && pos_ + n <= next_w->p1) {
-                const int left_n = (int) (cur_w->p1 - pos_);
-                const int right_n = n - left_n;
-                bool match = cur_w->matches_slice(bound_, pos_, cur.data(), left_n, rg, ple_ngram_) &&
-                             next_w->seq == bound_;
-                for (int t = 0; match && t < right_n; ++t)
-                    match = next_w->tokens[(size_t) t] == cur[(size_t) (left_n + t)];
-                for (int s = 1; match && s < ple_ngram_; ++s) {
-                    const int64_t pp = next_w->p0 - s;
-                    if (pp < 0) continue;
-                    const int32_t actual =
-                        (pp >= pos_) ? cur[(size_t) (pp - pos_)] : rg[(size_t) (pp & (kPleRing - 1))];
-                    match = next_w->prev_ctx[(size_t) (s - 1)] == actual;
-                }
-                if (match) {
                     std::string err;
-                    if (!collect_ple_window(*cur_w, err) || !collect_ple_window(*next_w, err)) {
+                    if (!collect_ple_window(*w, err)) {
                         ple_global_reset(/*emit_stats=*/false);
                         throw std::runtime_error("qwen4: the direct PLE table read failed: " + err);
                     }
-                    const int first_save = std::max(0, n - kPleRing);
-                    for (int t = first_save; t < n; ++t)
-                        rg[(size_t) ((pos_ + t) & (kPleRing - 1))] = cur[(size_t) t];
+                    // Issue the next prompt window immediately once `w` is collected so its I/O runs while we
+                    // dequantize this segment (and across Layers 2..39 after the final segment finishes).
+                    maybe_issue_next_ple_window();
 
-                    const size_t left_off = (size_t) (pos_ - cur_w->p0);
-                    auto dequant_split = [&](int t) {
-                        float* dst = emb_dst + (size_t) t * (size_t) ple_dim_;
-                        const bool is_left = t < left_n;
-                        const PleWindowJob& w = is_left ? *cur_w : *next_w;
-                        const size_t off = is_left ? left_off : 0;
-                        const int local_t = is_left ? t : (t - left_n);
+                    const int seg_n = (int) std::min<int64_t>((int64_t) (n - done), w->p1 - (pos_ + done));
+                    const size_t sub_off = (size_t) ((pos_ + done) - w->p0);
+                    auto dequant_seg = [&](int t) {
+                        float* dst = emb_dst + (size_t) (done + t) * (size_t) ple_dim_;
                         for (int h = 0; h < ple_n_heads_; ++h) {
-                            const uint8_t* src = ple_window_row_ptr(w, ple_global_.hot, ple_row_bytes_, ple_n_heads_,
-                                                                    off, local_t, h);
+                            const uint8_t* src =
+                                ple_window_row_ptr(*w, ple_global_.hot, ple_row_bytes_, ple_n_heads_, sub_off, t, h);
                             type_to_floats(ple_type_, src, dst + (size_t) h * (size_t) ple_head_dim_, ple_head_dim_);
                         }
                     };
-                    if (n >= 4 && gather) gather->run(n, dequant_split);
-                    else for (int t = 0; t < n; ++t) dequant_split(t);
+                    if (seg_n >= 4 && gather) gather->run(seg_n, dequant_seg);
+                    else for (int t = 0; t < seg_n; ++t) dequant_seg(t);
 
-                    ple_global_.cur_win = std::move(ple_global_.next_win);
-                    maybe_issue_next_ple_window();
-                    used_global_window = true;
-                } else {
-                    ple_global_reset(/*emit_stats=*/false);
+                    done += seg_n;
+                    if (done < n) {
+                        if (!ple_global_.next_win) {
+                            ple_global_reset(/*emit_stats=*/false);
+                            throw std::logic_error("qwen4: PLE global next window unavailable during boundary crossing");
+                        }
+                        ple_global_.cur_win = std::move(ple_global_.next_win);
+                    }
                 }
+                const int first_save = std::max(0, n - kPleRing);
+                for (int t = first_save; t < n; ++t)
+                    rg[(size_t) ((pos_ + t) & (kPleRing - 1))] = cur[(size_t) t];
+            };
+
+            const PleSliceMatch match =
+                classify_ple_global_slice(ple_global_, bound_, pos_, cur.data(), n, rg, ple_ngram_);
+            if (match == PleSliceMatch::kCurSingle) {
+                run_single_win(*ple_global_.cur_win);
+                used_global_window = true;
+            } else if (match == PleSliceMatch::kNextSingle) {
+                drain_and_drop_cur();
+                ple_global_.cur_win = std::move(ple_global_.next_win);
+                run_single_win(*ple_global_.cur_win);
+                used_global_window = true;
+            } else if (match == PleSliceMatch::kCurMultiWindow) {
+                run_crossing_wins();
+                used_global_window = true;
+            } else if (match == PleSliceMatch::kNextMultiWindow) {
+                drain_and_drop_cur();
+                ple_global_.cur_win = std::move(ple_global_.next_win);
+                run_crossing_wins();
+                used_global_window = true;
             } else {
                 ple_global_reset(/*emit_stats=*/false);
             }
@@ -6621,14 +6629,31 @@ PleHashConfig Qwen4::ple_hash_config() const noexcept {
 }
 
 int Qwen4::ple_window_stride() const {
-    int stride = std::max(read_rows_, rows_);
+    const int base_stride = std::max(read_rows_, rows_);
+    int metal_agg_win = 0;
 #if defined(STRATA_GPU_METAL)
     if (opt_.moe_agg && all_cached()) {
-        const int aw = agg_max_window();
-        if (aw >= kStageRows && aw < stride) stride = aw;
+        metal_agg_win = agg_max_window();
     }
 #endif
-    return std::max(stride, kStageRows);
+#if !defined(STRATA_GPU_METAL)
+    const int env_stride = parse_ple_win_stride_env(std::getenv("STRATA_POLY_PLE_WIN_STRIDE"));
+#else
+    constexpr int env_stride = 0;
+#endif
+    int cuda_agg_win_outer = 0;
+    bool cuda_moe_agg_on = false;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+    if (env_stride == -1) {
+        const char* agg_on = std::getenv("STRATA_POLY_CUDA_MOE_AGG");
+        cuda_moe_agg_on = (agg_on && agg_on[0] == '1' && agg_on[1] == '\0');
+        if (cuda_moe_agg_on) {
+            cuda_agg_win_outer = parse_cuda_agg_win_outer_env(std::getenv("STRATA_POLY_CUDA_AGG_WIN_OUTER"));
+        }
+    }
+#endif
+    return resolve_ple_window_stride(base_stride, kStageRows, metal_agg_win, env_stride, cuda_agg_win_outer,
+                                     cuda_moe_agg_on);
 }
 
 std::unique_ptr<PleWindowJob> Qwen4::build_and_issue_ple_window_slice(int64_t p0, const int32_t* norm_tokens, int n,

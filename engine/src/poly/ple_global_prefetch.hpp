@@ -84,6 +84,70 @@ inline int parse_ple_prompt_hot_mib_env(const char* raw) {
     return (int) v;
 }
 
+/// Parse STRATA_POLY_PLE_WIN_STRIDE:
+/// - nullptr, "", "0", or invalid -> 0 (disabled, default OFF)
+/// - "auto" (ASCII case-insensitive) -> -1 (align automatically to STRATA_POLY_CUDA_AGG_WIN_OUTER
+///   when STRATA_POLY_CUDA_MOE_AGG=1 is active)
+/// - positive decimal integer -> returns that integer (clamped by caller to [kStageRows, read_rows])
+inline int parse_ple_win_stride_env(const char* v) noexcept {
+    if (!v || !*v) return 0;
+    if ((v[0] == 'a' || v[0] == 'A') && (v[1] == 'u' || v[1] == 'U') &&
+        (v[2] == 't' || v[2] == 'T') && (v[3] == 'o' || v[3] == 'O') && v[4] == '\0') {
+        return -1;
+    }
+    unsigned long long acc = 0;
+    constexpr unsigned long long kMaxInt = (unsigned long long) std::numeric_limits<int>::max();
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(v); *p; ++p) {
+        if (*p < '0' || *p > '9') return 0;
+        const unsigned long long d = (unsigned long long) (*p - '0');
+        if (acc > (kMaxInt - d) / 10ull) return 0;
+        acc = acc * 10ull + d;
+    }
+    return acc > 0 ? (int) acc : 0;
+}
+
+/// Parse STRATA_POLY_CUDA_AGG_WIN_OUTER locally: 0 or invalid -> 0, 1 (including leading-zero
+/// decimal forms such as "01") -> 8192, other positive decimal integers clamped to [2048, 20480]
+/// (matching the 20480 upper bound in cuda_moe_agg.hpp). Kept local so PLE window alignment stays
+/// independent of CUDA MoE agg code.
+inline int parse_cuda_agg_win_outer_env(const char* v) noexcept {
+    if (!v || !*v) return 0;
+    unsigned long long acc = 0;
+    constexpr unsigned long long kMaxInt = (unsigned long long) std::numeric_limits<int>::max();
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(v); *p; ++p) {
+        if (*p < '0' || *p > '9') return 0;
+        const unsigned long long d = (unsigned long long) (*p - '0');
+        if (acc > (kMaxInt - d) / 10ull) return 0;
+        acc = acc * 10ull + d;
+    }
+    if (acc == 0) return 0;
+    if (acc == 1) return 8192;
+    return std::clamp((int) acc, 2048, 20480);
+}
+
+/// Resolve the PLE global-prefetch window stride in tokens:
+/// - Preserves exact existing Metal behavior when `metal_agg_win >= k_stage_rows && metal_agg_win < base_stride`.
+/// - On non-Metal (`metal_agg_win <= 0`):
+///   - `env_stride > 0`: clamps to `[k_stage_rows, base_stride]`.
+///   - `env_stride == -1 && cuda_moe_agg_on && cuda_agg_win_outer >= k_stage_rows`: `min(cuda_agg_win_outer, base_stride)`.
+///   - Otherwise: unchanged `base_stride`.
+/// Always returns at least `k_stage_rows`.
+inline int resolve_ple_window_stride(int base_stride, int k_stage_rows, int metal_agg_win, int env_stride,
+                                     int cuda_agg_win_outer, bool cuda_moe_agg_on) noexcept {
+    const int min_stride = std::max(1, k_stage_rows);
+    int stride = std::max(base_stride, min_stride);
+    if (metal_agg_win > 0) {
+        if (metal_agg_win >= min_stride && metal_agg_win < stride) stride = metal_agg_win;
+    } else {
+        if (env_stride > 0) {
+            stride = std::clamp(env_stride, min_stride, stride);
+        } else if (env_stride == -1 && cuda_moe_agg_on && cuda_agg_win_outer >= min_stride) {
+            stride = std::min(cuda_agg_win_outer, stride);
+        }
+    }
+    return std::max(stride, min_stride);
+}
+
 /// Read-only PLE hashing parameters matching Qwen4::prepare_ple() bit-for-bit.
 struct PleHashConfig {
     int ngram = 3;
@@ -489,5 +553,87 @@ struct PleGlobalPrefetchState {
         stats = PleGlobalPrefetchStats{};
     }
 };
+
+/// Match plan for consuming `[pos .. pos + n)` from `PleGlobalPrefetchState`.
+enum class PleSliceMatch {
+    kNone,             ///< Slice cannot be served from active state; reset and fall back to synchronous read.
+    kCurSingle,        ///< Slice lies completely inside `cur_win`.
+    kNextSingle,       ///< Slice lies completely inside `next_win` (promote `next_win` -> `cur_win`).
+    kCurMultiWindow,   ///< Slice starts inside `cur_win` and crosses into `next_win` / subsequent prompt windows.
+    kNextMultiWindow,  ///< Slice starts inside `next_win` and crosses past `next_win->p1` into subsequent prompt windows.
+};
+
+/// Classify how `[pos .. pos + n)` maps onto `state.cur_win` / `state.next_win` / `state.prompt_tokens`.
+/// Validates token content and `ngram - 1` prefix context before the caller mutates window state or `rg`.
+template <size_t RingSize>
+inline PleSliceMatch classify_ple_global_slice(const PleGlobalPrefetchState& state, int cur_seq, int64_t pos,
+                                               const int32_t* norm_tokens, int n,
+                                               const std::array<int32_t, RingSize>& rg, int ngram) noexcept {
+    if (!norm_tokens || n <= 0) return PleSliceMatch::kNone;
+    const int eff_ngram = std::clamp(ngram, 1, 8);
+    const PleWindowJob* cur_w = state.cur_win.get();
+    const PleWindowJob* next_w = state.next_win.get();
+
+    if (cur_w && cur_w->matches_slice(cur_seq, pos, norm_tokens, n, rg, eff_ngram)) return PleSliceMatch::kCurSingle;
+    if (next_w && next_w->matches_slice(cur_seq, pos, norm_tokens, n, rg, eff_ngram)) return PleSliceMatch::kNextSingle;
+
+    auto matches_existing_next = [&](const PleWindowJob& nw, int64_t expected_p0, int off_in_cur,
+                                     int check_n) noexcept -> bool {
+        if (nw.seq != cur_seq || nw.p0 != expected_p0 || check_n <= 0 ||
+            nw.p1 < expected_p0 + (int64_t) check_n || nw.tokens.size() < (size_t) check_n) {
+            return false;
+        }
+        for (int t = 0; t < check_n; ++t) {
+            if (nw.tokens[(size_t) t] != norm_tokens[off_in_cur + t]) return false;
+        }
+        for (int s = 1; s < eff_ngram; ++s) {
+            const int64_t pp = nw.p0 - s;
+            if (pp < 0) continue;
+            const int32_t actual =
+                (pp >= pos) ? norm_tokens[(size_t) (pp - pos)] : rg[(size_t) (pp & (int64_t) (RingSize - 1))];
+            if (nw.prev_ctx[(size_t) (s - 1)] != actual) return false;
+        }
+        return true;
+    };
+
+    auto matches_crossing = [&](const PleWindowJob& start_w, const PleWindowJob* after_w) noexcept -> bool {
+        if (pos < start_w.p0 || pos >= start_w.p1 || pos + (int64_t) n <= start_w.p1) return false;
+        const int left_n = (int) (start_w.p1 - pos);
+        if (!start_w.matches_slice(cur_seq, pos, norm_tokens, left_n, rg, eff_ngram)) return false;
+
+        // Fast 2-window straddle when `after_w` already covers the entire right remainder.
+        if (after_w && after_w->p0 == start_w.p1 && pos + (int64_t) n <= after_w->p1) {
+            return matches_existing_next(*after_w, start_w.p1, left_n, n - left_n);
+        }
+
+        // General multi-window crossing (e.g., `after_w` not issued yet, or slice spans > 2 windows):
+        // verify `state.prompt_tokens` and `state.prompt_prev_ctx` cover `[pos .. pos + n)` identically.
+        if (state.prompt_tokens.empty() || state.prompt_seq != cur_seq || state.win_stride <= 0) return false;
+        const int64_t prompt_end = state.prompt_pos0 + (int64_t) state.prompt_tokens.size();
+        if (pos < state.prompt_pos0 || pos + (int64_t) n > prompt_end || start_w.p1 > prompt_end) return false;
+        if (after_w) {
+            if (after_w->p0 != start_w.p1 || after_w->p1 <= after_w->p0 || after_w->p1 > prompt_end) return false;
+            const int nw_check = (int) std::min<int64_t>((int64_t) (n - left_n), after_w->p1 - after_w->p0);
+            if (!matches_existing_next(*after_w, start_w.p1, left_n, nw_check)) return false;
+        }
+        const size_t p_off = (size_t) (pos - state.prompt_pos0);
+        for (int t = 0; t < n; ++t) {
+            if (state.prompt_tokens[p_off + (size_t) t] != norm_tokens[t]) return false;
+        }
+        for (int s = 1; s < eff_ngram; ++s) {
+            const int64_t pp = pos - s;
+            if (pp < 0) continue;
+            const int32_t expected = (pp >= state.prompt_pos0)
+                                         ? state.prompt_tokens[(size_t) (pp - state.prompt_pos0)]
+                                         : state.prompt_prev_ctx[(size_t) (state.prompt_pos0 - pp - 1)];
+            if (rg[(size_t) (pp & (int64_t) (RingSize - 1))] != expected) return false;
+        }
+        return true;
+    };
+
+    if (cur_w && matches_crossing(*cur_w, next_w)) return PleSliceMatch::kCurMultiWindow;
+    if (next_w && matches_crossing(*next_w, nullptr)) return PleSliceMatch::kNextMultiWindow;
+    return PleSliceMatch::kNone;
+}
 
 }  // namespace strata::poly
