@@ -50113,6 +50113,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_HOST_RAM_GUARD_OPT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/host_ram_guard_policy.hpp",
+     "line": 30,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in host-RAM pressure guard and checkpoint-buffer retention (off by default; 1/true/on/yes enables): retains pinned checkpoint buffers up to 128 MiB across mild shrinks on discrete-VRAM hosts and halves their headroom floor up to 128 MiB, skips Windows read-only mmap VirtualUnlock when only pagefile commit is tight, tracks severe engine-shrink cooldowns independently (2000 ms consecutive cap, immediate mild->severe escalation), and subtracts pinned mirror bytes from Windows prefill read-ahead outside-expert accounting.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_HYBRID_DF2",
    "backends": [
     "cuda-hip"

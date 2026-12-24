@@ -1087,6 +1087,11 @@ public:
     bool pool_uncached() const { return pool_uncached_; }
     size_t pool_mib() const { return pool_bytes_ >> 20; }
     double outside_gib() const { return double(outside_bytes_) / double(1ull << 30); }
+    size_t pinned_mirror_bytes() const noexcept {
+        size_t total = 0;
+        for (const MirrorPiece& p : mirror_blocks_) total += p.bytes;
+        return total;
+    }
     bool cold_lut_file_backed() const { return cold_lut_mapped_ != nullptr; }
     bool cold_lut_active() const { return cold_lut_mapped_ || !cold_lut_entries_.empty(); }
     int cold_lut_experts() const { return cold_lut_count_; }
