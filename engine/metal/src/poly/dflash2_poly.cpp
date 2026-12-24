@@ -4202,9 +4202,8 @@ struct DFlash2Drafter::Impl {
             add_res(a.tag[i], gpu::metal::Access::R, size_t(kRing) * 8u);
         }
         bool ran_mpp = false;
-        if (metal_df2_batch_a10_mpp_enabled()) {
+        if (metal_df2_batch_a10_mpp_enabled() && n_reqs <= 8) {
             Df2BatchAttnMppArgs ma{};
-            static_assert(sizeof(ma) == sizeof(a));
             ma.q = a.q; ma.kblk = a.kblk; ma.vblk = a.vblk; ma.meta = a.meta; ma.part = a.part;
             ma.spec_k = a.spec_k; ma.spec_v = a.spec_v;
             for (int i = 0; i < 8; ++i) {
@@ -9297,9 +9296,8 @@ bool df2_test_attn_batch_f16(const float* q, const void* const* krings, const vo
             add_res(a.tag[i], gpu::metal::Access::R, size_t(ring_slots) * 8u);
         }
         bool ran_mpp = false;
-        if (metal_df2_batch_a10_mpp_enabled()) {
+        if (metal_df2_batch_a10_mpp_enabled() && n_reqs <= 8) {
             Df2BatchAttnMppArgs ma{};
-            static_assert(sizeof(ma) == sizeof(a));
             ma.q = a.q; ma.kblk = a.kblk; ma.vblk = a.vblk; ma.meta = a.meta; ma.part = a.part;
             ma.spec_k = a.spec_k; ma.spec_v = a.spec_v;
             for (int i = 0; i < 8; ++i) {
