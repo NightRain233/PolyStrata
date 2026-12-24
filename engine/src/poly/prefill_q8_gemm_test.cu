@@ -1650,6 +1650,371 @@ void test_kv_q8_finite_scale_guard(std::mt19937& rng, cudaStream_t st) {
     std::printf("[PASS] (e) INT8 KV Finite-Scale Guard (#1999: outlier clamp + corrupt inf/NaN read 0-NaN)\n");
 }
 
+// ============================================================================
+// Test (f): Fused GR Norm -> direct q8_planes activation quant + DenseTc::mul_q8_prepared
+//           (bit-exact vs quantize_f32, xn==nullptr parity, 256 / 260 q8_planes & 4 Q8_0 with OOB canaries)
+// ============================================================================
+void test_gr_norm_rs_q8_planes_and_prepared(std::mt19937& rng, cudaStream_t st) {
+    constexpr int kEmbd = 2048;
+    constexpr int kHc = 4;
+    constexpr int kCols = kEmbd * kHc;  // 8192
+    constexpr float kEps = 1e-6f;
+    constexpr float kCanary = -123456.25f;
+    constexpr size_t kCanaryCount = 64;
+
+    // 1) Kernel parity across non-tile-multiple (32, 130) and tile-multiple (256) row counts,
+    //    both block_out == nullptr and block_out != nullptr, including an all-zero row.
+    for (int rows : {32, 130, 256}) {
+        auto h_r0 = make_randn(static_cast<size_t>(rows) * kCols, rng, 1.3f);
+        // Zero out row 0 stream 2 to verify amax == 0 handling matches quantize_f32 bit-for-bit.
+        std::fill(h_r0.begin() + 2 * kEmbd, h_r0.begin() + 3 * kEmbd, 0.0f);
+        auto h_bo = make_randn(static_cast<size_t>(rows) * kEmbd, rng, 0.9f);
+        std::fill(h_bo.begin(), h_bo.begin() + kEmbd, 0.0f);
+        auto h_pinj = make_randn(static_cast<size_t>(rows) * kHc, rng, 1.5f);
+        auto h_wn = make_randn(kCols, rng, 1.1f);
+
+        const size_t act_b = q8::act_bytes(rows, kCols);
+        float* d_r_got = d_alloc<float>(h_r0.size());
+        float* d_r_null = d_alloc<float>(h_r0.size());
+        float* d_r_stock = d_alloc<float>(h_r0.size());
+        float* d_bo = d_upload(h_bo);
+        float* d_pinj = d_upload(h_pinj);
+        float* d_wn = d_upload(h_wn);
+        float* d_xn_got = d_alloc<float>(h_r0.size());
+        float* d_xn_stock = d_alloc<float>(h_r0.size());
+        float* d_rs_got = d_alloc<float>(static_cast<size_t>(rows) * kHc);
+        float* d_rs_null = d_alloc<float>(static_cast<size_t>(rows) * kHc);
+        float* d_rs_stock = d_alloc<float>(static_cast<size_t>(rows) * kHc);
+        uint8_t* d_act_got = d_alloc<uint8_t>(act_b);
+        uint8_t* d_act_null = d_alloc<uint8_t>(act_b);
+        uint8_t* d_act_ref = d_alloc<uint8_t>(act_b);
+
+        for (int write_prev = 0; write_prev < 2; ++write_prev) {
+            ck(cudaMemcpy(d_r_got, h_r0.data(), h_r0.size() * sizeof(float), cudaMemcpyHostToDevice), "r_got");
+            ck(cudaMemcpy(d_r_null, h_r0.data(), h_r0.size() * sizeof(float), cudaMemcpyHostToDevice), "r_null");
+            ck(cudaMemcpy(d_r_stock, h_r0.data(), h_r0.size() * sizeof(float), cudaMemcpyHostToDevice), "r_stock");
+            // Poison activation buffers so any unzeroed scale tail [rows..act_scale_ld(rows)) fails immediately.
+            ck(cudaMemsetAsync(d_act_got, 0xA5, act_b, st), "poison got");
+            ck(cudaMemsetAsync(d_act_null, 0x5A, act_b, st), "poison null");
+            ck(cudaMemsetAsync(d_act_ref, 0xC3, act_b, st), "poison ref");
+
+            const float* bo = write_prev ? d_bo : nullptr;
+            const float* pinj = write_prev ? d_pinj : nullptr;
+
+            q4_gr_norm_rs_q8_planes(d_r_got, bo, pinj, d_wn, d_rs_got, d_xn_got, d_act_got,
+                                    kEmbd, kHc, rows, kEps, st);
+            q8::quantize_f32(d_xn_got, rows, kCols, kCols, d_act_ref, st);
+            q4_gr_norm_rs_q8_planes(d_r_null, bo, pinj, d_wn, d_rs_null, nullptr, d_act_null,
+                                    kEmbd, kHc, rows, kEps, st);
+            q4_gr_norm_rs_quant(d_r_stock, bo, pinj, d_wn, d_rs_stock, d_xn_stock, nullptr,
+                                kEmbd, kHc, rows, kEps, st);
+            ck(cudaStreamSynchronize(st), "gr_norm_rs_q8_planes sync");
+
+            const auto act_got = d_download(d_act_got, act_b);
+            const auto act_null = d_download(d_act_null, act_b);
+            const auto act_ref = d_download(d_act_ref, act_b);
+            if (std::memcmp(act_got.data(), act_ref.data(), act_b) != 0) {
+                std::fprintf(stderr, "FAIL gr_norm_rs_q8_planes q8_act != quantize_f32(xn_got) (rows=%d write=%d)\n",
+                             rows, write_prev);
+                std::exit(1);
+            }
+            if (std::memcmp(act_null.data(), act_got.data(), act_b) != 0) {
+                std::fprintf(stderr, "FAIL gr_norm_rs_q8_planes(xn=nullptr) q8_act mismatch (rows=%d write=%d)\n",
+                             rows, write_prev);
+                std::exit(1);
+            }
+
+            const auto r_got = d_download(d_r_got, h_r0.size());
+            const auto r_null = d_download(d_r_null, h_r0.size());
+            const auto r_stock = d_download(d_r_stock, h_r0.size());
+            if (std::memcmp(r_null.data(), r_got.data(), h_r0.size() * sizeof(float)) != 0 ||
+                std::memcmp(r_got.data(), r_stock.data(), h_r0.size() * sizeof(float)) != 0) {
+                std::fprintf(stderr, "FAIL gr_norm_rs_q8_planes r_io mismatch (rows=%d write=%d)\n", rows, write_prev);
+                std::exit(1);
+            }
+
+            const auto rs_got = d_download(d_rs_got, static_cast<size_t>(rows) * kHc);
+            const auto rs_null = d_download(d_rs_null, static_cast<size_t>(rows) * kHc);
+            const auto rs_stock = d_download(d_rs_stock, static_cast<size_t>(rows) * kHc);
+            if (std::memcmp(rs_null.data(), rs_got.data(), rs_got.size() * sizeof(float)) != 0) {
+                std::fprintf(stderr, "FAIL gr_norm_rs_q8_planes(xn=nullptr) rs mismatch (rows=%d write=%d)\n",
+                             rows, write_prev);
+                std::exit(1);
+            }
+            const DiffStats rs_diff = compare_vec(rs_got, rs_stock);
+            if (rs_diff.nans != 0 || rs_diff.max_abs > 1e-5) {
+                std::fprintf(stderr, "FAIL gr_norm_rs_q8_planes rs vs stock (rows=%d write=%d): max_abs=%.3e nans=%d\n",
+                             rows, write_prev, rs_diff.max_abs, rs_diff.nans);
+                std::exit(1);
+            }
+            const auto xn_got = d_download(d_xn_got, h_r0.size());
+            const auto xn_stock = d_download(d_xn_stock, h_r0.size());
+            const DiffStats xn_diff = compare_vec(xn_got, xn_stock);
+            if (xn_diff.nans != 0 || xn_diff.max_abs > 1e-5) {
+                std::fprintf(stderr, "FAIL gr_norm_rs_q8_planes xn vs stock (rows=%d write=%d): max_abs=%.3e nans=%d\n",
+                             rows, write_prev, xn_diff.max_abs, xn_diff.nans);
+                std::exit(1);
+            }
+        }
+
+        cudaFree(d_r_got);
+        cudaFree(d_r_null);
+        cudaFree(d_r_stock);
+        cudaFree(d_bo);
+        cudaFree(d_pinj);
+        cudaFree(d_wn);
+        cudaFree(d_xn_got);
+        cudaFree(d_xn_stock);
+        cudaFree(d_rs_got);
+        cudaFree(d_rs_null);
+        cudaFree(d_rs_stock);
+        cudaFree(d_act_got);
+        cudaFree(d_act_null);
+        cudaFree(d_act_ref);
+    }
+
+    // 2) End-to-end DenseTc::prepare_q8_act + q4_gr_norm_rs_q8_planes(xn=nullptr) + DenseTc::mul_q8_prepared
+    //    for kTypeQ8Planes [256, 8192], kTypeQ8Planes [260, 8192] (repacked in-place), and Q8_0 [4, 8192],
+    //    with leading & trailing OOB sentinel canaries.
+    q8::q8_tc_override(1);
+    cublasHandle_t blas = nullptr;
+    if (cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS) fail("cublasCreate");
+    cublasSetStream(blas, st);
+    DenseTc tc(/*keep_scratch=*/false);
+    const int rows = 130;
+    auto h_r0 = make_randn(static_cast<size_t>(rows) * kCols, rng, 1.1f);
+    auto h_bo = make_randn(static_cast<size_t>(rows) * kEmbd, rng, 0.7f);
+    auto h_pinj = make_randn(static_cast<size_t>(rows) * kHc, rng, 1.2f);
+    auto h_wn = make_randn(kCols, rng, 1.0f);
+
+    std::vector<BlockQ8_0> wb_256, wb_260, wb_4;
+    make_q8_0(make_randn(static_cast<size_t>(256) * kCols, rng, 0.4f), 256, kCols, wb_256);
+    make_q8_0(make_randn(static_cast<size_t>(260) * kCols, rng, 0.4f), 260, kCols, wb_260);
+    make_q8_0(make_randn(static_cast<size_t>(4) * kCols, rng, 0.4f), 4, kCols, wb_4);
+
+    const size_t bytes_256 = q8::q8_planes_bytes(256, kCols);
+    const size_t bytes_260 = q8::q8_planes_bytes(260, kCols);
+    const size_t bytes_4 = q8::q8_planes_bytes(4, kCols);
+    uint8_t* d_w256_planes = d_alloc<uint8_t>(bytes_256);
+    uint8_t* d_w260_raw = d_alloc<uint8_t>(bytes_260);
+    uint8_t* d_w260_planes = d_alloc<uint8_t>(bytes_260);
+    uint8_t* d_w4_raw = d_alloc<uint8_t>(bytes_4);
+    uint8_t* d_tmp = d_alloc<uint8_t>(bytes_260);
+    ck(cudaMemcpy(d_w256_planes, wb_256.data(), bytes_256, cudaMemcpyHostToDevice), "w256");
+    ck(cudaMemcpy(d_w260_raw, wb_260.data(), bytes_260, cudaMemcpyHostToDevice), "w260 raw");
+    ck(cudaMemcpy(d_w260_planes, wb_260.data(), bytes_260, cudaMemcpyHostToDevice), "w260 pln");
+    ck(cudaMemcpy(d_w4_raw, wb_4.data(), bytes_4, cudaMemcpyHostToDevice), "w4 raw");
+
+    if (!q8::repack_q8_0_to_planes_inplace(d_w256_planes, 256, kCols, d_tmp, bytes_260, st))
+        fail("repack_q8_0_to_planes_inplace(256, 8192)");
+    if (!q8::repack_q8_0_to_planes_inplace(d_w260_planes, 260, kCols, d_tmp, bytes_260, st))
+        fail("repack_q8_0_to_planes_inplace(260, 8192)");
+
+    float* d_r = d_upload(h_r0);
+    float* d_r_stock = d_upload(h_r0);
+    float* d_bo = d_upload(h_bo);
+    float* d_pinj = d_upload(h_pinj);
+    float* d_wn = d_upload(h_wn);
+    float* d_rs = d_alloc<float>(static_cast<size_t>(rows) * kHc);
+    float* d_rs_stock = d_alloc<float>(static_cast<size_t>(rows) * kHc);
+    float* d_xn_stock = d_alloc<float>(h_r0.size());
+
+    auto make_canary_buf = [&](size_t elems) {
+        std::vector<float> h(elems + 2 * kCanaryCount, kCanary);
+        return d_upload(h);
+    };
+    auto check_canaries = [&](const float* d_buf, size_t elems, const char* tag) {
+        const auto h = d_download(d_buf, elems + 2 * kCanaryCount);
+        for (size_t i = 0; i < kCanaryCount; ++i) {
+            if (h[i] != kCanary || h[kCanaryCount + elems + i] != kCanary) {
+                std::fprintf(stderr, "FAIL OOB canary clobbered in %s (idx=%zu)\n", tag, i);
+                std::exit(1);
+            }
+        }
+        return std::vector<float>(h.begin() + kCanaryCount, h.begin() + kCanaryCount + elems);
+    };
+
+    float* d_y256_buf = make_canary_buf(static_cast<size_t>(rows) * 256);
+    float* d_y260_buf = make_canary_buf(static_cast<size_t>(rows) * 260);
+    float* d_y4_buf = make_canary_buf(static_cast<size_t>(rows) * 4);
+    float* d_y256_ref = d_alloc<float>(static_cast<size_t>(rows) * 256);
+    float* d_y260_ref = d_alloc<float>(static_cast<size_t>(rows) * 260);
+
+    // Stock baseline: q4_gr_norm_rs_quant + DenseTc::mul
+    q4_gr_norm_rs_quant(d_r_stock, d_bo, d_pinj, d_wn, d_rs_stock, d_xn_stock, nullptr,
+                        kEmbd, kHc, rows, kEps, st);
+    if (!tc.mul(nullptr, static_cast<int>(q8::kTypeQ8Planes), d_w256_planes, kCols, 256,
+                d_xn_stock, d_y256_ref, rows, st)) {
+        fail("DenseTc::mul stock 256 q8_planes");
+    }
+    if (!tc.mul(blas, 8, d_w260_raw, kCols, 260,
+                d_xn_stock, d_y260_ref, rows, st)) {
+        fail("DenseTc::mul stock 260 Q8_0");
+    }
+    ck(cudaStreamSynchronize(st), "stock mul sync");
+    const auto h_xn_stock = d_download(d_xn_stock, h_r0.size());
+    const auto y256_stock = d_download(d_y256_ref, static_cast<size_t>(rows) * 256);
+    const auto y260_stock = d_download(d_y260_ref, static_cast<size_t>(rows) * 260);
+
+    // Fused path: prepare_q8_act -> q4_gr_norm_rs_q8_planes(xn=nullptr) -> 3x mul_q8_prepared sharing q8_act
+    void* q8_act = tc.prepare_q8_act(rows, kCols, 260, st);
+    if (!q8_act) fail("DenseTc::prepare_q8_act returned nullptr");
+    q4_gr_norm_rs_q8_planes(d_r, d_bo, d_pinj, d_wn, d_rs, nullptr, q8_act, kEmbd, kHc, rows, kEps, st);
+    if (!tc.mul_q8_prepared(static_cast<int>(q8::kTypeQ8Planes), d_w256_planes, 1.0f, kCols, 256,
+                            d_y256_buf + kCanaryCount, rows, st)) {
+        fail("DenseTc::mul_q8_prepared(Q8Planes 256x8192)");
+    }
+    if (!tc.mul_q8_prepared(static_cast<int>(q8::kTypeQ8Planes), d_w260_planes, 1.0f, kCols, 260,
+                            d_y260_buf + kCanaryCount, rows, st)) {
+        fail("DenseTc::mul_q8_prepared(Q8Planes 260x8192)");
+    }
+    if (!tc.mul_q8_prepared(8, d_w4_raw, 1.0f, kCols, 4,
+                            d_y4_buf + kCanaryCount, rows, st)) {
+        fail("DenseTc::mul_q8_prepared(Q8_0 4x8192)");
+    }
+    // Narrow Q8Planes (n_out < 32) and unaligned Q8Planes must be rejected cleanly without modifying output.
+    if (tc.mul_q8_prepared(static_cast<int>(q8::kTypeQ8Planes), d_w4_raw, 1.0f, kCols, 4,
+                           d_y4_buf + kCanaryCount, rows, st)) {
+        fail("DenseTc::mul_q8_prepared accepted narrow Q8Planes n_out=4");
+    }
+    if (tc.mul_q8_prepared(static_cast<int>(q8::kTypeQ8Planes), d_w256_planes + 1, 1.0f, kCols, 256,
+                           d_y256_buf + kCanaryCount, rows, st)) {
+        fail("DenseTc::mul_q8_prepared accepted unaligned Q8Planes weight");
+    }
+    ck(cudaStreamSynchronize(st), "prepared mul sync");
+
+    const auto y256_got = check_canaries(d_y256_buf, static_cast<size_t>(rows) * 256, "y256");
+    const auto y260_got = check_canaries(d_y260_buf, static_cast<size_t>(rows) * 260, "y260");
+    const auto y4_got = check_canaries(d_y4_buf, static_cast<size_t>(rows) * 4, "y4");
+
+    std::vector<float> y256_fp64, y260_fp64, y4_fp64;
+    ref_w8a8_double(h_xn_stock, rows, kCols, wb_256, 256, y256_fp64, false, 1.0f);
+    ref_w8a8_double(h_xn_stock, rows, kCols, wb_260, 260, y260_fp64, false, 1.0f);
+    ref_w8a8_double(h_xn_stock, rows, kCols, wb_4, 4, y4_fp64, false, 1.0f);
+
+    const DiffStats d256_stock = compare_vec(y256_got, y256_stock);
+    const DiffStats d260_stock = compare_vec(y260_got, y260_stock);
+    const DiffStats d256_fp64 = compare_vec(y256_got, y256_fp64);
+    const DiffStats d260_fp64 = compare_vec(y260_got, y260_fp64);
+    const DiffStats d4_fp64 = compare_vec(y4_got, y4_fp64);
+
+    if (d256_stock.nans != 0 || d256_stock.cosine < 0.99999 || d256_fp64.cosine < 0.99999 ||
+        d256_stock.max_abs > 1e-3 * d256_stock.max_ref + 1e-3) {
+        std::fprintf(stderr, "FAIL mul_q8_prepared 256: stock(abs=%.3e ref=%.3e cos=%.8f) fp64(abs=%.3e cos=%.8f)\n",
+                     d256_stock.max_abs, d256_stock.max_ref, d256_stock.cosine, d256_fp64.max_abs, d256_fp64.cosine);
+        std::exit(1);
+    }
+    if (d260_stock.nans != 0 || d260_stock.cosine < 0.99999 || d260_fp64.cosine < 0.99999 ||
+        d260_stock.max_abs > 1e-3 * d260_stock.max_ref + 1e-3) {
+        std::fprintf(stderr, "FAIL mul_q8_prepared 260: stock(abs=%.3e ref=%.3e cos=%.8f) fp64(abs=%.3e cos=%.8f)\n",
+                     d260_stock.max_abs, d260_stock.max_ref, d260_stock.cosine, d260_fp64.max_abs, d260_fp64.cosine);
+        std::exit(1);
+    }
+    if (d4_fp64.nans != 0 || d4_fp64.cosine < 0.99999 ||
+        d4_fp64.max_abs > 1e-3 * d4_fp64.max_ref + 1e-3) {
+        std::fprintf(stderr, "FAIL mul_q8_prepared 4: fp64(abs=%.3e ref=%.3e cos=%.8f)\n",
+                     d4_fp64.max_abs, d4_fp64.max_ref, d4_fp64.cosine);
+        std::exit(1);
+    }
+
+    // 3) Decode prefill_q8::mmvq coverage on repacked 256x8192 and 260x8192 q8_planes (n in {1, 4, 9, 16})
+    //    against FP32 CPU reference with OOB canaries.
+    {
+        constexpr int kMaxDecCols = 16;
+        const auto h_xd = make_randn(static_cast<size_t>(kMaxDecCols) * kCols, rng, 0.7f);
+        float* d_xd = d_upload(h_xd);
+        const size_t xq_col_b = strata::kernels::native_q8_1_bytes(kCols, 1);
+        uint8_t* d_xd_q8 = d_alloc<uint8_t>(xq_col_b * kMaxDecCols + 4096);
+        float* d_dec256_buf = make_canary_buf(static_cast<size_t>(kMaxDecCols) * 256);
+        float* d_dec260_buf = make_canary_buf(static_cast<size_t>(kMaxDecCols) * 260);
+        q8::warm_mmvq();
+
+        auto ref_mmvq_f32_cpu = [&](const std::vector<uint8_t>& xq_bytes, const std::vector<BlockQ8_0>& wb,
+                                    int n_out, int nc) {
+            const int nb = kCols / 32;
+            std::vector<float> out(static_cast<size_t>(nc) * n_out, 0.0f);
+            for (int c = 0; c < nc; ++c) {
+                for (int r = 0; r < n_out; ++r) {
+                    double acc = 0.0;
+                    for (int b = 0; b < nb; ++b) {
+                        const uint8_t* xp = xq_bytes.data() + (static_cast<size_t>(c) * nb + b) * 36u;
+                        uint16_t xd_bits = 0;
+                        std::memcpy(&xd_bits, xp, 2);
+                        const float dx = __half2float(__ushort_as_half(xd_bits));
+                        const int8_t* xqs = reinterpret_cast<const int8_t*>(xp + 4);
+                        const BlockQ8_0& blk = wb[static_cast<size_t>(r) * nb + b];
+                        const float dw = __half2float(__ushort_as_half(blk.d));
+                        int idot = 0;
+                        for (int j = 0; j < 32; ++j) idot += static_cast<int>(xqs[j]) * static_cast<int>(blk.qs[j]);
+                        acc += static_cast<double>(idot) * static_cast<double>(dx) * static_cast<double>(dw);
+                    }
+                    out[static_cast<size_t>(c) * n_out + r] = static_cast<float>(acc);
+                }
+            }
+            return out;
+        };
+
+        for (int nc : {1, 4, 9, 16}) {
+            const std::vector<float> c256(static_cast<size_t>(nc) * 256 + 2 * kCanaryCount, kCanary);
+            const std::vector<float> c260(static_cast<size_t>(nc) * 260 + 2 * kCanaryCount, kCanary);
+            ck(cudaMemcpy(d_dec256_buf, c256.data(), c256.size() * sizeof(float), cudaMemcpyHostToDevice), "dec256 c");
+            ck(cudaMemcpy(d_dec260_buf, c260.data(), c260.size() * sizeof(float), cudaMemcpyHostToDevice), "dec260 c");
+
+            strata::kernels::native_quantize_q8_1(d_xd, d_xd_q8, kCols * nc, 1, st);
+            q8::mmvq(d_w256_planes, d_xd_q8, d_dec256_buf + kCanaryCount, kCols, 256, nc, st, 1.0f);
+            q8::mmvq(d_w260_planes, d_xd_q8, d_dec260_buf + kCanaryCount, kCols, 260, nc, st, 1.0f);
+            ck(cudaStreamSynchronize(st), "dec mmvq sync");
+
+            const auto xq_bytes = d_download(d_xd_q8, static_cast<size_t>(nc) * (kCols / 32) * 36u);
+            const auto got256 = check_canaries(d_dec256_buf, static_cast<size_t>(nc) * 256, "mmvq256");
+            const auto got260 = check_canaries(d_dec260_buf, static_cast<size_t>(nc) * 260, "mmvq260");
+            const auto ref256 = ref_mmvq_f32_cpu(xq_bytes, wb_256, 256, nc);
+            const auto ref260 = ref_mmvq_f32_cpu(xq_bytes, wb_260, 260, nc);
+            const DiffStats s256 = compare_vec(got256, ref256);
+            const DiffStats s260 = compare_vec(got260, ref260);
+            const double rel256 = s256.max_abs / std::max(s256.max_ref, 1e-6);
+            const double rel260 = s260.max_abs / std::max(s260.max_ref, 1e-6);
+            if (s256.nans != 0 || s256.cosine < 0.999999 || rel256 > 1e-4) {
+                std::fprintf(stderr, "FAIL mmvq 256x8192 nc=%d: cos=%.8f rel=%.3e max=%.3e\n",
+                             nc, s256.cosine, rel256, s256.max_abs);
+                std::exit(1);
+            }
+            if (s260.nans != 0 || s260.cosine < 0.999999 || rel260 > 1e-4) {
+                std::fprintf(stderr, "FAIL mmvq 260x8192 nc=%d: cos=%.8f rel=%.3e max=%.3e\n",
+                             nc, s260.cosine, rel260, s260.max_abs);
+                std::exit(1);
+            }
+        }
+        cudaFree(d_xd);
+        cudaFree(d_xd_q8);
+        cudaFree(d_dec256_buf);
+        cudaFree(d_dec260_buf);
+    }
+
+    tc.release();
+    cublasDestroy(blas);
+    q8::q8_tc_override(-1);
+    cudaFree(d_w256_planes);
+    cudaFree(d_w260_raw);
+    cudaFree(d_w260_planes);
+    cudaFree(d_w4_raw);
+    cudaFree(d_tmp);
+    cudaFree(d_r);
+    cudaFree(d_r_stock);
+    cudaFree(d_bo);
+    cudaFree(d_pinj);
+    cudaFree(d_wn);
+    cudaFree(d_rs);
+    cudaFree(d_rs_stock);
+    cudaFree(d_xn_stock);
+    cudaFree(d_y256_buf);
+    cudaFree(d_y260_buf);
+    cudaFree(d_y4_buf);
+    cudaFree(d_y256_ref);
+    cudaFree(d_y260_ref);
+    std::printf("[PASS] (f) GR Norm -> q8_planes bit-exact + DenseTc::mul_q8_prepared + decode mmvq (256/260 planes & 4 Q8_0, OOB clean)\n");
+}
+
 // Optional microbenchmark mode (--bench) for tuning 128x128 vs 64x64 vs i8m_kernel on RTX 4090 D.
 void run_microbench(std::mt19937& rng, cudaStream_t st) {
     struct Shape {
@@ -1901,6 +2266,7 @@ int main(int argc, char** argv) {
     test_thin_prefill(rng, st);
     test_qsa_prompt_union(rng, st);
     test_kv_q8_finite_scale_guard(rng, st);
+    test_gr_norm_rs_q8_planes_and_prepared(rng, st);
     if (do_bench) run_microbench(rng, st);
 
     ck(cudaStreamDestroy(st), "destroy stream");
