@@ -2382,11 +2382,21 @@ void Qwen4::load_block_drafter() {
     }
     if (opt_.draft_model.empty() || !opt_.draft || opt_.window <= 1 || dg_) return;
 #if defined(STRATA_GPU_METAL)
+    const bool partial_cache_pred = !opt_.gpu_experts || metal_predict_partial_cache();
     const bool want_win_batch_df2 =
-        opt_.batch > 0 && batch_df2_enabled() && !split_ && !next_ && !pass_ && !basinkv_on() && kv_ring() == 0 &&
-        !loop_on() && (opt_.batch + 1) <= DFlash2Drafter::kMaxBatchSlots;
+        opt_.batch > 0 && batch_df2_enabled() && !partial_cache_pred && !split_ && !next_ && !pass_ && !basinkv_on() &&
+        kv_ring() == 0 && !loop_on() && (opt_.batch + 1) <= DFlash2Drafter::kMaxBatchSlots;
+    const int env_batch_df2_k = [] {
+        const char* v = std::getenv("STRATA_METAL_BATCH_DF2_K");
+        return (v && *v) ? std::atoi(v) : -1;
+    }();
+    const bool want_multi_df2 =
+        !want_win_batch_df2 && opt_.batch > 0 && !split_ && !next_ && !basinkv_on() && (opt_.batch + 1) <= 16 &&
+        (env_batch_df2_k > 0 ||
+         (env_batch_df2_k < 0 && (!draft_ || effective_batch_mtp_mode() == BatchMtpMode::kOff)));
+    const bool explicit_multi_df2 = want_multi_df2 && (batch_df2_enabled() || env_batch_df2_k > 0);
     const bool want_batch_df2 = false;
-    if (split_ || (opt_.batch > 0 && !hybrid_df2_enabled() && !want_win_batch_df2)) {
+    if (split_ || (opt_.batch > 0 && !hybrid_df2_enabled() && !want_win_batch_df2 && !explicit_multi_df2)) {
         std::fprintf(stderr, "strata-poly: DFlash2 drafter disabled (%s)\n",
                      split_ ? "--layer-split is active" : "--batch > 0 is active");
         return;
@@ -2580,27 +2590,18 @@ void Qwen4::load_block_drafter() {
     df2_step_capture_ = false;
     df2_tap_ev_pre_recorded_ = false;
     df2_batch_early_ = {};
-    if (!want_win_batch_df2) {
-        const int env_batch_df2_k = [] {
-            const char* v = std::getenv("STRATA_METAL_BATCH_DF2_K");
-            return (v && *v) ? std::atoi(v) : -1;
-        }();
-        const bool want_multi_df2 =
-            opt_.batch > 0 && !split_ && !next_ && !basinkv_on() && (opt_.batch + 1) <= 16 &&
-            (env_batch_df2_k > 0 || (env_batch_df2_k < 0 && (!draft_ || effective_batch_mtp_mode() == BatchMtpMode::kOff)));
-        if (want_multi_df2) {
-            std::string merr;
-            if (d->init_slot_rings(opt_.batch + 1, merr)) {
-                d_df2_multi_taps_ = (float*) dmalloc((size_t) kDf2MultiTapRows * tap_floats * sizeof(float),
-                                                     "DFlash2 multi-slot taps");
-                cudaEvent_t mev = nullptr;
-                ck(cudaEventCreateWithFlags(&mev, cudaEventDisableTiming), "ev_df2_multi_tap");
-                ev_df2_multi_tap_ = mev;
-                df2_slots_.assign((size_t) opt_.batch + 1, Df2SlotState{});
-                df2_multi_on_ = true;
-            } else {
-                std::fprintf(stderr, "strata-poly: DFlash2 multi-slot rings disabled (%s)\n", merr.c_str());
-            }
+    if (want_multi_df2) {
+        std::string merr;
+        if (d->init_slot_rings(opt_.batch + 1, merr)) {
+            d_df2_multi_taps_ = (float*) dmalloc((size_t) kDf2MultiTapRows * tap_floats * sizeof(float),
+                                                 "DFlash2 multi-slot taps");
+            cudaEvent_t mev = nullptr;
+            ck(cudaEventCreateWithFlags(&mev, cudaEventDisableTiming), "ev_df2_multi_tap");
+            ev_df2_multi_tap_ = mev;
+            df2_slots_.assign((size_t) opt_.batch + 1, Df2SlotState{});
+            df2_multi_on_ = true;
+        } else {
+            std::fprintf(stderr, "strata-poly: DFlash2 multi-slot rings disabled (%s)\n", merr.c_str());
         }
     }
 #endif
@@ -13305,8 +13306,15 @@ void Qwen4::flush_df2_multi_taps(int only_seq) {
 }
 
 bool Qwen4::batch_df2_active() const {
-    return df2_ != nullptr && df2_multi_on_ && !dmtp_ && !split_ && !next_ && !basinkv_on() &&
-           ro_verify_seqs_active(2);
+    return df2_ != nullptr && df2_multi_on_ && !metal_win_batch_df2_active() && !dmtp_ && !split_ && !next_ &&
+           !basinkv_on() && ro_verify_seqs_active(2);
+}
+
+int Qwen4::step_multi_max_rows() const {
+    if (!ro_verify_seqs_active(1)) return 0;
+    int lim = std::min({step_rows_alone(), rows_, wlogits_rows_, std::min(gdn_ro_max_rows_, 32)});
+    if (d_picks_rows_ > 0) lim = std::min(lim, d_picks_rows_);
+    return std::max(0, lim);
 }
 
 void Qwen4::on_before_step_multi() {
@@ -15933,7 +15941,8 @@ void Qwen4::alloc_ro_verify() {
     const int min_ro = ro_burst_graph_cap(metal_widem_verify_on());
     int max_rows = wide_ro_mac ? std::max(std::min(rows_, 64), min_ro) : std::max(std::min(opt_.window, 16), min_ro);
     if (tree16_window_cap() > 0) max_rows = std::max(max_rows, tree16_window_cap());
-    if (opt_.batch > 0 && batch_df2_enabled()) max_rows = std::max(max_rows, 32);
+    if (opt_.batch > 0 && batch_df2_enabled() && opt_.gpu_experts && !metal_predict_partial_cache())
+        max_rows = std::max(max_rows, 32);
     if (metal_batch_mtp_k_ >= 2 && opt_.batch > 0 && batch_mtp_enabled() && draft_ && !block_guess_ &&
         opt_.draft_model.empty() && !basinkv_on() && kv_ring() == 0) {
         const int chain_ro = std::min({rows_, 32, (opt_.batch + 1) * (1 + metal_batch_mtp_k_)});
@@ -16413,7 +16422,7 @@ int Qwen4::batch_window_rows_cap() const {
 #if defined(STRATA_GPU_METAL)
     if (opt_.batch > 0 && df2_ != nullptr && batch_df2_enabled() && !split_ && !next_ && !pass_ &&
         !loop_on() && !basinkv_on() && kv_ring() == 0 && s_dim_ == 128 &&
-        (opt_.batch + 1) <= DFlash2Drafter::kMaxBatchSlots && !metal_predict_partial_cache()) {
+        (opt_.batch + 1) <= DFlash2Drafter::kMaxBatchSlots && opt_.gpu_experts && !metal_predict_partial_cache()) {
         const int max_cap = poly::metal_step_r64_enabled() ? 64 : (kStageRows - 1);
         return std::min(max_cap, opt_.batch * DFlash2Drafter::kMaxRows);
     }
@@ -16423,7 +16432,7 @@ int Qwen4::batch_window_rows_cap() const {
 
 bool Qwen4::ro_step_verify_supported() const {
 #if defined(STRATA_GPU_METAL)
-    if (!batch_df2_enabled() || !df2_ || opt_.batch <= 0 || !all_cached()) return false;
+    if (!batch_df2_enabled() || !df2_ || df2_multi_on_ || opt_.batch <= 0 || !all_cached()) return false;
     if (split_ || next_ || pass_ || loop_on() || basinkv_on() || kv_ring() != 0) return false;
     if (s_dim_ != 128 || n_gdn_slots_ <= 0 || (opt_.batch + 1) > DFlash2Drafter::kMaxBatchSlots) return false;
     for (const CacheSlot& S : slots_) {

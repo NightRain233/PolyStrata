@@ -72,6 +72,7 @@ public:
     }
 #if defined(STRATA_GPU_METAL)
     bool batch_df2_active() const override;
+    int step_multi_max_rows() const override;
     void draft_batch_slots(const int* seqs, const int32_t* anchors, int n, int max_drafts,
                            int32_t* out_toks, float* out_probs) override;
 #elif !defined(STRATA_GPU_SYCL)

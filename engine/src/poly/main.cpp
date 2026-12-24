@@ -12,6 +12,7 @@
 #include "bell_obs.hpp"
 #include "dflash2_poly.hpp"
 #include "engine.hpp"
+#include "metal_batch_df2_policy.hpp"
 #include "runtime.hpp"
 #include "gguf_vocab.hpp"
 #include "grammar.hpp"
@@ -5132,19 +5133,26 @@ int serve(Session& ss) {
         // Multi-slot batched DFlash2 concurrent speculation (legacy Metal step_multi path, inactive when
         // STRATA_POLY_BATCH_DF2=1 enables step_windows()).
         if (which.size() >= 2 && which.size() <= 8u &&
-            engine.batch_df2_active()) {
+            engine.batch_df2_active() && !engine.steps_windows()) {
             const int c = (int) which.size();
             static const int env_batch_df2_k = [] {
                 const char* v = std::getenv("STRATA_METAL_BATCH_DF2_K");
                 return (v && *v) ? std::atoi(v) : -1;
             }();
-            const int max_row_k = std::max(0, (engine.step_rows_alone() / c) - 1);
+            static const int max_rows_budget = [] {
+                return strata::poly::parse_metal_batch_df2_max_rows(std::getenv("STRATA_METAL_BATCH_DF2_MAX_ROWS"));
+            }();
+            static const bool batch_df2_conf_cut_on = [] {
+                const char* v = std::getenv("STRATA_POLY_BATCH_DF2_CONF_CUT");
+                return v && std::strcmp(v, "1") == 0;
+            }();
             const int max_blk_k = std::max(0, engine.draft_block_cap() - 1);
             // Prefer native 1-layer --batch-mtp when active (keeps R <= 8 single-pass dense & LM head);
             // fall back to multi-slot DFlash2 (R <= 16 ladder) when native MTP is absent/off or explicitly forced.
             const int default_k = guessing ? 0 : ((c == 2) ? 3 : (c <= 5) ? 2 : 1);
-            const int k_want = env_batch_df2_k >= 0 ? env_batch_df2_k : default_k;
-            const int k_batch = std::min({k_want, max_row_k, max_blk_k, strata::poly::DFlash2Drafter::kMaxDrafts});
+            const int k_batch = strata::poly::compute_metal_batch_df2_k(
+                c, env_batch_df2_k, default_k, engine.step_multi_max_rows(), max_rows_budget, max_blk_k,
+                strata::poly::DFlash2Drafter::kMaxDrafts);
             if (k_batch >= 1) {
                 constexpr int kStride = strata::poly::DFlash2Drafter::kMaxDrafts;
                 std::vector<int> multi_n_drafts(which.size(), 0);
@@ -5171,13 +5179,21 @@ int serve(Session& ss) {
                 if (max_req_k >= 1 && !d_seqs.empty()) {
                     try {
                         std::vector<int32_t> d_out(d_seqs.size() * (size_t) max_req_k, 0);
+                        const float batch_conf_cut = batch_df2_conf_cut_on ? engine.effective_dflash2_conf_cut() : 0.f;
+                        std::vector<float> d_probs;
+                        if (batch_conf_cut > 0.f) d_probs.assign(d_seqs.size() * (size_t) max_req_k, 0.f);
                         engine.draft_batch_slots(d_seqs.data(), d_feed.data(), (int) d_seqs.size(), max_req_k,
-                                                 d_out.data(), nullptr);
+                                                 d_out.data(), batch_conf_cut > 0.f ? d_probs.data() : nullptr);
                         for (size_t j = 0; j < d_idx.size(); ++j) {
                             const size_t idx = d_idx[j];
                             int sk = multi_n_drafts[idx];
                             int32_t* dst = multi_drafts.data() + idx * (size_t) kStride;
                             std::memcpy(dst, d_out.data() + j * (size_t) max_req_k, (size_t) sk * sizeof(int32_t));
+                            if (batch_conf_cut > 0.f && sk > 0) {
+                                sk = strata::poly::df2_conf_cap(
+                                    d_probs.data() + j * (size_t) max_req_k, sk, batch_conf_cut);
+                                multi_n_drafts[idx] = sk;
+                            }
                             Slot& sl = slots[which[idx]];
                             if (sl.grammar && sl.grammar->active() && sk > 0) {
                                 sk = sl.grammar->prune_drafts(dst, sk);
