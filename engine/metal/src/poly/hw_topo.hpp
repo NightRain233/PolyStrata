@@ -213,6 +213,19 @@ struct MetalTierDefaults {
     bool batch_mini_tree = false;
     int batch_mini_tree_m = 5;           // pre-Phase-4 default 5; apple10-64g+ = 4
     bool batch_idx_seqs = false;
+
+    // Verified Apple9 M4 <= 24 GiB Streaming & Multi-Concurrency Suite
+    bool end_read_swap_reclaim = false;   // STRATA_METAL_END_READ_SWAP_RECLAIM
+    bool bell_card_rows = false;          // STRATA_METAL_BELL_CARD_ROWS
+    int kv_cold_io_threads = 0;           // STRATA_METAL_KV_COLD_IO_THREADS (0 = legacy workers_)
+    bool qsa_hk_qkv_overlap = false;      // STRATA_METAL_QSA_HK_QKV_OVERLAP
+    int short_read_no_stage_max = 0;      // STRATA_METAL_SHORT_READ_NO_STAGE_MAX (0 = off)
+    bool scratch_sized_regrow = false;    // STRATA_METAL_SCRATCH_SIZED_REGROW
+    int stream_warmup_rounds = 0;         // STRATA_METAL_STREAM_WARMUP_ROUNDS (0 = legacy)
+    int partial_auto_window = 0;          // STRATA_METAL_PARTIAL_AUTO_WINDOW (0 = legacy cap 2)
+    bool step_bell = false;               // STRATA_METAL_STEP_BELL
+    bool df2_q4 = false;                  // STRATA_POLY_DF2_QUANT (false = kQ8_0, true = kQ4_0)
+    bool df2_cb_q4 = false;               // STRATA_POLY_DF2_CB_Q4 (false = BF16, true = Q4_0)
 };
 
 /// Resolve tier defaults for a given hardware topology and autotune state.

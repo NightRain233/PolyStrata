@@ -499,13 +499,17 @@ bool Qwen4::kv_cow_env_enabled() noexcept {
 }
 
 int Qwen4::metal_kv_cold_io_threads() noexcept {
-    static const int n = parse_kv_cold_io_threads_env(std::getenv("STRATA_METAL_KV_COLD_IO_THREADS"));
-    return n;
+    if (const char* raw = std::getenv("STRATA_METAL_KV_COLD_IO_THREADS"); raw && *raw) {
+        return parse_kv_cold_io_threads_env(raw);
+    }
+    return metal_detail::metal_tier_defaults_now().kv_cold_io_threads;
 }
 
 bool Qwen4::metal_qsa_hk_qkv_overlap_enabled() noexcept {
-    static const bool on = parse_qsa_hk_qkv_overlap_env(std::getenv("STRATA_METAL_QSA_HK_QKV_OVERLAP"));
-    return on;
+    if (const char* raw = std::getenv("STRATA_METAL_QSA_HK_QKV_OVERLAP"); raw && *raw) {
+        return parse_qsa_hk_qkv_overlap_env(raw);
+    }
+    return metal_detail::metal_tier_defaults_now().qsa_hk_qkv_overlap;
 }
 
 bool Qwen4::kv_cow_eligible_at_alloc() const noexcept {

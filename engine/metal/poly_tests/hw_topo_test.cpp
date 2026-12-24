@@ -686,6 +686,18 @@ void check_all_tier_defaults_baseline(const MetalTierDefaults& d) {
     CHECK(!d.batch_mini_tree);
     CHECK(d.batch_mini_tree_m == 5);
     CHECK(!d.batch_idx_seqs);
+    // Apple9 M4 <= 24 GiB Streaming & Multi-Concurrency Suite
+    CHECK(!d.end_read_swap_reclaim);
+    CHECK(!d.bell_card_rows);
+    CHECK(d.kv_cold_io_threads == 0);
+    CHECK(!d.qsa_hk_qkv_overlap);
+    CHECK(d.short_read_no_stage_max == 0);
+    CHECK(!d.scratch_sized_regrow);
+    CHECK(d.stream_warmup_rounds == 0);
+    CHECK(d.partial_auto_window == 0);
+    CHECK(!d.step_bell);
+    CHECK(!d.df2_q4);
+    CHECK(!d.df2_cb_q4);
 }
 
 void check_all_tier_defaults_apple10_64g(const MetalTierDefaults& d) {
@@ -769,6 +781,18 @@ void check_all_tier_defaults_apple10_64g(const MetalTierDefaults& d) {
     CHECK(d.batch_mini_tree);
     CHECK(d.batch_mini_tree_m == 4);
     CHECK(d.batch_idx_seqs);
+    // Apple9 M4 <= 24 GiB Streaming & Multi-Concurrency Suite stays strictly OFF/0 on apple10-64g+
+    CHECK(!d.end_read_swap_reclaim);
+    CHECK(!d.bell_card_rows);
+    CHECK(d.kv_cold_io_threads == 0);
+    CHECK(!d.qsa_hk_qkv_overlap);
+    CHECK(d.short_read_no_stage_max == 0);
+    CHECK(!d.scratch_sized_regrow);
+    CHECK(d.stream_warmup_rounds == 0);
+    CHECK(d.partial_auto_window == 0);
+    CHECK(!d.step_bell);
+    CHECK(!d.df2_q4);
+    CHECK(!d.df2_cb_q4);
 }
 
 void test_gate1_tier_defaults_matrix() {
@@ -818,7 +842,7 @@ void test_gate1_tier_defaults_matrix() {
         check_all_tier_defaults_baseline(metal_tier_defaults(t, false));
     }
 
-    // Verified Apple9 M4 16 GB tier: ONLY skip_unused_mmq, qsa_topk_part_release, and qsa_topk_decode_par ON
+    // Verified Apple9 M4 16 GB tier: 3 shared Apple9 fields + 12 M4-verified streaming/concurrency defaults ON
     CHECK(is_apple9_m4_tier(m4_16g));
     CHECK(!is_apple9_m3_24g_tier(m4_16g));
     CHECK(is_apple9_verified_tier(m4_16g));
@@ -830,10 +854,34 @@ void test_gate1_tier_defaults_matrix() {
         CHECK(d.skip_unused_mmq);
         CHECK(d.qsa_topk_part_release);
         CHECK(d.qsa_topk_decode_par);
-        // Clear the 3 verified Apple9 fields and confirm every other field is strictly baseline OFF!
+        CHECK(d.end_read_swap_reclaim);
+        CHECK(d.bell_card_rows);
+        CHECK(d.kv_cold_io_threads == 24);
+        CHECK(d.qsa_hk_qkv_overlap);
+        CHECK(d.short_read_no_stage_max == 31);
+        CHECK(d.scratch_sized_regrow);
+        CHECK(d.stream_warmup_rounds == 4);
+        CHECK(d.partial_auto_window == 3);
+        CHECK(d.step_bell);
+        CHECK(d.radix_tail_mark);
+        CHECK(d.df2_q4);
+        CHECK(d.df2_cb_q4);
+        // Clear the 3 shared Apple9 + 12 M4-verified fields and confirm every other field is strictly baseline OFF!
         d.skip_unused_mmq = false;
         d.qsa_topk_part_release = false;
         d.qsa_topk_decode_par = false;
+        d.end_read_swap_reclaim = false;
+        d.bell_card_rows = false;
+        d.kv_cold_io_threads = 0;
+        d.qsa_hk_qkv_overlap = false;
+        d.short_read_no_stage_max = 0;
+        d.scratch_sized_regrow = false;
+        d.stream_warmup_rounds = 0;
+        d.partial_auto_window = 0;
+        d.step_bell = false;
+        d.radix_tail_mark = false;
+        d.df2_q4 = false;
+        d.df2_cb_q4 = false;
         check_all_tier_defaults_baseline(d);
     }
     check_all_tier_defaults_baseline(metal_tier_defaults(m4_16g, false));
@@ -942,7 +990,7 @@ void test_gate1_tier_defaults_matrix() {
     if (parse_optional_bool_env("STRATA_METAL_IQ4XS_FAST") < 0) CHECK(!metal_iq4xs_fast_enabled());
     if (parse_optional_bool_env("STRATA_POLY_BATCH_DF2") < 0) CHECK(!metal_batch_df2_enabled());
 
-    // Flip topology to M4 16 GB with autotune=1: ONLY skip_unused_mmq, qsa_topk_part_release, qsa_topk_decode_par ON; gdn_state_bf16 stays OFF!
+    // Flip topology to M4 16 GB with autotune=1: 3 shared Apple9 + 12 M4-verified fields ON; gdn_state_bf16 stays OFF!
     set_hw_topo_override_for_test(&m4_16g);
     set_metal_autotune_override_for_test(1);
     {
@@ -950,6 +998,18 @@ void test_gate1_tier_defaults_matrix() {
         CHECK(d.skip_unused_mmq);
         CHECK(d.qsa_topk_part_release);
         CHECK(d.qsa_topk_decode_par);
+        CHECK(d.end_read_swap_reclaim);
+        CHECK(d.bell_card_rows);
+        CHECK(d.kv_cold_io_threads == 24);
+        CHECK(d.qsa_hk_qkv_overlap);
+        CHECK(d.short_read_no_stage_max == 31);
+        CHECK(d.scratch_sized_regrow);
+        CHECK(d.stream_warmup_rounds == 4);
+        CHECK(d.partial_auto_window == 3);
+        CHECK(d.step_bell);
+        CHECK(d.radix_tail_mark);
+        CHECK(d.df2_q4);
+        CHECK(d.df2_cb_q4);
     }
     if (parse_optional_bool_env("STRATA_METAL_GDN_STATE_BF16") < 0) CHECK(!gdn_state_bf16_flag_on());
     if (!std::getenv("STRATA_METAL_PLANAR_Q6K")) CHECK(strata::poly::metal_planar_q6k_mode() == strata::poly::kPlanarQ6KOff);
@@ -1023,6 +1083,94 @@ void test_gate1_tier_defaults_matrix() {
     CHECK(hw_topo().gpu_cores == orig.gpu_cores);
 }
 
+void test_apple9_m4_phase4_dynamic_override_and_rollback() {
+    auto make_topo = [](int cores, uint64_t ram_gib, int gen, bool is_a10) {
+        MetalHwTopo t{};
+        t.gpu_cores = cores;
+        t.host_ram_bytes = ram_gib << 30;
+        t.gpu_gen = gen;
+        t.is_apple10 = is_a10;
+        return t;
+    };
+
+    const MetalHwTopo orig = hw_topo();
+    const MetalHwTopo m4_16g = make_topo(10, 16, 16, false);
+    const MetalHwTopo m3_10c_24g = make_topo(10, 24, 15, false);
+
+    // 1. M4 16 GB + autotune=1 enables the exact 3 shared Apple9 + 12 M4-verified defaults.
+    set_hw_topo_override_for_test(&m4_16g);
+    set_metal_autotune_override_for_test(1);
+    {
+        MetalTierDefaults d = metal_tier_defaults_now();
+        CHECK(std::strcmp(metal_tier_profile_name(hw_topo(), metal_autotune_enabled()), "apple9-m4-16g") == 0);
+        CHECK(d.skip_unused_mmq);
+        CHECK(d.qsa_topk_part_release);
+        CHECK(d.qsa_topk_decode_par);
+        CHECK(d.end_read_swap_reclaim);
+        CHECK(d.bell_card_rows);
+        CHECK(d.kv_cold_io_threads == 24);
+        CHECK(d.qsa_hk_qkv_overlap);
+        CHECK(d.short_read_no_stage_max == 31);
+        CHECK(d.scratch_sized_regrow);
+        CHECK(d.stream_warmup_rounds == 4);
+        CHECK(d.partial_auto_window == 3);
+        CHECK(d.step_bell);
+        CHECK(d.radix_tail_mark);
+        CHECK(d.df2_q4);
+        CHECK(d.df2_cb_q4);
+        d.skip_unused_mmq = false;
+        d.qsa_topk_part_release = false;
+        d.qsa_topk_decode_par = false;
+        d.end_read_swap_reclaim = false;
+        d.bell_card_rows = false;
+        d.kv_cold_io_threads = 0;
+        d.qsa_hk_qkv_overlap = false;
+        d.short_read_no_stage_max = 0;
+        d.scratch_sized_regrow = false;
+        d.stream_warmup_rounds = 0;
+        d.partial_auto_window = 0;
+        d.step_bell = false;
+        d.radix_tail_mark = false;
+        d.df2_q4 = false;
+        d.df2_cb_q4 = false;
+        check_all_tier_defaults_baseline(d);
+    }
+
+    // 2. Dynamic autotune=0 on M4 16 GB rolls every field back to exact baseline OFF/0.
+    set_metal_autotune_override_for_test(0);
+    CHECK(std::strcmp(metal_tier_profile_name(hw_topo(), metal_autotune_enabled()), "off") == 0);
+    check_all_tier_defaults_baseline(metal_tier_defaults_now());
+
+    // 3. Dynamic switch to M3 24 GiB + autotune=1 keeps ONLY the 3 shared Apple9 fields (zero M4 extrapolation!).
+    set_hw_topo_override_for_test(&m3_10c_24g);
+    set_metal_autotune_override_for_test(1);
+    {
+        MetalTierDefaults d = metal_tier_defaults_now();
+        CHECK(std::strcmp(metal_tier_profile_name(hw_topo(), metal_autotune_enabled()), "apple9-m3-24g") == 0);
+        CHECK(d.skip_unused_mmq);
+        CHECK(d.qsa_topk_part_release);
+        CHECK(d.qsa_topk_decode_par);
+        d.skip_unused_mmq = false;
+        d.qsa_topk_part_release = false;
+        d.qsa_topk_decode_par = false;
+        check_all_tier_defaults_baseline(d);
+    }
+
+    // 4. Dynamic switch back to M4 16 GB + autotune=1 re-enables all 12 fields cleanly.
+    set_hw_topo_override_for_test(&m4_16g);
+    {
+        const MetalTierDefaults d = metal_tier_defaults_now();
+        CHECK(d.end_read_swap_reclaim && d.bell_card_rows && d.kv_cold_io_threads == 24 &&
+              d.qsa_hk_qkv_overlap && d.short_read_no_stage_max == 31 && d.scratch_sized_regrow &&
+              d.stream_warmup_rounds == 4 && d.partial_auto_window == 3 && d.step_bell &&
+              d.radix_tail_mark && d.df2_q4 && d.df2_cb_q4);
+    }
+
+    set_hw_topo_override_for_test(nullptr);
+    set_metal_autotune_override_for_test(-1);
+    CHECK(hw_topo().gpu_cores == orig.gpu_cores);
+}
+
 }  // namespace
 
 int main() {
@@ -1036,6 +1184,7 @@ int main() {
     test_a10_step_wave_and_widem_verify_gates();
     test_is_apple9_m4_tier_matrix();
     test_gate1_tier_defaults_matrix();
+    test_apple9_m4_phase4_dynamic_override_and_rollback();
     if (g_fail != 0) {
         std::fprintf(stderr, "hw_topo_test: %d checks failed\n", g_fail);
         return 1;
