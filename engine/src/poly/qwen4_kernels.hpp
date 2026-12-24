@@ -1187,6 +1187,41 @@ void q4_qsa_attend_nvfp4(const float* q, const uint8_t* k_nvfp4, const uint8_t* 
 #endif
                          );
 
+/// Scratch floats required for one call's packed FP16 Q tile `qh` in two-phase V3 NVFP4 QSA attention.
+inline size_t q4_qsa_attend_nvfp4_v3_qh_floats(int n_kv, int rows) noexcept {
+    if (n_kv <= 0 || rows <= 0) return 0;
+    const size_t rows_pad = (size_t(rows) + 7u) & ~size_t(7u);
+    return rows_pad * size_t(n_kv) * 8ULL * 256ULL * 2ULL / sizeof(float);
+}
+
+#if defined(STRATA_GPU_METAL)
+/// Returns true iff `q4_qsa_attend_nvfp4` on Metal is guaranteed to take its single-dispatch,
+/// zero-scratch batch kernel (`q4_qsa_attend_batch[_mma]_nvfp4[_cow]_{8,16}`), making it safe
+/// to run multiple independent sequences inside a single `gpu::metal::ParallelScope`.
+bool q4_qsa_attend_nvfp4_is_single_dispatch(int dim, int n_head, int n_kv, int rows, bool has_cow);
+
+/// Returns true iff two-phase parallel V3 MPP NVFP4 QSA attention (`pack_q` + `run_packed`)
+/// is supported and ready for this geometry on Metal.
+bool q4_qsa_attend_nvfp4_v3_can_par(int dim, int n_head, int n_kv, int rows, bool has_cow);
+
+/// Phase 1 of two-phase parallel V3 NVFP4 QSA attention: packs `q` into caller-supplied 16B-aligned `qh`.
+void q4_qsa_attend_nvfp4_v3_pack_q(const float* q, void* qh,
+                                   int dim, int n_head, int n_kv, int rows, void* stream);
+
+/// Phase 2 of two-phase parallel V3 NVFP4 QSA attention: attends over NVFP4 KV using pre-packed `qh`.
+void q4_qsa_attend_nvfp4_v3_run_packed(const void* qh, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
+                                       const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                                       float* out, int dim, int n_head, int n_kv, int rows,
+                                       float scale, int ring, void* stream);
+#else
+inline bool q4_qsa_attend_nvfp4_is_single_dispatch(int, int, int, int, bool) noexcept { return false; }
+inline bool q4_qsa_attend_nvfp4_v3_can_par(int, int, int, int, bool) noexcept { return false; }
+inline void q4_qsa_attend_nvfp4_v3_pack_q(const float*, void*, int, int, int, int, void*) noexcept {}
+inline void q4_qsa_attend_nvfp4_v3_run_packed(const void*, const uint8_t*, const uint8_t*,
+                                              const int32_t*, int, const int32_t*,
+                                              float*, int, int, int, int, float, int, void*) noexcept {}
+#endif
+
 /// For tests: false forces q4_qsa_attend_nvfp4() (and on Metal, q4_attend_nvfp4()) to take the fused SIMT batch
 /// kernel instead of the FP16 MMA/Tensor Core prompt kernel so the two can be compared against each other and FP64
 /// (default true).
