@@ -7699,6 +7699,7 @@ int64_t Engine::kv_ahead() const {
 
 void Engine::drop_all_recordings() {
 #if !defined(STRATA_GPU_METAL)
+    finish_async_loan_return(true);
     ck(cudaDeviceSynchronize(), "dropping the recordings");
     for (void* g : graphs_) ck(cudaGraphExecDestroy((cudaGraphExec_t) g), "a recording");
     graphs_.clear();
@@ -7739,6 +7740,7 @@ void Engine::demote_kv(bool force) {
             return;
         }
     }
+    finish_async_loan_return(true);
     const auto t0 = std::chrono::steady_clock::now();
     const int64_t sync_rows = demote_kv_live_rows(demote_reclaim_, pos_, load_rows_hi_);
     ck(cudaDeviceSynchronize(), "demoting the attention cache");
@@ -7994,6 +7996,7 @@ void Engine::demote_kv(bool force) {
 
 bool Engine::promote_kv() {
     if (!kv_staged_ || !kv_demoted_) return false;
+    finish_async_loan_return(true);
     const auto t0 = std::chrono::steady_clock::now();
     ck(cudaDeviceSynchronize(), "promoting the attention cache");
     const int was_resident = opt_.kv_resident, was_cache = opt_.kv_block_cache;
@@ -8571,9 +8574,9 @@ size_t Engine::release_card_kv() {
 }
 
 // Every expert on its way into the cache arrives and takes its slot.
-void Engine::settle_swaps() {
+void Engine::settle_swaps(bool drain_loan) {
     OnCard here(device_, split_);
-    finish_async_loan_return(true);
+    if (drain_loan) finish_async_loan_return(true);
     if (n_swap_ == 0) return;
     const auto failed = [&] {
         std::lock_guard<std::mutex> l(swap_m_);
@@ -9894,6 +9897,7 @@ void Engine::free_exp_slabs() {
 void Engine::free_shared_exp_slabs(bool sync) {
     if (shared_exp_slabs_.empty()) return;
     if (sync) {
+        finish_async_loan_return(true);
         if (up_) ck(cudaStreamSynchronize(cs(up_)), "free shared expert slabs");
         if (st_) sync_st("free shared expert slabs");
     }
@@ -13619,10 +13623,13 @@ void Engine::lend_prompt() {
     }
 }
 
-void Engine::widen_stage(bool two_layers) {
+void Engine::widen_stage(bool two_layers, size_t max_wide_bytes) {
     finish_async_loan_return(true);
     // STRATA_POLY_STAGE_NEXT: two layers' width only for a read whose layers copy the next one's experts (read())
     size_t wide = two_layers || !stage_wide1_ ? stage_wide_ : std::min(stage_wide_, stage_wide1_);
+    if (max_wide_bytes > 0) {
+        wide = std::min(wide, std::max(stage_narrow_, max_wide_bytes));
+    }
     if (stage_lent_ || wide <= stage_narrow_) {
         if (stage_decode_lent_) restore_stage_from_decode();
         return;
@@ -14267,7 +14274,12 @@ void Engine::end_read(bool allow_refill) {
                 const size_t after_grow = expert_cache_bytes();
                 if ((!pool_on_ || !pool_claimed_) && after_grow > before_grow) dxgi_reclaim_.note_alloc(after_grow - before_grow);
 #if !defined(STRATA_GPU_SYCL)
-                if (cuda_agg_reclaimed) finish_async_loan_return(true);
+                // Default-safe sync after cuda_agg loan return; opt-in STRATA_POLY_CUDA_AGG_ASYNC_RETURN=1
+                // lets loan_ret_ stream 64-expert batches on up_ during Decode while Engine::run() settles
+                // only swap_st_ and polls finish_async_loan_return(false) (freeze_experts_ always drains sync).
+                if (cuda_agg_end_read_drains_loan_ret(cuda_agg_reclaimed, cuda_agg_async_return_, freeze_experts_)) {
+                    finish_async_loan_return(true);
+                }
 #endif
             } else held_is_budget();
             const size_t residual = residual_stage_cut_after_merged_reclaim(reclaim, grow);
@@ -14507,7 +14519,8 @@ int Engine::grow_cache(size_t bytes, bool later) {
             uint8_t* s = exp_ + exp_at_;
             exp_at_ += L.slot_bytes;
             coming_[(size_t) c.il * n_expert_ + (size_t) c.e] = 1;
-            entries.push_back({c.il, c.e, s, mirror(c.il, c.e)});
+            const bool is_mapped = soft_mmap_ || (mapped_expert(c.il, (size_t) c.e) && !has_cold_lut(c.il, c.e));
+            entries.push_back({c.il, c.e, s, mirror(c.il, c.e), is_mapped});
         }
         staged_il_ = -1;
         ring_il_ = -1;
@@ -14743,7 +14756,7 @@ void Engine::copy_loan_batches() {
                 err = cudaEventSynchronize((cudaEvent_t) loan_pin_ev_[pin_b]);
                 if (err == cudaSuccess) {
                     uint8_t* h = loan_pin_[pin_b];
-                    const bool mapped = mapped_expert(le.il, e);
+                    const bool mapped = le.mapped;
                     const auto get = [&](uint8_t* dst, const uint8_t* src, size_t n) {
                         if (mapped || !read_file(dst, src, n)) std::memcpy(dst, src, n);
                     };
@@ -14934,22 +14947,28 @@ void Engine::evict_pass_graphs(size_t max_keep) {
 
 // What a layer copies to the staging buffer ahead of its routing: the experts outside the cache, the most used
 // first, as many as the buffer holds.  Worked out when the layer runs: the cache changes (follow()).
-void Engine::plan_ahead(Layer& L, int il) {
+void Engine::plan_ahead(Layer& L, int il, bool uncapped) {
     L.ahead.clear();
     for (int e = 0; e < n_expert_; ++e)
         if (!L.slot[(size_t) e]) L.ahead.push_back(e);
-    size_t cap = stage_bytes_ / (L.gu_step + L.d_bytes);
     int half = 0;
-    const bool ring_ok = stage_ring_enabled() && ring_plan_for(L, &half);
-    if (ring_ok)
-        cap = std::min(cap, (size_t) 2 * (size_t) half);   // two rounds, a half each
+    bool ring_ok = false;
+    size_t cap = L.ahead.size();
+    if (!uncapped) {
+        cap = stage_bytes_ / (L.gu_step + L.d_bytes);
+        ring_ok = stage_ring_enabled() && ring_plan_for(L, &half);
+        if (ring_ok)
+            cap = std::min(cap, (size_t) 2 * (size_t) half);   // two rounds, a half each
+    }
     const bool bulk_pin_on = !bulk_pin_empty();
     const bool bulk_prioritized = bulk_pin_on && !prior_.empty() && L.ahead.size() > cap;
     if (!prior_.empty() && (!bulk_pin_on || L.ahead.size() > cap)) {
         const int64_t* used = prior_.data() + (size_t) il * n_expert_;
         std::stable_sort(L.ahead.begin(), L.ahead.end(), [used](int32_t a, int32_t b) { return used[a] > used[b]; });
     }
-    L.ahead.resize(std::min(L.ahead.size(), cap));
+    if (!uncapped) {
+        L.ahead.resize(std::min(L.ahead.size(), cap));
+    }
 #if defined(STRATA_GPU_METAL)
     // Preserve which experts are prioritized into Half 0 vs Half 1, while sorting each staged chunk
     // ascending by expert ID so metal_stage_copy() issues sequential/coalesced SSD reads.
@@ -15969,6 +15988,13 @@ void Engine::follow(int written) {
         }
         n_free += s.at.load() == Swap::kFree;
     }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    // Opt-in STRATA_POLY_CUDA_AGG_ASYNC_RETURN=1: while loan_ret_ streams returned experts on up_,
+    // skip dispatching competing swap_st_ trades (both Engine::run() and batched step_*() paths) so
+    // swap_st_ neither contends on PCIe nor triggers mirror_give() -> cudaStreamSynchronize(up_) stalls.
+    // Completed swaps, d_use_ folding, and finish_async_loan_return(false) polling above still run.
+    if (cuda_agg_async_return_ && loan_ret_.active()) written = 0;
+#endif
     if (written <= 0 || n_swap_ == 0 || (all_cached() && refill_.empty())) return;
     const float keep = std::exp2(-(float) written / (float) swap_half());
     for (float& r : recent_) r *= keep;
@@ -16570,9 +16596,12 @@ void Engine::load(const Options& o) {
     // Opt-in CUDA/HIP large-M token-aggregated MoE prefill (default OFF; active only for exact "1").
     cuda_moe_agg_enabled_ = cuda_moe_agg_flag_on(std::getenv("STRATA_POLY_CUDA_MOE_AGG"));
     cuda_agg_ring_stage_ = parse_cuda_agg_ring_stage(std::getenv("STRATA_POLY_CUDA_AGG_RING_STAGE"));
+    cuda_agg_ring_stage_cap_mib_ =
+        parse_cuda_agg_ring_stage_cap_mib(std::getenv("STRATA_POLY_CUDA_AGG_RING_STAGE_CAP_MIB"));
     cuda_agg_win_outer_cap_ = parse_cuda_agg_win_outer(
         std::getenv("STRATA_POLY_CUDA_AGG_WIN_OUTER"),
         cuda_agg_ring_stage_ > 0 ? kCudaAggWinOuterRingMax : kCudaAggWinOuterMax);
+    cuda_agg_async_return_ = parse_cuda_agg_async_return_env(std::getenv("STRATA_POLY_CUDA_AGG_ASYNC_RETURN"));
 #endif
     // STRATA_POLY_BELL_MULTI: multi-row GPU doorbell (up to kBellMaxRows / bell_cap_jobs_); default ON on CUDA.
     {
@@ -20053,6 +20082,7 @@ void Engine::note_host_ram_ok() {
 
 size_t Engine::shrink_host_ram(size_t target_bytes) {
     if (target_bytes == 0) return 0;
+    finish_async_loan_return(true);
     size_t freed = 0;
     drop_next_gather();
     if (!in_read_) {
@@ -22040,7 +22070,8 @@ void Engine::pool_reseed() {
     for (size_t il = 0; il < layers_.size(); ++il)
         if (layers_[il].moe_cache)
             for (size_t e = 0; e < ne; ++e)
-                if (!layers_[il].slot[e] && (kept_.empty() || !kept_[il * ne + e]) &&
+                if (!layers_[il].slot[e] && (coming_.empty() || !coming_[il * ne + e]) &&
+                    (kept_.empty() || !kept_[il * ne + e]) &&
                     !has_cold_lut((int) il, (int) e) && prompt_use_[il * ne + e] > 0.f)
                     cands.push_back({prompt_use_[il * ne + e], il * ne + e});
     std::fill(prompt_use_.begin(), prompt_use_.end(), 0.f);
@@ -22538,7 +22569,7 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
     ck(cudaEventSynchronize((cudaEvent_t) ev_), "router");
     stats_.route_wait_ms += ms_since(t0);
     if (block_pass_) route_block(il, h_rl_, n);
-    if (pool_ && prompt_rows_ >= 4096 && !block_pass_) {
+    if (pool_ && prompt_rows_ >= 4096 && !block_pass_ && !loan_ret_.active()) {
         rekeep();
         pool_reseed();
     }
@@ -23030,7 +23061,7 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
     ck(cudaEventSynchronize((cudaEvent_t) ev_), "router");
     stats_.route_wait_ms += ms_since(t0);
     if (block_pass_) route_block(il, h_rl_, n);
-    if (pool_ && prompt_rows_ >= 4096 && !block_pass_) {
+    if (pool_ && prompt_rows_ >= 4096 && !block_pass_ && !loan_ret_.active()) {
         if (pending.active) {
             defer_finish(pending);
             if (apply_prev) (*apply_prev)();
@@ -31847,8 +31878,20 @@ void Engine::run(const int32_t* tokens, int n) {
     // card_far_ call that routes to it goes to the host.
     lock_settle();
     if (n_swap_ > 0) {
-        settle_swaps();
-        follow(n < moe_stage_min_rows() ? n : 0);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        const bool drain_loan =
+            cuda_agg_run_drains_loan_ret(cuda_agg_async_return_, freeze_experts_, n, moe_stage_min_rows());
+#else
+        constexpr bool drain_loan = true;
+#endif
+        settle_swaps(drain_loan);
+        // When STRATA_POLY_CUDA_AGG_ASYNC_RETURN=1 keeps loan_ret_ streaming on up_ during Decode,
+        // settle_swaps(false) already ran follow(0) (polling finish_async_loan_return(false), folding
+        // d_use_, and retiring any swap_st_ arrivals). Defer new swap_st_ trade dispatches until
+        // loan_ret_ completes so swap_st_ does not contend on PCIe or trigger mirror_give() up_ syncs.
+        if (drain_loan || !loan_ret_.active()) {
+            follow(n < moe_stage_min_rows() ? n : 0);
+        }
     }
     tok_ = tokens;
     const size_t e_row = (size_t) n_embd_, r_row = (size_t) streams() * e_row;
@@ -32079,7 +32122,7 @@ void Engine::run(const int32_t* tokens, int n) {
     bell_chunk_rows_ = (bell_ && n * n_used_ > kBellJobs) ? std::max(1, kBellJobs / std::max(1, n_used_)) : 0;
     bell_counts_ |= bell_;
 #if !defined(STRATA_GPU_METAL)
-    if (bell_ && pool_ && prompt_rows_ >= 4096 && !block_pass_) {
+    if (bell_ && pool_ && prompt_rows_ >= 4096 && !block_pass_ && !loan_ret_.active()) {
         rekeep();
         pool_reseed();
     }
@@ -33896,7 +33939,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
     bell_chunk_rows_ = (bell_ && R * n_used_ > kBellJobs) ? std::max(1, kBellJobs / std::max(1, n_used_)) : 0;
     bell_counts_ |= bell_;
 #if !defined(STRATA_GPU_METAL)
-    if (bell_ && pool_ && prompt_rows_ >= 4096) {
+    if (bell_ && pool_ && prompt_rows_ >= 4096 && !loan_ret_.active()) {
         rekeep();
         pool_reseed();
     }
@@ -35273,7 +35316,7 @@ void Engine::step_batch(const int* seqs, const int32_t* tokens, const int* row_c
     bell_chunk_rows_ = (bell_ && R * n_used_ > kBellJobs) ? std::max(1, kBellJobs / std::max(1, n_used_)) : 0;
     bell_counts_ |= bell_;
 #if !defined(STRATA_GPU_METAL)
-    if (bell_ && pool_ && prompt_rows_ >= 4096) {
+    if (bell_ && pool_ && prompt_rows_ >= 4096 && !loan_ret_.active()) {
         rekeep();
         pool_reseed();
     }
@@ -37227,7 +37270,27 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     }
     // STRATA_POLY_STAGE_NEXT: where a call's row tables go to the card by a kernel (kernel_tables_): a copy of them
     // would wait behind the next layer's experts on the card's one upload copy engine
-    widen_stage(opt_.stage_ring && opt_.stage_next && kernel_tables_ && !groups && n_packs <= 2);
+    const bool two_layers_stage = opt_.stage_ring && opt_.stage_next && kernel_tables_ && !groups && n_packs <= 2;
+    size_t stage_cap_bytes = 0;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (cuda_agg_ring_stage_ >= 2 && cuda_agg_ring_stage_cap_mib_ > 0 && cuda_agg_plan_ok && !all_cached() &&
+        cuda_agg_wins.size() == 1 && up_ != nullptr && cuda_agg_ring_nonblocking_stage()) {
+        size_t max_exp_bytes = 0;
+        const int lim = std::min(hi_, n_layer_);
+        for (int il = lo_; il < lim; ++il) {
+            const Layer& L = layers_[(size_t) il];
+            if (L.moe && L.mmq) {
+                max_exp_bytes = std::max(max_exp_bytes, L.gu_step + L.d_bytes);
+            }
+        }
+        const size_t raw_cap = static_cast<size_t>(cuda_agg_ring_stage_cap_mib_) << 20;
+        const size_t natural_wide =
+            two_layers_stage || !stage_wide1_ ? stage_wide_ : std::min(stage_wide_, stage_wide1_);
+        stage_cap_bytes = cuda_agg_capped_stage_bytes(natural_wide, stage_narrow_, raw_cap,
+                                                      cuda_agg_ring_stage_, max_exp_bytes, kTail);
+    }
+#endif
+    widen_stage(two_layers_stage, stage_cap_bytes);
     turn = share_to(hi_);
     if (pos_ + n > opt_.max_context)
         throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
@@ -38243,7 +38306,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                         void ensure_planned(int il) {
                             if (il < 0 || il >= n_layers || planned[(size_t) il]) return;
                             Layer& L = e.layers_[(size_t) il];
-                            e.plan_ahead(L, il);
+                            e.plan_ahead(L, il, /*uncapped=*/e.cuda_agg_ring_stage_cap_mib_ > 0);
                             const int per_slot = per_slot_for(il);
                             layer_chunks[(size_t) il] = plan_cuda_agg_ring_chunks((int) L.ahead.size(), per_slot);
                             layer_enqueued[(size_t) il] = 0;

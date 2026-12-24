@@ -140,6 +140,66 @@ void test_flag_parser() {
           "embed_bcast 'true' -> true on CUDA/HIP, false on Metal/SYCL");
     check(set_env("0") && !cuda_agg_embed_bcast_enabled(), "embed_bcast reset '0' -> false");
     (void) set_env(had_orig ? orig_val.c_str() : nullptr);
+
+    // STRATA_POLY_CUDA_AGG_ASYNC_RETURN strict ASCII case-insensitive parser (default OFF)
+    using strata::poly::parse_cuda_agg_async_return_env;
+    check(!parse_cuda_agg_async_return_env(nullptr), "async_return nullptr -> false");
+    check(!parse_cuda_agg_async_return_env(""), "async_return empty -> false");
+    check(!parse_cuda_agg_async_return_env("0"), "async_return '0' -> false");
+    check(!parse_cuda_agg_async_return_env("off"), "async_return 'off' -> false");
+    check(!parse_cuda_agg_async_return_env("OFF"), "async_return 'OFF' -> false");
+    check(!parse_cuda_agg_async_return_env("false"), "async_return 'false' -> false");
+    check(!parse_cuda_agg_async_return_env("no"), "async_return 'no' -> false");
+    check(!parse_cuda_agg_async_return_env("2"), "async_return '2' -> false");
+    check(!parse_cuda_agg_async_return_env("10"), "async_return '10' -> false");
+    check(!parse_cuda_agg_async_return_env(" 1"), "async_return ' 1' -> false");
+    check(!parse_cuda_agg_async_return_env("1 "), "async_return '1 ' -> false");
+    check(parse_cuda_agg_async_return_env("1"), "async_return '1' -> true");
+    check(parse_cuda_agg_async_return_env("true"), "async_return 'true' -> true");
+    check(parse_cuda_agg_async_return_env("TRUE"), "async_return 'TRUE' -> true");
+    check(parse_cuda_agg_async_return_env("True"), "async_return 'True' -> true");
+    check(parse_cuda_agg_async_return_env("on"), "async_return 'on' -> true");
+    check(parse_cuda_agg_async_return_env("ON"), "async_return 'ON' -> true");
+    check(parse_cuda_agg_async_return_env("yes"), "async_return 'yes' -> true");
+    check(parse_cuda_agg_async_return_env("YES"), "async_return 'YES' -> true");
+
+    // STRATA_POLY_CUDA_AGG_RING_STAGE_CAP_MIB parser (0/unset=off, auto=192, [64, 1024] MiB clamped)
+    using strata::poly::kCudaAggRingStageCapAutoMib;
+    using strata::poly::kCudaAggRingStageCapMaxMib;
+    using strata::poly::kCudaAggRingStageCapMinMib;
+    using strata::poly::parse_cuda_agg_ring_stage_cap_mib;
+    check(kCudaAggRingStageCapAutoMib == 192 && kCudaAggRingStageCapMinMib == 64 && kCudaAggRingStageCapMaxMib == 1024,
+          "ring_stage_cap_mib constants");
+    check(parse_cuda_agg_ring_stage_cap_mib(nullptr) == 0, "ring_stage_cap_mib nullptr -> 0");
+    check(parse_cuda_agg_ring_stage_cap_mib("") == 0, "ring_stage_cap_mib empty -> 0");
+    check(parse_cuda_agg_ring_stage_cap_mib("0") == 0, "ring_stage_cap_mib '0' -> 0");
+    check(parse_cuda_agg_ring_stage_cap_mib("00") == 0, "ring_stage_cap_mib '00' -> 0");
+    check(parse_cuda_agg_ring_stage_cap_mib("auto") == 192, "ring_stage_cap_mib 'auto' -> 192");
+    check(parse_cuda_agg_ring_stage_cap_mib("AUTO") == 192, "ring_stage_cap_mib 'AUTO' -> 192");
+    check(parse_cuda_agg_ring_stage_cap_mib("Auto") == 192, "ring_stage_cap_mib 'Auto' -> 192");
+    check(parse_cuda_agg_ring_stage_cap_mib("1") == 64, "ring_stage_cap_mib '1' clamped -> 64");
+    check(parse_cuda_agg_ring_stage_cap_mib("32") == 64, "ring_stage_cap_mib '32' clamped -> 64");
+    check(parse_cuda_agg_ring_stage_cap_mib("63") == 64, "ring_stage_cap_mib '63' clamped -> 64");
+    check(parse_cuda_agg_ring_stage_cap_mib("64") == 64, "ring_stage_cap_mib '64' -> 64");
+    check(parse_cuda_agg_ring_stage_cap_mib("128") == 128, "ring_stage_cap_mib '128' -> 128");
+    check(parse_cuda_agg_ring_stage_cap_mib("192") == 192, "ring_stage_cap_mib '192' -> 192");
+    check(parse_cuda_agg_ring_stage_cap_mib("256") == 256, "ring_stage_cap_mib '256' -> 256");
+    check(parse_cuda_agg_ring_stage_cap_mib("1024") == 1024, "ring_stage_cap_mib '1024' -> 1024");
+    check(parse_cuda_agg_ring_stage_cap_mib("1025") == 1024, "ring_stage_cap_mib '1025' clamped -> 1024");
+    check(parse_cuda_agg_ring_stage_cap_mib("4096") == 1024, "ring_stage_cap_mib '4096' clamped -> 1024");
+    check(parse_cuda_agg_ring_stage_cap_mib("999999999999999999999999") == 1024,
+          "ring_stage_cap_mib huge digits clamped -> 1024");
+    check(parse_cuda_agg_ring_stage_cap_mib("999999999999999999999999abc") == 0,
+          "ring_stage_cap_mib huge digits + garbage -> 0");
+    check(parse_cuda_agg_ring_stage_cap_mib("off") == 0, "ring_stage_cap_mib 'off' -> 0");
+    check(parse_cuda_agg_ring_stage_cap_mib("abc") == 0, "ring_stage_cap_mib 'abc' -> 0");
+    check(parse_cuda_agg_ring_stage_cap_mib("-192") == 0, "ring_stage_cap_mib '-192' -> 0");
+    check(parse_cuda_agg_ring_stage_cap_mib("+192") == 0, "ring_stage_cap_mib '+192' -> 0");
+    check(parse_cuda_agg_ring_stage_cap_mib("192m") == 0, "ring_stage_cap_mib trailing garbage -> 0");
+    check(parse_cuda_agg_ring_stage_cap_mib(" 192") == 0, "ring_stage_cap_mib leading space -> 0");
+    check(parse_cuda_agg_ring_stage_cap_mib("192 ") == 0, "ring_stage_cap_mib trailing space -> 0");
+    check(parse_cuda_agg_ring_stage_cap_mib(" auto") == 0, "ring_stage_cap_mib leading space auto -> 0");
+    check(parse_cuda_agg_ring_stage_cap_mib("auto ") == 0, "ring_stage_cap_mib trailing space auto -> 0");
 }
 
 void test_window_partitioning() {
@@ -1019,6 +1079,143 @@ void test_vram_layout_alignment() {
     }
 }
 
+void test_ring_stage_cap_and_async_return_policy() {
+    using namespace strata::poly;
+
+    constexpr size_t kMiB = size_t(1) << 20;
+    constexpr size_t kTail = 256u;
+    const size_t narrow = 128u * kMiB;
+    const size_t nvfp4_gu = 1179648u;   // ~1.125 MiB (256B aligned)
+    const size_t nvfp4_dn = 589824u;    // ~0.5625 MiB
+    const size_t nvfp4_exp = nvfp4_gu + nvfp4_dn;  // ~1.6875 MiB
+    const size_t nvfp4_wide = 256u * nvfp4_exp;    // ~432 MiB full layer
+    const size_t iq3s_gu = 851968u;
+    const size_t iq3s_dn = 425984u;
+    const size_t iq3s_exp = iq3s_gu + iq3s_dn;     // ~1.22 MiB
+    const size_t iq3s_wide = 256u * iq3s_exp;      // ~312 MiB full layer
+
+    // 1. cap = 0 (OFF) -> byte-identical wide unchanged
+    check(cuda_agg_capped_stage_bytes(nvfp4_wide, narrow, 0, 3, nvfp4_exp, kTail) == nvfp4_wide,
+          "capped_stage cap=0 (OFF) -> wide unchanged");
+    check(cuda_agg_capped_stage_bytes(iq3s_wide, narrow, 0, 3, iq3s_exp, kTail) == iq3s_wide,
+          "capped_stage IQ3_S cap=0 (OFF) -> wide unchanged");
+
+    // 2. wide <= narrow -> wide unchanged
+    check(cuda_agg_capped_stage_bytes(narrow, narrow, 192u * kMiB, 3, nvfp4_exp, kTail) == narrow,
+          "capped_stage wide==narrow -> wide unchanged");
+    check(cuda_agg_capped_stage_bytes(64u * kMiB, narrow, 192u * kMiB, 3, nvfp4_exp, kTail) == 64u * kMiB,
+          "capped_stage wide<narrow -> wide unchanged");
+
+    // 3. Normal 192 MiB ("auto") cap on NVFP4 & IQ3_S
+    {
+        const size_t cap = static_cast<size_t>(parse_cuda_agg_ring_stage_cap_mib("auto")) * kMiB;
+        const size_t got_nv = cuda_agg_capped_stage_bytes(nvfp4_wide, narrow, cap, 3, nvfp4_exp, kTail);
+        const size_t got_iq = cuda_agg_capped_stage_bytes(iq3s_wide, narrow, cap, 3, iq3s_exp, kTail);
+        check(got_nv == 192u * kMiB, "capped_stage NVFP4 auto -> 192 MiB");
+        check(got_iq == 192u * kMiB, "capped_stage IQ3_S auto -> 192 MiB");
+        const size_t stride_nv = cuda_agg_ring_slot_stride(got_nv, 3);
+        const size_t stride_iq = cuda_agg_ring_slot_stride(got_iq, 3);
+        const int per_nv = cuda_agg_ring_per_slot(stride_nv, nvfp4_gu, nvfp4_dn, kTail);
+        const int per_iq = cuda_agg_ring_per_slot(stride_iq, iq3s_gu, iq3s_dn, kTail);
+        check(per_nv >= 30 && per_iq >= 45, "capped_stage 192 MiB yields healthy per_slot for NVFP4 & IQ3_S");
+
+        // Uncapped plan_ahead contract: 199 cold NVFP4 experts fit in 192 MiB K=3 ring with ZERO overflow,
+        // whereas legacy single-shot stage_bytes_ truncation would spill 199 - (192 MiB / exp) = 86 experts!
+        const int legacy_capped_ahead = static_cast<int>(got_nv / nvfp4_exp);
+        check(legacy_capped_ahead < 199, "192 MiB < 199 NVFP4 cold experts (proves uncapped plan_ahead is needed)");
+        const auto chunks_uncapped = plan_cuda_agg_ring_chunks(199, per_nv);
+        check(!chunks_uncapped.empty(), "uncapped 199 cold experts -> non-empty ring chunks");
+        int covered = 0;
+        for (const auto& ch : chunks_uncapped) {
+            check(ch.count >= 1 && ch.count <= per_nv, "every uncapped ring chunk fits inside per_slot");
+            covered += ch.count;
+        }
+        check(covered == 199, "uncapped plan_ahead covers all 199 cold experts with 0 overflow");
+    }
+
+    // 4. cap < narrow -> clamped up to narrow (widen_stage skips widening with 0 evictions)
+    {
+        const size_t got = cuda_agg_capped_stage_bytes(nvfp4_wide, narrow, 64u * kMiB, 3, nvfp4_exp, kTail);
+        check(got == narrow, "capped_stage cap < narrow -> clamped up to narrow");
+        const int per = cuda_agg_ring_per_slot(cuda_agg_ring_slot_stride(got, 3), nvfp4_gu, nvfp4_dn, kTail);
+        check(per >= 1, "capped_stage narrow floor still guarantees per_slot >= 1");
+    }
+
+    // 5. cap < K * min_slot_stride floor -> clamped up to K * align256(max_exp + tail + 256)
+    {
+        const size_t big_gu = 6u * kMiB + 128u;
+        const size_t big_dn = 4u * kMiB + 64u;
+        const size_t big_exp = big_gu + big_dn;
+        const size_t small_narrow = 16u * kMiB;
+        const size_t small_cap = 24u * kMiB;
+        const size_t big_wide = 512u * kMiB;
+        for (int K = 2; K <= kCudaAggRingStageMax; ++K) {
+            const size_t got = cuda_agg_capped_stage_bytes(big_wide, small_narrow, small_cap, K, big_exp, kTail);
+            const size_t expected_slot = cuda_agg_align_up(big_exp + kTail + 256u, 256u);
+            const size_t expected_floor = static_cast<size_t>(K) * expected_slot;
+            const size_t expected = std::min(big_wide, std::max({small_cap, small_narrow, expected_floor}));
+            check(got == expected, "capped_stage clamps up to exact K * align256(max_exp + tail + 256) floor");
+            const size_t stride = cuda_agg_ring_slot_stride(got, K);
+            const int per = cuda_agg_ring_per_slot(stride, big_gu, big_dn, kTail);
+            check(per >= 1, "capped_stage K*1_expert floor guarantees per_slot >= 1 across K=2..4");
+        }
+    }
+
+    // 6. K * min_slot_stride > wide -> never widens beyond natural wide
+    {
+        const size_t huge_exp = 40u * kMiB;
+        const size_t tiny_wide = 64u * kMiB;
+        const size_t tiny_narrow = 16u * kMiB;
+        check(cuda_agg_capped_stage_bytes(tiny_wide, tiny_narrow, 32u * kMiB, 3, huge_exp, kTail) == tiny_wide,
+              "capped_stage min_ring_bytes > wide -> capped at wide");
+    }
+
+    // 7. cap > wide -> never widens beyond natural wide
+    check(cuda_agg_capped_stage_bytes(iq3s_wide, narrow, 1024u * kMiB, 3, iq3s_exp, kTail) == iq3s_wide,
+          "capped_stage cap > wide -> capped at wide");
+
+    // 8. Overflow guard on huge max_exp_bytes -> saturates safely to wide
+    check(cuda_agg_capped_stage_bytes(nvfp4_wide, narrow, 192u * kMiB, 4, ~size_t(0) - 10u, kTail) == nvfp4_wide,
+          "capped_stage huge max_exp_bytes overflow-safe -> wide");
+    check(cuda_agg_capped_stage_bytes(nvfp4_wide, narrow, 192u * kMiB, 4, (~size_t(0)) / 2u, kTail) == nvfp4_wide,
+          "capped_stage K*min_slot_stride overflow-safe -> wide");
+
+    // 9. end_read() and Engine::run() settle_swaps(drain_loan) drain contract:
+    //    - Default OFF (async_return_opt == false): ALWAYS drains synchronously (byte-identical baseline).
+    //    - freeze_experts == true: ALWAYS drains synchronously (deterministic).
+    //    - Prefill-sized Engine::run() (n >= moe_stage_min_rows): ALWAYS drains synchronously.
+    //    - Opt-in STRATA_POLY_CUDA_AGG_ASYNC_RETURN=1 during Decode-sized Engine::run() (1 <= n < moe_stage_min_rows):
+    //      skips synchronous drain so loan_ret_ streams on up_ while settle_swaps(false) only drains swap_st_.
+    check(!cuda_agg_end_read_drains_loan_ret(/*reclaimed=*/false, false, false),
+          "end_read drain: not reclaimed -> false");
+    check(cuda_agg_end_read_drains_loan_ret(/*reclaimed=*/true, /*opt=*/false, /*freeze=*/false),
+          "end_read drain: default OFF -> true");
+    check(cuda_agg_end_read_drains_loan_ret(/*reclaimed=*/true, /*opt=*/true, /*freeze=*/true),
+          "end_read drain: freeze_experts overrides opt-in -> true");
+    check(!cuda_agg_end_read_drains_loan_ret(/*reclaimed=*/true, /*opt=*/true, /*freeze=*/false),
+          "end_read drain: opt-in & !freeze -> false");
+
+    constexpr int kMinStageRows = 64;
+    for (int n : {1, 2, 4, 8, 16, 63, 64, 128, 1024}) {
+        check(cuda_agg_run_drains_loan_ret(/*opt=*/false, /*freeze=*/false, n, kMinStageRows),
+              "run drain: default OFF always drains");
+        check(cuda_agg_run_drains_loan_ret(/*opt=*/true, /*freeze=*/true, n, kMinStageRows),
+              "run drain: freeze_experts always drains");
+    }
+    check(cuda_agg_run_drains_loan_ret(/*opt=*/true, /*freeze=*/false, 0, kMinStageRows),
+          "run drain: n<=0 conservatively drains");
+    check(!cuda_agg_run_drains_loan_ret(/*opt=*/true, /*freeze=*/false, 1, kMinStageRows),
+          "run drain: opt-in decode n=1 skips loan_ret_ sync");
+    check(!cuda_agg_run_drains_loan_ret(/*opt=*/true, /*freeze=*/false, 8, kMinStageRows),
+          "run drain: opt-in MTP window n=8 skips loan_ret_ sync");
+    check(!cuda_agg_run_drains_loan_ret(/*opt=*/true, /*freeze=*/false, 63, kMinStageRows),
+          "run drain: opt-in n=63 (<64) skips loan_ret_ sync");
+    check(cuda_agg_run_drains_loan_ret(/*opt=*/true, /*freeze=*/false, 64, kMinStageRows),
+          "run drain: prefill-sized n=64 (>=64) always drains");
+    check(cuda_agg_run_drains_loan_ret(/*opt=*/true, /*freeze=*/false, 1024, kMinStageRows),
+          "run drain: prefill-sized n=1024 always drains");
+}
+
 }  // namespace
 
 int main() {
@@ -1030,6 +1227,7 @@ int main() {
     test_out_sync_helper();
     test_ring_disjointness_exhaustive();
     test_vram_layout_alignment();
+    test_ring_stage_cap_and_async_return_policy();
     std::printf("poly_cuda_moe_agg_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
 }

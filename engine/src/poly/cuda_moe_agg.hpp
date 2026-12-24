@@ -22,6 +22,9 @@ inline constexpr int kCudaAggWinOuterMax = 16384;
 inline constexpr int kCudaAggWinOuterRingMax = 20480;
 inline constexpr int kCudaAggRingStageMax = 4;
 inline constexpr int kCudaAggRingStageDefault = 3;
+inline constexpr int kCudaAggRingStageCapAutoMib = 192;
+inline constexpr int kCudaAggRingStageCapMinMib = 64;
+inline constexpr int kCudaAggRingStageCapMaxMib = 1024;
 
 /// Strict opt-in parser for STRATA_POLY_CUDA_MOE_AGG: true iff v == "1".
 constexpr bool cuda_moe_agg_flag_on(const char* v) noexcept {
@@ -44,14 +47,43 @@ constexpr bool cuda_agg_ieq(const char* a, const char* b) noexcept {
     return *a == '\0' && *b == '\0';
 }
 
+/// Strict ASCII case-insensitive bool env parser: accepts "1", "true", "on", "yes" only;
+/// nullptr/empty/"0"/"false"/"off"/"no"/whitespace/other -> false.
+constexpr bool cuda_agg_parse_bool_env(const char* v) noexcept {
+    if (v == nullptr || v[0] == '\0') return false;
+    return cuda_agg_ieq(v, "1") || cuda_agg_ieq(v, "true") ||
+           cuda_agg_ieq(v, "on") || cuda_agg_ieq(v, "yes");
+}
+
 }  // namespace detail
 
 /// Strict ASCII case-insensitive opt-in parser for STRATA_POLY_CUDA_AGG_EMBED_BCAST:
 /// accepts "1", "true", "on", "yes" only; nullptr/empty/"0"/"false"/"off"/"no"/other -> false.
 constexpr bool parse_cuda_agg_embed_bcast_env(const char* v) noexcept {
-    if (v == nullptr || v[0] == '\0') return false;
-    return detail::cuda_agg_ieq(v, "1") || detail::cuda_agg_ieq(v, "true") ||
-           detail::cuda_agg_ieq(v, "on") || detail::cuda_agg_ieq(v, "yes");
+    return detail::cuda_agg_parse_bool_env(v);
+}
+
+/// Strict ASCII case-insensitive opt-in parser for STRATA_POLY_CUDA_AGG_ASYNC_RETURN:
+/// accepts "1", "true", "on", "yes" only; nullptr/empty/"0"/"false"/"off"/"no"/other -> false.
+constexpr bool parse_cuda_agg_async_return_env(const char* v) noexcept {
+    return detail::cuda_agg_parse_bool_env(v);
+}
+
+/// True iff Engine::end_read() must synchronously drain async loan_ret_ after reclaiming cuda_agg_map_.
+/// Default-OFF (async_return_opt == false) or freeze_experts == true: always true when cuda_agg_reclaimed.
+constexpr bool cuda_agg_end_read_drains_loan_ret(bool cuda_agg_reclaimed, bool async_return_opt,
+                                                 bool freeze_experts) noexcept {
+    return cuda_agg_reclaimed && (!async_return_opt || freeze_experts);
+}
+
+/// True iff Engine::run() must synchronously drain async loan_ret_ inside settle_swaps().
+/// Default-OFF, freeze_experts, or prefill-sized calls (n >= moe_stage_min_rows): always true.
+/// Opt-in STRATA_POLY_CUDA_AGG_ASYNC_RETURN=1 during Decode-sized Engine::run(): false, allowing
+/// loan_ret_ to stream 64-expert batches on up_ while settle_swaps(false) drains only swap_st_ and
+/// polls finish_async_loan_return(false) without dispatching competing swap_st_ trades.
+constexpr bool cuda_agg_run_drains_loan_ret(bool async_return_opt, bool freeze_experts, int n,
+                                            int moe_stage_min_rows) noexcept {
+    return !(async_return_opt && !freeze_experts && n > 0 && n < moe_stage_min_rows);
 }
 
 /// Opt-in check for STRATA_POLY_CUDA_AGG_EMBED_BCAST (default OFF; CUDA/HIP only).
@@ -112,6 +144,31 @@ constexpr int parse_cuda_agg_ring_stage(const char* v) noexcept {
     return static_cast<int>(val);
 }
 
+/// Opt-in parser for STRATA_POLY_CUDA_AGG_RING_STAGE_CAP_MIB:
+/// - nullptr, "", "0", or any invalid/negative/trailing-garbage string -> 0 (disabled, unchanged baseline)
+/// - "auto" (ASCII case-insensitive) -> 192 MiB
+/// - positive decimal integer -> clamped to [64, 1024] MiB
+constexpr int parse_cuda_agg_ring_stage_cap_mib(const char* v) noexcept {
+    if (v == nullptr || v[0] == '\0') return 0;
+    if (detail::cuda_agg_ieq(v, "auto")) return kCudaAggRingStageCapAutoMib;
+    int64_t val = 0;
+    for (size_t i = 0; v[i] != '\0'; ++i) {
+        const char c = v[i];
+        if (c < '0' || c > '9') return 0;
+        if (val <= kCudaAggRingStageCapMaxMib) {
+            val = val * 10 + (c - '0');
+        }
+    }
+    if (val <= 0) return 0;
+    if (val < kCudaAggRingStageCapMinMib) return kCudaAggRingStageCapMinMib;
+    if (val > kCudaAggRingStageCapMaxMib) return kCudaAggRingStageCapMaxMib;
+    return static_cast<int>(val);
+}
+
+constexpr size_t cuda_agg_align_up(size_t n, size_t align) noexcept {
+    return (n + align - 1u) & ~(align - 1u);
+}
+
 struct CudaAggRingChunk {
     int offset = 0;  ///< start index inside L.ahead
     int count = 0;   ///< number of experts in this chunk (1..per_slot)
@@ -131,6 +188,34 @@ constexpr int cuda_agg_ring_per_slot(size_t slot_stride, size_t gu_step, size_t 
     if (expert_bytes == 0 || slot_stride <= tail_bytes + 256u) return 0;
     const size_t fit = (slot_stride - tail_bytes - 256u) / expert_bytes;
     return fit > static_cast<size_t>(0x7fffffff) ? 0x7fffffff : static_cast<int>(fit);
+}
+
+/// Computes the capped stage_bytes target when RingStagePipe (k_slots >= 2) and STRATA_POLY_CUDA_AGG_RING_STAGE_CAP_MIB
+/// are active, preserving:
+/// - cap_bytes == 0 (OFF) -> returns wide unchanged
+/// - wide <= narrow -> returns wide unchanged
+/// - result >= narrow
+/// - result >= k_slots * align256(max_exp_bytes + tail + 256) whenever k_slots >= 2 and max_exp_bytes > 0
+///   (guaranteeing cuda_agg_ring_per_slot() >= 1 for every MoE layer)
+/// - result <= wide (never widens beyond natural stage_wide target)
+constexpr size_t cuda_agg_capped_stage_bytes(size_t wide, size_t narrow, size_t cap_bytes, int k_slots,
+                                             size_t max_exp_bytes, size_t tail) noexcept {
+    if (cap_bytes == 0 || wide <= narrow) return wide;
+    size_t min_ring_bytes = 0;
+    if (k_slots >= 2 && max_exp_bytes > 0) {
+        constexpr size_t kMaxSz = ~size_t(0);
+        const size_t pad_overhead = (tail <= kMaxSz - 256u) ? (tail + 256u) : kMaxSz;
+        if (pad_overhead > kMaxSz - 255u || max_exp_bytes > kMaxSz - pad_overhead - 255u) {
+            return wide;
+        }
+        const size_t min_slot_stride = cuda_agg_align_up(max_exp_bytes + pad_overhead, 256u);
+        const size_t k = static_cast<size_t>(k_slots);
+        if (min_slot_stride > kMaxSz / k) return wide;
+        min_ring_bytes = k * min_slot_stride;
+    }
+    const size_t floor_bytes = narrow > min_ring_bytes ? narrow : min_ring_bytes;
+    const size_t target = cap_bytes > floor_bytes ? cap_bytes : floor_bytes;
+    return wide < target ? wide : target;
 }
 
 /// Splits n_ahead experts into C = ceil(n_ahead / per_slot) balanced chunks (counts differ by at most 1,
@@ -390,10 +475,6 @@ constexpr bool cuda_agg_can_prefetch_next_layer(int next_pack_idx, int cur_win_p
 /// pack in [pack_idx + kCudaAggRingSlots, n_packs) will reuse the same ring slot via H2D on rs_).
 constexpr bool cuda_agg_needs_out_sync(int layer_turn, int turns, int pack_idx, int n_packs) noexcept {
     return layer_turn < turns - 1 || pack_idx + kCudaAggRingSlots < n_packs;
-}
-
-constexpr size_t cuda_agg_align_up(size_t n, size_t align) noexcept {
-    return (n + align - 1u) & ~(align - 1u);
 }
 
 struct CudaAggVramLayout {

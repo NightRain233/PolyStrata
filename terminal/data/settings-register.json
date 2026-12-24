@@ -47215,6 +47215,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_CUDA_AGG_ASYNC_RETURN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 16604,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in async post-prefill expert-cache loan return after STRATA_POLY_CUDA_MOE_AGG=1 (default off; accepts 1/true/on/yes). Skips synchronous finish_async_loan_return(true) in end_read() and Decode-sized Engine::run() (via settle_swaps(false)) so loan_ret_ streams 64-expert batches on up_ while Decode polls finish_async_loan_return(false); freeze_experts_ and all memory/layout mutations always drain synchronously.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_CUDA_AGG_DEFER_SAVE",
    "backends": [
     "cuda"
@@ -47255,7 +47288,7 @@
    "reads": [
     {
      "file": "engine/src/poly/cuda_moe_agg.hpp",
-     "line": 60,
+     "line": 92,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -47288,7 +47321,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 16575,
+     "line": 16598,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -47314,6 +47347,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_CUDA_AGG_RING_STAGE_CAP_MIB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 16600,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in stage_map_ widening cap in MiB for single-window cuda_agg prompts when STRATA_POLY_CUDA_AGG_RING_STAGE >= 2 is active (0/unset=off, auto=192 MiB, integer clamped to [64, 1024] MiB). Bounds widen_stage() while enforcing >= stage_narrow_ and >= K * align256(max_exp + kTail + 256) so every MoE layer keeps per_slot >= 1, and switches RingStagePipe plan_ahead() to uncapped mode so all cold experts stream through the K-slot ring with zero overflow.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_CUDA_AGG_WIN_OUTER",
    "backends": [
     "cuda-hip"
@@ -47321,7 +47387,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 16577,
+     "line": 16602,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -47506,7 +47572,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 16574,
+     "line": 16597,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
