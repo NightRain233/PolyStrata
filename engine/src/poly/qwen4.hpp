@@ -378,7 +378,7 @@ protected:
                (whole_rec_ || step_parallel_wave_active(n)) && !mtp_chain_rec_ && !bell_ && all_cached() &&
                !opt_.dump && !basinkv_on() && snap_bits_ == 0 && !gelu_ && !(situ_beta_ > 0.f) &&
                sh_fo_ != nullptr && sg_ != nullptr && n >= 1 && n <= 31;
-#elif defined(STRATA_USE_HIP)
+#elif defined(STRATA_USE_HIP) || !defined(STRATA_GPU_SYCL)
         return whole_rec_ && !mtp_chain_rec_ && !bell_ && !rows_of_ && !opt_.dump && n >= 1 &&
                n < moe_stage_min_rows();
 #else
@@ -1301,7 +1301,6 @@ private:
     bool mtp_drew_stochastic_ = false;
     int64_t mtp_logits_rows_ = 0;
     bool mega_graph_ = false;
-    void* d_tok_embd_ = nullptr;
     int32_t* h_tok_one_ = nullptr;
     int32_t* d_tok_one_ = nullptr;
     void* ev_mega_verify_ = nullptr;

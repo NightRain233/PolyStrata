@@ -16802,6 +16802,7 @@ void Engine::alloc() {
 #if defined(STRATA_GPU_METAL)
     d_tok_ids_ = (int32_t*) dmalloc((size_t) rows_ * sizeof(int32_t), "token ids");
     h_tok_ids_ = (int32_t*) hmalloc((size_t) rows_ * sizeof(int32_t), "token ids");
+    tok_ids_cap_ = rows_;
 #endif
     // window() and step() with guesses share one rollback snapshot allocation (strictly mutually exclusive via
     // win_ > 0 / !step_seqs_.empty()). Default --snap-dtype f32 with --batch-mtp off keeps exact byte-identical sizing.
@@ -18748,7 +18749,13 @@ void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, f
 #if !defined(STRATA_GPU_SYCL)
     const bool any_q8p =
         (w1.type == prefill_q8::kTypeQ8Planes || w2.type == prefill_q8::kTypeQ8Planes);
-    if (dense_tc_ && !recording_ && w1.n_in == w2.n_in &&
+#if !defined(STRATA_USE_HIP)
+    const bool skip_dense_tc =
+        recording_ || (in_step_ && cuda_step_r64_active() && n <= cuda_step_r64_cap());
+#else
+    const bool skip_dense_tc = recording_;
+#endif
+    if (dense_tc_ && !skip_dense_tc && w1.n_in == w2.n_in &&
         (any_q8p ? (n >= 32) : (n >= DenseTc::min_rows())) &&
         dense_tc_->mul_pair(blas_, (int) w1.type, w1.p, w1.scale, w1.n_out,
                             (int) w2.type, w2.p, w2.scale, w2.n_out,
@@ -19114,7 +19121,13 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
     if (mmq_ && n >= kStageRows && !xq_is_half) xq = nullptr;
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-    if (dense_tc_ && !recording_ && (rows_per_x == 0 || rows_per_x == w.n_out) &&
+#if !defined(STRATA_USE_HIP)
+    const bool skip_dense_tc =
+        recording_ || (in_step_ && cuda_step_r64_active() && n <= cuda_step_r64_cap());
+#else
+    const bool skip_dense_tc = recording_;
+#endif
+    if (dense_tc_ && !skip_dense_tc && (rows_per_x == 0 || rows_per_x == w.n_out) &&
         dense_tc_->mul(blas_, (int) w.type, w.p, w.n_in, w.n_out, x, y, n, st_))
         return;
 #if !defined(STRATA_POLY_HIP_F16_WMMA)
@@ -19172,6 +19185,13 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
             (n <= 64 && w.n_out < 1024 && per == w.n_out && w.n_in >= 256 && (w.n_in & 7) == 0 &&
              ((reinterpret_cast<uintptr_t>(x) & 15u) == 0u) && ((reinterpret_cast<uintptr_t>(w.p) & 15u) == 0u));
         const int f32_bf16_min_n = (w.n_out >= 1024) ? 17 : kStageRows;
+#elif !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+        // Inside all-cached CUDA R=32..64 step() decode, keep F32/BF16 projections with n_out > 256 (or grouped)
+        // off cublasSgemm so whole-step CUDA Graph capture never hits cold cuBLAS workspace allocation;
+        // n_out <= 256 stays on pure-CUDA gemm_tile/gemm_small inside gemm_f32().
+        const bool hip_prefer_vec =
+            in_step_ && cuda_step_r64_active() && n <= cuda_step_r64_cap() && (per != w.n_out || w.n_out > 256);
+        constexpr int f32_bf16_min_n = kStageRows;
 #else
         constexpr bool hip_prefer_vec = false;
         constexpr int f32_bf16_min_n = kStageRows;
@@ -19236,6 +19256,12 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
         x && !xq_is_half && !(same_x_ && held_x_ == x) && w.n_in > 0 && (w.n_in % 32) == 0 &&
         kernels::native_mmvq_supported((int) w.type) && q8_ &&
         (size_t) n * kernels::native_q8_1_bytes(w.n_in) <= q8_bytes_;
+#elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    // Keep all-cached CUDA R=32..64 step() decode off Mmq::mul (which writes host bounds_host and is not
+    // CUDA-Graph-safe across varying R); route through graph-safe wide_mmvq / native_mmvq instead.
+    const bool skip_mmq =
+        in_step_ && cuda_step_r64_active() && n >= kStageRows && n <= cuda_step_r64_cap() &&
+        w.n_in > 0 && (w.n_in % 32) == 0 && kernels::native_mmvq_supported((int) w.type);
 #else
     constexpr bool skip_mmq = false;
 #endif
@@ -19381,7 +19407,11 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
 #if defined(STRATA_POLY_HIP_F16_WMMA)
 hip_q8p_mmvq_fallback:
 #endif
+#if defined(STRATA_GPU_METAL)
     if (skip_mmq || xq_is_half) xq = nullptr;
+#else
+    if (xq_is_half) xq = nullptr;
+#endif
 #if defined(STRATA_POLY_HIP_F16_WMMA)
     // Concurrent decode crossover: keep R=1..16 on 0-ULP exact Q8_0/Q8_PLANES MMVQ (preserving DFlash2
     // speculative acceptance), engaging Wave32 F16 WMMA at n >= 17 for large matrices (n_out >= 1024).
@@ -19464,6 +19494,25 @@ hip_q8p_mmvq_fallback:
 
 void Engine::router_scores(const Layer& L, int n) { lin(L.gate_inp, xn_, rl_, n, xq_); }
 
+bool Engine::cuda_step_r64_active() const noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    return compute_cuda_step_r64_active(cuda_step_r64_enabled(), all_cached(), split_, next_ != nullptr, opt_.dump,
+                                        opt_.batch, rows_, buf_rows_, n_used_, card_rows(), kPolyMoeMaxGroupSlots,
+                                        wlogits_rows_, d_picks_rows_);
+#else
+    return false;
+#endif
+}
+
+int Engine::cuda_step_r64_cap() const noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    return compute_cuda_step_r64_cap(rows_, buf_rows_, n_used_, card_rows(), kPolyMoeMaxGroupSlots,
+                                     wlogits_rows_, d_picks_rows_);
+#else
+    return std::min(rows_, kStageRows - 1);
+#endif
+}
+
 int Engine::moe_stage_min_rows() const {
 #if defined(STRATA_GPU_METAL)
     // Partial-cache Metal prompts of 17..31 tokens exceed kMetalBellMaxRows (16) and fall below kStageRows (32),
@@ -19482,6 +19531,12 @@ int Engine::moe_stage_min_rows() const {
     // (using DP4A poly_moe_fused for low R and GPU-grouped FP16 WMMA moe_card for higher R).
     if (in_step_ && all_cached()) {
         return 65;
+    }
+#elif !defined(STRATA_GPU_SYCL)
+    // Opt-in CUDA R=32..64 all-cached single-GPU decode (STRATA_POLY_CUDA_STEP_R64=1): keep step() on moe_card()
+    // + whole-step CUDA Graph up to cuda_step_r64_cap(), avoiding any CPU-MoE dead zone above cap.
+    if (in_step_ && cuda_step_r64_active()) {
+        return cuda_step_r64_cap() + 1;
     }
 #endif
     return kStageRows;
@@ -29937,6 +29992,8 @@ bool Engine::metal_step_moe_card() const {
 int Engine::step_rows_alone() const {
 #if defined(STRATA_GPU_METAL)
     if (metal_step_moe_card()) return std::min(rows_, 32);
+#elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    if (cuda_step_r64_active()) return cuda_step_r64_cap();
 #endif
     return std::min(rows_, kStageRows - 1);
 }
@@ -30189,10 +30246,15 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
     const size_t e_row = (size_t) n_embd_, r_row = (size_t) streams() * e_row;
     const float scale = embed_scale();
 
+#if defined(STRATA_GPU_METAL) || (!defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP))
 #if defined(STRATA_GPU_METAL)
     auto* const at_hv = static_cast<long long*>(gpu::host_view(at_));
     long long* const at_dst = at_hv ? at_hv : h_at_;
     bool step_gpu_embed = !pass_ && d_tok_embd_ && d_tok_ids_;
+#else
+    long long* const at_dst = h_at_;
+    bool step_gpu_embed = !pass_ && d_tok_embd_ && d_tok_ids_ && h_tok_ids_ && R <= tok_ids_cap_;
+#endif
     if (step_gpu_embed) {
         for (int i = 0; i < R; ++i) {
             use(rseq[(size_t) i]);
@@ -30210,18 +30272,26 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
             at_dst[2 * i] = at[(size_t) i];
             at_dst[2 * i + 1] = turn(at[(size_t) i]);
         }
+#if defined(STRATA_GPU_METAL)
         if (auto* hv = static_cast<int32_t*>(gpu::host_view(d_tok_ids_))) {
             std::memcpy(hv, rtok.data(), (size_t) R * sizeof(int32_t));
         } else {
+#endif
             std::memcpy(h_tok_ids_, rtok.data(), (size_t) R * sizeof(int32_t));
             ck(cudaMemcpyAsync(d_tok_ids_, h_tok_ids_, (size_t) R * sizeof(int32_t), cudaMemcpyHostToDevice, cs(st_)),
                "token ids");
+#if defined(STRATA_GPU_METAL)
         }
+#endif
         q4_embed_gather(d_tok_embd_, tok_type_, tok_row_, (uint64_t) n_vocab_, d_tok_ids_, r_, n_embd_, streams(), R,
                         scale, st_);
     } else {
+#if defined(STRATA_GPU_METAL)
         auto* const r_hv = static_cast<float*>(gpu::host_view(r_));
         float* const r_dst = r_hv ? r_hv : h_r_;
+#else
+        float* const r_dst = h_r_;
+#endif
 #else
     long long* const at_dst = h_at_;
     float* const r_dst = h_r_;
@@ -30239,7 +30309,7 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
     if (!r_hv)
 #endif
         copy2(h_r_, r_, R * (int) r_row, nullptr, nullptr, 0, st_);
-#if defined(STRATA_GPU_METAL)
+#if defined(STRATA_GPU_METAL) || (!defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP))
     }
 #endif
     carry_in(0, R);
@@ -30734,8 +30804,12 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
     snap_bits_ = 0;
     const size_t e_row = (size_t) n_embd_, r_row = (size_t) streams() * e_row;
     const float scale = embed_scale();
+#if defined(STRATA_GPU_METAL) || (!defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP))
 #if defined(STRATA_GPU_METAL)
     bool step_gpu_embed = !pass_ && d_tok_embd_ && d_tok_ids_;
+#else
+    bool step_gpu_embed = !pass_ && d_tok_embd_ && d_tok_ids_ && h_tok_ids_ && R <= tok_ids_cap_;
+#endif
     if (step_gpu_embed) {
         for (int i = 0; i < R; ++i) {
             use(rseq[(size_t) i]);
@@ -30753,13 +30827,17 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
             h_at_[2 * i] = at[(size_t) i];
             h_at_[2 * i + 1] = turn(at[(size_t) i]);
         }
+#if defined(STRATA_GPU_METAL)
         if (auto* hv = static_cast<int32_t*>(gpu::host_view(d_tok_ids_))) {
             std::memcpy(hv, rtok.data(), (size_t) R * sizeof(int32_t));
         } else {
+#endif
             std::memcpy(h_tok_ids_, rtok.data(), (size_t) R * sizeof(int32_t));
             ck(cudaMemcpyAsync(d_tok_ids_, h_tok_ids_, (size_t) R * sizeof(int32_t), cudaMemcpyHostToDevice, cs(st_)),
                "token ids");
+#if defined(STRATA_GPU_METAL)
         }
+#endif
         q4_embed_gather(d_tok_embd_, tok_type_, tok_row_, (uint64_t) n_vocab_, d_tok_ids_, r_, n_embd_, streams(), R,
                         scale, st_);
     } else {
@@ -30777,7 +30855,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
         h_at_[2 * i + 1] = turn(at[(size_t) i]);
     }
     copy2(h_r_, r_, R * (int) r_row, nullptr, nullptr, 0, st_);
-#if defined(STRATA_GPU_METAL)
+#if defined(STRATA_GPU_METAL) || (!defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP))
     }
 #endif
     carry_in(0, R);
@@ -30842,6 +30920,8 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
 #endif
 #if defined(STRATA_GPU_METAL)
     const bool card_step = R == 32 && metal_step_moe_card();
+#elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    const bool card_step = cuda_step_r64_active() && R <= cuda_step_r64_cap();
 #else
     constexpr bool card_step = false;
 #endif
@@ -31266,8 +31346,8 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
                 }
                 logits_rows(0, R);
             };
-        constexpr size_t kMaxWholeStepGraphs = 16;
-        if (!step_passes_.count(wkey) && step_passes_.size() >= kMaxWholeStepGraphs) {
+        const size_t max_whole_step_graphs = cuda_step_r64_active() ? 64u : 16u;
+        if (!step_passes_.count(wkey) && step_passes_.size() >= max_whole_step_graphs) {
             auto victim_it = step_passes_.end();
             uint64_t oldest = UINT64_MAX;
             for (auto it = step_passes_.begin(); it != step_passes_.end(); ++it) {
@@ -31281,10 +31361,12 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
             if (victim_it != step_passes_.end()) {
                 void* g = victim_it->second;
                 step_passes_.erase(victim_it);
-                graphs_.erase(std::remove(graphs_.begin(), graphs_.end(), g), graphs_.end());
-                step_used_.erase(g);
-                rec_made_.erase(g);
-                ck(cudaGraphExecDestroy((cudaGraphExec_t) g), "a step's recording");
+                if (g) {
+                    graphs_.erase(std::remove(graphs_.begin(), graphs_.end(), g), graphs_.end());
+                    step_used_.erase(g);
+                    rec_made_.erase(g);
+                    ck(cudaGraphExecDestroy((cudaGraphExec_t) g), "a step's recording");
+                }
                 ++step_dropped_;
             }
         }
@@ -32388,8 +32470,24 @@ void Engine::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeli
     Layer& L = layers_[(size_t) n_layer_];
     const size_t e = (size_t) n_embd_;
     // draft_input()'s, with each row's own sequence for its embedding (a picture's rows are a sequence's)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    bool gpu_emb_ok = d_tok_embd_ != nullptr && d_tok_ids_ != nullptr && h_tok_ids_ != nullptr && n <= tok_ids_cap_;
+    if (gpu_emb_ok) {
+        for (int i = 0; i < n; ++i) {
+            hold(rows[i].seq);
+            if (image_at(rows[i].pos)) {
+                gpu_emb_ok = false;
+                break;
+            }
+            if (tokens[i] < 0 || tokens[i] >= n_vocab_)
+                throw std::runtime_error("a token id is outside the vocabulary");
+        }
+    }
+#else
+    constexpr bool gpu_emb_ok = false;
+#endif
     const size_t half_hr_rows = ((size_t) rows_ * (size_t) streams()) / 2;
-    const bool can_pp = half_hr_rows >= (size_t) n && h_at_stride_ >= (size_t) n * 2;
+    const bool can_pp = !gpu_emb_ok && half_hr_rows >= (size_t) n && h_at_stride_ >= (size_t) n * 2;
     const int slot = can_pp ? (hr_slot_ & 1) : 0;
     hr_slot_ = can_pp ? (slot ^ 1) : 0;
     void*& ev_slot = (slot == 0) ? ev_hr_ : ev_hr_alt_;
@@ -32403,14 +32501,30 @@ void Engine::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeli
     if (!can_pp && ev_hr_alt_) ck(cudaEventSynchronize((cudaEvent_t) ev_hr_alt_), "embed");
     float* hr_dst = h_r_ + (slot ? half_hr_rows * e : 0u);
     long long* hat_dst = h_at_ + (slot ? h_at_stride_ : 0u);
-    for (int i = 0; i < n; ++i) {
-        hold(rows[i].seq);
-        hat_dst[2 * i] = rows[i].pos;
-        hat_dst[2 * i + 1] = turn(rows[i].pos);
-        input(tokens[i], rows[i].pos, hr_dst + (size_t) i * e);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    if (gpu_emb_ok) {
+        for (int i = 0; i < n; ++i) {
+            hold(rows[i].seq);
+            hat_dst[2 * i] = rows[i].pos;
+            hat_dst[2 * i + 1] = turn(rows[i].pos);
+            h_tok_ids_[i] = tokens[i];
+        }
+        copy2(hat_dst, at_, n * 2 * (int) (sizeof(long long) / 4), h_tok_ids_, d_tok_ids_, n, st_);
+        ck(cudaEventRecord((cudaEvent_t) ev_slot, cs(st_)), "embed");
+        q4_embed_gather(d_tok_embd_, tok_type_, tok_row_, (uint64_t) n_vocab_, d_tok_ids_, cur_, n_embd_, 1, n, 1.0f,
+                        st_);
+    } else
+#endif
+    {
+        for (int i = 0; i < n; ++i) {
+            hold(rows[i].seq);
+            hat_dst[2 * i] = rows[i].pos;
+            hat_dst[2 * i + 1] = turn(rows[i].pos);
+            input(tokens[i], rows[i].pos, hr_dst + (size_t) i * e);
+        }
+        copy2(hat_dst, at_, n * 2 * (int) (sizeof(long long) / 4), hr_dst, cur_, n * n_embd_, st_);
+        ck(cudaEventRecord((cudaEvent_t) ev_slot, cs(st_)), "embed");
     }
-    copy2(hat_dst, at_, n * 2 * (int) (sizeof(long long) / 4), hr_dst, cur_, n * n_embd_, st_);
-    ck(cudaEventRecord((cudaEvent_t) ev_slot, cs(st_)), "embed");
     rms_norm(cur_, fp(d_enorm_), r_, n_embd_, n, rms_eps_, st_, 2 * n_embd_);
     rms_norm(step_h_, fp(d_hnorm_), r_ + e, n_embd_, n, rms_eps_, st_, 2 * n_embd_);
     float* x = r_ + 2 * (size_t) n * e;
