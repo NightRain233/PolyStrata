@@ -3422,15 +3422,24 @@ void Engine::vmm_map(Mapped& m, size_t bytes, size_t piece, const char* what) {
             };
 
             size_t short_n = 0;
+            // For arena_, place any needed small (pg_) handles at the bottom (lowest offset, permanently
+            // resident hot experts) and all big (pg_big_) handles at the top/shrinkable LIFO tail so
+            // shrink_cache() / vmm_unmap() pops pg_big_ handles from pieces.back() straight into vpool_big_.
+            const size_t small_head_bytes =
+                (&m == &arena_)
+                    ? plan_vmm_arena_small_head_bytes(bytes - start_mapped, vpool_.size(), vpool_big_.size(), pg_, pg_big_)
+                    : 0;
+            const size_t small_head_end = start_mapped + small_head_bytes;
             while (m.mapped < bytes) {
+                const bool want_small_head = (m.mapped < small_head_end);
                 const size_t rem = bytes - m.mapped;
                 size_t n = 0;
                 CUmemGenericAllocationHandle h = 0;
-                if (allow_big && rem >= pg_big_ && !vpool_big_.empty()) {
+                if (!want_small_head && allow_big && rem >= pg_big_ && !vpool_big_.empty()) {
                     n = pg_big_;
                     h = (CUmemGenericAllocationHandle) vpool_big_.back();
                     vpool_big_.pop_back();
-                } else if (allow_big && rem >= pg_big_ && !pool_claimed_ && vpool_.empty()) {
+                } else if (!want_small_head && allow_big && rem >= pg_big_ && !pool_claimed_ && vpool_.empty()) {
                     if (cuMemCreate(&h, pg_big_, &prop, 0) == CUDA_SUCCESS) {
                         n = pg_big_;
                     } else {
@@ -3443,7 +3452,7 @@ void Engine::vmm_map(Mapped& m, size_t bytes, size_t piece, const char* what) {
                         }
                     }
                 } else {
-                    n = std::min(rem, pg_);
+                    n = std::min(want_small_head ? (small_head_end - m.mapped) : rem, pg_);
                     if (!vpool_.empty()) {
                         h = (CUmemGenericAllocationHandle) vpool_.back();
                         vpool_.pop_back();
@@ -10663,9 +10672,7 @@ void Engine::fill_expert_cache() {
             for (const Kv& k : q.kv) kv_total += k.reserved;
             for (const Kv& k : q.kv_lazy) kv_total += k.reserved;
         }
-        vpool_small_reserve_ = kv_total >= (size_t(512) << 20)
-                                   ? (size_t(512) << 20)
-                                   : std::min<size_t>(kv_total + (size_t(128) << 20), size_t(512) << 20);
+        vpool_small_reserve_ = compute_vmm_small_reserve_bytes(kv_total);
         const size_t prompt_cap = prompt_lends_ ? prompt_bytes_ + work_bytes_ : 0;
         size_t limit = all + 256 + kv_total + prompt_cap + (size_t(512) << 20);
         if (stage_pool_bytes_ > 0) {

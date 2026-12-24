@@ -69,6 +69,40 @@ inline size_t vmm_big_pool_size_bytes(size_t small_pg) noexcept {
     return parse_vmm_big_pool_size_bytes(true, std::getenv("STRATA_POLY_VMM_BIG_MIB"), small_pg);
 }
 
+constexpr size_t kVmmBigPoolSmallReserveMaxBytes = size_t(64) << 20;
+
+/// Computes the target `vpool_` small-handle reserve before claiming `big_pg` handles.
+/// Kept tight (<= 64 MiB) so bulk `arena_` mappings stay backed by `big_pg` handles;
+/// KV growth beyond this reserve transparently splits `big_pg` handles on demand.
+inline size_t compute_vmm_small_reserve_bytes(size_t kv_total_reserved) noexcept {
+    if (kv_total_reserved == 0) return kVmmBigPoolSmallReserveMaxBytes;
+    return std::min<size_t>(kv_total_reserved, kVmmBigPoolSmallReserveMaxBytes);
+}
+
+/// Computes how many `small_pg` bytes to map at the bottom (lowest offset) of `arena_` before
+/// mapping `big_pg` handles at the top/shrinkable tail, so LIFO `vmm_unmap()` (which pops from
+/// `pieces.back()`) unmaps `big_pg` handles instead of `small_pg` handles.
+inline size_t plan_vmm_arena_small_head_bytes(size_t need_bytes, size_t avail_small,
+                                              size_t avail_big, size_t small_pg,
+                                              size_t big_pg) noexcept {
+    if (need_bytes == 0 || small_pg == 0 || big_pg <= small_pg || (big_pg % small_pg) != 0) return 0;
+    const size_t need_units = (need_bytes / small_pg) + ((need_bytes % small_pg) != 0 ? 1 : 0);
+    const size_t ratio = big_pg / small_pg;
+    const size_t n_big = std::min(need_units / ratio, avail_big);
+    const size_t small_need_units = need_units - n_big * ratio;
+    if (small_need_units == 0) return 0;
+    const size_t rem_big = avail_big - n_big;
+    size_t avail_small_units = avail_small;
+    if (rem_big > 0) {
+        if (rem_big > (std::numeric_limits<size_t>::max() - avail_small_units) / ratio) {
+            avail_small_units = std::numeric_limits<size_t>::max();
+        } else {
+            avail_small_units += rem_big * ratio;
+        }
+    }
+    return std::min(small_need_units, avail_small_units) * small_pg;
+}
+
 struct VmmClaimSplit {
     size_t n_small = 0;
     size_t n_big = 0;
