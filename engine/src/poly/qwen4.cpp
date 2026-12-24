@@ -12313,10 +12313,60 @@ bool Qwen4::layer_head_pack(Layer& L, int il, const Pack& pk, float* pack_r) {
                 else lin_pair(B.alpha, B.beta, xn_, alpha_, beta_, n, gr_xq);
             }
         }
+#if defined(STRATA_GPU_METAL)
+        const bool wy_batch_on =
+            opt_.metal_optimize && poly::metal_gdn_wy_batch_enabled() &&
+            s_dim_ == 128 && k_heads_ > 0 && v_heads_ > 0 && (v_heads_ % k_heads_) == 0;
+#endif
         for (int c = pk.first; c < pk.first + pk.n; ++c) {
             const Call& call = calls_[(size_t) c];
             const size_t call_off = (size_t) (call.at - pk.at);
             const int m = call.m;
+#if defined(STRATA_GPU_METAL)
+            if (wy_batch_on && m >= 16 && m <= 64) {
+                int end = c + 1;
+                while (end < pk.first + pk.n && (end - c) < poly::kGdnWyBatchMaxItems) {
+                    const Call& next = calls_[(size_t) end];
+                    if (next.m < 16 || next.m > 64) break;
+                    bool dup_seq = false;
+                    for (int k = c; k < end; ++k) {
+                        if (calls_[(size_t) k].seq == next.seq) {
+                            dup_seq = true;
+                            break;
+                        }
+                    }
+                    if (dup_seq) break;
+                    ++end;
+                }
+                if (end - c >= 2) {
+                    poly::GdnWyBatchItem items[poly::kGdnWyBatchMaxItems];
+                    const int n_batch = end - c;
+                    for (int i = 0; i < n_batch; ++i) {
+                        const Call& cj = calls_[(size_t) (c + i)];
+                        const size_t off_j = (size_t) (cj.at - pk.at);
+                        if (cj.seq != bound_) hold(cj.seq);
+                        CacheSlot& Sj = active_slot(il);
+                        const float* qkv_j = B.wqkv_gate.p ? (qkv_gate_ + off_j * (size_t) (conv_dim_ + d_inner_))
+                                                           : (proj_ + off_j * (size_t) conv_dim_);
+                        const int qkv_sj = B.wqkv_gate.p ? (conv_dim_ + d_inner_) : conv_dim_;
+                        const float* z_j = B.wqkv_gate.p ? (qkv_j + conv_dim_) : (z_ + off_j * (size_t) d_inner_);
+                        const int z_sj = B.wqkv_gate.p ? (conv_dim_ + d_inner_) : d_inner_;
+                        const float* b_j = B.beta_alpha.p ? (beta_alpha_ + off_j * (size_t) (2 * v_heads_))
+                                                          : (beta_ + off_j * (size_t) v_heads_);
+                        const float* a_j = B.beta_alpha.p ? (b_j + v_heads_) : (alpha_ + off_j * (size_t) v_heads_);
+                        const int ab_sj = B.beta_alpha.p ? (2 * v_heads_) : v_heads_;
+                        items[i] = {qkv_j, qkv_sj, z_j, z_sj, a_j, b_j, ab_sj,
+                                    Sj.past, Sj.s, gated_ + off_j * (size_t) d_inner_, cj.m};
+                    }
+                    if (poly::metal_gdn_wy_batch_prefill(
+                            items, n_batch, fp(B.conv), fp(B.dt), fp(B.a), fp(B.o_norm),
+                            s_dim_, v_heads_, k_heads_, rms_eps_, /*sigmoid_gate=*/true, st_, gdn_state_bf16_)) {
+                        c = end - 1;
+                        continue;
+                    }
+                }
+            }
+#endif
             if (call.seq != bound_) hold(call.seq);
             CacheSlot& S = active_slot(il);
 
