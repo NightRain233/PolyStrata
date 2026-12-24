@@ -5131,7 +5131,7 @@ int serve(Session& ss) {
         };
         // Multi-slot batched DFlash2 concurrent speculation (legacy Metal step_multi path, inactive when
         // STRATA_POLY_BATCH_DF2=1 enables step_windows()).
-        if (which.size() >= 2 && which.size() <= (size_t) strata::poly::DFlash2Drafter::kMaxBatchReqs &&
+        if (which.size() >= 2 && which.size() <= 8u &&
             engine.batch_df2_active()) {
             const int c = (int) which.size();
             static const int env_batch_df2_k = [] {
@@ -5922,9 +5922,12 @@ int serve(Session& ss) {
                    std::strcmp(v, "TRUE") == 0 || std::strcmp(v, "on") == 0 ||
                    std::strcmp(v, "ON") == 0 || std::strcmp(v, "yes") == 0;
         }();
+        const int bdf2_max_seqs = engine.metal_step_r64_enabled()
+                                      ? (engine.step_windows_max_rows() - 1)
+                                      : engine.step_windows_max_rows();
         const bool batch_df2 = (prefill_seq < 0 || batch_df2_in_prefill) &&
                                engine.steps_windows() && engine.supports_batch_df2() && seqs.size() >= 2 &&
-                               (int) seqs.size() <= engine.step_windows_max_rows();
+                               (int) seqs.size() <= bdf2_max_seqs;
         // --basinkv-pool-mib: a step the shared cold pool cannot take first gives it the blocks that finished slots
         // still hold for a later request (once), then ends the step's answers as below
         bool reclaimed = false;
@@ -6049,31 +6052,46 @@ int serve(Session& ss) {
                     draft_cnt.assign(n_act, 0);
                     if (!draft_seqs.empty()) {
                         const size_t n_elig = draft_seqs.size();
-                        if (adapt_nd_on && adapt_budget_on && Guesses::dcut_enabled()) {
-                            const bool alt_probe_pending =
-                                !Guesses::dcut_force_max() && batch_cost_model.fresh_distinct_count() == 1 &&
-                                !batch_probed_alt_r && batch_first_obs_r > 0 && r_cap >= (int) n_act + 4;
-                            batch_nd_cap = batch_nd_tracker.next_cap(
-                                (int) n_act, (int) n_elig, max_d,
-                                batch_cost_model.has_fitted(), Guesses::dcut_force_max(), alt_probe_pending);
-                        }
-                        elig_drafts.assign(n_elig * (size_t) max_d, -1);
-                        elig_probs.assign(n_elig * (size_t) max_d, 0.f);
-                        elig_cnt.assign(n_elig, 0);
-                        const auto dt0 = Clock::now();
-                        if (engine.draft_batch_blocks(draft_seqs.data(), draft_feed.data(), (int) n_elig,
-                                                      elig_drafts.data(), elig_probs.data(), max_d, elig_cnt.data(),
-                                                      adapt_nd_on ? batch_nd_cap : 0)) {
-                            batch_draft_ms = ms_since(dt0);
-                            for (size_t k = 0; k < n_elig; ++k) {
-                                const size_t idx = draft_idx[k];
-                                const int c = std::clamp(elig_cnt[k], 0, max_d);
-                                draft_cnt[idx] = c;
-                                for (int j = 0; j < c; ++j) {
-                                    batch_drafts[idx * (size_t) max_d + (size_t) j] =
-                                        elig_drafts[k * (size_t) max_d + (size_t) j];
-                                    batch_probs[idx * (size_t) max_d + (size_t) j] =
-                                        elig_probs[k * (size_t) max_d + (size_t) j];
+                        const bool r64_trim = engine.metal_step_r64_enabled();
+                        bool r64_did_trim = false;
+                        const int free_slots = r_cap - (int) n_act;
+                        if (r64_trim && free_slots <= 0) {
+                            // Zero draft slots fit inside r_cap: skip wasted DF2 pass.
+                        } else {
+                            if (adapt_nd_on && adapt_budget_on && Guesses::dcut_enabled()) {
+                                const bool alt_probe_pending =
+                                    !Guesses::dcut_force_max() && batch_cost_model.fresh_distinct_count() == 1 &&
+                                    !batch_probed_alt_r && batch_first_obs_r > 0 && r_cap >= (int) n_act + 4;
+                                batch_nd_cap = batch_nd_tracker.next_cap(
+                                    (int) n_act, (int) n_elig, max_d,
+                                    batch_cost_model.has_fitted(), Guesses::dcut_force_max(), alt_probe_pending);
+                            }
+                            if (r64_trim) {
+                                const int budget_nd =
+                                    (free_slots >= (int) n_elig) ? (free_slots / (int) n_elig) : 1;
+                                r64_did_trim = (budget_nd < max_d);
+                                if (r64_did_trim) {
+                                    batch_nd_cap = std::min({batch_nd_cap, max_d, budget_nd});
+                                }
+                            }
+                            elig_drafts.assign(n_elig * (size_t) max_d, -1);
+                            elig_probs.assign(n_elig * (size_t) max_d, 0.f);
+                            elig_cnt.assign(n_elig, 0);
+                            const auto dt0 = Clock::now();
+                            if (engine.draft_batch_blocks(draft_seqs.data(), draft_feed.data(), (int) n_elig,
+                                                          elig_drafts.data(), elig_probs.data(), max_d, elig_cnt.data(),
+                                                          (adapt_nd_on || r64_did_trim) ? batch_nd_cap : 0)) {
+                                batch_draft_ms = ms_since(dt0);
+                                for (size_t k = 0; k < n_elig; ++k) {
+                                    const size_t idx = draft_idx[k];
+                                    const int c = std::clamp(elig_cnt[k], 0, max_d);
+                                    draft_cnt[idx] = c;
+                                    for (int j = 0; j < c; ++j) {
+                                        batch_drafts[idx * (size_t) max_d + (size_t) j] =
+                                            elig_drafts[k * (size_t) max_d + (size_t) j];
+                                        batch_probs[idx * (size_t) max_d + (size_t) j] =
+                                            elig_probs[k * (size_t) max_d + (size_t) j];
+                                    }
                                 }
                             }
                         }
@@ -6261,7 +6279,7 @@ int serve(Session& ss) {
                 // #2005 batch MTP chain cap: only draft up to the slots the verify step can carry (and skip slots
                 // already finishing on feed[i]), rotating fairly across active slots.
                 guess.assign(seqs.size(), -1);
-                const int row_budget = std::max(0, engine.step_rows_alone() - (int) seqs.size());
+                const int row_budget = std::max(0, std::min(engine.step_rows_alone(), 32) - (int) seqs.size());
                 const int cap = ss.batch_mtp_cap > 0 ? std::min(row_budget, ss.batch_mtp_cap) : row_budget;
                 if (!chain_mtp_no_drafts && cap > 0 && !seqs.empty()) {
                     draft_seqs.clear();
@@ -9559,7 +9577,7 @@ int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long lon
         if (guessing) {
             // #2005 batch MTP chain cap: pre-filter slots that still want another token and fit in step_rows_alone()
             guess.assign(live.size(), -1);
-            const int row_budget = std::max(0, engine.step_rows_alone() - (int) live.size());
+            const int row_budget = std::max(0, std::min(engine.step_rows_alone(), 32) - (int) live.size());
             const int cap = batch_mtp_cap > 0 ? std::min(row_budget, batch_mtp_cap) : row_budget;
             if (cap > 0 && !live.empty()) {
                 draft_live.clear();
