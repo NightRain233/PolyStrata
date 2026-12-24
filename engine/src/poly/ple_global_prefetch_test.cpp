@@ -437,6 +437,284 @@ static void test_mmap_dedup_sort() {
     std::printf("  [PASS] test_mmap_dedup_sort (%zu refs -> %zu unique sorted rows)\n", total, unique_rows.size());
 }
 
+static void test_ple_win_stride_alignment() {
+    // 1. parse_ple_win_stride_env(): default OFF (0), "auto" (ASCII case-insensitive -> -1), positive ints, invalid -> 0
+    require(parse_ple_win_stride_env(nullptr) == 0, "unset STRATA_POLY_PLE_WIN_STRIDE must return 0");
+    require(parse_ple_win_stride_env("") == 0, "empty STRATA_POLY_PLE_WIN_STRIDE must return 0");
+    require(parse_ple_win_stride_env("0") == 0, "0 STRATA_POLY_PLE_WIN_STRIDE must return 0");
+    require(parse_ple_win_stride_env("000") == 0, "000 STRATA_POLY_PLE_WIN_STRIDE must return 0");
+    for (const char* v : {"auto", "AUTO", "Auto", "aUtO"}) {
+        require(parse_ple_win_stride_env(v) == -1, "ASCII case-insensitive 'auto' must return -1");
+    }
+    require(parse_ple_win_stride_env("1") == 1, "positive integer 1 must parse");
+    require(parse_ple_win_stride_env("32") == 32, "positive integer 32 must parse");
+    require(parse_ple_win_stride_env("12288") == 12288, "positive integer 12288 must parse");
+    require(parse_ple_win_stride_env("16384") == 16384, "positive integer 16384 must parse");
+    require(parse_ple_win_stride_env("32768") == 32768, "positive integer 32768 must parse");
+    for (const char* bad : {"-1", "-12288", "+12288", " 12288", "12288 ", "12k", "auto1", "auto ", " auto",
+                            "on", "off", "true", "999999999999999999999999"}) {
+        require(parse_ple_win_stride_env(bad) == 0, "invalid STRATA_POLY_PLE_WIN_STRIDE must fail closed to 0");
+    }
+
+    // 2. parse_cuda_agg_win_outer_env(): 1 (incl. "01") -> 8192, clamped to [2048, 20480], invalid/0 -> 0
+    require(parse_cuda_agg_win_outer_env(nullptr) == 0, "unset CUDA_AGG_WIN_OUTER must return 0");
+    require(parse_cuda_agg_win_outer_env("") == 0, "empty CUDA_AGG_WIN_OUTER must return 0");
+    require(parse_cuda_agg_win_outer_env("0") == 0, "0 CUDA_AGG_WIN_OUTER must return 0");
+    require(parse_cuda_agg_win_outer_env("00") == 0, "00 CUDA_AGG_WIN_OUTER must return 0");
+    require(parse_cuda_agg_win_outer_env("1") == 8192, "1 CUDA_AGG_WIN_OUTER must map to 8192");
+    require(parse_cuda_agg_win_outer_env("01") == 8192, "01 CUDA_AGG_WIN_OUTER must map to 8192");
+    require(parse_cuda_agg_win_outer_env("512") == 2048, "small CUDA_AGG_WIN_OUTER must clamp up to 2048");
+    require(parse_cuda_agg_win_outer_env("2048") == 2048, "2048 CUDA_AGG_WIN_OUTER must pass through");
+    require(parse_cuda_agg_win_outer_env("12288") == 12288, "12288 CUDA_AGG_WIN_OUTER must pass through");
+    require(parse_cuda_agg_win_outer_env("17408") == 17408, "17408 CUDA_AGG_WIN_OUTER must pass through");
+    require(parse_cuda_agg_win_outer_env("20480") == 20480, "20480 CUDA_AGG_WIN_OUTER must pass through");
+    require(parse_cuda_agg_win_outer_env("32768") == 20480, "large CUDA_AGG_WIN_OUTER must clamp down to 20480");
+    for (const char* bad : {"-8192", "auto", "16k", " 8192", "8192 ", "999999999999999999999999"}) {
+        require(parse_cuda_agg_win_outer_env(bad) == 0, "invalid CUDA_AGG_WIN_OUTER must return 0");
+    }
+
+    // 3. resolve_ple_window_stride(): default OFF unchanged, explicit stride + clamping, "auto" with/without CUDA_MOE_AGG,
+    //    and Metal path completely unchanged.
+    constexpr int kBase = 32768;
+    constexpr int kStage = 32;
+
+    // Default OFF (env_stride == 0) on non-Metal stays byte-identical to base_stride
+    require(resolve_ple_window_stride(kBase, kStage, /*metal_agg_win=*/0, /*env_stride=*/0,
+                                      /*cuda_agg_win_outer=*/16384, /*cuda_moe_agg_on=*/true) == kBase,
+            "default OFF must leave non-Metal stride unchanged even when CUDA agg is active");
+    require(resolve_ple_window_stride(16, kStage, 0, 0, 0, false) == kStage,
+            "resolve_ple_window_stride must floor at k_stage_rows");
+
+    // Explicit positive stride on non-Metal clamps to [kStage, base_stride]
+    require(resolve_ple_window_stride(kBase, kStage, 0, 12288, 0, false) == 12288,
+            "explicit positive stride inside [kStage, base] must apply");
+    require(resolve_ple_window_stride(kBase, kStage, 0, 16384, 8192, true) == 16384,
+            "explicit positive stride must override cuda_agg_win_outer");
+    require(resolve_ple_window_stride(kBase, kStage, 0, 8, 0, false) == kStage,
+            "explicit stride below kStage must clamp up to kStage");
+    require(resolve_ple_window_stride(kBase, kStage, 0, 65536, 0, false) == kBase,
+            "explicit stride above base_stride must clamp down to base_stride");
+
+    // "auto" (env_stride == -1) aligns to cuda_agg_win_outer ONLY when cuda_moe_agg_on is true
+    require(resolve_ple_window_stride(kBase, kStage, 0, -1, 16384, true) == 16384,
+            "auto with CUDA_MOE_AGG=1 must align to cuda_agg_win_outer");
+    require(resolve_ple_window_stride(kBase, kStage, 0, -1, 16384, false) == kBase,
+            "auto without CUDA_MOE_AGG=1 must leave base_stride unchanged");
+    require(resolve_ple_window_stride(kBase, kStage, 0, -1, 0, true) == kBase,
+            "auto with cuda_agg_win_outer=0 must leave base_stride unchanged");
+    require(resolve_ple_window_stride(kBase, kStage, 0, -1, 16, true) == kBase,
+            "auto with cuda_agg_win_outer < kStage must leave base_stride unchanged");
+    require(resolve_ple_window_stride(8192, kStage, 0, -1, 16384, true) == 8192,
+            "auto must clamp cuda_agg_win_outer to base_stride");
+
+    // Metal path (metal_agg_win > 0) preserves exact existing behavior and ignores non-Metal env overrides
+    require(resolve_ple_window_stride(kBase, kStage, /*metal_agg_win=*/8192, /*env_stride=*/0, 0, false) == 8192,
+            "Metal agg_win < base_stride must clamp to metal_agg_win");
+    require(resolve_ple_window_stride(kBase, kStage, /*metal_agg_win=*/8192, /*env_stride=*/16384, 12288, true) == 8192,
+            "Metal path must remain unchanged regardless of non-Metal env args");
+    require(resolve_ple_window_stride(kBase, kStage, /*metal_agg_win=*/65536, /*env_stride=*/12288, 12288, true) == kBase,
+            "Metal agg_win >= base_stride must keep base_stride unchanged");
+    require(resolve_ple_window_stride(kBase, kStage, /*metal_agg_win=*/16, /*env_stride=*/12288, 12288, true) == kBase,
+            "Metal agg_win < kStage must keep base_stride unchanged");
+
+    std::printf("  [PASS] test_ple_win_stride_alignment\n");
+}
+
+static void test_multiwindow_overlap_and_boundary_crossing() {
+    SyntheticPleTable tbl;
+    const PleHashConfig cfg = tbl.config();
+    constexpr int kWinStride = 64;
+    // Non-multiple prompt length with 4 windows: [0..64), [64..128), [128..192), [192..221)
+    const std::vector<int32_t> prompt = build_multiwindow_prompt(kWinStride, 3, 29);
+    const int64_t total_n = (int64_t) prompt.size();
+    std::array<int32_t, 8> init_prev{};
+    init_prev.fill(SyntheticPleTable::kEos);
+
+    // Build ground-truth raw bytes for every token/head
+    std::vector<uint8_t> ref_raw((size_t) total_n * (size_t) cfg.n_heads * cfg.row_bytes);
+    std::vector<uint32_t> row_buf((size_t) cfg.n_heads);
+    for (int64_t t = 0; t < total_n; ++t) {
+        ple_hash_token_rows(
+            cfg, prompt[(size_t) t],
+            [&](int s) -> int32_t {
+                const int64_t pp = t - s;
+                return pp >= 0 ? prompt[(size_t) pp] : -1;
+            },
+            row_buf.data());
+        for (int h = 0; h < cfg.n_heads; ++h) {
+            std::memcpy(ref_raw.data() + ((size_t) t * (size_t) cfg.n_heads + (size_t) h) * cfg.row_bytes,
+                        tbl.direct_row(row_buf[(size_t) h]), cfg.row_bytes);
+        }
+    }
+
+    // Model Qwen4's exact state machine over arbitrary slice partitions (including non-dividing pack boundaries,
+    // first-slice crossing before next_win was pre-issued, and >2-window spanning slices).
+    auto run_partition = [&](const std::vector<int>& slices, bool verify_immediate_next_issue) {
+        PleGlobalPrefetchState st;
+        st.prompt_pos0 = 0;
+        st.prompt_seq = 0;
+        st.win_stride = kWinStride;
+        st.prompt_tokens = prompt;
+        st.prompt_prev_ctx = init_prev;
+        st.hot.plan_with_max_rows(cfg, prompt.data(), total_n, 0, init_prev, kWinStride, 10000);
+        st.stats.active = true;
+
+        auto issue_prompt_win = [&](int64_t p0, int64_t p1) -> std::unique_ptr<PleWindowJob> {
+            std::array<int32_t, 8> pc{};
+            pc.fill(-1);
+            for (int s = 1; s < cfg.ngram; ++s) {
+                const int64_t pp = p0 - s;
+                pc[(size_t) (s - 1)] = pp >= 0 ? st.prompt_tokens[(size_t) pp] : -1;
+            }
+            auto w = build_ple_window_job(cfg, p0, st.prompt_tokens.data() + (size_t) p0, (int) (p1 - p0), pc, 0,
+                                          st.hot);
+            require(w != nullptr, "build_ple_window_job failed in overlap simulation");
+            ++st.stats.windows;
+            st.stats.hot_hit_refs += w->hot_hit_refs;
+            st.stats.hot_hit_unique += w->hot_hit_unique;
+            if (w->unique_rows.empty()) {
+                w->has_ticket = false;
+                w->collected = true;
+            } else {
+                w->has_ticket = true;
+                w->collected = false;
+                ++st.stats.issue_calls;
+                st.stats.unique_rows_read += (uint64_t) w->unique_rows.size();
+            }
+            return w;
+        };
+
+        auto collect_win = [&](PleWindowJob& w) {
+            if (w.collected) return;
+            for (size_t u = 0; u < w.unique_rows.size(); ++u) {
+                std::memcpy(w.raw.data() + u * cfg.row_bytes, tbl.direct_row(w.unique_rows[u]), cfg.row_bytes);
+            }
+            w.has_ticket = false;
+            w.collected = true;
+            st.hot.apply_fills(w);
+            w.hot_fills.clear();
+        };
+
+        auto maybe_issue_next = [&]() {
+            if (st.next_win || !st.cur_win || st.prompt_tokens.empty() || st.win_stride <= 0) return;
+            const int64_t np0 = st.cur_win->p1;
+            if (np0 < 0 || np0 >= total_n) return;
+            const int64_t np1 = std::min<int64_t>(total_n, np0 + (int64_t) st.win_stride);
+            st.next_win = issue_prompt_win(np0, np1);
+        };
+
+        // prompt_begins() issues Window 0 immediately
+        st.cur_win = issue_prompt_win(0, std::min<int64_t>(total_n, kWinStride));
+        std::array<int32_t, 32> rg{};
+        rg.fill(SyntheticPleTable::kEos);
+
+        int64_t pos = 0;
+        for (size_t si = 0; si < slices.size(); ++si) {
+            const int n = slices[si];
+            const int32_t* cur = prompt.data() + (size_t) pos;
+            const PleSliceMatch m = classify_ple_global_slice(st, 0, pos, cur, n, rg, cfg.ngram);
+            require(m != PleSliceMatch::kNone, "valid prompt slice must never drop global prefetch");
+
+            if (m == PleSliceMatch::kNextSingle || m == PleSliceMatch::kNextMultiWindow) {
+                st.cur_win = std::move(st.next_win);
+            }
+
+            if (m == PleSliceMatch::kCurSingle || m == PleSliceMatch::kNextSingle) {
+                collect_win(*st.cur_win);
+                maybe_issue_next();
+                if (verify_immediate_next_issue && si == 0) {
+                    // On Layer 1 of Window 0's very first pack, Window 1 MUST already be issued & in flight!
+                    require(st.next_win != nullptr && st.next_win->p0 == kWinStride && st.next_win->has_ticket,
+                            "Window 1 must be issued immediately when Window 0's first pack collects on Layer 1");
+                }
+                const size_t sub_off = (size_t) (pos - st.cur_win->p0);
+                for (int t = 0; t < n; ++t) {
+                    for (int h = 0; h < cfg.n_heads; ++h) {
+                        const uint8_t* got =
+                            ple_window_row_ptr(*st.cur_win, st.hot, cfg.row_bytes, cfg.n_heads, sub_off, t, h);
+                        const uint8_t* exp =
+                            ref_raw.data() + ((size_t) (pos + t) * (size_t) cfg.n_heads + (size_t) h) * cfg.row_bytes;
+                        require(std::memcmp(got, exp, cfg.row_bytes) == 0, "single-win slice parity mismatch");
+                    }
+                }
+            } else {
+                int done = 0;
+                while (done < n) {
+                    PleWindowJob* w = st.cur_win.get();
+                    require(w != nullptr && pos + done >= w->p0 && pos + done < w->p1,
+                            "crossing window cursor out of bounds");
+                    collect_win(*w);
+                    maybe_issue_next();
+                    const int seg_n = (int) std::min<int64_t>((int64_t) (n - done), w->p1 - (pos + done));
+                    const size_t sub_off = (size_t) ((pos + done) - w->p0);
+                    for (int t = 0; t < seg_n; ++t) {
+                        for (int h = 0; h < cfg.n_heads; ++h) {
+                            const uint8_t* got =
+                                ple_window_row_ptr(*w, st.hot, cfg.row_bytes, cfg.n_heads, sub_off, t, h);
+                            const uint8_t* exp =
+                                ref_raw.data() +
+                                ((size_t) (pos + done + t) * (size_t) cfg.n_heads + (size_t) h) * cfg.row_bytes;
+                            require(std::memcmp(got, exp, cfg.row_bytes) == 0, "crossing-win slice parity mismatch");
+                        }
+                    }
+                    done += seg_n;
+                    if (done < n) {
+                        require(st.next_win != nullptr, "next_win must be issued for remaining crossing tokens");
+                        st.cur_win = std::move(st.next_win);
+                    }
+                }
+            }
+
+            for (int t = 0; t < n; ++t) rg[(size_t) ((pos + t) & 31)] = cur[t];
+            pos += n;
+        }
+        require(pos == total_n, "partition slices must cover entire prompt");
+        require(st.stats.windows == 4 && st.stats.issue_calls == 4,
+                "4 prompt windows must produce exactly 4 windows and 4 issue calls (zero sync re-issues)");
+        require(st.stats.hot_hit_refs > 0 && st.stats.hot_hit_unique > 0,
+                "multi-window prompt must register cross-window hot-cache hits");
+    };
+
+    // Case A: Balanced outer windows that do NOT divide win_stride=64 (e.g. pack=24 -> 24,24,24 straddles 64,
+    //         and 24s keep crossing 128 and 192; mirrors 16512-tok balanced window vs 12288/16384 stride).
+    run_partition({24, 24, 24, 24, 24, 24, 24, 24, 29}, /*verify_immediate_next_issue=*/true);
+
+    // Case B: Very first pack crosses win_stride=64 BEFORE next_win was pre-issued (e.g. slice 0 = 80 > 64),
+    //         followed by a slice spanning >2 windows (100 tokens crossing 128 -> 192 -> 180).
+    run_partition({80, 100, 41}, /*verify_immediate_next_issue=*/false);
+
+    // Case C: Slice starts at next_win boundary and immediately crosses past next_win->p1 (kNextMultiWindow):
+    //         slice 0 = 64 (leaves cur_win=[0..64), next_win=[64..128)), slice 1 = 80 ([64..144) crosses 128!).
+    run_partition({64, 80, 77}, /*verify_immediate_next_issue=*/true);
+
+    // Case D: Token mismatch inside the crossing tail must return kNone (never serve stale prefetched rows)
+    {
+        PleGlobalPrefetchState st;
+        st.prompt_pos0 = 0;
+        st.prompt_seq = 0;
+        st.win_stride = kWinStride;
+        st.prompt_tokens = prompt;
+        st.prompt_prev_ctx = init_prev;
+        st.cur_win = build_ple_window_job(cfg, 0, prompt.data(), kWinStride, init_prev, 0, st.hot);
+        std::array<int32_t, 8> w1_pc{};
+        w1_pc.fill(-1);
+        w1_pc[0] = prompt[kWinStride - 1];
+        w1_pc[1] = prompt[kWinStride - 2];
+        st.next_win = build_ple_window_job(cfg, kWinStride, prompt.data() + kWinStride, kWinStride, w1_pc, 0, st.hot);
+        std::array<int32_t, 32> rg{};
+        rg.fill(SyntheticPleTable::kEos);
+        for (int t = 0; t < 48; ++t) rg[(size_t) (t & 31)] = prompt[(size_t) t];
+
+        std::vector<int32_t> bad(prompt.begin() + 48, prompt.begin() + 80);
+        bad[20] ^= 0x1234;  // mutate inside right side (pos 68)
+        require(classify_ple_global_slice(st, 0, 48, bad.data(), (int) bad.size(), rg, cfg.ngram) ==
+                    PleSliceMatch::kNone,
+                "token mismatch across window boundary must reject slice");
+    }
+
+    std::printf("  [PASS] test_multiwindow_overlap_and_boundary_crossing\n");
+}
+
 #if defined(STRATA_PLE_TEST_WITH_QWEN4)
 namespace strata::poly {
 
@@ -474,7 +752,7 @@ struct PleGlobalPrefetchTestAccess {
         q.h_ple_raw_ = raw_buf;
         q.ple_global_prefetch_enabled_ = global_prefetch;
         q.ple_prompt_hot_mib_ = hot_mib;
-        q.ple_ahead_ = true;
+        q.ple_ahead_mode_ = 1;
         q.ple_workers_ = std::make_unique<Workers>(4);
 
         if (direct) {
@@ -529,11 +807,11 @@ struct PleGlobalPrefetchTestAccess {
 #endif
     }
     static void force_capped_hot_plan(Qwen4& q, const int32_t* toks, int64_t total_n, int64_t pos0,
-                                      size_t max_hot_rows) {
+                                      size_t max_hot_rows, int override_win_stride = 0) {
         q.ple_global_reset(/*emit_stats=*/false);
         q.ple_global_.prompt_pos0 = pos0;
         q.ple_global_.prompt_seq = q.bound_;
-        q.ple_global_.win_stride = q.ple_window_stride();
+        q.ple_global_.win_stride = override_win_stride > 0 ? override_win_stride : q.ple_window_stride();
         q.ple_global_.prompt_tokens.assign(toks, toks + total_n);
         q.ple_global_.prompt_prev_ctx.fill(-1);
         for (int s = 1; s < q.ple_ngram_; ++s) {
@@ -718,6 +996,52 @@ static void test_qwen4_e2e_direct_and_lifecycle() {
         require(cur_pos == total_n, "straddle slices must sum to total_n");
         require(std::memcmp(got_emb.data(), ref_emb.data(), ref_emb.size() * sizeof(float)) == 0,
                 "contiguous straddle output must be bit-identical to baseline");
+        const PleGlobalPrefetchStats straddle_st = PleGlobalPrefetchTestAccess::stats(q);
+        require(straddle_st.windows == 4 && straddle_st.issue_calls == 4,
+                "contiguous straddle must stay on global prefetch with 4 windows / 4 issues");
+        PleGlobalPrefetchTestAccess::call_on_end_read(q);
+        PleGlobalPrefetchTestAccess::detach_test_buffers(q);
+    }
+
+    // 4b. Multi-window non-dividing boundary crossing (including kNextMultiWindow where slice starts at next_win
+    //     and crosses into window 2) on real Qwen4 + PleReader
+    {
+        constexpr int kWideRows = 160;
+        std::vector<float> emb_buf((size_t) kWideRows * (size_t) ple_dim, 0.f);
+        std::vector<uint8_t> raw_buf(
+            (size_t) kWideRows * (size_t) SyntheticPleTable::kNHeads * SyntheticPleTable::kRowBytes, 0);
+        Qwen4 q;
+        PleGlobalPrefetchTestAccess::configure(q, tbl, tmp.string(), /*direct=*/true, /*global_prefetch=*/true,
+                                               /*hot_mib=*/32, kWideRows, kReadRows, /*reader_cache_rows=*/0,
+                                               emb_buf.data(), raw_buf.data());
+        // Explicitly pin win_stride = 128 (< kWideRows = 160) so total_n = 413 forms 4 windows:
+        // [0..128), [128..256), [256..384), [384..413), and slice 1 ([128..288)) exercises kNextMultiWindow!
+        PleGlobalPrefetchTestAccess::force_capped_hot_plan(q, prompt.data(), total_n, 0, /*max_hot_rows=*/10000,
+                                                           /*override_win_stride=*/kReadRows);
+        require(PleGlobalPrefetchTestAccess::state(q).win_stride == kReadRows,
+                "Test 4b must arm win_stride=128 (4 windows over 413 tokens)");
+        const int slices[] = {128, 160, 125};  // 0..128 (kCurSingle), 128..288 (kNextMultiWindow), 288..413 (kCurMultiWindow)
+        std::vector<float> got_emb((size_t) total_n * (size_t) ple_dim, -999.f);
+        int64_t cur_pos = 0;
+        for (int s : slices) {
+            if (cur_pos == kReadRows) {
+                require(classify_ple_global_slice(PleGlobalPrefetchTestAccess::state(q), 0, cur_pos,
+                                                  prompt.data() + cur_pos, s, PleGlobalPrefetchTestAccess::ring0(q),
+                                                  SyntheticPleTable::kNgram) == PleSliceMatch::kNextMultiWindow,
+                        "slice [128..288) must exercise kNextMultiWindow");
+            }
+            PleGlobalPrefetchTestAccess::set_pos(q, cur_pos);
+            PleGlobalPrefetchTestAccess::call_prepare_ple(q, prompt.data() + cur_pos, s);
+            std::memcpy(got_emb.data() + (size_t) cur_pos * (size_t) ple_dim, emb_buf.data(),
+                        (size_t) s * (size_t) ple_dim * sizeof(float));
+            cur_pos += s;
+        }
+        require(cur_pos == total_n, "wide crossing slices must sum to total_n");
+        require(std::memcmp(got_emb.data(), ref_emb.data(), ref_emb.size() * sizeof(float)) == 0,
+                "multi-window crossing output must be bit-identical to baseline");
+        const PleGlobalPrefetchStats st = PleGlobalPrefetchTestAccess::stats(q);
+        require(st.windows == 4 && st.issue_calls == 4,
+                "multi-window crossing must never fall back or re-issue sync reads");
         PleGlobalPrefetchTestAccess::call_on_end_read(q);
         PleGlobalPrefetchTestAccess::detach_test_buffers(q);
     }
@@ -928,6 +1252,8 @@ int main() {
     test_metal_18gib_tier_defaults();
     test_planner_and_window_dedup();
     test_mmap_dedup_sort();
+    test_ple_win_stride_alignment();
+    test_multiwindow_overlap_and_boundary_crossing();
 #if defined(STRATA_PLE_TEST_WITH_QWEN4)
     test_qwen4_e2e_direct_and_lifecycle();
 #endif
