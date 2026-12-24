@@ -11428,6 +11428,9 @@ void q4_qsa_attend_nvfp4(const float* q, const uint8_t* k_nvfp4, const uint8_t* 
 #if defined(STRATA_POLY_HAS_KV_COW)
                          , const QsaKv2Seg* pfx
 #endif
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+                         , bool sel_sorted
+#endif
                          ) {
     if (rows <= 0) return;
     QsaNv4PfxArg pfx_arg{};
@@ -11446,7 +11449,7 @@ void q4_qsa_attend_nvfp4(const float* q, const uint8_t* k_nvfp4, const uint8_t* 
 #if defined(STRATA_POLY_HAS_KV_COW)
                          , has_cow ? pfx : nullptr
 #endif
-                         )) {
+                         , sel_sorted)) {
         return;
     }
 #endif
