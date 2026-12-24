@@ -48120,6 +48120,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_FAST_TOPP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/sampler.hpp",
+     "line": 213,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in exact O(V) interval-certified top_p nucleus reduction for unconstrained top_k=0 sampling; off by default (engine/src/poly/sampler.hpp:213).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_FDEC_XOR",
    "backends": [
     "cuda-hip"
