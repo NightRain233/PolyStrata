@@ -3566,8 +3566,9 @@ void Mmq::mul(const void* w,int type,int64_t nr,int64_t nc,size_t stride,int n,c
                 poly::metal_planar_q6_n8_abort_unsupported("Mmq::mul(non-FP16 input)",w);
             }
             const bool fm=poly::metal_fast_math_enabled();
-            for(int64_t at=0; at<total; at+=32) {
-                const int chunk=int(std::min<int64_t>(32,total-at));
+            const int64_t max_chunk=metal_step_r256_enabled()?256:(metal_step_r64_enabled()?64:32);
+            for(int64_t at=0; at<total; at+=max_chunk) {
+                const int chunk=int(std::min<int64_t>(max_chunk,total-at));
                 poly::planar_q6_n8_gemm_f16(
                     w,static_cast<const uint16_t*>(x)+size_t(at)*size_t(nc),
                     y+size_t(at)*size_t(nr),int(nc),int(nr),chunk,s,fm);
