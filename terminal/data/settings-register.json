@@ -49300,6 +49300,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_HC_FP8_GR_OPT",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/hc_fp8_gr_opt_policy.hpp",
+     "line": 42,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in (default 0; requires --hc-fp8 / STRATA_POLY_HC_FP8=1 on CUDA): load-time merges separate hc_*.down + hc_*.inject into a single row-scaled FP8 down_inject matrix for the 3-kernel decode PDL chain, and enables fused BF16 TC q4_gr_up_mean_tc + gr_xn-skipping norm_encode with out_inv for FP8 HC prefill.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_HC_UP_FUSED",
    "backends": [
     "cuda"

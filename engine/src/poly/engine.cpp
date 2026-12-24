@@ -10350,6 +10350,84 @@ Dev Engine::upload_as(const TensorInfo* t, const std::string& name, int64_t n_in
     return d;
 }
 
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+Dev Engine::upload_hc_fp8_pair(const TensorInfo* t1, const std::string& name1, int64_t n_out1,
+                               const TensorInfo* t2, const std::string& name2, int64_t n_out2, int64_t n_in) {
+    auto validate = [&](const TensorInfo* t, const std::string& name, int64_t n_out) {
+        if (!t) throw std::runtime_error("the GGUF has no tensor " + name);
+        const uint64_t rest = t->elements() / std::max<uint64_t>(t->shape[0], 1);
+        if ((int64_t) t->shape[0] != n_in || (int64_t) rest != n_out)
+            throw std::runtime_error(t->name + " is " + shape_of(*t) + ", expected [" + std::to_string(n_in) + ", " +
+                                     std::to_string(n_out) + "]");
+        if (!hc_fp8::source_type_eligible(t->type) || !(t->type == kTypeF32 || type_converts(t->type)))
+            throw std::runtime_error(t->name + " is not eligible for FP8 HC pair quantization");
+    };
+    if (!hc_fp8_on_ || n_in <= 0 || (n_in % 32) != 0 || n_out1 <= 0 || n_out2 <= 0)
+        throw std::invalid_argument("invalid HC FP8 pair geometry for " + name1 + " + " + name2);
+    validate(t1, name1, n_out1);
+    validate(t2, name2, n_out2);
+
+    const size_t bytes1 = home(*t1).payload(*t1);
+    const size_t bytes2 = home(*t2).payload(*t2);
+    struct Drop {
+        const uint8_t* p;
+        size_t n;
+        ~Drop() {
+            if (p) drop_pages(p, n);
+        }
+    };
+    Drop drop1{dense_ ? (const uint8_t*) home(*t1).data(*t1) : nullptr, bytes1};
+    Drop drop2{dense_ ? (const uint8_t*) home(*t2).data(*t2) : nullptr, bytes2};
+
+    const int64_t n_out = n_out1 + n_out2;
+    const size_t out = hc_fp8::packed_bytes(n_out, n_in);
+    const Dev d{dense_ ? dense_ + dense_at_ : nullptr, hc_fp8::kTypeHcFp8, (int) n_in, (int) n_out, 1.0f};
+    dense_at_ += pad(out) + kTail;
+    if (!dense_) return d;
+    if (dense_at_ > dense_bytes_)
+        throw std::logic_error("the dense arena is too small for " + t1->name + " + " + t2->name);
+
+    std::vector<uint8_t> packed(out, 0);
+    uint8_t* dst_codes = packed.data();
+    float* dst_scales = hc_fp8::weight_scales_mut(packed.data(), n_out, n_in);
+    const size_t chunk_rows = 2048;
+    std::vector<float> f(std::min<size_t>(chunk_rows, (size_t) std::max(n_out1, n_out2)) * (size_t) n_in);
+    Workers pool(std::max(1u, std::thread::hardware_concurrency() / 2));
+
+    auto quantize_into = [&](const TensorInfo* t, int64_t nr_total, size_t bytes, uint8_t* codes_base,
+                             float* scales_base) {
+        const size_t in_row = bytes / (size_t) nr_total;
+        const uint8_t* src = (const uint8_t*) home(*t).data(*t);
+        for (size_t r0 = 0; r0 < (size_t) nr_total; r0 += chunk_rows) {
+            const size_t m = std::min(chunk_rows, (size_t) nr_total - r0);
+            pool.run((int) ((m + 63) / 64), [&](int k) {
+                const size_t a = (size_t) k * 64;
+                const size_t b = std::min(m, a + 64);
+                const size_t nr = b - a;
+                float* fdst = f.data() + a * (size_t) n_in;
+                if (t->type == kTypeF32) {
+                    std::memcpy(fdst, src + (r0 + a) * in_row, nr * in_row);
+                } else {
+                    type_to_floats(t->type, src + (r0 + a) * in_row, fdst, (int64_t) (nr * (size_t) n_in));
+                }
+                hc_fp8::quantize_rows_host(fdst, (int64_t) nr, n_in,
+                                           codes_base + (r0 + a) * (size_t) n_in,
+                                           scales_base + (r0 + a));
+            });
+        }
+    };
+
+    quantize_into(t1, n_out1, bytes1, dst_codes, dst_scales);
+    quantize_into(t2, n_out2, bytes2, dst_codes + (size_t) n_out1 * (size_t) n_in, dst_scales + (size_t) n_out1);
+
+    h2d(d.p, packed.data(), out);
+    hc_fp8_count_ += 2;
+    hc_fp8_orig_bytes_ += bytes1 + bytes2;
+    hc_fp8_packed_bytes_ += out;
+    return d;
+}
+#endif
+
 #if defined(__linux__) && defined(STRATA_USE_HIP)
 // On Linux AMD iGPUs (UMA), release OS page-cache duplicates of tensors already uploaded into HIP VRAM/GTT.
 // Only touches exact uploaded byte ranges (never touches tok_embd_, PLE tables, or cold uncached CPU experts).
