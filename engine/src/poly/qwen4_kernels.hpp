@@ -939,7 +939,7 @@ bool q4_metal_fused_epilogue_enabled() noexcept;
 /// - STRATA_METAL_QSA_TOPK_SMALL: register-cached parallel QSA top-K for score_stride <= 4096
 ///   (unset = autotune && m5_decode).
 /// - STRATA_METAL_QSA_MERGE_GATE_Q8: fuse QSA split-attend merge + sigmoid gate + Q8_1 quantization
-///   (unset = autotune && (m5_decode || verified Apple9 M4 tier)).
+///   (unset = autotune && (m5_decode || verified Apple9 tier [apple9-m4-16g, apple9-m3-24g])).
 bool q4_metal_gr_v2_enabled() noexcept;
 bool q4_metal_qsa_topk_small_enabled() noexcept;
 bool q4_metal_qsa_merge_gate_q8_enabled() noexcept;
@@ -1020,8 +1020,9 @@ bool q4_qsa_attend_nvfp4_gated_try(const float* q, const uint8_t* k_nvfp4, const
                                    const QsaKv2Seg* pfx = nullptr);
 
 /// Release uncaptured QsaMppStore scratch at end_read() (STRATA_METAL_QSA_TOPK_PART_RELEASE; default ON on
-/// verified Apple9 M4 when STRATA_METAL_AUTOTUNE is enabled, default OFF on Apple10 and unmeasured Apple9/older
-/// tiers; =0 disables, =1 forces). Never frees buffers that were touched during graph capture.
+/// verified Apple9 tiers [apple9-m4-16g, apple9-m3-24g] and verified Apple10 >= 64 GiB [apple10-64g+] when
+/// STRATA_METAL_AUTOTUNE is enabled, default OFF on unmeasured tiers; =0 disables, =1 forces). Never frees
+/// buffers that were touched during graph capture.
 bool q4_metal_qsa_topk_part_release_enabled() noexcept;
 void set_qsa_topk_part_release_for_test(int mode) noexcept;
 void metal_qsa_topk_part_release_scratch(void* stream);
@@ -1654,19 +1655,19 @@ bool metal_qsa_decode_shared_pfx_enabled() noexcept;
 void metal_qsa_decode_shared_pfx_set_override(int v) noexcept;
 
 /// Vectorized 0-TGSM 0-barrier NVFP4-G16 QSA decode attend toggle
-/// (STRATA_METAL_QSA_NVFP4_FAST: 0 = off, 1 = on, unset = autotune && verified Apple9 M4 tier).
+/// (STRATA_METAL_QSA_NVFP4_FAST: 0 = off, 1 = on, unset = autotune && verified Apple9 tier [apple9-m4-16g, apple9-m3-24g]).
 bool metal_qsa_nvfp4_fast_enabled() noexcept;
 void metal_qsa_nvfp4_fast_set_override(int v) noexcept;
 
 /// Cross-chip parallel decode QSA top-K toggle
-/// (STRATA_METAL_QSA_TOPK_DECODE_PAR: 0 = off, 1 = on, unset = autotune && verified Apple9 M4 tier).
+/// (STRATA_METAL_QSA_TOPK_DECODE_PAR: 0 = off, 1 = on, unset = autotune && (apple9-m4-16g || apple9-m3-24g || apple10-64g+)).
 bool q4_metal_qsa_topk_decode_par_enabled() noexcept;
 void set_qsa_topk_decode_par_for_test(int mode) noexcept;
 /// Pre-allocate and zero the 128 KiB QSA_TOPK_DECODE_PAR histogram scratch outside Metal ICB capture.
 void q4_metal_qsa_topk_dp_prewarm(void* stream);
 
 /// 0-TGSM register-resident 2-row SIMT FP16 QSA indexer score toggle (rows == 2, idx_heads == 4, idx_dim == 128)
-/// (STRATA_METAL_QSA_SCORE_SIMT_R: 0 = off, 1 = on, unset = autotune && verified Apple9 M4 tier).
+/// (STRATA_METAL_QSA_SCORE_SIMT_R: 0 = off, 1 = on, unset = autotune && verified Apple9 tier [apple9-m4-16g, apple9-m3-24g]).
 bool q4_metal_qsa_score_simt_r_enabled() noexcept;
 void q4_metal_qsa_score_simt_r_set_override(int v) noexcept;
 

@@ -1945,7 +1945,7 @@ bool Engine::metal_scratch_shrink_enabled(bool* explicit_on) noexcept {
     if (explicit_on) *explicit_on = (env == 1);
     if (env >= 0) return env != 0;
     return metal_detail::metal_autotune_enabled() &&
-           metal_detail::is_apple9_m4_tier(metal_detail::hw_topo());
+           metal_detail::is_apple9_verified_tier(metal_detail::hw_topo());
 }
 
 int Engine::metal_short_read_no_stage_max() const noexcept {

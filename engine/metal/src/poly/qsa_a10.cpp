@@ -1169,7 +1169,7 @@ bool metal_qsa_nvfp4_fast_enabled() noexcept {
             on = (env != 0);
         } else {
             on = metal_detail::metal_autotune_enabled() &&
-                 metal_detail::is_apple9_m4_tier(metal_detail::hw_topo());
+                 metal_detail::is_apple9_verified_tier(metal_detail::hw_topo());
         }
     }
     if (!on) return false;

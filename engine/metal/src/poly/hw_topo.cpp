@@ -281,7 +281,7 @@ MetalTierDefaults metal_tier_defaults(const MetalHwTopo& topo, bool autotune) no
     MetalTierDefaults d{};
     if (!autotune) return d;
 
-    if (is_apple9_m4_tier(topo)) {
+    if (is_apple9_verified_tier(topo)) {
         d.skip_unused_mmq = true;
         d.qsa_topk_part_release = true;
         d.qsa_topk_decode_par = true;
@@ -387,6 +387,7 @@ const char* metal_tier_profile_name(const MetalHwTopo& topo, bool autotune) noex
     if (!autotune) return "off";
     if (is_apple10_verified_tier(topo)) return "apple10-64g+";
     if (is_apple9_m4_tier(topo)) return "apple9-m4-16g";
+    if (is_apple9_m3_24g_tier(topo)) return "apple9-m3-24g";
     return "baseline";
 }
 
