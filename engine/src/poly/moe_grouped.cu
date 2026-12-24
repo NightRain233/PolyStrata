@@ -52,6 +52,7 @@ constexpr int VDR_Q8_0 = 2;
 
 std::atomic<int> g_nt512_override{-1};
 std::atomic<int> g_force_group_override{-1};
+std::atomic<int> g_tiled_override{-1};
 
 inline cudaStream_t cs(void* s) { return static_cast<cudaStream_t>(s); }
 
@@ -870,6 +871,230 @@ poly_moe_group_kernel(const int32_t* ids_, int count, int n_used, PolyMoeGroups*
     }
 }
 
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+template <int WIDTH = 32>
+__device__ __forceinline__ uint32_t warp_scan_inc(uint32_t v, int lane) {
+#pragma unroll
+    for (int off = 1; off < WIDTH; off <<= 1) {
+        const uint32_t up = __shfl_up_sync(0xffffffffu, v, off);
+        if (lane >= off) v += up;
+    }
+    return v;
+}
+
+// Parallel SMEM-histogram + 2-bucket hot-first tiled grouping (CUDA-only, STRATA_POLY_CUDA_MOE_TILED=1).
+// Splits hot experts (count >= TILE_CN) into ceil(count / TILE_CN) work tiles emitted before cold experts
+// (1 <= count < TILE_CN), eliminating serial tid==0 prefix loops and hot-expert CTA stragglers.
+// Falls back cleanly in-kernel to O(count) dedup + TILE_CN tile split if any expert ID is outside [0, 512).
+template <int TILE_CN>
+__global__ void __launch_bounds__(512)
+poly_moe_group_par_tiled_kernel(const int32_t* ids_, int count, int n_used, PolyMoeGroups* out_) {
+    pdl_trigger();
+    pdl_wait();
+    const int32_t* STRATA_PDL_RESTRICT ids = ids_;
+    PolyMoeGroups* __restrict__ out = out_;
+
+    __shared__ uint32_t s_cnt[512];
+    __shared__ uint16_t s_base[512];
+    __shared__ uint16_t s_w_hot_ent[16];
+    __shared__ uint16_t s_w_hot_tile[16];
+    __shared__ uint16_t s_w_cold_ent[16];
+    __shared__ uint16_t s_w_cold_tile[16];
+    __shared__ uint32_t s_oob;
+    // OOB (>512-expert) fallback scratch (zero aliasing with fast-path SMEM).
+    __shared__ int32_t s_e[512];
+    __shared__ int32_t s_lead_expert[512];
+    __shared__ uint16_t s_grp[512];
+    __shared__ uint32_t s_mask[16];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    s_cnt[tid] = 0u;
+    if (tid == 0) s_oob = 0u;
+    __syncthreads();
+
+    int32_t my_e = -1;
+    uint32_t my_off = 0u;
+    if (tid < count) {
+        my_e = ids[tid];
+        if (static_cast<uint32_t>(my_e) < 512u) {
+            my_off = atomicAdd(&s_cnt[my_e], 1u);
+        } else {
+            atomicOr(&s_oob, 1u);
+        }
+    }
+    __syncthreads();
+
+    if (s_oob != 0u) {
+        s_e[tid] = (tid < count) ? my_e : -1;
+        __syncthreads();
+
+        int prev = 0;
+        int lead = tid;
+        int is_lead = 0;
+        if (tid < count) {
+            for (int k = 0; k < tid; ++k) {
+                if (s_e[k] == my_e) {
+                    if (prev == 0) lead = k;
+                    ++prev;
+                }
+            }
+            if (prev == 0) {
+                is_lead = 1;
+                lead = tid;
+            }
+        }
+        const uint32_t wm = __ballot_sync(0xffffffffu, is_lead != 0);
+        if (lane == 0) s_mask[warp] = wm;
+        __syncthreads();
+
+        int ng = 0;
+#pragma unroll
+        for (int w = 0; w < 16; ++w) ng += __popc(s_mask[w]);
+
+        if (is_lead) {
+            int g = 0;
+#pragma unroll
+            for (int w = 0; w < 16; ++w) {
+                if (w < warp) {
+                    g += __popc(s_mask[w]);
+                } else if (w == warp) {
+                    const uint32_t below = (lane == 0) ? 0u : ((1u << lane) - 1u);
+                    g += __popc(s_mask[w] & below);
+                }
+            }
+            s_grp[tid] = static_cast<uint16_t>(g);
+            int cnt = 1;
+            for (int k = tid + 1; k < count; ++k) {
+                if (s_e[k] == my_e) ++cnt;
+            }
+            s_cnt[g] = static_cast<uint32_t>(cnt);
+            s_lead_expert[g] = my_e;
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            uint32_t tile = 0u;
+            uint32_t acc = 0u;
+            for (int g = 0; g < ng; ++g) {
+                const uint32_t cg = s_cnt[g];
+                if (cg < static_cast<uint32_t>(TILE_CN)) continue;
+                s_base[g] = static_cast<uint16_t>(acc);
+                const uint32_t nt = (cg + static_cast<uint32_t>(TILE_CN - 1)) / static_cast<uint32_t>(TILE_CN);
+                for (uint32_t k = 0u; k < nt; ++k) {
+                    out->grp_expert[tile] = s_lead_expert[g];
+                    out->grp_start[tile] = static_cast<uint16_t>(acc + k * static_cast<uint32_t>(TILE_CN));
+                    ++tile;
+                }
+                acc += cg;
+            }
+            for (int g = 0; g < ng; ++g) {
+                const uint32_t cg = s_cnt[g];
+                if (cg == 0u || cg >= static_cast<uint32_t>(TILE_CN)) continue;
+                s_base[g] = static_cast<uint16_t>(acc);
+                out->grp_expert[tile] = s_lead_expert[g];
+                out->grp_start[tile] = static_cast<uint16_t>(acc);
+                ++tile;
+                acc += cg;
+            }
+            out->grp_start[tile] = static_cast<uint16_t>(acc);
+            out->n_groups = static_cast<int32_t>(tile);
+        }
+        __syncthreads();
+
+        if (tid < count) {
+            const int g = static_cast<int>(s_grp[lead]);
+            const int pos = static_cast<int>(s_base[g]) + prev;
+            out->ent_slot[pos] = static_cast<uint16_t>(tid);
+            out->ent_tok[pos] = static_cast<uint16_t>(tid / n_used);
+        }
+        return;
+    }
+
+    const uint32_t c = s_cnt[tid];
+    const uint32_t nt = (c + static_cast<uint32_t>(TILE_CN - 1)) / static_cast<uint32_t>(TILE_CN);
+    const bool is_hot = (c >= static_cast<uint32_t>(TILE_CN));
+    const bool is_cold = (c > 0u && c < static_cast<uint32_t>(TILE_CN));
+
+    const uint32_t c_hot = is_hot ? c : 0u;
+    const uint32_t nt_hot = is_hot ? nt : 0u;
+    const uint32_t c_cold = is_cold ? c : 0u;
+    const uint32_t nt_cold = is_cold ? 1u : 0u;
+
+    const uint32_t inc_hot_ent = warp_scan_inc<32>(c_hot, lane);
+    const uint32_t inc_hot_tile = warp_scan_inc<32>(nt_hot, lane);
+    const uint32_t inc_cold_ent = warp_scan_inc<32>(c_cold, lane);
+    const uint32_t inc_cold_tile = warp_scan_inc<32>(nt_cold, lane);
+
+    if (lane == 31) {
+        s_w_hot_ent[warp] = static_cast<uint16_t>(inc_hot_ent);
+        s_w_hot_tile[warp] = static_cast<uint16_t>(inc_hot_tile);
+        s_w_cold_ent[warp] = static_cast<uint16_t>(inc_cold_ent);
+        s_w_cold_tile[warp] = static_cast<uint16_t>(inc_cold_tile);
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        const uint32_t w_he = (lane < 16) ? static_cast<uint32_t>(s_w_hot_ent[lane]) : 0u;
+        const uint32_t w_ht = (lane < 16) ? static_cast<uint32_t>(s_w_hot_tile[lane]) : 0u;
+        const uint32_t w_ce = (lane < 16) ? static_cast<uint32_t>(s_w_cold_ent[lane]) : 0u;
+        const uint32_t w_ct = (lane < 16) ? static_cast<uint32_t>(s_w_cold_tile[lane]) : 0u;
+
+        const uint32_t p_he = warp_scan_inc<16>(w_he, lane);
+        const uint32_t p_ht = warp_scan_inc<16>(w_ht, lane);
+        const uint32_t p_ce = warp_scan_inc<16>(w_ce, lane);
+        const uint32_t p_ct = warp_scan_inc<16>(w_ct, lane);
+
+        if (lane < 16) {
+            s_w_hot_ent[lane] = static_cast<uint16_t>(p_he);
+            s_w_hot_tile[lane] = static_cast<uint16_t>(p_ht);
+            s_w_cold_ent[lane] = static_cast<uint16_t>(p_ce);
+            s_w_cold_tile[lane] = static_cast<uint16_t>(p_ct);
+        }
+    }
+    __syncthreads();
+
+    const uint32_t tot_hot_ent = static_cast<uint32_t>(s_w_hot_ent[15]);
+    const uint32_t tot_hot_tiles = static_cast<uint32_t>(s_w_hot_tile[15]);
+
+    if (is_hot) {
+        const uint32_t w_base_ent = (warp > 0) ? static_cast<uint32_t>(s_w_hot_ent[warp - 1]) : 0u;
+        const uint32_t w_base_tile = (warp > 0) ? static_cast<uint32_t>(s_w_hot_tile[warp - 1]) : 0u;
+        const uint32_t base_ent_hot = w_base_ent + (inc_hot_ent - c_hot);
+        const uint32_t base_tile_hot = w_base_tile + (inc_hot_tile - nt_hot);
+        s_base[tid] = static_cast<uint16_t>(base_ent_hot);
+        for (uint32_t k = 0u; k < nt; ++k) {
+            out->grp_expert[base_tile_hot + k] = static_cast<int32_t>(tid);
+            out->grp_start[base_tile_hot + k] = static_cast<uint16_t>(base_ent_hot + k * static_cast<uint32_t>(TILE_CN));
+        }
+    } else if (is_cold) {
+        const uint32_t w_base_ent = (warp > 0) ? static_cast<uint32_t>(s_w_cold_ent[warp - 1]) : 0u;
+        const uint32_t w_base_tile = (warp > 0) ? static_cast<uint32_t>(s_w_cold_tile[warp - 1]) : 0u;
+        const uint32_t base_ent_cold = w_base_ent + (inc_cold_ent - c_cold);
+        const uint32_t base_tile_cold = w_base_tile + (inc_cold_tile - nt_cold);
+        const uint32_t ent_pos = tot_hot_ent + base_ent_cold;
+        s_base[tid] = static_cast<uint16_t>(ent_pos);
+        out->grp_expert[tot_hot_tiles + base_tile_cold] = static_cast<int32_t>(tid);
+        out->grp_start[tot_hot_tiles + base_tile_cold] = static_cast<uint16_t>(ent_pos);
+    }
+
+    if (tid == 511) {
+        const uint32_t tot_tiles = tot_hot_tiles + static_cast<uint32_t>(s_w_cold_tile[15]);
+        out->grp_start[tot_tiles] = static_cast<uint16_t>(count);
+        out->n_groups = static_cast<int32_t>(tot_tiles);
+    }
+    __syncthreads();
+
+    if (tid < count) {
+        const uint32_t pos = static_cast<uint32_t>(s_base[my_e]) + my_off;
+        out->ent_slot[pos] = static_cast<uint16_t>(tid);
+        out->ent_tok[pos] = static_cast<uint16_t>(tid / n_used);
+    }
+}
+#endif
+
 // ---- Kernel 1: Fused Gate + Up + SwiGLU + Clamp + Q8_1 ----
 // Grid: (n_ff / 32, n_groups_cap).  Each block handles 32 gate rows and 32 up rows -> 1 Q8_1 block per entry.
 
@@ -1555,6 +1780,20 @@ bool poly_moe_fused_enabled() noexcept {
     return on;
 }
 
+bool poly_moe_fused_tiled_enabled() noexcept {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    const int ov = g_tiled_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_POLY_CUDA_MOE_TILED");
+        return v && v[0] == '1' && v[1] == '\0';
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
+
 bool poly_moe_fused_supported(int gu_type, int d_type, int n_embd, int n_ff) noexcept {
     if (!fmt_ok(gu_type) || !fmt_ok(d_type)) return false;
 #if defined(__HIPCC__) || defined(STRATA_USE_HIP)
@@ -1578,6 +1817,10 @@ void poly_moe_fused_set_nt512(int mode) noexcept {
 
 void poly_moe_fused_set_force_group(int mode) noexcept {
     g_force_group_override.store(mode, std::memory_order_relaxed);
+}
+
+void poly_moe_fused_set_tiled(int mode) noexcept {
+    g_tiled_override.store(mode, std::memory_order_relaxed);
 }
 
 void poly_moe_group_run(const int32_t* ids, int rr, int n_used, void* grp_buf, void* stream) {
@@ -1606,20 +1849,36 @@ bool poly_moe_fused_run(int gu_type, int d_type, const PolyMoeFusedArgs& a, void
     const int fg = g_force_group_override.load(std::memory_order_relaxed);
     const bool use_grp = (a.grp_buf != nullptr && a.grp_bytes >= sizeof(PolyMoeGroups) && rr <= kMaxGroupSlots) &&
                          (fg == 1 || (fg < 0 && a.n_tok > 1));
+    const bool tiled = use_grp && poly_moe_fused_tiled_enabled();
+    const bool use_tile8 = tiled && a.n_tok > 16 &&
+                           (static_cast<size_t>(std::max(a.n_embd, a.n_ff) / 32) * 8u * sizeof(block_q8_1) <= 32768u);
     const PolyMoeGroups* grp = nullptr;
     if (use_grp) {
         PolyMoeGroups* gbuf = static_cast<PolyMoeGroups*>(a.grp_buf);
         if (!a.grp_ready) {
-            if (rr <= 64) {
-                launch_pdl(poly_moe_group_kernel<64>, dim3(1), dim3(64), 0, s, a.ids, rr, a.n_used, gbuf);
-            } else if (rr <= 128) {
-                launch_pdl(poly_moe_group_kernel<128>, dim3(1), dim3(128), 0, s, a.ids, rr, a.n_used, gbuf);
-            } else if (rr <= 256) {
-                launch_pdl(poly_moe_group_kernel<256>, dim3(1), dim3(256), 0, s, a.ids, rr, a.n_used, gbuf);
-            } else {
-                launch_pdl(poly_moe_group_kernel<512>, dim3(1), dim3(512), 0, s, a.ids, rr, a.n_used, gbuf);
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+            if (tiled) {
+                if (use_tile8) {
+                    launch_pdl(poly_moe_group_par_tiled_kernel<8>, dim3(1), dim3(512), 0, s, a.ids, rr, a.n_used, gbuf);
+                    check_launch("poly_moe_group_par_tiled_kernel<8>");
+                } else {
+                    launch_pdl(poly_moe_group_par_tiled_kernel<4>, dim3(1), dim3(512), 0, s, a.ids, rr, a.n_used, gbuf);
+                    check_launch("poly_moe_group_par_tiled_kernel<4>");
+                }
+            } else
+#endif
+            {
+                if (rr <= 64) {
+                    launch_pdl(poly_moe_group_kernel<64>, dim3(1), dim3(64), 0, s, a.ids, rr, a.n_used, gbuf);
+                } else if (rr <= 128) {
+                    launch_pdl(poly_moe_group_kernel<128>, dim3(1), dim3(128), 0, s, a.ids, rr, a.n_used, gbuf);
+                } else if (rr <= 256) {
+                    launch_pdl(poly_moe_group_kernel<256>, dim3(1), dim3(256), 0, s, a.ids, rr, a.n_used, gbuf);
+                } else {
+                    launch_pdl(poly_moe_group_kernel<512>, dim3(1), dim3(512), 0, s, a.ids, rr, a.n_used, gbuf);
+                }
+                check_launch("poly_moe_group_kernel");
             }
-            check_launch("poly_moe_group_kernel");
         }
         grp = gbuf;
     }
@@ -1627,12 +1886,14 @@ bool poly_moe_fused_run(int gu_type, int d_type, const PolyMoeFusedArgs& a, void
     const size_t gu_row = fmt_row_bytes(gu_type, a.n_embd);
     const size_t d_row = fmt_row_bytes(d_type, a.n_ff);
     const size_t up_off = a.up_off ? a.up_off : static_cast<size_t>(a.n_ff) * gu_row;
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(STRATA_USE_HIP)
+    (void) tiled;
+    (void) use_tile8;
     // On RDNA3/3.5 HIP, runtime cn loops avoid 8-way switch VGPR bloat so MAX_CN=4 (C=3..4) and MAX_CN=8 (C>=5)
     // read shared expert weights ONCE across concurrent users (up to 4x DRAM savings in multi-user AR / DFlash2).
     const int chunk_nt = !use_grp ? 1 : (a.n_tok <= 2 ? 2 : (a.n_tok <= 4 ? 4 : kLdsNt));
 #else
-    const int chunk_nt = !use_grp ? 1 : (a.n_tok <= 4 ? 4 : kLdsNt);
+    const int chunk_nt = !use_grp ? 1 : (use_tile8 ? 8 : (a.n_tok <= 4 ? 4 : kLdsNt));
 #endif
     const size_t sh_gu = static_cast<size_t>(chunk_nt) * static_cast<size_t>(a.n_embd / 32) * sizeof(block_q8_1);
     const size_t sh_dn = static_cast<size_t>(chunk_nt) * static_cast<size_t>(a.n_ff / 32) * sizeof(block_q8_1);
@@ -1640,6 +1901,31 @@ bool poly_moe_fused_run(int gu_type, int d_type, const PolyMoeFusedArgs& a, void
     const dim3 grid_dn(static_cast<unsigned>((a.n_embd + kLdsRb - 1) / kLdsRb), static_cast<unsigned>(rr));
 
     const bool nt512 = use_nt512_now(a.n_embd, a.n_ff);
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+    if (use_tile8) {
+        if (nt512) {
+            launch_gu<512, 8>(gu_type, grid_gu, sh_gu, s, a.table, a.ids, grp, up_off, gu_row,
+                              static_cast<const block_q8_1*>(a.xq), static_cast<block_q8_1*>(a.hq),
+                              a.gate_scale, a.up_scale, a.clamp_limit, rr, a.n_used, a.n_embd, a.n_ff);
+            check_launch("poly_gu_fused_kernel<512,8>");
+        } else {
+            launch_gu<256, 8>(gu_type, grid_gu, sh_gu, s, a.table, a.ids, grp, up_off, gu_row,
+                              static_cast<const block_q8_1*>(a.xq), static_cast<block_q8_1*>(a.hq),
+                              a.gate_scale, a.up_scale, a.clamp_limit, rr, a.n_used, a.n_embd, a.n_ff);
+            check_launch("poly_gu_fused_kernel<256,8>");
+        }
+        if (nt512 && a.n_tok < 48) {
+            launch_down<512, 8>(d_type, grid_dn, sh_dn, s, a.table, a.ids, grp, a.down_off, d_row,
+                                static_cast<const block_q8_1*>(a.hq), a.out, rr, a.n_ff, a.n_embd);
+            check_launch("poly_down_lds_kernel<512,8>");
+        } else {
+            launch_down<256, 8>(d_type, grid_dn, sh_dn, s, a.table, a.ids, grp, a.down_off, d_row,
+                                static_cast<const block_q8_1*>(a.hq), a.out, rr, a.n_ff, a.n_embd);
+            check_launch("poly_down_lds_kernel<256,8>");
+        }
+        return true;
+    }
+#endif
 #if !defined(__HIPCC__)
     if (nt512) {
         launch_gu<512, kLdsNt>(gu_type, grid_gu, sh_gu, s, a.table, a.ids, grp, up_off, gu_row,
