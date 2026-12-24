@@ -2834,7 +2834,7 @@ struct Slot {
     std::vector<int32_t> held;      // what its sequence has read: the prompt and the tokens fed since
     std::vector<strata::poly::Image> images;   // metadata-only image spans (rows=nullptr) for Solo IMRoPE continuation
     std::vector<float> first;       // a prompt read ahead (BCO), all of it: the logits its first token is picked from
-    int64_t co_reused = 0;          // shared-prefix tokens forked into this slot during BCO (0 for fresh start_pos=0 BCO)
+    int64_t co_reused = -1;         // cached prefix tokens reused in this slot during BCO (-1: unset; 0: fresh start_pos=0 BCO)
     uint64_t bco_lock_gen = 0;      // monotonic Conversations::Slot::lock_gen when holding a BCOK-pending seq
     Clock::time_point bcok_at{};    // timestamp when BCOK was emitted (for stale abandoned BCOK unlock)
     int64_t yielded_unread = 0;     // original unread length before BYIELD preemption (preserves prefill bias gate)
@@ -4020,6 +4020,7 @@ int serve(Session& ss) {
         const char* v = std::getenv("STRATA_POLY_BCO_FUSE_FIRST_STEP");
         return v && v[0] == '1';
     }();
+    const bool bco_warm_resume_en = env_flag_truthy("STRATA_POLY_BCO_WARM_RESUME");
     strata::poly::ConcaveStepCostModel batch_cost_model(
         engine.n_expert(), engine.n_used(),
         std::max(1, engine.step_windows_max_rows()), /*fresh_rounds=*/64);
@@ -7958,7 +7959,7 @@ int serve(Session& ss) {
         if (admit >= 0 && (size_t) admit < slots.size()) validate_bcok_slot((size_t) admit);
         const bool ahead = admit >= 0 && !slots[(size_t) admit].first.empty() && slots[(size_t) admit].held == ids &&
                            pictures.at.empty();
-        const int64_t ahead_co_reused = ahead ? slots[(size_t) admit].co_reused : 0;
+        const int64_t ahead_co_reused = ahead ? slots[(size_t) admit].co_reused : -1;
         if (admit >= 0 && !ahead && ss.kept.multi_gpu_enabled() && slots[(size_t) admit].seq >= 0) {
             end_slot((size_t) admit);
         }
@@ -7979,9 +7980,10 @@ int serve(Session& ss) {
         try {
             if (ahead) {
                 emitted_any = true;
-                r.resume = ahead_co_reused > 0 ? ahead_co_reused : n;
-                r.read = ahead_co_reused > 0 ? std::max<int64_t>(0, n - ahead_co_reused) : 0;
-                if (ahead_co_reused > 0) {
+                const bool use_co_reused = bco_warm_resume_en ? (ahead_co_reused >= 0) : (ahead_co_reused > 0);
+                r.resume = use_co_reused ? ahead_co_reused : n;
+                r.read = use_co_reused ? std::max<int64_t>(0, n - ahead_co_reused) : 0;
+                if (use_co_reused) {
                     ss.asked += n;
                     ss.reused += r.resume;
                 }
@@ -8027,6 +8029,7 @@ int serve(Session& ss) {
                         const int lead_seq = ss.kept.cur_gpu_seq();
                         Conversations<Engine>::ScopedProtectGpuSeq protect_lead(ss.kept, lead_seq);
                         std::vector<int> co_exclude;
+                        co_exclude.reserve(1 + co_set.size());
                         if (ss.kept.multi_gpu_enabled()) co_exclude.push_back(lead_seq);
                         const auto alloc_bco_seq = [&](const CoReq& c) -> int {
                             if (!ss.kept.multi_gpu_enabled()) return c.slot + 1;
@@ -8053,8 +8056,10 @@ int serve(Session& ss) {
                                 int dst_seq = -1;
                                 bool fork = false;
                                 bool exact = false;
+                                bool warm_resume = false;
                                 int64_t start_pos = 0;
                                 int64_t len = 0;
+                                int64_t reused = 0;
                             };
                             std::vector<PlannedCo> planned;
                             std::vector<int> fork_dsts;
@@ -8077,6 +8082,51 @@ int serve(Session& ss) {
                                     try { rebind_fn(); } catch (...) {}
                                 }
                             } planned_cleanup{planned, planned_committed, end_slot, bind_cur};
+                            // Pass 0 (opt-in STRATA_POLY_BCO_WARM_RESUME=1): claim warm GPU-resident followers in
+                            // place BEFORE cold/fork allocations so `acquire_seq_for_bco()` cannot evict a warm
+                            // follower's resident sequence.
+                            if (bco_warm_resume_en && ss.kept.multi_gpu_enabled()) {
+                                for (const CoReq& c : co_set) {
+                                    if (c.slot == admit || slots[(size_t) c.slot].active ||
+                                        (int64_t) c.ids.size() + 1 > engine.max_context() || c.ids.size() < 2 ||
+                                        std::any_of(planned.begin(), planned.end(),
+                                                    [&](const PlannedCo& u) { return u.req->slot == c.slot; }))
+                                        continue;
+                                    if (c.ids == ids) continue;
+                                    int64_t lcp = 0;
+                                    const int64_t lim = std::min<int64_t>(lead_resumed, (int64_t) c.ids.size());
+                                    while (lcp < lim && ids[(size_t) lcp] == c.ids[(size_t) lcp]) ++lcp;
+                                    const auto warm = ss.kept.peek_warm_resident_for_bco(c.ids, co_exclude);
+                                    if (warm.gpu_seq < 0 || warm.reused <= 0) continue;
+                                    if (lead_resumed > 0 && lcp == lead_resumed &&
+                                        (int64_t) c.ids.size() >= lead_resumed + 1 &&
+                                        (lead_resumed > warm.reused ||
+                                         (lead_resumed == warm.reused && warm.need_rewind)))
+                                        continue;
+                                    const int64_t suffix_n = (int64_t) c.ids.size() - warm.reused - 1;
+                                    if (suffix_n < 0 || co_rows + suffix_n > engine.max_read()) continue;
+                                    validate_bcok_slot((size_t) c.slot);
+                                    if (slots[(size_t) c.slot].seq >= 0 &&
+                                        slots[(size_t) c.slot].seq != warm.gpu_seq) {
+                                        end_slot((size_t) c.slot);
+                                    }
+                                    const auto acquired = ss.kept.acquire_warm_resident_for_bco(c.ids, co_exclude);
+                                    if (acquired.gpu_seq < 0 || acquired.reused <= 0) continue;
+                                    const int64_t actual_suffix_n = (int64_t) c.ids.size() - acquired.reused - 1;
+                                    if (actual_suffix_n < 0 || co_rows + actual_suffix_n > engine.max_read()) {
+                                        slots[(size_t) c.slot] = Slot{};
+                                        slots[(size_t) c.slot].seq = acquired.gpu_seq;
+                                        end_slot((size_t) c.slot);
+                                        continue;
+                                    }
+                                    co_exclude.push_back(acquired.gpu_seq);
+                                    slots[(size_t) c.slot] = Slot{};
+                                    slots[(size_t) c.slot].seq = acquired.gpu_seq;
+                                    co_rows += actual_suffix_n;
+                                    planned.push_back({&c, acquired.gpu_seq, false, false, true, acquired.reused,
+                                                       actual_suffix_n, acquired.reused});
+                                }
+                            }
                             for (const CoReq& c : co_set) {
                                 if (c.slot == admit || slots[(size_t) c.slot].active ||
                                     (int64_t) c.ids.size() + 1 > engine.max_context() ||
@@ -8086,7 +8136,7 @@ int serve(Session& ss) {
                                 if (c.ids == ids) {
                                     const int dst_seq = alloc_bco_seq(c);
                                     if (dst_seq < 0) continue;
-                                    planned.push_back({&c, dst_seq, false, true, lead_resumed, 0});
+                                    planned.push_back({&c, dst_seq, false, true, false, lead_resumed, 0, lead_resumed});
                                     continue;
                                 }
                                 int64_t lcp = 0;
@@ -8098,7 +8148,8 @@ int serve(Session& ss) {
                                     const int dst_seq = alloc_bco_seq(c);
                                     if (dst_seq < 0) continue;
                                     co_rows += suffix_n;
-                                    planned.push_back({&c, dst_seq, true, false, lead_resumed, suffix_n});
+                                    planned.push_back(
+                                        {&c, dst_seq, true, false, false, lead_resumed, suffix_n, lead_resumed});
                                     fork_dsts.push_back(dst_seq);
                                     fork_slots.push_back(c.slot);
                                 } else {
@@ -8107,7 +8158,7 @@ int serve(Session& ss) {
                                     const int dst_seq = alloc_bco_seq(c);
                                     if (dst_seq < 0) continue;
                                     co_rows += full_n;
-                                    planned.push_back({&c, dst_seq, false, false, 0, full_n});
+                                    planned.push_back({&c, dst_seq, false, false, false, 0, full_n, 0});
                                 }
                             }
                             if (!fork_dsts.empty()) {
@@ -8123,14 +8174,17 @@ int serve(Session& ss) {
                             for (const PlannedCo& pc : planned) {
                                 const CoReq& c = *pc.req;
                                 if (!ss.kept.multi_gpu_enabled()) slots[(size_t) c.slot] = Slot{};
-                                if (!pc.fork && !pc.exact) {
+                                if (pc.warm_resume) {
+                                    engine.bind(pc.dst_seq);
+                                    engine.images(nullptr, 0);
+                                } else if (!pc.fork && !pc.exact) {
                                     engine.bind(pc.dst_seq);
                                     engine.images(nullptr, 0);
                                     engine.reset();
                                 }
                                 co_used.push_back(&c);
                                 co_seqs.push_back(pc.dst_seq);
-                                co_reused_prefix.push_back((pc.fork || pc.exact) ? lead_resumed : 0);
+                                co_reused_prefix.push_back(pc.reused);
                                 co_exact_prompt.push_back(pc.exact ? 1 : 0);
                                 if (pc.len > 0) {
                                     ss.co_read.push_back(

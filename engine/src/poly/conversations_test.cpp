@@ -17965,9 +17965,11 @@ struct MultiSeqFakeEngine {
     int n_seqs = 7;
     int cur_seq = 0;
     size_t kv_bytes_per_tok = 1024;
+    size_t state_sz = 8;
     std::vector<SeqState> seqs;
     mutable int64_t save_state_calls = 0;
     mutable int64_t save_rows_calls = 0;
+    int64_t load_state_calls = 0;
     int64_t load_rows_calls = 0;
     int64_t reset_calls = 0;
     int64_t bind_calls = 0;
@@ -17975,6 +17977,7 @@ struct MultiSeqFakeEngine {
     int64_t eval_tokens = 0;
     bool throw_on_reset = false;
     bool throw_on_save_rows = false;
+    bool throw_on_load_state = false;
     std::function<void()> on_release_kv_hook;
 
     explicit MultiSeqFakeEngine(int n = 7) : n_seqs(n), seqs((size_t) n) {}
@@ -18016,14 +18019,20 @@ struct MultiSeqFakeEngine {
         }
         q.kv_bytes = std::max(q.kv_bytes, (size_t) q.at * kv_bytes_per_tok);
     }
-    size_t state_bytes() const { return 8; }
+    size_t state_bytes() const { return state_sz; }
     void save_state(uint8_t* dst) const {
         ++save_state_calls;
-        std::memcpy(dst, &seqs[(size_t) cur_seq].h, 8);
+        if (state_sz >= 8) std::memcpy(dst, &seqs[(size_t) cur_seq].h, 8);
     }
     void load_state(const uint8_t* src, int64_t pos) {
+        if (throw_on_load_state) throw std::runtime_error("injected load_state error");
+        ++load_state_calls;
         SeqState& q = seqs[(size_t) cur_seq];
-        std::memcpy(&q.h, src, 8);
+        if (state_sz >= 8) {
+            std::memcpy(&q.h, src, 8);
+        } else {
+            q.h = (pos > 0 && (size_t) (pos - 1) < q.a.size()) ? q.a[(size_t) (pos - 1)] : 1;
+        }
         q.at = pos;
     }
     size_t row_bytes() const { return 16; }
@@ -19229,6 +19238,807 @@ void multi_resident_kv_cow_seam_tests() {
           "multi-cow-6: destructor leaves 0 leaked CoW slabs");
 }
 
+void multi_resident_bco_warm_resume_tests() {
+    auto ask_multi = [](auto& e, auto& kept, std::vector<int32_t>& ids, int reply = 2, int64_t turn = -1) -> int64_t {
+        const int64_t n = (int64_t) ids.size();
+        const int64_t from = kept.resume(ids);
+        kept.turn_at(turn);
+        check(e.bound() == kept.cur_gpu_seq() && e.pos() == from, "warm-bco ask_multi: bound & pos match");
+        for (int64_t i = from; i < n;) {
+            const bool last = (i == n - 1);
+            const int64_t room = std::min<int64_t>(n - 1 - i, 128);
+            const int64_t m = last ? 1 : kept.until_checkpoint(i, room);
+            kept.before(i, last);
+            e.eval(ids.data() + i, m);
+            kept.read(ids.data() + i, m);
+            i += m;
+        }
+        kept.prompt_was(n);
+        for (int r = 0; r < reply; ++r) {
+            const int32_t tok = 70000 + r;
+            e.eval(&tok, 1);
+            kept.read(&tok, 1);
+            ids.push_back(tok);
+        }
+        return from;
+    };
+
+    // 1. Exact full-sequence warm BCO match (r == len(s)): zero reset/load_state/eviction, vacates cur_ when needed,
+    //    disabled when multi_gpu_enabled() is false, and full BCO -> BCOK -> unlock_from_batch round-trip.
+    {
+        MultiSeqFakeEngine eng(4);
+        CacheOptions o = options(64, 4);
+        o.every = 256;
+        o.park_min = 128;
+        o.gpu_resident_max = 1;   // disabled
+        Conversations<MultiSeqFakeEngine> kept_off(eng, o);
+        std::vector<int32_t> a0 = text(2001, 300);
+        ask_multi(eng, kept_off, a0, 2);
+        std::vector<int32_t> a0_next = a0 + text(2002, 20);
+        auto m_off = kept_off.peek_warm_resident_for_bco(a0_next, {});
+        check(m_off.gpu_seq == -1 && m_off.reused == 0, "warm-bco-1: peek disabled when multi_gpu_enabled() is false");
+        m_off = kept_off.acquire_warm_resident_for_bco(a0_next, {});
+        check(m_off.gpu_seq == -1 && m_off.reused == 0,
+              "warm-bco-1: acquire disabled when multi_gpu_enabled() is false");
+    }
+    {
+        MultiSeqFakeEngine eng(4);
+        CacheOptions o = options(64, 4);
+        o.every = 256;
+        o.park_min = 128;
+        o.gpu_resident_max = 4;
+        Conversations<MultiSeqFakeEngine> kept(eng, o);
+
+        std::vector<int32_t> a = text(2010, 400);
+        std::vector<int32_t> b = text(2011, 400);
+        ask_multi(eng, kept, a, 2);
+        const int seq_a = kept.cur_gpu_seq();
+        ask_multi(eng, kept, b, 2);
+        const int seq_b = kept.cur_gpu_seq();
+        check(seq_a != seq_b && kept.cur_gpu_seq() == seq_b, "warm-bco-1: A and B resident on distinct GPU seqs");
+
+        const std::vector<int32_t> a_next = a + text(2012, 30);
+        const auto peeked = kept.peek_warm_resident_for_bco(a_next, {seq_b});
+        check(peeked.gpu_seq == seq_a && peeked.reused == (int64_t) a.size() && !peeked.need_rewind,
+              "warm-bco-1: peek finds exact full-sequence warm resident seq_a with need_rewind=false");
+
+        const int64_t resets0 = eng.reset_calls;
+        const int64_t loads0 = eng.load_state_calls;
+        const int64_t saves0 = eng.save_rows_calls;
+        const size_t evicts0 = kept.evictions();
+        const auto acq = kept.acquire_warm_resident_for_bco(a_next, {seq_b});
+        check(acq.gpu_seq == seq_a && acq.reused == (int64_t) a.size() && !acq.need_rewind,
+              "warm-bco-1: acquire claims seq_a at exact r == len(s) with need_rewind=false");
+        check(eng.reset_calls == resets0 && eng.load_state_calls == loads0 && eng.save_rows_calls == saves0 &&
+                  kept.evictions() == evicts0,
+              "warm-bco-1: zero reset(), load_state(), save_rows(), or evictions on exact-tip warm match");
+        check(eng.bound() == seq_b && kept.cur_gpu_seq() == seq_b, "warm-bco-1: cur_ and binding preserved");
+        check(kept.gpu_seq_lock_gen(seq_a) != 0, "warm-bco-1: warm seq_a marked batch_locked");
+        check(eng.seqs[(size_t) seq_a].at == (int64_t) a.size() && eng.holds_seq(seq_a, a),
+              "warm-bco-1: seq_a remains positioned at r with intact KV/state");
+        const auto peek_again = kept.peek_warm_resident_for_bco(a_next, {seq_b});
+        check(peek_again.gpu_seq == -1 && peek_again.reused == 0 && !peek_again.need_rewind,
+              "warm-bco-1: locked warm seq_a is excluded from subsequent peeks");
+
+        // Simulate BCO suffix read [r..n-1) + BCOK final token + decode + unlock_from_batch.
+        eng.bind(seq_a);
+        eng.eval(a_next.data() + acq.reused, (int64_t) a_next.size() - acq.reused);
+        eng.bind(kept.cur_gpu_seq());
+        kept.mark_bco_pending(seq_a, a_next);
+        kept.activate_bco_slot(seq_a);
+        std::vector<int32_t> a_after = a_next;
+        eng.bind(seq_a);
+        for (int k = 0; k < 3; ++k) {
+            const int32_t tok = 81000 + k;
+            eng.eval(&tok, 1);
+            a_after.push_back(tok);
+        }
+        eng.bind(kept.cur_gpu_seq());
+        kept.unlock_from_batch(seq_a, a_after, /*incomplete=*/false);
+        check(eng.holds_seq(seq_a, a_after), "warm-bco-1: post-BCO warm seq holds bit-exact Turn 2 + reply");
+        std::vector<int32_t> a_turn3 = a_after + text(2013, 10);
+        check(kept.resume(a_turn3) == (int64_t) a_after.size() && kept.cur_gpu_seq() == seq_a,
+              "warm-bco-1: Turn 3 resumes seamlessly from unlocked warm BCO seq");
+
+        // Matching cur_ itself vacates cur_ to another unlocked sequence without reset or load_state.
+        const std::vector<int32_t> b_next = b + text(2014, 15);
+        check(kept.resume(b_next) == (int64_t) b.size() && kept.cur_gpu_seq() == seq_b,
+              "warm-bco-1b: place cur_ on seq_b");
+        const int64_t resets1 = eng.reset_calls;
+        const int64_t loads1 = eng.load_state_calls;
+        const auto acq_cur = kept.acquire_warm_resident_for_bco(b_next, {});
+        check(acq_cur.gpu_seq == seq_b && acq_cur.reused == (int64_t) b.size() && !acq_cur.need_rewind,
+              "warm-bco-1b: acquired cur_ (seq_b) cleanly when not excluded");
+        check(kept.cur_gpu_seq() != seq_b && eng.bound() == kept.cur_gpu_seq(),
+              "warm-bco-1b: cur_ vacated to another unlocked seq and binding restored");
+        check(eng.reset_calls == resets1 && eng.load_state_calls == loads1 &&
+                  eng.seqs[(size_t) seq_b].at == (int64_t) b.size(),
+              "warm-bco-1b: vacating cur_ performed zero reset/load_state and left seq_b at r");
+        kept.drop_gpu_seq(seq_b);
+    }
+
+    // 2. In-slot checkpoint rewind warm BCO match (0 < r < len(s)):
+    //    (2a) same_turn_tail zero-copy rewind; (2b) divergent multi-turn tail preserved in RAM via branch();
+    //    (2c) exact-length rewind to n-1 mark; (2d) stateless KV (state_bytes == 0) rewind.
+    {
+        MultiSeqFakeEngine eng(4);
+        CacheOptions o = options(64, 4);
+        o.every = 256;
+        o.park_min = 128;
+        o.gpu_resident_max = 4;
+        Conversations<MultiSeqFakeEngine> kept(eng, o);
+
+        // 2a. Confirmed same_turn_tail (matching header [777, 888] at turn_at=300): zero-copy in-place rewind (0 park!).
+        std::vector<int32_t> conv = text(2020, 300);
+        conv.push_back(777);
+        conv.push_back(888);
+        conv = conv + text(2029, 58);   // prompt len = 360, turn_at = 300 (prompt - turn_at = 60 <= 128)
+        ask_multi(eng, kept, conv, 8, /*turn=*/300);   // marks at 256, 300, 359; len = 368
+        const int seq_conv = kept.cur_gpu_seq();
+        std::vector<int32_t> other = text(2021, 200);
+        ask_multi(eng, kept, other, 2);
+        const int seq_other = kept.cur_gpu_seq();
+
+        std::vector<int32_t> stripped(conv.begin(), conv.begin() + 300);
+        stripped.push_back(777);
+        stripped.push_back(888);
+        stripped = stripped + text(2022, 50);
+        const int64_t resets0 = eng.reset_calls;
+        const int64_t loads0 = eng.load_state_calls;
+        const int64_t saves0 = eng.save_rows_calls;
+        const auto peeked = kept.peek_warm_resident_for_bco(stripped, {seq_other});
+        check(peeked.gpu_seq == seq_conv && peeked.reused == 300 && peeked.need_rewind,
+              "warm-bco-2a: peek detects saved checkpoint rewind at 300 with need_rewind=true");
+        const auto acq = kept.acquire_warm_resident_for_bco(stripped, {seq_other});
+        check(acq.gpu_seq == seq_conv && acq.reused == 300 && acq.need_rewind,
+              "warm-bco-2a: acquire rewinds seq_conv to saved checkpoint 300 with need_rewind=true");
+        check(eng.load_state_calls == loads0 + 1 && eng.reset_calls == resets0 && eng.save_rows_calls == saves0 &&
+                  kept.parked() == 0,
+              "warm-bco-2a: same_turn_tail rewind is zero-copy (1 load_state, 0 reset, 0 save_rows, 0 parked)");
+        check(eng.bound() == seq_other && kept.cur_gpu_seq() == seq_other,
+              "warm-bco-2a: cur_ binding restored after rewind");
+        std::vector<int32_t> pfx300(conv.begin(), conv.begin() + 300);
+        check(eng.seqs[(size_t) seq_conv].at == 300 && eng.holds_seq(seq_conv, pfx300),
+              "warm-bco-2a: rewound seq_conv positioned bit-exact at 300");
+
+        // Complete BCO suffix + unlock_from_batch -> earlier mark (256) survives rewind and unlock.
+        eng.bind(seq_conv);
+        eng.eval(stripped.data() + 300, (int64_t) stripped.size() - 300);
+        eng.bind(kept.cur_gpu_seq());
+        kept.mark_bco_pending(seq_conv, stripped);
+        kept.unlock_from_batch(seq_conv, stripped, /*incomplete=*/false);
+        check(eng.holds_seq(seq_conv, stripped), "warm-bco-2a: suffix after rewind is bit-exact");
+        std::vector<int32_t> branch_256(conv.begin(), conv.begin() + 280);
+        branch_256 = branch_256 + text(2023, 20);
+        const auto p256 = kept.peek_warm_resident_for_bco(branch_256, {seq_other});
+        check(p256.reused == 256 && p256.need_rewind,
+              "warm-bco-2a: preserved mark at 256 survives rewind and unlock");
+
+        // 2b. Divergent multi-turn rewind (NOT same_turn_tail, park_mib > 0): original resident tail MUST be preserved
+        //     into a parked RAM slot instead of destroyed!
+        std::vector<int32_t> orig_sess = text(2095, 400);   // marks at 256, 399; len = 404
+        ask_multi(eng, kept, orig_sess, 4);
+        const int seq_orig = kept.cur_gpu_seq();
+        std::vector<int32_t> lead_sess = text(2096, 150);
+        ask_multi(eng, kept, lead_sess, 2);
+        const int seq_lead_b = kept.cur_gpu_seq();
+
+        std::vector<int32_t> div_follower(orig_sess.begin(), orig_sess.begin() + 256);
+        div_follower = div_follower + text(2097, 80);   // shares [0..256), diverges completely after 256
+        const int64_t saves_div0 = eng.save_rows_calls;
+        const size_t parked_div0 = kept.parked();
+        const auto p_div = kept.peek_warm_resident_for_bco(div_follower, {seq_lead_b});
+        check(p_div.gpu_seq == seq_orig && p_div.reused == 256 && p_div.need_rewind,
+              "warm-bco-2b: peek finds divergent match at 256 with need_rewind=true");
+        const auto a_div = kept.acquire_warm_resident_for_bco(div_follower, {seq_lead_b});
+        check(a_div.gpu_seq == seq_orig && a_div.reused == 256 && a_div.need_rewind,
+              "warm-bco-2b: acquire rewinds seq_orig to 256 for divergent follower");
+        check(kept.parked() == parked_div0 + 1 && eng.save_rows_calls > saves_div0,
+              "warm-bco-2b: divergent resident tail preserved in parked RAM slot (NOT destroyed)");
+        check(eng.bound() == seq_lead_b && kept.cur_gpu_seq() == seq_lead_b,
+              "warm-bco-2b: cur_ binding preserved on seq_lead_b after branching divergent warm slot");
+        eng.bind(seq_orig);
+        eng.eval(div_follower.data() + 256, (int64_t) div_follower.size() - 256);
+        eng.bind(kept.cur_gpu_seq());
+        kept.mark_bco_pending(seq_orig, div_follower);
+        kept.unlock_from_batch(seq_orig, div_follower, /*incomplete=*/false);
+        check(eng.holds_seq(seq_orig, div_follower), "warm-bco-2b: divergent follower bit-exact on GPU");
+        // Now resume original session -> MUST hit its preserved parked RAM snapshot at 399!
+        std::vector<int32_t> orig_next = orig_sess + text(2098, 12);
+        check(kept.resume(orig_next) == 399,
+              "warm-bco-2b: original session resumes from parked RAM at 399 after divergent warm BCO rewind");
+        std::vector<int32_t> orig_399(orig_sess.begin(), orig_sess.begin() + 399);
+        check(eng.holds(orig_399), "warm-bco-2b: restored original session state is bit-exact at 399");
+
+        // 2c. Exact-length repeated prompt (n == len(s)) with mark at n-1: rewinds by 1 to n-1 (linear_continue=true, 0 park!).
+        std::vector<int32_t> exact_p = text(2024, 300);
+        ask_multi(eng, kept, exact_p, 0);   // len=300, mark at 256 and 299
+        const int seq_exact = kept.cur_gpu_seq();
+        std::vector<int32_t> lead_p = text(2025, 100);
+        ask_multi(eng, kept, lead_p, 2);
+        const int seq_lead = kept.cur_gpu_seq();
+        const int64_t saves_ex0 = eng.save_rows_calls;
+        const auto acq_exact = kept.acquire_warm_resident_for_bco(exact_p, {seq_lead});
+        check(acq_exact.gpu_seq == seq_exact && acq_exact.reused == 299 && acq_exact.need_rewind,
+              "warm-bco-2c: exact-length match rewinds to n-1 mark with need_rewind=true");
+        check(eng.save_rows_calls == saves_ex0, "warm-bco-2c: exact-length n-1 rewind does not park");
+        std::vector<int32_t> exact_299(exact_p.begin(), exact_p.begin() + 299);
+        check(eng.seqs[(size_t) seq_exact].at == 299 && eng.holds_seq(seq_exact, exact_299),
+              "warm-bco-2c: seq_exact cleanly at 299");
+        kept.drop_gpu_seq(seq_exact);
+    }
+    {
+        // 2d. Stateless KV (state_bytes == 0): arbitrary prefix rewind without explicit checkpoint succeeds!
+        MultiSeqFakeEngine eng(4);
+        eng.state_sz = 0;
+        CacheOptions o = options(64, 4);
+        o.checkpoints = 4;
+        o.every = 2048;
+        o.park_min = 128;
+        o.gpu_resident_max = 4;
+        Conversations<MultiSeqFakeEngine> kept(eng, o);
+
+        std::vector<int32_t> s1 = text(2026, 300);
+        ask_multi(eng, kept, s1, 4);
+        const int seq1 = kept.cur_gpu_seq();
+        std::vector<int32_t> s2 = text(2027, 200);
+        ask_multi(eng, kept, s2, 2);
+        const int seq2 = kept.cur_gpu_seq();
+
+        std::vector<int32_t> s1_div(s1.begin(), s1.begin() + 180);
+        s1_div = s1_div + text(2028, 30);
+        const auto acq_sl = kept.acquire_warm_resident_for_bco(s1_div, {seq2});
+        check(acq_sl.gpu_seq == seq1 && acq_sl.reused == 180 && acq_sl.need_rewind,
+              "warm-bco-2d: stateless KV rewinds cleanly to arbitrary prefix 180 with need_rewind=true");
+        std::vector<int32_t> s1_180(s1.begin(), s1.begin() + 180);
+        check(eng.seqs[(size_t) seq1].at == 180 && eng.holds_seq(seq1, s1_180),
+              "warm-bco-2d: stateless KV engine state bit-exact at 180");
+        kept.drop_gpu_seq(seq1);
+    }
+
+    // 3. No-checkpoint prefix match (state_bytes > 0) and engine pos mismatch (both exact-tip & need_rewind) fail closed!
+    {
+        MultiSeqFakeEngine eng(4);
+        CacheOptions o = options(64, 4);
+        o.checkpoints = 0;   // NO saved marks!
+        o.every = 0;
+        o.gpu_resident_max = 4;
+        Conversations<MultiSeqFakeEngine> kept(eng, o);
+
+        std::vector<int32_t> a = text(2030, 400);
+        ask_multi(eng, kept, a, 0);
+        const int seq_a = kept.cur_gpu_seq();
+        std::vector<int32_t> b = text(2031, 200);
+        ask_multi(eng, kept, b, 0);
+        const int seq_b = kept.cur_gpu_seq();
+
+        // Prefix match at 250 (< 400) with no checkpoint -> MUST fail closed!
+        std::vector<int32_t> a_div(a.begin(), a.begin() + 250);
+        a_div = a_div + text(2032, 30);
+        const int64_t loads0 = eng.load_state_calls;
+        const auto p_no_ckpt = kept.peek_warm_resident_for_bco(a_div, {seq_b});
+        const auto a_no_ckpt = kept.acquire_warm_resident_for_bco(a_div, {seq_b});
+        check(p_no_ckpt.gpu_seq == -1 && p_no_ckpt.reused == 0 && a_no_ckpt.gpu_seq == -1 && a_no_ckpt.reused == 0,
+              "warm-bco-3: prefix match without checkpoint fails closed when state_bytes > 0");
+        check(eng.load_state_calls == loads0 && eng.seqs[(size_t) seq_a].at == 400 &&
+                  kept.gpu_seq_lock_gen(seq_a) == 0,
+              "warm-bco-3: seq_a untouched and unlocked after no-checkpoint refusal");
+
+        // Exact-length n == len(a) with no checkpoint -> MUST fail closed (cannot rewind to n-1)!
+        const auto a_exact_no_ckpt = kept.acquire_warm_resident_for_bco(a, {seq_b});
+        check(a_exact_no_ckpt.gpu_seq == -1 && a_exact_no_ckpt.reused == 0,
+              "warm-bco-3b: exact-length match without n-1 checkpoint fails closed");
+
+        // Desynced engine pos() != len(s) on exact-tip -> MUST fail closed without locking!
+        std::vector<int32_t> a_ext = a + text(2033, 20);
+        eng.seqs[(size_t) seq_a].at = 123;
+        const auto a_bad_pos = kept.acquire_warm_resident_for_bco(a_ext, {seq_b});
+        check(a_bad_pos.gpu_seq == -1 && a_bad_pos.reused == 0 && kept.gpu_seq_lock_gen(seq_a) == 0 &&
+                  kept.cur_gpu_seq() == seq_b && eng.bound() == seq_b,
+              "warm-bco-3c: desynced engine pos() on exact-tip fails closed without locking or mutating cur_");
+        eng.seqs[(size_t) seq_a].at = 400;
+    }
+    {
+        // 3d. Desynced engine pos() != len(s) on need_rewind (even when pos() >= r!) MUST fail closed!
+        MultiSeqFakeEngine eng(4);
+        CacheOptions o = options(64, 4);
+        o.every = 256;
+        o.park_min = 128;
+        o.gpu_resident_max = 4;
+        Conversations<MultiSeqFakeEngine> kept(eng, o);
+
+        std::vector<int32_t> a = text(2034, 400);
+        ask_multi(eng, kept, a, 8, /*turn=*/300);   // len = 408, mark at 300
+        const int seq_a = kept.cur_gpu_seq();
+        std::vector<int32_t> b = text(2035, 200);
+        ask_multi(eng, kept, b, 2);
+        const int seq_b = kept.cur_gpu_seq();
+
+        std::vector<int32_t> a_rew(a.begin(), a.begin() + 300);
+        a_rew = a_rew + text(2036, 25);
+        eng.seqs[(size_t) seq_a].at = 350;   // > r (300) but != len(s) (408)!
+        const int64_t loads0 = eng.load_state_calls;
+        const size_t parked0 = kept.parked();
+        const auto res = kept.acquire_warm_resident_for_bco(a_rew, {seq_b});
+        check(res.gpu_seq == -1 && res.reused == 0 && eng.load_state_calls == loads0 &&
+                  kept.parked() == parked0 && kept.gpu_seq_lock_gen(seq_a) == 0 &&
+                  kept.cur_gpu_seq() == seq_b && eng.bound() == seq_b,
+              "warm-bco-3d: desynced engine pos() != len(s) on need_rewind fails closed before branch/load_state");
+        eng.seqs[(size_t) seq_a].at = (int64_t) a.size();
+    }
+
+    // 4. Multimodal slot (negative image tokens in slot.seq) is NEVER matched by text-only warm BCO!
+    {
+        MultiSeqFakeEngine eng(4);
+        CacheOptions o = options(64, 4);
+        o.every = 64;
+        o.park_min = 128;
+        o.gpu_resident_max = 4;
+        Conversations<MultiSeqFakeEngine> kept(eng, o);
+
+        std::vector<int32_t> mm = text(2040, 128);
+        mm.push_back(-1);
+        mm.push_back(-2);
+        mm.push_back(-3);
+        mm = mm + text(2041, 60);
+        ask_multi(eng, kept, mm, 2);
+        const int seq_mm = kept.cur_gpu_seq();
+        std::vector<int32_t> txt = text(2042, 100);
+        ask_multi(eng, kept, txt, 2);
+        const int seq_txt = kept.cur_gpu_seq();
+
+        // Even a pure-text prompt matching mm's text prefix [0..128) (with a mark at 128!) MUST NOT match seq_mm!
+        std::vector<int32_t> text_pfx(mm.begin(), mm.begin() + 128);
+        text_pfx = text_pfx + text(2043, 30);
+        check(kept.peek_warm_resident_for_bco(text_pfx, {seq_txt}).gpu_seq == -1,
+              "warm-bco-4: peek refuses multimodal slot even on matching text prefix");
+        check(kept.acquire_warm_resident_for_bco(text_pfx, {seq_txt}).gpu_seq == -1,
+              "warm-bco-4: acquire refuses multimodal slot even on matching text prefix");
+
+        // Full multimodal continuation also MUST NOT match text-only warm BCO!
+        std::vector<int32_t> mm_next = mm + text(2044, 10);
+        check(kept.peek_warm_resident_for_bco(mm_next, {seq_txt}).gpu_seq == -1 &&
+                  kept.acquire_warm_resident_for_bco(mm_next, {seq_txt}).gpu_seq == -1,
+              "warm-bco-4: multimodal continuation refused by text-only warm BCO");
+        check(kept.gpu_seq_lock_gen(seq_mm) == 0 && eng.holds_seq(seq_mm, mm),
+              "warm-bco-4: multimodal slot stayed untouched and unlocked");
+    }
+
+    // 5. Two-pass ordering: Pass 0 warm claim puts warm seq into co_exclude BEFORE Pass 1 cold acquire_seq_for_bco(),
+    //    preventing an earlier cold follower from evicting a warm follower's LRU resident sequence!
+    {
+        MultiSeqFakeEngine eng(3);
+        CacheOptions o = options(0, 2);   // park_mib=0 -> eviction destroys victim
+        o.every = 256;
+        o.gpu_resident_max = 3;
+        Conversations<MultiSeqFakeEngine> kept(eng, o);
+
+        std::vector<int32_t> warm_conv = text(2050, 300);   // oldest stamp (would be LRU victim!)
+        std::vector<int32_t> idle_conv = text(2051, 300);   // newer stamp
+        std::vector<int32_t> lead_conv = text(2052, 300);   // newest stamp (cur_)
+        ask_multi(eng, kept, warm_conv, 2);
+        const int seq_warm = kept.cur_gpu_seq();
+        ask_multi(eng, kept, idle_conv, 2);
+        const int seq_idle = kept.cur_gpu_seq();
+        ask_multi(eng, kept, lead_conv, 2);
+        const int seq_lead = kept.cur_gpu_seq();
+        check(seq_warm != seq_idle && seq_idle != seq_lead && seq_warm != seq_lead,
+              "warm-bco-5: all 3 GPU sequences occupied");
+
+        std::vector<int32_t> warm_next = warm_conv + text(2053, 25);
+        std::vector<int> co_exclude = {seq_lead};
+
+        // Pass 0 claims warm follower FIRST (even though a cold follower appeared earlier in co_set).
+        const int64_t resets_before = eng.reset_calls;
+        const auto w_acq = kept.acquire_warm_resident_for_bco(warm_next, co_exclude);
+        check(w_acq.gpu_seq == seq_warm && w_acq.reused == (int64_t) warm_conv.size() && !w_acq.need_rewind,
+              "warm-bco-5: Pass 0 claimed LRU seq_warm in place");
+        co_exclude.push_back(w_acq.gpu_seq);
+
+        // Pass 1 allocates cold follower using co_exclude -> MUST take seq_idle, NOT seq_warm!
+        const int cold_seq = kept.acquire_seq_for_bco(co_exclude);
+        check(cold_seq == seq_idle && cold_seq != seq_warm && cold_seq != seq_lead,
+              "warm-bco-5: Pass 1 cold acquire took seq_idle and preserved warm follower's seq_warm");
+        check(eng.reset_calls == resets_before + 1, "warm-bco-5: only cold seq_idle was reset");
+        check(eng.holds_seq(seq_warm, warm_conv), "warm-bco-5: seq_warm KV/state 100% intact");
+        check(eng.holds_seq(seq_lead, lead_conv), "warm-bco-5: seq_lead KV/state 100% intact");
+        kept.drop_gpu_seq(w_acq.gpu_seq);
+        kept.drop_gpu_seq(cold_seq);
+    }
+
+    // 6. other_unlocked guard: when only 1 unlocked GPU seq remains, peek & acquire return {-1, 0} and never steal cur_.
+    {
+        MultiSeqFakeEngine eng(2);
+        CacheOptions o = options(64, 4);
+        o.every = 256;
+        o.gpu_resident_max = 2;
+        Conversations<MultiSeqFakeEngine> kept(eng, o);
+
+        std::vector<int32_t> a = text(2060, 300);
+        ask_multi(eng, kept, a, 2);
+        const int seq_a = kept.lock_cur_for_batch();   // seq_a is now batch_locked
+        std::vector<int32_t> b = text(2061, 300);
+        ask_multi(eng, kept, b, 2);
+        const int seq_b = kept.cur_gpu_seq();          // seq_b is the ONLY unlocked seq!
+        check(seq_a != seq_b, "warm-bco-6: seq_a locked, seq_b is sole unlocked seq");
+
+        const std::vector<int32_t> b_next = b + text(2062, 20);
+        check(kept.peek_warm_resident_for_bco(b_next, {}).gpu_seq == -1,
+              "warm-bco-6: peek refuses when only 1 unlocked GPU seq remains");
+        check(kept.acquire_warm_resident_for_bco(b_next, {}).gpu_seq == -1,
+              "warm-bco-6: acquire refuses when only 1 unlocked GPU seq remains");
+        check(kept.cur_gpu_seq() == seq_b && eng.bound() == seq_b && kept.gpu_seq_lock_gen(seq_b) == 0 &&
+                  eng.holds_seq(seq_b, b),
+              "warm-bco-6: cur_ (seq_b) was NOT stolen or locked");
+        kept.unlock_from_batch(seq_a, a, false);
+    }
+
+    // 7. Rollback (drop_gpu_seq) and load_state() strong exception safety (both chosen != cur_ and chosen == cur_,
+    //    plus branched divergent rollback) leave zero leaked batch_locked and zero premature cur_/RAM-slot mutation!
+    {
+        MultiSeqFakeEngine eng(4);
+        CacheOptions o = options(64, 4);
+        o.every = 256;
+        o.park_min = 128;
+        o.gpu_resident_max = 4;
+        Conversations<MultiSeqFakeEngine> kept(eng, o);
+
+        // 7a. chosen != cur_, same_turn_tail rewind: load_state throw restores binding, no lock leak, retry succeeds.
+        std::vector<int32_t> a = text(2070, 300);
+        a.push_back(777);
+        a.push_back(888);
+        a = a + text(2073, 58);   // prompt = 360, turn_at = 300
+        ask_multi(eng, kept, a, 4, /*turn=*/300);
+        const int seq_a = kept.cur_gpu_seq();
+        std::vector<int32_t> b = text(2071, 200);
+        ask_multi(eng, kept, b, 2);
+        const int seq_b = kept.cur_gpu_seq();
+
+        std::vector<int32_t> a_rew(a.begin(), a.begin() + 300);
+        a_rew.push_back(777);
+        a_rew.push_back(888);
+        a_rew = a_rew + text(2072, 20);
+
+        eng.throw_on_load_state = true;
+        bool threw = false;
+        try {
+            (void) kept.acquire_warm_resident_for_bco(a_rew, {seq_b});
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        eng.throw_on_load_state = false;
+        check(threw, "warm-bco-7a: injected load_state exception propagated");
+        check(eng.bound() == seq_b && kept.cur_gpu_seq() == seq_b && kept.gpu_seq_lock_gen(seq_a) == 0 &&
+                  eng.holds_seq(seq_a, a),
+              "warm-bco-7a: binding restored, seq_a untouched and NOT batch_locked after load_state throw");
+
+        // Retry succeeds cleanly, then drop_gpu_seq() rolls back cleanly without leaking lock.
+        const auto acq = kept.acquire_warm_resident_for_bco(a_rew, {seq_b});
+        check(acq.gpu_seq == seq_a && acq.reused == 300 && acq.need_rewind && kept.gpu_seq_lock_gen(seq_a) != 0,
+              "warm-bco-7a: retry acquires and locks seq_a cleanly");
+        kept.drop_gpu_seq(seq_a);
+        eng.bind(seq_a);
+        eng.reset();
+        eng.bind(kept.cur_gpu_seq());
+        check(kept.gpu_seq_lock_gen(seq_a) == 0, "warm-bco-7a: drop_gpu_seq cleared batch_locked");
+        const int re_acq = kept.acquire_seq_for_bco({seq_b});
+        check(re_acq >= 0 && re_acq != seq_b, "warm-bco-7a: dropped sequence is re-acquirable");
+        kept.drop_gpu_seq(re_acq);
+    }
+    {
+        // 7b. Strong exception safety when chosen == cur_ and RAM park_slots is full (park_slots=1):
+        //     vacate_cur_if_needed_locked() MUST NOT run before load_state(), so cur_ and RAM-parked slots stay untouched!
+        MultiSeqFakeEngine eng(3);
+        CacheOptions o = options(64, /*slots=*/1);
+        o.every = 256;
+        o.park_min = 128;
+        o.gpu_resident_max = 2;   // 2 GPU slots + 1 RAM park slot; 3rd physical seq is FREE -> vacate would call take(cur_)!
+        Conversations<MultiSeqFakeEngine> kept(eng, o);
+
+        std::vector<int32_t> parked_c = text(2074, 300);
+        ask_multi(eng, kept, parked_c, 2);   // seq 0
+        std::vector<int32_t> live_b = text(2075, 300);
+        ask_multi(eng, kept, live_b, 2);     // seq 1
+        // 3rd conversation evicts LRU seq 0 (parked_c) into the single RAM park slot!
+        std::vector<int32_t> live_cur = text(2076, 300);
+        live_cur.push_back(777);
+        live_cur.push_back(888);
+        live_cur = live_cur + text(2077, 58);   // prompt = 360, turn_at = 300
+        ask_multi(eng, kept, live_cur, 4, /*turn=*/300);
+        const int seq_cur = kept.cur_gpu_seq();
+        check(kept.parked() == 1, "warm-bco-7b: 1 conversation parked in RAM (filling park_slots=1)");
+
+        // Match cur_ (seq_cur) with same_turn_tail rewind, and throw inside load_state().
+        std::vector<int32_t> cur_rew(live_cur.begin(), live_cur.begin() + 300);
+        cur_rew.push_back(777);
+        cur_rew.push_back(888);
+        cur_rew = cur_rew + text(2078, 20);
+
+        const size_t evicts0 = kept.evictions();
+        eng.throw_on_load_state = true;
+        bool threw = false;
+        try {
+            (void) kept.acquire_warm_resident_for_bco(cur_rew, {});
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        eng.throw_on_load_state = false;
+        check(threw, "warm-bco-7b: injected load_state exception propagated when chosen == cur_");
+        check(kept.cur_gpu_seq() == seq_cur && eng.bound() == seq_cur && kept.gpu_seq_lock_gen(seq_cur) == 0 &&
+                  eng.holds_seq(seq_cur, live_cur),
+              "warm-bco-7b: cur_ remained untouched and unlocked on seq_cur after load_state throw");
+        check(kept.parked() == 1 && kept.evictions() == evicts0 &&
+                  kept.max_reach(parked_c + text(2079, 5)) == 299,
+              "warm-bco-7b: RAM-parked slot was NOT evicted or touched on load_state throw");
+    }
+    {
+        // 7c. Divergent rewind (branched == true) + throw_on_load_state: parked parent survives in RAM, no leaked lock.
+        MultiSeqFakeEngine eng(4);
+        CacheOptions o = options(64, 4);
+        o.every = 256;
+        o.park_min = 128;
+        o.gpu_resident_max = 4;
+        Conversations<MultiSeqFakeEngine> kept(eng, o);
+
+        std::vector<int32_t> orig = text(2170, 400);
+        ask_multi(eng, kept, orig, 4);
+        const int seq_orig = kept.cur_gpu_seq();
+        std::vector<int32_t> lead = text(2171, 200);
+        ask_multi(eng, kept, lead, 2);
+        const int seq_lead = kept.cur_gpu_seq();
+
+        std::vector<int32_t> div(orig.begin(), orig.begin() + 256);
+        div = div + text(2172, 40);
+        eng.throw_on_load_state = true;
+        bool threw = false;
+        try {
+            (void) kept.acquire_warm_resident_for_bco(div, {seq_lead});
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        eng.throw_on_load_state = false;
+        check(threw, "warm-bco-7c: load_state throw after divergent branch propagated");
+        check(kept.cur_gpu_seq() == seq_lead && eng.bound() == seq_lead &&
+                  kept.gpu_seq_lock_gen(seq_orig) == 0 && eng.seqs[(size_t) seq_orig].at == 0,
+              "warm-bco-7c: cur_ restored, broken branched seq reset and unlocked");
+        check(kept.parked() == 1 && kept.max_reach(orig + text(2173, 5)) == 399,
+              "warm-bco-7c: original conversation safely preserved in RAM despite load_state failure");
+    }
+
+    // 8. CoW prefix safety (kv_cow_id != 0): r < kv_cow_len fails closed; r >= kv_cow_len succeeds & preserves slab;
+    //    engine-level cow2_bound_id/cow2_bound_len desync fails closed; plus tie-breaking.
+    {
+        MultiSeqKvCowFakeEngine eng(4);
+        CacheOptions o = options(64, 4);
+        o.every = 128;   // checkpoint at 128 (inside 256-tok CoW prefix!), 256 (boundary), 384, 399
+        o.park_min = 128;
+        o.gpu_resident_max = 4;
+        Conversations<MultiSeqKvCowFakeEngine> kept(eng, o);
+
+        const std::vector<int32_t> pfx = text(2080, 256);
+        std::vector<int32_t> parent = pfx + text(2081, 144);
+        ask_multi(eng, kept, parent, 2);   // seq 0
+        std::vector<int32_t> child = pfx + text(2082, 144);
+        const int64_t r_child = ask_multi(eng, kept, child, 2);   // triggers branch_kv_cow at 256 on seq 0!
+        check(r_child == 256 && kept.last_resume_trace().kv_cow_hit,
+              "warm-bco-8: child holds live 256-tok CoW prefix slab");
+        const int seq_cow = kept.cur_gpu_seq();
+        const uint64_t slab_id = eng.kv_cow_bound_id();
+        check(slab_id != 0 && eng.kv_cow_bound_len() == 256, "warm-bco-8: CoW slab bound at len=256");
+
+        std::vector<int32_t> lead = text(2083, 100);
+        ask_multi(eng, kept, lead, 2);
+        const int seq_lead = kept.cur_gpu_seq();
+
+        // 8a. Follower matching only first 128 tokens (< kv_cow_len == 256) MUST fail closed!
+        std::vector<int32_t> inside_cow(pfx.begin(), pfx.begin() + 128);
+        inside_cow = inside_cow + text(2084, 40);
+        check(kept.peek_warm_resident_for_bco(inside_cow, {seq_lead}).gpu_seq == -1,
+              "warm-bco-8a: peek fails closed when r (128) < kv_cow_len (256)");
+        check(kept.acquire_warm_resident_for_bco(inside_cow, {seq_lead}).gpu_seq == -1,
+              "warm-bco-8a: acquire fails closed when r (128) < kv_cow_len (256)");
+        check(kept.gpu_seq_lock_gen(seq_cow) == 0 && eng.live_slabs() == 1,
+              "warm-bco-8a: CoW slot untouched and slab intact");
+
+        // 8d. Engine-level cow2_bound_id() != s.kv_cow_id and cow2_bound_len() > r fail-closed guards!
+        std::vector<int32_t> at_cow_end = pfx + text(2085, 30);
+        const uint64_t saved_eng_id = eng.seq_cow_id[(size_t) seq_cow];
+        const int64_t saved_eng_len = eng.seq_cow_len[(size_t) seq_cow];
+        // Mismatched engine bound id (0 != slab_id):
+        eng.seq_cow_id[(size_t) seq_cow] = 0;
+        check(kept.acquire_warm_resident_for_bco(at_cow_end, {seq_lead}).gpu_seq == -1 &&
+                  kept.gpu_seq_lock_gen(seq_cow) == 0 && kept.cur_gpu_seq() == seq_lead && eng.bound() == seq_lead,
+              "warm-bco-8d: engine cow2_bound_id() != s.kv_cow_id fails closed without locking");
+        // Engine bound len > r (300 > 256):
+        eng.seq_cow_id[(size_t) seq_cow] = saved_eng_id;
+        eng.seq_cow_len[(size_t) seq_cow] = 300;
+        check(kept.acquire_warm_resident_for_bco(at_cow_end, {seq_lead}).gpu_seq == -1 &&
+                  kept.gpu_seq_lock_gen(seq_cow) == 0 && kept.cur_gpu_seq() == seq_lead && eng.bound() == seq_lead,
+              "warm-bco-8d: engine cow2_bound_len() > r fails closed without locking");
+        eng.seq_cow_len[(size_t) seq_cow] = saved_eng_len;
+        // Engine-level bid != 0 && blen > r even when slot thinks kv_cow_id == 0:
+        std::vector<int32_t> plain = text(2086, 300);
+        ask_multi(eng, kept, plain, 2);
+        const int seq_plain = kept.cur_gpu_seq();
+        check(kept.resume(lead + text(2087, 5)) == (int64_t) lead.size() && kept.cur_gpu_seq() == seq_lead,
+              "warm-bco-8d: restore cur_ to seq_lead");
+        eng.seq_cow_id[(size_t) seq_plain] = slab_id;
+        eng.seq_cow_len[(size_t) seq_plain] = 300;
+        std::vector<int32_t> plain_rew(plain.begin(), plain.begin() + 128);
+        plain_rew = plain_rew + text(2088, 20);
+        check(kept.acquire_warm_resident_for_bco(plain_rew, {seq_lead}).gpu_seq == -1 &&
+                  kept.gpu_seq_lock_gen(seq_plain) == 0,
+              "warm-bco-8d: engine bid != 0 && blen > r fails closed even when slot kv_cow_id == 0");
+        eng.seq_cow_id[(size_t) seq_plain] = 0;
+        eng.seq_cow_len[(size_t) seq_plain] = 0;
+        kept.drop_gpu_seq(seq_plain);
+        eng.bind(seq_plain);
+        eng.reset();
+        eng.bind(kept.cur_gpu_seq());
+
+        // 8b. Follower matching >= kv_cow_len (256, rewinding suffix from 402 -> 256) SUCCEEDS, preserves child's
+        //     divergent tail in RAM via branch_kv_cow, and keeps slab bound!
+        const size_t parked_before_8b = kept.parked();
+        const auto p_ok = kept.peek_warm_resident_for_bco(at_cow_end, {seq_lead});
+        check(p_ok.gpu_seq == seq_cow && p_ok.reused == 256 && p_ok.need_rewind,
+              "warm-bco-8b: peek allows warm BCO at r == kv_cow_len (256) with need_rewind=true");
+        const auto a_ok = kept.acquire_warm_resident_for_bco(at_cow_end, {seq_lead});
+        check(a_ok.gpu_seq == seq_cow && a_ok.reused == 256 && a_ok.need_rewind,
+              "warm-bco-8b: acquire succeeds at r == kv_cow_len (256)");
+        check(kept.parked() == parked_before_8b + 1,
+              "warm-bco-8b: child's divergent suffix tail preserved in RAM via branch_kv_cow");
+        eng.bind(seq_cow);
+        check(eng.pos() == 256 && eng.kv_cow_bound_id() == slab_id && eng.kv_cow_bound_len() == 256,
+              "warm-bco-8b: CoW slab preserved intact on rewound warm BCO seq");
+        eng.bind(kept.cur_gpu_seq());
+        kept.drop_gpu_seq(seq_cow);
+        eng.bind(seq_cow);
+        eng.reset();
+        eng.bind(kept.cur_gpu_seq());
+    }
+    {
+        // 8c. Tie-breaking: prefer r == len(s) (zero rewind) over r < len(s) even when the rewind slot has newer stamp,
+        //     and prefer higher stamp when both are exact-tip matches.
+        MultiSeqFakeEngine eng(4);
+        CacheOptions o = options(64, 4);
+        o.every = 200;
+        o.park_min = 128;
+        o.gpu_resident_max = 4;
+        Conversations<MultiSeqFakeEngine> kept(eng, o);
+
+        const std::vector<int32_t> base = text(2090, 200);
+        std::vector<int32_t> s_tip = base;
+        ask_multi(eng, kept, s_tip, 0);   // len == 200, older stamp
+        const int seq_tip = kept.cur_gpu_seq();
+
+        // Keep seq_tip untouched while creating seq_rew2 (len == 270, mark at 200, newer stamp) on a distinct seq.
+        const int locked_tip = kept.lock_cur_for_batch();
+        check(locked_tip == seq_tip, "warm-bco-8c: temporarily locked seq_tip");
+        std::vector<int32_t> s_rew = base + text(2091, 60);
+        ask_multi(eng, kept, s_rew, 0, /*turn=*/200);   // len == 260 with mark at 200
+        const int seq_rew2 = kept.cur_gpu_seq();
+        // Unlock seq_tip first, then touch seq_rew2 so seq_rew2 has strictly higher stamp than seq_tip.
+        kept.unlock_from_batch(locked_tip, s_tip, false);
+        std::vector<int32_t> s_rew_ext = s_rew + text(2092, 10);
+        check(ask_multi(eng, kept, s_rew_ext, 0) == 260 && kept.cur_gpu_seq() == seq_rew2,
+              "warm-bco-8c: seq_rew2 now has newer stamp than seq_tip while keeping mark at 200");
+        std::vector<int32_t> lead = text(2093, 100);
+        ask_multi(eng, kept, lead, 0);
+        const int seq_lead = kept.cur_gpu_seq();
+
+        // Query matches [0..200) + new tail: BOTH seq_tip (r=200 == len) and seq_rew2 (r=200 < len, newer stamp) match!
+        // Tie-break MUST pick seq_tip (r == len(s), zero rewind)!
+        const std::vector<int32_t> query = base + text(2094, 20);
+        const auto best = kept.peek_warm_resident_for_bco(query, {seq_lead});
+        check(best.gpu_seq == seq_tip && best.reused == 200 && !best.need_rewind,
+              "warm-bco-8c: tie-break prefers r == len(s) (zero rewind) over newer rewind slot");
+
+        // Tie-break between two exact-tip slots (same r == len(s)): prefers higher stamp!
+        const int locked_tip2 = kept.lock_cur_for_batch();   // lock lead so it's out of the way
+        kept.drop_gpu_seq(seq_rew2);
+        eng.bind(seq_rew2);
+        eng.reset();
+        // Create a second exact-tip copy of `base` (newer stamp) while seq_tip is locked, then unlock seq_tip first!
+        check(kept.resume(s_tip, /*allow_exact=*/true) == 200 && kept.cur_gpu_seq() == seq_tip,
+              "warm-bco-8c: cur_ back on seq_tip for stamp tie-break");
+        const int lock_old_tip = kept.lock_cur_for_batch();
+        std::vector<int32_t> s_tip2 = base;
+        ask_multi(eng, kept, s_tip2, 0);
+        const int seq_tip_new = kept.cur_gpu_seq();
+        check(seq_tip_new != seq_tip, "warm-bco-8c: second exact-tip slot created on distinct seq");
+        kept.unlock_from_batch(lock_old_tip, s_tip, false);
+        // Bump seq_tip_new stamp strictly past seq_tip.
+        check(kept.resume(s_tip2, /*allow_exact=*/true) == 200, "warm-bco-8c: bump stamp on exact-tip slot");
+        const int newer_exact_seq = kept.cur_gpu_seq();
+        const int older_exact_seq = (newer_exact_seq == seq_tip_new) ? seq_tip : seq_tip_new;
+        check(older_exact_seq != newer_exact_seq, "warm-bco-8c: two distinct exact-tip slots ready");
+        const auto best_stamp = kept.peek_warm_resident_for_bco(query, {locked_tip2});
+        check(best_stamp.gpu_seq == newer_exact_seq && best_stamp.reused == 200 && !best_stamp.need_rewind,
+              "warm-bco-8c: tie-break between equal exact-tip slots prefers highest stamp");
+        kept.unlock_from_batch(locked_tip2, lead, false);
+    }
+
+    // 9. incomplete (`mark_cur_yielded`) and ephemeral (`mark_cur_ephemeral(true)`) warm slot behavior.
+    {
+        MultiSeqFakeEngine eng(3);
+        CacheOptions o = options(64, 4);
+        o.every = 256;
+        o.park_min = 128;
+        o.gpu_resident_max = 2;
+        Conversations<MultiSeqFakeEngine> kept(eng, o);
+
+        // 9a. Yielded/incomplete slot resumes via warm BCO, clearing incomplete & yielded_unread.
+        const std::vector<int32_t> full_p = text(2190, 500);
+        check(kept.resume(full_p) == 0, "warm-bco-9a: start yielded prompt");
+        for (int64_t i = 0; i < 300;) {
+            const int64_t m = kept.until_checkpoint(i, std::min<int64_t>(300 - i, 128));
+            kept.before(i, false);
+            eng.eval(full_p.data() + i, m);
+            kept.read(full_p.data() + i, m);
+            i += m;
+        }
+        kept.prompt_was(500);
+        kept.mark_cur_yielded(200);   // sets incomplete=true, yielded_unread=200 at len=300
+        const int seq_yield = kept.cur_gpu_seq();
+
+        std::vector<int32_t> other = text(2191, 150);
+        ask_multi(eng, kept, other, 2);
+        const int seq_other = kept.cur_gpu_seq();
+        check(seq_yield != seq_other, "warm-bco-9a: yielded prompt and other live on distinct seqs");
+
+        const auto acq_y = kept.acquire_warm_resident_for_bco(full_p, {seq_other});
+        check(acq_y.gpu_seq == seq_yield && acq_y.reused == 300 && !acq_y.need_rewind,
+              "warm-bco-9a: warm BCO acquires yielded/incomplete slot at 300 with need_rewind=false");
+        eng.bind(seq_yield);
+        eng.eval(full_p.data() + 300, 200);
+        eng.bind(kept.cur_gpu_seq());
+        kept.mark_bco_pending(seq_yield, full_p);
+        kept.unlock_from_batch(seq_yield, full_p, /*incomplete=*/false);
+        check(kept.resume(full_p + text(2192, 10)) == 500 && kept.last_resumed_yielded_unread() == 0,
+              "warm-bco-9a: yielded_unread cleared and full prompt resumes at 500");
+
+        // 9b. Ephemeral slot: exact-tip warm BCO promotes ephemeral -> false (parks on later eviction);
+        //     divergent rewind on ephemeral slot does NOT park ephemeral tail to RAM.
+        kept.drop_all();
+        for (int s = 0; s < eng.sequences(); ++s) {
+            eng.bind(s);
+            eng.reset();
+        }
+        eng.bind(kept.cur_gpu_seq());
+
+        std::vector<int32_t> ephem1 = text(2193, 400);
+        ask_multi(eng, kept, ephem1, 0);
+        kept.mark_cur_ephemeral(true);
+        const int seq_e1 = kept.cur_gpu_seq();
+        std::vector<int32_t> lead_e = text(2194, 150);
+        ask_multi(eng, kept, lead_e, 2);
+        const int seq_le = kept.cur_gpu_seq();
+
+        // Divergent rewind on ephemeral slot: skips branch()/park() and promotes to non-ephemeral!
+        std::vector<int32_t> ephem_div(ephem1.begin(), ephem1.begin() + 256);
+        ephem_div = ephem_div + text(2195, 60);
+        const int64_t saves_e0 = eng.save_rows_calls;
+        const auto acq_ediv = kept.acquire_warm_resident_for_bco(ephem_div, {seq_le});
+        check(acq_ediv.gpu_seq == seq_e1 && acq_ediv.reused == 256 && acq_ediv.need_rewind,
+              "warm-bco-9b: divergent rewind on ephemeral slot succeeds at 256");
+        check(eng.save_rows_calls == saves_e0 && kept.parked() == 0,
+              "warm-bco-9b: divergent rewind on ephemeral slot did NOT park ephemeral tail to RAM");
+        eng.bind(seq_e1);
+        eng.eval(ephem_div.data() + 256, (int64_t) ephem_div.size() - 256);
+        eng.bind(kept.cur_gpu_seq());
+        kept.mark_bco_pending(seq_e1, ephem_div);
+        kept.unlock_from_batch(seq_e1, ephem_div, /*incomplete=*/false);
+        // Because seq_e1 was promoted to non-ephemeral (ephemeral=false) and still has mark at 256 >= park_min,
+        // forcing GPU eviction via a new conversation MUST park it to RAM instead of dropping it as Tier 0!
+        std::vector<int32_t> bump = text(2196, 150);
+        ask_multi(eng, kept, bump, 2);
+        std::vector<int32_t> bump2 = text(2197, 150);
+        ask_multi(eng, kept, bump2, 2);
+        check(kept.parked() >= 1 && kept.max_reach(ephem_div + text(2198, 5)) == 256,
+              "warm-bco-9b: promoted warm BCO slot parked to RAM on eviction instead of ephemeral drop");
+    }
+}
+
 void cached_logits_exact_resume_cases() {
     constexpr size_t kVocab = 256;
     auto make_logits = [](uint64_t seed) {
@@ -19558,6 +20368,7 @@ int main() {
     pin_auto_prefix_cow2_test();
     multi_resident_gpu_seq_pool_tests();
     multi_resident_kv_cow_seam_tests();
+    multi_resident_bco_warm_resume_tests();
 #if STRATA_POLY_HAVE_DISK_STORE
     multi_resident_disk_store_flush_and_teardown_test();
 #endif

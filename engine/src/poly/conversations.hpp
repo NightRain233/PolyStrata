@@ -781,33 +781,7 @@ public:
                     cur_ = best;
                     bind_seq(slots_[best].gpu_seq);
                 }
-                constexpr int64_t kLinearTurnTailMax = 128;
-                const Slot& target = slots_[best];
-                const int64_t turn_pos = target.last_turn;
-                const bool at_turn_tail =
-                    (at == turn_pos) || (stateless_kv() && at > turn_pos && at <= target.prompt);
-                const bool turn_tail_geom = turn_pos > 0 && at_turn_tail &&
-                                            same >= turn_pos && target.prompt >= turn_pos &&
-                                            target.prompt - turn_pos <= kLinearTurnTailMax;
-                const bool base_turn_tail = o_.radix_prefix && turn_tail_geom;
-                const bool multi_turn_tail = multi_gpu_enabled() && full_live && !ephemeral_guard_ && turn_tail_geom;
-                const bool hdr_match =
-                    (base_turn_tail || multi_turn_tail) &&
-                    turn_header_matches(target, ids, turn_pos, std::min(len(target), target.prompt), n);
-                // With `o_.radix_prefix`, preserve PR #788's `same_turn_tail` (preventing false `reused_branch_`
-                // churn on linear turns) while rejecting shared-opener role conflicts (e.g. `<|im_start|> assistant`
-                // vs `<|im_start|> user` where `same == turn_pos + 1` and `!hdr_match`). In default single-seq mode
-                // (`!o_.radix_prefix && !multi_gpu_enabled()`), keep `branch()` before prefill so cancelled prefills
-                // (`eager-evict-4g`) and divergent siblings keep their fallback intact, while `park()` eagerly drops
-                // obsolete same-session snapshots once committed. Under multi-resident GPU mode, a confirmed
-                // `hdr_match` rolls back in-place on the live GPU sequence while divergent siblings (`!hdr_match`)
-                // still branch.
-                const bool shared_opener_role_conflict =
-                    base_turn_tail && same == turn_pos + 1 && turn_pos + 1 < len(target) && turn_pos + 1 < n && !hdr_match;
-                const bool same_turn_tail =
-                    (base_turn_tail && !shared_opener_role_conflict) || (multi_turn_tail && hdr_match);
-                const bool linear_continue =
-                    (ephemeral_guard_ && !target.ephemeral) ? false : (same >= target.prompt || same_turn_tail);
+                const bool linear_continue = is_linear_continue_locked(slots_[best], ids, same, at, full_live);
                 if (o_.radix_prefix && !linear_continue) reused_branch_ = at;
                 if (!full_live && !enter(best, at)) {
                     if (ephemeral_refused_) return abort_ephemeral();
@@ -3290,6 +3264,166 @@ public:
             bind_seq(gpu_seq);
         }
     }
+    struct BcoWarmMatch {
+        int gpu_seq = -1;
+        int64_t reused = 0;       // exact prefix length intact in `gpu_seq` (0 < reused <= n - 1)
+        bool need_rewind = false; // true iff `reused < len(slot)` (in-slot rewind required)
+    };
+    /// Pure read-only query: find the best non-locked, text-only, GPU-resident slot for warm-resuming a `BCO`
+    /// follower `ids` in place without evicting or resetting it (excluding `exclude_seqs`). Active only when
+    /// `multi_gpu_enabled()`; returns `{-1, 0, false}` if no eligible warm slot exists.
+    BcoWarmMatch peek_warm_resident_for_bco(const std::vector<int32_t>& ids,
+                                            const std::vector<int>& exclude_seqs) const {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        if (!multi_gpu_enabled()) return {};
+        const auto [best_idx, best_r] = find_warm_resident_for_bco_locked(ids, exclude_seqs);
+        if (best_idx >= slots_.size() || best_r <= 0) return {};
+        return {slots_[best_idx].gpu_seq, best_r, best_r < len(slots_[best_idx])};
+    }
+    /// Acquire the best warm GPU-resident conversation for a `BCO` follower `ids` in place (excluding `exclude_seqs`),
+    /// preserving a divergent non-ephemeral tail into a parked RAM slot via `branch()` when `need_rewind`, rewinding
+    /// via an exact saved checkpoint if `reused < len(slot)`, marking it `batch_locked` without clearing or resetting
+    /// its KV/metadata, and restoring binding to `cur_`. Active only when `multi_gpu_enabled()`; returns
+    /// `{-1, 0, false}` if no eligible warm slot exists or fail-closed validation fails.
+    BcoWarmMatch acquire_warm_resident_for_bco(const std::vector<int32_t>& ids,
+                                               const std::vector<int>& exclude_seqs) {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        if (!multi_gpu_enabled()) return {};
+        drain_pending_kv_cow_releases_locked();
+        const auto [best_idx, r] = find_warm_resident_for_bco_locked(ids, exclude_seqs);
+        if (best_idx >= slots_.size() || r <= 0) return {};
+        const int chosen = slots_[best_idx].gpu_seq;
+        if (chosen < 0 || !has_other_unlocked_seq_locked(chosen)) return {};
+
+        const size_t orig_cur = cur_;
+        const int orig_seq = active_seq_;
+        const bool orig_cur_fresh = cur_fresh_;
+        const ResumeTrace orig_trace = last_trace_;
+        struct RestoreCur {
+            Conversations& self;
+            int phys;
+            ~RestoreCur() {
+                try { self.bind_seq(phys); } catch (...) {}
+            }
+        } restore_cur{*this, orig_seq};
+
+        bind_seq(chosen);
+
+        // Uniform read-only fail-closed checks BEFORE mutating `cur_`, RAM-parked slots, or engine state.
+        if (cow2_supported()) {
+            const uint64_t bid = cow2_bound_id();
+            const int64_t blen = cow2_bound_len();
+            if (bid != 0 && blen > r) return {};
+            if (slots_[best_idx].kv_cow_id != 0 && (bid != slots_[best_idx].kv_cow_id || blen > r)) return {};
+        }
+        if constexpr (requires(const E& e) { e.pos(); }) {
+            if (e_.pos() != len(slots_[best_idx])) return {};
+        }
+
+        const bool need_rewind = (r < len(slots_[best_idx]));
+        BlobPtr state_keep;
+        const uint8_t* state_ptr = nullptr;
+        if (need_rewind) {
+            if (e_.state_bytes() > 0) {
+                const size_t sb = e_.state_bytes();
+                for (const Checkpoint& m : slots_[best_idx].marks) {
+                    if (m.pos == r && m.state && m.state->bytes() == sb) {
+                        state_keep = m.state;
+                        state_ptr = state_keep->data();
+                        break;
+                    }
+                }
+                if (!state_ptr) return {};
+            } else {
+                state_ptr = state_ptr_for_load(slots_[best_idx], r);
+                if (!state_ptr) return {};
+            }
+        }
+
+        // Preserve divergent non-ephemeral resident tails into a parked RAM slot via `branch()` BEFORE `load_state()`
+        // rewinds `chosen`. Exact-tip hits (`!need_rewind`) and linear / `same_turn_tail` continuations stay zero-copy.
+        size_t target_idx = best_idx;
+        bool branched = false;
+        if (need_rewind) {
+            const Slot& target = slots_[best_idx];
+            const int64_t same = common(target.seq, ids);
+            const bool linear_continue = is_linear_continue_locked(target, ids, same, r, /*full_live=*/true);
+            if (!linear_continue && !target.ephemeral && o_.park_mib > 0 && len(target) >= o_.park_min) {
+                struct BranchScope {
+                    Conversations& self;
+                    size_t orig_cur;
+                    bool orig_cur_fresh;
+                    ResumeTrace orig_trace;
+                    bool restore_cur_on_exit = true;
+                    ~BranchScope() noexcept {
+                        if (restore_cur_on_exit) {
+                            self.cur_ = orig_cur;
+                            self.cur_fresh_ = orig_cur_fresh;
+                        }
+                        self.last_trace_ = orig_trace;
+                    }
+                } branch_scope{*this, orig_cur, orig_cur_fresh, orig_trace};
+                cur_ = best_idx;
+                if (branch(r, /*full_live=*/true)) {
+                    target_idx = cur_;
+                    branched = true;
+                    if (best_idx == orig_cur) {
+                        // `orig_cur` is now parked in RAM (`gpu_seq = -1`); `cur_` is `target_idx` (owning `chosen`).
+                        branch_scope.restore_cur_on_exit = false;
+                        cur_fresh_ = orig_cur_fresh;
+                    }
+                }
+            }
+        }
+
+        // Rewind `chosen` BEFORE vacating `cur_` so a `load_state()` exception leaves `cur_` and RAM-parked slots
+        // untouched when `!branched`. If `branched` and `load_state()` fails, clear `target_idx`'s invalid GPU state
+        // while keeping the parked parent intact in RAM.
+        if (need_rewind) {
+            struct BranchedLoadRollback {
+                Conversations& self;
+                size_t target_idx;
+                bool active = false;
+                ~BranchedLoadRollback() noexcept {
+                    if (!active) return;
+                    try { self.e_.reset(); } catch (...) {}
+                    if (target_idx == self.cur_) {
+                        self.clear_slot_keep_gpu(target_idx);
+                    } else {
+                        self.detach_gpu_from_slot(target_idx);
+                        self.clear_slot(self.slots_[target_idx]);
+                    }
+                }
+            } load_rollback{*this, target_idx, branched};
+            e_.load_state(state_ptr, r);
+            if constexpr (requires(const E& e) { e.pos(); }) {
+                if (e_.pos() != r) return {};
+            }
+            load_rollback.active = false;
+            if (!branched) cut(slots_[target_idx], r);
+            ensure_stateless_mark(slots_[target_idx], r);
+        }
+
+        // Vacate `cur_` only AFTER `load_state()` and `e_.pos() == r` succeed.
+        if (!vacate_cur_if_needed_locked(chosen)) return {};
+        restore_cur.phys = slots_[cur_].gpu_seq;
+
+        Slot& sl = slots_[target_idx];
+        sl.ephemeral = false;
+        sl.incomplete = false;
+        sl.adopted_tail = false;
+        sl.turn_prompt_end = -1;
+        sl.tip_logits.reset();
+        sl.tip_logits_pos = -1;
+        sl.yielded_unread = 0;
+        sl.expected_turn = -1;
+        sl.explicit_prefix_reported = false;
+        sl.batch_locked = true;
+        sl.bco_pending = false;
+        sl.lock_gen = ++next_lock_gen_;
+        sl.stamp = ++clock_;
+        return {chosen, r, need_rewind};
+    }
     /// Reserve a physical sequence for `BCO` coalesced prefill, avoiding `batch_locked` and `exclude_seqs`,
     /// preferring FREE/empty -> ephemeral -> short -> LRU idle GPU seq (parking Tier 3 to RAM if eligible).
     /// Resets the acquired sequence, marks it `batch_locked`, and restores binding to `cur_`. Returns `-1` if none.
@@ -3300,40 +3434,6 @@ public:
             return std::find(exclude_seqs.begin(), exclude_seqs.end(), s) != exclude_seqs.end();
         };
         const int orig_seq = active_seq_;
-
-        auto vacate_cur_if_needed = [&](int phys) -> bool {
-            if (slots_[cur_].gpu_seq != phys) return true;
-            for (int s = 0; s < max_gpu_seqs_; ++s) {
-                if (s == phys) continue;
-                const size_t owner = seq_owner_[(size_t) s];
-                if (owner < slots_.size() && !slots_[owner].batch_locked && slots_[owner].seq.empty()) {
-                    cur_ = owner;
-                    active_seq_ = s;
-                    return true;
-                }
-            }
-            for (int s = 0; s < max_gpu_seqs_; ++s) {
-                if (s == phys) continue;
-                if (seq_owner_[(size_t) s] == slots_.size()) {
-                    const size_t idx = take(cur_);
-                    clear_slot(slots_[idx]);
-                    attach_gpu_to_slot(idx, s);
-                    cur_ = idx;
-                    active_seq_ = s;
-                    return true;
-                }
-            }
-            size_t best = slots_.size();
-            for (size_t i = 0; i < slots_.size(); ++i) {
-                if (slots_[i].gpu_seq >= 0 && slots_[i].gpu_seq != phys && !slots_[i].batch_locked) {
-                    if (best == slots_.size() || slots_[i].stamp > slots_[best].stamp) best = i;
-                }
-            }
-            if (best == slots_.size()) return false;
-            cur_ = best;
-            active_seq_ = slots_[best].gpu_seq;
-            return true;
-        };
 
         int chosen = -1;
         for (int s = 0; s < max_gpu_seqs_; ++s) {
@@ -3364,16 +3464,7 @@ public:
         }
 
         // Must leave at least one other non-locked sequence so `cur_` remains valid.
-        bool other_unlocked = false;
-        for (int s = 0; s < max_gpu_seqs_; ++s) {
-            if (s == chosen) continue;
-            const size_t owner = seq_owner_[(size_t) s];
-            if (owner == slots_.size() || !slots_[owner].batch_locked) {
-                other_unlocked = true;
-                break;
-            }
-        }
-        if (!other_unlocked) return -1;
+        if (!has_other_unlocked_seq_locked(chosen)) return -1;
 
         if (victim_idx < slots_.size() && victim_tier == 2 && !slots_[victim_idx].seq.empty()) {
             const size_t saved_cur = cur_;
@@ -3404,7 +3495,7 @@ public:
             }
         }
 
-        if (!vacate_cur_if_needed(chosen)) {
+        if (!vacate_cur_if_needed_locked(chosen)) {
             bind_seq(orig_seq);
             return -1;
         }
@@ -6913,6 +7004,136 @@ private:
             covered += std::min(r.keep, end - covered);
         }
         return covered >= end;
+    }
+
+    // True when `ids` continues `target` linearly (at/past `target.prompt` or a confirmed `same_turn_tail` header
+    // match) so in-place `cut()` is safe without branching/parking the overwritten tail.
+    bool is_linear_continue_locked(const Slot& target, const std::vector<int32_t>& ids, int64_t same, int64_t at,
+                                   bool full_live) const {
+        constexpr int64_t kLinearTurnTailMax = 128;
+        const int64_t n = (int64_t) ids.size();
+        const int64_t turn_pos = target.last_turn;
+        const bool at_turn_tail =
+            (at == turn_pos) || (stateless_kv() && at > turn_pos && at <= target.prompt);
+        const bool turn_tail_geom = turn_pos > 0 && at_turn_tail && same >= turn_pos && target.prompt >= turn_pos &&
+                                    target.prompt - turn_pos <= kLinearTurnTailMax;
+        const bool base_turn_tail = o_.radix_prefix && turn_tail_geom;
+        const bool multi_turn_tail = multi_gpu_enabled() && full_live && !ephemeral_guard_ && turn_tail_geom;
+        const bool hdr_match =
+            (base_turn_tail || multi_turn_tail) &&
+            turn_header_matches(target, ids, turn_pos, std::min(len(target), target.prompt), n);
+        // With `o_.radix_prefix`, preserve PR #788's `same_turn_tail` (preventing false `reused_branch_` churn on
+        // linear turns) while rejecting shared-opener role conflicts (e.g. `<|im_start|> assistant` vs `<|im_start|>
+        // user` where `same == turn_pos + 1` and `!hdr_match`). In default single-seq mode (`!o_.radix_prefix &&
+        // !multi_gpu_enabled()`), keep `branch()` before prefill so cancelled prefills (`eager-evict-4g`) and
+        // divergent siblings keep their fallback intact, while `park()` eagerly drops obsolete same-session snapshots
+        // once committed. Under multi-resident GPU mode, a confirmed `hdr_match` rolls back in-place on the live GPU
+        // sequence while divergent siblings (`!hdr_match`) still branch.
+        const bool shared_opener_role_conflict =
+            base_turn_tail && same == turn_pos + 1 && turn_pos + 1 < len(target) && turn_pos + 1 < n && !hdr_match;
+        const bool same_turn_tail =
+            (base_turn_tail && !shared_opener_role_conflict) || (multi_turn_tail && hdr_match);
+        return (ephemeral_guard_ && !target.ephemeral) ? false : (same >= target.prompt || same_turn_tail);
+    }
+
+    static bool has_image_tokens(const Slot& s) noexcept {
+        for (int32_t t : s.seq)
+            if (t < 0) return true;
+        return false;
+    }
+
+    bool has_other_unlocked_seq_locked(int chosen) const noexcept {
+        for (int s = 0; s < max_gpu_seqs_; ++s) {
+            if (s == chosen) continue;
+            const size_t owner = seq_owner_[(size_t) s];
+            if (owner == slots_.size() || !slots_[owner].batch_locked) return true;
+        }
+        return false;
+    }
+
+    bool vacate_cur_if_needed_locked(int phys) {
+        if (slots_[cur_].gpu_seq != phys) return true;
+        const auto finish_vacate = [&](size_t next_cur, int next_seq) {
+            cur_ = next_cur;
+            active_seq_ = next_seq;
+            cur_fresh_ = false;
+            due_.clear();
+            turn_ = -1;
+            prefix_ = -1;
+            reset_radix_request();
+            return true;
+        };
+        for (int s = 0; s < max_gpu_seqs_; ++s) {
+            if (s == phys) continue;
+            const size_t owner = seq_owner_[(size_t) s];
+            if (owner < slots_.size() && !slots_[owner].batch_locked && slots_[owner].seq.empty()) {
+                return finish_vacate(owner, s);
+            }
+        }
+        for (int s = 0; s < max_gpu_seqs_; ++s) {
+            if (s == phys) continue;
+            if (seq_owner_[(size_t) s] == slots_.size()) {
+                const size_t idx = take(cur_);
+                clear_slot(slots_[idx]);
+                attach_gpu_to_slot(idx, s);
+                return finish_vacate(idx, s);
+            }
+        }
+        size_t best = slots_.size();
+        for (size_t i = 0; i < slots_.size(); ++i) {
+            if (slots_[i].gpu_seq >= 0 && slots_[i].gpu_seq != phys && !slots_[i].batch_locked) {
+                if (best == slots_.size() || slots_[i].stamp > slots_[best].stamp) best = i;
+            }
+        }
+        if (best == slots_.size()) return false;
+        return finish_vacate(best, slots_[best].gpu_seq);
+    }
+
+    std::pair<size_t, int64_t> find_warm_resident_for_bco_locked(const std::vector<int32_t>& ids,
+                                                                 const std::vector<int>& exclude_seqs) const {
+        if (!multi_gpu_enabled() || ids.size() < 2) return {slots_.size(), 0};
+        for (int32_t t : ids)
+            if (t < 0) return {slots_.size(), 0};
+        const auto is_excluded = [&](int s) {
+            return std::find(exclude_seqs.begin(), exclude_seqs.end(), s) != exclude_seqs.end();
+        };
+        const int64_t n = (int64_t) ids.size();
+        const size_t sb = e_.state_bytes();
+        size_t best_idx = slots_.size();
+        int64_t best_r = 0;
+        bool best_exact_tip = false;
+        for (size_t i = 0; i < slots_.size(); ++i) {
+            if (i == loading_slot_) continue;
+            const Slot& s = slots_[i];
+            if (s.gpu_seq < 0 || s.batch_locked || s.seq.empty()) continue;
+            if (is_excluded(s.gpu_seq)) continue;
+            if (has_image_tokens(s)) continue;
+            if (!has_other_unlocked_seq_locked(s.gpu_seq)) continue;
+            const int64_t c = common(s.seq, ids);
+            const int64_t r = reach(i, c, n, /*allow_exact=*/false, /*allow_live_trim=*/false);
+            if (r <= 0 || r > n - 1 || r > len(s)) continue;
+            if (s.kv_cow_id != 0 && r < s.kv_cow_len) continue;
+            const bool exact_tip = (r == len(s));
+            if (!exact_tip && sb > 0) {
+                bool rewindable = false;
+                for (const Checkpoint& m : s.marks) {
+                    if (m.pos == r && m.state && m.state->bytes() == sb) {
+                        rewindable = true;
+                        break;
+                    }
+                }
+                if (!rewindable) continue;
+            }
+            const bool better = (best_idx == slots_.size()) || (r > best_r) ||
+                                (r == best_r && exact_tip && !best_exact_tip) ||
+                                (r == best_r && exact_tip == best_exact_tip && s.stamp > slots_[best_idx].stamp);
+            if (better) {
+                best_idx = i;
+                best_r = r;
+                best_exact_tip = exact_tip;
+            }
+        }
+        return {best_idx, best_r};
     }
 
     void bind_seq(int s) {
