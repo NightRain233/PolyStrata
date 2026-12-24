@@ -3,35 +3,10 @@ name: Checks
 # The fast checks (tools/check), one job per step so a failure names its step: the CPU CMake preset and the Python suites.
 # No GPU, no model and no download of weights.  The config snapshot has its own workflow (snapshot.yml)
 # and the backend compile checks theirs (backends.yml).  Run the same thing by hand:  python tools/check --only <step>
+# Pull requests keep the full matrix. Main runs this suite nightly so a burst of merges does not start a full Linux and
+# Windows matrix for every intermediate commit. Use workflow_dispatch for an immediate main run when needed.
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - .github/workflows/check.yml
-      - tools/check
-      - tools/test_*.py
-      - terminal/requirements*.txt
-      - engine/CMakeLists.txt
-      - engine/CMakePresets.json
-      - engine/cmake/**
-      - engine/src/**
-      - engine/include/**
-      - engine/bench/micro/**
-      - engine/third_party/**
-      - tests/**
-      - terminal/tests/**
-      - terminal/serve/**
-      - terminal/polystrata.py
-      - terminal/strata.py
-      - terminal/setup.py
-      - terminal/strata_cli/**
-      - terminal/strata_control/**
-      - terminal/tools/**
-      - tools/packaging/**
-      - tools/docker/**
-      - engine/metal/**
-      - engine/sycl/**
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, labeled]
     paths:
@@ -59,6 +34,8 @@ on:
       - tools/docker/**
       - engine/metal/**
       - engine/sycl/**
+  schedule:
+    - cron: '17 4 * * *'
   workflow_dispatch:
 
 permissions:

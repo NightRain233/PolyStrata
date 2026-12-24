@@ -1015,6 +1015,11 @@ class CmakeDefineAndShard(unittest.TestCase):
                 self.assertEqual(set(events["pull_request"]["types"]),
                                  {"opened", "reopened", "synchronize", "ready_for_review", "labeled"})
                 self.assertIn("workflow_dispatch", events)
+                if name == "check":
+                    self.assertNotIn("push", events)
+                    self.assertEqual(events["schedule"], [{"cron": "17 4 * * *"}])
+                else:
+                    self.assertIn("push", events)
                 self.assertIn("github.run_id", data["concurrency"]["group"])
                 self.assertEqual(data["concurrency"]["cancel-in-progress"],
                                  "${{ github.event_name == 'pull_request' }}")
@@ -1025,7 +1030,8 @@ class CmakeDefineAndShard(unittest.TestCase):
                         options = step.get("with", {})
                         if options.get("cache") == "pip":
                             self.assertEqual(options["cache-dependency-path"], "terminal/requirements*.txt")
-                            for event in ("push", "pull_request"):
+                            events_to_check = ("pull_request",) if name == "check" else ("push", "pull_request")
+                            for event in events_to_check:
                                 self.assertIn("terminal/requirements*.txt", events[event]["paths"])
 
     def test_check_workflow_structure_sanity(self):
@@ -1059,9 +1065,9 @@ class CmakeDefineAndShard(unittest.TestCase):
             mac = yaml.safe_load(wf_path.with_name("check-macos.yml").read_text(encoding="utf-8"))
             self.assertNotEqual(mac["concurrency"]["group"], data["concurrency"]["group"])
             self.assertTrue(any("--only py-tools" in step.get("run", "") for step in mac["jobs"]["macos"]["steps"]))
-            # PyYAML parses the unquoted workflow key 'on' as True.
-            self.assertEqual(set(mac[True]["push"]["paths"]),
-                             set(data[True]["push"]["paths"]) | {".github/workflows/check-macos.yml"})
+            # PyYAML parses the unquoted workflow key 'on' as True. macOS keeps its own main push check.
+            self.assertIn(".github/workflows/check.yml", mac[True]["push"]["paths"])
+            self.assertIn(".github/workflows/check-macos.yml", mac[True]["push"]["paths"])
             mac_pr = mac[True]["pull_request"]["paths"]
             self.assertNotIn("engine/src/**", mac_pr)
             self.assertNotIn("engine/metal/**", mac_pr)
