@@ -41,6 +41,23 @@ def run_cli(argv: list[str]) -> tuple[int, str, str]:
         os.environ.update(saved)
     return code, out.getvalue(), err.getvalue()
 
+def _normalize_lib_path_env(env_set: dict[str, str], baseline: dict[str, str], *, host_is_windows: bool, pathsep: str, machine_os: str) -> dict[str, str]:
+    """Keep child_env()'s library-path prepend host-independent: strip the host baseline suffix, join with ':', and key by the simulated machine's OS."""
+    host_var = "PATH" if host_is_windows else "LD_LIBRARY_PATH"
+    if host_var not in env_set:
+        return env_set
+    out = dict(env_set)
+    val = out.pop(host_var)
+    base_val = baseline.get(host_var) or ""
+    suffix = (pathsep + base_val) if base_val else ""
+    added = val[:-len(suffix)] if (suffix and val.endswith(suffix)) else val
+    parts = [p for p in added.split(pathsep) if p]
+    canonical = ":".join(parts)
+    sim_var = "PATH" if machine_os == "windows" else "LD_LIBRARY_PATH"
+    out[sim_var] = canonical
+    return dict(sorted(out.items()))
+
+
 def engine_start(world: World, cfg: dict) -> dict:
     """What serve/server.py hands to the engine for this run config: the arguments (engine_args) and the variables child_env adds to the environment."""
     from serve import server
@@ -50,6 +67,7 @@ def engine_start(world: World, cfg: dict) -> dict:
         argv = server.engine_args(dict(cfg), cfg["exe"])
         env = server.child_env(dict(cfg))
     env_set = {k: v for k, v in sorted(env.items()) if baseline.get(k) != v}
+    env_set = _normalize_lib_path_env(env_set, baseline, host_is_windows=(os.name == "nt"), pathsep=os.pathsep, machine_os=world.machine.os)
     return {"exe": cfg["exe"], "argv": [str(a) for a in argv], "env_set": env_set,
             "notes": [l for l in notes.getvalue().splitlines() if l.strip()]}
 

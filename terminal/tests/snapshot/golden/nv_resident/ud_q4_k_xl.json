@@ -106,6 +106,7 @@
     ],
     "env_set": {
      "GGML_NO_BACKTRACE": "1",
+     "LD_LIBRARY_PATH": "<ROOT>/engine",
      "MALLOC_ARENA_MAX": "2",
      "STRATA_ROUTE_TAIL_SKIP": "0"
     },
@@ -216,6 +217,7 @@
     ],
     "env_set": {
      "GGML_NO_BACKTRACE": "1",
+     "LD_LIBRARY_PATH": "<ROOT>/engine",
      "MALLOC_ARENA_MAX": "2",
      "STRATA_ROUTE_TAIL_SKIP": "0"
     },
