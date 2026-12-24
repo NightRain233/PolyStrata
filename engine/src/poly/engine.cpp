@@ -18,6 +18,7 @@
 #include "q4k_quant.hpp"
 #include "sampler.hpp"
 #include "stage_copy.hpp"
+#include "stage_lend_decode.hpp"
 #include "temp_mmap_buf.hpp"
 #include "win_direct_io.hpp"
 #include "win_read_ahead.hpp"
@@ -12834,6 +12835,11 @@ void Engine::ensure_stage() {
             const size_t need = up_to(stage_narrow_ + 256 + kTail, pg_);
             if (need > vpool_bytes()) shrink_cache(need - vpool_bytes());
         }
+        if (stage_lend_decode_ && stage_decode_floor_ > 0) {
+            // Map in two VMM pieces ([0, floor) and [floor, narrow)) so vmm_unmap(stage_map_, floor + 256 + kTail)
+            // releases the tail piece cleanly during decode without releasing stage_map_.base.
+            vmm_map(stage_map_, stage_decode_floor_ + 256 + kTail, SIZE_MAX, "the expert staging buffer");
+        }
         vmm_map(stage_map_, stage_narrow_ + 256 + kTail, SIZE_MAX, "the expert staging buffer");
         stage_ = (uint8_t*) stage_map_.base;
     } else {
@@ -13358,9 +13364,9 @@ void Engine::resize_card_cache(int mib) {
 #else
         constexpr bool mxfp8_mode_changed = false;
 #endif
-        if (exp_ != nullptr && all_cached() && !prompt_lent_ && !work_lent_ && !loan_ret_.active() &&
-            !swaps_in_flight() && refill_.empty() && !(stage_trims_ && stage_ && stage_full_ > stage_bytes_) &&
-            !mxfp8_mode_changed) {
+        if (exp_ != nullptr && all_cached() && !prompt_lent_ && !work_lent_ && !stage_decode_lent_ &&
+            !loan_ret_.active() && !swaps_in_flight() && refill_.empty() &&
+            !(stage_trims_ && stage_ && stage_full_ > stage_bytes_) && !mxfp8_mode_changed) {
             const int asked_mib = mib < 0 ? asked_reserve_mib_ : mib;
             size_t free_b = 0, total_b = 0;
             ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
@@ -13512,6 +13518,7 @@ void Engine::resize_card_cache(int mib) {
         prompt_cut_ = 0;
         stage_cut_ = 0;
         carry_cut_ = 0;
+        if (stage_decode_lent_) restore_stage_from_decode();
         if (stage_trims_ && stage_ && stage_full_ > stage_bytes_) {
             vmm_map(stage_map_, stage_map_.reserved, kArenaPiece, "the expert staging buffer");
             stage_bytes_ = stage_narrow_ = stage_wide_ = stage_full_;
@@ -13707,6 +13714,7 @@ void Engine::resize_card_cache(int mib) {
             if (claimed > 0) vram_limiter_.reset();
         }
     }
+    if (stage_decode_lent_) restore_stage_from_decode();
     if (stage_trims_ && stage_ && stage_full_ > stage_bytes_) {   // the whole layer again, cut for the new cache below
         if (up_) ck(cudaStreamSynchronize(cs(up_)), "resize");
         vmm_map(stage_map_, stage_map_.reserved, kArenaPiece, "the expert staging buffer");
@@ -14382,7 +14390,10 @@ void Engine::widen_stage(bool two_layers) {
     finish_async_loan_return(true);
     // STRATA_POLY_STAGE_NEXT: two layers' width only for a read whose layers copy the next one's experts (read())
     size_t wide = two_layers || !stage_wide1_ ? stage_wide_ : std::min(stage_wide_, stage_wide1_);
-    if (stage_lent_ || wide <= stage_narrow_) return;
+    if (stage_lent_ || wide <= stage_narrow_) {
+        if (stage_decode_lent_) restore_stage_from_decode();
+        return;
+    }
     if (up_) ck(cudaStreamSynchronize(cs(up_)), "the expert staging buffer");
     sync_st("the expert staging buffer");
 #if defined(STRATA_GPU_METAL)
@@ -14390,7 +14401,13 @@ void Engine::widen_stage(bool two_layers) {
     metal_stage_clear_halves();
 #endif
     drop_ring_next();
-    const size_t want = up_to(wide + 256 + kTail, pool_on_ ? pg_ : grain_) - stage_map_.mapped;
+    const size_t unit = pool_on_ ? pg_ : grain_;
+    const size_t want_wide = up_to(wide + 256 + kTail, unit);
+    const size_t narrow_mapped = up_to(stage_narrow_ + 256 + kTail, unit);
+    const bool was_decode_lent = stage_decode_lent_;
+    const size_t decode_restore_bytes =
+        (was_decode_lent && narrow_mapped > stage_map_.mapped) ? (narrow_mapped - stage_map_.mapped) : 0;
+    const size_t want = want_wide > stage_map_.mapped ? want_wide - stage_map_.mapped : 0;
     size_t free_b = 0, total_b = 0;
     ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
     free_b = wddm_clamp_free_bytes(free_b);
@@ -14398,12 +14415,13 @@ void Engine::widen_stage(bool two_layers) {
     free_b = linux_hip_uma_clamp_free(free_b, false);
     if (pool_on_) free_b = vpool_bytes();   // what the card has is the pool's
     const size_t quarter = pool_on_ ? 0 : (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
+    size_t shrunk = 0;
     if (exp_ && free_b < want + quarter) {
         const size_t had = expert_cache_bytes();
         shrink_cache(want + quarter - free_b);
         held_is_budget();
         const size_t now = expert_cache_bytes();
-        stage_cut_ += had > now ? had - now : 0;
+        shrunk = had > now ? had - now : 0;
     }
     if (pool_on_ && pool_claimed_ && vpool_bytes() < want) {
         size_t claimed = 0;
@@ -14418,11 +14436,17 @@ void Engine::widen_stage(bool two_layers) {
     const size_t prev_stage = stage_map_.mapped;
     stage_lent_ = true;   // narrow_stage() gives back what was cut even if the map below fails
     try {
+        if (was_decode_lent && stage_map_.mapped < narrow_mapped) {
+            // Restore [floor, narrow) as its own piece first so narrow_stage() can unmap back to stage_narrow_ cleanly.
+            vmm_map(stage_map_, stage_narrow_ + 256 + kTail, SIZE_MAX, "the expert staging buffer");
+            stage_bytes_ = stage_narrow_;
+            stage_decode_lent_ = false;
+        }
         vmm_map(stage_map_, wide + 256 + kTail, SIZE_MAX, "the expert staging buffer");
     } catch (const std::runtime_error&) {
         // STRATA_POLY_STAGE_NEXT's two layers did not fit (a frozen cache gives none back): one layer, as without it
         bool one = false;
-        if (stage_wide1_ > stage_narrow_ && stage_wide1_ < wide) {
+        if (!stage_decode_lent_ && stage_wide1_ > stage_narrow_ && stage_wide1_ < wide) {
             try {
                 vmm_map(stage_map_, stage_wide1_ + 256 + kTail, SIZE_MAX, "the expert staging buffer");
                 wide = stage_wide1_;
@@ -14431,13 +14455,42 @@ void Engine::widen_stage(bool two_layers) {
             }
         }
         if (!one) {
+            if ((!pool_on_ || !pool_claimed_) && stage_map_.mapped > prev_stage)
+                dxgi_reclaim_.note_alloc(stage_map_.mapped - prev_stage);
+            if (stage_decode_lent_) {
+                // Narrow restore failed before reaching stage_narrow_: keep stage_bytes_ consistent with floor
+                // and return all shrunk bytes directly without leaving residual stage_cut_.
+                const WidenStageCutSplit split = split_widen_stage_cut(shrunk, decode_restore_bytes, false);
+                vmm_unmap(stage_map_, stage_decode_floor_ + 256 + kTail);
+                stage_bytes_ = stage_decode_floor_;
+                stage_lent_ = false;
+                if (split.decode_restore_cut > 0 && exp_ && !freeze_experts_) {
+                    const size_t give_back = std::min(split.decode_restore_cut, reclaimable_cache_headroom());
+                    if (give_back > 0) {
+                        const size_t before_grow = expert_cache_bytes();
+                        grow_cache(give_back, true);
+                        const size_t after_grow = expert_cache_bytes();
+                        if ((!pool_on_ || !pool_claimed_) && after_grow > before_grow)
+                            dxgi_reclaim_.note_alloc(after_grow - before_grow);
+                    } else {
+                        held_is_budget();
+                    }
+                }
+                narrow_stage();
+                return;
+            }
+            const WidenStageCutSplit split = split_widen_stage_cut(shrunk, decode_restore_bytes, true);
+            stage_cut_ += split.wide_cut;
             narrow_stage();
             return;
         }
     }
+    const WidenStageCutSplit split = split_widen_stage_cut(shrunk, decode_restore_bytes, true);
+    stage_cut_ += split.wide_cut;
     if ((!pool_on_ || !pool_claimed_) && stage_map_.mapped > prev_stage)
         dxgi_reclaim_.note_alloc(stage_map_.mapped - prev_stage);
     stage_bytes_ = wide;
+    stage_decode_lent_ = false;
     stage_two_ = wide > stage_wide1_ && stage_wide1_ > 0;
     staged_il_ = -1;
     ring_il_ = -1;
@@ -14479,6 +14532,144 @@ void Engine::narrow_stage() {
     } else {
         stage_cut_ = 0;
     }
+}
+
+void Engine::lend_stage_for_decode() {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(STRATA_VMM_RELEASE_WITH_ADDRESSES)
+    const size_t unit = pool_on_ ? pg_ : grain_;
+    StageLendEndReadInput in{};
+    in.allow_refill = true;
+    in.stage_lend_decode = stage_lend_decode_;
+    in.vmm = vmm_;
+    in.split = split_;
+    in.all_cached = all_cached();
+    in.recording = recording_;
+    in.stage_lent = stage_lent_;
+    in.stage_decode_lent = stage_decode_lent_;
+    in.in_read = in_read_;
+    in.has_exp = exp_ != nullptr && !slab_experts_enabled();
+    in.freeze_experts = freeze_experts_;
+    in.card_far = card_far_;
+    in.ahead_slots = ahead_slots_;
+    in.stage_decode_floor = stage_decode_floor_;
+    in.stage_mapped = stage_map_.mapped;
+    in.stage_tail_pad = 256 + kTail;
+    in.grain = unit;
+    if (!stage_map_.base || !should_lend_stage_on_end_read(in)) return;
+    finish_async_loan_return(true);
+    // Re-check after landing any in-flight async loan returns: if the cache is now full or has no missing experts,
+    // leave stage_narrow_ mapped intact.
+    if (all_cached()) return;
+    size_t missing_bytes = 0;
+    for (const Layer& L : layers_) {
+        if (L.trade < 0) continue;
+        for (int e = 0; e < n_expert_; ++e) {
+            if (!L.slot[(size_t) e]) missing_bytes += L.slot_bytes;
+        }
+    }
+    if (missing_bytes == 0) return;
+    if (up_) ck(cudaStreamSynchronize(cs(up_)), "stage decode lend");
+    sync_st("stage decode lend");
+    drop_ring_next();
+    staged_il_ = -1;
+    ring_il_ = -1;
+    for (Ahead& g : ahead_) g.il = -1;
+    const size_t before_mapped = stage_map_.mapped;
+    VramBudgetSnapshot pre_snap{};
+    if (!pool_on_ || !pool_claimed_) pre_snap = query_vram_snapshot(0, /*force=*/true);
+    vmm_unmap(stage_map_, stage_decode_floor_ + 256 + kTail);
+    const size_t freed = before_mapped > stage_map_.mapped ? before_mapped - stage_map_.mapped : 0;
+    if (freed == 0) return;
+    if (!pool_on_ || !pool_claimed_) {
+        dxgi_reclaim_.note_reclaim(pre_snap.dxgi_valid, pre_snap.dxgi_usage_bytes, freed);
+    }
+    stage_bytes_ = stage_decode_floor_;
+    stage_decode_lent_ = true;
+    const size_t grow = std::min(freed, reclaimable_cache_headroom());
+    if (grow > 0) {
+        const size_t before_grow = expert_cache_bytes();
+        grow_cache(grow, true);
+        const size_t after_grow = expert_cache_bytes();
+        const size_t actual_grown = after_grow > before_grow ? after_grow - before_grow : 0;
+        if ((!pool_on_ || !pool_claimed_) && actual_grown > 0) dxgi_reclaim_.note_alloc(actual_grown);
+        if (stage_cut_ > 0 && actual_grown > 0) stage_cut_ -= std::min(stage_cut_, actual_grown);
+    } else {
+        held_is_budget();
+    }
+#endif
+}
+
+void Engine::restore_stage_from_decode() {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(STRATA_VMM_RELEASE_WITH_ADDRESSES)
+    if (!stage_decode_lent_ || !stage_map_.base) return;
+    if (recording_) return;
+    finish_async_loan_return(true);
+    if (up_) ck(cudaStreamSynchronize(cs(up_)), "stage decode restore");
+    sync_st("stage decode restore");
+    drop_ring_next();
+    staged_il_ = -1;
+    ring_il_ = -1;
+    for (Ahead& g : ahead_) g.il = -1;
+    const size_t unit = pool_on_ ? pg_ : grain_;
+    const size_t want_narrow = up_to(stage_narrow_ + 256 + kTail, unit);
+    const size_t want = want_narrow > stage_map_.mapped ? want_narrow - stage_map_.mapped : 0;
+    size_t shrunk = 0;
+    if (want > 0) {
+        size_t free_b = 0, total_b = 0;
+        ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+        free_b = wddm_clamp_free_bytes(free_b);
+        if (vram_physical_) free_b = sizing_free_bytes(free_b);
+        free_b = linux_hip_uma_clamp_free(free_b, false);
+        if (pool_on_) free_b = vpool_bytes();
+        const size_t quarter = pool_on_ ? 0 : (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
+        if (exp_ && free_b < want + quarter) {
+            const size_t had = expert_cache_bytes();
+            shrink_cache(want + quarter - free_b);
+            held_is_budget();
+            const size_t now = expert_cache_bytes();
+            shrunk = had > now ? had - now : 0;
+            // Do not add `shrunk` to `stage_cut_`: `[floor, narrow)` VRAM was previously lent by
+            // `lend_stage_for_decode()` and will be returned on the next `end_read()` -> `lend_stage_for_decode()`,
+            // not by `narrow_stage()`.
+        }
+        if (pool_on_ && pool_claimed_ && vpool_bytes() < want) {
+            size_t claimed = 0;
+            const VramBudgetConfig cfg = vram_budget_config();
+            const VramBudgetSnapshot snap = query_vram_snapshot(want - vpool_bytes(), /*force=*/true);
+            const VramPressureDecision dec = evaluate_vram_budget(cfg, snap);
+            size_t target_pool = std::max(pool_cap_bytes_, vpool_bytes() + (want - vpool_bytes()));
+            if (stage_pool_bytes_ > 0) target_pool = std::min(target_pool, up_to(stage_pool_bytes_, pg_));
+            vpool_claim_to_budget((size_t) dec.effective_margin_bytes, target_pool, claimed);
+            dxgi_reclaim_.note_alloc(claimed);
+        }
+    }
+    const size_t prev_stage = stage_map_.mapped;
+    try {
+        vmm_map(stage_map_, stage_narrow_ + 256 + kTail, SIZE_MAX, "the expert staging buffer");
+    } catch (const std::runtime_error&) {
+        // Keep stage_bytes_ strictly consistent with actual mapped bytes on OOM and give back shrunk cache if possible.
+        vmm_unmap(stage_map_, stage_decode_floor_ + 256 + kTail);
+        stage_bytes_ = stage_decode_floor_;
+        stage_decode_lent_ = true;
+        if (shrunk > 0 && exp_ && !freeze_experts_) {
+            const size_t give_back = std::min(shrunk, reclaimable_cache_headroom());
+            if (give_back > 0) {
+                const size_t before_grow = expert_cache_bytes();
+                grow_cache(give_back, true);
+                const size_t after_grow = expert_cache_bytes();
+                if ((!pool_on_ || !pool_claimed_) && after_grow > before_grow)
+                    dxgi_reclaim_.note_alloc(after_grow - before_grow);
+            } else {
+                held_is_budget();
+            }
+        }
+        return;
+    }
+    if ((!pool_on_ || !pool_claimed_) && stage_map_.mapped > prev_stage)
+        dxgi_reclaim_.note_alloc(stage_map_.mapped - prev_stage);
+    stage_bytes_ = stage_narrow_;
+    stage_decode_lent_ = false;
+#endif
 }
 
 void Engine::end_read(bool allow_refill) {
@@ -14776,8 +14967,67 @@ void Engine::end_read(bool allow_refill) {
                 unmapped_any = true;
             }
         }
-        if ((exp_ || slab_experts_enabled()) && reclaim > 0) {
-            const size_t grow = std::min(reclaim, reclaimable_cache_headroom());
+        size_t decode_freed = 0;
+#if !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(STRATA_VMM_RELEASE_WITH_ADDRESSES)
+        if (allow_refill && stage_map_.base) {
+            const size_t unit = pool_on_ ? pg_ : grain_;
+            StageLendEndReadInput sin{};
+            sin.allow_refill = allow_refill;
+            sin.stage_lend_decode = stage_lend_decode_;
+            sin.vmm = vmm_;
+            sin.split = split_;
+            sin.all_cached = all_cached();
+            sin.recording = recording_;
+            sin.stage_lent = stage_lent_;
+            sin.stage_decode_lent = stage_decode_lent_;
+            sin.in_read = in_read_;
+            sin.has_exp = exp_ != nullptr && !slab_experts_enabled();
+            sin.freeze_experts = freeze_experts_;
+            sin.card_far = card_far_;
+            sin.ahead_slots = ahead_slots_;
+            sin.stage_decode_floor = stage_decode_floor_;
+            sin.stage_mapped = stage_map_.mapped;
+            sin.stage_tail_pad = 256 + kTail;
+            sin.grain = unit;
+            if (should_lend_stage_on_end_read(sin)) {
+                finish_async_loan_return(true);
+                // Only lend [floor, narrow) if missing experts still exceed what regular `reclaim` can already refill.
+                size_t missing_bytes = 0;
+                if (!all_cached()) {
+                    for (const Layer& L : layers_) {
+                        if (L.trade < 0) continue;
+                        for (int e = 0; e < n_expert_; ++e) {
+                            if (!L.slot[(size_t) e]) missing_bytes += L.slot_bytes;
+                        }
+                    }
+                }
+                if (!all_cached() && missing_bytes > reclaim) {
+                    ck(cudaStreamSynchronize(cs(up_)), "stage decode lend");
+                    sync_st("stage decode lend");
+                    drop_ring_next();
+                    staged_il_ = -1;
+                    ring_il_ = -1;
+                    for (Ahead& g : ahead_) g.il = -1;
+                    const size_t before_mapped = stage_map_.mapped;
+                    VramBudgetSnapshot pre_snap{};
+                    if (!pool_on_ || !pool_claimed_) pre_snap = query_vram_snapshot(0, /*force=*/true);
+                    vmm_unmap(stage_map_, stage_decode_floor_ + 256 + kTail);
+                    decode_freed = before_mapped > stage_map_.mapped ? before_mapped - stage_map_.mapped : 0;
+                    if (decode_freed > 0) {
+                        if (!pool_on_ || !pool_claimed_) {
+                            dxgi_reclaim_.note_reclaim(pre_snap.dxgi_valid, pre_snap.dxgi_usage_bytes, decode_freed);
+                        }
+                        stage_bytes_ = stage_decode_floor_;
+                        stage_decode_lent_ = true;
+                        unmapped_any = true;
+                    }
+                }
+            }
+        }
+#endif
+        const size_t total_reclaim = reclaim + decode_freed;
+        if ((exp_ || slab_experts_enabled()) && total_reclaim > 0) {
+            const size_t grow = std::min(total_reclaim, reclaimable_cache_headroom());
             if (grow > 0) {
                 const size_t before_grow = expert_cache_bytes();
                 grow_cache(grow, true);
@@ -14787,8 +15037,9 @@ void Engine::end_read(bool allow_refill) {
                 if (cuda_agg_reclaimed) finish_async_loan_return(true);
 #endif
             } else held_is_budget();
-            if (reclaim > grow) {
-                stage_cut_ += reclaim - grow;
+            const size_t residual = residual_stage_cut_after_merged_reclaim(reclaim, grow);
+            if (residual > 0) {
+                stage_cut_ += residual;
                 vram_limiter_.reset();
             }
         } else if (exp_ && unmapped_any) {
@@ -14812,6 +15063,7 @@ void Engine::end_read(bool allow_refill) {
 #endif
     prompt_cut_ += extra_cut;
     if (prompt_lends_) lend_prompt();
+    if (allow_refill) lend_stage_for_decode();
     if (next_) next_->end_read(allow_refill);
 }
 
@@ -17056,6 +17308,10 @@ void Engine::load(const Options& o) {
     // STRATA_POLY_STAGE_NEXT=1: --stage-next 1
     if (const char* v = std::getenv("STRATA_POLY_STAGE_NEXT"); v && *v) opt_.stage_next = v[0] != '0';
     else if (prefill_fast_enabled()) opt_.stage_next = true;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(STRATA_VMM_RELEASE_WITH_ADDRESSES)
+    // STRATA_POLY_STAGE_LEND_DECODE=1: opt-in VMM decode-time lending of narrow stage_map_ down to >=16 MiB floor.
+    stage_lend_decode_ = parse_stage_lend_decode_env(std::getenv("STRATA_POLY_STAGE_LEND_DECODE"));
+#endif
     // STRATA_VRAM_PHYSICAL=1: --vram-physical (opt-in; default off).  STRATA_VRAM_POOL_PHYSICAL=1, the older name, is
     // the same; when both are set the new name decides.
     opt_.vram_physical = resolve_vram_physical_opt(opt_.vram_physical);
@@ -19102,6 +19358,14 @@ void Engine::alloc() {
                                    std::min((size_t) read_mib << 20, layers_wide * (size_t) n_expert_ * one_expert));
             stage_wide1_ = std::max(stage_bytes_, std::min((size_t) read_mib << 20, (size_t) n_expert_ * one_expert));
         }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(STRATA_VMM_RELEASE_WITH_ADDRESSES)
+        stage_decode_floor_ = 0;
+        stage_decode_lent_ = false;
+        if (stage_lend_decode_ && widens && stage_wide_ > stage_narrow_) {
+            const size_t unit = pool_on_ ? pg_ : grain_;
+            stage_decode_floor_ = compute_stage_decode_floor_bytes(stage_narrow_, one_expert, 256 + kTail, unit);
+        }
+#endif
 #if defined(STRATA_VMM_RELEASE_WITH_ADDRESSES) && !defined(STRATA_GPU_METAL)
         // trim_stage(): mapped in pieces, which it gives back once the cache is filled.  Not a cudaMalloc it frees and
         // makes again smaller: on ROCm 7.2.4 (an RX 9070 XT) the expert cache's addresses then could not be reserved
@@ -26097,6 +26361,18 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
 #if defined(STRATA_GPU_METAL)
     if (!stage_) ensure_stage();
 #endif
+    const size_t step = L.gu_step, down_at = pad((size_t) m * step);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(STRATA_VMM_RELEASE_WITH_ADDRESSES)
+    if (stage_decode_lent_) {
+        const size_t need = at + down_at + (size_t) m * L.d_bytes + kTail;
+        if (stage_needs_restore_for_bytes(stage_decode_lent_, stage_bytes_, need, 256 + kTail)) {
+            restore_stage_from_decode();
+            if (stage_needs_restore_for_bytes(stage_decode_lent_, stage_bytes_, need, 256 + kTail)) {
+                throw std::runtime_error("expert staging buffer could not restore from decode lend");
+            }
+        }
+    }
+#endif
     uint8_t* const sb = stage_ + at;   // stage_ring: the half of the buffer the round goes to
     staged_il_ = -1;   // whatever the buffer held
     if (!ring_staging_) {   // (the ring's own copies keep what the halves hold)
@@ -26128,7 +26404,6 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
         if (g.read) ck(cudaStreamWaitEvent(cs(stream), (cudaEvent_t) g.read, 0), "expert staging");
         g.il = -1;
     }
-    const size_t step = L.gu_step, down_at = pad((size_t) m * step);
 #if defined(STRATA_GPU_METAL)
     if (!ring_staging_) {
         metal_stage_drain();
@@ -27885,6 +28160,8 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     finish_async_loan_return(true);
     if (prompt_lent_ || work_lent_)
         throw std::logic_error("a prompt's experts with their buffers lent to the expert cache");
+    if (stage_decode_lent_ && n >= kStageRows && !all_cached() && mmq_ && !recording_)
+        restore_stage_from_decode();
 #if defined(STRATA_GPU_METAL)
     metal_prompt_active_ = true;
     if (!all_cached() && mmq_) ensure_stage();
@@ -37878,6 +38155,8 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         (short_no_stage_read || want_last_logits || n_calls == 1 || read_rows_ <= rows_ || !mmq_ ||
          (all_cached() && !allow_agg_all_cached) ||
          (!allow_agg_all_cached && all < opt_.stage_ahead) || !(reads_by_layer() || groups))) {
+        if (stage_decode_lent_ && all >= kStageRows && !all_cached() && mmq_ && !recording_)
+            restore_stage_from_decode();
         turn = share_to(n_layer_);   // eval() takes the calls through the cards after this one
         // On several cards the next one takes a call on a thread of its own, while this one runs the call after
         // it.  Each card runs the calls as eval() does, in the same order.
