@@ -132,10 +132,12 @@ inline bool q4_draft_head_indexed_supported(uint32_t type) {
 }
 
 // xq is the Q8_1 activation from the MTP mixer. Float formats use x directly.
+// Supports arbitrary cols >= 1 (tiled in 8-col chunks).
 void q4_draft_head_indexed_gemv(const void* w, uint32_t type, const int32_t* ids, const float* x,
                                 const void* xq, float* y, int width, int count, int cols, void* stream);
-// Opt-in SM80+ Tensor-Core (m16n8k32) fast path for indexed draft head (Q8_0/Q4_K/Q5_K/Q6_K, cols=2..8, width%256==0).
-// Falls back to q4_draft_head_indexed_gemv() on unsupported types, shapes, cols==1, < SM80, or HIP.
+// Opt-in SM80+ Tensor-Core (m16n8k32) fast path for indexed draft head (Q8_0/Q4_K/Q5_K/Q6_K, cols >= 1 tiled in
+// 8-col chunks, width%256==0). Falls back to q4_draft_head_indexed_gemv() per tile on chunk==1, unsupported types,
+// shapes, < SM80, or HIP.
 void q4_draft_head_indexed_gemv_fast(const void* w, uint32_t type, const int32_t* ids, const float* x,
                                      const void* xq, float* y, int width, int count, int cols, void* stream);
 void q4_draft_head_indexed_float(const void* w, uint32_t type, const int32_t* ids, const float* x,
@@ -155,7 +157,8 @@ void q4_draft_head_pack(const void* head_src, uint32_t src_type, int n_in, int64
                         const int32_t* vocab_dev, int64_t out_rows, void* dst_q4, void* stream);
 
 /// Multiplies planar Q4_0 draft head `q4_head` (`[n_rows, n_in]`) by `ncols` (`>= 1`) FP32 input rows `x[ncols][n_in]`,
-/// writing `y[ncols][n_rows]` multiplied by `scale`. Uses `act_buf` (sized by `q4_draft_head_act_bytes(n_in, ncols)`).
+/// writing `y[ncols][n_rows]` multiplied by `scale`. Tiles internally in chunks of up to 8 columns, reusing `act_buf`
+/// (sized by `q4_draft_head_act_bytes(n_in, std::min(8, ncols))`).
 void q4_draft_head_gemv(const void* q4_head, const float* x, void* act_buf, float* y, int n_in, int64_t n_rows,
                         int ncols, float scale, void* stream);
 

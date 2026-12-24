@@ -7571,50 +7571,77 @@ void q4_draft_head_indexed_gemv(const void* w, uint32_t type, const int32_t* ids
                                 const void* xq, float* y, int width, int count, int cols, void* stream) {
     if (!q4_hip_is_wave32())
         throw std::runtime_error("indexed draft head requires warpSize == 32");
-    if (cols < 1 || cols > 8) throw std::invalid_argument("indexed draft head expects 1..8 columns");
-    const QB* q = static_cast<const QB*>(xq);
-    switch (type) {
-    case 0: case 1: case 30:
-        return q4_draft_head_indexed_float(w, type, ids, x, y, width, count, cols, stream);
-    case 8:  indexed_quant(static_cast<const Q80B*>(w), ids, q, y, width, count, cols, cs(stream)); break;
-    case 12: indexed_quant(static_cast<const Q4KB*>(w), ids, q, y, width, count, cols, cs(stream)); break;
-    case 13: indexed_quant(static_cast<const Q5KB*>(w), ids, q, y, width, count, cols, cs(stream)); break;
-    case 14: indexed_quant(static_cast<const Q6KB*>(w), ids, q, y, width, count, cols, cs(stream)); break;
-    default: throw std::invalid_argument("unsupported indexed draft head type");
+    if (cols < 1) throw std::invalid_argument("indexed draft head expects cols >= 1");
+    if (type == 0 || type == 1 || type == 30) {
+        for (int c0 = 0; c0 < cols; c0 += 8) {
+            const int chunk = std::min(8, cols - c0);
+            const float* x_tile = x ? (x + (size_t) c0 * (size_t) width) : nullptr;
+            float* y_tile = y + (size_t) c0 * (size_t) count;
+            q4_draft_head_indexed_float(w, type, ids, x_tile, y_tile, width, count, chunk, stream);
+        }
+        return;
     }
-    launched("indexed draft head");
+    if (width <= 0 || (width % 32) != 0)
+        throw std::invalid_argument("indexed draft head quantized path requires width > 0 and width % 32 == 0");
+    const QB* q = static_cast<const QB*>(xq);
+    const size_t q_stride = (size_t) (width / 32);
+    for (int c0 = 0; c0 < cols; c0 += 8) {
+        const int chunk = std::min(8, cols - c0);
+        const QB* q_tile = q ? (q + (size_t) c0 * q_stride) : nullptr;
+        float* y_tile = y + (size_t) c0 * (size_t) count;
+        switch (type) {
+        case 8:  indexed_quant(static_cast<const Q80B*>(w), ids, q_tile, y_tile, width, count, chunk, cs(stream)); break;
+        case 12: indexed_quant(static_cast<const Q4KB*>(w), ids, q_tile, y_tile, width, count, chunk, cs(stream)); break;
+        case 13: indexed_quant(static_cast<const Q5KB*>(w), ids, q_tile, y_tile, width, count, chunk, cs(stream)); break;
+        case 14: indexed_quant(static_cast<const Q6KB*>(w), ids, q_tile, y_tile, width, count, chunk, cs(stream)); break;
+        default: throw std::invalid_argument("unsupported indexed draft head type");
+        }
+        launched("indexed draft head");
+    }
 }
 
 void q4_draft_head_indexed_gemv_fast(const void* w, uint32_t type, const int32_t* ids, const float* x,
                                      const void* xq, float* y, int width, int count, int cols, void* stream) {
 #if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__) && \
     !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-    if (w && ((reinterpret_cast<uintptr_t>(w) & 1u) == 0u) && ids && xq && y && count > 0 && width > 0 &&
-        (width % 256) == 0 && cols >= 2 && cols <= 8 && q4_indexed_tc_sm80() &&
+    if (cols >= 1 && w && ((reinterpret_cast<uintptr_t>(w) & 1u) == 0u) && ids && xq && y && count > 0 && width > 0 &&
+        (width % 256) == 0 && q4_indexed_tc_sm80() &&
         (type == 8u || type == 12u || type == 13u || type == 14u)) {
         const unsigned grid = (unsigned) ((count + 15) / 16);
         const QB* q = static_cast<const QB*>(xq);
+        const size_t q_stride = (size_t) (width / 32);
         const cudaStream_t s = cs(stream);
-        switch (type) {
-        case 8u:
-            indexed_q80_mma_kernel<<<grid, 128, 0, s>>>(static_cast<const Q80B*>(w), ids, q, y, width, count, cols);
-            launched("indexed draft head fast q8_0");
-            return;
-        case 12u:
-            indexed_q45k_mma_kernel<false><<<grid, 128, 0, s>>>(static_cast<const Q4KB*>(w), ids, q, y, width, count, cols);
-            launched("indexed draft head fast q4_k");
-            return;
-        case 13u:
-            indexed_q45k_mma_kernel<true><<<grid, 128, 0, s>>>(static_cast<const Q5KB*>(w), ids, q, y, width, count, cols);
-            launched("indexed draft head fast q5_k");
-            return;
-        case 14u:
-            indexed_q6k_mma_kernel<<<grid, 128, 0, s>>>(static_cast<const Q6KB*>(w), ids, q, y, width, count, cols);
-            launched("indexed draft head fast q6_k");
-            return;
-        default:
-            break;
+        for (int c0 = 0; c0 < cols; c0 += 8) {
+            const int chunk = std::min(8, cols - c0);
+            const float* x_tile = x ? (x + (size_t) c0 * (size_t) width) : nullptr;
+            const QB* q_tile = q + (size_t) c0 * q_stride;
+            float* y_tile = y + (size_t) c0 * (size_t) count;
+            if (chunk < 2) {
+                q4_draft_head_indexed_gemv(w, type, ids, x_tile, q_tile, y_tile, width, count, chunk, stream);
+                continue;
+            }
+            switch (type) {
+            case 8u:
+                indexed_q80_mma_kernel<<<grid, 128, 0, s>>>(static_cast<const Q80B*>(w), ids, q_tile, y_tile, width, count, chunk);
+                launched("indexed draft head fast q8_0");
+                break;
+            case 12u:
+                indexed_q45k_mma_kernel<false><<<grid, 128, 0, s>>>(static_cast<const Q4KB*>(w), ids, q_tile, y_tile, width, count, chunk);
+                launched("indexed draft head fast q4_k");
+                break;
+            case 13u:
+                indexed_q45k_mma_kernel<true><<<grid, 128, 0, s>>>(static_cast<const Q5KB*>(w), ids, q_tile, y_tile, width, count, chunk);
+                launched("indexed draft head fast q5_k");
+                break;
+            case 14u:
+                indexed_q6k_mma_kernel<<<grid, 128, 0, s>>>(static_cast<const Q6KB*>(w), ids, q_tile, y_tile, width, count, chunk);
+                launched("indexed draft head fast q6_k");
+                break;
+            default:
+                break;
+            }
         }
+        return;
     }
 #endif
     q4_draft_head_indexed_gemv(w, type, ids, x, xq, y, width, count, cols, stream);
