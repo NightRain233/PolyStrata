@@ -6256,7 +6256,8 @@ int serve(Session& ss) {
                 const int blk_cap = std::clamp(engine.draft_block_cap(), 2, strata::poly::DFlash2Drafter::kMaxRows);
                 const int max_d = blk_cap - 1;
                 batch_max_d = max_d;
-                const int r_cap = engine.step_windows_max_rows();
+                const int r_cap = strata::poly::metal_step_r256_effective_r_cap(
+                    engine.metal_step_r256_enabled(), (int) n_act, engine.step_windows_max_rows());
 
                 draft_seqs.clear();
                 draft_feed.clear();

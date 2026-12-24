@@ -17209,6 +17209,7 @@ void Qwen4::ensure_ro_step_verify() {
         ple_ro_in_ = (float*) dmalloc(ple_bytes, "batch PLE read-only verify stash");
     }
     metal_invalidate_graphs();
+    last_step_recorded_ = true;
     batch_ro_step_logged_ = true;
     std::fprintf(stderr,
                  "strata-poly: qwen4: batch RO-GDN/PLE verify active (%d layers, max_rows=%d, %.1f MiB stash)\n",
