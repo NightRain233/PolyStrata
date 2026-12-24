@@ -50480,6 +50480,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_STAGE_LEND_DECODE",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 15835,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "1: on single-card CUDA VMM builds (guarded by !STRATA_GPU_METAL && !STRATA_GPU_SYCL && !STRATA_USE_HIP && !STRATA_VMM_RELEASE_WITH_ADDRESSES), end_read() unmaps the narrow expert staging buffer down to a >= 16 MiB (or one-expert) floor while keeping stage_'s virtual address intact and lends the freed VRAM to the expert cache during decode, restoring stage_narrow_ on demand before prefill staging. Default off.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_STAGE_NEXT",
    "backends": [
     "cuda-hip"

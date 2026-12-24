@@ -470,7 +470,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 57;
+constexpr uint32_t kPolyEngineAbiRev = 58;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -2653,6 +2653,8 @@ protected:
     void fill_now();
     void widen_stage(bool two_layers = false);
     void narrow_stage();
+    void lend_stage_for_decode();
+    void restore_stage_from_decode();
     void trim_stage();
     void resize_card_cache(int mib);   ///< resize_cache() and mind_vram() for this engine's card
     bool mind_card_vram(bool allow_grow = true, bool mid_gen = false);
@@ -3650,6 +3652,9 @@ protected:
     Mapped stage_map_;                            ///< stage_'s VRAM when it can grow for a read (stage_read_mib)
     size_t stage_narrow_ = 0, stage_wide_ = 0;    ///< stage_bytes_ outside a read and inside one
     bool stage_lent_ = false;                     ///< the expert cache has lent the buffer VRAM (widen_stage())
+    bool stage_lend_decode_ = false;              ///< opt-in STRATA_POLY_STAGE_LEND_DECODE=1
+    bool stage_decode_lent_ = false;              ///< stage_map_ shrunk to stage_decode_floor_ during decode
+    size_t stage_decode_floor_ = 0;               ///< usable decode floor bytes kept mapped while decode-lent
     bool stage_trims_ = false;                    ///< stage_map_ in pieces that trim_stage() cuts after the fill
     size_t stage_full_ = 0;                       ///< its size before the cut, mapped again for resize_cache()
     size_t stage_cut_ = 0;                        ///< what the cache gave up for it, which it takes back

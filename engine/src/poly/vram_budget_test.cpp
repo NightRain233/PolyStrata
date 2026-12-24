@@ -1,4 +1,5 @@
 #include "strata/poly/vram_budget.hpp"
+#include "stage_lend_decode.hpp"
 #include "vram_kv_fallback.hpp"
 #include "vram_physical.hpp"
 #include "wddm_runtime_floor.hpp"
@@ -1537,6 +1538,173 @@ void test_wddm_prefill_kick_policy_904() {
     }
 }
 
+void test_stage_lend_decode_policy() {
+    constexpr size_t kTailPad = 512;
+    constexpr size_t kGrain = 2 * MiB;
+
+    // 1. Strict opt-in env parsing: only exact "1" enables it.
+    CHECK(!parse_stage_lend_decode_env(nullptr));
+    CHECK(!parse_stage_lend_decode_env(""));
+    CHECK(!parse_stage_lend_decode_env("0"));
+    CHECK(!parse_stage_lend_decode_env("true"));
+    CHECK(!parse_stage_lend_decode_env("on"));
+    CHECK(!parse_stage_lend_decode_env("10"));
+    CHECK(!parse_stage_lend_decode_env(" 1"));
+    CHECK(!parse_stage_lend_decode_env("1 "));
+    CHECK(!parse_stage_lend_decode_env("2"));
+    CHECK(parse_stage_lend_decode_env("1"));
+
+    // 2. Typical 128 MiB narrow staging with ~1.7 MiB expert and 2 MiB VMM grain:
+    //    floor_target = 16 MiB, mapped_floor = up_to(16 MiB + 512, 2 MiB) = 18 MiB -> floor_bytes = 18 MiB - 512,
+    //    reclaiming 130 MiB - 18 MiB = 112 MiB of VMM pages during decode.
+    {
+        const size_t one_exp = 1750 * 1024;
+        const size_t floor = compute_stage_decode_floor_bytes(128 * MiB, one_exp, kTailPad, kGrain);
+        CHECK(floor == 18 * MiB - kTailPad);
+        CHECK(floor >= one_exp);
+        CHECK(floor < 128 * MiB);
+    }
+
+    // 3. Large single expert (> 16 MiB, e.g. 24 MiB): floor scales up to >= one_expert while still reclaiming >= 16 MiB.
+    {
+        const size_t huge_exp = 24 * MiB;
+        const size_t floor = compute_stage_decode_floor_bytes(128 * MiB, huge_exp, kTailPad, kGrain);
+        CHECK(floor == 26 * MiB - kTailPad);
+        CHECK(floor >= huge_exp);
+        CHECK(floor < 128 * MiB);
+
+        // Huge single expert close to stage_narrow (< 16 MiB savings): ineligible (0).
+        CHECK(compute_stage_decode_floor_bytes(32 * MiB, 24 * MiB, kTailPad, kGrain) == 0);
+        CHECK(compute_stage_decode_floor_bytes(128 * MiB, 120 * MiB, kTailPad, kGrain) == 0);
+    }
+
+    // 4. Tiny stage_narrow <= 16 MiB or insufficient (< 16 MiB) savings or invalid/overflowing inputs -> 0.
+    CHECK(compute_stage_decode_floor_bytes(16 * MiB, 2 * MiB, kTailPad, kGrain) == 0);
+    CHECK(compute_stage_decode_floor_bytes(8 * MiB, 2 * MiB, kTailPad, kGrain) == 0);
+    CHECK(compute_stage_decode_floor_bytes(30 * MiB, 2 * MiB, kTailPad, kGrain) == 0);  // mapped 32 - 18 = 14 MiB < 16 MiB
+    CHECK(compute_stage_decode_floor_bytes(32 * MiB, 2 * MiB, kTailPad, kGrain) == 18 * MiB - kTailPad);  // 34 - 18 = 16 MiB
+    CHECK(compute_stage_decode_floor_bytes(0, 2 * MiB, kTailPad, kGrain) == 0);
+    CHECK(compute_stage_decode_floor_bytes(128 * MiB, 0, kTailPad, kGrain) == 0);
+    CHECK(compute_stage_decode_floor_bytes(128 * MiB, 2 * MiB, kTailPad, 0) == 0);
+    CHECK(compute_stage_decode_floor_bytes(std::numeric_limits<size_t>::max(), 2 * MiB, kTailPad, kGrain) == 0);
+    CHECK(compute_stage_decode_floor_bytes(128 * MiB, std::numeric_limits<size_t>::max(), kTailPad, kGrain) == 0);
+
+    // 5. should_lend_stage_on_end_read() eligibility and every lifecycle guard.
+    StageLendEndReadInput base{};
+    base.allow_refill = true;
+    base.stage_lend_decode = true;
+    base.vmm = true;
+    base.split = false;
+    base.all_cached = false;
+    base.recording = false;
+    base.stage_lent = false;
+    base.stage_decode_lent = false;
+    base.in_read = false;
+    base.has_exp = true;
+    base.freeze_experts = false;
+    base.card_far = false;
+    base.ahead_slots = 0;
+    base.stage_decode_floor = 18 * MiB - kTailPad;
+    base.stage_mapped = 130 * MiB;
+    base.stage_tail_pad = kTailPad;
+    base.grain = kGrain;
+    CHECK(should_lend_stage_on_end_read(base));
+
+    auto reject_if = [&](auto mutate) {
+        StageLendEndReadInput t = base;
+        mutate(t);
+        CHECK(!should_lend_stage_on_end_read(t));
+    };
+    reject_if([](StageLendEndReadInput& t) { t.allow_refill = false; });
+    reject_if([](StageLendEndReadInput& t) { t.stage_lend_decode = false; });
+    reject_if([](StageLendEndReadInput& t) { t.vmm = false; });
+    reject_if([](StageLendEndReadInput& t) { t.split = true; });
+    reject_if([](StageLendEndReadInput& t) { t.all_cached = true; });
+    reject_if([](StageLendEndReadInput& t) { t.recording = true; });
+    reject_if([](StageLendEndReadInput& t) { t.stage_lent = true; });
+    reject_if([](StageLendEndReadInput& t) { t.stage_decode_lent = true; });
+    reject_if([](StageLendEndReadInput& t) { t.in_read = true; });
+    reject_if([](StageLendEndReadInput& t) { t.has_exp = false; });
+    reject_if([](StageLendEndReadInput& t) { t.freeze_experts = true; });
+    reject_if([](StageLendEndReadInput& t) { t.card_far = true; });
+    reject_if([](StageLendEndReadInput& t) { t.ahead_slots = 4; });
+    reject_if([](StageLendEndReadInput& t) { t.stage_decode_floor = 0; });
+    reject_if([](StageLendEndReadInput& t) { t.grain = 0; });
+    reject_if([](StageLendEndReadInput& t) { t.stage_mapped = 18 * MiB; });   // already at floor
+    reject_if([](StageLendEndReadInput& t) { t.stage_mapped = 16 * MiB; });   // below floor
+
+    // 6. stage_needs_restore_for_bytes(): fast path when not decode-lent, floor-fitting vs overflow when lent.
+    const size_t floor_bytes = 18 * MiB - kTailPad;
+    CHECK(!stage_needs_restore_for_bytes(/*decode_lent=*/false, floor_bytes, 64 * MiB, kTailPad));
+    CHECK(!stage_needs_restore_for_bytes(/*decode_lent=*/true, floor_bytes, 4 * MiB, kTailPad));
+    CHECK(!stage_needs_restore_for_bytes(/*decode_lent=*/true, floor_bytes, floor_bytes + kTailPad, kTailPad));
+    CHECK(stage_needs_restore_for_bytes(/*decode_lent=*/true, floor_bytes, floor_bytes + kTailPad + 1, kTailPad));
+    CHECK(stage_needs_restore_for_bytes(/*decode_lent=*/true, floor_bytes, 64 * MiB, kTailPad));
+    // Default tail_pad=0 overload still works cleanly.
+    CHECK(!stage_needs_restore_for_bytes(/*decode_lent=*/true, floor_bytes, floor_bytes));
+    CHECK(stage_needs_restore_for_bytes(/*decode_lent=*/true, floor_bytes, floor_bytes + 1));
+
+    // 7. split_widen_stage_cut(): Turn 1 lend -> Turn 2 widen -> narrow -> lend must leave stage_cut_ == 0.
+    {
+        // Normal widen when not decode-lent (decode_restore_bytes == 0): entire shrink goes to wide_cut.
+        const WidenStageCutSplit s_plain = split_widen_stage_cut(384 * MiB, 0, /*narrow_restored=*/true);
+        CHECK(s_plain.decode_restore_cut == 0);
+        CHECK(s_plain.wide_cut == 384 * MiB);
+
+        // Turn 1 lend freed 112 MiB ([18 MiB, 130 MiB)); Turn 2 widens from 18 MiB to 514 MiB (+496 MiB total:
+        // 112 MiB decode_restore + 384 MiB wide_extra). Suppose cache shrinks 496 MiB to fund it:
+        // only 384 MiB belongs in stage_cut_ (reclaimed by narrow_stage()); the 112 MiB is reclaimed by lend!
+        const size_t decode_restore_bytes = 112 * MiB;
+        const size_t wide_extra_bytes = 384 * MiB;
+        size_t stage_cut = 0;
+        const WidenStageCutSplit s_turn2 =
+            split_widen_stage_cut(decode_restore_bytes + wide_extra_bytes, decode_restore_bytes,
+                                  /*narrow_restored=*/true);
+        CHECK(s_turn2.decode_restore_cut == decode_restore_bytes);
+        CHECK(s_turn2.wide_cut == wide_extra_bytes);
+        stage_cut += s_turn2.wide_cut;
+
+        // narrow_stage() unmaps [130 MiB, 514 MiB) -> frees 384 MiB and regrows cache by 384 MiB -> stage_cut == 0.
+        const size_t narrow_grow = std::min(stage_cut, wide_extra_bytes);
+        stage_cut -= narrow_grow;
+        CHECK(stage_cut == 0);
+
+        // Next lend_stage_for_decode() unmaps [18 MiB, 130 MiB) -> frees 112 MiB -> regrows cache by 112 MiB;
+        // stage_cut stays 0 so subsequent decode step_impl() never repeatedly triggers narrow_stage().
+        const size_t lend_grow = decode_restore_bytes;
+        if (stage_cut > 0 && lend_grow > 0) stage_cut -= std::min(stage_cut, lend_grow);
+        CHECK(stage_cut == 0);
+
+        // Partial shrink (free VRAM already covered part of want; shrunk < decode_restore_bytes):
+        // wide_cut must saturate to 0, never underflow.
+        const WidenStageCutSplit s_partial = split_widen_stage_cut(64 * MiB, 112 * MiB, /*narrow_restored=*/true);
+        CHECK(s_partial.decode_restore_cut == 64 * MiB);
+        CHECK(s_partial.wide_cut == 0);
+
+        // OOM during [floor, narrow) restore (narrow_restored == false): all shrunk bytes are returned directly
+        // on rollback and wide_cut is 0 so zero residual stage_cut_ leaks.
+        const WidenStageCutSplit s_oom = split_widen_stage_cut(496 * MiB, 112 * MiB, /*narrow_restored=*/false);
+        CHECK(s_oom.decode_restore_cut == 496 * MiB);
+        CHECK(s_oom.wide_cut == 0);
+
+        // Defensive deduct in lend_stage_for_decode() if any residual stage_cut_ remained from partial narrow headroom.
+        size_t residual_cut = 32 * MiB;
+        const size_t actual_lend_grow = 112 * MiB;
+        residual_cut -= std::min(residual_cut, actual_lend_grow);
+        CHECK(residual_cut == 0);
+
+        // Merged async_return_ reclaim: regular loan_reclaim (384 MiB) + decode_freed (112 MiB) = 496 MiB.
+        // If headroom caps grow to 420 MiB (>= 384 MiB loan_reclaim), residual stage_cut_ MUST be 0 (never carry
+        // decode_freed remainder into stage_cut_!). If grow < loan_reclaim (e.g. 300 MiB), residual is 84 MiB.
+        CHECK(residual_stage_cut_after_merged_reclaim(384 * MiB, 496 * MiB) == 0);
+        CHECK(residual_stage_cut_after_merged_reclaim(384 * MiB, 420 * MiB) == 0);
+        CHECK(residual_stage_cut_after_merged_reclaim(384 * MiB, 384 * MiB) == 0);
+        CHECK(residual_stage_cut_after_merged_reclaim(384 * MiB, 300 * MiB) == 84 * MiB);
+        CHECK(residual_stage_cut_after_merged_reclaim(0, 64 * MiB) == 0);
+        CHECK(residual_stage_cut_after_merged_reclaim(0, 0) == 0);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1571,6 +1739,7 @@ int main() {
     test_wddm_shared_guard_and_linux_uma_cap();
     test_wddm_cliff_step_and_recovery_818_849();
     test_wddm_prefill_kick_policy_904();
+    test_stage_lend_decode_policy();
     if (failed) {
         std::fprintf(stderr, "poly_vram_budget_test: %d failed\n", failed);
         return 1;
