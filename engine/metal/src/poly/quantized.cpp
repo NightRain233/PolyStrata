@@ -1654,7 +1654,7 @@ bool metal_iq3_mma_enabled() {
     return want && is_apple10();
 }
 // Specialized multi-row fast_r* / mma256 / 1r4 decode kernels for IQ4_XS (23):
-// default ON on Apple10 > 24 GiB and verified Apple9 M4 (gpu_gen>=16, 8..16 GPU cores, <= 24 GiB RAM)
+// default ON on Apple10 > 24 GiB and verified Apple9 tiers (apple9-m4-16g, apple9-m3-24g)
 // when STRATA_METAL_AUTOTUNE is enabled; default OFF on unmeasured Apple9/older and Apple10 <= 24 GiB;
 // STRATA_METAL_IQ4XS_FAST=0/1 overrides.
 void set_iq4xs_fast_for_test(int mode) noexcept {
@@ -1666,11 +1666,11 @@ bool metal_iq4xs_fast_enabled() {
     static const int env = parse_optional_bool_env("STRATA_METAL_IQ4XS_FAST");
     if (env >= 0) return env != 0;
     const auto& topo = hw_topo();
-    const uint64_t ram = topo.host_ram_bytes ? topo.host_ram_bytes : dq_host_ram_bytes();
-    if (topo.is_apple10) return metal_autotune_enabled() && ram > (uint64_t(24) << 30);
-    return metal_autotune_enabled() && topo.gpu_gen >= 16 &&
-           topo.gpu_cores >= 8 && topo.gpu_cores <= 16 &&
-           ram > 0 && ram <= (uint64_t(24) << 30);
+    if (topo.is_apple10) {
+        const uint64_t ram = topo.host_ram_bytes ? topo.host_ram_bytes : dq_host_ram_bytes();
+        return metal_autotune_enabled() && ram > (uint64_t(24) << 30);
+    }
+    return metal_autotune_enabled() && is_apple9_verified_tier(topo);
 }
 // Apple10 4-warp K-split 256-K lossless MMA for Q8_0 (8 outputs/TG, 128 threads/TG).
 bool metal_q8_ks4_enabled() {

@@ -97,7 +97,7 @@ int metal_q8_fast_mode() noexcept;
 bool metal_m5_decode_enabled();
 void set_m5_decode_for_test(int mode) noexcept;
 /// Specialized multi-row IQ4_XS decode kernels (STRATA_METAL_IQ4XS_FAST, unset = Apple10 && > 24 GiB,
-/// or verified Apple9 M4 with autotune ON: gpu_gen>=16, 8..16 GPU cores, <= 24 GiB)
+/// or verified Apple9 tiers with autotune ON: apple9-m4-16g or apple9-m3-24g)
 /// and test override (-1 = env/auto, 0 = off, 1 = on).
 bool metal_iq4xs_fast_enabled();
 void set_iq4xs_fast_for_test(int mode) noexcept;

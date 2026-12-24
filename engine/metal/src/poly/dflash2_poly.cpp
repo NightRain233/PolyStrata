@@ -9767,15 +9767,14 @@ const char* df2_gemm_q8_kernel_name(const MetalHwTopo& topo, uint64_t ram_bytes,
         return name;
     };
     if (!optimize || (n_in & 31) != 0) return emit("df2_gemm_q8", 4u, 128u);
-    const bool a9_m4_tier = !topo.is_apple10 && topo.gpu_gen >= 16 && topo.gpu_cores >= 8 &&
-                            topo.gpu_cores <= 16 && ram_bytes > 0 && ram_bytes <= (uint64_t(24) << 30);
-    const bool df2_mma = (env >= 0) ? (env != 0) : (autotune && (topo.is_apple10 || a9_m4_tier));
+    const bool a9_verified_tier = is_apple9_verified_tier(topo, ram_bytes);
+    const bool df2_mma = (env >= 0) ? (env != 0) : (autotune && (topo.is_apple10 || a9_verified_tier));
     if (df2_mma && ncols >= 4 && ncols <= 8 && n_in >= 256 && (n_in & 255) == 0 && all_mult8) {
         if (topo.is_apple10) {
             // Apple10 keeps mma64 >= 8192 only, avoiding mma32's 32B/row strided cache-line bottleneck.
             if (total_rows >= 8192) return emit("df2_gemm_q8_mma64", 64u, 128u);
         } else {
-            // Apple9 M4: mma64 (80.68 GB/s) >= 4096, mma32 (67.17 GB/s) for 512..4095 vs scalar _2 (21.88 GB/s).
+            // Verified Apple9 (M4 <= 24 GiB / M3 24 GiB): mma64 >= 4096, mma32 for 512..4095 vs scalar _2.
             if (total_rows >= 4096) return emit("df2_gemm_q8_mma64", 64u, 128u);
             if (total_rows >= 512) return emit("df2_gemm_q8_mma32", 32u, 128u);
         }

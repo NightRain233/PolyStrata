@@ -144,13 +144,22 @@ int test_policy_and_zero_alloc(g::Stream s, bool is_a10) {
         t.host_ram_bytes = ram_gib << 30;
         return t;
     };
-    const md::MetalHwTopo a9_m4_on[] = {
+    const md::MetalHwTopo a9_verified_on[] = {
         make_topo(false, 16, 8, 16),
         make_topo(false, 16, 10, 16),
         make_topo(false, 16, 16, 24),
+        make_topo(false, 15, 8, 24),   // verified Apple9 M3 8c 24 GiB
+        make_topo(false, 15, 10, 24),  // verified Apple9 M3 10c 24 GiB
     };
     const md::MetalHwTopo a9_unmeasured[] = {
-        make_topo(false, 15, 10, 16),  // M3 (gen < 16)
+        make_topo(false, 15, 10, 16),  // M3 16 GiB (<= 18 GiB)
+        make_topo(false, 15, 10, 18),  // M3 18 GiB (<= 18 GiB boundary)
+        make_topo(false, 15, 14, 18),  // M3 Pro 14c 18 GiB (unmeasured)
+        make_topo(false, 15, 14, 24),  // M3 Pro 14c 24 GiB (> 10 cores)
+        make_topo(false, 15, 16, 24),  // M3 16c 24 GiB (> 10 cores)
+        make_topo(false, 15, 10, 32),  // M3 32 GiB (> 24 GiB)
+        make_topo(false, 15, 7, 24),   // M3 < 8 cores
+        make_topo(false, 14, 10, 24),  // M2 24 GiB (gen == 14)
         make_topo(false, 16, 10, 32),  // M4 32G (> 24 GiB)
         make_topo(false, 16, 20, 24),  // M4 20c (> 16 cores)
         make_topo(false, 16, 7, 16),   // < 8 cores
@@ -163,17 +172,17 @@ int test_policy_and_zero_alloc(g::Stream s, bool is_a10) {
 
     // apple10_mode: 0 = OFF on all Apple10, 1 = ON on all Apple10 when m5_decode=1,
     //               2 = ON only on verified Apple10 >= 64 GiB (is_apple10_verified_tier).
-    auto check_a9_m4_policy = [&](const char* env_name, auto set_ov, auto fn, int apple10_mode) {
+    auto check_a9_verified_policy = [&](const char* env_name, auto set_ov, auto fn, int apple10_mode) {
         const bool env_unset = (md::parse_optional_bool_env(env_name) < 0);
         const bool m5_unset = (md::parse_optional_bool_env("STRATA_METAL_M5_DECODE") < 0);
         set_ov(-1);
         md::set_m5_decode_for_test(-1);
         if (env_unset && (apple10_mode != 1 || m5_unset)) {
             md::set_metal_autotune_override_for_test(1);
-            for (const auto& t : a9_m4_on) {
+            for (const auto& t : a9_verified_on) {
                 md::set_hw_topo_override_for_test(&t);
                 if (!fn()) {
-                    std::printf("FAIL policy %s: expected ON on verified Apple9 M4 (gen=%d c=%d ram=%lluG)\n",
+                    std::printf("FAIL policy %s: expected ON on verified Apple9 (gen=%d c=%d ram=%lluG)\n",
                                 env_name, t.gpu_gen, t.gpu_cores,
                                 static_cast<unsigned long long>(t.host_ram_bytes >> 30));
                     ++bad;
@@ -208,19 +217,27 @@ int test_policy_and_zero_alloc(g::Stream s, bool is_a10) {
                 }
                 md::set_m5_decode_for_test(-1);
             }
-            md::set_hw_topo_override_for_test(&a9_m4_on[1]);
             md::set_metal_autotune_override_for_test(0);
-            if (fn()) {
-                std::printf("FAIL policy %s: expected OFF when autotune=0\n", env_name);
-                ++bad;
+            for (const auto& t : {a9_verified_on[1], a9_verified_on[4]}) {
+                md::set_hw_topo_override_for_test(&t);
+                if (fn()) {
+                    std::printf("FAIL policy %s: expected OFF when autotune=0 (gen=%d ram=%lluG)\n",
+                                env_name, t.gpu_gen,
+                                static_cast<unsigned long long>(t.host_ram_bytes >> 30));
+                    ++bad;
+                }
             }
         }
         md::set_metal_autotune_override_for_test(1);
-        md::set_hw_topo_override_for_test(&a9_m4_on[1]);
         set_ov(0);
-        if (fn()) {
-            std::printf("FAIL policy %s: override=0 must disable\n", env_name);
-            ++bad;
+        for (const auto& t : {a9_verified_on[1], a9_verified_on[4]}) {
+            md::set_hw_topo_override_for_test(&t);
+            if (fn()) {
+                std::printf("FAIL policy %s: override=0 must disable (gen=%d ram=%lluG)\n",
+                            env_name, t.gpu_gen,
+                            static_cast<unsigned long long>(t.host_ram_bytes >> 30));
+                ++bad;
+            }
         }
         md::set_hw_topo_override_for_test(&a9_unmeasured[0]);
         set_ov(1);
@@ -241,18 +258,18 @@ int test_policy_and_zero_alloc(g::Stream s, bool is_a10) {
         md::set_hw_topo_override_for_test(nullptr);
     };
 
-    check_a9_m4_policy("STRATA_METAL_QSA_TOPK_DECODE_PAR",
-                       p::set_qsa_topk_decode_par_for_test,
-                       p::q4_metal_qsa_topk_decode_par_enabled,
-                       /*apple10_mode=*/2);
-    check_a9_m4_policy("STRATA_METAL_QSA_MERGE_GATE_Q8",
-                       p::set_qsa_merge_gate_q8_for_test,
-                       p::q4_metal_qsa_merge_gate_q8_enabled,
-                       /*apple10_mode=*/1);
-    check_a9_m4_policy("STRATA_METAL_QSA_SCORE_SIMT_R",
-                       p::q4_metal_qsa_score_simt_r_set_override,
-                       p::q4_metal_qsa_score_simt_r_enabled,
-                       /*apple10_mode=*/0);
+    check_a9_verified_policy("STRATA_METAL_QSA_TOPK_DECODE_PAR",
+                             p::set_qsa_topk_decode_par_for_test,
+                             p::q4_metal_qsa_topk_decode_par_enabled,
+                             /*apple10_mode=*/2);
+    check_a9_verified_policy("STRATA_METAL_QSA_MERGE_GATE_Q8",
+                             p::set_qsa_merge_gate_q8_for_test,
+                             p::q4_metal_qsa_merge_gate_q8_enabled,
+                             /*apple10_mode=*/1);
+    check_a9_verified_policy("STRATA_METAL_QSA_SCORE_SIMT_R",
+                             p::q4_metal_qsa_score_simt_r_set_override,
+                             p::q4_metal_qsa_score_simt_r_enabled,
+                             /*apple10_mode=*/0);
 
     const auto td = md::metal_tier_defaults_now();
     if (!std::getenv("STRATA_METAL_QSA_TOPK_DECODE_PAR")) {

@@ -87,7 +87,7 @@ void df2_baseline_gemm_q8(const void* const* w_q, const void* const* w_d, const 
                           float* const* ys, const int* n_outs, int n_mats, int n_in, int ncols,
                           const char* kname, void* stream);
 
-/// Pure selector for planar Q8_0 DFlash2 GEMM kernel and launch geometry (Apple9 M4 + Apple10 tiers).
+/// Pure selector for planar Q8_0 DFlash2 GEMM kernel and launch geometry (verified Apple9 + Apple10 tiers).
 const char* df2_gemm_q8_kernel_name(const MetalHwTopo& topo, uint64_t ram_bytes, int env, bool autotune,
                                     bool optimize, int ncols, int n_in, int total_rows, bool all_mult8,
                                     uint32_t* rows_per_tg_out = nullptr,
