@@ -4034,9 +4034,10 @@ int serve(Session& ss) {
         return v && v[0] == '1';
     }();
 #endif
+    const int batch_cost_max_rows =
+        std::min(engine.metal_step_r256_enabled() ? 256 : 64, std::max(1, engine.step_windows_max_rows()));
     strata::poly::ConcaveStepCostModel batch_cost_model(
-        engine.n_expert(), engine.n_used(),
-        std::max(1, engine.step_windows_max_rows()), /*fresh_rounds=*/64);
+        engine.n_expert(), engine.n_used(), batch_cost_max_rows, /*fresh_rounds=*/64);
     strata::poly::MultiLaneDepthCalibrator batch_depth_cal;
     strata::poly::BatchBudgetAllocator batch_budget_alloc;
     strata::poly::BatchDraftCapTracker batch_nd_tracker;
@@ -5923,7 +5924,7 @@ int serve(Session& ss) {
                    std::strcmp(v, "TRUE") == 0 || std::strcmp(v, "on") == 0 ||
                    std::strcmp(v, "ON") == 0 || std::strcmp(v, "yes") == 0;
         }();
-        const int bdf2_max_seqs = engine.metal_step_r64_enabled()
+        const int bdf2_max_seqs = (engine.metal_step_r256_enabled() || engine.metal_step_r64_enabled())
                                       ? (engine.step_windows_max_rows() - 1)
                                       : engine.step_windows_max_rows();
         const bool batch_df2 = (prefill_seq < 0 || batch_df2_in_prefill) &&
@@ -6053,7 +6054,7 @@ int serve(Session& ss) {
                     draft_cnt.assign(n_act, 0);
                     if (!draft_seqs.empty()) {
                         const size_t n_elig = draft_seqs.size();
-                        const bool r64_trim = engine.metal_step_r64_enabled();
+                        const bool r64_trim = engine.metal_step_r256_enabled() || engine.metal_step_r64_enabled();
                         bool r64_did_trim = false;
                         const int free_slots = r_cap - (int) n_act;
                         if (r64_trim && free_slots <= 0) {

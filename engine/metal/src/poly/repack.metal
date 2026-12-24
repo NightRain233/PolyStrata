@@ -2446,10 +2446,13 @@ kernel void poly_a10_q6_k_n8_gemm_tm32_ft1_t(constant PlanarGemmF16Args& a [[buf
 template [[host_name("poly_a10_q6_k_n8_gemm_tm32_ft1_k2")]]
 kernel decltype(poly_a10_q6_k_n8_gemm_tm32_ft1_t<2>) poly_a10_q6_k_n8_gemm_tm32_ft1_t<2>;
 
-// ---- 3C. TileQ6K_N8 Single-Pass TM64 Kernel (non-indexed, non-MoE, 33 <= rows <= 64, sk == 1) ----
-// Decodes rw once per K-tile and feeds 3 (rows <= 48) or 4 (rows 49..64) full 16-row matmul2d accumulators.
-// Tail tiles shift back to [r_base, r_base + 16) with non-overlapping epilogue stores (exact tm32_ft1 pattern).
-template <int K_SG>
+// ---- 3C. TileQ6K_N8 Single-Pass TM64 Kernel (non-indexed, non-MoE, sk == 1) ----
+// GRID_Y=false: 33 <= rows <= 64, decodes rw once per K-tile and feeds 3 (rows <= 48) or 4 (rows 49..64)
+// full 16-row matmul2d accumulators. Tail tiles shift back to [r_base, r_base + 16) with non-overlapping
+// epilogue stores (exact tm32_ft1 pattern).
+// GRID_Y=true: rows > 64, each tg.y processes one full 64-row block [r0, r0 + 64) so concurrent tg.y blocks
+// reuse the same n0 weight tile in SLC.
+template <int K_SG, bool GRID_Y = false>
 kernel void poly_a10_q6_k_n8_gemm_tm64_t(constant PlanarGemmF16Args& a [[buffer(0)]],
                                          uint3 tg [[threadgroup_position_in_grid]],
                                          ushort sg [[simdgroup_index_in_threadgroup]],
@@ -2458,12 +2461,19 @@ kernel void poly_a10_q6_k_n8_gemm_tm64_t(constant PlanarGemmF16Args& a [[buffer(
     constexpr int TN = 16;
     constexpr int TK = 32;
 
-    const int n0 = int(tg.x) * TN;
+    const int n0 = int(GRID_Y ? tg.y : tg.x) * TN;
     if (n0 >= a.no) return;
 
-    const int rows = a.rows;
-    if (rows <= 32 || rows > 64) return;
-    const bool has_t3 = (rows > 48);
+    int r0 = 0;
+    int rows = a.rows;
+    if constexpr (GRID_Y) {
+        r0 = int(tg.x) * 64;
+        if (r0 + 64 > a.rows) return;
+        rows = 64;
+    } else {
+        if (rows <= 32 || rows > 64) return;
+    }
+    const bool has_t3 = GRID_Y ? true : (rows > 48);
     const int r2_base = has_t3 ? 32 : (rows - TM);
     const int r3_base = has_t3 ? (rows - TM) : 0;
     const int nb = a.ni >> 8;
@@ -2482,7 +2492,8 @@ kernel void poly_a10_q6_k_n8_gemm_tm64_t(constant PlanarGemmF16Args& a [[buffer(
     }
 
     device const uchar* w_base = static_cast<device const uchar*>(a.w);
-    device half* x_ptr = const_cast<device half*>(static_cast<device const half*>(a.x));
+    device half* x_ptr = const_cast<device half*>(static_cast<device const half*>(a.x)) +
+                         (GRID_Y ? (ulong(r0) * ulong(a.ni)) : 0ul);
 
     constexpr auto desc = matmul2d_descriptor(TM, TN, TK, false, true, false,
                                               matmul2d_descriptor::mode::multiply_accumulate);
@@ -2710,7 +2721,8 @@ kernel void poly_a10_q6_k_n8_gemm_tm64_t(constant PlanarGemmF16Args& a [[buffer(
     threadgroup float red[K_SG][TM * TN];
     tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tRed(
         red[sg], dextents<int32_t, 2>(TN, TM));
-    device float* dst_out = static_cast<device float*>(a.y);
+    device float* dst_out = static_cast<device float*>(a.y) +
+                            (GRID_Y ? (ulong(r0) * ulong(a.no)) : 0ul);
     const int tid = int(sg) * 32 + int(lane);
     constexpr int NTH = K_SG * 32;
     const bool full_vec =
@@ -2767,7 +2779,10 @@ kernel void poly_a10_q6_k_n8_gemm_tm64_t(constant PlanarGemmF16Args& a [[buffer(
 }
 
 template [[host_name("poly_a10_q6_k_n8_gemm_tm64_k2")]]
-kernel decltype(poly_a10_q6_k_n8_gemm_tm64_t<2>) poly_a10_q6_k_n8_gemm_tm64_t<2>;
+kernel decltype(poly_a10_q6_k_n8_gemm_tm64_t<2, false>) poly_a10_q6_k_n8_gemm_tm64_t<2, false>;
+
+template [[host_name("poly_a10_q6_k_n8_gemm_tm64_gy_k2")]]
+kernel decltype(poly_a10_q6_k_n8_gemm_tm64_t<2, true>) poly_a10_q6_k_n8_gemm_tm64_t<2, true>;
 
 // ---- 4. Apples-to-Apples Raw GGML Q6_K Apple10 COOP_K4 Baseline (Dense & MoE) ----
 template <int K_SG, bool MOE>
