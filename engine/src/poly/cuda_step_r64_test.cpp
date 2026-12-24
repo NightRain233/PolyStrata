@@ -53,6 +53,44 @@ void test_flags_default_off() {
     check(!cuda_gpu_embed_enabled(), "cuda_gpu_embed_override(0) disables");
     cuda_step_r64_override(-1);
     cuda_gpu_embed_override(-1);
+
+    // Companion wide-R CUDA switches: all 3 must be "1" (fail closed on any missing/0/invalid value).
+    check(!parse_cuda_step_r64_companions_env(nullptr, nullptr, nullptr), "companions all unset -> false");
+    check(!parse_cuda_step_r64_companions_env("1", nullptr, nullptr), "companions only gr_planes_mma -> false");
+    check(!parse_cuda_step_r64_companions_env(nullptr, "1", nullptr), "companions only q8p_wide_tc -> false");
+    check(!parse_cuda_step_r64_companions_env(nullptr, nullptr, "1"), "companions only bf16_wide_gemv -> false");
+    check(!parse_cuda_step_r64_companions_env("1", "1", nullptr), "companions missing bf16_wide_gemv -> false");
+    check(!parse_cuda_step_r64_companions_env("1", nullptr, "1"), "companions missing q8p_wide_tc -> false");
+    check(!parse_cuda_step_r64_companions_env(nullptr, "1", "1"), "companions missing gr_planes_mma -> false");
+    check(!parse_cuda_step_r64_companions_env("0", "1", "1"), "companions gr_planes_mma=0 -> false");
+    check(!parse_cuda_step_r64_companions_env("1", "0", "1"), "companions q8p_wide_tc=0 -> false");
+    check(!parse_cuda_step_r64_companions_env("1", "1", "0"), "companions bf16_wide_gemv=0 -> false");
+    check(!parse_cuda_step_r64_companions_env("1", "1", ""), "companions empty string -> false");
+    check(!parse_cuda_step_r64_companions_env("1", "1", "false"), "companions false string -> false");
+    check(parse_cuda_step_r64_companions_env("1", "1", "1"), "companions all 3 set to 1 -> true");
+
+    const bool env_all_on =
+        parse_cuda_step_r64_companions_env(std::getenv(kCudaStepR64CompanionEnvs[0]),
+                                           std::getenv(kCudaStepR64CompanionEnvs[1]),
+                                           std::getenv(kCudaStepR64CompanionEnvs[2]));
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    check(cuda_step_r64_companions_ready() == env_all_on,
+          "cuda_step_r64_companions_ready() matches companion env vars on CUDA");
+#else
+    (void) env_all_on;
+    check(!cuda_step_r64_companions_ready(),
+          "cuda_step_r64_companions_ready() always false on HIP/Metal/SYCL");
+#endif
+
+    cuda_step_r64_companions_override(1);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    check(cuda_step_r64_companions_ready(), "cuda_step_r64_companions_override(1) enables on CUDA");
+#else
+    check(!cuda_step_r64_companions_ready(), "cuda_step_r64_companions_ready() always false on HIP/Metal/SYCL");
+#endif
+    cuda_step_r64_companions_override(0);
+    check(!cuda_step_r64_companions_ready(), "cuda_step_r64_companions_override(0) disables");
+    cuda_step_r64_companions_override(-1);
 }
 
 void test_gdn_and_qsa_segs() {
@@ -166,6 +204,32 @@ void test_step_r64_active_and_cap() {
     check(!compute_cuda_step_r64_active(true, true, false, false, false, 16, 512, 512, 8, 272,
                                         kPolyMoeMaxGroupSlots, 34, 17),
           "inactive when d_picks_rows == 17 (< 32)");
+
+    // Companion wide-R switches gate: fail closed when companions_ready == false, active when true.
+    check(!compute_cuda_step_r64_active(true, true, false, false, false, 16, 512, 512, 8, 272,
+                                        kPolyMoeMaxGroupSlots, 34, 34, /*companions_ready=*/false),
+          "inactive when companions_ready == false (falls back to 31-row cap)");
+    check(compute_cuda_step_r64_active(true, true, false, false, false, 16, 512, 512, 8, 272,
+                                       kPolyMoeMaxGroupSlots, 34, 34, /*companions_ready=*/true),
+          "active when all 3 companions are ready");
+
+    cuda_step_r64_override(1);
+    cuda_step_r64_companions_override(0);
+    check(!compute_cuda_step_r64_active(cuda_step_r64_enabled(), true, false, false, false, 16, 512, 512, 8, 272,
+                                        kPolyMoeMaxGroupSlots, 34, 34, cuda_step_r64_companions_ready()),
+          "inactive when STEP_R64=1 but companions_override(0)");
+    cuda_step_r64_companions_override(1);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    check(compute_cuda_step_r64_active(cuda_step_r64_enabled(), true, false, false, false, 16, 512, 512, 8, 272,
+                                       kPolyMoeMaxGroupSlots, 34, 34, cuda_step_r64_companions_ready()),
+          "active on CUDA when STEP_R64=1 and companions_override(1)");
+#else
+    check(!compute_cuda_step_r64_active(cuda_step_r64_enabled(), true, false, false, false, 16, 512, 512, 8, 272,
+                                        kPolyMoeMaxGroupSlots, 34, 34, cuda_step_r64_companions_ready()),
+          "inactive on non-CUDA even with overrides enabled");
+#endif
+    cuda_step_r64_companions_override(-1);
+    cuda_step_r64_override(-1);
 
     // Individual buffer caps respected
     check(compute_cuda_step_r64_cap(48, 512, 8, 512, kPolyMoeMaxGroupSlots, 64, 64) == 48, "capped by rows");
