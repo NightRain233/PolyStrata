@@ -95,6 +95,15 @@ public:
     bool mul_q8_planes_multi(const void* const* ws, const float* scales, const int* n_outs, float* const* ys,
                              int n_seg, int n_in, const float* x, int n, void* stream);
 
+    /// Reserves `q8_act_` (and `q8_wscale_` when `max_planes_n_out > 0`) for caller-populated prefill_q8 activations.
+    /// Returns `q8_act_` on success, else nullptr.
+    void* prepare_q8_act(int n, int n_in, int max_planes_n_out, void* stream) noexcept;
+
+    /// Runs W8A8 INT8 Tensor Core GEMM against an already-populated `q8_act_` plane (no re-quantization).
+    /// Supports `kTypeQ8Planes` (`n_out >= 32`, using `q8_wscale_`) and `Q8_0` (`n_out >= 1`).
+    bool mul_q8_prepared(int ggml_type, const void* w, float scale, int n_in, int n_out,
+                         float* y, int n, void* stream);
+
     /// A dense matrix of the model (at upload): reserve() sizes the scratch from the ones DenseTc may take.
     /// Set `can_repack_q8_planes` to false for Q8_0 matrices that are never repacked to q8_planes (e.g. output.weight)
     /// so note() records activation width (`note_q8_in_`) without inflating transposed-scale scratch (`note_q8_sc_`).

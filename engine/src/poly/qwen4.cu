@@ -677,6 +677,96 @@ q4_gr_norm_kernel(float* r, const float* block_out,
     }
 }
 
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+__device__ __forceinline__ int8_t q4_q8p_quant_clamp(float v, float id) {
+    if (isnan(v)) return 0;
+    const float qf = fminf(fmaxf(rintf(v * id), -127.0f), 127.0f);
+    return static_cast<int8_t>(__float2int_rn(qf));
+}
+
+template <bool WRITE_PREV>
+__global__ void __launch_bounds__(256)
+q4_gr_norm_rs_q8_planes_kernel(float* r, const float* block_out, const float* prev_inject,
+                               const float* __restrict__ w_norm, float* rs, float* xn,
+                               int8_t* codes, float* scales,
+                               int hc, int rows, int64_t sc_ld, float eps) {
+    pdl_trigger();
+    pdl_wait();
+    __shared__ float part[8];
+    const int b = blockIdx.x;
+    const int t = b / hc;
+    const int c = b - t * hc;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int sub = lane >> 3;
+    const unsigned mask = 0xffu << (sub * 8);
+    const size_t row_off = ((size_t) t * (size_t) hc + (size_t) c) * 2048u;
+    const size_t w_off = (size_t) c * 2048u;
+
+    float4* r4 = reinterpret_cast<float4*>(r + row_off);
+    const float4* wn4 = reinterpret_cast<const float4*>(w_norm + w_off);
+    float4 v0 = r4[tid];
+    float4 v1 = r4[tid + 256];
+
+    if constexpr (WRITE_PREV) {
+        const float gw = 2.0f * q4_sigmoid(prev_inject[(size_t) t * (size_t) hc + (size_t) c] / float(hc));
+        const float4* bo4 = reinterpret_cast<const float4*>(block_out + (size_t) t * 2048u);
+        const float4 b0 = bo4[tid];
+        const float4 b1 = bo4[tid + 256];
+        v0.x = fmaf(b0.x, gw, v0.x); v0.y = fmaf(b0.y, gw, v0.y);
+        v0.z = fmaf(b0.z, gw, v0.z); v0.w = fmaf(b0.w, gw, v0.w);
+        v1.x = fmaf(b1.x, gw, v1.x); v1.y = fmaf(b1.y, gw, v1.y);
+        v1.z = fmaf(b1.z, gw, v1.z); v1.w = fmaf(b1.w, gw, v1.w);
+        r4[tid] = v0;
+        r4[tid + 256] = v1;
+    }
+
+    float ss = 0.0f;
+    ss = fmaf(v0.x, v0.x, ss); ss = fmaf(v0.y, v0.y, ss);
+    ss = fmaf(v0.z, v0.z, ss); ss = fmaf(v0.w, v0.w, ss);
+    ss = fmaf(v1.x, v1.x, ss); ss = fmaf(v1.y, v1.y, ss);
+    ss = fmaf(v1.z, v1.z, ss); ss = fmaf(v1.w, v1.w, ss);
+    const float total_ss = block_sum_256(ss, part);
+    const float inv = rsqrtf(total_ss / 2048.0f + eps);
+    if (rs && tid == 0) rs[b] = inv;
+
+    const float4 w0 = __ldg(wn4 + tid);
+    const float4 w1 = __ldg(wn4 + tid + 256);
+    const float4 x0 = make_float4(v0.x * inv * w0.x, v0.y * inv * w0.y, v0.z * inv * w0.z, v0.w * inv * w0.w);
+    const float4 x1 = make_float4(v1.x * inv * w1.x, v1.y * inv * w1.y, v1.z * inv * w1.z, v1.w * inv * w1.w);
+    if (xn) {
+        float4* xn4 = reinterpret_cast<float4*>(xn + row_off);
+        xn4[tid] = x0;
+        xn4[tid + 256] = x1;
+    }
+
+    // Matches prefill_q8::quantize_f32 (quantize_q8_planes_vec4_kernel) bit-for-bit:
+    //   codes[t, c*2048 + i], scales[(c*64 + kb) * sc_ld + t], zero-padded tail t in [rows, sc_ld).
+    auto emit_q8p = [&](float4 v, size_t code_off, int k_blk) {
+        float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+#pragma unroll
+        for (int o = 4; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(mask, amax, o));
+        const float d = amax > 0.0f ? amax * (1.0f / 127.0f) : 0.0f;
+        const float id = amax > 0.0f ? (127.0f / amax) : 0.0f;
+        const char4 q{q4_q8p_quant_clamp(v.x, id), q4_q8p_quant_clamp(v.y, id),
+                      q4_q8p_quant_clamp(v.z, id), q4_q8p_quant_clamp(v.w, id)};
+        *reinterpret_cast<char4*>(codes + code_off) = q;
+        if ((lane & 7) == 0) {
+            scales[static_cast<size_t>(k_blk) * static_cast<size_t>(sc_ld) + static_cast<size_t>(t)] = d;
+        }
+    };
+    emit_q8p(x0, row_off + static_cast<size_t>(tid) * 4u, c * 64 + (tid >> 3));
+    emit_q8p(x1, row_off + 1024u + static_cast<size_t>(tid) * 4u, c * 64 + 32 + (tid >> 3));
+
+    if (tid < 64) {
+        const size_t k_base = static_cast<size_t>(c * 64 + tid) * static_cast<size_t>(sc_ld);
+        for (int64_t rr = static_cast<int64_t>(rows) + static_cast<int64_t>(t); rr < sc_ld; rr += rows) {
+            scales[k_base + static_cast<size_t>(rr)] = 0.0f;
+        }
+    }
+}
+#endif
+
 __global__ void __launch_bounds__(256)
 q4_gr_write_kernel(float* r, const float* block_out,
                    const float* inject, int n_embd, int hc) {
@@ -7529,6 +7619,43 @@ void q4_gr_norm_rs_quant(float* r, const float* block_out, const float* prev_inj
                    (const float*) nullptr, w_norm, xn, (QB*) nullptr, (void*) nullptr, n_embd, hc, rows, eps, rs, 0);
     launched("q4_gr_norm_rs_quant");
 }
+
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+void q4_gr_norm_rs_q8_planes(float* r, const float* block_out, const float* prev_inject, const float* w_norm,
+                             float* rs, float* xn, void* q8_act, int n_embd, int hc, int rows, float eps,
+                             void* stream) {
+    if (rows <= 0) return;
+    if (n_embd != 2048 || hc <= 0 || !r || !w_norm || !q8_act) {
+        throw std::invalid_argument("q4_gr_norm_rs_q8_planes: requires n_embd == 2048, hc > 0, and non-null buffers");
+    }
+    if (block_out != nullptr && !prev_inject) {
+        throw std::invalid_argument("q4_gr_norm_rs_q8_planes: block_out requires prev_inject");
+    }
+    if (((reinterpret_cast<uintptr_t>(r) & 15u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(w_norm) & 15u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(q8_act) & 15u) != 0u) ||
+        (xn != nullptr && ((reinterpret_cast<uintptr_t>(xn) & 15u) != 0u)) ||
+        (block_out != nullptr && ((reinterpret_cast<uintptr_t>(block_out) & 15u) != 0u))) {
+        throw std::invalid_argument("q4_gr_norm_rs_q8_planes: requires 16-byte aligned pointers");
+    }
+    // Layout matches prefill_q8::act_scales / prefill_q8::act_scale_ld without adding a link dep on prefill_q8_gemm.cu.
+    const int64_t cols = static_cast<int64_t>(hc) * static_cast<int64_t>(n_embd);
+    const int64_t sc_ld = (static_cast<int64_t>(rows) + 127) & ~int64_t(127);
+    const size_t sc_off = (static_cast<size_t>(rows) * static_cast<size_t>(cols) + 15u) & ~size_t(15u);
+    int8_t* codes = static_cast<int8_t*>(q8_act);
+    float* scales = reinterpret_cast<float*>(static_cast<uint8_t*>(q8_act) + sc_off);
+    const dim3 grid(static_cast<unsigned>(rows * hc)), block(256);
+    if (block_out != nullptr) {
+        launch_pdl(q4_gr_norm_rs_q8_planes_kernel<true>, grid, block, 0, cs(stream),
+                   r, block_out, prev_inject, w_norm, rs, xn, codes, scales, hc, rows, sc_ld, eps);
+    } else {
+        launch_pdl(q4_gr_norm_rs_q8_planes_kernel<false>, grid, block, 0, cs(stream),
+                   r, (const float*) nullptr, (const float*) nullptr, w_norm, rs, xn, codes, scales, hc, rows, sc_ld,
+                   eps);
+    }
+    launched("q4_gr_norm_rs_q8_planes");
+}
+#endif
 
 void q4_gr_split_silu_quant(const float* lo_inj, float* lo, void* lo_xq, float* inject,
                             int hc_lr, int hc, int rows, void* stream, uint16_t* lo_bf16) {
