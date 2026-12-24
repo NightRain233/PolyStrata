@@ -52180,6 +52180,72 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_VMM_BIG_MIB",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/vmm_big_pool.hpp",
+     "line": 69,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "16",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly/cuda",
+   "note": "Big-handle size in MiB for the opt-in CUDA two-tier VMM pool when STRATA_POLY_VMM_BIG_POOL=1 (default 16, clamped to power-of-2 in [8, 64] and exact multiple of pg_).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_VMM_BIG_POOL",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/vmm_big_pool.hpp",
+     "line": 26,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly/cuda",
+   "note": "Opt-in CUDA two-tier VMM handle pool for --vram-pool: keeps 2 MiB handles for KV/index/tail mappings and uses larger handles (STRATA_POLY_VMM_BIG_MIB, default 16 MiB) for bulk slabs (arena, stage, prompt, work, carry) with batched cuMemSetAccess and zero-waste on-demand splitting (default OFF; =1 enables).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_WARMUP",
    "backends": [
     "hip"

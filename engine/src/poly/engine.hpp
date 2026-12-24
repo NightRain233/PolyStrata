@@ -2583,11 +2583,20 @@ protected:
     void vmm_unmap(Mapped& m, size_t bytes);
     void vmm_settle();
     void vmm_free(Mapped& m);
-    /// The pool (Options::vram_pool): handles of pg_ bytes, claimed once, that the maps take from and the unmaps give to.
+    /// The pool (Options::vram_pool): handles of pg_ bytes (plus optional pg_big_ bulk handles on CUDA), claimed once,
+    /// that the maps take from and the unmaps give to.
     void vpool_claim(size_t bytes);
     bool vpool_claim_to_budget(size_t margin, size_t limit, size_t& claimed);
-    bool vpool_release(size_t target_bytes, size_t* released_out = nullptr);
-    size_t vpool_bytes() const { return vpool_.size() * pg_; }
+    bool vpool_release(size_t target_bytes, size_t* released_out = nullptr, size_t max_bytes = SIZE_MAX);
+    bool vmm_is_bulk_region(const Mapped& m) const noexcept {
+        return &m == &arena_ || &m == &stage_map_ || &m == &prompt_map_ || &m == &work_map_ || &m == &carry_map_;
+    }
+    void vpool_push_handle(unsigned long long h, size_t n) {
+        if (pg_big_ > 0 && n == pg_big_) vpool_big_.push_back(h);
+        else vpool_.push_back(h);
+    }
+    bool vpool_split_one_big();
+    size_t vpool_bytes() const { return vpool_.size() * pg_ + vpool_big_.size() * pg_big_; }
     size_t kv_step_bytes() const;
     size_t total_kv_mapped_bytes() const;
     size_t pool_bytes_total() const;
@@ -3167,8 +3176,11 @@ protected:
     bool vram_physical_ = false; ///< --vram-physical: ignore the Windows DXGI budget; sizing reads NVML where it answers
     bool vram_physical_owned_ = false; ///< this Engine incremented vram_physical_owners() for process-global NVML reader
     size_t pg_ = 0;              ///< the pool's handle size
+    size_t pg_big_ = 0;          ///< opt-in CUDA bulk-slab handle size (0 = disabled; STRATA_POLY_VMM_BIG_POOL=1)
+    size_t vpool_small_reserve_ = 0;  ///< target small-handle bytes kept in vpool_ for KV/idx/tail mappings
     size_t pool_cap_bytes_ = 0;  ///< max pool budget at load for recovery after external pressure
-    std::vector<unsigned long long> vpool_;   ///< the pool's handles that are not mapped
+    std::vector<unsigned long long> vpool_;      ///< the pool's pg_ handles that are not mapped
+    std::vector<unsigned long long> vpool_big_;  ///< the pool's pg_big_ handles that are not mapped
     int device_ = 0;
     bool luid_valid_ = false;
     uint8_t luid_[8] = {};
