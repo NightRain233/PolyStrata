@@ -14,6 +14,7 @@
 #include "temp_mmap_buf.hpp"
 #include "win_direct_io.hpp"
 #include "win_read_ahead.hpp"
+#include "vmm_big_pool.hpp"
 #include "vram_kv_fallback.hpp"
 #include "vram_physical.hpp"
 #include "wddm_runtime_floor.hpp"
@@ -1843,6 +1844,8 @@ Engine::~Engine() {
     vmm_free(work_map_);
     for (unsigned long long h : vpool_) cuMemRelease(h);   // the pool goes back to the card with the engine
     vpool_.clear();
+    for (unsigned long long h : vpool_big_) cuMemRelease(h);
+    vpool_big_.clear();
     free_h_res();
     free_next_pin();
     if (vram_physical_owned_) {
@@ -2379,8 +2382,69 @@ void Engine::vpool_claim(size_t bytes) {
     prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
     prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
     prop.location.id = device_;
-    vpool_.reserve(vpool_.size() + bytes / pg_ + 1);
-    for (size_t got = 0; got + pg_ <= bytes; got += pg_) {
+    if (pg_big_ == 0) {
+        vpool_.reserve(vpool_.size() + bytes / pg_ + 1);
+        for (size_t got = 0; got + pg_ <= bytes; got += pg_) {
+            CUmemGenericAllocationHandle h = 0;
+            if (cuMemCreate(&h, pg_, &prop, 0) != CUDA_SUCCESS) {
+                (void) cudaGetLastError();
+                break;
+            }
+            vpool_.push_back(h);
+        }
+        return;
+    }
+    const VmmClaimSplit plan =
+        plan_vmm_pool_claim(bytes, vpool_.size() * pg_, vpool_small_reserve_, pg_, pg_big_);
+    vpool_.reserve(vpool_.size() + plan.n_small);
+    for (size_t i = 0; i < plan.n_small; ++i) {
+        CUmemGenericAllocationHandle h = 0;
+        if (cuMemCreate(&h, pg_, &prop, 0) != CUDA_SUCCESS) {
+            (void) cudaGetLastError();
+            return;
+        }
+        vpool_.push_back(h);
+    }
+    vpool_big_.reserve(vpool_big_.size() + plan.n_big);
+    size_t big_made = 0;
+    for (; big_made < plan.n_big; ++big_made) {
+        CUmemGenericAllocationHandle h = 0;
+        if (cuMemCreate(&h, pg_big_, &prop, 0) != CUDA_SUCCESS) {
+            (void) cudaGetLastError();
+            break;
+        }
+        vpool_big_.push_back(h);
+    }
+    if (big_made < plan.n_big) {
+        const size_t rem_small = (plan.n_big - big_made) * (pg_big_ / pg_);
+        vpool_.reserve(vpool_.size() + rem_small);
+        for (size_t i = 0; i < rem_small; ++i) {
+            CUmemGenericAllocationHandle h = 0;
+            if (cuMemCreate(&h, pg_, &prop, 0) != CUDA_SUCCESS) {
+                (void) cudaGetLastError();
+                break;
+            }
+            vpool_.push_back(h);
+        }
+    }
+}
+
+bool Engine::vpool_split_one_big() {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+    if (pg_big_ == 0 || pg_ == 0 || (pg_big_ % pg_) != 0 || vpool_big_.empty()) return false;
+    const size_t ratio = pg_big_ / pg_;
+    const CUmemGenericAllocationHandle big_h = (CUmemGenericAllocationHandle) vpool_big_.back();
+    vpool_big_.pop_back();
+    if (cuMemRelease(big_h) != CUDA_SUCCESS) {
+        (void) cudaGetLastError();
+        return !vpool_.empty();
+    }
+    CUmemAllocationProp prop = {};
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id = device_;
+    vpool_.reserve(vpool_.size() + ratio);
+    for (size_t i = 0; i < ratio; ++i) {
         CUmemGenericAllocationHandle h = 0;
         if (cuMemCreate(&h, pg_, &prop, 0) != CUDA_SUCCESS) {
             (void) cudaGetLastError();
@@ -2388,6 +2452,10 @@ void Engine::vpool_claim(size_t bytes) {
         }
         vpool_.push_back(h);
     }
+    return !vpool_.empty();
+#else
+    return false;
+#endif
 }
 
 // The pool sized by what the OS lets this process have, where the OS says (Windows: the video memory budget).  The
@@ -2446,10 +2514,11 @@ bool Engine::vpool_claim_to_budget(size_t margin, size_t limit, size_t& claimed)
         in.limit_bytes = limit;
         const size_t room = (size_t) compute_vpool_claim_step(in);
         if (room < pg_) break;
-        const size_t before = vpool_.size();
+        const size_t before_bytes = vpool_bytes();
         vpool_claim(room);
-        claimed += (vpool_.size() - before) * pg_;
-        if (vpool_.size() - before < room / pg_) break;   // the card had no more
+        const size_t got_bytes = vpool_bytes() - before_bytes;
+        claimed += got_bytes;
+        if (got_bytes + pg_ <= room) break;   // the card had no more
     }
     return true;
 }
@@ -2457,11 +2526,28 @@ bool Engine::vpool_claim_to_budget(size_t margin, size_t limit, size_t& claimed)
 bool Engine::vpool_release(size_t target_bytes, size_t* released_out) {
     size_t released = 0;
 #if !defined(STRATA_GPU_METAL)
-    while (!vpool_.empty() && released < target_bytes) {
-        const CUmemGenericAllocationHandle h = (CUmemGenericAllocationHandle) vpool_.back();
-        vpool_.pop_back();
-        cu_ck(cuMemRelease(h), "releasing VRAM");
-        released += pg_;
+    if (pg_big_ == 0) {
+        while (!vpool_.empty() && released < target_bytes) {
+            const CUmemGenericAllocationHandle h = (CUmemGenericAllocationHandle) vpool_.back();
+            vpool_.pop_back();
+            cu_ck(cuMemRelease(h), "releasing VRAM");
+            released += pg_;
+        }
+    } else {
+        const VmmReleasePlan plan =
+            plan_vmm_pool_release(target_bytes, vpool_.size(), vpool_big_.size(), pg_, pg_big_);
+        for (size_t i = 0; i < plan.n_big && !vpool_big_.empty(); ++i) {
+            const CUmemGenericAllocationHandle h = (CUmemGenericAllocationHandle) vpool_big_.back();
+            vpool_big_.pop_back();
+            cu_ck(cuMemRelease(h), "releasing VRAM");
+            released += pg_big_;
+        }
+        for (size_t i = 0; i < plan.n_small && !vpool_.empty(); ++i) {
+            const CUmemGenericAllocationHandle h = (CUmemGenericAllocationHandle) vpool_.back();
+            vpool_.pop_back();
+            cu_ck(cuMemRelease(h), "releasing VRAM");
+            released += pg_;
+        }
     }
 #else
     (void) target_bytes;
@@ -3307,6 +3393,127 @@ void Engine::vmm_settle() {
 
 // VRAM for the first `bytes` of m, in pieces of at most `piece` bytes.  Throws std::runtime_error.
 void Engine::vmm_map(Mapped& m, size_t bytes, size_t piece, const char* what) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+    if (pool_on_ && pg_big_ > 0) {
+        bytes = std::min(up_to(bytes, pg_), m.reserved);
+        if (m.mapped >= bytes) return;
+        CUmemAllocationProp prop = {};
+        prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+        prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        prop.location.id = device_;
+        CUmemAccessDesc access = {};
+        access.location = prop.location;
+        access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        const bool allow_big = vmm_is_bulk_region(m);
+        // arena_ is zeroed immediately by fill_expert_cache() / grow_cache(); stage_map_ is written before read.
+        const bool skip_zero = (&m == &stage_map_) || (&m == &arena_);
+
+        for (;;) {
+            const size_t start_mapped = m.mapped;
+            const size_t start_pieces = m.pieces.size();
+            auto rollback_new = [&]() {
+                while (m.pieces.size() > start_pieces) {
+                    const auto [ph, pn] = m.pieces.back();
+                    m.mapped -= pn;
+                    m.pieces.pop_back();
+                    cuMemUnmap(m.base + m.mapped, pn);
+                    vpool_push_handle(ph, pn);
+                }
+            };
+
+            size_t short_n = 0;
+            while (m.mapped < bytes) {
+                const size_t rem = bytes - m.mapped;
+                size_t n = 0;
+                CUmemGenericAllocationHandle h = 0;
+                if (allow_big && rem >= pg_big_ && !vpool_big_.empty()) {
+                    n = pg_big_;
+                    h = (CUmemGenericAllocationHandle) vpool_big_.back();
+                    vpool_big_.pop_back();
+                } else if (allow_big && rem >= pg_big_ && !pool_claimed_ && vpool_.empty()) {
+                    if (cuMemCreate(&h, pg_big_, &prop, 0) == CUDA_SUCCESS) {
+                        n = pg_big_;
+                    } else {
+                        (void) cudaGetLastError();
+                        n = std::min(rem, pg_);
+                        if (cuMemCreate(&h, n, &prop, 0) != CUDA_SUCCESS) {
+                            (void) cudaGetLastError();
+                            short_n = n;
+                            break;
+                        }
+                    }
+                } else {
+                    n = std::min(rem, pg_);
+                    if (!vpool_.empty()) {
+                        h = (CUmemGenericAllocationHandle) vpool_.back();
+                        vpool_.pop_back();
+                    } else if (!vpool_big_.empty() && vpool_split_one_big() && !vpool_.empty()) {
+                        h = (CUmemGenericAllocationHandle) vpool_.back();
+                        vpool_.pop_back();
+                    } else if (pool_claimed_) {
+                        short_n = n;
+                        break;
+                    } else if (cuMemCreate(&h, n, &prop, 0) != CUDA_SUCCESS) {
+                        (void) cudaGetLastError();
+                        short_n = n;
+                        break;
+                    }
+                }
+                const CUdeviceptr at = m.base + m.mapped;
+                const CUresult mapped = cuMemMap(at, n, 0, h, 0);
+                if (mapped != CUDA_SUCCESS) {
+                    vpool_push_handle(h, n);
+                    rollback_new();
+                    cu_ck(mapped, "mapping VRAM");
+                }
+                m.pieces.emplace_back(h, n);
+                m.mapped += n;
+            }
+
+            if (short_n > 0 && &m != &arena_) {
+                rollback_new();
+                throw std::runtime_error("no VRAM for " + std::string(what) + " (" + std::to_string(short_n >> 20) +
+                                         " MiB more)");
+            }
+
+            if (m.mapped > start_mapped) {
+                const CUresult acc = cuMemSetAccess(m.base + start_mapped, m.mapped - start_mapped, &access, 1);
+                if (acc != CUDA_SUCCESS) {
+                    const size_t failed_n = m.pieces.back().second;
+                    rollback_new();
+                    (void) cudaGetLastError();
+                    if (pool_claimed_ && vram_physical_ && vpool_bytes() > 0) {
+                        const size_t dead = vpool_bytes();
+                        size_t gave = 0;
+                        vpool_release(dead, &gave);
+                        if (!vpool_renewed_) {
+                            vpool_renewed_ = true;
+                            vpool_claim(gave);
+                            std::fprintf(stderr,
+                                         "strata-poly: --vram-physical: Windows would not map %zu MiB of the pool's "
+                                         "handles for %s; %zu MiB made again\n",
+                                         gave >> 20, what, vpool_bytes() >> 20);
+                            continue;
+                        }
+                        std::fprintf(stderr,
+                                     "strata-poly: --vram-physical: Windows gave no more VRAM for %s; %zu MiB of the "
+                                     "pool's unmapped handles given back\n",
+                                     what, gave >> 20);
+                    }
+                    throw std::runtime_error("no VRAM for " + std::string(what) + " (" +
+                                             std::to_string(failed_n >> 20) + " MiB more)");
+                }
+                if (!skip_zero) zero_vram((void*) (m.base + start_mapped), m.mapped - start_mapped);
+            }
+
+            if (short_n > 0) {
+                throw std::runtime_error("no VRAM for " + std::string(what) + " (" + std::to_string(short_n >> 20) +
+                                         " MiB more)");
+            }
+            return;
+        }
+    }
+#endif
     // With the pool a piece is one of its handles and comes from it, never from the card; a map it cannot serve
     // throws as a card that has no more VRAM does
     if (pool_on_) piece = pg_;
@@ -3690,7 +3897,7 @@ void Engine::vmm_unmap(Mapped& m, size_t bytes) {
         m.mapped -= n;
         m.pieces.pop_back();
         cu_ck(cuMemUnmap(m.base + m.mapped, n), "unmapping VRAM");
-        if (pool_on_) vpool_.push_back(h);   // kept: the next map of any region takes it
+        if (pool_on_) vpool_push_handle(h, n);   // kept: the next map of any region takes it
         else cu_ck(cuMemRelease(h), "unmapping VRAM");
     }
     if (pool_on_) return;   // nothing went back to the card, so there are no addresses to free for it either
@@ -10456,6 +10663,9 @@ void Engine::fill_expert_cache() {
             for (const Kv& k : q.kv) kv_total += k.reserved;
             for (const Kv& k : q.kv_lazy) kv_total += k.reserved;
         }
+        vpool_small_reserve_ = kv_total >= (size_t(512) << 20)
+                                   ? (size_t(512) << 20)
+                                   : std::min<size_t>(kv_total + (size_t(128) << 20), size_t(512) << 20);
         const size_t prompt_cap = prompt_lends_ ? prompt_bytes_ + work_bytes_ : 0;
         size_t limit = all + 256 + kv_total + prompt_cap + (size_t(512) << 20);
         if (stage_pool_bytes_ > 0) {
@@ -11995,9 +12205,9 @@ void Engine::resize_card_cache(int mib) {
                             }
                             const size_t limit_pool = vpool_bytes() + add_cap;
                             if (!vpool_claim_to_budget(target_reserve, limit_pool, claimed)) {
-                                const size_t before = vpool_.size();
+                                const size_t before_bytes = vpool_bytes();
                                 vpool_claim(add_cap);
-                                claimed = (vpool_.size() - before) * pg_;
+                                claimed = vpool_bytes() - before_bytes;
                             }
                             dxgi_reclaim_.note_alloc(claimed);
                         }
@@ -12254,7 +12464,7 @@ void Engine::resize_card_cache(int mib) {
         const size_t room_cap = cap_total > held_total ? cap_total - held_total : 0;
         const VpoolResizePlan plan =
             plan_vpool_resize(pre_unmap_snap, vram_physical_, target_reserve, pg_, room_cap);
-        if (plan.release_bytes > 0 && !vpool_.empty()) {
+        if (plan.release_bytes > 0 && vpool_bytes() > 0) {
             size_t rel = 0;
             vpool_release((size_t) std::min<uint64_t>(plan.release_bytes, (uint64_t) SIZE_MAX), &rel);
             dxgi_reclaim_.note_reclaim(pre_unmap_snap.dxgi_valid, pre_unmap_snap.dxgi_usage_bytes, rel);
@@ -12269,9 +12479,9 @@ void Engine::resize_card_cache(int mib) {
             size_t claimed = 0;
             const size_t limit_pool = vpool_bytes() + add_cap;
             if (!vpool_claim_to_budget(target_reserve, limit_pool, claimed)) {
-                const size_t before = vpool_.size();
+                const size_t before_bytes = vpool_bytes();
                 vpool_claim(add_cap);
-                claimed = (vpool_.size() - before) * pg_;
+                claimed = vpool_bytes() - before_bytes;
             }
             dxgi_reclaim_.note_alloc(claimed);
             if (claimed > 0) vram_limiter_.reset();
@@ -12516,7 +12726,7 @@ bool Engine::mind_card_vram(bool allow_grow, bool mid_gen) {
         const size_t had_arena_before = expert_cache_bytes();
         size_t released = 0;
         size_t kv_freed_direct = 0;
-        if (pool_on_ && target > 0 && !vpool_.empty()) {
+        if (pool_on_ && target > 0 && vpool_bytes() > 0) {
             size_t rel = 0;
             vpool_release(target, &rel);
             released += rel;
@@ -12527,7 +12737,7 @@ bool Engine::mind_card_vram(bool allow_grow, bool mid_gen) {
                pipeline_root().win_ == 0 && seqs_.size() > 1) {
             const size_t kv_freed = invoke_kv_reclaim_hook(need_arena, mid_gen ? -1 : bound_);
             if (kv_freed == 0) break;
-            if (pool_on_ && !vpool_.empty()) {
+            if (pool_on_ && vpool_bytes() > 0) {
                 size_t rel = 0;
                 vpool_release(need_arena, &rel);
                 released += rel;
@@ -12579,7 +12789,7 @@ bool Engine::mind_card_vram(bool allow_grow, bool mid_gen) {
             {
                 shrink_cache(need_arena);
             }
-            if (pool_on_ && expert_cache_bytes() < had && !vpool_.empty()) {
+            if (pool_on_ && expert_cache_bytes() < had && vpool_bytes() > 0) {
                 size_t rel = 0;
                 vpool_release(std::min(need_arena, had - expert_cache_bytes()), &rel);
                 released += rel;
@@ -15830,6 +16040,17 @@ void Engine::load(const Options& o) {
             vram_physical_reader().store(nullptr, std::memory_order_relaxed);
     }
     if (pool_on_) pg_ = up_to(size_t(2) << 20, grain_);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+    if (pool_on_) {
+        pg_big_ = vmm_big_pool_size_bytes(pg_);
+        if (pg_big_ > 0) {
+            std::fprintf(stderr,
+                         "strata-poly: STRATA_POLY_VMM_BIG_POOL=1: two-tier VMM pool active "
+                         "(small=%zu MiB, big=%zu MiB, batched cuMemSetAccess)\n",
+                         pg_ >> 20, pg_big_ >> 20);
+        }
+    }
+#endif
 
     // the token table stays in the file, a row a token, and embed() reads a row in whatever type it has
     const TensorInfo* te = gg_->find("token_embd.weight");
