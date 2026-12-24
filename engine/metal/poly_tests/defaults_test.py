@@ -504,34 +504,46 @@ with tempfile.TemporaryDirectory() as tmp:
         assert res.returncode == expect_rc, (options, res.returncode, res.stderr)
         return res.stdout, res.stderr
 
-    # 1) All-cached default: must NOT trigger auto --window 2
+    # 1) All-cached default: must NOT trigger partial-cache auto --window
     _, e_win_all = run_win()
-    assert 'auto --window 2' not in e_win_all, e_win_all
+    assert 'partial-cache Metal unified memory: auto --window' not in e_win_all, e_win_all
 
-    # 2) Forced partial-cache (STRATA_GPU_EXPERTS=2 out of 12): triggers auto --window 2
+    # 2) Forced partial-cache (STRATA_GPU_EXPERTS=2 out of 12):
+    #    apple9-m4-16g under STRATA_METAL_AUTOTUNE defaults to auto --window 3 (tier default), with rollback to 2 via
+    #    STRATA_METAL_AUTOTUNE=0 or STRATA_METAL_PARTIAL_AUTO_WINDOW=0; non-M4 tiers default directly to auto --window 2.
     part2_env = dict(os.environ, STRATA_GPU_EXPERTS='2')
     _, e_win_part = run_win(env=part2_env)
-    assert 'partial-cache Metal unified memory: auto --window 2' in e_win_part, e_win_part
+    auto2 = 'partial-cache Metal unified memory: auto --window 2 (override with --window N or STRATA_AUTO_WINDOW=0)'
+    is_m4_tier = 'profile=apple9-m4-16g' in e_win_part
+    if is_m4_tier:
+        assert 'partial-cache Metal unified memory: auto --window 3' in e_win_part, e_win_part
+        assert '--partial-window' not in e_win_part, e_win_part
+        _, e_win_at0 = run_win(env=dict(part2_env, STRATA_METAL_AUTOTUNE='0'))
+        assert auto2 in e_win_at0 and '--partial-window' not in e_win_at0, e_win_at0
+        _, e_win_pw0 = run_win(env=dict(part2_env, STRATA_METAL_PARTIAL_AUTO_WINDOW='0'))
+        assert auto2 in e_win_pw0 and '--partial-window' not in e_win_pw0, e_win_pw0
+    else:
+        assert 'partial-cache Metal unified memory: auto --window 2' in e_win_part, e_win_part
 
-    # 3) STRATA_AUTO_WINDOW=0 / off / false disables auto --window 2; invalid value errors cleanly
+    # 3) STRATA_AUTO_WINDOW=0 / off / false disables partial-cache auto --window; invalid value errors cleanly
     for off_val in ('0', 'off', 'FALSE'):
         _, e_win_off = run_win(env=dict(part2_env, STRATA_AUTO_WINDOW=off_val))
-        assert 'auto --window 2' not in e_win_off, (off_val, e_win_off)
+        assert 'partial-cache Metal unified memory: auto --window' not in e_win_off, (off_val, e_win_off)
     _, e_win_bad = run_win(env=dict(part2_env, STRATA_AUTO_WINDOW='maybe'), expect_rc=1)
     assert 'invalid STRATA_AUTO_WINDOW' in e_win_bad, e_win_bad
 
-    # 4) Explicit --window 4 overrides auto --window 2
+    # 4) Explicit --window 4 overrides partial-cache auto --window
     _, e_win_exp = run_win('--window', '4', env=part2_env)
-    assert 'auto --window 2' not in e_win_exp, e_win_exp
+    assert 'partial-cache Metal unified memory: auto --window' not in e_win_exp, e_win_exp
 
     # 4b) --partial-window N (opt-in, wide_cap.hpp): partial-cache Metal takes a window of N in place of the auto 2
-    auto2 = 'partial-cache Metal unified memory: auto --window 2 (override with --window N or STRATA_AUTO_WINDOW=0)'
-    assert auto2 in e_win_part and '--partial-window' not in e_win_part, e_win_part
+    if not is_m4_tier:
+        assert auto2 in e_win_part and '--partial-window' not in e_win_part, e_win_part
     _, e_pw2 = run_win('--partial-window', '2', env=part2_env)   # 2 is the auto window: no change
     assert auto2 in e_pw2 and '--partial-window' not in e_pw2, e_pw2
     for n in ('4', '8'):
         _, e_pw = run_win('--partial-window', n, env=part2_env)
-        assert f'auto --window {n} (--partial-window;' in e_pw and 'auto --window 2' not in e_pw, (n, e_pw)
+        assert f'auto --window {n} (--partial-window;' in e_pw and 'auto --window 2' not in e_pw and 'auto --window 3' not in e_pw, (n, e_pw)
         assert '--partial-window: 3 snapshots' in e_pw and 'MiB against --window 2' in e_pw, (n, e_pw)
     _, e_pw_fp16 = run_win('--partial-window', '4', '--snap-dtype', 'fp16', env=part2_env)
     assert '--partial-window: 3 snapshots' in e_pw_fp16 and 'halves them' not in e_pw_fp16, e_pw_fp16

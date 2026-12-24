@@ -2009,13 +2009,12 @@ bool Engine::metal_scratch_shrink_enabled(bool* explicit_on) noexcept {
 
 int Engine::metal_short_read_no_stage_max() const noexcept {
     if (metal_short_read_no_stage_max_env_ >= 0) return metal_short_read_no_stage_max_env_;
-    return 0;
+    return metal_detail::metal_tier_defaults_now().short_read_no_stage_max;
 }
 
 bool Engine::metal_scratch_sized_regrow_enabled() const noexcept {
-    if (metal_scratch_sized_regrow_env_ == 0) return false;
-    if (metal_scratch_sized_regrow_env_ > 0) return true;
-    return false;
+    if (metal_scratch_sized_regrow_env_ >= 0) return metal_scratch_sized_regrow_env_ > 0;
+    return metal_detail::metal_tier_defaults_now().scratch_sized_regrow;
 }
 
 int Engine::metal_scratch_target_rows(int need_rows) const noexcept {
@@ -5664,7 +5663,8 @@ bool Engine::metal_end_read_reseed_enabled() const noexcept {
 
 bool Engine::metal_end_read_swap_reclaim_enabled() const noexcept {
     const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_END_READ_SWAP_RECLAIM");
-    return metal_end_read_swap_reclaim_enabled_calc(opt_.metal_balanced, all_cached(), env);
+    const int eff = (env >= 0) ? env : (metal_detail::metal_tier_defaults_now().end_read_swap_reclaim ? 1 : 0);
+    return metal_end_read_swap_reclaim_enabled_calc(opt_.metal_balanced, all_cached(), eff);
 }
 
 bool Engine::metal_pool_reseed_inplace_enabled() const noexcept {
@@ -16935,11 +16935,14 @@ void Engine::load(const Options& o) {
         opt_.window = (!has_recurrent || snaps_spread()) ? 8 : 4;
 #if defined(STRATA_GPU_METAL)
         if (auto_window && has_recurrent && metal_predict_partial_cache()) {
-            const int partial_cap_env = (opt_.partial_window == 0)
-                ? parse_metal_partial_auto_window_env(std::getenv("STRATA_METAL_PARTIAL_AUTO_WINDOW"))
+            const char* raw_pw = std::getenv("STRATA_METAL_PARTIAL_AUTO_WINDOW");
+            const bool pw_env_set = (raw_pw && *raw_pw);
+            const int partial_cap_req = (opt_.partial_window == 0)
+                ? (pw_env_set ? parse_metal_partial_auto_window_env(raw_pw)
+                              : metal_detail::metal_tier_defaults_now().partial_auto_window)
                 : 0;
             const int resolved_cap = resolve_metal_partial_auto_window_cap(
-                partial_cap_env, metal_detail::hw_topo().is_apple10, /*partial_cache=*/true);
+                partial_cap_req, metal_detail::hw_topo().is_apple10, /*partial_cache=*/true);
             const int next_w = metal_auto_window(opt_.window, has_recurrent, true, auto_window, resolved_cap);
             const int wide_w = partial_window(opt_.window, next_w, snaps_spread(), opt_.partial_window, kSnapPlaces);
             if (wide_w != next_w) {
@@ -16949,20 +16952,27 @@ void Engine::load(const Options& o) {
                              "strata-poly: partial-cache Metal unified memory: auto --window %d (--partial-window; "
                              "the draft block's guesses start at 2 tokens and widen while they are right)\n",
                              opt_.window);
-            } else if (partial_cap_env > 0) {
+            } else if (pw_env_set && partial_cap_req > 0) {
                 opt_.window = next_w;
-                if (partial_cap_env > resolved_cap) {
+                if (partial_cap_req > resolved_cap) {
                     std::fprintf(stderr,
                                  "strata-poly: partial-cache Metal unified memory: auto --window %d "
                                  "(STRATA_METAL_PARTIAL_AUTO_WINDOW=%d clamped to %d on Apple9 partial-cache; "
                                  "override with --window N or STRATA_AUTO_WINDOW=0)\n",
-                                 opt_.window, partial_cap_env, resolved_cap);
+                                 opt_.window, partial_cap_req, resolved_cap);
                 } else {
                     std::fprintf(stderr,
                                  "strata-poly: partial-cache Metal unified memory: auto --window %d "
                                  "(STRATA_METAL_PARTIAL_AUTO_WINDOW=%d; override with --window N or STRATA_AUTO_WINDOW=0)\n",
-                                 opt_.window, partial_cap_env);
+                                 opt_.window, partial_cap_req);
                 }
+            } else if (!pw_env_set && partial_cap_req > 0) {
+                opt_.window = next_w;
+                std::fprintf(stderr,
+                             "strata-poly: partial-cache Metal unified memory: auto --window %d "
+                             "(tier default; override with --window N, STRATA_METAL_PARTIAL_AUTO_WINDOW=0, or "
+                             "STRATA_METAL_AUTOTUNE=0)\n",
+                             opt_.window);
             } else if (next_w != opt_.window) {
                 opt_.window = next_w;
                 std::fprintf(stderr,
@@ -23951,13 +23961,17 @@ bool Engine::metal_bell_direct_enabled() noexcept {
 }
 
 bool Engine::metal_bell_card_rows_enabled() noexcept {
-    const char* v = std::getenv("STRATA_METAL_BELL_CARD_ROWS");
-    return v && std::strcmp(v, "1") == 0;
+    if (const char* v = std::getenv("STRATA_METAL_BELL_CARD_ROWS"); v && *v) {
+        return std::strcmp(v, "1") == 0;
+    }
+    return metal_detail::metal_tier_defaults_now().bell_card_rows;
 }
 
 bool Engine::metal_step_bell_enabled() noexcept {
-    const char* v = std::getenv("STRATA_METAL_STEP_BELL");
-    return v && std::strcmp(v, "1") == 0;
+    if (const char* v = std::getenv("STRATA_METAL_STEP_BELL"); v && *v) {
+        return std::strcmp(v, "1") == 0;
+    }
+    return metal_detail::metal_tier_defaults_now().step_bell;
 }
 
 bool Engine::metal_bell_direct(int n, const int* seqs, int n_seqs, int tokens_per_seq,

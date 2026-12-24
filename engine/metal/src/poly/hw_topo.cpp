@@ -285,6 +285,20 @@ MetalTierDefaults metal_tier_defaults(const MetalHwTopo& topo, bool autotune) no
         d.skip_unused_mmq = true;
         d.qsa_topk_part_release = true;
         d.qsa_topk_decode_par = true;
+        if (is_apple9_m4_tier(topo)) {
+            d.end_read_swap_reclaim = true;
+            d.bell_card_rows = true;
+            d.kv_cold_io_threads = 24;
+            d.qsa_hk_qkv_overlap = true;
+            d.short_read_no_stage_max = 31;
+            d.scratch_sized_regrow = true;
+            d.stream_warmup_rounds = 4;
+            d.partial_auto_window = 3;
+            d.step_bell = true;
+            d.radix_tail_mark = true;
+            d.df2_q4 = true;
+            d.df2_cb_q4 = true;
+        }
         return d;
     }
 

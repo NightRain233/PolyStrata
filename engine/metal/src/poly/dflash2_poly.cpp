@@ -5694,18 +5694,27 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
 
     WeightQuant wq = opts.quant;
     if (wq == WeightQuant::kAuto) {
-        wq = WeightQuant::kQ8_0;
         if (const char* e = std::getenv("STRATA_POLY_DF2_QUANT"); e && *e) {
+            wq = WeightQuant::kQ8_0;
             if (std::strcmp(e, "bf16") == 0 || std::strcmp(e, "BF16") == 0) wq = WeightQuant::kBF16;
             else if (std::strcmp(e, "q8_0") == 0 || std::strcmp(e, "Q8_0") == 0 || std::strcmp(e, "q8") == 0)
                 wq = WeightQuant::kQ8_0;
             else if (std::strcmp(e, "q4_0") == 0 || std::strcmp(e, "Q4_0") == 0 || std::strcmp(e, "q4") == 0)
                 wq = WeightQuant::kQ4_0;
+        } else {
+            wq = metal_detail::metal_tier_defaults_now().df2_q4 ? WeightQuant::kQ4_0 : WeightQuant::kQ8_0;
         }
     }
     impl_->wquant = wq;
-    impl_->cb_q4 = opts.codebook_q4;
-    if (const char* e = std::getenv("STRATA_POLY_DF2_CB_Q4"); e && *e) impl_->cb_q4 = (e[0] == '1');
+    {
+        const int cb_env = metal_detail::parse_optional_bool_env("STRATA_POLY_DF2_CB_Q4");
+        if (cb_env >= 0) {
+            impl_->cb_q4 = (cb_env != 0);
+        } else {
+            impl_->cb_q4 = opts.codebook_q4 ||
+                           (opts.quant == WeightQuant::kAuto && metal_detail::metal_tier_defaults_now().df2_cb_q4);
+        }
+    }
 
     SafeTensorsFile st;
     if (!st.open(st_path, err)) return false;
