@@ -1563,6 +1563,38 @@ int test_df2_opt_select_fast_parity(g::Stream s, std::mt19937& rng) {
         ++bad;
     }
 
+    // Fail-closed kernel selection: fast kernel only when flag=1 AND extended args a.n[4..7] are all 0.
+    {
+        auto expect_kname = [&](bool q4, int n4, int n5, int n6, int n7, const char* want, const char* msg) {
+            const char* got = md::df2_select_tree16_kernel_name(q4, n4, n5, n6, n7);
+            if (!got || std::strcmp(got, want) != 0) {
+                std::printf("FAIL df2_opt_select_fast (%s): got=%s want=%s\n", msg, got ? got : "<null>", want);
+                ++bad;
+            }
+        };
+        md::df2_select_fast_set_override(0);
+        expect_kname(false, 0, 0, 0, 0, "df2_select_tree16_bf16", "off_bf16");
+        expect_kname(true,  0, 0, 0, 0, "df2_select_tree16_q4",   "off_q4");
+
+        md::df2_select_fast_set_override(1);
+        expect_kname(false, 0, 0, 0, 0, "df2_select_tree16_fast_bf16", "on_uniform_bf16");
+        expect_kname(true,  0, 0, 0, 0, "df2_select_tree16_fast_q4",   "on_uniform_q4");
+
+        const int ext_cases[][4] = {
+            {4, 0, 0, 0},
+            {0, 2, 0, 0},
+            {0, 0, 1, 0},
+            {0, 0, 0, 750},
+            {4, 2, 2, 800},
+            {-1, 0, 0, 0},
+        };
+        for (const auto& ec : ext_cases) {
+            expect_kname(false, ec[0], ec[1], ec[2], ec[3], "df2_select_tree16_bf16", "on_ext_fail_closed_bf16");
+            expect_kname(true,  ec[0], ec[1], ec[2], ec[3], "df2_select_tree16_q4",   "on_ext_fail_closed_q4");
+        }
+        md::df2_select_fast_set_override(0);
+    }
+
     constexpr int kV = 256;
     constexpr int kRank = 256;
     constexpr int kRows = 7;
