@@ -22972,6 +22972,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_BELL_CARD_ROWS",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 22117,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "poly/metal",
+   "note": "1: enables separating the token-row buf_rows_ check from the routed expert-job card_rows() check in Metal Engine::bell_on(n) so shrunk decode scratch does not drop multi-row decode steps off the Metal doorbell (default OFF; engine/src/poly/engine.cpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_BELL_CHUNK",
    "backends": [
     "metal"

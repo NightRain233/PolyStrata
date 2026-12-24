@@ -23885,6 +23885,11 @@ bool Engine::metal_bell_direct_enabled() noexcept {
     return !(v && std::strcmp(v, "0") == 0);
 }
 
+bool Engine::metal_bell_card_rows_enabled() noexcept {
+    const char* v = std::getenv("STRATA_METAL_BELL_CARD_ROWS");
+    return v && std::strcmp(v, "1") == 0;
+}
+
 bool Engine::metal_bell_direct(int n, const int* seqs, int n_seqs, int tokens_per_seq,
                                const std::function<void(Layer&, int)>& head,
                                const std::function<void(Layer&, int)>& tail, const std::function<void()>& last) {
@@ -23999,7 +24004,8 @@ bool Engine::bell_on(int n) const {
            !all_cached() && !rows_of_ && !split_ && !block_pass_ && !opt_.dump &&
            ((opt_.cache_bias <= 0.f && opt_.consensus_bias <= 0.f) || card_cache_bias()) &&
            n >= 1 && n <= kMetalBellMaxRows && n < kStageRows &&
-           bell_jobs_fit(n, n_used_, std::min(card_rows(), buf_rows_), kMetalBellMaxJobs);
+           metal_bell_jobs_fit(n, n_used_, card_rows(), buf_rows_, kMetalBellMaxJobs,
+                               metal_bell_card_rows_enabled());
 #elif defined(STRATA_GPU_SYCL)
     (void) n;
     return false;

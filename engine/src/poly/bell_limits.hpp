@@ -11,6 +11,19 @@ constexpr bool bell_jobs_fit(int rows, int used, int card_rows, int job_cap) {
     return rows > 0 && used > 0 && jobs <= card_rows && jobs <= job_cap;
 }
 
+// Metal doorbell capacity: per-token scratch holds buf_rows tokens while
+// Engine::d_ holds card_rows routed expert products. When use_card_rows is
+// false, preserves the legacy min(card_rows, buf_rows) bound.
+constexpr bool metal_bell_jobs_fit(int rows, int used, int card_rows, int buf_rows,
+                                   int job_cap, bool use_card_rows) {
+    if (rows <= 0 || used <= 0 || card_rows <= 0 || buf_rows <= 0 || job_cap <= 0) return false;
+    if (!use_card_rows) {
+        const int lim = card_rows < buf_rows ? card_rows : buf_rows;
+        return bell_jobs_fit(rows, used, lim, job_cap);
+    }
+    return rows <= buf_rows && bell_jobs_fit(rows, used, card_rows, job_cap);
+}
+
 // A verify window shares its best rank for each expert. Unrelated sequences
 // have independent deadlines even when two of them miss the same expert.
 #if defined(__CUDACC__) || defined(__HIPCC__)
