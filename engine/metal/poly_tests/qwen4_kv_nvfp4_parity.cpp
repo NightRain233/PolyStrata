@@ -2970,6 +2970,258 @@ int bench_cow_gate0(g::Stream s) {
     return bad;
 }
 
+int test_cow_v3_par_and_score_single_dispatch(g::Stream s) {
+    namespace md = strata::poly::metal_detail;
+    std::printf("[7/7] CoW V3 is_single_dispatch race fix + 2-phase ParallelScope + score_pool single-dispatch\n");
+    int bad = 0;
+
+    // 1) q4_qsa_score_pool_is_single_dispatch boundary matrix
+    {
+        auto chk = [&](int rows, int max_blocks, bool has_pfx, bool fp16_pool, bool expect) {
+            const bool got = p::q4_qsa_score_pool_is_single_dispatch(rows, max_blocks, has_pfx, fp16_pool);
+            if (got != expect) {
+                std::printf("  FAIL score_pool_is_single_dispatch(r=%d mb=%d pfx=%d f16=%d): got=%d expect=%d\n",
+                            rows, max_blocks, int(has_pfx), int(fp16_pool), int(got), int(expect));
+                ++bad;
+            }
+        };
+        chk(25, 1024, true, true, true);
+        chk(31, 1024, true, false, true);
+        chk(32, 63, true, true, true);
+        chk(32, 64, true, true, false);
+        chk(64, 1024, true, true, false);
+        chk(32, 64, false, true, true);
+        chk(32, 64, false, false, false);
+        chk(0, 1024, true, true, true);
+    }
+
+    // 2) ParallelScope q4_qsa_score_f16 with has_pfx=true, rows=25 across 8 distinct sequences
+    {
+        constexpr int kSeqs = 8;
+        constexpr int kRows = 25;
+        constexpr int kPfxBlocks = 192;
+        constexpr int kSfxBlocks = 64;
+        constexpr int kMaxBlocks = kPfxBlocks + kSfxBlocks;
+        constexpr int kIdxHeads = 4;
+        constexpr int kIdxDim = 128;
+        constexpr int kIdxBlock = 4;
+        constexpr int64_t kPos = int64_t(kPfxBlocks) * kIdxBlock;
+
+        std::mt19937 rng(424201u);
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+        auto to_f16 = [](float x) -> uint16_t {
+            _Float16 h = static_cast<_Float16>(x);
+            uint16_t bits = 0;
+            std::memcpy(&bits, &h, 2);
+            return bits;
+        };
+
+        std::vector<uint16_t> hPfxPool(size_t(kPfxBlocks) * kIdxDim);
+        for (uint16_t& v : hPfxPool) v = to_f16(dist(rng));
+        Buffer dPfxPool(hPfxPool.size() * sizeof(uint16_t));
+        dPfxPool.put(hPfxPool.data(), hPfxPool.size() * sizeof(uint16_t));
+
+        std::vector<std::unique_ptr<Buffer>> dIq(kSeqs), dSfxPool(kSeqs);
+        for (int i = 0; i < kSeqs; ++i) {
+            std::vector<float> hIq(size_t(kRows) * kIdxHeads * kIdxDim);
+            for (float& v : hIq) v = dist(rng) * (0.5f + 0.1f * float(i));
+            dIq[i] = std::make_unique<Buffer>(hIq);
+            std::vector<uint16_t> hSfx(size_t(kSfxBlocks) * kIdxDim);
+            for (uint16_t& v : hSfx) v = to_f16(dist(rng) * (0.7f + 0.15f * float(i)));
+            dSfxPool[i] = std::make_unique<Buffer>(hSfx.size() * sizeof(uint16_t));
+            dSfxPool[i]->put(hSfx.data(), hSfx.size() * sizeof(uint16_t));
+        }
+
+        const size_t per_sc = size_t(kRows) * size_t(kMaxBlocks);
+        Buffer dScRef(size_t(kSeqs) * per_sc * sizeof(float));
+        Buffer dScPar(size_t(kSeqs) * per_sc * sizeof(float));
+
+        p::QsaKv2Seg seg{};
+        seg.idx_pool = dPfxPool.ptr;
+        seg.pfx_blocks = kPfxBlocks;
+
+        for (int i = 0; i < kSeqs; ++i) {
+            p::q4_qsa_score_f16(dIq[i]->as(), dSfxPool[i]->as<uint16_t>(),
+                                dScRef.as() + size_t(i) * per_sc, kMaxBlocks, kMaxBlocks,
+                                kIdxHeads, kIdxDim, kIdxBlock, kPos, kRows, s, nullptr, &seg);
+        }
+        {
+            g::metal::ParallelScope par(s, true);
+            for (int i = 0; i < kSeqs; ++i) {
+                p::q4_qsa_score_f16(dIq[i]->as(), dSfxPool[i]->as<uint16_t>(),
+                                    dScPar.as() + size_t(i) * per_sc, kMaxBlocks, kMaxBlocks,
+                                    kIdxHeads, kIdxDim, kIdxBlock, kPos, kRows, s, nullptr, &seg);
+            }
+        }
+        ck(g::stream_synchronize(s));
+        bad += compare_f32_zero_ulp(dScPar.read(size_t(kSeqs) * per_sc),
+                                    dScRef.read(size_t(kSeqs) * per_sc),
+                                    "score_pool_f16 CoW r=25 ParallelScope vs serial");
+    }
+
+    // 3) is_single_dispatch safety fix + v3_can_par gating + 2-phase ParallelScope CoW V3 parity
+    struct OverrideGuard {
+        ~OverrideGuard() {
+            md::set_qsa_v3_cow_for_test(-1);
+            md::set_pack_head_cow_par_for_test(-1);
+            md::set_qsa_prefill_v3_for_test(-1);
+            md::set_qsa_prefill_v3_fast_for_test(-1);
+        }
+    } ov_guard;
+
+    constexpr int kDim = 256;
+    constexpr int kHead = 16;
+    constexpr int kKv = 2;
+    constexpr int kRows = 25;
+
+    md::set_qsa_prefill_v3_for_test(1);
+    md::set_qsa_v3_cow_for_test(0);
+    md::set_pack_head_cow_par_for_test(0);
+    if (!p::q4_qsa_attend_nvfp4_is_single_dispatch(kDim, kHead, kKv, kRows, /*has_cow=*/true)) {
+        std::printf("  FAIL is_single_dispatch(has_cow=true, v3_cow=0) expected true\n");
+        ++bad;
+    }
+    if (p::q4_qsa_attend_nvfp4_v3_can_par(kDim, kHead, kKv, kRows, /*has_cow=*/true)) {
+        std::printf("  FAIL v3_can_par(has_cow=true, v3_cow=0, par=0) expected false\n");
+        ++bad;
+    }
+
+    md::set_qsa_v3_cow_for_test(1);
+    md::set_pack_head_cow_par_for_test(0);
+    const bool v3_cow_par_off = p::q4_qsa_attend_nvfp4_v3_can_par(kDim, kHead, kKv, kRows, /*has_cow=*/true);
+    if (v3_cow_par_off) {
+        std::printf("  FAIL v3_can_par(has_cow=true, v3_cow=1, par=0) must be false (Default-OFF)\n");
+        ++bad;
+    }
+    if (md::q4_pack_head_cow_par_max_calls() != 16) {
+        std::printf("  FAIL pack_head_cow_par_max_calls(par=0) expected 16 got %d\n",
+                    md::q4_pack_head_cow_par_max_calls());
+        ++bad;
+    }
+
+    md::set_pack_head_cow_par_for_test(1);
+    if (md::q4_pack_head_cow_par_max_calls() != 32) {
+        std::printf("  FAIL pack_head_cow_par_max_calls(par=1) expected 32 got %d\n",
+                    md::q4_pack_head_cow_par_max_calls());
+        ++bad;
+    }
+    const bool v3_cow_par_on = p::q4_qsa_attend_nvfp4_v3_can_par(kDim, kHead, kKv, kRows, /*has_cow=*/true);
+    const bool single_with_v3_cow = p::q4_qsa_attend_nvfp4_is_single_dispatch(kDim, kHead, kKv, kRows, /*has_cow=*/true);
+    if (v3_cow_par_on && single_with_v3_cow) {
+        std::printf("  FAIL is_single_dispatch(has_cow=true, v3_cow=1) returned true while V3 CoW active (qh race!)\n");
+        ++bad;
+    }
+
+    if (!v3_cow_par_on) {
+        std::printf("  SKIP CoW V3 2-phase ParallelScope GPU parity (Metal4Mpp V3 CoW not ready on this GPU)\n");
+        return bad;
+    }
+
+    // Run 8 concurrent sequences with completely distinct Q, suffix KV, and sel_ids sharing a common NVFP4 prefix!
+    constexpr int kSeqs = 8;
+    constexpr int kPfxLen = 128;
+    constexpr int kSfxLen = 64;
+    constexpr int kSelCap = 128;
+    const float scale = 1.0f / std::sqrt(float(kDim));
+    const size_t row_kv_f = size_t(kKv) * size_t(kDim);
+    const size_t row_nv4_b = p::kv_nvfp4_bytes_per_row(kKv, kDim);
+
+    std::mt19937 rng(987654u);
+    std::uniform_real_distribution<float> dist(-0.8f, 0.8f);
+
+    // Shared prefix KV
+    std::vector<float> hKpfx(size_t(kPfxLen) * row_kv_f), hVpfx(size_t(kPfxLen) * row_kv_f);
+    for (float& v : hKpfx) v = dist(rng);
+    for (float& v : hVpfx) v = dist(rng);
+    Buffer dKpfxF(hKpfx), dVpfxF(hVpfx);
+    Buffer dKpfx(size_t(kPfxLen) * row_nv4_b), dVpfx(size_t(kPfxLen) * row_nv4_b);
+    p::q4_kv_store_nvfp4(dKpfxF.as(), dVpfxF.as(), dKpfx.as<uint8_t>(), dVpfx.as<uint8_t>(),
+                         kKv, kDim, 0, kPfxLen, s, 0, 0);
+
+    std::vector<std::unique_ptr<Buffer>> dQ(kSeqs), dKsfx(kSeqs), dVsfx(kSeqs), dIds(kSeqs), dCnt(kSeqs);
+    std::vector<std::unique_ptr<Buffer>> dOutRef(kSeqs), dOutPar(kSeqs);
+    const size_t q_floats = size_t(kRows) * size_t(kHead) * size_t(kDim);
+
+    for (int i = 0; i < kSeqs; ++i) {
+        std::vector<float> hQ(q_floats);
+        // Deliberately give each sequence distinct amplitude & sign bias to expose any qh overwrite race immediately.
+        const float bias = (i & 1) ? (0.35f * float(i + 1)) : (-0.30f * float(i + 1));
+        for (float& v : hQ) v = dist(rng) + bias;
+        dQ[i] = std::make_unique<Buffer>(hQ);
+
+        std::vector<float> hKs(size_t(kSfxLen) * row_kv_f), hVs(size_t(kSfxLen) * row_kv_f);
+        for (float& v : hKs) v = dist(rng) * (0.6f + 0.12f * float(i));
+        for (float& v : hVs) v = dist(rng) * (0.6f + 0.12f * float(i));
+        Buffer dKsF(hKs), dVsF(hVs);
+        dKsfx[i] = std::make_unique<Buffer>(size_t(kSfxLen) * row_nv4_b);
+        dVsfx[i] = std::make_unique<Buffer>(size_t(kSfxLen) * row_nv4_b);
+        p::q4_kv_store_nvfp4(dKsF.as(), dVsF.as(), dKsfx[i]->as<uint8_t>(), dVsfx[i]->as<uint8_t>(),
+                             kKv, kDim, kPfxLen, kSfxLen, s, 0, kPfxLen);
+
+        std::vector<int32_t> hIds(size_t(kRows) * kSelCap, 0);
+        std::vector<int32_t> hCnt(size_t(kRows), 0);
+        for (int r = 0; r < kRows; ++r) {
+            const int cnt = std::min(kSelCap, 64 + ((i * 7 + r * 3) % (kSelCap - 63)));
+            hCnt[size_t(r)] = cnt;
+            // Mix prefix (< kPfxLen) and suffix (>= kPfxLen) cells in sorted order
+            const int n_sfx = std::min(kSfxLen, 16 + ((i + r) % 24));
+            const int n_pfx = cnt - n_sfx;
+            int idx = 0;
+            for (int j = 0; j < n_pfx; ++j) hIds[size_t(r) * kSelCap + size_t(idx++)] = (j * kPfxLen) / n_pfx;
+            for (int j = 0; j < n_sfx; ++j) hIds[size_t(r) * kSelCap + size_t(idx++)] = kPfxLen + j;
+        }
+        dIds[i] = std::make_unique<Buffer>(hIds.size() * sizeof(int32_t));
+        dIds[i]->put(hIds.data(), hIds.size() * sizeof(int32_t));
+        dCnt[i] = std::make_unique<Buffer>(hCnt.size() * sizeof(int32_t));
+        dCnt[i]->put(hCnt.data(), hCnt.size() * sizeof(int32_t));
+        dOutRef[i] = std::make_unique<Buffer>(q_floats * sizeof(float));
+        dOutPar[i] = std::make_unique<Buffer>(q_floats * sizeof(float));
+    }
+
+    const size_t qhf = p::q4_qsa_attend_nvfp4_v3_qh_floats(kKv, kRows);
+    Buffer dScoreQh(size_t(kSeqs) * qhf * sizeof(float));
+    p::QsaKv2Seg pfx{};
+    pfx.k_nvfp4 = dKpfx.as<uint8_t>();
+    pfx.v_nvfp4 = dVpfx.as<uint8_t>();
+    pfx.pfx_len = kPfxLen;
+
+    for (int fast_mode : {0, 1}) {
+        md::set_qsa_prefill_v3_fast_for_test(fast_mode);
+        // Reference: serial q4_qsa_attend_nvfp4(..., &pfx)
+        for (int i = 0; i < kSeqs; ++i) {
+            p::q4_qsa_attend_nvfp4(dQ[i]->as(), dKsfx[i]->as<uint8_t>(), dVsfx[i]->as<uint8_t>(),
+                                   dIds[i]->as<int32_t>(), kSelCap, dCnt[i]->as<int32_t>(),
+                                   dOutRef[i]->as(), nullptr, 0,
+                                   kDim, kHead, kKv, kRows, scale, 0, s, &pfx);
+        }
+        // Candidate: 2-phase ParallelScope pack_q + run_packed(..., &pfx) using disjoint qh slices
+        {
+            g::metal::ParallelScope par(s, true);
+            for (int i = 0; i < kSeqs; ++i) {
+                p::q4_qsa_attend_nvfp4_v3_pack_q(dQ[i]->as(), dScoreQh.as() + size_t(i) * qhf,
+                                                 kDim, kHead, kKv, kRows, s);
+            }
+        }
+        {
+            g::metal::ParallelScope par(s, true);
+            for (int i = 0; i < kSeqs; ++i) {
+                p::q4_qsa_attend_nvfp4_v3_run_packed(dScoreQh.as() + size_t(i) * qhf,
+                                                     dKsfx[i]->as<uint8_t>(), dVsfx[i]->as<uint8_t>(),
+                                                     dIds[i]->as<int32_t>(), kSelCap, dCnt[i]->as<int32_t>(),
+                                                     dOutPar[i]->as(), kDim, kHead, kKv, kRows, scale, 0, s, &pfx);
+            }
+        }
+        ck(g::stream_synchronize(s));
+        for (int i = 0; i < kSeqs; ++i) {
+            char lbl[96];
+            std::snprintf(lbl, sizeof(lbl), "v3_cow_par(fast=%d) seq%d vs serial", fast_mode, i);
+            bad += compare_f32_zero_ulp(dOutPar[i]->read(q_floats), dOutRef[i]->read(q_floats), lbl);
+        }
+    }
+    return bad;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2992,6 +3244,7 @@ int main(int argc, char** argv) {
         bad += test_kv_compact_nvfp4(s);
         bad += test_qsa_attend_nvfp4_union_mpp(s);
         bad += test_cow_two_segment_zero_ulp(s);
+        bad += test_cow_v3_par_and_score_single_dispatch(s);
         if (bad == 0) bench_qsa_64k_q8_vs_nvfp4(s);
     }
     g::metal::set_optimize(prev_opt);

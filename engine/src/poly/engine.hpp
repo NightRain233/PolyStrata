@@ -1284,6 +1284,8 @@ public:
     /// asynchronously on st_ with a single final synchronization (STRATA_METAL_COPY_SEQ_BATCH=1 on Metal, default OFF).
     void copy_seq_many(int from, const std::vector<int>& dsts);
     static bool metal_copy_seq_batch_enabled() noexcept;
+    /// Opt-in batched Pass 3 (`on_copy_seq_many` + `df2_->copy_slot_many` + fast slot init; STRATA_METAL_COPY_SEQ_DF2_BATCH=1, default OFF).
+    static bool metal_copy_seq_df2_batch_enabled() noexcept;
     /// Whether Metal's MTLSharedEvent doorbell (which adds deferred CPU expert sums directly into fo_)
     /// is valid for this architecture when --defer-rank >= 0.
     virtual bool metal_bell_defer_ok() const { return true; }
@@ -1599,6 +1601,13 @@ protected:
     virtual void read_begins(const int32_t* tokens, int n) { (void) tokens; (void) n; }
     /// Optional hook called by copy_seq() to duplicate any architecture-private per-sequence host state.
     virtual void on_copy_seq(int from, int to) { (void) from; (void) to; }
+    /// Optional batched hook called once by copy_seq_many() Pass 3 for all `dsts` when STRATA_METAL_COPY_SEQ_DF2_BATCH=1.
+    virtual void on_copy_seq_many(int from, const std::vector<int>& dsts) {
+        for (int to : dsts) {
+            hold(to);
+            on_copy_seq(from, to);
+        }
+    }
     /// Called after hold() switches bound_ from `prev` to `next` (prev != next).
     virtual void on_bind(int prev, int next) { (void) prev; (void) next; }
     /// Promise the paged cold pool the blocks that appending tokens[i] tokens to seqs[i] may take, before any
