@@ -45972,6 +45972,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_CUDA_AGG_WIN_OUTER",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 15517,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in Window-Outer multi-window prefill mode for STRATA_POLY_CUDA_MOE_AGG=1 (0/unset=off, 1=8192 tokens, positive integer clamped to [2048, 16384]). Eliminates host residual h_res_buf_ PCIe traffic and enables deferred layer_tail across multi-window prefills, with automatic OOM fallback.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_CUDA_BF16_WIDE_GEMV",
    "backends": [
     "cuda"
@@ -46161,7 +46194,7 @@
    "last_date": null,
    "status": "opt-in",
    "owner": "poly",
-   "note": "Opt-in CUDA/HIP large-M token-aggregated MoE prefill (=1 only; default off). Aggregates multi-pack prefill windows up to 4096 tokens using temporary VMM loan/reclaim (cuda_agg_take()/cuda_agg_give()), coarse descending-count grouped INT8 MMA sub-batches, race-free moe_gather_add, and 6-slot monotonic residual ring.",
+   "note": "Opt-in CUDA/HIP large-M token-aggregated MoE prefill (=1 only; default off). Aggregates multi-pack prefill windows up to 4096 tokens using temporary VMM loan/reclaim (cuda_agg_take()/cuda_agg_give()), coarse descending-count grouped INT8/NVFP4 MMA sub-batches, race-free moe_gather_add, and 6-slot monotonic residual ring.",
    "retire_after": "",
    "retired_in": ""
   },

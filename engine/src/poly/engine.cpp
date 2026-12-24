@@ -16743,6 +16743,7 @@ void Engine::load(const Options& o) {
 #if !defined(STRATA_GPU_SYCL)
     // Opt-in CUDA/HIP large-M token-aggregated MoE prefill (default OFF; active only for exact "1").
     cuda_moe_agg_enabled_ = cuda_moe_agg_flag_on(std::getenv("STRATA_POLY_CUDA_MOE_AGG"));
+    cuda_agg_win_outer_cap_ = parse_cuda_agg_win_outer(std::getenv("STRATA_POLY_CUDA_AGG_WIN_OUTER"));
 #endif
     // STRATA_POLY_BELL_MULTI: multi-row GPU doorbell (up to kBellMaxRows / bell_cap_jobs_); default ON on CUDA.
     {
@@ -30437,7 +30438,9 @@ bool Engine::cuda_agg_layers_ok() const {
         if (!L.moe) continue;
         any_moe = true;
         if (!L.mmq || L.mixed() || L.mxfp8_slots) return false;
-        if (!Mmq::int8((int) L.gu_type, n_embd_) || !Mmq::int8((int) L.d_type, n_ff_exp_)) return false;
+        const bool gu_ok = Mmq::int8((int) L.gu_type, n_embd_) || Mmq::nvfp4((int) L.gu_type, n_embd_);
+        const bool d_ok = Mmq::int8((int) L.d_type, n_ff_exp_) || Mmq::nvfp4((int) L.d_type, n_ff_exp_);
+        if (!gu_ok || !d_ok) return false;
         if (!Mmq::reads_by_index((int) L.gu_type, n_embd_)) return false;
         if (half_sum_guard_ && Mmq::half_sums((int) L.d_type)) return false;
     }
@@ -30476,6 +30479,7 @@ void Engine::ensure_cuda_agg_h_rl(int max_win_rows) {
 void Engine::clear_cuda_agg_dev_ptrs() noexcept {
     cuda_agg_r_ = nullptr;
     cuda_agg_xq_ = nullptr;
+    cuda_agg_xn_ = nullptr;
     cuda_agg_fo_ = nullptr;
     cuda_agg_tail_ = nullptr;
     cuda_agg_d_ids_ = nullptr;
@@ -30568,24 +30572,35 @@ void Engine::cuda_agg_give() {
     }
 }
 
-bool Engine::ensure_cuda_agg_buffers(int max_win_rows, int tail_floats, bool single_window, int n_packs,
-                                     size_t part_floats, int rr_cap) {
+bool Engine::ensure_cuda_agg_buffers(int max_win_rows, int tail_floats, bool single_window, int max_win_packs,
+                                     size_t part_floats, int rr_cap, bool win_outer, bool need_xn_buf,
+                                     int64_t dx_cap) {
     const size_t xq_bytes = Mmq::q8_bytes(max_win_rows, n_embd_);
     const CudaAggVramLayout lay = compute_cuda_agg_vram_layout(
         max_win_rows, n_embd_, tail_floats, n_used_, n_expert_, rr_cap, (size_t) Mmq::kIdsTail, xq_bytes,
-        single_window, n_packs, part_floats);
+        single_window, max_win_packs, part_floats, win_outer, need_xn_buf);
     if (lay.total_bytes == 0) return false;
-    const int most_win = std::max({max_win_rows, kCudaAggMaxWindow, rows_});
-    const CudaAggVramLayout most_lay = compute_cuda_agg_vram_layout(
-        most_win, n_embd_, tail_floats, n_used_, n_expert_, rr_cap, (size_t) Mmq::kIdsTail,
-        Mmq::q8_bytes(most_win, n_embd_), /*single_window=*/false, kCudaAggRingSlots, part_floats);
-    if (!cuda_agg_take(lay.total_bytes, std::max(lay.total_bytes, most_lay.total_bytes))) {
+    const int most_win_wo =
+        std::max({max_win_rows, kCudaAggMaxWindow, win_outer ? cuda_agg_win_outer_cap_ : 0, rows_});
+    const int most_packs = std::max(
+        {max_win_packs, win_outer ? (cuda_agg_win_outer_cap_ + 255) / 256 : kCudaAggMaxPacksPerWin, kCudaAggRingSlots});
+    const bool most_need_xn = need_xn_buf || (win_outer && (int64_t) most_win_wo > dx_cap);
+    const CudaAggVramLayout most_lay_wo = compute_cuda_agg_vram_layout(
+        most_win_wo, n_embd_, tail_floats, n_used_, n_expert_, rr_cap, (size_t) Mmq::kIdsTail,
+        Mmq::q8_bytes(most_win_wo, n_embd_), /*single_window=*/false, most_packs, part_floats, win_outer, most_need_xn);
+    const int most_win_lo = std::max({max_win_rows, kCudaAggMaxWindow, rows_});
+    const CudaAggVramLayout most_lay_lo = compute_cuda_agg_vram_layout(
+        most_win_lo, n_embd_, tail_floats, n_used_, n_expert_, rr_cap, (size_t) Mmq::kIdsTail,
+        Mmq::q8_bytes(most_win_lo, n_embd_), /*single_window=*/false, kCudaAggRingSlots, part_floats,
+        /*win_outer=*/false, /*need_xn_buf=*/false);
+    if (!cuda_agg_take(lay.total_bytes, std::max({lay.total_bytes, most_lay_wo.total_bytes, most_lay_lo.total_bytes}))) {
         return false;
     }
     uint8_t* const base = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(cuda_agg_map_.base));
     cuda_agg_layout_ = lay;
     cuda_agg_r_ = lay.bytes_r > 0 ? reinterpret_cast<float*>(base + lay.off_r) : nullptr;
     cuda_agg_xq_ = base + lay.off_xq;
+    cuda_agg_xn_ = lay.bytes_xn > 0 ? reinterpret_cast<float*>(base + lay.off_xn) : nullptr;
     cuda_agg_fo_ = reinterpret_cast<float*>(base + lay.off_fo);
     cuda_agg_tail_ = lay.bytes_tail > 0 ? reinterpret_cast<float*>(base + lay.off_tail) : nullptr;
     cuda_agg_d_ids_ = reinterpret_cast<int32_t*>(base + lay.off_d_ids);
@@ -30732,6 +30747,7 @@ void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_car
     const int dt = (int) L.d_type;
     const int64_t ff = n_ff_exp_;
     const int64_t ff2 = 2 * ff;
+    const bool dt_i8 = Mmq::int8(dt, ff);
     const size_t gu2 = L.gu2();
     const size_t step = L.gu_step;
     const ExpertScales es = expert_scales(L, nullptr);
@@ -30921,7 +30937,12 @@ void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_car
 
             ExpertScales er = es;
             er.ids = need_ex ? d_sub_ex : nullptr;
-            swiglu_clamp_i8_rows(gu_, mq2_, n_ff_exp_, sub_rows, limit, st_, &er);
+            if (dt_i8) {
+                swiglu_clamp_i8_rows(gu_, mq2_, n_ff_exp_, sub_rows, limit, st_, &er);
+            } else {
+                swiglu_clamp_rows(gu_, hx_, n_ff_exp_, sub_rows, limit, st_, &er);
+                Mmq::quantize(hx_, nullptr, mq2_, dt, ff, ff, sub_rows, st_);
+            }
 
             if (dn_at_ok) {
                 mmq_->mul_at(w_dn, d_sub_at_dn, dt, n_embd_, ff, m_sub, mq2_, d_sub_bounds, iota_,
@@ -36764,24 +36785,41 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         cuda_moe_agg_enabled_ && supports_moe_agg() && mmq_ && vmm_ && !opt_.dump && !split_ && !next_ &&
         !pass_ && !block_pass_ && !groups && n_co == 0 && all_single_pack && no_in_pass_marks && n_packs >= 2 &&
         all > rows_ && read_rows_ > rows_ && reads_by_layer() && eff_prompt_rows >= rows_ && !prompt_lent_ &&
-        !work_lent_ && dx_ != nullptr && gu_ != nullptr && mq2_ != nullptr && iota_ != nullptr && !gelu_ &&
-        situ_beta_ <= 0.f && n_used_ > 0 && n_expert_ > 0 && cuda_agg_layers_ok();
+        !work_lent_ && dx_ != nullptr && gu_ != nullptr && hx_ != nullptr && mq2_ != nullptr && iota_ != nullptr &&
+        !gelu_ && situ_beta_ <= 0.f && n_used_ > 0 && n_expert_ > 0 && cuda_agg_layers_ok();
     std::vector<CudaAggWindow> cuda_agg_wins;
     int cuda_agg_max_win = 0;
+    int cuda_agg_max_win_packs = 0;
     bool cuda_agg_has_win = false;
-    if (cuda_agg_shape_ok) {
-        std::vector<int> pack_m((size_t) n_packs);
-        for (int p = 0; p < n_packs; ++p) pack_m[(size_t) p] = packs_[(size_t) p].m;
-        cuda_agg_wins = partition_cuda_agg_windows(pack_m.data(), n_packs);
+    bool want_win_outer = (cuda_agg_win_outer_cap_ > 0);
+    std::vector<int> cuda_agg_pack_m;
+    const auto plan_cuda_agg = [&](bool use_win_outer) {
+        cuda_agg_wins.clear();
+        cuda_agg_max_win = 0;
+        cuda_agg_max_win_packs = 0;
+        cuda_agg_has_win = false;
+        const int max_w = use_win_outer ? cuda_agg_win_outer_cap_ : kCudaAggMaxWindow;
+        const int max_p = use_win_outer
+                              ? std::max(kCudaAggMaxPacksPerWin, (cuda_agg_win_outer_cap_ + 255) / 256)
+                              : kCudaAggMaxPacksPerWin;
+        cuda_agg_wins = partition_cuda_agg_windows(cuda_agg_pack_m.data(), n_packs, max_w, max_p);
         for (const CudaAggWindow& w : cuda_agg_wins) {
             cuda_agg_max_win = std::max(cuda_agg_max_win, w.tokens);
+            cuda_agg_max_win_packs = std::max(cuda_agg_max_win_packs, w.p1 - w.p0);
             if (w.p1 - w.p0 >= 2 && w.tokens >= kStageRows) cuda_agg_has_win = true;
         }
+    };
+    if (cuda_agg_shape_ok) {
+        cuda_agg_pack_m.resize((size_t) n_packs);
+        for (int p = 0; p < n_packs; ++p) cuda_agg_pack_m[(size_t) p] = packs_[(size_t) p].m;
+        plan_cuda_agg(want_win_outer);
     }
     const int64_t cuda_agg_dx_cap = (int64_t) eff_prompt_rows * (int64_t) n_used_;
-    const bool cuda_agg_plan_ok =
-        cuda_agg_shape_ok && cuda_agg_has_win && cuda_agg_max_win > 0 &&
-        (int64_t) cuda_agg_max_win <= cuda_agg_dx_cap && rows_ * n_used_ > 0;
+    const auto cuda_agg_plan_valid = [&](bool use_win_outer) {
+        return cuda_agg_shape_ok && cuda_agg_has_win && cuda_agg_max_win > 0 && rows_ * n_used_ > 0 &&
+               (use_win_outer || (int64_t) cuda_agg_max_win <= cuda_agg_dx_cap);
+    };
+    const bool cuda_agg_plan_ok = cuda_agg_plan_valid(want_win_outer);
     const bool allow_agg_all_cached = all_cached() && cuda_agg_plan_ok;
 #else
     constexpr bool allow_agg_all_cached = false;
@@ -36989,25 +37027,43 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     }
 #elif !defined(STRATA_GPU_SYCL)
     bool cuda_agg_ok = cuda_agg_plan_ok;
-    const bool cuda_agg_single_win = (cuda_agg_wins.size() == 1);
     const int cuda_agg_tail_floats = cuda_agg_ok ? agg_tail_state_floats() : 0;
     const int cuda_agg_rr_cap = rows_ * n_used_;
     if (cuda_agg_ok) {
         if (!all_cached() && mmq_) ensure_stage();
         if (!all_cached() && !stage_) {
             cuda_agg_ok = false;
-        } else if (!ensure_cuda_agg_buffers(cuda_agg_max_win, cuda_agg_tail_floats, cuda_agg_single_win, n_packs,
-                                            part, cuda_agg_rr_cap)) {
-            cuda_agg_ok = false;
         } else {
-            if (!all_cached() && mmq_) ensure_stage();
-            if (!all_cached() && !stage_) {
-                cuda_agg_give();
-                cuda_agg_ok = false;
+            const auto try_alloc_agg = [&]() -> bool {
+                const bool single_win = (cuda_agg_wins.size() == 1);
+                const bool need_xn = want_win_outer && ((int64_t) cuda_agg_max_win > cuda_agg_dx_cap);
+                return ensure_cuda_agg_buffers(cuda_agg_max_win, cuda_agg_tail_floats, single_win,
+                                               cuda_agg_max_win_packs, part, cuda_agg_rr_cap, want_win_outer,
+                                               need_xn, cuda_agg_dx_cap);
+            };
+            if (!try_alloc_agg()) {
+                if (want_win_outer) {
+                    // Tight VRAM fallback: drop Window-Outer and retry default 4096 / 6-slot ring layout.
+                    want_win_outer = false;
+                    plan_cuda_agg(false);
+                    if (!cuda_agg_plan_valid(false) || !try_alloc_agg()) {
+                        cuda_agg_ok = false;
+                    }
+                } else {
+                    cuda_agg_ok = false;
+                }
+            }
+            if (cuda_agg_ok) {
+                if (!all_cached() && mmq_) ensure_stage();
+                if (!all_cached() && !stage_) {
+                    cuda_agg_give();
+                    cuda_agg_ok = false;
+                }
             }
         }
     }
-    const bool cuda_agg_host_res = cuda_agg_ok && !cuda_agg_single_win;
+    const bool cuda_agg_win_outer = cuda_agg_ok && (cuda_agg_wins.size() == 1 || want_win_outer);
+    const bool cuda_agg_host_res = cuda_agg_ok && !cuda_agg_win_outer;
     if ((!cuda_agg_ok && host) || cuda_agg_host_res) {
         if (!h_res_buf_.ptr || h_res_buf_.rows < all) alloc_h_res(all, r_bytes);
     }
@@ -37397,13 +37453,15 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 const int win_at0 = packs_[(size_t) w.p0].at;
                 const int win_tokens = w.tokens;
                 const int n_win_packs = w.p1 - w.p0;
+                const bool win_is_agg = (n_win_packs >= 2 && win_tokens >= kStageRows);
                 const bool pbias = prefill_bias_active(win_tokens);
+                float* const win_xn = cuda_agg_xn_ ? cuda_agg_xn_ : dx_;
                 pack_on_card.assign((size_t) n_win_packs, 0u);
                 pack_local_at.resize((size_t) n_win_packs);
                 pack_m_win.resize((size_t) n_win_packs);
                 bool all_on_card = !pbias;
 
-                // Phase A: per-pack layer_head + mark save + tail save + dx_ copy + router (+ moe_shared for packs < last)
+                // Phase A: per-pack layer_head + mark save + tail save + win_xn copy + router (+ moe_shared for packs < last)
                 for (int p = w.p0; p < w.p1; ++p) {
                     const Pack& pk = packs_[(size_t) p];
                     const Call& call = calls_[(size_t) pk.first];
@@ -37445,7 +37503,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                                            cudaMemcpyDeviceToDevice, cs(st_)),
                            "cuda_agg tail save");
                     }
-                    ck(cudaMemcpyAsync(dx_ + (size_t) local_at * (size_t) n_embd_, xn_,
+                    ck(cudaMemcpyAsync(win_xn + (size_t) local_at * (size_t) n_embd_, xn_,
                                        (size_t) call.m * (size_t) n_embd_ * sizeof(float),
                                        cudaMemcpyDeviceToDevice, cs(st_)),
                        "cuda_agg xn copy");
@@ -37473,7 +37531,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 }
 
                 // End of Phase A: routing D2H + event record FIRST, then last pack's moe_shared + whole-window
-                // INT8 quantize so st_ stays busy while the CPU syncs ev_ and builds MoE CSR tables.
+                // activation quantize so st_ stays busy while the CPU syncs ev_ and builds MoE CSR tables.
                 if (all_on_card) {
                     ck(cudaMemcpyAsync(cuda_agg_h_ids_, cuda_agg_d_ids_,
                                        (size_t) win_tokens * (size_t) n_used_ * sizeof(int32_t),
@@ -37506,7 +37564,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                     moe_shared(L, il, last_call.m);
                     fo_ = fo0;
                 }
-                Mmq::quantize(dx_, nullptr, cuda_agg_xq_, (int) L.gu_type, n_embd_, n_embd_, win_tokens, st_);
+                Mmq::quantize(win_xn, nullptr, cuda_agg_xq_, (int) L.gu_type, n_embd_, n_embd_, win_tokens, st_);
 
                 // Prefetch next 2 packs onto rs_ (Case B) BEFORE cuda_moe_rows_agg() syncs ev_.
                 on_phase_b_start();
@@ -37519,9 +37577,10 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
 
                 // Phase C: defer residual write into next layer's layer_head when allowed & safe, else materialize
                 const bool defer_this =
-                    allow_defer && (k + 1 < turns) && (il + 1 < n_layer_) &&
+                    allow_defer && win_is_agg && (k + 1 < turns) && (il + 1 < n_layer_) &&
                     layers_[(size_t) (il + 1)].moe && layers_[(size_t) (il + 1)].mmq &&
-                    agg_can_defer_tail(il);
+                    agg_can_defer_tail(il) && cuda_agg_fo_ != nullptr &&
+                    (cuda_agg_tail_floats == 0 || cuda_agg_tail_ != nullptr);
                 if (defer_this) return true;
 
                 for (int p = w.p0; p < w.p1; ++p) {
@@ -37644,59 +37703,73 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 if (next_il < lim) prefetch_layer_cold_experts(next_il);
             };
 
-            if (cuda_agg_single_win) {
-                // Case A (single window, e.g. 4K): ZERO h_res_buf_ PCIe + deferred layer_tail
-                const auto slot_ptr = [&](int p) -> float* {
-                    return p < 2 ? (r0 + (size_t) p * part) : (cuda_agg_r_ + (size_t) (p - 2) * part);
-                };
-                for (int p = 0; p < n_packs; ++p) {
-                    const Pack& pk = packs_[(size_t) p];
-                    const Call& call = calls_[(size_t) pk.first];
-                    if (call.seq != bound_) hold(call.seq);
-                    embed_rows(call.tok, call.pos, call.m, h_r_);
-                    ck(cudaMemcpyAsync(slot_ptr(p), h_r_, (size_t) pk.m * r_bytes, cudaMemcpyHostToDevice, cs(st_)),
-                       "embed");
-                    sync_st("embed");
-                }
-                if (bound_ != lead) hold(lead);
+            if (cuda_agg_win_outer) {
+                // Window-Outer (single-window Case A, or multi-window opt-in STRATA_POLY_CUDA_AGG_WIN_OUTER):
+                // ZERO h_res_buf_ allocation / PCIe traffic + deferred layer_tail across MoE layers.
+                const int n_wins = (int) cuda_agg_wins.size();
+                const int total_steps = n_wins * turns;
+                for (int wi = 0; wi < n_wins; ++wi) {
+                    const CudaAggWindow& w = cuda_agg_wins[(size_t) wi];
+                    const bool win_is_agg = (w.p1 - w.p0 >= 2 && w.tokens >= kStageRows);
+                    const auto slot_ptr = [&](int p) -> float* {
+                        const int lp = p - w.p0;
+                        return lp < 2 ? (r0 + (size_t) lp * part) : (cuda_agg_r_ + (size_t) (lp - 2) * part);
+                    };
+                    for (int p = w.p0; p < w.p1; ++p) {
+                        const Pack& pk = packs_[(size_t) p];
+                        const Call& call = calls_[(size_t) pk.first];
+                        if (call.seq != bound_) hold(call.seq);
+                        embed_rows(call.tok, call.pos, call.m, h_r_);
+                        ck(cudaMemcpyAsync(slot_ptr(p), h_r_, (size_t) pk.m * r_bytes, cudaMemcpyHostToDevice, cs(st_)),
+                           "embed");
+                        sync_st("embed");
+                    }
+                    if (bound_ != lead) hold(lead);
 
-                const CudaAggWindow& w = cuda_agg_wins[0];
-                bool prev_deferred = false;
-                for (int k = 0; k < turns; ++k) {
-                    const int il = lo_ + k;
-                    if (turn && k > 0 && !(*turn)(k, turns)) {
-                        agg_set_deferred_tail(false, nullptr);
+                    bool prev_deferred = false;
+                    for (int k = 0; k < turns; ++k) {
+                        const int il = lo_ + k;
+                        const int cur_step = wi * turns + k;
+                        if (turn && cur_step > 0 && !(*turn)(cur_step, total_steps)) {
+                            agg_set_deferred_tail(false, nullptr);
+                            if (up_) ck(cudaStreamSynchronize(cs(up_)), "read");
+                            sync_st("read");
+                            shared_ahead_ = false;
+                            rebind.now(false);
+                            r_ = r0;
+                            pos_ = pos0;
+                            return false;
+                        }
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+                        if (wi == 0) step_win_ahead(il);
+#endif
+                        if (wi == 0) {
+                            if (k == 0 && il < n_layer_ && cross_layer_prefetch) prefetch_layer_cold_experts(il);
+                            prefetch_next_moe_layer(il);
+                        }
+                        if (win_is_agg && il < n_layer_ && layers_[(size_t) il].moe && layers_[(size_t) il].mmq) {
+                            prev_deferred = run_cuda_agg_window_layer(
+                                layers_[(size_t) il], il, k, w, prev_deferred, /*allow_defer=*/true, slot_ptr,
+                                [](int) {}, []() {}, [](int) {});
+                        } else {
+                            if (prev_deferred) {
+                                throw std::logic_error("cuda_agg: deferred tail active entering non-MoE or draft turn");
+                            }
+                            for (int p = w.p0; p < w.p1; ++p) run_non_moe_pack(il, k, p, slot_ptr(p));
+                        }
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+                        if (wi + 1 == n_wins && win_layer_release && il < n_layer_ && layers_[(size_t) il].moe) {
+                            win_release_cold_layer_pages(il);
+                        }
+#endif
+                    }
+                    prev_deferred = false;
+                    agg_set_deferred_tail(false, nullptr);
+                    if (wi + 1 < n_wins) {
                         if (up_) ck(cudaStreamSynchronize(cs(up_)), "read");
                         sync_st("read");
-                        shared_ahead_ = false;
-                        rebind.now(false);
-                        r_ = r0;
-                        pos_ = pos0;
-                        return false;
                     }
-#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
-                    step_win_ahead(il);
-#endif
-                    if (k == 0 && il < n_layer_ && cross_layer_prefetch) prefetch_layer_cold_experts(il);
-                    prefetch_next_moe_layer(il);
-                    if (il < n_layer_ && layers_[(size_t) il].moe && layers_[(size_t) il].mmq) {
-                        prev_deferred = run_cuda_agg_window_layer(
-                            layers_[(size_t) il], il, k, w, prev_deferred, /*allow_defer=*/true, slot_ptr,
-                            [](int) {}, []() {}, [](int) {});
-                    } else {
-                        if (prev_deferred) {
-                            throw std::logic_error("cuda_agg: deferred tail active entering non-MoE or draft turn");
-                        }
-                        for (int p = 0; p < n_packs; ++p) run_non_moe_pack(il, k, p, slot_ptr(p));
-                    }
-#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
-                    if (win_layer_release && il < n_layer_ && layers_[(size_t) il].moe) {
-                        win_release_cold_layer_pages(il);
-                    }
-#endif
                 }
-                prev_deferred = false;
-                agg_set_deferred_tail(false, nullptr);
             } else {
                 // Case B (multi-window, e.g. 32K/64K): layer-outer + 6-slot monotonic r_ ring
                 for (int p = 0; p < n_packs; ++p) {

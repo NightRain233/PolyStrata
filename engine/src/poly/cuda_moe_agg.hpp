@@ -15,10 +15,34 @@ inline constexpr int kCudaAggMaxWindow = 4096;
 inline constexpr int kCudaAggMaxPacksPerWin = 6;
 inline constexpr int kCudaAggRingSlots = 6;   // 2 existing slots in r0 + 4 extra slots in cuda_agg_r_
 inline constexpr int kCudaAggTabSlots = 16;   // 16 device/host metadata ring slots (zero mid-layer sync)
+inline constexpr int kCudaAggWinOuterDefault = 8192;
+inline constexpr int kCudaAggWinOuterMin = 2048;
+inline constexpr int kCudaAggWinOuterMax = 16384;
 
 /// Strict opt-in parser for STRATA_POLY_CUDA_MOE_AGG: true iff v == "1".
 constexpr bool cuda_moe_agg_flag_on(const char* v) noexcept {
     return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+
+/// Opt-in parser for STRATA_POLY_CUDA_AGG_WIN_OUTER:
+/// - nullptr, "", "0", or any non-numeric/negative/trailing-garbage string -> 0 (disabled)
+/// - "1" -> 8192 (default Window-Outer token budget)
+/// - positive decimal integer -> clamped to [2048, 16384]
+constexpr int parse_cuda_agg_win_outer(const char* v) noexcept {
+    if (v == nullptr || v[0] == '\0') return 0;
+    int64_t val = 0;
+    for (size_t i = 0; v[i] != '\0'; ++i) {
+        const char c = v[i];
+        if (c < '0' || c > '9') return 0;
+        if (val <= kCudaAggWinOuterMax) {
+            val = val * 10 + (c - '0');
+        }
+    }
+    if (val <= 0) return 0;
+    if (val == 1) return kCudaAggWinOuterDefault;
+    if (val < kCudaAggWinOuterMin) return kCudaAggWinOuterMin;
+    if (val > kCudaAggWinOuterMax) return kCudaAggWinOuterMax;
+    return static_cast<int>(val);
 }
 
 struct CudaAggWindow {
@@ -162,16 +186,23 @@ struct CudaAggVramLayout {
     size_t bytes_d_wts = 0;
     size_t off_d_tab = 0;
     size_t bytes_d_tab = 0;
+    size_t off_xn = 0;
+    size_t bytes_xn = 0;
     size_t tab_slot_bytes = 0;  ///< 256-byte aligned worst-case capacity per metadata ring slot
     size_t total_bytes = 0;
 };
 
 /// Computes 256-byte aligned offsets and total bytes for the temporary VMM loan buffer.
+/// When single_window || win_outer, extra_r_slots = max(0, max_win_packs - 2); otherwise kCudaAggRingSlots - 2.
+/// When need_xn_buf is true, allocates max_win_rows * n_embd * sizeof(float) at off_xn/bytes_xn;
+/// when false, leaves off_xn = 0 and bytes_xn = 0 (reuses dx_ with zero extra VRAM).
 inline CudaAggVramLayout compute_cuda_agg_vram_layout(int max_win_rows, int n_embd, int tail_floats,
                                                       int n_used, int n_expert, int rr_cap,
                                                       size_t ids_tail, size_t xq_bytes,
-                                                      bool single_window, int n_packs,
-                                                      size_t part_floats) noexcept {
+                                                      bool single_window, int max_win_packs,
+                                                      size_t part_floats,
+                                                      bool win_outer = false,
+                                                      bool need_xn_buf = false) noexcept {
     CudaAggVramLayout L{};
     if (max_win_rows <= 0 || n_embd <= 0 || n_used <= 0 || n_expert <= 0 || rr_cap <= 0) return L;
 
@@ -201,7 +232,7 @@ inline CudaAggVramLayout compute_cuda_agg_vram_layout(int max_win_rows, int n_em
         pos += bytes;
     };
 
-    L.extra_r_slots = single_window ? std::max(0, n_packs - 2) : (kCudaAggRingSlots - 2);
+    L.extra_r_slots = (single_window || win_outer) ? std::max(0, max_win_packs - 2) : (kCudaAggRingSlots - 2);
     v_alloc(static_cast<size_t>(L.extra_r_slots) * part_floats * sizeof(float), L.off_r, L.bytes_r);
     v_alloc(xq_bytes, L.off_xq, L.bytes_xq);
     v_alloc(static_cast<size_t>(max_win_rows) * static_cast<size_t>(n_embd) * sizeof(float), L.off_fo, L.bytes_fo);
@@ -213,6 +244,12 @@ inline CudaAggVramLayout compute_cuda_agg_vram_layout(int max_win_rows, int n_em
     v_alloc(static_cast<size_t>(max_win_rows) * static_cast<size_t>(n_used) * sizeof(float), L.off_d_wts,
             L.bytes_d_wts);
     v_alloc(static_cast<size_t>(kCudaAggTabSlots) * L.tab_slot_bytes, L.off_d_tab, L.bytes_d_tab);
+    if (need_xn_buf) {
+        v_alloc(static_cast<size_t>(max_win_rows) * static_cast<size_t>(n_embd) * sizeof(float), L.off_xn, L.bytes_xn);
+    } else {
+        L.off_xn = 0;
+        L.bytes_xn = 0;
+    }
     L.total_bytes = cuda_agg_align_up(pos, 256u);
     return L;
 }
