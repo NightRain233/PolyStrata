@@ -2,6 +2,7 @@
 #include "cpu_experts.hpp"
 #include "cpu_iq_avx2_8row.hpp"
 #include "cpu_nemo_avx2.hpp"
+#include "cpu_nvfp4_avx512.hpp"
 
 #if defined(__linux__)
 #include <pthread.h>
@@ -263,6 +264,7 @@ bool cpu_prof_enabled() noexcept {
 }
 
 std::atomic<int> g_cpu_iq8_override{-1};
+std::atomic<int> g_cpu_nvfp4_avx512_override{-1};
 
 // s[q][k] = weight row q of the nr rows at w (row_bytes apart) times activation row a[k], for k < m: four rows a call
 // where the format has a four-row kernel and no several-activations kernel covers the uses, else a row a call.  Every
@@ -323,7 +325,58 @@ void products(const Rows& t, int n, int nr, int m, float (*s)[kUses], const uint
     }
 }
 
+void nvfp4_down_run(int n_ff, int n, int r0, int r1, int i0, int i1, const uint8_t* down_base, size_t d_row,
+                    const uint8_t* hqp, size_t h_bytes, const int* byp, float* tile_out) noexcept {
+    for (int i = i0; i < i1;) {
+        const int m = std::min(kUses, i1 - i);
+        const void* a[kUses];
+        for (int k = 0; k < m; ++k) a[k] = hqp + (size_t) byp[i + k] * h_bytes;
+        for (int r = r0; r < r1;) {
+            const int nr = std::min(kRowsPerTask, r1 - r);
+            float d_tile[kRowsPerTask][kUses];
+            cpu_nvfp4_avx512_rows(n_ff, nr, m, &d_tile[0][0], kUses, down_base + (size_t) r * d_row, d_row, a);
+            for (int q = 0; q < nr; ++q) {
+                float* dst = tile_out + (size_t) (r - r0 + q) * n;
+                for (int k = 0; k < m; ++k) dst[(size_t) byp[i + k]] = d_tile[q][k];
+            }
+            r += nr;
+        }
+        i += m;
+    }
+}
+
 }  // namespace
+
+bool cpu_nvfp4_avx512_enabled() noexcept {
+    const int ov = g_cpu_nvfp4_avx512_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool env_on = [] {
+        const char* v = std::getenv("STRATA_POLY_CPU_NVFP4_AVX512");
+        return v != nullptr && parse_cpu_nvfp4_avx512_env(v);
+    }();
+    return env_on;
+}
+
+void cpu_nvfp4_avx512_override(int mode) noexcept {
+    g_cpu_nvfp4_avx512_override.store(mode, std::memory_order_relaxed);
+}
+
+bool cpu_nvfp4_avx512_available() noexcept {
+#ifdef STRATA_POLY_HAVE_CPU_NVFP4_AVX512
+    return Q::isa_ok(Q::Isa::Avx2) && Q::isa_ok(Q::Isa::Avx512);
+#else
+    return false;
+#endif
+}
+
+void cpu_nvfp4_avx512_rows(int n, int nr, int m, float* out, int out_row_stride, const uint8_t* w, size_t row_bytes,
+                           const void* const* act_rows) noexcept {
+#ifdef STRATA_POLY_HAVE_CPU_NVFP4_AVX512
+    detail::cpu_nvfp4_avx512_rows_impl(n, nr, m, out, out_row_stride, w, row_bytes, act_rows);
+#else
+    (void) n; (void) nr; (void) m; (void) out; (void) out_row_stride; (void) w; (void) row_bytes; (void) act_rows;
+#endif
+}
 
 bool cpu_iq8_has_avx512vnni() noexcept {
 #ifdef STRATA_POLY_HAVE_CPU_IQ8_AVX512VNNI
@@ -1158,6 +1211,10 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
     if (left_of.size() < (size_t) n_run) left_of = std::vector<std::atomic<int>>((size_t) n_run);
     for (int u = 0; u < n_run; ++u) left_of[(size_t) u].store(gu_tasks, std::memory_order_relaxed);
     std::atomic<int>* leftp = left_of.data();
+    const bool nvfp4_on = cpu_nvfp4_avx512_enabled() && cpu_nvfp4_avx512_available();
+    const bool nvfp4_gu = nvfp4_on && (gu_type == 40) && (n_embd > 0) && ((n_embd % 64) == 0);
+    const bool nvfp4_u = nvfp4_on && (u_type == 40) && (n_embd > 0) && ((n_embd % 64) == 0);
+    const bool nvfp4_down = nvfp4_on && (d_type == 40) && (n_ff > 0) && ((n_ff % 64) == 0);
     const int first = meanwhile ? 1 : 0;   // task 0, so it is taken at once
     workers.run(first + n_run * gu_tasks, [&](int t) {
         if (t < first) return (*meanwhile)();
@@ -1237,18 +1294,29 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                         sds[k] = use_x2_up ? sdlp + (size_t) row * (size_t) nb_lat * 32 : nullptr;
                     }
                     if (!ungated_sqrelu) {
+                        if (nvfp4_gu) {
+                            cpu_nvfp4_avx512_rows(n_embd, span, m, &gs_tile[0][0], kUses,
+                                                  e.gate + (size_t) rb * gu_row, gu_row, as);
+                        } else {
+                            for (int q = 0; q < span;) {
+                                const int nr = q + 4 <= span ? 4 : 1;
+                                products(tg, n_embd, nr, m, gs_tile + q, e.gate + (size_t) (rb + q) * gu_row, gu_row,
+                                         as, use_scales ? dys : nullptr, use_x2_up ? qps : nullptr,
+                                         use_x2_up ? sds : nullptr);
+                                q += nr;
+                            }
+                        }
+                    }
+                    if (nvfp4_u) {
+                        cpu_nvfp4_avx512_rows(n_embd, span, m, &us_tile[0][0], kUses, e.up + (size_t) rb * u_row,
+                                              u_row, aus);
+                    } else {
                         for (int q = 0; q < span;) {
                             const int nr = q + 4 <= span ? 4 : 1;
-                            products(tg, n_embd, nr, m, gs_tile + q, e.gate + (size_t) (rb + q) * gu_row, gu_row, as,
+                            products(tu, n_embd, nr, m, us_tile + q, e.up + (size_t) (rb + q) * u_row, u_row, aus,
                                      use_scales ? dys : nullptr, use_x2_up ? qps : nullptr, use_x2_up ? sds : nullptr);
                             q += nr;
                         }
-                    }
-                    for (int q = 0; q < span;) {
-                        const int nr = q + 4 <= span ? 4 : 1;
-                        products(tu, n_embd, nr, m, us_tile + q, e.up + (size_t) (rb + q) * u_row, u_row, aus,
-                                 use_scales ? dys : nullptr, use_x2_up ? qps : nullptr, use_x2_up ? sds : nullptr);
-                        q += nr;
                     }
                     for (int k = 0; k < m; ++k, ++i) {
                         const int j = byp[i];
@@ -1358,6 +1426,8 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                             for (int q = 0; q < span; ++q) tile_one[(size_t) q * n + j] = dbuf[k][q];
                         }
                     }
+                } else if (nvfp4_down) {
+                    nvfp4_down_run(n_ff, n, r0, r1, i0, i1, e.down, d_row, hqp, h_bytes, byp, tile_one.data());
                 } else {
                     const int run_len = i1 - i0;
                     for (int r = r0; r < r1;) {
@@ -1422,6 +1492,10 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
         for (int u = 0; u < n_run; ++u) {
             const uint8_t* down_base = experts[byp[runp[u]]].down;
             const int i0 = runp[u], i1 = runp[u + 1];
+            if (nvfp4_down) {
+                nvfp4_down_run(n_ff, n, r0, r1, i0, i1, down_base, d_row, hqp, h_bytes, byp, one.data());
+                continue;
+            }
             for (int r = r0; r < r1;) {
                 const int nr = td.x4 && r + 4 <= r1 ? 4 : 1;
                 const int q0 = r - r0;
