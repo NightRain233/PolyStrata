@@ -11,6 +11,7 @@
 #include "device_pick.hpp"
 #include "draft_graph_policy.hpp"
 #include "host_ram_guard_policy.hpp"
+#include "nvfp4_down_scatter_policy.hpp"
 #include "ple_global_prefetch.hpp"
 #include "q4k_quant.hpp"
 #include "sampler.hpp"
@@ -31404,18 +31405,19 @@ void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_car
         }
     }
 
-    if ((int) agg_tok_mark_.size() < win_tokens) {
-        agg_tok_mark_.assign((size_t) win_tokens, 0u);
-        agg_tok_pos_.assign((size_t) win_tokens, 0);
-        agg_tok_epoch_ = 0u;
-    }
-
     const float limit = clamp_exp_[(size_t) il];
     const int gt = (int) L.gu_type;
     const int dt = (int) L.d_type;
     const int64_t ff = n_ff_exp_;
     const int64_t ff2 = 2 * ff;
     const bool dt_i8 = Mmq::int8(dt, ff);
+    const bool use_nvfp4_scatter =
+        nvfp4_down_scatter_eligible(nvfp4_down_scatter_enabled(), Mmq::nvfp4(dt, ff), n_embd_, ff, 1);
+    if (!use_nvfp4_scatter && (int) agg_tok_mark_.size() < win_tokens) {
+        agg_tok_mark_.assign((size_t) win_tokens, 0u);
+        agg_tok_pos_.assign((size_t) win_tokens, 0);
+        agg_tok_epoch_ = 0u;
+    }
     const size_t gu2 = L.gu2();
     const size_t step = L.gu_step;
     const ExpertScales es = expert_scales(L, nullptr);
@@ -31506,81 +31508,116 @@ void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_car
                 d_sub_ex = reinterpret_cast<int32_t*>(d_base + o);
             }
 
-            ++agg_tok_epoch_;
-            if (agg_tok_epoch_ == 0u) {
-                std::fill(agg_tok_mark_.begin(), agg_tok_mark_.end(), 0u);
-                agg_tok_epoch_ = 1u;
-            }
-            const uint32_t epoch = agg_tok_epoch_;
-            agg_csr_tok_.clear();
-            agg_csr_cnt_.clear();
-
-            int row = 0;
+            float* d_sub_w = nullptr;
+            int32_t* d_tok_ids = nullptr;
+            int32_t* d_tok_off = nullptr;
+            int32_t* d_gather_row = nullptr;
+            float* d_gather_w = nullptr;
             int sub_n_tok = 0;
-            for (int j = 0; j < m_sub; ++j) {
-                const CudaAggExpertSlice& sl = sb.slices[(size_t) j];
-                h_sub_bounds[j] = row;
-                if (is_cached) {
-                    const uint8_t* p = L.slot[(size_t) sl.expert_id];
-                    if (gu_at_ok) h_sub_at_gu[j] = (int64_t) ((uintptr_t) p - (uintptr_t) w_gu);
-                    if (dn_at_ok) h_sub_at_dn[j] = (int64_t) ((uintptr_t) p - (uintptr_t) w_gu);
-                } else {
-                    if (gu_at_ok) h_sub_at_gu[j] = (int64_t) ((size_t) sl.aux_idx * stage_gu_step);
-                    if (dn_at_ok) h_sub_at_dn[j] = (int64_t) ((size_t) sl.aux_idx * stage_dn_step);
-                }
-                const int off = agg_exp_off_[(size_t) sl.expert_id] + sl.row_offset;
-                for (int k = 0; k < sl.len; ++k) {
-                    const int32_t t = agg_row_tok_[(size_t) (off + k)];
-                    h_sub_tok[row] = t;
-                    if (need_ex) h_sub_ex[row] = sl.expert_id;
-                    if (agg_tok_mark_[(size_t) t] != epoch) {
-                        agg_tok_mark_[(size_t) t] = epoch;
-                        agg_tok_pos_[(size_t) t] = sub_n_tok;
-                        agg_csr_tok_.push_back(t);
-                        agg_csr_cnt_.push_back(1);
-                        ++sub_n_tok;
+
+            if (use_nvfp4_scatter) {
+                const size_t o_w = slot_off((size_t) sub_rows * sizeof(float));
+                float* const h_sub_w = reinterpret_cast<float*>(h_base + o_w);
+                d_sub_w = reinterpret_cast<float*>(d_base + o_w);
+
+                int row = 0;
+                for (int j = 0; j < m_sub; ++j) {
+                    const CudaAggExpertSlice& sl = sb.slices[(size_t) j];
+                    h_sub_bounds[j] = row;
+                    if (is_cached) {
+                        const uint8_t* p = L.slot[(size_t) sl.expert_id];
+                        if (gu_at_ok) h_sub_at_gu[j] = (int64_t) ((uintptr_t) p - (uintptr_t) w_gu);
+                        if (dn_at_ok) h_sub_at_dn[j] = (int64_t) ((uintptr_t) p - (uintptr_t) w_gu);
                     } else {
-                        ++agg_csr_cnt_[(size_t) agg_tok_pos_[(size_t) t]];
+                        if (gu_at_ok) h_sub_at_gu[j] = (int64_t) ((size_t) sl.aux_idx * stage_gu_step);
+                        if (dn_at_ok) h_sub_at_dn[j] = (int64_t) ((size_t) sl.aux_idx * stage_dn_step);
                     }
-                    ++row;
+                    const int off = agg_exp_off_[(size_t) sl.expert_id] + sl.row_offset;
+                    for (int k = 0; k < sl.len; ++k) {
+                        h_sub_tok[row] = agg_row_tok_[(size_t) (off + k)];
+                        h_sub_w[row] = agg_row_w_[(size_t) (off + k)];
+                        if (need_ex) h_sub_ex[row] = sl.expert_id;
+                        ++row;
+                    }
                 }
-            }
-            h_sub_bounds[m_sub] = row;
-            std::fill(h_sub_tok + row, h_sub_tok + row + Mmq::kIdsTail, 0);
+                h_sub_bounds[m_sub] = row;
+                std::fill(h_sub_tok + row, h_sub_tok + row + Mmq::kIdsTail, 0);
+            } else {
+                ++agg_tok_epoch_;
+                if (agg_tok_epoch_ == 0u) {
+                    std::fill(agg_tok_mark_.begin(), agg_tok_mark_.end(), 0u);
+                    agg_tok_epoch_ = 1u;
+                }
+                const uint32_t epoch = agg_tok_epoch_;
+                agg_csr_tok_.clear();
+                agg_csr_cnt_.clear();
 
-            const size_t o_tids = slot_off((size_t) sub_n_tok * sizeof(int32_t));
-            int32_t* const h_tok_ids = reinterpret_cast<int32_t*>(h_base + o_tids);
-            int32_t* const d_tok_ids = reinterpret_cast<int32_t*>(d_base + o_tids);
-            const size_t o_toff = slot_off(((size_t) sub_n_tok + 1) * sizeof(int32_t));
-            int32_t* const h_tok_off = reinterpret_cast<int32_t*>(h_base + o_toff);
-            int32_t* const d_tok_off = reinterpret_cast<int32_t*>(d_base + o_toff);
-            const size_t o_grow = slot_off((size_t) sub_rows * sizeof(int32_t));
-            int32_t* const h_gather_row = reinterpret_cast<int32_t*>(h_base + o_grow);
-            int32_t* const d_gather_row = reinterpret_cast<int32_t*>(d_base + o_grow);
-            const size_t o_gw = slot_off((size_t) sub_rows * sizeof(float));
-            float* const h_gather_w = reinterpret_cast<float*>(h_base + o_gw);
-            float* const d_gather_w = reinterpret_cast<float*>(d_base + o_gw);
+                int row = 0;
+                for (int j = 0; j < m_sub; ++j) {
+                    const CudaAggExpertSlice& sl = sb.slices[(size_t) j];
+                    h_sub_bounds[j] = row;
+                    if (is_cached) {
+                        const uint8_t* p = L.slot[(size_t) sl.expert_id];
+                        if (gu_at_ok) h_sub_at_gu[j] = (int64_t) ((uintptr_t) p - (uintptr_t) w_gu);
+                        if (dn_at_ok) h_sub_at_dn[j] = (int64_t) ((uintptr_t) p - (uintptr_t) w_gu);
+                    } else {
+                        if (gu_at_ok) h_sub_at_gu[j] = (int64_t) ((size_t) sl.aux_idx * stage_gu_step);
+                        if (dn_at_ok) h_sub_at_dn[j] = (int64_t) ((size_t) sl.aux_idx * stage_dn_step);
+                    }
+                    const int off = agg_exp_off_[(size_t) sl.expert_id] + sl.row_offset;
+                    for (int k = 0; k < sl.len; ++k) {
+                        const int32_t t = agg_row_tok_[(size_t) (off + k)];
+                        h_sub_tok[row] = t;
+                        if (need_ex) h_sub_ex[row] = sl.expert_id;
+                        if (agg_tok_mark_[(size_t) t] != epoch) {
+                            agg_tok_mark_[(size_t) t] = epoch;
+                            agg_tok_pos_[(size_t) t] = sub_n_tok;
+                            agg_csr_tok_.push_back(t);
+                            agg_csr_cnt_.push_back(1);
+                            ++sub_n_tok;
+                        } else {
+                            ++agg_csr_cnt_[(size_t) agg_tok_pos_[(size_t) t]];
+                        }
+                        ++row;
+                    }
+                }
+                h_sub_bounds[m_sub] = row;
+                std::fill(h_sub_tok + row, h_sub_tok + row + Mmq::kIdsTail, 0);
 
-            agg_csr_cur_.resize((size_t) sub_n_tok);
-            int csr_off = 0;
-            for (int i = 0; i < sub_n_tok; ++i) {
-                h_tok_ids[i] = agg_csr_tok_[(size_t) i];
-                h_tok_off[i] = csr_off;
-                agg_csr_cur_[(size_t) i] = csr_off;
-                csr_off += agg_csr_cnt_[(size_t) i];
-            }
-            h_tok_off[sub_n_tok] = csr_off;
+                const size_t o_tids = slot_off((size_t) sub_n_tok * sizeof(int32_t));
+                int32_t* const h_tok_ids = reinterpret_cast<int32_t*>(h_base + o_tids);
+                d_tok_ids = reinterpret_cast<int32_t*>(d_base + o_tids);
+                const size_t o_toff = slot_off(((size_t) sub_n_tok + 1) * sizeof(int32_t));
+                int32_t* const h_tok_off = reinterpret_cast<int32_t*>(h_base + o_toff);
+                d_tok_off = reinterpret_cast<int32_t*>(d_base + o_toff);
+                const size_t o_grow = slot_off((size_t) sub_rows * sizeof(int32_t));
+                int32_t* const h_gather_row = reinterpret_cast<int32_t*>(h_base + o_grow);
+                d_gather_row = reinterpret_cast<int32_t*>(d_base + o_grow);
+                const size_t o_gw = slot_off((size_t) sub_rows * sizeof(float));
+                float* const h_gather_w = reinterpret_cast<float*>(h_base + o_gw);
+                d_gather_w = reinterpret_cast<float*>(d_base + o_gw);
 
-            row = 0;
-            for (int j = 0; j < m_sub; ++j) {
-                const CudaAggExpertSlice& sl = sb.slices[(size_t) j];
-                const int off = agg_exp_off_[(size_t) sl.expert_id] + sl.row_offset;
-                for (int k = 0; k < sl.len; ++k, ++row) {
-                    const int32_t t = agg_row_tok_[(size_t) (off + k)];
-                    const int ti = agg_tok_pos_[(size_t) t];
-                    const int p = agg_csr_cur_[(size_t) ti]++;
-                    h_gather_row[p] = row;
-                    h_gather_w[p] = agg_row_w_[(size_t) (off + k)];
+                agg_csr_cur_.resize((size_t) sub_n_tok);
+                int csr_off = 0;
+                for (int i = 0; i < sub_n_tok; ++i) {
+                    h_tok_ids[i] = agg_csr_tok_[(size_t) i];
+                    h_tok_off[i] = csr_off;
+                    agg_csr_cur_[(size_t) i] = csr_off;
+                    csr_off += agg_csr_cnt_[(size_t) i];
+                }
+                h_tok_off[sub_n_tok] = csr_off;
+
+                row = 0;
+                for (int j = 0; j < m_sub; ++j) {
+                    const CudaAggExpertSlice& sl = sb.slices[(size_t) j];
+                    const int off = agg_exp_off_[(size_t) sl.expert_id] + sl.row_offset;
+                    for (int k = 0; k < sl.len; ++k, ++row) {
+                        const int32_t t = agg_row_tok_[(size_t) (off + k)];
+                        const int ti = agg_tok_pos_[(size_t) t];
+                        const int p = agg_csr_cur_[(size_t) ti]++;
+                        h_gather_row[p] = row;
+                        h_gather_w[p] = agg_row_w_[(size_t) (off + k)];
+                    }
                 }
             }
 
@@ -31612,21 +31649,41 @@ void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_car
                 Mmq::quantize(hx_, nullptr, mq2_, dt, ff, ff, sub_rows, st_);
             }
 
-            if (dn_at_ok) {
-                mmq_->mul_at(w_dn, d_sub_at_dn, dt, n_embd_, ff, m_sub, mq2_, d_sub_bounds, iota_,
-                             sub_rows, most_sub, dx_, n_embd_, st_, nullptr);
-            } else {
-                for (int j = 0; j < m_sub; ++j) {
-                    const CudaAggExpertSlice& sl = sb.slices[(size_t) j];
-                    const uint8_t* wj = is_cached ? (L.slot[(size_t) sl.expert_id] + gu2)
-                                                  : (stage_dn + (size_t) sl.aux_idx * stage_dn_step);
-                    mmq_->mul(wj, dt, n_embd_, ff, 0, 1, mq2_, d_sub_bounds + j, iota_,
-                              sub_rows, sl.len, dx_, n_embd_, st_, nullptr);
+            if (use_nvfp4_scatter) {
+                if (dn_at_ok) {
+                    if (!mmq_->mul_at_scatter(w_dn, d_sub_at_dn, dt, n_embd_, ff, m_sub, mq2_, d_sub_bounds,
+                                              d_sub_tok, d_sub_w, sub_rows, most_sub, cuda_agg_fo_, n_embd_, st_,
+                                              nullptr)) {
+                        throw std::logic_error("cuda_moe_rows_agg: mul_at_scatter rejected eligible NVFP4 down");
+                    }
+                } else {
+                    for (int j = 0; j < m_sub; ++j) {
+                        const CudaAggExpertSlice& sl = sb.slices[(size_t) j];
+                        const uint8_t* wj = is_cached ? (L.slot[(size_t) sl.expert_id] + gu2)
+                                                      : (stage_dn + (size_t) sl.aux_idx * stage_dn_step);
+                        if (!mmq_->mul_scatter(wj, dt, n_embd_, ff, 0, 1, mq2_, d_sub_bounds + j, d_sub_tok, d_sub_w,
+                                               sub_rows, sl.len, cuda_agg_fo_, n_embd_, st_, nullptr)) {
+                            throw std::logic_error("cuda_moe_rows_agg: mul_scatter rejected eligible NVFP4 down");
+                        }
+                    }
                 }
-            }
+            } else {
+                if (dn_at_ok) {
+                    mmq_->mul_at(w_dn, d_sub_at_dn, dt, n_embd_, ff, m_sub, mq2_, d_sub_bounds, iota_,
+                                 sub_rows, most_sub, dx_, n_embd_, st_, nullptr);
+                } else {
+                    for (int j = 0; j < m_sub; ++j) {
+                        const CudaAggExpertSlice& sl = sb.slices[(size_t) j];
+                        const uint8_t* wj = is_cached ? (L.slot[(size_t) sl.expert_id] + gu2)
+                                                      : (stage_dn + (size_t) sl.aux_idx * stage_dn_step);
+                        mmq_->mul(wj, dt, n_embd_, ff, 0, 1, mq2_, d_sub_bounds + j, iota_,
+                                  sub_rows, sl.len, dx_, n_embd_, st_, nullptr);
+                    }
+                }
 
-            moe_gather_add(dx_, d_tok_ids, d_tok_off, d_gather_row, d_gather_w, cuda_agg_fo_, n_embd_,
-                           sub_n_tok, sub_rows, win_tokens, st_);
+                moe_gather_add(dx_, d_tok_ids, d_tok_off, d_gather_row, d_gather_w, cuda_agg_fo_, n_embd_,
+                               sub_n_tok, sub_rows, win_tokens, st_);
+            }
             ck(cudaEventRecord((cudaEvent_t) ev_agg_tab_[tab_slot], cs(st_)), "cuda_agg tab");
         }
     };

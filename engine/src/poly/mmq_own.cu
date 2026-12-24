@@ -391,6 +391,68 @@ void Mmq::mul_at(const void* w, const int64_t* at, int ggml_type, int64_t w_rows
                                  std::to_string(w_cols) + "] at offsets");
 }
 
+bool Mmq::mul_scatter(const void* w, int ggml_type, int64_t w_rows, int64_t w_cols, size_t stride, int n,
+                      const void* xq, const int32_t* bounds, const int32_t* row_tok, const float* row_w,
+                      int64_t total_rows, int64_t max_rows, float* dst, int64_t ld_dst, void* stream,
+                      const int32_t* from) const {
+#if STRATA_POLY_X2
+    if (w_cols <= 0 || !x2_rows(ggml_type, w_cols) || !w || !row_tok || !row_w || !dst || !xq) return false;
+    if (n <= 0 || total_rows <= 0 || max_rows <= 0 || w_rows <= 0) return true;
+    nvfp4_x2_mul_scatter(w, w_rows, w_cols, stride, n, xq, bounds, row_tok, row_w, total_rows, max_rows, dst, ld_dst,
+                         stream, from);
+    return true;
+#else
+    (void) w;
+    (void) ggml_type;
+    (void) w_rows;
+    (void) w_cols;
+    (void) stride;
+    (void) n;
+    (void) xq;
+    (void) bounds;
+    (void) row_tok;
+    (void) row_w;
+    (void) total_rows;
+    (void) max_rows;
+    (void) dst;
+    (void) ld_dst;
+    (void) stream;
+    (void) from;
+    return false;
+#endif
+}
+
+bool Mmq::mul_at_scatter(const void* w, const int64_t* at, int ggml_type, int64_t w_rows, int64_t w_cols, int n,
+                         const void* xq, const int32_t* bounds, const int32_t* row_tok, const float* row_w,
+                         int64_t total_rows, int64_t max_rows, float* dst, int64_t ld_dst, void* stream,
+                         const int32_t* from) const {
+#if STRATA_POLY_X2
+    if (w_cols <= 0 || !x2_rows(ggml_type, w_cols) || !w || !at || !row_tok || !row_w || !dst || !xq) return false;
+    if (n <= 0 || total_rows <= 0 || max_rows <= 0 || w_rows <= 0) return true;
+    nvfp4_x2_mul_at_scatter(w, at, w_rows, w_cols, n, xq, bounds, row_tok, row_w, total_rows, max_rows, dst, ld_dst,
+                            stream, from);
+    return true;
+#else
+    (void) w;
+    (void) at;
+    (void) ggml_type;
+    (void) w_rows;
+    (void) w_cols;
+    (void) n;
+    (void) xq;
+    (void) bounds;
+    (void) row_tok;
+    (void) row_w;
+    (void) total_rows;
+    (void) max_rows;
+    (void) dst;
+    (void) ld_dst;
+    (void) stream;
+    (void) from;
+    return false;
+#endif
+}
+
 Mmq::Work Mmq::work(int ggml_type, int64_t w_rows, int64_t w_cols, int64_t rows, bool by_ids, int64_t ld_dst) {
     Work w;
     // int8 and FP4: straight to dst's rows

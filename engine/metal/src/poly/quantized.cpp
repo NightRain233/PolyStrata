@@ -3620,6 +3620,14 @@ void Mmq::mul_at(const void* w,const int64_t* at,int type,int64_t nr,int64_t nc,
     if(from && nc%(m3?32:64)!=0) throw std::logic_error("Metal MMQ reads no rows by index");
     mm_mul_launch(w,at,type,nr,nc,0,n,x,bounds,ids,total,max_rows,y,ld,s,from);
 }
+bool Mmq::mul_scatter(const void*,int,int64_t,int64_t,size_t,int,const void*,const int32_t*,const int32_t*,
+                      const float*,int64_t,int64_t,float*,int64_t,void*,const int32_t*) const {
+    return false;
+}
+bool Mmq::mul_at_scatter(const void*,const int64_t*,int,int64_t,int64_t,int,const void*,const int32_t*,const int32_t*,
+                         const float*,int64_t,int64_t,float*,int64_t,void*,const int32_t*) const {
+    return false;
+}
 }
 namespace strata::poly::metal_detail {
 int metal_mulr16_mode() { return mulr16_mode(); }
