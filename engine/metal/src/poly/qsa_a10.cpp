@@ -1270,6 +1270,16 @@ bool qsa_a10_attend_seqs_nvfp4_raw(const float* q, const Q4MetalKvSeqs& seqs,
         fexp, force_merge_v2, force_boost, /*allow_nvfp4=*/true);
 }
 
+void qsa_a10_launch_merge_raw(const float* part_acc, const float* part_m, const float* part_l,
+                              size_t acc_floats, size_t ml_floats,
+                              const float* qg, void* out_xh, float* out_f32, void* q8_out,
+                              bool want_xh, bool want_q8,
+                              int n_splits, int n_head, int rows, void* stream,
+                              bool use_w8) {
+    launch_qsa_a10_merge(part_acc, part_m, part_l, acc_floats, ml_floats,
+                         qg, out_xh, out_f32, q8_out, want_xh, want_q8,
+                         n_splits, n_head, rows, stream, use_w8);
+}
 }  // namespace metal_detail
 
 void metal_qsa_a10_fast_set_override(int v) noexcept {
