@@ -456,6 +456,92 @@ int main(int argc, char** argv) {
     run_case({12, 14, "Q4_K+Q6_K(hi-conc)"}, 2048, 512, 16, 8, {16, 32}, inf, false, rng, st);
     run_case({13, 13, "Q5_K(hi-conc)"},      2048, 512, 16, 8, {16, 32}, inf, false, rng, st);
 
+    // Exact 8-groups-of-8 identical routing parity check (8 distinct experts, each with cn=8):
+    // exercises exact cn=8 grouped-vs-ungrouped parity for Q4_K+Q6_K and Q5_K with strict 0-ULP grp vs ungrp.
+    auto run_exact8x8 = [&](const FormatCase& fc) {
+        const int n_embd = 2048, n_ff = 512, n_expert = 8, n_used = 8, n = 8, rr = 64;
+        const size_t gu_bytes = k::native_mmvq_weight_bytes(fc.gu_type, n_embd, n_ff);
+        const size_t gu2 = 2 * gu_bytes;
+        const size_t d_bytes = k::native_mmvq_weight_bytes(fc.d_type, n_ff, n_embd);
+        std::vector<void*> d_blobs(static_cast<size_t>(n_expert), nullptr);
+        for (int e = 0; e < n_expert; ++e) {
+            auto wg = make_random_weights(fc.gu_type, n_embd, n_ff, rng);
+            auto wu = make_random_weights(fc.gu_type, n_embd, n_ff, rng);
+            auto wd = make_random_weights(fc.d_type, n_ff, n_embd, rng);
+            std::vector<uint8_t> blob(gu2 + d_bytes);
+            std::memcpy(blob.data(), wg.data(), gu_bytes);
+            std::memcpy(blob.data() + gu_bytes, wu.data(), gu_bytes);
+            std::memcpy(blob.data() + gu2, wd.data(), d_bytes);
+            d_blobs[static_cast<size_t>(e)] = upload(blob);
+        }
+        const void* const* d_table = reinterpret_cast<const void* const*>(upload(d_blobs));
+        std::vector<int32_t> h_ids(static_cast<size_t>(rr));
+        for (int t = 0; t < n; ++t) {
+            for (int u = 0; u < n_used; ++u) h_ids[static_cast<size_t>(t * n_used + u)] = u;
+        }
+        int32_t* d_ids = upload(h_ids);
+
+        std::normal_distribution<float> nd(0.0f, 0.7f);
+        std::vector<float> h_x(static_cast<size_t>(n) * n_embd);
+        for (float& v : h_x) v = nd(rng);
+        float* d_x = upload(h_x);
+
+        const size_t xq_row = k::native_q8_1_bytes(n_embd);
+        const size_t hq_row = k::native_q8_1_bytes(n_ff);
+        void *d_xq = nullptr, *d_hq_ref = nullptr, *d_hq_got = nullptr, *d_grp = nullptr;
+        float *d_g = nullptr, *d_out_ref = nullptr, *d_out_got = nullptr;
+        ck(cudaMalloc(&d_xq, static_cast<size_t>(n) * xq_row), "xq");
+        ck(cudaMalloc(&d_hq_ref, static_cast<size_t>(rr) * hq_row), "hq_ref");
+        ck(cudaMalloc(&d_hq_got, static_cast<size_t>(rr) * hq_row), "hq_got");
+        ck(cudaMalloc(&d_grp, std::max(k::kMmvqIdsGroupBytes, p::kPolyMoeGroupBytes)), "grp");
+        ck(cudaMalloc(&d_g, static_cast<size_t>(rr) * 2 * n_ff * sizeof(float)), "g");
+        ck(cudaMalloc(&d_out_ref, static_cast<size_t>(rr) * n_embd * sizeof(float)), "out_ref");
+        ck(cudaMalloc(&d_out_got, static_cast<size_t>(rr) * n_embd * sizeof(float)), "out_got");
+        k::native_quantize_q8_1(d_x, d_xq, n_embd, n, st);
+
+        k::MmvqIds gu_ref{d_table, d_ids, 0, d_xq, xq_row, n_used, d_g, static_cast<size_t>(2 * n_ff),
+                          false, nullptr, false};
+        k::native_mmvq_ids(fc.gu_type, gu_ref, rr, n_embd, 2 * n_ff, st);
+        p::ExpertScales es{nullptr, nullptr, d_ids};
+        p::swiglu_clamp_q8_rows(d_g, d_hq_ref, n_ff, rr, inf, st, &es);
+        k::MmvqIds dn_ref{d_table, d_ids, gu2, d_hq_ref, hq_row, 1, d_out_ref, static_cast<size_t>(n_embd),
+                          false, nullptr, false};
+        k::native_mmvq_ids(fc.d_type, dn_ref, rr, n_ff, n_embd, st);
+        const auto ref = download(d_out_ref, static_cast<size_t>(rr) * n_embd);
+
+        p::PolyMoeFusedArgs fa;
+        fa.table = d_table; fa.ids = d_ids; fa.up_off = gu_bytes; fa.down_off = gu2;
+        fa.xq = d_xq; fa.hq = d_hq_got; fa.out = d_out_got; fa.grp_buf = d_grp;
+        fa.grp_bytes = std::max(k::kMmvqIdsGroupBytes, p::kPolyMoeGroupBytes);
+        fa.clamp_limit = inf; fa.n_tok = n; fa.n_used = n_used; fa.n_embd = n_embd; fa.n_ff = n_ff;
+
+        const bool exact_vs_ref = is_iq_exact_type(fc.gu_type) && is_iq_exact_type(fc.d_type);
+        p::poly_moe_fused_set_nt512(0);
+        p::poly_moe_fused_set_force_group(-1);
+        ck(cudaMemsetAsync(d_out_got, 0, static_cast<size_t>(rr) * n_embd * sizeof(float), st), "zero");
+        if (!p::poly_moe_fused_run(fc.gu_type, fc.d_type, fa, st)) {
+            std::fprintf(stderr, "poly_moe_fused_run returned false for %s\n", fc.name);
+            ++g_failures;
+        }
+        const auto got256 = download(d_out_got, static_cast<size_t>(rr) * n_embd);
+        check_compare(std::string(fc.name) + " 2048x512 n=8(8x8) NT=256 vs ref", ref, got256, exact_vs_ref);
+
+        p::poly_moe_fused_set_force_group(0);
+        ck(cudaMemsetAsync(d_out_got, 0, static_cast<size_t>(rr) * n_embd * sizeof(float), st), "zero");
+        p::poly_moe_fused_run(fc.gu_type, fc.d_type, fa, st);
+        const auto got_ungrp = download(d_out_got, static_cast<size_t>(rr) * n_embd);
+        check_compare(std::string(fc.name) + " n=8(8x8) grp vs ungrp (0-ULP)", got_ungrp, got256, true);
+
+        p::poly_moe_fused_set_nt512(-1);
+        p::poly_moe_fused_set_force_group(-1);
+        cudaFree(const_cast<void**>(d_table));
+        for (void* b : d_blobs) cudaFree(b);
+        cudaFree(d_ids); cudaFree(d_x); cudaFree(d_xq); cudaFree(d_hq_ref);
+        cudaFree(d_hq_got); cudaFree(d_grp); cudaFree(d_g); cudaFree(d_out_ref); cudaFree(d_out_got);
+    };
+    run_exact8x8({12, 14, "Q4_K+Q6_K(8x8)"});
+    run_exact8x8({13, 13, "Q5_K(8x8)"});
+
     if (bench) {
         const FormatCase kBench[] = {
             {17, 17, "IQ2_XS"},

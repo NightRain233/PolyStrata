@@ -2601,6 +2601,8 @@ bool Mmq::reads_by_index(int, int64_t) { return false; }
 bool Mmq::int8(int ggml_type, int64_t w_cols) { return mmq_block(ggml_type) && w_cols % 32 == 0; }
 bool Mmq::nvfp4(int, int64_t) { return false; }
 bool Mmq::nvfp4_fast() { return false; }
+bool Mmq::swiglu_nvfp4(const float*, void*, int, int, int64_t, float, float, float, const int32_t*, const float*,
+                       const float*, void*) { return false; }
 bool Mmq::supports_quantize_slice(int, int64_t) { return false; }
 void Mmq::quantize_slice(const float*, const int32_t*, void*, int, int64_t, int64_t, int64_t, int64_t, int64_t, void*) {
     throw std::logic_error("SYCL MMQ quantize_slice is not supported");

@@ -87,9 +87,14 @@ if(STRATA_BUILD_TESTS)
   add_test(NAME poly_wide_cap_test COMMAND poly_wide_cap_test)
   add_executable(poly_kv_restore_clear_test src/poly/kv_restore_clear_test.cpp)
   add_test(NAME poly_kv_restore_clear_test COMMAND poly_kv_restore_clear_test)
+  add_executable(kv_compact_refresh_test src/poly/kv_compact_refresh_test.cpp)
+  target_include_directories(kv_compact_refresh_test PRIVATE src/poly)
+  add_test(NAME kv_compact_refresh_test COMMAND kv_compact_refresh_test)
   add_executable(poly_vision_pictures_test src/poly/vision_pictures_test.cpp)
   target_include_directories(poly_vision_pictures_test PRIVATE include src/poly)
   add_test(NAME poly_vision_pictures_test COMMAND poly_vision_pictures_test)
+  add_executable(poly_bco_chunk_test src/poly/bco_chunk_test.cpp)
+  add_test(NAME poly_bco_chunk_test COMMAND poly_bco_chunk_test)
   add_executable(poly_cold_lut_cache_test src/poly/cold_lut_cache_test.cpp)
   target_link_libraries(poly_cold_lut_cache_test PRIVATE poly_cold_lut_cache)
   add_test(NAME poly_cold_lut_cache_test COMMAND poly_cold_lut_cache_test)
@@ -113,12 +118,22 @@ if(STRATA_BUILD_TESTS)
   add_executable(poly_wddm_hysteresis_test src/poly/wddm_hysteresis_test.cpp)
   target_include_directories(poly_wddm_hysteresis_test PRIVATE src/poly)
   add_test(NAME poly_wddm_hysteresis_test COMMAND poly_wddm_hysteresis_test)
+  add_executable(poly_vmm_big_pool_test src/poly/vmm_big_pool_test.cpp)
+  target_include_directories(poly_vmm_big_pool_test PRIVATE src/poly)
+  add_test(NAME poly_vmm_big_pool_test COMMAND poly_vmm_big_pool_test)
   add_executable(poly_dspark_q8_test src/poly/dspark_q8_test.cpp)
   target_include_directories(poly_dspark_q8_test PRIVATE src/poly)
   add_test(NAME poly_dspark_q8_test COMMAND poly_dspark_q8_test)
   add_executable(poly_metal_balanced_budget_test src/poly/metal_balanced_budget_test.cpp)
   target_include_directories(poly_metal_balanced_budget_test PRIVATE src/poly)
   add_test(NAME poly_metal_balanced_budget_test COMMAND poly_metal_balanced_budget_test)
+  add_executable(poly_kv_cold_interleave_test src/poly/kv_cold_interleave_test.cpp)
+  target_include_directories(poly_kv_cold_interleave_test PRIVATE src/poly)
+  add_test(NAME poly_kv_cold_interleave_test COMMAND poly_kv_cold_interleave_test)
+  add_executable(poly_kv_cold_io_pool_test src/poly/kv_cold_io_pool_test.cpp)
+  target_include_directories(poly_kv_cold_io_pool_test PRIVATE src/poly)
+  target_link_libraries(poly_kv_cold_io_pool_test PRIVATE Threads::Threads)
+  add_test(NAME poly_kv_cold_io_pool_test COMMAND poly_kv_cold_io_pool_test)
   add_executable(poly_metal_fast_load_test src/poly/metal_fast_load_test.cpp)
   target_include_directories(poly_metal_fast_load_test PRIVATE src/poly)
   add_test(NAME poly_metal_fast_load_test COMMAND poly_metal_fast_load_test)
@@ -134,6 +149,9 @@ if(STRATA_BUILD_TESTS)
   add_executable(poly_host_res_alloc_test src/poly/host_res_alloc_test.cpp)
   target_include_directories(poly_host_res_alloc_test PRIVATE src/poly)
   add_test(NAME poly_host_res_alloc_test COMMAND poly_host_res_alloc_test)
+  add_executable(canon_wkey_test src/poly/canon_wkey_test.cpp)
+  target_include_directories(canon_wkey_test PRIVATE src/poly)
+  add_test(NAME canon_wkey_test COMMAND canon_wkey_test)
   if(NOT MSVC)
     add_executable(poly_metal_compat_fp16_test src/poly/metal_compat_fp16_test.cpp)
     target_include_directories(poly_metal_compat_fp16_test PRIVATE metal/include)
@@ -172,12 +190,16 @@ endif()
 if(STRATA_BUILD_TESTS)
   add_executable(poly_bell_limits_test src/poly/bell_limits_test.cpp)
   add_test(NAME poly_bell_limits_test COMMAND poly_bell_limits_test)
+  add_executable(poly_demote_reclaim_test src/poly/demote_reclaim_test.cpp)
+  add_test(NAME poly_demote_reclaim_test COMMAND poly_demote_reclaim_test)
   add_executable(poly_bell_obs_test src/poly/bell_obs_test.cpp)
   add_test(NAME poly_bell_obs_test COMMAND poly_bell_obs_test)
   add_executable(poly_pinned_upload_test src/poly/pinned_upload_test.cpp)
   add_test(NAME poly_pinned_upload_test COMMAND poly_pinned_upload_test)
   add_executable(poly_hip_value_split_policy_test src/poly/hip_value_split_policy_test.cpp)
   add_test(NAME poly_hip_value_split_policy_test COMMAND poly_hip_value_split_policy_test)
+  add_executable(poly_nvfp4_swiglu_fuse_policy_test src/poly/nvfp4_swiglu_fuse_policy_test.cpp)
+  add_test(NAME poly_nvfp4_swiglu_fuse_policy_test COMMAND poly_nvfp4_swiglu_fuse_policy_test)
   add_executable(poly_device_pick_test src/poly/device_pick_test.cpp)
   add_test(NAME poly_device_pick_test COMMAND poly_device_pick_test)
   add_executable(poly_gdn_mma_control_test src/poly/gdn_mma_control_test.cpp)
@@ -186,6 +208,9 @@ if(STRATA_BUILD_TESTS)
   add_test(NAME poly_q35_scratch_arena_test COMMAND poly_q35_scratch_arena_test)
   add_executable(poly_stream_stage_test src/poly/stage_copy_test.cpp)
   add_test(NAME poly_stream_stage_test COMMAND poly_stream_stage_test)
+  add_executable(poly_stage_rest_coalesce_test src/poly/stage_rest_coalesce_test.cpp)
+  target_include_directories(poly_stage_rest_coalesce_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+  add_test(NAME poly_stage_rest_coalesce_test COMMAND poly_stage_rest_coalesce_test)
   add_executable(poly_split_plan_test src/poly/split_plan_test.cpp)
   add_test(NAME poly_split_plan_test COMMAND poly_split_plan_test)
   # the column Qwen3Next takes out of the file's fused beta/alpha (qwen3next.hpp), replayed against the steps of
@@ -212,6 +237,10 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(sampler_guard_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
   target_link_libraries(sampler_guard_test PRIVATE Threads::Threads)
   add_test(NAME sampler_guard_test COMMAND sampler_guard_test)
+  add_executable(sampler_fast_topp_test src/poly/sampler_fast_topp_test.cpp)
+  target_include_directories(sampler_fast_topp_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+  target_link_libraries(sampler_fast_topp_test PRIVATE Threads::Threads)
+  add_test(NAME sampler_fast_topp_test COMMAND sampler_fast_topp_test)
 endif()
 
 # Shared prepared-input GDN recurrence on the tensor cores (gdn_mma_tiles.cuh has the tiles it takes from llama.cpp's
@@ -479,7 +508,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                                  ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
                                                                  ${_strata_gpu_include_directories})
     add_library(strata_poly_qwen4_opt STATIC $<TARGET_OBJECTS:strata_poly_qsa_tc_obj> src/poly/qwen4_gdn_prompt.cu
-                src/poly/qwen4_qsa_select.cu)
+                src/poly/qwen4_qsa_select.cu src/poly/qwen4_gr_planes_mma.cu)
     target_include_directories(strata_poly_qwen4_opt PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                              ${_strata_gpu_include_directories})
     target_link_libraries(strata_poly_qwen4_opt PUBLIC ${_strata_poly_upstream_lib} ${_strata_gpu_runtime_target})
@@ -856,6 +885,14 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
       add_test(NAME poly_nvfp4_x2_fast_test COMMAND poly_nvfp4_x2_fast_test)
       set_tests_properties(poly_nvfp4_x2_fast_test PROPERTIES SKIP_RETURN_CODE 77)
 
+      add_executable(poly_nvfp4_swiglu_fuse_test src/poly/nvfp4_swiglu_fuse_test.cu)
+      target_include_directories(poly_nvfp4_swiglu_fuse_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                                                                     ${_strata_gpu_include_directories})
+      target_link_libraries(poly_nvfp4_swiglu_fuse_test PRIVATE strata_poly_kernels strata_poly_mmq ${_strata_poly_upstream_lib}
+                                                                ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+      add_test(NAME poly_nvfp4_swiglu_fuse_test COMMAND poly_nvfp4_swiglu_fuse_test)
+      set_tests_properties(poly_nvfp4_swiglu_fuse_test PROPERTIES SKIP_RETURN_CODE 77)
+
       add_executable(poly_nvfp4_down_scatter_test src/poly/nvfp4_down_scatter_test.cu)
       target_include_directories(poly_nvfp4_down_scatter_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
                                                                       ${_strata_gpu_include_directories})
@@ -921,6 +958,15 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                         ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
     add_test(NAME poly_qsa_gdn_opt_test COMMAND poly_qsa_gdn_opt_test)
     set_tests_properties(poly_qsa_gdn_opt_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+    add_executable(poly_qsa_pair_nvfp4_test src/poly/qsa_pair_nvfp4_test.cu)
+    target_include_directories(poly_qsa_pair_nvfp4_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                                ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                                                                ${_strata_gpu_include_directories})
+    target_link_libraries(poly_qsa_pair_nvfp4_test PRIVATE strata_poly_kernels strata_poly_qwen4_opt
+                                                           ${_strata_poly_upstream_lib} ${_strata_gpu_blas_target}
+                                                           ${_strata_gpu_runtime_target})
+    add_test(NAME poly_qsa_pair_nvfp4_test COMMAND poly_qsa_pair_nvfp4_test)
+    set_tests_properties(poly_qsa_pair_nvfp4_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   elseif(STRATA_ENABLE_HIP AND TARGET strata_poly_qwen4_opt AND NOT STRATA_POLY_MMQ)
     add_executable(poly_qwen4_hip_wmma_test src/poly/qwen4_hip_wmma_test.cu src/poly/qwen4.cu src/poly/kernels.cu)
     target_include_directories(poly_qwen4_hip_wmma_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -1190,6 +1236,25 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     add_test(NAME prefill_q8_gemm_test COMMAND prefill_q8_gemm_test)
     set_tests_properties(prefill_q8_gemm_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 
+    add_executable(prefill_q8_wide_tc_test src/poly/prefill_q8_wide_tc_test.cu)
+    target_include_directories(prefill_q8_wide_tc_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                               ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                                                               ${_strata_gpu_include_directories})
+    target_link_libraries(prefill_q8_wide_tc_test PRIVATE strata_poly_kernels ${_strata_poly_upstream_lib}
+                                                          ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+    add_test(NAME prefill_q8_wide_tc_test COMMAND prefill_q8_wide_tc_test)
+    set_tests_properties(prefill_q8_wide_tc_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
+    # Opt-in CUDA SM80+ q8_planes INT8 TC GR (STRATA_POLY_CUDA_GR_PLANES_MMA=1) + vec4 gr_norm parity tests
+    add_executable(qwen4_gr_planes_mma_test src/poly/qwen4_gr_planes_mma_test.cu)
+    target_include_directories(qwen4_gr_planes_mma_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                                ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                                                                ${_strata_gpu_include_directories})
+    target_link_libraries(qwen4_gr_planes_mma_test PRIVATE strata_poly_kernels ${_strata_poly_upstream_lib}
+                                                           ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+    add_test(NAME qwen4_gr_planes_mma_test COMMAND qwen4_gr_planes_mma_test)
+    set_tests_properties(qwen4_gr_planes_mma_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
     # W2-B: FP8 HC rows, wide masked-MMA MMVQ, and Blackwell sm_120a MXFP8 routed experts tests
     add_executable(hc_fp8_test src/poly/hc_fp8_test.cu)
     target_include_directories(hc_fp8_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -1208,6 +1273,15 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                  ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
     add_test(NAME wide_mmvq_test COMMAND wide_mmvq_test)
     set_tests_properties(wide_mmvq_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
+    add_executable(bf16_wide_gemv_test src/poly/bf16_wide_gemv_test.cu)
+    target_include_directories(bf16_wide_gemv_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                           ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                                                           ${_strata_gpu_include_directories})
+    target_link_libraries(bf16_wide_gemv_test PRIVATE strata_poly_kernels ${_strata_poly_upstream_lib}
+                                                      ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+    add_test(NAME bf16_wide_gemv_test COMMAND bf16_wide_gemv_test)
+    set_tests_properties(bf16_wide_gemv_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 
     add_executable(moe_mxfp8_test src/poly/moe_mxfp8_test.cu)
     target_include_directories(moe_mxfp8_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -1298,6 +1372,9 @@ if(STRATA_BUILD_TESTS)
   add_executable(poly_sycl_xe_caps_test src/poly/sycl_xe_caps_test.cpp)
   target_include_directories(poly_sycl_xe_caps_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/sycl/src/poly)
   add_test(NAME poly_sycl_xe_caps_test COMMAND poly_sycl_xe_caps_test)
+  add_executable(poly_bulk_pin_mirror_test src/poly/bulk_pin_mirror_test.cpp)
+  target_include_directories(poly_bulk_pin_mirror_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+  add_test(NAME poly_bulk_pin_mirror_test COMMAND poly_bulk_pin_mirror_test)
   add_executable(poly_cuda_moe_agg_test src/poly/cuda_moe_agg_test.cpp)
   target_include_directories(poly_cuda_moe_agg_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
   add_test(NAME poly_cuda_moe_agg_test COMMAND poly_cuda_moe_agg_test)

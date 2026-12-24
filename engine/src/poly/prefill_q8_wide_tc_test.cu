@@ -1,0 +1,548 @@
+// src/poly/prefill_q8_wide_tc_test.cu - Unit, parity, edge-case & CUDA Graph capture test for
+// opt-in wide COLS=32/64 q8_planes INT8 Tensor Core decode (STRATA_POLY_Q8P_WIDE_TC=1):
+//   (1) Default-OFF verification and override toggle
+//   (2) mmvq_multi / mmvq parity (1, 2, 3, and 5 matrices; non-multiple-of-32 n_out; K=256/512/2048;
+//       ncols = 1, 8, 16, 17, 31, 32, 33, 63, 64, 65) vs default chunked-16 reference
+//   (3) mmvq_swiglu_q8_1 parity (n_in=2048/256, n_out=512, clamp=7.0, unit & non-unit scales;
+//       ncols = 1, 8, 16, 17, 31, 32, 33, 63, 64) vs default chunked-16 reference
+//   (4) CUDA Graph capture & replay safety after warmup_wide_tc(dev)
+#include "prefill_q8_gemm.hpp"
+#include "strata/kernels/native_mmvq.hpp"
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <vector>
+
+namespace q8 = strata::poly::prefill_q8;
+
+namespace {
+
+struct alignas(2) BlockQ8_0 {
+    uint16_t d;
+    int8_t qs[32];
+};
+static_assert(sizeof(BlockQ8_0) == 34, "Q8_0 block size");
+
+struct alignas(4) BlockQ8_1 {
+    uint16_t d;
+    uint16_t s;
+    int8_t qs[32];
+};
+static_assert(sizeof(BlockQ8_1) == 36, "Q8_1 block size");
+
+void ck(cudaError_t e, const char* what) {
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "CUDA error (%s): %s\n", what, cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
+void fail(const char* msg) {
+    std::fprintf(stderr, "FAIL: %s\n", msg);
+    std::exit(1);
+}
+
+template <typename T>
+T* d_alloc(size_t count) {
+    T* p = nullptr;
+    ck(cudaMalloc(&p, std::max<size_t>(1, count) * sizeof(T)), "cudaMalloc");
+    return p;
+}
+
+template <typename T>
+T* d_upload(const std::vector<T>& h) {
+    T* p = d_alloc<T>(h.size());
+    if (!h.empty()) ck(cudaMemcpy(p, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice), "H2D");
+    return p;
+}
+
+template <typename T>
+std::vector<T> d_download(const T* d, size_t n) {
+    std::vector<T> h(n);
+    if (n) ck(cudaMemcpy(h.data(), d, n * sizeof(T), cudaMemcpyDeviceToHost), "D2H");
+    return h;
+}
+
+double u01(std::mt19937& rng) { return (rng() + 0.5) / 4294967296.0; }
+
+float randn(std::mt19937& rng, float sd = 0.7f) {
+    const double u = u01(rng), v = u01(rng);
+    return static_cast<float>(sd * std::sqrt(-2.0 * std::log(u)) * std::cos(6.283185307179586 * v));
+}
+
+std::vector<float> make_randn(size_t n, std::mt19937& rng, float sd = 0.7f) {
+    std::vector<float> out(n);
+    for (float& x : out) x = randn(rng, sd);
+    return out;
+}
+
+void make_q8_0(const std::vector<float>& wf, int64_t rows, int64_t cols, std::vector<BlockQ8_0>& out) {
+    const int64_t nb = cols / 32;
+    out.resize(static_cast<size_t>(rows * nb));
+    for (int64_t r = 0; r < rows; ++r) {
+        for (int64_t b = 0; b < nb; ++b) {
+            const float* p = &wf[static_cast<size_t>(r * cols + b * 32)];
+            float amax = 0.0f;
+            for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(p[i]));
+            const float d = amax / 127.0f;
+            const __half dh = __float2half(d);
+            const float d_eff = __half2float(dh);
+            const float id = d_eff > 0.0f ? (1.0f / d_eff) : 0.0f;
+            BlockQ8_0 blk{};
+            std::memcpy(&blk.d, &dh, 2);
+            for (int i = 0; i < 32; ++i) {
+                int q = static_cast<int>(std::lrintf(p[i] * id));
+                q = std::max(-127, std::min(127, q));
+                blk.qs[i] = static_cast<int8_t>(q);
+            }
+            out[static_cast<size_t>(r * nb + b)] = blk;
+        }
+    }
+}
+
+uint8_t* make_device_q8_planes(int n_out, int n_in, std::mt19937& rng, cudaStream_t st) {
+    std::vector<BlockQ8_0> wb;
+    make_q8_0(make_randn(static_cast<size_t>(n_out) * static_cast<size_t>(n_in), rng, 0.5f), n_out, n_in, wb);
+    const size_t bytes = q8::q8_planes_bytes(n_out, n_in);
+    uint8_t* d_pln = d_alloc<uint8_t>(bytes);
+    uint8_t* d_tmp = d_alloc<uint8_t>(bytes);
+    ck(cudaMemcpy(d_pln, wb.data(), bytes, cudaMemcpyHostToDevice), "q8_0 upload");
+    if (!q8::repack_q8_0_to_planes_inplace(d_pln, n_out, n_in, d_tmp, bytes, st)) {
+        fail("repack_q8_0_to_planes_inplace failed");
+    }
+    ck(cudaStreamSynchronize(st), "sync repack");
+    cudaFree(d_tmp);
+    return d_pln;
+}
+
+float max_abs_diff(const std::vector<float>& a, const std::vector<float>& b, size_t& nans) {
+    if (a.size() != b.size()) fail("size mismatch");
+    float mx = 0.0f;
+    nans = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (!std::isfinite(a[i]) || !std::isfinite(b[i])) {
+            ++nans;
+            continue;
+        }
+        mx = std::max(mx, std::fabs(a[i] - b[i]));
+    }
+    return mx;
+}
+
+float max_dequant_q8_1_diff(const std::vector<BlockQ8_1>& a, const std::vector<BlockQ8_1>& b,
+                            size_t& nans, size_t& byte_diffs, float& max_sum_err) {
+    if (a.size() != b.size()) fail("Q8_1 block count mismatch");
+    float mx = 0.0f;
+    nans = 0;
+    byte_diffs = 0;
+    max_sum_err = 0.0f;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (std::memcmp(&a[i], &b[i], sizeof(BlockQ8_1)) != 0) ++byte_diffs;
+        const float da = __half2float(__ushort_as_half(a[i].d));
+        const float db = __half2float(__ushort_as_half(b[i].d));
+        const float sa = __half2float(__ushort_as_half(a[i].s));
+        const float sb = __half2float(__ushort_as_half(b[i].s));
+        if (!std::isfinite(da) || !std::isfinite(db) || !std::isfinite(sa) || !std::isfinite(sb)) {
+            ++nans;
+            continue;
+        }
+        max_sum_err = std::max(max_sum_err, std::fabs(sa - sb));
+        for (int k = 0; k < 32; ++k) {
+            const float va = da * static_cast<float>(a[i].qs[k]);
+            const float vb = db * static_cast<float>(b[i].qs[k]);
+            mx = std::max(mx, std::fabs(va - vb));
+        }
+    }
+    return mx;
+}
+
+void test_default_off_and_override() {
+    q8::q8p_wide_tc_override(-1);
+    const char* env = std::getenv("STRATA_POLY_Q8P_WIDE_TC");
+    if (!env || env[0] == '\0' || env[0] == '0') {
+        if (q8::q8p_wide_tc_enabled()) fail("q8p_wide_tc_enabled() must be false by default when unset or 0");
+    }
+    q8::q8p_wide_tc_override(0);
+    if (q8::q8p_wide_tc_enabled()) fail("q8p_wide_tc_override(0) did not disable wide TC");
+    q8::q8p_wide_tc_override(1);
+    if (!q8::q8p_wide_tc_enabled()) fail("q8p_wide_tc_override(1) did not enable wide TC on SM80+");
+    q8::q8p_wide_tc_override(-1);
+    std::printf("[PASS] (1) Default-OFF and override toggle\n");
+}
+
+void test_mmvq_multi_wide(std::mt19937& rng, cudaStream_t st) {
+    const int k = 2048;
+    const int n0 = 12352;  // Qwen4 GDN wqkv_gate shape
+    const int n1 = 256;    // beta_alpha / router-sized
+    const int n2 = 2048;   // wo / sh_down shape
+    const int n3 = 260;    // non-multiple-of-32 tail-row test
+    const int n4 = 512;    // 5th matrix (full kMaxDecodeMats = 5)
+    const int max_c = 65;
+
+    uint8_t* d_w0 = make_device_q8_planes(n0, k, rng, st);
+    uint8_t* d_w1 = make_device_q8_planes(n1, k, rng, st);
+    uint8_t* d_w2 = make_device_q8_planes(n2, k, rng, st);
+    uint8_t* d_w3 = make_device_q8_planes(n3, k, rng, st);
+    uint8_t* d_w4 = make_device_q8_planes(n4, k, rng, st);
+
+    float* d_x = d_upload(make_randn(static_cast<size_t>(max_c) * k, rng, 0.7f));
+    void* d_xq = d_alloc<uint8_t>(strata::kernels::native_q8_1_bytes(k, 1) * static_cast<size_t>(max_c) + 4096);
+    strata::kernels::native_quantize_q8_1(d_x, d_xq, k * max_c, 1, st);
+    ck(cudaStreamSynchronize(st), "quantize x");
+
+    const int ns[5] = {n0, n1, n2, n3, n4};
+    const uint8_t* ws[5] = {d_w0, d_w1, d_w2, d_w3, d_w4};
+    const float scs[5] = {1.0f, 0.75f, 1.25f, 0.5f, 1.0f};
+    float* d_ref[5];
+    float* d_got[5];
+    for (int i = 0; i < 5; ++i) {
+        d_ref[i] = d_alloc<float>(static_cast<size_t>(max_c) * ns[i]);
+        d_got[i] = d_alloc<float>(static_cast<size_t>(max_c) * ns[i]);
+    }
+
+    const int ncols_list[] = {1, 8, 16, 17, 31, 32, 33, 63, 64, 65};
+    float worst_err = 0.0f;
+
+    for (int nc : ncols_list) {
+        // Case A: single matrix [12352, 2048]
+        {
+            q8::q8p_wide_tc_override(0);
+            q8::mmvq(d_w0, d_xq, d_ref[0], k, n0, nc, st, 1.0f);
+            q8::q8p_wide_tc_override(1);
+            q8::mmvq(d_w0, d_xq, d_got[0], k, n0, nc, st, 1.0f);
+            ck(cudaStreamSynchronize(st), "sync single");
+            size_t nans = 0;
+            const float err = max_abs_diff(d_download(d_got[0], static_cast<size_t>(nc) * n0),
+                                           d_download(d_ref[0], static_cast<size_t>(nc) * n0), nans);
+            worst_err = std::max(worst_err, err);
+            if (nans || err >= 1e-4f) {
+                std::fprintf(stderr, "FAIL mmvq single [12352,2048] nc=%d: nans=%zu err=%.3e\n", nc, nans, err);
+                std::exit(1);
+            }
+        }
+
+        // Case B: 2 matrices [256, 2048] + [2048, 2048] with non-unit scale
+        {
+            const q8::DecodeMat m_ref[2] = {{ws[1], d_ref[1], ns[1], scs[1]}, {ws[2], d_ref[2], ns[2], scs[2]}};
+            const q8::DecodeMat m_got[2] = {{ws[1], d_got[1], ns[1], scs[1]}, {ws[2], d_got[2], ns[2], scs[2]}};
+            q8::q8p_wide_tc_override(0);
+            q8::mmvq_multi(m_ref, 2, d_xq, k, nc, st);
+            q8::q8p_wide_tc_override(1);
+            q8::mmvq_multi(m_got, 2, d_xq, k, nc, st);
+            ck(cudaStreamSynchronize(st), "sync 2-mat");
+            for (int i = 1; i <= 2; ++i) {
+                size_t nans = 0;
+                const float err = max_abs_diff(d_download(d_got[i], static_cast<size_t>(nc) * ns[i]),
+                                               d_download(d_ref[i], static_cast<size_t>(nc) * ns[i]), nans);
+                worst_err = std::max(worst_err, err);
+                if (nans || err >= 1e-4f) {
+                    std::fprintf(stderr, "FAIL mmvq_multi 2-mat[%d] nc=%d: nans=%zu err=%.3e\n", i, nc, nans, err);
+                    std::exit(1);
+                }
+            }
+        }
+
+        // Case C: 3 matrices [12352, 2048] + [256, 2048] + [2048, 2048]
+        {
+            q8::DecodeMat m_ref[3], m_got[3];
+            for (int i = 0; i < 3; ++i) {
+                m_ref[i] = {ws[i], d_ref[i], ns[i], scs[i]};
+                m_got[i] = {ws[i], d_got[i], ns[i], scs[i]};
+            }
+            q8::q8p_wide_tc_override(0);
+            q8::mmvq_multi(m_ref, 3, d_xq, k, nc, st);
+            q8::q8p_wide_tc_override(1);
+            q8::mmvq_multi(m_got, 3, d_xq, k, nc, st);
+            ck(cudaStreamSynchronize(st), "sync 3-mat");
+            for (int i = 0; i < 3; ++i) {
+                size_t nans = 0;
+                const float err = max_abs_diff(d_download(d_got[i], static_cast<size_t>(nc) * ns[i]),
+                                               d_download(d_ref[i], static_cast<size_t>(nc) * ns[i]), nans);
+                worst_err = std::max(worst_err, err);
+                if (nans || err >= 1e-4f) {
+                    std::fprintf(stderr, "FAIL mmvq_multi 3-mat[%d] nc=%d: nans=%zu err=%.3e\n", i, nc, nans, err);
+                    std::exit(1);
+                }
+            }
+        }
+
+        // Case D: 5 matrices including non-multiple-of-32 n_out=260
+        {
+            q8::DecodeMat m_ref[5], m_got[5];
+            for (int i = 0; i < 5; ++i) {
+                m_ref[i] = {ws[i], d_ref[i], ns[i], scs[i]};
+                m_got[i] = {ws[i], d_got[i], ns[i], scs[i]};
+            }
+            q8::q8p_wide_tc_override(0);
+            q8::mmvq_multi(m_ref, 5, d_xq, k, nc, st);
+            q8::q8p_wide_tc_override(1);
+            q8::mmvq_multi(m_got, 5, d_xq, k, nc, st);
+            ck(cudaStreamSynchronize(st), "sync 5-mat");
+            for (int i = 0; i < 5; ++i) {
+                size_t nans = 0;
+                const float err = max_abs_diff(d_download(d_got[i], static_cast<size_t>(nc) * ns[i]),
+                                               d_download(d_ref[i], static_cast<size_t>(nc) * ns[i]), nans);
+                worst_err = std::max(worst_err, err);
+                if (nans || err >= 1e-4f) {
+                    std::fprintf(stderr, "FAIL mmvq_multi 5-mat[%d] nc=%d: nans=%zu err=%.3e\n", i, nc, nans, err);
+                    std::exit(1);
+                }
+            }
+        }
+    }
+
+    // Case E: short-K cp.async pipeline tail safety (K=256 -> steps=2 < NS=3,4; K=512 -> steps=4)
+    for (int ks : {256, 512}) {
+        const int no = 516;  // non-multiple-of-32
+        uint8_t* d_ws = make_device_q8_planes(no, ks, rng, st);
+        float* d_xs = d_upload(make_randn(static_cast<size_t>(64) * ks, rng, 0.7f));
+        void* d_xqs = d_alloc<uint8_t>(strata::kernels::native_q8_1_bytes(ks, 1) * 64u + 4096);
+        strata::kernels::native_quantize_q8_1(d_xs, d_xqs, ks * 64, 1, st);
+        float* d_yr = d_alloc<float>(static_cast<size_t>(64) * no);
+        float* d_yg = d_alloc<float>(static_cast<size_t>(64) * no);
+        for (int nc : {17, 31, 32, 33, 63, 64}) {
+            q8::q8p_wide_tc_override(0);
+            q8::mmvq(d_ws, d_xqs, d_yr, ks, no, nc, st, 1.0f);
+            q8::q8p_wide_tc_override(1);
+            q8::mmvq(d_ws, d_xqs, d_yg, ks, no, nc, st, 1.0f);
+            ck(cudaStreamSynchronize(st), "sync short-K");
+            size_t nans = 0;
+            const float err = max_abs_diff(d_download(d_yg, static_cast<size_t>(nc) * no),
+                                           d_download(d_yr, static_cast<size_t>(nc) * no), nans);
+            worst_err = std::max(worst_err, err);
+            if (nans || err >= 1e-4f) {
+                std::fprintf(stderr, "FAIL mmvq short-K=%d nc=%d: nans=%zu err=%.3e\n", ks, nc, nans, err);
+                std::exit(1);
+            }
+        }
+        cudaFree(d_ws);
+        cudaFree(d_xs);
+        cudaFree(d_xqs);
+        cudaFree(d_yr);
+        cudaFree(d_yg);
+    }
+
+    for (int i = 0; i < 5; ++i) {
+        cudaFree(d_ref[i]);
+        cudaFree(d_got[i]);
+    }
+    cudaFree(d_w0);
+    cudaFree(d_w1);
+    cudaFree(d_w2);
+    cudaFree(d_w3);
+    cudaFree(d_w4);
+    cudaFree(d_x);
+    cudaFree(d_xq);
+    q8::q8p_wide_tc_override(-1);
+    std::printf("[PASS] (2) mmvq / mmvq_multi wide TC parity (1/2/3/5 mats, K=256/512/2048, max_abs_err=%.2e)\n",
+                worst_err);
+}
+
+void test_swiglu_wide(std::mt19937& rng, cudaStream_t st) {
+    const int n_out = 512;
+    const float clamp_limit = 7.0f;
+    const int ncols_list[] = {1, 8, 16, 17, 31, 32, 33, 63, 64};
+
+    float worst_err = 0.0f;
+    float worst_sum_err = 0.0f;
+    size_t total_byte_diffs = 0;
+
+    for (int n_in : {2048, 256}) {
+        uint8_t* d_gate = make_device_q8_planes(n_out, n_in, rng, st);
+        uint8_t* d_up = make_device_q8_planes(n_out, n_in, rng, st);
+
+        const int max_c = 64;
+        float* d_x = d_upload(make_randn(static_cast<size_t>(max_c) * n_in, rng, 0.7f));
+        const size_t x_col_bytes = strata::kernels::native_q8_1_bytes(n_in, 1);
+        const size_t o_col_bytes = strata::kernels::native_q8_1_bytes(n_out, 1);
+        uint8_t* d_xq = d_alloc<uint8_t>(x_col_bytes * static_cast<size_t>(max_c) + 4096);
+        strata::kernels::native_quantize_q8_1(d_x, d_xq, n_in * max_c, 1, st);
+        ck(cudaStreamSynchronize(st), "quantize swiglu x");
+
+        BlockQ8_1* d_ref = d_alloc<BlockQ8_1>(static_cast<size_t>(max_c) * (n_out / 32));
+        BlockQ8_1* d_got = d_alloc<BlockQ8_1>(static_cast<size_t>(max_c) * (n_out / 32));
+
+        // Verify default-OFF refuses ncols > 16 and wide-ON refuses ncols > 64
+        q8::q8p_wide_tc_override(0);
+        if (q8::mmvq_swiglu_q8_1(d_gate, 1.0f, d_up, 1.0f, d_xq, d_got, n_in, n_out, 17, clamp_limit, st)) {
+            fail("mmvq_swiglu_q8_1 must return false for ncols=17 when wide TC is OFF");
+        }
+        if (q8::mmvq_swiglu_q8_1(d_gate, 1.0f, d_up, 1.0f, d_xq, d_got, n_in, n_out, 64, clamp_limit, st)) {
+            fail("mmvq_swiglu_q8_1 must return false for ncols=64 when wide TC is OFF");
+        }
+        q8::q8p_wide_tc_override(1);
+        if (q8::mmvq_swiglu_q8_1(d_gate, 1.0f, d_up, 1.0f, d_xq, d_got, n_in, n_out, 65, clamp_limit, st)) {
+            fail("mmvq_swiglu_q8_1 must return false for ncols=65 even when wide TC is ON");
+        }
+
+        const float g_scale = (n_in == 2048) ? 1.0f : 0.85f;
+        const float u_scale = (n_in == 2048) ? 1.0f : 1.15f;
+
+        for (int nc : ncols_list) {
+            const size_t n_blk = static_cast<size_t>(nc) * static_cast<size_t>(n_out / 32);
+            ck(cudaMemsetAsync(d_ref, 0, n_blk * sizeof(BlockQ8_1), st), "memset ref");
+            ck(cudaMemsetAsync(d_got, 0, n_blk * sizeof(BlockQ8_1), st), "memset got");
+
+            // Chunked-16 reference with wide TC OFF
+            q8::q8p_wide_tc_override(0);
+            for (int c0 = 0; c0 < nc; c0 += 16) {
+                const int chunk = std::min(16, nc - c0);
+                if (!q8::mmvq_swiglu_q8_1(d_gate, g_scale, d_up, u_scale,
+                                          d_xq + static_cast<size_t>(c0) * x_col_bytes,
+                                          reinterpret_cast<uint8_t*>(d_ref) + static_cast<size_t>(c0) * o_col_bytes,
+                                          n_in, n_out, chunk, clamp_limit, st)) {
+                    fail("chunked-16 reference mmvq_swiglu_q8_1 returned false");
+                }
+            }
+
+            // Single-launch wide TC candidate
+            q8::q8p_wide_tc_override(1);
+            if (!q8::mmvq_swiglu_q8_1(d_gate, g_scale, d_up, u_scale, d_xq, d_got,
+                                      n_in, n_out, nc, clamp_limit, st)) {
+                std::fprintf(stderr, "FAIL wide mmvq_swiglu_q8_1 returned false at n_in=%d nc=%d\n", n_in, nc);
+                std::exit(1);
+            }
+            ck(cudaStreamSynchronize(st), "sync swiglu");
+
+            size_t nans = 0, byte_diffs = 0;
+            float sum_err = 0.0f;
+            const float err = max_dequant_q8_1_diff(d_download(d_got, n_blk), d_download(d_ref, n_blk),
+                                                    nans, byte_diffs, sum_err);
+            worst_err = std::max(worst_err, err);
+            worst_sum_err = std::max(worst_sum_err, sum_err);
+            total_byte_diffs += byte_diffs;
+            if (nans || err >= 1e-3f || sum_err >= 1e-2f) {
+                std::fprintf(stderr,
+                             "FAIL mmvq_swiglu_q8_1 n_in=%d nc=%d: nans=%zu err=%.3e sum_err=%.3e byte_diffs=%zu\n",
+                             n_in, nc, nans, err, sum_err, byte_diffs);
+                std::exit(1);
+            }
+        }
+
+        cudaFree(d_gate);
+        cudaFree(d_up);
+        cudaFree(d_x);
+        cudaFree(d_xq);
+        cudaFree(d_ref);
+        cudaFree(d_got);
+    }
+
+    q8::q8p_wide_tc_override(-1);
+    std::printf(
+        "[PASS] (3) mmvq_swiglu_q8_1 wide TC parity (K=2048/256, max_dequant_err=%.2e, max_sum_err=%.2e, byte_diffs=%zu)\n",
+        worst_err, worst_sum_err, total_byte_diffs);
+}
+
+void test_cuda_graph_capture(int dev, std::mt19937& rng, cudaStream_t st) {
+    const int k = 2048, n_mm = 1024, n_swi = 512;
+    uint8_t* d_w = make_device_q8_planes(n_mm, k, rng, st);
+    uint8_t* d_gate = make_device_q8_planes(n_swi, k, rng, st);
+    uint8_t* d_up = make_device_q8_planes(n_swi, k, rng, st);
+    float* d_x = d_upload(make_randn(static_cast<size_t>(64) * k, rng, 0.7f));
+    void* d_xq = d_alloc<uint8_t>(strata::kernels::native_q8_1_bytes(k, 1) * 64u + 4096);
+    strata::kernels::native_quantize_q8_1(d_x, d_xq, k * 64, 1, st);
+    float* d_y_ref = d_alloc<float>(static_cast<size_t>(64) * n_mm);
+    float* d_y_grp = d_alloc<float>(static_cast<size_t>(64) * n_mm);
+    BlockQ8_1* d_q_ref = d_alloc<BlockQ8_1>(static_cast<size_t>(64) * (n_swi / 32));
+    BlockQ8_1* d_q_grp = d_alloc<BlockQ8_1>(static_cast<size_t>(64) * (n_swi / 32));
+    ck(cudaStreamSynchronize(st), "graph prep");
+
+    q8::q8p_wide_tc_override(1);
+    q8::warmup_wide_tc(dev);
+
+    for (int nc : {31, 32, 64}) {
+        // Eager reference
+        q8::mmvq(d_w, d_xq, d_y_ref, k, n_mm, nc, st, 1.0f);
+        if (!q8::mmvq_swiglu_q8_1(d_gate, 1.0f, d_up, 1.0f, d_xq, d_q_ref, k, n_swi, nc, 7.0f, st)) {
+            fail("eager wide swiglu failed in graph test");
+        }
+        ck(cudaStreamSynchronize(st), "graph eager");
+
+        // Capture & replay
+        ck(cudaMemsetAsync(d_y_grp, 0, static_cast<size_t>(nc) * n_mm * sizeof(float), st), "zero y_grp");
+        ck(cudaMemsetAsync(d_q_grp, 0, static_cast<size_t>(nc) * (n_swi / 32) * sizeof(BlockQ8_1), st), "zero q_grp");
+        ck(cudaStreamSynchronize(st), "zero sync");
+
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal), "begin capture");
+        q8::mmvq(d_w, d_xq, d_y_grp, k, n_mm, nc, st, 1.0f);
+        if (!q8::mmvq_swiglu_q8_1(d_gate, 1.0f, d_up, 1.0f, d_xq, d_q_grp, k, n_swi, nc, 7.0f, st)) {
+            fail("captured wide swiglu returned false");
+        }
+        ck(cudaStreamEndCapture(st, &graph), "end capture");
+        ck(cudaGraphInstantiateWithFlags(&exec, graph, 0), "instantiate graph");
+        ck(cudaGraphDestroy(graph), "destroy graph");
+        ck(cudaGraphLaunch(exec, st), "launch graph");
+        ck(cudaStreamSynchronize(st), "sync graph");
+        ck(cudaGraphExecDestroy(exec), "destroy exec");
+
+        size_t nans_mm = 0, nans_sw = 0, byte_diffs = 0;
+        float sum_err_sw = 0.0f;
+        const float err_mm = max_abs_diff(d_download(d_y_grp, static_cast<size_t>(nc) * n_mm),
+                                          d_download(d_y_ref, static_cast<size_t>(nc) * n_mm), nans_mm);
+        const float err_sw = max_dequant_q8_1_diff(d_download(d_q_grp, static_cast<size_t>(nc) * (n_swi / 32)),
+                                                   d_download(d_q_ref, static_cast<size_t>(nc) * (n_swi / 32)),
+                                                   nans_sw, byte_diffs, sum_err_sw);
+        if (nans_mm || nans_sw || err_mm > 0.0f || err_sw > 0.0f || sum_err_sw > 0.0f || byte_diffs != 0) {
+            std::fprintf(stderr,
+                         "FAIL CUDA Graph replay nc=%d: nans_mm=%zu nans_sw=%zu mm_err=%.3e sw_err=%.3e "
+                         "sw_sum_err=%.3e byte_diffs=%zu\n",
+                         nc, nans_mm, nans_sw, err_mm, err_sw, sum_err_sw, byte_diffs);
+            std::exit(1);
+        }
+    }
+
+    cudaFree(d_w);
+    cudaFree(d_gate);
+    cudaFree(d_up);
+    cudaFree(d_x);
+    cudaFree(d_xq);
+    cudaFree(d_y_ref);
+    cudaFree(d_y_grp);
+    cudaFree(d_q_ref);
+    cudaFree(d_q_grp);
+    q8::q8p_wide_tc_override(-1);
+    std::printf("[PASS] (4) CUDA Graph capture & replay safety (ncols=31/32/64)\n");
+}
+
+}  // namespace
+
+int main() {
+    int n_dev = 0;
+    if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev < 1) {
+        std::printf("SKIP: no CUDA device\n");
+        return 77;
+    }
+    int dev = 0;
+    ck(cudaGetDevice(&dev), "cudaGetDevice");
+    cudaDeviceProp prop{};
+    ck(cudaGetDeviceProperties(&prop, dev), "cudaGetDeviceProperties");
+    if (prop.major < 8) {
+        std::printf("SKIP: SM %d.%d < 8.0 (INT8 TC requires SM80+)\n", prop.major, prop.minor);
+        return 77;
+    }
+    std::printf("prefill_q8_wide_tc_test on %s (SM %d.%d)\n", prop.name, prop.major, prop.minor);
+
+    cudaStream_t st = nullptr;
+    ck(cudaStreamCreate(&st), "cudaStreamCreate");
+    std::mt19937 rng(20261224u);
+
+    test_default_off_and_override();
+    q8::warmup_wide_tc(dev);
+    test_mmvq_multi_wide(rng, st);
+    test_swiglu_wide(rng, st);
+    test_cuda_graph_capture(dev, rng, st);
+
+    ck(cudaStreamDestroy(st), "cudaStreamDestroy");
+    std::printf("ALL prefill_q8_wide_tc_test CHECKS PASSED\n");
+    return 0;
+}

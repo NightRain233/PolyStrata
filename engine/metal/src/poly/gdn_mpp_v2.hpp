@@ -52,6 +52,36 @@ bool metal_gdn_mpp_v2_prefill(const float* qkv_src, int qkv_stride,
                               int s_dim, int v_heads, int k_heads, int rows, float eps,
                               bool sigmoid_gate, void* stream, bool state_bf16 = false);
 
+/// Per-sequence descriptor for opt-in Apple10 batched multi-sequence GDN WY prefill (STRATA_METAL_GDN_WY_BATCH=1).
+struct GdnWyBatchItem {
+    const float* qkv_src = nullptr;
+    int qkv_stride = 0;
+    const float* z_src = nullptr;
+    int z_stride = 0;
+    const float* a_src = nullptr;
+    const float* b_src = nullptr;
+    int ab_stride = 0;
+    float* past = nullptr;
+    float* state = nullptr;
+    float* out = nullptr;
+    int rows = 0;  // must be in [16, 64] (num_chunks == 1)
+};
+static constexpr int kGdnWyBatchMaxItems = 16;
+
+/// Test-only runtime override for STRATA_METAL_GDN_WY_BATCH (-1 = env default, 0 = off, 1 = on).
+void metal_gdn_wy_batch_set_override(int mode) noexcept;
+
+/// True iff Apple10 + Metal 4 MPP + metal_prefill_a10_gdn_enabled() and STRATA_METAL_GDN_WY_BATCH is enabled (default OFF).
+/// Compiles 0 batch pipelines and allocates 0 bytes when disabled or on non-Apple10.
+bool metal_gdn_wy_batch_enabled() noexcept;
+
+/// Batched multi-sequence GDN WY prefill for 2..16 sequences with rows in [16, 64] (num_chunks == 1).
+/// Strictly fail-closed: returns false on disabled, n_items <= 1, overlapping past/state, ineligible args, or scratch failure.
+bool metal_gdn_wy_batch_prefill(const GdnWyBatchItem* items, int n_items,
+                                const float* conv_w, const float* dt, const float* a_vec,
+                                const float* o_norm, int s_dim, int v_heads, int k_heads,
+                                float eps, bool sigmoid_gate, void* stream, bool state_bf16 = false);
+
 /// Opt-in direct-FP16 output variant (STRATA_METAL_GDN_V2_FP16_OUT, default 0).
 /// Same as metal_gdn_mpp_v2_prefill() except Stage 3 clamps output to [-65504, 65504] and writes half4 directly
 /// into out_h (size_t(rows) * v_heads * 128 * sizeof(uint16_t), 8-byte aligned).
@@ -100,6 +130,20 @@ bool gdn_mpp_v2_prefill_h16_raw(const float* qkv_src, int qkv_stride,
                                 void* work, size_t work_bytes,
                                 int s_dim, int v_heads, int k_heads, int rows, float eps,
                                 bool sigmoid_gate, void* stream, bool state_bf16 = false);
+
+/// Bytes currently allocated by the lazy dedicated GdnWyBatchStore scratch buffer (0 when OFF or non-Apple10).
+size_t gdn_wy_batch_store_allocated_bytes() noexcept;
+
+/// Workspace byte size required by gdn_wy_batch_prefill_raw() for (n_items, v_heads, k_heads).
+size_t gdn_wy_batch_work_bytes(int n_items, int v_heads, int k_heads) noexcept;
+
+/// Direct raw launcher for batched GDN WY prefill using caller-supplied device workspace
+/// (for live parity & bench on Apple9 and Apple10 without touching GdnWyBatchStore or Apple10 policy gates).
+bool gdn_wy_batch_prefill_raw(const GdnWyBatchItem* items, int n_items,
+                              const float* conv_w, const float* dt, const float* a_vec,
+                              const float* o_norm, void* work, size_t work_bytes,
+                              int s_dim, int v_heads, int k_heads, float eps,
+                              bool sigmoid_gate, void* stream, bool state_bf16 = false);
 
 }  // namespace metal_detail
 }  // namespace strata::poly

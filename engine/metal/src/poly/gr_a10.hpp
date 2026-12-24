@@ -75,6 +75,16 @@ bool metal_gr_a10_down_inj_simt_k8_enabled() noexcept;
 /// Test-only runtime override for STRATA_METAL_GR_A10_DOWN_INJ_SIMT_K8 (-1 = env default, 0 = off, 1 = on).
 void metal_gr_a10_set_down_inj_simt_k8_override(int v) noexcept;
 
+/// Opt-in gate (STRATA_METAL_GR_A10_SK_FUSE, default 0):
+/// Atomic-free Split-K (sk=8) Apple10 MPP TileQ8_0_K8 GR down+inject + prologue-fused reduction in GR up
+/// for rows in [9, 16]. Automatically enables TileQ8_0_K8 repack of HC weights (when --metal-optimize is
+/// set without --dense-requant). Requires metal_gr_a10_enabled() && flag ON && sk_fuse pipelines ready.
+/// When OFF or on non-Apple10: 0 extra pipelines compiled and 0 extra GPU bytes allocated.
+bool metal_gr_a10_sk_fuse_enabled() noexcept;
+
+/// Test-only runtime override for STRATA_METAL_GR_A10_SK_FUSE (-1 = env default, 0 = off, 1 = on).
+void metal_gr_a10_set_sk_fuse_override(int v) noexcept;
+
 /// Standalone pure-SIMT TileQ8_0_K8 GR gate for non-Apple10 Apple9+ (M4+) GPUs.
 /// Strictly default OFF (requires STRATA_METAL_GR_A10_DOWN_INJ_SIMT_K8=1, gpu_gen >= 16,
 /// !metal_gr_a10_enabled(), optimize, and ready SIMT+norm pipelines). Allocates 0 bytes when OFF.
@@ -158,6 +168,12 @@ bool gr_a10_v5_gz2_flag_on() noexcept;
 /// Pure env/override check for STRATA_METAL_GR_A10_DOWN_INJ_SIMT_K8 (for policy tests on all Macs).
 bool gr_a10_down_inj_simt_k8_flag_on() noexcept;
 
+/// Pure env/override check for STRATA_METAL_GR_A10_SK_FUSE (for policy tests on all Macs).
+bool gr_a10_sk_fuse_flag_on() noexcept;
+
+/// True iff gr_a10_sk_fuse_ready() has been probed/compiled in this process (guaranteed false when OFF or non-Apple10).
+bool gr_a10_sk_fuse_ready_probed() noexcept;
+
 /// Direct utility kernel launchers into caller-supplied device buffers (for unit parity tests on M4 & Apple10).
 void gr_a10_norm_write_h_raw(float* r_io, const float* block_out, const float* prev_inject,
                              const float* w_norm, void* xn_h,
@@ -184,6 +200,13 @@ void gr_a10_down_inj_simt_k8_raw(const void* w_down, const void* w_inj, bool has
 void gr_a10_up_simt_k8_raw(const void* w_up, const void* lo_h, const void* xn_h,
                            float* out_mixed, void* out_xh,
                            int n_embd, int hc_lr, int rows, void* stream);
+
+/// Direct Apple10 atomic-free Split-K (sk=8) TileQ8_0_K8 GR Down+Inject + Prologue-Fused Up launcher
+/// (rows in [1, 16], hc == 4, hc_lr == 256, (hc_dim % 2048) == 0).
+void gr_a10_sk8_fuse_raw(const void* w_down, const void* w_inj, bool has_inject,
+                         const void* w_up, const void* xn_h, void* down_part,
+                         float* out_mixed, float* out_inj, void* out_xh,
+                         int n_embd, int hc, int hc_lr, int rows, void* stream);
 
 }  // namespace metal_detail
 }  // namespace strata::poly

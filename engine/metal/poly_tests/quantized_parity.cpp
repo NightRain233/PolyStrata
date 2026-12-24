@@ -3528,12 +3528,13 @@ int main(int argc, char** argv){
                 }
             }
         }
-        // (3) Pre-M4 Apple9 8-core topo: default OFF (fallback parity) + explicit STRATA_METAL_IQ4XS_FAST=1 opt-in parity
+        // (3) Pre-M4 Apple9 8-core 16 GiB topo: default OFF (fallback parity) + explicit STRATA_METAL_IQ4XS_FAST=1 opt-in parity
         {
             auto t8 = p::metal_detail::hw_topo();
             t8.is_apple10 = false;
             t8.gpu_gen = 15;
             t8.gpu_cores = 8;
+            t8.host_ram_bytes = uint64_t(16) << 30;
             p::metal_detail::set_hw_topo_override_for_test(&t8);
             p::metal_detail::set_m5_decode_for_test(0);
             p::metal_detail::set_iq4xs_fast_for_test(-1);
@@ -3599,8 +3600,59 @@ int main(int argc, char** argv){
                 auto t_gen15 = tm4; t_gen15.gpu_gen = 15; t_gen15.gpu_cores = cores;
                 p::metal_detail::set_hw_topo_override_for_test(&t_gen15);
                 if (p::metal_detail::metal_iq4xs_fast_enabled()) {
-                    std::printf("FAIL: iq4_xs fast expected default OFF on unmeasured Apple9 gpu_gen=15 (%dc)\n", cores);
+                    std::printf("FAIL: iq4_xs fast expected default OFF on unmeasured Apple9 gpu_gen=15 (%dc, 16 GiB)\n", cores);
                     ++bad;
+                }
+            }
+            // Verified Apple9 M3 24 GiB tier (gpu_gen=15, 8..10 cores, >18..<=24 GiB): default ON, clean rollback.
+            for (int cores : {8, 10}) {
+                auto t_m3_24g = tm4;
+                t_m3_24g.gpu_gen = 15;
+                t_m3_24g.gpu_cores = cores;
+                t_m3_24g.host_ram_bytes = uint64_t(24) << 30;
+                p::metal_detail::set_hw_topo_override_for_test(&t_m3_24g);
+                if (!p::metal_detail::metal_iq4xs_fast_enabled()) {
+                    std::printf("FAIL: iq4_xs fast expected default ON on Apple9 M3 (gen=15, %dc, 24 GiB, autotune=1)\n", cores);
+                    ++bad;
+                }
+            }
+            {
+                auto t_m3_24g = tm4;
+                t_m3_24g.gpu_gen = 15;
+                t_m3_24g.gpu_cores = 10;
+                t_m3_24g.host_ram_bytes = uint64_t(24) << 30;
+                p::metal_detail::set_hw_topo_override_for_test(&t_m3_24g);
+                p::metal_detail::set_metal_autotune_override_for_test(0);
+                if (p::metal_detail::metal_iq4xs_fast_enabled()) {
+                    std::printf("FAIL: iq4_xs fast expected OFF on Apple9 M3 24 GiB when autotune=0\n");
+                    ++bad;
+                }
+                p::metal_detail::set_metal_autotune_override_for_test(1);
+                p::metal_detail::set_iq4xs_fast_for_test(0);
+                if (p::metal_detail::metal_iq4xs_fast_enabled()) {
+                    std::printf("FAIL: iq4_xs fast expected OFF on Apple9 M3 24 GiB with STRATA_METAL_IQ4XS_FAST=0\n");
+                    ++bad;
+                }
+                p::metal_detail::set_iq4xs_fast_for_test(-1);
+
+                // Negative boundaries: M3 Pro 14c/18 GiB, M3 10c/18 GiB, M3 14c/16c/18c 24 GiB, M2 24 GiB, and host_ram_bytes == 0.
+                auto t_m3_10c_18g = t_m3_24g; t_m3_10c_18g.host_ram_bytes = uint64_t(18) << 30;
+                auto t_m3_pro_14c_18g = t_m3_10c_18g; t_m3_pro_14c_18g.gpu_cores = 14;
+                auto t_m3_14c_24g = t_m3_24g; t_m3_14c_24g.gpu_cores = 14;
+                auto t_m3_16c_24g = t_m3_24g; t_m3_16c_24g.gpu_cores = 16;
+                auto t_m3_18c_24g = t_m3_24g; t_m3_18c_24g.gpu_cores = 18;
+                auto t_m2_24g = t_m3_24g; t_m2_24g.gpu_gen = 14;
+                auto t_m3_ram0 = t_m3_24g; t_m3_ram0.host_ram_bytes = 0;
+                auto t_m4_ram0 = tm4; t_m4_ram0.gpu_cores = 10; t_m4_ram0.host_ram_bytes = 0;
+                for (const auto& t_off : {t_m3_10c_18g, t_m3_pro_14c_18g, t_m3_14c_24g, t_m3_16c_24g,
+                                          t_m3_18c_24g, t_m2_24g, t_m3_ram0, t_m4_ram0}) {
+                    p::metal_detail::set_hw_topo_override_for_test(&t_off);
+                    if (p::metal_detail::metal_iq4xs_fast_enabled()) {
+                        std::printf("FAIL: iq4_xs fast expected default OFF on unmeasured/ram0 Apple9 (gen=%d c=%d ram=%lluG)\n",
+                                    t_off.gpu_gen, t_off.gpu_cores,
+                                    static_cast<unsigned long long>(t_off.host_ram_bytes >> 30));
+                        ++bad;
+                    }
                 }
             }
             auto t_7c = tm4; t_7c.gpu_cores = 7;

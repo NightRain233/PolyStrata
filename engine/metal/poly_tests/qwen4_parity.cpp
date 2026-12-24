@@ -2560,24 +2560,58 @@ int test_qsa_topk_small_and_attend_gated(g::Stream s) {
             ++bad;
         }
         p::metal_detail::set_m5_decode_for_test(-1);
-        // Unmeasured non-Apple10 (M3 gen=15) must stay OFF.
+        // Unmeasured non-Apple10 tiers must stay OFF (M3 16 GiB, M3 10c 18 GiB, M3 Pro 14c 18/24 GiB,
+        // M3 10c 32 GiB, M3 7c 24 GiB, M2 10c 24 GiB).
+        struct TierCase { int gen; int cores; uint64_t ram_gib; };
+        const TierCase unmeasured_a9[] = {
+            {15, 10, 16}, {15, 10, 18}, {15, 14, 18}, {15, 14, 24},
+            {15, 16, 24}, {15, 10, 32}, {15,  7, 24}, {14, 10, 24},
+        };
         t.is_apple10 = false;
+        for (const TierCase& tc : unmeasured_a9) {
+            t.gpu_gen = tc.gen;
+            t.gpu_cores = tc.cores;
+            t.host_ram_bytes = tc.ram_gib << 30;
+            p::metal_detail::set_hw_topo_override_for_test(&t);
+            if (fn()) {
+                std::printf("FAIL %s gate: expected false on unmeasured non-apple10 (gen=%d c=%d ram=%lluG)\n",
+                            env_name, tc.gen, tc.cores, static_cast<unsigned long long>(tc.ram_gib));
+                ++bad;
+            }
+        }
+        // Verified Apple9 tiers: M4 (gen=16, 10c, 16 GiB) and M3 24 GiB (gen=15, 8c/10c, 24 GiB).
+        const TierCase verified_a9[] = {
+            {16, 10, 16}, {15, 8, 24}, {15, 10, 24},
+        };
+        for (const TierCase& tc : verified_a9) {
+            t.gpu_gen = tc.gen;
+            t.gpu_cores = tc.cores;
+            t.host_ram_bytes = tc.ram_gib << 30;
+            p::metal_detail::set_hw_topo_override_for_test(&t);
+            if (fn() != a9_m4_auto_on) {
+                std::printf("FAIL %s gate: expected %s on verified Apple9 (gen=%d c=%d ram=%lluG)\n",
+                            env_name, a9_m4_auto_on ? "true" : "false", tc.gen, tc.cores,
+                            static_cast<unsigned long long>(tc.ram_gib));
+                ++bad;
+            }
+        }
+        // Rollback on verified Apple9 M3 24 GiB via autotune=0 and override=0.
         t.gpu_gen = 15;
         t.gpu_cores = 10;
-        t.host_ram_bytes = uint64_t(16) << 30;
+        t.host_ram_bytes = uint64_t(24) << 30;
         p::metal_detail::set_hw_topo_override_for_test(&t);
+        p::metal_detail::set_metal_autotune_override_for_test(0);
         if (fn()) {
-            std::printf("FAIL %s gate: expected false on simulated unmeasured non-apple10\n", env_name);
+            std::printf("FAIL %s gate: expected false on M3 24 GiB when autotune=0\n", env_name);
             ++bad;
         }
-        // Verified Apple9 M4 tier (gen=16, 10c, 16 GiB).
-        t.gpu_gen = 16;
-        p::metal_detail::set_hw_topo_override_for_test(&t);
-        if (fn() != a9_m4_auto_on) {
-            std::printf("FAIL %s gate: expected %s on simulated Apple9 M4 tier\n",
-                        env_name, a9_m4_auto_on ? "true" : "false");
+        p::metal_detail::set_metal_autotune_override_for_test(1);
+        set_ov(0);
+        if (fn()) {
+            std::printf("FAIL %s gate: expected false on M3 24 GiB when override=0\n", env_name);
             ++bad;
         }
+        set_ov(-1);
         p::metal_detail::set_m5_decode_for_test(-1);
         p::metal_detail::set_metal_autotune_override_for_test(-1);
         p::metal_detail::set_hw_topo_override_for_test(nullptr);

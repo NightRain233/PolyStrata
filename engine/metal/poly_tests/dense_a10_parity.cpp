@@ -612,9 +612,17 @@ int test_splitk_a10_policy(bool is_a10) {
     p::metal_splitk_a10_set_override(1);
     p::metal_dense_a10_q6k_v2_set_override(0);
     p::metal_dense_a10_tm32_large_set_override(-1);
-    expect(md::dense_a10_tm32_large_flag_on() ==
-               (md::parse_optional_bool_env("STRATA_METAL_DENSE_A10_TM32_LARGE") == 1),
-           "tm32_large default must follow STRATA_METAL_DENSE_A10_TM32_LARGE == 1");
+    {
+        const int env_tm32l = md::parse_optional_bool_env("STRATA_METAL_DENSE_A10_TM32_LARGE");
+        const bool want_tm32l = (env_tm32l >= 0) ? (env_tm32l != 0) : md::metal_tier_defaults_now().dense_a10_tm32_large;
+        expect(md::dense_a10_tm32_large_flag_on() == want_tm32l,
+               "tm32_large default must match env or metal_tier_defaults_now()");
+        if (env_tm32l < 0) {
+            md::set_metal_autotune_override_for_test(0);
+            expect(!md::dense_a10_tm32_large_flag_on(), "tm32_large autotune=0 must roll back to OFF");
+            md::set_metal_autotune_override_for_test(-1);
+        }
+    }
     p::metal_dense_a10_tm32_large_set_override(0);
     expect(!md::dense_a10_tm32_large_flag_on(), "tm32_large override(0) must set flag OFF");
     expect(!p::metal_dense_a10_tm32_large_enabled(), "tm32_large override(0) must disable enabled()");
@@ -3519,9 +3527,12 @@ int test_bf16_policy(bool is_a10) {
         expect(std::string_view(md::dense_a10_pick_label(30, 2048, 640, 9)) == "16_k4",
                "non-Apple10 BF16_K8_R16=0 policy rows=9 -> 16_k4");
         p::metal_dense_a10_bf16_k8_r32_set_override(-1);
-        expect(md::dense_a10_bf16_k8_r32_flag_on() ==
-                   (md::parse_optional_bool_env("STRATA_METAL_DENSE_A10_BF16_K8_R32") == 1),
-               "non-Apple10 BF16_K8_R32 default must follow env == 1");
+        {
+            const int env_r32 = md::parse_optional_bool_env("STRATA_METAL_DENSE_A10_BF16_K8_R32");
+            const bool want_r32 = (env_r32 >= 0) ? (env_r32 != 0) : md::metal_tier_defaults_now().dense_a10_bf16_k8_r32;
+            expect(md::dense_a10_bf16_k8_r32_flag_on() == want_r32,
+                   "non-Apple10 BF16_K8_R32 default must match env or tier default");
+        }
         p::metal_dense_a10_bf16_k8_r32_set_override(1);
         expect(md::dense_a10_bf16_k8_r32_flag_on(), "BF16_K8_R32 override(1) flag");
         expect(!p::metal_dense_a10_bf16_k8_r32_enabled(), "non-Apple10 must disable BF16_K8_R32");
@@ -3566,12 +3577,14 @@ int test_bf16_policy(bool is_a10) {
         expect(!p::metal_dense_a10_bf16_fits(30, 64, 128, 4), "bf16 rejects ni=64");
         expect(!p::metal_dense_a10_bf16_fits(30, 192, 128, 4), "bf16 rejects ni=192");
         expect(!p::metal_dense_a10_bf16_fits(8, 2048, 128, 4), "bf16 rejects non-30 type");
+        p::metal_dense_a10_bf16_k8_r16_set_override(0);
+        p::metal_dense_a10_bf16_k8_r32_set_override(0);
         expect(std::string_view(md::dense_a10_pick_label(30, 2048, 640, 4)) == "16_k8",
                "bf16 idx_q+idx_k rows<=8 must pick 16_k8 (sk=1)");
         expect(std::string_view(md::dense_a10_pick_label(30, 2048, 128, 8)) == "16_k8",
                "bf16 idx_k rows=8 must pick 16_k8 (sk=1)");
         expect(std::string_view(md::dense_a10_pick_label(30, 2048, 640, 12)) == "16_k4",
-               "bf16 idx_q+idx_k rows>8 must pick 16_k4 (sk=1)");
+               "bf16 idx_q+idx_k rows>8 with K8_R16=0 must pick 16_k4 (sk=1)");
         p::metal_dense_a10_bf16_k8_r16_set_override(1);
         expect(md::dense_a10_bf16_k8_r16_flag_on(), "BF16_K8_R16 override(1) must enable flag");
         const int pair_idx[2] = {512, 128};
@@ -3593,13 +3606,13 @@ int test_bf16_policy(bool is_a10) {
                "BF16_K8_R32=1 rows=32 must pick 16_k8");
         p::metal_dense_a10_bf16_k8_r32_set_override(0);
         expect(!p::metal_dense_a10_bf16_k8_r32_enabled(), "BF16_K8_R32=0 must disable");
+        expect(std::string_view(md::dense_a10_pick_label(30, 2048, 640, 16)) == "16_k8",
+               "BF16_K8_R32=0 BF16_K8_R16=1 rows=16 must pick 16_k8 (sk=1)");
+        expect(std::string_view(md::dense_a10_pick_label(30, 2048, 640, 17)) == "16_k4",
+               "BF16_K8_R32=0 BF16_K8_R16=1 rows=17 must stay 16_k4 (sk=1)");
         expect(std::string_view(md::dense_a10_pick_label(30, 2048, 640, 20)) == "16_k4",
                "BF16_K8_R32=0 BF16_K8_R16=1 rows=20 must pick 16_k4");
         p::metal_dense_a10_bf16_k8_r32_set_override(-1);
-        expect(std::string_view(md::dense_a10_pick_label(30, 2048, 640, 16)) == "16_k8",
-               "BF16_K8_R16=1 rows=16 must pick 16_k8 (sk=1)");
-        expect(std::string_view(md::dense_a10_pick_label(30, 2048, 640, 17)) == "16_k4",
-               "BF16_K8_R16=1 rows=17 must stay 16_k4 (sk=1)");
         p::metal_dense_a10_bf16_k8_r16_set_override(-1);
         expect(std::string_view(md::dense_a10_pick_label(30, 2048, 2048, 4)) == "16_k4",
                "bf16 ple_value 2048 must pick 16_k4 (sk=1)");
@@ -4190,13 +4203,22 @@ int test_apple10_tm32_large_parity(g::Stream s, std::mt19937& rng) {
 int test_planar_q6k_tm32_ft1(g::Stream s, bool is_a10, std::mt19937& rng) {
     int bad = 0;
     p::metal_planar_q6k_tm32_ft1_set_override(-1);
-    const char* env = std::getenv("STRATA_METAL_PLANAR_Q6K_TM32_FT1");
-    const bool env_on = env && std::string_view(env) == "1";
-    if (md::planar_q6k_tm32_ft1_flag_on() != env_on ||
-        p::metal_planar_q6k_tm32_ft1_enabled() != (is_a10 && env_on)) {
-        std::printf("FAIL planar_q6k_tm32_ft1: default mismatch (flag=%d en=%d is_a10=%d)\n",
-                    int(md::planar_q6k_tm32_ft1_flag_on()), int(p::metal_planar_q6k_tm32_ft1_enabled()), int(is_a10));
+    const int env_ft1 = md::parse_optional_bool_env("STRATA_METAL_PLANAR_Q6K_TM32_FT1");
+    const bool want_on = (env_ft1 >= 0) ? (env_ft1 != 0) : md::metal_tier_defaults_now().planar_q6k_tm32_ft1;
+    if (md::planar_q6k_tm32_ft1_flag_on() != want_on ||
+        p::metal_planar_q6k_tm32_ft1_enabled() != (is_a10 && want_on)) {
+        std::printf("FAIL planar_q6k_tm32_ft1: default mismatch (flag=%d en=%d want=%d is_a10=%d)\n",
+                    int(md::planar_q6k_tm32_ft1_flag_on()), int(p::metal_planar_q6k_tm32_ft1_enabled()),
+                    int(want_on), int(is_a10));
         ++bad;
+    }
+    if (env_ft1 < 0) {
+        md::set_metal_autotune_override_for_test(0);
+        if (md::planar_q6k_tm32_ft1_flag_on() || p::metal_planar_q6k_tm32_ft1_enabled()) {
+            std::printf("FAIL planar_q6k_tm32_ft1: autotune=0 rollback failed\n");
+            ++bad;
+        }
+        md::set_metal_autotune_override_for_test(-1);
     }
     p::metal_planar_q6k_tm32_ft1_set_override(0);
     if (md::planar_q6k_tm32_ft1_flag_on() || p::metal_planar_q6k_tm32_ft1_enabled()) {

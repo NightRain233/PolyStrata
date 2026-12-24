@@ -400,7 +400,7 @@ int test_policy_and_guards(g::Stream s, bool is_a10) {
         }
     };
 
-    // Default-OFF check (with overrides cleared to -1)
+    // Tier-aware default check (with overrides cleared to -1) + autotune=0 rollback
     p::metal_qsa_a10_fast_set_override(-1);
     p::metal_qsa_a10_fexp_set_override(-1);
     p::metal_qsa_a10_merge_v2_set_override(-1);
@@ -408,25 +408,44 @@ int test_policy_and_guards(g::Stream s, bool is_a10) {
     p::metal_qsa_seqs_split_boost_set_override(-1);
     p::metal_qsa_decode_shared_pfx_set_override(-1);
 
+    const auto td = md::metal_tier_defaults_now();
+    const bool a10_opt = is_a10 && g::metal::optimize();
     if (!std::getenv("STRATA_METAL_QSA_A10_FAST")) {
-        expect(!p::metal_qsa_a10_fast_enabled(), "QSA_A10_FAST must default OFF");
+        expect(p::metal_qsa_a10_fast_enabled() == (a10_opt && td.qsa_a10_fast),
+               "QSA_A10_FAST default must match tier default");
     }
     if (!std::getenv("STRATA_METAL_QSA_A10_FEXP")) {
-        expect(!p::metal_qsa_a10_fexp_enabled(), "QSA_A10_FEXP must default OFF");
+        expect(p::metal_qsa_a10_fexp_enabled() == (p::metal_qsa_a10_fast_enabled() && td.qsa_a10_fexp),
+               "QSA_A10_FEXP default must match tier default");
     }
     if (!std::getenv("STRATA_METAL_QSA_A10_MERGE_V2")) {
-        expect(!p::metal_qsa_a10_merge_v2_enabled(), "QSA_A10_MERGE_V2 must default OFF");
+        expect(p::metal_qsa_a10_merge_v2_enabled() == (p::metal_qsa_a10_fast_enabled() && td.qsa_a10_merge_v2),
+               "QSA_A10_MERGE_V2 default must match tier default");
     }
     if (!std::getenv("STRATA_METAL_QSA_A10_COW")) {
-        expect(!p::metal_qsa_a10_cow_enabled(), "QSA_A10_COW must default OFF");
+        expect(p::metal_qsa_a10_cow_enabled() == (p::metal_qsa_a10_fast_enabled() && td.qsa_a10_cow),
+               "QSA_A10_COW default must match tier default");
     }
     if (!std::getenv("STRATA_METAL_QSA_SEQS_SPLIT_BOOST")) {
-        expect(!p::metal_qsa_seqs_split_boost_enabled(), "QSA_SEQS_SPLIT_BOOST must default OFF");
-        expect(p::metal_qsa_seqs_split_boost() == 0, "seqs_split_boost must default 0");
+        const int want_boost = (p::metal_qsa_a10_fast_enabled() && p::metal_qsa_a10_merge_v2_enabled())
+                                   ? td.qsa_seqs_split_boost
+                                   : 0;
+        expect(p::metal_qsa_seqs_split_boost() == want_boost, "seqs_split_boost default must match tier default");
+        expect(p::metal_qsa_seqs_split_boost_enabled() == (want_boost > 0),
+               "QSA_SEQS_SPLIT_BOOST default enabled must match tier default");
     }
     if (!std::getenv("STRATA_METAL_QSA_DECODE_SHARED_PFX")) {
-        expect(!p::metal_qsa_decode_shared_pfx_enabled(), "QSA_DECODE_SHARED_PFX must default OFF");
+        expect(p::metal_qsa_decode_shared_pfx_enabled() == (a10_opt && td.qsa_decode_shared_pfx),
+               "QSA_DECODE_SHARED_PFX default must match tier default");
     }
+    md::set_metal_autotune_override_for_test(0);
+    if (!std::getenv("STRATA_METAL_QSA_A10_FAST")) expect(!p::metal_qsa_a10_fast_enabled(), "QSA_A10_FAST autotune=0 OFF");
+    if (!std::getenv("STRATA_METAL_QSA_A10_FEXP")) expect(!p::metal_qsa_a10_fexp_enabled(), "QSA_A10_FEXP autotune=0 OFF");
+    if (!std::getenv("STRATA_METAL_QSA_A10_MERGE_V2")) expect(!p::metal_qsa_a10_merge_v2_enabled(), "QSA_A10_MERGE_V2 autotune=0 OFF");
+    if (!std::getenv("STRATA_METAL_QSA_A10_COW")) expect(!p::metal_qsa_a10_cow_enabled(), "QSA_A10_COW autotune=0 OFF");
+    if (!std::getenv("STRATA_METAL_QSA_SEQS_SPLIT_BOOST")) expect(p::metal_qsa_seqs_split_boost() == 0, "QSA_SEQS_SPLIT_BOOST autotune=0 -> 0");
+    if (!std::getenv("STRATA_METAL_QSA_DECODE_SHARED_PFX")) expect(!p::metal_qsa_decode_shared_pfx_enabled(), "QSA_DECODE_SHARED_PFX autotune=0 OFF");
+    md::set_metal_autotune_override_for_test(-1);
 
     // parse_qsa_seqs_split_boost_env checks
     expect(md::parse_qsa_seqs_split_boost_env(nullptr) == 0, "boost null -> 0");
@@ -522,13 +541,22 @@ int test_policy_and_guards(g::Stream s, bool is_a10) {
                 make_topo(false, 16, 8, 16),
                 make_topo(false, 16, 10, 16),
                 make_topo(false, 16, 16, 24),
+                make_topo(false, 15, 8, 24),   // verified Apple9 M3 8c 24 GiB
+                make_topo(false, 15, 10, 24),  // verified Apple9 M3 10c 24 GiB
             };
             for (const auto& t : on_tiers) {
                 md::set_hw_topo_override_for_test(&t);
-                expect(p::metal_qsa_nvfp4_fast_enabled(), "nvfp4_fast: verified Apple9 M4 tier must default ON");
+                expect(p::metal_qsa_nvfp4_fast_enabled(), "nvfp4_fast: verified Apple9 tier must default ON");
             }
             const md::MetalHwTopo off_tiers[] = {
-                make_topo(false, 15, 10, 16),  // M3 (gen < 16)
+                make_topo(false, 15, 10, 16),  // M3 16 GiB (<= 18 GiB)
+                make_topo(false, 15, 10, 18),  // M3 18 GiB (<= 18 GiB boundary)
+                make_topo(false, 15, 14, 18),  // M3 Pro 14c 18 GiB (unmeasured)
+                make_topo(false, 15, 14, 24),  // M3 Pro 14c 24 GiB (> 10 cores)
+                make_topo(false, 15, 16, 24),  // M3 16c 24 GiB (> 10 cores)
+                make_topo(false, 15, 10, 32),  // M3 32 GiB (> 24 GiB)
+                make_topo(false, 15, 7, 24),   // M3 < 8 cores
+                make_topo(false, 14, 10, 24),  // M2 24 GiB (gen == 14)
                 make_topo(false, 16, 10, 32),  // M4 32G (> 24 GiB)
                 make_topo(false, 16, 20, 24),  // M4 20c (> 16 cores)
                 make_topo(false, 16, 7, 16),   // < 8 cores
@@ -541,20 +569,26 @@ int test_policy_and_guards(g::Stream s, bool is_a10) {
                 expect(!p::metal_qsa_nvfp4_fast_enabled(), "nvfp4_fast: unmeasured Apple9 / Apple10 must default OFF");
             }
             const md::MetalHwTopo m4_16g = make_topo(false, 16, 10, 16);
-            md::set_hw_topo_override_for_test(&m4_16g);
+            const md::MetalHwTopo m3_24g = make_topo(false, 15, 10, 24);
             md::set_metal_autotune_override_for_test(0);
-            expect(!p::metal_qsa_nvfp4_fast_enabled(), "nvfp4_fast: autotune=0 must disable");
+            md::set_hw_topo_override_for_test(&m4_16g);
+            expect(!p::metal_qsa_nvfp4_fast_enabled(), "nvfp4_fast: autotune=0 must disable on M4");
+            md::set_hw_topo_override_for_test(&m3_24g);
+            expect(!p::metal_qsa_nvfp4_fast_enabled(), "nvfp4_fast: autotune=0 must disable on M3 24 GiB");
         }
         const md::MetalHwTopo m4_16g = make_topo(false, 16, 10, 16);
+        const md::MetalHwTopo m3_24g = make_topo(false, 15, 10, 24);
         const md::MetalHwTopo m3_16g = make_topo(false, 15, 10, 16);
         const md::MetalHwTopo a10_64g = make_topo(true, 17, 40, 64);
         md::set_metal_autotune_override_for_test(1);
         md::set_hw_topo_override_for_test(&m4_16g);
         p::metal_qsa_nvfp4_fast_set_override(0);
         expect(!p::metal_qsa_nvfp4_fast_enabled(), "nvfp4_fast: override=0 must disable on verified M4");
+        md::set_hw_topo_override_for_test(&m3_24g);
+        expect(!p::metal_qsa_nvfp4_fast_enabled(), "nvfp4_fast: override=0 must disable on verified M3 24 GiB");
         md::set_hw_topo_override_for_test(&m3_16g);
         p::metal_qsa_nvfp4_fast_set_override(1);
-        expect(p::metal_qsa_nvfp4_fast_enabled(), "nvfp4_fast: override=1 must enable on M3");
+        expect(p::metal_qsa_nvfp4_fast_enabled(), "nvfp4_fast: override=1 must enable on M3 16 GiB");
         md::set_hw_topo_override_for_test(&a10_64g);
         expect(p::metal_qsa_nvfp4_fast_enabled(), "nvfp4_fast: override=1 must enable on Apple10");
         g::metal::set_optimize(false);
@@ -1582,7 +1616,11 @@ int test_multi_seq_cow_parity(g::Stream s, std::mt19937& rng, bool is_a10) {
         p::metal_qsa_a10_merge_v2_set_override(-1);
         p::metal_qsa_a10_cow_set_override(-1);
         if (!std::getenv("STRATA_METAL_QSA_A10_COW")) {
-            expect(!p::metal_qsa_a10_cow_enabled(), "cow default OFF");
+            const bool want_cow = p::metal_qsa_a10_fast_enabled() && md::metal_tier_defaults_now().qsa_a10_cow;
+            expect(p::metal_qsa_a10_cow_enabled() == want_cow, "cow default must match tier default");
+            md::set_metal_autotune_override_for_test(0);
+            expect(!p::metal_qsa_a10_cow_enabled(), "cow autotune=0 must roll back to OFF");
+            md::set_metal_autotune_override_for_test(-1);
         }
         if (!is_a10) {
             p::metal_qsa_a10_fast_set_override(1);

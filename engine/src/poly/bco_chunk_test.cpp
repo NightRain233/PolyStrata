@@ -1,0 +1,483 @@
+// src/poly/bco_chunk_test.cpp - host-only tests for BCO piece chunking (bco_chunk.hpp).
+#include "bco_chunk.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <numeric>
+#include <set>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+
+struct MockCoRead {
+    int seq = 0;
+    const int32_t* tokens = nullptr;
+    int n = 0;
+    int64_t start_pos = 0;
+};
+
+int failures = 0;
+
+void check(bool ok, const char* what, int line) {
+    if (ok) return;
+    std::fprintf(stderr, "bco_chunk_test:%d: FAILED: %s\n", line, what);
+    ++failures;
+}
+#define CHECK(x) check((x), #x, __LINE__)
+
+struct StreamSpec {
+    int seq = 0;
+    int64_t start_pos = 0;
+    std::vector<int32_t> tokens;
+};
+
+struct DrainStats {
+    int pieces = 0;
+    int full_pieces = 0;
+    int non_final_underfull = 0;
+    bool co_done = false;
+    int64_t lead_read = 0;
+};
+
+// Simulates the full lead + follower chunked drain loop with strict per-piece invariant checks.
+DrainStats simulate_drain(const std::vector<int32_t>& lead_toks,
+                          const std::vector<StreamSpec>& followers,
+                          int64_t piece_budget,
+                          int64_t max_read,
+                          int stop_after_pieces = -1) {
+    const int64_t eff_budget = std::min(piece_budget, max_read);
+
+    std::vector<MockCoRead> co_rem;
+    co_rem.reserve(followers.size());
+    std::unordered_map<int, int64_t> expected_pos;
+    std::unordered_map<int, std::vector<int32_t>> received;
+    for (const auto& f : followers) {
+        co_rem.push_back({f.seq, f.tokens.data(), static_cast<int>(f.tokens.size()), f.start_pos});
+        expected_pos[f.seq] = f.start_pos;
+        received[f.seq] = {};
+    }
+
+    int64_t lead_pos = 0;
+    const int64_t lead_total = static_cast<int64_t>(lead_toks.size());
+    std::vector<int32_t> lead_received;
+    lead_received.reserve(lead_toks.size());
+
+    DrainStats st;
+    std::vector<MockCoRead> co_piece;
+    std::vector<size_t> co_idx;
+
+    int guard = 0;
+    while (lead_pos < lead_total || !co_rem.empty()) {
+        CHECK(++guard <= 100000);
+        if (guard > 100000) break;
+
+        const int64_t lead_avail = std::min<int64_t>(lead_total - lead_pos, max_read);
+        int64_t total_rem_before = (lead_total - lead_pos);
+        for (const auto& c : co_rem) total_rem_before += c.n;
+
+        int64_t m_lead = -1;
+        strata::poly::plan_bco_piece(lead_avail, co_rem, piece_budget, max_read, m_lead, co_piece, co_idx);
+
+        CHECK(m_lead >= 0 && m_lead <= lead_avail);
+        if (lead_avail > 0) CHECK(m_lead >= 1);
+        if (lead_avail == 0 && !co_rem.empty()) CHECK(!co_piece.empty());
+        CHECK(co_piece.size() == co_idx.size());
+
+        int64_t co_sum = 0;
+        std::set<int> seen_seqs;
+        for (size_t j = 0; j < co_piece.size(); ++j) {
+            const MockCoRead& p = co_piece[j];
+            const size_t k = co_idx[j];
+            CHECK(k < co_rem.size());
+            CHECK(p.n >= 1);
+            CHECK(p.seq == co_rem[k].seq);
+            CHECK(p.tokens == co_rem[k].tokens);
+            CHECK(p.start_pos == co_rem[k].start_pos);
+            CHECK(seen_seqs.insert(p.seq).second);
+            CHECK(p.start_pos == expected_pos[p.seq]);
+
+            received[p.seq].insert(received[p.seq].end(), p.tokens, p.tokens + p.n);
+            expected_pos[p.seq] += p.n;
+            co_sum += p.n;
+        }
+
+        const int64_t piece_total = m_lead + co_sum;
+        CHECK(piece_total >= 1);
+        CHECK(piece_total <= eff_budget);
+        CHECK(piece_total <= max_read);
+
+        if (piece_total == eff_budget) ++st.full_pieces;
+        if (total_rem_before >= eff_budget && piece_total < eff_budget) ++st.non_final_underfull;
+
+        for (int64_t t = 0; t < m_lead; ++t) {
+            lead_received.push_back(lead_toks[static_cast<size_t>(lead_pos + t)]);
+        }
+        lead_pos += m_lead;
+        st.lead_read = lead_pos;
+
+        if (!co_piece.empty()) {
+            strata::poly::commit_bco_piece(co_rem, co_piece, co_idx);
+            if (co_rem.empty()) st.co_done = true;
+        }
+
+        ++st.pieces;
+        if (stop_after_pieces > 0 && st.pieces >= stop_after_pieces) {
+            if (!co_rem.empty()) CHECK(!st.co_done);
+            return st;
+        }
+    }
+
+    CHECK(lead_received == lead_toks);
+    CHECK(co_rem.empty());
+    if (!followers.empty()) CHECK(st.co_done);
+    for (const auto& f : followers) {
+        CHECK(received[f.seq] == f.tokens);
+        CHECK(expected_pos[f.seq] == f.start_pos + static_cast<int64_t>(f.tokens.size()));
+    }
+    return st;
+}
+
+std::vector<int32_t> make_tokens(int32_t base, size_t n) {
+    std::vector<int32_t> v(n);
+    std::iota(v.begin(), v.end(), base);
+    return v;
+}
+
+void test_equal_length_lead_and_7_followers() {
+    const std::vector<int32_t> lead = make_tokens(10000, 1000);
+    std::vector<StreamSpec> followers;
+    for (int s = 1; s <= 7; ++s) {
+        // Mix zero and non-zero shared-prefix start_pos values.
+        const int64_t sp = (s % 2 == 0) ? 256 : 0;
+        followers.push_back({s, sp, make_tokens(s * 100000, 1000)});
+    }
+
+    const DrainStats s512 = simulate_drain(lead, followers, /*piece_budget=*/512, /*max_read=*/8192);
+    CHECK(s512.co_done);
+    CHECK(s512.non_final_underfull == 0);
+    // 8000 total tokens / 512 = 15 full pieces + 1 remainder piece of 320.
+    CHECK(s512.pieces == 16);
+    CHECK(s512.full_pieces == 15);
+
+    const DrainStats s1024 = simulate_drain(lead, followers, /*piece_budget=*/1024, /*max_read=*/8192);
+    CHECK(s1024.co_done);
+    CHECK(s1024.non_final_underfull == 0);
+    // 8000 total tokens / 1024 = 7 full pieces + 1 remainder piece of 832.
+    CHECK(s1024.pieces == 8);
+    CHECK(s1024.full_pieces == 7);
+}
+
+void test_asymmetric_short_lead_long_followers() {
+    const std::vector<int32_t> lead = make_tokens(1, 50);
+    std::vector<StreamSpec> followers = {
+        {1, 0, make_tokens(10000, 2000)},
+        {2, 128, make_tokens(20000, 2000)},
+        {3, 0, make_tokens(30000, 2000)},
+    };
+    const DrainStats st = simulate_drain(lead, followers, /*piece_budget=*/512, /*max_read=*/8192);
+    CHECK(st.co_done);
+    CHECK(st.non_final_underfull == 0);
+    // 6050 / 512 = 11 full + 1 remainder of 418.
+    CHECK(st.pieces == 12);
+    CHECK(st.full_pieces == 11);
+}
+
+void test_asymmetric_long_lead_short_followers() {
+    const std::vector<int32_t> lead = make_tokens(1, 4000);
+    std::vector<StreamSpec> followers = {
+        {1, 0, make_tokens(10000, 30)},
+        {2, 64, make_tokens(20000, 30)},
+        {3, 0, make_tokens(30000, 30)},
+    };
+    // Verify Pass 2 top-up on piece 1 specifically: lead gets topped up to 512 - 90 = 422.
+    std::vector<MockCoRead> co_rem;
+    for (const auto& f : followers) {
+        co_rem.push_back({f.seq, f.tokens.data(), static_cast<int>(f.tokens.size()), f.start_pos});
+    }
+    int64_t m_lead = 0;
+    std::vector<MockCoRead> co_piece;
+    std::vector<size_t> co_idx;
+    strata::poly::plan_bco_piece(4000, co_rem, /*piece_budget=*/512, /*max_read=*/8192, m_lead, co_piece, co_idx);
+    CHECK(m_lead == 422);
+    CHECK(co_piece.size() == 3);
+    CHECK(co_piece[0].n == 30 && co_piece[1].n == 30 && co_piece[2].n == 30);
+
+    const DrainStats st = simulate_drain(lead, followers, /*piece_budget=*/512, /*max_read=*/8192);
+    CHECK(st.co_done);
+    CHECK(st.non_final_underfull == 0);
+    // 4090 / 512 = 7 full + 1 remainder of 506.
+    CHECK(st.pieces == 8);
+    CHECK(st.full_pieces == 7);
+}
+
+void test_asymmetric_mixed_followers_pass2_topup() {
+    // Lead finishes in pass 1, follower 1 is long, follower 2 is short -> Pass 2 tops up follower 1.
+    const std::vector<int32_t> lead = make_tokens(1, 50);
+    std::vector<StreamSpec> followers = {
+        {1, 0, make_tokens(10000, 1000)},
+        {2, 0, make_tokens(20000, 20)},
+        {3, 32, make_tokens(30000, 15)},
+    };
+    const DrainStats st = simulate_drain(lead, followers, /*piece_budget=*/512, /*max_read=*/8192);
+    CHECK(st.co_done);
+    CHECK(st.non_final_underfull == 0);
+    // 1085 / 512 = 2 full + 1 remainder of 61.
+    CHECK(st.pieces == 3);
+    CHECK(st.full_pieces == 2);
+}
+
+void test_lead_at_last_zero_lead_avail() {
+    const std::vector<int32_t> empty_lead;
+    std::vector<StreamSpec> followers = {
+        {1, 100, make_tokens(1000, 900)},
+        {2, 200, make_tokens(2000, 700)},
+        {3, 0, make_tokens(3000, 1200)},
+    };
+    const DrainStats st = simulate_drain(empty_lead, followers, /*piece_budget=*/512, /*max_read=*/8192);
+    CHECK(st.co_done);
+    CHECK(st.lead_read == 0);
+    CHECK(st.non_final_underfull == 0);
+    // 2800 / 512 = 5 full + 1 remainder of 240.
+    CHECK(st.pieces == 6);
+    CHECK(st.full_pieces == 5);
+}
+
+void test_tiny_budgets() {
+    // budget = 1 with lead + 8 followers: lead drains 1 tok/piece, then followers drain 1 tok/piece.
+    {
+        const std::vector<int32_t> lead = make_tokens(1, 5);
+        std::vector<StreamSpec> followers;
+        for (int s = 1; s <= 8; ++s) followers.push_back({s, 0, make_tokens(s * 100, 4)});
+        const DrainStats st = simulate_drain(lead, followers, /*piece_budget=*/1, /*max_read=*/8192);
+        CHECK(st.co_done);
+        CHECK(st.pieces == 5 + 8 * 4);
+        CHECK(st.non_final_underfull == 0);
+    }
+
+    // budget = 3 with lead + 8 followers: strict progress, <= 3 tok/piece, no n == 0 entries.
+    {
+        const std::vector<int32_t> lead = make_tokens(1, 11);
+        std::vector<StreamSpec> followers;
+        for (int s = 1; s <= 8; ++s) followers.push_back({s, 10, make_tokens(s * 100, 7)});
+        const DrainStats st = simulate_drain(lead, followers, /*piece_budget=*/3, /*max_read=*/8192);
+        CHECK(st.co_done);
+        CHECK(st.non_final_underfull == 0);
+        // 11 + 56 = 67 -> ceil(67 / 3) = 23 pieces (22 full + 1 remainder of 1).
+        CHECK(st.pieces == 23);
+        CHECK(st.full_pieces == 22);
+    }
+
+    // budget = 1 with lead_avail = 0 and 4 followers.
+    {
+        const std::vector<int32_t> empty_lead;
+        std::vector<StreamSpec> followers;
+        for (int s = 1; s <= 4; ++s) followers.push_back({s, 5, make_tokens(s * 100, 3)});
+        const DrainStats st = simulate_drain(empty_lead, followers, /*piece_budget=*/1, /*max_read=*/8192);
+        CHECK(st.co_done);
+        CHECK(st.pieces == 12);
+    }
+}
+
+void test_budget_exceeds_max_read() {
+    const std::vector<int32_t> lead = make_tokens(1, 1200);
+    std::vector<StreamSpec> followers = {
+        {1, 0, make_tokens(10000, 1200)},
+        {2, 0, make_tokens(20000, 1200)},
+    };
+    const DrainStats st = simulate_drain(lead, followers, /*piece_budget=*/4096, /*max_read=*/1024);
+    CHECK(st.co_done);
+    CHECK(st.non_final_underfull == 0);
+    // 3600 / 1024 = 3 full + 1 remainder of 528.
+    CHECK(st.pieces == 4);
+    CHECK(st.full_pieces == 3);
+}
+
+void test_mid_drain_abort_leaves_co_done_false() {
+    const std::vector<int32_t> lead = make_tokens(1, 1000);
+    std::vector<StreamSpec> followers = {
+        {1, 0, make_tokens(10000, 1000)},
+        {2, 0, make_tokens(20000, 1000)},
+        {3, 0, make_tokens(30000, 1000)},
+    };
+    // Stop after 2 pieces (1024 of 4000 tokens read): co_rem still non-empty -> co_done MUST be false.
+    const DrainStats partial =
+        simulate_drain(lead, followers, /*piece_budget=*/512, /*max_read=*/8192, /*stop_after_pieces=*/2);
+    CHECK(partial.pieces == 2);
+    CHECK(!partial.co_done);
+
+    // Direct check on co_rem state after 2 pieces:
+    std::vector<MockCoRead> co_rem;
+    for (const auto& f : followers) {
+        co_rem.push_back({f.seq, f.tokens.data(), static_cast<int>(f.tokens.size()), f.start_pos});
+    }
+    int64_t lead_rem = 1000;
+    bool co_done = false;
+    for (int step = 0; step < 2; ++step) {
+        int64_t m_lead = 0;
+        std::vector<MockCoRead> co_piece;
+        std::vector<size_t> co_idx;
+        strata::poly::plan_bco_piece(lead_rem, co_rem, /*piece_budget=*/512, /*max_read=*/8192, m_lead, co_piece,
+                                     co_idx);
+        lead_rem -= m_lead;
+        strata::poly::commit_bco_piece(co_rem, co_piece, co_idx);
+        if (co_rem.empty()) co_done = true;
+    }
+    CHECK(!co_rem.empty());
+    CHECK(!co_done);
+    CHECK(co_rem.size() == 3);
+    for (const auto& c : co_rem) {
+        CHECK(c.start_pos == 256);
+        CHECK(c.n == 744);
+    }
+
+    // Zero-lead (r.resume == n) mid-drain abort: drain_co_only returns false after partial pieces,
+    // leaving co_done == false, co_rem cleared on cancel, and preventing entry into decode.
+    {
+        const std::vector<int32_t> empty_lead;
+        const DrainStats zero_lead_partial =
+            simulate_drain(empty_lead, followers, /*piece_budget=*/512, /*max_read=*/8192, /*stop_after_pieces=*/2);
+        CHECK(zero_lead_partial.lead_read == 0);
+        CHECK(zero_lead_partial.pieces == 2);
+        CHECK(!zero_lead_partial.co_done);
+
+        std::vector<MockCoRead> z_rem;
+        for (const auto& f : followers) {
+            z_rem.push_back({f.seq, f.tokens.data(), static_cast<int>(f.tokens.size()), f.start_pos});
+        }
+        bool z_co_done = false;
+        bool z_aborted = false;
+        int z_pieces = 0;
+        auto drain_co_only_abort = [&](int fail_on_piece) -> bool {
+            std::vector<MockCoRead> z_piece;
+            std::vector<size_t> z_idx;
+            while (!z_rem.empty()) {
+                int64_t dummy_lead = 0;
+                strata::poly::plan_bco_piece(0, z_rem, /*piece_budget=*/512, /*max_read=*/8192, dummy_lead, z_piece,
+                                             z_idx);
+                CHECK(dummy_lead == 0);
+                CHECK(!z_piece.empty());
+                if (++z_pieces == fail_on_piece) {
+                    z_rem.clear();
+                    z_co_done = false;
+                    return false;
+                }
+                strata::poly::commit_bco_piece(z_rem, z_piece, z_idx);
+                if (z_rem.empty()) z_co_done = true;
+            }
+            return true;
+        };
+        if (!drain_co_only_abort(/*fail_on_piece=*/2)) {
+            z_aborted = true;
+            z_co_done = false;
+        }
+        CHECK(z_aborted);
+        CHECK(!z_co_done);
+        CHECK(z_rem.empty());
+        CHECK(z_pieces == 2);
+    }
+}
+
+void test_degenerate_inputs() {
+    std::vector<MockCoRead> co_rem;
+    int64_t m_lead = 99;
+    std::vector<MockCoRead> co_piece = {{1, nullptr, 5, 0}};
+    std::vector<size_t> co_idx = {0};
+
+    // Empty streams.
+    strata::poly::plan_bco_piece(0, co_rem, 512, 8192, m_lead, co_piece, co_idx);
+    CHECK(m_lead == 0 && co_piece.empty() && co_idx.empty());
+
+    // Zero / negative budget.
+    const std::vector<int32_t> tok = make_tokens(1, 10);
+    co_rem = {{1, tok.data(), 10, 0}};
+    strata::poly::plan_bco_piece(10, co_rem, 0, 8192, m_lead, co_piece, co_idx);
+    CHECK(m_lead == 0 && co_piece.empty() && co_idx.empty());
+    strata::poly::plan_bco_piece(10, co_rem, 512, 0, m_lead, co_piece, co_idx);
+    CHECK(m_lead == 0 && co_piece.empty() && co_idx.empty());
+
+    // Zero-length follower mixed with valid follower.
+    co_rem = {{1, tok.data(), 0, 0}, {2, tok.data(), 10, 0}};
+    strata::poly::plan_bco_piece(0, co_rem, 6, 8192, m_lead, co_piece, co_idx);
+    CHECK(m_lead == 0 && co_piece.size() == 1 && co_piece[0].seq == 2 && co_piece[0].n == 6 && co_idx[0] == 1);
+    strata::poly::commit_bco_piece(co_rem, co_piece, co_idx);
+    CHECK(co_rem.size() == 1 && co_rem[0].seq == 2 && co_rem[0].n == 4 && co_rem[0].start_pos == 6);
+}
+
+// Mirrors Session::generate() + between() under req_no_preempt=1 (4096-token budget):
+// counting committed follower tokens in `done_total = lead_done + co_done_toks` prevents
+// Zeno decay to piece_max_tokens=1 once lead finishes while followers still remain.
+void test_no_preempt_total_token_accounting() {
+    auto run_case = [](int64_t lead_n, int n_followers, int64_t follower_n, int64_t max_read) {
+        const std::vector<int32_t> lead = make_tokens(1, static_cast<size_t>(lead_n));
+        std::vector<StreamSpec> followers;
+        std::vector<MockCoRead> co_rem;
+        for (int s = 1; s <= n_followers; ++s) {
+            followers.push_back({s, 0, make_tokens(s * 100000, static_cast<size_t>(follower_n))});
+        }
+        for (const auto& f : followers) {
+            co_rem.push_back({f.seq, f.tokens.data(), static_cast<int>(f.tokens.size()), f.start_pos});
+        }
+
+        int64_t lead_done = 0;
+        int64_t co_done_toks = 0;
+        int64_t piece_max = 4096;
+        int pieces = 0;
+        int decode_bursts = 0;
+        std::vector<MockCoRead> co_piece;
+        std::vector<size_t> co_idx;
+
+        while (lead_done < lead_n || !co_rem.empty()) {
+            CHECK(++pieces <= 64);
+            if (pieces > 64) break;
+            // piece_max must never decay to 1 while >1 token remains.
+            CHECK(piece_max >= 512);
+            int64_t m_lead = 0;
+            strata::poly::plan_bco_piece(std::min<int64_t>(lead_n - lead_done, max_read), co_rem, piece_max, max_read,
+                                         m_lead, co_piece, co_idx);
+            lead_done += m_lead;
+            if (!co_piece.empty()) {
+                strata::poly::commit_bco_piece(co_rem, co_piece, co_idx);
+                for (const auto& cp : co_piece) co_done_toks += cp.n;
+            }
+            const bool more_prefill = lead_done < lead_n || !co_rem.empty();
+            if (more_prefill) {
+                const int64_t done_total = lead_done + co_done_toks;
+                if (done_total >= 4096) ++decode_bursts;
+                piece_max = (done_total < 4096) ? (4096 - done_total) : 512;
+            }
+        }
+        CHECK(lead_done == lead_n);
+        CHECK(co_rem.empty());
+        CHECK(co_done_toks == static_cast<int64_t>(n_followers) * follower_n);
+        CHECK(decode_bursts >= 1);
+    };
+
+    // Short lead (500) + 7 long followers (1000 each) with max_read = 8192:
+    // Piece 1 consumes 4096 total -> transitions straight to 512-tok pieces with decode yields.
+    run_case(/*lead_n=*/500, /*n_followers=*/7, /*follower_n=*/1000, /*max_read=*/8192);
+    // Capped max_read = 2048 < 4096: 2x2048 hits 4096 cleanly, then 512-tok pieces.
+    run_case(/*lead_n=*/500, /*n_followers=*/7, /*follower_n=*/1000, /*max_read=*/2048);
+}
+
+}  // namespace
+
+int main() {
+    test_equal_length_lead_and_7_followers();
+    test_asymmetric_short_lead_long_followers();
+    test_asymmetric_long_lead_short_followers();
+    test_asymmetric_mixed_followers_pass2_topup();
+    test_lead_at_last_zero_lead_avail();
+    test_tiny_budgets();
+    test_budget_exceeds_max_read();
+    test_mid_drain_abort_leaves_co_done_false();
+    test_degenerate_inputs();
+    test_no_preempt_total_token_accounting();
+    if (failures) {
+        std::fprintf(stderr, "bco_chunk_test: %d FAILED\n", failures);
+        return 1;
+    }
+    std::printf("bco_chunk_test: all tests passed\n");
+    return 0;
+}

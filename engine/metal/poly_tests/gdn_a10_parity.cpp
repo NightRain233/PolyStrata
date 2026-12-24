@@ -267,18 +267,29 @@ int test_policy_and_zero_vram(g::Stream s, bool is_a10) {
 
     const char* raw_commit_v2_env = std::getenv("STRATA_METAL_GDN_COMMIT_V2");
     if (!raw_commit_v2_env || !*raw_commit_v2_env) {
-        expect(!p::metal_gdn_commit_v2_enabled(), "commit_v2 default (unset env) must be disabled");
+        const bool want_cv2 = p::metal_dense_a10_enabled() && md::metal_tier_defaults_now().gdn_commit_v2;
+        expect(p::metal_gdn_commit_v2_enabled() == want_cv2,
+               "commit_v2 default (unset env) must match metal_tier_defaults_now()");
+        md::set_metal_autotune_override_for_test(0);
+        expect(!p::metal_gdn_commit_v2_enabled(), "commit_v2 autotune=0 must roll back to disabled");
+        md::set_metal_autotune_override_for_test(-1);
     }
     p::metal_gdn_commit_v2_set_override(0);
     expect(!p::metal_gdn_commit_v2_enabled(), "commit_v2 override(0) must disable gdn_commit_v2");
     p::metal_gdn_commit_v2_set_override(-1);
 
-    // STRATA_METAL_GDN_A10_PAD_HEAD_DONE default OFF & override policy checks.
+    // STRATA_METAL_GDN_A10_PAD_HEAD_DONE tier-aware default & override policy checks.
     const char* raw_pad_env = std::getenv("STRATA_METAL_GDN_A10_PAD_HEAD_DONE");
     const bool init_pad_flag = md::gdn_a10_pad_head_done_flag_on();
     if (!raw_pad_env || !*raw_pad_env) {
-        expect(!init_pad_flag, "PAD_HEAD_DONE default (unset env) flag must be false");
-        expect(!p::metal_gdn_a10_pad_head_done_enabled(), "PAD_HEAD_DONE default (unset env) must be disabled");
+        const bool want_pad = md::metal_tier_defaults_now().gdn_a10_pad_head_done;
+        expect(init_pad_flag == want_pad, "PAD_HEAD_DONE default (unset env) flag must match tier default");
+        expect(p::metal_gdn_a10_pad_head_done_enabled() == (p::metal_gdn_a10_enabled() && want_pad),
+               "PAD_HEAD_DONE default (unset env) enabled must match tier default");
+        md::set_metal_autotune_override_for_test(0);
+        expect(!md::gdn_a10_pad_head_done_flag_on(), "PAD_HEAD_DONE autotune=0 flag must be false");
+        expect(!p::metal_gdn_a10_pad_head_done_enabled(), "PAD_HEAD_DONE autotune=0 must be disabled");
+        md::set_metal_autotune_override_for_test(-1);
     }
     p::metal_gdn_a10_set_pad_head_done_override_for_test(0);
     expect(!md::gdn_a10_pad_head_done_flag_on(), "PAD_HEAD_DONE override(0) flag must be false");
@@ -289,12 +300,18 @@ int test_policy_and_zero_vram(g::Stream s, bool is_a10) {
     expect(md::gdn_a10_pad_head_done_flag_on() == init_pad_flag,
            "PAD_HEAD_DONE override(-1) must restore env flag");
 
-    // STRATA_METAL_GDN_A10_TREE_ADJOINT default OFF & override policy checks.
+    // STRATA_METAL_GDN_A10_TREE_ADJOINT tier-aware default & override policy checks.
     const char* raw_adj_env = std::getenv("STRATA_METAL_GDN_A10_TREE_ADJOINT");
     const bool init_adj_flag = md::gdn_a10_tree_adjoint_flag_on();
     if (!raw_adj_env || !*raw_adj_env) {
-        expect(!init_adj_flag, "TREE_ADJOINT default (unset env) flag must be false");
-        expect(!p::metal_gdn_a10_tree_adjoint_enabled(), "TREE_ADJOINT default (unset env) must be disabled");
+        const bool want_adj = md::metal_tier_defaults_now().gdn_a10_tree_adjoint;
+        expect(init_adj_flag == want_adj, "TREE_ADJOINT default (unset env) flag must match tier default");
+        expect(p::metal_gdn_a10_tree_adjoint_enabled() == (p::metal_gdn_a10_enabled() && want_adj),
+               "TREE_ADJOINT default (unset env) enabled must match tier default");
+        md::set_metal_autotune_override_for_test(0);
+        expect(!md::gdn_a10_tree_adjoint_flag_on(), "TREE_ADJOINT autotune=0 flag must be false");
+        expect(!p::metal_gdn_a10_tree_adjoint_enabled(), "TREE_ADJOINT autotune=0 must be disabled");
+        md::set_metal_autotune_override_for_test(-1);
     }
     p::metal_gdn_a10_set_tree_adjoint_override(0);
     expect(!md::gdn_a10_tree_adjoint_flag_on(), "TREE_ADJOINT override(0) flag must be false");
@@ -999,6 +1016,9 @@ int test_apple10_high_level(g::Stream s, std::mt19937& rng) {
     Buffer d_al(ab_elems * 4ULL), d_be(ab_elems * 4ULL), d_gated(out_elems * 4ULL);
 
     int bad = 0;
+    // Pin tree_adjoint=0 for non-adjoint high-level parity checks (modes 1/16/2, tree16 compact, PAD_HEAD_DONE=1);
+    // the explicit TREE_ADJOINT=1 block below tests adjoint parity separately.
+    p::metal_gdn_a10_set_tree_adjoint_override(0);
     for (int mode : {1, 16, 2}) {
         p::metal_gdn_a10_set_override(mode);
         void* wo_xh = p::metal_gdn_a10_decode_ro(d_qg.as(), d_ba.as(), d_cw.as(), d_past.as(),
@@ -1296,6 +1316,7 @@ int test_apple10_high_level(g::Stream s, std::mt19937& rng) {
             ++bad;
         }
     }
+    p::metal_gdn_a10_set_tree_adjoint_override(-1);
     p::metal_gdn_a10_set_seqs_override(-1);
     p::metal_gdn_a10_set_override(-1);
     if (bad == 0) {

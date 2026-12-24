@@ -15,6 +15,8 @@
 #include "engine.hpp"
 #include "gdn_mma_control.hpp"
 #include "hk_chunked_mirror.hpp"
+#include "kv_cold_io_pool.hpp"
+#include "kv_cold_layout.hpp"
 #include "ple_global_prefetch.hpp"
 #include "ple_warmer.hpp"
 #include "qwen4_kernels.hpp"
@@ -29,6 +31,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <thread>
 #include <deque>
@@ -49,6 +52,7 @@ class Qwen4 final : public Engine {
 #if defined(STRATA_GPU_METAL)
     friend struct BatchMtpChainTestAccess;
 #endif
+    friend struct PinnedRowRingTestAccess;
 public:
     ~Qwen4() override;
     void prompt_begins(const int32_t* tokens, int64_t pos0, int64_t total_n) override;
@@ -397,6 +401,8 @@ protected:
     void on_zero_draft_gap(int64_t from, int64_t to) override;
     int head_key(int il, int n) const override;
     int tail_key(int il, int n) const override;
+    bool step_wkey_uses_max_room(int R) const override;
+    int step_wkey_gdn_mode_key() const override;
     bool batch_heads() const override { return true; }
     bool rows_snaps() const override { return true; }
     int64_t turn(int64_t row) const override;
@@ -522,7 +528,8 @@ private:
     bool hk_attend(CacheSlot& S, const float* q, float* out, int m, int64_t pos, int n, const long long* at,
                    const int32_t* sel_ids = nullptr, const int32_t* sel_count = nullptr,
                    const float* qg_sub = nullptr, void* q8_sub = nullptr, bool* gated_done = nullptr,
-                   bool* overflow_out = nullptr);
+                   bool* overflow_out = nullptr,
+                   const std::function<void(bool do_submit)>* after_claim = nullptr);
     /// A recorded step's K/V rows into the ring and the pinned mirror, from the device's position
     void store_hk(CacheSlot& S, int n);
     void hk_init_state();
@@ -691,6 +698,7 @@ private:
     bool gr_up_fused(const GrWeights& w, const float* r, float* out_mixed, void* out_xq, int n,
                      const float* rs = nullptr, const float* w_norm = nullptr);
     bool gr_up_fusable(const GrWeights& w, int n) const;
+    bool gr_planes_mma_pair_ok(const GrWeights& w) const noexcept;
     bool try_gr_fused(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
                       float* out_mixed, void* out_xq, float* out_inj, int n,
                       const Q4GrMoeCombine* moe_combine = nullptr);
@@ -823,11 +831,14 @@ private:
                         ) const;
 #if defined(STRATA_GPU_METAL)
     static bool metal_idx_pool_fp16_enabled() noexcept;
+    static bool metal_kv_cold_interleave_enabled() noexcept;
     static bool metal_gpu_ple_enabled() noexcept;
     static bool metal_mtp_chain_enabled() noexcept;
     static int metal_mtp_chain_k() noexcept;
     static bool metal_df2_fuse_next_enabled() noexcept;
     static bool kv_cow_env_enabled() noexcept;
+    static int metal_kv_cold_io_threads() noexcept;
+    static bool metal_qsa_hk_qkv_overlap_enabled() noexcept;
     bool kv_cow_eligible_at_alloc() const noexcept;
     int64_t uniform_qsa_idx_block() const noexcept;
     QsaKv2Seg kv2seg_of(int seq, const CacheSlot& S) const noexcept;
@@ -976,6 +987,7 @@ private:
     int hip_routed_layer_ = -1;
     int hip_routed_rows_ = 0;
     void* gr_lo_q8_ = nullptr;
+    int gr_lo_q8_cap_ = 0;
     float *gr_fused_part_ = nullptr, *gr_fused_ssg_ = nullptr;
     float* hc_fp8_part_ = nullptr;
     unsigned* hc_fp8_cnt_ = nullptr;
@@ -1031,21 +1043,25 @@ private:
     void hk_clear_all();                                       ///< empties every layer's cache
 #if defined(STRATA_GPU_METAL)
     // Unlinked sparse temp file backing cold KV rows on Metal (0 anonymous RSS, 0 GPU residency; clean UBC page cache
-    // with F_RDAHEAD=0 by default, or opt-in F_NOCACHE=1 via STRATA_METAL_KV_COLD_NOCACHE=1).
+    // with F_RDAHEAD=0 by default, or opt-in F_NOCACHE=1 via STRATA_METAL_KV_COLD_NOCACHE=1; compact row-interleaved
+    // [K_row, V_row] layout + 16 KiB VM-page gap coalescing controlled by STRATA_METAL_KV_COLD_INTERLEAVE).
     int kv_cold_fd_ = -1;
     bool kv_cold_nocache_ = false;
     mutable bool kv_cold_dirty_fsync_ = false;
     int n_kv_cold_layers_ = 0;
-    int kv_cold_n_planes_ = 0;
-    std::array<size_t, 4> kv_cold_row_bytes_{};
-    std::array<int64_t, 4> kv_cold_plane_off_{};
-    int64_t kv_cold_layer_stride_ = 0;
+    KvColdLayout kv_cold_layout_;
     int64_t kv_cold_file_bytes_ = 0;
+    std::unique_ptr<KvColdIoPool> hk_io_pool_;
+    int hk_io_pool_threads_ = 0;
     void kv_cold_open(int n_layers);
     void kv_cold_close() noexcept;
     int64_t kv_cold_offset(int cold_layer_idx, int plane, int64_t row) const noexcept;
     void kv_cold_pread(void* dst, size_t len, int64_t off) const;
     void kv_cold_pwrite(const void* src, size_t len, int64_t off) const;
+    void kv_cold_read_interleaved(int cold_layer_idx, int64_t row0, int64_t n_rows,
+                                  uint8_t* const* plane_dst) const;
+    void kv_cold_write_interleaved(int cold_layer_idx, int64_t row0, int64_t n_rows,
+                                   const uint8_t* const* plane_src) const;
     void kv_cold_flush_slot(CacheSlot& S, bool already_synced = false);
     void kv_cold_flush_all(bool already_synced = false);
     void kv_cold_restore_ring_range(const CacheSlot& S, int64_t r_lo, int64_t r_hi) const;
@@ -1135,6 +1151,7 @@ private:
     float* h_df2_ring_ = nullptr;
     float* d_df2_ring_ = nullptr;   ///< Metal UMA device pointer aliasing h_df2_ring_ (0 extra RAM)
     static bool compact_idx_save_enabled() noexcept;
+    bool compact_idx_save_ = compact_idx_save_enabled();
     bool compact_idx_slot(const Block& B) const noexcept;
     bool any_compact_idx_slot() const noexcept;
     float* d_df2_stage_ = nullptr;
@@ -1193,6 +1210,7 @@ private:
     };
     std::vector<Df2SeqState> df2_seqs_;
     float* df2_batch_landing_ = nullptr;
+    int df2_batch_landing_cap_ = 0;
     struct CoDf2Entry {
         int seq = -1;
         int64_t start_pos = 0;

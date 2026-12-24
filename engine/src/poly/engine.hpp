@@ -14,6 +14,9 @@
 // memory, and the next one goes on from them.
 #pragma once
 
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+#include "bulk_pin_mirror.hpp"
+#endif
 #include "checkpoint_dtype.hpp"
 #include "cpu_experts.hpp"
 #include "cuda_moe_agg.hpp"
@@ -26,9 +29,11 @@
 #include "cpu_experts_sme.hpp"
 #endif
 #include "poly_tree.hpp"
+#include "stage_rest_coalesce.hpp"
 #include "strata/poly/kernels.hpp"
 #include "strata/poly/vram_budget.hpp"
 #include "wddm_hysteresis.hpp"
+#include "wide_cap.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -478,7 +483,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 57;
+constexpr uint32_t kPolyEngineAbiRev = 58;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -778,6 +783,9 @@ public:
     static int parse_metal_end_read_reseed_env(const char* raw);
     static int parse_metal_end_read_reseed_max_env(const char* raw);
     static int parse_metal_pool_reseed_inplace_env(const char* raw);
+    static constexpr int kMetalShortReadNoStageMaxLimit = 256;
+    static int parse_metal_short_read_no_stage_max_env(const char* raw);
+    static int parse_metal_scratch_sized_regrow_env(const char* raw);
     static int parse_metal_moe_agg_window_env(const char* raw, uint64_t total_ram_bytes);
     static int parse_metal_moe_agg_window_env(const char* raw);
     struct AggWindow {
@@ -1007,6 +1015,10 @@ public:
     void save_rows(int64_t first, int64_t n, uint8_t* dst);
     /// Rows [first, first + n) out of what save_rows wrote for [from, from + count).
     void load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n);
+    /// Parse STRATA_POLY_PINNED_ROW_RING (0/unset/invalid = disabled; 1 = 64 MiB; N >= 16 = clamp(N, 16, 64) MiB).
+    static size_t parse_pinned_row_ring_env(const char* raw) noexcept;
+    /// Active per-half pinned staging ring size in bytes for CUDA save_rows()/load_rows() (0 when disabled).
+    static size_t pinned_row_ring_bytes() noexcept;
 
     const Stats& stats() const;
     virtual PleTableStats ple_table_stats() const {
@@ -1147,8 +1159,9 @@ public:
     using PagedKvReclaimHook = std::function<size_t(int protect_seq, const int* extra_protect, int n_extra_protect)>;
     void set_paged_kv_reclaim_hook(PagedKvReclaimHook hook);
     bool uses_mapped_cold_experts() const { return soft_mmap_ || (next_ && next_->uses_mapped_cold_experts()); }
-    static int metal_auto_window(int default_window, bool has_recurrent, bool partial_cache, bool auto_enabled) {
-        return (auto_enabled && has_recurrent && partial_cache && default_window > 2) ? 2 : default_window;
+    static int metal_auto_window(int default_window, bool has_recurrent, bool partial_cache, bool auto_enabled,
+                                 int partial_cap = 2) noexcept {
+        return metal_auto_window_cap(default_window, has_recurrent, partial_cache, auto_enabled, partial_cap);
     }
 
     /// Options::batch + 1 sequences, each with its own position, recurrent state, attention rows and pictures.  One
@@ -1267,6 +1280,10 @@ public:
     /// Whether Metal's MTLSharedEvent doorbell (which adds deferred CPU expert sums directly into fo_)
     /// is valid for this architecture when --defer-rank >= 0.
     virtual bool metal_bell_defer_ok() const { return true; }
+    /// Whether Metal concurrent batch step_windows() R=33..64 unlock is active (STRATA_METAL_STEP_R64=1, >= 96 GiB RAM).
+    static bool metal_step_r64_enabled() noexcept;
+    /// Whether Metal concurrent batch step_windows() R=65..256 unlock is active (STRATA_METAL_STEP_R256=1, >= 96 GiB RAM).
+    static bool metal_step_r256_enabled() noexcept;
     /// Core Engine layout as compiled into engine.cpp (for check_tu_abi() cross-TU verification).
     PolyEngineAbiLayout core_abi_layout() const noexcept;
     /// True on CUDA GPUs with compute capability < 8.0 (e.g. Turing sm_75, which lack SM80+ Tensor-Core
@@ -1894,6 +1911,11 @@ protected:
     /// The same for a layer's tail, whose recording is one for every size unless the architecture has several (a
     /// layer that runs more than once a token, each time with a state of its own).
     virtual int tail_key(int il, int n) const { (void) il, (void) n; return 0; }
+    /// True when whole-step CUDA/HIP graph recordings depend only on the batch-wide max room_key() (plus
+    /// sequence/CoW/GDN-mode metadata) rather than per-row, per-layer head_key() tuples.
+    virtual bool step_wkey_uses_max_room(int R) const { (void) R; return false; }
+    /// Batch-wide GDN mode discriminator paired with step_wkey_uses_max_room().
+    virtual int step_wkey_gdn_mode_key() const { return 0; }
     /// Above 0: a call's whole pass (run()) is recorded as two graphs, the first of this many layers' runs, so that
     /// the card starts on it while the host launches the second.
     virtual int whole_first_layers() const { return 0; }
@@ -2420,6 +2442,49 @@ protected:
     const uint8_t* mirror(int il, int e) const {
         return mirror_of_.empty() ? nullptr : mirror_of_[(size_t) il * (size_t) n_expert_ + (size_t) e];
     }
+    bool bulk_pin_empty() const noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+        return bulk_pin_.empty();
+#else
+        return true;
+#endif
+    }
+    bool bulk_pin_has(int il, int e) const noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+        return bulk_pin_.has(il, e);
+#else
+        (void) il;
+        (void) e;
+        return false;
+#endif
+    }
+    const uint8_t* bulk_pin_gu(int il, int e) const noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+        return bulk_pin_.gu(il, e);
+#else
+        (void) il;
+        (void) e;
+        return nullptr;
+#endif
+    }
+    const uint8_t* bulk_pin_d(int il, int e) const noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+        return bulk_pin_.d(il, e);
+#else
+        (void) il;
+        (void) e;
+        return nullptr;
+#endif
+    }
+    void sort_bulk_pin_experts(int il, int32_t* first, int32_t* last) const {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+        sort_experts_by_bulk_pin_ptr(first, last, bulk_pin_.gu_layer(il), n_expert_);
+#else
+        (void) il;
+        (void) first;
+        (void) last;
+#endif
+    }
     uint8_t* mirror_take(int il);             ///< a spare slot of the layer's size, or null
     void lock_queue(int il, int e);           ///< Options::lock_experts: for lock_loop() to copy into the mirror
     void lock_loop();
@@ -2543,11 +2608,20 @@ protected:
     void vmm_unmap(Mapped& m, size_t bytes);
     void vmm_settle();
     void vmm_free(Mapped& m);
-    /// The pool (Options::vram_pool): handles of pg_ bytes, claimed once, that the maps take from and the unmaps give to.
+    /// The pool (Options::vram_pool): handles of pg_ bytes (plus optional pg_big_ bulk handles on CUDA), claimed once,
+    /// that the maps take from and the unmaps give to.
     void vpool_claim(size_t bytes);
     bool vpool_claim_to_budget(size_t margin, size_t limit, size_t& claimed);
-    bool vpool_release(size_t target_bytes, size_t* released_out = nullptr);
-    size_t vpool_bytes() const { return vpool_.size() * pg_; }
+    bool vpool_release(size_t target_bytes, size_t* released_out = nullptr, size_t max_bytes = SIZE_MAX);
+    bool vmm_is_bulk_region(const Mapped& m) const noexcept {
+        return &m == &arena_ || &m == &stage_map_ || &m == &prompt_map_ || &m == &work_map_ || &m == &carry_map_;
+    }
+    void vpool_push_handle(unsigned long long h, size_t n) {
+        if (pg_big_ > 0 && n == pg_big_) vpool_big_.push_back(h);
+        else vpool_.push_back(h);
+    }
+    bool vpool_split_one_big();
+    size_t vpool_bytes() const { return vpool_.size() * pg_ + vpool_big_.size() * pg_big_; }
     size_t kv_step_bytes() const;
     size_t total_kv_mapped_bytes() const;
     size_t pool_bytes_total() const;
@@ -2648,15 +2722,21 @@ protected:
     bool metal_scratch_is_few_ = false;
     size_t metal_scratch_batch_floats_ = 0;
     size_t metal_scratch_few_floats_ = 0;
+    size_t metal_scratch_cur_floats_ = 0;
+    int metal_short_read_no_stage_max() const noexcept;
+    bool metal_scratch_sized_regrow_enabled() const noexcept;
+    int metal_scratch_target_rows(int need_rows) const noexcept;
     virtual void* metal_alloc_scratch(size_t bytes) { return dmalloc(bytes, "scratch"); }
     void refresh_metal_logits_host() noexcept;
     void metal_proactive_prompt_headroom(size_t need_bytes);
     void shrink_metal_scratch_to_few();
-    void regrow_metal_scratch_to_batch(size_t extra_need_bytes = 0);
+    void regrow_metal_scratch_to_batch(int target_rows = 0, size_t extra_need_bytes = 0);
 #endif
     void fill_now();
     void widen_stage(bool two_layers = false, size_t max_wide_bytes = 0);
     void narrow_stage();
+    void lend_stage_for_decode();
+    void restore_stage_from_decode();
     void trim_stage();
     void resize_card_cache(int mib);   ///< resize_cache() and mind_vram() for this engine's card
     bool mind_card_vram(bool allow_grow = true, bool mid_gen = false);
@@ -2712,6 +2792,7 @@ protected:
         bool in_place = false) noexcept;
     virtual MetalVmStats metal_vm_stats() const;
     virtual uint64_t metal_now_ms() const;
+    virtual uint32_t metal_end_read_settle_sleep_ms() const noexcept { return 50; }
     void metal_refresh_vm_baseline(const MetalVmStats* fallback = nullptr);
     bool metal_predict_partial_cache() const;
     virtual std::optional<uint64_t> metal_host_available() const;
@@ -2760,6 +2841,7 @@ protected:
     size_t release_metal_temp_stage();
     bool metal_end_read_unclamp_enabled() const noexcept;
     bool metal_end_read_reseed_enabled() const noexcept;
+    bool metal_end_read_swap_reclaim_enabled() const noexcept;
     bool metal_pool_reseed_inplace_enabled() const noexcept;
     void clear_end_read_prompt_use() noexcept;
     int metal_end_read_reseed();
@@ -2793,6 +2875,8 @@ protected:
     int metal_end_read_reseed_env_ = -1;
     int metal_end_read_reseed_max_ = kMetalEndReadReseedDefaultMax;
     int metal_pool_reseed_inplace_env_ = -1;
+    int metal_short_read_no_stage_max_env_ = -1;
+    int metal_scratch_sized_regrow_env_ = -1;
     std::vector<float> end_read_prompt_use_;
     int64_t end_read_prompt_rows_ = 0;
     int64_t metal_end_read_reseed_swaps_ = 0;
@@ -2900,6 +2984,11 @@ protected:
     std::vector<std::vector<uint8_t*>> mirror_spare_;   ///< per trade class: free slots
     std::vector<size_t> mirror_stride_;             ///< per trade class: a slot's bytes
     bool mirror_registered_ = false;                ///< the pieces are cudaHostRegister()'s, not cudaMallocHost()'s
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+    BulkPinMirror bulk_pin_;                        ///< opt-in immutable contiguous-plane bulk pinned mirror
+    std::vector<BulkPinDmaRun> bulk_pin_gu_runs_;   ///< reusable coalesced [gu] DMA runs for stage()
+    std::vector<BulkPinDmaRun> bulk_pin_d_runs_;    ///< reusable coalesced [d] DMA runs for stage()
+#endif
     // Options::lock_experts: lock_loop()'s thread, the experts asked of it (layer * n_expert + expert) and the copies
     // it has made, with their slots, under lock_m_; lock_done_n_ is lock_done_'s size, for lock_settle() to look at
     // without the lock.  lock_blocks_ are the thread's pinned pieces, freed once it is joined.  lock_idle_: no request
@@ -2919,6 +3008,7 @@ protected:
     void* gather_ev_[8] = {};                       ///< per list: marks the card's read of it
     int gather_at_ = 0;
     std::vector<int> stage_rest_;                   ///< stage()'s experts the mirror lacks: their places
+    std::vector<StageRestRun> stage_rest_runs_;     ///< contiguous slot runs for opt-in coalesced stage_rest()
     // While an answer is written the staging buffer is idle.  vram_ahead() uploads the next MoE layer's guessed
     // experts that the card lacks into it from the mirror, a group of slots a call, while the CPU computes this
     // layer's; that layer's call runs on the card the ones that have arrived (ahead_of()).
@@ -3122,8 +3212,11 @@ protected:
     bool vram_physical_ = false; ///< --vram-physical: ignore the Windows DXGI budget; sizing reads NVML where it answers
     bool vram_physical_owned_ = false; ///< this Engine incremented vram_physical_owners() for process-global NVML reader
     size_t pg_ = 0;              ///< the pool's handle size
+    size_t pg_big_ = 0;          ///< opt-in CUDA bulk-slab handle size (0 = disabled; STRATA_POLY_VMM_BIG_POOL=1)
+    size_t vpool_small_reserve_ = 0;  ///< target small-handle bytes kept in vpool_ for KV/idx/tail mappings
     size_t pool_cap_bytes_ = 0;  ///< max pool budget at load for recovery after external pressure
-    std::vector<unsigned long long> vpool_;   ///< the pool's handles that are not mapped
+    std::vector<unsigned long long> vpool_;      ///< the pool's pg_ handles that are not mapped
+    std::vector<unsigned long long> vpool_big_;  ///< the pool's pg_big_ handles that are not mapped
     int device_ = 0;
     bool luid_valid_ = false;
     uint8_t luid_[8] = {};
@@ -3184,6 +3277,7 @@ protected:
     int bound_ = 0;
     std::vector<Buf> bufs_;      ///< the bound sequence's: what kv_alloc() and seq_alloc() gave it, in that order
     size_t again_ = SIZE_MAX;    ///< while alloc_caches() points at the bound sequence's buffers again: the next one
+    bool in_take_bound_ = false; ///< true while take_bound() re-enters alloc_caches() without changing bufs_ pointers
     // The bound sequence's fp16 twin of its int8 caches (Gemma 4's --kv int8): the addresses for the whole and
     // the VRAM behind them.  A sequence's own, since a batch gives every row its own sequence.
     Mapped twin_k_, twin_v_;
@@ -3344,6 +3438,34 @@ protected:
     uint64_t host_min_free_bytes_ = uint64_t(2560) << 20;   ///< target free host RAM headroom for F2 shrink / mark_buffers
     HostReclaimHook host_reclaim_hook_;
     void copy_parallel(const uint8_t* from, uint8_t* to, size_t bytes) const;
+    struct RowCopySpan {
+        void* dev = nullptr;
+        size_t host_off = 0;
+        size_t bytes = 0;
+    };
+    struct InterleavedQ8Layer {
+        size_t k_code_off = 0;
+        size_t v_code_off = 0;
+        size_t k_scale_off = 0;
+        size_t v_scale_off = 0;
+    };
+    bool ensure_row_ring(size_t want_bytes);
+    void free_row_ring() noexcept;
+    bool save_spans_pinned(const std::vector<RowCopySpan>& spans, uint8_t* dst, size_t total_bytes,
+                           size_t stage_override = 0);
+    bool load_spans_pinned(const std::vector<RowCopySpan>& spans, const uint8_t* src, size_t total_bytes,
+                           size_t stage_override = 0);
+    bool save_q8_interleaved_pinned(const void* base_codes, const void* base_scales,
+                                    size_t kv_rs, size_t crow, size_t srow,
+                                    const std::vector<InterleavedQ8Layer>& layers,
+                                    int64_t first, int64_t n, uint8_t* dst,
+                                    size_t stage_override = 0);
+    bool load_q8_interleaved_pinned(void* base_codes, void* base_scales,
+                                    size_t kv_rs, size_t crow, size_t srow,
+                                    const std::vector<InterleavedQ8Layer>& layers,
+                                    const uint8_t* src, int64_t from, int64_t count,
+                                    int64_t first, int64_t n,
+                                    size_t stage_override = 0);
     void pack_card_state(const uint8_t* raw, uint8_t* dst) const;
     void save_raw_state(uint8_t* dst);
     void state_out(const uint8_t* from, uint8_t* to);
@@ -3497,6 +3619,8 @@ protected:
     bool metal_bell_ring_layer(Layer& L, int il, int n, int slot_idx, bool defer_cur = false);
     void metal_bell_serve_range(int start_slot, int end_slot);
     static bool metal_bell_direct_enabled() noexcept;
+    static bool metal_bell_card_rows_enabled() noexcept;
+    static bool metal_step_bell_enabled() noexcept;
     /// Direct-chunked Metal Doorbell (default on unless STRATA_METAL_BELL_DIRECT=0): a call that is not recorded whole
     /// (--no-graphs, BasinKV QSA, or warmup tokens) with the doorbell and --defer-rank sends MoE layers in chunks of
     /// metal_bell_chunk_size() through the slots instead of one submit and wait a layer.  False with nothing queued
@@ -3674,6 +3798,7 @@ protected:
     friend struct SaveExtraOnlyTestAccess;
     friend struct BatchMtpChainTestAccess;
     friend struct MultiSeqBindTestAccess;
+    friend struct PinnedRowRingTestAccess;
     bool next_read_ = false;                      ///< a read whose layers' last calls may copy the next one's experts
     uint8_t* next_pin_[2] = {nullptr, nullptr};   ///< the gathered experts, as the staging buffer lays them out
     size_t next_pin_bytes_ = 0;
@@ -3710,6 +3835,9 @@ protected:
     Mapped stage_map_;                            ///< stage_'s VRAM when it can grow for a read (stage_read_mib)
     size_t stage_narrow_ = 0, stage_wide_ = 0;    ///< stage_bytes_ outside a read and inside one
     bool stage_lent_ = false;                     ///< the expert cache has lent the buffer VRAM (widen_stage())
+    bool stage_lend_decode_ = false;              ///< opt-in STRATA_POLY_STAGE_LEND_DECODE=1
+    bool stage_decode_lent_ = false;              ///< stage_map_ shrunk to stage_decode_floor_ during decode
+    size_t stage_decode_floor_ = 0;               ///< usable decode floor bytes kept mapped while decode-lent
     bool stage_trims_ = false;                    ///< stage_map_ in pieces that trim_stage() cuts after the fill
     size_t stage_full_ = 0;                       ///< its size before the cut, mapped again for resize_cache()
     size_t stage_cut_ = 0;                        ///< what the cache gave up for it, which it takes back
@@ -3980,6 +4108,9 @@ protected:
     int64_t pos_ = 0;
     bool kv_staged_ = false, kv_demoted_ = false;   ///< --kv-block-stage-above
     bool kv_promoting_ = false;                     ///< promote_kv() is mapping the cache whole: cover() must not cut it again
+    bool demote_reclaim_ = false;                   ///< STRATA_POLY_DEMOTE_RECLAIM=1: skip short-context demote_kv & drain un-lent cuts post-demote
+    bool kv_demote_skipped_ = false;                ///< post-prefill demote_kv() skipped for resident fit; cover() force-demotes on overflow
+    int64_t load_rows_hi_ = 0;                      ///< upper row bound already written to VRAM by prior load_rows() chunks
     int kv_stage_resident_ = 0, kv_stage_cache_ = 0;   ///< what --kv-resident and --kv-block-cache asked, kept while the cache is whole
     int kv_stage_init_resident_ = 0, kv_stage_init_cache_ = 0;   ///< original staged layout before tight-VRAM fallback
     int64_t draft_pos_ = 0;              ///< rows written into the draft block's caches (< pos_ after undrafted step())
@@ -4044,6 +4175,12 @@ protected:
     StageKvCeiling kv_ceiling_card(int stage_idx, int64_t cap_tokens = -1) const;
     const Engine* stage_at(int stage) const;
     bool in_kv_reclaim_hook() const noexcept { return in_kv_reclaim_hook_; }
+
+    // Opt-in CUDA double-buffered pinned staging ring for save_rows()/load_rows() (STRATA_POLY_PINNED_ROW_RING).
+    void* row_ring_[2] = {nullptr, nullptr};
+    size_t row_ring_bytes_ = 0;
+    bool row_ring_failed_ = false;
+    size_t row_ring_stage_override_ = 0;
 
 private:
     struct KvReclaimScope;

@@ -17,6 +17,7 @@ import concurrent.futures
 import json
 import os
 import sys
+import tempfile
 import threading
 import unittest
 import urllib.request
@@ -27,8 +28,9 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from serve.frontend import ChatTemplate, Event  # noqa: E402
-from serve.server import ByteTokenizer, MockEngine, Service, serve  # noqa: E402
+from serve import frontend  # noqa: E402
+from serve.frontend import ChatTemplate, Event, anthropic_to_messages, openai_to_messages  # noqa: E402
+from serve.server import ByteTokenizer, MockEngine, Service, model_settings, serve  # noqa: E402
 
 
 class RestoreReasoningHTTP(unittest.TestCase):
@@ -462,6 +464,359 @@ class RestoreReasoningUnitHardening(unittest.TestCase):
                 f.result()
         self.assertEqual(errors, [])
         self.assertLessEqual(len(svc.recent_reasoning), 128)
+
+
+class RestoreReasoningPreserveThinking(unittest.TestCase):
+    """preserve_thinking=True uses only prefix-keyed restore and never falls back to legacy reasoning_memory."""
+
+    KEEPS = "{%- if preserve_thinking is undefined or preserve_thinking is true or loop.index0 > ns.last_query_index %}"
+    ASKS = "{%- if (preserve_thinking is defined and preserve_thinking is true) or (loop.index0 > ns.last_query_index) %}"
+
+    @classmethod
+    def setUpClass(cls):
+        source = (ROOT / "serve/chat_template.jinja").read_text(encoding="utf-8")
+        assert cls.KEEPS in source
+        cls.dir = tempfile.TemporaryDirectory()
+        cls.tpl_path = Path(cls.dir.name) / "chat_template.jinja"
+        cls.tpl_path.write_text(source.replace(cls.KEEPS, cls.ASKS), encoding="utf-8")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.dir.cleanup()
+
+    def _make_svc(self, script="private thought A\n</think>\n\nDone.", *, restore_enabled=True):
+        tok = ByteTokenizer()
+        eng = MockEngine(tok, script, max_context=8192)
+        env = {"STRATA_RESTORE_REASONING": "1" if restore_enabled else "0"}
+        with mock.patch.dict(os.environ, env):
+            svc = Service(eng, tok, ChatTemplate(self.tpl_path))
+        svc.preserve_thinking = True
+        return svc, tok
+
+    def _turn(self, svc, messages, kwargs=None):
+        ids, thinking, max_new = svc.prepare(messages, None, dict(kwargs or {}), 64)
+        list(svc.run(ids, thinking, None, max_new, {}, threading.Event()))
+        return ids
+
+    def test_cross_room_isolation_with_preserve_thinking(self):
+        svc, tok = self._make_svc(restore_enabled=True)
+        room_a_t1 = [
+            {"role": "system", "content": "room A"},
+            {"role": "user", "content": "status?"},
+        ]
+        self._turn(svc, room_a_t1)
+        self.assertEqual(len(svc.reasoning_memory), 0)
+
+        for stripped in (None, ""):
+            with self.subTest(stripped=stripped):
+                asst = {"role": "assistant", "content": "Done."}
+                if stripped is not None:
+                    asst["reasoning_content"] = stripped
+                before = dict(asst)
+                room_b = [
+                    {"role": "system", "content": "room B"},
+                    {"role": "user", "content": "status?"},
+                    asst,
+                    {"role": "user", "content": "next"},
+                ]
+                ids_b, _, _ = svc.prepare(room_b, None, {}, 64)
+                self.assertNotIn("private thought A", tok.decode(ids_b))
+                self.assertEqual(asst, before)
+
+        # Even when legacy global reasoning_memory is seeded directly, prepare() never reads it.
+        svc.remember_reasoning("Done.", "LEGACY_GLOBAL_LEAK")
+        room_b_seeded = [
+            {"role": "system", "content": "room B"},
+            {"role": "user", "content": "status?"},
+            {"role": "assistant", "content": "Done."},
+            {"role": "user", "content": "next"},
+        ]
+        ids_b_seeded, _, _ = svc.prepare(room_b_seeded, None, {}, 64)
+        self.assertNotIn("LEGACY_GLOBAL_LEAK", tok.decode(ids_b_seeded))
+
+        room_a_unseen = [
+            {"role": "system", "content": "room A"},
+            {"role": "user", "content": "other status?"},
+            {"role": "assistant", "content": "Done."},
+            {"role": "user", "content": "next"},
+        ]
+        ids_a_unseen, _, _ = svc.prepare(room_a_unseen, None, {}, 64)
+        self.assertNotIn("LEGACY_GLOBAL_LEAK", tok.decode(ids_a_unseen))
+
+        room_a_t2 = [
+            {"role": "system", "content": "room A"},
+            {"role": "user", "content": "status?"},
+            {"role": "assistant", "content": "Done."},
+            {"role": "user", "content": "next"},
+        ]
+        ids_a_t2, _, _ = svc.prepare(room_a_t2, None, {}, 64)
+        self.assertNotIn("LEGACY_GLOBAL_LEAK", tok.decode(ids_a_t2))
+        self.assertIn("<think>\nprivate thought A\n</think>\n\nDone.", tok.decode(ids_a_t2))
+
+    def test_same_session_restore_template_passthrough_and_incomplete_stream(self):
+        svc, tok = self._make_svc(restore_enabled=True)
+        room_a_t1 = [
+            {"role": "system", "content": "room A"},
+            {"role": "user", "content": "status?"},
+        ]
+        self._turn(svc, room_a_t1)
+
+        room_a_t2 = room_a_t1 + [
+            {"role": "assistant", "content": "Done."},
+            {"role": "user", "content": "next"},
+        ]
+        ids_t2, _, _ = svc.prepare(room_a_t2, None, {}, 64)
+        self.assertIn("<think>\nprivate thought A\n</think>\n\nDone.", tok.decode(ids_t2))
+
+        ids_opt_out, _, _ = svc.prepare(room_a_t2, None, {"preserve_thinking": False}, 64)
+        self.assertNotIn("private thought A", tok.decode(ids_opt_out))
+
+        # An incomplete stream that exits without "done" stores nothing even with preserve_thinking=True.
+        svc_inc, _ = self._make_svc(restore_enabled=True)
+        ids_inc, thinking_inc, max_new_inc = svc_inc.prepare(room_a_t1, None, {}, 64)
+
+        def fake_incomplete(*args, **kwargs):
+            yield "event", Event("reasoning", "partial thought")
+            yield "event", Event("content", "partial text")
+
+        with mock.patch.object(svc_inc, "_run", side_effect=fake_incomplete):
+            list(svc_inc.run(ids_inc, thinking_inc, None, max_new_inc, {}, threading.Event()))
+        self.assertEqual(len(svc_inc.recent_reasoning), 0)
+        self.assertEqual(len(svc_inc.reasoning_memory), 0)
+
+    def test_restore_reasoning_disabled_never_downgrades_to_legacy_store(self):
+        svc, tok = self._make_svc(restore_enabled=False)
+        self.assertFalse(svc.restore_reasoning_enabled)
+        room_a_t1 = [
+            {"role": "system", "content": "room A"},
+            {"role": "user", "content": "status?"},
+        ]
+        self._turn(svc, room_a_t1)
+        self.assertEqual(len(svc.reasoning_memory), 0)
+        self.assertEqual(len(svc.recent_reasoning), 0)
+
+        svc.reasoning_memory["Done."] = "LEGACY_GLOBAL_LEAK"
+        room_b = [
+            {"role": "system", "content": "room B"},
+            {"role": "user", "content": "status?"},
+            {"role": "assistant", "content": "Done."},
+            {"role": "user", "content": "next"},
+        ]
+        ids_b, _, _ = svc.prepare(room_b, None, {}, 64)
+        self.assertNotIn("LEGACY_GLOBAL_LEAK", tok.decode(ids_b))
+
+        # Explicit client-supplied reasoning_content is still preserved via template forwarding.
+        room_b_client = [
+            {"role": "system", "content": "room B"},
+            {"role": "user", "content": "status?"},
+            {"role": "assistant", "content": "Done.", "reasoning_content": "client thought"},
+            {"role": "user", "content": "next"},
+        ]
+        ids_client, _, _ = svc.prepare(room_b_client, None, {}, 64)
+        self.assertIn("<think>\nclient thought\n</think>\n\nDone.", tok.decode(ids_client))
+
+
+class PreserveThinkingExplicitFalse(unittest.TestCase):
+    """Explicit config `"preserve_thinking": false` is honored on templates whose default is true."""
+
+    QWEN4_TPL = ROOT / "serve/fixtures/qwen4_template.jinja"
+    CHAT_TPL = ROOT / "serve/chat_template.jinja"
+
+    def tearDown(self):
+        frontend.use_family(None)
+
+    def _make_svc(self, tpl_path: Path):
+        tok = ByteTokenizer()
+        is_qwen4 = tpl_path == self.QWEN4_TPL
+        script = "secret plan</think>the answer" if is_qwen4 else "secret plan\n</think>\n\nthe answer"
+        eng = MockEngine(tok, script, max_context=8192)
+        svc = Service(eng, tok, ChatTemplate(tpl_path))
+        return svc, tok
+
+    def _turn(self, svc, messages, kwargs=None):
+        ids, thinking, max_new = svc.prepare(messages, None, dict(kwargs or {}), 64)
+        list(svc.run(ids, thinking, None, max_new, {}, threading.Event()))
+        return ids
+
+    def test_model_settings_preserve_thinking_configured(self):
+        for cfg, want_pt, want_cfg in (
+            ({}, False, False),
+            ({"preserve_thinking": False}, False, True),
+            ({"preserve_thinking": True}, True, True),
+            ({"preserve_thinking": None}, False, False),
+        ):
+            with self.subTest(cfg=cfg):
+                st = model_settings(cfg)
+                self.assertIs(st["preserve_thinking"], want_pt)
+                self.assertIs(st["preserve_thinking_configured"], want_cfg)
+
+    def test_explicit_false_honored_overridden_and_reset_on_default_true_templates(self):
+        msgs_with_reasoning = [
+            {"role": "user", "content": "q1"},
+            {"role": "assistant", "reasoning_content": "prior thought", "content": "the answer"},
+            {"role": "user", "content": "q2"},
+        ]
+        msgs_stripped = [
+            {"role": "user", "content": "q1"},
+            {"role": "assistant", "content": "the answer"},
+            {"role": "user", "content": "q2"},
+        ]
+
+        for tpl_path in (self.QWEN4_TPL, self.CHAT_TPL):
+            with self.subTest(template=tpl_path.name):
+                svc, tok = self._make_svc(tpl_path)
+
+                # 1) Omitted preserve_thinking keeps template default (preserves prior <think> and restores).
+                svc.apply_settings(model_settings({}))
+                self.assertIs(svc.preserve_thinking, False)
+                self.assertIs(svc.preserve_thinking_configured, False)
+                self.assertEqual(svc._preserve_thinking_default_kw(), {})
+                self.assertIs(svc._effective_preserve_thinking({}), svc.qwen4)
+
+                p_default = svc.render_prompt(msgs_with_reasoning, None, {})
+                self.assertIn("prior thought", p_default)
+                ids_default = svc.encode_prompt(msgs_with_reasoning, None, {})
+                self.assertIn("prior thought", tok.decode(ids_default))
+
+                self._turn(svc, [{"role": "user", "content": "q1"}])
+                ids_restored_default, _, _ = svc.prepare(msgs_stripped, None, {}, 64)
+                self.assertIn("secret plan", tok.decode(ids_restored_default))
+
+                # 2) Explicit config "preserve_thinking": false strips prior <think>, skips restore,
+                #    and does not collide in _exact_prompt_cache with the omitted-config entry.
+                svc.apply_settings(model_settings({"preserve_thinking": False}))
+                self.assertIs(svc.preserve_thinking, False)
+                self.assertIs(svc.preserve_thinking_configured, True)
+                self.assertEqual(svc._preserve_thinking_default_kw(), {"preserve_thinking": False})
+                self.assertIs(svc._effective_preserve_thinking({}), False)
+
+                p_false = svc.render_prompt(msgs_with_reasoning, None, {})
+                self.assertNotIn("prior thought", p_false)
+                self.assertEqual(
+                    p_false,
+                    svc.template.render(msgs_with_reasoning, tools=None, preserve_thinking=False,
+                                        enable_thinking=True, add_generation_prompt=True),
+                )
+                ids_false = svc.encode_prompt(msgs_with_reasoning, None, {})
+                self.assertNotEqual(ids_false, ids_default)
+                self.assertNotIn("prior thought", tok.decode(ids_false))
+
+                with mock.patch.object(
+                    svc, "_restore_reasoning_and_digest", wraps=svc._restore_reasoning_and_digest
+                ) as restore_spy:
+                    ids_prep_false, _, _ = svc.prepare(msgs_stripped, None, {}, 64)
+                restore_spy.assert_not_called()
+                self.assertNotIn("secret plan", tok.decode(ids_prep_false))
+
+                # 3) Per-request override chat_template_kwargs={"preserve_thinking": True} wins over config false.
+                req_msgs, req_tools, req_kw = openai_to_messages({
+                    "messages": msgs_with_reasoning,
+                    "chat_template_kwargs": {"preserve_thinking": True},
+                })
+                self.assertEqual(req_kw.get("preserve_thinking"), True)
+                self.assertIs(svc._effective_preserve_thinking(req_kw), True)
+                p_override = svc.render_prompt(req_msgs, req_tools, req_kw)
+                self.assertIn("prior thought", p_override)
+
+                with mock.patch.object(
+                    svc, "_restore_reasoning_and_digest", wraps=svc._restore_reasoning_and_digest
+                ) as restore_spy:
+                    ids_prep_override, _, _ = svc.prepare(msgs_stripped, None, {"preserve_thinking": True}, 64)
+                restore_spy.assert_called_once()
+                self.assertIn("secret plan", tok.decode(ids_prep_override))
+
+                # 4) Switching back to omitted config resets preserve_thinking_configured and restores defaults.
+                svc.apply_settings(model_settings({}))
+                self.assertIs(svc.preserve_thinking, False)
+                self.assertIs(svc.preserve_thinking_configured, False)
+                self.assertEqual(svc._preserve_thinking_default_kw(), {})
+                self.assertIs(svc._effective_preserve_thinking({}), svc.qwen4)
+                self.assertIn("prior thought", svc.render_prompt(msgs_with_reasoning, None, {}))
+                self.assertEqual(svc.encode_prompt(msgs_with_reasoning, None, {}), ids_default)
+                ids_prep_reset, _, _ = svc.prepare(msgs_stripped, None, {}, 64)
+                self.assertIn("secret plan", tok.decode(ids_prep_reset))
+
+    def test_explicit_false_aligns_head_prefix_and_anthropic_cache_marks(self):
+        req = {
+            "tools": [
+                {"name": "read", "description": "Read file", "input_schema": {"type": "object", "properties": {}}},
+            ],
+            "system": [{"type": "text", "text": "System instructions."}],
+            "messages": [
+                {"role": "user", "content": "Read file A"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "Very long internal reasoning " * 15},
+                        {"type": "text", "text": "Reading A."},
+                        {"type": "tool_use", "id": "call_a", "name": "read", "input": {"path": "A"}},
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "call_a",
+                            "content": "UNIQUE_TOOL_RESULT_END_MARKER",
+                            "cache_control": {"type": "ephemeral"},
+                        }
+                    ],
+                },
+                {"role": "user", "content": "FINAL_USER_TURN_U2"},
+            ],
+        }
+
+        for tpl_path in (self.QWEN4_TPL, self.CHAT_TPL):
+            with self.subTest(template=tpl_path.name):
+                svc, tok = self._make_svc(tpl_path)
+                svc.apply_settings(model_settings({"preserve_thinking": False}))
+
+                messages, tools, kw = anthropic_to_messages(req)
+                self.assertNotIn("preserve_thinking", kw)
+
+                ids = svc.encode_prompt(messages, tools, kw)
+                full_text = tok.decode(ids)
+                self.assertNotIn("Very long internal reasoning", full_text)
+
+                # _head_prefix_ids must honor config preserve_thinking=False without per-request kwargs.
+                head_ids = svc._head_prefix_ids(messages, tools, kw)
+                head_text = tok.decode(head_ids)
+                self.assertNotIn("Very long internal reasoning", head_text)
+                self.assertTrue(full_text.startswith(head_text))
+
+                # resolve_anthropic_cache_marks lands right after T1 and right before U2.
+                marks = svc.resolve_anthropic_cache_marks(req, messages, tools, kw, ids, has_images=False)
+                self.assertEqual(len(marks), 1)
+                self.assertIn("UNIQUE_TOOL_RESULT_END_MARKER", tok.decode(ids[:marks[0]]))
+                self.assertTrue(tok.decode(ids[marks[0]:]).startswith("<|im_start|>user\nFINAL_USER_TURN_U2"))
+
+                # On Qwen4, verify _strip_past_reasoning fallback (eff_preserve=False) when turn_ids is empty.
+                if svc.qwen4:
+                    plain_req = {
+                        "system": [{"type": "text", "text": "System instructions."}],
+                        "messages": [
+                            {"role": "user", "content": "First question"},
+                            {
+                                "role": "assistant",
+                                "content": [
+                                    {"type": "thinking", "thinking": "Very long internal reasoning " * 15},
+                                    {"type": "text", "text": "FIRST_ANSWER_MARKER", "cache_control": {"type": "ephemeral"}},
+                                ],
+                            },
+                            {"role": "user", "content": "SECOND_USER_TURN"},
+                        ],
+                    }
+                    p_msgs, p_tools, p_kw = anthropic_to_messages(plain_req)
+                    p_ids = svc.encode_prompt(p_msgs, p_tools, p_kw)
+                    self.assertNotIn("Very long internal reasoning", tok.decode(p_ids))
+                    svc.turn_ids = ()
+                    p_marks = svc.resolve_anthropic_cache_marks(
+                        plain_req, p_msgs, p_tools, p_kw, p_ids, has_images=False
+                    )
+                    self.assertEqual(len(p_marks), 1)
+                    self.assertIn("FIRST_ANSWER_MARKER", tok.decode(p_ids[:p_marks[0]]))
+                    self.assertTrue(tok.decode(p_ids[p_marks[0]:]).startswith("<|im_start|>user\nSECOND_USER_TURN"))
 
 
 if __name__ == "__main__":

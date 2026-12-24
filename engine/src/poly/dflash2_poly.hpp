@@ -38,12 +38,14 @@ public:
 #endif
     static constexpr int kMaxDrafts = 7;    ///< max drafted tokens per round
 #if defined(STRATA_GPU_METAL)
-    static constexpr int kMaxBatchSlots = 65;   ///< max independent per-sequence KV ring slots (slot 0 + lazy 1..64)
+    static constexpr int kMaxBatchSlots = 65;    ///< max independent per-sequence KV ring slots (slot 0 + lazy 1..64)
+    static constexpr int kMaxBatchReqs = 64;     ///< max simultaneous sequences per draft_batch() call (R256 opt-in; 16 for R64; 8 when off)
+    static constexpr int kBatchLandingRows = 256; ///< device tap landing rows for batch verify (R256 opt-in; 64 for R64; 32 when off)
 #else
     static constexpr int kMaxBatchSlots = 8;
-#endif
     static constexpr int kMaxBatchReqs = 8;     ///< max simultaneous sequences per draft_batch() call
     static constexpr int kBatchLandingRows = 32; ///< device tap landing rows for batch verify (sum of seq windows)
+#endif
     static constexpr int kRing = 2064;      ///< KV ring slots per layer (2048 sliding window + 16 slack)
     static constexpr int kTopK = 16;        ///< candidate selector top-k
 
@@ -253,9 +255,9 @@ public:
     /// Single-sequence draft against `slot`'s KV ring (delegates to cached single-slot path when slot == 0).
     bool draft_slot(int slot, const float* taps_dev, int n_new, int64_t pos0, int32_t anchor,
                     int32_t* drafts, float* probs, std::string& err);
-    /// Lazily allocated [kBatchLandingRows][n_taps * N] device tap landing buffer for concurrent batch verify.
+    /// Lazily allocated [batch_landing_rows()][n_taps * N] device tap landing buffer for concurrent batch verify.
     float* batch_landing(std::string& err);
-    int batch_landing_rows() const { return kBatchLandingRows; }
+    int batch_landing_rows() const;
     /// Single-sync batched draft across `n_reqs` (1..kMaxBatchReqs) distinct slots: ingests each slot's newly
     /// accepted taps from `batch_taps_dev[req.row_off .. + req.n_new)` and drafts all `n_reqs` blocks together.
     bool draft_batch(const float* batch_taps_dev, const BatchSlotReq* reqs, int n_reqs,
@@ -576,7 +578,25 @@ void dispatch_df2_select_tree16_test(
     const void* pred_cb, const void* succ_cb, const int32_t* anchor_tok,
     int32_t* out_tok, float* out_prob, PolyTreeSpec16* out_tree16, int64_t vocab_size,
     int rank, int rows, int max_width, int target_nodes,
-    float out_mult, float softcap, float tree_temp, float depth_decay, void* stream);
+    float out_mult, float softcap, float tree_temp, float depth_decay, void* stream,
+    const int32_t* draw_meta = nullptr, int32_t* out_q_ids = nullptr, float* out_q_p = nullptr);
+
+/// Direct Metal dispatcher for `df2_select_{bf16,q4}` with optional Leviathan `draw_meta` / `out_q_ids` / `out_q_p`.
+void dispatch_df2_select_test(
+    bool codebook_q4, const float* hsel, const float* topval, const int32_t* toptok,
+    const void* pred_cb, const void* succ_cb, const int32_t* anchor_tok,
+    int32_t* out_tok, float* out_prob, int64_t vocab_size, int rank, int rows,
+    float out_mult, float softcap, void* stream,
+    const int32_t* draw_meta = nullptr, int32_t* out_q_ids = nullptr, float* out_q_p = nullptr);
+
+/// Direct Metal dispatcher for `df2_select_tree_{bf16,q4}` with optional Leviathan `draw_meta` / `out_q_ids` / `out_q_p`.
+void dispatch_df2_select_tree_test(
+    bool codebook_q4, const float* hsel, const float* topval, const int32_t* toptok,
+    const void* pred_cb, const void* succ_cb, const int32_t* anchor_tok,
+    int32_t* out_tok, float* out_prob, PolyTreeSpec* out_tree, int64_t vocab_size,
+    int rank, int rows, int max_width, float out_mult, float softcap,
+    float tree_temp, float depth_decay, void* stream,
+    const int32_t* draw_meta = nullptr, int32_t* out_q_ids = nullptr, float* out_q_p = nullptr);
 }  // namespace metal_detail
 #endif
 

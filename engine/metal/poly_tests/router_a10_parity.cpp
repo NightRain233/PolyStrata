@@ -786,6 +786,20 @@ int test_apple10_policy() {
     expect(p::metal_router_a10_v3_enabled(), "optimize=true must re-enable router_a10 v3");
     p::metal_router_a10_set_bitmap_sort_override(-1);
     p::metal_router_a10_v3_set_override(-1);
+    p::metal_router_a10_route_desc_v3_set_override(-1);
+    {
+        const auto td = md::metal_tier_defaults_now();
+        const int env_v3 = md::parse_optional_bool_env("STRATA_METAL_ROUTER_A10_V3");
+        const int env_rd = md::parse_optional_bool_env("STRATA_METAL_ROUTE_DESC_V3");
+        expect(p::metal_router_a10_v3_enabled() == ((env_v3 >= 0) ? (env_v3 != 0) : td.router_a10_v3),
+               "router_a10_v3 default must match env or tier default");
+        expect(p::metal_router_a10_route_desc_v3_enabled() == ((env_rd >= 0) ? (env_rd != 0) : td.route_desc_v3),
+               "route_desc_v3 default must match env or tier default");
+        md::set_metal_autotune_override_for_test(0);
+        if (env_v3 < 0) expect(!p::metal_router_a10_v3_enabled(), "router_a10_v3 autotune=0 must roll back to OFF");
+        if (env_rd < 0) expect(!p::metal_router_a10_route_desc_v3_enabled(), "route_desc_v3 autotune=0 must roll back to OFF");
+        md::set_metal_autotune_override_for_test(-1);
+    }
 
     // 4) Split-K selection & eligibility boundaries (v1 default & v2 + SK override)
     p::metal_router_a10_set_v2_override(0);

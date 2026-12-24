@@ -1434,14 +1434,16 @@ class YieldPolicy(unittest.TestCase):
         self.assertEqual(len(e._recent_seqs), 1)
         self.assertEqual(len(e._recent_seqs[0][0]), 1000)
 
-        # Bounded deque (max 8 entries) and per-entry int32 array cap (65,536 tokens).
-        huge = list(range(1, 70001))
-        e._record_recent_seq(huge, 70000)
-        self.assertEqual(len(e._recent_seqs[-1][0]), 65536)
-        self.assertEqual(e._recent_seqs[-1][1], 70000)
-        for k in range(12):
-            e._record_recent_seq([100000 * (k + 1) + i for i in range(200)], 200)
-        self.assertEqual(len(e._recent_seqs), 8)
+        # Bounded deque (max 8 entries) and per-entry int32 array cap (65,536 tokens) on legacy OFF path.
+        with mock.patch.object(tp.server, "ADMIT_LONG_PREFIX_EST", False):
+            e._clear_recent_seqs()
+            huge = list(range(1, 70001))
+            e._record_recent_seq(huge, 70000)
+            self.assertEqual(len(e._recent_seqs[-1][0]), 65536)
+            self.assertEqual(e._recent_seqs[-1][1], 70000)
+            for k in range(12):
+                e._record_recent_seq([100000 * (k + 1) + i for i in range(200)], 200)
+            self.assertEqual(len(e._recent_seqs), 8)
 
     def test_record_recent_seq_generation_and_ended_guards(self):
         e = self._engine()
@@ -1574,6 +1576,595 @@ class YieldPolicy(unittest.TestCase):
         e.progress = (1024, 6669)
         e.wait_lens = [[est, 0.0, True]]
         self.assertFalse(e._shorter_waiting(6669))
+
+
+class LongPrefixUnreadEstimation(unittest.TestCase):
+    """Opt-in STRATA_ADMIT_LONG_PREFIX_EST=1 compact prefix unread estimation for >64K / >8-session workloads."""
+
+    def _engine(self):
+        e = tp.StrataEngine("missing-executable", [], lazy=True)
+        e.ended = False
+        e.slot_cv = threading.Condition()
+        e.wait_lens = []
+        return e
+
+    def test_opt_in_default_off_and_env_or_module_override(self):
+        import os
+        srv = tp.server
+        self.assertIsNone(srv.ADMIT_LONG_PREFIX_EST)
+        if "STRATA_ADMIT_LONG_PREFIX_EST" not in os.environ:
+            self.assertFalse(srv._admit_long_prefix_est_enabled())
+        with mock.patch.dict(os.environ, {"STRATA_ADMIT_LONG_PREFIX_EST": "1"}):
+            self.assertTrue(srv._admit_long_prefix_est_enabled())
+            # Explicit module override=False takes precedence over live env="1".
+            with mock.patch.object(srv, "ADMIT_LONG_PREFIX_EST", False):
+                self.assertFalse(srv._admit_long_prefix_est_enabled())
+        with mock.patch.dict(os.environ, {"STRATA_ADMIT_LONG_PREFIX_EST": "0"}):
+            self.assertFalse(srv._admit_long_prefix_est_enabled())
+            # Explicit module override=True takes precedence over live env="0".
+            with mock.patch.object(srv, "ADMIT_LONG_PREFIX_EST", True):
+                self.assertTrue(srv._admit_long_prefix_est_enabled())
+
+    def test_128k_warm_continuation_vs_cold_prefill_flag_off_vs_on(self):
+        """128,441-token warm continuation (128,265 reused + 176 new) arriving behind an 89,557-token cold
+        prefill (60,000 remaining): truncated to 62,905 when OFF; exact 176 with BYIELD + ADMIT_SHORT_FIRST when ON."""
+        srv = tp.server
+        base = list(range(100, 100 + 128265))
+        warm_turn2 = base + list(range(900000, 900000 + 176))
+        self.assertEqual(len(warm_turn2), 128441)
+
+        # Flag OFF: reproduces legacy 65,536-token truncation (128,441 - 65,536 = 62,905).
+        with mock.patch.object(srv, "ADMIT_LONG_PREFIX_EST", False), \
+                mock.patch.object(srv, "ADMIT_SHORT_FIRST", 4096), \
+                mock.patch.object(srv, "ADMIT_MAX_WAIT_S", 60.0):
+            e_off = self._engine()
+            e_off._record_recent_seq(base, len(base))
+            est_off = e_off._estimate_waiter_unread(warm_turn2)
+            self.assertEqual(est_off, 128441 - 65536)
+            e_off.reused = 0
+            e_off.progress = (29557, 89557)  # remaining == 60,000
+            now = time.monotonic()
+            cold_waiter = [89557, now - 1.0, True]
+            warm_waiter = [est_off, now, True]
+            e_off.wait_lens = [cold_waiter, warm_waiter]
+            self.assertFalse(e_off._shorter_waiting(89557))
+            with e_off.slot_cv:
+                self.assertIs(e_off._admit_next(), cold_waiter)
+
+        # Flag ON: exact 176 unread -> triggers BYIELD and wins ADMIT_SHORT_FIRST ahead of cold waiter.
+        with mock.patch.object(srv, "ADMIT_LONG_PREFIX_EST", True), \
+                mock.patch.object(srv, "ADMIT_SHORT_FIRST", 4096), \
+                mock.patch.object(srv, "ADMIT_MAX_WAIT_S", 60.0):
+            e_on = self._engine()
+            e_on._record_recent_seq(base, len(base))
+            self.assertIsInstance(e_on._recent_seqs[0], srv._RecentSeqEntry)
+            est_on = e_on._estimate_waiter_unread(warm_turn2)
+            self.assertEqual(est_on, 176)
+            e_on.reused = 0
+            e_on.progress = (29557, 89557)  # remaining == 60,000
+            now = time.monotonic()
+            cold_waiter = [89557, now - 1.0, True]
+            warm_waiter = [est_on, now, True]
+            e_on.wait_lens = [cold_waiter, warm_waiter]
+            self.assertTrue(e_on._shorter_waiting(89557))
+            with e_on.slot_cv:
+                self.assertIs(e_on._admit_next(), warm_waiter)
+
+    def test_128k_thinking_stripped_and_full_stream_continuations(self):
+        srv = tp.server
+        with mock.patch.object(srv, "ADMIT_LONG_PREFIX_EST", True):
+            # Case A: prompt_len not aligned to 256 (128,265); -10 crosses 128,256 block boundary into 128,255.
+            e = self._engine()
+            turn1_prompt = list(range(100, 100 + 128265))
+            turn1_full = turn1_prompt + list(range(400000, 400500))  # +500 generated tokens
+            e._record_recent_seq(turn1_full, len(turn1_prompt))
+            stripped = turn1_prompt[:-10] + list(range(500000, 500186))
+            self.assertEqual(e._estimate_waiter_unread(stripped), 186)
+            full_cont = turn1_full + list(range(600000, 600176))
+            self.assertEqual(e._estimate_waiter_unread(full_cont), 176)
+
+            # Case B: prompt_len exact 256-multiple (128,256 = 501 * 256); -10 lands at 128,246.
+            e._clear_recent_seqs()
+            p_aligned = list(range(200, 200 + 128256))
+            f_aligned = p_aligned + list(range(410000, 410300))
+            e._record_recent_seq(f_aligned, len(p_aligned))
+            self.assertEqual(e._estimate_waiter_unread(p_aligned[:-10] + list(range(510000, 510186))), 186)
+            self.assertEqual(e._estimate_waiter_unread(f_aligned + list(range(610000, 610090))), 90)
+
+    def test_260k_warm_continuation_and_over_512k_truncation_safety(self):
+        srv = tp.server
+        with mock.patch.object(srv, "ADMIT_LONG_PREFIX_EST", True):
+            e = self._engine()
+            e.info = {"radix_prefix": 0}
+            base260k = list(range(100, 100 + 260123))
+            e._record_recent_seq(base260k, len(base260k))
+            turn2 = base260k + list(range(700000, 700150))
+            self.assertEqual(e._estimate_waiter_unread(turn2), 150)
+
+            # Over-512K prompt keeps unclamped prompt_len (530,000), so partial match near 524,288 cap
+            # does NOT falsely enter same-room tail branch on non-radix engines.
+            e._clear_recent_seqs()
+            base530k = list(range(100, 100 + 530000))
+            e._record_recent_seq(base530k, 530000)
+            self.assertEqual(e._recent_seqs[-1].seq_len, 524288)
+            self.assertEqual(e._recent_seqs[-1].prompt_len, 530000)
+            diverged = base530k[:524280] + list(range(900000, 900100))
+            # (524280 // 2048) * 2048 == 522240
+            self.assertEqual(e._estimate_waiter_unread(diverged), len(diverged) - 522240)
+
+    def test_20_intervening_conversations_retain_128k_and_cap_at_64(self):
+        srv = tp.server
+        with mock.patch.object(srv, "ADMIT_LONG_PREFIX_EST", True):
+            e = self._engine()
+            orig_128k = list(range(100, 100 + 128265))
+            e._record_recent_seq(orig_128k, len(orig_128k))
+            # 20 intervening unrelated conversations (> old RECENT_SEQ_MAX=8, < new LONG_RECENT_SEQ_MAX=64).
+            for k in range(20):
+                unrelated = [1000000 * (k + 1) + i for i in range(512)]
+                e._record_recent_seq(unrelated, len(unrelated))
+            self.assertEqual(len(e._recent_seqs), 21)
+            warm = orig_128k + list(range(800000, 800176))
+            self.assertEqual(e._estimate_waiter_unread(warm), 176)
+
+            # Bounded at 64 entries total.
+            for k in range(20, 75):
+                unrelated = [1000000 * (k + 1) + i for i in range(512)]
+                e._record_recent_seq(unrelated, len(unrelated))
+            self.assertEqual(len(e._recent_seqs), 64)
+
+    def test_cold_unrelated_128k_prompt_zero_hashing_and_no_false_yield(self):
+        srv = tp.server
+        with mock.patch.object(srv, "ADMIT_LONG_PREFIX_EST", True):
+            e = self._engine()
+            cached = list(range(100, 100 + 128265))
+            e._record_recent_seq(cached, len(cached))
+            cold_diff_bos = list(range(900000, 900000 + 128441))
+            cold_same_bos = [100] + list(range(900001, 900001 + 128440))
+
+            with mock.patch.object(e, "_hash_token_blocks", wraps=e._hash_token_blocks) as hash_spy:
+                est_diff = e._estimate_waiter_unread(cold_diff_bos)
+                est_same = e._estimate_waiter_unread(cold_same_bos)
+                self.assertEqual(hash_spy.call_count, 0, "cold prompts must not hash any blocks")
+
+            self.assertEqual(est_diff, len(cold_diff_bos))
+            self.assertEqual(est_same, len(cold_same_bos))
+            e.reused = 0
+            e.progress = (1024, 89557)
+            e.wait_lens = [[est_same, 0.0, True]]
+            self.assertFalse(e._shorter_waiting(89557))
+
+    def test_cross_room_10k_shared_prefix_in_128k_room_non_radix_vs_radix(self):
+        srv = tp.server
+        with mock.patch.object(srv, "ADMIT_LONG_PREFIX_EST", True):
+            e = self._engine()
+            room_a = list(range(100, 100 + 128000))
+            e._record_recent_seq(room_a, len(room_a))
+            room_b = room_a[:10000] + list(range(700000, 701500))  # 11,500 total, 10,000 shared
+
+            # Non-radix: 2048-token checkpoint floor preserved (10,000 // 2048 * 2048 = 8,192).
+            e.info = {"radix_prefix": 0}
+            est_non_radix = e._estimate_waiter_unread(room_b)
+            self.assertEqual(est_non_radix, 11500 - 8192)
+            e.reused = 0
+            e.progress = (1024, 60000)
+            e.wait_lens = [[est_non_radix, 0.0, True]]
+            self.assertFalse(e._shorter_waiting(60000))
+
+            # Radix: conservative block-floor reuse (9,984 = 39 * 256) -> 1,516 unread (<= 2048).
+            e.info = {"radix_prefix": 1}
+            est_radix = e._estimate_waiter_unread(room_b)
+            self.assertEqual(est_radix, 11500 - 9984)
+            e.wait_lens = [[est_radix, 0.0, True]]
+            self.assertTrue(e._shorter_waiting(60000))
+
+            # Shared prefix < 2048 (1,900 tokens) on non-radix -> checkpoint floor 0 -> full len.
+            e.info = {"radix_prefix": 0}
+            room_c = room_a[:1900] + list(range(750000, 752000))
+            self.assertEqual(e._estimate_waiter_unread(room_c), len(room_c))
+
+    def test_same_conversation_dedup_across_10_turns_stays_one_entry(self):
+        srv = tp.server
+        with mock.patch.object(srv, "ADMIT_LONG_PREFIX_EST", True):
+            e = self._engine()
+            conv = list(range(100, 100 + 4000))  # Turn 1: <= 8192 (exact tuple)
+            e._record_recent_seq(conv, len(conv))
+            self.assertEqual(len(e._recent_seqs), 1)
+            self.assertIsInstance(e._recent_seqs[0], tuple)
+
+            for turn in range(2, 11):
+                conv = conv + list(range(turn * 100000, turn * 100000 + 14000))
+                e._record_recent_seq(conv, len(conv) - 200)
+                self.assertEqual(len(e._recent_seqs), 1, f"turn {turn} duplicated entry")
+                self.assertIsInstance(e._recent_seqs[0], srv._RecentSeqEntry)
+
+            self.assertEqual(e._recent_seqs[0].seq_len, len(conv))
+            self.assertEqual(e._estimate_waiter_unread(conv + [999999] * 120), 120)
+
+    def test_invalidation_cvec_flush_restart_embeddings_and_stale_slots(self):
+        srv = tp.server
+        with mock.patch.object(srv, "ADMIT_LONG_PREFIX_EST", True):
+            e = self._engine()
+            e.gen = 3
+            base = list(range(100, 100 + 16000))
+            turn2 = base + list(range(500000, 500100))
+            e._note_cvec(1)
+            e._record_recent_seq(base, len(base), born=3)
+            e.slot_held = [base]
+            e.slot_active_prompt = [list(base)]
+            e.slot_live = [{"state": "decoding", "first_token": 1.0, "prompt_tokens": len(base)}]
+            self.assertEqual(e._estimate_waiter_unread(turn2, cvec=1), 100)
+
+            # Embeddings present -> always full plen.
+            self.assertEqual(e._estimate_waiter_unread(turn2, embeddings=[b"img"], cvec=1), len(turn2))
+
+            # Opposite cvec -> full plen.
+            self.assertEqual(e._estimate_waiter_unread(turn2, cvec=0), len(turn2))
+
+            # cvec flip clears _recent_seqs and invalidates pre-flip slot_held / slot_active_prompt hints.
+            e._note_cvec(0)
+            self.assertEqual(len(e._recent_seqs), 0)
+            self.assertEqual(e._estimate_waiter_unread(turn2, cvec=0), len(turn2))
+
+            # Re-record under new cvec, then flush_cache clears both _recent_seqs and stale slot hints.
+            fresh = list(base)
+            e.slot_held = [fresh]
+            e._record_recent_seq(fresh, len(fresh), born=3)
+            self.assertEqual(e._estimate_waiter_unread(turn2, cvec=0), 100)
+            res = e.flush_cache()
+            self.assertEqual(res["status"], "not_loaded")
+            self.assertEqual(len(e._recent_seqs), 0)
+            self.assertEqual(e._estimate_waiter_unread(turn2, cvec=0), len(turn2))
+
+            # born mismatch after restart is ignored.
+            e._record_recent_seq(base, len(base), born=2)
+            self.assertEqual(len(e._recent_seqs), 0)
+            e._record_recent_seq(base, len(base), born=3)
+            self.assertEqual(len(e._recent_seqs), 1)
+            with mock.patch.object(e, "close"), mock.patch.object(e, "__init__", return_value=None):
+                e.restart(tries=1)
+            self.assertEqual(len(e._recent_seqs), 0)
+            self.assertEqual(e._estimate_waiter_unread(turn2), len(turn2))
+
+    def test_live_slot_held_and_active_prompt_reading_vs_decoding(self):
+        srv = tp.server
+        with mock.patch.object(srv, "ADMIT_LONG_PREFIX_EST", True):
+            e = self._engine()
+            base = list(range(100, 100 + 128000))
+            turn2 = base + list(range(600000, 600120))
+
+            # Fail-closed slot_active_prompt gating: missing slot_live, None, paused-without-first-token,
+            # and reading-without-first-token MUST all return full plen (never 1 or 120).
+            e.slot_held = [[]]
+            e.slot_active_prompt = [base]
+            self.assertEqual(e._estimate_waiter_unread(base), len(base))
+            self.assertEqual(e._estimate_waiter_unread(turn2), len(turn2))
+
+            e.slot_live = [None]
+            self.assertEqual(e._estimate_waiter_unread(base), len(base))
+            self.assertEqual(e._estimate_waiter_unread(turn2), len(turn2))
+
+            e.slot_live = [{"state": "paused", "first_token": None, "prompt_tokens": len(base)}]
+            self.assertEqual(e._estimate_waiter_unread(base), len(base))
+            self.assertEqual(e._estimate_waiter_unread(turn2), len(turn2))
+
+            e.slot_live = [{"state": "reading", "first_token": None, "prompt_tokens": len(base)}]
+            self.assertEqual(e._estimate_waiter_unread(turn2), len(turn2))
+
+            # Once decoding starts (first_token set), sibling continuation sees it immediately even before BDONE.
+            e.slot_live = [{"state": "decoding", "first_token": 1.0, "prompt_tokens": len(base)}]
+            self.assertEqual(e._estimate_waiter_unread(turn2), 120)
+
+            # Parked slot_held fallback works before any invalidation (epoch 0) and after stamping at new epoch.
+            e.slot_active_prompt = [[]]
+            e.slot_live = [None]
+            e.slot_held = [base]
+            self.assertEqual(len(e._recent_seqs), 0)
+            self.assertEqual(e._estimate_waiter_unread(turn2), 120)
+
+            # Monotonic epoch invalidation: _clear_recent_seqs() bumps _slot_hint_epoch; stale slot_held is ignored
+            # even if the exact same list object stays in slot_held[0], until freshly stamped at the new epoch.
+            prev_epoch = e._slot_hint_epoch
+            e._clear_recent_seqs()
+            self.assertEqual(e._slot_hint_epoch, prev_epoch + 1)
+            self.assertEqual(e._estimate_waiter_unread(turn2), len(turn2))
+            with e.slot_cv:
+                e._stamp_slot_held_locked(0)
+            self.assertEqual(e._estimate_waiter_unread(turn2), 120)
+            # Another flush / cvec flip bumps epoch again and invalidates the old stamped slot cleanly.
+            e._note_cvec(1)
+            e._note_cvec(0)
+            self.assertEqual(e._estimate_waiter_unread(turn2, cvec=0), len(turn2))
+
+    def test_early_first_token_entry_unrecorded_on_err_drain_and_nonfinite(self):
+        srv = tp.server
+        prompt = list(range(100, 100 + 9000))
+        other = list(range(50000, 50000 + 9000))
+        turn2 = prompt + list(range(700000, 700080))
+        other_t2 = other + list(range(710000, 710080))
+
+        with mock.patch.object(srv, "ADMIT_LONG_PREFIX_EST", True):
+            # 1) generate_batched solo path: early entry recorded on T, removed on ERR drain when closed early.
+            eb = self._engine()
+            eb.batch = 2
+            eb.gen = 1
+            eb.proc = mock.Mock()
+            eb.proc.poll.return_value = None
+            eb.lines = queue.Queue()
+            eb.slot_q = [queue.Queue(), queue.Queue()]
+            eb.slot_busy = [False, False]
+            eb.slot_claims = set()
+            eb.slot_releasing = set()
+            eb.slot_held = [[], []]
+            eb.slot_active_prompt = [[], []]
+            eb.slot_used = [0.0, 0.0]
+            eb.slot_live = [None, None]
+            eb.waiting = 0
+            eb.admitting = 0
+            eb.arrivals = srv.collections.deque(maxlen=64)
+            eb.ctl_epoch = 0
+            eb.ctl = threading.Lock()
+            eb.wlock = threading.Lock()
+            eb._send_gen = lambda *a, **kw: None
+            eb._send_for = lambda *a, **kw: None
+            eb.lines.put("T 42")
+            gen = eb.generate_batched(prompt, 16, {}, threading.Event())
+            self.assertEqual(next(gen), 42)
+            self.assertEqual(len(eb._recent_seqs), 1)
+            with mock.patch.object(eb, "_drain_control", return_value="ERR failed during stop\n"):
+                gen.close()
+            self.assertEqual(len(eb._recent_seqs), 0)
+            self.assertEqual(eb._estimate_waiter_unread(turn2), len(turn2))
+
+            # 2) generate_batched batch slot BDONE nonfinite: removes poisoned slot's early entry while keeping
+            # unrelated conversation entries intact.
+            eb2 = self._engine()
+            eb2.batch = 2
+            eb2.gen = 1
+            eb2.proc = mock.Mock()
+            eb2.proc.poll.return_value = None
+            eb2.lines = queue.Queue()
+            eb2.slot_q = [queue.Queue(), queue.Queue()]
+            eb2.slot_busy = [True, False]
+            eb2.slot_order = [0, 1]
+            eb2.slot_groups = 1
+            eb2.slot_group = [0, 0]
+            eb2.slot_gs = 0
+            eb2._orphan_seen = {}
+            eb2.slot_claims = {0}
+            eb2.slot_releasing = set()
+            eb2.slot_held = [[], []]
+            eb2.slot_active_prompt = [[], []]
+            eb2._slot_held_epoch = [-1, -1]
+            eb2._slot_active_epoch = [-1, -1]
+            eb2.slot_used = [0.0, 0.0]
+            eb2.slot_live = [{"state": "decoding", "first_token": 1.0}, None]
+            eb2.waiting = 0
+            eb2.admitting = 0
+            eb2.arrivals = srv.collections.deque(maxlen=64)
+            eb2.ctl_epoch = 0
+            eb2.ctl = threading.Lock()
+            eb2.wlock = threading.Lock()
+            eb2._record_recent_seq(other, len(other), born=1)
+            def fake_bgen_nf(*a, **kw):
+                eb2.lines.put("T 77")
+                eb2.lines.put("DONE 1 9000 1.0 0.5 length 0 0 0")
+                eb2.lines.put("BADM 1 1")
+                eb2.slot_q[1].put("BDONE 1 1 nonfinite 1.0")
+            eb2._send_gen = fake_bgen_nf
+            eb2._send_for = lambda *a, **kw: None
+            gen_nf = eb2.generate_batched(prompt, 16, {}, threading.Event())
+            self.assertEqual(next(gen_nf), 77)
+            with self.assertRaises(srv.EngineNonFinite):
+                list(gen_nf)
+            self.assertEqual(eb2.slot_held[1], [])
+            self.assertEqual(eb2._estimate_waiter_unread(turn2), len(turn2))
+            self.assertEqual(eb2._estimate_waiter_unread(other_t2), 80)
+
+            # 3) _generate_solo_once DONE nonfinite unrecords only this request's early entry, preserving unrelated entries.
+            es = self._engine()
+            es.batch = 0
+            es.silence_s = 0.0
+            es.proc = mock.Mock()
+            es.lines = queue.Queue()
+            es.wlock = threading.Lock()
+            es.can_stop = True
+            es._send_gen = lambda *a, **kw: None
+            es._record_recent_seq(other, len(other), proc0=es.proc)
+            es.lines.put("T 11")
+            es.lines.put("DONE 1 9000 1.0 0.5 nonfinite 0 0 0")
+            gen_s = es._generate_solo_once(prompt, 16, {}, threading.Event())
+            self.assertEqual(next(gen_s), 11)
+            self.assertEqual(len(es._recent_seqs), 2)
+            with self.assertRaises(srv.EngineNonFinite):
+                list(gen_s)
+            self.assertEqual(len(es._recent_seqs), 1)
+            self.assertEqual(es._estimate_waiter_unread(turn2), len(turn2))
+            self.assertEqual(es._estimate_waiter_unread(other_t2), 80)
+
+            # 4) Vision request reusing a previously text-stamped slot clears its active/held epoch to -1.
+            eb2._slot_held_epoch = [eb2._slot_hint_epoch, eb2._slot_hint_epoch]
+            eb2._slot_active_epoch = [eb2._slot_hint_epoch, eb2._slot_hint_epoch]
+            eb2.slot_busy = [True, False]
+            eb2.slot_claims = {0}
+            eb2.slot_live = [{"state": "decoding", "first_token": 1.0}, None]
+            def fake_bgen_vis(*a, **kw):
+                eb2.lines.put("T 88")
+                eb2.lines.put("DONE 1 9000 1.0 0.5 length 0 0 0")
+                eb2.lines.put("BADM 1 1")
+                eb2.slot_q[1].put("BDONE 1 1 stop 1.0")
+            eb2._send_gen = fake_bgen_vis
+            gen_v = eb2.generate_batched(prompt, 16, {}, threading.Event(), embeddings=[b"img"])
+            self.assertEqual(next(gen_v), 88)
+            self.assertEqual(eb2._slot_active_epoch[1], -1)
+            self.assertEqual(list(gen_v), [])
+            self.assertEqual(eb2._slot_held_epoch[1], -1)
+            self.assertEqual(eb2._estimate_waiter_unread(turn2), len(turn2))
+
+    def test_overflow_token_and_lcp_len_seq_clamp_and_heterogeneous_safe(self):
+        import array
+        srv = tp.server
+        bad_overflow = [100] * 128 + [2**31] + [200] * 100
+        bad_type = [100] * 128 + ["not-an-int"] + [200] * 100
+        valid = list(range(100, 100 + 10000))
+
+        for flag in (False, True):
+            with mock.patch.object(srv, "ADMIT_LONG_PREFIX_EST", flag):
+                e = self._engine()
+                self.assertIsNone(e._record_recent_seq(bad_overflow, len(bad_overflow)))
+                self.assertIsNone(e._record_recent_seq(bad_type, len(bad_type)))
+                self.assertEqual(len(e._recent_seqs), 0)
+                e._record_recent_seq(valid, len(valid))
+                # Overflowing/malformed waiter prompts return full plen without raising.
+                self.assertEqual(e._estimate_waiter_unread(bad_overflow), len(bad_overflow))
+                self.assertEqual(e._estimate_waiter_unread(bad_type), len(bad_type))
+                # Overflow beyond the 256-token head block is also caught cleanly.
+                late_overflow = valid[:300] + [2**31] + [5] * 200
+                self.assertEqual(e._estimate_waiter_unread(late_overflow), len(late_overflow))
+
+        # _lcp_len_seq: clamps lim > len(a)/len(b) and compares heterogeneous types incrementally.
+        a_list = list(range(1000))
+        b_arr = array.array("i", list(range(300)) + [999999] + list(range(301, 1000)))
+        self.assertEqual(srv.StrataEngine._lcp_len_seq(a_list, b_arr, 50000), 300)
+        self.assertEqual(srv.StrataEngine._lcp_len_seq(a_list[:10], b_arr, 50000), 10)
+        self.assertEqual(srv.StrataEngine._lcp_len_seq([1, 2, 3], [1, 2, 9], 999), 2)
+        self.assertEqual(srv.StrataEngine._lcp_len_seq((1, 2, 3), [1, 2, 3, 4], 999), 3)
+
+    def test_solo_and_slot_read_prefill_completion_record_when_enabled(self):
+        srv = tp.server
+        prompt = list(range(100, 100 + 9000))
+        turn2 = prompt + list(range(700000, 700080))
+
+        # 1) generate_batched solo path: records on first token (before DONE) when flag ON.
+        with mock.patch.object(srv, "ADMIT_LONG_PREFIX_EST", True):
+            eb = self._engine()
+            eb.batch = 2
+            eb.gen = 1
+            eb.proc = mock.Mock()
+            eb.proc.poll.return_value = None
+            eb.lines = queue.Queue()
+            eb.slot_q = [queue.Queue(), queue.Queue()]
+            eb.slot_busy = [False, False]
+            eb.slot_claims = set()
+            eb.slot_releasing = set()
+            eb.slot_held = [[], []]
+            eb.slot_active_prompt = [[], []]
+            eb.slot_used = [0.0, 0.0]
+            eb.slot_live = [None, None]
+            eb.waiting = 0
+            eb.admitting = 0
+            eb.arrivals = srv.collections.deque(maxlen=64)
+            eb.ctl_epoch = 0
+            eb.ctl = threading.Lock()
+            eb.wlock = threading.Lock()
+            eb._send_gen = lambda *a, **kw: None
+            eb._send_for = lambda *a, **kw: None
+            eb.lines.put("T 42")
+            gen = eb.generate_batched(prompt, 16, {}, threading.Event())
+            self.assertEqual(next(gen), 42)
+            # Recorded immediately while solo is still decoding!
+            self.assertEqual(len(eb._recent_seqs), 1)
+            self.assertEqual(eb._estimate_waiter_unread(turn2), 80)
+            eb.lines.put("DONE 1 9000 5.0 1.0 stop 0 0 0")
+            self.assertEqual(list(gen), [])
+
+        # 2) _generate_solo_once: records on first token and allows solo_out beyond 64K when flag ON.
+        with mock.patch.object(srv, "ADMIT_LONG_PREFIX_EST", True):
+            es = self._engine()
+            es.batch = 0
+            es.silence_s = 0.0
+            es.proc = mock.Mock()
+            es.lines = queue.Queue()
+            es.wlock = threading.Lock()
+            es.can_stop = True
+            es._send_gen = lambda *a, **kw: None
+            long_prompt = list(range(100, 100 + 70000))
+            es.lines.put("T 777")
+            es.lines.put("T 778")
+            es.lines.put("T 779")
+            es.lines.put("DONE 3 70000 5.0 1.0 stop 0 0 0")
+            gen_s = es._generate_solo_once(long_prompt, 16, {}, threading.Event())
+            self.assertEqual(next(gen_s), 777)
+            self.assertEqual(len(es._recent_seqs), 1)
+            self.assertEqual(es._estimate_waiter_unread(long_prompt + [888] * 50), 50)
+            self.assertEqual(list(gen_s), [778, 779])
+            # Final DONE recorded long_prompt + [777, 778] (> 65,536!)
+            self.assertEqual(es._recent_seqs[-1].seq_len, 70002)
+
+        # 3) generate_batched slot_read=1 (BADM without admission token -> first BT records prompt).
+        with mock.patch.object(srv, "ADMIT_LONG_PREFIX_EST", True):
+            er = self._engine()
+            er.batch = 2
+            er.gen = 1
+            er.info = {"slot_read": 1}
+            er.proc = mock.Mock()
+            er.proc.poll.return_value = None
+            er.lines = queue.Queue()
+            er.slot_q = [queue.Queue(), queue.Queue()]
+            er.slot_busy = [True, False]  # slot 0 busy -> forces BGEN into slot 1
+            er.slot_order = [0, 1]
+            er.slot_groups = 1
+            er.slot_group = [0, 0]
+            er.slot_gs = 0
+            er._orphan_seen = {}
+            er.slot_claims = {0}
+            er.slot_releasing = set()
+            er.slot_held = [[], []]
+            er.slot_active_prompt = [[], []]
+            er.slot_used = [0.0, 0.0]
+            er.slot_live = [{"state": "decoding"}, None]
+            er.waiting = 0
+            er.admitting = 0
+            er.arrivals = srv.collections.deque(maxlen=64)
+            er.ctl_epoch = 0
+            er.ctl = threading.Lock()
+            er.wlock = threading.Lock()
+            def fake_bgen(*a, **kw):
+                er.lines.put("DONE 0 9000 1.0 0.0 length 0 0 0")
+                er.lines.put("BADM 1 1")
+                er.slot_q[1].put("BT 1 55")
+                er.slot_q[1].put("BDONE 1 1 stop 1.0")
+            er._send_gen = fake_bgen
+            er._send_for = lambda *a, **kw: None
+            gen_r = er.generate_batched(prompt, 16, {}, threading.Event())
+            self.assertEqual(next(gen_r), 55)
+            self.assertEqual(len(er._recent_seqs), 1)
+            self.assertEqual(er._estimate_waiter_unread(turn2), 80)
+            self.assertEqual(list(gen_r), [])
+
+    def test_128k_estimation_latency_and_64x512k_memory_budget(self):
+        import array
+        srv = tp.server
+        with mock.patch.object(srv, "ADMIT_LONG_PREFIX_EST", True):
+            e = self._engine()
+            base = list(range(100, 100 + 128265))
+            e._record_recent_seq(base, len(base))
+            warm = base + list(range(900000, 900176))
+            cold_same_bos = [100] + list(range(950000, 950000 + 128440))
+
+            t0 = time.perf_counter()
+            est_warm = e._estimate_waiter_unread(warm)
+            warm_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertEqual(est_warm, 176)
+            self.assertLess(warm_ms, 50.0, f"128K warm estimate too slow: {warm_ms:.2f} ms")
+
+            t1 = time.perf_counter()
+            est_cold = e._estimate_waiter_unread(cold_same_bos)
+            cold_ms = (time.perf_counter() - t1) * 1000.0
+            self.assertEqual(est_cold, len(cold_same_bos))
+            self.assertLess(cold_ms, 10.0, f"128K cold same-BOS estimate too slow: {cold_ms:.2f} ms")
+
+            # Verify 64 x 512K compact entries fit well under 1.5 MiB total RAM.
+            arr512k = array.array("i", range(524288))
+            entry512k = srv.StrataEngine._build_compact_recent_entry(arr512k, 524288)
+            entry_bytes = (
+                sys.getsizeof(entry512k)
+                + sys.getsizeof(entry512k.block_hashes)
+                + sys.getsizeof(entry512k.head_block0)
+                + sys.getsizeof(entry512k.prompt_tail)
+                + sys.getsizeof(entry512k.end_tail)
+            )
+            total_64_mib = (64 * entry_bytes) / (1024.0 * 1024.0)
+            self.assertLess(total_64_mib, 1.5, f"64x512K entries exceed 1.5 MiB: {total_64_mib:.3f} MiB")
 
 
 if __name__ == "__main__":

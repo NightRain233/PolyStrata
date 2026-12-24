@@ -141,6 +141,13 @@ bool nvfp4_x2_built();
 /// format above; cols a multiple of x2::kK.
 void nvfp4_x2_quantize(const float* x, const int32_t* ids, void* xq, int64_t cols, int64_t ld, int64_t rows,
                        void* stream);
+/// Fused SwiGLU + clamp -> two-term NVFP4 activation quantization over interleaved [rows, 2 * n_ff] gate|up rows
+/// (16-byte aligned, n_ff a positive multiple of x2::kBlock), writing `xq` bit-for-bit identical to
+/// swiglu_clamp_rows() + nvfp4_x2_quantize().  Per-expert tables `g_scales` / `u_scales` index by `ex_ids[r]` when
+/// non-null; otherwise uniform `g_scale` / `u_scale` apply.
+void nvfp4_x2_swiglu_quantize(const float* gu, uint8_t* xq, int n_ff, int64_t rows, float limit, float g_scale,
+                              float u_scale, const int32_t* ex_ids, const float* g_scales, const float* u_scales,
+                              void* stream);
 /// Quantize `pack_rows` rows of x directly into row range [row_offset, row_offset + pack_rows) of a `total_rows`
 /// NVFP4 x2 activation buffer `xq` (writing blocks at (row_offset + r) * row_bytes(cols) and float row scales at
 /// total_rows * row_bytes(cols) + (row_offset + r) * sizeof(float)). Output is bit-identical to nvfp4_x2_quantize().

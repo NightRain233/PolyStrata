@@ -9,6 +9,7 @@
 #include "basinkv.hpp"
 #include "batch_budget.hpp"
 #include "batch_df2_buckets.hpp"
+#include "bco_chunk.hpp"
 #include "bell_obs.hpp"
 #include "dflash2_poly.hpp"
 #include "engine.hpp"
@@ -90,6 +91,9 @@
 #endif
 
 #include "strata/core/vision_shm.hpp"
+#if defined(STRATA_GPU_METAL)
+#include "../../metal/src/poly/hw_topo.hpp"
+#endif
 
 #ifndef STRATA_VERSION
 #define STRATA_VERSION "dev"
@@ -263,6 +267,14 @@ bool env_flag_truthy(const char* name) {
     std::string v(raw);
     for (char& c : v) c = (char) std::tolower((unsigned char) c);
     return v == "1" || v == "true" || v == "yes" || v == "on";
+}
+
+bool bco_chunk_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_POLY_BCO_CHUNK");
+        return v && v[0] == '1' && v[1] == '\0';
+    }();
+    return on;
 }
 
 void emit_ttrace_stats(const char* kind, int64_t ts_ms, double dur_ms, const strata::poly::Stats& cur,
@@ -726,6 +738,22 @@ strata::poly::DiskPrefixLoad load_shared_prefix_file(Engine& engine, uint64_t bi
                                                      bool unlink_on_corrupt = true);
 std::string index_disk_pin_named(Session& ss, const std::string& slot_name, const std::string& file_name, bool& io);
 
+// Opt-in Metal partial-cache streaming warmup round cap (0 = Default-OFF legacy swap-delta check).
+int metal_stream_warmup_rounds() noexcept {
+#if defined(STRATA_GPU_METAL)
+    static const int n = strata::poly::parse_stream_warmup_rounds_env(
+        std::getenv("STRATA_METAL_STREAM_WARMUP_ROUNDS"));
+    return n;
+#else
+    return 0;
+#endif
+}
+
+bool engine_all_cached(const Engine& engine) noexcept {
+    const int tot = engine.total_experts();
+    return tot == 0 || engine.cached_experts() >= tot;
+}
+
 // What the conversation cache is told on the command line.
 struct CacheFlags {
     CacheOptions o;
@@ -791,6 +819,8 @@ struct Session {
     std::string shared_prefix_dir;        // --shared-prefix-dir: folder of persisted prefix-<hash>.bin auto prefixes
     std::vector<Engine::CoRead> co_read;  // BCO: prompts for generate()'s first read() to take along
     bool co_done = false;                 // and that read took them
+    int64_t co_piece_toks = 0;            // BCO follower tokens committed since the last between() call (STRATA_POLY_BCO_CHUNK=1)
+    int64_t co_done_toks = 0;             // total BCO follower tokens committed in this generate() call (STRATA_POLY_BCO_CHUNK=1)
     bool trace_events = false;            // --trace-events / STRATA_TRACE_EVENTS=1: opt-in TTRACE control lines
     int mtp_window = kBlockWindow;        // --mtp-window / STRATA_POLY_MTP_WINDOW (default 8 on Qwen4 when window>=8, else 4)
     bool leviathan = false;               // --leviathan / STRATA_POLY_LEVIATHAN=1: exact lossless rejection sampling
@@ -1242,6 +1272,16 @@ struct Session {
                     const std::function<void(int64_t)>* on_resumed = nullptr,
                     bool defer_first_token = false) {
         Result r;
+        co_piece_toks = 0;
+        co_done_toks = 0;
+        struct ResetCoToks {
+            int64_t& piece;
+            int64_t& done;
+            ~ResetCoToks() {
+                piece = 0;
+                done = 0;
+            }
+        } reset_co_toks{co_piece_toks, co_done_toks};
         Conversations<Engine>::ScopedSuppressKvReclaim suppress_kv_reclaim(kept, ephemeral);
         const int64_t n = (int64_t) ids.size();
         Clock::time_point t0 = Clock::now(), shown = t0;   // bringing a parked conversation back is prompt time
@@ -1376,12 +1416,96 @@ struct Session {
         const bool fuse_last = fuse_last_token_on && !prefill_only && !defer_first_token &&
                                !pictures_any && co_read.empty() && engine.can_read_with_logits();
         bool fused_last_done = false;
-        if (r.resume == n && !co_read.empty() && !stop.load()) {
+        const bool chunk_co = bco_chunk_enabled() && between != nullptr && !co_read.empty() &&
+                              !engine.batch_df2_active() && !engine.supports_batch_df2() && !engine.basinkv_paged();
+        std::vector<Engine::CoRead> co_rem;
+        if (chunk_co) {
+            co_rem = std::move(co_read);
+            co_read.clear();
+            co_done = false;
+        }
+        std::vector<Engine::CoRead> co_piece;
+        std::vector<size_t> co_idx;
+        const auto drain_co_only = [&](int64_t at) -> bool {
+            const std::function<bool(int, int)> co_turn = [&](int, int) {
+                return !stop.load() && g_sig_quit == 0;
+            };
+            const int32_t* const tok_ptr = (at < n) ? (ids.data() + at) : ids.data();
+            while (!co_rem.empty()) {
+                if (stop.load() || g_sig_quit != 0) {
+                    co_rem.clear();
+                    co_done = false;
+                    r.finish = "cancel";
+                    return false;
+                }
+                const int64_t iter_most =
+                    between ? (piece_max_tokens > 0 ? piece_max_tokens
+                                                    : (int64_t) piece_calls * engine.max_rows())
+                            : INT64_MAX;
+                const int64_t budget =
+                    (iter_most < INT64_MAX && iter_most > 0) ? iter_most : (int64_t) engine.max_read();
+                int64_t dummy_lead = 0;
+                co_piece.clear();
+                co_idx.clear();
+                strata::poly::plan_bco_piece(0, co_rem, budget, engine.max_read(), dummy_lead, co_piece, co_idx);
+                if (co_piece.empty()) {
+                    co_rem.clear();
+                    co_done = false;
+                    return true;
+                }
+                if (!engine.read(tok_ptr, 0, nullptr, 0, &co_turn, co_piece.data(), (int) co_piece.size())) {
+                    co_rem.clear();
+                    co_done = false;
+                    r.finish = "cancel";
+                    return false;
+                }
+                strata::poly::commit_bco_piece(co_rem, co_piece, co_idx);
+                for (const auto& cp : co_piece) {
+                    co_piece_toks += cp.n;
+                    co_done_toks += cp.n;
+                }
+                if (co_rem.empty()) co_done = true;
+                if (between) engine.sync_stream("prefill_piece");
+                if (ms_since(shown) >= 500.0) {
+                    on_progress(at, n, ms_since(t0), false);
+                    shown = Clock::now();
+                }
+                if (!ephemeral) maybe_shrink_host_ram(false);
+                if (engine.rebalance_memory(/*allow_grow=*/false, /*mid_gen=*/true)) {
+                    sync_policy_all_cached();
+                    if (on_cache_change && *on_cache_change) (*on_cache_change)();
+                }
+                if (stop.load() || g_sig_quit != 0) {
+                    co_rem.clear();
+                    r.finish = "cancel";
+                    return false;
+                }
+                if (between && !co_rem.empty() && !(*between)(at)) {
+                    co_rem.clear();
+                    co_done = false;
+                    r.gave_way = at;
+                    r.finish = "cancel";
+                    return false;
+                }
+            }
+            return true;
+        };
+        bool co_aborted = false;
+        if (chunk_co) {
+            if (r.resume == n && !co_rem.empty()) {
+                if (!drain_co_only(r.resume)) {
+                    co_aborted = true;
+                    co_done = false;
+                    r.finish = "cancel";
+                }
+            }
+        } else if (r.resume == n && !co_read.empty() && !stop.load()) {
             co_done = engine.read(ids.data(), 0, nullptr, 0, nullptr, co_read.data(), (int) co_read.size());
             co_read.clear();
         }
-        for (int64_t i = r.resume; i < n;) {
+        for (int64_t i = r.resume; !co_aborted && i < n;) {
             if (stop.load() || g_sig_quit != 0) {
+                co_rem.clear();
                 r.finish = "cancel";
                 break;
             }
@@ -1402,7 +1526,15 @@ struct Session {
             const bool text = !pictures_any || text_run >= engine.max_rows();
             const int64_t room = std::min<int64_t>({text ? text_run : (end_target - i),
                                                     text ? engine.max_read() : engine.max_rows(), most});
-            const int64_t m = last ? 1 : text ? room : engine.whole(i, kept.until_checkpoint(i, room));
+            int64_t m = last ? 1 : text ? room : engine.whole(i, kept.until_checkpoint(i, room));
+            co_piece.clear();
+            co_idx.clear();
+            if (chunk_co && text && !last && !co_rem.empty() && most < INT64_MAX && most > 0) {
+                int64_t m_lead = 0;
+                strata::poly::plan_bco_piece(std::min<int64_t>(text_run, (int64_t) engine.max_read()), co_rem, most,
+                                             engine.max_read(), m_lead, co_piece, co_idx);
+                m = m_lead;
+            }
             const bool piece_ends_prompt = fuse_last && (i + m == n);
             kept.before(i, last);
             if (text && !last) {
@@ -1419,26 +1551,64 @@ struct Session {
                     }
                     return true;
                 };
-                // the prompts co_read holds go in the same pass as this request's first read (Strata's BCO)
-                const bool with_co = !co_read.empty();
-                if (!engine.read(ids.data() + i, (int) m, marks.data(), (int) marks.size(), &turn,
-                                 with_co ? co_read.data() : nullptr, (int) co_read.size(),
-                                 piece_ends_prompt)) {
+                if (chunk_co) {
+                    if (!engine.read(ids.data() + i, (int) m, marks.data(), (int) marks.size(), &turn,
+                                     co_piece.empty() ? nullptr : co_piece.data(), (int) co_piece.size(),
+                                     piece_ends_prompt)) {
+                        if (!co_rem.empty()) {
+                            co_rem.clear();
+                            co_done = false;
+                        }
+                        kept.rewind();
+                        r.finish = "cancel";
+                        break;
+                    }
+                    if (!co_piece.empty()) {
+                        strata::poly::commit_bco_piece(co_rem, co_piece, co_idx);
+                        for (const auto& cp : co_piece) {
+                            co_piece_toks += cp.n;
+                            co_done_toks += cp.n;
+                        }
+                        if (co_rem.empty()) co_done = true;
+                    }
+                } else {
+                    // the prompts co_read holds go in the same pass as this request's first read (Strata's BCO)
+                    const bool with_co = !co_read.empty();
+                    if (!engine.read(ids.data() + i, (int) m, marks.data(), (int) marks.size(), &turn,
+                                     with_co ? co_read.data() : nullptr, (int) co_read.size(),
+                                     piece_ends_prompt)) {
+                        co_read.clear();
+                        co_done = false;
+                        kept.rewind();
+                        r.finish = "cancel";
+                        break;
+                    }
+                    if (with_co) co_done = true;
                     co_read.clear();
-                    co_done = false;
-                    kept.rewind();
-                    r.finish = "cancel";
-                    break;
                 }
-                if (with_co) co_done = true;
-                co_read.clear();
                 if (piece_ends_prompt) fused_last_done = true;
             } else {
-                // A request with nothing to read but its last token (the server's: one that wrote alone and goes on
-                // in a slot, its prompt in the conversation) reads the BCO prompts on their own first.
-                if (last && !co_read.empty()) {
-                    co_done = engine.read(ids.data() + i, 0, nullptr, 0, nullptr, co_read.data(), (int) co_read.size());
-                    co_read.clear();
+                if (chunk_co) {
+                    if (last && !co_rem.empty()) {
+                        if (!drain_co_only(i)) {
+                            co_aborted = true;
+                            co_done = false;
+                            r.finish = "cancel";
+                            break;
+                        }
+                    } else if (!last && !co_rem.empty()) {
+                        // Defensive fallback: co_read requires pictures.at.empty() so !text should not occur.
+                        co_rem.clear();
+                        co_done = false;
+                    }
+                } else {
+                    // A request with nothing to read but its last token (the server's: one that wrote alone and goes on
+                    // in a slot, its prompt in the conversation) reads the BCO prompts on their own first.
+                    if (last && !co_read.empty()) {
+                        co_done =
+                            engine.read(ids.data() + i, 0, nullptr, 0, nullptr, co_read.data(), (int) co_read.size());
+                        co_read.clear();
+                    }
                 }
                 if (last && defer_first_token && co_done && !stop.load() && !pictures_any && !prefill_only &&
                     n > r.resume && max_new == 1) {
@@ -1457,7 +1627,8 @@ struct Session {
             // `(*between)(i)` so PP/TTRACE report true GPU piece latency, active decode bursts see
             // real prefill time (piece_ms) without absorbing queued prefill in their first step(),
             // and batched prefills don't enqueue back-to-back GPU pieces ahead of BYIELD.
-            if (between && i < end_target) engine.sync_stream("prefill_piece");
+            const bool more_prefill = i < end_target || !co_rem.empty();
+            if (between && more_prefill) engine.sync_stream("prefill_piece");
             if (ms_since(shown) >= 500.0 || last || piece_ends_prompt) {
                 on_progress(i, n, ms_since(t0), false);
                 shown = Clock::now();
@@ -1468,22 +1639,25 @@ struct Session {
                 if (on_cache_change && *on_cache_change) (*on_cache_change)();
             }
             if (stop.load() || g_sig_quit != 0) {
+                co_rem.clear();
                 r.finish = "cancel";
                 break;
             }
-            if (between && i < end_target && !(*between)(i)) {
+            if (between && more_prefill && !(*between)(i)) {
                 r.gave_way = i;
                 r.finish = "cancel";
+                co_rem.clear();
                 break;
             }
         }
-        finish_read(/*allow_refill=*/std::strcmp(r.finish, "cancel") != 0 && !stop.load() && g_sig_quit == 0);
-        if (fused_last_done && std::strcmp(r.finish, "cancel") != 0 && !stop.load() && g_sig_quit == 0) {
+        const bool cancelled = co_aborted || std::strcmp(r.finish, "cancel") == 0;
+        finish_read(/*allow_refill=*/!cancelled && !stop.load() && g_sig_quit == 0);
+        if (fused_last_done && !cancelled && !stop.load() && g_sig_quit == 0) {
             kept.after_prompt(n, engine.logits(), (size_t) engine.n_vocab());
         }
         kept.prompt_was(r.deferred_first_token ? (n - 1) : n);
         r.prompt_ms = ms_since(t0);
-        if (std::strcmp(r.finish, "cancel") == 0) return r;
+        if (cancelled) return r;
         // the prefix snapshot reads the attention rows: take it while the cache is still whole in VRAM (--kv-block-stage-above).
         // On KV CoW + deferred-first-token fused BCO, defer capture_prefix() until after DONE/BCOK/BADM flush
         // so its snapshot copy stays off HTTP TTFT.
@@ -1916,7 +2090,9 @@ struct Session {
                 const bool ask = guesses.begin(blocks, policy, engine.guesses_at_once());
                 // the round's time, as the policy counts it: a window of `in` tokens wrote n of them
                 const auto count = [&](int in, int n, bool fused = false) {
-                    const bool warmup = engine.stats().swapped_experts > round_swaps0;
+                    const bool warmup = strata::poly::is_stream_warmup_round(
+                        metal_stream_warmup_rounds(), engine_all_cached(engine), decode_steps,
+                        engine.stats().swapped_experts, round_swaps0);
                     return guesses.end(in, n, ms_since(round), engine.took_record(), fused, warmup);
                 };
                 const bool have_prefetched = ask && prefetched_draft && prefetched_anchor == t &&
@@ -2568,7 +2744,9 @@ struct Session {
                     const double rtps = (double) (right + 1) * 1000.0 / std::max(0.5, win_round_ms);
                     ema_win8_tps = ema_win8_tps <= 0.0 ? rtps : (0.85 * ema_win8_tps + 0.15 * rtps);
                 }
-                const bool win_warmup = engine.stats().swapped_experts > round_swaps0;
+                const bool win_warmup = strata::poly::is_stream_warmup_round(
+                    metal_stream_warmup_rounds(), engine_all_cached(engine), decode_steps,
+                    engine.stats().swapped_experts, round_swaps0);
                 policy.observe(use.lookup, use.t, right, match,
                                guesses.end(use.t, right + 1, win_round_ms, win_recorded, engine.fused_draft_ready(),
                                            win_warmup));
@@ -4009,20 +4187,32 @@ int serve(Session& ss) {
     std::vector<std::vector<int32_t>> batch_out_toks;
     size_t batch_mtp_rr = 0;
     const int adapt_env = strata::poly::parse_batch_adapt_budget_env(std::getenv("STRATA_POLY_BATCH_ADAPT_BUDGET"));
-    const bool adapt_budget_on = (adapt_env == 1);
     const int waterfill_env =
         strata::poly::parse_batch_adapt_budget_env(std::getenv("STRATA_POLY_BATCH_BUDGET_WATERFILL"));
-    const bool waterfill_budget_on = (waterfill_env == 1);
     const int adapt_nd_env =
         strata::poly::parse_batch_adapt_budget_env(std::getenv("STRATA_POLY_BATCH_DF2_ADAPT_ND"));
+#if defined(STRATA_GPU_METAL)
+    const auto batch_tier_d = strata::poly::metal_detail::metal_tier_defaults_now();
+    const bool adapt_budget_on = (adapt_env >= 0) ? (adapt_env != 0) : batch_tier_d.batch_adapt_budget;
+    const bool waterfill_budget_on = (waterfill_env >= 0) ? (waterfill_env != 0) : batch_tier_d.batch_budget_waterfill;
+    const bool adapt_nd_on = (adapt_nd_env >= 0) ? (adapt_nd_env != 0) : batch_tier_d.batch_df2_adapt_nd;
+    static const int bco_fuse_first_step_env =
+        strata::poly::metal_detail::parse_optional_bool_env("STRATA_POLY_BCO_FUSE_FIRST_STEP");
+    const bool bco_fuse_first_step_en =
+        (bco_fuse_first_step_env >= 0) ? (bco_fuse_first_step_env != 0) : batch_tier_d.bco_fuse_first_step;
+#else
+    const bool adapt_budget_on = (adapt_env == 1);
+    const bool waterfill_budget_on = (waterfill_env == 1);
     const bool adapt_nd_on = (adapt_nd_env == 1);
     static const bool bco_fuse_first_step_en = [] {
         const char* v = std::getenv("STRATA_POLY_BCO_FUSE_FIRST_STEP");
         return v && v[0] == '1';
     }();
+#endif
+    const int batch_cost_max_rows =
+        std::min(engine.metal_step_r256_enabled() ? 256 : 64, std::max(1, engine.step_windows_max_rows()));
     strata::poly::ConcaveStepCostModel batch_cost_model(
-        engine.n_expert(), engine.n_used(),
-        std::max(1, engine.step_windows_max_rows()), /*fresh_rounds=*/64);
+        engine.n_expert(), engine.n_used(), batch_cost_max_rows, /*fresh_rounds=*/64);
     strata::poly::MultiLaneDepthCalibrator batch_depth_cal;
     strata::poly::BatchBudgetAllocator batch_budget_alloc;
     strata::poly::BatchDraftCapTracker batch_nd_tracker;
@@ -4039,6 +4229,7 @@ int serve(Session& ss) {
         bool prefetched = false;
         int32_t prefetched_anchor = -1;
         int64_t prefetched_pos = -1;
+        int64_t decode_steps = 0;
         void reset(int s, int max_t, double min_slope) {
             slot = s;
             guesses = Guesses{};
@@ -4047,6 +4238,7 @@ int serve(Session& ss) {
             prefetched = false;
             prefetched_anchor = -1;
             prefetched_pos = -1;
+            decode_steps = 0;
         }
     } solo_df2;
     struct BatchDf2Adaptive {
@@ -4603,10 +4795,13 @@ int serve(Session& ss) {
                         (engine.guesses_at_once() && !engine.is_dmtp_active()) ? engine.effective_dflash2_conf_cut()
                                                                                : 0.f;
                     const int64_t solo_swaps0 = engine.stats().swapped_experts;
+                    ++solo_df2.decode_steps;
                     const bool ask = !solo_sam_copy && tb_allows_spec &&
                                      solo_df2.guesses.begin(/*blocks=*/true, solo_df2.policy, /*at_once=*/true);
                     const auto count = [&](int in, int n, bool fused = false) {
-                        const bool warmup = engine.stats().swapped_experts > solo_swaps0;
+                        const bool warmup = strata::poly::is_stream_warmup_round(
+                            metal_stream_warmup_rounds(), engine_all_cached(engine), solo_df2.decode_steps,
+                            engine.stats().swapped_experts, solo_swaps0);
                         return solo_df2.guesses.end(in, n, ms_since(round), engine.took_record(), fused, warmup);
                     };
                     const bool have_prefetched = !solo_sam_copy && solo_df2.prefetched &&
@@ -5117,7 +5312,7 @@ int serve(Session& ss) {
         };
         // Multi-slot batched DFlash2 concurrent speculation (legacy Metal step_multi path, inactive when
         // STRATA_POLY_BATCH_DF2=1 enables step_windows()).
-        if (which.size() >= 2 && which.size() <= (size_t) strata::poly::DFlash2Drafter::kMaxBatchReqs &&
+        if (which.size() >= 2 && which.size() <= 8u &&
             engine.batch_df2_active()) {
             const int c = (int) which.size();
             static const int env_batch_df2_k = [] {
@@ -5855,7 +6050,8 @@ int serve(Session& ss) {
                         const int lw = (n_post <= 16 && batch_df2_adapt.last_w[(size_t) n_post] > 0)
                                            ? batch_df2_adapt.last_w[(size_t) n_post]
                                            : 2;
-                        const int adapt_nd = std::clamp(lw + 1, 2, max_neural_draft_for(next_p));
+                        const int max_nd_next = max_neural_draft_for(next_p);
+                        const int adapt_nd = std::clamp(lw + 1, std::min(2, max_nd_next), max_nd_next);
                         next_w = kDf2BucketsExplicit
                                      ? strata::poly::poly_df2_bucket_extra(kDf2BucketCfg, next_p, block_cap, block_cap,
                                                                            block_cap, max_rows)
@@ -5908,9 +6104,12 @@ int serve(Session& ss) {
                    std::strcmp(v, "TRUE") == 0 || std::strcmp(v, "on") == 0 ||
                    std::strcmp(v, "ON") == 0 || std::strcmp(v, "yes") == 0;
         }();
+        const int bdf2_max_seqs = (engine.metal_step_r256_enabled() || engine.metal_step_r64_enabled())
+                                      ? (engine.step_windows_max_rows() - 1)
+                                      : engine.step_windows_max_rows();
         const bool batch_df2 = (prefill_seq < 0 || batch_df2_in_prefill) &&
                                engine.steps_windows() && engine.supports_batch_df2() && seqs.size() >= 2 &&
-                               (int) seqs.size() <= engine.step_windows_max_rows();
+                               (int) seqs.size() <= bdf2_max_seqs;
         // --basinkv-pool-mib: a step the shared cold pool cannot take first gives it the blocks that finished slots
         // still hold for a later request (once), then ends the step's answers as below
         bool reclaimed = false;
@@ -6035,31 +6234,46 @@ int serve(Session& ss) {
                     draft_cnt.assign(n_act, 0);
                     if (!draft_seqs.empty()) {
                         const size_t n_elig = draft_seqs.size();
-                        if (adapt_nd_on && adapt_budget_on && Guesses::dcut_enabled()) {
-                            const bool alt_probe_pending =
-                                !Guesses::dcut_force_max() && batch_cost_model.fresh_distinct_count() == 1 &&
-                                !batch_probed_alt_r && batch_first_obs_r > 0 && r_cap >= (int) n_act + 4;
-                            batch_nd_cap = batch_nd_tracker.next_cap(
-                                (int) n_act, (int) n_elig, max_d,
-                                batch_cost_model.has_fitted(), Guesses::dcut_force_max(), alt_probe_pending);
-                        }
-                        elig_drafts.assign(n_elig * (size_t) max_d, -1);
-                        elig_probs.assign(n_elig * (size_t) max_d, 0.f);
-                        elig_cnt.assign(n_elig, 0);
-                        const auto dt0 = Clock::now();
-                        if (engine.draft_batch_blocks(draft_seqs.data(), draft_feed.data(), (int) n_elig,
-                                                      elig_drafts.data(), elig_probs.data(), max_d, elig_cnt.data(),
-                                                      adapt_nd_on ? batch_nd_cap : 0)) {
-                            batch_draft_ms = ms_since(dt0);
-                            for (size_t k = 0; k < n_elig; ++k) {
-                                const size_t idx = draft_idx[k];
-                                const int c = std::clamp(elig_cnt[k], 0, max_d);
-                                draft_cnt[idx] = c;
-                                for (int j = 0; j < c; ++j) {
-                                    batch_drafts[idx * (size_t) max_d + (size_t) j] =
-                                        elig_drafts[k * (size_t) max_d + (size_t) j];
-                                    batch_probs[idx * (size_t) max_d + (size_t) j] =
-                                        elig_probs[k * (size_t) max_d + (size_t) j];
+                        const bool r64_trim = engine.metal_step_r256_enabled() || engine.metal_step_r64_enabled();
+                        bool r64_did_trim = false;
+                        const int free_slots = r_cap - (int) n_act;
+                        if (r64_trim && free_slots <= 0) {
+                            // Zero draft slots fit inside r_cap: skip wasted DF2 pass.
+                        } else {
+                            if (adapt_nd_on && adapt_budget_on && Guesses::dcut_enabled()) {
+                                const bool alt_probe_pending =
+                                    !Guesses::dcut_force_max() && batch_cost_model.fresh_distinct_count() == 1 &&
+                                    !batch_probed_alt_r && batch_first_obs_r > 0 && r_cap >= (int) n_act + 4;
+                                batch_nd_cap = batch_nd_tracker.next_cap(
+                                    (int) n_act, (int) n_elig, max_d,
+                                    batch_cost_model.has_fitted(), Guesses::dcut_force_max(), alt_probe_pending);
+                            }
+                            if (r64_trim) {
+                                const int budget_nd =
+                                    (free_slots >= (int) n_elig) ? (free_slots / (int) n_elig) : 1;
+                                r64_did_trim = (budget_nd < max_d);
+                                if (r64_did_trim) {
+                                    batch_nd_cap = std::min({batch_nd_cap, max_d, budget_nd});
+                                }
+                            }
+                            elig_drafts.assign(n_elig * (size_t) max_d, -1);
+                            elig_probs.assign(n_elig * (size_t) max_d, 0.f);
+                            elig_cnt.assign(n_elig, 0);
+                            const auto dt0 = Clock::now();
+                            if (engine.draft_batch_blocks(draft_seqs.data(), draft_feed.data(), (int) n_elig,
+                                                          elig_drafts.data(), elig_probs.data(), max_d, elig_cnt.data(),
+                                                          (adapt_nd_on || r64_did_trim) ? batch_nd_cap : 0)) {
+                                batch_draft_ms = ms_since(dt0);
+                                for (size_t k = 0; k < n_elig; ++k) {
+                                    const size_t idx = draft_idx[k];
+                                    const int c = std::clamp(elig_cnt[k], 0, max_d);
+                                    draft_cnt[idx] = c;
+                                    for (int j = 0; j < c; ++j) {
+                                        batch_drafts[idx * (size_t) max_d + (size_t) j] =
+                                            elig_drafts[k * (size_t) max_d + (size_t) j];
+                                        batch_probs[idx * (size_t) max_d + (size_t) j] =
+                                            elig_probs[k * (size_t) max_d + (size_t) j];
+                                    }
                                 }
                             }
                         }
@@ -6247,7 +6461,7 @@ int serve(Session& ss) {
                 // #2005 batch MTP chain cap: only draft up to the slots the verify step can carry (and skip slots
                 // already finishing on feed[i]), rotating fairly across active slots.
                 guess.assign(seqs.size(), -1);
-                const int row_budget = std::max(0, engine.step_rows_alone() - (int) seqs.size());
+                const int row_budget = std::max(0, std::min(engine.step_rows_alone(), 32) - (int) seqs.size());
                 const int cap = ss.batch_mtp_cap > 0 ? std::min(row_budget, ss.batch_mtp_cap) : row_budget;
                 if (!chain_mtp_no_drafts && cap > 0 && !seqs.empty()) {
                     draft_seqs.clear();
@@ -7010,12 +7224,13 @@ int serve(Session& ss) {
         const int64_t piece_lim = ss.piece_max_tokens > 0 ? ss.piece_max_tokens : (int64_t) engine.max_rows();
         const int64_t yield_min = ss.prefill_slice.byield_min_remaining(piece_lim, cached);
         if (to >= 0 && to < (int) slots.size() && !slots[(size_t) to].active && (admit < 0 || to == admit) && text &&
-            ids_n - at >= yield_min) {
+            at < ids_n - 1 && ids_n - at >= yield_min) {
             gives_to = to;
             return false;
         }
         const double piece_ms = ms_since(piece_t0);
-        const int64_t piece_toks = std::max<int64_t>(0, at - piece_start_at);
+        const int64_t piece_toks = std::max<int64_t>(0, at - piece_start_at) + std::exchange(ss.co_piece_toks, 0);
+        const int64_t done_total = std::max<int64_t>(0, at - resume) + ss.co_done_toks;
         if (writing() && !piece_was_no_preempt) {
             ss.prefill_slice.observe_chunk(piece_toks, piece_ms, engine.max_rows(), cached);
         }
@@ -7028,7 +7243,7 @@ int serve(Session& ss) {
                                           : ss.prefill_slice.next_chunk(engine.max_rows(), writing(), cached);
         const int prefill_seq = ss.kept.cur_gpu_seq();
         Conversations<Engine>::ScopedProtectGpuSeq protect_prefill(ss.kept, prefill_seq);
-        while (writing() && (!req_no_preempt || (at - resume) >= 4096) &&
+        while (writing() && (!req_no_preempt || done_total >= 4096) &&
                ss.prefill_slice.decode_burst_continue(burst_steps, ms_since(t0), piece_ms, cached, writing_chunk,
                                                       last_step_ms)) {
             if (burst_steps > 0) drain_bstop_active();
@@ -7056,7 +7271,7 @@ int serve(Session& ss) {
             ss.maybe_shrink_host_ram(false);
         }
         ss.maybe_shrink_host_ram(false);
-        set_prefill_piece(std::max<int64_t>(0, at - resume));
+        set_prefill_piece(done_total);
         if (traced_between) {
             flush_batch_decode_window(true);
             flush_solo_df2_decode_window(true);
@@ -9545,7 +9760,7 @@ int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long lon
         if (guessing) {
             // #2005 batch MTP chain cap: pre-filter slots that still want another token and fit in step_rows_alone()
             guess.assign(live.size(), -1);
-            const int row_budget = std::max(0, engine.step_rows_alone() - (int) live.size());
+            const int row_budget = std::max(0, std::min(engine.step_rows_alone(), 32) - (int) live.size());
             const int cap = batch_mtp_cap > 0 ? std::min(row_budget, batch_mtp_cap) : row_budget;
             if (cap > 0 && !live.empty()) {
                 draft_live.clear();
@@ -11100,9 +11315,15 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata-poly: conversation cache off: not enough free RAM to park conversations "
                                      "(--conversation-cache-mib N asks for one anyway)\n");
         }
+#if defined(STRATA_GPU_METAL)
+        const bool align_cache_every_default =
+            strata::poly::metal_detail::metal_tier_defaults_now().align_cache_every;
+#else
+        const bool align_cache_every_default = false;
+#endif
         cache.o.every = strata::poly::align_cache_every_for_max_rows(
             cache.o.every, engine.max_rows(), prompt_cache_every_explicit,
-            strata::poly::PrefillSliceConfig::env_truthy("STRATA_POLY_ALIGN_CACHE_EVERY", false));
+            strata::poly::PrefillSliceConfig::env_truthy("STRATA_POLY_ALIGN_CACHE_EVERY", align_cache_every_default));
         if (engine.sequences() <= 1 || !want_serve) {
             cache.o.gpu_resident_max = 1;
         } else if (cache.gpu_resident_slots >= 1) {
@@ -11132,6 +11353,13 @@ int main(int argc, char** argv) {
                          "(--gpu-resident-slots 1 disables)\n",
                          cache.o.gpu_resident_max, engine.sequences());
         }
+#if defined(STRATA_GPU_METAL)
+        {
+            const auto tier_d = strata::poly::metal_detail::metal_tier_defaults_now();
+            if (tier_d.radix_tail_mark) cache.o.radix_tail_mark = true;
+            if (tier_d.prefix_zero_copy) cache.o.prefix_zero_copy = true;
+        }
+#endif
         Session ss(engine, eos, cache, lookup);
         ss.configure_spec(req_mtp_window, want_leviathan, want_stochastic_mtp, draw_temp_scale, mtp_draw_temp_scale,
                           want_lookup_aimd, batch_mtp_cap);

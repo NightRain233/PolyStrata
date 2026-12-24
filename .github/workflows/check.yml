@@ -3,6 +3,10 @@ name: Checks
 # The fast checks (tools/check), one job per step so a failure names its step: the CPU CMake preset and the Python suites.
 # No GPU, no model and no download of weights.  The config snapshot has its own workflow (snapshot.yml)
 # and the backend compile checks theirs (backends.yml).  Run the same thing by hand:  python tools/check --only <step>
+# Three-tier trigger cadence so a burst of merges does not start a full Linux + Windows matrix for every commit:
+#   - pull_request: full Linux + Windows matrix
+#   - push to main: fast Linux smoke (cmake-cpu + py-tools) immediately after merge
+#   - schedule (nightly) / workflow_dispatch: full Linux + Windows matrix on main
 
 on:
   push:
@@ -59,6 +63,8 @@ on:
       - tools/docker/**
       - engine/metal/**
       - engine/sycl/**
+  schedule:
+    - cron: '17 4 * * *'
   workflow_dispatch:
 
 permissions:
@@ -70,12 +76,95 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  main-smoke:
+    if: github.event_name == 'push'
+    name: Main Smoke / Linux / ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - { name: cpu CMake preset, only: cmake-cpu }
+          - { name: Python terminal/tools/, only: py-tools }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: terminal/requirements*.txt
+      - name: Python packages
+        run: python -m pip install -r terminal/requirements.txt -r terminal/requirements-dev.txt -r terminal/requirements-build.txt
+      - name: Install ccache
+        id: ccache
+        if: ${{ matrix.only == 'cmake-cpu' }}
+        run: |
+          sudo apt-get update
+          DEBIAN_FRONTEND=noninteractive sudo apt-get install -y --no-install-recommends ccache
+          ccache --version | sed -n '1p'
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import hashlib, os, subprocess
+          comp = subprocess.run(["c++", "--version"], capture_output=True, text=True).stdout.splitlines()[:1]
+          raw = f"{os.environ.get('ImageVersion', 'unknown')}|{comp[0] if comp else 'unknown'}"
+          print("env_id=" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12])
+          PY
+      - name: Restore ccache
+        if: ${{ matrix.only == 'cmake-cpu' }}
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-cpu-linux-v1-${{ steps.ccache.outputs.env_id }}-${{ hashFiles('engine/CMakeLists.txt', 'engine/CMakePresets.json', 'engine/src/**', 'engine/include/**', 'engine/cmake/**', 'engine/tests/**', 'engine/bench/micro/**', 'engine/third_party/xgrammar/**') }}
+          restore-keys: |
+            ccache-cpu-linux-v1-${{ steps.ccache.outputs.env_id }}-
+            ccache-cpu-linux-v1-
+      - name: Reset ccache stats
+        if: ${{ matrix.only == 'cmake-cpu' }}
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
+          CCACHE_MAXSIZE: 1G
+          CCACHE_BASEDIR: ${{ github.workspace }}
+          CCACHE_NOHASHDIR: '1'
+        run: ccache -z
+      - name: tools/check
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
+          CCACHE_MAXSIZE: 1G
+          CCACHE_BASEDIR: ${{ github.workspace }}
+          CCACHE_NOHASHDIR: '1'
+        run: |
+          args=(--only "${{ matrix.only }}" --retry-flakes 1 --keep --scratch "$RUNNER_TEMP/check" --json "$RUNNER_TEMP/check/result.json")
+          if [ "${{ matrix.only }}" = "cmake-cpu" ]; then
+            args+=(--cmake-define CMAKE_C_COMPILER_LAUNCHER=ccache --cmake-define CMAKE_CXX_COMPILER_LAUNCHER=ccache)
+          fi
+          python tools/check "${args[@]}"
+      - name: ccache statistics
+        if: ${{ always() && matrix.only == 'cmake-cpu' }}
+        continue-on-error: true
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
+          CCACHE_MAXSIZE: 1G
+        run: command -v ccache >/dev/null && ccache -s || true
+      - name: Logs
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: check-main-smoke-${{ strategy.job-index }}
+          path: |
+            ${{ runner.temp }}/check/*.log
+            ${{ runner.temp }}/check/result.json
+          retention-days: 7
+
   linux:
     if: >-
-      github.event_name != 'pull_request' ||
+      github.event_name != 'push' &&
+      (github.event_name != 'pull_request' ||
       (github.event.action != 'labeled' && !github.event.pull_request.draft) ||
       (github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'run-ci') &&
-       (github.event.action != 'labeled' || github.event.label.name == 'run-ci'))
+      (github.event.action != 'labeled' || github.event.label.name == 'run-ci')))
     name: Linux / ${{ matrix.name }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -160,10 +249,11 @@ jobs:
 
   windows:
     if: >-
-      github.event_name != 'pull_request' ||
+      github.event_name != 'push' &&
+      (github.event_name != 'pull_request' ||
       (github.event.action != 'labeled' && !github.event.pull_request.draft) ||
       (github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'run-ci') &&
-       (github.event.action != 'labeled' || github.event.label.name == 'run-ci'))
+      (github.event.action != 'labeled' || github.event.label.name == 'run-ci')))
     name: Windows / ${{ matrix.name }}
     runs-on: windows-2022
     timeout-minutes: 120

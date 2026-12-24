@@ -21,10 +21,12 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 #if defined(__APPLE__)
 #include <sys/sysctl.h>
@@ -488,6 +490,19 @@ struct LayerDqCache {
             return w == o.w && type == o.type && nr == o.nr && nc == o.nc && fmt == o.fmt;
         }
     };
+    struct KeyHash {
+        size_t operator()(const Key& k) const noexcept {
+            size_t h = std::hash<const void*>{}(k.w);
+            auto mix = [&h](size_t v) noexcept {
+                h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            };
+            mix(std::hash<int>{}(k.type));
+            mix(std::hash<int64_t>{}(k.nr));
+            mix(std::hash<int64_t>{}(k.nc));
+            mix(std::hash<int>{}(k.fmt));
+            return h;
+        }
+    };
     struct Entry {
         Key key;
         void* ptr = nullptr;
@@ -638,6 +653,245 @@ bool dq_cache_i8_enabled() noexcept {
     if (ov >= 0) return ov != 0;
     return layer_dq_cache().i8_enabled.load(std::memory_order_acquire);
 }
+// Opt-in persistent cross-step dense INT8 W_i8 dequant cache (STRATA_METAL_DENSE_I8_WCACHE=1).
+// Sibling of LayerDqCache: persists W_i8 + Ws slices across decode steps/layers on Apple10 >= 96 GiB.
+// Default OFF with 0 extra bytes allocated when disabled or disallowed by the hardware gate.
+std::atomic<int> g_dense_i8_wcache_override{-1};
+bool dense_i8_wcache_hw_allowed() noexcept {
+    const auto& topo = hw_topo();
+    return topo.is_apple10 && topo.host_ram_bytes >= (96ULL << 30);
+}
+size_t dense_i8_wcache_cap_bytes() noexcept {
+    static const size_t cap = []() noexcept -> size_t {
+        constexpr long long kDefMib = 2048;
+        constexpr long long kMinMib = 64;
+        constexpr long long kMaxMib = 8192;
+        long long mib = kDefMib;
+        if (const char* raw = std::getenv("STRATA_METAL_DENSE_I8_WCACHE_MIB"); raw && *raw) {
+            char* end = nullptr;
+            errno = 0;
+            const long long v = std::strtoll(raw, &end, 10);
+            if (errno == 0 && end != raw && *end == '\0' && v > 0) {
+                mib = std::clamp<long long>(v, kMinMib, kMaxMib);
+            } else {
+                std::fprintf(stderr,
+                             "strata-poly: warning: invalid STRATA_METAL_DENSE_I8_WCACHE_MIB='%s' "
+                             "(expected positive integer MiB, clamped to [64, 8192]), using %lld\n",
+                             raw, kDefMib);
+            }
+        }
+        return size_t(mib) << 20;
+    }();
+    return cap;
+}
+inline bool wcache_ranges_overlap(const void* a, size_t a_len, const void* b, size_t b_len) noexcept {
+    if (!a || !b || a_len == 0 || b_len == 0) return false;
+    const uintptr_t a_lo = reinterpret_cast<uintptr_t>(a);
+    const uintptr_t b_lo = reinterpret_cast<uintptr_t>(b);
+    const uintptr_t max_u = std::numeric_limits<uintptr_t>::max();
+    const uintptr_t a_hi = (a_len > max_u - a_lo) ? max_u : (a_lo + a_len);
+    const uintptr_t b_hi = (b_len > max_u - b_lo) ? max_u : (b_lo + b_len);
+    return a_lo < b_hi && b_lo < a_hi;
+}
+struct PersistentWCache {
+    using Key = LayerDqCache::Key;
+    using KeyHash = LayerDqCache::KeyHash;
+    struct Entry {
+        Key key;
+        void* ptr = nullptr;
+        size_t bytes = 0;
+        size_t w_src_bytes = 0;
+        void* owner_stream = nullptr;
+    };
+    std::atomic<bool> active{false};
+    std::atomic<bool> has_arena{false};
+    std::mutex mu;
+    void* arena = nullptr;
+    size_t arena_cap = 0;
+    size_t cursor = 0;
+    void* last_ptr = nullptr;
+    size_t last_prev_cursor = 0;
+    bool alloc_failed = false;
+    std::unordered_map<Key, Entry, KeyHash> entries;
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+
+    ~PersistentWCache() {
+        clear(/*free_buf=*/true);
+    }
+    void* lookup_or_alloc(void* s, const Key& k, size_t bytes, size_t w_src_bytes,
+                          bool capturing, bool& hit) {
+        hit = false;
+        // Disallow PersistentWCache entirely during graph capture so captured ICBs never pin
+        // pointers that clear() / invalidate_range() could recycle.
+        if (!s || !k.w || bytes == 0 || capturing) return nullptr;
+        std::lock_guard<std::mutex> lk(mu);
+        if (auto it = entries.find(k); it != entries.end()) {
+            // Same-stream hits require no sync and preserve Metal hazard ordering.
+            // Cross-stream queries fall back to LayerDqCache / dq_store to avoid racing on W_i8.
+            if (it->second.owner_stream != s) return nullptr;
+            hit = true;
+            ++hits;
+            return it->second.ptr;
+        }
+        if (!arena) {
+            if (alloc_failed) return nullptr;
+            const size_t cap = dense_i8_wcache_cap_bytes();
+            if (cap == 0) {
+                alloc_failed = true;
+                return nullptr;
+            }
+            void* next = nullptr;
+            if (gpu::malloc_device_raw(&next, cap) != gpu::kSuccess || !next) {
+                alloc_failed = true;
+                return nullptr;
+            }
+            arena = next;
+            arena_cap = cap;
+            cursor = 0;
+            last_ptr = nullptr;
+            last_prev_cursor = 0;
+            has_arena.store(true, std::memory_order_release);
+        }
+        const size_t prev_cursor = cursor;
+        const size_t off = (cursor + 255u) & ~size_t(255u);
+        if (off > arena_cap || bytes > arena_cap - off) return nullptr;
+        void* ptr = static_cast<uint8_t*>(arena) + off;
+        entries.emplace(k, Entry{k, ptr, bytes, w_src_bytes, s});
+        cursor = off + bytes;
+        last_ptr = ptr;
+        last_prev_cursor = prev_cursor;
+        active.store(true, std::memory_order_release);
+        ++misses;
+        return ptr;
+    }
+    void rollback_alloc(void* s, const Key& k, void* ptr) noexcept {
+        std::lock_guard<std::mutex> lk(mu);
+        auto it = entries.find(k);
+        if (it == entries.end() || it->second.ptr != ptr || it->second.owner_stream != s) return;
+        if (last_ptr == ptr) {
+            cursor = last_prev_cursor;
+            last_ptr = nullptr;
+            last_prev_cursor = 0;
+        }
+        entries.erase(it);
+        if (entries.empty()) {
+            cursor = 0;
+            last_ptr = nullptr;
+            last_prev_cursor = 0;
+            active.store(false, std::memory_order_release);
+        }
+        if (misses > 0) --misses;
+    }
+    void invalidate_range(const void* base, size_t bytes) noexcept {
+        if (!base || bytes == 0 || !active.load(std::memory_order_acquire)) return;
+        std::lock_guard<std::mutex> lk(mu);
+        bool any = false;
+        for (const auto& kv : entries) {
+            if (wcache_ranges_overlap(kv.second.key.w, kv.second.w_src_bytes, base, bytes)) {
+                any = true;
+                break;
+            }
+        }
+        if (!any) return;
+        (void) gpu::device_synchronize();
+        for (auto it = entries.begin(); it != entries.end(); ) {
+            if (wcache_ranges_overlap(it->second.key.w, it->second.w_src_bytes, base, bytes)) {
+                if (last_ptr == it->second.ptr) {
+                    last_ptr = nullptr;
+                    last_prev_cursor = 0;
+                }
+                it = entries.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (entries.empty()) {
+            cursor = 0;
+            last_ptr = nullptr;
+            last_prev_cursor = 0;
+            active.store(false, std::memory_order_release);
+        }
+    }
+    void clear(bool free_buf = false) noexcept {
+        if (!free_buf && !active.load(std::memory_order_acquire)) return;
+        std::lock_guard<std::mutex> lk(mu);
+        if (!entries.empty() || (free_buf && arena)) {
+            (void) gpu::device_synchronize();
+        }
+        entries.clear();
+        cursor = 0;
+        last_ptr = nullptr;
+        last_prev_cursor = 0;
+        active.store(false, std::memory_order_release);
+        if (free_buf) {
+            alloc_failed = false;
+            if (arena) {
+                gpu::free_device(arena);
+                arena = nullptr;
+                arena_cap = 0;
+            }
+            has_arena.store(false, std::memory_order_release);
+        }
+    }
+    void release_stream(void* s) noexcept {
+        if (!active.load(std::memory_order_acquire) && !has_arena.load(std::memory_order_acquire)) {
+            return;
+        }
+        std::lock_guard<std::mutex> lk(mu);
+        bool synced = false;
+        bool any = false;
+        for (const auto& kv : entries) {
+            if (kv.second.owner_stream == s) {
+                any = true;
+                break;
+            }
+        }
+        if (any) {
+            (void) gpu::device_synchronize();
+            synced = true;
+            for (auto it = entries.begin(); it != entries.end(); ) {
+                if (it->second.owner_stream == s) {
+                    if (last_ptr == it->second.ptr) {
+                        last_ptr = nullptr;
+                        last_prev_cursor = 0;
+                    }
+                    it = entries.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        if (entries.empty()) {
+            cursor = 0;
+            last_ptr = nullptr;
+            last_prev_cursor = 0;
+            active.store(false, std::memory_order_release);
+            alloc_failed = false;
+            if (arena) {
+                if (!synced) (void) gpu::device_synchronize();
+                gpu::free_device(arena);
+                arena = nullptr;
+                arena_cap = 0;
+            }
+            has_arena.store(false, std::memory_order_release);
+        }
+    }
+    DqCacheStats stats() {
+        std::lock_guard<std::mutex> lk(mu);
+        return {hits, misses, arena_cap, cursor,
+                active.load(std::memory_order_relaxed), metal_dense_i8_wcache_enabled()};
+    }
+    void reset_stats() noexcept {
+        std::lock_guard<std::mutex> lk(mu);
+        hits = 0;
+        misses = 0;
+    }
+};
+PersistentWCache& persistent_wcache() {
+    static PersistentWCache c;
+    return c;
+}
 struct MoEProfStats { uint64_t act_exp,act_rows; };
 MoEProfStats moe_prof_stats(const int32_t* bounds,int n,int64_t total,int64_t max_rows,bool has_from,void* s) {
     if(!bounds) return {1ULL,uint64_t(total)};
@@ -661,14 +915,15 @@ MoEProfStats moe_prof_stats(const int32_t* bounds,int n,int64_t total,int64_t ma
 }
 constexpr int64_t kDqRows=128;
 thread_local bool g_suppress_dense_i8 = false;
+thread_local bool g_suppress_persistent_wcache = false;
 struct PrefillA10Env {
-    bool master = false;
+    int master = -1;
     bool dense = true;
 };
 const PrefillA10Env& prefill_a10_env() noexcept {
     static const PrefillA10Env cfg = []() noexcept {
         PrefillA10Env c;
-        c.master = (parse_optional_bool_env("STRATA_METAL_PREFILL_A10") == 1);
+        c.master = parse_optional_bool_env("STRATA_METAL_PREFILL_A10");
         const int ed = parse_optional_bool_env("STRATA_METAL_PREFILL_A10_DENSE");
         c.dense = (ed < 0) ? true : (ed != 0);
         return c;
@@ -679,9 +934,9 @@ std::atomic<int> prefill_a10_override_master{-1};
 std::atomic<int> prefill_a10_override_dense{-1};
 std::atomic<bool> prefill_a10_override_force{false};
 std::atomic<int> dense_i8_row_tile_override{int(DenseI8RowTile::Auto)};
-bool dense_i8_splitk_small_n_env() noexcept {
-    static const bool on = (parse_optional_bool_env("STRATA_METAL_DENSE_I8_SPLITK_SMALL_N") == 1);
-    return on;
+int dense_i8_splitk_small_n_env() noexcept {
+    static const int env = parse_optional_bool_env("STRATA_METAL_DENSE_I8_SPLITK_SMALL_N");
+    return env;
 }
 std::atomic<int> dense_i8_splitk_small_n_override{-1};
 std::atomic<int> dq_store_release_override{-1};
@@ -936,7 +1191,13 @@ void set_dq_cache_i8_enabled_for_test(int mode) {
 bool metal_prefill_a10_enabled() noexcept {
     if (!gpu::metal::optimize()) return false;
     const int ov = prefill_a10_override_master.load(std::memory_order_acquire);
-    const bool want = (ov >= 0) ? (ov != 0) : prefill_a10_env().master;
+    bool want = false;
+    if (ov >= 0) {
+        want = (ov != 0);
+    } else {
+        const int env_m = prefill_a10_env().master;
+        want = (env_m >= 0) ? (env_m != 0) : metal_tier_defaults_now().prefill_a10;
+    }
     if (!want) return false;
     const bool force = (ov > 0) && prefill_a10_override_force.load(std::memory_order_acquire);
     return is_apple10() || force;
@@ -956,7 +1217,10 @@ void set_dense_i8_row_tile_for_test(DenseI8RowTile tile) noexcept {
 }
 bool dense_i8_splitk_small_n_enabled() noexcept {
     const int ov = dense_i8_splitk_small_n_override.load(std::memory_order_acquire);
-    return (ov >= 0) ? (ov != 0) : dense_i8_splitk_small_n_env();
+    if (ov >= 0) return ov != 0;
+    const int env = dense_i8_splitk_small_n_env();
+    if (env >= 0) return env != 0;
+    return metal_tier_defaults_now().dense_i8_splitk_small_n;
 }
 void set_dense_i8_splitk_small_n_for_test(int mode) noexcept {
     dense_i8_splitk_small_n_override.store(mode, std::memory_order_release);
@@ -1020,6 +1284,13 @@ ScopedSuppressDenseI8::ScopedSuppressDenseI8(bool suppress) noexcept : prev(g_su
 }
 ScopedSuppressDenseI8::~ScopedSuppressDenseI8() noexcept {
     g_suppress_dense_i8 = prev;
+}
+ScopedSuppressPersistentWCache::ScopedSuppressPersistentWCache(bool suppress) noexcept
+    : prev(g_suppress_persistent_wcache) {
+    if (suppress) g_suppress_persistent_wcache = true;
+}
+ScopedSuppressPersistentWCache::~ScopedSuppressPersistentWCache() noexcept {
+    g_suppress_persistent_wcache = prev;
 }
 bool parse_mm_tile_str(const char* s, int& tm, int& tn, int& tk, int& sg) {
     MmTile t{};
@@ -1383,7 +1654,7 @@ bool metal_iq3_mma_enabled() {
     return want && is_apple10();
 }
 // Specialized multi-row fast_r* / mma256 / 1r4 decode kernels for IQ4_XS (23):
-// default ON on Apple10 > 24 GiB and verified Apple9 M4 (gpu_gen>=16, 8..16 GPU cores, <= 24 GiB RAM)
+// default ON on Apple10 > 24 GiB and verified Apple9 tiers (apple9-m4-16g, apple9-m3-24g)
 // when STRATA_METAL_AUTOTUNE is enabled; default OFF on unmeasured Apple9/older and Apple10 <= 24 GiB;
 // STRATA_METAL_IQ4XS_FAST=0/1 overrides.
 void set_iq4xs_fast_for_test(int mode) noexcept {
@@ -1395,11 +1666,11 @@ bool metal_iq4xs_fast_enabled() {
     static const int env = parse_optional_bool_env("STRATA_METAL_IQ4XS_FAST");
     if (env >= 0) return env != 0;
     const auto& topo = hw_topo();
-    const uint64_t ram = topo.host_ram_bytes ? topo.host_ram_bytes : dq_host_ram_bytes();
-    if (topo.is_apple10) return ram > (uint64_t(24) << 30);
-    return metal_autotune_enabled() && topo.gpu_gen >= 16 &&
-           topo.gpu_cores >= 8 && topo.gpu_cores <= 16 &&
-           ram > 0 && ram <= (uint64_t(24) << 30);
+    if (topo.is_apple10) {
+        const uint64_t ram = topo.host_ram_bytes ? topo.host_ram_bytes : dq_host_ram_bytes();
+        return metal_autotune_enabled() && ram > (uint64_t(24) << 30);
+    }
+    return metal_autotune_enabled() && is_apple9_verified_tier(topo);
 }
 // Apple10 4-warp K-split 256-K lossless MMA for Q8_0 (8 outputs/TG, 128 threads/TG).
 bool metal_q8_ks4_enabled() {
@@ -2751,6 +3022,8 @@ bool Mmq::reads_by_index(int,int64_t cols) {
 bool Mmq::int8(int,int64_t) { return false; }   // rows in q8_1 or fp16 here, never gemm_iq_i8_quantize's
 bool Mmq::nvfp4(int,int64_t) { return false; }
 bool Mmq::nvfp4_fast() { return false; }
+bool Mmq::swiglu_nvfp4(const float*, void*, int, int, int64_t, float, float, float, const int32_t*, const float*,
+                       const float*, void*) { return false; }
 bool Mmq::supports_quantize_slice(int,int64_t) { return false; }
 void Mmq::quantize_slice(const float*,const int32_t*,void*,int,int64_t,int64_t,int64_t,int64_t,int64_t,void*) {
     throw std::logic_error("Metal MMQ quantize_slice is not supported");
@@ -2920,8 +3193,14 @@ bool try_dense_i8_mul(const DenseI8Config& cfg, const void* w, int type, int64_t
                 total >= 256 && nr <= 512 && nc >= 4096 && can_splitk &&
                 (tgs_128_64 * 2ULL) >= min_tgs &&
                 (tgs_128_64 < min_tgs || (tgs_128_64 < min_tgs * 2ULL && (tgs_128_64 % gpu_cores) != 0ULL));
+            const bool splitk_r256_small_n =
+                metal_step_r256_enabled() && can_splitk && total >= 128 && total <= 256 &&
+                ((nr <= 512 && nc >= 2048) ||
+                 (nr <= 2048 && nc >= 4096 && tgs_64_64 < min_tgs * 2ULL));
             if (splitk_small_n) {
                 gemm_tm = 128; gemm_tn = 64; gemm_sk = 2; gemm_kname = "poly_gemm_i8_row_splitk_128_64_4";
+            } else if (splitk_r256_small_n) {
+                gemm_tm = 64; gemm_tn = 64; gemm_sk = 2; gemm_kname = "poly_gemm_i8_row_splitk_64_64_4";
             } else if (total >= 256 && tgs_128_64 >= min_tgs) {
                 gemm_tm = 128; gemm_tn = 64; gemm_kname = "poly_gemm_i8_row_128_64_4";
             } else if (tgs_64_64 >= min_tgs) {
@@ -2974,11 +3253,24 @@ bool try_dense_i8_mul(const DenseI8Config& cfg, const void* w, int type, int64_t
         }
     }
 
-    const bool use_w_cache = dq_cache_i8_enabled() && layer_dq_cache().is_active_for(s) &&
-                             !gpu::stream_capturing(static_cast<gpu::Stream>(s));
+    const bool capturing = gpu::stream_capturing(static_cast<gpu::Stream>(s));
+    const uint64_t row_bytes = quant::row_bytes(type, nc);
+    const size_t w_src_bytes = (u_nr > 0 && row_bytes > std::numeric_limits<size_t>::max() / u_nr)
+                               ? std::numeric_limits<size_t>::max()
+                               : size_t(row_bytes) * u_nr;
+
     bool w_hit = false;
+    bool w_from_pcache = false;
     const LayerDqCache::Key w_key{w, type, nr, nc, is_k256 ? 2 : 1};
-    void* w_buf = use_w_cache ? layer_dq_cache().lookup_or_alloc(s, w_key, w_part, w_hit) : nullptr;
+    void* w_buf = nullptr;
+    if (!g_suppress_persistent_wcache && !capturing && metal_dense_i8_wcache_enabled()) {
+        w_buf = persistent_wcache().lookup_or_alloc(s, w_key, w_part, w_src_bytes, capturing, w_hit);
+        if (w_buf != nullptr) w_from_pcache = true;
+    }
+    if (w_buf == nullptr) {
+        const bool use_w_cache = dq_cache_i8_enabled() && layer_dq_cache().is_active_for(s) && !capturing;
+        w_buf = use_w_cache ? layer_dq_cache().lookup_or_alloc(s, w_key, w_part, w_hit) : nullptr;
+    }
 
     DqStore::Lease dq_lease;
     void* base = nullptr;
@@ -2988,12 +3280,15 @@ bool try_dense_i8_mul(const DenseI8Config& cfg, const void* w, int type, int64_t
     void* ws   = nullptr;
     void* part_buf = nullptr;
     if (w_buf != nullptr) {
-        // Case A: W_i8 + Ws live in LayerDqCache arena; allocate ONLY X_i8 + Xs (+ optional Split-K partials) in dq_store().
+        // Case A: W_i8 + Ws live in PersistentWCache or LayerDqCache arena; allocate ONLY X_i8 + Xs (+ optional Split-K partials) in dq_store().
         if (gemm_sk > 1 && part_b > kDqMax - x_part) disable_splitk();
         dq_lease = dq_store().ensure_leased(x_part + part_b, s);
         base = dq_lease.ptr;
         if (!base) {
-            if (!w_hit) layer_dq_cache().rollback_alloc(s, w_key, w_buf);
+            if (!w_hit) {
+                if (w_from_pcache) persistent_wcache().rollback_alloc(s, w_key, w_buf);
+                else layer_dq_cache().rollback_alloc(s, w_key, w_buf);
+            }
             return false;
         }
         uint8_t* p_base = static_cast<uint8_t*>(base);
@@ -3018,7 +3313,6 @@ bool try_dense_i8_mul(const DenseI8Config& cfg, const void* w, int type, int64_t
         w_hit = false;
     }
 
-    const bool capturing = gpu::stream_capturing(static_cast<gpu::Stream>(s));
     const uint64_t cur_epoch = (g_dense_i8_x_epoch && !capturing) ? g_dense_i8_x_epoch : 0;
     auto& xc = dense_i8_x_cache();
     const bool xcache_on = cur_epoch != 0 && dense_i8_xcache_enabled();
@@ -3041,9 +3335,7 @@ bool try_dense_i8_mul(const DenseI8Config& cfg, const void* w, int type, int64_t
         xc.gen = dense_i8_scratch_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
     }
 
-    const uint64_t row_bytes = quant::row_bytes(type, nc);
-
-    // 1. Dequantize W -> W_i8 + Ws (skipped on LayerDqCache HIT; Case B writes strictly at offset >= x_part)
+    // 1. Dequantize W -> W_i8 + Ws (skipped on PersistentWCache/LayerDqCache HIT; Case B writes strictly at offset >= x_part)
     if (!w_hit) {
         DqI8Args da;
         da.p[0] = w;
@@ -3052,7 +3344,6 @@ bool try_dense_i8_mul(const DenseI8Config& cfg, const void* w, int type, int64_t
         da.row_bytes = row_bytes;
         da.ni = int(nc);
         da.no = int(nr);
-        const std::string kname = std::string(is_k256 ? "poly_dq_i8_k256_" : "poly_dq_i8_row_") + qname;
         const uint32_t gx = is_k256
             ? uint32_t((uint64_t(u_nr) * uint64_t(n_scales) + 15ULL) / 16ULL)
             : uint32_t(u_nr);
@@ -3066,10 +3357,14 @@ bool try_dense_i8_mul(const DenseI8Config& cfg, const void* w, int type, int64_t
         const size_t sizes[3] = {size_t(row_bytes) * u_nr, w_i8_raw, ws_raw};
         const uint32_t dq_tg = (dense_i8_splitk_small_n_enabled() && !is_k256 && nc <= 2048) ? 128u : 256u;
         try {
+            const std::string kname = std::string(is_k256 ? "poly_dq_i8_k256_" : "poly_dq_i8_row_") + qname;
             dispatch("poly_mm", mm_source(), kname.c_str(), da, s, {gx, 1, 1}, dq_tg,
                      {da.p, 3, true, nullptr, modes, sizes});
         } catch (...) {
-            if (w_buf) layer_dq_cache().rollback_alloc(s, w_key, w_buf);
+            if (w_buf) {
+                if (w_from_pcache) persistent_wcache().rollback_alloc(s, w_key, w_buf);
+                else layer_dq_cache().rollback_alloc(s, w_key, w_buf);
+            }
             throw;
         }
     }
@@ -3275,8 +3570,9 @@ void Mmq::mul(const void* w,int type,int64_t nr,int64_t nc,size_t stride,int n,c
                 poly::metal_planar_q6_n8_abort_unsupported("Mmq::mul(non-FP16 input)",w);
             }
             const bool fm=poly::metal_fast_math_enabled();
-            for(int64_t at=0; at<total; at+=32) {
-                const int chunk=int(std::min<int64_t>(32,total-at));
+            const int64_t max_chunk=metal_step_r256_enabled()?256:(metal_step_r64_enabled()?64:32);
+            for(int64_t at=0; at<total; at+=max_chunk) {
+                const int chunk=int(std::min<int64_t>(max_chunk,total-at));
                 poly::planar_q6_n8_gemm_f16(
                     w,static_cast<const uint16_t*>(x)+size_t(at)*size_t(nc),
                     y+size_t(at)*size_t(nr),int(nc),int(nr),chunk,s,fm);
@@ -3347,6 +3643,43 @@ DqCacheStats dq_cache_stats() {
     return result;
 }
 void dq_cache_reset_stats() { layer_dq_cache().reset_stats(); }
+bool metal_dense_i8_wcache_enabled() noexcept {
+    static const int env = parse_optional_bool_env("STRATA_METAL_DENSE_I8_WCACHE");
+    const int ov = g_dense_i8_wcache_override.load(std::memory_order_relaxed);
+    const bool requested = (ov >= 0) ? (ov != 0) : (env == 1);
+    if (!requested) return false;
+    if (!dense_i8_wcache_hw_allowed()) {
+        static std::atomic<bool> warned{false};
+        bool expected = false;
+        if (warned.compare_exchange_strong(expected, true, std::memory_order_relaxed)) {
+            const auto& topo = hw_topo();
+            std::fprintf(stderr,
+                         "strata-poly: warning: STRATA_METAL_DENSE_I8_WCACHE=1 ignored on unsupported tier "
+                         "(is_apple10=%d, host_ram_gib=%.1f; requires Apple10 and >= 96 GiB RAM)\n",
+                         int(topo.is_apple10), double(topo.host_ram_bytes) / double(1ULL << 30));
+        }
+        return false;
+    }
+    return true;
+}
+void metal_dense_i8_wcache_set_override(int v) noexcept {
+    g_dense_i8_wcache_override.store(v, std::memory_order_relaxed);
+}
+void metal_dense_i8_wcache_invalidate_range(const void* base, size_t bytes) noexcept {
+    persistent_wcache().invalidate_range(base, bytes);
+}
+void metal_dense_i8_wcache_clear() noexcept {
+    persistent_wcache().clear(/*free_buf=*/false);
+}
+void metal_dense_i8_wcache_release_stream(void* stream) noexcept {
+    persistent_wcache().release_stream(stream);
+}
+DqCacheStats metal_dense_i8_wcache_stats() {
+    return persistent_wcache().stats();
+}
+void metal_dense_i8_wcache_reset_stats() noexcept {
+    persistent_wcache().reset_stats();
+}
 }
 namespace strata::poly {
 void dq_cache_validate_env() { (void) metal_detail::parse_dq_cache_env(); }

@@ -6,7 +6,12 @@
 
 using strata::poly::burst_window_cap;
 using strata::poly::burst_window_slice_cap;
+using strata::poly::kApple9PartialAutoWindowSafeMax;
+using strata::poly::kPartialWindowMax;
+using strata::poly::metal_auto_window_cap;
+using strata::poly::parse_metal_partial_auto_window_env;
 using strata::poly::partial_window;
+using strata::poly::resolve_metal_partial_auto_window_cap;
 using strata::poly::ro_burst_graph_cap;
 using strata::poly::WideCap;
 using strata::poly::widem_verify_logit_rows;
@@ -44,6 +49,96 @@ void test_partial_window() {
     // a model that keeps a snapshot per guess: no more than kSnapPlaces + 1
     CHECK(partial_window(8, 2, false, 8, 3) == 4);
     CHECK(partial_window(4, 2, false, 3, 3) == 3);
+}
+
+void test_metal_partial_auto_window() {
+    // parse_metal_partial_auto_window_env: strict unsigned ASCII decimal digits, <2 -> 0, >8 -> 8, invalid -> 0.
+    CHECK(parse_metal_partial_auto_window_env(nullptr) == 0);
+    CHECK(parse_metal_partial_auto_window_env("") == 0);
+    CHECK(parse_metal_partial_auto_window_env("0") == 0);
+    CHECK(parse_metal_partial_auto_window_env("1") == 0);
+    CHECK(parse_metal_partial_auto_window_env("-4") == 0);
+    CHECK(parse_metal_partial_auto_window_env("+4") == 0);
+    CHECK(parse_metal_partial_auto_window_env(" 4") == 0);
+    CHECK(parse_metal_partial_auto_window_env("4 ") == 0);
+    CHECK(parse_metal_partial_auto_window_env("4x") == 0);
+    CHECK(parse_metal_partial_auto_window_env("2") == 2);
+    CHECK(parse_metal_partial_auto_window_env("3") == 3);
+    CHECK(parse_metal_partial_auto_window_env("4") == 4);
+    CHECK(parse_metal_partial_auto_window_env("6") == 6);
+    CHECK(parse_metal_partial_auto_window_env("8") == kPartialWindowMax);
+    CHECK(parse_metal_partial_auto_window_env("9") == kPartialWindowMax);
+    CHECK(parse_metal_partial_auto_window_env("99999999999999999999999") == kPartialWindowMax);
+    CHECK(parse_metal_partial_auto_window_env("99999999999999999999999x") == 0);
+
+    // resolve_metal_partial_auto_window_cap: decision-layer Apple9 partial-cache clamp to <= 4;
+    // Apple10 and all-cached paths stay unclamped up to kPartialWindowMax (8).
+    static_assert(kApple9PartialAutoWindowSafeMax == 4);
+    CHECK(resolve_metal_partial_auto_window_cap(-1, false, true) == 2);
+    CHECK(resolve_metal_partial_auto_window_cap(0, false, true) == 2);
+    CHECK(resolve_metal_partial_auto_window_cap(1, false, true) == 2);
+    CHECK(resolve_metal_partial_auto_window_cap(0, true, true) == 2);
+    CHECK(resolve_metal_partial_auto_window_cap(1, false, false) == 2);
+    // Apple9 partial-cache: 2/3/4 preserved, 5/6/8/16 clamped to 4.
+    CHECK(resolve_metal_partial_auto_window_cap(2, /*is_apple10=*/false, /*partial_cache=*/true) == 2);
+    CHECK(resolve_metal_partial_auto_window_cap(3, /*is_apple10=*/false, /*partial_cache=*/true) == 3);
+    CHECK(resolve_metal_partial_auto_window_cap(4, /*is_apple10=*/false, /*partial_cache=*/true) == 4);
+    CHECK(resolve_metal_partial_auto_window_cap(5, /*is_apple10=*/false, /*partial_cache=*/true) == 4);
+    CHECK(resolve_metal_partial_auto_window_cap(6, /*is_apple10=*/false, /*partial_cache=*/true) == 4);
+    CHECK(resolve_metal_partial_auto_window_cap(8, /*is_apple10=*/false, /*partial_cache=*/true) == 4);
+    CHECK(resolve_metal_partial_auto_window_cap(16, /*is_apple10=*/false, /*partial_cache=*/true) == 4);
+    // Apple10 partial-cache: unclamped up to kPartialWindowMax (8).
+    CHECK(resolve_metal_partial_auto_window_cap(4, /*is_apple10=*/true, /*partial_cache=*/true) == 4);
+    CHECK(resolve_metal_partial_auto_window_cap(6, /*is_apple10=*/true, /*partial_cache=*/true) == 6);
+    CHECK(resolve_metal_partial_auto_window_cap(8, /*is_apple10=*/true, /*partial_cache=*/true) == 8);
+    CHECK(resolve_metal_partial_auto_window_cap(16, /*is_apple10=*/true, /*partial_cache=*/true) == kPartialWindowMax);
+    // All-cached (!partial_cache): unclamped up to kPartialWindowMax (8) even on Apple9.
+    CHECK(resolve_metal_partial_auto_window_cap(6, /*is_apple10=*/false, /*partial_cache=*/false) == 6);
+    CHECK(resolve_metal_partial_auto_window_cap(8, /*is_apple10=*/false, /*partial_cache=*/false) == 8);
+    CHECK(resolve_metal_partial_auto_window_cap(16, /*is_apple10=*/false, /*partial_cache=*/false) == kPartialWindowMax);
+
+    // metal_auto_window_cap: 4-arg default compatibility (legacy partial_cap = 2).
+    CHECK(metal_auto_window_cap(8, true, true, true) == 2);
+    CHECK(metal_auto_window_cap(4, true, true, true) == 2);
+    CHECK(metal_auto_window_cap(8, true, false, true) == 8);
+    CHECK(metal_auto_window_cap(4, true, false, true) == 4);
+    CHECK(metal_auto_window_cap(4, true, true, false) == 4);
+    CHECK(metal_auto_window_cap(8, false, true, true) == 8);
+    CHECK(metal_auto_window_cap(1, true, true, true) == 1);
+
+    // 5-arg opt-in partial caps.
+    CHECK(metal_auto_window_cap(8, true, true, true, 3) == 3);
+    CHECK(metal_auto_window_cap(4, true, true, true, 3) == 3);
+    CHECK(metal_auto_window_cap(2, true, true, true, 3) == 2);
+    CHECK(metal_auto_window_cap(8, true, true, true, 4) == 4);
+    CHECK(metal_auto_window_cap(4, true, true, true, 4) == 4);
+    CHECK(metal_auto_window_cap(8, true, true, true, 8) == 8);
+    CHECK(metal_auto_window_cap(4, true, true, true, 8) == 4);
+    CHECK(metal_auto_window_cap(8, true, false, true, 3) == 8);
+    CHECK(metal_auto_window_cap(8, true, true, false, 3) == 8);
+    CHECK(metal_auto_window_cap(8, false, true, true, 3) == 8);
+    CHECK(metal_auto_window_cap(1, true, true, true, 4) == 1);
+
+    // Out-of-range partial_cap clamping (<2 -> 2, >8 -> 8).
+    CHECK(metal_auto_window_cap(8, true, true, true, -5) == 2);
+    CHECK(metal_auto_window_cap(8, true, true, true, 0) == 2);
+    CHECK(metal_auto_window_cap(8, true, true, true, 1) == 2);
+    CHECK(metal_auto_window_cap(12, true, true, true, 16) == kPartialWindowMax);
+    CHECK(metal_auto_window_cap(8, true, true, true, 99) == kPartialWindowMax);
+
+    // Interaction with partial_window(default_w, next_w, spread, asked, snap_places).
+    {
+        const int next3 = metal_auto_window_cap(8, true, true, true, 3);
+        const int next4 = metal_auto_window_cap(8, true, true, true, 4);
+        const int next8 = metal_auto_window_cap(8, true, true, true, 8);
+        CHECK(partial_window(8, next3, true, 0, 3) == 3);
+        CHECK(partial_window(8, next4, true, 0, 3) == 4);
+        CHECK(partial_window(8, next8, true, 0, 3) == 8);
+        CHECK(partial_window(8, next3, true, 6, 3) == 6);
+        CHECK(partial_window(8, next4, true, 6, 3) == 6);
+        CHECK(partial_window(8, next4, false, 6, 3) == 4);
+        CHECK(partial_window(8, next8, true, 6, 3) == 8);
+    }
 }
 
 void test_inactive() {
@@ -313,6 +408,7 @@ void test_clamp_burst_want() {
 
 int main() {
     test_partial_window();
+    test_metal_partial_auto_window();
     test_burst_window_cap();
     test_widem_verify_policy();
     test_clamp_burst_want();
