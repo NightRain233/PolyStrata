@@ -1932,8 +1932,10 @@ void run_cow_v3_prefill_tests(cudaStream_t st) {
 
         const Kvq8 kq_ok{q8_p.k_q8.ptr, q8_p.k_sc.ptr, 0};
         const Kvq8 vq_ok{q8_p.v_q8.ptr, q8_p.v_sc.ptr, 0};
-        const Kvq8 kq_strided{q8_p.k_q8.ptr, q8_p.k_sc.ptr, (size_t) n_kv * hd * 2};
-        const Kvq8 vq_strided{q8_p.v_q8.ptr, q8_p.v_sc.ptr, (size_t) n_kv * hd * 2};
+        const Kvq8 kq_rs_mis{q8_p.k_q8.ptr, q8_p.k_sc.ptr, (size_t) n_kv * hd * 2};
+        const Kvq8 vq_rs_mis{q8_p.v_q8.ptr, q8_p.v_sc.ptr, 0};
+        const Kvq8 kq_rs_bad{q8_p.k_q8.ptr, q8_p.k_sc.ptr, (size_t) n_kv * hd + 64u};
+        const Kvq8 vq_rs_bad{q8_p.v_q8.ptr, q8_p.v_sc.ptr, (size_t) n_kv * hd + 64u};
 
         const bool fp16_rej = !q4_qsa_attend_v3(
             d_q.ptr, fp16_p.k_f16.ptr, fp16_p.v_f16.ptr, Kvq8{}, Kvq8{}, nullptr, nullptr,
@@ -1943,8 +1945,12 @@ void run_cow_v3_prefill_tests(cudaStream_t st) {
             d_q.ptr, nullptr, nullptr, Kvq8{}, Kvq8{}, nv4_p.k_nv4.ptr, nv4_p.v_nv4.ptr,
             d_ids.ptr, sel_cap, d_cnt.ptr, d_out.ptr, d_part.ptr, d_part.count,
             hd, n_head, n_kv, n_rows, scale, /*ring=*/64, st, nullptr, nullptr, 64, &pfx_nv4);
-        const bool rs_rej = !q4_qsa_attend_v3(
-            d_q.ptr, nullptr, nullptr, kq_strided, vq_strided, nullptr, nullptr,
+        const bool rs_mis_rej = !q4_qsa_attend_v3(
+            d_q.ptr, nullptr, nullptr, kq_rs_mis, vq_rs_mis, nullptr, nullptr,
+            d_ids.ptr, sel_cap, d_cnt.ptr, d_out.ptr, d_part.ptr, d_part.count,
+            hd, n_head, n_kv, n_rows, scale, 0, st, nullptr, nullptr, 64, &pfx_q8);
+        const bool rs_bad_rej = !q4_qsa_attend_v3(
+            d_q.ptr, nullptr, nullptr, kq_rs_bad, vq_rs_bad, nullptr, nullptr,
             d_ids.ptr, sel_cap, d_cnt.ptr, d_out.ptr, d_part.ptr, d_part.count,
             hd, n_head, n_kv, n_rows, scale, 0, st, nullptr, nullptr, 64, &pfx_q8);
         const bool small1_rej = !q4_qsa_attend_v3(
@@ -1963,15 +1969,16 @@ void run_cow_v3_prefill_tests(cudaStream_t st) {
             d_q.ptr, nv4_p.k_nv4.ptr, nv4_p.v_nv4.ptr, 32, n_rows, d_out.ptr,
             hd, n_head, n_kv, scale, st, nullptr, nullptr, &pfx_null_k);
         CK(cudaGetLastError());
-        if (!fp16_rej || !ring_rej || !rs_rej || !small1_rej || !small8_rej || !null_rej || !fattn_null_rej) {
+        if (!fp16_rej || !ring_rej || !rs_mis_rej || !rs_bad_rej || !small1_rej || !small8_rej || !null_rej ||
+            !fattn_null_rej) {
             std::fprintf(stderr,
-                         "FAIL: q4_qsa_attend_v3/fattn 2-seg fail-closed checks: fp16=%d ring=%d rs=%d r1=%d r8=%d "
-                         "null=%d fattn_null=%d\n",
-                         (int) fp16_rej, (int) ring_rej, (int) rs_rej, (int) small1_rej, (int) small8_rej,
-                         (int) null_rej, (int) fattn_null_rej);
+                         "FAIL: q4_qsa_attend_v3/fattn 2-seg fail-closed checks: fp16=%d ring=%d rs_mis=%d rs_bad=%d "
+                         "r1=%d r8=%d null=%d fattn_null=%d\n",
+                         (int) fp16_rej, (int) ring_rej, (int) rs_mis_rej, (int) rs_bad_rej, (int) small1_rej,
+                         (int) small8_rej, (int) null_rej, (int) fattn_null_rej);
             std::exit(1);
         }
-        std::printf("  PASS CoW-2seg V3 fail-closed guards (fp16/ring/rs/rows<=16/null_pfx/fattn_null_k)\n");
+        std::printf("  PASS CoW-2seg V3 fail-closed guards (fp16/ring/rs_mis/rs_unalign/rows<=16/null_pfx/fattn_null_k)\n");
     }
 }
 
@@ -2183,6 +2190,527 @@ void run_cow_2seg_tests(cudaStream_t st, bool run_bench) {
                           {3, 31, 95, 256},
                           {2, 1, 3, 2},
                           true, false, 16, 2, 128, 2, 64, 4, 32, false);
+    }
+
+    // 5. Coalesced 2-slab strided Q8_0 (attn_n=11, layer_idx=7, q8_rs = 11 * 2 * n_kv * hd) 2-seg CoW parity:
+    //    covers q4_kv_store_seg + q4_seg_attend (TC + chunk + Graph), q4_seg_attend_generic (hd=128),
+    //    and q4_qsa_attend_v3 / q4_qsa_attend prefill (m > 16) + SIMT split/batch fallback.
+    {
+        std::printf("\n--- 2-Segment KV CoW Strided 2-Slab Q8_0 (attn_n=11, q8_rs > 0) Parity ---\n");
+        const int attn_n = 11;
+        const int layer_idx = 7;
+
+        auto run_strided_seg_case = [&](const char* label, int c_n_head, int c_n_kv, int c_hd,
+                                        int c_idx_heads, int c_idx_dim, int c_idx_block, int c_top_blocks,
+                                        const std::vector<int>& slot_pfx, const std::vector<int>& slot_tail,
+                                        const std::vector<int>& slot_win, bool use_tc, bool test_graph) {
+            const int n_slots = (int) slot_pfx.size();
+            const int kv_dim = c_n_kv * c_hd;
+            const int nb_kv = kv_dim / 32;
+            const size_t q8_rs = (size_t) attn_n * 2u * (size_t) kv_dim;
+            const size_t q8_ss = q8_rs >> 5;
+            const size_t codes_off = (size_t) layer_idx * 2u * (size_t) kv_dim;
+            const size_t scales_off = (size_t) layer_idx * 2u * (size_t) nb_kv;
+            const float scale = 1.0f / std::sqrt((float) c_hd);
+
+            int shared_pfx_len = 0;
+            for (int pl : slot_pfx)
+                if (pl > 0) shared_pfx_len = pl;
+            const int shared_pfx_blocks = shared_pfx_len / c_idx_block;
+
+            std::vector<RowSpec> rows;
+            long long max_len = 0;
+            for (int s = 0; s < n_slots; ++s) {
+                const long long pos0 = (long long) slot_pfx[(size_t) s] + (long long) slot_tail[(size_t) s];
+                for (int w = 0; w < slot_win[(size_t) s]; ++w) {
+                    rows.push_back({s, pos0 + w});
+                    max_len = std::max(max_len, pos0 + w + 1);
+                }
+            }
+            const int n_rows = (int) rows.size();
+            const int cap_extra = 8;
+            const int max_blocks = ((int) max_len + cap_extra + c_idx_block - 1) / c_idx_block;
+            const int sel_cap = c_top_blocks * c_idx_block + c_idx_block;
+
+            std::mt19937 rng(88123u + (unsigned) c_hd * 13u + (use_tc ? 97u : 0u));
+            std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+
+            // Shared prefix: tight reference pool + strided 2-slab (11 layers, sentinel 0x5A outside layer_idx).
+            SlotPools pfx_tight;
+            DevBuf<int8_t> pfx_c_slab((size_t) shared_pfx_len * q8_rs);
+            DevBuf<uint16_t> pfx_s_slab((size_t) shared_pfx_len * q8_ss);
+            CK(cudaMemset(pfx_c_slab.ptr, 0x5A, pfx_c_slab.count * sizeof(int8_t)));
+            CK(cudaMemset(pfx_s_slab.ptr, 0x5A, pfx_s_slab.count * sizeof(uint16_t)));
+            alloc_slot_pool(pfx_tight, kQsaSegQ8_0, shared_pfx_len, c_n_kv, c_hd, true, c_idx_dim, shared_pfx_blocks);
+            {
+                std::vector<float> hk((size_t) shared_pfx_len * kv_dim), hv((size_t) shared_pfx_len * kv_dim);
+                for (float& x : hk) x = dist(rng);
+                for (float& x : hv) x = dist(rng);
+                DevBuf<float> dk, dv;
+                dk.upload(hk);
+                dv.upload(hv);
+                fill_pool_rows(pfx_tight, kQsaSegQ8_0, dk.ptr, dv.ptr, 0, shared_pfx_len, c_n_kv, c_hd, st);
+                store_q8(dk.ptr, pfx_c_slab.ptr + codes_off, pfx_s_slab.ptr + scales_off,
+                         kv_dim, 0, shared_pfx_len, st, q8_rs);
+                store_q8(dv.ptr, pfx_c_slab.ptr + codes_off + kv_dim, pfx_s_slab.ptr + scales_off + nb_kv,
+                         kv_dim, 0, shared_pfx_len, st, q8_rs);
+                std::vector<float> hpool((size_t) shared_pfx_blocks * c_idx_dim);
+                for (float& x : hpool) x = dist(rng);
+                pfx_tight.idx_pool.upload(hpool);
+                CK(cudaStreamSynchronize(st));
+            }
+            const auto pfx_c_snap = pfx_c_slab.download(pfx_c_slab.count);
+            const auto pfx_s_snap = pfx_s_slab.download(pfx_s_slab.count);
+            const auto pfx_idx_snap = pfx_tight.idx_pool.download(pfx_tight.idx_pool.count);
+
+            std::vector<SlotPools> ref_pools((size_t) n_slots);
+            std::vector<DevBuf<int8_t>> tail_c_slabs((size_t) n_slots);
+            std::vector<DevBuf<uint16_t>> tail_s_slabs((size_t) n_slots);
+            std::vector<DevBuf<float>> tail_idx_pools((size_t) n_slots);
+            std::vector<DevBuf<float>> tail_idx_rings((size_t) n_slots);
+            std::vector<int> tail_caps((size_t) n_slots, 0);
+            std::vector<QsaSegSlot> h_ref_slots((size_t) n_slots), h_cow_slots((size_t) n_slots);
+
+            for (int s = 0; s < n_slots; ++s) {
+                const int plen = slot_pfx[(size_t) s];
+                const int pblks = plen / c_idx_block;
+                const int tlen = slot_tail[(size_t) s];
+                const int tcap = tlen + slot_win[(size_t) s] + cap_extra;
+                const int rcap = plen + tcap;
+                const int tblks_cap = (tcap + c_idx_block - 1) / c_idx_block;
+                const int rblks_cap = pblks + tblks_cap;
+                tail_caps[(size_t) s] = tcap;
+
+                alloc_slot_pool(ref_pools[(size_t) s], kQsaSegQ8_0, rcap, c_n_kv, c_hd, true, c_idx_dim, rblks_cap);
+                tail_c_slabs[(size_t) s].alloc((size_t) tcap * q8_rs);
+                tail_s_slabs[(size_t) s].alloc((size_t) tcap * q8_ss);
+                CK(cudaMemset(tail_c_slabs[(size_t) s].ptr, 0xA5, tail_c_slabs[(size_t) s].count * sizeof(int8_t)));
+                CK(cudaMemset(tail_s_slabs[(size_t) s].ptr, 0xA5, tail_s_slabs[(size_t) s].count * sizeof(uint16_t)));
+                tail_idx_pools[(size_t) s].alloc((size_t) tblks_cap * c_idx_dim);
+                tail_idx_rings[(size_t) s].alloc((size_t) 32 * c_idx_dim);
+
+                if (plen > 0) {
+                    copy_pool_rows_d2d(ref_pools[(size_t) s], 0, pfx_tight, 0, plen, kQsaSegQ8_0, c_n_kv, c_hd, st);
+                    CK(cudaMemcpyAsync(ref_pools[(size_t) s].idx_pool.ptr, pfx_tight.idx_pool.ptr,
+                                       (size_t) pblks * c_idx_dim * sizeof(float), cudaMemcpyDeviceToDevice, st));
+                }
+                if (tlen > 0) {
+                    std::vector<float> hk((size_t) tlen * kv_dim), hv((size_t) tlen * kv_dim);
+                    for (float& x : hk) x = dist(rng);
+                    for (float& x : hv) x = dist(rng);
+                    DevBuf<float> dk, dv;
+                    dk.upload(hk);
+                    dv.upload(hv);
+                    fill_pool_rows(ref_pools[(size_t) s], kQsaSegQ8_0, dk.ptr, dv.ptr, plen, tlen, c_n_kv, c_hd, st);
+                    store_q8(dk.ptr, tail_c_slabs[(size_t) s].ptr + codes_off,
+                             tail_s_slabs[(size_t) s].ptr + scales_off, kv_dim, 0, tlen, st, q8_rs);
+                    store_q8(dv.ptr, tail_c_slabs[(size_t) s].ptr + codes_off + kv_dim,
+                             tail_s_slabs[(size_t) s].ptr + scales_off + nb_kv, kv_dim, 0, tlen, st, q8_rs);
+                }
+                const int tblks_init = tlen / c_idx_block;
+                if (tblks_init > 0) {
+                    std::vector<float> htp((size_t) tblks_init * c_idx_dim);
+                    for (float& x : htp) x = dist(rng);
+                    DevBuf<float> dtp;
+                    dtp.upload(htp);
+                    const size_t bytes = (size_t) tblks_init * c_idx_dim * sizeof(float);
+                    CK(cudaMemcpyAsync(ref_pools[(size_t) s].idx_pool.ptr + (size_t) pblks * c_idx_dim,
+                                       dtp.ptr, bytes, cudaMemcpyDeviceToDevice, st));
+                    CK(cudaMemcpyAsync(tail_idx_pools[(size_t) s].ptr, dtp.ptr, bytes, cudaMemcpyDeviceToDevice, st));
+                }
+                std::vector<float> hring((size_t) 32 * c_idx_dim);
+                for (float& x : hring) x = dist(rng);
+                ref_pools[(size_t) s].idx_raw_ring.upload(hring);
+                tail_idx_rings[(size_t) s].upload(hring);
+                CK(cudaStreamSynchronize(st));
+
+                bind_seg_slot(h_ref_slots[(size_t) s], ref_pools[(size_t) s], nullptr, kQsaSegQ8_0, 0, 0);
+                QsaSegSlot sl{};
+                sl.k_primary = tail_c_slabs[(size_t) s].ptr + codes_off;
+                sl.v_primary = tail_c_slabs[(size_t) s].ptr + codes_off + kv_dim;
+                sl.k_aux = tail_s_slabs[(size_t) s].ptr + scales_off;
+                sl.v_aux = tail_s_slabs[(size_t) s].ptr + scales_off + nb_kv;
+                sl.idx_pool = tail_idx_pools[(size_t) s].ptr;
+                sl.idx_raw_ring = tail_idx_rings[(size_t) s].ptr;
+                if (plen > 0) {
+                    sl.pfx_k_primary = pfx_c_slab.ptr + codes_off;
+                    sl.pfx_v_primary = pfx_c_slab.ptr + codes_off + kv_dim;
+                    sl.pfx_k_aux = pfx_s_slab.ptr + scales_off;
+                    sl.pfx_v_aux = pfx_s_slab.ptr + scales_off + nb_kv;
+                    sl.pfx_idx_pool = pfx_tight.idx_pool.ptr;
+                    sl.pfx_len = plen;
+                    sl.pfx_blocks = pblks;
+                }
+                h_cow_slots[(size_t) s] = sl;
+            }
+
+            DevBuf<QsaSegSlot> d_ref_slots((size_t) n_slots), d_cow_slots((size_t) n_slots);
+            d_ref_slots.upload(h_ref_slots);
+            d_cow_slots.upload(h_cow_slots);
+
+            std::vector<float> h_q((size_t) n_rows * c_n_head * c_hd);
+            std::vector<float> h_qg((size_t) n_rows * c_n_head * 2 * c_hd);
+            std::vector<float> h_k((size_t) n_rows * kv_dim), h_v((size_t) n_rows * kv_dim);
+            std::vector<float> h_idx_q((size_t) n_rows * c_idx_heads * c_idx_dim);
+            std::vector<float> h_idx_kraw((size_t) n_rows * c_idx_dim);
+            std::vector<float> h_idx_knorm((size_t) c_idx_dim, 1.0f);
+            for (float& x : h_q) x = dist(rng);
+            for (float& x : h_qg) x = dist(rng);
+            for (float& x : h_k) x = dist(rng);
+            for (float& x : h_v) x = dist(rng);
+            for (float& x : h_idx_q) x = dist(rng);
+            for (float& x : h_idx_kraw) x = dist(rng);
+
+            std::vector<long long> h_at((size_t) 2 * n_rows);
+            QsaSegRowMap row_map{};
+            for (int r = 0; r < n_rows; ++r) {
+                row_map.slot[r] = (uint8_t) rows[(size_t) r].slot;
+                h_at[(size_t) (2 * r)] = rows[(size_t) r].pos;
+                h_at[(size_t) (2 * r + 1)] = rows[(size_t) r].pos;
+            }
+            DevBuf<float> d_q, d_qg, d_k, d_v, d_idx_q, d_idx_kraw, d_idx_knorm;
+            d_q.upload(h_q); d_qg.upload(h_qg); d_k.upload(h_k); d_v.upload(h_v);
+            d_idx_q.upload(h_idx_q); d_idx_kraw.upload(h_idx_kraw); d_idx_knorm.upload(h_idx_knorm);
+            DevBuf<long long> d_at;
+            d_at.upload(h_at);
+
+            const size_t part_floats = std::max<size_t>(
+                (size_t) n_rows * (size_t) max_blocks,
+                (size_t) std::max(n_rows, 16) * (size_t) c_n_head *
+                    (size_t) ((sel_cap + 63) / 64) * (size_t) (c_hd + 2));
+            DevBuf<float> d_scratch(part_floats);
+            DevBuf<float> d_score_ref((size_t) n_rows * max_blocks), d_score_cow((size_t) n_rows * max_blocks);
+            DevBuf<int32_t> d_sel_ids_ref((size_t) n_rows * sel_cap), d_sel_ids_cow((size_t) n_rows * sel_cap);
+            DevBuf<int32_t> d_sel_cnt_ref((size_t) n_rows), d_sel_cnt_cow((size_t) n_rows);
+            DevBuf<float> d_out_ref((size_t) n_rows * c_n_head * c_hd), d_out_ref_g((size_t) n_rows * c_n_head * c_hd);
+            DevBuf<float> d_out_cow((size_t) n_rows * c_n_head * c_hd), d_out_cow_g((size_t) n_rows * c_n_head * c_hd);
+            const size_t q8_bytes = (size_t) n_rows * ((size_t) c_n_head * c_hd / 32) * 36;
+            DevBuf<uint8_t> d_q8_ref(q8_bytes), d_q8_cow(q8_bytes);
+
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+            q4_qsa_v3_override(use_tc ? 1 : 2);
+#endif
+            auto run_pipe = [&](const QsaSegSlot* slots_ptr, size_t rs_arg, bool any_cow,
+                                float* sc_p, int32_t* ids_p, int32_t* cnt_p,
+                                float* out_raw, float* out_g, uint8_t* q8_p) {
+                q4_idx_store_pool_seg(d_idx_kraw.ptr, d_idx_knorm.ptr, slots_ptr, row_map, d_at.ptr,
+                                      c_idx_dim, c_idx_block, 64, 0.99f, 1, n_rows, 1e-6f, st);
+                q4_kv_store_seg(d_k.ptr, d_v.ptr, slots_ptr, row_map, d_at.ptr, kQsaSegQ8_0, c_n_kv, c_hd,
+                                rs_arg, n_rows, st);
+                q4_qsa_score_seg(d_idx_q.ptr, slots_ptr, row_map, d_at.ptr, sc_p,
+                                 max_blocks, max_blocks, c_top_blocks, c_idx_heads, c_idx_dim, c_idx_block, n_rows, st);
+                q4_qsa_topk_seg(sc_p, max_blocks, ids_p, sel_cap, cnt_p, c_top_blocks, c_idx_block, d_at.ptr, n_rows, st);
+                bool ok = true;
+                if (out_raw) {
+                    ok = ok && q4_seg_attend(d_q.ptr, slots_ptr, row_map, d_at.ptr, ids_p, sel_cap, cnt_p,
+                                             out_raw, d_scratch.ptr, part_floats, kQsaSegQ8_0, true, sel_cap,
+                                             c_hd, c_n_head, c_n_kv, rs_arg, n_rows, scale, st, nullptr, nullptr, any_cow);
+                }
+                if (out_g) {
+                    ok = ok && q4_seg_attend(d_q.ptr, slots_ptr, row_map, d_at.ptr, ids_p, sel_cap, cnt_p,
+                                             out_g, d_scratch.ptr, part_floats, kQsaSegQ8_0, true, sel_cap,
+                                             c_hd, c_n_head, c_n_kv, rs_arg, n_rows, scale, st, d_qg.ptr, q8_p, any_cow);
+                }
+                if (!ok) {
+                    std::fprintf(stderr, "FAIL: strided q4_seg_attend returned false in %s\n", label);
+                    std::exit(1);
+                }
+            };
+
+            CK(cudaMemsetAsync(d_score_ref.ptr, 0, d_score_ref.count * sizeof(float), st));
+            CK(cudaMemsetAsync(d_score_cow.ptr, 0, d_score_cow.count * sizeof(float), st));
+            run_pipe(d_ref_slots.ptr, 0, false, d_score_ref.ptr, d_sel_ids_ref.ptr, d_sel_cnt_ref.ptr,
+                     d_out_ref.ptr, d_out_ref_g.ptr, d_q8_ref.ptr);
+            run_pipe(d_cow_slots.ptr, q8_rs, true, d_score_cow.ptr, d_sel_ids_cow.ptr, d_sel_cnt_cow.ptr,
+                     d_out_cow.ptr, d_out_cow_g.ptr, d_q8_cow.ptr);
+            CK(cudaStreamSynchronize(st));
+
+            const float diff_raw = max_abs_diff(d_out_ref.download(d_out_ref.count), d_out_cow.download(d_out_cow.count));
+            const auto out_cow_g = d_out_cow_g.download(d_out_cow_g.count);
+            const float diff_gated = max_abs_diff(d_out_ref_g.download(d_out_ref_g.count), out_cow_g);
+            const auto q8_ref = d_q8_ref.download(q8_bytes);
+            const auto q8_cow = d_q8_cow.download(q8_bytes);
+            if (diff_raw > 1e-5f || diff_gated > 1e-5f ||
+                (diff_gated == 0.0f && std::memcmp(q8_ref.data(), q8_cow.data(), q8_bytes) != 0)) {
+                std::fprintf(stderr, "FAIL: strided CoW-2seg %s tc=%d diff_raw=%.3e diff_gated=%.3e\n",
+                             label, (int) use_tc, diff_raw, diff_gated);
+                std::exit(1);
+            }
+
+            // Verify neighboring layers in suffix slabs remain untouched sentinel 0xA5, and prefix slab is immutable.
+            for (int s = 0; s < n_slots; ++s) {
+                const auto tc_host = tail_c_slabs[(size_t) s].download(tail_c_slabs[(size_t) s].count);
+                const auto ts_host = tail_s_slabs[(size_t) s].download(tail_s_slabs[(size_t) s].count);
+                for (int row = 0; row < tail_caps[(size_t) s]; ++row) {
+                    const uint8_t* cr = reinterpret_cast<const uint8_t*>(tc_host.data() + (size_t) row * q8_rs);
+                    for (size_t c = 0; c < q8_rs; ++c) {
+                        if (c >= codes_off && c < codes_off + 2u * (size_t) kv_dim) continue;
+                        if (cr[c] != 0xA5u) {
+                            std::fprintf(stderr, "FAIL: strided suffix codes neighbor layer corrupted in %s slot=%d\n",
+                                         label, s);
+                            std::exit(1);
+                        }
+                    }
+                    const uint16_t* sr = ts_host.data() + (size_t) row * q8_ss;
+                    for (size_t c = 0; c < q8_ss; ++c) {
+                        if (c >= scales_off && c < scales_off + 2u * (size_t) nb_kv) continue;
+                        if (sr[c] != 0xA5A5u) {
+                            std::fprintf(stderr, "FAIL: strided suffix scales neighbor layer corrupted in %s slot=%d\n",
+                                         label, s);
+                            std::exit(1);
+                        }
+                    }
+                }
+            }
+            const auto pfx_c_cur = pfx_c_slab.download(pfx_c_slab.count);
+            const auto pfx_s_cur = pfx_s_slab.download(pfx_s_slab.count);
+            const auto pfx_idx_cur = pfx_tight.idx_pool.download(pfx_tight.idx_pool.count);
+            if (std::memcmp(pfx_c_snap.data(), pfx_c_cur.data(), pfx_c_snap.size()) != 0 ||
+                std::memcmp(pfx_s_snap.data(), pfx_s_cur.data(), pfx_s_snap.size() * sizeof(uint16_t)) != 0 ||
+                std::memcmp(pfx_idx_snap.data(), pfx_idx_cur.data(), pfx_idx_snap.size() * sizeof(float)) != 0) {
+                std::fprintf(stderr, "FAIL: strided CoW-2seg prefix slab mutated in %s\n", label);
+                std::exit(1);
+            }
+
+            if (test_graph) {
+                DevBuf<float> d_out_g((size_t) n_rows * c_n_head * c_hd);
+                DevBuf<uint8_t> d_q8_g(q8_bytes);
+                cudaGraph_t graph = nullptr;
+                cudaGraphExec_t exec = nullptr;
+                CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+                run_pipe(d_cow_slots.ptr, q8_rs, true, d_score_cow.ptr, d_sel_ids_cow.ptr, d_sel_cnt_cow.ptr,
+                         nullptr, d_out_g.ptr, d_q8_g.ptr);
+                CK(cudaStreamEndCapture(st, &graph));
+                CK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+                CK(cudaGraphLaunch(exec, st));
+                CK(cudaStreamSynchronize(st));
+                const auto og1 = d_out_g.download(d_out_g.count);
+                if (std::memcmp(out_cow_g.data(), og1.data(), og1.size() * sizeof(float)) != 0) {
+                    std::fprintf(stderr, "FAIL: strided CoW-2seg Graph replay 1 != eager in %s\n", label);
+                    std::exit(1);
+                }
+                for (int r = 0; r < n_rows; ++r) {
+                    h_at[(size_t) (2 * r)] += 1;
+                    h_at[(size_t) (2 * r + 1)] += 1;
+                }
+                d_at.upload(h_at);
+                run_pipe(d_ref_slots.ptr, 0, false, d_score_ref.ptr, d_sel_ids_ref.ptr, d_sel_cnt_ref.ptr,
+                         nullptr, d_out_ref_g.ptr, d_q8_ref.ptr);
+                CK(cudaGraphLaunch(exec, st));
+                CK(cudaStreamSynchronize(st));
+                if (max_abs_diff(d_out_ref_g.download(d_out_ref_g.count), d_out_g.download(d_out_g.count)) > 1e-5f) {
+                    std::fprintf(stderr, "FAIL: strided CoW-2seg Graph replay 2 (+1) mismatch in %s\n", label);
+                    std::exit(1);
+                }
+                CK(cudaGraphExecDestroy(exec));
+                CK(cudaGraphDestroy(graph));
+            }
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+            q4_qsa_v3_override(-1);
+#endif
+            std::printf("  PASS CoW-2seg strided %-12s q8_rs=%zu tc=%d graph=%d  raw=%.2e gated=%.2e\n",
+                        label, q8_rs, (int) use_tc, (int) test_graph, diff_raw, diff_gated);
+        };
+
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+        for (bool use_tc : {false, true}) {
+#else
+        for (bool use_tc : {false}) {
+#endif
+            run_strided_seg_case("seg-hd256", 16, 2, 256, 4, 128, 4, 512,
+                                 {1024, 0, 1024, 0}, {3, 63, 192, 512}, {2, 1, 3, 2}, use_tc, true);
+        }
+        run_strided_seg_case("generic-128", 16, 2, 128, 2, 64, 4, 32,
+                             {128, 0, 128, 0}, {3, 31, 95, 256}, {2, 1, 3, 2}, false, false);
+
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && defined(STRATA_POLY_HAS_KV_COW)
+        int dev = 0;
+        CK(cudaGetDevice(&dev));
+        cudaDeviceProp prop{};
+        CK(cudaGetDeviceProperties(&prop, dev));
+        if (prop.major >= 8) {
+            struct ScopedStridedV3 {
+                ScopedStridedV3() { q4_qsa_v3_override(1); q4_qsa_union_override(1); }
+                ~ScopedStridedV3() { q4_qsa_union_override(-1); q4_qsa_v3_override(-1); }
+            } v3_guard;
+
+            const int p_hd = 256;
+            const float p_scale = 1.0f / std::sqrt((float) p_hd);
+            std::mt19937 rng(99123u);
+            std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+
+            struct StridedV3Case { int n_head, n_kv, n_rows, pfx_len, tail_len, sel_cap; };
+            const StridedV3Case scases[] = {
+                {16, 2,  32, 512, 512, 320},
+                {16, 2, 128, 512, 512, 320},
+                {32, 2,  32, 256, 256, 192},
+            };
+            for (const StridedV3Case& tc : scases) {
+                const int total_len = tc.pfx_len + tc.tail_len;
+                const int kv_dim = tc.n_kv * p_hd;
+                const int nb_kv = kv_dim / 32;
+                const size_t q8_rs = (size_t) attn_n * 2u * (size_t) kv_dim;
+                const size_t q8_ss = q8_rs >> 5;
+                const size_t codes_off = (size_t) layer_idx * 2u * (size_t) kv_dim;
+                const size_t scales_off = (size_t) layer_idx * 2u * (size_t) nb_kv;
+
+                SlotPools contig;
+                alloc_slot_pool(contig, kQsaSegQ8_0, total_len, tc.n_kv, p_hd, false, 0, 0);
+                DevBuf<int8_t> pfx_c((size_t) tc.pfx_len * q8_rs), tail_c((size_t) tc.tail_len * q8_rs);
+                DevBuf<uint16_t> pfx_s((size_t) tc.pfx_len * q8_ss), tail_s((size_t) tc.tail_len * q8_ss);
+                CK(cudaMemset(pfx_c.ptr, 0x5A, pfx_c.count * sizeof(int8_t)));
+                CK(cudaMemset(pfx_s.ptr, 0x5A, pfx_s.count * sizeof(uint16_t)));
+                CK(cudaMemset(tail_c.ptr, 0xA5, tail_c.count * sizeof(int8_t)));
+                CK(cudaMemset(tail_s.ptr, 0xA5, tail_s.count * sizeof(uint16_t)));
+                {
+                    std::vector<float> hk((size_t) total_len * kv_dim), hv((size_t) total_len * kv_dim);
+                    for (float& x : hk) x = dist(rng);
+                    for (float& x : hv) x = dist(rng);
+                    DevBuf<float> dk, dv;
+                    dk.upload(hk);
+                    dv.upload(hv);
+                    fill_pool_rows(contig, kQsaSegQ8_0, dk.ptr, dv.ptr, 0, total_len, tc.n_kv, p_hd, st);
+                    store_q8(dk.ptr, pfx_c.ptr + codes_off, pfx_s.ptr + scales_off, kv_dim, 0, tc.pfx_len, st, q8_rs);
+                    store_q8(dv.ptr, pfx_c.ptr + codes_off + kv_dim, pfx_s.ptr + scales_off + nb_kv,
+                             kv_dim, 0, tc.pfx_len, st, q8_rs);
+                    store_q8(dk.ptr + (size_t) tc.pfx_len * kv_dim, tail_c.ptr + codes_off, tail_s.ptr + scales_off,
+                             kv_dim, 0, tc.tail_len, st, q8_rs);
+                    store_q8(dv.ptr + (size_t) tc.pfx_len * kv_dim, tail_c.ptr + codes_off + kv_dim,
+                             tail_s.ptr + scales_off + nb_kv, kv_dim, 0, tc.tail_len, st, q8_rs);
+                    CK(cudaStreamSynchronize(st));
+                }
+                const auto pfx_c_snap = pfx_c.download(pfx_c.count);
+                const auto pfx_s_snap = pfx_s.download(pfx_s.count);
+
+                std::vector<float> h_q((size_t) tc.n_rows * tc.n_head * p_hd);
+                std::vector<float> h_qg((size_t) tc.n_rows * tc.n_head * 2 * p_hd);
+                for (float& x : h_q) x = dist(rng);
+                for (float& x : h_qg) x = dist(rng);
+                DevBuf<float> d_q, d_qg;
+                d_q.upload(h_q);
+                d_qg.upload(h_qg);
+
+                std::vector<int32_t> h_sel_ids((size_t) tc.n_rows * tc.sel_cap, -1);
+                std::vector<int32_t> h_sel_cnt((size_t) tc.n_rows, 0);
+                for (int r = 0; r < tc.n_rows; ++r) {
+                    const int cnt = 37 + ((r * 29) % (tc.sel_cap - 37 + 1));
+                    h_sel_cnt[(size_t) r] = cnt;
+                    int32_t* dst = h_sel_ids.data() + (size_t) r * tc.sel_cap;
+                    const int n_pfx = std::max(1, (cnt * (1 + (r % 3))) / 4);
+                    for (int j = 0; j < n_pfx; ++j)
+                        dst[j] = (j == n_pfx - 1) ? (tc.pfx_len - 1) : ((r * 13 + j * 3) % tc.pfx_len);
+                    for (int j = n_pfx; j < cnt; ++j)
+                        dst[j] = tc.pfx_len + ((j == n_pfx) ? 0 : ((r * 11 + j * 5) % tc.tail_len));
+                }
+                DevBuf<int32_t> d_sel_ids, d_sel_cnt;
+                d_sel_ids.upload(h_sel_ids);
+                d_sel_cnt.upload(h_sel_cnt);
+
+                const size_t part_floats = 1024u * 1024u;
+                DevBuf<float> d_part(part_floats);
+                const size_t out_n = (size_t) tc.n_rows * tc.n_head * p_hd;
+                const size_t q8_bytes = (size_t) tc.n_rows * ((size_t) tc.n_head * p_hd / 32) * 36;
+                DevBuf<float> d_ref(out_n), d_cow(out_n), d_ref_g(out_n), d_cow_g(out_n), d_simt(out_n);
+                DevBuf<uint8_t> d_q8_ref(q8_bytes), d_q8_cow(q8_bytes), d_q8_only(q8_bytes);
+
+                const Kvq8 kq_ref{contig.k_q8.ptr, contig.k_sc.ptr, 0};
+                const Kvq8 vq_ref{contig.v_q8.ptr, contig.v_sc.ptr, 0};
+                const Kvq8 kq_tail{tail_c.ptr + codes_off, tail_s.ptr + scales_off, q8_rs};
+                const Kvq8 vq_tail{tail_c.ptr + codes_off + kv_dim, tail_s.ptr + scales_off + nb_kv, q8_rs};
+                QsaKv2Seg pfx{};
+                pfx.pfx_len = tc.pfx_len;
+                pfx.k = {pfx_c.ptr + codes_off, pfx_s.ptr + scales_off};
+                pfx.v = {pfx_c.ptr + codes_off + kv_dim, pfx_s.ptr + scales_off + nb_kv};
+
+                q4_qsa_union_override(0);
+                const bool ok_ru = q4_qsa_attend_v3(
+                    d_q.ptr, nullptr, nullptr, kq_ref, vq_ref, nullptr, nullptr,
+                    d_sel_ids.ptr, tc.sel_cap, d_sel_cnt.ptr, d_ref.ptr, d_part.ptr, part_floats,
+                    p_hd, tc.n_head, tc.n_kv, tc.n_rows, p_scale, 0, st, nullptr, nullptr, total_len, nullptr);
+                const bool ok_rg = q4_qsa_attend_v3(
+                    d_q.ptr, nullptr, nullptr, kq_ref, vq_ref, nullptr, nullptr,
+                    d_sel_ids.ptr, tc.sel_cap, d_sel_cnt.ptr, d_ref_g.ptr, d_part.ptr, part_floats,
+                    p_hd, tc.n_head, tc.n_kv, tc.n_rows, p_scale, 0, st, d_qg.ptr, d_q8_ref.ptr, total_len, nullptr);
+
+                q4_qsa_union_override(1);
+                const bool ok_cu = q4_qsa_attend_v3(
+                    d_q.ptr, nullptr, nullptr, kq_tail, vq_tail, nullptr, nullptr,
+                    d_sel_ids.ptr, tc.sel_cap, d_sel_cnt.ptr, d_cow.ptr, d_part.ptr, part_floats,
+                    p_hd, tc.n_head, tc.n_kv, tc.n_rows, p_scale, 0, st, nullptr, nullptr, total_len, &pfx);
+                const bool ok_cg = q4_qsa_attend_v3(
+                    d_q.ptr, nullptr, nullptr, kq_tail, vq_tail, nullptr, nullptr,
+                    d_sel_ids.ptr, tc.sel_cap, d_sel_cnt.ptr, d_cow_g.ptr, d_part.ptr, part_floats,
+                    p_hd, tc.n_head, tc.n_kv, tc.n_rows, p_scale, 0, st, d_qg.ptr, d_q8_cow.ptr, total_len, &pfx);
+                const bool ok_cq = q4_qsa_attend_v3(
+                    d_q.ptr, nullptr, nullptr, kq_tail, vq_tail, nullptr, nullptr,
+                    d_sel_ids.ptr, tc.sel_cap, d_sel_cnt.ptr, nullptr, d_part.ptr, part_floats,
+                    p_hd, tc.n_head, tc.n_kv, tc.n_rows, p_scale, 0, st, d_qg.ptr, d_q8_only.ptr, total_len, &pfx);
+                CK(cudaStreamSynchronize(st));
+
+                if (!ok_ru || !ok_rg || !ok_cu || !ok_cg || !ok_cq) {
+                    std::fprintf(stderr, "FAIL: strided q4_qsa_attend_v3 2-seg returned false G=%d rows=%d\n",
+                                 tc.n_head / tc.n_kv, tc.n_rows);
+                    std::exit(1);
+                }
+                const auto ref_u = d_ref.download(out_n);
+                const float du = max_abs_diff(ref_u, d_cow.download(out_n));
+                const float dg = max_abs_diff(d_ref_g.download(out_n), d_cow_g.download(out_n));
+                const auto qr = d_q8_ref.download(q8_bytes);
+                const auto qc = d_q8_cow.download(q8_bytes);
+                const auto qo = d_q8_only.download(q8_bytes);
+                const bool q8_eq = (std::memcmp(qr.data(), qc.data(), q8_bytes) == 0) &&
+                                   (std::memcmp(qr.data(), qo.data(), q8_bytes) == 0);
+                if (du >= 1e-4f || dg >= 1e-4f || (dg == 0.0f && !q8_eq)) {
+                    std::fprintf(stderr,
+                                 "FAIL: strided q4_qsa_attend_v3 2-seg parity G=%d rows=%d raw=%.3e gated=%.3e q8=%d\n",
+                                 tc.n_head / tc.n_kv, tc.n_rows, du, dg, (int) q8_eq);
+                    std::exit(1);
+                }
+
+                // Also verify SIMT q4_qsa_attend 2-seg batch (m=32) & split-K (m=8) with strided q8_rs
+                // against tight contiguous SIMT q4_qsa_attend (same FP32 arithmetic -> <= 1e-5f).
+                if (tc.n_rows == 32 && tc.n_head == 16) {
+                    q4_qsa_v3_override(0);
+                    DevBuf<float> d_simt_ref(out_n);
+                    q4_qsa_attend(d_q.ptr, nullptr, nullptr, kq_ref, vq_ref,
+                                  d_sel_ids.ptr, tc.sel_cap, d_sel_cnt.ptr, d_simt_ref.ptr, d_part.ptr, part_floats,
+                                  p_hd, tc.n_head, tc.n_kv, tc.n_rows, p_scale, 0, st, nullptr);
+                    q4_qsa_attend(d_q.ptr, nullptr, nullptr, kq_tail, vq_tail,
+                                  d_sel_ids.ptr, tc.sel_cap, d_sel_cnt.ptr, d_simt.ptr, d_part.ptr, part_floats,
+                                  p_hd, tc.n_head, tc.n_kv, tc.n_rows, p_scale, 0, st, &pfx);
+                    CK(cudaStreamSynchronize(st));
+                    const float ds_batch = max_abs_diff(d_simt_ref.download(out_n), d_simt.download(out_n));
+
+                    const size_t out8 = (size_t) 8 * tc.n_head * p_hd;
+                    DevBuf<float> d_simt8_ref(out8), d_simt8(out8);
+                    q4_qsa_attend(d_q.ptr, nullptr, nullptr, kq_ref, vq_ref,
+                                  d_sel_ids.ptr, tc.sel_cap, d_sel_cnt.ptr, d_simt8_ref.ptr, d_part.ptr, part_floats,
+                                  p_hd, tc.n_head, tc.n_kv, 8, p_scale, 0, st, nullptr);
+                    q4_qsa_attend(d_q.ptr, nullptr, nullptr, kq_tail, vq_tail,
+                                  d_sel_ids.ptr, tc.sel_cap, d_sel_cnt.ptr, d_simt8.ptr, d_part.ptr, part_floats,
+                                  p_hd, tc.n_head, tc.n_kv, 8, p_scale, 0, st, &pfx);
+                    CK(cudaStreamSynchronize(st));
+                    const float ds_split = max_abs_diff(d_simt8_ref.download(out8), d_simt8.download(out8));
+                    q4_qsa_v3_override(1);
+                    if (ds_batch > 1e-5f || ds_split > 1e-5f) {
+                        std::fprintf(stderr, "FAIL: strided SIMT q4_qsa_attend 2-seg batch=%.3e split=%.3e\n",
+                                     ds_batch, ds_split);
+                        std::exit(1);
+                    }
+                }
+
+                const auto pfx_c_cur = pfx_c.download(pfx_c.count);
+                const auto pfx_s_cur = pfx_s.download(pfx_s.count);
+                if (std::memcmp(pfx_c_snap.data(), pfx_c_cur.data(), pfx_c_snap.size()) != 0 ||
+                    std::memcmp(pfx_s_snap.data(), pfx_s_cur.data(), pfx_s_snap.size() * sizeof(uint16_t)) != 0) {
+                    std::fprintf(stderr, "FAIL: strided V3 prefill mutated prefix slab\n");
+                    std::exit(1);
+                }
+                std::printf("  PASS CoW-2seg strided V3 prefill q8_rs=%zu G=%2d rows=%3d  raw=%.2e gated=%.2e q8=%d\n",
+                            q8_rs, tc.n_head / tc.n_kv, tc.n_rows, du, dg, (int) q8_eq);
+            }
+        }
+#endif
     }
 
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && defined(STRATA_POLY_HAS_KV_COW)

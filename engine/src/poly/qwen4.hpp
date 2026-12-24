@@ -500,6 +500,8 @@ private:
         int seg_idx = -1;
         int gdn_ro_idx = -1;
         int qsa_ro_idx = -1;
+        size_t slab_codes_off = 0;    ///< byte offset of k_codes inside kv_codes_slab_
+        size_t slab_scales_off = 0;   ///< uint16_t element offset of k_scales inside kv_scales_slab_
 #if defined(STRATA_POLY_HAS_KV_COW)
         size_t kc_buf_idx = SIZE_MAX;
         size_t ks_buf_idx = SIZE_MAX;
@@ -870,6 +872,10 @@ private:
     size_t kv_rs_ = 0;
     int8_t* kv_codes_slab_ = nullptr;    ///< the Q8_0 ring==0 slab of all layers' codes (kv_rs_ bytes a row)
     uint16_t* kv_scales_slab_ = nullptr; ///< its matching scales slab
+#if defined(STRATA_POLY_HAS_KV_COW)
+    size_t kv_codes_slab_buf_idx_ = SIZE_MAX;
+    size_t kv_scales_slab_buf_idx_ = SIZE_MAX;
+#endif
     size_t extra_bytes_ = 0;
     size_t ple_extra_off_ = 0;
     size_t ple_logical_off_ = 0;

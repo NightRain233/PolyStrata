@@ -546,7 +546,13 @@ bool Qwen4::supports_kv_cow_prefix() const {
     const bool q8_ok = codes_read() && opt_.kv_format == KvFmt::kQ8_0 && !nvfp4_kv();
     const bool nv4_ok = nvfp4_kv();
     if (!q8_ok && !nv4_ok) return false;
+#if defined(STRATA_GPU_METAL)
     if (kv_ring() != 0 || kv_rs_ != 0) return false;
+#else
+    if (kv_ring() != 0) return false;
+    if (kv_rs_ != 0 && !(q8_ok && kv_codes_slab_buf_idx_ != SIZE_MAX && kv_scales_slab_buf_idx_ != SIZE_MAX))
+        return false;
+#endif
     if (basinkv_on() || hostkv_on() || hostkv_planned()) return false;
     if (next_ || split_ || pass_) return false;
     if (win_ != 0) return false;
@@ -583,6 +589,22 @@ QsaKv2Seg Qwen4::kv2seg_of(int seq, const CacheSlot& S) const noexcept {
             seg.idx_pool = ip.pfx;
             seg.pfx_blocks = ip.pfx_blocks;
         }
+        return seg;
+    }
+    if (kv_rs_ > 0 && kv_codes_slab_buf_idx_ != SIZE_MAX && kv_scales_slab_buf_idx_ != SIZE_MAX) {
+        if (!S.k_codes || S.idx_pool_buf_idx == SIZE_MAX) return seg;
+        const auto cs = kv_cow_buf_view(seq, kv_codes_slab_buf_idx_);
+        const auto ss = kv_cow_buf_view(seq, kv_scales_slab_buf_idx_);
+        const auto ip = kv_cow_buf_view(seq, S.idx_pool_buf_idx);
+        if (!cs.pfx || !ss.pfx) return seg;
+        const size_t width = (size_t) n_kv_ * head_dim_;
+        seg.k.codes = (const int8_t*) cs.pfx + S.slab_codes_off;
+        seg.v.codes = seg.k.codes + width;
+        seg.k.scales = (const uint16_t*) ss.pfx + S.slab_scales_off;
+        seg.v.scales = seg.k.scales + width / 32;
+        seg.idx_pool = ip.pfx;
+        seg.pfx_len = cs.pfx_len;
+        seg.pfx_blocks = ip.pfx_blocks;
         return seg;
     }
     if (S.kc_buf_idx == SIZE_MAX || S.ks_buf_idx == SIZE_MAX ||
@@ -2770,18 +2792,28 @@ void Qwen4::alloc_caches() {
     kv_rs_ = 0;
     kv_codes_slab_ = nullptr;
     kv_scales_slab_ = nullptr;
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
-    if (opt_.kv_format == KvFmt::kQ8_0 && ring == 0
 #if defined(STRATA_POLY_HAS_KV_COW)
-        && !kv_cow_eligible_at_alloc()
+    kv_codes_slab_buf_idx_ = SIZE_MAX;
+    kv_scales_slab_buf_idx_ = SIZE_MAX;
 #endif
-    ) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    if (opt_.kv_format == KvFmt::kQ8_0 && ring == 0) {
         int attn_n = 0;
         for (const CacheSlot& S : slots_) attn_n += runs(S.il) && !blocks_[(size_t) S.il].gdn;
         kv_rs_ = size_t(attn_n) * 2 * width;
         if (kv_rs_) {
+#if defined(STRATA_POLY_HAS_KV_COW)
+            {
+                KvCowAllocGuard cow_guard(alloc_for_kv_cow_, kv_cow_eligible_at_alloc());
+                kv_codes_slab_buf_idx_ = kv_cow_next_buf_idx();
+                codes = (int8_t*) kv_alloc(kv_rs_, 1);
+                kv_scales_slab_buf_idx_ = kv_cow_next_buf_idx();
+                scales = (uint16_t*) kv_alloc(kv_rs_ / 32 * sizeof(uint16_t), 1);
+            }
+#else
             codes = (int8_t*) kv_alloc(kv_rs_, 1);
             scales = (uint16_t*) kv_alloc(kv_rs_ / 32 * sizeof(uint16_t), 1);
+#endif
             kv_codes_slab_ = codes;
             kv_scales_slab_ = scales;
         }
@@ -2895,6 +2927,14 @@ void Qwen4::alloc_caches() {
                 S.v_codes = codes + width;
                 S.k_scales = scales;
                 S.v_scales = scales + width / 32;
+                S.slab_codes_off = (size_t) (codes - kv_codes_slab_);
+                S.slab_scales_off = (size_t) (scales - kv_scales_slab_);
+#if defined(STRATA_POLY_HAS_KV_COW)
+                S.kc_buf_idx = SIZE_MAX;
+                S.ks_buf_idx = SIZE_MAX;
+                S.vc_buf_idx = SIZE_MAX;
+                S.vs_buf_idx = SIZE_MAX;
+#endif
                 codes += 2 * width;
                 scales += 2 * width / 32;
             } else if (nvfp4_kv()) {
@@ -7527,8 +7567,25 @@ void Qwen4::sync_seg_slots_table() {
                 dst.v_q8_shadow = (int8_t*) seq_buf(s, S.v_codes);
             } else if (opt_.kv_format == KvFmt::kQ8_0) {
 #if defined(STRATA_POLY_HAS_KV_COW)
-                if (S.kc_buf_idx != SIZE_MAX && S.ks_buf_idx != SIZE_MAX &&
-                    S.vc_buf_idx != SIZE_MAX && S.vs_buf_idx != SIZE_MAX) {
+                if (kv_rs_ > 0 && kv_codes_slab_buf_idx_ != SIZE_MAX && kv_scales_slab_buf_idx_ != SIZE_MAX) {
+                    const auto cs = kv_cow_buf_view(s, kv_codes_slab_buf_idx_);
+                    const auto ss = kv_cow_buf_view(s, kv_scales_slab_buf_idx_);
+                    const size_t width = (size_t) n_kv_ * head_dim_;
+                    if (cs.sfx && ss.sfx) {
+                        dst.k_primary = (uint8_t*) cs.sfx + S.slab_codes_off;
+                        dst.v_primary = (uint8_t*) cs.sfx + S.slab_codes_off + width;
+                        dst.k_aux = (uint16_t*) ss.sfx + S.slab_scales_off;
+                        dst.v_aux = (uint16_t*) ss.sfx + S.slab_scales_off + width / 32;
+                    }
+                    if (cs.pfx && ss.pfx) {
+                        dst.pfx_k_primary = (const uint8_t*) cs.pfx + S.slab_codes_off;
+                        dst.pfx_v_primary = (const uint8_t*) cs.pfx + S.slab_codes_off + width;
+                        dst.pfx_k_aux = (const uint16_t*) ss.pfx + S.slab_scales_off;
+                        dst.pfx_v_aux = (const uint16_t*) ss.pfx + S.slab_scales_off + width / 32;
+                    }
+                    dst.pfx_len = (cs.pfx && ss.pfx) ? cs.pfx_len : 0;
+                } else if (S.kc_buf_idx != SIZE_MAX && S.ks_buf_idx != SIZE_MAX &&
+                           S.vc_buf_idx != SIZE_MAX && S.vs_buf_idx != SIZE_MAX) {
                     const auto kc = kv_cow_buf_view(s, S.kc_buf_idx);
                     const auto ks = kv_cow_buf_view(s, S.ks_buf_idx);
                     const auto vc = kv_cow_buf_view(s, S.vc_buf_idx);
@@ -11417,7 +11474,15 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
         } else if (q8) {
 #if defined(STRATA_POLY_HAS_KV_COW)
             const int64_t pfx_len = seq_kv_cow_pfx_len(r.seq);
-            if (S.kc_buf_idx != SIZE_MAX) {
+            if (kv_rs_ > 0 && kv_codes_slab_buf_idx_ != SIZE_MAX && kv_scales_slab_buf_idx_ != SIZE_MAX) {
+                const auto cs = kv_cow_buf_view(r.seq, kv_codes_slab_buf_idx_);
+                const auto ss = kv_cow_buf_view(r.seq, kv_scales_slab_buf_idx_);
+                const size_t width = (size_t) n_kv_ * head_dim_;
+                kq = {cs.sfx ? ((const int8_t*) cs.sfx + S.slab_codes_off) : nullptr,
+                      ss.sfx ? ((const uint16_t*) ss.sfx + S.slab_scales_off) : nullptr, kv_rs_};
+                vq = {cs.sfx ? ((const int8_t*) cs.sfx + S.slab_codes_off + width) : nullptr,
+                      ss.sfx ? ((const uint16_t*) ss.sfx + S.slab_scales_off + width / 32) : nullptr, kv_rs_};
+            } else if (S.kc_buf_idx != SIZE_MAX) {
                 const auto kcv = kv_cow_buf_view(r.seq, S.kc_buf_idx);
                 const auto ksv = kv_cow_buf_view(r.seq, S.ks_buf_idx);
                 const auto vcv = kv_cow_buf_view(r.seq, S.vc_buf_idx);
@@ -16267,7 +16332,19 @@ void Qwen4::commit_ro_step_verify(const int* seqs, const int32_t* tokens, const 
                         it.k_q4 = seq_buf(s, S.k_q4);
                         it.v_q4 = seq_buf(s, S.v_q4);
                     } else if (opt_.kv_format == KvFmt::kQ8_0) {
-                        if (S.kc_buf_idx != SIZE_MAX) {
+#if defined(STRATA_POLY_HAS_KV_COW)
+                        if (kv_rs_ > 0 && kv_codes_slab_buf_idx_ != SIZE_MAX && kv_scales_slab_buf_idx_ != SIZE_MAX) {
+                            const auto cs = kv_cow_buf_view(s, kv_codes_slab_buf_idx_);
+                            const auto ss = kv_cow_buf_view(s, kv_scales_slab_buf_idx_);
+                            const size_t width = (size_t) n_kv_ * head_dim_;
+                            if (cs.sfx && ss.sfx) {
+                                it.k_primary = (uint8_t*) cs.sfx + S.slab_codes_off;
+                                it.v_primary = (uint8_t*) cs.sfx + S.slab_codes_off + width;
+                                it.k_aux = (uint16_t*) ss.sfx + S.slab_scales_off;
+                                it.v_aux = (uint16_t*) ss.sfx + S.slab_scales_off + width / 32;
+                            }
+                            it.pfx_len = cs.pfx_len;
+                        } else if (S.kc_buf_idx != SIZE_MAX) {
                             const auto kc = kv_cow_buf_view(s, S.kc_buf_idx);
                             const auto ks = kv_cow_buf_view(s, S.ks_buf_idx);
                             const auto vc = kv_cow_buf_view(s, S.vc_buf_idx);
@@ -16277,7 +16354,9 @@ void Qwen4::commit_ro_step_verify(const int* seqs, const int32_t* tokens, const 
                             it.k_aux = ks.sfx;
                             it.v_aux = vs.sfx;
                             it.pfx_len = kc.pfx_len;
-                        } else {
+                        } else
+#endif
+                        {
                             it.k_primary = seq_buf(s, S.k_codes);
                             it.v_primary = seq_buf(s, S.v_codes);
                             it.k_aux = seq_buf(s, S.k_scales);
@@ -18755,21 +18834,39 @@ bool Qwen4::on_zero_draft_gap_custom(int64_t from, int64_t to) {
 void Qwen4::on_zero_draft_gap(int64_t from, int64_t to) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     if (!kv_rs_ || !draft_) return;
+    int64_t pfx_len = 0;
+#if defined(STRATA_POLY_HAS_KV_COW)
+    pfx_len = seq_kv_cow_pfx_len(bound_);
+#endif
+    const int64_t eff_from = std::max<int64_t>(from, pfx_len);
+    int64_t eff_to = to;
     const size_t width = (size_t) n_kv_ * head_dim_;
     const size_t c_bytes = 2 * width;
     const size_t s_pitch = kv_rs_ / 32 * sizeof(uint16_t);
     const size_t s_bytes = 2 * (width / 32) * sizeof(uint16_t);
+#if defined(STRATA_POLY_HAS_KV_COW)
+    if (vmm_ && opt_.kv_grow && kv_codes_slab_buf_idx_ != SIZE_MAX && kv_scales_slab_buf_idx_ != SIZE_MAX) {
+        const auto cs = kv_cow_buf_view(bound_, kv_codes_slab_buf_idx_);
+        const auto ss = kv_cow_buf_view(bound_, kv_scales_slab_buf_idx_);
+        const int64_t mapped_rows = std::min<int64_t>(
+            (int64_t) (cs.sfx_cap / kv_rs_),
+            s_pitch ? (int64_t) (ss.sfx_cap / s_pitch) : 0);
+        eff_to = std::min<int64_t>(eff_to, pfx_len + mapped_rows);
+    }
+#endif
+    if (eff_to <= eff_from) return;
+    const int64_t sfx_from = eff_from - pfx_len;
     for (const CacheSlot& S : slots_) {
         if (S.il != n_layer_ || !runs(S.il) || blocks_[(size_t) S.il].gdn || !S.k_codes || !S.k_scales) continue;
 #if defined(STRATA_GPU_SYCL)
-        for (int64_t p = from; p < to; ++p) {
+        for (int64_t p = sfx_from; p < eff_to - pfx_len; ++p) {
             zero_vram(S.k_codes + (size_t) p * kv_rs_, c_bytes);
             zero_vram((uint8_t*) S.k_scales + (size_t) p * s_pitch, s_bytes);
         }
 #else
-        const size_t rows = (size_t) (to - from);
-        ck(cudaMemset2DAsync(S.k_codes + (size_t) from * kv_rs_, kv_rs_, 0, c_bytes, rows, cs(st_)), "zero draft gap");
-        ck(cudaMemset2DAsync((uint8_t*) S.k_scales + (size_t) from * s_pitch, s_pitch, 0, s_bytes, rows, cs(st_)),
+        const size_t rows = (size_t) (eff_to - eff_from);
+        ck(cudaMemset2DAsync(S.k_codes + (size_t) sfx_from * kv_rs_, kv_rs_, 0, c_bytes, rows, cs(st_)), "zero draft gap");
+        ck(cudaMemset2DAsync((uint8_t*) S.k_scales + (size_t) sfx_from * s_pitch, s_pitch, 0, s_bytes, rows, cs(st_)),
            "zero draft gap");
 #endif
     }
@@ -19792,7 +19889,7 @@ int Qwen4::clear_stale_kv_at_restore(int64_t pos) {
     const int ring = kv_ring();
     int64_t pfx_len = 0;
     int64_t pfx_blks = 0;
-#if defined(STRATA_GPU_METAL)
+#if defined(STRATA_POLY_HAS_KV_COW)
     if (ring == 0) {
         pfx_len = seq_kv_cow_pfx_len(bound_);
         pfx_blks = seq_kv_cow_pfx_blocks(bound_);
@@ -19800,7 +19897,7 @@ int Qwen4::clear_stale_kv_at_restore(int64_t pos) {
 #endif
     // A ring stores logical row r in physical cell r % ring.  sync_hot_ring() has just rewritten every cell
     // backed by the restored hot rows, so only cells [pos, ring) can still hold rows at/above pos; without a
-    // ring the rows are direct (or shifted by pfx_len when Metal KV CoW mounts a shared prefix).
+    // ring the rows are direct (or shifted by pfx_len when KV CoW mounts a shared prefix).
     // Host mirrors always hold all max_context logical rows.
     int64_t v0 = 0, v1 = 0;
     strata::core::kv_restore_device_row_span(pos, cap_rows, ring, pfx_len, v0, v1);
@@ -20400,18 +20497,18 @@ void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
         };
 #if defined(STRATA_POLY_HAS_KV_COW)
         const int64_t pfx_len = ring == 0 ? seq_kv_cow_pfx_len(bound_) : 0;
-        const auto save_2seg = [&](const void* pfx_p, const void* sfx_p, size_t width) {
+        const auto save_2seg = [&](const void* pfx_p, const void* sfx_p, size_t pitch, size_t width) {
             const int64_t end = first + n;
             if (first < pfx_len) {
                 const int64_t m1 = std::min<int64_t>(end, pfx_len) - first;
-                copy_rows_2d(dst, width, (const uint8_t*) pfx_p + (size_t) first * width, width, width,
+                copy_rows_2d(dst, width, (const uint8_t*) pfx_p + (size_t) first * pitch, pitch, width,
                              (size_t) m1, cudaMemcpyDeviceToHost, "save rows");
                 dst += (size_t) m1 * width;
             }
             if (end > pfx_len) {
                 const int64_t s0 = std::max<int64_t>(first, pfx_len) - pfx_len;
                 const int64_t m2 = end - std::max<int64_t>(first, pfx_len);
-                copy_rows_2d(dst, width, (const uint8_t*) sfx_p + (size_t) s0 * width, width, width,
+                copy_rows_2d(dst, width, (const uint8_t*) sfx_p + (size_t) s0 * pitch, pitch, width,
                              (size_t) m2, cudaMemcpyDeviceToHost, "save rows");
                 dst += (size_t) m2 * width;
             }
@@ -20419,16 +20516,35 @@ void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
 #endif
         for (const CacheSlot& B : slots_) {
 #if defined(STRATA_POLY_HAS_KV_COW)
+            if (pfx_len > 0 && kv_rs_ > 0 && kv_codes_slab_buf_idx_ != SIZE_MAX && kv_scales_slab_buf_idx_ != SIZE_MAX) {
+                if (!B.k_codes) continue;
+                const auto cs = kv_cow_buf_view(bound_, kv_codes_slab_buf_idx_);
+                const auto ss = kv_cow_buf_view(bound_, kv_scales_slab_buf_idx_);
+                if (!cs.pfx && !cs.sfx) continue;
+                const uint8_t* pfx_kc = cs.pfx ? (const uint8_t*) cs.pfx + B.slab_codes_off : nullptr;
+                const uint8_t* sfx_kc = cs.sfx ? (const uint8_t*) cs.sfx + B.slab_codes_off : nullptr;
+                const uint16_t* pfx_ks = ss.pfx ? (const uint16_t*) ss.pfx + B.slab_scales_off : nullptr;
+                const uint16_t* sfx_ks = ss.sfx ? (const uint16_t*) ss.sfx + B.slab_scales_off : nullptr;
+                const uint8_t* pfx_vc = pfx_kc ? pfx_kc + crow : nullptr;
+                const uint8_t* sfx_vc = sfx_kc ? sfx_kc + crow : nullptr;
+                const uint16_t* pfx_vs = pfx_ks ? pfx_ks + crow / 32 : nullptr;
+                const uint16_t* sfx_vs = sfx_ks ? sfx_ks + crow / 32 : nullptr;
+                save_2seg(pfx_kc, sfx_kc, pc, crow);
+                save_2seg(pfx_ks, sfx_ks, ps, srow);
+                save_2seg(pfx_vc, sfx_vc, pc, crow);
+                save_2seg(pfx_vs, sfx_vs, ps, srow);
+                continue;
+            }
             if (pfx_len > 0 && B.kc_buf_idx != SIZE_MAX) {
                 const auto kc = kv_cow_buf_view(bound_, B.kc_buf_idx);
                 const auto ks = kv_cow_buf_view(bound_, B.ks_buf_idx);
                 const auto vc = kv_cow_buf_view(bound_, B.vc_buf_idx);
                 const auto vs = kv_cow_buf_view(bound_, B.vs_buf_idx);
                 if (!kc.pfx && !kc.sfx) continue;
-                save_2seg(kc.pfx, kc.sfx, crow);
-                save_2seg(ks.pfx, ks.sfx, srow);
-                save_2seg(vc.pfx, vc.sfx, crow);
-                save_2seg(vs.pfx, vs.sfx, srow);
+                save_2seg(kc.pfx, kc.sfx, crow, crow);
+                save_2seg(ks.pfx, ks.sfx, srow, srow);
+                save_2seg(vc.pfx, vc.sfx, crow, crow);
+                save_2seg(vs.pfx, vs.sfx, srow, srow);
                 continue;
             }
 #endif
