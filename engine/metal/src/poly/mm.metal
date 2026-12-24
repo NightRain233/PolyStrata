@@ -201,6 +201,10 @@ struct GemmI8SplitKArgs {
     device void* p[6];   // x_i8, w_i8, x_scales, w_scales, y_f32, part_i32
     int m, n, k, sk;
 };
+struct GemmI8SplitKPairArgs {
+    device void* p[9];   // x_i8, w1_i8, w2_i8, xs, ws1, ws2, y1, y2, part_i32
+    int m, n1, n2, k, sk, pad;
+};
 
 template<typename Block, int QK, void Deq(device const Block*, short, thread float4x4&)>
 kernel void poly_dq_i8_k256(constant DqI8Args& a [[buffer(0)]],
@@ -825,6 +829,147 @@ kernel void poly_half_to_i8_row(constant HalfToI8Args& a [[buffer(0)]],
     }
 }
 
+kernel void poly_f32_to_i8_row(constant HalfToI8Args& a [[buffer(0)]],
+                               uint3 tg [[threadgroup_position_in_grid]],
+                               ushort tid [[thread_index_in_threadgroup]],
+                               ushort sg [[simdgroup_index_in_threadgroup]],
+                               ushort lane [[thread_index_in_simdgroup]],
+                               ushort nsg [[simdgroups_per_threadgroup]]) {
+    const ulong row = ulong(tg.x);
+    if (row >= ulong(a.rows)) return;
+    threadgroup float s_max[8];
+    device const float* src_row = static_cast<device const float*>(a.p[0]) + row * ulong(a.cols);
+    device int8_t* dst_row = static_cast<device int8_t*>(a.p[1]) + row * ulong(a.cols);
+    const uint stride = uint(nsg) * 512u;
+    if (uint(a.cols) <= stride) {
+        const uint k0 = uint(tid) * 16u;
+        float4 f0 = float4(0.0f), f1 = float4(0.0f), f2 = float4(0.0f), f3 = float4(0.0f);
+        float amax = 0.0f;
+        if (k0 < uint(a.cols)) {
+            device const float4* src = reinterpret_cast<device const float4*>(src_row + k0);
+            f0 = select(float4(0.0f), src[0], isfinite(src[0]));
+            f1 = select(float4(0.0f), src[1], isfinite(src[1]));
+            f2 = select(float4(0.0f), src[2], isfinite(src[2]));
+            f3 = select(float4(0.0f), src[3], isfinite(src[3]));
+            const float4 a4 = max(max(abs(f0), abs(f1)), max(abs(f2), abs(f3)));
+            amax = max(max(a4[0], a4[1]), max(a4[2], a4[3]));
+        }
+        amax = simd_max(amax);
+        if (lane == 0u) s_max[sg] = amax;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float m = (lane < nsg) ? s_max[lane] : 0.0f;
+            m = simd_max(m);
+            if (lane == 0u) s_max[0] = m;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float row_max = s_max[0];
+        if (tid == 0u) static_cast<device float*>(a.p[2])[row] = row_max * (1.0f / 127.0f);
+        float inv = (row_max > 0.0f) ? (127.0f / row_max) : 0.0f;
+        if (!isfinite(inv)) inv = 0.0f;
+        if (k0 < uint(a.cols)) {
+            const char4 q0 = char4(clamp(rint(f0 * inv), float4(-127.0f), float4(127.0f)));
+            const char4 q1 = char4(clamp(rint(f1 * inv), float4(-127.0f), float4(127.0f)));
+            const char4 q2 = char4(clamp(rint(f2 * inv), float4(-127.0f), float4(127.0f)));
+            const char4 q3 = char4(clamp(rint(f3 * inv), float4(-127.0f), float4(127.0f)));
+            *reinterpret_cast<device uint4*>(dst_row + k0) =
+                uint4(as_type<uint>(q0), as_type<uint>(q1), as_type<uint>(q2), as_type<uint>(q3));
+        }
+        return;
+    }
+    if (uint(a.cols) <= 2u * stride) {
+        const uint k0 = uint(tid) * 16u;
+        const uint k1 = k0 + stride;
+        float4 f0 = float4(0.0f), f1 = float4(0.0f), f2 = float4(0.0f), f3 = float4(0.0f);
+        float4 f4 = float4(0.0f), f5 = float4(0.0f), f6 = float4(0.0f), f7 = float4(0.0f);
+        float amax = 0.0f;
+        if (k0 < uint(a.cols)) {
+            device const float4* src = reinterpret_cast<device const float4*>(src_row + k0);
+            f0 = select(float4(0.0f), src[0], isfinite(src[0]));
+            f1 = select(float4(0.0f), src[1], isfinite(src[1]));
+            f2 = select(float4(0.0f), src[2], isfinite(src[2]));
+            f3 = select(float4(0.0f), src[3], isfinite(src[3]));
+            const float4 a4 = max(max(abs(f0), abs(f1)), max(abs(f2), abs(f3)));
+            amax = max(max(a4[0], a4[1]), max(a4[2], a4[3]));
+        }
+        if (k1 < uint(a.cols)) {
+            device const float4* src = reinterpret_cast<device const float4*>(src_row + k1);
+            f4 = select(float4(0.0f), src[0], isfinite(src[0]));
+            f5 = select(float4(0.0f), src[1], isfinite(src[1]));
+            f6 = select(float4(0.0f), src[2], isfinite(src[2]));
+            f7 = select(float4(0.0f), src[3], isfinite(src[3]));
+            const float4 a4 = max(max(abs(f4), abs(f5)), max(abs(f6), abs(f7)));
+            amax = max(amax, max(max(a4[0], a4[1]), max(a4[2], a4[3])));
+        }
+        amax = simd_max(amax);
+        if (lane == 0u) s_max[sg] = amax;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float m = (lane < nsg) ? s_max[lane] : 0.0f;
+            m = simd_max(m);
+            if (lane == 0u) s_max[0] = m;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float row_max = s_max[0];
+        if (tid == 0u) static_cast<device float*>(a.p[2])[row] = row_max * (1.0f / 127.0f);
+        float inv = (row_max > 0.0f) ? (127.0f / row_max) : 0.0f;
+        if (!isfinite(inv)) inv = 0.0f;
+        if (k0 < uint(a.cols)) {
+            const char4 q0 = char4(clamp(rint(f0 * inv), float4(-127.0f), float4(127.0f)));
+            const char4 q1 = char4(clamp(rint(f1 * inv), float4(-127.0f), float4(127.0f)));
+            const char4 q2 = char4(clamp(rint(f2 * inv), float4(-127.0f), float4(127.0f)));
+            const char4 q3 = char4(clamp(rint(f3 * inv), float4(-127.0f), float4(127.0f)));
+            *reinterpret_cast<device uint4*>(dst_row + k0) =
+                uint4(as_type<uint>(q0), as_type<uint>(q1), as_type<uint>(q2), as_type<uint>(q3));
+        }
+        if (k1 < uint(a.cols)) {
+            const char4 q4 = char4(clamp(rint(f4 * inv), float4(-127.0f), float4(127.0f)));
+            const char4 q5 = char4(clamp(rint(f5 * inv), float4(-127.0f), float4(127.0f)));
+            const char4 q6 = char4(clamp(rint(f6 * inv), float4(-127.0f), float4(127.0f)));
+            const char4 q7 = char4(clamp(rint(f7 * inv), float4(-127.0f), float4(127.0f)));
+            *reinterpret_cast<device uint4*>(dst_row + k1) =
+                uint4(as_type<uint>(q4), as_type<uint>(q5), as_type<uint>(q6), as_type<uint>(q7));
+        }
+        return;
+    }
+    float amax = 0.0f;
+    for (uint k = uint(tid) * 16u; k < uint(a.cols); k += stride) {
+        device const float4* src = reinterpret_cast<device const float4*>(src_row + k);
+        const float4 f0 = select(float4(0.0f), src[0], isfinite(src[0]));
+        const float4 f1 = select(float4(0.0f), src[1], isfinite(src[1]));
+        const float4 f2 = select(float4(0.0f), src[2], isfinite(src[2]));
+        const float4 f3 = select(float4(0.0f), src[3], isfinite(src[3]));
+        const float4 a4 = max(max(abs(f0), abs(f1)), max(abs(f2), abs(f3)));
+        amax = max(amax, max(max(a4[0], a4[1]), max(a4[2], a4[3])));
+    }
+    amax = simd_max(amax);
+    if (lane == 0u) s_max[sg] = amax;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float m = (lane < nsg) ? s_max[lane] : 0.0f;
+        m = simd_max(m);
+        if (lane == 0u) s_max[0] = m;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float row_max = s_max[0];
+    if (tid == 0u) static_cast<device float*>(a.p[2])[row] = row_max * (1.0f / 127.0f);
+    float inv = (row_max > 0.0f) ? (127.0f / row_max) : 0.0f;
+    if (!isfinite(inv)) inv = 0.0f;
+    for (uint k = uint(tid) * 16u; k < uint(a.cols); k += stride) {
+        device const float4* src = reinterpret_cast<device const float4*>(src_row + k);
+        const float4 f0 = select(float4(0.0f), src[0], isfinite(src[0]));
+        const float4 f1 = select(float4(0.0f), src[1], isfinite(src[1]));
+        const float4 f2 = select(float4(0.0f), src[2], isfinite(src[2]));
+        const float4 f3 = select(float4(0.0f), src[3], isfinite(src[3]));
+        const char4 q0 = char4(clamp(rint(f0 * inv), float4(-127.0f), float4(127.0f)));
+        const char4 q1 = char4(clamp(rint(f1 * inv), float4(-127.0f), float4(127.0f)));
+        const char4 q2 = char4(clamp(rint(f2 * inv), float4(-127.0f), float4(127.0f)));
+        const char4 q3 = char4(clamp(rint(f3 * inv), float4(-127.0f), float4(127.0f)));
+        *reinterpret_cast<device uint4*>(dst_row + k) =
+            uint4(as_type<uint>(q0), as_type<uint>(q1), as_type<uint>(q2), as_type<uint>(q3));
+    }
+}
+
 template<int SGM, int SGN>
 kernel void poly_gemm_i8_k256(constant GemmI8Args& a [[buffer(0)]],
                               uint3 tg [[threadgroup_position_in_grid]],
@@ -1058,6 +1203,36 @@ kernel void poly_gemm_i8_row_splitk(constant GemmI8SplitKArgs& a [[buffer(0)]],
     }
 }
 
+template<int TM, int TN, int SG>
+kernel void poly_gemm_i8_row_splitk_dyn(constant GemmI8SplitKArgs& a [[buffer(0)]],
+                                        uint3 tg [[threadgroup_position_in_grid]]) {
+    const int r0 = int(tg.y) * TM;
+    const int f0 = int(tg.x) * TN;
+    const int sp = int(tg.z);
+    if (r0 >= a.m || f0 >= a.n || sp >= a.sk) return;
+    const int total_blocks = a.k >> 8;
+    const int k_begin = ((total_blocks * sp) / a.sk) << 8;
+    const int k_end = ((total_blocks * (sp + 1)) / a.sk) << 8;
+    const int k_len = k_end - k_begin;
+    tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tA(
+        static_cast<device int8_t*>(a.p[0]) + ulong(k_begin),
+        dextents<int32_t, 2>(k_len, a.m),
+        array<int32_t, 2>{1, a.k});
+    tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tB(
+        static_cast<device int8_t*>(a.p[1]) + ulong(k_begin),
+        dextents<int32_t, 2>(k_len, a.n),
+        array<int32_t, 2>{1, a.k});
+    tensor<device int32_t, dextents<int32_t, 2>, tensor_inline> tPart(
+        static_cast<device int32_t*>(a.p[5]) + ulong(sp) * ulong(a.m) * ulong(a.n),
+        dextents<int32_t, 2>(a.n, a.m));
+    constexpr auto desc = matmul2d_descriptor(TM, TN, dynamic_length_v<int>, false, true, false);
+    matmul2d<desc, execution_simdgroups<SG>> op;
+    auto mA = tA.slice(0, r0);
+    auto mB = tB.slice(0, f0);
+    auto mPart = tPart.slice(f0, r0);
+    op.run(mA, mB, mPart);
+}
+
 kernel void poly_gemm_i8_splitk_reduce(constant GemmI8SplitKArgs& a [[buffer(0)]],
                                        uint3 tg [[threadgroup_position_in_grid]],
                                        ushort tid [[thread_index_in_threadgroup]]) {
@@ -1076,6 +1251,88 @@ kernel void poly_gemm_i8_splitk_reduce(constant GemmI8SplitKArgs& a [[buffer(0)]
     static_cast<device float*>(a.p[4])[off] = float(acc) * (As[r] * Bs[f]);
 }
 
+kernel void poly_gemm_i8_splitk_reduce_v4(constant GemmI8SplitKArgs& a [[buffer(0)]],
+                                          uint3 tg [[threadgroup_position_in_grid]],
+                                          ushort tid [[thread_index_in_threadgroup]]) {
+    const int f4 = int(tg.x) * 64 + int(tid & 63u);
+    const int r = int(tg.y) * 4 + int(tid >> 6u);
+    const int n4 = a.n >> 2;
+    if (r >= a.m || f4 >= n4) return;
+    const ulong off4 = ulong(r) * ulong(n4) + ulong(f4);
+    const ulong plane4 = ulong(a.m) * ulong(n4);
+    device const int4* part4 = reinterpret_cast<device const int4*>(a.p[5]);
+    int4 acc = int4(0);
+    for (int sp = 0; sp < a.sk; ++sp) {
+        acc += part4[ulong(sp) * plane4 + off4];
+    }
+    const float as_r = static_cast<device const float*>(a.p[2])[r];
+    const float4 bs4 = reinterpret_cast<device const float4*>(a.p[3])[f4];
+    reinterpret_cast<device float4*>(a.p[4])[off4] = float4(acc) * (as_r * bs4);
+}
+
+template<int TM, int TN, int SG>
+kernel void poly_gemm_i8_row_splitk_dyn_pair(constant GemmI8SplitKPairArgs& a [[buffer(0)]],
+                                             uint3 tg [[threadgroup_position_in_grid]]) {
+    const int r0 = int(tg.y) * TM;
+    const int f0 = int(tg.x) * TN;
+    const int sp = int(tg.z);
+    const int n_tot = a.n1 + a.n2;
+    if (r0 >= a.m || f0 >= n_tot || sp >= a.sk) return;
+    // Host guarantees a.n1 % TN == 0 so every tile lies cleanly inside w1 (f0 < a.n1) or w2 (f0 >= a.n1).
+    const bool second = (f0 >= a.n1);
+    const int b_n = second ? a.n2 : a.n1;
+    const int b_f0 = second ? (f0 - a.n1) : f0;
+    device int8_t* w_ptr = static_cast<device int8_t*>(second ? a.p[2] : a.p[1]);
+    const int total_blocks = a.k >> 8;
+    const int k_begin = ((total_blocks * sp) / a.sk) << 8;
+    const int k_end = ((total_blocks * (sp + 1)) / a.sk) << 8;
+    const int k_len = k_end - k_begin;
+    tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tA(
+        static_cast<device int8_t*>(a.p[0]) + ulong(k_begin),
+        dextents<int32_t, 2>(k_len, a.m),
+        array<int32_t, 2>{1, a.k});
+    tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tB(
+        w_ptr + ulong(k_begin),
+        dextents<int32_t, 2>(k_len, b_n),
+        array<int32_t, 2>{1, a.k});
+    tensor<device int32_t, dextents<int32_t, 2>, tensor_inline> tPart(
+        static_cast<device int32_t*>(a.p[8]) + ulong(sp) * ulong(a.m) * ulong(n_tot),
+        dextents<int32_t, 2>(n_tot, a.m));
+    constexpr auto desc = matmul2d_descriptor(TM, TN, dynamic_length_v<int>, false, true, false);
+    matmul2d<desc, execution_simdgroups<SG>> op;
+    auto mA = tA.slice(0, r0);
+    auto mB = tB.slice(0, b_f0);
+    auto mPart = tPart.slice(f0, r0);
+    op.run(mA, mB, mPart);
+}
+
+kernel void poly_gemm_i8_splitk_reduce_v4_pair(constant GemmI8SplitKPairArgs& a [[buffer(0)]],
+                                               uint3 tg [[threadgroup_position_in_grid]],
+                                               ushort tid [[thread_index_in_threadgroup]]) {
+    const int f4 = int(tg.x) * 64 + int(tid & 63u);
+    const int r = int(tg.y) * 4 + int(tid >> 6u);
+    const int n4_1 = a.n1 >> 2;
+    const int n4_2 = a.n2 >> 2;
+    const int n4_tot = n4_1 + n4_2;
+    if (r >= a.m || f4 >= n4_tot) return;
+    const ulong off4 = ulong(r) * ulong(n4_tot) + ulong(f4);
+    const ulong plane4 = ulong(a.m) * ulong(n4_tot);
+    device const int4* part4 = reinterpret_cast<device const int4*>(a.p[8]);
+    int4 acc = int4(0);
+    for (int sp = 0; sp < a.sk; ++sp) {
+        acc += part4[ulong(sp) * plane4 + off4];
+    }
+    const float as_r = static_cast<device const float*>(a.p[3])[r];
+    if (f4 < n4_1) {
+        const float4 bs4 = reinterpret_cast<device const float4*>(a.p[4])[f4];
+        reinterpret_cast<device float4*>(a.p[6])[ulong(r) * ulong(n4_1) + ulong(f4)] = float4(acc) * (as_r * bs4);
+    } else {
+        const int f4_2 = f4 - n4_1;
+        const float4 bs4 = reinterpret_cast<device const float4*>(a.p[5])[f4_2];
+        reinterpret_cast<device float4*>(a.p[7])[ulong(r) * ulong(n4_2) + ulong(f4_2)] = float4(acc) * (as_r * bs4);
+    }
+}
+
 template [[host_name("poly_gemm_i8_k256_64_64")]] kernel decltype(poly_gemm_i8_k256<2, 2>) poly_gemm_i8_k256<2, 2>;
 template [[host_name("poly_gemm_i8_k256_128_32")]] kernel decltype(poly_gemm_i8_k256<4, 1>) poly_gemm_i8_k256<4, 1>;
 template [[host_name("poly_gemm_i8_k256_32_128")]] kernel decltype(poly_gemm_i8_k256<1, 4>) poly_gemm_i8_k256<1, 4>;
@@ -1084,6 +1341,8 @@ template [[host_name("poly_gemm_i8_row_64_64_4")]] kernel decltype(poly_gemm_i8_
 template [[host_name("poly_gemm_i8_row_128_64_4")]] kernel decltype(poly_gemm_i8_row<128, 64, 4>) poly_gemm_i8_row<128, 64, 4>;
 template [[host_name("poly_gemm_i8_row_splitk_64_64_4")]] kernel decltype(poly_gemm_i8_row_splitk<64, 64, 4>) poly_gemm_i8_row_splitk<64, 64, 4>;
 template [[host_name("poly_gemm_i8_row_splitk_128_64_4")]] kernel decltype(poly_gemm_i8_row_splitk<128, 64, 4>) poly_gemm_i8_row_splitk<128, 64, 4>;
+template [[host_name("poly_gemm_i8_row_splitk_dyn_64_64_4")]] kernel decltype(poly_gemm_i8_row_splitk_dyn<64, 64, 4>) poly_gemm_i8_row_splitk_dyn<64, 64, 4>;
+template [[host_name("poly_gemm_i8_row_splitk_dyn_pair_64_64_4")]] kernel decltype(poly_gemm_i8_row_splitk_dyn_pair<64, 64, 4>) poly_gemm_i8_row_splitk_dyn_pair<64, 64, 4>;
 
 // poly_mm_<type>_<TM>_<TN>_<TK>_<SG>: TM rows of a matrix, TN outputs, TK values a step, SG SIMD groups.  Every type
 // has the default tile (64,64,64,4), its 32-row forms (32,64,64,4 and low-register 32,64,64,2), and smaller TK=32 /
