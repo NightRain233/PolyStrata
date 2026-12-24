@@ -7823,6 +7823,7 @@ void Engine::copy_seq(int from, int to) {
             }
             if (bytes) ck(cudaMemcpyAsync(bufs_[i].p, b.p, bytes, cudaMemcpyDeviceToDevice, cs(st_)), "copy_seq");
         }
+        on_before_copy_seq(from, to);
         ck(cudaMemcpyAsync(state_, state, state_dev_n_ * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)), "copy_seq");
         sync_st("copy_seq");
         pos_ = pos;
@@ -8014,6 +8015,7 @@ void Engine::copy_seq_many(int from, const std::vector<int>& dsts) {
             }
             if (bytes) ck(cudaMemcpyAsync(bufs_[i].p, b.p, bytes, cudaMemcpyDeviceToDevice, cs(st_)), "copy_seq_many");
         }
+        on_before_copy_seq(from, to);
         ck(cudaMemcpyAsync(state_, state, state_dev_n_ * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)), "copy_seq_many");
     }
     sync_st("copy_seq_many");
@@ -33430,7 +33432,7 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
         fill_batch_kv_at(kv_at_host.data(), R);
     }
 
-    const bool replay = opt_.graphs && can_record(R) && !opt_.dump && !prompt_scratch_;
+    const bool replay = opt_.graphs && can_record(R) && !opt_.dump && !prompt_scratch_ && !disable_step_windows_graph();
     finish_async_loan_return(false);
 #if defined(STRATA_GPU_METAL)
     const bool card_step = R == 32 && metal_step_moe_card();
@@ -36678,6 +36680,7 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
         ~WantsLogits() { flag = prev; }
     } wants_logits{eval_wants_logits_, eval_wants_logits_};
     eval_wants_logits_ = want_logits;
+    on_before_eval();
     if (n == 1 && want_logits && try_eval_full_graph(tokens, picks, keep_logits, use_topk)) return;
     if (opt_.prefill_cache_bias > 0.f && n >= moe_stage_min_rows()) sync_prefill_bias();
     full_graph_synced_ = false;
@@ -39333,6 +39336,7 @@ void Engine::burst_window(const int32_t* tokens, int t, bool picks,
     if (use_ro_burst) {
         burst_extra_.clear();
     } else {
+        on_before_burst_window();
         if (rec_dev_n_ > 0) {
             save_snap(snap_, state_, rec_dev_n_);
         }

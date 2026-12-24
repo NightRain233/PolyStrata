@@ -321,7 +321,11 @@ protected:
     bool try_bitplane_picks(const float* h, int rows, Likeliest* out) override;
 #endif
     void read_begins(const int32_t* tokens, int n) override;   // --ple-direct's prompt read-ahead
+    void on_before_copy_seq(int from, int to) override;
     void on_copy_seq(int from, int to) override;
+    bool disable_step_windows_graph() const override;
+    void on_before_eval() override;
+    void on_before_burst_window() override;
     void on_bind(int prev, int next) override;
     bool supports_cow_prefix() const override;
     uint64_t capture_cow_prefix(int64_t len) override;
@@ -1367,6 +1371,28 @@ private:
     std::vector<Q4GdnRoLayer> h_gdn_ro_;
 #if defined(STRATA_GPU_METAL)
     std::vector<Q4GdnRoSeqLayer> h_gdn_ro_seq_;
+    float* gdn_ro_buf_alt_ = nullptr;
+    size_t gdn_ro_buf_bytes_ = 0;
+    std::vector<Q4GdnRoLayer> h_gdn_ro_banks_[2];
+    int gdn_ro_bank_ = 0;
+    struct PendingGdnSeq {
+        bool pending = false;
+        int bank = -1;
+        int row_off = 0;
+        int n_keep = 0;
+        bool has_path = false;
+        uint64_t path_packed = 0;
+        uint64_t layer_mask = 0;
+    };
+    std::vector<PendingGdnSeq> gdn_pending_seqs_;
+    int gdn_bank_pending_count_[2] = {0, 0};
+    int gdn_pending_total_ = 0;
+    bool gdn_lazy_active() const noexcept;
+    void ensure_gdn_ro_pending_vec();
+    void ensure_gdn_ro_bank_alt();
+    void clear_pending_gdn_seq(int s) noexcept;
+    void flush_pending_gdn_commits(int only_bank = -1, int only_seq = -1);
+    void drop_pending_gdn_commits(int only_seq = -1) noexcept;
     bool ro_verify_seqs_active(int total_rows) const override;
     void commit_ro_verify_seqs(const int* seqs, const int* first, const int* keep, int n_seqs) override;
 #endif

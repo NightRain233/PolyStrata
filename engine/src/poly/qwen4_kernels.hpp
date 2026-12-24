@@ -866,6 +866,44 @@ void q4_gdn_commit_all_layers_seqs_path(const Q4GdnRoCommitPathItem* items, int 
                                         int s_dim, int v_heads, int k_heads, void* stream,
                                         bool state_bf16 = false);
 
+/// Opt-in gate for fused lazy GDN commit on Metal `step_windows()` (STRATA_METAL_GDN_LAZY_COMMIT, default OFF).
+/// Requires Apple10 and `host_ram_bytes >= 96 GiB`.
+bool metal_gdn_lazy_commit_enabled() noexcept;
+bool metal_gdn_lazy_commit_allowed(bool warn = false) noexcept;
+/// Test-only runtime override for STRATA_METAL_GDN_LAZY_COMMIT (-1 = env default, 0 = off, 1 = on).
+void metal_gdn_lazy_commit_set_override(int v) noexcept;
+
+/// Inline per-bank deferred GDN commit descriptor for `q4_gdn_decode_fused_ro_seqs_lazy`.
+/// Passed by value inside constant args (`setBytes`), so consecutive uncommitted layers never overwrite each other.
+/// When `n_keep[si] > 0`, commits `n_keep[si]` rows starting at `row_off[si]` (linear `0..n_keep[si]-1` when
+/// bit `si` of `has_path_mask` is 0, or `path_packed[si]` byte `step` in 0..7 when bit `si` is 1) into
+/// `segs.past[si]`/`segs.state[si]` before running the current read-only wave.
+struct Q4GdnRoLazyPrevBank {
+    const float* raw_qkv = nullptr;
+    const float* qkv = nullptr;
+    const float* alpha = nullptr;
+    const float* beta = nullptr;
+    uint64_t path_packed[Q4GdnRoSeqs::kMaxSeqs]{};
+    int32_t row_off[Q4GdnRoSeqs::kMaxSeqs]{};
+    uint64_t has_path_mask = 0;
+    uint8_t n_keep[Q4GdnRoSeqs::kMaxSeqs]{};
+};
+static_assert(sizeof(Q4GdnRoLazyPrevBank) == 872, "Q4GdnRoLazyPrevBank size mismatch");
+
+/// Multi-sequence read-only fused GDN verify with optional fused lazy commit of the previous wave.
+/// Commits `prev` for each segment `si` with `prev.n_keep[si] > 0` in-register into `segs.past[si]` and
+/// `segs.state[si]` (rounding BF16 state back to FP32 bit-exactly when `state_bf16 == true`), then runs the
+/// current read-only wave into `ro_raw_qkv`, `ro_qkv`, `ro_alpha`, `ro_beta`, `out`, and `out_xq`.
+/// Uses inline constant args (`setBytes`, 2528 B <= 4096 B) with zero staging ring. Throws `std::logic_error`
+/// if `stream` is capturing a Metal graph while any `prev.n_keep[si] > 0`.
+void q4_gdn_decode_fused_ro_seqs_lazy(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
+                                      const Q4GdnRoSeqs& segs, const Q4GdnRoLazyPrevBank& prev,
+                                      float* ro_raw_qkv, float* ro_qkv, float* ro_alpha, float* ro_beta,
+                                      const float* dt, const float* a_vec, const float* o_norm,
+                                      float* out, void* out_xq,
+                                      int s_dim, int v_heads, int k_heads, int total_rows,
+                                      float eps, void* stream, bool state_bf16 = false);
+
 /// Path-aware multi-sequence PLE history commit item (`path_packed` byte `step` in 0..7, `n_keep <= 8`).
 struct Q4PleCommitPathItem {
     float* hist;
