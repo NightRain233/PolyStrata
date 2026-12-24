@@ -246,6 +246,9 @@ public:
     bool context_slot(int slot, const float* taps_dev, int64_t n, int64_t pos0, std::string& err);
     /// Copy KV ring & epoch state from `from_slot` to `to_slot` (lazily allocating `to_slot` if > 0).
     bool copy_slot(int from_slot, int to_slot, std::string& err);
+    /// Batched variant of copy_slot(): when `src_empty == true`, resets owned `to_slots` (0 blits, 0 allocs);
+    /// otherwise allocates missing `to_slots`, enqueues all D2D copies on `cs`, and synchronizes once.
+    bool copy_slot_many(int from_slot, const std::vector<int>& to_slots, bool src_empty, std::string& err);
     /// Asynchronously enqueue `n` context rows into `slot`'s KV ring on `stream()` without syncing between slots
     /// or touching shared `h_meta` (uses per-slot device epoch + `ctx_batch` chunking).
     /// Call `flush_async()` once after enqueueing a wave; `context_wait()` / `draft_batch()` synchronizes before use.
@@ -299,6 +302,19 @@ public:
         err = "dflash2_poly: multi-slot batch draft not implemented on this backend";
         return false;
     }
+    bool copy_slot_many(int from_slot, const std::vector<int>& to_slots, bool src_empty, std::string& err) {
+        if (src_empty) {
+            for (int to : to_slots) {
+                if (to != from_slot) reset_slot(to);
+            }
+            return true;
+        }
+        for (int to : to_slots) {
+            if (to == from_slot) continue;
+            if (!copy_slot(from_slot, to, err)) return false;
+        }
+        return true;
+    }
     bool context_slot_async(int slot, const float* taps_dev, int64_t n, int64_t pos0, std::string& err) {
         return context_slot(slot, taps_dev, n, pos0, err);
     }
@@ -348,6 +364,19 @@ public:
     bool copy_slot(int, int, std::string& err) {
         err = "dflash2_poly: multi-slot batch draft not implemented on this backend";
         return false;
+    }
+    bool copy_slot_many(int from_slot, const std::vector<int>& to_slots, bool src_empty, std::string& err) {
+        if (src_empty) {
+            for (int to : to_slots) {
+                if (to != from_slot) reset_slot(to);
+            }
+            return true;
+        }
+        for (int to : to_slots) {
+            if (to == from_slot) continue;
+            if (!copy_slot(from_slot, to, err)) return false;
+        }
+        return true;
     }
     bool context_slot_async(int slot, const float* taps_dev, int64_t n, int64_t pos0, std::string& err) {
         return context_slot(slot, taps_dev, n, pos0, err);

@@ -1060,9 +1060,12 @@ bool q4_qsa_attend_v3_nvfp4_raw(const float* q, const uint8_t* k_nvfp4, const ui
 void set_qsa_prefill_v3_for_test(int mode) noexcept;
 void set_qsa_prefill_v3_fast_for_test(int mode) noexcept;
 void set_qsa_v3_cow_for_test(int mode) noexcept;
+void set_pack_head_cow_par_for_test(int mode) noexcept;
 bool q4_qsa_prefill_v3_enabled() noexcept;
 bool q4_qsa_prefill_v3_fast_enabled() noexcept;
 bool q4_qsa_v3_cow_enabled() noexcept;
+bool q4_pack_head_cow_par_enabled() noexcept;
+int q4_pack_head_cow_par_max_calls() noexcept;
 bool qsa_score_v4_enabled() noexcept;
 void set_qsa_score_v4_for_test(int mode) noexcept;
 size_t q4_qsa_mpp_store_bytes() noexcept;
@@ -1214,17 +1217,28 @@ void q4_qsa_attend_nvfp4_v3_pack_q(const float* q, void* qh,
                                    int dim, int n_head, int n_kv, int rows, void* stream);
 
 /// Phase 2 of two-phase parallel V3 NVFP4 QSA attention: attends over NVFP4 KV using pre-packed `qh`.
+/// Supports optional 2-segment CoW prefix (`pfx != nullptr && pfx->pfx_len > 0`).
 void q4_qsa_attend_nvfp4_v3_run_packed(const void* qh, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
                                        const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                                        float* out, int dim, int n_head, int n_kv, int rows,
-                                       float scale, int ring, void* stream);
+                                       float scale, int ring, void* stream,
+                                       const QsaKv2Seg* pfx = nullptr);
+
+/// Returns true iff `q4_qsa_score` / `q4_qsa_score_f16` on Metal is guaranteed to take a single-dispatch,
+/// zero-shared-scratch kernel (never touching `qsa_mpp_k_store()`), making it safe in `ParallelScope`.
+bool q4_qsa_score_pool_is_single_dispatch(int rows, int max_blocks, bool has_pfx, bool fp16_pool) noexcept;
 #else
 inline bool q4_qsa_attend_nvfp4_is_single_dispatch(int, int, int, int, bool) noexcept { return false; }
 inline bool q4_qsa_attend_nvfp4_v3_can_par(int, int, int, int, bool) noexcept { return false; }
 inline void q4_qsa_attend_nvfp4_v3_pack_q(const float*, void*, int, int, int, int, void*) noexcept {}
 inline void q4_qsa_attend_nvfp4_v3_run_packed(const void*, const uint8_t*, const uint8_t*,
                                               const int32_t*, int, const int32_t*,
-                                              float*, int, int, int, int, float, int, void*) noexcept {}
+                                              float*, int, int, int, int, float, int, void*
+#if defined(STRATA_POLY_HAS_KV_COW)
+                                              , const QsaKv2Seg* = nullptr
+#endif
+                                              ) noexcept {}
+inline bool q4_qsa_score_pool_is_single_dispatch(int, int, bool, bool) noexcept { return false; }
 #endif
 
 /// For tests: false forces q4_qsa_attend_nvfp4() (and on Metal, q4_attend_nvfp4()) to take the fused SIMT batch

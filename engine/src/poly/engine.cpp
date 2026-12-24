@@ -7226,6 +7226,14 @@ bool Engine::metal_copy_seq_batch_enabled() noexcept {
 #endif
 }
 
+bool Engine::metal_copy_seq_df2_batch_enabled() noexcept {
+#if defined(STRATA_GPU_METAL)
+    return metal_detail::parse_optional_bool_env("STRATA_METAL_COPY_SEQ_DF2_BATCH") == 1;
+#else
+    return false;
+#endif
+}
+
 double Engine::default_dcut_min_slope() const noexcept {
 #if defined(STRATA_GPU_METAL)
     return solo_df2_chain_tuned() ? 0.05 : 0.16;
@@ -7269,7 +7277,8 @@ float Engine::effective_dflash2_conf_cut() const noexcept {
 
 void Engine::copy_seq_many(int from, const std::vector<int>& dsts) {
     if (dsts.empty()) return;
-    if (!metal_copy_seq_batch_enabled() || dsts.size() <= 1 || next_ != nullptr || basinkv_paged()) {
+    if ((!metal_copy_seq_batch_enabled() && !metal_copy_seq_df2_batch_enabled()) ||
+        dsts.size() <= 1 || next_ != nullptr || basinkv_paged()) {
         for (int to : dsts) copy_seq(from, to);
         return;
     }
@@ -7374,17 +7383,36 @@ void Engine::copy_seq_many(int from, const std::vector<int>& dsts) {
 
     // Pass 3: Finalize host metadata and architecture hooks for every destination.
     bool any_healed = false;
-    for (int to : clean_dsts) {
-        hold(to);
-        pos_ = pos;
-        draft_pos_ = draft_pos;
-        images_ = images;
-        ++images_set_;
-        ahead_pos_ = -1;
-        on_copy_seq(from, to);
-        if (draft_ && draft_pos_ < pos_) {
-            heal_draft_gap();
-            any_healed = true;
+    if (metal_copy_seq_df2_batch_enabled()) {
+        for (int to : clean_dsts) {
+            hold(to);
+            pos_ = pos;
+            draft_pos_ = draft_pos;
+            images_ = images;
+            ++images_set_;
+            ahead_pos_ = -1;
+        }
+        on_copy_seq_many(from, clean_dsts);
+        for (int to : clean_dsts) {
+            hold(to);
+            if (draft_ && draft_pos_ < pos_) {
+                heal_draft_gap();
+                any_healed = true;
+            }
+        }
+    } else {
+        for (int to : clean_dsts) {
+            hold(to);
+            pos_ = pos;
+            draft_pos_ = draft_pos;
+            images_ = images;
+            ++images_set_;
+            ahead_pos_ = -1;
+            on_copy_seq(from, to);
+            if (draft_ && draft_pos_ < pos_) {
+                heal_draft_gap();
+                any_healed = true;
+            }
         }
     }
     if (any_healed) sync_st("copy_seq_many");

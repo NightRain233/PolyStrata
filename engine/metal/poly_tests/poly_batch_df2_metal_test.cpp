@@ -3180,6 +3180,316 @@ int test_dflash2_step_r64_batch16(const std::string& model_dir) {
     return bad;
 }
 
+int test_dflash2_copy_slot_many_parity(const std::string& model_dir) {
+    using p::DFlash2Drafter;
+    ScopedEnv batch_env("STRATA_METAL_COPY_SEQ_DF2_BATCH", "1");
+    ScopedEnv kv1("STRATA_POLY_DF2_KV_FP16", "1");
+    ScopedEnv ab1("STRATA_METAL_DF2_ATTN_BATCH", "1");
+
+    constexpr int N = 512, V = 256, TAP_N = 2 * N;
+    constexpr int kSlots = 8;
+    auto h_embed = rand_f32(size_t(V) * N, 9101u, 0.4f);
+    auto h_head = rand_f32(size_t(V) * N, 9102u, 0.3f);
+    Buffer d_embed(h_embed), d_head(h_head);
+
+    auto setup = [&](DFlash2Drafter& d) -> bool {
+        DFlash2Drafter::LoadOptions opts;
+        opts.quant = DFlash2Drafter::WeightQuant::kBF16;
+        std::string err;
+        if (!d.load(model_dir, 0, err, opts)) {
+            std::printf("FAIL copy_slot_many load: %s\n", err.c_str());
+            return false;
+        }
+        return d.bind_device_embed(d_embed.ptr, p::kTypeF32, V, err) &&
+               d.bind_head(d_head.ptr, p::kTypeF32, V, {}, err) &&
+               d.prepare(nullptr, err);
+    };
+
+    int bad = 0;
+    std::string err;
+
+    // 1) Warm copy_slot_many(0, {1..7}, src_empty=false) vs per-slot copy_slot(0, i)
+    {
+        DFlash2Drafter d_many, d_ref;
+        if (!setup(d_many) || !setup(d_ref)) return 1;
+        const int nd = d_many.block_size() - 1;
+        auto h_seed = rand_f32(size_t(12) * TAP_N, 9110u, 0.5f);
+        Buffer d_seed(h_seed);
+        if (!d_many.context_slot(0, d_seed.as(), 12, 0, err) ||
+            !d_ref.context_slot(0, d_seed.as(), 12, 0, err)) {
+            std::printf("FAIL copy_slot_many(warm) seed0: %s\n", err.c_str());
+            return 1;
+        }
+        std::vector<int> dsts = {1, 2, 3, 4, 5, 6, 7};
+        if (!d_many.copy_slot_many(0, dsts, /*src_empty=*/false, err)) {
+            std::printf("FAIL copy_slot_many(warm): %s\n", err.c_str());
+            return 1;
+        }
+        for (int to : dsts) {
+            if (!d_ref.copy_slot(0, to, err)) {
+                std::printf("FAIL copy_slot_many(warm) ref copy_slot(%d): %s\n", to, err.c_str());
+                return 1;
+            }
+        }
+        float* land_m = d_many.batch_landing(err);
+        float* land_r = d_ref.batch_landing(err);
+        if (!land_m || !land_r) return 1;
+        auto h_new = rand_f32(size_t(kSlots * 3) * TAP_N, 9120u, 0.45f);
+        ck(g::memcpy_sync(land_m, h_new.data(), h_new.size() * sizeof(float), g::kHostToDevice));
+        ck(g::memcpy_sync(land_r, h_new.data(), h_new.size() * sizeof(float), g::kHostToDevice));
+        DFlash2Drafter::BatchSlotReq reqs[kSlots]{};
+        for (int i = 0; i < kSlots; ++i) {
+            reqs[i] = {i, i * 3, 3, 12, 17 + i * 19};
+        }
+        std::vector<int32_t> tm(size_t(kSlots * nd), -1), tr(size_t(kSlots * nd), -1);
+        std::vector<float> pm(size_t(kSlots * nd), -1.0f), pr(size_t(kSlots * nd), -1.0f);
+        if (!d_many.draft_batch(land_m, reqs, kSlots, tm.data(), pm.data(), nd, err) ||
+            !d_ref.draft_batch(land_r, reqs, kSlots, tr.data(), pr.data(), nd, err)) {
+            std::printf("FAIL copy_slot_many(warm) draft_batch: %s\n", err.c_str());
+            return 1;
+        }
+        int tok_mm = 0;
+        float max_perr = 0.0f;
+        for (size_t i = 0; i < tm.size(); ++i) {
+            if (tm[i] != tr[i]) ++tok_mm;
+            max_perr = std::max(max_perr, std::fabs(pm[i] - pr[i]));
+        }
+        if (tok_mm > 0 || max_perr > 1e-5f) ++bad;
+        std::printf("[%s] DFlash2 copy_slot_many(warm, 7 dsts): tok_mm=%d max_perr=%.2e\n",
+                    (tok_mm == 0 && max_perr <= 1e-5f) ? "PASS" : "FAIL", tok_mm, max_perr);
+    }
+
+    // 2) Empty copy_slot_many(0, {1..6}, src_empty=true): invalidates owned slots 1..3, skips alloc for unowned 4..6
+    {
+        DFlash2Drafter d_many, d_ref;
+        if (!setup(d_many) || !setup(d_ref)) return 1;
+        const int nd = d_many.block_size() - 1;
+        // Pre-populate stale context into slots 1..3 ONLY (leaving 4..6 unowned!)
+        auto h_stale = rand_f32(size_t(16) * TAP_N, 9130u, 0.9f);
+        Buffer d_stale(h_stale);
+        for (int s_id : {1, 2, 3}) {
+            if (!d_many.context_slot(s_id, d_stale.as(), 16, 0, err) ||
+                !d_ref.context_slot(s_id, d_stale.as(), 16, 0, err)) {
+                std::printf("FAIL copy_slot_many(empty) stale slot %d: %s\n", s_id, err.c_str());
+                return 1;
+            }
+        }
+        const uint64_t vram_before_empty = d_many.vram_bytes();
+        std::vector<int> dsts = {1, 2, 3, 4, 5, 6};
+        if (!d_many.copy_slot_many(0, dsts, /*src_empty=*/true, err)) {
+            std::printf("FAIL copy_slot_many(empty): %s\n", err.c_str());
+            return 1;
+        }
+        const uint64_t vram_after_empty = d_many.vram_bytes();
+        if (vram_after_empty != vram_before_empty) {
+            std::printf("FAIL copy_slot_many(empty) allocated VRAM (%llu -> %llu) for unowned slots!\n",
+                        (unsigned long long) vram_before_empty, (unsigned long long) vram_after_empty);
+            ++bad;
+        }
+        for (int to : dsts) d_ref.reset_slot(to);
+
+        // Ingest fresh context at pos0=12 into slots 1..6 via context_slot_async:
+        // d_many runs with STRATA_METAL_COPY_SEQ_DF2_BATCH=1 (fast ensure_slot), d_ref with =0 (legacy ensure_slot).
+        std::vector<std::unique_ptr<Buffer>> d_fresh;
+        for (int idx = 0; idx < 6; ++idx) {
+            const int s_id = idx + 1;
+            auto h_fr = rand_f32(size_t(6) * TAP_N, 9140u + uint32_t(idx), 0.35f);
+            d_fresh.push_back(std::make_unique<Buffer>(h_fr));
+            setenv("STRATA_METAL_COPY_SEQ_DF2_BATCH", "1", 1);
+            const bool ok_m = d_many.context_slot_async(s_id, d_fresh.back()->as(), 6, 12, err);
+            setenv("STRATA_METAL_COPY_SEQ_DF2_BATCH", "0", 1);
+            const bool ok_r = d_ref.context_slot_async(s_id, d_fresh.back()->as(), 6, 12, err);
+            setenv("STRATA_METAL_COPY_SEQ_DF2_BATCH", "1", 1);
+            if (!ok_m || !ok_r) {
+                std::printf("FAIL copy_slot_many(empty) context_slot_async(%d): %s\n", s_id, err.c_str());
+                return 1;
+            }
+        }
+        d_many.flush_async();
+        d_ref.flush_async();
+
+        float* land_m = d_many.batch_landing(err);
+        float* land_r = d_ref.batch_landing(err);
+        if (!land_m || !land_r) return 1;
+        DFlash2Drafter::BatchSlotReq reqs[6]{};
+        for (int idx = 0; idx < 6; ++idx) {
+            reqs[idx] = {idx + 1, 0, 0, 18, 23 + idx * 17};
+        }
+        std::vector<int32_t> tm(size_t(6 * nd), -1), tr(size_t(6 * nd), -1);
+        std::vector<float> pm(size_t(6 * nd), -1.0f), pr(size_t(6 * nd), -1.0f);
+        if (!d_many.draft_batch(land_m, reqs, 6, tm.data(), pm.data(), nd, err) ||
+            !d_ref.draft_batch(land_r, reqs, 6, tr.data(), pr.data(), nd, err)) {
+            std::printf("FAIL copy_slot_many(empty) draft_batch: %s\n", err.c_str());
+            return 1;
+        }
+        int tok_mm = 0;
+        float max_perr = 0.0f;
+        for (size_t i = 0; i < tm.size(); ++i) {
+            if (tm[i] != tr[i]) ++tok_mm;
+            max_perr = std::max(max_perr, std::fabs(pm[i] - pr[i]));
+        }
+        if (tok_mm > 0 || max_perr > 1e-5f) ++bad;
+        std::printf("[%s] DFlash2 copy_slot_many(empty, 3 owned + 3 unowned + fast ensure_slot): "
+                    "tok_mm=%d max_perr=%.2e vram_delta=%lld\n",
+                    (tok_mm == 0 && max_perr <= 1e-5f && vram_after_empty == vram_before_empty) ? "PASS" : "FAIL",
+                    tok_mm, max_perr, (long long) (vram_after_empty - vram_before_empty));
+    }
+
+    // 3) Regression test (Finding #1): from > 0 with bumped epoch copied to to == 0, then invalidated via src_empty=true / reset_slot(0)
+    {
+        DFlash2Drafter d_many, d_single, d_ref;
+        if (!setup(d_many) || !setup(d_single) || !setup(d_ref)) return 1;
+        const int nd = d_many.block_size() - 1;
+        auto h_init = rand_f32(size_t(2) * TAP_N, 9150u, 0.25f);
+        auto h_stale = rand_f32(size_t(12) * TAP_N, 9151u, 1.2f);
+        auto h_fresh = rand_f32(size_t(6) * TAP_N, 9152u, 0.4f);
+        Buffer d_init(h_init), d_stale(h_stale), d_fresh(h_fresh);
+
+        // Allocate slot 1 and bump its epoch twice (0 -> 1 -> 2 > initial max_epoch=1), then stamp stale KV into slot 1.
+        for (DFlash2Drafter* dp : {&d_many, &d_single}) {
+            if (!dp->context_slot(1, d_init.as(), 2, 0, err)) {
+                std::printf("FAIL copy_slot_many(to==0 epoch) init slot 1: %s\n", err.c_str());
+                return 1;
+            }
+            dp->reset_slot(1);
+            dp->reset_slot(1);
+            if (!dp->context_slot(1, d_stale.as(), 12, 0, err)) {
+                std::printf("FAIL copy_slot_many(to==0 epoch) stale slot 1: %s\n", err.c_str());
+                return 1;
+            }
+        }
+        if (!d_many.copy_slot_many(1, {0}, /*src_empty=*/false, err) ||
+            !d_many.copy_slot_many(2, {0}, /*src_empty=*/true, err)) {
+            std::printf("FAIL copy_slot_many(to==0 epoch) d_many: %s\n", err.c_str());
+            return 1;
+        }
+        if (!d_single.copy_slot(1, 0, err)) {
+            std::printf("FAIL copy_slot_many(to==0 epoch) d_single copy_slot: %s\n", err.c_str());
+            return 1;
+        }
+        d_single.reset_slot(0);
+        d_ref.reset_slot(0);
+
+        // Ingest fresh context at pos0=12 into slot 0 on all three; if slot 0 collided with stale epoch 2,
+        // attention will read stale pos 0..11 KV and diverge sharply from clean d_ref.
+        if (!d_many.context_slot(0, d_fresh.as(), 6, 12, err) ||
+            !d_single.context_slot(0, d_fresh.as(), 6, 12, err) ||
+            !d_ref.context_slot(0, d_fresh.as(), 6, 12, err)) {
+            std::printf("FAIL copy_slot_many(to==0 epoch) fresh slot 0: %s\n", err.c_str());
+            return 1;
+        }
+        std::vector<int32_t> tm(size_t(nd), -1), ts(size_t(nd), -1), tr(size_t(nd), -1);
+        std::vector<float> pm(size_t(nd), -1.0f), ps(size_t(nd), -1.0f), pr(size_t(nd), -1.0f);
+        if (!d_many.draft_slot(0, nullptr, 0, 18, 41, tm.data(), pm.data(), err) ||
+            !d_single.draft_slot(0, nullptr, 0, 18, 41, ts.data(), ps.data(), err) ||
+            !d_ref.draft_slot(0, nullptr, 0, 18, 41, tr.data(), pr.data(), err)) {
+            std::printf("FAIL copy_slot_many(to==0 epoch) draft_slot(0): %s\n", err.c_str());
+            return 1;
+        }
+        int tok_mm = 0;
+        float max_perr = 0.0f;
+        for (int i = 0; i < nd; ++i) {
+            if (tm[size_t(i)] != tr[size_t(i)] || ts[size_t(i)] != tr[size_t(i)]) ++tok_mm;
+            max_perr = std::max(max_perr, std::fabs(pm[size_t(i)] - pr[size_t(i)]));
+            max_perr = std::max(max_perr, std::fabs(ps[size_t(i)] - pr[size_t(i)]));
+        }
+        if (tok_mm > 0 || max_perr > 1e-5f) ++bad;
+        std::printf("[%s] DFlash2 copy_slot/copy_slot_many(to==0 bumped epoch collision check): "
+                    "tok_mm=%d max_perr=%.2e\n",
+                    (tok_mm == 0 && max_perr <= 1e-5f) ? "PASS" : "FAIL", tok_mm, max_perr);
+    }
+
+    // 4) Regression test (Finding #2): multi-slot rings (init_slot_rings(4), n_rings > 1) copy_slot_many(1, {0, 2})
+    {
+        DFlash2Drafter d_many, d_ref;
+        if (!setup(d_many) || !setup(d_ref)) return 1;
+        if (!d_many.init_slot_rings(4, err) || !d_ref.init_slot_rings(4, err)) {
+            std::printf("FAIL copy_slot_many(n_rings=4) init_slot_rings: %s\n", err.c_str());
+            return 1;
+        }
+        const int nd = d_many.block_size() - 1;
+        auto h_seed = rand_f32(size_t(12) * TAP_N, 9160u, 0.5f);
+        auto h_step = rand_f32(size_t(3 * 2) * TAP_N, 9161u, 0.4f);
+        Buffer d_seed(h_seed), d_step(h_step);
+
+        if (!d_many.context_slot(1, d_seed.as(), 12, 0, err) ||
+            !d_ref.context_slot(1, d_seed.as(), 12, 0, err)) {
+            std::printf("FAIL copy_slot_many(n_rings=4) seed slot 1: %s\n", err.c_str());
+            return 1;
+        }
+        if (!d_many.copy_slot_many(1, {0, 2}, /*src_empty=*/false, err)) {
+            std::printf("FAIL copy_slot_many(n_rings=4) warm: %s\n", err.c_str());
+            return 1;
+        }
+        if (!d_ref.copy_slot(1, 0, err) || !d_ref.copy_slot(1, 2, err)) {
+            std::printf("FAIL copy_slot_many(n_rings=4) ref copy_slot: %s\n", err.c_str());
+            return 1;
+        }
+        std::vector<int32_t> dm(size_t(3 * nd), -1), dr(size_t(3 * nd), -1);
+        std::vector<float> pm(size_t(3 * nd), -1.0f), pr(size_t(3 * nd), -1.0f);
+        DFlash2Drafter::SlotDraftItem im[3]{}, ir[3]{};
+        for (int s_id = 0; s_id < 3; ++s_id) {
+            const float* tp = d_step.as() + size_t(s_id * 2) * size_t(TAP_N);
+            im[s_id] = {s_id, tp, 2, 12, 31 + s_id * 13, dm.data() + size_t(s_id * nd), pm.data() + size_t(s_id * nd)};
+            ir[s_id] = {s_id, tp, 2, 12, 31 + s_id * 13, dr.data() + size_t(s_id * nd), pr.data() + size_t(s_id * nd)};
+        }
+        if (!d_many.draft_slots(im, 3, nd, err) || !d_ref.draft_slots(ir, 3, nd, err)) {
+            std::printf("FAIL copy_slot_many(n_rings=4) draft_slots warm: %s\n", err.c_str());
+            return 1;
+        }
+        int tok_mm = 0;
+        float max_perr = 0.0f;
+        for (size_t i = 0; i < dm.size(); ++i) {
+            if (dm[i] != dr[i]) ++tok_mm;
+            max_perr = std::max(max_perr, std::fabs(pm[i] - pr[i]));
+        }
+
+        // Also check slot 0 via single-slot draft_slot(0) (validates d_slot_epochs[0] / impl_->epoch sync)
+        std::vector<int32_t> d0m(size_t(nd), -1), d0r(size_t(nd), -1);
+        std::vector<float> p0m(size_t(nd), -1.0f), p0r(size_t(nd), -1.0f);
+        if (!d_many.draft_slot(0, nullptr, 0, 14, 57, d0m.data(), p0m.data(), err) ||
+            !d_ref.draft_slot(0, nullptr, 0, 14, 57, d0r.data(), p0r.data(), err)) {
+            std::printf("FAIL copy_slot_many(n_rings=4) draft_slot(0): %s\n", err.c_str());
+            return 1;
+        }
+        for (int i = 0; i < nd; ++i) {
+            if (d0m[size_t(i)] != d0r[size_t(i)]) ++tok_mm;
+            max_perr = std::max(max_perr, std::fabs(p0m[size_t(i)] - p0r[size_t(i)]));
+        }
+
+        // And validate empty invalidation on n_rings > 1
+        if (!d_many.copy_slot_many(3, {0, 2}, /*src_empty=*/true, err)) {
+            std::printf("FAIL copy_slot_many(n_rings=4) empty: %s\n", err.c_str());
+            return 1;
+        }
+        d_ref.reset_slot(0);
+        d_ref.reset_slot(2);
+        auto h_fr = rand_f32(size_t(2 * 3) * TAP_N, 9162u, 0.35f);
+        Buffer d_fr(h_fr);
+        DFlash2Drafter::SlotDraftItem em[2]{}, er[2]{};
+        const int eslots[2] = {0, 2};
+        for (int k = 0; k < 2; ++k) {
+            const float* tp = d_fr.as() + size_t(k * 3) * size_t(TAP_N);
+            em[k] = {eslots[k], tp, 3, 14, 67 + k * 11, dm.data() + size_t(k * nd), pm.data() + size_t(k * nd)};
+            er[k] = {eslots[k], tp, 3, 14, 67 + k * 11, dr.data() + size_t(k * nd), pr.data() + size_t(k * nd)};
+        }
+        if (!d_many.draft_slots(em, 2, nd, err) || !d_ref.draft_slots(er, 2, nd, err)) {
+            std::printf("FAIL copy_slot_many(n_rings=4) draft_slots empty: %s\n", err.c_str());
+            return 1;
+        }
+        for (int i = 0; i < 2 * nd; ++i) {
+            if (dm[size_t(i)] != dr[size_t(i)]) ++tok_mm;
+            max_perr = std::max(max_perr, std::fabs(pm[size_t(i)] - pr[size_t(i)]));
+        }
+        if (tok_mm > 0 || max_perr > 1e-5f) ++bad;
+        std::printf("[%s] DFlash2 copy_slot_many(n_rings=4, warm {0,2} + slot0 + empty {0,2}): "
+                    "tok_mm=%d max_perr=%.2e\n",
+                    (tok_mm == 0 && max_perr <= 1e-5f) ? "PASS" : "FAIL", tok_mm, max_perr);
+    }
+
+    return bad;
+}
+
 }  // namespace
 
 int main() {
@@ -3218,6 +3528,7 @@ int main() {
     bad += test_df2_mini_tree_and_graph_key_isolation(tmp_dir);
     bad += test_dflash2_batch_q6k_compact_head_a10();
     bad += test_dflash2_step_r64_batch16(tmp_dir);
+    bad += test_dflash2_copy_slot_many_parity(tmp_dir);
 
     std::error_code ec;
     std::filesystem::remove_all(tmp_dir, ec);

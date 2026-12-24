@@ -317,6 +317,7 @@ protected:
 #endif
     void read_begins(const int32_t* tokens, int n) override;   // --ple-direct's prompt read-ahead
     void on_copy_seq(int from, int to) override;
+    void on_copy_seq_many(int from, const std::vector<int>& dsts) override;
     void on_bind(int prev, int next) override;
     bool supports_cow_prefix() const override;
     uint64_t capture_cow_prefix(int64_t len) override;
