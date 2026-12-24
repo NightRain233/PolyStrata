@@ -24,6 +24,7 @@ struct BulkPinLayerPlan {
     size_t gu_step = 0;
     size_t d_bytes = 0;
     std::vector<int> experts;
+    size_t n_cold = 0;   // [0, n_cold): cold experts ascending; [n_cold, size): lent experts ascending
     int gu_slab = -1;
     size_t gu_off = 0;
     int d_slab = -1;
@@ -256,10 +257,12 @@ inline BulkPinPlan plan_bulk_pin_mirror(const std::vector<BulkPinLayerInput>& la
         lp.il = clean[i].il;
         lp.gu_step = clean[i].gu_step;
         lp.d_bytes = clean[i].d_bytes;
+        lp.n_cold = nc;
         lp.experts.reserve(nc + nl);
         for (size_t j = 0; j < nc; ++j) lp.experts.push_back(clean[i].cold[j]);
-        for (size_t j = 0; j < nl; ++j) lp.experts.push_back(clean[i].lent[j]);
         std::sort(lp.experts.begin(), lp.experts.end());
+        for (size_t j = 0; j < nl; ++j) lp.experts.push_back(clean[i].lent[j]);
+        std::sort(lp.experts.begin() + (ptrdiff_t) nc, lp.experts.end());
         plan.n_cold_included += nc;
         plan.n_lent_included += nl;
         plan.layers.push_back(std::move(lp));
@@ -317,6 +320,22 @@ inline BulkPinPlan plan_bulk_pin_mirror(const std::vector<BulkPinLayerInput>& la
     return plan;
 }
 
+inline void sort_experts_by_bulk_pin_ptr(int32_t* first, int32_t* last,
+                                         const uint8_t* const* layer_ptrs, int n_expert) {
+    if (!first || !last || first >= last) return;
+    auto ptr_of = [&](int32_t e) noexcept -> uintptr_t {
+        if (!layer_ptrs || e < 0 || e >= n_expert) return 0;
+        return reinterpret_cast<uintptr_t>(layer_ptrs[e]);
+    };
+    std::sort(first, last, [&](int32_t a, int32_t b) noexcept {
+        const uintptr_t pa = ptr_of(a);
+        const uintptr_t pb = ptr_of(b);
+        if ((pa != 0) != (pb != 0)) return pa != 0;   // pinned pointers first, unpinned (null) last
+        if (pa != pb) return pa < pb;                 // ascending slab address (cold block, then lent block)
+        return a < b;                                 // deterministic ascending expert ID tie-break
+    });
+}
+
 inline void coalesce_bulk_pin_runs(const int32_t* experts, int m, size_t stride,
                                    const uint8_t* const* layer_ptrs, int n_expert,
                                    std::vector<BulkPinDmaRun>& runs_out,
@@ -353,9 +372,9 @@ inline size_t bulk_pin_mirror_cap_bytes_for(uint64_t total_ram_bytes, uint64_t a
     }
     if (is_windows) {
         if (total_ram_bytes == 0) return 0;
-        constexpr uint64_t kWinHardCap = uint64_t(10240) << 20;   // 10 GiB WDDM pinned-memory cliff guard
-        const uint64_t pct31 = (total_ram_bytes / 100) * 31 + ((total_ram_bytes % 100) * 31) / 100;
-        uint64_t cap = std::min<uint64_t>(kWinHardCap, pct31);
+        constexpr uint64_t kWinHardCap = uint64_t(8704) << 20;   // 8.5 GiB: keep >= 1.5 GiB headroom below 10 GiB WDDM cliff
+        const uint64_t pct27 = (total_ram_bytes / 100) * 27 + ((total_ram_bytes % 100) * 27) / 100;
+        uint64_t cap = std::min<uint64_t>(kWinHardCap, pct27);
         constexpr uint64_t kEightGiB = uint64_t(8) << 30;
         if (total_ram_bytes > kEightGiB) {
             const uint64_t reserve = ple_direct ? (uint64_t(4) << 30) : (uint64_t(6) << 30);

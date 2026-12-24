@@ -2446,6 +2446,15 @@ protected:
         return nullptr;
 #endif
     }
+    void sort_bulk_pin_experts(int il, int32_t* first, int32_t* last) const {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+        sort_experts_by_bulk_pin_ptr(first, last, bulk_pin_.gu_layer(il), n_expert_);
+#else
+        (void) il;
+        (void) first;
+        (void) last;
+#endif
+    }
     uint8_t* mirror_take(int il);             ///< a spare slot of the layer's size, or null
     void lock_queue(int il, int e);           ///< Options::lock_experts: for lock_loop() to copy into the mirror
     void lock_loop();

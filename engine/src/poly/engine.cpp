@@ -14023,6 +14023,7 @@ void Engine::plan_ahead(Layer& L, int il) {
     if (ring_ok)
         cap = std::min(cap, (size_t) 2 * (size_t) half);   // two rounds, a half each
     const bool bulk_pin_on = !bulk_pin_empty();
+    const bool bulk_prioritized = bulk_pin_on && !prior_.empty() && L.ahead.size() > cap;
     if (!prior_.empty() && (!bulk_pin_on || L.ahead.size() > cap)) {
         const int64_t* used = prior_.data() + (size_t) il * n_expert_;
         std::stable_sort(L.ahead.begin(), L.ahead.end(), [used](int32_t a, int32_t b) { return used[a] > used[b]; });
@@ -14040,15 +14041,16 @@ void Engine::plan_ahead(Layer& L, int il) {
         std::sort(L.ahead.begin(), L.ahead.end());
     }
 #else
-    if (bulk_pin_on) {
-        // Keep each staged chunk sorted ascending by expert ID so stage() coalesces bulk_pin_ into contiguous DMA runs.
-        if (ring_ok && half > 0) {
+    if (bulk_pin_on && !L.ahead.empty()) {
+        // Sort each staged chunk by ascending bulk_pin_ [gu] address (pinned first, unpinned last) so cold
+        // experts stay in one contiguous DMA run and any evicted lent experts coalesce right after them.
+        if (bulk_prioritized && ring_ok && half > 0) {
             const size_t n = L.ahead.size();
             const size_t split = std::min(n, (size_t) half);
-            std::sort(L.ahead.begin(), L.ahead.begin() + (ptrdiff_t) split);
-            if (n > split) std::sort(L.ahead.begin() + (ptrdiff_t) split, L.ahead.end());
+            sort_bulk_pin_experts(il, L.ahead.data(), L.ahead.data() + split);
+            if (n > split) sort_bulk_pin_experts(il, L.ahead.data() + split, L.ahead.data() + n);
         } else {
-            std::sort(L.ahead.begin(), L.ahead.end());
+            sort_bulk_pin_experts(il, L.ahead.data(), L.ahead.data() + L.ahead.size());
         }
     }
 #endif
@@ -25911,6 +25913,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     group_.insert(group_.end(), L.ahead.begin(), L.ahead.begin() + n_ahead);
     sent_.assign((size_t) n_expert_, 0);
     for (int j = 0; j < n_ahead; ++j) sent_[(size_t) L.ahead[(size_t) j]] = 1;
+    const size_t post_ahead_off = group_.size();
     for (int e = 0; e < n_expert_; ++e)
 #if defined(STRATA_GPU_METAL) && defined(STRATA_HAS_METAL_SME)
         if (gpu_count(e) > 0 && !L.slot[(size_t) e] && !sent_[(size_t) e] && !on_cpu_[(size_t) e])
@@ -25918,6 +25921,8 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         if (count_[(size_t) e] > 0 && !L.slot[(size_t) e] && !sent_[(size_t) e] && !on_cpu_[(size_t) e])
 #endif
             group_.push_back(e);
+    if (!bulk_pin_empty() && group_.size() > post_ahead_off)
+        sort_bulk_pin_experts(il, group_.data() + post_ahead_off, group_.data() + group_.size());
     const int n_group = (int) group_.size();
 #if defined(STRATA_GPU_METAL) && defined(STRATA_HAS_METAL_SME)
     auto rows_of = [&](int g) { return gpu_count(group_[(size_t) g]); };

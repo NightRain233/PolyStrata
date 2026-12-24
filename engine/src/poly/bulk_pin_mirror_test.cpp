@@ -64,8 +64,19 @@ void verify_plan_invariants(const BulkPinPlan& plan, size_t cap_bytes, int max_s
 
     for (const BulkPinLayerPlan& lp : plan.layers) {
         expect(!lp.experts.empty(), label);
-        for (size_t i = 1; i < lp.experts.size(); ++i) {
+        expect(lp.n_cold <= lp.experts.size(), label);
+        // [0, n_cold): cold experts strictly ascending; [n_cold, size): lent experts strictly ascending.
+        for (size_t i = 1; i < lp.n_cold; ++i) {
             expect(lp.experts[i] > lp.experts[i - 1], label);
+        }
+        for (size_t i = lp.n_cold + 1; i < lp.experts.size(); ++i) {
+            expect(lp.experts[i] > lp.experts[i - 1], label);
+        }
+        // No duplicates across cold + lent.
+        std::vector<int> all_sorted = lp.experts;
+        std::sort(all_sorted.begin(), all_sorted.end());
+        for (size_t i = 1; i < all_sorted.size(); ++i) {
+            expect(all_sorted[i] > all_sorted[i - 1], label);
         }
         expect(lp.gu_slab >= 0 && lp.gu_slab < (int) plan.slabs.size(), label);
         expect(lp.d_slab >= 0 && lp.d_slab < (int) plan.slabs.size(), label);
@@ -180,8 +191,9 @@ void test_plan_dedup_and_edge_cases() {
     expect(plan.n_cold_included == 3, "dedup: 3 unique cold experts");
     expect(plan.n_lent_included == 2, "dedup: 2 unique non-overlapping lent experts");
     expect(plan.layers.size() == 1, "dedup: 1 layer");
-    const std::vector<int> expected = {1, 2, 5, 7, 10};
-    expect(plan.layers[0].experts == expected, "dedup: experts sorted ascending");
+    expect(plan.layers[0].n_cold == 3, "dedup: n_cold == 3");
+    const std::vector<int> expected = {2, 5, 10, 1, 7};
+    expect(plan.layers[0].experts == expected, "dedup: cold ascending block followed by lent ascending block");
 
     // Tiny cap where 0 experts fit -> clean empty plan.
     const BulkPinPlan empty = plan_bulk_pin_mirror({in}, 4096, 4, 4096);   // 1 expert needs 4096 + 4096 = 8192B
@@ -277,34 +289,134 @@ void test_coalesce_runs() {
            "layer pointer lookup");
 }
 
+void test_cold_lent_non_interleaving_and_ptr_sort() {
+    // Interleaved cold (163 experts) and lent (20 experts) across expert IDs 0..255.
+    constexpr int kNExpert = 256;
+    constexpr size_t kGuStep = 8192;
+    constexpr size_t kDBytes = 4096;
+
+    BulkPinLayerInput in{};
+    in.il = 0;
+    in.gu_step = kGuStep;
+    in.d_bytes = kDBytes;
+    std::vector<int32_t> cold_ids;
+    std::vector<int32_t> lent_ids;
+    for (int e = 0; e < kNExpert; ++e) {
+        if ((e % 12) == 3 && lent_ids.size() < 20) {
+            in.lent_experts.push_back(e);
+            lent_ids.push_back(e);
+        } else if (cold_ids.size() < 163) {
+            in.cold_experts.push_back(e);
+            cold_ids.push_back(e);
+        }
+    }
+    expect(cold_ids.size() == 163 && lent_ids.size() == 20, "interleaved setup: 163 cold + 20 lent");
+
+    // Reverse input order to verify separate ascending sorts.
+    std::reverse(in.cold_experts.begin(), in.cold_experts.end());
+    std::reverse(in.lent_experts.begin(), in.lent_experts.end());
+
+    const BulkPinPlan plan = plan_bulk_pin_mirror({in}, size_t(16) << 20, 4, 4096);
+    verify_plan_invariants(plan, size_t(16) << 20, 4, 4096, "non-interleaved cold+lent plan");
+    expect(plan.layers.size() == 1 && plan.layers[0].n_cold == 163 && plan.layers[0].experts.size() == 183,
+           "non-interleaved: 163 cold followed by 20 lent");
+
+    // Materialize synthetic slab pointers matching build_mirror().
+    const BulkPinLayerPlan& lp = plan.layers[0];
+    std::vector<std::vector<uint8_t>> slab_mem(plan.slabs.size());
+    for (size_t s = 0; s < plan.slabs.size(); ++s) slab_mem[s].resize(plan.slabs[s].bytes, 0);
+    std::vector<const uint8_t*> gu_ptrs(kNExpert, nullptr);
+    std::vector<const uint8_t*> d_ptrs(kNExpert, nullptr);
+    for (size_t pos = 0; pos < lp.experts.size(); ++pos) {
+        const size_t e = (size_t) lp.experts[pos];
+        gu_ptrs[e] = slab_mem[(size_t) lp.gu_slab].data() + lp.gu_off + pos * lp.gu_step;
+        d_ptrs[e] = slab_mem[(size_t) lp.d_slab].data() + lp.d_off + pos * lp.d_bytes;
+    }
+
+    // (a) Staging all 163 cold experts (with 20 resident lent experts interleaved in ID space) -> 1 SINGLE RUN!
+    std::vector<BulkPinDmaRun> gu_runs, d_runs;
+    std::vector<int> missing;
+    coalesce_bulk_pin_runs(cold_ids.data(), (int) cold_ids.size(), kGuStep, gu_ptrs.data(), kNExpert, gu_runs,
+                           &missing);
+    coalesce_bulk_pin_runs(cold_ids.data(), (int) cold_ids.size(), kDBytes, d_ptrs.data(), kNExpert, d_runs, nullptr);
+    expect(gu_runs.size() == 1 && gu_runs[0].count == 163 && missing.empty(),
+           "non-interleaved cold-only [gu]: collapses to 1 single run");
+    expect(d_runs.size() == 1 && d_runs[0].count == 163,
+           "non-interleaved cold-only [d]: collapses to 1 single run");
+
+    // (b) Mixed cold + contiguous evicted lent slice (lent[5..15)) + 2 unpinned experts, initially sorted by expert ID.
+    std::vector<int32_t> mixed = cold_ids;
+    for (size_t i = 5; i < 15; ++i) mixed.push_back(lent_ids[i]);
+    // Pick 2 unpinned resident experts (not in cold or lent).
+    int unpinned_added = 0;
+    for (int e = 0; e < kNExpert && unpinned_added < 2; ++e) {
+        if (gu_ptrs[(size_t) e] == nullptr) {
+            mixed.push_back(e);
+            ++unpinned_added;
+        }
+    }
+    expect(unpinned_added == 2, "found 2 unpinned experts");
+    std::sort(mixed.begin(), mixed.end());   // mixed expert-ID order (interleaves cold, lent, and unpinned)
+
+    // Sorting by [gu] pointer puts cold block first (1 run), evicted lent slice second (1 run), unpinned last.
+    sort_experts_by_bulk_pin_ptr(mixed.data(), mixed.data() + mixed.size(), gu_ptrs.data(), kNExpert);
+    coalesce_bulk_pin_runs(mixed.data(), (int) mixed.size(), kGuStep, gu_ptrs.data(), kNExpert, gu_runs, &missing);
+    coalesce_bulk_pin_runs(mixed.data(), (int) mixed.size(), kDBytes, d_ptrs.data(), kNExpert, d_runs, nullptr);
+    expect(gu_runs.size() == 2, "ptr-sorted cold + evicted lent slice [gu]: <= 2 runs");
+    expect(gu_runs[0].j0 == 0 && gu_runs[0].count == 163, "ptr-sorted [gu] run 0 is all 163 cold experts");
+    expect(gu_runs[1].j0 == 163 && gu_runs[1].count == 10, "ptr-sorted [gu] run 1 is all 10 evicted lent experts");
+    expect(d_runs.size() == 2 && d_runs[0].count == 163 && d_runs[1].count == 10,
+           "ptr-sorted [d] matches [gu] with 2 contiguous runs");
+    expect(missing.size() == 2 && missing[0] == 173 && missing[1] == 174,
+           "ptr-sorted unpinned experts placed cleanly at tail without splitting pinned runs");
+
+    // (c) All cold + all 20 lent evicted -> ptr sort merges into 1 SINGLE RUN across both blocks!
+    std::vector<int32_t> all_both = cold_ids;
+    all_both.insert(all_both.end(), lent_ids.begin(), lent_ids.end());
+    std::sort(all_both.begin(), all_both.end());
+    sort_experts_by_bulk_pin_ptr(all_both.data(), all_both.data() + all_both.size(), gu_ptrs.data(), kNExpert);
+    coalesce_bulk_pin_runs(all_both.data(), (int) all_both.size(), kGuStep, gu_ptrs.data(), kNExpert, gu_runs,
+                           &missing);
+    expect(gu_runs.size() == 1 && gu_runs[0].count == 183 && missing.empty(),
+           "ptr-sorted all cold + all lent: merges into 1 single run");
+}
+
 void test_cap_and_env() {
     constexpr uint64_t kGiB = uint64_t(1) << 30;
     constexpr uint64_t kMiB = uint64_t(1) << 20;
 
-    // 32 GiB Windows: 31% of 32 GiB ~= 9.92 GiB <= 10 GiB.
+    // 32 GiB Windows: min(8704 MiB, 27% of 32 GiB ~= 8.64 GiB) == 8704 MiB (8.5 GiB).
     const size_t win32 = bulk_pin_mirror_cap_bytes_for(32 * kGiB, 20 * kGiB, false, true, 0);
-    expect(win32 <= 10 * kGiB, "Windows 32 GiB cap <= 10 GiB");
-    expect(win32 >= 9 * kGiB, "Windows 32 GiB cap >= 9 GiB");
+    expect(win32 == 8704 * kMiB, "Windows 32 GiB auto cap == 8.5 GiB (8704 MiB)");
+    expect(win32 <= 8704 * kMiB, "Windows 32 GiB auto cap <= 8.5 GiB");
 
-    // 64 GiB Windows: hard-capped at 10240 MiB (10 GiB WDDM cliff guard).
+    // 64 GiB Windows: hard-capped at 8704 MiB (8.5 GiB WDDM cliff guard).
     const size_t win64 = bulk_pin_mirror_cap_bytes_for(64 * kGiB, 48 * kGiB, false, true, 0);
-    expect(win64 == 10240 * kMiB, "Windows 64 GiB hard-capped at 10 GiB");
+    expect(win64 == 8704 * kMiB, "Windows 64 GiB hard-capped at 8.5 GiB");
 
-    // 9 GiB Windows: ple_direct=false reserves 6 GiB (headroom=3 GiB), 31% = 2.79 GiB -> 2.79 GiB.
-    // 10 GiB Windows with ple_direct=false vs true:
-    const size_t win8_5_no_ple = bulk_pin_mirror_cap_bytes_for(uint64_t(8500) * kMiB, 5 * kGiB, false, true, 0);
-    const size_t win8_5_ple = bulk_pin_mirror_cap_bytes_for(uint64_t(8500) * kMiB, 5 * kGiB, true, true, 0);
-    expect(win8_5_no_ple < win8_5_ple, "Windows ple_direct headroom relaxes reserve from 6 GiB to 4 GiB");
+    // 16 GiB Windows: 27% of 16 GiB (~4.32 GiB) < 8.5 GiB and < 10 GiB headroom.
+    const size_t win16 = bulk_pin_mirror_cap_bytes_for(16 * kGiB, 10 * kGiB, false, true, 0);
+    expect(win16 > 4 * kGiB && win16 < 5 * kGiB, "Windows 16 GiB auto cap == 27% (~4.32 GiB)");
+
+    // 8300 MiB (> 8 GiB) Windows: ple_direct=false reserves 6 GiB (2156 MiB < 27%=2241 MiB), ple_direct=true relaxes to 4 GiB.
+    const size_t win8_3_no_ple = bulk_pin_mirror_cap_bytes_for(uint64_t(8300) * kMiB, 5 * kGiB, false, true, 0);
+    const size_t win8_3_ple = bulk_pin_mirror_cap_bytes_for(uint64_t(8300) * kMiB, 5 * kGiB, true, true, 0);
+    expect(win8_3_no_ple < win8_3_ple, "Windows ple_direct headroom relaxes reserve from 6 GiB to 4 GiB");
 
     // Linux 64 GiB total, 30 GiB avail -> min(15 GiB, 32 GiB) = 15 GiB.
     const size_t lin64 = bulk_pin_mirror_cap_bytes_for(64 * kGiB, 30 * kGiB, false, false, 0);
     expect(lin64 == 15 * kGiB, "Linux cap == min(avail/2, total*50/100)");
 
-    // Explicit env override via STRATA_POLY_BULK_PIN_CAP_MIB.
+    // Explicit env override via STRATA_POLY_BULK_PIN_CAP_MIB remains unrestricted (e.g. 4096 MiB and 10240 MiB).
     {
         ScopedEnv e("STRATA_POLY_BULK_PIN_CAP_MIB", "4096");
         expect(bulk_pin_mirror_cap_bytes(32 * kGiB, 20 * kGiB, false) == 4096 * kMiB,
                "STRATA_POLY_BULK_PIN_CAP_MIB=4096 overrides auto cap");
+    }
+    {
+        ScopedEnv e("STRATA_POLY_BULK_PIN_CAP_MIB", "10240");
+        expect(bulk_pin_mirror_cap_bytes(32 * kGiB, 20 * kGiB, false) == 10240 * kMiB,
+               "STRATA_POLY_BULK_PIN_CAP_MIB=10240 overrides above 8.5 GiB auto cap");
     }
     {
         ScopedEnv e("STRATA_POLY_BULK_PIN_CAP_MIB", "0");
@@ -343,6 +455,7 @@ int main() {
     test_plan_nvfp4_proportional_cap();
     test_plan_dedup_and_edge_cases();
     test_coalesce_runs();
+    test_cold_lent_non_interleaving_and_ptr_sort();
     test_cap_and_env();
     if (g_fail != 0) {
         std::fprintf(stderr, "poly_bulk_pin_mirror_test: %d failure(s)\n", g_fail);
