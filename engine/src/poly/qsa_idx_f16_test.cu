@@ -86,6 +86,20 @@ struct TiledGuard {
     ~TiledGuard() { q4_qsa_score_f16_tiled(true); }
 };
 
+struct TcGuard {
+    explicit TcGuard(int mode) { q4_qsa_score_f16_tc_override(mode); }
+    ~TcGuard() { q4_qsa_score_f16_tc_override(-1); }
+};
+
+bool tc_env_enabled() {
+#if !defined(STRATA_GPU_METAL) && !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    const char* v = std::getenv("STRATA_POLY_IDX_POOL_FP16_TC");
+    return v && v[0] == '1' && v[1] == '\0';
+#else
+    return false;
+#endif
+}
+
 // Force exact FP32 reference in q4_qsa_score() (disabling BF16 TC on CUDA / BF16 WMMA on HIP during parity checks).
 struct RefExactScoreGuard {
     RefExactScoreGuard() {
@@ -369,8 +383,10 @@ void test_idx_store_pool_seqs_f16(std::mt19937& rng, cudaStream_t st) {
 
 // 3) q4_qsa_score_f16 across ALL 3 kernels (decode rows=1/4/16, tiled prefill rows=37/64, generic idx_dim=64,
 //    plus misaligned pointer scalar fallback), asserting bit-identical parity between fast/tiled and generic.
+//    Runs with TC OFF (and leaves default env untouched when unset to verify default-OFF bit-exactness).
 void test_qsa_score_f16(std::mt19937& rng, cudaStream_t st) {
     RefExactScoreGuard ref_exact;
+    TcGuard tc_off(tc_env_enabled() ? 0 : -1);
     struct ScoreCase {
         const char* name;
         int rows;
@@ -542,6 +558,7 @@ void test_qsa_score_f16(std::mt19937& rng, cudaStream_t st) {
 //    max_blocks=16384, top_blocks=512) for both decode (rows=4) and tiled prefill (rows=32).
 void test_gate0_recall512(std::mt19937& rng, cudaStream_t st) {
     RefExactScoreGuard ref_exact;
+    TcGuard tc_off(tc_env_enabled() ? 0 : -1);
     constexpr int idx_dim = 128;
     constexpr int idx_heads = 4;
     constexpr int idx_block = 4;
@@ -622,7 +639,7 @@ void test_gate0_recall512(std::mt19937& rng, cudaStream_t st) {
     }
 }
 
-// 5) Optional --bench mode comparing q4_qsa_score_f16 vs q4_qsa_score at 16K, 64K, 256K tokens.
+// 5) Optional --bench mode comparing q4_qsa_score (fp32), q4_qsa_score_f16 SIMT, and q4_qsa_score_f16 TC.
 void run_bench(std::mt19937& rng, cudaStream_t st) {
     constexpr int idx_dim = 128;
     constexpr int idx_heads = 4;
@@ -634,10 +651,53 @@ void run_bench(std::mt19937& rng, cudaStream_t st) {
     ck(cudaEventCreate(&ev0), "ev0");
     ck(cudaEventCreate(&ev1), "ev1");
 
+    auto bench_pair = [&](const float* d_iq, const float* d_pool_f32, const uint16_t* d_pool_f16, float* d_sc,
+                          int max_blocks, int64_t pos, int rows,
+                          float& ms_f32, float& ms_f16_simt, float& ms_f16_tc) {
+        for (int w = 0; w < kWarm; ++w)
+            q4_qsa_score(d_iq, d_pool_f32, d_sc, max_blocks, max_blocks, idx_heads, idx_dim, idx_block, pos, rows, st);
+        ck(cudaEventRecord(ev0, st), "rec0");
+        for (int it = 0; it < kIter; ++it)
+            q4_qsa_score(d_iq, d_pool_f32, d_sc, max_blocks, max_blocks, idx_heads, idx_dim, idx_block, pos, rows, st);
+        ck(cudaEventRecord(ev1, st), "rec1");
+        ck(cudaEventSynchronize(ev1), "sync");
+        ck(cudaEventElapsedTime(&ms_f32, ev0, ev1), "elapsed");
+        ms_f32 /= (float) kIter;
+
+        {
+            TcGuard g(0);
+            for (int w = 0; w < kWarm; ++w)
+                q4_qsa_score_f16(d_iq, d_pool_f16, d_sc, max_blocks, max_blocks,
+                                 idx_heads, idx_dim, idx_block, pos, rows, st);
+            ck(cudaEventRecord(ev0, st), "rec0");
+            for (int it = 0; it < kIter; ++it)
+                q4_qsa_score_f16(d_iq, d_pool_f16, d_sc, max_blocks, max_blocks,
+                                 idx_heads, idx_dim, idx_block, pos, rows, st);
+            ck(cudaEventRecord(ev1, st), "rec1");
+            ck(cudaEventSynchronize(ev1), "sync");
+            ck(cudaEventElapsedTime(&ms_f16_simt, ev0, ev1), "elapsed");
+            ms_f16_simt /= (float) kIter;
+        }
+        {
+            TcGuard g(1);
+            for (int w = 0; w < kWarm; ++w)
+                q4_qsa_score_f16(d_iq, d_pool_f16, d_sc, max_blocks, max_blocks,
+                                 idx_heads, idx_dim, idx_block, pos, rows, st);
+            ck(cudaEventRecord(ev0, st), "rec0");
+            for (int it = 0; it < kIter; ++it)
+                q4_qsa_score_f16(d_iq, d_pool_f16, d_sc, max_blocks, max_blocks,
+                                 idx_heads, idx_dim, idx_block, pos, rows, st);
+            ck(cudaEventRecord(ev1, st), "rec1");
+            ck(cudaEventSynchronize(ev1), "sync");
+            ck(cudaEventElapsedTime(&ms_f16_tc, ev0, ev1), "elapsed");
+            ms_f16_tc /= (float) kIter;
+        }
+    };
+
     std::printf("QSA score microbenchmark (idx_dim=%d, idx_heads=%d, idx_block=%d):\n",
                 idx_dim, idx_heads, idx_block);
-    std::printf("%-8s %-6s %10s %10s %9s %10s %10s\n",
-                "ctx", "rows", "f32_ms", "f16_ms", "speedup", "f32_GB/s", "f16_GB/s");
+    std::printf("%-8s %-6s %10s %11s %10s %9s %9s %10s %10s\n",
+                "ctx", "rows", "fp32_ms", "f16_simt_ms", "f16_tc_ms", "simt/tc", "fp32/tc", "f32_GB/s", "f16_GB/s");
 
     for (int ctx_k : {16, 64, 256}) {
         const int max_blocks = (ctx_k * 1024) / idx_block;
@@ -657,43 +717,484 @@ void run_bench(std::mt19937& rng, cudaStream_t st) {
             DevBuf<float> d_sc((size_t) rows * max_blocks);
             d_iq.upload(iq);
 
-            for (int w = 0; w < kWarm; ++w)
-                q4_qsa_score(d_iq.ptr, d_pool_f32.ptr, d_sc.ptr, max_blocks, max_blocks,
-                             idx_heads, idx_dim, idx_block, pos, rows, st);
-            ck(cudaEventRecord(ev0, st), "rec0");
-            for (int it = 0; it < kIter; ++it)
-                q4_qsa_score(d_iq.ptr, d_pool_f32.ptr, d_sc.ptr, max_blocks, max_blocks,
-                             idx_heads, idx_dim, idx_block, pos, rows, st);
-            ck(cudaEventRecord(ev1, st), "rec1");
-            ck(cudaEventSynchronize(ev1), "sync");
-            float ms_f32 = 0.0f;
-            ck(cudaEventElapsedTime(&ms_f32, ev0, ev1), "elapsed");
-            ms_f32 /= (float) kIter;
-
-            for (int w = 0; w < kWarm; ++w)
-                q4_qsa_score_f16(d_iq.ptr, d_pool_f16.ptr, d_sc.ptr, max_blocks, max_blocks,
-                                 idx_heads, idx_dim, idx_block, pos, rows, st);
-            ck(cudaEventRecord(ev0, st), "rec0");
-            for (int it = 0; it < kIter; ++it)
-                q4_qsa_score_f16(d_iq.ptr, d_pool_f16.ptr, d_sc.ptr, max_blocks, max_blocks,
-                                 idx_heads, idx_dim, idx_block, pos, rows, st);
-            ck(cudaEventRecord(ev1, st), "rec1");
-            ck(cudaEventSynchronize(ev1), "sync");
-            float ms_f16 = 0.0f;
-            ck(cudaEventElapsedTime(&ms_f16, ev0, ev1), "elapsed");
-            ms_f16 /= (float) kIter;
+            float ms_f32 = 0.0f, ms_f16_simt = 0.0f, ms_f16_tc = 0.0f;
+            bench_pair(d_iq.ptr, d_pool_f32.ptr, d_pool_f16.ptr, d_sc.ptr, max_blocks, pos, rows,
+                       ms_f32, ms_f16_simt, ms_f16_tc);
 
             const double bytes_f32 = (double) max_blocks * idx_dim * 4.0 + (double) rows * max_blocks * 4.0;
             const double bytes_f16 = (double) max_blocks * idx_dim * 2.0 + (double) rows * max_blocks * 4.0;
             const double gbs_f32 = (bytes_f32 * 1e-6) / std::max((double) ms_f32, 1e-6);
-            const double gbs_f16 = (bytes_f16 * 1e-6) / std::max((double) ms_f16, 1e-6);
-            std::printf("%3dK     %-6d %10.4f %10.4f %8.2fx %10.1f %10.1f\n",
-                        ctx_k, rows, ms_f32, ms_f16, ms_f32 / std::max(ms_f16, 1e-6f), gbs_f32, gbs_f16);
+            const double gbs_f16 = (bytes_f16 * 1e-6) / std::max((double) ms_f16_tc, 1e-6);
+            std::printf("%3dK     %-6d %10.4f %11.4f %10.4f %8.2fx %8.2fx %10.1f %10.1f\n",
+                        ctx_k, rows, ms_f32, ms_f16_simt, ms_f16_tc,
+                        ms_f16_simt / std::max(ms_f16_tc, 1e-6f),
+                        ms_f32 / std::max(ms_f16_tc, 1e-6f),
+                        gbs_f32, gbs_f16);
         }
+    }
+
+    std::printf("\nQSA prefill prompt benchmark (rows=1024, f16_simt vs f16_tc vs fp32):\n");
+    std::printf("%-8s %-10s %-6s %10s %11s %10s %9s %9s\n",
+                "ctx", "max_blocks", "rows", "fp32_ms", "f16_simt_ms", "f16_tc_ms", "simt/tc", "fp32/tc");
+    for (int max_blocks : {8192, 16384}) {
+        constexpr int rows = 1024;
+        const int ctx_k = (max_blocks * idx_block) / 1024;
+        const int64_t pos = (int64_t) max_blocks * idx_block - rows;
+        auto pool_f32 = rand_rms_norm_rows(max_blocks, idx_dim, rng);
+        std::vector<uint16_t> pool_f16(pool_f32.size());
+        for (size_t i = 0; i < pool_f32.size(); ++i) pool_f16[i] = f32_to_idx_f16_host(pool_f32[i]);
+        auto iq = rand_rms_norm_rows(rows * idx_heads, idx_dim, rng);
+
+        DevBuf<float> d_pool_f32(pool_f32.size()), d_iq(iq.size()), d_sc((size_t) rows * max_blocks);
+        DevBuf<uint16_t> d_pool_f16(pool_f16.size());
+        d_pool_f32.upload(pool_f32);
+        d_pool_f16.upload(pool_f16);
+        d_iq.upload(iq);
+
+        float ms_f32 = 0.0f, ms_f16_simt = 0.0f, ms_f16_tc = 0.0f;
+        bench_pair(d_iq.ptr, d_pool_f32.ptr, d_pool_f16.ptr, d_sc.ptr, max_blocks, pos, rows,
+                   ms_f32, ms_f16_simt, ms_f16_tc);
+        std::printf("%3dK     %-10d %-6d %10.4f %11.4f %10.4f %8.2fx %8.2fx\n",
+                    ctx_k, max_blocks, rows, ms_f32, ms_f16_simt, ms_f16_tc,
+                    ms_f16_simt / std::max(ms_f16_tc, 1e-6f),
+                    ms_f32 / std::max(ms_f16_tc, 1e-6f));
     }
 
     ck(cudaEventDestroy(ev0), "destroy0");
     ck(cudaEventDestroy(ev1), "destroy1");
+}
+
+// 6) Opt-in SM80+ Tensor Core FP16 QSA scorer (STRATA_POLY_IDX_POOL_FP16_TC=1):
+//    covers rows = 16, 17, 32, 37, 64, 129, 512, non-multiple max_blocks, score_stride > max_blocks padding,
+//    exact causal -INFINITY (incl. all-masked & pos=0 boundary), device at != nullptr, misaligned fallback to SIMT,
+//    extreme/large idx_q clamping (zero NaN/Inf), accuracy vs dequantized FP32 reference, and Recall@512 >= 99.5%.
+void test_qsa_score_f16_tc(std::mt19937& rng, cudaStream_t st) {
+    RefExactScoreGuard ref_exact;
+    TcGuard tc_on(1);
+
+    struct TcCase {
+        const char* name;
+        int rows;
+        int max_blocks;
+        int score_stride;
+        int64_t pos;
+        int idx_heads;
+        int idx_dim;
+        int idx_block;
+        bool use_at;
+    };
+    const TcCase cases[] = {
+        {"tc_r16_b137_pad",       16,  137,  144,   540, 4, 128,  4, false},
+        {"tc_r16_b67_all_masked", 16,   67,   80,     0, 4, 128, 20, false},
+        {"tc_r17_b259_at",        17,  259,  272,   510, 4, 128,  4, true},
+        {"tc_r32_b31_tiny",       32,   31,   40,    80, 4, 128,  4, false},
+        {"tc_r32_b64_pos0",       32,   64,   72,     0, 4, 128,  4, false},
+        {"tc_r37_b197_pad",       37,  197,  208,   600, 4, 128,  4, false},
+        {"tc_r64_b517_at_part",   64,  517,  528,   600, 4, 128,  4, true},
+        {"tc_r129_b523_pad",     129,  523,  544,  1800, 4, 128,  4, false},
+        {"tc_r512_b1031_at",     512, 1031, 1040,  3500, 4, 128,  4, true},
+    };
+
+    const uint32_t neg_inf_bits = f32_bits(-std::numeric_limits<float>::infinity());
+    const uint32_t pad_bits = f32_bits(777.0f);
+
+    for (const TcCase& tc : cases) {
+        auto iq = rand_uniform((size_t) tc.rows * tc.idx_heads * tc.idx_dim, rng, 0.7f);
+        auto pool_f32 = rand_uniform((size_t) tc.max_blocks * tc.idx_dim, rng, 0.7f);
+        std::vector<uint16_t> pool_f16((size_t) tc.max_blocks * tc.idx_dim);
+        std::vector<float> pool_deq((size_t) tc.max_blocks * tc.idx_dim);
+        const int64_t nv_max = (tc.pos + tc.rows) / tc.idx_block;
+        for (int b = 0; b < tc.max_blocks; ++b) {
+            for (int d = 0; d < tc.idx_dim; ++d) {
+                const size_t i = (size_t) b * tc.idx_dim + (size_t) d;
+                if (b >= nv_max) {
+                    // Poison uncommitted blocks with NaN so any OOB/causal read leak fails immediately.
+                    pool_f16[i] = 0x7E00u;
+                    pool_deq[i] = std::numeric_limits<float>::quiet_NaN();
+                } else {
+                    pool_f16[i] = f32_to_idx_f16_host(pool_f32[i]);
+                    pool_deq[i] = strata::quant::fp16_to_fp32(pool_f16[i]);
+                }
+            }
+        }
+
+        const std::vector<float> sentinel((size_t) tc.rows * tc.score_stride, 777.0f);
+        DevBuf<float> d_iq(iq.size()), d_pool_deq(pool_deq.size());
+        DevBuf<uint16_t> d_pool_f16(pool_f16.size());
+        DevBuf<float> d_sc_tc(sentinel.size()), d_sc_ref(sentinel.size());
+        DevBuf<long long> d_at(1);
+        d_iq.upload(iq);
+        d_pool_deq.upload(pool_deq);
+        d_pool_f16.upload(pool_f16);
+        d_sc_tc.upload(sentinel);
+        d_sc_ref.upload(sentinel);
+        d_at.upload(std::vector<long long>{(long long) tc.pos});
+
+        const long long* at_p = tc.use_at ? d_at.ptr : nullptr;
+        const int64_t call_pos = tc.use_at ? 0 : tc.pos;
+
+        q4_qsa_score_f16(d_iq.ptr, d_pool_f16.ptr, d_sc_tc.ptr, tc.score_stride, tc.max_blocks,
+                         tc.idx_heads, tc.idx_dim, tc.idx_block, call_pos, tc.rows, st, at_p);
+        q4_qsa_score(d_iq.ptr, d_pool_deq.ptr, d_sc_ref.ptr, tc.score_stride, tc.max_blocks,
+                     tc.idx_heads, tc.idx_dim, tc.idx_block, call_pos, tc.rows, st, at_p);
+        ck(cudaStreamSynchronize(st), "sync qsa_score_f16_tc");
+
+        const auto g_tc = d_sc_tc.download();
+        const auto r_deq = d_sc_ref.download();
+
+        int pad_mm = 0, causal_mm = 0;
+        float max_err_vs_deq = 0.0f;
+        for (int t = 0; t < tc.rows; ++t) {
+            const int64_t nv = (tc.pos + t + 1) / tc.idx_block;
+            for (int b = 0; b < tc.score_stride; ++b) {
+                const size_t idx = (size_t) t * tc.score_stride + (size_t) b;
+                if (b >= tc.max_blocks) {
+                    if (f32_bits(g_tc[idx]) != pad_bits) ++pad_mm;
+                    continue;
+                }
+                if (b >= nv) {
+                    if (f32_bits(g_tc[idx]) != neg_inf_bits) ++causal_mm;
+                } else {
+                    if (!std::isfinite(g_tc[idx]) || !std::isfinite(r_deq[idx])) {
+                        ++causal_mm;
+                    } else {
+                        max_err_vs_deq = std::max(max_err_vs_deq, std::fabs(g_tc[idx] - r_deq[idx]));
+                    }
+                }
+            }
+        }
+        std::printf("[6] q4_qsa_score_f16_tc %-22s: pad=%d causal=%d err_deq=%.2e\n",
+                    tc.name, pad_mm, causal_mm, max_err_vs_deq);
+        check(pad_mm == 0, "q4_qsa_score_f16_tc modified score padding past max_blocks");
+        check(causal_mm == 0, "q4_qsa_score_f16_tc causal -INFINITY / finite check failed");
+        check(max_err_vs_deq < 3e-3f, "q4_qsa_score_f16_tc error vs dequantized FP32 reference exceeded 3e-3");
+    }
+
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    // CUDA Graph capture + replay with dynamic device `at` mutation (zero host syncs during launch).
+    {
+        constexpr int rows = 16, max_blocks = 137, score_stride = 144, idx_heads = 4, idx_dim = 128, idx_block = 4;
+        const int64_t pos_a = 120, pos_b = 480;
+        auto iq = rand_uniform((size_t) rows * idx_heads * idx_dim, rng, 0.7f);
+        auto pool_f32 = rand_uniform((size_t) max_blocks * idx_dim, rng, 0.7f);
+        std::vector<uint16_t> pool_f16(pool_f32.size());
+        for (size_t i = 0; i < pool_f32.size(); ++i) pool_f16[i] = f32_to_idx_f16_host(pool_f32[i]);
+
+        const std::vector<float> sentinel((size_t) rows * score_stride, 777.0f);
+        DevBuf<float> d_iq(iq.size()), d_sc_graph(sentinel.size()), d_sc_eager(sentinel.size());
+        DevBuf<uint16_t> d_pool_f16(pool_f16.size());
+        DevBuf<long long> d_at(1);
+        d_iq.upload(iq);
+        d_pool_f16.upload(pool_f16);
+        d_sc_graph.upload(sentinel);
+        d_sc_eager.upload(sentinel);
+
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "tc graph begin");
+        q4_qsa_score_f16(d_iq.ptr, d_pool_f16.ptr, d_sc_graph.ptr, score_stride, max_blocks,
+                         idx_heads, idx_dim, idx_block, 0, rows, st, d_at.ptr);
+        ck(cudaStreamEndCapture(st, &graph), "tc graph end");
+        ck(cudaGraphInstantiateWithFlags(&exec, graph, 0), "tc graph inst");
+
+        int graph_mm = 0, graph_pad_mm = 0;
+        for (int64_t p_cur : {pos_a, pos_b}) {
+            d_at.upload(std::vector<long long>{(long long) p_cur});
+            d_sc_graph.upload(sentinel);
+            d_sc_eager.upload(sentinel);
+            ck(cudaGraphLaunch(exec, st), "tc graph launch");
+            q4_qsa_score_f16(d_iq.ptr, d_pool_f16.ptr, d_sc_eager.ptr, score_stride, max_blocks,
+                             idx_heads, idx_dim, idx_block, 0, rows, st, d_at.ptr);
+            ck(cudaStreamSynchronize(st), "tc graph sync");
+            const auto gg = d_sc_graph.download();
+            const auto ge = d_sc_eager.download();
+            for (int t = 0; t < rows; ++t) {
+                for (int b = 0; b < score_stride; ++b) {
+                    const size_t idx = (size_t) t * score_stride + (size_t) b;
+                    if (b >= max_blocks) {
+                        if (f32_bits(gg[idx]) != pad_bits) ++graph_pad_mm;
+                    } else if (f32_bits(gg[idx]) != f32_bits(ge[idx])) {
+                        ++graph_mm;
+                    }
+                }
+            }
+        }
+        (void) cudaGraphExecDestroy(exec);
+        (void) cudaGraphDestroy(graph);
+        std::printf("[6] q4_qsa_score_f16_tc cuda_graph_at_replay  : bits_mm=%d pad=%d\n", graph_mm, graph_pad_mm);
+        check(graph_mm == 0 && graph_pad_mm == 0, "q4_qsa_score_f16_tc CUDA Graph replay mismatch");
+    }
+#endif
+
+    // Misaligned pointer fallback to SIMT with TC enabled (both 8B-aligned pool -> SIMT tiled and 2B/4B -> generic).
+    {
+        constexpr int rows = 32, max_blocks = 73, score_stride = 80, idx_heads = 4, idx_dim = 128, idx_block = 4;
+        constexpr int64_t pos = 220;
+        auto iq = rand_uniform((size_t) rows * idx_heads * idx_dim, rng, 0.7f);
+        auto pool_f32 = rand_uniform((size_t) max_blocks * idx_dim, rng, 0.7f);
+        std::vector<uint16_t> pool_f16(pool_f32.size());
+        std::vector<float> pool_deq(pool_f32.size());
+        for (size_t i = 0; i < pool_f32.size(); ++i) {
+            pool_f16[i] = f32_to_idx_f16_host(pool_f32[i]);
+            pool_deq[i] = strata::quant::fp16_to_fp32(pool_f16[i]);
+        }
+
+        const int q_offs[2] = {0, 1};      // 16B-aligned vs 4B-aligned idx_q
+        const int p_offs[2] = {4, 1};      // 8B-aligned (non-16B) vs 2B-aligned idx_pool_f16
+        const char* labels[2] = {"misalign_8B_pool", "misalign_2B_pool_4B_q"};
+        for (int c = 0; c < 2; ++c) {
+            std::vector<float> iq_pad(iq.size() + (size_t) q_offs[c], 0.0f);
+            std::copy(iq.begin(), iq.end(), iq_pad.begin() + q_offs[c]);
+            std::vector<uint16_t> pool_pad(pool_f16.size() + (size_t) p_offs[c], 0u);
+            std::copy(pool_f16.begin(), pool_f16.end(), pool_pad.begin() + p_offs[c]);
+
+            const std::vector<float> sentinel((size_t) rows * score_stride, 777.0f);
+            DevBuf<float> d_iq_pad(iq_pad.size()), d_iq_al(iq.size()), d_pool_deq(pool_deq.size());
+            DevBuf<uint16_t> d_pool_pad(pool_pad.size());
+            DevBuf<float> d_sc_tc_fb(sentinel.size()), d_sc_simt(sentinel.size()), d_sc_ref(sentinel.size());
+            d_iq_pad.upload(iq_pad);
+            d_iq_al.upload(iq);
+            d_pool_deq.upload(pool_deq);
+            d_pool_pad.upload(pool_pad);
+            d_sc_tc_fb.upload(sentinel);
+            d_sc_simt.upload(sentinel);
+            d_sc_ref.upload(sentinel);
+
+            q4_qsa_score_f16(d_iq_pad.ptr + q_offs[c], d_pool_pad.ptr + p_offs[c], d_sc_tc_fb.ptr,
+                             score_stride, max_blocks, idx_heads, idx_dim, idx_block, pos, rows, st);
+            {
+                TcGuard off(0);
+                q4_qsa_score_f16(d_iq_pad.ptr + q_offs[c], d_pool_pad.ptr + p_offs[c], d_sc_simt.ptr,
+                                 score_stride, max_blocks, idx_heads, idx_dim, idx_block, pos, rows, st);
+            }
+            q4_qsa_score(d_iq_al.ptr, d_pool_deq.ptr, d_sc_ref.ptr,
+                         score_stride, max_blocks, idx_heads, idx_dim, idx_block, pos, rows, st);
+            ck(cudaStreamSynchronize(st), "sync tc misaligned fallback");
+
+            const auto g_fb = d_sc_tc_fb.download();
+            const auto g_simt = d_sc_simt.download();
+            const auto g_ref = d_sc_ref.download();
+            int bit_mm = 0, pad_mm = 0;
+            float max_err = 0.0f;
+            for (int t = 0; t < rows; ++t) {
+                for (int b = 0; b < score_stride; ++b) {
+                    const size_t idx = (size_t) t * score_stride + (size_t) b;
+                    if (b >= max_blocks) {
+                        if (f32_bits(g_fb[idx]) != pad_bits) ++pad_mm;
+                        continue;
+                    }
+                    if (f32_bits(g_fb[idx]) != f32_bits(g_simt[idx])) ++bit_mm;
+                    if (f32_bits(g_ref[idx]) == neg_inf_bits) {
+                        check(f32_bits(g_fb[idx]) == neg_inf_bits, "TC misaligned fallback causal -INFINITY mismatch");
+                    } else {
+                        max_err = std::max(max_err, std::fabs(g_fb[idx] - g_ref[idx]));
+                    }
+                }
+            }
+            std::printf("[6] q4_qsa_score_f16_tc %-22s: vs_simt_bits=%d pad=%d err_deq=%.2e\n",
+                        labels[c], bit_mm, pad_mm, max_err);
+            check(bit_mm == 0, "q4_qsa_score_f16_tc misaligned pointers did not fall back bit-identically to SIMT");
+            check(pad_mm == 0, "q4_qsa_score_f16_tc misaligned fallback modified score padding");
+            check(max_err < 1e-4f, "q4_qsa_score_f16_tc misaligned fallback diverged from FP32 reference");
+        }
+    }
+
+    // Extreme/large idx_q values (>> 65504.0f) paired with zero and max-FP16 keys: must clamp cleanly with 0 NaN/Inf.
+    {
+        constexpr int rows = 32, max_blocks = 71, score_stride = 80, idx_heads = 4, idx_dim = 128, idx_block = 4;
+        constexpr int64_t pos = 220;
+        const int64_t nv_max = (pos + rows) / idx_block;
+
+        auto iq = rand_uniform((size_t) rows * idx_heads * idx_dim, rng, 0.7f);
+        std::vector<float> iq_clamped(iq.size());
+        for (int t = 0; t < rows; ++t) {
+            for (int h = 0; h < idx_heads; ++h) {
+                float* row = iq.data() + ((size_t) t * idx_heads + h) * idx_dim;
+                row[0] = 1.0e6f;
+                row[1] = -1.0e6f;
+                row[2] = 1.0e20f;
+                row[3] = -1.0e20f;
+                row[4] = 1.0e30f;
+                row[5] = -1.0e30f;
+                row[64] = (t & 1) ? 2.0e5f : -2.0e5f;
+            }
+        }
+        for (size_t i = 0; i < iq.size(); ++i) {
+            iq_clamped[i] = std::max(-65504.0f, std::min(65504.0f, iq[i]));
+        }
+
+        auto pool_f32 = rand_uniform((size_t) max_blocks * idx_dim, rng, 0.7f);
+        std::vector<uint16_t> pool_f16((size_t) max_blocks * idx_dim);
+        std::vector<float> pool_deq((size_t) max_blocks * idx_dim);
+        for (int b = 0; b < max_blocks; ++b) {
+            for (int d = 0; d < idx_dim; ++d) {
+                const size_t i = (size_t) b * idx_dim + (size_t) d;
+                if (b >= nv_max) {
+                    pool_f16[i] = 0x7E00u;
+                    pool_deq[i] = std::numeric_limits<float>::quiet_NaN();
+                } else {
+                    float v = pool_f32[i];
+                    if (b == 0) {
+                        v = 0.0f;                                          // 0 * clamped(1e30) must stay 0 (never NaN)
+                    } else if (b == 1 && d < 6) {
+                        v = (d & 1) ? -65504.0f : 65504.0f;                // max-FP16 * max-FP16 stays finite FP32
+                    } else if (d == 0 || d == 2 || d == 4) {
+                        v = 0.0f;                                          // zero lanes against extreme +idx_q
+                    } else if (d == 1 || d == 3 || d == 5) {
+                        v = (b & 1) ? 0.25f : -0.25f;                      // non-cancelling negative/positive products
+                    } else if (d == 64) {
+                        v = 0.125f;
+                    }
+                    pool_f16[i] = f32_to_idx_f16_host(v);
+                    pool_deq[i] = strata::quant::fp16_to_fp32(pool_f16[i]);
+                }
+            }
+        }
+
+        const std::vector<float> sentinel((size_t) rows * score_stride, 777.0f);
+        DevBuf<float> d_iq(iq.size()), d_iq_clamped(iq_clamped.size()), d_pool_deq(pool_deq.size());
+        DevBuf<uint16_t> d_pool_f16(pool_f16.size());
+        DevBuf<float> d_sc_tc(sentinel.size()), d_sc_simt(sentinel.size()), d_sc_ref(sentinel.size());
+        d_iq.upload(iq);
+        d_iq_clamped.upload(iq_clamped);
+        d_pool_deq.upload(pool_deq);
+        d_pool_f16.upload(pool_f16);
+        d_sc_tc.upload(sentinel);
+        d_sc_simt.upload(sentinel);
+        d_sc_ref.upload(sentinel);
+
+        q4_qsa_score_f16(d_iq.ptr, d_pool_f16.ptr, d_sc_tc.ptr, score_stride, max_blocks,
+                         idx_heads, idx_dim, idx_block, pos, rows, st);
+        {
+            TcGuard off(0);
+            q4_qsa_score_f16(d_iq.ptr, d_pool_f16.ptr, d_sc_simt.ptr, score_stride, max_blocks,
+                             idx_heads, idx_dim, idx_block, pos, rows, st);
+        }
+        q4_qsa_score(d_iq_clamped.ptr, d_pool_deq.ptr, d_sc_ref.ptr, score_stride, max_blocks,
+                     idx_heads, idx_dim, idx_block, pos, rows, st);
+        ck(cudaStreamSynchronize(st), "sync tc extreme idx_q");
+
+        const auto g_tc = d_sc_tc.download();
+        const auto g_simt = d_sc_simt.download();
+        const auto r_clamped = d_sc_ref.download();
+        int nonfinite = 0, pad_mm = 0, causal_mm = 0, vs_simt_bits = 0;
+        float max_rel_vs_clamped = 0.0f;
+        for (int t = 0; t < rows; ++t) {
+            const int64_t nv = (pos + t + 1) / idx_block;
+            for (int b = 0; b < score_stride; ++b) {
+                const size_t idx = (size_t) t * score_stride + (size_t) b;
+                if (b >= max_blocks) {
+                    if (f32_bits(g_tc[idx]) != pad_bits) ++pad_mm;
+                    continue;
+                }
+                if (f32_bits(g_tc[idx]) != f32_bits(g_simt[idx])) ++vs_simt_bits;
+                if (b >= nv) {
+                    if (f32_bits(g_tc[idx]) != neg_inf_bits) ++causal_mm;
+                } else {
+                    if (!std::isfinite(g_tc[idx]) || g_tc[idx] < 0.0f) {
+                        ++nonfinite;
+                    } else {
+                        const float denom = std::max(std::fabs(r_clamped[idx]), 1.0f);
+                        max_rel_vs_clamped = std::max(max_rel_vs_clamped,
+                                                      std::fabs(g_tc[idx] - r_clamped[idx]) / denom);
+                    }
+                }
+            }
+        }
+        const bool tc_ran = (vs_simt_bits > 0);
+        std::printf("[6] q4_qsa_score_f16_tc extreme_idx_q         : tc_ran=%d nonfinite=%d pad=%d causal=%d rel_clamped=%.2e\n",
+                    (int) tc_ran, nonfinite, pad_mm, causal_mm, max_rel_vs_clamped);
+        check(nonfinite == 0, "q4_qsa_score_f16_tc produced NaN/Inf/negative on extreme idx_q");
+        check(pad_mm == 0, "q4_qsa_score_f16_tc extreme_idx_q modified score padding");
+        check(causal_mm == 0, "q4_qsa_score_f16_tc extreme_idx_q causal -INFINITY mismatch");
+        if (tc_ran) {
+            check(max_rel_vs_clamped < 5e-3f,
+                  "q4_qsa_score_f16_tc extreme_idx_q diverged from clamped FP32 reference");
+        }
+    }
+
+    // Recall@512 >= 99.5% vs exact FP32 reference at 64K context (16384 blocks, top_blocks=512).
+    {
+        constexpr int idx_dim = 128;
+        constexpr int idx_heads = 4;
+        constexpr int idx_block = 4;
+        constexpr int max_blocks = 16384;
+        constexpr int top_blocks = 512;
+        constexpr int sel_cap = top_blocks * idx_block + idx_block;
+
+        auto pool_f32 = rand_rms_norm_rows(max_blocks, idx_dim, rng);
+        std::vector<uint16_t> pool_f16(pool_f32.size());
+        for (size_t i = 0; i < pool_f32.size(); ++i) pool_f16[i] = f32_to_idx_f16_host(pool_f32[i]);
+
+        DevBuf<float> d_pool_f32(pool_f32.size());
+        DevBuf<uint16_t> d_pool_f16(pool_f16.size());
+        d_pool_f32.upload(pool_f32);
+        d_pool_f16.upload(pool_f16);
+
+        for (int rows : {32, 64}) {
+            const int64_t pos = (int64_t) max_blocks * idx_block - rows;
+            auto iq = rand_rms_norm_rows(rows * idx_heads, idx_dim, rng);
+            DevBuf<float> d_iq(iq.size());
+            d_iq.upload(iq);
+
+            DevBuf<float> d_sc32((size_t) rows * max_blocks), d_sc_tc((size_t) rows * max_blocks);
+            DevBuf<int32_t> d_sel32((size_t) rows * sel_cap), d_sel_tc((size_t) rows * sel_cap);
+            DevBuf<int32_t> d_cnt32(rows), d_cnt_tc(rows);
+
+            q4_qsa_score(d_iq.ptr, d_pool_f32.ptr, d_sc32.ptr, max_blocks, max_blocks,
+                         idx_heads, idx_dim, idx_block, pos, rows, st);
+            q4_qsa_topk(d_sc32.ptr, max_blocks, d_sel32.ptr, sel_cap, d_cnt32.ptr,
+                        top_blocks, idx_block, pos, rows, st);
+
+            q4_qsa_score_f16(d_iq.ptr, d_pool_f16.ptr, d_sc_tc.ptr, max_blocks, max_blocks,
+                             idx_heads, idx_dim, idx_block, pos, rows, st);
+            q4_qsa_topk(d_sc_tc.ptr, max_blocks, d_sel_tc.ptr, sel_cap, d_cnt_tc.ptr,
+                        top_blocks, idx_block, pos, rows, st);
+            ck(cudaStreamSynchronize(st), "sync tc recall512");
+
+            const auto sc32 = d_sc32.download();
+            const auto sc_tc = d_sc_tc.download();
+            const auto sel32 = d_sel32.download();
+            const auto sel_tc = d_sel_tc.download();
+            const auto cnt32 = d_cnt32.download();
+            const auto cnt_tc = d_cnt_tc.download();
+
+            double min_recall = 1.0, sum_recall = 0.0;
+            float max_rel_err = 0.0f;
+            for (int r = 0; r < rows; ++r) {
+                check(cnt32[r] == cnt_tc[r], "TC Recall@512: sel_count mismatch vs FP32 topk");
+                const int64_t nv = (pos + r + 1) / idx_block;
+                const float* s32 = sc32.data() + (size_t) r * max_blocks;
+                const float* stc = sc_tc.data() + (size_t) r * max_blocks;
+                for (int64_t b = 0; b < nv && b < max_blocks; ++b) {
+                    const float denom = std::max(std::fabs(s32[b]), 1.0f);
+                    max_rel_err = std::max(max_rel_err, std::fabs(stc[b] - s32[b]) / denom);
+                }
+                const int32_t* id32 = sel32.data() + (size_t) r * sel_cap;
+                const int32_t* idtc = sel_tc.data() + (size_t) r * sel_cap;
+                const int blk_cells = top_blocks * idx_block;
+                std::unordered_set<int32_t> ref_blocks;
+                ref_blocks.reserve((size_t) top_blocks * 2u);
+                for (int k = 0; k < top_blocks; ++k) ref_blocks.insert(id32[k * idx_block] / idx_block);
+                int hits = 0;
+                for (int k = 0; k < top_blocks; ++k) {
+                    if (ref_blocks.count(idtc[k * idx_block] / idx_block)) ++hits;
+                }
+                for (int j = blk_cells; j < cnt32[r]; ++j) {
+                    check(id32[j] == idtc[j], "TC Recall@512: tail cell mismatch");
+                }
+                const double rec = (double) hits / (double) top_blocks;
+                min_recall = std::min(min_recall, rec);
+                sum_recall += rec;
+            }
+            const double avg_recall = sum_recall / (double) rows;
+            std::printf("[6] TC Recall@512 (rows=%2d, 16384 blks)     : min=%.4f avg=%.4f max_rel_err=%.4e\n",
+                        rows, min_recall, avg_recall, max_rel_err);
+            check(min_recall >= 0.995, "TC Recall@512 min fell below 0.995");
+            check(avg_recall >= 0.995, "TC Recall@512 avg fell below 0.995");
+            check(max_rel_err < 5e-3f, "TC Recall@512 max relative score error exceeded 5e-3");
+        }
+    }
 }
 
 }  // namespace
@@ -719,6 +1220,7 @@ int main(int argc, char** argv) {
     test_idx_store_pool_seqs_f16(rng, st);
     test_qsa_score_f16(rng, st);
     test_gate0_recall512(rng, st);
+    test_qsa_score_f16_tc(rng, st);
 
     ck(cudaStreamDestroy(st), "streamDestroy");
     std::printf("ALL poly_qsa_idx_f16_test checks PASSED\n");

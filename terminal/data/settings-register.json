@@ -50475,6 +50475,40 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_IDX_POOL_FP16_TC",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qsa_idx_f16_test.cu",
+     "line": 96,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/qwen4_qsa_idx_f16.cu",
+     "line": 416,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in CUDA SM80+ Tensor Core FP16 QSA indexer prompt scorer (default OFF =0; =1 uses m16n8k16 FP16 MMA when STRATA_POLY_IDX_POOL_FP16=1 and rows>=16, leaving the SIMT tiled path bit-exact when OFF).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_INKLING_BELL_MULTI",
    "backends": [
     "cuda",
