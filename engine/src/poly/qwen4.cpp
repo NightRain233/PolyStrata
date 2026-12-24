@@ -93,6 +93,7 @@
 #include <unistd.h>
 #endif
 #include "ple_warmer_os.hpp"
+#include "kv_compact_helper.hpp"
 #include "kv_restore_clear.hpp"
 
 namespace strata::poly {
@@ -3416,7 +3417,9 @@ void Qwen4::alloc_caches() {
     }
 
 #if !defined(STRATA_GPU_SYCL)
-    refresh_kv_compact_table();
+    if (!(poly::lazy_kv_compact_enabled() && in_take_bound_)) {
+        refresh_kv_compact_table();
+    }
 #endif
     chunk_ = (int) std::clamp<size_t>(kScoreFloats / ((size_t) n_head_ * opt_.max_context), size_t(1), (size_t) rows_);
     if (axes_) return;
@@ -17284,12 +17287,7 @@ void Qwen4::alloc_ro_verify() {
 #if !defined(STRATA_GPU_SYCL)
 void Qwen4::refresh_kv_compact_table() {
     if (!d_kv_compact_ || kv_compact_count_ <= 0) return;
-    std::vector<Q4KvCompactLayer> kv_layers;
-    kv_layers.reserve((size_t) kv_compact_count_);
-    for (CacheSlot& S : slots_) {
-        if (!runs(S.il) || S.il >= n_layer_) continue;
-        const Block& B = blocks_[(size_t) S.il];
-        if (B.gdn) continue;
+    const auto pack_layer = [&](const CacheSlot& S) noexcept -> Q4KvCompactLayer {
         Q4KvCompactLayer kl{};
         if (nvfp4_kv()) {
             kl.k_primary = S.k_nvfp4;
@@ -17310,7 +17308,60 @@ void Qwen4::refresh_kv_compact_table() {
             kl.k_primary = S.keys;
             kl.v_primary = S.vals;
         }
-        kv_layers.push_back(kl);
+        return kl;
+    };
+    const auto upload_slice = [&](size_t off, size_t bytes) {
+#if defined(STRATA_GPU_METAL)
+        if (auto* hv = gpu::host_view(d_kv_compact_ + off)) {
+            std::memcpy(hv, kv_compact_host_.data() + off, bytes);
+        } else {
+            h2d(d_kv_compact_ + off, kv_compact_host_.data() + off, bytes);
+        }
+#else
+        h2d(d_kv_compact_ + off, kv_compact_host_.data() + off, bytes);
+#endif
+    };
+
+    if (poly::lazy_kv_compact_enabled()) {
+        const int n_seq = sequences();
+        if (n_seq <= 0 || bound_ < 0 || bound_ >= n_seq) return;
+        constexpr int kStackCap = 64;
+        Q4KvCompactLayer cur_stack[kStackCap]{};
+        std::vector<Q4KvCompactLayer> cur_heap;
+        Q4KvCompactLayer* cur = cur_stack;
+        if (kv_compact_count_ > kStackCap) {
+            cur_heap.resize((size_t) kv_compact_count_);
+            cur = cur_heap.data();
+        }
+        int count = 0;
+        for (const CacheSlot& S : slots_) {
+            if (!runs(S.il) || S.il >= n_layer_) continue;
+            const Block& B = blocks_[(size_t) S.il];
+            if (B.gdn) continue;
+            if (count >= kv_compact_count_) return;
+            cur[count++] = pack_layer(S);
+        }
+        if (count != kv_compact_count_) return;
+        const size_t total = (size_t) n_seq * (size_t) kv_compact_count_;
+        if (kv_compact_host_.size() == total) {
+            static_assert(sizeof(Q4KvCompactLayer) == 6 * sizeof(void*),
+                          "Q4KvCompactLayer must have no padding");
+            size_t off = 0, bytes = 0;
+            if (poly::kv_compact_update_bound_slice(kv_compact_host_, n_seq, bound_, kv_compact_count_, cur,
+                                                    &off, &bytes)) {
+                upload_slice(off, bytes);
+            }
+            return;
+        }
+        // Defensive fallback: kv_compact_host_ size mismatch -> fall through to full-table rebuild below.
+    }
+    std::vector<Q4KvCompactLayer> kv_layers;
+    kv_layers.reserve((size_t) kv_compact_count_);
+    for (CacheSlot& S : slots_) {
+        if (!runs(S.il) || S.il >= n_layer_) continue;
+        const Block& B = blocks_[(size_t) S.il];
+        if (B.gdn) continue;
+        kv_layers.push_back(pack_layer(S));
     }
     if ((int) kv_layers.size() == kv_compact_count_) {
         const int n_seq = sequences();
@@ -17322,11 +17373,7 @@ void Qwen4::refresh_kv_compact_table() {
         if (kv_compact_host_.size() == total &&
             std::memcmp(kv_compact_host_.data() + off, kv_layers.data(), bytes) != 0) {
             std::memcpy(kv_compact_host_.data() + off, kv_layers.data(), bytes);
-            if (auto* hv = gpu::host_view(d_kv_compact_ + off)) {
-                std::memcpy(hv, kv_compact_host_.data() + off, bytes);
-            } else {
-                h2d(d_kv_compact_ + off, kv_compact_host_.data() + off, bytes);
-            }
+            upload_slice(off, bytes);
         }
 #else
         std::vector<Q4KvCompactLayer> all_kv;
