@@ -484,7 +484,6 @@ class ResolveAndRunRadixTest(unittest.TestCase):
         svc_pt, eng_pt, tok_pt = self._make_svc(max_context=8192)
         eng_pt.info = {"sessions": 1, "radix_prefix": 1}
         svc_pt.preserve_thinking = True
-        svc_pt.remember_reasoning("Previous answer text.", "RESTORED_HIDDEN_REASONING_BLOCK " * 10)
         req_pt = {
             "system": [{"type": "text", "text": "Sys."}],
             "messages": [
@@ -493,6 +492,12 @@ class ResolveAndRunRadixTest(unittest.TestCase):
                 {"role": "user", "content": [{"type": "text", "text": "SECOND_Q_MARKER", "cache_control": {"type": "ephemeral"}}]},
             ],
         }
+        t1_msgs, t1_tools, t1_kw = anthropic_to_messages({
+            "system": req_pt["system"],
+            "messages": req_pt["messages"][:1],
+        })
+        t1_ids, _, _ = svc_pt.prepare(t1_msgs, t1_tools, t1_kw, 64)
+        svc_pt._remember_reasoning(t1_ids, "Previous answer text.", (), "RESTORED_HIDDEN_REASONING_BLOCK " * 10)
         m_pt, t_pt, kw_pt = anthropic_to_messages(req_pt)
         pt_marks: list[int] = []
         ids_pt, _, _ = svc_pt.prepare(m_pt, t_pt, kw_pt, 64, req=req_pt, anthropic_req=req_pt,

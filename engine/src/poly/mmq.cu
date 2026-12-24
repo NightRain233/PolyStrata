@@ -147,6 +147,11 @@ bool Mmq::nvfp4(int, int64_t) { return false; }
 
 bool Mmq::nvfp4_fast() { return false; }
 
+bool Mmq::swiglu_nvfp4(const float*, void*, int, int, int64_t, float, float, float, const int32_t*, const float*,
+                       const float*, void*) {
+    return false;
+}
+
 // llama.cpp's tiles write dst's rows themselves; what a launch takes beside (the stream-k sums) comes from the
 // context's pool
 Mmq::Work Mmq::work(int, int64_t, int64_t, int64_t, bool, int64_t) { return {}; }

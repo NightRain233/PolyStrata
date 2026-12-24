@@ -5,6 +5,10 @@
 #include <cstdint>
 #include <string>
 
+namespace strata::poly {
+struct PolyTreeSpec16;
+}
+
 namespace strata::poly::metal_detail {
 
 struct MetalHwTopo;
@@ -83,10 +87,43 @@ void df2_baseline_gemm_q8(const void* const* w_q, const void* const* w_d, const 
                           float* const* ys, const int* n_outs, int n_mats, int n_in, int ncols,
                           const char* kname, void* stream);
 
-/// Pure selector for planar Q8_0 DFlash2 GEMM kernel and launch geometry (Apple9 M4 + Apple10 tiers).
+/// Pure selector for planar Q8_0 DFlash2 GEMM kernel and launch geometry (verified Apple9 + Apple10 tiers).
 const char* df2_gemm_q8_kernel_name(const MetalHwTopo& topo, uint64_t ram_bytes, int env, bool autotune,
                                     bool optimize, int ncols, int n_in, int total_rows, bool all_mult8,
                                     uint32_t* rows_per_tg_out = nullptr,
                                     uint32_t* threads_out = nullptr) noexcept;
+
+/// Opt-in Apple10 solo attention MPP and fast Tree16 selector toggles & test overrides (ALL default OFF = 0).
+const std::string& df2_attn_mpp_source();
+bool df2_attn_mpp_enabled() noexcept;
+void df2_attn_mpp_set_override(int v) noexcept;
+bool df2_attn_mpp_compile_pipeline() noexcept;
+
+bool df2_select_fast_enabled() noexcept;
+void df2_select_fast_set_override(int v) noexcept;
+const char* df2_select_tree16_kernel_name(bool codebook_q4, int n4, int n5, int n6, int n7) noexcept;
+
+/// Direct solo FP16 KV attention partition dispatchers (Apple10 MPP vs legacy reference, with optional n_spec/tag).
+bool df2_test_attn_part_f16_mpp(const float* q, const void* kring, const void* vring,
+                                const float* kblk, const float* vblk,
+                                const int32_t* s_dev, const int64_t* tag, const int32_t* ep_dev,
+                                const float* spec_k, const float* spec_v, float* part,
+                                int ring_slots, int window, int n_heads, int n_kv, int n_blk,
+                                int is_causal, int n_spec, void* stream);
+void df2_test_attn_part_f16_ref(const float* q, const void* kring, const void* vring,
+                                const float* kblk, const float* vblk,
+                                const int32_t* s_dev, const int64_t* tag, const int32_t* ep_dev,
+                                const float* spec_k, const float* spec_v, float* part,
+                                int ring_slots, int window, int n_heads, int n_kv, int n_blk,
+                                int is_causal, int n_spec, void* stream);
+
+/// Direct Metal dispatcher for `df2_select_tree16_fast_{bf16,q4}` (parallelized fast Tree16 selector).
+void dispatch_df2_select_tree16_fast_test(
+    bool codebook_q4, const float* hsel, const float* topval, const int32_t* toptok,
+    const void* pred_cb, const void* succ_cb, const int32_t* anchor_tok,
+    int32_t* out_tok, float* out_prob, PolyTreeSpec16* out_tree16, int64_t vocab_size,
+    int rank, int rows, int max_width, int target_nodes,
+    float out_mult, float softcap, float tree_temp, float depth_decay, void* stream,
+    const int32_t* draw_meta = nullptr, int32_t* out_q_ids = nullptr, float* out_q_p = nullptr);
 
 }  // namespace strata::poly::metal_detail

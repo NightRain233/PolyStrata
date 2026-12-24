@@ -39,11 +39,13 @@ public:
     static constexpr int kMaxDrafts = 7;    ///< max drafted tokens per round
 #if defined(STRATA_GPU_METAL)
     static constexpr int kMaxBatchSlots = 65;   ///< max independent per-sequence KV ring slots (slot 0 + lazy 1..64)
+    static constexpr int kMaxBatchReqs = 16;    ///< max simultaneous sequences per draft_batch() call (R64 opt-in)
+    static constexpr int kBatchLandingRows = 64; ///< device tap landing rows for batch verify (R64 opt-in; 32 when off)
 #else
     static constexpr int kMaxBatchSlots = 8;
-#endif
     static constexpr int kMaxBatchReqs = 8;     ///< max simultaneous sequences per draft_batch() call
     static constexpr int kBatchLandingRows = 32; ///< device tap landing rows for batch verify (sum of seq windows)
+#endif
     static constexpr int kRing = 2064;      ///< KV ring slots per layer (2048 sliding window + 16 slack)
     static constexpr int kTopK = 16;        ///< candidate selector top-k
 
@@ -253,9 +255,9 @@ public:
     /// Single-sequence draft against `slot`'s KV ring (delegates to cached single-slot path when slot == 0).
     bool draft_slot(int slot, const float* taps_dev, int n_new, int64_t pos0, int32_t anchor,
                     int32_t* drafts, float* probs, std::string& err);
-    /// Lazily allocated [kBatchLandingRows][n_taps * N] device tap landing buffer for concurrent batch verify.
+    /// Lazily allocated [batch_landing_rows()][n_taps * N] device tap landing buffer for concurrent batch verify.
     float* batch_landing(std::string& err);
-    int batch_landing_rows() const { return kBatchLandingRows; }
+    int batch_landing_rows() const;
     /// Single-sync batched draft across `n_reqs` (1..kMaxBatchReqs) distinct slots: ingests each slot's newly
     /// accepted taps from `batch_taps_dev[req.row_off .. + req.n_new)` and drafts all `n_reqs` blocks together.
     bool draft_batch(const float* batch_taps_dev, const BatchSlotReq* reqs, int n_reqs,

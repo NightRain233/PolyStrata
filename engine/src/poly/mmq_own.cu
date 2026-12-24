@@ -446,6 +446,33 @@ bool Mmq::nvfp4_fast() {
 #endif
 }
 
+bool Mmq::swiglu_nvfp4(const float* gu, void* xq, int ggml_type, int n_ff, int64_t rows, float limit,
+                       float g_scale, float u_scale, const int32_t* ex_ids, const float* g_scales,
+                       const float* u_scales, void* stream) {
+#if STRATA_POLY_X2
+    if (n_ff <= 0 || rows <= 0 || !x2_rows(ggml_type, n_ff)) return false;
+    if (!gu || !xq || ((uintptr_t) gu % 16) != 0 || ((uintptr_t) xq % 4) != 0) return false;
+    if ((g_scales || u_scales) && !ex_ids) return false;
+    nvfp4_x2_swiglu_quantize(gu, static_cast<uint8_t*>(xq), n_ff, rows, limit, g_scale, u_scale,
+                             ex_ids, g_scales, u_scales, stream);
+    return true;
+#else
+    (void) gu;
+    (void) xq;
+    (void) ggml_type;
+    (void) n_ff;
+    (void) rows;
+    (void) limit;
+    (void) g_scale;
+    (void) u_scale;
+    (void) ex_ids;
+    (void) g_scales;
+    (void) u_scales;
+    (void) stream;
+    return false;
+#endif
+}
+
 void Mmq::quantize(const float* x, const int32_t* ids, void* xq, int ggml_type, int64_t cols, int64_t ld, int64_t rows,
                    void* stream) {
     if (rows <= 0) return;

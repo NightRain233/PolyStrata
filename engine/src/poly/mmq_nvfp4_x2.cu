@@ -97,6 +97,134 @@ __global__ void quantize_kernel(const float* __restrict__ x, const int32_t* __re
 }
 
 #ifdef STRATA_X2_FP4
+__device__ __forceinline__ float swiglu_elem(float raw_g, float raw_u, float g_sc, float u_sc, float limit) {
+    const float g = fminf(raw_g * g_sc, limit);
+    const float u = fminf(fmaxf(raw_u * u_sc, -limit), limit);
+    return g / (1.0f + expf(-g)) * u;
+}
+#endif
+
+// Fused SwiGLU + clamp -> two-term NVFP4 activation quantization (STRATA_POLY_NVFP4_SWIGLU_FUSE=1).
+// One warp a row: matches swiglu_clamp_rows_kernel() + quantize_kernel() bit-for-bit.
+// MAX_SUB == 1 (n_ff <= 512) and MAX_SUB == 2 (512 < n_ff <= 1024) hold each lane's 16-element sub-blocks in
+// registers (single read of gu_); MAX_SUB == 0 (n_ff > 1024) runs two clean passes over gu_ with zero spilling.
+template <int MAX_SUB>
+__global__ void swiglu_quantize_kernel(const float* __restrict__ gu, uint8_t* __restrict__ xq, int n_ff,
+                                       int64_t rows, float limit, float g_scale, float u_scale,
+                                       const int32_t* __restrict__ ex_ids, const float* __restrict__ g_scales,
+                                       const float* __restrict__ u_scales) {
+#ifdef STRATA_X2_FP4
+    const int lane = threadIdx.x % 32;
+    const int64_t r = (int64_t) blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    if (r >= rows) return;
+
+    float g_sc = g_scale;
+    float u_sc = u_scale;
+    if (ex_ids && (g_scales || u_scales)) {
+        const int32_t e = ex_ids[r];
+        if (g_scales) g_sc = g_scales[e];
+        if (u_scales) u_sc = u_scales[e];
+    }
+
+    const float* gate = gu + (size_t) r * (size_t) n_ff * 2;
+    const float* up_row = gate + n_ff;
+    const int n_sub = n_ff / 16;
+    float m = 0.0f;
+
+    if constexpr (MAX_SUB > 0) {
+        constexpr int kSubs = MAX_SUB > 0 ? MAX_SUB : 1;
+        float vals[kSubs][16];
+#pragma unroll
+        for (int k = 0; k < kSubs; ++k) {
+            const int s = lane + 32 * k;
+            if (s < n_sub) {
+                const float* gp = gate + 16 * s;
+                const float* up = up_row + 16 * s;
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const float4 gv = ((const float4*) gp)[q];
+                    const float4 uv = ((const float4*) up)[q];
+                    const float h0 = swiglu_elem(gv.x, uv.x, g_sc, u_sc, limit);
+                    const float h1 = swiglu_elem(gv.y, uv.y, g_sc, u_sc, limit);
+                    const float h2 = swiglu_elem(gv.z, uv.z, g_sc, u_sc, limit);
+                    const float h3 = swiglu_elem(gv.w, uv.w, g_sc, u_sc, limit);
+                    vals[k][4 * q + 0] = h0;
+                    vals[k][4 * q + 1] = h1;
+                    vals[k][4 * q + 2] = h2;
+                    vals[k][4 * q + 3] = h3;
+                    m = max_abs(max_abs(max_abs(max_abs(m, h0), h1), h2), h3);
+                }
+            }
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o /= 2) m = max_abs(m, __shfl_xor_sync(0xffffffffu, m, o));
+        const float g = row_scale(m);
+        uint8_t* row = xq + (size_t) r * row_bytes(n_ff);
+#pragma unroll
+        for (int k = 0; k < kSubs; ++k) {
+            const int s = lane + 32 * k;
+            if (s < n_sub) {
+                uint8_t* pair = row + (size_t) (s / 4) * kPairBytes;
+                const int sub = s % 4;
+#pragma unroll
+                for (int term = 0; term < 2; ++term) {
+                    uint8_t d = 0;
+                    uint32_t q[2] = {0, 0};
+                    if (g > 0.0f) term16(vals[k], g, d, (uint8_t*) q);
+                    uint8_t* blk = pair + term * kBlockBytes;
+                    blk[sub] = d;
+                    ((uint32_t*) (blk + 4 + 8 * sub))[0] = q[0];   // a block's codes are 4-byte aligned
+                    ((uint32_t*) (blk + 4 + 8 * sub))[1] = q[1];
+                }
+            }
+        }
+        if (lane == 0) ((float*) (xq + (size_t) rows * row_bytes(n_ff)))[r] = g;
+    } else {
+        for (int i = lane; i < n_ff / 4; i += 32) {
+            const float4 gv = ((const float4*) gate)[i];
+            const float4 uv = ((const float4*) up_row)[i];
+            const float h0 = swiglu_elem(gv.x, uv.x, g_sc, u_sc, limit);
+            const float h1 = swiglu_elem(gv.y, uv.y, g_sc, u_sc, limit);
+            const float h2 = swiglu_elem(gv.z, uv.z, g_sc, u_sc, limit);
+            const float h3 = swiglu_elem(gv.w, uv.w, g_sc, u_sc, limit);
+            m = max_abs(max_abs(max_abs(max_abs(m, h0), h1), h2), h3);
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o /= 2) m = max_abs(m, __shfl_xor_sync(0xffffffffu, m, o));
+        const float g = row_scale(m);
+        uint8_t* row = xq + (size_t) r * row_bytes(n_ff);
+        for (int s = lane; s < n_sub; s += 32) {
+            float v[16];
+            const float* gp = gate + 16 * s;
+            const float* up = up_row + 16 * s;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const float4 gv = ((const float4*) gp)[q];
+                const float4 uv = ((const float4*) up)[q];
+                v[4 * q + 0] = swiglu_elem(gv.x, uv.x, g_sc, u_sc, limit);
+                v[4 * q + 1] = swiglu_elem(gv.y, uv.y, g_sc, u_sc, limit);
+                v[4 * q + 2] = swiglu_elem(gv.z, uv.z, g_sc, u_sc, limit);
+                v[4 * q + 3] = swiglu_elem(gv.w, uv.w, g_sc, u_sc, limit);
+            }
+            uint8_t* pair = row + (size_t) (s / 4) * kPairBytes;
+            const int sub = s % 4;
+#pragma unroll
+            for (int term = 0; term < 2; ++term) {
+                uint8_t d = 0;
+                uint32_t q[2] = {0, 0};
+                if (g > 0.0f) term16(v, g, d, (uint8_t*) q);
+                uint8_t* blk = pair + term * kBlockBytes;
+                blk[sub] = d;
+                ((uint32_t*) (blk + 4 + 8 * sub))[0] = q[0];   // a block's codes are 4-byte aligned
+                ((uint32_t*) (blk + 4 + 8 * sub))[1] = q[1];
+            }
+        }
+        if (lane == 0) ((float*) (xq + (size_t) rows * row_bytes(n_ff)))[r] = g;
+    }
+#endif
+}
+
+#ifdef STRATA_X2_FP4
 __device__ __forceinline__ uint32_t smem_u32(const void* p) { return (uint32_t) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void copy8(void* dst, const void* src) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" ::"r"(smem_u32(dst)), "l"(src));
@@ -358,6 +486,32 @@ void nvfp4_x2_quantize(const float* x, const int32_t* ids, void* xq, int64_t col
     quantize_kernel<<<(unsigned) ((rows + kRowsPerBlock - 1) / kRowsPerBlock), 32 * kRowsPerBlock, 0,
                       (cudaStream_t) stream>>>(x, ids, (uint8_t*) xq, (int) cols, ld, rows);
     ck(cudaGetLastError(), "quantize");
+}
+
+void nvfp4_x2_swiglu_quantize(const float* gu, uint8_t* xq, int n_ff, int64_t rows, float limit, float g_scale,
+                              float u_scale, const int32_t* ex_ids, const float* g_scales, const float* u_scales,
+                              void* stream) {
+    if (rows <= 0) return;
+    if (n_ff <= 0 || n_ff % kBlock != 0)
+        throw std::runtime_error("nvfp4 x2 swiglu: rows of " + std::to_string(n_ff) + " values");
+    if (!gu || !xq || (uintptr_t) gu % 16 != 0 || (uintptr_t) xq % 4 != 0)
+        throw std::runtime_error("nvfp4 x2 swiglu: unaligned or null buffer");
+    if ((g_scales || u_scales) && !ex_ids)
+        throw std::invalid_argument("nvfp4 x2 swiglu: per-expert scales require ex_ids");
+    constexpr int kRowsPerBlock = 8;
+    const unsigned blocks = (unsigned) ((rows + kRowsPerBlock - 1) / kRowsPerBlock);
+    const cudaStream_t s = (cudaStream_t) stream;
+    if (n_ff <= 512) {
+        swiglu_quantize_kernel<1><<<blocks, 32 * kRowsPerBlock, 0, s>>>(
+            gu, xq, n_ff, rows, limit, g_scale, u_scale, ex_ids, g_scales, u_scales);
+    } else if (n_ff <= 1024) {
+        swiglu_quantize_kernel<2><<<blocks, 32 * kRowsPerBlock, 0, s>>>(
+            gu, xq, n_ff, rows, limit, g_scale, u_scale, ex_ids, g_scales, u_scales);
+    } else {
+        swiglu_quantize_kernel<0><<<blocks, 32 * kRowsPerBlock, 0, s>>>(
+            gu, xq, n_ff, rows, limit, g_scale, u_scale, ex_ids, g_scales, u_scales);
+    }
+    ck(cudaGetLastError(), "swiglu quantize");
 }
 
 void nvfp4_x2_mul(const void* w, int64_t w_rows, int64_t w_cols, size_t stride, int n, const void* xq,

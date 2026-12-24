@@ -13,6 +13,7 @@
 //      isolation across `draft_chain()`, `draft_slot()`, and `draft_fused_after_window()`.
 #include "test_utils.hpp"
 #include "dflash2_poly.hpp"
+#include "dflash2_a10_test.hpp"
 #include "poly_tree.hpp"
 #include "strata/gpu/metal.hpp"
 #include "strata/poly/kernels.hpp"
@@ -394,6 +395,45 @@ int test_select_kernels_parity(g::Stream s) {
                 std::printf("FAIL select_tree16_%s T=0 bit-exact mismatch\n", cb_lbl);
                 ++bad;
             }
+
+            // 1d) df2_select_tree16_fast: nullptr vs draw_temp=0 (branching tree16 untouched bit-for-bit!)
+            reset_outputs();
+            p::metal_detail::dispatch_df2_select_tree16_fast_test(
+                cb_q4 != 0, d_hp.as(), d_unary.as(), d_tok.as<int32_t>(), pred_p, succ_p,
+                d_anc.as<int32_t>(), d_out_tok.as<int32_t>(), d_out_prob.as(),
+                d_out_tree16.as<p::PolyTreeSpec16>(), kVocab, kRank, kMaxDrafts, 3, 12,
+                out_mult, softcap, 1.0f, 0.96f, s, nullptr, nullptr, nullptr);
+            ck(g::stream_synchronize(s));
+            auto t16f_null_tok = d_out_tok.read<int32_t>(16);
+            auto t16f_null_prob = d_out_prob.read<float>(16);
+            auto t16f_null_spec = d_out_tree16.read<p::PolyTreeSpec16>(1)[0];
+
+            reset_outputs();
+            p::metal_detail::dispatch_df2_select_tree16_fast_test(
+                cb_q4 != 0, d_hp.as(), d_unary.as(), d_tok.as<int32_t>(), pred_p, succ_p,
+                d_anc.as<int32_t>(), d_out_tok.as<int32_t>(), d_out_prob.as(),
+                d_out_tree16.as<p::PolyTreeSpec16>(), kVocab, kRank, kMaxDrafts, 3, 12,
+                out_mult, softcap, 1.0f, 0.96f, s,
+                d_draw_meta.as<int32_t>(), d_q_ids.as<int32_t>(), d_q_p.as<float>());
+            ck(g::stream_synchronize(s));
+            auto t16f_t0_tok = d_out_tok.read<int32_t>(16);
+            auto t16f_t0_prob = d_out_prob.read<float>(16);
+            auto t16f_t0_spec = d_out_tree16.read<p::PolyTreeSpec16>(1)[0];
+            auto t16f_t0_qids = d_q_ids.read<int32_t>(kQTotal + kGuard);
+            auto t16f_t0_qp = d_q_p.read<float>(kQTotal + kGuard);
+            if (t16f_t0_tok != t16f_null_tok ||
+                std::memcmp(t16f_t0_prob.data(), t16f_null_prob.data(), 16u * sizeof(float)) != 0 ||
+                std::memcmp(&t16f_t0_spec, &t16f_null_spec, sizeof(p::PolyTreeSpec16)) != 0) {
+                std::printf("FAIL select_tree16_fast_%s T=0 bit-exact mismatch\n", cb_lbl);
+                ++bad;
+            }
+            for (int k = 0; k < kQTotal + kGuard; ++k) {
+                if (t16f_t0_qids[size_t(k)] != kCanaryId || t16f_t0_qp[size_t(k)] != kCanaryP) {
+                    std::printf("FAIL select_tree16_fast_%s T=0 unexpectedly wrote q buffer at %d\n", cb_lbl, k);
+                    ++bad;
+                    break;
+                }
+            }
         }
 
         // ---- Case 2: T > 0 (0.4f, 1.0f) across select, select_tree, select_tree16 ----
@@ -545,6 +585,57 @@ int test_select_kernels_parity(g::Stream s) {
                     ++bad;
                 }
             }
+
+            // 2e) df2_select_tree16_fast with target_nodes = 16 (lin_rows capped at 7, zero overflow)
+            reset_outputs();
+            p::metal_detail::dispatch_df2_select_tree16_fast_test(
+                cb_q4 != 0, d_hp.as(), d_unary.as(), d_tok.as<int32_t>(), pred_p, succ_p,
+                d_anc.as<int32_t>(), d_out_tok.as<int32_t>(), d_out_prob.as(),
+                d_out_tree16.as<p::PolyTreeSpec16>(), kVocab, kRank, kMaxDrafts, 3, 16,
+                out_mult, softcap, 1.0f, 0.96f, s,
+                d_draw_meta.as<int32_t>(), d_q_ids.as<int32_t>(), d_q_p.as<float>());
+            ck(g::stream_synchronize(s));
+            auto got16f_tok = d_out_tok.read<int32_t>(16);
+            auto got16f_prob = d_out_prob.read<float>(16);
+            check_linear_q("select_tree16_fast_n16", kMaxDrafts, got16f_tok, got16f_prob,
+                           d_q_ids.read<int32_t>(kQTotal + kGuard), d_q_p.read<float>(kQTotal + kGuard));
+            for (int r = kMaxDrafts; r < 16; ++r) {
+                if (got16f_tok[size_t(r)] != 0 || got16f_prob[size_t(r)] != 0.0f) {
+                    std::printf("FAIL select_tree16_fast_%s T=%.1f tail[%d] not zeroed\n", cb_lbl, draw_temp, r);
+                    ++bad;
+                }
+            }
+            {
+                p::PolyTreeSpec16 got_tree16 = d_out_tree16.read<p::PolyTreeSpec16>(1)[0];
+                p::PolyTreeSpec16 ref_tree16{};
+                p::fill_linear_poly_tree16(&ref_tree16, kMaxDrafts + 1);
+                if (std::memcmp(&got_tree16, &ref_tree16, sizeof(p::PolyTreeSpec16)) != 0) {
+                    std::printf("FAIL select_tree16_fast_%s T=%.1f did not emit linear PolyTreeSpec16\n", cb_lbl, draw_temp);
+                    ++bad;
+                }
+            }
+
+            // 2f) df2_select_tree16_fast with target_nodes = 5 (lin_rows = 4 < rows = 7)
+            reset_outputs();
+            p::metal_detail::dispatch_df2_select_tree16_fast_test(
+                cb_q4 != 0, d_hp.as(), d_unary.as(), d_tok.as<int32_t>(), pred_p, succ_p,
+                d_anc.as<int32_t>(), d_out_tok.as<int32_t>(), d_out_prob.as(),
+                d_out_tree16.as<p::PolyTreeSpec16>(), kVocab, kRank, kMaxDrafts, 3, 5,
+                out_mult, softcap, 1.0f, 0.96f, s,
+                d_draw_meta.as<int32_t>(), d_q_ids.as<int32_t>(), d_q_p.as<float>());
+            ck(g::stream_synchronize(s));
+            check_linear_q("select_tree16_fast_n5", 4,
+                           d_out_tok.read<int32_t>(16), d_out_prob.read<float>(16),
+                           d_q_ids.read<int32_t>(kQTotal + kGuard), d_q_p.read<float>(kQTotal + kGuard));
+            {
+                p::PolyTreeSpec16 got_tree16 = d_out_tree16.read<p::PolyTreeSpec16>(1)[0];
+                p::PolyTreeSpec16 ref_tree16{};
+                p::fill_linear_poly_tree16(&ref_tree16, 5);
+                if (std::memcmp(&got_tree16, &ref_tree16, sizeof(p::PolyTreeSpec16)) != 0) {
+                    std::printf("FAIL select_tree16_fast_%s n=5 T=%.1f linear tree16 mismatch\n", cb_lbl, draw_temp);
+                    ++bad;
+                }
+            }
         }
 
         // ---- Case 3: Determinism (same seed) & Diversity (across 16 seeds) ----
@@ -665,11 +756,21 @@ int test_select_kernels_parity(g::Stream s) {
                 d_draw_meta.as<int32_t>(), d_q_ids.as<int32_t>(), d_q_p.as<float>());
             ck(g::stream_synchronize(s));
             check_inf("select_tree16");
+
+            reset_outputs();
+            p::metal_detail::dispatch_df2_select_tree16_fast_test(
+                cb_q4 != 0, d_hp.as(), d_unary.as(), d_bad_tok.as<int32_t>(), pred_p, succ_p,
+                d_anc.as<int32_t>(), d_out_tok.as<int32_t>(), d_out_prob.as(),
+                d_out_tree16.as<p::PolyTreeSpec16>(), kVocab, kRank, kMaxDrafts, 3, 12,
+                out_mult, softcap, 1.0f, 0.96f, s,
+                d_draw_meta.as<int32_t>(), d_q_ids.as<int32_t>(), d_q_p.as<float>());
+            ck(g::stream_synchronize(s));
+            check_inf("select_tree16_fast");
         }
     }
 
     if (!bad) {
-        std::printf("df2_draw_context_parity: kernel parity (bf16/q4 x select/tree/tree16 x T=0/0.4/1.0/all-inf) OK\n");
+        std::printf("df2_draw_context_parity: kernel parity (bf16/q4 x select/tree/tree16/tree16_fast x T=0/0.4/1.0/all-inf) OK\n");
     }
     return bad;
 }
@@ -1173,6 +1274,70 @@ int test_drafter_icb_and_lifecycle() {
         if (dctx.valid || t16_nan_tok != t16_ref_tok || df2.last_tree16()->is_linear ||
             std::memcmp(df2.last_tree16(), &t16_ref, sizeof(p::PolyTreeSpec16)) != 0) {
             std::printf("FAIL tree16_mode NaN collapsed tree16 or leaked dctx.valid=%d\n", int(dctx.valid));
+            ++bad;
+        }
+        df2.set_tree16_mode(false);
+
+        // 10b) df2_select_fast=1 ICB toggle: T=0 (branching) -> T=0.8 (linear + dctx) -> T=0 (branching) -> NaN (branching)
+        struct FastSelGuard {
+            FastSelGuard() { p::metal_detail::df2_select_fast_set_override(1); }
+            ~FastSelGuard() { p::metal_detail::df2_select_fast_set_override(-1); }
+        } fast_sel_guard;
+
+        df2.set_tree16_mode(true, 12, 2.0f, 0.96f, 3);
+        dctx.clear();
+        std::vector<int32_t> t16f_t0_tok(15), t16f_st_tok(15), t16f_back_tok(15), t16f_nan_tok(15);
+        if (!df2.draft(nullptr, 0, pos0, anchor, t16f_t0_tok.data(), nullptr, err) || !df2.last_tree16()) {
+            std::printf("FAIL tree16_fast T=0 draft: %s\n", err.c_str());
+            return 1;
+        }
+        const double cap_t16f = df2.ms_capture;
+        const p::PolyTreeSpec16 t16f_ref = *df2.last_tree16();
+        if (t16f_ref.is_linear || dctx.valid) {
+            std::printf("FAIL tree16_fast T=0 unexpectedly linear or set dctx.valid=%d\n", int(dctx.valid));
+            ++bad;
+        }
+
+        dctx.clear();
+        dctx.temperature = 0.8f;
+        dctx.seed = 0x123456789abcdef0ull;
+        dctx.counter = 64ull;
+        if (!df2.draft(nullptr, 0, pos0, anchor, t16f_st_tok.data(), nullptr, err) || !df2.last_tree16()) {
+            std::printf("FAIL tree16_fast T=0.8 draft: %s\n", err.c_str());
+            return 1;
+        }
+        std::vector<int32_t> t16f_st_head(t16f_st_tok.begin(), t16f_st_tok.begin() + nd);
+        if (df2.ms_capture != cap_t16f || !df2.last_tree16()->is_linear ||
+            df2.last_tree16()->n != uint8_t(nd + 1) || !dctx.valid || dctx.n_drafts != nd ||
+            t16f_st_head != stoch_graph_tok ||
+            std::memcmp(dctx.q_ids, graph_dctx.q_ids, size_t(nd * kTopK) * sizeof(int32_t)) != 0 ||
+            std::memcmp(dctx.q_p, graph_dctx.q_p, size_t(nd * kTopK) * sizeof(float)) != 0) {
+            std::printf("FAIL tree16_fast T=0.8 mismatch or re-captured graph\n");
+            ++bad;
+        }
+
+        dctx.temperature = 0.0f;
+        if (!df2.draft(nullptr, 0, pos0, anchor, t16f_back_tok.data(), nullptr, err) || !df2.last_tree16()) {
+            std::printf("FAIL tree16_fast back T=0 draft: %s\n", err.c_str());
+            return 1;
+        }
+        if (df2.ms_capture != cap_t16f || dctx.valid || t16f_back_tok != t16f_t0_tok ||
+            std::memcmp(df2.last_tree16(), &t16f_ref, sizeof(p::PolyTreeSpec16)) != 0) {
+            std::printf("FAIL tree16_fast back T=0 diverged from T=0 branching ref\n");
+            ++bad;
+        }
+
+        dctx.temperature = std::numeric_limits<float>::quiet_NaN();
+        dctx.seed = 0x77777777ull;
+        dctx.counter = 99ull;
+        dctx.valid = true;
+        if (!df2.draft(nullptr, 0, pos0, anchor, t16f_nan_tok.data(), nullptr, err) || !df2.last_tree16()) {
+            std::printf("FAIL tree16_fast NaN draft: %s\n", err.c_str());
+            return 1;
+        }
+        if (dctx.valid || t16f_nan_tok != t16f_t0_tok || df2.last_tree16()->is_linear ||
+            std::memcmp(df2.last_tree16(), &t16f_ref, sizeof(p::PolyTreeSpec16)) != 0) {
+            std::printf("FAIL tree16_fast NaN collapsed tree16 or leaked dctx.valid=%d\n", int(dctx.valid));
             ++bad;
         }
         df2.set_tree16_mode(false);

@@ -1015,12 +1015,18 @@ class CmakeDefineAndShard(unittest.TestCase):
                 self.assertEqual(set(events["pull_request"]["types"]),
                                  {"opened", "reopened", "synchronize", "ready_for_review", "labeled"})
                 self.assertIn("workflow_dispatch", events)
+                self.assertIn("push", events)
+                if name == "check":
+                    self.assertEqual(events["schedule"], [{"cron": "17 4 * * *"}])
                 self.assertIn("github.run_id", data["concurrency"]["group"])
                 self.assertEqual(data["concurrency"]["cancel-in-progress"],
                                  "${{ github.event_name == 'pull_request' }}")
-                for job in data["jobs"].values():
-                    self.assertIn("run-ci", job["if"])
-                    self.assertIn("github.event.pull_request.draft", job["if"])
+                for job_id, job in data["jobs"].items():
+                    if name == "check" and job_id == "main-smoke":
+                        self.assertEqual(job["if"], "github.event_name == 'push'")
+                    else:
+                        self.assertIn("run-ci", job["if"])
+                        self.assertIn("github.event.pull_request.draft", job["if"])
                     for step in job["steps"]:
                         options = step.get("with", {})
                         if options.get("cache") == "pip":
@@ -1052,16 +1058,33 @@ class CmakeDefineAndShard(unittest.TestCase):
             yaml = None
         if yaml is not None:
             data = yaml.safe_load(text)
+            events = data[True]
+            self.assertEqual(events["push"]["branches"], ["main"])
+            self.assertEqual(events["push"]["paths"], events["pull_request"]["paths"])
+            self.assertEqual(events["schedule"], [{"cron": "17 4 * * *"}])
+            self.assertIn("workflow_dispatch", events)
+            smoke = data["jobs"]["main-smoke"]
+            self.assertEqual(smoke["if"], "github.event_name == 'push'")
+            self.assertEqual(smoke["runs-on"], "ubuntu-24.04")
+            self.assertEqual(smoke["strategy"]["max-parallel"], 2)
+            smoke_inc = smoke["strategy"]["matrix"]["include"]
+            self.assertEqual([e["only"] for e in smoke_inc], ["cmake-cpu", "py-tools"])
+            linux = data["jobs"]["linux"]
             win = data["jobs"]["windows"]
+            for job_id, job in (("linux", linux), ("windows", win)):
+                self.assertTrue(job["if"].startswith("github.event_name != 'push' && ("), (job_id, job["if"]))
+                self.assertIn("github.event_name != 'pull_request'", job["if"])
+            self.assertEqual(smoke["steps"][:-1], linux["steps"][:-1])
+            self.assertEqual(smoke["steps"][-1]["uses"], linux["steps"][-1]["uses"])
             self.assertEqual(win["strategy"]["max-parallel"], 3)
-            self.assertEqual(data["jobs"]["linux"]["strategy"]["max-parallel"], 2)
+            self.assertEqual(linux["strategy"]["max-parallel"], 2)
             self.assertNotIn("macos", data["jobs"])
             mac = yaml.safe_load(wf_path.with_name("check-macos.yml").read_text(encoding="utf-8"))
             self.assertNotEqual(mac["concurrency"]["group"], data["concurrency"]["group"])
             self.assertTrue(any("--only py-tools" in step.get("run", "") for step in mac["jobs"]["macos"]["steps"]))
             # PyYAML parses the unquoted workflow key 'on' as True.
             self.assertEqual(set(mac[True]["push"]["paths"]),
-                             set(data[True]["push"]["paths"]) | {".github/workflows/check-macos.yml"})
+                             set(events["push"]["paths"]) | {".github/workflows/check-macos.yml"})
             mac_pr = mac[True]["pull_request"]["paths"]
             self.assertNotIn("engine/src/**", mac_pr)
             self.assertNotIn("engine/metal/**", mac_pr)

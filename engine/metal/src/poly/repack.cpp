@@ -1,6 +1,7 @@
 // engine/metal/src/poly/repack.cpp - Load-time Planar Q8_0 (legacy), TileQ8_0_K8, and TileQ6K_N8
 // repack, registry, hard guards, and Metal dispatchers.
 #include "repack.hpp"
+#include "dense_a10.hpp"
 #include "hw_topo.hpp"
 #include "launch.hpp"
 #include "moe_mpp.hpp"
@@ -500,6 +501,8 @@ void repack_q8_0_to_planar_inplace(void* dev_ptr, int64_t n_in, int64_t n_out, v
     if (!dev_ptr || n_in <= 0 || n_out <= 0 || (n_in % 32) != 0) {
         throw std::invalid_argument("repack_q8_0_to_planar_inplace: bad arguments");
     }
+    const size_t span_bytes = size_t(n_out) * size_t(n_in / 32) * 34ULL;
+    metal_detail::metal_dense_i8_wcache_invalidate_range(dev_ptr, span_bytes);
     if (stream) {
         auto rc = gpu::stream_synchronize(static_cast<gpu::Stream>(stream));
         if (rc != gpu::kSuccess) throw std::runtime_error(gpu::error_string(rc));
@@ -534,6 +537,7 @@ void repack_q8_0_to_planar_gpu(const void* src_dev, void* dst_dev, int64_t n_in,
     a.ni = int(n_in);
     a.no = int(n_out);
     const size_t bytes = size_t(n_out) * size_t(n_in / 32) * 34ULL;
+    metal_detail::metal_dense_i8_wcache_invalidate_range(dst_dev, bytes);
     const void* refs[2] = {src_dev, dst_dev};
     const gpu::metal::Access modes[2] = {gpu::metal::Access::R, gpu::metal::Access::W};
     const size_t sizes[2] = {bytes, bytes};
@@ -811,6 +815,7 @@ void metal_planar_pack_unregister_range(const void* base, size_t bytes) {
     if (hi < lo) {
         throw std::invalid_argument("metal_planar_pack_unregister_range: address range overflow");
     }
+    metal_detail::metal_dense_i8_wcache_invalidate_range(base, bytes);
     auto& r = registry();
     if (!r.active_all.load(std::memory_order_acquire)) return;
     std::lock_guard<std::mutex> lk(r.mu);
@@ -821,6 +826,7 @@ void metal_planar_pack_unregister_range(const void* base, size_t bytes) {
 }
 
 void metal_planar_pack_clear_registry() {
+    metal_detail::metal_dense_i8_wcache_clear();
     auto& r = registry();
     std::lock_guard<std::mutex> lk(r.mu);
     r.entries.clear();
@@ -1229,6 +1235,7 @@ void repack_q8_0_to_k8_inplace_gpu(void* dev_ptr, int64_t n_in, int64_t n_out, v
 
     const uint64_t total_sb = uint64_t(n_out) * uint64_t(n_in / 256);
     const size_t span_bytes = (n_exp > 1) ? (size_t(n_exp - 1) * stride + expert_bytes) : expert_bytes;
+    metal_detail::metal_dense_i8_wcache_invalidate_range(dev_ptr, span_bytes);
     const void* refs[1] = {dev_ptr};
     const gpu::metal::Access modes[1] = {gpu::metal::Access::RW};
     const size_t sizes[1] = {span_bytes};
@@ -1257,6 +1264,8 @@ void repack_q6_k_to_n8_inplace_gpu(void* dev_ptr, int64_t n_in, int64_t n_out, v
     if (n_exp > 1 && (stride & 15ULL) != 0ULL) {
         throw std::invalid_argument("repack_q6_k_to_n8_inplace_gpu: 3D exp_stride_bytes must be 16-byte aligned");
     }
+    const size_t span_bytes = (n_exp > 1) ? (size_t(n_exp - 1) * stride + expert_bytes) : expert_bytes;
+    metal_detail::metal_dense_i8_wcache_invalidate_range(dev_ptr, span_bytes);
 
     if (nb > 16ULL) {
         if (stream) {
@@ -1286,7 +1295,6 @@ void repack_q6_k_to_n8_inplace_gpu(void* dev_ptr, int64_t n_in, int64_t n_out, v
     const uint32_t n_stripes = uint32_t((n_out + 7) / 8);
     const size_t max_stripe_bytes = std::min<size_t>(8ULL, size_t(n_out)) * nb * 210ULL;
     const size_t tg_bytes = (max_stripe_bytes + 15ULL) & ~15ULL;
-    const size_t span_bytes = (n_exp > 1) ? (size_t(n_exp - 1) * stride + expert_bytes) : expert_bytes;
     const void* refs[1] = {dev_ptr};
     const gpu::metal::Access modes[1] = {gpu::metal::Access::RW};
     const size_t sizes[1] = {span_bytes};
@@ -1424,7 +1432,10 @@ void dispatch_q6_f16_impl(bool is_planar, bool is_indexed, const void* w,
                           const int32_t* row_ids, int no, int no_full,
                           const void* x_f16, float* y_f32,
                           int ni, int rows, void* stream, bool fast_math) {
-    if (!w || !x_f16 || !y_f32 || ni < 256 || (ni % 256) != 0 || no <= 0 || no_full <= 0 || rows < 1 || rows > 32) {
+    const bool r64_rows_allowed = is_planar && !is_indexed && rows > 32 && rows <= 64 &&
+                                  metal_step_r64_enabled();
+    if (!w || !x_f16 || !y_f32 || ni < 256 || (ni % 256) != 0 || no <= 0 || no_full <= 0 ||
+        rows < 1 || rows > (r64_rows_allowed ? 64 : 32)) {
         throw std::invalid_argument("planar/raw q6_k gemm_f16: bad arguments");
     }
     if (rows > 16 && !is_planar) {
@@ -1444,7 +1455,18 @@ void dispatch_q6_f16_impl(bool is_planar, bool is_indexed, const void* w,
     }
 
     const bool use_a10 = (rows >= 2 && metal_planar_pack_a10_available());
-    const bool use_a10_tm32 = use_a10 && is_planar && (rows > 16);
+    const bool use_a10_tm64 = use_a10 && r64_rows_allowed;
+    if (rows > 32 && !use_a10_tm64) {
+        for (int r0 = 0; r0 < rows; r0 += 32) {
+            const int chunk = std::min(32, rows - r0);
+            dispatch_q6_f16_impl(is_planar, is_indexed, w, row_ids, no, no_full,
+                                 static_cast<const uint16_t*>(x_f16) + size_t(r0) * size_t(ni),
+                                 y_f32 + size_t(r0) * size_t(no),
+                                 ni, chunk, stream, fast_math);
+        }
+        return;
+    }
+    const bool use_a10_tm32 = use_a10 && is_planar && (rows > 16) && (rows <= 32);
     const bool use_a10_tm32_ft1 =
         use_a10_tm32 && !is_indexed && rows <= 32 &&
         no >= 16 && (no & 3) == 0 &&
@@ -1498,6 +1520,14 @@ void dispatch_q6_f16_impl(bool is_planar, bool is_indexed, const void* w,
     }
 
     if (use_a10) {
+        if (use_a10_tm64) {
+            constexpr int ksg = 2;
+            metal_detail::dispatch("poly_repack_a10", repack_a10_source(),
+                                   "poly_a10_q6_k_n8_gemm_tm64_k2", a, stream,
+                                   {gx, 1u, 1u}, uint32_t(ksg * 32),
+                                   {refs, nres, true, nullptr, modes, sizes}, 0, fast_math);
+            return;
+        }
         if (use_a10_tm32_ft1) {
             constexpr int ksg = 2;
             metal_detail::dispatch("poly_repack_a10", repack_a10_source(),
@@ -1915,8 +1945,9 @@ void planar_q6_n8_gemm_f32(const void* w_n8, const float* x_f32, float* y_f32,
             metal_planar_q6_n8_abort_unsupported("planar_q6_n8_gemm_f32(unaligned row slice)", w_n8);
         }
     }
-    for (int at = 0; at < rows; at += 32) {
-        const int chunk = std::min(32, rows - at);
+    const int max_chunk = metal_step_r64_enabled() ? 64 : 32;
+    for (int at = 0; at < rows; at += max_chunk) {
+        const int chunk = std::min(max_chunk, rows - at);
         void* xh = convert_f32_x_to_f16(x_f32 + size_t(at) * size_t(ni), ni, chunk, stream);
         planar_q6_n8_gemm_f16(w_n8, xh, y_f32 + size_t(at) * size_t(no), ni, no, chunk, stream, fast_math);
     }
@@ -1942,7 +1973,7 @@ namespace metal_detail {
 bool verify_planar_pack_a10_pipelines_compile(std::string* err_out) {
 #if defined(__APPLE__)
     if (__builtin_available(macOS 26.0, *)) {
-        static constexpr const char* kKernels[21] = {
+        static constexpr const char* kKernels[22] = {
             "poly_a10_q8_0_k8_gemm_k2",
             "poly_a10_q8_0_k8_gemm_k4",
             "poly_a10_q8_0_k8_gemm_k8",
@@ -1960,6 +1991,7 @@ bool verify_planar_pack_a10_pipelines_compile(std::string* err_out) {
             "poly_a10_q6_k_n8_gemm_tm32_idx_k2",
             "poly_a10_q6_k_n8_gemm_tm32_idx_k4",
             "poly_a10_q6_k_n8_gemm_tm32_ft1_k2",
+            "poly_a10_q6_k_n8_gemm_tm64_k2",
             "poly_a10_raw_q6_k_gemm_k2",
             "poly_a10_raw_q6_k_gemm_k4",
             "poly_a10_raw_q6_k_gemm_moe_k2",

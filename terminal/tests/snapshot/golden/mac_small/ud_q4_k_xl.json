@@ -108,6 +108,7 @@
     ],
     "env_set": {
      "GGML_NO_BACKTRACE": "1",
+     "LD_LIBRARY_PATH": "<ROOT>/engine",
      "STRATA_ROUTE_TAIL_SKIP": "0"
     },
     "notes": [

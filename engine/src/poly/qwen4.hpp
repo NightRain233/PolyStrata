@@ -52,6 +52,7 @@ class Qwen4 final : public Engine {
 #if defined(STRATA_GPU_METAL)
     friend struct BatchMtpChainTestAccess;
 #endif
+    friend struct PinnedRowRingTestAccess;
 public:
     ~Qwen4() override;
     void prompt_begins(const int32_t* tokens, int64_t pos0, int64_t total_n) override;
@@ -400,6 +401,8 @@ protected:
     void on_zero_draft_gap(int64_t from, int64_t to) override;
     int head_key(int il, int n) const override;
     int tail_key(int il, int n) const override;
+    bool step_wkey_uses_max_room(int R) const override;
+    int step_wkey_gdn_mode_key() const override;
     bool batch_heads() const override { return true; }
     bool rows_snaps() const override { return true; }
     int64_t turn(int64_t row) const override;
@@ -1146,6 +1149,7 @@ private:
     float* h_df2_ring_ = nullptr;
     float* d_df2_ring_ = nullptr;   ///< Metal UMA device pointer aliasing h_df2_ring_ (0 extra RAM)
     static bool compact_idx_save_enabled() noexcept;
+    bool compact_idx_save_ = compact_idx_save_enabled();
     bool compact_idx_slot(const Block& B) const noexcept;
     bool any_compact_idx_slot() const noexcept;
     float* d_df2_stage_ = nullptr;

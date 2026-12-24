@@ -1,0 +1,330 @@
+// src/poly/canon_wkey_test.cpp - unit tests for canonical whole-step CUDA Graph wkey helpers (canon_wkey.hpp).
+#include "canon_wkey.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+
+using strata::poly::append_canon_step_wkey;
+using strata::poly::append_canon_win_wkey;
+using strata::poly::kCanonWkeySentinel;
+using strata::poly::parse_cuda_canon_wkey_env;
+
+namespace {
+
+int failures = 0;
+
+void check(bool ok, const char* what, int line) {
+    if (ok) return;
+    std::fprintf(stderr, "canon_wkey_test:%d: FAILED: %s\n", line, what);
+    ++failures;
+}
+#define CHECK(x) check((x), #x, __LINE__)
+
+int max_room_of(const std::vector<int>& rks) {
+    int m = 0;
+    for (size_t i = 0; i < rks.size(); ++i) {
+        if (i == 0 || rks[i] > m) m = rks[i];
+    }
+    return m;
+}
+
+std::vector<int> build_canon_step(int R,
+                                  int picks_code,
+                                  int bell_code,
+                                  bool taps,
+                                  int multi_ro,
+                                  const std::vector<int>& row_room_keys,
+                                  int gdn_mode_key,
+                                  const std::vector<int>& rseq,
+                                  const std::vector<int>& rsnap_slot,
+                                  int mode,
+                                  const std::vector<uint8_t>* cow = nullptr,
+                                  const std::vector<int>* row_modes = nullptr) {
+    std::vector<int> wkey{R, picks_code, bell_code};
+    if (taps) wkey.push_back(100);
+    if (multi_ro != 0) wkey.push_back(multi_ro);
+    append_canon_step_wkey(wkey,
+                           max_room_of(row_room_keys),
+                           gdn_mode_key,
+                           R,
+                           rseq.data(),
+                           rsnap_slot.data(),
+                           mode,
+                           cow ? cow->data() : nullptr,
+                           row_modes ? row_modes->data() : nullptr);
+    return wkey;
+}
+
+std::vector<int> build_legacy_step(int R,
+                                   int picks_code,
+                                   int bell_code,
+                                   bool taps,
+                                   int multi_ro,
+                                   const std::vector<int>& row_room_keys,
+                                   int gdn_mode_key,
+                                   int n_layers,
+                                   const std::vector<int>& rseq,
+                                   const std::vector<int>& rsnap_slot,
+                                   int mode) {
+    std::vector<int> wkey{R, picks_code, bell_code};
+    if (taps) wkey.push_back(100);
+    if (multi_ro != 0) wkey.push_back(multi_ro);
+    for (int i = 0; i < R; ++i) {
+        wkey.push_back(rseq[(size_t) i]);
+        wkey.push_back(rsnap_slot[(size_t) i]);
+        wkey.push_back(mode);
+        for (int il = 0; il < n_layers; ++il) {
+            const bool is_gdn = (il % 4) != 3;
+            wkey.push_back(is_gdn ? gdn_mode_key : row_room_keys[(size_t) i]);
+        }
+    }
+    return wkey;
+}
+
+std::vector<int> build_canon_win(int R,
+                                 int picks_code,
+                                 int tree_code,
+                                 const std::vector<int>& seq_room_keys,
+                                 int gdn_mode_key,
+                                 const std::vector<int>& seqs,
+                                 const std::vector<int>& counts,
+                                 const std::vector<uint8_t>* cow = nullptr) {
+    std::vector<int> wkey{-R, picks_code, tree_code};
+    append_canon_win_wkey(wkey,
+                          max_room_of(seq_room_keys),
+                          gdn_mode_key,
+                          (int) seqs.size(),
+                          seqs.data(),
+                          counts.data(),
+                          cow ? cow->data() : nullptr);
+    return wkey;
+}
+
+std::vector<int> build_legacy_win(int R,
+                                  int picks_code,
+                                  int tree_code,
+                                  const std::vector<int>& seq_room_keys,
+                                  int gdn_mode_key,
+                                  int n_layers,
+                                  const std::vector<int>& seqs,
+                                  const std::vector<int>& counts) {
+    std::vector<int> wkey{-R, picks_code, tree_code};
+    for (size_t i = 0; i < seqs.size(); ++i) {
+        wkey.push_back(seqs[i]);
+        wkey.push_back(counts[i]);
+        for (int il = 0; il < n_layers; ++il) {
+            const bool is_gdn = (il % 4) != 3;
+            wkey.push_back(is_gdn ? gdn_mode_key : seq_room_keys[i]);
+        }
+    }
+    return wkey;
+}
+
+void test_env_parser() {
+    CHECK(!parse_cuda_canon_wkey_env(nullptr));
+    CHECK(!parse_cuda_canon_wkey_env(""));
+    CHECK(!parse_cuda_canon_wkey_env("0"));
+    CHECK(!parse_cuda_canon_wkey_env("false"));
+    CHECK(!parse_cuda_canon_wkey_env("true"));
+    CHECK(!parse_cuda_canon_wkey_env("2"));
+    CHECK(!parse_cuda_canon_wkey_env("10"));
+    CHECK(!parse_cuda_canon_wkey_env(" 1"));
+    CHECK(!parse_cuda_canon_wkey_env("1 "));
+    CHECK(parse_cuda_canon_wkey_env("1"));
+}
+
+void test_enabled_guard() {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+    CHECK(!strata::poly::cuda_canon_wkey_enabled());
+#else
+    const bool expected = parse_cuda_canon_wkey_env(std::getenv("STRATA_POLY_CUDA_CANON_WKEY"));
+    CHECK(strata::poly::cuda_canon_wkey_enabled() == expected);
+#endif
+}
+
+void test_step_invariance_under_same_max_room() {
+    const std::vector<int> rseq = {0, 1, 2};
+    const std::vector<int> rsnap = {-1, 0, -1};
+    const std::vector<uint8_t> cow = {0, 0, 0};
+
+    const auto k1 = build_canon_step(3, 1, 0, false, 0, {1, 1, 2}, 0, rseq, rsnap, 1, &cow);
+    const auto k2 = build_canon_step(3, 1, 0, false, 0, {2, 2, 2}, 0, rseq, rsnap, 1, &cow);
+    const auto k3 = build_canon_step(3, 1, 0, false, 0, {0, 2, 1}, 0, rseq, rsnap, 1, &cow);
+    const auto k_null_cow = build_canon_step(3, 1, 0, false, 0, {0, 2, 1}, 0, rseq, rsnap, 1, nullptr);
+
+    CHECK(k1 == k2);
+    CHECK(k2 == k3);
+    CHECK(k3 == k_null_cow);
+    CHECK(k1[0] == 3);
+    CHECK(k1[3] == kCanonWkeySentinel);
+}
+
+void test_win_invariance_under_same_max_room() {
+    const std::vector<int> seqs = {0, 3, 5};
+    const std::vector<int> counts = {2, 1, 3};
+    const std::vector<uint8_t> cow = {0, 1, 0};
+
+    const auto k1 = build_canon_win(6, 1, 1, {1, 1, 2}, 4, seqs, counts, &cow);
+    const auto k2 = build_canon_win(6, 1, 1, {2, 2, 2}, 4, seqs, counts, &cow);
+    const auto k3 = build_canon_win(6, 1, 1, {0, 2, 1}, 4, seqs, counts, &cow);
+
+    CHECK(k1 == k2);
+    CHECK(k2 == k3);
+    CHECK(k1[0] == -6);
+    CHECK(k1[3] == kCanonWkeySentinel);
+}
+
+void test_sensitivity() {
+    const std::vector<int> rseq = {0, 1, 2};
+    const std::vector<int> rsnap = {-1, 0, -1};
+    const std::vector<uint8_t> cow0 = {0, 0, 0};
+    const auto base = build_canon_step(3, 1, 0, false, 0, {1, 1, 1}, 0, rseq, rsnap, 1, &cow0);
+
+    // max_room_key change (1 vs 2)
+    CHECK(build_canon_step(3, 1, 0, false, 0, {1, 2, 1}, 0, rseq, rsnap, 1, &cow0) != base);
+
+    // rseq order change
+    CHECK(build_canon_step(3, 1, 0, false, 0, {1, 1, 1}, 0, {0, 2, 1}, rsnap, 1, &cow0) != base);
+    CHECK(build_canon_step(3, 1, 0, false, 0, {1, 1, 1}, 0, {1, 0, 2}, rsnap, 1, &cow0) != base);
+
+    // rsnap_slot change
+    CHECK(build_canon_step(3, 1, 0, false, 0, {1, 1, 1}, 0, rseq, {-1, 1, -1}, 1, &cow0) != base);
+    CHECK(build_canon_step(3, 1, 0, false, 0, {1, 1, 1}, 0, rseq, {-1, -1, -1}, 1, &cow0) != base);
+
+    // mode change (uniform & per-row)
+    CHECK(build_canon_step(3, 1, 0, false, 0, {1, 1, 1}, 0, rseq, rsnap, 0, &cow0) != base);
+    CHECK(build_canon_step(3, 1, 0, false, 0, {1, 1, 1}, 0, rseq, rsnap, 2, &cow0) != base);
+    CHECK(build_canon_step(3, 1, 0, false, 0, {1, 1, 1}, 0, rseq, rsnap, 10, &cow0) != base);
+    CHECK(build_canon_step(3, 1, 0, false, 0, {1, 1, 1}, 0, rseq, rsnap, 11, &cow0) != base);
+    const std::vector<int> modes_a = {1, 1, 1};
+    const std::vector<int> modes_b = {1, 2, 1};
+    CHECK(build_canon_step(3, 1, 0, false, 0, {1, 1, 1}, 0, rseq, rsnap, 1, &cow0, &modes_a) == base);
+    CHECK(build_canon_step(3, 1, 0, false, 0, {1, 1, 1}, 0, rseq, rsnap, 1, &cow0, &modes_b) != base);
+
+    // gdn_mode_key change
+    CHECK(build_canon_step(3, 1, 0, false, 0, {1, 1, 1}, 1, rseq, rsnap, 1, &cow0) != base);
+    CHECK(build_canon_step(3, 1, 0, false, 0, {1, 1, 1}, 3, rseq, rsnap, 1, &cow0) != base);
+    CHECK(build_canon_step(3, 1, 0, false, 0, {1, 1, 1}, 4, rseq, rsnap, 1, &cow0) != base);
+
+    // header flag changes
+    CHECK(build_canon_step(3, 2, 0, false, 0, {1, 1, 1}, 0, rseq, rsnap, 1, &cow0) != base);
+    CHECK(build_canon_step(3, 1, 1, false, 0, {1, 1, 1}, 0, rseq, rsnap, 1, &cow0) != base);
+    CHECK(build_canon_step(3, 1, 0, true, 0, {1, 1, 1}, 0, rseq, rsnap, 1, &cow0) != base);
+    CHECK(build_canon_step(3, 1, 0, false, 1, {1, 1, 1}, 0, rseq, rsnap, 1, &cow0) != base);
+    CHECK(build_canon_step(3, 1, 0, true, 1, {1, 1, 1}, 0, rseq, rsnap, 1, &cow0) !=
+          build_canon_step(3, 1, 0, false, 1, {1, 1, 1}, 0, rseq, rsnap, 1, &cow0));
+
+    // cow_mask sensitivity across both 32-bit words (rows 0, 31, 32, 63) for step_impl R=64
+    std::vector<int> rseq64(64), rsnap64(64, -1), rks64(64, 1);
+    for (int i = 0; i < 64; ++i) rseq64[(size_t) i] = i;
+    std::vector<uint8_t> cow64(64, 0);
+    const auto base64 = build_canon_step(64, 1, 0, false, 0, rks64, 0, rseq64, rsnap64, 0, &cow64);
+
+    const int probe_rows[] = {0, 31, 32, 63};
+    std::vector<std::vector<int>> cow_keys;
+    for (int r : probe_rows) {
+        std::vector<uint8_t> c = cow64;
+        c[(size_t) r] = 1;
+        auto k = build_canon_step(64, 1, 0, false, 0, rks64, 0, rseq64, rsnap64, 0, &c);
+        CHECK(k != base64);
+        for (const auto& prev : cow_keys) CHECK(k != prev);
+        cow_keys.push_back(std::move(k));
+    }
+
+    // Even when cow_mask word 0 has the same bit pattern as kCanonWkeySentinel (bits 0,1,2,31),
+    // distinct headers remain disjoint.
+    std::vector<uint8_t> cow_sentinel_bits(64, 0);
+    cow_sentinel_bits[0] = 1;
+    cow_sentinel_bits[1] = 1;
+    cow_sentinel_bits[2] = 1;
+    cow_sentinel_bits[31] = 1;
+    const auto k_sent_a = build_canon_step(64, 1, 0, false, 0, rks64, 0, rseq64, rsnap64, 0, &cow_sentinel_bits);
+    const auto k_sent_b = build_canon_step(64, 1, 0, true, 0, rks64, 0, rseq64, rsnap64, 0, &cow_sentinel_bits);
+    CHECK(k_sent_a != base64);
+    CHECK(k_sent_a != k_sent_b);
+
+    // step_windows sensitivity: counts, max_room_key, gdn_mode_key, seqs order, and cow_mask (0, 31, 32, 63)
+    const auto wbase = build_canon_win(4, 1, 1, {1, 1, 1}, 4, {0, 1, 2}, {1, 2, 1}, &cow0);
+    CHECK(build_canon_win(4, 1, 1, {1, 2, 1}, 4, {0, 1, 2}, {1, 2, 1}, &cow0) != wbase);
+    CHECK(build_canon_win(4, 1, 1, {1, 1, 1}, 4, {0, 1, 2}, {2, 1, 1}, &cow0) != wbase);
+    CHECK(build_canon_win(4, 1, 1, {1, 1, 1}, 4, {0, 2, 1}, {1, 2, 1}, &cow0) != wbase);
+    CHECK(build_canon_win(4, 1, 1, {1, 1, 1}, 3, {0, 1, 2}, {1, 2, 1}, &cow0) != wbase);
+    // Same total R=4 but different n (2 seqs x 2 vs 4 seqs x 1)
+    CHECK(build_canon_win(4, 1, 1, {1, 1}, 4, {0, 1}, {2, 2}) !=
+          build_canon_win(4, 1, 1, {1, 1, 1, 1}, 4, {0, 1, 2, 3}, {1, 1, 1, 1}));
+
+    std::vector<int> counts64(64, 1);
+    const auto wbase64 = build_canon_win(64, 1, 1, rks64, 4, rseq64, counts64, &cow64);
+    std::vector<std::vector<int>> wcow_keys;
+    for (int r : probe_rows) {
+        std::vector<uint8_t> c = cow64;
+        c[(size_t) r] = 1;
+        auto k = build_canon_win(64, 1, 1, rks64, 4, rseq64, counts64, &c);
+        CHECK(k != wbase64);
+        for (const auto& prev : wcow_keys) CHECK(k != prev);
+        wcow_keys.push_back(std::move(k));
+    }
+}
+
+void test_disjointness_from_legacy_and_between_modes() {
+    for (int R = 1; R <= 64; ++R) {
+        std::vector<int> rseq((size_t) R);
+        std::vector<int> rsnap((size_t) R, -1);
+        std::vector<int> rks((size_t) R);
+        std::vector<int> counts((size_t) R, 1);
+        std::vector<uint8_t> cow((size_t) R, 0);
+        for (int i = 0; i < R; ++i) {
+            rseq[(size_t) i] = i;
+            rks[(size_t) i] = i % 4;
+            if ((i & 1) == 0) cow[(size_t) i] = 1;
+        }
+
+        const auto canon_step = build_canon_step(R, 1, 0, false, 0, rks, 0, rseq, rsnap, 0, &cow);
+        const auto canon_win = build_canon_win(R, 1, 1, rks, 4, rseq, counts, &cow);
+
+        // Preserve sign semantics of wkey[0] for step_passes_ eviction logic.
+        CHECK(!canon_step.empty() && canon_step[0] > 0 && canon_step[0] == R);
+        CHECK(!canon_win.empty() && canon_win[0] < 0 && canon_win[0] == -R);
+        CHECK(canon_step != canon_win);
+
+        // Disjoint from legacy keys for various layer counts (including 0, 1, 4, 41).
+        const int layer_counts[] = {0, 1, 4, 41};
+        for (int nl : layer_counts) {
+            const auto leg_step = build_legacy_step(R, 1, 0, false, 0, rks, 0, nl, rseq, rsnap, 0);
+            const auto leg_win = build_legacy_win(R, 1, 1, rks, 4, nl, rseq, counts);
+            CHECK(canon_step != leg_step);
+            CHECK(canon_step != leg_win);
+            CHECK(canon_win != leg_win);
+            CHECK(canon_win != leg_step);
+        }
+
+        // Disjoint from step_batch legacy key format {-2, R, picks, bell, ...}.
+        std::vector<int> leg_batch{-2, R, 1, 0};
+        for (int i = 0; i < R; ++i) {
+            leg_batch.push_back(rseq[(size_t) i]);
+            leg_batch.push_back(rks[(size_t) i]);
+        }
+        CHECK(canon_step != leg_batch);
+        CHECK(canon_win != leg_batch);
+    }
+}
+
+}  // namespace
+
+int main() {
+    test_env_parser();
+    test_enabled_guard();
+    test_step_invariance_under_same_max_room();
+    test_win_invariance_under_same_max_room();
+    test_sensitivity();
+    test_disjointness_from_legacy_and_between_modes();
+    if (failures > 0) {
+        std::fprintf(stderr, "canon_wkey_test: %d failure(s)\n", failures);
+        return 1;
+    }
+    std::printf("PASS canon_wkey_test\n");
+    return 0;
+}

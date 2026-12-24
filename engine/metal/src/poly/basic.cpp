@@ -6,6 +6,7 @@
 #include "hw_topo.hpp"
 #include "launch.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -124,6 +125,20 @@ void layer_norm(const float* x, const float* w, const float* b, float* y, int n,
     const size_t sizes[4] = {4ULL * size_t(n) * size_t(rows), 4ULL * size_t(n), 4ULL * size_t(n) * size_t(rows), 4ULL * size_t(n)};
     launch("poly_norm", a, stream, {uint32_t(rows), 1, 1}, sum_threads(n), {a.p, 4, true, nullptr, modes, sizes});
 }
+namespace {
+std::atomic<int> g_override_bf16_gemv_wide{-1};
+int metal_bf16_gemv_wide_mode() noexcept {
+    const int ov = g_override_bf16_gemv_wide.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov;
+    static const int env_mode = metal_detail::parse_optional_bool_env("STRATA_METAL_BF16_GEMV_WIDE") == 1 ? 1 : 0;
+    return env_mode;
+}
+}
+namespace metal_detail {
+void metal_bf16_gemv_wide_set_override(int v) noexcept {
+    g_override_bf16_gemv_wide.store(v, std::memory_order_relaxed);
+}
+} // namespace metal_detail
 static void gemv(const void* w, const float* x, float* y, int ni, int no, int group, int rows, int kind, void* stream) {
     if (ni <= 0 || no <= 0 || rows <= 0 || group <= 0 || no % group) throw std::invalid_argument("invalid Metal GEMV shape");
     BasicArgs a{{w, x, y, nullptr}};
@@ -169,6 +184,21 @@ static void gemv(const void* w, const float* x, float* y, int ni, int no, int gr
         return !(v && std::string_view(v) == "0");
     }();
     if (fast_gemv && (ni % 4) == 0 && ni >= 256 && aligned) {
+        // Narrow no < 128 lacks enough threadgroups for mr4/mr8 occupancy and regresses vs poly_gemv_v4.
+        if (rows >= 16 && no >= 128 && group == no) {
+            const int wide_mode = metal_bf16_gemv_wide_mode();
+            if (wide_mode != 0) {
+                a.count = uint64_t(rows);
+                const uint32_t gx = (uint32_t(no) + 3u) / 4u;
+                const uint32_t gy8 = (uint32_t(rows) + 7u) / 8u;
+                const uint64_t tgs_mr8 = uint64_t(gx) * uint64_t(gy8);
+                const bool use_mr8 = (wide_mode == 8) || (wide_mode != 4 && tgs_mr8 >= 256ULL);
+                const uint32_t gy = use_mr8 ? gy8 : ((uint32_t(rows) + 3u) / 4u);
+                const char* kname = use_mr8 ? "poly_gemv_v4_mr8" : "poly_gemv_v4_mr4";
+                launch(kname, a, stream, {gx, gy, 1}, 128, {a.p, 3, true, nullptr, modes, sizes});
+                return;
+            }
+        }
         launch("poly_gemv_v4", a, stream, {uint32_t((no + 3) / 4), uint32_t(rows), 1}, 128,
                {a.p, 3, true, nullptr, modes, sizes});
         return;

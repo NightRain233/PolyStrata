@@ -38,7 +38,7 @@ bool metal_qsa_a10_cow_enabled() noexcept;
 void metal_qsa_a10_cow_set_override(int v) noexcept;
 
 /// Vectorized 0-TGSM 0-barrier NVFP4-G16 QSA decode attend toggle
-/// (STRATA_METAL_QSA_NVFP4_FAST: 0 = off, 1 = on, unset = autotune && verified Apple9 M4 tier).
+/// (STRATA_METAL_QSA_NVFP4_FAST: 0 = off, 1 = on, unset = autotune && verified Apple9 tier [apple9-m4-16g, apple9-m3-24g]).
 bool metal_qsa_nvfp4_fast_enabled() noexcept;
 void metal_qsa_nvfp4_fast_set_override(int v) noexcept;
 
