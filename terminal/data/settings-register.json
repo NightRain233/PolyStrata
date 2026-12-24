@@ -48783,6 +48783,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_LAZY_KV_COMPACT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/kv_compact_helper.hpp",
+     "line": 21,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "1: skips redundant Qwen4::refresh_kv_compact_table() inside Engine::take_bound() pointer-rebind passes and updates only bound_'s KV compact slice via a stack buffer without O(n_seq) seq_buf() scans; applies to Qwen4 on CUDA, HIP, and Metal (default OFF; engine/src/poly/kv_compact_helper.hpp, engine/src/poly/qwen4.cpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_LEVIATHAN",
    "backends": [
     "cuda-hip"

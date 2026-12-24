@@ -3184,6 +3184,7 @@ protected:
     int bound_ = 0;
     std::vector<Buf> bufs_;      ///< the bound sequence's: what kv_alloc() and seq_alloc() gave it, in that order
     size_t again_ = SIZE_MAX;    ///< while alloc_caches() points at the bound sequence's buffers again: the next one
+    bool in_take_bound_ = false; ///< true while take_bound() re-enters alloc_caches() without changing bufs_ pointers
     // The bound sequence's fp16 twin of its int8 caches (Gemma 4's --kv int8): the addresses for the whole and
     // the VRAM behind them.  A sequence's own, since a batch gives every row its own sequence.
     Mapped twin_k_, twin_v_;

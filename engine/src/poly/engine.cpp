@@ -64,6 +64,7 @@
 #include "strata/poly/vmm_rollback.hpp"
 #include "poly_stack_limit_decl.hpp"
 #include "strata/core/conversation_memory.hpp"
+#include "kv_compact_helper.hpp"
 #include "kv_restore_clear.hpp"
 #if defined(STRATA_GPU_METAL)
 #include "metal_fast_load.hpp"
@@ -6108,7 +6109,10 @@ void Engine::take_bound(int s) {
     twin_mapped_ = std::exchange(q.twin_mapped, 0);
     bound_ = s;
     again_ = 0;
-    alloc_caches();
+    {
+        TakeBoundGuard take_bound_guard(in_take_bound_);
+        alloc_caches();
+    }
     again_ = SIZE_MAX;
 }
 
