@@ -4,6 +4,7 @@
 #include "batch_df2_buckets.hpp"
 #include "bell_limits.hpp"
 #include "bell_obs.hpp"
+#include "bf16_wide_gemv.hpp"
 #include "cold_lut_cache.hpp"
 #include "basinkv.hpp"
 #include "demote_reclaim.hpp"
@@ -20444,7 +20445,16 @@ void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, f
         return;
     }
 #else
-    if (w1.type == w2.type && (w1.type == kTypeF32 || w1.type == kTypeBF16) && w1.n_in == w2.n_in && n < kStageRows &&
+#if !defined(STRATA_GPU_SYCL)
+    const bool cuda_wide_bf16_pair =
+        w1.type == kTypeBF16 && w2.type == kTypeBF16 && (recording_ || !dense_tc_) &&
+        cuda_bf16_wide_gemv_enabled() && w1.n_out > 0 && w2.n_out > 0 &&
+        cuda_bf16_wide_gemv_fit(w1.p, w2.p, x, w1.n_in, w1.n_out, w2.n_out, n);
+#else
+    constexpr bool cuda_wide_bf16_pair = false;
+#endif
+    if (w1.type == w2.type && (w1.type == kTypeF32 || w1.type == kTypeBF16) && w1.n_in == w2.n_in &&
+        (n < kStageRows || cuda_wide_bf16_pair) &&
         w1.scale == 1.0f && w2.scale == 1.0f) {
         gemv_pair(w1.type == kTypeBF16 ? 1 : 0, w1.p, w2.p, x, y1, y2, w1.n_in, w1.n_out, w2.n_out, n, st_);
         return;
@@ -20808,6 +20818,12 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
     if (dense_tc_ && !recording_ && (rows_per_x == 0 || rows_per_x == w.n_out) &&
         dense_tc_->mul(blas_, (int) w.type, w.p, w.n_in, w.n_out, x, y, n, st_))
         return;
+    if (w.type == kTypeBF16 && cuda_bf16_wide_gemv_enabled() &&
+        (rows_per_x == 0 || rows_per_x == w.n_out) &&
+        cuda_bf16_wide_gemv_fit(w.p, nullptr, x, w.n_in, w.n_out, 0, n)) {
+        gemv_bf16((const uint16_t*) w.p, x, y, w.n_in, w.n_out, w.n_out, n, st_);
+        return;
+    }
 #if !defined(STRATA_POLY_HIP_F16_WMMA)
     if (w.type == prefill_q8::kTypeQ8Planes) {
         const void* qin = xq_is_half ? nullptr : xq;

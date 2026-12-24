@@ -45807,6 +45807,40 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_CUDA_BF16_WIDE_GEMV",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/bf16_wide_gemv_test.cu",
+     "line": 123,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/kernels.cu",
+     "line": 4592,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in wide BF16 multi-row GEMV on CUDA (default OFF): enables 1-row/CTA vec8_wide and 4-row/CTA vec8_4out kernels for 1 <= rows <= 64 inside CUDA Graphs for single gemv_bf16 and paired gemv_pair.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_CUDA_DRAFT_GRAPH",
    "backends": [
     "cuda"
