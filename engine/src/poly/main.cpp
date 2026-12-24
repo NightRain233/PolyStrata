@@ -2862,6 +2862,7 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
     s.logit_bias.clear();
     gram = GenGrammarReq{};
     think_cfg = ThinkBudgetConfig{};
+    bool saw_think_soft_tail_max = false;
     char* p = nullptr;
     max_new = std::strtoll(line.c_str() + (geni ? 5 : 4), &p, 10);
     pad = -1;
@@ -2946,6 +2947,14 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
             const float sb = std::strtof(v, &end);
             if (end == v || *end != '\0' || !std::isfinite(sb)) return false;
             think_cfg.soft_bias = std::clamp(sb, 0.0f, 100.0f);
+        } else if (key == "think_soft_tail_max") {
+            if (!std::isdigit((unsigned char) *v)) return false;
+            errno = 0;
+            char* end = nullptr;
+            const long long tv = std::strtoll(v, &end, 10);
+            if (errno == ERANGE || end == v || *end != '\0' || tv < 0 || tv > INT_MAX) return false;
+            think_cfg.soft_tail_max_tokens = (int) tv;
+            saw_think_soft_tail_max = true;
         } else if (key == "think_elapsed") {
             errno = 0;
             char* end = nullptr;
@@ -2970,6 +2979,11 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
             if (no_preempt) *no_preempt = std::atoi(v) != 0;
         }
         // other keys belong to the other engine and are skipped
+    }
+    if (!saw_think_soft_tail_max && think_cfg.budget >= 0) {
+        static const int env_think_tail_max =
+            strata::poly::parse_think_tail_max_env(std::getenv("STRATA_NATIVE_THINK_BUDGET_TAIL_MAX"));
+        think_cfg.soft_tail_max_tokens = env_think_tail_max;
     }
     if (ephemeral && !prefill_only) return false;
     if (prefill_only ? (max_new != 0 || geni) : max_new < 1) return false;

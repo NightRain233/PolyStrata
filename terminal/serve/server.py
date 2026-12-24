@@ -2776,6 +2776,19 @@ def native_think_budget_enabled() -> bool:
     return raw in ("1", "true", "yes", "on")
 
 
+def native_think_budget_tail_max() -> int:
+    """Opt-in fixed cap (tokens) for engine-native soft-bias tail window (0 = legacy pure-ratio)."""
+    raw = os.environ.get("STRATA_NATIVE_THINK_BUDGET_TAIL_MAX", "").strip()
+    if not raw or not raw.isascii() or not raw.isdigit():
+        return 0
+    stripped = raw.lstrip("0")
+    if not stripped:
+        return 0
+    if len(stripped) > 10:
+        return _THINK_BUDGET_INT32_MAX
+    return min(int(stripped), _THINK_BUDGET_INT32_MAX)
+
+
 def clean_stop_drain_enabled() -> bool:
     """Opt-in switch for solo Clean-Stop zero-overshoot drain on continuation cuts (default off)."""
     raw = os.environ.get("STRATA_CLEAN_STOP_DRAIN", "").strip().lower()
@@ -4308,6 +4321,12 @@ class StrataEngine:
         sb = tb.get("soft_bias")
         if isinstance(sb, (int, float)) and not isinstance(sb, bool) and math.isfinite(float(sb)):
             parts.append(f" think_soft_bias={float(sb):.6g}")
+        tail_max = tb.get("soft_tail_max")
+        if isinstance(tail_max, int) and not isinstance(tail_max, bool) and tail_max >= 0:
+            if tail_max > 0:
+                parts.append(f" think_soft_tail_max={min(int(tail_max), _THINK_BUDGET_INT32_MAX)}")
+            elif native_think_budget_tail_max() > 0:
+                parts.append(" think_soft_tail_max=0")
         elapsed = tb.get("elapsed")
         if isinstance(elapsed, int) and not isinstance(elapsed, bool) and elapsed > 0:
             parts.append(f" think_elapsed={min(int(elapsed), _THINK_BUDGET_INT32_MAX)}")
@@ -12431,8 +12450,9 @@ class Service:
             cand = tuple(int(i) for i in self.tok.encode(safe_close, parse_special=True))
             if cand and cand != end_ids:
                 inject_ids = cand
+        tail_max = native_think_budget_tail_max()
         if parser.state in ("reasoning", "rcall"):
-            return {
+            spec = {
                 "budget": budget,
                 "end_ids": end_ids,
                 "inject_ids": inject_ids,
@@ -12440,6 +12460,9 @@ class Service:
                 "initially_open": True,
                 "elapsed": elapsed,
             }
+            if tail_max > 0:
+                spec["soft_tail_max"] = tail_max
+            return spec
         if getattr(parser, "opening", False):
             think_open = getattr(parser, "think_open", None)
             if not isinstance(think_open, str) or not think_open:
@@ -12449,7 +12472,7 @@ class Service:
             open_ids = tuple(int(i) for i in self.tok.encode(open_prefix, parse_special=True))
             if not open_ids:
                 return None
-            return {
+            spec = {
                 "budget": budget,
                 "end_ids": end_ids,
                 "inject_ids": inject_ids,
@@ -12457,6 +12480,9 @@ class Service:
                 "initially_open": False,
                 "elapsed": 0,
             }
+            if tail_max > 0:
+                spec["soft_tail_max"] = tail_max
+            return spec
         return None
 
     def _script_vocab(self) -> ScriptVocab:
