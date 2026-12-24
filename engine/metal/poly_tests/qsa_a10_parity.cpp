@@ -8,6 +8,7 @@
 #include "../src/poly/hw_topo.hpp"
 #include "../src/poly/launch.hpp"
 #include "../src/poly/qsa_a10.hpp"
+#include "../src/poly/qsa_a10_nvfp4_mpp.hpp"
 #include "qwen4_kernels.hpp"
 #include "qwen4_kv_nvfp4.hpp"
 #include "strata/gpu/metal.hpp"
@@ -2701,9 +2702,1663 @@ int test_qsa_a10_solo_cow_parity(g::Stream s, std::mt19937& rng, bool is_a10) {
     return bad;
 }
 
+struct DevNvfp4KvPool {
+    Buffer k_buf;
+    Buffer v_buf;
+    explicit DevNvfp4KvPool(const HostKvPool& h)
+        : k_buf(std::max<size_t>(64, h.k_nvfp4.size())),
+          v_buf(std::max<size_t>(64, h.v_nvfp4.size())) {
+        k_buf.put(h.k_nvfp4.data(), h.k_nvfp4.size());
+        v_buf.put(h.v_nvfp4.data(), h.v_nvfp4.size());
+    }
+};
+
+struct ErrStats {
+    float max_abs = 0.0f;
+    float rel = 0.0f;
+    int nonfin = 0;
+};
+
+ErrStats compute_err(const std::vector<float>& got, const std::vector<float>& ref) {
+    ErrStats st{};
+    if (got.size() != ref.size()) {
+        st.nonfin = -1;
+        st.max_abs = std::numeric_limits<float>::infinity();
+        return st;
+    }
+    float max_ref = 0.0f;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        if (!std::isfinite(got[i])) ++st.nonfin;
+        st.max_abs = std::max(st.max_abs, std::fabs(got[i] - ref[i]));
+        max_ref = std::max(max_ref, std::fabs(ref[i]));
+    }
+    st.rel = st.max_abs / (1e-5f + max_ref);
+    return st;
+}
+
+int test_nvfp4_mpp_parity(g::Stream s, std::mt19937& rng, bool is_a10) {
+    int bad = 0;
+    auto expect = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("FAIL nvfp4_mpp_parity: %s\n", msg);
+            ++bad;
+        }
+    };
+
+    // Policy check: STRATA_METAL_QSA_A10_NVFP4_MPP defaults OFF and fails closed with 0 B alloc on non-Apple10.
+    p::metal_qsa_a10_nvfp4_mpp_set_override(-1);
+    if (!std::getenv("STRATA_METAL_QSA_A10_NVFP4_MPP")) {
+        expect(!p::metal_qsa_a10_nvfp4_mpp_enabled(), "STRATA_METAL_QSA_A10_NVFP4_MPP must default OFF");
+    }
+    if (!is_a10) {
+        p::metal_qsa_a10_nvfp4_mpp_set_override(1);
+        expect(!p::metal_qsa_a10_nvfp4_mpp_enabled(), "non-Apple10: NVFP4 MPP must stay OFF even with override=1");
+        expect(!md::qsa_a10_nvfp4_mpp_qdev_ready(), "non-Apple10: qdev MPP must not compile");
+        md::QsaA10SeqsDevDesc dummy_desc{};
+        expect(!p::q4_qsa_a10_attend_seqs_nvfp4_mpp_try(
+                   nullptr, &dummy_desc, 1, false, nullptr, 16, nullptr,
+                   nullptr, nullptr, nullptr, nullptr, nullptr, 0,
+                   kDim, 16, 2, 1.0f / std::sqrt(float(kDim)), s),
+               "non-Apple10: host try must fail closed");
+        p::q4_qsa_a10_nvfp4_mpp_release_stream(s);
+        p::metal_qsa_a10_nvfp4_mpp_set_override(-1);
+        std::printf("nvfp4_mpp_parity (non-Apple10 fail-closed 0 B): %s\n", bad ? "FAIL" : "OK");
+        return bad;
+    }
+
+    const bool mpp_qdev_ok = md::qsa_a10_nvfp4_mpp_qdev_ready();
+    expect(mpp_qdev_ok, "Apple10: production qdev KQT<=2 MPP library must compile");
+    p::metal_qsa_a10_nvfp4_mpp_set_override(0);
+    expect(!p::metal_qsa_a10_nvfp4_mpp_enabled(), "NVFP4 MPP override=0 must be OFF");
+    p::metal_qsa_a10_nvfp4_mpp_set_override(-1);
+
+    const int n_head = 16;
+    const int n_kv = 2;
+    const int d_inner = n_head * kDim;
+    const float scale = 1.0f / std::sqrt(float(kDim));
+    const int pfx_cells = 1536;
+    const int sfx_cells = 1024;
+    const int sel_cap = 2048;
+
+    // 2 prefix pools + 4 suffix pools (shared across rows up to R=256)
+    std::vector<HostKvPool> hpfx, hsfx;
+    std::vector<std::unique_ptr<DevNvfp4KvPool>> dpfx, dsfx;
+    for (int i = 0; i < 2; ++i) {
+        hpfx.push_back(make_nvfp4_pool(pfx_cells, n_kv, rng, 0.9f - 0.15f * float(i)));
+        dpfx.push_back(std::make_unique<DevNvfp4KvPool>(hpfx.back()));
+    }
+    for (int i = 0; i < 4; ++i) {
+        hsfx.push_back(make_nvfp4_pool(sfx_cells, n_kv, rng, 0.5f + 0.1f * float(i)));
+        dsfx.push_back(std::make_unique<DevNvfp4KvPool>(hsfx.back()));
+    }
+
+    const size_t part_floats = size_t(256) * size_t(n_head) * 16u * size_t(kDim + 2);
+    Buffer d_part(part_floats * sizeof(float));
+    const size_t qh_bytes = md::qsa_a10_nvfp4_mpp_qh_bytes(256, n_kv);
+    Buffer d_qh(qh_bytes);
+
+    auto build_groups = [](const std::vector<md::QsaA10SeqsDevDesc>& hd) {
+        std::vector<md::QsaA10SeqsGroupDesc> gs;
+        const int n = int(hd.size());
+        for (int r = 0; r < n; ) {
+            const auto& d0 = hd[size_t(r)];
+            int qt = 1;
+            if (r + 1 < n) {
+                const auto& d1 = hd[size_t(r + 1)];
+                if (d1.k_data == d0.k_data && d1.v_data == d0.v_data &&
+                    d1.pfx_k_data == d0.pfx_k_data && d1.pfx_v_data == d0.pfx_v_data &&
+                    d1.pfx_len == d0.pfx_len) {
+                    qt = 2;
+                }
+            }
+            md::QsaA10SeqsGroupDesc g{};
+            g.k_data = d0.k_data;
+            g.v_data = d0.v_data;
+            g.pfx_k_data = d0.pfx_k_data;
+            g.pfx_v_data = d0.pfx_v_data;
+            g.pfx_len = d0.pfx_len;
+            g.row0 = r;
+            g.qt = qt;
+            gs.push_back(g);
+            r += qt;
+        }
+        return gs;
+    };
+
+    struct Cand {
+        const char* name;
+        int splits;
+    };
+    const Cand cands[] = {
+        {"nvfp4_mpp_qdev_s2", 2},
+        {"nvfp4_mpp_qdev_s8", 8},
+    };
+
+    float global_worst_abs = 0.0f;
+    float global_worst_outlier_abs = 0.0f;
+    const int row_cases[] = {1, 8, 32, 64, 192, 256};
+    const int cnt_matrix[] = {0, 1, 7, 16, 33, 256, 2048};
+
+    // 1. Matrix across rows in {1, 8, 32, 64, 192, 256}, sel_count in {0, 1, 7, 16, 33, 256, 2048}, cow in {0, 1}
+    for (int cow = 0; cow <= 1; ++cow) {
+        for (int rows : row_cases) {
+            std::vector<float> h_q = rand_vec(size_t(rows) * size_t(d_inner), rng, -0.5f, 0.5f);
+            std::vector<float> h_qg = rand_vec(size_t(rows) * size_t(2 * d_inner), rng, -1.5f, 1.5f);
+            std::vector<int32_t> h_cnt(size_t(rows), 0);
+            std::vector<int32_t> h_ids(size_t(rows) * size_t(sel_cap), -1);
+            std::vector<md::QsaA10SeqsDevDesc> h_descs(static_cast<size_t>(rows));
+            std::vector<const void*> kv_refs;
+            std::vector<int> row_sidx(static_cast<size_t>(rows)), row_pidx(static_cast<size_t>(rows));
+
+            for (int r = 0; r < rows; ++r) {
+                const int sidx = r % 4;
+                const int pidx = (r / 4) % 2;
+                row_sidx[size_t(r)] = sidx;
+                row_pidx[size_t(r)] = pidx;
+                const int pl = (cow == 0) ? 0 : ((r % 5 == 0) ? 0 : ((r % 3 == 0) ? 512 : pfx_cells));
+                h_descs[size_t(r)].k_data = dsfx[size_t(sidx)]->k_buf.ptr;
+                h_descs[size_t(r)].v_data = dsfx[size_t(sidx)]->v_buf.ptr;
+                h_descs[size_t(r)].pfx_len = pl;
+                kv_refs.push_back(dsfx[size_t(sidx)]->k_buf.ptr);
+                kv_refs.push_back(dsfx[size_t(sidx)]->v_buf.ptr);
+                if (pl > 0) {
+                    h_descs[size_t(r)].pfx_k_data = dpfx[size_t(pidx)]->k_buf.ptr;
+                    h_descs[size_t(r)].pfx_v_data = dpfx[size_t(pidx)]->v_buf.ptr;
+                    kv_refs.push_back(dpfx[size_t(pidx)]->k_buf.ptr);
+                    kv_refs.push_back(dpfx[size_t(pidx)]->v_buf.ptr);
+                }
+
+                const int cnt = (rows == 1) ? 33 : cnt_matrix[r % 7];
+                h_cnt[size_t(r)] = cnt;
+                int32_t* rids = h_ids.data() + size_t(r) * size_t(sel_cap);
+                const int max_cell = pl + sfx_cells - 1;
+                std::uniform_int_distribution<int> id_dist(0, max_cell);
+                for (int j = 0; j < cnt; ++j) {
+                    rids[j] = (j % 29 == 13) ? -1 : id_dist(rng);
+                }
+                if (pl > 0 && cnt >= 7) {
+                    rids[0] = 0;
+                    rids[1] = pl - 1;
+                    rids[2] = pl;
+                    rids[3] = pl + 1;
+                    rids[4] = -1;
+                    rids[cnt - 1] = pl;
+                }
+                // Exercise prefix-only row with nullptr suffix on r == 7 when cow == 1 and rows >= 8
+                if (cow == 1 && rows >= 8 && r == 7 && pl > 0) {
+                    h_descs[size_t(r)].k_data = nullptr;
+                    h_descs[size_t(r)].v_data = nullptr;
+                    std::uniform_int_distribution<int> pdist(0, pl - 1);
+                    for (int j = 0; j < cnt; ++j) rids[j] = pdist(rng);
+                }
+                // Exercise all-negative sentinels on r == 6 when rows >= 8
+                if (rows >= 8 && r == 6) {
+                    h_cnt[size_t(r)] = 16;
+                    for (int j = 0; j < 16; ++j) rids[j] = -1;
+                }
+            }
+
+            Buffer d_q(h_q), d_qg(h_qg);
+            Buffer d_ids(h_ids.size() * sizeof(int32_t));
+            d_ids.put(h_ids.data(), h_ids.size() * sizeof(int32_t));
+            Buffer d_cnt(h_cnt.size() * sizeof(int32_t));
+            d_cnt.put(h_cnt.data(), h_cnt.size() * sizeof(int32_t));
+            Buffer d_descs(h_descs.size() * sizeof(md::QsaA10SeqsDevDesc));
+            d_descs.put(h_descs.data(), h_descs.size() * sizeof(md::QsaA10SeqsDevDesc));
+            const auto h_groups = build_groups(h_descs);
+            Buffer d_groups(h_groups.size() * sizeof(md::QsaA10SeqsGroupDesc));
+            d_groups.put(h_groups.data(), h_groups.size() * sizeof(md::QsaA10SeqsGroupDesc));
+
+            const size_t out_n = size_t(rows) * size_t(d_inner);
+            Buffer d_ref(out_n * sizeof(float));
+            Buffer d_got(out_n * sizeof(float));
+            ck(g::memset_device(d_ref.ptr, 0xFF, out_n * sizeof(float)));
+
+            // Baseline GPU reference (chunked kMax=32 via existing qsa_a10_attend_seqs_nvfp4_raw)
+            for (int off = 0; off < rows; off += p::Q4MetalKvSeqs::kMax) {
+                const int m = std::min(p::Q4MetalKvSeqs::kMax, rows - off);
+                p::Q4MetalKvSeqs sq{};
+                sq.n_rows = m;
+                sq.is_nvfp4 = 1;
+                for (int r = 0; r < m; ++r) {
+                    const auto& dd = h_descs[size_t(off + r)];
+                    sq.k_data[r] = const_cast<void*>(dd.k_data);
+                    sq.v_data[r] = const_cast<void*>(dd.v_data);
+                    sq.pfx_k_data[r] = dd.pfx_k_data;
+                    sq.pfx_v_data[r] = dd.pfx_v_data;
+                    sq.pfx_len[r] = dd.pfx_len;
+                }
+                const bool ok_ref = md::qsa_a10_attend_seqs_nvfp4_raw(
+                    d_q.as<float>() + size_t(off) * size_t(d_inner), sq,
+                    d_ids.as<int32_t>() + size_t(off) * size_t(sel_cap), sel_cap,
+                    d_cnt.as<int32_t>() + off,
+                    nullptr, nullptr, d_ref.as<float>() + size_t(off) * size_t(d_inner), nullptr,
+                    d_part.as<float>(), part_floats, kDim, n_head, n_kv, scale, s,
+                    /*fexp=*/true, /*force_merge_v2=*/1, /*force_boost=*/16);
+                expect(ok_ref, "baseline chunked nvfp4 ref launch");
+            }
+            ck(g::stream_synchronize(s));
+            const auto gpu_ref = d_ref.read<float>(out_n);
+
+            // Spot-check CPU FP64 reference on key rows (all rows if rows <= 8, else 8 representative rows)
+            std::vector<int> cpu_rows;
+            if (rows <= 8) {
+                for (int r = 0; r < rows; ++r) cpu_rows.push_back(r);
+            } else {
+                const int cand_r[] = {0, 1, 2, 3, 6, 7, 31, 32, rows / 2, rows - 1};
+                for (int r : cand_r) {
+                    if (r >= 0 && r < rows && std::find(cpu_rows.begin(), cpu_rows.end(), r) == cpu_rows.end()) {
+                        cpu_rows.push_back(r);
+                    }
+                }
+            }
+            std::vector<std::vector<float>> cpu_ref_rows;
+            cpu_ref_rows.reserve(cpu_rows.size());
+            for (int r : cpu_rows) {
+                const auto& dd = h_descs[size_t(r)];
+                const HostKvPool* pfx_p = (dd.pfx_len > 0) ? &hpfx[size_t(row_pidx[size_t(r)])] : nullptr;
+                cpu_ref_rows.push_back(cpu_ref_attend_cow_row(
+                    h_q.data() + size_t(r) * size_t(d_inner),
+                    pfx_p, hsfx[size_t(row_sidx[size_t(r)])], dd.pfx_len,
+                    h_ids.data() + size_t(r) * size_t(sel_cap), h_cnt[size_t(r)],
+                    n_head, n_kv, scale));
+            }
+
+            for (const auto& c : cands) {
+                ck(g::memset_device(d_got.ptr, 0xFF, out_n * sizeof(float)));
+                const bool ok = md::qsa_a10_attend_seqs_dev_nvfp4_mpp_qdev_raw(
+                    d_q.as<float>(), d_qh.ptr, qh_bytes,
+                    d_groups.as<md::QsaA10SeqsGroupDesc>(), int(h_groups.size()),
+                    kv_refs.data(), kv_refs.size(), rows, cow != 0,
+                    d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                    nullptr, nullptr, d_got.as<float>(), nullptr,
+                    d_part.as<float>(), part_floats, kDim, n_head, n_kv, scale, s,
+                    c.splits, /*merge_v2=*/true);
+                if (!ok) {
+                    std::printf("FAIL launch %s (R=%d, cow=%d)\n", c.name, rows, cow);
+                    ++bad;
+                    continue;
+                }
+                ck(g::stream_synchronize(s));
+                const auto got = d_got.read<float>(out_n);
+                const ErrStats es_gpu = compute_err(got, gpu_ref);
+                global_worst_abs = std::max(global_worst_abs, es_gpu.max_abs);
+                if (es_gpu.nonfin > 0 || es_gpu.max_abs > 2e-3f) {
+                    std::printf("FAIL %s vs gpu_ref (R=%d,cow=%d): nonfin=%d max_abs=%g rel=%g\n",
+                                c.name, rows, cow, es_gpu.nonfin, es_gpu.max_abs, es_gpu.rel);
+                    ++bad;
+                }
+                for (size_t ci = 0; ci < cpu_rows.size(); ++ci) {
+                    const int r = cpu_rows[ci];
+                    std::vector<float> got_r(got.begin() + ptrdiff_t(size_t(r) * size_t(d_inner)),
+                                             got.begin() + ptrdiff_t(size_t(r + 1) * size_t(d_inner)));
+                    const ErrStats es_cpu = compute_err(got_r, cpu_ref_rows[ci]);
+                    global_worst_abs = std::max(global_worst_abs, es_cpu.max_abs);
+                    if (es_cpu.nonfin > 0 || es_cpu.max_abs > 2e-3f) {
+                        std::printf("FAIL %s vs cpu_ref (R=%d,cow=%d,r=%d,cnt=%d): nonfin=%d max_abs=%g rel=%g\n",
+                                    c.name, rows, cow, r, h_cnt[size_t(r)], es_cpu.nonfin, es_cpu.max_abs, es_cpu.rel);
+                        ++bad;
+                    }
+                }
+            }
+
+            // Also test gated out_xh + q8_out on R=32 cow=1
+            if (rows == 32 && cow == 1) {
+                const auto ref_gated = apply_gate_ref(gpu_ref, h_qg, rows, n_head);
+                const size_t q8_b = size_t(rows) * q8_1_row_bytes(d_inner);
+                Buffer d_xh(out_n * sizeof(uint16_t));
+                Buffer d_q8(q8_b);
+                for (const auto& c : cands) {
+                    ck(g::memset_device(d_xh.ptr, 0xFF, out_n * sizeof(uint16_t)));
+                    ck(g::memset_device(d_q8.ptr, 0xFF, q8_b));
+                    const bool ok1 = md::qsa_a10_attend_seqs_dev_nvfp4_mpp_qdev_raw(
+                        d_q.as<float>(), d_qh.ptr, qh_bytes,
+                        d_groups.as<md::QsaA10SeqsGroupDesc>(), int(h_groups.size()),
+                        kv_refs.data(), kv_refs.size(), rows, true,
+                        d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                        d_qg.as<float>(), d_xh.ptr, nullptr, nullptr,
+                        d_part.as<float>(), part_floats, kDim, n_head, n_kv, scale, s,
+                        c.splits, true);
+                    const bool ok2 = md::qsa_a10_attend_seqs_dev_nvfp4_mpp_qdev_raw(
+                        d_q.as<float>(), d_qh.ptr, qh_bytes,
+                        d_groups.as<md::QsaA10SeqsGroupDesc>(), int(h_groups.size()),
+                        kv_refs.data(), kv_refs.size(), rows, true,
+                        d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                        d_qg.as<float>(), nullptr, nullptr, d_q8.ptr,
+                        d_part.as<float>(), part_floats, kDim, n_head, n_kv, scale, s,
+                        c.splits, true);
+                    expect(ok1 && ok2, "gated out_xh / q8_out launch");
+                    ck(g::stream_synchronize(s));
+                    auto gxh_u16 = d_xh.read<uint16_t>(out_n);
+                    std::vector<float> gxh(out_n);
+                    for (size_t i = 0; i < out_n; ++i) gxh[i] = ggml_fp16_to_fp32(gxh_u16[i]);
+                    auto gq8 = decode_q8_1_rows(d_q8.read<uint8_t>(q8_b), rows, d_inner);
+                    char lbl[128];
+                    std::snprintf(lbl, sizeof lbl, "%s_xh(R=32,cow=1)", c.name);
+                    bad += check_rel(gxh, ref_gated, 2.5e-3f, lbl);
+                    std::snprintf(lbl, sizeof lbl, "%s_q8(R=32,cow=1)", c.name);
+                    bad += check_rel(gq8, ref_gated, 2.5e-2f, lbl);
+                }
+            }
+        }
+    }
+
+    // 2. Dedicated single-count sweep sel_count in {0, 1, 7, 16, 33, 256, 2048} + Outlier +/-64 Q/K test!
+    {
+        constexpr int kOutRows = 8;
+        // Realistic Q/K outlier pool: normal [-0.7, 0.7] K/V with +/-64 outliers injected into K dims
+        HostKvPool h_qko = make_nvfp4_pool(256, n_kv, rng, 0.7f);
+        {
+            const size_t hb = p::kv_nvfp4_bytes_per_head(kDim);
+            std::vector<float> tmp(kDim, 0.0f);
+            std::uniform_real_distribution<float> fdist(-0.7f, 0.7f);
+            for (int cell = 0; cell < 256; ++cell) {
+                for (int h = 0; h < n_kv; ++h) {
+                    for (int d = 0; d < kDim; ++d) tmp[size_t(d)] = fdist(rng);
+                    // Inject +/-64 K outlier on specific dimensions (same 16-elem group gets large UE4M3 scale)
+                    tmp[size_t((cell * 13 + h * 7) % kDim)] = ((cell + h) & 1) ? 64.0f : -64.0f;
+                    p::kv_nvfp4_quantize_head_host(
+                        tmp.data(), kDim, h_qko.k_nvfp4.data() + size_t(cell) * h_qko.nvfp4_rb + size_t(h) * hb);
+                }
+            }
+        }
+        DevNvfp4KvPool d_qko(h_qko);
+
+        std::vector<float> h_q = rand_vec(size_t(kOutRows) * size_t(d_inner), rng, -0.5f, 0.5f);
+        for (int r = 0; r < kOutRows; ++r) {
+            for (int h = 0; h < n_head; ++h) {
+                float* qp = h_q.data() + (size_t(r) * size_t(n_head) + size_t(h)) * size_t(kDim);
+                qp[size_t((r * 17 + h * 7) % kDim)] = ((r + h) & 1) ? 64.0f : -64.0f;
+                qp[size_t((r * 31 + h * 13 + 5) % kDim)] = ((r + h) & 1) ? -64.0f : 64.0f;
+            }
+        }
+        std::vector<int32_t> h_cnt = {0, 1, 7, 16, 33, 256, 128, 64};
+        std::vector<int32_t> h_ids(size_t(kOutRows) * size_t(sel_cap), -1);
+        std::vector<md::QsaA10SeqsDevDesc> h_descs(kOutRows);
+        std::vector<const void*> kv_refs = {d_qko.k_buf.ptr, d_qko.v_buf.ptr, dpfx[0]->k_buf.ptr, dpfx[0]->v_buf.ptr};
+        std::vector<float> ref_cpu(size_t(kOutRows) * size_t(d_inner), 0.0f);
+        p::Q4MetalKvSeqs sq_out{};
+        sq_out.n_rows = kOutRows;
+        sq_out.is_nvfp4 = 1;
+        for (int r = 0; r < kOutRows; ++r) {
+            const int pl = (r & 1) ? 64 : 0;
+            h_descs[size_t(r)].k_data = d_qko.k_buf.ptr;
+            h_descs[size_t(r)].v_data = d_qko.v_buf.ptr;
+            h_descs[size_t(r)].pfx_k_data = (pl > 0) ? dpfx[0]->k_buf.ptr : nullptr;
+            h_descs[size_t(r)].pfx_v_data = (pl > 0) ? dpfx[0]->v_buf.ptr : nullptr;
+            h_descs[size_t(r)].pfx_len = pl;
+            sq_out.k_data[r] = d_qko.k_buf.ptr;
+            sq_out.v_data[r] = d_qko.v_buf.ptr;
+            sq_out.pfx_k_data[r] = (pl > 0) ? dpfx[0]->k_buf.ptr : nullptr;
+            sq_out.pfx_v_data[r] = (pl > 0) ? dpfx[0]->v_buf.ptr : nullptr;
+            sq_out.pfx_len[r] = pl;
+            int32_t* rids = h_ids.data() + size_t(r) * size_t(sel_cap);
+            std::uniform_int_distribution<int> id_dist(0, pl + 255);
+            for (int j = 0; j < h_cnt[size_t(r)]; ++j) rids[j] = id_dist(rng);
+            auto rr = cpu_ref_attend_cow_row(
+                h_q.data() + size_t(r) * size_t(d_inner),
+                (pl > 0) ? &hpfx[0] : nullptr, h_qko, pl,
+                rids, h_cnt[size_t(r)], n_head, n_kv, scale);
+            std::memcpy(ref_cpu.data() + size_t(r) * size_t(d_inner), rr.data(), size_t(d_inner) * sizeof(float));
+        }
+        Buffer d_q(h_q);
+        Buffer d_ids(h_ids.size() * sizeof(int32_t));
+        d_ids.put(h_ids.data(), h_ids.size() * sizeof(int32_t));
+        Buffer d_cnt(h_cnt.size() * sizeof(int32_t));
+        d_cnt.put(h_cnt.data(), h_cnt.size() * sizeof(int32_t));
+        Buffer d_descs(h_descs.size() * sizeof(md::QsaA10SeqsDevDesc));
+        d_descs.put(h_descs.data(), h_descs.size() * sizeof(md::QsaA10SeqsDevDesc));
+        const auto h_groups = build_groups(h_descs);
+        Buffer d_groups(h_groups.size() * sizeof(md::QsaA10SeqsGroupDesc));
+        d_groups.put(h_groups.data(), h_groups.size() * sizeof(md::QsaA10SeqsGroupDesc));
+        const size_t out_n = size_t(kOutRows) * size_t(d_inner);
+        Buffer d_base(out_n * sizeof(float));
+        Buffer d_got(out_n * sizeof(float));
+
+        expect(md::qsa_a10_attend_seqs_nvfp4_raw(
+                   d_q.as<float>(), sq_out, d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                   nullptr, nullptr, d_base.as<float>(), nullptr,
+                   d_part.as<float>(), part_floats, kDim, n_head, n_kv, scale, s,
+                   /*fexp=*/true, /*force_merge_v2=*/1, /*force_boost=*/4),
+               "outlier64 baseline launch");
+        ck(g::stream_synchronize(s));
+        const auto base_out = d_base.read<float>(out_n);
+        const ErrStats es_base_cpu = compute_err(base_out, ref_cpu);
+        std::printf("  outlier64 baseline vs cpu_ref: max_abs=%.3e rel=%.3e\n",
+                    es_base_cpu.max_abs, es_base_cpu.rel);
+
+        for (const auto& c : cands) {
+            ck(g::memset_device(d_got.ptr, 0xFF, out_n * sizeof(float)));
+            const bool ok = md::qsa_a10_attend_seqs_dev_nvfp4_mpp_qdev_raw(
+                d_q.as<float>(), d_qh.ptr, qh_bytes,
+                d_groups.as<md::QsaA10SeqsGroupDesc>(), int(h_groups.size()),
+                kv_refs.data(), kv_refs.size(), kOutRows, true,
+                d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                nullptr, nullptr, d_got.as<float>(), nullptr,
+                d_part.as<float>(), part_floats, kDim, n_head, n_kv, scale, s,
+                4, true);
+            expect(ok, "outlier +/-64 launch");
+            ck(g::stream_synchronize(s));
+            const auto got = d_got.read<float>(out_n);
+            const ErrStats es_cpu = compute_err(got, ref_cpu);
+            const ErrStats es_gpu = compute_err(got, base_out);
+            global_worst_outlier_abs = std::max(global_worst_outlier_abs, es_cpu.max_abs);
+            std::printf("  outlier64 %-20s: vs_cpu max_abs=%.3e rel=%.3e | vs_base max_abs=%.3e\n",
+                        c.name, es_cpu.max_abs, es_cpu.rel, es_gpu.max_abs);
+            if (es_cpu.nonfin > 0 || es_cpu.max_abs > 2e-3f) {
+                std::printf("FAIL outlier64 %s: nonfin=%d max_abs=%g rel=%g (vs_base=%g)\n",
+                            c.name, es_cpu.nonfin, es_cpu.max_abs, es_cpu.rel, es_gpu.max_abs);
+                ++bad;
+            }
+        }
+    }
+
+    // 3. 3x Metal ICB Graph Capture & Mutated Replay (R=64, cow=1, paired M=3/M=4 runs)
+    {
+        constexpr int kIcbRows = 64;
+        std::vector<md::QsaA10SeqsDevDesc> h_descs(kIcbRows);
+        std::vector<const void*> kv_refs;
+        for (int r = 0; r < kIcbRows; ++r) {
+            // Contiguous 3-row runs (exercises both qt=2 paired groups and odd qt=1 singleton groups!)
+            const int seq = r / 3;
+            const int sidx = seq % 4;
+            const int pidx = (seq / 4) % 2;
+            h_descs[size_t(r)].k_data = dsfx[size_t(sidx)]->k_buf.ptr;
+            h_descs[size_t(r)].v_data = dsfx[size_t(sidx)]->v_buf.ptr;
+            h_descs[size_t(r)].pfx_k_data = dpfx[size_t(pidx)]->k_buf.ptr;
+            h_descs[size_t(r)].pfx_v_data = dpfx[size_t(pidx)]->v_buf.ptr;
+            h_descs[size_t(r)].pfx_len = 512;
+            kv_refs.push_back(dsfx[size_t(sidx)]->k_buf.ptr);
+            kv_refs.push_back(dsfx[size_t(sidx)]->v_buf.ptr);
+            kv_refs.push_back(dpfx[size_t(pidx)]->k_buf.ptr);
+            kv_refs.push_back(dpfx[size_t(pidx)]->v_buf.ptr);
+        }
+        const auto h_groups = build_groups(h_descs);
+        const size_t out_n = size_t(kIcbRows) * size_t(d_inner);
+        Buffer d_q(out_n * sizeof(float));
+        Buffer d_ids(size_t(kIcbRows) * size_t(sel_cap) * sizeof(int32_t));
+        Buffer d_cnt(size_t(kIcbRows) * sizeof(int32_t));
+        Buffer d_descs(h_descs.size() * sizeof(md::QsaA10SeqsDevDesc));
+        d_descs.put(h_descs.data(), h_descs.size() * sizeof(md::QsaA10SeqsDevDesc));
+        Buffer d_groups(h_groups.size() * sizeof(md::QsaA10SeqsGroupDesc));
+        d_groups.put(h_groups.data(), h_groups.size() * sizeof(md::QsaA10SeqsGroupDesc));
+        Buffer d_out(out_n * sizeof(float));
+
+        for (const auto& c : cands) {
+            g::Graph graph = nullptr;
+            g::GraphExec exec = nullptr;
+            ck(g::begin_capture(s));
+            // Verify host-descriptor launcher fails closed inside stream_capturing (zero ring/Q_h alloc).
+            p::metal_qsa_a10_nvfp4_mpp_set_override(1);
+            expect(!p::q4_qsa_a10_attend_seqs_nvfp4_mpp_try(
+                       d_q.as<float>(), h_descs.data(), kIcbRows, true,
+                       d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                       nullptr, nullptr, d_out.as<float>(), nullptr,
+                       d_part.as<float>(), part_floats, kDim, n_head, n_kv, scale, s),
+                   "host try must fail closed during stream_capturing");
+            p::metal_qsa_a10_nvfp4_mpp_set_override(-1);
+            const bool ok = md::qsa_a10_attend_seqs_dev_nvfp4_mpp_qdev_raw(
+                d_q.as<float>(), d_qh.ptr, qh_bytes,
+                d_groups.as<md::QsaA10SeqsGroupDesc>(), int(h_groups.size()),
+                kv_refs.data(), kv_refs.size(), kIcbRows, true,
+                d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                nullptr, nullptr, d_out.as<float>(), nullptr,
+                d_part.as<float>(), part_floats, kDim, n_head, n_kv, scale, s,
+                c.splits, true);
+            ck(g::end_capture(s, &graph));
+            if (!ok || !graph) {
+                std::printf("FAIL icb capture %s\n", c.name);
+                ++bad;
+                continue;
+            }
+            ck(g::graph_instantiate(&exec, graph));
+            for (int rep = 0; rep < 3; ++rep) {
+                std::vector<float> h_q = rand_vec(out_n, rng, -0.5f, 0.5f);
+                std::vector<int32_t> h_cnt(kIcbRows, 0);
+                std::vector<int32_t> h_ids(size_t(kIcbRows) * size_t(sel_cap), -1);
+                std::uniform_int_distribution<int> id_dist(0, 512 + sfx_cells - 1);
+                // Mutate between strictly sorted unique IDs (rep 0, 2 -> fast merge2 path)
+                // and unsorted/duplicate/negative IDs (rep 1 -> exact sequential fallback)!
+                for (int r = 0; r < kIcbRows; ++r) {
+                    const int cnt = 32 + ((r * 19 + rep * 37) % 256);
+                    h_cnt[size_t(r)] = cnt;
+                    int32_t* rids = h_ids.data() + size_t(r) * size_t(sel_cap);
+                    if (rep != 1) {
+                        std::vector<int> vals;
+                        vals.reserve(size_t(cnt));
+                        for (int j = 0; j < cnt; ++j) vals.push_back(id_dist(rng));
+                        std::sort(vals.begin(), vals.end());
+                        vals.erase(std::unique(vals.begin(), vals.end()), vals.end());
+                        h_cnt[size_t(r)] = int(vals.size());
+                        for (size_t j = 0; j < vals.size(); ++j) rids[j] = vals[j];
+                    } else {
+                        for (int j = 0; j < cnt; ++j) rids[j] = (j % 17 == 3) ? -1 : id_dist(rng);
+                    }
+                }
+                d_q.put(h_q.data(), out_n * sizeof(float));
+                d_ids.put(h_ids.data(), h_ids.size() * sizeof(int32_t));
+                d_cnt.put(h_cnt.data(), h_cnt.size() * sizeof(int32_t));
+                ck(g::memset_device(d_out.ptr, 0xFF, out_n * sizeof(float)));
+                ck(g::graph_launch(exec, s));
+                ck(g::stream_synchronize(s));
+                const auto got = d_out.read<float>(out_n);
+                for (int check_r : {0, 1, 2, 17, 63}) {
+                    const int seq = check_r / 3;
+                    auto ref_r = cpu_ref_attend_cow_row(
+                        h_q.data() + size_t(check_r) * size_t(d_inner),
+                        &hpfx[size_t((seq / 4) % 2)], hsfx[size_t(seq % 4)], 512,
+                        h_ids.data() + size_t(check_r) * size_t(sel_cap), h_cnt[size_t(check_r)],
+                        n_head, n_kv, scale);
+                    std::vector<float> got_r(got.begin() + ptrdiff_t(size_t(check_r) * size_t(d_inner)),
+                                             got.begin() + ptrdiff_t(size_t(check_r + 1) * size_t(d_inner)));
+                    const ErrStats es = compute_err(got_r, ref_r);
+                    if (es.nonfin > 0 || es.max_abs > 2e-3f) {
+                        std::printf("FAIL icb replay %s (rep=%d,r=%d): nonfin=%d max_abs=%g\n",
+                                    c.name, rep, check_r, es.nonfin, es.max_abs);
+                        ++bad;
+                    }
+                }
+            }
+            ck(g::graph_exec_destroy(exec));
+            ck(g::graph_destroy(graph));
+        }
+    }
+
+    // 4. Dedicated production host-API & paired-sorted edge cases:
+    //    - M=3 (R=192=64x3 odd per-seq runs) & M=4 (R=256=64x4) with odd sel_cap=2051 (matching Qwen4!)
+    //    - Asymmetric pairs: (n0=0, n1=2048), (n0=2048, n1=0), (n0=1, n1=1 @ id=0) with n_splits=4
+    //    - Duplicate / negative / unsorted pair inside same batch alongside sorted pairs
+    //    - Host q4_qsa_a10_attend_seqs_nvfp4_mpp_try across out_f32, out_xh, q8_out, plus Default-OFF rejection
+    if (mpp_qdev_ok) {
+        constexpr int kOddCap = 2051;
+        const int prod_cases[] = {192, 256};
+        for (int rows : prod_cases) {
+            const int m_per_seq = (rows == 192) ? 3 : 4;
+            const size_t out_n = size_t(rows) * size_t(d_inner);
+            const size_t q8_b = size_t(rows) * q8_1_row_bytes(d_inner);
+            std::vector<float> h_q = rand_vec(out_n, rng, -0.5f, 0.5f);
+            std::vector<float> h_qg = rand_vec(size_t(rows) * size_t(2 * d_inner), rng, -1.5f, 1.5f);
+            std::vector<int32_t> h_cnt(size_t(rows), 0);
+            std::vector<int32_t> h_ids(size_t(rows) * size_t(kOddCap), -1);
+            std::vector<md::QsaA10SeqsDevDesc> h_descs(static_cast<size_t>(rows));
+            std::vector<int> row_sidx(static_cast<size_t>(rows)), row_pidx(static_cast<size_t>(rows));
+
+            for (int r = 0; r < rows; ++r) {
+                const int seq = r / m_per_seq;
+                const int sidx = seq % 4;
+                const int pidx = (seq / 4) % 2;
+                row_sidx[size_t(r)] = sidx;
+                row_pidx[size_t(r)] = pidx;
+                const int pl = (seq % 5 == 0) ? 0 : 1024;
+                h_descs[size_t(r)].k_data = dsfx[size_t(sidx)]->k_buf.ptr;
+                h_descs[size_t(r)].v_data = dsfx[size_t(sidx)]->v_buf.ptr;
+                h_descs[size_t(r)].pfx_k_data = (pl > 0) ? dpfx[size_t(pidx)]->k_buf.ptr : nullptr;
+                h_descs[size_t(r)].pfx_v_data = (pl > 0) ? dpfx[size_t(pidx)]->v_buf.ptr : nullptr;
+                h_descs[size_t(r)].pfx_len = pl;
+
+                int32_t* rids = h_ids.data() + size_t(r) * size_t(kOddCap);
+                const int max_cell = pl + sfx_cells - 1;
+                if (r == 0) {
+                    // Asymmetric pair (row0=0, row1=1000)
+                    h_cnt[size_t(r)] = 0;
+                } else if (r == 1) {
+                    std::vector<int> perm(static_cast<size_t>(max_cell + 1));
+                    for (int i = 0; i <= max_cell; ++i) perm[size_t(i)] = i;
+                    std::shuffle(perm.begin(), perm.end(), rng);
+                    perm.resize(std::min<size_t>(1000u, perm.size()));
+                    std::sort(perm.begin(), perm.end());
+                    h_cnt[size_t(r)] = int(perm.size());
+                    for (size_t j = 0; j < perm.size(); ++j) rids[j] = perm[j];
+                } else if (r == m_per_seq) {
+                    // Asymmetric pair (row0=1000, row1=0)
+                    std::vector<int> perm(static_cast<size_t>(max_cell + 1));
+                    for (int i = 0; i <= max_cell; ++i) perm[size_t(i)] = i;
+                    std::shuffle(perm.begin(), perm.end(), rng);
+                    perm.resize(std::min<size_t>(1000u, perm.size()));
+                    std::sort(perm.begin(), perm.end());
+                    h_cnt[size_t(r)] = int(perm.size());
+                    for (size_t j = 0; j < perm.size(); ++j) rids[j] = perm[j];
+                } else if (r == m_per_seq + 1) {
+                    h_cnt[size_t(r)] = 0;
+                } else if (r == 2 * m_per_seq || r == 2 * m_per_seq + 1) {
+                    // Minimal 1-element pair at id=0 (exercises Split-K [0,0) vs [0,INT_MAX)!)
+                    h_cnt[size_t(r)] = 1;
+                    rids[0] = (r == 2 * m_per_seq) ? 0 : 1;
+                } else if (r == 3 * m_per_seq || r == 3 * m_per_seq + 1) {
+                    // Duplicate / unsorted / negative pair (forces !sorted_ok fallback inside paired group!)
+                    h_cnt[size_t(r)] = 35;
+                    for (int j = 0; j < 35; ++j) rids[j] = (j == 10) ? -1 : ((j * 7) % 13);
+                } else {
+                    // Correlated strictly-sorted unique IDs across rows of the same sequence
+                    const int target = std::min(kOddCap, std::min(max_cell + 1, 512 + ((r * 131) % 1500)));
+                    std::vector<int> perm(static_cast<size_t>(max_cell + 1));
+                    for (int i = 0; i <= max_cell; ++i) perm[size_t(i)] = i;
+                    std::shuffle(perm.begin(), perm.end(), rng);
+                    perm.resize(size_t(target));
+                    std::sort(perm.begin(), perm.end());
+                    h_cnt[size_t(r)] = target;
+                    for (int j = 0; j < target; ++j) rids[j] = perm[size_t(j)];
+                }
+            }
+
+            Buffer d_q(h_q), d_qg(h_qg);
+            Buffer d_ids(h_ids.size() * sizeof(int32_t));
+            d_ids.put(h_ids.data(), h_ids.size() * sizeof(int32_t));
+            Buffer d_cnt(h_cnt.size() * sizeof(int32_t));
+            d_cnt.put(h_cnt.data(), h_cnt.size() * sizeof(int32_t));
+            Buffer d_ref(out_n * sizeof(float));
+            Buffer d_got(out_n * sizeof(float));
+            Buffer d_xh(out_n * sizeof(uint16_t));
+            Buffer d_q8(q8_b);
+
+            // Baseline reference
+            for (int off = 0; off < rows; off += p::Q4MetalKvSeqs::kMax) {
+                const int m = std::min(p::Q4MetalKvSeqs::kMax, rows - off);
+                p::Q4MetalKvSeqs sq{};
+                sq.n_rows = m;
+                sq.is_nvfp4 = 1;
+                for (int r = 0; r < m; ++r) {
+                    const auto& dd = h_descs[size_t(off + r)];
+                    sq.k_data[r] = const_cast<void*>(dd.k_data);
+                    sq.v_data[r] = const_cast<void*>(dd.v_data);
+                    sq.pfx_k_data[r] = dd.pfx_k_data;
+                    sq.pfx_v_data[r] = dd.pfx_v_data;
+                    sq.pfx_len[r] = dd.pfx_len;
+                }
+                expect(md::qsa_a10_attend_seqs_nvfp4_raw(
+                           d_q.as<float>() + size_t(off) * size_t(d_inner), sq,
+                           d_ids.as<int32_t>() + size_t(off) * size_t(kOddCap), kOddCap,
+                           d_cnt.as<int32_t>() + off,
+                           nullptr, nullptr, d_ref.as<float>() + size_t(off) * size_t(d_inner), nullptr,
+                           d_part.as<float>(), part_floats, kDim, n_head, n_kv, scale, s,
+                           true, 1, 8),
+                       "prod_cases baseline ref");
+            }
+            ck(g::stream_synchronize(s));
+            const auto gpu_ref = d_ref.read<float>(out_n);
+            const auto ref_gated = apply_gate_ref(gpu_ref, h_qg, rows, n_head);
+
+            // Default-OFF must return false without launching
+            p::metal_qsa_a10_nvfp4_mpp_set_override(0);
+            expect(!p::q4_qsa_a10_attend_seqs_nvfp4_mpp_try(
+                       d_q.as<float>(), h_descs.data(), rows, /*use_cow=*/true,
+                       d_ids.as<int32_t>(), kOddCap, d_cnt.as<int32_t>(),
+                       nullptr, nullptr, d_got.as<float>(), nullptr,
+                       d_part.as<float>(), part_floats, kDim, n_head, n_kv, scale, s),
+                   "host try must return false when disabled");
+
+            // Enabled: test out_f32, out_xh, and q8_out with realistic Qwen4 score_floats_ (2,179,584 floats!)
+            p::metal_qsa_a10_nvfp4_mpp_set_override(1);
+            const size_t qwen4_score_floats = 2179584u;
+            ck(g::memset_device(d_got.ptr, 0xFF, out_n * sizeof(float)));
+            ck(g::memset_device(d_xh.ptr, 0xFF, out_n * sizeof(uint16_t)));
+            ck(g::memset_device(d_q8.ptr, 0xFF, q8_b));
+            expect(p::q4_qsa_a10_attend_seqs_nvfp4_mpp_try(
+                       d_q.as<float>(), h_descs.data(), rows, /*use_cow=*/true,
+                       d_ids.as<int32_t>(), kOddCap, d_cnt.as<int32_t>(),
+                       nullptr, nullptr, d_got.as<float>(), nullptr,
+                       d_part.as<float>(), qwen4_score_floats, kDim, n_head, n_kv, scale, s),
+                   "host try f32 launch");
+            expect(p::q4_qsa_a10_attend_seqs_nvfp4_mpp_try(
+                       d_q.as<float>(), h_descs.data(), rows, /*use_cow=*/true,
+                       d_ids.as<int32_t>(), kOddCap, d_cnt.as<int32_t>(),
+                       d_qg.as<float>(), d_xh.ptr, nullptr, nullptr,
+                       d_part.as<float>(), qwen4_score_floats, kDim, n_head, n_kv, scale, s),
+                   "host try xh launch");
+            expect(p::q4_qsa_a10_attend_seqs_nvfp4_mpp_try(
+                       d_q.as<float>(), h_descs.data(), rows, /*use_cow=*/true,
+                       d_ids.as<int32_t>(), kOddCap, d_cnt.as<int32_t>(),
+                       d_qg.as<float>(), nullptr, nullptr, d_q8.ptr,
+                       d_part.as<float>(), qwen4_score_floats, kDim, n_head, n_kv, scale, s),
+                   "host try q8 launch");
+            p::metal_qsa_a10_nvfp4_mpp_set_override(-1);
+            ck(g::stream_synchronize(s));
+
+            const auto got_f32 = d_got.read<float>(out_n);
+            const ErrStats es = compute_err(got_f32, gpu_ref);
+            global_worst_abs = std::max(global_worst_abs, es.max_abs);
+            if (es.nonfin > 0 || es.max_abs > 2e-3f) {
+                std::printf("FAIL host_try f32 (R=%d,M=%d,oddCap=%d): nonfin=%d max_abs=%g rel=%g\n",
+                            rows, m_per_seq, kOddCap, es.nonfin, es.max_abs, es.rel);
+                ++bad;
+            }
+            // Spot-check CPU FP64 on all special edge-case rows (0,1, m,m+1, 2m,2m+1, 3m,3m+1, rows-1)
+            const int edge_rows[] = {0, 1, 2, m_per_seq, m_per_seq + 1, 2 * m_per_seq, 2 * m_per_seq + 1,
+                                     3 * m_per_seq, 3 * m_per_seq + 1, rows - 1};
+            for (int r : edge_rows) {
+                const auto& dd = h_descs[size_t(r)];
+                const HostKvPool* pfx_p = (dd.pfx_len > 0) ? &hpfx[size_t(row_pidx[size_t(r)])] : nullptr;
+                auto cpu_r = cpu_ref_attend_cow_row(
+                    h_q.data() + size_t(r) * size_t(d_inner), pfx_p, hsfx[size_t(row_sidx[size_t(r)])],
+                    dd.pfx_len, h_ids.data() + size_t(r) * size_t(kOddCap), h_cnt[size_t(r)],
+                    n_head, n_kv, scale);
+                std::vector<float> got_r(got_f32.begin() + ptrdiff_t(size_t(r) * size_t(d_inner)),
+                                         got_f32.begin() + ptrdiff_t(size_t(r + 1) * size_t(d_inner)));
+                const ErrStats ec = compute_err(got_r, cpu_r);
+                global_worst_abs = std::max(global_worst_abs, ec.max_abs);
+                if (ec.nonfin > 0 || ec.max_abs > 2e-3f) {
+                    std::printf("FAIL host_try cpu_edge (R=%d,r=%d,cnt=%d): nonfin=%d max_abs=%g\n",
+                                rows, r, h_cnt[size_t(r)], ec.nonfin, ec.max_abs);
+                    ++bad;
+                }
+            }
+            auto gxh_u16 = d_xh.read<uint16_t>(out_n);
+            std::vector<float> gxh(out_n);
+            for (size_t i = 0; i < out_n; ++i) gxh[i] = ggml_fp16_to_fp32(gxh_u16[i]);
+            auto gq8 = decode_q8_1_rows(d_q8.read<uint8_t>(q8_b), rows, d_inner);
+            char lbl[128];
+            std::snprintf(lbl, sizeof lbl, "host_try_xh(R=%d,M=%d)", rows, m_per_seq);
+            bad += check_rel(gxh, ref_gated, 2.5e-3f, lbl);
+            std::snprintf(lbl, sizeof lbl, "host_try_q8(R=%d,M=%d)", rows, m_per_seq);
+            bad += check_rel(gq8, ref_gated, 2.5e-2f, lbl);
+        }
+        // Exercise per-stream resource teardown.
+        p::q4_qsa_a10_nvfp4_mpp_release_stream(s);
+    }
+
+    // 5. Apple10 0-byte guard failures + kv_refs non-truncation / overflow fail-closed
+    if (mpp_qdev_ok) {
+        p::q4_qsa_a10_nvfp4_mpp_release_stream(s);
+        g::Stream s_guard = nullptr;
+        ck(g::stream_create(&s_guard));
+
+        constexpr int kGRows = 4;
+        constexpr int kGSelCap = 64;
+        const size_t g_out_n = size_t(kGRows) * size_t(d_inner);
+        const size_t g_q8_b = size_t(kGRows) * q8_1_row_bytes(d_inner);
+        std::vector<float> g_q = rand_vec(g_out_n, rng, -0.5f, 0.5f);
+        std::vector<int32_t> g_cnt(kGRows, 16);
+        std::vector<int32_t> g_ids(size_t(kGRows) * size_t(kGSelCap), -1);
+        for (int r = 0; r < kGRows; ++r) {
+            for (int j = 0; j < 16; ++j) g_ids[size_t(r) * size_t(kGSelCap) + size_t(j)] = j * 3;
+        }
+        Buffer d_gq(g_q);
+        Buffer d_gids(g_ids.size() * sizeof(int32_t));
+        d_gids.put(g_ids.data(), g_ids.size() * sizeof(int32_t));
+        Buffer d_gcnt(g_cnt.size() * sizeof(int32_t));
+        d_gcnt.put(g_cnt.data(), g_cnt.size() * sizeof(int32_t));
+        Buffer d_gout(g_out_n * sizeof(float));
+        Buffer d_gxh(g_out_n * sizeof(uint16_t));
+        Buffer d_gq8(g_q8_b);
+
+        std::vector<md::QsaA10SeqsDevDesc> good_descs(kGRows);
+        for (int r = 0; r < kGRows; ++r) {
+            good_descs[size_t(r)].k_data = dsfx[0]->k_buf.ptr;
+            good_descs[size_t(r)].v_data = dsfx[0]->v_buf.ptr;
+            good_descs[size_t(r)].pfx_k_data = dpfx[0]->k_buf.ptr;
+            good_descs[size_t(r)].pfx_v_data = dpfx[0]->v_buf.ptr;
+            good_descs[size_t(r)].pfx_len = 32;
+        }
+        const auto good_groups = build_groups(good_descs);
+        Buffer d_ggrp(good_groups.size() * sizeof(md::QsaA10SeqsGroupDesc));
+        d_ggrp.put(good_groups.data(), good_groups.size() * sizeof(md::QsaA10SeqsGroupDesc));
+
+        p::metal_qsa_a10_nvfp4_mpp_set_override(1);
+        const size_t before_b = g::metal::current_allocated_bytes();
+
+        // Invalid sel_cap == 0
+        expect(!p::q4_qsa_a10_attend_seqs_nvfp4_mpp_try(
+                   d_gq.as<float>(), good_descs.data(), kGRows, true,
+                   d_gids.as<int32_t>(), 0, d_gcnt.as<int32_t>(),
+                   nullptr, nullptr, d_gout.as<float>(), nullptr,
+                   d_part.as<float>(), part_floats, kDim, n_head, n_kv, scale, s_guard),
+               "guard: sel_cap=0 must fail closed");
+        // Unaligned q (+4 B)
+        const auto* unaligned_q = reinterpret_cast<const float*>(reinterpret_cast<uintptr_t>(d_gq.ptr) + 4u);
+        expect(!p::q4_qsa_a10_attend_seqs_nvfp4_mpp_try(
+                   unaligned_q, good_descs.data(), kGRows, true,
+                   d_gids.as<int32_t>(), kGSelCap, d_gcnt.as<int32_t>(),
+                   nullptr, nullptr, d_gout.as<float>(), nullptr,
+                   d_part.as<float>(), part_floats, kDim, n_head, n_kv, scale, s_guard),
+               "guard: unaligned q must fail closed");
+        // Null qg with out_xh / q8_out
+        expect(!p::q4_qsa_a10_attend_seqs_nvfp4_mpp_try(
+                   d_gq.as<float>(), good_descs.data(), kGRows, true,
+                   d_gids.as<int32_t>(), kGSelCap, d_gcnt.as<int32_t>(),
+                   nullptr, d_gxh.ptr, nullptr, nullptr,
+                   d_part.as<float>(), part_floats, kDim, n_head, n_kv, scale, s_guard),
+               "guard: null qg with out_xh must fail closed");
+        expect(!p::q4_qsa_a10_attend_seqs_nvfp4_mpp_try(
+                   d_gq.as<float>(), good_descs.data(), kGRows, true,
+                   d_gids.as<int32_t>(), kGSelCap, d_gcnt.as<int32_t>(),
+                   nullptr, nullptr, nullptr, d_gq8.ptr,
+                   d_part.as<float>(), part_floats, kDim, n_head, n_kv, scale, s_guard),
+               "guard: null qg with q8_out must fail closed");
+        // All outputs null
+        expect(!p::q4_qsa_a10_attend_seqs_nvfp4_mpp_try(
+                   d_gq.as<float>(), good_descs.data(), kGRows, true,
+                   d_gids.as<int32_t>(), kGSelCap, d_gcnt.as<int32_t>(),
+                   nullptr, nullptr, nullptr, nullptr,
+                   d_part.as<float>(), part_floats, kDim, n_head, n_kv, scale, s_guard),
+               "guard: all outputs null must fail closed");
+        // Unaligned non-null part_buf (+4 B)
+        auto* unaligned_part = reinterpret_cast<float*>(reinterpret_cast<uintptr_t>(d_part.ptr) + 4u);
+        expect(!p::q4_qsa_a10_attend_seqs_nvfp4_mpp_try(
+                   d_gq.as<float>(), good_descs.data(), kGRows, true,
+                   d_gids.as<int32_t>(), kGSelCap, d_gcnt.as<int32_t>(),
+                   nullptr, nullptr, d_gout.as<float>(), nullptr,
+                   unaligned_part, part_floats, kDim, n_head, n_kv, scale, s_guard),
+               "guard: unaligned part_buf must fail closed");
+        // Invalid descriptor (pfx_len > 0 with use_cow = false, and pfx_len < 0)
+        expect(!p::q4_qsa_a10_attend_seqs_nvfp4_mpp_try(
+                   d_gq.as<float>(), good_descs.data(), kGRows, false,
+                   d_gids.as<int32_t>(), kGSelCap, d_gcnt.as<int32_t>(),
+                   nullptr, nullptr, d_gout.as<float>(), nullptr,
+                   d_part.as<float>(), part_floats, kDim, n_head, n_kv, scale, s_guard),
+               "guard: pfx_len>0 with use_cow=false must fail closed");
+        {
+            auto bad_descs = good_descs;
+            bad_descs[2].pfx_len = -1;
+            expect(!p::q4_qsa_a10_attend_seqs_nvfp4_mpp_try(
+                       d_gq.as<float>(), bad_descs.data(), kGRows, true,
+                       d_gids.as<int32_t>(), kGSelCap, d_gcnt.as<int32_t>(),
+                       nullptr, nullptr, d_gout.as<float>(), nullptr,
+                       d_part.as<float>(), part_floats, kDim, n_head, n_kv, scale, s_guard),
+                   "guard: negative pfx_len must fail closed");
+        }
+        // Raw launcher kv_refs guard: > kMaxKvRefs unique pointers must fail closed without allocating/launching
+        {
+            std::vector<const void*> too_many_refs(1025u);
+            for (size_t i = 0; i < too_many_refs.size(); ++i) {
+                too_many_refs[i] = reinterpret_cast<const void*>(uintptr_t(0x10000u + i * 64u));
+            }
+            expect(!md::qsa_a10_attend_seqs_dev_nvfp4_mpp_qdev_raw(
+                       d_gq.as<float>(), d_qh.ptr, qh_bytes,
+                       d_ggrp.as<md::QsaA10SeqsGroupDesc>(), int(good_groups.size()),
+                       too_many_refs.data(), too_many_refs.size(), kGRows, true,
+                       d_gids.as<int32_t>(), kGSelCap, d_gcnt.as<int32_t>(),
+                       nullptr, nullptr, d_gout.as<float>(), nullptr,
+                       d_part.as<float>(), part_floats, kDim, n_head, n_kv, scale, s_guard, 2, true),
+                   "guard: >kMaxKvRefs unique kv_refs must fail closed");
+            expect(!md::qsa_a10_attend_seqs_dev_nvfp4_mpp_qdev_raw(
+                       d_gq.as<float>(), d_qh.ptr, qh_bytes,
+                       d_ggrp.as<md::QsaA10SeqsGroupDesc>(), int(good_groups.size()),
+                       nullptr, 4u, kGRows, true,
+                       d_gids.as<int32_t>(), kGSelCap, d_gcnt.as<int32_t>(),
+                       nullptr, nullptr, d_gout.as<float>(), nullptr,
+                       d_part.as<float>(), part_floats, kDim, n_head, n_kv, scale, s_guard, 2, true),
+                   "guard: null kv_refs with n_kv_refs>0 must fail closed");
+        }
+
+        const size_t after_b = g::metal::current_allocated_bytes();
+        expect(after_b == before_b, "Apple10 guard failures must allocate 0 GPU bytes");
+
+        // >kMaxKvRefs input array with duplicates (unique suffix pointers placed past index 1024) must deduplicate
+        // without pre-dedup truncation and match CPU FP64 reference.
+        {
+            std::vector<const void*> dup_refs(1500u);
+            for (size_t i = 0; i < 1498u; ++i) {
+                dup_refs[i] = (i & 1u) ? dpfx[0]->v_buf.ptr : dpfx[0]->k_buf.ptr;
+            }
+            dup_refs[1498u] = dsfx[0]->k_buf.ptr;
+            dup_refs[1499u] = dsfx[0]->v_buf.ptr;
+            ck(g::memset_device(d_gout.ptr, 0xFF, g_out_n * sizeof(float)));
+            expect(md::qsa_a10_attend_seqs_dev_nvfp4_mpp_qdev_raw(
+                       d_gq.as<float>(), d_qh.ptr, qh_bytes,
+                       d_ggrp.as<md::QsaA10SeqsGroupDesc>(), int(good_groups.size()),
+                       dup_refs.data(), dup_refs.size(), kGRows, true,
+                       d_gids.as<int32_t>(), kGSelCap, d_gcnt.as<int32_t>(),
+                       nullptr, nullptr, d_gout.as<float>(), nullptr,
+                       d_part.as<float>(), part_floats, kDim, n_head, n_kv, scale, s_guard, 2, true),
+                   "dedup: >1024 kv_refs with <=1024 unique pointers must succeed");
+            ck(g::stream_synchronize(s_guard));
+            const auto got = d_gout.read<float>(g_out_n);
+            for (int r = 0; r < kGRows; ++r) {
+                auto cpu_r = cpu_ref_attend_cow_row(
+                    g_q.data() + size_t(r) * size_t(d_inner), &hpfx[0], hsfx[0], 32,
+                    g_ids.data() + size_t(r) * size_t(kGSelCap), g_cnt[size_t(r)],
+                    n_head, n_kv, scale);
+                std::vector<float> got_r(got.begin() + ptrdiff_t(size_t(r) * size_t(d_inner)),
+                                         got.begin() + ptrdiff_t(size_t(r + 1) * size_t(d_inner)));
+                const ErrStats ec = compute_err(got_r, cpu_r);
+                global_worst_abs = std::max(global_worst_abs, ec.max_abs);
+                if (ec.nonfin > 0 || ec.max_abs > 2e-3f) {
+                    std::printf("FAIL kv_refs_dedup_gt1024 (r=%d): nonfin=%d max_abs=%g\n",
+                                r, ec.nonfin, ec.max_abs);
+                    ++bad;
+                }
+            }
+        }
+
+        p::metal_qsa_a10_nvfp4_mpp_set_override(-1);
+        p::q4_qsa_a10_nvfp4_mpp_release_stream(s_guard);
+        ck(g::stream_destroy(s_guard));
+    }
+
+    // 6. >64 unsynchronized async calls (80 calls on one stream before single stream_synchronize):
+    //    Verifies contiguous 64-slot descriptor ring + per-slot completion event prevents wrap-around clobbering.
+    if (mpp_qdev_ok) {
+        constexpr int kAsyncCalls = 80;
+        constexpr int kAsyncRows = 8;
+        constexpr int kAsyncSelCap = 512;
+        const size_t call_out_n = size_t(kAsyncRows) * size_t(d_inner);
+        const size_t call_ids_n = size_t(kAsyncRows) * size_t(kAsyncSelCap);
+
+        std::vector<float> all_q = rand_vec(size_t(kAsyncCalls) * call_out_n, rng, -0.5f, 0.5f);
+        std::vector<int32_t> all_ids(size_t(kAsyncCalls) * call_ids_n, -1);
+        std::vector<int32_t> all_cnt(size_t(kAsyncCalls) * size_t(kAsyncRows), 0);
+        std::vector<std::vector<md::QsaA10SeqsDevDesc>> all_descs(kAsyncCalls);
+        std::vector<std::vector<int>> all_sidx(kAsyncCalls), all_pidx(kAsyncCalls);
+
+        for (int c = 0; c < kAsyncCalls; ++c) {
+            all_descs[size_t(c)].resize(kAsyncRows);
+            all_sidx[size_t(c)].resize(kAsyncRows);
+            all_pidx[size_t(c)].resize(kAsyncRows);
+            for (int r = 0; r < kAsyncRows; ++r) {
+                const int seq = r / 2;
+                // Distinct KV pool & pfx_len between slot c and wrap-around slot c+64.
+                const int sidx = (c + seq + ((c >= 64) ? 2 : 0)) % 4;
+                const int pidx = (c + seq + ((c >= 64) ? 1 : 0)) % 2;
+                const int pl = 128 + ((c * 37 + seq * 53) % 768);
+                all_sidx[size_t(c)][size_t(r)] = sidx;
+                all_pidx[size_t(c)][size_t(r)] = pidx;
+                auto& dd = all_descs[size_t(c)][size_t(r)];
+                dd.k_data = dsfx[size_t(sidx)]->k_buf.ptr;
+                dd.v_data = dsfx[size_t(sidx)]->v_buf.ptr;
+                dd.pfx_k_data = dpfx[size_t(pidx)]->k_buf.ptr;
+                dd.pfx_v_data = dpfx[size_t(pidx)]->v_buf.ptr;
+                dd.pfx_len = pl;
+
+                const int cnt = 256 + ((c * 13 + r * 29) % 256);
+                const int max_cell = pl + sfx_cells - 1;
+                std::vector<int> perm(static_cast<size_t>(max_cell + 1));
+                for (int i = 0; i <= max_cell; ++i) perm[size_t(i)] = i;
+                std::shuffle(perm.begin(), perm.end(), rng);
+                perm.resize(size_t(cnt));
+                std::sort(perm.begin(), perm.end());
+                all_cnt[size_t(c) * size_t(kAsyncRows) + size_t(r)] = cnt;
+                int32_t* rids = all_ids.data() + size_t(c) * call_ids_n + size_t(r) * size_t(kAsyncSelCap);
+                for (int j = 0; j < cnt; ++j) rids[j] = perm[size_t(j)];
+            }
+        }
+
+        Buffer d_aq(all_q);
+        Buffer d_aids(all_ids.size() * sizeof(int32_t));
+        d_aids.put(all_ids.data(), all_ids.size() * sizeof(int32_t));
+        Buffer d_acnt(all_cnt.size() * sizeof(int32_t));
+        d_acnt.put(all_cnt.data(), all_cnt.size() * sizeof(int32_t));
+        Buffer d_aout(size_t(kAsyncCalls) * call_out_n * sizeof(float));
+        ck(g::memset_device(d_aout.ptr, 0xFF, size_t(kAsyncCalls) * call_out_n * sizeof(float)));
+        ck(g::stream_synchronize(s));
+
+        p::metal_qsa_a10_nvfp4_mpp_set_override(1);
+        for (int c = 0; c < kAsyncCalls; ++c) {
+            const bool ok = p::q4_qsa_a10_attend_seqs_nvfp4_mpp_try(
+                d_aq.as<float>() + size_t(c) * call_out_n,
+                all_descs[size_t(c)].data(), kAsyncRows, /*use_cow=*/true,
+                d_aids.as<int32_t>() + size_t(c) * call_ids_n, kAsyncSelCap,
+                d_acnt.as<int32_t>() + size_t(c) * size_t(kAsyncRows),
+                nullptr, nullptr, d_aout.as<float>() + size_t(c) * call_out_n, nullptr,
+                d_part.as<float>(), part_floats, kDim, n_head, n_kv, scale, s);
+            if (!ok) {
+                std::printf("FAIL async80 launch c=%d\n", c);
+                ++bad;
+                break;
+            }
+        }
+        p::metal_qsa_a10_nvfp4_mpp_set_override(-1);
+        ck(g::stream_synchronize(s));
+
+        const auto got_all = d_aout.read<float>(size_t(kAsyncCalls) * call_out_n);
+        for (int c = 0; c < kAsyncCalls; ++c) {
+            const bool full_check = (c < 16 || c >= 64);
+            for (int r = 0; r < kAsyncRows; ++r) {
+                if (!full_check && r != 0 && r != 7) continue;
+                const auto& dd = all_descs[size_t(c)][size_t(r)];
+                const size_t q_off = size_t(c) * call_out_n + size_t(r) * size_t(d_inner);
+                const size_t id_off = size_t(c) * call_ids_n + size_t(r) * size_t(kAsyncSelCap);
+                const int cnt = all_cnt[size_t(c) * size_t(kAsyncRows) + size_t(r)];
+                auto cpu_r = cpu_ref_attend_cow_row(
+                    all_q.data() + q_off,
+                    &hpfx[size_t(all_pidx[size_t(c)][size_t(r)])],
+                    hsfx[size_t(all_sidx[size_t(c)][size_t(r)])],
+                    dd.pfx_len, all_ids.data() + id_off, cnt, n_head, n_kv, scale);
+                std::vector<float> got_r(got_all.begin() + ptrdiff_t(q_off),
+                                         got_all.begin() + ptrdiff_t(q_off + size_t(d_inner)));
+                const ErrStats ec = compute_err(got_r, cpu_r);
+                global_worst_abs = std::max(global_worst_abs, ec.max_abs);
+                if (ec.nonfin > 0 || ec.max_abs > 2e-3f) {
+                    std::printf("FAIL async80 parity (c=%d,r=%d): nonfin=%d max_abs=%g\n",
+                                c, r, ec.nonfin, ec.max_abs);
+                    ++bad;
+                    break;
+                }
+            }
+        }
+        p::q4_qsa_a10_nvfp4_mpp_release_stream(s);
+    }
+
+    // 7. G < 8 (n_head=12, n_kv=2 -> G=6), force_splits=1, and INT_MAX in sel_ids (sortedness fallback)
+    if (mpp_qdev_ok) {
+        // 7a. G = 6 (n_head=12, n_kv=2), paired + singleton groups, cow=1, force_splits=1 & 4 & host_try
+        {
+            constexpr int kG6Head = 12;
+            constexpr int kG6Kv = 2;
+            constexpr int kG6Inner = kG6Head * kDim;
+            constexpr int kG6Rows = 10;
+            constexpr int kG6SelCap = 256;
+            const size_t out_n = size_t(kG6Rows) * size_t(kG6Inner);
+            const size_t q8_b = size_t(kG6Rows) * q8_1_row_bytes(kG6Inner);
+            std::vector<float> h_q = rand_vec(out_n, rng, -0.5f, 0.5f);
+            std::vector<float> h_qg = rand_vec(size_t(kG6Rows) * size_t(2 * kG6Inner), rng, -1.5f, 1.5f);
+            std::vector<int32_t> h_cnt(kG6Rows, 0);
+            std::vector<int32_t> h_ids(size_t(kG6Rows) * size_t(kG6SelCap), -1);
+            std::vector<md::QsaA10SeqsDevDesc> h_descs(kG6Rows);
+            std::vector<const void*> kv_refs;
+            std::vector<int> rsidx(kG6Rows), rpidx(kG6Rows);
+
+            for (int r = 0; r < kG6Rows; ++r) {
+                const int seq = r / 3;
+                const int sidx = seq % 4;
+                const int pidx = seq % 2;
+                const int pl = (seq == 0) ? 0 : 256;
+                rsidx[size_t(r)] = sidx;
+                rpidx[size_t(r)] = pidx;
+                h_descs[size_t(r)].k_data = dsfx[size_t(sidx)]->k_buf.ptr;
+                h_descs[size_t(r)].v_data = dsfx[size_t(sidx)]->v_buf.ptr;
+                h_descs[size_t(r)].pfx_k_data = (pl > 0) ? dpfx[size_t(pidx)]->k_buf.ptr : nullptr;
+                h_descs[size_t(r)].pfx_v_data = (pl > 0) ? dpfx[size_t(pidx)]->v_buf.ptr : nullptr;
+                h_descs[size_t(r)].pfx_len = pl;
+                kv_refs.push_back(dsfx[size_t(sidx)]->k_buf.ptr);
+                kv_refs.push_back(dsfx[size_t(sidx)]->v_buf.ptr);
+                if (pl > 0) {
+                    kv_refs.push_back(dpfx[size_t(pidx)]->k_buf.ptr);
+                    kv_refs.push_back(dpfx[size_t(pidx)]->v_buf.ptr);
+                }
+                int32_t* rids = h_ids.data() + size_t(r) * size_t(kG6SelCap);
+                const int max_cell = pl + sfx_cells - 1;
+                if (r == 9) {
+                    h_cnt[size_t(r)] = 0;
+                } else if (r == 6 || r == 7) {
+                    // Unsorted / negative fallback pair
+                    h_cnt[size_t(r)] = 41;
+                    std::uniform_int_distribution<int> d(0, max_cell);
+                    for (int j = 0; j < 41; ++j) rids[j] = (j == 11) ? -1 : d(rng);
+                } else {
+                    const int cnt = 48 + r * 17;
+                    std::vector<int> perm(static_cast<size_t>(max_cell + 1));
+                    for (int i = 0; i <= max_cell; ++i) perm[size_t(i)] = i;
+                    std::shuffle(perm.begin(), perm.end(), rng);
+                    perm.resize(size_t(cnt));
+                    std::sort(perm.begin(), perm.end());
+                    h_cnt[size_t(r)] = cnt;
+                    for (int j = 0; j < cnt; ++j) rids[j] = perm[size_t(j)];
+                }
+            }
+            std::vector<float> ref_cpu(out_n, 0.0f);
+            for (int r = 0; r < kG6Rows; ++r) {
+                const auto& dd = h_descs[size_t(r)];
+                const HostKvPool* pfx_p = (dd.pfx_len > 0) ? &hpfx[size_t(rpidx[size_t(r)])] : nullptr;
+                auto rr = cpu_ref_attend_cow_row(
+                    h_q.data() + size_t(r) * size_t(kG6Inner), pfx_p, hsfx[size_t(rsidx[size_t(r)])],
+                    dd.pfx_len, h_ids.data() + size_t(r) * size_t(kG6SelCap), h_cnt[size_t(r)],
+                    kG6Head, kG6Kv, scale);
+                std::memcpy(ref_cpu.data() + size_t(r) * size_t(kG6Inner), rr.data(), size_t(kG6Inner) * sizeof(float));
+            }
+            const auto ref_gated = apply_gate_ref(ref_cpu, h_qg, kG6Rows, kG6Head);
+
+            Buffer d_q(h_q), d_qg(h_qg);
+            Buffer d_ids(h_ids.size() * sizeof(int32_t));
+            d_ids.put(h_ids.data(), h_ids.size() * sizeof(int32_t));
+            Buffer d_cnt(h_cnt.size() * sizeof(int32_t));
+            d_cnt.put(h_cnt.data(), h_cnt.size() * sizeof(int32_t));
+            const auto h_groups = build_groups(h_descs);
+            Buffer d_groups(h_groups.size() * sizeof(md::QsaA10SeqsGroupDesc));
+            d_groups.put(h_groups.data(), h_groups.size() * sizeof(md::QsaA10SeqsGroupDesc));
+            Buffer d_got(out_n * sizeof(float));
+            Buffer d_xh(out_n * sizeof(uint16_t));
+            Buffer d_q8(q8_b);
+
+            for (int sp : {1, 4}) {
+                ck(g::memset_device(d_got.ptr, 0xFF, out_n * sizeof(float)));
+                expect(md::qsa_a10_attend_seqs_dev_nvfp4_mpp_qdev_raw(
+                           d_q.as<float>(), d_qh.ptr, qh_bytes,
+                           d_groups.as<md::QsaA10SeqsGroupDesc>(), int(h_groups.size()),
+                           kv_refs.data(), kv_refs.size(), kG6Rows, true,
+                           d_ids.as<int32_t>(), kG6SelCap, d_cnt.as<int32_t>(),
+                           nullptr, nullptr, d_got.as<float>(), nullptr,
+                           d_part.as<float>(), part_floats, kDim, kG6Head, kG6Kv, scale, s, sp, true),
+                       "G=6 raw launch");
+                ck(g::stream_synchronize(s));
+                const ErrStats ec = compute_err(d_got.read<float>(out_n), ref_cpu);
+                global_worst_abs = std::max(global_worst_abs, ec.max_abs);
+                if (ec.nonfin > 0 || ec.max_abs > 2e-3f) {
+                    std::printf("FAIL G=6 raw (splits=%d): nonfin=%d max_abs=%g\n", sp, ec.nonfin, ec.max_abs);
+                    ++bad;
+                }
+            }
+            p::metal_qsa_a10_nvfp4_mpp_set_override(1);
+            ck(g::memset_device(d_got.ptr, 0xFF, out_n * sizeof(float)));
+            ck(g::memset_device(d_xh.ptr, 0xFF, out_n * sizeof(uint16_t)));
+            ck(g::memset_device(d_q8.ptr, 0xFF, q8_b));
+            expect(p::q4_qsa_a10_attend_seqs_nvfp4_mpp_try(
+                       d_q.as<float>(), h_descs.data(), kG6Rows, true,
+                       d_ids.as<int32_t>(), kG6SelCap, d_cnt.as<int32_t>(),
+                       nullptr, nullptr, d_got.as<float>(), nullptr,
+                       d_part.as<float>(), part_floats, kDim, kG6Head, kG6Kv, scale, s),
+                   "G=6 host_try f32");
+            expect(p::q4_qsa_a10_attend_seqs_nvfp4_mpp_try(
+                       d_q.as<float>(), h_descs.data(), kG6Rows, true,
+                       d_ids.as<int32_t>(), kG6SelCap, d_cnt.as<int32_t>(),
+                       d_qg.as<float>(), d_xh.ptr, nullptr, nullptr,
+                       d_part.as<float>(), part_floats, kDim, kG6Head, kG6Kv, scale, s),
+                   "G=6 host_try xh");
+            expect(p::q4_qsa_a10_attend_seqs_nvfp4_mpp_try(
+                       d_q.as<float>(), h_descs.data(), kG6Rows, true,
+                       d_ids.as<int32_t>(), kG6SelCap, d_cnt.as<int32_t>(),
+                       d_qg.as<float>(), nullptr, nullptr, d_q8.ptr,
+                       d_part.as<float>(), part_floats, kDim, kG6Head, kG6Kv, scale, s),
+                   "G=6 host_try q8");
+            p::metal_qsa_a10_nvfp4_mpp_set_override(-1);
+            ck(g::stream_synchronize(s));
+            const ErrStats ec = compute_err(d_got.read<float>(out_n), ref_cpu);
+            global_worst_abs = std::max(global_worst_abs, ec.max_abs);
+            if (ec.nonfin > 0 || ec.max_abs > 2e-3f) {
+                std::printf("FAIL G=6 host_try f32: nonfin=%d max_abs=%g\n", ec.nonfin, ec.max_abs);
+                ++bad;
+            }
+            auto gxh_u16 = d_xh.read<uint16_t>(out_n);
+            std::vector<float> gxh(out_n);
+            for (size_t i = 0; i < out_n; ++i) gxh[i] = ggml_fp16_to_fp32(gxh_u16[i]);
+            auto gq8 = decode_q8_1_rows(d_q8.read<uint8_t>(q8_b), kG6Rows, kG6Inner);
+            bad += check_rel(gxh, ref_gated, 2.5e-3f, "G=6 host_try_xh");
+            bad += check_rel(gq8, ref_gated, 2.5e-2f, "G=6 host_try_q8");
+            p::q4_qsa_a10_nvfp4_mpp_release_stream(s);
+        }
+
+        // 7b. force_splits = 1 with G = 8 (R=16, cow=1, sel_count up to 2048, sorted paired + unsorted + empty)
+        {
+            constexpr int kS1Rows = 16;
+            const size_t out_n = size_t(kS1Rows) * size_t(d_inner);
+            std::vector<float> h_q = rand_vec(out_n, rng, -0.5f, 0.5f);
+            std::vector<int32_t> h_cnt(kS1Rows, 0);
+            std::vector<int32_t> h_ids(size_t(kS1Rows) * size_t(sel_cap), -1);
+            std::vector<md::QsaA10SeqsDevDesc> h_descs(kS1Rows);
+            std::vector<const void*> kv_refs;
+            std::vector<int> rsidx(kS1Rows), rpidx(kS1Rows);
+            for (int r = 0; r < kS1Rows; ++r) {
+                const int seq = r / 4;
+                const int sidx = seq % 4;
+                const int pidx = seq % 2;
+                const int pl = (seq == 0) ? 0 : 1024;
+                rsidx[size_t(r)] = sidx;
+                rpidx[size_t(r)] = pidx;
+                h_descs[size_t(r)].k_data = dsfx[size_t(sidx)]->k_buf.ptr;
+                h_descs[size_t(r)].v_data = dsfx[size_t(sidx)]->v_buf.ptr;
+                h_descs[size_t(r)].pfx_k_data = (pl > 0) ? dpfx[size_t(pidx)]->k_buf.ptr : nullptr;
+                h_descs[size_t(r)].pfx_v_data = (pl > 0) ? dpfx[size_t(pidx)]->v_buf.ptr : nullptr;
+                h_descs[size_t(r)].pfx_len = pl;
+                kv_refs.push_back(dsfx[size_t(sidx)]->k_buf.ptr);
+                kv_refs.push_back(dsfx[size_t(sidx)]->v_buf.ptr);
+                if (pl > 0) {
+                    kv_refs.push_back(dpfx[size_t(pidx)]->k_buf.ptr);
+                    kv_refs.push_back(dpfx[size_t(pidx)]->v_buf.ptr);
+                }
+                int32_t* rids = h_ids.data() + size_t(r) * size_t(sel_cap);
+                const int max_cell = pl + sfx_cells - 1;
+                if (r == 0) {
+                    h_cnt[size_t(r)] = 0;
+                } else if (r == 14 || r == 15) {
+                    h_cnt[size_t(r)] = 65;
+                    std::uniform_int_distribution<int> d(0, max_cell);
+                    for (int j = 0; j < 65; ++j) rids[j] = (j == 20) ? -1 : d(rng);
+                } else {
+                    const int cnt = std::min(sel_cap, std::min(max_cell + 1, (r == 7) ? 2048 : (100 + r * 97)));
+                    std::vector<int> perm(static_cast<size_t>(max_cell + 1));
+                    for (int i = 0; i <= max_cell; ++i) perm[size_t(i)] = i;
+                    std::shuffle(perm.begin(), perm.end(), rng);
+                    perm.resize(size_t(cnt));
+                    std::sort(perm.begin(), perm.end());
+                    h_cnt[size_t(r)] = cnt;
+                    for (int j = 0; j < cnt; ++j) rids[j] = perm[size_t(j)];
+                }
+            }
+            Buffer d_q(h_q);
+            Buffer d_ids(h_ids.size() * sizeof(int32_t));
+            d_ids.put(h_ids.data(), h_ids.size() * sizeof(int32_t));
+            Buffer d_cnt(h_cnt.size() * sizeof(int32_t));
+            d_cnt.put(h_cnt.data(), h_cnt.size() * sizeof(int32_t));
+            const auto h_groups = build_groups(h_descs);
+            Buffer d_groups(h_groups.size() * sizeof(md::QsaA10SeqsGroupDesc));
+            d_groups.put(h_groups.data(), h_groups.size() * sizeof(md::QsaA10SeqsGroupDesc));
+            Buffer d_got(out_n * sizeof(float));
+            ck(g::memset_device(d_got.ptr, 0xFF, out_n * sizeof(float)));
+            expect(md::qsa_a10_attend_seqs_dev_nvfp4_mpp_qdev_raw(
+                       d_q.as<float>(), d_qh.ptr, qh_bytes,
+                       d_groups.as<md::QsaA10SeqsGroupDesc>(), int(h_groups.size()),
+                       kv_refs.data(), kv_refs.size(), kS1Rows, true,
+                       d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                       nullptr, nullptr, d_got.as<float>(), nullptr,
+                       d_part.as<float>(), part_floats, kDim, n_head, n_kv, scale, s, 1, true),
+                   "force_splits=1 G=8 launch");
+            ck(g::stream_synchronize(s));
+            const auto got = d_got.read<float>(out_n);
+            for (int r = 0; r < kS1Rows; ++r) {
+                const auto& dd = h_descs[size_t(r)];
+                const HostKvPool* pfx_p = (dd.pfx_len > 0) ? &hpfx[size_t(rpidx[size_t(r)])] : nullptr;
+                auto cpu_r = cpu_ref_attend_cow_row(
+                    h_q.data() + size_t(r) * size_t(d_inner), pfx_p, hsfx[size_t(rsidx[size_t(r)])],
+                    dd.pfx_len, h_ids.data() + size_t(r) * size_t(sel_cap), h_cnt[size_t(r)],
+                    n_head, n_kv, scale);
+                std::vector<float> got_r(got.begin() + ptrdiff_t(size_t(r) * size_t(d_inner)),
+                                         got.begin() + ptrdiff_t(size_t(r + 1) * size_t(d_inner)));
+                const ErrStats ec = compute_err(got_r, cpu_r);
+                global_worst_abs = std::max(global_worst_abs, ec.max_abs);
+                if (ec.nonfin > 0 || ec.max_abs > 2e-3f) {
+                    std::printf("FAIL force_splits=1 G=8 (r=%d): nonfin=%d max_abs=%g\n", r, ec.nonfin, ec.max_abs);
+                    ++bad;
+                }
+            }
+        }
+
+        // 7c. INT_MAX in sel_ids on paired prefix-only CoW groups (must reject sorted_ok -> exact sequential fallback)
+        {
+            constexpr int kImRows = 4;
+            constexpr int kImSelCap = 64;
+            constexpr int kImPfxLen = 512;
+            const int32_t kIntMax = std::numeric_limits<int32_t>::max();
+            const size_t out_n = size_t(kImRows) * size_t(d_inner);
+            std::vector<float> h_q = rand_vec(out_n, rng, -0.5f, 0.5f);
+            std::vector<int32_t> h_cnt = {2, 4, 40, 40};
+            std::vector<int32_t> h_ids(size_t(kImRows) * size_t(kImSelCap), -1);
+            // Group 0 (r=0,1): r=0 strictly sorted {0, INT_MAX}; r=1 strictly sorted {0, 3, 7, 15}
+            h_ids[0 * kImSelCap + 0] = 0;
+            h_ids[0 * kImSelCap + 1] = kIntMax;
+            h_ids[1 * kImSelCap + 0] = 0;
+            h_ids[1 * kImSelCap + 1] = 3;
+            h_ids[1 * kImSelCap + 2] = 7;
+            h_ids[1 * kImSelCap + 3] = 15;
+            // Group 1 (r=2,3): both rows strictly sorted with INT_MAX at slot 39
+            for (int r = 2; r < 4; ++r) {
+                for (int j = 0; j < 39; ++j) h_ids[size_t(r) * size_t(kImSelCap) + size_t(j)] = j * 11 + (r - 2);
+                h_ids[size_t(r) * size_t(kImSelCap) + 39] = kIntMax;
+            }
+
+            std::vector<md::QsaA10SeqsDevDesc> h_descs(kImRows);
+            p::Q4MetalKvSeqs sq_im{};
+            sq_im.n_rows = kImRows;
+            sq_im.is_nvfp4 = 1;
+            for (int r = 0; r < kImRows; ++r) {
+                h_descs[size_t(r)].k_data = nullptr;
+                h_descs[size_t(r)].v_data = nullptr;
+                h_descs[size_t(r)].pfx_k_data = dpfx[0]->k_buf.ptr;
+                h_descs[size_t(r)].pfx_v_data = dpfx[0]->v_buf.ptr;
+                h_descs[size_t(r)].pfx_len = kImPfxLen;
+                sq_im.k_data[r] = nullptr;
+                sq_im.v_data[r] = nullptr;
+                sq_im.pfx_k_data[r] = dpfx[0]->k_buf.ptr;
+                sq_im.pfx_v_data[r] = dpfx[0]->v_buf.ptr;
+                sq_im.pfx_len[r] = kImPfxLen;
+            }
+            const std::vector<const void*> kv_refs = {dpfx[0]->k_buf.ptr, dpfx[0]->v_buf.ptr};
+            const auto h_groups = build_groups(h_descs);
+
+            // Exact FP64 reference where cid >= pfx_len with null suffix contributes zero K and zero V.
+            auto cpu_ref_null_sfx_row = [&](int r) {
+                const int G = n_head / n_kv;
+                const float* q_row = h_q.data() + size_t(r) * size_t(d_inner);
+                const int32_t* rids = h_ids.data() + size_t(r) * size_t(kImSelCap);
+                const int cnt = h_cnt[size_t(r)];
+                std::vector<float> out(size_t(d_inner), 0.0f);
+                for (int h = 0; h < n_head; ++h) {
+                    const int kvh = h / G;
+                    const float* qp = q_row + size_t(h) * size_t(kDim);
+                    std::vector<double> scores(size_t(cnt), -std::numeric_limits<double>::infinity());
+                    double mx = -std::numeric_limits<double>::infinity();
+                    for (int j = 0; j < cnt; ++j) {
+                        const int cell = rids[j];
+                        if (cell < 0) continue;
+                        double dot = 0.0;
+                        if (cell < kImPfxLen) {
+                            for (int d = 0; d < kDim; ++d) dot += double(qp[d]) * hpfx[0].get_k(cell, kvh, d);
+                        }
+                        scores[size_t(j)] = dot * double(scale);
+                        mx = std::max(mx, scores[size_t(j)]);
+                    }
+                    if (!std::isfinite(mx)) continue;
+                    double denom = 0.0;
+                    std::vector<double> acc(kDim, 0.0);
+                    for (int j = 0; j < cnt; ++j) {
+                        const int cell = rids[j];
+                        if (cell < 0) continue;
+                        const double w = std::exp(scores[size_t(j)] - mx);
+                        denom += w;
+                        if (cell < kImPfxLen) {
+                            for (int d = 0; d < kDim; ++d) acc[size_t(d)] += w * hpfx[0].get_v(cell, kvh, d);
+                        }
+                    }
+                    const double inv = (denom > 0.0) ? (1.0 / denom) : 0.0;
+                    for (int d = 0; d < kDim; ++d) out[size_t(h) * size_t(kDim) + size_t(d)] = float(acc[size_t(d)] * inv);
+                }
+                return out;
+            };
+            std::vector<float> ref_cpu(out_n, 0.0f);
+            for (int r = 0; r < kImRows; ++r) {
+                auto rr = cpu_ref_null_sfx_row(r);
+                std::memcpy(ref_cpu.data() + size_t(r) * size_t(d_inner), rr.data(), size_t(d_inner) * sizeof(float));
+            }
+
+            Buffer d_q(h_q);
+            Buffer d_ids(h_ids.size() * sizeof(int32_t));
+            d_ids.put(h_ids.data(), h_ids.size() * sizeof(int32_t));
+            Buffer d_cnt(h_cnt.size() * sizeof(int32_t));
+            d_cnt.put(h_cnt.data(), h_cnt.size() * sizeof(int32_t));
+            Buffer d_groups(h_groups.size() * sizeof(md::QsaA10SeqsGroupDesc));
+            d_groups.put(h_groups.data(), h_groups.size() * sizeof(md::QsaA10SeqsGroupDesc));
+            Buffer d_base(out_n * sizeof(float));
+            Buffer d_got(out_n * sizeof(float));
+
+            expect(md::qsa_a10_attend_seqs_nvfp4_raw(
+                       d_q.as<float>(), sq_im, d_ids.as<int32_t>(), kImSelCap, d_cnt.as<int32_t>(),
+                       nullptr, nullptr, d_base.as<float>(), nullptr,
+                       d_part.as<float>(), part_floats, kDim, n_head, n_kv, scale, s, true, 1, 4),
+                   "INT_MAX baseline launch");
+            ck(g::stream_synchronize(s));
+            const auto gpu_base = d_base.read<float>(out_n);
+
+            for (int sp : {1, 4}) {
+                ck(g::memset_device(d_got.ptr, 0xFF, out_n * sizeof(float)));
+                expect(md::qsa_a10_attend_seqs_dev_nvfp4_mpp_qdev_raw(
+                           d_q.as<float>(), d_qh.ptr, qh_bytes,
+                           d_groups.as<md::QsaA10SeqsGroupDesc>(), int(h_groups.size()),
+                           kv_refs.data(), kv_refs.size(), kImRows, true,
+                           d_ids.as<int32_t>(), kImSelCap, d_cnt.as<int32_t>(),
+                           nullptr, nullptr, d_got.as<float>(), nullptr,
+                           d_part.as<float>(), part_floats, kDim, n_head, n_kv, scale, s, sp, true),
+                       "INT_MAX qdev launch");
+                ck(g::stream_synchronize(s));
+                const auto got = d_got.read<float>(out_n);
+                const ErrStats ec = compute_err(got, ref_cpu);
+                const ErrStats eg = compute_err(got, gpu_base);
+                global_worst_abs = std::max(global_worst_abs, ec.max_abs);
+                if (ec.nonfin > 0 || ec.max_abs > 2e-3f || eg.max_abs > 2e-3f) {
+                    std::printf("FAIL INT_MAX sel_ids (splits=%d): vs_cpu=%.3e vs_base=%.3e nonfin=%d\n",
+                                sp, ec.max_abs, eg.max_abs, ec.nonfin);
+                    ++bad;
+                }
+            }
+            p::metal_qsa_a10_nvfp4_mpp_set_override(1);
+            ck(g::memset_device(d_got.ptr, 0xFF, out_n * sizeof(float)));
+            expect(p::q4_qsa_a10_attend_seqs_nvfp4_mpp_try(
+                       d_q.as<float>(), h_descs.data(), kImRows, true,
+                       d_ids.as<int32_t>(), kImSelCap, d_cnt.as<int32_t>(),
+                       nullptr, nullptr, d_got.as<float>(), nullptr,
+                       d_part.as<float>(), part_floats, kDim, n_head, n_kv, scale, s),
+                   "INT_MAX host_try launch");
+            p::metal_qsa_a10_nvfp4_mpp_set_override(-1);
+            ck(g::stream_synchronize(s));
+            const ErrStats ec = compute_err(d_got.read<float>(out_n), ref_cpu);
+            global_worst_abs = std::max(global_worst_abs, ec.max_abs);
+            if (ec.nonfin > 0 || ec.max_abs > 2e-3f) {
+                std::printf("FAIL INT_MAX host_try: nonfin=%d max_abs=%g\n", ec.nonfin, ec.max_abs);
+                ++bad;
+            }
+            p::q4_qsa_a10_nvfp4_mpp_release_stream(s);
+        }
+    }
+
+    std::printf("nvfp4_mpp_parity (R=1..256, M=3/4, G=6/8, splits=1/2/4/8, INT_MAX, async80, 0B-guards, oddCap=2051, cow=0/1, outlier64, 3x ICB, release_stream): %s (worst_abs=%.3e, outlier_abs=%.3e)\n",
+                bad ? "FAIL" : "OK", global_worst_abs, global_worst_outlier_abs);
+    return bad;
+}
+
+int bench_nvfp4_mpp(g::Stream s, std::mt19937& rng, bool is_a10) {
+    if (!is_a10 || !md::qsa_a10_nvfp4_mpp_qdev_ready()) {
+        std::printf("bench_nvfp4_mpp: SKIP (requires Apple10 Metal 4 MPP)\n");
+        return 0;
+    }
+    int bad = 0;
+    constexpr int kLayers = 10;
+    constexpr int kSeqs = 64;
+    constexpr int kRowsPerSeq = 4;
+    constexpr int kRows = kSeqs * kRowsPerSeq;  // 256
+    constexpr int kHead = 16;
+    constexpr int kKv = 2;
+    constexpr int kDInner = kHead * kDim;       // 4096
+    constexpr int kPfxLen = 4096;
+    constexpr int kSfxLen = 64;
+    constexpr int kSelCap = 2048;
+    const float scale = 1.0f / std::sqrt(float(kDim));
+    const size_t nv4_rb = p::kv_nvfp4_bytes_per_row(kKv, kDim);  // 288 B/tok
+
+    HostKvPool h_pfx_tmpl = make_nvfp4_pool(kPfxLen, kKv, rng, 0.7f);
+    HostKvPool h_sfx_tmpl = make_nvfp4_pool(kSfxLen, kKv, rng, 0.7f);
+    std::vector<float> h_q = rand_vec(size_t(kRows) * size_t(kDInner), rng, -0.5f, 0.5f);
+    std::vector<int32_t> h_cnt(size_t(kRows), kSelCap);
+
+    // 1. Uncorrelated (worst-case ~50% overlap) 4-token block selection per row
+    std::vector<int32_t> h_ids_uncorr(size_t(kRows) * size_t(kSelCap), 0);
+    for (int r = 0; r < kRows; ++r) {
+        int32_t* rids = h_ids_uncorr.data() + size_t(r) * size_t(kSelCap);
+        std::vector<int> perm(static_cast<size_t>(kPfxLen / 4));
+        for (int b = 0; b < kPfxLen / 4; ++b) perm[size_t(b)] = b;
+        std::shuffle(perm.begin(), perm.end(), rng);
+        perm.resize(504);
+        std::sort(perm.begin(), perm.end());
+        int pos = 0;
+        for (int b : perm) for (int t = 0; t < 4; ++t) rids[pos++] = b * 4 + t;
+        for (int t = 0; t < 32; ++t) rids[pos++] = kPfxLen + t;
+    }
+
+    // 2. Realistic correlated speculative selection (~90% shared blocks across 4 consecutive rows of same seq)
+    std::vector<int32_t> h_ids_corr(size_t(kRows) * size_t(kSelCap), 0);
+    for (int si = 0; si < kSeqs; ++si) {
+        std::vector<int> base(static_cast<size_t>(kPfxLen / 4));
+        for (int b = 0; b < kPfxLen / 4; ++b) base[size_t(b)] = b;
+        std::shuffle(base.begin(), base.end(), rng);
+        for (int rr = 0; rr < kRowsPerSeq; ++rr) {
+            std::vector<int> pick(base.begin(), base.begin() + 454);
+            std::vector<int> pool(base.begin() + 454, base.end());
+            std::shuffle(pool.begin(), pool.end(), rng);
+            pick.insert(pick.end(), pool.begin(), pool.begin() + 50);
+            std::sort(pick.begin(), pick.end());
+            int32_t* rids = h_ids_corr.data() + size_t(si * kRowsPerSeq + rr) * size_t(kSelCap);
+            int pos = 0;
+            for (int b : pick) for (int t = 0; t < 4; ++t) rids[pos++] = b * 4 + t;
+            for (int t = 0; t < 32; ++t) rids[pos++] = kPfxLen + t;
+        }
+    }
+
+    Buffer d_q(h_q);
+    Buffer d_ids(size_t(kRows) * size_t(kSelCap) * sizeof(int32_t));
+    Buffer d_cnt(h_cnt.size() * sizeof(int32_t));
+    d_cnt.put(h_cnt.data(), h_cnt.size() * sizeof(int32_t));
+
+    const size_t out_n = size_t(kRows) * size_t(kDInner);
+    Buffer d_out(out_n * sizeof(float));
+    Buffer d_out_ref(out_n * sizeof(float));
+    const size_t part_floats = size_t(kRows) * size_t(kHead) * 16u * size_t(kDim + 2);
+    Buffer d_part(part_floats * sizeof(float));
+    const size_t qh_bytes = md::qsa_a10_nvfp4_mpp_qh_bytes(kRows, kKv);
+    Buffer d_qh(qh_bytes);
+
+    struct BenchCfg {
+        const char* name;
+        int kind;  // 0=base chunk32, 1=qdev raw, 2=host try auto
+        int splits;
+    };
+    const BenchCfg cfgs[] = {
+        {"baseline_chunk32_s16_A1", 0, 16},
+        {"nvfp4_mpp_qdev_s2",       1,  2},
+        {"nvfp4_mpp_qdev_s4",       1,  4},
+        {"nvfp4_mpp_host_try_auto", 2,  0},
+        {"baseline_chunk32_s16_A2", 0, 16},
+    };
+
+    auto run_pole = [&](const char* pole_name, bool cold_indep, const std::vector<int32_t>& ids_vec) {
+        d_ids.put(ids_vec.data(), ids_vec.size() * sizeof(int32_t));
+        const size_t pfx_one_b = size_t(kPfxLen) * nv4_rb;
+        const size_t sfx_one_b = size_t(kSfxLen) * nv4_rb;
+        const int n_pfx_per_layer = cold_indep ? kSeqs : 1;
+        const double total_kv_mb = double(kLayers) * double(2 * (size_t(n_pfx_per_layer) * pfx_one_b + size_t(kSeqs) * sfx_one_b)) / (1024.0 * 1024.0);
+
+        struct LayerKv {
+            Buffer pfx_k, pfx_v, sfx_k, sfx_v, d_descs, d_groups;
+            std::vector<md::QsaA10SeqsDevDesc> h_descs;
+            int n_groups = 0;
+            std::vector<const void*> kv_refs;
+            LayerKv(size_t pk_b, size_t sk_b)
+                : pfx_k(pk_b), pfx_v(pk_b), sfx_k(sk_b), sfx_v(sk_b),
+                  d_descs(size_t(kRows) * sizeof(md::QsaA10SeqsDevDesc)),
+                  d_groups(size_t(kRows) * sizeof(md::QsaA10SeqsGroupDesc)),
+                  h_descs(size_t(kRows)) {}
+        };
+
+        std::vector<std::unique_ptr<LayerKv>> layers;
+        layers.reserve(kLayers);
+        for (int L = 0; L < kLayers; ++L) {
+            auto lk = std::make_unique<LayerKv>(size_t(n_pfx_per_layer) * pfx_one_b, size_t(kSeqs) * sfx_one_b);
+            for (int pi = 0; pi < n_pfx_per_layer; ++pi) {
+                ck(g::memcpy_async(static_cast<uint8_t*>(lk->pfx_k.ptr) + size_t(pi) * pfx_one_b,
+                                   h_pfx_tmpl.k_nvfp4.data(), pfx_one_b, g::kHostToDevice, s));
+                ck(g::memcpy_async(static_cast<uint8_t*>(lk->pfx_v.ptr) + size_t(pi) * pfx_one_b,
+                                   h_pfx_tmpl.v_nvfp4.data(), pfx_one_b, g::kHostToDevice, s));
+            }
+            for (int si = 0; si < kSeqs; ++si) {
+                ck(g::memcpy_async(static_cast<uint8_t*>(lk->sfx_k.ptr) + size_t(si) * sfx_one_b,
+                                   h_sfx_tmpl.k_nvfp4.data(), sfx_one_b, g::kHostToDevice, s));
+                ck(g::memcpy_async(static_cast<uint8_t*>(lk->sfx_v.ptr) + size_t(si) * sfx_one_b,
+                                   h_sfx_tmpl.v_nvfp4.data(), sfx_one_b, g::kHostToDevice, s));
+            }
+            lk->kv_refs = {lk->pfx_k.ptr, lk->pfx_v.ptr, lk->sfx_k.ptr, lk->sfx_v.ptr};
+            for (int r = 0; r < kRows; ++r) {
+                const int si = r / kRowsPerSeq;
+                const int pi = cold_indep ? si : 0;
+                lk->h_descs[size_t(r)].k_data = static_cast<uint8_t*>(lk->sfx_k.ptr) + size_t(si) * sfx_one_b;
+                lk->h_descs[size_t(r)].v_data = static_cast<uint8_t*>(lk->sfx_v.ptr) + size_t(si) * sfx_one_b;
+                lk->h_descs[size_t(r)].pfx_k_data = static_cast<uint8_t*>(lk->pfx_k.ptr) + size_t(pi) * pfx_one_b;
+                lk->h_descs[size_t(r)].pfx_v_data = static_cast<uint8_t*>(lk->pfx_v.ptr) + size_t(pi) * pfx_one_b;
+                lk->h_descs[size_t(r)].pfx_len = kPfxLen;
+            }
+            lk->d_descs.put(lk->h_descs.data(), lk->h_descs.size() * sizeof(md::QsaA10SeqsDevDesc));
+            std::vector<md::QsaA10SeqsGroupDesc> hg;
+            for (int r = 0; r < kRows; r += 2) {
+                md::QsaA10SeqsGroupDesc g{};
+                const auto& d0 = lk->h_descs[size_t(r)];
+                g.k_data = d0.k_data; g.v_data = d0.v_data;
+                g.pfx_k_data = d0.pfx_k_data; g.pfx_v_data = d0.pfx_v_data;
+                g.pfx_len = d0.pfx_len; g.row0 = r; g.qt = 2;
+                hg.push_back(g);
+            }
+            lk->n_groups = int(hg.size());
+            lk->d_groups.put(hg.data(), hg.size() * sizeof(md::QsaA10SeqsGroupDesc));
+            layers.push_back(std::move(lk));
+        }
+        ck(g::stream_synchronize(s));
+
+        auto run_one_step = [&](const BenchCfg& cfg, float* out_ptr) {
+            for (int L = 0; L < kLayers; ++L) {
+                const auto& lk = *layers[size_t(L)];
+                if (cfg.kind == 0) {
+                    for (int off = 0; off < kRows; off += p::Q4MetalKvSeqs::kMax) {
+                        const int m = std::min(p::Q4MetalKvSeqs::kMax, kRows - off);
+                        p::Q4MetalKvSeqs sq{};
+                        sq.n_rows = m;
+                        sq.is_nvfp4 = 1;
+                        for (int r = 0; r < m; ++r) {
+                            const auto& dd = lk.h_descs[size_t(off + r)];
+                            sq.k_data[r] = const_cast<void*>(dd.k_data);
+                            sq.v_data[r] = const_cast<void*>(dd.v_data);
+                            sq.pfx_k_data[r] = dd.pfx_k_data;
+                            sq.pfx_v_data[r] = dd.pfx_v_data;
+                            sq.pfx_len[r] = dd.pfx_len;
+                        }
+                        if (!md::qsa_a10_attend_seqs_nvfp4_raw(
+                                d_q.as<float>() + size_t(off) * size_t(kDInner), sq,
+                                d_ids.as<int32_t>() + size_t(off) * size_t(kSelCap), kSelCap,
+                                d_cnt.as<int32_t>() + off,
+                                nullptr, nullptr, out_ptr + size_t(off) * size_t(kDInner), nullptr,
+                                d_part.as<float>(), part_floats, kDim, kHead, kKv, scale, s,
+                                true, 1, cfg.splits)) {
+                            std::printf("FAIL bench baseline launch\n");
+                            ++bad;
+                            return;
+                        }
+                    }
+                } else if (cfg.kind == 1) {
+                    if (!md::qsa_a10_attend_seqs_dev_nvfp4_mpp_qdev_raw(
+                            d_q.as<float>(), d_qh.ptr, qh_bytes,
+                            lk.d_groups.as<md::QsaA10SeqsGroupDesc>(), lk.n_groups,
+                            lk.kv_refs.data(), lk.kv_refs.size(), kRows, true,
+                            d_ids.as<int32_t>(), kSelCap, d_cnt.as<int32_t>(),
+                            nullptr, nullptr, out_ptr, nullptr,
+                            d_part.as<float>(), part_floats, kDim, kHead, kKv, scale, s,
+                            cfg.splits, true)) {
+                        std::printf("FAIL bench %s launch\n", cfg.name);
+                        ++bad;
+                        return;
+                    }
+                } else {
+                    if (!p::q4_qsa_a10_attend_seqs_nvfp4_mpp_try(
+                            d_q.as<float>(), lk.h_descs.data(), kRows, true,
+                            d_ids.as<int32_t>(), kSelCap, d_cnt.as<int32_t>(),
+                            nullptr, nullptr, out_ptr, nullptr,
+                            d_part.as<float>(), 2179584u, kDim, kHead, kKv, scale, s)) {
+                        std::printf("FAIL bench %s launch\n", cfg.name);
+                        ++bad;
+                        return;
+                    }
+                }
+            }
+        };
+
+        // Pre-fault entire UMA pool via 2 throwaway GPU sweeps before timing baseline.
+        for (int pf = 0; pf < 2; ++pf) run_one_step(cfgs[0], d_out_ref.as<float>());
+        ck(g::stream_synchronize(s));
+        const auto ref_out = d_out_ref.read<float>(out_n);
+
+        std::printf("\n=== 10L NVFP4 QSA Bench: %s (R=%d, G=%d, n_kv=%d, D=%d, sel=%d, KV=%.1f MiB) ===\n",
+                    pole_name, kRows, kHead / kKv, kKv, kDim, kSelCap, total_kv_mb);
+        const double logical_kv_gb = double(kLayers) * double(kRows) * double(kSelCap) * double(2 * nv4_rb) / 1e9;
+        const double logical_gflops = double(kLayers) * 4.0 * double(kRows) * double(kHead) * double(kSelCap) * double(kDim) / 1e9;
+
+        constexpr int kWarm = 3;
+        constexpr int kReps = 12;
+        double base_a1_ms = 0.0;
+        for (size_t ci = 0; ci < sizeof(cfgs) / sizeof(cfgs[0]); ++ci) {
+            const auto& cfg = cfgs[ci];
+            if (cfg.kind == 2) p::metal_qsa_a10_nvfp4_mpp_set_override(1);
+            for (int w = 0; w < kWarm; ++w) run_one_step(cfg, d_out.as<float>());
+            ck(g::stream_synchronize(s));
+
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int r = 0; r < kReps; ++r) run_one_step(cfg, d_out.as<float>());
+            ck(g::stream_synchronize(s));
+            const double ms = std::chrono::duration<double, std::milli>(
+                                  std::chrono::steady_clock::now() - t0).count() / double(kReps);
+            if (cfg.kind == 2) p::metal_qsa_a10_nvfp4_mpp_set_override(-1);
+            if (ci == 0) base_a1_ms = ms;
+            const auto got = d_out.read<float>(out_n);
+            const ErrStats es = compute_err(got, ref_out);
+            if (es.nonfin > 0 || es.max_abs > 2e-3f) {
+                std::printf("  FAIL parity on bench %s: nonfin=%d max_abs=%.3e\n", cfg.name, es.nonfin, es.max_abs);
+                ++bad;
+            }
+            const double gbps = logical_kv_gb / (ms * 1e-3);
+            const double tflops = (logical_gflops * 1e-3) / (ms * 1e-3);
+            std::printf("  %-26s : %7.3f ms/step | %6.1f GB/s | %5.2f TF/s | %5.2fx | max_abs=%.2e\n",
+                        cfg.name, ms, gbps, tflops, base_a1_ms / ms, es.max_abs);
+        }
+    };
+
+    run_pole("SHARED-4K CORR-90% (SLC-hot, 64x4K_nvfp4)", false, h_ids_corr);
+    run_pole("SHARED-4K UNCORR-50% (SLC-hot worst-case)", false, h_ids_uncorr);
+    run_pole("INDEP-4K CORR-90% (DRAM-cold 1.46 GiB)",   true,  h_ids_corr);
+    run_pole("INDEP-4K UNCORR-50% (DRAM-cold worst)",    true,  h_ids_uncorr);
+    p::q4_qsa_a10_nvfp4_mpp_release_stream(s);
+    return bad;
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    bool bench_mpp = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--bench-nvfp4-mpp") == 0) {
+            bench_mpp = true;
+        }
+    }
+
     g::Stream s = nullptr;
     ck(g::stream_create(&s));
     g::metal::set_optimize(true);
@@ -2711,6 +4366,14 @@ int main() {
     std::mt19937 rng(0x51A10u);
 
     int bad = 0;
+    if (bench_mpp) {
+        bad += test_nvfp4_mpp_parity(s, rng, is_a10);
+        bad += bench_nvfp4_mpp(s, rng, is_a10);
+        ck(g::stream_destroy(s));
+        std::printf("poly_qsa_a10_parity (--bench-nvfp4-mpp): %s\n", bad ? "FAIL" : "PASS");
+        return bad ? 1 : 0;
+    }
+
     bad += test_policy_and_guards(s, is_a10);
     bad += test_pipeline_compile();
     bad += test_single_seq_parity(s, rng);
@@ -2722,6 +4385,7 @@ int main() {
     bad += test_qsa_a10_solo_cow_parity(s, rng, is_a10);
     bad += test_graph_capture_replay(s, rng);
     bad += test_shared_pfx_score(s, rng, is_a10);
+    bad += test_nvfp4_mpp_parity(s, rng, is_a10);
 
     ck(g::stream_destroy(s));
     std::printf("poly_qsa_a10_parity: %s\n", bad ? "FAIL" : "PASS");

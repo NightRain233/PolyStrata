@@ -169,6 +169,27 @@ bool qsa_a10_attend_seqs_nvfp4_raw(const float* q, const Q4MetalKvSeqs& seqs,
                                    int dim, int n_head, int n_kv, float scale, void* stream,
                                    bool fexp = false, int force_merge_v2 = -1, int force_boost = -1);
 
+/// Per-row device-side NVFP4 1-seg / 2-seg CoW descriptor (40 bytes, 8-byte aligned).
+/// Supports up to kMaxRows = 256 rows in a single Metal dispatch (eliminating Q4MetalKvSeqs::kMax = 32 chunking).
+struct QsaA10SeqsDevDesc {
+    static constexpr int kMaxRows = 256;
+    const void* k_data = nullptr;
+    const void* v_data = nullptr;
+    const void* pfx_k_data = nullptr;
+    const void* pfx_v_data = nullptr;
+    int32_t pfx_len = 0;
+    int32_t pad = 0;
+};
+static_assert(sizeof(QsaA10SeqsDevDesc) == 40, "QsaA10SeqsDevDesc size mismatch");
+
+/// Shared merge dispatcher (f32 / gate_half / gate_q8, 1-warp or 8-warp w8) for split-K QSA kernels (rows <= 256).
+void qsa_a10_launch_merge_raw(const float* part_acc, const float* part_m, const float* part_l,
+                              size_t acc_floats, size_t ml_floats,
+                              const float* qg, void* out_xh, float* out_f32, void* q8_out,
+                              bool want_xh, bool want_q8,
+                              int n_splits, int n_head, int rows, void* stream,
+                              bool use_w8 = true);
+
 }  // namespace metal_detail
 
 /// Opt-in Apple10 multi-sequence NVFP4-G16 QSA attend toggle (1-seg and 2-seg CoW)
