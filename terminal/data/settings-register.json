@@ -49194,6 +49194,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_NVFP4_DOWN_SCATTER",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/nvfp4_down_scatter_policy.hpp",
+     "line": 46,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in CUDA Blackwell sm_120 2-stage NVFP4 x2 pipeline (38,912 B SMEM, 2 CTAs/SM) and fused Down-projection weighted atomic scatter-add in cuda_moe_rows_agg() (default OFF; accepts 1/true/on/yes; compiles to false on Metal/SYCL/HIP).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_NVFP4_FAST",
    "backends": [
     "cuda"
