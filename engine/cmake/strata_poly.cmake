@@ -580,8 +580,9 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   add_library(strata_poly_kernels STATIC src/poly/basinkv.cu src/poly/qwen4.cu src/poly/qwen4_qsa_idx_f16.cu
                                          src/poly/qwen4_hostkv.cu src/poly/qwen4_gr_fused.cu
                                          src/poly/qwen4_lm_head_sm120.cu src/poly/gpu_topk.cu src/poly/dense_tc.cu
-                                         src/poly/inkling2.cu src/poly/dflash2_poly.cu src/poly/kernels.cu
-                                         src/poly/kernels_dsv4.cu src/poly/wide_mmvq.cu src/poly/nemochonk_kernels.cu)
+                                         src/poly/dense_q8_requant.cu src/poly/inkling2.cu src/poly/dflash2_poly.cu
+                                         src/poly/kernels.cu src/poly/kernels_dsv4.cu src/poly/wide_mmvq.cu
+                                         src/poly/nemochonk_kernels.cu)
   if(STRATA_ENABLE_CUDA)
     target_sources(strata_poly_kernels PRIVATE $<TARGET_OBJECTS:strata_poly_fp8_mxfp8_obj>
                                                src/poly/bf16_tc_decode.cu)
@@ -1332,6 +1333,15 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                            ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
     add_test(NAME qwen4_gr_planes_mma_test COMMAND qwen4_gr_planes_mma_test)
     set_tests_properties(qwen4_gr_planes_mma_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
+    add_executable(dense_q8_requant_test src/poly/dense_q8_requant_test.cu)
+    target_include_directories(dense_q8_requant_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                             ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                                                             ${_strata_gpu_include_directories})
+    target_link_libraries(dense_q8_requant_test PRIVATE strata_poly_kernels ${_strata_poly_upstream_lib}
+                                                        ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+    add_test(NAME dense_q8_requant_test COMMAND dense_q8_requant_test)
+    set_tests_properties(dense_q8_requant_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 
     # W2-B: FP8 HC rows, wide masked-MMA MMVQ, and Blackwell sm_120a MXFP8 routed experts tests
     add_executable(hc_fp8_test src/poly/hc_fp8_test.cu)
