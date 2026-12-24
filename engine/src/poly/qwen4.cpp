@@ -481,6 +481,16 @@ bool Qwen4::kv_cow_env_enabled() noexcept {
     return on;
 }
 
+int Qwen4::metal_kv_cold_io_threads() noexcept {
+    static const int n = parse_kv_cold_io_threads_env(std::getenv("STRATA_METAL_KV_COLD_IO_THREADS"));
+    return n;
+}
+
+bool Qwen4::metal_qsa_hk_qkv_overlap_enabled() noexcept {
+    static const bool on = parse_qsa_hk_qkv_overlap_env(std::getenv("STRATA_METAL_QSA_HK_QKV_OVERLAP"));
+    return on;
+}
+
 bool Qwen4::kv_cow_eligible_at_alloc() const noexcept {
     return kv_cow_env_enabled() && opt_.metal_balanced && opt_.kv_grow &&
            (opt_.kv_format == KvFmt::kQ8_0 || nvfp4_kv()) && kv_ring_alloc() == 0 &&
@@ -633,6 +643,8 @@ Qwen4::~Qwen4() {
     free_co_df2_dev_buf();
     drop_qwen4_metal_graphs();
     d_ple_table_ = nullptr;
+    hk_io_pool_.reset();
+    hk_io_pool_threads_ = 0;
     kv_cold_close();
 #endif
     // the reads' landing places go before the reader, each queue on its own (a throw from one does not skip the other)
@@ -8745,35 +8757,87 @@ void Qwen4::attn_run_stream(Block& B, CacheSlot& S, int slot_idx, int64_t pos, i
         lin_pair(B.idx_q_proj, B.idx_k_proj, xn_, idx_qraw_, idx_kraw_, n, nullptr);
         idx_store_pool(B, S, pos, n);
     }
-    lin(B.wq, xn_, qg_, n, xq_);
-    head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first, n, rms_eps_,
-                   st_, nullptr, axes, sections_, nullptr);
-    attn_store(B, S, pos, n);
     const bool q_wo =
 #if defined(STRATA_GPU_METAL)
         opt_.metal_optimize &&
 #endif
         mat_uses_q8_1(B.wo, n) && ((n_head_ * head_dim_) % 32 == 0);
     bool attn_gated_done = false;
-    if (batch_hostkv_on()) {
-        if (B.idx_block > 0) {
-            if (pos + n <= kv_ring() && pos + n <= qsa_dense_limit(B.idx_block)) {
-                attn_stream_dense(S, slot_idx, pos, n, q_, att_, bound_);
-            } else {
-                head_norm_rope(idx_qraw_, idx_dim_, fp(B.idx_q_norm), idx_q_, idx_dim_, idx_heads_, n_rot_,
-                               theta_scale_, first, n, rms_eps_, st_, nullptr, axes, sections_, nullptr);
-                attn_stream_qsa_batch(B, S, bound_, pos, n, q_, att_);
-            }
-        } else {
-            attn_stream_dense(S, slot_idx, pos, n, q_, att_, bound_);
+#if defined(STRATA_GPU_METAL)
+    const int top_blocks = B.idx_block > 0 ? qsa_top_blocks(B.idx_block) : 0;
+    const int max_blocks = B.idx_block > 0 ? (int) ((pos + n) / B.idx_block) : 0;
+    const int q_chunk = (max_blocks > 0)
+                            ? std::max(1, std::min(n, (int) (score_floats_ / (size_t) max_blocks)))
+                            : 0;
+    auto ring_128b_aligned = [&]() -> bool {
+        const size_t r = (size_t) kv_ring();
+        if (r == 0) return false;
+        Q4HkLayer L;
+        hk_planes(S, L);
+        for (int p = 0; p < L.n_planes; ++p) {
+            const void* hv = gpu::host_view(L.plane[p].dev);
+            if (!hv || (reinterpret_cast<uintptr_t>(hv) & 127u) != 0) return false;
+            if (((r * (size_t) L.plane[p].row_bytes) & 127u) != 0) return false;
         }
-    } else if (B.idx_block > 0 && pos + n > qsa_dense_limit(B.idx_block)) {
+        return L.n_planes > 0;
+    };
+    const bool want_qkv_overlap =
+        metal_qsa_hk_qkv_overlap_enabled() && !in_read_ && !recording_ && !tree_verify_ && !tree16_verify_ &&
+        !batch_hostkv_on() && B.idx_block > 0 && has_idx_pool(S) && pos + n > qsa_dense_limit(B.idx_block) &&
+        pos + n > kv_ring() && kv_ring() >= kHkSlack + n + 4 && metal_file_hostkv() && hk_layer(B) &&
+        S.hk_ent != nullptr && S.kv_cold_layer >= 0 && kv_cold_fd_ >= 0 && hk_format() && hk_ids_ != nullptr &&
+        n >= 1 && max_blocks > 0 && n <= kHkRows && n <= q_chunk &&
+        (size_t) n * (size_t) max_blocks <= score_floats_ && ring_128b_aligned();
+    if (want_qkv_overlap) {
         head_norm_rope(idx_qraw_, idx_dim_, fp(B.idx_q_norm), idx_q_, idx_dim_, idx_heads_, n_rot_, theta_scale_,
                        first, n, rms_eps_, st_, nullptr, axes, sections_, nullptr);
-        attn_stream_qsa(B, S, slot_idx, pos, n, q_, att_, nullptr, nullptr,
-                        q_wo ? qg_ : nullptr, q_wo ? q8_ : nullptr, &attn_gated_done);
-    } else {
-        attn_stream_dense(S, slot_idx, pos, n, q_, att_);
+        qsa_score_pool(idx_q_, idx_pool_ptr(S), score_, max_blocks, max_blocks, B.idx_block, pos, n, nullptr);
+        q4_qsa_topk(score_, max_blocks, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
+                    top_blocks, B.idx_block, pos, n, st_, nullptr);
+        if (!hk_ready_cur()) hk_clear_all();   // seq_alloc() memory is not zeroed
+        const std::function<void(bool)> after_claim = [&](bool do_submit) {
+            lin(B.wq, xn_, qg_, n, xq_);
+            head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first, n,
+                           rms_eps_, st_, nullptr, axes, sections_, nullptr);
+            attn_store(B, S, pos, n, false);
+            if (do_submit) ck(gpu::metal::submit(static_cast<gpu::Stream>(st_)), "hk_attend qkv submit");
+        };
+        bool overflow = false;
+        const bool done = hk_attend(S, q_, att_, n, pos, n, nullptr, qsa_sel_ids_, qsa_sel_count_,
+                                    q_wo ? qg_ : nullptr, q_wo ? q8_ : nullptr, &attn_gated_done,
+                                    n > 1 ? &overflow : nullptr, &after_claim);
+        if (!done && overflow) {
+            after_claim(/*do_submit=*/false);
+            attn_stream_qsa(B, S, slot_idx, pos, n, q_, att_, nullptr, nullptr,
+                            q_wo ? qg_ : nullptr, q_wo ? q8_ : nullptr, &attn_gated_done);
+        }
+    } else
+#endif
+    {
+        lin(B.wq, xn_, qg_, n, xq_);
+        head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first, n,
+                       rms_eps_, st_, nullptr, axes, sections_, nullptr);
+        attn_store(B, S, pos, n);
+        if (batch_hostkv_on()) {
+            if (B.idx_block > 0) {
+                if (pos + n <= kv_ring() && pos + n <= qsa_dense_limit(B.idx_block)) {
+                    attn_stream_dense(S, slot_idx, pos, n, q_, att_, bound_);
+                } else {
+                    head_norm_rope(idx_qraw_, idx_dim_, fp(B.idx_q_norm), idx_q_, idx_dim_, idx_heads_, n_rot_,
+                                   theta_scale_, first, n, rms_eps_, st_, nullptr, axes, sections_, nullptr);
+                    attn_stream_qsa_batch(B, S, bound_, pos, n, q_, att_);
+                }
+            } else {
+                attn_stream_dense(S, slot_idx, pos, n, q_, att_, bound_);
+            }
+        } else if (B.idx_block > 0 && pos + n > qsa_dense_limit(B.idx_block)) {
+            head_norm_rope(idx_qraw_, idx_dim_, fp(B.idx_q_norm), idx_q_, idx_dim_, idx_heads_, n_rot_, theta_scale_,
+                           first, n, rms_eps_, st_, nullptr, axes, sections_, nullptr);
+            attn_stream_qsa(B, S, slot_idx, pos, n, q_, att_, nullptr, nullptr,
+                            q_wo ? qg_ : nullptr, q_wo ? q8_ : nullptr, &attn_gated_done);
+        } else {
+            attn_stream_dense(S, slot_idx, pos, n, q_, att_);
+        }
     }
     if (attn_gated_done) {
         lin(B.wo, att_, ao_, n, q8_);
@@ -14644,14 +14708,15 @@ void Qwen4::kv_cold_zero_rows(const CacheSlot& S, int64_t from, int64_t to) cons
 
 bool Qwen4::hk_attend(CacheSlot& CS, const float* q, float* out, int m, int64_t pos, int n, const long long* at,
                       const int32_t* sel_ids, const int32_t* sel_count,
-                      const float* qg_sub, void* q8_sub, bool* gated_done, bool* overflow_out) {
+                      const float* qg_sub, void* q8_sub, bool* gated_done, bool* overflow_out,
+                      const std::function<void(bool do_submit)>* after_claim) {
     if (gated_done) *gated_done = false;
     if (overflow_out) *overflow_out = false;
     const int32_t* ids_in = sel_ids ? sel_ids : qsa_sel_ids_;
     const int32_t* cnt_in = sel_count ? sel_count : qsa_sel_count_;
 #if defined(STRATA_GPU_SYCL)
     (void) CS, (void) q, (void) out, (void) m, (void) pos, (void) n, (void) at;
-    (void) ids_in, (void) cnt_in, (void) qg_sub, (void) q8_sub;
+    (void) ids_in, (void) cnt_in, (void) qg_sub, (void) q8_sub, (void) after_claim;
     return true;
 #elif defined(STRATA_GPU_METAL)
     const int ring = kv_ring();
@@ -14664,7 +14729,16 @@ bool Qwen4::hk_attend(CacheSlot& CS, const float* q, float* out, int m, int64_t 
         *overflow_out = true;
         return false;
     }
-    if (n_miss > 0) {
+    if (n_miss == 0) {
+        if (after_claim && *after_claim) {
+            try {
+                (*after_claim)(/*do_submit=*/false);
+            } catch (...) {
+                q4_hk_resolve_unmark(ids_in, qsa_sel_cap_, cnt_in, m, hk_ids_, ring, hk_scratch_, st_, 0);
+                throw;
+            }
+        }
+    } else if (n_miss > 0) {
         const auto* miss_blk = static_cast<const int32_t*>(gpu::host_view(hk_scratch_.miss_blk));
         const auto* miss_slot = static_cast<const int32_t*>(gpu::host_view(hk_scratch_.miss_slot));
         if (!miss_blk || !miss_slot) {
@@ -14691,6 +14765,15 @@ bool Qwen4::hk_attend(CacheSlot& CS, const float* q, float* out, int m, int64_t 
                 q4_hk_resolve_unmark(ids_in, qsa_sel_cap_, cnt_in, m, hk_ids_, ring, hk_scratch_, st_, n_miss);
                 q4_hk_clear(CS.hk_ent, hk_cache(), st_);
                 throw std::runtime_error("hk_attend: missing Metal host_view for KV plane");
+            }
+        }
+        if (after_claim && *after_claim) {
+            try {
+                (*after_claim)(/*do_submit=*/true);
+            } catch (...) {
+                q4_hk_resolve_unmark(ids_in, qsa_sel_cap_, cnt_in, m, hk_ids_, ring, hk_scratch_, st_, n_miss);
+                q4_hk_clear(CS.hk_ent, hk_cache(), st_);
+                throw;
             }
         }
         const int64_t max_ctx = opt_.max_context;
@@ -14759,7 +14842,22 @@ bool Qwen4::hk_attend(CacheSlot& CS, const float* q, float* out, int m, int64_t 
             }
         };
         const int n_runs = (int) runs.size();
-        if (n_runs >= 8 && workers_ && workers_->threads() > 1) {
+        const int io_threads = metal_kv_cold_io_threads();
+        if (n_runs >= 8 && io_threads > 1) {
+            try {
+                if (!hk_io_pool_ || hk_io_pool_threads_ != io_threads) {
+                    hk_io_pool_.reset();
+                    hk_io_pool_threads_ = 0;
+                    hk_io_pool_ = std::make_unique<KvColdIoPool>(io_threads);
+                    hk_io_pool_threads_ = hk_io_pool_->threads();
+                }
+                hk_io_pool_->run(n_runs, fill_run);
+            } catch (...) {
+                q4_hk_resolve_unmark(ids_in, qsa_sel_cap_, cnt_in, m, hk_ids_, ring, hk_scratch_, st_, n_miss);
+                q4_hk_clear(CS.hk_ent, hk_cache(), st_);
+                throw;
+            }
+        } else if (n_runs >= 8 && io_threads == 0 && workers_ && workers_->threads() > 1) {
             std::atomic<bool> failed{false};
             std::mutex err_mu;
             std::string err_msg;
@@ -14826,7 +14924,7 @@ bool Qwen4::hk_attend(CacheSlot& CS, const float* q, float* out, int m, int64_t 
                       head_dim_, n_head_, n_kv_, m, attn_scale_, 0, st_);
     return true;
 #else
-    (void) qg_sub, (void) q8_sub;
+    (void) qg_sub, (void) q8_sub, (void) after_claim;
     // The selected cells become rows of the VRAM arrays: the ring's, or a block cache slot's (a miss is copied from the pinned
     // rows first), and the attend kernels run on them as they do on a full cache: the same bits.
     const int ring = kv_ring();

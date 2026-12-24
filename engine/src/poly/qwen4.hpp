@@ -15,6 +15,7 @@
 #include "engine.hpp"
 #include "gdn_mma_control.hpp"
 #include "hk_chunked_mirror.hpp"
+#include "kv_cold_io_pool.hpp"
 #include "ple_global_prefetch.hpp"
 #include "ple_warmer.hpp"
 #include "qwen4_kernels.hpp"
@@ -29,6 +30,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <thread>
 #include <deque>
@@ -522,7 +524,8 @@ private:
     bool hk_attend(CacheSlot& S, const float* q, float* out, int m, int64_t pos, int n, const long long* at,
                    const int32_t* sel_ids = nullptr, const int32_t* sel_count = nullptr,
                    const float* qg_sub = nullptr, void* q8_sub = nullptr, bool* gated_done = nullptr,
-                   bool* overflow_out = nullptr);
+                   bool* overflow_out = nullptr,
+                   const std::function<void(bool do_submit)>* after_claim = nullptr);
     /// A recorded step's K/V rows into the ring and the pinned mirror, from the device's position
     void store_hk(CacheSlot& S, int n);
     void hk_init_state();
@@ -828,6 +831,8 @@ private:
     static int metal_mtp_chain_k() noexcept;
     static bool metal_df2_fuse_next_enabled() noexcept;
     static bool kv_cow_env_enabled() noexcept;
+    static int metal_kv_cold_io_threads() noexcept;
+    static bool metal_qsa_hk_qkv_overlap_enabled() noexcept;
     bool kv_cow_eligible_at_alloc() const noexcept;
     int64_t uniform_qsa_idx_block() const noexcept;
     QsaKv2Seg kv2seg_of(int seq, const CacheSlot& S) const noexcept;
@@ -1041,6 +1046,8 @@ private:
     std::array<int64_t, 4> kv_cold_plane_off_{};
     int64_t kv_cold_layer_stride_ = 0;
     int64_t kv_cold_file_bytes_ = 0;
+    std::unique_ptr<KvColdIoPool> hk_io_pool_;
+    int hk_io_pool_threads_ = 0;
     void kv_cold_open(int n_layers);
     void kv_cold_close() noexcept;
     int64_t kv_cold_offset(int cold_layer_idx, int plane, int64_t row) const noexcept;

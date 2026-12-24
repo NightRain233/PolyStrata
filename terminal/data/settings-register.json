@@ -27173,6 +27173,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_KV_COLD_IO_THREADS",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 484,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly/metal",
+   "note": "Opt-in condvar-parked I/O worker count (1..64) for Metal file-backed cold-KV preads in Qwen4::hk_attend() (0/unset/invalid = default OFF, legacy workers_ path; 1 = serial; 2..64 = dedicated KvColdIoPool).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_KV_COLD_NOCACHE",
    "backends": [
     "metal"
@@ -30144,6 +30177,39 @@
    "status": "opt-in",
    "owner": "metal/poly",
    "note": "Opt-in Apple10 1-dispatch U16 QSA decode score and 2-stage 8-bank Zero-Bitset U16 top-K for >16384 blocks (default OFF =0; requires Apple10 and STRATA_METAL_QSA_MPP).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_QSA_HK_QKV_OVERLAP",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 489,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly/metal",
+   "note": "Opt-in Metal file-backed cold-KV QSA decode overlap: submits Q/K/V projection, RoPE, and hot-ring store on GPU immediately after q4_hk_probe_claim() to run concurrently with CPU cold-KV preads (default OFF =0; set =1 to enable).",
    "retire_after": "",
    "retired_in": ""
   },
