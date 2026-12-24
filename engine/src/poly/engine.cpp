@@ -7,6 +7,7 @@
 #include "cold_lut_cache.hpp"
 #include "basinkv.hpp"
 #include "device_pick.hpp"
+#include "host_ram_guard_policy.hpp"
 #include "ple_global_prefetch.hpp"
 #include "q4k_quant.hpp"
 #include "sampler.hpp"
@@ -17703,11 +17704,15 @@ void Engine::mark_buffers() {
         h_mark_bytes_ = bytes;
     }
     if (h_marks_.size() >= marks_wanted_) return;
+    const size_t total_marks_bytes =
+        (bytes > 0 && marks_wanted_ > SIZE_MAX / bytes) ? SIZE_MAX : (marks_wanted_ * bytes);
+    const size_t min_free =
+        mark_buffer_min_free_floor(host_ram_guard_opt_enabled(), (size_t) host_min_free_bytes_, total_marks_bytes);
     OnCard here(device_, split_);
     while (h_marks_.size() < marks_wanted_) {
         const size_t avail = ram_available();
         const size_t need = (2 * (marks_wanted_ - h_marks_.size()) + 2) * bytes;
-        if (avail <= host_min_free_bytes_ || (avail - host_min_free_bytes_) < need) break;
+        if (avail <= min_free || (avail - min_free) < need) break;
         void* p = nullptr;
         if (cudaMallocHost(&p, bytes) != cudaSuccess) {
             cudaGetLastError();
@@ -18328,19 +18333,30 @@ void Engine::note_host_ram_ok() {
 
 size_t Engine::shrink_host_ram(size_t target_bytes) {
     if (target_bytes == 0) return 0;
+    const bool guard_opt = host_ram_guard_opt_enabled();
+#if defined(STRATA_GPU_METAL)
+    constexpr bool kIsUma = true;
+#else
+    constexpr bool kIsUma = false;
+#endif
+    const size_t held_marks_bytes =
+        (h_mark_bytes_ > 0 && h_marks_.size() > SIZE_MAX / h_mark_bytes_) ? SIZE_MAX : (h_marks_.size() * h_mark_bytes_);
+    const bool drop_marks = should_shrink_drop_marks(guard_opt, kIsUma, target_bytes, held_marks_bytes);
     size_t freed = 0;
     drop_next_gather();
     if (!in_read_) {
         OnCard here(device_, split_);
-        if (!h_marks_.empty() || h_res_buf_.ptr) {
+        if ((drop_marks && !h_marks_.empty()) || h_res_buf_.ptr) {
             sync_st("host RAM shrink");
         }
-        for (uint8_t* p : h_marks_) {
-            freed += h_mark_bytes_;
-            hfree(p);
+        if (drop_marks) {
+            for (uint8_t* p : h_marks_) {
+                freed += h_mark_bytes_;
+                hfree(p);
+            }
+            h_marks_.clear();
+            marks_wanted_ = 0;
         }
-        h_marks_.clear();
-        marks_wanted_ = 0;
         if (h_res_buf_.ptr) {
             freed += h_res_buf_.bytes;
             free_h_res();
@@ -18367,6 +18383,13 @@ size_t Engine::shrink_host_ram(size_t target_bytes) {
         }
 #endif
     }
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL)
+    constexpr bool kWinNonMetal = true;
+    const size_t phys_now = host_min_free_bytes_ ? ram_available_phys() : 0;
+#else
+    constexpr bool kWinNonMetal = false;
+    const size_t phys_now = 0;
+#endif
     // Stop architecture-owned background mmap warmers and release their mapped pages (e.g. Qwen4 PLE)
     // before evicting hot cold routed experts. Always invoke the hook so an active warmer stops even
     // when temporary scratch buffers already met target_bytes.
@@ -18376,7 +18399,6 @@ size_t Engine::shrink_host_ram(size_t target_bytes) {
         // never pagefile commit (ullAvailPageFile). When physical RAM still has headroom above host_min_free_bytes_
         // (only pagefile commit is tight), pass arch_target = 0 so background warmers stop without evicting
         // resident PLE pages right before decode.
-        const size_t phys_now = host_min_free_bytes_ ? ram_available_phys() : 0;
         const bool phys_ok = (host_min_free_bytes_ > 0 && phys_now >= host_min_free_bytes_);
         const size_t arch_target =
             phys_ok ? 0 : (target_bytes == SIZE_MAX ? SIZE_MAX : (freed < target_bytes ? target_bytes - freed : 0));
@@ -18400,9 +18422,11 @@ size_t Engine::shrink_host_ram(size_t target_bytes) {
         freed = saturating_add_sz(freed, arch_freed);
 #endif
     }
+    const bool allow_ro_mmap_drop =
+        should_shrink_drop_readonly_mmap(guard_opt, kWinNonMetal, (size_t) host_min_free_bytes_, phys_now);
     const size_t ne = (size_t) n_expert_;
     const bool locks_ready = locks_ready_.load(std::memory_order_acquire);
-    if (cold_lut_mapped_ && freed < target_bytes) {
+    if (allow_ro_mmap_drop && cold_lut_mapped_ && freed < target_bytes) {
         freed += shrink_cold_lut(cold_lut_touched_, cold_lut_preferred_, target_bytes - freed,
             [&](size_t x) { return cold_lut_locked_[x] || (locks_ready && !locked_.empty() && locked_[x]); },
             [&](size_t x) {
@@ -18425,7 +18449,7 @@ size_t Engine::shrink_host_ram(size_t target_bytes) {
         if (a.il != b.il) return a.il < b.il;
         return a.e < b.e;
     };
-    if (freed < target_bytes) {
+    if (allow_ro_mmap_drop && freed < target_bytes) {
         if (soft_mmap_) {
             trim_soft_budget(host_min_free_bytes_);
         } else if (!kept_.empty()) {
@@ -23364,7 +23388,9 @@ bool Engine::win_prefill_read_ahead_on() const {
     for (const Engine* e = root; e; e = e->next_.get()) {
         if (!e->mapper_done_.load(std::memory_order_acquire)) all_mappers_done = false;
         if (e->host_pages_dropped_) any_pages_dropped = true;
-        const uint64_t ob = (uint64_t) e->outside_bytes_;
+        const uint64_t ob = effective_read_ahead_outside_bytes(host_ram_guard_opt_enabled(),
+                                                               (uint64_t) e->outside_bytes_,
+                                                               (uint64_t) e->pinned_mirror_bytes());
         total_outside = (std::numeric_limits<uint64_t>::max() - total_outside < ob)
                             ? std::numeric_limits<uint64_t>::max()
                             : (total_outside + ob);
