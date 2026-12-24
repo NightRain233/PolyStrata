@@ -1261,17 +1261,18 @@ inline void check_screen_err(const char* what) {
 template <class Kernel>
 dim3 persistent_score_grid(Kernel kernel, int64_t tiles) {
     static std::mutex mu;
-    static std::vector<std::pair<int, int64_t>> cache;
+    static std::vector<std::pair<std::pair<int, uintptr_t>, int64_t>> cache;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) {
         (void) cudaGetLastError();
         return dim3((unsigned) std::min<int64_t>(tiles, 256));
     }
+    const std::pair<int, uintptr_t> key{dev, reinterpret_cast<uintptr_t>((const void*) kernel)};
     int64_t fit = 0;
     {
         std::lock_guard<std::mutex> lk(mu);
         for (const auto& kv : cache) {
-            if (kv.first == dev) {
+            if (kv.first == key) {
                 fit = kv.second;
                 break;
             }
@@ -1279,7 +1280,7 @@ dim3 persistent_score_grid(Kernel kernel, int64_t tiles) {
     }
     if (fit <= 0) {
         int sms = 0, occ = 0;
-        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+        (void) cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
 #if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
         (void) hipOccupancyMaxActiveBlocksPerMultiprocessor(&occ, (const void*) kernel, 128, 0);
         // On RDNA3/3.5 (gfx11), hipOccupancyMaxActiveBlocksPerMultiprocessor can under-report occ=1 (40 CTAs = 1/CU);
@@ -1291,7 +1292,7 @@ dim3 persistent_score_grid(Kernel kernel, int64_t tiles) {
         (void) cudaGetLastError();
         fit = (int64_t) std::max(1, sms) * (int64_t) std::max(1, occ);
         std::lock_guard<std::mutex> lk(mu);
-        cache.push_back({dev, fit});
+        cache.push_back({key, fit});
     }
     return dim3((unsigned) std::min<int64_t>(tiles, fit));
 }

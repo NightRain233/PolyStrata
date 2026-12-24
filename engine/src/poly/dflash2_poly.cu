@@ -835,15 +835,15 @@ struct Df2KvSlotsDesc {
     uint16_t* kring_b[DFlash2Drafter::kMaxBatchSlots];
     uint16_t* vring_b[DFlash2Drafter::kMaxBatchSlots];
     int64_t* tag[DFlash2Drafter::kMaxBatchSlots];
-    uint8_t row_slot[64];
 };
 
 template <bool KV_BF16>
 __global__ void kv_ring_slots_kernel(const float* kin, const float* vin, const float* __restrict__ gk,
-                                     const int32_t* pos, const float* table, Df2KvSlotsDesc desc, int slots,
-                                     int heads, float eps, const int32_t* epochs) {
+                                     const int32_t* pos, const float* table, Df2KvSlotsDesc desc,
+                                     const uint8_t* __restrict__ row_slot, int slots, int heads, float eps,
+                                     const int32_t* epochs) {
     const int r = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
-    const int si = (int) desc.row_slot[r];
+    const int si = (int) row_slot[r];
     const float gval = gk[d];
     poly_pdl_trigger();
     poly_pdl_wait();
@@ -4895,13 +4895,14 @@ struct DFlash2Drafter::Impl {
 
     void launch_attention_for(int layer_idx, const SlotRing& sr, const float* qn_in, const float* kblk_in,
                               const float* v_in, const int32_t* pos_dev, const int32_t* epoch_dev, float* part_buf,
-                              float* ao_out, uint8_t* xqp_out, float* xdp_out, cudaStream_t st, int n_spec = 0) {
+                              float* ao_out, uint8_t* xqp_out, float* xdp_out, cudaStream_t st, int n_spec = 0,
+                              int n_blk_override = 0) {
         const int gqa = cfg.num_heads / cfg.num_kv_heads;
         const int q_tiles = gqa / 4;
         const int n_tiles = cfg.num_kv_heads * q_tiles;
         const int win = cfg.use_sliding_window ? cfg.sliding_window : 0;
         const int causal = cfg.is_causal ? 1 : 0;
-        const int B = cfg.block_size;
+        const int B = n_blk_override > 0 ? n_blk_override : cfg.block_size;
 
         int attn_chunk_tokens = kAttnChunk;
         int attn_n_chunks = kMaxAttnChunks;
@@ -6682,6 +6683,11 @@ bool DFlash2Drafter::commit_after(void* ev_after, const float* taps_dev, int n, 
     if (!context_wait(err)) return false;
     if (!early_commit_sync(err)) return false;
     const OnDevice on_dev(impl_->device);
+    if (impl_->graphs_on && taps_dev == impl_->landing && impl_->exec_ctx[n] == nullptr) {
+        const Clock::time_point tc = Clock::now();
+        if (!impl_->capture_early_graph(n, taps_dev, err)) return false;
+        ms_capture += ms_since(tc);
+    }
     for (int i = 0; i < n; ++i) impl_->h_meta_early[i] = (int32_t) (pos0 + i);
     impl_->h_meta_early[18] = impl_->ring_of(impl_->active_slot).epoch;
     if (ev_after != nullptr) {
@@ -7686,6 +7692,9 @@ bool DFlash2Drafter::draft_slots(const BatchSlotItem* items, int n_items, int ma
     const size_t tap_n = impl_->cfg.tap_layers.size() * (size_t) N;
     const bool bf16 = (impl_->wquant == WeightQuant::kBF16);
     const int nd = std::clamp(max_drafts > 0 ? std::min(B - 1, max_drafts) : impl_->ndraft, 1, kMaxDrafts);
+    // Strictly causal block truncation: rows [0..nd] never read rows > nd (conv reads only local_b/local_b-1;
+    // causal attention masks (k - nprev) <= row), so B_eff = nd + 1 is 0-ULP exact and cuts B_all up to 2.67x.
+    const int B_eff = (impl_->cfg.is_causal && nd + 1 < B) ? (nd + 1) : B;
 
     // 1. Gather context rows across all slots (flushing any wide > kMaxRows commits directly first).
     int ctx_n[Impl::BatchSlotsWork::kMaxS] = {};
@@ -7726,20 +7735,25 @@ bool DFlash2Drafter::draft_slots(const BatchSlotItem* items, int n_items, int ma
 
     // 2. Populate mapped metadata buffer for both context and block passes.
     // Layout: [0..63] ctx_pos, [64..127] blk_pos, [128..191] blk_tok,
-    //         [192..199] anchor_tok, [200..207] anchor_pos, [208..215] epoch, [224..231] greedy draw_meta (zeros)
+    //         [192..199] anchor_tok, [200..207] anchor_pos, [208..215] epoch,
+    //         [224..231] greedy draw_meta (zeros), [232..247] ctx row_slot[64] (uint8_t packed)
     int32_t* hm = bw->h_meta;
+    uint8_t* hm_row_slot = reinterpret_cast<uint8_t*>(hm + 232);
     std::memset(hm + 224, 0, 8 * sizeof(int32_t));
     for (int i = 0; i < n_items; ++i) {
         const auto& sr = impl_->ring_of(items[i].slot);
-        for (int r = 0; r < ctx_n[i]; ++r) hm[ctx_off[i] + r] = (int32_t) (items[i].pos0 + r);
+        for (int r = 0; r < ctx_n[i]; ++r) {
+            hm[ctx_off[i] + r] = (int32_t) (items[i].pos0 + r);
+            hm_row_slot[ctx_off[i] + r] = (uint8_t) i;
+        }
         const int64_t s_pos = items[i].pos0 + items[i].n_new;
         if (!impl_->cfg.use_sliding_window && s_pos > kRing) {
             err = "dflash2_poly: draft_slots context exceeds ring capacity";
             return false;
         }
-        for (int r = 0; r < B; ++r) {
-            hm[64 + i * B + r] = (int32_t) (s_pos + r);
-            hm[128 + i * B + r] = (r == 0) ? items[i].anchor : impl_->cfg.mask_token_id;
+        for (int r = 0; r < B_eff; ++r) {
+            hm[64 + i * B_eff + r] = (int32_t) (s_pos + r);
+            hm[128 + i * B_eff + r] = (r == 0) ? items[i].anchor : impl_->cfg.mask_token_id;
         }
         hm[192 + i] = items[i].anchor;
         hm[200 + i] = (int32_t) s_pos;
@@ -7754,62 +7768,65 @@ bool DFlash2Drafter::draft_slots(const BatchSlotItem* items, int n_items, int ma
 
     // 3. Batched context pass (reads fc_w and per-layer k_proj/v_proj ONCE across all active slots).
     if (total_ctx > 0) {
-        try {
-            copy_i32_kernel<<<1, 256, 0, impl_->cs>>>(bw->d_meta, bw->m_meta, Impl::BatchSlotsWork::kMetaWords);
-            poly_launch_pdl(rope_table_inv_kernel, dim3((unsigned) total_ctx), dim3(64), 0, impl_->cs, bw->d_meta + 0,
-                            total_ctx, impl_->rope_inv, bw->rt_ctx);
-            if (!bf16) {
-                poly_launch_pdl(quant_rows_kernel, dim3((unsigned) ((tap_n / 32 + 7) / 8), (unsigned) total_ctx),
-                                dim3(256), 0, impl_->cs, bw->taps, (int) tap_n, reinterpret_cast<int8_t*>(bw->xqc),
-                                bw->xdc);
-            }
-            const Impl::MatSlot* fcm[1] = {&impl_->fc_w};
-            float* fco[1] = {bw->fcy};
-            impl_->launch_gemm(fcm, fco, 1, bw->taps, bw->xqc, bw->xdc, total_ctx, impl_->cs);
-            poly_launch_pdl(rms_quant_kernel, dim3((unsigned) total_ctx), dim3(256), 0, impl_->cs, bw->fcy,
-                            impl_->hidden_norm, bf16 ? bw->hctx : (float*) nullptr, N, impl_->cfg.rms_norm_eps,
-                            bf16 ? (int8_t*) nullptr : reinterpret_cast<int8_t*>(bw->xqc),
-                            bf16 ? (float*) nullptr : bw->xdc);
-            Df2KvSlotsDesc kv_desc{};
-            for (int i = 0; i < n_items; ++i) {
-                for (int r = 0; r < ctx_n[i]; ++r) kv_desc.row_slot[ctx_off[i] + r] = (uint8_t) i;
-            }
-            for (int l = 0; l < impl_->cfg.num_layers; ++l) {
-                const auto& L = impl_->layers[(size_t) l];
-                const Impl::MatSlot* ms[2] = {&L.k_proj, &L.v_proj};
-                float* os[2] = {bw->kc, bw->vc};
-                impl_->launch_gemm(ms, os, 2, bw->hctx, bw->xqc, bw->xdc, total_ctx, impl_->cs);
-                for (int i = 0; i < n_items; ++i) {
-                    const auto& sr = impl_->ring_of(items[i].slot);
-                    kv_desc.kring[i] = sr.kring[l];
-                    kv_desc.vring[i] = sr.vring[l];
-                    kv_desc.kring_b[i] = sr.kring_b[l];
-                    kv_desc.vring_b[i] = sr.vring_b[l];
-                    kv_desc.tag[i] = (l == 0) ? sr.tag : nullptr;
+        auto record_batch_ctx = [&](cudaStream_t st) -> bool {
+            try {
+                copy_i32_kernel<<<1, 256, 0, st>>>(bw->d_meta, bw->m_meta, Impl::BatchSlotsWork::kMetaWords);
+                poly_launch_pdl(rope_table_inv_kernel, dim3((unsigned) total_ctx), dim3(64), 0, st, bw->d_meta + 0,
+                                total_ctx, impl_->rope_inv, bw->rt_ctx);
+                if (!bf16) {
+                    poly_launch_pdl(quant_rows_kernel, dim3((unsigned) ((tap_n / 32 + 7) / 8), (unsigned) total_ctx),
+                                    dim3(256), 0, st, bw->taps, (int) tap_n, reinterpret_cast<int8_t*>(bw->xqc),
+                                    bw->xdc);
                 }
-                if (impl_->kv_bf16) {
-                    poly_launch_pdl(kv_ring_slots_kernel<true>,
-                                    dim3((unsigned) total_ctx, (unsigned) impl_->cfg.num_kv_heads), dim3(kHd), 0,
-                                    impl_->cs, bw->kc, bw->vc, L.k_norm, bw->d_meta + 0, bw->rt_ctx, kv_desc, kRing,
-                                    impl_->cfg.num_kv_heads, impl_->cfg.rms_norm_eps, bw->d_meta + 208);
-                } else {
-                    poly_launch_pdl(kv_ring_slots_kernel<false>,
-                                    dim3((unsigned) total_ctx, (unsigned) impl_->cfg.num_kv_heads), dim3(kHd), 0,
-                                    impl_->cs, bw->kc, bw->vc, L.k_norm, bw->d_meta + 0, bw->rt_ctx, kv_desc, kRing,
-                                    impl_->cfg.num_kv_heads, impl_->cfg.rms_norm_eps, bw->d_meta + 208);
+                const Impl::MatSlot* fcm[1] = {&impl_->fc_w};
+                float* fco[1] = {bw->fcy};
+                impl_->launch_gemm(fcm, fco, 1, bw->taps, bw->xqc, bw->xdc, total_ctx, st);
+                poly_launch_pdl(rms_quant_kernel, dim3((unsigned) total_ctx), dim3(256), 0, st, bw->fcy,
+                                impl_->hidden_norm, bf16 ? bw->hctx : (float*) nullptr, N, impl_->cfg.rms_norm_eps,
+                                bf16 ? (int8_t*) nullptr : reinterpret_cast<int8_t*>(bw->xqc),
+                                bf16 ? (float*) nullptr : bw->xdc);
+                const uint8_t* d_row_slot = reinterpret_cast<const uint8_t*>(bw->d_meta + 232);
+                Df2KvSlotsDesc kv_desc{};
+                for (int l = 0; l < impl_->cfg.num_layers; ++l) {
+                    const auto& L = impl_->layers[(size_t) l];
+                    const Impl::MatSlot* ms[2] = {&L.k_proj, &L.v_proj};
+                    float* os[2] = {bw->kc, bw->vc};
+                    impl_->launch_gemm(ms, os, 2, bw->hctx, bw->xqc, bw->xdc, total_ctx, st);
+                    for (int i = 0; i < n_items; ++i) {
+                        const auto& sr = impl_->ring_of(items[i].slot);
+                        kv_desc.kring[i] = sr.kring[l];
+                        kv_desc.vring[i] = sr.vring[l];
+                        kv_desc.kring_b[i] = sr.kring_b[l];
+                        kv_desc.vring_b[i] = sr.vring_b[l];
+                        kv_desc.tag[i] = (l == 0) ? sr.tag : nullptr;
+                    }
+                    if (impl_->kv_bf16) {
+                        poly_launch_pdl(kv_ring_slots_kernel<true>,
+                                        dim3((unsigned) total_ctx, (unsigned) impl_->cfg.num_kv_heads), dim3(kHd), 0,
+                                        st, bw->kc, bw->vc, L.k_norm, bw->d_meta + 0, bw->rt_ctx, kv_desc, d_row_slot,
+                                        kRing, impl_->cfg.num_kv_heads, impl_->cfg.rms_norm_eps, bw->d_meta + 208);
+                    } else {
+                        poly_launch_pdl(kv_ring_slots_kernel<false>,
+                                        dim3((unsigned) total_ctx, (unsigned) impl_->cfg.num_kv_heads), dim3(kHd), 0,
+                                        st, bw->kc, bw->vc, L.k_norm, bw->d_meta + 0, bw->rt_ctx, kv_desc, d_row_slot,
+                                        kRing, impl_->cfg.num_kv_heads, impl_->cfg.rms_norm_eps, bw->d_meta + 208);
+                    }
+                    check_kernel("draft_slots_kv_ring");
                 }
-                check_kernel("draft_slots_kv_ring");
+            } catch (const std::exception& e) {
+                err = std::string("dflash2_poly: draft_slots ctx: ") + e.what();
+                return false;
             }
-        } catch (const std::exception& e) {
-            err = std::string("dflash2_poly: draft_slots ctx: ") + e.what();
-            return false;
-        }
+            return true;
+        };
+
+        if (!record_batch_ctx(impl_->cs)) return false;
     }
 
     // 4. Batched Block + Head + TopK + Selector pass (captured per (n_items, nd, slots[]) graph).
     auto record_batch_block = [&](cudaStream_t st) -> bool {
         try {
-            const int B_all = n_items * B;
+            const int B_all = n_items * B_eff;
             const int M_head = n_items * nd;
             copy_i32_kernel<<<1, 256, 0, st>>>(bw->d_meta, bw->m_meta, Impl::BatchSlotsWork::kMetaWords);
             poly_launch_pdl(rope_table_inv_kernel, dim3((unsigned) B_all), dim3(64), 0, st, bw->d_meta + 64, B_all,
@@ -7822,7 +7839,7 @@ bool DFlash2Drafter::draft_slots(const BatchSlotItem* items, int n_items, int ma
                 impl_->embed_fn(bw->d_meta + 128, B_all, bw->h, st);
             } else {
                 poly_launch_pdl(host_embed_fill_slots_kernel, dim3((unsigned) ((N + 255) / 256), (unsigned) n_items),
-                                dim3(256), 0, st, bw->m_anchor_embs, impl_->mask_emb_dev, bw->h, N, B, n_items);
+                                dim3(256), 0, st, bw->m_anchor_embs, impl_->mask_emb_dev, bw->h, N, B_eff, n_items);
             }
             poly_launch_pdl(rms_quant_kernel, dim3((unsigned) B_all), dim3(256), 0, st, bw->h,
                             impl_->layers[0].input_norm, bw->xn, N, impl_->cfg.rms_norm_eps,
@@ -7839,7 +7856,7 @@ bool DFlash2Drafter::draft_slots(const BatchSlotItem* items, int n_items, int ma
                                 st, bw->xn, bw->dyn, dyn_stride, L.attn_conv_base, N, G,
                                 bf16 ? bw->xc : (float*) nullptr,
                                 bf16 ? (int8_t*) nullptr : reinterpret_cast<int8_t*>(bw->xqp),
-                                bf16 ? (float*) nullptr : bw->xdp, B);
+                                bf16 ? (float*) nullptr : bw->xdp, B_eff);
                 {
                     const Impl::MatSlot* m[3] = {&L.q_proj, &L.k_proj, &L.v_proj};
                     float* y[3] = {bw->q, bw->k, bw->v};
@@ -7856,7 +7873,7 @@ bool DFlash2Drafter::draft_slots(const BatchSlotItem* items, int n_items, int ma
                     const int n_tiles = impl_->cfg.num_kv_heads * q_tiles;
                     const int win = impl_->cfg.use_sliding_window ? impl_->cfg.sliding_window : 0;
                     const int causal = impl_->cfg.is_causal ? 1 : 0;
-                    const int max_keys = (win > 0 ? win : kRing) + B;
+                    const int max_keys = (win > 0 ? win : kRing) + B_eff;
                     // Target ~96 total CTAs (2.4 waves on 40-CU Strix Halo) instead of 33*4*8 = 1056 CTAs:
                     // shrinks part_all write+read traffic up to 11x (88 MB -> 8 MB at C=8) with exact math.
                     int n_chunks = std::clamp(96 / std::max(1, n_tiles * n_items), 1, kMaxAttnChunks);
@@ -7876,21 +7893,21 @@ bool DFlash2Drafter::draft_slots(const BatchSlotItem* items, int n_items, int ma
                                                                        (unsigned) n_items),
                                                                   128, 0, st>>>(
                             bw->qn, desc, bw->kblk, bw->v, bw->d_meta + 200, kRing, win, impl_->cfg.num_heads,
-                            impl_->cfg.num_kv_heads, q_tiles, B, causal, chunk_tokens, bw->part, part_stride,
+                            impl_->cfg.num_kv_heads, q_tiles, B_eff, causal, chunk_tokens, bw->part, part_stride,
                             bw->d_meta + 208);
                     } else {
                         attn_part_wmma_gfx11_batch_kernel<false><<<dim3((unsigned) n_tiles, (unsigned) n_chunks,
                                                                         (unsigned) n_items),
                                                                    128, 0, st>>>(
                             bw->qn, desc, bw->kblk, bw->v, bw->d_meta + 200, kRing, win, impl_->cfg.num_heads,
-                            impl_->cfg.num_kv_heads, q_tiles, B, causal, chunk_tokens, bw->part, part_stride,
+                            impl_->cfg.num_kv_heads, q_tiles, B_eff, causal, chunk_tokens, bw->part, part_stride,
                             bw->d_meta + 208);
                     }
                     check_kernel("attn_part_wmma_gfx11_batch");
                     poly_launch_pdl(attn_merge_batch_kernel, dim3((unsigned) (n_tiles * 32), 1u, (unsigned) n_items),
                                     dim3(kHd), 0, st, bw->part, part_stride, bw->d_meta + 200, win,
-                                    impl_->cfg.num_heads, impl_->cfg.num_kv_heads, q_tiles, B, chunk_tokens, n_chunks,
-                                    bf16 ? bw->ao : (float*) nullptr,
+                                    impl_->cfg.num_heads, impl_->cfg.num_kv_heads, q_tiles, B_eff, chunk_tokens,
+                                    n_chunks, bf16 ? bw->ao : (float*) nullptr,
                                     bf16 ? (int8_t*) nullptr : reinterpret_cast<int8_t*>(bw->xqp),
                                     bf16 ? (float*) nullptr : bw->xdp);
                     check_kernel("attn_merge_batch");
@@ -7898,14 +7915,14 @@ bool DFlash2Drafter::draft_slots(const BatchSlotItem* items, int n_items, int ma
 #endif
                 for (int i = 0; i < n_items; ++i) {
                     const auto& sr = impl_->ring_of(items[i].slot);
-                    const float* qn_i = bw->qn + (size_t) i * (size_t) B * (size_t) HQ;
-                    const float* kblk_i = bw->kblk + (size_t) i * (size_t) B * (size_t) KV;
-                    const float* v_i = bw->v + (size_t) i * (size_t) B * (size_t) KV;
-                    float* ao_i = bw->ao + (size_t) i * (size_t) B * (size_t) HQ;
-                    uint8_t* xqp_i = bw->xqp + (size_t) i * (size_t) B * (size_t) HQ;
-                    float* xdp_i = bw->xdp + (size_t) i * (size_t) B * (size_t) (HQ / 32);
+                    const float* qn_i = bw->qn + (size_t) i * (size_t) B_eff * (size_t) HQ;
+                    const float* kblk_i = bw->kblk + (size_t) i * (size_t) B_eff * (size_t) KV;
+                    const float* v_i = bw->v + (size_t) i * (size_t) B_eff * (size_t) KV;
+                    float* ao_i = bw->ao + (size_t) i * (size_t) B_eff * (size_t) HQ;
+                    uint8_t* xqp_i = bw->xqp + (size_t) i * (size_t) B_eff * (size_t) HQ;
+                    float* xdp_i = bw->xdp + (size_t) i * (size_t) B_eff * (size_t) (HQ / 32);
                     impl_->launch_attention_for(l, sr, qn_i, kblk_i, v_i, bw->d_meta + 200 + i, bw->d_meta + 208 + i,
-                                                bw->part, ao_i, xqp_i, xdp_i, st, 0);
+                                                bw->part, ao_i, xqp_i, xdp_i, st, 0, B_eff);
                 }
                 {
                     const Impl::MatSlot* m[1] = {&L.o_proj};
@@ -7921,7 +7938,7 @@ bool DFlash2Drafter::draft_slots(const BatchSlotItem* items, int n_items, int ma
                                 bw->dyn + dyn_half, dyn_stride, L.attn_conv_base + 2 * N, bw->h, L.post_attn_norm,
                                 bw->xn, N, G, impl_->cfg.rms_norm_eps,
                                 bf16 ? (int8_t*) nullptr : reinterpret_cast<int8_t*>(bw->xqp),
-                                bf16 ? (float*) nullptr : bw->xdp, B);
+                                bf16 ? (float*) nullptr : bw->xdp, B_eff);
                 {
                     const Impl::MatSlot* m[1] = {&L.mlp_conv_proj};
                     float* y[1] = {bw->dyn};
@@ -7931,7 +7948,7 @@ bool DFlash2Drafter::draft_slots(const BatchSlotItem* items, int n_items, int ma
                                 st, bw->xn, bw->dyn, dyn_stride, L.mlp_conv_base, N, G,
                                 bf16 ? bw->xc : (float*) nullptr,
                                 bf16 ? (int8_t*) nullptr : reinterpret_cast<int8_t*>(bw->xqp),
-                                bf16 ? (float*) nullptr : bw->xdp, B);
+                                bf16 ? (float*) nullptr : bw->xdp, B_eff);
                 {
                     const Impl::MatSlot* m[2] = {&L.gate_proj, &L.up_proj};
                     float* y[2] = {bw->gate, bw->up};
@@ -7954,10 +7971,10 @@ bool DFlash2Drafter::draft_slots(const BatchSlotItem* items, int n_items, int ma
                                 bw->dyn + dyn_half, dyn_stride, L.mlp_conv_base + 2 * N, bw->h, next_gamma, next_out, N,
                                 G, impl_->cfg.rms_norm_eps,
                                 quant_next ? reinterpret_cast<int8_t*>(bw->xqp) : (int8_t*) nullptr,
-                                quant_next ? bw->xdp : (float*) nullptr, B);
+                                quant_next ? bw->xdp : (float*) nullptr, B_eff);
             }
 
-            poly_launch_pdl(gather_slot_rows_kernel, dim3((unsigned) M_head), dim3(256), 0, st, bw->fn, B, 1, nd, N,
+            poly_launch_pdl(gather_slot_rows_kernel, dim3((unsigned) M_head), dim3(256), 0, st, bw->fn, B_eff, 1, nd, N,
                             bw->fn_draft);
             if (!bf16) {
                 poly_launch_pdl(quant_rows_kernel, dim3((unsigned) ((N / 32 + 7) / 8), (unsigned) M_head), dim3(256), 0,
