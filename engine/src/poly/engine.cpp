@@ -25003,6 +25003,11 @@ bool Engine::metal_bell_card_rows_enabled() noexcept {
     return v && std::strcmp(v, "1") == 0;
 }
 
+bool Engine::metal_step_bell_enabled() noexcept {
+    const char* v = std::getenv("STRATA_METAL_STEP_BELL");
+    return v && std::strcmp(v, "1") == 0;
+}
+
 bool Engine::metal_bell_direct(int n, const int* seqs, int n_seqs, int tokens_per_seq,
                                const std::function<void(Layer&, int)>& head,
                                const std::function<void(Layer&, int)>& tail, const std::function<void()>& last) {
@@ -25090,31 +25095,41 @@ bool Engine::bell_on(int n) const {
     // outlast GPU moe_shared+moe_card and stall MTLSharedEvent::encodeWait (~1.4 ms/layer AGX wakeup penalty,
     // regressing multi-row step() by 13-32% on M4). Gate step() doorbell to opt-in deferral (bell_defer_ avoids
     // immediate waits: +26.7%..+37.3% on M4), high-core Macs (>= 12 workers; +24.1%..+106.8% on 21-worker M5 Ultra),
-    // or explicit STRATA_METAL_BELL_FORCE=1.
+    // opt-in STRATA_METAL_STEP_BELL=1 (lifts only the low-worker non-deferred step() gate while preserving
+    // cache/recording guards), or explicit STRATA_METAL_BELL_FORCE=1.
     const char* force = std::getenv("STRATA_METAL_BELL_FORCE");
     const bool bell_force = force && std::strcmp(force, "1") == 0;
+    const bool step_bell_optin = metal_step_bell_enabled();
     const bool low_workers = !workers_ || workers_->threads() < 12;
-    const bool step_bell_ok = !in_step_ ||
-                              (opt_.defer_rank >= 0 && !tail_by_rows() && metal_bell_defer_ok()) ||
-                              !low_workers || bell_force;
+    const bool defer_step_ok = opt_.defer_rank >= 0 && !tail_by_rows() && metal_bell_defer_ok();
     const int rec_n = in_step_ ? (in_step_guesses_ ? 2 : 1) : n;
     const bool will_record = opt_.graphs && can_record(rec_n);
+    bool step_will_record = will_record;
+    if (in_step_ && step_will_record) {
+        step_will_record = batch_heads() && !next_ && !prompt_scratch_;
+        for (int il = lo_; il < hi_ && step_will_record; ++il) {
+            const Layer& L = layers_[(size_t) il];
+            step_will_record = L.fixed && (!L.moe || (picks_like_alone(L) && !batched(L, n)));
+        }
+    }
     const bool defer_eligible =
         opt_.defer_rank >= 0 && metal_bell_defer_ok() && (!in_step_ || !tail_by_rows());
     const bool will_direct =
         !next_ && defer_eligible && metal_bell_direct_enabled() && can_direct_bell(n);
-    // Defensive guard: if neither whole-pass graph recording nor chunked direct doorbell can run,
-    // never fall through to 40 synchronous 1-slot moe_card() submits with defer_cur=false on step()
-    // or low-core deferred Macs (unless STRATA_METAL_BELL_FORCE=1).
-    if (!bell_force && !will_record && !will_direct && (in_step_ || (opt_.defer_rank >= 0 && low_workers))) {
+    // Defensive guard: enforce step() worker/opt-in gating and, if neither whole-pass graph recording nor chunked
+    // direct doorbell can run, never fall through to 40 synchronous 1-slot moe_card() submits with defer_cur=false
+    // on step() or low-core deferred Macs (unless STRATA_METAL_BELL_FORCE=1).
+    if (!metal_bell_step_allowed(in_step_, low_workers, defer_step_ok, step_bell_optin, bell_force,
+                                 step_will_record, will_direct, opt_.defer_rank >= 0)) {
         return false;
     }
     return metal_bell::kHasNativeBell<gpu::Stream> && opt_.metal_optimize && gpu::metal::prof_level() < 2 &&
            metal_bell_ready_ &&
-           metal_bell_cache_ok() && step_bell_ok &&
+           metal_bell_cache_ok() &&
            (opt_.defer_rank < 0 || metal_bell_defer_ok()) &&
            d_metal_bell_ != nullptr && d_slots_ != nullptr &&
-           !all_cached() && !rows_of_ && !split_ && !block_pass_ && !opt_.dump &&
+           // step_windows() (ro_step_verify_) never activates bell_ or calls bell_serve().
+           !all_cached() && !rows_of_ && !ro_step_verify_ && !split_ && !block_pass_ && !opt_.dump &&
            ((opt_.cache_bias <= 0.f && opt_.consensus_bias <= 0.f) || card_cache_bias()) &&
            n >= 1 && n <= kMetalBellMaxRows && n < kStageRows &&
            metal_bell_jobs_fit(n, n_used_, card_rows(), buf_rows_, kMetalBellMaxJobs,
