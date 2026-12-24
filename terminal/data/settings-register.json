@@ -45543,6 +45543,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_CUDA_DRAFT_GRAPH",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 553,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in (=1) CUDA graphed fast path for Qwen4::draft_rows_of() (--batch-mtp): enables GPU-resident moe_card, SM80+ m16n8k32 indexed draft head, single-launch batched q4_likeliest_remap_batch, and CUDA Graph capture with 0 MB extra VRAM.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_DCUT_FORCE_MAX",
    "backends": [
     "cuda-hip"

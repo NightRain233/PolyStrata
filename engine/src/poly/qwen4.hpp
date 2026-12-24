@@ -92,7 +92,7 @@ protected:
     void check_draft_block() override;
     void load_drafter() override;
 #if !defined(STRATA_GPU_METAL)
-    void curated_head(float* logits, int rows);
+    void curated_head(float* logits, int rows, bool fast_tc = false);
 #endif
     void load_block_drafter() override;
     bool own_blocks() const override { return df2_ != nullptr || dmtp_ != nullptr; }
@@ -203,6 +203,7 @@ protected:
     void on_abandon_step() override;
     void on_drop_recordings() override;
     size_t drop_extra_recordings() override;
+    size_t arch_graph_count() const noexcept override;
     void clear_arch_graphs() override;
     void on_keep_truncate(int64_t new_pos, int kept, int win) override;
     void on_after_keep(int64_t new_pos) override;
@@ -838,6 +839,10 @@ private:
     static const QsaKv2Seg* kv2seg_ptr(const QsaKv2Seg& seg) noexcept { return seg.pfx_len > 0 ? &seg : nullptr; }
     void drop_qwen4_metal_graphs();
 #endif
+    static bool cuda_draft_graph_enabled() noexcept;
+#if defined(STRATA_GPU_METAL) || (!defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP))
+    void drop_draft_rows_graphs();
+#endif
 
     std::vector<Block> blocks_;
     std::vector<CacheSlot> slots_;
@@ -1389,19 +1394,22 @@ private:
     int32_t* d_ple_ctx_ = nullptr;
     int32_t* h_ple_ctx_ = nullptr;
 
-    // GPU-chained MTP (STRATA_METAL_MTP_CHAIN=1) + graph-captured draft_rows_of()
+    // GPU-chained MTP (STRATA_METAL_MTP_CHAIN=1)
     int32_t* d_mtp_tok_ = nullptr;
     Likeliest* d_mtp_block_ = nullptr;
     long long* d_mtp_at_ = nullptr;
     std::map<std::vector<int>, void*> mtp_chain_graphs_;
-    std::map<std::vector<int>, void*> draft_rows_graphs_;
-    std::map<void*, uint64_t> draft_rows_graph_used_;
-    uint64_t draft_rows_graph_clock_ = 0;
     int mtp_chain_n_ = 0;
     int64_t mtp_chain_pos_ = -1;
     int mtp_chain_bound_ = -1;
     int64_t dmtp_slice_rows_ = 0;
     int64_t df2_slice_rows_ = 0;
+#endif
+#if defined(STRATA_GPU_METAL) || (!defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP))
+    // Graph-captured draft_rows_of() cache (Metal STRATA_METAL_MTP_CHAIN=1, CUDA STRATA_POLY_CUDA_DRAFT_GRAPH=1)
+    std::map<std::vector<int>, void*> draft_rows_graphs_;
+    std::map<void*, uint64_t> draft_rows_graph_used_;
+    uint64_t draft_rows_graph_clock_ = 0;
 #endif
     bool mtp_chain_rec_ = false;
 

@@ -134,6 +134,10 @@ inline bool q4_draft_head_indexed_supported(uint32_t type) {
 // xq is the Q8_1 activation from the MTP mixer. Float formats use x directly.
 void q4_draft_head_indexed_gemv(const void* w, uint32_t type, const int32_t* ids, const float* x,
                                 const void* xq, float* y, int width, int count, int cols, void* stream);
+// Opt-in SM80+ Tensor-Core (m16n8k32) fast path for indexed draft head (Q8_0/Q4_K/Q5_K/Q6_K, cols=2..8, width%256==0).
+// Falls back to q4_draft_head_indexed_gemv() on unsupported types, shapes, cols==1, < SM80, or HIP.
+void q4_draft_head_indexed_gemv_fast(const void* w, uint32_t type, const int32_t* ids, const float* x,
+                                     const void* xq, float* y, int width, int count, int cols, void* stream);
 void q4_draft_head_indexed_float(const void* w, uint32_t type, const int32_t* ids, const float* x,
                                  float* y, int width, int count, int cols, void* stream);
 #endif
@@ -168,6 +172,22 @@ void q4_draft_head_gather_rows(const void* src, int64_t row_bytes, const int32_t
 /// Argmax + softmax probability over `logits[0..n-1]`, writing the remapped token id (`vocab_dev ? vocab_dev[at] : at`)
 /// and probability into `*out` (which may be mapped host memory).
 void q4_likeliest_remap(const float* logits, int n, const int32_t* vocab_dev, Likeliest* out, void* stream);
+
+#if !defined(STRATA_GPU_SYCL)
+/// Batched argmax + softmax probability over `rows` contiguous logit vectors `logits[0..rows-1][0..n-1]`,
+/// writing the remapped token ids (`vocab_dev ? vocab_dev[at] : at`) and probabilities into `out[0..rows-1]`
+/// in a single kernel launch.
+void q4_likeliest_remap_batch(const float* logits, int n, int rows, const int32_t* vocab_dev, Likeliest* out,
+                               void* stream);
+#else
+inline void q4_likeliest_remap_batch(const float* logits, int n, int rows, const int32_t* vocab_dev, Likeliest* out,
+                                      void* stream) {
+    if (rows <= 0) return;
+    for (int r = 0; r < rows; ++r) {
+        q4_likeliest_remap(logits + (size_t) r * (size_t) n, n, vocab_dev, out + r, stream);
+    }
+}
+#endif
 
 #endif  // !STRATA_GPU_METAL
 
