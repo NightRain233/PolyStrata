@@ -101,8 +101,13 @@ public:
     /// True when any prefill scratch buffer is allocated that release() would free (not reserve()'s).
     bool has_scratch() const noexcept {
         return (q8_req_w_ != nullptr || q8_req_sc_ != nullptr) ||
+               (q8_act_ != nullptr && q8_act_bytes_ > kept_q8_act_bytes_) ||
                (!kept_ && (x_bf16_ != nullptr || w_bf16_ != nullptr || q8_act_ != nullptr || q8_wscale_ != nullptr));
     }
+
+    /// Current allocated bytes of the Q8 activation plane and temporary requantized weight scratch (for tests).
+    size_t q8_act_bytes() const noexcept { return q8_act_bytes_; }
+    size_t q8_req_bytes() const noexcept { return q8_req_w_bytes_ + q8_req_sc_bytes_; }
 
     /// Frees lazy prefill scratch buffers (called from Engine::end_read() so decode keeps 100% VRAM).
     void release() noexcept;
@@ -134,6 +139,7 @@ private:
     size_t w_bytes_ = 0;
     void* q8_act_ = nullptr;
     size_t q8_act_bytes_ = 0;
+    size_t kept_q8_act_bytes_ = 0;   // baseline q8_act_bytes_ reserved for native Q8_0 (0 when none reserved)
     uint16_t* q8_wscale_ = nullptr;
     size_t q8_wscale_bytes_ = 0;
     int8_t* q8_req_w_ = nullptr;

@@ -470,6 +470,7 @@ DenseTc::DenseTc(bool keep_scratch) noexcept {
 
 DenseTc::~DenseTc() {
     kept_ = false;
+    kept_q8_act_bytes_ = 0;
     release();
 }
 
@@ -678,17 +679,18 @@ bool DenseTc::ensure_w(size_t bytes, void* stream) noexcept {
 
 bool DenseTc::ensure_q8_act(size_t bytes, void* stream) noexcept {
     if (bytes <= q8_act_bytes_ && q8_act_) return true;
+    const size_t need_delta = (bytes > q8_act_bytes_) ? (bytes - q8_act_bytes_) : 0u;
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess ||
+        strata::poly::sizing_free_bytes(free_b) < need_delta + kVramHeadroomBytes) {
+        (void) cudaGetLastError();
+        return false;
+    }
     if (q8_act_) {
         if (stream) cudaStreamSynchronize(cs(stream));
         cudaFree(q8_act_);
         q8_act_ = nullptr;
         q8_act_bytes_ = 0;
-    }
-    size_t free_b = 0, total_b = 0;
-    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess ||
-        strata::poly::sizing_free_bytes(free_b) < bytes + kVramHeadroomBytes) {
-        (void) cudaGetLastError();
-        return false;
     }
     void* p = nullptr;
     if (cudaMalloc(&p, bytes) != cudaSuccess) {
@@ -804,12 +806,8 @@ void DenseTc::note(int ggml_type, int n_in, int n_out) noexcept {
         note_q8_sc_ = std::max(note_q8_sc_, prefill_q8::scale_plane_bytes(n_out, n_in));
         return;
     }
-    if (is_q8_requant_type(ggml_type)) {
-        if (n_in >= 256 && n_out >= 32 && (n_in % 256) == 0) {
-            note_q8_in_ = std::max(note_q8_in_, n_in);
-        }
-        return;
-    }
+    // Keep note() identical to baseline for q8_requant types so reserve() allocates 0 extra permanent VRAM.
+    if (is_q8_requant_type(ggml_type)) return;
     if (!supported(ggml_type, n_in, n_out, 1 << 20)) return;   // what the BF16 path takes of a large batch
     note_bf16_in_ = std::max(note_bf16_in_, n_in);
     if (ggml_type != kTypeBF16_Id)
@@ -833,6 +831,7 @@ void DenseTc::reserve(int max_rows) noexcept {
         return;
     }
     kept_ = x_bf16_ || w_bf16_ || q8_act_ || q8_wscale_;
+    kept_q8_act_bytes_ = kept_ ? q8_act_bytes_ : 0u;
     if (kept_)
         std::fprintf(stderr, "strata-poly: DenseTc: %.1f MiB of prompt scratch kept\n",
                      (double) (x_bytes_ + w_bytes_ + q8_act_bytes_ + q8_wscale_bytes_) / (1 << 20));
@@ -851,7 +850,26 @@ void DenseTc::release() noexcept {
         q8_req_sc_ = nullptr;
         q8_req_sc_bytes_ = 0;
     }
-    if (kept_) return;   // reserve()'s
+    if (kept_) {
+        // If q8_act_ grew beyond the baseline reserved size (e.g. wider n_in from q8_requant, or
+        // kept_q8_act_bytes_ == 0 when no native Q8_0 matrices were reserved), release the oversized
+        // buffer and restore only the baseline reservation so net Decode VRAM overhead is strictly 0.
+        if (q8_act_ && q8_act_bytes_ > kept_q8_act_bytes_) {
+            cudaFree(q8_act_);
+            q8_act_ = nullptr;
+            q8_act_bytes_ = 0;
+            if (kept_q8_act_bytes_ > 0) {
+                void* p = nullptr;
+                if (cudaMalloc(&p, kept_q8_act_bytes_) == cudaSuccess) {
+                    q8_act_ = p;
+                    q8_act_bytes_ = kept_q8_act_bytes_;
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
+        }
+        return;   // reserve()'s
+    }
     if (x_bf16_) {
         cudaFree(x_bf16_);
         x_bf16_ = nullptr;

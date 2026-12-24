@@ -1,4 +1,4 @@
-// src/poly/dense_q8_requant_test.cu - GPU unit, accuracy, edge-case & microbench suite for Track P6:
+// src/poly/dense_q8_requant_test.cu - GPU unit, accuracy, edge-case & microbench suite for DenseTc q8_requant:
 //   On-the-fly quantized dense weight -> q8_planes INT8 Tensor Core prefill GEMM
 //   (STRATA_POLY_DENSE_Q8_REQUANT=1, Q4_K(12), Q5_K(13), Q6_K(14), IQ4_XS(23)).
 #include "dense_q8_requant.hpp"
@@ -257,7 +257,7 @@ void check_gemm_accuracy(const char* tag, int ggml_type, const std::vector<float
 // ============================================================================
 void test_dequant_to_q8_planes_unit(std::mt19937& rng, cudaStream_t st) {
     if (req::supported_type(8) || req::supported_type(30) || req::supported_type(11))
-        fail("supported_type returned true for non-P6 type");
+        fail("supported_type returned true for unsupported type");
     if (req::row_bytes(12, 128) != 0 || req::row_bytes(14, 256) != 210 || req::row_bytes(23, 512) != 272)
         fail("row_bytes mismatch");
 
@@ -317,6 +317,25 @@ void test_dequant_to_q8_planes_unit(std::mt19937& rng, cudaStream_t st) {
             std::exit(1);
         }
 
+        // 2-byte-only aligned input (blocks + 2, forces aligned4 == false): must match 4-byte aligned output bit-for-bit.
+        uint8_t* d_w_off = d_alloc<uint8_t>(hw.size() + 4);
+        ck(cudaMemcpy(d_w_off + 2, hw.data(), hw.size(), cudaMemcpyHostToDevice), "H2D blocks+2");
+        int8_t* d_codes2 = d_alloc<int8_t>(static_cast<size_t>(rows * cols));
+        uint16_t* d_sc2 = d_alloc<uint16_t>(q8::scale_plane_bytes(rows, cols) / sizeof(uint16_t));
+        ck(cudaMemsetAsync(d_sc2, 0x7e, q8::scale_plane_bytes(rows, cols), st), "poison sc2");
+        req::dequant_to_q8_planes(ty, d_w_off + 2, row0, rows, cols, d_codes2, d_sc2, st);
+        ck(cudaStreamSynchronize(st), "sync unit dequant +2");
+        const auto h_codes2 = d_download(d_codes2, static_cast<size_t>(rows * cols));
+        const auto h_sc2 = d_download(d_sc2, static_cast<size_t>(nb * sc_ld));
+        if (std::memcmp(h_codes.data(), h_codes2.data(), h_codes.size()) != 0 ||
+            std::memcmp(h_sc.data(), h_sc2.data(), h_sc.size() * sizeof(uint16_t)) != 0) {
+            std::fprintf(stderr, "FAIL 2-byte aligned parity (%s): blocks+2 != blocks\n", type_name(ty));
+            std::exit(1);
+        }
+        cudaFree(d_w_off);
+        cudaFree(d_codes2);
+        cudaFree(d_sc2);
+
         cudaFree(d_w);
         cudaFree(d_codes);
         cudaFree(d_sc);
@@ -366,7 +385,7 @@ void test_dequant_to_q8_planes_unit(std::mt19937& rng, cudaStream_t st) {
         cudaFree(d_esc);
     }
 
-    std::printf("[PASS] (1) dequant_to_q8_planes unit parity, row0 slice, tail zero & NaN/Inf/overflow guards\n");
+    std::printf("[PASS] (1) dequant_to_q8_planes unit parity, 2B-aligned parity, row0 slice, tail zero & NaN/Inf/overflow guards\n");
 }
 
 // ============================================================================
@@ -653,7 +672,7 @@ void test_mul_pair_cases(cublasHandle_t blas, std::mt19937& rng, cudaStream_t st
 // ============================================================================
 // Test 5: Default-OFF opt-in toggle & Zero permanent Decode VRAM even when kept_ == true
 // ============================================================================
-void test_default_off_and_zero_decode_vram(std::mt19937& rng, cudaStream_t st) {
+void test_default_off_and_zero_decode_vram(cublasHandle_t blas, std::mt19937& rng, cudaStream_t st) {
     DenseTc dtc_default;
     // Default-OFF check via override(0).
     DenseTc::q8_requant_override(0);
@@ -675,13 +694,8 @@ void test_default_off_and_zero_decode_vram(std::mt19937& rng, cudaStream_t st) {
         if (dtc_default.supported(ty, 128, 512, 256)) fail("should reject n_in < 256");
     }
 
-    // Zero permanent Decode VRAM even when DenseTc(keep_scratch=true) has kept_ == true.
-    DenseTc dtc_kept(true);
-    dtc_kept.note(13, 8192, 260);
-    dtc_kept.note(12, 2048, 8192);
-    dtc_kept.reserve(256);
-    if (dtc_kept.has_scratch()) fail("has_scratch() must be false right after reserve() (no q8_req allocated)");
-
+    // (5a) Zero permanent Decode VRAM when DenseTc(keep_scratch=true) only notes q8_requant types (kept_q8_act_bytes_ == 0):
+    // both with kept_ == false (only Q4_K/Q5_K noted) and with kept_ == true (BF16 kept alongside Q4_K/Q5_K).
     const int n = 160, n_in = 2048, n_out = 512;
     const auto hx = make_randn(static_cast<size_t>(n) * n_in, rng, 0.7f);
     const auto hw = make_synth_blocks(13, n_out, n_in, rng);
@@ -689,22 +703,77 @@ void test_default_off_and_zero_decode_vram(std::mt19937& rng, cudaStream_t st) {
     uint8_t* d_w = d_upload(hw);
     float* d_y = d_alloc<float>(static_cast<size_t>(n) * n_out);
 
-    for (int round = 0; round < 2; ++round) {
-        if (!dtc_kept.mul(nullptr, 13, d_w, n_in, n_out, d_x, d_y, n, st))
-            fail("dtc_kept.mul failed");
-        ck(cudaStreamSynchronize(st), "sync kept mul");
-        if (!dtc_kept.has_scratch())
-            fail("has_scratch() must be true after q8_requant mul even when kept_ == true");
-        dtc_kept.release();
-        if (dtc_kept.has_scratch())
-            fail("has_scratch() must be false after release() even when kept_ == true");
+    for (bool with_bf16 : {false, true}) {
+        DenseTc dtc_kept(true);
+        if (with_bf16) dtc_kept.note(30, 2048, 256);
+        dtc_kept.note(13, 8192, 260);
+        dtc_kept.note(12, 2048, 8192);
+        dtc_kept.reserve(256);
+        if (dtc_kept.has_scratch() || dtc_kept.q8_act_bytes() != 0 || dtc_kept.q8_req_bytes() != 0)
+            fail("reserve() must allocate 0 q8_act/q8_req bytes when only q8_requant types are noted");
+
+        for (int round = 0; round < 2; ++round) {
+            if (!dtc_kept.mul(nullptr, 13, d_w, n_in, n_out, d_x, d_y, n, st))
+                fail("dtc_kept.mul failed");
+            ck(cudaStreamSynchronize(st), "sync kept mul");
+            if (!dtc_kept.has_scratch() || dtc_kept.q8_act_bytes() == 0 || dtc_kept.q8_req_bytes() == 0)
+                fail("q8_act/q8_req scratch must be active after q8_requant mul");
+            dtc_kept.release();
+            if (dtc_kept.has_scratch() || dtc_kept.q8_act_bytes() != 0 || dtc_kept.q8_req_bytes() != 0)
+                fail("release() must free both q8_req and temporary q8_act when kept_q8_act_bytes_ == 0");
+        }
+    }
+
+    // (5b) Zero net Decode VRAM overhead when DenseTc(keep_scratch=true) reserves Q8_0 (n_in=2048) and
+    // prefill temporarily grows q8_act_ for a wider Q6_K (n_in=8192) matrix.
+    {
+        const int n_wide = 256, k_wide = 8192, m_wide = 260;
+        const auto hx_wide = make_randn(static_cast<size_t>(n_wide) * k_wide, rng, 0.7f);
+        const auto hw_q6 = make_synth_blocks(14, m_wide, k_wide, rng);
+        const auto hw_q8 = make_q8_0(make_randn(static_cast<size_t>(n_out) * n_in, rng, 0.5f), n_out, n_in);
+        float* d_xw = d_upload(hx_wide);
+        uint8_t* d_wq6 = d_upload(hw_q6);
+        BlockQ8_0* d_wq8 = d_upload(hw_q8);
+        float* d_yw = d_alloc<float>(static_cast<size_t>(n_wide) * m_wide);
+
+        DenseTc dtc_mixed(true);
+        dtc_mixed.note(8, n_in, n_out);      // native Q8_0 (2048) -> baseline reservation
+        dtc_mixed.note(14, k_wide, m_wide);  // q8_requant Q6_K (8192) -> must NOT inflate reservation
+        dtc_mixed.reserve(n_wide);
+        const size_t base_act = q8::act_bytes(n_wide, n_in);
+        if (dtc_mixed.has_scratch() || dtc_mixed.q8_act_bytes() != base_act || dtc_mixed.q8_req_bytes() != 0)
+            fail("reserve() must keep only baseline Q8_0 (2048) q8_act_bytes");
+
+        for (int round = 0; round < 2; ++round) {
+            if (!dtc_mixed.mul(nullptr, 14, d_wq6, k_wide, m_wide, d_xw, d_yw, n_wide, st))
+                fail("dtc_mixed.mul Q6_K (8192) failed");
+            ck(cudaStreamSynchronize(st), "sync mixed Q6_K");
+            if (!dtc_mixed.has_scratch() || dtc_mixed.q8_act_bytes() <= base_act || dtc_mixed.q8_req_bytes() == 0)
+                fail("q8_act_ must grow during wide Q6_K prefill and report has_scratch()");
+
+            dtc_mixed.release();
+            if (dtc_mixed.has_scratch() || dtc_mixed.q8_req_bytes() != 0 || dtc_mixed.q8_act_bytes() > base_act)
+                fail("release() must free q8_req and cap q8_act_bytes <= baseline kept_q8_act_bytes_");
+
+            // Baseline Q8_0 (2048) prefill continues working cleanly with zero extra scratch.
+            if (!dtc_mixed.mul(blas, 8, d_wq8, n_in, n_out, d_x, d_y, n, st))
+                fail("dtc_mixed.mul Q8_0 (2048) after release failed");
+            ck(cudaStreamSynchronize(st), "sync mixed Q8_0");
+            if (dtc_mixed.has_scratch() || dtc_mixed.q8_act_bytes() > base_act)
+                fail("Q8_0 (2048) after release should stay within baseline kept_q8_act_bytes_");
+        }
+
+        cudaFree(d_xw);
+        cudaFree(d_wq6);
+        cudaFree(d_wq8);
+        cudaFree(d_yw);
     }
 
     DenseTc::q8_requant_override(-1);
     cudaFree(d_x);
     cudaFree(d_w);
     cudaFree(d_y);
-    std::printf("[PASS] (5) Default-OFF toggle & 0-byte Decode VRAM lifecycle (kept_ == true)\n");
+    std::printf("[PASS] (5) Default-OFF toggle & 0-byte net Decode VRAM lifecycle (kept_ == true, Q4_K/Q6_K & Q8_0+Q6_K)\n");
 }
 
 // ============================================================================
@@ -739,7 +808,7 @@ void run_bench(std::mt19937& rng, cudaStream_t st) {
 
     DenseTc::q8_requant_override(1);
     DenseTc dtc;
-    std::printf("\n--- Track P6 Microbench: DenseTc q8_requant vs i8m_kernel (us/call, incl. quantize) ---\n");
+    std::printf("\n--- DenseTc q8_requant Microbench vs i8m_kernel (us/call, incl. quantize) ---\n");
     for (const auto& s : shapes) {
         float* d_x = d_upload(make_randn(static_cast<size_t>(s.m) * s.k, rng, 0.7f));
         float* d_y = d_alloc<float>(static_cast<size_t>(s.m) * s.n);
@@ -860,7 +929,7 @@ int main(int argc, char** argv) {
     test_dense_tc_mul_shapes(blas, rng, st);
     test_multi_tile_exceeding_cap(blas, rng, st);
     test_mul_pair_cases(blas, rng, st);
-    test_default_off_and_zero_decode_vram(rng, st);
+    test_default_off_and_zero_decode_vram(blas, rng, st);
     if (do_bench) run_bench(rng, st);
 
     cublasDestroy(blas);
