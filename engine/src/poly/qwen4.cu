@@ -24,6 +24,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -209,6 +210,9 @@ constexpr int kTypeQ6_K_Id = 14;
 constexpr int kTypeBF16_Id = 30;
 
 std::atomic<int> g_gr_fast_override{-1};
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+std::atomic<int> g_cuda_gr_prefill_opt_override{-1};
+#endif
 
 int q4_device_sm_count() {
     static std::atomic<int> mp_cache[64] = {};   // 0: unqueried, -1: unavailable, >0: SM count
@@ -428,7 +432,7 @@ __device__ __forceinline__ uint16_t q4_snap_pack_f16(float v, bool& ovf) {
 
 // ---- 1. Fused Gated Residual Kernels ----
 
-template <bool WRITE_PREV, bool QUANT, bool XN_F16 = false>
+template <bool WRITE_PREV, bool QUANT, bool XN_F16 = false, bool CUDA_VEC4 = false>
 __global__ void __launch_bounds__(256)
 q4_gr_norm_kernel(float* r, const float* block_out,
                   const float* prev_inject, const float* __restrict__ w_norm,
@@ -597,6 +601,81 @@ q4_gr_norm_kernel(float* r, const float* block_out,
             emit_i8m4(x1, tid + 256);
         }
         return;
+    }
+#else
+    if constexpr (CUDA_VEC4) {
+        // Opt-in CUDA n_embd == 2048 2-float4 register fast path (STRATA_POLY_CUDA_GR_PREFILL_OPT=1):
+        // uses regular L2-cached loads/stores so xn stays hot in L2 for immediate GR down / gate_mean reads,
+        // and performs 8-lane sub-warp Q8_1 quantization matching q8_put's reduction tree when QUANT=true.
+        if (n_embd == 2048 && (xn_row != nullptr || rs != nullptr || QUANT) &&
+            ((reinterpret_cast<uintptr_t>(r_row) & 15u) == 0u) &&
+            (xn_row == nullptr || ((reinterpret_cast<uintptr_t>(xn_row) & 15u) == 0u)) &&
+            ((reinterpret_cast<uintptr_t>(wn) & 15u) == 0u) &&
+            (!WRITE_PREV || ((reinterpret_cast<uintptr_t>(bo) & 15u) == 0u)) &&
+            (!QUANT || ((reinterpret_cast<uintptr_t>(xq) & 3u) == 0u))) {
+            float4* r4 = reinterpret_cast<float4*>(r_row);
+            float4* xn4 = reinterpret_cast<float4*>(xn_row);
+            const float4* wn4 = reinterpret_cast<const float4*>(wn);
+            const float4* bo4 = WRITE_PREV ? reinterpret_cast<const float4*>(bo) : nullptr;
+            float4 v0 = r4[tid];
+            float4 v1 = r4[tid + 256];
+            if constexpr (WRITE_PREV) {
+                const float4 b0 = bo4[tid];
+                const float4 b1 = bo4[tid + 256];
+                v0.x = fmaf(b0.x, gw, v0.x); v0.y = fmaf(b0.y, gw, v0.y);
+                v0.z = fmaf(b0.z, gw, v0.z); v0.w = fmaf(b0.w, gw, v0.w);
+                v1.x = fmaf(b1.x, gw, v1.x); v1.y = fmaf(b1.y, gw, v1.y);
+                v1.z = fmaf(b1.z, gw, v1.z); v1.w = fmaf(b1.w, gw, v1.w);
+                r4[tid] = v0;
+                r4[tid + 256] = v1;
+            }
+            ss = fmaf(v0.x, v0.x, ss); ss = fmaf(v0.y, v0.y, ss);
+            ss = fmaf(v0.z, v0.z, ss); ss = fmaf(v0.w, v0.w, ss);
+            ss = fmaf(v1.x, v1.x, ss); ss = fmaf(v1.y, v1.y, ss);
+            ss = fmaf(v1.z, v1.z, ss); ss = fmaf(v1.w, v1.w, ss);
+            const float total_ss = block_sum_256(ss, part);
+            const float inv = rsqrtf(total_ss / 2048.0f + eps);
+            if (rs && tid == 0) rs[b] = inv;
+            const float4 w0 = __ldg(wn4 + tid);
+            const float4 w1 = __ldg(wn4 + tid + 256);
+            const float4 x0 = make_float4(v0.x * inv * w0.x, v0.y * inv * w0.y, v0.z * inv * w0.z, v0.w * inv * w0.w);
+            const float4 x1 = make_float4(v1.x * inv * w1.x, v1.y * inv * w1.y, v1.z * inv * w1.z, v1.w * inv * w1.w);
+            if (xn4 != nullptr) {
+                xn4[tid] = x0;
+                xn4[tid + 256] = x1;
+            }
+            if constexpr (QUANT) {
+                // 8-lane sub-warp Q8_1 quantization directly from float4 registers.
+                QB* const xq_row = xq + (size_t) b * 64u;
+                const int sl = tid & 7;
+                auto emit_q8_4 = [&](float4 x, int blk) {
+                    float amax = fmaxf(fmaxf(fabsf(x.x), fabsf(x.y)), fmaxf(fabsf(x.z), fabsf(x.w)));
+                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+                    // Match 32-lane warp_sum(16,8,4,2,1) FP32 reduction tree across the 32 elements:
+                    float s0 = x.x, s1 = x.y, s2 = x.z, s3 = x.w;
+                    s0 += __shfl_xor_sync(0xffffffffu, s0, 4); s1 += __shfl_xor_sync(0xffffffffu, s1, 4);
+                    s2 += __shfl_xor_sync(0xffffffffu, s2, 4); s3 += __shfl_xor_sync(0xffffffffu, s3, 4);
+                    s0 += __shfl_xor_sync(0xffffffffu, s0, 2); s1 += __shfl_xor_sync(0xffffffffu, s1, 2);
+                    s2 += __shfl_xor_sync(0xffffffffu, s2, 2); s3 += __shfl_xor_sync(0xffffffffu, s3, 2);
+                    s0 += __shfl_xor_sync(0xffffffffu, s0, 1); s1 += __shfl_xor_sync(0xffffffffu, s1, 1);
+                    s2 += __shfl_xor_sync(0xffffffffu, s2, 1); s3 += __shfl_xor_sync(0xffffffffu, s3, 1);
+                    const float sum = (s0 + s2) + (s1 + s3);
+                    const float d = strata::kernels::q8_1_finite(strata::kernels::q81_div(amax, 127.0f));
+                    const uint32_t q0 = (uint8_t) strata::kernels::q8_1_quant(x.x, d, amax);
+                    const uint32_t q1 = (uint8_t) strata::kernels::q8_1_quant(x.y, d, amax);
+                    const uint32_t q2 = (uint8_t) strata::kernels::q8_1_quant(x.z, d, amax);
+                    const uint32_t q3 = (uint8_t) strata::kernels::q8_1_quant(x.w, d, amax);
+                    QB* dst = xq_row + blk;
+                    reinterpret_cast<uint32_t*>(dst->qs)[sl] = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+                    if (sl == 0) dst->ds = strata::kernels::q8_1_ds(d, sum);
+                };
+                emit_q8_4(x0, tid >> 3);
+                emit_q8_4(x1, 32 + (tid >> 3));
+            }
+            return;
+        }
     }
 #endif
     (void) i8m_xq;
@@ -6630,6 +6709,22 @@ void q4_draft_head_indexed_gemv(const void* w, uint32_t type, const int32_t* ids
 
 // ---- Host Launch Wrappers ----
 
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+bool q4_cuda_gr_prefill_opt_enabled() noexcept {
+    const int ov = g_cuda_gr_prefill_opt_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool env_on = [] {
+        const char* v = std::getenv("STRATA_POLY_CUDA_GR_PREFILL_OPT");
+        return v != nullptr && std::strcmp(v, "1") == 0;
+    }();
+    return env_on;
+}
+
+void q4_cuda_gr_prefill_opt_override(int mode) noexcept {
+    g_cuda_gr_prefill_opt_override.store(mode, std::memory_order_relaxed);
+}
+#endif
+
 void q4_gr_norm_quant(const float* r, const float* w_norm, float* xn, void* xq,
                       int n_embd, int hc, int rows, float eps, void* stream, void* i8m_xq, void* xn_f16,
                       int gr_xn_stride) {
@@ -6653,6 +6748,21 @@ void q4_gr_norm_quant(const float* r, const float* w_norm, float* xn, void* xq,
         }
 #endif
     }
+#if !defined(__HIPCC__)
+    if (q4_cuda_gr_prefill_opt_enabled()) {
+        if (xq) {
+            launch_pdl(q4_gr_norm_kernel<false, true, false, true>, dim3(rows * hc), dim3(256), 0, cs(stream),
+                       const_cast<float*>(r), (const float*) nullptr, (const float*) nullptr, w_norm, xn, (QB*) xq,
+                       (void*) nullptr, n_embd, hc, rows, eps, (float*) nullptr, 0);
+        } else {
+            launch_pdl(q4_gr_norm_kernel<false, false, false, true>, dim3(rows * hc), dim3(256), 0, cs(stream),
+                       const_cast<float*>(r), (const float*) nullptr, (const float*) nullptr, w_norm, xn, (QB*) nullptr,
+                       (void*) nullptr, n_embd, hc, rows, eps, (float*) nullptr, 0);
+        }
+        launched("q4_gr_norm_quant");
+        return;
+    }
+#endif
     if (xq) {
         launch_pdl(q4_gr_norm_kernel<false, true>, dim3(rows * hc), dim3(256), 0, cs(stream),
                    const_cast<float*>(r), (const float*) nullptr, (const float*) nullptr, w_norm, xn, (QB*) xq,
@@ -6701,6 +6811,21 @@ void q4_gr_write_norm_quant(float* r, const float* block_out, const float* prev_
         }
 #endif
     }
+#if !defined(__HIPCC__)
+    if (q4_cuda_gr_prefill_opt_enabled()) {
+        if (xq) {
+            launch_pdl(q4_gr_norm_kernel<true, true, false, true>, dim3(rows * hc), dim3(256), 0, cs(stream),
+                       r, block_out, prev_inject, w_norm, xn, (QB*) xq, (void*) nullptr, n_embd, hc, rows, eps,
+                       (float*) nullptr, 0);
+        } else {
+            launch_pdl(q4_gr_norm_kernel<true, false, false, true>, dim3(rows * hc), dim3(256), 0, cs(stream),
+                       r, block_out, prev_inject, w_norm, xn, (QB*) nullptr, (void*) nullptr, n_embd, hc, rows, eps,
+                       (float*) nullptr, 0);
+        }
+        launched("q4_gr_write_norm_quant");
+        return;
+    }
+#endif
     if (xq) {
         launch_pdl(q4_gr_norm_kernel<true, true>, dim3(rows * hc), dim3(256), 0, cs(stream),
                    r, block_out, prev_inject, w_norm, xn, (QB*) xq, (void*) nullptr, n_embd, hc, rows, eps,
@@ -6724,6 +6849,26 @@ void q4_gr_norm_rs_quant(float* r, const float* block_out, const float* prev_inj
         throw std::invalid_argument("q4_gr_norm_rs_quant: quantized path requires n_embd % 32 == 0");
     const dim3 grid(rows * hc), block(256);
     float* bo = const_cast<float*>(block_out);
+#if !defined(__HIPCC__)
+    if (q4_cuda_gr_prefill_opt_enabled()) {
+        if (block_out && xq)
+            launch_pdl(q4_gr_norm_kernel<true, true, false, true>, grid, block, 0, cs(stream), r, bo, prev_inject,
+                       w_norm, xn, (QB*) xq, (void*) nullptr, n_embd, hc, rows, eps, rs, 0);
+        else if (block_out)
+            launch_pdl(q4_gr_norm_kernel<true, false, false, true>, grid, block, 0, cs(stream), r, bo, prev_inject,
+                       w_norm, xn, (QB*) nullptr, (void*) nullptr, n_embd, hc, rows, eps, rs, 0);
+        else if (xq)
+            launch_pdl(q4_gr_norm_kernel<false, true, false, true>, grid, block, 0, cs(stream), r,
+                       (const float*) nullptr, (const float*) nullptr, w_norm, xn, (QB*) xq, (void*) nullptr, n_embd,
+                       hc, rows, eps, rs, 0);
+        else
+            launch_pdl(q4_gr_norm_kernel<false, false, false, true>, grid, block, 0, cs(stream), r,
+                       (const float*) nullptr, (const float*) nullptr, w_norm, xn, (QB*) nullptr, (void*) nullptr,
+                       n_embd, hc, rows, eps, rs, 0);
+        launched("q4_gr_norm_rs_quant");
+        return;
+    }
+#endif
     if (block_out && xq)
         launch_pdl(q4_gr_norm_kernel<true, true>, grid, block, 0, cs(stream), r, bo, prev_inject, w_norm, xn, (QB*) xq,
                    (void*) nullptr, n_embd, hc, rows, eps, rs, 0);

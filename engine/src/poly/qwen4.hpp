@@ -948,9 +948,10 @@ private:
     int gr_part_ss_rows_ = 0;
     int sh_gu_mode_ = 0;               // 0=none, 1=sh_q8_ ready (fused ids_gu_swiglu), 2=g_/u_ ready (lin_pair)
     void* attn_xh_ = nullptr;          // cached FP16 xn_ passed from gr_a10(hc_attn) to gdn()/attn()
-    bool attn_xq_skipped_ = false;     // true when hc_attn skipped Q8_1 quantization for dense_a10 / dense_simt_k8
+    bool attn_xq_skipped_ = false;     // true when hc_attn skipped Q8_1 quantization (Metal a10/simt_k8 or CUDA prefill opt)
     void* ffn_xh_ = nullptr;           // cached FP16 xn_ passed from gr_a10(hc_ffn) / Wave 1 (sh_gu) to Wave 3 (moe_a10_gu)
-    bool ffn_xq_skipped_ = false;      // true when gr_read_after_write(hc_ffn) skipped Q8_1 quantization for moe_a10
+    bool ffn_xq_skipped_ = false;      // true when hc_ffn skipped Q8_1 quantization (Metal moe_a10 or CUDA batched prefill opt)
+    int ffn_xq_skipped_layer_ = -1;    // layer index owning ffn_xq_skipped_ across active_pack_ calls
     bool all_layers_moe_combine_ok_ = false;
     PleWarmer ple_warmer_;
     std::unique_ptr<Workers> ple_workers_;   ///< PLE row-gather pool: faults the table at a higher queue depth

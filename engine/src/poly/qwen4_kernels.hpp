@@ -143,6 +143,18 @@ void q4_gr_norm_rs_quant(float* r, const float* block_out, const float* prev_inj
 bool q4_gr_up_mean_tc(const uint16_t* lo, const uint16_t* wup, const float* r, const float* rs, const float* w_norm,
                       float* mixed, void* mixed_xq, int n, int n_embd, int hc, int k, void* stream);
 
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+/// True when STRATA_POLY_CUDA_GR_PREFILL_OPT=1 is set (default OFF).
+/// Enables opt-in CUDA GR prefill fast paths: skipping unused Q8_1 quantization during batched prefill
+/// and using the 2-float4 register path for n_embd == 2048 in q4_gr_norm_kernel.
+bool q4_cuda_gr_prefill_opt_enabled() noexcept;
+/// Test override for STRATA_POLY_CUDA_GR_PREFILL_OPT: -1 = read env (default OFF), 0 = force OFF, 1 = force ON.
+void q4_cuda_gr_prefill_opt_override(int mode) noexcept;
+#else
+inline bool q4_cuda_gr_prefill_opt_enabled() noexcept { return false; }
+inline void q4_cuda_gr_prefill_opt_override(int) noexcept {}
+#endif
+
 // ---- 2. PLE N-gram Engram (blk.1) ----
 
 /// Fused PLE gating and pre-conv normalization over [rows, hc, n_embd]:
