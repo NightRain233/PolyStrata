@@ -53,6 +53,13 @@ inline int parse_batch_adapt_budget_env(const char* v) noexcept {
     return -1;
 }
 
+/// Cap effective verification row budget at <= 64 for n_act <= 16 when STRATA_METAL_STEP_R256=1
+/// so <= 16-way concurrent decode stays inside Apple10 n <= 64 fast paths while preserving >= 4 rows/req.
+inline int metal_step_r256_effective_r_cap(bool step_r256_on, int n_act, int r_cap) noexcept {
+    if (step_r256_on && n_act > 0 && n_act <= 16 && r_cap > 64) return 64;
+    return r_cap;
+}
+
 /// Online data-driven latency model T(R) for batch verification of R in [1, R_max] total rows,
 /// plus batched drafter overhead T_draft.
 ///
