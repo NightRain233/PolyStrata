@@ -581,7 +581,39 @@ void dispatch_df2_select_tree16_test(
     int32_t* out_tok, float* out_prob, PolyTreeSpec16* out_tree16, int64_t vocab_size,
     int rank, int rows, int max_width, int target_nodes,
     float out_mult, float softcap, float tree_temp, float depth_decay, void* stream,
-    int width_d0 = 0, int width_d1 = 0, int width_d2 = 0, int off_spine_permille = 0);
+    int width_d0 = 0, int width_d1 = 0, int width_d2 = 0, int off_spine_permille = 0,
+    const int32_t* draw_meta = nullptr, int32_t* out_q_ids = nullptr, float* out_q_p = nullptr);
+
+inline void dispatch_df2_select_tree16_test(
+    bool codebook_q4, const float* hsel, const float* topval, const int32_t* toptok,
+    const void* pred_cb, const void* succ_cb, const int32_t* anchor_tok,
+    int32_t* out_tok, float* out_prob, PolyTreeSpec16* out_tree16, int64_t vocab_size,
+    int rank, int rows, int max_width, int target_nodes,
+    float out_mult, float softcap, float tree_temp, float depth_decay, void* stream,
+    const int32_t* draw_meta, int32_t* out_q_ids = nullptr, float* out_q_p = nullptr) {
+    dispatch_df2_select_tree16_test(
+        codebook_q4, hsel, topval, toptok, pred_cb, succ_cb, anchor_tok,
+        out_tok, out_prob, out_tree16, vocab_size, rank, rows, max_width, target_nodes,
+        out_mult, softcap, tree_temp, depth_decay, stream,
+        0, 0, 0, 0, draw_meta, out_q_ids, out_q_p);
+}
+
+/// Direct Metal dispatcher for `df2_select_{bf16,q4}` with optional Leviathan `draw_meta` / `out_q_ids` / `out_q_p`.
+void dispatch_df2_select_test(
+    bool codebook_q4, const float* hsel, const float* topval, const int32_t* toptok,
+    const void* pred_cb, const void* succ_cb, const int32_t* anchor_tok,
+    int32_t* out_tok, float* out_prob, int64_t vocab_size, int rank, int rows,
+    float out_mult, float softcap, void* stream,
+    const int32_t* draw_meta = nullptr, int32_t* out_q_ids = nullptr, float* out_q_p = nullptr);
+
+/// Direct Metal dispatcher for `df2_select_tree_{bf16,q4}` with optional Leviathan `draw_meta` / `out_q_ids` / `out_q_p`.
+void dispatch_df2_select_tree_test(
+    bool codebook_q4, const float* hsel, const float* topval, const int32_t* toptok,
+    const void* pred_cb, const void* succ_cb, const int32_t* anchor_tok,
+    int32_t* out_tok, float* out_prob, PolyTreeSpec* out_tree, int64_t vocab_size,
+    int rank, int rows, int max_width, float out_mult, float softcap,
+    float tree_temp, float depth_decay, void* stream,
+    const int32_t* draw_meta = nullptr, int32_t* out_q_ids = nullptr, float* out_q_p = nullptr);
 }  // namespace metal_detail
 #endif
 
