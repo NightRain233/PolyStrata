@@ -51,7 +51,8 @@ void hip_swiglu_clamp_f16(const float* gate, const float* up, void* out_f16,
 /// Optional first_row_tile / row_tiles_limit allow splitting wide Q8_0 outputs (e.g. GDN QKV vs Z) across streams.
 bool hip_f16_wmma_dense(int ty, const void* W, int n_out, int K, const void* x_f16,
                         int rows, float* Y, int64_t ldy, void* stream,
-                        int x_stride_h = 0, int first_row_tile = 0, int row_tiles_limit = 0);
+                        int x_stride_h = 0, int first_row_tile = 0, int row_tiles_limit = 0,
+                        int w_n_out = 0);
 
 /// Fused Qwen4 prefill GR down+inject projection (Q8_0, n_out=260, hc_lr=256, hc=4) + SiLU(/hc) -> F16 lo + F32 inj.
 /// Optional x_stride_h (>= K, e.g. K+32) avoids 16 KiB cache-set/DRAM-bank aliasing on K=8192 F16 inputs.
@@ -81,6 +82,19 @@ bool hip_f16_wmma_moe_down(int d_type, const void* slot0, const int64_t* slot_at
                            const uint32_t* tiles, int n_tiles, const int32_t* bounds,
                            const int32_t* rows_out, void* out, bool out_is_f16, void* stream);
 
+/// Graph-capturable GPU-grouped Routed MoE Gate+Up+SwiGLU -> F16 [rr, n_ff] reading PolyMoeGroups directly.
+bool hip_f16_wmma_moe_card_pair(int gu_type, const void* const* table, size_t up_off,
+                                int n_ff, int n_embd, const void* x_f16,
+                                const void* grp_buf, int max_groups, int n_tok,
+                                void* out_f16, float clamp_limit, void* stream,
+                                int x_stride_h = 0);
+
+/// Graph-capturable GPU-grouped Routed MoE Down -> FP32 [rr, n_embd] scattered via PolyMoeGroups::ent_slot.
+bool hip_f16_wmma_moe_card_down(int d_type, const void* const* table, size_t down_off,
+                                int n_embd, int n_ff, const void* x_f16,
+                                const void* grp_buf, int max_groups, int n_tok,
+                                float* out_f32, void* stream);
+
 /// Weighted MoE combine reading FP16 dx_f16 [n_tok, n_used, n_embd] -> FP32 out [n_tok, n_embd].
 /// If sh_gate != nullptr, fuses out[t] = out[t] * sigmoid(sh_gate[t]) + sum_k w_k * dx_k.
 void hip_moe_sum_f16(const void* dx_f16, const float* weights, float* out,
@@ -94,7 +108,7 @@ bool hip_f16_wmma_attn_qkv_norm_rope(const void* wq, const void* wk, const void*
                                      float* q_out, float* qg_out, void* k_cache, void* v_cache,
                                      int n_head, int n_kv, int K, int rows,
                                      int64_t pos, float theta_scale, float rms_eps,
-                                     void* stream, int x_stride_h = 0, bool skip_gate = false);
+                                     void* stream, int x_stride_h = 0, bool skip_gate = false, int ty = 8);
 
 /// Native BF16 WMMA GEMM on gfx11 (no FP16 downcast!): Y[rows, ldy] = scale * (X_bf16[rows, K] @ W_bf16[n_out, K]^T).
 /// Replaces hip_wmma_gemm_128x128_bk64<bf16> with compact-LDS 2-blk/WGP tiles (router, idx_q, idx_k, PLE).
@@ -109,14 +123,22 @@ struct HipQ8Many {
     const void* w[6];
     float* y[6];
     int n_out[6];
+    int ty[6] = {8, 8, 8, 8, 8, 8};
     int count = 0;
 };
 
 bool hip_q8_mmvq_ahead(const void* W, const void* x_q8_1, float* Y,
-                       int n_in, int n_out, int rows, void* stream);
+                       int n_in, int n_out, int rows, void* stream, int ty = 8);
 
 bool hip_q8_mmvq_many_ahead(const HipQ8Many& many, const void* x_q8_1,
                             int n_in, int rows, void* stream);
+
+/// Fused SharedExpert Gate + Up (Q8_0 or Q8_PLANES) + SwiGLU + clamp -> Q8_1 (rows = 1..16).
+/// Eliminates g_/u_ DRAM round-trips and the separate q4_swiglu_clamp_q8_1 launch.
+bool hip_q8_shexp_gu_swiglu_q8(int ty_gate, const void* W_gate,
+                               int ty_up, const void* W_up,
+                               const void* x_q8_1, void* out_q8_1,
+                               int n_in, int n_ff, int rows, float clamp_limit, void* stream);
 
 // ---- RDNA3 / RDNA3.5 (gfx11) Q6_K LM Head GEMV (n=1..2) & INT8 WMMA (n=3..64) (STRATA_POLY_HIP_Q6K_HEAD) ----
 struct Likeliest;

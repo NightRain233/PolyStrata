@@ -48369,6 +48369,45 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_HIP_GDN_1LAUNCH",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cu",
+     "line": 7664,
+     "backend": "hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/qwen4.cu",
+     "line": 7850,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "poly",
+   "note": "0: disable single-launch AMD HIP Wave32 GDN decode kernel (default ON on gfx11).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_HIP_GDN_Z_OVERLAP",
    "backends": [
     "cuda-hip"
@@ -48435,6 +48474,72 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_HIP_HC_FUSED",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cu",
+     "line": 13581,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "poly",
+   "note": "0: disable fused AMD HIP Wave32 Qwen4 Hyper-Connections mix kernel (default ON on gfx11).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_HIP_HC_FUSED_MAX_ROWS",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cu",
+     "line": 14094,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "64",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "poly",
+   "note": "Max row count (1..64, default 64) handled by fused AMD HIP Wave32 Qwen4 HC mix kernel.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_HIP_I8_K128",
    "backends": [
     "hip"
@@ -48467,6 +48572,39 @@
    "status": "rollback",
    "owner": "hip/poly",
    "note": "AMD HIP Wave32 K=128 INT8 grouped GEMM and GR up+gate+mean fast path (default ON on HIP; =0 rolls back to stock gemm_iq_i8_grouped).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_HIP_K2048_RPW",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/mmq_hip_f16_wmma.cu",
+     "line": 4929,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "poly",
+   "note": "Override rows-per-warp in AMD HIP K=2048 coalesced Q8 GEMV kernel.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -48673,6 +48811,105 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_HIP_Q8_PLANES",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/prefill_q8_gemm.cu",
+     "line": 120,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "1: opt-in in-place planar Q8_0 repacking for Qwen4 dense weights on AMD HIP (default OFF).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_HIP_Q8_WMMA_MIN_ROWS",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/mmq_hip_f16_wmma.cu",
+     "line": 4924,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "9",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "hip/poly",
+   "note": "Minimum batch rows to engage Wave32 INT8 WMMA Q8_0/Q8_PLANES GEMM on AMD HIP (default 9; 0 disables WMMA and falls back to scalar DP4A MMVQ).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_HIP_QSA_MQ",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cu",
+     "line": 2350,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "hip/poly",
+   "note": "AMD HIP Wave32 multi-query FP16 WMMA QSA attention mode (0: off, 1: multi-slot SEG only [default], 2: SEG and single-slot).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_HIP_QSA_PACKED",
    "backends": [
     "cuda-hip",
@@ -48721,6 +48958,39 @@
    "status": "rollback",
    "owner": "hip/poly",
    "note": "AMD HIP 4-query x 8-head packed FP16 WMMA sparse QSA and dense causal prompt attention (default ON on HIP; =0 rolls back to standard QSA/rocBLAS).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_HIP_QSA_TILED",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cu",
+     "line": 2321,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "poly",
+   "note": "0: disable tiled AMD HIP Wave32 QSA attention kernel (default ON on gfx11).",
    "retire_after": "",
    "retired_in": ""
   },

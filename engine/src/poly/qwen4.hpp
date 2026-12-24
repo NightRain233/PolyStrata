@@ -385,6 +385,9 @@ protected:
                (whole_rec_ || step_parallel_wave_active(n)) && !mtp_chain_rec_ && !bell_ && all_cached() &&
                !opt_.dump && !basinkv_on() && snap_bits_ == 0 && !gelu_ && !(situ_beta_ > 0.f) &&
                sh_fo_ != nullptr && sg_ != nullptr && n >= 1 && n <= 31;
+#elif defined(STRATA_USE_HIP)
+        return whole_rec_ && !mtp_chain_rec_ && !bell_ && !rows_of_ && !opt_.dump && n >= 1 &&
+               n < moe_stage_min_rows();
 #else
         return whole_rec_ && !mtp_chain_rec_ && !bell_ && !rows_of_ && !opt_.dump && n >= 1 && n <= 31;
 #endif
@@ -981,6 +984,9 @@ private:
     uint16_t* gr_wup_ = nullptr;    ///< ... the up projection in BF16 (dequant_bf16 a call)
     float *gr_one_rs_ = nullptr, *gr_one_w_ = nullptr;   ///< ones, for gr_up_fused() after --hc-fp8's norm
     unsigned* gr_q8_cnt_ = nullptr;
+    unsigned* hip_gdn_pair_cnt_ = nullptr;
+    int hip_routed_layer_ = -1;
+    int hip_routed_rows_ = 0;
     void* gr_lo_q8_ = nullptr;
     float *gr_fused_part_ = nullptr, *gr_fused_ssg_ = nullptr;
     float* hc_fp8_part_ = nullptr;
@@ -1440,8 +1446,12 @@ private:
     uint32_t dense_type_ = 0;
     bool dense_requant_head_ = false;
 
-    // Native multi-concurrency Batched DFlash2 & multi-slot RO verify (CUDA; 0 env vars)
+    // Native multi-concurrency Batched DFlash2 & multi-slot RO verify (CUDA/HIP; 0 env vars)
+#if defined(STRATA_USE_HIP)
+    static constexpr int kBatchRoMaxRows = 64;   ///< HIP all-cached whole-step graph supports up to 64 rows
+#else
     static constexpr int kBatchRoMaxRows = 31;   ///< strictly < kStageRows (32) for whole-step CUDA graph capture
+#endif
     bool batch_df2_on_ = false;
     float* batch_gdn_ro_buf_ = nullptr;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)

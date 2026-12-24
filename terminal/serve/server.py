@@ -6552,7 +6552,6 @@ class StrataEngine:
                                  and getattr(self, "ctl_waiters", 0) == 0
                                  and tok_inflight == 0)
                         if alone and co_wait_on and COALESCE_WAIT_MS > 0:
-                            already_waited_co = True
                             co_until = time.monotonic() + COALESCE_WAIT_MS / 1000.0
                             while (not any(self.slot_busy) and self.waiting == 0
                                    and not getattr(self, "wait_lens", ())
@@ -6563,10 +6562,14 @@ class StrataEngine:
                                 if rem_co <= 0:
                                     break
                                 self.slot_cv.wait(timeout=rem_co)
-                            alone = (not any(self.slot_busy) and self.waiting == 0
-                                     and not getattr(self, "wait_lens", ())
-                                     and getattr(self, "ctl_waiters", 0) == 0
-                                     and self._tokenizing_active_locked() == 0)
+                            queued_peer = (any(self.slot_busy) or self.waiting > 0
+                                           or bool(getattr(self, "wait_lens", ()))
+                                           or getattr(self, "ctl_waiters", 0) > 0)
+                            alone = not queued_peer and self._tokenizing_active_locked() == 0
+                            # Skip _coalesce's burst sleep when a peer is already queued (avoid double-sleep) or
+                            # the full wait elapsed. When woken early solely because a peer started tokenizing
+                            # (nothing queued yet), keep _coalesce's burst wait so the rest of the burst can gather.
+                            already_waited_co = queued_peer or (time.monotonic() >= co_until)
                     if cancel.is_set():
                         return
                 else:

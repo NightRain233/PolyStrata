@@ -1451,6 +1451,12 @@ int main(int argc, char** argv) {
         test_f16_wmma_dense(512, 2048, 137, 0);
         test_f16_wmma_dense(2048, 4096, 265, 13);
         test_f16_wmma_dense(6144, 2048, 300, 0);
+        // Small-batch BN=16 (<32x16>, <64x16>, <128x16>) coverage for rows = 9..16
+        test_f16_wmma_dense(2048, 4096, 9, 0);
+        test_f16_wmma_dense(2048, 2048, 16, 0);
+        test_f16_wmma_dense(4096, 2048, 12, 0);
+        test_f16_wmma_dense(8192, 2048, 16, 0);
+        test_f16_wmma_dense(131, 192, 11, 0);
         // Non-divisible n_out / rows / K tails, including small-batch rows < 96 (<128x64> tile)
         test_f16_wmma_dense(131, 192, 37, 0);
         test_f16_wmma_dense(523, 2048, 113, 5);
@@ -1862,9 +1868,13 @@ int main(int argc, char** argv) {
             test_q8_gemv(1024, 517, 131, 15); // w32 MAX_T=16 partial rows + non-divisible n_out
             test_q8_gemv(2048, 6144, 512, 1);
             test_q8_gemv(2048, 6144, 512, 4);
+            test_q8_gemv(2048, 6144, 512, 8);
+            test_q8_gemv(2048, 6144, 512, 12);
+            test_q8_gemv(2048, 6144, 512, 16);
             test_q8_gemv(4096, 2048, 512, 1);
             test_q8_gemv(4096, 2048, 512, 8);
             test_q8_gemv(4096, 2048, 512, 13);
+            test_q8_gemv(4096, 2048, 512, 16);
 
             // Direct single-matrix hip_q8_mmvq_ahead + 3-matrix non-divisible many_ahead checks
             struct Q8Case { int K, n_out, rows; };
@@ -1932,6 +1942,46 @@ int main(int argc, char** argv) {
                 (void) cudaFree(d_x); (void) cudaFree(d_xq);
                 (void) cudaFree(d_r0); (void) cudaFree(d_r1); (void) cudaFree(d_r2);
                 (void) cudaFree(d_g0); (void) cudaFree(d_g1); (void) cudaFree(d_g2);
+            }
+            // Identical-row bitwise invariance check for hip_q8_wmma_w32_lds_kernel
+            // (rows=9,12,16 [TILES=1], 18,24,32 [TILES=2], 48 [TILES=2 grid.y=2] x 50 iters, plus cross-batch parity!)
+            std::mt19937 rng_inv(777);
+            {
+                const int K = 2048, n_out = 6144;
+                size_t rb = 0;
+                uint8_t* d_w = d_up(make_quant_mat(8, n_out, K, rng_inv, rb));
+                auto row0 = make_randn(K, rng_inv, 0.5f);
+                std::vector<float> ref_row0;
+                for (int rows : {9, 12, 16, 18, 24, 32, 48}) {
+                    std::vector<float> hx((size_t) rows * K);
+                    for (int r = 0; r < rows; ++r) std::memcpy(hx.data() + (size_t) r * K, row0.data(), (size_t) K * 4u);
+                    float* d_x = d_up(hx);
+                    void* d_xq = d_alloc<uint8_t>((size_t) rows * strata::kernels::native_q8_1_bytes(K));
+                    strata::kernels::native_quantize_q8_1(d_x, d_xq, K * rows, 1, st);
+                    float* d_y = d_alloc<float>((size_t) rows * n_out);
+                    HipQ8Many hm{};
+                    hm.count = 1; hm.w[0] = d_w; hm.y[0] = d_y; hm.n_out[0] = n_out; hm.ty[0] = 8;
+                    int bit_diffs = 0;
+                    for (int it = 0; it < 50; ++it) {
+                        if (!hip_q8_mmvq_many_ahead(hm, d_xq, K, rows, st)) fail("row-inv hip_q8_mmvq_many_ahead failed");
+                        ck(cudaStreamSynchronize(st), "row-inv sync");
+                        auto hy = d_dn(d_y, (size_t) rows * n_out);
+                        if (ref_row0.empty()) ref_row0.assign(hy.begin(), hy.begin() + n_out);
+                        for (int r = 0; r < rows; ++r) {
+                            for (int c = 0; c < n_out; ++c) {
+                                if (std::memcmp(&ref_row0[c], &hy[(size_t) r * n_out + c], 4) != 0) ++bit_diffs;
+                            }
+                        }
+                    }
+                    if (bit_diffs != 0) {
+                        std::fprintf(stderr, "FAIL hip_q8_wmma row-invariance rows=%d: bit_diffs=%d\n", rows, bit_diffs);
+                        fail("hip_q8_wmma row-invariance failed");
+                    }
+                    std::printf("PASS hip_q8_wmma row-invariance K=%d n_out=%d rows=%d (50 iters): bit_diffs=0\n",
+                                K, n_out, rows);
+                    (void) cudaFree(d_x); (void) cudaFree(d_xq); (void) cudaFree(d_y);
+                }
+                (void) cudaFree(d_w);
             }
         } else {
             std::printf("SKIP: gfx11-only hip_q8_mmvq checks\n");
@@ -2372,7 +2422,11 @@ int main(int argc, char** argv) {
                     const Stats e0 = cmp(got0, ref0);
                     const std::vector<float> rs0(ref_single0.begin(), ref_single0.begin() + (size_t) rows * tc.n0);
                     const Stats b0 = cmp(got0, rs0);
-                    if (e0.nans > 0 || e0.l2_rel > 1e-5 || b0.max_abs > 0.0f) {
+                    const bool allow_wmma_order = (rows >= 9 && (tc.K % 256 == 0) && (tc.n0 % 16 == 0) &&
+                                                   (tc.n1 % 16 == 0) && (tc.n0 + tc.n1 >= 1024));
+                    const bool bad0 = e0.nans > 0 || e0.l2_rel > 1e-5 ||
+                                      (allow_wmma_order ? (b0.l2_rel > 1e-6 || b0.max_abs > 1e-5f) : (b0.max_abs > 0.0f));
+                    if (bad0) {
                         std::fprintf(stderr, "FAIL hip_q8_mmvq_many_ahead K=%d n0=%d rows=%d: max=%.3e l2=%.3e vs_r1=%.3e\n",
                                      tc.K, tc.n0, rows, e0.max_abs, e0.l2_rel, b0.max_abs);
                         any_q8_fail = true;
@@ -2383,7 +2437,10 @@ int main(int argc, char** argv) {
                         const Stats e1 = cmp(got1, ref1);
                         const std::vector<float> rs1(ref_single1.begin(), ref_single1.begin() + (size_t) rows * tc.n1);
                         const Stats b1 = cmp(got1, rs1);
-                        if (e1.nans > 0 || e1.l2_rel > 1e-5 || b1.max_abs > 0.0f) {
+                        const bool bad1 = e1.nans > 0 || e1.l2_rel > 1e-5 ||
+                                          (allow_wmma_order ? (b1.l2_rel > 1e-6 || b1.max_abs > 1e-5f)
+                                                            : (b1.max_abs > 0.0f));
+                        if (bad1) {
                             std::fprintf(stderr, "FAIL hip_q8_mmvq_many_ahead(1) K=%d n1=%d rows=%d: max=%.3e l2=%.3e vs_r1=%.3e\n",
                                          tc.K, tc.n1, rows, e1.max_abs, e1.l2_rel, b1.max_abs);
                             any_q8_fail = true;
@@ -2429,6 +2486,596 @@ int main(int argc, char** argv) {
                 (void) cudaFree(d_x); (void) cudaFree(d_ref); (void) cudaFree(d_got);
             }
             (void) cudaFree(d_head); (void) cudaFree(d_copy); (void) cudaFree(d_scr);
+        }
+
+        // ---- 1-Launch Cooperative HIP Wave32 Fused HC Mixer parity test (combine modes 0,1,2; rows 1,2,4,8) ----
+        if (q4_hip_hc_mix_fused_enabled()) {
+            constexpr int E = 2048, HC = 4, LR = 256, HD = E * HC, NOUT = LR + HC, NU = 8;
+            constexpr float EPS = 1e-6f;
+            size_t rb_d = 0, rb_u = 0;
+            uint8_t* d_wd = d_up(make_quant_mat(8, NOUT, HD, rng, rb_d));
+            uint8_t* d_wu = d_up(make_quant_mat(8, HD, LR, rng, rb_u));
+            float* d_wn = d_up(make_randn(HD, rng, 0.5f));
+            unsigned* d_cnt_ref = d_alloc<unsigned>(64);
+            unsigned* d_cnt_fus = d_alloc<unsigned>(64);
+            ck(cudaMemset(d_cnt_ref, 0, 64 * sizeof(unsigned)), "zero cnt_ref");
+            ck(cudaMemset(d_cnt_fus, 0, 64 * sizeof(unsigned)), "zero cnt_fus");
+
+            for (int cm : {0, 1, 2}) {
+                for (int rows : {1, 2, 4, 8, 12, 18, 24, 32, 64}) {
+                    auto h_r0 = make_randn((size_t) rows * HD, rng, 0.5f);
+                    auto h_bo = make_randn((size_t) rows * E, rng, 0.4f);
+                    auto h_pinj = make_randn((size_t) rows * HC, rng, 0.5f);
+                    auto h_fo = make_randn((size_t) rows * E, rng, 0.3f);
+                    auto h_sg = make_randn(rows, rng, 0.5f);
+                    auto h_md = make_randn((size_t) rows * NU * E, rng, 0.25f);
+                    auto h_mw = make_randn((size_t) rows * NU, rng, 0.2f);
+                    std::vector<int32_t> h_ids((size_t) rows * NU, 0);
+                    for (size_t i = 0; i < h_ids.size(); ++i) h_ids[i] = (int32_t) (i % 16);
+
+                    float* d_r_ref = d_up(h_r0);
+                    float* d_r_fus = d_up(h_r0);
+                    float* d_bo = d_up(h_bo);
+                    float* d_pinj = d_up(h_pinj);
+                    float* d_fo = d_up(h_fo);
+                    float* d_sg = d_up(h_sg);
+                    float* d_md = d_up(h_md);
+                    float* d_mw = d_up(h_mw);
+                    int32_t* d_ids = d_up(h_ids);
+
+                    float* d_xn_ref = d_alloc<float>((size_t) rows * HD);
+                    float* d_xn_fus = d_alloc<float>((size_t) rows * HD);
+                    const size_t xq_hd_b = (size_t) rows * (HD / 32) * 36u;
+                    const size_t xq_e_b  = (size_t) rows * (E / 32) * 36u;
+                    const size_t xq_lr_b = (size_t) rows * (LR / 32) * 36u;
+                    uint8_t* d_xq_ref = d_alloc<uint8_t>(xq_hd_b);
+                    uint8_t* d_xq_fus = d_alloc<uint8_t>(xq_hd_b);
+                    float* d_lo_ref = d_alloc<float>((size_t) rows * LR);
+                    uint8_t* d_loq_ref = d_alloc<uint8_t>(xq_lr_b);
+                    float* d_part = d_alloc<float>((size_t) rows * HD);
+                    float* d_mix_ref = d_alloc<float>((size_t) rows * E);
+                    float* d_mix_fus = d_alloc<float>((size_t) rows * E);
+                    uint8_t* d_mxq_ref = d_alloc<uint8_t>(xq_e_b);
+                    uint8_t* d_mxq_fus = d_alloc<uint8_t>(xq_e_b);
+                    float* d_inj_ref = d_alloc<float>((size_t) rows * HC);
+                    float* d_inj_fus = d_alloc<float>((size_t) rows * HC);
+
+                    // Reference 3-kernel path (chunked by 8 for rows > 8 to match q4_gr_down_silu_quant's <= 8 limit)
+                    if (cm == 0) {
+                        q4_gr_norm_quant(d_r_ref, d_wn, d_xn_ref, d_xq_ref, E, HC, rows, EPS, st);
+                    } else if (cm == 1) {
+                        q4_gr_write_norm_quant(d_r_ref, d_bo, d_pinj, d_wn, d_xn_ref, d_xq_ref, E, HC, rows, EPS, st);
+                    } else {
+                        q4_moe_combine_gr_write_norm_quant(d_r_ref, d_fo, d_sg, d_md, d_mw, nullptr, d_ids,
+                                                           d_pinj, d_wn, d_xn_ref, d_xq_ref, E, NU, HC, rows, EPS, st);
+                    }
+                    for (int r0 = 0; r0 < rows; r0 += 8) {
+                        const int rc = std::min(8, rows - r0);
+                        if (!q4_gr_down_silu_quant(8, d_wd, d_xq_ref + (size_t) r0 * (HD / 32) * 36u, nullptr,
+                                                   d_lo_ref + (size_t) r0 * LR, d_loq_ref + (size_t) r0 * (LR / 32) * 36u,
+                                                   d_inj_ref + (size_t) r0 * HC, d_cnt_ref,
+                                                   HD, LR, HC, true, rc, st))
+                            fail("ref q4_gr_down_silu_quant failed");
+                        if (!q4_gr_up_gate_mean_quant(8, d_wu, d_loq_ref + (size_t) r0 * (LR / 32) * 36u,
+                                                      d_lo_ref + (size_t) r0 * LR, d_xn_ref + (size_t) r0 * HD,
+                                                      d_mix_ref + (size_t) r0 * E, d_mxq_ref + (size_t) r0 * (E / 32) * 36u,
+                                                      d_cnt_ref, E, HC, LR, rc, st))
+                            fail("ref q4_gr_up_gate_mean_quant failed");
+                    }
+
+                    // 1-launch fused HIP HC mixer (run twice back-to-back to also test counter self-reset!)
+                    bool ok = q4_hip_hc_mix_fused(cm, d_wd, true, d_wu, d_wn, d_r_fus, d_bo, d_pinj,
+                                                  d_fo, d_sg, d_md, d_mw, nullptr, d_ids, NU,
+                                                  d_xn_fus, d_xq_fus, d_part, d_mix_fus, d_mxq_fus, d_inj_fus,
+                                                  d_cnt_fus + 4, E, HC, LR, rows, EPS, st);
+                    if (!ok) fail("q4_hip_hc_mix_fused returned false");
+                    // Second call (with cm=0 on same state) tests sync_st self-reset!
+                    if (cm == 0) {
+                        ok = q4_hip_hc_mix_fused(0, d_wd, true, d_wu, d_wn, d_r_fus, nullptr, nullptr,
+                                                 nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0,
+                                                 d_xn_fus, d_xq_fus, d_part, d_mix_fus, d_mxq_fus, d_inj_fus,
+                                                 d_cnt_fus + 4, E, HC, LR, rows, EPS, st);
+                        if (!ok) fail("q4_hip_hc_mix_fused 2nd call failed");
+                    }
+                    ck(cudaStreamSynchronize(st), "hc mix fused sync");
+
+                    auto hr0 = d_dn(d_r_ref, (size_t) rows * HD), hr1 = d_dn(d_r_fus, (size_t) rows * HD);
+                    auto hm0 = d_dn(d_mix_ref, (size_t) rows * E), hm1 = d_dn(d_mix_fus, (size_t) rows * E);
+                    auto hi0 = d_dn(d_inj_ref, (size_t) rows * HC), hi1 = d_dn(d_inj_fus, (size_t) rows * HC);
+                    auto hq0 = d_dn(d_mxq_ref, xq_e_b), hq1 = d_dn(d_mxq_fus, xq_e_b);
+                    auto hcnt = d_dn(d_cnt_fus + 4, 4);
+                    float max_r = 0.f, max_m = 0.f, max_i = 0.f;
+                    for (size_t i = 0; i < hr0.size(); ++i) max_r = std::max(max_r, std::fabs(hr0[i] - hr1[i]));
+                    for (size_t i = 0; i < hm0.size(); ++i) max_m = std::max(max_m, std::fabs(hm0[i] - hm1[i]));
+                    for (size_t i = 0; i < hi0.size(); ++i) max_i = std::max(max_i, std::fabs(hi0[i] - hi1[i]));
+                    int q_diffs = 0;
+                    for (size_t i = 0; i < hq0.size(); ++i) if (hq0[i] != hq1[i]) ++q_diffs;
+                    if (hcnt[0] != 0 || hcnt[1] != 0 || hcnt[2] != 0 || hcnt[3] != 0)
+                        fail("q4_hip_hc_mix_fused sync_st not zeroed");
+                    if (max_r > 1e-5f || max_m > 1e-4f || max_i > 1e-4f) {
+                        std::fprintf(stderr, "FAIL q4_hip_hc_mix_fused cm=%d rows=%d: max_r=%.2e max_m=%.2e max_i=%.2e q_diffs=%d\n",
+                                     cm, rows, max_r, max_m, max_i, q_diffs);
+                        fail("q4_hip_hc_mix_fused numerical mismatch");
+                    }
+                    std::printf("PASS q4_hip_hc_mix_fused cm=%d rows=%d: max_r=%.2e max_m=%.2e max_i=%.2e q_diffs=%d/%zu\n",
+                                cm, rows, max_r, max_m, max_i, q_diffs, hq0.size());
+
+                    (void) cudaFree(d_r_ref); (void) cudaFree(d_r_fus); (void) cudaFree(d_bo); (void) cudaFree(d_pinj);
+                    (void) cudaFree(d_fo); (void) cudaFree(d_sg); (void) cudaFree(d_md); (void) cudaFree(d_mw);
+                    (void) cudaFree(d_ids); (void) cudaFree(d_xn_ref); (void) cudaFree(d_xn_fus);
+                    (void) cudaFree(d_xq_ref); (void) cudaFree(d_xq_fus); (void) cudaFree(d_lo_ref);
+                    (void) cudaFree(d_loq_ref); (void) cudaFree(d_part); (void) cudaFree(d_mix_ref);
+                    (void) cudaFree(d_mix_fus); (void) cudaFree(d_mxq_ref); (void) cudaFree(d_mxq_fus);
+                    (void) cudaFree(d_inj_ref); (void) cudaFree(d_inj_fus);
+                }
+            }
+            (void) cudaFree(d_wd); (void) cudaFree(d_wu); (void) cudaFree(d_wn);
+            (void) cudaFree(d_cnt_ref); (void) cudaFree(d_cnt_fus);
+        }
+
+        // GDN 1-launch vs 2-launch exact parity (both rows=1 and rows=2..8, small & full head counts).
+        for (int kh : {1, 2, 16}) {
+            const int vh = 2 * kh;
+            const int sd = 128;
+            const int conv_dim = (2 * kh + vh) * sd;
+            const int d_inner = vh * sd;
+            const int qg_stride = conv_dim + d_inner;
+            for (int rows : {1, 4, 5}) {
+                std::mt19937 rng(4242 + kh * 100 + rows);
+                auto h_qg = make_randn((size_t) rows * qg_stride, rng, 0.5f);
+                auto h_ba = make_randn((size_t) rows * 2 * vh, rng, 0.5f);
+                auto h_cw = make_randn((size_t) conv_dim * 4, rng, 0.3f);
+                auto h_past = make_randn((size_t) conv_dim * 3, rng, 0.3f);
+                auto h_dt = make_randn((size_t) vh, rng, 0.2f);
+                auto h_a = make_randn((size_t) vh, rng, 0.2f);
+                for (float& x : h_a) x = -std::fabs(x) - 0.1f;
+                auto h_st = make_randn((size_t) vh * sd * sd, rng, 0.2f);
+                auto h_on = make_randn((size_t) sd, rng, 0.5f);
+                for (float& x : h_on) x = 1.0f + 0.1f * x;
+
+                float* d_qg = d_up(h_qg);
+                float* d_ba = d_up(h_ba);
+                float* d_cw = d_up(h_cw);
+                float* d_dt = d_up(h_dt);
+                float* d_a = d_up(h_a);
+                float* d_on = d_up(h_on);
+
+                float* d_past0 = d_up(h_past);
+                float* d_past1 = d_up(h_past);
+                float* d_st0 = d_up(h_st);
+                float* d_st1 = d_up(h_st);
+                float* d_qkv = d_alloc<float>((size_t) rows * conv_dim);
+                float* d_alp = d_alloc<float>((size_t) rows * vh);
+                float* d_bet = d_alloc<float>((size_t) rows * vh);
+                float* d_out0 = d_alloc<float>((size_t) rows * d_inner);
+                float* d_out1 = d_alloc<float>((size_t) rows * d_inner);
+                const size_t xqb = (size_t) rows * (size_t) (d_inner / 32) * 36u;
+                uint8_t* d_xq0 = d_alloc<uint8_t>(xqb);
+                uint8_t* d_xq1 = d_alloc<uint8_t>(xqb);
+                unsigned* d_pc = d_alloc<unsigned>(16);
+                ck(cudaMemset(d_pc, 0, 16 * sizeof(unsigned)), "zero pc");
+
+                // Ref: pair_cnt = nullptr -> 2-launch path
+                q4_gdn_decode_fused(d_qg, d_ba, d_cw, d_past0, d_qkv, d_alp, d_bet, d_dt, d_a, d_st0, d_on,
+                                    d_out0, d_xq0, sd, vh, kh, rows, 1e-6f, st,
+                                    nullptr, nullptr, 0, 0, 0, nullptr, nullptr);
+                // Test: pair_cnt = d_pc -> 1-launch path
+                q4_gdn_decode_fused(d_qg, d_ba, d_cw, d_past1, d_qkv, d_alp, d_bet, d_dt, d_a, d_st1, d_on,
+                                    d_out1, d_xq1, sd, vh, kh, rows, 1e-6f, st,
+                                    nullptr, nullptr, 0, 0, 0, nullptr, d_pc);
+                ck(cudaStreamSynchronize(st), "gdn 1l sync");
+
+                auto o0 = d_dn(d_out0, (size_t) rows * d_inner), o1 = d_dn(d_out1, (size_t) rows * d_inner);
+                auto s0 = d_dn(d_st0, (size_t) vh * sd * sd), s1 = d_dn(d_st1, (size_t) vh * sd * sd);
+                auto p0 = d_dn(d_past0, (size_t) conv_dim * 3), p1 = d_dn(d_past1, (size_t) conv_dim * 3);
+                auto q0 = d_dn(d_xq0, xqb), q1 = d_dn(d_xq1, xqb);
+                float mo = 0.f, ms = 0.f, mp = 0.f;
+                for (size_t i = 0; i < o0.size(); ++i) mo = std::max(mo, std::fabs(o0[i] - o1[i]));
+                for (size_t i = 0; i < s0.size(); ++i) ms = std::max(ms, std::fabs(s0[i] - s1[i]));
+                for (size_t i = 0; i < p0.size(); ++i) mp = std::max(mp, std::fabs(p0[i] - p1[i]));
+                int qd = 0;
+                for (size_t i = 0; i < q0.size(); ++i) if (q0[i] != q1[i]) ++qd;
+                if (mo > 0.f || ms > 0.f || mp > 0.f || qd != 0) {
+                    std::fprintf(stderr, "FAIL q4_hip_gdn_decode_1launch kh=%d rows=%d: max_out=%.3e max_st=%.3e max_past=%.3e q_diffs=%d/%zu\n",
+                                 kh, rows, mo, ms, mp, qd, q0.size());
+                    fail("q4_hip_gdn_decode_1launch mismatch");
+                }
+                std::printf("PASS q4_hip_gdn_decode_1launch kh=%d rows=%d: max_out=%.3e max_st=%.3e max_past=%.3e q_diffs=%d/%zu\n",
+                            kh, rows, mo, ms, mp, qd, q0.size());
+
+                (void) cudaFree(d_qg); (void) cudaFree(d_ba); (void) cudaFree(d_cw); (void) cudaFree(d_dt);
+                (void) cudaFree(d_a); (void) cudaFree(d_on); (void) cudaFree(d_past0); (void) cudaFree(d_past1);
+                (void) cudaFree(d_st0); (void) cudaFree(d_st1); (void) cudaFree(d_qkv); (void) cudaFree(d_alp);
+                (void) cudaFree(d_bet); (void) cudaFree(d_out0); (void) cudaFree(d_out1);
+                (void) cudaFree(d_xq0); (void) cudaFree(d_xq1); (void) cudaFree(d_pc);
+            }
+        }
+
+        // Multi-segment RO GDN verify + non-temporal commit_segs vs direct fused_seqs (0-ULP bit-exact!)
+        {
+            constexpr int kh = 4, vh = 8, sd = 128;
+            constexpr int conv_dim = (2 * kh + vh) * sd;
+            constexpr int d_inner = vh * sd;
+            constexpr int qg_stride = conv_dim + d_inner;
+            constexpr int n_segs = 4;
+            const int seg_rows[n_segs] = {2, 3, 2, 1};
+            const int seg_keep[n_segs] = {2, 2, 1, 1};
+            int total_rows = 0;
+            int first[n_segs] = {};
+            for (int i = 0; i < n_segs; ++i) {
+                first[i] = total_rows;
+                total_rows += seg_rows[i];
+            }
+            std::mt19937 rng(9911);
+            auto h_qg = make_randn((size_t) total_rows * qg_stride, rng, 0.5f);
+            auto h_ba = make_randn((size_t) total_rows * 2 * vh, rng, 0.5f);
+            auto h_cw = make_randn((size_t) conv_dim * 4, rng, 0.3f);
+            auto h_dt = make_randn((size_t) vh, rng, 0.2f);
+            auto h_a = make_randn((size_t) vh, rng, 0.2f);
+            for (float& x : h_a) x = -std::fabs(x) - 0.1f;
+            auto h_on = make_randn((size_t) sd, rng, 0.5f);
+            for (float& x : h_on) x = 1.0f + 0.1f * x;
+
+            float* d_qg = d_up(h_qg);
+            float* d_ba = d_up(h_ba);
+            float* d_cw = d_up(h_cw);
+            float* d_dt = d_up(h_dt);
+            float* d_a = d_up(h_a);
+            float* d_on = d_up(h_on);
+
+            const size_t past_f = (size_t) conv_dim * 3;
+            const size_t st_f = (size_t) vh * sd * sd;
+            const size_t slot_f = past_f + st_f;
+            std::vector<float*> d_slot_ref(n_segs), d_slot_ro(n_segs);
+            Q4GdnSegs segs_ref{}, segs_ro{};
+            segs_ref.n_segs = n_segs;
+            segs_ro.n_segs = n_segs;
+            Q4BatchCommitSegs csegs{};
+            csegs.n_segs = n_segs;
+            for (int i = 0; i < n_segs; ++i) {
+                auto h_slot = make_randn(slot_f, rng, 0.25f);
+                d_slot_ref[i] = d_up(h_slot);
+                d_slot_ro[i] = d_up(h_slot);
+                segs_ref.first[i] = first[i];
+                segs_ref.rows[i] = seg_keep[i];
+                segs_ref.past[i] = d_slot_ref[i];
+                segs_ref.state[i] = d_slot_ref[i] + past_f;
+                segs_ro.first[i] = first[i];
+                segs_ro.rows[i] = seg_rows[i];
+                segs_ro.past[i] = d_slot_ro[i];
+                segs_ro.state[i] = d_slot_ro[i] + past_f;
+                csegs.first[i] = first[i];
+                csegs.keep[i] = seg_keep[i];
+                csegs.state_base[i] = d_slot_ro[i];
+            }
+            float* d_raw = d_alloc<float>((size_t) total_rows * conv_dim);
+            float* d_qkv = d_alloc<float>((size_t) total_rows * conv_dim);
+            float* d_alp = d_alloc<float>((size_t) total_rows * vh);
+            float* d_bet = d_alloc<float>((size_t) total_rows * vh);
+            float* d_out_ref = d_alloc<float>((size_t) total_rows * d_inner);
+            float* d_out_ro = d_alloc<float>((size_t) total_rows * d_inner);
+            const size_t xqb = (size_t) total_rows * (size_t) (d_inner / 32) * 36u;
+            uint8_t* d_xq_ref = d_alloc<uint8_t>(xqb);
+            uint8_t* d_xq_ro = d_alloc<uint8_t>(xqb);
+            Q4BatchGdnRoLayer h_rl{};
+            h_rl.raw_qkv = d_raw; h_rl.qkv = d_qkv; h_rl.alpha = d_alp; h_rl.beta = d_bet;
+            h_rl.past_off = 0; h_rl.state_off = past_f;
+            Q4BatchGdnRoLayer* d_rl = d_alloc<Q4BatchGdnRoLayer>(1);
+            ck(cudaMemcpy(d_rl, &h_rl, sizeof(h_rl), cudaMemcpyHostToDevice), "rl up");
+
+            q4_gdn_decode_fused_seqs(d_qg, d_ba, d_cw, segs_ref, d_qkv, d_alp, d_bet, d_dt, d_a, d_on,
+                                     d_out_ref, d_xq_ref, sd, vh, kh, total_rows, 1e-6f, st);
+            q4_gdn_decode_fused_seqs_ro(d_qg, d_ba, d_cw, segs_ro, d_raw, d_qkv, d_alp, d_bet, d_dt, d_a, d_on,
+                                        d_out_ro, d_xq_ro, sd, vh, kh, total_rows, 1e-6f, st);
+            q4_gdn_commit_segs_all_layers(d_rl, 1, csegs, sd, vh, kh, st);
+            ck(cudaStreamSynchronize(st), "gdn ro commit sync");
+
+            float max_st = 0.f, max_out = 0.f;
+            for (int i = 0; i < n_segs; ++i) {
+                auto a = d_dn(d_slot_ref[i], slot_f), b = d_dn(d_slot_ro[i], slot_f);
+                for (size_t j = 0; j < slot_f; ++j) max_st = std::max(max_st, std::fabs(a[j] - b[j]));
+                auto oa = d_dn(d_out_ref + (size_t) first[i] * d_inner, (size_t) seg_keep[i] * d_inner);
+                auto ob = d_dn(d_out_ro + (size_t) first[i] * d_inner, (size_t) seg_keep[i] * d_inner);
+                for (size_t j = 0; j < oa.size(); ++j) max_out = std::max(max_out, std::fabs(oa[j] - ob[j]));
+            }
+            if (max_st > 0.f || max_out > 0.f) {
+                std::fprintf(stderr, "FAIL q4_gdn_ro_commit_segs: max_st=%.3e max_out=%.3e\n", max_st, max_out);
+                fail("q4_gdn_ro_commit_segs mismatch");
+            }
+            std::printf("PASS q4_gdn_ro_commit_segs (non-temporal 0-ULP): max_st=%.3e max_out=%.3e\n", max_st, max_out);
+            for (int i = 0; i < n_segs; ++i) { (void) cudaFree(d_slot_ref[i]); (void) cudaFree(d_slot_ro[i]); }
+            (void) cudaFree(d_qg); (void) cudaFree(d_ba); (void) cudaFree(d_cw); (void) cudaFree(d_dt);
+            (void) cudaFree(d_a); (void) cudaFree(d_on); (void) cudaFree(d_raw); (void) cudaFree(d_qkv);
+            (void) cudaFree(d_alp); (void) cudaFree(d_bet); (void) cudaFree(d_out_ref); (void) cudaFree(d_out_ro);
+            (void) cudaFree(d_xq_ref); (void) cudaFree(d_xq_ro); (void) cudaFree(d_rl);
+        }
+
+        // Small-M q4_qsa_score (rows=4, 8, 15) 0-ULP bit-exact parity vs rows=1 reference
+        for (int rows : {4, 8, 15}) {
+            constexpr int max_blocks = 256, idx_heads = 4, idx_dim = 128, idx_block = 64;
+            const int64_t pos = 8192;
+            std::mt19937 rng(7700 + rows);
+            auto h_q = make_randn((size_t) rows * idx_heads * idx_dim, rng, 0.5f);
+            auto h_p = make_randn((size_t) max_blocks * idx_dim, rng, 0.5f);
+            float* d_q = d_up(h_q);
+            float* d_p = d_up(h_p);
+            float* d_ref = d_alloc<float>((size_t) rows * max_blocks);
+            float* d_got = d_alloc<float>((size_t) rows * max_blocks);
+            q4_qsa_score_tiled(false);
+            q4_qsa_score(d_q, d_p, d_ref, max_blocks, max_blocks, idx_heads, idx_dim, idx_block, pos, rows, st);
+            q4_qsa_score_tiled(true);
+            q4_qsa_score(d_q, d_p, d_got, max_blocks, max_blocks, idx_heads, idx_dim, idx_block, pos, rows, st);
+            ck(cudaStreamSynchronize(st), "qsa score sync");
+            auto hr = d_dn(d_ref, (size_t) rows * max_blocks);
+            auto hg = d_dn(d_got, (size_t) rows * max_blocks);
+            float md = 0.f;
+            int diffs = 0;
+            for (size_t i = 0; i < hr.size(); ++i) {
+                if (std::isinf(hr[i]) && std::isinf(hg[i]) && ((hr[i] < 0) == (hg[i] < 0))) continue;
+                float d = std::fabs(hr[i] - hg[i]);
+                if (d > 0.f || std::isnan(d)) ++diffs;
+                md = std::max(md, d);
+            }
+            if (diffs > 0) {
+                std::fprintf(stderr, "FAIL q4_qsa_score_small_tiled rows=%d: diffs=%d max=%.3e\n", rows, diffs, md);
+                fail("q4_qsa_score_small_tiled mismatch");
+            }
+            std::printf("PASS q4_qsa_score_small_tiled rows=%d: 0-ULP exact (diffs=0)\n", rows);
+            (void) cudaFree(d_q); (void) cudaFree(d_p); (void) cudaFree(d_ref); (void) cudaFree(d_got);
+        }
+
+        // Multi-Query Shared-KV WMMA QSA Attention correctness + speed microbenchmark (Single & Multi-Seg!)
+        // Uses Qwen4-35B-A3B's ACTUAL QSA geometry: idx_block = 4, top_blocks = 512, sel_cap = 2051,
+        // scattered across kv_len = 8192 (with ~85% cross-query overlap & boundary crossings)!
+        {
+            constexpr int n_head = 16, n_kv = 2, dim = 256, idx_block = 4, top_blocks = 512;
+            constexpr int sel_cap = top_blocks * idx_block + (idx_block - 1);
+            const float scale = 1.0f / std::sqrt((float) dim);
+
+            // 1) Single-user sparse QSA (rows = 2, 4, 8, 16) with idx_block=4 scattered across 8192 tokens!
+            for (int rows : {2, 4, 8, 16}) {
+                constexpr int kv_len = 8192 + 32;
+                std::mt19937 rng(8800 + rows);
+                auto h_q = make_randn((size_t) rows * n_head * dim, rng, 0.35f);
+                auto h_qg = make_randn((size_t) rows * n_head * 2 * dim, rng, 0.35f);
+                auto h_kf = make_randn((size_t) kv_len * n_kv * dim, rng, 0.35f);
+                auto h_vf = make_randn((size_t) kv_len * n_kv * dim, rng, 0.35f);
+                std::vector<uint16_t> h_k(h_kf.size()), h_v(h_vf.size());
+                for (size_t i = 0; i < h_kf.size(); ++i) {
+                    h_k[i] = __half_as_ushort(__float2half(h_kf[i]));
+                    h_v[i] = __half_as_ushort(__float2half(h_vf[i]));
+                }
+                // Build realistic sorted 4-token block selections (idx_block=4, top_blocks=512) with ~85% overlap!
+                std::vector<int32_t> h_sel((size_t) rows * sel_cap, 0);
+                std::vector<int32_t> h_cnt(rows, 0);
+                for (int r = 0; r < rows; ++r) {
+                    const int pos = 8189 + r;  // crosses 8192 (= 2048*4) mid-window!
+                    const int nv = (pos + 1) / idx_block;
+                    const int ntl = (pos + 1) - nv * idx_block;
+                    std::vector<int> blks;
+                    blks.reserve(top_blocks);
+                    for (int k = 0; k < top_blocks; ++k) {
+                        int b = (k < 440) ? (k * 4 + (k % 3)) : (1760 + ((k - 440) * 3 + r * 2) % (nv - 1760));
+                        if (b >= nv) b = nv - 1 - (k % 8);
+                        blks.push_back(b);
+                    }
+                    std::sort(blks.begin(), blks.end());
+                    blks.erase(std::unique(blks.begin(), blks.end()), blks.end());
+                    while ((int) blks.size() < top_blocks) {
+                        for (int cand = 0; cand < nv && (int) blks.size() < top_blocks; ++cand) {
+                            if (!std::binary_search(blks.begin(), blks.end(), cand)) {
+                                blks.push_back(cand);
+                                std::sort(blks.begin(), blks.end());
+                            }
+                        }
+                    }
+                    int w = 0;
+                    for (int b : blks) for (int c = 0; c < idx_block; ++c) h_sel[(size_t) r * sel_cap + w++] = b * idx_block + c;
+                    for (int c = 0; c < ntl; ++c) h_sel[(size_t) r * sel_cap + w++] = nv * idx_block + c;
+                    h_cnt[r] = w;
+                }
+                float* d_q = d_up(h_q);
+                float* d_qg = d_up(h_qg);
+                uint16_t* d_k = d_up(h_k);
+                uint16_t* d_v = d_up(h_v);
+                int32_t* d_sel = d_up(h_sel);
+                int32_t* d_cnt = d_up(h_cnt);
+                const size_t part_f = (size_t) rows * n_head * 16u * 258u;
+                float* d_part = d_alloc<float>(part_f);
+                float* d_ref = d_alloc<float>((size_t) rows * n_head * dim);
+                float* d_got = d_alloc<float>((size_t) rows * n_head * dim);
+                const size_t xqb = (size_t) rows * (size_t) (n_head * dim / 32) * 36u;
+                uint8_t* d_xq_ref = d_alloc<uint8_t>(xqb);
+                uint8_t* d_xq_got = d_alloc<uint8_t>(xqb);
+
+                // Compare against exact CPU FP32 reference over the selected cells!
+                std::vector<float> cpu_ref((size_t) rows * n_head * dim, 0.f);
+                for (int r = 0; r < rows; ++r) {
+                    const int cnt = h_cnt[r];
+                    for (int h = 0; h < n_head; ++h) {
+                        const int kvh = h / 8;
+                        const float* qr = h_q.data() + ((size_t) r * n_head + h) * dim;
+                        float mx = -1e30f;
+                        std::vector<float> sc(cnt);
+                        for (int i = 0; i < cnt; ++i) {
+                            const int ci = h_sel[(size_t) r * sel_cap + i];
+                            const uint16_t* kr = h_k.data() + ((size_t) ci * n_kv + kvh) * dim;
+                            float dot = 0.f;
+                            for (int d = 0; d < dim; ++d) dot += qr[d] * __half2float(__ushort_as_half(kr[d]));
+                            sc[i] = dot * scale;
+                            if (sc[i] > mx) mx = sc[i];
+                        }
+                        float l = 0.f;
+                        std::vector<float> acc(dim, 0.f);
+                        for (int i = 0; i < cnt; ++i) {
+                            const float p = std::exp(sc[i] - mx);
+                            l += p;
+                            const int ci = h_sel[(size_t) r * sel_cap + i];
+                            const uint16_t* vr = h_v.data() + ((size_t) ci * n_kv + kvh) * dim;
+                            for (int d = 0; d < dim; ++d) acc[d] += p * __half2float(__ushort_as_half(vr[d]));
+                        }
+                        const float* gr = h_qg.data() + ((size_t) r * n_head + h) * (2 * dim) + dim;
+                        float* orow = cpu_ref.data() + ((size_t) r * n_head + h) * dim;
+                        for (int d = 0; d < dim; ++d) {
+                            const float sig = 1.0f / (1.0f + std::exp(-gr[d]));
+                            orow[d] = (acc[d] / l) * sig;
+                        }
+                    }
+                }
+
+                if (!q4_qsa_attend_gated_try(d_q, d_k, d_v, Kvq8{}, Kvq8{}, d_sel, sel_cap, d_cnt,
+                                             d_got, d_qg, d_xq_got, d_part, part_f, dim, n_head, n_kv, rows, scale, 0, st))
+                    fail("q4_qsa_attend_gated_try (MQ WMMA) returned false");
+                ck(cudaStreamSynchronize(st), "mq wmma sync");
+                const Stats s = cmp(d_dn(d_got, (size_t) rows * n_head * dim), cpu_ref);
+                if (s.nans || s.l2_rel > 2e-3 || s.max_abs > 5e-3) {
+                    std::fprintf(stderr, "FAIL q4_qsa_mq_wmma rows=%d: max_abs=%.3e l2_rel=%.3e nans=%d\n",
+                                 rows, s.max_abs, s.l2_rel, s.nans);
+                    fail("q4_qsa_mq_wmma mismatch");
+                }
+                // Quick timing
+                cudaEvent_t te0, te1;
+                ck(cudaEventCreate(&te0), "te0"); ck(cudaEventCreate(&te1), "te1");
+                for (int it = 0; it < 3; ++it)
+                    q4_qsa_attend_gated_try(d_q, d_k, d_v, Kvq8{}, Kvq8{}, d_sel, sel_cap, d_cnt,
+                                            d_got, d_qg, d_xq_got, d_part, part_f, dim, n_head, n_kv, rows, scale, 0, st);
+                ck(cudaEventRecord(te0, st), "r0");
+                for (int it = 0; it < 15; ++it)
+                    q4_qsa_attend_gated_try(d_q, d_k, d_v, Kvq8{}, Kvq8{}, d_sel, sel_cap, d_cnt,
+                                            d_got, d_qg, d_xq_got, d_part, part_f, dim, n_head, n_kv, rows, scale, 0, st);
+                ck(cudaEventRecord(te1, st), "r1");
+                ck(cudaEventSynchronize(te1), "s1");
+                float ms = 0.f; ck(cudaEventElapsedTime(&ms, te0, te1), "el");
+                std::printf("PASS q4_qsa_mq_wmma single rows=%2d: max_abs=%.3e l2_rel=%.3e avg=%.1f us\n",
+                            rows, s.max_abs, s.l2_rel, (ms * 1000.f) / 15.f);
+                (void) cudaEventDestroy(te0); (void) cudaEventDestroy(te1);
+                (void) cudaFree(d_q); (void) cudaFree(d_qg); (void) cudaFree(d_k); (void) cudaFree(d_v);
+                (void) cudaFree(d_sel); (void) cudaFree(d_cnt); (void) cudaFree(d_part);
+                (void) cudaFree(d_ref); (void) cudaFree(d_got); (void) cudaFree(d_xq_ref); (void) cudaFree(d_xq_got);
+            }
+
+            // 2) Multi-segment sparse QSA (C=8, W=1 -> 16 rows and C=8, W=2 -> 24 rows, 8 distinct KV slots!)
+            for (int w_per_slot : {2, 3}) {
+                constexpr int n_slots = 8;
+                constexpr int kv_len = 2112;
+                const int rows = n_slots * w_per_slot;
+                std::mt19937 rng(9950 + w_per_slot);
+                auto h_q = make_randn((size_t) rows * n_head * dim, rng, 0.35f);
+                auto h_qg = make_randn((size_t) rows * n_head * 2 * dim, rng, 0.35f);
+                std::vector<QsaSegSlot> h_slots(n_slots);
+                std::vector<uint16_t*> d_ks(n_slots), d_vs(n_slots);
+                std::vector<std::vector<uint16_t>> h_ks(n_slots), h_vs(n_slots);
+                for (int sl = 0; sl < n_slots; ++sl) {
+                    auto kf = make_randn((size_t) kv_len * n_kv * dim, rng, 0.35f);
+                    auto vf = make_randn((size_t) kv_len * n_kv * dim, rng, 0.35f);
+                    h_ks[sl].resize(kf.size()); h_vs[sl].resize(vf.size());
+                    for (size_t i = 0; i < kf.size(); ++i) {
+                        h_ks[sl][i] = __half_as_ushort(__float2half(kf[i]));
+                        h_vs[sl][i] = __half_as_ushort(__float2half(vf[i]));
+                    }
+                    d_ks[sl] = d_up(h_ks[sl]);
+                    d_vs[sl] = d_up(h_vs[sl]);
+                    h_slots[sl].k_primary = d_ks[sl];
+                    h_slots[sl].v_primary = d_vs[sl];
+                }
+                QsaSegSlot* d_slots = d_up(h_slots);
+                QsaSegRowMap rmap{};
+                std::vector<long long> h_at((size_t) rows * 2, 0);
+                std::vector<int32_t> h_sel((size_t) rows * sel_cap, 0);
+                std::vector<int32_t> h_cnt(rows, 0);
+                for (int sl = 0; sl < n_slots; ++sl) {
+                    for (int m = 0; m < w_per_slot; ++m) {
+                        const int r = sl * w_per_slot + m;
+                        rmap.slot[r] = (uint8_t) sl;
+                        const int pos = 2046 + sl * 4 + m;
+                        h_at[2 * r] = pos;
+                        h_at[2 * r + 1] = pos;
+                        const int nv = (pos + 1) / idx_block;
+                        const int ntl = (pos + 1) - nv * idx_block;
+                        const int nb_use = std::min(nv, top_blocks);
+                        int w = 0;
+                        for (int b = 0; b < nb_use; ++b)
+                            for (int c = 0; c < idx_block; ++c) h_sel[(size_t) r * sel_cap + w++] = b * idx_block + c;
+                        for (int c = 0; c < ntl; ++c) h_sel[(size_t) r * sel_cap + w++] = nv * idx_block + c;
+                        h_cnt[r] = w;
+                    }
+                }
+                float* d_q = d_up(h_q);
+                float* d_qg = d_up(h_qg);
+                long long* d_at = d_up(h_at);
+                int32_t* d_sel = d_up(h_sel);
+                int32_t* d_cnt = d_up(h_cnt);
+                const size_t part_f = (size_t) rows * n_head * 8u * 258u;
+                float* d_part = d_alloc<float>(part_f);
+                float* d_got = d_alloc<float>((size_t) rows * n_head * dim);
+                const size_t xqb = (size_t) rows * (size_t) (n_head * dim / 32) * 36u;
+                uint8_t* d_xq = d_alloc<uint8_t>(xqb);
+
+                if (!q4_seg_attend(d_q, d_slots, rmap, d_at, d_sel, sel_cap, d_cnt, d_got, d_part, part_f,
+                                   kQsaSegFp16, true, kv_len, dim, n_head, n_kv, 0, rows, scale, st, d_qg, d_xq))
+                    fail("q4_seg_attend (MQ WMMA) returned false");
+                ck(cudaStreamSynchronize(st), "seg mq sync");
+                auto h_got = d_dn(d_got, (size_t) rows * n_head * dim);
+                // Check slot 0 + slot 7 against CPU reference
+                double max_abs = 0.0;
+                for (int r : {0, w_per_slot - 1, rows - w_per_slot, rows - 1}) {
+                    const int sl = rmap.slot[r];
+                    const int cnt = h_cnt[r];
+                    for (int h = 0; h < n_head; ++h) {
+                        const int kvh = h / 8;
+                        const float* qr = h_q.data() + ((size_t) r * n_head + h) * dim;
+                        float mx = -1e30f;
+                        std::vector<float> sc(cnt);
+                        for (int i = 0; i < cnt; ++i) {
+                            const int ci = h_sel[(size_t) r * sel_cap + i];
+                            const uint16_t* kr = h_ks[sl].data() + ((size_t) ci * n_kv + kvh) * dim;
+                            float dot = 0.f;
+                            for (int d = 0; d < dim; ++d) dot += qr[d] * __half2float(__ushort_as_half(kr[d]));
+                            sc[i] = dot * scale;
+                            if (sc[i] > mx) mx = sc[i];
+                        }
+                        float l = 0.f;
+                        std::vector<float> acc(dim, 0.f);
+                        for (int i = 0; i < cnt; ++i) {
+                            const float p = std::exp(sc[i] - mx);
+                            l += p;
+                            const int ci = h_sel[(size_t) r * sel_cap + i];
+                            const uint16_t* vr = h_vs[sl].data() + ((size_t) ci * n_kv + kvh) * dim;
+                            for (int d = 0; d < dim; ++d) acc[d] += p * __half2float(__ushort_as_half(vr[d]));
+                        }
+                        const float* gr = h_qg.data() + ((size_t) r * n_head + h) * (2 * dim) + dim;
+                        for (int d = 0; d < dim; ++d) {
+                            const float sig = 1.0f / (1.0f + std::exp(-gr[d]));
+                            const float refv = (acc[d] / l) * sig;
+                            const float gotv = h_got[((size_t) r * n_head + h) * dim + d];
+                            max_abs = std::max(max_abs, (double) std::fabs(gotv - refv));
+                        }
+                    }
+                }
+                if (max_abs > 5e-3) {
+                    std::fprintf(stderr, "FAIL q4_seg_attend MQ WMMA C=8 m=%d: max_abs=%.3e\n", w_per_slot, max_abs);
+                    fail("q4_seg_attend MQ WMMA mismatch");
+                }
+                cudaEvent_t te0, te1;
+                ck(cudaEventCreate(&te0), "te0"); ck(cudaEventCreate(&te1), "te1");
+                for (int it = 0; it < 3; ++it)
+                    q4_seg_attend(d_q, d_slots, rmap, d_at, d_sel, sel_cap, d_cnt, d_got, d_part, part_f,
+                                  kQsaSegFp16, true, kv_len, dim, n_head, n_kv, 0, rows, scale, st, d_qg, d_xq);
+                ck(cudaEventRecord(te0, st), "r0");
+                for (int it = 0; it < 15; ++it)
+                    q4_seg_attend(d_q, d_slots, rmap, d_at, d_sel, sel_cap, d_cnt, d_got, d_part, part_f,
+                                  kQsaSegFp16, true, kv_len, dim, n_head, n_kv, 0, rows, scale, st, d_qg, d_xq);
+                ck(cudaEventRecord(te1, st), "r1");
+                ck(cudaEventSynchronize(te1), "s1");
+                float ms = 0.f; ck(cudaEventElapsedTime(&ms, te0, te1), "el");
+                std::printf("PASS q4_seg_attend MQ WMMA C=8 m=%d (%d rows): max_abs=%.3e avg=%.1f us\n",
+                            w_per_slot, rows, max_abs, (ms * 1000.f) / 15.f);
+                (void) cudaEventDestroy(te0); (void) cudaEventDestroy(te1);
+                for (int sl = 0; sl < n_slots; ++sl) { (void) cudaFree(d_ks[sl]); (void) cudaFree(d_vs[sl]); }
+                (void) cudaFree(d_slots); (void) cudaFree(d_q); (void) cudaFree(d_qg); (void) cudaFree(d_at);
+                (void) cudaFree(d_sel); (void) cudaFree(d_cnt); (void) cudaFree(d_part);
+                (void) cudaFree(d_got); (void) cudaFree(d_xq);
+            }
         }
         (void) cudaStreamDestroy(st);
     }

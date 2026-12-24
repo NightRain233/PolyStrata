@@ -13,7 +13,18 @@ namespace strata::poly {
 
 /// Required scratch size in bytes for `PolyMoeFusedArgs::grp_buf` to enable GPU expert dedup up to 512 slots
 /// (64 tokens x 8 experts, e.g. concurrent C4/C8 + multi-step batch MTP).
+inline constexpr int kPolyMoeMaxGroupSlots = 512;
 inline constexpr size_t kPolyMoeGroupBytes = 6144;
+
+struct PolyMoeGroups {
+    int32_t n_groups;
+    int32_t pad;
+    int32_t grp_expert[kPolyMoeMaxGroupSlots];
+    uint16_t grp_start[kPolyMoeMaxGroupSlots + 1];
+    uint16_t ent_slot[kPolyMoeMaxGroupSlots];
+    uint16_t ent_tok[kPolyMoeMaxGroupSlots];
+};
+static_assert(sizeof(PolyMoeGroups) <= kPolyMoeGroupBytes, "PolyMoeGroups must fit kPolyMoeGroupBytes");
 
 struct PolyMoeFusedArgs {
     const void* const* table = nullptr;  ///< device table of expert blob pointers [n_expert]
@@ -25,6 +36,7 @@ struct PolyMoeFusedArgs {
     float* out = nullptr;                ///< device FP32 down outputs [n_tok * n_used, n_embd]
     void* grp_buf = nullptr;             ///< optional >= kPolyMoeGroupBytes scratch for multi-token expert dedup (rr <= 512)
     size_t grp_bytes = 1024;             ///< capacity of grp_buf in bytes (must be >= kPolyMoeGroupBytes for dedup)
+    bool grp_ready = false;              ///< true when caller already populated PolyMoeGroups in grp_buf on GPU
     const float* gate_scale = nullptr;   ///< optional per-expert gate scales [n_expert]
     const float* up_scale = nullptr;     ///< optional per-expert up scales [n_expert]
     float clamp_limit = 0.0f;            ///< SwiGLU clamp limit (+inf for unclamped)
@@ -39,6 +51,9 @@ bool poly_moe_fused_enabled() noexcept;
 
 /// True when the fused 2-launch MoE path supports these quant formats and dimensions.
 bool poly_moe_fused_supported(int gu_type, int d_type, int n_embd, int n_ff) noexcept;
+
+/// Populates `PolyMoeGroups` in `grp_buf` on GPU for `rr` routed slots (`rr <= kPolyMoeMaxGroupSlots`).
+void poly_moe_group_run(const int32_t* ids, int rr, int n_used, void* grp_buf, void* stream);
 
 /// Runs the fused 2-launch MoE path (or 3-launch with GPU dedup when n_tok > 1 && n_tok * n_used <= 64 && grp_buf).
 /// Returns false without launching anything if preconditions are not met.

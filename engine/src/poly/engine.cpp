@@ -6848,6 +6848,8 @@ bool Engine::metal_copy_seq_batch_enabled() noexcept {
 double Engine::default_dcut_min_slope() const noexcept {
 #if defined(STRATA_GPU_METAL)
     return solo_df2_chain_tuned() ? 0.05 : 0.16;
+#elif defined(STRATA_POLY_HIP_F16_WMMA)
+    return 0.20;
 #else
     return 0.16;
 #endif
@@ -19527,6 +19529,7 @@ void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, f
                             (int) w2.type, w2.p, w2.scale, w2.n_out,
                             w1.n_in, x, y1, y2, n, st_))
         return;
+#if !defined(STRATA_POLY_HIP_F16_WMMA)
     if (w1.type == prefill_q8::kTypeQ8Planes && w2.type == prefill_q8::kTypeQ8Planes && w1.n_in == w2.n_in) {
         const void* qin = xq;
         if (!qin) {
@@ -19541,30 +19544,66 @@ void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, f
         return;
     }
 #endif
+#endif
     // F32 or BF16, the few tokens' products of gemv_f32() or gemv_bf16(): a recurrent layer's alpha and beta, a
-    // router and the next layer's (moe_router())
+    // router and the next layer's (moe_router()). On HIP, tiled gemv_hip_vec handles small F32/BF16 pairs
+    // (n_out < 1024, e.g. routers & QSA indexers) up to n <= 64 with full CU occupancy, while large BF16 pairs
+    // (e.g. PLE key/value, n_out >= 1024) hand off to F16 WMMA at n >= 17.
+#if defined(STRATA_POLY_HIP_F16_WMMA)
+    const bool hip_small_f32_bf16_pair = (w1.n_out < 1024 && w2.n_out < 1024);
+    const int hip_pair_max_n = hip_small_f32_bf16_pair ? 64 : 16;
+    if (w1.type == w2.type && (w1.type == kTypeF32 || w1.type == kTypeBF16) && w1.n_in == w2.n_in &&
+        n <= hip_pair_max_n && w1.scale == 1.0f && w2.scale == 1.0f) {
+        gemv_pair(w1.type == kTypeBF16 ? 1 : 0, w1.p, w2.p, x, y1, y2, w1.n_in, w1.n_out, w2.n_out, n, st_);
+        return;
+    }
+#else
     if (w1.type == w2.type && (w1.type == kTypeF32 || w1.type == kTypeBF16) && w1.n_in == w2.n_in && n < kStageRows &&
         w1.scale == 1.0f && w2.scale == 1.0f) {
         gemv_pair(w1.type == kTypeBF16 ? 1 : 0, w1.p, w2.p, x, y1, y2, w1.n_in, w1.n_out, w2.n_out, n, st_);
         return;
     }
+#endif
     const bool pair = xq && n >= 2 && n <= 8 && w1.type == w2.type && w1.n_in == w2.n_in && w1.scale == 1.0f &&
                       w2.scale == 1.0f && !(mmq_ && n >= kStageRows);
 #if defined(STRATA_POLY_HIP_F16_WMMA)
-    if (xq && n >= 1 && n <= 16 && (int) w1.type == 8 && (int) w2.type == 8 && w1.n_in == w2.n_in &&
-        w1.scale == 1.0f && w2.scale == 1.0f && !(mmq_ && n >= kStageRows) && hip_q8_gemv_enabled()) {
-        HipQ8Many hm{};
-        hm.count = 2;
-        hm.w[0] = w1.p; hm.y[0] = y1; hm.n_out[0] = w1.n_out;
-        hm.w[1] = w2.p; hm.y[1] = y2; hm.n_out[1] = w2.n_out;
-        if (hip_q8_mmvq_many_ahead(hm, xq, w1.n_in, n, st_)) return;
+    const bool hip_pair_small_q8 =
+        (n <= 16) ||
+        (n < kStageRows &&
+         ((w1.n_out < 1024 && w2.n_out < 1024) || !hip_f16_wmma_dense_takes((int) w1.type, w1.n_out, w1.n_in)));
+    if (n >= 1 && hip_pair_small_q8 && ((int) w1.type == 8 || w1.type == prefill_q8::kTypeQ8Planes) && w2.type == w1.type &&
+        w1.n_in == w2.n_in && w1.scale == 1.0f && w2.scale == 1.0f && !(mmq_ && n >= kStageRows) &&
+        hip_q8_gemv_enabled()) {
+        const void* qin = xq;
+        if (!qin && w1.type == prefill_q8::kTypeQ8Planes) {
+            kernels::native_quantize_q8_1(x, q8_, w1.n_in * n, 1, st_);
+            qin = q8_;
+        }
+        if (qin) {
+            const size_t xq_tok = kernels::native_q8_1_bytes(w1.n_in);
+            bool all_ok = true;
+            for (int at = 0; at < n; at += 64) {
+                const int m = std::min(64, n - at);
+                HipQ8Many hm{};
+                hm.count = 2;
+                hm.w[0] = w1.p; hm.y[0] = y1 + (size_t) at * (size_t) w1.n_out; hm.n_out[0] = w1.n_out; hm.ty[0] = (int) w1.type;
+                hm.w[1] = w2.p; hm.y[1] = y2 + (size_t) at * (size_t) w2.n_out; hm.n_out[1] = w2.n_out; hm.ty[1] = (int) w2.type;
+                if (!hip_q8_mmvq_many_ahead(hm, static_cast<const uint8_t*>(qin) + (size_t) at * xq_tok, w1.n_in, m, st_)) {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if (all_ok) return;
+        }
     }
 #endif
     if (pair && kernels::native_mmvq_pair((int) w1.type, w1.p, w2.p, xq, y1, y2, w1.n_in, w1.n_out, n, st_, w2.n_out))
         return;
 #if defined(STRATA_POLY_HIP_F16_WMMA)
-    // Prompt batch with two F16-WMMA-compatible projections sharing the same input `x`: convert `x` -> F16 once!
-    if (mmq_ && n >= kStageRows && !prompt_lent_ && !work_lent_ && w1.n_in == w2.n_in &&
+    // Prompt/batch pair with two F16-WMMA-compatible projections sharing input `x`: convert `x` -> F16 once!
+    // For large pairs (both n_out >= 1024, e.g. PLE key/value BF16), engage at n >= 17 so R=17..31 uses Matrix Cores.
+    const int hip_wmma_pair_min_n = (w1.n_out >= 1024 && w2.n_out >= 1024) ? 17 : kStageRows;
+    if (mmq_ && n >= hip_wmma_pair_min_n && !prompt_lent_ && !work_lent_ && w1.n_in == w2.n_in &&
         hip_f16_wmma_dense_takes((int) w1.type, w1.n_out, w1.n_in) &&
         hip_f16_wmma_dense_takes((int) w2.type, w2.n_out, w2.n_in) &&
         (size_t) n * (size_t) w1.n_in * sizeof(uint16_t) <= mqx_bytes_) {
@@ -19883,6 +19922,7 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
     if (dense_tc_ && !recording_ && (rows_per_x == 0 || rows_per_x == w.n_out) &&
         dense_tc_->mul(blas_, (int) w.type, w.p, w.n_in, w.n_out, x, y, n, st_))
         return;
+#if !defined(STRATA_POLY_HIP_F16_WMMA)
     if (w.type == prefill_q8::kTypeQ8Planes) {
         const void* qin = xq_is_half ? nullptr : xq;
         if (!qin) {
@@ -19892,6 +19932,7 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
         prefill_q8::mmvq(w.p, qin, y, w.n_in, w.n_out, n, st_, 1.0f);
         return;
     }
+#endif
     if (w.type == hc_fp8::kTypeHcFp8) {
         hc_fp8::gemm(w.p, x, q8_, y, w.n_in, w.n_out, n, st_);
         return;
@@ -19929,7 +19970,19 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
 #else
         constexpr bool skip_bf16_gemm = false;
 #endif
-        if (!skip_bf16_gemm && n >= kStageRows && w.n_out > 1 && (w.type == kTypeF32 || (wf_ && count <= bf16_max_))) {
+#if defined(STRATA_POLY_HIP_F16_WMMA)
+        // Small F32/BF16 matrices (n_out < 1024, e.g. routers/indexers) at n <= 64 starve 128-row WMMA (1-4 CTAs);
+        // route them to tiled Wave32 gemv_hip_vec_kernel instead (128-320 CTAs, single weight read up to n=32).
+        const bool hip_prefer_vec =
+            (n <= 64 && w.n_out < 1024 && per == w.n_out && w.n_in >= 256 && (w.n_in & 7) == 0 &&
+             ((reinterpret_cast<uintptr_t>(x) & 15u) == 0u) && ((reinterpret_cast<uintptr_t>(w.p) & 15u) == 0u));
+        const int f32_bf16_min_n = (w.n_out >= 1024) ? 17 : kStageRows;
+#else
+        constexpr bool hip_prefer_vec = false;
+        constexpr int f32_bf16_min_n = kStageRows;
+#endif
+        if (!hip_prefer_vec && !skip_bf16_gemm && n >= f32_bf16_min_n && w.n_out > 1 &&
+            (w.type == kTypeF32 || (wf_ && count <= bf16_max_))) {
 #if defined(STRATA_POLY_HIP_F16_WMMA)
             if ((w.type == kTypeF32 || w.type == kTypeBF16) && !prompt_lent_ && !work_lent_ && mqx_ &&
                 hip_f16_wmma_dense_takes((int) w.type, w.n_out, w.n_in) &&
@@ -19963,6 +20016,10 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
                     }
                 }
                 if (hip_f16_wmma_dense((int) w.type, w.p, w.n_out, w.n_in, x_buf, n, y, per, st_, x_stride_h)) return;
+            }
+            if (n < kStageRows) {
+                if (w.type == kTypeF32) return gemv_f32(fp(w), x, y, w.n_in, w.n_out, per, n, st_);
+                return gemv_bf16((const uint16_t*) w.p, x, y, w.n_in, w.n_out, per, n, st_);
             }
 #endif
             const float* wf = fp(w);
@@ -20013,7 +20070,15 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
         }
     }
 #endif
-    if (!skip_mmq && mmq_ && n >= kStageRows && Mmq::fits((int) w.type, w.n_out, w.n_in)) {
+#if defined(STRATA_POLY_HIP_F16_WMMA)
+    const bool hip_q8p_wmma =
+        (w.type == prefill_q8::kTypeQ8Planes && (rows_per_x == 0 || rows_per_x == w.n_out) &&
+         hip_f16_wmma_dense_takes((int) w.type, w.n_out, w.n_in) &&
+         (size_t) n * (size_t) w.n_in * sizeof(uint16_t) <= mqx_bytes_);
+#else
+    constexpr bool hip_q8p_wmma = false;
+#endif
+    if (!skip_mmq && mmq_ && n >= kStageRows && (Mmq::fits((int) w.type, w.n_out, w.n_in) || hip_q8p_wmma)) {
         if (prompt_lent_ || work_lent_)
             throw std::logic_error("a prompt's product with its buffers lent to the expert cache");
 #if defined(STRATA_POLY_HIP_F16_WMMA)
@@ -20050,6 +20115,10 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
                 }
             }
             if (hip_f16_wmma_dense((int) w.type, w.p, w.n_out, w.n_in, x_buf, n, y, w.n_out, st_, x_stride_h)) return;
+        }
+        if (w.type == prefill_q8::kTypeQ8Planes) {
+            // Do not pass kTypeQ8Planes to Mmq::quantize/mul; fall through to chunked hip_q8_mmvq_ahead below.
+            goto hip_q8p_mmvq_fallback;
         }
 #endif
         // A row too large for the halves its blocks keep their sums in goes in divided by a power of two, and x is
@@ -20127,12 +20196,16 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
         }
     }
 #endif
+#if defined(STRATA_POLY_HIP_F16_WMMA)
+hip_q8p_mmvq_fallback:
+#endif
     if (skip_mmq || xq_is_half) xq = nullptr;
 #if defined(STRATA_POLY_HIP_F16_WMMA)
-    // Concurrent decode crossover (n = 12..31, or n = 17..31 for Q8_0 when 1-pass hip_q8_mmvq<16> covers 1..16):
-    // Wave32 F16 WMMA reads dense weights ONCE instead of multi-chunk GEMV passes.
-    // Safe inside HIP Graph capture as well (skips host hip_xn_f16_rows_ caching while recording_).
-    const int hip_f16_min_n = ((int) w.type == 8 && hip_q8_gemv_enabled()) ? 17 : 12;
+    // Concurrent decode crossover: keep R=1..16 on 0-ULP exact Q8_0/Q8_PLANES MMVQ (preserving DFlash2
+    // speculative acceptance), engaging Wave32 F16 WMMA at n >= 17 for large matrices (n_out >= 1024).
+    const int hip_f16_min_n = (((int) w.type == 8 || w.type == prefill_q8::kTypeQ8Planes) && hip_q8_gemv_enabled())
+                                  ? (w.n_out >= 1024 ? 17 : kStageRows)
+                                  : 12;
     if (n >= hip_f16_min_n && n < kStageRows && !prompt_lent_ && !work_lent_ && mqx_ &&
         (!xq || xq == xq_) &&
         (rows_per_x == 0 || rows_per_x == w.n_out) &&
@@ -20181,17 +20254,20 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
     // a launch takes up to 8 tokens (16 on HIP Q8_0 load-ahead GEMV or Apple10), and each comes out as it would alone
     const size_t token = kernels::native_q8_1_bytes(w.n_in);
 #if defined(STRATA_POLY_HIP_F16_WMMA)
-    if ((int) w.type == 8 && hip_q8_gemv_enabled()) {
+    if (((int) w.type == 8 || w.type == prefill_q8::kTypeQ8Planes) && hip_q8_gemv_enabled()) {
         bool all_q8_ok = true;
-        for (int at = 0; at < n; at += 16) {
-            const int m = std::min(16, n - at);
+        for (int at = 0; at < n; at += 64) {
+            const int m = std::min(64, n - at);
             if (!hip_q8_mmvq_ahead(w.p, (const uint8_t*) xq + (size_t) at * token,
-                                   y + (size_t) at * w.n_out, w.n_in, w.n_out, m, st_)) {
+                                   y + (size_t) at * w.n_out, w.n_in, w.n_out, m, st_, (int) w.type)) {
                 all_q8_ok = false;
                 break;
             }
         }
         if (all_q8_ok) return;
+    }
+    if (w.type == prefill_q8::kTypeQ8Planes) {
+        throw std::runtime_error("lin_raw: HIP q8_planes dispatch failed (unsupported shape/alignment)");
     }
 #endif
 #if defined(STRATA_GPU_METAL)
@@ -20218,6 +20294,12 @@ int Engine::moe_stage_min_rows() const {
             const int card_max = std::max(1, card_rows() / n_used_);
             if (card_max + 1 < kStageRows) return card_max + 1;
         }
+    }
+#elif defined(STRATA_USE_HIP)
+    // On HIP, all-cached multi-slot speculative verify stays on moe_card() + whole-step HIP graph across R = 1..64
+    // (using DP4A poly_moe_fused for low R and GPU-grouped FP16 WMMA moe_card for higher R).
+    if (in_step_ && all_cached()) {
+        return 65;
     }
 #endif
     return kStageRows;
@@ -22626,7 +22708,10 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
     const int32_t* const mmvq_ids = rings_metal ? d_bell_ids_ : d_ids_;
 #else
     if (!pre_rung) {
-        if (L.card == 0) return false;
+        if (L.card == 0) {
+            flush_hip_sh_side();
+            return false;
+        }
         bool routed = false;
         if (kernels::native_mmvq_ids_supported((int) L.gu_type) &&
             kernels::native_mmvq_ids_supported((int) L.u_type) &&
@@ -22635,6 +22720,7 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
         }
         if (!routed) {
             L.card = 0;
+            flush_hip_sh_side();
             return false;
         }
         L.card = 1;
@@ -22683,6 +22769,9 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     bool fused_done = false;
     if (L.mxfp8_slots && !(situ_beta_ > 0) && n >= 1 && n <= 16 && mxfp8_dec_x_ && mxfp8_dec_h_) {
+#if defined(STRATA_POLY_HIP_F16_WMMA)
+        flush_hip_sh_side();
+#endif
         moe_mxfp8::quantize_act_f32(xn_, n, n_embd_, n_embd_, mxfp8_dec_x_, st_);
         moe_mxfp8::DecodeArgs gu{};
         gu.table = table;
@@ -22721,6 +22810,46 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
             moe_left_scale_ = nullptr;
         }
     }
+#if defined(STRATA_POLY_HIP_F16_WMMA)
+    // Graph-capturable GPU-grouped FP16 WMMA MoE inside moe_card() for concurrent/wide decode (n <= 64):
+    // multi-user step_batch (in_step_=true) shares routed experts across slots so WMMA wins from n >= 12;
+    // single-user window() (in_step_=false) has 1-2 tok/expert at n=16 so DP4A wins below n=24 (rocprofv3 verified).
+    const int hip_moe_card_wmma_min = in_step_ ? 12 : 24;
+    if (!fused_done && n >= hip_moe_card_wmma_min && n <= 64 &&
+        all_cached() && !bell_ && !prompt_lent_ && !work_lent_ && !L.mixed() && !gelu_ && situ_beta_ <= 0.f &&
+        L.h_s_gate.empty() && L.h_s_up.empty() && d_grp_ != nullptr && mqx_ != nullptr && hx_ != nullptr &&
+        rr <= kPolyMoeMaxGroupSlots && (size_t) n * (size_t) n_embd_ * sizeof(uint16_t) <= mqx_bytes_ &&
+        hip_f16_wmma_moe_pair_takes((int) L.gu_type, n_embd_) &&
+        hip_f16_wmma_moe_down_takes((int) L.d_type, n_ff_exp_)) {
+        moe_left_scale_ = moe_sum_later(n) && !L.h_s_down.empty() ? fp(L.s_down) : nullptr;
+        if (!L.h_s_down.empty() && !moe_left_scale_) expert_weights(d_wts_, fp(L.s_down), d_ids_, rr, st_);
+        if (!(hip_grp_ready_layer_ == il && hip_grp_ready_rows_ == n)) {
+            poly_moe_group_run(d_ids_, rr, n_used_, d_grp_, st_);
+        }
+        hip_grp_ready_layer_ = -1;
+        hip_grp_ready_rows_ = 0;
+        const bool reuse_xn = (!recording_ && hip_xn_f16_rows_ == n && hip_xn_f16_stride_ >= n_embd_);
+        const int x_str = reuse_xn ? hip_xn_f16_stride_ : n_embd_;
+        if (!reuse_xn) {
+            invalidate_mqx();
+            hip_f32_to_f16_rows(xn_, mqx_, n, n_embd_, n_embd_, st_, nullptr, x_str);
+            if (!recording_) {
+                hip_xn_f16_rows_ = n;
+                hip_xn_f16_stride_ = x_str;
+            }
+        }
+        const float lim = clamp_exp_[(size_t) il];
+        const float f16_clamp = (std::isfinite(lim) && lim > 0.0f) ? lim : 0.0f;
+        const size_t up_off = L.u_bytes ? L.gu_bytes : (L.gu_bytes / 2);
+        const int max_groups = std::min(rr, n_expert_);
+        if (hip_f16_wmma_moe_card_pair((int) L.gu_type, table, up_off, n_ff_exp_, n_embd_, mqx_,
+                                       d_grp_, max_groups, n, hx_, f16_clamp, st_, x_str) &&
+            hip_f16_wmma_moe_card_down((int) L.d_type, table, L.gu2(), n_embd_, n_ff_exp_, hx_,
+                                       d_grp_, max_groups, n, d_, st_)) {
+            fused_done = true;
+        }
+    }
+#endif
     if (!fused_done && poly_moe_fused_enabled() && !L.mixed() && !(situ_beta_ > 0) && !gelu_ &&
         poly_moe_fused_supported((int) L.gu_type, (int) L.d_type, n_embd_, n_ff_exp_)) {
         const ExpertScales es = expert_scales(L, d_ids_);
@@ -22736,6 +22865,9 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
         fa.out = d_;
         fa.grp_buf = d_grp_;
         fa.grp_bytes = std::max(kernels::kMmvqIdsGroupBytes, kPolyMoeGroupBytes);
+        fa.grp_ready = (hip_grp_ready_layer_ == il && hip_grp_ready_rows_ == n && d_grp_ != nullptr);
+        hip_grp_ready_layer_ = -1;
+        hip_grp_ready_rows_ = 0;
         fa.gate_scale = es.gate;
         fa.up_scale = es.up;
         fa.clamp_limit = clamp_exp_[(size_t) il];
@@ -22748,6 +22880,7 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
     if (!fused_done)
 #endif
     {
+    flush_hip_sh_side();
     const size_t xq_row = kernels::native_q8_1_bytes(n_embd_), ff = (size_t) n_ff_exp_;
 #if defined(STRATA_GPU_METAL)
     if (!rings_metal && all_cached() && opt_.metal_optimize && poly::metal_moe_a10_enabled() &&
@@ -22879,6 +23012,7 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
     kernels::native_mmvq_ids((int) L.d_type, down, rr, n_ff_exp_, n_embd_, st_);
 #endif
     }
+    flush_hip_sh_side();
     if (moe_sum_later(n)) moe_left_ = true;
     else moe_sum(d_, d_wts_, fo_, n_embd_, n_used_, n, st_);
 #if defined(STRATA_GPU_METAL)
@@ -29127,9 +29261,17 @@ void Engine::side_join() {
 }
 
 void Engine::side_join_nothrow() noexcept {
+    hip_sh_side_pending_ = false;
     if (!side_st_ || !st_ || !ev_side_done_) return;
     (void) cudaEventRecord((cudaEvent_t) ev_side_done_, cs(side_st_));
     (void) cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_side_done_, 0);
+}
+
+void Engine::flush_hip_sh_side() {
+    if (hip_sh_side_pending_) {
+        hip_sh_side_pending_ = false;
+        side_join();
+    }
 }
 
 void Engine::launch_graph(void* g, const char* what) {
@@ -32825,18 +32967,18 @@ void Engine::step_batch(const int* seqs, const int32_t* tokens, const int* row_c
     }
     mind_card_vram(/*allow_grow=*/false, /*mid_gen=*/true);
 
+    const int max_r = std::min(rows_, batch_df2_max_rows());
     int R = 0;
     for (int i = 0; i < n; ++i) {
         if (seqs[i] < 0 || seqs[i] >= sequences() || std::count(seqs, seqs + i, seqs[i]))
             throw std::logic_error("step_batch: invalid or duplicate sequence");
         const int m = row_counts[i];
-        if (m < 1 || m > 8) throw std::logic_error("step_batch: row_counts[i] must be in 1..8");
+        if (m < 1 || m > max_r) throw std::logic_error("step_batch: row_counts[i] out of range");
         const int64_t s_pos = (seqs[i] == bound_) ? pos_ : seqs_[(size_t) seqs[i]].pos;
         if (s_pos + m > opt_.max_context)
             throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
         R += m;
     }
-    const int max_r = std::min(rows_, batch_df2_max_rows());
     if (R > max_r) throw std::logic_error("step_batch: total rows exceed batch_df2_max_rows()");
     if (opt_.basinkv_pool_mib != 0) reserve_cold_all_with_reclaim(seqs, row_counts, n, /*protect_seq=*/-1);
     const size_t total_kv_more = projected_step_windows_kv_bytes(seqs, row_counts, n);
@@ -32950,7 +33092,7 @@ void Engine::step_batch(const int* seqs, const int32_t* tokens, const int* row_c
         }
     } bell_off{*this};
 
-    const bool card = R < kStageRows && card_moe(R);
+    const bool card = R < moe_stage_min_rows() && card_moe(R);
     std::vector<Row> rows;
     rows.reserve((size_t) R);
     for (int i = 0; i < R; ++i) rows.push_back({rseq[(size_t) i], at[(size_t) i], nullptr});
@@ -33039,7 +33181,7 @@ void Engine::step_batch(const int* seqs, const int32_t* tokens, const int* row_c
             }
             logits_rows(0, R);
         };
-        constexpr size_t kMaxBatchStepGraphs = 24;
+        constexpr size_t kMaxBatchStepGraphs = 64;
         if (!step_passes_.count(wkey) && step_passes_.size() >= kMaxBatchStepGraphs) {
             auto victim_it = step_passes_.end();
             uint64_t oldest = UINT64_MAX;

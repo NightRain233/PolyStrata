@@ -461,6 +461,32 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
                    , const QsaKv2Seg* pfx = nullptr
 #endif
                    );
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+/// Split-K sparse GQA decode attention with fused sigmoid output gate (`qg`) and Q8_1 quantization (`q8_out`).
+/// Supports FP16 or Q8_0 KV caches when `rows <= 16` and `part_buf` fits; returns false (nothing launched) otherwise.
+bool q4_qsa_attend_gated_try(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
+                             const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                             float* out, const float* qg, void* q8_out, float* part_buf, size_t part_floats,
+                             int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream);
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+/// HIP Wave32 online-softmax tiled dense FP16 GQA decode attention (dim == 256, G == 8) with optional fused gate+Q8_1.
+bool q4_hip_dense_attend_gated_try(const float* q, const uint16_t* keys, const uint16_t* vals,
+                                   long long pos, const long long* at, int max_cells,
+                                   float* out, const float* qg, void* q8_out, float* part_buf, size_t part_floats,
+                                   int dim, int n_head, int n_kv, int rows, float scale, void* stream);
+#endif
+
+/// Single-launch fused QSA/FP16-KV attention prep:
+///   head_norm_rope(Q) + head_norm_rope(K)->FP16 keys + FP16 vals store + optional head_norm_rope(idx_Q).
+/// Reads KV row from `(at ? at[0] : pos) + tok` and RoPE turn from `(at ? at[1] : first) + tok`.
+void q4_attn_prep_f16(const float* qg, const float* kraw, const float* v,
+                      const float* w_q_norm, const float* w_k_norm,
+                      float* q_out, uint16_t* keys, uint16_t* vals,
+                      const float* idx_qraw, const float* w_idx_q_norm, float* idx_q_out,
+                      int dim, int n_head, int n_kv, int idx_heads, int idx_dim,
+                      int n_rot, float theta_scale, int64_t pos, int64_t first, int rows,
+                      float eps, void* stream, const long long* at = nullptr);
+#endif
 /// A K/V cache's rows as up to four planes: K codes or values, K scales, V codes or values, V scales.  Plane i of row r
 /// is rb[i] bytes at p[i] + r * rb[i]; a plane of 0 bytes is not there (FP16 and NVFP4 keep K and V in planes 0 and 2).
 struct KvRows {
@@ -567,6 +593,8 @@ void q4_gdn_decode_fused(const float* qkv_gate, const float* beta_alpha, const f
                          int snap_fmt = 0, uint32_t* snap_ovf = nullptr
 #if defined(STRATA_GPU_METAL)
                          , bool state_bf16 = false
+#elif defined(STRATA_USE_HIP) || defined(__HIPCC__)
+                         , unsigned* pair_cnt = nullptr
 #endif
 );
 
@@ -1100,6 +1128,17 @@ void q4_moe_combine_gr_write(float* r, const float* fo, const float* sg, const f
                              const float* inject, float* tap_out, int64_t tap_stride,
                              int n_embd, int n_used, int hc, int rows, void* stream);
 
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+/// Fused MoE combine + GR tail write + next-layer per-stream RMSNorm + optional Q8_1 quantization:
+/// eliminates the separate q4_moe_combine_gr_write launch and full r_ DRAM round-trip at every inter-layer boundary
+/// during decode (rows <= 16), keeping 0-ULP parity with q4_moe_combine_gr_write + q4_gr_norm_quant.
+void q4_moe_combine_gr_write_norm_quant(float* r, const float* fo, const float* sg, const float* d,
+                                        const float* w, const float* down_scale, const int32_t* ids,
+                                        const float* prev_inject, const float* w_norm,
+                                        float* xn, void* xq,
+                                        int n_embd, int n_used, int hc, int rows, float eps, void* stream);
+#endif
+
 #if !defined(STRATA_GPU_METAL)
 // ---- The MTP draft head screened by a 2-bit copy of the output matrix (CUDA, HIP; qwen4.cu) ----
 
@@ -1418,6 +1457,17 @@ void q4_idx_store_pool_seg(const float* idx_kraw, const float* w_k_norm, const Q
 void q4_kv_store_seg(const float* k, const float* v, const QsaSegSlot* d_slots, QsaSegRowMap row_map,
                      const long long* at, int kv_mode, int n_kv, int head_dim, size_t q8_rs, int rows,
                      void* stream);
+
+/// Single-launch multi-sequence fused FP16 attention prep across `rows` heterogeneous slots:
+///   head_norm_rope_rows(Q) + head_norm_rope_rows(K)->FP16 slot keys + FP16 slot vals store + optional idx_Q RoPE.
+/// Reads per-row KV position from `at[2 * tok]` and RoPE turn from `at[2 * tok + 1]`.
+void q4_attn_prep_f16_seg(const float* qg, const float* kraw, const float* v,
+                          const float* w_q_norm, const float* w_k_norm,
+                          float* q_out, const QsaSegSlot* d_slots, QsaSegRowMap row_map,
+                          const long long* at,
+                          const float* idx_qraw, const float* w_idx_q_norm, float* idx_q_out,
+                          int dim, int n_head, int n_kv, int idx_heads, int idx_dim,
+                          int n_rot, float theta_scale, int rows, float eps, void* stream);
 
 /// Single-launch multi-sequence QSA indexer block scoring across `rows` heterogeneous slots.
 /// Rows with `(at[2*r] + 1) / idx_block <= top_blocks` skip scoring cleanly (dense short rows in mixed batches).
@@ -1784,6 +1834,30 @@ int q4_hk_probe_claim(const int32_t* sel_ids, int sel_cap, const int32_t* sel_co
 /// Passing `n_miss == 0` skips the resolve pass and runs a minimal 1-threadgroup counter/clock update.
 void q4_hk_resolve_unmark(const int32_t* sel_ids, int sel_cap, const int32_t* sel_count, int rows, int32_t* out_ids,
                           int ring, const Q4HkScratch& S, void* stream, int n_miss = -1);
+#endif
+
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+/// Fused 1-launch HIP Wave32 BF16 Router (256 rows) + SharedExpert Gate (1 row) + GL2-coherent Softmax + Top-K
+/// (+ optional inline PolyMoeGroups dedup into grp_out for rows=2..8, eliminating 40 poly_moe_group_kernel launches).
+bool q4_hip_router_bf16_shgate_route(const void* w_gate, const void* w_sh, const float* x,
+                                     float* rl, float* sg, int32_t* ids, float* w_out,
+                                     unsigned* done_cnt, int n_in, int n_used, int rows, void* stream,
+                                     void* grp_out = nullptr);
+
+/// Opt-in / default-ON 1-launch cooperative HIP Wave32 Fused HC Mixer (n_embd=2048, hc=4, hc_lr=256, Q8_0, rows=1..8).
+/// Fuses Combine (0=none, 1=block_out, 2=MoE combine) + Per-Stream RMSNorm + Q8_1 + hc_down(+inject) + SiLU + hc_up +
+/// Sigmoid Mix + optional output Q8_1 into 1 single 80-CTA cooperative launch (eliminates 160 launches/tok + 64-CTA tail).
+bool q4_hip_hc_mix_fused_enabled() noexcept;
+bool q4_hip_hc_mix_fused(int combine_mode,
+                         const void* w_down, bool has_inject, const void* w_up,
+                         const float* w_norm, float* r_io,
+                         const float* block_out, const float* prev_inj,
+                         const float* fo, const float* sg, const float* moe_d, const float* moe_w,
+                         const float* down_scale, const int32_t* moe_ids, int n_used,
+                         float* gr_xn, void* gr_xq, float* part_buf,
+                         float* out_mixed, void* out_xq, float* out_inj,
+                         unsigned* sync_st, int n_embd, int hc, int hc_lr, int rows, float eps,
+                         void* stream, int w_type = 8);
 #endif
 
 }  // namespace strata::poly

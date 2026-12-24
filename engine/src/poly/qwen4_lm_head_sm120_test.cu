@@ -105,6 +105,17 @@ void fill_random_weights(int ggml_type, int n_in, int n_out, std::vector<uint8_t
     }
 }
 
+void ref_mmvq_chunked(int ggml_type, const void* d_w, const void* d_xq, float* d_logits, int n_in, int n_out, int T,
+                      cudaStream_t st) {
+    const size_t xq_stride = strata::kernels::native_q8_1_bytes(n_in);
+    for (int t0 = 0; t0 < T; t0 += 16) {
+        const int tc = std::min(16, T - t0);
+        strata::kernels::native_mmvq(ggml_type, d_w,
+                                     static_cast<const uint8_t*>(d_xq) + (size_t) t0 * xq_stride,
+                                     d_logits + (size_t) t0 * (size_t) n_out, n_in, n_out, tc, st);
+    }
+}
+
 void run_parity_case(int ggml_type, int n_in, int n_out, cudaStream_t st, std::mt19937& rng, bool test_graph) {
     std::vector<uint8_t> h_w;
     fill_random_weights(ggml_type, n_in, n_out, h_w, rng);
@@ -132,7 +143,11 @@ void run_parity_case(int ggml_type, int n_in, int n_out, cudaStream_t st, std::m
         std::exit(1);
     }
 
+#if defined(STRATA_USE_HIP)
+    constexpr int kMaxT = 64;
+#else
     constexpr int kMaxT = 16;
+#endif
     const size_t xq_bytes = (size_t) kMaxT * strata::kernels::native_q8_1_bytes(n_in);
     float* d_x = nullptr;
     void* d_xq = nullptr;
@@ -152,10 +167,14 @@ void run_parity_case(int ggml_type, int n_in, int n_out, cudaStream_t st, std::m
     for (float& v : h_x) v = xdist(rng);
     ck(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice), "h2d d_x");
 
+#if defined(STRATA_USE_HIP)
+    const int Ts[] = {1, 4, 8, 16, 24, 32, 48, 64};
+#else
     const int Ts[] = {1, 4, 8, 16};
+#endif
     for (int T : Ts) {
-        strata::kernels::native_quantize_q8_1(d_x, d_xq, n_in, T, st);
-        strata::kernels::native_mmvq(ggml_type, d_w, d_xq, d_logits, n_in, n_out, T, st);
+        strata::kernels::native_quantize_q8_1(d_x, d_xq, n_in * T, 1, st);
+        ref_mmvq_chunked(ggml_type, d_w, d_xq, d_logits, n_in, n_out, T, st);
         ck(cudaGetLastError(), "native_mmvq");
         likeliest_rows(d_logits, n_out, T, d_ref_picks, st);
 
@@ -255,7 +274,11 @@ void run_bench(int ggml_type, int n_in, int n_out, cudaStream_t st, std::mt19937
         return;
     }
 
+#if defined(STRATA_USE_HIP)
+    constexpr int kMaxT = 64;
+#else
     constexpr int kMaxT = 16;
+#endif
     float* d_x = nullptr;
     void* d_xq = nullptr;
     float* d_logits = nullptr;
@@ -338,11 +361,15 @@ void run_bench(int ggml_type, int n_in, int n_out, cudaStream_t st, std::mt19937
     std::printf("\nBENCH %s [%d x %d] (raw=%.1f MiB, bitplane=%.1f MiB):\n",
                 type_name(ggml_type), n_out, n_in,
                 h_w.size() / 1048576.0, q4_lm_head_sm120_bytes(head) / 1048576.0);
+#if defined(STRATA_USE_HIP)
+    const int Ts[] = {1, 4, 8, 16, 24, 32, 48, 64};
+#else
     const int Ts[] = {1, 4, 8, 16};
+#endif
     for (int T : Ts) {
-        strata::kernels::native_quantize_q8_1(d_x, d_xq, n_in, T, st);
+        strata::kernels::native_quantize_q8_1(d_x, d_xq, n_in * T, 1, st);
         // Warmup + verify parity on the full 248K shape too!
-        strata::kernels::native_mmvq(ggml_type, d_w, d_xq, d_logits, n_in, n_out, T, st);
+        ref_mmvq_chunked(ggml_type, d_w, d_xq, d_logits, n_in, n_out, T, st);
         likeliest_rows(d_logits, n_out, T, d_picks, st);
         std::vector<Likeliest> h_ref(T), h_bp(T);
         ck(cudaMemcpyAsync(h_ref.data(), d_picks, (size_t) T * sizeof(Likeliest), cudaMemcpyDeviceToHost, st), "bench ref");
@@ -359,12 +386,12 @@ void run_bench(int ggml_type, int n_in, int n_out, cudaStream_t st, std::mt19937
 
         constexpr int kWarm = 5, kIters = 25;
         for (int i = 0; i < kWarm; ++i) {
-            strata::kernels::native_mmvq(ggml_type, d_w, d_xq, d_logits, n_in, n_out, T, st);
+            ref_mmvq_chunked(ggml_type, d_w, d_xq, d_logits, n_in, n_out, T, st);
             likeliest_rows(d_logits, n_out, T, d_picks, st);
         }
         ck(cudaEventRecord(ev0, st), "rec ref0");
         for (int i = 0; i < kIters; ++i) {
-            strata::kernels::native_mmvq(ggml_type, d_w, d_xq, d_logits, n_in, n_out, T, st);
+            ref_mmvq_chunked(ggml_type, d_w, d_xq, d_logits, n_in, n_out, T, st);
             likeliest_rows(d_logits, n_out, T, d_picks, st);
         }
         ck(cudaEventRecord(ev1, st), "rec ref1");

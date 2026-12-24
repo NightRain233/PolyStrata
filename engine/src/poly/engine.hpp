@@ -2245,6 +2245,7 @@ protected:
     void side_fork();
     void side_join();
     void side_join_nothrow() noexcept;
+    void flush_hip_sh_side();
     struct SideJoinGuard {
         Engine& e;
         bool active = false;
@@ -3440,6 +3441,8 @@ protected:
     uint32_t* d_skip_cnt_ = nullptr;              ///< GPU pruning telemetry [skipped, total] (allocated only when active)
     bool route_card_prune_ = false;               ///< true only around Metal MoE card routing
     void* d_grp_ = nullptr;                       ///< GPU expert dedup table for multi-token moe_card()
+    int hip_grp_ready_layer_ = -1;                ///< layer whose d_grp_ was already built by fused HIP router
+    int hip_grp_ready_rows_ = 0;                  ///< row count matching hip_grp_ready_layer_
     int32_t* h_ids_ = nullptr;                    ///< pinned: the experts, back from the card
     float* h_wts_ = nullptr;                      ///< pinned: their weights, for step()'s and window()'s rows (bells())
     /// While moe() takes several rows: their picks from the card (h_ids_, h_wts_), as a token alone routes there
@@ -3752,6 +3755,7 @@ protected:
     void* side_st_ = nullptr;        ///< non-blocking auxiliary compute stream (Shared Expert / GDN overlap)
     void* ev_side_fork_ = nullptr;   ///< st_ -> side_st_ dependency event
     void* ev_side_done_ = nullptr;   ///< side_st_ -> st_ join event
+    bool hip_sh_side_pending_ = false;  ///< SharedExpert running concurrently on side_st_ during decode moe_card
     std::atomic<int64_t> swap_htod_bytes_{0};
     std::atomic<int64_t> swap_htod_count_{0};
     // A fixed, packed host subset. Entries are immutable until the follower has joined.

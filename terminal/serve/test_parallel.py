@@ -2576,6 +2576,74 @@ class SharedPrefixCoalesceTests(FakeEngineCase):
         self.assertTrue(bgen_delays and bgen_delays[0] < 0.15,
                         f"leader must send BGEN immediately upon waking (~20ms), not after 300ms; got {bgen_delays}")
 
+    def test_solo_wait_early_tokenizing_wakeup_keeps_coalesce_burst_wait(self):
+        self._start_sp(slots=4, more=("--bintok",))
+        shared = [65 + (i % 26) for i in range(1500)]
+        prompts = [shared + [65 + ((i + 1 + 6 * s) % 26) for i in range(60)] for s in range(4)]
+        out, errs = {}, []
+        skip_waits = []
+        picked_counts = []
+        leader_in_coalesce = threading.Event()
+        followers_go = threading.Event()
+        orig_coalesce = self.engine._coalesce
+        orig_sleep = server.time.sleep
+
+        def spy_coalesce(cancel, lead_prompt, skip_wait=False):
+            skip_waits.append(skip_wait)
+            leader_in_coalesce.set()
+            n = orig_coalesce(cancel, lead_prompt, skip_wait=skip_wait)
+            picked_counts.append(n)
+            return n
+
+        def run_leader():
+            try:
+                out[0] = [t for t in self.engine.generate_batched(prompts[0], 8, {}, threading.Event()) if t is not None]
+            except Exception as e:
+                errs.append((0, repr(e)))
+
+        def run_tok_follower():
+            orig_sleep(0.025)
+            cancel = threading.Event()
+            tok = self.engine.begin_tokenizing(cancel)
+            try:
+                leader_in_coalesce.wait(5.0)
+                followers_go.set()
+                orig_sleep(0.005)
+                out[1] = [t for t in self.engine.generate_batched(prompts[1], 8, {}, cancel) if t is not None]
+            except Exception as e:
+                errs.append((1, repr(e)))
+            finally:
+                self.engine.end_tokenizing(tok)
+
+        def run_late_follower(idx, delay_s):
+            followers_go.wait(5.0)
+            if delay_s:
+                orig_sleep(delay_s)
+            try:
+                out[idx] = [t for t in self.engine.generate_batched(prompts[idx], 8, {}, threading.Event()) if t is not None]
+            except Exception as e:
+                errs.append((idx, repr(e)))
+
+        with mock.patch.dict(os.environ, {"STRATA_COALESCE_SHARED_PREFIX": "1"}), \
+             mock.patch.object(self.engine, "_coalesce", side_effect=spy_coalesce), \
+             mock.patch.object(server, "COALESCE_WAIT_MS", 200):
+            threads = [
+                threading.Thread(target=run_leader),
+                threading.Thread(target=run_tok_follower),
+                threading.Thread(target=run_late_follower, args=(2, 0.0)),
+                threading.Thread(target=run_late_follower, args=(3, 0.040)),
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(30)
+        self.assertEqual(errs, [])
+        self.assertEqual(len(out), 4)
+        self.assertTrue(skip_waits and skip_waits[0] is False,
+                        f"leader woken solely by in-flight tokenizing must pass skip_wait=False; got {skip_waits}")
+        self.assertTrue(picked_counts and picked_counts[0] >= 3,
+                        f"leader must gather late burst followers instead of splitting early; picked={picked_counts}")
+
     def test_cold_cache_unconfirmed_follower_recoalesces_waiting_siblings(self):
         self._start_sp(slots=4)
         shared = [(i % 200) + 10 for i in range(19000)]

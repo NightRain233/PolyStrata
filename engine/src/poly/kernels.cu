@@ -374,9 +374,10 @@ gemv_vec1_kernel(const W* __restrict__ w, const float* __restrict__ x, float* __
     if (lane == 0) y[tok] = acc;
 }
 
-// Vectorized Wave32-per-row BF16/F32 decode GEMV (single or paired, 1..8 tokens sharing weight reads):
-// ZERO LDS, ZERO __syncthreads(), 4x uint4/float4 load-ahead + wave/CTA column rotation (breaks 4 KiB
-// power-of-2 DRAM bank / MALL set conflicts on n_in=2048 BF16!) + DPP reduction!
+// Vectorized Wave32-per-row BF16/F32 decode GEMV (single or paired, 1..64 tokens sharing weight reads):
+// ZERO LDS, ZERO __syncthreads(), load-ahead + wave/CTA column rotation (breaks 4 KiB
+// power-of-2 DRAM bank / MALL set conflicts on n_in=2048 BF16!) + DPP reduction.
+// For rows > MAX_R, blockIdx.y tiles rows in blocks of MAX_R (e.g. MAX_R=32 handles rows=1..64 in 1-2 passes).
 template<typename W, int MAX_R, int WAVES = 4>
 __global__ void __launch_bounds__(WAVES * 32)
 gemv_hip_vec_kernel(const W* __restrict__ w1, const W* __restrict__ w2, const float* __restrict__ x,
@@ -386,11 +387,15 @@ gemv_hip_vec_kernel(const W* __restrict__ w1, const W* __restrict__ w2, const fl
     const int lane = threadIdx.x & 31;
     const int g_row = int(blockIdx.x) * WAVES + wave;
     if (g_row >= n_out1 + n_out2) return;
+    const int r0 = int(blockIdx.y) * MAX_R;
+    const int nr = min(MAX_R, rows - r0);
+    if (nr <= 0) return;
     const bool second = g_row >= n_out1;
     const int o = second ? (g_row - n_out1) : g_row;
     const int n_out = second ? n_out2 : n_out1;
     const W* wr = (second ? w2 : w1) + size_t(o) * size_t(n_in);
-    float* yr = second ? y2 : y1;
+    const float* xr = x + size_t(r0) * size_t(n_in);
+    float* yr = (second ? y2 : y1) + size_t(r0) * size_t(n_out);
 
     float acc[MAX_R];
 #pragma unroll
@@ -406,52 +411,54 @@ gemv_hip_vec_kernel(const W* __restrict__ w1, const W* __restrict__ w2, const fl
 #endif
     if constexpr (sizeof(W) == 2) {
         const uint4* w8 = reinterpret_cast<const uint4*>(wr);
-        const float4* x4 = reinterpret_cast<const float4*>(x);
+        const float4* x4 = reinterpret_cast<const float4*>(xr);
         const int stride4 = n_in >> 2;
         int i = lane;
-        for (; i + 96 < n8; i += 128) {
-            const int i0 = pow2 ? ((i + 0 + rot) & mask) : (i + 0);
-            const int i1 = pow2 ? ((i + 32 + rot) & mask) : (i + 32);
-            const int i2 = pow2 ? ((i + 64 + rot) & mask) : (i + 64);
-            const int i3 = pow2 ? ((i + 96 + rot) & mask) : (i + 96);
-            const uint4 w0 = __ldg(w8 + i0);
-            const uint4 w1v = __ldg(w8 + i1);
-            const uint4 w2v = __ldg(w8 + i2);
-            const uint4 w3v = __ldg(w8 + i3);
-            const float a0 = __uint_as_float(w0.x << 16), a1 = __uint_as_float(w0.x & 0xFFFF0000u);
-            const float a2 = __uint_as_float(w0.y << 16), a3 = __uint_as_float(w0.y & 0xFFFF0000u);
-            const float a4 = __uint_as_float(w0.z << 16), a5 = __uint_as_float(w0.z & 0xFFFF0000u);
-            const float a6 = __uint_as_float(w0.w << 16), a7 = __uint_as_float(w0.w & 0xFFFF0000u);
-            const float b0 = __uint_as_float(w1v.x << 16), b1 = __uint_as_float(w1v.x & 0xFFFF0000u);
-            const float b2 = __uint_as_float(w1v.y << 16), b3 = __uint_as_float(w1v.y & 0xFFFF0000u);
-            const float b4 = __uint_as_float(w1v.z << 16), b5 = __uint_as_float(w1v.z & 0xFFFF0000u);
-            const float b6 = __uint_as_float(w1v.w << 16), b7 = __uint_as_float(w1v.w & 0xFFFF0000u);
-            const float c0 = __uint_as_float(w2v.x << 16), c1 = __uint_as_float(w2v.x & 0xFFFF0000u);
-            const float c2 = __uint_as_float(w2v.y << 16), c3 = __uint_as_float(w2v.y & 0xFFFF0000u);
-            const float c4 = __uint_as_float(w2v.z << 16), c5 = __uint_as_float(w2v.z & 0xFFFF0000u);
-            const float c6 = __uint_as_float(w2v.w << 16), c7 = __uint_as_float(w2v.w & 0xFFFF0000u);
-            const float d0 = __uint_as_float(w3v.x << 16), d1 = __uint_as_float(w3v.x & 0xFFFF0000u);
-            const float d2 = __uint_as_float(w3v.y << 16), d3 = __uint_as_float(w3v.y & 0xFFFF0000u);
-            const float d4 = __uint_as_float(w3v.z << 16), d5 = __uint_as_float(w3v.z & 0xFFFF0000u);
-            const float d6 = __uint_as_float(w3v.w << 16), d7 = __uint_as_float(w3v.w & 0xFFFF0000u);
+        if constexpr (MAX_R <= 8) {
+            for (; i + 96 < n8; i += 128) {
+                const int i0 = pow2 ? ((i + 0 + rot) & mask) : (i + 0);
+                const int i1 = pow2 ? ((i + 32 + rot) & mask) : (i + 32);
+                const int i2 = pow2 ? ((i + 64 + rot) & mask) : (i + 64);
+                const int i3 = pow2 ? ((i + 96 + rot) & mask) : (i + 96);
+                const uint4 w0 = __ldg(w8 + i0);
+                const uint4 w1v = __ldg(w8 + i1);
+                const uint4 w2v = __ldg(w8 + i2);
+                const uint4 w3v = __ldg(w8 + i3);
+                const float a0 = __uint_as_float(w0.x << 16), a1 = __uint_as_float(w0.x & 0xFFFF0000u);
+                const float a2 = __uint_as_float(w0.y << 16), a3 = __uint_as_float(w0.y & 0xFFFF0000u);
+                const float a4 = __uint_as_float(w0.z << 16), a5 = __uint_as_float(w0.z & 0xFFFF0000u);
+                const float a6 = __uint_as_float(w0.w << 16), a7 = __uint_as_float(w0.w & 0xFFFF0000u);
+                const float b0 = __uint_as_float(w1v.x << 16), b1 = __uint_as_float(w1v.x & 0xFFFF0000u);
+                const float b2 = __uint_as_float(w1v.y << 16), b3 = __uint_as_float(w1v.y & 0xFFFF0000u);
+                const float b4 = __uint_as_float(w1v.z << 16), b5 = __uint_as_float(w1v.z & 0xFFFF0000u);
+                const float b6 = __uint_as_float(w1v.w << 16), b7 = __uint_as_float(w1v.w & 0xFFFF0000u);
+                const float c0 = __uint_as_float(w2v.x << 16), c1 = __uint_as_float(w2v.x & 0xFFFF0000u);
+                const float c2 = __uint_as_float(w2v.y << 16), c3 = __uint_as_float(w2v.y & 0xFFFF0000u);
+                const float c4 = __uint_as_float(w2v.z << 16), c5 = __uint_as_float(w2v.z & 0xFFFF0000u);
+                const float c6 = __uint_as_float(w2v.w << 16), c7 = __uint_as_float(w2v.w & 0xFFFF0000u);
+                const float d0 = __uint_as_float(w3v.x << 16), d1 = __uint_as_float(w3v.x & 0xFFFF0000u);
+                const float d2 = __uint_as_float(w3v.y << 16), d3 = __uint_as_float(w3v.y & 0xFFFF0000u);
+                const float d4 = __uint_as_float(w3v.z << 16), d5 = __uint_as_float(w3v.z & 0xFFFF0000u);
+                const float d6 = __uint_as_float(w3v.w << 16), d7 = __uint_as_float(w3v.w & 0xFFFF0000u);
 #pragma unroll
-            for (int t = 0; t < MAX_R; ++t) {
-                if (t < rows) {
-                    const float4* xt = x4 + size_t(t) * size_t(stride4);
-                    const float4 xa0 = xt[2 * i0 + 0], xa1 = xt[2 * i0 + 1];
-                    const float4 xb0 = xt[2 * i1 + 0], xb1 = xt[2 * i1 + 1];
-                    const float4 xc0 = xt[2 * i2 + 0], xc1 = xt[2 * i2 + 1];
-                    const float4 xd0 = xt[2 * i3 + 0], xd1 = xt[2 * i3 + 1];
-                    float s0 = acc[t], s1 = 0.0f;
-                    s0 = fmaf(a0, xa0.x, s0); s1 = fmaf(a1, xa0.y, s1); s0 = fmaf(a2, xa0.z, s0); s1 = fmaf(a3, xa0.w, s1);
-                    s0 = fmaf(a4, xa1.x, s0); s1 = fmaf(a5, xa1.y, s1); s0 = fmaf(a6, xa1.z, s0); s1 = fmaf(a7, xa1.w, s1);
-                    s0 = fmaf(b0, xb0.x, s0); s1 = fmaf(b1, xb0.y, s1); s0 = fmaf(b2, xb0.z, s0); s1 = fmaf(b3, xb0.w, s1);
-                    s0 = fmaf(b4, xb1.x, s0); s1 = fmaf(b5, xb1.y, s1); s0 = fmaf(b6, xb1.z, s0); s1 = fmaf(b7, xb1.w, s1);
-                    s0 = fmaf(c0, xc0.x, s0); s1 = fmaf(c1, xc0.y, s1); s0 = fmaf(c2, xc0.z, s0); s1 = fmaf(c3, xc0.w, s1);
-                    s0 = fmaf(c4, xc1.x, s0); s1 = fmaf(c5, xc1.y, s1); s0 = fmaf(c6, xc1.z, s0); s1 = fmaf(c7, xc1.w, s1);
-                    s0 = fmaf(d0, xd0.x, s0); s1 = fmaf(d1, xd0.y, s1); s0 = fmaf(d2, xd0.z, s0); s1 = fmaf(d3, xd0.w, s1);
-                    s0 = fmaf(d4, xd1.x, s0); s1 = fmaf(d5, xd1.y, s1); s0 = fmaf(d6, xd1.z, s0); s1 = fmaf(d7, xd1.w, s1);
-                    acc[t] = s0 + s1;
+                for (int t = 0; t < MAX_R; ++t) {
+                    if (t < nr) {
+                        const float4* xt = x4 + size_t(t) * size_t(stride4);
+                        const float4 xa0 = xt[2 * i0 + 0], xa1 = xt[2 * i0 + 1];
+                        const float4 xb0 = xt[2 * i1 + 0], xb1 = xt[2 * i1 + 1];
+                        const float4 xc0 = xt[2 * i2 + 0], xc1 = xt[2 * i2 + 1];
+                        const float4 xd0 = xt[2 * i3 + 0], xd1 = xt[2 * i3 + 1];
+                        float s0 = acc[t], s1 = 0.0f;
+                        s0 = fmaf(a0, xa0.x, s0); s1 = fmaf(a1, xa0.y, s1); s0 = fmaf(a2, xa0.z, s0); s1 = fmaf(a3, xa0.w, s1);
+                        s0 = fmaf(a4, xa1.x, s0); s1 = fmaf(a5, xa1.y, s1); s0 = fmaf(a6, xa1.z, s0); s1 = fmaf(a7, xa1.w, s1);
+                        s0 = fmaf(b0, xb0.x, s0); s1 = fmaf(b1, xb0.y, s1); s0 = fmaf(b2, xb0.z, s0); s1 = fmaf(b3, xb0.w, s1);
+                        s0 = fmaf(b4, xb1.x, s0); s1 = fmaf(b5, xb1.y, s1); s0 = fmaf(b6, xb1.z, s0); s1 = fmaf(b7, xb1.w, s1);
+                        s0 = fmaf(c0, xc0.x, s0); s1 = fmaf(c1, xc0.y, s1); s0 = fmaf(c2, xc0.z, s0); s1 = fmaf(c3, xc0.w, s1);
+                        s0 = fmaf(c4, xc1.x, s0); s1 = fmaf(c5, xc1.y, s1); s0 = fmaf(c6, xc1.z, s0); s1 = fmaf(c7, xc1.w, s1);
+                        s0 = fmaf(d0, xd0.x, s0); s1 = fmaf(d1, xd0.y, s1); s0 = fmaf(d2, xd0.z, s0); s1 = fmaf(d3, xd0.w, s1);
+                        s0 = fmaf(d4, xd1.x, s0); s1 = fmaf(d5, xd1.y, s1); s0 = fmaf(d6, xd1.z, s0); s1 = fmaf(d7, xd1.w, s1);
+                        acc[t] = s0 + s1;
+                    }
                 }
             }
         }
@@ -464,7 +471,7 @@ gemv_hip_vec_kernel(const W* __restrict__ w1, const W* __restrict__ w2, const fl
             const float a6 = __uint_as_float(wa.w << 16), a7 = __uint_as_float(wa.w & 0xFFFF0000u);
 #pragma unroll
             for (int t = 0; t < MAX_R; ++t) {
-                if (t < rows) {
+                if (t < nr) {
                     const float4* xt = x4 + size_t(t) * size_t(stride4);
                     const float4 xa0 = xt[2 * i0 + 0], xa1 = xt[2 * i0 + 1];
                     float s = acc[t];
@@ -476,14 +483,14 @@ gemv_hip_vec_kernel(const W* __restrict__ w1, const W* __restrict__ w2, const fl
         }
     } else {
         const float4* w4 = reinterpret_cast<const float4*>(wr);
-        const float4* x4 = reinterpret_cast<const float4*>(x);
+        const float4* x4 = reinterpret_cast<const float4*>(xr);
         const int stride4 = n_in >> 2;
         for (int i = lane; i < n8; i += 32) {
             const int i0 = pow2 ? ((i + rot) & mask) : i;
             const float4 wa0 = __ldg(w4 + 2 * i0 + 0), wa1 = __ldg(w4 + 2 * i0 + 1);
 #pragma unroll
             for (int t = 0; t < MAX_R; ++t) {
-                if (t < rows) {
+                if (t < nr) {
                     const float4* xt = x4 + size_t(t) * size_t(stride4);
                     const float4 xa0 = xt[2 * i0 + 0], xa1 = xt[2 * i0 + 1];
                     float s = acc[t];
@@ -500,7 +507,7 @@ gemv_hip_vec_kernel(const W* __restrict__ w1, const W* __restrict__ w2, const fl
 #endif
 #pragma unroll
     for (int t = 0; t < MAX_R; ++t) {
-        if (t < rows) {
+        if (t < nr) {
             const float s = warp_sum(acc[t]);
             if (lane == 0) yr[size_t(t) * size_t(n_out) + o] = s;
         }
@@ -511,25 +518,32 @@ template<typename W>
 bool try_gemv_hip_vec(const W* w1, const W* w2, const float* x, float* y1, float* y2,
                       int n_in, int n_out1, int n_out2, int rows, cudaStream_t s) {
 #if defined(STRATA_USE_HIP)
-    if (rows < 1 || rows > 8 || n_in < 256 || (n_in & 7) != 0) return false;
+    if (rows < 1 || rows > 64 || n_in < 256 || (n_in & 7) != 0) return false;
     if (((reinterpret_cast<uintptr_t>(x) & 15u) != 0u) ||
         ((reinterpret_cast<uintptr_t>(w1) & 15u) != 0u) ||
         (n_out2 > 0 && ((reinterpret_cast<uintptr_t>(w2) & 15u) != 0u)))
         return false;
     const int tot = n_out1 + n_out2;
-    if (tot <= 1024) {
-        const unsigned grid = (unsigned) ((tot + 1) >> 1);
-        if (rows == 1) gemv_hip_vec_kernel<W, 1, 2><<<grid, 64, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2, 1);
-        else if (rows == 2) gemv_hip_vec_kernel<W, 2, 2><<<grid, 64, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2, 2);
-        else if (rows <= 4) gemv_hip_vec_kernel<W, 4, 2><<<grid, 64, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2, rows);
-        else gemv_hip_vec_kernel<W, 8, 2><<<grid, 64, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2, rows);
-        return true;
-    }
-    const unsigned grid = (unsigned) ((tot + 3) >> 2);
-    if (rows == 1) gemv_hip_vec_kernel<W, 1, 4><<<grid, 128, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2, 1);
-    else if (rows == 2) gemv_hip_vec_kernel<W, 2, 4><<<grid, 128, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2, 2);
-    else if (rows <= 4) gemv_hip_vec_kernel<W, 4, 4><<<grid, 128, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2, rows);
-    else gemv_hip_vec_kernel<W, 8, 4><<<grid, 128, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2, rows);
+    auto launch_w = [&]<int WAVES>() {
+        const unsigned gx = (unsigned) ((tot + WAVES - 1) / WAVES);
+        constexpr int kThreads = WAVES * 32;
+        if (rows == 1) {
+            gemv_hip_vec_kernel<W, 1, WAVES><<<dim3(gx, 1u), kThreads, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2, 1);
+        } else if (rows == 2) {
+            gemv_hip_vec_kernel<W, 2, WAVES><<<dim3(gx, 1u), kThreads, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2, 2);
+        } else if (rows <= 4) {
+            gemv_hip_vec_kernel<W, 4, WAVES><<<dim3(gx, 1u), kThreads, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2, rows);
+        } else if (rows <= 8) {
+            gemv_hip_vec_kernel<W, 8, WAVES><<<dim3(gx, 1u), kThreads, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2, rows);
+        } else if (rows <= 16) {
+            gemv_hip_vec_kernel<W, 16, WAVES><<<dim3(gx, 1u), kThreads, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2, rows);
+        } else {
+            const unsigned gy = (unsigned) ((rows + 31) >> 5);
+            gemv_hip_vec_kernel<W, 32, WAVES><<<dim3(gx, gy), kThreads, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2, rows);
+        }
+    };
+    if (tot <= 1024) launch_w.template operator()<2>();
+    else launch_w.template operator()<4>();
     return true;
 #else
     (void) w1; (void) w2; (void) x; (void) y1; (void) y2;
@@ -1971,94 +1985,89 @@ __global__ void route_kernel(const float* __restrict__ logits, int n_expert, int
 }
 
 #if (defined(__HIPCC__) || defined(STRATA_USE_HIP)) && !defined(STRATA_HIP_GFX906)
-// 256-thread (8-wave, 1 expert/thread) softmax router for n_expert == 256, gate == 0, no bias/escale,
-// bias_from_rank == 0, n_used <= 16. Computes 1 exact expf() per thread (8x less serial libm work than
-// single-wave route_kernel<8>) with 1 __syncthreads() per Top-K pick.
-__global__ void __launch_bounds__(256)
+// 1-wave (32-thread, 0-barrier, 0-LDS) softmax router for n_expert == 256, gate == 0, no bias/escale,
+// bias_from_rank == 0, n_used <= 16. Each lane owns 8 experts (strided by 32 for 100% coalesced loads),
+// computing max, exp/sum, and Top-K purely in registers via DPP shuffles (eliminates 17 __syncthreads()/launch!).
+__global__ void __launch_bounds__(32)
 route_256_softmax_hip_kernel(const float* __restrict__ logits, int n_used, int rows, float in_scale,
                              bool norm, float w_scale, int32_t* __restrict__ ids, float* __restrict__ w) {
     const int row = (int) blockIdx.x;
     if (row >= rows) return;
-    const int tid = (int) threadIdx.x;
-    const int wave = tid >> 5;
-    const int lane = tid & 31;
+    const int lane = (int) threadIdx.x;
+    const float* lg = logits + (size_t) row * 256u;
 
-    __shared__ float s_mx[8];
-    __shared__ float s_sm[8];
-    __shared__ float s_val[8];
-    __shared__ int s_id[8];
-
-    const float raw = logits[(size_t) row * 256u + (size_t) tid] * in_scale;
-    float mx = raw;
+    float raw[8];
+    float mx = -INFINITY;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        raw[k] = lg[lane + (k << 5)] * in_scale;
+        mx = fmaxf(mx, raw[k]);
+    }
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, hip_xor_lane_f(mx, o));
-    if (lane == 0) s_mx[wave] = mx;
-    __syncthreads();
-    mx = s_mx[0];
-#pragma unroll
-    for (int i = 1; i < 8; ++i) mx = fmaxf(mx, s_mx[i]);
 
-    const float e = expf(raw - mx);
-    float sm = warp_sum(e);
-    if (lane == 0) s_sm[wave] = sm;
-    __syncthreads();
-    float tot = 0.0f;
+    float e[8];
+    float sm = 0.0f;
 #pragma unroll
-    for (int i = 0; i < 8; ++i) tot += s_sm[i];
+    for (int k = 0; k < 8; ++k) {
+        e[k] = expf(raw[k] - mx);
+        sm += e[k];
+    }
+    const float tot = warp_sum(sm);
     const float inv = 1.0f / tot;
-    float p = e * inv;
-    float pick = p;
-    if (!(pick > -INFINITY)) {
-        pick = -FLT_MAX;
-        p = 0.0f;
+
+    float pick[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        float p = e[k] * inv;
+        pick[k] = (p > -INFINITY) ? p : -FLT_MAX;
     }
 
     float sum = 0.0f;
     float my_w = 0.0f;
     int my_id = 0;
     for (int j = 0; j < n_used; ++j) {
-        float bv = pick;
-        int bi = tid;
+        float bv = pick[0];
+        int bi = lane;
+#pragma unroll
+        for (int k = 1; k < 8; ++k) {
+            const float vk = pick[k];
+            const int ik = lane + (k << 5);
+            if (vk > bv || (vk == bv && ik < bi)) {
+                bv = vk;
+                bi = ik;
+            }
+        }
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) {
             const float ov = hip_xor_lane_f(bv, o);
             const int oi = hip_xor_lane_i(bi, o);
-            if (ov > bv || (ov == bv && oi < bi)) bv = ov, bi = oi;
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
+            }
         }
-        if (lane == 0) {
-            s_val[wave] = bv;
-            s_id[wave] = bi;
-        }
-        __syncthreads();
-        float best = s_val[0];
-        int at = s_id[0];
+        const int at = (bi >= 0 && bi < 256) ? bi : j;
+        const float pw = (bv >= 0.0f && isfinite(bv)) ? bv : 0.0f;
+        if ((at & 31) == lane) {
+            const int slot = at >> 5;
 #pragma unroll
-        for (int i = 1; i < 8; ++i) {
-            const float ov = s_val[i];
-            const int oi = s_id[i];
-            if (ov > best || (ov == best && oi < at)) best = ov, at = oi;
+            for (int k = 0; k < 8; ++k) {
+                if (k == slot) pick[k] = -INFINITY;
+            }
         }
-        if (at >= 256) at = j;
-        const float pw = (best >= 0.0f && isfinite(best)) ? best : 0.0f;
-        if (tid == at) pick = -INFINITY;
         sum += pw;
-        if (tid == j) {
+        if (lane == j) {
             my_w = pw;
             my_id = at;
         }
-        if (j + 1 < n_used) __syncthreads();
     }
-    if (tid >= n_used) return;
-    if (my_id < 0 || my_id >= 256) {
-        ids[(size_t) row * (size_t) n_used + (size_t) tid] = 0;
-        w[(size_t) row * (size_t) n_used + (size_t) tid] = 0.0f;
-        return;
-    }
+    if (lane >= n_used) return;
     float v = my_w;
     if (norm) v /= fmaxf(sum, 6.103515625e-5f);
     if (w_scale != 0.0f) v *= w_scale;
-    ids[(size_t) row * (size_t) n_used + (size_t) tid] = my_id;
-    w[(size_t) row * (size_t) n_used + (size_t) tid] = v;
+    ids[(size_t) row * (size_t) n_used + (size_t) lane] = my_id;
+    w[(size_t) row * (size_t) n_used + (size_t) lane] = v;
 }
 #endif
 
@@ -5333,7 +5342,7 @@ void route_rows(const float* logits, int n_expert, int n_used, int rows, int gat
 #if (defined(__HIPCC__) || defined(STRATA_USE_HIP)) && !defined(STRATA_HIP_GFX906)
     if (WARP == 32 && n_expert == 256 && gate == 0 && !bias && !escale && bias_from_rank == 0 && n_used >= 1 &&
         n_used <= 16) {
-        route_256_softmax_hip_kernel<<<(unsigned) rows, 256, 0, cs(stream)>>>(
+        route_256_softmax_hip_kernel<<<(unsigned) rows, 32, 0, cs(stream)>>>(
             logits, n_used, rows, in_scale, norm, w_scale, ids, w);
         return;
     }

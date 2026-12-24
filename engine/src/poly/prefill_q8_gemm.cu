@@ -28,6 +28,10 @@
 #define STRATA_PREFILL_Q8_HAVE_TMA_HDR 1
 #endif
 #define STRATA_PREFILL_Q8_CUDA 1
+#elif defined(__HIPCC__) || defined(STRATA_USE_HIP)
+#include "strata/kernels/gfx_arch.hpp"
+#include <cuda_runtime.h>
+#define STRATA_PREFILL_Q8_HIP 1
 #endif
 
 // Local patch: __grid_constant__ needs compute_70+; drop it for Pascal (sm_6x) device passes.
@@ -48,6 +52,32 @@ std::atomic<int> g_tile_hint{0};
 inline size_t scale_off(int64_t rows, int64_t cols) noexcept {
     return (static_cast<size_t>(rows) * static_cast<size_t>(cols) + 15u) & ~size_t(15u);
 }
+
+#if defined(STRATA_PREFILL_Q8_HIP)
+bool hip_q8_planes_supported() noexcept {
+#if !defined(STRATA_WMMA_GFX11)
+    return false;
+#else
+    static std::atomic<int> arch[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    int cached = arch[dev].load(std::memory_order_relaxed);
+    if (cached == 0) {
+        cudaDeviceProp p{};
+        if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        cached = strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName) ? 1 : 2;
+        arch[dev].store(cached, std::memory_order_relaxed);
+    }
+    return cached == 1;
+#endif
+}
+#endif
 
 }  // namespace
 
@@ -82,6 +112,18 @@ bool q8_tc_enabled() noexcept {
 void q8_tc_override(int mode) noexcept { g_q8_tc_override.store(mode, std::memory_order_relaxed); }
 
 bool q8_planes_enabled() noexcept {
+#if defined(STRATA_PREFILL_Q8_HIP)
+    if (!hip_q8_planes_supported()) return false;
+    const int ov = g_q8_planes_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov > 0;
+    static const bool env_on = []() {
+        const char* vh = std::getenv("STRATA_POLY_HIP_Q8_PLANES");
+        if (vh && *vh) return vh[0] != '0';
+        // Default OFF on AMD gfx11: contiguous Q8_0 outperforms split-plane Q8 on gfx1151 (opt-in via =1).
+        return false;
+    }();
+    return env_on;
+#else
     const int ov = g_q8_planes_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov > 0 && q8_tc_device_supported();
     if (!q8_tc_enabled() || !q8_tc_device_supported()) return false;
@@ -91,6 +133,7 @@ bool q8_planes_enabled() noexcept {
         return !(v && v[0] == '0');
     }();
     return env_on;
+#endif
 }
 
 void q8_planes_override(int mode) noexcept { g_q8_planes_override.store(mode, std::memory_order_relaxed); }
@@ -101,14 +144,92 @@ TileHint tile_hint() noexcept { return static_cast<TileHint>(g_tile_hint.load(st
 
 #if !defined(STRATA_PREFILL_Q8_CUDA)
 
+#if defined(STRATA_PREFILL_Q8_HIP)
+namespace {
+
+inline cudaStream_t hip_cs(void* s) { return static_cast<cudaStream_t>(s); }
+
+void hip_ck(const char* what) {
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) throw std::runtime_error(std::string("prefill_q8 ") + what + ": " + cudaGetErrorString(e));
+}
+
+__global__ void hip_repack_q8_0_to_planes_kernel(const uint8_t* __restrict__ src, int64_t rows, int64_t nb,
+                                                 uint8_t* __restrict__ dst) {
+    const int64_t b = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+    if (b >= rows * nb) return;
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int64_t r = b / nb, k = b - r * nb;
+    const uint8_t* bp = src + b * 34;
+    dst[(r * nb + k) * 32 + lane] = bp[2 + lane];
+    if (lane == 0) {
+        uint8_t* sc = dst + rows * nb * 32 + (r * nb + k) * 2;
+        sc[0] = bp[0];
+        sc[1] = bp[1];
+    }
+}
+
+__global__ void hip_unpack_planes_to_q8_0_kernel(const uint8_t* __restrict__ src, int64_t rows, int64_t nb,
+                                                 uint8_t* __restrict__ dst) {
+    const int64_t b = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+    if (b >= rows * nb) return;
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int64_t r = b / nb, k = b - r * nb;
+    uint8_t* bp = dst + b * 34;
+    bp[2 + lane] = src[(r * nb + k) * 32 + lane];
+    if (lane == 0) {
+        const uint8_t* sc = src + rows * nb * 32 + (r * nb + k) * 2;
+        bp[0] = sc[0];
+        bp[1] = sc[1];
+    }
+}
+
+}  // namespace
+
+void repack_q8_0_to_planes(const void* blocks, int64_t rows, int64_t cols, void* planes, void* stream) {
+    if (rows <= 0 || cols <= 0) return;
+    if ((cols & 31) != 0) throw std::invalid_argument("prefill_q8 repack_q8_0_to_planes: cols must be multiple of 32");
+    const int64_t nb = cols >> 5;
+    const int64_t nblocks = rows * nb;
+    hip_repack_q8_0_to_planes_kernel<<<static_cast<unsigned>((nblocks + 7) / 8), 256, 0, hip_cs(stream)>>>(
+        static_cast<const uint8_t*>(blocks), rows, nb, static_cast<uint8_t*>(planes));
+    hip_ck("repack_q8_0_to_planes");
+}
+
+bool repack_q8_0_to_planes_inplace(void* buf, int64_t rows, int64_t cols,
+                                   void* temp_buf, size_t temp_bytes, void* stream) {
+    if (!buf || !temp_buf || rows <= 0 || cols <= 0 || (cols & 31) != 0) return false;
+    const size_t bytes = q8_planes_bytes(rows, cols);
+    if (temp_bytes < bytes) return false;
+    repack_q8_0_to_planes(buf, rows, cols, temp_buf, stream);
+    const cudaError_t e = cudaMemcpyAsync(buf, temp_buf, bytes, cudaMemcpyDeviceToDevice, hip_cs(stream));
+    if (e != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return true;
+}
+
+void unpack_planes_to_q8_0(const void* planes, int64_t rows, int64_t cols, void* blocks, void* stream) {
+    if (rows <= 0 || cols <= 0) return;
+    if ((cols & 31) != 0) throw std::invalid_argument("prefill_q8 unpack_planes_to_q8_0: cols must be multiple of 32");
+    const int64_t nb = cols >> 5;
+    const int64_t nblocks = rows * nb;
+    hip_unpack_planes_to_q8_0_kernel<<<static_cast<unsigned>((nblocks + 7) / 8), 256, 0, hip_cs(stream)>>>(
+        static_cast<const uint8_t*>(planes), rows, nb, static_cast<uint8_t*>(blocks));
+    hip_ck("unpack_planes_to_q8_0");
+}
+#else
+void repack_q8_0_to_planes(const void*, int64_t, int64_t, void*, void*) {}
+bool repack_q8_0_to_planes_inplace(void*, int64_t, int64_t, void*, size_t, void*) { return false; }
+void unpack_planes_to_q8_0(const void*, int64_t, int64_t, void*, void*) {}
+#endif
+
 bool q8_tc_device_supported() noexcept { return false; }
 void quantize_f32(const float*, int64_t, int64_t, int64_t, void*, void*) {}
 void quantize_h16(const uint16_t*, bool, int64_t, int64_t, int64_t, void*, void*) {}
 void from_q8_0(const void*, int64_t, int64_t, int64_t, int8_t*, uint16_t*, void*) {}
 void transpose_scales(const uint16_t*, int64_t, int64_t, uint16_t*, void*) {}
-void repack_q8_0_to_planes(const void*, int64_t, int64_t, void*, void*) {}
-bool repack_q8_0_to_planes_inplace(void*, int64_t, int64_t, void*, size_t, void*) { return false; }
-void unpack_planes_to_q8_0(const void*, int64_t, int64_t, void*, void*) {}
 bool gemm_segmented(const Segment*, int, int64_t, const void*, int64_t, Epilogue, void*) { return false; }
 bool gemm(const int8_t*, const uint16_t*, int64_t, int64_t, const void*, int64_t, float*, int64_t, Epilogue, void*,
           float) {
