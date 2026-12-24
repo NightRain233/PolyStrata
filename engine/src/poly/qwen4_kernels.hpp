@@ -565,7 +565,8 @@ void q4_qsa_score_f16(const float* idx_q, const uint16_t* idx_pool_f16, float* s
 #endif
                       );
 #if !defined(STRATA_GPU_METAL)
-void q4_qsa_score_f16_tiled(bool on);   // tiled/decode fast paths (default) vs warp-per-block generic, for tests
+void q4_qsa_score_f16_tiled(bool on);         // tiled/decode fast paths (default) vs warp-per-block generic, for tests
+void q4_qsa_score_f16_tc_override(int mode);  // -1=env (STRATA_POLY_IDX_POOL_FP16_TC), 0=off, 1=on, for tests
 #endif
 #endif
 
