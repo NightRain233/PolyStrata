@@ -55,6 +55,8 @@ EDITABLE = [
     ("api_monitor", "bool", "Keep the last 100 requests' prompts and answers in memory for /api-monitor"),
     ("trace_events", "bool",
      "Emit lightweight engine timing trace events (TTRACE) for /v1/trace and Monitor #ttrace (off by default)"),
+    ("exact_top_k", "bool",
+     "Forward exact top_k (including 0 and >64) to strata-poly instead of clamping to 64 (off by default)"),
     ("switch_on_request", "bool", "List every installed model in /v1/models and load the one a request names "
                                   "(#38; read from the config the server starts with)"),
     ("open_browser", "bool", "Open the Monitor page in the browser when the model is ready"),
