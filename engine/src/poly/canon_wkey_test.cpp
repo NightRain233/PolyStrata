@@ -9,8 +9,11 @@
 
 using strata::poly::append_canon_step_wkey;
 using strata::poly::append_canon_win_wkey;
+using strata::poly::append_indirect_step_wkey;
 using strata::poly::kCanonWkeySentinel;
+using strata::poly::kIndirectWkeySentinel;
 using strata::poly::parse_cuda_canon_wkey_env;
+using strata::poly::parse_cuda_indirect_graph_env;
 
 namespace {
 
@@ -312,6 +315,117 @@ void test_disjointness_from_legacy_and_between_modes() {
     }
 }
 
+void test_indirect_env_and_wkey() {
+    CHECK(!parse_cuda_indirect_graph_env(nullptr));
+    CHECK(!parse_cuda_indirect_graph_env(""));
+    CHECK(!parse_cuda_indirect_graph_env("0"));
+    CHECK(!parse_cuda_indirect_graph_env("false"));
+    CHECK(!parse_cuda_indirect_graph_env("true"));
+    CHECK(!parse_cuda_indirect_graph_env("2"));
+    CHECK(!parse_cuda_indirect_graph_env("10"));
+    CHECK(!parse_cuda_indirect_graph_env(" 1"));
+    CHECK(!parse_cuda_indirect_graph_env("1 "));
+    CHECK(parse_cuda_indirect_graph_env("1"));
+
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL) || defined(STRATA_USE_HIP) || defined(__HIPCC__)
+    CHECK(!strata::poly::cuda_indirect_graph_enabled());
+#else
+    const bool expected = parse_cuda_indirect_graph_env(std::getenv("STRATA_POLY_CUDA_INDIRECT_GRAPH"));
+    CHECK(strata::poly::cuda_indirect_graph_enabled() == expected);
+#endif
+
+    // Indirect step_impl wkey omits rseq[] and rsnap_slot[], so any permutation/subset/snap assignment
+    // with the same (R, header, max_room_key, gdn_mode_key, row_mode) yields the exact same key.
+    auto make_ind_step = [](int R, int picks, int bell, int max_rk, int gdn_mode, int row_mode) {
+        std::vector<int> k{R, picks, bell};
+        append_indirect_step_wkey(k, max_rk, gdn_mode, row_mode);
+        return k;
+    };
+    auto make_ind_win = [](int R, int picks, int tree_code, int max_rk, int gdn_mode, int row_mode) {
+        std::vector<int> k{-R, picks, tree_code};
+        append_indirect_step_wkey(k, max_rk, gdn_mode, row_mode);
+        return k;
+    };
+    auto make_ind_batch = [](int R, int picks, int bell, int max_rk, int gdn_mode, int row_mode) {
+        std::vector<int> k{-2, R, picks, bell};
+        append_indirect_step_wkey(k, max_rk, gdn_mode, row_mode);
+        return k;
+    };
+
+    const auto s_a = make_ind_step(4, 1, 0, max_room_of({0, 2, 1, 2}), 0, 1);
+    const auto s_b = make_ind_step(4, 1, 0, max_room_of({2, 0, 0, 1}), 0, 1);
+    CHECK(s_a == s_b);
+    CHECK(s_a[0] == 4);
+    CHECK(s_a[3] == kIndirectWkeySentinel);
+    CHECK(kIndirectWkeySentinel != kCanonWkeySentinel);
+    CHECK(kIndirectWkeySentinel < -1);
+
+    // Sensitivity to R, max_room_key, gdn_mode_key, row_mode, and header flags.
+    CHECK(make_ind_step(5, 1, 0, 2, 0, 1) != s_a);
+    CHECK(make_ind_step(4, 1, 0, 3, 0, 1) != s_a);
+    CHECK(make_ind_step(4, 1, 0, 2, 3, 1) != s_a);
+    CHECK(make_ind_step(4, 1, 0, 2, 0, 0) != s_a);
+    CHECK(make_ind_step(4, 2, 0, 2, 0, 1) != s_a);
+    CHECK(make_ind_step(4, 1, 1, 2, 0, 1) != s_a);
+
+    // Distinct row_mode values for guesses==nullptr (0), any_guess==true (1..3), any_guess==false (5..7),
+    // and multi-draft modes (10, 11) must never collide for any snap_dtype (0..2).
+    const int distinct_row_modes[] = {0, 1, 2, 3, 5, 6, 7, 10, 11};
+    std::vector<std::vector<int>> rm_keys;
+    for (int rm : distinct_row_modes) {
+        auto k = make_ind_step(4, 1, 0, 2, 0, rm);
+        for (const auto& prev : rm_keys) CHECK(k != prev);
+        rm_keys.push_back(std::move(k));
+    }
+
+    // Disjointness across all R=1..64 vs legacy keys, canon_wkey keys, and between step/win/batch modes
+    // (including R=2 where step_windows wkey[0] == -2 matches step_batch wkey[0] == -2).
+    for (int R = 1; R <= 64; ++R) {
+        std::vector<int> rseq((size_t) R), rsnap((size_t) R, -1), rks((size_t) R, 1), counts((size_t) R, 1);
+        for (int i = 0; i < R; ++i) rseq[(size_t) i] = i;
+
+        const auto ind_step = make_ind_step(R, 1, 0, 1, 0, 0);
+        const auto ind_win = make_ind_win(R, 1, 1, 1, 4, 0);
+        const auto ind_batch = make_ind_batch(R, 1, 0, 1, 3, 12);
+
+        CHECK(ind_step[0] == R && ind_step[0] > 0);
+        CHECK(ind_win[0] == -R && ind_win[0] < 0);
+        CHECK(ind_batch[0] == -2 && ind_batch[1] == R);
+        CHECK(ind_step != ind_win);
+        CHECK(ind_step != ind_batch);
+        CHECK(ind_win != ind_batch);
+
+        const auto canon_step = build_canon_step(R, 1, 0, false, 0, rks, 0, rseq, rsnap, 0);
+        const auto canon_win = build_canon_win(R, 1, 1, rks, 4, rseq, counts);
+        CHECK(ind_step != canon_step);
+        CHECK(ind_step != canon_win);
+        CHECK(ind_win != canon_step);
+        CHECK(ind_win != canon_win);
+        CHECK(ind_batch != canon_step);
+        CHECK(ind_batch != canon_win);
+
+        for (int nl : {0, 1, 4, 41}) {
+            const auto leg_step = build_legacy_step(R, 1, 0, false, 0, rks, 0, nl, rseq, rsnap, 0);
+            const auto leg_win = build_legacy_win(R, 1, 1, rks, 4, nl, rseq, counts);
+            CHECK(ind_step != leg_step);
+            CHECK(ind_step != leg_win);
+            CHECK(ind_win != leg_step);
+            CHECK(ind_win != leg_win);
+            CHECK(ind_batch != leg_step);
+            CHECK(ind_batch != leg_win);
+        }
+
+        std::vector<int> leg_batch{-2, R, 1, 0};
+        for (int i = 0; i < R; ++i) {
+            leg_batch.push_back(rseq[(size_t) i]);
+            leg_batch.push_back(rks[(size_t) i]);
+        }
+        CHECK(ind_step != leg_batch);
+        CHECK(ind_win != leg_batch);
+        CHECK(ind_batch != leg_batch);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -321,6 +435,7 @@ int main() {
     test_win_invariance_under_same_max_room();
     test_sensitivity();
     test_disjointness_from_legacy_and_between_modes();
+    test_indirect_env_and_wkey();
     if (failures > 0) {
         std::fprintf(stderr, "canon_wkey_test: %d failure(s)\n", failures);
         return 1;

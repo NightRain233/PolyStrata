@@ -475,7 +475,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 58;
+constexpr uint32_t kPolyEngineAbiRev = 59;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -1948,6 +1948,28 @@ protected:
         int64_t pos;
         float* snap = nullptr;
     };
+    /// Opt-in CUDA device-indirect whole-step graph metadata (STRATA_POLY_CUDA_INDIRECT_GRAPH=1).
+    /// When eligible, `prepare_step_indirect_meta()` uploads per-step row->seq & segment state/snap tables to device
+    /// memory before whole-step capture/replay so `wkey` omits `rseq[]`/`rsnap_slot[]`/`counts[]`.
+    virtual bool step_indirect_meta_eligible(int R, bool is_multi_or_ro_tree) const noexcept {
+        (void) R;
+        (void) is_multi_or_ro_tree;
+        return false;
+    }
+    virtual bool prepare_step_indirect_meta(const Row* rows, int R) {
+        (void) rows;
+        (void) R;
+        return false;
+    }
+    virtual void clear_step_indirect_meta() noexcept {}
+    /// Device-indirect scatter of trunk hidden states into each sequence's `hn_` slots (`[1 + j] * dh`) inside
+    /// `whole_work` when `guesses || is_multi_mtp`.  Returns false to fall back to per-row `cudaMemcpyAsync`.
+    virtual bool scatter_step_draft_h_indirect(const float* src, int r0, int m) {
+        (void) src;
+        (void) r0;
+        (void) m;
+        return false;
+    }
     const Row* rows_of_ = nullptr;
     int n_rows_of_ = 0;
     const int* step_launch_seqs_ = nullptr;

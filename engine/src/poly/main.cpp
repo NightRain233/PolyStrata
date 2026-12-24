@@ -11,6 +11,7 @@
 #include "batch_df2_buckets.hpp"
 #include "bco_chunk.hpp"
 #include "bell_obs.hpp"
+#include "canon_wkey.hpp"
 #include "dflash2_poly.hpp"
 #include "engine.hpp"
 #include "runtime.hpp"
@@ -5411,7 +5412,9 @@ int serve(Session& ss) {
                 int max_req_k = 0;
                 const size_t n_act = which.size();
                 const int slot_cap = ss.batch_mtp_cap > 0 ? std::min((int) n_act, ss.batch_mtp_cap) : (int) n_act;
-                const size_t start = batch_mtp_rr % n_act;
+                const bool keep_rr_fixed =
+                    strata::poly::cuda_indirect_graph_enabled() && slot_cap >= (int) n_act;
+                const size_t start = keep_rr_fixed ? 0 : (batch_mtp_rr % n_act);
                 for (size_t k = 0; k < n_act && (int) d_seqs.size() < slot_cap; ++k) {
                     const size_t i = (start + k) % n_act;
                     const Slot& sl = slots[which[i]];
@@ -5437,7 +5440,7 @@ int serve(Session& ss) {
                         engine.draft_many_chain(d_seqs.data(), d_feed.data(), (int) d_seqs.size(), max_req_k,
                                                 d_out.data(), d_n.data(), max_req_k,
                                                 engine.batch_mtp_chain_min_prob());
-                        if (ss.batch_mtp_cap > 0) batch_mtp_rr = (start + 1) % n_act;
+                        if (ss.batch_mtp_cap > 0 && !keep_rr_fixed) batch_mtp_rr = (start + 1) % n_act;
                         for (size_t j = 0; j < d_idx.size(); ++j) {
                             const size_t idx = d_idx[j];
                             int sk = std::min(d_n[j], want_k[idx]);
@@ -6468,7 +6471,9 @@ int serve(Session& ss) {
                     draft_feed.clear();
                     draft_idx.clear();
                     const size_t n_act = seqs.size();
-                    const size_t start = batch_mtp_rr % n_act;
+                    const bool keep_rr_fixed =
+                        strata::poly::cuda_indirect_graph_enabled() && cap >= (int) n_act;
+                    const size_t start = keep_rr_fixed ? 0 : (batch_mtp_rr % n_act);
                     for (size_t k = 0; k < n_act && (int) draft_seqs.size() < cap; ++k) {
                         const size_t idx = (start + k) % n_act;
                         const Slot& sl = slots[which[idx]];
@@ -6484,7 +6489,7 @@ int serve(Session& ss) {
                         draft_out.resize(draft_seqs.size());
                         engine.draft_many(draft_seqs.data(), draft_feed.data(), (int) draft_seqs.size(), draft_out.data());
                         for (size_t j = 0; j < draft_idx.size(); ++j) guess[draft_idx[j]] = draft_out[j];
-                        batch_mtp_rr = (start + 1) % n_act;
+                        if (!keep_rr_fixed) batch_mtp_rr = (start + 1) % n_act;
                     }
                 }
                 for (size_t i = 0; i < which.size(); ++i) {
@@ -9689,7 +9694,9 @@ int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long lon
             draft_idx.clear();
             const size_t n_live = live.size();
             const int slot_cap = batch_mtp_cap > 0 ? std::min((int) n_live, batch_mtp_cap) : (int) n_live;
-            const size_t start = rr % n_live;
+            const bool keep_rr_fixed =
+                strata::poly::cuda_indirect_graph_enabled() && slot_cap >= (int) n_live;
+            const size_t start = keep_rr_fixed ? 0 : (rr % n_live);
             int max_req_k = 0;
             for (size_t m = 0; m < n_live && (int) draft_live.size() < slot_cap; ++m) {
                 const size_t idx = (start + m) % n_live;
@@ -9720,7 +9727,7 @@ int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long lon
                     multi_n_drafts[idx] = nd;
                     offered += nd;
                 }
-                if (batch_mtp_cap > 0) rr = (start + 1) % n_live;
+                if (batch_mtp_cap > 0 && !keep_rr_fixed) rr = (start + 1) % n_live;
             }
             engine.step_picks();
             engine.step_multi(live.data(), feed.data(), (int) live.size(), multi_drafts.data(),
@@ -9767,7 +9774,9 @@ int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long lon
                 draft_feed.clear();
                 draft_idx.clear();
                 const size_t n_live = live.size();
-                const size_t start = rr % n_live;
+                const bool keep_rr_fixed =
+                    strata::poly::cuda_indirect_graph_enabled() && cap >= (int) n_live;
+                const size_t start = keep_rr_fixed ? 0 : (rr % n_live);
                 for (size_t m = 0; m < n_live && (int) draft_live.size() < cap; ++m) {
                     const size_t idx = (start + m) % n_live;
                     if ((long long) got[(size_t) live[idx] - 1].size() >= wants[(size_t) live[idx] - 1]) continue;
@@ -9782,7 +9791,7 @@ int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long lon
                         guess[draft_idx[m]] = draft_out[m];
                         offered += draft_out[m] >= 0;
                     }
-                    rr = (start + 1) % n_live;
+                    if (!keep_rr_fixed) rr = (start + 1) % n_live;
                 }
             }
             engine.step_picks();

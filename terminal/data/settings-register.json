@@ -45829,7 +45829,7 @@
    "reads": [
     {
      "file": "engine/src/poly/canon_wkey.hpp",
-     "line": 32,
+     "line": 33,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -45879,6 +45879,34 @@
    "status": "opt-in",
    "owner": "cuda/poly",
    "note": "strata-poly CUDA SM80+ Qwen4: =1 enables in-place q8_planes INT8 Tensor Core GR down/up kernels and float4+sub-warp Q8_1 gr_norm fast path (default OFF, 0 MiB extra VRAM)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_CUDA_INDIRECT_GRAPH",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/canon_wkey.hpp",
+     "line": 46,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "1: upload per-step sequence/segment metadata (Q4StepIndirectMeta) to device before CUDA Graph replay/capture so whole-step graph wkeys omit rseq[]/rsnap_slot[]/counts[] and batch_mtp_rr stays fixed when cap >= n_act; covers R < kStageRows (31) on origin/main and scales to R <= 64 when wider step graphs are enabled (default OFF; CUDA-only; engine/src/poly/canon_wkey.hpp)",
    "retire_after": "",
    "retired_in": ""
   },

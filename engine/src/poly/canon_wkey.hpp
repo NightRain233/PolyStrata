@@ -16,10 +16,11 @@
 
 namespace strata::poly {
 
-// Distinct namespace sentinel placed right after the wkey header.  Strictly < -1, so it cannot appear anywhere in
+// Distinct namespace sentinels placed right after the wkey header.  Strictly < -1, so they cannot appear anywhere in
 // legacy step_impl() wkeys (all entries >= -1), legacy step_windows() wkeys after wkey[0] == -R (all entries >= 0),
 // or step_batch() wkeys after wkey[0] == -2 (all entries >= 0).  Preserves wkey[0] sign semantics (+R vs -R).
 constexpr int kCanonWkeySentinel = (std::numeric_limits<int32_t>::min)() + 7;
+constexpr int kIndirectWkeySentinel = kCanonWkeySentinel + 1;
 
 inline bool parse_cuda_canon_wkey_env(const char* raw) noexcept {
     return raw != nullptr && raw[0] == '1' && raw[1] == '\0';
@@ -32,6 +33,33 @@ inline bool cuda_canon_wkey_enabled() noexcept {
     static const bool on = parse_cuda_canon_wkey_env(std::getenv("STRATA_POLY_CUDA_CANON_WKEY"));
     return on;
 #endif
+}
+
+inline bool parse_cuda_indirect_graph_env(const char* raw) noexcept {
+    return raw != nullptr && raw[0] == '1' && raw[1] == '\0';
+}
+
+inline bool cuda_indirect_graph_enabled() noexcept {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL) || defined(STRATA_USE_HIP) || defined(__HIPCC__)
+    return false;
+#else
+    static const bool on = parse_cuda_indirect_graph_env(std::getenv("STRATA_POLY_CUDA_INDIRECT_GRAPH"));
+    return on;
+#endif
+}
+
+/// Appends the device-indirect whole-step CUDA Graph payload after the caller-populated wkey header
+/// (`+R` for step_impl(), `-R` for step_windows(), `-2, R` for step_batch()).  Omits per-row sequence IDs,
+/// rollback snapshot slots, segment counts, and per-layer head_key() tuples (all read via device metadata).
+inline void append_indirect_step_wkey(std::vector<int>& wkey,
+                                      int max_room_key,
+                                      int gdn_mode_key,
+                                      int row_mode) {
+    wkey.reserve(wkey.size() + 4u);
+    wkey.push_back(kIndirectWkeySentinel);
+    wkey.push_back(max_room_key);
+    wkey.push_back(gdn_mode_key);
+    wkey.push_back(row_mode);
 }
 
 inline void append_canon_cow_mask(std::vector<int>& wkey, int count, const uint8_t* cow_flags) {

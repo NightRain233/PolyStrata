@@ -3325,6 +3325,8 @@ struct SegDecArgs {
     const float* q;
     const QsaSegSlot* slots;
     QsaSegRowMap row_map;
+    const QsaSegRowMap* d_row_map;
+    int row_off;
     const long long* at;
     const int32_t* sel_ids;
     const int32_t* sel_count;
@@ -3362,7 +3364,8 @@ attn_chunk_v2_seg_kernel(SegDecArgs a) {
     const int n_here = min(DEC_CHUNK, n_ids - c0);
     if (n_here <= 0) return;
 
-    const QsaSegSlot sl = a.slots[a.row_map.slot[qi]];
+    const uint8_t sid = a.d_row_map ? a.d_row_map->slot[a.row_off + qi] : a.row_map.slot[qi];
+    const QsaSegSlot sl = a.slots[sid];
     const int32_t* ids = SPARSE ? (a.sel_ids + (size_t) qi * (size_t) a.sel_cap) : nullptr;
     const int cell = (t < n_here) ? (SPARSE ? ((c0 + t < a.sel_cap) ? ids[c0 + t] : -1) : (c0 + t)) : -1;
 
@@ -3589,7 +3592,8 @@ verify_attn_seg_kernel(SegDecArgs a) {
     const int e0 = span * VSPAN;
     if (e0 >= n_ids) return;
 
-    const QsaSegSlot sl = a.slots[a.row_map.slot[row]];
+    const uint8_t sid = a.d_row_map ? a.d_row_map->slot[a.row_off + row] : a.row_map.slot[row];
+    const QsaSegSlot sl = a.slots[sid];
     const int ntiles = min(VTPS, (n_ids - e0 + VT - 1) / VT);
     const int32_t* ids = SPARSE ? (a.sel_ids + (size_t) row * (size_t) a.sel_cap) : nullptr;
     const int g = warp >> 1, w = warp & 1;
@@ -4098,7 +4102,7 @@ bool q4_seg_attend_tc(const float* q, const QsaSegSlot* d_slots, QsaSegRowMap ro
                       float* out, float* part_buf, size_t part_floats,
                       int kv_mode, bool sparse, int max_kv_cells, int dim, int n_head, int n_kv,
                       size_t q8_rs, int rows, float scale, void* stream,
-                      const float* qg, void* q8_out) {
+                      const float* qg, void* q8_out, const QsaSegRowMap* d_row_map) {
     if (rows <= 0 || rows > kQsaSegMaxRows || !q || !d_slots) return false;
     if (!sparse && !at) return false;
     if (sparse && (!sel_ids || !sel_count || sel_cap <= 0)) return false;
@@ -4137,7 +4141,11 @@ bool q4_seg_attend_tc(const float* q, const QsaSegSlot* d_slots, QsaSegRowMap ro
         SegDecArgs da{};
         da.q = q + (size_t) q0 * hq;
         da.slots = d_slots;
-        for (int r = 0; r < nr; ++r) da.row_map.slot[r] = row_map.slot[q0 + r];
+        da.d_row_map = d_row_map;
+        da.row_off = q0;
+        if (!d_row_map) {
+            for (int r = 0; r < nr; ++r) da.row_map.slot[r] = row_map.slot[q0 + r];
+        }
         da.at = at ? (at + (size_t) (2 * q0)) : nullptr;
         da.sel_ids = sel_ids ? (sel_ids + (size_t) q0 * (size_t) sel_cap) : nullptr;
         da.sel_count = sel_count ? (sel_count + q0) : nullptr;

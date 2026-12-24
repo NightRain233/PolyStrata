@@ -32695,6 +32695,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
     // Per-row KV CoW presence mask for canonical wkeys; CoW slab binding/prefix-length transitions
     // are invalidated via drop_all_recordings().
     const bool use_canon_wkey = step_wkey_uses_max_room(total_rows_check);
+    bool any_cow = false;
     std::vector<uint8_t> rcow;
     if (use_canon_wkey) rcow.reserve((size_t) total_rows_check);
 #endif
@@ -32708,7 +32709,8 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
             throw std::logic_error("step: more speculating sequences than allocated rollback snapshot slots");
         cover(pos_ + m);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-        const uint8_t seq_cow = (use_canon_wkey && kv_cow_bound_len() > 0) ? uint8_t{1} : uint8_t{0};
+        const uint8_t seq_cow = (kv_cow_bound_len() > 0) ? uint8_t{1} : uint8_t{0};
+        if (seq_cow) any_cow = true;
 #endif
         const int slot = (!is_multi && m == 2 && rec_dev_n_ > 0 && step_snap_) ? next_snap_slot++ : -1;
         snap_idx[(size_t) i] = slot;
@@ -32914,12 +32916,14 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
         if (guesses || is_multi_mtp) {
             const size_t dh = (size_t) draft_h_floats();
             const float* src = draft_h_from_residual() ? r_ : xn_;
-            for (int i = r0, j = 0; i < r0 + m; ++i, ++j) {
-                if (i > r0 && rseq[(size_t) i] != rseq[(size_t) i - 1]) j = 0;
-                ck(cudaMemcpyAsync(seq_state(rseq[(size_t) i], hn_) + (size_t) (1 + j) * dh,
-                                   src + (size_t) (i - r0) * dh, dh * sizeof(float), cudaMemcpyDeviceToDevice,
-                                   cs(st_)),
-                   "step");
+            if (!scatter_step_draft_h_indirect(src, r0, m)) {
+                for (int i = r0, j = 0; i < r0 + m; ++i, ++j) {
+                    if (i > r0 && rseq[(size_t) i] != rseq[(size_t) i - 1]) j = 0;
+                    ck(cudaMemcpyAsync(seq_state(rseq[(size_t) i], hn_) + (size_t) (1 + j) * dh,
+                                       src + (size_t) (i - r0) * dh, dh * sizeof(float), cudaMemcpyDeviceToDevice,
+                                       cs(st_)),
+                       "step");
+                }
             }
         }
     };
@@ -32943,7 +32947,32 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
         if (bell_) wkey.push_back(bell_chunk);
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-        if (use_canon_wkey && (int) rcow.size() == R && step_wkey_uses_max_room(R)) {
+        struct IndirectMetaGuard {
+            Engine& e;
+            bool active = false;
+            ~IndirectMetaGuard() {
+                if (active) e.clear_step_indirect_meta();
+            }
+        } indirect_guard{*this, false};
+        bool use_indirect_wkey = false;
+        if (!any_cow && step_indirect_meta_eligible(R, is_multi || ro_verify_) &&
+            prepare_step_indirect_meta(rows.data(), R)) {
+            indirect_guard.active = true;
+            use_indirect_wkey = true;
+        }
+        if (use_indirect_wkey) {
+            int max_rk = 0;
+            for (int i = 0; i < R; ++i) {
+                pos_ = at[(size_t) i];
+                const int rk = room_key(1);
+                if (i == 0 || rk > max_rk) max_rk = rk;
+            }
+            pos_ = keep;
+            const int row_mode = is_multi ? (is_multi_mtp ? 11 : 10)
+                                          : (guesses ? (any_guess ? (1 + (int) snap_dtype_) : (5 + (int) snap_dtype_))
+                                                     : 0);
+            poly::append_indirect_step_wkey(wkey, max_rk, step_wkey_gdn_mode_key(), row_mode);
+        } else if (use_canon_wkey && (int) rcow.size() == R && step_wkey_uses_max_room(R)) {
             int max_rk = 0;
             for (int i = 0; i < R; ++i) {
                 pos_ = at[(size_t) i];
@@ -34111,12 +34140,18 @@ void Engine::step_batch(const int* seqs, const int32_t* tokens, const int* row_c
     rseq.reserve((size_t) R);
     rtok.reserve((size_t) R);
     at.reserve((size_t) R);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    bool any_cow = false;
+#endif
     for (int i = 0, off = 0; i < n; ++i) {
         use(seqs[i]);
         const int m = row_counts[i];
         first_of[(size_t) i] = off;
         pos0_of[(size_t) i] = pos_;
         cover(pos_ + m);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        if (kv_cow_bound_len() > 0) any_cow = true;
+#endif
         for (int j = 0; j < m; ++j) {
             rseq.push_back(seqs[i]);
             rtok.push_back(tokens[off + j]);
@@ -34238,12 +34273,39 @@ void Engine::step_batch(const int* seqs, const int32_t* tokens, const int* row_c
         const int64_t keep = pos_;
         std::vector<int> wkey{-2, R, picks ? (keep_logits ? 2 : 1) : 0,
                               bell_ ? (bell_defer_ ? 2 : (bell_chunk_rows_ > 0 ? 3 : 1)) : 0};
-        for (int i = 0; i < R; ++i) {
-            pos_ = at[(size_t) i];
-            wkey.push_back(rseq[(size_t) i]);
-            for (int il = lo_; il < hi_; ++il) wkey.push_back(head_key(il, 1));
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        struct IndirectMetaGuard {
+            Engine& e;
+            bool active = false;
+            ~IndirectMetaGuard() {
+                if (active) e.clear_step_indirect_meta();
+            }
+        } indirect_guard{*this, false};
+        bool use_indirect_wkey = false;
+        if (!any_cow && step_indirect_meta_eligible(R, false) &&
+            prepare_step_indirect_meta(rows.data(), R)) {
+            indirect_guard.active = true;
+            use_indirect_wkey = true;
         }
-        pos_ = keep;
+        if (use_indirect_wkey) {
+            int max_rk = 0;
+            for (int i = 0; i < R; ++i) {
+                pos_ = at[(size_t) i];
+                const int rk = room_key(1);
+                if (i == 0 || rk > max_rk) max_rk = rk;
+            }
+            pos_ = keep;
+            poly::append_indirect_step_wkey(wkey, max_rk, step_wkey_gdn_mode_key(), 12);
+        } else
+#endif
+        {
+            for (int i = 0; i < R; ++i) {
+                pos_ = at[(size_t) i];
+                wkey.push_back(rseq[(size_t) i]);
+                for (int il = lo_; il < hi_; ++il) wkey.push_back(head_key(il, 1));
+            }
+            pos_ = keep;
+        }
         const auto whole_work = [&] {
             struct Whole {
                 bool& on;
