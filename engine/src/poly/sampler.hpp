@@ -208,6 +208,16 @@ public:
     NonFiniteLogitStats nonfinite_stats() const noexcept { return nonfinite_stats_; }
     void reset_nonfinite_stats() noexcept { nonfinite_stats_ = {}; }
 
+    static bool fast_topp_enabled() noexcept {
+        static const bool on = [] {
+            const char* v = std::getenv("STRATA_POLY_FAST_TOPP");
+            return v != nullptr && (v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y');
+        }();
+        return on;
+    }
+
+    void set_fast_topp(bool on) noexcept { fast_topp_mode_ = on ? 1 : 0; }
+
     int pick(const float* logits, int n_vocab, const Sampling& s, const std::vector<int32_t>& history,
              std::mt19937_64& rng, const int32_t* grammar_mask = nullptr) {
         int32_t greedy_tok = 0;
@@ -427,6 +437,134 @@ private:
         return -INFINITY;
     }
 
+    bool use_fast_topp() const noexcept {
+        return fast_topp_mode_ < 0 ? fast_topp_enabled() : (fast_topp_mode_ != 0);
+    }
+
+    /// Exact O(V) interval-certified top_p nucleus reduction for unconstrained top_k == 0 sampling.
+    /// Mirrors legacy sanitize_cand_logit, by_logit tie-breaking, and (double)(v - m) softmax arithmetic.
+    /// On return true, cand_ holds the exact retained finite prefix sorted by by_logit and bad_count is set.
+    /// On return false, bad_count is untouched and the caller runs the exact legacy full sort + top_p path.
+    template <typename Cmp>
+    bool try_build_fast_topp_dist(const float* logits, int n_vocab, float top_p, uint64_t& bad_count, Cmp by_logit) {
+        // Pass 1: find finite maximum (lowest id on tie) and count non-finite logits != -INFINITY.
+        float m = -INFINITY;
+        int32_t m_id = -1;
+        uint64_t bc = 0;
+        for (int i = 0; i < n_vocab; ++i) {
+            const float v = logits[i];
+            if (std::isfinite(v)) {
+                if (v > m) {
+                    m = v;
+                    m_id = i;
+                }
+            } else if (v != -INFINITY) {
+                ++bc;
+            }
+        }
+        if (m_id < 0) return false;
+        if (top_p <= 0.f) {
+            cand_.resize(1);
+            cand_[0] = {m, m_id};
+            bad_count = bc;
+            return true;
+        }
+
+        // Pass 2: interval-certified threshold scan over widening bands with a 64-bin 0.5-wide tail upper-bound
+        // histogram so heavy-tail distributions certify at tight deltas instead of overflowing kMaxHot.
+        static constexpr float kDeltas[4] = {10.0f, 14.0f, 20.0f, 34.0f};
+        static constexpr size_t kMaxHot = 16384;
+        const float eps_m = m - std::nextafter(m, -INFINITY);
+        for (float delta : kDeltas) {
+            const float cut = m - delta;
+            if (!std::isfinite(cut) || !(cut < m)) return false;
+            const float eps_cut = std::max(eps_m, cut - std::nextafter(cut, -INFINITY));
+            const bool use_hist = std::isfinite(eps_cut) && eps_cut <= 0.0625f;
+            const double exp_cut = std::exp((double) (cut - m)) * (1.0 + 1e-12);
+
+            cand_hot_.clear();
+            double z_hot = 0.0;
+            size_t n_tail = 0;
+            size_t bins[64] = {};
+            size_t n_far = 0;
+            bool overflow = false;
+            for (int i = 0; i < n_vocab; ++i) {
+                const float v = logits[i];
+                if (v >= cut) {
+                    if (std::isfinite(v)) {
+                        if (cand_hot_.size() >= kMaxHot) {
+                            overflow = true;
+                            break;
+                        }
+                        cand_hot_.push_back({v, i});
+                        z_hot += std::exp((double) (v - m));
+                    }
+                } else if (v > -INFINITY) {
+                    if (use_hist) {
+                        const float diff = cut - v;
+                        if (diff < 32.0f) {
+                            int b = (int) (diff * 2.0f);
+                            if (b < 0) b = 0;
+                            if (b > 63) b = 63;
+                            ++bins[b];
+                        } else {
+                            ++n_far;
+                        }
+                    } else {
+                        ++n_tail;
+                    }
+                }
+            }
+            if (overflow) return false;
+            if (cand_hot_.empty() || !std::isfinite(z_hot) || !(z_hot > 0.0)) return false;
+
+            std::sort(cand_hot_.begin(), cand_hot_.end(), by_logit);
+
+            double z_tail_ub = 0.0;
+            if (use_hist) {
+                // 4 * max(eps_cut, 1e-4f) bounds IEEE-754 RN-even rounding in m-delta, cut-v, and v-m.
+                const double bin_pad = (double) (4.0f * std::max(eps_cut, 1e-4f));
+                for (int b = 0; b < 64; ++b) {
+                    if (bins[b] == 0) continue;
+                    const double ub =
+                        std::min(1.0, std::exp(-((double) delta + 0.5 * (double) b) + bin_pad) * (1.0 + 1e-12));
+                    z_tail_ub += (double) bins[b] * ub;
+                }
+                if (n_far > 0) {
+                    const double far_ub = std::min(1.0, std::exp(-((double) delta + 32.0) + bin_pad) * (1.0 + 1e-12));
+                    z_tail_ub += (double) n_far * far_ub;
+                }
+            } else {
+                z_tail_ub = (double) n_tail * exp_cut;
+            }
+            const double z_lb = z_hot;
+            const double z_ub = z_hot + z_tail_ub;
+            if (!std::isfinite(z_ub)) return false;
+
+            // Margin bounds FP64 summation-order drift (index order vs descending order over n_vocab terms)
+            // plus division/accumulation rounding in legacy softmax() and the top_p cumulative scan.
+            const double margin = (1e-11 + (double) n_vocab * 5e-16) * z_ub + 1e-14;
+            const double target_hi = (double) top_p * z_ub + margin;
+            const double target_lo = (double) top_p * z_lb - margin;
+
+            double cum_w = 0.0;
+            double prev_cum_w = 0.0;
+            for (size_t i = 0; i < cand_hot_.size(); ++i) {
+                cum_w += std::exp((double) (cand_hot_[i].logit - m));
+                if (cum_w >= target_hi) {
+                    if (i == 0 || prev_cum_w < target_lo) {
+                        cand_.assign(cand_hot_.data(), cand_hot_.data() + i + 1);
+                        bad_count = bc;
+                        return true;
+                    }
+                    break;  // Certified boundary ambiguity; retry wider band or fall back to legacy.
+                }
+                prev_cum_w = cum_w;
+            }
+        }
+        return false;
+    }
+
     /// Builds filtered target distribution in `cand_` / `p_`.
     /// Returns false when `s.temperature <= 0.f` (writing greedy argmax into `greedy_tok`).
     bool build_target_dist(const float* logits, int n_vocab, const Sampling& s, const std::vector<int32_t>& history,
@@ -444,6 +582,7 @@ private:
             logits = pen_.data();
         }
         uint64_t bad_count = 0;
+        bool top_p_applied = false;
         auto by_logit = [](const Cand& a, const Cand& b) { return a.logit != b.logit ? a.logit > b.logit : a.id < b.id; };
         if (grammar_mask == nullptr) {
             if (s.temperature <= 0.f) {
@@ -454,50 +593,58 @@ private:
             // The k best, the best first and of equals the lower id.  A token is a candidate only when it beats the
             // worst of the k so far, which is the heap's first; most of a vocabulary never does.
             const size_t k = s.top_k > 0 ? std::min((size_t) s.top_k, (size_t) n_vocab) : (size_t) n_vocab;
-            cand_.resize(k);
-            if (k == (size_t) n_vocab) {
-                for (int i = 0; i < n_vocab; ++i) cand_[(size_t) i] = {sanitize_cand_logit(logits[i], bad_count), i};
-                std::sort(cand_.begin(), cand_.end(), by_logit);
+            if (use_fast_topp() && k == (size_t) n_vocab && s.top_p < 1.f && n_vocab > 128 &&
+                try_build_fast_topp_dist(logits, n_vocab, s.top_p, bad_count, by_logit)) {
+                top_p_applied = true;
             } else {
-                for (int i = 0; i < (int) k; ++i) cand_[(size_t) i] = {sanitize_cand_logit(logits[i], bad_count), i};
-                std::make_heap(cand_.begin(), cand_.end(), by_logit);
-                float worst = cand_.front().logit;
-                int i = (int) k;
-                // 8-wide branchless fast-skip (IEEE-754 NaN-safe; bit-identical tie-breaking to scalar scan).
-                for (; i + 8 <= n_vocab; i += 8) {
-                    const float* p = logits + i;
-                    const int any = (int) (p[0] > worst) | (int) (p[1] > worst) | (int) (p[2] > worst) |
-                                    (int) (p[3] > worst) | (int) (p[4] > worst) | (int) (p[5] > worst) |
-                                    (int) (p[6] > worst) | (int) (p[7] > worst);
-                    if (!any) continue;
-                    for (int j = 0; j < 8; ++j) {
-                        const float v = p[j];
+                bad_count = 0;
+                cand_.resize(k);
+                if (k == (size_t) n_vocab) {
+                    for (int i = 0; i < n_vocab; ++i)
+                        cand_[(size_t) i] = {sanitize_cand_logit(logits[i], bad_count), i};
+                    std::sort(cand_.begin(), cand_.end(), by_logit);
+                } else {
+                    for (int i = 0; i < (int) k; ++i)
+                        cand_[(size_t) i] = {sanitize_cand_logit(logits[i], bad_count), i};
+                    std::make_heap(cand_.begin(), cand_.end(), by_logit);
+                    float worst = cand_.front().logit;
+                    int i = (int) k;
+                    // 8-wide branchless fast-skip (IEEE-754 NaN-safe; bit-identical tie-breaking to scalar scan).
+                    for (; i + 8 <= n_vocab; i += 8) {
+                        const float* p = logits + i;
+                        const int any = (int) (p[0] > worst) | (int) (p[1] > worst) | (int) (p[2] > worst) |
+                                        (int) (p[3] > worst) | (int) (p[4] > worst) | (int) (p[5] > worst) |
+                                        (int) (p[6] > worst) | (int) (p[7] > worst);
+                        if (!any) continue;
+                        for (int j = 0; j < 8; ++j) {
+                            const float v = p[j];
+                            if (v > worst) {
+                                if (!std::isfinite(v)) {
+                                    ++bad_count;
+                                    continue;
+                                }
+                                std::pop_heap(cand_.begin(), cand_.end(), by_logit);
+                                cand_.back() = {v, i + j};
+                                std::push_heap(cand_.begin(), cand_.end(), by_logit);
+                                worst = cand_.front().logit;
+                            }
+                        }
+                    }
+                    for (; i < n_vocab; ++i) {
+                        const float v = logits[i];
                         if (v > worst) {
                             if (!std::isfinite(v)) {
                                 ++bad_count;
                                 continue;
                             }
                             std::pop_heap(cand_.begin(), cand_.end(), by_logit);
-                            cand_.back() = {v, i + j};
+                            cand_.back() = {v, i};
                             std::push_heap(cand_.begin(), cand_.end(), by_logit);
                             worst = cand_.front().logit;
                         }
                     }
+                    std::sort_heap(cand_.begin(), cand_.end(), by_logit);
                 }
-                for (; i < n_vocab; ++i) {
-                    const float v = logits[i];
-                    if (v > worst) {
-                        if (!std::isfinite(v)) {
-                            ++bad_count;
-                            continue;
-                        }
-                        std::pop_heap(cand_.begin(), cand_.end(), by_logit);
-                        cand_.back() = {v, i};
-                        std::push_heap(cand_.begin(), cand_.end(), by_logit);
-                        worst = cand_.front().logit;
-                    }
-                }
-                std::sort_heap(cand_.begin(), cand_.end(), by_logit);
             }
         } else {
             // Zero-copy 32-bit word-skipping scan over grammar-allowed tokens only.
@@ -747,7 +894,7 @@ private:
             if (bad_count > 0) record_nonfinite_sanitized("sampler", bad_count, &nonfinite_stats_);
         }
 
-        if (s.top_p < 1.f) {
+        if (s.top_p < 1.f && !top_p_applied) {
             softmax();
             double cum = 0.0;
             size_t keep = cand_.size();
@@ -819,12 +966,14 @@ private:
     }
 
     std::vector<Cand> cand_;
+    std::vector<Cand> cand_hot_;
     std::vector<float> pen_;
     std::vector<double> p_;
     std::vector<double> res_;
     std::unordered_map<int32_t, int> seen_;
     std::unordered_map<int32_t, double> q_map_;
     NonFiniteLogitStats nonfinite_stats_;
+    int fast_topp_mode_ = -1;
 };
 
 }  // namespace strata::poly

@@ -219,6 +219,10 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(sampler_guard_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
   target_link_libraries(sampler_guard_test PRIVATE Threads::Threads)
   add_test(NAME sampler_guard_test COMMAND sampler_guard_test)
+  add_executable(sampler_fast_topp_test src/poly/sampler_fast_topp_test.cpp)
+  target_include_directories(sampler_fast_topp_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+  target_link_libraries(sampler_fast_topp_test PRIVATE Threads::Threads)
+  add_test(NAME sampler_fast_topp_test COMMAND sampler_fast_topp_test)
 endif()
 
 # Shared prepared-input GDN recurrence on the tensor cores (gdn_mma_tiles.cuh has the tiles it takes from llama.cpp's
