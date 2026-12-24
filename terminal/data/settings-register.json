@@ -47215,6 +47215,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_CUDA_AGG_DEFER_SAVE",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/cuda_agg_defer_save.hpp",
+     "line": 51,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in deferred save_layer() D2H via 4-slot (2-slot fallback) x 4 MiB D2D snapshot ring carved from the temporary cuda_agg VMM loan and drained on dedicated non-blocking stream save_st_ (1/true/on/yes; default off, CUDA only). Avoids single-Copy-Engine head-of-line stalls on st_ behind cold-expert H2D during cuda_agg prefill without contending on up_, with direct D2H fallback on tight VRAM, unpinned mark destinations, or slot overflow.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_CUDA_AGG_WIN_OUTER",
    "backends": [
     "cuda-hip"
