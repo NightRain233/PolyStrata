@@ -14731,6 +14731,7 @@ void Qwen4::on_co_read_begin(int lead, int64_t lead_pos0, int lead_n, const CoRe
     co_df2_deferred_upload_ = false;
     co_df2_seqs_.clear();
     if (!bco_df2_taps_enabled() || !df2_ || !metal_win_batch_df2_active() || n_co <= 0) return;
+    if (poly::metal_step_r64_enabled() && (n_co + (lead_n > 0 ? 1 : 0)) >= step_windows_max_rows()) return;
     {
         std::string werr;
         if (!df2_->context_wait(werr))
@@ -17149,26 +17150,30 @@ void Qwen4::commit_ro_verify(int n) {
 
 #if defined(STRATA_GPU_METAL)
 bool Qwen4::ro_verify_seqs_active(int total_rows) const {
+    const int max_ro = poly::metal_step_r64_enabled() ? 64 : 32;
     return d_gdn_ro_ != nullptr && !h_gdn_ro_seq_.empty() &&
            (!has_ple_ || !runs(ple_layer_) || ple_ro_in_ != nullptr) &&
-           total_rows >= 1 && total_rows <= std::min(gdn_ro_max_rows_, 32) &&
+           total_rows >= 1 && total_rows <= std::min(gdn_ro_max_rows_, max_ro) &&
            !in_read_ && !in_keep_replay_;
 }
 
 void Qwen4::commit_ro_verify_seqs(const int* seqs, const int* first, const int* keep, int n_seqs) {
-    if (n_seqs <= 0 || n_seqs > 16 || h_gdn_ro_seq_.empty() || gdn_ro_count_ <= 0) return;
-    float* states[16]{};
-    for (int i = 0; i < n_seqs; ++i) {
-        states[i] = seq_state(seqs[i], state_);
-    }
-    q4_gdn_commit_seqs_all_layers(h_gdn_ro_seq_.data(), gdn_ro_count_, states, first, keep, n_seqs,
-                                  s_dim_, v_heads_, k_heads_, st_, gdn_state_bf16_);
-    if (has_ple_ && runs(ple_layer_) && ple_ro_in_) {
-        const Block& PB = blocks_[(size_t) ple_layer_];
-        for (int i = 0; i < n_seqs; ++i) {
-            q4_ple_hist_commit(ple_ro_in_ + (size_t) first[i] * (size_t) hc_dim_,
-                               seq_state(seqs[i], PB.ple_hist), hc_dim_, ple_conv_k_, ple_dil_,
-                               keep[i], nullptr, st_);
+    if (n_seqs <= 0 || h_gdn_ro_seq_.empty() || gdn_ro_count_ <= 0) return;
+    for (int off = 0; off < n_seqs; off += 16) {
+        const int chunk = std::min(16, n_seqs - off);
+        float* states[16]{};
+        for (int i = 0; i < chunk; ++i) {
+            states[i] = seq_state(seqs[off + i], state_);
+        }
+        q4_gdn_commit_seqs_all_layers(h_gdn_ro_seq_.data(), gdn_ro_count_, states, first + off, keep + off, chunk,
+                                      s_dim_, v_heads_, k_heads_, st_, gdn_state_bf16_);
+        if (has_ple_ && runs(ple_layer_) && ple_ro_in_) {
+            const Block& PB = blocks_[(size_t) ple_layer_];
+            for (int i = 0; i < chunk; ++i) {
+                q4_ple_hist_commit(ple_ro_in_ + (size_t) first[off + i] * (size_t) hc_dim_,
+                                   seq_state(seqs[off + i], PB.ple_hist), hc_dim_, ple_conv_k_, ple_dil_,
+                                   keep[off + i], nullptr, st_);
+            }
         }
     }
 }
@@ -17179,7 +17184,8 @@ int Qwen4::batch_window_rows_cap() const {
     if (opt_.batch > 0 && df2_ != nullptr && batch_df2_enabled() && !split_ && !next_ && !pass_ &&
         !loop_on() && !basinkv_on() && kv_ring() == 0 && s_dim_ == 128 &&
         (opt_.batch + 1) <= DFlash2Drafter::kMaxBatchSlots && !metal_predict_partial_cache()) {
-        return std::min(kStageRows - 1, opt_.batch * DFlash2Drafter::kMaxRows);
+        const int max_cap = poly::metal_step_r64_enabled() ? 64 : (kStageRows - 1);
+        return std::min(max_cap, opt_.batch * DFlash2Drafter::kMaxRows);
     }
 #endif
     return 0;
@@ -17205,14 +17211,14 @@ void Qwen4::ensure_ro_step_verify() {
 #if defined(STRATA_GPU_METAL)
     if (!ro_step_verify_supported()) return;
     ensure_df2_seqs();
-    if (!df2_batch_landing_ && df2_) {
+    const int kBatchRoMaxRows = poly::metal_step_r64_enabled() ? 64 : 32;
+    const int prev_max_rows = gdn_ro_max_rows_;
+    if (df2_ && (!df2_batch_landing_ || prev_max_rows < kBatchRoMaxRows)) {
         std::string err;
         df2_batch_landing_ = df2_->batch_landing(err);
         if (!df2_batch_landing_)
             throw std::runtime_error("Qwen4::ensure_ro_step_verify: " + err);
     }
-    constexpr int kBatchRoMaxRows = 32;
-    const int prev_max_rows = gdn_ro_max_rows_;
     if (gdn_ro_buf_ != nullptr && prev_max_rows >= kBatchRoMaxRows) {
         if (!batch_ro_step_logged_) {
             batch_ro_step_logged_ = true;
@@ -17228,6 +17234,15 @@ void Qwen4::ensure_ro_step_verify() {
         if (runs(S.il) && blocks_[(size_t) S.il].gdn) ++count;
     }
     if (count <= 0) return;
+
+    if (prev_max_rows < kBatchRoMaxRows && (gdn_ro_buf_ != nullptr || ple_ro_in_ != nullptr)) {
+        sync_st("ensure_ro_step_verify grow");
+        if (gdn_ro_buf_) {
+            void* old_gdn = gdn_ro_buf_;
+            dfree_tracked(old_gdn);
+            gdn_ro_buf_ = nullptr;
+        }
+    }
 
     gdn_ro_max_rows_ = kBatchRoMaxRows;
     gdn_ro_count_ = count;
@@ -17287,6 +17302,11 @@ void Qwen4::ensure_ro_step_verify() {
 
     size_t ple_bytes = 0;
     if (has_ple_ && runs(ple_layer_) && (!ple_ro_in_ || prev_max_rows < kBatchRoMaxRows)) {
+        if (ple_ro_in_) {
+            void* old_ple = ple_ro_in_;
+            dfree_tracked(old_ple);
+            ple_ro_in_ = nullptr;
+        }
         ple_bytes = (size_t) gdn_ro_max_rows_ * (size_t) hc_dim_ * sizeof(float);
         ple_ro_in_ = (float*) dmalloc(ple_bytes, "batch PLE read-only verify stash");
     }
@@ -17769,8 +17789,9 @@ bool Qwen4::draft_batch_mini_trees(const int* seqs, const int32_t* anchors, int 
         ck(cudaStreamWaitEvent(cs(df2_->stream()), (cudaEvent_t) ev_df2_tap_, 0), "df2 batch wait tap");
     }
 
-    for (int off = 0; off < n; off += DFlash2Drafter::kMaxBatchReqs) {
-        const int chunk = std::min(DFlash2Drafter::kMaxBatchReqs, n - off);
+    const int max_chunk = poly::metal_step_r64_enabled() ? DFlash2Drafter::kMaxBatchReqs : 8;
+    for (int off = 0; off < n; off += max_chunk) {
+        const int chunk = std::min(max_chunk, n - off);
         DFlash2Drafter::BatchSlotReq reqs[DFlash2Drafter::kMaxBatchReqs]{};
         for (int i = 0; i < chunk; ++i) {
             const int s = seqs[off + i];
@@ -17849,8 +17870,9 @@ bool Qwen4::draft_batch_blocks(const int* seqs, const int32_t* anchors, int n,
         ck(cudaStreamWaitEvent(cs(df2_->stream()), (cudaEvent_t) ev_df2_tap_, 0), "df2 batch wait tap");
     }
 
-    for (int off = 0; off < n; off += DFlash2Drafter::kMaxBatchReqs) {
-        const int chunk = std::min(DFlash2Drafter::kMaxBatchReqs, n - off);
+    const int max_chunk = poly::metal_step_r64_enabled() ? DFlash2Drafter::kMaxBatchReqs : 8;
+    for (int off = 0; off < n; off += max_chunk) {
+        const int chunk = std::min(max_chunk, n - off);
         DFlash2Drafter::BatchSlotReq reqs[DFlash2Drafter::kMaxBatchReqs]{};
         for (int i = 0; i < chunk; ++i) {
             const int s = seqs[off + i];
@@ -18342,7 +18364,10 @@ void Qwen4::on_before_step(const int* seqs, int n, bool with_guesses) {
     if (metal_win_batch_df2_active()) {
         invalidate_df2_batch_early();
         ensure_df2_seqs();
-        if (!with_guesses && bco_df2_taps_enabled() && n > 0 && n <= df2_->batch_landing_rows()) {
+        const int max_tap_n = poly::metal_step_r64_enabled()
+                                  ? std::min(df2_->batch_landing_rows(), step_windows_max_rows() - 1)
+                                  : df2_->batch_landing_rows();
+        if (!with_guesses && bco_df2_taps_enabled() && n > 0 && n <= max_tap_n) {
             std::string err;
             if (!df2_batch_landing_) {
                 df2_batch_landing_ = df2_->batch_landing(err);
@@ -18511,8 +18536,9 @@ void Qwen4::on_step_windows_launched(const int* seqs, const int64_t* pos0, const
     if (ro_step_verify_tree_ || step_win_ro_verify_tree_) return;
     if (!df2_batch_early_commit_enabled() || !df2_ || !metal_win_batch_df2_active() || !df2_batch_landing_ || !ev_df2_tap_)
         return;
+    const int max_chunk = poly::metal_step_r64_enabled() ? DFlash2Drafter::kMaxBatchReqs : 8;
     if (df2_in_replay_ || df2_ring_dirty_ || !seqs || !pos0 || !counts ||
-        n <= 0 || n > DFlash2Drafter::kMaxBatchReqs)
+        n <= 0 || n > max_chunk)
         return;
     const int nt = df2_->n_taps();
     bool has_last_tap = false;
@@ -18530,7 +18556,8 @@ void Qwen4::on_step_windows_launched(const int* seqs, const int64_t* pos0, const
     const auto& cfg = df2_->config();
     if (cfg.use_sliding_window && (DFlash2Drafter::kRing - cfg.sliding_window) < DFlash2Drafter::kMaxRows)
         return;
-    const int max_ctx = std::min(DFlash2Drafter::kBatchLandingRows, df2_->batch_landing_rows());
+    const int max_ctx = std::min(df2_->batch_landing_rows(),
+                                 poly::metal_step_r64_enabled() ? DFlash2Drafter::kBatchLandingRows : 32);
     DFlash2Drafter::BatchSlotReq reqs[DFlash2Drafter::kMaxBatchReqs]{};
     int total_ctx = 0;
     for (int i = 0; i < n; ++i) {

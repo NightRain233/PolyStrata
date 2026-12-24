@@ -15292,6 +15292,14 @@ bool Engine::metal_widem_verify_on() const noexcept {
 #endif
 }
 
+bool Engine::metal_step_r64_enabled() noexcept {
+#if defined(STRATA_GPU_METAL)
+    return poly::metal_step_r64_enabled();
+#else
+    return false;
+#endif
+}
+
 size_t Engine::metal_stage_fit_bytes(size_t step_max, size_t down_max, int target_cold, bool ring,
                                      size_t min_bytes, size_t cap_bytes) noexcept {
     if (target_cold <= 0 || step_max + down_max == 0) return min_bytes;
@@ -18210,8 +18218,9 @@ void Engine::alloc() {
     // step_batch()'s, and sliced all-logits evaluation
     const int min_logit_rows = opt_.all_logits ? std::min(rows_, 32) : 0;
 #if defined(STRATA_GPU_METAL)
+    const int metal_multi_cap = poly::metal_step_r64_enabled() ? 64 : (kStageRows - 1);
     const int metal_multi_rows = std::max(
-        (opt_.batch > 0 && !opt_.draft_model.empty() && !split_ && !next_) ? std::min(rows_, kStageRows - 1) : 0,
+        (opt_.batch > 0 && !opt_.draft_model.empty() && !split_ && !next_) ? std::min(rows_, metal_multi_cap) : 0,
         metal_chain_mtp_rows);
 #else
     constexpr int metal_multi_rows = 0;
@@ -21386,11 +21395,13 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
         return;
     }
 #if defined(STRATA_GPU_METAL)
-    if (output_planar_q6_n8_ && w.p == output_.p && w.type == 14u && n < kStageRows &&
+    if (output_planar_q6_n8_ && w.p == output_.p && w.type == 14u &&
+        (n < kStageRows || (in_step_ && poly::metal_step_r64_enabled() && n <= 64)) &&
         (rows_per_x == 0 || rows_per_x == w.n_out) && w.p != nullptr) {
         const bool fm = poly::metal_fast_math_enabled();
-        for (int r0 = 0; r0 < n; r0 += 32) {
-            const int chunk = std::min(32, n - r0);
+        const int max_chunk = poly::metal_step_r64_enabled() ? 64 : 32;
+        for (int r0 = 0; r0 < n; r0 += max_chunk) {
+            const int chunk = std::min(max_chunk, n - r0);
             float* const yr = y + (size_t) r0 * (size_t) w.n_out;
             if (xq_is_half && xq) {
                 const uint16_t* const xh = static_cast<const uint16_t*>(xq) + (size_t) r0 * (size_t) w.n_in;
@@ -32644,6 +32655,7 @@ bool Engine::metal_step_moe_card() const {
 
 int Engine::step_rows_alone() const {
 #if defined(STRATA_GPU_METAL)
+    if (poly::metal_step_r64_enabled()) return std::min(rows_, 64);
     if (metal_step_moe_card()) return std::min(rows_, 32);
 #elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
     if (cuda_step_r64_active()) return cuda_step_r64_cap();
@@ -32656,8 +32668,17 @@ bool Engine::steps_windows() const {
 }
 
 int Engine::step_windows_max_rows() const {
+#if defined(STRATA_GPU_METAL)
+    const bool r64 = poly::metal_step_r64_enabled();
+    const int stage_lim = r64 ? 64 : (kStageRows - 1);
+    const int hard_lim = r64 ? 64 : 31;
+    int lim = std::min({step_rows_alone(), wlogits_rows_, rows_, buf_rows_, stage_lim, hard_lim});
+    // At R >= 32, step_windows() takes the non-card moe_rows() path, so card_rows() / n_used_ only bounds R < 32.
+    if (!r64 && n_used_ > 0 && card_rows() > 0) lim = std::min(lim, std::max(1, card_rows() / n_used_));
+#else
     int lim = std::min({step_rows_alone(), wlogits_rows_, rows_, buf_rows_, kStageRows - 1, 31});
     if (n_used_ > 0 && card_rows() > 0) lim = std::min(lim, std::max(1, card_rows() / n_used_));
+#endif
     const int cap = batch_window_rows_cap();
     if (cap > 0) lim = std::min(lim, cap);
     return std::max(0, lim);
@@ -32770,6 +32791,8 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
         throw std::logic_error("step_windows: non-linear mini-tree requested but unsupported");
     if (trees && any_nonlinear && R < 4)
         throw std::logic_error("step_windows: non-linear mini-tree requires total rows >= 4");
+    if (trees && any_nonlinear && R > 32)
+        throw std::logic_error("step_windows: non-linear mini-tree supports at most 32 total rows");
     ro_step_verify_tree_ = (trees != nullptr && any_nonlinear && supports_batch_mini_tree());
     if (R < 1 || R > step_windows_max_rows())
         throw std::logic_error("step_windows: total rows exceed step_windows_max_rows()");
@@ -32982,7 +33005,12 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
 
     const bool replay = opt_.graphs && can_record(R) && !opt_.dump && !prompt_scratch_;
     finish_async_loan_return(false);
-    const bool card = R < moe_stage_min_rows() && card_moe(R);
+#if defined(STRATA_GPU_METAL)
+    const bool card_step = R == 32 && metal_step_moe_card();
+#else
+    constexpr bool card_step = false;
+#endif
+    const bool card = (R < moe_stage_min_rows() || card_step) && card_moe(R);
     if (full_graph_enabled() && card && card_route_supported()) {
         for (int il = lo_; il < hi_; ++il) {
             Layer& L = layers_[(size_t) il];

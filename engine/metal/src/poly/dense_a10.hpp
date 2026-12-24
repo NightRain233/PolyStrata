@@ -137,6 +137,11 @@ void metal_step_parallel_wave_set_override(int v) noexcept;
 bool metal_widem_verify_enabled() noexcept;
 void metal_widem_verify_set_override(int v) noexcept;
 
+/// Opt-in Metal concurrent batch step_windows() R=33..64 unlock (STRATA_METAL_STEP_R64=1, default OFF).
+/// Requires host_ram_bytes >= 96 GiB (logs once and fails closed on <= 64 GiB Macs; 0 extra bytes when OFF).
+bool metal_step_r64_enabled() noexcept;
+void metal_step_r64_set_override(int v) noexcept;
+
 /// Opt-in Apple10 Wide-M & software-pipelined TileQ8_0_K8 dense decode path
 /// (STRATA_METAL_DENSE_A10_WIDEM, default 0). Routes M in {4, 6, 8}..16 TileQ8_0_K8 dense projections
 /// through FP16-FMA pure-SIMT (`simt_k8_h16` k4_r4/k1_r6/k4_r6/k1_r8) and software-pipelined
