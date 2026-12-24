@@ -1204,6 +1204,7 @@ private:
     };
     std::vector<Df2SeqState> df2_seqs_;
     float* df2_batch_landing_ = nullptr;
+    int df2_batch_landing_cap_ = 0;
     struct CoDf2Entry {
         int seq = -1;
         int64_t start_pos = 0;

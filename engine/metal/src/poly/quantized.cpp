@@ -2925,8 +2925,14 @@ bool try_dense_i8_mul(const DenseI8Config& cfg, const void* w, int type, int64_t
                 total >= 256 && nr <= 512 && nc >= 4096 && can_splitk &&
                 (tgs_128_64 * 2ULL) >= min_tgs &&
                 (tgs_128_64 < min_tgs || (tgs_128_64 < min_tgs * 2ULL && (tgs_128_64 % gpu_cores) != 0ULL));
+            const bool splitk_r256_small_n =
+                metal_step_r256_enabled() && can_splitk && total >= 128 && total <= 256 &&
+                ((nr <= 512 && nc >= 2048) ||
+                 (nr <= 2048 && nc >= 4096 && tgs_64_64 < min_tgs * 2ULL));
             if (splitk_small_n) {
                 gemm_tm = 128; gemm_tn = 64; gemm_sk = 2; gemm_kname = "poly_gemm_i8_row_splitk_128_64_4";
+            } else if (splitk_r256_small_n) {
+                gemm_tm = 64; gemm_tn = 64; gemm_sk = 2; gemm_kname = "poly_gemm_i8_row_splitk_64_64_4";
             } else if (total >= 256 && tgs_128_64 >= min_tgs) {
                 gemm_tm = 128; gemm_tn = 64; gemm_kname = "poly_gemm_i8_row_128_64_4";
             } else if (tgs_64_64 >= min_tgs) {
