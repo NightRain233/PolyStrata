@@ -191,6 +191,9 @@ if(STRATA_BUILD_TESTS)
   add_executable(canon_wkey_test src/poly/canon_wkey_test.cpp)
   target_include_directories(canon_wkey_test PRIVATE src/poly)
   add_test(NAME canon_wkey_test COMMAND canon_wkey_test)
+  add_executable(bf16_tc_decode_host_test src/poly/bf16_tc_decode_host_test.cpp)
+  target_include_directories(bf16_tc_decode_host_test PRIVATE src/poly)
+  add_test(NAME bf16_tc_decode_host_test COMMAND bf16_tc_decode_host_test)
   if(NOT MSVC)
     add_executable(poly_metal_compat_fp16_test src/poly/metal_compat_fp16_test.cpp)
     target_include_directories(poly_metal_compat_fp16_test PRIVATE metal/include)
@@ -613,7 +616,8 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                          src/poly/dense_q8_requant.cu src/poly/inkling2.cu src/poly/dflash2_poly.cu
                                          src/poly/kernels.cu src/poly/kernels_dsv4.cu src/poly/wide_mmvq.cu)
   if(STRATA_ENABLE_CUDA)
-    target_sources(strata_poly_kernels PRIVATE $<TARGET_OBJECTS:strata_poly_fp8_mxfp8_obj>)
+    target_sources(strata_poly_kernels PRIVATE $<TARGET_OBJECTS:strata_poly_fp8_mxfp8_obj>
+                                               src/poly/bf16_tc_decode.cu)
   else()
     target_sources(strata_poly_kernels PRIVATE src/poly/hc_fp8.cu src/poly/moe_mxfp8.cu)
   endif()
@@ -1350,6 +1354,15 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                       ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
     add_test(NAME bf16_wide_gemv_test COMMAND bf16_wide_gemv_test)
     set_tests_properties(bf16_wide_gemv_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
+    add_executable(bf16_tc_decode_test src/poly/bf16_tc_decode_test.cu)
+    target_include_directories(bf16_tc_decode_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                           ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                                                           ${_strata_gpu_include_directories})
+    target_link_libraries(bf16_tc_decode_test PRIVATE strata_poly_kernels ${_strata_poly_upstream_lib}
+                                                      ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+    add_test(NAME bf16_tc_decode_test COMMAND bf16_tc_decode_test)
+    set_tests_properties(bf16_tc_decode_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 
     add_executable(moe_mxfp8_test src/poly/moe_mxfp8_test.cu)
     target_include_directories(moe_mxfp8_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include

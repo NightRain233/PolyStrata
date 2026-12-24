@@ -46292,6 +46292,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_CUDA_BF16_TC_DECODE",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/bf16_tc_decode.cu",
+     "line": 239,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "1: opt-in SM80+ BF16 Tensor Core warp-split-K decode kernel (m16n8k16, rows 8..64, single/paired n_out1+n_out2 >= 1024, zero extra VRAM, CUDA Graph safe; default OFF; engine/src/poly/bf16_tc_decode.cu)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_CUDA_BF16_WIDE_GEMV",
    "backends": [
     "cuda"

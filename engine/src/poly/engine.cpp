@@ -4,6 +4,7 @@
 #include "batch_df2_buckets.hpp"
 #include "bell_limits.hpp"
 #include "bell_obs.hpp"
+#include "bf16_tc_decode.hpp"
 #include "bf16_wide_gemv.hpp"
 #include "cold_lut_cache.hpp"
 #include "basinkv.hpp"
@@ -17421,6 +17422,9 @@ void Engine::load(const Options& o) {
     tok_embd_ = gg_->data(*te);
 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_USE_HIP)
+    poly::cuda_bf16_tc_decode_warm();
+#endif
     if (wide_mmvq::enabled()) {
         wide_mmvq::warm();
         std::fprintf(stderr, "strata-poly: STRATA_POLY_WIDE_MMA=1: %s\n",
@@ -21122,6 +21126,12 @@ void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, f
     }
 #else
 #if !defined(STRATA_GPU_SYCL)
+    if (w1.type == kTypeBF16 && w2.type == kTypeBF16 && w1.n_in == w2.n_in && w1.scale == 1.0f && w2.scale == 1.0f &&
+        n >= poly::kBf16TcDecodeMinRows && n <= poly::kBf16TcDecodeMaxRows &&
+        poly::cuda_bf16_tc_decode_enabled() && (recording_ || !dense_tc_ || n < kStageRows) &&
+        poly::try_cuda_bf16_tc_decode((const uint16_t*) w1.p, (const uint16_t*) w2.p, x, y1, y2, w1.n_in, w1.n_out,
+                                      w2.n_out, n, st_))
+        return;
     const bool cuda_wide_bf16_pair =
         w1.type == kTypeBF16 && w2.type == kTypeBF16 && (recording_ || !dense_tc_) &&
         cuda_bf16_wide_gemv_enabled() && w1.n_out > 0 && w2.n_out > 0 &&
@@ -21499,6 +21509,11 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
 #endif
     if (dense_tc_ && !skip_dense_tc && (rows_per_x == 0 || rows_per_x == w.n_out) &&
         dense_tc_->mul(blas_, (int) w.type, w.p, w.n_in, w.n_out, x, y, n, st_))
+        return;
+    if (w.type == kTypeBF16 && w.scale == 1.0f && (rows_per_x == 0 || rows_per_x == w.n_out) &&
+        n >= poly::kBf16TcDecodeMinRows && n <= poly::kBf16TcDecodeMaxRows &&
+        poly::cuda_bf16_tc_decode_enabled() &&
+        poly::try_cuda_bf16_tc_decode((const uint16_t*) w.p, nullptr, x, y, nullptr, w.n_in, w.n_out, 0, n, st_))
         return;
     if (w.type == kTypeBF16 && cuda_bf16_wide_gemv_enabled() &&
         (rows_per_x == 0 || rows_per_x == w.n_out) &&
