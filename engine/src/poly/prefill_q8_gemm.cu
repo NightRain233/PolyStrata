@@ -48,6 +48,7 @@ namespace {
 std::atomic<int> g_q8_tc_override{-1};
 std::atomic<int> g_q8_planes_override{-1};
 std::atomic<int> g_q8p_wide_tc_override{-1};
+std::atomic<int> g_q8_tma_bk64_override{-1};
 std::atomic<int> g_tile_hint{0};
 
 inline size_t scale_off(int64_t rows, int64_t cols) noexcept {
@@ -152,6 +153,24 @@ bool q8p_wide_tc_enabled() noexcept {
 }
 
 void q8p_wide_tc_override(int mode) noexcept { g_q8p_wide_tc_override.store(mode, std::memory_order_relaxed); }
+
+bool q8_tma_bk64_enabled() noexcept {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && defined(STRATA_PREFILL_Q8_HAVE_TMA_HDR)
+    if (!q8_tc_device_supported()) return false;
+    const int ov = g_q8_tma_bk64_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov > 0;
+    static const bool env_on = []() noexcept {
+        const char* v = std::getenv("STRATA_POLY_Q8_TMA_BK64");
+        // Default OFF: opt-in BK=64 2-CTA/SM SM90+ TMA q8_planes prefill GEMM (=1/true/on/yes).
+        return v != nullptr && parse_q8_tma_bk64_env(v);
+    }();
+    return env_on;
+#else
+    return false;
+#endif
+}
+
+void q8_tma_bk64_override(int mode) noexcept { g_q8_tma_bk64_override.store(mode, std::memory_order_relaxed); }
 
 void set_tile_hint(TileHint hint) noexcept { g_tile_hint.store(static_cast<int>(hint), std::memory_order_relaxed); }
 
@@ -845,7 +864,17 @@ constexpr int tma_smem_bytes() {
            ST * 4 * BR * static_cast<int>(sizeof(__half)) + 3 * ST * 8;
 }
 
+constexpr int BK64 = 64;
+
+template <int BT, int BR>
+constexpr int tma_bk64_smem_bytes() {
+    return ST * BT * BK64 + ST * BR * BK64 + ST * 2 * BT * static_cast<int>(sizeof(float)) +
+           ST * 2 * BR * static_cast<int>(sizeof(__half)) + 3 * ST * 8;
+}
+static_assert(tma_bk64_smem_bytes<128, 128>() == 35888, "BK64 TMA SMEM size");
+
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+__device__ __forceinline__ int sw64(int r, int c) { return (r << 6) + (((c >> 4) ^ ((r >> 1) & 3)) << 4); }
 __device__ __forceinline__ void mb_init(unsigned long long* b, unsigned n) {
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(su(b)), "r"(n) : "memory");
 }
@@ -1032,6 +1061,158 @@ gemm_128x128_tma_kernel(const STRATA_GRID_CONST TmaArgs p) {
 #endif
 }
 
+// Opt-in BK=64 (35,888 B SMEM -> 2 CTAs/SM in 100 KiB SMEM) SM90+/SM120 TMA 2D kernel for pre-unpacked q8_planes.
+// Preloads all a[MT][4] + b[MR][2] per ks step before the MMA loop to keep register spill minimal while running 2 CTAs/SM.
+__global__ void __launch_bounds__(256, 2)
+gemm_128x128_bk64_tma_kernel(const STRATA_GRID_CONST TmaArgs p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    constexpr int BT = 128, BR = 128, WT = 2, WR = 4, WTOK = 64, WROW = 32, MT = 4, MR = 4;
+    static_assert(WT * WR * 32 == 256, "BK64 TMA CTA thread count");
+    constexpr int ACT_B = ST * BT * BK64, W_B = ST * BR * BK64;
+
+    extern __shared__ __align__(1024) unsigned char raw[];
+    unsigned char* act = raw;
+    unsigned char* wt = raw + ACT_B;
+    float* asc = reinterpret_cast<float*>(wt + W_B);
+    __half* wsc = reinterpret_cast<__half*>(asc + ST * 2 * BT);
+    unsigned long long* full = reinterpret_cast<unsigned long long*>(wsc + ST * 2 * BR);
+    unsigned long long* full_sc = full + ST;
+
+    if (threadIdx.x == 0) {
+        for (int s = 0; s < ST; ++s) {
+            mb_init(full + s, 1);
+            mb_init(full_sc + s, 64);
+        }
+        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    }
+    __syncthreads();
+
+    constexpr int G = 8;
+    const int gsz = G * p.tok_tiles;
+    const int grp = static_cast<int>(blockIdx.x) / gsz;
+    const int rem = static_cast<int>(blockIdx.x) - grp * gsz;
+    const int rg = (grp + 1) * G <= p.total_tiles ? G : (p.total_tiles - grp * G);
+    const int rt = grp * G + rem % rg;
+    const int tt = rem / rg;
+    int si = 0;
+    for (int i = 1; i < p.nseg; ++i)
+        if (rt >= p.seg[i].tile0) si = i;
+    const TmaSeg& seg = p.seg[si];
+    const int row0 = (rt - seg.tile0) * BR;
+    const int tok0 = tt * BT;
+    const int full_kt = p.k_blocks >> 1;
+
+    const auto issue_stage = [&](int kt) {
+        const int st = kt & 1;
+        if (threadIdx.x == 0) {
+            mb_expect(full + st, (BT + BR) * BK64);
+            tma2d(act + st * BT * BK64, &p.tm[0], kt * BK64, tok0, full + st);
+            tma2d(wt + st * BR * BK64, &p.tm[1 + si], kt * BK64, row0, full + st);
+        }
+        if (threadIdx.x < 64) {
+            const int tid = static_cast<int>(threadIdx.x);
+            const int kb = kt * 2;
+            float* ad = asc + st * 2 * BT;
+            __half* wd = wsc + st * 2 * BR;
+            const int ks_a = tid >> 5, off_a = (tid & 31) * 4;
+            if (kb + ks_a < p.k_blocks)
+                cp16_tma(ad + ks_a * BT + off_a, p.a_scale + static_cast<int64_t>(kb + ks_a) * p.a_sc_ld + tok0 + off_a);
+            if (tid < 32) {
+                const int ks_w = tid >> 4, off_w = (tid & 15) * 8;
+                if (kb + ks_w < p.k_blocks)
+                    cp16_tma(wd + ks_w * BR + off_w,
+                             seg.w_scale + static_cast<int64_t>(kb + ks_w) * seg.w_sc_ld + row0 + off_w);
+            }
+            cp_mb_arrive(full_sc + st);
+        }
+    };
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31, warp = tid >> 5;
+    const int wtk = warp / WR, wrw = warp % WR;
+    const int am = lane >> 3;
+    const int a_row = (lane & 7) + ((am & 1) << 3);
+    const int a_col = (am >> 1) * 16;
+    const int b_row = (lane & 7) + ((am >> 1) << 3);
+    const int b_col = (am & 1) * 16;
+    const int g = lane >> 2, c2 = 2 * (lane & 3);
+    const int t_off = wtk * WTOK + g, r_off = wrw * WROW + c2;
+
+    float acc[MT][MR][4] = {};
+    if (p.k_tiles > 0) issue_stage(0);
+
+    const auto run_kt = [&](int kt, auto nks_tag) {
+        constexpr int NKS = decltype(nks_tag)::value;
+        if (kt + 1 < p.k_tiles) issue_stage(kt + 1);
+        const int st = kt & 1;
+        const unsigned ph = static_cast<unsigned>((kt >> 1) & 1);
+        mb_wait(full + st, ph);
+        mb_wait(full_sc + st, ph);
+        const unsigned char* as = act + st * BT * BK64;
+        const unsigned char* ws = wt + st * BR * BK64;
+        const float* a_sc = asc + st * 2 * BT;
+        const __half* w_sc = wsc + st * 2 * BR;
+#pragma unroll
+        for (int ks = 0; ks < NKS; ++ks) {
+            unsigned a[MT][4];
+            unsigned b[MR][2];
+#pragma unroll
+            for (int mt = 0; mt < MT; ++mt)
+                ldsm4(a[mt][0], a[mt][1], a[mt][2], a[mt][3],
+                      su(as + sw64(wtk * WTOK + mt * 16 + a_row, ks * 32 + a_col)));
+#pragma unroll
+            for (int m2 = 0; m2 < MR; m2 += 2)
+                ldsm4(b[m2][0], b[m2][1], b[m2 + 1][0], b[m2 + 1][1],
+                      su(ws + sw64(wrw * WROW + m2 * 8 + b_row, ks * 32 + b_col)));
+            float2 db[MR];
+            const __half* wr = w_sc + ks * BR + r_off;
+#pragma unroll
+            for (int mr = 0; mr < MR; ++mr) db[mr] = __half22float2(*reinterpret_cast<const __half2*>(wr + mr * 8));
+            const float* ar = a_sc + ks * BT + t_off;
+#pragma unroll
+            for (int mt = 0; mt < MT; ++mt) {
+                const float da0 = ar[mt * 16], da1 = ar[mt * 16 + 8];
+#pragma unroll
+                for (int mr = 0; mr < MR; ++mr) {
+                    int c0, c1, c2i, c3;
+                    mma_s8(c0, c1, c2i, c3, a[mt][0], a[mt][1], a[mt][2], a[mt][3], b[mr][0], b[mr][1]);
+                    acc[mt][mr][0] = fmaf(static_cast<float>(c0), da0 * db[mr].x, acc[mt][mr][0]);
+                    acc[mt][mr][1] = fmaf(static_cast<float>(c1), da0 * db[mr].y, acc[mt][mr][1]);
+                    acc[mt][mr][2] = fmaf(static_cast<float>(c2i), da1 * db[mr].x, acc[mt][mr][2]);
+                    acc[mt][mr][3] = fmaf(static_cast<float>(c3), da1 * db[mr].y, acc[mt][mr][3]);
+                }
+            }
+        }
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+        __syncthreads();
+    };
+
+    for (int kt = 0; kt < full_kt; ++kt) run_kt(kt, std::integral_constant<int, 2>{});
+    if (full_kt < p.k_tiles) run_kt(full_kt, std::integral_constant<int, 1>{});
+
+    const float sc = seg.out_scale;
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int tk = tok0 + t_off + mt * 16 + h * 8;
+            if (tk >= p.ntok) continue;
+#pragma unroll
+            for (int mr = 0; mr < MR; ++mr) {
+                const int r = row0 + r_off + mr * 8;
+                if (r < seg.rows) {
+                    const float v0 = (sc == 1.0f) ? acc[mt][mr][2 * h] : acc[mt][mr][2 * h] * sc;
+                    const float v1 = (sc == 1.0f) ? acc[mt][mr][2 * h + 1] : acc[mt][mr][2 * h + 1] * sc;
+                    store_pair(seg.dst, tk, seg.ld, r, seg.rows, v0, v1, p.epi);
+                }
+            }
+        }
+    }
+#else
+    (void) p;
+#endif
+}
+
 using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*,
                               const cuuint64_t*, const cuuint32_t*, const cuuint32_t*, CUtensorMapInterleave,
                               CUtensorMapSwizzle, CUtensorMapL2promotion, CUtensorMapFloatOOBfill);
@@ -1058,17 +1239,18 @@ EncodeFn tma_encode_fn() noexcept {
     return f;
 }
 
-bool make_tmap(TmaDesc* out, const void* base, int64_t rows, int64_t cols, int box_rows) noexcept {
+bool make_tmap(TmaDesc* out, const void* base, int64_t rows, int64_t cols, int box_rows,
+               int box_cols = BK, CUtensorMapSwizzle sw = CU_TENSOR_MAP_SWIZZLE_128B) noexcept {
     const EncodeFn f = tma_encode_fn();
     if (!f || ((reinterpret_cast<uintptr_t>(base) & 15u) != 0u) || (cols & 15) != 0) return false;
     CUtensorMap m{};
     const cuuint64_t dim[2] = {static_cast<cuuint64_t>(cols), static_cast<cuuint64_t>(rows)};
     const cuuint64_t str[1] = {static_cast<cuuint64_t>(cols)};
-    const cuuint32_t box[2] = {static_cast<cuuint32_t>(BK), static_cast<cuuint32_t>(box_rows)};
+    const cuuint32_t box[2] = {static_cast<cuuint32_t>(box_cols), static_cast<cuuint32_t>(box_rows)};
     const cuuint32_t es[2] = {1u, 1u};
     const CUresult rc =
         f(&m, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<void*>(base), dim, str, box, es,
-          CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
+          CU_TENSOR_MAP_INTERLEAVE_NONE, sw, CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
           CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
     if (rc != CUDA_SUCCESS) return false;
     std::memcpy(out, &m, sizeof(m));
@@ -1409,6 +1591,55 @@ bool gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     const bool use_128 = pick_use_128(rows, tiles_128, caps.sm_count, caps.max_smem_optin, cp_smem_bytes<128, 128, 0>());
 
 #if defined(STRATA_PREFILL_Q8_HAVE_TMA_HDR)
+    if (q8_tma_bk64_enabled() && use_128 && all_tma_ok && caps.max_smem_optin >= tma_bk64_smem_bytes<128, 128>()) {
+        static std::atomic<int8_t> tma_bk64_done[64];
+        int8_t ready = tma_bk64_done[dev].load(std::memory_order_acquire);
+        if (ready == 0) {
+            cudaFuncAttributes fa{};
+            bool compiled_sm90 = false;
+            if (cudaFuncGetAttributes(&fa, gemm_128x128_bk64_tma_kernel) == cudaSuccess) {
+                compiled_sm90 = (fa.ptxVersion >= 90 && fa.binaryVersion >= 90);
+            } else {
+                (void) cudaGetLastError();
+            }
+            if (!compiled_sm90) {
+                tma_bk64_done[dev].store(-1, std::memory_order_release);
+                ready = -1;
+            } else {
+                ready = opt_in_smem_once(dev, tma_bk64_done, gemm_128x128_bk64_tma_kernel,
+                                         tma_bk64_smem_bytes<128, 128>())
+                            ? 1
+                            : -1;
+            }
+        }
+        if (ready > 0) {
+            TmaArgs tp{};
+            bool tma_ok = make_tmap(&tp.tm[0], act, rows, w_cols, 128, BK64, CU_TENSOR_MAP_SWIZZLE_64B);
+            int tiles = 0;
+            for (int i = 0; tma_ok && i < nseg; ++i) {
+                const Segment& s = seg[i];
+                tma_ok = make_tmap(&tp.tm[1 + i], s.w, s.rows, w_cols, 128, BK64, CU_TENSOR_MAP_SWIZZLE_64B);
+                tp.seg[i] = {reinterpret_cast<const __half*>(s.w_scales_t), s.dst, s.ld_dst, s.out_scale,
+                             static_cast<int>(s.rows), static_cast<int>(scale_plane_ld(s.rows)), tiles};
+                tiles += static_cast<int>((s.rows + 127) / 128);
+            }
+            if (tma_ok) {
+                tp.a_scale = reinterpret_cast<const float*>(static_cast<const uint8_t*>(act) + scale_off(rows, w_cols));
+                tp.nseg = nseg;
+                tp.ntok = static_cast<int>(rows);
+                tp.tok_tiles = static_cast<int>((rows + 127) / 128);
+                tp.total_tiles = tiles;
+                tp.k_tiles = static_cast<int>((w_cols + BK64 - 1) / BK64);
+                tp.k_blocks = static_cast<int>(w_cols >> 5);
+                tp.a_sc_ld = static_cast<int>(act_scale_ld(rows));
+                tp.epi = static_cast<int>(epi);
+                const unsigned grid = static_cast<unsigned>(tp.tok_tiles * tp.total_tiles);
+                gemm_128x128_bk64_tma_kernel<<<grid, 256, tma_bk64_smem_bytes<128, 128>(), cs(stream)>>>(tp);
+                ck("gemm_128x128_bk64_tma");
+                return true;
+            }
+        }
+    }
     if (use_128 && all_tma_ok && caps.max_smem_optin >= tma_smem_bytes<128, 128>()) {
         static std::atomic<int8_t> tma_done[64];
         TmaArgs tp{};

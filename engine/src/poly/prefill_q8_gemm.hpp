@@ -66,6 +66,39 @@ bool q8p_wide_tc_enabled() noexcept;
 /// Test override for STRATA_POLY_Q8P_WIDE_TC: -1 = read env, 0 = force OFF, 1 = force ON.
 void q8p_wide_tc_override(int mode) noexcept;
 
+namespace detail {
+
+inline constexpr bool q8_tma_bk64_ascii_ieq(const char* a, const char* b) noexcept {
+    if (!a || !b) return false;
+    while (*a && *b) {
+        const char ca = (*a >= 'A' && *a <= 'Z') ? static_cast<char>(*a - 'A' + 'a') : *a;
+        const char cb = (*b >= 'A' && *b <= 'Z') ? static_cast<char>(*b - 'A' + 'a') : *b;
+        if (ca != cb) return false;
+        ++a;
+        ++b;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+}  // namespace detail
+
+/// Strict ASCII case-insensitive opt-in env parser for STRATA_POLY_Q8_TMA_BK64:
+/// accepts only "1", "true", "on", "yes" (default false).
+inline constexpr bool parse_q8_tma_bk64_env(const char* val) noexcept {
+    if (!val || !*val) return false;
+    return detail::q8_tma_bk64_ascii_ieq(val, "1") ||
+           detail::q8_tma_bk64_ascii_ieq(val, "true") ||
+           detail::q8_tma_bk64_ascii_ieq(val, "on") ||
+           detail::q8_tma_bk64_ascii_ieq(val, "yes");
+}
+
+/// True when STRATA_POLY_Q8_TMA_BK64 opt-in BK=64 2-CTA/SM SM90+ TMA q8_planes prefill GEMM is enabled
+/// (default OFF; =1/true/on/yes on CUDA; always false on HIP/Metal/SYCL).
+bool q8_tma_bk64_enabled() noexcept;
+
+/// Test override for STRATA_POLY_Q8_TMA_BK64: -1 = read env, 0 = force OFF, 1 = force ON.
+void q8_tma_bk64_override(int mode) noexcept;
+
 /// Pointer to the row-major FP16 scales plane inside a packed q8_planes buffer [rows x cols].
 inline const uint16_t* q8_planes_scales(const void* planes, int64_t rows, int64_t cols) noexcept {
     return reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(planes) +

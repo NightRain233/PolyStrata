@@ -442,6 +442,398 @@ void test_w8a8_q8_gemm(std::mt19937& rng, cudaStream_t st) {
 }
 
 // ============================================================================
+// Test (a2): Opt-in BK=64 SM90+ TMA q8_planes GEMM (STRATA_POLY_Q8_TMA_BK64=1)
+//            Env parser, default-OFF, 0-ULP bit-exact parity vs BK=128 TMA & FP64 ref
+// ============================================================================
+void test_w8a8_q8_tma_bk64(std::mt19937& rng, cudaStream_t st) {
+    // 1. Strict ASCII case-insensitive env parser checks.
+    static_assert(q8::parse_q8_tma_bk64_env("1"));
+    static_assert(q8::parse_q8_tma_bk64_env("true"));
+    static_assert(q8::parse_q8_tma_bk64_env("TRUE"));
+    static_assert(q8::parse_q8_tma_bk64_env("on"));
+    static_assert(q8::parse_q8_tma_bk64_env("YES"));
+    static_assert(!q8::parse_q8_tma_bk64_env(nullptr));
+    static_assert(!q8::parse_q8_tma_bk64_env(""));
+    static_assert(!q8::parse_q8_tma_bk64_env("0"));
+    static_assert(!q8::parse_q8_tma_bk64_env("false"));
+    static_assert(!q8::parse_q8_tma_bk64_env(" 1"));
+    static_assert(!q8::parse_q8_tma_bk64_env("1 "));
+
+    const char* truthy[] = {"1", "true", "TRUE", "True", "tRuE", "on", "ON", "On", "oN", "yes", "YES", "Yes", "yEs"};
+    for (const char* s : truthy) {
+        if (!q8::parse_q8_tma_bk64_env(s)) fail("parse_q8_tma_bk64_env rejected valid truthy value");
+    }
+    const char* falsy[] = {
+        nullptr, "", "0", "false", "FALSE", "off", "OFF", "no", "NO",
+        "2", "-1", "01", "10", " 1", "1 ", "\t1", "1\n", " true", "true ",
+        "true1", "on1", "yes!", "enable", "enabled", "y", "t"
+    };
+    for (const char* s : falsy) {
+        if (q8::parse_q8_tma_bk64_env(s)) fail("parse_q8_tma_bk64_env accepted invalid value");
+    }
+
+    // 2. Default-OFF and override toggle checks.
+    q8::q8_tma_bk64_override(-1);
+#if defined(CUDART_VERSION)
+#if CUDART_VERSION >= 12000
+    const char* env_v = std::getenv("STRATA_POLY_Q8_TMA_BK64");
+    const bool expect_env = q8::parse_q8_tma_bk64_env(env_v);
+    if (q8::q8_tma_bk64_enabled() != expect_env) fail("q8_tma_bk64_enabled() does not match env");
+    q8::q8_tma_bk64_override(0);
+    if (q8::q8_tma_bk64_enabled()) fail("q8_tma_bk64_override(0) did not disable BK64 TMA");
+    q8::q8_tma_bk64_override(1);
+    if (!q8::q8_tma_bk64_enabled()) fail("q8_tma_bk64_override(1) did not enable BK64 TMA on SM80+");
+    q8::q8_tma_bk64_override(-1);
+#else
+    if (q8::q8_tma_bk64_enabled()) fail("q8_tma_bk64_enabled() must be false without CUDA 12+ TMA headers");
+#endif
+#endif
+
+    int dev = 0, major = 0;
+    ck(cudaGetDevice(&dev), "cudaGetDevice");
+    ck(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev), "cc major");
+    const bool tma_hw = (major >= 9);
+
+    // Deterministic FP64 spot-check reference for arbitrary (t, r) coordinates (avoids O(M*N*K) host runtime on
+    // 1024x6144x2048 while checking all tile boundaries and interior positions against the exact quantized dot product).
+    auto check_fp64_ref_subset = [&](const std::vector<float>& hx, int64_t m, int64_t k,
+                                     const std::vector<BlockQ8_0>& hwb, int64_t n, int64_t ld,
+                                     const std::vector<float>& got_f32, const std::vector<uint16_t>& got_bf16,
+                                     const std::vector<float>& init_add, q8::Epilogue epi, float out_scale,
+                                     const char* tag) {
+        const int64_t nb = k / 32;
+        std::vector<int64_t> ts, rs;
+        const int64_t cand_t[] = {0, 1, 7, 8, 15, 16, 63, 64, 127, 128, 129, m / 2, m - 2, m - 1};
+        const int64_t cand_r[] = {0, 1, 7, 8, 15, 16, 31, 32, 127, 128, 129, n / 2, n - 2, n - 1};
+        for (int64_t t : cand_t)
+            if (t >= 0 && t < m) ts.push_back(t);
+        for (int64_t r : cand_r)
+            if (r >= 0 && r < n) rs.push_back(r);
+        std::sort(ts.begin(), ts.end());
+        ts.erase(std::unique(ts.begin(), ts.end()), ts.end());
+        std::sort(rs.begin(), rs.end());
+        rs.erase(std::unique(rs.begin(), rs.end()), rs.end());
+
+        double max_abs = 0.0, max_ref = 0.0;
+        for (int64_t t : ts) {
+            std::vector<int8_t> aq(static_cast<size_t>(k));
+            std::vector<float> ad(static_cast<size_t>(nb));
+            for (int64_t b = 0; b < nb; ++b) {
+                const float* p = &hx[static_cast<size_t>(t * k + b * 32)];
+                float amax = 0.0f;
+                for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(p[i]));
+                ad[static_cast<size_t>(b)] = amax * (1.0f / 127.0f);
+                const float id = amax > 0.0f ? (127.0f / amax) : 0.0f;
+                for (int i = 0; i < 32; ++i) {
+                    const int q = std::max(-127, std::min(127, static_cast<int>(std::lrintf(p[i] * id))));
+                    aq[static_cast<size_t>(b * 32 + i)] = static_cast<int8_t>(q);
+                }
+            }
+            for (int64_t r : rs) {
+                double s = 0.0;
+                for (int64_t b = 0; b < nb; ++b) {
+                    const BlockQ8_0& blk = hwb[static_cast<size_t>(r * nb + b)];
+                    const float dw = __half2float(__ushort_as_half(blk.d));
+                    int idot = 0;
+                    for (int i = 0; i < 32; ++i)
+                        idot += static_cast<int>(aq[static_cast<size_t>(b * 32 + i)]) * static_cast<int>(blk.qs[i]);
+                    s += static_cast<double>(idot) * (static_cast<double>(ad[static_cast<size_t>(b)]) * dw);
+                }
+                float expected = static_cast<float>(s * static_cast<double>(out_scale));
+                if (epi == q8::Epilogue::Add) expected += init_add[static_cast<size_t>(t * ld + r)];
+                float got = 0.0f;
+                if (epi == q8::Epilogue::StoreBF16) {
+                    const __nv_bfloat16 eb = __float2bfloat16_rn(expected);
+                    expected = __bfloat162float(eb);
+                    __nv_bfloat16 gb;
+                    std::memcpy(&gb, &got_bf16[static_cast<size_t>(t * ld + r)], 2);
+                    got = __bfloat162float(gb);
+                } else {
+                    got = got_f32[static_cast<size_t>(t * ld + r)];
+                }
+                if (!std::isfinite(got)) {
+                    std::fprintf(stderr, "FAIL BK64 TMA (%s): non-finite output at (%lld,%lld)\n",
+                                 tag, (long long) t, (long long) r);
+                    std::exit(1);
+                }
+                max_abs = std::max(max_abs, static_cast<double>(std::fabs(got - expected)));
+                max_ref = std::max(max_ref, static_cast<double>(std::fabs(expected)));
+            }
+        }
+        const double rel = max_ref > 0.0 ? max_abs / max_ref : max_abs;
+        const double tol = (epi == q8::Epilogue::StoreBF16) ? 1.5e-2 : 3e-5;
+        if (rel > tol) {
+            std::fprintf(stderr, "FAIL BK64 TMA (%s): FP64 ref rel=%.3e (max_abs=%.3e max_ref=%.3e tol=%.3e)\n",
+                         tag, rel, max_abs, max_ref, tol);
+            std::exit(1);
+        }
+    };
+
+    // 3. Single-segment parity: aligned production shapes + non-multiple-of-128 tails + all 3 epilogues.
+    struct Case {
+        const char* tag;
+        int64_t m, n, k, ld_pad;
+        q8::Epilogue epi;
+        float out_scale;
+        q8::TileHint hint;
+    };
+    const Case cases[] = {
+        {"aligned 1024x6144x2048",     1024, 6144, 2048, 0, q8::Epilogue::Store,     1.0f,   q8::TileHint::Tile128},
+        {"aligned 1024x4096x2048",     1024, 4096, 2048, 0, q8::Epilogue::Store,     1.0f,   q8::TileHint::Tile128},
+        {"aligned 1024x2048x2048",     1024, 2048, 2048, 0, q8::Epilogue::Store,     1.0f,   q8::TileHint::Tile128},
+        {"aligned 1024x512x2048",      1024,  512, 2048, 0, q8::Epilogue::Store,     1.0f,   q8::TileHint::Tile128},
+        {"auto 1024x4096x2048",        1024, 4096, 2048, 0, q8::Epilogue::Store,     1.0f,   q8::TileHint::Auto},
+        {"tail 263x2050x2048 Store",    263, 2050, 2048, 3, q8::Epilogue::Store,     1.0f,   q8::TileHint::Tile128},
+        {"tail 385x3072x192 Store",     385, 3072,  192, 5, q8::Epilogue::Store,     0.75f,  q8::TileHint::Tile128},
+        {"tail 129x131x64 k1",          129,  131,   64, 3, q8::Epilogue::Store,     1.25f,  q8::TileHint::Tile128},
+        {"tail 131x259x320 Add",        131,  259,  320, 1, q8::Epilogue::Add,       0.625f, q8::TileHint::Tile128},
+        {"tail 263x2050x192 Add",       263, 2050,  192, 3, q8::Epilogue::Add,       1.5f,   q8::TileHint::Tile128},
+        {"tail 263x2050x192 BF16",      263, 2050,  192, 3, q8::Epilogue::StoreBF16, 0.875f, q8::TileHint::Tile128},
+        {"aligned 256x256x128 BF16",    256,  256,  128, 0, q8::Epilogue::StoreBF16, 1.0f,   q8::TileHint::Tile128},
+        {"tail 1x1x128",                  1,    1,  128, 7, q8::Epilogue::Store,     1.0f,   q8::TileHint::Tile128},
+    };
+
+    for (const auto& tc : cases) {
+        const auto hx = make_randn(static_cast<size_t>(tc.m * tc.k), rng, 0.7f);
+        const auto hwf = make_randn(static_cast<size_t>(tc.n * tc.k), rng, 0.5f);
+        std::vector<BlockQ8_0> hwb;
+        make_q8_0(hwf, tc.n, tc.k, hwb);
+
+        float* d_x = d_upload(hx);
+        void* d_act = d_alloc<uint8_t>(q8::act_bytes(tc.m, tc.k));
+        BlockQ8_0* d_wb = d_upload(hwb);
+        int8_t* d_wc = d_alloc<int8_t>(static_cast<size_t>(tc.n * tc.k));
+        uint16_t* d_ws = d_alloc<uint16_t>(q8::scale_plane_bytes(tc.n, tc.k) / sizeof(uint16_t));
+        q8::quantize_f32(d_x, tc.m, tc.k, tc.k, d_act, st);
+        q8::from_q8_0(d_wb, 0, tc.n, tc.k, d_wc, d_ws, st);
+
+        const int64_t ld = tc.n + tc.ld_pad;
+        q8::set_tile_hint(tc.hint);
+
+        if (tc.epi == q8::Epilogue::StoreBF16) {
+            constexpr uint16_t kSent16 = 0x5a5au;
+            std::vector<uint16_t> y_init(static_cast<size_t>(tc.m * ld), kSent16);
+            uint16_t* d_y0 = d_upload(y_init);
+            uint16_t* d_y1 = d_upload(y_init);
+
+            q8::q8_tma_bk64_override(0);
+            if (!q8::gemm(d_wc, d_ws, tc.n, tc.k, d_act, tc.m, reinterpret_cast<float*>(d_y0), ld, tc.epi, st,
+                          tc.out_scale))
+                fail("BK128 TMA StoreBF16 failed");
+            q8::q8_tma_bk64_override(1);
+            if (!q8::gemm(d_wc, d_ws, tc.n, tc.k, d_act, tc.m, reinterpret_cast<float*>(d_y1), ld, tc.epi, st,
+                          tc.out_scale))
+                fail("BK64 TMA StoreBF16 failed");
+            ck(cudaStreamSynchronize(st), "sync bk64 bf16");
+
+            const auto h0 = d_download(d_y0, y_init.size());
+            const auto h1 = d_download(d_y1, y_init.size());
+            if (std::memcmp(h0.data(), h1.data(), h0.size() * sizeof(uint16_t)) != 0) {
+                std::fprintf(stderr, "FAIL BK64 TMA (%s): BF16 bit mismatch vs BK128 TMA\n", tc.tag);
+                std::exit(1);
+            }
+            for (int64_t t = 0; t < tc.m; ++t) {
+                for (int64_t r = tc.n; r < ld; ++r) {
+                    if (h1[static_cast<size_t>(t * ld + r)] != kSent16) fail("BK64 TMA OOB write in StoreBF16");
+                }
+            }
+            check_fp64_ref_subset(hx, tc.m, tc.k, hwb, tc.n, ld, {}, h1, {}, tc.epi, tc.out_scale, tc.tag);
+            cudaFree(d_y0);
+            cudaFree(d_y1);
+        } else {
+            constexpr float kSentF = 123.45f;
+            std::vector<float> y_init(static_cast<size_t>(tc.m * ld), kSentF);
+            if (tc.epi == q8::Epilogue::Add) {
+                const auto hbase = make_randn(static_cast<size_t>(tc.m * tc.n), rng, 1.5f);
+                for (int64_t t = 0; t < tc.m; ++t)
+                    for (int64_t r = 0; r < tc.n; ++r)
+                        y_init[static_cast<size_t>(t * ld + r)] = hbase[static_cast<size_t>(t * tc.n + r)];
+            }
+            float* d_y0 = d_upload(y_init);
+            float* d_y1 = d_upload(y_init);
+
+            q8::q8_tma_bk64_override(0);
+            if (!q8::gemm(d_wc, d_ws, tc.n, tc.k, d_act, tc.m, d_y0, ld, tc.epi, st, tc.out_scale))
+                fail("BK128 TMA gemm failed");
+            q8::q8_tma_bk64_override(1);
+            if (!q8::gemm(d_wc, d_ws, tc.n, tc.k, d_act, tc.m, d_y1, ld, tc.epi, st, tc.out_scale))
+                fail("BK64 TMA gemm failed");
+            ck(cudaStreamSynchronize(st), "sync bk64 f32");
+
+            const auto h0 = d_download(d_y0, y_init.size());
+            const auto h1 = d_download(d_y1, y_init.size());
+            float max_abs_diff = 0.0f;
+            size_t bit_diff = 0;
+            for (int64_t t = 0; t < tc.m; ++t) {
+                for (int64_t r = 0; r < tc.n; ++r) {
+                    const size_t idx = static_cast<size_t>(t * ld + r);
+                    if (!std::isfinite(h1[idx])) fail("BK64 TMA produced non-finite output");
+                    max_abs_diff = std::max(max_abs_diff, std::fabs(h1[idx] - h0[idx]));
+                    if (std::memcmp(&h0[idx], &h1[idx], sizeof(float)) != 0) ++bit_diff;
+                }
+                for (int64_t r = tc.n; r < ld; ++r) {
+                    if (h1[static_cast<size_t>(t * ld + r)] != kSentF) fail("BK64 TMA OOB write past N");
+                }
+            }
+            if (max_abs_diff != 0.0f || bit_diff != 0) {
+                std::fprintf(stderr, "FAIL BK64 TMA (%s): max_abs_diff=%.3e bit_diff=%zu vs BK128 TMA\n",
+                             tc.tag, max_abs_diff, bit_diff);
+                std::exit(1);
+            }
+            check_fp64_ref_subset(hx, tc.m, tc.k, hwb, tc.n, ld, h1, {}, y_init, tc.epi, tc.out_scale, tc.tag);
+            cudaFree(d_y0);
+            cudaFree(d_y1);
+        }
+
+        cudaFree(d_x);
+        cudaFree(d_act);
+        cudaFree(d_wb);
+        cudaFree(d_wc);
+        cudaFree(d_ws);
+    }
+
+    // 4. Multi-segment gemm_segmented (nseg = 2 and nseg = 3) across all 3 epilogues, mixed rows/ld_dst/out_scale.
+    struct SegCase {
+        const char* tag;
+        int nseg;
+        int64_t m, k;
+        int64_t rows[3];
+        int64_t lds[3];
+        float scales[3];
+    };
+    const SegCase seg_cases[] = {
+        {"seg2 263x(1024,515)x2048",      2, 263, 2048, {1024, 515, 0},   {1028, 520, 0},   {0.75f, 1.25f, 1.0f}},
+        {"seg3 385x(2050,513,259)x192",   3, 385,  192, {2050, 513, 259}, {2056, 516, 264}, {1.0f,  0.5f,  1.375f}},
+        {"seg3 263x(2050,513,259)x2048",  3, 263, 2048, {2050, 513, 259}, {2053, 517, 261}, {0.875f, 1.125f, 0.5f}},
+    };
+
+    q8::set_tile_hint(q8::TileHint::Tile128);
+    for (const auto& sc : seg_cases) {
+        const auto hx = make_randn(static_cast<size_t>(sc.m * sc.k), rng, 0.7f);
+        float* d_x = d_upload(hx);
+        void* d_act = d_alloc<uint8_t>(q8::act_bytes(sc.m, sc.k));
+        q8::quantize_f32(d_x, sc.m, sc.k, sc.k, d_act, st);
+
+        std::vector<BlockQ8_0> hwb[3];
+        BlockQ8_0* d_wb[3] = {};
+        int8_t* d_wc[3] = {};
+        uint16_t* d_ws[3] = {};
+        for (int i = 0; i < sc.nseg; ++i) {
+            make_q8_0(make_randn(static_cast<size_t>(sc.rows[i] * sc.k), rng, 0.5f), sc.rows[i], sc.k, hwb[i]);
+            d_wb[i] = d_upload(hwb[i]);
+            d_wc[i] = d_alloc<int8_t>(static_cast<size_t>(sc.rows[i] * sc.k));
+            d_ws[i] = d_alloc<uint16_t>(q8::scale_plane_bytes(sc.rows[i], sc.k) / sizeof(uint16_t));
+            q8::from_q8_0(d_wb[i], 0, sc.rows[i], sc.k, d_wc[i], d_ws[i], st);
+        }
+
+        for (q8::Epilogue epi : {q8::Epilogue::Store, q8::Epilogue::Add, q8::Epilogue::StoreBF16}) {
+            q8::Segment segs0[3]{}, segs1[3]{};
+            if (epi == q8::Epilogue::StoreBF16) {
+                constexpr uint16_t kSent16 = 0x5a5au;
+                uint16_t* d_y0[3] = {};
+                uint16_t* d_y1[3] = {};
+                for (int i = 0; i < sc.nseg; ++i) {
+                    std::vector<uint16_t> init(static_cast<size_t>(sc.m * sc.lds[i]), kSent16);
+                    d_y0[i] = d_upload(init);
+                    d_y1[i] = d_upload(init);
+                    segs0[i] = {d_wc[i], sc.rows[i], d_ws[i], reinterpret_cast<float*>(d_y0[i]), sc.lds[i], sc.scales[i]};
+                    segs1[i] = {d_wc[i], sc.rows[i], d_ws[i], reinterpret_cast<float*>(d_y1[i]), sc.lds[i], sc.scales[i]};
+                }
+                q8::q8_tma_bk64_override(0);
+                if (!q8::gemm_segmented(segs0, sc.nseg, sc.k, d_act, sc.m, epi, st)) fail("BK128 TMA seg BF16 failed");
+                q8::q8_tma_bk64_override(1);
+                if (!q8::gemm_segmented(segs1, sc.nseg, sc.k, d_act, sc.m, epi, st)) fail("BK64 TMA seg BF16 failed");
+                ck(cudaStreamSynchronize(st), "sync bk64 seg bf16");
+                for (int i = 0; i < sc.nseg; ++i) {
+                    const size_t cnt = static_cast<size_t>(sc.m * sc.lds[i]);
+                    const auto h0 = d_download(d_y0[i], cnt);
+                    const auto h1 = d_download(d_y1[i], cnt);
+                    if (std::memcmp(h0.data(), h1.data(), cnt * sizeof(uint16_t)) != 0) {
+                        std::fprintf(stderr, "FAIL BK64 TMA (%s seg=%d BF16): bit mismatch vs BK128 TMA\n", sc.tag, i);
+                        std::exit(1);
+                    }
+                    for (int64_t t = 0; t < sc.m; ++t) {
+                        for (int64_t r = sc.rows[i]; r < sc.lds[i]; ++r) {
+                            if (h1[static_cast<size_t>(t * sc.lds[i] + r)] != kSent16)
+                                fail("BK64 TMA OOB write in multi-seg BF16");
+                        }
+                    }
+                    check_fp64_ref_subset(hx, sc.m, sc.k, hwb[i], sc.rows[i], sc.lds[i], {}, h1, {}, epi,
+                                          sc.scales[i], sc.tag);
+                    cudaFree(d_y0[i]);
+                    cudaFree(d_y1[i]);
+                }
+            } else {
+                constexpr float kSentF = 123.45f;
+                std::vector<float> init[3];
+                float* d_y0[3] = {};
+                float* d_y1[3] = {};
+                for (int i = 0; i < sc.nseg; ++i) {
+                    init[i].assign(static_cast<size_t>(sc.m * sc.lds[i]), kSentF);
+                    if (epi == q8::Epilogue::Add) {
+                        const auto hbase = make_randn(static_cast<size_t>(sc.m * sc.rows[i]), rng, 1.5f);
+                        for (int64_t t = 0; t < sc.m; ++t)
+                            for (int64_t r = 0; r < sc.rows[i]; ++r)
+                                init[i][static_cast<size_t>(t * sc.lds[i] + r)] =
+                                    hbase[static_cast<size_t>(t * sc.rows[i] + r)];
+                    }
+                    d_y0[i] = d_upload(init[i]);
+                    d_y1[i] = d_upload(init[i]);
+                    segs0[i] = {d_wc[i], sc.rows[i], d_ws[i], d_y0[i], sc.lds[i], sc.scales[i]};
+                    segs1[i] = {d_wc[i], sc.rows[i], d_ws[i], d_y1[i], sc.lds[i], sc.scales[i]};
+                }
+                q8::q8_tma_bk64_override(0);
+                if (!q8::gemm_segmented(segs0, sc.nseg, sc.k, d_act, sc.m, epi, st)) fail("BK128 TMA seg f32 failed");
+                q8::q8_tma_bk64_override(1);
+                if (!q8::gemm_segmented(segs1, sc.nseg, sc.k, d_act, sc.m, epi, st)) fail("BK64 TMA seg f32 failed");
+                ck(cudaStreamSynchronize(st), "sync bk64 seg f32");
+                for (int i = 0; i < sc.nseg; ++i) {
+                    const size_t cnt = static_cast<size_t>(sc.m * sc.lds[i]);
+                    const auto h0 = d_download(d_y0[i], cnt);
+                    const auto h1 = d_download(d_y1[i], cnt);
+                    float max_abs_diff = 0.0f;
+                    size_t bit_diff = 0;
+                    for (int64_t t = 0; t < sc.m; ++t) {
+                        for (int64_t r = 0; r < sc.rows[i]; ++r) {
+                            const size_t idx = static_cast<size_t>(t * sc.lds[i] + r);
+                            if (!std::isfinite(h1[idx])) fail("BK64 TMA multi-seg non-finite output");
+                            max_abs_diff = std::max(max_abs_diff, std::fabs(h1[idx] - h0[idx]));
+                            if (std::memcmp(&h0[idx], &h1[idx], sizeof(float)) != 0) ++bit_diff;
+                        }
+                        for (int64_t r = sc.rows[i]; r < sc.lds[i]; ++r) {
+                            if (h1[static_cast<size_t>(t * sc.lds[i] + r)] != kSentF)
+                                fail("BK64 TMA OOB write in multi-seg");
+                        }
+                    }
+                    if (max_abs_diff != 0.0f || bit_diff != 0) {
+                        std::fprintf(stderr, "FAIL BK64 TMA (%s seg=%d epi=%d): max_abs_diff=%.3e bit_diff=%zu\n",
+                                     sc.tag, i, static_cast<int>(epi), max_abs_diff, bit_diff);
+                        std::exit(1);
+                    }
+                    check_fp64_ref_subset(hx, sc.m, sc.k, hwb[i], sc.rows[i], sc.lds[i], h1, {}, init[i], epi,
+                                          sc.scales[i], sc.tag);
+                    cudaFree(d_y0[i]);
+                    cudaFree(d_y1[i]);
+                }
+            }
+        }
+
+        for (int i = 0; i < sc.nseg; ++i) {
+            cudaFree(d_wb[i]);
+            cudaFree(d_wc[i]);
+            cudaFree(d_ws[i]);
+        }
+        cudaFree(d_x);
+        cudaFree(d_act);
+    }
+
+    q8::q8_tma_bk64_override(-1);
+    q8::set_tile_hint(q8::TileHint::Auto);
+    std::printf("[PASS] (a2) BK=64 SM90+ TMA q8_planes GEMM (env, aligned/tail, 2/3-seg, Store/Add/BF16, 0-ULP, tma_hw=%d)\n",
+                tma_hw ? 1 : 0);
+}
+
+// ============================================================================
 // Test (b): Zero-extra-VRAM in-place q8_planes repack roundtrip & parity (#2015)
 // ============================================================================
 void test_inplace_q8_planes_repack(std::mt19937& rng, cudaStream_t st) {
@@ -1198,15 +1590,31 @@ void run_microbench(std::mt19937& rng, cudaStream_t st) {
         uint16_t* d_ws = d_alloc<uint16_t>(q8::scale_plane_bytes(s.n, s.k) / sizeof(uint16_t));
         q8::from_q8_0(d_w, 0, s.n, s.k, d_wc, d_ws, st);
         ck(cudaStreamSynchronize(st), "from_q8_0 bench");
+        const q8::TileHint prev_hint = q8::tile_hint();
+        q8::q8_tma_bk64_override(0);
         const float us_pln = bench_fn([&]() {
             q8::quantize_f32(d_x, s.m, s.k, s.k, d_act, st);
             q8::gemm(d_wc, d_ws, s.n, s.k, d_act, s.m, d_y, s.n, q8::Epilogue::Store, st);
         });
+        q8::set_tile_hint(q8::TileHint::Tile128);
+        const float us_pln_128 = bench_fn([&]() {
+            q8::quantize_f32(d_x, s.m, s.k, s.k, d_act, st);
+            q8::gemm(d_wc, d_ws, s.n, s.k, d_act, s.m, d_y, s.n, q8::Epilogue::Store, st);
+        });
+        q8::q8_tma_bk64_override(1);
+        const float us_pln_bk64 = bench_fn([&]() {
+            q8::quantize_f32(d_x, s.m, s.k, s.k, d_act, st);
+            q8::gemm(d_wc, d_ws, s.n, s.k, d_act, s.m, d_y, s.n, q8::Epilogue::Store, st);
+        });
+        q8::q8_tma_bk64_override(-1);
+        q8::set_tile_hint(prev_hint);
         cudaFree(d_wc);
         cudaFree(d_ws);
 
-        std::printf("  %s: i8m=%6.1f us | q8_64=%6.1f (%.2fx) | q8_128=%6.1f (%.2fx) | planes=%6.1f (%.2fx)\n",
-                    s.name, us_i8m, us_64, us_i8m / us_64, us_128, us_i8m / us_128, us_pln, us_i8m / us_pln);
+        std::printf(
+            "  %s: i8m=%6.1f us | q8_64=%6.1f (%.2fx) | q8_128=%6.1f (%.2fx) | planes=%6.1f (%.2fx) | pln128=%6.1f | bk64=%6.1f (%.2fx vs pln128)\n",
+            s.name, us_i8m, us_64, us_i8m / us_64, us_128, us_i8m / us_128, us_pln, us_i8m / us_pln,
+            us_pln_128, us_pln_bk64, us_pln_128 / us_pln_bk64);
         cudaFree(d_x);
         cudaFree(d_w);
         cudaFree(d_y);
@@ -1363,6 +1771,7 @@ int main(int argc, char** argv) {
     std::mt19937 rng(20261209u);
 
     test_w8a8_q8_gemm(rng, st);
+    test_w8a8_q8_tma_bk64(rng, st);
     test_inplace_q8_planes_repack(rng, st);
     test_q8_planes_mmvq_decode(rng, st);
     test_thin_prefill(rng, st);

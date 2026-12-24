@@ -50824,6 +50824,40 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_Q8_TMA_BK64",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/prefill_q8_gemm.cu",
+     "line": 163,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/prefill_q8_gemm_test.cu",
+     "line": 479,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "=1/true/on/yes: opt-in BK=64 (35,888 B SMEM, 2 CTAs/SM, 256 threads, 64B swizzle) SM90+/SM120 TMA 2D kernel for pre-unpacked q8_planes prefill GEMM (default OFF keeps BK=128 TMA path byte-identical; always false on HIP/Metal/SYCL; engine/src/poly/prefill_q8_gemm.cu)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_QSA_PAIR_NVFP4",
    "backends": [
     "cuda"
