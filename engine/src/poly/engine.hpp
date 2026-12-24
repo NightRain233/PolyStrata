@@ -19,6 +19,7 @@
 #endif
 #include "checkpoint_dtype.hpp"
 #include "cpu_experts.hpp"
+#include "cuda_agg_defer_save.hpp"
 #include "cuda_moe_agg.hpp"
 #include "cuda_step_r64.hpp"
 #include "gpu_topk.hpp"
@@ -2561,6 +2562,8 @@ protected:
     /// its own: see the note on h2d() in engine.cpp.
     void h2d(void* dst, const void* src, size_t bytes);
     void zero_vram(void* dst, size_t bytes);
+    /// Recurrent/mark state D2H copy on st_, or deferred via D2D snapshot + save_st_ during opt-in cuda_agg prefill.
+    void save_d2h(void* host_dst, const void* dev_src, size_t bytes, const char* what);
     /// An attention cache for alloc_caches(): `bytes` for every `per` rows, with addresses for the whole context
     /// and VRAM for the rows the sequence has reached (cover()).
     void* kv_alloc(size_t bytes, int per);
@@ -3806,13 +3809,30 @@ protected:
     void* ev_agg_out_[kCudaAggRingSlots] = {};
     void* ev_agg_tab_[kCudaAggTabSlots] = {};
     int cuda_agg_tab_seq_ = 0;
+#if !defined(STRATA_USE_HIP)
+    // Opt-in deferred save_layer() D2H via 4-slot (2-slot fallback) D2D snapshot carved from cuda_agg_map_
+    // and drained on dedicated non-blocking stream save_st_ (STRATA_POLY_CUDA_AGG_DEFER_SAVE=1, CUDA only;
+    // zero permanent Decode VRAM).
+    uint8_t* save_snap_buf_ = nullptr;
+    uint8_t* save_snap_cur_ = nullptr;
+    size_t save_snap_slot_bytes_ = 0;
+    size_t save_snap_off_ = 0;
+    int save_snap_slots_ = 0;
+    bool save_snap_active_ = false;
+    bool save_snap_busy_[kCudaAggSaveSnapSlots] = {};
+    int save_snap_turn_ = 0;
+    std::vector<PendingSaveD2h> save_snap_pending_;
+    void* save_st_ = nullptr;
+    void* ev_save_d2d_[kCudaAggSaveSnapSlots] = {};
+    void* ev_save_d2h_[kCudaAggSaveSnapSlots] = {};
+#endif
     bool cuda_agg_layers_ok() const;
     void clear_cuda_agg_dev_ptrs() noexcept;
     bool cuda_agg_take(size_t bytes, size_t most);
     void cuda_agg_give();
     bool ensure_cuda_agg_buffers(int max_win_rows, int tail_floats, bool single_window, int max_win_packs,
                                  size_t part_floats, int rr_cap, bool win_outer, bool need_xn_buf,
-                                 int64_t dx_cap);
+                                 int64_t dx_cap, bool want_save_snap = false);
     void ensure_cuda_agg_h_rl(int max_win_rows);
     void free_cuda_agg_host_buffers() noexcept;
     void cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_card,
