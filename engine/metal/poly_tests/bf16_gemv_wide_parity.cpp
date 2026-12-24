@@ -92,6 +92,8 @@ int check_max_abs(const std::vector<float>& got, const std::vector<float>& ref, 
 int run_parity(g::Stream s) {
     const Shape shapes[] = {
         {2048, 64},
+        {2048, 128},
+        {2048, 129},
         {2048, 256},
         {2048, 512},
         {2048, 63},
@@ -189,9 +191,42 @@ int run_parity(g::Stream s) {
         }
     }
 
-    // Verify Metal graph capture/replay on a tail shape ([2048,63], rows=17) for both mr4 (auto) and mr8.
+    // Verify narrow-no fallback (ni=2048, no=64, rows=64): no < 128 stays on poly_gemv_v4 under
+    // STRATA_METAL_BF16_GEMV_WIDE=1 and must produce exact (0.0f diff) parity with baseline.
     {
-        const int ni = 2048, no = 63, rows = 17;
+        const int ni = 2048, no = 64, rows = 64;
+        const size_t y_n = size_t(rows) * size_t(no);
+        const auto h_wf = make_w(size_t(ni) * size_t(no), 83);
+        const auto h_wb = to_bf16_bits(h_wf);
+        const auto h_x = make_x(size_t(rows) * size_t(ni), 84);
+        const std::vector<float> nan_y(y_n, std::numeric_limits<float>::quiet_NaN());
+        Buffer d_wf(h_wf);
+        Buffer d_wb(h_wb.size() * sizeof(uint16_t));
+        d_wb.put(h_wb.data(), h_wb.size() * sizeof(uint16_t));
+        Buffer d_x(h_x);
+        Buffer d_ref(y_n * sizeof(float));
+        Buffer d_got(y_n * sizeof(float));
+
+        for (int bf = 0; bf < 2; ++bf) {
+            d_ref.put(nan_y.data(), y_n * sizeof(float));
+            d_got.put(nan_y.data(), y_n * sizeof(float));
+            md::metal_bf16_gemv_wide_set_override(0);
+            if (bf) p::gemv_bf16(d_wb.as<uint16_t>(), d_x.as(), d_ref.as(), ni, no, no, rows, s);
+            else p::gemv_f32(d_wf.as(), d_x.as(), d_ref.as(), ni, no, no, rows, s);
+            md::metal_bf16_gemv_wide_set_override(1);
+            if (bf) p::gemv_bf16(d_wb.as<uint16_t>(), d_x.as(), d_got.as(), ni, no, no, rows, s);
+            else p::gemv_f32(d_wf.as(), d_x.as(), d_got.as(), ni, no, no, rows, s);
+            ck(g::stream_synchronize(s));
+            char label[96];
+            std::snprintf(label, sizeof(label), "guard_narrow_no64_r64_%s", bf ? "BF16" : "F32");
+            bad += check_max_abs(d_got.read(y_n), d_ref.read(y_n), 0.0f, label,
+                                 bf ? max_bf16 : max_f32);
+        }
+    }
+
+    // Verify Metal graph capture/replay on a tail shape ([2048,131], rows=17) for both mr4 (auto) and mr8.
+    {
+        const int ni = 2048, no = 131, rows = 17;
         const size_t y_n = size_t(rows) * size_t(no);
         const auto h_wb = to_bf16_bits(make_w(size_t(ni) * size_t(no), 91));
         const auto h_x = make_x(size_t(rows) * size_t(ni), 92);
@@ -220,7 +255,7 @@ int run_parity(g::Stream s) {
                 ck(g::graph_launch(exec, s));
                 ck(g::stream_synchronize(s));
                 char label[96];
-                std::snprintf(label, sizeof(label), "graph_BF16[2048,63]_r17_%s",
+                std::snprintf(label, sizeof(label), "graph_BF16[2048,131]_r17_%s",
                               mode == 1 ? "auto_mr4" : "mr8");
                 bad += check_max_abs(d_got.read(y_n), ref, 1e-4f, label, max_bf16);
             }
@@ -333,7 +368,7 @@ void run_bench(g::Stream s) {
             const double gbs4_w = total_w / (ms4 * 1e6);
             const double gbs8_w = total_w / (ms8 * 1e6);
             const uint64_t tgs_mr8 = uint64_t((c.no + 3) / 4) * uint64_t((rows + 7) / 8);
-            const char* auto_pick = tgs_mr8 >= 256ULL ? "mr8" : "mr4";
+            const char* auto_pick = c.no < 128 ? "mr1" : (tgs_mr8 >= 256ULL ? "mr8" : "mr4");
             std::printf("  %-4s [%4d,%3d] rows=%3d | mr1: %6.3f ms (%5.1f GB/s W) | "
                         "mr4: %6.3f ms (%5.1f GB/s W, %.2fx) | "
                         "mr8: %6.3f ms (%5.1f GB/s W, %.2fx) | auto=%s (tgs8=%llu)\n",

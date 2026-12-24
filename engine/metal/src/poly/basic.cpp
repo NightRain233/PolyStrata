@@ -184,7 +184,8 @@ static void gemv(const void* w, const float* x, float* y, int ni, int no, int gr
         return !(v && std::string_view(v) == "0");
     }();
     if (fast_gemv && (ni % 4) == 0 && ni >= 256 && aligned) {
-        if (rows >= 16 && group == no) {
+        // Narrow no < 128 lacks enough threadgroups for mr4/mr8 occupancy and regresses vs poly_gemv_v4.
+        if (rows >= 16 && no >= 128 && group == no) {
             const int wide_mode = metal_bf16_gemv_wide_mode();
             if (wide_mode != 0) {
                 a.count = uint64_t(rows);
