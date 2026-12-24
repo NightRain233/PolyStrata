@@ -43,26 +43,89 @@ struct GdnMppV2Args {
 };
 static_assert(sizeof(GdnMppV2Args) == 184, "GdnMppV2Args size mismatch");
 
+constant constexpr int kGdnWyBatchMaxItems = 16;
+
+struct GdnWyBatchArgs {
+    device void* qkv_src[kGdnWyBatchMaxItems];
+    device void* z_src[kGdnWyBatchMaxItems];
+    device void* a_src[kGdnWyBatchMaxItems];
+    device void* b_src[kGdnWyBatchMaxItems];
+    device void* past[kGdnWyBatchMaxItems];
+    device void* state[kGdnWyBatchMaxItems];
+    device void* out[kGdnWyBatchMaxItems];
+    device void* conv_w;
+    device void* dt;
+    device void* a_vec;
+    device void* o_norm;
+    device void* ws_base;
+    ulong ws_slot_bytes;
+    int qkv_stride[kGdnWyBatchMaxItems];
+    int z_stride[kGdnWyBatchMaxItems];
+    int ab_stride[kGdnWyBatchMaxItems];
+    int rows[kGdnWyBatchMaxItems];
+    int heads;
+    int keys;
+    int n_items;
+    float eps;
+    int sigmoid_gate;
+    int pad0;
+};
+static_assert(sizeof(GdnWyBatchArgs) == 1224, "GdnWyBatchArgs size mismatch");
+static_assert(sizeof(GdnWyBatchArgs) <= 4096, "GdnWyBatchArgs exceeds setBytes limit");
+
+inline ulong gdn_v2_align256(ulong n) { return (n + 255ul) & ~255ul; }
+
+struct GdnWyBatchWs {
+    device half* qh;
+    device half* kh;
+    device half* vh_oraw;
+    device half* wh;
+    device half* uh;
+    device half* mqk;
+    device float* meta;
+};
+
+inline GdnWyBatchWs gdn_wy_batch_ws_at(constant GdnWyBatchArgs& a, int b) {
+    device uchar* base = static_cast<device uchar*>(a.ws_base) + ulong(b) * a.ws_slot_bytes;
+    const ulong qk_b = gdn_v2_align256(ulong(a.keys) * 8192ul * 2ul);
+    const ulong vuw_b = gdn_v2_align256(ulong(a.heads) * 8192ul * 2ul);
+    const ulong mqk_b = gdn_v2_align256(ulong(a.heads) * 4096ul * 2ul);
+    GdnWyBatchWs ws;
+    ws.qh = reinterpret_cast<device half*>(base);
+    ws.kh = reinterpret_cast<device half*>(base + qk_b);
+    ws.vh_oraw = reinterpret_cast<device half*>(base + 2ul * qk_b);
+    ws.wh = reinterpret_cast<device half*>(base + 2ul * qk_b + vuw_b);
+    ws.uh = reinterpret_cast<device half*>(base + 2ul * qk_b + 2ul * vuw_b);
+    ws.mqk = reinterpret_cast<device half*>(base + 2ul * qk_b + 3ul * vuw_b);
+    ws.meta = reinterpret_cast<device float*>(base + 2ul * qk_b + 3ul * vuw_b + mqk_b);
+    return ws;
+}
+
 constant float kGdnV2HalfMax = 65504.0f;
 
 // ---- Stage 0: Fused Strided Conv4 + SiLU + Q/K L2-Norm + FP16 Pack ----
-// Grid: {num_chunks, 2 * keys + heads, 1}, Threads: 32 (1 warp, 0 TGSM, 0 barriers).
-kernel void poly_a10_gdn_wy_conv_norm_pack(constant GdnMppV2Args& a [[buffer(0)]],
-                                           uint2 tg [[threadgroup_position_in_grid]],
-                                           ushort tid [[thread_index_in_threadgroup]]) {
-    const int c = int(tg.x);
-    const int head = int(tg.y);
+// Grid: {num_chunks, 2 * keys + heads, 1} (batch: {1, 2 * keys + heads, n_items}), Threads: 32 (1 warp, 0 TGSM, 0 barriers).
+inline void gdn_v2_conv_norm_pack_impl(device const float* qkv_src,
+                                       device const float* conv_w,
+                                       device const float* past,
+                                       device half* qh_all,
+                                       device half* kh_all,
+                                       device half* vh_all,
+                                       int heads,
+                                       int keys,
+                                       int rows,
+                                       int qkv_stride,
+                                       float eps,
+                                       int c,
+                                       int head,
+                                       ushort tid) {
     const int r0 = c * 64;
-    const int len = min(64, a.rows - r0);
+    const int len = min(64, rows - r0);
     if (len <= 0) return;
 
     const uint lane = uint(tid);
     const int ch = head * 128 + int(lane) * 4;
-    const ulong qs = ulong(a.qkv_stride);
-
-    device const float* qkv_src = static_cast<device const float*>(a.p[0]);
-    device const float* conv_w = static_cast<device const float*>(a.p[1]);
-    device const float* past = static_cast<device const float*>(a.p[2]);
+    const ulong qs = ulong(qkv_stride);
 
     // Load 4-tap conv weights for this lane's 4 channels once into registers and transpose 4x4.
     const float4 wc0 = float4(*reinterpret_cast<device const packed_float4*>(conv_w + ulong(ch + 0) * 4ul));
@@ -93,15 +156,15 @@ kernel void poly_a10_gdn_wy_conv_norm_pack(constant GdnMppV2Args& a [[buffer(0)]
     // Uniform head kind across all 32 lanes (0 = Q, 1 = K, 2 = V).
     int kind;
     device half* dst;
-    if (head < a.keys) {
+    if (head < keys) {
         kind = 0;
-        dst = static_cast<device half*>(a.p[11]) + (ulong(c) * ulong(a.keys) + ulong(head)) * 8192ul;
-    } else if (head < 2 * a.keys) {
+        dst = qh_all + (ulong(c) * ulong(keys) + ulong(head)) * 8192ul;
+    } else if (head < 2 * keys) {
         kind = 1;
-        dst = static_cast<device half*>(a.p[12]) + (ulong(c) * ulong(a.keys) + ulong(head - a.keys)) * 8192ul;
+        dst = kh_all + (ulong(c) * ulong(keys) + ulong(head - keys)) * 8192ul;
     } else {
         kind = 2;
-        dst = static_cast<device half*>(a.p[13]) + (ulong(c) * ulong(a.heads) + ulong(head - 2 * a.keys)) * 8192ul;
+        dst = vh_all + (ulong(c) * ulong(heads) + ulong(head - 2 * keys)) * 8192ul;
     }
 
     const float inv_sqrt_d = rsqrt(128.0f);
@@ -117,7 +180,7 @@ kernel void poly_a10_gdn_wy_conv_norm_pack(constant GdnMppV2Args& a [[buffer(0)]
             y = y / (1.0f + exp(clamp(-y, float4(-80.0f), float4(80.0f))));
             if (kind < 2) {
                 const float ss = simd_sum(dot(y, y));
-                const float inv = (kind == 0) ? (rsqrt(ss + a.eps) * inv_sqrt_d) : rsqrt(ss + a.eps);
+                const float inv = (kind == 0) ? (rsqrt(ss + eps) * inv_sqrt_d) : rsqrt(ss + eps);
                 y *= inv;
             }
             *reinterpret_cast<device half4*>(dst + dst_off) =
@@ -128,70 +191,122 @@ kernel void poly_a10_gdn_wy_conv_norm_pack(constant GdnMppV2Args& a [[buffer(0)]
     }
 }
 
-// ---- Stage 1b: Race-Free Past History Update (runs concurrently with Stage 1, 0 extra barriers) ----
-// Grid: {ceil(conv_dim / 128), 1, 1}, Threads: 128.
-kernel void poly_a10_gdn_update_past(constant GdnMppV2Args& a [[buffer(0)]],
-                                     uint gid [[thread_position_in_grid]]) {
-    const int conv_dim = (2 * a.keys + a.heads) * 128;
-    if (int(gid) >= conv_dim) return;
+kernel void poly_a10_gdn_wy_conv_norm_pack(constant GdnMppV2Args& a [[buffer(0)]],
+                                           uint2 tg [[threadgroup_position_in_grid]],
+                                           ushort tid [[thread_index_in_threadgroup]]) {
+    gdn_v2_conv_norm_pack_impl(static_cast<device const float*>(a.p[0]),
+                               static_cast<device const float*>(a.p[1]),
+                               static_cast<device const float*>(a.p[2]),
+                               static_cast<device half*>(a.p[11]),
+                               static_cast<device half*>(a.p[12]),
+                               static_cast<device half*>(a.p[13]),
+                               a.heads, a.keys, a.rows, a.qkv_stride, a.eps,
+                               int(tg.x), int(tg.y), tid);
+}
 
-    device const float* qkv_src = static_cast<device const float*>(a.p[0]);
-    device float* past = static_cast<device float*>(a.p[2]);
-    const ulong qs = ulong(a.qkv_stride);
+kernel void poly_a10_gdn_wy_batch_conv_norm_pack(constant GdnWyBatchArgs& a [[buffer(0)]],
+                                                 uint3 tg [[threadgroup_position_in_grid]],
+                                                 ushort tid [[thread_index_in_threadgroup]]) {
+    const int b = int(tg.z);
+    if (b >= a.n_items) return;
+    const GdnWyBatchWs ws = gdn_wy_batch_ws_at(a, b);
+    gdn_v2_conv_norm_pack_impl(static_cast<device const float*>(a.qkv_src[b]),
+                               static_cast<device const float*>(a.conv_w),
+                               static_cast<device const float*>(a.past[b]),
+                               ws.qh, ws.kh, ws.vh_oraw,
+                               a.heads, a.keys, a.rows[b], a.qkv_stride[b], a.eps,
+                               0, int(tg.y), tid);
+}
+
+// ---- Stage 1b: Race-Free Past History Update (runs concurrently with Stage 1, 0 extra barriers) ----
+// Grid: {ceil(conv_dim / 128), 1, 1} (batch: {ceil(conv_dim / 128), 1, n_items}), Threads: 128.
+inline void gdn_v2_update_past_impl(device const float* qkv_src,
+                                    device float* past,
+                                    int heads,
+                                    int keys,
+                                    int rows,
+                                    int qkv_stride,
+                                    uint gid_x) {
+    const int conv_dim = (2 * keys + heads) * 128;
+    if (int(gid_x) >= conv_dim) return;
+
+    const ulong qs = ulong(qkv_stride);
     float v0, v1, v2;
-    if (a.rows >= 3) {
-        v0 = qkv_src[ulong(a.rows - 3) * qs + ulong(gid)];
-        v1 = qkv_src[ulong(a.rows - 2) * qs + ulong(gid)];
-        v2 = qkv_src[ulong(a.rows - 1) * qs + ulong(gid)];
+    if (rows >= 3) {
+        v0 = qkv_src[ulong(rows - 3) * qs + ulong(gid_x)];
+        v1 = qkv_src[ulong(rows - 2) * qs + ulong(gid_x)];
+        v2 = qkv_src[ulong(rows - 1) * qs + ulong(gid_x)];
     } else {
-        device const float* st = past + ulong(gid) * 3ul;
-        const int r0 = a.rows - 3;
-        const int r1 = a.rows - 2;
-        const int r2 = a.rows - 1;
-        v0 = (r0 < 0) ? st[3 + r0] : qkv_src[ulong(r0) * qs + ulong(gid)];
-        v1 = (r1 < 0) ? st[3 + r1] : qkv_src[ulong(r1) * qs + ulong(gid)];
-        v2 = (r2 < 0) ? st[3 + r2] : qkv_src[ulong(r2) * qs + ulong(gid)];
+        device const float* st = past + ulong(gid_x) * 3ul;
+        const int r0 = rows - 3;
+        const int r1 = rows - 2;
+        const int r2 = rows - 1;
+        v0 = (r0 < 0) ? st[3 + r0] : qkv_src[ulong(r0) * qs + ulong(gid_x)];
+        v1 = (r1 < 0) ? st[3 + r1] : qkv_src[ulong(r1) * qs + ulong(gid_x)];
+        v2 = (r2 < 0) ? st[3 + r2] : qkv_src[ulong(r2) * qs + ulong(gid_x)];
     }
-    device float* dst = past + ulong(gid) * 3ul;
+    device float* dst = past + ulong(gid_x) * 3ul;
     dst[0] = v0;
     dst[1] = v1;
     dst[2] = v2;
 }
 
-// ---- Stage 1: High-Occupancy GQA-Shared WY Prepare (15.0 KiB TGSM -> 2 TGs/core) ----
-// Grid: {num_chunks, keys, 1}, Threads: 256 (8 SIMD groups).
-kernel void poly_a10_gdn_wy_prepare_v2(constant GdnMppV2Args& a [[buffer(0)]],
-                                       uint2 tg [[threadgroup_position_in_grid]],
-                                       ushort tid [[thread_index_in_threadgroup]]) {
-    // Total TGSM = 8,192 + 6,144 + 4*256 + 16 = 15,376 B (15.02 KiB <= 16 KiB).
-    threadgroup half4 sM_raw[1024];     // 8,192 B: 64x64 half (M_qk staging -> L -> A^-1 -> M_solve)
-    threadgroup float4 sBlk_raw[384];   // 6,144 B: reused for float sTmp[512] (L1/L2) and half sAinv/sCinv/sB[3*1024] (L3)
-    threadgroup float g_cum[64];        //   256 B
-    threadgroup float s_beta[64];       //   256 B
-    threadgroup float s_pref[64];       //   256 B
-    threadgroup float s_inv_pref[64];   //   256 B
-    threadgroup float s_aux[4];         //    16 B
+kernel void poly_a10_gdn_update_past(constant GdnMppV2Args& a [[buffer(0)]],
+                                     uint gid [[thread_position_in_grid]]) {
+    gdn_v2_update_past_impl(static_cast<device const float*>(a.p[0]),
+                            static_cast<device float*>(a.p[2]),
+                            a.heads, a.keys, a.rows, a.qkv_stride, gid);
+}
 
+kernel void poly_a10_gdn_wy_batch_update_past(constant GdnWyBatchArgs& a [[buffer(0)]],
+                                              uint3 gid [[thread_position_in_grid]]) {
+    const int b = int(gid.z);
+    if (b >= a.n_items) return;
+    gdn_v2_update_past_impl(static_cast<device const float*>(a.qkv_src[b]),
+                            static_cast<device float*>(a.past[b]),
+                            a.heads, a.keys, a.rows[b], a.qkv_stride[b], gid.x);
+}
+
+// ---- Stage 1: High-Occupancy GQA-Shared WY Prepare (15.0 KiB TGSM -> 2 TGs/core) ----
+// Grid: {num_chunks, keys, 1} (batch: {1, keys, n_items}), Threads: 256 (8 SIMD groups).
+inline void gdn_v2_prepare_impl(device const float* a_src,
+                                device const float* b_src,
+                                device const float* dt,
+                                device const float* a_w,
+                                device half* qh_all,
+                                device half* kh_all,
+                                device half* vh_all,
+                                device half* wh_all,
+                                device half* uh_all,
+                                device half* mqk_all,
+                                device float* meta_all,
+                                int heads,
+                                int keys,
+                                int rows,
+                                int ab_stride,
+                                int c,
+                                int hk,
+                                ushort tid,
+                                threadgroup half4* sM_raw,
+                                threadgroup float4* sBlk_raw,
+                                threadgroup float* g_cum,
+                                threadgroup float* s_beta,
+                                threadgroup float* s_pref,
+                                threadgroup float* s_inv_pref,
+                                threadgroup float* s_aux) {
     threadgroup half* sM = reinterpret_cast<threadgroup half*>(sM_raw);
     threadgroup float* sTmp_f = reinterpret_cast<threadgroup float*>(sBlk_raw);
     threadgroup half* sAinv = reinterpret_cast<threadgroup half*>(sBlk_raw);
     threadgroup half* sCinv = sAinv + 1024;
     threadgroup half* sB = sAinv + 2048;
 
-    const int c = int(tg.x);
-    const int hk = int(tg.y);
     const int r0 = c * 64;
-    const int len = min(64, a.rows - r0);
+    const int len = min(64, rows - r0);
     if (len <= 0) return;
 
-    device const float* a_src = static_cast<device const float*>(a.p[3]);
-    device const float* b_src = static_cast<device const float*>(a.p[4]);
-    device const float* dt = static_cast<device const float*>(a.p[5]);
-    device const float* a_w = static_cast<device const float*>(a.p[6]);
-
-    const ulong qk_off = (ulong(c) * ulong(a.keys) + ulong(hk)) * 8192ul;
-    device half* qh_c = static_cast<device half*>(a.p[11]) + qk_off;
-    device half* kh_c = static_cast<device half*>(a.p[12]) + qk_off;
+    const ulong qk_off = (ulong(c) * ulong(keys) + ulong(hk)) * 8192ul;
+    device half* qh_c = qh_all + qk_off;
+    device half* kh_c = kh_all + qk_off;
 
     // Compute shared Gram matrices K@K^T and Q@K^T ONCE per (chunk, hk) in cooperative FP16 registers
     // (|K@K^T| <= 1, |Q@K^T| <= 0.09 -> full FP16 precision, half the regs, hardware .store() to sM!).
@@ -214,18 +329,18 @@ kernel void poly_a10_gdn_wy_prepare_v2(constant GdnMppV2Args& a [[buffer(0)]],
     constexpr auto d_wu = matmul2d_descriptor(64, 128, 64, false, false, false);
     matmul2d<d_wu, execution_simdgroups<8>> op_wu;
 
-    const int gqa = a.heads / a.keys;
-    const ulong ab_s = ulong(a.ab_stride);
+    const int gqa = heads / keys;
+    const ulong ab_s = ulong(ab_stride);
 
     for (int g = 0; g < gqa; ++g) {
-        // Strided GQA mapping matching recurrent.metal / gdn_mpp.metal: hk == h % a.keys.
-        const int h = hk + g * a.keys;
-        const ulong ch = ulong(c) * ulong(a.heads) + ulong(h);
-        device half* vh_c = static_cast<device half*>(a.p[13]) + ch * 8192ul;
-        device half* wh_c = static_cast<device half*>(a.p[14]) + ch * 8192ul;
-        device half* uh_c = static_cast<device half*>(a.p[15]) + ch * 8192ul;
-        device half* mqk_c = static_cast<device half*>(a.p[16]) + ch * 4096ul;
-        device float* meta_c = static_cast<device float*>(a.p[17]) + ch * 132ul;
+        // Strided GQA mapping matching recurrent.metal / gdn_mpp.metal: hk == h % keys.
+        const int h = hk + g * keys;
+        const ulong ch = ulong(c) * ulong(heads) + ulong(h);
+        device half* vh_c = vh_all + ch * 8192ul;
+        device half* wh_c = wh_all + ch * 8192ul;
+        device half* uh_c = uh_all + ch * 8192ul;
+        device half* mqk_c = mqk_all + ch * 4096ul;
+        device float* meta_c = meta_all + ch * 132ul;
 
         // Parallel gate evaluation + 2-warp simd_prefix_inclusive_sum for g_cum[0..63].
         if (tid < 64u) {
@@ -493,8 +608,61 @@ kernel void poly_a10_gdn_wy_prepare_v2(constant GdnMppV2Args& a [[buffer(0)]],
     }
 }
 
+kernel void poly_a10_gdn_wy_prepare_v2(constant GdnMppV2Args& a [[buffer(0)]],
+                                       uint2 tg [[threadgroup_position_in_grid]],
+                                       ushort tid [[thread_index_in_threadgroup]]) {
+    // Total TGSM = 8,192 + 6,144 + 4*256 + 16 = 15,376 B (15.02 KiB <= 16 KiB).
+    threadgroup half4 sM_raw[1024];     // 8,192 B: 64x64 half (M_qk staging -> L -> A^-1 -> M_solve)
+    threadgroup float4 sBlk_raw[384];   // 6,144 B: reused for float sTmp[512] (L1/L2) and half sAinv/sCinv/sB[3*1024] (L3)
+    threadgroup float g_cum[64];        //   256 B
+    threadgroup float s_beta[64];       //   256 B
+    threadgroup float s_pref[64];       //   256 B
+    threadgroup float s_inv_pref[64];   //   256 B
+    threadgroup float s_aux[4];         //    16 B
+
+    gdn_v2_prepare_impl(static_cast<device const float*>(a.p[3]),
+                        static_cast<device const float*>(a.p[4]),
+                        static_cast<device const float*>(a.p[5]),
+                        static_cast<device const float*>(a.p[6]),
+                        static_cast<device half*>(a.p[11]),
+                        static_cast<device half*>(a.p[12]),
+                        static_cast<device half*>(a.p[13]),
+                        static_cast<device half*>(a.p[14]),
+                        static_cast<device half*>(a.p[15]),
+                        static_cast<device half*>(a.p[16]),
+                        static_cast<device float*>(a.p[17]),
+                        a.heads, a.keys, a.rows, a.ab_stride,
+                        int(tg.x), int(tg.y), tid,
+                        sM_raw, sBlk_raw, g_cum, s_beta, s_pref, s_inv_pref, s_aux);
+}
+
+kernel void poly_a10_gdn_wy_batch_prepare_v2(constant GdnWyBatchArgs& a [[buffer(0)]],
+                                             uint3 tg [[threadgroup_position_in_grid]],
+                                             ushort tid [[thread_index_in_threadgroup]]) {
+    // Total TGSM = 8,192 + 6,144 + 4*256 + 16 = 15,376 B (15.02 KiB <= 16 KiB).
+    threadgroup half4 sM_raw[1024];
+    threadgroup float4 sBlk_raw[384];
+    threadgroup float g_cum[64];
+    threadgroup float s_beta[64];
+    threadgroup float s_pref[64];
+    threadgroup float s_inv_pref[64];
+    threadgroup float s_aux[4];
+
+    const int b = int(tg.z);
+    if (b >= a.n_items) return;
+    const GdnWyBatchWs ws = gdn_wy_batch_ws_at(a, b);
+    gdn_v2_prepare_impl(static_cast<device const float*>(a.a_src[b]),
+                        static_cast<device const float*>(a.b_src[b]),
+                        static_cast<device const float*>(a.dt),
+                        static_cast<device const float*>(a.a_vec),
+                        ws.qh, ws.kh, ws.vh_oraw, ws.wh, ws.uh, ws.mqk, ws.meta,
+                        a.heads, a.keys, a.rows[b], a.ab_stride[b],
+                        0, int(tg.y), tid,
+                        sM_raw, sBlk_raw, g_cum, s_beta, s_pref, s_inv_pref, s_aux);
+}
+
 // ---- Stage 2: v_tile=32 Fused-O_raw State Recurrence (12.5 KiB TGSM, 128 TGs = 2 TGs/core on 64-core Apple10) ----
-// Grid: {heads * 4, 1, 1}, Threads: 128 (4 SIMD groups).
+// Grid: {heads * 4, 1, 1} (batch: {heads * 4, 1, n_items}), Threads: 128 (4 SIMD groups).
 // Computes O_raw = pref * (Q @ S_prev) + M_qk @ Delta while S and Delta are hot in TGSM and writes O_raw into
 // dead vh_oraw[c, h, 64, 128] (eliminating s_chunks and Delta DRAM roundtrips!).
 #ifdef STRATA_GDN_BF16
@@ -507,32 +675,34 @@ inline ushort gdn_v2_f32_to_bf16_rtne(float v) {
 #endif
 
 template <bool STATE_BF16>
-kernel void poly_a10_gdn_wy_state_scan_v2_t(constant GdnMppV2Args& a [[buffer(0)]],
-                                            uint tg [[threadgroup_position_in_grid]],
-                                            ushort tid [[thread_index_in_threadgroup]]) {
-    // Total TGSM = 8,192 + 4,096 + 256 + 256 = 12,800 B (12.5 KiB <= 16 KiB).
-    threadgroup float4 Sh_raw[512];  // 8,192 B: half[128*32] (tSh) | float[64*32] (tWs_f32) | half[64*32]+half[64*32] (tO_h + tDhSuf)
-    threadgroup half4 Dh_raw[512];   // 4,096 B: half[64*32] (U -> Delta)
-    threadgroup float s_pref[64];    //   256 B
-    threadgroup float s_suf[64];     //   256 B
-
+inline void gdn_v2_state_scan_v2_impl(device void* state_raw,
+                                      device half* qh_all,
+                                      device half* kh_all,
+                                      device half* oraw_all,
+                                      device half* wh_all,
+                                      device half* uh_all,
+                                      device half* mqk_all,
+                                      device const float* meta_all,
+                                      int heads,
+                                      int keys,
+                                      int rows,
+                                      int num_chunks,
+                                      uint tg_x,
+                                      ushort tid,
+                                      threadgroup float4* Sh_raw,
+                                      threadgroup half4* Dh_raw,
+                                      threadgroup float* s_pref,
+                                      threadgroup float* s_suf) {
     threadgroup half* Sh = reinterpret_cast<threadgroup half*>(Sh_raw);
     threadgroup float* Sh_f32 = reinterpret_cast<threadgroup float*>(Sh_raw);
     threadgroup half* Dh = reinterpret_cast<threadgroup half*>(Dh_raw);
 
-    const uint c0 = tg * 32u;
-    const int h = int(tg >> 2u);
-    const int v_tile = int(tg & 3u);
-    const int hk = h % a.keys;
+    const uint c0 = tg_x * 32u;
+    const int h = int(tg_x >> 2u);
+    const int v_tile = int(tg_x & 3u);
+    const int hk = h % keys;
 
-    device float* state = static_cast<device float*>(a.p[7]);
-    device half* qh_all = static_cast<device half*>(a.p[11]);
-    device half* kh_all = static_cast<device half*>(a.p[12]);
-    device half* oraw_all = static_cast<device half*>(a.p[13]);
-    device half* wh_all = static_cast<device half*>(a.p[14]);
-    device half* uh_all = static_cast<device half*>(a.p[15]);
-    device half* mqk_all = static_cast<device half*>(a.p[16]);
-    device const float* meta_all = static_cast<device const float*>(a.p[17]);
+    device float* state = static_cast<device float*>(state_raw);
 
     tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tSh(Sh, dextents<int32_t, 2>(32, 128));
     tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tSh_f32(Sh_f32, dextents<int32_t, 2>(32, 64));
@@ -561,18 +731,18 @@ kernel void poly_a10_gdn_wy_state_scan_v2_t(constant GdnMppV2Args& a [[buffer(0)
             const auto ids = cS.get_multidimensional_index(i);
             const ulong elem = ulong(c0 + ids[0]) * 128ul + ulong(ids[1]);
 #ifdef STRATA_GDN_BF16
-            cS[i] = STATE_BF16 ? float(reinterpret_cast<device const bfloat*>(a.p[7])[elem]) : state[elem];
+            cS[i] = STATE_BF16 ? float(reinterpret_cast<device const bfloat*>(state_raw)[elem]) : state[elem];
 #else
             cS[i] = state[elem];
 #endif
         }
     }
 
-    for (int c = 0; c < a.num_chunks; ++c) {
+    for (int c = 0; c < num_chunks; ++c) {
         const int r0 = c * 64;
-        const int len = min(64, a.rows - r0);
-        const ulong qk_base = (ulong(c) * ulong(a.keys) + ulong(hk)) * 8192ul;
-        const ulong ch = ulong(c) * ulong(a.heads) + ulong(h);
+        const int len = min(64, rows - r0);
+        const ulong qk_base = (ulong(c) * ulong(keys) + ulong(hk)) * 8192ul;
+        const ulong ch = ulong(c) * ulong(heads) + ulong(h);
         device const float* meta = meta_all + ch * 132ul;
 
         if (tid < 64u) {
@@ -662,7 +832,7 @@ kernel void poly_a10_gdn_wy_state_scan_v2_t(constant GdnMppV2Args& a [[buffer(0)
         // State recurrence update: cS = exp(g_end) * cS + K^T @ Dh_suf.
         tensor<device half, dextents<int32_t, 2>, tensor_inline> tK(kh_all + qk_base, dextents<int32_t, 2>(128, 64));
         op_up.run(tK, tDhSuf, cS);
-        if (c + 1 < a.num_chunks) {
+        if (c + 1 < num_chunks) {
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
@@ -674,7 +844,7 @@ kernel void poly_a10_gdn_wy_state_scan_v2_t(constant GdnMppV2Args& a [[buffer(0)
             const auto ids = cS.get_multidimensional_index(i);
             const ulong elem = ulong(c0 + ids[0]) * 128ul + ulong(ids[1]);
 #ifdef STRATA_GDN_BF16
-            if (STATE_BF16) reinterpret_cast<device ushort*>(a.p[7])[elem] = gdn_v2_f32_to_bf16_rtne(cS[i]);
+            if (STATE_BF16) reinterpret_cast<device ushort*>(state_raw)[elem] = gdn_v2_f32_to_bf16_rtne(cS[i]);
             else state[elem] = cS[i];
 #else
             state[elem] = cS[i];
@@ -683,50 +853,97 @@ kernel void poly_a10_gdn_wy_state_scan_v2_t(constant GdnMppV2Args& a [[buffer(0)
     }
 }
 
+template <bool STATE_BF16>
+kernel void poly_a10_gdn_wy_state_scan_v2_t(constant GdnMppV2Args& a [[buffer(0)]],
+                                            uint tg [[threadgroup_position_in_grid]],
+                                            ushort tid [[thread_index_in_threadgroup]]) {
+    // Total TGSM = 8,192 + 4,096 + 256 + 256 = 12,800 B (12.5 KiB <= 16 KiB).
+    threadgroup float4 Sh_raw[512];  // 8,192 B: half[128*32] (tSh) | float[64*32] (tWs_f32) | half[64*32]+half[64*32] (tO_h + tDhSuf)
+    threadgroup half4 Dh_raw[512];   // 4,096 B: half[64*32] (U -> Delta)
+    threadgroup float s_pref[64];    //   256 B
+    threadgroup float s_suf[64];     //   256 B
+
+    gdn_v2_state_scan_v2_impl<STATE_BF16>(a.p[7],
+                                          static_cast<device half*>(a.p[11]),
+                                          static_cast<device half*>(a.p[12]),
+                                          static_cast<device half*>(a.p[13]),
+                                          static_cast<device half*>(a.p[14]),
+                                          static_cast<device half*>(a.p[15]),
+                                          static_cast<device half*>(a.p[16]),
+                                          static_cast<device const float*>(a.p[17]),
+                                          a.heads, a.keys, a.rows, a.num_chunks,
+                                          tg, tid, Sh_raw, Dh_raw, s_pref, s_suf);
+}
+
+template <bool STATE_BF16>
+kernel void poly_a10_gdn_wy_batch_state_scan_v2_t(constant GdnWyBatchArgs& a [[buffer(0)]],
+                                                  uint3 tg [[threadgroup_position_in_grid]],
+                                                  ushort tid [[thread_index_in_threadgroup]]) {
+    // Total TGSM = 8,192 + 4,096 + 256 + 256 = 12,800 B (12.5 KiB <= 16 KiB).
+    threadgroup float4 Sh_raw[512];
+    threadgroup half4 Dh_raw[512];
+    threadgroup float s_pref[64];
+    threadgroup float s_suf[64];
+
+    const int b = int(tg.z);
+    if (b >= a.n_items) return;
+    const GdnWyBatchWs ws = gdn_wy_batch_ws_at(a, b);
+    gdn_v2_state_scan_v2_impl<STATE_BF16>(a.state[b],
+                                          ws.qh, ws.kh, ws.vh_oraw, ws.wh, ws.uh, ws.mqk, ws.meta,
+                                          a.heads, a.keys, a.rows[b], 1,
+                                          tg.x, tid, Sh_raw, Dh_raw, s_pref, s_suf);
+}
+
 #ifdef STRATA_GDN_BF16
 template [[host_name("poly_a10_gdn_wy_state_scan_v2_bf16")]]
 kernel decltype(poly_a10_gdn_wy_state_scan_v2_t<true>) poly_a10_gdn_wy_state_scan_v2_t<true>;
+template [[host_name("poly_a10_gdn_wy_batch_state_scan_v2_bf16")]]
+kernel decltype(poly_a10_gdn_wy_batch_state_scan_v2_t<true>) poly_a10_gdn_wy_batch_state_scan_v2_t<true>;
 #else
 template [[host_name("poly_a10_gdn_wy_state_scan_v2")]]
 kernel decltype(poly_a10_gdn_wy_state_scan_v2_t<false>) poly_a10_gdn_wy_state_scan_v2_t<false>;
+template [[host_name("poly_a10_gdn_wy_batch_state_scan_v2")]]
+kernel decltype(poly_a10_gdn_wy_batch_state_scan_v2_t<false>) poly_a10_gdn_wy_batch_state_scan_v2_t<false>;
 #endif
 
 // ---- Stage 2 (opt-in STRATA_METAL_GDN_WY_V3): v_tile=16 4-barrier TGSM-persistent State Recurrence ----
-// Grid: {heads * 8, 1, 1}, Threads: 128 (4 SIMD groups), 22.5 KiB TGSM.
+// Grid: {heads * 8, 1, 1} (batch: {heads * 8, 1, n_items}), Threads: 128 (4 SIMD groups), 22.5 KiB TGSM.
 // Keeps FP32 state S[128, 16] persistent in TGSM (zero cooperative_tensor::get_multidimensional_index scalar loops),
 // overlaps NAX matmuls into 2 bursts (4 barriers/chunk), and pre-scales BufB (Q@S) by s_pref in Step 3 so Step 5
 // (O_raw export) only reads BufAB_4 (zero cross-chunk WAR hazards with next chunk's Step 1).
 template <bool STATE_BF16>
-kernel void poly_a10_gdn_wy_state_scan_v3_t(constant GdnMppV2Args& a [[buffer(0)]],
-                                            uint tg [[threadgroup_position_in_grid]],
-                                            ushort tid [[thread_index_in_threadgroup]]) {
-    // Total TGSM = 8,192 + 8,192 + 4,096 + 2,048 + 256 + 256 = 23,040 B (22.5 KiB <= 32 KiB).
-    threadgroup float4 S_f32_4[512];  // 8,192 B: persistent FP32 state S[128, 16]
-    threadgroup float4 BufAB_4[512];  // 8,192 B: BufA[64, 16] (WS then MD) | BufB[64, 16] (QS -> pref*QS)
-    threadgroup half4  Sh_4[512];     // 4,096 B: Sh[128, 16] (lower half reused as Dh_suf[64, 16])
-    threadgroup half4  Dh_4[256];     // 2,048 B: u_c then Delta[64, 16]
-    threadgroup float  s_pref[64];    //   256 B
-    threadgroup float  s_suf[64];     //   256 B
-
+inline void gdn_v2_state_scan_v3_impl(device void* state_raw,
+                                      device half* qh_all,
+                                      device half* kh_all,
+                                      device half* oraw_all,
+                                      device half* wh_all,
+                                      device half* uh_all,
+                                      device half* mqk_all,
+                                      device const float* meta_all,
+                                      int heads,
+                                      int keys,
+                                      int rows,
+                                      int num_chunks,
+                                      uint tg_x,
+                                      ushort tid,
+                                      threadgroup float4* S_f32_4,
+                                      threadgroup float4* BufAB_4,
+                                      threadgroup half4* Sh_4,
+                                      threadgroup half4* Dh_4,
+                                      threadgroup float* s_pref,
+                                      threadgroup float* s_suf) {
     threadgroup float* S_f32 = reinterpret_cast<threadgroup float*>(S_f32_4);
     threadgroup float* BufA = reinterpret_cast<threadgroup float*>(BufAB_4);
     threadgroup float* BufB = BufA + 1024;
     threadgroup half*  Sh = reinterpret_cast<threadgroup half*>(Sh_4);
     threadgroup half*  Dh = reinterpret_cast<threadgroup half*>(Dh_4);
 
-    const uint c0 = tg * 16u;
-    const int h = int(tg >> 3u);
-    const int v_tile = int(tg & 7u);
-    const int hk = h % a.keys;
+    const uint c0 = tg_x * 16u;
+    const int h = int(tg_x >> 3u);
+    const int v_tile = int(tg_x & 7u);
+    const int hk = h % keys;
 
-    device float* state = static_cast<device float*>(a.p[7]);
-    device half* qh_all = static_cast<device half*>(a.p[11]);
-    device half* kh_all = static_cast<device half*>(a.p[12]);
-    device half* oraw_all = static_cast<device half*>(a.p[13]);
-    device half* wh_all = static_cast<device half*>(a.p[14]);
-    device half* uh_all = static_cast<device half*>(a.p[15]);
-    device half* mqk_all = static_cast<device half*>(a.p[16]);
-    device const float* meta_all = static_cast<device const float*>(a.p[17]);
+    device float* state = static_cast<device float*>(state_raw);
 
     tensor<threadgroup half,  dextents<int32_t, 2>, tensor_inline> tSh(Sh, dextents<int32_t, 2>(16, 128));
     tensor<threadgroup half,  dextents<int32_t, 2>, tensor_inline> tDhSuf(Sh, dextents<int32_t, 2>(16, 64));
@@ -752,18 +969,18 @@ kernel void poly_a10_gdn_wy_state_scan_v3_t(constant GdnMppV2Args& a [[buffer(0)
         const ulong elem = ulong(c0 + uint(d)) * 128ul + ulong(tid);
 #ifdef STRATA_GDN_BF16
         S_f32[int(tid) * 16 + d] =
-            STATE_BF16 ? float(reinterpret_cast<device const bfloat*>(a.p[7])[elem]) : state[elem];
+            STATE_BF16 ? float(reinterpret_cast<device const bfloat*>(state_raw)[elem]) : state[elem];
 #else
         S_f32[int(tid) * 16 + d] = state[elem];
 #endif
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (int c = 0; c < a.num_chunks; ++c) {
+    for (int c = 0; c < num_chunks; ++c) {
         const int r0 = c * 64;
-        const int len = min(64, a.rows - r0);
-        const ulong qk_base = (ulong(c) * ulong(a.keys) + ulong(hk)) * 8192ul;
-        const ulong ch = ulong(c) * ulong(a.heads) + ulong(h);
+        const int len = min(64, rows - r0);
+        const ulong qk_base = (ulong(c) * ulong(keys) + ulong(hk)) * 8192ul;
+        const ulong ch = ulong(c) * ulong(heads) + ulong(h);
         device const float* meta = meta_all + ch * 132ul;
 
         // Step 1: Load chunk metadata, pack S_prev -> Sh_4 (clamped FP16), decay S_f32_4, and load u_c -> Dh_4.
@@ -848,7 +1065,7 @@ kernel void poly_a10_gdn_wy_state_scan_v3_t(constant GdnMppV2Args& a [[buffer(0)
         const ulong elem = ulong(c0 + uint(d)) * 128ul + ulong(tid);
         const float v = S_f32[int(tid) * 16 + d];
 #ifdef STRATA_GDN_BF16
-        if (STATE_BF16) reinterpret_cast<device ushort*>(a.p[7])[elem] = gdn_v2_f32_to_bf16_rtne(v);
+        if (STATE_BF16) reinterpret_cast<device ushort*>(state_raw)[elem] = gdn_v2_f32_to_bf16_rtne(v);
         else state[elem] = v;
 #else
         state[elem] = v;
@@ -856,50 +1073,128 @@ kernel void poly_a10_gdn_wy_state_scan_v3_t(constant GdnMppV2Args& a [[buffer(0)
     }
 }
 
+template <bool STATE_BF16>
+kernel void poly_a10_gdn_wy_state_scan_v3_t(constant GdnMppV2Args& a [[buffer(0)]],
+                                            uint tg [[threadgroup_position_in_grid]],
+                                            ushort tid [[thread_index_in_threadgroup]]) {
+    // Total TGSM = 8,192 + 8,192 + 4,096 + 2,048 + 256 + 256 = 23,040 B (22.5 KiB <= 32 KiB).
+    threadgroup float4 S_f32_4[512];  // 8,192 B: persistent FP32 state S[128, 16]
+    threadgroup float4 BufAB_4[512];  // 8,192 B: BufA[64, 16] (WS then MD) | BufB[64, 16] (QS -> pref*QS)
+    threadgroup half4  Sh_4[512];     // 4,096 B: Sh[128, 16] (lower half reused as Dh_suf[64, 16])
+    threadgroup half4  Dh_4[256];     // 2,048 B: u_c then Delta[64, 16]
+    threadgroup float  s_pref[64];    //   256 B
+    threadgroup float  s_suf[64];     //   256 B
+
+    gdn_v2_state_scan_v3_impl<STATE_BF16>(a.p[7],
+                                          static_cast<device half*>(a.p[11]),
+                                          static_cast<device half*>(a.p[12]),
+                                          static_cast<device half*>(a.p[13]),
+                                          static_cast<device half*>(a.p[14]),
+                                          static_cast<device half*>(a.p[15]),
+                                          static_cast<device half*>(a.p[16]),
+                                          static_cast<device const float*>(a.p[17]),
+                                          a.heads, a.keys, a.rows, a.num_chunks,
+                                          tg, tid, S_f32_4, BufAB_4, Sh_4, Dh_4, s_pref, s_suf);
+}
+
+template <bool STATE_BF16>
+kernel void poly_a10_gdn_wy_batch_state_scan_v3_t(constant GdnWyBatchArgs& a [[buffer(0)]],
+                                                  uint3 tg [[threadgroup_position_in_grid]],
+                                                  ushort tid [[thread_index_in_threadgroup]]) {
+    // Total TGSM = 8,192 + 8,192 + 4,096 + 2,048 + 256 + 256 = 23,040 B (22.5 KiB <= 32 KiB).
+    threadgroup float4 S_f32_4[512];
+    threadgroup float4 BufAB_4[512];
+    threadgroup half4  Sh_4[512];
+    threadgroup half4  Dh_4[256];
+    threadgroup float  s_pref[64];
+    threadgroup float  s_suf[64];
+
+    const int b = int(tg.z);
+    if (b >= a.n_items) return;
+    const GdnWyBatchWs ws = gdn_wy_batch_ws_at(a, b);
+    gdn_v2_state_scan_v3_impl<STATE_BF16>(a.state[b],
+                                          ws.qh, ws.kh, ws.vh_oraw, ws.wh, ws.uh, ws.mqk, ws.meta,
+                                          a.heads, a.keys, a.rows[b], 1,
+                                          tg.x, tid, S_f32_4, BufAB_4, Sh_4, Dh_4, s_pref, s_suf);
+}
+
 #ifdef STRATA_GDN_BF16
 template [[host_name("poly_a10_gdn_wy_state_scan_v3_bf16")]]
 kernel decltype(poly_a10_gdn_wy_state_scan_v3_t<true>) poly_a10_gdn_wy_state_scan_v3_t<true>;
+template [[host_name("poly_a10_gdn_wy_batch_state_scan_v3_bf16")]]
+kernel decltype(poly_a10_gdn_wy_batch_state_scan_v3_t<true>) poly_a10_gdn_wy_batch_state_scan_v3_t<true>;
 #else
 template [[host_name("poly_a10_gdn_wy_state_scan_v3")]]
 kernel decltype(poly_a10_gdn_wy_state_scan_v3_t<false>) poly_a10_gdn_wy_state_scan_v3_t<false>;
+template [[host_name("poly_a10_gdn_wy_batch_state_scan_v3")]]
+kernel decltype(poly_a10_gdn_wy_batch_state_scan_v3_t<false>) poly_a10_gdn_wy_batch_state_scan_v3_t<false>;
 #endif
 
 // ---- Stage 3: Strided-z Fused RMSNorm + Gate Epilogue (0 TGSM, 0 barriers) ----
-// Grid: {num_chunks, heads, 1}, Threads: 128 (4 warps; each warp handles 16 rows x 128 dims).
-kernel void poly_a10_gdn_wy_out_norm_gate_v2(constant GdnMppV2Args& a [[buffer(0)]],
-                                             uint2 tg [[threadgroup_position_in_grid]],
-                                             ushort tid [[thread_index_in_threadgroup]]) {
-    const int c = int(tg.x);
-    const int h = int(tg.y);
+// Grid: {num_chunks, heads, 1} (batch: {1, heads, n_items}), Threads: 128 (4 warps; each warp handles 16 rows x 128 dims).
+inline void gdn_v2_out_norm_gate_impl(device const half* oraw_all,
+                                      device const float* norm_ptr,
+                                      device const float* z_ptr,
+                                      device float* out_ptr,
+                                      int heads,
+                                      int rows,
+                                      int z_stride,
+                                      float eps,
+                                      int sigmoid_gate,
+                                      int c,
+                                      int h,
+                                      ushort tid) {
     const int r0 = c * 64;
-    const int len = min(64, a.rows - r0);
+    const int len = min(64, rows - r0);
     if (len <= 0) return;
 
     const uint warp = uint(tid) >> 5u;
     const uint lane = uint(tid) & 31u;
 
-    const ulong ch = ulong(c) * ulong(a.heads) + ulong(h);
-    const ulong inner = ulong(a.heads) * 128ul;
-    const ulong zs = ulong(a.z_stride);
+    const ulong ch = ulong(c) * ulong(heads) + ulong(h);
+    const ulong inner = ulong(heads) * 128ul;
+    const ulong zs = ulong(z_stride);
     const ulong head_off = ulong(h) * 128ul + ulong(lane * 4u);
 
-    device const half* oraw_c = static_cast<device const half*>(a.p[13]) + ch * 8192ul;
-    device const float* norm_ptr = static_cast<device const float*>(a.p[8]);
-    device const float* z_ptr = static_cast<device const float*>(a.p[9]);
-    device float* out_ptr = static_cast<device float*>(a.p[10]);
+    device const half* oraw_c = oraw_all + ch * 8192ul;
 
     const float4 nw = float4(*reinterpret_cast<device const packed_float4*>(norm_ptr + lane * 4u));
-    const bool use_sig = (a.sigmoid_gate != 0);
+    const bool use_sig = (sigmoid_gate != 0);
 
     for (int r = int(warp); r < len; r += 4) {
         const float4 ov = float4(*reinterpret_cast<device const half4*>(oraw_c + ulong(r) * 128ul + ulong(lane * 4u)));
         const float ss = simd_sum(dot(ov, ov));
-        const float inv = rsqrt(ss * (1.0f / 128.0f) + a.eps);
+        const float inv = rsqrt(ss * (1.0f / 128.0f) + eps);
         const int t = r0 + r;
         const float4 zv = float4(*reinterpret_cast<device const packed_float4*>(z_ptr + ulong(t) * zs + head_off));
         const float4 g = use_sig ? (1.0f / (1.0f + exp(-zv))) : (zv / (1.0f + exp(-zv)));
         *reinterpret_cast<device float4*>(out_ptr + ulong(t) * inner + head_off) = ov * (inv * nw * g);
     }
+}
+
+kernel void poly_a10_gdn_wy_out_norm_gate_v2(constant GdnMppV2Args& a [[buffer(0)]],
+                                             uint2 tg [[threadgroup_position_in_grid]],
+                                             ushort tid [[thread_index_in_threadgroup]]) {
+    gdn_v2_out_norm_gate_impl(static_cast<device const half*>(a.p[13]),
+                              static_cast<device const float*>(a.p[8]),
+                              static_cast<device const float*>(a.p[9]),
+                              static_cast<device float*>(a.p[10]),
+                              a.heads, a.rows, a.z_stride, a.eps, a.sigmoid_gate,
+                              int(tg.x), int(tg.y), tid);
+}
+
+kernel void poly_a10_gdn_wy_batch_out_norm_gate_v2(constant GdnWyBatchArgs& a [[buffer(0)]],
+                                                   uint3 tg [[threadgroup_position_in_grid]],
+                                                   ushort tid [[thread_index_in_threadgroup]]) {
+    const int b = int(tg.z);
+    if (b >= a.n_items) return;
+    const GdnWyBatchWs ws = gdn_wy_batch_ws_at(a, b);
+    gdn_v2_out_norm_gate_impl(ws.vh_oraw,
+                              static_cast<device const float*>(a.o_norm),
+                              static_cast<device const float*>(a.z_src[b]),
+                              static_cast<device float*>(a.out[b]),
+                              a.heads, a.rows[b], a.z_stride[b], a.eps, a.sigmoid_gate,
+                              0, int(tg.y), tid);
 }
 
 // ---- Stage 3 (opt-in STRATA_METAL_GDN_V2_FP16_OUT): Direct clamped half4 output (0 TGSM, 0 barriers) ----
