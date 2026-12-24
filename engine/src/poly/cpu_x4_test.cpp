@@ -4,12 +4,15 @@
 // CPU has no such kernel for is skipped), 1 = a value differs, a four-row kernel has a type this test does not know
 // how to fill, or the IQ2_XS several-rows dispatch is missing on an AVX2 CPU.
 #include "cpu_experts.hpp"
+#include "cpu_iq_avx2_8row.hpp"
 
 #include "strata/quant/act.hpp"
 #include "strata/quant/dot.hpp"
 #include "strata/quant/fp16.hpp"
 #include "strata/quant/types.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -41,6 +44,68 @@ bool fill(Q::Type t, std::vector<uint8_t>& w, int blocks, std::mt19937& rng) {
             case Q::Type::NVFP4: break;   // any UE4M3 scale byte decodes to a finite value (0x7F and bit 7 included)
             default: return false;
         }
+    }
+    return true;
+}
+
+struct CpuIq8OverrideGuard {
+    explicit CpuIq8OverrideGuard(int mode) noexcept { strata::poly::cpu_iq8_override(mode); }
+    ~CpuIq8OverrideGuard() noexcept { strata::poly::cpu_iq8_override(-1); }
+    CpuIq8OverrideGuard(const CpuIq8OverrideGuard&) = delete;
+    CpuIq8OverrideGuard& operator=(const CpuIq8OverrideGuard&) = delete;
+};
+
+// Build 4 synthetic experts and 4 rows with m=4,3,2,1 runs (Row 0: e0..e3; Row 1: e0..e2; Row 2: e0..e1; Row 3: e0),
+// then run cpu_experts() once on the 4-row batch and once per row solo.
+bool run_e2e_batch_vs_solo(strata::poly::Workers& workers, Q::Type t, std::vector<float>& out_batch,
+                           std::vector<float>& out_solo_all) {
+    const int n_embd = 512, n_ff = 256, n_rows = 4, n_exp = 4;
+    const Q::TypeInfo* ti = Q::type_info((int) t);
+    const size_t gu_row = Q::row_bytes((int) t, n_embd);
+    const size_t d_row = Q::row_bytes((int) t, n_ff);
+    const size_t gu_bytes = (size_t) n_ff * gu_row;
+    const size_t d_bytes = (size_t) n_embd * d_row;
+    std::mt19937 rng(0xC0DEu + (uint32_t) t);
+    std::normal_distribution<float> nd(0.f, 0.5f);
+    std::vector<uint8_t> wg((size_t) n_exp * gu_bytes), wu((size_t) n_exp * gu_bytes), wd((size_t) n_exp * d_bytes);
+    if (!fill(t, wg, n_exp * n_ff * (n_embd / ti->blck), rng) ||
+        !fill(t, wu, n_exp * n_ff * (n_embd / ti->blck), rng) ||
+        !fill(t, wd, n_exp * n_embd * (n_ff / ti->blck), rng)) {
+        return false;
+    }
+    std::vector<float> x((size_t) n_rows * n_embd);
+    for (float& v : x) v = nd(rng);
+
+    std::vector<strata::poly::CpuExpert> batch;
+    const float wts[4] = {0.4f, 0.3f, 0.2f, 0.1f};
+    for (int r = 0; r < n_rows; ++r) {
+        for (int e = 0; e < n_exp - r; ++e) {
+            strata::poly::CpuExpert ce{};
+            ce.gate = wg.data() + (size_t) e * gu_bytes;
+            ce.up = wu.data() + (size_t) e * gu_bytes;
+            ce.down = wd.data() + (size_t) e * d_bytes;
+            ce.weight = wts[e];
+            ce.row = r;
+            batch.push_back(ce);
+        }
+    }
+    out_batch.assign((size_t) n_rows * n_embd, 0.f);
+    strata::poly::cpu_experts(workers, batch.data(), (int) batch.size(), n_rows, (int) t, (int) t, (int) t,
+                              n_embd, n_ff, x.data(), 10.f, false, out_batch.data());
+
+    out_solo_all.assign((size_t) n_rows * n_embd, 0.f);
+    for (int r = 0; r < n_rows; ++r) {
+        std::vector<strata::poly::CpuExpert> solo;
+        for (const auto& ce : batch) {
+            if (ce.row == r) {
+                auto c = ce;
+                c.row = 0;
+                solo.push_back(c);
+            }
+        }
+        strata::poly::cpu_experts(workers, solo.data(), (int) solo.size(), 1, (int) t, (int) t, (int) t,
+                                  n_embd, n_ff, x.data() + (size_t) r * n_embd, 10.f, false,
+                                  out_solo_all.data() + (size_t) r * n_embd);
     }
     return true;
 }
@@ -142,61 +207,71 @@ int main() {
 
     // End-to-end cpu_experts() multi-row bit-exactness (tests dot_rows + dot_x4 + multirow_down together).
     // Expert 0 used by all 4 rows (m=4), Expert 1 by 3 rows (m=3), Expert 2 by 2 rows (m=2), Expert 3 by 1 row (m=1).
+    // Force cpu_iq8 OFF here so default-ON 8-row AVX2/AVX-512 reduction order does not break strict memcmp == 0.
     {
+        CpuIq8OverrideGuard guard(0);
         strata::poly::Workers workers(2);
-        const int n_embd = 512, n_ff = 256, n_rows = 4, n_exp = 4;
+        int e2e_checked = 0, e2e_failed = 0;
         for (const Q::Type t : {Q::Type::IQ2_XXS, Q::Type::IQ2_XS, Q::Type::IQ2_S, Q::Type::IQ3_XXS, Q::Type::IQ3_S}) {
             const Q::TypeInfo* ti = Q::type_info((int) t);
-            const size_t gu_row = Q::row_bytes((int) t, n_embd);
-            const size_t d_row = Q::row_bytes((int) t, n_ff);
-            const size_t gu_bytes = (size_t) n_ff * gu_row;
-            const size_t d_bytes = (size_t) n_embd * d_row;
-            std::mt19937 rng(0xC0DEu + (uint32_t) t);
-            std::normal_distribution<float> nd(0.f, 0.5f);
-            std::vector<uint8_t> wg((size_t) n_exp * gu_bytes), wu((size_t) n_exp * gu_bytes), wd((size_t) n_exp * d_bytes);
-            fill(t, wg, n_exp * n_ff * (n_embd / ti->blck), rng);
-            fill(t, wu, n_exp * n_ff * (n_embd / ti->blck), rng);
-            fill(t, wd, n_exp * n_embd * (n_ff / ti->blck), rng);
-            std::vector<float> x((size_t) n_rows * n_embd);
-            for (float& v : x) v = nd(rng);
-
-            // Row 0: e0,e1,e2,e3; Row 1: e0,e1,e2; Row 2: e0,e1; Row 3: e0 (gives m=4,3,2,1 runs).
-            std::vector<strata::poly::CpuExpert> batch;
-            const float wts[4] = {0.4f, 0.3f, 0.2f, 0.1f};
-            for (int r = 0; r < n_rows; ++r) {
-                for (int e = 0; e < n_exp - r; ++e) {
-                    strata::poly::CpuExpert ce{};
-                    ce.gate = wg.data() + (size_t) e * gu_bytes;
-                    ce.up = wu.data() + (size_t) e * gu_bytes;
-                    ce.down = wd.data() + (size_t) e * d_bytes;
-                    ce.weight = wts[e];
-                    ce.row = r;
-                    batch.push_back(ce);
-                }
-            }
-            std::vector<float> out_batch((size_t) n_rows * n_embd, 0.f);
-            strata::poly::cpu_experts(workers, batch.data(), (int) batch.size(), n_rows, (int) t, (int) t, (int) t,
-                                      n_embd, n_ff, x.data(), 10.f, false, out_batch.data());
-
+            std::vector<float> out_batch, out_solo;
+            run_e2e_batch_vs_solo(workers, t, out_batch, out_solo);
             int differ = 0;
-            for (int r = 0; r < n_rows; ++r) {
-                std::vector<strata::poly::CpuExpert> solo;
-                for (const auto& ce : batch) {
-                    if (ce.row == r) {
-                        auto c = ce;
-                        c.row = 0;
-                        solo.push_back(c);
-                    }
+            for (size_t i = 0; i < out_batch.size(); ++i)
+                differ += std::memcmp(&out_batch[i], &out_solo[i], sizeof(float)) != 0;
+            ++e2e_checked;
+            e2e_failed += differ != 0;
+            std::printf("cpu_x4_test: %-8s cpu_experts(rows=4, m=1..4) vs solo: %d of %zu floats differ\n", ti->name,
+                        differ, out_batch.size());
+        }
+        failed += e2e_failed;
+        std::printf("cpu_x4_test: %d types with cpu_experts bit-exact parity, %s\n", e2e_checked,
+                    e2e_failed ? "FAIL" : "PASS");
+    }
+
+    // End-to-end cpu_experts() multi-row tolerance parity with 8-row cpu_iq8 enabled (different FP32 reduction order
+    // than 1-row strata_quant).  Skipped on builds/CPUs without x86 AVX2 cpu_iq8 support.
+    {
+        CpuIq8OverrideGuard guard(1);
+        strata::poly::Workers workers(2);
+        int iq8_checked = 0, iq8_failed = 0;
+        for (const Q::Type t : {Q::Type::IQ2_XXS, Q::Type::IQ2_XS, Q::Type::IQ2_S, Q::Type::IQ3_XXS, Q::Type::IQ3_S,
+                                Q::Type::Q4_K, Q::Type::Q5_K, Q::Type::Q6_K, Q::Type::IQ4_XS}) {
+            if (!strata::poly::cpu_iq8_supported((int) t)) continue;
+            const Q::TypeInfo* ti = Q::type_info((int) t);
+            std::vector<float> out_batch, out_solo;
+            if (!run_e2e_batch_vs_solo(workers, t, out_batch, out_solo)) continue;
+            int non_finite = 0;
+            double max_abs = 0.0, sq_diff = 0.0, sq_ref = 0.0;
+            for (size_t i = 0; i < out_batch.size(); ++i) {
+                const float b = out_batch[i];
+                const float s = out_solo[i];
+                if (!std::isfinite(b) || !std::isfinite(s)) {
+                    ++non_finite;
+                    continue;
                 }
-                std::vector<float> out_solo((size_t) n_embd, 0.f);
-                strata::poly::cpu_experts(workers, solo.data(), (int) solo.size(), 1, (int) t, (int) t, (int) t,
-                                          n_embd, n_ff, x.data() + (size_t) r * n_embd, 10.f, false, out_solo.data());
-                for (int j = 0; j < n_embd; ++j)
-                    differ += std::memcmp(&out_batch[(size_t) r * n_embd + j], &out_solo[(size_t) j], sizeof(float)) != 0;
+                const double err = std::fabs((double) b - (double) s);
+                max_abs = std::max(max_abs, err);
+                sq_diff += err * err;
+                sq_ref += (double) s * (double) s;
             }
-            failed += differ != 0;
-            std::printf("cpu_x4_test: %-8s cpu_experts(rows=4, m=1..4) vs solo: %d of %d floats differ\n", ti->name,
-                        differ, n_rows * n_embd);
+            const double l2_rel = (sq_ref > 0.0) ? std::sqrt(sq_diff / sq_ref) : std::sqrt(sq_diff);
+            const double rms_ref = out_solo.empty() ? 0.0 : std::sqrt(sq_ref / (double) out_solo.size());
+            const double max_over_rms = max_abs / std::max(1.0, rms_ref);
+            const bool bad = (non_finite != 0) || (l2_rel > 1e-5) || (max_over_rms > 1e-4);
+            ++iq8_checked;
+            iq8_failed += bad;
+            std::printf(
+                "cpu_x4_test: %-8s cpu_experts(rows=4, m=1..4, cpu_iq8) vs solo: non_finite=%d max_over_rms=%.3e "
+                "l2_rel=%.3e %s\n",
+                ti->name, non_finite, max_over_rms, l2_rel, bad ? "FAIL" : "PASS");
+        }
+        failed += iq8_failed;
+        if (iq8_checked > 0) {
+            std::printf("cpu_x4_test: %d types with cpu_iq8 end-to-end parity, %s\n", iq8_checked,
+                        iq8_failed ? "FAIL" : "PASS");
+        } else {
+            std::printf("cpu_x4_test: cpu_iq8 end-to-end parity skipped (not supported on this CPU/build)\n");
         }
     }
     return failed || rows_failed ? 1 : 0;
