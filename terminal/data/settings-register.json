@@ -48853,6 +48853,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_DENSE_TC_SKIP_OUTPUT_NOTE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/dense_tc_note_policy.hpp",
+     "line": 41,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in (default OFF; set 1/true/on/yes): skip or narrow DenseTc::note() for output.weight during Engine::upload() so DenseTc::reserve() does not pre-allocate unused Q8_0 transposed-scale or BF16 scratch VRAM before expert cache sizing. Skips output.weight unless all_logits, wide window, or wide batch step can reach DenseTc (in which case Q8_0 output.weight notes activation width only without q8_wscale_, and non-Q8_0 notes in full).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_DF2_ATTN_TC",
    "backends": [
     "cuda-hip",
