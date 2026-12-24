@@ -95,6 +95,13 @@ inline bool is_apple9_m4_tier(const MetalHwTopo& topo) noexcept {
            ram_bytes > 0 && ram_bytes <= (uint64_t(24) << 30);
 }
 
+/// Tri-state policy resolution for STRATA_METAL_KV_COLD_INTERLEAVE (-1=auto, 0=off, 1=on).
+inline bool metal_kv_cold_interleave_policy(int env_tri, bool autotune_on,
+                                            const MetalHwTopo& topo) noexcept {
+    if (env_tri >= 0) return env_tri != 0;
+    return autotune_on && is_apple9_m4_tier(topo);
+}
+
 /// Centralized, declarative per-tier defaults for Metal opt-in features.
 /// All fields default-initialize to the exact pre-Phase-4 baseline (off / legacy modes).
 struct MetalTierDefaults {
@@ -195,13 +202,6 @@ const char* metal_tier_profile_name(const MetalHwTopo& topo, bool autotune) noex
 
 /// Unified Metal STRATA_POLY_BATCH_DF2 resolver: explicit env > metal_tier_defaults_now().batch_df2.
 bool metal_batch_df2_enabled() noexcept;
-
-/// Tri-state policy resolution for STRATA_METAL_KV_COLD_INTERLEAVE (-1=auto, 0=off, 1=on).
-inline bool metal_kv_cold_interleave_policy(int env_tri, bool autotune_on,
-                                            const MetalHwTopo& topo) noexcept {
-    if (env_tri >= 0) return env_tri != 0;
-    return autotune_on && is_apple9_m4_tier(topo);
-}
 
 /// Print one concise startup topology summary line to stderr.
 void log_metal_hw_topo();
