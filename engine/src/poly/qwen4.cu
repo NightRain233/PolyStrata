@@ -7276,9 +7276,14 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
     }
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
-    if (!has_cow && q4_qsa_v3_enabled() &&
+    if (q4_qsa_v3_enabled() &&
         q4_qsa_attend_v3(q, keys, vals, kq8, vq8, nullptr, nullptr, sel_ids, sel_cap, sel_count,
-                         out, part_buf, part_floats, dim, n_head, n_kv, rows, scale, ring, stream)) {
+                         out, part_buf, part_floats, dim, n_head, n_kv, rows, scale, ring, stream,
+                         nullptr, nullptr, 0
+#if defined(STRATA_POLY_HAS_KV_COW)
+                         , has_cow ? pfx : nullptr
+#endif
+                         )) {
         return;
     }
 #elif defined(STRATA_USE_HIP) || defined(__HIPCC__)
@@ -10496,9 +10501,14 @@ void q4_qsa_attend_nvfp4(const float* q, const uint8_t* k_nvfp4, const uint8_t* 
     }
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
-    if (!has_cow && q4_qsa_v3_enabled() &&
+    if (q4_qsa_v3_enabled() &&
         q4_qsa_attend_v3(q, nullptr, nullptr, Kvq8{}, Kvq8{}, k_nvfp4, v_nvfp4, sel_ids, sel_cap, sel_count,
-                         out, part_buf, part_floats, dim, n_head, n_kv, rows, scale, ring, stream)) {
+                         out, part_buf, part_floats, dim, n_head, n_kv, rows, scale, ring, stream,
+                         nullptr, nullptr, 0
+#if defined(STRATA_POLY_HAS_KV_COW)
+                         , has_cow ? pfx : nullptr
+#endif
+                         )) {
         return;
     }
 #endif

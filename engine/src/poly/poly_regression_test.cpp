@@ -2151,15 +2151,17 @@ void test_cuda_kv_cow_prefix_sharing(const fs::path& tmp_dir) {
     };
     struct ScopedFp32AttnOverrides {
         explicit ScopedFp32AttnOverrides(bool active) : on(active) {
+            // Explicitly force V3 ON (1) for default-TC cases so V3 2-seg prefill is always exercised
+            // even if STRATA_QSA_V3=0 is set in the outer environment.
+            q4_qsa_v3_override(on ? 0 : 1);
             if (on) {
-                q4_qsa_v3_override(0);
                 fdec_xor_override(0);
                 q4_qsa_select_v2_override(0);
             }
         }
         ~ScopedFp32AttnOverrides() {
+            q4_qsa_v3_override(-1);
             if (on) {
-                q4_qsa_v3_override(-1);
                 fdec_xor_override(-1);
                 q4_qsa_select_v2_override(-1);
             }
@@ -2204,6 +2206,7 @@ void test_cuda_kv_cow_prefix_sharing(const fs::path& tmp_dir) {
             ScopedFp32AttnOverrides fp32_ovr(tc.fp32_exact);
 
             const double step_tol = tc.fp32_exact ? 1e-4 : (tc.single_seg_fallback ? 1.5e-2 : 1e-3);
+            const double prefill_tol = tc.fp32_exact ? 1e-4 : 5e-4;
             const double solo_tol = tc.fp32_exact ? 1e-4 : 1.5e-2;
 
             Options o;
@@ -2272,7 +2275,9 @@ void test_cuda_kv_cow_prefix_sharing(const fs::path& tmp_dir) {
             for (int64_t i = 0; i < pfx_at; ++i) shared_pfx[(size_t) i] = (int32_t) ((i * 7 + 3) % 60 + 1);
             std::vector<int32_t> live_tail((size_t) live_tail_len);
             for (int64_t i = 0; i < live_tail_len; ++i) live_tail[(size_t) i] = (int32_t) ((i * 17 + 2) % 60 + 1);
-            std::vector<int32_t> suffix_a(10), suffix_b(13);
+            // suffix_a (38 = 32 + 6 across prompt_batch=32) exercises both V3 2-seg prefill (m=32 > 16) and tail
+            // split-K fallback (m=6 <= 16) in read(); suffix_b (24 > 16) verifies direct V3 2-seg prefill logits!
+            std::vector<int32_t> suffix_a(38), suffix_b(24);
             for (size_t i = 0; i < suffix_a.size(); ++i) suffix_a[i] = (int32_t) ((i * 11 + 5) % 60 + 1);
             for (size_t i = 0; i < suffix_b.size(); ++i) suffix_b[i] = (int32_t) ((i * 13 + 9) % 60 + 1);
 
@@ -2312,7 +2317,8 @@ void test_cuda_kv_cow_prefix_sharing(const fs::path& tmp_dir) {
                 throw std::runtime_error(fail_msg);
             }
 
-            // 2. Fork seq 1 via zero-copy mount + divergent suffix reads; seq 0 continues from preserved live_tail.
+            // 2. Fork seq 1 via zero-copy mount + divergent suffix prefill (> 16 rows -> V3 2-seg prompt_attn_warp);
+            //    seq 0 continues from preserved live_tail via multi-chunk read() (32 + 6).
             cow_eng->bind(1);
             if (!cow_eng->mount_kv_cow_prefix(slab_id, pfx_at) ||
                 cow_eng->kv_cow_bound_id() != slab_id || cow_eng->kv_cow_bound_len() != pfx_at) {
@@ -2320,16 +2326,16 @@ void test_cuda_kv_cow_prefix_sharing(const fs::path& tmp_dir) {
                 throw std::runtime_error(fail_msg);
             }
             cow_eng->load_state(cow_state_pfx.data(), pfx_at);
-            cow_eng->read(suffix_b.data(), (int) suffix_b.size());
-            cow_eng->end_read();
+            cow_eng->eval(suffix_b.data(), (int) suffix_b.size(), true);
+
+            ref_eng->bind(1);
+            ref_eng->eval(suffix_b.data(), (int) suffix_b.size(), true);
+            (void) check_logits("2 suffix_b V3 2-seg prefill (n=24)", cow_eng->logits(), ref_eng->logits(), prefill_tol);
 
             cow_eng->bind(0);
             cow_eng->read(suffix_a.data(), (int) suffix_a.size());
             cow_eng->end_read();
 
-            ref_eng->bind(1);
-            ref_eng->read(suffix_b.data(), (int) suffix_b.size());
-            ref_eng->end_read();
             ref_eng->bind(0);
             ref_eng->read(suffix_a.data(), (int) suffix_a.size());
             ref_eng->end_read();
