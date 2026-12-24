@@ -2523,11 +2523,13 @@ bool Engine::vpool_claim_to_budget(size_t margin, size_t limit, size_t& claimed)
     return true;
 }
 
-bool Engine::vpool_release(size_t target_bytes, size_t* released_out) {
+bool Engine::vpool_release(size_t target_bytes, size_t* released_out, size_t max_bytes) {
     size_t released = 0;
 #if !defined(STRATA_GPU_METAL)
+    const size_t eff_target = std::min(target_bytes, max_bytes);
     if (pg_big_ == 0) {
-        while (!vpool_.empty() && released < target_bytes) {
+        while (!vpool_.empty() && released < eff_target &&
+               (max_bytes == SIZE_MAX || (max_bytes >= released && (max_bytes - released) >= pg_))) {
             const CUmemGenericAllocationHandle h = (CUmemGenericAllocationHandle) vpool_.back();
             vpool_.pop_back();
             cu_ck(cuMemRelease(h), "releasing VRAM");
@@ -2535,7 +2537,7 @@ bool Engine::vpool_release(size_t target_bytes, size_t* released_out) {
         }
     } else {
         const VmmReleasePlan plan =
-            plan_vmm_pool_release(target_bytes, vpool_.size(), vpool_big_.size(), pg_, pg_big_);
+            plan_vmm_pool_release(target_bytes, vpool_.size(), vpool_big_.size(), pg_, pg_big_, max_bytes);
         for (size_t i = 0; i < plan.n_big && !vpool_big_.empty(); ++i) {
             const CUmemGenericAllocationHandle h = (CUmemGenericAllocationHandle) vpool_big_.back();
             vpool_big_.pop_back();
@@ -2548,9 +2550,30 @@ bool Engine::vpool_release(size_t target_bytes, size_t* released_out) {
             cu_ck(cuMemRelease(h), "releasing VRAM");
             released += pg_;
         }
+        if (plan.n_big_to_split > 0 && plan.n_small_after_split > 0 && !vpool_big_.empty()) {
+            const size_t before_split_bytes = vpool_bytes();
+            (void) vpool_split_one_big();
+            const size_t after_split_bytes = vpool_bytes();
+            const size_t split_net_released =
+                before_split_bytes > after_split_bytes ? (before_split_bytes - after_split_bytes) : 0;
+            released += split_net_released;
+            const size_t split_small_equiv = pg_ > 0 ? (split_net_released / pg_) : 0;
+            const size_t small_goal =
+                plan.n_small_after_split > split_small_equiv ? (plan.n_small_after_split - split_small_equiv) : 0;
+            for (size_t i = 0;
+                 i < small_goal && !vpool_.empty() &&
+                 (max_bytes == SIZE_MAX || (max_bytes >= released && (max_bytes - released) >= pg_));
+                 ++i) {
+                const CUmemGenericAllocationHandle h = (CUmemGenericAllocationHandle) vpool_.back();
+                vpool_.pop_back();
+                cu_ck(cuMemRelease(h), "releasing VRAM");
+                released += pg_;
+            }
+        }
     }
 #else
     (void) target_bytes;
+    (void) max_bytes;
 #endif
     if (released_out) *released_out = released;
     return released > 0;
@@ -3155,10 +3178,11 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim, int protect_seq
         refresh_pool_budget();
         if (allow_reclaim) {
             if (!held && dec.action == VramPressureAction::ShrinkAndFree && vpool_bytes() > more) {
-                const size_t rel_target = std::min(vpool_bytes() - more, (size_t) dec.shrink_target_bytes);
+                const size_t spare = vpool_bytes() - more;
+                const size_t rel_target = std::min(spare, (size_t) dec.shrink_target_bytes);
                 if (rel_target > 0) {
                     size_t rel = 0;
-                    vpool_release(rel_target, &rel);
+                    vpool_release(rel_target, &rel, spare);
                     dxgi_reclaim_.note_reclaim(snap.dxgi_valid, snap.dxgi_usage_bytes, rel);
                     refresh_pool_budget();
                 }
@@ -3192,10 +3216,11 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim, int protect_seq
                 if (kv_freed == 0) break;
                 refresh_pool_budget();
                 if (!held && dec.action == VramPressureAction::ShrinkAndFree && vpool_bytes() > more) {
-                    const size_t rel_target = std::min(vpool_bytes() - more, (size_t) dec.shrink_target_bytes);
+                    const size_t spare = vpool_bytes() - more;
+                    const size_t rel_target = std::min(spare, (size_t) dec.shrink_target_bytes);
                     if (rel_target > 0) {
                         size_t rel = 0;
-                        vpool_release(rel_target, &rel);
+                        vpool_release(rel_target, &rel, spare);
                         dxgi_reclaim_.note_reclaim(snap.dxgi_valid, snap.dxgi_usage_bytes, rel);
                         refresh_pool_budget();
                     }
@@ -3226,10 +3251,11 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim, int protect_seq
                 refresh_pool_budget();
             }
             if (!held && dec.action == VramPressureAction::ShrinkAndFree && vpool_bytes() > more) {
-                const size_t rel_target = std::min(vpool_bytes() - more, (size_t) dec.shrink_target_bytes);
+                const size_t spare = vpool_bytes() - more;
+                const size_t rel_target = std::min(spare, (size_t) dec.shrink_target_bytes);
                 if (rel_target > 0) {
                     size_t rel = 0;
-                    vpool_release(rel_target, &rel);
+                    vpool_release(rel_target, &rel, spare);
                     dxgi_reclaim_.note_reclaim(snap.dxgi_valid, snap.dxgi_usage_bytes, rel);
                     refresh_pool_budget();
                 }
@@ -3408,18 +3434,32 @@ void Engine::vmm_map(Mapped& m, size_t bytes, size_t piece, const char* what) {
         // arena_ is zeroed immediately by fill_expert_cache() / grow_cache(); stage_map_ is written before read.
         const bool skip_zero = (&m == &stage_map_) || (&m == &arena_);
 
+        const size_t call_start_pieces = m.pieces.size();
+        auto rollback_to = [&](size_t target_pieces) {
+            while (m.pieces.size() > target_pieces) {
+                const auto [ph, pn] = m.pieces.back();
+                m.mapped -= pn;
+                m.pieces.pop_back();
+                cuMemUnmap(m.base + m.mapped, pn);
+                vpool_push_handle(ph, pn);
+            }
+        };
+
         for (;;) {
             const size_t start_mapped = m.mapped;
             const size_t start_pieces = m.pieces.size();
-            auto rollback_new = [&]() {
-                while (m.pieces.size() > start_pieces) {
-                    const auto [ph, pn] = m.pieces.back();
-                    m.mapped -= pn;
-                    m.pieces.pop_back();
-                    cuMemUnmap(m.base + m.mapped, pn);
-                    vpool_push_handle(ph, pn);
+            if (pool_claimed_ && &m != &arena_) {
+                // Fail fast before splitting any big handles when total pool capacity cannot satisfy the map.
+                const VmmMapPlan plan = plan_vmm_map_pieces(bytes - start_mapped, allow_big, vpool_.size(),
+                                                            vpool_big_.size(), pg_, pg_big_);
+                if (!plan.ok) {
+                    const size_t have_b = vpool_bytes();
+                    const size_t short_b = (bytes - start_mapped) > have_b ? ((bytes - start_mapped) - have_b) : pg_;
+                    rollback_to(call_start_pieces);
+                    throw std::runtime_error("no VRAM for " + std::string(what) + " (" +
+                                             std::to_string(short_b >> 20) + " MiB more)");
                 }
-            };
+            }
 
             size_t short_n = 0;
             // For arena_, place any needed small (pg_) handles at the bottom (lowest offset, permanently
@@ -3472,7 +3512,7 @@ void Engine::vmm_map(Mapped& m, size_t bytes, size_t piece, const char* what) {
                 const CUresult mapped = cuMemMap(at, n, 0, h, 0);
                 if (mapped != CUDA_SUCCESS) {
                     vpool_push_handle(h, n);
-                    rollback_new();
+                    rollback_to(&m == &arena_ ? start_pieces : call_start_pieces);
                     cu_ck(mapped, "mapping VRAM");
                 }
                 m.pieces.emplace_back(h, n);
@@ -3480,39 +3520,73 @@ void Engine::vmm_map(Mapped& m, size_t bytes, size_t piece, const char* what) {
             }
 
             if (short_n > 0 && &m != &arena_) {
-                rollback_new();
+                rollback_to(call_start_pieces);
                 throw std::runtime_error("no VRAM for " + std::string(what) + " (" + std::to_string(short_n >> 20) +
                                          " MiB more)");
             }
 
             if (m.mapped > start_mapped) {
                 const CUresult acc = cuMemSetAccess(m.base + start_mapped, m.mapped - start_mapped, &access, 1);
-                if (acc != CUDA_SUCCESS) {
-                    const size_t failed_n = m.pieces.back().second;
-                    rollback_new();
+                if (acc == CUDA_SUCCESS) {
+                    if (!skip_zero) zero_vram((void*) (m.base + start_mapped), m.mapped - start_mapped);
+                } else {
                     (void) cudaGetLastError();
-                    if (pool_claimed_ && vram_physical_ && vpool_bytes() > 0) {
-                        const size_t dead = vpool_bytes();
-                        size_t gave = 0;
-                        vpool_release(dead, &gave);
-                        if (!vpool_renewed_) {
-                            vpool_renewed_ = true;
-                            vpool_claim(gave);
-                            std::fprintf(stderr,
-                                         "strata-poly: --vram-physical: Windows would not map %zu MiB of the pool's "
-                                         "handles for %s; %zu MiB made again\n",
-                                         gave >> 20, what, vpool_bytes() >> 20);
-                            continue;
+                    // Fall back to per-piece cuMemSetAccess so a single failing handle does not roll back
+                    // and destroy an already-mappable prefix (e.g. --vram-physical #579 or partial arena_).
+                    size_t committed_end = start_mapped;
+                    size_t committed_pieces = start_pieces;
+                    size_t failed_n = m.pieces.back().second;
+                    bool piece_failed = false;
+                    for (size_t i = start_pieces; i < m.pieces.size(); ++i) {
+                        const size_t pn = m.pieces[i].second;
+                        const CUresult pacc = cuMemSetAccess(m.base + committed_end, pn, &access, 1);
+                        if (pacc != CUDA_SUCCESS) {
+                            (void) cudaGetLastError();
+                            failed_n = pn;
+                            piece_failed = true;
+                            break;
                         }
-                        std::fprintf(stderr,
-                                     "strata-poly: --vram-physical: Windows gave no more VRAM for %s; %zu MiB of the "
-                                     "pool's unmapped handles given back\n",
-                                     what, gave >> 20);
+                        committed_end += pn;
+                        committed_pieces = i + 1;
                     }
-                    throw std::runtime_error("no VRAM for " + std::string(what) + " (" +
-                                             std::to_string(failed_n >> 20) + " MiB more)");
+                    if (!piece_failed) {
+                        if (!skip_zero && committed_end > start_mapped) {
+                            zero_vram((void*) (m.base + start_mapped), committed_end - start_mapped);
+                        }
+                    } else {
+                        // Return ONLY the failing and uncommitted tail pieces to the pool; keep the
+                        // committed prefix [start_pieces, committed_pieces) mapped.
+                        rollback_to(committed_pieces);
+                        if (pool_claimed_ && vram_physical_ && vpool_bytes() > 0) {
+                            const size_t dead = vpool_bytes();
+                            size_t gave = 0;
+                            vpool_release(dead, &gave);
+                            if (!vpool_renewed_) {
+                                vpool_renewed_ = true;
+                                vpool_claim(gave);
+                                std::fprintf(stderr,
+                                             "strata-poly: --vram-physical: Windows would not map %zu MiB of the "
+                                             "pool's handles for %s; %zu MiB made again\n",
+                                             gave >> 20, what, vpool_bytes() >> 20);
+                                if (!skip_zero && committed_end > start_mapped) {
+                                    zero_vram((void*) (m.base + start_mapped), committed_end - start_mapped);
+                                }
+                                continue;
+                            }
+                            std::fprintf(stderr,
+                                         "strata-poly: --vram-physical: Windows gave no more VRAM for %s; %zu MiB of "
+                                         "the pool's unmapped handles given back\n",
+                                         what, gave >> 20);
+                        }
+                        if (&m != &arena_) {
+                            rollback_to(call_start_pieces);
+                        } else if (!skip_zero && committed_end > start_mapped) {
+                            zero_vram((void*) (m.base + start_mapped), committed_end - start_mapped);
+                        }
+                        throw std::runtime_error("no VRAM for " + std::string(what) + " (" +
+                                                 std::to_string(failed_n >> 20) + " MiB more)");
+                    }
                 }
-                if (!skip_zero) zero_vram((void*) (m.base + start_mapped), m.mapped - start_mapped);
             }
 
             if (short_n > 0) {

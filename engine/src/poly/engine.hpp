@@ -2536,7 +2536,7 @@ protected:
     /// that the maps take from and the unmaps give to.
     void vpool_claim(size_t bytes);
     bool vpool_claim_to_budget(size_t margin, size_t limit, size_t& claimed);
-    bool vpool_release(size_t target_bytes, size_t* released_out = nullptr);
+    bool vpool_release(size_t target_bytes, size_t* released_out = nullptr, size_t max_bytes = SIZE_MAX);
     bool vmm_is_bulk_region(const Mapped& m) const noexcept {
         return &m == &arena_ || &m == &stage_map_ || &m == &prompt_map_ || &m == &work_map_ || &m == &carry_map_;
     }

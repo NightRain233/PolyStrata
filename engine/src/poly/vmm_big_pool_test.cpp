@@ -343,7 +343,134 @@ void test_plan_vmm_pool_release() {
     // Zero target releases nothing.
     {
         const VmmReleasePlan p = plan_vmm_pool_release(0, 10, 10, kSmallPg, kBigPg);
+        CHECK(p.n_big == 0 && p.n_small == 0 && p.n_big_to_split == 0 && p.n_small_after_split == 0);
+    }
+}
+
+void test_capped_vmm_pool_release_and_fail_fast() {
+    // Exact reviewer scenario: ensure_vram_for_kv() needs more = 18 MiB, pool has 2 x 16 MiB (0 small),
+    // rel_target = 6 MiB, spare = 14 MiB -> splits 1 big handle, releases 6 MiB, leaves 26 MiB >= 18 MiB.
+    for (size_t cap : {6 * kMiB, 14 * kMiB}) {
+        size_t avail_s = 0;
+        size_t avail_b = 2;
+        const VmmReleasePlan p = plan_vmm_pool_release(6 * kMiB, avail_s, avail_b, kSmallPg, kBigPg, cap);
+        CHECK(p.n_big == 0);
+        CHECK(p.n_small == 0);
+        CHECK(p.n_big_to_split == 1);
+        CHECK(p.n_small_after_split == 3);
+
+        // Execute split + release and verify vpool_bytes() never drops below more (18 MiB).
+        avail_b -= p.n_big + p.n_big_to_split;
+        avail_s += p.n_big_to_split * (kBigPg / kSmallPg);
+        avail_s -= p.n_small + p.n_small_after_split;
+        const size_t released = p.n_big * kBigPg + (p.n_small + p.n_small_after_split) * kSmallPg;
+        const size_t remain = avail_b * kBigPg + avail_s * kSmallPg;
+        CHECK(released == 6 * kMiB);
+        CHECK(released <= cap);
+        CHECK(avail_b == 1 && avail_s == 5);
+        CHECK(remain == 26 * kMiB);
+        CHECK(remain >= 18 * kMiB);
+    }
+
+    // Exact spare boundary: more = 18 MiB, pool = 32 MiB (2 big), target = 14 MiB, max = 14 MiB
+    // -> splits 1 big handle, releases 7 x 2 MiB = 14 MiB, leaves exact 18 MiB == more.
+    {
+        const VmmReleasePlan p = plan_vmm_pool_release(14 * kMiB, 0, 2, kSmallPg, kBigPg, 14 * kMiB);
         CHECK(p.n_big == 0 && p.n_small == 0);
+        CHECK(p.n_big_to_split == 1 && p.n_small_after_split == 7);
+        CHECK(32 * kMiB - 14 * kMiB == 18 * kMiB);
+    }
+
+    // When rounded split would release all ratio handles and max_bytes allows 1 whole big handle,
+    // release the whole big handle directly with 0 splits.
+    {
+        const VmmReleasePlan p = plan_vmm_pool_release(15 * kMiB, 0, 2, kSmallPg, kBigPg, 16 * kMiB);
+        CHECK(p.n_big == 1 && p.n_small == 0 && p.n_big_to_split == 0 && p.n_small_after_split == 0);
+    }
+
+    // Unaligned target (5 MiB) with larger spare cap (14 MiB) rounds up to 6 MiB without overshooting 14 MiB.
+    {
+        const VmmReleasePlan p = plan_vmm_pool_release(5 * kMiB, 0, 2, kSmallPg, kBigPg, 14 * kMiB);
+        CHECK(p.n_big == 0 && p.n_small == 0 && p.n_big_to_split == 1 && p.n_small_after_split == 3);
+    }
+
+    // Sub-page cap (< 2 MiB) releases 0 bytes (never overshoots max_bytes).
+    {
+        const VmmReleasePlan p = plan_vmm_pool_release(1 * kMiB, 10, 2, kSmallPg, kBigPg, 1 * kMiB);
+        CHECK(p.n_big == 0 && p.n_small == 0 && p.n_big_to_split == 0 && p.n_small_after_split == 0);
+    }
+
+    // Combined whole-big + existing small + capped split (26 MiB = 16 + 4 + 6 MiB).
+    {
+        const VmmReleasePlan p = plan_vmm_pool_release(26 * kMiB, 2, 5, kSmallPg, kBigPg, 26 * kMiB);
+        CHECK(p.n_big == 1 && p.n_small == 2 && p.n_big_to_split == 1 && p.n_small_after_split == 3);
+        CHECK(p.n_big * kBigPg + (p.n_small + p.n_small_after_split) * kSmallPg == 26 * kMiB);
+    }
+
+    // Single-tier capped release never overshoots max_bytes.
+    {
+        const VmmReleasePlan p = plan_vmm_pool_release(5 * kMiB, 10, 0, kSmallPg, 0, 5 * kMiB);
+        CHECK(p.n_big == 0 && p.n_small == 2 && p.n_big_to_split == 0 && p.n_small_after_split == 0);
+    }
+
+    // Exhaustive no-overshoot invariant sweep for capped plan_vmm_pool_release.
+    constexpr size_t kRatio = kBigPg / kSmallPg;
+    for (size_t avail_s = 0; avail_s <= 10; ++avail_s) {
+        for (size_t avail_b = 0; avail_b <= 4; ++avail_b) {
+            const size_t total_b = avail_s * kSmallPg + avail_b * kBigPg;
+            for (size_t target_m = 0; target_m <= 40; target_m += 3) {
+                for (size_t cap_m = 0; cap_m <= 40; cap_m += 5) {
+                    const size_t target = target_m * kMiB;
+                    const size_t cap = cap_m * kMiB;
+                    const VmmReleasePlan p =
+                        plan_vmm_pool_release(target, avail_s, avail_b, kSmallPg, kBigPg, cap);
+                    const size_t rel = p.n_big * kBigPg + (p.n_small + p.n_small_after_split) * kSmallPg;
+                    CHECK(rel <= cap);
+                    CHECK(rel <= total_b);
+                    CHECK(p.n_big + p.n_big_to_split <= avail_b);
+                    CHECK(p.n_small <= avail_s);
+                    CHECK(p.n_big_to_split <= 1);
+                    if (p.n_big_to_split == 0) {
+                        CHECK(p.n_small_after_split == 0);
+                    } else {
+                        CHECK(p.n_small_after_split > 0 && p.n_small_after_split < kRatio);
+                    }
+                    // Remaining bytes after capped release stay >= total_b - cap whenever total_b >= cap.
+                    if (total_b >= cap) {
+                        CHECK(total_b - rel >= total_b - cap);
+                    }
+                }
+            }
+        }
+    }
+
+    // Fail-fast capacity pre-check: doomed non-bulk (KV) and bulk non-arena maps fail before
+    // splitting a single big handle.
+    {
+        size_t avail_s = 0;
+        size_t avail_b = 4;  // 64 MiB total
+        size_t splits = 0;
+        auto try_non_arena_map = [&](size_t need_bytes, bool allow_big) -> bool {
+            const VmmMapPlan plan =
+                plan_vmm_map_pieces(need_bytes, allow_big, avail_s, avail_b, kSmallPg, kBigPg);
+            if (!plan.ok) return false;
+            splits += plan.n_big_to_split;
+            avail_b -= plan.n_big + plan.n_big_to_split;
+            avail_s += plan.n_big_to_split * kRatio;
+            avail_s -= plan.n_small;
+            return true;
+        };
+
+        // Doomed KV map (66 MiB > 64 MiB) and doomed stage/prompt map (80 MiB > 64 MiB) fail fast
+        // with 0 big handles shattered.
+        CHECK(!try_non_arena_map(66 * kMiB, /*allow_big=*/false));
+        CHECK(splits == 0 && avail_b == 4 && avail_s == 0);
+        CHECK(!try_non_arena_map(80 * kMiB, /*allow_big=*/true));
+        CHECK(splits == 0 && avail_b == 4 && avail_s == 0);
+
+        // Subsequent valid KV map (6 MiB <= 64 MiB) succeeds cleanly by splitting 1 big handle.
+        CHECK(try_non_arena_map(6 * kMiB, /*allow_big=*/false));
+        CHECK(splits == 1 && avail_b == 3 && avail_s == 5);
     }
 }
 
@@ -542,6 +669,7 @@ int main() {
     test_plan_vmm_pool_claim();
     test_plan_vmm_map_pieces();
     test_plan_vmm_pool_release();
+    test_capped_vmm_pool_release_and_fail_fast();
     test_small_reserve_and_arena_bottom_small_top_big();
     if (failed > 0) {
         std::fprintf(stderr, "vmm_big_pool_test: %d checks failed\n", failed);

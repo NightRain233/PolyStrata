@@ -194,34 +194,67 @@ inline VmmMapPlan plan_vmm_map_pieces(size_t need_bytes, bool allow_big, size_t 
 }
 
 struct VmmReleasePlan {
-    size_t n_big = 0;
-    size_t n_small = 0;
+    size_t n_big = 0;                ///< Whole big_pg handles to release directly from vpool_big_.
+    size_t n_small = 0;              ///< Existing small_pg handles to release from vpool_.
+    size_t n_big_to_split = 0;       ///< Big handles to split (0 or 1) to serve a capped tail without overshoot.
+    size_t n_small_after_split = 0;  ///< Small handles to release from the split big handle.
 };
 
-/// Plans how to release at least `target_bytes` back to the OS: releases `big_pg` handles while
-/// `rem >= big_pg`, then `small_pg` handles, and finally 1 additional `big_pg` handle if `rem > 0`
-/// after small handles are exhausted.
+/// Plans how to release `target_bytes` back to the OS without exceeding `max_bytes` when capped.
+/// - Uncapped (`max_bytes == SIZE_MAX`): releases `big_pg` handles while `rem >= big_pg`, then
+///   `small_pg` handles, and finally 1 additional `big_pg` handle if `rem > 0` after small handles
+///   are exhausted.
+/// - Capped (`max_bytes < SIZE_MAX`): never overshoots `max_bytes`. Releases whole `big_pg` handles
+///   up to `min(target_bytes, max_bytes) / big_pg`, then existing `small_pg` handles up to
+///   `room / small_pg`. If `rem > 0` still remains and `room >= small_pg` with a spare `big_pg`
+///   handle available, either releases 1 whole `big_pg` handle (if `take == ratio` fits in `room`)
+///   or splits 1 `big_pg` handle and releases `take` small handles, leaving the rest in `vpool_`.
 inline VmmReleasePlan plan_vmm_pool_release(size_t target_bytes, size_t avail_small,
                                             size_t avail_big, size_t small_pg,
-                                            size_t big_pg) noexcept {
+                                            size_t big_pg,
+                                            size_t max_bytes = std::numeric_limits<size_t>::max()) noexcept {
     VmmReleasePlan out{};
-    if (target_bytes == 0 || small_pg == 0) return out;
+    if (target_bytes == 0 || small_pg == 0 || max_bytes == 0) return out;
+    const bool capped = (max_bytes < std::numeric_limits<size_t>::max());
+    const size_t eff_target = std::min(target_bytes, max_bytes);
+
     if (big_pg <= small_pg || (big_pg % small_pg) != 0) {
-        const size_t want = (target_bytes / small_pg) + ((target_bytes % small_pg) != 0 ? 1 : 0);
-        out.n_small = std::min(want, avail_small);
+        const size_t want = (eff_target / small_pg) + ((eff_target % small_pg) != 0 ? 1 : 0);
+        const size_t lim = capped ? std::min(want, max_bytes / small_pg) : want;
+        out.n_small = std::min(lim, avail_small);
         return out;
     }
-    size_t n_big = std::min(target_bytes / big_pg, avail_big);
-    size_t rem = target_bytes - n_big * big_pg;
+
+    size_t n_big = std::min(eff_target / big_pg, avail_big);
+    size_t released = n_big * big_pg;
+    size_t rem = eff_target - released;
+    size_t room = capped ? (max_bytes - released) : std::numeric_limits<size_t>::max();
+
     size_t n_small = 0;
-    if (rem > 0 && avail_small > 0) {
+    if (rem > 0 && avail_small > 0 && (!capped || room >= small_pg)) {
         const size_t want_small = (rem / small_pg) + ((rem % small_pg) != 0 ? 1 : 0);
-        n_small = std::min(want_small, avail_small);
+        const size_t lim_small = capped ? std::min(want_small, room / small_pg) : want_small;
+        n_small = std::min(lim_small, avail_small);
         const size_t small_freed = n_small * small_pg;
+        released += small_freed;
         rem = rem > small_freed ? (rem - small_freed) : 0;
+        if (capped) room = max_bytes - released;
     }
+
     if (rem > 0 && n_big < avail_big) {
-        ++n_big;
+        if (!capped) {
+            ++n_big;
+        } else if (room >= small_pg) {
+            const size_t ratio = big_pg / small_pg;
+            const size_t want_split = (rem / small_pg) + ((rem % small_pg) != 0 ? 1 : 0);
+            const size_t take_split = std::min({want_split, room / small_pg, ratio});
+            if (take_split == ratio) {
+                ++n_big;
+            } else if (take_split > 0) {
+                out.n_big_to_split = 1;
+                out.n_small_after_split = take_split;
+            }
+        }
     }
     out.n_big = n_big;
     out.n_small = n_small;
