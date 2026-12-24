@@ -46739,7 +46739,7 @@
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 4020,
+     "line": 4376,
      "backend": "cuda-hip",
      "fn": "env_flag_truthy"
     }
@@ -48079,7 +48079,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 635,
+     "line": 681,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -48129,6 +48129,39 @@
    "status": "opt-in",
    "owner": "poly",
    "note": "1: store Qwen4 GDN recurrent state S.s in compact BF16 on CUDA SM80+ (halving S.s VRAM from 60 to 30 MiB/seq and halving decode state global-memory bandwidth while keeping all in-register recurrence math and checkpoints in FP32; default OFF; inactive on SM75/HIP/Metal/SYCL).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_CUDA_GPU_EMBED",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/cuda_step_r64.hpp",
+     "line": 60,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "1: upload token_embd.weight to CUDA VRAM (when free_vram > emb_bytes + 512 MiB on all-cached single-GPU) and gather embeddings on GPU in step()/step_windows()/draft_rows_of() via q4_embed_gather (default OFF).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -48213,7 +48246,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 523,
+     "line": 546,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -48291,6 +48324,39 @@
    "status": "opt-in",
    "owner": "poly",
    "note": "1: CUDA-only parallel SMEM-histogram 2-bucket hot-first work-tile splitting (TILE_CN=4 at n_tok<=16, TILE_CN=8 and MAX_CN=8 at n_tok>16, dn NT=256 at n_tok>=48) for poly_moe_fused_run (default OFF; always inactive on HIP/Metal/SYCL; engine/src/poly/moe_grouped.cu)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_CUDA_STEP_R64",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/cuda_step_r64.hpp",
+     "line": 45,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "1: lift all-cached single-GPU CUDA step() decode row cap from 31 to 64 inside whole-step CUDA Graphs (with 64-entry graph cache and graph-safe wide_mmvq/native_mmvq dispatch; default OFF).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -50840,7 +50906,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cu",
-     "line": 5956,
+     "line": 9643,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
