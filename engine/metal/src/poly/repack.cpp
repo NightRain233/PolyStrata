@@ -500,6 +500,8 @@ void repack_q8_0_to_planar_inplace(void* dev_ptr, int64_t n_in, int64_t n_out, v
     if (!dev_ptr || n_in <= 0 || n_out <= 0 || (n_in % 32) != 0) {
         throw std::invalid_argument("repack_q8_0_to_planar_inplace: bad arguments");
     }
+    const size_t span_bytes = size_t(n_out) * size_t(n_in / 32) * 34ULL;
+    metal_detail::metal_dense_i8_wcache_invalidate_range(dev_ptr, span_bytes);
     if (stream) {
         auto rc = gpu::stream_synchronize(static_cast<gpu::Stream>(stream));
         if (rc != gpu::kSuccess) throw std::runtime_error(gpu::error_string(rc));
@@ -534,6 +536,7 @@ void repack_q8_0_to_planar_gpu(const void* src_dev, void* dst_dev, int64_t n_in,
     a.ni = int(n_in);
     a.no = int(n_out);
     const size_t bytes = size_t(n_out) * size_t(n_in / 32) * 34ULL;
+    metal_detail::metal_dense_i8_wcache_invalidate_range(dst_dev, bytes);
     const void* refs[2] = {src_dev, dst_dev};
     const gpu::metal::Access modes[2] = {gpu::metal::Access::R, gpu::metal::Access::W};
     const size_t sizes[2] = {bytes, bytes};
@@ -811,6 +814,7 @@ void metal_planar_pack_unregister_range(const void* base, size_t bytes) {
     if (hi < lo) {
         throw std::invalid_argument("metal_planar_pack_unregister_range: address range overflow");
     }
+    metal_detail::metal_dense_i8_wcache_invalidate_range(base, bytes);
     auto& r = registry();
     if (!r.active_all.load(std::memory_order_acquire)) return;
     std::lock_guard<std::mutex> lk(r.mu);
@@ -821,6 +825,7 @@ void metal_planar_pack_unregister_range(const void* base, size_t bytes) {
 }
 
 void metal_planar_pack_clear_registry() {
+    metal_detail::metal_dense_i8_wcache_clear();
     auto& r = registry();
     std::lock_guard<std::mutex> lk(r.mu);
     r.entries.clear();
@@ -1229,6 +1234,7 @@ void repack_q8_0_to_k8_inplace_gpu(void* dev_ptr, int64_t n_in, int64_t n_out, v
 
     const uint64_t total_sb = uint64_t(n_out) * uint64_t(n_in / 256);
     const size_t span_bytes = (n_exp > 1) ? (size_t(n_exp - 1) * stride + expert_bytes) : expert_bytes;
+    metal_detail::metal_dense_i8_wcache_invalidate_range(dev_ptr, span_bytes);
     const void* refs[1] = {dev_ptr};
     const gpu::metal::Access modes[1] = {gpu::metal::Access::RW};
     const size_t sizes[1] = {span_bytes};
@@ -1257,6 +1263,8 @@ void repack_q6_k_to_n8_inplace_gpu(void* dev_ptr, int64_t n_in, int64_t n_out, v
     if (n_exp > 1 && (stride & 15ULL) != 0ULL) {
         throw std::invalid_argument("repack_q6_k_to_n8_inplace_gpu: 3D exp_stride_bytes must be 16-byte aligned");
     }
+    const size_t span_bytes = (n_exp > 1) ? (size_t(n_exp - 1) * stride + expert_bytes) : expert_bytes;
+    metal_detail::metal_dense_i8_wcache_invalidate_range(dev_ptr, span_bytes);
 
     if (nb > 16ULL) {
         if (stream) {
@@ -1286,7 +1294,6 @@ void repack_q6_k_to_n8_inplace_gpu(void* dev_ptr, int64_t n_in, int64_t n_out, v
     const uint32_t n_stripes = uint32_t((n_out + 7) / 8);
     const size_t max_stripe_bytes = std::min<size_t>(8ULL, size_t(n_out)) * nb * 210ULL;
     const size_t tg_bytes = (max_stripe_bytes + 15ULL) & ~15ULL;
-    const size_t span_bytes = (n_exp > 1) ? (size_t(n_exp - 1) * stride + expert_bytes) : expert_bytes;
     const void* refs[1] = {dev_ptr};
     const gpu::metal::Access modes[1] = {gpu::metal::Access::RW};
     const size_t sizes[1] = {span_bytes};

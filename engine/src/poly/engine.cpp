@@ -1793,6 +1793,7 @@ Engine::~Engine() {
     metal_free_slots_.clear();
     if (metal_dq_cache_used_) dq_cache_free(st_);
     metal_dq_cache_used_ = false;
+    metal_detail::metal_dense_i8_wcache_release_stream(st_);
 #endif
     free_pieces(mirror_blocks_);
     free_pieces(lock_blocks_);
@@ -1950,6 +1951,9 @@ bool Engine::metal_scratch_shrink_enabled(bool* explicit_on) noexcept {
 
 void Engine::dfree_tracked(void*& p) {
     if (!p) return;
+    if (const auto it_sz = dev_alloc_sizes_.find(p); it_sz != dev_alloc_sizes_.end() && it_sz->second > 0) {
+        metal_detail::metal_dense_i8_wcache_invalidate_range(p, it_sz->second);
+    }
     const auto it = std::find(dev_allocs_.begin(), dev_allocs_.end(), p);
     if (it != dev_allocs_.end()) dev_allocs_.erase(it);
     untrack_dev_alloc(p);
@@ -4633,6 +4637,7 @@ size_t Engine::metal_shrink_cache(size_t target_bytes) {
         if (!fl.empty()) {
             uint8_t* to = fl.back();
             fl.pop_back();
+            metal_detail::metal_dense_i8_wcache_invalidate_range(to, sb);
             void* dst_hv = gpu::host_view(to);
             void* src_hv = gpu::host_view(from);
             if (dst_hv && src_hv) {
@@ -4646,6 +4651,7 @@ size_t Engine::metal_shrink_cache(size_t target_bytes) {
         } else if (k < l.size() && more(x, l[k])) {
             Layer& Ly = layers_[(size_t) l[k].il];
             uint8_t*& to = Ly.slot[(size_t) l[k].e];
+            metal_detail::metal_dense_i8_wcache_invalidate_range(to, sb);
             void* dst_hv = gpu::host_view(to);
             void* src_hv = gpu::host_view(from);
             if (dst_hv && src_hv) {
@@ -4681,6 +4687,9 @@ size_t Engine::metal_shrink_cache(size_t target_bytes) {
     size_t freed_bytes = 0;
     for (const MetalExpertSlab& slab : retired) {
         if (!slab.base) continue;
+        if (slab.capacity > 0) {
+            metal_detail::metal_dense_i8_wcache_invalidate_range(slab.base, slab.capacity);
+        }
         const auto it = std::find(dev_allocs_.begin(), dev_allocs_.end(), (void*) slab.base);
         if (it != dev_allocs_.end()) dev_allocs_.erase(it);
         untrack_dev_alloc(slab.base);
@@ -5244,6 +5253,7 @@ size_t Engine::release_metal_temp_stage() {
     const auto it = std::find(dev_allocs_.begin(), dev_allocs_.end(), ptr);
     if (it != dev_allocs_.end()) dev_allocs_.erase(it);
     untrack_dev_alloc(ptr);
+    if (freed > 0) metal_detail::metal_dense_i8_wcache_invalidate_range(ptr, freed);
     stage_ = nullptr;
     metal_stage_temp_released_ = true;
     ck(cudaFree(ptr), "releasing Metal temp stage buffer");
@@ -5417,6 +5427,7 @@ int Engine::metal_end_read_reseed() {
             }
             if (!ok) continue;
             if (sb > used_b) std::memset(tmp + used_b, 0, sb - used_b);
+            metal_detail::metal_dense_i8_wcache_invalidate_range(dst_slot, sb);
             std::memcpy(dst_hv, tmp, sb);
             pair_ok[k] = 1;
         }
@@ -5522,6 +5533,7 @@ int Engine::metal_end_read_reseed() {
         }
         if (!ok) continue;
         if (sb > used_b) std::memset(fallback_tmp + used_b, 0, sb - used_b);
+        metal_detail::metal_dense_i8_wcache_invalidate_range(dst_slot, sb);
         h2d(dst_slot, fallback_tmp, sb);
         used_async_h2d = true;
         sync_st("metal end_read reseed h2d");
@@ -14639,6 +14651,9 @@ void Engine::follow_loop() {
             err = cudaMemcpyAsync(spare, s->slot, L.slot_bytes, cudaMemcpyDeviceToHost, cs(swap_st_));
         }
         if (err == cudaSuccess && mirrored) {
+#if defined(STRATA_GPU_METAL)
+            metal_detail::metal_dense_i8_wcache_invalidate_range(s->slot, gu2 + L.d_bytes);
+#endif
             err = cudaMemcpyAsync(s->slot, mirrored, gu2 + L.d_bytes, cudaMemcpyHostToDevice, cs(swap_st_));
             if (err == cudaSuccess) {
                 swap_htod_bytes_.fetch_add((int64_t) (gu2 + L.d_bytes), std::memory_order_relaxed);
@@ -14661,6 +14676,9 @@ void Engine::follow_loop() {
                 }
                 get(h + gu2, L.exp_down + e * L.d_bytes, L.d_bytes);
             }
+#if defined(STRATA_GPU_METAL)
+            metal_detail::metal_dense_i8_wcache_invalidate_range(s->slot, gu2 + L.d_bytes);
+#endif
             err = cudaMemcpyAsync(s->slot, h, gu2 + L.d_bytes, cudaMemcpyHostToDevice, cs(swap_st_));
             if (err == cudaSuccess) {
                 swap_htod_bytes_.fetch_add((int64_t) (gu2 + L.d_bytes), std::memory_order_relaxed);
@@ -27314,6 +27332,9 @@ void Engine::moe_rows_agg(Layer& L, int il, int n, int next_moe_il, int mid_toke
             gp.stream = st_;
             gu_i8_done = metal_detail::metal_moe_i8_gu(gp);
         }
+#if defined(STRATA_GPU_METAL)
+        metal_detail::ScopedSuppressPersistentWCache suppress_wcache;
+#endif
         bool mpp_tg_done = false;
         if (!gu_i8_done) {
             gather_half(agg_d_xq_, d_sub_tok, sub_mq, n_embd_, sub_rows, n, st_);
