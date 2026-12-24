@@ -17337,8 +17337,9 @@ void Engine::load(const Options& o) {
             const int partial_cap_env = (opt_.partial_window == 0)
                 ? parse_metal_partial_auto_window_env(std::getenv("STRATA_METAL_PARTIAL_AUTO_WINDOW"))
                 : 0;
-            const int next_w = metal_auto_window(opt_.window, has_recurrent, true, auto_window,
-                                                 partial_cap_env > 0 ? partial_cap_env : 2);
+            const int resolved_cap = resolve_metal_partial_auto_window_cap(
+                partial_cap_env, metal_detail::hw_topo().is_apple10, /*partial_cache=*/true);
+            const int next_w = metal_auto_window(opt_.window, has_recurrent, true, auto_window, resolved_cap);
             const int wide_w = partial_window(opt_.window, next_w, snaps_spread(), opt_.partial_window, kSnapPlaces);
             if (wide_w != next_w) {
                 opt_.window = wide_w;
@@ -17349,10 +17350,18 @@ void Engine::load(const Options& o) {
                              opt_.window);
             } else if (partial_cap_env > 0) {
                 opt_.window = next_w;
-                std::fprintf(stderr,
-                             "strata-poly: partial-cache Metal unified memory: auto --window %d "
-                             "(STRATA_METAL_PARTIAL_AUTO_WINDOW=%d; override with --window N or STRATA_AUTO_WINDOW=0)\n",
-                             opt_.window, partial_cap_env);
+                if (partial_cap_env > resolved_cap) {
+                    std::fprintf(stderr,
+                                 "strata-poly: partial-cache Metal unified memory: auto --window %d "
+                                 "(STRATA_METAL_PARTIAL_AUTO_WINDOW=%d clamped to %d on Apple9 partial-cache; "
+                                 "override with --window N or STRATA_AUTO_WINDOW=0)\n",
+                                 opt_.window, partial_cap_env, resolved_cap);
+                } else {
+                    std::fprintf(stderr,
+                                 "strata-poly: partial-cache Metal unified memory: auto --window %d "
+                                 "(STRATA_METAL_PARTIAL_AUTO_WINDOW=%d; override with --window N or STRATA_AUTO_WINDOW=0)\n",
+                                 opt_.window, partial_cap_env);
+                }
             } else if (next_w != opt_.window) {
                 opt_.window = next_w;
                 std::fprintf(stderr,
