@@ -23115,6 +23115,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_BF16_GEMV_WIDE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/basic.cpp",
+     "line": 133,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Multi-row weight-reuse poly_gemv_v4_mr4/mr8 kernels for BF16/F32 GEMV when rows >= 16, group == no, ni % 4 == 0, ni >= 256 (default OFF; =1 enables; selects mr8 when tgs_mr8 >= 256, else mr4).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_CLASS_WASTE",
    "backends": [
     "metal"
