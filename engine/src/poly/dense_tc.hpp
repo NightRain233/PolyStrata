@@ -89,7 +89,9 @@ public:
                              int n_seg, int n_in, const float* x, int n, void* stream);
 
     /// A dense matrix of the model (at upload): reserve() sizes the scratch from the ones DenseTc may take.
-    void note(int ggml_type, int n_in, int n_out) noexcept;
+    /// Set `can_repack_q8_planes` to false for Q8_0 matrices that are never repacked to q8_planes (e.g. output.weight)
+    /// so note() records activation width (`note_q8_in_`) without inflating transposed-scale scratch (`note_q8_sc_`).
+    void note(int ggml_type, int n_in, int n_out, bool can_repack_q8_planes = true) noexcept;
 
     /// Allocates the scratch for prompt batches of up to `max_rows` rows of the noted matrices and keeps it: called
     /// at load, before the expert cache takes the card.  Allocated lazily in each read, the scratch must find VRAM

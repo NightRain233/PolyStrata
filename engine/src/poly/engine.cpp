@@ -42,6 +42,7 @@
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 #include "dense_q8_requant.hpp"
 #include "dense_tc.hpp"
+#include "dense_tc_note_policy.hpp"
 #include "hc_fp8.hpp"
 #include "moe_mxfp8.hpp"
 #include "pinned_upload.hpp"
@@ -10087,7 +10088,17 @@ Dev Engine::upload(const TensorInfo* t, const std::string& name, int64_t n_in, i
 #endif
     if (dense_ && d.type != kTypeF32 && d.type != kTypeBF16 && !is_custom_mat) mats_.push_back(d);   // (the second pass's)
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-    if (dense_ && dense_tc_) dense_tc_->note((int) d.type, (int) d.n_in, (int) d.n_out);
+    if (dense_ && dense_tc_) {
+        const bool output_wide =
+            output_can_run_wide_dense_tc(opt_.all_logits, opt_.window, opt_.batch, DenseTc::min_rows());
+        const DenseTcNoteAction act = classify_dense_tc_note(
+            name, (int) d.type, output_wide, dense_tc_skip_output_note_enabled());
+        if (act == DenseTcNoteAction::kNoteFull) {
+            dense_tc_->note((int) d.type, (int) d.n_in, (int) d.n_out, /*can_repack_q8_planes=*/true);
+        } else if (act == DenseTcNoteAction::kNoteQ8ActOnly) {
+            dense_tc_->note((int) d.type, (int) d.n_in, (int) d.n_out, /*can_repack_q8_planes=*/false);
+        }
+    }
 #endif
     return d;
 }
