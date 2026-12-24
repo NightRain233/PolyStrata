@@ -13,6 +13,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+#include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #endif
 
@@ -271,6 +272,64 @@ quantize_act_f32_kernel(const float* x, uint8_t* codes, float* scales, int rows,
     }
 }
 
+// ---- Kernel 1b: Row-scaled FP8 E4M3 -> contiguous BF16 dequantizer ------------------------------------------------
+
+__device__ __forceinline__ uint16_t f32_to_bf16_rn(float f) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    const __nv_bfloat16 b = __float2bfloat16_rn(f);
+    return *reinterpret_cast<const uint16_t*>(&b);
+#else
+    uint32_t u = __float_as_uint(f);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
+#endif
+}
+
+__device__ __forceinline__ uint32_t e4m3x2_scale_to_bf16x2(uint16_t codes2, float scale) {
+    const __half2_raw hr = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(codes2), __NV_E4M3);
+    const __half2 h2 = *reinterpret_cast<const __half2*>(&hr);
+    const float2 f2 = __half22float2(h2);
+    const float a = f2.x * scale;
+    const float b = f2.y * scale;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    const __nv_bfloat162 bf2 = __floats2bfloat162_rn(a, b);
+    return *reinterpret_cast<const uint32_t*>(&bf2);
+#else
+    return static_cast<uint32_t>(f32_to_bf16_rn(a)) | (static_cast<uint32_t>(f32_to_bf16_rn(b)) << 16);
+#endif
+}
+
+__global__ void __launch_bounds__(256)
+hc_fp8_dequant_bf16_vec8_kernel(const uint8_t* __restrict__ w_codes, const float* __restrict__ w_scales,
+                                uint16_t* __restrict__ dst_bf16, int n_out, int vec_per_row) {
+    const size_t total = static_cast<size_t>(n_out) * static_cast<size_t>(vec_per_row);
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const size_t row = idx / static_cast<size_t>(vec_per_row);
+    const float scale = __ldg(w_scales + row);
+    const uint2 packed = reinterpret_cast<const uint2*>(w_codes)[idx];
+    uint4 out;
+    out.x = e4m3x2_scale_to_bf16x2(static_cast<uint16_t>(packed.x & 0xFFFFu), scale);
+    out.y = e4m3x2_scale_to_bf16x2(static_cast<uint16_t>(packed.x >> 16), scale);
+    out.z = e4m3x2_scale_to_bf16x2(static_cast<uint16_t>(packed.y & 0xFFFFu), scale);
+    out.w = e4m3x2_scale_to_bf16x2(static_cast<uint16_t>(packed.y >> 16), scale);
+    reinterpret_cast<uint4*>(dst_bf16)[idx] = out;
+}
+
+__global__ void __launch_bounds__(256)
+hc_fp8_dequant_bf16_scalar_kernel(const uint8_t* __restrict__ w_codes, const float* __restrict__ w_scales,
+                                  uint16_t* __restrict__ dst_bf16, int n_out, int n_in) {
+    const size_t total = static_cast<size_t>(n_out) * static_cast<size_t>(n_in);
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const size_t row = idx / static_cast<size_t>(n_in);
+    const float scale = __ldg(w_scales + row);
+    const __half_raw hr = __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(w_codes[idx]), __NV_E4M3);
+    const float v = __half2float(*reinterpret_cast<const __half*>(&hr)) * scale;
+    dst_bf16[idx] = f32_to_bf16_rn(v);
+}
+
 // ---- Kernel 2: Fused Qwen4 HC residual-write + per-stream RMSNorm + E4M3 encode -----------------------------------
 
 template <bool WRITE_PREV>
@@ -278,6 +337,7 @@ __global__ void __launch_bounds__(256)
 hc_fp8_norm_encode_kernel(float* r_io, const float* block_out, const float* prev_inject,
                           const float* __restrict__ w_norm,
                           float* xn, uint8_t* act_codes, float* act_scales,
+                          float* out_inv,
                           int n_embd, int hc, int k_stride, int ng, float eps) {
     pdl_trigger();
     pdl_wait();
@@ -293,7 +353,7 @@ hc_fp8_norm_encode_kernel(float* r_io, const float* block_out, const float* prev
                            static_cast<size_t>(n_embd);
     const size_t w_off = static_cast<size_t>(c) * static_cast<size_t>(n_embd);
     float* r_row = r_io + row_off;
-    float* xn_row = xn + row_off;
+    float* xn_row = xn ? (xn + row_off) : nullptr;
     const float* wn = w_norm + w_off;
 
     float gw = 0.0f;
@@ -347,6 +407,9 @@ hc_fp8_norm_encode_kernel(float* r_io, const float* block_out, const float* prev
         }
         __syncthreads();
         const float inv = rsqrtf(part[0] / static_cast<float>(n_embd) + eps);
+        if (out_inv != nullptr && tid == 0) {
+            out_inv[b] = inv;
+        }
 
         const size_t code_row_off = static_cast<size_t>(t) * static_cast<size_t>(k_stride) +
                                     static_cast<size_t>(c) * static_cast<size_t>(n_embd);
@@ -359,7 +422,7 @@ hc_fp8_norm_encode_kernel(float* r_io, const float* block_out, const float* prev
             c0.y *= inv * w0.y;
             c0.z *= inv * w0.z;
             c0.w *= inv * w0.w;
-            *reinterpret_cast<float4*>(xn_row + d0) = c0;
+            if (xn_row != nullptr) *reinterpret_cast<float4*>(xn_row + d0) = c0;
             const float amax = warp_max(fmaxf(fmaxf(fabsf(c0.x), fabsf(c0.y)), fmaxf(fabsf(c0.z), fabsf(c0.w))));
             const float inv_s = (amax > 0.0f) ? (448.0f / amax) : 0.0f;
             *reinterpret_cast<uint32_t*>(act_codes + code_row_off + d0) = pack4_e4m3(c0.x, c0.y, c0.z, c0.w, inv_s);
@@ -371,7 +434,7 @@ hc_fp8_norm_encode_kernel(float* r_io, const float* block_out, const float* prev
             c1.y *= inv * w1.y;
             c1.z *= inv * w1.z;
             c1.w *= inv * w1.w;
-            *reinterpret_cast<float4*>(xn_row + d1) = c1;
+            if (xn_row != nullptr) *reinterpret_cast<float4*>(xn_row + d1) = c1;
             const float amax = warp_max(fmaxf(fmaxf(fabsf(c1.x), fabsf(c1.y)), fmaxf(fabsf(c1.z), fabsf(c1.w))));
             const float inv_s = (amax > 0.0f) ? (448.0f / amax) : 0.0f;
             *reinterpret_cast<uint32_t*>(act_codes + code_row_off + d1) = pack4_e4m3(c1.x, c1.y, c1.z, c1.w, inv_s);
@@ -400,11 +463,17 @@ hc_fp8_norm_encode_kernel(float* r_io, const float* block_out, const float* prev
     }
     __syncthreads();
     const float inv = rsqrtf(part[0] / static_cast<float>(n_embd) + eps);
-    for (int i = tid; i < n_embd; i += 256) {
-        xn_row[i] = r_row[i] * inv * __ldg(wn + i);
+    if (out_inv != nullptr && tid == 0) {
+        out_inv[b] = inv;
+    }
+    if (xn_row != nullptr) {
+        for (int i = tid; i < n_embd; i += 256) {
+            xn_row[i] = r_row[i] * inv * __ldg(wn + i);
+        }
     }
     // If n_embd is a multiple of 128 (e.g. n_embd > 2048), encode directly in 128-element chunks.
     if ((n_embd & 127) == 0) {
+        if (xn_row != nullptr) __syncthreads();
         const int g_per_stream = n_embd >> 7;
         const size_t code_row_off = static_cast<size_t>(t) * static_cast<size_t>(k_stride) +
                                     static_cast<size_t>(c) * static_cast<size_t>(n_embd);
@@ -412,7 +481,17 @@ hc_fp8_norm_encode_kernel(float* r_io, const float* block_out, const float* prev
                                      static_cast<size_t>(c) * static_cast<size_t>(g_per_stream);
         for (int g = warp; g < g_per_stream; g += 8) {
             const int d = (g << 7) + (lane << 2);
-            const float4 f = *reinterpret_cast<const float4*>(xn_row + d);
+            float4 f;
+            if (xn_row != nullptr) {
+                f = *reinterpret_cast<const float4*>(xn_row + d);
+            } else {
+                const float4 rv = *reinterpret_cast<const float4*>(r_row + d);
+                const float4 wv = *reinterpret_cast<const float4*>(wn + d);
+                f.x = rv.x * inv * wv.x;
+                f.y = rv.y * inv * wv.y;
+                f.z = rv.z * inv * wv.z;
+                f.w = rv.w * inv * wv.w;
+            }
             const float amax = warp_max(fmaxf(fmaxf(fabsf(f.x), fabsf(f.y)), fmaxf(fabsf(f.z), fabsf(f.w))));
             const float inv_s = (amax > 0.0f) ? (448.0f / amax) : 0.0f;
             *reinterpret_cast<uint32_t*>(act_codes + code_row_off + d) = pack4_e4m3(f.x, f.y, f.z, f.w, inv_s);
@@ -1311,6 +1390,8 @@ void warm() noexcept {
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
     if (!device_supported()) return;
     cudaFuncAttributes attr{};
+    (void) cudaFuncGetAttributes(&attr, hc_fp8_dequant_bf16_vec8_kernel);
+    (void) cudaFuncGetAttributes(&attr, hc_fp8_dequant_bf16_scalar_kernel);
     (void) cudaFuncGetAttributes(&attr, hc_fp8_gemm_64x128_kernel);
     (void) cudaFuncGetAttributes(&attr, hc_fp8_gemm_small_kernel<1>);
     (void) cudaFuncGetAttributes(&attr, hc_fp8_gemm_small_kernel<2>);
@@ -1338,6 +1419,31 @@ void quantize_act_f32(const float* x, void* act_buf, int rows, int cols, void* s
     const dim3 grid(static_cast<unsigned>(rows), static_cast<unsigned>((ng + 7) / 8));
     quantize_act_f32_kernel<<<grid, 256, 0, cs(stream)>>>(x, codes, scales, rows, cols, k_stride, ng);
     check_launch("quantize_act_f32");
+#endif
+}
+
+void dequant_bf16(const void* w_fp8, int n_out, int n_in, uint16_t* dst_bf16, void* stream) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
+    (void) w_fp8; (void) n_out; (void) n_in; (void) dst_bf16; (void) stream;
+    throw std::runtime_error("hc_fp8 is only supported on CUDA SM89+ GPUs");
+#else
+    if (n_out <= 0 || n_in <= 0 || !w_fp8 || !dst_bf16) return;
+    const uint8_t* w_codes = static_cast<const uint8_t*>(w_fp8);
+    const float* w_scales = weight_scales(w_fp8, n_out, n_in);
+    const bool vec8 = ((n_in & 7) == 0) &&
+                      ((reinterpret_cast<uintptr_t>(w_codes) & 7u) == 0u) &&
+                      ((reinterpret_cast<uintptr_t>(dst_bf16) & 15u) == 0u);
+    if (vec8) {
+        const int vec_per_row = n_in >> 3;
+        const size_t total = static_cast<size_t>(n_out) * static_cast<size_t>(vec_per_row);
+        const dim3 grid(static_cast<unsigned>((total + 255u) / 256u));
+        hc_fp8_dequant_bf16_vec8_kernel<<<grid, 256, 0, cs(stream)>>>(w_codes, w_scales, dst_bf16, n_out, vec_per_row);
+    } else {
+        const size_t total = static_cast<size_t>(n_out) * static_cast<size_t>(n_in);
+        const dim3 grid(static_cast<unsigned>((total + 255u) / 256u));
+        hc_fp8_dequant_bf16_scalar_kernel<<<grid, 256, 0, cs(stream)>>>(w_codes, w_scales, dst_bf16, n_out, n_in);
+    }
+    check_launch("dequant_bf16");
 #endif
 }
 
@@ -1377,13 +1483,17 @@ void gemm(const void* w_fp8, const float* x, void* act_buf, float* y, int n_in, 
 }
 
 void norm_encode(float* r_io, const float* block_out, const float* prev_inject, const float* w_norm,
-                 float* xn, void* act_buf, int n_embd, int hc, int rows, float eps, void* stream) {
+                 float* xn, void* act_buf, int n_embd, int hc, int rows, float eps, void* stream,
+                 float* out_inv) {
 #if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
     (void) r_io; (void) block_out; (void) prev_inject; (void) w_norm; (void) xn;
-    (void) act_buf; (void) n_embd; (void) hc; (void) rows; (void) eps; (void) stream;
+    (void) act_buf; (void) n_embd; (void) hc; (void) rows; (void) eps; (void) stream; (void) out_inv;
     throw std::runtime_error("hc_fp8 is only supported on CUDA SM89+ GPUs");
 #else
     if (rows <= 0 || hc <= 0 || n_embd <= 0) return;
+    if (xn == nullptr && (n_embd & 127) != 0) {
+        throw std::invalid_argument("hc_fp8 norm_encode requires xn != nullptr when n_embd % 128 != 0");
+    }
     const int n_in = hc * n_embd;
     const int k_stride = static_cast<int>(act_row_stride(n_in));
     const int ng = act_num_groups(n_in);
@@ -1393,10 +1503,12 @@ void norm_encode(float* r_io, const float* block_out, const float* prev_inject, 
     const bool write_prev = (block_out != nullptr && prev_inject != nullptr);
     if (write_prev) {
         launch_pdl(hc_fp8_norm_encode_kernel<true>, grid, dim3(256), 0, cs(stream),
-                   r_io, block_out, prev_inject, w_norm, xn, codes, scales, n_embd, hc, k_stride, ng, eps);
+                   r_io, block_out, prev_inject, w_norm, xn, codes, scales, out_inv,
+                   n_embd, hc, k_stride, ng, eps);
     } else {
         launch_pdl(hc_fp8_norm_encode_kernel<false>, grid, dim3(256), 0, cs(stream),
-                   r_io, block_out, prev_inject, w_norm, xn, codes, scales, n_embd, hc, k_stride, ng, eps);
+                   r_io, block_out, prev_inject, w_norm, xn, codes, scales, out_inv,
+                   n_embd, hc, k_stride, ng, eps);
     }
     check_launch("norm_encode");
     // If n_embd is not a multiple of 128 (small synthetic test shapes), run standalone encoder on xn.

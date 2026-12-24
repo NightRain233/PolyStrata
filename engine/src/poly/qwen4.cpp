@@ -24,6 +24,7 @@
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 #include "dense_tc.hpp"
 #include "hc_fp8.hpp"
+#include "hc_fp8_gr_opt_policy.hpp"
 #include "moe_grouped.hpp"
 #include "prefill_q8_gemm.hpp"
 #include "qwen4_gr_fused.hpp"
@@ -1350,13 +1351,27 @@ Qwen4::GrWeights Qwen4::load_gr(int il, const char* prefix, bool need_inject) {
     GrWeights w{};
     const Want hc_want = hc_fp8_active() ? kHcFp8 : dense_mat;
     w.norm = load_hc_norm(get_t("_norm.weight"), full_name("_norm.weight"));
-    if (need_inject && get_t("_down_inject.weight")) {
-        w.down_inject = upload(get_t("_down_inject.weight"), full_name("_down_inject.weight"),
+    const TensorInfo* t_merged = need_inject ? get_t("_down_inject.weight") : nullptr;
+    if (t_merged) {
+        w.down_inject = upload(t_merged, full_name("_down_inject.weight"),
                                hc_dim_, hc_lr_ + hc_, hc_want);
     } else {
-        w.down = upload(get_t("_down.weight"), full_name("_down.weight"), hc_dim_, hc_lr_, hc_want);
-        if (need_inject)
-            w.inject = upload(get_t("_inject.weight"), full_name("_inject.weight"), hc_dim_, hc_, hc_want);
+        const TensorInfo* t_down = get_t("_down.weight");
+        const TensorInfo* t_inject = need_inject ? get_t("_inject.weight") : nullptr;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        if (hc_fp8_can_merge_down_inject(hc_fp8_gr_opt_enabled(), hc_fp8_active(), need_inject,
+                                         t_merged != nullptr, t_down != nullptr, t_inject != nullptr,
+                                         t_down ? t_down->type : 0u, t_inject ? t_inject->type : 0u, hc_dim_) &&
+            global_scale(*t_down) == 1.0f && global_scale(*t_inject) == 1.0f) {
+            w.down_inject = upload_hc_fp8_pair(t_down, full_name("_down.weight"), hc_lr_,
+                                               t_inject, full_name("_inject.weight"), hc_, hc_dim_);
+        } else
+#endif
+        {
+            w.down = upload(t_down, full_name("_down.weight"), hc_dim_, hc_lr_, hc_want);
+            if (need_inject)
+                w.inject = upload(t_inject, full_name("_inject.weight"), hc_dim_, hc_, hc_want);
+        }
     }
     w.up = upload(get_t("_up.weight"), full_name("_up.weight"), hc_lr_, hc_dim_, hc_want);
     return w;
@@ -3666,10 +3681,14 @@ void Qwen4::assign_scratch() {
     gr_lo_inj_ = fbuf(n * (size_t) (hc_lr_ + hc_));
     gr_lo_ = fbuf(n * (size_t) hc_lr_);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
-    if (hc_up_fused_switch()) {   // gr_up_fused()'s, only when it can run
+    if (hc_up_fused_switch() || (hc_fp8_active() && hc_fp8_gr_opt_enabled() && buf_rows_ >= kStageRows)) {   // gr_up_fused()'s, only when it can run
         gr_inv_ = fbuf(n * (size_t) hc_);
         gr_lob_ = reinterpret_cast<uint16_t*>(fbuf((n * (size_t) hc_lr_ + 1) / 2));
         gr_wup_ = reinterpret_cast<uint16_t*>(fbuf(((size_t) hc_dim_ * (size_t) hc_lr_ + 1) / 2));
+    } else {
+        gr_inv_ = nullptr;
+        gr_lob_ = nullptr;
+        gr_wup_ = nullptr;
     }
 #endif
     gr_inj_attn_ = fbuf(n * (size_t) hc_);
@@ -4549,9 +4568,11 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
 // (rows x hc x n_embd) is never written or read back.  The up matrix is dequantized to BF16 for the call.
 bool Qwen4::gr_up_fusable(const GrWeights& w, int n) const {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
-    return hc_up_fused_switch() && n >= kStageRows && hc_ == 4 && gr_inv_ && gr_lob_ && gr_wup_ && w.norm.p && w.up.p &&
-           w.up.scale == 1.0f && w.up.n_in == hc_lr_ && w.up.n_out == hc_dim_ &&
-           strata::kernels::dequant_bf16_supported((int) w.up.type);
+    const bool fp8_up_opt = hc_fp8_active() && hc_fp8_gr_opt_enabled() && w.up.type == hc_fp8::kTypeHcFp8;
+    const bool fused_up_on = fp8_up_opt ||
+                             (hc_up_fused_switch() && strata::kernels::dequant_bf16_supported((int) w.up.type));
+    return fused_up_on && n >= kStageRows && hc_ == 4 && gr_inv_ && gr_lob_ && gr_wup_ && w.norm.p && w.up.p &&
+           w.up.scale == 1.0f && w.up.n_in == hc_lr_ && w.up.n_out == hc_dim_;
 #else
     (void) w; (void) n;
     return false;
@@ -4561,7 +4582,11 @@ bool Qwen4::gr_up_fusable(const GrWeights& w, int n) const {
 bool Qwen4::gr_up_fused(const GrWeights& w, const float* r, float* out_mixed, void* out_xq, int n, const float* rs,
                         const float* w_norm) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
-    strata::kernels::dequant_bf16((int) w.up.type, w.up.p, 0, hc_dim_, hc_lr_, gr_wup_, st_);
+    if (w.up.type == hc_fp8::kTypeHcFp8) {
+        hc_fp8::dequant_bf16(w.up.p, hc_dim_, hc_lr_, gr_wup_, st_);
+    } else {
+        strata::kernels::dequant_bf16((int) w.up.type, w.up.p, 0, hc_dim_, hc_lr_, gr_wup_, st_);
+    }
     return q4_gr_up_mean_tc(gr_lob_, gr_wup_, r, rs ? rs : gr_inv_, w_norm ? w_norm : fp(w.norm), out_mixed, out_xq, n,
                             n_embd_, hc_, hc_lr_, st_);
 #else
@@ -4644,10 +4669,22 @@ bool Qwen4::try_gr_hc_fp8(const GrWeights& w, float* r_io, const float* block_ou
     }
 
     // Prefill / wide path (n > 16, or split down+inject): fused norm_encode + 64x128 FP8 TC GEMM (2 CTAs/SM).
-    hc_fp8::norm_encode(r_io, block_out, prev_inj, fp(w.norm), gr_xn_, q8_, n_embd_, hc_, n, rms_eps_, st_);
+    const bool gr_opt = hc_fp8_gr_opt_enabled();
+    const bool up_fused_ok = gr_up_fusable(w, n);
+    const bool inj_needs_xn = !has_merged && w.inject.p && out_inj &&
+                              !(w.inject.type == hc_fp8::kTypeHcFp8 && w.inject.scale == 1.0f);
+    const auto a16 = [](const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u; };
+    const auto a8 = [](const void* p) { return (reinterpret_cast<uintptr_t>(p) & 7u) == 0u; };
+    const bool up_fused_direct =
+        gr_opt && up_fused_ok && !inj_needs_xn && (n_embd_ & 127) == 0 &&
+        a16(gr_lob_) && a16(gr_wup_) && a16(r_io) && a16(gr_inv_) &&
+        a8(fp(w.norm)) && a8(out_mixed) && ((reinterpret_cast<uintptr_t>(out_xq) & 3u) == 0u);
+    const bool up_fused = up_fused_direct || (gr_one_rs_ != nullptr && up_fused_ok);
+    hc_fp8::norm_encode(r_io, block_out, prev_inj, fp(w.norm),
+                        up_fused_direct ? nullptr : gr_xn_, q8_, n_embd_, hc_, n, rms_eps_, st_,
+                        up_fused_direct ? gr_inv_ : nullptr);
     const bool q_up = mat_uses_q8_1(w.up, n) && (hc_lr_ % 32 == 0);
     void* lo_xq = q_up ? q8_ : nullptr;
-    const bool up_fused = gr_one_rs_ && gr_up_fusable(w, n);
     if (has_merged) {
         hc_fp8::gemm_encoded(wd.p, q8_, gr_lo_inj_, hc_dim_, hc_lr_ + hc_, n, st_);
         q4_gr_split_silu_quant(gr_lo_inj_, gr_lo_, lo_xq, out_inj, hc_lr_, hc_, n, st_, up_fused ? gr_lob_ : nullptr);
@@ -4661,6 +4698,10 @@ bool Qwen4::try_gr_hc_fp8(const GrWeights& w, float* r_io, const float* block_ou
             }
         }
         q4_gr_silu_quant(gr_lo_, lo_xq, hc_lr_, hc_, n, st_, up_fused ? gr_lob_ : nullptr);
+    }
+    if (up_fused_direct) {
+        if (gr_up_fused(w, r_io, out_mixed, out_xq, n, gr_inv_, fp(w.norm))) return true;
+        throw std::logic_error("try_gr_hc_fp8: gr_up_fused failed after skipping gr_xn_");
     }
     if (up_fused && gr_up_fused(w, gr_xn_, out_mixed, out_xq, n, gr_one_rs_, gr_one_w_)) return true;
     lin(w.up, gr_lo_, gr_gate_, n, lo_xq);
