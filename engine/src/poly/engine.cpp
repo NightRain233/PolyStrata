@@ -7,6 +7,7 @@
 #include "cold_lut_cache.hpp"
 #include "basinkv.hpp"
 #include "device_pick.hpp"
+#include "nvfp4_swiglu_fuse_policy.hpp"
 #include "ple_global_prefetch.hpp"
 #include "q4k_quant.hpp"
 #include "sampler.hpp"
@@ -25830,6 +25831,8 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     // swiglu's rows quantized for down as they are made, where down takes them as int8 (the same numbers, and
     // neither the floats between the two kernels nor a launch: a 2,048-token batch of LFM2.5 writes and reads 50 MB)
     const bool fused = !gelu_ && situ_beta_ <= 0 && !guard && Mmq::int8(dt, ff);
+    const bool nvfp4_fuse_on = nvfp4_swiglu_fuse_enabled();
+    const bool nvfp4_down = nvfp4_fuse_on && !guard && Mmq::nvfp4(dt, ff);
     // A mixed layer multiplies gate and up apart, n_ff rows each, up's into the second half of a row: its rows
     // quantized for up's type too, since quantize() writes them for the matrix type they meet.
     const int64_t gu_rows = L.mixed() ? ff : ff2;
@@ -26131,6 +26134,10 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         if (rc > 0 && !swi) {
             if (fused) {
                 swiglu_clamp_i8_rows(gu_, mq2_, n_ff_exp_, rc, limit, st_, &es);
+            } else if (nvfp4_swiglu_fuse_eligible(nvfp4_fuse_on, nvfp4_down, n_ff_exp_, rc, gelu_, situ_beta_) &&
+                       Mmq::swiglu_nvfp4(gu_, mq2_, dt, n_ff_exp_, rc, limit, 1.0f, 1.0f, es.ids, es.gate, es.up,
+                                         st_)) {
+                // Fused SwiGLU + clamp -> NVFP4-x2 activation quantization directly into mq2_ (skips hx_ round-trip).
             } else {
                 bool act_half = false;
                 if (!guard) {
@@ -26470,6 +26477,10 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             if (er.ids) er.ids += r0;
             if (fused) {
                 swiglu_clamp_i8_rows(gu_ + (size_t) r0 * ff2, mq2_, n_ff_exp_, rows, limit, st_, &er);
+            } else if (nvfp4_swiglu_fuse_eligible(nvfp4_fuse_on, nvfp4_down, n_ff_exp_, rows, gelu_, situ_beta_) &&
+                       Mmq::swiglu_nvfp4(gu_ + (size_t) r0 * ff2, mq2_, dt, n_ff_exp_, rows, limit, 1.0f, 1.0f,
+                                         er.ids, er.gate, er.up, st_)) {
+                // Fused SwiGLU + clamp -> NVFP4-x2 activation quantization directly into mq2_ (skips hx_ round-trip).
             } else {
                 bool act_half = false;
                 if (!guard) {
