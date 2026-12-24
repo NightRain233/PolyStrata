@@ -47,6 +47,7 @@ namespace {
 
 std::atomic<int> g_q8_tc_override{-1};
 std::atomic<int> g_q8_planes_override{-1};
+std::atomic<int> g_q8p_wide_tc_override{-1};
 std::atomic<int> g_tile_hint{0};
 
 inline size_t scale_off(int64_t rows, int64_t cols) noexcept {
@@ -137,6 +138,20 @@ bool q8_planes_enabled() noexcept {
 }
 
 void q8_planes_override(int mode) noexcept { g_q8_planes_override.store(mode, std::memory_order_relaxed); }
+
+bool q8p_wide_tc_enabled() noexcept {
+    if (!q8_tc_device_supported()) return false;
+    const int ov = g_q8p_wide_tc_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov > 0;
+    static const bool env_on = []() {
+        const char* v = std::getenv("STRATA_POLY_Q8P_WIDE_TC");
+        // Default OFF: opt-in wide COLS=32/64 q8_planes INT8 TC decode (=1 on CUDA SM80+).
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    return env_on;
+}
+
+void q8p_wide_tc_override(int mode) noexcept { g_q8p_wide_tc_override.store(mode, std::memory_order_relaxed); }
 
 void set_tile_hint(TileHint hint) noexcept { g_tile_hint.store(static_cast<int>(hint), std::memory_order_relaxed); }
 
@@ -240,6 +255,7 @@ bool gemm_q8_0(const void*, int64_t, int64_t, const void*, int64_t, float*, int6
     return false;
 }
 void warm_mmvq() noexcept {}
+void warmup_wide_tc(int) noexcept {}
 void mmvq_multi(const DecodeMat*, int, const void*, int, int, void*) {
     throw std::runtime_error("prefill_q8 mmvq_multi: CUDA required");
 }
@@ -253,6 +269,8 @@ bool mmvq_swiglu_q8_1(const void*, float, const void*, float, const void*, void*
 #else
 
 namespace {
+
+std::atomic<bool> g_q8p_wide_warmed[64];
 
 constexpr int BK = 128;
 constexpr int ST = 2;
@@ -1208,19 +1226,21 @@ __global__ void unpack_planes_to_q8_0_kernel(const uint8_t* __restrict__ src, in
 }
 
 template <typename Fn>
-bool opt_in_smem_once(int dev, std::atomic<bool> (&done)[64], Fn kernel, int bytes) noexcept {
-    if (done[dev].load(std::memory_order_acquire)) return true;
+bool opt_in_smem_once(int dev, std::atomic<int8_t> (&state)[64], Fn kernel, int bytes) noexcept {
+    const int8_t cur = state[dev].load(std::memory_order_acquire);
+    if (cur != 0) return cur > 0;
     // Always opt in above 32 KiB: Blackwell (sm_120) reserves 1 KiB SMEM/CTA plus static __shared__,
     // so 48,768 B dynamic SMEM (<= 48 KiB) still fails cudaErrorInvalidValue without opt-in!
     if (bytes > 32 * 1024) {
         if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) != cudaSuccess) {
             (void) cudaGetLastError();
+            state[dev].store(-1, std::memory_order_release);
             return false;
         }
     }
     cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     (void) cudaGetLastError();
-    done[dev].store(true, std::memory_order_release);
+    state[dev].store(1, std::memory_order_release);
     return true;
 }
 
@@ -1335,6 +1355,19 @@ bool repack_q8_0_to_planes_inplace(void* buf, int64_t rows, int64_t cols,
     if (!buf || !temp_buf || rows <= 0 || cols <= 0 || (cols & 31) != 0) return false;
     const size_t bytes = q8_planes_bytes(rows, cols);
     if (temp_bytes < bytes) return false;
+    if (q8p_wide_tc_enabled()) {
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+        } else if (dev >= 0 && dev < 64 && !g_q8p_wide_warmed[dev].load(std::memory_order_acquire)) {
+            cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(cs(stream), &cap) != cudaSuccess) {
+                (void) cudaGetLastError();
+            } else if (cap == cudaStreamCaptureStatusNone) {
+                warmup_wide_tc(dev);
+            }
+        }
+    }
     repack_q8_0_to_planes(buf, rows, cols, temp_buf, stream);
     const cudaError_t e = cudaMemcpyAsync(buf, temp_buf, bytes, cudaMemcpyDeviceToDevice, cs(stream));
     if (e != cudaSuccess) {
@@ -1377,7 +1410,7 @@ bool gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
 
 #if defined(STRATA_PREFILL_Q8_HAVE_TMA_HDR)
     if (use_128 && all_tma_ok && caps.max_smem_optin >= tma_smem_bytes<128, 128>()) {
-        static std::atomic<bool> tma_done[64];
+        static std::atomic<int8_t> tma_done[64];
         TmaArgs tp{};
         bool tma_ok = make_tmap(&tp.tm[0], act, rows, w_cols, 128);
         int tiles = 0;
@@ -1430,12 +1463,12 @@ bool gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     const unsigned grid = static_cast<unsigned>(p.tok_tiles * p.total_tiles);
 
     if (use_128) {
-        static std::atomic<bool> done128[64];
+        static std::atomic<int8_t> done128[64];
         if (!opt_in_smem_once(dev, done128, gemm_cpasync_kernel<128, 128, 0>, cp_smem_bytes<128, 128, 0>()))
             return false;
         gemm_cpasync_kernel<128, 128, 0><<<grid, 512, cp_smem_bytes<128, 128, 0>(), cs(stream)>>>(p);
     } else {
-        static std::atomic<bool> done64[64];
+        static std::atomic<int8_t> done64[64];
         if (!opt_in_smem_once(dev, done64, gemm_cpasync_kernel<64, 64, 0>, cp_smem_bytes<64, 64, 0>()))
             return false;
         gemm_cpasync_kernel<64, 64, 0><<<grid, 128, cp_smem_bytes<64, 64, 0>(), cs(stream)>>>(p);
@@ -1500,18 +1533,18 @@ bool gemm_q8_0_segmented(const Q80Segment* seg, int nseg, int64_t w_cols, const 
 
     if (all_aligned16) {
         if (use_128) {
-            static std::atomic<bool> done128[64];
+            static std::atomic<int8_t> done128[64];
             if (!opt_in_smem_once(dev, done128, gemm_cpasync_kernel<128, 128, 1>, cp_smem_bytes<128, 128, 1>()))
                 return false;
             gemm_cpasync_kernel<128, 128, 1><<<grid, 512, cp_smem_bytes<128, 128, 1>(), cs(stream)>>>(p);
         } else {
-            static std::atomic<bool> done64[64];
+            static std::atomic<int8_t> done64[64];
             if (!opt_in_smem_once(dev, done64, gemm_cpasync_kernel<64, 64, 1>, cp_smem_bytes<64, 64, 1>()))
                 return false;
             gemm_cpasync_kernel<64, 64, 1><<<grid, 128, cp_smem_bytes<64, 64, 1>(), cs(stream)>>>(p);
         }
     } else {
-        static std::atomic<bool> done64e[64];
+        static std::atomic<int8_t> done64e[64];
         if (!opt_in_smem_once(dev, done64e, gemm_cpasync_kernel<64, 64, 2>, cp_smem_bytes<64, 64, 2>()))
             return false;
         gemm_cpasync_kernel<64, 64, 2><<<grid, 128, cp_smem_bytes<64, 64, 2>(), cs(stream)>>>(p);
@@ -1591,7 +1624,10 @@ template <int N> __device__ __forceinline__ void qc_wait() { asm volatile("cp.as
 #endif
 
 constexpr int kQcStride = 144;
-template <int CT, int CG> constexpr int kQcStages = 8;
+// Stages per pipeline slot: keep 8 stages for COLS=8/16 (byte-identical baseline), 4 stages for COLS=32
+// (38,912 B SMEM), and 3 stages for COLS=64 (43,776 B SMEM) so wide tiles fit <= 48 KiB dynamic SMEM.
+template <int CT, int CG>
+constexpr int kQcStages = (CT * CG <= 2) ? 8 : ((CT * CG <= 4) ? 4 : 3);
 template <int CT, int CG, int RW> constexpr int kQcStageBytes = (8 * CT * CG + 16 * RW) * kQcStride + 16 * RW * 8;
 template <int CT, int CG, int RW>
 constexpr int kQcSmemBytes = kQcStages<CT, CG> * kQcStageBytes<CT, CG, RW> + 4 * (8 * CT * CG + 16 * RW) * 4;
@@ -1652,8 +1688,9 @@ q8p_multi_gemv_kernel(Q8PMats m, const Q81Block* x, int n_in) {
     }
 }
 
-// ncols = 4..8 (CT=1) or 9..16 (CT=2): SM80+ INT8 Tensor Core m16n8k32 with 8-stage cp.async pipeline,
-// exact 4-chain accumulation order bit-for-bit identical to q8p_multi_gemv_kernel.
+// ncols = 4..8 (CT=1,CG=1), 9..16 (CT=2,CG=1), or opt-in wide 17..32 (CT=2,CG=2,NS=4) / 33..64 (CT=2,CG=4,NS=3):
+// SM80+ INT8 Tensor Core m16n8k32 with cp.async pipeline and exact 4-chain accumulation order bit-for-bit
+// identical to q8p_multi_gemv_kernel.
 template <int CT, int CG, int RW, int MT>
 __global__ void __launch_bounds__(32 * CG * RW / MT)
 q8p_multi_tc_kernel(Q8PMats m, const Q81Block* x, int n_in, int ncols) {
@@ -1675,6 +1712,7 @@ q8p_multi_tc_kernel(Q8PMats m, const Q81Block* x, int n_in, int ncols) {
     const int nb = n_in >> 5, steps = nb >> 2;
     const int c0 = static_cast<int>(blockIdx.x) * COLS;
     const int nc = min(COLS, ncols - c0);
+    if (nc <= 0) return;
     const int row0 = pk.bx * ROWS;
     const uint8_t* xb = reinterpret_cast<const uint8_t*>(x + static_cast<size_t>(c0) * nb);
 
@@ -1739,7 +1777,8 @@ q8p_multi_tc_kernel(Q8PMats m, const Q81Block* x, int n_in, int ncols) {
         const __half* scs = reinterpret_cast<const __half*>(sm + (COLS + ROWS) * kQcStride);
         for (int i = tid; i < 4 * COLS; i += NT) {
             const int c = i >> 2, kb = i & 3;
-            dxf[kb * COLS + c] = __low2float(*reinterpret_cast<const __half2*>(xs + c * kQcStride + kb * 36));
+            dxf[kb * COLS + c] =
+                (c < nc) ? __low2float(*reinterpret_cast<const __half2*>(xs + c * kQcStride + kb * 36)) : 0.0f;
         }
         for (int i = tid; i < 4 * ROWS; i += NT) dwf[i] = __half2float(scs[i]);
         __syncthreads();
@@ -1813,40 +1852,57 @@ q8p_multi_tc_kernel(Q8PMats m, const Q81Block* x, int n_in, int ncols) {
 #endif
 }
 
-std::atomic<bool> g_q8p_tc8_ready[64];
-std::atomic<bool> g_q8p_tc16_ready[64];
-std::atomic<bool> g_q8p_swi8_ready[64];
-std::atomic<bool> g_q8p_swi16_ready[64];
+std::atomic<int8_t> g_q8p_tc8_ready[64];
+std::atomic<int8_t> g_q8p_tc16_ready[64];
+std::atomic<int8_t> g_q8p_tc32_ready[64];
+std::atomic<int8_t> g_q8p_tc64_ready[64];
+std::atomic<int8_t> g_q8p_swi8_ready[64];
+std::atomic<int8_t> g_q8p_swi16_ready[64];
+std::atomic<int8_t> g_q8p_swi32_ready[64];
+std::atomic<int8_t> g_q8p_swi64_ready[64];
 
-constexpr int kSwiStages = 4;
-template <int CT>
-constexpr int kSwiStageBytes = (8 * CT + 64) * kQcStride + 64 * 8;
-template <int CT>
-constexpr int kSwiSmemBytes = kSwiStages * kSwiStageBytes<CT> + 4 * (8 * CT + 64) * 4;
+template <int CT, int CG>
+constexpr int kSwiStages = (CG == 1) ? 4 : 3;
+template <int CT, int CG>
+constexpr int kSwiStageBytes = (8 * CT * CG + 64) * kQcStride + 64 * 8;
+template <int CT, int CG>
+constexpr int kSwiSmemBytes = kSwiStages<CT, CG> * kSwiStageBytes<CT, CG> + 4 * (8 * CT * CG + 64) * 4;
 
 // Fused Shared-Expert Gate+Up q8_planes INT8 Tensor Core GEMM + SwiGLU + clamp + Q8_1 quantization.
-// 4 warps (128 threads): warps 0..1 compute 32 rows of gate, warps 2..3 compute 32 rows of up, sharing
-// the same x_q8_1 activation tile in SMEM; epilogue writes Q8_1 blocks directly without g_/u_ HBM traffic.
-template <int CT>
-__global__ void __launch_bounds__(128)
+// 4 * CG warps (128 * CG threads): each col-group of 4 warps computes 32 rows of gate (2 warps) and 32 rows
+// of up (2 warps) over 8 * CT columns, sharing the same x_q8_1 activation tile in SMEM; epilogue writes Q8_1
+// blocks directly without g_/u_ HBM traffic.
+//   CG=1: COLS=8 (CT=1, NS=4, 44,672 B) / COLS=16 (CT=2, NS=4, 49,408 B) — 128 threads (baseline)
+//   CG=2: COLS=32 (CT=2, NS=3, 44,544 B) — 256 threads (opt-in wide TC)
+//   CG=4: COLS=64 (CT=2, NS=3, 58,880 B) — 512 threads (opt-in wide TC)
+template <int CT, int CG = 1>
+__global__ void __launch_bounds__(128 * CG)
 q8p_swiglu_q8_1_tc_kernel(const int8_t* __restrict__ gate_codes, const __half* __restrict__ gate_scales, float gate_osc,
                           const int8_t* __restrict__ up_codes, const __half* __restrict__ up_scales, float up_osc,
                           const Q81Block* __restrict__ x, Q81Block* __restrict__ out_q8,
                           int n_in, int n_out, int ncols, float clamp_limit) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    constexpr int NS = kSwiStages;
-    constexpr int COLS = 8 * CT;
-    constexpr int SB = kSwiStageBytes<CT>;
-    constexpr int NT = 128;
+    constexpr int NS = kSwiStages<CT, CG>;
+    constexpr int COLS = 8 * CT * CG;
+    constexpr int SB = kSwiStageBytes<CT, CG>;
+    constexpr int NT = 128 * CG;
+    constexpr int NW = 4 * CG;
+    constexpr int WPC = 512 / NT;
+    static_assert(512 % NT == 0, "512 weight chunks must divide NT evenly");
+    static_assert(kSwiSmemBytes<CT, CG> >= 2 * COLS * 32 * static_cast<int>(sizeof(float)),
+                  "epilogue SMEM must fit in sw_smem");
 
     extern __shared__ __align__(128) uint8_t sw_smem[];
     const int tid = static_cast<int>(threadIdx.x);
     const int wp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
-    const int mat_id = wp >> 1;  // 0 = gate, 1 = up
-    const int rt = wp & 1;       // 0 = rows 0..15, 1 = rows 16..31
+    const int wp_local = wp & 3;
+    const int mat_id = wp_local >> 1;  // 0 = gate, 1 = up
+    const int rt = wp_local & 1;       // 0 = rows 0..15, 1 = rows 16..31
+    const int ch = wp >> 2;            // 0 .. CG-1 col-group
     const int nb = n_in >> 5, steps = nb >> 2;
     const int c0 = static_cast<int>(blockIdx.x) * COLS;
     const int nc = min(COLS, ncols - c0);
+    if (nc <= 0) return;
     const int row0 = static_cast<int>(blockIdx.y) * 32;
     const uint8_t* xb = reinterpret_cast<const uint8_t*>(x + static_cast<size_t>(c0) * nb);
 
@@ -1880,7 +1936,7 @@ q8p_swiglu_q8_1_tc_kernel(const int8_t* __restrict__ gate_codes, const __half* _
             }
         } else {
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
+            for (int j = 0; j < WPC; ++j) {
                 const int i = tid + j * NT;  // 0..511 = 64 rows * 8 chunks of 16B
                 qc_cp16(sm + COLS * kQcStride + (i >> 3) * kQcStride + (i & 7) * 16,
                         s_wrow[i >> 3] + 128 * st + (i & 7) * 16);
@@ -1910,7 +1966,8 @@ q8p_swiglu_q8_1_tc_kernel(const int8_t* __restrict__ gate_codes, const __half* _
         const __half* scs = reinterpret_cast<const __half*>(sm + (COLS + 64) * kQcStride);
         for (int i = tid; i < 4 * COLS; i += NT) {
             const int c = i >> 2, kb = i & 3;
-            dxf[kb * COLS + c] = __low2float(*reinterpret_cast<const __half2*>(xs + c * kQcStride + kb * 36));
+            dxf[kb * COLS + c] =
+                (c < nc) ? __low2float(*reinterpret_cast<const __half2*>(xs + c * kQcStride + kb * 36)) : 0.0f;
         }
         for (int i = tid; i < 4 * 64; i += NT) dwf[i] = __half2float(scs[i]);
         __syncthreads();
@@ -1927,7 +1984,7 @@ q8p_swiglu_q8_1_tc_kernel(const int8_t* __restrict__ gate_codes, const __half* _
             const float db = float4_at(sgb, kb);
 #pragma unroll
             for (int ct = 0; ct < CT; ++ct) {
-                const int cb = 8 * ct;
+                const int cb = 8 * CT * ch + 8 * ct;
                 const uint8_t* xg = xs + (cb + g) * kQcStride + kb * 36 + 4 + 4 * t;
                 const uint32_t b0 = *reinterpret_cast<const uint32_t*>(xg);
                 const uint32_t b1 = *reinterpret_cast<const uint32_t*>(xg + 16);
@@ -1951,7 +2008,7 @@ q8p_swiglu_q8_1_tc_kernel(const int8_t* __restrict__ gate_codes, const __half* _
     qc_wait<0>();
     __syncthreads();
 
-    // Reuse sw_smem for epilogue SwiGLU + Q8_1 quantization (2 * COLS * 32 floats <= 4 KiB).
+    // Reuse sw_smem for epilogue SwiGLU + Q8_1 quantization (2 * COLS * 32 floats <= 16 KiB).
     float* const sg = reinterpret_cast<float*>(sw_smem);
     float* const su = sg + COLS * 32;
     float* const dst_buf = mat_id ? su : sg;
@@ -1961,7 +2018,7 @@ q8p_swiglu_q8_1_tc_kernel(const int8_t* __restrict__ gate_codes, const __half* _
 #pragma unroll
         for (int q = 0; q < 4; ++q) {
             const int lrow = 16 * rt + g + 8 * (q >> 1);
-            const int col = 8 * ct + 2 * t + (q & 1);
+            const int col = 8 * CT * ch + 8 * ct + 2 * t + (q & 1);
             if (col < nc) {
                 const float v = __fadd_rn(__fadd_rn(acc[0][ct][q], acc[1][ct][q]),
                                           __fadd_rn(acc[2][ct][q], acc[3][ct][q]));
@@ -1973,7 +2030,7 @@ q8p_swiglu_q8_1_tc_kernel(const int8_t* __restrict__ gate_codes, const __half* _
 
     const int n_blk_out = n_out >> 5;
     const int blk_idx = static_cast<int>(blockIdx.y);
-    for (int col = wp; col < nc; col += 4) {
+    for (int col = wp; col < nc; col += NW) {
         const float gv = fminf(sg[col * 32 + lane], clamp_limit);
         const float uv = fminf(fmaxf(su[col * 32 + lane], -clamp_limit), clamp_limit);
         const float h = gv / (1.0f + expf(-gv)) * uv;
@@ -1997,20 +2054,36 @@ q8p_swiglu_q8_1_tc_kernel(const int8_t* __restrict__ gate_codes, const __half* _
 #endif
 }
 
-bool ensure_q8p_tc_smem(int dev, bool wide16) noexcept {
+bool ensure_q8p_tc_smem(int dev, int cols_bucket) noexcept {
     if (dev < 0 || dev >= 64) return false;
-    if (wide16) {
+    switch (cols_bucket) {
+    case 8:
+        return opt_in_smem_once(dev, g_q8p_tc8_ready, q8p_multi_tc_kernel<1, 1, 2, 1>, kQcSmemBytes<1, 1, 2>);
+    case 16:
         return opt_in_smem_once(dev, g_q8p_tc16_ready, q8p_multi_tc_kernel<2, 1, 2, 1>, kQcSmemBytes<2, 1, 2>);
+    case 32:
+        return opt_in_smem_once(dev, g_q8p_tc32_ready, q8p_multi_tc_kernel<2, 2, 2, 1>, kQcSmemBytes<2, 2, 2>);
+    case 64:
+        return opt_in_smem_once(dev, g_q8p_tc64_ready, q8p_multi_tc_kernel<2, 4, 2, 1>, kQcSmemBytes<2, 4, 2>);
+    default:
+        return false;
     }
-    return opt_in_smem_once(dev, g_q8p_tc8_ready, q8p_multi_tc_kernel<1, 1, 2, 1>, kQcSmemBytes<1, 1, 2>);
 }
 
-bool ensure_q8p_swiglu_smem(int dev, bool wide16) noexcept {
+bool ensure_q8p_swiglu_smem(int dev, int cols_bucket) noexcept {
     if (dev < 0 || dev >= 64) return false;
-    if (wide16) {
-        return opt_in_smem_once(dev, g_q8p_swi16_ready, q8p_swiglu_q8_1_tc_kernel<2>, kSwiSmemBytes<2>);
+    switch (cols_bucket) {
+    case 8:
+        return opt_in_smem_once(dev, g_q8p_swi8_ready, q8p_swiglu_q8_1_tc_kernel<1, 1>, kSwiSmemBytes<1, 1>);
+    case 16:
+        return opt_in_smem_once(dev, g_q8p_swi16_ready, q8p_swiglu_q8_1_tc_kernel<2, 1>, kSwiSmemBytes<2, 1>);
+    case 32:
+        return opt_in_smem_once(dev, g_q8p_swi32_ready, q8p_swiglu_q8_1_tc_kernel<2, 2>, kSwiSmemBytes<2, 2>);
+    case 64:
+        return opt_in_smem_once(dev, g_q8p_swi64_ready, q8p_swiglu_q8_1_tc_kernel<2, 4>, kSwiSmemBytes<2, 4>);
+    default:
+        return false;
     }
-    return opt_in_smem_once(dev, g_q8p_swi8_ready, q8p_swiglu_q8_1_tc_kernel<1>, kSwiSmemBytes<1>);
 }
 
 }  // namespace
@@ -2019,10 +2092,50 @@ void warm_mmvq() noexcept {
     int dev = 0;
     DevCaps caps{};
     if (!get_dev_caps(dev, caps)) return;
-    (void) ensure_q8p_tc_smem(dev, false);
-    (void) ensure_q8p_tc_smem(dev, true);
-    (void) ensure_q8p_swiglu_smem(dev, false);
-    (void) ensure_q8p_swiglu_smem(dev, true);
+    (void) ensure_q8p_tc_smem(dev, 8);
+    (void) ensure_q8p_tc_smem(dev, 16);
+    (void) ensure_q8p_swiglu_smem(dev, 8);
+    (void) ensure_q8p_swiglu_smem(dev, 16);
+    if (q8p_wide_tc_enabled()) warmup_wide_tc(dev);
+}
+
+void warmup_wide_tc(int dev) noexcept {
+    if (dev < 0) {
+        if (cudaGetDevice(&dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return;
+        }
+    }
+    if (dev < 0 || dev >= 64) return;
+    int prev = dev;
+    bool restore = false;
+    if (cudaGetDevice(&prev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return;
+    }
+    if (prev != dev) {
+        if (cudaSetDevice(dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return;
+        }
+        restore = true;
+    }
+    int dchk = 0;
+    DevCaps caps{};
+    if (get_dev_caps(dchk, caps) && dchk == dev) {
+        (void) ensure_q8p_tc_smem(dev, 8);
+        (void) ensure_q8p_tc_smem(dev, 16);
+        (void) ensure_q8p_tc_smem(dev, 32);
+        (void) ensure_q8p_tc_smem(dev, 64);
+        (void) ensure_q8p_swiglu_smem(dev, 8);
+        (void) ensure_q8p_swiglu_smem(dev, 16);
+        (void) ensure_q8p_swiglu_smem(dev, 32);
+        (void) ensure_q8p_swiglu_smem(dev, 64);
+        g_q8p_wide_warmed[dev].store(true, std::memory_order_release);
+    }
+    if (restore && cudaSetDevice(prev) != cudaSuccess) {
+        (void) cudaGetLastError();
+    }
 }
 
 void mmvq_multi(const DecodeMat* mats, int n_mats, const void* x_q8_1, int n_in, int ncols, void* stream) {
@@ -2040,8 +2153,9 @@ void mmvq_multi(const DecodeMat* mats, int n_mats, const void* x_q8_1, int n_in,
     const Q81Block* xb = static_cast<const Q81Block*>(x_q8_1);
     const int nb = n_in >> 5;
 
-    // For ncols > 16 (or > 3 on pre-SM80), chunk seamlessly without allocating any scratch.
-    const int max_chunk = sm80 ? 16 : 3;
+    // Default path keeps max_chunk = 16 on SM80+ (3 on pre-SM80); opt-in STRATA_POLY_Q8P_WIDE_TC=1 lifts to 64.
+    const bool wide_tc = sm80 && q8p_wide_tc_enabled();
+    const int max_chunk = wide_tc ? 64 : (sm80 ? 16 : 3);
     if (ncols > max_chunk) {
         DecodeMat sub[kMaxDecodeMats];
         for (int c0 = 0; c0 < ncols; c0 += max_chunk) {
@@ -2082,6 +2196,18 @@ void mmvq_multi(const DecodeMat* mats, int n_mats, const void* x_q8_1, int n_in,
         pm.end[i] = total_cta;
     }
 
+    auto chunk_fallback = [&](int step) {
+        DecodeMat sub[kMaxDecodeMats];
+        for (int c0 = 0; c0 < ncols; c0 += step) {
+            const int nc = std::min(step, ncols - c0);
+            for (int i = 0; i < n_mats; ++i) {
+                sub[i] = mats[i];
+                sub[i].y = mats[i].y + static_cast<size_t>(c0) * static_cast<size_t>(mats[i].n_out);
+            }
+            mmvq_multi(sub, n_mats, xb + static_cast<size_t>(c0) * static_cast<size_t>(nb), n_in, nc, stream);
+        }
+    };
+
     if (ncols <= 3) {
         switch (ncols) {
         case 1:
@@ -2098,36 +2224,33 @@ void mmvq_multi(const DecodeMat* mats, int n_mats, const void* x_q8_1, int n_in,
             break;
         }
     } else if (ncols <= 8) {
-        if (!ensure_q8p_tc_smem(dev, false)) {
-            // Fallback to DP4A chunks if SMEM opt-in failed
-            DecodeMat sub[kMaxDecodeMats];
-            for (int c0 = 0; c0 < ncols; c0 += 3) {
-                const int nc = std::min(3, ncols - c0);
-                for (int i = 0; i < n_mats; ++i) {
-                    sub[i] = mats[i];
-                    sub[i].y = mats[i].y + static_cast<size_t>(c0) * static_cast<size_t>(mats[i].n_out);
-                }
-                mmvq_multi(sub, n_mats, xb + static_cast<size_t>(c0) * static_cast<size_t>(nb), n_in, nc, stream);
-            }
+        if (!ensure_q8p_tc_smem(dev, 8)) {
+            chunk_fallback(3);
             return;
         }
         strata::kernels::launch_pdl(q8p_multi_tc_kernel<1, 1, 2, 1>, dim3(1u, static_cast<unsigned>(total_cta)),
                                     dim3(64), kQcSmemBytes<1, 1, 2>, cs(stream), pm, xb, n_in, ncols);
-    } else {
-        if (!ensure_q8p_tc_smem(dev, true)) {
-            DecodeMat sub[kMaxDecodeMats];
-            for (int c0 = 0; c0 < ncols; c0 += 8) {
-                const int nc = std::min(8, ncols - c0);
-                for (int i = 0; i < n_mats; ++i) {
-                    sub[i] = mats[i];
-                    sub[i].y = mats[i].y + static_cast<size_t>(c0) * static_cast<size_t>(mats[i].n_out);
-                }
-                mmvq_multi(sub, n_mats, xb + static_cast<size_t>(c0) * static_cast<size_t>(nb), n_in, nc, stream);
-            }
+    } else if (ncols <= 16) {
+        if (!ensure_q8p_tc_smem(dev, 16)) {
+            chunk_fallback(8);
             return;
         }
         strata::kernels::launch_pdl(q8p_multi_tc_kernel<2, 1, 2, 1>, dim3(1u, static_cast<unsigned>(total_cta)),
                                     dim3(64), kQcSmemBytes<2, 1, 2>, cs(stream), pm, xb, n_in, ncols);
+    } else if (ncols <= 32) {
+        if (!ensure_q8p_tc_smem(dev, 32)) {
+            chunk_fallback(16);
+            return;
+        }
+        strata::kernels::launch_pdl(q8p_multi_tc_kernel<2, 2, 2, 1>, dim3(1u, static_cast<unsigned>(total_cta)),
+                                    dim3(128), kQcSmemBytes<2, 2, 2>, cs(stream), pm, xb, n_in, ncols);
+    } else {
+        if (!ensure_q8p_tc_smem(dev, 64)) {
+            chunk_fallback(32);
+            return;
+        }
+        strata::kernels::launch_pdl(q8p_multi_tc_kernel<2, 4, 2, 1>, dim3(1u, static_cast<unsigned>(total_cta)),
+                                    dim3(256), kQcSmemBytes<2, 4, 2>, cs(stream), pm, xb, n_in, ncols);
     }
     ck("mmvq_multi");
 }
@@ -2143,7 +2266,10 @@ bool mmvq_swiglu_q8_1(const void* gate_planes, float gate_scale,
                       const void* x_q8_1, void* out_q8_1,
                       int n_in, int n_out, int ncols, float clamp_limit, void* stream) {
     if (!gate_planes || !up_planes || !x_q8_1 || !out_q8_1) return false;
-    if (ncols <= 0 || ncols > 16 || n_in <= 0 || (n_in & 255) != 0 || n_out <= 0 || (n_out & 31) != 0) return false;
+    const bool wide_tc = q8p_wide_tc_enabled();
+    const int max_ncols = wide_tc ? 64 : 16;
+    if (ncols <= 0 || ncols > max_ncols || n_in <= 0 || (n_in & 255) != 0 || n_out <= 0 || (n_out & 31) != 0)
+        return false;
     if ((reinterpret_cast<uintptr_t>(x_q8_1) & 15u) != 0u) return false;
     int dev = 0;
     DevCaps caps{};
@@ -2158,15 +2284,33 @@ bool mmvq_swiglu_q8_1(const void* gate_planes, float gate_scale,
     const unsigned grid_y = static_cast<unsigned>(n_out >> 5);
 
     if (ncols <= 8) {
-        if (!ensure_q8p_swiglu_smem(dev, false)) return false;
-        strata::kernels::launch_pdl(q8p_swiglu_q8_1_tc_kernel<1>, dim3(1u, grid_y), dim3(128), kSwiSmemBytes<1>,
-                                    cs(stream), gc, gs, gate_scale, uc, us, up_scale, xb, ob, n_in, n_out, ncols,
-                                    clamp_limit);
+        if (!ensure_q8p_swiglu_smem(dev, 8)) return false;
+        strata::kernels::launch_pdl(q8p_swiglu_q8_1_tc_kernel<1, 1>, dim3(1u, grid_y), dim3(128),
+                                    kSwiSmemBytes<1, 1>, cs(stream), gc, gs, gate_scale, uc, us, up_scale, xb, ob,
+                                    n_in, n_out, ncols, clamp_limit);
+    } else if (ncols <= 16) {
+        if (!ensure_q8p_swiglu_smem(dev, 16)) return false;
+        strata::kernels::launch_pdl(q8p_swiglu_q8_1_tc_kernel<2, 1>, dim3(1u, grid_y), dim3(128),
+                                    kSwiSmemBytes<2, 1>, cs(stream), gc, gs, gate_scale, uc, us, up_scale, xb, ob,
+                                    n_in, n_out, ncols, clamp_limit);
+    } else if (ncols <= 32) {
+        if (!ensure_q8p_swiglu_smem(dev, 32)) return false;
+        strata::kernels::launch_pdl(q8p_swiglu_q8_1_tc_kernel<2, 2>, dim3(1u, grid_y), dim3(256),
+                                    kSwiSmemBytes<2, 2>, cs(stream), gc, gs, gate_scale, uc, us, up_scale, xb, ob,
+                                    n_in, n_out, ncols, clamp_limit);
     } else {
-        if (!ensure_q8p_swiglu_smem(dev, true)) return false;
-        strata::kernels::launch_pdl(q8p_swiglu_q8_1_tc_kernel<2>, dim3(1u, grid_y), dim3(128), kSwiSmemBytes<2>,
-                                    cs(stream), gc, gs, gate_scale, uc, us, up_scale, xb, ob, n_in, n_out, ncols,
-                                    clamp_limit);
+        if (ensure_q8p_swiglu_smem(dev, 64)) {
+            strata::kernels::launch_pdl(q8p_swiglu_q8_1_tc_kernel<2, 4>, dim3(1u, grid_y), dim3(512),
+                                        kSwiSmemBytes<2, 4>, cs(stream), gc, gs, gate_scale, uc, us, up_scale, xb, ob,
+                                        n_in, n_out, ncols, clamp_limit);
+        } else if (ensure_q8p_swiglu_smem(dev, 32)) {
+            const unsigned grid_x = static_cast<unsigned>((ncols + 31) / 32);
+            strata::kernels::launch_pdl(q8p_swiglu_q8_1_tc_kernel<2, 2>, dim3(grid_x, grid_y), dim3(256),
+                                        kSwiSmemBytes<2, 2>, cs(stream), gc, gs, gate_scale, uc, us, up_scale, xb, ob,
+                                        n_in, n_out, ncols, clamp_limit);
+        } else {
+            return false;
+        }
     }
     ck("mmvq_swiglu_q8_1");
     return true;
