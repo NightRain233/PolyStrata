@@ -1475,6 +1475,9 @@ public:
     size_t mock_non_cache_metal = 0;
     size_t mock_host_extra = 0;
     MetalVmStats mock_vm{0, 0, 0, 0, true, 1, 0};
+    std::vector<MetalVmStats> mock_vm_seq;
+    mutable size_t mock_vm_seq_idx = 0;
+    mutable unsigned vm_stats_calls = 0;
     uint64_t mock_now_ms = 100000;
     unsigned resizes = 0;
     size_t last_resize_limit = 0;
@@ -1606,8 +1609,17 @@ private:
     std::vector<uint8_t> dummy_slots_;
 
 protected:
-    MetalVmStats metal_vm_stats() const override { return mock_vm; }
+    MetalVmStats metal_vm_stats() const override {
+        ++vm_stats_calls;
+        if (!mock_vm_seq.empty()) {
+            const size_t i = std::min(mock_vm_seq_idx, mock_vm_seq.size() - 1);
+            if (mock_vm_seq_idx + 1 < mock_vm_seq.size()) ++mock_vm_seq_idx;
+            return mock_vm_seq[i];
+        }
+        return mock_vm;
+    }
     uint64_t metal_now_ms() const override { return mock_now_ms; }
+    uint32_t metal_end_read_settle_sleep_ms() const noexcept override { return 0; }
     std::optional<uint64_t> metal_host_available() const override { return mock_host; }
     std::optional<uint64_t> metal_small_ram_host_avail() const override {
         return mock_small_host ? mock_small_host : mock_host;
@@ -2745,6 +2757,217 @@ void test_metal_end_read_reclaim() {
                     eng.pending_pageable_freed_bytes() == outer.pageable_freed_bytes,
                 "16: end_read() must restore exact outer metal_pending_free_ snapshot on exit");
     }
+
+    // 17. Opt-in STRATA_METAL_END_READ_SWAP_RECLAIM: strictly default-OFF, net-negative cap under
+    //     transient swap_growing or brief CRITICAL -> WARN settle, and fail-closed safety guards.
+    {
+        constexpr const char* kSwapReclaimEnv = "STRATA_METAL_END_READ_SWAP_RECLAIM";
+        const char* orig_env = std::getenv(kSwapReclaimEnv);
+        struct SwapReclaimEnvGuard {
+            const char* key;
+            bool had;
+            std::string val;
+            ~SwapReclaimEnvGuard() {
+                if (had) setenv(key, val.c_str(), 1);
+                else unsetenv(key);
+            }
+        } env_guard{kSwapReclaimEnv, orig_env != nullptr, orig_env ? std::string(orig_env) : std::string()};
+
+        constexpr size_t kFreed1117 = 1117 * MiB;
+        constexpr size_t kExpectedGrow1117 = kFreed1117 - (kFreed1117 / 4);
+        constexpr uint64_t GiB = uint64_t(1) << 30;
+
+        auto setup_swap_eng = [&](MetalCoverBudgetTestEngine& eng, size_t freed_bytes,
+                                  const strata::poly::MetalVmSample& vm,
+                                  uint64_t base_swap = 4 * GiB, uint64_t base_swapout = 100 * MiB) {
+            eng.mock_total_ram = 16 * GiB;
+            eng.set_swap_baseline(base_swap, base_swap, base_swapout);
+            eng.mock_vm = vm;
+            eng.mock_vm_seq.clear();
+            eng.mock_vm_seq_idx = 0;
+            eng.vm_stats_calls = 0;
+            eng.mock_host = 6000 * MiB;
+            eng.attach_mock_exp(kHeld);
+            eng.mock_non_cache_metal = 2000 * MiB;
+            eng.mock_host_extra = 0;
+            eng.attach_mock_prompt_h_res(freed_bytes);
+        };
+
+        // 17a. Unset, "0", and invalid values keep exact legacy veto under swap_growing=true.
+        for (const char* v : {static_cast<const char*>(nullptr), "0", "invalid"}) {
+            if (v) setenv(kSwapReclaimEnv, v, 1);
+            else unsetenv(kSwapReclaimEnv);
+            MetalCoverBudgetTestEngine eng;
+            const strata::poly::MetalVmSample vm{4000 * MiB, 2000 * MiB, 6000 * MiB, 4 * GiB, true,
+                                                 strata::poly::kMetalVmPressureWarn, 200 * MiB};
+            setup_swap_eng(eng, kFreed1117, vm);
+
+            eng.end_read();
+            require(!eng.has_h_res(), "17a: blocked end_read() must still free prompt buffers");
+            require(eng.resizes == 0 && eng.cache_bytes() == kHeld,
+                    "17a: STRATA_METAL_END_READ_SWAP_RECLAIM unset/0/invalid must keep legacy swap_growing veto");
+            require(eng.swap_prev_bytes() == 4 * GiB && eng.swapout_window_base_bytes() == 100 * MiB,
+                    "17a: blocked end_read() must preserve VM swap baseline");
+        }
+
+        // 17b. =1 with swap_growing=true and 1117 MiB freed grows strictly within net-negative cap and refreshes VM baseline.
+        {
+            setenv(kSwapReclaimEnv, "1", 1);
+            MetalCoverBudgetTestEngine eng;
+            const strata::poly::MetalVmSample vm{4000 * MiB, 2000 * MiB, 6000 * MiB, 4 * GiB + 64 * MiB, true,
+                                                 strata::poly::kMetalVmPressureWarn, 250 * MiB};
+            setup_swap_eng(eng, kFreed1117, vm);
+
+            eng.end_read();
+            require(!eng.has_h_res(), "17b: swap-reclaim end_read() must free prompt buffers");
+            require(eng.resizes == 1 && eng.last_resize_limit == kHeld + kExpectedGrow1117 &&
+                        eng.cache_bytes() == kHeld + kExpectedGrow1117,
+                    "17b: STRATA_METAL_END_READ_SWAP_RECLAIM=1 must grow to exact net-negative cap for 1117 MiB freed");
+            require(eng.swap_prev_bytes() == vm.swap_used_bytes &&
+                        eng.swapout_window_base_bytes() == vm.swapout_bytes,
+                    "17b: successful swap-reclaim grow must refresh VM swap baseline");
+            require(eng.last_grow_ms() == eng.mock_now_ms && eng.last_mid_poll_ms() == eng.mock_now_ms,
+                    "17b: successful swap-reclaim grow must stamp grow and mid-poll timestamps");
+            require(eng.pending_freed_bytes() == 0, "17b: must restore metal_pending_free_ to 0");
+        }
+
+        // 17c. =1 with 600 MiB freed leaves >= 256 MiB returned to XNU (cap = held + 344 MiB).
+        {
+            setenv(kSwapReclaimEnv, "1", 1);
+            MetalCoverBudgetTestEngine eng;
+            const strata::poly::MetalVmSample vm{4000 * MiB, 2000 * MiB, 6000 * MiB, 4 * GiB, true,
+                                                 strata::poly::kMetalVmPressureWarn, 250 * MiB};
+            setup_swap_eng(eng, 600 * MiB, vm);
+
+            eng.end_read();
+            require(eng.resizes == 1 && eng.last_resize_limit == kHeld + 344 * MiB &&
+                        eng.cache_bytes() == kHeld + 344 * MiB,
+                    "17c: 600 MiB freed must leave >= 256 MiB returned to XNU (cap = held + 344 MiB)");
+        }
+
+        // 17d. =1 with transient CRITICAL -> unknown(0) -> WARN settles on attempt 2 (unknown must not clear
+        //      CRITICAL) and grows strictly within net-negative cap even when swap_growing is false.
+        {
+            setenv(kSwapReclaimEnv, "1", 1);
+            MetalCoverBudgetTestEngine eng;
+            const strata::poly::MetalVmSample crit_vm{4000 * MiB, 2000 * MiB, 6000 * MiB, 4 * GiB, true,
+                                                      strata::poly::kMetalVmPressureCritical, 100 * MiB};
+            const strata::poly::MetalVmSample unknown_vm{4000 * MiB, 2000 * MiB, 6000 * MiB, 4 * GiB, true,
+                                                         0u, 100 * MiB};
+            const strata::poly::MetalVmSample warn_vm{4000 * MiB, 2000 * MiB, 6000 * MiB, 4 * GiB, true,
+                                                      strata::poly::kMetalVmPressureWarn, 100 * MiB};
+            setup_swap_eng(eng, kFreed1117, crit_vm);
+            // [0] want_free_prompt, [1] pre_vm, [2] post_vm, [3] attempt 0 (CRITICAL),
+            // [4] attempt 1 (unknown=0, must keep polling), [5] attempt 2 (WARN, settles!).
+            eng.mock_vm_seq = {crit_vm, crit_vm, crit_vm, crit_vm, unknown_vm, warn_vm};
+
+            eng.end_read();
+            require(eng.resizes == 1 && eng.last_resize_limit == kHeld + kExpectedGrow1117 &&
+                        eng.cache_bytes() == kHeld + kExpectedGrow1117,
+                    "17d: transient CRITICAL -> unknown -> WARN settle must grow strictly within net-negative cap");
+            require(eng.vm_stats_calls >= 6 && eng.mock_vm_seq_idx == eng.mock_vm_seq.size() - 1,
+                    "17d: settle loop must continue past unknown(0) poll to confirmed WARN poll");
+        }
+
+        // 17e. =1 with persistent CRITICAL across all 3 settle polls stays blocked.
+        {
+            setenv(kSwapReclaimEnv, "1", 1);
+            MetalCoverBudgetTestEngine eng;
+            const strata::poly::MetalVmSample crit_vm{4000 * MiB, 2000 * MiB, 6000 * MiB, 4 * GiB, true,
+                                                      strata::poly::kMetalVmPressureCritical, 100 * MiB};
+            setup_swap_eng(eng, kFreed1117, crit_vm);
+
+            eng.end_read();
+            require(eng.resizes == 0 && eng.cache_bytes() == kHeld,
+                    "17e: persistent CRITICAL must remain blocked even with STRATA_METAL_END_READ_SWAP_RECLAIM=1");
+            require(eng.vm_stats_calls == 6,
+                    "17e: persistent CRITICAL must poll metal_vm_stats() for want_free_prompt + pre_vm + post_vm + 3 settle attempts");
+        }
+
+        // 17f. =1 with swap_used >= 12 GiB calm ceiling stays blocked.
+        {
+            setenv(kSwapReclaimEnv, "1", 1);
+            MetalCoverBudgetTestEngine eng;
+            const strata::poly::MetalVmSample high_swap{4000 * MiB, 2000 * MiB, 6000 * MiB, 12 * GiB, true,
+                                                        strata::poly::kMetalVmPressureWarn, 250 * MiB};
+            setup_swap_eng(eng, kFreed1117, high_swap, /*base_swap=*/11 * GiB, /*base_swapout=*/100 * MiB);
+
+            eng.end_read();
+            require(eng.resizes == 0 && eng.cache_bytes() == kHeld,
+                    "17f: swap_used >= 12 GiB calm ceiling must stay blocked");
+            require(eng.swap_prev_bytes() == 11 * GiB && eng.swapout_window_base_bytes() == 100 * MiB,
+                    "17f: swap-ceiling veto must preserve VM swap baseline");
+        }
+
+        // 17g. =1 with freed_prompt < 512 MiB stays blocked under swap_growing=true.
+        {
+            setenv(kSwapReclaimEnv, "1", 1);
+            MetalCoverBudgetTestEngine eng;
+            const strata::poly::MetalVmSample vm{4000 * MiB, 2000 * MiB, 6000 * MiB, 4 * GiB, true,
+                                                 strata::poly::kMetalVmPressureWarn, 250 * MiB};
+            setup_swap_eng(eng, 511 * MiB, vm);
+
+            eng.end_read();
+            require(eng.resizes == 0 && eng.cache_bytes() == kHeld,
+                    "17g: freed_prompt < 512 MiB must stay blocked under swap_growing=true");
+            require(eng.swap_prev_bytes() == 4 * GiB && eng.swapout_window_base_bytes() == 100 * MiB,
+                    "17g: below-512MiB veto must preserve VM swap baseline");
+        }
+
+        // 17h. =1 with invalid VM samples across all 3 CRITICAL settle polls stays CRITICAL and blocked.
+        {
+            setenv(kSwapReclaimEnv, "1", 1);
+            MetalCoverBudgetTestEngine eng;
+            const strata::poly::MetalVmSample crit_vm{4000 * MiB, 2000 * MiB, 6000 * MiB, 4 * GiB, true,
+                                                      strata::poly::kMetalVmPressureCritical, 100 * MiB};
+            const strata::poly::MetalVmSample bad_vm{0, 0, 0, 0, false, 0, 0};
+            setup_swap_eng(eng, kFreed1117, crit_vm);
+            eng.mock_vm_seq = {crit_vm, crit_vm, crit_vm, bad_vm, bad_vm, bad_vm};
+
+            eng.end_read();
+            require(eng.resizes == 0 && eng.cache_bytes() == kHeld,
+                    "17h: invalid VM samples during CRITICAL settle must stay blocked");
+            require(eng.vm_stats_calls == 6,
+                    "17h: invalid VM samples must exhaust all 3 settle polls without clearing CRITICAL");
+        }
+
+        // 17i. =1 with unknown pressure (valid=true, pressure=0, sysctl failure) across all 3 settle polls stays blocked.
+        {
+            setenv(kSwapReclaimEnv, "1", 1);
+            MetalCoverBudgetTestEngine eng;
+            const strata::poly::MetalVmSample crit_vm{4000 * MiB, 2000 * MiB, 6000 * MiB, 4 * GiB, true,
+                                                      strata::poly::kMetalVmPressureCritical, 100 * MiB};
+            const strata::poly::MetalVmSample unknown_vm{4000 * MiB, 2000 * MiB, 6000 * MiB, 4 * GiB, true,
+                                                         0u, 100 * MiB};
+            setup_swap_eng(eng, kFreed1117, crit_vm);
+            eng.mock_vm_seq = {crit_vm, crit_vm, crit_vm, unknown_vm, unknown_vm, unknown_vm};
+
+            eng.end_read();
+            require(eng.resizes == 0 && eng.cache_bytes() == kHeld,
+                    "17i: unknown pressure (sysctl failure) must never clear CRITICAL");
+            require(eng.vm_stats_calls == 6,
+                    "17i: unknown pressure must exhaust all 3 settle polls without entering reclaim");
+        }
+
+        // 17j. =1 settled CRITICAL -> WARN with swap_growing=false and swap_used >= 12 GiB short-circuits
+        //      at can_attempt_reclaim without entering metal_compute_target_cache_bytes().
+        {
+            setenv(kSwapReclaimEnv, "1", 1);
+            MetalCoverBudgetTestEngine eng;
+            const strata::poly::MetalVmSample crit_vm{4000 * MiB, 2000 * MiB, 6000 * MiB, 12 * GiB, true,
+                                                      strata::poly::kMetalVmPressureCritical, 100 * MiB};
+            const strata::poly::MetalVmSample high_swap_warn{4000 * MiB, 2000 * MiB, 6000 * MiB, 12 * GiB, true,
+                                                             strata::poly::kMetalVmPressureWarn, 100 * MiB};
+            setup_swap_eng(eng, kFreed1117, crit_vm, /*base_swap=*/12 * GiB, /*base_swapout=*/100 * MiB);
+            eng.mock_vm_seq = {crit_vm, crit_vm, crit_vm, high_swap_warn};
+
+            eng.end_read();
+            require(eng.resizes == 0 && eng.cache_bytes() == kHeld,
+                    "17j: settled CRITICAL with swap_used >= 12 GiB must stay blocked");
+            require(eng.vm_stats_calls == 4,
+                    "17j: settled CRITICAL at swap ceiling must skip metal_compute_target_cache_bytes()");
+        }
+    }
 #endif
     std::printf("  [PASS] test_metal_end_read_reclaim\n");
 }
@@ -3083,6 +3306,7 @@ public:
 protected:
     MetalVmStats metal_vm_stats() const override { return mock_vm; }
     uint64_t metal_now_ms() const override { return mock_now_ms; }
+    uint32_t metal_end_read_settle_sleep_ms() const noexcept override { return 0; }
     std::optional<uint64_t> metal_host_available() const override { return mock_host; }
     std::optional<uint64_t> metal_small_ram_host_avail() const override { return mock_host; }
     uint64_t metal_host_total_bytes() const override { return mock_total_ram; }

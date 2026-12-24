@@ -39,6 +39,8 @@ constexpr uint32_t kMetalVmPressureCritical = 4;
 constexpr size_t kMetalEndReadMinFreedBytes = size_t(64) << 20;
 constexpr size_t kMetalEndReadMinGrowBytes = size_t(32) << 20;
 constexpr size_t kMetalEndReadMinShrunkBytes = size_t(64) << 20;
+constexpr size_t kMetalEndReadSwapReclaimMinFreedBytes = size_t(512) << 20;
+constexpr size_t kMetalEndReadSwapReclaimMinReturnBytes = size_t(256) << 20;
 constexpr int64_t kMetalEndReadReseedMinRows = 4096;
 constexpr int kMetalEndReadReseedDefaultMax = 512;
 constexpr int kMetalEndReadReseedMaxLimit = 16384;
@@ -531,6 +533,10 @@ struct MetalEndReadReclaimInput {
     bool swap_growing = false;
     bool all_cached = false;
     bool unclamp = true;
+    bool allow_swap_reclaim = false;
+    bool vm_valid = true;
+    uint64_t swap_used_bytes = 0;
+    bool settled_from_critical = false;
 };
 
 struct MetalEndReadReclaimResult {
@@ -539,18 +545,55 @@ struct MetalEndReadReclaimResult {
     const char* reason = "none";
 };
 
+// STRATA_METAL_END_READ_SWAP_RECLAIM is strictly opt-in (default off on all hardware tiers; =1 enables).
+constexpr bool metal_end_read_swap_reclaim_enabled_calc(bool metal_balanced, bool all_cached,
+                                                        int env_override) noexcept {
+    if (!metal_balanced || all_cached) return false;
+    return env_override > 0;
+}
+
 // Decide whether end_read() should immediately grow the balanced Metal expert cache back into
 // safe Decode headroom after releasing temporary prefill buffers (h_res, agg, dq_cache, temp stage_).
 // When unclamp == true (<= 18 GiB default; STRATA_METAL_END_READ_UNCLAMP=0 rolls back), skips the
 // held + freed_prompt_bytes clamp so a mid-prefill hard-deficit shrink can recover up to the full
 // safe target_cache_bytes (which already enforces eff_small_cap, host_reserve, vram_reserve,
-// max_vram_mib, and kMetalRefillCushionBytes). Strictly grow-only: end_read() never shrinks the cache.
+// max_vram_mib, and kMetalRefillCushionBytes). When allow_swap_reclaim == true and prefill caused
+// transient swap growth or brief CRITICAL pressure (settled to non-critical), allows strictly
+// net-negative reclaim (>= 512 MiB freed wired prompt memory, returning >= max(25%, 256 MiB) to XNU)
+// while swap_used stays below the pressure-aware calm ceiling. Strictly grow-only: end_read() never shrinks.
 inline MetalEndReadReclaimResult metal_evaluate_end_read_reclaim_calc(
     const MetalEndReadReclaimInput& in) noexcept {
     if (!in.allow_refill) return {false, in.held_cache_bytes, "refill-disabled"};
     if (in.all_cached) return {false, in.held_cache_bytes, "all-cached"};
     if (in.eff_pressure >= kMetalVmPressureCritical) return {false, in.held_cache_bytes, "critical"};
-    if (in.swap_growing) return {false, in.held_cache_bytes, "swap-growing"};
+    bool net_negative_cap = false;
+    if (in.swap_growing) {
+        if (!in.allow_swap_reclaim) return {false, in.held_cache_bytes, "swap-growing"};
+        if (!in.vm_valid) return {false, in.held_cache_bytes, "vm-unavailable"};
+        if (in.settled_from_critical && !metal_pressure_is_non_critical(in.eff_pressure)) {
+            return {false, in.held_cache_bytes, "critical"};
+        }
+        if (in.freed_prompt_bytes < kMetalEndReadSwapReclaimMinFreedBytes) {
+            return {false, in.held_cache_bytes, "swap-growing"};
+        }
+        if (in.swap_used_bytes >= metal_calm_swap_ceiling(in.eff_pressure)) {
+            return {false, in.held_cache_bytes, "swap-ceiling"};
+        }
+        net_negative_cap = true;
+    } else if (in.settled_from_critical) {
+        if (!in.allow_swap_reclaim) return {false, in.held_cache_bytes, "critical"};
+        if (!in.vm_valid) return {false, in.held_cache_bytes, "vm-unavailable"};
+        if (!metal_pressure_is_non_critical(in.eff_pressure)) {
+            return {false, in.held_cache_bytes, "critical"};
+        }
+        if (in.freed_prompt_bytes < kMetalEndReadSwapReclaimMinFreedBytes) {
+            return {false, in.held_cache_bytes, "critical"};
+        }
+        if (in.swap_used_bytes >= metal_calm_swap_ceiling(in.eff_pressure)) {
+            return {false, in.held_cache_bytes, "swap-ceiling"};
+        }
+        net_negative_cap = true;
+    }
     const bool shrunk_during_prompt =
         in.unclamp && in.peak_cache_bytes > in.held_cache_bytes &&
         (in.peak_cache_bytes - in.held_cache_bytes) >= kMetalEndReadMinShrunkBytes;
@@ -565,10 +608,17 @@ inline MetalEndReadReclaimResult metal_evaluate_end_read_reclaim_calc(
                 : in.held_cache_bytes + in.freed_prompt_bytes;
         target = std::min(target, max_reclaim);
     }
+    if (net_negative_cap) {
+        const size_t net_margin = std::max(in.freed_prompt_bytes / 4, kMetalEndReadSwapReclaimMinReturnBytes);
+        const size_t max_grow = in.freed_prompt_bytes > net_margin ? (in.freed_prompt_bytes - net_margin) : 0;
+        const size_t net_cap =
+            in.held_cache_bytes > SIZE_MAX - max_grow ? SIZE_MAX : (in.held_cache_bytes + max_grow);
+        target = std::min(target, net_cap);
+    }
     if (target <= in.held_cache_bytes || (target - in.held_cache_bytes) < kMetalEndReadMinGrowBytes) {
         return {false, in.held_cache_bytes, "no-headroom"};
     }
-    return {true, target, "end-read-reclaim"};
+    return {true, target, net_negative_cap ? "end-read-swap-reclaim" : "end-read-reclaim"};
 }
 
 struct MetalEndReadReseedCand {

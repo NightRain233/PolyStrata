@@ -24743,6 +24743,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_END_READ_SWAP_RECLAIM",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 5267,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in: allow net-negative end_read() Metal expert-cache reclaim (returning >= max(25%, 256 MiB) of >= 512 MiB freed wired prompt buffers) when prefill triggers transient swap growth or brief CRITICAL pressure below the calm swap ceiling (0/1, off/on, false/true). Default off on all hardware tiers; =1 enables.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_END_READ_UNCLAMP",
    "backends": [
     "metal"

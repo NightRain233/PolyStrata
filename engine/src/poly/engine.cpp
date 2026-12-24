@@ -5263,6 +5263,11 @@ bool Engine::metal_end_read_reseed_enabled() const noexcept {
     return metal_end_read_reseed_enabled_calc(opt_.metal_balanced, all_cached(), metal_end_read_reseed_env_);
 }
 
+bool Engine::metal_end_read_swap_reclaim_enabled() const noexcept {
+    const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_END_READ_SWAP_RECLAIM");
+    return metal_end_read_swap_reclaim_enabled_calc(opt_.metal_balanced, all_cached(), env);
+}
+
 bool Engine::metal_pool_reseed_inplace_enabled() const noexcept {
     if (pool_ == nullptr || pool_bytes_ == 0) return false;
     if (metal_pool_reseed_inplace_env_ == 0) return false;
@@ -13109,11 +13114,43 @@ void Engine::end_read(bool allow_refill) {
             const size_t after_alloc = metal_current_allocated_bytes();
             const size_t freed_prompt = before_alloc > after_alloc ? before_alloc - after_alloc : 0;
             if (freed_prompt >= kMetalEndReadMinFreedBytes || shrunk_trigger) {
-                const MetalVmStats post_vm = metal_vm_stats();
-                const uint32_t post_pressure = metal_effective_pressure(post_vm.pressure_level, post_vm.valid);
-                const bool swap_growing = metal_swap_is_growing_calc(
+                MetalVmStats post_vm = metal_vm_stats();
+                uint32_t post_pressure = metal_effective_pressure(post_vm.pressure_level, post_vm.valid);
+                bool swap_growing = metal_swap_is_growing_calc(
                     post_vm, metal_swap_prev_bytes_, metal_swap_low_bytes_, metal_swapout_window_base_bytes_);
-                if (post_pressure < kMetalVmPressureCritical && !swap_growing) {
+                const bool swap_reclaim = metal_end_read_swap_reclaim_enabled();
+                bool settled_from_critical = false;
+                if (swap_reclaim && freed_prompt >= kMetalEndReadSwapReclaimMinFreedBytes &&
+                    post_pressure >= kMetalVmPressureCritical) {
+                    metal_sync_memory();
+                    const uint32_t settle_ms = metal_end_read_settle_sleep_ms();
+                    for (int attempt = 0; attempt < 3; ++attempt) {
+                        if (settle_ms > 0) {
+                            std::this_thread::sleep_for(std::chrono::milliseconds(settle_ms));
+                        }
+                        const MetalVmStats poll_vm = metal_vm_stats();
+                        const uint32_t poll_pressure =
+                            metal_effective_pressure(poll_vm.pressure_level, poll_vm.valid);
+                        if (poll_vm.valid && metal_pressure_is_non_critical(poll_pressure)) {
+                            post_vm = poll_vm;
+                            post_pressure = poll_pressure;
+                            settled_from_critical = true;
+                            swap_growing = metal_swap_is_growing_calc(
+                                post_vm, metal_swap_prev_bytes_, metal_swap_low_bytes_,
+                                metal_swapout_window_base_bytes_);
+                            break;
+                        }
+                    }
+                }
+                const bool needs_swap_reclaim = swap_growing || settled_from_critical;
+                const bool can_attempt_reclaim =
+                    post_pressure < kMetalVmPressureCritical &&
+                    (!needs_swap_reclaim ||
+                     (swap_reclaim && post_vm.valid &&
+                      (!settled_from_critical || metal_pressure_is_non_critical(post_pressure)) &&
+                      freed_prompt >= kMetalEndReadSwapReclaimMinFreedBytes &&
+                      post_vm.swap_used_bytes < metal_calm_swap_ceiling(post_pressure)));
+                if (can_attempt_reclaim) {
                     const MetalPendingFreeSnapshot end_free_snap = metal_compose_pending_free_snapshot(
                         metal_pending_free_, freed_prompt, /*pageable_freed_bytes=*/0, pre_file_backed, pre_vm);
                     const size_t before_bytes = metal_cache_bytes_;
@@ -13121,6 +13158,7 @@ void Engine::end_read(bool allow_refill) {
                     const size_t before_slabs = metal_slabs_.size();
                     const Clock::time_point t0 = Clock::now();
                     size_t target_used = 0;
+                    const char* grow_reason = "end-read-reclaim";
                     try {
                         std::optional<MetalPendingFreeGuard> end_free_guard;
                         if (end_free_snap.has_pending()) {
@@ -13149,9 +13187,14 @@ void Engine::end_read(bool allow_refill) {
                         rin.swap_growing = swap_growing;
                         rin.all_cached = all_cached();
                         rin.unclamp = unclamp_reclaim;
+                        rin.allow_swap_reclaim = swap_reclaim;
+                        rin.vm_valid = post_vm.valid;
+                        rin.swap_used_bytes = post_vm.swap_used_bytes;
+                        rin.settled_from_critical = settled_from_critical;
                         const MetalEndReadReclaimResult rres = metal_evaluate_end_read_reclaim_calc(rin);
                         if (rres.should_grow) {
                             target_used = rres.target_bytes;
+                            grow_reason = rres.reason;
                             metal_resize_cache(rres.target_bytes);
                         }
                     } catch (const std::exception& e) {
@@ -13167,9 +13210,9 @@ void Engine::end_read(bool allow_refill) {
                         std::fprintf(
                             stderr,
                             "strata-poly: Metal cache grow %d -> %d experts (%zu -> %zu slabs, %.2f GiB) "
-                            "in %.1f ms [reason=end-read-reclaim freed=%zu freed_stage=%zu shrunk=%zu held=%zu target=%zu unclamped=%d]\n",
+                            "in %.1f ms [reason=%s freed=%zu freed_stage=%zu shrunk=%zu held=%zu target=%zu unclamped=%d]\n",
                             before_exp, cached_, before_slabs, metal_slabs_.size(), cached_gib(),
-                            ms_since(t0), freed_prompt >> 20, freed_stage >> 20,
+                            ms_since(t0), grow_reason, freed_prompt >> 20, freed_stage >> 20,
                             (was_prompt_active ? shrunk_during_prompt : 0) >> 20,
                             before_bytes >> 20, target_used >> 20, unclamp_reclaim ? 1 : 0);
                     }
