@@ -109,13 +109,37 @@ bool metal_prefill_a10_dense_enabled() noexcept;
 /// Test hook: master/dense in {-1 = env default, 0 = off, 1 = on}; force_non_a10 bypasses is_apple10() guard.
 void set_prefill_a10_for_test(int master, int dense = -1, bool force_non_a10 = false) noexcept;
 /// Test hook to force a specific poly_gemm_i8_row tile or Split-K variant (Auto = production selector).
-enum class DenseI8RowTile : int { Auto = 0, T64x32 = 1, T64x64 = 2, T128x64 = 3, SplitK2_64x64 = 4, SplitK2_128x64 = 5 };
+enum class DenseI8RowTile : int {
+    Auto = 0,
+    T64x32 = 1,
+    T64x64 = 2,
+    T128x64 = 3,
+    SplitK2_64x64 = 4,
+    SplitK2_128x64 = 5,
+    SplitKDyn2_64x64 = 6,
+    SplitKDyn4_64x64 = 7,
+    SplitKDyn8_64x64 = 8,
+    SplitKDyn16_64x64 = 9,
+};
 void set_dense_i8_row_tile_for_test(DenseI8RowTile tile) noexcept;
 /// Opt-in Apple10 dense INT8 small-N SplitK2_128x64 promotion and 128-thread quantizer trimming for K <= 2048
 /// (STRATA_METAL_DENSE_I8_SPLITK_SMALL_N, default 0).
 bool dense_i8_splitk_small_n_enabled() noexcept;
 /// Test hook: mode -1 = env default, 0 = off, 1 = on for STRATA_METAL_DENSE_I8_SPLITK_SMALL_N.
 void set_dense_i8_splitk_small_n_for_test(int mode) noexcept;
+/// Opt-in Apple10 R=128..256 dense INT8 tile/split-K dispatch + GR w_up PersistentWCache
+/// (STRATA_METAL_DENSE_I8_R256_OPT=1, default OFF).
+bool metal_dense_i8_r256_opt_enabled() noexcept;
+/// Test hook: mode -1 = env default, 0 = off, 1 = on for STRATA_METAL_DENSE_I8_R256_OPT.
+void set_dense_i8_r256_opt_for_test(int mode) noexcept;
+/// Opt-in direct FP32 -> row-INT8 dense GEMM (bypasses poly_tohalf + poly_half_to_i8_row for R >= 128).
+/// Returns false when STRATA_METAL_DENSE_I8_R256_OPT is off or shape/type/alignment is ineligible.
+bool metal_dense_i8_mul_f32(const void* w, int type, int64_t nr, int64_t nc,
+                            const float* x, int64_t total, float* y, void* stream);
+/// Opt-in zero-copy 2-pointer horizontal pairing for R in [128, 256] (nr1 == nr2 <= 512, PersistentWCache backed).
+/// Returns false when STRATA_METAL_DENSE_I8_R256_OPT or PersistentWCache is off/ineligible (0 B on < 96 GiB).
+bool metal_dense_i8_mul_pair(const void* w1, const void* w2, int type, int64_t nr1, int64_t nr2, int64_t nc,
+                             const void* x, bool x_is_f32, int64_t total, float* y1, float* y2, void* stream);
 /// Read-only MSL source for poly_mm (block_source() + mm.metal), for compile checks and parity tests.
 const std::string& mm_source();
 /// Release one active DqStore lease (paired with DqStoreLease / dense_i8_prepare_prequant_row_x).
@@ -275,6 +299,14 @@ void metal_dense_i8_wcache_clear() noexcept;
 /// Drop all cached W_i8 entries owned by `stream`; if cache becomes empty, free the arena and reset state.
 /// O(1) atomic fast-path no-op when inactive and no arena is allocated.
 void metal_dense_i8_wcache_release_stream(void* stream) noexcept;
+/// Internal lookup/alloc/rollback helpers for sharing PersistentWCache across metal/src/poly callers
+/// (e.g., gr_mpp_i8 static w_up K=256 INT8 cache with fmt_tag = 3).
+/// Respects metal_dense_i8_wcache_enabled(), ScopedSuppressPersistentWCache, and stream graph capture.
+void* metal_persistent_wcache_lookup_or_alloc(void* stream, const void* w, int type,
+                                              int64_t nr, int64_t nc, int fmt_tag,
+                                              size_t bytes, size_t w_src_bytes, bool& hit) noexcept;
+void metal_persistent_wcache_rollback_alloc(void* stream, const void* w, int type,
+                                            int64_t nr, int64_t nc, int fmt_tag, void* ptr) noexcept;
 DqCacheStats metal_dense_i8_wcache_stats();
 void metal_dense_i8_wcache_reset_stats() noexcept;
 void prewarm_gdn_mpp();
