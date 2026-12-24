@@ -1948,6 +1948,29 @@ bool Engine::metal_scratch_shrink_enabled(bool* explicit_on) noexcept {
            metal_detail::is_apple9_m4_tier(metal_detail::hw_topo());
 }
 
+int Engine::metal_short_read_no_stage_max() const noexcept {
+    if (metal_short_read_no_stage_max_env_ >= 0) return metal_short_read_no_stage_max_env_;
+    return 0;
+}
+
+bool Engine::metal_scratch_sized_regrow_enabled() const noexcept {
+    if (metal_scratch_sized_regrow_env_ == 0) return false;
+    if (metal_scratch_sized_regrow_env_ > 0) return true;
+    return false;
+}
+
+int Engine::metal_scratch_target_rows(int need_rows) const noexcept {
+    if (!metal_scratch_sized_regrow_enabled() || need_rows <= 0 || need_rows >= rows_) {
+        return rows_;
+    }
+    int bucket = rows_;
+    if (need_rows <= 128) bucket = 128;
+    else if (need_rows <= 256) bucket = 256;
+    else if (need_rows <= 512) bucket = 512;
+    const int lo = std::min(rows_, kStageRows);
+    return std::clamp(bucket, lo, std::max(lo, rows_));
+}
+
 void Engine::dfree_tracked(void*& p) {
     if (!p) return;
     const auto it = std::find(dev_allocs_.begin(), dev_allocs_.end(), p);
@@ -2015,60 +2038,87 @@ void Engine::shrink_metal_scratch_to_few() {
     // Callers must have synchronized st_ before shrinking scratch_.
     metal_invalidate_graphs();
     drop_held_x();
+    const int prev_rows = buf_rows_;
+    const size_t prev_floats = metal_scratch_cur_floats_ > 0 ? metal_scratch_cur_floats_ : metal_scratch_batch_floats_;
+    const size_t prev_bytes = prev_floats * sizeof(float);
     void* old = scratch_;
     scratch_ = nullptr;
     dfree_tracked(old);
     const size_t few_bytes = metal_scratch_few_floats_ * sizeof(float);
-    const size_t batch_bytes = metal_scratch_batch_floats_ * sizeof(float);
     try {
         scratch_ = static_cast<float*>(metal_alloc_scratch(few_bytes));
     } catch (...) {
         try {
-            scratch_ = static_cast<float*>(metal_alloc_scratch(batch_bytes));
-            buf_rows_ = rows_;
+            scratch_ = static_cast<float*>(metal_alloc_scratch(prev_bytes));
+            buf_rows_ = prev_rows;
             scratch_at_ = 0;
             shared_scratch();
             assign_scratch();
             refresh_metal_logits_host();
             metal_scratch_is_few_ = false;
+            metal_scratch_cur_floats_ = prev_floats;
         } catch (...) {
             scratch_ = nullptr;
+            buf_rows_ = kStageRows - 1;
             scratch_at_ = 0;
             shared_scratch();
             assign_scratch();
             refresh_metal_logits_host();
+            metal_scratch_is_few_ = true;
+            metal_scratch_cur_floats_ = 0;
         }
         throw;
     }
-    const int prev_rows = buf_rows_;
     buf_rows_ = kStageRows - 1;
     scratch_at_ = 0;
     shared_scratch();
     assign_scratch();
     refresh_metal_logits_host();
     metal_scratch_is_few_ = true;
+    metal_scratch_cur_floats_ = metal_scratch_few_floats_;
     std::fprintf(stderr,
                  "strata-poly: Metal scratch shrunk %.1f -> %.1f MiB (buf_rows %d -> %d)\n",
-                 (double) batch_bytes / 1048576.0, (double) few_bytes / 1048576.0,
+                 (double) prev_bytes / 1048576.0, (double) few_bytes / 1048576.0,
                  prev_rows, buf_rows_);
 }
 
-void Engine::regrow_metal_scratch_to_batch(size_t extra_need_bytes) {
-    if (!metal_scratch_shrink_eligible_ || !metal_scratch_is_few_ ||
+void Engine::regrow_metal_scratch_to_batch(int target_rows, size_t extra_need_bytes) {
+    const int lo_rows = std::min(rows_, kStageRows);
+    const int hi_rows = std::max(lo_rows, rows_);
+    target_rows = std::clamp(target_rows > 0 ? target_rows : rows_, lo_rows, hi_rows);
+    if (!metal_scratch_shrink_eligible_ ||
+        (!metal_scratch_is_few_ && buf_rows_ >= target_rows && scratch_ != nullptr) ||
         metal_scratch_batch_floats_ == 0 || metal_scratch_few_floats_ == 0) {
         return;
     }
     if (st_) sync_st("metal scratch regrow");
     metal_invalidate_graphs();
     drop_held_x();
+    const int prev_rows = buf_rows_;
+    const size_t prev_floats = metal_scratch_cur_floats_ > 0
+                                   ? metal_scratch_cur_floats_
+                                   : (metal_scratch_is_few_ ? metal_scratch_few_floats_
+                                                            : metal_scratch_batch_floats_);
+    const size_t prev_bytes = prev_floats * sizeof(float);
     void* old = scratch_;
     scratch_ = nullptr;
     dfree_tracked(old);
-    const size_t batch_bytes = metal_scratch_batch_floats_ * sizeof(float);
+
     const size_t few_bytes = metal_scratch_few_floats_ * sizeof(float);
+    size_t target_floats = metal_scratch_batch_floats_;
+    size_t target_bytes = target_floats * sizeof(float);
     try {
-        metal_proactive_prompt_headroom(saturating_add_sz(batch_bytes, extra_need_bytes));
-        scratch_ = static_cast<float*>(metal_alloc_scratch(batch_bytes));
+        if (target_rows < rows_) {
+            buf_rows_ = target_rows;
+            scratch_at_ = 0;
+            shared_scratch();
+            assign_scratch();
+            target_floats = scratch_at_;
+            target_bytes = target_floats * sizeof(float);
+            buf_rows_ = prev_rows;
+        }
+        metal_proactive_prompt_headroom(saturating_add_sz(target_bytes, extra_need_bytes));
+        scratch_ = static_cast<float*>(metal_alloc_scratch(target_bytes));
     } catch (...) {
         // OOM / shrink-failure rollback: restore a valid few-row scratch so decode remains usable.
         try {
@@ -2079,25 +2129,29 @@ void Engine::regrow_metal_scratch_to_batch(size_t extra_need_bytes) {
             assign_scratch();
             refresh_metal_logits_host();
             metal_scratch_is_few_ = true;
+            metal_scratch_cur_floats_ = metal_scratch_few_floats_;
         } catch (...) {
             scratch_ = nullptr;
+            buf_rows_ = kStageRows - 1;
             scratch_at_ = 0;
             shared_scratch();
             assign_scratch();
             refresh_metal_logits_host();
+            metal_scratch_is_few_ = true;
+            metal_scratch_cur_floats_ = 0;
         }
         throw;
     }
-    const int prev_rows = buf_rows_;
-    buf_rows_ = rows_;
+    buf_rows_ = target_rows;
     scratch_at_ = 0;
     shared_scratch();
     assign_scratch();
     refresh_metal_logits_host();
     metal_scratch_is_few_ = false;
+    metal_scratch_cur_floats_ = target_floats;
     std::fprintf(stderr,
                  "strata-poly: Metal scratch regrew %.1f -> %.1f MiB (buf_rows %d -> %d)\n",
-                 (double) few_bytes / 1048576.0, (double) batch_bytes / 1048576.0,
+                 (double) prev_bytes / 1048576.0, (double) target_bytes / 1048576.0,
                  prev_rows, buf_rows_);
 }
 
@@ -12826,15 +12880,17 @@ size_t Engine::reclaimable_cache_headroom() {
 void Engine::take_prompt(int need_rows) {
     finish_async_loan_return(true);
 #if defined(STRATA_GPU_METAL)
+    const int target_rows = metal_scratch_target_rows(need_rows);
     const bool need_regrow =
-        (need_rows <= 0 || need_rows >= kStageRows) &&
-        metal_scratch_is_few_ && metal_scratch_shrink_eligible_;
+        metal_scratch_shrink_eligible_ &&
+        ((need_rows <= 0 && (metal_scratch_is_few_ || buf_rows_ < rows_ || scratch_ == nullptr)) ||
+         (need_rows >= kStageRows && (metal_scratch_is_few_ || need_rows > buf_rows_ || scratch_ == nullptr)));
     const bool need_mmq =
         (need_rows <= 0 || need_rows >= moe_stage_min_rows()) &&
         metal_moe_mmq_has_mqx_ &&
         metal_moe_mmq_deferred_.load(std::memory_order_acquire);
     if (need_regrow) {
-        regrow_metal_scratch_to_batch(need_mmq ? metal_moe_mmq_total_ : 0);
+        regrow_metal_scratch_to_batch(target_rows, need_mmq ? metal_moe_mmq_total_ : 0);
     } else if (need_mmq) {
         metal_proactive_prompt_headroom(metal_moe_mmq_total_);
     }
@@ -14334,6 +14390,27 @@ int Engine::parse_metal_pool_reseed_inplace_env(const char* raw) {
     return parse_metal_bool_env(raw, "STRATA_METAL_POOL_RESEED_INPLACE") ? 1 : 0;
 }
 
+int Engine::parse_metal_short_read_no_stage_max_env(const char* raw) {
+    if (!raw || !*raw) return -1;
+    if (!std::isdigit((unsigned char) raw[0])) {
+        throw std::runtime_error(
+            std::string("invalid STRATA_METAL_SHORT_READ_NO_STAGE_MAX (expected integer in 0..256): ") + raw);
+    }
+    char* end = nullptr;
+    errno = 0;
+    const long v = std::strtol(raw, &end, 10);
+    if (errno != 0 || end == raw || *end != '\0' || v < 0 || v > kMetalShortReadNoStageMaxLimit) {
+        throw std::runtime_error(
+            std::string("invalid STRATA_METAL_SHORT_READ_NO_STAGE_MAX (expected integer in 0..256): ") + raw);
+    }
+    return (int) v;
+}
+
+int Engine::parse_metal_scratch_sized_regrow_env(const char* raw) {
+    if (!raw || !*raw) return -1;
+    return parse_metal_bool_env(raw, "STRATA_METAL_SCRATCH_SIZED_REGROW") ? 1 : 0;
+}
+
 void Engine::fit_metal_stage() {
     if (!opt_.metal_balanced || !opt_.stage_fit || opt_.stage_mib > 0 || !mmq_ || stage_ ||
         metal_stage_temp_released_ || all_cached())
@@ -15485,6 +15562,10 @@ void Engine::load(const Options& o) {
         parse_metal_end_read_reseed_max_env(std::getenv("STRATA_METAL_END_READ_RESEED_MAX"));
     metal_pool_reseed_inplace_env_ =
         parse_metal_pool_reseed_inplace_env(std::getenv("STRATA_METAL_POOL_RESEED_INPLACE"));
+    metal_short_read_no_stage_max_env_ =
+        parse_metal_short_read_no_stage_max_env(std::getenv("STRATA_METAL_SHORT_READ_NO_STAGE_MAX"));
+    metal_scratch_sized_regrow_env_ =
+        parse_metal_scratch_sized_regrow_env(std::getenv("STRATA_METAL_SCRATCH_SIZED_REGROW"));
     if (metal_stage_sort_ || metal_stagers_ != 4) {
         std::fprintf(stderr, "strata-poly: Metal staging opt: stage_sort=%s stagers=%d\n",
                      metal_stage_sort_ ? "on" : "off", metal_stagers_);
@@ -17056,6 +17137,7 @@ void Engine::alloc() {
         metal_scratch_is_few_ = false;
         metal_scratch_batch_floats_ = 0;
         metal_scratch_few_floats_ = 0;
+        metal_scratch_cur_floats_ = 0;
         bool shrink_explicit_on = false;
         const bool shrink_on = metal_scratch_shrink_enabled(&shrink_explicit_on);
         const char* smc_env = std::getenv("STRATA_METAL_STEP_MOE_CARD");
@@ -17074,6 +17156,7 @@ void Engine::alloc() {
             if (save_bytes >= (size_t(16) << 20)) {
                 metal_scratch_batch_floats_ = batch_floats;
                 metal_scratch_few_floats_ = few_floats;
+                metal_scratch_cur_floats_ = batch_floats;
                 metal_scratch_shrink_eligible_ = true;
             }
             buf_rows_ = rows_;
@@ -33685,8 +33768,25 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     if (n < (n_co > 0 ? 0 : 1) || all > read_rows_)
         throw std::logic_error("read takes 1 to max_read() tokens, co-reads among them");
     lock_idle_.store(false, std::memory_order_relaxed);
-    if (opt_.prefill_cache_bias > 0.f && all >= moe_stage_min_rows()) sync_prefill_bias();
-    if (all >= moe_stage_min_rows()) take_prompt((n_marks > 0 || n_co > 0 || all > rows_) ? rows_ : all);
+#if defined(STRATA_GPU_METAL)
+    const int no_stage_max = metal_short_read_no_stage_max();
+    const int direct_cap = moe_stage_min_rows() - 1;
+    const bool short_no_stage_read =
+        n_co == 0 && !next_ && !opt_.dump && !all_cached() &&
+        metal_scratch_shrink_eligible_ && metal_scratch_is_few_ &&
+        metal_end_read_stage_free_enabled() &&
+        direct_cap >= 1 && no_stage_max > direct_cap &&
+        all > direct_cap && all <= no_stage_max;
+#else
+    constexpr bool short_no_stage_read = false;
+#endif
+    const int prompt_need = prompt_lends_
+        ? ((n_marks > 0 || n_co > 0 || all > rows_) ? rows_ : all)
+        : std::min(rows_, all);
+    if (!short_no_stage_read) {
+        if (opt_.prefill_cache_bias > 0.f && all >= moe_stage_min_rows()) sync_prefill_bias();
+        if (all >= moe_stage_min_rows()) take_prompt(prompt_need);
+    }
     for (const Image& im : images_)
         if (im.at < pos_ + n && im.at + im.n > pos_)
             throw std::logic_error("read takes no rows of a picture: eval() does, a picture a call");
@@ -33698,11 +33798,18 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     // When a trailing mark (such as a 5-token chat `turn_at` header) sits inside the final `max_rows()` chunk and
     // the architecture supports in-pass recurrent-state snapshots, merge both pieces into a single call!
     const bool allow_in_pass_merge = (n_co == 0 && !next_ && all_cached());
+#if defined(STRATA_GPU_METAL)
+    const int call_max_rows =
+        short_no_stage_read ? std::min(rows_, direct_cap)
+                            : (metal_scratch_shrink_eligible_ ? std::max(1, std::min(rows_, buf_rows_)) : rows_);
+#else
+    const int call_max_rows = rows_;
+#endif
     calls_.clear();
     for (int at = 0, k = 0; at < n;) {
-        const int m = std::min(rows_, (k < n_marks ? marks[k].at : n) - at);
+        const int m = std::min(call_max_rows, (k < n_marks ? marks[k].at : n) - at);
         const bool ends = k < n_marks && at + m == marks[k].at;
-        if (ends && allow_in_pass_merge && k + 1 == n_marks && (n - at) <= rows_ &&
+        if (ends && allow_in_pass_merge && k + 1 == n_marks && (n - at) <= call_max_rows &&
             supports_in_pass_mark(n - at, m)) {
             calls_.push_back({at, n - at, -1, lead, pos_ + at, tokens + at, k, m});
             at = n;
@@ -33715,7 +33822,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     }
     for (int j = 0, row = n; j < n_co; row += co[j].n, ++j)
         for (int at = 0; at < co[j].n;) {
-            const int m = std::min(rows_, co[j].n - at);
+            const int m = std::min(call_max_rows, co[j].n - at);
             calls_.push_back({row + at, m, -1, co[j].seq, co[j].start_pos + at, co[j].tokens + at});
             at += m;
         }
@@ -33726,7 +33833,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     pack_tok_.clear();
     for (const Call& call : calls_) {
         Pack* p = packs_.empty() ? nullptr : &packs_.back();
-        if (n_co > 0 && p && p->m + call.m <= rows_ && calls_[(size_t) (p->first + p->n - 1)].mark < 0) {
+        if (n_co > 0 && p && p->m + call.m <= call_max_rows && calls_[(size_t) (p->first + p->n - 1)].mark < 0) {
             ++p->n;
             p->m += call.m;
         } else {
@@ -33893,7 +34000,8 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     // Co-reads always go through the layers in packs. When read_rows_ <= rows_, shared_scratch() allocates only
     // one r_ buffer (no ping-pong half(1)), so single-sequence reads with marks must route through eval().
     if (n_co == 0 &&
-        (want_last_logits || n_calls == 1 || read_rows_ <= rows_ || !mmq_ || (all_cached() && !allow_agg_all_cached) ||
+        (short_no_stage_read || want_last_logits || n_calls == 1 || read_rows_ <= rows_ || !mmq_ ||
+         (all_cached() && !allow_agg_all_cached) ||
          (!allow_agg_all_cached && all < opt_.stage_ahead) || !(reads_by_layer() || groups))) {
         turn = share_to(n_layer_);   // eval() takes the calls through the cards after this one
         // On several cards the next one takes a call on a thread of its own, while this one runs the call after

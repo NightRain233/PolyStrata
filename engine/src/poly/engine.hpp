@@ -768,6 +768,9 @@ public:
     static int parse_metal_end_read_reseed_env(const char* raw);
     static int parse_metal_end_read_reseed_max_env(const char* raw);
     static int parse_metal_pool_reseed_inplace_env(const char* raw);
+    static constexpr int kMetalShortReadNoStageMaxLimit = 256;
+    static int parse_metal_short_read_no_stage_max_env(const char* raw);
+    static int parse_metal_scratch_sized_regrow_env(const char* raw);
     static int parse_metal_moe_agg_window_env(const char* raw, uint64_t total_ram_bytes);
     static int parse_metal_moe_agg_window_env(const char* raw);
     struct AggWindow {
@@ -2637,11 +2640,15 @@ protected:
     bool metal_scratch_is_few_ = false;
     size_t metal_scratch_batch_floats_ = 0;
     size_t metal_scratch_few_floats_ = 0;
+    size_t metal_scratch_cur_floats_ = 0;
+    int metal_short_read_no_stage_max() const noexcept;
+    bool metal_scratch_sized_regrow_enabled() const noexcept;
+    int metal_scratch_target_rows(int need_rows) const noexcept;
     virtual void* metal_alloc_scratch(size_t bytes) { return dmalloc(bytes, "scratch"); }
     void refresh_metal_logits_host() noexcept;
     void metal_proactive_prompt_headroom(size_t need_bytes);
     void shrink_metal_scratch_to_few();
-    void regrow_metal_scratch_to_batch(size_t extra_need_bytes = 0);
+    void regrow_metal_scratch_to_batch(int target_rows = 0, size_t extra_need_bytes = 0);
 #endif
     void fill_now();
     void widen_stage(bool two_layers = false);
@@ -2784,6 +2791,8 @@ protected:
     int metal_end_read_reseed_env_ = -1;
     int metal_end_read_reseed_max_ = kMetalEndReadReseedDefaultMax;
     int metal_pool_reseed_inplace_env_ = -1;
+    int metal_short_read_no_stage_max_env_ = -1;
+    int metal_scratch_sized_regrow_env_ = -1;
     std::vector<float> end_read_prompt_use_;
     int64_t end_read_prompt_rows_ = 0;
     int64_t metal_end_read_reseed_swaps_ = 0;

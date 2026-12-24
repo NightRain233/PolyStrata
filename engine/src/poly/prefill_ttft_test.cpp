@@ -3029,6 +3029,10 @@ public:
     void set_unclamp_env(int v) { metal_end_read_unclamp_env_ = v; }
     void set_reseed_env(int v) { metal_end_read_reseed_env_ = v; }
     void set_reseed_max(int m) { metal_end_read_reseed_max_ = m; }
+    void set_short_read_no_stage_max(int v) { metal_short_read_no_stage_max_env_ = v; }
+    int test_short_read_no_stage_max() const noexcept { return metal_short_read_no_stage_max(); }
+    void set_scratch_sized_regrow_env(int v) { metal_scratch_sized_regrow_env_ = v; }
+    void set_stage_ahead(int v) { opt_.stage_ahead = v; }
     void set_host_pool_bytes(size_t b) { pool_bytes_ = b; }
     void set_external_reserve_mib(int asked_mib, int vram_res_mib) {
         asked_reserve_mib_ = asked_mib;
@@ -3084,7 +3088,10 @@ public:
     // Scratch shrink/regrow fixture state (mirrors Qwen4::assign_scratch() batch-only pointers + score_floats_).
     bool scratch_fixture_on = false;
     bool fail_next_batch_scratch_alloc = false;
+    bool fail_next_non_few_scratch_alloc = false;
+    bool fail_next_few_scratch_alloc = false;
     bool fail_all_scratch_alloc = false;
+    bool mock_bells = false;
     int fail_drop_recordings_on_call = 0;  // 1-based call index to throw inside on_drop_recordings(); 0 = disabled
     int drop_recordings_calls = 0;
     size_t test_score_floats = 0;
@@ -3092,10 +3099,13 @@ public:
     float* test_awork = nullptr;
     float* test_q8w = nullptr;
     size_t test_work_halves = 0;
+    std::vector<float> test_tok_embd_;
+    std::vector<std::pair<int64_t, int>> eval_done_calls;
+    std::vector<int64_t> saved_mark_positions;
     static constexpr size_t kTestBatchScoreFloats = 16384;
     static constexpr size_t kTestFewScoreFloats = 2048;
 
-    void setup_scratch_shrink_fixture(int prompt_rows, uint64_t ram_bytes) {
+    void setup_scratch_shrink_fixture(int prompt_rows, uint64_t ram_bytes, int max_read_rows = 0) {
         scratch_fixture_on = true;
         opt_.metal_balanced = true;
         opt_.metal_optimize = true;
@@ -3104,7 +3114,7 @@ public:
         opt_.batch = 0;
         mock_total_ram = ram_bytes;
         rows_ = prompt_rows;
-        read_rows_ = prompt_rows;
+        read_rows_ = (max_read_rows > 0) ? max_read_rows : prompt_rows;
         n_embd_ = 64;
         n_ff_ = 128;
         n_ff_exp_ = 64;
@@ -3133,6 +3143,7 @@ public:
 
         metal_scratch_batch_floats_ = batch_floats;
         metal_scratch_few_floats_ = few_floats;
+        metal_scratch_cur_floats_ = batch_floats;
         metal_scratch_shrink_eligible_ = (batch_floats > few_floats);
         metal_scratch_is_few_ = false;
 
@@ -3143,6 +3154,35 @@ public:
         shared_scratch();
         assign_scratch();
         refresh_metal_logits_host();
+    }
+    void setup_short_read_fixture(int prompt_rows, uint64_t ram_bytes, int max_read_rows = 0) {
+        setup_scratch_shrink_fixture(prompt_rows, ram_bytes, max_read_rows);
+        if (!mmq_) mmq_ = std::make_unique<strata::poly::Mmq>();
+        metal_end_read_stage_free_env_ = 1;
+        mock_bells = false;
+        opt_.max_context = 4096;
+        kv_rows_ = 4096;
+        pos_ = 0;
+        state_n_ = 1;
+        lo_ = 0;
+        hi_ = 1;
+        n_layer_ = 1;
+        n_moe_ = 1;
+        n_expert_ = 6;
+        cached_ = 2;  // partial-cache (!all_cached()) -> moe_stage_min_rows() == 17
+        ahead_slots_ = 0;
+        card_far_ = false;
+        prompt_lends_ = false;
+        freeze_experts_ = true;
+        layers_.clear();
+        layers_.resize(1);
+        layers_[0].moe = false;
+        test_tok_embd_.assign((size_t) n_vocab_ * (size_t) n_embd_, 0.f);
+        tok_embd_ = reinterpret_cast<const uint8_t*>(test_tok_embd_.data());
+        tok_type_ = 0;
+        tok_row_ = (size_t) n_embd_ * sizeof(float);
+        h_r_ = (float*) hmalloc((size_t) rows_ * (size_t) n_embd_ * sizeof(float), "test h_r");
+        setup_deferred_mmq_fixture(128 * 1024, /*has_mqx=*/true);
     }
     void call_take_prompt(int need_rows) { take_prompt(need_rows); }
     int cur_buf_rows() const { return buf_rows_; }
@@ -3155,6 +3195,9 @@ public:
     bool scratch_is_few() const { return metal_scratch_is_few_; }
     size_t scratch_batch_bytes() const { return metal_scratch_batch_floats_ * sizeof(float); }
     size_t scratch_few_bytes() const { return metal_scratch_few_floats_ * sizeof(float); }
+    size_t scratch_cur_bytes() const { return metal_scratch_cur_floats_ * sizeof(float); }
+    int test_scratch_target_rows(int need_rows) const { return metal_scratch_target_rows(need_rows); }
+    void set_rows_for_target_test(int r) { rows_ = r; }
     uint64_t tracked_dev_bytes() const { return dev_alloc_bytes_; }
     bool prompt_active_flag() const { return metal_prompt_active_; }
     size_t prompt_shrunk_bytes_val() const { return metal_prompt_shrunk_bytes_; }
@@ -3329,8 +3372,18 @@ protected:
             fail_next_batch_scratch_alloc = false;
             throw std::runtime_error("injected OOM for Metal batch scratch regrow");
         }
+        if (fail_next_non_few_scratch_alloc && bytes != metal_scratch_few_floats_ * sizeof(float)) {
+            fail_next_non_few_scratch_alloc = false;
+            throw std::runtime_error("injected OOM for Metal sized scratch regrow");
+        }
+        if (fail_next_few_scratch_alloc && bytes == metal_scratch_few_floats_ * sizeof(float)) {
+            fail_next_few_scratch_alloc = false;
+            throw std::runtime_error("injected OOM for Metal few scratch shrink");
+        }
         return dmalloc(bytes, "scratch");
     }
+    bool bells() const override { return mock_bells; }
+    void on_eval_done(int64_t pos0, int n) override { eval_done_calls.push_back({pos0, n}); }
     void on_drop_recordings() override {
         ++drop_recordings_calls;
         if (fail_drop_recordings_on_call > 0 && drop_recordings_calls == fail_drop_recordings_on_call) {
@@ -3361,7 +3414,7 @@ protected:
     void output_rows(int, int, float*) override {}
     void route(int, const float*, int32_t, int*, float*, float*) const override {}
     void moe_shared(const Layer&, int, int) override {}
-    void save_layer(int, int64_t, uint8_t*) override {}
+    void save_layer(int, int64_t pos, uint8_t*) override { saved_mark_positions.push_back(pos); }
 
 private:
     std::vector<uint8_t> l0_backing_;
@@ -4089,6 +4142,373 @@ void test_metal_temp_stage_reclaim_and_reseed() {
                     eng.logits_ptr() == nullptr && eng.test_score == nullptr && eng.test_awork == nullptr &&
                     eng.test_q8w == nullptr && eng.logits_host_ptr() == eng.h_logits_ptr(),
                 "double-OOM must zero all derived scratch pointers and fall logits_host_ back to h_logits_");
+    }
+
+    // 7. Short-turn Metal read() optimization:
+    //    (a) env parsers for STRATA_METAL_SHORT_READ_NO_STAGE_MAX & STRATA_METAL_SCRATCH_SIZED_REGROW,
+    //    (b) Bugfix #1: all=29, n_marks=1, !prompt_lends_ does NOT regrow scratch_,
+    //    (c) Part 2: STRATA_METAL_SHORT_READ_NO_STAGE_MAX=64 overrides layer-major path even when read_rows_ > rows_,
+    //        all >= stage_ahead, and !bells(), skipping regrow/MMQ/stage & preserving marks for all=29 & 64,
+    //        while all=65 uses normal path,
+    //    (d) Part 3: STRATA_METAL_SCRATCH_SIZED_REGROW=1 bucketed regrow (106->128, 200->256, 0->rows_),
+    //        read_rows_ > rows_ eval & layer-major paths at buf_rows_==128 < rows_, end_read() shrink back to 31,
+    //        initial & upgrade-phase regrow OOM rollback, shrink rollback to prev_bytes (128-row), and double-OOM recovery.
+    {
+        // (a) Env parser validation (including tri-state -1 unset vs 0 explicit-off)
+        require(Engine::parse_metal_short_read_no_stage_max_env(nullptr) == -1,
+                "unset STRATA_METAL_SHORT_READ_NO_STAGE_MAX returns -1 (auto/off)");
+        require(Engine::parse_metal_short_read_no_stage_max_env("") == -1,
+                "empty STRATA_METAL_SHORT_READ_NO_STAGE_MAX returns -1 (auto/off)");
+        require(Engine::parse_metal_short_read_no_stage_max_env("0") == 0, "0 -> 0");
+        require(Engine::parse_metal_short_read_no_stage_max_env("31") == 31, "31 -> 31");
+        require(Engine::parse_metal_short_read_no_stage_max_env("64") == 64, "64 -> 64");
+        require(Engine::parse_metal_short_read_no_stage_max_env("256") == 256, "256 -> 256");
+        for (const char* bad : {"-1", "257", "abc", " 64", "64x"}) {
+            bool threw = false;
+            try {
+                (void) Engine::parse_metal_short_read_no_stage_max_env(bad);
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            require(threw, "invalid STRATA_METAL_SHORT_READ_NO_STAGE_MAX must throw std::runtime_error");
+        }
+        {
+            MetalEndReadTestEngine env_eng;
+            env_eng.set_short_read_no_stage_max(-1);
+            require(env_eng.test_short_read_no_stage_max() == 0, "unset (-1) resolves to 0 (default OFF)");
+            env_eng.set_short_read_no_stage_max(0);
+            require(env_eng.test_short_read_no_stage_max() == 0, "explicit 0 resolves to 0");
+            env_eng.set_short_read_no_stage_max(31);
+            require(env_eng.test_short_read_no_stage_max() == 31, "explicit 31 resolves to 31");
+        }
+
+        require(Engine::parse_metal_scratch_sized_regrow_env(nullptr) == -1,
+                "unset STRATA_METAL_SCRATCH_SIZED_REGROW returns -1 (auto/off)");
+        require(Engine::parse_metal_scratch_sized_regrow_env("") == -1,
+                "empty STRATA_METAL_SCRATCH_SIZED_REGROW returns -1 (auto/off)");
+        require(Engine::parse_metal_scratch_sized_regrow_env("0") == 0, "0 -> 0");
+        require(Engine::parse_metal_scratch_sized_regrow_env("false") == 0, "false -> 0");
+        require(Engine::parse_metal_scratch_sized_regrow_env("off") == 0, "off -> 0");
+        require(Engine::parse_metal_scratch_sized_regrow_env("1") == 1, "1 -> 1");
+        require(Engine::parse_metal_scratch_sized_regrow_env("true") == 1, "true -> 1");
+        require(Engine::parse_metal_scratch_sized_regrow_env("on") == 1, "on -> 1");
+        for (const char* bad : {"2", "-1", "auto", "yes"}) {
+            bool threw = false;
+            try {
+                (void) Engine::parse_metal_scratch_sized_regrow_env(bad);
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            require(threw, "invalid STRATA_METAL_SCRATCH_SIZED_REGROW must throw std::runtime_error");
+        }
+
+        // (b) Bugfix #1: all=29, n_marks=1, !prompt_lends_ with NO_STAGE_MAX=0 must NOT regrow scratch_.
+        {
+            MetalEndReadTestEngine eng;
+            eng.setup_short_read_fixture(/*prompt_rows=*/512, 16 * GiB);
+            eng.set_short_read_no_stage_max(0);
+            eng.set_scratch_sized_regrow_env(0);
+            eng.end_read(/*allow_refill=*/false);
+            float* const few_ptr = eng.scratch_ptr();
+            require(eng.scratch_is_few() && eng.cur_buf_rows() == strata::poly::kStageRows - 1,
+                    "7b: shrunk to 31 rows before all=29 marked read");
+
+            std::vector<int32_t> toks(29, 1);
+            std::vector<uint8_t> mark_buf(eng.raw_state_bytes(), 0);
+            Engine::Mark mark{5, mark_buf.data()};
+            eng.eval_done_calls.clear();
+            eng.saved_mark_positions.clear();
+
+            require(eng.read(toks.data(), 29, &mark, 1), "7b: read(29, mark=5) succeeds");
+            require(eng.scratch_is_few() && eng.cur_buf_rows() == strata::poly::kStageRows - 1 &&
+                        eng.scratch_ptr() == few_ptr,
+                    "7b: Bugfix #1 — all=29, n_marks=1, !prompt_lends_ must NOT regrow scratch_");
+            require(!eng.deferred_mmq_flag() && eng.deferred_mmq_base() != nullptr,
+                    "7b: with NO_STAGE_MAX=0, all=29 still materializes deferred MMQ");
+            require(eng.eval_done_calls.size() == 2 &&
+                        eng.eval_done_calls[0].second == 5 && eng.eval_done_calls[1].second == 24,
+                    "7b: marked read splits into {5, 24} calls");
+            require(eng.saved_mark_positions.size() == 1 && eng.saved_mark_positions[0] == 5,
+                    "7b: mark checkpoint saved at exact position 5");
+            eng.end_read(/*allow_refill=*/false);
+        }
+
+        // (c) Part 2: STRATA_METAL_SHORT_READ_NO_STAGE_MAX=64
+        //     Use read_rows_ (1024) > rows_ (512), stage_ahead = 16 (so all >= stage_ahead), and bells() == false
+        //     to prove short_no_stage_read overrides the layer-major path and does NOT require bells().
+        {
+            MetalEndReadTestEngine eng;
+            eng.setup_short_read_fixture(/*prompt_rows=*/512, 16 * GiB, /*max_read_rows=*/1024);
+            eng.set_short_read_no_stage_max(64);
+            eng.set_scratch_sized_regrow_env(0);
+            eng.set_stage_ahead(16);
+            eng.mock_bells = false;
+            eng.end_read(/*allow_refill=*/false);
+            float* const few_ptr = eng.scratch_ptr();
+            require(eng.scratch_is_few() && eng.cur_buf_rows() == strata::poly::kStageRows - 1 &&
+                        eng.deferred_mmq_flag() && eng.stage_ptr() == nullptr,
+                    "7c: starting with few scratch, deferred MMQ, and null stage_");
+
+            // all=29 with mark at 5 -> overrides layer-major path into eval() chunks {5, 16, 8}, no regrow/MMQ/stage
+            {
+                std::vector<int32_t> toks(29, 2);
+                std::vector<uint8_t> mark_buf(eng.raw_state_bytes(), 0);
+                Engine::Mark mark{5, mark_buf.data()};
+                eng.eval_done_calls.clear();
+                eng.saved_mark_positions.clear();
+                require(eng.read(toks.data(), 29, &mark, 1), "7c: read(29, mark=5) succeeds");
+                require(eng.scratch_is_few() && eng.cur_buf_rows() == strata::poly::kStageRows - 1 &&
+                            eng.scratch_ptr() == few_ptr,
+                        "7c: all=29 skips scratch regrow");
+                require(eng.deferred_mmq_flag() && eng.deferred_mmq_base() == nullptr && eng.stage_ptr() == nullptr,
+                        "7c: all=29 skips deferred MMQ materialization and stage_ alloc");
+                require(eng.eval_done_calls.size() == 3 &&
+                            eng.eval_done_calls[0].second == 5 &&
+                            eng.eval_done_calls[1].second == 16 &&
+                            eng.eval_done_calls[2].second == 8,
+                        "7c: all=29 overrides layer-major into <=16 non-staged eval() calls {5, 16, 8}");
+                require(eng.saved_mark_positions.size() == 1 && eng.saved_mark_positions[0] == 5,
+                        "7c: all=29 preserves mark at pos 5");
+                eng.end_read(/*allow_refill=*/false);
+            }
+
+            // all=64 with mark at 5 -> overrides layer-major path into eval() chunks {5, 16, 16, 16, 11}, no regrow/MMQ/stage
+            {
+                const int64_t pos0 = eng.pos();
+                std::vector<int32_t> toks(64, 3);
+                std::vector<uint8_t> mark_buf(eng.raw_state_bytes(), 0);
+                Engine::Mark mark{5, mark_buf.data()};
+                eng.eval_done_calls.clear();
+                eng.saved_mark_positions.clear();
+                require(eng.read(toks.data(), 64, &mark, 1), "7c: read(64, mark=5) succeeds");
+                require(eng.scratch_is_few() && eng.cur_buf_rows() == strata::poly::kStageRows - 1 &&
+                            eng.scratch_ptr() == few_ptr,
+                        "7c: all=64 skips scratch regrow");
+                require(eng.deferred_mmq_flag() && eng.deferred_mmq_base() == nullptr && eng.stage_ptr() == nullptr,
+                        "7c: all=64 skips deferred MMQ materialization and stage_ alloc");
+                require(eng.eval_done_calls.size() == 5 &&
+                            eng.eval_done_calls[0].second == 5 &&
+                            eng.eval_done_calls[1].second == 16 &&
+                            eng.eval_done_calls[2].second == 16 &&
+                            eng.eval_done_calls[3].second == 16 &&
+                            eng.eval_done_calls[4].second == 11,
+                        "7c: all=64 overrides layer-major into <=16 non-staged eval() calls {5, 16, 16, 16, 11}");
+                require(eng.saved_mark_positions.size() == 1 && eng.saved_mark_positions[0] == pos0 + 5,
+                        "7c: all=64 preserves mark at pos0 + 5");
+                eng.end_read(/*allow_refill=*/false);
+            }
+
+            // all=65 (>64) with mark at 5 -> normal path: regrows scratch_, materializes MMQ, chunks {5, 60}
+            {
+                eng.set_stage_ahead(1024);
+                const int64_t pos0 = eng.pos();
+                std::vector<int32_t> toks(65, 4);
+                std::vector<uint8_t> mark_buf(eng.raw_state_bytes(), 0);
+                Engine::Mark mark{5, mark_buf.data()};
+                eng.eval_done_calls.clear();
+                eng.saved_mark_positions.clear();
+                require(eng.read(toks.data(), 65, &mark, 1), "7c: read(65, mark=5) succeeds");
+                require(!eng.scratch_is_few() && eng.cur_buf_rows() == 512,
+                        "7c: all=65 exceeds NO_STAGE_MAX=64 and regrows scratch_ via normal path");
+                require(!eng.deferred_mmq_flag() && eng.deferred_mmq_base() != nullptr,
+                        "7c: all=65 materializes deferred MMQ via normal path");
+                require(eng.eval_done_calls.size() == 2 &&
+                            eng.eval_done_calls[0].second == 5 &&
+                            eng.eval_done_calls[1].second == 60,
+                        "7c: all=65 uses normal call sizing {5, 60} instead of <=16 non-staged chunks");
+                require(eng.saved_mark_positions.size() == 1 && eng.saved_mark_positions[0] == pos0 + 5,
+                        "7c: all=65 preserves mark at pos0 + 5");
+                eng.end_read(/*allow_refill=*/false);
+            }
+        }
+
+        // (d) Part 3: STRATA_METAL_SCRATCH_SIZED_REGROW=1 (with read_rows_ = 1024 > rows_ = 512)
+        {
+            MetalEndReadTestEngine eng;
+            eng.setup_short_read_fixture(/*prompt_rows=*/512, 16 * GiB, /*max_read_rows=*/1024);
+            eng.set_short_read_no_stage_max(0);
+
+            // Bucket helper matrix (rows_=1024 temporarily, then restored to 512)
+            eng.set_rows_for_target_test(1024);
+            eng.set_scratch_sized_regrow_env(0);
+            require(eng.test_scratch_target_rows(106) == 1024, "sized_regrow=0 always returns rows_");
+            eng.set_scratch_sized_regrow_env(1);
+            require(eng.test_scratch_target_rows(0) == 1024, "need_rows=0 returns rows_");
+            require(eng.test_scratch_target_rows(32) == 128, "32 -> 128");
+            require(eng.test_scratch_target_rows(106) == 128, "106 -> 128");
+            require(eng.test_scratch_target_rows(128) == 128, "128 -> 128");
+            require(eng.test_scratch_target_rows(129) == 256, "129 -> 256");
+            require(eng.test_scratch_target_rows(200) == 256, "200 -> 256");
+            require(eng.test_scratch_target_rows(256) == 256, "256 -> 256");
+            require(eng.test_scratch_target_rows(257) == 512, "257 -> 512");
+            require(eng.test_scratch_target_rows(512) == 512, "512 -> 512");
+            require(eng.test_scratch_target_rows(513) == 1024, "513 -> 1024");
+            require(eng.test_scratch_target_rows(1024) == 1024, "1024 -> 1024");
+            eng.set_rows_for_target_test(512);
+
+            const size_t batch_b = eng.scratch_batch_bytes();
+            const size_t few_b = eng.scratch_few_bytes();
+            eng.end_read(/*allow_refill=*/false);
+            require(eng.scratch_is_few() && eng.cur_buf_rows() == strata::poly::kStageRows - 1 &&
+                        eng.scratch_cur_bytes() == few_b,
+                    "7d: shrunk to 31-row few scratch");
+
+            // take_prompt(106) -> buf_rows_ == 128, smaller alloc than 512-row batch
+            const uint64_t dev_at_few = eng.tracked_dev_bytes();
+            eng.call_take_prompt(106);
+            const size_t b128 = eng.scratch_cur_bytes();
+            float* const p128 = eng.scratch_ptr();
+            require(!eng.scratch_is_few() && eng.cur_buf_rows() == 128 && p128 != nullptr,
+                    "7d: take_prompt(106) regrows to buf_rows_==128");
+            require(b128 > few_b && b128 < batch_b,
+                    "7d: 128-row scratch is strictly between few and full 512-row batch");
+            require(eng.wf_ptr() != nullptr && eng.test_awork != nullptr && eng.test_q8w != nullptr,
+                    "7d: 128-row scratch populates batch-only pointers");
+            require(eng.logits_host_ptr() == static_cast<const float*>(strata::gpu::host_view(eng.logits_ptr())),
+                    "7d: 128-row scratch refreshes logits_host_");
+
+            // Subsequent take_prompt(100) <= 128 keeps existing 128-row scratch without reallocating
+            eng.call_take_prompt(100);
+            require(eng.cur_buf_rows() == 128 && eng.scratch_ptr() == p128,
+                    "7d: take_prompt(100) reuses 128-row scratch without regrow");
+
+            // Subsequent take_prompt(200) upgrades 128 -> 256
+            eng.call_take_prompt(200);
+            const size_t b256 = eng.scratch_cur_bytes();
+            require(!eng.scratch_is_few() && eng.cur_buf_rows() == 256 && eng.scratch_ptr() != nullptr,
+                    "7d: subsequent take_prompt(200) upgrades buf_rows_ 128 -> 256");
+            require(b256 > b128 && b256 < batch_b,
+                    "7d: 256-row scratch is strictly between 128-row and 512-row batch");
+            require(eng.logits_host_ptr() == static_cast<const float*>(strata::gpu::host_view(eng.logits_ptr())),
+                    "7d: 256-row upgrade refreshes logits_host_");
+
+            // Subsequent take_prompt(0) upgrades 256 -> rows_ (512)
+            eng.call_take_prompt(0);
+            require(!eng.scratch_is_few() && eng.cur_buf_rows() == 512 &&
+                        eng.scratch_cur_bytes() == batch_b,
+                    "7d: take_prompt(0) upgrades 256 -> rows_ (512)");
+
+            // end_read() shrinks back to 31 (few) and releases deferred MMQ
+            eng.end_read(/*allow_refill=*/false);
+            require(eng.scratch_is_few() && eng.cur_buf_rows() == strata::poly::kStageRows - 1 &&
+                        eng.scratch_cur_bytes() == few_b && eng.tracked_dev_bytes() == dev_at_few,
+                    "7d: end_read() shrinks back to 31 rows with exact tracked dev_alloc_bytes_");
+
+            // Engine::read(106, mark=5) with SIZED_REGROW=1 and read_rows_ > rows_ (eval path + layer-major path)
+            {
+                eng.set_stage_ahead(1024);
+                std::vector<int32_t> toks(106, 5);
+                std::vector<uint8_t> mark_buf(eng.raw_state_bytes(), 0);
+                Engine::Mark mark{5, mark_buf.data()};
+                eng.eval_done_calls.clear();
+                require(eng.read(toks.data(), 106, &mark, 1), "7d: read(106, mark=5) eval path succeeds with sized regrow");
+                require(!eng.scratch_is_few() && eng.cur_buf_rows() == 128 && eng.scratch_cur_bytes() == b128,
+                        "7d: read(106, mark=5) regrows to 128 rows (not 512)");
+                require(eng.eval_done_calls.size() == 2 &&
+                            eng.eval_done_calls[0].second == 5 &&
+                            eng.eval_done_calls[1].second == 101,
+                        "7d: read(106, mark=5) runs {5, 101} within 128-row cap");
+                eng.end_read(/*allow_refill=*/false);
+                require(eng.scratch_is_few() && eng.cur_buf_rows() == strata::poly::kStageRows - 1 &&
+                            eng.scratch_cur_bytes() == few_b && eng.tracked_dev_bytes() == dev_at_few,
+                        "7d: end_read() after 128-row read shrinks 128 -> 31 cleanly");
+
+                // Layer-major path with read_rows_ > rows_ AND buf_rows_ == 128 < rows_ (n_packs == 2 ping-pong r_)
+                eng.set_stage_ahead(16);
+                const int64_t pos0 = eng.pos();
+                eng.eval_done_calls.clear();
+                eng.saved_mark_positions.clear();
+                require(eng.read(toks.data(), 106, &mark, 1),
+                        "7d: layer-major read(106, mark=5) succeeds with read_rows_ > rows_ and buf_rows_==128");
+                require(eng.eval_done_calls.empty(), "7d: stage_ahead=16 genuinely took layer-major path");
+                require(!eng.scratch_is_few() && eng.cur_buf_rows() == 128 && eng.scratch_cur_bytes() == b128,
+                        "7d: layer-major read(106) keeps 128-row sized scratch");
+                require(eng.pos() == pos0 + 106, "7d: layer-major read(106) advances pos_ by 106");
+                require(eng.saved_mark_positions.size() == 1 && eng.saved_mark_positions[0] == pos0 + 5,
+                        "7d: layer-major read(106) saves mark at pos0 + 5");
+                eng.set_stage_ahead(1024);
+                eng.end_read(/*allow_refill=*/false);
+            }
+
+            // OOM rollback during initial sized regrow (31 -> 128) restores valid 31-row few scratch
+            eng.fail_next_non_few_scratch_alloc = true;
+            bool threw_sized_oom = false;
+            try {
+                eng.call_take_prompt(106);
+            } catch (const std::runtime_error&) {
+                threw_sized_oom = true;
+            }
+            require(threw_sized_oom, "7d: injected OOM during 128-row sized regrow must propagate");
+            require(eng.scratch_is_few() && eng.cur_buf_rows() == strata::poly::kStageRows - 1 &&
+                        eng.scratch_cur_bytes() == few_b,
+                    "7d: sized-regrow OOM rollback restores metal_scratch_is_few_==true, buf_rows_==31, few_b");
+            require(eng.scratch_ptr() != nullptr && eng.is_dev_tracked(eng.scratch_ptr()) &&
+                        eng.wf_ptr() == nullptr && eng.test_awork == nullptr && eng.test_q8w == nullptr,
+                    "7d: sized-regrow OOM rollback leaves valid tracked few scratch and cleared batch pointers");
+            require(eng.logits_host_ptr() == static_cast<const float*>(strata::gpu::host_view(eng.logits_ptr())),
+                    "7d: sized-regrow OOM rollback refreshes logits_host_");
+
+            // Upgrade-phase OOM (128 -> 256 fails on take_prompt(200)) rolls back cleanly to valid 31-row few scratch
+            eng.call_take_prompt(106);
+            require(!eng.scratch_is_few() && eng.cur_buf_rows() == 128 && eng.scratch_cur_bytes() == b128,
+                    "7d: 128-row scratch active before upgrade-phase OOM check");
+            eng.fail_next_non_few_scratch_alloc = true;
+            bool threw_upgrade_oom = false;
+            try {
+                eng.call_take_prompt(200);
+            } catch (const std::runtime_error&) {
+                threw_upgrade_oom = true;
+            }
+            require(threw_upgrade_oom, "7d: injected OOM during 128->256 upgrade must propagate");
+            require(eng.scratch_is_few() && eng.cur_buf_rows() == strata::poly::kStageRows - 1 &&
+                        eng.scratch_cur_bytes() == few_b && eng.scratch_ptr() != nullptr &&
+                        eng.is_dev_tracked(eng.scratch_ptr()) && eng.wf_ptr() == nullptr &&
+                        eng.logits_host_ptr() == static_cast<const float*>(strata::gpu::host_view(eng.logits_ptr())),
+                    "7d: upgrade-phase OOM rollback restores valid tracked 31-row few scratch");
+
+            // shrink_metal_scratch_to_few() single-OOM from buf_rows_==128 rolls back to prev_bytes (128-row, not 512-row)
+            eng.call_take_prompt(106);
+            require(!eng.scratch_is_few() && eng.cur_buf_rows() == 128 && eng.scratch_cur_bytes() == b128,
+                    "7d: 128-row scratch active before shrink rollback check");
+            eng.fail_next_few_scratch_alloc = true;
+            bool threw_shrink_oom = false;
+            try {
+                eng.end_read(/*allow_refill=*/false);
+            } catch (const std::runtime_error&) {
+                threw_shrink_oom = true;
+            }
+            require(threw_shrink_oom, "7d: injected OOM during 128->31 shrink must propagate");
+            require(!eng.scratch_is_few() && eng.cur_buf_rows() == 128 && eng.scratch_cur_bytes() == b128 &&
+                        eng.scratch_ptr() != nullptr && eng.is_dev_tracked(eng.scratch_ptr()) &&
+                        eng.wf_ptr() != nullptr &&
+                        eng.logits_host_ptr() == static_cast<const float*>(strata::gpu::host_view(eng.logits_ptr())),
+                    "7d: shrink OOM from 128-row must roll back to 128-row prev_bytes (not 512-row)");
+
+            // shrink_metal_scratch_to_few() double-OOM zeroes pointers & sets is_few=true/buf_rows=31/cur=0,
+            // and subsequent take_prompt() recovers cleanly via scratch_ == nullptr check.
+            eng.fail_all_scratch_alloc = true;
+            bool threw_shrink_double_oom = false;
+            try {
+                eng.end_read(/*allow_refill=*/false);
+            } catch (const std::runtime_error&) {
+                threw_shrink_double_oom = true;
+            }
+            eng.fail_all_scratch_alloc = false;
+            require(threw_shrink_double_oom, "7d: double-OOM during shrink must propagate");
+            require(eng.scratch_ptr() == nullptr && eng.scratch_is_few() &&
+                        eng.cur_buf_rows() == strata::poly::kStageRows - 1 && eng.scratch_cur_bytes() == 0 &&
+                        eng.wf_ptr() == nullptr && eng.logits_host_ptr() == eng.h_logits_ptr(),
+                    "7d: shrink double-OOM must zero pointers and reset buf_rows_=31, is_few_=true, cur_floats_=0");
+            eng.call_take_prompt(106);
+            require(!eng.scratch_is_few() && eng.cur_buf_rows() == 128 && eng.scratch_cur_bytes() == b128 &&
+                        eng.scratch_ptr() != nullptr && eng.is_dev_tracked(eng.scratch_ptr()) &&
+                        eng.logits_host_ptr() == static_cast<const float*>(strata::gpu::host_view(eng.logits_ptr())),
+                    "7d: take_prompt(106) after shrink double-OOM recovers cleanly to 128-row scratch");
+            eng.end_read(/*allow_refill=*/false);
+            require(eng.scratch_is_few() && eng.cur_buf_rows() == strata::poly::kStageRows - 1 &&
+                        eng.scratch_cur_bytes() == few_b,
+                    "7d: final end_read() shrinks back to 31-row few scratch");
+        }
     }
 
     std::printf("  [PASS] test_metal_temp_stage_reclaim_and_reseed\n");

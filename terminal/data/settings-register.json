@@ -31173,6 +31173,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_SCRATCH_SIZED_REGROW",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 15568,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in proportional Metal scratch_ regrow buckets ({128, 256, 512, rows_}) instead of jumping directly to full prompt-batch rows_ when regrowing from 31-row few scratch. Default OFF (=0); set =1 to enable.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_SERVE_WARMUP",
    "backends": [
     "metal"
@@ -31210,6 +31238,34 @@
    "status": "rollback",
    "owner": "metal/poly",
    "note": "Warm one-token graphs before serving. Follows autotune. Set to 0 to skip warmup.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_SHORT_READ_NO_STAGE_MAX",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 15566,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in short-read non-staged ceiling on Metal (integer in 0..256; unset=-1 defaults to 0=off). When > moe_stage_min_rows()-1 and Metal scratch_ is in 31-row few mode with end-read stage-free enabled, reads up to N tokens skip take_prompt(), deferred MMQ, temp stage_, cache shrink, and end-read-reclaim by chunking calls_ to <= moe_stage_min_rows()-1 through non-staged eval() / Engine::moe().",
    "retire_after": "",
    "retired_in": ""
   },
