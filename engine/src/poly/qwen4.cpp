@@ -128,6 +128,16 @@ bool q4_sycl_defer_gr() {
     return on;
 }
 #endif
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+// layer_tail() and agg_can_defer_tail() deferred FFN residual write (on unless STRATA_POLY_DEFER_GR=0)
+bool q4_cuda_defer_gr() noexcept {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_POLY_DEFER_GR");
+        return !(v && v[0] == '0');
+    }();
+    return on;
+}
+#endif
 
 bool q4_align_cache_every_enabled() noexcept {
     static const bool on = [] {
@@ -11639,6 +11649,9 @@ bool Qwen4::agg_can_defer_tail(int il) const {
     if (df2_ && !df2_tap_block_input_ && il < (int) df2_tap_slot_.size() && df2_tap_slot_[(size_t) il] >= 0)
         return false;
     if (opt_.defer_rank >= 0 && can_defer_step(il)) return false;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (!q4_cuda_defer_gr() || strata::kernels::cvec().covers(il)) return false;
+#endif
     return layers_[(size_t) il].moe && layers_[(size_t) il].mmq &&
            layers_[(size_t) (il + 1)].moe && layers_[(size_t) (il + 1)].mmq;
 }
@@ -11696,7 +11709,7 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
                hip_f16_wmma_enabled() && ((hip_f16_wmma_mask() & 3) == 3) &&
                !recording_ && !rows_of_ && !opt_.dump && !loop_on() && !halves_ && !in_co_read_ &&
                !hc_fp8_active() &&
-               (!in_read_ || all_cached() || calls_.size() <= 1) &&
+               !layer_major_read_ && (!in_read_ || all_cached() || calls_.size() <= 1) &&
                r_ != nullptr && gr_gate_ != nullptr && gr_xn_ != nullptr && gr_lo_ != nullptr &&
                ao_ != nullptr && fo_ != nullptr && dx_ != nullptr && sg_ != nullptr &&
                gr_inj_attn_ != nullptr && gr_inj_ffn_ != nullptr &&
@@ -12757,15 +12770,12 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
 #else
     // Defer FFN residual write into next layer's hc_attn gr_read_after_write (bitwise identical to q4_gr_write +
     // q4_gr_norm, eliminates 39 q4_gr_write launches and 39 full r_ HBM round-trips per pass on both decode & prefill).
-    static const bool cuda_defer_gr = [] {
-        const char* v = std::getenv("STRATA_POLY_DEFER_GR");
-        return !(v && v[0] == '0');
-    }();
+    const bool cuda_defer_gr = q4_cuda_defer_gr();
 #if defined(STRATA_POLY_HIP_F16_WMMA)
     bool hip_tail_done = false;
     if (Q4HipRes16State* st = q4_hip_res16_find(static_cast<const Engine*>(this)); st && st->any_active()) {
         if (st->moe_f16_deferred && st->moe_f16_rows == n) {
-            const bool seq_layers = !recording_ && !halves_ && !in_co_read_ &&
+            const bool seq_layers = !recording_ && !halves_ && !in_co_read_ && !layer_major_read_ &&
                                     (!in_read_ || all_cached() || calls_.size() <= 1) &&
                                     n >= kStageRows;
             const bool can_defer_next =
@@ -12818,7 +12828,7 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
         !(df2_ && !df2_tap_block_input_ && il < (int) df2_tap_slot_.size() &&
           df2_tap_slot_[(size_t) il] >= 0)) {
         const bool seq_layers = (whole_rec_ && !whole_chunk_end_) ||
-                                (!recording_ && !halves_ && !in_co_read_ &&
+                                (!recording_ && !halves_ && !in_co_read_ && !layer_major_read_ &&
                                  (!in_read_ || all_cached() || calls_.size() <= 1) &&
                                  (n >= kStageRows || !opt_.graphs));
         if (seq_layers) {
@@ -17990,7 +18000,7 @@ void Qwen4::router_scores(const Layer& L, int n) {
                 mmq_ && !prompt_lent_ && !work_lent_ &&
                 n_embd_ == 2048 && hc_ == 4 && hc_lr_ == 256 && hc_dim_ == 8192 &&
                 !recording_ && !rows_of_ && !opt_.dump && !loop_on() && !halves_ && !in_co_read_ &&
-                !hc_fp8_active() && (!in_read_ || all_cached() || calls_.size() <= 1) &&
+                !hc_fp8_active() && !layer_major_read_ && (!in_read_ || all_cached() || calls_.size() <= 1) &&
                 sg_ != nullptr && fo_ != nullptr && dx_ != nullptr &&
                 ((reinterpret_cast<uintptr_t>(fo_) & 15u) == 0u) &&
                 ((reinterpret_cast<uintptr_t>(dx_) & 7u) == 0u);
@@ -18617,7 +18627,7 @@ void Qwen4::moe_shared(const Layer& L, int il, int n) {
         mmq_ && !prompt_lent_ && !work_lent_ &&
         n_embd_ == 2048 && hc_ == 4 && hc_lr_ == 256 && hc_dim_ == 8192 &&
         !recording_ && !rows_of_ && !opt_.dump && !loop_on() && !halves_ && !in_co_read_ &&
-        !hc_fp8_active() && (!in_read_ || all_cached() || calls_.size() <= 1) &&
+        !hc_fp8_active() && !layer_major_read_ && (!in_read_ || all_cached() || calls_.size() <= 1) &&
         sg_ != nullptr && fo_ != nullptr && dx_ != nullptr &&
         ((reinterpret_cast<uintptr_t>(fo_) & 15u) == 0u) &&
         ((reinterpret_cast<uintptr_t>(dx_) & 7u) == 0u)) {
