@@ -44554,7 +44554,7 @@
    "reads": [
     {
      "file": "engine/src/poly/bulk_pin_mirror.hpp",
-     "line": 406,
+     "line": 412,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -44575,7 +44575,7 @@
    "last_date": null,
    "status": "opt-in",
    "owner": "poly",
-   "note": "MiB cap for the opt-in contiguous-plane bulk pinned mirror (STRATA_POLY_BULK_PIN_MIRROR=1); 0 = auto (Windows: min(8704 MiB, 27% of total RAM) bounded by safe headroom; Linux: min(avail/2, 50% of total RAM)) (engine/src/poly/bulk_pin_mirror.hpp)",
+   "note": "MiB cap for the opt-in contiguous-plane bulk pinned mirror (STRATA_POLY_BULK_PIN_MIRROR=1); 0 = auto (Windows: min(8704 MiB, 27% of total RAM) bounded by available RAM headroom; Linux: min(avail/2, 50% of total RAM)) (engine/src/poly/bulk_pin_mirror.hpp)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -44587,7 +44587,7 @@
    "reads": [
     {
      "file": "engine/src/poly/bulk_pin_mirror.hpp",
-     "line": 401,
+     "line": 407,
      "backend": "cuda",
      "fn": "getenv"
     }

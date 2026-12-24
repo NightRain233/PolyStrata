@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -375,11 +376,16 @@ inline size_t bulk_pin_mirror_cap_bytes_for(uint64_t total_ram_bytes, uint64_t a
         constexpr uint64_t kWinHardCap = uint64_t(8704) << 20;   // 8.5 GiB: keep >= 1.5 GiB headroom below 10 GiB WDDM cliff
         const uint64_t pct27 = (total_ram_bytes / 100) * 27 + ((total_ram_bytes % 100) * 27) / 100;
         uint64_t cap = std::min<uint64_t>(kWinHardCap, pct27);
-        constexpr uint64_t kEightGiB = uint64_t(8) << 30;
-        if (total_ram_bytes > kEightGiB) {
-            const uint64_t reserve = ple_direct ? (uint64_t(4) << 30) : (uint64_t(6) << 30);
-            const uint64_t headroom = total_ram_bytes > reserve ? (total_ram_bytes - reserve) : 0;
-            cap = std::min<uint64_t>(cap, headroom);
+        const uint64_t reserve = ple_direct ? (uint64_t(4) << 30) : (uint64_t(6) << 30);
+        if (avail_ram_bytes > 0) {
+            const uint64_t avail_headroom = avail_ram_bytes > reserve ? (avail_ram_bytes - reserve) : 0;
+            cap = std::min<uint64_t>(cap, avail_headroom);
+        } else {
+            constexpr uint64_t kEightGiB = uint64_t(8) << 30;
+            if (total_ram_bytes > kEightGiB) {
+                const uint64_t total_headroom = total_ram_bytes > reserve ? (total_ram_bytes - reserve) : 0;
+                cap = std::min<uint64_t>(cap, total_headroom);
+            }
         }
         return (size_t) std::min<uint64_t>(cap, kMaxSizeT);
     }
@@ -404,10 +410,11 @@ inline bool bulk_pin_mirror_enabled() noexcept {
 
 inline uint64_t bulk_pin_mirror_cap_mib_env() noexcept {
     const char* v = std::getenv("STRATA_POLY_BULK_PIN_CAP_MIB");
-    if (!v || !*v || v[0] == '-') return 0;
+    if (!v || v[0] < '0' || v[0] > '9') return 0;
+    errno = 0;
     char* end = nullptr;
     const unsigned long long mib = std::strtoull(v, &end, 10);
-    if (!end || *end != '\0') return 0;
+    if (errno != 0 || end == v || !end || *end != '\0') return 0;
     return (uint64_t) mib;
 }
 

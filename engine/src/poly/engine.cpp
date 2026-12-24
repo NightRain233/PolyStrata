@@ -24308,20 +24308,18 @@ void Engine::build_mirror() {
                 }
             }
         }
-        uint64_t total_ram = 0, avail_ram = 0;
+        uint64_t total_ram = 0;
+        const uint64_t avail_ram = (uint64_t) ram_available();
 #ifdef _WIN32
         MEMORYSTATUSEX ms{};
         ms.dwLength = sizeof(ms);
-        if (GlobalMemoryStatusEx(&ms)) {
-            total_ram = (uint64_t) ms.ullTotalPhys;
-            avail_ram = (uint64_t) ms.ullAvailPhys;
-        }
+        if (GlobalMemoryStatusEx(&ms)) total_ram = (uint64_t) ms.ullTotalPhys;
 #else
         total_ram = strata::platform::total_physical_memory();
-        avail_ram = (uint64_t) ram_available();
 #endif
         const size_t cap_bytes = bulk_pin_mirror_cap_bytes(total_ram, avail_ram, opt_.ple_direct != 0);
-        const BulkPinPlan plan = plan_bulk_pin_mirror(inputs, cap_bytes, 4, 4096);
+        const size_t slab_align = std::max<size_t>(4096, page_bytes());
+        const BulkPinPlan plan = plan_bulk_pin_mirror(inputs, cap_bytes, 4, slab_align);
         if (plan.total_bytes == 0 || plan.slabs.empty()) {
             std::fprintf(stderr, "strata-poly: bulk pinned mirror skipped (cap %.2f GiB, 0 experts fit)\n",
                          (double) cap_bytes / (double) (size_t(1) << 30));
@@ -24345,8 +24343,8 @@ void Engine::build_mirror() {
             slabs[s] = {static_cast<uint8_t*>(p), sz, false, true};
 #else
             void* p = nullptr;
-            const size_t aligned_sz = (sz + 4095) & ~size_t(4095);
-            if (posix_memalign(&p, 4096, aligned_sz) != 0 || !p) {
+            const size_t aligned_sz = detail::bulk_pin_align_up(sz, slab_align);
+            if (posix_memalign(&p, slab_align, aligned_sz) != 0 || !p) {
                 alloc_ok = false;
                 break;
             }

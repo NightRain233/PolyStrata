@@ -385,23 +385,34 @@ void test_cap_and_env() {
     constexpr uint64_t kGiB = uint64_t(1) << 30;
     constexpr uint64_t kMiB = uint64_t(1) << 20;
 
-    // 32 GiB Windows: min(8704 MiB, 27% of 32 GiB ~= 8.64 GiB) == 8704 MiB (8.5 GiB).
-    const size_t win32 = bulk_pin_mirror_cap_bytes_for(32 * kGiB, 20 * kGiB, false, true, 0);
-    expect(win32 == 8704 * kMiB, "Windows 32 GiB auto cap == 8.5 GiB (8704 MiB)");
-    expect(win32 <= 8704 * kMiB, "Windows 32 GiB auto cap <= 8.5 GiB");
+    // 32 GiB Windows idle (24 GiB avail): min(8704 MiB, 27% of 32 GiB, avail - reserve) == 8704 MiB (8.5 GiB).
+    const size_t win32_idle = bulk_pin_mirror_cap_bytes_for(32 * kGiB, 24 * kGiB, false, true, 0);
+    expect(win32_idle == 8704 * kMiB, "Windows 32 GiB idle (24 GiB avail) auto cap == 8.5 GiB (8704 MiB)");
+    const size_t win32_idle_ple = bulk_pin_mirror_cap_bytes_for(32 * kGiB, 24 * kGiB, true, true, 0);
+    expect(win32_idle_ple == 8704 * kMiB, "Windows 32 GiB idle (24 GiB avail, ple_direct) auto cap == 8.5 GiB");
+
+    // 32 GiB Windows busy (10 GiB avail): bounded by avail - (ple_direct ? 4 GiB : 6 GiB).
+    const size_t win32_busy_no_ple = bulk_pin_mirror_cap_bytes_for(32 * kGiB, 10 * kGiB, false, true, 0);
+    const size_t win32_busy_ple = bulk_pin_mirror_cap_bytes_for(32 * kGiB, 10 * kGiB, true, true, 0);
+    expect(win32_busy_no_ple == 4 * kGiB, "Windows 32 GiB busy (10 GiB avail, !ple_direct) == 4 GiB");
+    expect(win32_busy_ple == 6 * kGiB, "Windows 32 GiB busy (10 GiB avail, ple_direct) == 6 GiB");
+
+    // 32 GiB Windows starved (3 GiB avail < reserve): cleanly caps to 0.
+    const size_t win32_starved = bulk_pin_mirror_cap_bytes_for(32 * kGiB, 3 * kGiB, true, true, 0);
+    expect(win32_starved == 0, "Windows 32 GiB starved (3 GiB avail) == 0");
 
     // 64 GiB Windows: hard-capped at 8704 MiB (8.5 GiB WDDM cliff guard).
     const size_t win64 = bulk_pin_mirror_cap_bytes_for(64 * kGiB, 48 * kGiB, false, true, 0);
     expect(win64 == 8704 * kMiB, "Windows 64 GiB hard-capped at 8.5 GiB");
 
-    // 16 GiB Windows: 27% of 16 GiB (~4.32 GiB) < 8.5 GiB and < 10 GiB headroom.
-    const size_t win16 = bulk_pin_mirror_cap_bytes_for(16 * kGiB, 10 * kGiB, false, true, 0);
+    // 16 GiB Windows (12 GiB avail): 27% of 16 GiB (~4.32 GiB) < 6 GiB headroom and < 8.5 GiB.
+    const size_t win16 = bulk_pin_mirror_cap_bytes_for(16 * kGiB, 12 * kGiB, false, true, 0);
     expect(win16 > 4 * kGiB && win16 < 5 * kGiB, "Windows 16 GiB auto cap == 27% (~4.32 GiB)");
 
-    // 8300 MiB (> 8 GiB) Windows: ple_direct=false reserves 6 GiB (2156 MiB < 27%=2241 MiB), ple_direct=true relaxes to 4 GiB.
-    const size_t win8_3_no_ple = bulk_pin_mirror_cap_bytes_for(uint64_t(8300) * kMiB, 5 * kGiB, false, true, 0);
-    const size_t win8_3_ple = bulk_pin_mirror_cap_bytes_for(uint64_t(8300) * kMiB, 5 * kGiB, true, true, 0);
-    expect(win8_3_no_ple < win8_3_ple, "Windows ple_direct headroom relaxes reserve from 6 GiB to 4 GiB");
+    // 8300 MiB (> 8 GiB) Windows with unknown avail (0): fallback reserve check against total_ram_bytes.
+    const size_t win8_3_no_ple = bulk_pin_mirror_cap_bytes_for(uint64_t(8300) * kMiB, 0, false, true, 0);
+    const size_t win8_3_ple = bulk_pin_mirror_cap_bytes_for(uint64_t(8300) * kMiB, 0, true, true, 0);
+    expect(win8_3_no_ple < win8_3_ple, "Windows fallback reserve relaxes from 6 GiB to 4 GiB when ple_direct");
 
     // Linux 64 GiB total, 30 GiB avail -> min(15 GiB, 32 GiB) = 15 GiB.
     const size_t lin64 = bulk_pin_mirror_cap_bytes_for(64 * kGiB, 30 * kGiB, false, false, 0);
@@ -410,23 +421,36 @@ void test_cap_and_env() {
     // Explicit env override via STRATA_POLY_BULK_PIN_CAP_MIB remains unrestricted (e.g. 4096 MiB and 10240 MiB).
     {
         ScopedEnv e("STRATA_POLY_BULK_PIN_CAP_MIB", "4096");
-        expect(bulk_pin_mirror_cap_bytes(32 * kGiB, 20 * kGiB, false) == 4096 * kMiB,
+        expect(bulk_pin_mirror_cap_mib_env() == 4096, "STRATA_POLY_BULK_PIN_CAP_MIB=4096 parses to 4096");
+        expect(bulk_pin_mirror_cap_bytes(32 * kGiB, 24 * kGiB, false) == 4096 * kMiB,
                "STRATA_POLY_BULK_PIN_CAP_MIB=4096 overrides auto cap");
     }
     {
         ScopedEnv e("STRATA_POLY_BULK_PIN_CAP_MIB", "10240");
-        expect(bulk_pin_mirror_cap_bytes(32 * kGiB, 20 * kGiB, false) == 10240 * kMiB,
+        expect(bulk_pin_mirror_cap_bytes(32 * kGiB, 24 * kGiB, false) == 10240 * kMiB,
                "STRATA_POLY_BULK_PIN_CAP_MIB=10240 overrides above 8.5 GiB auto cap");
     }
     {
         ScopedEnv e("STRATA_POLY_BULK_PIN_CAP_MIB", "0");
-        const size_t auto_cap = bulk_pin_mirror_cap_bytes(32 * kGiB, 20 * kGiB, false);
+        expect(bulk_pin_mirror_cap_mib_env() == 0, "STRATA_POLY_BULK_PIN_CAP_MIB=0 parses to 0 (auto)");
+        const size_t auto_cap = bulk_pin_mirror_cap_bytes(32 * kGiB, 24 * kGiB, false);
         expect(auto_cap > 0, "STRATA_POLY_BULK_PIN_CAP_MIB=0 uses auto cap");
     }
+    for (const char* bad : {"-512", " -512", "+512", " 4096", "4096abc", "99999999999999999999999999", ""}) {
+        ScopedEnv e("STRATA_POLY_BULK_PIN_CAP_MIB", bad);
+        expect(bulk_pin_mirror_cap_mib_env() == 0, "invalid/whitespace/sign/overflow CAP_MIB returns 0");
+    }
+
+    // 64 KiB OS page alignment (e.g. ARM64 Linux 64 KiB page kernel) stays aligned across slabs & planes.
     {
-        ScopedEnv e("STRATA_POLY_BULK_PIN_CAP_MIB", "-512");
-        const size_t auto_cap = bulk_pin_mirror_cap_bytes(32 * kGiB, 20 * kGiB, false);
-        expect(auto_cap > 0, "invalid negative cap falls back to auto");
+        BulkPinLayerInput in{};
+        in.il = 0;
+        in.gu_step = 12288;
+        in.d_bytes = 6144;
+        in.cold_experts = {0, 1, 2, 3, 4};
+        const BulkPinPlan p64 = plan_bulk_pin_mirror({in}, size_t(1) << 20, 4, 65536);
+        verify_plan_invariants(p64, size_t(1) << 20, 4, 65536, "64 KiB page alignment invariants");
+        expect(p64.n_cold_included == 5 && p64.total_bytes == 2 * 65536, "64 KiB alignment packs gu + d cleanly");
     }
 
     // Default-OFF env switch STRATA_POLY_BULK_PIN_MIRROR.
