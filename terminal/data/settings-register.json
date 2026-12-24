@@ -44547,6 +44547,72 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_BULK_PIN_CAP_MIB",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/bulk_pin_mirror.hpp",
+     "line": 387,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "MiB cap for the opt-in contiguous-plane bulk pinned mirror (STRATA_POLY_BULK_PIN_MIRROR=1); 0 = auto (Windows: min(10240 MiB, 31% of total RAM) bounded by safe headroom; Linux: min(avail/2, 50% of total RAM)) (engine/src/poly/bulk_pin_mirror.hpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_BULK_PIN_MIRROR",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/bulk_pin_mirror.hpp",
+     "line": 382,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "1: opt-in immutable contiguous-plane bulk pinned host mirror (1..4 VirtualAlloc/posix_memalign + cudaHostRegisterPortable slabs) for coalesced 2-call H2D Copy Engine staging on CUDA; default OFF leaving legacy mirror and staging paths byte-identical (engine/src/poly/bulk_pin_mirror.hpp, engine/src/poly/engine.cpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_CARDS",
    "backends": [
     "cuda-hip"

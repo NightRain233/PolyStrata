@@ -14,6 +14,9 @@
 // memory, and the next one goes on from them.
 #pragma once
 
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+#include "bulk_pin_mirror.hpp"
+#endif
 #include "checkpoint_dtype.hpp"
 #include "cpu_experts.hpp"
 #include "host_res_alloc.hpp"
@@ -2409,6 +2412,40 @@ protected:
     const uint8_t* mirror(int il, int e) const {
         return mirror_of_.empty() ? nullptr : mirror_of_[(size_t) il * (size_t) n_expert_ + (size_t) e];
     }
+    bool bulk_pin_empty() const noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+        return bulk_pin_.empty();
+#else
+        return true;
+#endif
+    }
+    bool bulk_pin_has(int il, int e) const noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+        return bulk_pin_.has(il, e);
+#else
+        (void) il;
+        (void) e;
+        return false;
+#endif
+    }
+    const uint8_t* bulk_pin_gu(int il, int e) const noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+        return bulk_pin_.gu(il, e);
+#else
+        (void) il;
+        (void) e;
+        return nullptr;
+#endif
+    }
+    const uint8_t* bulk_pin_d(int il, int e) const noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+        return bulk_pin_.d(il, e);
+#else
+        (void) il;
+        (void) e;
+        return nullptr;
+#endif
+    }
     uint8_t* mirror_take(int il);             ///< a spare slot of the layer's size, or null
     void lock_queue(int il, int e);           ///< Options::lock_experts: for lock_loop() to copy into the mirror
     void lock_loop();
@@ -2891,6 +2928,11 @@ protected:
     std::vector<std::vector<uint8_t*>> mirror_spare_;   ///< per trade class: free slots
     std::vector<size_t> mirror_stride_;             ///< per trade class: a slot's bytes
     bool mirror_registered_ = false;                ///< the pieces are cudaHostRegister()'s, not cudaMallocHost()'s
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+    BulkPinMirror bulk_pin_;                        ///< opt-in immutable contiguous-plane bulk pinned mirror
+    std::vector<BulkPinDmaRun> bulk_pin_gu_runs_;   ///< reusable coalesced [gu] DMA runs for stage()
+    std::vector<BulkPinDmaRun> bulk_pin_d_runs_;    ///< reusable coalesced [d] DMA runs for stage()
+#endif
     // Options::lock_experts: lock_loop()'s thread, the experts asked of it (layer * n_expert + expert) and the copies
     // it has made, with their slots, under lock_m_; lock_done_n_ is lock_done_'s size, for lock_settle() to look at
     // without the lock.  lock_blocks_ are the thread's pinned pieces, freed once it is joined.  lock_idle_: no request

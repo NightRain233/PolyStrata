@@ -1287,6 +1287,9 @@ if(STRATA_BUILD_TESTS)
   add_executable(poly_sycl_xe_caps_test src/poly/sycl_xe_caps_test.cpp)
   target_include_directories(poly_sycl_xe_caps_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/sycl/src/poly)
   add_test(NAME poly_sycl_xe_caps_test COMMAND poly_sycl_xe_caps_test)
+  add_executable(poly_bulk_pin_mirror_test src/poly/bulk_pin_mirror_test.cpp)
+  target_include_directories(poly_bulk_pin_mirror_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+  add_test(NAME poly_bulk_pin_mirror_test COMMAND poly_bulk_pin_mirror_test)
 endif()
 
 # Opt-in multi-arch compiler parallelism & Ninja GPU compile job pool (all default 0 / disabled).
