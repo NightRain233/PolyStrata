@@ -1,0 +1,89 @@
+// Pure-C++17 opt-in policy and eligibility predicates for CUDA fused HC/GR norm -> direct q8_planes
+// activation quantization (STRATA_POLY_GR_NORM_Q8_FUSED=1, default OFF).
+#pragma once
+
+#include <cstdlib>
+
+namespace strata::poly {
+
+constexpr int kGrNormQ8TypeQ8_0 = 8;
+constexpr int kGrNormQ8TypeQ8Planes = 1002;
+
+namespace detail {
+
+constexpr char gr_norm_q8_ascii_lower(char c) noexcept {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
+constexpr bool gr_norm_q8_eq_ascii_ci(const char* a, const char* b) noexcept {
+    if (!a || !b) return false;
+    while (*a != '\0' && *b != '\0') {
+        if (gr_norm_q8_ascii_lower(*a) != *b) return false;
+        ++a;
+        ++b;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+constexpr bool gr_norm_q8_is_supported_type(int ggml_type) noexcept {
+    return ggml_type == kGrNormQ8TypeQ8_0 || ggml_type == kGrNormQ8TypeQ8Planes;
+}
+
+}  // namespace detail
+
+/// Strict ASCII case-insensitive env parser: accepts "1", "true", "on", "yes" only; default false.
+constexpr bool parse_gr_norm_q8_fused_env(const char* val) noexcept {
+    if (!val || *val == '\0') return false;
+    return detail::gr_norm_q8_eq_ascii_ci(val, "1") || detail::gr_norm_q8_eq_ascii_ci(val, "true") ||
+           detail::gr_norm_q8_eq_ascii_ci(val, "on") || detail::gr_norm_q8_eq_ascii_ci(val, "yes");
+}
+
+/// True when opt-in CUDA fused GR norm -> q8_planes activation quantization is enabled (default OFF).
+/// Always false on Metal, SYCL, and HIP.
+inline bool gr_norm_q8_fused_enabled() noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    static const bool on = []() noexcept {
+        const char* v = std::getenv("STRATA_POLY_GR_NORM_Q8_FUSED");
+        return v != nullptr && parse_gr_norm_q8_fused_env(v);
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
+
+struct GrNormQ8Eligibility {
+    bool opt_in = false;
+    bool gr_up_fusable = false;
+    bool q_first = false;
+    int n = 0;
+    int n_embd = 0;
+    int hc = 0;
+    bool merged_down_inject = false;
+    int w_first_type = 0;
+    float w_first_scale = 0.0f;
+    int w_first_n_in = 0;
+    int w_first_n_out = 0;
+    bool has_inject = false;
+    int inject_type = 0;
+    float inject_scale = 0.0f;
+    int inject_n_in = 0;
+    int inject_n_out = 0;
+};
+
+/// Pure eligibility predicate for fused GR norm -> direct q8_planes activation quantization + DenseTc::mul_q8_prepared.
+constexpr bool gr_norm_q8_fused_eligible(const GrNormQ8Eligibility& e) noexcept {
+    if (!e.opt_in || !e.gr_up_fusable || e.q_first) return false;
+    if (e.n < 32 || e.n_embd != 2048 || e.hc != 4) return false;
+    if (!detail::gr_norm_q8_is_supported_type(e.w_first_type)) return false;
+    if (e.w_first_scale != 1.0f || e.w_first_n_in != 8192 || e.w_first_n_out < 32) return false;
+    if (!e.merged_down_inject && e.has_inject) {
+        if (!detail::gr_norm_q8_is_supported_type(e.inject_type)) return false;
+        if (e.inject_scale != 1.0f || e.inject_n_in != 8192 || e.inject_n_out < 1) return false;
+        // DenseTc::mul_q8_prepared requires n_out >= 32 for kTypeQ8Planes; narrow inject uses Q8_0.
+        if (e.inject_type == kGrNormQ8TypeQ8Planes && e.inject_n_out < 32) return false;
+    }
+    return true;
+}
+
+}  // namespace strata::poly

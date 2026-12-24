@@ -49905,6 +49905,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_GR_NORM_Q8_FUSED",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/gr_norm_q8_policy.hpp",
+     "line": 46,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in (default 0, CUDA only): fuse Qwen4 Hyper-Connection RMSNorm directly into prefill_q8 activation quantization (skipping dead FP32 gr_xn_ write when gr_up_fused is active) and repack eligible Q8_0 hc_attn/ffn down/down_inject weights to q8_planes in-place.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_HC_FP8",
    "backends": [
     "cuda-hip"
