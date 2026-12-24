@@ -3008,6 +3008,7 @@ protected:
     long long* h_at_ = nullptr;   ///< pinned (two ping-pong halves of h_at_stride_ elements)
     size_t h_at_stride_ = 0;
     bool recording_ = false;      ///< a layer's launches are being recorded: positions are read from at_
+    bool draft_graph_rec_ = false;  ///< opt-in CUDA draft_rows_of() graph capture (STRATA_POLY_CUDA_DRAFT_GRAPH=1)
     bool recorded_ = false;       ///< took_record()
 
     // geometry

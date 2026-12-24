@@ -31,7 +31,7 @@ struct Buffer {
 };
 
 void run(int type, int width, const char* head_file, const char* vocab_file, cudaStream_t st) {
-    constexpr int max_cols = 8;
+    const int max_cols = head_file ? 8 : 32;
     const int full = head_file ? 248320 : 271;
     const bool floating = type == 0 || type == 1 || type == 30;
     const size_t rb = floating ? width * (type == 0 ? 4 : 2) : kernels::native_mmvq_weight_bytes(type, width, 1);
@@ -95,8 +95,11 @@ void run(int type, int width, const char* head_file, const char* vocab_file, cud
         check(cudaMemcpyAsync(half_ref.p, decoded.data(), decoded.size() * sizeof(float), cudaMemcpyHostToDevice, st));
         check(cudaStreamSynchronize(st));
     }
-    for (int m = 1; m <= max_cols; ++m) {
-        if (head_file && m != 1 && m != 2 && m != 4 && m != 8) continue;
+    const size_t q8_row = kernels::native_q8_1_bytes(width);
+    const std::vector<int> col_counts = head_file
+                                            ? std::vector<int>{1, 2, 4, 8}
+                                            : std::vector<int>{1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 24, 32};
+    for (int m : col_counts) {
         const auto launch = [&](int mode) {
             if (mode == 2) {
                 q4_draft_head_indexed_gemv(w.p, type, map.p, x.p, xq.p, indexed.p, width, count, m, st);
@@ -108,11 +111,18 @@ void run(int type, int width, const char* head_file, const char* vocab_file, cud
             }
             const void* matrix = mode == 1 ? gathered.p : w.p;
             const int rows = mode == 3 ? 131072 : mode == 0 ? full : count;
-            if (!floating) kernels::native_mmvq(type, matrix, xq.p, ref.p, width, rows, m, st);
+            if (!floating) {
+                for (int c0 = 0; c0 < m; c0 += 8) {
+                    const int chunk = std::min(8, m - c0);
+                    kernels::native_mmvq(type, matrix, xq.p + size_t(c0) * q8_row,
+                                         ref.p + size_t(c0) * size_t(rows), width, rows, chunk, st);
+                }
+            }
             else if (type == 30) gemv_bf16(static_cast<const uint16_t*>(matrix), x.p, ref.p, width, rows, rows, m, st);
             else gemv_f32(type == 1 ? half_ref.p : static_cast<const float*>(matrix), x.p, ref.p, width, rows, rows, m, st);
         };
         launch(1);
+        check(cudaMemsetAsync(indexed.p, 0, size_t(count) * size_t(m) * sizeof(float), st));
         check(cudaStreamSynchronize(st));
         cudaGraph_t graph;
         cudaGraphExec_t exec;
@@ -127,7 +137,20 @@ void run(int type, int width, const char* head_file, const char* vocab_file, cud
         std::vector<float> a(size_t(count) * m), b(a.size());
         check(cudaMemcpy(a.data(), ref.p, a.size() * sizeof(float), cudaMemcpyDeviceToHost));
         check(cudaMemcpy(b.data(), indexed.p, b.size() * sizeof(float), cudaMemcpyDeviceToHost));
-        if (std::memcmp(a.data(), b.data(), a.size() * sizeof(float))) {
+        if (type == 30) {
+            // gemv_bf16 uses 8-wide vectorized accumulation (gemv_rows_bf16_vec8_kernel) whereas
+            // q4_draft_head_indexed_float reduces scalar-strided, allowing <=1e-5 relative rounding diff;
+            // CUDA Graph replay vs eager indexed remains strictly bit-exact below.
+            for (size_t i = 0; i < a.size(); ++i) {
+                const float ae = std::fabs(b[i] - a[i]);
+                const float re = ae / std::max(1.0f, std::fabs(a[i]));
+                if (!std::isfinite(b[i]) || re > 1e-5f) {
+                    std::fprintf(stderr, "bf16 mismatch width=%d m=%d index=%zu gathered=%a indexed=%a rel=%.3e\n",
+                                 width, m, i, a[i], b[i], re);
+                    throw std::runtime_error("indexed/gathered parity");
+                }
+            }
+        } else if (std::memcmp(a.data(), b.data(), a.size() * sizeof(float))) {
             const auto first = std::mismatch(a.begin(), a.end(), b.begin(), [](float left, float right) {
                 return std::memcmp(&left, &right, sizeof(float)) == 0;
             });
@@ -180,7 +203,7 @@ void run(int type, int width, const char* head_file, const char* vocab_file, cud
 }
 
 void run_fast_tc(int type, int width, int count, bool bench, cudaStream_t st) {
-    constexpr int max_cols = 8;
+    constexpr int max_cols = 32;
     const int full = std::max(count + 138, count * 2);
     const size_t rb = kernels::native_mmvq_weight_bytes(type, width, 1);
     std::vector<uint8_t> weights(size_t(full) * rb);
@@ -211,11 +234,18 @@ void run_fast_tc(int type, int width, int count, bool bench, cudaStream_t st) {
     check(cudaMemcpyAsync(x.p, acts.data(), acts.size() * sizeof(float), cudaMemcpyHostToDevice, st));
     kernels::native_quantize_q8_1(x.p, xq.p, width, max_cols, st);
 
-    const std::vector<int> ms = bench ? std::vector<int>{1, 2, 4, 8} : std::vector<int>{1, 2, 3, 4, 7, 8};
+    const size_t q8_row = kernels::native_q8_1_bytes(width);
+    const std::vector<int> ms = bench
+                                    ? std::vector<int>{1, 2, 4, 8, 16, 32}
+                                    : std::vector<int>{1, 2, 3, 4, 7, 8, 9, 16, 24, 32};
     float worst_abs = 0.0f, worst_rel = 0.0f;
     for (int m : ms) {
         const size_t n_out = size_t(count) * size_t(m);
-        kernels::native_mmvq(type, gathered.p, xq.p, ref.p, width, count, m, st);
+        for (int c0 = 0; c0 < m; c0 += 8) {
+            const int chunk = std::min(8, m - c0);
+            kernels::native_mmvq(type, gathered.p, xq.p + size_t(c0) * q8_row,
+                                 ref.p + size_t(c0) * size_t(count), width, count, chunk, st);
+        }
         check(cudaMemsetAsync(fast_out.p, 0, n_out * sizeof(float), st));
         q4_draft_head_indexed_gemv_fast(w.p, type, map.p, x.p, xq.p, fast_out.p, width, count, m, st);
         check(cudaStreamSynchronize(st));
@@ -225,6 +255,10 @@ void run_fast_tc(int type, int width, int count, bool bench, cudaStream_t st) {
         check(cudaMemcpy(b.data(), fast_out.p, n_out * sizeof(float), cudaMemcpyDeviceToHost));
         if (m == 1 && std::memcmp(a.data(), b.data(), n_out * sizeof(float)) != 0)
             throw std::runtime_error("fast_tc m=1 fallback must be bit-exact");
+        if (m == 9 && std::memcmp(a.data() + size_t(8) * size_t(count),
+                                  b.data() + size_t(8) * size_t(count),
+                                  size_t(count) * sizeof(float)) != 0)
+            throw std::runtime_error("fast_tc m=9 tail chunk==1 fallback must be bit-exact");
         double sum_sq = 0.0, diff_sq = 0.0;
         for (size_t i = 0; i < n_out; ++i) {
             const double ai = static_cast<double>(a[i]);
@@ -252,8 +286,8 @@ void run_fast_tc(int type, int width, int count, bool bench, cudaStream_t st) {
             throw std::runtime_error("fast_tc rel_l2 parity");
         }
 
-        // Exercise 2-byte-aligned (!aligned16) weight pointer staging fallback at m=4 and m=8
-        if (m == 4 || m == 8) {
+        // Exercise 2-byte-aligned (!aligned16) weight pointer staging fallback at m=4, 8, 16, 32
+        if (m == 4 || m == 8 || m == 16 || m == 32) {
             check(cudaMemsetAsync(graph_out.p, 0, n_out * sizeof(float), st));
             q4_draft_head_indexed_gemv_fast(w_shift.p + 2, type, map.p, x.p, xq.p, graph_out.p, width, count, m, st);
             check(cudaStreamSynchronize(st));
@@ -331,7 +365,7 @@ void run_likeliest_remap_batch_test(cudaStream_t st) {
         Buffer<int32_t> d_vocab(n);
         check(cudaMemcpyAsync(d_vocab.p, vocab.data(), vocab.size() * sizeof(int32_t), cudaMemcpyHostToDevice, st));
 
-        for (int rows : {1, 4, 8}) {
+        for (int rows : {1, 4, 8, 16, 32}) {
             for (int use_vocab : {1, 0}) {
                 const int32_t* vp = use_vocab ? d_vocab.p : nullptr;
                 std::vector<float> h_logits(size_t(rows) * size_t(n));
@@ -436,7 +470,7 @@ void run_likeliest_remap_batch_test(cudaStream_t st) {
             std::memcmp(&ho.prob, &hr.prob, sizeof(float)) != 0 || ho.prob != 0.0f)
             throw std::runtime_error("remap_batch 1-row -Inf mismatch");
     }
-    std::printf("PASS q4_likeliest_remap_batch bit-exact parity (n=133,32768; rows=1,4,8; ties,-Inf,graph)\n");
+    std::printf("PASS q4_likeliest_remap_batch bit-exact parity (n=133,32768; rows=1,4,8,16,32; ties,-Inf,graph)\n");
 }
 }  // namespace
 

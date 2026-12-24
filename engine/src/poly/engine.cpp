@@ -19092,6 +19092,14 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
         return;
     }
 #endif
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+    // Under opt-in CUDA draft_rows_of() graph capture (e.g. m==32==kStageRows), bypass cuBLAS gemm_f32 and
+    // Mmq::mul (whose bounds==nullptr path H2D-copies pageable mutable Mmq::Ctx::bounds_host) so capture stays
+    // strictly on graph-safe gemv_f32/gemv_bf16/wide_mmvq/native_mmvq. Default-OFF trunk paths stay untouched.
+    const bool skip_cuda_rec = draft_graph_rec_;
+#else
+    constexpr bool skip_cuda_rec = false;
+#endif
     if (w.type == kTypeF32 || w.type == kTypeBF16) {
         const int per = rows_per_x ? rows_per_x : w.n_out;
         const size_t count = (size_t) w.n_in * w.n_out;
@@ -19124,7 +19132,7 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
 #else
         constexpr bool skip_bf16_gemm = false;
 #endif
-        if (!skip_bf16_gemm && n >= kStageRows && w.n_out > 1 && (w.type == kTypeF32 || (wf_ && count <= bf16_max_))) {
+        if (!skip_bf16_gemm && !skip_cuda_rec && n >= kStageRows && w.n_out > 1 && (w.type == kTypeF32 || (wf_ && count <= bf16_max_))) {
 #if defined(STRATA_POLY_HIP_F16_WMMA)
             if ((w.type == kTypeF32 || w.type == kTypeBF16) && !prompt_lent_ && !work_lent_ && mqx_ &&
                 hip_f16_wmma_dense_takes((int) w.type, w.n_out, w.n_in) &&
@@ -19195,7 +19203,7 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
         if (hip_q6k_head_mul(w.p, head_xq, y, w.n_in, w.n_out, n, st_)) return;
     }
 #endif
-    if (!skip_mmq && mmq_ && n >= kStageRows && Mmq::fits((int) w.type, w.n_out, w.n_in)) {
+    if (!skip_mmq && !skip_cuda_rec && mmq_ && n >= kStageRows && Mmq::fits((int) w.type, w.n_out, w.n_in)) {
         if (prompt_lent_ || work_lent_)
             throw std::logic_error("a prompt's product with its buffers lent to the expert cache");
 #if defined(STRATA_POLY_HIP_F16_WMMA)

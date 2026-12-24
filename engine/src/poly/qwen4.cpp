@@ -1687,6 +1687,11 @@ bool Qwen4::mat_uses_q8_1(const Dev& d, int n) const noexcept {
         return false;
     }
 #endif
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+    // Match Engine::lin_raw() under opt-in CUDA draft_rows_of() graph capture (e.g. m==32==kStageRows):
+    // keep quantized projections on graph-safe Q8_1 wide_mmvq/native_mmvq instead of Mmq::mul().
+    if (draft_graph_rec_) return true;
+#endif
     return !(mmq_ && n >= kStageRows && Mmq::fits((int) d.type, d.n_out, d.n_in));
 }
 
@@ -4492,8 +4497,8 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
 // (rows x hc x n_embd) is never written or read back.  The up matrix is dequantized to BF16 for the call.
 bool Qwen4::gr_up_fusable(const GrWeights& w, int n) const {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
-    return hc_up_fused_switch() && n >= kStageRows && hc_ == 4 && gr_inv_ && gr_lob_ && gr_wup_ && w.norm.p && w.up.p &&
-           w.up.scale == 1.0f && w.up.n_in == hc_lr_ && w.up.n_out == hc_dim_ &&
+    return hc_up_fused_switch() && !draft_graph_rec_ && n >= kStageRows && hc_ == 4 && gr_inv_ && gr_lob_ && gr_wup_ &&
+           w.norm.p && w.up.p && w.up.scale == 1.0f && w.up.n_in == hc_lr_ && w.up.n_out == hc_dim_ &&
            strata::kernels::dequant_bf16_supported((int) w.up.type);
 #else
     (void) w; (void) n;
@@ -18955,12 +18960,19 @@ void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likelie
     const size_t dh = (size_t) hc_dim_;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
     const bool cuda_fast = cuda_draft_graph_enabled();
+    const int max_cuda_cap = std::min({(prompt_lent_ || work_lent_) ? (kStageRows - 1) : 32,
+                                       kQsaSegMaxRows,
+                                       buf_rows_ / 2,
+                                       std::max(1, rows_ / hc_),
+                                       std::max(1, (int) (h_at_stride_ / 2)),
+                                       out ? std::max(1, wlogits_rows_) : 32});
+    const int step_cap = cuda_fast
+                             ? std::max(1, max_cuda_cap)
+                             : std::max(1, std::min({8, buf_rows_ / 2, std::max(1, std::min(rows_, buf_rows_) / hc_)}));
 #else
     constexpr bool cuda_fast = false;
+    const int step_cap = std::max(1, std::min({8, buf_rows_ / 2, std::max(1, std::min(rows_, buf_rows_) / hc_)}));
 #endif
-    const int step_cap = cuda_fast
-                             ? std::max(1, std::min({8, buf_rows_ / 2, std::max(1, rows_ / hc_)}))
-                             : std::max(1, std::min({8, buf_rows_ / 2, std::max(1, std::min(rows_, buf_rows_) / hc_)}));
     const int home = bound_;
     struct RestoreBound {
         Qwen4& self;
@@ -19185,12 +19197,14 @@ void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likelie
             kernels::native_mmvq_ids_supported((int) L.d_type);
         const bool can_graph =
             cuda_fast && opt_.graphs && all_cached() && !bell_ && !basinkv_on() && kv_ring() == 0 &&
-            d_seg_slots_ != nullptr && S.seg_idx >= 0 && seg_slot_stride_ > 0 && q4_multi_seg_attn_enabled() &&
-            !B.gdn && !opt_.dump && !prompt_scratch_ && !head2_ &&
-            at == 0 && m == n && m >= 1 && m <= kQsaSegMaxRows &&
+            !idx_pool_fp16() && d_seg_slots_ != nullptr && S.seg_idx >= 0 && seg_slot_stride_ > 0 &&
+            q4_multi_seg_attn_enabled() && !B.gdn && !opt_.dump && !prompt_scratch_ && !head2_ &&
+            at == 0 && m == n && m >= 1 && m <= 32 && m <= kQsaSegMaxRows &&
+            (m <= buf_rows_ / 2) && (m * hc_ <= rows_) && ((size_t) m * 2 <= h_at_stride_) &&
+            (!out || m <= wlogits_rows_) &&
             (out == nullptr || out == h_guesses_) &&
             (out_h == nullptr || (out != nullptr && out_h == step_chain_h_)) &&
-            !(prompt_lent_ || work_lent_) && (m * hc_ <= kStageRows) && (m <= buf_rows_ / 2) && (m * hc_ <= rows_) &&
+            !(prompt_lent_ || work_lent_) &&
             (!out || cuda_draft_card);
         if (can_graph) {
             const int head_tag = !out ? 0
@@ -19198,13 +19212,30 @@ void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likelie
                                                       : (mtp_dvocab_ ? (mtp_head_sub_ ? 4 : 3) : 5));
             const int head_rows_tag = !out ? 0 : ((mtp_head_q4_ || mtp_dvocab_) ? mtp_head_rows_ : Engine::draft_rows());
             std::vector<int> gkey{out ? (out_h ? 2 : 1) : 0, m, head_tag, head_rows_tag};
-            for (int i = 0; i < m; ++i) {
-                hold(rows[i].seq);
-                const int64_t keep_pos = pos_;
-                pos_ = rows[i].pos;
-                gkey.push_back(rows[i].seq);
-                gkey.push_back(head_key(n_layer_, 1));
-                pos_ = keep_pos;
+            const bool canonical_seg_key = (B.idx_block > 0 || opt_.max_context <= 524288);
+            if (canonical_seg_key) {
+                int max_rk = 0;
+                if (out) {
+                    const int64_t keep_pos = pos_;
+                    for (int i = 0; i < m; ++i) {
+                        pos_ = rows[i].pos;
+                        max_rk = std::max(max_rk, room_key(1));
+                    }
+                    pos_ = keep_pos;
+                }
+                gkey.push_back(1);
+                gkey.push_back(max_rk);
+                for (int i = 0; i < m; ++i) gkey.push_back(rows[i].seq);
+            } else {
+                gkey.push_back(0);
+                for (int i = 0; i < m; ++i) {
+                    hold(rows[i].seq);
+                    const int64_t keep_pos = pos_;
+                    pos_ = rows[i].pos;
+                    gkey.push_back(rows[i].seq);
+                    gkey.push_back(head_key(n_layer_, 1));
+                    pos_ = keep_pos;
+                }
             }
             auto git = draft_rows_graphs_.find(gkey);
             void* g = git != draft_rows_graphs_.end() ? git->second : nullptr;
@@ -19215,6 +19246,8 @@ void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likelie
                         bool& rec;
                         bool& whole;
                         bool& mtp;
+                        bool& draft_rec;
+                        bool prev_draft_rec;
                         const Row*& ro;
                         int& xn_f16_rows;
                         int& xn_f16_stride;
@@ -19222,15 +19255,18 @@ void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likelie
                             rec = false;
                             whole = false;
                             mtp = false;
+                            draft_rec = prev_draft_rec;
                             ro = nullptr;
                             xn_f16_rows = 0;
                             xn_f16_stride = 0;
                         }
-                    } rg{recording_, whole_rec_, mtp_chain_rec_, rows_of_, hip_xn_f16_rows_, hip_xn_f16_stride_};
+                    } rg{recording_, whole_rec_, mtp_chain_rec_, draft_graph_rec_, draft_graph_rec_,
+                         rows_of_, hip_xn_f16_rows_, hip_xn_f16_stride_};
                     clear_hip_xn_f16();
                     recording_ = true;
                     whole_rec_ = true;
                     mtp_chain_rec_ = true;
+                    draft_graph_rec_ = true;
                     q4_mtp_eh_concat(cur_, step_h_, fp(d_enorm_), fp(d_hnorm_), gr_xn_, n_embd_, hc_, m,
                                      rms_eps_, st_);
                     const int total_s = m * hc_;
@@ -19321,7 +19357,7 @@ void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likelie
                             }
                         }
                         if (ie == cudaSuccess && exec) {
-                            constexpr size_t kMaxDraftRowsGraphs = 32;
+                            constexpr size_t kMaxDraftRowsGraphs = 64;
                             if (draft_rows_graphs_.size() >= kMaxDraftRowsGraphs) {
                                 auto victim = draft_rows_graphs_.end();
                                 uint64_t oldest = UINT64_MAX;
