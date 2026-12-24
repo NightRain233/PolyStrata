@@ -2696,6 +2696,70 @@ def configured_decode_cap(cfg: dict) -> tuple[int | str | None, int | None]:
     return parse_max_active_decode(raw_cap), parse_decode_quantum(raw_q)
 
 
+_TOP_K_INT32_MAX = 2_147_483_647
+
+
+def _parse_bool_env(raw) -> bool:
+    """Parse a bool-ish env value; empty or unknown values fail closed to False."""
+    if raw is None:
+        return False
+    return str(raw).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _env_lookup(key: str, env: dict | None = None) -> str | None:
+    """Look up `key` in explicit child `env` first, falling back to `os.environ`."""
+    if env is not None and key in env:
+        val = env[key]
+        return None if val is None else str(val)
+    return os.environ.get(key)
+
+
+def parse_exact_top_k(raw) -> bool | None:
+    """Validate optional boolean `exact_top_k` run-config setting (None = unset)."""
+    if raw is None:
+        return None
+    if not isinstance(raw, bool):
+        raise ValueError(f"exact_top_k must be true or false, not {raw!r}")
+    return raw
+
+
+def configured_exact_top_k(cfg: dict) -> bool | None:
+    """Read and strictly validate optional `exact_top_k` from a run config dict."""
+    return parse_exact_top_k(cfg.get("exact_top_k"))
+
+
+def resolve_exact_top_k(
+    poly: bool,
+    exact_top_k: bool | None = None,
+    env: dict | None = None,
+) -> tuple[bool, bool]:
+    """Resolve `(enabled, should_warn)` for opt-in exact `top_k` wire passthrough (`top_k=0` / `top_k > 64`).
+
+    Strictly scoped to `strata-poly` (`poly=True`). Non-poly engines always fail closed to `False` and
+    request a single warning when exact `top_k` was explicitly asked for via config or `STRATA_SERVE_EXACT_TOP_K`.
+
+    `STRATA_SERVE_EXACT_TOP_K` is a server-side toggle (explicit `env` overrides `os.environ`, otherwise
+    falls back to `os.environ`). `STRATA_POLY_FAST_TOPP` is read strictly from the child's effective
+    environment (`os.environ if env is None else env`), matching `subprocess.Popen(..., env=env)` so
+    auto-coupling stays synchronized with what the `strata-poly` child actually sees.
+    """
+    explicit = parse_exact_top_k(exact_top_k)
+    serve_raw = _env_lookup("STRATA_SERVE_EXACT_TOP_K", env)
+    serve_set = serve_raw is not None and serve_raw.strip() != ""
+    serve_on = _parse_bool_env(serve_raw) if serve_set else False
+    if not poly:
+        warn = (explicit is True) or (explicit is None and serve_on)
+        return False, warn
+    if explicit is not None:
+        return explicit, False
+    if serve_set:
+        return serve_on, False
+    child = os.environ if env is None else env        # an explicit env replaces the parent's (as Popen(env=...) does)
+    if _parse_bool_env(child.get("STRATA_POLY_FAST_TOPP")):
+        return True, False
+    return False, False
+
+
 _GRAMMAR_KEYS = (
     GRAMMAR_KEY, GRAMMAR_TRIG_KEY, GRAMMAR_BAN_KEY, GRAMMAR_SPEC_KEY, GRAMMAR_TOOL_KEY, GRAMMAR_REPLAY_KEY,
 )
@@ -2921,8 +2985,9 @@ class StrataEngine:
     def __init__(self, exe: str, args: list[str], cwd: str | None = None, log: str | None = None,
                  env: dict | None = None, lazy: bool = False, cpus: list[int] | None = None, _attempt: int = 0,
                  retry_args: list[str] | None = None, retry_vram_args: list[str] | None = None,
-                 max_active_decode: int | str | None = None, decode_quantum: int | None = None):
-        # Preserve scheduler cap settings across restart() (which re-calls __init__(*self.spawn)).
+                 max_active_decode: int | str | None = None, decode_quantum: int | None = None,
+                 exact_top_k: bool | None = None):
+        # Preserve scheduler cap and exact_top_k settings across restart() (which re-calls __init__(*self.spawn)).
         if max_active_decode is not None:
             self.max_active_decode = parse_max_active_decode(max_active_decode)
         else:
@@ -2931,6 +2996,10 @@ class StrataEngine:
             self.decode_quantum = parse_decode_quantum(decode_quantum)
         else:
             self.__dict__.setdefault("decode_quantum", None)
+        if exact_top_k is not None:
+            self._exact_top_k_explicit = parse_exact_top_k(exact_top_k)
+        else:
+            self.__dict__.setdefault("_exact_top_k_explicit", None)
         # retry_args: the arguments to start again with, once, when this start ends before the engine is ready (an Auto start that picked DFlash2: mtp_retry_args)
         # retry_vram_args: the same start with no drafter (nodraft_retry_args), used instead when the engine ended because a card ran out of memory: swapping DFlash2 for
         # the MTP takes MORE memory from a card that is already short, so that direction is never taken then
@@ -2938,6 +3007,14 @@ class StrataEngine:
         # the all-cards split engine (sFNX, strata-split-N[-arch]): its GEN parser accepts fewer keys than PolyStrata's engine (tests/split/test_split_gen_keys.py pins them)
         self.split_engine = os.path.basename(str(exe)).startswith("strata-split")
         self.hy4_engine = hy4_kind.is_hy4_exe(exe)     # the Hy4-Flash engine (serve/hy4_kind.py): one request at a time, no logprobs, no logit bias
+        self.poly_engine = (not self.split_engine and not self.hy4_engine
+                            and poly_engine({"exe": str(exe or "")}))
+        self.exact_top_k, _warn_exact_top_k = resolve_exact_top_k(
+            self.poly_engine, self._exact_top_k_explicit, env
+        )
+        if _warn_exact_top_k and not getattr(self, "_exact_top_k_warned", False):
+            self._exact_top_k_warned = True
+            print("[strata] exact_top_k is only supported by strata-poly; keeping top_k<=64 clamp", flush=True)
         self.session_save_reclaim = '--session-save-reclaim' in args
         self.conv_cache_mib, self.conv_disk_dir = engine_spill_budget(args, env, cwd)   # what a graceful QUIT may have to spill (close())
         try:
@@ -4071,7 +4148,7 @@ class StrataEngine:
         return f" pen_from={orig_len - 1}"
 
     @staticmethod
-    def sampling_keys(sampling: dict, *, hy4: bool = False, split: bool = False) -> str:
+    def sampling_keys(sampling: dict, *, hy4: bool = False, split: bool = False, exact_top_k: bool = False) -> str:
         keys = ""
         t = sampling.get("temperature")
         if isinstance(t, (int, float)) and float(t) > 0.0:
@@ -4081,8 +4158,11 @@ class StrataEngine:
             keys += f" top_p={float(tp)!r}"
         tk = sampling.get("top_k")
         if isinstance(tk, int) and not isinstance(tk, bool) and tk >= 0:
-            # the engine's sampled path keeps at most 64 candidates: 0 ("off") and wider lists get all 64
-            keys += f" top_k={tk if 1 <= tk <= 64 else 64}"
+            if exact_top_k and not hy4 and not split:
+                keys += f" top_k={min(tk, _TOP_K_INT32_MAX)}"
+            else:
+                # the engine's sampled path keeps at most 64 candidates: 0 ("off") and wider lists get all 64
+                keys += f" top_k={tk if 1 <= tk <= 64 else 64}"
         mp = sampling.get("min_p")
         if isinstance(mp, (int, float)) and 0.0 < float(mp) <= 1.0:
             keys += f" min_p={float(mp)!r}"
@@ -6350,11 +6430,13 @@ class StrataEngine:
                 base_greplay = raw_gr
 
         def _build_keys0(eff_sampling) -> str:
+            sk_kw = {"hy4": hy4, "split": split}
+            if getattr(self, "exact_top_k", False):
+                sk_kw["exact_top_k"] = True
             k0 = self.sampling_keys(
                 {k: v for k, v in (eff_sampling or {}).items()
                  if k not in (HOLD_KEY, THINK_BUDGET_KEY, PREFIX_AT_KEY, EXTRA_MARKS_KEY, GRAMMAR_SPEC_KEY, GRAMMAR_REPLAY_KEY)},
-                hy4=hy4,
-                split=split,
+                **sk_kw,
             )   # (hold=, think_budget=, and greplay= go on per leg: leg_keys below)
             # turn_at as the one-request path sends it: the engine reads a prompt in calls that stop at that checkpoint,
             # and Inkling 2's greedy answer depends on how a prompt's rows are grouped into calls
@@ -7816,9 +7898,12 @@ class StrataEngine:
         split = getattr(self, 'split_engine', False)
         if prefill_only and sampling:
             sampling = {k: v for k, v in sampling.items() if k not in _GRAMMAR_KEYS}
+        sk_kw = {"hy4": hy4, "split": split}
+        if getattr(self, "exact_top_k", False):
+            sk_kw["exact_top_k"] = True
         keys = (self.sampling_keys(
                     {k: v for k, v in (sampling or {}).items() if k not in (PREFIX_AT_KEY, EXTRA_MARKS_KEY)},
-                    hy4=hy4, split=split)
+                    **sk_kw)
                 + ("" if hy4 else self.turn_key(ids))
                 + ("" if embeddings else self.prefix_key(sampling, ids))
                 + ("" if embeddings else self.extra_marks_key(sampling, ids)))
@@ -20396,9 +20481,11 @@ def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, 
     normal layer-split config under "split_fallback": if that engine refuses or fails to come up, say so in one plain line and start the
     normal one instead, so a start never fails because of the option. Any other config starts exactly as before."""
     fb = cfg.get("split_fallback")
+    exact_top_k = configured_exact_top_k(cfg)
     try:
         return StrataEngine(exe, engine_args(cfg, exe) + (effort_end or []), cwd=cfg.get("cwd"), log=cfg.get("log"), env=env, lazy=lazy,
-                            retry_args=mtp_retry_args(cfg, exe, effort_end), retry_vram_args=nodraft_retry_args(cfg, exe, effort_end))
+                            retry_args=mtp_retry_args(cfg, exe, effort_end), retry_vram_args=nodraft_retry_args(cfg, exe, effort_end),
+                            exact_top_k=exact_top_k)
     except Exception as e:
         if not isinstance(fb, dict) or not fb.get("exe"):
             raise
@@ -20426,7 +20513,8 @@ def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, 
     configure_batch_telemetry_env(env2, cfg2, batch_telemetry)
     effort2 = effort_end_args(cfg2, exe2, tok)
     engine = StrataEngine(exe2, engine_args(cfg2, exe2) + (effort2 or []), cwd=cfg2.get("cwd"), log=cfg2.get("log"), env=env2, lazy=lazy,
-                          retry_args=mtp_retry_args(cfg2, exe2, effort2), retry_vram_args=nodraft_retry_args(cfg2, exe2, effort2))
+                          retry_args=mtp_retry_args(cfg2, exe2, effort2), retry_vram_args=nodraft_retry_args(cfg2, exe2, effort2),
+                          exact_top_k=configured_exact_top_k(cfg2))
     with getattr(engine, "_info_lock", contextlib.nullcontext()):
         engine.info = {**engine.info, "split_fallback": True}
     return engine
@@ -20455,7 +20543,8 @@ def start_replicas(cfg: dict, groups: list[list[int]], exe: str, effort_end: lis
         try:
             engines[i] = StrataEngine(exe, engine_args(rc, exe) + effort_end, cwd=rc.get("cwd"), log=rc.get("log"),
                                       env=child_env(rc, offline=offline), lazy=lazy, cpus=cpus[i] if cpus else None,
-                                      retry_args=mtp_retry_args(rc, exe, effort_end), retry_vram_args=nodraft_retry_args(rc, exe, effort_end))
+                                      retry_args=mtp_retry_args(rc, exe, effort_end), retry_vram_args=nodraft_retry_args(rc, exe, effort_end),
+                                      exact_top_k=configured_exact_top_k(rc))
         except BaseException as e:        # noqa: BLE001
             errors.append((i, e))
     rc0 = rp.replica_cfg(cfg, 0, groups[0])
@@ -20522,7 +20611,8 @@ def start_split(cfg: dict, spec: dict, exe: str, effort_end: list[str], lazy: bo
             if role == "prefill":
                 warn_budget_over_ram(engine_args(rc, announce=False) if "args" in rc else [])
             engines[role] = StrataEngine(exe, engine_args(rc, exe) + effort_end, cwd=rc.get("cwd"), log=rc.get("log"),
-                                         env=child_env(rc, offline=offline), lazy=lazy, retry_args=mtp_retry_args(rc, exe, effort_end), retry_vram_args=nodraft_retry_args(rc, exe, effort_end))
+                                         env=child_env(rc, offline=offline), lazy=lazy, retry_args=mtp_retry_args(rc, exe, effort_end), retry_vram_args=nodraft_retry_args(rc, exe, effort_end),
+                                         exact_top_k=configured_exact_top_k(rc))
     except BaseException:
         for e in engines.values():
             try:
@@ -20887,6 +20977,7 @@ def start_model(cfg: dict, tok, lazy: bool = False):
         silence = engine_silence_s(cfg)             # #481: checked before the (minutes-long) start
         apply_ready_timeout(cfg)
         max_active_decode, decode_quantum = configured_decode_cap(cfg)
+        configured_exact_top_k(cfg)
     except ValueError as e:
         raise SystemExit(f"[strata] config {e}")
     try:
@@ -21274,6 +21365,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         ap.error("batch_telemetry must be true or false")
     if "trace_events" in cfg and cfg["trace_events"] is not None and type(cfg["trace_events"]) is not bool:
         ap.error("trace_events must be true or false")
+    if "exact_top_k" in cfg and cfg["exact_top_k"] is not None and type(cfg["exact_top_k"]) is not bool:
+        ap.error("exact_top_k must be true or false")
     try:
         ready_path = ready_file.preflight(a.ready_file) if a.ready_file else None
     except ValueError as e:
