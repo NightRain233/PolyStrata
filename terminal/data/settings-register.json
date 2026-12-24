@@ -49905,6 +49905,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_GR_Q8_DOWN_INJECT_PAIR",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/gr_q8_pair_policy.hpp",
+     "line": 29,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in (default OFF; =1/true/on/yes): fuse unmerged Q8_0 gated-residual down and inject prefill projections into a single 2-segment INT8 Tensor Core GEMM launch sharing one quantized activation plane (engine/src/poly/gr_q8_pair_policy.hpp, engine/src/poly/qwen4.cpp).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_HC_FP8",
    "backends": [
     "cuda-hip"
