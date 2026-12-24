@@ -619,6 +619,10 @@ const char* df2_select_tree16_kernel_name_impl(bool cb_q4, const Df2Args& a) noe
         : (sel_fast ? "df2_select_tree16_fast_bf16" : "df2_select_tree16_bf16");
 }
 
+bool df2_copy_seq_batch_enabled_impl() noexcept {
+    return metal_detail::parse_optional_bool_env("STRATA_METAL_COPY_SEQ_DF2_BATCH") == 1;
+}
+
 bool df2_conv_rms_vec_eligible(int H, int group, int dyn_stride, const void* xq_out, const void* xd_out,
                                const void* p_x, const void* p_base, const void* p_rw,
                                const void* p_gamma, const void* p_xn, const void* p_xh) noexcept {
@@ -3232,7 +3236,18 @@ struct DFlash2Drafter::Impl {
         (void) cudaMemcpy(d_slot_epochs + slot, &ep, sizeof(int32_t), cudaMemcpyHostToDevice);
     }
 
-    bool ensure_slot(int slot, std::string& err) {
+    void write_slot_epochs_batch_dev(const std::vector<int>& slots) {
+        if (!d_slot_epochs || slots.empty()) return;
+        if (auto* hv = static_cast<int32_t*>(gpu::host_view(d_slot_epochs))) {
+            for (int slot : slots) {
+                if (slot >= 0 && slot < kMaxBatchSlots) hv[slot] = slot_epoch(slot);
+            }
+            return;
+        }
+        for (int slot : slots) write_slot_epoch_dev(slot);
+    }
+
+    bool ensure_slot_impl(int slot, bool fast_init, std::string& err) {
         if (slot < 0 || slot >= kMaxBatchSlots) {
             err = "dflash2_poly: slot index out of range";
             return false;
@@ -3258,16 +3273,38 @@ struct DFlash2Drafter::Impl {
             err = "dflash2_poly: failed allocating KV ring for batch slot " + std::to_string(slot);
             return false;
         }
-        cudaMemset(sk.tag, 0xff, tag_bytes);
-        for (int l = 0; l < cfg.num_layers; ++l) {
-            cudaMemset(sk.kring[l], 0, ring_bytes);
-            cudaMemset(sk.vring[l], 0, ring_bytes);
+        if (fast_init) {
+            // Fresh Metal buffers are OS-zeroed and every DF2 attention kernel checks tag[slot] == (ep | pos)
+            // before reading kring/vring, so initializing only the 16 KiB tag buffer on UMA avoids 11 sync blits.
+            if (void* hv = gpu::host_view(sk.tag)) {
+                std::memset(hv, 0xff, tag_bytes);
+            } else {
+                cudaMemsetAsync(sk.tag, 0xff, tag_bytes, cs);
+                cudaStreamSynchronize(cs);
+            }
+            sk.epoch = 0;
+            sk.owned = true;
+            if (auto* hv_ep = static_cast<int32_t*>(gpu::host_view(d_slot_epochs))) {
+                hv_ep[slot] = 0;
+            } else {
+                write_slot_epoch_dev(slot);
+            }
+        } else {
+            cudaMemset(sk.tag, 0xff, tag_bytes);
+            for (int l = 0; l < cfg.num_layers; ++l) {
+                cudaMemset(sk.kring[l], 0, ring_bytes);
+                cudaMemset(sk.vring[l], 0, ring_bytes);
+            }
+            sk.epoch = 0;
+            sk.owned = true;
+            write_slot_epoch_dev(slot);
         }
-        sk.epoch = 0;
-        sk.owned = true;
-        write_slot_epoch_dev(slot);
         vram += added;
         return true;
+    }
+
+    bool ensure_slot(int slot, std::string& err) {
+        return ensure_slot_impl(slot, df2_copy_seq_batch_enabled_impl(), err);
     }
 
     bool ensure_batch_mini_tree(BatchWork* bw, std::string& err) {
@@ -7910,11 +7947,205 @@ bool DFlash2Drafter::copy_slot(int from_slot, int to_slot, std::string& err) {
         return false;
     }
     impl_->slot_epoch(to_slot) = impl_->slot_epoch(from_slot);
+    if (to_slot == 0) {
+        if (impl_->epoch > impl_->max_epoch) impl_->max_epoch = impl_->epoch;
+        impl_->ms_slot_epoch[0] = impl_->epoch;
+    }
     if (cudaStreamSynchronize(impl_->cs) != cudaSuccess) {
         err = "dflash2_poly: copy_slot final sync failed";
         return false;
     }
     impl_->write_slot_epoch_dev(to_slot);
+    return true;
+}
+
+bool DFlash2Drafter::copy_slot_many(int from_slot, const std::vector<int>& to_slots, bool src_empty,
+                                    std::string& err) {
+    if (!impl_->loaded) {
+        err = "dflash2_poly: copy_slot_many requires loaded drafter";
+        return false;
+    }
+    const bool use_ms = (impl_->n_rings > 1);
+    const int limit = use_ms ? impl_->n_rings : kMaxBatchSlots;
+    if (from_slot < 0 || from_slot >= limit) {
+        err = "dflash2_poly: copy_slot_many source index out of range";
+        return false;
+    }
+    std::vector<int> clean;
+    clean.reserve(to_slots.size());
+    for (int to : to_slots) {
+        if (to < 0 || to >= limit) {
+            err = "dflash2_poly: copy_slot_many dest index out of range";
+            return false;
+        }
+        if (to == from_slot) continue;
+        if (std::find(clean.begin(), clean.end(), to) != clean.end()) continue;
+        clean.push_back(to);
+    }
+    if (clean.empty()) return true;
+
+    const bool effective_empty = src_empty || (!use_ms && from_slot > 0 && !impl_->extra_slots[from_slot].owned);
+    if (effective_empty) {
+        if (impl_->early_inflight) {
+            if (cudaStreamSynchronize(impl_->commit_cs) != cudaSuccess) {
+                err = "dflash2_poly: copy_slot_many empty early sync failed";
+                impl_->early_inflight = false;
+                return false;
+            }
+            impl_->early_inflight = false;
+        }
+        if (impl_->ctx_pending || impl_->launched) {
+            if (cudaStreamSynchronize(impl_->cs) != cudaSuccess) {
+                err = "dflash2_poly: copy_slot_many empty cs sync failed";
+                return false;
+            }
+            impl_->ctx_pending = false;
+            impl_->launched = false;
+        }
+        if (use_ms) {
+            if (impl_->max_epoch >= INT32_MAX - (int) clean.size() - 2) {
+                cudaMemsetAsync(impl_->tag, 0xff, size_t(impl_->n_rings) * size_t(kRing) * sizeof(int64_t), impl_->cs);
+                cudaStreamSynchronize(impl_->cs);
+                impl_->max_epoch = 1;
+                for (int i = 0; i < Impl::kMsMaxRings; ++i) impl_->ms_slot_epoch[i] = 1;
+                impl_->epoch = 1;
+                impl_->write_slot_epoch_dev(0);
+                return true;
+            }
+            bool touched0 = false;
+            for (int to : clean) {
+                impl_->ms_slot_epoch[to] = ++impl_->max_epoch;
+                if (to == 0) {
+                    impl_->epoch = impl_->ms_slot_epoch[0];
+                    touched0 = true;
+                }
+            }
+            if (touched0) impl_->write_slot_epoch_dev(0);
+            return true;
+        }
+        std::vector<int> touched;
+        touched.reserve(clean.size());
+        bool any_wrapped = false;
+        for (int to : clean) {
+            if (to == 0) {
+                if (impl_->epoch > impl_->max_epoch) impl_->max_epoch = impl_->epoch;
+                if (impl_->max_epoch >= INT32_MAX - 2) {
+                    cudaMemsetAsync(impl_->tag, 0xff, size_t(kRing) * sizeof(int64_t), impl_->cs);
+                    any_wrapped = true;
+                    impl_->max_epoch = 1;
+                    impl_->ms_slot_epoch[0] = 1;
+                    impl_->epoch = 1;
+                } else {
+                    impl_->epoch = ++impl_->max_epoch;
+                    impl_->ms_slot_epoch[0] = impl_->epoch;
+                }
+                touched.push_back(0);
+            } else if (impl_->extra_slots[to].owned) {
+                int32_t& ep = impl_->extra_slots[to].epoch;
+                if (ep >= INT32_MAX - 1) {
+                    cudaMemsetAsync(impl_->extra_slots[to].tag, 0xff, size_t(kRing) * sizeof(int64_t), impl_->cs);
+                    any_wrapped = true;
+                    ep = 1;
+                } else {
+                    ++ep;
+                }
+                touched.push_back(to);
+            }
+        }
+        if (any_wrapped && cudaStreamSynchronize(impl_->cs) != cudaSuccess) {
+            err = "dflash2_poly: copy_slot_many wrap sync failed";
+            return false;
+        }
+        impl_->write_slot_epochs_batch_dev(touched);
+        return true;
+    }
+
+    if (!early_commit_sync(err) || !context_wait(err)) return false;
+    const size_t ring_bytes = impl_->kv_ring_bytes();
+    const size_t tag_bytes = size_t(kRing) * sizeof(int64_t);
+
+    if (use_ms) {
+        bool touched0 = false;
+        bool any_enqueued = false;
+        for (int to : clean) {
+            for (int l = 0; l < impl_->cfg.num_layers; ++l) {
+                const bool k_ok = (cudaMemcpyAsync(impl_->kring[l] + size_t(to) * ring_bytes,
+                                                   impl_->kring[l] + size_t(from_slot) * ring_bytes, ring_bytes,
+                                                   cudaMemcpyDeviceToDevice, impl_->cs) == cudaSuccess);
+                if (k_ok) any_enqueued = true;
+                if (!k_ok ||
+                    cudaMemcpyAsync(impl_->vring[l] + size_t(to) * ring_bytes,
+                                    impl_->vring[l] + size_t(from_slot) * ring_bytes, ring_bytes,
+                                    cudaMemcpyDeviceToDevice, impl_->cs) != cudaSuccess) {
+                    if (any_enqueued) (void) cudaStreamSynchronize(impl_->cs);
+                    err = "dflash2_poly: copy_slot_many ring KV memcpy failed";
+                    return false;
+                }
+                any_enqueued = true;
+            }
+            if (cudaMemcpyAsync(impl_->tag + size_t(to) * size_t(kRing),
+                                impl_->tag + size_t(from_slot) * size_t(kRing), tag_bytes,
+                                cudaMemcpyDeviceToDevice, impl_->cs) != cudaSuccess) {
+                if (any_enqueued) (void) cudaStreamSynchronize(impl_->cs);
+                err = "dflash2_poly: copy_slot_many ring tag memcpy failed";
+                return false;
+            }
+            any_enqueued = true;
+            impl_->ms_slot_epoch[to] = impl_->ms_slot_epoch[from_slot];
+            if (to == 0) {
+                impl_->epoch = impl_->ms_slot_epoch[0];
+                if (impl_->epoch > impl_->max_epoch) impl_->max_epoch = impl_->epoch;
+                touched0 = true;
+            }
+        }
+        if (cudaStreamSynchronize(impl_->cs) != cudaSuccess) {
+            err = "dflash2_poly: copy_slot_many ring final sync failed";
+            return false;
+        }
+        if (touched0) impl_->write_slot_epoch_dev(0);
+        return true;
+    }
+
+    if (cudaStreamSynchronize(impl_->cs) != cudaSuccess) {
+        err = "dflash2_poly: copy_slot_many pre-sync failed";
+        return false;
+    }
+    for (int to : clean) {
+        if (!impl_->ensure_slot_impl(to, /*fast_init=*/true, err)) return false;
+    }
+    bool any_enqueued = false;
+    for (int to : clean) {
+        for (int l = 0; l < impl_->cfg.num_layers; ++l) {
+            const bool k_ok = (cudaMemcpyAsync(impl_->slot_kring(to, l), impl_->slot_kring(from_slot, l), ring_bytes,
+                                               cudaMemcpyDeviceToDevice, impl_->cs) == cudaSuccess);
+            if (k_ok) any_enqueued = true;
+            if (!k_ok ||
+                cudaMemcpyAsync(impl_->slot_vring(to, l), impl_->slot_vring(from_slot, l), ring_bytes,
+                                cudaMemcpyDeviceToDevice, impl_->cs) != cudaSuccess) {
+                if (any_enqueued) (void) cudaStreamSynchronize(impl_->cs);
+                err = "dflash2_poly: copy_slot_many KV ring D2D copy failed";
+                return false;
+            }
+            any_enqueued = true;
+        }
+        if (cudaMemcpyAsync(impl_->slot_tag(to), impl_->slot_tag(from_slot), tag_bytes,
+                            cudaMemcpyDeviceToDevice, impl_->cs) != cudaSuccess) {
+            if (any_enqueued) (void) cudaStreamSynchronize(impl_->cs);
+            err = "dflash2_poly: copy_slot_many tag D2D copy failed";
+            return false;
+        }
+        any_enqueued = true;
+        impl_->slot_epoch(to) = impl_->slot_epoch(from_slot);
+        if (to == 0) {
+            if (impl_->epoch > impl_->max_epoch) impl_->max_epoch = impl_->epoch;
+            impl_->ms_slot_epoch[0] = impl_->epoch;
+        }
+    }
+    if (cudaStreamSynchronize(impl_->cs) != cudaSuccess) {
+        err = "dflash2_poly: copy_slot_many final sync failed";
+        return false;
+    }
+    impl_->write_slot_epochs_batch_dev(clean);
     return true;
 }
 

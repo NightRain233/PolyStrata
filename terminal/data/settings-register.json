@@ -23282,6 +23282,45 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_COPY_SEQ_DF2_BATCH",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 7231,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    },
+    {
+     "file": "engine/metal/src/poly/dflash2_poly.cpp",
+     "line": 616,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Default OFF (0); set =1 to batch Engine::copy_seq_many() Pass 3 via Qwen4::on_copy_seq_many() and DFlash2Drafter::copy_slot_many() (skipping empty-ring copies and redundant kring/vring memsets on Metal UMA).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_CTAB",
    "backends": [
     "metal"
@@ -29391,6 +29430,39 @@
    "status": "research",
    "owner": "metal/poly",
    "note": "Minimum output rows for NR=4 Metal MV/k0/k9 kernels on Apple9.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_PACK_HEAD_COW_PAR",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/qwen4.cpp",
+     "line": 744,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Default OFF (0); set =1 to parallelize 2-segment CoW V3 NVFP4 QSA attention (2-phase ParallelScope pack_q + run_packed, chunk cap 32, mixed v3/fallback partitioning) and single-dispatch CoW qsa_score_pool in Qwen4::layer_head_pack() on Metal.",
    "retire_after": "",
    "retired_in": ""
   },
