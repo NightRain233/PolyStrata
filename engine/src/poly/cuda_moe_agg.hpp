@@ -45,11 +45,6 @@ constexpr int parse_cuda_agg_win_outer(const char* v) noexcept {
     return static_cast<int>(val);
 }
 
-/// Strict opt-in parser for STRATA_POLY_CUDA_AGG_ASYNC_RETURN: true iff v == "1".
-constexpr bool cuda_agg_async_return_flag_on(const char* v) noexcept {
-    return v != nullptr && v[0] == '1' && v[1] == '\0';
-}
-
 struct CudaAggWindow {
     int p0 = 0;      ///< inclusive first pack index
     int p1 = 0;      ///< exclusive end pack index

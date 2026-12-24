@@ -14225,12 +14225,7 @@ void Engine::end_read(bool allow_refill) {
                 const size_t after_grow = expert_cache_bytes();
                 if ((!pool_on_ || !pool_claimed_) && after_grow > before_grow) dxgi_reclaim_.note_alloc(after_grow - before_grow);
 #if !defined(STRATA_GPU_SYCL)
-                // Default-safe sync after cuda_agg loan return; opt-in STRATA_POLY_CUDA_AGG_ASYNC_RETURN=1
-                // lets loan_ret_ stream 64-expert batches on up_ during Decode (safe because cuda_agg_map_
-                // is already unmapped and cuda_agg_cut_ == 0, up_busy() gates vram_ahead(), Decode polls
-                // via finish_async_loan_return(false), and read()/take_prompt()/shrink_cache()/
-                // cuda_agg_take()/settle_swaps()/~Engine() drain via finish_async_loan_return(true)).
-                if (cuda_agg_reclaimed && !cuda_agg_async_return_) finish_async_loan_return(true);
+                if (cuda_agg_reclaimed) finish_async_loan_return(true);
 #endif
             } else held_is_budget();
             const size_t residual = residual_stage_cut_after_merged_reclaim(reclaim, grow);
@@ -16533,7 +16528,6 @@ void Engine::load(const Options& o) {
     // Opt-in CUDA/HIP large-M token-aggregated MoE prefill (default OFF; active only for exact "1").
     cuda_moe_agg_enabled_ = cuda_moe_agg_flag_on(std::getenv("STRATA_POLY_CUDA_MOE_AGG"));
     cuda_agg_win_outer_cap_ = parse_cuda_agg_win_outer(std::getenv("STRATA_POLY_CUDA_AGG_WIN_OUTER"));
-    cuda_agg_async_return_ = cuda_agg_async_return_flag_on(std::getenv("STRATA_POLY_CUDA_AGG_ASYNC_RETURN"));
 #endif
     // STRATA_POLY_BELL_MULTI: multi-row GPU doorbell (up to kBellMaxRows / bell_cap_jobs_); default ON on CUDA.
     {
@@ -30639,14 +30633,20 @@ bool Engine::ensure_cuda_agg_buffers(int max_win_rows, int tail_floats, bool sin
         max_win_rows, n_embd_, tail_floats, n_used_, n_expert_, rr_cap, (size_t) Mmq::kIdsTail, xq_bytes,
         single_window, max_win_packs, part_floats, win_outer, need_xn_buf);
     if (lay.total_bytes == 0) return false;
-    const int most_win = std::max({max_win_rows, win_outer ? cuda_agg_win_outer_cap_ : kCudaAggMaxWindow, rows_});
+    const int most_win_wo =
+        std::max({max_win_rows, kCudaAggMaxWindow, win_outer ? cuda_agg_win_outer_cap_ : 0, rows_});
     const int most_packs = std::max(
         {max_win_packs, win_outer ? (cuda_agg_win_outer_cap_ + 255) / 256 : kCudaAggMaxPacksPerWin, kCudaAggRingSlots});
-    const bool most_need_xn = need_xn_buf || (win_outer && (int64_t) most_win > dx_cap);
-    const CudaAggVramLayout most_lay = compute_cuda_agg_vram_layout(
-        most_win, n_embd_, tail_floats, n_used_, n_expert_, rr_cap, (size_t) Mmq::kIdsTail,
-        Mmq::q8_bytes(most_win, n_embd_), /*single_window=*/false, most_packs, part_floats, win_outer, most_need_xn);
-    if (!cuda_agg_take(lay.total_bytes, std::max(lay.total_bytes, most_lay.total_bytes))) {
+    const bool most_need_xn = need_xn_buf || (win_outer && (int64_t) most_win_wo > dx_cap);
+    const CudaAggVramLayout most_lay_wo = compute_cuda_agg_vram_layout(
+        most_win_wo, n_embd_, tail_floats, n_used_, n_expert_, rr_cap, (size_t) Mmq::kIdsTail,
+        Mmq::q8_bytes(most_win_wo, n_embd_), /*single_window=*/false, most_packs, part_floats, win_outer, most_need_xn);
+    const int most_win_lo = std::max({max_win_rows, kCudaAggMaxWindow, rows_});
+    const CudaAggVramLayout most_lay_lo = compute_cuda_agg_vram_layout(
+        most_win_lo, n_embd_, tail_floats, n_used_, n_expert_, rr_cap, (size_t) Mmq::kIdsTail,
+        Mmq::q8_bytes(most_win_lo, n_embd_), /*single_window=*/false, kCudaAggRingSlots, part_floats,
+        /*win_outer=*/false, /*need_xn_buf=*/false);
+    if (!cuda_agg_take(lay.total_bytes, std::max({lay.total_bytes, most_lay_wo.total_bytes, most_lay_lo.total_bytes}))) {
         return false;
     }
     uint8_t* const base = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(cuda_agg_map_.base));

@@ -21,7 +21,6 @@ void check(bool ok, const char* msg) {
 }
 
 void test_flag_parser() {
-    using strata::poly::cuda_agg_async_return_flag_on;
     using strata::poly::cuda_moe_agg_flag_on;
     using strata::poly::parse_cuda_agg_win_outer;
 
@@ -57,17 +56,6 @@ void test_flag_parser() {
     check(parse_cuda_agg_win_outer("4096x") == 0, "win_outer trailing garbage -> 0");
     check(parse_cuda_agg_win_outer(" 4096") == 0, "win_outer leading space -> 0");
     check(parse_cuda_agg_win_outer("4096 ") == 0, "win_outer trailing space -> 0");
-
-    // STRATA_POLY_CUDA_AGG_ASYNC_RETURN strict parser
-    check(!cuda_agg_async_return_flag_on(nullptr), "async_return nullptr -> false");
-    check(!cuda_agg_async_return_flag_on(""), "async_return empty -> false");
-    check(!cuda_agg_async_return_flag_on("0"), "async_return '0' -> false");
-    check(cuda_agg_async_return_flag_on("1"), "async_return '1' -> true");
-    check(!cuda_agg_async_return_flag_on("2"), "async_return '2' -> false");
-    check(!cuda_agg_async_return_flag_on("10"), "async_return '10' -> false");
-    check(!cuda_agg_async_return_flag_on("true"), "async_return 'true' -> false");
-    check(!cuda_agg_async_return_flag_on(" 1"), "async_return ' 1' -> false");
-    check(!cuda_agg_async_return_flag_on("1 "), "async_return '1 ' -> false");
 }
 
 void test_window_partitioning() {
@@ -537,6 +525,40 @@ void test_vram_layout_alignment() {
                                                      /*win_outer=*/true, /*need_xn_buf=*/false);
     check(Lwo_2p.extra_r_slots == 0 && Lwo_2p.bytes_r == 0 && Lwo_2p.bytes_xn == 0,
           "win_outer 2-pack window has 0 extra_r_slots and 0 bytes_xn");
+
+    // W=2048 Window-Outer reservation max(wo, lo) must never under-reserve below the 4096 Layer-Outer fallback
+    {
+        const int wo_cap = parse_cuda_agg_win_outer("2048");
+        const int rows = 1024;
+        const int max_win_rows = 2048;
+        const int max_win_packs = 2;
+        const int64_t dx_cap = static_cast<int64_t>(rows) * 8;
+        const auto xq_for = [&](int w) -> size_t {
+            return static_cast<size_t>(w) * static_cast<size_t>(n_embd) * 2u + static_cast<size_t>(w) * 4u;
+        };
+        const auto lay = compute_cuda_agg_vram_layout(max_win_rows, n_embd, 4, 8, 256, 8192, 128, xq_for(max_win_rows),
+                                                      /*single_window=*/false, max_win_packs, part_floats,
+                                                      /*win_outer=*/true, /*need_xn_buf=*/false);
+        const int most_win_wo = std::max({max_win_rows, kCudaAggMaxWindow, wo_cap, rows});
+        const int most_packs = std::max({max_win_packs, (wo_cap + 255) / 256, kCudaAggRingSlots});
+        const bool most_need_xn = static_cast<int64_t>(most_win_wo) > dx_cap;
+        const auto most_lay_wo = compute_cuda_agg_vram_layout(most_win_wo, n_embd, 4, 8, 256, 8192, 128,
+                                                              xq_for(most_win_wo), /*single_window=*/false, most_packs,
+                                                              part_floats, /*win_outer=*/true, most_need_xn);
+        const int most_win_lo = std::max({max_win_rows, kCudaAggMaxWindow, rows});
+        const auto most_lay_lo = compute_cuda_agg_vram_layout(most_win_lo, n_embd, 4, 8, 256, 8192, 128,
+                                                              xq_for(most_win_lo), /*single_window=*/false,
+                                                              kCudaAggRingSlots, part_floats, /*win_outer=*/false,
+                                                              /*need_xn_buf=*/false);
+        const size_t reserved_most = std::max({lay.total_bytes, most_lay_wo.total_bytes, most_lay_lo.total_bytes});
+        const auto fallback_lo_4k = compute_cuda_agg_vram_layout(kCudaAggMaxWindow, n_embd, 4, 8, 256, 8192, 128,
+                                                                 xq_for(kCudaAggMaxWindow), /*single_window=*/false,
+                                                                 /*max_win_packs=*/4, part_floats, /*win_outer=*/false,
+                                                                 /*need_xn_buf=*/false);
+        check(lay.total_bytes < fallback_lo_4k.total_bytes, "W=2048 live layout < 4096 Layer-Outer fallback");
+        check(reserved_most >= fallback_lo_4k.total_bytes,
+              "W=2048 Window-Outer VA reservation max(wo, lo) >= 4096 Layer-Outer fallback");
+    }
 }
 
 }  // namespace

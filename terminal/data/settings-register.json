@@ -47215,39 +47215,6 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_POLY_CUDA_AGG_ASYNC_RETURN",
-   "backends": [
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/engine.cpp",
-     "line": 16536,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": "off",
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
-   "since": null,
-   "last_commit": null,
-   "last_date": null,
-   "status": "opt-in",
-   "owner": "poly",
-   "note": "Opt-in async post-prefill expert-cache loan return after STRATA_POLY_CUDA_MOE_AGG=1 (=1 only; default off). Skips the synchronous finish_async_loan_return(true) barrier in end_read() so loan_ret_ streams returned experts on up_ during Decode.",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
    "name": "STRATA_POLY_CUDA_AGG_WIN_OUTER",
    "backends": [
     "cuda-hip"
@@ -47255,7 +47222,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 16535,
+     "line": 16530,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -47440,7 +47407,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 16534,
+     "line": 16529,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
