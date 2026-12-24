@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <map>
 #include <set>
+#include <string>
 #include <vector>
 
 namespace {
@@ -91,6 +92,54 @@ void test_flag_parser() {
     check(parse_cuda_agg_ring_stage("2x") == 0, "ring_stage trailing garbage -> 0");
     check(parse_cuda_agg_ring_stage(" 3") == 0, "ring_stage leading space -> 0");
     check(parse_cuda_agg_ring_stage("3 ") == 0, "ring_stage trailing space -> 0");
+
+    // STRATA_POLY_CUDA_AGG_EMBED_BCAST parser + runtime env helper
+    using strata::poly::cuda_agg_embed_bcast_enabled;
+    using strata::poly::parse_cuda_agg_embed_bcast_env;
+    check(!parse_cuda_agg_embed_bcast_env(nullptr), "embed_bcast nullptr -> false");
+    check(!parse_cuda_agg_embed_bcast_env(""), "embed_bcast empty -> false");
+    check(!parse_cuda_agg_embed_bcast_env("0"), "embed_bcast '0' -> false");
+    check(!parse_cuda_agg_embed_bcast_env("off"), "embed_bcast 'off' -> false");
+    check(!parse_cuda_agg_embed_bcast_env("OFF"), "embed_bcast 'OFF' -> false");
+    check(!parse_cuda_agg_embed_bcast_env("false"), "embed_bcast 'false' -> false");
+    check(!parse_cuda_agg_embed_bcast_env("no"), "embed_bcast 'no' -> false");
+    check(!parse_cuda_agg_embed_bcast_env("2"), "embed_bcast '2' -> false");
+    check(!parse_cuda_agg_embed_bcast_env(" 1"), "embed_bcast ' 1' -> false");
+    check(!parse_cuda_agg_embed_bcast_env("1 "), "embed_bcast '1 ' -> false");
+    check(parse_cuda_agg_embed_bcast_env("1"), "embed_bcast '1' -> true");
+    check(parse_cuda_agg_embed_bcast_env("true"), "embed_bcast 'true' -> true");
+    check(parse_cuda_agg_embed_bcast_env("TRUE"), "embed_bcast 'TRUE' -> true");
+    check(parse_cuda_agg_embed_bcast_env("True"), "embed_bcast 'True' -> true");
+    check(parse_cuda_agg_embed_bcast_env("on"), "embed_bcast 'on' -> true");
+    check(parse_cuda_agg_embed_bcast_env("yes"), "embed_bcast 'yes' -> true");
+
+    // Construct env key indirectly so tools/settings_register.py attributes only cuda_moe_agg.hpp.
+    const std::string bcast_key = std::string("STRATA_POLY_") + "CUDA_AGG_EMBED_BCAST";
+    const auto set_env = [&](const char* v) -> bool {
+#ifdef _WIN32
+        return _putenv_s(bcast_key.c_str(), v ? v : "") == 0;
+#else
+        return v ? (setenv(bcast_key.c_str(), v, 1) == 0) : (unsetenv(bcast_key.c_str()) == 0);
+#endif
+    };
+    const char* orig_raw = std::getenv(bcast_key.c_str());
+    const bool had_orig = (orig_raw != nullptr);
+    const std::string orig_val = had_orig ? std::string(orig_raw) : std::string();
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    constexpr bool kExpectCudaHipBcast = true;
+#else
+    constexpr bool kExpectCudaHipBcast = false;
+#endif
+    check(set_env(nullptr) && !cuda_agg_embed_bcast_enabled(), "embed_bcast unset -> false");
+    check(set_env("") && !cuda_agg_embed_bcast_enabled(), "embed_bcast '' -> false");
+    check(set_env("0") && !cuda_agg_embed_bcast_enabled(), "embed_bcast '0' -> false");
+    check(set_env("off") && !cuda_agg_embed_bcast_enabled(), "embed_bcast 'off' -> false");
+    check(set_env("1") && (cuda_agg_embed_bcast_enabled() == kExpectCudaHipBcast),
+          "embed_bcast '1' -> true on CUDA/HIP, false on Metal/SYCL");
+    check(set_env("true") && (cuda_agg_embed_bcast_enabled() == kExpectCudaHipBcast),
+          "embed_bcast 'true' -> true on CUDA/HIP, false on Metal/SYCL");
+    check(set_env("0") && !cuda_agg_embed_bcast_enabled(), "embed_bcast reset '0' -> false");
+    (void) set_env(had_orig ? orig_val.c_str() : nullptr);
 }
 
 void test_window_partitioning() {

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <vector>
 
 namespace strata::poly {
@@ -26,6 +27,48 @@ inline constexpr int kCudaAggRingStageDefault = 3;
 constexpr bool cuda_moe_agg_flag_on(const char* v) noexcept {
     return v != nullptr && v[0] == '1' && v[1] == '\0';
 }
+
+namespace detail {
+
+constexpr char cuda_agg_ascii_lower(char c) noexcept {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
+constexpr bool cuda_agg_ieq(const char* a, const char* b) noexcept {
+    if (a == nullptr || b == nullptr) return false;
+    while (*a != '\0' && *b != '\0') {
+        if (cuda_agg_ascii_lower(*a) != *b) return false;
+        ++a;
+        ++b;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+}  // namespace detail
+
+/// Strict ASCII case-insensitive opt-in parser for STRATA_POLY_CUDA_AGG_EMBED_BCAST:
+/// accepts "1", "true", "on", "yes" only; nullptr/empty/"0"/"false"/"off"/"no"/other -> false.
+constexpr bool parse_cuda_agg_embed_bcast_env(const char* v) noexcept {
+    if (v == nullptr || v[0] == '\0') return false;
+    return detail::cuda_agg_ieq(v, "1") || detail::cuda_agg_ieq(v, "true") ||
+           detail::cuda_agg_ieq(v, "on") || detail::cuda_agg_ieq(v, "yes");
+}
+
+/// Opt-in check for STRATA_POLY_CUDA_AGG_EMBED_BCAST (default OFF; CUDA/HIP only).
+inline bool cuda_agg_embed_bcast_enabled() noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    const char* val = std::getenv("STRATA_POLY_CUDA_AGG_EMBED_BCAST");
+    return val != nullptr && parse_cuda_agg_embed_bcast_env(val);
+#else
+    return false;
+#endif
+}
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+/// 0-ULP GPU stream broadcast (CUDA/HIP): for t in [0, rows), c in [0, n_streams), d in [0, n_embd),
+/// copies dst[((size_t)t * n_streams + c) * n_embd + d] = src[(size_t)t * n_embd + d] bit-for-bit.
+void broadcast_streams_f32(const float* src, float* dst, int rows, int n_embd, int n_streams, void* stream);
+#endif
 
 /// Opt-in parser for STRATA_POLY_CUDA_AGG_WIN_OUTER:
 /// - nullptr, "", "0", or any non-numeric/negative/trailing-garbage string -> 0 (disabled)
