@@ -9,6 +9,7 @@
 #endif
 #include "fattn.hpp"
 #include "gguf_types.hpp"
+#include "gr_norm_q8_policy.hpp"
 #include "hybrid_df2_policy.hpp"
 #include "mmq.hpp"
 #if defined(STRATA_POLY_HIP_K128)
@@ -1944,6 +1945,11 @@ void Qwen4::repack_q8_planes() {
         return d.p != nullptr && d.type == 8u /* Q8_0 */ && d.n_in >= 256 && (d.n_in % 256) == 0 && d.n_out >= 32 &&
                (d.n_out % 32) == 0;
     };
+    auto ok_hc_down = [](const Dev& d) {
+        return d.p != nullptr && d.type == 8u /* Q8_0 */ && d.scale == 1.0f &&
+               ((reinterpret_cast<uintptr_t>(d.p) & 15u) == 0u) &&
+               d.n_in >= 256 && (d.n_in % 256) == 0 && d.n_out >= 32 && (d.n_out % 32) == 0;
+    };
 #endif
 #if !defined(STRATA_USE_HIP) || defined(STRATA_POLY_HIP_F16_WMMA)
     std::vector<Dev*> targets;
@@ -1991,6 +1997,19 @@ void Qwen4::repack_q8_planes() {
         if (ok_hc_di(B.hc_ffn.down_inject) && ok_hc_up(B.hc_ffn.up)) {
             targets.push_back(&B.hc_ffn.down_inject);
             targets.push_back(&B.hc_ffn.up);
+        }
+#elif !defined(STRATA_USE_HIP)
+        if (gr_norm_q8_fused_enabled() && !q4_gr_fused_enabled()) {
+            // Only repack unmerged down with separate inject (down_inject.p == nullptr && inject.p != nullptr):
+            // those projections never hit q4_gr_down_q8_mma or q4_gr_down_silu_quant in decode and cleanly use
+            // prefill_q8::mmvq in decode + q8_planes TMA in prefill. Merged down_inject and inject-less down stay
+            // Q8_0 so q4_gr_down_q8_mma (n=9..15), q4_gr_down_silu_quant, and try_gr_fused remain intact.
+            if (!B.hc_attn.down_inject.p && B.hc_attn.inject.p && ok_hc_down(B.hc_attn.down)) {
+                targets.push_back(&B.hc_attn.down);
+            }
+            if (!B.hc_ffn.down_inject.p && B.hc_ffn.inject.p && ok_hc_down(B.hc_ffn.down)) {
+                targets.push_back(&B.hc_ffn.down);
+            }
         }
 #endif
     }
@@ -3666,10 +3685,14 @@ void Qwen4::assign_scratch() {
     gr_lo_inj_ = fbuf(n * (size_t) (hc_lr_ + hc_));
     gr_lo_ = fbuf(n * (size_t) hc_lr_);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
-    if (hc_up_fused_switch()) {   // gr_up_fused()'s, only when it can run
+    if (hc_up_fused_switch() || (gr_norm_q8_fused_enabled() && buf_rows_ >= kStageRows)) {
         gr_inv_ = fbuf(n * (size_t) hc_);
         gr_lob_ = reinterpret_cast<uint16_t*>(fbuf((n * (size_t) hc_lr_ + 1) / 2));
         gr_wup_ = reinterpret_cast<uint16_t*>(fbuf(((size_t) hc_dim_ * (size_t) hc_lr_ + 1) / 2));
+    } else {
+        gr_inv_ = nullptr;
+        gr_lob_ = nullptr;
+        gr_wup_ = nullptr;
     }
 #endif
     gr_inj_attn_ = fbuf(n * (size_t) hc_);
@@ -4545,13 +4568,23 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
     q4_gr_gate_mean_quant(gr_xn_, gr_gate_, out_mixed, out_xq, n_embd_, hc_, n, st_);
 }
 
+// Hardware/buffer/shape readiness for gr_up_fused() independent of hc_up_fused_switch().
+bool Qwen4::gr_up_tc_ready(const GrWeights& w, int n) const {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    return n >= kStageRows && hc_ == 4 && gr_inv_ && gr_lob_ && gr_wup_ && w.norm.p && w.up.p &&
+           w.up.scale == 1.0f && w.up.n_in == hc_lr_ && w.up.n_out == hc_dim_ &&
+           strata::kernels::dequant_bf16_supported((int) w.up.type);
+#else
+    (void) w; (void) n;
+    return false;
+#endif
+}
+
 // A prompt batch's HC read: the up projection (K = hc_lr) and the gated stream mean in one kernel, so the FP32 gate
 // (rows x hc x n_embd) is never written or read back.  The up matrix is dequantized to BF16 for the call.
 bool Qwen4::gr_up_fusable(const GrWeights& w, int n) const {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
-    return hc_up_fused_switch() && n >= kStageRows && hc_ == 4 && gr_inv_ && gr_lob_ && gr_wup_ && w.norm.p && w.up.p &&
-           w.up.scale == 1.0f && w.up.n_in == hc_lr_ && w.up.n_out == hc_dim_ &&
-           strata::kernels::dequant_bf16_supported((int) w.up.type);
+    return hc_up_fused_switch() && gr_up_tc_ready(w, n);
 #else
     (void) w; (void) n;
     return false;
@@ -4569,6 +4602,83 @@ bool Qwen4::gr_up_fused(const GrWeights& w, const float* r, float* out_mixed, vo
     return false;
 #endif
 }
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+bool Qwen4::try_gr_norm_q8_fused(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
+                                 bool q_first, float* out_mixed, void* out_xq, float* out_inj, int n) {
+    if (!dense_tc_ || recording_ || !r_io || !w.norm.p || !out_mixed) return false;
+    const bool has_merged = (w.down_inject.p != nullptr);
+    const Dev& w_first = has_merged ? w.down_inject : w.down;
+    if (!w_first.p) return false;
+    const bool has_inj = (!has_merged && w.inject.p != nullptr && out_inj != nullptr);
+    const GrNormQ8Eligibility elig{
+        /*opt_in=*/gr_norm_q8_fused_enabled(),
+        /*gr_up_fusable=*/gr_up_tc_ready(w, n),
+        /*q_first=*/q_first,
+        /*n=*/n,
+        /*n_embd=*/n_embd_,
+        /*hc=*/hc_,
+        /*merged_down_inject=*/has_merged,
+        /*w_first_type=*/(int) w_first.type,
+        /*w_first_scale=*/w_first.scale,
+        /*w_first_n_in=*/w_first.n_in,
+        /*w_first_n_out=*/w_first.n_out,
+        /*has_inject=*/has_inj,
+        /*inject_type=*/has_inj ? (int) w.inject.type : 0,
+        /*inject_scale=*/has_inj ? w.inject.scale : 0.0f,
+        /*inject_n_in=*/has_inj ? w.inject.n_in : 0,
+        /*inject_n_out=*/has_inj ? w.inject.n_out : 0,
+    };
+    if (!gr_norm_q8_fused_eligible(elig)) return false;
+
+    const auto a16 = [](const void* p) noexcept { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u; };
+    const auto a8 = [](const void* p) noexcept { return (reinterpret_cast<uintptr_t>(p) & 7u) == 0u; };
+    if (hc_dim_ != 8192 || hc_lr_ <= 0 || (hc_lr_ % 32) != 0) return false;
+    if (!gr_inv_ || !gr_lob_ || !gr_wup_ || !gr_lo_ || (has_merged && !gr_lo_inj_)) return false;
+    if (has_merged ? (w.down_inject.n_out != hc_lr_ + hc_) : (w.down.n_out != hc_lr_)) return false;
+    if (has_inj && w.inject.n_out != hc_) return false;
+    if (block_out != nullptr && (!prev_inj || !a16(block_out))) return false;
+    if (!a16(r_io) || !a16(fp(w.norm)) || !a16(gr_inv_) || !a16(gr_lob_) || !a16(gr_wup_) ||
+        !a8(out_mixed) || (out_xq != nullptr && (reinterpret_cast<uintptr_t>(out_xq) & 3u) != 0u)) {
+        return false;
+    }
+    if (w_first.type == prefill_q8::kTypeQ8Planes && !a16(w_first.p)) return false;
+    if (has_inj && w.inject.type == prefill_q8::kTypeQ8Planes && !a16(w.inject.p)) return false;
+
+    int max_planes_out = (w_first.type == prefill_q8::kTypeQ8Planes) ? w_first.n_out : 0;
+    if (has_inj && w.inject.type == prefill_q8::kTypeQ8Planes) {
+        max_planes_out = std::max(max_planes_out, w.inject.n_out);
+    }
+    void* q8_act = dense_tc_->prepare_q8_act(n, hc_dim_, max_planes_out, st_);
+    if (!q8_act) return false;
+
+    q4_gr_norm_rs_q8_planes(r_io, block_out, prev_inj, fp(w.norm), gr_inv_, /*xn=*/nullptr, q8_act,
+                            n_embd_, hc_, n, rms_eps_, st_);
+    if (has_merged) {
+        if (!dense_tc_->mul_q8_prepared((int) w.down_inject.type, w.down_inject.p, w.down_inject.scale,
+                                        hc_dim_, hc_lr_ + hc_, gr_lo_inj_, n, st_)) {
+            throw std::logic_error("gr_norm_q8_fused: mul_q8_prepared(down_inject) failed");
+        }
+        q4_gr_split_silu_quant(gr_lo_inj_, gr_lo_, nullptr, out_inj, hc_lr_, hc_, n, st_, gr_lob_);
+    } else {
+        if (!dense_tc_->mul_q8_prepared((int) w.down.type, w.down.p, w.down.scale,
+                                        hc_dim_, hc_lr_, gr_lo_, n, st_)) {
+            throw std::logic_error("gr_norm_q8_fused: mul_q8_prepared(down) failed");
+        }
+        if (has_inj) {
+            if (!dense_tc_->mul_q8_prepared((int) w.inject.type, w.inject.p, w.inject.scale,
+                                            hc_dim_, hc_, out_inj, n, st_)) {
+                throw std::logic_error("gr_norm_q8_fused: mul_q8_prepared(inject) failed");
+            }
+        }
+        q4_gr_silu_quant(gr_lo_, nullptr, hc_lr_, hc_, n, st_, gr_lob_);
+    }
+    if (!gr_up_fused(w, r_io, out_mixed, out_xq, n)) {
+        throw std::logic_error("gr_norm_q8_fused: gr_up_fused failed");
+    }
+    return true;
+}
+#endif
 
 bool Qwen4::try_gr_fused(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
                          float* out_mixed, void* out_xq, float* out_inj, int n,
@@ -4800,12 +4910,15 @@ void Qwen4::gr_read(const GrWeights& w, const float* r_in, float* out_mixed, voi
     }
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
-    if (gr_up_fusable(w, n)) {
+    {
         float* r = const_cast<float*>(r_in);
-        q4_gr_norm_rs_quant(r, nullptr, nullptr, fp(w.norm), gr_inv_, gr_xn_, q_first ? q8_ : nullptr, n_embd_, hc_, n,
-                            rms_eps_, st_);
-        gr_finish(w, q_first, out_mixed, out_xq, out_inj, n, nullptr, r);
-        return;
+        if (try_gr_norm_q8_fused(w, r, nullptr, nullptr, q_first, out_mixed, out_xq, out_inj, n)) return;
+        if (gr_up_fusable(w, n)) {
+            q4_gr_norm_rs_quant(r, nullptr, nullptr, fp(w.norm), gr_inv_, gr_xn_, q_first ? q8_ : nullptr, n_embd_, hc_, n,
+                                rms_eps_, st_);
+            gr_finish(w, q_first, out_mixed, out_xq, out_inj, n, nullptr, r);
+            return;
+        }
     }
 #endif
     bool gr_f16_ready = false;
@@ -4946,6 +5059,7 @@ void Qwen4::gr_read_after_write(const GrWeights& w, float* r_io, const float* bl
     }
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    if (try_gr_norm_q8_fused(w, r_io, block_out, prev_inj, q_first, out_mixed, out_xq, out_inj, n)) return;
     if (gr_up_fusable(w, n)) {
         q4_gr_norm_rs_quant(r_io, block_out, prev_inj, fp(w.norm), gr_inv_, gr_xn_, q_first ? q8_ : nullptr, n_embd_,
                             hc_, n, rms_eps_, st_);

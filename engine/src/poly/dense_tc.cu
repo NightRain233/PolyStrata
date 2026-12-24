@@ -816,6 +816,42 @@ bool DenseTc::mul_q8_planes_multi(const void* const* ws, const float* scales, co
     return prefill_q8::gemm_segmented(segs, n_seg, n_in, q8_act_, n, prefill_q8::Epilogue::Store, stream);
 }
 
+void* DenseTc::prepare_q8_act(int n, int n_in, int max_planes_n_out, void* stream) noexcept {
+    if (!sm80_ || !enabled() || !prefill_q8::q8_tc_enabled()) return nullptr;
+    if (n < 32 || n_in < 64 || (n_in % 32) != 0 || max_planes_n_out < 0) return nullptr;
+    const size_t need_act = prefill_q8::act_bytes(n, n_in);
+    if (need_act == 0 || !ensure_q8_act(need_act, stream)) return nullptr;
+    if ((reinterpret_cast<uintptr_t>(q8_act_) & 15u) != 0u) return nullptr;
+    if (max_planes_n_out > 0) {
+        const size_t need_sc = (prefill_q8::scale_plane_bytes(max_planes_n_out, n_in) + 15u) & ~size_t(15u);
+        if (need_sc == 0 || !ensure_q8_wscale(need_sc, stream)) return nullptr;
+        if ((reinterpret_cast<uintptr_t>(q8_wscale_) & 15u) != 0u) return nullptr;
+    }
+    return q8_act_;
+}
+
+bool DenseTc::mul_q8_prepared(int ggml_type, const void* w, float scale, int n_in, int n_out,
+                              float* y, int n, void* stream) {
+    if (!sm80_ || !enabled() || !prefill_q8::q8_tc_enabled()) return false;
+    if (!w || !y || !q8_act_ || n < 32 || n_in < 64 || (n_in % 32) != 0) return false;
+    if (q8_act_bytes_ < prefill_q8::act_bytes(n, n_in)) return false;
+    if (ggml_type == kTypeQ8Planes_Id) {
+        if (n_out < 32 || !q8_wscale_ || (reinterpret_cast<uintptr_t>(w) & 15u) != 0u) return false;
+        const size_t need_sc = (prefill_q8::scale_plane_bytes(n_out, n_in) + 15u) & ~size_t(15u);
+        if (q8_wscale_bytes_ < need_sc) return false;
+        prefill_q8::transpose_scales(prefill_q8::q8_planes_scales(w, n_out, n_in),
+                                     n_out, n_in, q8_wscale_, stream);
+        const prefill_q8::Segment seg{static_cast<const int8_t*>(w), n_out, q8_wscale_, y, n_out, scale};
+        return prefill_q8::gemm_segmented(&seg, 1, n_in, q8_act_, n, prefill_q8::Epilogue::Store, stream);
+    }
+    if (ggml_type == kTypeQ8_0_Id) {
+        if (n_out < 1) return false;
+        return prefill_q8::gemm_q8_0(w, n_out, n_in, q8_act_, n, y, n_out,
+                                     prefill_q8::Epilogue::Store, stream, scale);
+    }
+    return false;
+}
+
 bool DenseTc::mul(void* blas, int ggml_type, const void* w, int n_in, int n_out,
                   const float* x, float* y, int n, void* stream) {
     if (!supported(ggml_type, n_in, n_out, n) || !w || !x || !y) return false;
