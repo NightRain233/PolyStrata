@@ -45840,6 +45840,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_CUDA_GR_PLANES_MMA",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4_gr_planes_mma.cu",
+     "line": 542,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "cuda/poly",
+   "note": "strata-poly CUDA SM80+ Qwen4: =1 enables in-place q8_planes INT8 Tensor Core GR down/up kernels and float4+sub-warp Q8_1 gr_norm fast path (default OFF, 0 MiB extra VRAM)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_CUDA_KV_COW",
    "backends": [
     "cuda"
@@ -52080,7 +52113,7 @@
    "last_date": "2026-12-11",
    "status": "opt-in",
    "owner": "",
-   "note": "Windows CUDA Qwen4 batch decode only. Half-life for recent expert uses in written tokens, 1\u20134096. Default 128.",
+   "note": "Windows CUDA Qwen4 batch decode only. Half-life for recent expert uses in written tokens, 1–4096. Default 128.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -52115,7 +52148,7 @@
    "last_date": "2026-12-11",
    "status": "opt-in",
    "owner": "",
-   "note": "Windows CUDA Qwen4 batch decode only. Cap on new expert trades per step, 1\u201364. Default 64. Free upload slots and adaptive host-RAM throttling can lower the cap.",
+   "note": "Windows CUDA Qwen4 batch decode only. Cap on new expert trades per step, 1–64. Default 64. Free upload slots and adaptive host-RAM throttling can lower the cap.",
    "retire_after": "",
    "retired_in": ""
   },

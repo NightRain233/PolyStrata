@@ -1,0 +1,617 @@
+// src/poly/qwen4_gr_planes_mma_test.cu - Parity, default-OFF, CUDA-graph, and vec4 gr_norm tests
+// for qwen4_gr_planes_mma.cu (STRATA_POLY_CUDA_GR_PLANES_MMA=1).
+#include "prefill_q8_gemm.hpp"
+#include "qwen4_gr_planes_mma.hpp"
+#include "qwen4_kernels.hpp"
+#include "strata/kernels/native_mmvq.hpp"
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <vector>
+
+using namespace strata::poly;
+
+namespace {
+
+struct alignas(2) Q80Host {
+    __half d;
+    int8_t qs[32];
+};
+static_assert(sizeof(Q80Host) == 34, "Q80Host");
+
+struct alignas(4) Q81Host {
+    __half d;
+    __half s;
+    int8_t qs[32];
+};
+static_assert(sizeof(Q81Host) == 36, "Q81Host");
+
+void ck(cudaError_t e, const char* what) {
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "CUDA error (%s): %s\n", what, cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
+double sig64(double x) { return 1.0 / (1.0 + std::exp(-x)); }
+
+float max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) {
+    float md = 0.0f;
+    for (size_t i = 0; i < a.size(); ++i) md = std::max(md, std::fabs(a[i] - b[i]));
+    return md;
+}
+
+std::vector<float> rand_vec(size_t n, std::mt19937& rng, float scale) {
+    std::uniform_real_distribution<float> dist(-scale, scale);
+    std::vector<float> v(n);
+    for (float& x : v) x = dist(rng);
+    return v;
+}
+
+std::vector<Q80Host> make_q8_0(int n_in, int n_out, std::mt19937& rng, float max_scale) {
+    const size_t nb = static_cast<size_t>(n_out) * static_cast<size_t>(n_in / 32);
+    std::vector<Q80Host> out(nb);
+    std::uniform_int_distribution<int> qd(-120, 120);
+    std::uniform_real_distribution<float> sd(-max_scale, max_scale);
+    for (size_t b = 0; b < nb; ++b) {
+        out[b].d = __float2half(sd(rng));
+        for (int i = 0; i < 32; ++i) out[b].qs[i] = static_cast<int8_t>(qd(rng));
+    }
+    return out;
+}
+
+void* upload_repacked_q8_planes(const std::vector<Q80Host>& h_q80, int n_out, int n_in, cudaStream_t st) {
+    const size_t bytes = prefill_q8::q8_planes_bytes(n_out, n_in);
+    if (bytes != h_q80.size() * sizeof(Q80Host)) {
+        std::fprintf(stderr, "FAIL: q8_planes_bytes mismatch\n");
+        std::exit(1);
+    }
+    void* d_buf = nullptr;
+    void* d_tmp = nullptr;
+    ck(cudaMalloc(&d_buf, bytes), "malloc planes");
+    ck(cudaMalloc(&d_tmp, bytes), "malloc tmp");
+    ck(cudaMemcpyAsync(d_buf, h_q80.data(), bytes, cudaMemcpyHostToDevice, st), "h2d q80");
+    if (!prefill_q8::repack_q8_0_to_planes_inplace(d_buf, n_out, n_in, d_tmp, bytes, st)) {
+        std::fprintf(stderr, "FAIL: repack_q8_0_to_planes_inplace returned false\n");
+        std::exit(1);
+    }
+    ck(cudaStreamSynchronize(st), "repack sync");
+    ck(cudaFree(d_tmp), "free tmp");
+    return d_buf;
+}
+
+void ref_down_silu(const std::vector<Q80Host>& w, const std::vector<Q81Host>& xq,
+                   int hc_dim, int hc_lr, int hc, bool has_inject, int rows,
+                   std::vector<float>& lo_ref, std::vector<float>& inj_ref) {
+    const int nb = hc_dim / 32;
+    const int n_out = has_inject ? (hc_lr + hc) : hc_lr;
+    lo_ref.assign(static_cast<size_t>(rows) * static_cast<size_t>(hc_lr), 0.0f);
+    inj_ref.assign(has_inject ? static_cast<size_t>(rows) * static_cast<size_t>(hc) : 0u, 0.0f);
+    for (int t = 0; t < rows; ++t) {
+        const Q81Host* xr = xq.data() + static_cast<size_t>(t) * static_cast<size_t>(nb);
+        for (int r = 0; r < n_out; ++r) {
+            const Q80Host* wr = w.data() + static_cast<size_t>(r) * static_cast<size_t>(nb);
+            double acc = 0.0;
+            for (int b = 0; b < nb; ++b) {
+                int s = 0;
+                for (int k = 0; k < 32; ++k) s += static_cast<int>(wr[b].qs[k]) * static_cast<int>(xr[b].qs[k]);
+                const double dw = static_cast<double>(__half2float(wr[b].d));
+                const double dx = static_cast<double>(__half2float(xr[b].d));
+                acc += dw * dx * static_cast<double>(s);
+            }
+            if (r < hc_lr) {
+                const double v = acc / static_cast<double>(hc);
+                lo_ref[static_cast<size_t>(t) * static_cast<size_t>(hc_lr) + static_cast<size_t>(r)] =
+                    static_cast<float>(v * sig64(v));
+            } else {
+                inj_ref[static_cast<size_t>(t) * static_cast<size_t>(hc) + static_cast<size_t>(r - hc_lr)] =
+                    static_cast<float>(acc);
+            }
+        }
+    }
+}
+
+void ref_up_gate_mean(const std::vector<Q80Host>& w_up, const std::vector<Q81Host>& lo_xq,
+                      const std::vector<float>& xn, int n_embd, int hc, int hc_lr, int rows,
+                      std::vector<float>& mix_ref) {
+    const int nb = hc_lr / 32;
+    mix_ref.assign(static_cast<size_t>(rows) * static_cast<size_t>(n_embd), 0.0f);
+    for (int t = 0; t < rows; ++t) {
+        const Q81Host* lr = lo_xq.data() + static_cast<size_t>(t) * static_cast<size_t>(nb);
+        for (int d = 0; d < n_embd; ++d) {
+            double ms = 0.0;
+            for (int c = 0; c < hc; ++c) {
+                const size_t wrow = static_cast<size_t>(c) * static_cast<size_t>(n_embd) + static_cast<size_t>(d);
+                const Q80Host* wr = w_up.data() + wrow * static_cast<size_t>(nb);
+                double g = 0.0;
+                for (int b = 0; b < nb; ++b) {
+                    int s = 0;
+                    for (int k = 0; k < 32; ++k) s += static_cast<int>(wr[b].qs[k]) * static_cast<int>(lr[b].qs[k]);
+                    const double dw = static_cast<double>(__half2float(wr[b].d));
+                    const double dl = static_cast<double>(__half2float(lr[b].d));
+                    g += dw * dl * static_cast<double>(s);
+                }
+                const double xv = static_cast<double>(
+                    xn[(static_cast<size_t>(t) * static_cast<size_t>(hc) + static_cast<size_t>(c)) *
+                           static_cast<size_t>(n_embd) +
+                       static_cast<size_t>(d)]);
+                ms += xv * sig64(g);
+            }
+            mix_ref[static_cast<size_t>(t) * static_cast<size_t>(n_embd) + static_cast<size_t>(d)] =
+                static_cast<float>(ms / static_cast<double>(hc));
+        }
+    }
+}
+
+void verify_q8_1_dequant(const std::vector<Q81Host>& q8, const std::vector<float>& fp32,
+                         int width, int rows, const char* label) {
+    const int nb = width / 32;
+    for (int t = 0; t < rows; ++t) {
+        for (int b = 0; b < nb; ++b) {
+            const Q81Host& blk = q8[static_cast<size_t>(t) * static_cast<size_t>(nb) + static_cast<size_t>(b)];
+            const float d = __half2float(blk.d);
+            const float s_got = __half2float(blk.s);
+            float s_ref = 0.0f;
+            float amax = 0.0f;
+            const float* src = fp32.data() + static_cast<size_t>(t) * static_cast<size_t>(width) + static_cast<size_t>(b * 32);
+            for (int k = 0; k < 32; ++k) {
+                s_ref += src[k];
+                amax = std::max(amax, std::fabs(src[k]));
+                const float deq = d * static_cast<float>(blk.qs[k]);
+                const float err = std::fabs(deq - src[k]);
+                const float tol = std::max(1e-5f, 0.55f * d + 2e-3f * amax);
+                if (err > tol) {
+                    std::fprintf(stderr, "FAIL %s Q8_1 dequant (t=%d b=%d k=%d): got=%.6f ref=%.6f d=%.6f err=%.2e\n",
+                                 label, t, b, k, deq, src[k], d, err);
+                    std::exit(1);
+                }
+            }
+            const float sum_tol = std::max(1e-3f, 2e-3f * std::fabs(s_ref) + 1e-4f * amax);
+            if (std::fabs(s_got - s_ref) > sum_tol) {
+                std::fprintf(stderr, "FAIL %s Q8_1 sum (t=%d b=%d): got=%.6f ref=%.6f diff=%.2e\n",
+                             label, t, b, s_got, s_ref, std::fabs(s_got - s_ref));
+                std::exit(1);
+            }
+        }
+    }
+}
+
+void test_default_off() {
+    if (std::getenv("STRATA_POLY_CUDA_GR_PLANES_MMA") == nullptr) {
+        if (q4_gr_planes_mma_enabled()) {
+            std::fprintf(stderr, "FAIL: q4_gr_planes_mma_enabled() must be false when env is unset\n");
+            std::exit(1);
+        }
+    }
+    q4_gr_planes_mma_override(1);
+    if (!q4_gr_planes_mma_enabled()) {
+        std::fprintf(stderr, "FAIL: q4_gr_planes_mma_override(1) did not enable\n");
+        std::exit(1);
+    }
+    q4_gr_planes_mma_override(0);
+    if (q4_gr_planes_mma_enabled()) {
+        std::fprintf(stderr, "FAIL: q4_gr_planes_mma_override(0) did not disable\n");
+        std::exit(1);
+    }
+    q4_gr_planes_mma_override(-1);
+    if (std::getenv("STRATA_POLY_CUDA_GR_PLANES_MMA") == nullptr && q4_gr_planes_mma_enabled()) {
+        std::fprintf(stderr, "FAIL: q4_gr_planes_mma_override(-1) did not restore default OFF\n");
+        std::exit(1);
+    }
+}
+
+void test_gr_planes_down_up(std::mt19937& rng, cudaStream_t st) {
+    constexpr int n_embd = 2048;
+    constexpr int hc = 4;
+    constexpr int hc_lr = 256;
+    constexpr int hc_dim = hc * n_embd;  // 8192
+    constexpr int max_rows = 129;
+
+    auto w_dn_260 = make_q8_0(hc_dim, hc_lr + hc, rng, 0.0005f);
+    auto w_dn_256 = make_q8_0(hc_dim, hc_lr, rng, 0.0005f);
+    auto w_up = make_q8_0(hc_lr, hc_dim, rng, 0.002f);
+
+    void* d_w_dn_260 = upload_repacked_q8_planes(w_dn_260, hc_lr + hc, hc_dim, st);
+    void* d_w_dn_256 = upload_repacked_q8_planes(w_dn_256, hc_lr, hc_dim, st);
+    void* d_w_up = upload_repacked_q8_planes(w_up, hc_dim, hc_lr, st);
+
+    auto h_xn = rand_vec(static_cast<size_t>(max_rows) * hc_dim, rng, 0.5f);
+    const size_t xn_q8_bytes = static_cast<size_t>(max_rows) * strata::kernels::native_q8_1_bytes(hc_dim);
+    const size_t lo_q8_bytes = static_cast<size_t>(max_rows) * strata::kernels::native_q8_1_bytes(hc_lr);
+    const size_t mix_q8_bytes = static_cast<size_t>(max_rows) * strata::kernels::native_q8_1_bytes(n_embd);
+    const size_t scratch_floats = static_cast<size_t>(max_rows) * static_cast<size_t>(hc_dim);
+
+    float *d_xn = nullptr, *d_lo = nullptr, *d_inj = nullptr, *d_mix = nullptr, *d_scratch = nullptr;
+    void *d_xn_xq = nullptr, *d_lo_xq = nullptr, *d_lo_xq_ref = nullptr, *d_mix_xq = nullptr, *d_mix_xq_ref = nullptr;
+    ck(cudaMalloc(&d_xn, h_xn.size() * sizeof(float)), "m xn");
+    ck(cudaMalloc(&d_lo, static_cast<size_t>(max_rows) * hc_lr * sizeof(float)), "m lo");
+    ck(cudaMalloc(&d_inj, static_cast<size_t>(max_rows) * hc * sizeof(float)), "m inj");
+    ck(cudaMalloc(&d_mix, static_cast<size_t>(max_rows) * n_embd * sizeof(float)), "m mix");
+    ck(cudaMalloc(&d_scratch, scratch_floats * sizeof(float)), "m scratch");
+    ck(cudaMalloc(&d_xn_xq, xn_q8_bytes), "m xn_xq");
+    ck(cudaMalloc(&d_lo_xq, lo_q8_bytes), "m lo_xq");
+    ck(cudaMalloc(&d_lo_xq_ref, lo_q8_bytes), "m lo_xq_ref");
+    ck(cudaMalloc(&d_mix_xq, mix_q8_bytes), "m mix_xq");
+    ck(cudaMalloc(&d_mix_xq_ref, mix_q8_bytes), "m mix_xq_ref");
+
+    ck(cudaMemcpyAsync(d_xn, h_xn.data(), h_xn.size() * sizeof(float), cudaMemcpyHostToDevice, st), "h2d xn");
+    strata::kernels::native_quantize_q8_1(d_xn, d_xn_xq, hc_dim * max_rows, 1, st);
+    std::vector<Q81Host> h_xn_xq(static_cast<size_t>(max_rows) * static_cast<size_t>(hc_dim / 32));
+    ck(cudaMemcpyAsync(h_xn_xq.data(), d_xn_xq, xn_q8_bytes, cudaMemcpyDeviceToHost, st), "d2h xn_xq");
+    ck(cudaStreamSynchronize(st), "prep sync");
+
+    const int row_cases[] = {1, 7, 8, 16, 31, 32, 64, 129};
+    for (int R : row_cases) {
+        for (int mode = 0; mode < 2; ++mode) {
+            const bool has_inject = (mode == 0);
+            const bool want_mixed_xq = (mode == 0);
+            const void* d_wd = has_inject ? d_w_dn_260 : d_w_dn_256;
+            const auto& h_wd = has_inject ? w_dn_260 : w_dn_256;
+
+            ck(cudaMemsetAsync(d_lo, 0, static_cast<size_t>(R) * hc_lr * sizeof(float), st), "z lo");
+            ck(cudaMemsetAsync(d_inj, 0, static_cast<size_t>(R) * hc * sizeof(float), st), "z inj");
+            ck(cudaMemsetAsync(d_mix, 0, static_cast<size_t>(R) * n_embd * sizeof(float), st), "z mix");
+            ck(cudaMemsetAsync(d_lo_xq, 0, static_cast<size_t>(R) * strata::kernels::native_q8_1_bytes(hc_lr), st), "z lo_xq");
+            ck(cudaMemsetAsync(d_mix_xq, 0, static_cast<size_t>(R) * strata::kernels::native_q8_1_bytes(n_embd), st), "z mix_xq");
+
+            if (!q4_gr_planes_down_silu_q8(d_wd, d_xn_xq, d_lo, d_lo_xq,
+                                           has_inject ? d_inj : nullptr,
+                                           d_scratch, scratch_floats,
+                                           hc_dim, hc_lr, hc, has_inject, R, st)) {
+                std::fprintf(stderr, "FAIL: q4_gr_planes_down_silu_q8 returned false (R=%d inj=%d)\n", R, (int) has_inject);
+                std::exit(1);
+            }
+            strata::kernels::native_quantize_q8_1(d_lo, d_lo_xq_ref, hc_lr * R, 1, st);
+
+            if (!q4_gr_planes_up_gate_mean_q8(d_w_up, d_lo_xq, d_xn, d_mix,
+                                              want_mixed_xq ? d_mix_xq : nullptr,
+                                              n_embd, hc, hc_lr, R, st)) {
+                std::fprintf(stderr, "FAIL: q4_gr_planes_up_gate_mean_q8 returned false (R=%d inj=%d)\n", R, (int) has_inject);
+                std::exit(1);
+            }
+            if (want_mixed_xq) {
+                strata::kernels::native_quantize_q8_1(d_mix, d_mix_xq_ref, n_embd * R, 1, st);
+            }
+
+            std::vector<float> h_lo(static_cast<size_t>(R) * hc_lr);
+            std::vector<float> h_inj(has_inject ? static_cast<size_t>(R) * hc : 0u);
+            std::vector<float> h_mix(static_cast<size_t>(R) * n_embd);
+            const size_t r_lo_q8_b = static_cast<size_t>(R) * strata::kernels::native_q8_1_bytes(hc_lr);
+            const size_t r_mix_q8_b = static_cast<size_t>(R) * strata::kernels::native_q8_1_bytes(n_embd);
+            std::vector<Q81Host> h_lo_xq(static_cast<size_t>(R) * static_cast<size_t>(hc_lr / 32));
+            std::vector<uint8_t> h_lo_xq_raw(r_lo_q8_b), h_lo_xq_ref_raw(r_lo_q8_b);
+            std::vector<Q81Host> h_mix_xq(want_mixed_xq ? static_cast<size_t>(R) * static_cast<size_t>(n_embd / 32) : 0u);
+            std::vector<uint8_t> h_mix_xq_raw(want_mixed_xq ? r_mix_q8_b : 0u);
+            std::vector<uint8_t> h_mix_xq_ref_raw(want_mixed_xq ? r_mix_q8_b : 0u);
+
+            ck(cudaMemcpyAsync(h_lo.data(), d_lo, h_lo.size() * sizeof(float), cudaMemcpyDeviceToHost, st), "d2h lo");
+            if (has_inject)
+                ck(cudaMemcpyAsync(h_inj.data(), d_inj, h_inj.size() * sizeof(float), cudaMemcpyDeviceToHost, st), "d2h inj");
+            ck(cudaMemcpyAsync(h_mix.data(), d_mix, h_mix.size() * sizeof(float), cudaMemcpyDeviceToHost, st), "d2h mix");
+            ck(cudaMemcpyAsync(h_lo_xq.data(), d_lo_xq, r_lo_q8_b, cudaMemcpyDeviceToHost, st), "d2h lo_xq");
+            ck(cudaMemcpyAsync(h_lo_xq_raw.data(), d_lo_xq, r_lo_q8_b, cudaMemcpyDeviceToHost, st), "d2h lo_xq raw");
+            ck(cudaMemcpyAsync(h_lo_xq_ref_raw.data(), d_lo_xq_ref, r_lo_q8_b, cudaMemcpyDeviceToHost, st), "d2h lo_xq ref");
+            if (want_mixed_xq) {
+                ck(cudaMemcpyAsync(h_mix_xq.data(), d_mix_xq, r_mix_q8_b, cudaMemcpyDeviceToHost, st), "d2h mix_xq");
+                ck(cudaMemcpyAsync(h_mix_xq_raw.data(), d_mix_xq, r_mix_q8_b, cudaMemcpyDeviceToHost, st), "d2h mix_xq raw");
+                ck(cudaMemcpyAsync(h_mix_xq_ref_raw.data(), d_mix_xq_ref, r_mix_q8_b, cudaMemcpyDeviceToHost, st), "d2h mix_xq ref");
+            }
+            ck(cudaStreamSynchronize(st), "sync case");
+
+            std::vector<float> lo_ref, inj_ref, mix_ref;
+            ref_down_silu(h_wd, h_xn_xq, hc_dim, hc_lr, hc, has_inject, R, lo_ref, inj_ref);
+            ref_up_gate_mean(w_up, h_lo_xq, h_xn, n_embd, hc, hc_lr, R, mix_ref);
+
+            const float err_lo = max_abs_diff(h_lo, lo_ref);
+            const float err_inj = has_inject ? max_abs_diff(h_inj, inj_ref) : 0.0f;
+            const float err_mix = max_abs_diff(h_mix, mix_ref);
+            if (err_lo >= 1e-4f || err_inj >= 1e-4f || err_mix >= 1e-4f) {
+                std::fprintf(stderr, "FAIL parity R=%d has_inject=%d: lo=%.2e inj=%.2e mix=%.2e\n",
+                             R, (int) has_inject, err_lo, err_inj, err_mix);
+                std::exit(1);
+            }
+            if (h_lo_xq_raw != h_lo_xq_ref_raw) {
+                std::fprintf(stderr, "FAIL lo_xq mismatch vs native_quantize_q8_1 (R=%d has_inject=%d)\n", R, (int) has_inject);
+                std::exit(1);
+            }
+            if (want_mixed_xq) {
+                if (h_mix_xq_raw != h_mix_xq_ref_raw) {
+                    std::fprintf(stderr, "FAIL mixed_xq mismatch vs native_quantize_q8_1 (R=%d)\n", R);
+                    std::exit(1);
+                }
+                verify_q8_1_dequant(h_mix_xq, h_mix, n_embd, R, "mixed_xq");
+            }
+        }
+    }
+
+    // Extra edge cases: lo_xq == nullptr, reduced scratch split_k fallback, and CUDA Graph capture/replay
+    for (int R : {7, 16, 64}) {
+        const size_t small_scratch = (R == 16) ? static_cast<size_t>(16 * 4 * (hc_lr + hc)) : scratch_floats;
+        ck(cudaMemsetAsync(d_lo, 0, static_cast<size_t>(R) * hc_lr * sizeof(float), st), "z lo2");
+        ck(cudaMemsetAsync(d_inj, 0, static_cast<size_t>(R) * hc * sizeof(float), st), "z inj2");
+        if (!q4_gr_planes_down_silu_q8(d_w_dn_260, d_xn_xq, d_lo, nullptr, d_inj,
+                                       d_scratch, small_scratch, hc_dim, hc_lr, hc, true, R, st)) {
+            std::fprintf(stderr, "FAIL: down with lo_xq=nullptr returned false (R=%d)\n", R);
+            std::exit(1);
+        }
+        std::vector<float> h_lo(static_cast<size_t>(R) * hc_lr), h_inj(static_cast<size_t>(R) * hc);
+        ck(cudaMemcpyAsync(h_lo.data(), d_lo, h_lo.size() * sizeof(float), cudaMemcpyDeviceToHost, st), "d2h");
+        ck(cudaMemcpyAsync(h_inj.data(), d_inj, h_inj.size() * sizeof(float), cudaMemcpyDeviceToHost, st), "d2h");
+        ck(cudaStreamSynchronize(st), "sync");
+        std::vector<float> lo_ref, inj_ref;
+        ref_down_silu(w_dn_260, h_xn_xq, hc_dim, hc_lr, hc, true, R, lo_ref, inj_ref);
+        if (max_abs_diff(h_lo, lo_ref) >= 1e-4f || max_abs_diff(h_inj, inj_ref) >= 1e-4f) {
+            std::fprintf(stderr, "FAIL: lo_xq=nullptr / split_k fallback parity (R=%d)\n", R);
+            std::exit(1);
+        }
+    }
+
+    // CUDA Graph capture & replay bit-identity check at R=16 and R=32
+    for (int R : {16, 32}) {
+        const size_t mix_b = static_cast<size_t>(R) * n_embd * sizeof(float);
+        const size_t q_b = static_cast<size_t>(R) * strata::kernels::native_q8_1_bytes(n_embd);
+        if (!q4_gr_planes_down_silu_q8(d_w_dn_260, d_xn_xq, d_lo, d_lo_xq, d_inj,
+                                       d_scratch, scratch_floats, hc_dim, hc_lr, hc, true, R, st) ||
+            !q4_gr_planes_up_gate_mean_q8(d_w_up, d_lo_xq, d_xn, d_mix, d_mix_xq, n_embd, hc, hc_lr, R, st)) {
+            std::fprintf(stderr, "FAIL: eager run before graph capture (R=%d)\n", R);
+            std::exit(1);
+        }
+        std::vector<float> e_mix(static_cast<size_t>(R) * n_embd);
+        std::vector<uint8_t> e_q(q_b);
+        ck(cudaMemcpyAsync(e_mix.data(), d_mix, mix_b, cudaMemcpyDeviceToHost, st), "d2h");
+        ck(cudaMemcpyAsync(e_q.data(), d_mix_xq, q_b, cudaMemcpyDeviceToHost, st), "d2h");
+        ck(cudaStreamSynchronize(st), "sync");
+
+        ck(cudaMemsetAsync(d_mix, 0, mix_b, st), "z");
+        ck(cudaMemsetAsync(d_mix_xq, 0, q_b, st), "z");
+        cudaGraph_t g = nullptr;
+        cudaGraphExec_t ge = nullptr;
+        ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "begin cap");
+        if (!q4_gr_planes_down_silu_q8(d_w_dn_260, d_xn_xq, d_lo, d_lo_xq, d_inj,
+                                       d_scratch, scratch_floats, hc_dim, hc_lr, hc, true, R, st) ||
+            !q4_gr_planes_up_gate_mean_q8(d_w_up, d_lo_xq, d_xn, d_mix, d_mix_xq, n_embd, hc, hc_lr, R, st)) {
+            std::fprintf(stderr, "FAIL: graph capture launch (R=%d)\n", R);
+            std::exit(1);
+        }
+        ck(cudaStreamEndCapture(st, &g), "end cap");
+        ck(cudaGraphInstantiateWithFlags(&ge, g, 0), "inst");
+        ck(cudaGraphDestroy(g), "destroy g");
+        ck(cudaGraphLaunch(ge, st), "launch g");
+        std::vector<float> g_mix(static_cast<size_t>(R) * n_embd);
+        std::vector<uint8_t> g_q(q_b);
+        ck(cudaMemcpyAsync(g_mix.data(), d_mix, mix_b, cudaMemcpyDeviceToHost, st), "d2h");
+        ck(cudaMemcpyAsync(g_q.data(), d_mix_xq, q_b, cudaMemcpyDeviceToHost, st), "d2h");
+        ck(cudaStreamSynchronize(st), "sync");
+        ck(cudaGraphExecDestroy(ge), "destroy ge");
+        if (g_mix != e_mix || g_q != e_q) {
+            std::fprintf(stderr, "FAIL: CUDA Graph replay mismatch (R=%d)\n", R);
+            std::exit(1);
+        }
+    }
+
+    ck(cudaFree(d_w_dn_260), "f");
+    ck(cudaFree(d_w_dn_256), "f");
+    ck(cudaFree(d_w_up), "f");
+    ck(cudaFree(d_xn), "f");
+    ck(cudaFree(d_lo), "f");
+    ck(cudaFree(d_inj), "f");
+    ck(cudaFree(d_mix), "f");
+    ck(cudaFree(d_scratch), "f");
+    ck(cudaFree(d_xn_xq), "f");
+    ck(cudaFree(d_lo_xq), "f");
+    ck(cudaFree(d_lo_xq_ref), "f");
+    ck(cudaFree(d_mix_xq), "f");
+    ck(cudaFree(d_mix_xq_ref), "f");
+}
+
+void test_gr_norm_vec4_vs_scalar(std::mt19937& rng, cudaStream_t st) {
+    constexpr int n_embd = 2048;
+    constexpr int hc = 4;
+    constexpr int hc_dim = hc * n_embd;
+    constexpr float eps = 1e-6f;
+    constexpr int max_rows = 32;
+
+    auto r0 = rand_vec(static_cast<size_t>(max_rows) * hc_dim, rng, 1.0f);
+    auto bo = rand_vec(static_cast<size_t>(max_rows) * n_embd, rng, 0.8f);
+    auto pinj = rand_vec(static_cast<size_t>(max_rows) * hc, rng, 1.5f);
+    auto wn = rand_vec(static_cast<size_t>(hc_dim), rng, 1.0f);
+
+    const size_t r_b = r0.size() * sizeof(float);
+    const size_t xq_b = static_cast<size_t>(max_rows) * strata::kernels::native_q8_1_bytes(hc_dim);
+
+    float *d_r_s = nullptr, *d_r_v = nullptr, *d_bo = nullptr, *d_pinj = nullptr, *d_wn = nullptr;
+    float *d_xn_s = nullptr, *d_xn_v = nullptr, *d_rs_s = nullptr, *d_rs_v = nullptr;
+    void *d_xq_s = nullptr, *d_xq_v = nullptr, *d_xq_ref = nullptr;
+    ck(cudaMalloc(&d_r_s, r_b), "m");
+    ck(cudaMalloc(&d_r_v, r_b), "m");
+    ck(cudaMalloc(&d_bo, bo.size() * sizeof(float)), "m");
+    ck(cudaMalloc(&d_pinj, pinj.size() * sizeof(float)), "m");
+    ck(cudaMalloc(&d_wn, wn.size() * sizeof(float)), "m");
+    ck(cudaMalloc(&d_xn_s, r_b), "m");
+    ck(cudaMalloc(&d_xn_v, r_b), "m");
+    ck(cudaMalloc(&d_rs_s, static_cast<size_t>(max_rows) * hc * sizeof(float)), "m");
+    ck(cudaMalloc(&d_rs_v, static_cast<size_t>(max_rows) * hc * sizeof(float)), "m");
+    ck(cudaMalloc(&d_xq_s, xq_b), "m");
+    ck(cudaMalloc(&d_xq_v, xq_b), "m");
+    ck(cudaMalloc(&d_xq_ref, xq_b), "m");
+
+    ck(cudaMemcpyAsync(d_bo, bo.data(), bo.size() * sizeof(float), cudaMemcpyHostToDevice, st), "c");
+    ck(cudaMemcpyAsync(d_pinj, pinj.data(), pinj.size() * sizeof(float), cudaMemcpyHostToDevice, st), "c");
+    ck(cudaMemcpyAsync(d_wn, wn.data(), wn.size() * sizeof(float), cudaMemcpyHostToDevice, st), "c");
+
+    for (int R : {1, 7, 16, 32}) {
+        const size_t cur_r_n = static_cast<size_t>(R) * hc_dim;
+        const size_t cur_r_b = cur_r_n * sizeof(float);
+        const size_t cur_xq_b = static_cast<size_t>(R) * strata::kernels::native_q8_1_bytes(hc_dim);
+
+        for (int wp = 0; wp < 2; ++wp) {
+            for (int qt = 0; qt < 2; ++qt) {
+                const bool write_prev = (wp == 1);
+                const bool quant = (qt == 1);
+
+                ck(cudaMemcpyAsync(d_r_s, r0.data(), cur_r_b, cudaMemcpyHostToDevice, st), "c");
+                ck(cudaMemcpyAsync(d_r_v, r0.data(), cur_r_b, cudaMemcpyHostToDevice, st), "c");
+                ck(cudaMemsetAsync(d_xn_s, 0, cur_r_b, st), "z");
+                ck(cudaMemsetAsync(d_xn_v, 0, cur_r_b, st), "z");
+                ck(cudaMemsetAsync(d_xq_s, 0, cur_xq_b, st), "z");
+                ck(cudaMemsetAsync(d_xq_v, 0, cur_xq_b, st), "z");
+
+                // Scalar reference (override = 0)
+                q4_gr_planes_mma_override(0);
+                if (write_prev) {
+                    q4_gr_write_norm_quant(d_r_s, d_bo, d_pinj, d_wn, d_xn_s, quant ? d_xq_s : nullptr,
+                                           n_embd, hc, R, eps, st);
+                } else {
+                    q4_gr_norm_quant(d_r_s, d_wn, d_xn_s, quant ? d_xq_s : nullptr, n_embd, hc, R, eps, st);
+                }
+
+                // CUDA vec4 fast path (override = 1)
+                q4_gr_planes_mma_override(1);
+                if (write_prev) {
+                    q4_gr_write_norm_quant(d_r_v, d_bo, d_pinj, d_wn, d_xn_v, quant ? d_xq_v : nullptr,
+                                           n_embd, hc, R, eps, st);
+                } else {
+                    q4_gr_norm_quant(d_r_v, d_wn, d_xn_v, quant ? d_xq_v : nullptr, n_embd, hc, R, eps, st);
+                }
+                if (quant) {
+                    strata::kernels::native_quantize_q8_1(d_xn_v, d_xq_ref, hc_dim * R, 1, st);
+                }
+
+                std::vector<float> hr_s(cur_r_n), hr_v(cur_r_n), hxn_s(cur_r_n), hxn_v(cur_r_n);
+                ck(cudaMemcpyAsync(hr_s.data(), d_r_s, cur_r_b, cudaMemcpyDeviceToHost, st), "d2h");
+                ck(cudaMemcpyAsync(hr_v.data(), d_r_v, cur_r_b, cudaMemcpyDeviceToHost, st), "d2h");
+                ck(cudaMemcpyAsync(hxn_s.data(), d_xn_s, cur_r_b, cudaMemcpyDeviceToHost, st), "d2h");
+                ck(cudaMemcpyAsync(hxn_v.data(), d_xn_v, cur_r_b, cudaMemcpyDeviceToHost, st), "d2h");
+
+                std::vector<uint8_t> hxq_v_raw(quant ? cur_xq_b : 0u), hxq_ref_raw(quant ? cur_xq_b : 0u);
+                std::vector<Q81Host> hxq_s(quant ? cur_r_n / 32 : 0u), hxq_v(quant ? cur_r_n / 32 : 0u);
+                if (quant) {
+                    ck(cudaMemcpyAsync(hxq_v_raw.data(), d_xq_v, cur_xq_b, cudaMemcpyDeviceToHost, st), "d2h");
+                    ck(cudaMemcpyAsync(hxq_ref_raw.data(), d_xq_ref, cur_xq_b, cudaMemcpyDeviceToHost, st), "d2h");
+                    ck(cudaMemcpyAsync(hxq_s.data(), d_xq_s, cur_xq_b, cudaMemcpyDeviceToHost, st), "d2h");
+                    ck(cudaMemcpyAsync(hxq_v.data(), d_xq_v, cur_xq_b, cudaMemcpyDeviceToHost, st), "d2h");
+                }
+                ck(cudaStreamSynchronize(st), "sync norm");
+
+                const float dr = max_abs_diff(hr_s, hr_v);
+                const float dxn = max_abs_diff(hxn_s, hxn_v);
+                if (dr != 0.0f || dxn > 1e-6f) {
+                    std::fprintf(stderr, "FAIL gr_norm vec4 vs scalar (R=%d wp=%d q=%d): dr=%.2e dxn=%.2e\n",
+                                 R, wp, qt, dr, dxn);
+                    std::exit(1);
+                }
+                if (quant) {
+                    if (hxq_v_raw != hxq_ref_raw) {
+                        std::fprintf(stderr, "FAIL gr_norm vec4 Q8_1 mismatch vs native_quantize_q8_1 (R=%d wp=%d)\n",
+                                     R, wp);
+                        std::exit(1);
+                    }
+                    verify_q8_1_dequant(hxq_v, hxn_v, hc_dim, R, "gr_norm_vec4");
+                    // Also check block-by-block parity between vec4 Q8_1 and scalar Q8_1
+                    int code_diffs = 0;
+                    for (size_t b = 0; b < hxq_s.size(); ++b) {
+                        const float ds = __half2float(hxq_s[b].d);
+                        const float dv = __half2float(hxq_v[b].d);
+                        const float dtol = std::max(1e-5f, 2e-3f * std::fabs(ds));
+                        if (std::fabs(ds - dv) > dtol) {
+                            std::fprintf(stderr, "FAIL gr_norm Q8_1 scale diff (R=%d wp=%d b=%zu): %.6f vs %.6f\n",
+                                         R, wp, b, ds, dv);
+                            std::exit(1);
+                        }
+                        for (int k = 0; k < 32; ++k) {
+                            const int dq = std::abs(static_cast<int>(hxq_s[b].qs[k]) - static_cast<int>(hxq_v[b].qs[k]));
+                            if (dq > 1) {
+                                std::fprintf(stderr, "FAIL gr_norm Q8_1 code diff > 1 (R=%d wp=%d b=%zu k=%d): %d vs %d\n",
+                                             R, wp, b, k, (int) hxq_s[b].qs[k], (int) hxq_v[b].qs[k]);
+                                std::exit(1);
+                            }
+                            if (dq == 1) ++code_diffs;
+                        }
+                    }
+                    if (code_diffs > static_cast<int>(cur_r_n / 1000) + 4) {
+                        std::fprintf(stderr, "FAIL gr_norm Q8_1 too many 1-LSB diffs (%d / %zu, R=%d wp=%d)\n",
+                                     code_diffs, cur_r_n, R, wp);
+                        std::exit(1);
+                    }
+                }
+            }
+        }
+
+        // Also test q4_gr_norm_rs_quant (both with and without block_out)
+        for (int wp = 0; wp < 2; ++wp) {
+            ck(cudaMemcpyAsync(d_r_s, r0.data(), cur_r_b, cudaMemcpyHostToDevice, st), "c");
+            ck(cudaMemcpyAsync(d_r_v, r0.data(), cur_r_b, cudaMemcpyHostToDevice, st), "c");
+            q4_gr_planes_mma_override(0);
+            q4_gr_norm_rs_quant(d_r_s, wp ? d_bo : nullptr, wp ? d_pinj : nullptr, d_wn, d_rs_s, d_xn_s, d_xq_s,
+                                n_embd, hc, R, eps, st);
+            q4_gr_planes_mma_override(1);
+            q4_gr_norm_rs_quant(d_r_v, wp ? d_bo : nullptr, wp ? d_pinj : nullptr, d_wn, d_rs_v, d_xn_v, d_xq_v,
+                                n_embd, hc, R, eps, st);
+            std::vector<float> hrs_s(static_cast<size_t>(R) * hc), hrs_v(static_cast<size_t>(R) * hc);
+            std::vector<float> hxn_s(cur_r_n), hxn_v(cur_r_n);
+            ck(cudaMemcpyAsync(hrs_s.data(), d_rs_s, hrs_s.size() * sizeof(float), cudaMemcpyDeviceToHost, st), "d2h");
+            ck(cudaMemcpyAsync(hrs_v.data(), d_rs_v, hrs_v.size() * sizeof(float), cudaMemcpyDeviceToHost, st), "d2h");
+            ck(cudaMemcpyAsync(hxn_s.data(), d_xn_s, cur_r_b, cudaMemcpyDeviceToHost, st), "d2h");
+            ck(cudaMemcpyAsync(hxn_v.data(), d_xn_v, cur_r_b, cudaMemcpyDeviceToHost, st), "d2h");
+            ck(cudaStreamSynchronize(st), "sync rs");
+            if (max_abs_diff(hrs_s, hrs_v) > 1e-6f || max_abs_diff(hxn_s, hxn_v) > 1e-6f) {
+                std::fprintf(stderr, "FAIL q4_gr_norm_rs_quant vec4 vs scalar (R=%d wp=%d)\n", R, wp);
+                std::exit(1);
+            }
+        }
+    }
+
+    q4_gr_planes_mma_override(-1);
+
+    ck(cudaFree(d_r_s), "f");
+    ck(cudaFree(d_r_v), "f");
+    ck(cudaFree(d_bo), "f");
+    ck(cudaFree(d_pinj), "f");
+    ck(cudaFree(d_wn), "f");
+    ck(cudaFree(d_xn_s), "f");
+    ck(cudaFree(d_xn_v), "f");
+    ck(cudaFree(d_rs_s), "f");
+    ck(cudaFree(d_rs_v), "f");
+    ck(cudaFree(d_xq_s), "f");
+    ck(cudaFree(d_xq_v), "f");
+    ck(cudaFree(d_xq_ref), "f");
+}
+
+}  // namespace
+
+int main() {
+    test_default_off();
+
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) {
+        std::printf("SKIP: no CUDA device\n");
+        return 77;
+    }
+    if (!q4_gr_planes_mma_supported(0)) {
+        std::printf("SKIP: CUDA device 0 does not support SM80+ q8_planes GR MMA\n");
+        return 77;
+    }
+    if (!q4_gr_planes_mma_warmup(0)) {
+        std::fprintf(stderr, "FAIL: q4_gr_planes_mma_warmup(0) returned false\n");
+        return 1;
+    }
+
+    cudaStream_t st = nullptr;
+    ck(cudaStreamCreate(&st), "stream");
+    std::mt19937 rng(20261224u);
+
+    test_gr_planes_down_up(rng, st);
+    test_gr_norm_vec4_vs_scalar(rng, st);
+
+    ck(cudaStreamDestroy(st), "destroy stream");
+    std::printf("PASS qwen4_gr_planes_mma_test (default-OFF, R=1..129 down+up+Q8_1 parity, graph replay, vec4 gr_norm)\n");
+    return 0;
+}
