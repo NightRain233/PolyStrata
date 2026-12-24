@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -593,17 +594,52 @@ bool DenseTc::supported(int ggml_type, int n_in, int n_out, int n) const noexcep
     return strata::kernels::dequant_bf16_supported(ggml_type);
 }
 
-bool DenseTc::ensure_x(size_t bytes, void* stream) noexcept {
-    if (bytes <= x_bytes_ && x_bf16_) return true;
-    if (x_bf16_) {
+namespace {
+
+template <typename T>
+bool ensure_scratch_buf(T*& ptr, size_t& cap, size_t bytes, bool kept, void* stream) noexcept {
+    if (bytes <= cap && ptr) return true;
+    auto has_headroom = [](size_t avail, size_t need) noexcept -> bool {
+        return avail >= kVramHeadroomBytes && (avail - kVramHeadroomBytes) >= need;
+    };
+    if (kept && ptr) {
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess ||
+            !has_headroom(strata::poly::sizing_free_bytes(free_b), bytes)) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        void* p = nullptr;
+        if (cudaMalloc(&p, bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
         if (stream) cudaStreamSynchronize(cs(stream));
-        cudaFree(x_bf16_);
-        x_bf16_ = nullptr;
-        x_bytes_ = 0;
+        cudaFree(ptr);
+        ptr = static_cast<T*>(p);
+        cap = bytes;
+        return true;
+    }
+    if (ptr) {
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        const size_t avail = strata::poly::sizing_free_bytes(free_b);
+        const size_t max_sz = std::numeric_limits<size_t>::max();
+        const size_t potential = (avail > max_sz - cap) ? max_sz : (avail + cap);
+        if (!has_headroom(potential, bytes)) {
+            return false;
+        }
+        if (stream) cudaStreamSynchronize(cs(stream));
+        cudaFree(ptr);
+        ptr = nullptr;
+        cap = 0;
     }
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess ||
-        strata::poly::sizing_free_bytes(free_b) < bytes + kVramHeadroomBytes) {   // --vram-physical: the card's own
+        !has_headroom(strata::poly::sizing_free_bytes(free_b), bytes)) {   // --vram-physical: the card's own
         (void) cudaGetLastError();
         return false;
     }
@@ -612,89 +648,37 @@ bool DenseTc::ensure_x(size_t bytes, void* stream) noexcept {
         (void) cudaGetLastError();
         return false;
     }
-    x_bf16_ = static_cast<uint16_t*>(p);
-    x_bytes_ = bytes;
+    ptr = static_cast<T*>(p);
+    cap = bytes;
     return true;
+}
+
+}  // namespace
+
+bool DenseTc::ensure_x(size_t bytes, void* stream) noexcept {
+    return ensure_scratch_buf(x_bf16_, x_bytes_, bytes, kept_, stream);
 }
 
 bool DenseTc::ensure_w(size_t bytes, void* stream) noexcept {
-    if (bytes <= w_bytes_ && w_bf16_) return true;
-    if (w_bf16_) {
-        if (stream) cudaStreamSynchronize(cs(stream));
-        cudaFree(w_bf16_);
-        w_bf16_ = nullptr;
-        w_bytes_ = 0;
-    }
-    size_t free_b = 0, total_b = 0;
-    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess ||
-        strata::poly::sizing_free_bytes(free_b) < bytes + kVramHeadroomBytes) {   // --vram-physical: the card's own
-        (void) cudaGetLastError();
-        return false;
-    }
-    void* p = nullptr;
-    if (cudaMalloc(&p, bytes) != cudaSuccess) {
-        (void) cudaGetLastError();
-        return false;
-    }
-    w_bf16_ = static_cast<uint16_t*>(p);
-    w_bytes_ = bytes;
-    return true;
+    return ensure_scratch_buf(w_bf16_, w_bytes_, bytes, kept_, stream);
 }
 
 bool DenseTc::ensure_q8_act(size_t bytes, void* stream) noexcept {
-    if (bytes <= q8_act_bytes_ && q8_act_) return true;
-    if (q8_act_) {
-        if (stream) cudaStreamSynchronize(cs(stream));
-        cudaFree(q8_act_);
-        q8_act_ = nullptr;
-        q8_act_bytes_ = 0;
-    }
-    size_t free_b = 0, total_b = 0;
-    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess ||
-        strata::poly::sizing_free_bytes(free_b) < bytes + kVramHeadroomBytes) {
-        (void) cudaGetLastError();
-        return false;
-    }
-    void* p = nullptr;
-    if (cudaMalloc(&p, bytes) != cudaSuccess) {
-        (void) cudaGetLastError();
-        return false;
-    }
-    q8_act_ = p;
-    q8_act_bytes_ = bytes;
-    return true;
+    return ensure_scratch_buf(q8_act_, q8_act_bytes_, bytes, kept_, stream);
 }
 
 bool DenseTc::ensure_q8_wscale(size_t bytes, void* stream) noexcept {
-    if (bytes <= q8_wscale_bytes_ && q8_wscale_) return true;
-    if (q8_wscale_) {
-        if (stream) cudaStreamSynchronize(cs(stream));
-        cudaFree(q8_wscale_);
-        q8_wscale_ = nullptr;
-        q8_wscale_bytes_ = 0;
-    }
-    size_t free_b = 0, total_b = 0;
-    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess ||
-        strata::poly::sizing_free_bytes(free_b) < bytes + kVramHeadroomBytes) {
-        (void) cudaGetLastError();
-        return false;
-    }
-    void* p = nullptr;
-    if (cudaMalloc(&p, bytes) != cudaSuccess) {
-        (void) cudaGetLastError();
-        return false;
-    }
-    q8_wscale_ = static_cast<uint16_t*>(p);
-    q8_wscale_bytes_ = bytes;
-    return true;
+    return ensure_scratch_buf(q8_wscale_, q8_wscale_bytes_, bytes, kept_, stream);
 }
 
-void DenseTc::note(int ggml_type, int n_in, int n_out) noexcept {
+void DenseTc::note(int ggml_type, int n_in, int n_out, bool can_repack_q8_planes) noexcept {
     if (!keep_ || n_in <= 0 || n_out <= 0) return;
     if (ggml_type == kTypeQ8_0_Id || ggml_type == kTypeQ8Planes_Id) {
         if (!prefill_q8::q8_tc_enabled() || (n_in % 32) != 0) return;
         note_q8_in_ = std::max(note_q8_in_, n_in);
-        note_q8_sc_ = std::max(note_q8_sc_, prefill_q8::scale_plane_bytes(n_out, n_in));
+        if (can_repack_q8_planes || ggml_type == kTypeQ8Planes_Id) {
+            note_q8_sc_ = std::max(note_q8_sc_, prefill_q8::scale_plane_bytes(n_out, n_in));
+        }
         return;
     }
     if (!supported(ggml_type, n_in, n_out, 1 << 20)) return;   // what the BF16 path takes of a large batch
@@ -710,8 +694,10 @@ void DenseTc::reserve(int max_rows) noexcept {
     if (note_bf16_w_ > 0) ok &= ensure_w(std::min(note_bf16_w_, w_cap_bytes_), nullptr);
     if (note_q8_in_ > 0) {
         ok &= ensure_q8_act(prefill_q8::act_bytes(max_rows, note_q8_in_), nullptr);
-        // mul_q8_planes_multi()'s transposed scales: up to kMaxSegments planes, each 16-byte aligned
-        ok &= ensure_q8_wscale((size_t) prefill_q8::kMaxSegments * ((note_q8_sc_ + 15u) & ~size_t(15u)), nullptr);
+        if (note_q8_sc_ > 0) {
+            // mul_q8_planes_multi()'s transposed scales: up to kMaxSegments planes, each 16-byte aligned
+            ok &= ensure_q8_wscale((size_t) prefill_q8::kMaxSegments * ((note_q8_sc_ + 15u) & ~size_t(15u)), nullptr);
+        }
     }
     if (!ok) {   // allocated in each read then, as without keep_scratch
         release();
