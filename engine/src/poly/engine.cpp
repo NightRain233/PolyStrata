@@ -35,6 +35,7 @@
 #endif
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#include "dense_q8_requant.hpp"
 #include "dense_tc.hpp"
 #include "hc_fp8.hpp"
 #include "moe_mxfp8.hpp"
@@ -18798,8 +18799,12 @@ void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, f
 #if !defined(STRATA_GPU_SYCL)
     const bool any_q8p =
         (w1.type == prefill_q8::kTypeQ8Planes || w2.type == prefill_q8::kTypeQ8Planes);
-    if (dense_tc_ && !recording_ && w1.n_in == w2.n_in &&
-        (any_q8p ? (n >= 32) : (n >= DenseTc::min_rows())) &&
+    const bool any_q8_req =
+        DenseTc::q8_requant_enabled() &&
+        (dense_q8_requant::supported_type((int) w1.type) || dense_q8_requant::supported_type((int) w2.type));
+    const int min_n = any_q8p ? 32 : (any_q8_req ? std::min(DenseTc::min_rows(), DenseTc::q8_requant_min_rows())
+                                                 : DenseTc::min_rows());
+    if (dense_tc_ && !recording_ && w1.n_in == w2.n_in && n >= min_n &&
         dense_tc_->mul_pair(blas_, (int) w1.type, w1.p, w1.scale, w1.n_out,
                             (int) w2.type, w2.p, w2.scale, w2.n_out,
                             w1.n_in, x, y1, y2, n, st_))
