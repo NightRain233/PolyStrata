@@ -3595,12 +3595,15 @@ protected:
 #elif !defined(STRATA_GPU_SYCL)
     // Opt-in CUDA/HIP large-M token-aggregated MoE prefill (STRATA_POLY_CUDA_MOE_AGG=1).
     bool cuda_moe_agg_enabled_ = false;
+    int cuda_agg_win_outer_cap_ = 0;
+    bool cuda_agg_async_return_ = false;
     Mapped cuda_agg_map_{};                       ///< temporary VMM loan buffer, unmapped by cuda_agg_give() / end_read()
     bool cuda_agg_lent_ = false;
     size_t cuda_agg_cut_ = 0;
     CudaAggVramLayout cuda_agg_layout_{};
     float* cuda_agg_r_ = nullptr;
     uint8_t* cuda_agg_xq_ = nullptr;
+    float* cuda_agg_xn_ = nullptr;
     float* cuda_agg_fo_ = nullptr;
     float* cuda_agg_tail_ = nullptr;
     int32_t* cuda_agg_d_ids_ = nullptr;
@@ -3621,8 +3624,9 @@ protected:
     void clear_cuda_agg_dev_ptrs() noexcept;
     bool cuda_agg_take(size_t bytes, size_t most);
     void cuda_agg_give();
-    bool ensure_cuda_agg_buffers(int max_win_rows, int tail_floats, bool single_window, int n_packs,
-                                 size_t part_floats, int rr_cap);
+    bool ensure_cuda_agg_buffers(int max_win_rows, int tail_floats, bool single_window, int max_win_packs,
+                                 size_t part_floats, int rr_cap, bool win_outer, bool need_xn_buf,
+                                 int64_t dx_cap);
     void ensure_cuda_agg_h_rl(int max_win_rows);
     void free_cuda_agg_host_buffers() noexcept;
     void cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_card,
