@@ -29205,6 +29205,39 @@
    "retired_in": "0.2.13"
   },
   {
+   "name": "STRATA_METAL_PARTIAL_AUTO_WINDOW",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 15958,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly/metal",
+   "note": "Metal partial-cache auto-window cap when --window is omitted and STRATA_AUTO_WINDOW is enabled (0/unset/<2 = default-OFF legacy cap 2; 2..8 = opt-in cap up to kPartialWindowMax).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_PLANAR_PACK",
    "backends": [
     "metal"
@@ -32372,6 +32405,39 @@
    "status": "research",
    "owner": "metal/engine",
    "note": "[reviewed] \"timing only (WRONG answers): every missing expert is pointed at slot 0\"; benchmark diagnostic. [src/metal (code comment)]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_STREAM_WARMUP_ROUNDS",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 733,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly/metal",
+   "note": "Metal partial-cache streaming warmup round cap for Guesses::end() (0/unset/invalid = default-OFF legacy swap-delta check; 1..64 = treat only the first N decode steps per request as warmup when experts are partially cached).",
    "retire_after": "",
    "retired_in": ""
   },

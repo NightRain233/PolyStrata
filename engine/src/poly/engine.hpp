@@ -30,6 +30,7 @@
 #include "strata/poly/kernels.hpp"
 #include "strata/poly/vram_budget.hpp"
 #include "wddm_hysteresis.hpp"
+#include "wide_cap.hpp"
 
 #if !defined(STRATA_POLY_HAS_KV_COW)
 #if defined(STRATA_GPU_METAL) || (!defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
@@ -1169,8 +1170,9 @@ public:
     using PagedKvReclaimHook = std::function<size_t(int protect_seq, const int* extra_protect, int n_extra_protect)>;
     void set_paged_kv_reclaim_hook(PagedKvReclaimHook hook);
     bool uses_mapped_cold_experts() const { return soft_mmap_ || (next_ && next_->uses_mapped_cold_experts()); }
-    static int metal_auto_window(int default_window, bool has_recurrent, bool partial_cache, bool auto_enabled) {
-        return (auto_enabled && has_recurrent && partial_cache && default_window > 2) ? 2 : default_window;
+    static int metal_auto_window(int default_window, bool has_recurrent, bool partial_cache, bool auto_enabled,
+                                 int partial_cap = 2) noexcept {
+        return metal_auto_window_cap(default_window, has_recurrent, partial_cache, auto_enabled, partial_cap);
     }
 
     /// Options::batch + 1 sequences, each with its own position, recurrent state, attention rows and pictures.  One

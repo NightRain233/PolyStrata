@@ -16915,7 +16915,11 @@ void Engine::load(const Options& o) {
         opt_.window = (!has_recurrent || snaps_spread()) ? 8 : 4;
 #if defined(STRATA_GPU_METAL)
         if (auto_window && has_recurrent && metal_predict_partial_cache()) {
-            const int next_w = metal_auto_window(opt_.window, has_recurrent, true, auto_window);
+            const int partial_cap_env = (opt_.partial_window == 0)
+                ? parse_metal_partial_auto_window_env(std::getenv("STRATA_METAL_PARTIAL_AUTO_WINDOW"))
+                : 0;
+            const int next_w = metal_auto_window(opt_.window, has_recurrent, true, auto_window,
+                                                 partial_cap_env > 0 ? partial_cap_env : 2);
             const int wide_w = partial_window(opt_.window, next_w, snaps_spread(), opt_.partial_window, kSnapPlaces);
             if (wide_w != next_w) {
                 opt_.window = wide_w;
@@ -16924,6 +16928,12 @@ void Engine::load(const Options& o) {
                              "strata-poly: partial-cache Metal unified memory: auto --window %d (--partial-window; "
                              "the draft block's guesses start at 2 tokens and widen while they are right)\n",
                              opt_.window);
+            } else if (partial_cap_env > 0) {
+                opt_.window = next_w;
+                std::fprintf(stderr,
+                             "strata-poly: partial-cache Metal unified memory: auto --window %d "
+                             "(STRATA_METAL_PARTIAL_AUTO_WINDOW=%d; override with --window N or STRATA_AUTO_WINDOW=0)\n",
+                             opt_.window, partial_cap_env);
             } else if (next_w != opt_.window) {
                 opt_.window = next_w;
                 std::fprintf(stderr,
