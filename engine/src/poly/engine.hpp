@@ -1941,6 +1941,11 @@ protected:
     /// The same for a layer's tail, whose recording is one for every size unless the architecture has several (a
     /// layer that runs more than once a token, each time with a state of its own).
     virtual int tail_key(int il, int n) const { (void) il, (void) n; return 0; }
+    /// True when whole-step CUDA/HIP graph recordings depend only on the batch-wide max room_key() (plus
+    /// sequence/CoW/GDN-mode metadata) rather than per-row, per-layer head_key() tuples.
+    virtual bool step_wkey_uses_max_room(int R) const { (void) R; return false; }
+    /// Batch-wide GDN mode discriminator paired with step_wkey_uses_max_room().
+    virtual int step_wkey_gdn_mode_key() const { return 0; }
     /// Above 0: a call's whole pass (run()) is recorded as two graphs, the first of this many layers' runs, so that
     /// the card starts on it while the host launches the second.
     virtual int whole_first_layers() const { return 0; }

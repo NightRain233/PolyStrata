@@ -411,6 +411,8 @@ protected:
     void on_zero_draft_gap(int64_t from, int64_t to) override;
     int head_key(int il, int n) const override;
     int tail_key(int il, int n) const override;
+    bool step_wkey_uses_max_room(int R) const override;
+    int step_wkey_gdn_mode_key() const override;
     bool batch_heads() const override { return true; }
     bool rows_snaps() const override { return true; }
     int64_t turn(int64_t row) const override;

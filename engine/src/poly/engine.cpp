@@ -42,6 +42,7 @@
 #endif
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#include "canon_wkey.hpp"
 #include "dense_q8_requant.hpp"
 #include "dense_tc.hpp"
 #include "dense_tc_note_policy.hpp"
@@ -33729,6 +33730,13 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
     rtok.reserve((size_t) R);
     at.reserve((size_t) R);
     if (ro_step_verify_tree_) kv_at_host.reserve((size_t) R);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    // Per-sequence KV CoW presence mask for canonical wkeys; CoW slab binding/prefix-length transitions
+    // are invalidated via drop_all_recordings().
+    const bool use_canon_wkey = step_wkey_uses_max_room(R);
+    std::vector<uint8_t> scow;
+    if (use_canon_wkey) scow.reserve((size_t) n);
+#endif
     int cur_off = 0;
 #if defined(STRATA_GPU_METAL)
     bool kv_grew = false;
@@ -33744,6 +33752,10 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
         cover(pos_ + m);
 #if defined(STRATA_GPU_METAL)
         if (kv_rows_ != kv_before) kv_grew = true;
+#else
+#if !defined(STRATA_GPU_SYCL)
+        if (use_canon_wkey) scow.push_back(kv_cow_bound_len() > 0 ? uint8_t{1} : uint8_t{0});
+#endif
 #endif
         on_seq_write(seqs[i], pos_ + m);
         tok_off[(size_t) i] = cur_off;
@@ -33942,13 +33954,27 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
         const int64_t keep_pos = pos_;
         // Negative first entry guarantees disjoint namespace from Engine::step() wkeys (which start with R > 0).
         std::vector<int> wkey{-R, picks ? (keep_logits ? 2 : 1) : (use_topk ? 3 : 0), ro_step_verify_tree_ ? 3 : 1};
-        for (int i = 0; i < n; ++i) {
-            pos_ = pos0[(size_t) i];
-            wkey.push_back(seqs[i]);
-            wkey.push_back(counts[i]);
-            for (int il = lo_; il < hi_; ++il) wkey.push_back(head_key(il, counts[i]));
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        if (use_canon_wkey && (int) scow.size() == n && step_wkey_uses_max_room(R)) {
+            int max_rk = 0;
+            for (int i = 0; i < n; ++i) {
+                pos_ = pos0[(size_t) i];
+                const int rk = room_key(counts[i]);
+                if (i == 0 || rk > max_rk) max_rk = rk;
+            }
+            pos_ = keep_pos;
+            poly::append_canon_win_wkey(wkey, max_rk, step_wkey_gdn_mode_key(), n, seqs, counts, scow.data());
+        } else
+#endif
+        {
+            for (int i = 0; i < n; ++i) {
+                pos_ = pos0[(size_t) i];
+                wkey.push_back(seqs[i]);
+                wkey.push_back(counts[i]);
+                for (int il = lo_; il < hi_; ++il) wkey.push_back(head_key(il, counts[i]));
+            }
+            pos_ = keep_pos;
         }
-        pos_ = keep_pos;
 
         const auto whole_work = [&] {
             struct RowsClear {
@@ -34310,6 +34336,13 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
     std::vector<int> multi_first((size_t) n, 0);
     std::vector<int> multi_rows((size_t) n, 1);
     std::vector<int64_t> multi_pos0((size_t) n, 0);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    // Per-row KV CoW presence mask for canonical wkeys; CoW slab binding/prefix-length transitions
+    // are invalidated via drop_all_recordings().
+    const bool use_canon_wkey = step_wkey_uses_max_room(total_rows_check);
+    std::vector<uint8_t> rcow;
+    if (use_canon_wkey) rcow.reserve((size_t) total_rows_check);
+#endif
     int next_snap_slot = 0;
     for (int i = 0; i < n; ++i) {
         use(seqs[i]);
@@ -34319,6 +34352,9 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
         if (!is_multi && m == 2 && rec_dev_n_ > 0 && step_snap_ && next_snap_slot >= step_snap_slots_)
             throw std::logic_error("step: more speculating sequences than allocated rollback snapshot slots");
         cover(pos_ + m);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        const uint8_t seq_cow = (use_canon_wkey && kv_cow_bound_len() > 0) ? uint8_t{1} : uint8_t{0};
+#endif
         const int slot = (!is_multi && m == 2 && rec_dev_n_ > 0 && step_snap_) ? next_snap_slot++ : -1;
         snap_idx[(size_t) i] = slot;
         multi_first[(size_t) i] = (int) rseq.size();
@@ -34336,6 +34372,9 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
             rsnap.push_back(take_snap ? static_cast<float*>(snap_ptr(step_snap_, (size_t) slot * snap_stride_))
                                       : nullptr);
             rsnap_slot.push_back(take_snap ? slot : -1);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+            if (use_canon_wkey) rcow.push_back(seq_cow);
+#endif
         }
     }
 #if defined(STRATA_GPU_METAL)
@@ -34567,14 +34606,30 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
         const int bell_chunk = bell_ ? metal_bell_chunk_size() : 0;
         if (bell_) wkey.push_back(bell_chunk);
 #endif
-        for (int i = 0; i < R; ++i) {
-            pos_ = at[(size_t) i];
-            wkey.push_back(rseq[(size_t) i]);
-            wkey.push_back(rsnap_slot[(size_t) i]);
-            wkey.push_back(is_multi ? (is_multi_mtp ? 11 : 10) : (guesses ? (1 + (int) snap_dtype_) : 0));
-            for (int il = lo_; il < hi_; ++il) wkey.push_back(head_key(il, 1));
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        if (use_canon_wkey && (int) rcow.size() == R && step_wkey_uses_max_room(R)) {
+            int max_rk = 0;
+            for (int i = 0; i < R; ++i) {
+                pos_ = at[(size_t) i];
+                const int rk = room_key(1);
+                if (i == 0 || rk > max_rk) max_rk = rk;
+            }
+            pos_ = keep;
+            const int row_mode = is_multi ? (is_multi_mtp ? 11 : 10) : (guesses ? (1 + (int) snap_dtype_) : 0);
+            poly::append_canon_step_wkey(wkey, max_rk, step_wkey_gdn_mode_key(), R,
+                                         rseq.data(), rsnap_slot.data(), row_mode, rcow.data());
+        } else
+#endif
+        {
+            for (int i = 0; i < R; ++i) {
+                pos_ = at[(size_t) i];
+                wkey.push_back(rseq[(size_t) i]);
+                wkey.push_back(rsnap_slot[(size_t) i]);
+                wkey.push_back(is_multi ? (is_multi_mtp ? 11 : 10) : (guesses ? (1 + (int) snap_dtype_) : 0));
+                for (int il = lo_; il < hi_; ++il) wkey.push_back(head_key(il, 1));
+            }
+            pos_ = keep;
         }
-        pos_ = keep;
 #if defined(STRATA_GPU_METAL)
         int n_bell_layers = 0;
         if (bell_) {

@@ -1,0 +1,101 @@
+// src/poly/canon_wkey.hpp - canonical whole-step CUDA Graph cache keys for multi-segment batch attention.
+//
+// Legacy step_impl() / step_windows() wkeys pack per-row, per-layer head_key() values (up to 64 rows x 41 layers),
+// so any single sequence crossing a room_key() power-of-two boundary invalidates the whole-step graph.
+// On CUDA/HIP multi-segment batch attention (Qwen4::attn_rows() with q4_multi_seg_attn_enabled()), every attention
+// layer only depends on the batch-wide maximum room_key (determining max_sized and any_sparse) plus sequence/CoW
+// mapping, while GDN layers do not depend on per-row positions.  Opt-in via STRATA_POLY_CUDA_CANON_WKEY=1.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <vector>
+
+namespace strata::poly {
+
+// Distinct namespace sentinel placed right after the wkey header.  Strictly < -1, so it cannot appear anywhere in
+// legacy step_impl() wkeys (all entries >= -1), legacy step_windows() wkeys after wkey[0] == -R (all entries >= 0),
+// or step_batch() wkeys after wkey[0] == -2 (all entries >= 0).  Preserves wkey[0] sign semantics (+R vs -R).
+constexpr int kCanonWkeySentinel = (std::numeric_limits<int32_t>::min)() + 7;
+
+inline bool parse_cuda_canon_wkey_env(const char* raw) noexcept {
+    return raw != nullptr && raw[0] == '1' && raw[1] == '\0';
+}
+
+inline bool cuda_canon_wkey_enabled() noexcept {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+    return false;
+#else
+    static const bool on = parse_cuda_canon_wkey_env(std::getenv("STRATA_POLY_CUDA_CANON_WKEY"));
+    return on;
+#endif
+}
+
+inline void append_canon_cow_mask(std::vector<int>& wkey, int count, const uint8_t* cow_flags) {
+    static_assert(sizeof(int) >= sizeof(int32_t), "canon_wkey requires at least 32-bit int");
+    if (count <= 0) return;
+    const int n_words = (count + 31) / 32;
+    for (int w = 0; w < n_words; ++w) {
+        uint32_t bits = 0u;
+        if (cow_flags != nullptr) {
+            const int base = w * 32;
+            const int lim = (count - base < 32) ? (count - base) : 32;
+            for (int b = 0; b < lim; ++b) {
+                if (cow_flags[base + b] != 0u) bits |= (uint32_t{1} << b);
+            }
+        }
+        int32_t packed = 0;
+        std::memcpy(&packed, &bits, sizeof(packed));
+        wkey.push_back(static_cast<int>(packed));
+    }
+}
+
+/// Appends the canonical step_impl() payload after the caller-populated wkey header (which starts with +R > 0).
+inline void append_canon_step_wkey(std::vector<int>& wkey,
+                                   int max_room_key,
+                                   int gdn_mode_key,
+                                   int R,
+                                   const int* rseq,
+                                   const int* rsnap_slot,
+                                   int uniform_mode,
+                                   const uint8_t* row_cow = nullptr,
+                                   const int* row_modes = nullptr) {
+    const int n_cow_words = R > 0 ? (R + 31) / 32 : 0;
+    wkey.reserve(wkey.size() + 3u + static_cast<size_t>(n_cow_words) +
+                 (R > 0 ? static_cast<size_t>(R) * 3u : 0u));
+    wkey.push_back(kCanonWkeySentinel);
+    wkey.push_back(max_room_key);
+    wkey.push_back(gdn_mode_key);
+    append_canon_cow_mask(wkey, R, row_cow);
+    for (int i = 0; i < R; ++i) {
+        wkey.push_back(rseq[i]);
+        wkey.push_back(rsnap_slot[i]);
+        wkey.push_back(row_modes != nullptr ? row_modes[i] : uniform_mode);
+    }
+}
+
+/// Appends the canonical step_windows() payload after the caller-populated wkey header (which starts with -R < 0).
+inline void append_canon_win_wkey(std::vector<int>& wkey,
+                                  int max_room_key,
+                                  int gdn_mode_key,
+                                  int n,
+                                  const int* seqs,
+                                  const int* counts,
+                                  const uint8_t* seq_cow = nullptr) {
+    const int n_cow_words = n > 0 ? (n + 31) / 32 : 0;
+    wkey.reserve(wkey.size() + 3u + static_cast<size_t>(n_cow_words) +
+                 (n > 0 ? static_cast<size_t>(n) * 2u : 0u));
+    wkey.push_back(kCanonWkeySentinel);
+    wkey.push_back(max_room_key);
+    wkey.push_back(gdn_mode_key);
+    append_canon_cow_mask(wkey, n, seq_cow);
+    for (int i = 0; i < n; ++i) {
+        wkey.push_back(seqs[i]);
+        wkey.push_back(counts[i]);
+    }
+}
+
+}  // namespace strata::poly
