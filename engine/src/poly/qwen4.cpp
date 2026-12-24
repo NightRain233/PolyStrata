@@ -550,6 +550,8 @@ bool Qwen4::kv_cow_eligible_at_alloc() const noexcept {
 #if defined(STRATA_GPU_METAL)
            opt_.metal_balanced && opt_.kv_grow &&
 #else
+           // Fail closed when STRATA_POLY_IDX_POOL_FP16=1: CUDA q4_idx_store_pool_f16 / q4_qsa_score_f16 and
+           // QsaSegSlot multi-seq score kernels only implement 2-segment CoW addressing for FP32 idx_pool.
            vmm_ && opt_.kv_grow && !idx_pool_fp16() &&
 #endif
            (opt_.kv_format == KvFmt::kQ8_0 || nvfp4_kv()) && kv_ring_alloc() == 0 &&
@@ -583,6 +585,7 @@ bool Qwen4::supports_kv_cow_prefix() const {
     if (!opt_.kv_grow || !opt_.metal_balanced) return false;
     if (kv_cold_fd_ >= 0) return false;
 #else
+    // Fail closed when STRATA_POLY_IDX_POOL_FP16=1 (see kv_cow_eligible_at_alloc()).
     if (!vmm_ || !opt_.kv_grow || idx_pool_fp16()) return false;
 #endif
     const bool q8_ok = codes_read() && opt_.kv_format == KvFmt::kQ8_0 && !nvfp4_kv();
@@ -10999,9 +11002,17 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
         // Fast path: reuse fdec_xor/fdec_kernel with 8-byte device tree mask on CUDA/HIP; on Metal (fdec_==false)
         // falls through to q4_tree{16}_build_dense_sel + q4_qsa_attend (with Metal MMA batch / split kernels).
         bool ok_fdec = false;
+#if defined(STRATA_POLY_HAS_KV_COW)
+        const QsaKv2Seg tree_pfx = kv2seg_of(bound_, S);
+        const QsaKv2Seg* tree_pfx_p = kv2seg_ptr(tree_pfx);
+#endif
 #if !defined(STRATA_GPU_METAL)
         const uint16_t* tmask = d_tree_->mask;
-        if (fdec_) {
+        if (fdec_
+#if defined(STRATA_POLY_HAS_KV_COW)
+            && !tree_pfx_p
+#endif
+        ) {
             if (nvfp4_kv()) {
                 ok_fdec = fdec_xor_enabled() &&
                           fdec_nvfp4(q_, S.k_nvfp4, S.v_nvfp4, pos, n, at, at ? room(n) : 0, att_, head_dim_, n_head_,
@@ -11032,27 +11043,36 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
                 ok_v3 = nvfp4_kv()
                     ? q4_qsa_attend_v3(q_, nullptr, nullptr, Kvq8{}, Kvq8{}, S.k_nvfp4, S.v_nvfp4,
                                        qsa_sel_ids_, tree_cap, qsa_sel_count_, out_dst, score_, score_floats_,
-                                       head_dim_, n_head_, n_kv_, n, attn_scale_, 0, st_, qg_, q8_dst)
+                                       head_dim_, n_head_, n_kv_, n, attn_scale_, 0, st_, qg_, q8_dst, 0
+#if defined(STRATA_POLY_HAS_KV_COW)
+                                       , tree_pfx_p
+#endif
+                                       )
                     : q4_qsa_attend_v3(q_, kc, vc, kq8, vq8, nullptr, nullptr,
                                        qsa_sel_ids_, tree_cap, qsa_sel_count_, out_dst, score_, score_floats_,
-                                       head_dim_, n_head_, n_kv_, n, attn_scale_, 0, st_, qg_, q8_dst);
+                                       head_dim_, n_head_, n_kv_, n, attn_scale_, 0, st_, qg_, q8_dst, 0
+#if defined(STRATA_POLY_HAS_KV_COW)
+                                       , tree_pfx_p
+#endif
+                                       );
                 if (ok_v3) attn_gated_done = true;
             }
 #endif
             if (!ok_v3) {
                 if (nvfp4_kv()) {
+                    q4_qsa_attend_nvfp4(q_, S.k_nvfp4, S.v_nvfp4, qsa_sel_ids_, tree_cap, qsa_sel_count_,
+                                        att_, score_, score_floats_, head_dim_, n_head_, n_kv_, n, attn_scale_, 0, st_
 #if defined(STRATA_POLY_HAS_KV_COW)
-                    const QsaKv2Seg tree_pfx = kv2seg_of(bound_, S);
-                    q4_qsa_attend_nvfp4(q_, S.k_nvfp4, S.v_nvfp4, qsa_sel_ids_, tree_cap, qsa_sel_count_,
-                                        att_, score_, score_floats_, head_dim_, n_head_, n_kv_, n, attn_scale_, 0, st_,
-                                        kv2seg_ptr(tree_pfx));
-#else
-                    q4_qsa_attend_nvfp4(q_, S.k_nvfp4, S.v_nvfp4, qsa_sel_ids_, tree_cap, qsa_sel_count_,
-                                        att_, score_, score_floats_, head_dim_, n_head_, n_kv_, n, attn_scale_, 0, st_);
+                                        , tree_pfx_p
 #endif
+                                        );
                 } else {
                     q4_qsa_attend(q_, kc, vc, kq8, vq8, qsa_sel_ids_, tree_cap, qsa_sel_count_,
-                                  att_, score_, score_floats_, head_dim_, n_head_, n_kv_, n, attn_scale_, 0, st_);
+                                  att_, score_, score_floats_, head_dim_, n_head_, n_kv_, n, attn_scale_, 0, st_
+#if defined(STRATA_POLY_HAS_KV_COW)
+                                  , tree_pfx_p
+#endif
+                                  );
                 }
             }
         }
@@ -11081,12 +11101,9 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
         const QsaKv2Seg* pfx_p = kv2seg_ptr(pfx_seg);
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
-        bool try_v3_fused = q4_qsa_v3_enabled() && !hk_rec
-#if defined(STRATA_POLY_HAS_KV_COW)
-                            && !pfx_p
-#endif
-            ;
+        bool try_v3_fused = q4_qsa_v3_enabled() && !hk_rec;
         bool all_v3_fused = try_v3_fused;
+        bool mid_fallback_v3_gate = false;
 #elif defined(STRATA_USE_HIP) || defined(__HIPCC__)
         // Packed 4-query WMMA QSA is for prefill (n >= kStageRows); decode/verify (n <= 16) uses split-K across all CUs
         // so DFlash2 (rows = 4..16) does not bottleneck on 2..8 CTAs, plus fused merge+sigmoid+Q8_1.
@@ -11374,30 +11391,28 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
                     ? q4_qsa_attend_v3(q_ + (size_t) off * hq, nullptr, nullptr, Kvq8{}, Kvq8{},
                                        S.k_nvfp4, S.v_nvfp4, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
                                        out_sub, score_, score_floats_, head_dim_, n_head_, n_kv_, m,
-                                       attn_scale_, 0, st_, qg_sub, q8_sub, kv_hint)
+                                       attn_scale_, 0, st_, qg_sub, q8_sub, kv_hint
+#if defined(STRATA_POLY_HAS_KV_COW)
+                                       , pfx_p
+#endif
+                                       )
                     : q4_qsa_attend_v3(q_ + (size_t) off * hq, kc, vc, kq8, vq8,
                                        nullptr, nullptr, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
                                        out_sub, score_, score_floats_, head_dim_, n_head_, n_kv_, m,
-                                       attn_scale_, 0, st_, qg_sub, q8_sub, kv_hint);
+                                       attn_scale_, 0, st_, qg_sub, q8_sub, kv_hint
+#if defined(STRATA_POLY_HAS_KV_COW)
+                                       , pfx_p
+#endif
+                                       );
                 if (ok) continue;
-                all_v3_fused = false;
                 try_v3_fused = false;
                 if (off > 0) {
-                    // Unlikely mid-loop fallback: finish remaining chunk unfused and gate this chunk explicitly.
-                    if (nvfp4_kv()) {
-                        q4_qsa_attend_nvfp4(q_ + (size_t) off * hq, S.k_nvfp4, S.v_nvfp4, qsa_sel_ids_, qsa_sel_cap_,
-                                            qsa_sel_count_, att_ + (size_t) off * hq, score_, score_floats_, head_dim_,
-                                            n_head_, n_kv_, m, attn_scale_, 0, st_);
-                    } else {
-                        q4_qsa_attend(q_ + (size_t) off * hq, kc, vc, kq8, vq8, qsa_sel_ids_, qsa_sel_cap_,
-                                      qsa_sel_count_, att_ + (size_t) off * hq, score_, score_floats_, head_dim_,
-                                      n_head_, n_kv_, m, attn_scale_, 0, st_);
-                    }
-                    if (q_wo) q4_mul_sigmoid_q8_1(att_ + (size_t) off * hq, qg_sub, q8_sub, head_dim_, n_head_, m, st_);
-                    else mul_sigmoid(att_ + (size_t) off * hq, qg_sub + head_dim_, head_dim_, m * n_head_,
-                                     2 * head_dim_, false, st_);
+                    // Mid-loop fallback (e.g. final tail chunk m <= 16 under CoW): earlier chunks were fused-gated
+                    // in place, so finish this and any remaining chunks unfused and gate each chunk explicitly.
+                    mid_fallback_v3_gate = true;
                     all_v3_fused = true;
-                    continue;
+                } else {
+                    all_v3_fused = false;
                 }
             }
 #elif defined(STRATA_GPU_METAL)
@@ -11463,6 +11478,18 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
 #endif
                               );
             }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+            if (mid_fallback_v3_gate) {
+                const float* qg_sub = qg_ + (size_t) off * (2 * hq);
+                if (q_wo) {
+                    void* q8_sub = static_cast<uint8_t*>(q8_) + (size_t) off * (hq >> 5) * 36;
+                    q4_mul_sigmoid_q8_1(att_ + (size_t) off * hq, qg_sub, q8_sub, head_dim_, n_head_, m, st_);
+                } else {
+                    mul_sigmoid(att_ + (size_t) off * hq, qg_sub + head_dim_, head_dim_, m * n_head_,
+                                2 * head_dim_, false, st_);
+                }
+            }
+#endif
 #if defined(STRATA_USE_HIP) || defined(__HIPCC__)
             if (mid_fallback_hip_gate) {
                 mul_sigmoid(att_ + (size_t) off * hq, qg_ + (size_t) off * (2 * hq) + head_dim_, head_dim_,
@@ -11498,9 +11525,13 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
 #endif
         if (n >= kStageRows) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
-            if (!dense_pfx_p && q4_qsa_v3_enabled() &&
+            if (q4_qsa_v3_enabled() &&
                 q4_fattn_nvfp4_v3(q_, S.k_nvfp4, S.v_nvfp4, pos, n, q_wo ? nullptr : att_, head_dim_, n_head_, n_kv_,
-                                  attn_scale_, st_, qg_, q_wo ? q8_ : nullptr)) {
+                                  attn_scale_, st_, qg_, q_wo ? q8_ : nullptr
+#if defined(STRATA_POLY_HAS_KV_COW)
+                                  , dense_pfx_p
+#endif
+                                  )) {
                 attn_gated_done = true;
             } else
 #endif

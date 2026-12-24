@@ -1364,7 +1364,8 @@ bool q4_qsa_pair_nvfp4_enabled() noexcept;
 void q4_qsa_pair_nvfp4_override(int mode) noexcept;
 
 /// Opt-in v3 sparse QSA attention over FP16, Kvq8, or unrotated NVFP4-G16 pools with optional fused sigmoid gate
-/// (`qg != nullptr`) and fused Q8_1 quantization (`q8_out != nullptr`). Returns true if launched, false to fall back.
+/// (`qg != nullptr`) and fused Q8_1 quantization (`q8_out != nullptr`). Supports 2-segment KV CoW (`pfx`) for Q8_0
+/// and NVFP4 prompt prefill (`rows > 16`, `ring == 0`). Returns true if launched, false to fall back.
 /// `sel_sorted`: true (default) when every query's `sel_ids` row is strictly ascending (as emitted by q4_qsa_topk /
 /// q4_qsa_topk_v2); pass false when `sel_ids` was remapped into non-monotonic slots (e.g. host-KV block cache).
 bool q4_qsa_attend_v3(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
@@ -1372,14 +1373,34 @@ bool q4_qsa_attend_v3(const float* q, const uint16_t* keys, const uint16_t* vals
                       const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                       float* out, float* part_buf, size_t part_floats,
                       int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
-                      const float* qg = nullptr, void* q8_out = nullptr, int kv_len_hint = 0,
-                      bool sel_sorted = true);
+                      const float* qg = nullptr, void* q8_out = nullptr, int kv_len_hint = 0
+#if defined(STRATA_POLY_HAS_KV_COW)
+                      , const QsaKv2Seg* pfx = nullptr
+#endif
+                      , bool sel_sorted = true);
+#if defined(STRATA_POLY_HAS_KV_COW)
+inline bool q4_qsa_attend_v3(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
+                             const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
+                             const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                             float* out, float* part_buf, size_t part_floats,
+                             int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
+                             const float* qg, void* q8_out, int kv_len_hint, bool sel_sorted) {
+    return q4_qsa_attend_v3(q, keys, vals, kq8, vq8, k_nvfp4, v_nvfp4, sel_ids, sel_cap, sel_count,
+                            out, part_buf, part_floats, dim, n_head, n_kv, rows, scale, ring, stream,
+                            qg, q8_out, kv_len_hint, nullptr, sel_sorted);
+}
+#endif
 
 /// Opt-in v3 warp-specialized TC dense causal prompt attention directly over unrotated NVFP4-G16 K/V pools
-/// (replaces fattn_nvfp4's FP16 scratch materialization when STRATA_QSA_V3=1, with optional fused gate + Q8_1).
+/// (replaces fattn_nvfp4's FP16 scratch materialization when STRATA_QSA_V3=1, with optional fused gate + Q8_1
+/// and 2-segment KV CoW `pfx`).
 bool q4_fattn_nvfp4_v3(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4, int64_t pos, int n,
                        float* out, int dim, int n_head, int n_kv, float scale, void* stream,
-                       const float* qg = nullptr, void* q8_out = nullptr);
+                       const float* qg = nullptr, void* q8_out = nullptr
+#if defined(STRATA_POLY_HAS_KV_COW)
+                       , const QsaKv2Seg* pfx = nullptr
+#endif
+                       );
 
 // ---- 10. Opt-in CUDA SM80+ NInfer-Style Fused Chunk-16 GDN Prompt Recurrence (STRATA_POLY_GDN_PROMPT=1) ----
 

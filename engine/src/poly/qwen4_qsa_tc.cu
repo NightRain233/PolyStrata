@@ -402,6 +402,13 @@ struct PromptV3Args {
     size_t q8_ss;
     const uint8_t* k_nv4;
     const uint8_t* v_nv4;
+    const int8_t* pfx_k_q8;
+    const uint16_t* pfx_k_sc;
+    const int8_t* pfx_v_q8;
+    const uint16_t* pfx_v_sc;
+    const uint8_t* pfx_k_nv4;
+    const uint8_t* pfx_v_nv4;
+    int64_t pfx_len;
     const int32_t* sel_ids;
     const int32_t* sel_count;
     int sel_cap;
@@ -418,14 +425,14 @@ struct PromptV3Args {
     const UnionTile* union_tiles;
 };
 
-template <int KIND, int G_MAX, bool GATE, bool DENSE>
+template <int KIND, int G_MAX, bool GATE, bool DENSE, bool TWO_SEG = false>
 __global__ void __launch_bounds__(THREADS, KIND == KV3_FP16 ? 1 : 2)
 prompt_attn_warp_kernel(PromptV3Args a) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     extern __shared__ __align__(16) unsigned char smem_raw[];
     Smem3<KIND, G_MAX>& S = *reinterpret_cast<Smem3<KIND, G_MAX>*>(smem_raw);
     const int qi = blockIdx.x, kvh = blockIdx.y;
-    if constexpr (!DENSE) {
+    if constexpr (!DENSE && !TWO_SEG) {
         if (a.union_tiles && a.union_tiles[qi >> 3].count != UFALLBACK) return;
     }
     const int G = a.G;
@@ -474,7 +481,6 @@ prompt_attn_warp_kernel(PromptV3Args a) {
 
     const int n_tiles = (n > 0) ? ((n + TILE - 1) / TILE) : 0;
     unsigned char* stg = &S.stage[warp][0][0];
-    const int ring = a.ring;
 
     auto cell_of = [&](int tile) -> int {
         const int c = tile * TILE + (lane & 15);
@@ -484,7 +490,11 @@ prompt_attn_warp_kernel(PromptV3Args a) {
 
     auto row_of = [&](int cell) -> long long {
         if (cell < 0) return -1LL;
-        return ring > 0 ? (long long) (cell % ring) : (long long) cell;
+        if constexpr (TWO_SEG) {
+            return (long long) cell;   // ring == 0 enforced by host launcher for 2-segment CoW
+        } else {
+            return a.ring > 0 ? (long long) (cell % a.ring) : (long long) cell;
+        }
     };
 
     auto issue_f16 = [&](long long r, const uint16_t* pool, unsigned char* dst) {
@@ -497,7 +507,12 @@ prompt_attn_warp_kernel(PromptV3Args a) {
         }
     };
 
-    auto issue_q8 = [&](long long r, const int8_t* codes, const uint16_t* scales, unsigned char* dst) {
+    auto issue_q8 = [&](long long r, const int8_t* codes, const uint16_t* scales,
+                        const int8_t* pfx_codes, const uint16_t* pfx_scales, unsigned char* dst) {
+        if constexpr (!TWO_SEG) {
+            (void) pfx_codes;
+            (void) pfx_scales;
+        }
         const size_t cs_row = a.q8_cs;
         const size_t ss_row = a.q8_ss;
 #pragma unroll
@@ -505,17 +520,34 @@ prompt_attn_warp_kernel(PromptV3Args a) {
             const int row = 2 * j + (lane >> 4), c = lane & 15;
             const long long rr = __shfl_sync(0xffffffffu, r, row);
             const bool ok = rr >= 0;
-            const size_t off = ok ? ((size_t) rr * cs_row + (size_t) kvh * HD + c * 16) : 0;
-            cp_async_zfill<16>(dst + swz16(row, KROW, c), codes + off, ok);
+            if constexpr (TWO_SEG) {
+                const bool in_pfx = !ok || (rr < a.pfx_len);
+                const long long lr = in_pfx ? rr : (rr - a.pfx_len);
+                const int8_t* src = in_pfx ? pfx_codes : codes;
+                const size_t off = ok ? ((size_t) lr * cs_row + (size_t) kvh * HD + c * 16) : 0;
+                cp_async_zfill<16>(dst + swz16(row, KROW, c), src + off, ok);
+            } else {
+                const size_t off = ok ? ((size_t) rr * cs_row + (size_t) kvh * HD + c * 16) : 0;
+                cp_async_zfill<16>(dst + swz16(row, KROW, c), codes + off, ok);
+            }
         }
         if (lane < 16) {
             const bool ok = r >= 0;
-            const size_t soff = ok ? ((size_t) r * ss_row + (size_t) kvh * NSC_Q8) : 0;
-            cp_async_zfill<16>(dst + TILE * KROW + lane * 16, scales + soff, ok);
+            if constexpr (TWO_SEG) {
+                const bool in_pfx = !ok || (r < a.pfx_len);
+                const long long lr = in_pfx ? r : (r - a.pfx_len);
+                const uint16_t* ssrc = in_pfx ? pfx_scales : scales;
+                const size_t soff = ok ? ((size_t) lr * ss_row + (size_t) kvh * NSC_Q8) : 0;
+                cp_async_zfill<16>(dst + TILE * KROW + lane * 16, ssrc + soff, ok);
+            } else {
+                const size_t soff = ok ? ((size_t) r * ss_row + (size_t) kvh * NSC_Q8) : 0;
+                cp_async_zfill<16>(dst + TILE * KROW + lane * 16, scales + soff, ok);
+            }
         }
     };
 
-    auto issue_nvfp4_raw = [&](long long r, const uint8_t* pool, unsigned char* dst) {
+    auto issue_nvfp4_raw = [&](long long r, const uint8_t* pool, const uint8_t* pfx_pool, unsigned char* dst) {
+        if constexpr (!TWO_SEG) (void) pfx_pool;
         constexpr int PIECES = TILE * (NV4_ROWB / 16);   // 16 * 9 = 144 16-byte pieces
 #pragma unroll
         for (int k = 0; k < (PIECES + 31) / 32; ++k) {
@@ -525,8 +557,16 @@ prompt_attn_warp_kernel(PromptV3Args a) {
             const long long rr = __shfl_sync(0xffffffffu, r, row);
             if (i < PIECES) {
                 const bool ok = rr >= 0;
-                const size_t off = ok ? (((size_t) rr * n_kv + kvh) * NV4_ROWB + pc * 16) : 0;
-                cp_async_zfill<16>(dst + NV4_RAW_OFF + row * NV4_ROWB + pc * 16, pool + off, ok);
+                if constexpr (TWO_SEG) {
+                    const bool in_pfx = !ok || (rr < a.pfx_len);
+                    const long long lr = in_pfx ? rr : (rr - a.pfx_len);
+                    const uint8_t* src = in_pfx ? pfx_pool : pool;
+                    const size_t off = ok ? (((size_t) lr * n_kv + kvh) * NV4_ROWB + pc * 16) : 0;
+                    cp_async_zfill<16>(dst + NV4_RAW_OFF + row * NV4_ROWB + pc * 16, src + off, ok);
+                } else {
+                    const size_t off = ok ? (((size_t) rr * n_kv + kvh) * NV4_ROWB + pc * 16) : 0;
+                    cp_async_zfill<16>(dst + NV4_RAW_OFF + row * NV4_ROWB + pc * 16, pool + off, ok);
+                }
             }
         }
     };
@@ -556,13 +596,13 @@ prompt_attn_warp_kernel(PromptV3Args a) {
 
     auto issue_k = [&](long long r) {
         if constexpr (KIND == KV3_FP16) issue_f16(r, a.k_f16, stg);
-        else if constexpr (KIND == KV3_NVFP4) issue_nvfp4_raw(r, a.k_nv4, stg);
-        else issue_q8(r, a.k_q8, a.k_sc, stg);
+        else if constexpr (KIND == KV3_NVFP4) issue_nvfp4_raw(r, a.k_nv4, a.pfx_k_nv4, stg);
+        else issue_q8(r, a.k_q8, a.k_sc, a.pfx_k_q8, a.pfx_k_sc, stg);
     };
     auto issue_v = [&](long long r) {
         if constexpr (KIND == KV3_FP16) issue_f16(r, a.v_f16, stg + VOFF);
-        else if constexpr (KIND == KV3_NVFP4) issue_nvfp4_raw(r, a.v_nv4, stg + VOFF);
-        else issue_q8(r, a.v_q8, a.v_sc, stg + VOFF);
+        else if constexpr (KIND == KV3_NVFP4) issue_nvfp4_raw(r, a.v_nv4, a.pfx_v_nv4, stg + VOFF);
+        else issue_q8(r, a.v_q8, a.v_sc, a.pfx_v_q8, a.pfx_v_sc, stg + VOFF);
     };
 
     const int c0 = my_tiles > 0 ? cell_of(warp) : -1;
@@ -2901,11 +2941,11 @@ bool opt_in_smem_grow(int dev, std::atomic<size_t> (&cap_set)[64], Fn kernel, si
 
 // ---- Launchers ----
 
-template <int KIND, int G_MAX, bool GATE, bool DENSE>
+template <int KIND, int G_MAX, bool GATE, bool DENSE, bool TWO_SEG = false>
 bool launch_prompt_warp(PromptV3Args a, int rows, int dev, cudaStream_t st) {
     static std::atomic<bool> done[64];
     constexpr size_t bytes = sizeof(Smem3<KIND, G_MAX>);
-    if (!opt_in_smem_once(dev, done, prompt_attn_warp_kernel<KIND, G_MAX, GATE, DENSE>, bytes)) return false;
+    if (!opt_in_smem_once(dev, done, prompt_attn_warp_kernel<KIND, G_MAX, GATE, DENSE, TWO_SEG>, bytes)) return false;
     const size_t hq = (size_t) a.n_head * HD;
     for (int q0 = 0; q0 < rows; q0 += 65535) {
         const int nb = std::min(rows - q0, 65535);
@@ -2920,7 +2960,7 @@ bool launch_prompt_warp(PromptV3Args a, int rows, int dev, cudaStream_t st) {
         } else {
             sub.pos0 = a.pos0 + q0;
         }
-        prompt_attn_warp_kernel<KIND, G_MAX, GATE, DENSE>
+        prompt_attn_warp_kernel<KIND, G_MAX, GATE, DENSE, TWO_SEG>
             <<<dim3((unsigned) nb, (unsigned) a.n_kv), THREADS, bytes, st>>>(sub);
     }
     checked_launch("prompt_attn_warp_kernel");
@@ -2978,15 +3018,15 @@ bool dispatch_prompt_union(PromptV3Args a, int rows, void* scratch, size_t scrat
                 : launch_prompt_union_typed<KIND, false>(a, rows, scratch, scratch_bytes, dev, st);
 }
 
-template <int KIND, bool DENSE>
+template <int KIND, bool DENSE, bool TWO_SEG = false>
 bool dispatch_prompt_warp(PromptV3Args a, int rows, int dev, cudaStream_t st) {
     const bool gate = (a.qg != nullptr);
     if (a.G <= 8) {
-        return gate ? launch_prompt_warp<KIND, 8, true, DENSE>(a, rows, dev, st)
-                    : launch_prompt_warp<KIND, 8, false, DENSE>(a, rows, dev, st);
+        return gate ? launch_prompt_warp<KIND, 8, true, DENSE, TWO_SEG>(a, rows, dev, st)
+                    : launch_prompt_warp<KIND, 8, false, DENSE, TWO_SEG>(a, rows, dev, st);
     }
-    return gate ? launch_prompt_warp<KIND, 16, true, DENSE>(a, rows, dev, st)
-                : launch_prompt_warp<KIND, 16, false, DENSE>(a, rows, dev, st);
+    return gate ? launch_prompt_warp<KIND, 16, true, DENSE, TWO_SEG>(a, rows, dev, st)
+                : launch_prompt_warp<KIND, 16, false, DENSE, TWO_SEG>(a, rows, dev, st);
 }
 
 template <bool GATE>
@@ -3135,7 +3175,11 @@ bool q4_qsa_attend_v3(const float* q, const uint16_t* keys, const uint16_t* vals
                       const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                       float* out, float* part_buf, size_t part_floats,
                       int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
-                      const float* qg, void* q8_out, int kv_len_hint, bool sel_sorted) {
+                      const float* qg, void* q8_out, int kv_len_hint
+#if defined(STRATA_POLY_HAS_KV_COW)
+                      , const QsaKv2Seg* pfx
+#endif
+                      , bool sel_sorted) {
     const int mode = qsa_v3_mode();
     if (mode <= 0 || rows <= 0) return false;
     int dev = 0;
@@ -3167,10 +3211,29 @@ bool q4_qsa_attend_v3(const float* q, const uint16_t* keys, const uint16_t* vals
         return false;
     }
 
+    bool has_pfx = false;
+#if defined(STRATA_POLY_HAS_KV_COW)
+    if (pfx && pfx->pfx_len > 0) {
+        if (ring != 0 || kv_mode == KV3_FP16) return false;
+        if (kv_mode == KV3_Q8) {
+            if (kq8.rs != 0 || vq8.rs != 0) return false;
+            if (!pfx->k.codes || !pfx->k.scales || !pfx->v.codes || !pfx->v.scales) return false;
+            if (!a16(pfx->k.codes) || !a16(pfx->k.scales) || !a16(pfx->v.codes) || !a16(pfx->v.scales)) return false;
+        } else {
+            if (!pfx->k_nvfp4 || !pfx->v_nvfp4) return false;
+            if (!a16(pfx->k_nvfp4) || !a16(pfx->v_nvfp4)) return false;
+        }
+        has_pfx = true;
+    }
+#endif
+
     const cudaStream_t st = cs(stream);
 
     // Small batch / decode / speculative verify (rows <= 16): split-K TC verify_attn (G==8) or attn_chunk_v2.
+    // Neither single-segment decode kernel supports 2-seg CoW prefix routing; fail closed so the caller
+    // uses the split-K 2-seg decode kernel (high SM occupancy) instead of 2-CTA prompt_attn_warp_kernel.
     if (rows <= 16 && part_buf != nullptr) {
+        if (has_pfx) return false;
         DecV3Args da{};
         da.q = q;
         da.k_f16 = keys;
@@ -3236,6 +3299,20 @@ bool q4_qsa_attend_v3(const float* q, const uint16_t* keys, const uint16_t* vals
     pa.q8_ss = q8_ss;
     pa.k_nv4 = k_nvfp4;
     pa.v_nv4 = v_nvfp4;
+#if defined(STRATA_POLY_HAS_KV_COW)
+    if (has_pfx) {
+        if (kv_mode == KV3_Q8) {
+            pa.pfx_k_q8 = pfx->k.codes;
+            pa.pfx_k_sc = pfx->k.scales;
+            pa.pfx_v_q8 = pfx->v.codes;
+            pa.pfx_v_sc = pfx->v.scales;
+        } else {
+            pa.pfx_k_nv4 = pfx->k_nvfp4;
+            pa.pfx_v_nv4 = pfx->v_nvfp4;
+        }
+        pa.pfx_len = pfx->pfx_len;
+    }
+#endif
     pa.sel_ids = sel_ids;
     pa.sel_count = sel_count;
     pa.sel_cap = sel_cap;
@@ -3257,9 +3334,11 @@ bool q4_qsa_attend_v3(const float* q, const uint16_t* keys, const uint16_t* vals
     // (rows >= 128), where adjacent queries share enough selected blocks for unioning to pay off; at 32K-100K+
     // diverse contexts or short multi-turn resume batches, union overflow + fallback costs +25-30% prefill time.
     // Explicit STRATA_POLY_QSA_UNION=1 (mode 2) forces all 3 KV formats and all lengths.
+    // Always bypassed when 2-segment KV CoW (`has_pfx`) is active so every query runs cleanly through
+    // prompt_attn_warp_kernel<..., true> across any pfx_len boundary.
     const int u_mode = qsa_union_mode();
     const bool auto_union_ok = (kv_mode == KV3_FP16) && (rows >= 128) && (kv_len_hint == 0 || kv_len_hint <= 16384);
-    const bool use_union = (u_mode >= 2) || (u_mode == 1 && auto_union_ok);
+    const bool use_union = !has_pfx && ((u_mode >= 2) || (u_mode == 1 && auto_union_ok));
     if (G == UHEADS && use_union && part_buf != nullptr &&
         part_floats * sizeof(float) >= sizeof(UnionTile) + 256u) {
         const size_t scratch_b = part_floats * sizeof(float);
@@ -3269,21 +3348,31 @@ bool q4_qsa_attend_v3(const float* q, const uint16_t* keys, const uint16_t* vals
             return true;
     }
 
+    if (has_pfx) {
+        if (kv_mode == KV3_Q8) return dispatch_prompt_warp<KV3_Q8, false, true>(pa, rows, dev, st);
+        if (kv_mode == KV3_NVFP4) return dispatch_prompt_warp<KV3_NVFP4, false, true>(pa, rows, dev, st);
+        return false;
+    }
+
     // Opt-in 2-query paired NVFP4 QSA prompt attention (STRATA_POLY_QSA_PAIR_NVFP4=1, default OFF):
-    // requires strictly ascending sel_ids (all q4_qsa_topk / q4_qsa_topk_v2 prompt emitters satisfy this;
-    // host-KV translated hk_ids_ passes sel_sorted=false).
+    // requires single-segment KV (!has_pfx) and strictly ascending sel_ids (all q4_qsa_topk /
+    // q4_qsa_topk_v2 prompt emitters satisfy this; host-KV translated hk_ids_ passes sel_sorted=false).
     if (!use_union && sel_sorted && kv_mode == KV3_NVFP4 && G == 8 && rows >= 2 && qsa_pair_nvfp4_enabled()) {
         if (dispatch_prompt_pair_nvfp4(pa, rows, dev, st)) return true;
     }
 
-    if (kv_mode == KV3_FP16) return dispatch_prompt_warp<KV3_FP16, false>(pa, rows, dev, st);
-    if (kv_mode == KV3_Q8) return dispatch_prompt_warp<KV3_Q8, false>(pa, rows, dev, st);
-    return dispatch_prompt_warp<KV3_NVFP4, false>(pa, rows, dev, st);
+    if (kv_mode == KV3_FP16) return dispatch_prompt_warp<KV3_FP16, false, false>(pa, rows, dev, st);
+    if (kv_mode == KV3_Q8) return dispatch_prompt_warp<KV3_Q8, false, false>(pa, rows, dev, st);
+    return dispatch_prompt_warp<KV3_NVFP4, false, false>(pa, rows, dev, st);
 }
 
 bool q4_fattn_nvfp4_v3(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4, int64_t pos, int n,
                        float* out, int dim, int n_head, int n_kv, float scale, void* stream,
-                       const float* qg, void* q8_out) {
+                       const float* qg, void* q8_out
+#if defined(STRATA_POLY_HAS_KV_COW)
+                       , const QsaKv2Seg* pfx
+#endif
+                       ) {
     if (!q4_qsa_v3_enabled() || n <= 0) return false;
     int dev = 0;
     if (!device_is_sm80(dev)) return false;
@@ -3295,11 +3384,25 @@ bool q4_fattn_nvfp4_v3(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_
     if (qg && !a16(qg)) return false;
     if (q8_out && !qg) return false;
     if (pos < 0) return false;
+    bool has_pfx = false;
+#if defined(STRATA_POLY_HAS_KV_COW)
+    if (pfx && pfx->pfx_len > 0) {
+        if (!pfx->k_nvfp4 || !pfx->v_nvfp4 || !a16(pfx->k_nvfp4) || !a16(pfx->v_nvfp4)) return false;
+        has_pfx = true;
+    }
+#endif
 
     PromptV3Args pa{};
     pa.q = q;
     pa.k_nv4 = k_nvfp4;
     pa.v_nv4 = v_nvfp4;
+#if defined(STRATA_POLY_HAS_KV_COW)
+    if (has_pfx) {
+        pa.pfx_k_nv4 = pfx->k_nvfp4;
+        pa.pfx_v_nv4 = pfx->v_nvfp4;
+        pa.pfx_len = pfx->pfx_len;
+    }
+#endif
     pa.pos0 = pos;
     pa.n_head = n_head;
     pa.n_kv = n_kv;
@@ -3310,7 +3413,8 @@ bool q4_fattn_nvfp4_v3(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_
     pa.qg = qg;
     pa.q8_out = reinterpret_cast<QB*>(q8_out);
 
-    return dispatch_prompt_warp<KV3_NVFP4, true>(pa, n, dev, cs(stream));
+    if (has_pfx) return dispatch_prompt_warp<KV3_NVFP4, true, true>(pa, n, dev, cs(stream));
+    return dispatch_prompt_warp<KV3_NVFP4, true, false>(pa, n, dev, cs(stream));
 }
 
 // ============================================================================

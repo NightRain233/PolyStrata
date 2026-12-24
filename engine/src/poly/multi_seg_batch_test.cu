@@ -16,6 +16,9 @@
 //     including mixed 1- and 2-row segments with recurrent state snapshots.
 #include "qwen4_kernels.hpp"
 #include "qwen4_kv_nvfp4.hpp"
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && defined(STRATA_POLY_HAS_KV_COW)
+#include "prefill_q8_gemm.hpp"
+#endif
 #include "strata/poly/kernels.hpp"
 
 #include <cuda_runtime.h>
@@ -1602,6 +1605,538 @@ void run_cow_2seg_bench(cudaStream_t st) {
     CK(cudaEventDestroy(ev_stop));
 }
 
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && defined(STRATA_POLY_HAS_KV_COW)
+void run_cow_v3_prefill_tests(cudaStream_t st) {
+    int dev = 0;
+    CK(cudaGetDevice(&dev));
+    cudaDeviceProp prop{};
+    CK(cudaGetDeviceProperties(&prop, dev));
+    if (prop.major < 8) {
+        std::printf("  SKIP CoW-2seg V3 prefill tests (requires sm_80+, got sm_%d%d)\n", prop.major, prop.minor);
+        return;
+    }
+
+    struct ScopedV3Guards {
+        ScopedV3Guards() {
+            q4_qsa_v3_override(1);
+            // Force union mode ON to verify 2-seg CoW safely bypasses union_tiles.
+            q4_qsa_union_override(1);
+        }
+        ~ScopedV3Guards() {
+            q4_qsa_union_override(-1);
+            q4_qsa_v3_override(-1);
+        }
+    } v3_guards;
+
+    const int hd = 256;
+    const float scale = 1.0f / std::sqrt((float) hd);
+    std::mt19937 rng(42420u);
+    std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+
+    struct V3Case {
+        int n_head;
+        int n_kv;
+        int n_rows;
+        int pfx_len;
+        int tail_len;
+        int sel_cap;
+    };
+    const V3Case cases[] = {
+        {16, 2,  32, 512, 512, 320},
+        {16, 2, 128, 512, 512, 320},
+        {16, 2, 512, 512, 512, 320},
+        {32, 2,  32, 256, 256, 192},  // G == 16 template path
+    };
+
+    std::printf("\n--- 2-Segment KV CoW q4_qsa_attend_v3 Prefill Parity ---\n");
+    for (int kv_mode : {kQsaSegQ8_0, kQsaSegNvfp4}) {
+        for (const V3Case& tc : cases) {
+            const int total_len = tc.pfx_len + tc.tail_len;
+            const int kv_dim = tc.n_kv * hd;
+
+            SlotPools contig, pfx_pool, tail_pool;
+            alloc_slot_pool(contig, kv_mode, total_len, tc.n_kv, hd, false, 0, 0);
+            alloc_slot_pool(pfx_pool, kv_mode, tc.pfx_len, tc.n_kv, hd, false, 0, 0);
+            alloc_slot_pool(tail_pool, kv_mode, tc.tail_len, tc.n_kv, hd, false, 0, 0);
+
+            {
+                std::vector<float> hk((size_t) total_len * kv_dim), hv((size_t) total_len * kv_dim);
+                for (float& x : hk) x = dist(rng);
+                for (float& x : hv) x = dist(rng);
+                DevBuf<float> dk, dv;
+                dk.upload(hk);
+                dv.upload(hv);
+                fill_pool_rows(contig, kv_mode, dk.ptr, dv.ptr, 0, total_len, tc.n_kv, hd, st);
+                copy_pool_rows_d2d(pfx_pool, 0, contig, 0, tc.pfx_len, kv_mode, tc.n_kv, hd, st);
+                copy_pool_rows_d2d(tail_pool, 0, contig, tc.pfx_len, tc.tail_len, kv_mode, tc.n_kv, hd, st);
+                CK(cudaStreamSynchronize(st));
+            }
+            const PoolSnapshot pfx_snap = snap_pool(pfx_pool, kv_mode, false);
+
+            std::vector<float> h_q((size_t) tc.n_rows * tc.n_head * hd);
+            std::vector<float> h_qg((size_t) tc.n_rows * tc.n_head * 2 * hd);
+            for (float& x : h_q) x = dist(rng);
+            for (float& x : h_qg) x = dist(rng);
+            DevBuf<float> d_q, d_qg;
+            d_q.upload(h_q);
+            d_qg.upload(h_qg);
+
+            // Build diverse sel_ids crossing [0, pfx_len) and [pfx_len, total_len), including prefix-only,
+            // suffix-only, exact boundary (pfx_len-1, pfx_len), and non-multiple-of-16 counts.
+            std::vector<int32_t> h_sel_ids((size_t) tc.n_rows * tc.sel_cap, -1);
+            std::vector<int32_t> h_sel_cnt((size_t) tc.n_rows, 0);
+            for (int r = 0; r < tc.n_rows; ++r) {
+                const int cnt = 37 + ((r * 29) % (tc.sel_cap - 37 + 1));
+                h_sel_cnt[(size_t) r] = cnt;
+                int32_t* dst = h_sel_ids.data() + (size_t) r * tc.sel_cap;
+                if (r == 0) {
+                    // Prefix-only row (touches pfx_len - 1).
+                    for (int j = 0; j < cnt; ++j) dst[j] = (j == 0) ? (tc.pfx_len - 1) : ((j * 7) % tc.pfx_len);
+                } else if (r == 1) {
+                    // Suffix-only row (touches pfx_len).
+                    for (int j = 0; j < cnt; ++j)
+                        dst[j] = tc.pfx_len + ((j == 0) ? 0 : ((j * 5) % tc.tail_len));
+                } else {
+                    const int n_pfx = std::max(1, (cnt * (1 + (r % 3))) / 4);
+                    for (int j = 0; j < n_pfx; ++j) {
+                        dst[j] = (j == n_pfx - 1) ? (tc.pfx_len - 1) : ((r * 13 + j * 3) % tc.pfx_len);
+                    }
+                    for (int j = n_pfx; j < cnt; ++j) {
+                        dst[j] = tc.pfx_len + ((j == n_pfx) ? 0 : ((r * 11 + j * 5) % tc.tail_len));
+                    }
+                }
+            }
+            DevBuf<int32_t> d_sel_ids, d_sel_cnt;
+            d_sel_ids.upload(h_sel_ids);
+            d_sel_cnt.upload(h_sel_cnt);
+
+            // Large part_buf so union_tiles would activate if not cleanly bypassed by has_pfx!
+            const size_t part_floats = 1024u * 1024u;
+            DevBuf<float> d_part(part_floats);
+            const size_t out_n = (size_t) tc.n_rows * tc.n_head * hd;
+            const size_t q8_bytes = (size_t) tc.n_rows * ((size_t) tc.n_head * hd / 32) * 36;
+            DevBuf<float> d_out_ref(out_n), d_out_cow(out_n);
+            DevBuf<float> d_out_ref_g(out_n), d_out_cow_g(out_n);
+            DevBuf<uint8_t> d_q8_ref(q8_bytes), d_q8_cow(q8_bytes), d_q8_only(q8_bytes);
+
+            QsaKv2Seg pfx{};
+            pfx.pfx_len = tc.pfx_len;
+            Kvq8 kq_ref{}, vq_ref{}, kq_tail{}, vq_tail{};
+            const uint8_t* k4_ref = nullptr;
+            const uint8_t* v4_ref = nullptr;
+            const uint8_t* k4_tail = nullptr;
+            const uint8_t* v4_tail = nullptr;
+            if (kv_mode == kQsaSegQ8_0) {
+                kq_ref = {contig.k_q8.ptr, contig.k_sc.ptr, 0};
+                vq_ref = {contig.v_q8.ptr, contig.v_sc.ptr, 0};
+                kq_tail = {tail_pool.k_q8.ptr, tail_pool.k_sc.ptr, 0};
+                vq_tail = {tail_pool.v_q8.ptr, tail_pool.v_sc.ptr, 0};
+                pfx.k = {pfx_pool.k_q8.ptr, pfx_pool.k_sc.ptr};
+                pfx.v = {pfx_pool.v_q8.ptr, pfx_pool.v_sc.ptr};
+            } else {
+                k4_ref = contig.k_nv4.ptr;
+                v4_ref = contig.v_nv4.ptr;
+                k4_tail = tail_pool.k_nv4.ptr;
+                v4_tail = tail_pool.v_nv4.ptr;
+                pfx.k_nvfp4 = pfx_pool.k_nv4.ptr;
+                pfx.v_nvfp4 = pfx_pool.v_nv4.ptr;
+            }
+
+            // 1) Unfused: contiguous V3 (union OFF for deterministic prompt_attn_warp ref) vs 2-seg CoW V3 (union ON).
+            q4_qsa_union_override(0);
+            const bool ok_ref_u = q4_qsa_attend_v3(
+                d_q.ptr, nullptr, nullptr, kq_ref, vq_ref, k4_ref, v4_ref,
+                d_sel_ids.ptr, tc.sel_cap, d_sel_cnt.ptr, d_out_ref.ptr, d_part.ptr, part_floats,
+                hd, tc.n_head, tc.n_kv, tc.n_rows, scale, 0, st, nullptr, nullptr, total_len, nullptr);
+            const bool ok_ref_g = q4_qsa_attend_v3(
+                d_q.ptr, nullptr, nullptr, kq_ref, vq_ref, k4_ref, v4_ref,
+                d_sel_ids.ptr, tc.sel_cap, d_sel_cnt.ptr, d_out_ref_g.ptr, d_part.ptr, part_floats,
+                hd, tc.n_head, tc.n_kv, tc.n_rows, scale, 0, st, d_qg.ptr, d_q8_ref.ptr, total_len, nullptr);
+
+            q4_qsa_union_override(1);
+            const bool ok_cow_u = q4_qsa_attend_v3(
+                d_q.ptr, nullptr, nullptr, kq_tail, vq_tail, k4_tail, v4_tail,
+                d_sel_ids.ptr, tc.sel_cap, d_sel_cnt.ptr, d_out_cow.ptr, d_part.ptr, part_floats,
+                hd, tc.n_head, tc.n_kv, tc.n_rows, scale, 0, st, nullptr, nullptr, total_len, &pfx);
+            const bool ok_cow_g = q4_qsa_attend_v3(
+                d_q.ptr, nullptr, nullptr, kq_tail, vq_tail, k4_tail, v4_tail,
+                d_sel_ids.ptr, tc.sel_cap, d_sel_cnt.ptr, d_out_cow_g.ptr, d_part.ptr, part_floats,
+                hd, tc.n_head, tc.n_kv, tc.n_rows, scale, 0, st, d_qg.ptr, d_q8_cow.ptr, total_len, &pfx);
+            const bool ok_cow_q8 = q4_qsa_attend_v3(
+                d_q.ptr, nullptr, nullptr, kq_tail, vq_tail, k4_tail, v4_tail,
+                d_sel_ids.ptr, tc.sel_cap, d_sel_cnt.ptr, nullptr, d_part.ptr, part_floats,
+                hd, tc.n_head, tc.n_kv, tc.n_rows, scale, 0, st, d_qg.ptr, d_q8_only.ptr, total_len, &pfx);
+            CK(cudaStreamSynchronize(st));
+
+            if (!ok_ref_u || !ok_ref_g || !ok_cow_u || !ok_cow_g || !ok_cow_q8) {
+                std::fprintf(stderr, "FAIL: q4_qsa_attend_v3 2-seg returned false kv=%s G=%d rows=%d\n",
+                             kv_mode_name(kv_mode), tc.n_head / tc.n_kv, tc.n_rows);
+                std::exit(1);
+            }
+
+            const float diff_u = max_abs_diff(d_out_ref.download(out_n), d_out_cow.download(out_n));
+            const float diff_g = max_abs_diff(d_out_ref_g.download(out_n), d_out_cow_g.download(out_n));
+            const auto q8_ref = d_q8_ref.download(q8_bytes);
+            const auto q8_cow = d_q8_cow.download(q8_bytes);
+            const auto q8_only = d_q8_only.download(q8_bytes);
+            const bool q8_eq = (std::memcmp(q8_ref.data(), q8_cow.data(), q8_bytes) == 0) &&
+                               (std::memcmp(q8_ref.data(), q8_only.data(), q8_bytes) == 0);
+            if (diff_u >= 1e-4f || diff_g >= 1e-4f || (diff_g == 0.0f && !q8_eq)) {
+                std::fprintf(stderr,
+                             "FAIL: q4_qsa_attend_v3 2-seg parity kv=%s G=%d rows=%d raw=%.3e gated=%.3e q8_eq=%d\n",
+                             kv_mode_name(kv_mode), tc.n_head / tc.n_kv, tc.n_rows, diff_u, diff_g, (int) q8_eq);
+                std::exit(1);
+            }
+
+            // 2) Verify q4_qsa_attend / q4_qsa_attend_nvfp4 wrapper dispatch into V3 2-seg on rows=32.
+            if (tc.n_rows == 32 && tc.n_head == 16) {
+                DevBuf<float> d_out_wrap(out_n);
+                if (kv_mode == kQsaSegQ8_0) {
+                    q4_qsa_attend(d_q.ptr, nullptr, nullptr, kq_tail, vq_tail,
+                                  d_sel_ids.ptr, tc.sel_cap, d_sel_cnt.ptr, d_out_wrap.ptr, d_part.ptr, part_floats,
+                                  hd, tc.n_head, tc.n_kv, tc.n_rows, scale, 0, st, &pfx);
+                } else {
+                    q4_qsa_attend_nvfp4(d_q.ptr, k4_tail, v4_tail,
+                                        d_sel_ids.ptr, tc.sel_cap, d_sel_cnt.ptr, d_out_wrap.ptr, d_part.ptr, part_floats,
+                                        hd, tc.n_head, tc.n_kv, tc.n_rows, scale, 0, st, &pfx);
+                }
+                CK(cudaStreamSynchronize(st));
+                const float diff_w = max_abs_diff(d_out_ref.download(out_n), d_out_wrap.download(out_n));
+                if (diff_w >= 1e-4f) {
+                    std::fprintf(stderr, "FAIL: wrapper->V3 2-seg parity kv=%s diff=%.3e\n",
+                                 kv_mode_name(kv_mode), diff_w);
+                    std::exit(1);
+                }
+            }
+
+            assert_pool_unchanged(pfx_pool, pfx_snap, kv_mode, false, "v3-prefill");
+            std::printf("  PASS CoW-2seg V3 prefill kv=%-5s G=%2d rows=%3d  raw=%.2e gated=%.2e q8_exact=%d\n",
+                        kv_mode_name(kv_mode), tc.n_head / tc.n_kv, tc.n_rows, diff_u, diff_g, (int) q8_eq);
+        }
+    }
+
+    // Dense causal NVFP4 q4_fattn_nvfp4_v3 2-seg parity (aligned & TILE=16-straddling pfx_len, G=8 & G=16,
+    // unfused + fused out/q8 + q8_out-only).
+    struct DenseV3Case {
+        int n_head;
+        int n_kv;
+        int n_rows;
+        int pfx_len;
+    };
+    const DenseV3Case dense_cases[] = {
+        {16, 2,  32, 128},
+        {16, 2, 128, 135},  // unaligned pfx_len straddling TILE=16
+        {32, 2,  32, 135},  // G == 16 + unaligned pfx_len straddling TILE=16
+    };
+    for (const DenseV3Case& dc : dense_cases) {
+        const int n_head = dc.n_head, n_kv = dc.n_kv, n_rows = dc.n_rows, pfx_len = dc.pfx_len;
+        const int kv_dim = n_kv * hd;
+        const int tail_len = n_rows, total_len = pfx_len + tail_len;
+        SlotPools contig, pfx_pool, tail_pool;
+        alloc_slot_pool(contig, kQsaSegNvfp4, total_len, n_kv, hd, false, 0, 0);
+        alloc_slot_pool(pfx_pool, kQsaSegNvfp4, pfx_len, n_kv, hd, false, 0, 0);
+        alloc_slot_pool(tail_pool, kQsaSegNvfp4, tail_len, n_kv, hd, false, 0, 0);
+        {
+            std::vector<float> hk((size_t) total_len * kv_dim), hv((size_t) total_len * kv_dim);
+            for (float& x : hk) x = dist(rng);
+            for (float& x : hv) x = dist(rng);
+            DevBuf<float> dk, dv;
+            dk.upload(hk);
+            dv.upload(hv);
+            fill_pool_rows(contig, kQsaSegNvfp4, dk.ptr, dv.ptr, 0, total_len, n_kv, hd, st);
+            copy_pool_rows_d2d(pfx_pool, 0, contig, 0, pfx_len, kQsaSegNvfp4, n_kv, hd, st);
+            copy_pool_rows_d2d(tail_pool, 0, contig, pfx_len, tail_len, kQsaSegNvfp4, n_kv, hd, st);
+            CK(cudaStreamSynchronize(st));
+        }
+        const PoolSnapshot pfx_snap = snap_pool(pfx_pool, kQsaSegNvfp4, false);
+        std::vector<float> h_q((size_t) n_rows * n_head * hd), h_qg((size_t) n_rows * n_head * 2 * hd);
+        for (float& x : h_q) x = dist(rng);
+        for (float& x : h_qg) x = dist(rng);
+        DevBuf<float> d_q, d_qg;
+        d_q.upload(h_q);
+        d_qg.upload(h_qg);
+        const size_t out_n = (size_t) n_rows * n_head * hd;
+        const size_t q8_bytes = (size_t) n_rows * ((size_t) n_head * hd / 32) * 36;
+        DevBuf<float> d_ref(out_n), d_cow(out_n), d_ref_g(out_n), d_cow_g(out_n);
+        DevBuf<uint8_t> d_q8_ref(q8_bytes), d_q8_cow(q8_bytes), d_q8_only(q8_bytes);
+
+        QsaKv2Seg pfx{};
+        pfx.k_nvfp4 = pfx_pool.k_nv4.ptr;
+        pfx.v_nvfp4 = pfx_pool.v_nv4.ptr;
+        pfx.pfx_len = pfx_len;
+
+        const bool ok_ru = q4_fattn_nvfp4_v3(d_q.ptr, contig.k_nv4.ptr, contig.v_nv4.ptr, pfx_len, n_rows,
+                                             d_ref.ptr, hd, n_head, n_kv, scale, st, nullptr, nullptr, nullptr);
+        const bool ok_cu = q4_fattn_nvfp4_v3(d_q.ptr, tail_pool.k_nv4.ptr, tail_pool.v_nv4.ptr, pfx_len, n_rows,
+                                             d_cow.ptr, hd, n_head, n_kv, scale, st, nullptr, nullptr, &pfx);
+        const bool ok_rg = q4_fattn_nvfp4_v3(d_q.ptr, contig.k_nv4.ptr, contig.v_nv4.ptr, pfx_len, n_rows,
+                                             d_ref_g.ptr, hd, n_head, n_kv, scale, st, d_qg.ptr, d_q8_ref.ptr, nullptr);
+        const bool ok_cg = q4_fattn_nvfp4_v3(d_q.ptr, tail_pool.k_nv4.ptr, tail_pool.v_nv4.ptr, pfx_len, n_rows,
+                                             d_cow_g.ptr, hd, n_head, n_kv, scale, st, d_qg.ptr, d_q8_cow.ptr, &pfx);
+        const bool ok_cq = q4_fattn_nvfp4_v3(d_q.ptr, tail_pool.k_nv4.ptr, tail_pool.v_nv4.ptr, pfx_len, n_rows,
+                                             nullptr, hd, n_head, n_kv, scale, st, d_qg.ptr, d_q8_only.ptr, &pfx);
+        CK(cudaStreamSynchronize(st));
+        if (!ok_ru || !ok_cu || !ok_rg || !ok_cg || !ok_cq) {
+            std::fprintf(stderr, "FAIL: q4_fattn_nvfp4_v3 2-seg returned false G=%d rows=%d pfx=%d\n",
+                         n_head / n_kv, n_rows, pfx_len);
+            std::exit(1);
+        }
+        const float du = max_abs_diff(d_ref.download(out_n), d_cow.download(out_n));
+        const float dg = max_abs_diff(d_ref_g.download(out_n), d_cow_g.download(out_n));
+        const auto qr = d_q8_ref.download(q8_bytes);
+        const auto qc = d_q8_cow.download(q8_bytes);
+        const auto qo = d_q8_only.download(q8_bytes);
+        const bool q8_eq = (std::memcmp(qr.data(), qc.data(), q8_bytes) == 0) &&
+                           (std::memcmp(qr.data(), qo.data(), q8_bytes) == 0);
+        if (du >= 1e-4f || dg >= 1e-4f || (dg == 0.0f && !q8_eq)) {
+            std::fprintf(stderr,
+                         "FAIL: q4_fattn_nvfp4_v3 2-seg parity G=%d rows=%d pfx=%d raw=%.3e gated=%.3e q8_eq=%d\n",
+                         n_head / n_kv, n_rows, pfx_len, du, dg, (int) q8_eq);
+            std::exit(1);
+        }
+        assert_pool_unchanged(pfx_pool, pfx_snap, kQsaSegNvfp4, false, "v3-dense");
+        std::printf("  PASS CoW-2seg V3 dense nvfp4 G=%2d rows=%3d pfx=%3d  raw=%.2e gated=%.2e q8_exact=%d\n",
+                    n_head / n_kv, n_rows, pfx_len, du, dg, (int) q8_eq);
+    }
+
+    // Fail-closed contract checks for q4_qsa_attend_v3 with active 2-seg CoW pfx.
+    {
+        const int n_head = 16, n_kv = 2, n_rows = 32, sel_cap = 64;
+        SlotPools fp16_p, q8_p, nv4_p;
+        alloc_slot_pool(fp16_p, kQsaSegFp16, 64, n_kv, hd, false, 0, 0);
+        alloc_slot_pool(q8_p, kQsaSegQ8_0, 64, n_kv, hd, false, 0, 0);
+        alloc_slot_pool(nv4_p, kQsaSegNvfp4, 64, n_kv, hd, false, 0, 0);
+        DevBuf<float> d_q((size_t) n_rows * n_head * hd);
+        DevBuf<float> d_out((size_t) n_rows * n_head * hd);
+        DevBuf<float> d_part(65536);
+        DevBuf<int32_t> d_ids((size_t) n_rows * sel_cap);
+        DevBuf<int32_t> d_cnt(n_rows);
+
+        QsaKv2Seg pfx_nv4{};
+        pfx_nv4.k_nvfp4 = nv4_p.k_nv4.ptr;
+        pfx_nv4.v_nvfp4 = nv4_p.v_nv4.ptr;
+        pfx_nv4.pfx_len = 32;
+
+        QsaKv2Seg pfx_q8{};
+        pfx_q8.k = {q8_p.k_q8.ptr, q8_p.k_sc.ptr};
+        pfx_q8.v = {q8_p.v_q8.ptr, q8_p.v_sc.ptr};
+        pfx_q8.pfx_len = 32;
+
+        QsaKv2Seg pfx_null{};
+        pfx_null.pfx_len = 32;
+
+        QsaKv2Seg pfx_null_k{};
+        pfx_null_k.k_nvfp4 = nullptr;
+        pfx_null_k.v_nvfp4 = nv4_p.v_nv4.ptr;
+        pfx_null_k.pfx_len = 32;
+
+        const Kvq8 kq_ok{q8_p.k_q8.ptr, q8_p.k_sc.ptr, 0};
+        const Kvq8 vq_ok{q8_p.v_q8.ptr, q8_p.v_sc.ptr, 0};
+        const Kvq8 kq_strided{q8_p.k_q8.ptr, q8_p.k_sc.ptr, (size_t) n_kv * hd * 2};
+        const Kvq8 vq_strided{q8_p.v_q8.ptr, q8_p.v_sc.ptr, (size_t) n_kv * hd * 2};
+
+        const bool fp16_rej = !q4_qsa_attend_v3(
+            d_q.ptr, fp16_p.k_f16.ptr, fp16_p.v_f16.ptr, Kvq8{}, Kvq8{}, nullptr, nullptr,
+            d_ids.ptr, sel_cap, d_cnt.ptr, d_out.ptr, d_part.ptr, d_part.count,
+            hd, n_head, n_kv, n_rows, scale, 0, st, nullptr, nullptr, 64, &pfx_nv4);
+        const bool ring_rej = !q4_qsa_attend_v3(
+            d_q.ptr, nullptr, nullptr, Kvq8{}, Kvq8{}, nv4_p.k_nv4.ptr, nv4_p.v_nv4.ptr,
+            d_ids.ptr, sel_cap, d_cnt.ptr, d_out.ptr, d_part.ptr, d_part.count,
+            hd, n_head, n_kv, n_rows, scale, /*ring=*/64, st, nullptr, nullptr, 64, &pfx_nv4);
+        const bool rs_rej = !q4_qsa_attend_v3(
+            d_q.ptr, nullptr, nullptr, kq_strided, vq_strided, nullptr, nullptr,
+            d_ids.ptr, sel_cap, d_cnt.ptr, d_out.ptr, d_part.ptr, d_part.count,
+            hd, n_head, n_kv, n_rows, scale, 0, st, nullptr, nullptr, 64, &pfx_q8);
+        const bool small1_rej = !q4_qsa_attend_v3(
+            d_q.ptr, nullptr, nullptr, Kvq8{}, Kvq8{}, nv4_p.k_nv4.ptr, nv4_p.v_nv4.ptr,
+            d_ids.ptr, sel_cap, d_cnt.ptr, d_out.ptr, d_part.ptr, d_part.count,
+            hd, n_head, n_kv, /*rows=*/1, scale, 0, st, nullptr, nullptr, 64, &pfx_nv4);
+        const bool small8_rej = !q4_qsa_attend_v3(
+            d_q.ptr, nullptr, nullptr, kq_ok, vq_ok, nullptr, nullptr,
+            d_ids.ptr, sel_cap, d_cnt.ptr, d_out.ptr, d_part.ptr, d_part.count,
+            hd, n_head, n_kv, /*rows=*/8, scale, 0, st, nullptr, nullptr, 64, &pfx_q8);
+        const bool null_rej = !q4_qsa_attend_v3(
+            d_q.ptr, nullptr, nullptr, Kvq8{}, Kvq8{}, nv4_p.k_nv4.ptr, nv4_p.v_nv4.ptr,
+            d_ids.ptr, sel_cap, d_cnt.ptr, d_out.ptr, d_part.ptr, d_part.count,
+            hd, n_head, n_kv, n_rows, scale, 0, st, nullptr, nullptr, 64, &pfx_null);
+        const bool fattn_null_rej = !q4_fattn_nvfp4_v3(
+            d_q.ptr, nv4_p.k_nv4.ptr, nv4_p.v_nv4.ptr, 32, n_rows, d_out.ptr,
+            hd, n_head, n_kv, scale, st, nullptr, nullptr, &pfx_null_k);
+        CK(cudaGetLastError());
+        if (!fp16_rej || !ring_rej || !rs_rej || !small1_rej || !small8_rej || !null_rej || !fattn_null_rej) {
+            std::fprintf(stderr,
+                         "FAIL: q4_qsa_attend_v3/fattn 2-seg fail-closed checks: fp16=%d ring=%d rs=%d r1=%d r8=%d "
+                         "null=%d fattn_null=%d\n",
+                         (int) fp16_rej, (int) ring_rej, (int) rs_rej, (int) small1_rej, (int) small8_rej,
+                         (int) null_rej, (int) fattn_null_rej);
+            std::exit(1);
+        }
+        std::printf("  PASS CoW-2seg V3 fail-closed guards (fp16/ring/rs/rows<=16/null_pfx/fattn_null_k)\n");
+    }
+}
+
+void run_cow_v3_prefill_bench(cudaStream_t st) {
+    int dev = 0;
+    CK(cudaGetDevice(&dev));
+    cudaDeviceProp prop{};
+    CK(cudaGetDeviceProperties(&prop, dev));
+    if (prop.major < 8) return;
+
+    // Exact Qwen4-35B-A3B 8K prefix + 3K suffix prefill shape (Anomaly C cure microbenchmark):
+    // n_head=16, n_kv=2 (G=8), hd=256, sel_cap=2048, GATE=true (q8_out only).
+    const int n_head = 16, n_kv = 2, hd = 256, kv_dim = n_kv * hd;
+    const int pfx_len = 8192, tail_len = 3072, total_len = pfx_len + tail_len;
+    const int sel_cap = 2048;
+    const float scale = 1.0f / std::sqrt((float) hd);
+    const int warmup_iters = 10, timed_iters = 50;
+
+    std::printf("\n=== 2-Segment KV CoW V3 Prefill Microbenchmark (pfx=%d, tail=%d, sel=%d, G=8, hd=256, %d+%d iters) ===\n",
+                pfx_len, tail_len, sel_cap, warmup_iters, timed_iters);
+    std::printf("  %-5s rows | v3_contig_us  v3_cow2seg_us (ovh_pct) | simt_cow_us (v3_speedup)\n", "kv");
+
+    cudaEvent_t ev_start = nullptr, ev_stop = nullptr;
+    CK(cudaEventCreate(&ev_start));
+    CK(cudaEventCreate(&ev_stop));
+    std::mt19937 rng(42429u);
+    std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+
+    for (int kv_mode : {kQsaSegQ8_0, kQsaSegNvfp4}) {
+        SlotPools contig, pfx_pool, tail_pool;
+        alloc_slot_pool(contig, kv_mode, total_len, n_kv, hd, false, 0, 0);
+        alloc_slot_pool(pfx_pool, kv_mode, pfx_len, n_kv, hd, false, 0, 0);
+        alloc_slot_pool(tail_pool, kv_mode, tail_len, n_kv, hd, false, 0, 0);
+        {
+            std::vector<float> hk((size_t) total_len * kv_dim), hv((size_t) total_len * kv_dim);
+            for (float& x : hk) x = dist(rng);
+            for (float& x : hv) x = dist(rng);
+            DevBuf<float> dk, dv;
+            dk.upload(hk);
+            dv.upload(hv);
+            fill_pool_rows(contig, kv_mode, dk.ptr, dv.ptr, 0, total_len, n_kv, hd, st);
+            copy_pool_rows_d2d(pfx_pool, 0, contig, 0, pfx_len, kv_mode, n_kv, hd, st);
+            copy_pool_rows_d2d(tail_pool, 0, contig, pfx_len, tail_len, kv_mode, n_kv, hd, st);
+            CK(cudaStreamSynchronize(st));
+        }
+
+        QsaKv2Seg pfx{};
+        pfx.pfx_len = pfx_len;
+        Kvq8 kq_ref{}, vq_ref{}, kq_tail{}, vq_tail{};
+        const uint8_t* k4_ref = nullptr;
+        const uint8_t* v4_ref = nullptr;
+        const uint8_t* k4_tail = nullptr;
+        const uint8_t* v4_tail = nullptr;
+        if (kv_mode == kQsaSegQ8_0) {
+            kq_ref = {contig.k_q8.ptr, contig.k_sc.ptr, 0};
+            vq_ref = {contig.v_q8.ptr, contig.v_sc.ptr, 0};
+            kq_tail = {tail_pool.k_q8.ptr, tail_pool.k_sc.ptr, 0};
+            vq_tail = {tail_pool.v_q8.ptr, tail_pool.v_sc.ptr, 0};
+            pfx.k = {pfx_pool.k_q8.ptr, pfx_pool.k_sc.ptr};
+            pfx.v = {pfx_pool.v_q8.ptr, pfx_pool.v_sc.ptr};
+        } else {
+            k4_ref = contig.k_nv4.ptr;
+            v4_ref = contig.v_nv4.ptr;
+            k4_tail = tail_pool.k_nv4.ptr;
+            v4_tail = tail_pool.v_nv4.ptr;
+            pfx.k_nvfp4 = pfx_pool.k_nv4.ptr;
+            pfx.v_nvfp4 = pfx_pool.v_nv4.ptr;
+        }
+
+        for (int n_rows : {32, 128, 512}) {
+            std::vector<float> h_q((size_t) n_rows * n_head * hd);
+            std::vector<float> h_qg((size_t) n_rows * n_head * 2 * hd);
+            for (float& x : h_q) x = dist(rng);
+            for (float& x : h_qg) x = dist(rng);
+            std::vector<int32_t> h_sel_ids((size_t) n_rows * sel_cap);
+            std::vector<int32_t> h_sel_cnt((size_t) n_rows, sel_cap);
+            const int n_pfx_sel = (sel_cap * 3) / 4;
+            for (int r = 0; r < n_rows; ++r) {
+                int32_t* dst = h_sel_ids.data() + (size_t) r * sel_cap;
+                for (int j = 0; j < n_pfx_sel; ++j) dst[j] = (r * 17 + j * 5) % pfx_len;
+                for (int j = n_pfx_sel; j < sel_cap; ++j) dst[j] = pfx_len + ((r * 13 + j * 3) % tail_len);
+            }
+            DevBuf<float> d_q, d_qg;
+            d_q.upload(h_q);
+            d_qg.upload(h_qg);
+            DevBuf<int32_t> d_sel_ids, d_sel_cnt;
+            d_sel_ids.upload(h_sel_ids);
+            d_sel_cnt.upload(h_sel_cnt);
+            DevBuf<float> d_att((size_t) n_rows * n_head * hd);
+            const size_t q8_bytes = (size_t) n_rows * ((size_t) n_head * hd / 32) * 36;
+            DevBuf<uint8_t> d_q8_ref(q8_bytes), d_q8_cow(q8_bytes), d_q8_simt(q8_bytes);
+
+            q4_qsa_union_override(0);
+            q4_qsa_v3_override(1);
+            auto run_v3_contig = [&]() {
+                if (!q4_qsa_attend_v3(d_q.ptr, nullptr, nullptr, kq_ref, vq_ref, k4_ref, v4_ref,
+                                      d_sel_ids.ptr, sel_cap, d_sel_cnt.ptr, nullptr, nullptr, 0,
+                                      hd, n_head, n_kv, n_rows, scale, 0, st, d_qg.ptr, d_q8_ref.ptr, total_len, nullptr)) {
+                    std::fprintf(stderr, "FAIL: bench v3 contig returned false\n");
+                    std::exit(1);
+                }
+            };
+            auto run_v3_cow = [&]() {
+                if (!q4_qsa_attend_v3(d_q.ptr, nullptr, nullptr, kq_tail, vq_tail, k4_tail, v4_tail,
+                                      d_sel_ids.ptr, sel_cap, d_sel_cnt.ptr, nullptr, nullptr, 0,
+                                      hd, n_head, n_kv, n_rows, scale, 0, st, d_qg.ptr, d_q8_cow.ptr, total_len, &pfx)) {
+                    std::fprintf(stderr, "FAIL: bench v3 cow returned false\n");
+                    std::exit(1);
+                }
+            };
+            auto run_simt_cow = [&]() {
+                if (kv_mode == kQsaSegQ8_0) {
+                    q4_qsa_attend(d_q.ptr, nullptr, nullptr, kq_tail, vq_tail,
+                                  d_sel_ids.ptr, sel_cap, d_sel_cnt.ptr, d_att.ptr, nullptr, 0,
+                                  hd, n_head, n_kv, n_rows, scale, 0, st, &pfx);
+                } else {
+                    q4_qsa_attend_nvfp4(d_q.ptr, k4_tail, v4_tail,
+                                        d_sel_ids.ptr, sel_cap, d_sel_cnt.ptr, d_att.ptr, nullptr, 0,
+                                        hd, n_head, n_kv, n_rows, scale, 0, st, &pfx);
+                }
+                q4_mul_sigmoid_q8_1(d_att.ptr, d_qg.ptr, d_q8_simt.ptr, hd, n_head, n_rows, st);
+            };
+
+            run_v3_contig();
+            run_v3_cow();
+            CK(cudaStreamSynchronize(st));
+            const auto qr = d_q8_ref.download(q8_bytes);
+            const auto qc = d_q8_cow.download(q8_bytes);
+            if (std::memcmp(qr.data(), qc.data(), q8_bytes) != 0) {
+                std::fprintf(stderr, "FAIL: bench v3 prefill q8 parity mismatch kv=%s rows=%d\n",
+                             kv_mode_name(kv_mode), n_rows);
+                std::exit(1);
+            }
+
+            auto time_us = [&](auto&& fn) -> double {
+                for (int it = 0; it < warmup_iters; ++it) fn();
+                CK(cudaStreamSynchronize(st));
+                CK(cudaEventRecord(ev_start, st));
+                for (int it = 0; it < timed_iters; ++it) fn();
+                CK(cudaEventRecord(ev_stop, st));
+                CK(cudaEventSynchronize(ev_stop));
+                float ms = 0.0f;
+                CK(cudaEventElapsedTime(&ms, ev_start, ev_stop));
+                return (double) ms * 1000.0 / (double) timed_iters;
+            };
+
+            const double contig_us = time_us(run_v3_contig);
+            const double cow_us = time_us(run_v3_cow);
+            q4_qsa_v3_override(0);
+            const double simt_us = time_us(run_simt_cow);
+            q4_qsa_v3_override(1);
+
+            const double ovh_pct = (cow_us - contig_us) / contig_us * 100.0;
+            const double speedup = simt_us / cow_us;
+            std::printf("  %-5s %4d | %12.2f  %13.2f (%+7.2f%%) | %11.2f (%9.2fx)\n",
+                        kv_mode_name(kv_mode), n_rows, contig_us, cow_us, ovh_pct, simt_us, speedup);
+        }
+    }
+    q4_qsa_union_override(-1);
+    q4_qsa_v3_override(-1);
+    CK(cudaEventDestroy(ev_start));
+    CK(cudaEventDestroy(ev_stop));
+}
+#endif
+
 void run_cow_2seg_tests(cudaStream_t st, bool run_bench) {
     // Qwen4-35B-A3B exact shape: n_head=16, n_kv=2 (G=8), hd=256, idx_heads=4, idx_dim=128, idx_block=4, top_blocks=512
     // (Note: kIdxRawRing == 32 in qwen4.cu, so idx_block=4, top_blocks=512 gives 2048 selected cells per row.)
@@ -1650,8 +2185,15 @@ void run_cow_2seg_tests(cudaStream_t st, bool run_bench) {
                           true, false, 16, 2, 128, 2, 64, 4, 32, false);
     }
 
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && defined(STRATA_POLY_HAS_KV_COW)
+    run_cow_v3_prefill_tests(st);
+#endif
+
     if (run_bench) {
         run_cow_2seg_bench(st);
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && defined(STRATA_POLY_HAS_KV_COW)
+        run_cow_v3_prefill_bench(st);
+#endif
     }
 }
 
@@ -1680,6 +2222,9 @@ int main(int argc, char** argv) {
 
     if (bench_only) {
         run_cow_2seg_bench(st);
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && defined(STRATA_POLY_HAS_KV_COW)
+        run_cow_v3_prefill_bench(st);
+#endif
         CK(cudaStreamDestroy(st));
         q4_multi_seg_attn_override(-1);
         return 0;
