@@ -1195,6 +1195,29 @@ void test_waterfill_bucket_snapping() {
     CHECK(near(rb_explicit.expected_tokens, rb_default.expected_tokens, 1e-12));
 }
 
+void test_metal_step_r256_effective_r_cap() {
+    using strata::poly::metal_step_r256_effective_r_cap;
+    // step_r256_on == false: always returns r_cap unchanged (byte-identical default path).
+    for (int n_act : {0, 1, 8, 16, 17, 32, 64}) {
+        for (int r_cap : {32, 64, 65, 256}) {
+            CHECK(metal_step_r256_effective_r_cap(false, n_act, r_cap) == r_cap);
+        }
+    }
+    // step_r256_on == true, n_act in [1, 16]: caps r_cap > 64 to 64, preserves r_cap <= 64.
+    for (int n_act : {1, 2, 8, 15, 16}) {
+        CHECK(metal_step_r256_effective_r_cap(true, n_act, 32) == 32);
+        CHECK(metal_step_r256_effective_r_cap(true, n_act, 64) == 64);
+        CHECK(metal_step_r256_effective_r_cap(true, n_act, 65) == 64);
+        CHECK(metal_step_r256_effective_r_cap(true, n_act, 256) == 64);
+    }
+    // step_r256_on == true, n_act <= 0 or n_act >= 17: keeps full r_cap.
+    for (int n_act : {-1, 0, 17, 18, 32, 64}) {
+        CHECK(metal_step_r256_effective_r_cap(true, n_act, 32) == 32);
+        CHECK(metal_step_r256_effective_r_cap(true, n_act, 64) == 64);
+        CHECK(metal_step_r256_effective_r_cap(true, n_act, 256) == 256);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1207,6 +1230,7 @@ int main() {
     test_boundaries_hostile_idempotency_and_env();
     test_discrete_snapped_shapes();
     test_waterfill_bucket_snapping();
+    test_metal_step_r256_effective_r_cap();
 
     if (g_fail != 0) {
         std::fprintf(stderr, "poly_batch_budget_test FAILED (%d failures, %d passed checks)\n",
