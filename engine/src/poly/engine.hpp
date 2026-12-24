@@ -2721,6 +2721,7 @@ protected:
         bool in_place = false) noexcept;
     virtual MetalVmStats metal_vm_stats() const;
     virtual uint64_t metal_now_ms() const;
+    virtual uint32_t metal_end_read_settle_sleep_ms() const noexcept { return 50; }
     void metal_refresh_vm_baseline(const MetalVmStats* fallback = nullptr);
     bool metal_predict_partial_cache() const;
     virtual std::optional<uint64_t> metal_host_available() const;
@@ -2769,6 +2770,7 @@ protected:
     size_t release_metal_temp_stage();
     bool metal_end_read_unclamp_enabled() const noexcept;
     bool metal_end_read_reseed_enabled() const noexcept;
+    bool metal_end_read_swap_reclaim_enabled() const noexcept;
     bool metal_pool_reseed_inplace_enabled() const noexcept;
     void clear_end_read_prompt_use() noexcept;
     int metal_end_read_reseed();
