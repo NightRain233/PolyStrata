@@ -1451,6 +1451,7 @@ protected:
     virtual void on_co_read_abort() {}
     virtual void on_end_read() {}
     /// Lifecycle hooks for model-owned drafter side-caches keyed by the saved card state buffer & position.
+    virtual bool wants_mid_read_state_saved() const noexcept { return false; }
     virtual void on_state_saved(const uint8_t* state, size_t bytes, int64_t pos) {
         (void) state;
         (void) bytes;
