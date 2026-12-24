@@ -50443,7 +50443,7 @@
    "last_date": null,
    "status": "opt-in",
    "owner": "poly",
-   "note": "Opt-in (default OFF; accepts 1/true/on/yes ASCII case-insensitively): fuse SwiGLU + clamp directly into two-term NVFP4 activation quantization on Blackwell sm_120 (STRATA_PREFILL_NVFP4=w4a4x2), eliminating the FP32 hx_ HBM round-trip between gate/up and down projections (bit-exact 0-ULP vs swiglu_clamp_rows + nvfp4_x2_quantize; engine/src/poly/mmq_nvfp4_x2.cu).",
+   "note": "Opt-in (default OFF; accepts 1/true/on/yes ASCII case-insensitively): fuse SwiGLU + clamp directly into two-term NVFP4 activation quantization on Blackwell sm_120 (STRATA_PREFILL_NVFP4=w4a4x2) in both standard MoE prefill and cuda_moe_rows_agg when active, eliminating the FP32 hx_ HBM round-trip between gate/up and down projections (bit-exact 0-ULP vs swiglu_clamp_rows + nvfp4_x2_quantize; engine/src/poly/mmq_nvfp4_x2.cu).",
    "retire_after": "",
    "retired_in": ""
   },
