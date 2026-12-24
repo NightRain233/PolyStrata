@@ -2495,6 +2495,74 @@ inline float df2_q4row_at(device const uchar* row, int i) {
     return float(((j < 16) ? (b & 15) : (b >> 4)) - 8) * d;
 }
 
+inline float df2_philox_uniform(ulong seed, ulong counter) {
+    uint c0 = uint(counter & 0xfffffffful);
+    uint c1 = uint(counter >> 32);
+    uint c2 = 0x44463251u;  // "DF2Q" stream tag
+    uint c3 = 0u;
+    uint k0 = uint(seed & 0xfffffffful);
+    uint k1 = uint(seed >> 32);
+#pragma clang loop unroll(full)
+    for (int r = 0; r < 10; ++r) {
+        const ulong p0 = ulong(c0) * 0xD2511F53ul;
+        const ulong p1 = ulong(c2) * 0xCD9E8D57ul;
+        const uint lo0 = uint(p0);
+        const uint hi0 = uint(p0 >> 32);
+        const uint lo1 = uint(p1);
+        const uint hi1 = uint(p1 >> 32);
+        c0 = hi1 ^ c1 ^ k0;
+        c1 = lo1;
+        c2 = hi0 ^ c3 ^ k1;
+        c3 = lo0;
+        k0 += 0x9E3779B9u;
+        k1 += 0xBB67AE85u;
+    }
+    return float(c0 >> 8u) * (1.0f / 16777216.0f);
+}
+
+inline int df2_stochastic_pick(int i, int bj, float bv, float draw_temp,
+                               const threadgroup float* sc,
+                               device const int* tok,
+                               device const int* draw_meta,
+                               device int* out_q_ids,
+                               device float* out_q_p) {
+    const ulong seed = ulong(uint(draw_meta[1])) | (ulong(uint(draw_meta[2])) << 32);
+    const ulong counter = ulong(uint(draw_meta[3])) | (ulong(uint(draw_meta[4])) << 32);
+    const float inv_t = 1.0f / draw_temp;
+    float qw[kTopK];
+    float zt = 0.0f;
+    for (int j = 0; j < kTopK; ++j) {
+        const float e = (sc[j] == -INFINITY) ? 0.0f : ((sc[j] == bv) ? 1.0f : exp((sc[j] - bv) * inv_t));
+        qw[j] = e;
+        zt += e;
+    }
+    int pick = bj;
+    if (zt > 0.0f) {
+        const float inv_zt = 1.0f / zt;
+        const float u = df2_philox_uniform(seed, counter + ulong(i));
+        float cum = 0.0f;
+        int chosen = -1;
+        int last_pos = bj;
+        for (int j = 0; j < kTopK; ++j) {
+            const float pj = qw[j] * inv_zt;
+            if (out_q_ids) out_q_ids[i * kTopK + j] = tok[i * kTopK + j];
+            if (out_q_p) out_q_p[i * kTopK + j] = pj;
+            if (pj > 0.0f) {
+                last_pos = j;
+                cum += pj;
+                if (chosen < 0 && u < cum) chosen = j;
+            }
+        }
+        pick = (chosen >= 0) ? chosen : last_pos;
+    } else {
+        for (int j = 0; j < kTopK; ++j) {
+            if (out_q_ids) out_q_ids[i * kTopK + j] = tok[i * kTopK + j];
+            if (out_q_p) out_q_p[i * kTopK + j] = (j == bj) ? 1.0f : 0.0f;
+        }
+    }
+    return pick;
+}
+
 template <bool Q4>
 kernel void df2_select_kernel(constant Df2Args& a [[buffer(0)]], uint slot [[threadgroup_position_in_grid]],
                               uint tid [[thread_index_in_threadgroup]]) {
@@ -2513,6 +2581,9 @@ kernel void df2_select_kernel(constant Df2Args& a [[buffer(0)]], uint slot [[thr
     device const int* anchor_tok = static_cast<device const int*>(a.p[5]) + ulong(slot);
     device int* out_tok = static_cast<device int*>(a.p[6]) + ulong(slot) * 8ul;
     device float* out_prob = static_cast<device float*>(a.p[7]) + ulong(slot) * 8ul;
+    device const int* draw_meta = static_cast<device const int*>(a.p[8]);
+    device int* out_q_ids = static_cast<device int*>(a.p[9]);
+    device float* out_q_p = static_cast<device float*>(a.p[10]);
 
     const uint w = tid >> 5u, lane = tid & 31u;
     if (tid == 0u) {
@@ -2569,7 +2640,13 @@ kernel void df2_select_kernel(constant Df2Args& a [[buffer(0)]], uint slot [[thr
             }
             float z = 0.0f;
             for (int j = 0; j < kTopK; ++j) z += (sc[j] == -INFINITY) ? 0.0f : exp(sc[j] - bv);
-            out_tok[i] = tok[i * kTopK + bj];
+
+            const float draw_temp = (draw_meta && slot == 0u) ? as_type<float>(draw_meta[0]) : 0.0f;
+            int pick = bj;
+            if (draw_temp > 0.0f) {
+                pick = df2_stochastic_pick(i, bj, bv, draw_temp, sc, tok, draw_meta, out_q_ids, out_q_p);
+            }
+            out_tok[i] = tok[i * kTopK + pick];
             out_prob[i] = z > 0.0f ? (1.0f / z) : 0.0f;
             prev = (out_tok[i] >= 0 && long(out_tok[i]) < vocab_size) ? out_tok[i] : 0;
         }
@@ -2641,12 +2718,16 @@ kernel void df2_select_tree_kernel(constant Df2Args& a [[buffer(0)]], uint tid [
     device int* out_tok = static_cast<device int*>(a.p[6]);
     device float* out_prob = static_cast<device float*>(a.p[7]);
     device Df2PolyTreeSpec* out_tree = static_cast<device Df2PolyTreeSpec*>(a.p[8]);
+    device const int* draw_meta = static_cast<device const int*>(a.p[9]);
+    device int* out_q_ids = static_cast<device int*>(a.p[10]);
+    device float* out_q_p = static_cast<device float*>(a.p[11]);
     const long vocab_size = a.i64[0];
     const int rank = a.n[0], rows = a.n[1], max_width = a.n[2];
     const float out_mult = a.f[0], softcap = a.f[1], tree_temp = a.f[2], depth_decay = a.f[3];
 
     const uint w = tid >> 5u, lane = tid & 31u;
-    const bool use_tree = (rows >= 2 && rows <= 7 && tree_temp > 0.0f && max_width >= 2);
+    const float draw_temp = draw_meta ? as_type<float>(draw_meta[0]) : 0.0f;
+    const bool use_tree = (rows >= 2 && rows <= 7 && tree_temp > 0.0f && max_width >= 2 && draw_temp <= 0.0f);
 
     if (!use_tree) {
         if (tid == 0u) {
@@ -2704,7 +2785,11 @@ kernel void df2_select_tree_kernel(constant Df2Args& a [[buffer(0)]], uint tid [
                 }
                 float z = 0.0f;
                 for (int j = 0; j < kTopK; ++j) z += (sc[j] == -INFINITY) ? 0.0f : exp(sc[j] - bv);
-                const int tk = tok[i * kTopK + bj];
+                int pick = bj;
+                if (draw_temp > 0.0f) {
+                    pick = df2_stochastic_pick(i, bj, bv, draw_temp, sc, tok, draw_meta, out_q_ids, out_q_p);
+                }
+                const int tk = tok[i * kTopK + pick];
                 out_tok[i] = tk;
                 out_prob[i] = z > 0.0f ? (1.0f / z) : 0.0f;
                 if (i + 1 < 8) raw_tok[i + 1] = (tk >= 0 && long(tk) < vocab_size) ? tk : 0;
@@ -3016,11 +3101,15 @@ kernel void df2_select_tree16_kernel(constant Df2Args& a [[buffer(0)]], uint tid
     device int* out_tok = static_cast<device int*>(a.p[6]);
     device float* out_prob = static_cast<device float*>(a.p[7]);
     device MetalPolyTreeSpec16* out_tree = static_cast<device MetalPolyTreeSpec16*>(a.p[8]);
+    device const int* draw_meta = static_cast<device const int*>(a.p[9]);
+    device int* out_q_ids = static_cast<device int*>(a.p[10]);
+    device float* out_q_p = static_cast<device float*>(a.p[11]);
     const long vocab_size = a.i64[0];
     const int rank = a.n[0], rows = a.n[1], max_width = a.n[2], target_nodes = a.n[3];
     const float out_mult = a.f[0], softcap = a.f[1], tree_temp = a.f[2], depth_decay = a.f[3];
 
-    const bool use_tree = (rows >= 2 && rows <= 7 && target_nodes >= 2 && tree_temp > 0.0f && max_width >= 2);
+    const float draw_temp = draw_meta ? as_type<float>(draw_meta[0]) : 0.0f;
+    const bool use_tree = (rows >= 2 && rows <= 7 && target_nodes >= 2 && tree_temp > 0.0f && max_width >= 2 && draw_temp <= 0.0f);
 
     if (!use_tree) {
         const int lin_rows = clamp(min(rows, max(0, target_nodes - 1)), 0, 7);
@@ -3045,7 +3134,11 @@ kernel void df2_select_tree16_kernel(constant Df2Args& a [[buffer(0)]], uint tid
                 }
                 float z = 0.0f;
                 for (int j = 0; j < kTopK; ++j) z += (sc[j] == -INFINITY) ? 0.0f : exp(sc[j] - bv);
-                const int tk = tok[i * kTopK + bj];
+                int pick = bj;
+                if (draw_temp > 0.0f) {
+                    pick = df2_stochastic_pick(i, bj, bv, draw_temp, sc, tok, draw_meta, out_q_ids, out_q_p);
+                }
+                const int tk = tok[i * kTopK + pick];
                 out_tok[i] = tk;
                 out_prob[i] = z > 0.0f ? (1.0f / z) : 0.0f;
                 if (i + 1 < 16) raw_tok[i + 1] = (tk >= 0 && long(tk) < vocab_size) ? tk : 0;

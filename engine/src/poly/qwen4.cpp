@@ -13346,7 +13346,8 @@ bool Qwen4::df2_needs_seed() const {
 bool Qwen4::can_fuse_draft() const {
 #if defined(STRATA_GPU_METAL)
     if (!metal_df2_fuse_next_enabled() || !df2_ || !df2_->has_device_embed() ||
-        win_tree_verify_ || win_tree16_verify_ || df2_->tree16_mode())
+        win_tree_verify_ || win_tree16_verify_ || df2_->tree16_mode() ||
+        !(dflash2_draw_context().temperature <= 0.0f))
         return false;
     if (bell_ || in_read_ || df2_ring_dirty_ || df2_row_off_ != 0 || df2_in_replay_) return false;
     if (df2_multi_on_) return false;   // multi-slot uses per-slot rings via draft_slots()

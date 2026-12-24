@@ -516,6 +516,14 @@ if(STRATA_METAL_POLY)
     set_tests_properties(poly_tree16_verify_parity PROPERTIES
       LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120)
   endif()
+  add_executable(poly_df2_draw_context_parity poly_tests/df2_draw_context_parity.cpp)
+  target_include_directories(poly_df2_draw_context_parity PRIVATE ${S}/poly)
+  target_link_libraries(poly_df2_draw_context_parity PRIVATE strata_poly_metal_kernels)
+  if(BUILD_TESTING)
+    add_test(NAME poly_df2_draw_context_parity COMMAND poly_df2_draw_context_parity)
+    set_tests_properties(poly_df2_draw_context_parity PROPERTIES
+      LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120)
+  endif()
   add_executable(poly_gdn_l24_parta_parity poly_tests/gdn_l24_parta_parity.cpp)
   target_include_directories(poly_gdn_l24_parta_parity PRIVATE ${S}/poly ${_strata_ggml_root}/ggml/include)
   target_compile_definitions(poly_gdn_l24_parta_parity PRIVATE
