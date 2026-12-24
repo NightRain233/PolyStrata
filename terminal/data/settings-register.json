@@ -6525,7 +6525,7 @@
     },
     {
      "file": "engine/src/poly/dflash2_poly.cu",
-     "line": 5025,
+     "line": 5035,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -14760,7 +14760,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 5155,
+     "line": 5165,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -46489,6 +46489,72 @@
    "status": "opt-in",
    "owner": "poly",
    "note": "Default OFF (0); set =1 to skip non-forced demote_kv() when whole KV fits within kv_stage_resident (with proactive demote on decode overflow) and drain un-lent pending loan cuts back into the expert cache immediately after post-prefill KV trim (engine/src/poly/engine.cpp).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_DENSE_Q8_REQUANT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/dense_tc.cu",
+     "line": 502,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in (=1 enables, default OFF): on-the-fly quantized dense weight (Q4_K/Q5_K/Q6_K/IQ4_XS) -> q8_planes INT8 Tensor Core prefill GEMM in DenseTc on CUDA SM80+ with 0 bytes permanent Decode VRAM (freed in end_read(); engine/src/poly/dense_tc.cu, engine/src/poly/dense_q8_requant.cu)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_DENSE_Q8_REQUANT_MIN_N",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/dense_tc.cu",
+     "line": 515,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "128",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Minimum prefill batch size routed through STRATA_POLY_DENSE_Q8_REQUANT=1 (defaults to STRATA_POLY_DENSE_TC_MIN_N / 128, minimum 32; engine/src/poly/dense_tc.cu)",
    "retire_after": "",
    "retired_in": ""
   },

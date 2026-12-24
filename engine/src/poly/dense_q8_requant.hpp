@@ -1,0 +1,29 @@
+// src/poly/dense_q8_requant.hpp - On-the-fly quantized dense weight -> q8_planes (int8 codes +
+// transposed FP16 scales) requantizer for CUDA SM80+ INT8 Tensor Core prefill GEMM
+// (STRATA_POLY_DENSE_Q8_REQUANT=1, opt-in default OFF).
+//
+// Supported GGML superblock types (256 values/superblock):
+//  - Q4_K   (12): 144 B / 256 vals
+//  - Q5_K   (13): 176 B / 256 vals
+//  - Q6_K   (14): 210 B / 256 vals (2-byte aligned)
+//  - IQ4_XS (23): 136 B / 256 vals (zero-requant exact codebook path)
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+namespace strata::poly::dense_q8_requant {
+
+/// True for GGML quantized types handled by dequant_to_q8_planes(): Q4_K(12), Q5_K(13), Q6_K(14), IQ4_XS(23).
+bool supported_type(int ggml_type) noexcept;
+
+/// Bytes of one row of `cols` values (`cols` a positive multiple of 256), or 0 if unsupported/invalid.
+size_t row_bytes(int ggml_type, int64_t cols) noexcept;
+
+/// Dequantizes/requantizes rows `[row0, row0 + rows)` of `blocks` (`cols` values/row, multiple of 256)
+/// into contiguous `int8_t` codes `[rows][cols]` and transposed zero-padded FP16 scales
+/// `[cols / 32][prefill_q8::scale_plane_ld(rows)]` in a single CUDA launch.
+void dequant_to_q8_planes(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols,
+                          int8_t* codes_out, uint16_t* scales_t_out, void* stream);
+
+}  // namespace strata::poly::dense_q8_requant

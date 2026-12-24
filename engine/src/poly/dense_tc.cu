@@ -3,6 +3,7 @@
 //  - 64x64 Thin Prefill Kernel (STRATA_POLY_THIN_PREFILL, Basalt 81c623d4)
 //  - BF16 Tensor Core cuBLAS GEMM for large dense prefill projections (STRATA_POLY_DENSE_TC)
 #include "dense_tc.hpp"
+#include "dense_q8_requant.hpp"
 #include "prefill_q8_gemm.hpp"
 #include "vram_physical.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
@@ -48,6 +49,7 @@ constexpr size_t kWTileWideBytes    = size_t(32) << 20;   // 32 MiB tile when fr
 inline cudaStream_t cs(void* s) { return static_cast<cudaStream_t>(s); }
 
 std::atomic<int> g_thin_override{-1};
+std::atomic<int> g_q8_requant_override{-1};
 
 int type_block_vals(int t) noexcept {
     switch (t) {
@@ -468,6 +470,7 @@ DenseTc::DenseTc(bool keep_scratch) noexcept {
 
 DenseTc::~DenseTc() {
     kept_ = false;
+    kept_q8_act_bytes_ = 0;
     release();
 }
 
@@ -492,6 +495,36 @@ bool DenseTc::thin_enabled() noexcept {
 }
 
 void DenseTc::thin_override(int mode) noexcept { g_thin_override.store(mode, std::memory_order_relaxed); }
+
+bool DenseTc::q8_requant_enabled() noexcept {
+    const int ov = g_q8_requant_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov > 0;
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_POLY_DENSE_Q8_REQUANT");
+        return v && v[0] == '1' && v[1] == '\0';
+    }();
+    return on;
+}
+
+void DenseTc::q8_requant_override(int mode) noexcept {
+    g_q8_requant_override.store(mode, std::memory_order_relaxed);
+}
+
+int DenseTc::q8_requant_min_rows() noexcept {
+    static const int v = [] {
+        const int def = std::max(32, min_rows());
+        const char* s = std::getenv("STRATA_POLY_DENSE_Q8_REQUANT_MIN_N");
+        if (!s || !*s) return def;
+        const int n = std::atoi(s);
+        return n >= 32 ? n : def;
+    }();
+    return v;
+}
+
+bool DenseTc::is_q8_requant_type(int ggml_type) noexcept {
+    return q8_requant_enabled() && prefill_q8::q8_tc_enabled() &&
+           dense_q8_requant::supported_type(ggml_type);
+}
 
 int DenseTc::min_rows() noexcept {
     static const int v = [] {
@@ -583,6 +616,9 @@ bool DenseTc::supported(int ggml_type, int n_in, int n_out, int n) const noexcep
     if (ggml_type == kTypeBF16_Id) {
         return n >= 32 && n_in >= 256 && n_out >= 32 && (n_in % 8) == 0;
     }
+    if (is_q8_requant_type(ggml_type)) {
+        return n >= q8_requant_min_rows() && n_in >= 256 && n_out >= 32 && (n_in % 256) == 0;
+    }
     if (n < min_rows()) return false;
     // Keep Strata's INT8 Tensor Core kernel (i8m_kernel) for quantized types it already handles;
     // only accelerate quantized dense projections that would otherwise fall back to slower paths.
@@ -643,17 +679,18 @@ bool DenseTc::ensure_w(size_t bytes, void* stream) noexcept {
 
 bool DenseTc::ensure_q8_act(size_t bytes, void* stream) noexcept {
     if (bytes <= q8_act_bytes_ && q8_act_) return true;
+    const size_t need_delta = (bytes > q8_act_bytes_) ? (bytes - q8_act_bytes_) : 0u;
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess ||
+        strata::poly::sizing_free_bytes(free_b) < need_delta + kVramHeadroomBytes) {
+        (void) cudaGetLastError();
+        return false;
+    }
     if (q8_act_) {
         if (stream) cudaStreamSynchronize(cs(stream));
         cudaFree(q8_act_);
         q8_act_ = nullptr;
         q8_act_bytes_ = 0;
-    }
-    size_t free_b = 0, total_b = 0;
-    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess ||
-        strata::poly::sizing_free_bytes(free_b) < bytes + kVramHeadroomBytes) {
-        (void) cudaGetLastError();
-        return false;
     }
     void* p = nullptr;
     if (cudaMalloc(&p, bytes) != cudaSuccess) {
@@ -689,6 +726,78 @@ bool DenseTc::ensure_q8_wscale(size_t bytes, void* stream) noexcept {
     return true;
 }
 
+bool DenseTc::can_alloc_q8_req(size_t w_bytes, size_t sc_bytes) const noexcept {
+    if (w_bytes == 0 || sc_bytes == 0) return false;
+    const bool grow_w = (w_bytes > q8_req_w_bytes_ || !q8_req_w_);
+    const bool grow_sc = (sc_bytes > q8_req_sc_bytes_ || !q8_req_sc_);
+    if (!grow_w && !grow_sc) return true;
+    const size_t cur_reclaim = (grow_w ? q8_req_w_bytes_ : 0u) + (grow_sc ? q8_req_sc_bytes_ : 0u);
+    const size_t new_alloc = (grow_w ? w_bytes : 0u) + (grow_sc ? sc_bytes : 0u);
+    const size_t need_delta = (new_alloc > cur_reclaim) ? (new_alloc - cur_reclaim) : 0u;
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess ||
+        strata::poly::sizing_free_bytes(free_b) < need_delta + kVramHeadroomBytes) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return true;
+}
+
+bool DenseTc::ensure_q8_req(size_t w_bytes, size_t sc_bytes, void* stream) noexcept {
+    if (w_bytes == 0 || sc_bytes == 0) return false;
+    const bool grow_w = (w_bytes > q8_req_w_bytes_ || !q8_req_w_);
+    const bool grow_sc = (sc_bytes > q8_req_sc_bytes_ || !q8_req_sc_);
+    if (!grow_w && !grow_sc) return true;
+    if (!can_alloc_q8_req(w_bytes, sc_bytes)) return false;
+
+    bool synced = false;
+    if ((grow_w && q8_req_w_) || (grow_sc && q8_req_sc_)) {
+        if (stream) cudaStreamSynchronize(cs(stream));
+        synced = true;
+    }
+    if (grow_w && q8_req_w_) {
+        cudaFree(q8_req_w_);
+        q8_req_w_ = nullptr;
+        q8_req_w_bytes_ = 0;
+    }
+    if (grow_sc && q8_req_sc_) {
+        cudaFree(q8_req_sc_);
+        q8_req_sc_ = nullptr;
+        q8_req_sc_bytes_ = 0;
+    }
+    if (grow_w) {
+        void* p = nullptr;
+        if (cudaMalloc(&p, w_bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            if (q8_req_sc_) {
+                if (!synced && stream) cudaStreamSynchronize(cs(stream));
+                cudaFree(q8_req_sc_);
+                q8_req_sc_ = nullptr;
+                q8_req_sc_bytes_ = 0;
+            }
+            return false;
+        }
+        q8_req_w_ = static_cast<int8_t*>(p);
+        q8_req_w_bytes_ = w_bytes;
+    }
+    if (grow_sc) {
+        void* p = nullptr;
+        if (cudaMalloc(&p, sc_bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            if (q8_req_w_) {
+                if (!synced && stream) cudaStreamSynchronize(cs(stream));
+                cudaFree(q8_req_w_);
+                q8_req_w_ = nullptr;
+                q8_req_w_bytes_ = 0;
+            }
+            return false;
+        }
+        q8_req_sc_ = static_cast<uint16_t*>(p);
+        q8_req_sc_bytes_ = sc_bytes;
+    }
+    return true;
+}
+
 void DenseTc::note(int ggml_type, int n_in, int n_out) noexcept {
     if (!keep_ || n_in <= 0 || n_out <= 0) return;
     if (ggml_type == kTypeQ8_0_Id || ggml_type == kTypeQ8Planes_Id) {
@@ -697,6 +806,8 @@ void DenseTc::note(int ggml_type, int n_in, int n_out) noexcept {
         note_q8_sc_ = std::max(note_q8_sc_, prefill_q8::scale_plane_bytes(n_out, n_in));
         return;
     }
+    // Keep note() identical to baseline for q8_requant types so reserve() allocates 0 extra permanent VRAM.
+    if (is_q8_requant_type(ggml_type)) return;
     if (!supported(ggml_type, n_in, n_out, 1 << 20)) return;   // what the BF16 path takes of a large batch
     note_bf16_in_ = std::max(note_bf16_in_, n_in);
     if (ggml_type != kTypeBF16_Id)
@@ -711,7 +822,8 @@ void DenseTc::reserve(int max_rows) noexcept {
     if (note_q8_in_ > 0) {
         ok &= ensure_q8_act(prefill_q8::act_bytes(max_rows, note_q8_in_), nullptr);
         // mul_q8_planes_multi()'s transposed scales: up to kMaxSegments planes, each 16-byte aligned
-        ok &= ensure_q8_wscale((size_t) prefill_q8::kMaxSegments * ((note_q8_sc_ + 15u) & ~size_t(15u)), nullptr);
+        if (note_q8_sc_ > 0)
+            ok &= ensure_q8_wscale((size_t) prefill_q8::kMaxSegments * ((note_q8_sc_ + 15u) & ~size_t(15u)), nullptr);
     }
     if (!ok) {   // allocated in each read then, as without keep_scratch
         release();
@@ -719,13 +831,45 @@ void DenseTc::reserve(int max_rows) noexcept {
         return;
     }
     kept_ = x_bf16_ || w_bf16_ || q8_act_ || q8_wscale_;
+    kept_q8_act_bytes_ = kept_ ? q8_act_bytes_ : 0u;
     if (kept_)
         std::fprintf(stderr, "strata-poly: DenseTc: %.1f MiB of prompt scratch kept\n",
                      (double) (x_bytes_ + w_bytes_ + q8_act_bytes_ + q8_wscale_bytes_) / (1 << 20));
 }
 
 void DenseTc::release() noexcept {
-    if (kept_) return;   // reserve()'s
+    // Requantized weight tiles are ALWAYS temporary prefill scratch (0 bytes permanent Decode VRAM),
+    // even when reserve() kept the small activation/BF16 buffers (kept_ == true).
+    if (q8_req_w_) {
+        cudaFree(q8_req_w_);
+        q8_req_w_ = nullptr;
+        q8_req_w_bytes_ = 0;
+    }
+    if (q8_req_sc_) {
+        cudaFree(q8_req_sc_);
+        q8_req_sc_ = nullptr;
+        q8_req_sc_bytes_ = 0;
+    }
+    if (kept_) {
+        // If q8_act_ grew beyond the baseline reserved size (e.g. wider n_in from q8_requant, or
+        // kept_q8_act_bytes_ == 0 when no native Q8_0 matrices were reserved), release the oversized
+        // buffer and restore only the baseline reservation so net Decode VRAM overhead is strictly 0.
+        if (q8_act_ && q8_act_bytes_ > kept_q8_act_bytes_) {
+            cudaFree(q8_act_);
+            q8_act_ = nullptr;
+            q8_act_bytes_ = 0;
+            if (kept_q8_act_bytes_ > 0) {
+                void* p = nullptr;
+                if (cudaMalloc(&p, kept_q8_act_bytes_) == cudaSuccess) {
+                    q8_act_ = p;
+                    q8_act_bytes_ = kept_q8_act_bytes_;
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
+        }
+        return;   // reserve()'s
+    }
     if (x_bf16_) {
         cudaFree(x_bf16_);
         x_bf16_ = nullptr;
@@ -746,6 +890,43 @@ void DenseTc::release() noexcept {
         q8_wscale_ = nullptr;
         q8_wscale_bytes_ = 0;
     }
+}
+
+bool DenseTc::mul_q8_requant_prepared(int ggml_type, const void* w, float scale,
+                                      int n_in, int n_out, float* y, int n, void* stream) {
+    if (!w || !y || !q8_act_ || n_in <= 0 || n_out <= 0 || n <= 0) return false;
+    const size_t row_codes = static_cast<size_t>(n_in);
+    const size_t full_codes_bytes = static_cast<size_t>(n_out) * row_codes;
+    const size_t target_bytes = std::min(full_codes_bytes, std::max(q8_req_w_bytes_, w_cap_bytes_));
+    const int min_tile = std::min(n_out, 128);
+    int tile_rows = static_cast<int>(target_bytes / row_codes);
+    if (tile_rows >= n_out) {
+        tile_rows = n_out;
+    } else {
+        tile_rows = (tile_rows / 128) * 128;
+        tile_rows = std::max(min_tile, std::min(n_out, tile_rows));
+    }
+
+    for (;;) {
+        const size_t need_w = static_cast<size_t>(tile_rows) * row_codes;
+        const size_t need_sc = prefill_q8::scale_plane_bytes(tile_rows, n_in);
+        if (ensure_q8_req(need_w, need_sc, stream)) break;
+        if (tile_rows <= min_tile) return false;
+        int next_tile = (tile_rows / 2 / 128) * 128;
+        if (next_tile < min_tile) next_tile = min_tile;
+        if (next_tile >= tile_rows) next_tile = min_tile;
+        tile_rows = next_tile;
+    }
+
+    for (int row0 = 0; row0 < n_out; row0 += tile_rows) {
+        const int m = std::min(tile_rows, n_out - row0);
+        dense_q8_requant::dequant_to_q8_planes(ggml_type, w, row0, m, n_in, q8_req_w_, q8_req_sc_, stream);
+        if (!prefill_q8::gemm(q8_req_w_, q8_req_sc_, m, n_in, q8_act_, n, y + row0, n_out,
+                              prefill_q8::Epilogue::Store, stream, scale)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool DenseTc::mul_prepared(void* blas, int ggml_type, const void* w, float scale,
@@ -823,6 +1004,17 @@ bool DenseTc::mul(void* blas, int ggml_type, const void* w, int n_in, int n_out,
         const float sc = 1.0f;
         return mul_q8_planes_multi(&w, &sc, &n_out, &y, 1, n_in, x, n, stream);
     }
+    if (is_q8_requant_type(ggml_type)) {
+        const size_t need_act = prefill_q8::act_bytes(n, n_in);
+        if (!ensure_q8_act(need_act, stream)) return false;
+        const int min_tile = std::min(n_out, 128);
+        if (!can_alloc_q8_req(static_cast<size_t>(min_tile) * static_cast<size_t>(n_in),
+                              prefill_q8::scale_plane_bytes(min_tile, n_in))) {
+            return false;
+        }
+        prefill_q8::quantize_f32(x, n, n_in, n_in, q8_act_, stream);
+        return mul_q8_requant_prepared(ggml_type, w, 1.0f, n_in, n_out, y, n, stream);
+    }
     if (!blas) return false;
     if (ggml_type == kTypeQ8_0_Id && prefill_q8::q8_tc_enabled()) {
         const size_t need_act = prefill_q8::act_bytes(n, n_in);
@@ -876,6 +1068,81 @@ bool DenseTc::mul_pair(void* blas,
         return mul_q8_planes_multi(ws, scs, outs, ys, 2, n_in, x, n, stream);
     }
 
+    const bool req1 = is_q8_requant_type(type1);
+    const bool req2 = is_q8_requant_type(type2);
+    const bool q8_native1 = prefill_q8::q8_tc_enabled() && (type1 == kTypeQ8_0_Id || type1 == kTypeQ8Planes_Id);
+    const bool q8_native2 = prefill_q8::q8_tc_enabled() && (type2 == kTypeQ8_0_Id || type2 == kTypeQ8Planes_Id);
+
+    // Case A: Both matrices use on-the-fly q8_requant. Quantize X once; fuse into 1 segmented launch when both fit.
+    if (req1 && req2) {
+        const size_t need_act = prefill_q8::act_bytes(n, n_in);
+        if (!ensure_q8_act(need_act, stream)) return false;
+
+        const size_t w1_bytes = static_cast<size_t>(n_out1) * static_cast<size_t>(n_in);
+        const size_t w2_bytes = static_cast<size_t>(n_out2) * static_cast<size_t>(n_in);
+        if (w1_bytes + w2_bytes <= w_cap_bytes_) {
+            const size_t w2_off = (w1_bytes + 15u) & ~size_t(15u);
+            const size_t total_w = w2_off + w2_bytes;
+            const size_t sc1_bytes = prefill_q8::scale_plane_bytes(n_out1, n_in);
+            const size_t sc2_off = (sc1_bytes + 15u) & ~size_t(15u);
+            const size_t total_sc = sc2_off + prefill_q8::scale_plane_bytes(n_out2, n_in);
+            if (ensure_q8_req(total_w, total_sc, stream)) {
+                prefill_q8::quantize_f32(x, n, n_in, n_in, q8_act_, stream);
+                int8_t* w2_codes = q8_req_w_ + w2_off;
+                uint16_t* w2_sc = reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(q8_req_sc_) + sc2_off);
+                dense_q8_requant::dequant_to_q8_planes(type1, w1, 0, n_out1, n_in, q8_req_w_, q8_req_sc_, stream);
+                dense_q8_requant::dequant_to_q8_planes(type2, w2, 0, n_out2, n_in, w2_codes, w2_sc, stream);
+                const prefill_q8::Segment segs[2] = {
+                    {q8_req_w_, n_out1, q8_req_sc_, y1, n_out1, scale1},
+                    {w2_codes, n_out2, w2_sc, y2, n_out2, scale2},
+                };
+                return prefill_q8::gemm_segmented(segs, 2, n_in, q8_act_, n, prefill_q8::Epilogue::Store, stream);
+            }
+        }
+
+        const int min_rows = std::max(std::min(n_out1, 128), std::min(n_out2, 128));
+        if (!can_alloc_q8_req(static_cast<size_t>(min_rows) * static_cast<size_t>(n_in),
+                              prefill_q8::scale_plane_bytes(min_rows, n_in))) {
+            return false;
+        }
+        prefill_q8::quantize_f32(x, n, n_in, n_in, q8_act_, stream);
+        if (!mul_q8_requant_prepared(type1, w1, scale1, n_in, n_out1, y1, n, stream)) return false;
+        return mul_q8_requant_prepared(type2, w2, scale2, n_in, n_out2, y2, n, stream);
+    }
+
+    // Case B: Mixed Q8-TC pair (one Q8_0/q8_planes + one q8_requant). Quantize X once and dispatch both with scales.
+    if ((req1 && q8_native2) || (req2 && q8_native1)) {
+        const size_t need_act = prefill_q8::act_bytes(n, n_in);
+        if (!ensure_q8_act(need_act, stream)) return false;
+        if (type1 == kTypeQ8Planes_Id && !ensure_q8_wscale(prefill_q8::scale_plane_bytes(n_out1, n_in), stream))
+            return false;
+        if (type2 == kTypeQ8Planes_Id && !ensure_q8_wscale(prefill_q8::scale_plane_bytes(n_out2, n_in), stream))
+            return false;
+        const int req_n_out = req1 ? n_out1 : n_out2;
+        const int min_r = std::min(req_n_out, 128);
+        if (!can_alloc_q8_req(static_cast<size_t>(min_r) * static_cast<size_t>(n_in),
+                              prefill_q8::scale_plane_bytes(min_r, n_in))) {
+            return false;
+        }
+        prefill_q8::quantize_f32(x, n, n_in, n_in, q8_act_, stream);
+        auto run_q8_native = [&](int ty, const void* w, float sc, int n_out, float* y) -> bool {
+            if (ty == kTypeQ8Planes_Id) {
+                prefill_q8::transpose_scales(prefill_q8::q8_planes_scales(w, n_out, n_in),
+                                             n_out, n_in, q8_wscale_, stream);
+                return prefill_q8::gemm(static_cast<const int8_t*>(w), q8_wscale_, n_out, n_in,
+                                        q8_act_, n, y, n_out, prefill_q8::Epilogue::Store, stream, sc);
+            }
+            return prefill_q8::gemm_q8_0(w, n_out, n_in, q8_act_, n, y, n_out,
+                                         prefill_q8::Epilogue::Store, stream, sc);
+        };
+        if (req1) {
+            if (!mul_q8_requant_prepared(type1, w1, scale1, n_in, n_out1, y1, n, stream)) return false;
+            return run_q8_native(type2, w2, scale2, n_out2, y2);
+        }
+        if (!mul_q8_requant_prepared(type2, w2, scale2, n_in, n_out2, y2, n, stream)) return false;
+        return run_q8_native(type1, w1, scale1, n_out1, y1);
+    }
+
     if (!blas) return false;
 
     // Fused W8A8 Q8_0 pair: quantize X once, run both matrices in a single segmented INT8 TC GEMM launch.
@@ -890,9 +1157,24 @@ bool DenseTc::mul_pair(void* blas,
         return prefill_q8::gemm_q8_0_segmented(segs, 2, n_in, q8_act_, n, prefill_q8::Epilogue::Store, stream);
     }
 
-    // Mixed Q8_0 / q8_planes + non-Q8 pair: run each via its optimal path (fallback cleanly if scaled).
-    if (type1 == kTypeQ8_0_Id || type2 == kTypeQ8_0_Id || type1 == kTypeQ8Planes_Id || type2 == kTypeQ8Planes_Id) {
+    // Case C: Mixed Q8-TC + non-Q8 pair: run each via its optimal path (fallback cleanly if scaled).
+    if (type1 == kTypeQ8_0_Id || type2 == kTypeQ8_0_Id ||
+        type1 == kTypeQ8Planes_Id || type2 == kTypeQ8Planes_Id || req1 || req2) {
         if (scale1 != 1.0f || scale2 != 1.0f) return false;
+        if (req1) {
+            const int min_r = std::min(n_out1, 128);
+            if (!can_alloc_q8_req(static_cast<size_t>(min_r) * static_cast<size_t>(n_in),
+                                  prefill_q8::scale_plane_bytes(min_r, n_in))) {
+                return false;
+            }
+        }
+        if (req2) {
+            const int min_r = std::min(n_out2, 128);
+            if (!can_alloc_q8_req(static_cast<size_t>(min_r) * static_cast<size_t>(n_in),
+                                  prefill_q8::scale_plane_bytes(min_r, n_in))) {
+                return false;
+            }
+        }
         if (!mul(blas, type1, w1, n_in, n_out1, x, y1, n, stream)) return false;
         return mul(blas, type2, w2, n_in, n_out2, x, y2, n, stream);
     }
