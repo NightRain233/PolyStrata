@@ -19768,8 +19768,7 @@ void Qwen4::save_slots(int il, int pass, int64_t pos, uint8_t* dst) {
     if (B.has_ple && B.ple_hist && pass <= 0) {
         const size_t ple_n = size_t(ple_hist_len_) * (size_t) hc_dim_;
         const size_t ple_off = gdn_state_bf16_ ? ple_logical_off_ : (size_t) (B.ple_hist - state_);
-        ck(cudaMemcpyAsync(dst + ple_off * sizeof(float), B.ple_hist, ple_n * sizeof(float),
-                           cudaMemcpyDeviceToHost, cs(st_)), "save ple_hist");
+        save_d2h(dst + ple_off * sizeof(float), B.ple_hist, ple_n * sizeof(float), "save ple_hist");
         const int n_prev = ple_ngram_ - 1;
         int32_t prev[8];
         const auto& rg = ple_ring_[(size_t) bound_];
@@ -19785,14 +19784,11 @@ void Qwen4::save_slots(int il, int pass, int64_t pos, uint8_t* dst) {
             if (gdn_state_bf16_) {
                 const size_t past_n = size_t(3) * conv_dim_;
                 const size_t s_n = size_t(v_heads_) * s_dim_ * s_dim_;
-                ck(cudaMemcpyAsync(dst + S.logical_past_off * sizeof(float), S.past, past_n * sizeof(float),
-                                   cudaMemcpyDeviceToHost, cs(st_)), "save gdn past");
-                ck(cudaMemcpyAsync(dst + S.logical_s_off * sizeof(float), S.s, s_n * sizeof(uint16_t),
-                                   cudaMemcpyDeviceToHost, cs(st_)), "save gdn state bf16");
+                save_d2h(dst + S.logical_past_off * sizeof(float), S.past, past_n * sizeof(float), "save gdn past");
+                save_d2h(dst + S.logical_s_off * sizeof(float), S.s, s_n * sizeof(uint16_t), "save gdn state bf16");
             } else {
                 const size_t n = size_t(3) * conv_dim_ + size_t(v_heads_) * s_dim_ * s_dim_;
-                ck(cudaMemcpyAsync(dst + (size_t) (S.past - state_) * sizeof(float), S.past, n * sizeof(float),
-                                   cudaMemcpyDeviceToHost, cs(st_)), "save gdn state");
+                save_d2h(dst + (size_t) (S.past - state_) * sizeof(float), S.past, n * sizeof(float), "save gdn state");
             }
         }
         if (!B.gdn && B.idx_block > 0 && S.idx_raw_ring) {
@@ -19804,8 +19800,8 @@ void Qwen4::save_slots(int il, int pass, int64_t pos, uint8_t* dst) {
             for (int k = 0; k < tail; ++k) {
                 const int64_t pt = pos - tail + k;
                 const int slot = (int) (pt & (kIdxRawRing - 1));
-                ck(cudaMemcpyAsync(edst + (size_t) k * row_b, S.idx_raw_ring + (size_t) slot * idx_dim_, row_b,
-                                   cudaMemcpyDeviceToHost, cs(st_)), "save idx raw tail");
+                save_d2h(edst + (size_t) k * row_b, S.idx_raw_ring + (size_t) slot * idx_dim_, row_b,
+                         "save idx raw tail");
             }
             if (compact && pos >= B.idx_block) {
                 const int64_t b_last = pos / B.idx_block - 1;
@@ -19825,8 +19821,8 @@ void Qwen4::save_slots(int il, int pass, int64_t pos, uint8_t* dst) {
                     b_src = S.idx_pool + (size_t) b_last * idx_dim_;
                 }
                 if (b_src) {
-                    ck(cudaMemcpyAsync(edst + (size_t) (B.idx_block - 1) * row_b, b_src, row_b,
-                                       cudaMemcpyDeviceToHost, cs(st_)), "save compact idx tail block");
+                    save_d2h(edst + (size_t) (B.idx_block - 1) * row_b, b_src, row_b,
+                             "save compact idx tail block");
                 }
             }
         }

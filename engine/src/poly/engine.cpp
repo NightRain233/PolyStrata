@@ -1894,6 +1894,16 @@ Engine::~Engine() {
         if (e) cudaEventDestroy((cudaEvent_t) e);
         e = nullptr;
     }
+#if !defined(STRATA_USE_HIP)
+    for (void*& e : ev_save_d2d_) {
+        if (e) cudaEventDestroy((cudaEvent_t) e);
+        e = nullptr;
+    }
+    for (void*& e : ev_save_d2h_) {
+        if (e) cudaEventDestroy((cudaEvent_t) e);
+        e = nullptr;
+    }
+#endif
 #endif
     for (const Ahead& g : ahead_) {
         for (void* e : {g.up, g.read})
@@ -1908,6 +1918,12 @@ Engine::~Engine() {
     blas_destroy(blas_);
     if (side_st_) cudaStreamDestroy(cs(side_st_));
     if (swap_st_) cudaStreamDestroy(cs(swap_st_));
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    if (save_st_) {
+        cudaStreamDestroy(cs(save_st_));
+        save_st_ = nullptr;
+    }
+#endif
     if (up_) cudaStreamDestroy(cs(up_));
     if (rs_) cudaStreamDestroy(cs(rs_));
     if (st_) cudaStreamDestroy(cs(st_));
@@ -2294,6 +2310,20 @@ void Engine::h2d(void* dst, const void* src, size_t bytes) {
 
 void Engine::zero_vram(void* dst, size_t bytes) {
     ck(cudaMemsetAsync(dst, 0, bytes, cs(st_)), "zeroing VRAM");
+}
+
+void Engine::save_d2h(void* host_dst, const void* dev_src, size_t bytes, const char* what) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    if (save_snap_active_ && save_snap_cur_ && bytes > 0u) {
+        size_t off = 0u;
+        if (cuda_agg_defer_save_try_reserve(save_snap_off_, save_snap_slot_bytes_, bytes, off)) {
+            ck(cudaMemcpyAsync(save_snap_cur_ + off, dev_src, bytes, cudaMemcpyDeviceToDevice, cs(st_)), what);
+            save_snap_pending_.push_back({host_dst, off, bytes});
+            return;
+        }
+    }
+#endif
+    ck(cudaMemcpyAsync(host_dst, dev_src, bytes, cudaMemcpyDeviceToHost, cs(st_)), what);
 }
 
 // A container whose memory is not much more than the model's files.  The file cache cannot hold them beside
@@ -13288,6 +13318,9 @@ void Engine::end_read(bool allow_refill) {
                 if (up_) ck(cudaStreamSynchronize(cs(up_)), "cuda_moe_agg");
                 if (rs_) ck(cudaStreamSynchronize(cs(rs_)), "cuda_moe_agg");
                 if (swap_st_) ck(cudaStreamSynchronize(cs(swap_st_)), "cuda_moe_agg");
+#if !defined(STRATA_USE_HIP)
+                if (save_st_) ck(cudaStreamSynchronize(cs(save_st_)), "cuda_moe_agg");
+#endif
                 sync_st("cuda_moe_agg");
                 vmm_unmap(cuda_agg_map_, 0);
                 cuda_agg_lent_ = false;
@@ -28440,6 +28473,17 @@ void Engine::clear_cuda_agg_dev_ptrs() noexcept {
     cuda_agg_d_ids_ = nullptr;
     cuda_agg_d_wts_ = nullptr;
     cuda_agg_d_tab_ = nullptr;
+#if !defined(STRATA_USE_HIP)
+    save_snap_buf_ = nullptr;
+    save_snap_cur_ = nullptr;
+    save_snap_slot_bytes_ = 0u;
+    save_snap_off_ = 0u;
+    save_snap_slots_ = 0;
+    save_snap_active_ = false;
+    for (bool& b : save_snap_busy_) b = false;
+    save_snap_turn_ = 0;
+    save_snap_pending_.clear();
+#endif
 }
 
 bool Engine::cuda_agg_take(size_t bytes, size_t most) {
@@ -28458,6 +28502,9 @@ bool Engine::cuda_agg_take(size_t bytes, size_t most) {
     }
     finish_async_loan_return(true);
     if (up_) ck(cudaStreamSynchronize(cs(up_)), "cuda_moe_agg");
+#if !defined(STRATA_USE_HIP)
+    if (save_st_) ck(cudaStreamSynchronize(cs(save_st_)), "cuda_moe_agg");
+#endif
     sync_st("cuda_moe_agg");
     const size_t want = up_to(bytes, pool_on_ ? pg_ : grain_) - cuda_agg_map_.mapped;
     size_t free_b = 0, total_b = 0;
@@ -28504,6 +28551,9 @@ void Engine::cuda_agg_give() {
         if (up_) ck(cudaStreamSynchronize(cs(up_)), "cuda_moe_agg");
         if (rs_) ck(cudaStreamSynchronize(cs(rs_)), "cuda_moe_agg");
         if (swap_st_) ck(cudaStreamSynchronize(cs(swap_st_)), "cuda_moe_agg");
+#if !defined(STRATA_USE_HIP)
+        if (save_st_) ck(cudaStreamSynchronize(cs(save_st_)), "cuda_moe_agg");
+#endif
         sync_st("cuda_moe_agg");
         vmm_unmap(cuda_agg_map_, 0);
         cuda_agg_lent_ = false;
@@ -28529,7 +28579,7 @@ void Engine::cuda_agg_give() {
 
 bool Engine::ensure_cuda_agg_buffers(int max_win_rows, int tail_floats, bool single_window, int max_win_packs,
                                      size_t part_floats, int rr_cap, bool win_outer, bool need_xn_buf,
-                                     int64_t dx_cap) {
+                                     int64_t dx_cap, bool want_save_snap) {
     const size_t xq_bytes = Mmq::q8_bytes(max_win_rows, n_embd_);
     const CudaAggVramLayout lay = compute_cuda_agg_vram_layout(
         max_win_rows, n_embd_, tail_floats, n_used_, n_expert_, rr_cap, (size_t) Mmq::kIdsTail, xq_bytes,
@@ -28548,9 +28598,34 @@ bool Engine::ensure_cuda_agg_buffers(int max_win_rows, int tail_floats, bool sin
         most_win_lo, n_embd_, tail_floats, n_used_, n_expert_, rr_cap, (size_t) Mmq::kIdsTail,
         Mmq::q8_bytes(most_win_lo, n_embd_), /*single_window=*/false, kCudaAggRingSlots, part_floats,
         /*win_outer=*/false, /*need_xn_buf=*/false);
-    if (!cuda_agg_take(lay.total_bytes, std::max({lay.total_bytes, most_lay_wo.total_bytes, most_lay_lo.total_bytes}))) {
+    const size_t base_most = std::max({lay.total_bytes, most_lay_wo.total_bytes, most_lay_lo.total_bytes});
+#if !defined(STRATA_USE_HIP)
+    const bool defer_save_opt = cuda_agg_defer_save_enabled();
+    const size_t snap_reserve = defer_save_opt ? kCudaAggSaveSnapTotalBytes : 0u;
+    const size_t most_bytes = base_most + snap_reserve;
+    int alloc_snap_slots = 0;
+    if (defer_save_opt && want_save_snap) {
+        if (cuda_agg_take(lay.total_bytes + kCudaAggSaveSnapTotalBytes, most_bytes)) {
+            alloc_snap_slots = kCudaAggSaveSnapSlots;
+        } else if (cuda_agg_take(lay.total_bytes + kCudaAggSaveSnapFallbackBytes,
+                                 base_most + kCudaAggSaveSnapFallbackBytes)) {
+            alloc_snap_slots = kCudaAggSaveSnapFallbackSlots;
+        } else if (!cuda_agg_take(lay.total_bytes, base_most)) {
+            return false;
+        }
+    } else {
+        if (!cuda_agg_take(lay.total_bytes, most_bytes)) {
+            if (snap_reserve == 0u || !cuda_agg_take(lay.total_bytes, base_most)) {
+                return false;
+            }
+        }
+    }
+#else
+    (void) want_save_snap;
+    if (!cuda_agg_take(lay.total_bytes, base_most)) {
         return false;
     }
+#endif
     uint8_t* const base = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(cuda_agg_map_.base));
     cuda_agg_layout_ = lay;
     cuda_agg_r_ = lay.bytes_r > 0 ? reinterpret_cast<float*>(base + lay.off_r) : nullptr;
@@ -28561,6 +28636,16 @@ bool Engine::ensure_cuda_agg_buffers(int max_win_rows, int tail_floats, bool sin
     cuda_agg_d_ids_ = reinterpret_cast<int32_t*>(base + lay.off_d_ids);
     cuda_agg_d_wts_ = reinterpret_cast<float*>(base + lay.off_d_wts);
     cuda_agg_d_tab_ = base + lay.off_d_tab;
+#if !defined(STRATA_USE_HIP)
+    const bool have_snap = (alloc_snap_slots > 0);
+    save_snap_buf_ = have_snap ? (base + lay.total_bytes) : nullptr;
+    save_snap_slot_bytes_ = have_snap ? kCudaAggSaveSnapSlotBytes : 0u;
+    save_snap_slots_ = alloc_snap_slots;
+    save_snap_cur_ = nullptr;
+    save_snap_off_ = 0u;
+    save_snap_active_ = false;
+    save_snap_pending_.clear();
+#endif
 
     try {
         if (cuda_agg_h_rows_ < max_win_rows) {
@@ -28598,6 +28683,17 @@ bool Engine::ensure_cuda_agg_buffers(int max_win_rows, int tail_floats, bool sin
         for (void*& e : ev_agg_in_) ensure_ev(e);
         for (void*& e : ev_agg_out_) ensure_ev(e);
         for (void*& e : ev_agg_tab_) ensure_ev(e);
+#if !defined(STRATA_USE_HIP)
+        if (have_snap) {
+            if (!save_st_) {
+                cudaStream_t s = nullptr;
+                ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "defer save stream");
+                save_st_ = s;
+            }
+            for (void*& e : ev_save_d2d_) ensure_ev(e);
+            for (void*& e : ev_save_d2h_) ensure_ev(e);
+        }
+#endif
     } catch (...) {
         cuda_agg_give();
         throw;
@@ -34742,12 +34838,18 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         if (!all_cached() && !stage_) {
             cuda_agg_ok = false;
         } else {
+            const bool any_mark_state = [&]() {
+                for (int m = 0; m < n_marks; ++m) {
+                    if (marks[m].state) return true;
+                }
+                return false;
+            }();
             const auto try_alloc_agg = [&]() -> bool {
                 const bool single_win = (cuda_agg_wins.size() == 1);
                 const bool need_xn = want_win_outer && ((int64_t) cuda_agg_max_win > cuda_agg_dx_cap);
                 return ensure_cuda_agg_buffers(cuda_agg_max_win, cuda_agg_tail_floats, single_win,
                                                cuda_agg_max_win_packs, part, cuda_agg_rr_cap, want_win_outer,
-                                               need_xn, cuda_agg_dx_cap);
+                                               need_xn, cuda_agg_dx_cap, any_mark_state);
             };
             if (!try_alloc_agg()) {
                 if (want_win_outer) {
@@ -35058,6 +35160,54 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
         if (cuda_agg_ok) {
             cuda_agg_tab_seq_ = 0;
+#if !defined(STRATA_USE_HIP)
+            save_snap_turn_ = 0;
+            struct DeferSaveFlushGuard {
+                Engine& e;
+                bool used = false;
+                void flush(bool sync_stream = false) {
+                    e.save_snap_active_ = false;
+                    e.save_snap_cur_ = nullptr;
+                    e.save_snap_off_ = 0u;
+                    e.save_snap_pending_.clear();
+                    for (int s = 0; s < kCudaAggSaveSnapSlots; ++s) {
+                        if (e.save_snap_busy_[s]) {
+                            e.save_snap_busy_[s] = false;
+                            if (e.ev_save_d2h_[s]) {
+                                ck(cudaEventSynchronize((cudaEvent_t) e.ev_save_d2h_[s]), "defer save flush");
+                            }
+                        }
+                    }
+                    if (sync_stream && used && e.save_st_) {
+                        ck(cudaStreamSynchronize(cs(e.save_st_)), "defer save stream flush");
+                    }
+                    used = false;
+                }
+                void flush_nothrow() noexcept {
+                    e.save_snap_active_ = false;
+                    e.save_snap_cur_ = nullptr;
+                    e.save_snap_off_ = 0u;
+                    e.save_snap_pending_.clear();
+                    for (int s = 0; s < kCudaAggSaveSnapSlots; ++s) {
+                        if (e.save_snap_busy_[s]) {
+                            e.save_snap_busy_[s] = false;
+                            if (e.ev_save_d2h_[s]) {
+                                if (cudaEventSynchronize((cudaEvent_t) e.ev_save_d2h_[s]) != cudaSuccess) {
+                                    cudaGetLastError();
+                                }
+                            }
+                        }
+                    }
+                    if (used && e.save_st_) {
+                        if (cudaStreamSynchronize(cs(e.save_st_)) != cudaSuccess) {
+                            cudaGetLastError();
+                        }
+                    }
+                    used = false;
+                }
+                ~DeferSaveFlushGuard() { flush_nothrow(); }
+            } defer_save_flush{*this};
+#endif
             struct AggDeferredGuard {
                 Engine& e;
                 ~AggDeferredGuard() { e.agg_set_deferred_tail(false, nullptr); }
@@ -35201,7 +35351,52 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                     }
                     if (uint8_t* state = call.mark >= 0 ? marks[call.mark].state : nullptr) {
                         uint8_t* const to = staged[(size_t) call.mark] ? staged[(size_t) call.mark] : state;
+#if !defined(STRATA_USE_HIP)
+                        // Only defer D2H onto save_st_ when destination is pinned (h_state_ / h_marks_); pageable host
+                        // memory makes cudaMemcpyAsync(..., save_st_) synchronously block the calling CPU thread.
+                        const bool dst_pinned = (staged[(size_t) call.mark] != nullptr);
+                        if (dst_pinned && save_snap_buf_ != nullptr && save_snap_slots_ > 0 && save_st_ != nullptr) {
+                            const int slot = save_snap_turn_ % save_snap_slots_;
+                            if (save_snap_busy_[slot]) {
+                                ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_save_d2h_[slot], 0),
+                                   "defer save reuse");
+                            }
+                            save_snap_cur_ = save_snap_buf_ + (size_t) slot * save_snap_slot_bytes_;
+                            save_snap_off_ = 0u;
+                            save_snap_pending_.clear();
+                            save_snap_active_ = true;
+                            struct SaveSnapScope {
+                                Engine& e;
+                                ~SaveSnapScope() {
+                                    e.save_snap_active_ = false;
+                                    e.save_snap_cur_ = nullptr;
+                                    e.save_snap_off_ = 0u;
+                                }
+                            } snap_scope{*this};
+                            save_layer(il, pos_ + call.m, to);
+                            save_snap_active_ = false;
+                            if (!save_snap_pending_.empty()) {
+                                defer_save_flush.used = true;
+                                ck(cudaEventRecord((cudaEvent_t) ev_save_d2d_[slot], cs(st_)), "defer save d2d");
+                                ck(cudaStreamWaitEvent(cs(save_st_), (cudaEvent_t) ev_save_d2d_[slot], 0),
+                                   "defer save wait d2d");
+                                for (const PendingSaveD2h& c : save_snap_pending_) {
+                                    ck(cudaMemcpyAsync(c.host_dst, save_snap_cur_ + c.snap_off, c.bytes,
+                                                       cudaMemcpyDeviceToHost, cs(save_st_)),
+                                       "defer save d2h");
+                                }
+                                ck(cudaEventRecord((cudaEvent_t) ev_save_d2h_[slot], cs(save_st_)),
+                                   "defer save d2h done");
+                                save_snap_busy_[slot] = true;
+                                ++save_snap_turn_;
+                            }
+                            save_snap_pending_.clear();
+                        } else {
+                            save_layer(il, pos_ + call.m, to);
+                        }
+#else
                         save_layer(il, pos_ + call.m, to);
+#endif
                     }
                     if (cuda_agg_tail_floats > 0) {
                         float* const tail_src = agg_tail_state_ptr();
@@ -35440,6 +35635,9 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                         const int cur_step = wi * turns + k;
                         if (turn && cur_step > 0 && !(*turn)(cur_step, total_steps)) {
                             agg_set_deferred_tail(false, nullptr);
+#if !defined(STRATA_USE_HIP)
+                            defer_save_flush.flush(/*sync_stream=*/true);
+#endif
                             if (up_) ck(cudaStreamSynchronize(cs(up_)), "read");
                             sync_st("read");
                             shared_ahead_ = false;
@@ -35474,6 +35672,9 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                     prev_deferred = false;
                     agg_set_deferred_tail(false, nullptr);
                     if (wi + 1 < n_wins) {
+#if !defined(STRATA_USE_HIP)
+                        defer_save_flush.flush();
+#endif
                         if (up_) ck(cudaStreamSynchronize(cs(up_)), "read");
                         sync_st("read");
                     }
@@ -35520,6 +35721,9 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 for (int k = 0; k < turns; ++k) {
                     const int il = lo_ + k;
                     if (turn && k > 0 && !(*turn)(k, turns)) {
+#if !defined(STRATA_USE_HIP)
+                        defer_save_flush.flush(/*sync_stream=*/true);
+#endif
                         ck(cudaStreamSynchronize(cs(rs_)), "read");
                         if (up_) ck(cudaStreamSynchronize(cs(up_)), "read");
                         sync_st("read");
@@ -35596,6 +35800,9 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
 #endif
                 }
             }
+#if !defined(STRATA_USE_HIP)
+            defer_save_flush.flush();
+#endif
         } else
 #endif
 #if defined(STRATA_GPU_METAL)
@@ -35989,6 +36196,9 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         if (cuda_agg_ok) {
             if (rs_) cudaStreamSynchronize(cs(rs_));
             if (up_) cudaStreamSynchronize(cs(up_));
+#if !defined(STRATA_USE_HIP)
+            if (save_st_) cudaStreamSynchronize(cs(save_st_));
+#endif
             if (st_) cudaStreamSynchronize(cs(st_));
         } else {
             if (host && !uma_res) cudaStreamSynchronize(cs(rs_));
