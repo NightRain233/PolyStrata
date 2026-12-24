@@ -16,6 +16,7 @@
 
 #include "checkpoint_dtype.hpp"
 #include "cpu_experts.hpp"
+#include "gpu_topk.hpp"
 #include "host_res_alloc.hpp"
 #include "metal_balanced_budget.hpp"
 #if defined(STRATA_GPU_METAL)
@@ -836,6 +837,15 @@ public:
             eval_picks_keep_logits_ = keep_logits;
         }
     }
+    /// Opt-in CUDA GPU exact top-64 logits selection fast path (STRATA_POLY_GPU_TOPK=1, default OFF).
+    /// Leaves compact TopKRow structs in pinned host memory in place of full-vocab FP32 D2H, with
+    /// transparent single-row fallback via logits_of_topk() / logits_topk().
+    void step_topk();
+    void eval_topk();
+    const TopKRow* topk_of(int i) const;
+    const TopKRow* topk() const;
+    const float* logits_of_topk(int i) const;
+    const float* logits_topk() const;
     void keep(int n, const PolyCommitPath* path = nullptr);
 
     /// Opt-in AIMD burst lookup verification (STRATA_POLY_LOOKUP_AIMD=1): verifies up to `max_burst_window()`
@@ -2272,7 +2282,7 @@ protected:
     void start_swaps();
     void plan_ahead(Layer& L, int il);
     void run(const int32_t* tokens, int n);
-    bool try_eval_full_graph(const int32_t* tokens, bool picks, bool keep_logits);
+    bool try_eval_full_graph(const int32_t* tokens, bool picks, bool keep_logits, bool topk = false);
     bool try_window_full_graph(const int32_t* tokens, int t, bool picks, bool want_fuse, const PolyTreeSpec* tree,
                                bool keep_logits, const PolyTreeSpec16* tree16 = nullptr);
     bool pick_way(int t);
@@ -3002,6 +3012,7 @@ protected:
     void* tail_ = nullptr;        ///< one token's launches from the last layer to the logits, recorded
     void* tail_picks_ = nullptr;  ///< the same, the most likely token in place of the logits (eval_picks())
     void* tail_picks_logits_ = nullptr;   ///< eval_picks(true): materializes logits_ alongside GPU argmax
+    void* tail_topk_ = nullptr;           ///< eval_topk(): GPU exact top-64 in place of full logits D2H
     // A recorded launch cannot be given the position as an argument: it reads it here when it runs.  eval() writes
     // the token's place in the sequence and its rotary position before it replays the layers.
     long long* at_ = nullptr;     ///< on the card: {pos(), turn(pos())}, and the same for a window's later tokens
@@ -3165,6 +3176,7 @@ protected:
         void* tail = nullptr;
         void* tail_picks = nullptr;
         void* tail_picks_logits = nullptr;
+        void* tail_topk = nullptr;
         // A sequence's own fp16 twin of its int8 caches (Gemma 4's --kv int8), and the halves of it that have
         // VRAM behind them.  The twin is a sequence's: a batch gives every row its own sequence, and the twin is
         // where that sequence's prompt batch reads, so the twin belongs with the sequence's other members.
@@ -3266,6 +3278,11 @@ protected:
     bool step_picks_ = false, picks_ = false;            ///< asked for the next step(); what the last one left
     bool eval_picks_ = false;                            ///< asked for the next eval()
     bool step_picks_keep_logits_ = false, eval_picks_keep_logits_ = false, picks_has_logits_ = false;
+    void* d_topk_part_ = nullptr;                         ///< gpu_topk_rows() stage-1 scratch (allocated only when enabled)
+    TopKRow *d_topk_ = nullptr, *h_topk_ = nullptr;       ///< step_topk() / eval_topk() device & pinned host rows
+    int d_topk_rows_ = 0;                                 ///< allocated rows in d_topk_ / h_topk_
+    bool step_topk_ = false, eval_topk_ = false;          ///< requested for next step*() / eval() / window()
+    bool topk_active_ = false, eval_topk_active_ = false; ///< what the last step*()/window() or eval() left in h_topk_
     virtual void draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out,
                                float* out_h = nullptr);
     std::vector<int> step_seqs_, step_rows_, step_snap_idx_;   ///< the sequences of the step, row counts, and snap slots
