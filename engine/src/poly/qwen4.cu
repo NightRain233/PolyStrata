@@ -12512,7 +12512,7 @@ void q4_gdn_decode_fused_seqs(const float* qkv_gate, const float* beta_alpha, co
                               float eps, void* stream) {
     if (total_rows <= 0 || segs.n_segs <= 0) return;
     if (s_dim != 128 || segs.n_segs > Q4GdnSegs::kMax)
-        throw std::invalid_argument("q4_gdn_decode_fused_seqs: requires s_dim == 128 and n_segs <= 32");
+        throw std::invalid_argument("q4_gdn_decode_fused_seqs: requires s_dim == 128 and n_segs <= 64");
     const int conv_heads = 2 * k_heads + v_heads;
     const int conv_dim = conv_heads * s_dim;
 
@@ -12852,7 +12852,7 @@ void q4_gdn_decode_fused_seqs_ro(const float* qkv_gate, const float* beta_alpha,
                                  float eps, void* stream) {
     if (total_rows <= 0 || segs.n_segs <= 0) return;
     if (s_dim != 128 || segs.n_segs > Q4GdnSegs::kMax)
-        throw std::invalid_argument("q4_gdn_decode_fused_seqs_ro: requires s_dim == 128 and n_segs <= 32");
+        throw std::invalid_argument("q4_gdn_decode_fused_seqs_ro: requires s_dim == 128 and n_segs <= 64");
     const int conv_heads = 2 * k_heads + v_heads;
     const int conv_dim = conv_heads * s_dim;
 
@@ -15192,5 +15192,162 @@ bool q4_hip_hc_mix_fused(int combine_mode,
     return true;
 }
 #endif
+
+namespace {
+
+__constant__ int8_t kQ4EmbIq4Nl[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+};
+
+__device__ __forceinline__ void q4_emb_k4_scale_min(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
+    if (j < 4) {
+        d = q[j] & 63u;
+        m = q[j + 4] & 63u;
+    } else {
+        d = (q[j + 4] & 0x0Fu) | ((q[j - 4] >> 6) << 4);
+        m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
+    }
+}
+
+__global__ void q4_embed_gather_kernel(const uint8_t* __restrict__ tok_embd, uint32_t tok_type,
+                                       size_t row_bytes, uint64_t n_vocab,
+                                       const int32_t* __restrict__ d_tokens, float* __restrict__ out,
+                                       int n_embd, int streams, float scale) {
+    pdl_trigger();
+    pdl_wait();
+    const int r = (int) blockIdx.y;
+    const int i = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
+    if (i >= n_embd) return;
+
+    const int32_t tok_i = d_tokens[r];
+    float v = 0.0f;
+    if (tok_i >= 0 && (uint64_t) tok_i < n_vocab) {
+        const uint8_t* row = tok_embd + (size_t) (uint64_t) tok_i * row_bytes;
+        if (tok_type == 0u) {
+            v = reinterpret_cast<const float*>(row)[i];
+        } else if (tok_type == 1u) {
+            v = __half2float(reinterpret_cast<const __half*>(row)[i]);
+        } else if (tok_type == 30u) {
+            v = __uint_as_float((uint32_t) reinterpret_cast<const uint16_t*>(row)[i] << 16);
+        } else if (tok_type == 2u) {
+            const uint8_t* blk = row + (size_t) (i >> 5) * 18u;
+            const float d = __half2float(__ushort_as_half((uint16_t) blk[0] | ((uint16_t) blk[1] << 8)));
+            const int j = i & 31;
+            const uint8_t b = blk[2 + (j & 15)];
+            const int q = (j < 16) ? (b & 15) : (b >> 4);
+            v = (float) (q - 8) * d;
+        } else if (tok_type == 6u) {
+            const uint8_t* blk = row + (size_t) (i >> 5) * 22u;
+            const float d = __half2float(__ushort_as_half((uint16_t) blk[0] | ((uint16_t) blk[1] << 8)));
+            const uint32_t qh = (uint32_t) blk[2] | ((uint32_t) blk[3] << 8) | ((uint32_t) blk[4] << 16) |
+                                ((uint32_t) blk[5] << 24);
+            const int j = i & 31, jl = j & 15;
+            const uint8_t b = blk[6 + jl];
+            const int lo4 = (j < 16) ? (b & 15) : (b >> 4);
+            const int hi1 = (j < 16) ? (((qh >> jl) & 1u) << 4) : (((qh >> (jl + 16)) & 1u) << 4);
+            v = (float) ((lo4 | hi1) - 16) * d;
+        } else if (tok_type == 8u) {
+            const uint8_t* blk = row + (size_t) (i >> 5) * 34u;
+            const float d = __half2float(__ushort_as_half((uint16_t) blk[0] | ((uint16_t) blk[1] << 8)));
+            v = d * (float) (int8_t) blk[2 + (i & 31)];
+        } else if (tok_type == 12u) {
+            const uint8_t* blk = row + (size_t) (i >> 8) * 144u;
+            const float d = __half2float(__ushort_as_half((uint16_t) blk[0] | ((uint16_t) blk[1] << 8)));
+            const float dmin = __half2float(__ushort_as_half((uint16_t) blk[2] | ((uint16_t) blk[3] << 8)));
+            const int rem = i & 255, sb = rem >> 5, l = rem & 31;
+            uint8_t s0, m0;
+            q4_emb_k4_scale_min(sb, blk + 4, s0, m0);
+            const uint8_t b = blk[16 + 32 * (sb >> 1) + l];
+            const int qv = (sb & 1) ? (b >> 4) : (b & 15);
+            v = d * (float) s0 * (float) qv - dmin * (float) m0;
+        } else if (tok_type == 13u) {
+            const uint8_t* blk = row + (size_t) (i >> 8) * 176u;
+            const float d = __half2float(__ushort_as_half((uint16_t) blk[0] | ((uint16_t) blk[1] << 8)));
+            const float dmin = __half2float(__ushort_as_half((uint16_t) blk[2] | ((uint16_t) blk[3] << 8)));
+            const int rem = i & 255, sb = rem >> 5, l = rem & 31;
+            uint8_t s0, m0;
+            q4_emb_k4_scale_min(sb, blk + 4, s0, m0);
+            const uint8_t b = blk[48 + 32 * (sb >> 1) + l];
+            const uint8_t qh = blk[16 + l];
+            const int qv = ((sb & 1) ? (b >> 4) : (b & 15)) + ((qh & (1u << sb)) ? 16 : 0);
+            v = d * (float) s0 * (float) qv - dmin * (float) m0;
+        } else if (tok_type == 14u) {
+            const uint8_t* blk = row + (size_t) (i >> 8) * 210u;
+            const float d = __half2float(__ushort_as_half((uint16_t) blk[208] | ((uint16_t) blk[209] << 8)));
+            const int rem = i & 255;
+            const int half = rem >> 7, rem128 = rem & 127, q_grp = rem128 >> 5, l = rem128 & 31;
+            const uint8_t* ql = blk + half * 64;
+            const uint8_t* qh = blk + 128 + half * 32;
+            const int8_t* sc = reinterpret_cast<const int8_t*>(blk + 192 + half * 8);
+            const int is = l >> 4;
+            int q = 0;
+            if (q_grp == 0) q = ((ql[l] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32;
+            else if (q_grp == 1) q = ((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
+            else if (q_grp == 2) q = ((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
+            else q = ((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
+            v = d * (float) sc[is + q_grp * 2] * (float) q;
+        } else if (tok_type == 20u) {
+            const uint8_t* blk = row + (size_t) (i >> 5) * 18u;
+            const float d = __half2float(__ushort_as_half((uint16_t) blk[0] | ((uint16_t) blk[1] << 8)));
+            const int j = i & 31;
+            const uint8_t b = blk[2 + (j & 15)];
+            const int q = (j < 16) ? (b & 15) : (b >> 4);
+            v = d * (float) kQ4EmbIq4Nl[q];
+        } else if (tok_type == 23u) {
+            const uint8_t* blk = row + (size_t) (i >> 8) * 136u;
+            const float d = __half2float(__ushort_as_half((uint16_t) blk[0] | ((uint16_t) blk[1] << 8)));
+            const uint16_t sh = (uint16_t) blk[2] | ((uint16_t) blk[3] << 8);
+            const int rem = i & 255, ib = rem >> 5, j = rem & 31;
+            const int ls = ((blk[4 + (ib >> 1)] >> (4 * (ib & 1))) & 0xF) | (((sh >> (2 * ib)) & 3) << 4);
+            const float dl = d * (float) (ls - 32);
+            const uint8_t b = blk[8 + ib * 16 + (j & 15)];
+            const int q = (j < 16) ? (b & 15) : (b >> 4);
+            v = dl * (float) kQ4EmbIq4Nl[q];
+        }
+        if (scale != 1.0f) v *= scale;
+    }
+
+    const size_t base = (size_t) r * (size_t) streams * (size_t) n_embd + (size_t) i;
+    for (int s = 0; s < streams; ++s) {
+        out[base + (size_t) s * (size_t) n_embd] = v;
+    }
+}
+
+}  // namespace
+
+bool q4_embed_gather_supported(uint32_t tok_type, int n_embd) noexcept {
+    if (n_embd <= 0) return false;
+    switch (tok_type) {
+    case 0u:
+    case 1u:
+    case 30u:
+        return true;
+    case 2u:
+    case 6u:
+    case 8u:
+    case 20u:
+        return (n_embd & 31) == 0;
+    case 12u:
+    case 13u:
+    case 14u:
+    case 23u:
+        return (n_embd & 255) == 0;
+    default:
+        return false;
+    }
+}
+
+void q4_embed_gather(const void* tok_embd_dev, uint32_t tok_type, size_t row_bytes, uint64_t n_vocab,
+                     const int32_t* d_tokens, float* out, int n_embd, int streams, int rows, float scale,
+                     void* stream) {
+    if (rows <= 0 || n_embd <= 0 || streams <= 0) return;
+    if (!tok_embd_dev || !d_tokens || !out || !q4_embed_gather_supported(tok_type, n_embd))
+        throw std::invalid_argument("q4_embed_gather: invalid arguments or unsupported tok_type " +
+                                    std::to_string(tok_type));
+    launch_pdl(q4_embed_gather_kernel, dim3((unsigned) grid_div(n_embd, 256), (unsigned) rows), dim3(256), 0,
+               cs(stream), static_cast<const uint8_t*>(tok_embd_dev), tok_type, row_bytes, n_vocab,
+               d_tokens, out, n_embd, streams, scale);
+    launched("q4_embed_gather");
+}
 
 }  // namespace strata::poly

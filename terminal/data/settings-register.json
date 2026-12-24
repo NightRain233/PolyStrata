@@ -45874,6 +45874,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_CUDA_GPU_EMBED",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/cuda_step_r64.hpp",
+     "line": 60,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "1: upload token_embd.weight to CUDA VRAM (when free_vram > emb_bytes + 512 MiB on all-cached single-GPU) and gather embeddings on GPU in step()/step_windows()/draft_rows_of() via q4_embed_gather (default OFF).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_CUDA_GR_PLANES_MMA",
    "backends": [
     "cuda"
@@ -45964,6 +45997,39 @@
    "status": "opt-in",
    "owner": "poly",
    "note": "Opt-in CUDA/HIP large-M token-aggregated MoE prefill (=1 only; default off). Aggregates multi-pack prefill windows up to 4096 tokens using temporary VMM loan/reclaim (cuda_agg_take()/cuda_agg_give()), coarse descending-count grouped INT8 MMA sub-batches, race-free moe_gather_add, and 6-slot monotonic residual ring.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_CUDA_STEP_R64",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/cuda_step_r64.hpp",
+     "line": 45,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "1: lift all-cached single-GPU CUDA step() decode row cap from 31 to 64 inside whole-step CUDA Graphs (with 64-entry graph cache and graph-safe wide_mmvq/native_mmvq dispatch; default OFF).",
    "retire_after": "",
    "retired_in": ""
   },

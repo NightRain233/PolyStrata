@@ -17,6 +17,7 @@
 #include "checkpoint_dtype.hpp"
 #include "cpu_experts.hpp"
 #include "cuda_moe_agg.hpp"
+#include "cuda_step_r64.hpp"
 #include "gpu_topk.hpp"
 #include "host_res_alloc.hpp"
 #include "metal_balanced_budget.hpp"
@@ -2347,6 +2348,10 @@ protected:
     /// metal_autotune_enabled() — enter moe_rows() directly instead of falling through to host-synced Engine::moe(),
     /// while keeping decode windows, batch step(), and block passes at kStageRows (32).
     int moe_stage_min_rows() const;
+    /// True when STRATA_POLY_CUDA_STEP_R64=1 is active on an all-cached single-GPU CUDA engine with >= 32-row room.
+    bool cuda_step_r64_active() const noexcept;
+    /// Exact active row capacity (<= 64) for all-cached single-GPU CUDA step() under STRATA_POLY_CUDA_STEP_R64=1.
+    int cuda_step_r64_cap() const noexcept;
     /// Whether n tokens take layer L's routed experts as a prompt batch, through MMQ (moe_rows()), and not a few at
     /// a time (moe()).
     bool batched(const Layer& L, int n) const;
@@ -2861,9 +2866,6 @@ protected:
     bool metal_register_nocopy(const void** out_ptr, const uint8_t* ptr, size_t payload_bytes, size_t min_free_bytes,
                                const char* what);
     void metal_unregister_all_nocopy();
-    const void* d_tok_embd_ = nullptr;   ///< zero-copy GPU view of token_embd.weight (STRATA_METAL_GPU_EMBED=1)
-    int32_t* d_tok_ids_ = nullptr;       ///< device token IDs for GPU gather / fused window accept
-    int32_t* h_tok_ids_ = nullptr;       ///< pinned token IDs staging buffer
 #endif
 #if defined(STRATA_GPU_METAL) && defined(STRATA_HAS_METAL_SME)
     struct SmePrefillEnv {
@@ -2895,6 +2897,11 @@ protected:
     std::vector<SmeExpertJob> sme_jobs_;
 #endif
 #endif
+
+    const void* d_tok_embd_ = nullptr;   ///< GPU token_embd.weight (Metal zero-copy or CUDA MEGA_GRAPH / GPU_EMBED)
+    int32_t* d_tok_ids_ = nullptr;       ///< device token IDs for GPU gather / fused window accept
+    int32_t* h_tok_ids_ = nullptr;       ///< pinned token IDs staging buffer
+    int tok_ids_cap_ = 0;                ///< allocated element capacity of d_tok_ids_ / h_tok_ids_
 
     Options opt_;
     std::unique_ptr<Shards> gg_;
