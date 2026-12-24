@@ -255,6 +255,76 @@ kernel void poly_gemv_v4(constant BasicArgs& a [[buffer(0)]], uint2 group [[thre
     if (!lane) a.p[2][token * ulong(a.rows) + o] = sum;
 }
 
+// Opt-in multi-row weight-reuse BF16/F32 GEMV for group == no && ni % 4 == 0 && ni >= 256 && rows >= 16.
+// 1 SG = 32 lanes per output row, 4 outputs/TG, zero TG memory/barriers; each lane loads w4 once per MR tokens.
+template<int MR>
+kernel void poly_gemv_v4_mr_t(constant BasicArgs& a [[buffer(0)]], uint2 group [[threadgroup_position_in_grid]],
+                              uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    const ulong o = ulong(group.x) * 4ul + ulong(sg);
+    if (o >= ulong(a.rows)) return;
+    const ulong tok0 = ulong(group.y) * ulong(MR);
+    const ulong ntok = a.count;
+    if (tok0 >= ntok) return;
+    const int rem = int(min(ulong(MR), ntok - tok0));
+    const int n4 = a.n >> 2;
+    const ulong xn4 = ulong(n4);
+    device const float4* x4_base = reinterpret_cast<device const float4*>(a.p[1]) + tok0 * xn4;
+    float acc[MR];
+#pragma clang loop unroll(full)
+    for (int t = 0; t < MR; ++t) acc[t] = 0.0f;
+    if (rem == MR) {
+        if (a.kind) {
+            device const ushort4* w4 = reinterpret_cast<device const ushort4*>(a.p[0]) + o * xn4;
+            for (int i = int(lane); i < n4; i += 32) {
+                const float4 wf = as_type<float4>(uint4(w4[i]) << 16);
+#pragma clang loop unroll(full)
+                for (int t = 0; t < MR; ++t) {
+                    acc[t] += dot(wf, x4_base[ulong(t) * xn4 + ulong(i)]);
+                }
+            }
+        } else {
+            device const float4* w4 = reinterpret_cast<device const float4*>(a.p[0]) + o * xn4;
+            for (int i = int(lane); i < n4; i += 32) {
+                const float4 wf = w4[i];
+#pragma clang loop unroll(full)
+                for (int t = 0; t < MR; ++t) {
+                    acc[t] += dot(wf, x4_base[ulong(t) * xn4 + ulong(i)]);
+                }
+            }
+        }
+    } else {
+        if (a.kind) {
+            device const ushort4* w4 = reinterpret_cast<device const ushort4*>(a.p[0]) + o * xn4;
+            for (int i = int(lane); i < n4; i += 32) {
+                const float4 wf = as_type<float4>(uint4(w4[i]) << 16);
+#pragma clang loop unroll(full)
+                for (int t = 0; t < MR; ++t) {
+                    if (t < rem) acc[t] += dot(wf, x4_base[ulong(t) * xn4 + ulong(i)]);
+                }
+            }
+        } else {
+            device const float4* w4 = reinterpret_cast<device const float4*>(a.p[0]) + o * xn4;
+            for (int i = int(lane); i < n4; i += 32) {
+                const float4 wf = w4[i];
+#pragma clang loop unroll(full)
+                for (int t = 0; t < MR; ++t) {
+                    if (t < rem) acc[t] += dot(wf, x4_base[ulong(t) * xn4 + ulong(i)]);
+                }
+            }
+        }
+    }
+    const ulong y_rows = ulong(a.rows);
+#pragma clang loop unroll(full)
+    for (int t = 0; t < MR; ++t) {
+        if (t < rem) {
+            const float sum = simd_sum(acc[t]);
+            if (!lane) a.p[2][(tok0 + ulong(t)) * y_rows + o] = sum;
+        }
+    }
+}
+template [[host_name("poly_gemv_v4_mr4")]] kernel decltype(poly_gemv_v4_mr_t<4>) poly_gemv_v4_mr_t<4>;
+template [[host_name("poly_gemv_v4_mr8")]] kernel decltype(poly_gemv_v4_mr_t<8>) poly_gemv_v4_mr_t<8>;
+
 // Mirrors GatherAddArgs in basic.cpp; unique tok_ids[i] guarantees zero write races and zero atomics.
 struct GatherAddArgs {
     device const float* dx;

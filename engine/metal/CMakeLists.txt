@@ -134,6 +134,8 @@ if(STRATA_METAL_POLY)
   target_link_libraries(strata_poly_metal_kernels PUBLIC strata_gpu_metal "-framework IOKit" "-framework CoreFoundation")
   add_executable(poly_basic_parity poly_tests/basic_parity.cpp)
   target_link_libraries(poly_basic_parity PRIVATE strata_poly_metal_kernels)
+  add_executable(poly_bf16_gemv_wide_parity poly_tests/bf16_gemv_wide_parity.cpp)
+  target_link_libraries(poly_bf16_gemv_wide_parity PRIVATE strata_poly_metal_kernels)
   set_source_files_properties(${STRATA_ROOT}/src/poly/shortconv_test.cu PROPERTIES LANGUAGE CXX)
   add_executable(poly_shortconv_metal_test ${STRATA_ROOT}/src/poly/shortconv_test.cu)
   target_link_libraries(poly_shortconv_metal_test PRIVATE strata_poly_metal_kernels)
@@ -157,6 +159,9 @@ if(STRATA_METAL_POLY)
     set_tests_properties(poly_dsv4_metal_test PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120)
     add_test(NAME poly_basic_parity COMMAND poly_basic_parity)
     set_tests_properties(poly_basic_parity PROPERTIES LABELS "metal;gpu;poly"
+                        RESOURCE_LOCK metal_gpu TIMEOUT 120)
+    add_test(NAME poly_bf16_gemv_wide_parity COMMAND poly_bf16_gemv_wide_parity)
+    set_tests_properties(poly_bf16_gemv_wide_parity PROPERTIES LABELS "metal;gpu;poly"
                         RESOURCE_LOCK metal_gpu TIMEOUT 120)
     add_test(NAME poly_shortconv_metal_test COMMAND poly_shortconv_metal_test)
     set_tests_properties(poly_shortconv_metal_test PROPERTIES LABELS "metal;gpu;poly"
