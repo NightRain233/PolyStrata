@@ -25,6 +25,7 @@
 #include "cpu_experts_sme.hpp"
 #endif
 #include "poly_tree.hpp"
+#include "stage_rest_coalesce.hpp"
 #include "strata/poly/kernels.hpp"
 #include "strata/poly/vram_budget.hpp"
 #include "wddm_hysteresis.hpp"
@@ -2910,6 +2911,7 @@ protected:
     void* gather_ev_[8] = {};                       ///< per list: marks the card's read of it
     int gather_at_ = 0;
     std::vector<int> stage_rest_;                   ///< stage()'s experts the mirror lacks: their places
+    std::vector<StageRestRun> stage_rest_runs_;     ///< contiguous slot runs for opt-in coalesced stage_rest()
     // While an answer is written the staging buffer is idle.  vram_ahead() uploads the next MoE layer's guessed
     // experts that the card lacks into it from the mirror, a group of slots a call, while the CPU computes this
     // layer's; that layer's call runs on the card the ones that have arrived (ahead_of()).

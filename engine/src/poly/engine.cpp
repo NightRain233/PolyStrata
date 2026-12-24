@@ -23794,6 +23794,50 @@ void Engine::stage_rest(const Layer& L, const int32_t* experts, const std::vecto
         for (int idx : which) clear_host_dropped(il, (size_t) experts[idx]);
     }
     stage_pins();
+    if (stage_rest_coalesce_enabled()) {
+        const size_t gu2 = L.gu2();
+        const size_t per_planar = stage_rest_planar_chunk_cap(chunk_bytes_, step, L.d_bytes);
+        if (per_planar > 0 && step >= gu2) {
+            const size_t gu_pad = step - gu2;
+            for (size_t i0 = 0; i0 < which.size(); i0 += per_planar) {
+                const size_t c = std::min(per_planar, which.size() - i0);
+                build_stage_rest_runs(which.data() + i0, c, stage_rest_runs_);
+                for (const StageRestRun& r : stage_rest_runs_) {
+                    if (m < 0 || r.j0 < 0 || (size_t) r.j0 > (size_t) m || r.count > (size_t) m - (size_t) r.j0) {
+                        throw std::logic_error("stage_rest: coalesced run slot index out of range");
+                    }
+                }
+                stage_turn_ ^= 1;
+                uint8_t* h = h_stage_[stage_turn_];
+                const Clock::time_point tw = Clock::now();
+                ck(cudaEventSynchronize((cudaEvent_t) ev_stage_[stage_turn_]), "expert staging");
+                stats_.stage_wait_ms += ms_since(tw);
+                (alone ? *stagers_ : *workers_).run((int) c, [&](int i) {
+                    const size_t ui = (size_t) i;
+                    const size_t e = (size_t) experts[which[i0 + ui]];
+                    uint8_t* gu_dst = h + ui * step;
+                    std::memcpy(gu_dst, L.exp_gate + e * L.gu_stride, L.gu_bytes);
+                    std::memcpy(gu_dst + L.gu_bytes, L.exp_up + e * L.u_stride, L.u_bytes);
+                    if (gu_pad > 0) std::memset(gu_dst + gu2, 0, gu_pad);
+                    std::memcpy(h + c * step + ui * L.d_bytes, L.exp_down + e * L.d_bytes, L.d_bytes);
+                });
+                for (const StageRestRun& r : stage_rest_runs_) {
+                    const size_t gu_bytes = stage_rest_gu_run_bytes(r.count, step, gu2);
+                    const size_t d_bytes = r.count * L.d_bytes;
+                    ck(cudaMemcpyAsync(sb + (size_t) r.j0 * step, h + r.k0 * step, gu_bytes,
+                                       cudaMemcpyHostToDevice, cs(stream)),
+                       "expert staging");
+                    ck(cudaMemcpyAsync(sb + down_at + (size_t) r.j0 * L.d_bytes,
+                                       h + c * step + r.k0 * L.d_bytes, d_bytes, cudaMemcpyHostToDevice, cs(stream)),
+                       "expert staging");
+                    stats_.htod_bytes += (int64_t) (gu_bytes + d_bytes);
+                    stats_.htod_count += 2;
+                }
+                ck(cudaEventRecord((cudaEvent_t) ev_stage_[stage_turn_], cs(stream)), "expert staging");
+            }
+            return;
+        }
+    }
     const int per = (int) std::max<size_t>(chunk_bytes_ / one, 1);
     for (size_t i0 = 0; i0 < which.size(); i0 += (size_t) per) {
         const size_t c = std::min((size_t) per, which.size() - i0);
