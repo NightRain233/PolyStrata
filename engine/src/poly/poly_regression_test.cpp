@@ -102,6 +102,81 @@ struct Qwen4RoVerifyTestAccess {
         return threw;
     }
 #endif
+#if defined(STRATA_POLY_HAS_KV_COW) && !defined(STRATA_GPU_METAL)
+    static size_t kv_rs(const Qwen4& e) { return e.kv_rs_; }
+    static bool q8_uses_2slab_cow(const Qwen4& e) {
+        if (e.kv_rs_ == 0 || e.kv_codes_slab_buf_idx_ == SIZE_MAX || e.kv_scales_slab_buf_idx_ == SIZE_MAX)
+            return false;
+        for (const auto& S : e.slots_) {
+            if (S.kc_buf_idx != SIZE_MAX || S.ks_buf_idx != SIZE_MAX ||
+                S.vc_buf_idx != SIZE_MAX || S.vs_buf_idx != SIZE_MAX)
+                return false;
+        }
+        return true;
+    }
+    static size_t kv_cow_buf_count(const Qwen4& e) {
+        size_t n = 0;
+        for (const auto& b : e.bufs_) n += b.kv_cow ? 1u : 0u;
+        return n;
+    }
+    static size_t vmm_unit_bytes(const Qwen4& e) {
+        return e.pool_on_ ? e.pg_ : e.grain_;
+    }
+    static bool verify_cow_suffix_zeroed(const Qwen4& e, int64_t suffix_row_from, int64_t suffix_row_to,
+                                         int64_t suffix_blk_from, int64_t suffix_blk_to) {
+        if (e.st_) {
+            if (cudaStreamSynchronize(reinterpret_cast<cudaStream_t>(e.st_)) != cudaSuccess) return false;
+        }
+        auto all_zero_dev = [](const void* p, size_t bytes) -> bool {
+            if (!p || bytes == 0) return true;
+            std::vector<uint8_t> h(bytes, 0xFFu);
+            if (cudaMemcpy(h.data(), p, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+            for (uint8_t v : h)
+                if (v != 0) return false;
+            return true;
+        };
+        auto any_nonzero_dev = [](const void* p, size_t bytes) -> bool {
+            if (!p || bytes == 0) return false;
+            std::vector<uint8_t> h(bytes, 0u);
+            if (cudaMemcpy(h.data(), p, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+            for (uint8_t v : h)
+                if (v != 0) return true;
+            return false;
+        };
+        const int64_t nrows = suffix_row_to - suffix_row_from;
+        if (nrows > 0) {
+            if (e.kv_codes_slab_ && e.kv_scales_slab_ && e.kv_rs_ > 0) {
+                const size_t sp = e.kv_rs_ / 32 * sizeof(uint16_t);
+                if (suffix_row_from > 0 && !any_nonzero_dev(e.kv_codes_slab_, e.kv_rs_)) return false;
+                if (!all_zero_dev(e.kv_codes_slab_ + (size_t) suffix_row_from * e.kv_rs_,
+                                  (size_t) nrows * e.kv_rs_))
+                    return false;
+                if (!all_zero_dev((const uint8_t*) e.kv_scales_slab_ + (size_t) suffix_row_from * sp,
+                                  (size_t) nrows * sp))
+                    return false;
+            } else if (e.nvfp4_kv()) {
+                const size_t rb = e.nvfp4_row_bytes();
+                for (const auto& S : e.slots_) {
+                    if (!S.k_nvfp4 || !S.v_nvfp4) continue;
+                    if (suffix_row_from > 0 && S.il < e.n_layer_ && !any_nonzero_dev(S.k_nvfp4, rb)) return false;
+                    if (!all_zero_dev(S.k_nvfp4 + (size_t) suffix_row_from * rb, (size_t) nrows * rb)) return false;
+                    if (!all_zero_dev(S.v_nvfp4 + (size_t) suffix_row_from * rb, (size_t) nrows * rb)) return false;
+                }
+            }
+        }
+        const int64_t nblks = suffix_blk_to - suffix_blk_from;
+        if (nblks > 0) {
+            const size_t bb = e.idx_pool_block_bytes();
+            for (const auto& S : e.slots_) {
+                if (!S.idx_pool || e.blocks_[(size_t) S.il].idx_block <= 0) continue;
+                if (suffix_blk_from > 0 && !any_nonzero_dev(S.idx_pool, bb)) return false;
+                if (!all_zero_dev((const uint8_t*) S.idx_pool + (size_t) suffix_blk_from * bb, (size_t) nblks * bb))
+                    return false;
+            }
+        }
+        return true;
+    }
+#endif
 };
 
 struct MultiSeqBindTestAccess {
@@ -441,8 +516,11 @@ void write_synthetic_inkling2(const fs::path& model_path, bool mixed_odd_quant =
 }
 
 void write_synthetic_qwen4_nvfp4(const fs::path& model_path, uint32_t idx_top_k = 16, bool with_draft = false,
-                                 uint32_t idx_dim = 64, bool omit_vocab_meta = false, bool pad_4d = false) {
-    constexpr uint32_t kTrunk = 2, kEmbd = 256, kVocab = 64, kHc = 4, kHcLr = 64, kHcDim = kHc * kEmbd;
+                                 uint32_t idx_dim = 64, bool omit_vocab_meta = false, bool pad_4d = false,
+                                 uint32_t n_qsa_layers = 1) {
+    const uint32_t n_qsa = std::max(1u, n_qsa_layers);
+    const uint32_t kTrunk = 1u + n_qsa;
+    constexpr uint32_t kEmbd = 256, kVocab = 64, kHc = 4, kHcLr = 64, kHcDim = kHc * kEmbd;
     const uint32_t kLayers = with_draft ? (kTrunk + 1u) : kTrunk;
     constexpr uint32_t kExp = 4, kUsed = 2, kFfExp = 64, kFfSh = 64;
     constexpr uint32_t kHead = 16, kKv = 2, kDim = 256, kRot = 64;
@@ -474,12 +552,13 @@ void write_synthetic_qwen4_nvfp4(const fs::path& model_path, uint32_t idx_top_k 
     m.add_u32("qwen4exp.ssm.time_step_rank", kVHeads);
     m.add_u32("qwen4exp.ssm.inner_size", kDInner);
     m.add_u32("qwen4exp.ssm.conv_kernel", kConv);
-    if (with_draft) {
-        m.add_u32_arr("qwen4exp.attention.recurrent_layers", {1u, 0u, 0u});
-        m.add_u32_arr("qwen4exp.attention.compress_ratios", {0u, 4u, 0u});
-    } else {
-        m.add_u32_arr("qwen4exp.attention.recurrent_layers", {1u, 0u});
-        m.add_u32_arr("qwen4exp.attention.compress_ratios", {0u, 4u});
+    {
+        std::vector<uint32_t> rec_layers(kLayers, 0u);
+        std::vector<uint32_t> comp_ratios(kLayers, 0u);
+        rec_layers[0] = 1u;
+        for (uint32_t il = 1; il < kTrunk; ++il) comp_ratios[il] = 4u;
+        m.add_u32_arr("qwen4exp.attention.recurrent_layers", rec_layers);
+        m.add_u32_arr("qwen4exp.attention.compress_ratios", comp_ratios);
     }
     m.add_u32("qwen4exp.attention.indexer.head_count", kIdxHeads);
     m.add_u32("qwen4exp.attention.indexer.key_length", kIdxDim);
@@ -519,7 +598,7 @@ void write_synthetic_qwen4_nvfp4(const fs::path& model_path, uint32_t idx_top_k 
             m.add_f32_tensor(p + "attn_q_norm.weight", {kDim}, 1.0f);
             m.add_f32_tensor(p + "attn_k_norm.weight", {kDim}, 1.0f);
             m.add_q8_0_tensor(p + "attn_output.weight", {kHead * kDim, kEmbd}, ++seed);
-            if (il == 1) {
+            if (il < kTrunk) {
                 m.add_q8_0_tensor(p + "indexer.q_proj.weight", {kEmbd, kIdxHeads * kIdxDim}, ++seed);
                 m.add_q8_0_tensor(p + "indexer.k_proj.weight", {kEmbd, kIdxDim}, ++seed);
                 m.add_f32_tensor(p + "indexer.q_norm.weight", {kIdxDim}, 1.0f);
@@ -2099,8 +2178,11 @@ namespace {
 void test_cuda_kv_cow_prefix_sharing(const fs::path& tmp_dir) {
     const fs::path model_path = tmp_dir / "qwen4_cuda_kv_cow.gguf";
     const fs::path draft_model_path = tmp_dir / "qwen4_cuda_kv_cow_draft.gguf";
+    const fs::path multi_qsa_model_path = tmp_dir / "qwen4_cuda_kv_cow_4qsa.gguf";
     write_synthetic_qwen4_nvfp4(model_path, /*idx_top_k=*/16, /*with_draft=*/false, /*idx_dim=*/64);
     write_synthetic_qwen4_nvfp4(draft_model_path, /*idx_top_k=*/16, /*with_draft=*/true, /*idx_dim=*/64);
+    write_synthetic_qwen4_nvfp4(multi_qsa_model_path, /*idx_top_k=*/16, /*with_draft=*/false, /*idx_dim=*/64,
+                                /*omit_vocab_meta=*/false, /*pad_4d=*/false, /*n_qsa_layers=*/4);
 
     // Fail-closed guard: CUDA 2-segment KV CoW requires FP32 idx_pool (must decline when STRATA_POLY_IDX_POOL_FP16=1).
     {
@@ -2177,18 +2259,21 @@ void test_cuda_kv_cow_prefix_sharing(const fs::path& tmp_dir) {
         bool single_seg_fallback;
         bool cap_experts_for_trim;
         bool fp32_exact;
+        uint32_t n_qsa_layers;
         const char* tag;
     };
     const CowCase cases[] = {
-        {KvFmt::kQ8_0,  24, false, false, false, false, true,  "CUDA KV CoW Q8_0 QSA pfx=24 (FP32 exact)"},
-        {KvFmt::kNvfp4, 24, false, false, false, false, true,  "CUDA KV CoW NVFP4 QSA pfx=24 (FP32 exact)"},
-        {KvFmt::kNvfp4, 12, false, false, false, false, true,  "CUDA KV CoW NVFP4 dense pfx=12 (FP32 exact)"},
-        {KvFmt::kNvfp4, 24, true,  false, false, true,  true,  "CUDA KV CoW NVFP4 QSA pfx=24 --vram-pool + trim_kv (FP32 exact)"},
-        {KvFmt::kNvfp4, 24, false, true,  false, false, true,  "CUDA KV CoW NVFP4 QSA pfx=24 + MTP draft (FP32 exact)"},
-        {KvFmt::kQ8_0,  24, false, false, true,  false, true,  "CUDA KV CoW Q8_0 QSA pfx=24 MULTI_SEG_ATTN=0 (FP32 exact)"},
-        {KvFmt::kNvfp4, 24, false, false, true,  false, true,  "CUDA KV CoW NVFP4 QSA pfx=24 MULTI_SEG_ATTN=0 (FP32 exact)"},
-        {KvFmt::kQ8_0,  24, false, false, false, false, false, "CUDA KV CoW Q8_0 QSA pfx=24 (default TC)"},
-        {KvFmt::kNvfp4, 24, false, false, false, false, false, "CUDA KV CoW NVFP4 QSA pfx=24 (default TC)"},
+        {KvFmt::kQ8_0,  24, false, false, false, false, true,  1, "CUDA KV CoW Q8_0 QSA pfx=24 (FP32 exact)"},
+        {KvFmt::kNvfp4, 24, false, false, false, false, true,  1, "CUDA KV CoW NVFP4 QSA pfx=24 (FP32 exact)"},
+        {KvFmt::kNvfp4, 12, false, false, false, false, true,  1, "CUDA KV CoW NVFP4 dense pfx=12 (FP32 exact)"},
+        {KvFmt::kNvfp4, 24, true,  false, false, true,  true,  1, "CUDA KV CoW NVFP4 QSA pfx=24 --vram-pool + trim_kv (FP32 exact)"},
+        {KvFmt::kNvfp4, 24, false, true,  false, false, true,  1, "CUDA KV CoW NVFP4 QSA pfx=24 + MTP draft (FP32 exact)"},
+        {KvFmt::kQ8_0,  24, false, false, true,  false, true,  1, "CUDA KV CoW Q8_0 QSA pfx=24 MULTI_SEG_ATTN=0 (FP32 exact)"},
+        {KvFmt::kNvfp4, 24, false, false, true,  false, true,  1, "CUDA KV CoW NVFP4 QSA pfx=24 MULTI_SEG_ATTN=0 (FP32 exact)"},
+        {KvFmt::kQ8_0,  24, false, false, false, false, false, 1, "CUDA KV CoW Q8_0 QSA pfx=24 (default TC)"},
+        {KvFmt::kNvfp4, 24, false, false, false, false, false, 1, "CUDA KV CoW NVFP4 QSA pfx=24 (default TC)"},
+        {KvFmt::kQ8_0,  24, true,  false, false, true,  true,  4, "CUDA KV CoW Q8_0 4-layer QSA pfx=24 --vram-pool + trim_kv (FP32 exact)"},
+        {KvFmt::kQ8_0,  24, false, false, false, false, false, 4, "CUDA KV CoW Q8_0 4-layer QSA pfx=24 (default TC)"},
     };
 
     for (const CowCase& tc : cases) {
@@ -2205,12 +2290,17 @@ void test_cuda_kv_cow_prefix_sharing(const fs::path& tmp_dir) {
             ScopedMultiSegOverride seg_ovr(tc.single_seg_fallback ? 0 : -1);
             ScopedFp32AttnOverrides fp32_ovr(tc.fp32_exact);
 
-            const double step_tol = tc.fp32_exact ? 1e-4 : (tc.single_seg_fallback ? 1.5e-2 : 1e-3);
+            // Across 4 stacked QSA layers, cow_eng's tail chunk (m=6 <= 16) falls back from V3 BF16-TC to FP32
+            // q4_qsa_attend while ref_eng uses V3 TC, accumulating ~2.5e-3 FP32-vs-BF16-TC diff (4-layer FP32-exact
+            // still enforces 1e-4, and 1-layer default TC still enforces 1e-3).
+            const double step_tol =
+                tc.fp32_exact ? 1e-4 : (tc.single_seg_fallback ? 1.5e-2 : (tc.n_qsa_layers > 1 ? 5e-3 : 1e-3));
             const double prefill_tol = tc.fp32_exact ? 1e-4 : 5e-4;
             const double solo_tol = tc.fp32_exact ? 1e-4 : 1.5e-2;
 
             Options o;
-            o.model = (tc.with_draft ? draft_model_path : model_path).string();
+            o.model = (tc.n_qsa_layers > 1 ? multi_qsa_model_path
+                                           : (tc.with_draft ? draft_model_path : model_path)).string();
             o.max_context = (tc.use_vpool || tc.cap_experts_for_trim) ? 8192 : 128;
             o.prompt_batch = 32;
             o.window = 4;
@@ -2244,6 +2334,23 @@ void test_cuda_kv_cow_prefix_sharing(const fs::path& tmp_dir) {
             if (!cow_eng->supports_kv_cow_prefix() || cow_eng->kv_cow_idx_block() != 4) {
                 fail_msg = "opt-in CUDA KV CoW engine did not enable prefix sharing";
                 throw std::runtime_error(fail_msg);
+            }
+            const Qwen4* q4_cow = dynamic_cast<const Qwen4*>(cow_eng.get());
+            if (!q4_cow) {
+                fail_msg = "cow_eng is not a Qwen4 instance";
+                throw std::runtime_error(fail_msg);
+            }
+            if (tc.fmt == KvFmt::kQ8_0) {
+                const size_t expected_rs = (size_t) tc.n_qsa_layers * 2u * 2u * 256u;
+                const size_t expected_cow_bufs = 2u + (size_t) tc.n_qsa_layers;
+                if (!Qwen4RoVerifyTestAccess::q8_uses_2slab_cow(*q4_cow) ||
+                    Qwen4RoVerifyTestAccess::kv_rs(*q4_cow) != expected_rs ||
+                    Qwen4RoVerifyTestAccess::kv_cow_buf_count(*q4_cow) != expected_cow_bufs) {
+                    fail_msg = "Q8_0 CoW did not coalesce onto 2 shared VMM slabs (kv_rs=" +
+                               std::to_string(Qwen4RoVerifyTestAccess::kv_rs(*q4_cow)) + " cow_bufs=" +
+                               std::to_string(Qwen4RoVerifyTestAccess::kv_cow_buf_count(*q4_cow)) + ")";
+                    throw std::runtime_error(fail_msg);
+                }
             }
             if (tc.with_draft && (!cow_eng->drafts() || !ref_eng->drafts())) {
                 fail_msg = "MTP draft block did not load when o.draft = true";
@@ -2307,14 +2414,25 @@ void test_cuda_kv_cow_prefix_sharing(const fs::path& tmp_dir) {
             ref_eng->bind(0);
             ref_eng->eval(live_tail.data(), (int) live_tail.size(), false);
 
+            const size_t pre_cap_bytes = cow_eng->kv_cow_capture_bytes();
             const uint64_t slab_id = cow_eng->capture_kv_cow_prefix_keep_live(pfx_at);
             const size_t slab_bytes = cow_eng->kv_cow_prefix_bytes(slab_id);
             if (slab_id == 0 || cow_eng->pos() != pfx_at + live_tail_len ||
                 cow_eng->kv_cow_bound_id() != slab_id || cow_eng->kv_cow_bound_len() != pfx_at ||
                 !cow_eng->has_kv_cow_prefix(slab_id) || slab_bytes == 0 ||
+                slab_bytes != pre_cap_bytes ||
                 cow_eng->kv_cow_total_prefix_bytes() != slab_bytes) {
                 fail_msg = "capture_kv_cow_prefix_keep_live(at < pos) postconditions failed";
                 throw std::runtime_error(fail_msg);
+            }
+            if (tc.fmt == KvFmt::kQ8_0) {
+                const size_t unit = Qwen4RoVerifyTestAccess::vmm_unit_bytes(*q4_cow);
+                const size_t uncoalesced_min = (4u * (size_t) tc.n_qsa_layers + (size_t) tc.n_qsa_layers) * unit;
+                if (unit > 0 && slab_bytes >= uncoalesced_min) {
+                    fail_msg = "Q8_0 CoW slab_bytes exploded to per-layer VMM footprint: slab_bytes=" +
+                               std::to_string(slab_bytes) + " uncoalesced_min=" + std::to_string(uncoalesced_min);
+                    throw std::runtime_error(fail_msg);
+                }
             }
 
             // 2. Fork seq 1 via zero-copy mount + divergent suffix prefill (> 16 rows -> V3 2-seg prompt_attn_warp);
@@ -2463,6 +2581,31 @@ void test_cuda_kv_cow_prefix_sharing(const fs::path& tmp_dir) {
             ref_eng->load_state(ref_state_pfx.data(), pfx_at);
             ref_eng->eval(&probe_tok, 1, true);
             (void) check_logits("5c seq 0 after trim_kv(pfx_at)", cow_eng->logits(), ref_eng->logits(), solo_tol);
+
+            // 5e. Cold restore with mounted CoW prefix: verify clear_stale_kv_at_restore shifts by pfx_len/pfx_blks
+            //     and zeroes stale suffix rows [4..12) and suffix idx_pool blocks [1..3) without disturbing [0..4).
+            cow_eng->bind(0);
+            cow_eng->load_state(cow_state_pfx.data(), pfx_at);
+            cow_eng->eval(live_tail.data(), 4, false);
+            std::vector<uint8_t> cow_state_mid(sb);
+            cow_eng->save_state(cow_state_mid.data());
+            cow_eng->eval(suffix_b.data(), 8, false);
+            cow_eng->load_state(cow_state_mid.data(), pfx_at + 4);
+            if (cow_eng->kv_cow_bound_id() != slab_id || cow_eng->kv_cow_bound_len() != pfx_at) {
+                fail_msg = "5e cold restore to suffix pos detached CoW slab";
+                throw std::runtime_error(fail_msg);
+            }
+            if (!Qwen4RoVerifyTestAccess::verify_cow_suffix_zeroed(*q4_cow, 4, 12, 1, 3)) {
+                fail_msg = "5e clear_stale_kv_at_restore did not zero stale suffix KV/idx_pool rows [4..12)";
+                throw std::runtime_error(fail_msg);
+            }
+            cow_eng->eval(&probe_tok, 1, true);
+            ref_eng->bind(0);
+            ref_eng->load_state(ref_state_pfx.data(), pfx_at);
+            ref_eng->eval(live_tail.data(), 4, false);
+            ref_eng->eval(&probe_tok, 1, true);
+            (void) check_logits("5e clear_stale_kv_at_restore with mounted prefix",
+                                cow_eng->logits(), ref_eng->logits(), solo_tol);
 
             // 5d. Non-keep-live capture_kv_cow_prefix(at, tail_end, tail_dst) + suffix reload parity.
             cow_eng->bind(2);
