@@ -398,6 +398,266 @@ void test_gr_up_mean_tc(std::mt19937& rng, cudaStream_t st) {
         std::printf("PASS gr_up_mean_tc (norm_rs + silu lo_bf16 bits; the fused kernel refuses off sm_80+ CUDA)\n");
 }
 
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+// Opt-in CUDA GR prefill fast path (STRATA_POLY_CUDA_GR_PREFILL_OPT=1):
+// verifies 2-float4 q4_gr_norm_kernel (override 1 vs 0) across q4_gr_norm_quant, q4_gr_write_norm_quant,
+// and q4_gr_norm_rs_quant (with/without block_out, xq, xn) for n_embd=2048, hc=4, rows={1,16,128,1024},
+// plus q4_gr_gate_mean_quant QUANT=false (float4) vs QUANT=true (scalar) FP32 parity.
+void test_cuda_gr_prefill_opt(std::mt19937& rng, cudaStream_t st) {
+    struct OverrideGuard {
+        ~OverrideGuard() { q4_cuda_gr_prefill_opt_override(-1); }
+    } guard;
+
+    q4_cuda_gr_prefill_opt_override(0);
+    if (q4_cuda_gr_prefill_opt_enabled()) {
+        std::fprintf(stderr, "FAIL cuda_gr_prefill_opt: override(0) returned enabled\n");
+        std::exit(1);
+    }
+    q4_cuda_gr_prefill_opt_override(1);
+    if (!q4_cuda_gr_prefill_opt_enabled()) {
+        std::fprintf(stderr, "FAIL cuda_gr_prefill_opt: override(1) returned disabled\n");
+        std::exit(1);
+    }
+
+    auto all_finite = [](const std::vector<float>& v) {
+        for (float x : v) {
+            if (!std::isfinite(x)) return false;
+        }
+        return true;
+    };
+    auto check_q8_parity = [](const std::vector<uint8_t>& got, const std::vector<uint8_t>& base,
+                              size_t n_blocks, float& worst_d, float& worst_deq) -> bool {
+        if (got.size() != n_blocks * 36u || base.size() != n_blocks * 36u) return false;
+        for (size_t b = 0; b < n_blocks; ++b) {
+            const uint8_t* bg = got.data() + b * 36u;
+            const uint8_t* br = base.data() + b * 36u;
+            __half_raw hdg{}, hsg{}, hdr{}, hsr{};
+            std::memcpy(&hdg.x, bg + 0, 2);
+            std::memcpy(&hsg.x, bg + 2, 2);
+            std::memcpy(&hdr.x, br + 0, 2);
+            std::memcpy(&hsr.x, br + 2, 2);
+            const float dg = __half2float(__half(hdg));
+            const float sg = __half2float(__half(hsg));
+            const float dr = __half2float(__half(hdr));
+            const float sr = __half2float(__half(hsr));
+            if (!std::isfinite(dg) || !std::isfinite(sg) || !std::isfinite(dr) || !std::isfinite(sr)) return false;
+            worst_d = std::max(worst_d, std::fabs(dg - dr));
+            if (std::fabs(dg - dr) > 1e-3f || std::fabs(sg - sr) > 1e-2f) return false;
+            for (int j = 0; j < 32; ++j) {
+                const int8_t qg = static_cast<int8_t>(bg[4 + j]);
+                const int8_t qr = static_cast<int8_t>(br[4 + j]);
+                const float vg = dg * static_cast<float>(qg);
+                const float vr = dr * static_cast<float>(qr);
+                worst_deq = std::max(worst_deq, std::fabs(vg - vr));
+                if (std::abs((int) qg - (int) qr) > 1) return false;
+            }
+        }
+        return true;
+    };
+
+    const int hc = 4;
+    const float eps = 1e-6f;
+    float worst_r = 0.0f, worst_xn = 0.0f, worst_rs = 0.0f, worst_q8_d = 0.0f, worst_q8_deq = 0.0f;
+    float worst_gm = 0.0f;
+
+    for (int rows : {1, 16, 128, 1024}) {
+        const int n_embd = 2048;
+        const int hc_dim = hc * n_embd;
+        const size_t r_elems = (size_t) rows * hc_dim;
+        const size_t bo_elems = (size_t) rows * n_embd;
+        const size_t inj_elems = (size_t) rows * hc;
+        const size_t xq_bytes = (size_t) rows * strata::kernels::native_q8_1_bytes(hc_dim);
+        const size_t mxq_bytes = (size_t) rows * strata::kernels::native_q8_1_bytes(n_embd);
+        const size_t xq_blocks = (size_t) rows * hc * (size_t) (n_embd / 32);
+
+        auto r0 = rand_vec(r_elems, rng, 1.5f);
+        auto bo = rand_vec(bo_elems, rng, 1.0f);
+        auto pinj = rand_vec(inj_elems, rng, 2.0f);
+        auto wnorm = rand_vec((size_t) hc_dim, rng, 1.2f);
+        auto gate = rand_vec(r_elems, rng, 2.0f);
+
+        float *d_r_base = nullptr, *d_r_opt = nullptr, *d_bo = nullptr, *d_pinj = nullptr, *d_wn = nullptr;
+        float *d_xn_base = nullptr, *d_xn_opt = nullptr, *d_rs_base = nullptr, *d_rs_opt = nullptr;
+        float *d_gate = nullptr, *d_mix_base = nullptr, *d_mix_opt = nullptr;
+        void *d_xq_base = nullptr, *d_xq_opt = nullptr, *d_xq_nat = nullptr, *d_mxq = nullptr;
+
+        ck(cudaMalloc(&d_r_base, r_elems * sizeof(float)), "m");
+        ck(cudaMalloc(&d_r_opt, r_elems * sizeof(float)), "m");
+        ck(cudaMalloc(&d_bo, bo_elems * sizeof(float)), "m");
+        ck(cudaMalloc(&d_pinj, inj_elems * sizeof(float)), "m");
+        ck(cudaMalloc(&d_wn, (size_t) hc_dim * sizeof(float)), "m");
+        ck(cudaMalloc(&d_xn_base, r_elems * sizeof(float)), "m");
+        ck(cudaMalloc(&d_xn_opt, r_elems * sizeof(float)), "m");
+        ck(cudaMalloc(&d_rs_base, inj_elems * sizeof(float)), "m");
+        ck(cudaMalloc(&d_rs_opt, inj_elems * sizeof(float)), "m");
+        ck(cudaMalloc(&d_gate, r_elems * sizeof(float)), "m");
+        ck(cudaMalloc(&d_mix_base, bo_elems * sizeof(float)), "m");
+        ck(cudaMalloc(&d_mix_opt, bo_elems * sizeof(float)), "m");
+        ck(cudaMalloc(&d_xq_base, xq_bytes), "m");
+        ck(cudaMalloc(&d_xq_opt, xq_bytes), "m");
+        ck(cudaMalloc(&d_xq_nat, xq_bytes), "m");
+        ck(cudaMalloc(&d_mxq, mxq_bytes), "m");
+
+        ck(cudaMemcpy(d_bo, bo.data(), bo_elems * sizeof(float), cudaMemcpyHostToDevice), "c");
+        ck(cudaMemcpy(d_pinj, pinj.data(), inj_elems * sizeof(float), cudaMemcpyHostToDevice), "c");
+        ck(cudaMemcpy(d_wn, wnorm.data(), (size_t) hc_dim * sizeof(float), cudaMemcpyHostToDevice), "c");
+        ck(cudaMemcpy(d_gate, gate.data(), r_elems * sizeof(float), cudaMemcpyHostToDevice), "c");
+
+        std::vector<float> h_r_base(r_elems), h_r_opt(r_elems);
+        std::vector<float> h_xn_base(r_elems), h_xn_opt(r_elems);
+        std::vector<float> h_rs_base(inj_elems), h_rs_opt(inj_elems);
+        std::vector<uint8_t> h_xq_base(xq_bytes), h_xq_opt(xq_bytes), h_xq_nat(xq_bytes);
+
+        // Modes: 0=q4_gr_norm_quant, 1=q4_gr_write_norm_quant, 2=q4_gr_norm_rs_quant(no write),
+        //        3=q4_gr_norm_rs_quant(write), 4=q4_gr_norm_rs_quant(write, xn=nullptr)
+        for (int mode = 0; mode < 5; ++mode) {
+            const bool write = (mode == 1 || mode == 3 || mode == 4);
+            const bool has_rs = (mode >= 2);
+            const bool write_xn = (mode != 4);
+            for (int quant = 0; quant < 2; ++quant) {
+                ck(cudaMemcpy(d_r_base, r0.data(), r_elems * sizeof(float), cudaMemcpyHostToDevice), "c");
+                ck(cudaMemcpy(d_r_opt, r0.data(), r_elems * sizeof(float), cudaMemcpyHostToDevice), "c");
+                ck(cudaMemset(d_xn_base, 0, r_elems * sizeof(float)), "z");
+                ck(cudaMemset(d_xn_opt, 0, r_elems * sizeof(float)), "z");
+                ck(cudaMemset(d_rs_base, 0, inj_elems * sizeof(float)), "z");
+                ck(cudaMemset(d_rs_opt, 0, inj_elems * sizeof(float)), "z");
+                if (quant) {
+                    ck(cudaMemset(d_xq_base, 0, xq_bytes), "z");
+                    ck(cudaMemset(d_xq_opt, 0, xq_bytes), "z");
+                    ck(cudaMemset(d_xq_nat, 0, xq_bytes), "z");
+                }
+
+                auto run_mode = [&](int ov, float* dr, float* dxn, float* drs, void* dxq) {
+                    q4_cuda_gr_prefill_opt_override(ov);
+                    if (mode == 0) {
+                        q4_gr_norm_quant(dr, d_wn, dxn, dxq, n_embd, hc, rows, eps, st);
+                    } else if (mode == 1) {
+                        q4_gr_write_norm_quant(dr, d_bo, d_pinj, d_wn, dxn, dxq, n_embd, hc, rows, eps, st);
+                    } else {
+                        q4_gr_norm_rs_quant(dr, write ? d_bo : nullptr, write ? d_pinj : nullptr, d_wn,
+                                            drs, write_xn ? dxn : nullptr, dxq, n_embd, hc, rows, eps, st);
+                    }
+                };
+
+                run_mode(0, d_r_base, d_xn_base, d_rs_base, quant ? d_xq_base : nullptr);
+                run_mode(1, d_r_opt, d_xn_opt, d_rs_opt, quant ? d_xq_opt : nullptr);
+                if (quant && write_xn) {
+                    strata::kernels::native_quantize_q8_1(d_xn_opt, d_xq_nat, hc_dim * rows, 1, st);
+                }
+                ck(cudaStreamSynchronize(st), "sync");
+
+                if (write) {
+                    ck(cudaMemcpy(h_r_base.data(), d_r_base, r_elems * sizeof(float), cudaMemcpyDeviceToHost), "c");
+                    ck(cudaMemcpy(h_r_opt.data(), d_r_opt, r_elems * sizeof(float), cudaMemcpyDeviceToHost), "c");
+                    const float dr = max_diff(h_r_opt, h_r_base);
+                    worst_r = std::max(worst_r, dr);
+                    if (!all_finite(h_r_opt) || dr > 1e-5f) {
+                        std::fprintf(stderr, "FAIL cuda_gr_prefill_opt r_io (rows=%d mode=%d quant=%d): max=%.2e\n",
+                                     rows, mode, quant, dr);
+                        std::exit(1);
+                    }
+                }
+                if (write_xn) {
+                    ck(cudaMemcpy(h_xn_base.data(), d_xn_base, r_elems * sizeof(float), cudaMemcpyDeviceToHost), "c");
+                    ck(cudaMemcpy(h_xn_opt.data(), d_xn_opt, r_elems * sizeof(float), cudaMemcpyDeviceToHost), "c");
+                    const float dxn = max_diff(h_xn_opt, h_xn_base);
+                    worst_xn = std::max(worst_xn, dxn);
+                    if (!all_finite(h_xn_opt) || dxn > 1e-5f) {
+                        std::fprintf(stderr, "FAIL cuda_gr_prefill_opt xn (rows=%d mode=%d quant=%d): max=%.2e\n",
+                                     rows, mode, quant, dxn);
+                        std::exit(1);
+                    }
+                }
+                if (has_rs) {
+                    ck(cudaMemcpy(h_rs_base.data(), d_rs_base, inj_elems * sizeof(float), cudaMemcpyDeviceToHost), "c");
+                    ck(cudaMemcpy(h_rs_opt.data(), d_rs_opt, inj_elems * sizeof(float), cudaMemcpyDeviceToHost), "c");
+                    const float drs = max_diff(h_rs_opt, h_rs_base);
+                    worst_rs = std::max(worst_rs, drs);
+                    if (!all_finite(h_rs_opt) || drs > 1e-5f) {
+                        std::fprintf(stderr, "FAIL cuda_gr_prefill_opt rs (rows=%d mode=%d quant=%d): max=%.2e\n",
+                                     rows, mode, quant, drs);
+                        std::exit(1);
+                    }
+                }
+                if (quant) {
+                    ck(cudaMemcpy(h_xq_base.data(), d_xq_base, xq_bytes, cudaMemcpyDeviceToHost), "c");
+                    ck(cudaMemcpy(h_xq_opt.data(), d_xq_opt, xq_bytes, cudaMemcpyDeviceToHost), "c");
+                    if (write_xn) {
+                        ck(cudaMemcpy(h_xq_nat.data(), d_xq_nat, xq_bytes, cudaMemcpyDeviceToHost), "c");
+                        if (h_xq_opt != h_xq_nat) {
+                            std::fprintf(stderr, "FAIL cuda_gr_prefill_opt q8_1 vs native_quantize_q8_1 "
+                                                 "(rows=%d mode=%d)\n", rows, mode);
+                            std::exit(1);
+                        }
+                    }
+                    if (!check_q8_parity(h_xq_opt, h_xq_base, xq_blocks, worst_q8_d, worst_q8_deq)) {
+                        std::fprintf(stderr, "FAIL cuda_gr_prefill_opt q8_1 parity (rows=%d mode=%d): d=%.2e deq=%.2e\n",
+                                     rows, mode, worst_q8_d, worst_q8_deq);
+                        std::exit(1);
+                    }
+                }
+            }
+        }
+
+        // Verify q4_gr_gate_mean_quant QUANT=false (float4 path) vs QUANT=true (scalar path) FP32 parity
+        // on non-zero normalized activations.
+        q4_cuda_gr_prefill_opt_override(1);
+        ck(cudaMemcpy(d_r_opt, r0.data(), r_elems * sizeof(float), cudaMemcpyHostToDevice), "c");
+        q4_gr_norm_quant(d_r_opt, d_wn, d_xn_opt, nullptr, n_embd, hc, rows, eps, st);
+        q4_gr_gate_mean_quant(d_xn_opt, d_gate, d_mix_base, d_mxq, n_embd, hc, rows, st);
+        q4_gr_gate_mean_quant(d_xn_opt, d_gate, d_mix_opt, nullptr, n_embd, hc, rows, st);
+        ck(cudaStreamSynchronize(st), "sync");
+        std::vector<float> h_mix_base(bo_elems), h_mix_opt(bo_elems);
+        ck(cudaMemcpy(h_mix_base.data(), d_mix_base, bo_elems * sizeof(float), cudaMemcpyDeviceToHost), "c");
+        ck(cudaMemcpy(h_mix_opt.data(), d_mix_opt, bo_elems * sizeof(float), cudaMemcpyDeviceToHost), "c");
+        const float dgm = max_diff(h_mix_opt, h_mix_base);
+        worst_gm = std::max(worst_gm, dgm);
+        if (!all_finite(h_mix_opt) || dgm > 1e-6f) {
+            std::fprintf(stderr, "FAIL cuda_gr_prefill_opt gate_mean float4 vs scalar (rows=%d): max=%.2e\n",
+                         rows, dgm);
+            std::exit(1);
+        }
+
+        cudaFree(d_r_base); cudaFree(d_r_opt); cudaFree(d_bo); cudaFree(d_pinj); cudaFree(d_wn);
+        cudaFree(d_xn_base); cudaFree(d_xn_opt); cudaFree(d_rs_base); cudaFree(d_rs_opt);
+        cudaFree(d_gate); cudaFree(d_mix_base); cudaFree(d_mix_opt);
+        cudaFree(d_xq_base); cudaFree(d_xq_opt); cudaFree(d_xq_nat); cudaFree(d_mxq);
+    }
+
+    // Also verify non-2048 fallback remains bitwise identical when override(1) is active.
+    {
+        const int n_embd = 256, rows = 16, hc_dim = hc * n_embd;
+        const size_t r_elems = (size_t) rows * hc_dim;
+        auto r0 = rand_vec(r_elems, rng, 1.5f);
+        auto wnorm = rand_vec((size_t) hc_dim, rng, 1.2f);
+        float *d_r = nullptr, *d_wn = nullptr, *d_xn0 = nullptr, *d_xn1 = nullptr;
+        ck(cudaMalloc(&d_r, r_elems * sizeof(float)), "m");
+        ck(cudaMalloc(&d_wn, (size_t) hc_dim * sizeof(float)), "m");
+        ck(cudaMalloc(&d_xn0, r_elems * sizeof(float)), "m");
+        ck(cudaMalloc(&d_xn1, r_elems * sizeof(float)), "m");
+        ck(cudaMemcpy(d_r, r0.data(), r_elems * sizeof(float), cudaMemcpyHostToDevice), "c");
+        ck(cudaMemcpy(d_wn, wnorm.data(), (size_t) hc_dim * sizeof(float), cudaMemcpyHostToDevice), "c");
+        q4_cuda_gr_prefill_opt_override(0);
+        q4_gr_norm_quant(d_r, d_wn, d_xn0, nullptr, n_embd, hc, rows, eps, st);
+        q4_cuda_gr_prefill_opt_override(1);
+        q4_gr_norm_quant(d_r, d_wn, d_xn1, nullptr, n_embd, hc, rows, eps, st);
+        ck(cudaStreamSynchronize(st), "sync");
+        std::vector<float> h0(r_elems), h1(r_elems);
+        ck(cudaMemcpy(h0.data(), d_xn0, r_elems * sizeof(float), cudaMemcpyDeviceToHost), "c");
+        ck(cudaMemcpy(h1.data(), d_xn1, r_elems * sizeof(float), cudaMemcpyDeviceToHost), "c");
+        cudaFree(d_r); cudaFree(d_wn); cudaFree(d_xn0); cudaFree(d_xn1);
+        if (h0 != h1) {
+            std::fprintf(stderr, "FAIL cuda_gr_prefill_opt non-2048 fallback mismatch\n");
+            std::exit(1);
+        }
+    }
+
+    std::printf("PASS cuda_gr_prefill_opt (n_embd=2048 rows=1/16/128/1024 norm/write_norm/norm_rs + gate_mean float4: "
+                "r=%.2e xn=%.2e rs=%.2e q8_d=%.2e q8_deq=%.2e gm=%.2e)\n",
+                worst_r, worst_xn, worst_rs, worst_q8_d, worst_q8_deq, worst_gm);
+}
+#endif
+
 void test_ple_kernels(std::mt19937& rng) {
     const int n_embd = 128, hc = 4, D = n_embd * hc, conv_k = 4, dil = 3, hist_len = (conv_k - 1) * dil;
     const int rows = 11;
@@ -6956,6 +7216,9 @@ int main(int argc, char** argv) {
     test_gr_kernels(rng, st);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     test_gr_up_mean_tc(rng, st);
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    test_cuda_gr_prefill_opt(rng, st);
+#endif
 #endif
     test_ple_kernels(rng);
     test_qsa_kernels(rng);
