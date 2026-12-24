@@ -9,6 +9,7 @@
 #endif
 #include "fattn.hpp"
 #include "gguf_types.hpp"
+#include "gr_q8_pair_policy.hpp"
 #include "guesses.hpp"
 #include "hybrid_df2_policy.hpp"
 #include "mmq.hpp"
@@ -5209,9 +5210,22 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
             } else
 #endif
             {
-                lin(w.down, gr_xn_, gr_lo_, n, q_first ? q8_ : nullptr);
-                if (w.inject.p && out_inj)
-                    lin(w.inject, gr_xn_, out_inj, n, (q_first && needs_q8(w.inject)) ? q8_ : nullptr);
+                bool down_inj_done = false;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+                if (w.down.p && w.inject.p &&
+                    gr_q8_down_inject_pair_eligible(gr_q8_down_inject_pair_enabled(), recording_, dense_tc_ != nullptr,
+                                                    n, kStageRows, (int) w.down.type, w.down.n_in, w.down.n_out,
+                                                    (int) w.inject.type, w.inject.n_in, w.inject.n_out, out_inj != nullptr)) {
+                    down_inj_done = dense_tc_->mul_q8_0_pair(w.down.p, w.down.scale, w.down.n_out,
+                                                             w.inject.p, w.inject.scale, w.inject.n_out,
+                                                             w.down.n_in, gr_xn_, gr_lo_, out_inj, n, st_);
+                }
+#endif
+                if (!down_inj_done) {
+                    lin(w.down, gr_xn_, gr_lo_, n, q_first ? q8_ : nullptr);
+                    if (w.inject.p && out_inj)
+                        lin(w.inject, gr_xn_, out_inj, n, (q_first && needs_q8(w.inject)) ? q8_ : nullptr);
+                }
             }
 #if defined(STRATA_GPU_METAL)
             if (can_gr_mpp && held_x_ == gr_xn_ && held_cols_ == hc_dim_ && held_n_ == n &&

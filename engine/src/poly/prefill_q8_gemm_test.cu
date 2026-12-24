@@ -437,6 +437,130 @@ void test_w8a8_q8_gemm(std::mt19937& rng, cudaStream_t st) {
         cublasDestroy(blas);
     }
 
+    // 2-segment narrow-output Q8_0 parity & OOB canary check (unmerged GR down + inject shapes: rows2 = 4, 3, and 1).
+    {
+        struct NarrowPairCase {
+            int m, n1, n2, k;
+            float s1, s2;
+        };
+        const NarrowPairCase cases[] = {
+            {64,  256, 4, 512, 1.25f, 0.75f},
+            {130, 256, 4, 512, 0.85f, 1.35f},
+            {64,  256, 3, 512, 0.60f, 1.40f},
+            {130, 256, 3, 512, 1.15f, 0.65f},
+            {130, 256, 1, 512, 0.90f, 1.10f},
+        };
+        constexpr size_t kCanary = 16;  // 64 bytes -> preserves 16-byte alignment of dst
+        constexpr float kSentinel = -777.25f;
+
+        DenseTc dtc;
+        q8::q8_tc_override(1);
+
+        for (const auto& tc : cases) {
+            const auto hx = make_randn(static_cast<size_t>(tc.m) * static_cast<size_t>(tc.k), rng, 0.7f);
+            std::vector<BlockQ8_0> wb1, wb2;
+            make_q8_0(make_randn(static_cast<size_t>(tc.n1) * static_cast<size_t>(tc.k), rng, 0.5f), tc.n1, tc.k, wb1);
+            make_q8_0(make_randn(static_cast<size_t>(tc.n2) * static_cast<size_t>(tc.k), rng, 0.5f), tc.n2, tc.k, wb2);
+
+            std::vector<float> ref1, ref2;
+            ref_w8a8_double(hx, tc.m, tc.k, wb1, tc.n1, ref1, false, tc.s1);
+            ref_w8a8_double(hx, tc.m, tc.k, wb2, tc.n2, ref2, false, tc.s2);
+
+            float* d_x = d_upload(hx);
+            BlockQ8_0* d_w1 = d_upload(wb1);
+            BlockQ8_0* d_w2 = d_upload(wb2);
+            void* d_act = d_alloc<uint8_t>(q8::act_bytes(tc.m, tc.k));
+
+            const size_t sz1 = static_cast<size_t>(tc.m) * static_cast<size_t>(tc.n1);
+            const size_t sz2 = static_cast<size_t>(tc.m) * static_cast<size_t>(tc.n2);
+            const std::vector<float> init1(sz1 + 2 * kCanary, kSentinel);
+            const std::vector<float> init2(sz2 + 2 * kCanary, kSentinel);
+            float* d_y1_seg = d_upload(init1);
+            float* d_y2_seg = d_upload(init2);
+            float* d_y1_dtc = d_upload(init1);
+            float* d_y2_dtc = d_upload(init2);
+
+            auto check_canary = [&](const std::vector<float>& buf, size_t body_sz, const char* tag) {
+                for (size_t i = 0; i < kCanary; ++i) {
+                    if (buf[i] != kSentinel || buf[kCanary + body_sz + i] != kSentinel) fail(tag);
+                }
+            };
+
+            for (q8::TileHint hint : {q8::TileHint::Tile64, q8::TileHint::Tile128}) {
+                q8::set_tile_hint(hint);
+                ck(cudaMemcpyAsync(d_y1_seg, init1.data(), init1.size() * sizeof(float), cudaMemcpyHostToDevice, st), "rst y1_seg");
+                ck(cudaMemcpyAsync(d_y2_seg, init2.data(), init2.size() * sizeof(float), cudaMemcpyHostToDevice, st), "rst y2_seg");
+                ck(cudaMemcpyAsync(d_y1_dtc, init1.data(), init1.size() * sizeof(float), cudaMemcpyHostToDevice, st), "rst y1_dtc");
+                ck(cudaMemcpyAsync(d_y2_dtc, init2.data(), init2.size() * sizeof(float), cudaMemcpyHostToDevice, st), "rst y2_dtc");
+
+                q8::quantize_f32(d_x, tc.m, tc.k, tc.k, d_act, st);
+                const q8::Q80Segment segs[2] = {
+                    {d_w1, tc.n1, d_y1_seg + kCanary, tc.n1, tc.s1},
+                    {d_w2, tc.n2, d_y2_seg + kCanary, tc.n2, tc.s2},
+                };
+                if (!q8::gemm_q8_0_segmented(segs, 2, tc.k, d_act, tc.m, q8::Epilogue::Store, st))
+                    fail("gemm_q8_0_segmented narrow 2-seg failed");
+                if (!dtc.mul_q8_0_pair(d_w1, tc.s1, tc.n1, d_w2, tc.s2, tc.n2, tc.k,
+                                       d_x, d_y1_dtc + kCanary, d_y2_dtc + kCanary, tc.m, st))
+                    fail("DenseTc::mul_q8_0_pair narrow 2-seg failed");
+                ck(cudaStreamSynchronize(st), "sync narrow 2-seg");
+
+                const auto h1_seg = d_download(d_y1_seg, init1.size());
+                const auto h2_seg = d_download(d_y2_seg, init2.size());
+                const auto h1_dtc = d_download(d_y1_dtc, init1.size());
+                const auto h2_dtc = d_download(d_y2_dtc, init2.size());
+
+                check_canary(h1_seg, sz1, "OOB canary write in seg[0] (gemm_q8_0_segmented)");
+                check_canary(h2_seg, sz2, "OOB canary write in seg[1] (gemm_q8_0_segmented)");
+                check_canary(h1_dtc, sz1, "OOB canary write in seg[0] (DenseTc::mul_q8_0_pair)");
+                check_canary(h2_dtc, sz2, "OOB canary write in seg[1] (DenseTc::mul_q8_0_pair)");
+
+                if (std::memcmp(h1_seg.data(), h1_dtc.data(), init1.size() * sizeof(float)) != 0 ||
+                    std::memcmp(h2_seg.data(), h2_dtc.data(), init2.size() * sizeof(float)) != 0) {
+                    fail("DenseTc::mul_q8_0_pair != gemm_q8_0_segmented");
+                }
+
+                const std::vector<float> got1(h1_dtc.begin() + kCanary, h1_dtc.begin() + kCanary + sz1);
+                const std::vector<float> got2(h2_dtc.begin() + kCanary, h2_dtc.begin() + kCanary + sz2);
+                const auto st1 = compare_vec(got1, ref1);
+                const auto st2 = compare_vec(got2, ref2);
+                const double rel1 = st1.max_ref > 0.0 ? st1.max_abs / st1.max_ref : st1.max_abs;
+                const double rel2 = st2.max_ref > 0.0 ? st2.max_abs / st2.max_ref : st2.max_abs;
+                if (st1.nans || st2.nans || rel1 > 3e-5 || rel2 > 3e-5 ||
+                    st1.cosine < 0.999999 || st2.cosine < 0.999999) {
+                    std::fprintf(stderr, "FAIL narrow 2-seg [m=%d n1=%d n2=%d k=%d hint=%d]: rel1=%.3e rel2=%.3e\n",
+                                 tc.m, tc.n1, tc.n2, tc.k, (int) hint, rel1, rel2);
+                    std::exit(1);
+                }
+            }
+
+            // Guard checks: n<32, n_out<=0, n_in<64, non-mult-32 k, and q8_tc_override(0) return false cleanly.
+            if (dtc.mul_q8_0_pair(d_w1, tc.s1, tc.n1, d_w2, tc.s2, tc.n2, tc.k, d_x, d_y1_dtc + kCanary, d_y2_dtc + kCanary, 31, st))
+                fail("DenseTc::mul_q8_0_pair should reject n < 32");
+            if (dtc.mul_q8_0_pair(d_w1, tc.s1, tc.n1, d_w2, tc.s2, 0, tc.k, d_x, d_y1_dtc + kCanary, d_y2_dtc + kCanary, tc.m, st))
+                fail("DenseTc::mul_q8_0_pair should reject n_out2 <= 0");
+            if (dtc.mul_q8_0_pair(d_w1, tc.s1, tc.n1, d_w2, tc.s2, tc.n2, 48, d_x, d_y1_dtc + kCanary, d_y2_dtc + kCanary, tc.m, st))
+                fail("DenseTc::mul_q8_0_pair should reject n_in < 64");
+            if (dtc.mul_q8_0_pair(d_w1, tc.s1, tc.n1, d_w2, tc.s2, tc.n2, 80, d_x, d_y1_dtc + kCanary, d_y2_dtc + kCanary, tc.m, st))
+                fail("DenseTc::mul_q8_0_pair should reject non-multiple-of-32 n_in");
+            q8::q8_tc_override(0);
+            if (dtc.mul_q8_0_pair(d_w1, tc.s1, tc.n1, d_w2, tc.s2, tc.n2, tc.k, d_x, d_y1_dtc + kCanary, d_y2_dtc + kCanary, tc.m, st))
+                fail("DenseTc::mul_q8_0_pair should decline when STRATA_POLY_Q8_TC=0");
+            q8::q8_tc_override(1);
+
+            cudaFree(d_x);
+            cudaFree(d_w1);
+            cudaFree(d_w2);
+            cudaFree(d_act);
+            cudaFree(d_y1_seg);
+            cudaFree(d_y2_seg);
+            cudaFree(d_y1_dtc);
+            cudaFree(d_y2_dtc);
+        }
+        dtc.release();
+        q8::q8_tc_override(-1);
+    }
+
     q8::set_tile_hint(q8::TileHint::Auto);
     std::printf("[PASS] (a) W8A8 Q8_0 GEMM (128x128 & 64x64, single & 3-seg, edge shapes, DenseTc)\n");
 }
