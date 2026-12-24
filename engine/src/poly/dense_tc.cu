@@ -915,4 +915,22 @@ bool DenseTc::mul_pair(void* blas,
     return mul_prepared(blas, type2, w2, scale2, n_in, n_out2, y2, n, stream);
 }
 
+bool DenseTc::mul_q8_0_pair(const void* w1, float scale1, int n_out1,
+                            const void* w2, float scale2, int n_out2,
+                            int n_in, const float* x, float* y1, float* y2, int n, void* stream) {
+    if (!sm80_ || !enabled() || !prefill_q8::q8_tc_enabled()) return false;
+    if (!w1 || !w2 || !x || !y1 || !y2) return false;
+    if (n < 32 || n_in < 64 || (n_in % 32) != 0 || n_out1 <= 0 || n_out2 <= 0) return false;
+
+    const size_t need_act = prefill_q8::act_bytes(n, n_in);
+    if (!ensure_q8_act(need_act, stream)) return false;
+
+    prefill_q8::quantize_f32(x, n, n_in, n_in, q8_act_, stream);
+    const prefill_q8::Q80Segment segs[2] = {
+        {w1, n_out1, y1, n_out1, scale1},
+        {w2, n_out2, y2, n_out2, scale2},
+    };
+    return prefill_q8::gemm_q8_0_segmented(segs, 2, n_in, q8_act_, n, prefill_q8::Epilogue::Store, stream);
+}
+
 }  // namespace strata::poly
