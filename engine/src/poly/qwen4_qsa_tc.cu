@@ -2597,7 +2597,7 @@ bool q4_qsa_attend_v3(const float* q, const uint16_t* keys, const uint16_t* vals
         if (!kq8.scales || !vq8.scales || kq8.rs != vq8.rs) return false;
         q8_cs = kq8.rs ? kq8.rs : (size_t) n_kv * HD;
         q8_ss = q8_cs >> 5;
-        if ((q8_cs & 15u) != 0 || (q8_ss & 7u) != 0) return false;
+        if ((q8_cs & 31u) != 0 || (q8_ss & 7u) != 0) return false;
         if (!a16(kq8.codes) || !a16(vq8.codes) || !a16(kq8.scales) || !a16(vq8.scales)) return false;
         kv_mode = KV3_Q8;
     } else if (keys && vals) {
@@ -2612,7 +2612,6 @@ bool q4_qsa_attend_v3(const float* q, const uint16_t* keys, const uint16_t* vals
     if (pfx && pfx->pfx_len > 0) {
         if (ring != 0 || kv_mode == KV3_FP16) return false;
         if (kv_mode == KV3_Q8) {
-            if (kq8.rs != 0 || vq8.rs != 0) return false;
             if (!pfx->k.codes || !pfx->k.scales || !pfx->v.codes || !pfx->v.scales) return false;
             if (!a16(pfx->k.codes) || !a16(pfx->k.scales) || !a16(pfx->v.codes) || !a16(pfx->v.scales)) return false;
         } else {
