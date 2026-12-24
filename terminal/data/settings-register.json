@@ -48001,6 +48001,45 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_GR_UP_Q8_MMA",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cu",
+     "line": 5956,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/qwen4_gr_fused_test.cu",
+     "line": 573,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-23",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-23",
+   "status": "opt-in",
+   "owner": "cuda/poly",
+   "note": "Opt-in (default OFF) on CUDA SM80+: =1 enables lossless m16n8k32 INT8 Tensor Core fused Q8_0 Hyper-Connection GR up-gate-mean for rows=3..16 (requires hc_lr % 128 == 0; engine/src/poly/qwen4.cu).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_HC_FP8",
    "backends": [
     "cuda-hip"
@@ -51431,6 +51470,39 @@
    "status": "default",
    "owner": "poly",
    "note": "Auto VRAM reserve floor in MiB on <=10 GiB Windows WDDM CUDA GPUs (default 384 MiB, packs ~130 more routed experts on 8 GB cards without WDDM paging; override via --vram-reserve-mib).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_WIDE_FAST_N32",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/wide_mmvq.cu",
+     "line": 1194,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-23",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-23",
+   "status": "opt-in",
+   "owner": "cuda/poly",
+   "note": "Opt-in (default OFF) on CUDA SM80+: =1 enables double-buffered static-SMEM unmasked tiled INT8 TC MMA (NTILES=2 for ncols=9..16, NTILES=4 for ncols>16) across Q6_K, Q5_K, and Q4_K (engine/src/poly/wide_mmvq.cu).",
    "retire_after": "",
    "retired_in": ""
   },
