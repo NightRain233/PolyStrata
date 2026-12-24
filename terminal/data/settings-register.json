@@ -47215,6 +47215,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_CUDA_AGG_WIN_OUTER",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 5869,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in CUDA outer aggregation window size in tokens (1 -> 8192, or integer clamped to 2048..20480; default 0=off). Read by Qwen4 PLE window stride alignment when STRATA_POLY_PLE_WIN_STRIDE=auto and STRATA_POLY_CUDA_MOE_AGG=1.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_CUDA_BF16_WIDE_GEMV",
    "backends": [
     "cuda",
@@ -47335,6 +47363,34 @@
    "status": "opt-in",
    "owner": "cuda/poly",
    "note": "strata-poly CUDA SM80+ Qwen4: =1 enables in-place q8_planes INT8 Tensor Core GR down/up kernels and float4+sub-warp Q8_1 gr_norm fast path (default OFF, 0 MiB extra VRAM)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_CUDA_MOE_AGG",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 5866,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in CUDA token-aggregated MoE prefill switch (default 0=off; =1 enables). Checked by Qwen4 PLE window stride alignment when STRATA_POLY_PLE_WIN_STRIDE=auto.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -52023,6 +52079,34 @@
    "status": "opt-in",
    "owner": "poly",
    "note": "Linux: pin the CPU expert threads (auto or a CPU list); same as --pin-workers",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_PLE_WIN_STRIDE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 5858,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in Qwen4 PLE global-prefetch window stride on non-Metal backends (0/unset=off, byte-identical to read_rows_; positive integer clamped to [kStageRows, read_rows_]; 'auto' aligns to STRATA_POLY_CUDA_AGG_WIN_OUTER when STRATA_POLY_CUDA_MOE_AGG=1 is active). Enables cross-window prompt hot-cache and async next-window prefetch on long prompts.",
    "retire_after": "",
    "retired_in": ""
   },
