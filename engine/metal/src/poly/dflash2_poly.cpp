@@ -591,6 +591,20 @@ bool df2_select_fast_enabled_impl() noexcept {
     return metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_SELECT_FAST") == 1;
 }
 
+bool df2_select_fast_eligible(const Df2Args& a) noexcept {
+    // df2_select_tree16_fast_{q4,bf16} only consumes uniform-width Tree16 args in a.n[0..3].
+    // Fail closed to df2_select_tree16_{q4,bf16} whenever extended parameters (e.g., depth-adaptive
+    // widths or off-spine damping packed in a.n[4..7]) are non-zero.
+    return a.n[4] == 0 && a.n[5] == 0 && a.n[6] == 0 && a.n[7] == 0;
+}
+
+const char* df2_select_tree16_kernel_name_impl(bool cb_q4, const Df2Args& a) noexcept {
+    const bool sel_fast = df2_select_fast_enabled_impl() && df2_select_fast_eligible(a);
+    return cb_q4
+        ? (sel_fast ? "df2_select_tree16_fast_q4" : "df2_select_tree16_q4")
+        : (sel_fast ? "df2_select_tree16_fast_bf16" : "df2_select_tree16_bf16");
+}
+
 bool df2_conv_rms_vec_eligible(int H, int group, int dyn_stride, const void* xq_out, const void* xd_out,
                                const void* p_x, const void* p_base, const void* p_rw,
                                const void* p_gamma, const void* p_xn, const void* p_xh) noexcept {
@@ -4692,10 +4706,7 @@ struct DFlash2Drafter::Impl {
                         size_t(ndraft) * size_t(kTopK) * 4u,
                         size_t(ndraft) * size_t(kTopK) * 4u,
                         cb_b, cb_b, 4u, 64u, 64u, sizeof(PolyTreeSpec16)};
-                    const bool sel_fast = df2_select_fast_enabled_impl();
-                    const char* sel_kname = cb_q4
-                        ? (sel_fast ? "df2_select_tree16_fast_q4" : "df2_select_tree16_q4")
-                        : (sel_fast ? "df2_select_tree16_fast_bf16" : "df2_select_tree16_bf16");
+                    const char* sel_kname = df2_select_tree16_kernel_name_impl(cb_q4, a);
                     run_df2(sel_kname, a, st, {1, 1, 1}, 256,
                             {a.p, 9, true, nullptr, modes, sizes});
                 } else if (tree_on && d_tree) {
@@ -9749,6 +9760,15 @@ bool df2_select_fast_enabled() noexcept {
 
 void df2_select_fast_set_override(int v) noexcept {
     g_override_df2_select_fast.store(v, std::memory_order_relaxed);
+}
+
+const char* df2_select_tree16_kernel_name(bool codebook_q4, int n4, int n5, int n6, int n7) noexcept {
+    Df2Args a;
+    a.n[4] = n4;
+    a.n[5] = n5;
+    a.n[6] = n6;
+    a.n[7] = n7;
+    return df2_select_tree16_kernel_name_impl(codebook_q4, a);
 }
 
 bool df2_test_attn_part_f16_mpp(const float* q, const void* kring, const void* vring,

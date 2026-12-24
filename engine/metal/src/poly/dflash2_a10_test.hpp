@@ -101,6 +101,7 @@ bool df2_attn_mpp_compile_pipeline() noexcept;
 
 bool df2_select_fast_enabled() noexcept;
 void df2_select_fast_set_override(int v) noexcept;
+const char* df2_select_tree16_kernel_name(bool codebook_q4, int n4, int n5, int n6, int n7) noexcept;
 
 /// Direct solo FP16 KV attention partition dispatchers (Apple10 MPP vs legacy reference, with optional n_spec/tag).
 bool df2_test_attn_part_f16_mpp(const float* q, const void* kring, const void* vring,
