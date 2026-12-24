@@ -3024,6 +3024,10 @@ bool Mmq::nvfp4(int,int64_t) { return false; }
 bool Mmq::nvfp4_fast() { return false; }
 bool Mmq::swiglu_nvfp4(const float*, void*, int, int, int64_t, float, float, float, const int32_t*, const float*,
                        const float*, void*) { return false; }
+bool Mmq::supports_quantize_slice(int,int64_t) { return false; }
+void Mmq::quantize_slice(const float*,const int32_t*,void*,int,int64_t,int64_t,int64_t,int64_t,int64_t,void*) {
+    throw std::logic_error("Metal MMQ quantize_slice is not supported");
+}
 namespace {
 bool is_apple9_iq_sg2_type(int type) {
     return type == 16 || type == 17 || type == 18 || type == 19 ||

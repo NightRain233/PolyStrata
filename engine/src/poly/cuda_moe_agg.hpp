@@ -18,6 +18,9 @@ inline constexpr int kCudaAggTabSlots = 16;   // 16 device/host metadata ring sl
 inline constexpr int kCudaAggWinOuterDefault = 8192;
 inline constexpr int kCudaAggWinOuterMin = 2048;
 inline constexpr int kCudaAggWinOuterMax = 16384;
+inline constexpr int kCudaAggWinOuterRingMax = 20480;
+inline constexpr int kCudaAggRingStageMax = 4;
+inline constexpr int kCudaAggRingStageDefault = 3;
 
 /// Strict opt-in parser for STRATA_POLY_CUDA_MOE_AGG: true iff v == "1".
 constexpr bool cuda_moe_agg_flag_on(const char* v) noexcept {
@@ -27,22 +30,82 @@ constexpr bool cuda_moe_agg_flag_on(const char* v) noexcept {
 /// Opt-in parser for STRATA_POLY_CUDA_AGG_WIN_OUTER:
 /// - nullptr, "", "0", or any non-numeric/negative/trailing-garbage string -> 0 (disabled)
 /// - "1" -> 8192 (default Window-Outer token budget)
-/// - positive decimal integer -> clamped to [2048, 16384]
-constexpr int parse_cuda_agg_win_outer(const char* v) noexcept {
+/// - positive decimal integer -> clamped to [2048, max_cap] (16384 by default; 20480 with ring staging)
+constexpr int parse_cuda_agg_win_outer(const char* v, int max_cap = kCudaAggWinOuterMax) noexcept {
     if (v == nullptr || v[0] == '\0') return 0;
+    const int eff_max = max_cap >= kCudaAggWinOuterMin ? max_cap : kCudaAggWinOuterMax;
     int64_t val = 0;
     for (size_t i = 0; v[i] != '\0'; ++i) {
         const char c = v[i];
         if (c < '0' || c > '9') return 0;
-        if (val <= kCudaAggWinOuterMax) {
+        if (val <= eff_max) {
             val = val * 10 + (c - '0');
         }
     }
     if (val <= 0) return 0;
     if (val == 1) return kCudaAggWinOuterDefault;
     if (val < kCudaAggWinOuterMin) return kCudaAggWinOuterMin;
-    if (val > kCudaAggWinOuterMax) return kCudaAggWinOuterMax;
+    if (val > eff_max) return eff_max;
     return static_cast<int>(val);
+}
+
+/// Opt-in parser for STRATA_POLY_CUDA_AGG_RING_STAGE:
+/// - nullptr, "", "0", or any non-numeric/negative/trailing-garbage string -> 0 (disabled)
+/// - "1" -> 3 (default 3-slot sub-layer ring inside existing stage_bytes_)
+/// - "2".."4" -> 2..4 ring slots; >4 clamped to 4
+constexpr int parse_cuda_agg_ring_stage(const char* v) noexcept {
+    if (v == nullptr || v[0] == '\0') return 0;
+    int64_t val = 0;
+    for (size_t i = 0; v[i] != '\0'; ++i) {
+        const char c = v[i];
+        if (c < '0' || c > '9') return 0;
+        if (val <= kCudaAggRingStageMax) {
+            val = val * 10 + (c - '0');
+        }
+    }
+    if (val <= 0) return 0;
+    if (val == 1) return kCudaAggRingStageDefault;
+    if (val > kCudaAggRingStageMax) return kCudaAggRingStageMax;
+    return static_cast<int>(val);
+}
+
+struct CudaAggRingChunk {
+    int offset = 0;  ///< start index inside L.ahead
+    int count = 0;   ///< number of experts in this chunk (1..per_slot)
+};
+
+/// 256-byte aligned byte stride per ring slot carved out of existing stage_bytes_ (0 extra VRAM).
+constexpr size_t cuda_agg_ring_slot_stride(size_t stage_bytes, int k_slots) noexcept {
+    if (k_slots < 2 || k_slots > kCudaAggRingStageMax) return 0;
+    return (stage_bytes / static_cast<size_t>(k_slots)) & ~size_t(255);
+}
+
+/// Maximum number of experts that safely fit inside one ring slot of slot_stride bytes, leaving room for
+/// 256-byte down-offset padding plus tail_bytes zero padding past the last expert.
+constexpr int cuda_agg_ring_per_slot(size_t slot_stride, size_t gu_step, size_t d_bytes,
+                                     size_t tail_bytes = 256) noexcept {
+    const size_t expert_bytes = gu_step + d_bytes;
+    if (expert_bytes == 0 || slot_stride <= tail_bytes + 256u) return 0;
+    const size_t fit = (slot_stride - tail_bytes - 256u) / expert_bytes;
+    return fit > static_cast<size_t>(0x7fffffff) ? 0x7fffffff : static_cast<int>(fit);
+}
+
+/// Splits n_ahead experts into C = ceil(n_ahead / per_slot) balanced chunks (counts differ by at most 1,
+/// every chunk <= per_slot), avoiding tiny trailing crumbs.
+inline std::vector<CudaAggRingChunk> plan_cuda_agg_ring_chunks(int n_ahead, int per_slot) {
+    std::vector<CudaAggRingChunk> out;
+    if (n_ahead <= 0 || per_slot <= 0) return out;
+    const int num_chunks = (n_ahead + per_slot - 1) / per_slot;
+    const int base = n_ahead / num_chunks;
+    const int rem = n_ahead % num_chunks;
+    out.reserve(static_cast<size_t>(num_chunks));
+    int off = 0;
+    for (int i = 0; i < num_chunks; ++i) {
+        const int cnt = base + (i < rem ? 1 : 0);
+        out.push_back({off, cnt});
+        off += cnt;
+    }
+    return out;
 }
 
 struct CudaAggWindow {
@@ -72,6 +135,126 @@ inline std::vector<CudaAggWindow> partition_cuda_agg_windows(const int* pack_m, 
             if (tokens >= max_window) break;
         }
         out.push_back({p0, p, tokens});
+    }
+    return out;
+}
+
+/// Partitions packs [0, n_packs) into the minimal feasible number of contiguous windows W (matching
+/// partition_cuda_agg_windows()), minimizing the maximum window token count and balancing token counts across
+/// windows subject to (p1 - p0) <= max_packs and tokens <= max_window (except any single pack > max_window,
+/// which forms its own 1-pack window).
+inline std::vector<CudaAggWindow> partition_cuda_agg_windows_balanced(const int* pack_m, int n_packs,
+                                                                      int max_window = kCudaAggMaxWindow,
+                                                                      int max_packs = kCudaAggMaxPacksPerWin) {
+    auto greedy = partition_cuda_agg_windows(pack_m, n_packs, max_window, max_packs);
+    const int W = static_cast<int>(greedy.size());
+    if (W <= 1) return greedy;
+    if (max_window <= 0) max_window = kCudaAggMaxWindow;
+    if (max_packs <= 0) max_packs = kCudaAggMaxPacksPerWin;
+
+    std::vector<int64_t> prefix(static_cast<size_t>(n_packs) + 1u, 0);
+    int64_t max_single = 0;
+    for (int p = 0; p < n_packs; ++p) {
+        const int64_t m = pack_m[p] > 0 ? static_cast<int64_t>(pack_m[p]) : 0;
+        prefix[static_cast<size_t>(p) + 1u] = prefix[static_cast<size_t>(p)] + m;
+        if (m > max_single) max_single = m;
+    }
+    const int64_t total_tokens = prefix[static_cast<size_t>(n_packs)];
+    if (total_tokens <= 0) return greedy;
+
+    int64_t hi = 0;
+    for (const CudaAggWindow& w : greedy) {
+        if (w.tokens > hi) hi = w.tokens;
+    }
+    int64_t lo = std::max<int64_t>({1, (total_tokens + W - 1) / W, max_single});
+    if (lo > hi) lo = hi;
+
+    const auto count_windows = [&](int64_t cap) -> int {
+        const int64_t eff_cap = std::min<int64_t>(cap, max_window);
+        int count = 0;
+        int p = 0;
+        while (p < n_packs) {
+            const int p0 = p;
+            int64_t tokens = 0;
+            while (p < n_packs && (p - p0) < max_packs) {
+                const int64_t m = pack_m[p] > 0 ? static_cast<int64_t>(pack_m[p]) : 0;
+                if (p > p0 && tokens + m > eff_cap) break;
+                tokens += m;
+                ++p;
+                if (tokens > eff_cap) break;
+            }
+            ++count;
+        }
+        return count;
+    };
+
+    while (lo < hi) {
+        const int64_t mid = lo + (hi - lo) / 2;
+        if (count_windows(mid) <= W) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    const int64_t eff_cap = std::min<int64_t>(lo, max_window);
+
+    // Backward greedy suffix bounds: suff_start[k] is the earliest start index from which the remaining (W - k)
+    // windows can cover [suff_start[k], n_packs) under (eff_cap, max_packs).
+    std::vector<int> suff_start(static_cast<size_t>(W) + 1u, n_packs);
+    for (int k = W - 1; k >= 0; --k) {
+        const int end = suff_start[static_cast<size_t>(k) + 1u];
+        int start = end;
+        int64_t tokens = 0;
+        while (start > 0 && (end - start) < max_packs) {
+            const int64_t m = pack_m[start - 1] > 0 ? static_cast<int64_t>(pack_m[start - 1]) : 0;
+            if (start < end && tokens + m > eff_cap) break;
+            tokens += m;
+            --start;
+            if (tokens > eff_cap) break;
+        }
+        suff_start[static_cast<size_t>(k)] = start;
+    }
+
+    // Forward balanced selection within each window's feasible [min_p1, max_p1] range.
+    std::vector<CudaAggWindow> out;
+    out.reserve(static_cast<size_t>(W));
+    int p0 = 0;
+    for (int k = 0; k < W; ++k) {
+        const int rem_w = W - k;
+        if (rem_w == 1) {
+            const int64_t toks = prefix[static_cast<size_t>(n_packs)] - prefix[static_cast<size_t>(p0)];
+            out.push_back({p0, n_packs, static_cast<int>(toks)});
+            break;
+        }
+        const int min_p1 = std::max(p0 + 1, suff_start[static_cast<size_t>(k) + 1u]);
+        int max_p1 = p0;
+        {
+            int64_t tokens = 0;
+            const int limit_p1 = std::min(n_packs - (rem_w - 1), p0 + max_packs);
+            while (max_p1 < limit_p1) {
+                const int64_t m = pack_m[max_p1] > 0 ? static_cast<int64_t>(pack_m[max_p1]) : 0;
+                if (max_p1 > p0 && tokens + m > eff_cap) break;
+                tokens += m;
+                ++max_p1;
+                if (tokens > eff_cap) break;
+            }
+        }
+        const int lo_p1 = std::min(min_p1, max_p1);
+        const int64_t rem_tokens = prefix[static_cast<size_t>(n_packs)] - prefix[static_cast<size_t>(p0)];
+        int best_p1 = lo_p1;
+        int64_t best_err = -1;
+        for (int p1 = lo_p1; p1 <= max_p1; ++p1) {
+            const int64_t cand = prefix[static_cast<size_t>(p1)] - prefix[static_cast<size_t>(p0)];
+            const int64_t lhs = cand * rem_w;
+            const int64_t err = lhs >= rem_tokens ? (lhs - rem_tokens) : (rem_tokens - lhs);
+            if (best_err < 0 || err < best_err) {
+                best_err = err;
+                best_p1 = p1;
+            }
+        }
+        const int64_t toks = prefix[static_cast<size_t>(best_p1)] - prefix[static_cast<size_t>(p0)];
+        out.push_back({p0, best_p1, static_cast<int>(toks)});
+        p0 = best_p1;
     }
     return out;
 }

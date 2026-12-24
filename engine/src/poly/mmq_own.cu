@@ -547,6 +547,38 @@ void Mmq::quantize(const float* x, const int32_t* ids, void* xq, int ggml_type, 
     ck(cudaGetLastError(), "the rows as halves");
 }
 
+bool Mmq::supports_quantize_slice(int ggml_type, int64_t cols) {
+#if STRATA_POLY_X2
+    return x2_rows(ggml_type, cols);
+#else
+    (void) ggml_type;
+    (void) cols;
+    return false;
+#endif
+}
+
+void Mmq::quantize_slice(const float* x, const int32_t* ids, void* xq, int ggml_type, int64_t cols, int64_t ld,
+                         int64_t pack_rows, int64_t row_offset, int64_t total_rows, void* stream) {
+    if (pack_rows <= 0) return;
+#if STRATA_POLY_X2
+    if (x2_rows(ggml_type, cols)) {
+        nvfp4_x2_quantize_slice(x, ids, xq, cols, ld, pack_rows, row_offset, total_rows, stream);
+        return;
+    }
+#else
+    (void) x;
+    (void) ids;
+    (void) xq;
+    (void) ggml_type;
+    (void) cols;
+    (void) ld;
+    (void) row_offset;
+    (void) total_rows;
+    (void) stream;
+#endif
+    throw std::logic_error("strata-poly prompt product: quantize_slice is not supported for this matrix");
+}
+
 void Mmq::mul(const void* w, int ggml_type, int64_t w_rows, int64_t w_cols, size_t stride, int n, const void* xq,
               const int32_t* bounds, const int32_t* ids, int64_t total_rows, int64_t max_rows, float* dst,
               int64_t ld_dst, void* stream, const int32_t* from) {
