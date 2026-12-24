@@ -45500,7 +45500,7 @@
    "reads": [
     {
      "file": "engine/src/poly/bulk_pin_mirror.hpp",
-     "line": 412,
+     "line": 448,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -45533,7 +45533,7 @@
    "reads": [
     {
      "file": "engine/src/poly/bulk_pin_mirror.hpp",
-     "line": 407,
+     "line": 443,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -45554,7 +45554,7 @@
    "last_date": null,
    "status": "opt-in",
    "owner": "poly",
-   "note": "1: opt-in immutable contiguous-plane bulk pinned host mirror (1..4 VirtualAlloc/posix_memalign + cudaHostRegisterPortable slabs) for coalesced 2-call H2D Copy Engine staging on CUDA; default OFF leaving legacy mirror and staging paths byte-identical (engine/src/poly/bulk_pin_mirror.hpp, engine/src/poly/engine.cpp)",
+   "note": "1: opt-in immutable contiguous-plane bulk pinned host mirror (1..8 VirtualAlloc/posix_memalign + cudaHostRegisterPortable slabs with partial-prefix retention on OOM) for coalesced 2-call H2D Copy Engine staging on CUDA; default OFF leaving legacy mirror and staging paths byte-identical (engine/src/poly/bulk_pin_mirror.hpp, engine/src/poly/engine.cpp)",
    "retire_after": "",
    "retired_in": ""
   },

@@ -472,6 +472,187 @@ void test_cap_and_env() {
     }
 }
 
+void test_plan_max_slabs_8_and_keep_prefix() {
+    constexpr size_t kMiB = size_t(1) << 20;
+    constexpr size_t kGiB = size_t(1) << 30;
+    constexpr int kLayers = 40;
+    constexpr size_t kGuStep = 1310720;   // 1.25 MiB
+    constexpr size_t kDBytes = 655360;    // 0.625 MiB (1.875 MiB/expert)
+
+    // 1. 14200 MiB (~13.87 GiB) with max_slabs = 8 packs into 8 balanced ~1.73 GiB slabs (1.5 GiB target unit).
+    std::vector<BulkPinLayerInput> inputs14;
+    inputs14.reserve(kLayers);
+    for (int il = 0; il < kLayers; ++il) {
+        BulkPinLayerInput in{};
+        in.il = il;
+        in.gu_step = kGuStep;
+        in.d_bytes = kDBytes;
+        for (int e = 0; e < 200; ++e) in.cold_experts.push_back(e);
+        inputs14.push_back(std::move(in));
+    }
+    const size_t cap14 = size_t(14200) * kMiB;
+    const BulkPinPlan plan8 = plan_bulk_pin_mirror(inputs14, cap14, 8, 4096);
+    verify_plan_invariants(plan8, cap14, 8, 4096, "max_slabs=8 14200 MiB invariants");
+    expect(plan8.slabs.size() == 8, "max_slabs=8: 13.87 GiB packs into 8 slabs");
+    size_t min_slab = plan8.slabs[0].bytes;
+    size_t max_slab = plan8.slabs[0].bytes;
+    for (const auto& s : plan8.slabs) {
+        min_slab = std::min(min_slab, s.bytes);
+        max_slab = std::max(max_slab, s.bytes);
+    }
+    expect(min_slab > size_t(1400) * kMiB && max_slab < 2 * kGiB,
+           "max_slabs=8: each 13.87 GiB slab stays ~1.5-1.9 GiB");
+    expect(max_slab - min_slab < size_t(512) * kMiB, "max_slabs=8: slabs reasonably balanced");
+
+    // 2. 8.5 GiB packs into 6 slabs (~1.42 GiB each) with max_slabs = 8 vs 4 slabs (~2.13 GiB) with default max_slabs = 4.
+    const size_t cap85 = size_t(8704) * kMiB;
+    const BulkPinPlan plan8_85 = plan_bulk_pin_mirror(inputs14, cap85, 8, 4096);
+    const BulkPinPlan plan4_85 = plan_bulk_pin_mirror(inputs14, cap85, 4, 4096);
+    verify_plan_invariants(plan8_85, cap85, 8, 4096, "max_slabs=8 8.5 GiB invariants");
+    verify_plan_invariants(plan4_85, cap85, 4, 4096, "max_slabs=4 8.5 GiB invariants");
+    expect(plan8_85.slabs.size() == 6, "max_slabs=8: 8.5 GiB packs into 6 slabs (~1.5 GiB target)");
+    expect(plan4_85.slabs.size() == 4, "max_slabs=4: 8.5 GiB retains 4-slab (~2.5 GiB target) packing");
+
+    // 3. plan_bulk_pin_keep_prefix across every prefix of the 8-slab plan (including s=0, s=6/8, full, and s>slabs).
+    size_t kept_cold = 999;
+    size_t kept_lent = 999;
+    size_t used_slabs = 999;
+    expect(plan_bulk_pin_keep_prefix(plan8, 0, kept_cold, kept_lent, &used_slabs) == 0 && kept_cold == 0 &&
+               kept_lent == 0 && used_slabs == 0,
+           "keep_prefix(0): 0 bytes, 0 experts, and 0 used slabs");
+    for (size_t s = 1; s <= plan8.slabs.size() + 2; ++s) {
+        const size_t eff_s = std::min<size_t>(s, plan8.slabs.size());
+        size_t exp_cold = 0;
+        size_t exp_lent = 0;
+        size_t exp_used_slabs = 0;
+        for (const BulkPinLayerPlan& lp : plan8.layers) {
+            const bool ok = lp.gu_slab >= 0 && (size_t) lp.gu_slab < eff_s && lp.d_slab >= 0 &&
+                            (size_t) lp.d_slab < eff_s;
+            expect(bulk_pin_layer_registered(lp, eff_s) == ok, "bulk_pin_layer_registered matches slab bounds");
+            if (ok) {
+                exp_cold += lp.n_cold;
+                exp_lent += lp.experts.size() - lp.n_cold;
+                const size_t hi = (size_t) std::max(lp.gu_slab, lp.d_slab) + 1;
+                if (hi > exp_used_slabs) exp_used_slabs = hi;
+            }
+        }
+        size_t exp_bytes = 0;
+        for (size_t i = 0; i < exp_used_slabs; ++i) exp_bytes += plan8.slabs[i].bytes;
+        const size_t got_bytes = plan_bulk_pin_keep_prefix(plan8, s, kept_cold, kept_lent, &used_slabs);
+        expect(got_bytes == exp_bytes && kept_cold == exp_cold && kept_lent == exp_lent && used_slabs == exp_used_slabs,
+               "keep_prefix: exact kept bytes, used_slabs, and cold/lent counts");
+    }
+    const size_t kept6_bytes = plan_bulk_pin_keep_prefix(plan8, 6, kept_cold, kept_lent, &used_slabs);
+    expect(kept6_bytes > 9 * kGiB && kept6_bytes < 11 * kGiB && used_slabs == 6,
+           "keep_prefix(6/8): retains ~10.4 GiB across 6 used slabs");
+    expect(kept_cold * 100 >= plan8.n_cold_included * 68, "keep_prefix(6/8): retains ~70-75% of experts");
+
+    // 4. Explicit straddling layers where gu_slab == s - 1 and d_slab == s are cleanly excluded.
+    BulkPinPlan straddle{};
+    straddle.slabs = {{1 * kMiB}, {2 * kMiB}, {4 * kMiB}};
+    straddle.total_bytes = 7 * kMiB;
+    auto make_layer = [](int il, size_t n_cold, size_t n_lent, int gu_slab, int d_slab) {
+        BulkPinLayerPlan lp{};
+        lp.il = il;
+        lp.gu_step = 4096;
+        lp.d_bytes = 4096;
+        lp.n_cold = n_cold;
+        for (size_t i = 0; i < n_cold + n_lent; ++i) lp.experts.push_back((int) i);
+        lp.gu_slab = gu_slab;
+        lp.d_slab = d_slab;
+        return lp;
+    };
+    straddle.layers.push_back(make_layer(0, 5, 2, 0, 0));    // fully in slab 0
+    straddle.layers.push_back(make_layer(1, 6, 1, 0, 1));    // straddles slab 0 -> 1
+    straddle.layers.push_back(make_layer(2, 4, 3, 1, 1));    // fully in slab 1
+    straddle.layers.push_back(make_layer(3, 7, 0, 1, 2));    // straddles slab 1 -> 2
+    straddle.n_cold_included = 22;
+    straddle.n_lent_included = 6;
+
+    expect(bulk_pin_layer_registered(straddle.layers[0], 1), "straddle s=1: layer 0 registered");
+    expect(!bulk_pin_layer_registered(straddle.layers[1], 1), "straddle s=1: gu=0/d=1 excluded");
+    expect(!bulk_pin_layer_registered(straddle.layers[2], 1), "straddle s=1: layer 2 excluded");
+    expect(plan_bulk_pin_keep_prefix(straddle, 1, kept_cold, kept_lent) == 1 * kMiB && kept_cold == 5 && kept_lent == 2,
+           "straddle s=1: keeps only slab 0 and layer 0 (excludes gu=0/d=1 straddler)");
+
+    expect(bulk_pin_layer_registered(straddle.layers[1], 2), "straddle s=2: gu=0/d=1 included");
+    expect(bulk_pin_layer_registered(straddle.layers[2], 2), "straddle s=2: layer 2 included");
+    expect(!bulk_pin_layer_registered(straddle.layers[3], 2), "straddle s=2: gu=1/d=2 excluded");
+    expect(plan_bulk_pin_keep_prefix(straddle, 2, kept_cold, kept_lent) == 3 * kMiB && kept_cold == 15 &&
+               kept_lent == 6,
+           "straddle s=2: keeps slabs 0..1 and layers 0..2 (excludes gu=1/d=2 straddler)");
+
+    expect(plan_bulk_pin_keep_prefix(straddle, 3, kept_cold, kept_lent) == 7 * kMiB && kept_cold == 22 &&
+               kept_lent == 6,
+           "straddle s=3: keeps all slabs and all layers");
+
+    BulkPinLayerPlan invalid_neg = make_layer(9, 1, 0, -1, 0);
+    expect(!bulk_pin_layer_registered(invalid_neg, 3), "negative gu_slab rejected");
+    invalid_neg.gu_slab = 0;
+    invalid_neg.d_slab = -1;
+    expect(!bulk_pin_layer_registered(invalid_neg, 3), "negative d_slab rejected");
+
+    // 5. 0-surviving-layers guard: 1 large layer whose [gu] lands on slab 0 and [d] lands on slab 1.
+    BulkPinLayerInput single{};
+    single.il = 0;
+    single.gu_step = 20 * kMiB;
+    single.d_bytes = 10 * kMiB;
+    for (int e = 0; e < 100; ++e) single.cold_experts.push_back(e);   // gu=2000 MiB, d=1000 MiB -> 2 slabs at 1.5 GiB unit
+    const BulkPinPlan single_plan = plan_bulk_pin_mirror({single}, 4 * kGiB, 8, 4096);
+    verify_plan_invariants(single_plan, 4 * kGiB, 8, 4096, "single-layer straddle invariants");
+    expect(single_plan.slabs.size() == 2 && single_plan.layers.size() == 1 && single_plan.layers[0].gu_slab == 0 &&
+               single_plan.layers[0].d_slab == 1,
+           "single-layer straddle: gu on slab 0, d on slab 1");
+    expect(plan_bulk_pin_keep_prefix(single_plan, 1, kept_cold, kept_lent, &used_slabs) == 0 && kept_cold == 0 &&
+               kept_lent == 0 && used_slabs == 0,
+           "single-layer straddle s=1: 0 surviving layers returns 0 bytes, 0 experts, 0 used slabs");
+    expect(plan_bulk_pin_keep_prefix(single_plan, 2, kept_cold, kept_lent, &used_slabs) == single_plan.total_bytes &&
+               kept_cold == 100 && kept_lent == 0 && used_slabs == 2,
+           "single-layer straddle s=2: full plan survives across 2 slabs");
+
+    // 6. Unused trailing slab trimming when excluding a straddling layer leaves the last registered slab idle.
+    {
+        // Synthetic case: slab 0 holds layer 0, slab 1 holds only layer 1's [gu] (its [d] is on slab 2).
+        BulkPinPlan trailing{};
+        trailing.slabs = {{1 * kMiB}, {2 * kMiB}, {4 * kMiB}};
+        trailing.total_bytes = 7 * kMiB;
+        trailing.layers.push_back(make_layer(0, 8, 2, 0, 0));
+        trailing.layers.push_back(make_layer(1, 9, 1, 1, 2));
+        trailing.n_cold_included = 17;
+        trailing.n_lent_included = 3;
+
+        const size_t bytes_s2 = plan_bulk_pin_keep_prefix(trailing, 2, kept_cold, kept_lent, &used_slabs);
+        expect(used_slabs == 1 && bytes_s2 == 1 * kMiB && kept_cold == 8 && kept_lent == 2,
+               "trailing idle slab trimmed: s=2 drops unused slab 1 and keeps only slab 0 (1 MiB)");
+        const size_t bytes_s3 = plan_bulk_pin_keep_prefix(trailing, 3, kept_cold, kept_lent, &used_slabs);
+        expect(used_slabs == 3 && bytes_s3 == 7 * kMiB && kept_cold == 17 && kept_lent == 3,
+               "trailing idle slab s=3: full plan uses all 3 slabs");
+    }
+    {
+        // Real planner case: layer 0 fits wholly in slab 0 (1400 MiB); layer 1 straddles slab 1 (2000 MiB) -> slab 2 (1000 MiB).
+        BulkPinLayerInput l0{};
+        l0.il = 0;
+        l0.gu_step = 7 * kMiB;
+        l0.d_bytes = 7 * kMiB;
+        for (int e = 0; e < 100; ++e) l0.cold_experts.push_back(e);   // 700 + 700 = 1400 MiB
+        BulkPinLayerInput l1{};
+        l1.il = 1;
+        l1.gu_step = 20 * kMiB;
+        l1.d_bytes = 10 * kMiB;
+        for (int e = 0; e < 100; ++e) l1.cold_experts.push_back(e);   // 2000 + 1000 = 3000 MiB
+
+        const BulkPinPlan tp = plan_bulk_pin_mirror({l0, l1}, 6 * kGiB, 8, 4096);
+        verify_plan_invariants(tp, 6 * kGiB, 8, 4096, "real-planner trailing idle slab invariants");
+        expect(tp.slabs.size() == 3 && tp.layers.size() == 2, "real-planner trailing: 3 slabs, 2 layers");
+        expect(tp.layers[0].gu_slab == 0 && tp.layers[0].d_slab == 0, "real-planner trailing: layer 0 in slab 0");
+        expect(tp.layers[1].gu_slab == 1 && tp.layers[1].d_slab == 2,
+               "real-planner trailing: layer 1 straddles slab 1 -> 2");
+        const size_t got_b = plan_bulk_pin_keep_prefix(tp, 2, kept_cold, kept_lent, &used_slabs);
+        expect(used_slabs == 1 && got_b == tp.slabs[0].bytes && kept_cold == 100 && kept_lent == 0,
+               "real-planner trailing s=2: excludes straddling layer 1 and trims unused slab 1");
+    }
+}
+
 }   // namespace
 
 int main() {
@@ -481,6 +662,7 @@ int main() {
     test_coalesce_runs();
     test_cold_lent_non_interleaving_and_ptr_sort();
     test_cap_and_env();
+    test_plan_max_slabs_8_and_keep_prefix();
     if (g_fail != 0) {
         std::fprintf(stderr, "poly_bulk_pin_mirror_test: %d failure(s)\n", g_fail);
         return 1;

@@ -271,11 +271,12 @@ inline BulkPinPlan plan_bulk_pin_mirror(const std::vector<BulkPinLayerInput>& la
 
     if (plan.layers.empty()) return plan;
 
-    // Pack whole per-layer [gu] and [d] planes into 1..max_slabs balanced slabs (~2.5 GiB target per slab).
-    constexpr size_t kSlabTargetUnit = size_t(5) << 29;   // 2.5 GiB
+    // Pack whole per-layer [gu] and [d] planes into 1..max_slabs balanced slabs
+    // (~1.5 GiB target per slab when max_slabs >= 8, ~2.5 GiB otherwise).
+    const size_t slab_target_unit = (max_slabs >= 8) ? (size_t(3) << 29) : (size_t(5) << 29);
     const size_t raw_target =
-        (used_bytes <= std::numeric_limits<size_t>::max() - (kSlabTargetUnit - 1))
-            ? (used_bytes + kSlabTargetUnit - 1) / kSlabTargetUnit
+        (used_bytes <= std::numeric_limits<size_t>::max() - (slab_target_unit - 1))
+            ? (used_bytes + slab_target_unit - 1) / slab_target_unit
             : (size_t) max_slabs;
     int target_slabs = (int) std::clamp<size_t>(raw_target, size_t(1), (size_t) max_slabs);
     target_slabs = std::min<int>(target_slabs, (int) (2 * plan.layers.size()));
@@ -319,6 +320,41 @@ inline BulkPinPlan plan_bulk_pin_mirror(const std::vector<BulkPinLayerInput>& la
 
     plan.total_bytes = used_bytes;
     return plan;
+}
+
+inline bool bulk_pin_layer_registered(const BulkPinLayerPlan& lp, size_t registered_slabs) noexcept {
+    return lp.gu_slab >= 0 && (size_t) lp.gu_slab < registered_slabs && lp.d_slab >= 0 &&
+           (size_t) lp.d_slab < registered_slabs;
+}
+
+inline size_t plan_bulk_pin_keep_prefix(const BulkPinPlan& plan, size_t registered_slabs,
+                                        size_t& kept_cold_out, size_t& kept_lent_out,
+                                        size_t* used_slabs_out = nullptr) noexcept {
+    kept_cold_out = 0;
+    kept_lent_out = 0;
+    if (used_slabs_out) *used_slabs_out = 0;
+    const size_t n_slabs = std::min<size_t>(registered_slabs, plan.slabs.size());
+    if (n_slabs == 0) return 0;
+
+    size_t kept_layers = 0;
+    size_t used_slabs = 0;
+    for (const BulkPinLayerPlan& lp : plan.layers) {
+        if (lp.experts.empty() || !bulk_pin_layer_registered(lp, n_slabs)) continue;
+        const size_t nc = std::min<size_t>(lp.n_cold, lp.experts.size());
+        kept_cold_out += nc;
+        kept_lent_out += lp.experts.size() - nc;
+        const size_t max_slab = (size_t) std::max(lp.gu_slab, lp.d_slab);
+        if (max_slab + 1 > used_slabs) used_slabs = max_slab + 1;
+        ++kept_layers;
+    }
+    if (kept_layers == 0 || used_slabs == 0) return 0;
+    if (used_slabs_out) *used_slabs_out = used_slabs;
+
+    size_t kept_bytes = 0;
+    for (size_t s = 0; s < used_slabs; ++s) {
+        kept_bytes = detail::bulk_pin_sat_add(kept_bytes, plan.slabs[s].bytes);
+    }
+    return kept_bytes;
 }
 
 inline void sort_experts_by_bulk_pin_ptr(int32_t* first, int32_t* last,

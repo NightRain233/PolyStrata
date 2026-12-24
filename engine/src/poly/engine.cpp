@@ -1094,25 +1094,28 @@ void free_pieces(std::vector<MirrorPiece>& pieces) {
 }
 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
-void free_bulk_pin_slabs(std::vector<BulkPinSlab>& slabs) noexcept {
-    for (BulkPinSlab& s : slabs) {
-        if (!s.base) continue;
-        if (s.registered) {
-            if (cudaHostUnregister(s.base) != cudaSuccess) (void) cudaGetLastError();
-            s.registered = false;
-        }
-#ifdef _WIN32
-        if (s.win_valloc) {
-            VirtualFree(s.base, 0, MEM_RELEASE);
-        } else {
-            std::free(s.base);
-        }
-#else
-        std::free(s.base);
-#endif
-        s.base = nullptr;
-        s.bytes = 0;
+void free_bulk_pin_slab(BulkPinSlab& s) noexcept {
+    if (!s.base) return;
+    if (s.registered) {
+        if (cudaHostUnregister(s.base) != cudaSuccess) (void) cudaGetLastError();
+        s.registered = false;
     }
+#ifdef _WIN32
+    if (s.win_valloc) {
+        VirtualFree(s.base, 0, MEM_RELEASE);
+    } else {
+        std::free(s.base);
+    }
+#else
+    std::free(s.base);
+#endif
+    s.base = nullptr;
+    s.bytes = 0;
+    s.win_valloc = false;
+}
+
+void free_bulk_pin_slabs(std::vector<BulkPinSlab>& slabs) noexcept {
+    for (BulkPinSlab& s : slabs) free_bulk_pin_slab(s);
     slabs.clear();
 }
 #endif
@@ -25891,25 +25894,29 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
     if (!bulk_pin_.empty()) {
         const int il = (int) (&L - layers_.data());
         coalesce_bulk_pin_runs(experts, m, step, bulk_pin_.gu_layer(il), n_expert_, bulk_pin_gu_runs_, &stage_rest_);
-        coalesce_bulk_pin_runs(experts, m, L.d_bytes, bulk_pin_.d_layer(il), n_expert_, bulk_pin_d_runs_, nullptr);
-        for (const BulkPinDmaRun& r : bulk_pin_gu_runs_) {
-            const size_t bytes = (size_t) r.count * step;
-            ck(cudaMemcpyAsync(sb + (size_t) r.j0 * step, r.src, bytes, cudaMemcpyHostToDevice, cs(stream)),
-               "expert staging");
-            stats_.htod_bytes += (int64_t) bytes;
-            ++stats_.htod_count;
+        if (!bulk_pin_gu_runs_.empty()) {
+            coalesce_bulk_pin_runs(experts, m, L.d_bytes, bulk_pin_.d_layer(il), n_expert_, bulk_pin_d_runs_, nullptr);
+            for (const BulkPinDmaRun& r : bulk_pin_gu_runs_) {
+                const size_t bytes = (size_t) r.count * step;
+                ck(cudaMemcpyAsync(sb + (size_t) r.j0 * step, r.src, bytes, cudaMemcpyHostToDevice, cs(stream)),
+                   "expert staging");
+                stats_.htod_bytes += (int64_t) bytes;
+                ++stats_.htod_count;
+            }
+            for (const BulkPinDmaRun& r : bulk_pin_d_runs_) {
+                const size_t bytes = (size_t) r.count * L.d_bytes;
+                ck(cudaMemcpyAsync(sb + down_at + (size_t) r.j0 * L.d_bytes, r.src, bytes, cudaMemcpyHostToDevice,
+                                   cs(stream)),
+                   "expert staging");
+                stats_.htod_bytes += (int64_t) bytes;
+                ++stats_.htod_count;
+            }
+            if (!stage_rest_.empty()) stage_rest(L, experts, stage_rest_, m, stream, alone, at);
+            ck(cudaMemsetAsync(sb + down_at + (size_t) m * L.d_bytes, 0, kTail, cs(stream)), "expert staging");
+            return;
         }
-        for (const BulkPinDmaRun& r : bulk_pin_d_runs_) {
-            const size_t bytes = (size_t) r.count * L.d_bytes;
-            ck(cudaMemcpyAsync(sb + down_at + (size_t) r.j0 * L.d_bytes, r.src, bytes, cudaMemcpyHostToDevice,
-                               cs(stream)),
-               "expert staging");
-            stats_.htod_bytes += (int64_t) bytes;
-            ++stats_.htod_count;
-        }
-        if (!stage_rest_.empty()) stage_rest(L, experts, stage_rest_, m, stream, alone, at);
-        ck(cudaMemsetAsync(sb + down_at + (size_t) m * L.d_bytes, 0, kTail, cs(stream)), "expert staging");
-        return;
+        stage_rest_.clear();
+        bulk_pin_d_runs_.clear();
     }
 #endif
     if (!mirror_of_.empty()) {
@@ -26469,7 +26476,7 @@ void Engine::build_mirror() {
 #endif
         const size_t cap_bytes = bulk_pin_mirror_cap_bytes(total_ram, avail_ram, opt_.ple_direct != 0);
         const size_t slab_align = std::max<size_t>(4096, page_bytes());
-        const BulkPinPlan plan = plan_bulk_pin_mirror(inputs, cap_bytes, 4, slab_align);
+        const BulkPinPlan plan = plan_bulk_pin_mirror(inputs, cap_bytes, 8, slab_align);
         if (plan.total_bytes == 0 || plan.slabs.empty()) {
             std::fprintf(stderr, "strata-poly: bulk pinned mirror skipped (cap %.2f GiB, 0 experts fit)\n",
                          (double) cap_bytes / (double) (size_t(1) << 30));
@@ -26539,27 +26546,74 @@ void Engine::build_mirror() {
             for (int i = 0; i < (int) tasks.size(); ++i) copy_one(i);
         const double fill_ms = ms_since(t0);
         const Clock::time_point t_pin = Clock::now();
+        const size_t planned_slabs = slabs.size();
+        size_t n_registered = 0;
+        const char* fail_msg = nullptr;
+        size_t fail_slab = 0;
+        size_t fail_bytes = 0;
         for (size_t s = 0; s < slabs.size(); ++s) {
             const cudaError_t err = cudaHostRegister(slabs[s].base, slabs[s].bytes, cudaHostRegisterPortable);
             if (err != cudaSuccess) {
-                const char* msg = cudaGetErrorString(err);
+                fail_msg = cudaGetErrorString(err);
                 (void) cudaGetLastError();
-                const size_t fail_bytes = slabs[s].bytes;
-                free_bulk_pin_slabs(slabs);
-                std::fprintf(stderr,
-                             "strata-poly: bulk pinned mirror: cudaHostRegister failed on slab %zu (%.2f GiB): %s; "
-                             "falling back to staged copy\n",
-                             s, (double) fail_bytes / (double) (size_t(1) << 30), msg ? msg : "unknown error");
-                return;
+                fail_slab = s;
+                fail_bytes = slabs[s].bytes;
+                if (s == 0) {
+                    free_bulk_pin_slabs(slabs);
+                    std::fprintf(stderr,
+                                 "strata-poly: bulk pinned mirror: cudaHostRegister failed on slab %zu (%.2f GiB): %s; "
+                                 "falling back to staged copy\n",
+                                 s, (double) fail_bytes / (double) (size_t(1) << 30),
+                                 fail_msg ? fail_msg : "unknown error");
+                    return;
+                }
+                for (size_t j = s; j < slabs.size(); ++j) free_bulk_pin_slab(slabs[j]);
+                slabs.resize(s);
+                break;
             }
             slabs[s].registered = true;
+            ++n_registered;
         }
         const double pin_ms = ms_since(t_pin);
+
+        size_t kept_cold = 0;
+        size_t kept_lent = 0;
+        size_t used_slabs = 0;
+        const size_t plan_kept_bytes =
+            plan_bulk_pin_keep_prefix(plan, n_registered, kept_cold, kept_lent, &used_slabs);
+        if (plan_kept_bytes == 0 || (kept_cold + kept_lent) == 0 || used_slabs == 0) {
+            free_bulk_pin_slabs(slabs);
+            bulk_pin_.clear_metadata();
+            std::fprintf(stderr,
+                         "strata-poly: bulk pinned mirror: slab %zu (%.2f GiB) cudaHostRegister failed (%s); "
+                         "0 layers complete in %zu/%zu slabs; falling back to staged copy\n",
+                         fail_slab, (double) fail_bytes / (double) (size_t(1) << 30),
+                         fail_msg ? fail_msg : "unknown error", n_registered, planned_slabs);
+            return;
+        }
+        if (used_slabs < slabs.size()) {
+            for (size_t j = used_slabs; j < slabs.size(); ++j) free_bulk_pin_slab(slabs[j]);
+            slabs.resize(used_slabs);
+        }
+
+        size_t kept_bytes = 0;
+        for (const BulkPinSlab& sb : slabs) kept_bytes += sb.bytes;
+
+        if (n_registered < planned_slabs) {
+            std::fprintf(stderr,
+                         "strata-poly: bulk pinned mirror: slab %zu (%.2f GiB) cudaHostRegister failed (%s); "
+                         "keeping %zu/%zu slabs (%.2f GiB, %zu experts)\n",
+                         fail_slab, (double) fail_bytes / (double) (size_t(1) << 30),
+                         fail_msg ? fail_msg : "unknown error", slabs.size(), planned_slabs,
+                         (double) kept_bytes / (double) (size_t(1) << 30), kept_cold + kept_lent);
+        }
+
         bulk_pin_.n_layer = (int) layers_.size();
         bulk_pin_.n_expert = n_expert_;
         bulk_pin_.gu_of.assign(layers_.size() * ne, nullptr);
         bulk_pin_.d_of.assign(layers_.size() * ne, nullptr);
         for (const BulkPinLayerPlan& lp : plan.layers) {
+            if (!bulk_pin_layer_registered(lp, used_slabs)) continue;
             for (size_t pos = 0; pos < lp.experts.size(); ++pos) {
                 const size_t idx = (size_t) lp.il * ne + (size_t) lp.experts[pos];
                 bulk_pin_.gu_of[idx] = slabs[(size_t) lp.gu_slab].base + lp.gu_off + pos * lp.gu_step;
@@ -26567,17 +26621,18 @@ void Engine::build_mirror() {
             }
         }
         bulk_pin_.slabs = std::move(slabs);
-        bulk_pin_.total_bytes = plan.total_bytes;
+        bulk_pin_.total_bytes = kept_bytes;
         for (const BulkPinLayerPlan& lp : plan.layers) {
+            if (!bulk_pin_layer_registered(lp, used_slabs)) continue;
             const Layer& L = layers_[(size_t) lp.il];
             expert_runs(L, n_expert_, [&](int e) { return bulk_pin_.has(lp.il, e); }, drop_pages);
         }
-        const size_t n_total = plan.n_cold_included + plan.n_lent_included;
+        const size_t n_total = kept_cold + kept_lent;
         std::fprintf(stderr,
                      "strata-poly: bulk pinned mirror: %zu experts (%zu cold + %zu lent) in %.2f GiB across %zu "
                      "slab(s) in %.0f ms (fill %.0f ms, pin %.0f ms)\n",
-                     n_total, plan.n_cold_included, plan.n_lent_included,
-                     (double) plan.total_bytes / (double) (size_t(1) << 30), bulk_pin_.slabs.size(), ms_since(t0),
+                     n_total, kept_cold, kept_lent,
+                     (double) bulk_pin_.total_bytes / (double) (size_t(1) << 30), bulk_pin_.slabs.size(), ms_since(t0),
                      fill_ms, pin_ms);
         return;
     }
