@@ -20581,6 +20581,18 @@ void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, f
     }
 #endif
 #else
+    if (metal_detail::metal_dense_i8_r256_opt_enabled() && n >= 128 && n <= 256 && mmq_ && !prompt_lent_ &&
+        !work_lent_ && w1.type == w2.type && w1.n_in == w2.n_in && w1.n_out == w2.n_out &&
+        w1.scale == 1.0f && w2.scale == 1.0f && !(half_sum_guard_ && Mmq::half_sums((int) w1.type))) {
+        if (xq_is_half && xq != nullptr && !xh_in && quantize_once() && same_x_ > 0 && mm_rows_active(w1.n_in) && held_xq_ != xq)
+            hold_x(x, w1.n_in, n, -1, xq);
+        const bool held = quantize_once() && same_x_ > 0 && held_x_ == x && held_xq_ && held_cols_ == w1.n_in && held_n_ == n;
+        const void* const xh_arg = xh_in ? xh_in : ((xq_is_half && xq) ? xq : nullptr);
+        const void* const xp = xh_arg ? xh_arg : (held ? held_xq_ : static_cast<const void*>(x));
+        poly::DenseI8EpochScope i8_ep((held && xp == held_xq_) ? held_x_epoch() : 0);
+        if (metal_detail::metal_dense_i8_mul_pair(w1.p, w2.p, (int) w1.type, w1.n_out, w2.n_out, w1.n_in, xp, !xh_arg && !held, n, y1, y2, st_))
+            return;
+    }
     if (xq_is_half && xq != nullptr && n >= kStageRows && w1.n_in == w2.n_in &&
         !(half_sum_guard_ && (Mmq::half_sums((int) w1.type) || Mmq::half_sums((int) w2.type)))) {
         SameX same(*this);
@@ -21077,6 +21089,10 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
 #if defined(STRATA_GPU_METAL)
         // On Metal, Mmq::quantize() writes type-independent FP16 (or Q8_1), so reuse across mixed-type SameX weights.
         const bool held = keep && held_x_ == x && held_xq_ != nullptr && held_cols_ == w.n_in && held_n_ == n;
+        if (!held && !guard && (!keep || (held_x_ != nullptr && held_x_ != x)) &&
+            metal_detail::metal_dense_i8_r256_opt_enabled() && n >= 128 &&
+            metal_detail::metal_dense_i8_mul_f32(w.p, (int) w.type, w.n_out, w.n_in, x, n, y, st_))
+            return;
 #else
         const bool held = keep && held_x_ == x && held_xq_ != nullptr && held_cols_ == w.n_in && held_n_ == n && held_type_ == (int) w.type;
 #endif

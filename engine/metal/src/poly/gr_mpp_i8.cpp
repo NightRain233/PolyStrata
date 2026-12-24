@@ -835,9 +835,34 @@ bool metal_gr_mpp_up_gate_mean(bool has_split, const float* lo_in, void* lo_h_sc
             // Step A1: (Split +) scaled SiLU -> K=256 INT8 + scales in lo_h_scratch
             launch_silu_i8_k256(has_split, lo_in, lo_i8, lo_s, out_inj, hc_lr, hc, rows, stream);
 
-            // Step A2: Q8_0 / TileQ8_0_K8 -> K=256 INT8 + scales in w_up_h_scratch
-            metal_detail::gr_mpp_dequant_q8_0_to_i8_k256_raw(
-                w_up_q8, w_i8, w_s, 4 * n_embd, hc_lr, stream, w_up_fmt == PlanarPackFormat::Q8_0_K8);
+            // Step A2: Q8_0 / TileQ8_0_K8 -> K=256 INT8 + scales (PersistentWCache fmt_tag=3 when opt-in active,
+            // else w_up_h_scratch).
+            bool w_hit = false;
+            void* w_cached = nullptr;
+            const int64_t w_no = int64_t(4) * int64_t(n_embd);
+            const int64_t w_ni = int64_t(hc_lr);
+            if (metal_detail::metal_dense_i8_r256_opt_enabled()) {
+                const size_t w_part = w_i8_b + align256(w_s_raw);
+                const size_t w_src_bytes = size_t(quant::row_bytes(8, hc_lr)) * size_t(w_no);
+                w_cached = metal_detail::metal_persistent_wcache_lookup_or_alloc(
+                    stream, w_up_q8, /*type=*/8, w_no, w_ni, /*fmt_tag=*/3, w_part, w_src_bytes, w_hit);
+                if (w_cached != nullptr) {
+                    w_i8 = w_cached;
+                    w_s = static_cast<uint8_t*>(w_cached) + w_i8_b;
+                }
+            }
+            if (!w_hit) {
+                try {
+                    metal_detail::gr_mpp_dequant_q8_0_to_i8_k256_raw(
+                        w_up_q8, w_i8, w_s, 4 * n_embd, hc_lr, stream, w_up_fmt == PlanarPackFormat::Q8_0_K8);
+                } catch (...) {
+                    if (w_cached != nullptr) {
+                        metal_detail::metal_persistent_wcache_rollback_alloc(
+                            stream, w_up_q8, /*type=*/8, w_no, w_ni, /*fmt_tag=*/3, w_cached);
+                    }
+                    throw;
+                }
+            }
 
             // Step A3: INT8 MPP up+gate-mean -> out_mixed (V2 64x64x256 TGSM-staged when opted in & eligible, else V1)
             if (metal_gr_prefill_i8_v2_enabled() && hc_lr == 256 && (n_embd & 7) == 0 &&
