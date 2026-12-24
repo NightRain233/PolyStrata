@@ -729,6 +729,22 @@ strata::poly::DiskPrefixLoad load_shared_prefix_file(Engine& engine, uint64_t bi
                                                      bool unlink_on_corrupt = true);
 std::string index_disk_pin_named(Session& ss, const std::string& slot_name, const std::string& file_name, bool& io);
 
+// Opt-in Metal partial-cache streaming warmup round cap (0 = Default-OFF legacy swap-delta check).
+int metal_stream_warmup_rounds() noexcept {
+#if defined(STRATA_GPU_METAL)
+    static const int n = strata::poly::parse_stream_warmup_rounds_env(
+        std::getenv("STRATA_METAL_STREAM_WARMUP_ROUNDS"));
+    return n;
+#else
+    return 0;
+#endif
+}
+
+bool engine_all_cached(const Engine& engine) noexcept {
+    const int tot = engine.total_experts();
+    return tot == 0 || engine.cached_experts() >= tot;
+}
+
 // What the conversation cache is told on the command line.
 struct CacheFlags {
     CacheOptions o;
@@ -1919,7 +1935,9 @@ struct Session {
                 const bool ask = guesses.begin(blocks, policy, engine.guesses_at_once());
                 // the round's time, as the policy counts it: a window of `in` tokens wrote n of them
                 const auto count = [&](int in, int n, bool fused = false) {
-                    const bool warmup = engine.stats().swapped_experts > round_swaps0;
+                    const bool warmup = strata::poly::is_stream_warmup_round(
+                        metal_stream_warmup_rounds(), engine_all_cached(engine), decode_steps,
+                        engine.stats().swapped_experts, round_swaps0);
                     return guesses.end(in, n, ms_since(round), engine.took_record(), fused, warmup);
                 };
                 const bool have_prefetched = ask && prefetched_draft && prefetched_anchor == t &&
@@ -2571,7 +2589,9 @@ struct Session {
                     const double rtps = (double) (right + 1) * 1000.0 / std::max(0.5, win_round_ms);
                     ema_win8_tps = ema_win8_tps <= 0.0 ? rtps : (0.85 * ema_win8_tps + 0.15 * rtps);
                 }
-                const bool win_warmup = engine.stats().swapped_experts > round_swaps0;
+                const bool win_warmup = strata::poly::is_stream_warmup_round(
+                    metal_stream_warmup_rounds(), engine_all_cached(engine), decode_steps,
+                    engine.stats().swapped_experts, round_swaps0);
                 policy.observe(use.lookup, use.t, right, match,
                                guesses.end(use.t, right + 1, win_round_ms, win_recorded, engine.fused_draft_ready(),
                                            win_warmup));
@@ -4053,6 +4073,7 @@ int serve(Session& ss) {
         bool prefetched = false;
         int32_t prefetched_anchor = -1;
         int64_t prefetched_pos = -1;
+        int64_t decode_steps = 0;
         void reset(int s, int max_t, double min_slope) {
             slot = s;
             guesses = Guesses{};
@@ -4061,6 +4082,7 @@ int serve(Session& ss) {
             prefetched = false;
             prefetched_anchor = -1;
             prefetched_pos = -1;
+            decode_steps = 0;
         }
     } solo_df2;
     struct BatchDf2Adaptive {
@@ -4617,10 +4639,13 @@ int serve(Session& ss) {
                         (engine.guesses_at_once() && !engine.is_dmtp_active()) ? engine.effective_dflash2_conf_cut()
                                                                                : 0.f;
                     const int64_t solo_swaps0 = engine.stats().swapped_experts;
+                    ++solo_df2.decode_steps;
                     const bool ask = !solo_sam_copy && tb_allows_spec &&
                                      solo_df2.guesses.begin(/*blocks=*/true, solo_df2.policy, /*at_once=*/true);
                     const auto count = [&](int in, int n, bool fused = false) {
-                        const bool warmup = engine.stats().swapped_experts > solo_swaps0;
+                        const bool warmup = strata::poly::is_stream_warmup_round(
+                            metal_stream_warmup_rounds(), engine_all_cached(engine), solo_df2.decode_steps,
+                            engine.stats().swapped_experts, solo_swaps0);
                         return solo_df2.guesses.end(in, n, ms_since(round), engine.took_record(), fused, warmup);
                     };
                     const bool have_prefetched = !solo_sam_copy && solo_df2.prefetched &&
