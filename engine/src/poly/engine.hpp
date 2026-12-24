@@ -2279,7 +2279,7 @@ protected:
     void ensure_stage();
     void stage_pins();   ///< h_stage_, once an expert is staged
     void start_swaps();
-    void plan_ahead(Layer& L, int il);
+    void plan_ahead(Layer& L, int il, bool uncapped = false);
     void run(const int32_t* tokens, int n);
     bool try_eval_full_graph(const int32_t* tokens, bool picks, bool keep_logits);
     bool try_window_full_graph(const int32_t* tokens, int t, bool picks, bool want_fuse, const PolyTreeSpec* tree,
@@ -2655,7 +2655,7 @@ protected:
     void regrow_metal_scratch_to_batch(size_t extra_need_bytes = 0);
 #endif
     void fill_now();
-    void widen_stage(bool two_layers = false);
+    void widen_stage(bool two_layers = false, size_t max_wide_bytes = 0);
     void narrow_stage();
     void trim_stage();
     void resize_card_cache(int mib);   ///< resize_cache() and mind_vram() for this engine's card
@@ -2670,7 +2670,7 @@ protected:
     int64_t kv_grow() const;    ///< cover()'s step: kKvGrow, or kKvGrowBatch with batch slots off Metal
     int64_t kv_ahead() const;   ///< and the rows it maps past the call's
     void held_is_budget();
-    void settle_swaps();
+    void settle_swaps(bool drain_loan = true);
     virtual void clear_arch_graphs() {}
     /// Additional external reserve requested above the startup reserve via VRAM <mib>.
     /// Propagated into balanced Metal's small_cap (process-local) and > 24 GiB pre-launch host_reserve
@@ -3598,6 +3598,8 @@ protected:
     bool cuda_moe_agg_enabled_ = false;
     int cuda_agg_win_outer_cap_ = 0;
     int cuda_agg_ring_stage_ = 0;
+    int cuda_agg_ring_stage_cap_mib_ = 0;
+    bool cuda_agg_async_return_ = false;
     Mapped cuda_agg_map_{};                       ///< temporary VMM loan buffer, unmapped by cuda_agg_give() / end_read()
     bool cuda_agg_lent_ = false;
     size_t cuda_agg_cut_ = 0;
@@ -3794,6 +3796,7 @@ protected:
         int e = 0;
         uint8_t* slot = nullptr;
         const uint8_t* mirror = nullptr;
+        bool mapped = false;  ///< snapshotted on main thread so copy_loan_batches() never reads kept_ unlocked
     };
     struct AsyncLoanReturn {
         std::vector<LoanEntry> entries;
