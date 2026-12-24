@@ -2601,6 +2601,10 @@ bool Mmq::reads_by_index(int, int64_t) { return false; }
 bool Mmq::int8(int ggml_type, int64_t w_cols) { return mmq_block(ggml_type) && w_cols % 32 == 0; }
 bool Mmq::nvfp4(int, int64_t) { return false; }
 bool Mmq::nvfp4_fast() { return false; }
+bool Mmq::supports_quantize_slice(int, int64_t) { return false; }
+void Mmq::quantize_slice(const float*, const int32_t*, void*, int, int64_t, int64_t, int64_t, int64_t, int64_t, void*) {
+    throw std::logic_error("SYCL MMQ quantize_slice is not supported");
+}
 
 // The rows as halves (the XMX and dense products' input) at xq_halves_at(); the Q8_1 blocks before them are written
 // only for the integer kernel, from the halves (q8_1_from_halves), by the product that takes it.

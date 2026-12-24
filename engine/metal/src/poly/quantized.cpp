@@ -2751,6 +2751,10 @@ bool Mmq::reads_by_index(int,int64_t cols) {
 bool Mmq::int8(int,int64_t) { return false; }   // rows in q8_1 or fp16 here, never gemm_iq_i8_quantize's
 bool Mmq::nvfp4(int,int64_t) { return false; }
 bool Mmq::nvfp4_fast() { return false; }
+bool Mmq::supports_quantize_slice(int,int64_t) { return false; }
+void Mmq::quantize_slice(const float*,const int32_t*,void*,int,int64_t,int64_t,int64_t,int64_t,int64_t,void*) {
+    throw std::logic_error("Metal MMQ quantize_slice is not supported");
+}
 namespace {
 bool is_apple9_iq_sg2_type(int type) {
     return type == 16 || type == 17 || type == 18 || type == 19 ||

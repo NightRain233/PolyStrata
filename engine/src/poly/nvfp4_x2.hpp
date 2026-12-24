@@ -141,6 +141,11 @@ bool nvfp4_x2_built();
 /// format above; cols a multiple of x2::kK.
 void nvfp4_x2_quantize(const float* x, const int32_t* ids, void* xq, int64_t cols, int64_t ld, int64_t rows,
                        void* stream);
+/// Quantize `pack_rows` rows of x directly into row range [row_offset, row_offset + pack_rows) of a `total_rows`
+/// NVFP4 x2 activation buffer `xq` (writing blocks at (row_offset + r) * row_bytes(cols) and float row scales at
+/// total_rows * row_bytes(cols) + (row_offset + r) * sizeof(float)). Output is bit-identical to nvfp4_x2_quantize().
+void nvfp4_x2_quantize_slice(const float* x, const int32_t* ids, void* xq, int64_t cols, int64_t ld, int64_t pack_rows,
+                             int64_t row_offset, int64_t total_rows, void* stream);
 /// Mmq::mul()'s product for NVFP4 matrices from rows nvfp4_x2_quantize() wrote (total_rows of them); with `from`,
 /// row i of the product is row from[i] of xq.
 void nvfp4_x2_mul(const void* w, int64_t w_rows, int64_t w_cols, size_t stride, int n, const void* xq,

@@ -139,6 +139,13 @@ void Mmq::quantize(const float* x, const int32_t* ids, void* xq, int type, int64
     ck("mmq quantize");
 }
 
+bool Mmq::supports_quantize_slice(int, int64_t) { return false; }
+
+void Mmq::quantize_slice(const float*, const int32_t*, void*, int, int64_t, int64_t, int64_t, int64_t, int64_t,
+                         void*) {
+    throw std::logic_error("strata-poly prompt product: quantize_slice is not supported on this path");
+}
+
 bool Mmq::reads_by_index(int, int64_t) { return false; }
 
 bool Mmq::int8(int, int64_t) { return false; }

@@ -56,9 +56,10 @@ __global__ void probe_kernel(int* has) {
 #endif
 
 // One warp a row: the row's scale from its largest |value|, then each 16 values' two terms, a lane's sub-blocks
-// lane, lane + 32, ...
+// lane, lane + 32, ...  Writes `rows` quantized rows starting at destination row `row_offset` inside a
+// `total_rows`-row buffer whose float scales live at `total_rows * row_bytes(cols)`.
 __global__ void quantize_kernel(const float* __restrict__ x, const int32_t* __restrict__ ids, uint8_t* __restrict__ xq,
-                                int cols, int64_t ld, int64_t rows) {
+                                int cols, int64_t ld, int64_t rows, int64_t row_offset, int64_t total_rows) {
 #ifdef STRATA_X2_FP4
     const int lane = threadIdx.x % 32;
     const int64_t r = (int64_t) blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
@@ -71,7 +72,8 @@ __global__ void quantize_kernel(const float* __restrict__ x, const int32_t* __re
     }
     for (int o = 16; o > 0; o /= 2) m = max_abs(m, __shfl_xor_sync(0xffffffffu, m, o));
     const float g = row_scale(m);
-    uint8_t* row = xq + (size_t) r * row_bytes(cols);
+    const int64_t dst_r = row_offset + r;
+    uint8_t* row = xq + (size_t) dst_r * row_bytes(cols);
     for (int s = lane; s < cols / 16; s += 32) {
         float v[16];
         for (int q = 0; q < 4; ++q) {
@@ -93,7 +95,7 @@ __global__ void quantize_kernel(const float* __restrict__ x, const int32_t* __re
             ((uint32_t*) (blk + 4 + 8 * sub))[1] = q[1];
         }
     }
-    if (lane == 0) ((float*) (xq + (size_t) rows * row_bytes(cols)))[r] = g;
+    if (lane == 0) ((float*) (xq + (size_t) total_rows * row_bytes(cols)))[dst_r] = g;
 #endif
 }
 
@@ -562,8 +564,22 @@ void nvfp4_x2_quantize(const float* x, const int32_t* ids, void* xq, int64_t col
     if (cols % kK != 0) throw std::runtime_error("nvfp4 x2: rows of " + std::to_string(cols) + " values");
     constexpr int kRowsPerBlock = 8;
     quantize_kernel<<<(unsigned) ((rows + kRowsPerBlock - 1) / kRowsPerBlock), 32 * kRowsPerBlock, 0,
-                      (cudaStream_t) stream>>>(x, ids, (uint8_t*) xq, (int) cols, ld, rows);
+                      (cudaStream_t) stream>>>(x, ids, (uint8_t*) xq, (int) cols, ld, rows, 0, rows);
     ck(cudaGetLastError(), "quantize");
+}
+
+void nvfp4_x2_quantize_slice(const float* x, const int32_t* ids, void* xq, int64_t cols, int64_t ld, int64_t pack_rows,
+                             int64_t row_offset, int64_t total_rows, void* stream) {
+    if (pack_rows <= 0) return;
+    if (cols <= 0 || cols % kK != 0)
+        throw std::runtime_error("nvfp4 x2: rows of " + std::to_string(cols) + " values");
+    if (row_offset < 0 || total_rows <= 0 || row_offset > total_rows || pack_rows > total_rows - row_offset)
+        throw std::runtime_error("nvfp4 x2: quantize_slice row range out of bounds");
+    constexpr int kRowsPerBlock = 8;
+    quantize_kernel<<<(unsigned) ((pack_rows + kRowsPerBlock - 1) / kRowsPerBlock), 32 * kRowsPerBlock, 0,
+                      (cudaStream_t) stream>>>(x, ids, (uint8_t*) xq, (int) cols, ld, pack_rows, row_offset,
+                                               total_rows);
+    ck(cudaGetLastError(), "quantize_slice");
 }
 
 void nvfp4_x2_mul(const void* w, int64_t w_rows, int64_t w_cols, size_t stride, int n, const void* xq,
