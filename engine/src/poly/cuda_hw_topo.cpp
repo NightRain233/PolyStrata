@@ -269,17 +269,19 @@ void log_cuda_hw_topo(int device, const CudaTierContext& ctx) {
             excl += "idx_pool_fp16(kv_cow=1)";
             if (!fp16_excl_tc) ++excl_count;
         }
+        const std::string prec = format_cuda_tier_precision_switches(d);
+        const char* prec_str = prec.empty() ? "none" : prec.c_str();
         const int eff_active = active_count > excl_count ? (active_count - excl_count) : 0;
         if (!excl.empty()) {
             std::fprintf(stderr,
-                         "strata-poly: CUDA autotune (%s): %d features active, exclusions=[%s] "
+                         "strata-poly: CUDA autotune (%s): %d features active, precision=[%s], exclusions=[%s] "
                          "(STRATA_CUDA_AUTOTUNE=0 to roll back)\n",
-                         profile, eff_active, excl.c_str());
+                         profile, eff_active, prec_str, excl.c_str());
         } else {
             std::fprintf(stderr,
-                         "strata-poly: CUDA autotune (%s): %d features active "
+                         "strata-poly: CUDA autotune (%s): %d features active, precision=[%s] "
                          "(STRATA_CUDA_AUTOTUNE=0 to roll back)\n",
-                         profile, eff_active);
+                         profile, eff_active, prec_str);
         }
     }
 }

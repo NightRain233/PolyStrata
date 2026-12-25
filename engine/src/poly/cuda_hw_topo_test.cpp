@@ -26,6 +26,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #if !defined(_WIN32)
@@ -1573,6 +1574,89 @@ void test_active_defaults_seqlock_stress() {
     CHECK(defaults_equal(active_cuda_tier_defaults(), CudaTierDefaults{}));
 }
 
+void test_format_cuda_tier_precision_switches() {
+    auto lookup_from = [](const std::vector<std::pair<const char*, const char*>>& kvs) {
+        return [kvs](const char* name) noexcept -> const char* {
+            for (const auto& kv : kvs) {
+                if (std::strcmp(kv.first, name) == 0) return kv.second;
+            }
+            return nullptr;
+        };
+    };
+    const auto empty_env = lookup_from({});
+
+    // 1. Baseline (CudaTierDefaults{}, where only pre-Phase-4 nvfp4_fast=true) -> ""
+    CHECK(format_cuda_tier_precision_switches(CudaTierDefaults{}, empty_env).empty());
+
+    // 2. sm120-8g-wddm-32g (hc_fp8=false and hc_fp8=true)
+    {
+        const CudaHwTopo w8 = make_win8g_topo();
+        CudaTierContext ctx{};
+        ctx.all_cached = false;
+        ctx.hc_fp8 = false;
+        const CudaTierDefaults d_no_fp8 = cuda_tier_defaults(w8, ctx, true);
+        const std::string exp_no_fp8 =
+            "idx_pool_fp16,idx_pool_fp16_tc,qsa_pair_nvfp4,nvfp4_swiglu_fuse,"
+            "nvfp4_down_scatter,q8_tma_bk64,dense_q8_requant,gr_norm_q8_fused,gr_q8_down_inject_pair";
+        CHECK(format_cuda_tier_precision_switches(d_no_fp8, empty_env) == exp_no_fp8);
+
+        ctx.hc_fp8 = true;
+        const CudaTierDefaults d_fp8 = cuda_tier_defaults(w8, ctx, true);
+        const std::string exp_fp8 = exp_no_fp8 + ",hc_fp8_gr_opt,hc_fp8_up_tc";
+        CHECK(format_cuda_tier_precision_switches(d_fp8, empty_env) == exp_fp8);
+
+        // Exclusions and explicit overrides omit the affected switches:
+        const std::string exp_no_idx =
+            "qsa_pair_nvfp4,nvfp4_swiglu_fuse,nvfp4_down_scatter,q8_tma_bk64,"
+            "dense_q8_requant,gr_norm_q8_fused,gr_q8_down_inject_pair";
+        CHECK(format_cuda_tier_precision_switches(d_no_fp8, lookup_from({{"STRATA_POLY_CUDA_KV_COW", "1"}})) ==
+              exp_no_idx);
+        CHECK(format_cuda_tier_precision_switches(d_no_fp8, lookup_from({{"STRATA_POLY_IDX_POOL_FP16_TC", "0"}})) ==
+              exp_no_idx);
+        CHECK(format_cuda_tier_precision_switches(d_no_fp8, lookup_from({{"STRATA_POLY_IDX_POOL_FP16", "0"}})) ==
+              exp_no_idx);
+        // Explicit FP16=1 + TC=0 keeps idx_pool_fp16 while omitting idx_pool_fp16_tc.
+        CHECK(format_cuda_tier_precision_switches(
+                  d_no_fp8, lookup_from({{"STRATA_POLY_IDX_POOL_FP16", "1"}, {"STRATA_POLY_IDX_POOL_FP16_TC", "0"}})) ==
+              ("idx_pool_fp16," + exp_no_idx));
+        // Explicit DENSE_Q8_REQUANT=0 omits dense_q8_requant only.
+        CHECK(format_cuda_tier_precision_switches(d_no_fp8, lookup_from({{"STRATA_POLY_DENSE_Q8_REQUANT", "0"}})) ==
+              "idx_pool_fp16,idx_pool_fp16_tc,qsa_pair_nvfp4,nvfp4_swiglu_fuse,"
+              "nvfp4_down_scatter,q8_tma_bk64,gr_norm_q8_fused,gr_q8_down_inject_pair");
+    }
+
+    // 3. sm120-96g-linux
+    {
+        CudaTierContext ctx{};
+        ctx.all_cached = true;
+        ctx.free_vram_bytes = 20 * kGiB;
+        const CudaTierDefaults d96 = cuda_tier_defaults(make_linux96g_topo(), ctx, true);
+        CHECK(format_cuda_tier_precision_switches(d96, empty_env) ==
+              "cuda_gr_planes_mma,q8p_wide_tc,cuda_bf16_tc_decode");
+        CHECK(format_cuda_tier_precision_switches(d96, lookup_from({{"STRATA_POLY_CUDA_BF16_TC_DECODE", "0"}})) ==
+              "cuda_gr_planes_mma,q8p_wide_tc");
+    }
+
+    // 4. sm89-24g-linux-resident
+    {
+        CudaTierContext ctx{};
+        ctx.all_cached = true;
+        const CudaTierDefaults d89r = cuda_tier_defaults(make_sm89_24g_linux_topo(), ctx, true);
+        CHECK(format_cuda_tier_precision_switches(d89r, empty_env) ==
+              "cuda_gr_planes_mma,q8p_wide_tc,dense_q8_requant");
+        CHECK(format_cuda_tier_precision_switches(d89r, lookup_from({{"STRATA_POLY_DENSE_Q8_REQUANT", "0"}})) ==
+              "cuda_gr_planes_mma,q8p_wide_tc");
+    }
+
+    // 5. sm89-24g-linux-partial -> "" (prints precision=[none])
+    {
+        CudaTierContext ctx{};
+        ctx.all_cached = false;
+        const CudaTierDefaults d89p = cuda_tier_defaults(make_sm89_24g_linux_topo(), ctx, true);
+        CHECK(format_cuda_tier_precision_switches(d89p, empty_env).empty());
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1582,6 +1666,7 @@ int main() {
     test_estimate_partial_cache_expected();
     test_active_defaults_roundtrip();
     test_static_exclusions_and_policy_wiring();  // runs before threads spawn so fork() child tests stay single-threaded
+    test_format_cuda_tier_precision_switches();
     test_overrides_and_probe_safety();
     test_active_defaults_seqlock_stress();
 

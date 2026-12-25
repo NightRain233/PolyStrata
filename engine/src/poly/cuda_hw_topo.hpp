@@ -504,6 +504,67 @@ inline bool cuda_idx_pool_fp16_excluded_by_kv_cow_env(const CudaTierDefaults& d)
     return cuda_idx_pool_fp16_excluded_by_kv_cow(std::getenv(kFp16), std::getenv(kKvCow), d.idx_pool_fp16);
 }
 
+/// Format comma-separated list of newly auto-promoted precision-affecting CUDA switches active in `d`
+/// (excluding pre-Phase-4 baseline `nvfp4_fast`, any switch excluded by cross-feature guards, and any
+/// switch explicitly rolled back via environment). Returns "" when none are active.
+/// Uses a static name table + injectable `env_lookup` so tests are deterministic and settings-register stays 0-diff.
+template <class EnvLookup>
+inline std::string format_cuda_tier_precision_switches(const CudaTierDefaults& d, EnvLookup&& env_lookup) {
+    static constexpr const char* kFp16Env = "STRATA_POLY_IDX_POOL_FP16";
+    static constexpr const char* kTcEnv = "STRATA_POLY_IDX_POOL_FP16_TC";
+    static constexpr const char* kKvCowEnv = "STRATA_POLY_CUDA_KV_COW";
+
+    struct PrecisionSpec {
+        const char* label;
+        const char* env;
+        bool CudaTierDefaults::*field;
+    };
+    static constexpr PrecisionSpec kSpecs[] = {
+        {"qsa_pair_nvfp4", "STRATA_POLY_QSA_PAIR_NVFP4", &CudaTierDefaults::qsa_pair_nvfp4},
+        {"nvfp4_swiglu_fuse", "STRATA_POLY_NVFP4_SWIGLU_FUSE", &CudaTierDefaults::nvfp4_swiglu_fuse},
+        {"nvfp4_down_scatter", "STRATA_POLY_NVFP4_DOWN_SCATTER", &CudaTierDefaults::nvfp4_down_scatter},
+        {"q8_tma_bk64", "STRATA_POLY_Q8_TMA_BK64", &CudaTierDefaults::q8_tma_bk64},
+        {"cuda_gr_planes_mma", "STRATA_POLY_CUDA_GR_PLANES_MMA", &CudaTierDefaults::cuda_gr_planes_mma},
+        {"q8p_wide_tc", "STRATA_POLY_Q8P_WIDE_TC", &CudaTierDefaults::q8p_wide_tc},
+        {"cuda_bf16_tc_decode", "STRATA_POLY_CUDA_BF16_TC_DECODE", &CudaTierDefaults::cuda_bf16_tc_decode},
+        {"dense_q8_requant", "STRATA_POLY_DENSE_Q8_REQUANT", &CudaTierDefaults::dense_q8_requant},
+        {"gr_norm_q8_fused", "STRATA_POLY_GR_NORM_Q8_FUSED", &CudaTierDefaults::gr_norm_q8_fused},
+        {"gr_q8_down_inject_pair", "STRATA_POLY_GR_Q8_DOWN_INJECT_PAIR", &CudaTierDefaults::gr_q8_down_inject_pair},
+        {"hc_fp8_gr_opt", "STRATA_POLY_HC_FP8_GR_OPT", &CudaTierDefaults::hc_fp8_gr_opt},
+        {"hc_fp8_up_tc", "STRATA_POLY_HC_FP8_UP_TC", &CudaTierDefaults::hc_fp8_up_tc},
+    };
+
+    std::string out;
+    auto append = [&](const char* label) {
+        if (!out.empty()) out.push_back(',');
+        out += label;
+    };
+
+    const char* fp16_env = env_lookup(kFp16Env);
+    const char* tc_env = env_lookup(kTcEnv);
+    const char* kv_cow_env = env_lookup(kKvCowEnv);
+    const bool fp16_active =
+        d.idx_pool_fp16 && resolve_cuda_idx_pool_fp16_enabled(fp16_env, tc_env, kv_cow_env, d.idx_pool_fp16);
+    if (fp16_active) {
+        append("idx_pool_fp16");
+        if (d.idx_pool_fp16_tc && resolve_cuda_idx_pool_fp16_tc_enabled(tc_env, d.idx_pool_fp16_tc)) {
+            append("idx_pool_fp16_tc");
+        }
+    }
+
+    for (const PrecisionSpec& spec : kSpecs) {
+        if (!(d.*(spec.field))) continue;
+        const char* v = env_lookup(spec.env);
+        if (v && *v && parse_optional_bool_str(v) == 0) continue;
+        append(spec.label);
+    }
+    return out;
+}
+
+inline std::string format_cuda_tier_precision_switches(const CudaTierDefaults& d) {
+    return format_cuda_tier_precision_switches(d, [](const char* name) noexcept { return std::getenv(name); });
+}
+
 /// Count how many fields in `d` differ from the pre-Phase-4 baseline `CudaTierDefaults{}`.
 inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
     const CudaTierDefaults base{};
