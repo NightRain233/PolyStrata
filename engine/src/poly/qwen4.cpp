@@ -14357,7 +14357,8 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
                 const int nt = df2_->n_taps();
                 float* dst = df2_batch_landing_ + (size_t) slot * (size_t) n_embd_;
                 DFlash2Drafter::tap_copy_rows(xn_, n_embd_, dst, (int64_t) nt * n_embd_, n_embd_, n, st_);
-                if (slot == nt - 1 && ro_step_verify_ && df2_batch_early_commit_enabled() && ev_df2_tap_) {
+                if (slot == nt - 1 && ro_step_verify_ && !ro_step_verify_tree_ && df2_batch_early_commit_enabled() &&
+                    ev_df2_tap_) {
                     ck(gpu::metal::submit(static_cast<gpu::Stream>(st_)), "df2 batch l36 submit");
                     ck(cudaEventRecord((cudaEvent_t) ev_df2_tap_, cs(st_)), "ev_df2_tap batch l36");
                 }
@@ -15573,8 +15574,8 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
                     tap_dst = df2_batch_landing_ + (size_t) slot * (size_t) n_embd_;
                     tap_stride = (int64_t) nt * n_embd_;
                     tap_done = true;
-                    batch_tap_last = (slot == nt - 1 && ro_step_verify_ && df2_batch_early_commit_enabled() &&
-                                      ev_df2_tap_ != nullptr);
+                    batch_tap_last = (slot == nt - 1 && ro_step_verify_ && !ro_step_verify_tree_ &&
+                                      df2_batch_early_commit_enabled() && ev_df2_tap_ != nullptr);
                 } else if (!rows_of_ && !in_step_ && df2_row_off_ + n <= DFlash2Drafter::kLandingRows) {
                     tap_dst = df2_->landing() + ((size_t) df2_row_off_ * (size_t) nt + (size_t) slot) * (size_t) n_embd_;
                     tap_stride = (int64_t) nt * n_embd_;
@@ -15815,7 +15816,8 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
                 const int nt = df2_->n_taps();
                 float* dst = df2_batch_landing_ + (size_t) slot * (size_t) n_embd_;
                 DFlash2Drafter::tap_hc_mean(r_, dst, (int64_t) nt * n_embd_, n_embd_, hc_, n, st_);
-                if (slot == nt - 1 && ro_step_verify_ && df2_batch_early_commit_enabled() && ev_df2_tap_) {
+                if (slot == nt - 1 && ro_step_verify_ && !ro_step_verify_tree_ && df2_batch_early_commit_enabled() &&
+                    ev_df2_tap_) {
                     ck(gpu::metal::submit(static_cast<gpu::Stream>(st_)), "df2 batch l36 submit");
                     ck(cudaEventRecord((cudaEvent_t) ev_df2_tap_, cs(st_)), "ev_df2_tap batch l36");
                 }
@@ -16336,11 +16338,9 @@ bool Qwen4::batch_df2_enabled() noexcept {
 }
 
 bool Qwen4::df2_batch_early_commit_enabled() noexcept {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_METAL_DF2_BATCH_EARLY_COMMIT");
-        return v && std::strcmp(v, "1") == 0;
-    }();
-    return on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_BATCH_EARLY_COMMIT");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().df2_batch_early_commit;
 }
 
 bool Qwen4::batch_mini_tree_enabled() noexcept {
