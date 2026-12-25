@@ -38,7 +38,7 @@ constexpr int metal_fast_load_auto_threads(unsigned hw_threads) noexcept {
     return static_cast<int>(half);
 }
 
-// Parse opt-in STRATA_METAL_FAST_LOAD env var (default OFF = {0, false}):
+// Parse opt-in STRATA_METAL_FAST_LOAD / STRATA_METAL_GROW_FAST_LOAD env vars (default OFF = {0, false}):
 //   - unset / "" / "0" / "off" / "false": off ({0, false})
 //   - "1" / "on" / "auto" / "true": parallel with auto threads + RAM-tier drop policy
 //   - "msync" / "strict": parallel with auto threads + forced per-slab msync(MS_INVALIDATE)
@@ -176,6 +176,31 @@ inline std::vector<PageRange> coalesce_page_ranges(
         if (b > a) out.push_back({a, b});
     }
     return out;
+}
+
+struct MetalFastCopyItem {
+    uint8_t* dst = nullptr;
+    const uint8_t* g_src = nullptr;
+    const uint8_t* u_src = nullptr;
+    const uint8_t* d_src = nullptr;
+    size_t gu_bytes = 0;
+    size_t u_bytes = 0;
+    size_t gu2 = 0;
+    size_t d_bytes = 0;
+    size_t c_bytes = 0;
+};
+
+constexpr size_t metal_fast_load_chunk_size(size_t item_count, int threads) noexcept {
+    return (threads > 0 && item_count / 4 >= static_cast<size_t>(threads)) ? 4 : 1;
+}
+
+inline void copy_metal_fast_item(const MetalFastCopyItem& it) noexcept {
+    if (!it.dst) return;
+    if (it.gu_bytes > 0) std::memcpy(it.dst, it.g_src, it.gu_bytes);
+    if (it.u_bytes > 0) std::memcpy(it.dst + it.gu_bytes, it.u_src, it.u_bytes);
+    if (it.d_bytes > 0) std::memcpy(it.dst + it.gu2, it.d_src, it.d_bytes);
+    const size_t used_b = it.gu2 + it.d_bytes;
+    if (it.c_bytes > used_b) std::memset(it.dst + used_b, 0, it.c_bytes - used_b);
 }
 
 }  // namespace strata::poly

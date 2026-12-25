@@ -5710,6 +5710,59 @@ int Engine::metal_grow_cache(size_t target_bytes, int max_slabs, const std::func
     std::stable_sort(cands.begin(), cands.end(),
                      [](const Cand& a, const Cand& b) { return a.value != b.value ? a.value > b.value : a.e < b.e; });
 
+    const char* grow_fast_env = std::getenv("STRATA_METAL_GROW_FAST_LOAD");
+    const MetalFastLoadConfig grow_fast_cfg =
+        (grow_fast_env && *grow_fast_env)
+            ? parse_metal_fast_load_env(grow_fast_env, std::thread::hardware_concurrency())
+            : MetalFastLoadConfig{};
+    const bool grow_fast_small_ram = grow_fast_cfg.threads > 0 && metal_small_ram_cap() != SIZE_MAX;
+    const bool grow_fast_madvise_safe =
+        grow_fast_cfg.threads > 0 && !grow_fast_cfg.force_msync && !grow_fast_small_ram &&
+        static_cast<size_t>(metal_host_total_bytes()) >= kMetalFastLoadMadviseMinRamBytes &&
+        metal_fast_load_madvise_safe(static_cast<size_t>(metal_host_total_bytes()),
+                                     metal_host_headroom(),
+                                     std::max(metal_cache_bytes_, target_bytes));
+    const MetalFastLoadDropMode grow_fast_drop =
+        resolve_metal_fast_load_drop_mode(grow_fast_cfg, grow_fast_small_ram, grow_fast_madvise_safe);
+    const auto grow_fast_t0 = grow_fast_cfg.threads > 0 ? std::chrono::steady_clock::now()
+                                                        : std::chrono::steady_clock::time_point{};
+    size_t fast_slabs = 0;
+    size_t fast_recycled = 0;
+    std::vector<MetalFastCopyItem> fast_items;
+    std::unique_ptr<Workers> fast_pool;
+    auto ensure_fast_pool = [&](size_t n_chunks) -> Workers* {
+        if (grow_fast_cfg.threads > 1 && n_chunks > 1) {
+            if (!fast_pool) fast_pool = std::make_unique<Workers>(grow_fast_cfg.threads);
+            return fast_pool.get();
+        }
+        return nullptr;
+    };
+    auto run_fast_copy = [&]() {
+        const size_t chunk_size = metal_fast_load_chunk_size(fast_items.size(), grow_fast_cfg.threads);
+        const size_t n_chunks = (fast_items.size() + chunk_size - 1) / chunk_size;
+        const auto copy_chunk = [&](size_t chunk_idx) noexcept {
+            const size_t beg = chunk_idx * chunk_size;
+            const size_t end = std::min(beg + chunk_size, fast_items.size());
+            for (size_t i = beg; i < end; ++i) copy_metal_fast_item(fast_items[i]);
+        };
+        if (Workers* pool = ensure_fast_pool(n_chunks)) {
+            pool->run(static_cast<int>(n_chunks), [&](int ci) { copy_chunk(static_cast<size_t>(ci)); });
+        } else {
+            for (size_t ci = 0; ci < n_chunks; ++ci) copy_chunk(ci);
+        }
+    };
+    auto drop_coalesced_ranges = [&](std::vector<std::pair<const void*, size_t>>& raw_ranges) {
+        if (grow_fast_drop == MetalFastLoadDropMode::Off || raw_ranges.empty()) return;
+        const std::vector<PageRange> drop_ranges = coalesce_page_ranges(std::move(raw_ranges));
+        raw_ranges.clear();
+        for (const PageRange& r : drop_ranges) {
+            const void* addr = reinterpret_cast<const void*>(r.start);
+            const size_t len = static_cast<size_t>(r.end - r.start);
+            if (grow_fast_drop == MetalFastLoadDropMode::PerSlabMsync) drop_file_pages(addr, len);
+            else if (grow_fast_drop == MetalFastLoadDropMode::PerSlabMadvise) madvise_dontneed_pages(addr, len);
+        }
+    };
+
     const bool was_all_cached = all_cached();
     bool quiesced = false;
     auto quiesce = [&]() {
@@ -5796,6 +5849,8 @@ int Engine::metal_grow_cache(size_t target_bytes, int max_slabs, const std::func
     };
 
     try {
+        const size_t slab_cfg = metal_slab_bytes_cfg();
+
         // 1. Fill recycled empty slots inside existing kept slabs first (0 new allocations).
         bool any_free_slots = false;
         for (const auto& fl : metal_free_slots_)
@@ -5814,32 +5869,129 @@ int Engine::metal_grow_cache(size_t target_bytes, int max_slabs, const std::func
                 const Cand& cb = cands[b.first];
                 return ca.il != cb.il ? ca.il < cb.il : ca.e < cb.e;
             });
-            for (size_t ri = 0; ri < recycle.size(); ++ri) {
-                if (should_yield && should_yield()) {
-                    for (size_t rj = ri; rj < recycle.size(); ++rj) {
-                        const size_t idx = recycle[rj].first;
-                        picked[idx] = 0;
-                        metal_free_slots_[(size_t) cands[idx].trade].push_back(recycle[rj].second);
+            if (grow_fast_cfg.threads > 0) {
+                for (size_t ri = 0; ri < recycle.size();) {
+                    if (should_yield && should_yield()) {
+                        for (size_t rj = ri; rj < recycle.size(); ++rj) {
+                            const size_t idx = recycle[rj].first;
+                            picked[idx] = 0;
+                            metal_free_slots_[(size_t) cands[idx].trade].push_back(recycle[rj].second);
+                        }
+                        break;
                     }
-                    break;
-                }
-                try {
-                    quiesce();
-                    load_expert_into(cands[recycle[ri].first], recycle[ri].second);
-                } catch (...) {
-                    for (size_t rj = ri; rj < recycle.size(); ++rj) {
-                        const size_t idx = recycle[rj].first;
-                        picked[idx] = 0;
-                        metal_free_slots_[(size_t) cands[idx].trade].push_back(recycle[rj].second);
+                    size_t rend = ri;
+                    size_t batch_bytes = 0;
+                    while (rend < recycle.size() && (!should_yield || (rend - ri) < 16u)) {
+                        const size_t cb = cands[recycle[rend].first].bytes;
+                        if (rend > ri && (cb > slab_cfg || batch_bytes > slab_cfg - cb)) break;
+                        batch_bytes += cb;
+                        ++rend;
                     }
-                    throw;
+                    bool all_have_hv = true;
+                    for (size_t rk = ri; rk < rend; ++rk) {
+                        if (!gpu::host_view(recycle[rk].second)) {
+                            all_have_hv = false;
+                            break;
+                        }
+                    }
+                    if (all_have_hv) {
+                        try {
+                            quiesce();
+                            fast_items.clear();
+                            fast_items.reserve(rend - ri);
+                            std::vector<std::pair<const void*, size_t>> raw_ranges;
+                            raw_ranges.reserve((rend - ri) * 3);
+                            for (size_t rk = ri; rk < rend; ++rk) {
+                                uint8_t* hv = static_cast<uint8_t*>(gpu::host_view(recycle[rk].second));
+                                const Cand& c = cands[recycle[rk].first];
+                                const Layer& L = layers_[(size_t) c.il];
+                                const size_t e = (size_t) c.e;
+                                const uint8_t* g_src = L.exp_gate + e * L.gu_stride;
+                                const uint8_t* u_src = L.exp_up + e * L.u_stride;
+                                const uint8_t* d_src = L.exp_down + e * L.d_bytes;
+                                fast_items.push_back(
+                                    {hv, g_src, u_src, d_src, L.gu_bytes, L.u_bytes, L.gu2(), L.d_bytes, c.bytes});
+                                if (!L.exp_owned_mem) {
+                                    if (L.gu_bytes > 0) raw_ranges.emplace_back(g_src, L.gu_bytes);
+                                    if (L.u_bytes > 0) raw_ranges.emplace_back(u_src, L.u_bytes);
+                                    if (L.d_bytes > 0) raw_ranges.emplace_back(d_src, L.d_bytes);
+                                }
+                            }
+                            run_fast_copy();
+                            drop_coalesced_ranges(raw_ranges);
+                        } catch (...) {
+                            for (size_t rj = ri; rj < recycle.size(); ++rj) {
+                                const size_t idx = recycle[rj].first;
+                                picked[idx] = 0;
+                                metal_free_slots_[(size_t) cands[idx].trade].push_back(recycle[rj].second);
+                            }
+                            throw;
+                        }
+                        for (size_t rk = ri; rk < rend; ++rk) {
+                            const Cand& c = cands[recycle[rk].first];
+                            Layer& L = layers_[(size_t) c.il];
+                            L.slot[(size_t) c.e] = recycle[rk].second;
+                            invalidate_trim_dropped(c.il, c.e);
+                            ++cached_;
+                            exp_at_ += c.bytes;
+                            ++added_experts;
+                            ++fast_recycled;
+                        }
+                        ri = rend;
+                    } else {
+                        const size_t batch_start = ri;
+                        for (; ri < rend; ++ri) {
+                            if (ri > batch_start && should_yield && should_yield()) {
+                                for (size_t rj = ri; rj < recycle.size(); ++rj) {
+                                    const size_t idx = recycle[rj].first;
+                                    picked[idx] = 0;
+                                    metal_free_slots_[(size_t) cands[idx].trade].push_back(recycle[rj].second);
+                                }
+                                ri = recycle.size();
+                                break;
+                            }
+                            try {
+                                quiesce();
+                                load_expert_into(cands[recycle[ri].first], recycle[ri].second);
+                            } catch (...) {
+                                for (size_t rj = ri; rj < recycle.size(); ++rj) {
+                                    const size_t idx = recycle[rj].first;
+                                    picked[idx] = 0;
+                                    metal_free_slots_[(size_t) cands[idx].trade].push_back(recycle[rj].second);
+                                }
+                                throw;
+                            }
+                            ++added_experts;
+                        }
+                    }
                 }
-                ++added_experts;
+            } else {
+                for (size_t ri = 0; ri < recycle.size(); ++ri) {
+                    if (should_yield && should_yield()) {
+                        for (size_t rj = ri; rj < recycle.size(); ++rj) {
+                            const size_t idx = recycle[rj].first;
+                            picked[idx] = 0;
+                            metal_free_slots_[(size_t) cands[idx].trade].push_back(recycle[rj].second);
+                        }
+                        break;
+                    }
+                    try {
+                        quiesce();
+                        load_expert_into(cands[recycle[ri].first], recycle[ri].second);
+                    } catch (...) {
+                        for (size_t rj = ri; rj < recycle.size(); ++rj) {
+                            const size_t idx = recycle[rj].first;
+                            picked[idx] = 0;
+                            metal_free_slots_[(size_t) cands[idx].trade].push_back(recycle[rj].second);
+                        }
+                        throw;
+                    }
+                    ++added_experts;
+                }
             }
         }
 
         // 2. Allocate new slabs incrementally up to target_bytes (or max_slabs / should_yield).
-        const size_t slab_cfg = metal_slab_bytes_cfg();
         size_t scan_start = 0;
         int added_slabs = 0;
         while (metal_cache_bytes_ < target_bytes) {
@@ -5907,20 +6059,66 @@ int Engine::metal_grow_cache(size_t target_bytes, int max_slabs, const std::func
             });
 
             MetalExpertSlab slab{slab_base, slab_cap, 0};
-            for (size_t idx : batch_idx) {
-                const Cand& c = cands[idx];
-                uint8_t* s = slab.base + slab.used;
-                slab.used += c.bytes;
-                load_expert_into(c, s);
-                slab_guard.loaded.push_back(c);
-                picked[idx] = 1;
-            }
-            if (slab.capacity > slab.used) {
-                if (void* hv = gpu::host_view(slab.base + slab.used))
-                    std::memset(hv, 0, slab.capacity - slab.used);
-                else {
-                    zero_vram(slab.base + slab.used, slab.capacity - slab.used);
-                    used_async_h2d = true;
+            uint8_t* slab_hv =
+                grow_fast_cfg.threads > 0 ? static_cast<uint8_t*>(gpu::host_view(slab.base)) : nullptr;
+            if (slab_hv) {
+                fast_items.clear();
+                fast_items.reserve(batch_idx.size());
+                std::vector<std::pair<const void*, size_t>> slab_raw_ranges;
+                slab_raw_ranges.reserve(batch_idx.size() * 3);
+                for (size_t idx : batch_idx) {
+                    const Cand& c = cands[idx];
+                    const Layer& L = layers_[(size_t) c.il];
+                    uint8_t* dst = slab_hv + slab.used;
+                    slab.used += c.bytes;
+                    const size_t e = (size_t) c.e;
+                    const uint8_t* g_src = L.exp_gate + e * L.gu_stride;
+                    const uint8_t* u_src = L.exp_up + e * L.u_stride;
+                    const uint8_t* d_src = L.exp_down + e * L.d_bytes;
+                    fast_items.push_back(
+                        {dst, g_src, u_src, d_src, L.gu_bytes, L.u_bytes, L.gu2(), L.d_bytes, c.bytes});
+                    if (!L.exp_owned_mem) {
+                        if (L.gu_bytes > 0) slab_raw_ranges.emplace_back(g_src, L.gu_bytes);
+                        if (L.u_bytes > 0) slab_raw_ranges.emplace_back(u_src, L.u_bytes);
+                        if (L.d_bytes > 0) slab_raw_ranges.emplace_back(d_src, L.d_bytes);
+                    }
+                }
+                run_fast_copy();
+                if (slab.capacity > slab.used) {
+                    std::memset(slab_hv + slab.used, 0, slab.capacity - slab.used);
+                }
+                drop_coalesced_ranges(slab_raw_ranges);
+                slab_guard.loaded.reserve(batch_idx.size());
+                size_t slot_off = 0;
+                for (size_t idx : batch_idx) {
+                    const Cand& c = cands[idx];
+                    Layer& L = layers_[(size_t) c.il];
+                    uint8_t* s = slab.base + slot_off;
+                    slot_off += c.bytes;
+                    L.slot[(size_t) c.e] = s;
+                    invalidate_trim_dropped(c.il, c.e);
+                    ++cached_;
+                    exp_at_ += c.bytes;
+                    slab_guard.loaded.push_back(c);
+                    picked[idx] = 1;
+                }
+                ++fast_slabs;
+            } else {
+                for (size_t idx : batch_idx) {
+                    const Cand& c = cands[idx];
+                    uint8_t* s = slab.base + slab.used;
+                    slab.used += c.bytes;
+                    load_expert_into(c, s);
+                    slab_guard.loaded.push_back(c);
+                    picked[idx] = 1;
+                }
+                if (slab.capacity > slab.used) {
+                    if (void* hv = gpu::host_view(slab.base + slab.used))
+                        std::memset(hv, 0, slab.capacity - slab.used);
+                    else {
+                        zero_vram(slab.base + slab.used, slab.capacity - slab.used);
+                        used_async_h2d = true;
+                    }
                 }
             }
             metal_slabs_.push_back(slab);
@@ -5931,11 +6129,21 @@ int Engine::metal_grow_cache(size_t target_bytes, int max_slabs, const std::func
             ++added_slabs;
         }
     } catch (...) {
+        fast_pool.reset();
         finalize_grow(/*from_exception=*/true);
         throw;
     }
 
+    fast_pool.reset();
     finalize_grow(/*from_exception=*/false);
+    if (grow_fast_cfg.threads > 0 && (fast_slabs > 0 || fast_recycled > 0)) {
+        const double grow_fast_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - grow_fast_t0).count();
+        std::fprintf(stderr,
+                     "strata-poly: Metal grow fast-load active: threads=%d, drop=%s, slabs=%zu, recycled=%zu, ms=%.1f\n",
+                     grow_fast_cfg.threads, metal_fast_load_drop_mode_name(grow_fast_drop),
+                     fast_slabs, fast_recycled, grow_fast_ms);
+    }
     return added_experts;
 }
 
@@ -13340,18 +13548,7 @@ void Engine::fill_expert_cache() {
             const auto fast_t0 = fast_cfg.threads > 0 ? std::chrono::steady_clock::now()
                                                       : std::chrono::steady_clock::time_point{};
             size_t fast_slabs = 0;
-            struct FastSlabCopyItem {
-                size_t slab_off;
-                const uint8_t* g_src;
-                const uint8_t* u_src;
-                const uint8_t* d_src;
-                size_t gu_bytes;
-                size_t u_bytes;
-                size_t gu2;
-                size_t d_bytes;
-                size_t c_bytes;
-            };
-            std::vector<FastSlabCopyItem> fast_items;
+            std::vector<MetalFastCopyItem> fast_items;
             std::unique_ptr<Workers> fast_pool;
             if (fast_cfg.threads > 1 && taken.size() > 1) {
                 fast_pool = std::make_unique<Workers>(fast_cfg.threads);
@@ -13422,35 +13619,26 @@ void Engine::fill_expert_cache() {
                         for (size_t k = ti; k < batch_end; ++k) {
                             const Cand& c = taken[k];
                             const Layer& L = layers_[(size_t) c.il];
-                            const size_t off = slab.used;
+                            uint8_t* dst = slab_hv + slab.used;
                             slab.used += c.bytes;
                             const size_t e = (size_t) c.e;
                             const uint8_t* g_src = L.exp_gate + e * L.gu_stride;
                             const uint8_t* u_src = L.exp_up + e * L.u_stride;
                             const uint8_t* d_src = L.exp_down + e * L.d_bytes;
                             fast_items.push_back(
-                                {off, g_src, u_src, d_src, L.gu_bytes, L.u_bytes, L.gu2(), L.d_bytes, c.bytes});
+                                {dst, g_src, u_src, d_src, L.gu_bytes, L.u_bytes, L.gu2(), L.d_bytes, c.bytes});
                             if (!L.exp_owned_mem) {
                                 if (L.gu_bytes > 0) slab_raw_ranges.emplace_back(g_src, L.gu_bytes);
                                 if (L.u_bytes > 0) slab_raw_ranges.emplace_back(u_src, L.u_bytes);
                                 if (L.d_bytes > 0) slab_raw_ranges.emplace_back(d_src, L.d_bytes);
                             }
                         }
-                        const size_t chunk_size =
-                            fast_items.size() >= static_cast<size_t>(fast_cfg.threads) * 4 ? 4 : 1;
+                        const size_t chunk_size = metal_fast_load_chunk_size(fast_items.size(), fast_cfg.threads);
                         const size_t n_chunks = (fast_items.size() + chunk_size - 1) / chunk_size;
                         const auto copy_chunk = [&](size_t chunk_idx) noexcept {
                             const size_t beg = chunk_idx * chunk_size;
                             const size_t end = std::min(beg + chunk_size, fast_items.size());
-                            for (size_t i = beg; i < end; ++i) {
-                                const FastSlabCopyItem& it = fast_items[i];
-                                uint8_t* dst = slab_hv + it.slab_off;
-                                if (it.gu_bytes > 0) std::memcpy(dst, it.g_src, it.gu_bytes);
-                                if (it.u_bytes > 0) std::memcpy(dst + it.gu_bytes, it.u_src, it.u_bytes);
-                                if (it.d_bytes > 0) std::memcpy(dst + it.gu2, it.d_src, it.d_bytes);
-                                const size_t used_b = it.gu2 + it.d_bytes;
-                                if (it.c_bytes > used_b) std::memset(dst + used_b, 0, it.c_bytes - used_b);
-                            }
+                            for (size_t i = beg; i < end; ++i) copy_metal_fast_item(fast_items[i]);
                         };
                         if (fast_pool && n_chunks > 1) {
                             fast_pool->run(static_cast<int>(n_chunks),
