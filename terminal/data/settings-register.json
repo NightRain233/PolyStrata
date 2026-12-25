@@ -27073,6 +27073,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_GROW_FAST_LOAD",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 5657,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly/metal",
+   "note": "Opt-in parallel Metal expert cache slab and recycled-slot growth in metal_grow_cache() with per-batch/per-slab coalesced page release (0/off/false=default sequential, 1/on/auto=parallel with madvise only on >=96 GiB Macs with >=2x+16 GiB headroom else msync, msync/strict=parallel+forced msync, 2..16=explicit thread count; default OFF on all hardware tiers).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_GR_A10",
    "backends": [
     "metal"
