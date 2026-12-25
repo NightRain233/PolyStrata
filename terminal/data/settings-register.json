@@ -48507,6 +48507,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_CUDA_MOE_HYBRID_TC",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/moe_grouped_tc.cu",
+     "line": 2057,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "1: CUDA SM80+ 2-stream hybrid grouped MoE fast path for n_tok > 32 (rr <= 512) splitting hot experts (HOT_MIN=8, TILE_CN=32) to mma.sync.m16n8k32 INT8 Tensor Core GU+Down kernels (Q4_K/Q5_K/Q6_K/Q8_0) concurrently with cold experts on a per-(device, stream) side stream running SIMT poly_gu_fused+poly_down_lds, graph-capturable via event fork/join; n_tok <= 32 stays byte-identical on SIMT/tiled (default OFF; always inactive on HIP/Metal/SYCL/<sm_80; engine/src/poly/moe_grouped_tc.cu)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_CUDA_MOE_TILED",
    "backends": [
     "cuda"
