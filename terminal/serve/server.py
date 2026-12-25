@@ -5516,6 +5516,8 @@ class StrataEngine:
         cancel._strata_preslot = None
         cancel._strata_preslot_gen = None
         cancel._strata_co = False
+        cancel._strata_warm_unread_est = None
+        cancel._strata_warm_unread_epoch = None
         if preslot_gen is not None and preslot_gen != self.gen:
             return
         if 0 <= slot < len(self.slot_busy):
@@ -5572,6 +5574,190 @@ class StrataEngine:
             return False
         return raw.strip().lower() in ("1", "true", "on", "yes")
 
+    def _coalesce_warm_unread_enabled(self) -> bool:
+        """Opt-in STRATA_COALESCE_WARM_UNREAD toggle (default off; 1/true/on/yes enables when
+        batch>1 and co_read=1)."""
+        info = self.info or {}
+        if self.batch <= 1 or info.get("co_read") != 1:
+            return False
+        raw = os.environ.get("STRATA_COALESCE_WARM_UNREAD")
+        if raw is None or raw.strip() == "":
+            return False
+        return raw.strip().lower() in ("1", "true", "on", "yes")
+
+    def _valid_slot_held_locked(self, slot: int):
+        """Return `self.slot_held[slot]` iff non-empty and its epoch matches `_slot_hint_epoch` (caller holds slot_cv)."""
+        slot_held = self.__dict__.get("slot_held")
+        if not slot_held or slot < 0 or slot >= len(slot_held) or not slot_held[slot]:
+            return ()
+        cur_epoch = self.__dict__.get("_slot_hint_epoch", 0)
+        held_ep = self.__dict__.get("_slot_held_epoch")
+        ep = held_ep[slot] if (held_ep is not None and slot < len(held_ep)) else None
+        if ep is not None:
+            if ep != cur_epoch:
+                return ()
+        elif cur_epoch != 0:
+            return ()
+        return slot_held[slot]
+
+    def _estimate_held_slot_unread_locked(self, prompt, held, *, radix_prefix: bool) -> int:
+        """Strict BCO unread-token estimate for `prompt` reusing `held` (caller holds slot_cv).
+        Only discounts `lcp` on a true linear continuation (`lcp >= len(held) - WAIT_EST_TAIL_MARGIN`)
+        or when `radix_prefix` is enabled; mid-sequence branches conservatively budget full `len(prompt)`."""
+        if not prompt:
+            return 0
+        plen = len(prompt)
+        if not held or plen < self.WAIT_EST_MIN_LCP or len(held) < self.WAIT_EST_MIN_LCP or held[0] != prompt[0]:
+            return plen
+        lcp = self._lcp_len_seq(held, prompt, min(len(held), plen))
+        if lcp < self.WAIT_EST_MIN_LCP:
+            return plen
+        if lcp >= len(held) - self.WAIT_EST_TAIL_MARGIN or radix_prefix:
+            return max(1, min(plen, plen - lcp))
+        return plen
+
+    def _estimate_coalesce_warm_unread_locked(
+        self,
+        prompt,
+        *,
+        cvec: int | None = None,
+        cand_slot: int | None = None,
+        radix_prefix: bool = False,
+    ) -> int:
+        """Strict BCO unread-token estimate under `slot_cv` using only verified linear continuations
+        (`lcp >= full_len - WAIT_EST_TAIL_MARGIN`, or arbitrary `lcp >= WAIT_EST_MIN_LCP` when `radix_prefix`).
+        Never applies `WAIT_EST_CHECKPOINT_STEP` rounding so mid-sequence branches budget full `len(prompt)`."""
+        if not prompt:
+            return 0
+        plen = len(prompt)
+        if plen < self.WAIT_EST_MIN_LCP:
+            return plen
+        if cvec is not None:
+            prev_cvec = self.__dict__.get("_last_cvec")
+            if prev_cvec is not None and prev_cvec != (0 if cvec == 0 else 1):
+                return plen
+        p0 = prompt[0]
+        best_unread = plen
+        if cand_slot is not None:
+            held = self._valid_slot_held_locked(cand_slot)
+            best_unread = self._estimate_held_slot_unread_locked(prompt, held, radix_prefix=radix_prefix)
+            if best_unread <= 1:
+                return best_unread
+        else:
+            slot_held = self.__dict__.get("slot_held")
+            if slot_held:
+                for b in range(len(slot_held)):
+                    held = self._valid_slot_held_locked(b)
+                    if not held or len(held) < self.WAIT_EST_MIN_LCP or held[0] != p0:
+                        continue
+                    if not radix_prefix and plen < len(held) - self.WAIT_EST_TAIL_MARGIN:
+                        continue
+                    if max(1, plen - min(plen, len(held))) >= best_unread:
+                        continue
+                    est = self._estimate_held_slot_unread_locked(prompt, held, radix_prefix=radix_prefix)
+                    if est < best_unread:
+                        best_unread = est
+                        if best_unread <= 1:
+                            return best_unread
+        recent = self.__dict__.get("_recent_seqs")
+        if not recent:
+            return best_unread
+        compact_cands: list[_RecentSeqEntry] = []
+        for item in recent:
+            if isinstance(item, _RecentSeqEntry):
+                seq_len = item.seq_len
+                if seq_len < self.WAIT_EST_MIN_LCP or item.first_tok != p0:
+                    continue
+                full_len = max(seq_len, item.prompt_len)
+                lim = min(plen, seq_len)
+                if not radix_prefix and lim < full_len - self.WAIT_EST_TAIL_MARGIN:
+                    continue
+                if max(1, plen - lim) >= best_unread:
+                    continue
+                hb = item.head_block0
+                hb_lim = min(len(hb), plen)
+                head_lcp = self._lcp_len_seq(hb, prompt, hb_lim)
+                if head_lcp < len(hb) or plen <= len(hb):
+                    if head_lcp >= self.WAIT_EST_MIN_LCP and (
+                        head_lcp >= full_len - self.WAIT_EST_TAIL_MARGIN or radix_prefix
+                    ):
+                        est = max(1, min(plen, plen - head_lcp))
+                        if est < best_unread:
+                            best_unread = est
+                            if best_unread <= 1:
+                                return best_unread
+                else:
+                    compact_cands.append(item)
+            elif isinstance(item, tuple) and len(item) == 2:
+                seq, seq_plen = item
+                if not seq or len(seq) < self.WAIT_EST_MIN_LCP or seq[0] != p0:
+                    continue
+                seq_len = len(seq)
+                full_len = max(
+                    seq_len,
+                    int(seq_plen) if isinstance(seq_plen, int) and not isinstance(seq_plen, bool) else 0,
+                )
+                lim = min(plen, seq_len)
+                if not radix_prefix and lim < full_len - self.WAIT_EST_TAIL_MARGIN:
+                    continue
+                if max(1, plen - lim) >= best_unread:
+                    continue
+                lcp = self._lcp_len_seq(seq, prompt, lim)
+                if lcp >= self.WAIT_EST_MIN_LCP and (lcp >= full_len - self.WAIT_EST_TAIL_MARGIN or radix_prefix):
+                    est = max(1, min(plen, plen - lcp))
+                    if est < best_unread:
+                        best_unread = est
+                        if best_unread <= 1:
+                            return best_unread
+        if compact_cands:
+            blk = self.LONG_RECENT_SEQ_BLOCK
+            max_seq = max(c.seq_len for c in compact_cands)
+            max_blks = max(len(c.block_hashes) for c in compact_cands)
+            want = min(plen, self.LONG_RECENT_SEQ_MAX_TOKENS, max_seq)
+            try:
+                if isinstance(prompt, array.array) and prompt.typecode == "i":
+                    pmv = memoryview(prompt)[:want]
+                else:
+                    pmv = memoryview(array.array("i", prompt[:want]))
+            except (OverflowError, TypeError):
+                return best_unread
+            prompt_hashes_mv = memoryview(self._hash_token_blocks(pmv, blk, max_blocks=max_blks))
+            for cand in compact_cands:
+                full_len = max(cand.seq_len, cand.prompt_len)
+                lim = min(len(pmv), cand.seq_len)
+                if not radix_prefix and lim < full_len - self.WAIT_EST_TAIL_MARGIN:
+                    continue
+                if max(1, plen - lim) >= best_unread:
+                    continue
+                matched_blocks = self._lcp_len(prompt_hashes_mv, memoryview(cand.block_hashes))
+                blk_lcp = matched_blocks * blk
+                lcp = min(blk_lcp, lim)
+                if lcp < lim:
+                    tails = (
+                        ((cand.end_tail_off, cand.end_tail), (cand.prompt_tail_off, cand.prompt_tail))
+                        if radix_prefix
+                        else ((cand.end_tail_off, cand.end_tail),)
+                    )
+                    for win_off, win_arr in tails:
+                        win_end = win_off + len(win_arr)
+                        if win_off <= blk_lcp < win_end:
+                            rel = blk_lcp - win_off
+                            avail = min(lim - blk_lcp, win_end - blk_lcp)
+                            if avail > 0:
+                                extra = self._lcp_len(
+                                    pmv[blk_lcp:blk_lcp + avail],
+                                    memoryview(win_arr)[rel:rel + avail],
+                                )
+                                if blk_lcp + extra > lcp:
+                                    lcp = blk_lcp + extra
+                if lcp >= self.WAIT_EST_MIN_LCP and (lcp >= full_len - self.WAIT_EST_TAIL_MARGIN or radix_prefix):
+                    est = max(1, min(plen, plen - lcp))
+                    if est < best_unread:
+                        best_unread = est
+                        if best_unread <= 1:
+                            return best_unread
+        return best_unread
+
     def _co_n(self) -> int:
         """The prompts one read takes together (STRATA_COALESCE_PREFILL).  Unset: an engine that says co_read=1
         (strata-poly) takes as many as it has batch slots: 16 chat requests of Qwen3.6 at 12 GB, each prompt read on
@@ -5581,30 +5767,56 @@ class StrataEngine:
         info = self.info or {}
         return int(info.get("batch_slots") or 0) if info.get("co_read") == 1 else 0
 
-    def _coalesce(self, cancel, lead_prompt, skip_wait: bool = False):
+    def _coalesce(self, cancel, lead_prompt, skip_wait: bool = False, lead_unread: int | None = None):
         """STRATA_COALESCE_PREFILL (the caller holds the control lines and sends its BGEN right after): reserve free slots
         for requests still waiting for the control lines and send their prompts as BCO lines; the engine reads them in the
         same layer-major pass as the BGEN's prompt.  Each follower finds its slot in cancel._strata_preslot.
         When STRATA_COALESCE_SHARED_PREFIX is active, followers sharing >= 1024 prefix tokens with `lead_prompt` are
-        budgeted against COALESCE_TOKENS by uncached suffix length instead of full prompt length."""
+        budgeted against COALESCE_TOKENS by uncached suffix length instead of full prompt length.
+        When STRATA_COALESCE_WARM_UNREAD is active, warm-resident requests are budgeted by estimated unread tokens."""
         co_n = self._co_n()
         # Stable prefill must split at its own boundary, independent of other requests.
         if co_n <= 1 or getattr(getattr(cancel, "_strata_decision", None), "field", None) is not None:
             return 0
+        warm_unread = self._coalesce_warm_unread_enabled()
+        radix_prefix = bool((self.info or {}).get("radix_prefix")) if warm_unread else False
+        lead_cvec = getattr(cancel, "_strata_cvec", None)
+        lead_eff = len(lead_prompt)
+        if warm_unread and lead_eff > 0:
+            if isinstance(lead_unread, int) and not isinstance(lead_unread, bool) and 0 < lead_unread <= lead_eff:
+                lead_eff = lead_unread
+            else:
+                with self.slot_cv:
+                    lead_eff = self._estimate_coalesce_warm_unread_locked(
+                        lead_prompt, cvec=lead_cvec, cand_slot=None, radix_prefix=radix_prefix,
+                    )
         co_tok_lim = COALESCE_TOKENS
         if COALESCE_DECODE_CAP > 0:
             with self.slot_cv:
                 has_active_decode = any(self.slot_busy)
             if has_active_decode:
                 co_tok_lim = min(COALESCE_TOKENS, COALESCE_DECODE_CAP)
-                if len(lead_prompt) >= COALESCE_DECODE_CAP // 2:
+                if (lead_eff if warm_unread else len(lead_prompt)) >= COALESCE_DECODE_CAP // 2:
                     return 0
         shared_sp = self._coalesce_shared_prefix_enabled()
         solo_wait = self._coalesce_solo_wait_enabled()
         wave_n = StrataEngine._coalesce_wave_size_for(self) if shared_sp else 0
         want_followers = min(co_n - 1, wave_n - 1) if wave_n >= 2 else (co_n - 1)
         lead_prefix_sig = getattr(cancel, "_strata_prefix_sig", None)
-        lead_cvec = getattr(cancel, "_strata_cvec", None)
+
+        def can_retry_preslot(rq, co_ok_slots) -> int | None:
+            if not (shared_sp or warm_unread):
+                return None
+            prev = getattr(rq, "_strata_preslot", None)
+            if prev is None:
+                return None
+            prev_gen = getattr(rq, "_strata_preslot_gen", None)
+            if prev_gen is not None and prev_gen != self.gen:
+                return None
+            if (0 <= prev < len(self.slot_busy) and self.slot_busy[prev]
+                    and prev in self.slot_claims and prev not in co_ok_slots):
+                return prev
+            return None
 
         def has_non_shared_room_locked() -> bool:
             if not any(not b for b in self.slot_busy):
@@ -5613,9 +5825,28 @@ class StrataEngine:
             active_decode = self.__dict__.setdefault("active_decode_slots", set())
             return (cap - len(active_decode)) > 0
 
+        def has_retry_preslot_locked() -> bool:
+            if not (shared_sp or warm_unread):
+                return False
+            co_ok_slots = self.__dict__.setdefault("slot_co_ok", set())
+            for e in self.wait_lens:
+                if len(e) <= 4:
+                    continue
+                prompt, rq = e[3], e[4]
+                if prompt is None or rq is None or rq is cancel or rq.is_set() or len(prompt) < 32:
+                    continue
+                if getattr(getattr(rq, "_strata_decision", None), "field", None) is not None:
+                    continue
+                rq_cvec = getattr(rq, "_strata_cvec", None)
+                if lead_cvec is not None and rq_cvec is not None and rq_cvec != lead_cvec:
+                    continue
+                if can_retry_preslot(rq, co_ok_slots) is not None:
+                    return True
+            return False
+
         if not shared_sp:
             with self.slot_cv:
-                if not has_non_shared_room_locked():
+                if not has_non_shared_room_locked() and not has_retry_preslot_locked():
                     return 0
         if shared_sp or solo_wait:
             tok_wait_s = (
@@ -5624,7 +5855,11 @@ class StrataEngine:
                 else StrataEngine.COALESCE_TOK_WAIT_S
             )
             tok_until = time.monotonic() + tok_wait_s
-            non_shared_budget = max(0, co_tok_lim - len(lead_prompt)) if solo_wait else None
+            non_shared_budget = (
+                max(0, co_tok_lim - (lead_eff if warm_unread else len(lead_prompt)))
+                if solo_wait
+                else None
+            )
             with self.slot_cv:
                 while ((shared_sp or has_non_shared_room_locked())
                        and self._tokenizing_should_wait_locked(
@@ -5638,7 +5873,7 @@ class StrataEngine:
                     if rem_tok <= 0:
                         break
                     self.slot_cv.wait(timeout=rem_tok)
-                if not shared_sp and not has_non_shared_room_locked():
+                if not shared_sp and not has_non_shared_room_locked() and not has_retry_preslot_locked():
                     return 0
             if cancel.is_set():
                 return 0
@@ -5649,20 +5884,6 @@ class StrataEngine:
             now = time.monotonic()
             with self.slot_cv:
                 return max(sum(1 for t in self.arrivals if now - t <= COALESCE_BURST_MS / 1000.0), 1 + len(self.wait_lens))
-
-        def can_retry_preslot(rq, co_ok_slots) -> int | None:
-            if not shared_sp:
-                return None
-            prev = getattr(rq, "_strata_preslot", None)
-            if prev is None:
-                return None
-            prev_gen = getattr(rq, "_strata_preslot_gen", None)
-            if prev_gen is not None and prev_gen != self.gen:
-                return None
-            if (0 <= prev < len(self.slot_busy) and self.slot_busy[prev]
-                    and prev in self.slot_claims and prev not in co_ok_slots):
-                return prev
-            return None
 
         def has_shared_waiter() -> bool:
             if not shared_sp or len(lead_prompt) < COALESCE_SHARED_PREFIX_MIN_LCP:
@@ -5709,6 +5930,7 @@ class StrataEngine:
         shared_followers_suffix = 0
         non_shared_followers = 0
         with self.slot_cv:
+            cur_epoch = self.__dict__.get("_slot_hint_epoch", 0)
             cap = self._effective_max_active_decode()
             active_decode = self.__dict__.setdefault("active_decode_slots", set())
             co_ok_slots = self.__dict__.setdefault("slot_co_ok", set())
@@ -5745,17 +5967,54 @@ class StrataEngine:
                     else 0
                 )
                 is_shared = lcp >= COALESCE_SHARED_PREFIX_MIN_LCP
+                if not is_shared and (shared_only or (retry_slot is not None and not warm_unread)):
+                    continue
+                cand_slot: int | None = None
+                f_unread = len(prompt)
+                if warm_unread:
+                    f_cvec = rq_cvec if rq_cvec is not None else lead_cvec
+                    if retry_slot is None:
+                        cand_slot = self.pick_slot(prompt)
+                        if cand_slot is None:
+                            continue
+                        f_unread = self._estimate_coalesce_warm_unread_locked(
+                            prompt, cvec=f_cvec, cand_slot=cand_slot, radix_prefix=radix_prefix,
+                        )
+                    else:
+                        prev_est = getattr(rq, "_strata_warm_unread_est", None)
+                        prev_ep = getattr(rq, "_strata_warm_unread_epoch", None)
+                        if (
+                            prev_ep == cur_epoch
+                            and isinstance(prev_est, int) and not isinstance(prev_est, bool)
+                            and 0 < prev_est < len(prompt)
+                        ):
+                            f_unread = prev_est
+                        else:
+                            f_unread = self._estimate_coalesce_warm_unread_locked(
+                                prompt, cvec=f_cvec, cand_slot=retry_slot, radix_prefix=radix_prefix,
+                            )
                 if is_shared:
                     cand_min_lcp = lcp if shared_min_lcp is None else min(shared_min_lcp, lcp)
-                    eff_lead = max(0, len(lead_prompt) - cand_min_lcp)
-                    eff_follower = max(1, len(prompt) - lcp)
+                    if warm_unread:
+                        eff_lead = min(lead_eff, max(0, len(lead_prompt) - cand_min_lcp))
+                        eff_follower = max(1, min(len(prompt) - lcp, f_unread))
+                    else:
+                        eff_lead = max(0, len(lead_prompt) - cand_min_lcp)
+                        eff_follower = max(1, len(prompt) - lcp)
                     if eff_lead + shared_followers_suffix + eff_follower + non_shared_followers > co_tok_lim:
                         continue
                 else:
-                    if shared_only or retry_slot is not None:
-                        continue
-                    eff_lead = max(0, len(lead_prompt) - shared_min_lcp) if shared_min_lcp is not None else len(lead_prompt)
-                    if eff_lead + shared_followers_suffix + non_shared_followers + len(prompt) > co_tok_lim:
+                    if warm_unread:
+                        eff_lead = (
+                            min(lead_eff, max(0, len(lead_prompt) - shared_min_lcp))
+                            if shared_min_lcp is not None
+                            else lead_eff
+                        )
+                        eff_follower = max(1, min(len(prompt), f_unread))
+                    else:
+                        eff_lead = max(0, len(lead_prompt) - shared_min_lcp) if shared_min_lcp is not None else len(lead_prompt)
+                        eff_follower = len(prompt)
+                    if eff_lead + shared_followers_suffix + non_shared_followers + eff_follower > co_tok_lim:
                         continue
                 if retry_slot is not None:
                     slot = retry_slot
@@ -5764,7 +6023,7 @@ class StrataEngine:
                         co_ok_slots.discard(slot)
                         self.slot_cv.notify_all()
                 else:
-                    slot = self.pick_slot(prompt)
+                    slot = cand_slot if warm_unread else self.pick_slot(prompt)
                     if slot is None:
                         continue
                     self.slot_busy[slot] = True
@@ -5789,6 +6048,9 @@ class StrataEngine:
                     rq._strata_preslot = slot
                     rq._strata_preslot_gen = self.gen
                     rq._strata_co = True
+                    if warm_unread:
+                        rq._strata_warm_unread_est = f_unread
+                        rq._strata_warm_unread_epoch = cur_epoch
                     f_tracker = getattr(rq, "_strata_progress", None)
                     if f_tracker is not None:
                         f_tracker.mark_prefilling_unknown()
@@ -5797,17 +6059,25 @@ class StrataEngine:
                     shared_min_lcp = cand_min_lcp
                     shared_followers_suffix += eff_follower
                 else:
-                    non_shared_followers += len(prompt)
+                    non_shared_followers += eff_follower
                 total += len(prompt)
                 picked.append((slot, prompt, getattr(rq, "_strata_prompt_bytes", None)))
         for slot, prompt, payload_bytes in picked:
             self._send_bco(slot, prompt, payload_bytes=payload_bytes)
         if picked:
             if shared_min_lcp is not None:
-                eff_lead = max(0, len(lead_prompt) - shared_min_lcp)
+                eff_lead = (
+                    min(lead_eff, max(0, len(lead_prompt) - shared_min_lcp))
+                    if warm_unread
+                    else max(0, len(lead_prompt) - shared_min_lcp)
+                )
                 print(f"[strata] coalesce: {len(picked)} waiting prompt(s) "
                       f"({shared_followers_suffix + non_shared_followers} suffix tokens, shared_lcp={shared_min_lcp}) "
                       f"read with this request's {eff_lead} suffix/{len(lead_prompt)} total", flush=True)
+            elif warm_unread:
+                print(f"[strata] coalesce: {len(picked)} waiting prompt(s) "
+                      f"({non_shared_followers} unread/{total - len(lead_prompt)} total tokens) "
+                      f"read with this request's {lead_eff} unread/{len(lead_prompt)} total", flush=True)
             else:
                 print(f"[strata] coalesce: {len(picked)} waiting prompt(s) ({total - len(lead_prompt)} tokens) read with this "
                       f"request's {len(lead_prompt)}", flush=True)
@@ -6690,12 +6960,20 @@ class StrataEngine:
         resuming_slot = False
         pre = getattr(cancel, "_strata_preslot", None)
         pre_gen = getattr(cancel, "_strata_preslot_gen", None)
+        pre_warm_unread_est: int | None = None
+        pre_warm_unread_epoch: int | None = None
         if pre is not None:                             # STRATA_COALESCE_PREFILL: a request before this one read the prompt into this slot
+            raw_pre_est = getattr(cancel, "_strata_warm_unread_est", None)
+            raw_pre_ep = getattr(cancel, "_strata_warm_unread_epoch", None)
             cancel._strata_preslot = None
             cancel._strata_preslot_gen = None
+            cancel._strata_warm_unread_est = None
+            cancel._strata_warm_unread_epoch = None
             if pre_gen is None or pre_gen == born:
                 slot = pre
                 has_decode_permit = True                # _coalesce() already reserved slot in active_decode_slots
+                pre_warm_unread_est = raw_pre_est
+                pre_warm_unread_epoch = raw_pre_ep
             else:
                 cancel._strata_co = False
         seeded_stochastic = (
@@ -7195,6 +7473,11 @@ class StrataEngine:
                     # Reset only while holding self.ctl (and before coalesce wait) so /metrics never sees stale progress.
                     self.progress, self.progress_ms, self.reused = None, 0, 0
                     self.prefill_tok_s_mean = None
+                    warm_unread_on = (
+                        self._co_n() > 1 and not embeddings and not out
+                        and self._coalesce_warm_unread_enabled()
+                    )
+                    lead_held_unread: int | None = None
                     with self.slot_cv:
                         co_ok_slots = self.__dict__.setdefault("slot_co_ok", set())
                         co_ok_ts = self.__dict__.setdefault("slot_co_ok_ts", {})
@@ -7239,8 +7522,24 @@ class StrataEngine:
                                 elif cur_epoch != 0:
                                     continue
                                 held_snap.append(p)
+                        if warm_unread_on and not co_confirmed:
+                            radix_prefix = bool((self.info or {}).get("radix_prefix"))
+                            lead_held_unread = self._estimate_coalesce_warm_unread_locked(
+                                prompt, cvec=my_cvec, cand_slot=slot, radix_prefix=radix_prefix,
+                            )
+                            if (
+                                pre_warm_unread_epoch == cur_epoch
+                                and isinstance(pre_warm_unread_est, int) and not isinstance(pre_warm_unread_est, bool)
+                                and 0 < pre_warm_unread_est < lead_held_unread
+                            ):
+                                lead_held_unread = pre_warm_unread_est
+                        pre_warm_unread_est = None
+                        pre_warm_unread_epoch = None
                     if self._co_n() > 1 and not embeddings and not out and not co_confirmed:
-                        self._coalesce(cancel, prompt, skip_wait=already_waited_co)
+                        if warm_unread_on:
+                            self._coalesce(cancel, prompt, skip_wait=already_waited_co, lead_unread=lead_held_unread)
+                        else:
+                            self._coalesce(cancel, prompt, skip_wait=already_waited_co)
                     already_waited_co = False
                     if cancel.is_set():
                         return
