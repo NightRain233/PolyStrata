@@ -59,15 +59,27 @@ inline bool cuda_indirect_graph_enabled() noexcept {
 /// Appends the device-indirect whole-step CUDA Graph payload after the caller-populated wkey header
 /// (`+R` for step_impl(), `-R` for step_windows(), `-2, R` for step_batch()).  Omits per-row sequence IDs,
 /// rollback snapshot slots, segment counts, and per-layer head_key() tuples (all read via device metadata).
+/// `cow_mode` distinguishes contiguous single-segment (`0`) from 2-segment KV CoW (`1`) kernels.
 inline void append_indirect_step_wkey(std::vector<int>& wkey,
                                       int max_room_key,
                                       int gdn_mode_key,
-                                      int row_mode) {
-    wkey.reserve(wkey.size() + 4u);
+                                      int row_mode,
+                                      int cow_mode = 0) {
+    wkey.reserve(wkey.size() + 5u);
     wkey.push_back(kIndirectWkeySentinel);
     wkey.push_back(max_room_key);
     wkey.push_back(gdn_mode_key);
     wkey.push_back(row_mode);
+    wkey.push_back(cow_mode);
+}
+
+/// True iff `wkey` was built with `append_indirect_step_wkey()`.
+inline bool is_indirect_step_wkey(const std::vector<int>& wkey) noexcept {
+    if (wkey.size() < 8u || wkey[wkey.size() - 5u] != kIndirectWkeySentinel) return false;
+    for (size_t i = 0; i + 5u < wkey.size(); ++i) {
+        if (wkey[i] == kCanonWkeySentinel) return false;
+    }
+    return true;
 }
 
 inline void append_canon_cow_mask(std::vector<int>& wkey, int count, const uint8_t* cow_flags) {

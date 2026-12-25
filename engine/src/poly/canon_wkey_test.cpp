@@ -10,6 +10,7 @@
 using strata::poly::append_canon_step_wkey;
 using strata::poly::append_canon_win_wkey;
 using strata::poly::append_indirect_step_wkey;
+using strata::poly::is_indirect_step_wkey;
 using strata::poly::kCanonWkeySentinel;
 using strata::poly::kIndirectWkeySentinel;
 using strata::poly::parse_cuda_canon_wkey_env;
@@ -335,20 +336,20 @@ void test_indirect_env_and_wkey() {
 #endif
 
     // Indirect step_impl wkey omits rseq[] and rsnap_slot[], so any permutation/subset/snap assignment
-    // with the same (R, header, max_room_key, gdn_mode_key, row_mode) yields the exact same key.
-    auto make_ind_step = [](int R, int picks, int bell, int max_rk, int gdn_mode, int row_mode) {
+    // with the same (R, header, max_room_key, gdn_mode_key, row_mode, cow_mode) yields the exact same key.
+    auto make_ind_step = [](int R, int picks, int bell, int max_rk, int gdn_mode, int row_mode, int cow_mode = 0) {
         std::vector<int> k{R, picks, bell};
-        append_indirect_step_wkey(k, max_rk, gdn_mode, row_mode);
+        append_indirect_step_wkey(k, max_rk, gdn_mode, row_mode, cow_mode);
         return k;
     };
-    auto make_ind_win = [](int R, int picks, int tree_code, int max_rk, int gdn_mode, int row_mode) {
+    auto make_ind_win = [](int R, int picks, int tree_code, int max_rk, int gdn_mode, int row_mode, int cow_mode = 0) {
         std::vector<int> k{-R, picks, tree_code};
-        append_indirect_step_wkey(k, max_rk, gdn_mode, row_mode);
+        append_indirect_step_wkey(k, max_rk, gdn_mode, row_mode, cow_mode);
         return k;
     };
-    auto make_ind_batch = [](int R, int picks, int bell, int max_rk, int gdn_mode, int row_mode) {
+    auto make_ind_batch = [](int R, int picks, int bell, int max_rk, int gdn_mode, int row_mode, int cow_mode = 0) {
         std::vector<int> k{-2, R, picks, bell};
-        append_indirect_step_wkey(k, max_rk, gdn_mode, row_mode);
+        append_indirect_step_wkey(k, max_rk, gdn_mode, row_mode, cow_mode);
         return k;
     };
 
@@ -357,10 +358,28 @@ void test_indirect_env_and_wkey() {
     CHECK(s_a == s_b);
     CHECK(s_a[0] == 4);
     CHECK(s_a[3] == kIndirectWkeySentinel);
+    CHECK(s_a.size() == 8u && s_a[7] == 0);
+    CHECK(is_indirect_step_wkey(s_a));
     CHECK(kIndirectWkeySentinel != kCanonWkeySentinel);
     CHECK(kIndirectWkeySentinel < -1);
 
-    // Sensitivity to R, max_room_key, gdn_mode_key, row_mode, and header flags.
+    // Default cow_mode=0 equals explicit cow_mode=0 and is distinct from cow_mode=1.
+    const auto s_cow0 = make_ind_step(4, 1, 0, 2, 0, 1, 0);
+    const auto s_cow1 = make_ind_step(4, 1, 0, 2, 0, 1, 1);
+    CHECK(s_cow0 == s_a);
+    CHECK(s_cow1 != s_a);
+    CHECK(s_cow1[0] == 4 && s_cow1[3] == kIndirectWkeySentinel && s_cow1[7] == 1);
+    CHECK(is_indirect_step_wkey(s_cow1));
+
+    const auto b_cow0 = make_ind_batch(4, 1, 0, 2, 3, 12, 0);
+    const auto b_cow1 = make_ind_batch(4, 1, 0, 2, 3, 12, 1);
+    CHECK(b_cow0 != b_cow1);
+    CHECK(b_cow0[0] == -2 && b_cow0[1] == 4 && b_cow0[4] == kIndirectWkeySentinel);
+    CHECK(b_cow1[0] == -2 && b_cow1[1] == 4 && b_cow1[4] == kIndirectWkeySentinel && b_cow1[8] == 1);
+    CHECK(is_indirect_step_wkey(b_cow0));
+    CHECK(is_indirect_step_wkey(b_cow1));
+
+    // Sensitivity to R, max_room_key, gdn_mode_key, row_mode, cow_mode, and header flags.
     CHECK(make_ind_step(5, 1, 0, 2, 0, 1) != s_a);
     CHECK(make_ind_step(4, 1, 0, 3, 0, 1) != s_a);
     CHECK(make_ind_step(4, 1, 0, 2, 3, 1) != s_a);
@@ -384,35 +403,56 @@ void test_indirect_env_and_wkey() {
         std::vector<int> rseq((size_t) R), rsnap((size_t) R, -1), rks((size_t) R, 1), counts((size_t) R, 1);
         for (int i = 0; i < R; ++i) rseq[(size_t) i] = i;
 
-        const auto ind_step = make_ind_step(R, 1, 0, 1, 0, 0);
-        const auto ind_win = make_ind_win(R, 1, 1, 1, 4, 0);
-        const auto ind_batch = make_ind_batch(R, 1, 0, 1, 3, 12);
+        const auto ind_step = make_ind_step(R, 1, 0, 1, 0, 0, 0);
+        const auto ind_step_cow = make_ind_step(R, 1, 0, 1, 0, 0, 1);
+        const auto ind_win = make_ind_win(R, 1, 1, 1, 4, 0, 0);
+        const auto ind_batch = make_ind_batch(R, 1, 0, 1, 3, 12, 0);
+        const auto ind_batch_cow = make_ind_batch(R, 1, 0, 1, 3, 12, 1);
 
         CHECK(ind_step[0] == R && ind_step[0] > 0);
+        CHECK(ind_step_cow[0] == R && ind_step_cow != ind_step);
         CHECK(ind_win[0] == -R && ind_win[0] < 0);
         CHECK(ind_batch[0] == -2 && ind_batch[1] == R);
+        CHECK(ind_batch_cow[0] == -2 && ind_batch_cow[1] == R && ind_batch_cow != ind_batch);
+        CHECK(is_indirect_step_wkey(ind_step));
+        CHECK(is_indirect_step_wkey(ind_step_cow));
+        CHECK(is_indirect_step_wkey(ind_win));
+        CHECK(is_indirect_step_wkey(ind_batch));
+        CHECK(is_indirect_step_wkey(ind_batch_cow));
         CHECK(ind_step != ind_win);
         CHECK(ind_step != ind_batch);
         CHECK(ind_win != ind_batch);
 
         const auto canon_step = build_canon_step(R, 1, 0, false, 0, rks, 0, rseq, rsnap, 0);
         const auto canon_win = build_canon_win(R, 1, 1, rks, 4, rseq, counts);
+        CHECK(!is_indirect_step_wkey(canon_step));
+        CHECK(!is_indirect_step_wkey(canon_win));
         CHECK(ind_step != canon_step);
         CHECK(ind_step != canon_win);
+        CHECK(ind_step_cow != canon_step);
+        CHECK(ind_step_cow != canon_win);
         CHECK(ind_win != canon_step);
         CHECK(ind_win != canon_win);
         CHECK(ind_batch != canon_step);
         CHECK(ind_batch != canon_win);
+        CHECK(ind_batch_cow != canon_step);
+        CHECK(ind_batch_cow != canon_win);
 
         for (int nl : {0, 1, 4, 41}) {
             const auto leg_step = build_legacy_step(R, 1, 0, false, 0, rks, 0, nl, rseq, rsnap, 0);
             const auto leg_win = build_legacy_win(R, 1, 1, rks, 4, nl, rseq, counts);
+            CHECK(!is_indirect_step_wkey(leg_step));
+            CHECK(!is_indirect_step_wkey(leg_win));
             CHECK(ind_step != leg_step);
             CHECK(ind_step != leg_win);
+            CHECK(ind_step_cow != leg_step);
+            CHECK(ind_step_cow != leg_win);
             CHECK(ind_win != leg_step);
             CHECK(ind_win != leg_win);
             CHECK(ind_batch != leg_step);
             CHECK(ind_batch != leg_win);
+            CHECK(ind_batch_cow != leg_step);
+            CHECK(ind_batch_cow != leg_win);
         }
 
         std::vector<int> leg_batch{-2, R, 1, 0};
@@ -420,9 +460,28 @@ void test_indirect_env_and_wkey() {
             leg_batch.push_back(rseq[(size_t) i]);
             leg_batch.push_back(rks[(size_t) i]);
         }
+        CHECK(!is_indirect_step_wkey(leg_batch));
         CHECK(ind_step != leg_batch);
+        CHECK(ind_step_cow != leg_batch);
         CHECK(ind_win != leg_batch);
         CHECK(ind_batch != leg_batch);
+        CHECK(ind_batch_cow != leg_batch);
+    }
+
+    // Adversarial canonical wkey whose packed CoW bitmask equals kIndirectWkeySentinel (bits 3 and 31)
+    // must NEVER be misclassified as an indirect step wkey.
+    {
+        std::vector<int> rseq32(32), rsnap32(32, -1), rks32(32, 1), counts32(32, 1);
+        for (int i = 0; i < 32; ++i) rseq32[(size_t) i] = i;
+        std::vector<uint8_t> cow_ind_bits(32, 0);
+        cow_ind_bits[3] = 1;
+        cow_ind_bits[31] = 1;
+        const auto c_step = build_canon_step(32, 1, 0, false, 0, rks32, 0, rseq32, rsnap32, 0, &cow_ind_bits);
+        const auto c_win = build_canon_win(32, 1, 1, rks32, 4, rseq32, counts32, &cow_ind_bits);
+        CHECK(!is_indirect_step_wkey(c_step));
+        CHECK(!is_indirect_step_wkey(c_win));
+        CHECK(!is_indirect_step_wkey({}));
+        CHECK(!is_indirect_step_wkey({1, 0, 0, kIndirectWkeySentinel, 0, 0, 0}));
     }
 }
 
