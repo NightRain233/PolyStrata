@@ -98,9 +98,14 @@ size_t metal_dense_a10_xh_sh_cap_bytes() noexcept;
 bool metal_dense_a10_simt_k8_enabled() noexcept;
 void metal_dense_a10_simt_k8_set_override(int v) noexcept;
 
-/// Standalone pure-SIMT TileQ8_0_K8 opt-in gate for non-Apple10 Apple9+ (M4+) GPUs.
-/// Strictly default OFF (requires STRATA_METAL_DENSE_A10_SIMT_K8=1, gpu_gen >= 16, !metal_dense_a10_enabled(),
-/// optimize, and ready SIMT+util pipelines). Allocates 0 bytes and compiles 0 pipelines when OFF.
+/// Standalone pure-MSL-3.2 SIMT TileQ8_0_K8 gate when metal_dense_a10_enabled() is false.
+/// Activates on Apple9+ (gpu_gen >= 16) with optimize and ready SIMT+util pipelines when either:
+///   1) Explicitly opted in via override or STRATA_METAL_DENSE_A10_SIMT_K8=1 (default OFF on Apple9), or
+///   2) On Apple10 where dense_a10, dense_a10_simt_k8, and dense TileQ8_0_K8 (planar_q8_k8_mode)
+///      are enabled (not rolled back via STRATA_METAL_DENSE_A10=0, STRATA_METAL_DENSE_A10_SIMT_K8=0,
+///      STRATA_METAL_PLANAR_Q8_K8=0/hc, or STRATA_METAL_AUTOTUNE=0) and dense_a10 is inactive
+///      solely because Metal 4 COOP_K4 is unavailable (e.g., macOS 15 or STRATA_METAL_MM_BACKEND=m3).
+/// Allocates 0 bytes and compiles 0 pipelines when OFF.
 bool metal_dense_simt_k8_standalone_enabled() noexcept;
 
 /// Opt-in Apple10 small-N (rows 1..3) decode gate (STRATA_METAL_A10_SMALL_N, default 0):

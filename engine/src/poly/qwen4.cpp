@@ -21178,7 +21178,9 @@ void Qwen4::maybe_repack_planar_q8_k8() {
                                  poly::metal_gr_a10_b32_enabled());
     const bool dense_ok = do_dense && (poly::metal_dense_a10_enabled() ||
                                        poly::metal_dense_simt_k8_standalone_enabled() ||
-                                       (opt_.metal_optimize && metal_detail::hw_topo().gpu_gen >= 16));
+                                       poly::metal_dense_a10_b32_enabled() ||
+                                       (poly::metal_planar_q8_k8_explicit_on() &&
+                                        opt_.metal_optimize && metal_detail::hw_topo().gpu_gen >= 16));
     if (do_hc && !hc_ok) {
         std::fprintf(stderr,
                      "strata-poly: STRATA_METAL_PLANAR_Q8_K8 skipping hc_* "
@@ -21188,7 +21190,7 @@ void Qwen4::maybe_repack_planar_q8_k8() {
     if (do_dense && !dense_ok) {
         std::fprintf(stderr,
                      "strata-poly: STRATA_METAL_PLANAR_Q8_K8 skipping dense "
-                     "(requires Apple9+ Metal with metal_optimize)\n");
+                     "(requires dense_a10, standalone SIMT-K8, dense_a10_b32, or explicit STRATA_METAL_PLANAR_Q8_K8 on Apple9+ with metal_optimize)\n");
     }
     if (!hc_ok && !dense_ok) return;
 

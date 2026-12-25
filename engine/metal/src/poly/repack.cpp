@@ -871,10 +871,17 @@ int metal_planar_q8_k8_mode() noexcept {
     return kPlanarQ8K8Off;
 }
 
-bool metal_planar_q8_k8_explicit_off() noexcept {
+static bool metal_planar_q8_k8_explicit_set() noexcept {
     const char* raw = std::getenv("STRATA_METAL_PLANAR_Q8_K8");
-    if (!raw || !*raw) return false;
-    return metal_planar_q8_k8_mode() == kPlanarQ8K8Off;
+    return raw != nullptr && *raw != '\0';
+}
+
+bool metal_planar_q8_k8_explicit_off() noexcept {
+    return metal_planar_q8_k8_explicit_set() && metal_planar_q8_k8_mode() == kPlanarQ8K8Off;
+}
+
+bool metal_planar_q8_k8_explicit_on() noexcept {
+    return metal_planar_q8_k8_explicit_set() && metal_planar_q8_k8_mode() != kPlanarQ8K8Off;
 }
 
 bool metal_planar_q8_k8_env_allowed(bool metal_optimize, bool has_dense_requant, bool warn) noexcept {
