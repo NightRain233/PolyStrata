@@ -21,6 +21,7 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
+#include "cuda_hw_topo.hpp"
 #include "nvfp4_down_scatter_policy.hpp"
 #include "nvfp4_x2.hpp"
 #include "nvfp4_x2_quant.hpp"
@@ -618,11 +619,18 @@ void launch_mul_scatter(const void* w, const int64_t* at, int64_t w_rows, int64_
 bool nvfp4_x2_fast_enabled() {
     const int ov = g_fast_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
+    static const int env = []() noexcept {
         const char* v = std::getenv("STRATA_POLY_NVFP4_FAST");
-        return !(v && v[0] == '0');
+        if (!v || !*v) return -1;
+        return v[0] == '0' ? 0 : 1;
     }();
-    return env_on;
+    if (env >= 0) return env != 0;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    return cuda_detail::active_cuda_tier_defaults().nvfp4_fast;
+#else
+    return true;
+#endif
 }
 
 void nvfp4_x2_set_fast_override(int mode) { g_fast_override.store(mode, std::memory_order_relaxed); }

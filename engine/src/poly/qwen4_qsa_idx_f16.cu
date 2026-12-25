@@ -6,6 +6,7 @@
 // guarded for CUDA SM80+ so HIP and SM75 builds compile cleanly without inline PTX.
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 
+#include "cuda_hw_topo.hpp"
 #include "qwen4_kernels.hpp"
 
 #include <cuda_fp16.h>
@@ -412,11 +413,17 @@ std::atomic<int> g_qsa_score_f16_tc_override{-1};
 bool q4_qsa_score_f16_tc_enabled() {
     const int ov = g_qsa_score_f16_tc_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
+    static const int env = []() noexcept {
         const char* v = std::getenv("STRATA_POLY_IDX_POOL_FP16_TC");
-        return v && v[0] == '1' && v[1] == '\0';
+        if (!v || !*v) return -1;
+        return (v[0] == '1' && v[1] == '\0') ? 1 : 0;
     }();
-    return env_on;
+    if (env >= 0) return env != 0;
+#if !defined(STRATA_HIP_GFX906)
+    return cuda_detail::active_cuda_tier_defaults().idx_pool_fp16_tc;
+#else
+    return false;
+#endif
 }
 
 bool device_sm_info(int& dev_out, int& major_out, int& sms_out) {

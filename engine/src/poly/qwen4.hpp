@@ -381,6 +381,7 @@ protected:
     void slots_moved() override;
     bool route_card(int il, int n, int32_t* ids, float* w) override;
     size_t direct_file_bytes() const override { return (ple_direct_ ? ple_table_bytes_ : 0) + gg_shadowed_ple_bytes_; }
+    bool ple_direct_active() const noexcept override { return ple_direct_; }
     size_t extra_file_bytes() const override { return ple_gg_bytes_; }
     uint64_t subsystem_vram_bytes() const override {
         uint64_t total = 0;
@@ -833,6 +834,7 @@ private:
     void ensure_df2_owner_for_pos(int64_t pos0);
     bool fuse_sh_gate(const Layer& L, int il, int n) const;
     bool idx_pool_fp16() const noexcept {
+        if (idx_pool_fp16_latched_ >= 0) return idx_pool_fp16_latched_ != 0;
 #if defined(STRATA_GPU_METAL)
         return opt_.metal_optimize && metal_idx_pool_fp16_enabled();
 #elif !defined(STRATA_GPU_SYCL)
@@ -972,6 +974,7 @@ private:
     /// (ple_ahead_raw_, ple_pr_, ple_global_) are freed.
     std::unique_ptr<strata::ngram::PleReader> ple_reader_;   ///< rows straight from disk (--ple-direct); null when mapped
     bool ple_direct_ = false;        ///< the reader is open; ple_table_ stays null with it
+    int8_t idx_pool_fp16_latched_ = -1;  ///< -1 = unlatched; 0 = FP32, 1 = FP16 (latched once in alloc_caches())
     void* head2_ = nullptr;          ///< the output matrix's 2-bit copy for the draft block's guesses (pick_guess())
     void* head2_scratch_ = nullptr;
     int head2_rows_ = 0;
@@ -1353,7 +1356,8 @@ private:
 #if !defined(STRATA_GPU_METAL)
     // W2-A: single shared 2-bit DraftHeadScreen table (shared across MTP, DMTP, and DFlash2 — 0 duplicate VRAM)
     // plus MTP Leviathan top-16 sampler scratch and opt-in STRATA_POLY_MEGA_GRAPH=1 verify->draft event chaining.
-    void repack_q8_planes();
+    size_t repack_q8_planes();
+    size_t repacked_gr_pairs_ = 0;
     bool ensure_shared_draft_screen(int64_t n_rows);
     void ensure_mtp_leviathan_scratch();
     void* shared_screen_table_ = nullptr;

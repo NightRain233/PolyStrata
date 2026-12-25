@@ -6,6 +6,7 @@
 #include "bell.cuh"
 #include "bell_limits.hpp"
 #include "bf16_wide_gemv.hpp"
+#include "cuda_hw_topo.hpp"
 #include "cuda_moe_agg.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
@@ -4897,11 +4898,17 @@ void blas_set_workspace(void* blas, void* ws, size_t bytes) {
 bool cuda_bf16_wide_gemv_enabled() noexcept {
     const int ov = g_bf16_wide_gemv_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
+    static const int env = []() noexcept {
         const char* v = std::getenv("STRATA_POLY_CUDA_BF16_WIDE_GEMV");
-        return v != nullptr && v[0] != '\0' && v[0] != '0';
+        if (!v || !*v) return -1;
+        return v[0] != '0' ? 1 : 0;
     }();
-    return env_on;
+    if (env >= 0) return env != 0;
+#if !defined(STRATA_HIP_GFX906)
+    return cuda_detail::active_cuda_tier_defaults().cuda_bf16_wide_gemv;
+#else
+    return false;
+#endif
 }
 
 void cuda_bf16_wide_gemv_override(int mode) noexcept {
