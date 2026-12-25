@@ -17,6 +17,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <mutex>
 #include <string>
@@ -434,7 +436,7 @@ struct MoeA10GemmSlc4Args {
     uint32_t chunk_idx = 0;
     uint32_t e_begin = 0;
     uint32_t grid_y = 1;
-    uint32_t pad = 0;
+    uint32_t chunk_cnt = 1;
 };
 static_assert(sizeof(MoeA10GemmSlc4Args) == 80);
 
@@ -458,9 +460,11 @@ static_assert(sizeof(MoeA10CombineArgs) == 48);
 
 struct SlcChunkCfg {
     int e_chunk = 0;
+    int dn_k = 1;         // mode=4 only: ec_dn = e_chunk * dn_k (1 keeps mode=3 and default mode=4 identical)
     int n_slots = 0;      // 2 = ping-pong double-buffered DQ/GEMM overlap; 1 = single-buffered
     size_t gu_slot_b = 0; // exact 256B-aligned bytes per GU weight slot (w_i8 + ws)
     size_t dn_slot_b = 0; // exact 256B-aligned bytes per Down weight slot (w_i8 + ws)
+    int e_chunk_dn() const noexcept { return e_chunk * std::max(1, dn_k); }
 };
 
 struct ChunkLayout {
@@ -490,6 +494,8 @@ struct ChunkLayout {
 
 constexpr int kDefaultSlcMinRows = 2560;
 std::atomic<int> g_slc_min_n_override{-1};
+std::atomic<int> g_slc4_max_ec_override{0};
+std::atomic<int> g_slc4_dn_k_override{0};
 
 SlcChunkCfg compute_slc_plan(int n_expert, int n_used, int n_embd, int n_ff, int n) noexcept {
     SlcChunkCfg cfg{};
@@ -553,6 +559,27 @@ SlcChunkCfg compute_slc_plan(int n_expert, int n_used, int n_embd, int n_ff, int
     return cfg;
 }
 
+bool iequals_ascii(const char* raw, const char* lit) noexcept {
+    if (!raw) return false;
+    for (size_t i = 0;; ++i) {
+        unsigned char a = static_cast<unsigned char>(raw[i]);
+        unsigned char b = static_cast<unsigned char>(lit[i]);
+        if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+        if (a != b) return false;
+        if (b == 0) return true;
+    }
+}
+
+int parse_strict_range_int(const char* raw, int lo, int hi) noexcept {
+    if (!raw || !*raw) return 0;
+    if (std::isspace(static_cast<unsigned char>(raw[0])) || raw[0] == '-' || raw[0] == '+') return 0;
+    char* end = nullptr;
+    errno = 0;
+    const long v = std::strtol(raw, &end, 10);
+    if (errno == ERANGE || end == raw || *end != '\0') return 0;
+    return (v >= lo && v <= hi) ? int(v) : 0;
+}
+
 SlcChunkCfg compute_slc4_plan(int n_expert, int n_used, int n_embd, int n_ff, int n) noexcept {
     SlcChunkCfg cfg{};
     const int ov = g_slc_min_n_override.load(std::memory_order_acquire);
@@ -580,33 +607,98 @@ SlcChunkCfg compute_slc4_plan(int n_expert, int n_used, int n_embd, int n_ff, in
                align256(size_t(ec) * size_t(n_embd) * sizeof(float));
     };
 
-    // 1. Prefer ping-pong double-buffered (n_slots = 2) so DQ(c+1) overlaps concurrently with GEMM(c).
-    constexpr int kMaxSlc4DoubleChunk = 16;
-    for (int ec = std::min(kMaxSlc4DoubleChunk, n_expert); ec >= 1; --ec) {
-        const size_t gsb = gu_need(ec);
-        const size_t dsb = dn_need(ec);
-        if (2ULL * gsb <= avail_gu && 2ULL * dsb <= avail_dn) {
-            cfg.e_chunk   = ec;
-            cfg.n_slots   = 2;
-            cfg.gu_slot_b = gsb;
-            cfg.dn_slot_b = dsb;
-            return cfg;
+    struct Slc4RawEnv {
+        bool has_echunk = false;
+        bool has_dn_k = false;
+        std::string echunk;
+        std::string dn_k;
+    };
+    static const Slc4RawEnv raw_env = []() noexcept {
+        Slc4RawEnv e{};
+        try {
+            if (const char* r = std::getenv("STRATA_METAL_MOE_SLC4_ECHUNK")) {
+                e.has_echunk = true;
+                e.echunk = r;
+            }
+            if (const char* r = std::getenv("STRATA_METAL_MOE_SLC4_DN_K")) {
+                e.has_dn_k = true;
+                e.dn_k = r;
+            }
+        } catch (...) {
+            e.has_echunk = false;
+            e.has_dn_k = false;
+            e.echunk.clear();
+            e.dn_k.clear();
         }
-    }
+        return e;
+    }();
+    metal_detail::Slc4ChunkLimits limits = metal_detail::resolve_slc4_chunk_limits(
+        metal_detail::hw_topo(),
+        metal_detail::metal_autotune_enabled(),
+        raw_env.has_echunk ? raw_env.echunk.c_str() : nullptr,
+        raw_env.has_dn_k ? raw_env.dn_k.c_str() : nullptr);
+    const int ec_ov = g_slc4_max_ec_override.load(std::memory_order_acquire);
+    const int dk_ov = g_slc4_dn_k_override.load(std::memory_order_acquire);
+    if (ec_ov > 0) limits.max_ec_gu = ec_ov;
+    if (dk_ov > 0) limits.want_dn_k = dk_ov;
+    const int kMaxSlc4Chunk = limits.max_ec_gu;
+    const int want_dn_k     = limits.want_dn_k;
+    const bool log_enabled  = (limits.max_ec_gu != 16 || limits.want_dn_k != 1);
+    auto log_plan = [&](const SlcChunkCfg& c) noexcept {
+        if (!log_enabled) return;
+        const int ec_dn = std::min(n_expert, c.e_chunk_dn());
+        const uint64_t key = (uint64_t(uint32_t(n) & 0xfffffu) << 44) |
+                             (uint64_t(uint32_t(n_expert) & 0x7ffu) << 33) |
+                             (uint64_t(uint32_t(c.e_chunk) & 0x7fu) << 26) |
+                             (uint64_t(uint32_t(ec_dn) & 0x7ffu) << 15) |
+                             (uint64_t(uint32_t(c.dn_k) & 0x1fu) << 10) |
+                             uint64_t(uint32_t(c.n_slots) & 0x3u);
+        static std::atomic<uint64_t> seen[16]{};
+        bool inserted = false;
+        for (auto& slot : seen) {
+            uint64_t cur = slot.load(std::memory_order_acquire);
+            if (cur == key) return;
+            if (cur == 0u) {
+                if (slot.compare_exchange_strong(cur, key, std::memory_order_acq_rel)) {
+                    inserted = true;
+                    break;
+                }
+                if (cur == key) return;
+            }
+        }
+        if (!inserted) return;
+        std::fprintf(stderr,
+                     "[slc4-plan] n=%d ec_gu=%d ec_dn=%d dn_k=%d n_slots=%d gu_slot=%.2fMiB dn_slot=%.2fMiB\n",
+                     n, c.e_chunk, ec_dn, c.dn_k, c.n_slots,
+                     double(c.gu_slot_b) / 1048576.0, double(c.dn_slot_b) / 1048576.0);
+    };
+    auto try_slots = [&](int slots) noexcept -> bool {
+        const size_t s = size_t(slots);
+        for (int ec = std::min(kMaxSlc4Chunk, n_expert); ec >= 1; --ec) {
+            const size_t gsb = gu_need(ec);
+            if (s * gsb > avail_gu) continue;
+            const int dk_cap = std::min(want_dn_k, (n_expert + ec - 1) / ec);
+            for (int dk = dk_cap; dk >= 1; --dk) {
+                const int ec_dn = std::min(n_expert, ec * dk);
+                const size_t dsb = dn_need(ec_dn);
+                if (s * dsb <= avail_dn) {
+                    cfg.e_chunk   = ec;
+                    cfg.dn_k      = dk;
+                    cfg.n_slots   = slots;
+                    cfg.gu_slot_b = gsb;
+                    cfg.dn_slot_b = dsb;
+                    log_plan(cfg);
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    // 1. Prefer ping-pong double-buffered (n_slots = 2).
+    if (try_slots(2)) return cfg;
 
-    // 2. Fallback to single-buffered (n_slots = 1) when only 1 slot fits (e.g. small test chunks).
-    constexpr int kMaxSlc4SingleChunk = 16;
-    for (int ec = std::min(kMaxSlc4SingleChunk, n_expert); ec >= 1; --ec) {
-        const size_t gsb = gu_need(ec);
-        const size_t dsb = dn_need(ec);
-        if (gsb <= avail_gu && dsb <= avail_dn) {
-            cfg.e_chunk   = ec;
-            cfg.n_slots   = 1;
-            cfg.gu_slot_b = gsb;
-            cfg.dn_slot_b = dsb;
-            return cfg;
-        }
-    }
+    // 2. Fallback to single-buffered (n_slots = 1) when only 1 slot fits.
+    if (try_slots(1)) return cfg;
     return cfg;
 }
 
@@ -1099,8 +1191,11 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
         }
 
         const int e_chunk = l.slc.e_chunk;
+        const int dn_k = std::max(1, l.slc.dn_k);
+        const int ec_dn = std::min(n_expert, l.slc.e_chunk_dn());
         const int n_slots = l.slc.n_slots;
-        const int n_chunks = (n_expert + e_chunk - 1) / e_chunk;
+        const int n_gu_chunks = (n_expert + e_chunk - 1) / e_chunk;
+        const int n_dn_chunks = (n_expert + ec_dn - 1) / ec_dn;
         const uint32_t gu_nr = uint32_t(2 * n_ff);
         const uint32_t dn_nr = uint32_t(n_embd);
         uint8_t* gu_h_ptr = static_cast<uint8_t*>(ye_h) + (l.ye_h_b - l.gu_h_b);
@@ -1194,6 +1289,7 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
             ga.chunk_idx = uint32_t(c);
             ga.e_begin = uint32_t(e_begin);
             ga.grid_y = gy;
+            ga.chunk_cnt = 1u;
             if (prof) {
                 const uint64_t b  = (tot_gu_gemm_b * uint64_t(e_count)) / uint64_t(n_expert);
                 const uint64_t fl = (tot_gu_flops  * uint64_t(e_count)) / uint64_t(n_expert);
@@ -1209,14 +1305,14 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
             metal_detail::dispatch(kLibName, src, gemm_gu_kname, ga, stream,
                                    {gx, gy, 1u}, 128u, {ga.p, 7u, true, nullptr, m, sz}, 0, true);
         };
-        if (n_slots == 2 && n_chunks > 1) {
+        if (n_slots == 2 && n_gu_chunks > 1) {
             dispatch_gu_dq(0);
-            for (int c = 0; c < n_chunks; ++c) {
+            for (int c = 0; c < n_gu_chunks; ++c) {
                 dispatch_gu_gemm(c);
-                if (c + 1 < n_chunks) dispatch_gu_dq(c + 1);
+                if (c + 1 < n_gu_chunks) dispatch_gu_dq(c + 1);
             }
         } else {
-            for (int c = 0; c < n_chunks; ++c) {
+            for (int c = 0; c < n_gu_chunks; ++c) {
                 dispatch_gu_dq(c);
                 dispatch_gu_gemm(c);
             }
@@ -1255,8 +1351,8 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
 
         // 7. SLC-hot Down chunks: ping-pong double-buffered DQ(c+1) / GEMM(c) overlap into [x_buf .. hs) -> ye_h.
         auto dispatch_dn_dq = [&](int c) {
-            const int e_begin = c * e_chunk;
-            const int e_count = std::min(e_chunk, n_expert - e_begin);
+            const int e_begin = c * ec_dn;
+            const int e_count = std::min(ec_dn, n_expert - e_begin);
             const int slot = (n_slots == 2) ? (c & 1) : 0;
             uint8_t* slot_base = w_dn_base + size_t(slot) * l.slc.dn_slot_b;
             const size_t w_i8_b = align256(size_t(e_count) * size_t(dn_nr) * size_t(n_ff));
@@ -1289,8 +1385,11 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
                                    {da.p, 4u, true, table, m, sz, true}, 0, false);
         };
         auto dispatch_dn_gemm = [&](int c) {
-            const int e_begin = c * e_chunk;
-            const int e_count = std::min(e_chunk, n_expert - e_begin);
+            const int c_gu0 = c * dn_k;
+            const int chunk_cnt = std::min(dn_k, n_gu_chunks - c_gu0);
+            if (c_gu0 >= n_gu_chunks || chunk_cnt <= 0) return;
+            const int e_begin = c * ec_dn;
+            const int e_count = std::min(ec_dn, n_expert - e_begin);
             const int slot = (n_slots == 2) ? (c & 1) : 0;
             uint8_t* slot_base = w_dn_base + size_t(slot) * l.slc.dn_slot_b;
             const size_t w_i8_b = align256(size_t(e_count) * size_t(dn_nr) * size_t(n_ff));
@@ -1308,9 +1407,10 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
             ga.p[6] = cmeta;
             ga.nr = dn_nr;
             ga.nc = uint32_t(n_ff);
-            ga.chunk_idx = uint32_t(c);
+            ga.chunk_idx = uint32_t(c_gu0);
             ga.e_begin = uint32_t(e_begin);
             ga.grid_y = gy;
+            ga.chunk_cnt = uint32_t(chunk_cnt);
             if (prof) {
                 const uint64_t b  = (tot_dn_gemm_b * uint64_t(e_count)) / uint64_t(n_expert);
                 const uint64_t fl = (tot_dn_flops  * uint64_t(e_count)) / uint64_t(n_expert);
@@ -1326,14 +1426,14 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
             metal_detail::dispatch(kLibName, src, gemm_dn_kname, ga, stream,
                                    {gx, gy, 1u}, 128u, {ga.p, 7u, true, nullptr, m, sz}, 0, true);
         };
-        if (n_slots == 2 && n_chunks > 1) {
+        if (n_slots == 2 && n_dn_chunks > 1) {
             dispatch_dn_dq(0);
-            for (int c = 0; c < n_chunks; ++c) {
+            for (int c = 0; c < n_dn_chunks; ++c) {
                 dispatch_dn_gemm(c);
-                if (c + 1 < n_chunks) dispatch_dn_dq(c + 1);
+                if (c + 1 < n_dn_chunks) dispatch_dn_dq(c + 1);
             }
         } else {
-            for (int c = 0; c < n_chunks; ++c) {
+            for (int c = 0; c < n_dn_chunks; ++c) {
                 dispatch_dn_dq(c);
                 dispatch_dn_gemm(c);
             }
@@ -1577,6 +1677,32 @@ void warm_q3_i8_pipelines(const std::string& src, std::string& err) {
 
 namespace metal_detail {
 
+Slc4ChunkLimits resolve_slc4_chunk_limits(const MetalHwTopo& topo, bool autotune_on,
+                                          const char* echunk_raw, const char* dn_k_raw) noexcept {
+    Slc4ChunkLimits out{};
+    if (!echunk_raw || !*echunk_raw) return out;
+    if (iequals_ascii(echunk_raw, "0") || iequals_ascii(echunk_raw, "off") ||
+        iequals_ascii(echunk_raw, "false") || iequals_ascii(echunk_raw, "no")) {
+        return out;
+    }
+    const int dn_k_ov = parse_strict_range_int(dn_k_raw, 1, 16);
+    if (iequals_ascii(echunk_raw, "auto") || iequals_ascii(echunk_raw, "on") ||
+        iequals_ascii(echunk_raw, "true") || iequals_ascii(echunk_raw, "yes") ||
+        iequals_ascii(echunk_raw, "slc")) {
+        if (autotune_on && is_apple10_pro_20c_64g_tier(topo)) {
+            out.max_ec_gu = 3;
+            out.want_dn_k = (dn_k_ov > 0) ? dn_k_ov : 2;
+        }
+        return out;
+    }
+    const int ec_ov = parse_strict_range_int(echunk_raw, 1, 64);
+    if (ec_ov > 0) {
+        out.max_ec_gu = ec_ov;
+        out.want_dn_k = (dn_k_ov > 0) ? dn_k_ov : 1;
+    }
+    return out;
+}
+
 const std::string& moe_mpp_a10_source() {
     static const std::string src = read_source(STRATA_POLY_MOE_MPP_A10_SOURCE);
     return src;
@@ -1592,6 +1718,11 @@ size_t moe_mpp_a10_warmed_q3_pipelines_for_test() noexcept {
 
 void set_moe_mpp_a10_i8_min_n_for_test(int min_n) noexcept {
     g_slc_min_n_override.store(min_n, std::memory_order_release);
+}
+
+void set_moe_mpp_a10_slc4_limits_for_test(int max_ec_gu, int want_dn_k) noexcept {
+    g_slc4_max_ec_override.store(max_ec_gu, std::memory_order_release);
+    g_slc4_dn_k_override.store(want_dn_k, std::memory_order_release);
 }
 
 bool moe_mpp_a10_run_mode(int mode, const void* const* table, int gu_type, int d_type,

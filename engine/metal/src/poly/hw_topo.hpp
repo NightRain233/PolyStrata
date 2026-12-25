@@ -104,6 +104,14 @@ inline bool is_apple10_ultra_96g_tier(const MetalHwTopo& topo) noexcept {
            topo.host_ram_bytes >= (uint64_t(96) << 30);
 }
 
+/// Verified Apple10 Pro 16..24c 64..96 GiB hardware tier (single-die ~24 MiB SLC).
+/// Strictly excludes >=48c / >=96 GiB dual-die Ultra SKUs, unmeasured 25..47c Max SKUs, and Apple9.
+inline bool is_apple10_pro_20c_64g_tier(const MetalHwTopo& topo) noexcept {
+    return is_apple10_verified_tier(topo) &&
+           topo.gpu_cores <= 24 &&
+           topo.host_ram_bytes < (uint64_t(96) << 30);
+}
+
 /// Verified Apple9 M4 hardware tier (gpu_gen >= 16, 8..16 GPU cores, <= 24 GiB host RAM).
 inline bool is_apple9_m4_tier(const MetalHwTopo& topo, uint64_t ram_bytes) noexcept {
     return !topo.is_apple10 && topo.gpu_gen >= 16 &&

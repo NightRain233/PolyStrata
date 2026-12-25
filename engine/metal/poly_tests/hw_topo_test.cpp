@@ -44,6 +44,7 @@ static_assert(noexcept(metal_batch_df2_enabled()), "metal_batch_df2_enabled() mu
 static_assert(noexcept(topo_default_prompt_batch(hw_topo())), "topo_default_prompt_batch() must be noexcept");
 static_assert(noexcept(is_apple10_verified_tier(hw_topo())), "is_apple10_verified_tier() must be noexcept");
 static_assert(noexcept(is_apple10_ultra_96g_tier(hw_topo())), "is_apple10_ultra_96g_tier() must be noexcept");
+static_assert(noexcept(is_apple10_pro_20c_64g_tier(hw_topo())), "is_apple10_pro_20c_64g_tier() must be noexcept");
 static_assert(noexcept(is_apple9_m4_tier(hw_topo())), "is_apple9_m4_tier() must be noexcept");
 static_assert(noexcept(is_apple9_m4_tier(hw_topo(), uint64_t(0))), "is_apple9_m4_tier(topo, ram) must be noexcept");
 static_assert(noexcept(is_apple9_m3_24g_tier(hw_topo())), "is_apple9_m3_24g_tier() must be noexcept");
@@ -1552,6 +1553,47 @@ void test_metal3_q8k8_simt_fallback() {
     CHECK(hw_topo().gpu_cores == orig.gpu_cores);
 }
 
+void test_is_apple10_pro_20c_64g_tier_matrix() {
+    constexpr uint64_t GiB = uint64_t(1) << 30;
+    auto make = [](bool a10, int gen, int cores, uint64_t ram_bytes) {
+        MetalHwTopo t{};
+        t.is_apple10 = a10;
+        t.gpu_gen = gen;
+        t.gpu_cores = cores;
+        t.host_ram_bytes = ram_bytes;
+        return t;
+    };
+
+    // Allowed: Apple10 (gpu_gen >= 17), 16..24 cores, [64 GiB, 96 GiB).
+    for (int cores : {16, 20, 24}) {
+        CHECK(is_apple10_pro_20c_64g_tier(make(true, 17, cores, 64 * GiB)));
+        CHECK(is_apple10_pro_20c_64g_tier(make(true, 17, cores, 95 * GiB)));
+        CHECK(is_apple10_pro_20c_64g_tier(make(true, 17, cores, 96 * GiB - 1)));
+        // Exact lower and upper RAM boundaries excluded.
+        CHECK(!is_apple10_pro_20c_64g_tier(make(true, 17, cores, 32 * GiB)));
+        CHECK(!is_apple10_pro_20c_64g_tier(make(true, 17, cores, 64 * GiB - 1)));
+        CHECK(!is_apple10_pro_20c_64g_tier(make(true, 17, cores, 96 * GiB)));
+        CHECK(!is_apple10_pro_20c_64g_tier(make(true, 17, cores, 256 * GiB)));
+    }
+    // Excluded core counts: <16c, 25c, Max 32/40c, Ultra 64/80c.
+    for (int cores : {15, 25, 32, 40, 64, 80}) {
+        for (uint64_t gib : {32ULL, 64ULL, 95ULL, 96ULL, 256ULL}) {
+            CHECK(!is_apple10_pro_20c_64g_tier(make(true, 17, cores, gib * GiB)));
+        }
+    }
+    // Excluded architectures: Apple9 M4/M3 and inconsistent arch/gen pairs.
+    for (int cores : {16, 20, 24}) {
+        CHECK(!is_apple10_pro_20c_64g_tier(make(false, 16, cores, 64 * GiB)));  // M4
+        CHECK(!is_apple10_pro_20c_64g_tier(make(false, 15, cores, 64 * GiB)));  // M3
+        CHECK(!is_apple10_pro_20c_64g_tier(make(true, 16, cores, 64 * GiB)));   // gen < 17
+        CHECK(!is_apple10_pro_20c_64g_tier(make(false, 17, cores, 64 * GiB)));  // !is_apple10
+    }
+    CHECK(!is_apple10_pro_20c_64g_tier(make(false, 16, 10, 16 * GiB)));  // M4 10c 16G
+    CHECK(!is_apple10_pro_20c_64g_tier(make(false, 15, 10, 24 * GiB)));  // M3 10c 24G
+    CHECK(!is_apple10_pro_20c_64g_tier(make(true, 17, 64, 256 * GiB)));  // Ultra 64c 256G
+    CHECK(!is_apple10_pro_20c_64g_tier(make(true, 17, 80, 256 * GiB)));  // Ultra 80c 256G
+}
+
 }  // namespace
 
 int main() {
@@ -1569,6 +1611,7 @@ int main() {
     test_apple9_m4_phase4_dynamic_override_and_rollback();
     test_apple10_phase4b_tier_defaults_and_rollback();
     test_metal3_q8k8_simt_fallback();
+    test_is_apple10_pro_20c_64g_tier_matrix();
     if (g_fail != 0) {
         std::fprintf(stderr, "hw_topo_test: %d checks failed\n", g_fail);
         return 1;

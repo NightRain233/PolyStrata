@@ -3278,7 +3278,7 @@ struct MoeA10GemmSlc4Args {
     uint chunk_idx;
     uint e_begin;
     uint grid_y;
-    uint pad;
+    uint chunk_cnt;
 };
 static_assert(sizeof(MoeA10GemmSlc4Args) == 80, "MoeA10GemmSlc4Args size mismatch");
 
@@ -3314,7 +3314,11 @@ template <int KSTATIC>
 kernel void poly_a10_moe_gemm_i8_slc4(constant MoeA10GemmSlc4Args& a [[buffer(0)]],
                                       uint3 tg [[threadgroup_position_in_grid]],
                                       ushort tid [[thread_index_in_threadgroup]]) {
-    const uint2 cm = static_cast<device const uint2*>(a.p[6])[a.chunk_idx];
+    uint2 cm = static_cast<device const uint2*>(a.p[6])[a.chunk_idx];
+    if (a.chunk_cnt > 1u) {
+        const uint2 cm_end = static_cast<device const uint2*>(a.p[6])[a.chunk_idx + a.chunk_cnt - 1u];
+        cm.y = (cm_end.x + cm_end.y) - cm.x;
+    }
     const int f0 = int(tg.x) * 64;
     const int nr = int(a.nr);
     if (f0 >= nr) return;

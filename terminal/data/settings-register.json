@@ -29608,6 +29608,72 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_MOE_SLC4_DN_K",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/moe_mpp_a10.cpp",
+     "line": 623,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in (graduation-candidate) Down-projection chunk multiplier for mode=4 SLC4 MoE prefill (1..16; ec_dn = ec_gu * dn_k). Ignored when STRATA_METAL_MOE_SLC4_ECHUNK is unset/0/off/false/no/invalid (baseline {16, 1}); defaults to 2 for auto/on/true/yes/slc on Apple10 Pro 16..24c 64..96 GiB with autotune on, or 1 for explicit numeric ECHUNK.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_MOE_SLC4_ECHUNK",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/moe_mpp_a10.cpp",
+     "line": 619,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in (graduation-candidate) max GU expert chunk count for mode=4 SLC4 MoE prefill. Default-OFF: unset/empty/0/off/false/no/invalid keeps baseline {16, 1} silently. auto/on/true/yes/slc selects {3, 2} only when STRATA_METAL_AUTOTUNE is on and on Apple10 Pro 16..24c 64..96 GiB (single-die ~24 MiB SLC), else {16, 1}. Explicit integer 1..64 sets ec_gu directly (literal 1 means ec_gu=1, not boolean true).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_MPP_MOE_MIN",
    "backends": [
     "metal"
