@@ -459,6 +459,11 @@ struct Layer {
     size_t mxfp8_gu_bytes = 0;         ///< MXFP8 byte size of one expert's gate (or up) matrix
     size_t mxfp8_d_bytes = 0;          ///< MXFP8 byte size of one expert's down matrix
     bool planar_q6_n8 = false;         ///< opt-in STRATA_METAL_PLANAR_Q6K: cached Q6_K down slots hold TileQ6K_N8
+    /// Opt-in STRATA_POLY_MTP_BF16_TO_Q8=1: exp_gate/exp_up/exp_down point into heap-owned exp_owned instead of the
+    /// mapped GGUF (layers_ is sized before pass 1 and never reallocates after load_moe()). Page-drop / madvise /
+    /// mlock / pool paths must skip exp_owned_mem layers (MADV_DONTNEED on anonymous heap memory zeros it on Linux).
+    bool exp_owned_mem = false;
+    std::vector<uint8_t> exp_owned;
 #if defined(STRATA_GPU_METAL)
     void** metal_d_slots = nullptr;    ///< per-layer expert pointer table (n_expert_ entries) for narrow Metal indirect residency
 #endif
