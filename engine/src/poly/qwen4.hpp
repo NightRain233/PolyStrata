@@ -727,6 +727,7 @@ private:
     bool gr_up_tc_ready(const GrWeights& w, int n) const;
     bool gr_up_fusable(const GrWeights& w, int n) const;
     bool gr_planes_mma_pair_ok(const GrWeights& w) const noexcept;
+    bool gr_planes_mma_active_for(const GrWeights& w, int n) const noexcept;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
     /// Opt-in CUDA fused HC/GR norm -> direct q8_planes activation quantization + DenseTc::mul_q8_prepared +
     /// gr_up_fused (STRATA_POLY_GR_NORM_Q8_FUSED=1), skipping dead FP32 gr_xn_ write.
