@@ -1757,6 +1757,17 @@ void Qwen4::validate_draft_head_options() {
         std::string err;
         if (!load_draft_vocab_file(draft_vocab_file_, n_vocab_, draft_vocab_ids_, err))
             throw std::runtime_error("qwen4: " + err);
+#if defined(STRATA_GPU_METAL)
+        if (const char* env_vmax = std::getenv("STRATA_METAL_DF2_VOCAB_MAX"); env_vmax && *env_vmax) {
+            errno = 0;
+            char* endp = nullptr;
+            const long long max_v = std::strtoll(env_vmax, &endp, 10);
+            if (errno == 0 && endp && endp != env_vmax && *endp == '\0' && max_v >= 256 &&
+                size_t(max_v) < draft_vocab_ids_.size()) {
+                draft_vocab_ids_.resize(size_t(max_v));
+            }
+        }
+#endif
     }
 }
 

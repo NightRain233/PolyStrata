@@ -81,9 +81,12 @@ void df2_attn_merge_raw(const float* part, const int32_t* s_dev, float* ao_out, 
                         void* xh_out, int win, int n_heads, int n_kv, int q_tiles, int B, int n_slots,
                         void* stream);
 
-/// Baseline planar Q8_0 quantization and GEMM launchers from dflash2.metal for parity & A/B checks.
+/// Baseline planar Q8_0 / Q4_0 quantization and GEMM launchers from dflash2.metal for parity & A/B checks.
 void df2_baseline_quant_rows(const float* x, int n_in, void* xq, float* xd, int ncols, void* stream);
 void df2_baseline_gemm_q8(const void* const* w_q, const void* const* w_d, const void* xq, const float* xd,
+                          float* const* ys, const int* n_outs, int n_mats, int n_in, int ncols,
+                          const char* kname, void* stream);
+void df2_baseline_gemm_q4(const void* const* w_q, const void* const* w_d, const void* xq, const float* xd,
                           float* const* ys, const int* n_outs, int n_mats, int n_in, int ncols,
                           const char* kname, void* stream);
 
