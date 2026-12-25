@@ -15945,6 +15945,9 @@ void Qwen4::draft_batch_slots(const int* seqs, const int32_t* anchors, int n, in
                               int32_t* out_toks, float* out_probs) {
     if (!batch_df2_active() || !seqs || !anchors || !out_toks || n < 1 || max_drafts < 1) return;
     PhaseProfScope prof_scope(ProfPhase::Draft, ProfQueue::Main, n, !recording_);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    prof_scope.attach_stream(cs(st_));
+#endif
     const int n_use = std::min(n, DFlash2Drafter::kMaxBatchSlots);
     const int nd = std::max(1, std::min(max_drafts, df2_->block_size() - 1));
     const size_t tap_floats = (size_t) df2_->n_taps() * (size_t) n_embd_;
@@ -20083,6 +20086,9 @@ bool Qwen4::draft_batch_df2(const int* seqs, const int32_t* anchors, const int64
         return false;
     }
     PhaseProfScope prof_scope(ProfPhase::Draft, ProfQueue::Main, n, !recording_);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    prof_scope.attach_stream(cs(st_));
+#endif
     if (df2_pending_n_ > 0) flush_df2_pending();
     std::string err;
     std::array<DFlash2Drafter::BatchSlotItem, DFlash2Drafter::kMaxBatchSlots> items{};
@@ -21013,6 +21019,9 @@ int Qwen4::draft_extend(int32_t anchor2, int offset, int32_t* toks, float* probs
     if (next_) return next_->draft_extend(anchor2, offset, toks, probs);
     if (!can_draft_extend() || !toks || !probs) return 0;
     PhaseProfScope prof_scope(ProfPhase::Draft, ProfQueue::Main, 1, !recording_);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    prof_scope.attach_stream(cs(st_));
+#endif
     const int B = df2_->block_size();
     if (offset != B - 1 || df2_->max_drafts() != B - 1) return 0;
     const int64_t pos_blk2 = pos_ + (int64_t) offset;
@@ -22320,6 +22329,9 @@ void Qwen4::curated_head(float* logits, int rows, bool fast_tc) {
 
 void Qwen4::draft_step(int32_t token, int i) {
     PhaseProfScope prof_scope(ProfPhase::Draft, ProfQueue::Main, 1, !recording_);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    prof_scope.attach_stream(cs(st_));
+#endif
     Layer& L = layers_[(size_t) n_layer_];
     Block& B = blocks_[(size_t) n_layer_];
     float* own = hn_ + hc_dim_;
