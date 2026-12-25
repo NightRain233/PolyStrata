@@ -47894,6 +47894,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_CUDA_AGG_EMBED_BCAST",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/cuda_moe_agg.hpp",
+     "line": 60,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in CUDA/HIP Window-Outer 1x single-stream CPU embed + 2-slot async H2D + 0-ULP GPU broadcast_streams_f32 (default off; accepts 1/true/on/yes). Eliminates redundant multi-stream CPU memcpy replication and per-pack sync_st(\"embed\") stalls for multi-stream Hyper-Connections models.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_CUDA_AGG_RING_STAGE",
    "backends": [
     "cuda-hip"

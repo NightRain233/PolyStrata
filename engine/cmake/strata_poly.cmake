@@ -1471,6 +1471,17 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                        ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
     add_test(NAME multi_seg_batch_test COMMAND multi_seg_batch_test)
     set_tests_properties(multi_seg_batch_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
+    # Opt-in CUDA/HIP Window-Outer 1x embed upload + 0-ULP GPU stream broadcast (STRATA_POLY_CUDA_AGG_EMBED_BCAST=1)
+    add_executable(poly_cuda_agg_embed_bcast_test src/poly/cuda_agg_embed_bcast_test.cu)
+    target_include_directories(poly_cuda_agg_embed_bcast_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                                      ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                                                                      ${_strata_gpu_include_directories})
+    target_link_libraries(poly_cuda_agg_embed_bcast_test PRIVATE strata_poly_kernels strata_poly_mmq
+                                                                 ${_strata_poly_upstream_lib} strata_quant
+                                                                 ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+    add_test(NAME poly_cuda_agg_embed_bcast_test COMMAND poly_cuda_agg_embed_bcast_test)
+    set_tests_properties(poly_cuda_agg_embed_bcast_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   endif()
 endif()
 # W1-D WIN_DIRECT

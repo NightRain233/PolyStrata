@@ -6,6 +6,7 @@
 #include "bell.cuh"
 #include "bell_limits.hpp"
 #include "bf16_wide_gemv.hpp"
+#include "cuda_moe_agg.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 #include "gdn_head_map.hpp"
@@ -1881,6 +1882,36 @@ __global__ void copy3_kernel(const uint32_t* __restrict__ x0, uint32_t* __restri
     if (i < n0) y0[i] = x0[i];
     else if (i < n0 + n1) y1[i - n0] = x1[i - n0];
     else if (i < n0 + n1 + n2) y2[i - n0 - n1] = x2[i - n0 - n1];
+}
+
+__global__ void broadcast_streams_f32_vec4_kernel(const uint4* __restrict__ src4, uint4* __restrict__ dst4,
+                                                  int rows, int n4, int n_streams) {
+    const int d4 = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d4 >= n4) return;
+    const size_t stride_n4 = static_cast<size_t>(n4);
+    const size_t row_dst_stride = static_cast<size_t>(n_streams) * stride_n4;
+    for (int t = blockIdx.y; t < rows; t += gridDim.y) {
+        const uint4 v = src4[static_cast<size_t>(t) * stride_n4 + static_cast<size_t>(d4)];
+        const size_t dst_base = static_cast<size_t>(t) * row_dst_stride + static_cast<size_t>(d4);
+        for (int c = 0; c < n_streams; ++c) {
+            dst4[dst_base + static_cast<size_t>(c) * stride_n4] = v;
+        }
+    }
+}
+
+__global__ void broadcast_streams_f32_kernel(const uint32_t* __restrict__ src, uint32_t* __restrict__ dst,
+                                             int rows, int n_embd, int n_streams) {
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= n_embd) return;
+    const size_t stride_e = static_cast<size_t>(n_embd);
+    const size_t row_dst_stride = static_cast<size_t>(n_streams) * stride_e;
+    for (int t = blockIdx.y; t < rows; t += gridDim.y) {
+        const uint32_t v = src[static_cast<size_t>(t) * stride_e + static_cast<size_t>(d)];
+        const size_t dst_base = static_cast<size_t>(t) * row_dst_stride + static_cast<size_t>(d);
+        for (int c = 0; c < n_streams; ++c) {
+            dst[dst_base + static_cast<size_t>(c) * stride_e] = v;
+        }
+    }
 }
 
 // The sums may be one and the same, so a thread adds its value of each vector in turn.
@@ -5433,6 +5464,23 @@ void copy2(const void* x0, void* y0, int n0, const void* x1, void* y1, int n1, v
                                                              (const uint32_t*) x1, (uint32_t*) y1, n1);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("copy2: ") + cudaGetErrorString(e));
+}
+
+void broadcast_streams_f32(const float* src, float* dst, int rows, int n_embd, int n_streams, void* stream) {
+    if (rows <= 0 || n_embd <= 0 || n_streams <= 0) return;
+    if (!src || !dst) throw std::invalid_argument("broadcast_streams_f32: null pointer");
+    const int gy = std::min(rows, 65535);
+    if ((n_embd & 3) == 0 &&
+        ((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst)) & 15u) == 0u) {
+        const int n4 = n_embd >> 2;
+        broadcast_streams_f32_vec4_kernel<<<dim3(grid(static_cast<size_t>(n4), 256), gy), 256, 0, cs(stream)>>>(
+            reinterpret_cast<const uint4*>(src), reinterpret_cast<uint4*>(dst), rows, n4, n_streams);
+    } else {
+        broadcast_streams_f32_kernel<<<dim3(grid(static_cast<size_t>(n_embd), 256), gy), 256, 0, cs(stream)>>>(
+            reinterpret_cast<const uint32_t*>(src), reinterpret_cast<uint32_t*>(dst), rows, n_embd, n_streams);
+    }
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("broadcast_streams_f32: ") + cudaGetErrorString(e));
 }
 
 __global__ void far_plan_kernel(const void* const* __restrict__ slots, const void* const* __restrict__ far,
