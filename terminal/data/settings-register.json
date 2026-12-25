@@ -48277,6 +48277,46 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_CUDA_FUSE_SH_GATE_WIDE",
+   "backends": [
+    "cuda",
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/bf16_wide_gemv_test.cu",
+     "line": 145,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/kernels.cu",
+     "line": 4923,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in wide shared-expert gate fusion on CUDA (default OFF): allows Qwen4::fuse_sh_gate() up to 64 rows when in_step_ && all_cached(), routes paired BF16 (n_out2 == 1) through wide vec8 GEMV, and guards standalone n_out == 1 (rows >= 32) with gemv_vec1_kernel.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_CUDA_GDN_STATE_BF16",
    "backends": [
     "cuda"

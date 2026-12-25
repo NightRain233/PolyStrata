@@ -2,6 +2,7 @@
 // Reference: llama.cpp src/models/qwen4exp.cpp and src/llama-memory-hybrid-idx.cpp.
 #include "qwen4.hpp"
 #include "basinkv_paged.hpp"
+#include "bf16_wide_gemv.hpp"
 #include "decision.hpp"
 
 #include "draft_head_q4.hpp"
@@ -20430,7 +20431,10 @@ bool Qwen4::fuse_sh_gate(const Layer& L, int il, int n) const {
     if (ahead_slots_ > 0 || (n >= kStageRows && !(in_step_ && all_cached() && n <= 64)) ||
         il < 0 || il >= (int) blocks_.size()) return false;
 #else
-    if (ahead_slots_ > 0 || n >= kStageRows || il < 0 || il >= (int) blocks_.size()) return false;
+    const bool wide_step_fuse =
+        cuda_fuse_sh_gate_wide_enabled() && in_step_ && all_cached() && n <= 64;
+    if (ahead_slots_ > 0 || (n >= kStageRows && !wide_step_fuse) ||
+        il < 0 || il >= (int) blocks_.size()) return false;
 #endif
     const Dev& g = L.gate_inp;
     const Dev& s = blocks_[(size_t) il].sh_gate_inp;
