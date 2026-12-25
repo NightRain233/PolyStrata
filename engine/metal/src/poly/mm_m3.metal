@@ -36,7 +36,16 @@ kernel void poly_dq_m3(constant MmArgs& a [[buffer(0)]], uint i [[thread_positio
 
 // ---- 2. Dense GEMM: Y[m, n] = A[m, k] * B[n, k]^T with FP32 accumulation (poly_gemm_m3_*) ------------------------
 
-template<int TM, int TN, int SGM, int SGN>
+static inline half m3_bf16_to_half_safe(ushort u) {
+    const float f = as_type<float>(uint(u) << 16u);
+    return half(clamp(f, -65504.0f, 65504.0f));
+}
+static inline half4 m3_bf16x4_to_half4_safe(ushort4 u) {
+    const float4 f = as_type<float4>(uint4(u) << 16u);
+    return half4(clamp(f, float4(-65504.0f), float4(65504.0f)));
+}
+
+template<int TM, int TN, int SGM, int SGN, bool B_IS_BF16 = false>
 kernel void poly_gemm_m3_f16(constant GemmArgs& a [[buffer(0)]],
                              uint3 tg [[threadgroup_position_in_grid]],
                              ushort tid [[thread_index_in_threadgroup]],
@@ -67,6 +76,7 @@ kernel void poly_gemm_m3_f16(constant GemmArgs& a [[buffer(0)]],
 
     device const half* A = static_cast<device const half*>(a.p[0]);
     device const half* B = static_cast<device const half*>(a.p[1]);
+    device const ushort* B_u16 = static_cast<device const ushort*>(a.p[1]);
     device float* Y = static_cast<device float*>(a.p[2]);
 
     const int sg_m = int(sg) / SGN;
@@ -106,7 +116,16 @@ kernel void poly_gemm_m3_f16(constant GemmArgs& a [[buffer(0)]],
             #pragma unroll
             for (int n_off = 0; n_off < TN; n_off += kRowsPerStep) {
                 if (n_off + m_tid < TN) {
-                    sb_u4[n_off * kStrideU4] = b_ptr[ulong(n_off) * row_u4];
+                    const uint4 u = b_ptr[ulong(n_off) * row_u4];
+                    if (B_IS_BF16) {
+                        const ushort4 lo = as_type<ushort4>(u.xy);
+                        const ushort4 hi = as_type<ushort4>(u.zw);
+                        const half4 hlo = m3_bf16x4_to_half4_safe(lo);
+                        const half4 hhi = m3_bf16x4_to_half4_safe(hi);
+                        sb_u4[n_off * kStrideU4] = uint4(as_type<uint2>(hlo), as_type<uint2>(hhi));
+                    } else {
+                        sb_u4[n_off * kStrideU4] = u;
+                    }
                 }
             }
             a_ptr += kU4PerRow;
@@ -167,7 +186,12 @@ kernel void poly_gemm_m3_f16(constant GemmArgs& a [[buffer(0)]],
                 const int f = f0 + n;
                 half4 v = half4(0.0h);
                 if (f < a.n) {
-                    v = half4(*reinterpret_cast<device const packed_half4*>(B + ulong(f) * ulong(a.k) + ulong(k0 + kk)));
+                    const ulong base = ulong(f) * ulong(a.k) + ulong(k0 + kk);
+                    if (B_IS_BF16) {
+                        v = m3_bf16x4_to_half4_safe(ushort4(*reinterpret_cast<device const packed_ushort4*>(B_u16 + base)));
+                    } else {
+                        v = half4(*reinterpret_cast<device const packed_half4*>(B + base));
+                    }
                 }
                 *reinterpret_cast<threadgroup half4*>(sb + n * STRIDE + kk) = v;
             }
@@ -199,11 +223,21 @@ kernel void poly_gemm_m3_f16(constant GemmArgs& a [[buffer(0)]],
                 if (f < a.n) {
                     const ulong base = ulong(f) * ulong(a.k) + ulong(k);
                     if (k + 4 <= a.k) {
-                        v = half4(*reinterpret_cast<device const packed_half4*>(B + base));
+                        if (B_IS_BF16) {
+                            v = m3_bf16x4_to_half4_safe(ushort4(*reinterpret_cast<device const packed_ushort4*>(B_u16 + base)));
+                        } else {
+                            v = half4(*reinterpret_cast<device const packed_half4*>(B + base));
+                        }
                     } else if (k < a.k) {
-                        v[0] = B[base + 0u];
-                        if (k + 1 < a.k) v[1] = B[base + 1u];
-                        if (k + 2 < a.k) v[2] = B[base + 2u];
+                        if (B_IS_BF16) {
+                            v[0] = m3_bf16_to_half_safe(B_u16[base + 0u]);
+                            if (k + 1 < a.k) v[1] = m3_bf16_to_half_safe(B_u16[base + 1u]);
+                            if (k + 2 < a.k) v[2] = m3_bf16_to_half_safe(B_u16[base + 2u]);
+                        } else {
+                            v[0] = B[base + 0u];
+                            if (k + 1 < a.k) v[1] = B[base + 1u];
+                            if (k + 2 < a.k) v[2] = B[base + 2u];
+                        }
                     }
                 }
                 *reinterpret_cast<threadgroup half4*>(sb + n * STRIDE + kk) = v;
@@ -496,6 +530,10 @@ kernel void poly_gemm_m3_f32(constant GemmArgs& a [[buffer(0)]],
     template [[host_name("poly_gemm_m3_half_half_" #TM "_" #TN "_" #SG)]] \
     kernel decltype(poly_gemm_m3_f16<TM, TN, SGM, SGN>) poly_gemm_m3_f16<TM, TN, SGM, SGN>;
 
+#define GEMM_M3_BF16_F16(TM, TN, SGM, SGN, SG) \
+    template [[host_name("poly_gemm_m3_half_bfloat_f16_" #TM "_" #TN "_" #SG)]] \
+    kernel decltype(poly_gemm_m3_f16<TM, TN, SGM, SGN, true>) poly_gemm_m3_f16<TM, TN, SGM, SGN, true>;
+
 #define GEMM_M3_F32(TAG, MA, MB, TM, TN, SGM, SGN, SG) \
     template [[host_name("poly_gemm_m3_" TAG "_" #TM "_" #TN "_" #SG)]] \
     kernel decltype(poly_gemm_m3_f32<MA, MB, TM, TN, SGM, SGN>) poly_gemm_m3_f32<MA, MB, TM, TN, SGM, SGN>;
@@ -512,6 +550,12 @@ GEMM_M3_F16(16, 64, 1, 2, 2)
 GEMM_M3_F16(32, 64, 2, 2, 4)
 GEMM_M3_F16(64, 32, 2, 2, 4)
 GEMM_M3_F16(64, 64, 2, 2, 4)
+
+GEMM_M3_BF16_F16(16, 32, 1, 1, 1)
+GEMM_M3_BF16_F16(16, 64, 1, 2, 2)
+GEMM_M3_BF16_F16(32, 64, 2, 2, 4)
+GEMM_M3_BF16_F16(64, 32, 2, 2, 4)
+GEMM_M3_BF16_F16(64, 64, 2, 2, 4)
 
 GEMM_M3_F32_TILES("half_bfloat", 1, 2)
 GEMM_M3_F32_TILES("bfloat_bfloat", 2, 2)

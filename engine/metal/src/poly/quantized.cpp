@@ -61,6 +61,7 @@ MmBackendPref mm_backend_env_pref() {
     return pref;
 }
 std::atomic<int> g_mm_backend_override{-1};
+std::atomic<int> g_m3_bf16_f16_override{-1};
 // Metal 4 MPP matrix library (mm.metal), probed once.
 bool mm_m4_ready() {
     static const bool ready=[] {
@@ -99,6 +100,15 @@ const std::string& mm_m3_source() {
 }
 void set_mm_backend_for_test(int mode) noexcept {
     g_mm_backend_override.store(mode,std::memory_order_release);
+}
+bool metal_m3_bf16_f16_enabled() noexcept {
+    const int ov=g_m3_bf16_f16_override.load(std::memory_order_acquire);
+    if(ov>=0) return ov>0;
+    static const int env=parse_optional_bool_env("STRATA_METAL_M3_BF16_F16");
+    return env==1;
+}
+void set_metal_m3_bf16_f16_for_test(int mode) noexcept {
+    g_m3_bf16_f16_override.store(mode,std::memory_order_release);
 }
 MmBackend mm_backend() {
     const int ov=g_mm_backend_override.load(std::memory_order_acquire);
@@ -1517,7 +1527,8 @@ bool mm_gemm_ex(const void* a,const void* b,float* y,int m,int n,int k,GemmPrec 
         }
         const char* pfx=prec==GemmPrec::F32?"poly_gemm_m3_float_":
                         prec==GemmPrec::F16?"poly_gemm_m3_half_half_":
-                        prec==GemmPrec::F16_BF16?"poly_gemm_m3_half_bfloat_":"poly_gemm_m3_bfloat_bfloat_";
+                        prec==GemmPrec::F16_BF16?(metal_m3_bf16_f16_enabled()?"poly_gemm_m3_half_bfloat_f16_":"poly_gemm_m3_half_bfloat_")
+                                                :"poly_gemm_m3_bfloat_bfloat_";
         const std::string name=std::string(pfx)+std::to_string(tm)+"_"+std::to_string(tn)+"_"+std::to_string(sg);
         dispatch("poly_mm_m3",mm_m3_source(),name.c_str(),g,s,{uint32_t((n+tn-1)/tn),uint32_t((m+tm-1)/tm),1},
                  uint32_t(sg*32),{g.p,3,true,nullptr,modes,sizes});
@@ -3010,10 +3021,18 @@ Mmq::Mmq() {
             for(const char* k:{"poly_gemm_m3_half_half_16_32_1","poly_gemm_m3_half_half_16_64_2",
                                "poly_gemm_m3_half_half_32_64_4","poly_gemm_m3_half_half_64_32_4",
                                "poly_gemm_m3_half_half_64_64_4",
-                               "poly_gemm_m3_half_bfloat_16_32_1","poly_gemm_m3_half_bfloat_16_64_2",
-                               "poly_gemm_m3_half_bfloat_64_64_4",
                                "poly_gemm_m3_float_64_32_4","poly_gemm_m3_float_64_64_4"})
                 strata::poly::metal_detail::pipeline("poly_mm_m3",m3src.c_str(),k,error);
+            if(metal_m3_bf16_f16_enabled()) {
+                for(const char* k:{"poly_gemm_m3_half_bfloat_f16_16_32_1","poly_gemm_m3_half_bfloat_f16_16_64_2",
+                                   "poly_gemm_m3_half_bfloat_f16_32_64_4","poly_gemm_m3_half_bfloat_f16_64_32_4",
+                                   "poly_gemm_m3_half_bfloat_f16_64_64_4"})
+                    strata::poly::metal_detail::pipeline("poly_mm_m3",m3src.c_str(),k,error);
+            } else {
+                for(const char* k:{"poly_gemm_m3_half_bfloat_16_32_1","poly_gemm_m3_half_bfloat_16_64_2",
+                                   "poly_gemm_m3_half_bfloat_64_64_4"})
+                    strata::poly::metal_detail::pipeline("poly_mm_m3",m3src.c_str(),k,error);
+            }
             for(const char* t:{"q4_K","q5_K","q6_K","q8_0","iq3_xxs","iq3_s","iq4_xs","nvfp4"}) {
                 strata::poly::metal_detail::pipeline("poly_mm_m3",m3src.c_str(),(std::string("poly_dq_m3_")+t).c_str(),error);
                 for(const char* tile:{"_8_64_32_2","_16_64_32_2","_32_64_32_4","_64_64_32_4"})
