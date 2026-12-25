@@ -450,10 +450,29 @@ MetalTierDefaults metal_tier_defaults_now() noexcept {
 const char* metal_tier_profile_name(const MetalHwTopo& topo, bool autotune) noexcept {
     if (!autotune) return "off";
     if (is_apple10_ultra_96g_tier(topo)) return "apple10-ultra-96g+";
-    if (is_apple10_verified_tier(topo)) return "apple10-64g+";
+    if (is_apple10_pro_64g_tier(topo)) return "apple10-64g+";
     if (is_apple9_m4_tier(topo)) return "apple9-m4-16g";
     if (is_apple9_m3_24g_tier(topo)) return "apple9-m3-24g";
     return "baseline";
+}
+
+std::string format_metal_tier_precision_flags(const MetalTierDefaults& d) {
+    std::string out;
+    auto add = [&](const char* name) {
+        if (!out.empty()) out.push_back(',');
+        out += name;
+    };
+    if (d.df2_q4) add("df2_q4");
+    if (d.df2_cb_q4) add("df2_cb_q4");
+    if (d.dense_a10_fast_math) add("dense_a10_fast_math");
+    if (d.df2_kv_fp16) add("df2_kv_fp16");
+    if (d.qsa_a10_fexp) add("qsa_a10_fexp");
+    if (d.qsa_decode_u16) add("qsa_decode_u16");
+    if (d.prefill_a10) add("prefill_a10_i8");
+    if (d.gr_prefill_i8) add("gr_prefill_i8");
+    if (d.gdn_v2_fp16_out) add("gdn_v2_fp16_out");
+    if (d.qsa_score_v3) add("qsa_score_v3_u16");
+    return out;
 }
 
 bool metal_batch_df2_enabled() noexcept {
@@ -476,13 +495,21 @@ void log_metal_hw_topo() {
     const char var_ch = (t.gpu_var >= 32 && t.gpu_var <= 126) ? t.gpu_var : '?';
     const bool at = metal_autotune_enabled();
     const bool fm3 = metal_force_m3_enabled();
+    const char* profile = metal_tier_profile_name(t, at);
     std::fprintf(stderr,
                  "strata-poly: Metal topology: %s (%s, %d GPU cores%s, %d mGPUs, gen=%d, var=%c, RAM=%.1f GiB, autotune=%s, profile=%s%s)\n",
                  name, arch, t.gpu_cores, src_note, t.num_mgpus, t.gpu_gen, var_ch,
                  double(t.host_ram_bytes) / double(uint64_t(1) << 30),
                  at ? "on" : "off",
-                 metal_tier_profile_name(t, at),
+                 profile,
                  fm3 ? ", force_m3=on" : "");
+    if (at && std::strcmp(profile, "off") != 0 && std::strcmp(profile, "baseline") != 0) {
+        const MetalTierDefaults d = metal_tier_defaults(t, at);
+        const std::string prec = format_metal_tier_precision_flags(d);
+        std::fprintf(stderr,
+                     "strata-poly: Metal autotune (%s): precision=[%s] (STRATA_METAL_AUTOTUNE=0 to roll back)\n",
+                     profile, prec.empty() ? "none" : prec.c_str());
+    }
 }
 
 }  // namespace strata::poly::metal_detail

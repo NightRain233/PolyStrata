@@ -42,6 +42,7 @@ static_assert(noexcept(metal_tier_defaults_now()), "metal_tier_defaults_now() mu
 static_assert(noexcept(metal_tier_profile_name(hw_topo(), true)), "metal_tier_profile_name() must be noexcept");
 static_assert(noexcept(metal_batch_df2_enabled()), "metal_batch_df2_enabled() must be noexcept");
 static_assert(noexcept(topo_default_prompt_batch(hw_topo())), "topo_default_prompt_batch() must be noexcept");
+static_assert(noexcept(is_apple10_pro_64g_tier(hw_topo())), "is_apple10_pro_64g_tier() must be noexcept");
 static_assert(noexcept(is_apple10_verified_tier(hw_topo())), "is_apple10_verified_tier() must be noexcept");
 static_assert(noexcept(is_apple10_ultra_96g_tier(hw_topo())), "is_apple10_ultra_96g_tier() must be noexcept");
 static_assert(noexcept(is_apple9_m4_tier(hw_topo())), "is_apple9_m4_tier() must be noexcept");
@@ -908,19 +909,31 @@ void test_gate1_tier_defaults_matrix() {
     const MetalHwTopo m4_pro_36g    = make_topo(20,  36, 16, false);  // unmeasured Apple9
     const MetalHwTopo a10_gen15_24g = make_topo(10,  24, 15, true);   // apple10 flag excludes Apple9 tier
     const MetalHwTopo m5_base_24g   = make_topo(10,  24, 17, true);   // unmeasured Apple10 (<16c, <64G)
+    const MetalHwTopo m5_15c_64g    = make_topo(15,  64, 17, true);   // unmeasured Apple10 (<16c)
     const MetalHwTopo m5_unmeas_48g = make_topo(20,  48, 17, true);   // unmeasured Apple10 (<64G)
+    const MetalHwTopo m5_25c_64g    = make_topo(25,  64, 17, true);   // unmeasured Apple10 (>24c Pro cap)
+    const MetalHwTopo a10_32c_64g   = make_topo(32,  64, 17, true);   // unmeasured M5 Max (32c, 64 GiB)
+    const MetalHwTopo a10_40c_128g  = make_topo(40, 128, 17, true);   // unmeasured M5 Max (40c, 128 GiB)
+    const MetalHwTopo a10_47c_96g   = make_topo(47,  96, 17, true);   // unmeasured (<48c Ultra floor)
+    const MetalHwTopo a10_48c_64g   = make_topo(48,  64, 17, true);   // unmeasured (48c <96 GiB)
     const MetalHwTopo a11_12c_24g   = make_topo(12,  24, 18, true);   // unmeasured Apple11 (12c, 24 GiB)
+    const MetalHwTopo a11_20c_64g   = make_topo(20,  64, 18, true);   // unmeasured Apple11 (20c, 64 GiB)
+    const MetalHwTopo a11_64c_256g  = make_topo(64, 256, 18, true);   // unmeasured Apple11 (64c, 256 GiB)
+    const MetalHwTopo m5_pro_16c_64g= make_topo(16,  64, 17, true);
     const MetalHwTopo m5_pro_64g    = make_topo(20,  64, 17, true);
-    const MetalHwTopo a10_40c_128g  = make_topo(40, 128, 17, true);   // <= 40c Max stays apple10-64g+ (not Ultra)
+    const MetalHwTopo m5_pro_24c_64g= make_topo(24,  64, 17, true);
+    const MetalHwTopo m5_ultra_96g  = make_topo(48,  96, 17, true);
     const MetalHwTopo m5_ultra_256g = make_topo(64, 256, 17, true);
 
-    // Baseline / unmeasured tiers: ALL OFF
+    // Baseline / unmeasured tiers: ALL OFF (zero extrapolation to unmeasured Max / <96 GiB 48c / Apple11)
     for (const MetalHwTopo& t : {m1_16g, m2_24g, m3_8g, m3_16g, m3_10c_18g, m3_pro_14c_18g, m3_14c_24g, m3_16c_24g,
                                  m3_7c_24g, m3_18c_24g, m3_32g, m3_36g, m4_pro_36g, a10_gen15_24g, m5_base_24g,
-                                 m5_unmeas_48g, a11_12c_24g}) {
+                                 m5_15c_64g, m5_unmeas_48g, m5_25c_64g, a10_32c_64g, a10_40c_128g, a10_47c_96g,
+                                 a10_48c_64g, a11_12c_24g, a11_20c_64g, a11_64c_256g}) {
         CHECK(!is_apple9_m4_tier(t));
         CHECK(!is_apple9_m3_24g_tier(t));
         CHECK(!is_apple9_verified_tier(t));
+        CHECK(!is_apple10_pro_64g_tier(t));
         CHECK(!is_apple10_verified_tier(t));
         CHECK(!is_apple10_ultra_96g_tier(t));
         CHECK(std::strcmp(metal_tier_profile_name(t, true), "baseline") == 0);
@@ -995,11 +1008,12 @@ void test_gate1_tier_defaults_matrix() {
         check_all_tier_defaults_baseline(metal_tier_defaults(t, false));
     }
 
-    // Verified Apple10 >= 64 GiB non-Ultra tiers (Pro 20c 64 GB, unmeasured 40c 128 GB Max)
-    for (const MetalHwTopo& t : {m5_pro_64g, a10_40c_128g}) {
+    // Verified Apple10 Pro >= 64 GiB tier (gen=17, 16..24 GPU cores, >= 64 GiB)
+    for (const MetalHwTopo& t : {m5_pro_16c_64g, m5_pro_64g, m5_pro_24c_64g}) {
         CHECK(!is_apple9_m4_tier(t));
         CHECK(!is_apple9_m3_24g_tier(t));
         CHECK(!is_apple9_verified_tier(t));
+        CHECK(is_apple10_pro_64g_tier(t));
         CHECK(is_apple10_verified_tier(t));
         CHECK(!is_apple10_ultra_96g_tier(t));
         CHECK(std::strcmp(metal_tier_profile_name(t, true), "apple10-64g+") == 0);
@@ -1008,17 +1022,18 @@ void test_gate1_tier_defaults_matrix() {
         check_all_tier_defaults_baseline(metal_tier_defaults(t, false));
     }
 
-    // Verified Apple10 high-RAM Ultra tier (>= 48 cores, >= 96 GiB)
-    {
-        CHECK(!is_apple9_m4_tier(m5_ultra_256g));
-        CHECK(!is_apple9_m3_24g_tier(m5_ultra_256g));
-        CHECK(!is_apple9_verified_tier(m5_ultra_256g));
-        CHECK(is_apple10_verified_tier(m5_ultra_256g));
-        CHECK(is_apple10_ultra_96g_tier(m5_ultra_256g));
-        CHECK(std::strcmp(metal_tier_profile_name(m5_ultra_256g, true), "apple10-ultra-96g+") == 0);
-        CHECK(std::strcmp(metal_tier_profile_name(m5_ultra_256g, false), "off") == 0);
-        check_all_tier_defaults_apple10_64g(metal_tier_defaults(m5_ultra_256g, true), /*ultra_96g=*/true);
-        check_all_tier_defaults_baseline(metal_tier_defaults(m5_ultra_256g, false));
+    // Verified Apple10 high-RAM Ultra tier (gen=17, >= 48 GPU cores, >= 96 GiB)
+    for (const MetalHwTopo& t : {m5_ultra_96g, m5_ultra_256g}) {
+        CHECK(!is_apple9_m4_tier(t));
+        CHECK(!is_apple9_m3_24g_tier(t));
+        CHECK(!is_apple9_verified_tier(t));
+        CHECK(!is_apple10_pro_64g_tier(t));
+        CHECK(is_apple10_verified_tier(t));
+        CHECK(is_apple10_ultra_96g_tier(t));
+        CHECK(std::strcmp(metal_tier_profile_name(t, true), "apple10-ultra-96g+") == 0);
+        CHECK(std::strcmp(metal_tier_profile_name(t, false), "off") == 0);
+        check_all_tier_defaults_apple10_64g(metal_tier_defaults(t, true), /*ultra_96g=*/true);
+        check_all_tier_defaults_baseline(metal_tier_defaults(t, false));
     }
 
     // Live runtime topology + autotune override toggle checks (proves zero static const topology freezing!)
@@ -1290,18 +1305,27 @@ void test_apple10_phase4b_tier_defaults_and_rollback() {
     const MetalHwTopo orig = hw_topo();
     const MetalHwTopo a10_ultra_96g = make_topo(48,  96, 17, true);
     const MetalHwTopo a10_ultra_256g = make_topo(64, 256, 17, true);
+    const MetalHwTopo a10_pro_16c_64g = make_topo(16,  64, 17, true);
     const MetalHwTopo a10_pro_64g = make_topo(20,  64, 17, true);
+    const MetalHwTopo a10_pro_24c_64g = make_topo(24,  64, 17, true);
+    const MetalHwTopo a10_32c_64g = make_topo(32,  64, 17, true);
     const MetalHwTopo a10_32c_128g = make_topo(32, 128, 17, true);
     const MetalHwTopo a10_40c_128g = make_topo(40, 128, 17, true);
     const MetalHwTopo a10_48c_64g = make_topo(48,  64, 17, true);
     const MetalHwTopo a10_47c_96g = make_topo(47,  96, 17, true);
     const MetalHwTopo a11_12c_24g = make_topo(12,  24, 18, true);
+    const MetalHwTopo a11_20c_64g = make_topo(20,  64, 18, true);
+    const MetalHwTopo a11_64c_256g = make_topo(64, 256, 18, true);
     const MetalHwTopo a10_10c_16g = make_topo(10,  16, 17, true);
     const MetalHwTopo a9_m4_16g = make_topo(10,  16, 16, false);
     const MetalHwTopo a9_m3_24g = make_topo(10,  24, 15, false);
 
-    // 1. Predicate boundaries for is_apple10_ultra_96g_tier (>= 48 cores && >= 96 GiB)
+    // 1. Predicate boundaries for verified Apple10 tiers:
+    //    - Ultra: gen==17, >= 48 cores, >= 96 GiB -> "apple10-ultra-96g+"
+    //    - Pro:   gen==17, 16..24 cores, >= 64 GiB -> "apple10-64g+"
+    //    - Unmeasured (Max 32..40c, 47c, 48c < 96 GiB, Apple11 gen>=18) -> "baseline" (all OFF)
     for (const MetalHwTopo& t : {a10_ultra_96g, a10_ultra_256g}) {
+        CHECK(!is_apple10_pro_64g_tier(t));
         CHECK(is_apple10_verified_tier(t));
         CHECK(is_apple10_ultra_96g_tier(t));
         CHECK(std::strcmp(metal_tier_profile_name(t, true), "apple10-ultra-96g+") == 0);
@@ -1309,22 +1333,38 @@ void test_apple10_phase4b_tier_defaults_and_rollback() {
         check_all_tier_defaults_apple10_64g(metal_tier_defaults(t, true), /*ultra_96g=*/true);
         check_all_tier_defaults_baseline(metal_tier_defaults(t, false));
     }
-    // Exact byte boundary just under 96 GiB stays apple10-64g+
-    {
-        MetalHwTopo just_under_96 = a10_ultra_96g;
-        just_under_96.host_ram_bytes = (uint64_t(96) << 30) - 1;
-        CHECK(is_apple10_verified_tier(just_under_96));
-        CHECK(!is_apple10_ultra_96g_tier(just_under_96));
-        CHECK(std::strcmp(metal_tier_profile_name(just_under_96, true), "apple10-64g+") == 0);
-        check_all_tier_defaults_apple10_64g(metal_tier_defaults(just_under_96, true), /*ultra_96g=*/false);
-    }
-    for (const MetalHwTopo& t : {a10_pro_64g, a10_32c_128g, a10_40c_128g, a10_48c_64g, a10_47c_96g}) {
+    // Verified Apple10 Pro (16c/20c/24c, >= 64 GiB) -> apple10-64g+
+    for (const MetalHwTopo& t : {a10_pro_16c_64g, a10_pro_64g, a10_pro_24c_64g}) {
+        CHECK(is_apple10_pro_64g_tier(t));
         CHECK(is_apple10_verified_tier(t));
         CHECK(!is_apple10_ultra_96g_tier(t));
         CHECK(std::strcmp(metal_tier_profile_name(t, true), "apple10-64g+") == 0);
+        CHECK(std::strcmp(metal_tier_profile_name(t, false), "off") == 0);
         check_all_tier_defaults_apple10_64g(metal_tier_defaults(t, true), /*ultra_96g=*/false);
+        check_all_tier_defaults_baseline(metal_tier_defaults(t, false));
     }
-    for (const MetalHwTopo& t : {a11_12c_24g, a10_10c_16g}) {
+    // Exact byte boundaries just under 96 GiB (48c) and just under 64 GiB (20c) stay baseline
+    {
+        MetalHwTopo just_under_96 = a10_ultra_96g;
+        just_under_96.host_ram_bytes = (uint64_t(96) << 30) - 1;
+        CHECK(!is_apple10_pro_64g_tier(just_under_96));
+        CHECK(!is_apple10_verified_tier(just_under_96));
+        CHECK(!is_apple10_ultra_96g_tier(just_under_96));
+        CHECK(std::strcmp(metal_tier_profile_name(just_under_96, true), "baseline") == 0);
+        check_all_tier_defaults_baseline(metal_tier_defaults(just_under_96, true));
+
+        MetalHwTopo just_under_64 = a10_pro_64g;
+        just_under_64.host_ram_bytes = (uint64_t(64) << 30) - 1;
+        CHECK(!is_apple10_pro_64g_tier(just_under_64));
+        CHECK(!is_apple10_verified_tier(just_under_64));
+        CHECK(!is_apple10_ultra_96g_tier(just_under_64));
+        CHECK(std::strcmp(metal_tier_profile_name(just_under_64, true), "baseline") == 0);
+        check_all_tier_defaults_baseline(metal_tier_defaults(just_under_64, true));
+    }
+    // Unmeasured M5 Max (32c/40c/47c), 48c < 96 GiB, Apple10 base, and Apple11 (gen=18) stay baseline
+    for (const MetalHwTopo& t : {a10_32c_64g, a10_32c_128g, a10_40c_128g, a10_48c_64g, a10_47c_96g,
+                                 a11_12c_24g, a11_20c_64g, a11_64c_256g, a10_10c_16g}) {
+        CHECK(!is_apple10_pro_64g_tier(t));
         CHECK(!is_apple10_verified_tier(t));
         CHECK(!is_apple10_ultra_96g_tier(t));
         CHECK(std::strcmp(metal_tier_profile_name(t, true), "baseline") == 0);
@@ -1390,7 +1430,13 @@ void test_apple10_phase4b_tier_defaults_and_rollback() {
     verify_getters(/*expect_a10=*/true, /*expect_ultra=*/false);
 
     set_hw_topo_override_for_test(&a10_40c_128g);
-    verify_getters(/*expect_a10=*/true, /*expect_ultra=*/false);
+    verify_getters(/*expect_a10=*/false, /*expect_ultra=*/false);
+
+    set_hw_topo_override_for_test(&a11_20c_64g);
+    verify_getters(/*expect_a10=*/false, /*expect_ultra=*/false);
+
+    set_hw_topo_override_for_test(&a11_64c_256g);
+    verify_getters(/*expect_a10=*/false, /*expect_ultra=*/false);
 
     set_hw_topo_override_for_test(&a9_m4_16g);
     verify_getters(/*expect_a10=*/false, /*expect_ultra=*/false);
@@ -1552,6 +1598,74 @@ void test_metal3_q8k8_simt_fallback() {
     CHECK(hw_topo().gpu_cores == orig.gpu_cores);
 }
 
+void test_metal_tier_precision_flags_and_log() {
+    auto make_topo = [](int cores, uint64_t ram_gib, int gen, bool is_a10) {
+        MetalHwTopo t{};
+        t.gpu_cores = cores;
+        t.host_ram_bytes = ram_gib << 30;
+        t.gpu_gen = gen;
+        t.is_apple10 = is_a10;
+        return t;
+    };
+
+    const MetalHwTopo m1_16g        = make_topo( 8,  16, 13, false);
+    const MetalHwTopo m3_10c_24g    = make_topo(10,  24, 15, false);
+    const MetalHwTopo m4_16g        = make_topo(10,  16, 16, false);
+    const MetalHwTopo a10_40c_128g  = make_topo(40, 128, 17, true);
+    const MetalHwTopo a11_64c_256g  = make_topo(64, 256, 18, true);
+    const MetalHwTopo m5_pro_64g    = make_topo(20,  64, 17, true);
+    const MetalHwTopo m5_ultra_256g = make_topo(64, 256, 17, true);
+
+    const std::string kExpectedA10 =
+        "dense_a10_fast_math,df2_kv_fp16,qsa_a10_fexp,qsa_decode_u16,"
+        "prefill_a10_i8,gr_prefill_i8,gdn_v2_fp16_out,qsa_score_v3_u16";
+
+    // Baseline / unmeasured / autotune=off -> empty string
+    CHECK(format_metal_tier_precision_flags(MetalTierDefaults{}).empty());
+    CHECK(format_metal_tier_precision_flags(metal_tier_defaults(m1_16g, true)).empty());
+    CHECK(format_metal_tier_precision_flags(metal_tier_defaults(a10_40c_128g, true)).empty());
+    CHECK(format_metal_tier_precision_flags(metal_tier_defaults(a11_64c_256g, true)).empty());
+    CHECK(format_metal_tier_precision_flags(metal_tier_defaults(m4_16g, false)).empty());
+    CHECK(format_metal_tier_precision_flags(metal_tier_defaults(m5_pro_64g, false)).empty());
+    CHECK(format_metal_tier_precision_flags(metal_tier_defaults(m5_ultra_256g, false)).empty());
+
+    // apple9-m3-24g: zero precision-affecting tier defaults
+    CHECK(format_metal_tier_precision_flags(metal_tier_defaults(m3_10c_24g, true)).empty());
+
+    // apple9-m4-16g: df2_q4 + df2_cb_q4 only
+    CHECK(format_metal_tier_precision_flags(metal_tier_defaults(m4_16g, true)) == "df2_q4,df2_cb_q4");
+
+    // apple10-64g+ and apple10-ultra-96g+: exact precision-affecting Apple10 suite
+    CHECK(format_metal_tier_precision_flags(metal_tier_defaults(m5_pro_64g, true)) == kExpectedA10);
+    CHECK(format_metal_tier_precision_flags(metal_tier_defaults(m5_ultra_256g, true)) == kExpectedA10);
+
+    // Single-flag isolation check for every tracked precision field
+    {
+        MetalTierDefaults d{};
+        d.df2_q4 = true;
+        CHECK(format_metal_tier_precision_flags(d) == "df2_q4");
+    }
+    {
+        MetalTierDefaults d{};
+        d.dense_a10_fast_math = true;
+        d.qsa_a10_fexp = true;
+        CHECK(format_metal_tier_precision_flags(d) == "dense_a10_fast_math,qsa_a10_fexp");
+    }
+
+    // Exercise log_metal_hw_topo() across baseline, M3, M4, Pro, Ultra, and autotune=off (must not throw/crash).
+    const MetalHwTopo orig = hw_topo();
+    for (const MetalHwTopo* t : {&m1_16g, &m3_10c_24g, &m4_16g, &m5_pro_64g, &m5_ultra_256g}) {
+        set_hw_topo_override_for_test(t);
+        set_metal_autotune_override_for_test(1);
+        log_metal_hw_topo();
+        set_metal_autotune_override_for_test(0);
+        log_metal_hw_topo();
+    }
+    set_hw_topo_override_for_test(nullptr);
+    set_metal_autotune_override_for_test(-1);
+    CHECK(hw_topo().gpu_cores == orig.gpu_cores);
+}
+
 }  // namespace
 
 int main() {
@@ -1569,6 +1683,7 @@ int main() {
     test_apple9_m4_phase4_dynamic_override_and_rollback();
     test_apple10_phase4b_tier_defaults_and_rollback();
     test_metal3_q8k8_simt_fallback();
+    test_metal_tier_precision_flags_and_log();
     if (g_fail != 0) {
         std::fprintf(stderr, "hw_topo_test: %d checks failed\n", g_fail);
         return 1;

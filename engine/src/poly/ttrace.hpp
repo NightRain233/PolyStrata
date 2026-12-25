@@ -607,4 +607,54 @@ inline std::string format_req_id_fields(const std::string& req_id,
     return out;
 }
 
+/// Payload fields for a TTRACE `pin_restore` event.
+/// `dur_ms` preserves pre-trim resume wall time for backward compatibility with TTRACE v1 consumers;
+/// `total_dur_ms` records full restore latency including `kv_trim_ms` and pre-`copy_seq_ms`.
+struct PinRestoreTrace {
+    double dur_ms = 0.0;
+    double total_dur_ms = 0.0;
+    int64_t reused = 0;
+    int64_t prompt_tokens = 0;
+    double branch_ms = 0.0;
+    double cut_ms = 0.0;
+    bool kv_cow_hit = false;
+    double queue_wait_ms = 0.0;
+    double gdn_restore_ms = 0.0;
+    double copy_seq_ms = 0.0;
+    double kv_trim_ms = 0.0;
+    std::string req_id;
+};
+
+/// Formats a compact single-line JSON payload for a TTRACE `pin_restore` event.
+inline std::string format_pin_restore_json(const PinRestoreTrace& ev, int64_t ts_ms) {
+    char buf[512];
+    const int n = std::snprintf(
+        buf, sizeof(buf),
+        "{\"kind\":\"pin_restore\",\"ts_ms\":%lld,\"dur_ms\":%.2f,\"total_dur_ms\":%.2f,"
+        "\"reused\":%lld,\"prompt_tokens\":%lld,"
+        "\"branch_ms\":%.2f,\"cut_ms\":%.2f,\"kv_cow_hit\":%d,"
+        "\"queue_wait_ms\":%.2f,\"gdn_restore_ms\":%.2f,"
+        "\"copy_seq_ms\":%.2f,\"kv_trim_ms\":%.2f",
+        static_cast<long long>(ts_ms),
+        std::max(0.0, ev.dur_ms),
+        std::max(0.0, ev.total_dur_ms),
+        static_cast<long long>(ev.reused),
+        static_cast<long long>(ev.prompt_tokens),
+        ev.branch_ms,
+        ev.cut_ms,
+        ev.kv_cow_hit ? 1 : 0,
+        std::max(0.0, ev.queue_wait_ms),
+        ev.gdn_restore_ms,
+        std::max(0.0, ev.copy_seq_ms),
+        std::max(0.0, ev.kv_trim_ms));
+    std::string out(buf, (n > 0 && static_cast<size_t>(n) < sizeof(buf)) ? static_cast<size_t>(n) : std::strlen(buf));
+    const std::string rid = format_req_id_fields(ev.req_id);
+    if (!rid.empty()) {
+        out.push_back(',');
+        out += rid;
+    }
+    out.push_back('}');
+    return out;
+}
+
 }  // namespace strata::poly

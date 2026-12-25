@@ -10546,7 +10546,11 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
                 throw std::runtime_error("--kv-block-cache needs --kv fp16, q8_0, q4_0, k8v4 or nvfp4 in v1");
 #endif
         }
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if defined(STRATA_GPU_METAL)
+        else if (qwen4 && o.kv_format != KvFmt::kNvfp4 && o.kv_format != KvFmt::kQ8_0 && o.kv_format != KvFmt::kFp16) {
+            throw std::runtime_error("--kv-block-cache on Metal needs --kv nvfp4, q8_0 or fp16");
+        }
+#elif !defined(STRATA_GPU_SYCL)
         else if (qwen4 && o.kv_format != KvFmt::kQ8_0 && o.kv_format != KvFmt::kQ4_0 && o.kv_format != KvFmt::kK8V4 &&
                  o.kv_format != KvFmt::kFp16 && o.kv_format != KvFmt::kNvfp4) {
             throw std::runtime_error("--kv-block-cache needs --kv fp16, q8_0, q4_0, k8v4 or nvfp4 in v1");
