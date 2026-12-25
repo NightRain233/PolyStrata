@@ -1870,5 +1870,243 @@ class ElasticReleaseAfterEncode(unittest.TestCase):
         self.assertEqual(eng2.calls, [2048, 0])
 
 
+class CudaVisionElasticOptions(unittest.TestCase):
+    """Opt-in CUDA elastic vision budget (STRATA_VISION_CUDA_ELASTIC_BUDGET=1) and fast VRAM handoff
+    (STRATA_VISION_CUDA_FAST_HANDOFF=1); default-OFF keeps all existing behavior byte-identical."""
+
+    BASE_CFG = {
+        "exe": "/e/strata-poly",
+        "backend": "cuda",
+        "gpu": 0,
+        "args": ["--max-context", "32768", "--vision", "--batch", "2"],
+        "vision": {
+            "exe": "/e/strata-vision",
+            "mmproj": "/m/mmproj-BF16.gguf",
+            "model": "t",
+            "gpu": True,
+            "max_tokens": 1024,
+        },
+    }
+
+    def setUp(self):
+        p_mach = mock.patch("platform.machine", return_value="x86_64")
+        p_plat = mock.patch.object(sys, "platform", "linux")
+        p_mach.start()
+        p_plat.start()
+        self.addCleanup(p_plat.stop)
+        self.addCleanup(p_mach.stop)
+
+    def _cfg(self, **over):
+        import copy
+        c = copy.deepcopy(self.BASE_CFG)
+        for k, v in over.items():
+            if k == "vision":
+                c["vision"].update(v)
+            else:
+                c[k] = v
+        return c
+
+    def _make_handoff_service(self, vram_return):
+        d = tempfile.mkdtemp()
+        tok = ByteTokenizer()
+        eng = VramEngine(tok)
+        eng.loaded = True
+        orig_vram = eng.vram
+
+        def fake_vram(reserve_mib, timeout=120.0, device=None):
+            res = orig_vram(reserve_mib, timeout=timeout, device=device)
+            res.pop("vram_free_mib", None)
+            res.update(vram_return)
+            return res
+
+        eng.vram = fake_vram
+        vis = ElasticVision(d)
+        vis.elastic_mib = 1792
+        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"), vision=vis)
+        svc.free_vram_mib = lambda: None
+        return svc, eng, vis
+
+    def test_default_off_leaves_sizing_on_demand_and_handoff_unchanged(self):
+        import os
+        import serve.server as S
+
+        vis = dict(self.BASE_CFG["vision"])
+        clean_env = {k: v for k, v in os.environ.items()
+                     if k not in ("STRATA_VISION_CUDA_ELASTIC_BUDGET", "STRATA_VISION_CUDA_FAST_HANDOFF", "STRATA_VIT_CUDA_FAST")}
+        with mock.patch.dict(os.environ, clean_env, clear=True), \
+                mock.patch("os.path.getsize", return_value=586 * (1 << 20)), \
+                mock.patch.object(S, "_cuda_gpu_total_mib", return_value=24564):
+            self.assertEqual(Vision.elastic_ask_mib(vis, 1024), 2048)
+            self.assertEqual(Vision.elastic_ask_mib(vis, 16384), 3674)
+            self.assertFalse(S.vision_on_demand_by_default(self._cfg()))
+
+            svc, _, _ = self._make_handoff_service({"vram_free_mib": 4096})
+            with mock.patch("serve.server.time.sleep") as m_sleep:
+                svc._vision_up()
+            m_sleep.assert_called_once_with(0.2)
+
+    def test_cuda_elastic_budget_sizing_and_fallbacks(self):
+        import os
+
+        vis = dict(self.BASE_CFG["vision"])
+        base_env = {k: v for k, v in os.environ.items() if k != "STRATA_VIT_CUDA_FAST"}
+        base_env["STRATA_VISION_CUDA_ELASTIC_BUDGET"] = "1"
+
+        with mock.patch.dict(os.environ, base_env, clear=True):
+            # 586 MiB Q8_0 -> 1,536 MiB @ 1024 tok
+            with mock.patch("os.path.getsize", return_value=586 * (1 << 20)):
+                self.assertEqual(Vision.elastic_ask_mib(vis, 1024), 1536)
+                self.assertEqual(Vision.elastic_ask_mib(vis, 16384), 3674)
+
+            # 861 MiB BF16 -> 1,792 MiB @ 1024 tok; legacy 3,674 MiB @ 16384 without STRATA_VIT_CUDA_FAST=1
+            with mock.patch("os.path.getsize", return_value=861 * (1 << 20)):
+                self.assertEqual(Vision.elastic_ask_mib(vis, 1024), 1792)
+                self.assertEqual(Vision.elastic_ask_mib(vis, 16384), 3674)
+                self.assertEqual(Vision.elastic_ask_mib(vis, 0), 3674)
+                # Explicit elastic_mib override is always honored
+                self.assertEqual(Vision.elastic_ask_mib({**vis, "elastic_mib": 2500}, 1024), 2500)
+                # HIP / SYCL reader executables stay untouched
+                self.assertEqual(Vision.elastic_ask_mib({**vis, "exe": "/e/strata-vision-hip"}, 1024), 2048)
+                self.assertEqual(Vision.elastic_ask_mib({**vis, "exe": "/e/strata-vision-sycl"}, 1024), 2048)
+                self.assertEqual(Vision.elastic_ask_mib({**vis, "exe": "/e/strata-vision-hip"}, 16384), 3674)
+
+            # Unreadable mmproj falls back to legacy 2048 / 3674
+            with mock.patch("os.path.getsize", side_effect=OSError("missing")):
+                self.assertEqual(Vision.elastic_ask_mib(vis, 1024), 2048)
+                self.assertEqual(Vision.elastic_ask_mib(vis, 16384), 3674)
+
+            # Sub-8-bit quantized mmproj (< 512 MiB, expanded to F16 on GPU) falls back to legacy 2048 / 3674
+            with mock.patch("os.path.getsize", return_value=300 * (1 << 20)):
+                self.assertEqual(Vision.elastic_ask_mib(vis, 1024), 2048)
+                self.assertEqual(Vision.elastic_ask_mib(vis, 16384), 3674)
+
+        # STRATA_VIT_Q8_EXPAND=1 expands Q8_0 weights to F16 -> falls back to legacy 2048 / 3674
+        q8_expand_env = {**base_env, "STRATA_VIT_Q8_EXPAND": "1", "STRATA_VIT_CUDA_FAST": "1"}
+        with mock.patch.dict(os.environ, q8_expand_env, clear=True):
+            with mock.patch("os.path.getsize", return_value=586 * (1 << 20)):
+                self.assertEqual(Vision.elastic_ask_mib(vis, 1024), 2048)
+                self.assertEqual(Vision.elastic_ask_mib(vis, 16384), 3674)
+
+        # With STRATA_VIT_CUDA_FAST=1 (dead 1 GiB score buffer omitted), 16,384-token budget drops below legacy 3,674
+        fast_env = {**base_env, "STRATA_VIT_CUDA_FAST": "1"}
+        with mock.patch.dict(os.environ, fast_env, clear=True):
+            with mock.patch("os.path.getsize", return_value=861 * (1 << 20)):
+                self.assertEqual(Vision.elastic_ask_mib(vis, 1024), 1792)
+                self.assertEqual(Vision.elastic_ask_mib(vis, 16384), 2944)
+                self.assertEqual(Vision.elastic_ask_mib(vis, 0), 2944)
+            with mock.patch("os.path.getsize", return_value=586 * (1 << 20)):
+                self.assertEqual(Vision.elastic_ask_mib(vis, 16384), 2688)
+
+    def test_cuda_elastic_budget_on_demand_24g_vs_96g_and_guards(self):
+        import os
+        import serve.server as S
+
+        env = {**os.environ, "STRATA_VISION_CUDA_ELASTIC_BUDGET": "1"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            # 24 GiB CUDA + strata-poly + --batch 2 -> True; apply_vision_defaults sets elastic=True and NOT elastic_release_after_encode
+            with mock.patch.object(S, "_cuda_gpu_total_mib", return_value=24564):
+                self.assertTrue(S.vision_on_demand_by_default(self._cfg()))
+                self.assertTrue(S.vision_on_demand_by_default(self._cfg(args=["--vision", "--slots", "2"])))
+                self.assertTrue(S.vision_on_demand_by_default(self._cfg(args=["--vision", "--kv-grow"])))
+                self.assertTrue(S.vision_on_demand_by_default(self._cfg(args=["--vision"], parallel=2)))
+                applied = S.apply_vision_defaults(self._cfg())
+                self.assertIs(applied["vision"]["elastic"], True)
+                self.assertNotIn("elastic_release_after_encode", applied["vision"])
+
+                # Multi-GPU (--layer-split, --layer-split=..., gpu=[0, 1], --peer-device, --peer-device=...) stays False
+                self.assertFalse(S.vision_on_demand_by_default(self._cfg(args=["--vision", "--layer-split", "0.5"])))
+                self.assertFalse(S.vision_on_demand_by_default(self._cfg(args=["--vision", "--layer-split=0.5"])))
+                self.assertFalse(S.vision_on_demand_by_default(self._cfg(args=["--vision", "--batch", "2", "--layer-split", "0.5"])))
+                self.assertFalse(S.vision_on_demand_by_default(self._cfg(gpu=[0, 1])))
+                self.assertFalse(S.vision_on_demand_by_default(self._cfg(args=["--vision", "--peer-device", "1"])))
+                self.assertFalse(S.vision_on_demand_by_default(self._cfg(args=["--vision", "--peer-device=1"])))
+
+                # replicas / split_serve / multi-GPU CUDA_VISIBLE_DEVICES (when top-level gpu omitted) stay False
+                self.assertFalse(S.vision_on_demand_by_default(self._cfg(replicas=2)))
+                self.assertFalse(S.vision_on_demand_by_default(self._cfg(split_serve={"prefill_gpu": 0, "decode_gpu": 1})))
+                no_gpu_multi_cvd = self._cfg(env={"CUDA_VISIBLE_DEVICES": "0,1"})
+                no_gpu_multi_cvd.pop("gpu", None)
+                self.assertFalse(S.vision_on_demand_by_default(no_gpu_multi_cvd))
+
+                # Non-poly strata engine + --batch 2 stays False
+                self.assertFalse(S.vision_on_demand_by_default(self._cfg(exe="/e/strata")))
+
+            # 96 GiB CUDA + --batch 4 stays False (resident encoder)
+            with mock.patch.object(S, "_cuda_gpu_total_mib", return_value=97887):
+                self.assertFalse(S.vision_on_demand_by_default(self._cfg(args=["--vision", "--batch", "4"])))
+                self.assertFalse(S.vision_on_demand_by_default(self._cfg(args=["--vision"], parallel=4)))
+
+    def test_cuda_fast_handoff_skips_sleep_only_when_vram_free_sufficient(self):
+        import os
+
+        env = {**os.environ, "STRATA_VISION_CUDA_FAST_HANDOFF": "1"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            # vram_free_mib >= elastic_mib -> skip 0.2 s sleep
+            svc, _, vis = self._make_handoff_service({"vram_free_mib": 1792})
+            with mock.patch("serve.server.time.sleep") as m_sleep:
+                svc._vision_up()
+            m_sleep.assert_not_called()
+            self.assertEqual(vis.starts, 1)
+
+            # vram_free_mib < elastic_mib -> still sleep 0.2 s
+            svc2, _, _ = self._make_handoff_service({"vram_free_mib": 1024})
+            with mock.patch("serve.server.time.sleep") as m_sleep:
+                svc2._vision_up()
+            m_sleep.assert_called_once_with(0.2)
+
+            # vram_free_mib missing -> still sleep 0.2 s
+            svc3, _, _ = self._make_handoff_service({})
+            with mock.patch("serve.server.time.sleep") as m_sleep:
+                svc3._vision_up()
+            m_sleep.assert_called_once_with(0.2)
+
+    def test_cuda_gpu_total_mib_uses_cvd_first_token_or_explicit_gpu(self):
+        import os
+        import serve.server as S
+
+        ok = mock.Mock(returncode=0, stdout="24564\n")
+        no_gpu_cfg = self._cfg()
+        no_gpu_cfg.pop("gpu", None)
+
+        # Unset CUDA_VISIBLE_DEVICES defaults to GPU 0
+        env_no_cvd = {k: v for k, v in os.environ.items() if k != "CUDA_VISIBLE_DEVICES"}
+        with mock.patch("serve.server.subprocess.run", return_value=ok) as m_run:
+            with mock.patch.dict(os.environ, env_no_cvd, clear=True):
+                self.assertEqual(S._cuda_gpu_total_mib(no_gpu_cfg), 24564)
+            self.assertEqual(m_run.call_args[0][0][:3], ["nvidia-smi", "-i", "0"])
+
+        # os.environ CUDA_VISIBLE_DEVICES uses first token
+        with mock.patch("serve.server.subprocess.run", return_value=ok) as m_run:
+            with mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "3,1"}, clear=False):
+                self.assertEqual(S._cuda_gpu_total_mib(no_gpu_cfg), 24564)
+            cmd = m_run.call_args[0][0]
+            self.assertEqual(cmd[:3], ["nvidia-smi", "-i", "3"])
+
+        # cfg["env"]["CUDA_VISIBLE_DEVICES"] takes precedence over os.environ
+        cfg_env_cvd = {**no_gpu_cfg, "env": {"CUDA_VISIBLE_DEVICES": "5,2"}}
+        with mock.patch("serve.server.subprocess.run", return_value=ok) as m_run:
+            with mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "3,1"}, clear=False):
+                self.assertEqual(S._cuda_gpu_total_mib(cfg_env_cvd), 24564)
+            self.assertEqual(m_run.call_args[0][0][:3], ["nvidia-smi", "-i", "5"])
+
+        # Empty / "-1" / "none" CUDA_VISIBLE_DEVICES means no visible GPU -> return None (do not query GPU 0)
+        with mock.patch("serve.server.subprocess.run", return_value=ok) as m_run:
+            for disabled in ("", "-1", "none", "None"):
+                m_run.reset_mock()
+                with mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": disabled}, clear=False):
+                    self.assertIsNone(S._cuda_gpu_total_mib(no_gpu_cfg))
+                m_run.assert_not_called()
+                with mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "0"}, clear=False):
+                    self.assertIsNone(S._cuda_gpu_total_mib({**no_gpu_cfg, "env": {"CUDA_VISIBLE_DEVICES": disabled}}))
+                m_run.assert_not_called()
+
+        # Explicit cfg["gpu"] takes precedence over both cfg["env"] and os.environ
+        with mock.patch("serve.server.subprocess.run", return_value=ok) as m_run:
+            with mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "3,1"}, clear=False):
+                self.assertEqual(S._cuda_gpu_total_mib(self._cfg(gpu=2, env={"CUDA_VISIBLE_DEVICES": "5"})), 24564)
+            cmd = m_run.call_args[0][0]
+            self.assertEqual(cmd[:3], ["nvidia-smi", "-i", "2"])
+
+
 if __name__ == "__main__":
     unittest.main()
