@@ -51220,39 +51220,6 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_POLY_GR_FUSED",
-   "backends": [
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/qwen4_gr_fused.cu",
-     "line": 763,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "a964020c06",
-   "first_date": "2026-12-08",
-   "since": null,
-   "last_commit": "a964020c06",
-   "last_date": "2026-12-08",
-   "status": "opt-in",
-   "owner": "poly",
-   "note": "1: opt in to 2-launch fused Qwen4 Hyper-Connections / Gated Residual kernels eliminating standalone q4_gr_norm_kernel for n=1..2 decode (default OFF so n=1..2 and n>=3 share bit-exact GR reduction order for --batch and DFlash2; engine/src/poly/qwen4_gr_fused.cu)",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
    "name": "STRATA_POLY_GR_MMA",
    "backends": [
     "cuda-hip"
@@ -51348,45 +51315,6 @@
    "status": "opt-in",
    "owner": "poly",
    "note": "Opt-in (default OFF; =1/true/on/yes): fuse unmerged Q8_0 gated-residual down and inject prefill projections into a single 2-segment INT8 Tensor Core GEMM launch sharing one quantized activation plane (engine/src/poly/gr_q8_pair_policy.hpp, engine/src/poly/qwen4.cpp).",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_POLY_GR_UP_Q8_MMA",
-   "backends": [
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/qwen4.cu",
-     "line": 9643,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/src/poly/qwen4_gr_fused_test.cu",
-     "line": 573,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": "off",
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "",
-   "first_date": "2026-12-23",
-   "since": null,
-   "last_commit": "",
-   "last_date": "2026-12-23",
-   "status": "opt-in",
-   "owner": "cuda/poly",
-   "note": "Opt-in (default OFF) on CUDA SM80+: =1 enables lossless m16n8k32 INT8 Tensor Core fused Q8_0 Hyper-Connection GR up-gate-mean for rows=3..16 (requires hc_lr % 128 == 0; engine/src/poly/qwen4.cu).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -51488,39 +51416,6 @@
    "status": "opt-in",
    "owner": "poly",
    "note": "Opt-in (default 0; requires --hc-fp8 + STRATA_POLY_HC_FP8_GR_OPT=1 on CUDA SM89+): use native FP8 E4M3 m16n8k32 Tensor Core gr_up_mean_tc directly on row-scaled FP8 up weights in prefill, eliminating dequant_bf16 and reusing gr_wup_ scratch.",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_POLY_HC_UP_FUSED",
-   "backends": [
-    "cuda"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/qwen4.cpp",
-     "line": 99,
-     "backend": "cuda",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": "off",
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "fc1de652c9",
-   "first_date": "2026-12-14",
-   "since": null,
-   "last_commit": "054e9d2b7a",
-   "last_date": "2026-12-15",
-   "status": "opt-in",
-   "owner": "poly",
-   "note": "Opt-in (default 0): Qwen4 CUDA prompt batch HC up-projection fused with gate mean (gr_up_fused) via quantized norm+rs and shared-memory reduction.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -53080,39 +52975,6 @@
    "status": "rollback",
    "owner": "poly",
    "note": "0: roll back MTP cumulative confidence cutoff (default auto: ON when mtp_window > 4; =1 forces ON; engine/src/poly/guesses.hpp)",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_POLY_MTP_CUM_SCALE",
-   "backends": [
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/guesses.hpp",
-     "line": 491,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "float",
-   "default_state": null,
-   "code_default": "1.0",
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "8f103f7c7e",
-   "first_date": "2026-12-09",
-   "since": null,
-   "last_commit": "8f103f7c7e",
-   "last_date": "2026-12-09",
-   "status": "research",
-   "owner": "poly",
-   "note": "Multiplier for MTP cumulative confidence threshold tuning (default 1.0; engine/src/poly/guesses.hpp)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -55174,39 +55036,6 @@
    "status": "opt-in",
    "owner": "poly",
    "note": "[reviewed] =1: SSE2 streaming stores when experts are packed into the upload buffers during a prompt read; unset or 0 keeps the stock copies (engine/src/poly/engine.cpp:2886, docs/DETAILS.md:1971)",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_POLY_THIN_PREFILL",
-   "backends": [
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/dense_tc.cu",
-     "line": 486,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "ef01014325",
-   "first_date": "2026-12-09",
-   "since": null,
-   "last_commit": "ef01014325",
-   "last_date": "2026-12-09",
-   "status": "opt-in",
-   "owner": "poly",
-   "note": "1: opt-in 64x64 thin prefill BF16/FP16 kernel for narrow router/indexer projections (default OFF; engine/src/poly/dense_tc.cu)",
    "retire_after": "",
    "retired_in": ""
   },

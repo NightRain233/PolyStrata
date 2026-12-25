@@ -1124,7 +1124,7 @@ void q4_qsa_mpp_reset_capture_pin_for_test() noexcept;
 #else
 /// Test override for STRATA_POLY_GR_FAST (opt-in float4 MoE combine + fence-free GR + Q4_K/Q5_K GR):
 /// -1 = read STRATA_POLY_GR_FAST env / backend default (ON on HIP and low-SM CUDA), 0 = force OFF, 1 = force ON,
-/// 2 = force col32, 3 = force SM80+ Q6_K/Q8_0 GR-up INT8 TC MMA.
+/// 2 = force col32, 3 = force SM80+ Q6_K GR-up INT8 TC MMA.
 void q4_gr_fast_override(int mode);
 bool q4_gr_fast_enabled() noexcept;
 

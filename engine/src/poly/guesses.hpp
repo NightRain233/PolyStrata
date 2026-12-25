@@ -157,8 +157,8 @@ inline bool draft_keep(DraftCumTable t, const float* probs, int j, float th) noe
     return c >= th;
 }
 
-/// Per-request adaptive cumulative confidence threshold (Basalt c30aefe1).
-/// Starts at `base = 0.35 * cpu_scale * user_scale` and relaxes linearly toward `lo = 0.25 * cpu_scale * user_scale`
+/// Per-request adaptive cumulative confidence threshold.
+/// Starts at `base = 0.35 * cpu_scale` and relaxes linearly toward `lo = 0.25 * cpu_scale`
 /// when observed acceptance beats the bin table's prediction (ratio in [0.9, 1.1]).
 struct DraftCumAdapt {
     static constexpr float kBase0 = 0.35f;
@@ -166,7 +166,6 @@ struct DraftCumAdapt {
 
     DraftCumTable table = DraftCumTable::Mtp;
     float cpu_scale = 1.0f;    ///< [1.0, 1.5]: higher when routed experts spill to CPU RAM
-    float user_scale = 1.0f;   ///< optional STRATA_POLY_MTP_CUM_SCALE multiplier
     float base = kBase0;
     float lo = kLo0;
     double obs = 0.0, exp = 0.0;
@@ -174,9 +173,8 @@ struct DraftCumAdapt {
 
     explicit DraftCumAdapt(DraftCumTable t = DraftCumTable::Mtp) noexcept : table(t) { recompute_bounds(); }
 
-    void set_scales(float cpu_s, float user_s = 1.0f) noexcept {
+    void set_scales(float cpu_s) noexcept {
         cpu_scale = std::clamp(cpu_s, 1.0f, 1.5f);
-        user_scale = (std::isfinite(user_s) && user_s > 0.0f) ? user_s : 1.0f;
         recompute_bounds();
         reset();
     }
@@ -211,8 +209,8 @@ struct DraftCumAdapt {
 
 private:
     void recompute_bounds() noexcept {
-        base = kBase0 * cpu_scale * user_scale;
-        lo = kLo0 * cpu_scale * user_scale;
+        base = kBase0 * cpu_scale;
+        lo = kLo0 * cpu_scale;
         cur = base;
     }
 };
@@ -490,14 +488,7 @@ public:
 
     /// MTP window > 4 cumulative confidence rule (separate DraftCumTable::Mtp bins + per-request adaptive threshold).
     void reset_mtp_request() { mtp_adapt_.reset(); }
-    void set_mtp_cpu_scale(float cpu_scale) {
-        float user_scale = 1.0f;
-        if (const char* e = std::getenv("STRATA_POLY_MTP_CUM_SCALE"); e && *e) {
-            const float v = std::strtof(e, nullptr);
-            if (std::isfinite(v) && v > 0.0f) user_scale = v;
-        }
-        mtp_adapt_.set_scales(cpu_scale, user_scale);
-    }
+    void set_mtp_cpu_scale(float cpu_scale) { mtp_adapt_.set_scales(cpu_scale); }
     float mtp_threshold() const { return mtp_adapt_.th(); }
 
     /// Whether asking the MTP block for draft `n` pays under BOTH the separate MTP cumulative confidence policy

@@ -1,8 +1,7 @@
 // src/poly/dense_tc.hpp - Tensor Core dense prefill GEMM dispatcher:
 //  1) W8A8 Q8_0 INT8 Tensor Core GEMM (STRATA_POLY_Q8_TC, prefill_q8_gemm.cu)
 //  2) Opt-in quantized dense weight -> q8_planes INT8 TC GEMM (STRATA_POLY_DENSE_Q8_REQUANT=1, dense_q8_requant.cu)
-//  3) 64x64 Thin Prefill Kernel for narrow BF16/FP16 projections (STRATA_POLY_THIN_PREFILL, Basalt 81c623d4)
-//  4) BF16 Tensor Core cuBLAS GEMM for large dense prefill projections (STRATA_POLY_DENSE_TC)
+//  3) BF16 Tensor Core cuBLAS GEMM for large dense prefill projections (STRATA_POLY_DENSE_TC)
 //
 // Scratch buffers are allocated lazily with VRAM headroom checks and freed in end_read() so decode
 // pays zero VRAM overhead.
@@ -12,15 +11,6 @@
 #include <cstdint>
 
 namespace strata::poly {
-
-/// One weight matrix segment for DenseTc::thin_gemm() (up to 3 matrices sharing X in 1 launch).
-struct ThinSeg {
-    const uint16_t* w = nullptr;  ///< BF16 or FP16 weights [n_out, k] (16-byte aligned)
-    float* y = nullptr;           ///< FP32 output [t, ldy]
-    int n_out = 0;                ///< output rows (1 .. 256)
-    int64_t ldy = 0;              ///< output row stride in floats (0 -> n_out)
-    float scale = 1.0f;           ///< optional scalar multiplier applied in epilogue
-};
 
 class DenseTc {
 public:
@@ -34,12 +24,6 @@ public:
     /// True when STRATA_POLY_DENSE_TC is enabled (default ON on SM80+, =0 rolls back).
     static bool enabled() noexcept;
 
-    /// True when STRATA_POLY_THIN_PREFILL is enabled (opt-in default OFF; =1 enables 64x64 thin prefill kernel).
-    static bool thin_enabled() noexcept;
-
-    /// Test override for STRATA_POLY_THIN_PREFILL: -1 = read env, 0 = force OFF, 1 = force ON.
-    static void thin_override(int mode) noexcept;
-
     /// True when STRATA_POLY_DENSE_Q8_REQUANT=1 is enabled (opt-in default OFF; CUDA SM80+ on-the-fly
     /// quantized dense weight -> q8_planes INT8 TC prefill GEMM for Q4_K/Q5_K/Q6_K/IQ4_XS).
     static bool q8_requant_enabled() noexcept;
@@ -50,17 +34,8 @@ public:
     /// Minimum batch size `n` routed through q8_requant (STRATA_POLY_DENSE_Q8_REQUANT_MIN_N, default min_rows(), min 32).
     static int q8_requant_min_rows() noexcept;
 
-    /// Maximum output rows N routed through the 64x64 thin prefill kernel.
-    static constexpr int kThinMaxN = 256;
-
     /// Minimum batch size `n` routed through DenseTc (STRATA_POLY_DENSE_TC_MIN_N, default 128).
     static int min_rows() noexcept;
-
-    /// 64x64 Thin Prefill Kernel (Basalt 81c623d4): 3-stage cp.async.cg, ldmatrix.x4, m16n8k16, 32x32/warp.
-    /// Computes Y_s = scale_s * (X * W_s^T) (+ beta * Y_s when beta == 1.0f) for 1..3 matrices sharing X.
-    /// Returns false without launching if device is not CUDA SM80+ or operands do not fit.
-    static bool thin_gemm(bool f16, const uint16_t* x, const ThinSeg* segs, int nseg,
-                          int t, int k, float beta, void* stream);
 
     /// True when this device (SM80+ CUDA) and matrix geometry/type are eligible for DenseTc.
     bool supported(int ggml_type, int n_in, int n_out, int n) const noexcept;

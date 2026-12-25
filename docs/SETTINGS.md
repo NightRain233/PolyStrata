@@ -418,9 +418,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_POLY_DRAW_TEMP` | number | NVIDIA and AMD | [ENGINE_OPTIONS.md](ENGINE_OPTIONS.md) |
 | `STRATA_POLY_EXTRA_VRAM_MIB` | number | NVIDIA and AMD | - |
 | `STRATA_POLY_GR_DOWN_MMA` | on / off | NVIDIA and AMD | - |
-| `STRATA_POLY_GR_FUSED` | on / off | NVIDIA and AMD | - |
 | `STRATA_POLY_HC_FP8` | on / off | NVIDIA and AMD | [ENGINE_OPTIONS.md](ENGINE_OPTIONS.md) |
-| `STRATA_POLY_HC_UP_FUSED` | on / off | NVIDIA | - |
 | `STRATA_POLY_HIP_F16_MASK` | number | AMD | [AMD_IGPU_QWEN4_OPTIMIZATION.md](AMD_IGPU_QWEN4_OPTIMIZATION.md) |
 | `STRATA_POLY_HIP_NPU` | on / off | NVIDIA and AMD | - |
 | `STRATA_POLY_HIP_NPU_DIR` | on / off | NVIDIA and AMD | - |
@@ -456,7 +454,6 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_POLY_STAGE_RING` | on / off | NVIDIA and AMD, Mac | [DETAILS.md](DETAILS.md), [ENGINE_OPTIONS.md](ENGINE_OPTIONS.md), [MAC.md](MAC.md) |
 | `STRATA_POLY_STOCHASTIC_MTP` | on / off | NVIDIA and AMD | [ENGINE_OPTIONS.md](ENGINE_OPTIONS.md) |
 | `STRATA_POLY_STREAM_STAGE` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
-| `STRATA_POLY_THIN_PREFILL` | on / off | NVIDIA and AMD | - |
 | `STRATA_POLY_TREE_DECAY` | number | NVIDIA and AMD | - |
 | `STRATA_POLY_TREE_TEMP` | number | NVIDIA and AMD | - |
 | `STRATA_POLY_TREE_WIDTH` | number | NVIDIA and AMD | - |
