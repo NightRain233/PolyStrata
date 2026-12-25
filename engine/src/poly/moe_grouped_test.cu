@@ -7,7 +7,7 @@
 //   - Strict 0-ULP bit-exact parity between NT=256 and NT=512 (CUDA), and between ungrouped and grouped dedup
 //   - Shapes 2048x512 across n in {1, 2, 4, 8} with n_used=8 (including groups of >4 entries), plus finite clamp
 //
-// Usage: poly_moe_grouped_test [--bench]   (exit 0: pass; 77: no GPU; 1: failure)
+// Usage: poly_moe_grouped_test [--bench] [--bench-q3] [--bench-only]   (exit 0: pass; 77: no GPU; 1: failure)
 #include "moe_grouped.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/kernels.hpp"
@@ -449,6 +449,49 @@ void test_tiled_default_off() {
         ++g_failures;
     } else {
         std::printf("%-58s got=0 (non-CUDA)  ok\n", "tiled default-off non-CUDA check");
+    }
+#endif
+}
+
+void test_q3_opt_default_off() {
+    p::poly_moe_fused_set_q3_opt(-1);
+    const char* env = std::getenv("STRATA_POLY_CUDA_MOE_Q3_OPT");
+    const bool env_is_one = (env != nullptr && std::strcmp(env, "1") == 0);
+    const bool got_default = p::poly_moe_fused_q3_opt_enabled();
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+    const bool want_default = env_is_one;
+    if (got_default != want_default) {
+        std::printf("%-58s got=%d want=%d  FAIL\n", "q3_opt default-off env check",
+                    got_default ? 1 : 0, want_default ? 1 : 0);
+        ++g_failures;
+    } else {
+        std::printf("%-58s got=%d (env=%s)  ok\n", "q3_opt default-off env check",
+                    got_default ? 1 : 0, env ? env : "<unset>");
+    }
+    p::poly_moe_fused_set_q3_opt(1);
+    const bool got_on = p::poly_moe_fused_q3_opt_enabled();
+    p::poly_moe_fused_set_q3_opt(0);
+    const bool got_off = p::poly_moe_fused_q3_opt_enabled();
+    p::poly_moe_fused_set_q3_opt(-1);
+    const bool got_restored = p::poly_moe_fused_q3_opt_enabled();
+    if (!got_on || got_off || got_restored != want_default) {
+        std::printf("%-58s on=%d off=%d restored=%d  FAIL\n", "q3_opt override api (-1/0/1)",
+                    got_on ? 1 : 0, got_off ? 1 : 0, got_restored ? 1 : 0);
+        ++g_failures;
+    } else {
+        std::printf("%-58s on=1 off=0 restored=%d  ok\n", "q3_opt override api (-1/0/1)", got_restored ? 1 : 0);
+    }
+#else
+    (void) env_is_one;
+    p::poly_moe_fused_set_q3_opt(1);
+    const bool got_on = p::poly_moe_fused_q3_opt_enabled();
+    p::poly_moe_fused_set_q3_opt(-1);
+    if (got_default || got_on) {
+        std::printf("%-58s got=%d/%d want=0 (non-CUDA)  FAIL\n", "q3_opt default-off non-CUDA check",
+                    got_default ? 1 : 0, got_on ? 1 : 0);
+        ++g_failures;
+    } else {
+        std::printf("%-58s got=0 (non-CUDA)  ok\n", "q3_opt default-off non-CUDA check");
     }
 #endif
 }
@@ -1204,6 +1247,414 @@ void run_tiled_max_smem_sgrid_test(std::mt19937& rng, cudaStream_t st) {
     cudaFree(d_ids); cudaFree(d_x); cudaFree(d_xq); cudaFree(d_hq);
     cudaFree(d_grp_ref); cudaFree(d_grp_tiled); cudaFree(d_out_ref); cudaFree(d_out_got);
 }
+
+void run_q3_opt_parity_suite(std::mt19937& rng, cudaStream_t st) {
+    const float inf = std::numeric_limits<float>::infinity();
+    const size_t grp_cap = std::max(k::kMmvqIdsGroupBytes, p::kPolyMoeGroupBytes);
+    const std::vector<FormatCase> kFmts = {
+        {11, 11, "Q3_K"},
+        {18, 18, "IQ3_XXS"},
+        {21, 21, "IQ3_S"},
+        {23, 23, "IQ4_XS"},
+        {12, 12, "Q4_K"},
+        {14, 14, "Q6_K"},
+        {8,  8,  "Q8_0"},
+        {17, 11, "IQ2_XS+Q3_K"},
+    };
+
+    auto run_shape = [&](int n_embd, int n_ff, int n_pool, const std::vector<int>& ns,
+                         const std::vector<FormatCase>& fmts) {
+        const int n_used = 8, n_expert = 512;
+        const int max_n = *std::max_element(ns.begin(), ns.end());
+        const int max_rr = max_n * n_used;
+
+        std::normal_distribution<float> nd(0.0f, 0.7f);
+        std::vector<float> h_x(static_cast<size_t>(max_n) * n_embd);
+        for (float& v : h_x) v = nd(rng);
+        float* d_x = upload(h_x);
+
+        const size_t xq_row = k::native_q8_1_bytes(n_embd);
+        const size_t hq_row = k::native_q8_1_bytes(n_ff);
+        void *d_xq = nullptr, *d_hq = nullptr, *d_grp_ref = nullptr, *d_grp_got = nullptr;
+        float *d_out_ref = nullptr, *d_out_got = nullptr;
+        int32_t* d_ids = nullptr;
+        ck(cudaMalloc(&d_xq, static_cast<size_t>(max_n) * xq_row), "q3 xq");
+        ck(cudaMalloc(&d_hq, static_cast<size_t>(max_rr) * hq_row), "q3 hq");
+        ck(cudaMalloc(&d_grp_ref, grp_cap), "q3 grp_ref");
+        ck(cudaMalloc(&d_grp_got, grp_cap), "q3 grp_got");
+        ck(cudaMalloc(&d_out_ref, static_cast<size_t>(max_rr) * n_embd * sizeof(float)), "q3 out_ref");
+        ck(cudaMalloc(&d_out_got, static_cast<size_t>(max_rr) * n_embd * sizeof(float)), "q3 out_got");
+        ck(cudaMalloc(&d_ids, static_cast<size_t>(max_rr) * sizeof(int32_t)), "q3 ids");
+        quantize_q8_1_rows(d_x, d_xq, n_embd, max_n, xq_row, st);
+
+        for (const FormatCase& fc : fmts) {
+            const size_t gu_bytes = k::native_mmvq_weight_bytes(fc.gu_type, n_embd, n_ff);
+            const size_t gu2 = 2 * gu_bytes;
+            const size_t d_bytes = k::native_mmvq_weight_bytes(fc.d_type, n_ff, n_embd);
+            std::vector<void*> d_blobs(static_cast<size_t>(n_pool), nullptr);
+            for (int b = 0; b < n_pool; ++b) {
+                auto wg = make_random_weights(fc.gu_type, n_embd, n_ff, rng);
+                auto wu = make_random_weights(fc.gu_type, n_embd, n_ff, rng);
+                auto wd = make_random_weights(fc.d_type, n_ff, n_embd, rng);
+                std::vector<uint8_t> blob(gu2 + d_bytes);
+                std::memcpy(blob.data(), wg.data(), gu_bytes);
+                std::memcpy(blob.data() + gu_bytes, wu.data(), gu_bytes);
+                std::memcpy(blob.data() + gu2, wd.data(), d_bytes);
+                d_blobs[static_cast<size_t>(b)] = upload(blob);
+            }
+            std::vector<void*> h_table(static_cast<size_t>(n_expert));
+            for (int e = 0; e < n_expert; ++e) h_table[static_cast<size_t>(e)] = d_blobs[static_cast<size_t>(e % n_pool)];
+            const void* const* d_table = reinterpret_cast<const void* const*>(upload(h_table));
+
+            for (int n_tok : ns) {
+                const int rr = n_tok * n_used;
+                const auto h_ids = (n_tok >= 16) ? make_skew_ids(n_tok, n_used, rng)
+                                                 : make_uniform_ids(n_tok, n_used, std::min(16, n_expert));
+                ck(cudaMemcpyAsync(d_ids, h_ids.data(), static_cast<size_t>(rr) * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, st),
+                   "q3 h2d ids");
+
+                p::PolyMoeFusedArgs fa;
+                fa.table = d_table; fa.ids = d_ids; fa.up_off = gu_bytes; fa.down_off = gu2;
+                fa.xq = d_xq; fa.hq = d_hq; fa.grp_bytes = grp_cap; fa.clamp_limit = inf;
+                fa.n_tok = n_tok; fa.n_used = n_used; fa.n_embd = n_embd; fa.n_ff = n_ff;
+
+                for (int tiled_mode : {0, 1}) {
+                    p::poly_moe_fused_set_force_group(-1);
+                    p::poly_moe_fused_set_tiled(tiled_mode);
+                    p::poly_moe_fused_set_q3_opt(0);
+                    p::poly_moe_fused_set_nt512(-1);
+                    fa.out = d_out_ref; fa.grp_buf = d_grp_ref;
+                    ck(cudaMemsetAsync(d_out_ref, 0, static_cast<size_t>(rr) * n_embd * sizeof(float), st), "q3 zero ref");
+                    if (!p::poly_moe_fused_run(fc.gu_type, fc.d_type, fa, st)) {
+                        std::fprintf(stderr, "poly_moe_fused_run(q3_opt=0) failed for %s %dx%d n=%d\n",
+                                     fc.name, n_embd, n_ff, n_tok);
+                        ++g_failures;
+                        continue;
+                    }
+                    const auto ref = download(d_out_ref, static_cast<size_t>(rr) * n_embd);
+
+                    bool all_ok = true;
+                    size_t worst_bit_diff = 0;
+                    double worst_abs = 0.0;
+                    p::poly_moe_fused_set_q3_opt(1);
+                    for (int nt_mode : {0, 1, -1}) {
+                        p::poly_moe_fused_set_nt512(nt_mode);
+                        fa.out = d_out_got; fa.grp_buf = d_grp_got;
+                        ck(cudaMemsetAsync(d_out_got, 0, static_cast<size_t>(rr) * n_embd * sizeof(float), st),
+                           "q3 zero got");
+                        if (!p::poly_moe_fused_run(fc.gu_type, fc.d_type, fa, st)) {
+                            std::fprintf(stderr, "poly_moe_fused_run(q3_opt=1, nt=%d) failed for %s\n",
+                                         nt_mode, fc.name);
+                            ++g_failures;
+                            all_ok = false;
+                            continue;
+                        }
+                        const auto got = download(d_out_got, static_cast<size_t>(rr) * n_embd);
+                        size_t bit_diff = 0, non_finite = 0;
+                        double max_abs = 0.0;
+                        for (size_t i = 0; i < ref.size(); ++i) {
+                            if (!std::isfinite(ref[i]) || !std::isfinite(got[i])) {
+                                ++non_finite;
+                                continue;
+                            }
+                            if (std::memcmp(&ref[i], &got[i], sizeof(float)) != 0) ++bit_diff;
+                            max_abs = std::max(max_abs, std::fabs(static_cast<double>(ref[i]) -
+                                                                  static_cast<double>(got[i])));
+                        }
+                        worst_bit_diff = std::max(worst_bit_diff, bit_diff);
+                        worst_abs = std::max(worst_abs, max_abs);
+                        if (bit_diff > 0 || non_finite > 0) {
+                            all_ok = false;
+                            const std::string ftag = std::string("Q3OPT ") + fc.name + " " +
+                                                     std::to_string(n_embd) + "x" + std::to_string(n_ff) +
+                                                     " n=" + std::to_string(n_tok) +
+                                                     " t=" + std::to_string(tiled_mode) +
+                                                     " nt=" + std::to_string(nt_mode);
+                            check_compare(ftag, ref, got, true);
+                        }
+                    }
+                    if (all_ok) {
+                        const std::string tag = std::string("Q3OPT ") + fc.name + " " +
+                                                std::to_string(n_embd) + "x" + std::to_string(n_ff) +
+                                                " n=" + std::to_string(n_tok) +
+                                                " tiled=" + std::to_string(tiled_mode) + " nt={0,1,-1}";
+                        std::printf("%-58s bit_diff=%-6zu max_abs=%.3e (0-ULP)  ok\n",
+                                    tag.c_str(), worst_bit_diff, worst_abs);
+                    }
+                }
+            }
+
+            cudaFree(const_cast<void**>(d_table));
+            for (void* b : d_blobs) cudaFree(b);
+        }
+
+        cudaFree(d_x); cudaFree(d_xq); cudaFree(d_hq);
+        cudaFree(d_grp_ref); cudaFree(d_grp_got);
+        cudaFree(d_out_ref); cudaFree(d_out_got); cudaFree(d_ids);
+    };
+
+    // Standard 2048x512 full matrix across all Q3 target formats + Q4_K/Q6_K/Q8_0 + mixed IQ2_XS+Q3_K
+    // (including n=12 untiled SM89 threshold boundary).
+    run_shape(2048, 512, 16, {1, 2, 4, 8, 12, 16, 32, 64}, kFmts);
+
+    // Edge shapes: validate 8-lane warp-coop group_mask when n_items < 32 (8, 16, 24) and wide 4096x512.
+    const std::vector<FormatCase> edge_fmts = {
+        {11, 11, "Q3_K"},
+        {18, 18, "IQ3_XXS"},
+        {21, 21, "IQ3_S"},
+        {23, 23, "IQ4_XS"},
+        {12, 12, "Q4_K"},
+    };
+    run_shape(256,  256, 8, {1, 4, 16, 32}, edge_fmts);
+    run_shape(512,  256, 8, {1, 4, 16, 32}, edge_fmts);
+    run_shape(768,  768, 8, {1, 4, 16},     edge_fmts);
+    run_shape(4096, 512, 8, {1, 4, 16, 32}, edge_fmts);
+
+    // CUDA Graph capture + replay parity with q3_opt = 1 (Q3_K & IQ3_S at M=1 and M=32 tiled=1).
+    {
+        const int n_embd = 2048, n_ff = 512, n_used = 8, n_expert = 512, n_pool = 16, max_n = 32;
+        const int max_rr = max_n * n_used;
+        std::normal_distribution<float> nd(0.0f, 0.7f);
+        std::vector<float> h_x(static_cast<size_t>(max_n) * n_embd);
+        for (float& v : h_x) v = nd(rng);
+        float* d_x = upload(h_x);
+
+        const size_t xq_row = k::native_q8_1_bytes(n_embd);
+        const size_t hq_row = k::native_q8_1_bytes(n_ff);
+        void *d_xq = nullptr, *d_hq = nullptr, *d_grp_ref = nullptr, *d_grp_g = nullptr;
+        float *d_out_ref = nullptr, *d_out_g = nullptr;
+        int32_t* d_ids = nullptr;
+        ck(cudaMalloc(&d_xq, static_cast<size_t>(max_n) * xq_row), "q3g xq");
+        ck(cudaMalloc(&d_hq, static_cast<size_t>(max_rr) * hq_row), "q3g hq");
+        ck(cudaMalloc(&d_grp_ref, grp_cap), "q3g grp_ref");
+        ck(cudaMalloc(&d_grp_g, grp_cap), "q3g grp_g");
+        ck(cudaMalloc(&d_out_ref, static_cast<size_t>(max_rr) * n_embd * sizeof(float)), "q3g out_ref");
+        ck(cudaMalloc(&d_out_g, static_cast<size_t>(max_rr) * n_embd * sizeof(float)), "q3g out_g");
+        ck(cudaMalloc(&d_ids, static_cast<size_t>(max_rr) * sizeof(int32_t)), "q3g ids");
+        quantize_q8_1_rows(d_x, d_xq, n_embd, max_n, xq_row, st);
+
+        const FormatCase kGraphFmts[] = {{11, 11, "Q3_K"}, {21, 21, "IQ3_S"}};
+        for (const FormatCase& fc : kGraphFmts) {
+            const size_t gu_bytes = k::native_mmvq_weight_bytes(fc.gu_type, n_embd, n_ff);
+            const size_t gu2 = 2 * gu_bytes;
+            const size_t d_bytes = k::native_mmvq_weight_bytes(fc.d_type, n_ff, n_embd);
+            std::vector<void*> d_blobs(static_cast<size_t>(n_pool), nullptr);
+            for (int b = 0; b < n_pool; ++b) {
+                auto wg = make_random_weights(fc.gu_type, n_embd, n_ff, rng);
+                auto wu = make_random_weights(fc.gu_type, n_embd, n_ff, rng);
+                auto wd = make_random_weights(fc.d_type, n_ff, n_embd, rng);
+                std::vector<uint8_t> blob(gu2 + d_bytes);
+                std::memcpy(blob.data(), wg.data(), gu_bytes);
+                std::memcpy(blob.data() + gu_bytes, wu.data(), gu_bytes);
+                std::memcpy(blob.data() + gu2, wd.data(), d_bytes);
+                d_blobs[static_cast<size_t>(b)] = upload(blob);
+            }
+            std::vector<void*> h_table(static_cast<size_t>(n_expert));
+            for (int e = 0; e < n_expert; ++e) h_table[static_cast<size_t>(e)] = d_blobs[static_cast<size_t>(e % n_pool)];
+            const void* const* d_table = reinterpret_cast<const void* const*>(upload(h_table));
+
+            for (int n_tok : {1, 32}) {
+                const int rr = n_tok * n_used;
+                std::vector<std::vector<int32_t>> replays = {
+                    make_uniform_ids(n_tok, n_used, 512),
+                    make_skew_ids(n_tok, n_used, rng),
+                };
+                ck(cudaMemcpyAsync(d_ids, replays[0].data(), static_cast<size_t>(rr) * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, st),
+                   "q3g seed");
+                ck(cudaStreamSynchronize(st), "q3g sync pre");
+
+                p::PolyMoeFusedArgs fa;
+                fa.table = d_table; fa.ids = d_ids; fa.up_off = gu_bytes; fa.down_off = gu2;
+                fa.xq = d_xq; fa.hq = d_hq; fa.out = d_out_g; fa.grp_buf = d_grp_g;
+                fa.grp_bytes = grp_cap; fa.clamp_limit = inf;
+                fa.n_tok = n_tok; fa.n_used = n_used; fa.n_embd = n_embd; fa.n_ff = n_ff;
+
+                p::poly_moe_fused_set_nt512(-1);
+                p::poly_moe_fused_set_force_group(-1);
+                p::poly_moe_fused_set_tiled(n_tok > 1 ? 1 : 0);
+                p::poly_moe_fused_set_q3_opt(1);
+
+                cudaGraph_t graph = nullptr;
+                cudaGraphExec_t exec = nullptr;
+                ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "q3g begin cap");
+                const bool ok_cap = p::poly_moe_fused_run(fc.gu_type, fc.d_type, fa, st);
+                ck(cudaStreamEndCapture(st, &graph), "q3g end cap");
+                if (!ok_cap) {
+                    std::fprintf(stderr, "Q3OPT graph capture failed for %s n=%d\n", fc.name, n_tok);
+                    ++g_failures;
+                    if (graph) cudaGraphDestroy(graph);
+                    continue;
+                }
+                ck(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "q3g inst");
+
+                for (size_t r = 0; r < replays.size(); ++r) {
+                    ck(cudaMemsetAsync(d_out_g, 0, static_cast<size_t>(rr) * n_embd * sizeof(float), st), "q3g zero g");
+                    ck(cudaMemcpyAsync(d_ids, replays[r].data(), static_cast<size_t>(rr) * sizeof(int32_t),
+                                       cudaMemcpyHostToDevice, st),
+                       "q3g replay h2d");
+                    ck(cudaGraphLaunch(exec, st), "q3g launch");
+                    const auto got = download(d_out_g, static_cast<size_t>(rr) * n_embd);
+
+                    p::poly_moe_fused_set_q3_opt(0);
+                    p::PolyMoeFusedArgs fa_ref = fa;
+                    fa_ref.out = d_out_ref; fa_ref.grp_buf = d_grp_ref;
+                    ck(cudaMemsetAsync(d_out_ref, 0, static_cast<size_t>(rr) * n_embd * sizeof(float), st), "q3g zero r");
+                    p::poly_moe_fused_run(fc.gu_type, fc.d_type, fa_ref, st);
+                    const auto ref = download(d_out_ref, static_cast<size_t>(rr) * n_embd);
+                    p::poly_moe_fused_set_q3_opt(1);
+
+                    const std::string tag = std::string("Q3OPT GRAPH ") + fc.name + " n=" + std::to_string(n_tok) +
+                                            " replay" + std::to_string(r) + " (0-ULP)";
+                    check_compare(tag, ref, got, true);
+                }
+
+                ck(cudaGraphExecDestroy(exec), "q3g destroy exec");
+                ck(cudaGraphDestroy(graph), "q3g destroy graph");
+            }
+
+            cudaFree(const_cast<void**>(d_table));
+            for (void* b : d_blobs) cudaFree(b);
+        }
+
+        cudaFree(d_x); cudaFree(d_xq); cudaFree(d_hq);
+        cudaFree(d_grp_ref); cudaFree(d_grp_g);
+        cudaFree(d_out_ref); cudaFree(d_out_g); cudaFree(d_ids);
+    }
+
+    p::poly_moe_fused_set_q3_opt(-1);
+    p::poly_moe_fused_set_nt512(-1);
+    p::poly_moe_fused_set_tiled(-1);
+    p::poly_moe_fused_set_force_group(-1);
+}
+
+void run_bench_q3(const FormatCase& fc, std::mt19937& rng, cudaStream_t st) {
+    const int n_embd = 2048, n_ff = 512, n_used = 8, n_expert = 512;
+    const int max_n = 64;
+    const int max_rr = max_n * n_used;
+    const size_t gu_bytes = k::native_mmvq_weight_bytes(fc.gu_type, n_embd, n_ff);
+    const size_t gu2 = 2 * gu_bytes;
+    const size_t d_bytes = k::native_mmvq_weight_bytes(fc.d_type, n_ff, n_embd);
+    const int n_pool = (gu2 + d_bytes <= 2u * 1024u * 1024u) ? 256 : 128;
+
+    std::vector<void*> d_blobs(static_cast<size_t>(n_pool), nullptr);
+    for (int b = 0; b < n_pool; ++b) {
+        auto wg = make_random_weights(fc.gu_type, n_embd, n_ff, rng);
+        auto wu = make_random_weights(fc.gu_type, n_embd, n_ff, rng);
+        auto wd = make_random_weights(fc.d_type, n_ff, n_embd, rng);
+        std::vector<uint8_t> blob(gu2 + d_bytes);
+        std::memcpy(blob.data(), wg.data(), gu_bytes);
+        std::memcpy(blob.data() + gu_bytes, wu.data(), gu_bytes);
+        std::memcpy(blob.data() + gu2, wd.data(), d_bytes);
+        d_blobs[static_cast<size_t>(b)] = upload(blob);
+    }
+    std::vector<void*> h_table(static_cast<size_t>(n_expert));
+    for (int e = 0; e < n_expert; ++e) h_table[static_cast<size_t>(e)] = d_blobs[static_cast<size_t>(e % n_pool)];
+    const void* const* d_table = reinterpret_cast<const void* const*>(upload(h_table));
+
+    std::vector<float> h_x(static_cast<size_t>(max_n) * n_embd, 0.25f);
+    float* d_x = upload(h_x);
+    const size_t xq_row = k::native_q8_1_bytes(n_embd);
+    const size_t hq_row = k::native_q8_1_bytes(n_ff);
+    const size_t grp_cap = std::max(k::kMmvqIdsGroupBytes, p::kPolyMoeGroupBytes);
+    void *d_xq = nullptr, *d_hq = nullptr, *d_grp = nullptr;
+    float* d_out = nullptr;
+    int32_t* d_ids = nullptr;
+    ck(cudaMalloc(&d_xq, static_cast<size_t>(max_n) * xq_row), "bq3 xq");
+    ck(cudaMalloc(&d_hq, static_cast<size_t>(max_rr) * hq_row), "bq3 hq");
+    ck(cudaMalloc(&d_grp, grp_cap), "bq3 grp");
+    ck(cudaMalloc(&d_out, static_cast<size_t>(max_rr) * n_embd * sizeof(float)), "bq3 out");
+    ck(cudaMalloc(&d_ids, static_cast<size_t>(max_rr) * sizeof(int32_t)), "bq3 ids");
+    quantize_q8_1_rows(d_x, d_xq, n_embd, max_n, xq_row, st);
+
+    cudaEvent_t t0, t1;
+    ck(cudaEventCreate(&t0), "bq3 ev0");
+    ck(cudaEventCreate(&t1), "bq3 ev1");
+    const int warmup = 20, iters = 100;
+    const float inf = std::numeric_limits<float>::infinity();
+
+    auto time_fn = [&](auto&& fn) {
+        for (int i = 0; i < warmup; ++i) fn();
+        ck(cudaEventRecord(t0, st), "bq3 rec0");
+        for (int i = 0; i < iters; ++i) fn();
+        ck(cudaEventRecord(t1, st), "bq3 rec1");
+        ck(cudaEventSynchronize(t1), "bq3 sync");
+        float ms = 0.0f;
+        ck(cudaEventElapsedTime(&ms, t0, t1), "bq3 elapsed");
+        return (ms * 1000.0f) / static_cast<float>(iters);
+    };
+
+    struct BenchPoint { int n_tok; int tiled; };
+    const BenchPoint kPoints[] = {
+        {1,  0},
+        {4,  0},
+        {8,  0},
+        {16, 0},
+        {16, 1},
+        {32, 1},
+        {64, 1},
+    };
+
+    for (const BenchPoint& pt : kPoints) {
+        const int rr = pt.n_tok * n_used;
+        std::vector<int32_t> h_ids;
+        if (pt.n_tok >= 16) {
+            h_ids = make_skew_ids(pt.n_tok, n_used, rng);
+        } else {
+            h_ids.resize(static_cast<size_t>(rr));
+            for (int i = 0; i < rr; ++i) h_ids[static_cast<size_t>(i)] = (pt.n_tok == 1) ? i : (i % 16);
+        }
+        ck(cudaMemcpyAsync(d_ids, h_ids.data(), static_cast<size_t>(rr) * sizeof(int32_t),
+                           cudaMemcpyHostToDevice, st),
+           "bq3 ids h2d");
+
+        std::vector<int32_t> uniq = h_ids;
+        std::sort(uniq.begin(), uniq.end());
+        uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
+        const size_t n_uniq = uniq.size();
+        const double eff_bytes = static_cast<double>(n_uniq) * static_cast<double>(gu2 + d_bytes);
+        auto gbps = [&](float us) -> double {
+            return (us > 0.0f) ? (eff_bytes / (static_cast<double>(us) * 1e3)) : 0.0;
+        };
+
+        p::PolyMoeFusedArgs fa;
+        fa.table = d_table; fa.ids = d_ids; fa.up_off = gu_bytes; fa.down_off = gu2;
+        fa.xq = d_xq; fa.hq = d_hq; fa.out = d_out; fa.grp_buf = d_grp;
+        fa.grp_bytes = grp_cap; fa.clamp_limit = inf;
+        fa.n_tok = pt.n_tok; fa.n_used = n_used; fa.n_embd = n_embd; fa.n_ff = n_ff;
+
+        p::poly_moe_fused_set_force_group(-1);
+        p::poly_moe_fused_set_tiled(pt.tiled);
+
+        p::poly_moe_fused_set_q3_opt(0);
+        p::poly_moe_fused_set_nt512(0);
+        const float us_b256 = time_fn([&] { p::poly_moe_fused_run(fc.gu_type, fc.d_type, fa, st); });
+        p::poly_moe_fused_set_nt512(1);
+        const float us_b512 = time_fn([&] { p::poly_moe_fused_run(fc.gu_type, fc.d_type, fa, st); });
+        p::poly_moe_fused_set_nt512(-1);
+        const float us_bauto = time_fn([&] { p::poly_moe_fused_run(fc.gu_type, fc.d_type, fa, st); });
+
+        p::poly_moe_fused_set_q3_opt(1);
+        const float us_opt = time_fn([&] { p::poly_moe_fused_run(fc.gu_type, fc.d_type, fa, st); });
+        const float us_best_base = std::min(us_b256, us_b512);
+
+        std::printf("Q3BENCH %-12s n=%2d t=%d u=%3zu | b(256/512/auto)=%6.1f/%6.1f/%6.1f us (%5.0f GB/s) "
+                    "| opt=%6.1f us (%.2fx vs auto, %.2fx vs best, %5.0f GB/s)\n",
+                    fc.name, pt.n_tok, pt.tiled, n_uniq,
+                    us_b256, us_b512, us_bauto, gbps(us_bauto),
+                    us_opt, us_bauto / us_opt, us_best_base / us_opt, gbps(us_opt));
+    }
+
+    p::poly_moe_fused_set_q3_opt(-1);
+    p::poly_moe_fused_set_nt512(-1);
+    p::poly_moe_fused_set_tiled(-1);
+    p::poly_moe_fused_set_force_group(-1);
+    cudaEventDestroy(t0); cudaEventDestroy(t1);
+    cudaFree(const_cast<void**>(d_table));
+    for (void* b : d_blobs) cudaFree(b);
+    cudaFree(d_ids); cudaFree(d_x); cudaFree(d_xq); cudaFree(d_hq); cudaFree(d_grp); cudaFree(d_out);
+}
 #endif
 
 }  // namespace
@@ -1215,8 +1666,12 @@ int main(int argc, char** argv) {
         return 77;
     }
     bool bench = false;
+    bool bench_q3 = false;
+    bool bench_only = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--bench") == 0) bench = true;
+        else if (std::strcmp(argv[i], "--bench-q3") == 0) bench_q3 = true;
+        else if (std::strcmp(argv[i], "--bench-only") == 0) bench_only = true;
     }
 
     cudaStream_t st = nullptr;
@@ -1225,6 +1680,9 @@ int main(int argc, char** argv) {
     const float inf = std::numeric_limits<float>::infinity();
 
     test_tiled_default_off();
+    test_q3_opt_default_off();
+
+    if (!bench_only) {
 
     const FormatCase kCases[] = {
         {16, 16, "IQ2_XXS"},
@@ -1351,12 +1809,17 @@ int main(int argc, char** argv) {
     run_tiled_cuda_graph_test(rng, st);
     run_tiled_wide4096_test(rng, st);
     run_tiled_max_smem_sgrid_test(rng, st);
+    run_q3_opt_parity_suite(rng, st);
 #endif
+    }  // !bench_only
 
     if (bench) {
         const FormatCase kBench[] = {
             {17, 17, "IQ2_XS"},
             {17, 11, "IQ2_XS+Q3_K"},
+            {21, 21, "IQ3_S"},
+            {18, 18, "IQ3_XXS"},
+            {11, 11, "Q3_K"},
             {23, 23, "IQ4_XS"},
             {12, 12, "Q4_K"},
             {13, 13, "Q5_K"},
@@ -1371,6 +1834,27 @@ int main(int argc, char** argv) {
             run_bench(fc, 16, rng, st);
         }
     }
+
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+    if (bench_q3) {
+        const FormatCase kBenchQ3[] = {
+            {21, 21, "IQ3_S"},
+            {18, 18, "IQ3_XXS"},
+            {11, 11, "Q3_K"},
+            {23, 23, "IQ4_XS"},
+            {12, 12, "Q4_K"},
+            {13, 13, "Q5_K"},
+            {14, 14, "Q6_K"},
+            {8,  8,  "Q8_0"},
+            {17, 11, "IQ2_XS+Q3_K"},
+        };
+        for (const FormatCase& fc : kBenchQ3) {
+            run_bench_q3(fc, rng, st);
+        }
+    }
+#else
+    (void) bench_q3;
+#endif
 
     ck(cudaStreamDestroy(st), "destroy");
     std::printf("poly_moe_grouped_test: %s (%d failures)\n", g_failures ? "FAIL" : "PASS", g_failures);
