@@ -8735,20 +8735,20 @@ bool q4_qsa_attend_gated_try(const float* q, const uint16_t* keys, const uint16_
     if (is_q8) {
         if (G <= 8)
             q4_qsa_attend_split_kernel<true, 8><<<blocks, 256, 0, cs(stream)>>>(
-                q, nullptr, nullptr, kq8, vq8, sel_ids, sel_cap, sel_count,
+                q, nullptr, nullptr, kq8, vq8, QsaQ8PfxArg{}, sel_ids, sel_cap, sel_count,
                 part_acc, part_m, part_l, n_chunks, chunk_len, dim, n_head, n_kv, scale, ring);
         else
             q4_qsa_attend_split_kernel<true, 16><<<blocks, 256, 0, cs(stream)>>>(
-                q, nullptr, nullptr, kq8, vq8, sel_ids, sel_cap, sel_count,
+                q, nullptr, nullptr, kq8, vq8, QsaQ8PfxArg{}, sel_ids, sel_cap, sel_count,
                 part_acc, part_m, part_l, n_chunks, chunk_len, dim, n_head, n_kv, scale, ring);
     } else {
         if (G <= 8)
             q4_qsa_attend_split_kernel<false, 8><<<blocks, 256, 0, cs(stream)>>>(
-                q, keys, vals, Kvq8{}, Kvq8{}, sel_ids, sel_cap, sel_count,
+                q, keys, vals, Kvq8{}, Kvq8{}, QsaQ8PfxArg{}, sel_ids, sel_cap, sel_count,
                 part_acc, part_m, part_l, n_chunks, chunk_len, dim, n_head, n_kv, scale, ring);
         else
             q4_qsa_attend_split_kernel<false, 16><<<blocks, 256, 0, cs(stream)>>>(
-                q, keys, vals, Kvq8{}, Kvq8{}, sel_ids, sel_cap, sel_count,
+                q, keys, vals, Kvq8{}, Kvq8{}, QsaQ8PfxArg{}, sel_ids, sel_cap, sel_count,
                 part_acc, part_m, part_l, n_chunks, chunk_len, dim, n_head, n_kv, scale, ring);
     }
     q4_qsa_merge_kernel<true><<<dim3(n_head, rows), 256, 0, cs(stream)>>>(
