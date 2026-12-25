@@ -23717,6 +23717,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_DENSE_A10_KQUANT_MIN_ROWS",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/dense_a10.cpp",
+     "line": 289,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in (default 0 / OFF) minimum row threshold (clamped to 4..64 when positive) for K-quant (Q4_K/Q5_K/Q6_K) dense_a10 MPP dispatch on Apple10; rows below the threshold fall back to mmvq while Q8_0 and LM head paths stay unchanged.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_DENSE_A10_NO_SK2",
    "backends": [
     "metal"
@@ -23955,7 +23983,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/dense_a10.cpp",
-     "line": 264,
+     "line": 265,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
@@ -26964,7 +26992,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/gr_a10.cpp",
-     "line": 56,
+     "line": 58,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
@@ -26986,6 +27014,34 @@
    "status": "opt-in",
    "owner": "metal/poly",
    "note": "Apple10 Metal 4 Gated Residual (HC) decode path (off by default; =1 enables on Apple10).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_GR_A10_ALLOW_XQ",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/gr_a10.cpp",
+     "line": 163,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in (=1, default OFF) Apple10 gate allowing gr_a10 / gr_a10_b32 gated residual paths when downstream layers require Q8_1 activations (quantizes out_mixed via native_quantize_q8_1 when n_embd % 32 == 0).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -27063,7 +27119,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/gr_a10.cpp",
-     "line": 121,
+     "line": 123,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
@@ -27096,7 +27152,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/gr_a10.cpp",
-     "line": 107,
+     "line": 109,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
@@ -27129,7 +27185,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/gr_a10.cpp",
-     "line": 143,
+     "line": 154,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
@@ -27162,7 +27218,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/gr_a10.cpp",
-     "line": 66,
+     "line": 68,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
@@ -27195,7 +27251,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/gr_a10.cpp",
-     "line": 76,
+     "line": 78,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
@@ -27228,7 +27284,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/gr_a10.cpp",
-     "line": 85,
+     "line": 87,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
@@ -27261,7 +27317,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/gr_a10.cpp",
-     "line": 115,
+     "line": 117,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
@@ -27294,7 +27350,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/gr_a10.cpp",
-     "line": 95,
+     "line": 97,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -27327,7 +27383,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/gr_a10.cpp",
-     "line": 144,
+     "line": 145,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
@@ -33367,7 +33423,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/dense_a10.cpp",
-     "line": 247,
+     "line": 248,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
@@ -33400,7 +33456,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/dense_a10.cpp",
-     "line": 1598,
+     "line": 1632,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
@@ -33433,7 +33489,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/dense_a10.cpp",
-     "line": 1571,
+     "line": 1605,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
@@ -33936,7 +33992,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/dense_a10.cpp",
-     "line": 255,
+     "line": 256,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
