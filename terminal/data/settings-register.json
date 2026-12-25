@@ -55204,6 +55204,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_SPLIT_DFLASH2",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/split_dflash2.hpp",
+     "line": 43,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "1: enable solo local-tap DFlash2 external drafting on the final --layer-split stage when all tap layers execute locally on that stage (CUDA/HIP only; default OFF).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_SPLIT_ELASTIC",
    "backends": [
     "cuda-hip"

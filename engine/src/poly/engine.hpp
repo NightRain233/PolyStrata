@@ -831,7 +831,9 @@ public:
 #endif
     /// Optional hint from caller before a multi-chunk prompt read loop giving the total target prompt length,
     /// allowing sliding-window drafters (DFlash2/DMTP) to skip D2H/context work for tokens outside the final window.
-    virtual void set_prompt_end_hint(int64_t end_pos) { (void) end_pos; }
+    virtual void set_prompt_end_hint(int64_t end_pos) {
+        if (next_) next_->set_prompt_end_hint(end_pos);
+    }
     /// Optional whole-prompt lookahead hook called before a chunked read() loop with the unread prompt slice
     /// `[pos0 .. pos0 + total_n)`, enabling prompt-wide PLE deduplication and cross-window async prefetch.
     virtual void prompt_begins(const int32_t* tokens, int64_t pos0, int64_t total_n) {
@@ -852,7 +854,7 @@ public:
     /// guess at what follows the one before it.  logits_of(i) then holds the scores of the token after the i-th, so
     /// the guesses can be checked, and keep(n) makes the first n tokens part of the sequence and forgets the rest.
     /// What a kept token computed is what eval() would have computed for it.
-    int max_window() const { return opt_.window; }
+    int max_window() const { return next_ ? std::min(opt_.window, next_->max_window()) : opt_.window; }
     /// --partial-window widened this start's window (wide_cap.hpp): the draft block's guesses then go through WideCap.
     bool partial_window_on() const { return partial_window_on_; }
     void window(const int32_t* tokens, int t, const PolyTreeSpec* tree = nullptr,
@@ -944,6 +946,8 @@ public:
 #endif
     /// True when the active model family supplies its own block drafter (e.g. DFlash2), independent of all_cached().
     bool has_own_blocks() const { return next_ ? next_->has_own_blocks() : own_blocks(); }
+    /// True when this engine runs as part of a multi-GPU `--layer-split` pipeline.
+    bool is_split() const noexcept { return split_; }
     /// True when an active bit-plane LM head fast path is ready for exact greedy argmax picks.
     bool has_bitplane_picks() const { return next_ ? next_->has_bitplane_picks() : bitplane_picks_ready(); }
     /// Opt-in Hybrid DFlash2 (active=1 DFlash2 / active>=2 --batch-mtp) via STRATA_POLY_HYBRID_DF2=1.
@@ -1020,9 +1024,9 @@ public:
     virtual const PolyTreeSpec16* block_tree16() const { return nullptr; }
     /// Request-level gate updated before draft() so T>0 / XGrammar / Leviathan / OOM-fallback requests stay linear.
     void set_tree16_request_allowed(bool allow) { tree16_request_allowed_ = allow; }
-    int block_drafts() const { return block_n_; }
-    int32_t block_token(int i) const { return h_block_[i].token; }
-    float block_prob(int i) const { return h_block_[i].prob; }
+    int block_drafts() const { return next_ ? next_->block_drafts() : block_n_; }
+    int32_t block_token(int i) const { return next_ ? next_->block_token(i) : h_block_[i].token; }
+    float block_prob(int i) const { return next_ ? next_->block_prob(i) : h_block_[i].prob; }
     /// Test only: the calls read()'s layer-major path gave the draft block's rows (draft_rows()) on the card that has
     /// the block, since load.  Two or more in one read are back-to-back refills of its pinned input rows.
     int64_t read_draft_calls_for_test() const { return next_ ? next_->read_draft_calls_for_test() : read_draft_calls_; }
@@ -1901,10 +1905,11 @@ protected:
     ///   embedded MTP rather than dropping all speculation;
     /// - if hybrid DFlash2 is active under --batch > 0, load embedded MTP only when --batch-mtp is enabled.
     static bool should_load_embedded_draft(bool draft, int window, bool ext_block_drafter, bool split, int batch,
-                                           bool hybrid_df2, bool batch_mtp, bool native_batch_df2 = false) noexcept {
+                                           bool hybrid_df2, bool batch_mtp, bool native_batch_df2 = false,
+                                           bool split_df2 = false) noexcept {
         if (!draft || window == 1) return false;
         if (!ext_block_drafter) return true;
-        if (native_batch_df2) return false;
+        if (native_batch_df2 || split_df2) return false;
         if (split || (batch > 0 && !hybrid_df2)) return true;
         return hybrid_df2 && batch > 0 && !split && batch_mtp;
     }

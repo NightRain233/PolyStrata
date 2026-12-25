@@ -23,6 +23,7 @@
 #include "qwen4_kernels.hpp"
 #include "qwen4_kv_nvfp4.hpp"
 #include "qwen4_loop.hpp"
+#include "split_dflash2.hpp"
 #include "strata/ngram/ple_reader.hpp"
 #if !defined(STRATA_GPU_METAL)
 #include "qwen4_kernels.hpp"
@@ -101,6 +102,7 @@ protected:
     bool own_blocks() const override { return df2_ != nullptr || dmtp_ != nullptr; }
     bool df2_needs_seed() const override;
     int draft_block_cap() const override {
+        if (next_) return next_->draft_block_cap();
         if (dmtp_) return std::min(opt_.window, dmtp_->block_size());
         return df2_ ? std::min(opt_.window, df2_->block_size()) : opt_.window;
     }
@@ -110,7 +112,7 @@ protected:
     bool can_draft_extend() const override;
     bool solo_df2_chain_tuned() const override;
     int draft_extend(int32_t anchor2, int offset, int32_t* toks, float* probs) override;
-    bool is_dmtp_active() const override { return dmtp_ != nullptr; }
+    bool is_dmtp_active() const override { return next_ ? next_->is_dmtp_active() : (dmtp_ != nullptr); }
 #if !defined(STRATA_GPU_METAL)
     void finish_fused_draft() override;
     void clear_fused_draft() override;
@@ -181,7 +183,10 @@ protected:
     size_t metal_end_read_scratch_bytes() const noexcept override;
     void release_metal_end_read_scratch() override;
 #endif
-    void set_prompt_end_hint(int64_t end_pos) override { prompt_end_hint_ = end_pos; }
+    void set_prompt_end_hint(int64_t end_pos) override {
+        prompt_end_hint_ = end_pos;
+        if (next_) next_->set_prompt_end_hint(end_pos);
+    }
     void on_keep(int64_t pos0, int n) override;
     void on_keep_replay(bool active) override;
     void on_reset() override;
@@ -1204,6 +1209,7 @@ private:
     // Optional external DFlash2 speculative block drafter (--draft-model / --dflash2)
     std::unique_ptr<DFlash2Drafter> df2_;
     std::vector<int> df2_tap_slot_;
+    int df2_max_tap_il_ = -1;
     bool df2_tap_block_input_ = false;
     float* h_df2_ring_ = nullptr;
     float* d_df2_ring_ = nullptr;   ///< Metal UMA device pointer aliasing h_df2_ring_ (0 extra RAM)
