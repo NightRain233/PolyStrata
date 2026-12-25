@@ -46937,7 +46937,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 15505,
+     "line": 17548,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -48067,13 +48067,13 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 16723,
+     "line": 17500,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 6537,
+     "line": 6651,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -48357,7 +48357,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cu",
-     "line": 6664,
+     "line": 7790,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -48442,13 +48442,13 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 16718,
+     "line": 17495,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 6534,
+     "line": 6648,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -48709,7 +48709,7 @@
    "reads": [
     {
      "file": "engine/src/poly/dense_tc.cu",
-     "line": 503,
+     "line": 504,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -48742,7 +48742,7 @@
    "reads": [
     {
      "file": "engine/src/poly/dense_tc.cu",
-     "line": 516,
+     "line": 517,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -50396,7 +50396,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 1328,
+     "line": 1482,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -53605,7 +53605,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 5858,
+     "line": 6640,
      "backend": "cuda-hip",
      "fn": "getenv"
     }

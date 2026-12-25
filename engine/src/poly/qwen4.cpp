@@ -5379,7 +5379,7 @@ bool Qwen4::gr_up_fusable(const GrWeights& w, int n) const {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
     const bool fp8_up_opt = hc_fp8_active() && hc_fp8_gr_opt_enabled() && w.up.type == hc_fp8::kTypeHcFp8;
     if (fp8_up_opt) {
-        return n >= kStageRows && hc_ == 4 && gr_inv_ && gr_lob_ && gr_wup_ && w.norm.p && w.up.p &&
+        return !draft_graph_rec_ && n >= kStageRows && hc_ == 4 && gr_inv_ && gr_lob_ && gr_wup_ && w.norm.p && w.up.p &&
                w.up.scale == 1.0f && w.up.n_in == hc_lr_ && w.up.n_out == hc_dim_;
     }
     return hc_up_fused_switch() && gr_up_tc_ready(w, n);
