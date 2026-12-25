@@ -63,6 +63,9 @@
 #include "dense_tc.hpp"
 #include "dense_tc_note_policy.hpp"
 #include "hc_fp8.hpp"
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+#include "moe_iq3s_tc.hpp"
+#endif
 #include "moe_mxfp8.hpp"
 #include "pinned_upload.hpp"
 #include "prefill_q8_gemm.hpp"
@@ -20725,7 +20728,12 @@ void Engine::alloc() {
             if (!(v && v[0] == '0')) expert_tiles_ = true;
         }
 #endif
-        if (expert_tiles_ || metal_mul_at_) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        const bool iq3s_tc_slot_at = moe_iq3s_tc::enabled() && moe_iq3s_tc::device_supported();
+#else
+        const bool iq3s_tc_slot_at = false;
+#endif
+        if (expert_tiles_ || metal_mul_at_ || iq3s_tc_slot_at) {
 #if defined(STRATA_GPU_METAL)
             const size_t slot_at_n = 2 * (size_t) n_expert_;
 #else
@@ -31363,9 +31371,21 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     bool by_at = metal_mul_at_ && d_slot_at_ && h_slot_at_ && (metal_slab_at || (exp_ && exp_at_ > 0)) &&
                  n_cached > 0 && !L.mixed() && mm_rows_active(n_embd_) && mm_rows_active(ff);
 #else
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_SYCL)
+    const bool iq3s_tc_on = moe_iq3s_tc::enabled() && moe_iq3s_tc::device_supported();
+    const bool iq3s_tc_gu_layer = iq3s_tc_on && !L.mixed() && L.u_bytes == L.gu_bytes && fused && by_token &&
+                                  !es.gate && !es.up && !es.ids && rc > 0 && gt == 21 && ut == 21;
+    const bool iq3s_tc_dn_layer = iq3s_tc_on && !L.mixed() && fused && rc > 0 && dt == 21;
+    const bool iq3s_tc_layer = iq3s_tc_gu_layer || iq3s_tc_dn_layer;
+#else
+    constexpr bool iq3s_tc_gu_layer = false;
+    constexpr bool iq3s_tc_dn_layer = false;
+    constexpr bool iq3s_tc_layer = false;
+#endif
     const bool nv4_at = Mmq::nvfp4_fast();
     const auto takes_at = [&](int t, int64_t cols) { return Mmq::int8(t, cols) || (nv4_at && Mmq::nvfp4(t, cols)); };
-    bool by_at = d_slot_at_ && n_cached > 0 && !L.mixed() && takes_at(gt, n_embd_) && takes_at(dt, ff);
+    bool by_at = d_slot_at_ && (expert_tiles_ || iq3s_tc_layer) && n_cached > 0 && !L.mixed() &&
+                 takes_at(gt, n_embd_) && takes_at(dt, ff);
 #endif
     if (by_at) {
 #if defined(STRATA_GPU_METAL)
@@ -31616,8 +31636,41 @@ void Engine::moe_rows(Layer& L, int il, int n) {
 #else
         constexpr bool swi = false;
 #endif
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        bool iq3s_tc_gu_done = false;
+        bool iq3s_tc_dn_done = false;
+        moe_iq3s_tc::Args iq3s_tc_args{};
+        if (by_at && iq3s_tc_layer) {
+            iq3s_tc_args.slot0 = slot0;
+            iq3s_tc_args.slot_at = d_slot_at_;
+            iq3s_tc_args.bounds = d_bounds;
+            iq3s_tc_args.tok_ids = d_tok;
+            iq3s_tc_args.place_ids = d_place;
+            iq3s_tc_args.xq = mq_;
+            iq3s_tc_args.hq = mq2_;
+            iq3s_tc_args.out = dx_;
+            iq3s_tc_args.scratch = gu_;
+            iq3s_tc_args.scratch_bytes = gu_ ? (size_t) rr * (size_t) ff2 * sizeof(float) : 0;
+            iq3s_tc_args.gu_bytes = L.gu_bytes;
+            iq3s_tc_args.d_bytes = L.d_bytes;
+            iq3s_tc_args.down_off = gu2;
+            iq3s_tc_args.n_cached = n_cached;
+            iq3s_tc_args.rc = rc;
+            iq3s_tc_args.q_rows = q_rows;
+            iq3s_tc_args.n_embd = n_embd_;
+            iq3s_tc_args.n_ff = (int) ff;
+            iq3s_tc_args.gu_type = gt;
+            iq3s_tc_args.u_type = ut;
+            iq3s_tc_args.d_type = dt;
+            iq3s_tc_args.clamp_limit = limit;
+            if (iq3s_tc_gu_layer) iq3s_tc_gu_done = moe_iq3s_tc::run_gu(iq3s_tc_args, st_, /*plan_groups=*/true);
+        }
+#else
+        constexpr bool iq3s_tc_gu_done = false;
+        constexpr bool iq3s_tc_dn_done = false;
+#endif
         if (by_at) {
-            each_class_at([&](int g0, int m, int most) {
+            if (!iq3s_tc_gu_done) each_class_at([&](int g0, int m, int most) {
 #if defined(STRATA_GPU_METAL)
                 const uint8_t* w_gu_at = metal_slab_at ? nullptr : slot0;
 #else
@@ -31639,7 +31692,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                 up_mul(slot_of(r.j), L.slot_bytes, r.m, d_cb + (size_t) r.c * cb_row + r.j, r.most);
             }
         }
-        if (rc > 0 && !swi) {
+        if (!iq3s_tc_gu_done && rc > 0 && !swi) {
             if (fused) {
                 swiglu_clamp_i8_rows(gu_, mq2_, n_ff_exp_, rc, limit, st_, &es);
             } else if (nvfp4_swiglu_fuse_eligible(nvfp4_fuse_on, nvfp4_down, n_ff_exp_, rc, gelu_, situ_beta_) &&
@@ -31663,7 +31716,13 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             }
         }
         if (by_at) {
-            each_class_at([&](int g0, int m, int most) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+            if (iq3s_tc_dn_layer) {
+                // Reuse GroupDesc left in gu_ when run_gu succeeded; otherwise gu_ is dead after swiglu_clamp_i8_rows.
+                iq3s_tc_dn_done = moe_iq3s_tc::run_dn(iq3s_tc_args, st_, /*plan_groups=*/!iq3s_tc_gu_done);
+            }
+#endif
+            if (!iq3s_tc_dn_done) each_class_at([&](int g0, int m, int most) {
 #if defined(STRATA_GPU_METAL)
                 const uint8_t* w_dn_at = metal_slab_at ? nullptr : (slot0 + gu2);
                 const int dn_at_off = metal_slab_at ? (n_cached + g0) : g0;

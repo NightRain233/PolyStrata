@@ -561,11 +561,13 @@ void q4_qsa_score_tiled(bool on);   // the tiled prompt kernel (default) or the 
 #if !defined(STRATA_GPU_SYCL)
 /// Native FP16 idx_pool variants (clamps pooled keys to [-65504, 65504] before FP16 store; halves
 /// idx_pool VRAM & scoring bandwidth on Metal and opt-in CUDA/HIP STRATA_POLY_IDX_POOL_FP16=1).
+/// With `pfx_blocks > 0`, `idx_pool_f16 == nullptr` is allowed strictly for pure-prefix CoW segments where no
+/// completed block reaches `b >= pfx_blocks`; `idx_raw_ring` is still updated.
 void q4_idx_store_pool_f16(const float* idx_kraw, const float* w_k_norm, float* idx_raw_ring, uint16_t* idx_pool_f16,
                            int idx_dim, int idx_block, int n_rot, float theta_scale, int sections,
                            int64_t pos, int64_t turn0, int rows, float eps, void* stream,
                            const long long* at = nullptr, const int32_t* block_axes = nullptr
-#if defined(STRATA_GPU_METAL)
+#if defined(STRATA_POLY_HAS_KV_COW)
                            , int32_t pfx_blocks = 0
 #endif
                            );
@@ -582,7 +584,7 @@ struct Q4IdxSeqsF16 {
 void q4_idx_store_pool_seqs_f16(const float* idx_kraw, const float* w_k_norm, const Q4IdxSeqsF16& seqs,
                                 const long long* at, int idx_dim, int idx_block, int n_rot, float theta_scale,
                                 int sections, int rows, float eps, void* stream
-#if defined(STRATA_GPU_METAL)
+#if defined(STRATA_POLY_HAS_KV_COW)
                                 , const int32_t* pfx_blocks = nullptr
 #endif
                                 );
@@ -590,9 +592,10 @@ void q4_idx_store_pool_seqs_f16(const float* idx_kraw, const float* w_k_norm, co
 void q4_qsa_score_f16(const float* idx_q, const uint16_t* idx_pool_f16, float* score, int score_stride,
                       int max_blocks, int idx_heads, int idx_dim, int idx_block,
                       int64_t pos, int rows, void* stream, const long long* at = nullptr
-#if defined(STRATA_GPU_METAL)
+#if defined(STRATA_POLY_HAS_KV_COW)
                       , const QsaKv2Seg* pfx = nullptr, bool uniform_committed = false
-#else
+#endif
+#if !defined(STRATA_GPU_METAL)
                       , bool latched_tc = false
 #endif
                       );
@@ -1553,13 +1556,13 @@ struct alignas(16) QsaSegSlot {
     void*        v_aux         = nullptr;  ///< q8_0 / q4_0: v_scales (uint16_t*); else nullptr
     int8_t*      k_q8_shadow   = nullptr;  ///< q4_0 only: unpacked k_codes (int8_t*) kept coherent with k_q4
     int8_t*      v_q8_shadow   = nullptr;  ///< q4_0 only: unpacked v_codes (int8_t*) kept coherent with v_q4
-    float*       idx_pool      = nullptr;  ///< QSA pooled indexer keys [max_blocks, idx_dim] (nullptr if !idx)
+    void*        idx_pool      = nullptr;  ///< QSA pooled indexer keys [max_blocks, idx_dim]: FP32 (float*) or FP16 (uint16_t*) (nullptr if !idx)
     float*       idx_raw_ring  = nullptr;  ///< QSA raw key ring [kIdxRawRing, idx_dim] (nullptr if !idx)
     const void*  pfx_k_primary = nullptr;  ///< CoW prefix [0, pfx_len): fp16/q8_0/nvfp4/q4_0 K
     const void*  pfx_v_primary = nullptr;  ///< CoW prefix [0, pfx_len): fp16/q8_0/nvfp4/q4_0 V
     const void*  pfx_k_aux     = nullptr;  ///< CoW prefix [0, pfx_len): q8_0/q4_0 K scales
     const void*  pfx_v_aux     = nullptr;  ///< CoW prefix [0, pfx_len): q8_0/q4_0 V scales
-    const float* pfx_idx_pool  = nullptr;  ///< CoW prefix [0, pfx_blocks): QSA pooled indexer keys
+    const void*  pfx_idx_pool  = nullptr;  ///< CoW prefix [0, pfx_blocks): QSA pooled indexer keys, FP32 (float*) or FP16 (uint16_t*)
     int64_t      pfx_len       = 0;        ///< rows [0, pfx_len) in pfx_*; rows >= pfx_len in primary at (r - pfx_len)
     int32_t      pfx_blocks    = 0;        ///< idx blocks [0, pfx_blocks) in pfx_idx_pool; >= pfx_blocks at (b - pfx_blocks)
 };
@@ -1629,10 +1632,12 @@ void q4_multi_seg_attn_override(int mode);
 void q4_seg_attn_warmup(int dev);
 
 /// Single-launch multi-sequence QSA indexer raw ring write & block-mean pool across up to kQsaSegMaxRows rows.
+/// When `pool_f16` is true, `QsaSegSlot::idx_pool` holds clamped IEEE FP16 keys (`uint16_t*`).
+/// `QsaSegSlot::idx_pool == nullptr` is allowed strictly for pure-prefix CoW slots (no completed block >= pfx_blocks).
 void q4_idx_store_pool_seg(const float* idx_kraw, const float* w_k_norm, const QsaSegSlot* d_slots,
                            QsaSegRowMap row_map, const long long* at, int idx_dim, int idx_block, int n_rot,
                            float theta_scale, int sections, int rows, float eps, void* stream,
-                           const QsaSegRowMap* d_row_map = nullptr);
+                           const QsaSegRowMap* d_row_map = nullptr, bool pool_f16 = false);
 
 /// Single-launch multi-sequence K+V scatter store covering fp16, q8_0, nvfp4, q4_0+q8_shadow, and k8v4
 /// across up to kQsaSegMaxRows rows, reading each row's destination position from `at[2 * r]`.
@@ -1654,10 +1659,24 @@ void q4_attn_prep_f16_seg(const float* qg, const float* kraw, const float* v,
 
 /// Single-launch multi-sequence QSA indexer block scoring across `rows` heterogeneous slots.
 /// Rows with `(at[2*r] + 1) / idx_block <= top_blocks` skip scoring cleanly (dense short rows in mixed batches).
+/// When `pool_f16` is true, `QsaSegSlot::{idx_pool, pfx_idx_pool}` hold IEEE FP16 keys (`uint16_t*`).
 void q4_qsa_score_seg(const float* idx_q, const QsaSegSlot* d_slots, QsaSegRowMap row_map,
                       const long long* at, float* score, int score_stride, int max_blocks,
                       int top_blocks, int idx_heads, int idx_dim, int idx_block, int rows, void* stream,
-                      const QsaSegRowMap* d_row_map = nullptr, int row_off = 0);
+                      const QsaSegRowMap* d_row_map = nullptr, int row_off = 0, bool pool_f16 = false);
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+/// Opt-in single-launch grouped shared-prefix QSA indexer scoring over `QsaSegSlot` (`rows` in [2, kQsaSegMaxRows]).
+/// Groups rows sharing `(pfx_idx_pool, pfx_blocks)` (prefix blocks) or `idx_pool` (suffix/non-CoW blocks) on-device
+/// in shared memory so each unique pooled key block is read ONCE per warp and reused across all rows in the group
+/// (0-ULP bit-exact to `q4_qsa_score_seg`). Supports AR/Linear/BMTP, mixed multi-room batches, FP32/FP16 `idx_pool`,
+/// and CUDA Graph indirect `d_row_map` + `row_off`. Returns false without launching if unsupported geometry.
+bool q4_qsa_score_seg_shared_pfx(const float* idx_q, const QsaSegSlot* d_slots, QsaSegRowMap row_map,
+                                 const long long* at, float* score, int score_stride, int max_blocks,
+                                 int top_blocks, int idx_heads, int idx_dim, int idx_block, int rows,
+                                 void* stream, const QsaSegRowMap* d_row_map = nullptr, int row_off = 0,
+                                 bool pool_f16 = false);
+#endif
 
 /// Single-launch multi-sequence QSA radix top-K selection across `rows` heterogeneous slots reading `at[2 * qi]`.
 /// Short rows (`nv <= top_blocks`) emit `0..pos` directly; long rows emit exact ascending top-K blocks + tail.

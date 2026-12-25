@@ -415,7 +415,9 @@ inline bool cuda_idx_pool_fp16_excluded_by_tc(const char* fp16_env, const char* 
 }
 
 /// True iff auto idx_pool_fp16 (unset env, tier default ON) is excluded because explicit
-/// STRATA_POLY_CUDA_KV_COW=1 was requested (CUDA KV CoW requires FP32 idx_pool).
+/// STRATA_POLY_CUDA_KV_COW=1 was requested. 2-segment KV CoW with FP16 idx_pool is supported
+/// opt-in (STRATA_POLY_IDX_POOL_FP16=1 + STRATA_POLY_CUDA_KV_COW=1), but auto-promotion stays
+/// conservatively excluded until per-tier default validation completes.
 inline bool cuda_idx_pool_fp16_excluded_by_kv_cow(const char* fp16_env, const char* kv_cow_env,
                                                   bool tier_default) noexcept {
     if (!tier_default) return false;
@@ -426,7 +428,8 @@ inline bool cuda_idx_pool_fp16_excluded_by_kv_cow(const char* fp16_env, const ch
 /// Pure resolver for STRATA_POLY_IDX_POOL_FP16:
 /// - Explicit STRATA_POLY_IDX_POOL_FP16 wins (v[0] == '1' -> true, any other non-empty -> false).
 /// - When unset (auto), yields to explicit STRATA_POLY_IDX_POOL_FP16_TC=0 (avoid 5x slower SIMT fallback)
-///   and explicit STRATA_POLY_CUDA_KV_COW=1 (CUDA KV CoW requires FP32 idx_pool).
+///   and explicit STRATA_POLY_CUDA_KV_COW=1 (2-segment CoW+FP16 is supported opt-in only; auto-promotion
+///   stays conservatively excluded until per-tier default validation completes).
 inline bool resolve_cuda_idx_pool_fp16_enabled(const char* fp16_env, const char* tc_env,
                                                const char* kv_cow_env, bool tier_default) noexcept {
     if (fp16_env && *fp16_env) return fp16_env[0] == '1';
