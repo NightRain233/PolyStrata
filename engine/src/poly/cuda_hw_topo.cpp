@@ -259,7 +259,6 @@ void log_cuda_hw_topo(int device, const CudaTierContext& ctx) {
             excl += item;
             ++excl_count;
         };
-        if (cuda_indirect_graph_excluded_by_kv_cow_env(d)) add_excl("cuda_indirect_graph(kv_cow=1)");
         if (cuda_step_r64_excluded_by_companions_env(d)) add_excl("cuda_step_r64(companion=0)");
         const bool fp16_excl_tc = cuda_idx_pool_fp16_excluded_by_tc_env(d);
         const bool fp16_excl_cow = cuda_idx_pool_fp16_excluded_by_kv_cow_env(d);

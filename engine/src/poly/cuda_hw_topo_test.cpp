@@ -16,6 +16,7 @@
 #include "kv_compact_helper.hpp"
 #include "nvfp4_down_scatter_policy.hpp"
 #include "prefill_slice.hpp"
+#include "wide_mmvq.hpp"
 
 #include <atomic>
 #include <cmath>
@@ -135,6 +136,13 @@ bool defaults_equal(const CudaTierDefaults& a, const CudaTierDefaults& b) noexce
            a.gr_norm_q8_fused == b.gr_norm_q8_fused &&
            a.hc_fp8_gr_opt == b.hc_fp8_gr_opt &&
            a.hc_fp8_up_tc == b.hc_fp8_up_tc &&
+           a.cuda_kv_cow == b.cuda_kv_cow &&
+           a.cuda_copy_seq_batch == b.cuda_copy_seq_batch &&
+           a.mtp_bf16_to_q8 == b.mtp_bf16_to_q8 &&
+           a.cuda_moe_hybrid_tc == b.cuda_moe_hybrid_tc &&
+           a.coalesce_warm_unread == b.coalesce_warm_unread &&
+           a.cuda_fuse_sh_gate_wide == b.cuda_fuse_sh_gate_wide &&
+           a.wide_fast_n64 == b.wide_fast_n64 &&
            a.cuda_agg_win_outer == b.cuda_agg_win_outer &&
            a.cuda_agg_ring_stage == b.cuda_agg_ring_stage &&
            a.cuda_agg_ring_stage_cap_mib == b.cuda_agg_ring_stage_cap_mib &&
@@ -414,6 +422,31 @@ void test_tier_whitelist_matrix() {
         CHECK(d.cuda_step_r64);
         CHECK(d.cuda_gpu_embed);
         CHECK(d.cuda_bf16_tc_decode);
+        CHECK(d.cuda_kv_cow);
+        CHECK(d.cuda_copy_seq_batch);
+        CHECK(d.mtp_bf16_to_q8);
+        CHECK(d.cuda_moe_hybrid_tc);
+        CHECK(d.coalesce_warm_unread);
+        CHECK(d.cuda_fuse_sh_gate_wide);
+        CHECK(d.wide_fast_n64);
+
+        // Early defaults on sm120-96g-linux: only mtp_bf16_to_q8 and cuda_kv_cow (before load_moe/alloc).
+        CHECK(is_cuda_sm120_96g_linux_early(topo, false, /*partial_cache_expected=*/false));
+        CHECK(!is_cuda_sm120_96g_linux_early(topo, false, /*partial_cache_expected=*/true));
+        CHECK(!is_cuda_sm120_96g_linux_early(topo, true, /*partial_cache_expected=*/false));
+        const CudaTierDefaults de96 = cuda_tier_defaults_early(topo, false, /*partial_cache_expected=*/false, true);
+        CHECK(de96.mtp_bf16_to_q8);
+        CHECK(de96.cuda_kv_cow);
+        CHECK(count_active_cuda_tier_features(de96) == 2);
+        // allow_early_mtp_q8 = false disables only mtp_bf16_to_q8 while keeping cuda_kv_cow.
+        const CudaTierDefaults de96_no_mtp =
+            cuda_tier_defaults_early(topo, false, /*partial_cache_expected=*/false, true, /*allow_early_mtp_q8=*/false);
+        CHECK(!de96_no_mtp.mtp_bf16_to_q8);
+        CHECK(de96_no_mtp.cuda_kv_cow);
+        CHECK(count_active_cuda_tier_features(de96_no_mtp) == 1);
+        CHECK(defaults_equal(cuda_tier_defaults_early(topo, false, /*partial_cache_expected=*/true, true), baseline));
+        CHECK(defaults_equal(cuda_tier_defaults_early(topo, true, /*partial_cache_expected=*/false, true), baseline));
+        CHECK(defaults_equal(cuda_tier_defaults_early(topo, false, /*partial_cache_expected=*/false, false), baseline));
 
         // Win8G / forbidden fields must remain strictly baseline on 96G Linux.
         CHECK(d.win_mirror_default == -1);
@@ -447,6 +480,7 @@ void test_tier_whitelist_matrix() {
         const CudaTierDefaults d_dump = cuda_tier_defaults(topo, ctx_dump, true);
         CHECK(!d_dump.cuda_step_r64);
         CHECK(!d_dump.cuda_gpu_embed);
+        CHECK(!d_dump.mtp_bf16_to_q8);
 
         CudaTierContext ctx_low_vram = ctx;
         ctx_low_vram.free_vram_bytes = 512 * kMiB;  // exact 512 MiB boundary -> NOT > 512 MiB
@@ -703,6 +737,8 @@ void test_tier_whitelist_matrix() {
             ctx_96_mg.free_vram_bytes = 20 * kGiB;
             ctx_96_mg.split = multi_expert_gpu;
             assert_baseline(make_linux96g_topo(), ctx_96_mg);
+            CHECK(defaults_equal(cuda_tier_defaults_early(make_linux96g_topo(), multi_expert_gpu, false, true),
+                                 baseline));
 
             CudaTierContext ctx_89r_mg{};
             ctx_89r_mg.all_cached = true;
@@ -759,7 +795,7 @@ void test_active_defaults_roundtrip() {
         CHECK(defaults_equal(active_cuda_tier_defaults(), s89p));
     }
 
-    // Exercise EVERY single one of the 45 boolean flags independently (no bit collision or missing pack/unpack).
+    // Exercise EVERY single one of the 52 boolean flags independently (no bit collision or missing pack/unpack).
     bool CudaTierDefaults::*const kBoolFields[] = {
         &CudaTierDefaults::bell_spin_backoff,
         &CudaTierDefaults::idx_pool_fp16,
@@ -806,8 +842,15 @@ void test_active_defaults_roundtrip() {
         &CudaTierDefaults::gr_norm_q8_fused,
         &CudaTierDefaults::hc_fp8_gr_opt,
         &CudaTierDefaults::hc_fp8_up_tc,
+        &CudaTierDefaults::cuda_kv_cow,
+        &CudaTierDefaults::cuda_copy_seq_batch,
+        &CudaTierDefaults::mtp_bf16_to_q8,
+        &CudaTierDefaults::cuda_moe_hybrid_tc,
+        &CudaTierDefaults::coalesce_warm_unread,
+        &CudaTierDefaults::cuda_fuse_sh_gate_wide,
+        &CudaTierDefaults::wide_fast_n64,
     };
-    static_assert(sizeof(kBoolFields) / sizeof(kBoolFields[0]) == 45, "all 45 boolean fields must be tested");
+    static_assert(sizeof(kBoolFields) / sizeof(kBoolFields[0]) == 52, "all 52 boolean fields must be tested");
     for (auto mem : kBoolFields) {
         CudaTierDefaults d{};
         d.*mem = !(d.*mem);
@@ -916,15 +959,15 @@ void test_static_exclusions_and_policy_wiring() {
         CHECK(resolve_cuda_step_r64_companions_ready("1", "1", "1", CudaTierDefaults{}));
         CHECK(resolve_cuda_step_r64_companions_ready("true", "on", "yes", CudaTierDefaults{}));
 
-        // cuda_indirect_graph mutual-exclusion with explicit STRATA_POLY_CUDA_KV_COW=1
+        // cuda_indirect_graph stays compatible with STRATA_POLY_CUDA_KV_COW=1 (cow_mode is keyed in wkey).
         CHECK(resolve_cuda_indirect_graph_enabled(nullptr, nullptr, true));
         CHECK(resolve_cuda_indirect_graph_enabled(nullptr, "0", true));
-        CHECK(!resolve_cuda_indirect_graph_enabled(nullptr, "1", true));
-        CHECK(cuda_indirect_graph_excluded_by_kv_cow(nullptr, "1", true));
-        CHECK(!cuda_indirect_graph_excluded_by_kv_cow("1", "1", true));
+        CHECK(resolve_cuda_indirect_graph_enabled(nullptr, "1", true));
+        CHECK(!resolve_cuda_indirect_graph_enabled(nullptr, "1", false));
         CHECK(resolve_cuda_indirect_graph_enabled("1", "1", true));
         CHECK(resolve_cuda_indirect_graph_enabled("1", "1", false));
         CHECK(!resolve_cuda_indirect_graph_enabled("0", nullptr, true));
+        CHECK(!resolve_cuda_indirect_graph_enabled("0", "1", true));
 
         // idx_pool_fp16 static coupling guard against explicit STRATA_POLY_IDX_POOL_FP16_TC=0
         // and mutual-exclusion yield against explicit STRATA_POLY_CUDA_KV_COW=1.
@@ -1130,7 +1173,7 @@ void test_static_exclusions_and_policy_wiring() {
         return cuda_step_r64_enabled() && !cuda_step_r64_companions_ready();
     }));
 
-    // Child F: cuda_indirect_graph fails closed when STRATA_POLY_CUDA_KV_COW=1 while unset
+    // Child F: cuda_indirect_graph stays active alongside STRATA_POLY_CUDA_KV_COW=1 (cow_mode in wkey)
     CHECK(run_child([]() -> bool {
         test_set_env("STRATA_POLY_CUDA_INDIRECT_GRAPH", nullptr);
         test_set_env("STRATA_POLY_CUDA_KV_COW", "1");
@@ -1138,7 +1181,7 @@ void test_static_exclusions_and_policy_wiring() {
         ctx.all_cached = true;
         ctx.free_vram_bytes = 20 * kGiB;
         set_active_cuda_tier_defaults(cuda_tier_defaults(make_linux96g_topo(), ctx, true));
-        return !cuda_indirect_graph_enabled();
+        return cuda_indirect_graph_enabled();
     }));
 
     // Child G: explicit STRATA_POLY_CUDA_INDIRECT_GRAPH=1 activates even when KV_COW=1
@@ -1189,6 +1232,7 @@ void test_static_exclusions_and_policy_wiring() {
             "STRATA_POLY_CUDA_GPU_EMBED",
             "STRATA_POLY_IDX_POOL_FP16",
             "STRATA_POLY_IDX_POOL_FP16_TC",
+            "STRATA_POLY_WIDE_FAST_N64",
         };
         std::vector<ScopedEnv> env_guards;
         env_guards.reserve(sizeof(kCleanEnvs) / sizeof(kCleanEnvs[0]));
@@ -1214,6 +1258,7 @@ void test_static_exclusions_and_policy_wiring() {
         CHECK(!cuda_indirect_graph_enabled());
         CHECK(!cuda_step_r64_enabled());
         CHECK(!cuda_gpu_embed_enabled());
+        CHECK(!wide_mmvq::wide_fast_n64_enabled());
         CHECK(!cuda_step_r64_companions_ready());
         CHECK(!resolve_cuda_idx_pool_fp16_auto_env(active_cuda_tier_defaults().idx_pool_fp16));
 
@@ -1310,14 +1355,25 @@ void test_static_exclusions_and_policy_wiring() {
         CHECK(cuda_step_r64_enabled());
         CHECK(cuda_step_r64_companions_ready());
         CHECK(cuda_gpu_embed_enabled());
+        CHECK(wide_mmvq::wide_fast_n64_enabled());
         CHECK(!bulk_pin_mirror_enabled());
         CHECK(!nvfp4_down_scatter_enabled());
         CHECK(!cuda_agg_defer_save_enabled());
         CHECK(!hc_fp8_gr_opt_enabled());
 
-        // Dynamic STRATA_POLY_CUDA_KV_COW toggle in the same process must never be poisoned by a static cache:
+        // Explicit =0 and autotune=0 rollback for header-only wide_fast_n64_enabled().
+        test_set_env("STRATA_POLY_WIDE_FAST_N64", "0");
+        CHECK(!wide_mmvq::wide_fast_n64_enabled());
+        test_set_env("STRATA_POLY_WIDE_FAST_N64", nullptr);
+        CHECK(wide_mmvq::wide_fast_n64_enabled());
+        set_active_cuda_tier_defaults(cuda_tier_defaults(make_linux96g_topo(), ctx_96, /*autotune=*/false));
+        CHECK(!wide_mmvq::wide_fast_n64_enabled());
+        set_active_cuda_tier_defaults(cuda_tier_defaults(make_linux96g_topo(), ctx_96, true));
+        CHECK(wide_mmvq::wide_fast_n64_enabled());
+
+        // Dynamic STRATA_POLY_CUDA_KV_COW toggle no longer disables auto cuda_indirect_graph (cow_mode keyed in wkey):
         test_set_env("STRATA_POLY_CUDA_KV_COW", "1");
-        CHECK(!cuda_indirect_graph_enabled());
+        CHECK(cuda_indirect_graph_enabled());
         test_set_env("STRATA_POLY_CUDA_KV_COW", nullptr);
         CHECK(cuda_indirect_graph_enabled());
 
@@ -1371,6 +1427,13 @@ void test_static_exclusions_and_policy_wiring() {
         all_on.gr_norm_q8_fused = true;
         all_on.hc_fp8_gr_opt = true;
         all_on.hc_fp8_up_tc = true;
+        all_on.cuda_kv_cow = true;
+        all_on.cuda_copy_seq_batch = true;
+        all_on.mtp_bf16_to_q8 = true;
+        all_on.cuda_moe_hybrid_tc = true;
+        all_on.coalesce_warm_unread = true;
+        all_on.cuda_fuse_sh_gate_wide = true;
+        all_on.wide_fast_n64 = true;
         all_on.partial_writing_chunk = 4096;
         set_active_cuda_tier_defaults(all_on);
 
@@ -1387,6 +1450,7 @@ void test_static_exclusions_and_policy_wiring() {
         CHECK(!cuda_indirect_graph_enabled());
         CHECK(!cuda_step_r64_enabled());
         CHECK(!cuda_gpu_embed_enabled());
+        CHECK(!wide_mmvq::wide_fast_n64_enabled());
         CHECK(!cuda_step_r64_companions_ready());
         CHECK(!resolve_cuda_idx_pool_fp16_auto_env(true));
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
@@ -1632,9 +1696,28 @@ void test_format_cuda_tier_precision_switches() {
         ctx.free_vram_bytes = 20 * kGiB;
         const CudaTierDefaults d96 = cuda_tier_defaults(make_linux96g_topo(), ctx, true);
         CHECK(format_cuda_tier_precision_switches(d96, empty_env) ==
-              "cuda_gr_planes_mma,q8p_wide_tc,cuda_bf16_tc_decode");
-        CHECK(format_cuda_tier_precision_switches(d96, lookup_from({{"STRATA_POLY_CUDA_BF16_TC_DECODE", "0"}})) ==
-              "cuda_gr_planes_mma,q8p_wide_tc");
+              "cuda_gr_planes_mma,q8p_wide_tc,cuda_bf16_tc_decode,"
+              "mtp_bf16_to_q8,cuda_moe_hybrid_tc,cuda_fuse_sh_gate_wide,wide_fast_n64");
+        CHECK(format_cuda_tier_precision_switches(
+                  d96, lookup_from({{"STRATA_POLY_CUDA_BF16_TC_DECODE", "0"},
+                                    {"STRATA_POLY_CUDA_MOE_HYBRID_TC", "0"}})) ==
+              "cuda_gr_planes_mma,q8p_wide_tc,mtp_bf16_to_q8,cuda_fuse_sh_gate_wide,wide_fast_n64");
+        // Verify exact per-switch runtime env parser alignment in precision log:
+        // - hybrid_tc uses exact "1" ("true" is inactive -> omitted)
+        // - fuse_sh_gate_wide / wide_fast_n64 use v[0] != '0' ("false" is active -> still reported)
+        // - mtp_bf16_to_q8 trims ASCII whitespace (" 1 " is active -> still reported; "   " is omitted)
+        CHECK(format_cuda_tier_precision_switches(
+                  d96, lookup_from({{"STRATA_POLY_CUDA_MOE_HYBRID_TC", "true"},
+                                    {"STRATA_POLY_CUDA_FUSE_SH_GATE_WIDE", "false"},
+                                    {"STRATA_POLY_WIDE_FAST_N64", "false"},
+                                    {"STRATA_POLY_MTP_BF16_TO_Q8", " 1 "}})) ==
+              "cuda_gr_planes_mma,q8p_wide_tc,cuda_bf16_tc_decode,"
+              "mtp_bf16_to_q8,cuda_fuse_sh_gate_wide,wide_fast_n64");
+        CHECK(format_cuda_tier_precision_switches(
+                  d96, lookup_from({{"STRATA_POLY_MTP_BF16_TO_Q8", "   "},
+                                    {"STRATA_POLY_WIDE_FAST_N64", "0"}})) ==
+              "cuda_gr_planes_mma,q8p_wide_tc,cuda_bf16_tc_decode,"
+              "cuda_moe_hybrid_tc,cuda_fuse_sh_gate_wide");
     }
 
     // 4. sm89-24g-linux-resident

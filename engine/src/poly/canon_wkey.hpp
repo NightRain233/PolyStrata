@@ -50,14 +50,12 @@ inline bool parse_cuda_indirect_graph_env(const char* raw) noexcept {
     return raw != nullptr && raw[0] == '1' && raw[1] == '\0';
 }
 
-/// Pure resolver for STRATA_POLY_CUDA_INDIRECT_GRAPH with static mutual-exclusion guard against
-/// explicit STRATA_POLY_CUDA_KV_COW=1 when STRATA_POLY_CUDA_INDIRECT_GRAPH is unset (auto).
+/// Pure resolver for STRATA_POLY_CUDA_INDIRECT_GRAPH.
+/// `kv_cow_env` is ignored since `append_indirect_step_wkey()` keys `cow_mode` (0 vs 1) into the graph cache key.
 inline bool resolve_cuda_indirect_graph_enabled(const char* indirect_env, const char* kv_cow_env,
                                                 bool tier_default) noexcept {
+    (void) kv_cow_env;
     if (indirect_env && *indirect_env) return parse_cuda_indirect_graph_env(indirect_env);
-    if (cuda_detail::cuda_indirect_graph_excluded_by_kv_cow(indirect_env, kv_cow_env, tier_default)) {
-        return false;
-    }
     return tier_default;
 }
 
@@ -83,11 +81,6 @@ inline bool cuda_indirect_graph_enabled() noexcept {
 #else
     const int env = cuda_indirect_graph_env_state();
     if (env >= 0) return env != 0;
-    // Check STRATA_POLY_CUDA_KV_COW dynamically (never cache) so multi-Engine sessions and ScopedEnv tests
-    // observe live KV CoW state changes without stale poisoning.
-    static constexpr const char* kKvCowEnv = "STRATA_POLY_CUDA_KV_COW";
-    const char* kv_cow = std::getenv(kKvCowEnv);
-    if (kv_cow != nullptr && kv_cow[0] == '1' && kv_cow[1] == '\0') return false;
     return cuda_detail::active_cuda_tier_defaults().cuda_indirect_graph;
 #endif
 }
