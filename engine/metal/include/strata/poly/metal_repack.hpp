@@ -40,6 +40,7 @@ enum PlanarQ8K8Mode : int {
 bool metal_planar_q8_k8_eligible(const void* ptr, int64_t n_in, int64_t n_out) noexcept;
 int metal_planar_q8_k8_mode() noexcept;
 bool metal_planar_q8_k8_explicit_off() noexcept;
+bool metal_planar_q8_k8_explicit_on() noexcept;
 bool metal_planar_q8_k8_allowed(bool metal_optimize, bool has_dense_requant, bool warn = true) noexcept;
 [[noreturn]] void metal_planar_q8_k8_abort_unsupported(const char* entry_point, const void* ptr) noexcept;
 void repack_q8_0_to_k8_inplace_gpu(void* dev_ptr, int64_t n_in, int64_t n_out, void* stream,

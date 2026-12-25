@@ -580,13 +580,15 @@ void Nemochonk::metal_on_loaded() {
         L.fixed = true;
     }
     nemochonk_metal::warm_pipelines();
-    if (metal_dense_a10_enabled()) warm_dense_a10_pipelines();
+    if (metal_dense_a10_enabled() || metal_dense_simt_k8_standalone_enabled()) warm_dense_a10_pipelines();
     if (metal_router_a10_enabled()) warm_router_a10_pipelines();
 
     // 0-extra-byte in-place TileQ8_0_K8 repack for all eligible Q8_0 dense matrices & output.weight (128-bit coalesced!).
     if (opt_.metal_optimize && !metal_planar_q8_k8_explicit_off() &&
         metal_planar_q8_k8_env_allowed(opt_.metal_optimize, !opt_.dense_requant.empty(), false) &&
-        metal_planar_q8_k8_mode() >= kPlanarQ8K8Dense) {
+        metal_planar_q8_k8_mode() >= kPlanarQ8K8Dense &&
+        (metal_dense_a10_enabled() || metal_dense_simt_k8_standalone_enabled() ||
+         metal_planar_q8_k8_explicit_on())) {
         sync_st("nemo q8_k8 pre-repack");
         int n_k8 = 0;
         size_t k8_bytes = 0;
@@ -596,6 +598,7 @@ void Nemochonk::metal_on_loaded() {
                                      metal_detail::mm_backend() == metal_detail::MmBackend::Metal4Mpp &&
                                      metal_detail::coop_k4() &&
                                      metal_detail::metal_tier_defaults_now().prefill_a10 &&
+                                     (metal_dense_a10_enabled() || metal_dense_simt_k8_standalone_enabled()) &&
                                      !std::getenv("STRATA_METAL_PREFILL_A10") &&
                                      !std::getenv("STRATA_METAL_DENSE_I8");
         const uint64_t dq_bpe = i8_prefill_safe ? 1ULL : 2ULL;

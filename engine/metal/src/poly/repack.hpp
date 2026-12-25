@@ -126,6 +126,10 @@ int metal_planar_q8_k8_mode() noexcept;
 /// disabling all TileQ8_0_K8 repacking including hc_* GR weights.
 bool metal_planar_q8_k8_explicit_off() noexcept;
 
+/// Returns true iff STRATA_METAL_PLANAR_Q8_K8 is explicitly set in the environment to a non-off value
+/// (mode != kPlanarQ8K8Off), independent of hardware tier defaults.
+bool metal_planar_q8_k8_explicit_on() noexcept;
+
 /// Load-time mutual exclusion guard for TileQ8_0_K8 environment compatibility
 /// (checks !metal_optimize, has_dense_requant, and STRATA_METAL_PLANAR_Q8=1, independent of STRATA_METAL_PLANAR_Q8_K8 mode).
 bool metal_planar_q8_k8_env_allowed(bool metal_optimize, bool has_dense_requant, bool warn = true) noexcept;
