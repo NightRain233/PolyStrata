@@ -13000,3 +13000,34 @@ kernel void q4_hk_reset_kernel(constant Q4Args& a [[buffer(0)]],
     if (tid < 8u || tid == 13u) counters_base[tid] = 0;
     if (tid == 12u) counters_base[12] = 1;
 }
+
+kernel void q4_store_q4_to_q8_kernel(constant Q4Args& a [[buffer(0)]],
+                                     uint gb [[thread_position_in_grid]]) {
+    const int n = a.n[0];
+    const int rows = a.n[1];
+    const int ring = a.n[2];
+    const int nb = n >> 5;
+    if (int(gb) >= nb * rows) return;
+    const int trow = int(gb) / nb;
+    const int blk = int(gb) % nb;
+    long row = (a.p[3] ? *static_cast<device const long*>(a.p[3]) : a.pos) + long(trow);
+    if (ring > 0) row %= long(ring);
+    device const float* xr = static_cast<device const float*>(a.p[0]) + ulong(trow) * ulong(n) + ulong(blk) * 32ul;
+    float amax = 0.0f, mval = 0.0f;
+    for (int j = 0; j < 32; ++j) {
+        const float v = xr[j];
+        const float av = abs(v);
+        if (av > amax || (av == amax && v > mval)) {
+            amax = av;
+            mval = v;
+        }
+    }
+    const float d = mval / -8.0f;
+    const float id = d != 0.0f ? 1.0f / d : 0.0f;
+    static_cast<device half*>(a.p[2])[ulong(row) * ulong(nb) + ulong(blk)] = half(d);
+    device char* cr = static_cast<device char*>(a.p[1]) + ulong(row) * ulong(n) + ulong(blk) * 32ul;
+    for (int j = 0; j < 32; ++j) {
+        const int q = int(trunc(xr[j] * id + 8.5f));
+        cr[j] = char(clamp(q, 0, 15) - 8);
+    }
+}

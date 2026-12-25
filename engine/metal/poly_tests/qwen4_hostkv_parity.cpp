@@ -1564,6 +1564,7 @@ int test_metal_kv_option_validation() {
     expect_throw(32768, 10240, 1024, -1, p::KvFmt::kNvfp4, "reject kv_block_bypass=-1");
     expect_throw(32768, 0, 1024, 512, p::KvFmt::kNvfp4, "reject kv_resident=0");
     expect_throw(32768, 10240, 1024, 512, p::KvFmt::kQ4_0, "reject KvFmt::kQ4_0 on Metal");
+    expect_throw(32768, 10240, 1024, 512, p::KvFmt::kK8V4, "reject KvFmt::kK8V4 on Metal");
     expect_throw(32768, 10240, 1024, 512, p::KvFmt::kAuto, "reject KvFmt::kAuto on Metal");
     // min_resident = 4 * (1024 + 512) + 128 = 6272
     expect_throw(32768, 6144, 1024, 512, p::KvFmt::kNvfp4, "reject kv_resident=4*(c+b) (ring==0)");
@@ -1574,6 +1575,90 @@ int test_metal_kv_option_validation() {
     expect_ok(262144, 10240, 1024, 512, p::KvFmt::kFp16, "accept 256K FP16 (--kv-block-cache 1024)");
     // Auto-fallback to whole GPU cache in Engine::load() when kv_resident >= max_context
     expect_ok(4096, 4096, 1024, 512, p::KvFmt::kNvfp4, "accept kv_resident>=max_context (whole-cache fallback)");
+    return bad;
+}
+
+// 9. Metal q4_store_q4_to_q8 & q4_store_q4_to_q8_at bit-exact parity vs store_q4 + dequant_q4_to_q8
+int test_k8v4_store_parity(std::mt19937& rng) {
+    std::printf("\n[Test 4] Metal k8v4 direct Q4_0 -> Q8_0 store parity\n");
+    int bad = 0;
+    const int n = 512, nb = n / 32, rows = 11, cap = 32, ring = 16;
+    const size_t q4row = (size_t) nb * sizeof(p::block_q4_0);
+    auto x = rand_vec((size_t) rows * n, rng, 1.5f);
+    for (int j = 0; j < 32; ++j) x[(size_t) j] = 0.0f;
+    for (int j = 0; j < 32; ++j) x[32u + (size_t) j] = (j == 3) ? -2.0f : (j == 19 ? 2.0f : float(j - 16) * 0.05f);
+    for (int j = 0; j < 32; ++j) x[64u + (size_t) j] = (j == 7) ? -7.5f : float(j) * 0.1f;
+
+    Buffer d_x(x);
+    Buffer d_q4_ref((size_t) cap * q4row);
+    Buffer d_c_ref((size_t) cap * n), d_c_got((size_t) cap * n);
+    Buffer d_s_ref((size_t) cap * nb * 2), d_s_got((size_t) cap * nb * 2);
+
+    // 1) Positional store (pos = 5)
+    const int64_t pos = 5;
+    std::memset(g::host_view(d_c_ref.ptr), 0x5a, (size_t) cap * n);
+    std::memset(g::host_view(d_c_got.ptr), 0x5a, (size_t) cap * n);
+    std::memset(g::host_view(d_s_ref.ptr), 0x5a, (size_t) cap * nb * 2);
+    std::memset(g::host_view(d_s_got.ptr), 0x5a, (size_t) cap * nb * 2);
+    std::atomic_thread_fence(std::memory_order_release);
+    p::store_q4(d_x.as(), d_q4_ref.as<p::block_q4_0>(), n, pos, rows, nullptr);
+    p::dequant_q4_to_q8(d_q4_ref.as<p::block_q4_0>() + (size_t) pos * nb,
+                        d_c_ref.as<int8_t>() + (size_t) pos * n,
+                        d_s_ref.as<uint16_t>() + (size_t) pos * nb, n, rows, nullptr);
+    p::q4_store_q4_to_q8(d_x.as(), d_c_got.as<int8_t>(), d_s_got.as<uint16_t>(), n, pos, rows, nullptr);
+    ck(g::device_synchronize());
+    bad += compare_bytes_exact(d_c_got.read<uint8_t>((size_t) cap * n), d_c_ref.read<uint8_t>((size_t) cap * n),
+                               "q4_store_q4_to_q8 codes vs store_q4+dequant");
+    bad += compare_bytes_exact(d_s_got.read<uint8_t>((size_t) cap * nb * 2), d_s_ref.read<uint8_t>((size_t) cap * nb * 2),
+                               "q4_store_q4_to_q8 scales vs store_q4+dequant");
+
+    // 2) Device-indirect store with ring wrap (at = 11, ring = 16)
+    const long long at_val = 11;
+    Buffer d_at(sizeof(long long));
+    d_at.put(&at_val, sizeof(long long));
+    std::memset(g::host_view(d_c_ref.ptr), 0x3c, (size_t) ring * n);
+    std::memset(g::host_view(d_c_got.ptr), 0x3c, (size_t) ring * n);
+    std::memset(g::host_view(d_s_ref.ptr), 0x3c, (size_t) ring * nb * 2);
+    std::memset(g::host_view(d_s_got.ptr), 0x3c, (size_t) ring * nb * 2);
+    std::atomic_thread_fence(std::memory_order_release);
+    p::store_q4_at(d_x.as(), d_q4_ref.as<p::block_q4_0>(), n, d_at.as<long long>(), rows, ring, nullptr);
+    for (int r = 0; r < rows; ++r) {
+        const size_t slot = (size_t) ((at_val + r) % ring);
+        p::dequant_q4_to_q8(d_q4_ref.as<p::block_q4_0>() + slot * nb,
+                            d_c_ref.as<int8_t>() + slot * n,
+                            d_s_ref.as<uint16_t>() + slot * nb, n, 1, nullptr);
+    }
+    p::q4_store_q4_to_q8_at(d_x.as(), d_c_got.as<int8_t>(), d_s_got.as<uint16_t>(), n, d_at.as<long long>(), rows,
+                            ring, nullptr);
+    ck(g::device_synchronize());
+    bad += compare_bytes_exact(d_c_got.read<uint8_t>((size_t) ring * n), d_c_ref.read<uint8_t>((size_t) ring * n),
+                               "q4_store_q4_to_q8_at(ring) codes vs store_q4_at+dequant");
+    bad += compare_bytes_exact(d_s_got.read<uint8_t>((size_t) ring * nb * 2),
+                               d_s_ref.read<uint8_t>((size_t) ring * nb * 2),
+                               "q4_store_q4_to_q8_at(ring) scales vs store_q4_at+dequant");
+
+    // 3) Device-indirect store without ring wrap (at = 9, ring = 0 -> writes slots 9..19)
+    {
+        const long long at_lin = 9;
+        d_at.put(&at_lin, sizeof(long long));
+        std::memset(g::host_view(d_c_ref.ptr), 0x6d, (size_t) cap * n);
+        std::memset(g::host_view(d_c_got.ptr), 0x6d, (size_t) cap * n);
+        std::memset(g::host_view(d_s_ref.ptr), 0x6d, (size_t) cap * nb * 2);
+        std::memset(g::host_view(d_s_got.ptr), 0x6d, (size_t) cap * nb * 2);
+        std::atomic_thread_fence(std::memory_order_release);
+        p::store_q4_at(d_x.as(), d_q4_ref.as<p::block_q4_0>(), n, d_at.as<long long>(), rows, 0, nullptr);
+        p::dequant_q4_to_q8(d_q4_ref.as<p::block_q4_0>() + (size_t) at_lin * nb,
+                            d_c_ref.as<int8_t>() + (size_t) at_lin * n,
+                            d_s_ref.as<uint16_t>() + (size_t) at_lin * nb, n, rows, nullptr);
+        p::q4_store_q4_to_q8_at(d_x.as(), d_c_got.as<int8_t>(), d_s_got.as<uint16_t>(), n, d_at.as<long long>(), rows,
+                                0, nullptr);
+        ck(g::device_synchronize());
+        bad += compare_bytes_exact(d_c_got.read<uint8_t>((size_t) cap * n), d_c_ref.read<uint8_t>((size_t) cap * n),
+                                   "q4_store_q4_to_q8_at(ring=0) codes vs store_q4_at+dequant");
+        bad += compare_bytes_exact(d_s_got.read<uint8_t>((size_t) cap * nb * 2),
+                                   d_s_ref.read<uint8_t>((size_t) cap * nb * 2),
+                                   "q4_store_q4_to_q8_at(ring=0) scales vs store_q4_at+dequant");
+    }
     return bad;
 }
 
@@ -1595,6 +1680,7 @@ int main() {
     bad += test_sparse_file_lifecycle(rng);
     bad += test_draft_gap_truncate_and_sparse_reclaim(rng);
     bad += test_metal_kv_option_validation();
+    bad += test_k8v4_store_parity(rng);
 
     std::printf("\n=== Summary: %s (bad=%d) ===\n", bad == 0 ? "ALL PASS" : "FAIL", bad);
     return bad == 0 ? 0 : 1;

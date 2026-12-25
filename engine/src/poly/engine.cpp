@@ -10428,6 +10428,14 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
     if (o.kv_format == KvFmt::kQ4_0 && !qwen35 && !qwen4 && name != "inkling2_loop" && name != "inkling2")
         throw std::runtime_error("--kv q4_0 is supported for qwen35moe, qwen4exp and Inkling 2 models in v1; this is a '" +
                                  name + "' model");
+    if (o.kv_format == KvFmt::kK8V4) {
+        if (!qwen4)
+            throw std::runtime_error("--kv k8v4 is supported only for Qwen4 (qwen4exp) models; this is a '" +
+                                     name + "' model");
+#if defined(STRATA_GPU_SYCL)
+        throw std::runtime_error("--kv k8v4 is not yet supported on Intel SYCL");
+#endif
+    }
     // --kv-resident streams the attention caches from host RAM: Qwen35's and Qwen4's (kv_stage_, the pinned rows)
     const bool batch_hk_defer = (o.batch > 0 && o.kv_block_cache > 0);
     if (o.kv_resident > 0 && !batch_hk_defer && !qwen35 && !qwen4)
@@ -10443,14 +10451,15 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
 #if defined(STRATA_GPU_METAL)
             validate_metal_kv_block_cache_options(o.max_context, o.kv_resident, o.kv_block_cache, o.kv_block_bypass, o.kv_format);
 #else
-            if (o.kv_format != KvFmt::kQ8_0 && o.kv_format != KvFmt::kQ4_0 && o.kv_format != KvFmt::kFp16 && o.kv_format != KvFmt::kNvfp4)
-                throw std::runtime_error("--kv-block-cache needs --kv fp16, q8_0, q4_0 or nvfp4 in v1");
+            if (o.kv_format != KvFmt::kQ8_0 && o.kv_format != KvFmt::kQ4_0 && o.kv_format != KvFmt::kK8V4 &&
+                o.kv_format != KvFmt::kFp16 && o.kv_format != KvFmt::kNvfp4)
+                throw std::runtime_error("--kv-block-cache needs --kv fp16, q8_0, q4_0, k8v4 or nvfp4 in v1");
 #endif
         }
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-        else if (qwen4 && o.kv_format != KvFmt::kQ8_0 && o.kv_format != KvFmt::kQ4_0 && o.kv_format != KvFmt::kFp16 &&
-                 o.kv_format != KvFmt::kNvfp4) {
-            throw std::runtime_error("--kv-block-cache needs --kv fp16, q8_0, q4_0 or nvfp4 in v1");
+        else if (qwen4 && o.kv_format != KvFmt::kQ8_0 && o.kv_format != KvFmt::kQ4_0 && o.kv_format != KvFmt::kK8V4 &&
+                 o.kv_format != KvFmt::kFp16 && o.kv_format != KvFmt::kNvfp4) {
+            throw std::runtime_error("--kv-block-cache needs --kv fp16, q8_0, q4_0, k8v4 or nvfp4 in v1");
         }
 #endif
     }

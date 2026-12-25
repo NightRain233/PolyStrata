@@ -8580,4 +8580,50 @@ void q4_hk_clear(uint64_t* ent, int slots, void* stream) {
 
 bool q4_hk_supported() { return true; }
 
+namespace {
+void q4_store_q4_to_q8_impl(const float* x, int8_t* codes, uint16_t* scales, int n, int64_t pos,
+                            const long long* at, int rows, int ring, void* stream) {
+    if (n <= 0 || rows <= 0) return;
+    if ((n & 31) != 0) throw std::invalid_argument("q4_store_q4_to_q8: n must be a multiple of 32");
+    if (!x || !codes || !scales) throw std::invalid_argument("q4_store_q4_to_q8: null pointer");
+    const size_t nb = size_t(n) / 32u;
+    Q4Args a;
+    a.p[0] = x;
+    a.p[1] = codes;
+    a.p[2] = scales;
+    a.p[3] = at;
+    a.pos = pos;
+    a.n[0] = n;
+    a.n[1] = rows;
+    a.n[2] = ring;
+    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+        gpu::metal::prof_push_hint({gpu::metal::ProfCat::KvCopy,
+                                    4ULL * uint64_t(n) * uint64_t(rows) + uint64_t(n) * uint64_t(rows) +
+                                        2ULL * uint64_t(nb) * uint64_t(rows),
+                                    0ULL});
+    }
+    const void* refs[4]{};
+    gpu::metal::Access modes[4]{};
+    size_t sizes[4]{};
+    size_t nr = 0;
+    append_unique_ref(refs, modes, sizes, nr, x, gpu::metal::Access::R, 4ULL * size_t(n) * size_t(rows));
+    append_unique_ref(refs, modes, sizes, nr, codes, gpu::metal::Access::W, 0ULL);
+    append_unique_ref(refs, modes, sizes, nr, scales, gpu::metal::Access::W, 0ULL);
+    if (at) append_unique_ref(refs, modes, sizes, nr, at, gpu::metal::Access::R, 8ULL);
+    run("q4_store_q4_to_q8_kernel", a, stream, {grid_div(nb * size_t(rows), 256u), 1u, 1u}, 256u,
+        {refs, nr, true, nullptr, modes, sizes});
+}
+}  // namespace
+
+void q4_store_q4_to_q8(const float* x, int8_t* codes, uint16_t* scales, int n, int64_t pos, int rows, void* stream) {
+    q4_store_q4_to_q8_impl(x, codes, scales, n, pos, nullptr, rows, 0, stream);
+}
+
+void q4_store_q4_to_q8_at(const float* x, int8_t* codes, uint16_t* scales, int n, const long long* at, int rows,
+                          int ring, void* stream) {
+    if (n <= 0 || rows <= 0) return;
+    if (!at) throw std::invalid_argument("q4_store_q4_to_q8_at: null at");
+    q4_store_q4_to_q8_impl(x, codes, scales, n, 0, at, rows, ring, stream);
+}
+
 }  // namespace strata::poly
