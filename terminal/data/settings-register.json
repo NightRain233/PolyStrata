@@ -54666,6 +54666,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_SPLIT_RO_VERIFY",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/split_ro_verify.hpp",
+     "line": 36,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "1: opt-in cross-stage zero-replay read-only GDN/PLE verification across --layer-split stages (coordinated all-stage activation, zero tree-verify VRAM on split; default OFF; engine/src/poly/split_ro_verify.hpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_STAGED_TILES",
    "backends": [
     "cuda-hip"
