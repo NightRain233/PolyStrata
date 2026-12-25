@@ -17,6 +17,7 @@ struct MetalHwTopo {
     uint64_t host_ram_bytes = 0;    // sysctl hw.memsize
     uint64_t working_set_bytes = 0; // prop.totalGlobalMem
     bool is_apple10 = false;        // prop.gcnArchName == "apple10"
+    bool is_apple11 = false;        // device supports MTL::GPUFamilyApple11 (1011) / Metal 4.1
     bool has_sme = false;           // sysctl hw.optional.arm.FEAT_SME
     bool from_iokit = false;        // true if gpu_cores read from AGXAccelerator
     std::string device_name;        // prop.name
@@ -230,14 +231,15 @@ struct MetalTierDefaults {
     bool qsa_hk_qkv_overlap = false;      // STRATA_METAL_QSA_HK_QKV_OVERLAP
     int short_read_no_stage_max = 0;      // STRATA_METAL_SHORT_READ_NO_STAGE_MAX (0 = off)
     bool scratch_sized_regrow = false;    // STRATA_METAL_SCRATCH_SIZED_REGROW
+    bool mmq_sized_alloc = false;         // STRATA_METAL_MMQ_SIZED_ALLOC
     int stream_warmup_rounds = 0;         // STRATA_METAL_STREAM_WARMUP_ROUNDS (0 = legacy)
     int partial_auto_window = 0;          // STRATA_METAL_PARTIAL_AUTO_WINDOW (0 = legacy cap 2)
     bool step_bell = false;               // STRATA_METAL_STEP_BELL
+    int batch_df2_max_rows = 0;           // STRATA_METAL_BATCH_DF2_MAX_ROWS (0 = uncapped)
     bool df2_q4 = false;                  // STRATA_POLY_DF2_QUANT (false = kQ8_0, true = kQ4_0)
     bool df2_cb_q4 = false;               // STRATA_POLY_DF2_CB_Q4 (false = BF16, true = Q4_0)
 
     // Apple10 Phase 4B Verified Suite (apple10-64g+ and apple10-ultra-96g+)
-    bool dense_a10_widem = false;         // STRATA_METAL_DENSE_A10_WIDEM
     bool gr_a10_widem = false;            // STRATA_METAL_GR_A10_WIDEM
     bool gr_a10_sk_fuse = false;          // STRATA_METAL_GR_A10_SK_FUSE
     bool gr_a10_b32 = false;              // STRATA_METAL_GR_A10_B32
@@ -262,6 +264,7 @@ struct MetalTierDefaults {
     bool batch_df2_single_in_prefill = false; // STRATA_POLY_BATCH_DF2_SINGLE_IN_PREFILL
 
     // Apple10 Phase 4B Ultra-only High-RAM Suite (apple10-ultra-96g+ only: >= 48c, >= 96 GiB)
+    bool dense_a10_widem = false;         // STRATA_METAL_DENSE_A10_WIDEM
     bool tree16_adapt = false;            // STRATA_METAL_TREE16_ADAPT
     bool step_r64 = false;                // STRATA_METAL_STEP_R64
     bool step_r256 = false;               // STRATA_METAL_STEP_R256

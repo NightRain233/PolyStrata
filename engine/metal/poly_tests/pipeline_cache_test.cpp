@@ -33,6 +33,7 @@ void check(bool cond, const char* expr, int line) {
 static_assert(noexcept(flush_pipeline_archives()), "flush_pipeline_archives() must be noexcept");
 static_assert(noexcept(pipeline_archive_enabled()), "pipeline_archive_enabled() must be noexcept");
 static_assert(noexcept(pipeline_archive_stats()), "pipeline_archive_stats() must be noexcept");
+static_assert(noexcept(metal_device_supports_apple11()), "metal_device_supports_apple11() must be noexcept");
 
 const char* kTestMslSource = R"(
 #include <metal_stdlib>
@@ -209,6 +210,77 @@ void test_cache_key_sensitivity() {
     const std::string k2 = compute_pipeline_archive_key_for_test(
         "a", "bc", false, true, "dev", "arch", "ver", "rel");
     CHECK(k1 != k2);
+    // MSL 4.1 archive keys must be distinct from MSL 4.0 keys and deterministic.
+    const std::string m41 = compute_pipeline_archive_key_for_test(
+        "poly_test", "kernel void f() {}", false, true, "Apple M5", "applegpu_g17g", "25A354", "25.0.0", true);
+    CHECK(m41.size() == 64);
+    CHECK(m41 != base);
+    CHECK(m41 == compute_pipeline_archive_key_for_test(
+                     "poly_test", "kernel void f() {}", false, true, "Apple M5", "applegpu_g17g", "25A354", "25.0.0", true));
+    const std::string col0 = compute_pipeline_archive_key_for_test(
+        "msl41", "kernel void f() {}", false, true, "dev", "arch", "ver", "rel", false);
+    const std::string col1 = compute_pipeline_archive_key_for_test(
+        "msl41", "kernel void f() {}", false, true, "dev", "arch", "ver", "rel", true);
+    CHECK(col0 != col1);
+}
+
+void test_msl41_fail_closed_and_archive(g::Stream s, const std::vector<float>& input) {
+    std::string err;
+    if (!metal_device_supports_apple11()) {
+        set_pipeline_archive_dir_for_test("");
+        auto* p = pipeline_msl41("poly_msl41_unit", kTestMslSource, "test_scale_add", err, false);
+        CHECK(p == nullptr);
+        CHECK(!err.empty());
+        set_pipeline_archive_dir_for_test(nullptr);
+        return;
+    }
+
+    // On Apple11: verify in-memory compilation (archive OFF) works cleanly without touching archive stats.
+    set_pipeline_archive_dir_for_test("");
+    auto* p_mem = pipeline_msl41("poly_msl41_unit", kTestMslSource, "test_scale_add", err, false);
+    CHECK(p_mem != nullptr);
+    CHECK(run_scale_add_and_check(s, p_mem, input, 2.0f, 1.0f));
+    CHECK(pipeline_archive_stats().misses == 0);
+    CHECK(pipeline_archive_stats().hits == 0);
+
+    if (g::metal::prof_level() == 0) {
+        const std::filesystem::path root =
+            std::filesystem::temp_directory_path() /
+            ("polystrata_mtl_msl41_test_" + std::to_string(static_cast<unsigned long long>(::getpid())));
+        TempDirGuard guard(root);
+        const std::filesystem::path cache_dir = root / "archives";
+        set_pipeline_archive_dir_for_test(cache_dir.c_str());
+
+        auto* p40 = pipeline("poly_msl_shared", kTestMslSource, "test_scale_add", err, false);
+        auto* p41 = pipeline_msl41("poly_msl_shared", kTestMslSource, "test_scale_add", err, false);
+        CHECK(p40 != nullptr);
+        CHECK(p41 != nullptr);
+        CHECK(p40 != p41);
+        CHECK(run_scale_add_and_check(s, p40, input, 1.5f, 2.0f));
+        CHECK(run_scale_add_and_check(s, p41, input, 1.5f, 2.0f));
+        flush_pipeline_archives();
+        const DirScan scan = scan_dir(cache_dir);
+        CHECK(scan.archives.size() == 2);
+        CHECK(scan.temps.empty());
+        bool saw_msl41 = false;
+        for (const auto& f : scan.archives) {
+            if (f.filename().string().find("_msl41_") != std::string::npos) saw_msl41 = true;
+        }
+        CHECK(saw_msl41);
+
+        // Warm reload: both MSL 4.0 and MSL 4.1 hit their distinct archives cleanly.
+        set_pipeline_archive_dir_for_test(cache_dir.c_str());
+        auto* p40_w = pipeline("poly_msl_shared", kTestMslSource, "test_scale_add", err, false);
+        auto* p41_w = pipeline_msl41("poly_msl_shared", kTestMslSource, "test_scale_add", err, false);
+        CHECK(p40_w != nullptr);
+        CHECK(p41_w != nullptr);
+        CHECK(run_scale_add_and_check(s, p41_w, input, 1.5f, 2.0f));
+        const PipelineArchiveStats st = pipeline_archive_stats();
+        CHECK(st.archives_loaded == 2);
+        CHECK(st.hits == 2);
+        CHECK(st.misses == 0);
+    }
+    set_pipeline_archive_dir_for_test(nullptr);
 }
 
 void test_default_off_behavior(g::Stream s, const std::vector<float>& input) {
@@ -593,6 +665,7 @@ int main() {
 
     test_default_off_behavior(s, input);
     test_cold_warm_corrupt_unwritable_and_icb(s, input);
+    test_msl41_fail_closed_and_archive(s, input);
 
     ck(g::stream_destroy(s));
 

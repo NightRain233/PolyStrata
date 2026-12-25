@@ -43,12 +43,9 @@ inline std::string read_source(const char* path) {
     return std::string(std::istreambuf_iterator<char>(f), {});
 }
 template<class Args>
-void dispatch(const char* library, const std::string& source, const char* name, const Args& args,
-              void* stream, gpu::metal::Grid groups, uint32_t threads, gpu::metal::Resources resources = {},
-              size_t threadgroup_bytes = 0, bool fast_math = false) {
-    std::string error;
-    auto* p = strata::poly::metal_detail::pipeline(library, source.c_str(), name, error, fast_math);
-    if (!p) throw std::runtime_error(error);
+void dispatch_with_pipeline(MTL::ComputePipelineState* p, const Args& args, void* stream,
+                            gpu::metal::Grid groups, uint32_t threads, gpu::metal::Resources resources = {},
+                            size_t threadgroup_bytes = 0) {
     auto has_indirect_table2 = [](const auto& r) -> bool {
         if constexpr (requires { r.indirect_table2; }) return r.indirect_table2 != nullptr;
         else return false;
@@ -59,5 +56,23 @@ void dispatch(const char* library, const std::string& source, const char* name, 
     auto rc = gpu::metal::dispatch(static_cast<gpu::Stream>(stream), p, &args, sizeof(args), groups, {threads,1,1},
                                    threadgroup_bytes, resources);
     if (rc != gpu::kSuccess) throw std::runtime_error(gpu::error_string(rc));
+}
+template<class Args>
+void dispatch(const char* library, const std::string& source, const char* name, const Args& args,
+              void* stream, gpu::metal::Grid groups, uint32_t threads, gpu::metal::Resources resources = {},
+              size_t threadgroup_bytes = 0, bool fast_math = false) {
+    std::string error;
+    auto* p = strata::poly::metal_detail::pipeline(library, source.c_str(), name, error, fast_math);
+    if (!p) throw std::runtime_error(error);
+    dispatch_with_pipeline(p, args, stream, groups, threads, resources, threadgroup_bytes);
+}
+template<class Args>
+void dispatch_msl41(const char* library, const std::string& source, const char* name, const Args& args,
+                    void* stream, gpu::metal::Grid groups, uint32_t threads, gpu::metal::Resources resources = {},
+                    size_t threadgroup_bytes = 0, bool fast_math = false) {
+    std::string error;
+    auto* p = strata::poly::metal_detail::pipeline_msl41(library, source.c_str(), name, error, fast_math);
+    if (!p) throw std::runtime_error(error);
+    dispatch_with_pipeline(p, args, stream, groups, threads, resources, threadgroup_bytes);
 }
 }

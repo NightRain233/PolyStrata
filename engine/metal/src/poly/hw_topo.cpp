@@ -1,5 +1,6 @@
 // metal/src/poly/hw_topo.cpp - IOKit AGXAccelerator topology probe and STRATA_METAL_AUTOTUNE policy.
 #include "hw_topo.hpp"
+#include "pipeline_cache.hpp"
 #include "strata/gpu/metal.hpp"
 
 #include <atomic>
@@ -138,6 +139,7 @@ MetalHwTopo probe_hw_topo() noexcept {
             topo.is_apple10 = (std::strcmp(prop.gcnArchName, "apple10") == 0);
             topo.device_name = prop.name;
         }
+        topo.is_apple11 = metal_device_supports_apple11();
 #if defined(__APPLE__)
         {
             uint64_t mem = 0;
@@ -295,6 +297,7 @@ MetalTierDefaults metal_tier_defaults(const MetalHwTopo& topo, bool autotune) no
             d.stream_warmup_rounds = 4;
             d.partial_auto_window = 3;
             d.step_bell = true;
+            d.batch_df2_max_rows = 6;
             d.radix_tail_mark = true;
             d.df2_q4 = true;
             d.df2_cb_q4 = true;
@@ -389,7 +392,6 @@ MetalTierDefaults metal_tier_defaults(const MetalHwTopo& topo, bool autotune) no
         d.batch_idx_seqs = true;
 
         // Apple10 Phase 4B Verified Suite (apple10-64g+ and apple10-ultra-96g+)
-        d.dense_a10_widem = true;
         d.gr_a10_widem = true;
         d.gr_a10_sk_fuse = true;
         d.gr_a10_b32 = true;
@@ -414,6 +416,7 @@ MetalTierDefaults metal_tier_defaults(const MetalHwTopo& topo, bool autotune) no
         d.batch_df2_single_in_prefill = true;
 
         if (is_apple10_ultra_96g_tier(topo)) {
+            d.dense_a10_widem = true;
             d.tree16_adapt = true;
             d.step_r64 = true;
             d.step_r256 = true;

@@ -1818,6 +1818,130 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             self.assertNotIn("--pin-dir", cfg_empty["args"])
             self.assertFalse(any(a.startswith("--pin-dir=") for a in cfg_empty["args"]))
 
+    @unittest.skipIf(sys.platform == "win32", "run-qwen4.sh is a macOS Apple Silicon bash launcher")
+    def test_run_qwen4_launcher_vision_flags_and_repo_checkout_discovery(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            model_file = root / "Qwen4-35B-A3B-00001-of-00002.gguf"
+            model_file.write_bytes(b"GGUF")
+            mmproj_file = root / "mmproj-Qwen4-35B-A3B-BF16.gguf"
+            mmproj_file.write_bytes(b"GGUF")
+            cache_dir = root / "cache"
+
+            base_env = {k: v for k, v in os.environ.items()
+                        if not k.startswith(("STRATA_", "POLYSTRATA_")) and k != "USE_DRAFT_VOCAB"}
+            base_env.update(POLYSTRATA_TEST_RAM_GB="24", POLYSTRATA_TEST_CHIP="Apple M4")
+
+            def dry_run(*extra: str, env_over: dict | None = None) -> tuple[str, dict]:
+                env = {**base_env, **(env_over or {})}
+                proc = subprocess.run(
+                    ["bash", str(RUN_QWEN4_SH), "--model", str(model_file), "--cache-dir", str(cache_dir),
+                     "--dry-run", "--mode", "linger", *extra],
+                    capture_output=True, text=True, check=True, env=env,
+                )
+                idx = proc.stdout.index("Config JSON (")
+                cfg = json.loads(proc.stdout[proc.stdout.index("\n", idx) + 1:].strip())
+                return proc.stdout, cfg
+
+            # 1) Default GPU + 1024 tokens; no threads or fast_warmup keys
+            out_def, cfg_def = dry_run("--mmproj", str(mmproj_file),
+                                       env_over={"POLYSTRATA_VISION_BIN": "/opt/bin/strata-vision"})
+            self.assertIn("max_tokens=1024", out_def)
+            self.assertEqual(cfg_def["vision"]["exe"], "/opt/bin/strata-vision")
+            self.assertEqual(Path(cfg_def["vision"]["mmproj"]).resolve(), mmproj_file.resolve())
+            self.assertIs(cfg_def["vision"]["gpu"], True)
+            self.assertEqual(cfg_def["vision"]["max_tokens"], 1024)
+            self.assertNotIn("threads", cfg_def["vision"])
+            self.assertNotIn("fast_warmup", cfg_def["vision"])
+
+            # 2) --vision-tokens 2048
+            out_tok, cfg_tok = dry_run("--mmproj", str(mmproj_file), "--vision-tokens", "2048",
+                                       env_over={"POLYSTRATA_VISION_BIN": "/opt/bin/strata-vision"})
+            self.assertIn("max_tokens=2048", out_tok)
+            self.assertEqual(cfg_tok["vision"]["max_tokens"], 2048)
+
+            # 3) --vision-cpu -> gpu=False + positive integer threads
+            out_cpu, cfg_cpu = dry_run("--mmproj", str(mmproj_file), "--vision-cpu",
+                                       env_over={"POLYSTRATA_VISION_BIN": "/opt/bin/strata-vision"})
+            self.assertIn("cpu, threads=", out_cpu)
+            self.assertIs(cfg_cpu["vision"]["gpu"], False)
+            self.assertIsInstance(cfg_cpu["vision"].get("threads"), int)
+            self.assertGreater(cfg_cpu["vision"]["threads"], 0)
+
+            # 4) --vision-fast-warmup -> opt-in fast_warmup=True in GPU mode, omitted in --vision-cpu mode
+            out_fw, cfg_fw = dry_run("--mmproj", str(mmproj_file), "--vision-fast-warmup",
+                                     env_over={"POLYSTRATA_VISION_BIN": "/opt/bin/strata-vision"})
+            self.assertIn("fast_warmup", out_fw)
+            self.assertIs(cfg_fw["vision"]["fast_warmup"], True)
+
+            out_cpu_fw, cfg_cpu_fw = dry_run("--mmproj", str(mmproj_file), "--vision-cpu", "--vision-fast-warmup",
+                                             env_over={"POLYSTRATA_VISION_BIN": "/opt/bin/strata-vision"})
+            self.assertNotIn("fast_warmup", out_cpu_fw)
+            self.assertIs(cfg_cpu_fw["vision"]["gpu"], False)
+            self.assertNotIn("fast_warmup", cfg_cpu_fw["vision"])
+
+            # 4b) Relative POLYSTRATA_VISION_BIN resolves to an absolute path against caller cwd
+            caller_dir = root / "caller"
+            rel_vis = caller_dir / "rel-bin" / "strata-vision"
+            rel_vis.parent.mkdir(parents=True)
+            rel_vis.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            rel_vis.chmod(0o755)
+            proc_rel = subprocess.run(
+                ["bash", str(RUN_QWEN4_SH), "--model", str(model_file), "--cache-dir", str(cache_dir),
+                 "--dry-run", "--mode", "linger", "--mmproj", str(mmproj_file)],
+                capture_output=True, text=True, check=True,
+                env={**base_env, "POLYSTRATA_VISION_BIN": "./rel-bin/strata-vision"},
+                cwd=str(caller_dir),
+            )
+            idx_rel = proc_rel.stdout.index("Config JSON (")
+            cfg_rel = json.loads(proc_rel.stdout[proc_rel.stdout.index("\n", idx_rel) + 1:].strip())
+            self.assertTrue(os.path.isabs(cfg_rel["vision"]["exe"]), cfg_rel["vision"]["exe"])
+            self.assertEqual(Path(cfg_rel["vision"]["exe"]).resolve(), rel_vis.resolve())
+
+            # 5) Zero effect when --mmproj is omitted
+            _, cfg_no_mm = dry_run("--vision-tokens", "2048", "--vision-cpu", "--vision-fast-warmup")
+            self.assertNotIn("vision", cfg_no_mm)
+
+            # 6) Reject invalid --vision-tokens (0, negative, non-numeric)
+            for bad_val in ("0", "-1", "abc"):
+                with self.subTest(bad_vision_tokens=bad_val):
+                    proc_bad = subprocess.run(
+                        ["bash", str(RUN_QWEN4_SH), "--model", str(model_file), "--dry-run",
+                         "--mmproj", str(mmproj_file), "--vision-tokens", bad_val],
+                        capture_output=True, text=True, env=base_env,
+                    )
+                    self.assertEqual(proc_bad.returncode, 2)
+
+            # 7) Repo-checkout discovery: engine/build-vision/bin/strata-vision found when POLYSTRATA_VISION_BIN unset
+            fake_repo = root / "fake-repo"
+            (fake_repo / "terminal" / "serve").mkdir(parents=True)
+            (fake_repo / "terminal" / "serve" / "server.py").write_text("", encoding="utf-8")
+            fake_poly = fake_repo / "engine" / "build-metal" / "strata-poly"
+            fake_poly.parent.mkdir(parents=True)
+            fake_poly.write_text("#!/bin/sh\nexit 2\n", encoding="utf-8")
+            fake_poly.chmod(0o755)
+            fake_vis = fake_repo / "engine" / "build-vision" / "bin" / "strata-vision"
+            fake_vis.parent.mkdir(parents=True)
+            fake_vis.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_vis.chmod(0o755)
+
+            _, cfg_repo = dry_run("--mmproj", str(mmproj_file),
+                                  env_over={"POLYSTRATA_PKG_DIR": str(fake_repo)})
+            self.assertEqual(Path(cfg_repo["vision"]["exe"]).resolve(), fake_vis.resolve())
+
+            # 8) Non-dry-run fails early with clear guidance when VISION_EXE is missing
+            missing_vis = str(root / "missing-strata-vision")
+            proc_miss = subprocess.run(
+                ["bash", str(RUN_QWEN4_SH), "--model", str(model_file), "--cache-dir", str(cache_dir),
+                 "--mode", "linger", "--mmproj", str(mmproj_file)],
+                capture_output=True, text=True,
+                env={**base_env, "POLYSTRATA_VISION_BIN": missing_vis},
+            )
+            self.assertEqual(proc_miss.returncode, 2)
+            self.assertIn(missing_vis, proc_miss.stderr)
+            self.assertIn("POLYSTRATA_VISION_BIN", proc_miss.stderr)
+            self.assertIn("tools/packaging/build_vision_mac.sh", proc_miss.stderr)
+
 
 class _SubwordTok(ByteTokenizer):
     """Word/punctuation-level stand-in tokenizer (~3-4 chars/token) for testing realistic BPE-period

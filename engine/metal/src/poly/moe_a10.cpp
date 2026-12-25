@@ -6,6 +6,8 @@
 #include "dense_a10.hpp"
 #include "hw_topo.hpp"
 #include "launch.hpp"
+#include "moe_prof_bytes.hpp"
+#include "poly_prof.hpp"
 #include "repack.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/quant/types.hpp"
@@ -214,8 +216,8 @@ void moe_a10_group_sort_desc_raw(const int32_t* ids, int count, void* group_buf,
 
     const size_t ids_b = 4ULL * size_t(count);
     const size_t grp_b = kernels::kMmvqIdsGroupBytes;
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem, uint64_t(ids_b + grp_b), 0ULL});
+    if (__builtin_expect(metal_prof_any_active(), 0)) {
+        metal_prof_hint(gpu::metal::ProfCat::NormElem, uint64_t(ids_b + grp_b), 0ULL);
     }
     const gpu::metal::Access modes[2] = {gpu::metal::Access::R, gpu::metal::Access::W};
     const size_t sizes[2] = {ids_b, grp_b};
@@ -240,8 +242,8 @@ void moe_a10_gather_x_f16_raw(const void* x_h, const void* group_buf, void* x_gr
     const size_t x_b = size_t(n_tok) * size_t(n_embd) * 2ULL;
     const size_t grp_b = kernels::kMmvqIdsGroupBytes;
     const size_t xgrp_b = size_t(count) * size_t(n_embd) * 2ULL;
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem, uint64_t(2ULL * xgrp_b + grp_b), 0ULL});
+    if (__builtin_expect(metal_prof_any_active(), 0)) {
+        metal_prof_hint(gpu::metal::ProfCat::NormElem, uint64_t(2ULL * xgrp_b + grp_b), 0ULL);
     }
     const gpu::metal::Access modes[3] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W};
     const size_t sizes[3] = {x_b, grp_b, xgrp_b};
@@ -275,11 +277,14 @@ bool moe_a10_gu_raw(int gu_type, const void* const* table, uint64_t gate_off, ui
 
     const size_t xgrp_b = size_t(count) * size_t(n_embd) * 2ULL;
     const size_t mid_b  = size_t(count) * size_t(n_ff_exp) * 2ULL;
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        const uint64_t w_b = 2ULL * row_bytes * uint64_t(n_ff_exp) * uint64_t(count);
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode,
-                                    w_b + uint64_t(xgrp_b) + uint64_t(mid_b),
-                                    4ULL * uint64_t(count) * uint64_t(n_embd) * uint64_t(n_ff_exp)});
+    if (__builtin_expect(metal_prof_any_active(), 0)) {
+        const auto mh = prof_moe_hint();
+        const int n_tok = (mh.n_tok > 0) ? mh.n_tok : std::max(1, (count + n_used - 1) / n_used);
+        const uint64_t w_b = moe_weight_bytes_euniq(
+            2ULL * row_bytes * uint64_t(n_ff_exp), mh.n_expert, n_used, n_tok, count);
+        metal_prof_hint(gpu::metal::ProfCat::GemvDecode,
+                        w_b + uint64_t(xgrp_b) + uint64_t(mid_b),
+                        4ULL * uint64_t(count) * uint64_t(n_embd) * uint64_t(n_ff_exp));
     }
     const gpu::metal::Access modes[4] = {
         gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W};
@@ -321,11 +326,12 @@ bool moe_a10_gu_direct_raw(int gu_type, const void* const* table, uint64_t gate_
 
     const size_t x_b   = size_t(n_tok) * size_t(n_embd) * 2ULL;
     const size_t mid_b = size_t(count) * size_t(n_ff_exp) * 2ULL;
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        const uint64_t w_b = 2ULL * row_bytes * uint64_t(n_ff_exp) * uint64_t(count);
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode,
-                                    w_b + uint64_t(x_b) + uint64_t(mid_b),
-                                    4ULL * uint64_t(count) * uint64_t(n_embd) * uint64_t(n_ff_exp)});
+    if (__builtin_expect(metal_prof_any_active(), 0)) {
+        const uint64_t w_b = moe_weight_bytes_euniq(
+            2ULL * row_bytes * uint64_t(n_ff_exp), prof_n_expert_hint(), n_used, n_tok, count);
+        metal_prof_hint(gpu::metal::ProfCat::GemvDecode,
+                        w_b + uint64_t(x_b) + uint64_t(mid_b),
+                        4ULL * uint64_t(count) * uint64_t(n_embd) * uint64_t(n_ff_exp));
     }
     const gpu::metal::Access modes[4] = {
         gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W};
@@ -374,11 +380,14 @@ bool moe_a10_down_wide_raw(int d_type, const void* const* table, uint64_t down_o
 
     const size_t mid_b = size_t(count) * size_t(n_ff_exp) * 2ULL;
     const size_t out_b = size_t(count) * size_t(n_embd) * 4ULL;
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        const uint64_t w_b = row_bytes * uint64_t(n_embd) * uint64_t(count);
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode,
-                                    w_b + uint64_t(mid_b) + uint64_t(out_b),
-                                    2ULL * uint64_t(count) * uint64_t(n_ff_exp) * uint64_t(n_embd)});
+    if (__builtin_expect(metal_prof_any_active(), 0)) {
+        const auto mh = prof_moe_hint();
+        const int n_tok = (mh.n_tok > 0) ? mh.n_tok : std::max(1, (count + n_used - 1) / n_used);
+        const uint64_t w_b = moe_weight_bytes_euniq(
+            row_bytes * uint64_t(n_embd), mh.n_expert, n_used, n_tok, count);
+        metal_prof_hint(gpu::metal::ProfCat::GemvDecode,
+                        w_b + uint64_t(mid_b) + uint64_t(out_b),
+                        2ULL * uint64_t(count) * uint64_t(n_ff_exp) * uint64_t(n_embd));
     }
     const gpu::metal::Access modes[4] = {
         gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W};

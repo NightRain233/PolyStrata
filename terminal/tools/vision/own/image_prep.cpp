@@ -75,45 +75,6 @@ double bicubic(double x) {               // Pillow's a = -0.5
 
 uint8_t clip8(int v) { return v < 0 ? 0 : v > 255 ? 255 : (uint8_t) v; }
 
-// the filter coefficients of one dimension: bounds[2 i] first input pixel, bounds[2 i + 1] their count; weights in fixed point; returns the kernel size
-int precompute_weights(int in_size, int out_size, std::vector<int>& bounds, std::vector<int32_t>& weights) {
-    double filterscale, scale;
-    filterscale = scale = (double) in_size / out_size;
-    if (filterscale < 1.0) filterscale = 1.0;
-    const double support = 2.0 * filterscale;
-    const int ksize = (int) std::ceil(support) * 2 + 1;
-    std::vector<double> pre((size_t) out_size * ksize);
-    bounds.resize((size_t) out_size * 2);
-    for (int xx = 0; xx < out_size; ++xx) {
-        const double center = (xx + 0.5) * scale;
-        double ww = 0.0;
-        const double ss = 1.0 / filterscale;
-        int xmin = (int) (center - support + 0.5);
-        if (xmin < 0) xmin = 0;
-        int xmax = (int) (center + support + 0.5);
-        if (xmax > in_size) xmax = in_size;
-        xmax -= xmin;
-        int x = 0;
-        for (; x < xmax; ++x) {
-            const double w = bicubic((x + xmin - center + 0.5) * ss);
-            pre[(size_t) xx * ksize + x] = w;
-            ww += w;
-        }
-        for (x = 0; x < xmax; ++x)
-            if (ww != 0.0) pre[(size_t) xx * ksize + x] /= ww;
-        for (; x < ksize; ++x) pre[(size_t) xx * ksize + x] = 0;
-        bounds[(size_t) xx * 2 + 0] = xmin;
-        bounds[(size_t) xx * 2 + 1] = xmax;
-    }
-    weights.resize((size_t) out_size * ksize);
-    const double fxp_scale = std::ldexp(1.0, PRECISION_BITS);
-    for (size_t i = 0; i < weights.size(); ++i) {
-        const double rounded = pre[i] * fxp_scale + (pre[i] < 0 ? -0.5 : 0.5);   // Pillow: add 0.5 then truncate toward zero
-        weights[i] = (int32_t) rounded;
-    }
-    return ksize;
-}
-
 std::vector<uint8_t> resample_horizontal(const uint8_t* src, int in_nx, int in_ny, int out_nx, int ksize, const std::vector<int>& bounds,
                                          const std::vector<int32_t>& weights) {
     std::vector<uint8_t> out((size_t) out_nx * in_ny * 3);
@@ -161,13 +122,57 @@ std::vector<uint8_t> resample_vertical(const uint8_t* src, int in_nx, int out_ny
 
 }  // namespace
 
+// the filter coefficients of one dimension: bounds[2 i] first input pixel, bounds[2 i + 1] their count; weights in fixed point; returns the kernel size
+int precompute_bicubic_weights(int in_size, int out_size, std::vector<int>& bounds, std::vector<int32_t>& weights) {
+    if (in_size <= 0 || out_size <= 0) {
+        bounds.clear();
+        weights.clear();
+        return 0;
+    }
+    double filterscale, scale;
+    filterscale = scale = (double) in_size / out_size;
+    if (filterscale < 1.0) filterscale = 1.0;
+    const double support = 2.0 * filterscale;
+    const int ksize = (int) std::ceil(support) * 2 + 1;
+    std::vector<double> pre((size_t) out_size * ksize);
+    bounds.resize((size_t) out_size * 2);
+    for (int xx = 0; xx < out_size; ++xx) {
+        const double center = (xx + 0.5) * scale;
+        double ww = 0.0;
+        const double ss = 1.0 / filterscale;
+        int xmin = (int) (center - support + 0.5);
+        if (xmin < 0) xmin = 0;
+        int xmax = (int) (center + support + 0.5);
+        if (xmax > in_size) xmax = in_size;
+        xmax -= xmin;
+        int x = 0;
+        for (; x < xmax; ++x) {
+            const double w = bicubic((x + xmin - center + 0.5) * ss);
+            pre[(size_t) xx * ksize + x] = w;
+            ww += w;
+        }
+        for (x = 0; x < xmax; ++x)
+            if (ww != 0.0) pre[(size_t) xx * ksize + x] /= ww;
+        for (; x < ksize; ++x) pre[(size_t) xx * ksize + x] = 0;
+        bounds[(size_t) xx * 2 + 0] = xmin;
+        bounds[(size_t) xx * 2 + 1] = xmax;
+    }
+    weights.resize((size_t) out_size * ksize);
+    const double fxp_scale = std::ldexp(1.0, PRECISION_BITS);
+    for (size_t i = 0; i < weights.size(); ++i) {
+        const double rounded = pre[i] * fxp_scale + (pre[i] < 0 ? -0.5 : 0.5);   // Pillow: add 0.5 then truncate toward zero
+        weights[i] = (int32_t) rounded;
+    }
+    return ksize;
+}
+
 void resize_bicubic(const ImageU8& img, ImageU8& dst, int target_w, int target_h) {
     const bool need_h = target_w != img.w, need_v = target_h != img.h;
     std::vector<int> bh, bv;
     std::vector<int32_t> wh, wv;
     int kh = 0, kv = 0;
-    if (need_h) kh = precompute_weights(img.w, target_w, bh, wh);
-    if (need_v) kv = precompute_weights(img.h, target_h, bv, wv);
+    if (need_h) kh = precompute_bicubic_weights(img.w, target_w, bh, wh);
+    if (need_v) kv = precompute_bicubic_weights(img.h, target_h, bv, wv);
     std::vector<uint8_t> res;
     if (need_h && need_v) {
         auto tmp = resample_horizontal(img.rgb.data(), img.w, img.h, target_w, kh, bh, wh);

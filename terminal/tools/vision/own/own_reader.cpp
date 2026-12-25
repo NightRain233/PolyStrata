@@ -215,9 +215,12 @@ int own_reader_run(const OwnReaderOptions& o) {
 #ifdef STRATA_VIT_GPU
     if (gpu) {   // warm up at the largest picture before READY: the work buffers are taken now, not at the first real picture
         const auto w0 = clock::now();
+        const char* fw = std::getenv("STRATA_VIT_FAST_WARMUP");
+        const bool fast_warmup = o.fast_warmup || (fw && *fw && std::strcmp(fw, "0") != 0);
         ImageU8 gray;
-        gray.w = gray.h = 2048;
-        gray.rgb.assign((size_t) 2048 * 2048 * 3, 128);
+        const int side = fast_warmup ? std::max(256, geo.align() * 4) : 2048;
+        gray.w = gray.h = side;
+        gray.rgb.assign((size_t) side * (size_t) side * 3, 128);
         PreparedImage wp;
         TiledImage wt;
         std::vector<float> rows;
@@ -227,8 +230,9 @@ int own_reader_run(const OwnReaderOptions& o) {
         const bool prepared = err.empty() && (geo.minicpmv() ? prepare_tiles(gray, geo, wt, err) : prepare_image(gray, geo, o.min_tokens, o.max_tokens, wp, err));
         if (prepared && geo.minicpmv()) wp = std::move(wt.overview);
         if (prepared && encode(wp, rows, nx, ny, err))
-            std::fprintf(stderr, "strata-vision: warmed up at %d image tokens in %.1f s, %.0f MiB of GPU memory\n", nx * ny,
-                         std::chrono::duration<double>(clock::now() - w0).count(), (double) gpu->device_bytes() / 1048576.0);
+            std::fprintf(stderr, "strata-vision: warmed up at %d image tokens in %.1f s, %.0f MiB of GPU memory%s\n", nx * ny,
+                         std::chrono::duration<double>(clock::now() - w0).count(), (double) gpu->device_bytes() / 1048576.0,
+                         fast_warmup ? " (fast warmup)" : "");
         else
             return fail("the vision encoder failed its warm-up (" + err + ")", 1);
     }
@@ -239,6 +243,7 @@ int own_reader_run(const OwnReaderOptions& o) {
     strata::vision_shm::ShmRegion in_shm;
     std::unordered_map<std::string, strata::vision_shm::ShmRegion> held_handles;
 
+    std::vector<float> rows_buf;
     std::string line;
     while (std::getline(std::cin, line)) {
         while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
@@ -337,20 +342,51 @@ int own_reader_run(const OwnReaderOptions& o) {
             std::fflush(stdout);
             continue;
         }
-        if (!prepare_image(src, geo, o.min_tokens, o.max_tokens, prep, err)) { std::printf("ERR the image could not be preprocessed (%s)\n", err.c_str()); std::fflush(stdout); continue; }
-        const int n_expect = (prep.w / geo.align()) * (prep.h / geo.align());
-        // never silently produce many times the budget (I7, #3690): over the limit (a rounding margin of an eighth) the picture is refused
-        if (o.max_tokens > 0 && n_expect > o.max_tokens + o.max_tokens / 8) {
-            std::printf("ERR the picture became %d image tokens, over the limit of %d (vision.max_tokens); send a smaller picture or raise the limit\n", n_expect,
-                        o.max_tokens);
-            std::fflush(stdout);
-            continue;
-        }
-        std::vector<float> rows;
         int nx = 0, ny = 0;
-        if (std::getenv("STRATA_VIT_PROF"))
-            std::fprintf(stderr, "vit-prof: read + decode + prepare %.2f ms\n", std::chrono::duration<double, std::milli>(clock::now() - t0).count());
-        if (!encode(prep, rows, nx, ny, err)) { std::printf("ERR the vision encoder failed (%s)\n", err.c_str()); std::fflush(stdout); continue; }
+#ifdef STRATA_VIT_CUDA
+        if (gpu && gpu->supports_fast_u8()) {
+            if (src.w <= 0 || src.h <= 0 || src.rgb.size() != (size_t) src.w * src.h * 3) {
+                std::printf("ERR the image could not be preprocessed (the picture is empty)\n");
+                std::fflush(stdout);
+                continue;
+            }
+            const Size2 t = prepared_size(src.w, src.h, geo, o.min_tokens, o.max_tokens);
+            if (t.w <= 0 || t.h <= 0) {
+                std::printf("ERR the image could not be preprocessed (the picture has no usable size)\n");
+                std::fflush(stdout);
+                continue;
+            }
+            const int n_expect = (t.w / geo.align()) * (t.h / geo.align());
+            // never silently produce many times the budget (I7, #3690): over the limit (a rounding margin of an eighth) the picture is refused
+            if (o.max_tokens > 0 && n_expect > o.max_tokens + o.max_tokens / 8) {
+                std::printf("ERR the picture became %d image tokens, over the limit of %d (vision.max_tokens); send a smaller picture or raise the limit\n", n_expect,
+                            o.max_tokens);
+                std::fflush(stdout);
+                continue;
+            }
+            if (std::getenv("STRATA_VIT_PROF"))
+                std::fprintf(stderr, "vit-prof: read + decode + prepare %.2f ms\n", std::chrono::duration<double, std::milli>(clock::now() - t0).count());
+            if (!gpu->encode_u8(src, o.min_tokens, o.max_tokens, rows_buf, nx, ny, err)) {
+                std::printf("ERR the vision encoder failed (%s)\n", err.c_str());
+                std::fflush(stdout);
+                continue;
+            }
+        } else
+#endif
+        {
+            if (!prepare_image(src, geo, o.min_tokens, o.max_tokens, prep, err)) { std::printf("ERR the image could not be preprocessed (%s)\n", err.c_str()); std::fflush(stdout); continue; }
+            const int n_expect = (prep.w / geo.align()) * (prep.h / geo.align());
+            // never silently produce many times the budget (I7, #3690): over the limit (a rounding margin of an eighth) the picture is refused
+            if (o.max_tokens > 0 && n_expect > o.max_tokens + o.max_tokens / 8) {
+                std::printf("ERR the picture became %d image tokens, over the limit of %d (vision.max_tokens); send a smaller picture or raise the limit\n", n_expect,
+                            o.max_tokens);
+                std::fflush(stdout);
+                continue;
+            }
+            if (std::getenv("STRATA_VIT_PROF"))
+                std::fprintf(stderr, "vit-prof: read + decode + prepare %.2f ms\n", std::chrono::duration<double, std::milli>(clock::now() - t0).count());
+            if (!encode(prep, rows_buf, nx, ny, err)) { std::printf("ERR the vision encoder failed (%s)\n", err.c_str()); std::fflush(stdout); continue; }
+        }
         const int n = nx * ny;
         const size_t total_bytes = 20 + sizeof(float) * (size_t) geo.out_dim * (size_t) n;
         if (out_is_shm) {
@@ -363,7 +399,7 @@ int own_reader_run(const OwnReaderOptions& o) {
             const int32_t hdr[5] = {0x31455653, n, nx, ny, geo.out_dim};
             uint8_t* dst = (uint8_t*) reg.ptr;
             std::memcpy(dst, hdr, sizeof hdr);
-            std::memcpy(dst + sizeof hdr, rows.data(), total_bytes - sizeof hdr);
+            std::memcpy(dst + sizeof hdr, rows_buf.data(), total_bytes - sizeof hdr);
             reg.unmap_view();
 #if defined(_WIN32)
             held_handles[out_target] = std::move(reg);
@@ -372,7 +408,7 @@ int own_reader_run(const OwnReaderOptions& o) {
             FILE* f = std::fopen(out_target.c_str(), "wb");
             if (!f) { std::printf("ERR cannot write %s\n", out_target.c_str()); std::fflush(stdout); continue; }
             const int32_t hdr[5] = {0x31455653, n, nx, ny, geo.out_dim};
-            const bool ok = std::fwrite(hdr, sizeof hdr, 1, f) == 1 && std::fwrite(rows.data(), sizeof(float) * (size_t) geo.out_dim, (size_t) n, f) == (size_t) n;
+            const bool ok = std::fwrite(hdr, sizeof hdr, 1, f) == 1 && std::fwrite(rows_buf.data(), sizeof(float) * (size_t) geo.out_dim, (size_t) n, f) == (size_t) n;
             std::fclose(f);
             if (!ok) { std::printf("ERR short write to %s\n", out_target.c_str()); std::fflush(stdout); continue; }
         }

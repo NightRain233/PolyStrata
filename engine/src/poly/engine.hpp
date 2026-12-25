@@ -104,8 +104,9 @@ struct KvFull : std::runtime_error {
 /// so a model has one or the other rather than a choice between them.  Auto is resolved from model
 /// geometry before allocation on Metal; other backends default to fp16.  q4_0 is 4-bit block_q4_0.  fp8 is Inkling
 /// 2's: E4M3 codes and a float scale a head and row.  nvfp4 is Qwen4's native unrotated NVFP4-G16 (E2M1 4-bit values
-/// + per-16 UE4M3 scales, 576 B/cell, SM80+ CUDA).
-enum class KvFmt { kAuto = -1, kFp16 = 0, kQ8_0 = 1, kInt8 = 2, kInt8K = 3, kQ4_0 = 4, kFp8 = 5, kNvfp4 = 6 };
+/// + per-16 UE4M3 scales, 576 B/cell, SM80+ CUDA).  k8v4 is Qwen4's asymmetric KV format: K in Q8_0 (544 B/cell)
+/// and V in Q4_0 precision (288 B/cell on host/card, unpacked into flat Q8_0 layout in VRAM with zero VRAM Q4 shadow).
+enum class KvFmt { kAuto = -1, kFp16 = 0, kQ8_0 = 1, kInt8 = 2, kInt8K = 3, kQ4_0 = 4, kFp8 = 5, kNvfp4 = 6, kK8V4 = 7 };
 
 /// Recurrent rollback snapshot precision (opt-in via --snap-dtype).
 enum class SnapDtype : uint8_t { kF32 = 0, kFP16 = 1, kBF16 = 2 };
@@ -121,6 +122,7 @@ inline const char* kv_fmt_name(KvFmt fmt) noexcept {
         case KvFmt::kInt8: return "int8";
         case KvFmt::kInt8K: return "int8k";
         case KvFmt::kNvfp4: return "nvfp4";
+        case KvFmt::kK8V4: return "k8v4";
         default: return "fp16";
     }
 }
@@ -809,6 +811,15 @@ public:
     static constexpr int kMetalShortReadNoStageMaxLimit = 256;
     static int parse_metal_short_read_no_stage_max_env(const char* raw);
     static int parse_metal_scratch_sized_regrow_env(const char* raw);
+    static int parse_metal_mmq_sized_alloc_env(const char* raw);
+    struct MetalMoeMmqLayout {
+        size_t at[7] = {};
+        size_t mqx_bytes = 0;
+        size_t total = 0;
+    };
+    static MetalMoeMmqLayout compute_metal_moe_mmq_layout(int cap_rows, int n_used, int64_t n_embd,
+                                                          int64_t n_ff_exp, int64_t q_max, bool custom_moe,
+                                                          bool mixed_tiles, bool defer_mqx) noexcept;
     static int parse_metal_moe_agg_window_env(const char* raw, uint64_t total_ram_bytes);
     static int parse_metal_moe_agg_window_env(const char* raw);
     struct AggWindow {
@@ -975,6 +986,8 @@ public:
     virtual bool solo_df2_chain_tuned() const { return false; }
     /// Default dcut minimum marginal slope (fraction of one_ per extra token) when STRATA_POLY_DCUT_MIN_SLOPE is unset.
     double default_dcut_min_slope() const noexcept;
+    /// Hardware-tier auto DFlash2 cumulative confidence cutoff (same value used by `--dflash2-conf-cut auto`).
+    float auto_dflash2_conf_cut() const noexcept;
     /// Effective DFlash2 cumulative confidence cutoff (0 = off, (0, 1] = threshold).
     /// Explicit CLI (--dflash2-conf-cut) wins over STRATA_POLY_DF2_CONF_CUT; default off.
     float effective_dflash2_conf_cut() const noexcept;
@@ -2414,6 +2427,16 @@ protected:
 #if defined(STRATA_GPU_METAL)
     const void* prepare_a10_half_x(const float* x, int ni, int n);
     const void* prepare_a10_b32_half_x(const float* x, int ni, int n);
+    bool in_metal_parallel_scope() const noexcept { return metal_parallel_depth_ > 0; }
+    /// Tracks active gpu::metal::ParallelScope depth on st_ so lazy xh_main writes are forbidden inside concurrent waves.
+    struct MetalParallelScope {
+        Engine& e;
+        bool active = false;
+        explicit MetalParallelScope(Engine& eng, bool on = true);
+        ~MetalParallelScope();
+        MetalParallelScope(const MetalParallelScope&) = delete;
+        MetalParallelScope& operator=(const MetalParallelScope&) = delete;
+    };
 #endif
     /// The layer's ExpertScales for rows of the experts ids[r] (on the card), or none.
     ExpertScales expert_scales(const Layer& L, const int32_t* ids = nullptr) const;
@@ -2847,14 +2870,23 @@ protected:
     std::atomic<bool> metal_moe_mmq_deferred_{false};
     bool metal_moe_mmq_mixed_ = false;
     bool metal_moe_mmq_has_mqx_ = false;
+    bool metal_moe_mmq_custom_moe_ = false;
     std::atomic<bool> metal_moe_mmq_captured_{false};
+    std::atomic<int> metal_moe_mmq_cap_rows_{0};
     void* metal_moe_mmq_base_ = nullptr;
     size_t metal_moe_mmq_total_ = 0;
+    std::atomic<size_t> metal_moe_mmq_cur_bytes_{0};
+    size_t metal_moe_mmq_full_mqx_bytes_ = 0;
     size_t metal_moe_mmq_at_[7] = {};
+    int metal_mmq_sized_alloc_env_ = -1;
     std::mutex metal_moe_mmq_mu_;
     void dfree_tracked(void*& p);
-    void ensure_metal_moe_mmq_buffers();
-    void ensure_metal_mqx_buffer();
+    static int metal_sized_row_bucket(int need_rows, int rows) noexcept;
+    bool metal_mmq_sized_alloc_enabled() const noexcept;
+    int metal_mmq_target_rows(int need_rows) const noexcept;
+    size_t metal_moe_mmq_bytes_for_rows(int cap_rows) const noexcept;
+    void ensure_metal_moe_mmq_buffers(int min_rows = 0);
+    void ensure_metal_mqx_buffer(int min_rows = 0);
     void release_metal_moe_mmq_buffers();
     bool metal_scratch_shrink_eligible_ = false;
     bool metal_scratch_is_few_ = false;
@@ -3669,6 +3701,7 @@ protected:
     const void* a10_held_xh_ = nullptr;
     int64_t a10_held_cols_ = 0;
     int a10_held_n_ = 0;
+    int metal_parallel_depth_ = 0;
 #endif
     size_t mqx_bytes_ = 0;
     int32_t *tab_ = nullptr, *h_tab_ = nullptr;   ///< a layer's row tables, in VRAM and pinned

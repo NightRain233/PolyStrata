@@ -5,6 +5,7 @@
 #include "quantized.hpp"
 #include "hw_topo.hpp"
 #include "launch.hpp"
+#include "poly_prof.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -50,9 +51,9 @@ void launch(const char* name, const Args& input, void* stream, gpu::metal::Grid 
 }
 void element(const BasicArgs& a, void* stream) {
     if (!a.count) return;
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
         const uint64_t mult = (a.kind == 2 || a.kind == 5 || a.kind == 6) ? 12ULL : 8ULL;
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem, mult * a.count, a.count});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::NormElem, mult * a.count, a.count);
     }
     using A = gpu::metal::Access;
     A modes[4] = {A::RW, A::RW, A::RW, A::RW};
@@ -106,8 +107,8 @@ void rms_norm(const float* x, const float* w, float* y, int n, int rows, float e
     if (n <= 0 || rows <= 0) return;
     BasicArgs a{{x, w, y, nullptr}};
     a.n = n; a.stride = stride; a.eps = eps;
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem, 8ULL * uint64_t(n) * rows + 4ULL * n, 4ULL * uint64_t(n) * rows});
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::NormElem, 8ULL * uint64_t(n) * rows + 4ULL * n, 4ULL * uint64_t(n) * rows);
     }
     const gpu::metal::Access modes[3] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W};
     const size_t sizes[3] = {4ULL * size_t(n) * size_t(rows), 4ULL * size_t(n),
@@ -118,8 +119,8 @@ void layer_norm(const float* x, const float* w, const float* b, float* y, int n,
     if (n <= 0 || rows <= 0) return;
     BasicArgs a{{x, w, y, b}};
     a.n = n; a.eps = eps; a.kind = 1;
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem, 8ULL * uint64_t(n) * rows + 8ULL * n, 6ULL * uint64_t(n) * rows});
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::NormElem, 8ULL * uint64_t(n) * rows + 8ULL * n, 6ULL * uint64_t(n) * rows);
     }
     const gpu::metal::Access modes[4] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::R};
     const size_t sizes[4] = {4ULL * size_t(n) * size_t(rows), 4ULL * size_t(n), 4ULL * size_t(n) * size_t(rows), 4ULL * size_t(n)};
@@ -144,9 +145,9 @@ static void gemv(const void* w, const float* x, float* y, int ni, int no, int gr
     if (ni <= 0 || no <= 0 || rows <= 0 || group <= 0 || no % group) throw std::invalid_argument("invalid Metal GEMV shape");
     BasicArgs a{{w, x, y, nullptr}};
     a.n = ni; a.rows = no; a.stride = group; a.kind = kind;
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
         const uint64_t b = (kind ? 2ULL : 4ULL) * uint64_t(ni) * no + 4ULL * uint64_t(ni) * rows + 4ULL * uint64_t(no) * rows;
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode, b, 2ULL * uint64_t(rows) * ni * no});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::GemvDecode, b, 2ULL * uint64_t(rows) * ni * no);
     }
     const gpu::metal::Access modes[3] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W};
     const size_t sizes[3] = {(kind ? 2ULL : 4ULL) * size_t(ni) * size_t(no),
@@ -489,10 +490,10 @@ void moe_sum(const float* x,const float* w,float* acc,int n,int used,int rows,vo
         const uint64_t count4 = uint64_t(n4) * uint64_t(rows);
         BasicArgs a{{x, w, acc, nullptr}};
         a.n = n4; a.stride = used; a.count = count4;
-        if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+        if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
             const uint64_t b = 4ULL * uint64_t(n) * uint64_t(rows) * (uint64_t(used) + 2ULL)
                              + 4ULL * uint64_t(used) * uint64_t(rows);
-            gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem, b, 2ULL * uint64_t(n) * uint64_t(rows) * uint64_t(used)});
+            strata::poly::metal_prof_hint(gpu::metal::ProfCat::NormElem, b, 2ULL * uint64_t(n) * uint64_t(rows) * uint64_t(used));
         }
         const gpu::metal::Access modes[3] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::RW};
         const size_t sizes[3] = {4ULL * size_t(n) * size_t(rows) * size_t(used),
@@ -537,12 +538,12 @@ void moe_gather_add(const float* dx, const int32_t* tok_ids, const int32_t* tok_
         4ULL * size_t(n_rows),
         4ULL * size_t(acc_rows) * size_t(n_embd),
     };
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
         const uint64_t b = 4ULL * uint64_t(n_rows) * uint64_t(n_embd)
                          + 8ULL * uint64_t(n_tok) * uint64_t(n_embd)
                          + 4ULL * (2ULL * uint64_t(n_tok) + 1ULL + 2ULL * uint64_t(n_rows));
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem, b,
-                                    2ULL * uint64_t(n_rows) * uint64_t(n_embd)});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::NormElem, b,
+                                    2ULL * uint64_t(n_rows) * uint64_t(n_embd));
     }
     const uint32_t threads = 64u;
     if ((n_embd & 3) == 0 &&
@@ -593,9 +594,9 @@ void gather_half(const void* src_f16, const int32_t* row_ids, void* dst_f16,
         4ULL * size_t(n_rows),
         2ULL * size_t(n_rows) * size_t(n_embd),
     };
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
         const uint64_t b = 4ULL * uint64_t(n_rows) * uint64_t(n_embd);
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::Quantize, b, 0ULL});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::Quantize, b, 0ULL);
     }
     const uint32_t threads = 256u;
     if ((n_embd & 7) == 0 &&

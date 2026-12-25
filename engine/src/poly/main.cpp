@@ -888,6 +888,17 @@ int metal_stream_warmup_rounds() noexcept {
 #endif
 }
 
+#if defined(STRATA_GPU_METAL)
+// Metal multi-slot batched DFlash2 (step_multi) row budget cap (0 = uncapped; tier default 6 on apple9-m4-16g).
+// When `k_explicit` is true (STRATA_METAL_BATCH_DF2_K set), an unset env bypasses the implicit tier default.
+int metal_batch_df2_max_rows(bool k_explicit) noexcept {
+    return strata::poly::resolve_metal_batch_df2_max_rows(
+        std::getenv("STRATA_METAL_BATCH_DF2_MAX_ROWS"),
+        strata::poly::metal_detail::metal_tier_defaults_now().batch_df2_max_rows,
+        k_explicit);
+}
+#endif
+
 bool engine_all_cached(const Engine& engine) noexcept {
     const int tot = engine.total_experts();
     return tot == 0 || engine.cached_experts() >= tot;
@@ -6012,9 +6023,7 @@ int serve(Session& ss) {
                 const char* v = std::getenv("STRATA_METAL_BATCH_DF2_K");
                 return (v && *v) ? std::atoi(v) : -1;
             }();
-            static const int max_rows_budget = [] {
-                return strata::poly::parse_metal_batch_df2_max_rows(std::getenv("STRATA_METAL_BATCH_DF2_MAX_ROWS"));
-            }();
+            const int max_rows_budget = metal_batch_df2_max_rows(env_batch_df2_k >= 0);
             static const bool batch_df2_conf_cut_on = [] {
                 const char* v = std::getenv("STRATA_POLY_BATCH_DF2_CONF_CUT");
                 return v && std::strcmp(v, "1") == 0;
@@ -6053,7 +6062,11 @@ int serve(Session& ss) {
                     const Clock::time_point md_t0 = trace_step ? Clock::now() : Clock::time_point{};
                     try {
                         std::vector<int32_t> d_out(d_seqs.size() * (size_t) max_req_k, 0);
-                        const float batch_conf_cut = batch_df2_conf_cut_on ? engine.effective_dflash2_conf_cut() : 0.f;
+                        const float engine_conf_cut = batch_df2_conf_cut_on ? engine.effective_dflash2_conf_cut() : 0.f;
+                        const float auto_conf_cut =
+                            (batch_df2_conf_cut_on && !(engine_conf_cut > 0.f)) ? engine.auto_dflash2_conf_cut() : 0.f;
+                        const float batch_conf_cut = strata::poly::resolve_batch_df2_conf_cut(
+                            batch_df2_conf_cut_on, engine_conf_cut, auto_conf_cut);
                         std::vector<float> d_probs;
                         if (batch_conf_cut > 0.f) d_probs.assign(d_seqs.size() * (size_t) max_req_k, 0.f);
                         engine.draft_batch_slots(d_seqs.data(), d_feed.data(), (int) d_seqs.size(), max_req_k,
@@ -10878,7 +10891,7 @@ void usage() {
                  "                         the conversation grows, the expert cache having the rest until then)\n"
                  "  --kv-resident N        attention-cache cells kept resident in VRAM, streaming the rest from host\n"
                  "                         RAM (default: 0 = all of them in VRAM; with --kv-whole, fully resident)\n"
-                 "  --kv-block-cache [N]   Qwen4, --kv fp16, q8_0, q4_0 or nvfp4, CUDA or HIP: keep the attention cache in pinned RAM behind a VRAM cache of\n"
+                 "  --kv-block-cache [N]   Qwen4, --kv fp16, q8_0, q4_0, k8v4 or nvfp4, CUDA or HIP: keep the attention cache in pinned RAM behind a VRAM cache of\n"
                  "                         N 4-cell blocks a layer (a multiple of 32, default 4096; the ring is 4096 rows). A\n"
                  "                         prompt is read with the whole cache in VRAM and the cache is cut when it ends, so decode\n"
                  "                         leaves VRAM to the experts: the same bits as the same --kv format without it\n"
@@ -10916,6 +10929,7 @@ void usage() {
                  "                         different answers; qwen35moe's, kolibri1's, Flint's and Inkling 2's,\n"
                  "                         which takes it on CUDA and HIP, not Metal); q4_0 (ggml Q4_0\n"
                  "                         blocks: 4-bit KV cache, 47%% smaller Host/PCIe footprint with --kv-resident);\n"
+                 "                         k8v4 (Qwen4 on CUDA, HIP and Metal: asymmetric K=Q8_0, V=Q4_0, 832 B/cell host/card);\n"
                  "                         nvfp4 (alias fp4, Qwen4 on CUDA SM80+ and Apple Silicon Metal: native unrotated\n"
                  "                         E2M1 + UE4M3 per 16 values, 576 B/cell, ~47%% smaller KV VRAM than q8_0);\n"
                  "                         int8 / int8k (Gemma 4's:\n"
@@ -11606,8 +11620,9 @@ int main(int argc, char** argv) {
             else if (fmt == "int8k") o.kv_format = KvFmt::kInt8K;
             else if (fmt == "fp8") o.kv_format = KvFmt::kFp8;
             else if (fmt == "nvfp4" || fmt == "fp4") o.kv_format = KvFmt::kNvfp4;
+            else if (fmt == "k8v4") o.kv_format = KvFmt::kK8V4;
             else {
-                std::fprintf(stderr, "strata-poly: --kv %s: unknown format (use fp16, q8_0, q4_0, nvfp4, int8, int8k or fp8)\n",
+                std::fprintf(stderr, "strata-poly: --kv %s: unknown format (use fp16, q8_0, q4_0, k8v4, nvfp4, int8, int8k or fp8)\n",
                              fmt.c_str());
                 std::exit(2);
             }
@@ -12055,8 +12070,9 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata-poly: --kv-block-stage-above N needs --kv-block-cache\n");
             return 2;
         }
-        if (o.kv_format != KvFmt::kQ8_0 && o.kv_format != KvFmt::kQ4_0 && o.kv_format != KvFmt::kFp16 && o.kv_format != KvFmt::kNvfp4) {
-            std::fprintf(stderr, "strata-poly: --kv-block-cache needs --kv fp16, q8_0, q4_0 or nvfp4 (the other KV formats are not supported)\n");
+        if (o.kv_format != KvFmt::kQ8_0 && o.kv_format != KvFmt::kQ4_0 && o.kv_format != KvFmt::kK8V4 &&
+            o.kv_format != KvFmt::kFp16 && o.kv_format != KvFmt::kNvfp4) {
+            std::fprintf(stderr, "strata-poly: --kv-block-cache needs --kv fp16, q8_0, q4_0, k8v4 or nvfp4 (the other KV formats are not supported)\n");
             return 2;
         }
         if (o.kv_block_cache < 1024 || o.kv_block_cache % 32 != 0 || o.kv_block_cache > (1 << 20)) {

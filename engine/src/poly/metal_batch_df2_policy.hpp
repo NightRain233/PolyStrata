@@ -1,10 +1,12 @@
 // Host-only policy helpers for Metal multi-slot batched DFlash2 (step_multi path):
-//   - strict env parsing for STRATA_METAL_BATCH_DF2_MAX_ROWS
+//   - strict env parsing and tier-default resolution for STRATA_METAL_BATCH_DF2_MAX_ROWS
 //   - RO-capacity and row-budget clamping for per-slot draft depth k_batch
+//   - effective confidence-cut resolution for STRATA_POLY_BATCH_DF2_CONF_CUT
 #pragma once
 
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <cstdlib>
 
 namespace strata::poly {
@@ -22,6 +24,35 @@ inline int parse_metal_batch_df2_max_rows(const char* raw) noexcept {
     errno = saved_errno;
     if (overflow || end == raw || !end || *end != '\0' || val <= 0) return 0;
     return val > 64 ? 64 : static_cast<int>(val);
+}
+
+/// Resolves effective STRATA_METAL_BATCH_DF2_MAX_ROWS:
+/// - Explicit non-empty env always wins via parse_metal_batch_df2_max_rows() (so "0" or invalid
+///   overrides a positive tier default back to 0).
+/// - Null/empty env falls back to `tier_default` (clamped to [0, 64]), unless `k_explicit` is true
+///   (user explicitly set STRATA_METAL_BATCH_DF2_K), in which case the implicit tier default is bypassed (0).
+inline int resolve_metal_batch_df2_max_rows(const char* raw_env, int tier_default,
+                                            bool k_explicit = false) noexcept {
+    if (raw_env && *raw_env) return parse_metal_batch_df2_max_rows(raw_env);
+    if (k_explicit || tier_default <= 0) return 0;
+    return tier_default > 64 ? 64 : tier_default;
+}
+
+/// Resolves effective confidence cutoff for Metal multi-slot batched DFlash2 drafts.
+/// - When `enabled` is false (Default-OFF): strictly 0.f (no pruning).
+/// - When `enabled` is true: prefers a finite positive `engine_conf_cut` (clamped to <= 1.f);
+///   otherwise falls back to a finite positive `auto_fallback_cut` (clamped to <= 1.f),
+///   or 0.f if neither is positive and finite.
+inline float resolve_batch_df2_conf_cut(bool enabled, float engine_conf_cut,
+                                        float auto_fallback_cut) noexcept {
+    if (!enabled) return 0.f;
+    if (std::isfinite(engine_conf_cut) && engine_conf_cut > 0.f) {
+        return std::min(engine_conf_cut, 1.f);
+    }
+    if (std::isfinite(auto_fallback_cut) && auto_fallback_cut > 0.f) {
+        return std::min(auto_fallback_cut, 1.f);
+    }
+    return 0.f;
 }
 
 /// Computes the per-slot draft count k_batch for Metal multi-slot batched DFlash2 (step_multi()).

@@ -3,6 +3,7 @@
 #include "gdn_mpp_v2.hpp"
 #include "hw_topo.hpp"
 #include "launch.hpp"
+#include "poly_prof.hpp"
 #include "quantized.hpp"
 
 #include <atomic>
@@ -455,7 +456,7 @@ bool gdn_mpp_v2_dispatch(const float* qkv_src, int qkv_stride,
     const size_t out_elem_b = out_h16 ? sizeof(uint16_t) : sizeof(float);
     const size_t out_b = size_t(rows) * size_t(d_inner) * out_elem_b;
 
-    const bool prof = __builtin_expect(gpu::metal::prof_level() > 0, 0);
+    const bool prof = __builtin_expect(strata::poly::metal_prof_any_active(), 0);
     const std::string& src = metal_detail::gdn_mpp_v2_source();
 
     // Stage 0: Fused strided conv4 + SiLU + Q/K L2-norm + FP16 pack.
@@ -463,7 +464,7 @@ bool gdn_mpp_v2_dispatch(const float* qkv_src, int qkv_stride,
         const uint64_t b = uint64_t(rows) * uint64_t(conv_dim) * 4ULL + uint64_t(conv_w_b) +
                            2ULL * uint64_t(qk_b) + uint64_t(vuw_b);
         const uint64_t fl = uint64_t(rows) * (10ULL * uint64_t(conv_dim) + 4ULL * uint64_t(2 * k_heads) * 128ULL);
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GdnOther, b, fl});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::GdnOther, b, fl);
     }
     {
         const void* r0[4] = {qkv_src, conv_w, past, base};
@@ -479,7 +480,7 @@ bool gdn_mpp_v2_dispatch(const float* qkv_src, int qkv_stride,
     if (prof) {
         const uint64_t gram_fl = 4ULL * uint64_t(num_chunks) * uint64_t(k_heads) * 64ULL * 64ULL * 128ULL;
         const uint64_t wu_fl = 4ULL * uint64_t(num_chunks) * uint64_t(v_heads) * 64ULL * 64ULL * 128ULL;
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GdnScan, total_ws, gram_fl + wu_fl});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::GdnScan, total_ws, gram_fl + wu_fl);
     }
     {
         const void* rp[5] = {a_src, b_src, dt, a_vec, base};
@@ -494,7 +495,7 @@ bool gdn_mpp_v2_dispatch(const float* qkv_src, int qkv_stride,
 
     // Stage 1b: Race-free past update (disjoint resources from Stage 1 -> overlaps in Stage 1's wave, 0 extra barriers).
     if (prof) {
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::ConvMix, 2ULL * uint64_t(past_b), 0ULL});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::ConvMix, 2ULL * uint64_t(past_b), 0ULL);
     }
     {
         const void* ru[2] = {qkv_src, past};
@@ -509,7 +510,7 @@ bool gdn_mpp_v2_dispatch(const float* qkv_src, int qkv_stride,
     // Stage 2: State recurrence (V2: v_tile=32, heads*4 TGs; V3 opt-in: v_tile=16, heads*8 TGs, 4 barriers/chunk).
     if (prof) {
         const uint64_t fl = 7ULL * uint64_t(rows) * uint64_t(v_heads) * 128ULL * 128ULL;
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GdnScan, total_ws + 2ULL * state_b, fl});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::GdnScan, total_ws + 2ULL * state_b, fl);
     }
     {
         const void* rs[2] = {base, state};
@@ -529,7 +530,7 @@ bool gdn_mpp_v2_dispatch(const float* qkv_src, int qkv_stride,
     // Stage 3: Strided-z fused RMSNorm + sigmoid/silu gate epilogue.
     if (prof) {
         const uint64_t b = uint64_t(rows) * uint64_t(d_inner) * (2ULL + 4ULL + uint64_t(out_elem_b));
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GdnOther, b, 6ULL * uint64_t(rows) * uint64_t(d_inner)});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::GdnOther, b, 6ULL * uint64_t(rows) * uint64_t(d_inner));
     }
     {
         const void* ro[4] = {base, z_src, o_norm, out_ptr};
@@ -630,7 +631,7 @@ bool gdn_wy_batch_dispatch(const GdnWyBatchItem* items, int n_items,
         }
     }
 
-    const bool prof = __builtin_expect(gpu::metal::prof_level() > 0, 0);
+    const bool prof = __builtin_expect(strata::poly::metal_prof_any_active(), 0);
     const std::string& src = metal_detail::gdn_mpp_v2_source();
 
     // Stage 0: Batched fused strided conv4 + SiLU + Q/K L2-norm + FP16 pack.
@@ -638,7 +639,7 @@ bool gdn_wy_batch_dispatch(const GdnWyBatchItem* items, int n_items,
         const uint64_t b = total_rows * uint64_t(conv_dim) * 4ULL + uint64_t(conv_w_b) +
                            uint64_t(n_items) * (2ULL * uint64_t(qk_b) + uint64_t(vuw_b));
         const uint64_t fl = total_rows * (10ULL * uint64_t(conv_dim) + 4ULL * uint64_t(2 * k_heads) * 128ULL);
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GdnOther, b, fl});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::GdnOther, b, fl);
     }
     {
         const void* r0[2 * kGdnWyBatchMaxItems + 2];
@@ -666,7 +667,7 @@ bool gdn_wy_batch_dispatch(const GdnWyBatchItem* items, int n_items,
     if (prof) {
         const uint64_t gram_fl = 4ULL * uint64_t(n_items) * uint64_t(k_heads) * 64ULL * 64ULL * 128ULL;
         const uint64_t wu_fl = 4ULL * uint64_t(n_items) * uint64_t(v_heads) * 64ULL * 64ULL * 128ULL;
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GdnScan, total_ws, gram_fl + wu_fl});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::GdnScan, total_ws, gram_fl + wu_fl);
     }
     {
         const void* rp[2 * kGdnWyBatchMaxItems + 3];
@@ -687,7 +688,7 @@ bool gdn_wy_batch_dispatch(const GdnWyBatchItem* items, int n_items,
 
     // Stage 1b: Batched race-free past update (rows >= 16 >= 3, disjoint from Stage 1 resources).
     if (prof) {
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::ConvMix, 2ULL * uint64_t(n_items) * uint64_t(past_b), 0ULL});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::ConvMix, 2ULL * uint64_t(n_items) * uint64_t(past_b), 0ULL);
     }
     {
         const void* ru[2 * kGdnWyBatchMaxItems];
@@ -706,8 +707,8 @@ bool gdn_wy_batch_dispatch(const GdnWyBatchItem* items, int n_items,
     // Stage 2: Batched state recurrence (V3 or V2, FP32 or BF16 state).
     if (prof) {
         const uint64_t fl = 7ULL * total_rows * uint64_t(v_heads) * 128ULL * 128ULL;
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GdnScan,
-                                    total_ws + 2ULL * uint64_t(n_items) * uint64_t(state_b), fl});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::GdnScan,
+                                    total_ws + 2ULL * uint64_t(n_items) * uint64_t(state_b), fl);
     }
     {
         const void* rs[kGdnWyBatchMaxItems + 1];
@@ -732,7 +733,7 @@ bool gdn_wy_batch_dispatch(const GdnWyBatchItem* items, int n_items,
     // Stage 3: Batched strided-z fused RMSNorm + sigmoid/silu gate epilogue.
     if (prof) {
         const uint64_t b = total_rows * uint64_t(d_inner) * (2ULL + 4ULL + 4ULL);
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GdnOther, b, 6ULL * total_rows * uint64_t(d_inner)});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::GdnOther, b, 6ULL * total_rows * uint64_t(d_inner));
     }
     {
         const void* ro[2 * kGdnWyBatchMaxItems + 2];

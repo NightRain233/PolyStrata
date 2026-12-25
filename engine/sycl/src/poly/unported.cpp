@@ -98,6 +98,8 @@ auto strata::poly::q4_kv_store_nvfp4_at(float const*, float const*, unsigned cha
 auto strata::poly::q4_lm_head_sm120_destroy(strata::poly::Q4BitplaneHead*) -> void { strata_poly_sycl_unported("poly::q4_lm_head_sm120_destroy"); }
 auto strata::poly::q4_qsa_attend_nvfp4(float const*, unsigned char const*, unsigned char const*, int const*, int, int const*, float*, float*, unsigned long, int, int, int, int, float, int, void*) -> void { strata_poly_sycl_unported("poly::q4_qsa_attend_nvfp4"); }
 auto strata::poly::q4_qsa_attend_nvfp4_tc(bool) -> void {}
+auto strata::poly::q4_store_q4_to_q8(float const*, int8_t*, uint16_t*, int, int64_t, int, void*) -> void { strata_poly_sycl_unported("poly::q4_store_q4_to_q8"); }
+auto strata::poly::q4_store_q4_to_q8_at(float const*, int8_t*, uint16_t*, int, long long const*, int, int, void*) -> void { strata_poly_sycl_unported("poly::q4_store_q4_to_q8_at"); }
 auto strata::poly::scale_rows(float*, long, int, int, int const*, float const*, bool, void*) -> void { strata_poly_sycl_unported("poly::scale_rows"); }
 auto strata::poly::shortconv(float const*, float*, float const*, float*, int, int, void*, float*, unsigned long, unsigned int) -> void { strata_poly_sycl_unported("poly::shortconv"); }
 auto strata::poly::shortconv_seqs(float const*, strata::poly::SeqStates const&, float const*, float*, int, void*) -> void { strata_poly_sycl_unported("poly::shortconv_seqs"); }

@@ -3,6 +3,7 @@
 #include "prefill_q8_gemm.hpp"
 #include "qwen4_gr_planes_mma.hpp"
 #include "qwen4_kernels.hpp"
+#include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 
 #include <cuda_fp16.h>
@@ -626,6 +627,193 @@ void test_gr_norm_vec4_vs_scalar(std::mt19937& rng, cudaStream_t st) {
     ck(cudaFree(d_xq_ref), "f");
 }
 
+uint16_t host_f32_to_bf16_rn(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, sizeof(u));
+    if ((u & 0x7fffffffu) > 0x7f800000u) return static_cast<uint16_t>((u >> 16) | 64u);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
+}
+
+__half host_ushort_to_half(uint16_t bits) {
+    __half h{};
+    std::memcpy(&h, &bits, sizeof(bits));
+    return h;
+}
+
+void test_dequant_planes_to_bf16(std::mt19937& rng, cudaStream_t st) {
+    struct Shape {
+        int n_out;
+        int n_in;
+    };
+    const Shape shapes[] = {
+        {8192, 256},
+        {64, 32},
+        {256, 512},
+        {1, 32},
+        {37, 96},
+    };
+    const uint16_t edge_scales[] = {
+        0x0000u,  // +0.0
+        0x8000u,  // -0.0
+        0x0001u,  // +min subnormal
+        0x8001u,  // -min subnormal
+        0x3c00u,  // +1.0
+        0xbc00u,  // -1.0
+        0x3c04u,  // +1.0 + 2^-8 (exact BF16 round-to-nearest-even tie -> round down)
+        0x3c0cu,  // +1.0 + 3*2^-8 (exact BF16 round-to-nearest-even tie -> round up)
+        0x7bffu,  // +65504.0 (max finite half)
+        0xfbffu,  // -65504.0
+        0x7c00u,  // +inf
+        0xfc00u,  // -inf
+        0x7e00u,  // +qNaN
+        0xfe01u,  // -qNaN
+    };
+    const int8_t edge_codes[32] = {
+        -128, -127, -126, -65, -64, -33, -32, -17,
+        -16,  -8,   -4,   -2,  -1,   0,   1,   2,
+         3,    4,    7,    8,  15,  16,  31,  32,
+        63,   64,   95,   96, 124, 125, 126, 127,
+    };
+
+    for (const Shape& sh : shapes) {
+        const size_t total = static_cast<size_t>(sh.n_out) * static_cast<size_t>(sh.n_in);
+        const size_t bytes = prefill_q8::q8_planes_bytes(sh.n_out, sh.n_in);
+        std::vector<Q80Host> h_q80 = make_q8_0(sh.n_in, sh.n_out, rng, 0.75f);
+        const size_t n_edge = std::min(h_q80.size(), sizeof(edge_scales) / sizeof(edge_scales[0]));
+        for (size_t b = 0; b < n_edge; ++b) {
+            h_q80[b].d = host_ushort_to_half(edge_scales[b]);
+            for (int j = 0; j < 32; ++j) h_q80[b].qs[j] = edge_codes[j];
+        }
+
+        void* d_q80 = nullptr;
+        void* d_planes = nullptr;
+        uint16_t* d_ref = nullptr;
+        uint16_t* d_got = nullptr;
+        ck(cudaMalloc(&d_q80, bytes), "dq malloc q80");
+        ck(cudaMalloc(&d_planes, bytes), "dq malloc planes");
+        ck(cudaMalloc(&d_ref, total * sizeof(uint16_t)), "dq malloc ref");
+        ck(cudaMalloc(&d_got, total * sizeof(uint16_t)), "dq malloc got");
+        ck(cudaMemcpyAsync(d_q80, h_q80.data(), bytes, cudaMemcpyHostToDevice, st), "dq h2d q80");
+        prefill_q8::repack_q8_0_to_planes(d_q80, sh.n_out, sh.n_in, d_planes, st);
+
+        strata::kernels::dequant_bf16(8, d_q80, 0, sh.n_out, sh.n_in, d_ref, st);
+        if (!prefill_q8::dequant_planes_to_bf16(d_planes, sh.n_out, sh.n_in, d_got, st)) {
+            std::fprintf(stderr, "FAIL: dequant_planes_to_bf16 returned false for (%d, %d)\n", sh.n_out, sh.n_in);
+            std::exit(1);
+        }
+
+        std::vector<uint16_t> h_ref(total), h_got(total);
+        ck(cudaMemcpyAsync(h_ref.data(), d_ref, total * sizeof(uint16_t), cudaMemcpyDeviceToHost, st), "dq d2h ref");
+        ck(cudaMemcpyAsync(h_got.data(), d_got, total * sizeof(uint16_t), cudaMemcpyDeviceToHost, st), "dq d2h got");
+        ck(cudaStreamSynchronize(st), "dq sync");
+
+        for (size_t i = 0; i < total; ++i) {
+            if (h_got[i] != h_ref[i]) {
+                std::fprintf(stderr,
+                             "FAIL: dequant_planes_to_bf16 GPU parity mismatch (%d x %d) idx=%zu got=0x%04x ref=0x%04x\n",
+                             sh.n_out, sh.n_in, i, h_got[i], h_ref[i]);
+                std::exit(1);
+            }
+            const size_t blk = i >> 5;
+            const int j = static_cast<int>(i & 31u);
+            const float v = static_cast<float>(h_q80[blk].qs[j]) * __half2float(h_q80[blk].d);
+            if (!std::isnan(v)) {
+                const uint16_t cpu_bf16 = host_f32_to_bf16_rn(v);
+                if (h_got[i] != cpu_bf16) {
+                    std::fprintf(stderr,
+                                 "FAIL: dequant_planes_to_bf16 CPU parity mismatch (%d x %d) idx=%zu got=0x%04x cpu=0x%04x\n",
+                                 sh.n_out, sh.n_in, i, h_got[i], cpu_bf16);
+                    std::exit(1);
+                }
+            }
+        }
+
+        // Verify CUDA Graph capture & replay safety on the production Qwen4 w.up shape.
+        if (sh.n_out == 8192 && sh.n_in == 256) {
+            ck(cudaMemsetAsync(d_got, 0, total * sizeof(uint16_t), st), "dq graph zero");
+            ck(cudaStreamSynchronize(st), "dq graph pre-sync");
+            cudaGraph_t graph = nullptr;
+            cudaGraphExec_t exec = nullptr;
+            ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal), "dq begin capture");
+            if (!prefill_q8::dequant_planes_to_bf16(d_planes, sh.n_out, sh.n_in, d_got, st)) {
+                std::fprintf(stderr, "FAIL: dequant_planes_to_bf16 returned false during graph capture\n");
+                std::exit(1);
+            }
+            ck(cudaStreamEndCapture(st, &graph), "dq end capture");
+            ck(cudaGraphInstantiateWithFlags(&exec, graph, 0), "dq instantiate");
+            ck(cudaGraphDestroy(graph), "dq destroy graph");
+            ck(cudaGraphLaunch(exec, st), "dq launch graph");
+            ck(cudaMemcpyAsync(h_got.data(), d_got, total * sizeof(uint16_t), cudaMemcpyDeviceToHost, st),
+               "dq d2h graph");
+            ck(cudaStreamSynchronize(st), "dq sync graph");
+            ck(cudaGraphExecDestroy(exec), "dq destroy exec");
+            if (h_got != h_ref) {
+                std::fprintf(stderr, "FAIL: dequant_planes_to_bf16 graph replay mismatch\n");
+                std::exit(1);
+            }
+        }
+
+        // Verify 2B-aligned scalar fallback path and fail-closed invalid arguments on (64, 32).
+        if (sh.n_out == 64 && sh.n_in == 32) {
+            uint8_t* d_planes_pad = nullptr;
+            uint8_t* d_got_pad = nullptr;
+            ck(cudaMalloc(&d_planes_pad, bytes + 16), "dq malloc planes_pad");
+            ck(cudaMalloc(&d_got_pad, total * sizeof(uint16_t) + 16), "dq malloc got_pad");
+            ck(cudaMemcpyAsync(d_planes_pad + 2, d_planes, bytes, cudaMemcpyDeviceToDevice, st), "dq d2d +2");
+            ck(cudaMemsetAsync(d_got_pad, 0x5A, total * sizeof(uint16_t) + 16, st), "dq canary");
+            if (!prefill_q8::dequant_planes_to_bf16(d_planes_pad + 2, sh.n_out, sh.n_in, d_got_pad + 2, st)) {
+                std::fprintf(stderr, "FAIL: dequant_planes_to_bf16 2B-aligned fallback returned false\n");
+                std::exit(1);
+            }
+            ck(cudaMemcpyAsync(h_got.data(), d_got_pad + 2, total * sizeof(uint16_t), cudaMemcpyDeviceToHost, st),
+               "dq d2h +2");
+            ck(cudaStreamSynchronize(st), "dq sync +2");
+            if (h_got != h_ref) {
+                std::fprintf(stderr, "FAIL: dequant_planes_to_bf16 2B-aligned fallback mismatch\n");
+                std::exit(1);
+            }
+
+            // Fail-closed checks: every invalid call must return false without clobbering canary or raising CUDA error.
+            ck(cudaMemsetAsync(d_got_pad, 0xA5, total * sizeof(uint16_t) + 16, st), "dq fail-closed canary");
+            ck(cudaStreamSynchronize(st), "dq fail-closed pre-sync");
+            const bool any_accepted =
+                prefill_q8::dequant_planes_to_bf16(nullptr, sh.n_out, sh.n_in, d_got_pad, st) ||
+                prefill_q8::dequant_planes_to_bf16(d_planes, sh.n_out, sh.n_in, nullptr, st) ||
+                prefill_q8::dequant_planes_to_bf16(d_planes, 0, sh.n_in, d_got_pad, st) ||
+                prefill_q8::dequant_planes_to_bf16(d_planes, -1, sh.n_in, d_got_pad, st) ||
+                prefill_q8::dequant_planes_to_bf16(d_planes, sh.n_out, 0, d_got_pad, st) ||
+                prefill_q8::dequant_planes_to_bf16(d_planes, sh.n_out, -32, d_got_pad, st) ||
+                prefill_q8::dequant_planes_to_bf16(d_planes, sh.n_out, 16, d_got_pad, st) ||
+                prefill_q8::dequant_planes_to_bf16(d_planes, sh.n_out, 48, d_got_pad, st) ||
+                prefill_q8::dequant_planes_to_bf16(d_planes_pad + 1, sh.n_out, sh.n_in, d_got_pad, st) ||
+                prefill_q8::dequant_planes_to_bf16(d_planes, sh.n_out, sh.n_in, d_got_pad + 1, st);
+            if (any_accepted) {
+                std::fprintf(stderr, "FAIL: dequant_planes_to_bf16 accepted invalid argument\n");
+                std::exit(1);
+            }
+            ck(cudaGetLastError(), "dq fail-closed no sticky error");
+            std::vector<uint8_t> h_canary(total * sizeof(uint16_t) + 16);
+            ck(cudaMemcpyAsync(h_canary.data(), d_got_pad, h_canary.size(), cudaMemcpyDeviceToHost, st),
+               "dq d2h canary");
+            ck(cudaStreamSynchronize(st), "dq sync canary");
+            for (uint8_t b : h_canary) {
+                if (b != 0xA5u) {
+                    std::fprintf(stderr, "FAIL: dequant_planes_to_bf16 modified dst on invalid call\n");
+                    std::exit(1);
+                }
+            }
+            ck(cudaFree(d_planes_pad), "dq free planes_pad");
+            ck(cudaFree(d_got_pad), "dq free got_pad");
+        }
+
+        ck(cudaFree(d_q80), "dq free q80");
+        ck(cudaFree(d_planes), "dq free planes");
+        ck(cudaFree(d_ref), "dq free ref");
+        ck(cudaFree(d_got), "dq free got");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -651,8 +839,11 @@ int main() {
 
     test_gr_planes_down_up(rng, st);
     test_gr_norm_vec4_vs_scalar(rng, st);
+    test_dequant_planes_to_bf16(rng, st);
 
     ck(cudaStreamDestroy(st), "destroy stream");
-    std::printf("PASS qwen4_gr_planes_mma_test (default-OFF, R=1..129 down+up+Q8_1 parity, graph replay, vec4 gr_norm)\n");
+    std::printf(
+        "PASS qwen4_gr_planes_mma_test (default-OFF, R=1..129 down+up+Q8_1 parity, graph replay, vec4 gr_norm, "
+        "dequant_planes_to_bf16)\n");
     return 0;
 }

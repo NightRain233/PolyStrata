@@ -9,6 +9,8 @@
 #include "gr_mpp_i8.hpp"
 #include "hw_topo.hpp"
 #include "launch.hpp"
+#include "moe_prof_bytes.hpp"
+#include "poly_prof.hpp"
 #include "quantized.hpp"
 #include "repack.hpp"
 #include "strata/quant/types.hpp"
@@ -675,7 +677,7 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
     const size_t ids_b = size_t(l.n_ent) * sizeof(int32_t);
     const size_t xn_b  = size_t(n) * size_t(n_embd) * sizeof(float);
     const size_t xnh_b = size_t(n) * size_t(n_embd) * sizeof(uint16_t);
-    const bool prof = __builtin_expect(gpu::metal::prof_level() > 0, 0);
+    const bool prof = __builtin_expect(metal_prof_any_active(), 0);
 
     MoeA10PlanArgs pa{};
     pa.p[0] = ids;
@@ -775,7 +777,11 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
 
     const uint32_t gu_row = uint32_t(quant::row_bytes(gu_type, n_embd));
     const uint32_t d_row  = uint32_t(quant::row_bytes(d_type, n_ff));
-    const uint64_t est_e  = std::min<uint64_t>(uint64_t(n_expert), uint64_t(l.n_ent));
+    const double e_uniq = prof ? expected_unique_experts(n_expert, n_used, n, int(l.n_ent)) : 0.0;
+    auto scale_euniq = [&](uint64_t per_expert_bytes) noexcept -> uint64_t {
+        if (!prof || per_expert_bytes == 0 || !(e_uniq > 0.0)) return 0ULL;
+        return static_cast<uint64_t>(std::llround(double(per_expert_bytes) * e_uniq));
+    };
 
     if (mode == 3) {
         // 4. Unpadded coalesced per-row INT8 activation gather -> (xs_i8, xs_s)
@@ -793,7 +799,7 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
             if (prof) {
                 const uint64_t b = uint64_t(l.n_ent) * uint64_t(n_embd) * (from_h16 ? 3ULL : 5ULL) +
                                    uint64_t(l.n_ent) * 4ULL;
-                gpu::metal::prof_push_hint({gpu::metal::ProfCat::Quantize, b, 0ULL});
+                metal_prof_hint(gpu::metal::ProfCat::Quantize, b, 0ULL);
             }
             const void* r[5] = {meta, srt_tok, ca.p[2], x_buf, xs_s};
             const gpu::metal::Access m[5] = {gpu::metal::Access::R, gpu::metal::Access::R,
@@ -825,10 +831,10 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
             ? std::string("poly_a10_moe_dq_i8_row_dn_q6_K_n8")
             : (std::string("poly_a10_moe_dq_i8_row_dn_") + a10_moe_type_tag(d_type));
 
-        const uint64_t tot_gu_dq_b = (2ULL * uint64_t(gu_row) * uint64_t(n_ff) +
-                                      uint64_t(gu_nr) * uint64_t(n_embd) +
-                                      uint64_t(gu_nr) * 4ULL) * est_e;
-        const uint64_t tot_gu_gemm_b = uint64_t(gu_nr) * uint64_t(n_embd) * est_e +
+        const uint64_t tot_gu_dq_b = scale_euniq(2ULL * uint64_t(gu_row) * uint64_t(n_ff) +
+                                                 uint64_t(gu_nr) * uint64_t(n_embd) +
+                                                 uint64_t(gu_nr) * 4ULL);
+        const uint64_t tot_gu_gemm_b = scale_euniq(uint64_t(gu_nr) * uint64_t(n_embd)) +
                                        uint64_t(l.n_ent) * uint64_t(n_embd) +
                                        2ULL * uint64_t(l.n_ent) * uint64_t(gu_nr);
         const uint64_t tot_gu_flops = 4ULL * uint64_t(l.n_ent) * uint64_t(n_ff) * uint64_t(n_embd);
@@ -858,7 +864,7 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
             da.n_ff = uint32_t(n_ff);
             if (prof) {
                 const uint64_t b = (tot_gu_dq_b * uint64_t(e_count)) / uint64_t(n_expert);
-                gpu::metal::prof_push_hint({gpu::metal::ProfCat::Quantize, b, 0ULL});
+                metal_prof_hint(gpu::metal::ProfCat::Quantize, b, 0ULL);
             }
             const gpu::metal::Access m[4] = {
                 gpu::metal::Access::R, gpu::metal::Access::R,
@@ -892,7 +898,7 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
             if (prof) {
                 const uint64_t b  = (tot_gu_gemm_b * uint64_t(e_count)) / uint64_t(n_expert);
                 const uint64_t fl = (tot_gu_flops  * uint64_t(e_count)) / uint64_t(n_expert);
-                gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemmPrefill, b, fl});
+                metal_prof_hint(gpu::metal::ProfCat::GemmPrefill, b, fl);
             }
             const gpu::metal::Access m[7] = {
                 gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
@@ -929,7 +935,7 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
             sa.clamp_limit = clamp_limit;
             if (prof) {
                 const uint64_t b = uint64_t(l.n_ent) * (2ULL * uint64_t(gu_nr) + uint64_t(n_ff) + 4ULL);
-                gpu::metal::prof_push_hint({gpu::metal::ProfCat::Quantize, b, 0ULL});
+                metal_prof_hint(gpu::metal::ProfCat::Quantize, b, 0ULL);
             }
             const gpu::metal::Access m[4] = {
                 gpu::metal::Access::R, gpu::metal::Access::R,
@@ -940,10 +946,10 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
                                    {gx, 1u, 1u}, 256u, {sa.p, 4u, true, nullptr, m, sz}, 0, false);
         }
 
-        const uint64_t tot_dn_dq_b = (uint64_t(d_row) * uint64_t(n_embd) +
-                                      uint64_t(dn_nr) * uint64_t(n_ff) +
-                                      uint64_t(dn_nr) * 4ULL) * est_e;
-        const uint64_t tot_dn_gemm_b = uint64_t(dn_nr) * uint64_t(n_ff) * est_e +
+        const uint64_t tot_dn_dq_b = scale_euniq(uint64_t(d_row) * uint64_t(n_embd) +
+                                                 uint64_t(dn_nr) * uint64_t(n_ff) +
+                                                 uint64_t(dn_nr) * 4ULL);
+        const uint64_t tot_dn_gemm_b = scale_euniq(uint64_t(dn_nr) * uint64_t(n_ff)) +
                                        uint64_t(l.n_ent) * uint64_t(n_ff) +
                                        2ULL * uint64_t(l.n_ent) * uint64_t(dn_nr);
         const uint64_t tot_dn_flops = 2ULL * uint64_t(l.n_ent) * uint64_t(n_embd) * uint64_t(n_ff);
@@ -974,7 +980,7 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
             da.n_ff = uint32_t(n_ff);
             if (prof) {
                 const uint64_t b = (tot_dn_dq_b * uint64_t(e_count)) / uint64_t(n_expert);
-                gpu::metal::prof_push_hint({gpu::metal::ProfCat::Quantize, b, 0ULL});
+                metal_prof_hint(gpu::metal::ProfCat::Quantize, b, 0ULL);
             }
             const gpu::metal::Access m[4] = {
                 gpu::metal::Access::R, gpu::metal::Access::R,
@@ -1007,7 +1013,7 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
             if (prof) {
                 const uint64_t b  = (tot_dn_gemm_b * uint64_t(e_count)) / uint64_t(n_expert);
                 const uint64_t fl = (tot_dn_flops  * uint64_t(e_count)) / uint64_t(n_expert);
-                gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemmPrefill, b, fl});
+                metal_prof_hint(gpu::metal::ProfCat::GemmPrefill, b, fl);
             }
             const gpu::metal::Access m[7] = {
                 gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
@@ -1048,7 +1054,7 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
             if (prof) {
                 const uint64_t b = uint64_t(l.n_ent) * uint64_t(n_embd) * (from_h16 ? 3ULL : 5ULL) +
                                    uint64_t(l.n_ent) * 4ULL;
-                gpu::metal::prof_push_hint({gpu::metal::ProfCat::Quantize, b, 0ULL});
+                metal_prof_hint(gpu::metal::ProfCat::Quantize, b, 0ULL);
             }
             const void* r[5] = {meta, srt_tok, ca.p[2], x_buf, xs_s};
             const gpu::metal::Access m[5] = {gpu::metal::Access::R, gpu::metal::Access::R,
@@ -1096,10 +1102,10 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
             return std::max<uint32_t>(1u, gy);
         };
 
-        const uint64_t tot_gu_dq_b = (2ULL * uint64_t(gu_row) * uint64_t(n_ff) +
-                                      uint64_t(gu_nr) * uint64_t(n_embd) +
-                                      uint64_t(gu_nr) * 4ULL) * est_e;
-        const uint64_t tot_gu_gemm_b = uint64_t(gu_nr) * uint64_t(n_embd) * est_e +
+        const uint64_t tot_gu_dq_b = scale_euniq(2ULL * uint64_t(gu_row) * uint64_t(n_ff) +
+                                                 uint64_t(gu_nr) * uint64_t(n_embd) +
+                                                 uint64_t(gu_nr) * 4ULL);
+        const uint64_t tot_gu_gemm_b = scale_euniq(uint64_t(gu_nr) * uint64_t(n_embd)) +
                                        uint64_t(l.n_ent) * uint64_t(n_embd) +
                                        2ULL * uint64_t(l.n_ent) * uint64_t(gu_nr);
         const uint64_t tot_gu_flops = 4ULL * uint64_t(l.n_ent) * uint64_t(n_ff) * uint64_t(n_embd);
@@ -1129,7 +1135,7 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
             da.n_ff = uint32_t(n_ff);
             if (prof) {
                 const uint64_t b = (tot_gu_dq_b * uint64_t(e_count)) / uint64_t(n_expert);
-                gpu::metal::prof_push_hint({gpu::metal::ProfCat::Quantize, b, 0ULL});
+                metal_prof_hint(gpu::metal::ProfCat::Quantize, b, 0ULL);
             }
             const gpu::metal::Access m[4] = {
                 gpu::metal::Access::R, gpu::metal::Access::R,
@@ -1166,7 +1172,7 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
             if (prof) {
                 const uint64_t b  = (tot_gu_gemm_b * uint64_t(e_count)) / uint64_t(n_expert);
                 const uint64_t fl = (tot_gu_flops  * uint64_t(e_count)) / uint64_t(n_expert);
-                gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemmPrefill, b, fl});
+                metal_prof_hint(gpu::metal::ProfCat::GemmPrefill, b, fl);
             }
             const gpu::metal::Access m[7] = {
                 gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
@@ -1202,7 +1208,7 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
             sa.clamp_limit = clamp_limit;
             if (prof) {
                 const uint64_t b = uint64_t(l.n_ent) * (2ULL * uint64_t(gu_nr) + uint64_t(n_ff) + 4ULL);
-                gpu::metal::prof_push_hint({gpu::metal::ProfCat::Quantize, b, 0ULL});
+                metal_prof_hint(gpu::metal::ProfCat::Quantize, b, 0ULL);
             }
             const gpu::metal::Access m[4] = {
                 gpu::metal::Access::R, gpu::metal::Access::R,
@@ -1213,10 +1219,10 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
                                    {gx, 1u, 1u}, 256u, {sa.p, 4u, true, nullptr, m, sz}, 0, false);
         }
 
-        const uint64_t tot_dn_dq_b = (uint64_t(d_row) * uint64_t(n_embd) +
-                                      uint64_t(dn_nr) * uint64_t(n_ff) +
-                                      uint64_t(dn_nr) * 4ULL) * est_e;
-        const uint64_t tot_dn_gemm_b = uint64_t(dn_nr) * uint64_t(n_ff) * est_e +
+        const uint64_t tot_dn_dq_b = scale_euniq(uint64_t(d_row) * uint64_t(n_embd) +
+                                                 uint64_t(dn_nr) * uint64_t(n_ff) +
+                                                 uint64_t(dn_nr) * 4ULL);
+        const uint64_t tot_dn_gemm_b = scale_euniq(uint64_t(dn_nr) * uint64_t(n_ff)) +
                                        uint64_t(l.n_ent) * uint64_t(n_ff) +
                                        2ULL * uint64_t(l.n_ent) * uint64_t(dn_nr);
         const uint64_t tot_dn_flops = 2ULL * uint64_t(l.n_ent) * uint64_t(n_embd) * uint64_t(n_ff);
@@ -1247,7 +1253,7 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
             da.n_ff = uint32_t(n_ff);
             if (prof) {
                 const uint64_t b = (tot_dn_dq_b * uint64_t(e_count)) / uint64_t(n_expert);
-                gpu::metal::prof_push_hint({gpu::metal::ProfCat::Quantize, b, 0ULL});
+                metal_prof_hint(gpu::metal::ProfCat::Quantize, b, 0ULL);
             }
             const gpu::metal::Access m[4] = {
                 gpu::metal::Access::R, gpu::metal::Access::R,
@@ -1283,7 +1289,7 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
             if (prof) {
                 const uint64_t b  = (tot_dn_gemm_b * uint64_t(e_count)) / uint64_t(n_expert);
                 const uint64_t fl = (tot_dn_flops  * uint64_t(e_count)) / uint64_t(n_expert);
-                gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemmPrefill, b, fl});
+                metal_prof_hint(gpu::metal::ProfCat::GemmPrefill, b, fl);
             }
             const gpu::metal::Access m[7] = {
                 gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
@@ -1325,7 +1331,7 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
         const size_t src_b = from_h16 ? xnh_b : xn_b;
         if (prof) {
             const uint64_t b = uint64_t(l.n_ent) * uint64_t(n_embd) * (from_h16 ? 4ULL : 6ULL);
-            gpu::metal::prof_push_hint({gpu::metal::ProfCat::Quantize, b, 0ULL});
+            metal_prof_hint(gpu::metal::ProfCat::Quantize, b, 0ULL);
         }
         const void* r[4] = {meta, srt_tok, ca.p[2], x_buf};
         const gpu::metal::Access m[4] = {gpu::metal::Access::R, gpu::metal::Access::R,
@@ -1346,8 +1352,8 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
         ca.rows = uint32_t(n);
         ca.cols = uint32_t(n_embd);
         if (prof) {
-            gpu::metal::prof_push_hint({gpu::metal::ProfCat::Quantize,
-                                        uint64_t(xn_b + xnh_b), 0ULL});
+            metal_prof_hint(gpu::metal::ProfCat::Quantize,
+                            uint64_t(xn_b + xnh_b), 0ULL);
         }
         const void* r[2] = {xn, x_buf};
         const gpu::metal::Access m[2] = {gpu::metal::Access::R, gpu::metal::Access::W};
@@ -1377,11 +1383,11 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
         ma.n_ff = uint32_t(n_ff);
         ma.clamp_limit = clamp_limit;
         if (prof) {
-            const uint64_t b = 2ULL * uint64_t(gu_row) * uint64_t(n_ff) * est_e +
+            const uint64_t b = scale_euniq(2ULL * uint64_t(gu_row) * uint64_t(n_ff)) +
                                2ULL * uint64_t(l.n_ent) * uint64_t(n_embd) +
                                2ULL * uint64_t(l.n_ent) * uint64_t(n_ff);
-            gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemmPrefill, b,
-                                        4ULL * uint64_t(l.n_ent) * uint64_t(n_ff) * uint64_t(n_embd)});
+            metal_prof_hint(gpu::metal::ProfCat::GemmPrefill, b,
+                            4ULL * uint64_t(l.n_ent) * uint64_t(n_ff) * uint64_t(n_embd));
         }
         const gpu::metal::Access m[6] = {
             gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W,
@@ -1414,11 +1420,11 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
         ma.n_ff = uint32_t(n_ff);
         ma.clamp_limit = clamp_limit;
         if (prof) {
-            const uint64_t b = uint64_t(d_row) * uint64_t(n_embd) * est_e +
+            const uint64_t b = scale_euniq(uint64_t(d_row) * uint64_t(n_embd)) +
                                2ULL * uint64_t(l.n_ent) * uint64_t(n_ff) +
                                2ULL * uint64_t(l.n_ent) * uint64_t(n_embd);
-            gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemmPrefill, b,
-                                        2ULL * uint64_t(l.n_ent) * uint64_t(n_embd) * uint64_t(n_ff)});
+            metal_prof_hint(gpu::metal::ProfCat::GemmPrefill, b,
+                            2ULL * uint64_t(l.n_ent) * uint64_t(n_embd) * uint64_t(n_ff));
         }
         const gpu::metal::Access m[5] = {
             gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W,
@@ -1453,8 +1459,8 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
             const uint64_t b = 2ULL * uint64_t(l.n_ent) * uint64_t(n_embd) +
                                (add_to_out ? 8ULL : 4ULL) * uint64_t(n) * uint64_t(n_embd) +
                                8ULL * uint64_t(l.n_ent);
-            gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem, b,
-                                        2ULL * uint64_t(n_embd) * uint64_t(l.n_ent)});
+            metal_prof_hint(gpu::metal::ProfCat::NormElem, b,
+                            2ULL * uint64_t(n_embd) * uint64_t(l.n_ent));
         }
         const gpu::metal::Access m[4] = {
             gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,

@@ -12,6 +12,7 @@
 #include "vit_geometry.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -69,11 +70,29 @@ public:
     // Same contract as VitRef::encode.
     bool encode(const PreparedImage& img, std::vector<float>& rows, int& nx, int& ny, std::string& err);
 
+#ifdef STRATA_VIT_CUDA
+    // True when STRATA_VIT_CUDA_FAST=1 is active on a supported Qwen3/4 tower and RGB8 can be prepared on the GPU.
+    bool supports_fast_u8() const;
+
+    // Fused GPU bicubic resize + pad + normalise + 2x2-merge patchify + encode (opt-in STRATA_VIT_CUDA_FAST=1).
+    bool encode_u8(const ImageU8& src, int min_tokens, int max_tokens, std::vector<float>& rows, int& nx, int& ny, std::string& err);
+#endif
+
     // Bytes of device memory held now (weights + work buffers).
     size_t device_bytes() const;
 
 private:
     std::unique_ptr<VitGpuImpl> impl_;
 };
+
+#ifdef STRATA_VIT_CUDA
+// Standalone unit-test entry points for CUDA vision fast-path kernels (test_vit_cuda_fast.cu).
+bool vit_cuda_test_prep_patches(const ImageU8& src, const VitGeometry& g, int min_tokens, int max_tokens, std::vector<float>& patches_out, int& pw, int& ph,
+                                std::string& err);
+bool vit_cuda_test_fa_bq128(int N, int H, int HD, const uint16_t* q_f16, const uint16_t* k_f16, const uint16_t* v_f16, std::vector<float>& out_ref_bq64,
+                            std::vector<float>& out_bq128_f32, std::vector<uint16_t>& out_bq128_f16, bool& skipped_sm80, std::string& err);
+bool vit_cuda_test_layernorm(int rows, int D, float eps, const float* x_in, const float* y_in, const float* rbias_in, const float* w_in, const float* b_in,
+                             std::vector<float>& ln_out, std::vector<float>& res_x_out, std::vector<float>& res_ln_out, std::string& err);
+#endif
 
 }  // namespace strata_vit

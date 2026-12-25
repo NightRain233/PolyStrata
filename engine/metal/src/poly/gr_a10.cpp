@@ -4,7 +4,9 @@
 #include "dense_a10.hpp"
 #include "hw_topo.hpp"
 #include "launch.hpp"
+#include "poly_prof.hpp"
 #include "repack.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 #include "strata/quant/types.hpp"
 
 #include <algorithm>
@@ -49,6 +51,8 @@ std::atomic<int> g_override_gr_a10_down_inj_simt_k8{-1};
 std::atomic<int> g_override_gr_a10_widem{-1};
 std::atomic<int> g_override_gr_a10_sk_fuse{-1};
 std::atomic<bool> g_sk_fuse_ready_probed{false};
+std::atomic<int> g_override_gr_a10_bf16_up{-1};
+std::atomic<bool> g_bf16_up_ready_probed{false};
 
 bool gr_a10_flag_on() noexcept {
     const int ov = g_override_gr_a10.load(std::memory_order_relaxed);
@@ -151,6 +155,15 @@ bool gr_a10_sk_fuse_flag_on_impl() noexcept {
     static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_GR_A10_SK_FUSE");
     if (env >= 0) return env != 0;
     return metal_detail::metal_tier_defaults_now().gr_a10_sk_fuse;
+}
+
+bool gr_a10_bf16_up_flag_on_impl() noexcept {
+    const int ov = g_override_gr_a10_bf16_up.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool env_on = [] {
+        return metal_detail::parse_optional_bool_env("STRATA_METAL_GR_A10_BF16_UP") == 1;
+    }();
+    return env_on;
 }
 
 struct GrA10NormArgs {
@@ -704,6 +717,22 @@ bool gr_a10_sk_fuse_ready() noexcept {
     return ok;
 }
 
+bool gr_a10_bf16_up_ready() noexcept {
+    static const bool ok = [] {
+        g_bf16_up_ready_probed.store(true, std::memory_order_release);
+        try {
+            std::string err;
+            const auto& src = metal_detail::gr_a10_source();
+            auto* p_up = strata::poly::metal_detail::pipeline(
+                kLibName, src.c_str(), "poly_a10_gr_up_bf16_mpp", err, true);
+            return p_up != nullptr && gpu::metal::max_threads(p_up) >= 256u;
+        } catch (...) {
+            return false;
+        }
+    }();
+    return ok;
+}
+
 int select_down_sk(int hc_dim) noexcept {
     if ((hc_dim % (32 * 4 * 8)) == 0) return 8;
     if ((hc_dim % (32 * 4 * 4)) == 0) return 4;
@@ -722,7 +751,10 @@ bool gr_a10_base_shape_fits(int w_down_type, int w_inj_type, const void* w_inj, 
     if (hc != 4) return false;
     if (hc_lr <= 0 || hc_lr > kMaxHcLr || (hc_lr % 32) != 0) return false;
     if (n_embd < 32 || n_embd > kMaxEmbd || (n_embd % 32) != 0) return false;
-    if (w_down_type != 8 || w_up_type != 8) return false;
+    if (w_down_type != 8) return false;
+    if (w_up_type != 8) {
+        if (w_up_type != 30 || !metal_gr_a10_bf16_up_enabled()) return false;
+    }
     if (has_inject && w_inj != nullptr && w_inj_type != 8) return false;
     const int n_out = hc_lr + (has_inject ? hc : 0);
     if ((n_out + 15) / 16 > kMaxDownNTiles) return false;
@@ -802,6 +834,14 @@ bool gr_a10_sk_fuse_ready_probed() noexcept {
     return g_sk_fuse_ready_probed.load(std::memory_order_acquire);
 }
 
+bool gr_a10_bf16_up_flag_on() noexcept {
+    return gr_a10_bf16_up_flag_on_impl();
+}
+
+bool gr_a10_bf16_up_ready_probed() noexcept {
+    return g_bf16_up_ready_probed.load(std::memory_order_acquire);
+}
+
 void gr_a10_norm_write_h_raw(float* r_io, const float* block_out, const float* prev_inject,
                              const float* w_norm, void* xn_h,
                              int n_embd, int rows, float eps, void* stream) {
@@ -825,10 +865,10 @@ void gr_a10_norm_write_h_raw(float* r_io, const float* block_out, const float* p
     const size_t wn_b = 4ULL * 4ULL * size_t(n_embd);
     const size_t xn_b = 2ULL * size_t(rows) * 4ULL * size_t(n_embd);
 
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
         const uint64_t bytes = (apply ? (2ULL * r_b + bo_b + inj_b) : r_b) + wn_b + xn_b;
         const uint64_t flops = (apply ? 6ULL : 4ULL) * uint64_t(rows) * 4ULL * uint64_t(n_embd);
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem, bytes, flops});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::NormElem, bytes, flops);
     }
 
     if (apply) {
@@ -882,10 +922,10 @@ void gr_a10_moe_combine_gr_write_ss_raw(float* r_io, const float* sh_fo, const f
     const size_t ss_b = out_part_ss ? (4ULL * size_t(rows) * 4ULL * size_t(n_tiles)) : 0ULL;
     const size_t tap_b = tap_dst ? (4ULL * ((size_t(rows - 1) * size_t(tap_stride)) + size_t(n_embd))) : 0ULL;
 
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem,
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::NormElem,
                                     uint64_t(2ULL * r_b + fo_b + sg_b + d_b + w_b + inj_b + ss_b + tap_b),
-                                    uint64_t(rows) * uint64_t(n_embd) * uint64_t(2 * n_used + 16)});
+                                    uint64_t(rows) * uint64_t(n_embd) * uint64_t(2 * n_used + 16));
     }
 
     const void* ptrs[8]{};
@@ -931,10 +971,10 @@ void gr_a10_apply_norm_h_raw(const float* r_io, const float* w_norm, const float
     const size_t ss_b = 4ULL * size_t(rows) * 4ULL * size_t(n_tiles);
     const size_t xn_b = 2ULL * size_t(rows) * 4ULL * size_t(n_embd);
 
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem,
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::NormElem,
                                     uint64_t(r_b + wn_b + ss_b + xn_b),
-                                    2ULL * uint64_t(rows) * 4ULL * uint64_t(n_embd)});
+                                    2ULL * uint64_t(rows) * 4ULL * uint64_t(n_embd));
     }
 
     const void* ptrs[4] = {r_io, w_norm, part_ss, xn_h};
@@ -965,10 +1005,10 @@ void gr_a10_inj_v5_raw(bool is_k8, const void* w_inj, const void* xn_h, float* o
     const size_t w_b = size_t(rb) * size_t(hc);
     const size_t xn_b = 2ULL * size_t(rows) * size_t(hc_dim);
     const size_t inj_b = 4ULL * size_t(rows) * size_t(hc);
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode,
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::GemvDecode,
                                     uint64_t(w_b + xn_b + inj_b),
-                                    2ULL * uint64_t(rows) * uint64_t(hc) * uint64_t(hc_dim)});
+                                    2ULL * uint64_t(rows) * uint64_t(hc) * uint64_t(hc_dim));
     }
     const void* ptrs[3] = {w_inj, xn_h, out_inj};
     const gpu::metal::Access modes[3] = {
@@ -1022,10 +1062,10 @@ void dispatch_gr_down_inj_simt_k8(const char* kname, uint32_t grid_y, uint32_t t
     const size_t lo_b = 2ULL * size_t(rows) * size_t(hc_lr);
     const size_t inj_b = need_inj ? (4ULL * size_t(rows) * size_t(hc)) : 0ULL;
 
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode,
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::GemvDecode,
                                     uint64_t(w0_b + w1_b + xn_b + lo_b + inj_b),
-                                    2ULL * uint64_t(rows) * uint64_t(n_out) * uint64_t(hc_dim)});
+                                    2ULL * uint64_t(rows) * uint64_t(n_out) * uint64_t(hc_dim));
     }
 
     const void* ptrs[5]{};
@@ -1077,10 +1117,10 @@ void dispatch_gr_up_k8(const char* lib, const std::string& src, const char* knam
     const size_t out_b = 4ULL * size_t(rows) * size_t(n_embd);
     const size_t xh_b = out_xh ? (2ULL * size_t(rows) * size_t(n_embd)) : 0ULL;
 
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode,
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::GemvDecode,
                                     uint64_t(up_b + lo_b + xn_b + out_b + xh_b),
-                                    2ULL * uint64_t(rows) * uint64_t(hc_dim) * uint64_t(hc_lr)});
+                                    2ULL * uint64_t(rows) * uint64_t(hc_dim) * uint64_t(hc_lr));
     }
 
     const void* ptrs[5]{};
@@ -1210,10 +1250,10 @@ void gr_a10_sk8_fuse_raw(const void* w_down, const void* w_inj, bool has_inject,
         ad.rows = rows;
         ad.has_inj = need_inj ? 1 : 0;
 
-        if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-            gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode,
+        if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+            strata::poly::metal_prof_hint(gpu::metal::ProfCat::GemvDecode,
                                         uint64_t(w0_b + w1_b + xn_b + part_b),
-                                        2ULL * uint64_t(rows) * uint64_t(n_out) * uint64_t(hc_dim)});
+                                        2ULL * uint64_t(rows) * uint64_t(n_out) * uint64_t(hc_dim));
         }
 
         const void* ptrs[4]{};
@@ -1253,10 +1293,10 @@ void gr_a10_sk8_fuse_raw(const void* w_down, const void* w_inj, bool has_inject,
         au.hc = hc;
         au.rows = rows;
 
-        if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-            gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode,
+        if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+            strata::poly::metal_prof_hint(gpu::metal::ProfCat::GemvDecode,
                                         uint64_t(up_b + part_b + xn_b + out_b + xh_b + inj_b),
-                                        2ULL * uint64_t(rows) * uint64_t(hc_dim) * uint64_t(hc_lr)});
+                                        2ULL * uint64_t(rows) * uint64_t(hc_dim) * uint64_t(hc_lr));
         }
 
         const void* ptrs[6]{};
@@ -1278,6 +1318,59 @@ void gr_a10_sk8_fuse_raw(const void* w_down, const void* w_inj, bool has_inject,
                  {uint32_t((n_embd + 15) / 16), 1u, 1u}, 256u,
                  {ptrs, nres, true, nullptr, modes, sizes}, 0u, /*fast_math=*/true);
     }
+}
+
+void gr_a10_up_bf16_mpp_raw(const void* w_up, const void* lo_h, const void* xn_h,
+                            float* out_mixed, void* out_xh,
+                            int n_embd, int hc_lr, int rows, void* stream) {
+    if (!w_up || !lo_h || !xn_h || !out_mixed) return;
+    if (n_embd < 16 || (n_embd % 16) != 0 || hc_lr < 32 || (hc_lr % 32) != 0 ||
+        rows < 1 || rows > kMaxRows) {
+        return;
+    }
+    if ((reinterpret_cast<uintptr_t>(w_up) & 7ULL) != 0ULL) return;
+
+    const uint64_t up_row_bytes = uint64_t(hc_lr) * 2ULL;
+    const int hc_dim = 4 * n_embd;
+
+    GrA10UpArgs au{};
+    au.w_up = w_up;
+    au.lo_h = const_cast<void*>(lo_h);
+    au.xn_h = xn_h;
+    au.out_mixed = out_mixed;
+    au.out_xh = out_xh;
+    au.row_bytes = up_row_bytes;
+    au.n_embd = n_embd;
+    au.hc_lr = hc_lr;
+    au.rows = rows;
+
+    const size_t up_b = size_t(up_row_bytes) * size_t(hc_dim);
+    const size_t lo_b = 2ULL * size_t(rows) * size_t(hc_lr);
+    const size_t xn_b = 2ULL * size_t(rows) * size_t(hc_dim);
+    const size_t out_b = 4ULL * size_t(rows) * size_t(n_embd);
+    const size_t xh_b = out_xh ? (2ULL * size_t(rows) * size_t(n_embd)) : 0ULL;
+
+    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode,
+                                    uint64_t(up_b + lo_b + xn_b + out_b + xh_b),
+                                    2ULL * uint64_t(rows) * uint64_t(hc_dim) * uint64_t(hc_lr)});
+    }
+
+    const void* ptrs[5]{};
+    gpu::metal::Access modes[5]{};
+    size_t sizes[5]{};
+    size_t nres = 0;
+    ptrs[nres] = w_up;      modes[nres] = gpu::metal::Access::R; sizes[nres++] = up_b;
+    ptrs[nres] = lo_h;      modes[nres] = gpu::metal::Access::R; sizes[nres++] = lo_b;
+    ptrs[nres] = xn_h;      modes[nres] = gpu::metal::Access::R; sizes[nres++] = xn_b;
+    ptrs[nres] = out_mixed; modes[nres] = gpu::metal::Access::W; sizes[nres++] = out_b;
+    if (out_xh) {
+        ptrs[nres] = out_xh; modes[nres] = gpu::metal::Access::W; sizes[nres++] = xh_b;
+    }
+
+    dispatch(kLibName, gr_a10_source(), "poly_a10_gr_up_bf16_mpp", au, stream,
+             {uint32_t((n_embd + 15) / 16), uint32_t((rows + 15) / 16), 1u}, 256u,
+             {ptrs, nres, true, nullptr, modes, sizes}, 0u, /*fast_math=*/true);
 }
 
 }  // namespace metal_detail
@@ -1375,6 +1468,16 @@ void metal_gr_a10_set_sk_fuse_override(int v) noexcept {
     g_override_gr_a10_sk_fuse.store(v, std::memory_order_relaxed);
 }
 
+bool metal_gr_a10_bf16_up_enabled() noexcept {
+    if (!metal_gr_a10_enabled()) return false;
+    if (!gr_a10_bf16_up_flag_on_impl()) return false;
+    return gr_a10_bf16_up_ready();
+}
+
+void metal_gr_a10_set_bf16_up_override(int v) noexcept {
+    g_override_gr_a10_bf16_up.store(v, std::memory_order_relaxed);
+}
+
 bool metal_gr_simt_k8_standalone_enabled() noexcept {
     if (metal_gr_a10_enabled()) return false;
     if (!gpu::metal::optimize()) return false;
@@ -1432,11 +1535,15 @@ void warm_gr_a10_pipelines() {
     (void) warmed;
     if (gr_a10_v5_flag_on() || gr_a10_down_inj_simt_k8_flag_on_impl() ||
         gr_a10_widem_flag_on_impl() ||
+        gr_a10_bf16_up_flag_on_impl() ||
         metal_planar_pack_enabled() || metal_planar_pack_registry_active()) {
         (void) gr_a10_v5_ready();
     }
     if (gr_a10_sk_fuse_flag_on_impl()) {
         (void) gr_a10_sk_fuse_ready();
+    }
+    if (gr_a10_bf16_up_flag_on_impl()) {
+        (void) gr_a10_bf16_up_ready();
     }
     if (gr_a10_down_inj_simt_k8_flag_on_impl()) {
         (void) gr_a10_simt_k8_ready();
@@ -1508,7 +1615,8 @@ bool metal_gr_a10_read(int w_down_type, const void* w_down,
                        void** out_xh_ptr,
                        int n_embd, int hc, int hc_lr, int rows, float eps,
                        void* stream,
-                       bool use_cached_part_ss) {
+                       bool use_cached_part_ss,
+                       void* out_xq) {
     if (out_xh_ptr) *out_xh_ptr = nullptr;
     const bool a10_on = metal_gr_a10_enabled();
     const bool simt_standalone = !a10_on && metal_gr_simt_k8_standalone_enabled();
@@ -1528,6 +1636,14 @@ bool metal_gr_a10_read(int w_down_type, const void* w_down,
 
     if (apply && need_inj && eff_out_inj == prev_inject) return false;
     if (out_mixed == r_io || (apply && (out_mixed == block_out || r_io == block_out))) return false;
+    if (out_xq != nullptr &&
+        (out_xq == out_mixed || out_xq == r_io ||
+         (apply && out_xq == block_out) || (need_inj && out_xq == eff_out_inj))) {
+        return false;
+    }
+
+    const bool up_bf16 = (w_up_type == 30);
+    if (up_bf16 && (reinterpret_cast<uintptr_t>(w_up) & 7ULL) != 0ULL) return false;
 
     const int hc_dim = hc * n_embd;
     const uint64_t down_row_bytes = quant::row_bytes(8, hc_dim);
@@ -1546,9 +1662,10 @@ bool metal_gr_a10_read(int w_down_type, const void* w_down,
     if (!fmt_supported(fmt_down) || !fmt_supported(fmt_up) || (need_inj && !fmt_supported(fmt_inj))) {
         return false;
     }
+    if (up_bf16 && fmt_up != PlanarPackFormat::None) return false;
 
     const bool down_k8 = (fmt_down == PlanarPackFormat::Q8_0_K8);
-    const bool up_k8 = (fmt_up == PlanarPackFormat::Q8_0_K8);
+    const bool up_k8 = !up_bf16 && (fmt_up == PlanarPackFormat::Q8_0_K8);
     const bool inj_k8 = need_inj && (fmt_inj == PlanarPackFormat::Q8_0_K8);
     const bool any_k8 = down_k8 || up_k8 || inj_k8;
 
@@ -1564,7 +1681,7 @@ bool metal_gr_a10_read(int w_down_type, const void* w_down,
 
     if (simt_standalone) {
         if (rows > kSimtK8MaxRows || use_cached_part_ss) return false;
-        if (!down_k8 || !up_k8 || (need_inj && !inj_k8)) return false;
+        if (up_bf16 || !down_k8 || !up_k8 || (need_inj && !inj_k8)) return false;
         auto& sc = gr_simt_k8_scratch();
         if (!sc.ensure(stream) || !sc.xn_h || !sc.lo_h || !sc.out_xh) return false;
         metal_detail::gr_a10_norm_write_h_raw(
@@ -1576,6 +1693,9 @@ bool metal_gr_a10_read(int w_down_type, const void* w_down,
         metal_detail::gr_a10_up_simt_k8_raw(
             w_up, sc.lo_h, sc.xn_h, out_mixed, dst_xh, n_embd, hc_lr, rows, stream);
         if (out_xh_ptr) *out_xh_ptr = dst_xh;
+        if (out_xq != nullptr) {
+            kernels::native_quantize_q8_1(out_mixed, out_xq, n_embd, rows, stream);
+        }
         return true;
     }
 
@@ -1660,6 +1780,9 @@ bool metal_gr_a10_read(int w_down_type, const void* w_down,
             sc.xn_h, sc.down_part, out_mixed, eff_out_inj, dst_xh,
             n_embd, hc, hc_lr, rows, stream);
         if (out_xh_ptr) *out_xh_ptr = dst_xh;
+        if (out_xq != nullptr) {
+            kernels::native_quantize_q8_1(out_mixed, out_xq, n_embd, rows, stream);
+        }
         return true;
     }
 
@@ -1723,10 +1846,10 @@ bool metal_gr_a10_read(int w_down_type, const void* w_down,
             ad.sk = sk;
             ad.arrive_stride = v5_arrive_stride;
 
-            if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-                gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode,
+            if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+                strata::poly::metal_prof_hint(gpu::metal::ProfCat::GemvDecode,
                                             uint64_t(w0_b + xn_b + lo_b),
-                                            2ULL * uint64_t(rows) * uint64_t(hc_lr) * uint64_t(hc_dim)});
+                                            2ULL * uint64_t(rows) * uint64_t(hc_lr) * uint64_t(hc_dim));
             }
             const void* ptrs[5]{};
             gpu::metal::Access modes[5]{};
@@ -1769,10 +1892,10 @@ bool metal_gr_a10_read(int w_down_type, const void* w_down,
         ad.sk = sk;
         ad.arrive_stride = 1u;
 
-        if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-            gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode,
+        if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+            strata::poly::metal_prof_hint(gpu::metal::ProfCat::GemvDecode,
                                         uint64_t(w0_b + w1_b + xn_b + lo_b + inj_b),
-                                        2ULL * uint64_t(rows) * uint64_t(n_out) * uint64_t(hc_dim)});
+                                        2ULL * uint64_t(rows) * uint64_t(n_out) * uint64_t(hc_dim));
         }
         const void* ptrs[7]{};
         gpu::metal::Access modes[7]{};
@@ -1799,72 +1922,80 @@ bool metal_gr_a10_read(int w_down_type, const void* w_down,
                                {ptrs, nres, true, nullptr, modes, sizes}, 0u, /*fast_math=*/use_v3);
     }
 
-    // Kernel 3: Single-dispatch 4-stream Q8_0 / TileQ8_0_K8 up + gate-mean -> out_mixed (+ optional direct FP16 out_xh)
-    const bool use_widem_up =
-        metal_gr_a10_widem_enabled() &&
-        rows >= 9 && rows <= 16 &&
-        up_k8 &&
-        hc_lr >= 256 && (hc_lr % 256) == 0 &&
-        (reinterpret_cast<uintptr_t>(w_up) & 15ULL) == 0ULL;
-
-    const bool use_simt_k8_up =
-        metal_gr_a10_down_inj_simt_k8_enabled() &&
-        up_k8 && rows <= 8 &&
-        hc_lr >= 256 && (hc_lr % 256) == 0 &&
-        (reinterpret_cast<uintptr_t>(w_up) & 15ULL) == 0ULL;
-
-    if (use_widem_up) {
-        metal_detail::gr_a10_up_v5_k8_pipe_raw(
-            w_up, sc.lo_h, sc.xn_h, out_mixed, dst_xh, n_embd, hc_lr, rows, stream);
-    } else if (use_simt_k8_up) {
-        metal_detail::gr_a10_up_simt_k8_raw(
+    // Kernel 3: Single-dispatch 4-stream Q8_0 / TileQ8_0_K8 / BF16 up + gate-mean -> out_mixed (+ optional direct FP16 out_xh)
+    if (up_bf16) {
+        metal_detail::gr_a10_up_bf16_mpp_raw(
             w_up, sc.lo_h, sc.xn_h, out_mixed, dst_xh, n_embd, hc_lr, rows, stream);
     } else {
-        const uint64_t up_row_bytes = quant::row_bytes(8, hc_lr);
-        const size_t up_b = size_t(up_row_bytes) * size_t(hc_dim);
-        const size_t out_b = 4ULL * size_t(rows) * size_t(n_embd);
-        const size_t xh_b = out_xh_ptr ? (2ULL * size_t(rows) * size_t(n_embd)) : 0ULL;
+        const bool use_widem_up =
+            metal_gr_a10_widem_enabled() &&
+            rows >= 9 && rows <= 16 &&
+            up_k8 &&
+            hc_lr >= 256 && (hc_lr % 256) == 0 &&
+            (reinterpret_cast<uintptr_t>(w_up) & 15ULL) == 0ULL;
 
-        GrA10UpArgs au{};
-        au.w_up = w_up;
-        au.lo_h = sc.lo_h;
-        au.xn_h = sc.xn_h;
-        au.out_mixed = out_mixed;
-        au.out_xh = dst_xh;
-        au.row_bytes = up_row_bytes;
-        au.n_embd = n_embd;
-        au.hc_lr = hc_lr;
-        au.rows = rows;
+        const bool use_simt_k8_up =
+            metal_gr_a10_down_inj_simt_k8_enabled() &&
+            up_k8 && rows <= 8 &&
+            hc_lr >= 256 && (hc_lr % 256) == 0 &&
+            (reinterpret_cast<uintptr_t>(w_up) & 15ULL) == 0ULL;
 
-        if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-            gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode,
-                                        uint64_t(up_b + lo_b + xn_b + out_b + xh_b),
-                                        2ULL * uint64_t(rows) * uint64_t(hc_dim) * uint64_t(hc_lr)});
+        if (use_widem_up) {
+            metal_detail::gr_a10_up_v5_k8_pipe_raw(
+                w_up, sc.lo_h, sc.xn_h, out_mixed, dst_xh, n_embd, hc_lr, rows, stream);
+        } else if (use_simt_k8_up) {
+            metal_detail::gr_a10_up_simt_k8_raw(
+                w_up, sc.lo_h, sc.xn_h, out_mixed, dst_xh, n_embd, hc_lr, rows, stream);
+        } else {
+            const uint64_t up_row_bytes = quant::row_bytes(8, hc_lr);
+            const size_t up_b = size_t(up_row_bytes) * size_t(hc_dim);
+            const size_t out_b = 4ULL * size_t(rows) * size_t(n_embd);
+            const size_t xh_b = out_xh_ptr ? (2ULL * size_t(rows) * size_t(n_embd)) : 0ULL;
+
+            GrA10UpArgs au{};
+            au.w_up = w_up;
+            au.lo_h = sc.lo_h;
+            au.xn_h = sc.xn_h;
+            au.out_mixed = out_mixed;
+            au.out_xh = dst_xh;
+            au.row_bytes = up_row_bytes;
+            au.n_embd = n_embd;
+            au.hc_lr = hc_lr;
+            au.rows = rows;
+
+            if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+                strata::poly::metal_prof_hint(gpu::metal::ProfCat::GemvDecode,
+                                            uint64_t(up_b + lo_b + xn_b + out_b + xh_b),
+                                            2ULL * uint64_t(rows) * uint64_t(hc_dim) * uint64_t(hc_lr));
+            }
+            const void* ptrs[5]{};
+            gpu::metal::Access modes[5]{};
+            size_t sizes[5]{};
+            size_t nres = 0;
+            ptrs[nres] = w_up;      modes[nres] = gpu::metal::Access::R; sizes[nres++] = up_b;
+            ptrs[nres] = sc.lo_h;   modes[nres] = gpu::metal::Access::R; sizes[nres++] = lo_b;
+            ptrs[nres] = sc.xn_h;   modes[nres] = gpu::metal::Access::R; sizes[nres++] = xn_b;
+            ptrs[nres] = out_mixed; modes[nres] = gpu::metal::Access::W; sizes[nres++] = out_b;
+            if (dst_xh) {
+                ptrs[nres] = dst_xh; modes[nres] = gpu::metal::Access::W; sizes[nres++] = xh_b;
+            }
+            const char* up_k = use_gz2
+                                   ? (up_k8 ? "poly_a10_gr_up_v5_q8_k8_gz2" : "poly_a10_gr_up_v5_q8_0_gz2")
+                                   : (use_v5
+                                          ? (up_k8 ? "poly_a10_gr_up_v5_q8_k8" : "poly_a10_gr_up_v5_q8_0")
+                                          : (use_v3 ? "poly_a10_gr_up_v3a_q8_0" : "poly_a10_gr_up_q8_0"));
+            const uint32_t up_threads = (use_v5 || use_v3) ? 256u : 128u;
+            const uint32_t up_gz = use_gz2 ? 2u : 1u;
+            metal_detail::dispatch(kLibName, metal_detail::gr_a10_source(), up_k, au, stream,
+                                   {uint32_t((n_embd + 15) / 16), 1u, up_gz}, up_threads,
+                                   {ptrs, nres, true, nullptr, modes, sizes}, 0u, /*fast_math=*/(use_v5 || use_v3));
         }
-        const void* ptrs[5]{};
-        gpu::metal::Access modes[5]{};
-        size_t sizes[5]{};
-        size_t nres = 0;
-        ptrs[nres] = w_up;      modes[nres] = gpu::metal::Access::R; sizes[nres++] = up_b;
-        ptrs[nres] = sc.lo_h;   modes[nres] = gpu::metal::Access::R; sizes[nres++] = lo_b;
-        ptrs[nres] = sc.xn_h;   modes[nres] = gpu::metal::Access::R; sizes[nres++] = xn_b;
-        ptrs[nres] = out_mixed; modes[nres] = gpu::metal::Access::W; sizes[nres++] = out_b;
-        if (dst_xh) {
-            ptrs[nres] = dst_xh; modes[nres] = gpu::metal::Access::W; sizes[nres++] = xh_b;
-        }
-        const char* up_k = use_gz2
-                               ? (up_k8 ? "poly_a10_gr_up_v5_q8_k8_gz2" : "poly_a10_gr_up_v5_q8_0_gz2")
-                               : (use_v5
-                                      ? (up_k8 ? "poly_a10_gr_up_v5_q8_k8" : "poly_a10_gr_up_v5_q8_0")
-                                      : (use_v3 ? "poly_a10_gr_up_v3a_q8_0" : "poly_a10_gr_up_q8_0"));
-        const uint32_t up_threads = (use_v5 || use_v3) ? 256u : 128u;
-        const uint32_t up_gz = use_gz2 ? 2u : 1u;
-        metal_detail::dispatch(kLibName, metal_detail::gr_a10_source(), up_k, au, stream,
-                               {uint32_t((n_embd + 15) / 16), 1u, up_gz}, up_threads,
-                               {ptrs, nres, true, nullptr, modes, sizes}, 0u, /*fast_math=*/(use_v5 || use_v3));
     }
 
     if (out_xh_ptr) *out_xh_ptr = dst_xh;
+    if (out_xq != nullptr) {
+        kernels::native_quantize_q8_1(out_mixed, out_xq, n_embd, rows, stream);
+    }
     return true;
 }
 

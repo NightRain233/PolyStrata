@@ -50,6 +50,8 @@ struct ResetOverrides {
     ~ResetOverrides() {
         p::metal_df2_batch_a10_mpp_set_override(-1);
         p::metal_df2_batch_m32_nosk_set_override(-1);
+        p::metal_df2_attn_1pass_set_override(-1);
+        p::metal_df2_ring_cow_set_override(-1);
         p::metal_df2_large_m_set_override(-1);
         p::metal_df2_large_m_tile_set_override(0);
         md::set_hw_topo_override_for_test(nullptr);
@@ -138,17 +140,53 @@ int test_policy_and_guards(g::Stream s, bool is_a10_m4) {
         expect(!p::metal_df2_large_m_enabled(), "DF2_LARGE_M autotune=0 must roll back to OFF");
         md::set_metal_autotune_override_for_test(-1);
     }
+    if (!std::getenv("STRATA_METAL_DF2_ATTN_1PASS")) {
+        expect(!p::metal_df2_attn_1pass_enabled(), "DF2_ATTN_1PASS must default OFF");
+    }
+    if (!std::getenv("STRATA_METAL_DF2_RING_COW")) {
+        expect(!p::metal_df2_ring_cow_enabled(), "DF2_RING_COW must default OFF");
+    }
+
+    // Adaptive chunk selection boundaries
+    expect(p::metal_df2_attn_adapt_chunks(1) == 33, "adapt_chunks(1) == 33");
+    expect(p::metal_df2_attn_adapt_chunks(11) == 33, "adapt_chunks(11) == 33");
+    expect(p::metal_df2_attn_adapt_chunks(12) == 4, "adapt_chunks(12) == 4");
+    expect(p::metal_df2_attn_adapt_chunks(16) == 4, "adapt_chunks(16) == 4");
+    expect(p::metal_df2_attn_adapt_chunks(31) == 4, "adapt_chunks(31) == 4");
+    expect(p::metal_df2_attn_adapt_chunks(32) == 1, "adapt_chunks(32) == 1");
+    expect(p::metal_df2_attn_adapt_chunks(64) == 1, "adapt_chunks(64) == 1");
 
     // optimize()==false must keep all disabled even with overrides
     p::metal_df2_batch_a10_mpp_set_override(1);
     p::metal_df2_batch_m32_nosk_set_override(1);
+    p::metal_df2_attn_1pass_set_override(1);
+    p::metal_df2_ring_cow_set_override(1);
     p::metal_df2_large_m_set_override(1);
     g::metal::set_optimize(false);
     expect(!p::metal_df2_batch_a10_mpp_enabled(), "optimize=false must disable DF2_BATCH_A10_MPP");
     expect(!p::metal_df2_batch_m32_nosk_enabled(), "optimize=false must disable m32_nosk");
+    expect(!p::metal_df2_attn_1pass_enabled(), "optimize=false must disable DF2_ATTN_1PASS");
+    expect(!p::metal_df2_ring_cow_enabled(), "optimize=false must disable DF2_RING_COW");
     expect(!p::metal_df2_large_m_enabled(), "optimize=false must disable DF2_LARGE_M");
     g::metal::set_optimize(true);
+    p::metal_df2_attn_1pass_set_override(-1);
+    p::metal_df2_ring_cow_set_override(-1);
     p::metal_df2_large_m_set_override(-1);
+
+    // Non-Apple10 fail-closed check via hw_topo override (even with override=1)
+    {
+        md::MetalHwTopo fake_a9 = md::hw_topo();
+        fake_a9.is_apple10 = false;
+        fake_a9.host_ram_bytes = uint64_t(256) << 30;
+        md::set_hw_topo_override_for_test(&fake_a9);
+        p::metal_df2_attn_1pass_set_override(1);
+        p::metal_df2_ring_cow_set_override(1);
+        expect(!p::metal_df2_attn_1pass_enabled(), "Apple9 must fail closed on DF2_ATTN_1PASS=1");
+        expect(!p::metal_df2_ring_cow_enabled(), "Apple9 must fail closed on DF2_RING_COW=1");
+        md::set_hw_topo_override_for_test(nullptr);
+        p::metal_df2_attn_1pass_set_override(-1);
+        p::metal_df2_ring_cow_set_override(-1);
+    }
 
     // RAM-tier gate check: < 96 GiB Apple10 and Apple9 must fail closed on DF2_LARGE_M even with override=1
     {
@@ -239,17 +277,104 @@ int test_policy_and_guards(g::Stream s, bool is_a10_m4) {
     check_reject([](auto& a) { a.s_off = -1; }, "s_off<0 must fail");
     check_reject([](auto& a) { a.ep_off = -1; }, "ep_off<0 must fail");
 
+    // Guard rejections for adaptive 1-pass / CoW attention
+    p::Df2BatchAttnAdaptArgs abase{};
+    abase.q = d_dummy.ptr;
+    abase.kblk = d_dummy.ptr;
+    abase.vblk = d_dummy.ptr;
+    abase.meta = d_dummy.ptr;
+    abase.part = d_dummy.ptr;
+    abase.spec_k = d_dummy.ptr;
+    abase.spec_v = d_dummy.ptr;
+    abase.ao_out = d_dummy.ptr;
+    for (int r = 0; r < 64; ++r) {
+        abase.kring[r] = d_dummy.ptr;
+        abase.vring[r] = d_dummy.ptr;
+        abase.tag[r] = d_dummy.ptr;
+        abase.pfx_kring[r] = d_dummy.ptr;
+        abase.pfx_vring[r] = d_dummy.ptr;
+        abase.pfx_tag[r] = d_dummy.ptr;
+        abase.pfx_s[r] = 16;
+        abase.pfx_epoch[r] = 1;
+    }
+    abase.ring_slots = 256;
+    abase.window = 0;
+    abase.n_heads = 16;
+    abase.n_kv = 2;
+    abase.q_tiles = 2;
+    abase.n_blk = 8;
+    abase.is_causal = 1;
+    abase.n_spec = 0;
+    abase.n_reqs = 16;
+    abase.meta_stride = 4;
+    abase.s_off = 1;
+    abase.ep_off = 2;
+    abase.pfx_s_off = -1;
+    abase.n_chunks = 4;
+
+    p::metal_df2_attn_1pass_set_override(0);
+    p::metal_df2_ring_cow_set_override(0);
+    expect(!p::metal_df2_batch_attn_adapt_try(abase, 256, false, s), "adapt disabled must reject non-CoW");
+    expect(!p::metal_df2_batch_attn_adapt_try(abase, 256, true, s), "adapt disabled must reject CoW");
+
+    p::metal_df2_attn_1pass_set_override(0);
+    p::metal_df2_ring_cow_set_override(1);
+    expect(!p::metal_df2_batch_attn_adapt_try(abase, 256, false, s), "COW=1 1PASS=0 must reject non-CoW");
+    expect(!p::metal_df2_batch_attn_adapt_try(abase, 256, true, s), "COW=1 1PASS=0 must reject n_chunks=4");
+
+    p::metal_df2_attn_1pass_set_override(1);
+    p::metal_df2_ring_cow_set_override(1);
+    auto check_adapt_reject = [&](auto mutator, bool use_cow, const char* msg) {
+        p::Df2BatchAttnAdaptArgs a = abase;
+        mutator(a);
+        expect(!p::metal_df2_batch_attn_adapt_try(a, 256, use_cow, s), msg);
+    };
+    check_adapt_reject([](auto& a) { a.n_reqs = 0; }, false, "adapt n_reqs=0 must fail");
+    check_adapt_reject([](auto& a) { a.n_reqs = 65; }, false, "adapt n_reqs=65 must fail");
+    check_adapt_reject([](auto& a) { a.n_blk = 4; }, false, "adapt n_blk!=8 must fail");
+    check_adapt_reject([](auto& a) { a.ao_out = nullptr; }, false, "adapt no outputs must fail");
+    check_adapt_reject([](auto& a) { a.ao_out = nullptr; a.xq_out = a.part; a.xd_out = nullptr; }, false,
+                       "adapt xq_out without xd_out must fail");
+    check_adapt_reject([](auto& a) { a.n_chunks = 4; a.part = nullptr; }, false, "adapt n_chunks=4 null part must fail");
+    check_adapt_reject([](auto& a) { a.n_chunks = 34; }, false, "adapt n_chunks>33 must fail");
+    check_adapt_reject([](auto& a) { a.n_chunks = -1; }, false, "adapt n_chunks<0 must fail");
+    check_adapt_reject([](auto& a) { a.kring[0] = nullptr; }, false, "adapt non-CoW half-null kring must fail");
+    check_adapt_reject([](auto& a) { a.kring[0] = nullptr; a.vring[0] = nullptr; }, false,
+                       "adapt non-CoW null priv ring must fail");
+    check_adapt_reject([](auto& a) { a.pfx_kring[0] = nullptr; }, true, "adapt CoW half-null pfx_kring must fail");
+    check_adapt_reject([](auto& a) { a.kring[0] = nullptr; a.vring[0] = nullptr; a.pfx_kring[0] = nullptr; a.pfx_vring[0] = nullptr; },
+                       true, "adapt CoW both priv and pfx null must fail");
+    p::metal_df2_attn_1pass_set_override(-1);
+    p::metal_df2_ring_cow_set_override(-1);
+
     if (!is_a10_m4) {
         p::metal_df2_batch_a10_mpp_set_override(1);
         p::metal_df2_batch_m32_nosk_set_override(1);
+        p::metal_df2_attn_1pass_set_override(1);
+        p::metal_df2_ring_cow_set_override(1);
         p::metal_df2_large_m_set_override(1);
         expect(!p::metal_df2_batch_attn_mpp_ready(), "non-Apple10/non-M4: ready() must remain false");
         expect(!p::metal_df2_batch_a10_mpp_enabled(), "non-Apple10/non-M4: enabled() must remain false with override=1");
         expect(!p::metal_df2_batch_m32_nosk_enabled(), "non-Apple10/non-M4: m32_nosk must remain false with override=1");
         expect(!p::metal_df2_batch_attn_mpp_try(base, s, {}), "non-Apple10/non-M4: try() must return false");
+        expect(!p::metal_df2_batch_attn_adapt_ready(), "non-Apple10/non-M4: adapt_ready() must remain false");
+        expect(!p::metal_df2_attn_1pass_enabled(), "non-Apple10/non-M4: 1pass must remain false with override=1");
+        expect(!p::metal_df2_ring_cow_enabled(), "non-Apple10/non-M4: ring_cow must remain false with override=1");
+        expect(!p::metal_df2_batch_attn_adapt_try(abase, 256, false, s), "non-Apple10/non-M4: adapt_try() must return false");
         expect(!p::metal_df2_large_m_ready(), "non-Apple10/non-M4: large_m_ready() must remain false");
         expect(!p::metal_df2_large_m_enabled(), "non-Apple10/non-M4: large_m_enabled() must remain false");
     } else {
+        p::metal_df2_attn_1pass_set_override(1);
+        p::metal_df2_ring_cow_set_override(1);
+        expect(p::metal_df2_batch_attn_adapt_ready(), "Apple10 M4: adapt_ready() must succeed");
+        expect(p::metal_df2_attn_1pass_enabled(), "Apple10 M4: 1pass override=1 must enable");
+        expect(p::metal_df2_ring_cow_enabled(), "Apple10 M4: ring_cow override=1 must enable");
+        p::metal_df2_attn_1pass_set_override(2);
+        p::metal_df2_ring_cow_set_override(2);
+        expect(!p::metal_df2_attn_1pass_enabled(), "Apple10 M4: invalid override=2 must disable 1pass");
+        expect(!p::metal_df2_ring_cow_enabled(), "Apple10 M4: invalid override=2 must disable ring_cow");
+        p::metal_df2_attn_1pass_set_override(-1);
+        p::metal_df2_ring_cow_set_override(-1);
         p::metal_df2_batch_a10_mpp_set_override(1);
         p::metal_df2_batch_m32_nosk_set_override(-1);
         expect(p::metal_df2_batch_attn_mpp_ready(), "Apple10 M4: ready() must succeed");
@@ -2335,17 +2460,20 @@ int test_drafter_graph_invalidation(std::mt19937& rng) {
         int mpp_ov;
         int nosk_ov;
         int lm_ov;
+        int one_pass_ov;
+        int cow_ov;
         bool opt_on;
     };
     const ModeStep steps[] = {
-        {"base_off",      0, 0, 0, true},
-        {"both_on",       1, 1, 0, true},
-        {"large_m_on",    1, 1, 1, true},
-        {"attn_only",     1, 0, 0, true},
-        {"nosk_only",     0, 1, 0, true},
-        {"opt_false",     1, 1, 1, false},
-        {"opt_restored",  1, 1, 1, true},
-        {"return_off",    0, 0, 0, true},
+        {"base_off",      0, 0, 0, 0, 0, true},
+        {"both_on",       1, 1, 0, 0, 0, true},
+        {"1pass_cow_on",  1, 1, 0, 1, 1, true},
+        {"large_m_on",    1, 1, 1, 1, 1, true},
+        {"attn_only",     1, 0, 0, 1, 0, true},
+        {"nosk_only",     0, 1, 0, 0, 1, true},
+        {"opt_false",     1, 1, 1, 1, 1, false},
+        {"opt_restored",  1, 1, 1, 1, 1, true},
+        {"return_off",    0, 0, 0, 0, 0, true},
     };
 
     const auto& topo = md::hw_topo();
@@ -2364,6 +2492,8 @@ int test_drafter_graph_invalidation(std::mt19937& rng) {
         p::metal_df2_batch_a10_mpp_set_override(st.mpp_ov);
         p::metal_df2_batch_m32_nosk_set_override(st.nosk_ov);
         p::metal_df2_large_m_set_override(st.lm_ov);
+        p::metal_df2_attn_1pass_set_override(st.one_pass_ov);
+        p::metal_df2_ring_cow_set_override(st.cow_ov);
 
         d.reset();
         if (!d.context(d_taps_ctx.as(), n_ctx, 0, err)) {
@@ -2478,10 +2608,1127 @@ int test_drafter_graph_invalidation(std::mt19937& rng) {
         check_vec(b_p, base_batch_p, "draft_batch");
     }
 
-    std::printf("test_drafter_graph_invalidation (8 mode toggles x solo/slots/batch8): %s "
+    std::printf("test_drafter_graph_invalidation (9 mode toggles x solo/slots/batch8): %s "
                 "(worst_diff=%.3e lm_vram_delta=%lld B release_delta=%lld B)\n",
                 bad ? "FAIL" : "OK", worst_diff,
                 static_cast<long long>(lm_vram_delta), static_cast<long long>(lm_release_delta));
+    return bad;
+}
+
+// ============================================================================
+// Helper: FP64 CPU reference for one request (with optional n_spec)
+// ============================================================================
+
+void cpu_ref_single_req_attn(
+    const std::vector<float>& q,
+    const std::vector<uint16_t>& kring,
+    const std::vector<uint16_t>& vring,
+    const std::vector<int64_t>& tag,
+    const std::vector<float>& kblk, const std::vector<float>& vblk,
+    const std::vector<float>& spec_k, const std::vector<float>& spec_v,
+    int req, int s, int ep_val, int ring_slots, int window, int n_heads, int n_kv,
+    int n_blk, int is_causal, int n_spec_arg,
+    std::vector<float>& ao_req_out) {
+    const int gqa = n_heads / n_kv;
+    const int lo = (window > 0 && s - (window - 1) > 0) ? (s - (window - 1)) : 0;
+    const int nprev = s - lo;
+    const int n_spec = (req == 0) ? n_spec_arg : 0;
+    const int s_real = s - n_spec;
+    const int nctx = (s_real > lo) ? (s_real - lo) : 0;
+    const int nkeys = nprev + n_blk;
+    const int64_t ep = int64_t(ep_val) << 32;
+    const double scale = 1.0 / std::sqrt(double(kHd));
+
+    ao_req_out.assign(size_t(n_blk) * size_t(n_heads * kHd), 0.0f);
+    for (int kvh = 0; kvh < n_kv; ++kvh) {
+        for (int row = 0; row < n_blk; ++row) {
+            const int win_min_p = (window > 0) ? (s + row - window) : -1;
+            for (int g = 0; g < gqa; ++g) {
+                const int qh = kvh * gqa + g;
+                const size_t q_off = (size_t(req * n_blk + row) * size_t(n_heads) + size_t(qh)) * size_t(kHd);
+                double m = -std::numeric_limits<double>::infinity();
+                double l = 0.0;
+                double o[kHd]{};
+
+                for (int k = 0; k < nkeys; ++k) {
+                    double kv[kHd];
+                    double vv[kHd];
+                    if (k < nctx) {
+                        const int p = lo + k;
+                        if (window > 0 && p <= win_min_p) continue;
+                        const int slot = p % ring_slots;
+                        if (!tag.empty() && tag[size_t(slot)] != (ep | int64_t(p))) continue;
+                        const size_t off = (size_t(kvh) * size_t(ring_slots) + size_t(slot)) * size_t(kHd);
+                        for (int d = 0; d < kHd; ++d) {
+                            kv[d] = double(ggml_fp16_to_fp32(kring[off + size_t(d)]));
+                            vv[d] = double(ggml_fp16_to_fp32(vring[off + size_t(d)]));
+                        }
+                    } else if (k < nprev) {
+                        const int p = lo + k;
+                        if (window > 0 && p <= win_min_p) continue;
+                        const int spec_idx = p - s_real;
+                        const size_t off = (size_t(spec_idx) * size_t(n_kv) + size_t(kvh)) * size_t(kHd);
+                        for (int d = 0; d < kHd; ++d) {
+                            kv[d] = double(std::clamp(spec_k[off + size_t(d)], -65504.0f, 65504.0f));
+                            vv[d] = double(std::clamp(spec_v[off + size_t(d)], -65504.0f, 65504.0f));
+                        }
+                    } else {
+                        if (is_causal && k > nprev + row) continue;
+                        const int blk_idx = k - nprev;
+                        const size_t off = (size_t(req * n_blk + blk_idx) * size_t(n_kv) + size_t(kvh)) * size_t(kHd);
+                        for (int d = 0; d < kHd; ++d) {
+                            kv[d] = double(std::clamp(kblk[off + size_t(d)], -65504.0f, 65504.0f));
+                            vv[d] = double(std::clamp(vblk[off + size_t(d)], -65504.0f, 65504.0f));
+                        }
+                    }
+                    double sc = 0.0;
+                    for (int d = 0; d < kHd; ++d) {
+                        sc += double(std::clamp(float(double(q[q_off + size_t(d)]) * scale), -65504.0f, 65504.0f)) * kv[d];
+                    }
+                    const double mn = std::max(m, sc);
+                    const double corr = (m == -std::numeric_limits<double>::infinity()) ? 0.0 : std::exp(m - mn);
+                    const double pr = std::exp(sc - mn);
+                    l = l * corr + pr;
+                    m = mn;
+                    for (int d = 0; d < kHd; ++d) o[d] = o[d] * corr + pr * vv[d];
+                }
+
+                const size_t ao_off = (size_t(row) * size_t(n_heads) + size_t(qh)) * size_t(kHd);
+                for (int d = 0; d < kHd; ++d) {
+                    ao_req_out[ao_off + size_t(d)] = (l > 0.0) ? float(o[d] / l) : 0.0f;
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Test 6: Adaptive 1-Pass (n_reqs in {32, 64}) & 4-Chunk (n_reqs in {12, 16, 24})
+//         DF2 Batch FlashAttention Parity vs 33-Chunk + Merge (and FP64 CPU for n_spec=4)
+// ============================================================================
+
+int test_attn_adapt_1pass_and_4chunk_parity(g::Stream s, std::mt19937& rng) {
+    int bad = 0;
+    ResetOverrides guard;
+
+    const int ring_slots = 2064, window = 2048, n_heads = 16, n_kv = 2, B = 8;
+    const int gqa = n_heads / n_kv;
+    const int q_tiles = gqa / 4;
+    const int n_tiles = n_kv * q_tiles;
+    const int HQ = n_heads * kHd;
+    const size_t ring_elems = size_t(n_kv) * size_t(ring_slots) * size_t(kHd);
+    const size_t max_reqs = 64;
+
+    // Allocate 64 independent ring buffers once and reuse across n_reqs configs
+    std::vector<std::vector<uint16_t>> h_kr(max_reqs), h_vr(max_reqs);
+    std::vector<std::vector<int64_t>> h_tg(max_reqs);
+    std::vector<std::unique_ptr<Buffer>> d_kr(max_reqs), d_vr(max_reqs), d_tg(max_reqs);
+    std::vector<int> s_all(max_reqs), ep_all(max_reqs);
+
+    for (size_t r = 0; r < max_reqs; ++r) {
+        h_kr[r] = f32_to_f16_vec(rand_f32(ring_elems, rng, -0.45f, 0.45f));
+        h_vr[r] = f32_to_f16_vec(rand_f32(ring_elems, rng, -0.45f, 0.45f));
+        // Mix ring wrap-around (s = 4096 > window = 2048) + short + boundary lengths
+        if (r == 0 || r == 1 || r == 15 || r == 31 || r == 63) {
+            s_all[r] = 4096;
+        } else if (r % 9 == 2) {
+            s_all[r] = 0;
+        } else if (r % 9 == 3) {
+            s_all[r] = 17;
+        } else if (r % 9 == 4) {
+            s_all[r] = 129;
+        } else if (r % 9 == 5) {
+            s_all[r] = 2048;
+        } else {
+            s_all[r] = 4096 + int(r) * 13;
+        }
+        ep_all[r] = 10 + int(r);
+        h_tg[r].assign(size_t(ring_slots), -1);
+        const int fill_lo = std::max(0, s_all[r] - ring_slots);
+        for (int pos = fill_lo; pos < s_all[r]; ++pos) {
+            h_tg[r][size_t(pos % ring_slots)] = (int64_t(ep_all[r]) << 32) | int64_t(pos);
+        }
+        d_kr[r] = std::make_unique<Buffer>(ring_elems * sizeof(uint16_t));
+        d_vr[r] = std::make_unique<Buffer>(ring_elems * sizeof(uint16_t));
+        d_tg[r] = std::make_unique<Buffer>(size_t(ring_slots) * sizeof(int64_t));
+        d_kr[r]->put(h_kr[r].data(), ring_elems * sizeof(uint16_t));
+        d_vr[r]->put(h_vr[r].data(), ring_elems * sizeof(uint16_t));
+        d_tg[r]->put(h_tg[r].data(), size_t(ring_slots) * sizeof(int64_t));
+    }
+
+    auto h_q_all = rand_f32(max_reqs * size_t(B) * size_t(HQ), rng, -0.5f, 0.5f);
+    auto h_kb_all = rand_f32(max_reqs * size_t(B) * size_t(n_kv * kHd), rng, -0.45f, 0.45f);
+    auto h_vb_all = rand_f32(max_reqs * size_t(B) * size_t(n_kv * kHd), rng, -0.45f, 0.45f);
+    auto h_sk = rand_f32(4u * size_t(n_kv * kHd), rng, -0.5f, 0.5f);
+    auto h_sv = rand_f32(4u * size_t(n_kv * kHd), rng, -0.5f, 0.5f);
+    Buffer d_q(h_q_all), d_kb(h_kb_all), d_vb(h_vb_all), d_sk(h_sk), d_sv(h_sv);
+
+    std::vector<int32_t> h_meta(max_reqs * 4u, 0);
+    for (size_t r = 0; r < max_reqs; ++r) {
+        h_meta[r * 4u + 1u] = s_all[r];
+        h_meta[r * 4u + 2u] = ep_all[r];
+    }
+    Buffer d_meta(h_meta.size() * sizeof(int32_t));
+    d_meta.put(h_meta.data(), h_meta.size() * sizeof(int32_t));
+
+    const size_t part_per_req_33 = size_t(kMaxAttnChunks) * size_t(n_tiles) * 32u * 130u;
+    const size_t part_per_req_4 = size_t(4) * size_t(n_tiles) * 32u * 130u;
+    Buffer d_part_ref(max_reqs * part_per_req_33 * sizeof(float));
+    Buffer d_part_adapt(max_reqs * part_per_req_4 * sizeof(float));
+    const size_t ao_max = max_reqs * size_t(B) * size_t(HQ);
+    Buffer d_ao_ref(ao_max * sizeof(float)), d_ao_got(ao_max * sizeof(float));
+    Buffer d_xh_ref(ao_max * sizeof(uint16_t)), d_xh_got(ao_max * sizeof(uint16_t));
+    Buffer d_xq_ref(ao_max), d_xq_got(ao_max);
+    Buffer d_xd_ref((ao_max >> 5) * sizeof(float)), d_xd_got((ao_max >> 5) * sizeof(float));
+
+    const void* krings[64]{};
+    const void* vrings[64]{};
+    const int64_t* tags[64]{};
+    for (size_t r = 0; r < max_reqs; ++r) {
+        krings[r] = d_kr[r]->ptr;
+        vrings[r] = d_vr[r]->ptr;
+        tags[r] = static_cast<const int64_t*>(d_tg[r]->ptr);
+    }
+
+    float worst_ao = 0.0f, worst_xh = 0.0f, worst_q8 = 0.0f;
+    int total_cases = 0;
+
+    const int n_reqs_list[5] = {12, 16, 24, 32, 64};
+    for (int n_reqs : n_reqs_list) {
+        const int expect_chunks = (n_reqs >= 32) ? 1 : 4;
+        const size_t ao_n = size_t(n_reqs * B) * size_t(HQ);
+
+        for (int n_spec : {0, 4}) {
+            for (int is_causal : {0, 1}) {
+                // Poison output buffers with NaN bits to prove full overwrite
+                ck(g::memset_device(d_ao_got.ptr, 0xFF, ao_n * sizeof(float)));
+                ck(g::memset_device(d_xh_got.ptr, 0xFF, ao_n * sizeof(uint16_t)));
+                ck(g::memset_device(d_xq_got.ptr, 0x7F, ao_n));
+                ck(g::memset_device(d_xd_got.ptr, 0xFF, (ao_n >> 5) * sizeof(float)));
+                if (expect_chunks > 1) {
+                    ck(g::memset_device(d_part_adapt.ptr, 0xFF, size_t(n_reqs) * size_t(expect_chunks) * size_t(n_tiles) * 32u * 130u * sizeof(float)));
+                }
+
+                // Reference: 33-chunk + merge
+                if (n_spec == 0) {
+                    p::metal_df2_batch_a10_mpp_set_override(1);
+                    p::metal_df2_attn_1pass_set_override(0);
+                    if (!md::df2_test_attn_batch_f16(
+                            d_q.as(), krings, vrings, d_kb.as(), d_vb.as(),
+                            static_cast<const int32_t*>(d_meta.ptr), 4, 1, 2, size_t(n_reqs) * 16u, tags,
+                            d_part_ref.as(), d_ao_ref.as(), d_xq_ref.ptr, d_xd_ref.as(), d_xh_ref.ptr,
+                            n_reqs, ring_slots, window, n_heads, n_kv, B, is_causal, s)) {
+                        std::printf("FAIL adapt_ref(R=%d,spec=%d,c=%d)\n", n_reqs, n_spec, is_causal);
+                        return 1;
+                    }
+                } else {
+                    p::metal_df2_attn_1pass_set_override(1);
+                    p::Df2BatchAttnAdaptArgs ra{};
+                    ra.q = d_q.ptr; ra.kblk = d_kb.ptr; ra.vblk = d_vb.ptr; ra.meta = d_meta.ptr;
+                    ra.part = d_part_ref.ptr; ra.spec_k = d_sk.ptr; ra.spec_v = d_sv.ptr;
+                    ra.ao_out = d_ao_ref.ptr; ra.xq_out = d_xq_ref.ptr; ra.xd_out = d_xd_ref.ptr; ra.xh_out = d_xh_ref.ptr;
+                    for (int r = 0; r < n_reqs; ++r) {
+                        ra.kring[r] = krings[r]; ra.vring[r] = vrings[r]; ra.tag[r] = tags[r];
+                    }
+                    ra.ring_slots = ring_slots; ra.window = window; ra.n_heads = n_heads; ra.n_kv = n_kv;
+                    ra.q_tiles = q_tiles; ra.n_blk = B; ra.is_causal = is_causal; ra.n_spec = n_spec;
+                    ra.n_reqs = n_reqs; ra.meta_stride = 4; ra.s_off = 1; ra.ep_off = 2; ra.pfx_s_off = -1;
+                    ra.n_chunks = kMaxAttnChunks;
+                    if (!p::metal_df2_batch_attn_adapt_try(ra, size_t(n_reqs) * 16u, false, s)) {
+                        std::printf("FAIL adapt_ref33(R=%d,spec=%d,c=%d)\n", n_reqs, n_spec, is_causal);
+                        return 1;
+                    }
+                }
+
+                // Candidate: adaptive auto n_chunks == 0 (1-pass direct-out with part == nullptr for >=32; 4-chunk for 12..31)
+                p::metal_df2_attn_1pass_set_override(1);
+                p::Df2BatchAttnAdaptArgs aa{};
+                aa.q = d_q.ptr; aa.kblk = d_kb.ptr; aa.vblk = d_vb.ptr; aa.meta = d_meta.ptr;
+                aa.part = (expect_chunks == 1) ? nullptr : d_part_adapt.ptr;  // nullptr proves 0 part writes for 1-pass!
+                aa.spec_k = (n_spec > 0) ? d_sk.ptr : nullptr;
+                aa.spec_v = (n_spec > 0) ? d_sv.ptr : nullptr;
+                aa.ao_out = d_ao_got.ptr;
+                aa.xq_out = d_xq_got.ptr;
+                aa.xd_out = d_xd_got.ptr;
+                aa.xh_out = d_xh_got.ptr;
+                for (int r = 0; r < n_reqs; ++r) {
+                    aa.kring[r] = krings[r]; aa.vring[r] = vrings[r]; aa.tag[r] = tags[r];
+                }
+                aa.ring_slots = ring_slots; aa.window = window; aa.n_heads = n_heads; aa.n_kv = n_kv;
+                aa.q_tiles = q_tiles; aa.n_blk = B; aa.is_causal = is_causal; aa.n_spec = n_spec;
+                aa.n_reqs = n_reqs; aa.meta_stride = 4; aa.s_off = 1; aa.ep_off = 2; aa.pfx_s_off = -1;
+                aa.n_chunks = 0;  // auto-select
+                if (!p::metal_df2_batch_attn_adapt_try(aa, size_t(n_reqs) * 16u, false, s)) {
+                    std::printf("FAIL adapt_run(R=%d,spec=%d,c=%d)\n", n_reqs, n_spec, is_causal);
+                    ++bad;
+                    continue;
+                }
+                ck(g::stream_synchronize(s));
+
+                auto got_ao = d_ao_got.read<float>(ao_n);
+                auto ref_ao = d_ao_ref.read<float>(ao_n);
+                auto got_xh = d_xh_got.read<uint16_t>(ao_n);
+                auto ref_xh = d_xh_ref.read<uint16_t>(ao_n);
+                auto got_xq = d_xq_got.read<int8_t>(ao_n);
+                auto got_xd = d_xd_got.read<float>(ao_n >> 5);
+
+                float case_ao = 0.0f, case_xh = 0.0f, case_q8 = 0.0f;
+                int case_bad = 0;
+                for (size_t i = 0; i < ao_n; ++i) {
+                    const float ga = got_ao[i], ra = ref_ao[i];
+                    const float gh = ggml_fp16_to_fp32(got_xh[i]), rh = ggml_fp16_to_fp32(ref_xh[i]);
+                    const float gq = float(got_xq[i]) * got_xd[i >> 5];
+                    if (!std::isfinite(ga) || !std::isfinite(gh) || !std::isfinite(gq)) {
+                        ++case_bad;
+                        continue;
+                    }
+                    const float ea = std::fabs(ga - ra);
+                    const float eh = std::fabs(gh - rh);
+                    const float eq = std::fabs(gq - ra);
+                    case_ao = std::max(case_ao, ea);
+                    case_xh = std::max(case_xh, eh);
+                    case_q8 = std::max(case_q8, eq);
+                    if (ea >= 2e-3f || eh >= 2e-3f || eq >= 1.5e-2f) ++case_bad;
+                }
+
+                // For n_spec == 4, also anchor req = {0, 1, n_reqs - 1} directly to FP64 CPU reference
+                if (n_spec == 4) {
+                    for (int rr : {0, 1, n_reqs - 1}) {
+                        std::vector<float> cpu_ao;
+                        cpu_ref_single_req_attn(h_q_all, h_kr[size_t(rr)], h_vr[size_t(rr)], h_tg[size_t(rr)],
+                                                h_kb_all, h_vb_all, h_sk, h_sv, rr, s_all[size_t(rr)], ep_all[size_t(rr)],
+                                                ring_slots, window, n_heads, n_kv, B, is_causal, n_spec, cpu_ao);
+                        const size_t base_r = size_t(rr * B) * size_t(HQ);
+                        for (size_t i = 0; i < cpu_ao.size(); ++i) {
+                            const float ec = std::fabs(got_ao[base_r + i] - cpu_ao[i]);
+                            case_ao = std::max(case_ao, ec);
+                            if (ec >= 2e-3f) ++case_bad;
+                        }
+                    }
+                }
+
+                worst_ao = std::max(worst_ao, case_ao);
+                worst_xh = std::max(worst_xh, case_xh);
+                worst_q8 = std::max(worst_q8, case_q8);
+                ++total_cases;
+                if (case_bad > 0) {
+                    std::printf("FAIL adapt(R=%d,chunks=%d,spec=%d,causal=%d): bad=%d max_ao=%.3e max_xh=%.3e max_q8=%.3e\n",
+                                n_reqs, expect_chunks, n_spec, is_causal, case_bad, case_ao, case_xh, case_q8);
+                    bad += case_bad;
+                }
+            }
+        }
+    }
+
+    // Also verify Metal ICB graph capture + 3x replay for 1-pass n_reqs == 64 (part == nullptr)
+    {
+        const int n_reqs = 64;
+        const size_t ao_n = size_t(n_reqs * B) * size_t(HQ);
+        p::metal_df2_attn_1pass_set_override(1);
+        p::Df2BatchAttnAdaptArgs aa{};
+        aa.q = d_q.ptr; aa.kblk = d_kb.ptr; aa.vblk = d_vb.ptr; aa.meta = d_meta.ptr;
+        aa.part = nullptr;
+        aa.ao_out = d_ao_got.ptr;
+        aa.xh_out = d_xh_got.ptr;
+        for (int r = 0; r < n_reqs; ++r) {
+            aa.kring[r] = krings[r]; aa.vring[r] = vrings[r]; aa.tag[r] = tags[r];
+        }
+        aa.ring_slots = ring_slots; aa.window = window; aa.n_heads = n_heads; aa.n_kv = n_kv;
+        aa.q_tiles = q_tiles; aa.n_blk = B; aa.is_causal = 1; aa.n_spec = 0;
+        aa.n_reqs = n_reqs; aa.meta_stride = 4; aa.s_off = 1; aa.ep_off = 2; aa.pfx_s_off = -1;
+        aa.n_chunks = 1;
+
+        g::Graph graph = nullptr;
+        g::GraphExec exec = nullptr;
+        ck(g::begin_capture(s));
+        const bool cap_ok = p::metal_df2_batch_attn_adapt_try(aa, size_t(n_reqs) * 16u, false, s);
+        ck(g::end_capture(s, &graph));
+        if (!cap_ok || !graph) {
+            if (graph) ck(g::graph_destroy(graph));
+            std::printf("FAIL adapt_icb_1pass_64: capture failed\n");
+            return bad + 1;
+        }
+        ck(g::graph_instantiate(&exec, graph));
+        ck(g::graph_destroy(graph));
+
+        for (int rep = 0; rep < 3; ++rep) {
+            auto rq = rand_f32(ao_n, rng, -0.5f, 0.5f);
+            d_q.put(rq.data(), ao_n * sizeof(float));
+            ck(g::memset_device(d_ao_got.ptr, 0xFF, ao_n * sizeof(float)));
+            ck(g::graph_launch(exec, s));
+            ck(g::stream_synchronize(s));
+
+            p::metal_df2_batch_a10_mpp_set_override(1);
+            p::metal_df2_attn_1pass_set_override(0);
+            if (!md::df2_test_attn_batch_f16(
+                    d_q.as(), krings, vrings, d_kb.as(), d_vb.as(),
+                    static_cast<const int32_t*>(d_meta.ptr), 4, 1, 2, size_t(n_reqs) * 16u, tags,
+                    d_part_ref.as(), d_ao_ref.as(), nullptr, nullptr, d_xh_ref.ptr,
+                    n_reqs, ring_slots, window, n_heads, n_kv, B, 1, s)) {
+                ck(g::graph_exec_destroy(exec));
+                std::printf("FAIL adapt_icb_1pass_64: ref failed\n");
+                return bad + 1;
+            }
+            ck(g::stream_synchronize(s));
+            auto ga = d_ao_got.read<float>(ao_n);
+            auto ra = d_ao_ref.read<float>(ao_n);
+            float rep_err = 0.0f;
+            for (size_t i = 0; i < ao_n; ++i) {
+                const float e = std::fabs(ga[i] - ra[i]);
+                rep_err = std::max(rep_err, e);
+                if (!std::isfinite(ga[i]) || e >= 2e-3f) ++bad;
+            }
+            worst_ao = std::max(worst_ao, rep_err);
+        }
+        ck(g::graph_exec_destroy(exec));
+    }
+
+    std::printf("test_attn_adapt_1pass_and_4chunk_parity (%d cases + 3x ICB64): %s "
+                "(worst_ao=%.3e worst_xh=%.3e worst_q8=%.3e)\n",
+                total_cases, bad ? "FAIL" : "OK", worst_ao, worst_xh, worst_q8);
+    return bad;
+}
+
+// ============================================================================
+// Test 7: 2-Segment Shared-Prefix CoW Attention Parity + Materialize Kernel Parity
+// ============================================================================
+
+int test_attn_cow_2seg_parity(g::Stream s, std::mt19937& rng) {
+    int bad = 0;
+    ResetOverrides guard;
+
+    const int ring_slots = 2064, window = 2048, n_heads = 16, n_kv = 2, B = 8;
+    const int gqa = n_heads / n_kv;
+    const int q_tiles = gqa / 4;
+    const int n_tiles = n_kv * q_tiles;
+    const int HQ = n_heads * kHd;
+    const size_t ring_elems = size_t(n_kv) * size_t(ring_slots) * size_t(kHd);
+    const int n_reqs_max = 64;
+    const int pfx_s_base = 4096;
+    const int pfx_epoch = 7;
+
+    // 1 single shared immutable prefix ring populated for [4096 - 2064, 4096)
+    auto h_pfx_k = f32_to_f16_vec(rand_f32(ring_elems, rng, -0.45f, 0.45f));
+    auto h_pfx_v = f32_to_f16_vec(rand_f32(ring_elems, rng, -0.45f, 0.45f));
+    std::vector<int64_t> h_pfx_tag(size_t(ring_slots), -1);
+    for (int pos = pfx_s_base - ring_slots; pos < pfx_s_base; ++pos) {
+        h_pfx_tag[size_t(pos % ring_slots)] = (int64_t(pfx_epoch) << 32) | int64_t(pos);
+    }
+    Buffer d_pfx_k(ring_elems * sizeof(uint16_t)), d_pfx_v(ring_elems * sizeof(uint16_t));
+    Buffer d_pfx_tag(size_t(ring_slots) * sizeof(int64_t));
+    d_pfx_k.put(h_pfx_k.data(), ring_elems * sizeof(uint16_t));
+    d_pfx_v.put(h_pfx_v.data(), ring_elems * sizeof(uint16_t));
+    d_pfx_tag.put(h_pfx_tag.data(), size_t(ring_slots) * sizeof(int64_t));
+
+    // Per-req CoW private suffix rings AND flat merged private-ring references
+    std::vector<std::unique_ptr<Buffer>> d_priv_k(n_reqs_max), d_priv_v(n_reqs_max), d_priv_tag(n_reqs_max);
+    std::vector<std::unique_ptr<Buffer>> d_flat_k(n_reqs_max), d_flat_v(n_reqs_max), d_flat_tag(n_reqs_max);
+    std::vector<int> s_vec(n_reqs_max), ep_vec(n_reqs_max), pfx_s_vec(n_reqs_max);
+    std::vector<bool> has_pfx(n_reqs_max, true);
+    std::vector<bool> has_priv(n_reqs_max, true);
+
+    std::vector<uint16_t> flat_k_check, flat_v_check;
+    std::vector<int64_t> flat_tag_check;
+    int mat_check_req = 15;  // straddles pfx_s=4096 with suffix [4096..4201) colliding onto ring slots 2032..2137
+
+    for (int r = 0; r < n_reqs_max; ++r) {
+        ep_vec[size_t(r)] = 20 + r;
+        pfx_s_vec[size_t(r)] = pfx_s_base;
+        if (r == 0) {
+            // Pure CoW child with 0 suffix tokens and NULL private ring!
+            s_vec[size_t(r)] = pfx_s_base;
+            has_priv[size_t(r)] = false;
+        } else if (r <= 50) {
+            // Divergent suffixes s = 4096 + r * 7
+            s_vec[size_t(r)] = pfx_s_base + r * 7;
+        } else if (r <= 58) {
+            // Crossing exact sliding-window boundary pfx_s + 2048 = 6144
+            s_vec[size_t(r)] = pfx_s_base + 2040 + (r - 51) * 3;
+        } else if (r <= 61) {
+            // Full ring wrap-around past pfx_s + 2064 = 6160
+            s_vec[size_t(r)] = pfx_s_base + 2100 + (r - 59) * 17;
+        } else if (r == 62) {
+            // Dynamic rewind inside prefix: pfx_s clamped to 3900, suffix [3900..3950)
+            pfx_s_vec[size_t(r)] = 3900;
+            s_vec[size_t(r)] = 3950;
+        } else {
+            // Mixed non-CoW request in same batch (pfx_kring == nullptr)
+            has_pfx[size_t(r)] = false;
+            pfx_s_vec[size_t(r)] = 0;
+            s_vec[size_t(r)] = 1234;
+        }
+
+        const int cur_s = s_vec[size_t(r)];
+        const int cur_pfx_s = pfx_s_vec[size_t(r)];
+        const int cur_ep = ep_vec[size_t(r)];
+
+        std::vector<uint16_t> priv_k(ring_elems, 0u), priv_v(ring_elems, 0u);
+        std::vector<int64_t> priv_tag(size_t(ring_slots), -1);
+        std::vector<uint16_t> flat_k(ring_elems, 0u), flat_v(ring_elems, 0u);
+        std::vector<int64_t> flat_tag(size_t(ring_slots), -1);
+
+        // First populate flat reference with valid prefix entries < cur_pfx_s
+        if (has_pfx[size_t(r)]) {
+            const int pfx_lo = std::max(0, pfx_s_base - ring_slots);
+            for (int pos = pfx_lo; pos < cur_pfx_s; ++pos) {
+                const int sl = pos % ring_slots;
+                flat_tag[size_t(sl)] = (int64_t(cur_ep) << 32) | int64_t(pos);
+                for (int kvh = 0; kvh < n_kv; ++kvh) {
+                    const size_t off = (size_t(kvh) * size_t(ring_slots) + size_t(sl)) * size_t(kHd);
+                    std::memcpy(flat_k.data() + off, h_pfx_k.data() + off, size_t(kHd) * sizeof(uint16_t));
+                    std::memcpy(flat_v.data() + off, h_pfx_v.data() + off, size_t(kHd) * sizeof(uint16_t));
+                }
+            }
+        }
+
+        // Write divergent private suffix [cur_pfx_s, cur_s) into BOTH priv and flat
+        if (has_priv[size_t(r)]) {
+            const int suf_start = std::max(cur_pfx_s, cur_s - ring_slots);
+            std::uniform_real_distribution<float> dist(-0.45f, 0.45f);
+            for (int pos = suf_start; pos < cur_s; ++pos) {
+                const int sl = pos % ring_slots;
+                const int64_t tg = (int64_t(cur_ep) << 32) | int64_t(pos);
+                priv_tag[size_t(sl)] = tg;
+                flat_tag[size_t(sl)] = tg;
+                for (int kvh = 0; kvh < n_kv; ++kvh) {
+                    const size_t off = (size_t(kvh) * size_t(ring_slots) + size_t(sl)) * size_t(kHd);
+                    for (int d = 0; d < kHd; ++d) {
+                        const uint16_t kh = ggml_fp32_to_fp16(dist(rng));
+                        const uint16_t vh = ggml_fp32_to_fp16(dist(rng));
+                        priv_k[off + size_t(d)] = kh;
+                        priv_v[off + size_t(d)] = vh;
+                        flat_k[off + size_t(d)] = kh;
+                        flat_v[off + size_t(d)] = vh;
+                    }
+                }
+            }
+            d_priv_k[size_t(r)] = std::make_unique<Buffer>(ring_elems * sizeof(uint16_t));
+            d_priv_v[size_t(r)] = std::make_unique<Buffer>(ring_elems * sizeof(uint16_t));
+            d_priv_tag[size_t(r)] = std::make_unique<Buffer>(size_t(ring_slots) * sizeof(int64_t));
+            d_priv_k[size_t(r)]->put(priv_k.data(), ring_elems * sizeof(uint16_t));
+            d_priv_v[size_t(r)]->put(priv_v.data(), ring_elems * sizeof(uint16_t));
+            d_priv_tag[size_t(r)]->put(priv_tag.data(), size_t(ring_slots) * sizeof(int64_t));
+        }
+
+        if (r == mat_check_req) {
+            flat_k_check = flat_k;
+            flat_v_check = flat_v;
+            flat_tag_check = flat_tag;
+        }
+
+        d_flat_k[size_t(r)] = std::make_unique<Buffer>(ring_elems * sizeof(uint16_t));
+        d_flat_v[size_t(r)] = std::make_unique<Buffer>(ring_elems * sizeof(uint16_t));
+        d_flat_tag[size_t(r)] = std::make_unique<Buffer>(size_t(ring_slots) * sizeof(int64_t));
+        d_flat_k[size_t(r)]->put(flat_k.data(), ring_elems * sizeof(uint16_t));
+        d_flat_v[size_t(r)]->put(flat_v.data(), ring_elems * sizeof(uint16_t));
+        d_flat_tag[size_t(r)]->put(flat_tag.data(), size_t(ring_slots) * sizeof(int64_t));
+    }
+
+    auto h_q = rand_f32(size_t(n_reqs_max * B) * size_t(HQ), rng, -0.5f, 0.5f);
+    auto h_kb = rand_f32(size_t(n_reqs_max * B) * size_t(n_kv * kHd), rng, -0.45f, 0.45f);
+    auto h_vb = rand_f32(size_t(n_reqs_max * B) * size_t(n_kv * kHd), rng, -0.45f, 0.45f);
+    Buffer d_q(h_q), d_kb(h_kb), d_vb(h_vb);
+
+    std::vector<int32_t> h_meta(size_t(n_reqs_max) * 4u, 0);
+    for (int r = 0; r < n_reqs_max; ++r) {
+        h_meta[size_t(r * 4 + 1)] = s_vec[size_t(r)];
+        h_meta[size_t(r * 4 + 2)] = ep_vec[size_t(r)];
+        h_meta[size_t(r * 4 + 3)] = pfx_s_vec[size_t(r)];
+    }
+    Buffer d_meta(h_meta.size() * sizeof(int32_t));
+    d_meta.put(h_meta.data(), h_meta.size() * sizeof(int32_t));
+
+    const size_t part_per_req_33 = size_t(kMaxAttnChunks) * size_t(n_tiles) * 32u * 130u;
+    const size_t ao_max = size_t(n_reqs_max * B) * size_t(HQ);
+    Buffer d_part_ref(size_t(n_reqs_max) * part_per_req_33 * sizeof(float));
+    Buffer d_part_cow(size_t(n_reqs_max) * part_per_req_33 * sizeof(float));
+    Buffer d_ao_ref(ao_max * sizeof(float)), d_ao_cow(ao_max * sizeof(float));
+    Buffer d_xh_ref(ao_max * sizeof(uint16_t)), d_xh_cow(ao_max * sizeof(uint16_t));
+
+    const void* flat_kr[64]{};
+    const void* flat_vr[64]{};
+    const int64_t* flat_tg[64]{};
+    for (int r = 0; r < n_reqs_max; ++r) {
+        flat_kr[r] = d_flat_k[size_t(r)]->ptr;
+        flat_vr[r] = d_flat_v[size_t(r)]->ptr;
+        flat_tg[r] = static_cast<const int64_t*>(d_flat_tag[size_t(r)]->ptr);
+    }
+
+    float worst_ao = 0.0f, worst_xh = 0.0f;
+    struct CowCfg { int n_reqs; int n_chunks; };
+    const CowCfg cfgs[3] = {{8, 33}, {16, 4}, {64, 1}};
+    for (const auto& cfg : cfgs) {
+        const size_t ao_n = size_t(cfg.n_reqs * B) * size_t(HQ);
+        for (int is_causal : {0, 1}) {
+            // Full private-ring 33-chunk reference
+            p::metal_df2_batch_a10_mpp_set_override(1);
+            p::metal_df2_attn_1pass_set_override(0);
+            p::metal_df2_ring_cow_set_override(0);
+            if (!md::df2_test_attn_batch_f16(
+                    d_q.as(), flat_kr, flat_vr, d_kb.as(), d_vb.as(),
+                    static_cast<const int32_t*>(d_meta.ptr), 4, 1, 2, size_t(cfg.n_reqs) * 16u, flat_tg,
+                    d_part_ref.as(), d_ao_ref.as(), nullptr, nullptr, d_xh_ref.ptr,
+                    cfg.n_reqs, ring_slots, window, n_heads, n_kv, B, is_causal, s)) {
+                std::printf("FAIL cow_2seg_ref(R=%d,c=%d)\n", cfg.n_reqs, is_causal);
+                return 1;
+            }
+
+            // 2-segment CoW kernel with dynamic pfx_s_off = 3
+            ck(g::memset_device(d_ao_cow.ptr, 0xFF, ao_n * sizeof(float)));
+            ck(g::memset_device(d_xh_cow.ptr, 0xFF, ao_n * sizeof(uint16_t)));
+            p::metal_df2_attn_1pass_set_override(cfg.n_chunks == 33 ? 0 : 1);
+            p::metal_df2_ring_cow_set_override(1);
+
+            p::Df2BatchAttnAdaptArgs ca{};
+            ca.q = d_q.ptr; ca.kblk = d_kb.ptr; ca.vblk = d_vb.ptr; ca.meta = d_meta.ptr;
+            ca.part = (cfg.n_chunks == 1) ? nullptr : d_part_cow.ptr;
+            ca.ao_out = d_ao_cow.ptr;
+            ca.xh_out = d_xh_cow.ptr;
+            for (int r = 0; r < cfg.n_reqs; ++r) {
+                if (has_priv[size_t(r)]) {
+                    ca.kring[r] = d_priv_k[size_t(r)]->ptr;
+                    ca.vring[r] = d_priv_v[size_t(r)]->ptr;
+                    ca.tag[r] = d_priv_tag[size_t(r)]->ptr;
+                }
+                if (has_pfx[size_t(r)]) {
+                    ca.pfx_kring[r] = d_pfx_k.ptr;
+                    ca.pfx_vring[r] = d_pfx_v.ptr;
+                    ca.pfx_tag[r] = d_pfx_tag.ptr;
+                    ca.pfx_s[r] = 999999;  // deliberately bogus to prove dynamic meta pfx_s_off=3 is used!
+                    ca.pfx_epoch[r] = pfx_epoch;
+                }
+            }
+            ca.ring_slots = ring_slots; ca.window = window; ca.n_heads = n_heads; ca.n_kv = n_kv;
+            ca.q_tiles = q_tiles; ca.n_blk = B; ca.is_causal = is_causal; ca.n_spec = 0;
+            ca.n_reqs = cfg.n_reqs; ca.meta_stride = 4; ca.s_off = 1; ca.ep_off = 2; ca.pfx_s_off = 3;
+            ca.n_chunks = 0;  // auto (33 for R=8, 4 for R=16, 1 for R=64)
+            if (!p::metal_df2_batch_attn_adapt_try(ca, size_t(cfg.n_reqs) * 16u, true, s)) {
+                std::printf("FAIL cow_2seg_run(R=%d,chunks=%d,c=%d)\n", cfg.n_reqs, cfg.n_chunks, is_causal);
+                ++bad;
+                continue;
+            }
+            ck(g::stream_synchronize(s));
+
+            auto ga = d_ao_cow.read<float>(ao_n);
+            auto ra = d_ao_ref.read<float>(ao_n);
+            auto gh = d_xh_cow.read<uint16_t>(ao_n);
+            auto rh = d_xh_ref.read<uint16_t>(ao_n);
+            float case_ao = 0.0f, case_xh = 0.0f;
+            int case_bad = 0;
+            for (size_t i = 0; i < ao_n; ++i) {
+                const float ea = std::fabs(ga[i] - ra[i]);
+                const float eh = std::fabs(ggml_fp16_to_fp32(gh[i]) - ggml_fp16_to_fp32(rh[i]));
+                if (!std::isfinite(ga[i]) || !std::isfinite(ggml_fp16_to_fp32(gh[i])) || ea >= 2e-3f || eh >= 2e-3f) {
+                    ++case_bad;
+                }
+                case_ao = std::max(case_ao, ea);
+                case_xh = std::max(case_xh, eh);
+            }
+            worst_ao = std::max(worst_ao, case_ao);
+            worst_xh = std::max(worst_xh, case_xh);
+            if (case_bad > 0) {
+                std::printf("FAIL cow_2seg(R=%d,chunks=%d,causal=%d): bad=%d max_ao=%.3e max_xh=%.3e\n",
+                            cfg.n_reqs, cfg.n_chunks, is_causal, case_bad, case_ao, case_xh);
+                bad += case_bad;
+            }
+        }
+    }
+
+    // Verify metal_df2_cow_materialize_f16 produces BIT-EXACT merge on wrapped straddling prefix+suffix
+    {
+        if (!p::metal_df2_cow_materialize_f16(
+                d_pfx_k.ptr, d_pfx_v.ptr, d_pfx_tag.ptr,
+                d_priv_k[size_t(mat_check_req)]->ptr, d_priv_v[size_t(mat_check_req)]->ptr,
+                d_priv_tag[size_t(mat_check_req)]->ptr,
+                ring_slots, n_kv, pfx_s_vec[size_t(mat_check_req)],
+                pfx_epoch, ep_vec[size_t(mat_check_req)], /*write_tag=*/true, s)) {
+            std::printf("FAIL cow_materialize_f16: dispatch returned false\n");
+            ++bad;
+        } else {
+            ck(g::stream_synchronize(s));
+            auto mk = d_priv_k[size_t(mat_check_req)]->read<uint16_t>(ring_elems);
+            auto mv = d_priv_v[size_t(mat_check_req)]->read<uint16_t>(ring_elems);
+            auto mt = d_priv_tag[size_t(mat_check_req)]->read<int64_t>(size_t(ring_slots));
+            int mat_mm = 0;
+            for (size_t i = 0; i < size_t(ring_slots); ++i) {
+                if (mt[i] != flat_tag_check[i]) ++mat_mm;
+            }
+            for (size_t i = 0; i < ring_elems; ++i) {
+                if (mk[i] != flat_k_check[i] || mv[i] != flat_v_check[i]) ++mat_mm;
+            }
+            if (mat_mm > 0) {
+                std::printf("FAIL cow_materialize_f16: %d bit mismatches vs flat reference\n", mat_mm);
+                bad += mat_mm;
+            }
+        }
+    }
+
+    std::printf("test_attn_cow_2seg_parity (R=8/16/64, wrap+rewind+null_priv+mixed+materialize): %s "
+                "(worst_ao=%.3e worst_xh=%.3e)\n",
+                bad ? "FAIL" : "OK", worst_ao, worst_xh);
+    return bad;
+}
+
+// ============================================================================
+// Test 8: CoW Slot Lifecycle (64-way Fork -> Mutate Source -> Divergent Suffix
+//         -> Rewind Child -> Solo & Flag-OFF Materialize Fallback -> Full Release)
+// ============================================================================
+
+int test_cow_slot_lifecycle(std::mt19937& rng) {
+    int bad = 0;
+    ResetOverrides guard;
+    ScopedEnv env_attn_batch("STRATA_METAL_DF2_ATTN_BATCH", "1");
+    auto expect = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("FAIL cow_lifecycle: %s\n", msg);
+            ++bad;
+        }
+    };
+
+    TinyBatchDf2Fixture fx(rng);
+    const int TAP_N = 2 * fx.N;
+    const int n_pfx = 96;
+    const int pfx_pos0 = 4000;      // [4000..4096) exercises ring wrap-around past window=2048
+    const int pfx_s = pfx_pos0 + n_pfx;
+    const int n_suf = 4;            // 7 * 4 = 28 <= 32 default batch_landing_rows()
+    const int nd = fx.B - 1;
+
+    auto h_taps_pfx = rand_f32(size_t(n_pfx) * size_t(TAP_N), rng, -0.5f, 0.5f);
+    auto h_taps_mut = rand_f32(size_t(64) * size_t(TAP_N), rng, 0.3f, 0.9f);
+    auto h_taps_suf = rand_f32(size_t(8 * n_suf) * size_t(TAP_N), rng, -0.5f, 0.5f);
+    auto h_taps_rew = rand_f32(size_t(4) * size_t(TAP_N), rng, -0.6f, 0.6f);
+    Buffer d_taps_pfx(h_taps_pfx), d_taps_mut(h_taps_mut), d_taps_suf(h_taps_suf), d_taps_rew(h_taps_rew);
+    Buffer d_embed(fx.embed), d_head(fx.head);
+
+    md::df2_kv_fp16_set_override(1);
+    md::df2_a10_set_override(1);
+    md::df2_q8_v2_set_override(1);
+    md::df2_splitk_set_override(1);
+    p::metal_df2_batch_a10_mpp_set_override(1);
+    p::metal_df2_batch_m32_nosk_set_override(1);
+    p::metal_df2_large_m_set_override(0);
+
+    // Reference drafter (CoW OFF, 1PASS OFF)
+    p::metal_df2_attn_1pass_set_override(0);
+    p::metal_df2_ring_cow_set_override(0);
+    p::DFlash2Drafter d_ref;
+    std::string err;
+    p::DFlash2Drafter::LoadOptions opt;
+    opt.quant = p::DFlash2Drafter::WeightQuant::kQ8_0;
+    opt.target_n_layer = 4;
+    if (!d_ref.load(fx.dir.string(), 0, err, opt) ||
+        !d_ref.bind_device_embed(d_embed.ptr, 0u, fx.V, err) ||
+        !d_ref.bind_head(d_head.ptr, 0u, fx.V, {}, err)) {
+        std::printf("FAIL cow_lifecycle d_ref setup: %s\n", err.c_str());
+        return 1;
+    }
+
+    // CoW drafter (CoW ON, 1PASS ON)
+    p::metal_df2_attn_1pass_set_override(1);
+    p::metal_df2_ring_cow_set_override(1);
+    p::DFlash2Drafter d_cow;
+    if (!d_cow.load(fx.dir.string(), 0, err, opt) ||
+        !d_cow.bind_device_embed(d_embed.ptr, 0u, fx.V, err) ||
+        !d_cow.bind_head(d_head.ptr, 0u, fx.V, {}, err)) {
+        std::printf("FAIL cow_lifecycle d_cow setup: %s\n", err.c_str());
+        return 1;
+    }
+
+    // Step 1: Prefill shared prefix into slot 0 of both drafters
+    expect(d_ref.context(d_taps_pfx.as(), n_pfx, pfx_pos0, err), "d_ref context pfx");
+    expect(d_cow.context(d_taps_pfx.as(), n_pfx, pfx_pos0, err), "d_cow context pfx");
+    const uint64_t vram_before_fork = d_cow.vram_bytes();
+
+    // Step 2: Fork 64 slots (0 -> 1..63) on d_cow, and 0 -> 1..7 on d_ref
+    p::metal_df2_ring_cow_set_override(0);
+    for (int sl = 1; sl <= 7; ++sl) {
+        expect(d_ref.copy_slot(0, sl, err), "d_ref copy_slot");
+    }
+    p::metal_df2_ring_cow_set_override(1);
+    for (int sl = 1; sl < 64; ++sl) {
+        expect(d_cow.copy_slot(0, sl, err), "d_cow copy_slot(0, 1..63)");
+    }
+    const uint64_t vram_after_64_fork = d_cow.vram_bytes();
+    const size_t one_ring_bytes =
+        size_t(fx.L) * 2u * size_t(p::DFlash2Drafter::kRing) * size_t(fx.NKV) * size_t(kHd) * sizeof(uint16_t) +
+        size_t(p::DFlash2Drafter::kRing) * sizeof(int64_t);
+
+    expect(d_cow.debug_slot_cow_use_count(0) == 64, "after 64-way fork: slot 0 use_count == 64");
+    expect(d_cow.debug_slot_cow_use_count(63) == 64, "after 64-way fork: slot 63 use_count == 64");
+    expect(d_cow.debug_slot_cow_pfx_s(63) == pfx_s, "after 64-way fork: pfx_s == 4096");
+    for (int sl = 1; sl < 64; ++sl) {
+        if (d_cow.debug_slot_has_private_ring(sl)) {
+            std::printf("FAIL cow_lifecycle: slot %d should NOT allocate private ring at fork time\n", sl);
+            ++bad;
+            break;
+        }
+    }
+    expect(vram_after_64_fork - vram_before_fork == one_ring_bytes,
+           "64-way fork must allocate exactly 1 shared prefix snapshot ring");
+
+    // Step 3: Mutate source slot 0 completely -> verify children 1..7 are 100% unaffected
+    d_cow.reset_slot(0);
+    expect(d_cow.debug_slot_cow_use_count(0) == 0, "after reset_slot(0): slot 0 use_count == 0");
+    expect(d_cow.debug_slot_cow_use_count(1) == 63, "after reset_slot(0): children use_count == 63");
+    expect(d_cow.context(d_taps_mut.as(), 64, 0, err), "mutate slot 0 with unrelated taps");
+    expect(d_cow.debug_slot_cow_use_count(1) == 63, "slot 0 mutation must leave children refcount == 63");
+
+    auto check_batch_parity = [&](const p::DFlash2Drafter::BatchSlotReq* reqs, int n_reqs,
+                                  const float* taps_dev, const char* lbl, bool cow_flag_on) {
+        std::vector<int32_t> tok_ref(size_t(n_reqs * nd), 0), tok_cow(size_t(n_reqs * nd), 0);
+        std::vector<float> p_ref(size_t(n_reqs * nd), 0.0f), p_cow(size_t(n_reqs * nd), 0.0f);
+
+        p::metal_df2_attn_1pass_set_override(0);
+        p::metal_df2_ring_cow_set_override(0);
+        if (!d_ref.draft_batch(taps_dev, reqs, n_reqs, tok_ref.data(), p_ref.data(), nd, err)) {
+            std::printf("FAIL cow_lifecycle %s d_ref.draft_batch: %s\n", lbl, err.c_str());
+            ++bad;
+            return;
+        }
+        p::metal_df2_attn_1pass_set_override(1);
+        p::metal_df2_ring_cow_set_override(cow_flag_on ? 1 : 0);
+        if (!d_cow.draft_batch(taps_dev, reqs, n_reqs, tok_cow.data(), p_cow.data(), nd, err)) {
+            std::printf("FAIL cow_lifecycle %s d_cow.draft_batch: %s\n", lbl, err.c_str());
+            ++bad;
+            return;
+        }
+        float max_dp = 0.0f;
+        int mm = 0;
+        for (size_t i = 0; i < p_ref.size(); ++i) {
+            const float dp = std::fabs(p_cow[i] - p_ref[i]);
+            max_dp = std::max(max_dp, dp);
+            if (!std::isfinite(p_cow[i]) || dp > 2e-2f || tok_cow[i] != tok_ref[i]) ++mm;
+        }
+        if (mm > 0) {
+            std::printf("FAIL cow_lifecycle %s: %d mismatches (max_dp=%.3e)\n", lbl, mm, max_dp);
+            bad += mm;
+        }
+    };
+
+    // Pure CoW read on children 1..7 (n_new = 0, still 0 private rings!)
+    p::DFlash2Drafter::BatchSlotReq reqs_ro[7]{};
+    for (int i = 0; i < 7; ++i) {
+        reqs_ro[i].slot = i + 1;
+        reqs_ro[i].n_new = 0;
+        reqs_ro[i].pos0 = pfx_s;
+        reqs_ro[i].anchor = 2 + i;
+    }
+    check_batch_parity(reqs_ro, 7, nullptr, "post_src_mutate_pure_cow", true);
+    check_batch_parity(reqs_ro, 7, nullptr, "post_src_mutate_pure_cow_icb_replay", true);
+    expect(!d_cow.debug_slot_has_private_ring(1), "n_new=0 pure CoW read must keep private ring unallocated");
+
+    // Step 4: Divergent suffix writes on children 1..7 via draft_batch (allocates priv ONLY for 1..7, NOT 8..63!)
+    p::DFlash2Drafter::BatchSlotReq reqs_suf[7]{};
+    for (int i = 0; i < 7; ++i) {
+        reqs_suf[i].slot = i + 1;
+        reqs_suf[i].row_off = i * n_suf;
+        reqs_suf[i].n_new = n_suf;
+        reqs_suf[i].pos0 = pfx_s;
+        reqs_suf[i].anchor = 10 + i;
+    }
+    check_batch_parity(reqs_suf, 7, d_taps_suf.as(), "divergent_suffix_step1", true);
+    expect(d_cow.debug_slot_has_private_ring(1), "written child 1 must now have private ring");
+    expect(!d_cow.debug_slot_has_private_ring(8), "untouched child 8 must still have NO private ring");
+    expect(d_cow.debug_slot_cow_use_count(1) == 63, "suffix write keeps shared prefix attached");
+
+    // Step 5: Rewind child slot 2 to (pfx_s - 16) and write new divergent tokens [pfx_s - 16, pfx_s - 12)
+    const int rew_pos = pfx_s - 16;
+    p::metal_df2_ring_cow_set_override(1);
+    d_cow.truncate_slot(2, rew_pos);
+    expect(d_cow.debug_slot_cow_pfx_s(2) == rew_pos, "truncate_slot(2) must clamp pfx_s");
+    expect(d_cow.context_slot(2, d_taps_rew.as(), 4, rew_pos, err), "d_cow write after rewind");
+    // Rebuild d_ref slot 2 cleanly to exact [pfx_pos0..rew_pos) + rew [rew_pos..rew_pos+4)
+    p::metal_df2_ring_cow_set_override(0);
+    d_ref.reset_slot(2);
+    expect(d_ref.context_slot(2, d_taps_pfx.as(), n_pfx - 16, pfx_pos0, err), "d_ref rebuild prefix");
+    expect(d_ref.context_slot(2, d_taps_rew.as(), 4, rew_pos, err), "d_ref rebuild rew suffix");
+
+    p::DFlash2Drafter::BatchSlotReq req_rew[2]{};
+    req_rew[0] = {2, 0, 0, rew_pos + 4, 7};
+    req_rew[1] = {1, 0, 0, pfx_s + n_suf, 11};
+    check_batch_parity(req_rew, 2, nullptr, "rewound_child2_plus_child1", true);
+
+    // Step 6A: Solo fallback materialization via draft_slot(3)
+    {
+        std::vector<int32_t> t_ref(size_t(nd), 0), t_cow(size_t(nd), 0);
+        std::vector<float> pr_ref(size_t(nd), 0.0f), pr_cow(size_t(nd), 0.0f);
+        p::metal_df2_ring_cow_set_override(0);
+        expect(d_ref.draft_slot(3, nullptr, 0, pfx_s + n_suf, 15, t_ref.data(), pr_ref.data(), err),
+               "d_ref draft_slot(3)");
+        p::metal_df2_ring_cow_set_override(1);
+        expect(d_cow.draft_slot(3, nullptr, 0, pfx_s + n_suf, 15, t_cow.data(), pr_cow.data(), err),
+               "d_cow draft_slot(3) solo materialize fallback");
+        expect(d_cow.debug_slot_cow_use_count(3) == 0, "solo draft_slot(3) must materialize and detach CoW");
+        expect(d_cow.debug_slot_cow_use_count(1) == 62, "after slot 3 materialize: remaining use_count == 62");
+        for (int i = 0; i < nd; ++i) {
+            if (t_cow[size_t(i)] != t_ref[size_t(i)] || std::fabs(pr_cow[size_t(i)] - pr_ref[size_t(i)]) > 2e-2f) {
+                ++bad;
+            }
+        }
+    }
+
+    // Step 6B: Runtime flag-OFF fallback materialization via draft_batch on slot 4
+    p::DFlash2Drafter::BatchSlotReq req_fb[1] = {{4, 0, 0, pfx_s + n_suf, 19}};
+    check_batch_parity(req_fb, 1, nullptr, "flag_off_materialize_fallback", /*cow_flag_on=*/false);
+    expect(d_cow.debug_slot_cow_use_count(4) == 0, "flag-OFF draft_batch must materialize slot 4");
+    expect(d_cow.debug_slot_cow_use_count(1) == 61, "after slot 4 fallback: remaining use_count == 61");
+
+    // Step 6C: Overwrite dirty CoW child slot 5 from pos0 == 0 without reset_slot() -> must detach AND bump epoch
+    {
+        p::metal_df2_ring_cow_set_override(1);
+        expect(d_cow.context_slot(5, d_taps_mut.as(), 16, 0, err), "d_cow overwrite dirty slot 5 at pos0=0");
+        expect(d_cow.debug_slot_cow_use_count(5) == 0, "pos0=0 write must detach CoW on slot 5");
+        expect(d_cow.debug_slot_cow_use_count(1) == 60, "after slot 5 detach: remaining use_count == 60");
+        p::metal_df2_ring_cow_set_override(0);
+        d_ref.reset_slot(5);
+        expect(d_ref.context_slot(5, d_taps_mut.as(), 16, 0, err), "d_ref clean slot 5 at pos0=0");
+        p::DFlash2Drafter::BatchSlotReq req_s5_new[1] = {{5, 0, 0, 16, 21}};
+        check_batch_parity(req_s5_new, 1, nullptr, "on_slot_write_pos0_fresh16", true);
+        // Query at old suffix end (pfx_s + n_suf): stale private tags [4096..4100) must be invalid!
+        p::DFlash2Drafter::BatchSlotReq req_s5_stale[1] = {{5, 0, 0, pfx_s + n_suf, 23}};
+        check_batch_parity(req_s5_stale, 1, nullptr, "on_slot_write_pos0_stale_tags_invalidated", true);
+    }
+
+    // Step 6D: Truncate mutated CoW child slot 6 to exact fork boundary (pos == pfx_s) -> must restore priv_dirty=false & bump epoch
+    {
+        p::metal_df2_ring_cow_set_override(1);
+        d_cow.reset_slot(63);
+        expect(d_cow.debug_slot_cow_use_count(6) == 59, "before exact-boundary truncate: use_count == 59");
+        d_cow.truncate_slot(6, pfx_s);
+        expect(d_cow.debug_slot_cow_pfx_s(6) == pfx_s, "truncate_slot(6, pfx_s) keeps pfx_s");
+        const uint64_t vram_before_refork = d_cow.vram_bytes();
+        expect(d_cow.copy_slot(6, 63, err), "re-fork slot 6 -> 63 after exact-boundary truncate");
+        expect(d_cow.vram_bytes() == vram_before_refork,
+               "re-fork after exact-boundary truncate must take O(1) path (0 VRAM alloc)");
+        expect(d_cow.debug_slot_cow_use_count(6) == 60, "re-fork slot 6 -> 63 restores use_count == 60");
+        p::metal_df2_ring_cow_set_override(0);
+        d_ref.reset_slot(6);
+        expect(d_ref.context_slot(6, d_taps_pfx.as(), n_pfx, pfx_pos0, err), "d_ref rebuild clean prefix slot 6");
+        p::DFlash2Drafter::BatchSlotReq req_tr[1] = {{6, 0, 0, pfx_s + n_suf, 25}};
+        check_batch_parity(req_tr, 1, nullptr, "truncate_exact_pfx_s_stale_tags_invalidated", true);
+    }
+
+    // Step 6E: Invalid draft_launch(pos0 < 0) must not mutate CoW slot 0, then draft_slots() must materialize CoW slot 0
+    {
+        p::metal_df2_ring_cow_set_override(1);
+        expect(d_cow.copy_slot(6, 0, err), "attach CoW prefix to slot 0");
+        expect(d_cow.debug_slot_cow_use_count(0) == 61, "slot 0 holds shared CoW prefix (use_count == 61)");
+        std::string bad_err;
+        expect(!d_cow.draft_launch(nullptr, 0, -1, 5, bad_err), "draft_launch(pos0=-1) must fail");
+        expect(d_cow.debug_slot_cow_use_count(0) == 61, "failed draft_launch must not mutate slot 0 CoW state");
+
+        p::metal_df2_ring_cow_set_override(0);
+        expect(d_ref.copy_slot(6, 0, err), "d_ref copy clean prefix slot 6 -> 0");
+        std::vector<int32_t> t_ms_ref(size_t(nd), 0), t_ms_cow(size_t(nd), 0);
+        std::vector<float> p_ms_ref(size_t(nd), 0.0f), p_ms_cow(size_t(nd), 0.0f);
+        p::DFlash2Drafter::SlotDraftItem item_ref{};
+        item_ref.slot = 0;
+        item_ref.taps = d_taps_rew.as();
+        item_ref.n_new = 4;
+        item_ref.pos0 = pfx_s;
+        item_ref.anchor = 29;
+        item_ref.drafts = t_ms_ref.data();
+        item_ref.probs = p_ms_ref.data();
+        p::DFlash2Drafter::SlotDraftItem item_cow = item_ref;
+        item_cow.drafts = t_ms_cow.data();
+        item_cow.probs = p_ms_cow.data();
+
+        p::metal_df2_attn_1pass_set_override(0);
+        p::metal_df2_ring_cow_set_override(0);
+        expect(d_ref.draft_slots(&item_ref, 1, nd, err), "d_ref draft_slots(slot 0)");
+        p::metal_df2_attn_1pass_set_override(1);
+        p::metal_df2_ring_cow_set_override(1);
+        expect(d_cow.draft_slots(&item_cow, 1, nd, err), "d_cow draft_slots(CoW slot 0)");
+        expect(d_cow.debug_slot_cow_use_count(0) == 0, "draft_slots must materialize CoW slot 0");
+        expect(d_cow.debug_slot_cow_use_count(1) == 60, "after draft_slots(0): remaining use_count == 60");
+        for (int i = 0; i < nd; ++i) {
+            if (t_ms_cow[size_t(i)] != t_ms_ref[size_t(i)] ||
+                std::fabs(p_ms_cow[size_t(i)] - p_ms_ref[size_t(i)]) > 2e-2f) {
+                ++bad;
+            }
+        }
+    }
+
+    // Step 6F: CoW compatibility seams with copy_slot_many, save_slot_ring_host, and load_slot_ring_host
+    {
+        p::metal_df2_attn_1pass_set_override(1);
+        p::metal_df2_ring_cow_set_override(1);
+
+        // (1) copy_slot_many(src_empty=true) detaches stale CoW refs on destinations
+        expect(d_cow.copy_slot_many(0, {60, 61, 62}, /*src_empty=*/true, err), "6F: copy_slot_many(src_empty=true)");
+        expect(d_cow.debug_slot_cow_use_count(60) == 0 && d_cow.debug_slot_cow_use_count(61) == 0 &&
+                   d_cow.debug_slot_cow_use_count(62) == 0,
+               "6F: copy_slot_many(src_empty=true) detaches CoW on {60,61,62}");
+        expect(d_cow.debug_slot_cow_use_count(1) == 57, "6F: use_count == 57 after detaching {60,61,62}");
+
+        // (2) copy_slot_many(src_empty=false) from a lazy CoW slot takes O(1) zero-copy CoW path (0 VRAM alloc)
+        const uint64_t vram_before_csm = d_cow.vram_bytes();
+        expect(d_cow.copy_slot_many(8, {60, 61, 62}, /*src_empty=*/false, err),
+               "6F: copy_slot_many from lazy CoW slot 8 -> {60,61,62}");
+        expect(d_cow.vram_bytes() == vram_before_csm, "6F: copy_slot_many O(1) CoW fork allocates 0 B");
+        expect(d_cow.debug_slot_cow_use_count(60) == 60 && d_cow.debug_slot_cow_pfx_s(62) == pfx_s,
+               "6F: copy_slot_many restores use_count == 60 and pfx_s == 4096");
+        expect(!d_cow.debug_slot_has_private_ring(60) && !d_cow.debug_slot_has_private_ring(61) &&
+                   !d_cow.debug_slot_has_private_ring(62),
+               "6F: copy_slot_many keeps {60,61,62} private rings unallocated");
+
+        // (3) save_slot_ring_host materializes both a CoW+suffix slot (1) and a pure lazy CoW slot (60)
+        const size_t host_ring_bytes = d_cow.slot_ring_bytes();
+        expect(host_ring_bytes == one_ring_bytes && d_ref.slot_ring_bytes() == one_ring_bytes,
+               "6F: slot_ring_bytes matches FP16 ring size");
+        std::vector<uint8_t> buf_cow1(host_ring_bytes, 0), buf_ref1(host_ring_bytes, 0);
+        std::vector<uint8_t> buf_cow60(host_ring_bytes, 0), buf_ref6(host_ring_bytes, 0);
+        int32_t ep_cow1 = -1, ep_ref1 = -1, ep_cow60 = -1, ep_ref6 = -1;
+        expect(d_cow.save_slot_ring_host(1, buf_cow1.data(), ep_cow1, err),
+               "6F: save_slot_ring_host(CoW+suffix slot 1)");
+        expect(d_cow.debug_slot_cow_use_count(1) == 0 && d_cow.debug_slot_cow_use_count(6) == 59,
+               "6F: save(slot 1) materializes and detaches CoW");
+        expect(d_cow.save_slot_ring_host(60, buf_cow60.data(), ep_cow60, err),
+               "6F: save_slot_ring_host(pure lazy CoW slot 60)");
+        expect(d_cow.debug_slot_cow_use_count(60) == 0 && d_cow.debug_slot_cow_use_count(6) == 58,
+               "6F: save(slot 60) materializes and detaches CoW");
+        expect(d_ref.save_slot_ring_host(1, buf_ref1.data(), ep_ref1, err), "6F: d_ref save_slot_ring_host(slot 1)");
+        expect(d_ref.save_slot_ring_host(6, buf_ref6.data(), ep_ref6, err), "6F: d_ref save_slot_ring_host(slot 6)");
+
+        auto verify_host_ring = [&](const std::vector<uint8_t>& got, int32_t ep_got,
+                                    const std::vector<uint8_t>& ref, int32_t ep_ref,
+                                    int pos_lo, int pos_hi, const char* lbl) {
+            constexpr int kR = p::DFlash2Drafter::kRing;
+            const size_t kv_bytes = size_t(kR) * size_t(fx.NKV) * size_t(kHd) * sizeof(uint16_t);
+            const size_t tag_off = size_t(fx.L) * 2u * kv_bytes;
+            const uint64_t ep_got_hi = uint64_t(uint32_t(ep_got)) << 32;
+            const uint64_t ep_ref_hi = uint64_t(uint32_t(ep_ref)) << 32;
+            std::vector<uint8_t> in_range(size_t(kR), 0);
+            int tag_mm = 0;
+            int kv_mm = 0;
+            for (int pos = pos_lo; pos < pos_hi; ++pos) {
+                const int rs = pos % kR;
+                in_range[size_t(rs)] = 1;
+                int64_t tg_got = -1, tg_ref = -1;
+                std::memcpy(&tg_got, got.data() + tag_off + size_t(rs) * sizeof(int64_t), sizeof(int64_t));
+                std::memcpy(&tg_ref, ref.data() + tag_off + size_t(rs) * sizeof(int64_t), sizeof(int64_t));
+                const int64_t exp_got = static_cast<int64_t>(ep_got_hi | (uint64_t(pos) & 0xFFFFFFFFULL));
+                const int64_t exp_ref = static_cast<int64_t>(ep_ref_hi | (uint64_t(pos) & 0xFFFFFFFFULL));
+                if (tg_got != exp_got || tg_ref != exp_ref) ++tag_mm;
+                for (int l = 0; l < fx.L; ++l) {
+                    const size_t k_base = size_t(l) * 2u * kv_bytes;
+                    const size_t v_base = k_base + kv_bytes;
+                    for (int kvh = 0; kvh < fx.NKV; ++kvh) {
+                        const size_t row_b = (size_t(kvh) * size_t(kR) + size_t(rs)) * size_t(kHd) * sizeof(uint16_t);
+                        for (int d = 0; d < kHd; ++d) {
+                            uint16_t gk = 0, rk = 0, gv = 0, rv = 0;
+                            const size_t eb = row_b + size_t(d) * sizeof(uint16_t);
+                            std::memcpy(&gk, got.data() + k_base + eb, sizeof(uint16_t));
+                            std::memcpy(&rk, ref.data() + k_base + eb, sizeof(uint16_t));
+                            std::memcpy(&gv, got.data() + v_base + eb, sizeof(uint16_t));
+                            std::memcpy(&rv, ref.data() + v_base + eb, sizeof(uint16_t));
+                            if (std::fabs(ggml_fp16_to_fp32(gk) - ggml_fp16_to_fp32(rk)) > 1e-3f ||
+                                std::fabs(ggml_fp16_to_fp32(gv) - ggml_fp16_to_fp32(rv)) > 1e-3f) {
+                                ++kv_mm;
+                            }
+                        }
+                    }
+                }
+            }
+            for (int rs = 0; rs < kR; ++rs) {
+                if (in_range[size_t(rs)]) continue;
+                int64_t tg_got = -1;
+                std::memcpy(&tg_got, got.data() + tag_off + size_t(rs) * sizeof(int64_t), sizeof(int64_t));
+                if (tg_got != -1 && (static_cast<uint64_t>(tg_got) >> 32) == uint64_t(uint32_t(ep_got))) ++tag_mm;
+            }
+            if (tag_mm > 0 || kv_mm > 0) {
+                std::printf("FAIL cow_lifecycle 6F %s: tag_mm=%d kv_mm=%d\n", lbl, tag_mm, kv_mm);
+                bad += tag_mm + kv_mm;
+            }
+        };
+        verify_host_ring(buf_cow1, ep_cow1, buf_ref1, ep_ref1, pfx_pos0, pfx_s + n_suf, "save_cow_suffix_slot1");
+        verify_host_ring(buf_cow60, ep_cow60, buf_ref6, ep_ref6, pfx_pos0, pfx_s, "save_cow_lazy_slot60");
+
+        // (4) load_slot_ring_host onto active CoW slot 61 detaches old CoW ref and reconstructs high_pos
+        expect(d_cow.load_slot_ring_host(61, buf_cow1.data(), ep_cow1, err),
+               "6F: load_slot_ring_host(slot 61) from saved prefix+suffix");
+        expect(d_cow.debug_slot_cow_use_count(61) == 0 && d_cow.debug_slot_cow_use_count(6) == 57,
+               "6F: load(slot 61) detaches old CoW ref");
+
+        // (5) Subsequent CoW fork from loaded slot 61 via copy_slot_many(61 -> {62, 63})
+        const uint64_t vram_before_loaded_fork = d_cow.vram_bytes();
+        expect(d_cow.copy_slot_many(61, {62, 63}, /*src_empty=*/false, err),
+               "6F: copy_slot_many from loaded slot 61 -> {62,63}");
+        expect(d_cow.vram_bytes() - vram_before_loaded_fork == one_ring_bytes,
+               "6F: fork from loaded slot allocates exactly 1 shared snapshot");
+        expect(d_cow.debug_slot_cow_use_count(6) == 55,
+               "6F: old CoW snapshot use_count drops to 55 after {62,63} re-fork");
+        expect(d_cow.debug_slot_cow_use_count(61) == 3 && d_cow.debug_slot_cow_use_count(62) == 3 &&
+                   d_cow.debug_slot_cow_use_count(63) == 3,
+               "6F: loaded-slot CoW snapshot use_count == 3 across {61,62,63}");
+        expect(d_cow.debug_slot_cow_pfx_s(62) == pfx_s + n_suf && d_cow.debug_slot_cow_pfx_s(63) == pfx_s + n_suf,
+               "6F: loaded-slot CoW fork pfx_s == 4100 (prefix + suffix)");
+        expect(!d_cow.debug_slot_has_private_ring(62) && !d_cow.debug_slot_has_private_ring(63),
+               "6F: loaded-slot CoW children {62,63} remain lazy");
+
+        // (6) Verify draft_batch parity on loaded + CoW-forked {61, 62, 63} against d_ref {1, 2, 3}
+        p::metal_df2_attn_1pass_set_override(0);
+        p::metal_df2_ring_cow_set_override(0);
+        expect(d_ref.copy_slot_many(1, {2, 3}, /*src_empty=*/false, err), "6F: d_ref copy_slot_many(1 -> {2,3})");
+        p::DFlash2Drafter::BatchSlotReq reqs_6f_ref[3] = {
+            {1, 0, 0, pfx_s + n_suf, 31},
+            {2, 0, 0, pfx_s + n_suf, 32},
+            {3, 0, 0, pfx_s + n_suf, 33},
+        };
+        p::DFlash2Drafter::BatchSlotReq reqs_6f_cow[3] = {
+            {61, 0, 0, pfx_s + n_suf, 31},
+            {62, 0, 0, pfx_s + n_suf, 32},
+            {63, 0, 0, pfx_s + n_suf, 33},
+        };
+        std::vector<int32_t> tok_6f_ref(size_t(3 * nd), 0), tok_6f_cow(size_t(3 * nd), 0);
+        std::vector<float> p_6f_ref(size_t(3 * nd), 0.0f), p_6f_cow(size_t(3 * nd), 0.0f);
+        expect(d_ref.draft_batch(nullptr, reqs_6f_ref, 3, tok_6f_ref.data(), p_6f_ref.data(), nd, err),
+               "6F: d_ref draft_batch({1,2,3})");
+        p::metal_df2_attn_1pass_set_override(1);
+        p::metal_df2_ring_cow_set_override(1);
+        expect(d_cow.draft_batch(nullptr, reqs_6f_cow, 3, tok_6f_cow.data(), p_6f_cow.data(), nd, err),
+               "6F: d_cow draft_batch({61,62,63}) after load+CoW fork");
+        int mm_6f = 0;
+        for (size_t i = 0; i < tok_6f_ref.size(); ++i) {
+            if (!std::isfinite(p_6f_cow[i]) || std::fabs(p_6f_cow[i] - p_6f_ref[i]) > 2e-2f ||
+                tok_6f_cow[i] != tok_6f_ref[i]) {
+                ++mm_6f;
+            }
+        }
+        if (mm_6f > 0) {
+            std::printf("FAIL cow_lifecycle 6F draft_batch parity: %d mismatches\n", mm_6f);
+            bad += mm_6f;
+        }
+
+        // (7) Release the 2nd CoW snapshot via copy_slot_many(src_empty=true) so Step 7 tests the 1st snapshot
+        const uint64_t vram_before_6f_release = d_cow.vram_bytes();
+        expect(d_cow.copy_slot_many(0, {61, 62, 63}, /*src_empty=*/true, err),
+               "6F: copy_slot_many(src_empty=true) releases 2nd CoW snapshot");
+        expect(d_cow.debug_slot_cow_use_count(61) == 0 && d_cow.debug_slot_cow_use_count(62) == 0 &&
+                   d_cow.debug_slot_cow_use_count(63) == 0,
+               "6F: {61,62,63} detached after src_empty release");
+        expect(vram_before_6f_release - d_cow.vram_bytes() == one_ring_bytes,
+               "6F: releasing 2nd CoW snapshot frees exact one_ring_bytes VRAM");
+    }
+
+    // Step 7: Release ALL children -> verify refcount drops to 0 and snapshot VRAM is fully freed
+    const uint64_t vram_before_final_release = d_cow.vram_bytes();
+    for (int sl = 0; sl < 64; ++sl) {
+        d_cow.reset_slot(sl);
+    }
+    for (int sl = 0; sl < 64; ++sl) {
+        if (d_cow.debug_slot_cow_use_count(sl) != 0) {
+            std::printf("FAIL cow_lifecycle: slot %d refcount != 0 after release\n", sl);
+            ++bad;
+            break;
+        }
+    }
+    const uint64_t vram_after_final_release = d_cow.vram_bytes();
+    expect(vram_before_final_release - vram_after_final_release == one_ring_bytes,
+           "releasing all 64 children must free the shared snapshot ring VRAM (0 leak)");
+
+    std::printf("test_cow_slot_lifecycle (64-way fork, mutate, rewind, materialize fallback, release): %s\n",
+                bad ? "FAIL" : "OK");
     return bad;
 }
 
@@ -2782,6 +4029,9 @@ int main(int argc, char** argv) {
         bad += test_m32_nosk_gemm_parity(s, rng);
         bad += test_large_m_gemm_parity(s, rng);
         bad += test_icb_graph_replay(s, rng);
+        bad += test_attn_adapt_1pass_and_4chunk_parity(s, rng);
+        bad += test_attn_cow_2seg_parity(s, rng);
+        bad += test_cow_slot_lifecycle(rng);
     }
 
     ck(g::stream_destroy(s));

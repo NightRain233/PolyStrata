@@ -1,6 +1,7 @@
 #include "strata/poly/kernels.hpp"
 #include "hw_topo.hpp"
 #include "launch.hpp"
+#include "poly_prof.hpp"
 #include <algorithm>
 #include <climits>
 #include <cstdlib>
@@ -27,9 +28,9 @@ void store(const float* x,void* cache,void* scales,int n,int64_t pos,const long 
     if(n<=0 || rows<=0) return;
     if(kind && n%32) throw std::invalid_argument("Q8 KV rows must be a multiple of 32");
     Args a; a.p[0]=x;a.p[1]=cache;a.p[2]=scales;a.p[3]=at;a.dim=n;a.pos=pos;a.rows=rows;a.ring=ring;a.kind=kind;a.pfx_len=pfx_len;
-    if(__builtin_expect(gpu::metal::prof_level()>0,0)) {
+    if(__builtin_expect(strata::poly::metal_prof_any_active(),0)) {
         const uint64_t out_b=kind?(uint64_t(n/32)*34ULL*rows):(2ULL*uint64_t(n)*rows);
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::KvCopy,4ULL*uint64_t(n)*rows+out_b,0});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::KvCopy,4ULL*uint64_t(n)*rows+out_b,0);
     }
     const gpu::metal::Access modes[4]={gpu::metal::Access::R,gpu::metal::Access::W,gpu::metal::Access::W,gpu::metal::Access::R};
     const size_t sizes[4]={4ULL*size_t(n)*size_t(rows),0,0,at?16ULL*size_t(rows):0};
@@ -41,9 +42,9 @@ void head_norm_rope(const float* x,int stride,const float* w,float* y,int dim,in
     if(dim<=0 || dim>1024 || rot<0 || rot>dim || rot%2 || sections<=0) throw std::invalid_argument("Metal head norm/rope shape");
     Args a; a.p[0]=x;a.p[1]=w;a.p[2]=y;a.p[3]=freq;a.p[4]=axes;a.p[5]=at;
     a.dim=dim;a.stride=stride;a.heads=heads;a.rot=rot;a.scale=theta;a.pos=pos;a.rows=rows;a.eps=eps;a.sections=sections;
-    if(__builtin_expect(gpu::metal::prof_level()>0,0)) {
+    if(__builtin_expect(strata::poly::metal_prof_any_active(),0)) {
         const uint64_t elems=uint64_t(dim)*heads*rows;
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem,8ULL*elems,4ULL*elems});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::NormElem,8ULL*elems,4ULL*elems);
     }
     const size_t n_heads=size_t(rows)*size_t(heads);
     const size_t head_stride=stride?size_t(stride):size_t(dim);
@@ -60,9 +61,9 @@ void head_norm_rope_rows(const float* x,int stride,const float* w,float* y,int d
     if(rows<=0) return;
     Args a; a.p[0]=x;a.p[1]=w;a.p[2]=y;a.p[5]=turns;
     a.dim=dim;a.stride=stride;a.heads=heads;a.rot=rot;a.scale=theta;a.pos=0;a.rows=rows;a.eps=eps;a.sections=sections;a.kind=1;
-    if(__builtin_expect(gpu::metal::prof_level()>0,0)) {
+    if(__builtin_expect(strata::poly::metal_prof_any_active(),0)) {
         const uint64_t elems=uint64_t(dim)*heads*rows;
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem,8ULL*elems,4ULL*elems});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::NormElem,8ULL*elems,4ULL*elems);
     }
     const size_t n_heads=size_t(rows)*size_t(heads);
     const size_t head_stride=stride?size_t(stride):size_t(dim);
@@ -97,8 +98,8 @@ void store_q4(const float* x,block_q4_0* out,int n,int64_t pos,int rows,void* s)
     if(n%32) throw std::invalid_argument("Q4 KV rows must be a multiple of 32");
     Args a; a.p[0]=x;a.p[1]=out;a.dim=n;a.pos=pos;a.rows=rows;
     const size_t nb=size_t(n)/32;
-    if(__builtin_expect(gpu::metal::prof_level()>0,0))
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::KvCopy,4ULL*uint64_t(n)*rows+18ULL*uint64_t(nb)*rows,0});
+    if(__builtin_expect(strata::poly::metal_prof_any_active(),0))
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::KvCopy,4ULL*uint64_t(n)*rows+18ULL*uint64_t(nb)*rows,0);
     const gpu::metal::Access modes[2]={gpu::metal::Access::R,gpu::metal::Access::W};
     const size_t sizes[2]={4ULL*size_t(n)*size_t(rows),0ULL};
     run("poly_store_q4",a,s,{uint32_t((nb*size_t(rows)+255)/256),1,1},{a.p,2,true,nullptr,modes,sizes},256);
@@ -108,8 +109,8 @@ void store_q4_at(const float* x,block_q4_0* out,int n,const long long* at,int ro
     if(n%32) throw std::invalid_argument("Q4 KV rows must be a multiple of 32");
     Args a; a.p[0]=x;a.p[1]=out;a.p[3]=at;a.dim=n;a.rows=rows;a.ring=ring;
     const size_t nb=size_t(n)/32;
-    if(__builtin_expect(gpu::metal::prof_level()>0,0))
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::KvCopy,4ULL*uint64_t(n)*rows+18ULL*uint64_t(nb)*rows,0});
+    if(__builtin_expect(strata::poly::metal_prof_any_active(),0))
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::KvCopy,4ULL*uint64_t(n)*rows+18ULL*uint64_t(nb)*rows,0);
     const gpu::metal::Access modes[4]={gpu::metal::Access::R,gpu::metal::Access::W,gpu::metal::Access::R,gpu::metal::Access::R};
     const size_t sizes[4]={4ULL*size_t(n)*size_t(rows),0ULL,0ULL,at?8ULL:0ULL};
     run("poly_store_q4",a,s,{uint32_t((nb*size_t(rows)+255)/256),1,1},{a.p,4,true,nullptr,modes,sizes},256);
@@ -119,8 +120,8 @@ void dequant_q4_to_q8(const block_q4_0* in,int8_t* codes,uint16_t* scales,int n,
     if(n%32) throw std::invalid_argument("Q4 KV rows must be a multiple of 32");
     Args a; a.p[0]=in;a.p[1]=codes;a.p[2]=scales;a.p[3]=at;a.dim=n;a.rows=rows;
     const size_t nb=size_t(n)/32;
-    if(__builtin_expect(gpu::metal::prof_level()>0,0))
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::KvCopy,18ULL*uint64_t(nb)*rows+uint64_t(n)*rows+2ULL*uint64_t(nb)*rows,0});
+    if(__builtin_expect(strata::poly::metal_prof_any_active(),0))
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::KvCopy,18ULL*uint64_t(nb)*rows+uint64_t(n)*rows+2ULL*uint64_t(nb)*rows,0);
     const gpu::metal::Access modes[4]={gpu::metal::Access::R,gpu::metal::Access::W,gpu::metal::Access::W,gpu::metal::Access::R};
     const size_t sizes[4]={0ULL,0ULL,0ULL,at?8ULL:0ULL};
     run("poly_dequant_q4_to_q8",a,s,{uint32_t((nb*size_t(rows)+255)/256),1,1},{a.p,4,true,nullptr,modes,sizes},256);
@@ -249,10 +250,10 @@ void attend(const float* q,const uint16_t* k,const uint16_t* v,int64_t pos,int r
         shared=std::max((size_t(groups)*size_t(nh_tile)*(dim+2)*4+31)/16*16,sq_bytes);
     }
     if(splits>1) { a.stride=splits;a.p[9]=scratch; }
-    if(__builtin_expect(gpu::metal::prof_level()>0,0)) {
+    if(__builtin_expect(strata::poly::metal_prof_any_active(),0)) {
         const uint64_t kv_bytes=kq.codes?(uint64_t(keys)*kv*(dim+dim/16)*2ULL):(4ULL*uint64_t(keys)*kv*dim);
         const uint64_t b=8ULL*uint64_t(rows)*heads*dim+kv_bytes;
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::Attention,b,4ULL*uint64_t(rows)*heads*uint64_t(keys)*dim});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::Attention,b,4ULL*uint64_t(rows)*heads*uint64_t(keys)*dim);
     }
     const size_t q_b=4ULL*size_t(rows)*size_t(heads)*size_t(dim);
     const size_t at_b=at?16ULL*size_t(rows):0ULL;
@@ -465,10 +466,10 @@ void attend_batch(void*,const float* q,const uint16_t* k,const uint16_t* v,int64
     const int64_t keys=std::max<int64_t>(0LL,pos+rows-first);
     const size_t q_b=4ULL*size_t(rows)*size_t(heads)*size_t(dim);
     auto push_attn_prof=[&](size_t q_read_b) {
-        if(__builtin_expect(gpu::metal::prof_level()>0,0)) {
+        if(__builtin_expect(strata::poly::metal_prof_any_active(),0)) {
             const uint64_t kv_bytes=is_q8?(2ULL*uint64_t(keys)*kv*(dim+dim/16)):(4ULL*uint64_t(keys)*kv*dim);
             const uint64_t b=uint64_t(q_read_b)+uint64_t(q_b)+kv_bytes;
-            gpu::metal::prof_push_hint({gpu::metal::ProfCat::Attention,b,4ULL*uint64_t(rows)*heads*uint64_t(keys)*dim});
+            strata::poly::metal_prof_hint(gpu::metal::ProfCat::Attention,b,4ULL*uint64_t(rows)*heads*uint64_t(keys)*dim);
         }
     };
     const size_t ml_b=ml_out?8ULL*size_t(rows)*size_t(heads):0ULL;
@@ -521,8 +522,8 @@ void attend_batch(void*,const float* q,const uint16_t* k,const uint16_t* v,int64
             const void* refs_p[2]={q,qh};
             const gpu::metal::Access mp[2]={gpu::metal::Access::R,gpu::metal::Access::W};
             const size_t sp_b[2]={q_b,qh_b};
-            if(__builtin_expect(gpu::metal::prof_level()>0,0))
-                gpu::metal::prof_push_hint({gpu::metal::ProfCat::Attention,q_b+qh_b,0});
+            if(__builtin_expect(strata::poly::metal_prof_any_active(),0))
+                strata::poly::metal_prof_hint(gpu::metal::ProfCat::Attention,q_b+qh_b,0);
             const uint32_t pack_groups=uint32_t((uint64_t(rows)*uint64_t(heads)+3ULL)/4ULL);
             metal_detail::dispatch("poly_flash",flash_mpp_source(),"poly_flash_pack_q_256",ap,s,
                                    {pack_groups,1,1},128u,{refs_p,2,true,nullptr,mp,sp_b});
@@ -610,8 +611,8 @@ void attend_batch(void*,const float* q,const uint16_t* k,const uint16_t* v,int64
                         const void* refs_p[2]={q,qh};
                         const gpu::metal::Access mp[2]={gpu::metal::Access::R,gpu::metal::Access::W};
                         const size_t sp_b[2]={q_b,qh_b};
-                        if(__builtin_expect(gpu::metal::prof_level()>0,0))
-                            gpu::metal::prof_push_hint({gpu::metal::ProfCat::Attention,q_b+qh_b,0});
+                        if(__builtin_expect(strata::poly::metal_prof_any_active(),0))
+                            strata::poly::metal_prof_hint(gpu::metal::ProfCat::Attention,q_b+qh_b,0);
                         const uint32_t pack_groups=uint32_t((uint64_t(rows)*uint64_t(heads)+3ULL)/4ULL);
                         metal_detail::dispatch("poly_flash",flash_mpp_source(),"poly_flash_pack_q_128",ap,s,
                                                {pack_groups,1,1},128u,{refs_p,2,true,nullptr,mp,sp_b});
