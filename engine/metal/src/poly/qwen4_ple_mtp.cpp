@@ -1,12 +1,16 @@
 // metal/src/poly/qwen4_ple_mtp.cpp - Native Metal host launchers for zero-copy GPU PLE,
 // GPU token_embd gather, GPU-chained MTP pick, and DFlash2 fused greedy accept.
 #include "qwen4_ple_mtp.hpp"
+#include "hw_topo.hpp"
 #include "launch.hpp"
 #include "quantized.hpp"
+#include "qwen4_kernels.hpp"
 
 #include <Metal/Metal.hpp>
 
 #include <algorithm>
+#include <atomic>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -20,6 +24,31 @@ struct PleMtpArgs {
     float f[2]{};
 };
 static_assert(sizeof(PleMtpArgs) == 136);
+
+struct Tree16AcceptArgs {
+    const void* d_picks = nullptr;
+    const void* d_win_tok = nullptr;
+    const void* d_tree16 = nullptr;
+    void* d_meta_out = nullptr;
+    void* d_acc_out = nullptr;
+    int64_t pos0 = 0;
+    int32_t t = 0;
+    int32_t epoch = 0;
+    int32_t mask_tok = 0;
+    int32_t n_stop = 0;
+    int32_t stop_toks[8] = {};
+};
+static_assert(sizeof(Tree16AcceptArgs) == 96, "Tree16AcceptArgs size mismatch");
+
+std::atomic<int> g_tree16_fuse_next_override{-1};
+
+int parse_tree16_fuse_next_env() noexcept {
+    const char* v = std::getenv("STRATA_METAL_TREE16_FUSE_NEXT");
+    if (!v || !*v) return 0;
+    if (v[0] == '1' && v[1] == '\0') return 1;
+    if (v[0] == '2' && v[1] == '\0') return 2;
+    return 0;
+}
 
 const char* gather_type_suffix(uint32_t ggml_type) noexcept {
     if (ggml_type == 0u) return "f32";
@@ -193,6 +222,60 @@ void q4_df2_eval_accept(const Likeliest* d_picks, const int32_t* d_win_tok, int3
     metal_detail::dispatch("poly_qwen4_ple_mtp", ple_mtp_source(), "q4_df2_eval_accept", a, stream,
                            {1u, 1u, 1u}, 32u,
                            {a.p, 4u, true, nullptr, modes, sizes});
+}
+
+int metal_tree16_fuse_next_mode() noexcept {
+    if (!gpu::metal::optimize() || !metal_detail::hw_topo().is_apple10) return 0;
+    const int ov = g_tree16_fuse_next_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return (ov == 1 || ov == 2) ? ov : 0;
+    static const int env = parse_tree16_fuse_next_env();
+    return env;
+}
+
+void metal_tree16_fuse_next_set_override(int mode) noexcept {
+    g_tree16_fuse_next_override.store(mode, std::memory_order_relaxed);
+}
+
+void q4_df2_eval_accept_tree16(const Likeliest* d_picks, const int32_t* d_win_tok,
+                               const PolyTreeSpec16* d_tree16, int32_t* d_meta_out,
+                               int32_t* d_acc_out, int t, int64_t pos0, int32_t epoch,
+                               int32_t mask_tok, const int32_t* stop_toks, int n_stop,
+                               void* stream) {
+    if (t < 2 || t > PolyTreeSpec16::kMaxN)
+        throw std::invalid_argument("q4_df2_eval_accept_tree16: t must be in 2..16");
+    if (!d_picks || !d_win_tok || !d_tree16)
+        throw std::invalid_argument("q4_df2_eval_accept_tree16: null input buffer");
+    if (n_stop < 0 || n_stop > 8 || (n_stop > 0 && !stop_toks))
+        throw std::invalid_argument("q4_df2_eval_accept_tree16: invalid stop_toks");
+
+    Tree16AcceptArgs a{};
+    a.d_picks = d_picks;
+    a.d_win_tok = d_win_tok;
+    a.d_tree16 = d_tree16;
+    a.d_meta_out = d_meta_out;
+    a.d_acc_out = d_acc_out;
+    a.pos0 = pos0;
+    a.t = t;
+    a.epoch = epoch;
+    a.mask_tok = mask_tok;
+    a.n_stop = n_stop;
+    for (int i = 0; i < n_stop; ++i) a.stop_toks[i] = stop_toks[i];
+
+    const void* refs[5] = {d_picks, d_win_tok, d_tree16, d_meta_out, d_acc_out};
+    const gpu::metal::Access modes[5] = {
+        gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+        gpu::metal::Access::W, gpu::metal::Access::W,
+    };
+    const size_t sizes[5] = {
+        size_t(t) * sizeof(Likeliest),
+        size_t(t) * sizeof(int32_t),
+        sizeof(PolyTreeSpec16),
+        d_meta_out ? 32u * sizeof(int32_t) : 0u,
+        d_acc_out ? sizeof(Q4Tree16AccState) : 0u,
+    };
+    metal_detail::dispatch("poly_qwen4_ple_mtp", ple_mtp_source(), "q4_df2_eval_accept_tree16", a, stream,
+                           {1u, 1u, 1u}, 32u,
+                           {refs, 5u, true, nullptr, modes, sizes});
 }
 
 }  // namespace strata::poly

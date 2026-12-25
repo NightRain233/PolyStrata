@@ -5377,6 +5377,25 @@ void q4_ple_hist_commit(const float* ro_in, float* hist, int channels, int conv_
         {refs, 2u, true, nullptr, modes, sizes});
 }
 
+void q4_ple_hist_commit_dev(const float* ro_in, float* hist, int channels, int conv_k, int dil,
+                            const int32_t* d_acc, void* stream) {
+    if (channels <= 0 || !ro_in || !hist || !d_acc) return;
+    const int hlen = (conv_k - 1) * dil;
+    if (hlen <= 0 || hlen > 16) throw std::invalid_argument("q4_ple_hist_commit_dev: hist_len must be 1..16");
+    Q4Args a;
+    a.p[0] = ro_in;
+    a.p[1] = hist;
+    a.p[2] = d_acc;
+    a.n[0] = channels;
+    a.n[1] = hlen;
+    const void* refs[3] = {ro_in, hist, d_acc};
+    const gpu::metal::Access modes[3] = {
+        gpu::metal::Access::R, gpu::metal::Access::RW, gpu::metal::Access::R};
+    const size_t sizes[3] = {0ULL, 4ULL * size_t(channels) * size_t(hlen), sizeof(Q4Tree16AccState)};
+    run("q4_ple_hist_commit_dev_kernel", a, stream, {grid_div(size_t(channels), 256u), 1u, 1u}, 256u,
+        {refs, 3u, true, nullptr, modes, sizes});
+}
+
 void q4_gdn_decode_fused_ro(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
                             const float* past, float* ro_raw_qkv, float* ro_qkv, float* ro_alpha, float* ro_beta,
                             const float* dt, const float* a_vec, const float* state, const float* o_norm,
@@ -5484,6 +5503,20 @@ bool same_kv_compact_layers(const std::vector<Q4KvCompactLayer>& cached,
     return true;
 }
 
+bool same_tree16_idx_commit_layers(const std::vector<Q4Tree16IdxCommitLayer>& cached,
+                                   const Q4Tree16IdxCommitLayer* cur, int n_layers) noexcept {
+    if (static_cast<int>(cached.size()) != n_layers) return false;
+    for (int i = 0; i < n_layers; ++i) {
+        const Q4Tree16IdxCommitLayer& a = cached[size_t(i)];
+        const Q4Tree16IdxCommitLayer& b = cur[i];
+        if (a.ro_kraw_src != b.ro_kraw_src || a.w_k_norm != b.w_k_norm ||
+            a.idx_raw_ring != b.idx_raw_ring || a.idx_pool != b.idx_pool) {
+            return false;
+        }
+    }
+    return true;
+}
+
 template <class Entry>
 struct MappedLayerTableCache {
     std::mutex mu;
@@ -5581,21 +5614,19 @@ struct MappedLayerTableCache {
 
 namespace {
 
-void q4_gdn_commit_all_layers_impl(const Q4GdnRoLayer* h_layers, const Q4GdnRoLayer* cache_key, int n_layers,
-                                   int s_dim, int v_heads, int k_heads, int n_keep,
-                                   const Q4CommitPath* path, void* stream, bool try_v2,
-                                   bool state_bf16) {
-    if (n_layers <= 0 || n_keep <= 0) return;
-    if (s_dim != 128) throw std::invalid_argument("q4_gdn_commit_all_layers: requires s_dim == 128");
-    if (!h_layers) throw std::runtime_error("q4_gdn_commit_all_layers: null host layer table");
-
+MappedLayerTableCache<Q4GdnRoLayer>& gdn_ro_table_cache() {
     static MappedLayerTableCache<Q4GdnRoLayer> cache;
-    std::lock_guard<std::mutex> lk(cache.mu);
+    return cache;
+}
+
+void prepare_gdn_ro_table_cache(MappedLayerTableCache<Q4GdnRoLayer>& cache,
+                                const Q4GdnRoLayer* h_layers, const Q4GdnRoLayer* cache_key,
+                                int n_layers, void* stream, const char* fn_name) {
     const bool capturing = gpu::stream_capturing(static_cast<gpu::Stream>(stream));
     const bool hit = (!cache.has_host_mapped && cache.src == cache_key && cache.n == n_layers &&
                       cache.dev_tbl != nullptr && same_gdn_ro_layers(cache.host_copy, h_layers, n_layers));
     if (!hit) {
-        auto* dst = cache.prepare_write(n_layers, stream, capturing, "q4_gdn_commit_all_layers");
+        auto* dst = cache.prepare_write(n_layers, stream, capturing, fn_name);
         auto map_f = [&](float* ptr) -> float* {
             void* m = nullptr;
             auto rc = gpu::host_device_pointer_raw(&m, ptr);
@@ -5605,8 +5636,8 @@ void q4_gdn_commit_all_layers_impl(const Q4GdnRoLayer* h_layers, const Q4GdnRoLa
         };
         cache.refs.clear();
         cache.modes.clear();
-        cache.refs.reserve(1u + size_t(n_layers) * 6u);
-        cache.modes.reserve(1u + size_t(n_layers) * 6u);
+        cache.refs.reserve(2u + size_t(n_layers) * 6u);
+        cache.modes.reserve(2u + size_t(n_layers) * 6u);
         cache.refs.push_back(cache.dev_tbl);
         cache.modes.push_back(gpu::metal::Access::R);
         for (int i = 0; i < n_layers; ++i) {
@@ -5628,27 +5659,41 @@ void q4_gdn_commit_all_layers_impl(const Q4GdnRoLayer* h_layers, const Q4GdnRoLa
         cache.host_copy.assign(h_layers, h_layers + n_layers);
     }
     cache.note_use(stream, capturing);
+}
 
-    bool aligned_v2 = try_v2 && (s_dim == 128) && (k_heads > 0) && (v_heads > 0) &&
-                      ((k_heads & 3) == 0) && ((v_heads & 3) == 0) && ((v_heads % k_heads) == 0) &&
-                      (!path || n_keep <= 16);
-    if (aligned_v2) {
-        const auto* dev_tbl_view = static_cast<const Q4GdnRoLayer*>(gpu::host_view(cache.dev_tbl));
-        if (!dev_tbl_view) {
-            aligned_v2 = false;
-        } else {
-            for (int i = 0; i < n_layers; ++i) {
-                const uintptr_t p16 = uintptr_t(dev_tbl_view[i].past) |
-                                      uintptr_t(dev_tbl_view[i].raw_qkv) | uintptr_t(dev_tbl_view[i].qkv);
-                const uintptr_t smask = state_bf16 ? 7u : 15u;
-                if ((p16 & 15u) != 0u || (uintptr_t(dev_tbl_view[i].state) & smask) != 0u) {
-                    aligned_v2 = false;
-                    break;
-                }
-            }
+bool gdn_ro_table_v2_aligned(const MappedLayerTableCache<Q4GdnRoLayer>& cache, int n_layers,
+                             int s_dim, int v_heads, int k_heads, bool state_bf16) noexcept {
+    if (s_dim != 128 || k_heads <= 0 || v_heads <= 0 ||
+        (k_heads & 3) != 0 || (v_heads & 3) != 0 || (v_heads % k_heads) != 0) {
+        return false;
+    }
+    const auto* dev_tbl_view = static_cast<const Q4GdnRoLayer*>(gpu::host_view(cache.dev_tbl));
+    if (!dev_tbl_view) return false;
+    const uintptr_t smask = state_bf16 ? 7u : 15u;
+    for (int i = 0; i < n_layers; ++i) {
+        const uintptr_t p16 = uintptr_t(dev_tbl_view[i].past) |
+                              uintptr_t(dev_tbl_view[i].raw_qkv) | uintptr_t(dev_tbl_view[i].qkv);
+        if ((p16 & 15u) != 0u || (uintptr_t(dev_tbl_view[i].state) & smask) != 0u) {
+            return false;
         }
     }
+    return true;
+}
 
+void q4_gdn_commit_all_layers_impl(const Q4GdnRoLayer* h_layers, const Q4GdnRoLayer* cache_key, int n_layers,
+                                   int s_dim, int v_heads, int k_heads, int n_keep,
+                                   const Q4CommitPath* path, void* stream, bool try_v2,
+                                   bool state_bf16) {
+    if (n_layers <= 0 || n_keep <= 0) return;
+    if (s_dim != 128) throw std::invalid_argument("q4_gdn_commit_all_layers: requires s_dim == 128");
+    if (!h_layers) throw std::runtime_error("q4_gdn_commit_all_layers: null host layer table");
+
+    auto& cache = gdn_ro_table_cache();
+    std::lock_guard<std::mutex> lk(cache.mu);
+    prepare_gdn_ro_table_cache(cache, h_layers, cache_key, n_layers, stream, "q4_gdn_commit_all_layers");
+
+    const bool aligned_v2 = try_v2 && (!path || n_keep <= 16) &&
+                            gdn_ro_table_v2_aligned(cache, n_layers, s_dim, v_heads, k_heads, state_bf16);
     if (aligned_v2) {
         uint64_t path_lo = 0, path_hi = 0;
         pack_commit_path(path, path_lo, path_hi);
@@ -5690,6 +5735,62 @@ void q4_gdn_commit_all_layers_impl(const Q4GdnRoLayer* h_layers, const Q4GdnRoLa
     }
 }
 
+void q4_gdn_commit_all_layers_dev_impl(const Q4GdnRoLayer* h_layers, const Q4GdnRoLayer* cache_key, int n_layers,
+                                       int s_dim, int v_heads, int k_heads, const int32_t* d_acc,
+                                       void* stream, bool try_v2, bool state_bf16) {
+    if (n_layers <= 0 || !d_acc) return;
+    if (s_dim != 128) throw std::invalid_argument("q4_gdn_commit_all_layers_dev: requires s_dim == 128");
+    if (!h_layers) throw std::runtime_error("q4_gdn_commit_all_layers_dev: null host layer table");
+
+    auto& cache = gdn_ro_table_cache();
+    std::lock_guard<std::mutex> lk(cache.mu);
+    prepare_gdn_ro_table_cache(cache, h_layers, cache_key, n_layers, stream, "q4_gdn_commit_all_layers_dev");
+
+    cache.refs.push_back(d_acc);
+    cache.modes.push_back(gpu::metal::Access::R);
+    struct PopAcc {
+        std::vector<const void*>& r;
+        std::vector<gpu::metal::Access>& m;
+        ~PopAcc() { r.pop_back(); m.pop_back(); }
+    } pop_acc{cache.refs, cache.modes};
+
+    const bool aligned_v2 = try_v2 && ((uintptr_t(d_acc) & 3u) == 0u) &&
+                            gdn_ro_table_v2_aligned(cache, n_layers, s_dim, v_heads, k_heads, state_bf16);
+    if (aligned_v2) {
+        if (metal_detail::gdn_a10_commit_all_layers_v2_dev_dispatch(
+                cache.dev_tbl, d_acc, n_layers, s_dim, v_heads, k_heads, cache.refs.data(),
+                reinterpret_cast<const uint8_t*>(cache.modes.data()), cache.refs.size(), stream,
+                state_bf16)) {
+            return;
+        }
+    }
+
+    const int state_blocks = v_heads * (s_dim / 4);
+    const int conv_heads = 2 * k_heads + v_heads;
+    Q4Args a;
+    a.p[0] = cache.dev_tbl;
+    a.p[1] = d_acc;
+    a.n[0] = s_dim;
+    a.n[1] = v_heads;
+    a.n[2] = k_heads;
+    a.n[4] = state_blocks;
+
+    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+        const uint64_t st_b = (state_bf16 ? 2ULL : 4ULL) * uint64_t(n_layers) * uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim);
+        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GdnScan, 2ULL * st_b,
+                                    4ULL * uint64_t(n_layers) * 4ULL * uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim)});
+    }
+    if (state_bf16) {
+        run_bf16("q4_gdn_commit_all_layers_dev_kernel_bf16", a, stream,
+                 {uint32_t(state_blocks + conv_heads), uint32_t(n_layers), 1u}, 128u,
+                 {cache.refs.data(), cache.refs.size(), true, nullptr, cache.modes.data(), nullptr});
+    } else {
+        run("q4_gdn_commit_all_layers_dev_kernel", a, stream,
+            {uint32_t(state_blocks + conv_heads), uint32_t(n_layers), 1u}, 128u,
+            {cache.refs.data(), cache.refs.size(), true, nullptr, cache.modes.data(), nullptr});
+    }
+}
+
 }  // namespace
 
 void q4_gdn_commit_all_layers(const Q4GdnRoLayer* d_layers, int n_layers,
@@ -5700,6 +5801,16 @@ void q4_gdn_commit_all_layers(const Q4GdnRoLayer* d_layers, int n_layers,
     if (!h_layers) throw std::runtime_error("q4_gdn_commit_all_layers: d_layers has no Metal host_view");
     q4_gdn_commit_all_layers_impl(h_layers, d_layers, n_layers, s_dim, v_heads, k_heads, n_keep, path, stream,
                                   metal_gdn_commit_v2_enabled(), state_bf16);
+}
+
+void q4_gdn_commit_all_layers_dev(const Q4GdnRoLayer* d_layers, int n_layers,
+                                  int s_dim, int v_heads, int k_heads, const int32_t* d_acc,
+                                  void* stream, bool state_bf16) {
+    if (n_layers <= 0 || !d_acc) return;
+    const auto* h_layers = static_cast<const Q4GdnRoLayer*>(gpu::host_view(d_layers));
+    if (!h_layers) throw std::runtime_error("q4_gdn_commit_all_layers_dev: d_layers has no Metal host_view");
+    q4_gdn_commit_all_layers_dev_impl(h_layers, d_layers, n_layers, s_dim, v_heads, k_heads, d_acc, stream,
+                                      metal_gdn_commit_v2_enabled(), state_bf16);
 }
 
 void q4_gdn_commit_all_layers_host(const Q4GdnRoLayer* h_layers, int n_layers,
@@ -5718,6 +5829,16 @@ void q4_gdn_commit_all_layers_v2_raw(const Q4GdnRoLayer* d_layers, int n_layers,
     if (!h_layers) throw std::runtime_error("q4_gdn_commit_all_layers_v2_raw: d_layers has no Metal host_view");
     q4_gdn_commit_all_layers_impl(h_layers, d_layers, n_layers, s_dim, v_heads, k_heads, n_keep, path, stream, true,
                                   state_bf16);
+}
+
+void q4_gdn_commit_all_layers_dev_raw(const Q4GdnRoLayer* d_layers, int n_layers,
+                                      int s_dim, int v_heads, int k_heads, const int32_t* d_acc,
+                                      void* stream, bool try_v2, bool state_bf16) {
+    if (n_layers <= 0 || !d_acc) return;
+    const auto* h_layers = static_cast<const Q4GdnRoLayer*>(gpu::host_view(d_layers));
+    if (!h_layers) throw std::runtime_error("q4_gdn_commit_all_layers_dev_raw: d_layers has no Metal host_view");
+    q4_gdn_commit_all_layers_dev_impl(h_layers, d_layers, n_layers, s_dim, v_heads, k_heads, d_acc, stream, try_v2,
+                                      state_bf16);
 }
 }  // namespace metal_detail
 
@@ -6204,23 +6325,103 @@ void q4_tree16_idx_commit(const float* ro_kraw_src, const float* w_k_norm, float
         {refs, 4u, true, nullptr, modes, sizes});
 }
 
+void q4_tree16_idx_commit_all_layers_dev(const Q4Tree16IdxCommitLayer* h_layers, int n_layers,
+                                         bool pool_f16, int idx_dim, int idx_block, int n_rot,
+                                         float theta_scale, float eps, int64_t pos0, int64_t turn0,
+                                         const int32_t* d_acc, void* stream, int32_t pfx_blocks) {
+    if (n_layers <= 0 || !d_acc) return;
+    if (!h_layers)
+        throw std::invalid_argument("q4_tree16_idx_commit_all_layers_dev: null layer table");
+    if (idx_dim <= 0 || idx_dim > 256 || (idx_dim & 31) != 0)
+        throw std::invalid_argument("q4_tree16_idx_commit_all_layers_dev: idx_dim must be a multiple of 32 up to 256");
+    if (idx_block <= 0 || idx_block > 112)
+        throw std::invalid_argument("q4_tree16_idx_commit_all_layers_dev: invalid idx_block");
+    if (pos0 < 0 || pfx_blocks < 0)
+        throw std::invalid_argument("q4_tree16_idx_commit_all_layers_dev: pos0 and pfx_blocks must be >= 0");
+    for (int i = 0; i < n_layers; ++i) {
+        if (!h_layers[i].ro_kraw_src || !h_layers[i].w_k_norm ||
+            !h_layers[i].idx_raw_ring || !h_layers[i].idx_pool) {
+            throw std::invalid_argument("q4_tree16_idx_commit_all_layers_dev: null layer buffer");
+        }
+    }
 
-void q4_kv_compact_all_layers(const Q4KvCompactLayer* d_layers, int n_layers, int kv_mode,
-                              int n_kv, int head_dim, size_t q8_rs, int64_t pos0, int n_keep,
-                              Q4CommitPath path, void* stream, int64_t pfx_len) {
-    if (n_layers <= 0 || n_keep <= 1) return;
-    if (pfx_len < 0) throw std::invalid_argument("q4_kv_compact_all_layers: negative pfx_len");
-    if (pfx_len > 0 && pos0 < pfx_len) return;
-    const auto* hl = static_cast<const Q4KvCompactLayer*>(gpu::host_view(d_layers));
-    if (!hl) throw std::runtime_error("q4_kv_compact_all_layers: d_layers has no Metal host_view");
-
-    static MappedLayerTableCache<Q4KvCompactLayer> cache;
+    static MappedLayerTableCache<Q4Tree16IdxCommitLayer> cache;
     std::lock_guard<std::mutex> lk(cache.mu);
+    const bool capturing = gpu::stream_capturing(static_cast<gpu::Stream>(stream));
+    const bool hit = (!cache.has_host_mapped && cache.n == n_layers && cache.dev_tbl != nullptr &&
+                      same_tree16_idx_commit_layers(cache.host_copy, h_layers, n_layers));
+    if (!hit) {
+        auto* dst = cache.prepare_write(n_layers, stream, capturing, "q4_tree16_idx_commit_all_layers_dev");
+        auto map_p = [&](void* ptr) -> void* {
+            void* m = nullptr;
+            auto rc = gpu::host_device_pointer_raw(&m, ptr);
+            if (rc != gpu::kSuccess) throw std::runtime_error(gpu::error_string(rc));
+            if (m != ptr) cache.has_host_mapped = true;
+            return m;
+        };
+        cache.refs.clear();
+        cache.modes.clear();
+        cache.refs.reserve(2u + size_t(n_layers) * 4u);
+        cache.modes.reserve(2u + size_t(n_layers) * 4u);
+        cache.refs.push_back(cache.dev_tbl);
+        cache.modes.push_back(gpu::metal::Access::R);
+        for (int i = 0; i < n_layers; ++i) {
+            dst[i].ro_kraw_src  = static_cast<const float*>(map_p(const_cast<float*>(h_layers[i].ro_kraw_src)));
+            dst[i].w_k_norm     = static_cast<const float*>(map_p(const_cast<float*>(h_layers[i].w_k_norm)));
+            dst[i].idx_raw_ring = static_cast<float*>(map_p(h_layers[i].idx_raw_ring));
+            dst[i].idx_pool     = map_p(h_layers[i].idx_pool);
+            cache.refs.push_back(h_layers[i].ro_kraw_src);  cache.modes.push_back(gpu::metal::Access::R);
+            cache.refs.push_back(h_layers[i].w_k_norm);     cache.modes.push_back(gpu::metal::Access::R);
+            cache.refs.push_back(h_layers[i].idx_raw_ring); cache.modes.push_back(gpu::metal::Access::RW);
+            cache.refs.push_back(h_layers[i].idx_pool);     cache.modes.push_back(gpu::metal::Access::RW);
+        }
+        cache.src = nullptr;
+        cache.n = n_layers;
+        cache.host_copy.assign(h_layers, h_layers + n_layers);
+    }
+    cache.note_use(stream, capturing);
+
+    cache.refs.push_back(d_acc);
+    cache.modes.push_back(gpu::metal::Access::R);
+    struct PopAcc {
+        std::vector<const void*>& r;
+        std::vector<gpu::metal::Access>& m;
+        ~PopAcc() { r.pop_back(); m.pop_back(); }
+    } pop_acc{cache.refs, cache.modes};
+
+    Q4Args a;
+    a.p[0] = cache.dev_tbl;
+    a.p[1] = d_acc;
+    a.pos = pos0;
+    a.turn0 = turn0;
+    a.n[0] = idx_dim;
+    a.n[1] = idx_block;
+    a.n[2] = n_rot;
+    a.pfx_blocks = pfx_blocks;
+    a.f[0] = theta_scale;
+    a.f[1] = eps;
+
+    run(pool_f16 ? "q4_tree16_idx_commit_all_layers_dev_f16_kernel"
+                 : "q4_tree16_idx_commit_all_layers_dev_kernel",
+        a, stream, {1u, uint32_t(n_layers), 1u}, uint32_t(idx_dim),
+        {cache.refs.data(), cache.refs.size(), true, nullptr, cache.modes.data(), nullptr});
+}
+
+namespace {
+
+MappedLayerTableCache<Q4KvCompactLayer>& kv_compact_table_cache() {
+    static MappedLayerTableCache<Q4KvCompactLayer> cache;
+    return cache;
+}
+
+void prepare_kv_compact_table_cache(MappedLayerTableCache<Q4KvCompactLayer>& cache,
+                                    const Q4KvCompactLayer* hl, const Q4KvCompactLayer* d_layers,
+                                    int n_layers, void* stream, const char* fn_name) {
     const bool capturing = gpu::stream_capturing(static_cast<gpu::Stream>(stream));
     const bool hit = (!cache.has_host_mapped && cache.src == d_layers && cache.n == n_layers &&
                       cache.dev_tbl != nullptr && same_kv_compact_layers(cache.host_copy, hl, n_layers));
     if (!hit) {
-        auto* dst = cache.prepare_write(n_layers, stream, capturing, "q4_kv_compact_all_layers");
+        auto* dst = cache.prepare_write(n_layers, stream, capturing, fn_name);
         auto map_p = [&](void* ptr) -> void* {
             if (!ptr) return nullptr;
             void* m = nullptr;
@@ -6231,8 +6432,8 @@ void q4_kv_compact_all_layers(const Q4KvCompactLayer* d_layers, int n_layers, in
         };
         cache.refs.clear();
         cache.modes.clear();
-        cache.refs.reserve(1u + size_t(n_layers) * 6u);
-        cache.modes.reserve(1u + size_t(n_layers) * 6u);
+        cache.refs.reserve(2u + size_t(n_layers) * 6u);
+        cache.modes.reserve(2u + size_t(n_layers) * 6u);
         cache.refs.push_back(cache.dev_tbl);
         cache.modes.push_back(gpu::metal::Access::R);
         for (int i = 0; i < n_layers; ++i) {
@@ -6251,6 +6452,22 @@ void q4_kv_compact_all_layers(const Q4KvCompactLayer* d_layers, int n_layers, in
         cache.host_copy.assign(hl, hl + n_layers);
     }
     cache.note_use(stream, capturing);
+}
+
+}  // namespace
+
+void q4_kv_compact_all_layers(const Q4KvCompactLayer* d_layers, int n_layers, int kv_mode,
+                              int n_kv, int head_dim, size_t q8_rs, int64_t pos0, int n_keep,
+                              Q4CommitPath path, void* stream, int64_t pfx_len) {
+    if (n_layers <= 0 || n_keep <= 1) return;
+    if (pfx_len < 0) throw std::invalid_argument("q4_kv_compact_all_layers: negative pfx_len");
+    if (pfx_len > 0 && pos0 < pfx_len) return;
+    const auto* hl = static_cast<const Q4KvCompactLayer*>(gpu::host_view(d_layers));
+    if (!hl) throw std::runtime_error("q4_kv_compact_all_layers: d_layers has no Metal host_view");
+
+    auto& cache = kv_compact_table_cache();
+    std::lock_guard<std::mutex> lk(cache.mu);
+    prepare_kv_compact_table_cache(cache, hl, d_layers, n_layers, stream, "q4_kv_compact_all_layers");
 
     const size_t elems = size_t(n_kv) * size_t(head_dim);
     Q4Args a;
@@ -6261,6 +6478,39 @@ void q4_kv_compact_all_layers(const Q4KvCompactLayer* d_layers, int n_layers, in
     a.pfx_len = int32_t(pfx_len);
     a.n[0] = kv_mode; a.n[1] = n_kv; a.n[2] = head_dim; a.n[3] = n_keep;
     run("q4_kv_compact_all_layers_kernel", a, stream, {grid_div(elems, 256u), uint32_t(n_layers), 1u}, 256u,
+        {cache.refs.data(), cache.refs.size(), true, nullptr, cache.modes.data(), nullptr});
+}
+
+void q4_kv_compact_all_layers_dev(const Q4KvCompactLayer* d_layers, int n_layers, int kv_mode,
+                                  int n_kv, int head_dim, size_t q8_rs, int64_t pos0,
+                                  const int32_t* d_acc, void* stream, int64_t pfx_len) {
+    if (n_layers <= 0 || !d_acc) return;
+    if (pfx_len < 0) throw std::invalid_argument("q4_kv_compact_all_layers_dev: negative pfx_len");
+    if (pfx_len > 0 && pos0 < pfx_len) return;
+    const auto* hl = static_cast<const Q4KvCompactLayer*>(gpu::host_view(d_layers));
+    if (!hl) throw std::runtime_error("q4_kv_compact_all_layers_dev: d_layers has no Metal host_view");
+
+    auto& cache = kv_compact_table_cache();
+    std::lock_guard<std::mutex> lk(cache.mu);
+    prepare_kv_compact_table_cache(cache, hl, d_layers, n_layers, stream, "q4_kv_compact_all_layers_dev");
+
+    cache.refs.push_back(d_acc);
+    cache.modes.push_back(gpu::metal::Access::R);
+    struct PopAcc {
+        std::vector<const void*>& r;
+        std::vector<gpu::metal::Access>& m;
+        ~PopAcc() { r.pop_back(); m.pop_back(); }
+    } pop_acc{cache.refs, cache.modes};
+
+    const size_t elems = size_t(n_kv) * size_t(head_dim);
+    Q4Args a;
+    a.p[0] = cache.dev_tbl;
+    a.p[1] = d_acc;
+    a.pos = pos0;
+    a.v_rs = uint64_t(q8_rs);
+    a.pfx_len = int32_t(pfx_len);
+    a.n[0] = kv_mode; a.n[1] = n_kv; a.n[2] = head_dim;
+    run("q4_kv_compact_all_layers_dev_kernel", a, stream, {grid_div(elems, 256u), uint32_t(n_layers), 1u}, 256u,
         {cache.refs.data(), cache.refs.size(), true, nullptr, cache.modes.data(), nullptr});
 }
 
@@ -6275,6 +6525,18 @@ void q4_compact_rows_f32(float* buf, size_t row_floats, int n_keep, Q4CommitPath
     const size_t sizes[1] = {0ULL};
     run("q4_compact_rows_f32_kernel", a, stream, {grid_div(row_floats, 256u), 1u, 1u}, 256u,
         {a.p, 1u, true, nullptr, modes, sizes});
+}
+
+void q4_compact_rows_f32_dev(float* buf, size_t row_floats, const int32_t* d_acc, void* stream) {
+    if (!buf || row_floats == 0 || !d_acc) return;
+    Q4Args a;
+    a.p[0] = buf;
+    a.p[1] = d_acc;
+    a.v_rs = uint64_t(row_floats);
+    const gpu::metal::Access modes[2] = {gpu::metal::Access::RW, gpu::metal::Access::R};
+    const size_t sizes[2] = {0ULL, sizeof(Q4Tree16AccState)};
+    run("q4_compact_rows_f32_dev_kernel", a, stream, {grid_div(row_floats, 256u), 1u, 1u}, 256u,
+        {a.p, 2u, true, nullptr, modes, sizes});
 }
 
 

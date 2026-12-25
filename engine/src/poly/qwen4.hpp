@@ -105,6 +105,9 @@ protected:
         return df2_ ? std::min(opt_.window, df2_->block_size()) : opt_.window;
     }
     bool can_fuse_draft() const override;
+#if defined(STRATA_GPU_METAL)
+    bool can_fuse_tree16_draft() const override;
+#endif
     bool fuse_draft_after_window(const int32_t* w, int t) override;
     void on_fused_draft_synced() override;
     bool can_draft_extend() const override;
@@ -113,8 +116,8 @@ protected:
     bool is_dmtp_active() const override { return dmtp_ != nullptr; }
 #if !defined(STRATA_GPU_METAL)
     void finish_fused_draft() override;
-    void clear_fused_draft() override;
 #endif
+    void clear_fused_draft() override;
     bool ro_verify_supported() const override;
     bool ro_verify_active(int t) const override;
     void alloc_ro_verify() override;
@@ -1448,6 +1451,14 @@ private:
     PolyTreeSpec16* d_tree16_ = nullptr;
     PolyTreeSpec16* h_tree16_pin_ = nullptr;
     long long* d_tree_at_ = nullptr;
+    int32_t* d_tree16_acc_ = nullptr;
+    int32_t* h_tree16_acc_ = nullptr;
+    bool tree16_fused_active_ = false;
+    bool tree16_fused_uses_cs_ = false;
+    bool tree16_commit_fused_done_ = false;
+    bool tree16_landing_compacted_ = false;
+    int tree16_fused_acc_n_ = 0;
+    int8_t tree16_fused_acc_path_[8] = {};
     void stash_tree16_idx_kraw(const Block& B, const CacheSlot& S, bool use_qsa, int64_t pos, int64_t first,
                                int n, const long long* at);
 #endif

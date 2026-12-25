@@ -339,6 +339,89 @@ void q4_tree16_idx_commit(const float* ro_kraw_src, const float* w_k_norm, float
 void q4_gdn_commit_all_layers_host(const Q4GdnRoLayer* h_layers, int n_layers,
                                    int s_dim, int v_heads, int k_heads, int n_keep,
                                    const Q4CommitPath* path, void* stream, bool state_bf16 = false);
+
+/// Opt-in Apple10 GPU-resident Tree16 fused accept + device-driven commit + DF2 draft
+/// (STRATA_METAL_TREE16_FUSE_NEXT: 0 = OFF default, 1 = dual-queue MTLSharedEvent overlap, 2 = single-CB sequential).
+/// Always returns 0 on non-Apple10 or when gpu::metal::optimize() is false.
+int metal_tree16_fuse_next_mode() noexcept;
+/// Test override for STRATA_METAL_TREE16_FUSE_NEXT (-1 = read env, 0/1/2 = force mode; still gated on Apple10 + optimize).
+void metal_tree16_fuse_next_set_override(int mode) noexcept;
+
+/// 64-byte (16 x int32) host-visible acceptance descriptor written by `q4_df2_eval_accept_tree16`
+/// and read directly on GPU by device-driven Tree16 commit kernels.
+/// Word layout (as int32_t[16]):
+///   [0]     = right (n_acc - 1, in 0..7)
+///   [1]     = anchor (target greedy pick at final accepted node cur)
+///   [2]     = n_acc (1..8)
+///   [3]     = need_compact (0 or 1: 1 iff any step in 1..n_acc-1 has path[step] != step)
+///   [4..5]  = uint64_t path_lo (packed path[0..7], byte i = uint8_t(path[i]))
+///   [6..7]  = uint64_t path_hi (packed path[8..15], 0 for unused steps)
+///   [8..15] = reserved / zeroed
+struct alignas(16) Q4Tree16AccState {
+    int32_t right = 0;
+    int32_t anchor = 0;
+    int32_t n_acc = 0;
+    int32_t need_compact = 0;
+    uint64_t path_lo = 0;
+    uint64_t path_hi = 0;
+    int32_t reserved[8] = {};
+};
+static_assert(sizeof(Q4Tree16AccState) == 64, "Q4Tree16AccState size mismatch");
+static_assert(offsetof(Q4Tree16AccState, path_lo) == 16, "Q4Tree16AccState path_lo offset mismatch");
+static_assert(offsetof(Q4Tree16AccState, path_hi) == 24, "Q4Tree16AccState path_hi offset mismatch");
+
+/// Per-layer descriptor for batched single-dispatch multi-layer Tree16 QSA indexer device-driven commit.
+struct Q4Tree16IdxCommitLayer {
+    const float* ro_kraw_src = nullptr;
+    const float* w_k_norm = nullptr;
+    float* idx_raw_ring = nullptr;
+    void* idx_pool = nullptr;
+};
+static_assert(sizeof(Q4Tree16IdxCommitLayer) == 32, "Q4Tree16IdxCommitLayer size mismatch");
+
+/// GPU Tree16 greedy window acceptance + DFlash2 meta staging + device-driven commit state:
+/// Walks `d_tree16` against `d_picks[0..t-1]` and `d_win_tok[0..t-1]` (stopping before matching a child
+/// when the picked token matches any `stop_toks[0..n_stop-1]` or at `n_acc == 8`), writes `d_acc_out[0..15]`
+/// (`Q4Tree16AccState`), and populates `d_meta_out[0..31]` identically to `q4_df2_eval_accept`.
+void q4_df2_eval_accept_tree16(const Likeliest* d_picks, const int32_t* d_win_tok,
+                               const PolyTreeSpec16* d_tree16, int32_t* d_meta_out,
+                               int32_t* d_acc_out, int t, int64_t pos0, int32_t epoch,
+                               int32_t mask_tok, const int32_t* stop_toks, int n_stop,
+                               void* stream);
+
+/// Device-driven in-place forward row compaction reading `n_keep`/`need_compact`/`path` from `d_acc`.
+/// Early exits immediately on GPU if `d_acc[3] == 0 || d_acc[2] <= 1`.
+void q4_compact_rows_f32_dev(float* buf, size_t row_floats, const int32_t* d_acc, void* stream);
+
+/// Device-driven single-launch commit of all GDN layers reading `n_keep`/`path` from `d_acc`.
+void q4_gdn_commit_all_layers_dev(const Q4GdnRoLayer* d_layers, int n_layers,
+                                  int s_dim, int v_heads, int k_heads,
+                                  const int32_t* d_acc, void* stream, bool state_bf16 = false);
+
+/// Device-driven PLE history commit reading `n_keep`/`path` from `d_acc`.
+void q4_ple_hist_commit_dev(const float* ro_in, float* hist, int channels, int conv_k, int dil,
+                            const int32_t* d_acc, void* stream);
+
+/// Device-driven single-launch KV compaction across all attention layers reading `n_keep`/`need_compact`/`path`
+/// from `d_acc`. Early exits immediately on GPU if `d_acc[3] == 0 || d_acc[2] <= 1`.
+void q4_kv_compact_all_layers_dev(const Q4KvCompactLayer* d_layers, int n_layers, int kv_mode,
+                                  int n_kv, int head_dim, size_t q8_rs, int64_t pos0,
+                                  const int32_t* d_acc, void* stream, int64_t pfx_len = 0);
+
+/// Device-driven batched single-dispatch Tree16 QSA indexer commit across `n_layers` layers reading
+/// `n_keep`/`path` from `d_acc`.
+void q4_tree16_idx_commit_all_layers_dev(const Q4Tree16IdxCommitLayer* h_layers, int n_layers,
+                                         bool pool_f16, int idx_dim, int idx_block, int n_rot,
+                                         float theta_scale, float eps, int64_t pos0, int64_t turn0,
+                                         const int32_t* d_acc, void* stream, int32_t pfx_blocks = 0);
+
+namespace metal_detail {
+/// Direct test launcher for device-driven GDN commit selecting V2 (try_v2=true) or fallback (try_v2=false).
+void q4_gdn_commit_all_layers_dev_raw(const Q4GdnRoLayer* d_layers, int n_layers,
+                                      int s_dim, int v_heads, int k_heads,
+                                      const int32_t* d_acc, void* stream,
+                                      bool try_v2, bool state_bf16 = false);
+}  // namespace metal_detail
 #endif
 
 /// Single-launch KV compaction across all attention layers for accepted tree branch `path.idx[0..n_keep-1]`.

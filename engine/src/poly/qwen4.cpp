@@ -940,6 +940,12 @@ Qwen4::~Qwen4() {
     }
 #endif
 #if defined(STRATA_GPU_METAL)
+    clear_fused_draft();
+    if (d_tree16_acc_) {
+        cudaFree(d_tree16_acc_);
+        d_tree16_acc_ = nullptr;
+        h_tree16_acc_ = nullptr;
+    }
     if (ev_df2_multi_tap_) cudaEventDestroy((cudaEvent_t) ev_df2_multi_tap_);
 #endif
     if (ev_df2_tap_) cudaEventDestroy((cudaEvent_t) ev_df2_tap_);
@@ -4877,8 +4883,8 @@ void Qwen4::on_copy_seq_many(int from, const std::vector<int>& dsts) {
 }
 
 void Qwen4::on_bind(int prev, int next) {
-    (void) prev;
     if (in_kv_reclaim_hook()) return;
+    if (prev != next) clear_fused_draft();
     prefetched_il_ = -1;
     if (qsa_mc_hi_ > 0 && qsa_mc_seq_ != next) qsa_mc_clear();
     if (hostkv_on() && !batch_hostkv_on() && !hk_ready_cur()) hk_clear_all();
@@ -15495,8 +15501,176 @@ bool Qwen4::can_fuse_draft() const {
 #endif
 }
 
+#if defined(STRATA_GPU_METAL)
+bool Qwen4::can_fuse_tree16_draft() const {
+    if (metal_tree16_fuse_next_mode() <= 0) return false;
+    if (!df2_ || !df2_->has_device_embed() || !df2_->tree16_mode() || !df2_->landing()) return false;
+    if (df2_->block_size() > DFlash2Drafter::kMaxRows) return false;
+    if (!ev_df2_tap_ || !d_gdn_ro_ || gdn_ro_count_ <= 0 || !d_tree16_) return false;
+    if (!(dflash2_draw_context().temperature <= 0.0f)) return false;
+    if (bell_ || in_read_ || df2_ring_dirty_ || df2_row_off_ != 0 || df2_in_replay_ || df2_multi_on_) return false;
+    if (dmtp_ || (draft_ && draft_h_from_residual()) || next_ || split_ || pass_ || !all_cached() ||
+        basinkv_on() || loop_on() || kv_ring() != 0 || opt_.dump) {
+        return false;
+    }
+    if (bound_ != 0) return false;
+#if defined(STRATA_POLY_HAS_KV_COW)
+    if (seq_kv_cow_pfx_len(0) != 0) return false;
+#endif
+    if (metal_win_batch_df2_active()) {
+        if (df2_seqs_.empty()) return false;
+        const auto& s0 = df2_seqs_[0];
+        return s0.synced_pos == pos_ && !s0.pending_from_batch && s0.pending_n == 0;
+    }
+    if (hybrid_df2_enabled() && (df2_owner_seq_ != 0 || df2_synced_pos_ != pos_)) return false;
+    if (df2_pending_n_ != 0) return false;
+    return true;
+}
+#endif
+
 bool Qwen4::fuse_draft_after_window(const int32_t* w, int t) {
 #if defined(STRATA_GPU_METAL)
+    df2_l36_ev_ready_ = false;
+    tree16_fused_active_ = false;
+    tree16_fused_uses_cs_ = false;
+    tree16_commit_fused_done_ = false;
+    tree16_landing_compacted_ = false;
+    if (win_tree16_verify_) {
+        const int mode = metal_tree16_fuse_next_mode();
+        if (mode <= 0 || !can_fuse_tree16_draft() || !w || !d_picks_ || !d_tok_ids_ ||
+            t < 2 || t > PolyTreeSpec16::kMaxN) {
+            return false;
+        }
+        for (int i = 0; i < t; ++i) {
+            if ((int) cur_tree16_.depth[i] >= DFlash2Drafter::kMaxRows ||
+                image_at(pos_ + i) || w[i] < 0 || w[i] >= n_vocab_) {
+                return false;
+            }
+        }
+        const int max_win = std::max(opt_.window, tree16_max_nodes_);
+        const int room = (int) std::min<int64_t>(max_win - 1, opt_.max_context - pos_ - t);
+        if (room < 2) return false;
+        const int nd = std::min(room, df2_->block_size() - 1);
+        if (nd < 2) return false;
+        if (!df2_->config().use_sliding_window && pos_ + t + df2_->block_size() > DFlash2Drafter::kRing) {
+            return false;
+        }
+        if (nd != df2_->max_drafts()) df2_->set_max_drafts(nd);
+
+        if (!d_tree16_acc_) {
+            int32_t* dev_p = nullptr;
+            if (cudaMalloc(&dev_p, sizeof(Q4Tree16AccState)) != cudaSuccess || !dev_p) return false;
+            auto* hv = static_cast<int32_t*>(gpu::host_view(dev_p));
+            if (!hv) {
+                cudaFree(dev_p);
+                return false;
+            }
+            std::memset(hv, 0, sizeof(Q4Tree16AccState));
+            d_tree16_acc_ = dev_p;
+            h_tree16_acc_ = hv;
+        }
+
+        const int ctx_rows = std::min(t, DFlash2Drafter::kMaxRows);
+        std::string err;
+        if (!df2_->prepare_fused_tree16_graph(df2_->landing(), ctx_rows, err)) {
+            std::fprintf(stderr, "strata-poly: fused Tree16 DFlash2 prepare skipped (%s)\n", err.c_str());
+            return false;
+        }
+
+        if (!d_tok_embd_ && h_tok_ids_) {
+            std::memcpy(h_tok_ids_, w, (size_t) t * sizeof(int32_t));
+            copy2(h_tok_ids_, d_tok_ids_, t, nullptr, nullptr, 0, st_);
+        }
+
+        const bool have_kv_compact = (d_kv_compact_ != nullptr && kv_compact_count_ > 0);
+        if (have_kv_compact) refresh_kv_compact_table();
+        const int kv_mode = nvfp4_kv()
+                                ? 2
+                                : (opt_.kv_format == KvFmt::kQ4_0
+                                       ? 3
+                                       : (opt_.kv_format == KvFmt::kQ8_0 ? 1 : 0));
+
+        struct IdxGroup {
+            int idx_block = 0;
+            std::vector<Q4Tree16IdxCommitLayer> layers;
+        };
+        std::vector<IdxGroup> idx_groups;
+        const int64_t turn0 = (qsa_ro_kraw_ && qsa_ro_count_ > 0) ? turn(pos_) : 0;
+        if (qsa_ro_kraw_ && qsa_ro_count_ > 0) {
+            for (CacheSlot& S : slots_) {
+                if (S.qsa_ro_idx < 0 || !runs(S.il) || S.il >= n_layer_) continue;
+                const Block& B = blocks_[(size_t) S.il];
+                if (B.idx_block <= 0) continue;
+                float* kraw_src =
+                    qsa_ro_kraw_ + (size_t) S.qsa_ro_idx * (size_t) qsa_ro_max_rows_ * (size_t) idx_dim_;
+                Q4Tree16IdxCommitLayer layer{kraw_src, fp(B.idx_k_norm), S.idx_raw_ring, idx_pool_ptr(S)};
+                auto it = std::find_if(idx_groups.begin(), idx_groups.end(),
+                                       [&](const IdxGroup& g) { return g.idx_block == B.idx_block; });
+                if (it == idx_groups.end()) {
+                    idx_groups.push_back(IdxGroup{B.idx_block, {layer}});
+                } else {
+                    it->layers.push_back(layer);
+                }
+            }
+        }
+
+        q4_df2_eval_accept_tree16(d_picks_, d_tok_ids_, d_tree16_, df2_->device_meta(), d_tree16_acc_,
+                                  t, pos_, df2_->epoch_value(), df2_->mask_token(),
+                                  fuse_tree16_stop_toks_, fuse_tree16_n_stop_, st_);
+        q4_compact_rows_f32_dev(df2_->landing(), (size_t) df2_->n_taps() * (size_t) n_embd_,
+                                d_tree16_acc_, st_);
+
+        const auto run_commit_dev_on_st = [&]() {
+            gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_), true);
+            q4_gdn_commit_all_layers_dev(d_gdn_ro_, gdn_ro_count_, s_dim_, v_heads_, k_heads_,
+                                         d_tree16_acc_, st_, gdn_state_bf16_);
+            if (has_ple_ && runs(ple_layer_) && ple_ro_in_) {
+                q4_ple_hist_commit_dev(ple_ro_in_, blocks_[(size_t) ple_layer_].ple_hist,
+                                       hc_dim_, ple_conv_k_, ple_dil_, d_tree16_acc_, st_);
+            }
+            if (have_kv_compact) {
+                q4_kv_compact_all_layers_dev(d_kv_compact_, kv_compact_count_, kv_mode, n_kv_, head_dim_,
+                                             kv_rs_, pos_, d_tree16_acc_, st_, /*pfx_len=*/0);
+            }
+            for (const IdxGroup& grp : idx_groups) {
+                q4_tree16_idx_commit_all_layers_dev(grp.layers.data(), (int) grp.layers.size(),
+                                                    idx_pool_fp16(), idx_dim_, grp.idx_block, n_rot_,
+                                                    theta_scale_, rms_eps_, pos_, turn0, d_tree16_acc_,
+                                                    st_, /*pfx_blocks=*/0);
+            }
+        };
+
+        if (mode == 1) {
+            ck(cudaEventRecord((cudaEvent_t) ev_df2_tap_, cs(st_)), "tree16 fuse pre-commit ev");
+            ck(gpu::metal::submit(static_cast<gpu::Stream>(st_)), "tree16 fuse pre-commit submit");
+            ck(cudaStreamWaitEvent(cs(df2_->stream()), (cudaEvent_t) ev_df2_tap_, 0), "tree16 fuse df2 wait");
+            if (!df2_->draft_fused_tree16_after_window(df2_->landing(), ctx_rows, df2_->stream(), err)) {
+                tree16_landing_compacted_ = true;
+                std::fprintf(stderr, "strata-poly: fused Tree16 DFlash2 launch skipped (%s)\n", err.c_str());
+                return false;
+            }
+            ck(gpu::metal::submit(static_cast<gpu::Stream>(df2_->stream())), "tree16 fuse df2 submit");
+            run_commit_dev_on_st();
+            ck(gpu::metal::submit(static_cast<gpu::Stream>(st_)), "tree16 fuse commit submit");
+            tree16_fused_active_ = true;
+            tree16_fused_uses_cs_ = true;
+            tree16_commit_fused_done_ = true;
+        } else {
+            run_commit_dev_on_st();
+            if (!df2_->draft_fused_tree16_after_window(df2_->landing(), ctx_rows, st_, err)) {
+                throw std::runtime_error("DFlash2 fused Tree16 single-CB launch failed: " + err);
+            }
+            tree16_fused_active_ = true;
+            tree16_fused_uses_cs_ = false;
+            tree16_commit_fused_done_ = true;
+        }
+        df2_pending_n_ = 0;
+        df2_early_n_ = 0;
+        df2_fused_pos0_ = pos_;
+        df2_fused_n_ = t;  // refined to exact n_acc in on_fused_draft_synced()
+        return true;
+    }
+
     if (!can_fuse_draft() || pass_ || !d_picks_ || !d_tok_ids_ || t < 1 || t > DFlash2Drafter::kMaxRows) return false;
     for (int i = 0; i < t; ++i) {
         if (image_at(pos_ + i) || w[i] < 0 || w[i] >= n_vocab_) return false;
@@ -15543,6 +15717,46 @@ bool Qwen4::fuse_draft_after_window(const int32_t* w, int t) {
 void Qwen4::on_fused_draft_synced() {
 #if defined(STRATA_GPU_METAL)
     if (!df2_ || !fused_draft_ready_) return;
+    if (tree16_fused_active_) {
+        const bool uses_cs = tree16_fused_uses_cs_;
+        tree16_fused_active_ = false;
+        tree16_fused_uses_cs_ = false;
+        if (uses_cs) {
+            std::string err;
+            if (!df2_->sync_fused_stream(err)) {
+                tree16_commit_fused_done_ = false;
+                tree16_fused_acc_n_ = 0;
+                fused_draft_ready_ = false;
+                block_n_ = 0;
+                throw std::runtime_error("DFlash2 fused Tree16 stream sync failed: " + err);
+            }
+        }
+        const int n_acc = h_tree16_acc_ ? h_tree16_acc_[2] : 0;
+        const uint64_t path_lo = h_tree16_acc_
+            ? (uint64_t(uint32_t(h_tree16_acc_[4])) | (uint64_t(uint32_t(h_tree16_acc_[5])) << 32))
+            : 0ull;
+        const uint64_t path_hi = h_tree16_acc_
+            ? (uint64_t(uint32_t(h_tree16_acc_[6])) | (uint64_t(uint32_t(h_tree16_acc_[7])) << 32))
+            : 0ull;
+        tree16_fused_acc_n_ = n_acc;
+        for (int i = 0; i < 8; ++i) {
+            tree16_fused_acc_path_[i] = int8_t((path_lo >> (i * 8)) & 0xFFull);
+        }
+        (void) path_hi;
+        int32_t toks[PolyTreeSpec16::kMaxN] = {};
+        float probs[PolyTreeSpec16::kMaxN] = {};
+        int out_n = 0;
+        const int max_win = std::max(opt_.window, tree16_window_cap());
+        const int max_out = std::clamp(max_win - 1, 0, PolyTreeSpec16::kMaxN - 1);
+        df2_->read_fused_tree16_draft(toks, probs, max_out, &out_n);
+        for (int i = 0; i < out_n; ++i) {
+            h_block_[i].token = toks[i];
+            h_block_[i].prob = probs[i];
+        }
+        block_n_ = out_n;
+        df2_fused_n_ = n_acc;
+        return;
+    }
     int32_t toks[DFlash2Drafter::kMaxDrafts] = {};
     float probs[DFlash2Drafter::kMaxDrafts] = {};
     int right = 0;
@@ -19522,6 +19736,30 @@ void Qwen4::commit_ro_verify_tree(int n, const PolyCommitPath& path) {
     if (n <= 0 || !d_gdn_ro_ || gdn_ro_count_ <= 0) return;
     if (n > 16) throw std::invalid_argument("commit_ro_verify_tree: n > 16");
     if (bound_ < 0 || bound_ >= sequences()) throw std::logic_error("commit_ro_verify_tree: invalid bound sequence");
+#if defined(STRATA_GPU_METAL)
+    const bool pre_compacted_landing = std::exchange(tree16_landing_compacted_, false);
+    if (std::exchange(tree16_commit_fused_done_, false)) {
+        bool match = (n == tree16_fused_acc_n_);
+        if (match) {
+            for (int i = 0; i < n; ++i) {
+                if (path.idx[i] != tree16_fused_acc_path_[i]) {
+                    match = false;
+                    break;
+                }
+            }
+        }
+        if (!match) {
+            throw std::logic_error("commit_ro_verify_tree: fused GPU accept path mismatch");
+        }
+        if (has_ple_ && runs(ple_layer_) && ple_ro_in_) {
+            auto& rg = ple_ring_[(size_t) bound_];
+            for (int step = 0; step < n; ++step) {
+                rg[(size_t) ((pos_ + step) & (kPleRing - 1))] = win_tok_[(int) path.idx[step]];
+            }
+        }
+        return;
+    }
+#endif
     bool need_compact = false;
     for (int i = 0; i < n; ++i) {
         if ((int) path.idx[i] != i) {
@@ -19533,9 +19771,9 @@ void Qwen4::commit_ro_verify_tree(int n, const PolyCommitPath& path) {
     const bool tree16_ov = q4_metal_tree16_overlap_enabled() && df2_ != nullptr && df2_->landing() != nullptr &&
                            ev_df2_tap_ != nullptr && !in_read_ && !df2_ring_dirty_ &&
                            n <= DFlash2Drafter::kLandingRows;
-    bool df2_landing_compacted = false;
+    bool df2_landing_compacted = pre_compacted_landing;
     if (tree16_ov) {
-        if (need_compact) {
+        if (need_compact && !df2_landing_compacted) {
             q4_compact_rows_f32(df2_->landing(), (size_t) df2_->n_taps() * (size_t) n_embd_, n, path, st_);
             df2_landing_compacted = true;
         }
@@ -19652,6 +19890,23 @@ void Qwen4::clear_fused_draft() {
         df2_mega_inflight_ = false;
     }
     fused_draft_ready_ = false;
+    fuse_tree16_draft_ = false;
+    fuse_tree16_n_stop_ = 0;
+}
+#else
+void Qwen4::clear_fused_draft() {
+    if (tree16_fused_uses_cs_ && df2_) {
+        std::string err;
+        (void) df2_->sync_fused_stream(err);
+    }
+    tree16_fused_active_ = false;
+    tree16_fused_uses_cs_ = false;
+    tree16_commit_fused_done_ = false;
+    tree16_landing_compacted_ = false;
+    tree16_fused_acc_n_ = 0;
+    fused_draft_ready_ = false;
+    fuse_tree16_draft_ = false;
+    fuse_tree16_n_stop_ = 0;
 }
 #endif
 

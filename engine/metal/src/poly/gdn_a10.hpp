@@ -292,6 +292,12 @@ bool gdn_a10_commit_all_layers_v2_dispatch(const void* dev_layers, uint64_t path
                                            bool use_path, const void* const* refs, const uint8_t* modes,
                                            size_t n_refs, void* stream, bool state_bf16 = false);
 
+/// Device-driven variant of gdn_a10_commit_all_layers_v2_dispatch reading n_keep/path from `d_acc` on GPU.
+bool gdn_a10_commit_all_layers_v2_dev_dispatch(const void* dev_layers, const int32_t* d_acc,
+                                               int n_layers, int s_dim, int v_heads, int k_heads,
+                                               const void* const* refs, const uint8_t* modes,
+                                               size_t n_refs, void* stream, bool state_bf16 = false);
+
 /// Direct raw launcher for vectorized P=8 float4/bfloat4 fast_math q4_gdn_commit_all_layers_v2_kernel (for live parity & bench).
 void q4_gdn_commit_all_layers_v2_raw(const Q4GdnRoLayer* d_layers, int n_layers,
                                      int s_dim, int v_heads, int k_heads, int n_keep,

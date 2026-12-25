@@ -341,3 +341,118 @@ kernel void q4_df2_eval_accept(constant PleMtpArgs& a [[buffer(0)]],
         acc_out[1] = anchor;
     }
 }
+
+// ---- 5. GPU Tree16 Greedy Window Accept + DFlash2 Meta Staging + Commit Descriptor ----
+
+struct alignas(16) PleMetalPolyTreeSpec16 {
+    uchar  n;
+    uchar  is_linear;
+    uchar  max_branch_slot;
+    uchar  _pad[5];
+    char   parent[16];
+    uchar  depth[16];
+    char   branch_slot[16];
+    ushort mask[16];
+    uchar  anc[16][16];
+    char   gdn_anc[16][3];
+    char   ple_anc[16][3];
+    uchar  _tail_pad[8];
+};
+static_assert(sizeof(PleMetalPolyTreeSpec16) == 448, "PleMetalPolyTreeSpec16 size mismatch");
+
+struct Tree16AcceptArgs {
+    device const void* d_picks;
+    device const void* d_win_tok;
+    device const void* d_tree16;
+    device void* d_meta_out;
+    device void* d_acc_out;
+    long pos0;
+    int t;
+    int epoch;
+    int mask_tok;
+    int n_stop;
+    int stop_toks[8];
+};
+static_assert(sizeof(Tree16AcceptArgs) == 96, "Tree16AcceptArgs size mismatch");
+
+kernel void q4_df2_eval_accept_tree16(constant Tree16AcceptArgs& a [[buffer(0)]],
+                                      uint tid [[thread_index_in_threadgroup]]) {
+    if (tid != 0u) return;
+    device const int* picks_raw = static_cast<device const int*>(a.d_picks);
+    device const int* win_tok = static_cast<device const int*>(a.d_win_tok);
+    device const PleMetalPolyTreeSpec16* tree = static_cast<device const PleMetalPolyTreeSpec16*>(a.d_tree16);
+    device int* meta = static_cast<device int*>(a.d_meta_out);
+    device int* acc_out = static_cast<device int*>(a.d_acc_out);
+
+    const int t = a.t;
+    const int n_stop = a.n_stop;
+    const long pos0 = a.pos0;
+    const int epoch = a.epoch;
+    const int mask_tok = a.mask_tok;
+
+    int path[8];
+    path[0] = 0;
+    int cur = 0;
+    int n_acc = 1;
+    int picked = picks_raw[0];  // Likeliest[0].token
+    while (n_acc < 8) {
+        bool is_stop = false;
+        for (int s = 0; s < n_stop; ++s) {
+            if (picked == a.stop_toks[s]) {
+                is_stop = true;
+                break;
+            }
+        }
+        if (is_stop) break;
+        int matched = -1;
+        for (int bi = cur + 1; bi < t; ++bi) {
+            if (int(tree->parent[bi]) == cur && win_tok[bi] == picked) {
+                matched = bi;
+                break;
+            }
+        }
+        if (matched < 0) break;
+        path[n_acc] = matched;
+        ++n_acc;
+        cur = matched;
+        picked = picks_raw[cur * 2];
+    }
+
+    int need_compact = 0;
+    ulong path_lo = 0ul;
+    const ulong path_hi = 0ul;
+    for (int i = 0; i < n_acc; ++i) {
+        if (i > 0 && path[i] != i) need_compact = 1;
+        path_lo |= ulong(uint(path[i]) & 0xFFu) << uint(i * 8);
+    }
+
+    const int right = n_acc - 1;
+    const int next_s = int(pos0 + long(n_acc));
+
+    if (acc_out) {
+        acc_out[0] = right;
+        acc_out[1] = picked;
+        acc_out[2] = n_acc;
+        acc_out[3] = need_compact;
+        acc_out[4] = int(uint(path_lo & 0xFFFFFFFFul));
+        acc_out[5] = int(uint(path_lo >> 32u));
+        acc_out[6] = int(uint(path_hi & 0xFFFFFFFFul));
+        acc_out[7] = int(uint(path_hi >> 32u));
+        for (int i = 8; i < 16; ++i) acc_out[i] = 0;
+    }
+
+    if (meta) {
+        for (int i = 0; i < 8; ++i) meta[i] = (i < n_acc) ? int(pos0 + long(i)) : -1;
+        for (int i = 0; i < 8; ++i) meta[8 + i] = next_s + i;
+        meta[16] = picked;
+        meta[17] = next_s;
+        meta[18] = epoch;
+        meta[19] = 0;
+        meta[20] = 0;
+        meta[21] = 0;
+        meta[22] = 0;
+        meta[23] = 0;
+        meta[24] = picked;
+        for (int i = 1; i < 8; ++i) meta[24 + i] = mask_tok;
+    }
+}

@@ -7834,6 +7834,9 @@ void Engine::abandon_pending() {
     eval_topk_ = false;
     topk_active_ = false;
     eval_topk_active_ = false;
+    fuse_draft_ = false;
+    fuse_tree16_draft_ = false;
+    fuse_tree16_n_stop_ = 0;
     on_abandon_step();
     if (next_) next_->abandon_pending();
 }
@@ -37674,7 +37677,8 @@ bool Engine::try_eval_full_graph(const int32_t* tokens, bool picks, bool keep_lo
 }
 
 bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, bool want_fuse,
-                                   const PolyTreeSpec* tree, bool keep_logits, const PolyTreeSpec16* tree16) {
+                                   const PolyTreeSpec* tree, bool keep_logits, const PolyTreeSpec16* tree16,
+                                   bool want_t16_fuse) {
 #if !defined(STRATA_GPU_METAL)
     (void) tokens;
     (void) t;
@@ -37683,6 +37687,7 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
     (void) tree;
     (void) keep_logits;
     (void) tree16;
+    (void) want_t16_fuse;
     return false;
 #else
     const bool was_synced = std::exchange(full_graph_synced_, false);
@@ -37703,7 +37708,8 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
     if (!use_tree16 && tree != nullptr && !tree->is_linear && t >= 2 && t <= 8 && tree_verify_active(t)) {
         return false;
     }
-    const bool eff_want_fuse = want_fuse && !use_tree16;
+    const bool want_t16_fuse_eff = want_t16_fuse && use_tree16 && picks && can_fuse_tree16_draft();
+    const bool eff_want_fuse = (want_fuse && !use_tree16) || want_t16_fuse_eff;
     for (int i = 0; i < t; ++i) {
         if (image_at(pos_ + i)) return false;
         if (tokens[i] < 0 || tokens[i] >= n_vocab_)
@@ -37713,7 +37719,8 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
         throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
     lock_idle_.store(false, std::memory_order_relaxed);
     mind_card_vram(/*allow_grow=*/false, /*mid_gen=*/true);
-    cover(eff_want_fuse && block_guess_ ? std::min<int64_t>(opt_.max_context, pos_ + t + draft_block_cap()) : (pos_ + t));
+    const int fuse_cover_cap = want_t16_fuse_eff ? std::max(draft_block_cap(), tree16_window_cap()) : draft_block_cap();
+    cover(eff_want_fuse && block_guess_ ? std::min<int64_t>(opt_.max_context, pos_ + t + fuse_cover_cap) : (pos_ + t));
     graph_room();
     if (!all_cached() || rec_off_ > 0 || rec_short_) return false;
     if (!was_synced) sync_st("window");
@@ -37885,7 +37892,8 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
     win_tree_verify_ = use_tree16;
     win_tree16_verify_ = use_tree16;
 #if defined(STRATA_GPU_METAL)
-    if (!(picks && eff_want_fuse && can_fuse_draft())) on_trunk_done(pos_, t);
+    if (!(picks && eff_want_fuse && (want_t16_fuse_eff ? can_fuse_tree16_draft() : can_fuse_draft())))
+        on_trunk_done(pos_, t);
 #else
     // CUDA and SYCL: Qwen4::fuse_draft_after_window() needs on_trunk_done() to set df2_early_n_/pos0_;
     // only Metal's fused draft commits taps itself.
@@ -37911,6 +37919,9 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
 
 void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
     eval_aborted_ = false;
+    fuse_draft_ = false;
+    fuse_tree16_draft_ = false;
+    fuse_tree16_n_stop_ = 0;
 #if defined(STRATA_GPU_METAL)
     st_host_srcs_idle_ = false;
 #endif
@@ -40790,6 +40801,7 @@ void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree, cons
     topk_active_ = false;
     eval_topk_active_ = false;
     const bool want_fuse = !next_ && std::exchange(fuse_draft_, false);
+    const bool want_t16_fuse = !next_ && std::exchange(fuse_tree16_draft_, false);
     fused_draft_ready_ = false;
     auto clear_next_picks = [&] {
         for (Engine* e = next_.get(); e; e = e->next_.get()) {
@@ -40822,7 +40834,7 @@ void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree, cons
         clear_next_picks();
         throw std::invalid_argument("window: t > opt_.window requires active Tree16 verify");
     }
-    if (try_window_full_graph(tokens, t, picks, want_fuse, tree, keep_logits, tree16)) return;
+    if (try_window_full_graph(tokens, t, picks, want_fuse, tree, keep_logits, tree16, want_t16_fuse)) return;
     full_graph_synced_ = false;
     const bool want_tree8 = !want_tree16 && !next_ && !pass_ && tree != nullptr && !tree->is_linear &&
                             t >= 2 && t <= 8 && tree_verify_active(t);
@@ -40847,7 +40859,8 @@ void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree, cons
     const bool use_tree16 = want_tree16 && !halves_;
     const bool use_tree = use_tree16 || (want_tree8 && !halves_);
     const bool use_ro = use_tree || (!next_ && !pass_ && !halves_ && t >= 2 && ro_verify_active(t));
-    const bool eff_want_fuse = want_fuse && !use_tree;
+    const bool want_t16_fuse_eff = want_t16_fuse && use_tree16 && picks && can_fuse_tree16_draft();
+    const bool eff_want_fuse = (want_fuse && !use_tree) || want_t16_fuse_eff;
     if (use_tree16) {
         cur_tree16_ = *tree16;
         prepare_tree16_verify(*tree16);
@@ -40861,8 +40874,11 @@ void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree, cons
     tree16_verify_ = use_tree16;
     snap_bits_ = use_ro ? 0u : snap_tokens(t);
     snap_at_ = use_ro ? nullptr : snap_;
-    if (eff_want_fuse && block_guess_)
-        cover(std::min<int64_t>(opt_.max_context, pos_ + t + draft_block_cap()));
+    if (eff_want_fuse && block_guess_) {
+        const int fuse_cover_cap =
+            want_t16_fuse_eff ? std::max(draft_block_cap(), tree16_window_cap()) : draft_block_cap();
+        cover(std::min<int64_t>(opt_.max_context, pos_ + t + fuse_cover_cap));
+    }
     try {
         if (!pass_ && next_ && split_elastic_) cover_all(pos_ + t);
         run(tokens, t);
@@ -40899,7 +40915,8 @@ void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree, cons
         return;
     }
 #if defined(STRATA_GPU_METAL)
-    if (!(picks && eff_want_fuse && can_fuse_draft())) on_trunk_done(pos_, t);
+    if (!(picks && eff_want_fuse && (want_t16_fuse_eff ? can_fuse_tree16_draft() : can_fuse_draft())))
+        on_trunk_done(pos_, t);
 #else
     // CUDA and SYCL: Qwen4::fuse_draft_after_window() needs on_trunk_done() to set df2_early_n_/pos0_;
     // only Metal's fused draft commits taps itself.

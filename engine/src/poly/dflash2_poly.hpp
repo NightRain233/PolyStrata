@@ -180,6 +180,19 @@ public:
     /// Read fused draft results and optional accept count after `target_stream` has synchronized.
     void read_fused_draft(int32_t* drafts, float* probs, int* right_out = nullptr,
                           int32_t* anchor_out = nullptr);
+
+    /// Pre-validate and pre-capture fused Tree16 graph for `ctx_rows` on `cs` before queuing GPU commit work.
+    bool prepare_fused_tree16_graph(const float* taps_dev, int ctx_rows, std::string& err);
+
+    /// Fused Tree16 draft on `exec_stream` (STRATA_METAL_TREE16_FUSE_NEXT=1|2): assumes `q4_df2_eval_accept_tree16`
+    /// already populated `device_meta()` and `q4_compact_rows_f32_dev` already compacted `taps_dev[0..n_acc-1]`.
+    bool draft_fused_tree16_after_window(const float* taps_dev, int ctx_rows, void* exec_stream, std::string& err);
+
+    /// Synchronize internal drafter stream `cs` cleanly when Mode 1 ran fused Tree16 DF2 on `cs`.
+    bool sync_fused_stream(std::string& err);
+
+    /// Read all `tree16->n - 1` drafted tokens and probs after `exec_stream` has synchronized.
+    void read_fused_tree16_draft(int32_t* drafts, float* probs, int max_out, int* out_n);
 #else
     bool has_device_embed() const { return false; }
     bool draft_fused_after_window(const float*, int, const void*, const int32_t*, int64_t, void*, std::string& err) {
@@ -187,6 +200,21 @@ public:
         return false;
     }
     void read_fused_draft(int32_t*, float*, int* = nullptr, int32_t* = nullptr) {}
+    bool prepare_fused_tree16_graph(const float*, int, std::string& err) {
+        err = "dflash2_poly: fused tree16 draft not implemented on this backend";
+        return false;
+    }
+    bool draft_fused_tree16_after_window(const float*, int, void*, std::string& err) {
+        err = "dflash2_poly: fused tree16 draft not implemented on this backend";
+        return false;
+    }
+    bool sync_fused_stream(std::string& err) {
+        err = "dflash2_poly: fused tree16 draft not implemented on this backend";
+        return false;
+    }
+    void read_fused_tree16_draft(int32_t*, float*, int, int* out_n) {
+        if (out_n) *out_n = 0;
+    }
 #endif
 
     /// Pre-capture CUDA/HIP graphs for n_new = 0..kMaxRows on the fixed device buffer `taps_dev` (typically landing()).
@@ -465,8 +493,8 @@ public:
 #else
     bool draft_launch_mega(void*, std::string&) { return false; }
     void draft_discard_inflight() {}
-    int32_t* device_meta() const { return nullptr; }
-    int32_t epoch_value() const { return 0; }
+    int32_t* device_meta() const;
+    int32_t epoch_value() const;
     bool uses_device_embed() const { return false; }
 #endif
 

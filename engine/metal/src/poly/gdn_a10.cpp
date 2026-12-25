@@ -172,6 +172,16 @@ struct GdnA10CommitV2Args {
 };
 static_assert(sizeof(GdnA10CommitV2Args) == 48);
 
+struct GdnA10CommitV2DevArgs {
+    const void* layers = nullptr;
+    const void* d_acc = nullptr;
+    int32_t v_heads = 0;
+    int32_t k_heads = 0;
+    int32_t state_blocks = 0;
+    int32_t pad = 0;
+};
+static_assert(sizeof(GdnA10CommitV2DevArgs) == 32);
+
 // Lazy, process-lifetime per-head arrival counter buffers (never freed mid-capture).
 // - head_done: 4 KiB unpadded (used when STRATA_METAL_GDN_A10_PAD_HEAD_DONE=0 and by multi-seq RO_SEQS).
 // - head_done_padded: 8 KiB 128B-cacheline-padded (stride 32 uint32s/head, allocated ONLY when
@@ -304,6 +314,29 @@ bool gdn_commit_v2_ready(bool state_bf16 = false) noexcept {
                                    : metal_detail::gdn_a10_commit_v2_source();
             const char* kn = bf16 ? "q4_gdn_commit_all_layers_v2_kernel_bf16"
                                   : "q4_gdn_commit_all_layers_v2_kernel";
+            auto* p = strata::poly::metal_detail::pipeline(lib, src.c_str(), kn, err, /*fast_math=*/true);
+            return p != nullptr && gpu::metal::max_threads(p) >= 128u;
+        } catch (...) {
+            return false;
+        }
+    };
+    if (state_bf16) {
+        static const bool ok_bf16 = compile(true);
+        return ok_bf16;
+    }
+    static const bool ok = compile(false);
+    return ok;
+}
+
+bool gdn_commit_v2_dev_ready(bool state_bf16 = false) noexcept {
+    auto compile = [](bool bf16) -> bool {
+        try {
+            std::string err;
+            const char* lib = bf16 ? kLibNameCommitV2Bf16 : kLibNameCommitV2;
+            const auto& src = bf16 ? metal_detail::gdn_a10_commit_v2_bf16_source()
+                                   : metal_detail::gdn_a10_commit_v2_source();
+            const char* kn = bf16 ? "q4_gdn_commit_all_layers_v2_dev_kernel_bf16"
+                                  : "q4_gdn_commit_all_layers_v2_dev_kernel";
             auto* p = strata::poly::metal_detail::pipeline(lib, src.c_str(), kn, err, /*fast_math=*/true);
             return p != nullptr && gpu::metal::max_threads(p) >= 128u;
         } catch (...) {
@@ -1284,6 +1317,43 @@ bool gdn_a10_commit_all_layers_v2_dispatch(const void* dev_layers, uint64_t path
     const char* lib = state_bf16 ? kLibNameCommitV2Bf16 : kLibNameCommitV2;
     const auto& src = state_bf16 ? gdn_a10_commit_v2_bf16_source() : gdn_a10_commit_v2_source();
     const char* kn = state_bf16 ? "q4_gdn_commit_all_layers_v2_kernel_bf16" : "q4_gdn_commit_all_layers_v2_kernel";
+    dispatch(lib, src, kn, a, stream,
+             {uint32_t(state_blocks + conv_blocks), uint32_t(n_layers), 1u}, 128u,
+             {refs, n_refs, true, nullptr, reinterpret_cast<const gpu::metal::Access*>(modes), nullptr},
+             0u, /*fast_math=*/true);
+    return true;
+}
+
+bool gdn_a10_commit_all_layers_v2_dev_dispatch(const void* dev_layers, const int32_t* d_acc,
+                                               int n_layers, int s_dim, int v_heads, int k_heads,
+                                               const void* const* refs, const uint8_t* modes,
+                                               size_t n_refs, void* stream, bool state_bf16) {
+    if (!dev_layers || !d_acc || n_layers <= 0 || s_dim != 128 || v_heads <= 0 || k_heads <= 0 ||
+        (k_heads & 3) != 0 || (v_heads & 3) != 0 || (v_heads % k_heads) != 0) {
+        return false;
+    }
+    if (!gdn_commit_v2_dev_ready(state_bf16)) return false;
+
+    const int conv_heads = 2 * k_heads + v_heads;
+    const int state_blocks = v_heads * 8;
+    const int conv_blocks = (conv_heads + 3) / 4;
+
+    GdnA10CommitV2DevArgs a{};
+    a.layers = dev_layers;
+    a.d_acc = d_acc;
+    a.v_heads = v_heads;
+    a.k_heads = k_heads;
+    a.state_blocks = state_blocks;
+
+    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+        const uint64_t st_b = (state_bf16 ? 2ULL : 4ULL) * uint64_t(n_layers) * uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim);
+        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GdnScan, 2ULL * st_b,
+                                    4ULL * uint64_t(n_layers) * 4ULL * uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim)});
+    }
+    const char* lib = state_bf16 ? kLibNameCommitV2Bf16 : kLibNameCommitV2;
+    const auto& src = state_bf16 ? gdn_a10_commit_v2_bf16_source() : gdn_a10_commit_v2_source();
+    const char* kn = state_bf16 ? "q4_gdn_commit_all_layers_v2_dev_kernel_bf16"
+                                : "q4_gdn_commit_all_layers_v2_dev_kernel";
     dispatch(lib, src, kn, a, stream,
              {uint32_t(state_blocks + conv_blocks), uint32_t(n_layers), 1u}, 128u,
              {refs, n_refs, true, nullptr, reinterpret_cast<const gpu::metal::Access*>(modes), nullptr},

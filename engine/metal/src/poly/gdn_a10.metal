@@ -2275,4 +2275,116 @@ template [[host_name("q4_gdn_commit_all_layers_v2_kernel")]]
 kernel decltype(q4_gdn_commit_all_layers_v2_kernel_t<false>) q4_gdn_commit_all_layers_v2_kernel_t<false>;
 #endif
 
+struct GdnA10CommitV2DevArgs {
+    device const GdnA10RoLayer* layers;
+    device const int* d_acc;
+    int v_heads;
+    int k_heads;
+    int state_blocks;
+    int pad;
+};
+static_assert(sizeof(GdnA10CommitV2DevArgs) == 32, "GdnA10CommitV2DevArgs size mismatch");
+
+template <bool STATE_BF16 = false>
+kernel void q4_gdn_commit_all_layers_v2_dev_kernel_t(constant GdnA10CommitV2DevArgs& a [[buffer(0)]],
+                                                     uint2 tg [[threadgroup_position_in_grid]],
+                                                     uint tid [[thread_index_in_threadgroup]],
+                                                     uint sg [[simdgroup_index_in_threadgroup]],
+                                                     uint lane [[thread_index_in_simdgroup]]) {
+    device const int* acc = a.d_acc;
+    const int n_keep = acc[2];
+    if (n_keep <= 0) return;
+    const ulong path_lo = ulong(uint(acc[4])) | (ulong(uint(acc[5])) << 32ul);
+    const ulong path_hi = ulong(uint(acc[6])) | (ulong(uint(acc[7])) << 32ul);
+
+    const GdnA10RoLayer info = a.layers[tg.y];
+    const int n_head = a.v_heads;
+    const int k_heads = a.k_heads;
+    const int state_blocks = a.state_blocks;  // v_heads * 8
+
+    const int bx = int(tg.x);
+    if (bx >= state_blocks) {
+        const int conv_heads = 2 * k_heads + n_head;
+        const int conv_dim = conv_heads * 128;
+        const int cb = (bx - state_blocks) * 4 + int(sg);
+        if (cb >= conv_heads) return;
+        device float4* p4 = reinterpret_cast<device float4*>(
+            info.past + ulong(cb) * 384ul + ulong(lane) * 12ul);
+        const float4 a0 = p4[0];
+        const float4 a1 = p4[1];
+        const float4 a2 = p4[2];
+        float4 s0 = float4(a0.x, a0.w, a1.z, a2.y);
+        float4 s1 = float4(a0.y, a1.x, a1.w, a2.z);
+        float4 s2 = float4(a0.z, a1.y, a2.x, a2.w);
+        const ulong c4_off = ulong(cb) * 128ul + ulong(lane) * 4ul;
+        for (int step = 0; step < n_keep; ++step) {
+            const int row = gdn_a10_path_at(path_lo, path_hi, step);
+            const float4 v4 = *reinterpret_cast<device const float4*>(
+                info.raw_qkv + ulong(row) * ulong(conv_dim) + c4_off);
+            s0 = s1;
+            s1 = s2;
+            s2 = v4;
+        }
+        p4[0] = float4(s0.x, s1.x, s2.x, s0.y);
+        p4[1] = float4(s1.y, s2.y, s0.z, s1.z);
+        p4[2] = float4(s2.z, s0.w, s1.w, s2.w);
+        return;
+    }
+
+    const int h = bx >> 3;
+    const int p = bx & 7;
+    const int hk = h % k_heads;
+    const int j_sg0 = p * 16 + int(sg) * 4;
+
+    const ulong keys = ulong(128) * ulong(k_heads);
+    const ulong d_inner = ulong(128) * ulong(n_head);
+    const ulong row_n = 2ul * keys + d_inner;
+
+    float4 c[4];
+#pragma clang loop unroll(full)
+    for (int m = 0; m < 4; ++m) {
+        const ulong mine = (ulong(h) * 128ul + ulong(j_sg0 + m)) * 128ul;
+        c[m] = gdn_state_load4<STATE_BF16>(info.state, mine, lane);
+    }
+
+    const ulong k_off = keys + ulong(hk) * 128ul + ulong(lane) * 4ul;
+    const ulong v_off = 2ul * keys + ulong(h) * 128ul + ulong(j_sg0);
+
+    for (int step = 0; step < n_keep; ++step) {
+        const int row = gdn_a10_path_at(path_lo, path_hi, step);
+        device const float* x = info.qkv + ulong(row) * row_n;
+        const float4 ka4 = *reinterpret_cast<device const float4*>(x + k_off);
+        const float4 va4 = *reinterpret_cast<device const float4*>(x + v_off);
+        const float da = info.alpha[ulong(row) * ulong(n_head) + ulong(h)];
+        const float sa = info.beta[ulong(row) * ulong(n_head) + ulong(h)];
+
+        const float d0 = dot(c[0], ka4);
+        const float d1 = dot(c[1], ka4);
+        const float d2 = dot(c[2], ka4);
+        const float d3 = dot(c[3], ka4);
+        const float dl0 = (va4.x - simd_sum(d0) * da) * sa;
+        const float dl1 = (va4.y - simd_sum(d1) * da) * sa;
+        const float dl2 = (va4.z - simd_sum(d2) * da) * sa;
+        const float dl3 = (va4.w - simd_sum(d3) * da) * sa;
+        c[0] = fma(float4(da), c[0], ka4 * dl0);
+        c[1] = fma(float4(da), c[1], ka4 * dl1);
+        c[2] = fma(float4(da), c[2], ka4 * dl2);
+        c[3] = fma(float4(da), c[3], ka4 * dl3);
+    }
+
+#pragma clang loop unroll(full)
+    for (int m = 0; m < 4; ++m) {
+        const ulong mine = (ulong(h) * 128ul + ulong(j_sg0 + m)) * 128ul;
+        gdn_state_store4<STATE_BF16>(info.state, mine, lane, c[m]);
+    }
+}
+
+#ifdef STRATA_GDN_BF16
+template [[host_name("q4_gdn_commit_all_layers_v2_dev_kernel_bf16")]]
+kernel decltype(q4_gdn_commit_all_layers_v2_dev_kernel_t<true>) q4_gdn_commit_all_layers_v2_dev_kernel_t<true>;
+#else
+template [[host_name("q4_gdn_commit_all_layers_v2_dev_kernel")]]
+kernel decltype(q4_gdn_commit_all_layers_v2_dev_kernel_t<false>) q4_gdn_commit_all_layers_v2_dev_kernel_t<false>;
+#endif
+
 #endif  // STRATA_GDN_COMMIT_V2

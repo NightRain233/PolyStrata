@@ -1894,6 +1894,7 @@ struct Session {
         };
         // Shows a token.  False when the answer ends with it.  The tokens a verify step accepts pass flush=false
         // and are flushed once right after that step's last one, before anything else can end the answer.
+        bool defer_cancel = false;
         const auto show = [&](int32_t t, bool flush = true) {
             on_token(t);
             if (flush) flush_tokens();
@@ -1906,7 +1907,7 @@ struct Session {
             }
             if (omni_tree_on && most > 1) sam.push(t);
             if (is_eos(t)) r.finish = "stop";
-            else if (stop.load() || g_sig_quit != 0) r.finish = "cancel";
+            else if (!defer_cancel && (stop.load() || g_sig_quit != 0)) r.finish = "cancel";
             else return r.produced < max_new;
             return false;
         };
@@ -2229,9 +2230,12 @@ struct Session {
                         engine.stats().swapped_experts, round_swaps0);
                     return guesses.end(in, n, ms_since(round), engine.took_record(), fused, warmup);
                 };
+                engine.set_tree16_request_allowed(
+                    s.temperature <= 0.0f && !(grammar && grammar->active()) && !use_leviathan && !tree16_oom_disabled);
                 const bool have_prefetched = ask && prefetched_draft && prefetched_anchor == t &&
                                              prefetched_pos == draft_pos && engine.fused_draft_ready();
-                const bool use_prefetched = have_prefetched && guesses.has_ask_ms();
+                const bool use_prefetched =
+                    have_prefetched && (guesses.has_ask_ms() || engine.block_tree16() != nullptr);
                 prefetched_draft = false;
                 if (!use_prefetched && engine.fused_draft_ready()) engine.clear_fused_draft();
                 strata::spec::DraftPolicy::Pick use = policy.choose(1, k, match);
@@ -2240,8 +2244,6 @@ struct Session {
                 int dcut_sent = 0;
                 const int64_t cold0 = wide.active() ? engine.stats().cpu_experts : 0;   // --partial-window only
                 int drafts_called = 0;
-                engine.set_tree16_request_allowed(
-                    s.temperature <= 0.0f && !(grammar && grammar->active()) && !use_leviathan && !tree16_oom_disabled);
                 if (ask) {
                     const int max_d = std::min(wide.active() ? std::min(step_most, wide.cap()) : step_most, block_window) - 1;
                     int n_d = 0;
@@ -2769,15 +2771,25 @@ struct Session {
                         }
                     }
                 }
+                bool armed_tree16_fuse = false;
                 if (step_card_picks) {
                     engine.eval_picks(grammar != nullptr);
                     const bool can_fuse_grammar = !grammar || grammar->can_fuse_window(w, use.t);
                     const bool can_fuse_tb = !(think_budget && think_budget->restricts_speculation(use.t + 1));
-                    if (can_fuse_grammar && can_fuse_tb && engine.can_fuse_draft() && active_tree == nullptr &&
-                        active_tree16 == nullptr && !use.lookup && match < 6 &&
-                        engine.pos() + use.t + engine.draft_block_cap() <= engine.max_context() &&
-                        r.produced + use.t < max_new)
+                    if (active_tree16 != nullptr) {
+                        if (!grammar && can_fuse_tb && engine.can_fuse_tree16_draft() && !use.lookup && match < 6 &&
+                            engine.pos() + use.t + std::max(engine.draft_block_cap(), engine.tree16_window_cap()) <=
+                                engine.max_context() &&
+                            r.produced + use.t < max_new && !stop.load() && g_sig_quit == 0 && eos.size() <= 8) {
+                            engine.fuse_tree16_draft_next(eos.data(), (int) eos.size());
+                            armed_tree16_fuse = true;
+                        }
+                    } else if (can_fuse_grammar && can_fuse_tb && engine.can_fuse_draft() && active_tree == nullptr &&
+                               !use.lookup && match < 6 &&
+                               engine.pos() + use.t + engine.draft_block_cap() <= engine.max_context() &&
+                               r.produced + use.t < max_new) {
                         engine.fuse_draft_next();
+                    }
                 } else if (use_eval_topk) {
                     engine.eval_topk();
                 }
@@ -2792,6 +2804,7 @@ struct Session {
                                             msg.find("Out of memory") != std::string::npos ||
                                             msg.find("no VRAM") != std::string::npos;
                         if (!engine.has_own_blocks() || !is_oom || use.t <= 1) throw;
+                        armed_tree16_fuse = false;
                         active_tree = nullptr;
                         if (active_tree16 != nullptr) {
                             active_tree16 = nullptr;
@@ -2876,6 +2889,8 @@ struct Session {
                     int32_t acc_toks[16] = {};
                     acc_toks[0] = w[0];
                     bool any_override = false;
+                    const bool t16_fused_step = armed_tree16_fuse && active_tree16 != nullptr && engine.fused_draft_ready();
+                    defer_cancel = t16_fused_step;
                     t = step_card_picks ? pick_picked_row(0, any_override) : pick_row(0);
                     while (more) {
                         int matched = -1;
@@ -2894,9 +2909,15 @@ struct Session {
                         cur = matched;
                         t = step_card_picks ? pick_picked_row(cur, any_override) : pick_row(cur);
                     }
+                    defer_cancel = false;
                     right = n_acc - 1;
                     engine.keep(n_acc, &cpath);
+                    if (any_override) engine.clear_fused_draft();
                     kept.read(acc_toks, n_acc);
+                    if (t16_fused_step && more && (stop.load() || g_sig_quit != 0)) {
+                        r.finish = "cancel";
+                        more = false;
+                    }
                 } else {
                     bool any_override = false;
                     t = step_card_picks ? pick_picked_row(0, any_override) : pick_row(0);
@@ -5054,7 +5075,8 @@ int serve(Session& ss) {
                         } else if (use_dcut && max_d > 0) {
                             double ask_ms = 0.0;
                             int avail = 0;
-                            if (have_prefetched && solo_df2.guesses.has_ask_ms()) {
+                            if (have_prefetched &&
+                                (solo_df2.guesses.has_ask_ms() || engine.block_tree16() != nullptr)) {
                                 did_draft = true;
                                 avail = std::min(max_d, engine.block_drafts());
                                 for (int i = 0; i < avail; ++i) {
@@ -5074,7 +5096,8 @@ int serve(Session& ss) {
                             }
                             n_d = solo_df2.guesses.choose_block(dp, avail, ask_ms, df2_conf_cut);
                             dcut_sent = n_d;
-                        } else if (have_prefetched && solo_df2.guesses.has_ask_ms()) {
+                        } else if (have_prefetched &&
+                                   (solo_df2.guesses.has_ask_ms() || engine.block_tree16() != nullptr)) {
                             did_draft = max_d > 0;
                             const int avail = std::min(max_d, engine.block_drafts());
                             double df2_chain = 1.0;
@@ -5202,9 +5225,18 @@ int serve(Session& ss) {
                         const bool can_fuse_grammar = !sl.grammar || sl.grammar->can_fuse_window(w, use.t);
                         const bool can_fuse_tb =
                             !sl.think_budget || !sl.think_budget->restricts_speculation(use.t + 1);
-                        if (can_fuse_grammar && can_fuse_tb && active_tree16 == nullptr && engine.can_fuse_draft() &&
-                            engine.pos() + use.t + engine.draft_block_cap() <= engine.max_context() &&
-                            sl.produced + use.t < sl.max_new) {
+                        if (active_tree16 != nullptr) {
+                            if (!sl.grammar && can_fuse_tb && engine.can_fuse_tree16_draft() && !sl.stop &&
+                                engine.pos() + use.t + std::max(engine.draft_block_cap(), engine.tree16_window_cap()) <=
+                                    engine.max_context() &&
+                                sl.produced + use.t < sl.max_new &&
+                                (long long) sl.held.size() + use.t + 2 <= engine.max_context() &&
+                                ss.eos.size() <= 8) {
+                                engine.fuse_tree16_draft_next(ss.eos.data(), (int) ss.eos.size());
+                            }
+                        } else if (can_fuse_grammar && can_fuse_tb && engine.can_fuse_draft() &&
+                                   engine.pos() + use.t + engine.draft_block_cap() <= engine.max_context() &&
+                                   sl.produced + use.t < sl.max_new) {
                             engine.fuse_draft_next();
                         }
                     } else if (strata::poly::gpu_topk_enabled()) {

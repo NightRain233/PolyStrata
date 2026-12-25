@@ -964,6 +964,19 @@ public:
     /// Ask the next greedy window() (with eval_picks()) to fuse GPU accept + draft block before its single sync.
     void fuse_draft_next() { fuse_draft_ = true; }
     virtual bool can_fuse_draft() const { return false; }
+    /// Opt-in Apple10 Tree16 GPU fused accept + device-driven commit + DF2 draft (STRATA_METAL_TREE16_FUSE_NEXT=1|2).
+    virtual bool can_fuse_tree16_draft() const { return false; }
+    void fuse_tree16_draft_next(const int32_t* stop_toks, int n_stop) {
+        if (n_stop < 0 || n_stop > 8 || (n_stop > 0 && !stop_toks)) {
+            fuse_tree16_draft_ = false;
+            fuse_tree16_n_stop_ = 0;
+            return;
+        }
+        fuse_tree16_draft_ = true;
+        fuse_tree16_n_stop_ = n_stop;
+        for (int i = 0; i < n_stop; ++i) fuse_tree16_stop_toks_[i] = stop_toks[i];
+        for (int i = n_stop; i < 8; ++i) fuse_tree16_stop_toks_[i] = 0;
+    }
     virtual int draft_block_cap() const { return opt_.window; }
     /// True when the active block drafter supports self-speculative 2nd-block extension (Wave 2A: B=8 -> B=15).
     virtual bool can_draft_extend() const { return false; }
@@ -981,7 +994,11 @@ public:
     virtual bool is_dmtp_active() const { return false; }
     bool fused_draft_ready() const { return fused_draft_ready_; }
     virtual void finish_fused_draft() {}
-    virtual void clear_fused_draft() { fused_draft_ready_ = false; }
+    virtual void clear_fused_draft() {
+        fused_draft_ready_ = false;
+        fuse_tree16_draft_ = false;
+        fuse_tree16_n_stop_ = 0;
+    }
     /// True when the engine supports B<=8 lossless greedy tree verify (Lattice-DDTree).
     virtual bool tree_verify_supported() const { return false; }
     bool can_tree_verify(int t) const { return tree_verify_active(t); }
@@ -2414,7 +2431,8 @@ protected:
     void run(const int32_t* tokens, int n);
     bool try_eval_full_graph(const int32_t* tokens, bool picks, bool keep_logits, bool topk = false);
     bool try_window_full_graph(const int32_t* tokens, int t, bool picks, bool want_fuse, const PolyTreeSpec* tree,
-                               bool keep_logits, const PolyTreeSpec16* tree16 = nullptr);
+                               bool keep_logits, const PolyTreeSpec16* tree16 = nullptr,
+                               bool want_t16_fuse = false);
     bool pick_way(int t);
     void took_way(int t, double ms);
     void layer(int il, int n);
@@ -3322,6 +3340,9 @@ protected:
     Likeliest* h_block_ = nullptr;   ///< the block's guesses and their probabilities, pinned
     int block_n_ = 0;                ///< how many it holds
     bool fuse_draft_ = false;        ///< fuse GPU accept + draft block inside the next greedy window()
+    bool fuse_tree16_draft_ = false; ///< fuse Tree16 GPU accept + commit + DF2 draft inside next greedy window()
+    int32_t fuse_tree16_stop_toks_[8] = {};
+    int fuse_tree16_n_stop_ = 0;
     bool fused_draft_ready_ = false; ///< true when the last window() fused a draft block into h_block_
     Dev d_proj_, d_enorm_, d_hnorm_, d_head_;   ///< the draft block's input projection and norms, and its output norm
     const uint8_t* tok_embd_ = nullptr;   ///< the token table in the mapped file, tok_row_ bytes a token
