@@ -29209,6 +29209,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_MOE_A10_B64_M2_SIMT",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/moe_a10_b64.cpp",
+     "line": 238,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Apple10 pure-SIMT m==2 fast-path PSO variants inside moe_a10_b64 for Q4_K GU, Q5_K GU, Q4_K DN, Q5_K DN, and TileQ6K_N8 DN (0=off [default], 1=on; gated on STRATA_METAL_MOE_A10_B64=1, Apple10, and Metal4Mpp; falls back cleanly to default b64 PSOs if probe fails).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_MOE_A10_DN_WIDE",
    "backends": [
     "metal"

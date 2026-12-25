@@ -17,6 +17,13 @@ bool metal_moe_a10_b64_enabled() noexcept;
 /// Test-only runtime override for STRATA_METAL_MOE_A10_B64 (-1 = env default, 0 = off, 1 = on).
 void metal_moe_a10_b64_set_override(int mode) noexcept;
 
+/// True when opt-in m==2 pure-SIMT fast path is active (STRATA_METAL_MOE_A10_B64_M2_SIMT=1, default 0).
+/// Gated strictly on metal_moe_a10_b64_enabled() and successful *_m2simt pipeline probe.
+bool metal_moe_a10_b64_m2_simt_enabled() noexcept;
+
+/// Test-only runtime override for STRATA_METAL_MOE_A10_B64_M2_SIMT (-1 = env default, 0 = off, 1 = on).
+void metal_moe_a10_b64_m2_simt_set_override(int v) noexcept;
+
 /// Compile active moe_a10_b64 Metal 4 pipelines and pre-allocate fixed scratch so Metal ICB Graph
 /// capture never allocates mid-graph. Zero-cost immediate return (0 pipelines, 0 scratch bytes)
 /// when disabled or on non-Apple10.
@@ -46,6 +53,9 @@ const std::string& moe_a10_b64_source();
 
 /// Pure env/override flag value before Apple10 hardware gating (for policy tests on all Macs).
 bool moe_a10_b64_flag_enabled() noexcept;
+
+/// Pure env/override flag value for m==2 SIMT before b64/hardware gating (for policy tests on all Macs).
+bool moe_a10_b64_m2_simt_flag_enabled() noexcept;
 
 /// Total device bytes currently allocated in MoeA10B64Scratch (strictly 0 when OFF or non-Apple10).
 size_t moe_a10_b64_scratch_allocated_bytes() noexcept;

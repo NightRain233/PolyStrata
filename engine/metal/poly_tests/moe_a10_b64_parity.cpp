@@ -45,17 +45,27 @@ namespace q = strata::quant;
 
 namespace {
 
-constexpr const char* kAllPipelines[] = {
-    "poly_a10_moe_b64_gu_q4_K",
-    "poly_a10_moe_b64_gu_q5_K",
-    "poly_a10_moe_b64_gu_q6_K",
-    "poly_a10_moe_b64_dn_q4_K",
-    "poly_a10_moe_b64_dn_q5_K",
-    "poly_a10_moe_b64_dn_q6_K",
-    "poly_a10_moe_b64_dn_n8_q6_K",
-    "poly_a10_moe_b64_group512",
-    "poly_a10_moe_b64_f32_to_f16",
-    "poly_a10_moe_b64_combine_f32",
+struct PipelineSpec {
+    const char* name;
+    uint32_t min_threads;
+};
+
+constexpr PipelineSpec kAllPipelines[] = {
+    {"poly_a10_moe_b64_gu_q4_K",            256u},
+    {"poly_a10_moe_b64_gu_q5_K",            256u},
+    {"poly_a10_moe_b64_gu_q6_K",            256u},
+    {"poly_a10_moe_b64_dn_q4_K",             64u},
+    {"poly_a10_moe_b64_dn_q5_K",             64u},
+    {"poly_a10_moe_b64_dn_q6_K",             64u},
+    {"poly_a10_moe_b64_dn_n8_q6_K",          64u},
+    {"poly_a10_moe_b64_gu_q4_K_m2simt",     256u},
+    {"poly_a10_moe_b64_gu_q5_K_m2simt",     256u},
+    {"poly_a10_moe_b64_dn_q4_K_m2simt",      64u},
+    {"poly_a10_moe_b64_dn_q5_K_m2simt",      64u},
+    {"poly_a10_moe_b64_dn_n8_q6_K_m2simt",   64u},
+    {"poly_a10_moe_b64_group512",           512u},
+    {"poly_a10_moe_b64_f32_to_f16",         256u},
+    {"poly_a10_moe_b64_combine_f32",        256u},
 };
 
 constexpr size_t kExpectedScratchBytes =
@@ -72,16 +82,25 @@ static_assert(sizeof(HostGroup512) == md::kMoeA10B64Group512Bytes);
 int check_compile_all_pipelines() {
     const auto& src = md::moe_a10_b64_source();
     int bad = 0;
-    for (const char* fn : kAllPipelines) {
+    uint32_t min_mt = std::numeric_limits<uint32_t>::max();
+    for (const auto& sp : kAllPipelines) {
         std::string err;
-        if (!g::metal::pipeline("poly_moe_a10_b64", src.c_str(), fn, err)) {
-            std::printf("FAIL compile %s: %s\n", fn, err.c_str());
+        auto* pso = g::metal::pipeline("poly_moe_a10_b64", src.c_str(), sp.name, err);
+        if (!pso) {
+            std::printf("FAIL compile %s: %s\n", sp.name, err.c_str());
+            ++bad;
+            continue;
+        }
+        const uint32_t mt = g::metal::max_threads(pso);
+        min_mt = std::min(min_mt, mt);
+        if (mt < sp.min_threads) {
+            std::printf("FAIL max_threads %s: got %u < required %u\n", sp.name, mt, sp.min_threads);
             ++bad;
         }
     }
     if (bad == 0) {
-        std::printf("PASS compile-check: %zu/%zu moe_a10_b64.metal pipelines compiled\n",
-                    std::size(kAllPipelines), std::size(kAllPipelines));
+        std::printf("PASS compile-check: %zu/%zu moe_a10_b64.metal pipelines compiled (min maxTotalThreads=%u)\n",
+                    std::size(kAllPipelines), std::size(kAllPipelines), min_mt);
     }
     return bad;
 }
@@ -715,6 +734,27 @@ int test_override_controls(bool is_a10) {
     }
 
     p::metal_moe_a10_b64_set_override(-1);
+
+    // m==2 pure-SIMT opt-in flag policy checks.
+    const int env_m2 = md::parse_optional_bool_env("STRATA_METAL_MOE_A10_B64_M2_SIMT");
+    const bool expect_m2 = (env_m2 > 0);
+    p::metal_moe_a10_b64_m2_simt_set_override(-1);
+    expect(md::moe_a10_b64_m2_simt_flag_enabled() == expect_m2,
+           "m2_simt default flag must be OFF unless env=1");
+    p::metal_moe_a10_b64_m2_simt_set_override(0);
+    expect(!md::moe_a10_b64_m2_simt_flag_enabled(), "m2_simt override=0 must disable flag");
+    expect(!p::metal_moe_a10_b64_m2_simt_enabled(), "m2_simt override=0 enabled must be false");
+    p::metal_moe_a10_b64_m2_simt_set_override(1);
+    expect(md::moe_a10_b64_m2_simt_flag_enabled(), "m2_simt override=1 must enable flag");
+    p::metal_moe_a10_b64_set_override(0);
+    expect(!p::metal_moe_a10_b64_m2_simt_enabled(), "B64=0 must block m2_simt=1");
+    p::metal_moe_a10_b64_set_override(1);
+    if (!is_a10) {
+        expect(!p::metal_moe_a10_b64_m2_simt_enabled(), "non-Apple10 must always fail closed for m2_simt");
+    }
+    p::metal_moe_a10_b64_m2_simt_set_override(-1);
+    p::metal_moe_a10_b64_set_override(-1);
+
     if (bad == 0) {
         std::printf("PASS moe_a10_b64 override controls (is_apple10=%d)\n", int(is_a10));
     }
@@ -1110,6 +1150,423 @@ int test_apple10_q5k_m1_outlier_parity(g::Stream s) {
     return bad;
 }
 
+double eval_cos(const std::vector<float>& got, const std::vector<float>& ref) {
+    double dot = 0.0, ng = 0.0, nr = 0.0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        if (!std::isfinite(got[i]) || !std::isfinite(ref[i])) return 0.0;
+        dot += double(got[i]) * double(ref[i]);
+        ng += double(got[i]) * double(got[i]);
+        nr += double(ref[i]) * double(ref[i]);
+    }
+    return (ng > 0.0 && nr > 0.0) ? (dot / std::sqrt(ng * nr)) : 0.0;
+}
+
+int test_apple10_m2_simt_parity(g::Stream s) {
+    int bad = 0, total_checks = 0;
+    float worst_rel = 0.0f;
+    double min_cos = 1.0;
+
+    p::metal_moe_a10_b64_set_override(1);
+    p::metal_moe_a10_b64_m2_simt_set_override(1);
+    p::warm_moe_a10_b64_pipelines();
+    if (!p::metal_moe_a10_b64_m2_simt_enabled()) {
+        std::printf("FAIL m2_simt: enabled() returned false on Apple10\n");
+        p::metal_moe_a10_b64_m2_simt_set_override(-1);
+        p::metal_moe_a10_b64_set_override(-1);
+        return 1;
+    }
+
+    auto check_case = [&](const char* label, const std::vector<float>& got, const std::vector<float>& ref,
+                          float rel_tol, double min_c, bool require_nz = false) {
+        auto st = eval_l2_err(got, ref);
+        const double cos = eval_cos(got, ref);
+        float max_ref = 0.0f, max_gpu = 0.0f;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            max_ref = std::max(max_ref, std::fabs(ref[i]));
+            if (std::isfinite(got[i])) max_gpu = std::max(max_gpu, std::fabs(got[i]));
+        }
+        worst_rel = std::max(worst_rel, st.rel_err);
+        min_cos = std::min(min_cos, cos);
+        const bool nz_ok = !require_nz || (max_ref > 1e-2f && max_gpu > 1e-2f);
+        if (!st.finite || st.rel_err >= rel_tol || cos < min_c || !nz_ok) {
+            std::printf("FAIL m2_simt %s: finite=%d cos=%.6f max_abs=%g max_ref=%g max_gpu=%g rel_err=%.3e\n",
+                        label, int(st.finite), cos, st.max_abs, max_ref, max_gpu, st.rel_err);
+            ++bad;
+        }
+    };
+
+    auto make_mixed_m1234_16_32 = [](int rr, int n_exp) {
+        std::vector<int32_t> ids;
+        ids.reserve(size_t(rr));
+        const int sizes[] = {32, 16, 4, 4, 3, 3, 2, 2, 2, 2};
+        int eid = 0;
+        for (int sz : sizes) {
+            for (int r = 0; r < sz && int(ids.size()) < rr; ++r) ids.push_back(eid % n_exp);
+            ++eid;
+        }
+        bool pair_next = true;
+        while (int(ids.size()) < rr) {
+            const int take = (pair_next && rr - int(ids.size()) >= 2) ? 2 : 1;
+            for (int r = 0; r < take; ++r) ids.push_back(eid % n_exp);
+            ++eid;
+            pair_next = !pair_next;
+        }
+        return ids;
+    };
+
+    auto make_tail_mixed_ids = [](int rr, int n_exp) {
+        std::vector<int32_t> ids;
+        ids.reserve(size_t(rr));
+        const int sizes[] = {4, 3, 2, 2, 1, 2, 1, 2};
+        int eid = 0;
+        for (int sz : sizes) {
+            for (int r = 0; r < sz && int(ids.size()) < rr; ++r) ids.push_back(eid % n_exp);
+            ++eid;
+        }
+        while (int(ids.size()) < rr) {
+            const int take = (rr - int(ids.size()) >= 2) ? 2 : 1;
+            for (int r = 0; r < take; ++r) ids.push_back(eid % n_exp);
+            ++eid;
+        }
+        return ids;
+    };
+
+    auto make_outlier_1000_x = [](int n_tok, int ni) {
+        std::vector<float> x(size_t(n_tok) * size_t(ni), 1e-3f);
+        const int n_out = (n_tok * 3) / 4;
+        for (int t = 0; t < n_out; ++t) {
+            const int nb = ni >> 8;
+            const int ib = t % nb;
+            const int iq = (t >> 2) & 1;
+            const int ir = (t >> 3) & 3;
+            const int sub = t & 3;
+            const int base = ib * 256 + ((sub >> 1) & 1) * 128 + iq * 64 + (sub & 1) * 32 + ir * 8;
+            const size_t ro = size_t(t) * size_t(ni) + size_t(base);
+            x[ro + 0] =  1000.0f;
+            x[ro + 1] =  1000.0f;
+            x[ro + 4] =  1000.0f;
+            x[ro + 5] =  1000.0f;
+            x[ro + 2] = -1000.0f;
+            x[ro + 3] = -1000.0f;
+            x[ro + 6] = -1000.0f;
+            x[ro + 7] = -1000.0f;
+        }
+        return x;
+    };
+
+    struct FmtCase {
+        const char* name;
+        int gu_type;
+        int d_type;
+        bool planar_n8;
+    };
+    const FmtCase fmts[] = {
+        {"Q4_K/Q6_K_n8", 12, 14, true},
+        {"Q5_K/Q5_K",    13, 13, false},
+        {"Q4_K/Q4_K",    12, 12, false},
+    };
+
+    // 1. Batched E2E parity (pure_m2_e256, mixed m=1,2,3,4,16,32) + outlier +/-1000.0f m==2 slice + ICB 3x mutated replay.
+    constexpr int kNi = 1024, kNFf = 512, kNExp = 256, kNUsed = 8;
+    for (size_t fi = 0; fi < std::size(fmts); ++fi) {
+        const auto& fc = fmts[fi];
+        auto bank = ExpertBank::build(fc.gu_type, fc.d_type, kNi, kNFf, kNExp, 8,
+                                      fc.planar_n8, s, uint32_t(11000 + fi * 131));
+
+        struct BatchedCase {
+            const char* tag;
+            int n_tok;
+            int n_used;
+            float clamp_limit;
+            bool add_to_out;
+            bool outlier_1000;
+            std::vector<int32_t> ids;
+        };
+        std::vector<BatchedCase> cases;
+        cases.push_back({"pure_m2_e256", 64, kNUsed, 0.0f, false, false,
+                         make_pure_m_ids(64 * kNUsed, 2, kNExp)});
+        cases.push_back({"mixed_m1_2_3_4_16_32", 32, kNUsed, 7.0f, true, false,
+                         make_mixed_m1234_16_32(32 * kNUsed, kNExp)});
+        cases.push_back({"outlier_1000_pure_m2", 64, 1, 0.0f, false, true,
+                         make_pure_m_ids(64, 2, 64)});
+
+        for (size_t ci = 0; ci < cases.size(); ++ci) {
+            const auto& bc = cases[ci];
+            const int rr = bc.n_tok * bc.n_used;
+            auto x_host = bc.outlier_1000
+                ? make_outlier_1000_x(bc.n_tok, kNi)
+                : make_unit_rms_x(bc.n_tok, kNi, uint32_t(11200 + fi * 31 + ci));
+            std::mt19937 wrng(uint32_t(11300 + fi * 31 + ci));
+            std::uniform_real_distribution<float> wdist(0.05f, 0.35f);
+            std::uniform_real_distribution<float> fdist(-1.0f, 1.0f);
+            std::vector<float> wts(static_cast<size_t>(rr));
+            for (float& w : wts) w = wdist(wrng);
+            std::vector<float> fo_init(size_t(bc.n_tok) * size_t(kNi));
+            for (float& v : fo_init) v = fdist(wrng);
+
+            auto ref = ref_moe_combined_f32(bank, x_host, bc.ids, wts, fo_init,
+                                            bc.n_tok, bc.n_used, bc.clamp_limit, bc.add_to_out);
+
+            Buffer d_x(x_host);
+            Buffer d_ids(size_t(rr) * sizeof(int32_t));
+            d_ids.put(bc.ids.data(), size_t(rr) * sizeof(int32_t));
+            Buffer d_wts(wts);
+            Buffer d_fo(fo_init.size() * sizeof(float));
+            if (bc.add_to_out) {
+                d_fo.put(fo_init.data(), fo_init.size() * sizeof(float));
+            } else {
+                ck(g::memset_async(d_fo.ptr, 0xFF, fo_init.size() * sizeof(float), s));
+            }
+
+            const bool ok = p::metal_moe_a10_b64_run(
+                bank.table_ptr(), fc.gu_type, fc.d_type, bank.gu_bytes, bank.down_off,
+                kNExp, bc.n_used, kNi, kNFf, bc.n_tok, bc.clamp_limit,
+                d_x.as(), d_ids.as<int32_t>(), d_wts.as(), d_fo.as(), s,
+                bc.add_to_out, fc.planar_n8);
+            ++total_checks;
+            if (!ok) {
+                std::printf("FAIL m2_simt %s %s: run returned false\n", fc.name, bc.tag);
+                ++bad;
+                continue;
+            }
+            ck(g::stream_synchronize(s));
+            auto got = d_fo.read(fo_init.size());
+            char label[96];
+            std::snprintf(label, sizeof(label), "%s %s", fc.name, bc.tag);
+            check_case(label, got, ref, bc.outlier_1000 ? 1e-2f : 3e-3f, 0.9999, bc.outlier_1000);
+        }
+
+        // ICB Graph 3x mutated replay (M=64, n_used=8, mutating x, ids, and wts on every replay).
+        {
+            constexpr int kM = 64, kRR = kM * kNUsed;
+            auto x0 = make_unit_rms_x(kM, kNi, uint32_t(11500 + fi));
+            auto ids0 = make_pure_m_ids(kRR, 2, kNExp);
+            std::vector<float> w0(size_t(kRR), 0.125f);
+
+            Buffer d_x(x0);
+            Buffer d_ids(size_t(kRR) * sizeof(int32_t));
+            d_ids.put(ids0.data(), size_t(kRR) * sizeof(int32_t));
+            Buffer d_wts(w0);
+            Buffer d_fo(size_t(kM) * size_t(kNi) * sizeof(float));
+
+            auto run_b64 = [&]() -> bool {
+                return p::metal_moe_a10_b64_run(
+                    bank.table_ptr(), fc.gu_type, fc.d_type, bank.gu_bytes, bank.down_off,
+                    kNExp, kNUsed, kNi, kNFf, kM, 0.0f,
+                    d_x.as(), d_ids.as<int32_t>(), d_wts.as(), d_fo.as(), s,
+                    /*add_to_out=*/false, fc.planar_n8);
+            };
+
+            ck(g::begin_capture(s));
+            const bool cap_ok = run_b64();
+            g::Graph gr{};
+            ck(g::end_capture(s, &gr));
+            ++total_checks;
+            if (!cap_ok) {
+                g::graph_destroy(gr);
+                std::printf("FAIL m2_simt ICB %s: capture failed\n", fc.name);
+                ++bad;
+            } else {
+                g::GraphExec ex{};
+                ck(g::graph_instantiate(&ex, gr));
+                std::vector<std::vector<int32_t>> rep_ids = {
+                    make_pure_m_ids(kRR, 2, kNExp),
+                    make_mixed_m1234_16_32(kRR, kNExp),
+                    gen_routing(kNExp, kNUsed, kM, 1.65, uint32_t(11600 + fi)),
+                };
+                std::vector<float> fo_zero(size_t(kM) * size_t(kNi), 0.0f);
+                for (int rep = 0; rep < 3; ++rep) {
+                    auto xr = make_unit_rms_x(kM, kNi, uint32_t(11700 + fi * 10 + rep));
+                    std::mt19937 wrng(uint32_t(11800 + fi * 10 + rep));
+                    std::uniform_real_distribution<float> wdist(0.05f, 0.35f);
+                    std::vector<float> wr(static_cast<size_t>(kRR));
+                    for (float& w : wr) w = wdist(wrng);
+
+                    d_x.put(xr.data(), xr.size() * sizeof(float));
+                    d_ids.put(rep_ids[size_t(rep)].data(), size_t(kRR) * sizeof(int32_t));
+                    d_wts.put(wr.data(), wr.size() * sizeof(float));
+
+                    ck(g::memset_async(d_fo.ptr, 0xFF, size_t(kM) * size_t(kNi) * sizeof(float), s));
+                    ck(g::graph_launch(ex, s));
+                    ck(g::stream_synchronize(s));
+                    auto got_graph = d_fo.read(size_t(kM) * size_t(kNi));
+
+                    ck(g::memset_async(d_fo.ptr, 0xFF, size_t(kM) * size_t(kNi) * sizeof(float), s));
+                    const bool e_ok = run_b64();
+                    ck(g::stream_synchronize(s));
+                    auto got_eager = d_fo.read(size_t(kM) * size_t(kNi));
+
+                    if (!e_ok || std::memcmp(got_graph.data(), got_eager.data(), got_eager.size() * sizeof(float)) != 0) {
+                        std::printf("FAIL m2_simt ICB %s rep=%d: mutated replay mismatch vs eager\n", fc.name, rep);
+                        ++bad;
+                    } else {
+                        auto ref = ref_moe_combined_f32(bank, xr, rep_ids[size_t(rep)], wr, fo_zero, kM, kNUsed, 0.0f, false);
+                        char label[96];
+                        std::snprintf(label, sizeof(label), "%s ICB_rep%d", fc.name, rep);
+                        check_case(label, got_graph, ref, 3e-3f, 0.9999);
+                    }
+                }
+                g::graph_exec_destroy(ex);
+                g::graph_destroy(gr);
+            }
+        }
+    }
+
+    // 2. Direct tail no/ni & outlier +/-1000.0f / +/-65504.0h tests for GU & Down m==2 SIMT kernels.
+    Buffer d_grp512(md::kMoeA10B64Group512Bytes);
+    constexpr int kTailNi = 256, kTailCount = 64, kTailNExp = 64;
+    const int gu_tail_types[] = {12, 13};
+    auto build_gu_tail_bank = [&](int gu_t, int ni, int no, int n_exp_, int n_tpl_, uint32_t seed) {
+        // Gate + Up only so we never pass non-256-aligned no=275 as ni to ggml_quantize_chunk for an unused Down matrix.
+        ExpertBank b;
+        b.gu_type = gu_t; b.d_type = gu_t; b.n_embd = ni; b.n_ff = no;
+        b.n_exp = n_exp_; b.n_tpl = n_tpl_; b.planar_q6_n8 = false;
+        b.gu_bytes = q::row_bytes(gu_t, ni) * size_t(no);
+        b.down_off = 2ULL * b.gu_bytes;
+        b.d_bytes = 0;
+        b.slot_stride = (b.down_off + 63ULL) & ~63ULL;
+
+        std::mt19937 rng(seed);
+        b.host_slots.resize(static_cast<size_t>(n_tpl_));
+        b.d_slots_blob = std::make_unique<Buffer>(b.slot_stride * size_t(n_tpl_));
+        for (int t = 0; t < n_tpl_; ++t) {
+            auto wg = make_quant_weights(gu_t, ni, no, rng);
+            auto wu = make_quant_weights(gu_t, ni, no, rng);
+            b.host_slots[size_t(t)].assign(b.down_off, 0);
+            std::memcpy(b.host_slots[size_t(t)].data(), wg.data(), b.gu_bytes);
+            std::memcpy(b.host_slots[size_t(t)].data() + b.gu_bytes, wu.data(), b.gu_bytes);
+            ck(g::memcpy_sync(static_cast<uint8_t*>(b.d_slots_blob->ptr) + b.slot_stride * size_t(t),
+                              b.host_slots[size_t(t)].data(), b.down_off, g::kHostToDevice));
+        }
+        std::vector<const void*> h_tab(static_cast<size_t>(n_exp_));
+        for (int e = 0; e < n_exp_; ++e) {
+            h_tab[size_t(e)] = static_cast<const uint8_t*>(b.d_slots_blob->ptr) + b.slot_stride * size_t(e % n_tpl_);
+        }
+        b.d_table = std::make_unique<Buffer>(size_t(n_exp_) * sizeof(void*));
+        b.d_table->put(h_tab.data(), size_t(n_exp_) * sizeof(void*));
+        ck(g::metal::register_indirect(b.d_table->ptr, h_tab.data(), static_cast<size_t>(n_exp_)));
+        return b;
+    };
+
+    for (int gt : gu_tail_types) {
+        const char* tname = (gt == 12) ? "Q4_K" : "Q5_K";
+        auto bank = build_gu_tail_bank(gt, kTailNi, 275, kTailNExp, 4, uint32_t(12000 + gt));
+        std::vector<std::pair<const char*, std::vector<int32_t>>> routes = {
+            {"pure_m2", make_pure_m_ids(kTailCount, 2, kTailNExp)},
+            {"mixed",   make_tail_mixed_ids(kTailCount, kTailNExp)},
+        };
+        auto x_tail = make_outlier_1000_x(kTailCount, kTailNi);
+        Buffer d_x(x_tail);
+        Buffer d_xh(size_t(kTailCount) * size_t(kTailNi) * sizeof(uint16_t));
+        Buffer d_mid_h(size_t(kTailCount) * 275ULL * sizeof(uint16_t));
+        md::moe_a10_b64_f32_to_f16_raw(d_x.as(), d_xh.ptr, kTailCount * kTailNi, s);
+
+        for (const auto& rc : routes) {
+            Buffer d_ids(size_t(kTailCount) * sizeof(int32_t));
+            d_ids.put(rc.second.data(), size_t(kTailCount) * sizeof(int32_t));
+            ck(g::memset_async(d_grp512.ptr, 0xFF, md::kMoeA10B64Group512Bytes, s));
+            md::moe_a10_b64_group512_raw(d_ids.as<int32_t>(), kTailCount, kTailNExp, d_grp512.ptr, s);
+            ck(g::stream_synchronize(s));
+            HostGroup512 grp{};
+            ck(g::memcpy_sync(&grp, d_grp512.ptr, sizeof(HostGroup512), g::kDeviceToHost));
+            auto ref = ref_moe_gu_f32(bank, x_tail, grp, kTailCount, 1, 0.0f);
+
+            ck(g::memset_async(d_mid_h.ptr, 0xFF, size_t(kTailCount) * 275ULL * sizeof(uint16_t), s));
+            const bool ok = md::moe_a10_b64_gu_raw(
+                gt, bank.table_ptr(), 0ULL, bank.gu_bytes, d_grp512.ptr, d_xh.ptr, d_mid_h.ptr,
+                kTailNi, 275, kTailCount, kTailCount, 1, 0.0f, kTailNExp, s);
+            ++total_checks;
+            if (!ok) {
+                std::printf("FAIL m2_simt GU_tail %s %s: dispatch returned false\n", tname, rc.first);
+                ++bad;
+                continue;
+            }
+            ck(g::stream_synchronize(s));
+            auto got_h = d_mid_h.read<uint16_t>(size_t(kTailCount) * 275ULL);
+            std::vector<float> got(got_h.size());
+            for (size_t i = 0; i < got_h.size(); ++i) got[i] = ggml_fp16_to_fp32(got_h[i]);
+            char label[96];
+            std::snprintf(label, sizeof(label), "GU_tail %s no=275 %s", tname, rc.first);
+            check_case(label, got, ref, 1e-2f, 0.9999, true);
+        }
+    }
+
+    struct DnTailFmt { const char* name; int type; bool planar_n8; };
+    const DnTailFmt dn_fmts[] = {
+        {"Q4_K",    12, false},
+        {"Q5_K",    13, false},
+        {"Q6_K_n8", 14, true},
+    };
+    const int dn_tail_nos[] = {275, 281};
+    // Direct Down input mixes +/-65504.0f, +/-2000.0f, +/-1000.0f, and 1e-3f rows (all exact in half except 1e-3f).
+    std::vector<float> dn_mid(size_t(kTailCount) * size_t(kTailNi), 1e-3f);
+    for (int r = 0; r < 48; ++r) {
+        const size_t ro = size_t(r) * size_t(kTailNi) + size_t((r & 7) * 32);
+        if (r < 16) {
+            dn_mid[ro + 0] =  65504.0f;
+            dn_mid[ro + 1] =  65504.0f;
+            dn_mid[ro + 2] = -65504.0f;
+            dn_mid[ro + 3] = -65504.0f;
+        } else {
+            const float mag = (r < 32) ? 2000.0f : 1000.0f;
+            dn_mid[ro + 0] =  mag;
+            dn_mid[ro + 1] =  mag;
+            dn_mid[ro + 2] = -mag;
+            dn_mid[ro + 3] = -mag;
+        }
+    }
+    Buffer d_dn_mid_f(dn_mid);
+    Buffer d_dn_mid_h(size_t(kTailCount) * size_t(kTailNi) * sizeof(uint16_t));
+    md::moe_a10_b64_f32_to_f16_raw(d_dn_mid_f.as(), d_dn_mid_h.ptr, kTailCount * kTailNi, s);
+
+    for (const auto& df : dn_fmts) {
+        for (int no : dn_tail_nos) {
+            auto bank = DownBank::build(df.type, kTailNi, no, kTailNExp, 4,
+                                        df.planar_n8, s, uint32_t(12500 + df.type * 100 + no));
+            std::vector<std::pair<const char*, std::vector<int32_t>>> routes = {
+                {"pure_m2", make_pure_m_ids(kTailCount, 2, kTailNExp)},
+                {"mixed",   make_tail_mixed_ids(kTailCount, kTailNExp)},
+            };
+            Buffer d_out(size_t(kTailCount) * size_t(no) * sizeof(float));
+            for (const auto& rc : routes) {
+                Buffer d_ids(size_t(kTailCount) * sizeof(int32_t));
+                d_ids.put(rc.second.data(), size_t(kTailCount) * sizeof(int32_t));
+                ck(g::memset_async(d_grp512.ptr, 0xFF, md::kMoeA10B64Group512Bytes, s));
+                md::moe_a10_b64_group512_raw(d_ids.as<int32_t>(), kTailCount, kTailNExp, d_grp512.ptr, s);
+                ck(g::stream_synchronize(s));
+                HostGroup512 grp{};
+                ck(g::memcpy_sync(&grp, d_grp512.ptr, sizeof(HostGroup512), g::kDeviceToHost));
+                auto ref = ref_moe_dn_f32(bank, dn_mid, grp, kTailCount);
+
+                ck(g::memset_async(d_out.ptr, 0xFF, size_t(kTailCount) * size_t(no) * sizeof(float), s));
+                const bool ok = md::moe_a10_b64_down_raw(
+                    df.type, bank.table_ptr(), 0ULL, d_grp512.ptr, d_dn_mid_h.ptr, d_out.as(),
+                    kTailNi, no, kTailCount, 1, kTailNExp, s, df.planar_n8);
+                ++total_checks;
+                if (!ok) {
+                    std::printf("FAIL m2_simt DN_tail %s no=%d %s: dispatch returned false\n", df.name, no, rc.first);
+                    ++bad;
+                    continue;
+                }
+                ck(g::stream_synchronize(s));
+                auto got = d_out.read(size_t(kTailCount) * size_t(no));
+                char label[96];
+                std::snprintf(label, sizeof(label), "DN_tail %s no=%d %s", df.name, no, rc.first);
+                check_case(label, got, ref, 1e-2f, 0.9999, true);
+            }
+        }
+    }
+
+    p::metal_moe_a10_b64_m2_simt_set_override(-1);
+    p::metal_moe_a10_b64_set_override(-1);
+    if (bad == 0) {
+        std::printf("PASS Apple10 m==2 SIMT parity (Q4_K/Q6_K_n8, Q5_K/Q5_K, Q4_K/Q4_K, tails, +/-1000/+/-65504, ICB 3x mutated): "
+                    "%d/%d cases, worst rel_err=%.3e, min cos=%.6f\n",
+                    total_checks, total_checks, worst_rel, min_cos);
+    }
+    return bad;
+}
+
 int test_apple10_graph_replay(g::Stream s) {
     int bad = 0;
     p::metal_moe_a10_b64_set_override(1);
@@ -1421,6 +1878,7 @@ int main(int argc, char** argv) {
         bad += test_apple10_batched_parity(s);
         bad += test_apple10_dn_tail_parity(s);
         bad += test_apple10_q5k_m1_outlier_parity(s);
+        bad += test_apple10_m2_simt_parity(s);
         bad += test_apple10_graph_replay(s);
         if (do_bench) run_apple10_bench(s);
         p::metal_dense_a10_set_override(-1);

@@ -29,6 +29,7 @@ constexpr size_t kXHBytes  = 64ULL * 4096ULL * 2ULL;   // 512 KiB (n<=64, n_embd
 constexpr size_t kOutBytes = 512ULL * 2048ULL * 4ULL;  // 4 MiB (rr<=512, n_embd<=2048)
 
 std::atomic<int> g_override_b64{-1};
+std::atomic<int> g_override_m2_simt{-1};
 
 const char* b64_type_tag(int type) noexcept {
     switch (type) {
@@ -179,6 +180,41 @@ bool moe_a10_b64_n8_ready() noexcept {
     return ok;
 }
 
+bool moe_a10_b64_m2_simt_ready() noexcept {
+    static const bool ok = [] {
+        try {
+            std::string err;
+            const auto& src = metal_detail::moe_a10_b64_source();
+            auto ok_p = [&](const char* name, uint32_t min_th) -> bool {
+                auto* p = strata::poly::metal_detail::pipeline(kLibName, src.c_str(), name, err);
+                return p != nullptr && gpu::metal::max_threads(p) >= min_th;
+            };
+            return ok_p("poly_a10_moe_b64_gu_q4_K_m2simt", 256u) &&
+                   ok_p("poly_a10_moe_b64_gu_q5_K_m2simt", 256u) &&
+                   ok_p("poly_a10_moe_b64_dn_q4_K_m2simt", 64u) &&
+                   ok_p("poly_a10_moe_b64_dn_q5_K_m2simt", 64u);
+        } catch (...) {
+            return false;
+        }
+    }();
+    return ok;
+}
+
+bool moe_a10_b64_m2_simt_n8_ready() noexcept {
+    static const bool ok = [] {
+        try {
+            std::string err;
+            const auto& src = metal_detail::moe_a10_b64_source();
+            auto* p = strata::poly::metal_detail::pipeline(
+                kLibName, src.c_str(), "poly_a10_moe_b64_dn_n8_q6_K_m2simt", err);
+            return p != nullptr && gpu::metal::max_threads(p) >= 64u;
+        } catch (...) {
+            return false;
+        }
+    }();
+    return ok;
+}
+
 }  // namespace
 
 namespace metal_detail {
@@ -194,6 +230,13 @@ bool moe_a10_b64_flag_enabled() noexcept {
     static const int env = parse_optional_bool_env("STRATA_METAL_MOE_A10_B64");
     if (env >= 0) return env != 0;
     return metal_tier_defaults_now().moe_a10_b64;
+}
+
+bool moe_a10_b64_m2_simt_flag_enabled() noexcept {
+    const int ov = g_override_m2_simt.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const int env = parse_optional_bool_env("STRATA_METAL_MOE_A10_B64_M2_SIMT");
+    return env > 0;
 }
 
 size_t moe_a10_b64_scratch_allocated_bytes() noexcept {
@@ -322,8 +365,9 @@ bool moe_a10_b64_gu_raw(int gu_type, const void* const* table, uint64_t gate_off
         metal_prof_hint(gpu::metal::ProfCat::GemvDecode,
                         est_w_b + uint64_t(x_b) + uint64_t(mid_b), est_flops);
     }
+    const bool use_m2simt = (gu_type == 12 || gu_type == 13) && metal_moe_a10_b64_m2_simt_enabled();
     char kname[64];
-    std::snprintf(kname, sizeof kname, "poly_a10_moe_b64_gu_%s", tag);
+    std::snprintf(kname, sizeof kname, "poly_a10_moe_b64_gu_%s%s", tag, use_m2simt ? "_m2simt" : "");
     dispatch(kLibName, moe_a10_b64_source(), kname, a, stream, {gx, gy, 1u}, 256u, res);
     return true;
 }
@@ -379,9 +423,12 @@ bool moe_a10_b64_down_raw(int d_type, const void* const* table, uint64_t down_of
         metal_prof_hint(gpu::metal::ProfCat::GemvDecode,
                         est_w_b + uint64_t(mid_b) + uint64_t(out_b), est_flops);
     }
+    const bool use_m2simt = planar_q6_n8
+        ? (metal_moe_a10_b64_m2_simt_enabled() && moe_a10_b64_m2_simt_n8_ready())
+        : ((d_type == 12 || d_type == 13) && metal_moe_a10_b64_m2_simt_enabled());
     char kname[64];
-    if (planar_q6_n8) std::snprintf(kname, sizeof kname, "poly_a10_moe_b64_dn_n8_q6_K");
-    else              std::snprintf(kname, sizeof kname, "poly_a10_moe_b64_dn_%s", tag);
+    if (planar_q6_n8) std::snprintf(kname, sizeof kname, "poly_a10_moe_b64_dn_n8_q6_K%s", use_m2simt ? "_m2simt" : "");
+    else              std::snprintf(kname, sizeof kname, "poly_a10_moe_b64_dn_%s%s", tag, use_m2simt ? "_m2simt" : "");
     dispatch(kLibName, moe_a10_b64_source(), kname, a, stream, {gx, gy, 1u}, 64u, res);
     return true;
 }
@@ -396,6 +443,16 @@ bool metal_moe_a10_b64_enabled() noexcept {
 
 void metal_moe_a10_b64_set_override(int mode) noexcept {
     g_override_b64.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+
+bool metal_moe_a10_b64_m2_simt_enabled() noexcept {
+    if (!metal_detail::moe_a10_b64_m2_simt_flag_enabled()) return false;
+    if (!metal_moe_a10_b64_enabled()) return false;
+    return moe_a10_b64_m2_simt_ready();
+}
+
+void metal_moe_a10_b64_m2_simt_set_override(int v) noexcept {
+    g_override_m2_simt.store(v < 0 ? -1 : (v != 0 ? 1 : 0), std::memory_order_relaxed);
 }
 
 void warm_moe_a10_b64_pipelines() {
@@ -426,6 +483,12 @@ void warm_moe_a10_b64_pipelines() {
             return true;
         }();
         (void) warmed_n8;
+    }
+
+    if (metal_moe_a10_b64_m2_simt_enabled()) {
+        if ((metal_planar_q6k_mode() & kPlanarQ6KMoe) != 0) {
+            (void) moe_a10_b64_m2_simt_n8_ready();
+        }
     }
 
     (void) b64_scratch().ensure(nullptr);
