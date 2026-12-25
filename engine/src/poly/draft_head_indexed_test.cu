@@ -1,5 +1,6 @@
 // Indexed draft logits against native MMVQ / floating GEMV on an independently gathered matrix.
 // --bench HEAD.q6_k draft_vocab.bin uses the raw 248320 x 2048 GGUF tensor payload.
+#include "bf16_wide_gemv.hpp"
 #include "draft_head_q4.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 
@@ -28,6 +29,28 @@ struct Buffer {
     T* p = nullptr;
     explicit Buffer(size_t n) { check(cudaMalloc(&p, n * sizeof(T))); }
     ~Buffer() { cudaFree(p); }
+};
+
+#if defined(STRATA_USE_HIP)
+void check_bf16_hip_rel_parity(const std::vector<float>& gathered, const std::vector<float>& indexed,
+                               const char* tag, int width, int m) {
+    // On HIP, gemv_bf16() dispatches k-rotated gemv_hip_vec_kernel whereas indexed_bf16_vec8_head uses
+    // unrotated reverse-FMA reduction; verify <= 1e-5 relative agreement here and 0-ULP graph vs eager separately.
+    for (size_t i = 0; i < gathered.size(); ++i) {
+        const float ae = std::fabs(indexed[i] - gathered[i]);
+        const float re = ae / std::max(1.0f, std::fabs(gathered[i]));
+        if (!std::isfinite(indexed[i]) || re > 1e-5f) {
+            std::fprintf(stderr, "bf16 hip %s mismatch width=%d m=%d index=%zu gathered=%a indexed=%a rel=%.3e\n",
+                         tag, width, m, i, gathered[i], indexed[i], re);
+            throw std::runtime_error("indexed/gathered parity");
+        }
+    }
+}
+#endif
+
+struct WideGemvOverrideGuard {
+    explicit WideGemvOverrideGuard(int mode) { cuda_bf16_wide_gemv_override(mode); }
+    ~WideGemvOverrideGuard() { cuda_bf16_wide_gemv_override(-1); }
 };
 
 void run(int type, int width, const char* head_file, const char* vocab_file, cudaStream_t st) {
@@ -117,9 +140,15 @@ void run(int type, int width, const char* head_file, const char* vocab_file, cud
                     kernels::native_mmvq(type, matrix, xq.p + size_t(c0) * q8_row,
                                          ref.p + size_t(c0) * size_t(rows), width, rows, chunk, st);
                 }
+            } else if (type == 30) {
+                for (int c0 = 0; c0 < m; c0 += 8) {
+                    const int chunk = std::min(8, m - c0);
+                    gemv_bf16(static_cast<const uint16_t*>(matrix), x.p + size_t(c0) * size_t(width),
+                              ref.p + size_t(c0) * size_t(rows), width, rows, rows, chunk, st);
+                }
+            } else {
+                gemv_f32(type == 1 ? half_ref.p : static_cast<const float*>(matrix), x.p, ref.p, width, rows, rows, m, st);
             }
-            else if (type == 30) gemv_bf16(static_cast<const uint16_t*>(matrix), x.p, ref.p, width, rows, rows, m, st);
-            else gemv_f32(type == 1 ? half_ref.p : static_cast<const float*>(matrix), x.p, ref.p, width, rows, rows, m, st);
         };
         launch(1);
         check(cudaMemsetAsync(indexed.p, 0, size_t(count) * size_t(m) * sizeof(float), st));
@@ -137,20 +166,25 @@ void run(int type, int width, const char* head_file, const char* vocab_file, cud
         std::vector<float> a(size_t(count) * m), b(a.size());
         check(cudaMemcpy(a.data(), ref.p, a.size() * sizeof(float), cudaMemcpyDeviceToHost));
         check(cudaMemcpy(b.data(), indexed.p, b.size() * sizeof(float), cudaMemcpyDeviceToHost));
+#if defined(STRATA_USE_HIP)
         if (type == 30) {
-            // gemv_bf16 uses 8-wide vectorized accumulation (gemv_rows_bf16_vec8_kernel) whereas
-            // q4_draft_head_indexed_float reduces scalar-strided, allowing <=1e-5 relative rounding diff;
-            // CUDA Graph replay vs eager indexed remains strictly bit-exact below.
-            for (size_t i = 0; i < a.size(); ++i) {
-                const float ae = std::fabs(b[i] - a[i]);
-                const float re = ae / std::max(1.0f, std::fabs(a[i]));
-                if (!std::isfinite(b[i]) || re > 1e-5f) {
-                    std::fprintf(stderr, "bf16 mismatch width=%d m=%d index=%zu gathered=%a indexed=%a rel=%.3e\n",
-                                 width, m, i, a[i], b[i], re);
-                    throw std::runtime_error("indexed/gathered parity");
-                }
+            check_bf16_hip_rel_parity(a, b, "run", width, m);
+            check(cudaMemsetAsync(indexed.p, 0, size_t(count) * size_t(m) * sizeof(float), st));
+            launch(2);
+            check(cudaStreamSynchronize(st));
+            std::vector<float> eager(a.size());
+            check(cudaMemcpy(eager.data(), indexed.p, eager.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            if (std::memcmp(b.data(), eager.data(), b.size() * sizeof(float)) != 0) {
+                const auto first = std::mismatch(b.begin(), b.end(), eager.begin(), [](float left, float right) {
+                    return std::memcmp(&left, &right, sizeof(float)) == 0;
+                });
+                std::fprintf(stderr, "bf16 hip graph/eager mismatch width=%d m=%d index=%zu graph=%a eager=%a\n",
+                             width, m, size_t(first.first - b.begin()), *first.first, *first.second);
+                throw std::runtime_error("indexed graph/eager parity");
             }
-        } else if (std::memcmp(a.data(), b.data(), a.size() * sizeof(float))) {
+        } else
+#endif
+        if (std::memcmp(a.data(), b.data(), a.size() * sizeof(float))) {
             const auto first = std::mismatch(a.begin(), a.end(), b.begin(), [](float left, float right) {
                 return std::memcmp(&left, &right, sizeof(float)) == 0;
             });
@@ -472,6 +506,103 @@ void run_likeliest_remap_batch_test(cudaStream_t st) {
     }
     std::printf("PASS q4_likeliest_remap_batch bit-exact parity (n=133,32768; rows=1,4,8,16,32; ties,-Inf,graph)\n");
 }
+
+void run_bf16_direct_parity(cudaStream_t st) {
+    // Direct q4_draft_head_indexed_float vs untiled gemv_bf16 under CUDA Graph replay:
+    // aligned vec8 bounds (width=256/2048, cols=1/16), scalar fallback bounds (cols=17, non-mult8, unaligned w/x),
+    // and CUDA wide BF16 GEMV (wide_kernel at m=24 and 4out_kernel at count=1024, m=8).
+    std::mt19937 rng(3030);
+
+    const auto verify_case = [&](int width, int count, int w_off, int x_off, int m, const char* tag) {
+        const int full = count + 56;
+        std::vector<int32_t> ids(full);
+        std::iota(ids.begin(), ids.end(), 0);
+        std::shuffle(ids.begin(), ids.end(), rng);
+        ids.resize(count);
+        std::vector<uint16_t> w_host(size_t(full) * size_t(width));
+        for (uint16_t& h : w_host) {
+            const float v = std::uniform_real_distribution<float>(-1.0f, 1.0f)(rng);
+            uint32_t bits;
+            std::memcpy(&bits, &v, 4);
+            h = uint16_t(bits >> 16);
+        }
+        std::vector<float> x_host(size_t(m) * size_t(width));
+        for (float& f : x_host) f = std::normal_distribution<float>()(rng);
+
+        Buffer<int32_t> map(count);
+        Buffer<uint16_t> w_buf(w_host.size() + size_t(w_off)), g_buf(size_t(count) * size_t(width) + size_t(w_off));
+        Buffer<float> x_buf(x_host.size() + size_t(x_off)), ref(size_t(m) * count), idx(size_t(m) * count);
+        uint16_t* wp = w_buf.p + w_off;
+        uint16_t* gp = g_buf.p + w_off;
+        float* xp = x_buf.p + x_off;
+        check(cudaMemcpyAsync(map.p, ids.data(), ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+        check(cudaMemcpyAsync(wp, w_host.data(), w_host.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, st));
+        check(cudaMemcpyAsync(xp, x_host.data(), x_host.size() * sizeof(float), cudaMemcpyHostToDevice, st));
+        q4_draft_head_gather_rows(wp, int64_t(size_t(width) * sizeof(uint16_t)), map.p, count, gp, st);
+        gemv_bf16(gp, xp, ref.p, width, count, count, m, st);
+        check(cudaMemsetAsync(idx.p, 0, size_t(count) * size_t(m) * sizeof(float), st));
+        check(cudaStreamSynchronize(st));
+
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        check(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+        q4_draft_head_indexed_float(wp, 30, map.p, xp, idx.p, width, count, m, st);
+        check(cudaStreamEndCapture(st, &graph));
+        check(cudaGraphInstantiate(&exec, graph, 0));
+        check(cudaGraphLaunch(exec, st));
+        check(cudaStreamSynchronize(st));
+        check(cudaGraphExecDestroy(exec));
+        check(cudaGraphDestroy(graph));
+
+        std::vector<float> a(size_t(count) * m), b(a.size());
+        check(cudaMemcpy(a.data(), ref.p, a.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(b.data(), idx.p, b.size() * sizeof(float), cudaMemcpyDeviceToHost));
+#if defined(STRATA_USE_HIP)
+        check_bf16_hip_rel_parity(a, b, tag, width, m);
+        check(cudaMemsetAsync(idx.p, 0, size_t(count) * size_t(m) * sizeof(float), st));
+        q4_draft_head_indexed_float(wp, 30, map.p, xp, idx.p, width, count, m, st);
+        check(cudaStreamSynchronize(st));
+        std::vector<float> eager(a.size());
+        check(cudaMemcpy(eager.data(), idx.p, eager.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        if (std::memcmp(b.data(), eager.data(), b.size() * sizeof(float)) != 0) {
+            const auto first = std::mismatch(b.begin(), b.end(), eager.begin(), [](float left, float right) {
+                return std::memcmp(&left, &right, sizeof(float)) == 0;
+            });
+            std::fprintf(stderr, "bf16 direct hip %s graph/eager mismatch width=%d m=%d index=%zu graph=%a eager=%a\n",
+                         tag, width, m, size_t(first.first - b.begin()), *first.first, *first.second);
+            throw std::runtime_error("bf16 direct graph/eager parity");
+        }
+#else
+        if (std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) != 0) {
+            const auto first = std::mismatch(a.begin(), a.end(), b.begin(), [](float left, float right) {
+                return std::memcmp(&left, &right, sizeof(float)) == 0;
+            });
+            std::fprintf(stderr, "bf16 direct %s mismatch width=%d m=%d index=%zu gathered=%a indexed=%a\n",
+                         tag, width, m, size_t(first.first - a.begin()), *first.first, *first.second);
+            throw std::runtime_error("bf16 direct indexed/gathered parity");
+        }
+#endif
+    };
+
+    {
+        WideGemvOverrideGuard off(0);
+        verify_case(256, 41, 0, 0, 16, "aligned_vec8_w256_m16");
+        verify_case(2048, 41, 0, 0, 1, "aligned_vec8_m1");
+        verify_case(2048, 41, 0, 0, 16, "aligned_vec8_m16");
+        verify_case(2048, 41, 0, 0, 17, "default_off_m17_fallback");
+        verify_case(260, 41, 0, 0, 4, "non_mult8_fallback");
+        verify_case(2048, 41, 1, 0, 4, "unaligned_w_fallback");
+        verify_case(2048, 41, 0, 1, 4, "unaligned_x_fallback");
+    }
+#if !defined(STRATA_USE_HIP)
+    {
+        WideGemvOverrideGuard on(1);
+        verify_case(2048, 41, 0, 0, 24, "wide_on_vec8_m24");
+        verify_case(2048, 1024, 0, 0, 8, "wide_on_4out_m8");
+    }
+#endif
+    std::printf("PASS type=30 direct q4_draft_head_indexed_float (vec8 bounds, wide_gemv, and scalar fallbacks)\n");
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -486,6 +617,11 @@ int main(int argc, char** argv) {
                 run(type, 2048, nullptr, nullptr, st);
                 run(type, 768, nullptr, nullptr, st);
             }
+            // Exercise BF16 vec8 partial-warp tail (n8 % 32 != 0) and scalar fallback (width < 256, width > 2048).
+            run(30, 288, nullptr, nullptr, st);
+            run(30, 192, nullptr, nullptr, st);
+            run(30, 2080, nullptr, nullptr, st);
+            run_bf16_direct_parity(st);
             for (int type : {8, 12, 13, 14}) {
                 run_fast_tc(type, 2048, 133, false, st);
                 run_fast_tc(type, 512, 133, false, st);
