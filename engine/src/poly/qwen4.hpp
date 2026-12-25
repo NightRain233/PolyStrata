@@ -64,6 +64,11 @@ public:
     std::string row_format_tag() const override;
     void save_card_rows(int64_t first, int64_t n, uint8_t* dst) override;
     void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) override;
+    size_t pinned_park_flat_bytes(int64_t first, int64_t n) const override;
+    PinnedParkAlloc alloc_pinned_park_buffer(size_t bytes) override;
+    bool save_rows_flat_pinned(int64_t first, int64_t n, uint8_t* dst) override;
+    bool load_rows_flat_pinned(const uint8_t* src, int64_t from, int64_t count,
+                               int64_t first, int64_t n) override;
     bool sees() const override { return true; }
     bool card_cache_bias() const override { return true; }
     /// Policy for --ple-direct async read-ahead (mode: -1=off, 0=auto, +1=on).
@@ -1236,6 +1241,7 @@ private:
     bool compact_idx_save_ = compact_idx_save_enabled();
     bool compact_idx_slot(const Block& B) const noexcept;
     bool any_compact_idx_slot() const noexcept;
+    static bool cuda_cow_pinned_ring_enabled() noexcept;
     float* d_df2_stage_ = nullptr;
     float* d_df2_backup_ = nullptr;
     void* ev_df2_tap_ = nullptr;

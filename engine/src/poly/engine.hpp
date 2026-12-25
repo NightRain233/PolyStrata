@@ -1112,6 +1112,45 @@ public:
     /// Active per-half pinned staging ring size in bytes for CUDA save_rows()/load_rows() (0 when disabled).
     static size_t pinned_row_ring_bytes() noexcept;
 
+    /// Type-erased externally-owned pinned host buffer returned by alloc_pinned_park_buffer().
+    /// Keeps Engine decoupled from Spill so test targets linking engine.cpp without spill.cpp remain self-contained.
+    struct PinnedParkAlloc {
+        uint8_t* ptr = nullptr;
+        size_t bytes = 0;
+        std::function<void(uint8_t*, size_t)> deleter;
+    };
+    /// Dynamically read STRATA_POLY_CUDA_PINNED_PARK (default OFF; 1/true/on/yes enables; CUDA-only).
+    static bool cuda_pinned_park_enabled() noexcept;
+    /// Parse STRATA_POLY_CUDA_PINNED_PARK_MIB (0 if unset/invalid/non-positive, else clamped [1, 131072]).
+    static int64_t parse_cuda_pinned_park_mib_env(const char* raw) noexcept;
+    /// Configure the per-engine PinnedParkPool default budget cap (MiB; <= 0 disables unless env overrides).
+    void set_pinned_park_budget_mib(int64_t park_mib) noexcept;
+    /// Opt-in single-card CUDA flat pinned park API (default: unsupported).
+    virtual size_t pinned_park_flat_bytes(int64_t first, int64_t n) const {
+        (void) first;
+        (void) n;
+        return 0;
+    }
+    virtual PinnedParkAlloc alloc_pinned_park_buffer(size_t bytes) {
+        (void) bytes;
+        return {};
+    }
+    virtual bool save_rows_flat_pinned(int64_t first, int64_t n, uint8_t* dst) {
+        (void) first;
+        (void) n;
+        (void) dst;
+        return false;
+    }
+    virtual bool load_rows_flat_pinned(const uint8_t* src, int64_t from, int64_t count,
+                                       int64_t first, int64_t n) {
+        (void) src;
+        (void) from;
+        (void) count;
+        (void) first;
+        (void) n;
+        return false;
+    }
+
     const Stats& stats() const;
     /// Collect live startup dispatch path states and downgrades for TTRACE dispatch_summary.
     DispatchSummary collect_dispatch_summary(int batch_slots);
@@ -3714,6 +3753,8 @@ protected:
         size_t k_scale_off = 0;
         size_t v_scale_off = 0;
     };
+    static bool parse_cuda_opt_in_bool_env(const char* raw) noexcept;
+    PinnedParkAlloc alloc_cuda_pinned_park_buffer(size_t bytes);
     bool ensure_row_ring(size_t want_bytes);
     void free_row_ring() noexcept;
     bool save_spans_pinned(const std::vector<RowCopySpan>& spans, uint8_t* dst, size_t total_bytes,
@@ -3724,13 +3765,16 @@ protected:
                                     size_t kv_rs, size_t crow, size_t srow,
                                     const std::vector<InterleavedQ8Layer>& layers,
                                     int64_t first, int64_t n, uint8_t* dst,
-                                    size_t stage_override = 0);
+                                    size_t stage_override = 0,
+                                    int64_t total_n = 0,
+                                    int64_t dst_row_offset = 0);
     bool load_q8_interleaved_pinned(void* base_codes, void* base_scales,
                                     size_t kv_rs, size_t crow, size_t srow,
                                     const std::vector<InterleavedQ8Layer>& layers,
                                     const uint8_t* src, int64_t from, int64_t count,
                                     int64_t first, int64_t n,
-                                    size_t stage_override = 0);
+                                    size_t stage_override = 0,
+                                    int64_t dev_row_base = -1);
     void pack_card_state(const uint8_t* raw, uint8_t* dst) const;
     void save_raw_state(uint8_t* dst);
     void state_out(const uint8_t* from, uint8_t* to);
@@ -4478,6 +4522,14 @@ protected:
     size_t row_ring_bytes_ = 0;
     bool row_ring_failed_ = false;
     size_t row_ring_stage_override_ = 0;
+    size_t pinned_park_min_bytes_override_ = 0;
+    struct PinnedParkPool;
+    std::atomic<int64_t> pinned_park_budget_mib_{0};
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    std::mutex pinned_park_pool_mu_;
+    std::shared_ptr<PinnedParkPool> pinned_park_pool_;
+#endif
 
 private:
     struct KvReclaimScope;

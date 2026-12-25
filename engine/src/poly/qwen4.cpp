@@ -24671,6 +24671,15 @@ size_t Qwen4::card_row_bytes() const {
     return kv_b + idx_b;
 }
 
+bool Qwen4::cuda_cow_pinned_ring_enabled() noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    return parse_cuda_opt_in_bool_env(std::getenv("STRATA_POLY_CUDA_COW_PINNED_RING"));
+#else
+    return false;
+#endif
+}
+
 void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
     if (first < 0 || n < 0 || first + n > opt_.max_context)
         throw std::logic_error("save_rows: the rows are outside the context");
@@ -24691,7 +24700,8 @@ void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
 #else
         false;
 #endif
-    if (pinned_row_ring_bytes() > 0 && ring == 0 && !basinkv_on() && !cow_active) {
+    if (pinned_row_ring_bytes() > 0 && ring == 0 && !basinkv_on() &&
+        (!cow_active || cuda_cow_pinned_ring_enabled())) {
         const bool is_nvfp4 = nvfp4_kv();
         const bool is_q8_interleaved = (opt_.kv_format == KvFmt::kQ8_0 && kv_rs_ > 0);
         const bool is_q8_flat = (opt_.kv_format == KvFmt::kQ8_0 && kv_rs_ == 0);
@@ -24700,7 +24710,15 @@ void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
             if (idx_pool_fp16()) return false;
             for (const CacheSlot& S : slots_) {
                 const Block& B = blocks_[(size_t) S.il];
+#if defined(STRATA_POLY_HAS_KV_COW)
+                const int64_t pfx_blks = cow_active ? seq_kv_cow_pfx_blocks(bound_) : 0;
+                const void* ip_pfx = (pfx_blks > 0 && S.idx_pool_buf_idx != SIZE_MAX)
+                                         ? kv_cow_buf_view(bound_, S.idx_pool_buf_idx).pfx
+                                         : nullptr;
+                if ((!has_idx_pool(S) && !ip_pfx) || B.idx_block <= 0) continue;
+#else
                 if (!has_idx_pool(S) || B.idx_block <= 0) continue;
+#endif
                 if (!compact_idx_slot(B)) return false;
             }
             return true;
@@ -24709,7 +24727,162 @@ void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
             size_t off;
             size_t bytes;
         };
-        if (is_q8_interleaved) {
+        if (cow_active) {
+            // For cow_active, accelerate the Q8_0 interleaved 2-slab layout via the pinned ring;
+            // non-interleaved formats (NVFP4/Q8-flat/FP16) fall through to existing save_2seg/per-slot paths.
+#if defined(STRATA_POLY_HAS_KV_COW)
+            if (is_q8_interleaved && kv_codes_slab_buf_idx_ != SIZE_MAX && kv_scales_slab_buf_idx_ != SIZE_MAX) {
+                const int64_t pfx_len = seq_kv_cow_pfx_len(bound_);
+                const int64_t end = first + n;
+                const int64_t m1 = (first < pfx_len) ? (std::min<int64_t>(end, pfx_len) - first) : 0;
+                const int64_t s0 = (end > pfx_len) ? (std::max<int64_t>(first, pfx_len) - pfx_len) : 0;
+                const int64_t m2 = (end > pfx_len) ? (end - std::max<int64_t>(first, pfx_len)) : 0;
+                const auto cs_view = kv_cow_buf_view(bound_, kv_codes_slab_buf_idx_);
+                const auto ss_view = kv_cow_buf_view(bound_, kv_scales_slab_buf_idx_);
+                const size_t crow = (size_t) n_kv_ * head_dim_;
+                const size_t srow = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t);
+                const size_t ps = (kv_rs_ / 32u) * sizeof(uint16_t);
+                std::vector<InterleavedQ8Layer> il_layers;
+                il_layers.reserve(slots_.size());
+                bool layout_ok = (head_dim_ % 32) == 0 && (kv_rs_ % 32u) == 0 &&
+                                 crow > 0 && srow > 0 && ps > 0 && ps <= SIZE_MAX - kv_rs_ &&
+                                 m1 >= 0 && m2 >= 0 && m1 + m2 == n &&
+                                 (m1 == 0 || (cs_view.pfx && ss_view.pfx));
+                if (layout_ok && m2 > 0) {
+                    if (!cs_view.sfx || !ss_view.sfx || cs_view.sfx_cap == 0 || ss_view.sfx_cap == 0 ||
+                        s0 < 0 || s0 > INT64_MAX - m2) {
+                        layout_ok = false;
+                    } else {
+                        const size_t sfx_end_u = static_cast<size_t>(s0 + m2);
+                        if (sfx_end_u > cs_view.sfx_cap / kv_rs_ || sfx_end_u > ss_view.sfx_cap / ps)
+                            layout_ok = false;
+                    }
+                }
+                if (layout_ok && crow <= SIZE_MAX / 2u && srow <= SIZE_MAX / 2u) {
+                    for (const CacheSlot& B : slots_) {
+                        if (!B.k_codes) continue;
+                        if (!B.v_codes || !B.k_scales || !B.v_scales ||
+                            B.slab_scales_off > SIZE_MAX / sizeof(uint16_t)) {
+                            layout_ok = false;
+                            break;
+                        }
+                        const size_t li = il_layers.size();
+                        const size_t kco = B.slab_codes_off;
+                        const size_t kso = B.slab_scales_off * sizeof(uint16_t);
+                        if (li > SIZE_MAX / (2u * crow) || li > SIZE_MAX / (2u * srow) ||
+                            kco != li * (2u * crow) || kso != li * (2u * srow) ||
+                            kco > kv_rs_ || crow > kv_rs_ - kco ||
+                            crow > kv_rs_ - (kco + crow) ||
+                            kso > ps || srow > ps - kso ||
+                            srow > ps - (kso + srow)) {
+                            layout_ok = false;
+                            break;
+                        }
+                        il_layers.push_back({kco, kco + crow, kso, kso + srow});
+                    }
+                } else {
+                    layout_ok = false;
+                }
+                if (layout_ok && (il_layers.empty() ||
+                                  il_layers.size() * (2u * crow) != kv_rs_ ||
+                                  il_layers.size() * (2u * srow) != ps)) {
+                    layout_ok = false;
+                }
+                if (layout_ok) {
+                    bool ok = true;
+                    if (m1 > 0) {
+                        ok = save_q8_interleaved_pinned(cs_view.pfx, ss_view.pfx, kv_rs_, crow, srow,
+                                                        il_layers, first, m1, dst, 0, n, 0);
+                    }
+                    if (ok && m2 > 0) {
+                        ok = save_q8_interleaved_pinned(cs_view.sfx, ss_view.sfx, kv_rs_, crow, srow,
+                                                        il_layers, s0, m2, dst, 0, n, m1);
+                    }
+                    if (ok) {
+                        dst += (size_t) n * (kv_rs_ + ps);
+                        kv_done = true;
+                        if (all_qsa_compact()) {
+                            const int64_t pfx_blks = seq_kv_cow_pfx_blocks(bound_);
+                            const size_t f32_key_b = (size_t) idx_dim_ * sizeof(float);
+                            bool idx_ok = (pfx_blks <= 0) || (f32_key_b > 0 && (size_t) pfx_blks <= SIZE_MAX / f32_key_b);
+                            const size_t pfx_bytes = (pfx_blks > 0 && idx_ok) ? (size_t) pfx_blks * f32_key_b : 0u;
+                            std::vector<RowCopySpan> idx_spans;
+                            std::vector<ZeroSpan> idx_zeros;
+                            size_t idx_off = 0;
+                            for (const CacheSlot& S : slots_) {
+                                if (!idx_ok) break;
+                                const Block& B = blocks_[(size_t) S.il];
+                                const auto iv = (pfx_blks > 0 && S.idx_pool_buf_idx != SIZE_MAX)
+                                                    ? kv_cow_buf_view(bound_, S.idx_pool_buf_idx)
+                                                    : KvCowBufView{};
+                                const void* ip_pfx = iv.pfx;
+                                if ((!has_idx_pool(S) && !ip_pfx) || B.idx_block <= 0) continue;
+                                const auto sp = detail::compact_idx_save_span(first, n, idx_dim_, B.idx_block);
+                                if (sp.slice_bytes == 0 || static_cast<size_t>(n) > SIZE_MAX / sp.slice_bytes) {
+                                    idx_ok = false;
+                                    break;
+                                }
+                                const size_t slot_b = static_cast<size_t>(n) * sp.slice_bytes;
+                                if (slot_b > SIZE_MAX - idx_off) {
+                                    idx_ok = false;
+                                    break;
+                                }
+                                if (sp.zero_bytes > 0) idx_zeros.push_back({idx_off, sp.zero_bytes});
+                                if (sp.copy_bytes > 0) {
+                                    if (sp.pool_off > SIZE_MAX - sp.copy_bytes ||
+                                        sp.dst_off > SIZE_MAX - sp.copy_bytes) {
+                                        idx_ok = false;
+                                        break;
+                                    }
+                                    const size_t p0 = sp.pool_off;
+                                    const size_t p1 = sp.pool_off + sp.copy_bytes;
+                                    if (pfx_blks > 0) {
+                                        if (!ip_pfx) {
+                                            idx_ok = false;
+                                            break;
+                                        }
+                                        if (p0 < pfx_bytes) {
+                                            const size_t b1 = std::min(p1, pfx_bytes) - p0;
+                                            idx_spans.push_back({const_cast<uint8_t*>(static_cast<const uint8_t*>(ip_pfx) + p0),
+                                                                 idx_off + sp.dst_off, b1});
+                                        }
+                                        if (p1 > pfx_bytes) {
+                                            if (!S.idx_pool || iv.sfx_cap == 0) {
+                                                idx_ok = false;
+                                                break;
+                                            }
+                                            const size_t q0 = std::max(p0, pfx_bytes);
+                                            const size_t sfx_off = q0 - pfx_bytes;
+                                            const size_t sfx_len = p1 - q0;
+                                            if (sfx_off > iv.sfx_cap || sfx_len > iv.sfx_cap - sfx_off) {
+                                                idx_ok = false;
+                                                break;
+                                            }
+                                            idx_spans.push_back({(uint8_t*) S.idx_pool + sfx_off,
+                                                                 idx_off + sp.dst_off + (q0 - p0), sfx_len});
+                                        }
+                                    } else {
+                                        if (!S.idx_pool) {
+                                            idx_ok = false;
+                                            break;
+                                        }
+                                        idx_spans.push_back({(uint8_t*) S.idx_pool + p0,
+                                                             idx_off + sp.dst_off, sp.copy_bytes});
+                                    }
+                                }
+                                idx_off += slot_b;
+                            }
+                            if (idx_ok && !idx_spans.empty() && save_spans_pinned(idx_spans, dst, idx_off)) {
+                                for (const ZeroSpan& z : idx_zeros) std::memset(dst + z.off, 0, z.bytes);
+                                dst += idx_off;
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+#endif
+        } else if (is_q8_interleaved) {
             const size_t crow = (size_t) n_kv_ * head_dim_;
             const size_t srow = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t);
             const size_t ps = (kv_rs_ / 32) * sizeof(uint16_t);
@@ -25665,7 +25838,8 @@ void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int6
 #else
         false;
 #endif
-    if (pinned_row_ring_bytes() > 0 && ring == 0 && !basinkv_on() && !cow_active) {
+    if (pinned_row_ring_bytes() > 0 && ring == 0 && !basinkv_on() &&
+        (!cow_active || cuda_cow_pinned_ring_enabled())) {
         const bool is_nvfp4 = nvfp4_kv();
         const bool is_q8_interleaved = (opt_.kv_format == KvFmt::kQ8_0 && kv_rs_ > 0);
         const bool is_q8_flat = (opt_.kv_format == KvFmt::kQ8_0 && kv_rs_ == 0);
@@ -25674,12 +25848,141 @@ void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int6
             if (idx_pool_fp16()) return false;
             for (const CacheSlot& S : slots_) {
                 const Block& B = blocks_[(size_t) S.il];
+#if defined(STRATA_POLY_HAS_KV_COW)
+                const int64_t pfx_blks = cow_active ? seq_kv_cow_pfx_blocks(bound_) : 0;
+                const void* ip_pfx = (pfx_blks > 0 && S.idx_pool_buf_idx != SIZE_MAX)
+                                         ? kv_cow_buf_view(bound_, S.idx_pool_buf_idx).pfx
+                                         : nullptr;
+                if ((!has_idx_pool(S) && !ip_pfx) || B.idx_block <= 0) continue;
+#else
                 if (!has_idx_pool(S) || B.idx_block <= 0) continue;
+#endif
                 if (!compact_idx_slot(B)) return false;
             }
             return true;
         };
-        if (is_q8_interleaved) {
+        if (cow_active) {
+            // For cow_active, materialize_bound_kv_cow_prefix() already ran above if first < pfx_len,
+            // so only the suffix slab [first - pfx_len, ...) is ever written here. Non-interleaved formats
+            // fall through to the existing per-slot path.
+#if defined(STRATA_POLY_HAS_KV_COW)
+            if (is_q8_interleaved && kv_codes_slab_buf_idx_ != SIZE_MAX && kv_scales_slab_buf_idx_ != SIZE_MAX) {
+                const int64_t pfx_len = seq_kv_cow_pfx_len(bound_);
+                const int64_t s0 = first - pfx_len;
+                const auto cs_view = kv_cow_buf_view(bound_, kv_codes_slab_buf_idx_);
+                const auto ss_view = kv_cow_buf_view(bound_, kv_scales_slab_buf_idx_);
+                const size_t crow = (size_t) n_kv_ * head_dim_;
+                const size_t srow = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t);
+                const size_t ps = (kv_rs_ / 32u) * sizeof(uint16_t);
+                std::vector<InterleavedQ8Layer> il_layers;
+                il_layers.reserve(slots_.size());
+                bool layout_ok = (head_dim_ % 32) == 0 && (kv_rs_ % 32u) == 0 &&
+                                 crow > 0 && srow > 0 && ps > 0 && ps <= SIZE_MAX - kv_rs_ &&
+                                 first >= pfx_len && s0 >= 0 && s0 <= INT64_MAX - n &&
+                                 cs_view.sfx && ss_view.sfx && cs_view.sfx_cap > 0 && ss_view.sfx_cap > 0;
+                if (layout_ok) {
+                    const size_t sfx_end_u = static_cast<size_t>(s0 + n);
+                    if (sfx_end_u > cs_view.sfx_cap / kv_rs_ || sfx_end_u > ss_view.sfx_cap / ps)
+                        layout_ok = false;
+                }
+                if (layout_ok && crow <= SIZE_MAX / 2u && srow <= SIZE_MAX / 2u) {
+                    for (const CacheSlot& B : slots_) {
+                        if (!B.k_codes) continue;
+                        if (!B.v_codes || !B.k_scales || !B.v_scales ||
+                            B.slab_scales_off > SIZE_MAX / sizeof(uint16_t)) {
+                            layout_ok = false;
+                            break;
+                        }
+                        const size_t li = il_layers.size();
+                        const size_t kco = B.slab_codes_off;
+                        const size_t kso = B.slab_scales_off * sizeof(uint16_t);
+                        if (li > SIZE_MAX / (2u * crow) || li > SIZE_MAX / (2u * srow) ||
+                            kco != li * (2u * crow) || kso != li * (2u * srow) ||
+                            kco > kv_rs_ || crow > kv_rs_ - kco ||
+                            crow > kv_rs_ - (kco + crow) ||
+                            kso > ps || srow > ps - kso ||
+                            srow > ps - (kso + srow)) {
+                            layout_ok = false;
+                            break;
+                        }
+                        il_layers.push_back({kco, kco + crow, kso, kso + srow});
+                    }
+                } else {
+                    layout_ok = false;
+                }
+                if (layout_ok && (il_layers.empty() ||
+                                  il_layers.size() * (2u * crow) != kv_rs_ ||
+                                  il_layers.size() * (2u * srow) != ps)) {
+                    layout_ok = false;
+                }
+                if (layout_ok && load_q8_interleaved_pinned(cs_view.sfx, ss_view.sfx, kv_rs_, crow, srow,
+                                                            il_layers, src, from, count, first, n, 0, s0)) {
+                    src += (size_t) count * (kv_rs_ + ps);
+                    kv_done = true;
+                    if (all_qsa_compact()) {
+                        const int64_t pfx_blks = seq_kv_cow_pfx_blocks(bound_);
+                        const size_t f32_key_b = (size_t) idx_dim_ * sizeof(float);
+                        bool idx_ok = (pfx_blks <= 0) || (f32_key_b > 0 && (size_t) pfx_blks <= SIZE_MAX / f32_key_b);
+                        const size_t pfx_bytes = (pfx_blks > 0 && idx_ok) ? (size_t) pfx_blks * f32_key_b : 0u;
+                        std::vector<RowCopySpan> idx_spans;
+                        size_t idx_off = 0;
+                        for (const CacheSlot& S : slots_) {
+                            if (!idx_ok) break;
+                            const Block& B = blocks_[(size_t) S.il];
+                            const auto iv = (pfx_blks > 0 && S.idx_pool_buf_idx != SIZE_MAX)
+                                                ? kv_cow_buf_view(bound_, S.idx_pool_buf_idx)
+                                                : KvCowBufView{};
+                            const void* ip_pfx = iv.pfx;
+                            if ((!has_idx_pool(S) && !ip_pfx) || B.idx_block <= 0) continue;
+                            const auto sp = detail::compact_idx_load_span(from, first, n, idx_dim_, B.idx_block);
+                            if (sp.slice_bytes == 0 || static_cast<size_t>(count) > SIZE_MAX / sp.slice_bytes) {
+                                idx_ok = false;
+                                break;
+                            }
+                            const size_t slot_b = static_cast<size_t>(count) * sp.slice_bytes;
+                            if (slot_b > SIZE_MAX - idx_off) {
+                                idx_ok = false;
+                                break;
+                            }
+                            if (sp.copy_bytes > 0) {
+                                if (sp.pool_off > SIZE_MAX - sp.copy_bytes ||
+                                    sp.dst_off > SIZE_MAX - sp.copy_bytes) {
+                                    idx_ok = false;
+                                    break;
+                                }
+                                const size_t p0 = sp.pool_off;
+                                const size_t p1 = sp.pool_off + sp.copy_bytes;
+                                if (pfx_blks > 0 && !ip_pfx) {
+                                    idx_ok = false;
+                                    break;
+                                }
+                                if (p1 > pfx_bytes) {
+                                    if (!S.idx_pool || (pfx_blks > 0 && iv.sfx_cap == 0)) {
+                                        idx_ok = false;
+                                        break;
+                                    }
+                                    const size_t q0 = std::max(p0, pfx_bytes);
+                                    const size_t sfx_off = q0 - pfx_bytes;
+                                    const size_t sfx_len = p1 - q0;
+                                    if (iv.sfx_cap > 0 && (sfx_off > iv.sfx_cap || sfx_len > iv.sfx_cap - sfx_off)) {
+                                        idx_ok = false;
+                                        break;
+                                    }
+                                    idx_spans.push_back({(uint8_t*) S.idx_pool + sfx_off,
+                                                         idx_off + sp.dst_off + (q0 - p0), sfx_len});
+                                }
+                            }
+                            idx_off += slot_b;
+                        }
+                        if (idx_ok && !idx_spans.empty() && load_spans_pinned(idx_spans, src, idx_off)) {
+                            src += idx_off;
+                            return;
+                        }
+                    }
+                }
+            }
+#endif
+        } else if (is_q8_interleaved) {
             const size_t crow = (size_t) n_kv_ * head_dim_;
             const size_t srow = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t);
             const size_t ps = (kv_rs_ / 32) * sizeof(uint16_t);
@@ -26149,6 +26452,796 @@ void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int6
         src += (size_t) count * key_b;
     }
     if (ring > 0 && !basinkv_on()) sync_hot_ring(first + n);
+}
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+namespace {
+
+struct FlatIdxBlockRange {
+    int64_t b0 = 0;
+    int64_t b1 = 0;
+    int64_t count = 0;   // max(0, b1 - b0) when b0 >= 0
+};
+
+FlatIdxBlockRange flat_idx_block_range(int64_t first, int64_t n, int idx_block) noexcept {
+    FlatIdxBlockRange out{};
+    if (n <= 0 || idx_block <= 0 || first < 0 || n > INT64_MAX - first || first > INT64_MAX - idx_block)
+        return out;
+    const int64_t r = idx_block;
+    const int64_t b0 = (first + r) / r - 1;
+    const int64_t b1 = (first + n) / r;
+    out.b0 = b0;
+    out.b1 = b1;
+    if (b0 >= 0 && b1 > b0) out.count = b1 - b0;
+    return out;
+}
+
+bool flat_idx_slot_bytes(bool compact, int64_t from, int64_t count,
+                         int idx_dim, int idx_block, size_t& out_bytes) noexcept {
+    out_bytes = 0;
+    if (count < 0 || idx_dim <= 0 || idx_block <= 0) return false;
+    if (compact) {
+        if (idx_block <= 1 || (idx_dim % idx_block) != 0) return false;
+        const size_t sb = static_cast<size_t>(idx_dim / idx_block) * sizeof(float);
+        if (sb == 0 || static_cast<size_t>(count) > SIZE_MAX / sb) return false;
+        out_bytes = static_cast<size_t>(count) * sb;
+        return true;
+    }
+    const size_t f32_key_b = static_cast<size_t>(idx_dim) * sizeof(float);
+    if (f32_key_b == 0) return false;
+    const FlatIdxBlockRange br = flat_idx_block_range(from, count, idx_block);
+    if (br.count == 0) return true;
+    if (static_cast<size_t>(br.count) > SIZE_MAX / f32_key_b) return false;
+    out_bytes = static_cast<size_t>(br.count) * f32_key_b;
+    return true;
+}
+
+}  // namespace
+#endif
+
+size_t Qwen4::pinned_park_flat_bytes(int64_t first, int64_t n) const {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    if (next_ || !cuda_pinned_park_enabled()) return 0;
+    if (kv_staged_ || kv_demoted_ || kv_ring() != 0 || basinkv_on() ||
+        opt_.kv_format != KvFmt::kQ8_0 || kv_rs_ == 0 ||
+        (kv_rs_ % 32u) != 0 || (head_dim_ % 32) != 0 || idx_pool_fp16())
+        return 0;
+    if (n <= 0 || first < 0 || first > opt_.max_context || n > opt_.max_context - first) return 0;
+
+    const size_t crow = (size_t) n_kv_ * head_dim_;
+    const size_t srow = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t);
+    const size_t ps = (kv_rs_ / 32u) * sizeof(uint16_t);
+    if (crow == 0 || srow == 0 || ps == 0 || ps > SIZE_MAX - kv_rs_ ||
+        crow > SIZE_MAX / 2u || srow > SIZE_MAX / 2u)
+        return 0;
+
+    const bool cow_active =
+#if defined(STRATA_POLY_HAS_KV_COW)
+        seq_kv_cow_pfx_len(bound_) > 0;
+#else
+        false;
+#endif
+    size_t n_attn = 0;
+    if (cow_active) {
+#if defined(STRATA_POLY_HAS_KV_COW)
+        if (kv_codes_slab_buf_idx_ == SIZE_MAX || kv_scales_slab_buf_idx_ == SIZE_MAX) return 0;
+        const int64_t pfx_len = seq_kv_cow_pfx_len(bound_);
+        const int64_t end = first + n;
+        const int64_t m1 = (first < pfx_len) ? (std::min<int64_t>(end, pfx_len) - first) : 0;
+        const int64_t s0 = (end > pfx_len) ? (std::max<int64_t>(first, pfx_len) - pfx_len) : 0;
+        const int64_t m2 = (end > pfx_len) ? (end - std::max<int64_t>(first, pfx_len)) : 0;
+        if (m1 < 0 || m2 < 0 || m1 + m2 != n) return 0;
+        const auto cs_view = kv_cow_buf_view(bound_, kv_codes_slab_buf_idx_);
+        const auto ss_view = kv_cow_buf_view(bound_, kv_scales_slab_buf_idx_);
+        if (m1 > 0 && (!cs_view.pfx || !ss_view.pfx)) return 0;
+        if (m2 > 0) {
+            if (!cs_view.sfx || !ss_view.sfx || cs_view.sfx_cap == 0 || ss_view.sfx_cap == 0 ||
+                s0 < 0 || s0 > INT64_MAX - m2)
+                return 0;
+            const size_t sfx_end_u = static_cast<size_t>(s0 + m2);
+            if (sfx_end_u > cs_view.sfx_cap / kv_rs_ || sfx_end_u > ss_view.sfx_cap / ps) return 0;
+        }
+        for (const CacheSlot& B : slots_) {
+            if (!B.k_codes) continue;
+            if (!B.v_codes || !B.k_scales || !B.v_scales ||
+                B.slab_scales_off > SIZE_MAX / sizeof(uint16_t))
+                return 0;
+            const size_t kco = B.slab_codes_off;
+            const size_t kso = B.slab_scales_off * sizeof(uint16_t);
+            if (n_attn > SIZE_MAX / (2u * crow) || n_attn > SIZE_MAX / (2u * srow) ||
+                kco != n_attn * (2u * crow) || kso != n_attn * (2u * srow))
+                return 0;
+            ++n_attn;
+        }
+#else
+        return 0;
+#endif
+    } else {
+        const uint8_t* base_codes = nullptr;
+        const uint8_t* base_scales = nullptr;
+        for (const CacheSlot& B : slots_) {
+            if (!B.k_codes) continue;
+            if (!B.v_codes || !B.k_scales || !B.v_scales) return 0;
+            const auto* kc = reinterpret_cast<const uint8_t*>(B.k_codes);
+            const auto* vc = reinterpret_cast<const uint8_t*>(B.v_codes);
+            const auto* ks = reinterpret_cast<const uint8_t*>(B.k_scales);
+            const auto* vs = reinterpret_cast<const uint8_t*>(B.v_scales);
+            if (!base_codes) {
+                base_codes = kc;
+                base_scales = ks;
+            }
+            const uintptr_t bc = reinterpret_cast<uintptr_t>(base_codes);
+            const uintptr_t bs = reinterpret_cast<uintptr_t>(base_scales);
+            if (reinterpret_cast<uintptr_t>(kc) < bc || reinterpret_cast<uintptr_t>(vc) < bc ||
+                reinterpret_cast<uintptr_t>(ks) < bs || reinterpret_cast<uintptr_t>(vs) < bs ||
+                n_attn > SIZE_MAX / (2u * crow) || n_attn > SIZE_MAX / (2u * srow))
+                return 0;
+            const size_t kco = static_cast<size_t>(reinterpret_cast<uintptr_t>(kc) - bc);
+            const size_t vco = static_cast<size_t>(reinterpret_cast<uintptr_t>(vc) - bc);
+            const size_t kso = static_cast<size_t>(reinterpret_cast<uintptr_t>(ks) - bs);
+            const size_t vso = static_cast<size_t>(reinterpret_cast<uintptr_t>(vs) - bs);
+            if (kco != n_attn * (2u * crow) || vco != kco + crow ||
+                kso != n_attn * (2u * srow) || vso != kso + srow)
+                return 0;
+            ++n_attn;
+        }
+        if (!base_codes || !base_scales) return 0;
+    }
+    if (n_attn == 0 || n_attn * (2u * crow) != kv_rs_ || n_attn * (2u * srow) != ps) return 0;
+
+    const size_t n_u = static_cast<size_t>(n);
+    const size_t kv_row = kv_rs_ + ps;
+    if (n_u > SIZE_MAX / kv_row) return 0;
+    size_t total = n_u * kv_row;
+
+    for (const CacheSlot& S : slots_) {
+        const Block& B = blocks_[(size_t) S.il];
+#if defined(STRATA_POLY_HAS_KV_COW)
+        const int64_t pfx_blks = cow_active ? seq_kv_cow_pfx_blocks(bound_) : 0;
+        const void* ip_pfx = (pfx_blks > 0 && S.idx_pool_buf_idx != SIZE_MAX)
+                                 ? kv_cow_buf_view(bound_, S.idx_pool_buf_idx).pfx
+                                 : nullptr;
+        if ((!has_idx_pool(S) && !ip_pfx) || B.idx_block <= 0) continue;
+        if (cow_active && pfx_blks > 0 && !ip_pfx) return 0;
+#else
+        if (!has_idx_pool(S) || B.idx_block <= 0) continue;
+#endif
+        size_t slot_b = 0;
+        if (!flat_idx_slot_bytes(compact_idx_slot(B), first, n, idx_dim_, B.idx_block, slot_b)) return 0;
+        if (slot_b > SIZE_MAX - total) return 0;
+        total += slot_b;
+    }
+    const size_t min_bytes = pinned_park_min_bytes_override_ > 0 ? pinned_park_min_bytes_override_ : (size_t(4) << 20);
+    if (total < min_bytes) return 0;
+    return total;
+#else
+    (void) first;
+    (void) n;
+    return 0;
+#endif
+}
+
+Engine::PinnedParkAlloc Qwen4::alloc_pinned_park_buffer(size_t bytes) {
+    return alloc_cuda_pinned_park_buffer(bytes);
+}
+
+bool Qwen4::save_rows_flat_pinned(int64_t first, int64_t n, uint8_t* dst) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    if (next_ || !dst || !st_ || kv_staged_ || kv_demoted_ || kv_ring() != 0 || basinkv_on() ||
+        opt_.kv_format != KvFmt::kQ8_0 || kv_rs_ == 0 || (kv_rs_ % 32u) != 0 ||
+        (head_dim_ % 32) != 0 || idx_pool_fp16())
+        return false;
+    if (n <= 0 || first < 0 || first > opt_.max_context || n > opt_.max_context - first) return false;
+
+    const size_t crow = (size_t) n_kv_ * head_dim_;
+    const size_t srow = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t);
+    const size_t ps = (kv_rs_ / 32u) * sizeof(uint16_t);
+    if (crow == 0 || srow == 0 || ps == 0 || ps > SIZE_MAX - kv_rs_ ||
+        crow > SIZE_MAX / 2u || srow > SIZE_MAX / 2u)
+        return false;
+
+    const size_t n_u = static_cast<size_t>(n);
+    if (n_u > SIZE_MAX / (kv_rs_ + ps)) return false;
+    const size_t codes_bytes = n_u * kv_rs_;
+    const size_t scales_bytes = n_u * ps;
+    const size_t kv_total = codes_bytes + scales_bytes;
+
+    struct CopyOp {
+        const void* dev = nullptr;
+        size_t dst_off = 0;
+        size_t bytes = 0;
+    };
+    struct ZeroOp {
+        size_t dst_off = 0;
+        size_t bytes = 0;
+    };
+    std::vector<CopyOp> copies;
+    std::vector<ZeroOp> zeros;
+    copies.reserve(4 + slots_.size() * 2);
+
+    const bool cow_active =
+#if defined(STRATA_POLY_HAS_KV_COW)
+        seq_kv_cow_pfx_len(bound_) > 0;
+#else
+        false;
+#endif
+    size_t n_attn = 0;
+    if (cow_active) {
+#if defined(STRATA_POLY_HAS_KV_COW)
+        if (kv_codes_slab_buf_idx_ == SIZE_MAX || kv_scales_slab_buf_idx_ == SIZE_MAX) return false;
+        const int64_t pfx_len = seq_kv_cow_pfx_len(bound_);
+        const int64_t end = first + n;
+        const int64_t m1 = (first < pfx_len) ? (std::min<int64_t>(end, pfx_len) - first) : 0;
+        const int64_t s0 = (end > pfx_len) ? (std::max<int64_t>(first, pfx_len) - pfx_len) : 0;
+        const int64_t m2 = (end > pfx_len) ? (end - std::max<int64_t>(first, pfx_len)) : 0;
+        if (m1 < 0 || m2 < 0 || m1 + m2 != n) return false;
+        const auto cs_view = kv_cow_buf_view(bound_, kv_codes_slab_buf_idx_);
+        const auto ss_view = kv_cow_buf_view(bound_, kv_scales_slab_buf_idx_);
+        if (m1 > 0 && (!cs_view.pfx || !ss_view.pfx)) return false;
+        if (m2 > 0) {
+            if (!cs_view.sfx || !ss_view.sfx || cs_view.sfx_cap == 0 || ss_view.sfx_cap == 0 ||
+                s0 < 0 || s0 > INT64_MAX - m2)
+                return false;
+            const size_t sfx_end_u = static_cast<size_t>(s0 + m2);
+            if (sfx_end_u > cs_view.sfx_cap / kv_rs_ || sfx_end_u > ss_view.sfx_cap / ps) return false;
+        }
+        for (const CacheSlot& B : slots_) {
+            if (!B.k_codes) continue;
+            if (!B.v_codes || !B.k_scales || !B.v_scales ||
+                B.slab_scales_off > SIZE_MAX / sizeof(uint16_t))
+                return false;
+            const size_t kco = B.slab_codes_off;
+            const size_t kso = B.slab_scales_off * sizeof(uint16_t);
+            if (n_attn > SIZE_MAX / (2u * crow) || n_attn > SIZE_MAX / (2u * srow) ||
+                kco != n_attn * (2u * crow) || kso != n_attn * (2u * srow))
+                return false;
+            ++n_attn;
+        }
+        if (n_attn == 0 || n_attn * (2u * crow) != kv_rs_ || n_attn * (2u * srow) != ps) return false;
+        if (m1 > 0) {
+            const size_t f_u = static_cast<size_t>(first);
+            const size_t m1_u = static_cast<size_t>(m1);
+            copies.push_back({static_cast<const uint8_t*>(cs_view.pfx) + f_u * kv_rs_, 0u, m1_u * kv_rs_});
+            copies.push_back({static_cast<const uint8_t*>(ss_view.pfx) + f_u * ps, codes_bytes, m1_u * ps});
+        }
+        if (m2 > 0) {
+            const size_t m1_u = static_cast<size_t>(m1);
+            const size_t s0_u = static_cast<size_t>(s0);
+            const size_t m2_u = static_cast<size_t>(m2);
+            copies.push_back({static_cast<const uint8_t*>(cs_view.sfx) + s0_u * kv_rs_,
+                              m1_u * kv_rs_, m2_u * kv_rs_});
+            copies.push_back({static_cast<const uint8_t*>(ss_view.sfx) + s0_u * ps,
+                              codes_bytes + m1_u * ps, m2_u * ps});
+        }
+#else
+        return false;
+#endif
+    } else {
+        const uint8_t* base_codes = nullptr;
+        const uint8_t* base_scales = nullptr;
+        for (const CacheSlot& B : slots_) {
+            if (!B.k_codes) continue;
+            if (!B.v_codes || !B.k_scales || !B.v_scales) return false;
+            const auto* kc = reinterpret_cast<const uint8_t*>(B.k_codes);
+            const auto* vc = reinterpret_cast<const uint8_t*>(B.v_codes);
+            const auto* ks = reinterpret_cast<const uint8_t*>(B.k_scales);
+            const auto* vs = reinterpret_cast<const uint8_t*>(B.v_scales);
+            if (!base_codes) {
+                base_codes = kc;
+                base_scales = ks;
+            }
+            const uintptr_t bc = reinterpret_cast<uintptr_t>(base_codes);
+            const uintptr_t bs = reinterpret_cast<uintptr_t>(base_scales);
+            if (reinterpret_cast<uintptr_t>(kc) < bc || reinterpret_cast<uintptr_t>(vc) < bc ||
+                reinterpret_cast<uintptr_t>(ks) < bs || reinterpret_cast<uintptr_t>(vs) < bs ||
+                n_attn > SIZE_MAX / (2u * crow) || n_attn > SIZE_MAX / (2u * srow))
+                return false;
+            const size_t kco = static_cast<size_t>(reinterpret_cast<uintptr_t>(kc) - bc);
+            const size_t vco = static_cast<size_t>(reinterpret_cast<uintptr_t>(vc) - bc);
+            const size_t kso = static_cast<size_t>(reinterpret_cast<uintptr_t>(ks) - bs);
+            const size_t vso = static_cast<size_t>(reinterpret_cast<uintptr_t>(vs) - bs);
+            if (kco != n_attn * (2u * crow) || vco != kco + crow ||
+                kso != n_attn * (2u * srow) || vso != kso + srow)
+                return false;
+            ++n_attn;
+        }
+        if (!base_codes || !base_scales || n_attn == 0 ||
+            n_attn * (2u * crow) != kv_rs_ || n_attn * (2u * srow) != ps)
+            return false;
+        const size_t end_u = static_cast<size_t>(first + n);
+        if (end_u > SIZE_MAX / kv_rs_ || end_u > SIZE_MAX / ps) return false;
+        const size_t f_u = static_cast<size_t>(first);
+        copies.push_back({base_codes + f_u * kv_rs_, 0u, codes_bytes});
+        copies.push_back({base_scales + f_u * ps, codes_bytes, scales_bytes});
+    }
+
+    size_t idx_off = kv_total;
+    const size_t f32_key_b = static_cast<size_t>(idx_dim_) * sizeof(float);
+    for (const CacheSlot& S : slots_) {
+        const Block& B = blocks_[(size_t) S.il];
+#if defined(STRATA_POLY_HAS_KV_COW)
+        const int64_t pfx_blks = cow_active ? seq_kv_cow_pfx_blocks(bound_) : 0;
+        const auto iv = (pfx_blks > 0 && S.idx_pool_buf_idx != SIZE_MAX)
+                            ? kv_cow_buf_view(bound_, S.idx_pool_buf_idx)
+                            : KvCowBufView{};
+        const void* ip_pfx = iv.pfx;
+        if ((!has_idx_pool(S) && !ip_pfx) || B.idx_block <= 0) continue;
+        if (cow_active && pfx_blks > 0 && !ip_pfx) return false;
+#else
+        if (!has_idx_pool(S) || B.idx_block <= 0) continue;
+#endif
+        const bool compact = compact_idx_slot(B);
+        size_t slot_b = 0;
+        if (!flat_idx_slot_bytes(compact, first, n, idx_dim_, B.idx_block, slot_b)) return false;
+        if (slot_b > SIZE_MAX - idx_off) return false;
+        if (compact) {
+            const auto sp = detail::compact_idx_save_span(first, n, idx_dim_, B.idx_block);
+            if (sp.zero_bytes > slot_b || sp.dst_off > slot_b || sp.copy_bytes > slot_b - sp.dst_off) return false;
+            if (sp.zero_bytes > 0) zeros.push_back({idx_off, sp.zero_bytes});
+            if (sp.copy_bytes > 0) {
+                if (sp.pool_off > SIZE_MAX - sp.copy_bytes) return false;
+                const size_t p0 = sp.pool_off;
+                const size_t p1 = sp.pool_off + sp.copy_bytes;
+#if defined(STRATA_POLY_HAS_KV_COW)
+                if (pfx_blks > 0) {
+                    if (!ip_pfx || f32_key_b == 0 || static_cast<size_t>(pfx_blks) > SIZE_MAX / f32_key_b)
+                        return false;
+                    const size_t pfx_bytes = static_cast<size_t>(pfx_blks) * f32_key_b;
+                    if (p0 < pfx_bytes) {
+                        const size_t b1 = std::min(p1, pfx_bytes) - p0;
+                        copies.push_back({static_cast<const uint8_t*>(ip_pfx) + p0, idx_off + sp.dst_off, b1});
+                    }
+                    if (p1 > pfx_bytes) {
+                        if (!S.idx_pool || iv.sfx_cap == 0) return false;
+                        const size_t q0 = std::max(p0, pfx_bytes);
+                        const size_t sfx_off = q0 - pfx_bytes;
+                        const size_t sfx_len = p1 - q0;
+                        if (sfx_off > iv.sfx_cap || sfx_len > iv.sfx_cap - sfx_off) return false;
+                        copies.push_back({reinterpret_cast<const uint8_t*>(S.idx_pool) + sfx_off,
+                                          idx_off + sp.dst_off + (q0 - p0), sfx_len});
+                    }
+                } else
+#endif
+                {
+                    if (!S.idx_pool) return false;
+                    copies.push_back({reinterpret_cast<const uint8_t*>(S.idx_pool) + p0,
+                                      idx_off + sp.dst_off, sp.copy_bytes});
+                }
+            }
+        } else {
+            const FlatIdxBlockRange br = flat_idx_block_range(first, n, B.idx_block);
+            if (br.count > 0) {
+                if (f32_key_b == 0 || static_cast<size_t>(br.b1) > SIZE_MAX / f32_key_b) return false;
+#if defined(STRATA_POLY_HAS_KV_COW)
+                if (pfx_blks > 0) {
+                    if (!ip_pfx) return false;
+                    if (br.b0 < pfx_blks) {
+                        const int64_t m1 = std::min(br.b1, pfx_blks) - br.b0;
+                        copies.push_back({static_cast<const uint8_t*>(ip_pfx) +
+                                              static_cast<size_t>(br.b0) * f32_key_b,
+                                          idx_off, static_cast<size_t>(m1) * f32_key_b});
+                    }
+                    if (br.b1 > pfx_blks) {
+                        if (!S.idx_pool || iv.sfx_cap == 0) return false;
+                        const int64_t sb0 = std::max(br.b0, pfx_blks);
+                        const size_t sfx_off = static_cast<size_t>(sb0 - pfx_blks) * f32_key_b;
+                        const size_t sfx_len = static_cast<size_t>(br.b1 - sb0) * f32_key_b;
+                        const size_t dst_rel = static_cast<size_t>(sb0 - br.b0) * f32_key_b;
+                        if (sfx_off > iv.sfx_cap || sfx_len > iv.sfx_cap - sfx_off ||
+                            dst_rel > slot_b || sfx_len > slot_b - dst_rel)
+                            return false;
+                        copies.push_back({reinterpret_cast<const uint8_t*>(S.idx_pool) + sfx_off,
+                                          idx_off + dst_rel, sfx_len});
+                    }
+                } else
+#endif
+                {
+                    if (!S.idx_pool) return false;
+                    copies.push_back({reinterpret_cast<const uint8_t*>(S.idx_pool) +
+                                          static_cast<size_t>(br.b0) * f32_key_b,
+                                      idx_off, slot_b});
+                }
+            }
+        }
+        idx_off += slot_b;
+    }
+
+    OnCard here(device_, split_);
+    if (kv_stream_) {
+        if (cudaStreamSynchronize(cs(kv_stream_)) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+    }
+    for (const CopyOp& op : copies) {
+        if (op.bytes == 0) continue;
+        if (cudaMemcpyAsync(dst + op.dst_off, op.dev, op.bytes, cudaMemcpyDeviceToHost, cs(st_)) != cudaSuccess) {
+            (void) cudaGetLastError();
+            (void) cudaStreamSynchronize(cs(st_));
+            (void) cudaGetLastError();
+            return false;
+        }
+    }
+    for (const ZeroOp& z : zeros) {
+        std::memset(dst + z.dst_off, 0, z.bytes);
+    }
+    if (cudaStreamSynchronize(cs(st_)) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return true;
+#else
+    (void) first;
+    (void) n;
+    (void) dst;
+    return false;
+#endif
+}
+
+bool Qwen4::load_rows_flat_pinned(const uint8_t* src, int64_t from, int64_t count,
+                                  int64_t first, int64_t n) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    // Phase 1: Pure read-only validation before any state mutation, materialize, or cover().
+    if (next_ || !src || !st_ || kv_staged_ || kv_demoted_ || kv_ring() != 0 || basinkv_on() ||
+        opt_.kv_format != KvFmt::kQ8_0 || kv_rs_ == 0 || (kv_rs_ % 32u) != 0 ||
+        (head_dim_ % 32) != 0 || idx_pool_fp16())
+        return false;
+    if (from < 0 || count < 0 || first < from || n < 0 ||
+        count > INT64_MAX - from || n > INT64_MAX - first ||
+        first + n > from + count || first + n > opt_.max_context)
+        return false;
+    if (n == 0) return true;
+
+    const size_t crow = (size_t) n_kv_ * head_dim_;
+    const size_t srow = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t);
+    const size_t ps = (kv_rs_ / 32u) * sizeof(uint16_t);
+    if (crow == 0 || srow == 0 || ps == 0 || ps > SIZE_MAX - kv_rs_ ||
+        crow > SIZE_MAX / 2u || srow > SIZE_MAX / 2u)
+        return false;
+    const size_t cnt_u = static_cast<size_t>(count);
+    const size_t n_u = static_cast<size_t>(n);
+    const size_t skip_u = static_cast<size_t>(first - from);
+    if (cnt_u > SIZE_MAX / (kv_rs_ + ps)) return false;
+    const size_t src_codes_bytes = cnt_u * kv_rs_;
+    const size_t src_scales_bytes = cnt_u * ps;
+    const size_t src_kv_total = src_codes_bytes + src_scales_bytes;
+
+    const auto validate_cow_kv_layers = [&]() noexcept -> bool {
+#if defined(STRATA_POLY_HAS_KV_COW)
+        if (kv_codes_slab_buf_idx_ == SIZE_MAX || kv_scales_slab_buf_idx_ == SIZE_MAX) return false;
+        size_t n_attn = 0;
+        for (const CacheSlot& B : slots_) {
+            if (!B.k_codes) continue;
+            if (!B.v_codes || !B.k_scales || !B.v_scales ||
+                B.slab_scales_off > SIZE_MAX / sizeof(uint16_t))
+                return false;
+            const size_t kco = B.slab_codes_off;
+            const size_t kso = B.slab_scales_off * sizeof(uint16_t);
+            if (n_attn > SIZE_MAX / (2u * crow) || n_attn > SIZE_MAX / (2u * srow) ||
+                kco != n_attn * (2u * crow) || kso != n_attn * (2u * srow))
+                return false;
+            ++n_attn;
+        }
+        return n_attn > 0 && n_attn * (2u * crow) == kv_rs_ && n_attn * (2u * srow) == ps;
+#else
+        return false;
+#endif
+    };
+    const auto validate_nocow_kv_layers = [&](uint8_t*& out_codes, uint8_t*& out_scales) noexcept -> bool {
+        out_codes = nullptr;
+        out_scales = nullptr;
+        size_t n_attn = 0;
+        for (CacheSlot& B : slots_) {
+            if (!B.k_codes) continue;
+            if (!B.v_codes || !B.k_scales || !B.v_scales) return false;
+            auto* kc = reinterpret_cast<uint8_t*>(B.k_codes);
+            auto* vc = reinterpret_cast<uint8_t*>(B.v_codes);
+            auto* ks = reinterpret_cast<uint8_t*>(B.k_scales);
+            auto* vs = reinterpret_cast<uint8_t*>(B.v_scales);
+            if (!out_codes) {
+                out_codes = kc;
+                out_scales = ks;
+            }
+            const uintptr_t bc = reinterpret_cast<uintptr_t>(out_codes);
+            const uintptr_t bs = reinterpret_cast<uintptr_t>(out_scales);
+            if (reinterpret_cast<uintptr_t>(kc) < bc || reinterpret_cast<uintptr_t>(vc) < bc ||
+                reinterpret_cast<uintptr_t>(ks) < bs || reinterpret_cast<uintptr_t>(vs) < bs ||
+                n_attn > SIZE_MAX / (2u * crow) || n_attn > SIZE_MAX / (2u * srow))
+                return false;
+            const size_t kco = static_cast<size_t>(reinterpret_cast<uintptr_t>(kc) - bc);
+            const size_t vco = static_cast<size_t>(reinterpret_cast<uintptr_t>(vc) - bc);
+            const size_t kso = static_cast<size_t>(reinterpret_cast<uintptr_t>(ks) - bs);
+            const size_t vso = static_cast<size_t>(reinterpret_cast<uintptr_t>(vs) - bs);
+            if (kco != n_attn * (2u * crow) || vco != kco + crow ||
+                kso != n_attn * (2u * srow) || vso != kso + srow)
+                return false;
+            ++n_attn;
+        }
+        return out_codes && out_scales && n_attn > 0 &&
+               n_attn * (2u * crow) == kv_rs_ && n_attn * (2u * srow) == ps;
+    };
+
+    const int64_t pre_pfx_len =
+#if defined(STRATA_POLY_HAS_KV_COW)
+        seq_kv_cow_pfx_len(bound_);
+#else
+        0;
+#endif
+    const bool pre_cow = pre_pfx_len > 0;
+    const bool will_materialize = pre_cow && first < pre_pfx_len;
+    if (pre_cow) {
+#if defined(STRATA_POLY_HAS_KV_COW)
+        if (!validate_cow_kv_layers()) return false;
+        if (!will_materialize) {
+            const int64_t s0 = first - pre_pfx_len;
+            if (s0 < 0 || s0 > INT64_MAX - n) return false;
+            const auto cs_view = kv_cow_buf_view(bound_, kv_codes_slab_buf_idx_);
+            const auto ss_view = kv_cow_buf_view(bound_, kv_scales_slab_buf_idx_);
+            if (!cs_view.sfx || !ss_view.sfx) return false;
+            if (cs_view.sfx_cap > 0 && static_cast<size_t>(s0 + n) > cs_view.sfx_cap / kv_rs_) return false;
+            if (ss_view.sfx_cap > 0 && static_cast<size_t>(s0 + n) > ss_view.sfx_cap / ps) return false;
+        }
+#else
+        return false;
+#endif
+    } else {
+        uint8_t* tmp_c = nullptr;
+        uint8_t* tmp_s = nullptr;
+        if (!validate_nocow_kv_layers(tmp_c, tmp_s)) return false;
+        const size_t end_u = static_cast<size_t>(first + n);
+        if (end_u > SIZE_MAX / kv_rs_ || end_u > SIZE_MAX / ps) return false;
+    }
+
+    const size_t f32_key_b = static_cast<size_t>(idx_dim_) * sizeof(float);
+    {
+        size_t pre_idx_off = src_kv_total;
+        for (const CacheSlot& S : slots_) {
+            const Block& B = blocks_[(size_t) S.il];
+#if defined(STRATA_POLY_HAS_KV_COW)
+            const int64_t pfx_blks = pre_cow ? seq_kv_cow_pfx_blocks(bound_) : 0;
+            const void* ip_pfx = (pfx_blks > 0 && S.idx_pool_buf_idx != SIZE_MAX)
+                                     ? kv_cow_buf_view(bound_, S.idx_pool_buf_idx).pfx
+                                     : nullptr;
+            if ((!has_idx_pool(S) && !ip_pfx) || B.idx_block <= 0) continue;
+            if (pre_cow && pfx_blks > 0 && !ip_pfx) return false;
+#else
+            if (!has_idx_pool(S) || B.idx_block <= 0) continue;
+#endif
+            const bool compact = compact_idx_slot(B);
+            size_t slot_b = 0;
+            if (!flat_idx_slot_bytes(compact, from, count, idx_dim_, B.idx_block, slot_b)) return false;
+            if (slot_b > SIZE_MAX - pre_idx_off) return false;
+            if (compact) {
+                const auto sp = detail::compact_idx_load_span(from, first, n, idx_dim_, B.idx_block);
+                if (sp.copy_bytes > 0) {
+                    if (sp.dst_off > slot_b || sp.copy_bytes > slot_b - sp.dst_off ||
+                        sp.pool_off > SIZE_MAX - sp.copy_bytes)
+                        return false;
+#if defined(STRATA_POLY_HAS_KV_COW)
+                    if (!will_materialize && pfx_blks > 0) {
+                        if (f32_key_b == 0 || static_cast<size_t>(pfx_blks) > SIZE_MAX / f32_key_b) return false;
+                        const size_t pfx_bytes = static_cast<size_t>(pfx_blks) * f32_key_b;
+                        if (sp.pool_off + sp.copy_bytes > pfx_bytes && !S.idx_pool) return false;
+                    } else if (!will_materialize && !S.idx_pool) {
+                        return false;
+                    }
+#else
+                    if (!S.idx_pool) return false;
+#endif
+                }
+            } else {
+                const FlatIdxBlockRange br_saved = flat_idx_block_range(from, count, B.idx_block);
+                const FlatIdxBlockRange br_sub = flat_idx_block_range(first, n, B.idx_block);
+                if (br_sub.count > 0) {
+                    if (br_saved.count == 0 || br_sub.b0 < br_saved.b0 || br_sub.b1 > br_saved.b1) return false;
+                    if (f32_key_b == 0 || static_cast<size_t>(br_sub.b1) > SIZE_MAX / f32_key_b) return false;
+#if defined(STRATA_POLY_HAS_KV_COW)
+                    if (!will_materialize && pfx_blks > 0) {
+                        if (br_sub.b1 > pfx_blks && !S.idx_pool) return false;
+                    } else if (!will_materialize && !S.idx_pool) {
+                        return false;
+                    }
+#else
+                    if (!S.idx_pool) return false;
+#endif
+                }
+            }
+            pre_idx_off += slot_b;
+        }
+    }
+
+    // Phase 2: All static preconditions passed — mutate/materialize/cover and re-verify live mapping.
+    full_graph_synced_ = false;
+    kv_demote_skipped_ = false;
+    struct LoadRowsHiGuard {
+        int64_t& hi;
+        int64_t prev;
+        LoadRowsHiGuard(int64_t& slot, int64_t next_hi) noexcept : hi(slot), prev(slot) { hi = next_hi; }
+        ~LoadRowsHiGuard() noexcept { hi = prev; }
+        LoadRowsHiGuard(const LoadRowsHiGuard&) = delete;
+        LoadRowsHiGuard& operator=(const LoadRowsHiGuard&) = delete;
+    } load_rows_hi_guard(load_rows_hi_, std::max<int64_t>(0, first));
+
+    OnCard here(device_, split_);
+    qsa_mc_clear();
+#if defined(STRATA_POLY_HAS_KV_COW)
+    if (will_materialize) materialize_bound_kv_cow_prefix(pre_pfx_len);
+#endif
+    cover(first + n);
+    if (kv_staged_ || kv_demoted_ || kv_ring() != 0 || kv_rows_ < first + n) return false;
+    if (batch_hostkv_on()) {
+        bump_hk_epoch(bound_);
+    } else if (hostkv_on()) {
+        hk_clear_all();
+    }
+    prefetched_il_ = -1;
+
+    // Phase 3: Build H2D CopyOps strictly from fresh post-materialize/post-cover views and bounds.
+    struct CopyOp {
+        void* dev = nullptr;
+        size_t src_off = 0;
+        size_t bytes = 0;
+    };
+    std::vector<CopyOp> copies;
+    copies.reserve(2 + slots_.size());
+
+    const bool cow_active =
+#if defined(STRATA_POLY_HAS_KV_COW)
+        seq_kv_cow_pfx_len(bound_) > 0;
+#else
+        false;
+#endif
+    if (cow_active) {
+#if defined(STRATA_POLY_HAS_KV_COW)
+        const int64_t pfx_len = seq_kv_cow_pfx_len(bound_);
+        if (first < pfx_len || !validate_cow_kv_layers()) return false;
+        const int64_t s0 = first - pfx_len;
+        if (s0 < 0 || s0 > INT64_MAX - n) return false;
+        const auto cs_view = kv_cow_buf_view(bound_, kv_codes_slab_buf_idx_);
+        const auto ss_view = kv_cow_buf_view(bound_, kv_scales_slab_buf_idx_);
+        if (!cs_view.sfx || !ss_view.sfx || cs_view.sfx_cap == 0 || ss_view.sfx_cap == 0) return false;
+        const size_t sfx_end_u = static_cast<size_t>(s0 + n);
+        if (sfx_end_u > cs_view.sfx_cap / kv_rs_ || sfx_end_u > ss_view.sfx_cap / ps) return false;
+        const size_t s0_u = static_cast<size_t>(s0);
+        copies.push_back({static_cast<uint8_t*>(cs_view.sfx) + s0_u * kv_rs_,
+                          skip_u * kv_rs_, n_u * kv_rs_});
+        copies.push_back({static_cast<uint8_t*>(ss_view.sfx) + s0_u * ps,
+                          src_codes_bytes + skip_u * ps, n_u * ps});
+#else
+        return false;
+#endif
+    } else {
+        uint8_t* base_codes = nullptr;
+        uint8_t* base_scales = nullptr;
+        if (!validate_nocow_kv_layers(base_codes, base_scales)) return false;
+        const size_t end_u = static_cast<size_t>(first + n);
+        if (end_u > SIZE_MAX / kv_rs_ || end_u > SIZE_MAX / ps) return false;
+        const size_t f_u = static_cast<size_t>(first);
+        copies.push_back({base_codes + f_u * kv_rs_, skip_u * kv_rs_, n_u * kv_rs_});
+        copies.push_back({base_scales + f_u * ps, src_codes_bytes + skip_u * ps, n_u * ps});
+    }
+
+    size_t idx_off = src_kv_total;
+    for (const CacheSlot& S : slots_) {
+        const Block& B = blocks_[(size_t) S.il];
+#if defined(STRATA_POLY_HAS_KV_COW)
+        const int64_t pfx_blks = cow_active ? seq_kv_cow_pfx_blocks(bound_) : 0;
+        const auto iv = (pfx_blks > 0 && S.idx_pool_buf_idx != SIZE_MAX)
+                            ? kv_cow_buf_view(bound_, S.idx_pool_buf_idx)
+                            : KvCowBufView{};
+        const void* ip_pfx = iv.pfx;
+        if ((!has_idx_pool(S) && !ip_pfx) || B.idx_block <= 0) continue;
+        if (cow_active && pfx_blks > 0 && !ip_pfx) return false;
+#else
+        if (!has_idx_pool(S) || B.idx_block <= 0) continue;
+#endif
+        const bool compact = compact_idx_slot(B);
+        size_t slot_b = 0;
+        if (!flat_idx_slot_bytes(compact, from, count, idx_dim_, B.idx_block, slot_b)) return false;
+        if (slot_b > SIZE_MAX - idx_off) return false;
+        if (compact) {
+            const auto sp = detail::compact_idx_load_span(from, first, n, idx_dim_, B.idx_block);
+            if (sp.copy_bytes > 0) {
+                if (sp.dst_off > slot_b || sp.copy_bytes > slot_b - sp.dst_off ||
+                    sp.pool_off > SIZE_MAX - sp.copy_bytes)
+                    return false;
+#if defined(STRATA_POLY_HAS_KV_COW)
+                if (pfx_blks > 0) {
+                    if (!ip_pfx || f32_key_b == 0 || static_cast<size_t>(pfx_blks) > SIZE_MAX / f32_key_b)
+                        return false;
+                    const size_t pfx_bytes = static_cast<size_t>(pfx_blks) * f32_key_b;
+                    const size_t p0 = sp.pool_off;
+                    const size_t p1 = sp.pool_off + sp.copy_bytes;
+                    if (p1 > pfx_bytes) {
+                        if (!S.idx_pool || iv.sfx_cap == 0) return false;
+                        const size_t q0 = std::max(p0, pfx_bytes);
+                        const size_t sfx_off = q0 - pfx_bytes;
+                        const size_t sfx_len = p1 - q0;
+                        if (sfx_off > iv.sfx_cap || sfx_len > iv.sfx_cap - sfx_off) return false;
+                        copies.push_back({reinterpret_cast<uint8_t*>(S.idx_pool) + sfx_off,
+                                          idx_off + sp.dst_off + (q0 - p0), sfx_len});
+                    }
+                } else
+#endif
+                {
+                    if (!S.idx_pool) return false;
+                    copies.push_back({reinterpret_cast<uint8_t*>(S.idx_pool) + sp.pool_off,
+                                      idx_off + sp.dst_off, sp.copy_bytes});
+                }
+            }
+        } else {
+            const FlatIdxBlockRange br_saved = flat_idx_block_range(from, count, B.idx_block);
+            const FlatIdxBlockRange br_sub = flat_idx_block_range(first, n, B.idx_block);
+            if (br_sub.count > 0) {
+                if (br_saved.count == 0 || br_sub.b0 < br_saved.b0 || br_sub.b1 > br_saved.b1) return false;
+                if (f32_key_b == 0 || static_cast<size_t>(br_sub.b1) > SIZE_MAX / f32_key_b) return false;
+#if defined(STRATA_POLY_HAS_KV_COW)
+                if (pfx_blks > 0) {
+                    if (!ip_pfx) return false;
+                    if (br_sub.b1 > pfx_blks) {
+                        if (!S.idx_pool || iv.sfx_cap == 0) return false;
+                        const int64_t sb0 = std::max(br_sub.b0, pfx_blks);
+                        const size_t sfx_off = static_cast<size_t>(sb0 - pfx_blks) * f32_key_b;
+                        const size_t sfx_len = static_cast<size_t>(br_sub.b1 - sb0) * f32_key_b;
+                        const size_t src_rel = static_cast<size_t>(sb0 - br_saved.b0) * f32_key_b;
+                        if (sfx_off > iv.sfx_cap || sfx_len > iv.sfx_cap - sfx_off ||
+                            src_rel > slot_b || sfx_len > slot_b - src_rel)
+                            return false;
+                        copies.push_back({reinterpret_cast<uint8_t*>(S.idx_pool) + sfx_off,
+                                          idx_off + src_rel, sfx_len});
+                    }
+                } else
+#endif
+                {
+                    if (!S.idx_pool) return false;
+                    const size_t src_rel = static_cast<size_t>(br_sub.b0 - br_saved.b0) * f32_key_b;
+                    const size_t copy_len = static_cast<size_t>(br_sub.count) * f32_key_b;
+                    if (src_rel > slot_b || copy_len > slot_b - src_rel) return false;
+                    copies.push_back({reinterpret_cast<uint8_t*>(S.idx_pool) +
+                                          static_cast<size_t>(br_sub.b0) * f32_key_b,
+                                      idx_off + src_rel, copy_len});
+                }
+            }
+        }
+        idx_off += slot_b;
+    }
+
+    if (cudaStreamSynchronize(cs(st_)) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (kv_stream_) {
+        if (cudaStreamSynchronize(cs(kv_stream_)) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+    }
+    for (const CopyOp& op : copies) {
+        if (op.bytes == 0) continue;
+        if (cudaMemcpyAsync(op.dev, src + op.src_off, op.bytes, cudaMemcpyHostToDevice, cs(st_)) != cudaSuccess) {
+            (void) cudaGetLastError();
+            (void) cudaStreamSynchronize(cs(st_));
+            (void) cudaGetLastError();
+            return false;
+        }
+    }
+    if (cudaStreamSynchronize(cs(st_)) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return true;
+#else
+    (void) src;
+    (void) from;
+    (void) count;
+    (void) first;
+    (void) n;
+    return false;
+#endif
 }
 
 // --basinkv-pool-mib / --basinkv-paged: cold-pool reservation and CoW prefix snapshots (CUDA and Metal)

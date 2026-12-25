@@ -21672,6 +21672,305 @@ void Engine::load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t 
     if (next_) next_->load_rows(src + (size_t) count * card_row_bytes(), from, count, first, n);
 }
 
+bool Engine::parse_cuda_opt_in_bool_env(const char* raw) noexcept {
+    if (!raw) return false;
+    const auto is_ws = [](char c) noexcept {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+    };
+    while (*raw && is_ws(*raw)) ++raw;
+    if (!*raw) return false;
+    const char* tok = raw;
+    size_t len = 0;
+    while (raw[len] && !is_ws(raw[len])) ++len;
+    const char* end = raw + len;
+    while (*end && is_ws(*end)) ++end;
+    if (*end != '\0') return false;
+    const auto eq_ci = [&](const char* lit, size_t lit_len) noexcept {
+        if (len != lit_len) return false;
+        for (size_t i = 0; i < lit_len; ++i) {
+            if (std::tolower(static_cast<unsigned char>(tok[i])) != lit[i]) return false;
+        }
+        return true;
+    };
+    return eq_ci("1", 1) || eq_ci("true", 4) || eq_ci("on", 2) || eq_ci("yes", 3);
+}
+
+bool Engine::cuda_pinned_park_enabled() noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    return parse_cuda_opt_in_bool_env(std::getenv("STRATA_POLY_CUDA_PINNED_PARK"));
+#else
+    return false;
+#endif
+}
+
+int64_t Engine::parse_cuda_pinned_park_mib_env(const char* raw) noexcept {
+    if (!raw) return 0;
+    const auto is_ws = [](char c) noexcept {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+    };
+    while (*raw && is_ws(*raw)) ++raw;
+    if (!*raw || *raw < '0' || *raw > '9') return 0;
+    errno = 0;
+    char* end = nullptr;
+    const long long val = std::strtoll(raw, &end, 10);
+    if (end == raw || errno == ERANGE || val <= 0) return 0;
+    while (*end && is_ws(*end)) ++end;
+    if (*end != '\0') return 0;
+    return std::min<int64_t>(static_cast<int64_t>(val), 131072);
+}
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+struct Engine::PinnedParkPool {
+    struct Interval {
+        size_t off = 0;
+        size_t len = 0;
+    };
+    static constexpr size_t kAlign = 4096u;
+
+    std::mutex mu;
+    uint8_t* arena_ptr_ = nullptr;
+    size_t arena_bytes_ = 0;
+    std::vector<Interval> free_intervals_;   // sorted by off, disjoint, always coalesced
+    size_t live_bytes_ = 0;
+    size_t live_count_ = 0;
+    std::atomic<int64_t> default_budget_mib{0};
+
+    ~PinnedParkPool() noexcept {
+        uint8_t* p = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            p = arena_ptr_;
+            arena_ptr_ = nullptr;
+            arena_bytes_ = 0;
+            free_intervals_.clear();
+        }
+        if (p) {
+            if (cudaFreeHost(p) != cudaSuccess) (void) cudaGetLastError();
+        }
+    }
+
+    size_t budget_bytes() const noexcept {
+        const char* raw = std::getenv("STRATA_POLY_CUDA_PINNED_PARK_MIB");
+        int64_t cap_mib = 0;
+        if (raw && *raw) {
+            cap_mib = Engine::parse_cuda_pinned_park_mib_env(raw);
+        } else {
+            const int64_t def = default_budget_mib.load(std::memory_order_relaxed);
+            if (def > 0) cap_mib = std::min<int64_t>(def, 4096);
+        }
+        if (cap_mib <= 0) return 0;
+        const size_t cap_u = static_cast<size_t>(cap_mib);
+        return (cap_u <= (SIZE_MAX >> 20)) ? (cap_u << 20) : SIZE_MAX;
+    }
+
+    // Pre-allocate or resize the contiguous pinned arena outside the hot path (startup / budget update only).
+    // Never mutates or frees an arena that still has live allocations.
+    void ensure_arena(size_t cap_bytes, size_t min_free_bytes) noexcept {
+        cap_bytes &= ~(kAlign - 1u);
+        uint8_t* old_ptr = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (cap_bytes == 0) {
+                if (arena_ptr_ && live_bytes_ == 0) {
+                    old_ptr = arena_ptr_;
+                    arena_ptr_ = nullptr;
+                    arena_bytes_ = 0;
+                    free_intervals_.clear();
+                }
+            } else if (arena_ptr_ && arena_bytes_ == cap_bytes) {
+                return;
+            } else if (arena_ptr_ && live_bytes_ > 0) {
+                return;
+            } else if (arena_ptr_) {
+                old_ptr = arena_ptr_;
+                arena_ptr_ = nullptr;
+                arena_bytes_ = 0;
+                free_intervals_.clear();
+            }
+        }
+        if (old_ptr) {
+            if (cudaFreeHost(old_ptr) != cudaSuccess) (void) cudaGetLastError();
+        }
+        if (cap_bytes == 0) return;
+        const size_t avail = ram_available();
+        if (avail <= min_free_bytes || (avail - min_free_bytes) < cap_bytes) return;
+        void* p = nullptr;
+        if (cudaHostAlloc(&p, cap_bytes, cudaHostAllocDefault) != cudaSuccess || !p) {
+            (void) cudaGetLastError();
+            return;
+        }
+        bool free_dup = false;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (arena_ptr_ != nullptr) {
+                free_dup = true;
+            } else {
+                try {
+                    free_intervals_.clear();
+                    free_intervals_.reserve(64);
+                    free_intervals_.push_back({0u, cap_bytes});
+                    arena_ptr_ = static_cast<uint8_t*>(p);
+                    arena_bytes_ = cap_bytes;
+                    live_bytes_ = 0;
+                    live_count_ = 0;
+                } catch (...) {
+                    free_intervals_.clear();
+                    free_dup = true;
+                }
+            }
+        }
+        if (free_dup) {
+            if (cudaFreeHost(p) != cudaSuccess) (void) cudaGetLastError();
+        }
+    }
+
+    // Hot-path allocation: zero cudaHostAlloc/cudaFreeHost calls. Best-fit 4 KiB-aligned slice from arena_.
+    uint8_t* alloc(size_t need, size_t& alloc_bytes_out) noexcept {
+        alloc_bytes_out = 0;
+        if (need == 0 || need > SIZE_MAX - (kAlign - 1u)) return nullptr;
+        const size_t want = (need + (kAlign - 1u)) & ~(kAlign - 1u);
+        const size_t cap = budget_bytes();
+        if (cap == 0 || want > cap) return nullptr;
+        std::lock_guard<std::mutex> lk(mu);
+        if (!arena_ptr_ || arena_bytes_ == 0) return nullptr;
+        const size_t eff_cap = std::min(cap, arena_bytes_);
+        if (want > eff_cap || live_bytes_ > eff_cap - want) return nullptr;
+        size_t best_idx = free_intervals_.size();
+        for (size_t i = 0; i < free_intervals_.size(); ++i) {
+            const size_t len = free_intervals_[i].len;
+            if (len >= want && (best_idx == free_intervals_.size() || len < free_intervals_[best_idx].len)) {
+                best_idx = i;
+            }
+        }
+        if (best_idx >= free_intervals_.size()) return nullptr;
+        // Reserve capacity before handing out this interval so release() can always reinsert without throwing
+        // (L live blocks + F free intervals can produce at most L + F + 1 disjoint intervals after this alloc).
+        try {
+            if (free_intervals_.size() > SIZE_MAX - 2u || live_count_ > SIZE_MAX - free_intervals_.size() - 2u)
+                return nullptr;
+            const size_t need_cap = live_count_ + free_intervals_.size() + 2u;
+            if (free_intervals_.capacity() < need_cap) free_intervals_.reserve(need_cap);
+        } catch (...) {
+            return nullptr;
+        }
+        Interval& iv = free_intervals_[best_idx];
+        const size_t off = iv.off;
+        if (iv.len == want) {
+            free_intervals_.erase(free_intervals_.begin() + static_cast<std::ptrdiff_t>(best_idx));
+        } else {
+            iv.off += want;
+            iv.len -= want;
+        }
+        live_bytes_ += want;
+        ++live_count_;
+        alloc_bytes_out = want;
+        return arena_ptr_ + off;
+    }
+
+    // Hot-path release: zero cudaFreeHost calls, immediate left/right interval coalescing, allocation-free.
+    void release(uint8_t* ptr, size_t bytes) noexcept {
+        if (!ptr || bytes == 0) return;
+        std::lock_guard<std::mutex> lk(mu);
+        if (!arena_ptr_ || ptr < arena_ptr_) return;
+        const size_t off = static_cast<size_t>(ptr - arena_ptr_);
+        if (off > arena_bytes_ || bytes > arena_bytes_ - off) return;
+        if (live_bytes_ >= bytes) live_bytes_ -= bytes;
+        else live_bytes_ = 0;
+        if (live_count_ > 0) --live_count_;
+
+        size_t pos = 0;
+        while (pos < free_intervals_.size() && free_intervals_[pos].off < off) ++pos;
+
+        const bool merge_left =
+            (pos > 0) && (free_intervals_[pos - 1].off + free_intervals_[pos - 1].len == off);
+        const bool merge_right =
+            (pos < free_intervals_.size()) && (off + bytes == free_intervals_[pos].off);
+
+        if (merge_left && merge_right) {
+            free_intervals_[pos - 1].len += bytes + free_intervals_[pos].len;
+            free_intervals_.erase(free_intervals_.begin() + static_cast<std::ptrdiff_t>(pos));
+        } else if (merge_left) {
+            free_intervals_[pos - 1].len += bytes;
+        } else if (merge_right) {
+            free_intervals_[pos].off = off;
+            free_intervals_[pos].len += bytes;
+        } else {
+            // Guaranteed not to reallocate by alloc()'s pre-reservation invariant.
+            free_intervals_.insert(free_intervals_.begin() + static_cast<std::ptrdiff_t>(pos), {off, bytes});
+        }
+    }
+};
+#endif
+
+void Engine::set_pinned_park_budget_mib(int64_t park_mib) noexcept {
+    const int64_t clamped = park_mib > 0 ? park_mib : 0;
+    pinned_park_budget_mib_.store(clamped, std::memory_order_relaxed);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    const bool park_on = cuda_pinned_park_enabled();
+    std::shared_ptr<PinnedParkPool> pool;
+    {
+        std::lock_guard<std::mutex> lk(pinned_park_pool_mu_);
+        if (pinned_park_pool_) {
+            pinned_park_pool_->default_budget_mib.store(clamped, std::memory_order_relaxed);
+            pool = pinned_park_pool_;
+        } else if (!next_ && park_on) {
+            try {
+                pinned_park_pool_ = std::make_shared<PinnedParkPool>();
+                pinned_park_pool_->default_budget_mib.store(clamped, std::memory_order_relaxed);
+                pool = pinned_park_pool_;
+            } catch (...) {
+                pinned_park_pool_.reset();
+            }
+        }
+    }
+    if (!next_ && pool) {
+        OnCard here(device_, split_);
+        pool->ensure_arena(park_on ? pool->budget_bytes() : 0u, host_min_free_bytes_);
+    }
+    if (!next_ && parse_cuda_opt_in_bool_env(std::getenv("STRATA_POLY_CUDA_COW_PINNED_RING"))) {
+        const size_t ring_bytes = pinned_row_ring_bytes();
+        if (ring_bytes > 0) {
+            OnCard here(device_, split_);
+            (void) ensure_row_ring(ring_bytes);
+        }
+    }
+#endif
+}
+
+Engine::PinnedParkAlloc Engine::alloc_cuda_pinned_park_buffer(size_t bytes) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    if (next_ || bytes == 0 || !cuda_pinned_park_enabled()) return {};
+    std::shared_ptr<PinnedParkPool> pool;
+    {
+        std::lock_guard<std::mutex> lk(pinned_park_pool_mu_);
+        pool = pinned_park_pool_;
+    }
+    if (!pool) return {};
+    size_t alloc_bytes = 0;
+    uint8_t* ptr = pool->alloc(bytes, alloc_bytes);
+    if (!ptr) return {};
+    PinnedParkAlloc out;
+    out.ptr = ptr;
+    out.bytes = bytes;
+    try {
+        out.deleter = [pool, alloc_bytes](uint8_t* p, size_t) noexcept {
+            pool->release(p, alloc_bytes);
+        };
+    } catch (...) {
+        pool->release(ptr, alloc_bytes);
+        return {};
+    }
+    return out;
+#else
+    (void) bytes;
+    return {};
+#endif
+}
+
 size_t Engine::parse_pinned_row_ring_env(const char* raw) noexcept {
     if (!raw) return 0;
     const auto is_ws = [](char c) noexcept {
@@ -21981,7 +22280,9 @@ bool Engine::save_q8_interleaved_pinned(const void* base_codes, const void* base
                                         size_t kv_rs, size_t crow, size_t srow,
                                         const std::vector<InterleavedQ8Layer>& layers,
                                         int64_t first, int64_t n, uint8_t* dst,
-                                        size_t stage_override) {
+                                        size_t stage_override,
+                                        int64_t total_n,
+                                        int64_t dst_row_offset) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
     !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
     const size_t eff_override = stage_override > 0 ? stage_override : row_ring_stage_override_;
@@ -21989,21 +22290,29 @@ bool Engine::save_q8_interleaved_pinned(const void* base_codes, const void* base
     if (cfg_bytes == 0 && stage_override == 0) return false;
     const size_t stage_bytes = eff_override > 0 ? eff_override : cfg_bytes;
     if (stage_bytes == 0 || !st_ || !dst || !base_codes || !base_scales) return false;
-    if (first < 0 || n <= 0 || layers.empty() || crow == 0 || srow == 0 || kv_rs == 0 || (kv_rs % 32u) != 0)
+    if (first < 0 || n <= 0 || total_n < 0 || dst_row_offset < 0 ||
+        layers.empty() || crow == 0 || srow == 0 || kv_rs == 0 || (kv_rs % 32u) != 0)
         return false;
+    if (n > INT64_MAX - first) return false;
+    const int64_t eff_total_n = (total_n > 0) ? total_n : n;
+    if (dst_row_offset > eff_total_n || n > eff_total_n - dst_row_offset) return false;
 
     const size_t ps = (kv_rs / 32u) * sizeof(uint16_t);
     if (ps == 0 || ps > SIZE_MAX - kv_rs) return false;
     const size_t row_packed = kv_rs + ps;
-    const size_t n_u = static_cast<size_t>(n);
-    if (n_u > SIZE_MAX / row_packed) return false;
-    const size_t total_copy_bytes = n_u * row_packed;
+    const size_t tot_u = static_cast<size_t>(eff_total_n);
+    const size_t dst_off_u = static_cast<size_t>(dst_row_offset);
+    if (tot_u > SIZE_MAX / row_packed) return false;
+    const size_t total_copy_bytes = tot_u * row_packed;
     if (eff_override == 0 && total_copy_bytes < (size_t(4) << 20)) return false;
+
+    const size_t src_end_u = static_cast<size_t>(first + n);
+    if (src_end_u > SIZE_MAX / kv_rs || src_end_u > SIZE_MAX / ps) return false;
 
     if (crow > SIZE_MAX - srow) return false;
     const size_t plane_pair = crow + srow;
-    if (plane_pair > SIZE_MAX / 2u || n_u > SIZE_MAX / (2u * plane_pair)) return false;
-    const size_t layer_stride = n_u * (2u * plane_pair);
+    if (plane_pair > SIZE_MAX / 2u || tot_u > SIZE_MAX / (2u * plane_pair)) return false;
+    const size_t layer_stride = tot_u * (2u * plane_pair);
     if (layers.size() > SIZE_MAX / layer_stride) return false;
 
     for (const InterleavedQ8Layer& L : layers) {
@@ -22045,9 +22354,9 @@ bool Engine::save_q8_interleaved_pinned(const void* base_codes, const void* base
         ck(cudaEventRecord(guard.ev[b], cs(st_)), "save_q8_interleaved_pinned record");
     };
 
-    const size_t ks_rel = n_u * crow;
-    const size_t vc_rel = n_u * plane_pair;
-    const size_t vs_rel = n_u * (plane_pair + crow);
+    const size_t ks_rel = tot_u * crow;
+    const size_t vc_rel = tot_u * plane_pair;
+    const size_t vs_rel = tot_u * (plane_pair + crow);
     const int n_threads = std::max(1, threads());
 
     guard.need_sync_on_exit = true;
@@ -22068,13 +22377,14 @@ bool Engine::save_q8_interleaved_pinned(const void* base_codes, const void* base
             constexpr int64_t kTile = 64;
             for (int64_t rt = rl; rt < rh; rt += kTile) {
                 const int64_t re = std::min<int64_t>(rt + kTile, rh);
+                const size_t dst_r = dst_off_u + static_cast<size_t>(r0 + rt);
                 for (size_t li = 0; li < layers.size(); ++li) {
                     const InterleavedQ8Layer& L = layers[li];
                     uint8_t* lb = dst + li * layer_stride;
-                    uint8_t* d_kc = lb + static_cast<size_t>(r0 + rt) * crow;
-                    uint8_t* d_ks = lb + ks_rel + static_cast<size_t>(r0 + rt) * srow;
-                    uint8_t* d_vc = lb + vc_rel + static_cast<size_t>(r0 + rt) * crow;
-                    uint8_t* d_vs = lb + vs_rel + static_cast<size_t>(r0 + rt) * srow;
+                    uint8_t* d_kc = lb + dst_r * crow;
+                    uint8_t* d_ks = lb + ks_rel + dst_r * srow;
+                    uint8_t* d_vc = lb + vc_rel + dst_r * crow;
+                    uint8_t* d_vs = lb + vs_rel + dst_r * srow;
                     for (int64_t r = rt; r < re; ++r) {
                         const uint8_t* rc = ring_c + static_cast<size_t>(r) * kv_rs;
                         const uint8_t* rs = ring_s + static_cast<size_t>(r) * ps;
@@ -22106,6 +22416,8 @@ bool Engine::save_q8_interleaved_pinned(const void* base_codes, const void* base
     (void) n;
     (void) dst;
     (void) stage_override;
+    (void) total_n;
+    (void) dst_row_offset;
     return false;
 #endif
 }
@@ -22115,7 +22427,8 @@ bool Engine::load_q8_interleaved_pinned(void* base_codes, void* base_scales,
                                         const std::vector<InterleavedQ8Layer>& layers,
                                         const uint8_t* src, int64_t from, int64_t count,
                                         int64_t first, int64_t n,
-                                        size_t stage_override) {
+                                        size_t stage_override,
+                                        int64_t dev_row_base) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
     !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
     const size_t eff_override = stage_override > 0 ? stage_override : row_ring_stage_override_;
@@ -22123,9 +22436,12 @@ bool Engine::load_q8_interleaved_pinned(void* base_codes, void* base_scales,
     if (cfg_bytes == 0 && stage_override == 0) return false;
     const size_t stage_bytes = eff_override > 0 ? eff_override : cfg_bytes;
     if (stage_bytes == 0 || !st_ || !src || !base_codes || !base_scales) return false;
-    if (from < 0 || first < from || n <= 0 || count < n || first + n > from + count ||
+    if (from < 0 || first < from || n <= 0 || count < n || dev_row_base < -1 ||
+        count > INT64_MAX - from || n > INT64_MAX - first || first + n > from + count ||
         layers.empty() || crow == 0 || srow == 0 || kv_rs == 0 || (kv_rs % 32u) != 0)
         return false;
+    const int64_t eff_dev_row = (dev_row_base >= 0) ? dev_row_base : first;
+    if (n > INT64_MAX - eff_dev_row) return false;
 
     const size_t ps = (kv_rs / 32u) * sizeof(uint16_t);
     if (ps == 0 || ps > SIZE_MAX - kv_rs) return false;
@@ -22135,6 +22451,8 @@ bool Engine::load_q8_interleaved_pinned(void* base_codes, void* base_scales,
     if (n_u > SIZE_MAX / row_packed) return false;
     const size_t total_copy_bytes = n_u * row_packed;
     if (eff_override == 0 && total_copy_bytes < (size_t(4) << 20)) return false;
+    const size_t dev_end_u = static_cast<size_t>(eff_dev_row + n);
+    if (dev_end_u > SIZE_MAX / kv_rs || dev_end_u > SIZE_MAX / ps) return false;
 
     // H2D uploads full contiguous rows [0, kv_rs) and [0, ps), so verify exact full non-overlapping coverage.
     if (crow > SIZE_MAX / 2u || srow > SIZE_MAX / 2u) return false;
@@ -22221,10 +22539,10 @@ bool Engine::load_q8_interleaved_pinned(void* base_codes, void* base_scales,
         if (workers_ && n_slices > 1) workers_->run(n_slices, gather);
         else gather(0);
 
-        ck(cudaMemcpyAsync(dev_codes + static_cast<size_t>(first + r0) * kv_rs, ring_c, c_bytes,
+        ck(cudaMemcpyAsync(dev_codes + static_cast<size_t>(eff_dev_row + r0) * kv_rs, ring_c, c_bytes,
                            cudaMemcpyHostToDevice, cs(st_)),
            "load_q8_interleaved_pinned codes");
-        ck(cudaMemcpyAsync(dev_scales + static_cast<size_t>(first + r0) * ps, ring_s, s_bytes,
+        ck(cudaMemcpyAsync(dev_scales + static_cast<size_t>(eff_dev_row + r0) * ps, ring_s, s_bytes,
                            cudaMemcpyHostToDevice, cs(st_)),
            "load_q8_interleaved_pinned scales");
         ck(cudaEventRecord(guard.ev[b], cs(st_)), "load_q8_interleaved_pinned record");
@@ -22246,6 +22564,7 @@ bool Engine::load_q8_interleaved_pinned(void* base_codes, void* base_scales,
     (void) first;
     (void) n;
     (void) stage_override;
+    (void) dev_row_base;
     return false;
 #endif
 }
