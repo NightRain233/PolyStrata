@@ -23585,6 +23585,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_DENSE_A10_BF16_ALL",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/dense_a10.cpp",
+     "line": 177,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": "2026-12-25",
+   "since": null,
+   "last_commit": null,
+   "last_date": "2026-12-25",
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in (=1, default OFF) Apple10 Metal 4 hoisted TN=16 K_SG=8 BF16 matmul2d decode path for all BF16 dense projections at rows >= 3 (keeps rows <= 2 on poly_gemv_v4_sg; active only with STRATA_METAL_DENSE_A10=1; fails closed on non-Apple10).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_DENSE_A10_BF16_K8_R16",
    "backends": [
     "metal"

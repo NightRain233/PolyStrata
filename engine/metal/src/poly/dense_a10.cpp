@@ -47,6 +47,7 @@ std::atomic<int> g_override_fast_math{-1};
 std::atomic<int> g_override_pad_arrive{-1};
 std::atomic<int> g_override_no_sk2{-1};
 std::atomic<int> g_override_bf16{-1};
+std::atomic<int> g_override_bf16_all{-1};
 std::atomic<int> g_override_bf16_k8_r16{-1};
 std::atomic<int> g_override_bf16_k8_r32{-1};
 std::atomic<int> g_override_simt_k8{-1};
@@ -168,6 +169,15 @@ bool dense_a10_bf16_flag_on_impl() noexcept {
     static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_DENSE_A10_BF16");
     if (env >= 0) return env != 0;
     return metal_detail::metal_tier_defaults_now().dense_a10_bf16;
+}
+
+bool dense_a10_bf16_all_flag_on_impl() noexcept {
+    const int ov = g_override_bf16_all.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool env_on = [] {
+        return metal_detail::parse_optional_bool_env("STRATA_METAL_DENSE_A10_BF16_ALL") == 1;
+    }();
+    return env_on;
 }
 
 bool dense_a10_bf16_k8_r16_flag_on_impl() noexcept {
@@ -603,6 +613,26 @@ bool dense_a10_ready() noexcept {
             std::string err;
             const auto& src = metal_detail::dense_a10_source();
             return strata::poly::metal_detail::pipeline(kLibName, src.c_str(), "poly_a10_ksg_coop_q8_0_16_k4_d", err) != nullptr;
+        } catch (...) {
+            return false;
+        }
+    }();
+    return ok;
+}
+
+bool dense_a10_bf16_all_ready() noexcept {
+    static const bool ok = [] {
+        try {
+            std::string err;
+            const auto& src = metal_detail::dense_a10_source();
+            constexpr uint32_t kNeedThreads = 256u;  // K_SG = 8
+            auto* p_single = strata::poly::metal_detail::pipeline(
+                kLibName, src.c_str(), "poly_a10_ksg_hoist_bf16_16_k8_d", err, /*fast_math=*/false);
+            auto* p_many = strata::poly::metal_detail::pipeline(
+                kLibName, src.c_str(), "poly_a10_ksg_hoist_bf16_16_k8_many_d", err, /*fast_math=*/false);
+            return p_single != nullptr && p_many != nullptr &&
+                   gpu::metal::max_threads(p_single) >= kNeedThreads &&
+                   gpu::metal::max_threads(p_many) >= kNeedThreads;
         } catch (...) {
             return false;
         }
@@ -1070,6 +1100,10 @@ bool dense_a10_bf16_flag_on() noexcept {
     return dense_a10_bf16_flag_on_impl();
 }
 
+bool dense_a10_bf16_all_flag_on() noexcept {
+    return dense_a10_bf16_all_flag_on_impl();
+}
+
 bool dense_a10_bf16_k8_r16_flag_on() noexcept {
     return dense_a10_bf16_k8_r16_flag_on_impl();
 }
@@ -1234,6 +1268,92 @@ bool dense_a10_mul_many_f16_pipe16_k8_d(const void* const* ws, const void* x_h, 
                                          {prep.total_tiles, 1u, m_tiles}, {kThreads, 1u, 1u},
                                          /*threadgroup_bytes=*/0u,
                                          {prep.ptrs, prep.nres, true, nullptr, prep.modes, prep.sizes});
+    if (rc != gpu::kSuccess) throw std::runtime_error(gpu::error_string(rc));
+    return true;
+}
+
+bool dense_a10_mul_many_f16_hoist_bf16_16_k8_d(const void* const* ws, const void* x_h, float* const* ys,
+                                               const int* n_outs, int count, int ni, int rows, void* stream) {
+    if (!metal_dense_a10_enabled()) return false;
+    const int max_rows = metal_a10_max_decode_rows();
+    if (!ws || !x_h || !ys || !n_outs || count < 1 || count > 8 || rows < 1 || rows > max_rows) return false;
+    if (ni < 256 || (ni % 256) != 0) return false;
+
+    constexpr int kTn = 16;
+    constexpr uint32_t kThreads = 256u;  // K_SG = 8
+    const uint64_t row_bytes = uint64_t(ni) * 2ULL;
+
+    DenseA10Args a{};
+    a.x_h = x_h;
+    a.row_bytes = row_bytes;
+    a.ni = ni;
+    a.rows = rows;
+    a.count = count;
+    a.sk = 1;
+    a.tile_off[0] = 0u;
+
+    const void* ptrs[17]{};
+    gpu::metal::Access modes[17]{};
+    size_t sizes[17]{};
+    size_t nres = 0;
+
+    const size_t x_bytes = size_t(rows) * size_t(ni) * 2ULL;
+    ptrs[nres] = x_h;
+    modes[nres] = gpu::metal::Access::R;
+    sizes[nres++] = x_bytes;
+
+    uint64_t total_w_bytes = 0;
+    uint64_t total_y_bytes = 0;
+    uint64_t total_no = 0;
+    for (int j = 0; j < count; ++j) {
+        if (!ws[j] || !ys[j] || n_outs[j] <= 0) return false;
+        if ((reinterpret_cast<uintptr_t>(ws[j]) & 7ULL) != 0ULL) return false;
+        a.w[j] = ws[j];
+        a.y[j] = static_cast<void*>(ys[j]);
+        a.no[j] = uint32_t(n_outs[j]);
+        a.tile_off[j + 1] = a.tile_off[j] + uint32_t((n_outs[j] + kTn - 1) / kTn);
+        const size_t w_b = size_t(row_bytes) * size_t(n_outs[j]);
+        ptrs[nres] = ws[j];
+        modes[nres] = gpu::metal::Access::R;
+        sizes[nres++] = w_b;
+        total_w_bytes += w_b;
+        total_no += uint64_t(n_outs[j]);
+    }
+    const uint32_t total_tiles = a.tile_off[count];
+    if (total_tiles == 0u) return false;
+
+    for (int j = 0; j < count; ++j) {
+        const size_t y_b = size_t(rows) * size_t(n_outs[j]) * sizeof(float);
+        ptrs[nres] = ys[j];
+        modes[nres] = gpu::metal::Access::W;
+        sizes[nres++] = y_b;
+        total_y_bytes += y_b;
+    }
+
+    const uint32_t m_tiles = uint32_t((rows + 15) / 16);
+    if (m_tiles == 0u || m_tiles > kMaxMTiles) return false;
+
+    const char* kname = (count == 1)
+        ? "poly_a10_ksg_hoist_bf16_16_k8_d"
+        : "poly_a10_ksg_hoist_bf16_16_k8_many_d";
+    // BF16 relies on IEEE clamp/select for ±Inf and NaN preservation; keep fast_math=false for type=30.
+    std::string err;
+    auto* pipe = strata::poly::metal_detail::pipeline(
+        kLibName, metal_detail::dense_a10_source().c_str(), kname, err, /*fast_math=*/false);
+    if (!pipe || gpu::metal::max_threads(pipe) < kThreads) {
+        return false;
+    }
+
+    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode,
+                                    total_w_bytes + x_bytes + total_y_bytes,
+                                    2ULL * uint64_t(rows) * uint64_t(ni) * total_no});
+    }
+
+    const auto rc = gpu::metal::dispatch(static_cast<gpu::Stream>(stream), pipe, &a, sizeof(a),
+                                         {total_tiles, m_tiles, 1u}, {kThreads, 1u, 1u},
+                                         /*threadgroup_bytes=*/0u,
+                                         {ptrs, nres, true, nullptr, modes, sizes});
     if (rc != gpu::kSuccess) throw std::runtime_error(gpu::error_string(rc));
     return true;
 }
@@ -1404,6 +1524,20 @@ bool metal_dense_a10_bf16_enabled() noexcept {
 
 void metal_dense_a10_bf16_set_override(int v) noexcept {
     g_override_bf16.store(v, std::memory_order_relaxed);
+}
+
+bool metal_dense_a10_bf16_all_enabled() noexcept {
+    if (!dense_a10_bf16_all_flag_on_impl()) return false;
+    if (!metal_dense_a10_enabled()) return false;
+    return dense_a10_bf16_all_ready();
+}
+
+void metal_dense_a10_bf16_all_set_override(int v) noexcept {
+    g_override_bf16_all.store(v, std::memory_order_relaxed);
+}
+
+size_t metal_dense_a10_xh_sh_cap_bytes() noexcept {
+    return size_t(metal_a10_batch_r32_enabled() ? kMaxMTiles : 1u) * kXhShTileBytes;
 }
 
 bool metal_dense_a10_bf16_k8_r16_enabled() noexcept {
@@ -1783,6 +1917,14 @@ void warm_dense_a10_pipelines() {
             strata::poly::metal_detail::pipeline(kLibName, src.c_str(), k, err, /*fast_math=*/false);
         }
     }
+    if (metal_dense_a10_bf16_all_enabled()) {
+        const auto& src = metal_detail::dense_a10_source();
+        std::string err;
+        strata::poly::metal_detail::pipeline(
+            kLibName, src.c_str(), "poly_a10_ksg_hoist_bf16_16_k8_d", err, /*fast_math=*/false);
+        strata::poly::metal_detail::pipeline(
+            kLibName, src.c_str(), "poly_a10_ksg_hoist_bf16_16_k8_many_d", err, /*fast_math=*/false);
+    }
     const int q8k8_mode = metal_planar_q8_k8_mode();
     const bool want_dense_q8k8 = (q8k8_mode == kPlanarQ8K8Dense ||
                                   q8k8_mode == kPlanarQ8K8DenseNarrow ||
@@ -1833,8 +1975,15 @@ void warm_dense_a10_pipelines() {
 }
 
 bool metal_dense_a10_fits(int type, int ni, int no, int rows) noexcept {
-    // BF16 (type=30) must stay opt-in via metal_dense_a10_bf16_fits() so existing lin_half callers are unaffected.
-    if (type == 30) return false;
+    // BF16 (type=30): unlocked for rows >= 3 only when opt-in STRATA_METAL_DENSE_A10_BF16_ALL=1
+    // (keeps rows <= 2 on poly_gemv_v4_sg and stays false when OFF so existing callers are unaffected).
+    if (type == 30) {
+        if (!metal_dense_a10_bf16_all_enabled()) return false;
+        if (rows < 3 || rows > metal_a10_max_decode_rows()) return false;
+        if (ni < 256 || (ni % 256) != 0 || no < 64) return false;
+        const size_t cap_main = size_t(metal_a10_batch_r32_enabled() ? kMaxMTiles : 1u) * kXhMainTileBytes;
+        return uint64_t(rows) * uint64_t(ni) * 2ULL <= cap_main;
+    }
     if (!metal_dense_a10_enabled()) return false;
     if (rows < 4 || rows > metal_a10_max_decode_rows()) return false;
     if (!dense_a10_type_tag(type)) return false;
@@ -1852,8 +2001,19 @@ bool metal_dense_a10_fits(int type, int ni, int no, int rows) noexcept {
 }
 
 bool metal_dense_a10_many_fits(int type, int ni, const int* n_outs, int count, int rows) noexcept {
-    // BF16 (type=30) must stay opt-in via metal_dense_a10_bf16_many_fits() so existing lin_pair/lin_mixed callers are unaffected.
-    if (type == 30) return false;
+    // BF16 (type=30): unlocked for rows >= 3 only when opt-in STRATA_METAL_DENSE_A10_BF16_ALL=1
+    // (keeps rows <= 2 on poly_gemv_v4_sg and stays false when OFF so existing callers are unaffected).
+    if (type == 30) {
+        if (!metal_dense_a10_bf16_all_enabled()) return false;
+        if (!n_outs || count < 1 || count > 8 || rows < 3 || rows > metal_a10_max_decode_rows()) return false;
+        int64_t sum_no = 0;
+        for (int j = 0; j < count; ++j) {
+            if (n_outs[j] <= 0) return false;
+            sum_no += n_outs[j];
+        }
+        if (sum_no <= 0 || sum_no > INT_MAX) return false;
+        return metal_dense_a10_fits(type, ni, int(sum_no), rows);
+    }
     if (!metal_dense_a10_enabled()) return false;
     if (!n_outs || count < 1 || count > 8 || rows < 4 || rows > metal_a10_max_decode_rows()) return false;
     int64_t sum_no = 0;
@@ -1951,7 +2111,7 @@ void* metal_dense_a10_swiglu_to_half(const float* gate, const float* up, int n_f
         return nullptr;
     }
     const size_t need = size_t(rows) * size_t(n_ff) * 2ULL;
-    const size_t cap = size_t(metal_a10_batch_r32_enabled() ? kMaxMTiles : 1u) * kXhShTileBytes;
+    const size_t cap = metal_dense_a10_xh_sh_cap_bytes();
     if (need > cap) return nullptr;
     const uint32_t need_tiles = (need > kXhShTileBytes) ? 2u : 1u;
     auto& sc = dense_a10_scratch();
@@ -2051,6 +2211,24 @@ bool metal_dense_a10_mul_many_f16(int type, const void* const* ws, const void* x
                 ws, x_h, ys, n_outs, count, ni, rows, nr_out, k_sg, r_cap, stream);
         }
     }
+    if (type == 30 && metal_dense_a10_bf16_all_enabled() &&
+        n_outs && count >= 1 && count <= 8 &&
+        rows >= 3 && rows <= metal_a10_max_decode_rows() &&
+        ni >= 256 && (ni % 256) == 0) {
+        int64_t sum_no = 0;
+        bool ok_no = true;
+        for (int j = 0; j < count; ++j) {
+            if (n_outs[j] <= 0) {
+                ok_no = false;
+                break;
+            }
+            sum_no += n_outs[j];
+        }
+        if (ok_no && sum_no >= 64 &&
+            metal_detail::dense_a10_mul_many_f16_hoist_bf16_16_k8_d(ws, x_h, ys, n_outs, count, ni, rows, stream)) {
+            return true;
+        }
+    }
     const bool fits = (type == 30)
         ? metal_dense_a10_bf16_many_fits(type, ni, n_outs, count, rows)
         : metal_dense_a10_many_fits(type, ni, n_outs, count, rows);
@@ -2103,6 +2281,16 @@ bool metal_dense_a10_mul_f16_head(int type, const void* w, const void* x_h, floa
         }
     }
     if (!metal_dense_a10_head_fits(type, ni, no, rows, false)) return false;
+    if (type == 30 && metal_dense_a10_bf16_all_enabled() &&
+        rows >= 3 && rows <= metal_a10_max_decode_rows() &&
+        ni >= 256 && (ni % 256) == 0 && no >= 64) {
+        const void* ws[1] = {w};
+        float* ys[1] = {y};
+        const int n_outs[1] = {no};
+        if (metal_detail::dense_a10_mul_many_f16_hoist_bf16_16_k8_d(ws, x_h, ys, n_outs, 1, ni, rows, stream)) {
+            return true;
+        }
+    }
     const int q6v2 = metal_dense_a10_q6k_v2_mode();
     if (q6v2 > 0 && type == 14 && no >= 4096 && rows >= 12) {
         if (dispatch_q6k_v2(w, x_h, y, ni, no, rows, q6v2, /*planar_q6k=*/false, stream)) {

@@ -86,6 +86,8 @@ constexpr const char* kAllPipelines[] = {
     "poly_a10_ksg_coop_bf16_16_k4_d",
     "poly_a10_ksg_coop_bf16_16_k8_d",
     "poly_a10_ksg_coop_bf16_32_k4_d",
+    "poly_a10_ksg_hoist_bf16_16_k8_d",
+    "poly_a10_ksg_hoist_bf16_16_k8_many_d",
     "poly_a10_ksg_coop_q8_0_k8_32_k4_d",
     "poly_a10_ksg_coop_q8_0_k8_16_k2_d",
     "poly_a10_ksg_coop_q8_0_k8_16_k4_d",
@@ -3488,6 +3490,10 @@ static inline float bf16_to_f32_clamped_h(uint16_t b) {
 }
 
 int test_bf16_policy(bool is_a10) {
+    struct Bf16AllOffGuard {
+        Bf16AllOffGuard() noexcept { p::metal_dense_a10_bf16_all_set_override(0); }
+        ~Bf16AllOffGuard() { p::metal_dense_a10_bf16_all_set_override(-1); }
+    } bf16_all_guard;
     int bad = 0;
     auto expect = [&](bool cond, const char* msg) {
         if (!cond) {
@@ -3627,6 +3633,10 @@ int test_bf16_policy(bool is_a10) {
 }
 
 int test_apple10_bf16_parity(g::Stream s, std::mt19937& rng) {
+    struct Bf16AllOffGuard {
+        Bf16AllOffGuard() noexcept { p::metal_dense_a10_bf16_all_set_override(0); }
+        ~Bf16AllOffGuard() { p::metal_dense_a10_bf16_all_set_override(-1); }
+    } bf16_all_guard;
     int bad = 0;
     const size_t scratch_before = md::dense_a10_scratch_allocated_bytes();
     p::metal_dense_a10_bf16_set_override(1);
@@ -4059,6 +4069,453 @@ int test_apple10_bf16_parity(g::Stream s, std::mt19937& rng) {
     if (bad == 0) {
         std::printf("PASS poly_a10_ksg_coop_bf16 parity (ni={128,2048}, no={17,128,129,512,2048,4097,8192}, "
                     "count=1/2, rows=1..%d, NaN/Inf, unaligned ws[0]/ws[1], ParallelScope Q8+BF16, ICB 3x, 0 scratch growth)\n",
+                    max_rows);
+    }
+    return bad;
+}
+
+int test_bf16_all_policy(bool is_a10) {
+    int bad = 0;
+    auto expect = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("FAIL bf16_all_policy: %s\n", msg);
+            ++bad;
+        }
+    };
+
+    const bool was_dense_on = p::metal_dense_a10_enabled();
+    struct Guard {
+        bool was_dense_on;
+        ~Guard() {
+            p::metal_dense_a10_bf16_all_set_override(-1);
+            p::metal_dense_a10_bf16_set_override(-1);
+            p::metal_dense_a10_set_override(was_dense_on ? 1 : -1);
+        }
+    } guard{was_dense_on};
+
+    const int pair_no[2] = {512, 512};
+    const int pair_gdn[2] = {12288, 64};
+    const int tri_no[3] = {8192, 512, 512};
+    const int small_pair[2] = {32, 16};
+    const int bad_zero_no[2] = {512, 0};
+
+    // Default env check (before applying override)
+    p::metal_dense_a10_bf16_all_set_override(-1);
+    const int env_val = md::parse_optional_bool_env("STRATA_METAL_DENSE_A10_BF16_ALL");
+    expect(md::dense_a10_bf16_all_flag_on() == (env_val == 1),
+           "BF16_ALL flag must be opt-in default OFF unless STRATA_METAL_DENSE_A10_BF16_ALL=1");
+
+    const size_t scratch_before = md::dense_a10_scratch_allocated_bytes();
+    p::metal_dense_a10_bf16_all_set_override(0);
+    expect(!md::dense_a10_bf16_all_flag_on(), "override(0) must turn BF16_ALL flag off");
+    expect(!p::metal_dense_a10_bf16_all_enabled(), "override(0) must disable BF16_ALL");
+    expect(!p::metal_dense_a10_fits(30, 2048, 8192, 8), "BF16_ALL=0 fits(30) must be false");
+    expect(!p::metal_dense_a10_many_fits(30, 2048, pair_no, 2, 8), "BF16_ALL=0 many_fits(30) must be false");
+    expect(md::dense_a10_scratch_allocated_bytes() == scratch_before,
+           "BF16_ALL=0 must allocate 0 extra scratch bytes");
+
+    if (!is_a10) {
+        p::metal_dense_a10_set_override(1);
+        p::metal_dense_a10_bf16_all_set_override(1);
+        expect(!p::metal_dense_a10_bf16_all_enabled(), "non-Apple10 must stay disabled with override(1)");
+        expect(!p::metal_dense_a10_fits(30, 2048, 8192, 8), "non-Apple10 fits(30) must be false");
+        expect(!p::metal_dense_a10_many_fits(30, 2048, pair_no, 2, 8), "non-Apple10 many_fits(30) must be false");
+        p::warm_dense_a10_pipelines();
+        expect(md::dense_a10_scratch_allocated_bytes() == 0,
+               "non-Apple10 BF16_ALL=1 must keep 0 scratch bytes");
+    } else {
+        p::metal_dense_a10_set_override(1);
+        p::metal_dense_a10_bf16_set_override(0);
+        p::metal_dense_a10_bf16_all_set_override(1);
+        expect(p::metal_dense_a10_bf16_all_enabled(), "Apple10 BF16_ALL=1 must enable independently of BF16");
+        expect(!p::metal_dense_a10_bf16_enabled(), "BF16=0 must remain disabled while BF16_ALL=1");
+
+        const int max_r = p::metal_a10_max_decode_rows();
+        // Rows <= 2 MUST remain false (keep plain decode on poly_gemv_v4_sg)
+        for (int r : {0, 1, 2}) {
+            expect(!p::metal_dense_a10_fits(30, 2048, 12288, r), "BF16_ALL=1 must reject rows <= 2");
+            expect(!p::metal_dense_a10_many_fits(30, 2048, pair_no, 2, r), "BF16_ALL=1 many must reject rows <= 2");
+        }
+        // Invalid shapes / bounds
+        expect(!p::metal_dense_a10_fits(30, 128, 2048, 4), "BF16_ALL=1 must reject ni=128");
+        expect(!p::metal_dense_a10_fits(30, 384, 2048, 4), "BF16_ALL=1 must reject ni=384 (ni%256!=0)");
+        expect(!p::metal_dense_a10_fits(30, 2048, 32, 4), "BF16_ALL=1 must reject no=32 (<64)");
+        expect(!p::metal_dense_a10_fits(30, 2048, 8192, max_r + 1), "BF16_ALL=1 must reject rows > max_decode_rows");
+        expect(!p::metal_dense_a10_many_fits(30, 384, pair_no, 2, 4), "BF16_ALL=1 many must reject ni%256!=0");
+        expect(!p::metal_dense_a10_many_fits(30, 2048, small_pair, 2, 4), "BF16_ALL=1 many must reject sum_no<64");
+        expect(!p::metal_dense_a10_many_fits(30, 2048, bad_zero_no, 2, 4), "BF16_ALL=1 many must reject n_out<=0");
+        expect(!p::metal_dense_a10_many_fits(30, 2048, pair_no, 0, 4), "BF16_ALL=1 many must reject count=0");
+        expect(!p::metal_dense_a10_many_fits(30, 2048, pair_no, 9, 4), "BF16_ALL=1 many must reject count=9");
+
+        // Valid single shapes (all Qwen4 BF16 dense shapes + non-16-aligned no=1000)
+        const int valid_shapes[][2] = {
+            {2048, 12288}, {2048, 64}, {4096, 2048}, {2048, 8192}, {2048, 1024}, {512, 2048}, {2048, 1000}
+        };
+        for (const auto& sh : valid_shapes) {
+            for (int r : {3, 4, 8, 16, max_r}) {
+                if (r > max_r) continue;
+                expect(p::metal_dense_a10_fits(30, sh[0], sh[1], r), "BF16_ALL=1 valid shape must fit");
+            }
+        }
+        // Valid batched shapes (count=2 & count=3)
+        for (int r : {3, 8, max_r}) {
+            if (r > max_r) continue;
+            expect(p::metal_dense_a10_many_fits(30, 2048, pair_no, 2, r), "BF16_ALL=1 sh_gu pair must fit");
+            expect(p::metal_dense_a10_many_fits(30, 2048, pair_gdn, 2, r), "BF16_ALL=1 gdn pair must fit");
+            expect(p::metal_dense_a10_many_fits(30, 2048, tri_no, 3, r), "BF16_ALL=1 qkv triple must fit");
+        }
+
+        // Requires metal_dense_a10_enabled()
+        p::metal_dense_a10_set_override(0);
+        expect(!p::metal_dense_a10_bf16_all_enabled(), "BF16_ALL must disable when DENSE_A10=0");
+        expect(!p::metal_dense_a10_fits(30, 2048, 8192, 8), "DENSE_A10=0 fits(30) must be false");
+    }
+
+    if (bad == 0) std::printf("PASS bf16_all_policy (is_a10=%d)\n", int(is_a10));
+    return bad;
+}
+
+int test_apple10_bf16_all_parity(g::Stream s, std::mt19937& rng) {
+    int bad = 0;
+    struct Guard {
+        ~Guard() {
+            p::metal_dense_a10_bf16_all_set_override(-1);
+            p::metal_dense_a10_bf16_set_override(-1);
+        }
+    } guard;
+
+    const size_t scratch_before = md::dense_a10_scratch_allocated_bytes();
+    p::metal_dense_a10_bf16_set_override(0);
+    p::metal_dense_a10_bf16_all_set_override(1);
+    p::warm_dense_a10_pipelines();
+    if (md::dense_a10_scratch_allocated_bytes() != scratch_before) {
+        std::printf("FAIL bf16_all: warm_dense_a10_pipelines grew scratch %zu -> %zu\n",
+                    scratch_before, md::dense_a10_scratch_allocated_bytes());
+        ++bad;
+    }
+
+    auto make_bf16_w = [&](int ni, int no) {
+        std::uniform_real_distribution<float> dist(-0.1f, 0.1f);
+        std::vector<uint16_t> w(size_t(no) * size_t(ni));
+        for (uint16_t& v : w) v = f32_to_bf16_rne_host(dist(rng));
+        return w;
+    };
+
+    const int max_rows = p::metal_a10_max_decode_rows();
+    constexpr int kMaxNi = 4096;
+    std::uniform_real_distribution<float> xdist(-0.25f, 0.25f);
+    std::vector<float> h_x(32ULL * size_t(kMaxNi));
+    for (float& v : h_x) v = xdist(rng);
+    Buffer d_x(h_x);
+
+    // 1) Single hoisted BF16 (poly_a10_ksg_hoist_bf16_16_k8_d) vs gemv_bf16 reference across Qwen4 shapes + tail no=1000
+    struct Shape {
+        int ni;
+        int no;
+    };
+    const Shape single_shapes[] = {
+        {2048, 12288},
+        {4096, 2048},
+        {2048, 8192},
+        {2048, 1024},
+        {512, 2048},
+        {2048, 1000},
+    };
+    const int single_rows[] = {3, 4, 6, 8, 12, 16, 20, 32};
+    for (const Shape& sh : single_shapes) {
+        const auto h_w = make_bf16_w(sh.ni, sh.no);
+        Buffer d_w(h_w.size() * sizeof(uint16_t));
+        d_w.put(h_w.data(), h_w.size() * sizeof(uint16_t));
+        Buffer d_y(32ULL * size_t(sh.no) * sizeof(float));
+        Buffer d_ref(32ULL * size_t(sh.no) * sizeof(float));
+        for (int rows : single_rows) {
+            if (rows > max_rows) continue;
+            void* xh = p::metal_dense_a10_to_half(d_x.as(), sh.ni, rows, s, false);
+            if (!xh) {
+                std::printf("FAIL bf16_all single (%d->%d) rows=%d: to_half null\n", sh.ni, sh.no, rows);
+                ++bad;
+                continue;
+            }
+            const size_t y_bytes = size_t(rows) * size_t(sh.no) * sizeof(float);
+            ck(g::memset_async(d_y.ptr, 0xFF, y_bytes, s));
+            ck(g::memset_async(d_ref.ptr, 0xFF, y_bytes, s));
+            const bool ok = p::metal_dense_a10_mul_f16(30, d_w.ptr, xh, d_y.as(), sh.ni, sh.no, rows, s);
+            p::gemv_bf16(static_cast<const uint16_t*>(d_w.ptr), d_x.as(), d_ref.as(),
+                         sh.ni, sh.no, sh.no, rows, s);
+            ck(g::stream_synchronize(s));
+            if (!ok) {
+                std::printf("FAIL bf16_all single (%d->%d) rows=%d: mul_f16 returned false\n", sh.ni, sh.no, rows);
+                ++bad;
+                continue;
+            }
+            const auto got = d_y.read<float>(size_t(rows) * size_t(sh.no));
+            const auto ref = d_ref.read<float>(size_t(rows) * size_t(sh.no));
+            const ErrStat es = check_err(got, ref, 1e-2f);
+            if (!std::isfinite(es.max_abs) || es.max_abs >= 5e-3f) {
+                std::printf("FAIL bf16_all single (%d->%d) rows=%d: max_abs=%g (limit 5e-3) rel=%g\n",
+                            sh.ni, sh.no, rows, es.max_abs, es.rel_err);
+                ++bad;
+            }
+        }
+    }
+
+    // 2) Batched many (poly_a10_ksg_hoist_bf16_16_k8_many_d): count=2 & count=3 vs gemv_bf16 reference
+    struct ManyCase {
+        int ni;
+        int count;
+        int nos[3];
+    };
+    const ManyCase many_cases[] = {
+        {2048, 2, {512, 512, 0}},
+        {2048, 2, {12288, 64, 0}},
+        {2048, 3, {8192, 512, 512}},
+        {2048, 3, {500, 300, 1000}},
+    };
+    const int many_rows[] = {3, 6, 8, 16, 24};
+    for (const ManyCase& mc : many_cases) {
+        std::vector<std::unique_ptr<Buffer>> d_ws, d_ys, d_refs;
+        d_ws.reserve(size_t(mc.count));
+        d_ys.reserve(size_t(mc.count));
+        d_refs.reserve(size_t(mc.count));
+        const void* wps[3]{};
+        float* ys[3]{};
+        for (int j = 0; j < mc.count; ++j) {
+            const auto h_w = make_bf16_w(mc.ni, mc.nos[j]);
+            d_ws.push_back(std::make_unique<Buffer>(h_w.size() * sizeof(uint16_t)));
+            d_ws.back()->put(h_w.data(), h_w.size() * sizeof(uint16_t));
+            d_ys.push_back(std::make_unique<Buffer>(32ULL * size_t(mc.nos[j]) * sizeof(float)));
+            d_refs.push_back(std::make_unique<Buffer>(32ULL * size_t(mc.nos[j]) * sizeof(float)));
+            wps[j] = d_ws.back()->ptr;
+            ys[j] = d_ys.back()->as();
+        }
+        for (int rows : many_rows) {
+            if (rows > max_rows) continue;
+            void* xh = p::metal_dense_a10_to_half(d_x.as(), mc.ni, rows, s, false);
+            if (!xh) {
+                std::printf("FAIL bf16_all many count=%d rows=%d: to_half null\n", mc.count, rows);
+                ++bad;
+                continue;
+            }
+            for (int j = 0; j < mc.count; ++j) {
+                const size_t y_bytes = size_t(rows) * size_t(mc.nos[j]) * sizeof(float);
+                ck(g::memset_async(d_ys[size_t(j)]->ptr, 0xFF, y_bytes, s));
+                ck(g::memset_async(d_refs[size_t(j)]->ptr, 0xFF, y_bytes, s));
+            }
+            const bool ok = p::metal_dense_a10_mul_many_f16(30, wps, xh, ys, mc.nos, mc.count, mc.ni, rows, s);
+            for (int j = 0; j < mc.count; ++j) {
+                p::gemv_bf16(static_cast<const uint16_t*>(d_ws[size_t(j)]->ptr), d_x.as(), d_refs[size_t(j)]->as(),
+                             mc.ni, mc.nos[j], mc.nos[j], rows, s);
+            }
+            ck(g::stream_synchronize(s));
+            if (!ok) {
+                std::printf("FAIL bf16_all many count=%d rows=%d: mul_many_f16 returned false\n", mc.count, rows);
+                ++bad;
+                continue;
+            }
+            for (int j = 0; j < mc.count; ++j) {
+                const auto got = d_ys[size_t(j)]->read<float>(size_t(rows) * size_t(mc.nos[j]));
+                const auto ref = d_refs[size_t(j)]->read<float>(size_t(rows) * size_t(mc.nos[j]));
+                const ErrStat es = check_err(got, ref, 1e-2f);
+                if (!std::isfinite(es.max_abs) || es.max_abs >= 5e-3f) {
+                    std::printf("FAIL bf16_all many count=%d mat=%d (no=%d) rows=%d: max_abs=%g (limit 5e-3)\n",
+                                mc.count, j, mc.nos[j], rows, es.max_abs);
+                    ++bad;
+                }
+            }
+        }
+    }
+
+    // 3) Guard checks: rows in {1, 2} and unaligned pointers (+2B / +4B) must return false when BF16=0 & BF16_ALL=1
+    {
+        const int ni = 2048, no = 512;
+        Buffer dw_ok(size_t(ni) * size_t(no) * sizeof(uint16_t));
+        Buffer dw_un(size_t(ni) * size_t(no) * sizeof(uint16_t) + 16ULL);
+        Buffer dy0(8ULL * size_t(no) * sizeof(float)), dy1(8ULL * size_t(no) * sizeof(float));
+        for (int r : {1, 2}) {
+            void* xh = p::metal_dense_a10_to_half(d_x.as(), ni, r, s, false);
+            if (xh && p::metal_dense_a10_mul_f16(30, dw_ok.ptr, xh, dy0.as(), ni, no, r, s)) {
+                std::printf("FAIL bf16_all: mul_f16 must return false for rows=%d\n", r);
+                ++bad;
+            }
+        }
+        void* xh4 = p::metal_dense_a10_to_half(d_x.as(), ni, 4, s, false);
+        const uint8_t* bad2 = static_cast<const uint8_t*>(dw_un.ptr) + 2;
+        if (xh4 && p::metal_dense_a10_mul_f16(30, bad2, xh4, dy0.as(), ni, no, 4, s)) {
+            std::printf("FAIL bf16_all: unaligned ws[0] (+2B) must return false\n");
+            ++bad;
+        }
+        const void* wps_un[2] = {dw_ok.ptr, static_cast<const uint8_t*>(dw_un.ptr) + 4};
+        float* ys_un[2] = {dy0.as(), dy1.as()};
+        const int nos_un[2] = {no, no};
+        if (xh4 && p::metal_dense_a10_mul_many_f16(30, wps_un, xh4, ys_un, nos_un, 2, ni, 4, s)) {
+            std::printf("FAIL bf16_all: unaligned ws[1] (+4B) must return false\n");
+            ++bad;
+        }
+    }
+
+    // 4) IEEE +/-65504 clamp (overflow 0x4780/0xC780 * 0.0f must NOT produce NaN), +/-Inf clamping,
+    //    NaN preservation (full_tile + partial tail tile), and FAST_MATH=1 bitwise invariance.
+    {
+        struct FastMathGuard {
+            ~FastMathGuard() { p::metal_dense_a10_fast_math_set_override(-1); }
+        } fm_guard;
+        constexpr int kNi = 256, kNo = 66, kRows = 4;  // kNo=66 exercises both full_tile (0..63) and tail (64..65)
+        std::vector<uint16_t> w_sp(size_t(kNo) * size_t(kNi), 0u);
+        w_sp[0u * kNi + 0u] = 0x4780u;   // +65536.0f (overflows half -> clamp to +65504)
+        w_sp[1u * kNi + 1u] = 0xC780u;   // -65536.0f (underflows half -> clamp to -65504)
+        w_sp[2u * kNi + 2u] = 0x7F80u;   // +Inf -> clamp to +65504
+        w_sp[3u * kNi + 3u] = 0xFF80u;   // -Inf -> clamp to -65504
+        w_sp[4u * kNi + 4u] = 0x7FC0u;   // +qNaN -> preserve NaN
+        w_sp[5u * kNi + 5u] = 0xFFC1u;   // -qNaN -> preserve NaN
+        w_sp[6u * kNi + 6u] = 0x3F80u;   // +1.0f control
+        w_sp[64u * kNi + 0u] = 0x4780u;  // tail tile: +65536.0f -> clamp to +65504
+        w_sp[65u * kNi + 4u] = 0x7FC0u;  // tail tile: +qNaN -> preserve NaN
+        std::vector<float> x_sp(size_t(kRows) * size_t(kNi), 0.0f);
+        for (int i = 0; i < 7; ++i) x_sp[size_t(i)] = 1.0f;  // row 0: 1.0f; row 1: all 0.0f
+        Buffer dw_sp(w_sp.size() * sizeof(uint16_t)), dx_sp(x_sp);
+        dw_sp.put(w_sp.data(), w_sp.size() * sizeof(uint16_t));
+        Buffer dy_s(size_t(kRows) * size_t(kNo) * sizeof(float));
+        Buffer dy_m0(size_t(kRows) * size_t(kNo) * sizeof(float));
+        Buffer dy_m1(size_t(kRows) * size_t(kNo) * sizeof(float));
+        const void* wps_sp[2] = {dw_sp.ptr, dw_sp.ptr};
+        float* ys_sp[2] = {dy_m0.as(), dy_m1.as()};
+        const int nos_sp[2] = {kNo, kNo};
+        std::vector<float> fm0_s, fm0_m0, fm0_m1;
+        auto check_sp = [&](const std::vector<float>& g, const char* tag, int fm) {
+            const auto at = [&](int r, int c) { return g[size_t(r) * size_t(kNo) + size_t(c)]; };
+            const bool ok =
+                std::fabs(at(0, 0) - 65504.0f) < 1e-3f &&
+                std::fabs(at(0, 1) + 65504.0f) < 1e-3f &&
+                std::fabs(at(0, 2) - 65504.0f) < 1e-3f &&
+                std::fabs(at(0, 3) + 65504.0f) < 1e-3f &&
+                std::isnan(at(0, 4)) &&
+                std::isnan(at(0, 5)) &&
+                std::fabs(at(0, 6) - 1.0f) < 1e-3f &&
+                std::fabs(at(0, 64) - 65504.0f) < 1e-3f &&
+                std::isnan(at(0, 65)) &&
+                std::isfinite(at(1, 0)) && at(1, 0) == 0.0f &&
+                std::isfinite(at(1, 1)) && at(1, 1) == 0.0f &&
+                std::isfinite(at(1, 2)) && at(1, 2) == 0.0f &&
+                std::isfinite(at(1, 3)) && at(1, 3) == 0.0f &&
+                std::isnan(at(1, 4)) &&
+                std::isnan(at(1, 5)) &&
+                at(1, 6) == 0.0f &&
+                std::isfinite(at(1, 64)) && at(1, 64) == 0.0f &&
+                std::isnan(at(1, 65));
+            if (!ok) {
+                std::printf("FAIL bf16_all IEEE/NaN (%s fm=%d): r0=[%g,%g,%g,%g,%g,%g,%g | %g,%g] "
+                            "r1=[%g,%g,%g,%g,%g,%g,%g | %g,%g]\n",
+                            tag, fm,
+                            at(0, 0), at(0, 1), at(0, 2), at(0, 3), at(0, 4), at(0, 5), at(0, 6), at(0, 64), at(0, 65),
+                            at(1, 0), at(1, 1), at(1, 2), at(1, 3), at(1, 4), at(1, 5), at(1, 6), at(1, 64), at(1, 65));
+                ++bad;
+            }
+        };
+        for (int fm : {0, 1}) {
+            p::metal_dense_a10_fast_math_set_override(fm);
+            void* xh = p::metal_dense_a10_to_half(dx_sp.as(), kNi, kRows, s, false);
+            const size_t yb = size_t(kRows) * size_t(kNo) * sizeof(float);
+            ck(g::memset_async(dy_s.ptr, 0xFF, yb, s));
+            ck(g::memset_async(dy_m0.ptr, 0xFF, yb, s));
+            ck(g::memset_async(dy_m1.ptr, 0xFF, yb, s));
+            const bool ok_s = xh && p::metal_dense_a10_mul_f16(30, dw_sp.ptr, xh, dy_s.as(), kNi, kNo, kRows, s);
+            const bool ok_m = xh && p::metal_dense_a10_mul_many_f16(30, wps_sp, xh, ys_sp, nos_sp, 2, kNi, kRows, s);
+            ck(g::stream_synchronize(s));
+            if (!ok_s || !ok_m) {
+                std::printf("FAIL bf16_all IEEE/NaN (fm=%d): ok_s=%d ok_m=%d\n", fm, int(ok_s), int(ok_m));
+                ++bad;
+                continue;
+            }
+            const auto gs = dy_s.read<float>(size_t(kRows) * size_t(kNo));
+            const auto gm0 = dy_m0.read<float>(size_t(kRows) * size_t(kNo));
+            const auto gm1 = dy_m1.read<float>(size_t(kRows) * size_t(kNo));
+            check_sp(gs, "single", fm);
+            check_sp(gm0, "many0", fm);
+            check_sp(gm1, "many1", fm);
+            if (fm == 0) {
+                fm0_s = gs;
+                fm0_m0 = gm0;
+                fm0_m1 = gm1;
+            } else if (std::memcmp(gs.data(), fm0_s.data(), gs.size() * sizeof(float)) != 0 ||
+                       std::memcmp(gm0.data(), fm0_m0.data(), gm0.size() * sizeof(float)) != 0 ||
+                       std::memcmp(gm1.data(), fm0_m1.data(), gm1.size() * sizeof(float)) != 0) {
+                std::printf("FAIL bf16_all IEEE/NaN: FAST_MATH=1 output differs bitwise from FAST_MATH=0\n");
+                ++bad;
+            }
+        }
+    }
+
+    // 5) Metal ICB graph capture & 3x bitwise replay (single + many)
+    {
+        const int ni = 2048, rows = 8, n0 = 512, n1 = 512;
+        const auto w0 = make_bf16_w(ni, n0);
+        const auto w1 = make_bf16_w(ni, n1);
+        Buffer dw0(w0.size() * sizeof(uint16_t)), dw1(w1.size() * sizeof(uint16_t));
+        dw0.put(w0.data(), w0.size() * sizeof(uint16_t));
+        dw1.put(w1.data(), w1.size() * sizeof(uint16_t));
+        Buffer dy_s(size_t(rows) * size_t(n0) * sizeof(float));
+        Buffer dy0(size_t(rows) * size_t(n0) * sizeof(float));
+        Buffer dy1(size_t(rows) * size_t(n1) * sizeof(float));
+        const void* wps[2] = {dw0.ptr, dw1.ptr};
+        float* ys[2] = {dy0.as(), dy1.as()};
+        const int nos[2] = {n0, n1};
+        auto run_seq = [&]() -> bool {
+            void* xh = p::metal_dense_a10_to_half(d_x.as(), ni, rows, s, false);
+            return xh &&
+                   p::metal_dense_a10_mul_f16(30, dw0.ptr, xh, dy_s.as(), ni, n0, rows, s) &&
+                   p::metal_dense_a10_mul_many_f16(30, wps, xh, ys, nos, 2, ni, rows, s);
+        };
+        ck(g::memset_async(dy_s.ptr, 0xFF, size_t(rows) * size_t(n0) * sizeof(float), s));
+        ck(g::memset_async(dy0.ptr, 0xFF, size_t(rows) * size_t(n0) * sizeof(float), s));
+        ck(g::memset_async(dy1.ptr, 0xFF, size_t(rows) * size_t(n1) * sizeof(float), s));
+        const bool e_ok = run_seq();
+        ck(g::stream_synchronize(s));
+        const auto ref_s = dy_s.read<float>(size_t(rows) * size_t(n0));
+        const auto ref0 = dy0.read<float>(size_t(rows) * size_t(n0));
+        const auto ref1 = dy1.read<float>(size_t(rows) * size_t(n1));
+
+        ck(g::begin_capture(s));
+        const bool cap_ok = run_seq();
+        g::Graph gr{};
+        ck(g::end_capture(s, &gr));
+        if (!e_ok || !cap_ok) {
+            g::graph_destroy(gr);
+            std::printf("FAIL bf16_all ICB graph: e_ok=%d cap_ok=%d\n", int(e_ok), int(cap_ok));
+            ++bad;
+        } else {
+            g::GraphExec ex{};
+            ck(g::graph_instantiate(&ex, gr));
+            for (int rep = 0; rep < 3; ++rep) {
+                ck(g::memset_async(dy_s.ptr, 0xFF, size_t(rows) * size_t(n0) * sizeof(float), s));
+                ck(g::memset_async(dy0.ptr, 0xFF, size_t(rows) * size_t(n0) * sizeof(float), s));
+                ck(g::memset_async(dy1.ptr, 0xFF, size_t(rows) * size_t(n1) * sizeof(float), s));
+                ck(g::graph_launch(ex, s));
+                ck(g::stream_synchronize(s));
+                const auto gs = dy_s.read<float>(size_t(rows) * size_t(n0));
+                const auto g0 = dy0.read<float>(size_t(rows) * size_t(n0));
+                const auto g1 = dy1.read<float>(size_t(rows) * size_t(n1));
+                if (std::memcmp(gs.data(), ref_s.data(), gs.size() * sizeof(float)) != 0 ||
+                    std::memcmp(g0.data(), ref0.data(), g0.size() * sizeof(float)) != 0 ||
+                    std::memcmp(g1.data(), ref1.data(), g1.size() * sizeof(float)) != 0 ||
+                    !md::dense_a10_tile_arrive_all_zero()) {
+                    std::printf("FAIL bf16_all ICB graph rep=%d: mismatch or non-zero tile_arrive\n", rep);
+                    ++bad;
+                }
+            }
+            g::graph_exec_destroy(ex);
+            g::graph_destroy(gr);
+        }
+    }
+
+    if (!md::dense_a10_tile_arrive_all_zero()) {
+        std::printf("FAIL bf16_all: tile_arrive must remain all zero (sk=1 only)\n");
+        ++bad;
+    }
+
+    if (bad == 0) {
+        std::printf("PASS poly_a10_ksg_hoist_bf16_16_k8 parity (6 single shapes + 4 many count=2/3, "
+                    "rows=3..%d, max_abs<5e-3 vs gemv_bf16, IEEE +/-65504/Inf/NaN + FAST_MATH=1 invariance, "
+                    "rows<=2/unaligned guards, ICB 3x, 0 scratch growth)\n",
                     max_rows);
     }
     return bad;
@@ -5896,6 +6353,7 @@ int main(int argc, char** argv) {
         // Utility kernel live parity + compile-check all MSL pipelines on non-Apple10 too.
         bad += test_splitk_a10_policy(false);
         bad += test_bf16_policy(false);
+        bad += test_bf16_all_policy(false);
         {
             std::mt19937 rng_m4(42);
             bad += test_planar_q6k_tm32_ft1(s, false, rng_m4);
@@ -5972,6 +6430,8 @@ int main(int argc, char** argv) {
             bad += test_apple10_p1b_pillar2_parity(s, rng);
             bad += test_bf16_policy(true);
             bad += test_apple10_bf16_parity(s, rng);
+            bad += test_bf16_all_policy(true);
+            bad += test_apple10_bf16_all_parity(s, rng);
             bad += test_apple10_tm32_large_parity(s, rng);
             bad += test_planar_q6k_tm32_ft1(s, true, rng);
             bad += test_l25_dense_simt_k8_parity(s);

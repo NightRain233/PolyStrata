@@ -22633,8 +22633,24 @@ const void* Engine::prepare_half_x(const float* x, int64_t cols, int n, bool req
 }
 
 #if defined(STRATA_GPU_METAL)
+Engine::MetalParallelScope::MetalParallelScope(Engine& eng, bool on) : e(eng), active(on) {
+    if (active) {
+        ++e.metal_parallel_depth_;
+        gpu::metal::parallel_begin(static_cast<gpu::Stream>(e.st_));
+    }
+}
+
+Engine::MetalParallelScope::~MetalParallelScope() {
+    if (active) {
+        gpu::metal::parallel_end(static_cast<gpu::Stream>(e.st_));
+        --e.metal_parallel_depth_;
+    }
+}
+
 const void* Engine::prepare_a10_half_x(const float* x, int ni, int n) {
-    if (!x || (same_x_ > 0 && held_x_ == x)) return nullptr;
+    // Never write shared DenseA10Scratch::xh_main inside an active ParallelScope (no barrier between
+    // f32_to_half and consumer -> self-RAW, plus cross-dispatch WAR/WAW with concurrent readers).
+    if (!x || metal_parallel_depth_ > 0 || (same_x_ > 0 && held_x_ == x)) return nullptr;
     if (same_x_ > 0 && a10_held_x_ == x && a10_held_cols_ == ni && a10_held_n_ == n && a10_held_xh_ != nullptr) {
         return a10_held_xh_;
     }
@@ -22888,7 +22904,9 @@ void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, f
         const void* ws[2] = {w1.p, w2.p};
         const int n_outs[2] = {w1.n_out, w2.n_out};
         const bool a10_fits = poly::metal_dense_a10_enabled() &&
-                              n >= 4 && n <= poly::metal_a10_max_decode_rows() &&
+                              n >= (w1.type == kTypeBF16 ? 3 : 4) && n <= poly::metal_a10_max_decode_rows() &&
+                              (w1.type != kTypeBF16 ||
+                               ((reinterpret_cast<uintptr_t>(w1.p) | reinterpret_cast<uintptr_t>(w2.p)) & 7u) == 0u) &&
                               poly::metal_dense_a10_many_fits((int) w1.type, w1.n_in, n_outs, 2, n);
         const bool simt_fits = !a10_fits &&
                                poly::metal_dense_simt_k8_many_fits((int) w1.type, ws, w1.n_in, n_outs, 2, n);
@@ -23262,6 +23280,20 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
             return gemm_f32(blas_, wf, x, y, w.n_in, w.n_out, per, n);
         }
         if (w.type == kTypeF32) return gemv_f32(fp(w), x, y, w.n_in, w.n_out, per, n, st_);
+#if defined(STRATA_GPU_METAL)
+        if (w.type == kTypeBF16 && opt_.metal_optimize &&
+            poly::metal_dense_a10_bf16_all_enabled() &&
+            (xq == nullptr || xq_is_half) &&
+            per == w.n_out && w.scale == 1.0f && w.p != nullptr &&
+            (reinterpret_cast<uintptr_t>(w.p) & 7u) == 0u &&
+            n >= 3 && n <= poly::metal_a10_max_decode_rows() &&
+            poly::metal_dense_a10_fits(kTypeBF16, w.n_in, w.n_out, n)) {
+            const void* xh = (xq_is_half && xq) ? xq : prepare_a10_half_x(x, w.n_in, n);
+            if (xh && poly::metal_dense_a10_mul_f16(kTypeBF16, w.p, xh, y, w.n_in, w.n_out, n, st_)) {
+                return;
+            }
+        }
+#endif
         return gemv_bf16((const uint16_t*) w.p, x, y, w.n_in, w.n_out, per, n, st_);
     }
 #if defined(STRATA_GPU_METAL)

@@ -84,6 +84,15 @@ void metal_dense_a10_no_sk2_set_override(int v) noexcept;
 bool metal_dense_a10_bf16_enabled() noexcept;
 void metal_dense_a10_bf16_set_override(int v) noexcept;
 
+/// Opt-in gate (STRATA_METAL_DENSE_A10_BF16_ALL, default 0): Apple10 Metal 4 hoisted TN=16, K_SG=8 BF16 MPP
+/// acceleration for all BF16 dense projections (rows >= 3; keeps rows <= 2 on poly_gemv_v4_sg).
+/// Active only when metal_dense_a10_enabled() AND STRATA_METAL_DENSE_A10_BF16_ALL=1 (fails closed on non-Apple10).
+bool metal_dense_a10_bf16_all_enabled() noexcept;
+void metal_dense_a10_bf16_all_set_override(int v) noexcept;
+
+/// Maximum FP16 byte capacity of the shared-FFN activation scratch slot (`xh_sh`).
+size_t metal_dense_a10_xh_sh_cap_bytes() noexcept;
+
 /// Opt-in gate (STRATA_METAL_DENSE_A10_SIMT_K8, default 0): pure-SIMT TileQ8_0_K8
 /// dense GEMM (zero TGSM for K_SG==1, zero simdgroup_load, sk=1, 0 atomics) for rows in [1, 8].
 bool metal_dense_a10_simt_k8_enabled() noexcept;
@@ -256,6 +265,7 @@ bool dense_a10_fast_math_flag_on() noexcept;
 bool dense_a10_pad_arrive_flag_on() noexcept;
 int dense_a10_no_sk2_flag_val() noexcept;
 bool dense_a10_bf16_flag_on() noexcept;
+bool dense_a10_bf16_all_flag_on() noexcept;
 bool dense_a10_bf16_k8_r16_flag_on() noexcept;
 bool dense_a10_bf16_k8_r32_flag_on() noexcept;
 
@@ -282,6 +292,10 @@ bool dense_a10_simt_k8_raw(const void* const* ws, const void* x_h, float* const*
 /// Direct pipelined TileQ8_0_K8 cooperative matmul2d launcher (`pipe_16_k8_d`, TN=16, K_SG=8, sk=1, 0 atomics).
 bool dense_a10_mul_many_f16_pipe16_k8_d(const void* const* ws, const void* x_h, float* const* ys,
                                         const int* n_outs, int count, int ni, int rows, void* stream);
+
+/// Direct hoisted BF16 cooperative matmul2d launcher (`hoist_bf16_16_k8[_many]_d`, TN=16, K_SG=8, sk=1, 0 atomics).
+bool dense_a10_mul_many_f16_hoist_bf16_16_k8_d(const void* const* ws, const void* x_h, float* const* ys,
+                                               const int* n_outs, int count, int ni, int rows, void* stream);
 
 /// Direct FP32-FMA pure-SIMT TileQ8_0_K8 launcher (`simt_k8_h16`: k4_r4, k1_r6, k4_r6, k1_r8; sk=1).
 bool dense_a10_simt_k8_h16_raw(const void* const* ws, const void* x_h, float* const* ys,

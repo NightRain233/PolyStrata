@@ -1394,14 +1394,14 @@ void Nemochonk::metal_moe_ffn(const Block& B, int il, int n) {
 
         // Wave A: L.sh_up (xn_ -> h_) || route_group (rl_ -> route_ids/route_w/moe_grp)
         {
-            gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_), par_ok);
+            MetalParallelScope par(*this, par_ok);
             metal_lin_group(sh_u, 1, n_embd_, xn_, use_a10 ? ms_->xh_main : nullptr, sh_u_q8 ? xq_ : nullptr, n);
             nemochonk_metal::route_group(rl_, fp(B.probs_b_dev), ms_->route_ids, ms_->route_w,
                                          ms_->moe_grp, n, n_expert_, n_used_, w_norm_, kMinWeightSum, w_scale_, st_);
         }
         // Wave B: sqrelu_clamp (h_ -> xh_hid/xq_hid) || moe_up_sqrelu_mxfp4 (latent_in_ -> mid_f32, nz_mask)
         {
-            gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_), par_ok);
+            MetalParallelScope par(*this, par_ok);
             nemochonk_metal::sqrelu_clamp(h_, h_, sh_h, sh_q8, n * n_ff_shexp_, 16.0f, st_);
             nemochonk_metal::moe_up_sqrelu_mxfp4(
                 slot_tab, ms_->moe_grp, latent_in_, ms_->mid_f32, ms_->nz_mask,
@@ -1409,7 +1409,7 @@ void Nemochonk::metal_moe_ffn(const Block& B, int il, int n) {
         }
         // Wave C: L.sh_down (h_/xh_hid -> fo_) || moe_down_mxfp4_sparse (mid_f32/nz_mask -> exp_out)
         {
-            gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_), par_ok);
+            MetalParallelScope par(*this, par_ok);
             metal_lin_group(sh_d, 1, n_ff_shexp_, h_, sh_h, sh_q8, n);
             nemochonk_metal::moe_down_mxfp4_sparse(
                 slot_tab, ms_->moe_grp, ms_->mid_f32, ms_->nz_mask, ms_->exp_out,
@@ -1696,7 +1696,7 @@ void Nemochonk::metal_layer_head(Layer& L, int il, int n) {
         const bool use_r_a10 = use_a10 && L.gate_inp.scale == 1.0f &&
                                metal_router_a10_fits((int) L.gate_inp.type, n_embd_, n_expert_, n);
         if (use_a10) {
-            gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_), true);
+            MetalParallelScope par(*this, true);
             if (use_r_a10) {
                 if (!metal_router_a10_shgate(L.gate_inp.p, L.gate_inp.type == kTypeBF16, nullptr,
                                              ms_->xh_short, shortcut_, rl_, nullptr, n_embd_, n_expert_, n, st_)) {
@@ -1937,7 +1937,7 @@ bool Nemochonk::metal_try_mtp_chain_draft(int32_t token, int i, float* prob, int
                     n_embd_, 1, rms_eps_, st_);
 
                 if (use_r_a10 && use_xh) {
-                    gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_), true);
+                    MetalParallelScope par(*this, true);
                     if (!metal_router_a10_shgate(L.gate_inp.p, L.gate_inp.type == kTypeBF16, nullptr,
                                                  ms_->xh_short, shortcut_, rl_, nullptr, n_embd_, n_expert_, 1, st_)) {
                         lin(L.gate_inp, shortcut_, rl_, 1);
@@ -2042,7 +2042,7 @@ void Nemochonk::metal_draft_step(int32_t token, int i) {
     const bool use_r_a10 = L.gate_inp.scale == 1.0f &&
                            metal_router_a10_fits((int) L.gate_inp.type, n_embd_, n_expert_, 1);
     if (use_r_a10 && use_xh_d) {
-        gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_), true);
+        MetalParallelScope par(*this, true);
         if (!metal_router_a10_shgate(L.gate_inp.p, L.gate_inp.type == kTypeBF16, nullptr,
                                      ms_->xh_short, shortcut_, rl_, nullptr, n_embd_, n_expert_, 1, st_)) {
             lin(L.gate_inp, shortcut_, rl_, 1);

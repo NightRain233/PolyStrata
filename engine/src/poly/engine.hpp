@@ -2425,6 +2425,16 @@ protected:
 #if defined(STRATA_GPU_METAL)
     const void* prepare_a10_half_x(const float* x, int ni, int n);
     const void* prepare_a10_b32_half_x(const float* x, int ni, int n);
+    bool in_metal_parallel_scope() const noexcept { return metal_parallel_depth_ > 0; }
+    /// Tracks active gpu::metal::ParallelScope depth on st_ so lazy xh_main writes are forbidden inside concurrent waves.
+    struct MetalParallelScope {
+        Engine& e;
+        bool active = false;
+        explicit MetalParallelScope(Engine& eng, bool on = true);
+        ~MetalParallelScope();
+        MetalParallelScope(const MetalParallelScope&) = delete;
+        MetalParallelScope& operator=(const MetalParallelScope&) = delete;
+    };
 #endif
     /// The layer's ExpertScales for rows of the experts ids[r] (on the card), or none.
     ExpertScales expert_scales(const Layer& L, const int32_t* ids = nullptr) const;
@@ -3689,6 +3699,7 @@ protected:
     const void* a10_held_xh_ = nullptr;
     int64_t a10_held_cols_ = 0;
     int a10_held_n_ = 0;
+    int metal_parallel_depth_ = 0;
 #endif
     size_t mqx_bytes_ = 0;
     int32_t *tab_ = nullptr, *h_tab_ = nullptr;   ///< a layer's row tables, in VRAM and pinned
