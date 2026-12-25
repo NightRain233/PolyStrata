@@ -541,6 +541,135 @@ void test_partial_writing_chunk() {
     std::printf("PASS prefill_slice_test (partial_writing_chunk)\n");
 }
 
+void test_batch_interleave_fair() {
+    const double kNan = std::nan("");
+    const double kInf = HUGE_VAL;
+
+    // 1) Default OFF (interleave_fair = false): exact legacy byte-identical behavior.
+    {
+        PrefillSliceConfig cfg;
+        require(!cfg.interleave_fair, "interleave_fair must default to false (opt-in)");
+        PrefillSliceController ctl(cfg);
+        require(!ctl.interleave_fair_enabled(), "default interleave_fair_enabled() must be false");
+
+        // Legacy allow_no_preempt_piece ignores wall-clock elapsed_no_preempt_ms (token cap 4096 only).
+        require(!ctl.allow_no_preempt_piece(false, 0, 0.0), "legacy req_no_preempt=false -> false");
+        require(ctl.allow_no_preempt_piece(true, 0, 0.0), "legacy no_preempt 0 toks -> true");
+        require(ctl.allow_no_preempt_piece(true, 4095, 9999.0), "legacy no_preempt ignores 9999ms below 4096 toks");
+        require(ctl.allow_no_preempt_piece(true, 4095, kNan), "legacy no_preempt ignores NaN below 4096 toks");
+        require(!ctl.allow_no_preempt_piece(true, 4096, 0.0), "legacy no_preempt stops at 4096 toks");
+
+        // Legacy should_run_between_decode is exact !allow_no_preempt_piece.
+        require(ctl.should_run_between_decode(false, 0, 0.0), "legacy non-no_preempt runs decode");
+        require(!ctl.should_run_between_decode(true, 512, 500.0), "legacy no_preempt suppresses decode <4096 toks");
+        require(ctl.should_run_between_decode(true, 4096, 10.0), "legacy no_preempt runs decode at >=4096 toks");
+
+        // Legacy no_preempt_piece_tokens returns exact 4096 - done_unread regardless of max_rows.
+        require(ctl.no_preempt_piece_tokens(0, 1024) == 4096, "legacy no_preempt_piece_tokens(0, 1024) == 4096");
+        require(ctl.no_preempt_piece_tokens(512, 256) == 3584, "legacy no_preempt_piece_tokens(512, 256) == 3584");
+        require(ctl.no_preempt_piece_tokens(4096, 1024) == 0, "legacy no_preempt_piece_tokens(4096, 1024) == 0");
+        require(ctl.no_preempt_piece_tokens(5000, 1024) == 0, "legacy no_preempt_piece_tokens clamps >4096 to 0");
+
+        // Legacy BYIELD / post-BGEN fairness hooks are strict no-ops.
+        require(!ctl.need_step_before_byield(true, 100.0), "legacy need_step_before_byield always false");
+        require(!ctl.need_step_before_byield(false, 100.0), "legacy need_step_before_byield !writing false");
+        require(!ctl.need_step_before_next_cmd(true, true), "legacy need_step_before_next_cmd always false");
+        require(!ctl.is_heavy_bgen_work(false, 100.0), "legacy is_heavy_bgen_work always false");
+        require(!ctl.is_heavy_bgen_work(true, 100.0), "legacy is_heavy_bgen_work ahead always false");
+    }
+
+    // 2) Opt-in ON (interleave_fair = true): 150ms no_preempt cap + 4096 tok cap, BYIELD step, heavy BGEN step, BCOK exemption.
+    {
+        PrefillSliceConfig cfg;
+        cfg.interleave_fair = true;
+        PrefillSliceController ctl(cfg);
+        require(ctl.interleave_fair_enabled(), "opt-in interleave_fair_enabled() must be true");
+
+        // no_preempt: both 4096-tok cap and 150ms wall-clock cap enforced (whichever hits first), fail-closed on NaN/Inf.
+        require(!ctl.allow_no_preempt_piece(false, 0, 0.0), "fair req_no_preempt=false -> false");
+        require(ctl.allow_no_preempt_piece(true, 0, 0.0), "fair no_preempt 0 toks 0ms -> true");
+        require(ctl.allow_no_preempt_piece(true, 4095, 149.99), "fair no_preempt below both caps -> true");
+        require(!ctl.allow_no_preempt_piece(true, 4096, 10.0), "fair no_preempt stops at 4096-tok cap first");
+        require(!ctl.allow_no_preempt_piece(true, 512, 150.0), "fair no_preempt stops at 150ms wall-clock cap first");
+        require(!ctl.allow_no_preempt_piece(true, 512, 250.0), "fair no_preempt stops above 150ms");
+        require(!ctl.allow_no_preempt_piece(true, 512, kNan), "fair no_preempt fail-closed on NaN");
+        require(!ctl.allow_no_preempt_piece(true, 512, kInf), "fair no_preempt fail-closed on +Inf");
+        require(!ctl.allow_no_preempt_piece(true, 512, -kInf), "fair no_preempt fail-closed on -Inf");
+
+        require(ctl.should_run_between_decode(false, 0, 0.0), "fair non-no_preempt runs decode");
+        require(!ctl.should_run_between_decode(true, 512, 149.9), "fair no_preempt suppresses decode under caps");
+        require(ctl.should_run_between_decode(true, 512, 150.0), "fair no_preempt unblocks decode at 150ms");
+        require(ctl.should_run_between_decode(true, 4096, 10.0), "fair no_preempt unblocks decode at 4096 toks");
+        require(ctl.should_run_between_decode(true, 512, kNan), "fair no_preempt unblocks decode on NaN");
+
+        // Opt-in no_preempt_piece_tokens caps each piece at min(4096 - done_unread, min(max_rows, 512)).
+        require(ctl.no_preempt_piece_tokens(0, 1024) == 512, "fair no_preempt_piece_tokens(0, 1024) == 512");
+        require(ctl.no_preempt_piece_tokens(0, 2048) == 512, "fair no_preempt_piece_tokens(0, 2048) == 512");
+        require(ctl.no_preempt_piece_tokens(0, 256) == 256, "fair no_preempt_piece_tokens(0, 256) == 256");
+        require(ctl.no_preempt_piece_tokens(0, 0) == 1, "fair no_preempt_piece_tokens(0, 0) floors max_rows at 1");
+        require(ctl.no_preempt_piece_tokens(3800, 1024) == 296, "fair no_preempt_piece_tokens(3800, 1024) == 296");
+        require(ctl.no_preempt_piece_tokens(4095, 1024) == 1, "fair no_preempt_piece_tokens(4095, 1024) == 1");
+        require(ctl.no_preempt_piece_tokens(4096, 1024) == 0, "fair no_preempt_piece_tokens(4096, 1024) == 0");
+
+        // Pre-BYIELD guaranteed decode step: >=15ms while writing, false when !writing or <15ms or non-finite.
+        require(!ctl.need_step_before_byield(false, 100.0), "fair BYIELD !writing -> false");
+        require(!ctl.need_step_before_byield(true, 0.0), "fair BYIELD 0ms -> false");
+        require(!ctl.need_step_before_byield(true, 14.99), "fair BYIELD 14.99ms < 15ms -> false");
+        require(ctl.need_step_before_byield(true, 15.0), "fair BYIELD 15.0ms >= 15ms -> true");
+        require(ctl.need_step_before_byield(true, 45.0), "fair BYIELD 45.0ms -> true");
+        require(!ctl.need_step_before_byield(true, -5.0), "fair BYIELD negative ms -> false");
+        require(!ctl.need_step_before_byield(true, kNan), "fair BYIELD NaN -> false");
+        require(!ctl.need_step_before_byield(true, kInf), "fair BYIELD +Inf -> false");
+        require(!ctl.need_step_before_byield(true, -kInf), "fair BYIELD -Inf -> false");
+
+        // Post-heavy-BGEN guaranteed decode step before next command.
+        require(!ctl.need_step_before_next_cmd(false, true), "fair next_cmd !writing -> false");
+        require(!ctl.need_step_before_next_cmd(true, false), "fair next_cmd !heavy -> false");
+        require(!ctl.need_step_before_next_cmd(false, false), "fair next_cmd neither -> false");
+        require(ctl.need_step_before_next_cmd(true, true), "fair next_cmd writing && heavy -> true");
+
+        // is_heavy_bgen_work: >=15ms non-ahead; BCOK follower (ahead=true) ALWAYS exempt!
+        require(!ctl.is_heavy_bgen_work(true, 0.0), "fair ahead=true 0ms -> false");
+        require(!ctl.is_heavy_bgen_work(true, 15.0), "fair ahead=true 15ms -> exempt (false)");
+        require(!ctl.is_heavy_bgen_work(true, 100.0), "fair ahead=true 100ms -> exempt (false)");
+        require(!ctl.is_heavy_bgen_work(true, 5000.0), "fair ahead=true 5000ms -> exempt (false)");
+        require(!ctl.is_heavy_bgen_work(false, 0.0), "fair ahead=false 0ms -> false");
+        require(!ctl.is_heavy_bgen_work(false, 14.99), "fair ahead=false 14.99ms -> false");
+        require(ctl.is_heavy_bgen_work(false, 15.0), "fair ahead=false 15.0ms -> true");
+        require(ctl.is_heavy_bgen_work(false, 120.0), "fair ahead=false 120.0ms -> true");
+        require(!ctl.is_heavy_bgen_work(false, -10.0), "fair ahead=false negative -> false");
+        require(!ctl.is_heavy_bgen_work(false, kNan), "fair ahead=false NaN -> false");
+        require(!ctl.is_heavy_bgen_work(false, kInf), "fair ahead=false +Inf -> false");
+        require(!ctl.is_heavy_bgen_work(false, -kInf), "fair ahead=false -Inf -> false");
+    }
+
+    // 3) Environment parsing round-trip via PrefillSliceConfig::from_env().
+    {
+#if !defined(_WIN32)
+        unsetenv("STRATA_POLY_BATCH_INTERLEAVE_FAIR");
+        require(!PrefillSliceConfig::from_env().interleave_fair,
+                "unset STRATA_POLY_BATCH_INTERLEAVE_FAIR defaults to false");
+        setenv("STRATA_POLY_BATCH_INTERLEAVE_FAIR", "0", 1);
+        require(!PrefillSliceConfig::from_env().interleave_fair,
+                "STRATA_POLY_BATCH_INTERLEAVE_FAIR=0 parses false");
+        setenv("STRATA_POLY_BATCH_INTERLEAVE_FAIR", "false", 1);
+        require(!PrefillSliceConfig::from_env().interleave_fair,
+                "STRATA_POLY_BATCH_INTERLEAVE_FAIR=false parses false");
+        setenv("STRATA_POLY_BATCH_INTERLEAVE_FAIR", "1", 1);
+        require(PrefillSliceConfig::from_env().interleave_fair,
+                "STRATA_POLY_BATCH_INTERLEAVE_FAIR=1 parses true");
+        setenv("STRATA_POLY_BATCH_INTERLEAVE_FAIR", "true", 1);
+        require(PrefillSliceConfig::from_env().interleave_fair,
+                "STRATA_POLY_BATCH_INTERLEAVE_FAIR=true parses true");
+        setenv("STRATA_POLY_BATCH_INTERLEAVE_FAIR", "off", 1);
+        require(!PrefillSliceConfig::from_env().interleave_fair,
+                "STRATA_POLY_BATCH_INTERLEAVE_FAIR=off parses false");
+        unsetenv("STRATA_POLY_BATCH_INTERLEAVE_FAIR");
+#endif
+    }
+    std::printf("PASS prefill_slice_test (batch_interleave_fair)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -554,5 +683,6 @@ int main() {
     test_decode_gap_ms_mode();
     test_align_cache_every_for_max_rows();
     test_partial_writing_chunk();
+    test_batch_interleave_fair();
     return 0;
 }

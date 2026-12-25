@@ -7426,11 +7426,19 @@ int serve(Session& ss) {
     };
     std::vector<CoReq> co_pending;
     size_t co_due = 0;   // the BGENs still to come of the slots the last BCOK named (kCoWaitMs)
+    Clock::time_point last_step_at = Clock::now();
+    bool fair_step_due = false;
+    const auto step_and_stamp = [&](int prefill_seq) -> bool {
+        const bool ok = step(prefill_seq);
+        if (ok) last_step_at = Clock::now();
+        return ok;
+    };
     const bool coalesce_shared_prefix = slots.size() > 1 && ss.flags.coalesce_shared_prefix != 0;
     (void) coalesce_shared_prefix;
     long long ids_n = 0;
     bool text = true, failed = false;
     bool req_co_wait = false, req_no_preempt = false, piece_was_no_preempt = false;
+    double req_no_preempt_ms = 0.0;
     Clock::time_point piece_t0;
     // The first progress callback of generate() starts a new prefill trace segment.
     int64_t resume = 0, pp_prev_at = 0, piece_start_at = 0;
@@ -7448,7 +7456,8 @@ int serve(Session& ss) {
     constexpr int64_t kBatchDenseSoloPieceMax = 512;
     const auto set_prefill_piece = [&](int64_t done_unread = 0) {
         const bool is_writing = writing();
-        const bool allow_no_preempt = req_no_preempt && done_unread < 4096;
+        const bool allow_no_preempt =
+            ss.prefill_slice.allow_no_preempt_piece(req_no_preempt, done_unread, req_no_preempt_ms);
         piece_was_no_preempt = is_writing && allow_no_preempt;
         const bool preempt_writing = is_writing && !allow_no_preempt;
         const bool cached = all_cached_now();
@@ -7456,9 +7465,12 @@ int serve(Session& ss) {
         const bool partial_writing = preempt_writing && ss.prefill_slice.partial_writing_active(cached, is_dense);
         ss.piece_calls = partial_writing
                              ? (int) ss.prefill_slice.partial_piece_calls(engine.max_rows(), kPiece, engine.max_read())
-                             : ((preempt_writing || is_dense) ? 1 : kPiece);
+                             : ((preempt_writing || is_dense ||
+                                 (piece_was_no_preempt && ss.prefill_slice.interleave_fair_enabled()))
+                                    ? 1
+                                    : kPiece);
         int64_t pmax = piece_was_no_preempt
-                           ? (4096 - done_unread)
+                           ? ss.prefill_slice.no_preempt_piece_tokens(done_unread, engine.max_rows())
                            : (partial_writing
                                   ? ss.prefill_slice.partial_writing_tokens(engine.max_rows(), engine.max_read(), kPiece)
                                   : ss.prefill_slice.next_chunk(engine.max_rows(), preempt_writing, cached));
@@ -7524,10 +7536,37 @@ int serve(Session& ss) {
         const int64_t yield_min = ss.prefill_slice.byield_min_remaining(piece_lim, cached);
         if (to >= 0 && to < (int) slots.size() && !slots[(size_t) to].active && (admit < 0 || to == admit) && text &&
             at < ids_n - 1 && ids_n - at >= yield_min) {
+            const double yield_piece_ms = ms_since(piece_t0);
+            if (ss.prefill_slice.need_step_before_byield(writing(), yield_piece_ms)) {
+                const int prefill_seq = ss.kept.cur_gpu_seq();
+                Conversations<Engine>::ScopedProtectGpuSeq protect_prefill(ss.kept, prefill_seq);
+                if (ss.trace_events && at > pp_prev_at) {
+                    trace_prefill_chunk(at, ids_n);
+                    std::fflush(stdout);
+                }
+                if (!step_and_stamp(prefill_seq)) {
+                    failed = true;
+                    throw std::runtime_error("a batch step failed");
+                }
+                if (prefill_seq_lost) {
+                    flush_batch_decode_window(true);
+                    flush_solo_df2_decode_window(true);
+                    prefill_seq_lost = false;
+                    throw std::runtime_error("the BasinKV paged cold pool lost a block of this prompt's sequence");
+                }
+                if (ss.trace_events) {
+                    flush_batch_decode_window(true);
+                    flush_solo_df2_decode_window(true);
+                }
+                ss.maybe_shrink_host_ram(false);
+            }
             gives_to = to;
             return false;
         }
         const double piece_ms = ms_since(piece_t0);
+        if (piece_was_no_preempt && std::isfinite(piece_ms) && piece_ms > 0.0) {
+            req_no_preempt_ms += piece_ms;
+        }
         const int64_t piece_toks = std::max<int64_t>(0, at - piece_start_at) + std::exchange(ss.co_piece_toks, 0);
         const int64_t done_total = std::max<int64_t>(0, at - resume) + ss.co_done_toks;
         if (writing() && !piece_was_no_preempt) {
@@ -7542,7 +7581,8 @@ int serve(Session& ss) {
                                           : ss.prefill_slice.next_chunk(engine.max_rows(), writing(), cached);
         const int prefill_seq = ss.kept.cur_gpu_seq();
         Conversations<Engine>::ScopedProtectGpuSeq protect_prefill(ss.kept, prefill_seq);
-        while (writing() && (!req_no_preempt || done_total >= 4096) &&
+        while (writing() &&
+               ss.prefill_slice.should_run_between_decode(req_no_preempt, done_total, req_no_preempt_ms) &&
                ss.prefill_slice.decode_burst_continue(burst_steps, ms_since(t0), piece_ms, cached, writing_chunk,
                                                       last_step_ms)) {
             if (burst_steps > 0) drain_bstop_active();
@@ -7555,7 +7595,7 @@ int serve(Session& ss) {
                 traced_between = true;
             }
             const Clock::time_point step_t0 = Clock::now();
-            if (!step(prefill_seq)) {
+            if (!step_and_stamp(prefill_seq)) {
                 failed = true;
                 throw std::runtime_error("a batch step failed");
             }
@@ -7692,6 +7732,7 @@ int serve(Session& ss) {
     for (;;) {
         std::string line;
         if (!writing()) {
+            fair_step_due = false;
             if (!lines.pop_for(line, 250.0)) {
                 reclaim_stale_bcok_slots();
                 ss.drain_completed_prefix_saves();
@@ -7702,10 +7743,16 @@ int serve(Session& ss) {
                 }
                 continue;
             }
+        } else if (ss.prefill_slice.need_step_before_next_cmd(true, fair_step_due)) {
+            fair_step_due = false;
+            drain_bstop_active();
+            if (!step_and_stamp(/*prefill_seq=*/-1)) return 1;
+            ss.maybe_shrink_host_ram(false);
+            continue;
         } else if (!lines.try_pop(line) && !(co_due > 0 && lines.pop_for(line, kCoWaitMs))) {
             co_due = 0;   // (they stopped coming: the slots go on)
             reclaim_stale_bcok_slots();
-            if (!step(/*prefill_seq=*/-1)) return 1;
+            if (!step_and_stamp(/*prefill_seq=*/-1)) return 1;
             ss.maybe_shrink_host_ram(false);
             continue;
         }
@@ -8486,6 +8533,13 @@ int serve(Session& ss) {
         if (admit >= 0 && !ahead && ss.kept.multi_gpu_enabled() && slots[(size_t) admit].seq >= 0) {
             end_slot((size_t) admit);
         }
+        const bool was_bgen = admit >= 0;
+        const bool was_writing_at_bgen_start = was_bgen && writing();
+        const auto note_bgen_fair_step = [&]() {
+            if (was_bgen && was_writing_at_bgen_start && writing()) {
+                fair_step_due = ss.prefill_slice.is_heavy_bgen_work(ahead, ms_since(last_step_at));
+            }
+        };
         int64_t resumed_yielded_unread = 0;
         size_t yielded_slot = slots.size();
         bool retried_paged_gen = false;
@@ -8850,6 +8904,7 @@ int serve(Session& ss) {
                                  had, engine.cached_experts(), engine.cached_gib(), (long long) engine.vram_free_mib());
                 }
                 maybe_emit_cache();
+                req_no_preempt_ms = 0.0;
                 set_prefill_piece(0);
                 piece_start_at = 0;
                 piece_t0 = Clock::now();
@@ -8975,6 +9030,7 @@ int serve(Session& ss) {
                     pictures.release_views();
                     std::printf("ERR ephemeral_would_evict\n");
                     std::fflush(stdout);
+                    note_bgen_fair_step();
                     continue;
                 }
                 if (r.image_cache_miss_idx >= 0) {
@@ -8983,6 +9039,7 @@ int serve(Session& ss) {
                     admit = -1;
                     std::printf("ERR IMAGE_CACHE_MISS %lld\n", (long long) r.image_cache_miss_idx);
                     std::fflush(stdout);
+                    note_bgen_fair_step();
                     continue;
                 }
                 if (r.deferred_first_token) {
@@ -9321,6 +9378,7 @@ int serve(Session& ss) {
                 if (is_fatal_gpu_exception(ce)) exit_poly_fatal_gpu(ce.what());
             }
             ss.kept.release();
+            note_bgen_fair_step();
             continue;
         } catch (const std::exception& e) {
             if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
@@ -9348,6 +9406,7 @@ int serve(Session& ss) {
                 }
                 std::printf("ERR %s\n", e.what());
                 std::fflush(stdout);
+                note_bgen_fair_step();
                 continue;
             }
             const int cur_seq = ss.kept.cur_gpu_seq();
@@ -9400,6 +9459,7 @@ int serve(Session& ss) {
             }
             std::printf("ERR %s\n", e.what());
             std::fflush(stdout);
+            note_bgen_fair_step();
             continue;
         }
         // STRATA_REQUEST_LINES=1: one stdout line per finished request, like Strata's own engine (the same summary, to
@@ -9683,6 +9743,9 @@ int serve(Session& ss) {
             if (req_co_wait) co_due = std::max<size_t>(co_due, 1);
             std::printf("BADM %d %d\n", admit, badm_goes_on ? 1 : 0);
             std::fflush(stdout);
+            if (!was_writing_at_bgen_start && badm_goes_on) {
+                last_step_at = Clock::now();
+            }
             admit = -1;
             drain_bstop_active();   // a BSTOP that came while it was admitted stops it now (or is dropped)
         }
@@ -9695,6 +9758,7 @@ int serve(Session& ss) {
                 std::fprintf(stderr, "strata-poly: shared prefix cache: deferred capture skipped (%s)\n", e.what());
             }
         }
+        note_bgen_fair_step();
         if (ms_since(saved) >= kProfileSaveMs) {
             try {
                 engine.save_profile();

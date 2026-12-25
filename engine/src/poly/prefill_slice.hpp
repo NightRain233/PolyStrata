@@ -46,6 +46,7 @@ struct PrefillSliceConfig {
     double batch_decode_cap_ms = 40.0;      // STRATA_POLY_BATCH_DECODE_CAP_MS (cap inside between() when chunk > 512)
     double decode_gap_ms = 0.0;             // STRATA_POLY_PREFILL_DECODE_GAP_MS (0=off; >0 clamped [20, 10000])
     int64_t partial_writing_chunk = 0;      // STRATA_POLY_PARTIAL_WRITING_CHUNK (0=off; >0 clamped [1024, 8192] mult of 64)
+    bool interleave_fair = false;           // STRATA_POLY_BATCH_INTERLEAVE_FAIR=1 (default 0: opt-in)
     bool auto_large_writing_chunk = false;  // Apple10 STRATA_METAL_PREFILL_A10=1 auto writing chunk (up to 2048)
 
     static int64_t round_down_64(int64_t v) { return (v / 64) * 64; }
@@ -118,6 +119,7 @@ struct PrefillSliceConfig {
             const long long x = std::strtoll(v, &end, 10);
             if (end != v && x > 0) c.partial_writing_chunk = clamp_chunk_64(x, 1024, 8192);
         }
+        c.interleave_fair = env_truthy("STRATA_POLY_BATCH_INTERLEAVE_FAIR", false);
 #if defined(STRATA_GPU_METAL)
         c.auto_large_writing_chunk = metal_detail::metal_prefill_a10_enabled();
 #endif
@@ -131,6 +133,9 @@ public:
     static constexpr int64_t kAutoA10WritingChunk = 2048;
     static constexpr int64_t kMinPartialWritingChunk = 1024;
     static constexpr int64_t kMaxPartialWritingChunk = 8192;
+    static constexpr double kFairWorkThresholdMs = 15.0;
+    static constexpr double kFairNoPreemptMaxMs = 150.0;
+    static constexpr int64_t kFairNoPreemptMaxToks = 4096;
 
     explicit PrefillSliceController(PrefillSliceConfig cfg = {}) : cfg_(cfg) {
         cfg_.min_chunk = PrefillSliceConfig::clamp_chunk_64(cfg_.min_chunk, 64, 512);
@@ -346,6 +351,58 @@ public:
         }
         if (steps_done == 0) return true;
         return elapsed_ms + pad < decode_budget_ms(piece_ms, all_cached);
+    }
+
+    bool interleave_fair_enabled() const noexcept { return cfg_.interleave_fair; }
+
+    // Whether a no_preempt prefill request may keep skipping between-piece decode preemption.
+    // Default (interleave_fair=false): legacy 4096-token cap only.
+    // Opt-in (interleave_fair=true): also enforces a 150 ms wall-clock prefill cap (fail-closed on non-finite).
+    bool allow_no_preempt_piece(bool req_no_preempt, int64_t done_unread,
+                                double elapsed_no_preempt_ms) const noexcept {
+        if (!cfg_.interleave_fair) {
+            return req_no_preempt && done_unread < kFairNoPreemptMaxToks;
+        }
+        return req_no_preempt && done_unread < kFairNoPreemptMaxToks &&
+               std::isfinite(elapsed_no_preempt_ms) && elapsed_no_preempt_ms < kFairNoPreemptMaxMs;
+    }
+
+    // Whether between() should run decode steps for active slots on this chunk boundary.
+    bool should_run_between_decode(bool req_no_preempt, int64_t done_total,
+                                   double elapsed_no_preempt_ms) const noexcept {
+        return !allow_no_preempt_piece(req_no_preempt, done_total, elapsed_no_preempt_ms);
+    }
+
+    // Max tokens per prefill piece while a no_preempt request is active alongside decoding slots.
+    // Default (interleave_fair=false): legacy 4096 - done_unread in one span.
+    // Opt-in (interleave_fair=true): slice at <= min(max_rows, 512) so between() checks the
+    // 150 ms wall-clock budget mid-prompt rather than after up to 4096 tokens finish.
+    int64_t no_preempt_piece_tokens(int64_t done_unread, int64_t max_rows) const noexcept {
+        const int64_t rem = std::max<int64_t>(0, kFairNoPreemptMaxToks - done_unread);
+        if (!cfg_.interleave_fair) return rem;
+        const int64_t cap = std::min<int64_t>(std::max<int64_t>(1, max_rows), kLegacyWritingChunk);
+        return std::min<int64_t>(rem, cap);
+    }
+
+    // Whether between() should execute one guaranteed decode step before honoring BYIELD so active
+    // decode slots do not stall across repeated prefill yields.
+    bool need_step_before_byield(bool is_writing, double piece_ms) const noexcept {
+        if (!cfg_.interleave_fair) return false;
+        return is_writing && std::isfinite(piece_ms) && piece_ms >= kFairWorkThresholdMs;
+    }
+
+    // Whether the main loop should execute one guaranteed decode step before popping the next queued
+    // command or waiting co_due after heavy non-ahead BGEN work.
+    bool need_step_before_next_cmd(bool is_writing, bool prev_bgen_had_heavy_work) const noexcept {
+        if (!cfg_.interleave_fair) return false;
+        return is_writing && prev_bgen_had_heavy_work;
+    }
+
+    // Classifies whether a completed BGEN performed heavy work while active decode slots waited.
+    // BCOK pre-read follower handoffs (ahead=true) are always exempt so wave coalescing stays zero-delay.
+    bool is_heavy_bgen_work(bool ahead, double bgen_gpu_ms) const noexcept {
+        return cfg_.interleave_fair && !ahead && std::isfinite(bgen_gpu_ms) &&
+               bgen_gpu_ms >= kFairWorkThresholdMs;
     }
 
     int64_t byield_min_remaining(int64_t piece_lim, bool all_cached) const {

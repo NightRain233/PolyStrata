@@ -7140,10 +7140,41 @@ class StrataEngine:
                         if co_confirmed:
                             self.slot_cv.notify_all()
                         other_slot_busy = any(b != slot and v for b, v in enumerate(self.slot_busy))
-                        held_snap = [h for b, h in enumerate(self.slot_held) if b != slot and h]
+                        cur_epoch = self.__dict__.get("_slot_hint_epoch", 0)
+                        held_ep = self.__dict__.get("_slot_held_epoch")
+                        held_snap = []
+                        for b, h in enumerate(self.slot_held):
+                            if b == slot or not h:
+                                continue
+                            ep = held_ep[b] if (held_ep is not None and b < len(held_ep)) else None
+                            if ep is not None:
+                                if ep != cur_epoch:
+                                    continue
+                            elif cur_epoch != 0:
+                                continue
+                            held_snap.append(h)
                         active_prompts = self.__dict__.get("slot_active_prompt")
+                        active_ep = self.__dict__.get("_slot_active_epoch")
                         if active_prompts is not None:
-                            held_snap.extend(p for b, p in enumerate(active_prompts) if b != slot and p)
+                            slot_live = self.__dict__.get("slot_live")
+                            for b, p in enumerate(active_prompts):
+                                if b == slot or not p:
+                                    continue
+                                # Fail-closed: only trust slot_active_prompt once prefill finished (first_token set).
+                                if not (
+                                    slot_live is not None
+                                    and b < len(slot_live)
+                                    and isinstance(slot_live[b], dict)
+                                    and slot_live[b].get("first_token") is not None
+                                ):
+                                    continue
+                                ep = active_ep[b] if (active_ep is not None and b < len(active_ep)) else None
+                                if ep is not None:
+                                    if ep != cur_epoch:
+                                        continue
+                                elif cur_epoch != 0:
+                                    continue
+                                held_snap.append(p)
                     if self._co_n() > 1 and not embeddings and not out and not co_confirmed:
                         self._coalesce(cancel, prompt, skip_wait=already_waited_co)
                     already_waited_co = False
