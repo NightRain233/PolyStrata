@@ -49506,6 +49506,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_CUDA_MOE_IQ3S_TC",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/moe_iq3s_tc.cu",
+     "line": 64,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "1/true/on: CUDA SM80+ opt-in 0-ULP IQ3_S SWAR + mma.sync.m16n8k32 INT8 Tensor Core fused MoE prefill kernels (independent run_gu / run_dn for cached by_at path; default OFF; always inactive on HIP/Metal/SYCL/<sm_80; engine/src/poly/moe_iq3s_tc.cu)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_CUDA_MOE_Q3_OPT",
    "backends": [
     "cuda"
