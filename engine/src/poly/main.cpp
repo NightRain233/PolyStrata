@@ -1580,8 +1580,8 @@ struct Session {
                 if (on_cache_change && *on_cache_change) (*on_cache_change)();
             }
         };
-        const bool fuse_last = fuse_last_token_on && !decision && !prefill_only && !defer_first_token &&
-                               !pictures_any && co_read.empty() && engine.can_read_with_logits();
+        const bool fuse_last_eligible =
+            fuse_last_token_on && !decision && !prefill_only && !defer_first_token && !pictures_any && co_read.empty();
         bool fused_last_done = false;
         const bool chunk_co = bco_chunk_enabled() && between != nullptr && !co_read.empty() &&
                               !engine.batch_df2_active() && !engine.supports_batch_df2() && !engine.basinkv_paged();
@@ -1676,6 +1676,7 @@ struct Session {
                 r.finish = "cancel";
                 break;
             }
+            const bool fuse_last = fuse_last_eligible && engine.can_read_with_logits();
             const bool last = !fuse_last && (i == n - 1);
             const int64_t end_target = fuse_last ? n : (n - 1);
             const int64_t most =

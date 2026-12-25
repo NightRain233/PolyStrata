@@ -31,6 +31,16 @@ constexpr bool cuda_moe_agg_flag_on(const char* v) noexcept {
     return v != nullptr && v[0] == '1' && v[1] == '\0';
 }
 
+/// True iff CUDA/HIP token-aggregated MoE prefill (STRATA_POLY_CUDA_MOE_AGG=1) should run for a
+/// read() call. Only partial-cache (!all_cached) models benefit from cross-pack cold-expert upload
+/// amortization; when all experts are already resident in VRAM (all_cached == true), bypassing
+/// cuda_agg avoids multi-window host-residual PCIe traffic, prevents cuda_agg_take() from evicting
+/// resident experts on tight-VRAM GPUs, and preserves all_cached() fast paths
+/// (can_read_with_logits() and in-pass trailing mark merge).
+constexpr bool cuda_agg_should_use_for_residency(bool cuda_moe_agg_enabled, bool all_cached) noexcept {
+    return cuda_moe_agg_enabled && !all_cached;
+}
+
 namespace detail {
 
 constexpr char cuda_agg_ascii_lower(char c) noexcept {
