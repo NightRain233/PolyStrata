@@ -185,6 +185,47 @@ void verify_q8_1_dequant(const std::vector<Q81Host>& q8, const std::vector<float
 }
 
 void test_default_off() {
+    static_assert(!q4_gr_planes_mma_use_for_rows(0, 64, false, false), "n=0 -> false");
+    static_assert(!q4_gr_planes_mma_use_for_rows(-1, 64, true, false), "n<0 -> false");
+    static_assert(!q4_gr_planes_mma_use_for_rows(1, 0, true, false), "cap=0 -> false");
+    static_assert(!q4_gr_planes_mma_use_for_rows(1, -8, false, true), "cap<0 -> false");
+    static_assert(q4_gr_planes_mma_use_for_rows(1, 64, false, true), "n=1 <= cap -> true");
+    static_assert(q4_gr_planes_mma_use_for_rows(8, 64, false, true), "n=8 <= cap -> true");
+    static_assert(q4_gr_planes_mma_use_for_rows(16, 64, true, true), "n=16 <= cap -> true");
+    static_assert(q4_gr_planes_mma_use_for_rows(32, 64, false, false), "n=32 <= cap -> true");
+    static_assert(q4_gr_planes_mma_use_for_rows(64, 64, false, true), "n=64 == cap -> true");
+    static_assert(!q4_gr_planes_mma_use_for_rows(65, 64, false, true), "n=65 eager dense_tc -> false");
+    static_assert(!q4_gr_planes_mma_use_for_rows(128, 64, false, true), "n=128 eager dense_tc -> false");
+    static_assert(!q4_gr_planes_mma_use_for_rows(1024, 64, false, true), "n=1024 eager dense_tc -> false");
+    static_assert(q4_gr_planes_mma_use_for_rows(65, 64, true, true), "n=65 recording -> true");
+    static_assert(q4_gr_planes_mma_use_for_rows(128, 64, true, true), "n=128 recording -> true");
+    static_assert(q4_gr_planes_mma_use_for_rows(1024, 64, true, true), "n=1024 recording -> true");
+    static_assert(q4_gr_planes_mma_use_for_rows(65, 64, false, false), "n=65 !dense_tc -> true");
+    static_assert(q4_gr_planes_mma_use_for_rows(128, 64, false, false), "n=128 !dense_tc -> true");
+    static_assert(q4_gr_planes_mma_use_for_rows(1024, 64, false, false), "n=1024 !dense_tc -> true");
+    static_assert(q4_gr_planes_mma_use_for_rows(1024, 64, true, false), "n=1024 recording !dense_tc -> true");
+
+    auto check_use = [](int n, int cap, bool recording, bool dense_tc_ok, bool expected) {
+        if (q4_gr_planes_mma_use_for_rows(n, cap, recording, dense_tc_ok) != expected) {
+            std::fprintf(stderr, "FAIL: q4_gr_planes_mma_use_for_rows(n=%d, cap=%d, rec=%d, dtc=%d) != %d\n",
+                         n, cap, (int) recording, (int) dense_tc_ok, (int) expected);
+            std::exit(1);
+        }
+    };
+    for (int rec = 0; rec < 2; ++rec) {
+        for (int dtc = 0; dtc < 2; ++dtc) {
+            for (int n : {-1, 0}) check_use(n, 64, rec != 0, dtc != 0, false);
+            for (int cap : {-1, 0}) check_use(1, cap, rec != 0, dtc != 0, false);
+            for (int n : {1, 8, 16, 32, 64}) check_use(n, 64, rec != 0, dtc != 0, true);
+        }
+    }
+    for (int n : {65, 128, 1024}) {
+        check_use(n, 64, false, true, false);
+        check_use(n, 64, true, true, true);
+        check_use(n, 64, false, false, true);
+        check_use(n, 64, true, false, true);
+    }
+
     if (std::getenv("STRATA_POLY_CUDA_GR_PLANES_MMA") == nullptr) {
         if (q4_gr_planes_mma_enabled()) {
             std::fprintf(stderr, "FAIL: q4_gr_planes_mma_enabled() must be false when env is unset\n");
