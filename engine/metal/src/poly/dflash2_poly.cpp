@@ -16,6 +16,7 @@
 #include "temp_mmap_buf.hpp"
 
 #include "hw_topo.hpp"
+#include "a10_16g_policy.hpp"
 #include "launch.hpp"
 #include "poly_prof.hpp"
 #include "quantized.hpp"
@@ -7010,7 +7011,10 @@ bool DFlash2Drafter::bind_head(const void* head_w_dev, uint32_t head_type, int64
         const bool want_tile_q6k_n8_env = df2_head_tile_q6k_n8_enabled();
         const bool want_compact =
             is_f32_bf16 ||
-            (is_compact_quant && (compact_env >= 0 ? (compact_env != 0) : (dense_a10_on || want_tile_q6k_n8_env)));
+            (is_compact_quant &&
+             metal_detail::df2_compact_head_policy(compact_env, dense_a10_on, want_tile_q6k_n8_env,
+                                                   metal_detail::metal_autotune_enabled(),
+                                                   metal_detail::hw_topo()));
 
         if (!want_compact) {
             // Legacy zero-copy indexed head via mmvq_rows_indexed() (0 extra VRAM on non-Apple10 by default).

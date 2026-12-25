@@ -24678,7 +24678,7 @@
    "last_date": "2026-12-22",
    "status": "opt-in",
    "owner": "metal/poly",
-   "note": "Opt-in compact gathered LM head for DFlash2 drafter (=1 enables, =0 disables; default off unless STRATA_METAL_DENSE_A10=1 or STRATA_METAL_DF2_HEAD_TILE_Q6K_N8=1).",
+   "note": "Opt-in compact gathered LM head for DFlash2 drafter (=1 enables, =0 disables; default off unless STRATA_METAL_DENSE_A10=1 or STRATA_METAL_DF2_HEAD_TILE_Q6K_N8=1; Apple10 8-core <= 18 GiB streaming tier defaults off under STRATA_METAL_AUTOTUNE unless explicitly set or STRATA_METAL_DF2_HEAD_TILE_Q6K_N8=1).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -32849,6 +32849,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_ROUTER_FLUSH",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 2300,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "metal/engine",
+   "note": "Default OFF (0); set =1 on Metal to submit the command buffer right after recording the router event so event_synchronize wakes when attention/router complete while moe_shared runs concurrently with CPU experts.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_ROUTE_DESC_V3",
    "backends": [
     "metal"
@@ -32970,7 +33003,7 @@
    "last_date": "2026-12-25",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Shrink Metal prompt scratch_ from prompt-batch rows to 31 decode rows at end_read() (free-then-alloc inside reclaim window) and safely regrow on >=32-row prompts with proactive cache trim and OOM rollback. Default ON on verified Apple9 tiers (apple9-m4-16g, apple9-m3-24g) when STRATA_METAL_AUTOTUNE is enabled; default OFF on Apple10 and unmeasured Apple9/older tiers; =0 disables, =1 forces.",
+   "note": "Shrink Metal prompt scratch_ from prompt-batch rows to 31 decode rows at end_read() (free-then-alloc inside reclaim window) and safely regrow on >=32-row prompts with proactive cache trim and OOM rollback. Default ON on verified Apple9 tiers (apple9-m4-16g, apple9-m3-24g) and Apple10 8-core <= 18 GiB streaming tier when STRATA_METAL_AUTOTUNE is enabled; default OFF on other Apple10 and unmeasured Apple9/older tiers; =0 disables, =1 forces.",
    "retire_after": "",
    "retired_in": ""
   },
