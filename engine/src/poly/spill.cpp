@@ -204,9 +204,21 @@ void bring_in(const uint8_t* p, size_t n) {
 
 Spill::Spill(size_t bytes) : n_(bytes) { heap_ = new (std::nothrow) uint8_t[bytes]; }
 
+Spill::Spill(uint8_t* external_ptr, size_t bytes, std::function<void(uint8_t*, size_t)> deleter)
+    : n_(bytes),
+      externally_owned_(true),
+      deleter_(std::move(deleter)),
+      heap_(external_ptr),
+      pinned_ram_(true) {}
+
 // The file and its mapping go on the writer's thread: the close lets go of the file's pages and its disk blocks, which
 // a request on its way in need not wait for.
 Spill::~Spill() {
+    if (externally_owned_) {
+        if (deleter_ && heap_) deleter_(heap_, n_);
+        heap_ = nullptr;
+        return;
+    }
     delete[] heap_;
     if (file_ == -1) return;
     writer().add([view = view_, n = n_, mapping = mapping_, file = file_] {
@@ -233,7 +245,7 @@ uint8_t* Spill::data() const {
 
 void Spill::release() const {
     std::lock_guard<std::mutex> l(m_);
-    if (pinned_ram_) return;
+    if (pinned_ram_ || externally_owned_) return;
     const bool used = used_;
     used_ = false;
     if (readers_ > 0) {
@@ -274,7 +286,7 @@ const uint8_t* Spill::pin_read() const {
 void Spill::unpin_read() const {
     std::lock_guard<std::mutex> l(m_);
     if (readers_ > 0) --readers_;
-    if (readers_ == 0 && !used_ && !pinned_ram_) {
+    if (readers_ == 0 && !used_ && !pinned_ram_ && !externally_owned_) {
         if (heap_ && filed_) {
             delete[] heap_;
             heap_ = nullptr;
@@ -305,6 +317,7 @@ bool Spill::pin_ram() const {
 
 void Spill::unpin_ram() const {
     std::lock_guard<std::mutex> l(m_);
+    if (externally_owned_) return;
     pinned_ram_ = false;
 }
 
@@ -322,6 +335,7 @@ bool Spill::has_heap() const {
 // cannot be made or written leaves it in the heap, and it is not tried again.
 // STRATA_NO_SPILL keeps every blob on the heap instead (parking still works; RAM use grows accordingly).
 void Spill::write() const {
+    if (externally_owned_) return;
     if (const char* v = std::getenv("STRATA_NO_SPILL")) {
         const int n = std::atoi(v);
         if (n != 0) return;

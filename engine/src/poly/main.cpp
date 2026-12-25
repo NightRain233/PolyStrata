@@ -1620,6 +1620,7 @@ struct Session {
             pr.gdn_restore_ms = rt.gdn_restore_ms;
             pr.copy_seq_ms = pre_copy_seq_ms;
             pr.kv_trim_ms = kv_trim_ms;
+            pr.park_ms = rt.park_ms;
             if (trace_meta) pr.req_id = trace_meta->req_id;
             std::printf("TTRACE %s\n", strata::poly::format_pin_restore_json(pr, unix_ms_now()).c_str());
             std::fflush(stdout);

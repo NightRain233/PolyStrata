@@ -243,6 +243,20 @@ struct HasReleaseKv : std::false_type {};
 
 template<class T>
 struct HasReleaseKv<T, std::void_t<decltype(std::declval<T&>().release_kv())>> : std::true_type {};
+
+/// Engines supporting opt-in CUDA flat pinned park/restore buffers (STRATA_POLY_CUDA_PINNED_PARK=1).
+template<class T, class = void>
+struct HasPinnedParkApi : std::false_type {};
+
+template<class T>
+struct HasPinnedParkApi<T, std::void_t<
+    decltype(std::declval<const T&>().pinned_park_flat_bytes(int64_t{}, int64_t{})),
+    decltype(std::declval<T&>().alloc_pinned_park_buffer(size_t{})),
+    decltype(std::declval<T&>().save_rows_flat_pinned(int64_t{}, int64_t{}, static_cast<uint8_t*>(nullptr))),
+    decltype(std::declval<T&>().load_rows_flat_pinned(static_cast<const uint8_t*>(nullptr),
+                                                      int64_t{}, int64_t{}, int64_t{}, int64_t{})),
+    decltype(std::declval<T&>().set_pinned_park_budget_mib(int64_t{}))
+>> : std::true_type {};
 }  // namespace detail
 
 enum class Restored {
@@ -338,10 +352,14 @@ public:
         double branch_ms = 0.0;
         double cut_ms = 0.0;
         double gdn_restore_ms = 0.0;
+        double park_ms = 0.0;
         bool kv_cow_hit = false;
     };
 
     Conversations(E& engine, CacheOptions o) : e_(engine), o_(std::move(o)) {
+        if constexpr (detail::HasPinnedParkApi<E>::value) {
+            e_.set_pinned_park_budget_mib(o_.park_mib);
+        }
         if constexpr (detail::HasMultiSeqApi<E>::value) {
             const int nseq = e_.sequences();
             max_gpu_seqs_ = nseq > 1 ? nseq : 1;
@@ -484,6 +502,7 @@ public:
         };
         const int64_t n = (int64_t) ids.size();
         last_trace_ = ResumeTrace{};
+        ScopedValueGuard resume_timer_guard(in_resume_, true);
         resumed_logits_.reset();
         turn_ = -1;
         prefix_ = -1;
@@ -1571,7 +1590,8 @@ public:
                     if (p.kv_cow_id == 0 || next.kv_cow_id != 0) {
                         for (const Rows& r : p.rows) {
                             if (r.first >= best_end) break;
-                            next.rows.push_back({r.blob, r.first, r.count, std::min(r.keep, best_end - r.first)});
+                            next.rows.push_back({r.blob, r.first, r.count, std::min(r.keep, best_end - r.first),
+                                                 r.flat_pinned});
                         }
                     }
                 }
@@ -1812,7 +1832,7 @@ public:
             while (r_idx < s.rows.size() && s.rows[r_idx].first < first) ++r_idx;
             if (r_idx < s.rows.size()) {
                 const Rows& r = s.rows[r_idx];
-                if (r.blob && r.first == first && r.count == piece_m && r.keep == piece_m &&
+                if (r.blob && !r.flat_pinned && r.first == first && r.count == piece_m && r.keep == piece_m &&
                     r.blob->bytes() == bytes) {
                     matched[pi] = r.blob;
                     ++matched_count;
@@ -2384,7 +2404,8 @@ public:
         in.prompt = at;
         for (const Checkpoint* m : marks) in.marks.push_back(*m);
         for (const Rows& r : s.rows)
-            if (r.first < at && r.blob) in.rows.push_back({r.blob, r.first, r.count, std::min(r.keep, at - r.first)});
+            if (r.first < at && r.blob)
+                in.rows.push_back({r.blob, r.first, r.count, std::min(r.keep, at - r.first), r.flat_pinned});
         if (s.kv_cow_id != 0 && cow2_has(s.kv_cow_id)) {
             if (!cow2_retain(s.kv_cow_id)) return Restored::memory;
             in.kv_cow_id = s.kv_cow_id;
@@ -4067,9 +4088,12 @@ private:
         BlobPtr logits;               // optional saved next-token FP32 logits [n_vocab] at `pos` (Host RAM/Spill)
     };
     // The blob holds `count` rows from row `first`; the first `keep` of them are this conversation's.
+    // When `flat_pinned` is true, `blob` holds the CUDA flat pinned park layout (must restore via
+    // `load_rows_flat_pinned` and must never be raw-copied into `.bin` or compacted by `build_compacted_rows`).
     struct Rows {
         BlobPtr blob;
         int64_t first, count, keep;
+        bool flat_pinned = false;
     };
     struct Slot {
         std::vector<int32_t> seq;
@@ -4420,7 +4444,7 @@ private:
                 if (save_from >= at) break;
                 if (!r.blob || r.keep <= 0 || r.first != save_from) break;
                 const int64_t want = std::min(r.keep, at - r.first);
-                shared_rows.push_back({r.blob, r.first, r.count, want});
+                shared_rows.push_back({r.blob, r.first, r.count, want, r.flat_pinned});
                 save_from += want;
             }
         }
@@ -5496,11 +5520,11 @@ private:
                 if (stateless_kv() && want < r.count) {
                     inherit_rows = false;
                 } else {
-                    c.rows.push_back({r.blob, r.first, r.count, want});
+                    c.rows.push_back({r.blob, r.first, r.count, want, r.flat_pinned});
                 }
             }
             const int64_t a = std::max(r.first, have), b = std::min(r.first + r.keep, at);
-            if (a < b) e_.load_rows(r.blob->data(), r.first, r.count, a, b - a);
+            if (a < b) load_row_slice(r, a, b - a);
         }
         timed_load_state(state_ptr_for_load(p, at), at);
         while (c.marks.size() > (size_t) std::max(o_.checkpoints, 0)) c.marks.erase(c.marks.begin());
@@ -6011,7 +6035,7 @@ private:
         int64_t covered = 0;
         uint64_t total_row_count = 0;
         for (const Rows& r : s.rows) {
-            if (!r.blob || r.first != covered || r.keep <= 0 || r.count < r.keep) return false;
+            if (!r.blob || r.flat_pinned || r.first != covered || r.keep <= 0 || r.count < r.keep) return false;
             if (r.blob->bytes() < (size_t) r.count * row) return false;
             covered += r.keep;
             total_row_count += (uint64_t) r.count;
@@ -6079,16 +6103,27 @@ private:
 
         std::vector<ConvRowSegDesc> segs;
         uint64_t total_row_count = 0;
+        const int64_t per = std::max<int64_t>((int64_t) ((size_t(16) << 20) / std::max<size_t>(row, 1)), 1);
         if (row > 0) {
             int64_t covered = 0;
             for (const Rows& r : s.rows) {
                 if (!r.blob || r.first != covered || r.keep <= 0 || r.count < r.keep) return false;
-                segs.push_back({r.first, r.count, r.keep});
+                if (r.flat_pinned) {
+                    if constexpr (requires(const E& e) { e.pos(); }) {
+                        if (e_.pos() < r.first + r.keep) return false;
+                    }
+                    for (int64_t f = r.first; f < r.first + r.keep; f += per) {
+                        const int64_t m = std::min(per, r.first + r.keep - f);
+                        segs.push_back({f, m, m});
+                        total_row_count += (uint64_t) m;
+                    }
+                } else {
+                    segs.push_back({r.first, r.count, r.keep});
+                    total_row_count += (uint64_t) r.count;
+                }
                 covered += r.keep;
-                total_row_count += (uint64_t) r.count;
             }
             if (covered != from) return false;
-            const int64_t per = std::max<int64_t>((int64_t) ((size_t(16) << 20) / std::max<size_t>(row, 1)), 1);
             for (int64_t f = from; f < end; f += per) {
                 const int64_t m = std::min(per, end - f);
                 segs.push_back({f, m, m});
@@ -6118,20 +6153,28 @@ private:
             for (const ConvRowSegDesc& d : segs)
                 if (!put(&d, sizeof(d))) return false;
             if (row > 0) {
-                for (const Rows& r : s.rows) {
-                    const uint8_t* ptr = r.blob->data();
-                    if (!ptr || !put(ptr, (size_t) r.count * row)) return false;
-                }
-                if (from < end) {
-                    const int64_t per = std::max<int64_t>((int64_t) ((size_t(16) << 20) / std::max<size_t>(row, 1)), 1);
-                    const std::unique_ptr<uint8_t[]> buf(new (std::nothrow) uint8_t[(size_t) per * row]);
-                    if (!buf) return false;
-                    for (int64_t f = from; f < end; f += per) {
-                        const int64_t m = std::min(per, end - f);
+                std::unique_ptr<uint8_t[]> buf;
+                const auto stream_live = [&](int64_t a, int64_t b) -> bool {
+                    if (!buf) {
+                        buf.reset(new (std::nothrow) uint8_t[(size_t) per * row]);
+                        if (!buf) return false;
+                    }
+                    for (int64_t f = a; f < b; f += per) {
+                        const int64_t m = std::min(per, b - f);
                         e_.save_rows(f, m, buf.get());
                         if (!put(buf.get(), (size_t) m * row)) return false;
                     }
+                    return true;
+                };
+                for (const Rows& r : s.rows) {
+                    if (r.flat_pinned) {
+                        if (!stream_live(r.first, r.first + r.keep)) return false;
+                    } else {
+                        const uint8_t* ptr = r.blob->data();
+                        if (!ptr || !put(ptr, (size_t) r.count * row)) return false;
+                    }
                 }
+                if (from < end && !stream_live(from, end)) return false;
             }
             return true;
         };
@@ -6197,16 +6240,27 @@ private:
 
         std::vector<ConvRowSegDesc> segs;
         uint64_t total_row_count = 0;
+        const int64_t per = std::max<int64_t>((int64_t) ((size_t(16) << 20) / std::max<size_t>(row, 1)), 1);
         if (row > 0) {
             int64_t covered = 0;
             for (const Rows& r : s.rows) {
                 if (!r.blob || r.first != covered || r.keep <= 0 || r.count < r.keep) return false;
-                segs.push_back({r.first, r.count, r.keep});
+                if (r.flat_pinned) {
+                    if constexpr (requires(const E& e) { e.pos(); }) {
+                        if (e_.pos() < r.first + r.keep) return false;
+                    }
+                    for (int64_t f = r.first; f < r.first + r.keep; f += per) {
+                        const int64_t m = std::min(per, r.first + r.keep - f);
+                        segs.push_back({f, m, m});
+                        total_row_count += (uint64_t) m;
+                    }
+                } else {
+                    segs.push_back({r.first, r.count, r.keep});
+                    total_row_count += (uint64_t) r.count;
+                }
                 covered += r.keep;
-                total_row_count += (uint64_t) r.count;
             }
             if (covered != from) return false;
-            const int64_t per = std::max<int64_t>((int64_t) ((size_t(16) << 20) / std::max<size_t>(row, 1)), 1);
             for (int64_t f = from; f < n; f += per) {
                 const int64_t m = std::min(per, n - f);
                 segs.push_back({f, m, m});
@@ -6238,20 +6292,28 @@ private:
             for (const ConvRowSegDesc& d : segs)
                 if (!put(&d, sizeof(d))) return false;
             if (row > 0) {
-                for (const Rows& r : s.rows) {
-                    const uint8_t* ptr = r.blob->data();
-                    if (!ptr || !put(ptr, (size_t) r.count * row)) return false;
-                }
-                if (from < n) {
-                    const int64_t per = std::max<int64_t>((int64_t) ((size_t(16) << 20) / std::max<size_t>(row, 1)), 1);
-                    const std::unique_ptr<uint8_t[]> buf(new (std::nothrow) uint8_t[(size_t) per * row]);
-                    if (!buf) return false;
-                    for (int64_t f = from; f < n; f += per) {
-                        const int64_t m = std::min(per, n - f);
+                std::unique_ptr<uint8_t[]> buf;
+                const auto stream_live = [&](int64_t a, int64_t b) -> bool {
+                    if (!buf) {
+                        buf.reset(new (std::nothrow) uint8_t[(size_t) per * row]);
+                        if (!buf) return false;
+                    }
+                    for (int64_t f = a; f < b; f += per) {
+                        const int64_t m = std::min(per, b - f);
                         e_.save_rows(f, m, buf.get());
                         if (!put(buf.get(), (size_t) m * row)) return false;
                     }
+                    return true;
+                };
+                for (const Rows& r : s.rows) {
+                    if (r.flat_pinned) {
+                        if (!stream_live(r.first, r.first + r.keep)) return false;
+                    } else {
+                        const uint8_t* ptr = r.blob->data();
+                        if (!ptr || !put(ptr, (size_t) r.count * row)) return false;
+                    }
                 }
+                if (from < n && !stream_live(from, n)) return false;
             }
             return true;
         };
@@ -6879,7 +6941,7 @@ private:
 
         for (size_t k = base_rows.size(); k > 0; --k) {
             const Rows& r = base_rows[k - 1];
-            if (blob_shared_with_kept(r.blob.get(), keep, will_drop)) break;
+            if (r.flat_pinned || blob_shared_with_kept(r.blob.get(), keep, will_drop)) break;
             if (r.keep < r.count) {
                 dead_rows += (r.count - r.keep);
                 dead_idx = k - 1;
@@ -7148,6 +7210,25 @@ private:
         drain_pending_kv_cow_releases_locked();
         Slot& s = cur();
         if (s.ephemeral || cur_exact_pinned_locked()) return false;
+        struct ParkTimerGuard {
+            Conversations& self;
+            bool active;
+            Clock::time_point t0;
+            explicit ParkTimerGuard(Conversations& c) noexcept
+                : self(c), active(c.in_resume_ && c.park_timer_depth_ == 0),
+                  t0(active ? Clock::now() : Clock::time_point{}) {
+                ++self.park_timer_depth_;
+            }
+            ~ParkTimerGuard() noexcept {
+                --self.park_timer_depth_;
+                if (active) {
+                    self.last_trace_.park_ms +=
+                        std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                }
+            }
+            ParkTimerGuard(const ParkTimerGuard&) = delete;
+            ParkTimerGuard& operator=(const ParkTimerGuard&) = delete;
+        } park_timer{*this};
 #if STRATA_POLY_HAVE_DISK_STORE
         if (disk_ && disk_->enabled()) return park_with_disk(keep, pre_trim_marks, allow_disk_fallback, min_keep);
 #endif
@@ -7234,12 +7315,6 @@ private:
                     for (Rows& r : added) e_.save_rows(r.first, r.count, r.blob->data());
                     for (Rows& r : added) s.rows.push_back(std::move(r));
                 } else {
-                    const BlobPtr b = blob(bytes);
-                    if (!b) {
-                        evict_guard.restore();
-                        rows_guard.restore();
-                        return false;
-                    }
                     if constexpr (detail::HasPrepareSaveRows<E>::value) {
                         if (!e_.prepare_save_rows(end)) {
                             prep_failed = true;
@@ -7248,8 +7323,38 @@ private:
                             return false;
                         }
                     }
-                    e_.save_rows(from, end - from, b->data());
-                    s.rows.push_back({b, from, end - from, end - from});
+                    bool saved_flat = false;
+                    if constexpr (detail::HasPinnedParkApi<E>::value) {
+                        if (!ephemeral_guard_) {
+                            const size_t fb = e_.pinned_park_flat_bytes(from, end - from);
+                            if (fb > 0) {
+                                auto alloc = e_.alloc_pinned_park_buffer(fb);
+                                if (alloc.ptr && alloc.deleter) {
+                                    BlobPtr fb_blob;
+                                    try {
+                                        fb_blob = std::make_shared<Spill>(alloc.ptr, alloc.bytes, alloc.deleter);
+                                    } catch (...) {
+                                        alloc.deleter(alloc.ptr, alloc.bytes);
+                                        fb_blob.reset();
+                                    }
+                                    if (fb_blob && e_.save_rows_flat_pinned(from, end - from, fb_blob->data())) {
+                                        s.rows.push_back({std::move(fb_blob), from, end - from, end - from, true});
+                                        saved_flat = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (!saved_flat) {
+                        const BlobPtr b = blob(bytes);
+                        if (!b) {
+                            evict_guard.restore();
+                            rows_guard.restore();
+                            return false;
+                        }
+                        e_.save_rows(from, end - from, b->data());
+                        s.rows.push_back({b, from, end - from, end - from, false});
+                    }
                 }
             }
             if (!fit(0, keep, staged)) {
@@ -7709,7 +7814,7 @@ private:
             }
             for (const Rows& r : in.rows) {
                 const int64_t a = std::max(r.first, have), b = std::min(r.first + r.keep, need);
-                if (a < b) e_.load_rows(r.blob->data(), r.first, r.count, a, b - a);
+                if (a < b) load_row_slice(r, a, b - a);
             }
             detach_gpu_from_slot(tmp_idx);
             cur_ = i;
@@ -7750,7 +7855,7 @@ private:
             ScopedValueGuard switch_guard(cur_parked_for_switch_, true);
             for (const Rows& r : in.rows) {
                 const int64_t a = std::max(r.first, have), b = std::min(r.first + r.keep, need);
-                if (a < b) e_.load_rows(r.blob->data(), r.first, r.count, a, b - a);
+                if (a < b) load_row_slice(r, a, b - a);
             }
         }
         const size_t old = cur_;
@@ -7872,7 +7977,7 @@ private:
                         try {
                             ScopedValueGuard slot_load_guard(loading_slot_, from);
                             const Rows& r = s.rows.back();
-                            e_.load_rows(r.blob->data(), r.first, r.count, cow_len, at - cow_len);
+                            load_row_slice(r, cow_len, at - cow_len);
                         } catch (...) {
                             clear_slot_keep_gpu(from);
                             e_.reset();
@@ -7900,7 +8005,7 @@ private:
                     if (r.first >= at) break;
                     if (r.first + r.keep <= cow_len) continue;
                     const int64_t want = std::min(r.keep, at - r.first);
-                    b.rows.push_back({r.blob, r.first, r.count, want});
+                    b.rows.push_back({r.blob, r.first, r.count, want, r.flat_pinned});
                 }
             }
             cut(s, end);
@@ -7916,7 +8021,7 @@ private:
                 try {
                     ScopedValueGuard slot_load_guard(loading_slot_, from);
                     for (const Rows& r : b.rows) {
-                        e_.load_rows(r.blob->data(), r.first, r.count, r.first, r.keep);
+                        load_row_slice(r, r.first, r.keep);
                     }
                 } catch (...) {
                     clear_slot_keep_gpu(from);
@@ -7995,7 +8100,7 @@ private:
             // so a child never retains an oversized parent blob across eviction, tight park_mib, or pinning.
             if (stateless_kv() && want < r.count) break;
             if (a.kv_cow_id == 0 || b.kv_cow_id != 0)
-                b.rows.push_back({r.blob, r.first, r.count, want});
+                b.rows.push_back({r.blob, r.first, r.count, want, r.flat_pinned});
         }
         const size_t full_blocks = at > 0 ? (size_t) (at / 4096) : 0;
         const size_t copy_blocks = std::min(full_blocks, a.disk_blocks.size());
@@ -8295,6 +8400,7 @@ private:
                     used_existing = true;
                 } else {
                     const uint64_t expect_bytes = (uint64_t) kDiskBlockCells * rb;
+                    if (r.flat_pinned) return false;
                     const uint8_t* p = r.blob ? r.blob->data() : nullptr;
                     if (!p || r.blob->bytes() != expect_bytes) return false;
                     out.blocks.push_back({b, 0, DiskByteSource::from_raw(p, expect_bytes)});
@@ -8302,6 +8408,7 @@ private:
                 next_block_row += kDiskBlockCells;
             } else {
                 const uint64_t expect_bytes = (uint64_t) r.count * rb;
+                if (r.flat_pinned) return false;
                 const uint8_t* p = r.blob ? r.blob->data() : nullptr;
                 if (!p || r.blob->bytes() != expect_bytes) return false;
                 out.tail_spans.push_back({r.first, r.count, keep, DiskByteSource::from_raw(p, expect_bytes)});
@@ -8470,7 +8577,7 @@ private:
                     const Rows& last = aligned_rows.back();
                     const std::vector<uint8_t> will_drop =
                         ephemeral_guard_ ? std::vector<uint8_t>(slots_.size(), 0) : compute_eager_drop_mask(keep);
-                    if (last.first % kDiskBlockCells == 0 && last.count < kDiskBlockCells &&
+                    if (!last.flat_pinned && last.first % kDiskBlockCells == 0 && last.count < kDiskBlockCells &&
                         end >= last.first + kDiskBlockCells &&
                         !blob_shared_with_kept(last.blob.get(), keep, will_drop)) {
                         aligned_rows.pop_back();
@@ -8606,7 +8713,8 @@ private:
         auto find_ram_block = [&](int64_t block_idx) -> const Rows* {
             const int64_t row0 = block_idx * kDiskBlockCells;
             for (const Rows& r : s.rows) {
-                if (r.first == row0 && r.count == kDiskBlockCells && r.keep == kDiskBlockCells) return &r;
+                if (!r.flat_pinned && r.first == row0 && r.count == kDiskBlockCells && r.keep == kDiskBlockCells)
+                    return &r;
             }
             return nullptr;
         };
@@ -8904,7 +9012,8 @@ private:
             if (!opt_slot) return nullptr;
             const int64_t row0 = block_idx * kDiskBlockCells;
             for (const Rows& r : opt_slot->rows) {
-                if (r.first == row0 && r.count == kDiskBlockCells && r.keep == kDiskBlockCells) return &r;
+                if (!r.flat_pinned && r.first == row0 && r.count == kDiskBlockCells && r.keep == kDiskBlockCells)
+                    return &r;
             }
             return nullptr;
         };
@@ -9197,6 +9306,21 @@ private:
         AutoPrefixPruneGuard& operator=(const AutoPrefixPruneGuard&) = delete;
     };
 
+    void load_row_slice(const Rows& r, int64_t a, int64_t n) {
+        if (n <= 0) return;
+        const uint8_t* ptr = r.blob ? r.blob->data() : nullptr;
+        if (r.flat_pinned) {
+            if constexpr (detail::HasPinnedParkApi<E>::value) {
+                if (!ptr || !e_.load_rows_flat_pinned(ptr, r.first, r.count, a, n))
+                    throw std::runtime_error("load_rows_flat_pinned failed");
+                return;
+            } else {
+                throw std::runtime_error("load_rows_flat_pinned unsupported");
+            }
+        }
+        e_.load_rows(ptr, r.first, r.count, a, n);
+    }
+
     void timed_load_state(const uint8_t* ptr, int64_t pos) {
         const Clock::time_point lt0 = Clock::now();
         e_.load_state(ptr, pos);
@@ -9214,6 +9338,8 @@ private:
     std::vector<int64_t> extra_marks_;  // explicit client breakpoints from extra_marks(); empty when none
     BlobPtr resumed_logits_;            // cached FP32 logits from exact-match resume(..., allow_exact_logits=true)
     ResumeTrace last_trace_{};
+    bool in_resume_ = false;
+    int park_timer_depth_ = 0;
     size_t loading_slot_ = SIZE_MAX;          // slot index currently being restored via e_.load_rows()
     size_t loading_auto_prefix_ = SIZE_MAX;   // auto_prefixes_ index currently being restored via from_pinned()
     bool cur_parked_for_switch_ = false;      // true during enter()'s post-park load_rows() window

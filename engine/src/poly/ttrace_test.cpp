@@ -541,6 +541,7 @@ void test_format_pin_restore_json() {
     pr.gdn_restore_ms = 3.45;
     pr.copy_seq_ms = 4.11;
     pr.kv_trim_ms = 2.30;
+    pr.park_ms = 7.89;
     pr.req_id = "req-99";
 
     const std::string j = format_pin_restore_json(pr, 1700000012345LL);
@@ -550,7 +551,7 @@ void test_format_pin_restore_json() {
               "\"reused\":4096,\"prompt_tokens\":4200,"
               "\"branch_ms\":2.10,\"cut_ms\":0.40,\"kv_cow_hit\":1,"
               "\"queue_wait_ms\":1.25,\"gdn_restore_ms\":3.45,"
-              "\"copy_seq_ms\":4.11,\"kv_trim_ms\":2.30,\"req_id\":\"req-99\"}",
+              "\"copy_seq_ms\":4.11,\"kv_trim_ms\":2.30,\"park_ms\":7.89,\"req_id\":\"req-99\"}",
           "pin_restore: exact JSON layout with separate dur_ms and total_dur_ms");
 
     // Empty req_id omits req_id field; negative, NaN, and +/-Inf durations sanitize to 0.00.
@@ -565,20 +566,22 @@ void test_format_pin_restore_json() {
     pr_min.gdn_restore_ms = std::nan("");
     pr_min.copy_seq_ms = INFINITY;
     pr_min.kv_trim_ms = -5.0;
+    pr_min.park_ms = std::nan("");
     const std::string j_min = format_pin_restore_json(pr_min, 1000LL);
     check(j_min ==
               "{\"kind\":\"pin_restore\",\"ts_ms\":1000,\"dur_ms\":0.00,\"total_dur_ms\":0.00,"
               "\"reused\":64,\"prompt_tokens\":128,"
               "\"branch_ms\":0.00,\"cut_ms\":0.00,\"kv_cow_hit\":0,"
               "\"queue_wait_ms\":0.00,\"gdn_restore_ms\":0.00,"
-              "\"copy_seq_ms\":0.00,\"kv_trim_ms\":0.00}",
-          "pin_restore: sanitizes negative/NaN/Inf durations across all 8 fields and omits empty req_id");
+              "\"copy_seq_ms\":0.00,\"kv_trim_ms\":0.00,\"park_ms\":0.00}",
+          "pin_restore: sanitizes negative/NaN/Inf durations across all 9 fields and omits empty req_id");
 
     // Large finite floats forcing >512-byte snprintf dynamic resize produce complete, untruncated JSON.
     PinRestoreTrace pr_big{};
     pr_big.dur_ms = 1e200;
     pr_big.total_dur_ms = 2e200;
     pr_big.branch_ms = 3e200;
+    pr_big.park_ms = 4e200;
     pr_big.req_id = "big-req";
     const std::string j_big = format_pin_restore_json(pr_big, 2000LL);
     check(j_big.size() > 512u, "pin_restore: large floats exercise >512-byte dynamic resize path");
