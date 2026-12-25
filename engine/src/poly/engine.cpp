@@ -15849,22 +15849,24 @@ void Engine::plan_ahead(Layer& L, int il, bool uncapped) {
     L.ahead.clear();
     for (int e = 0; e < n_expert_; ++e)
         if (!L.slot[(size_t) e]) L.ahead.push_back(e);
-    size_t cap = uncapped ? L.ahead.size() : (stage_bytes_ / (L.gu_step + L.d_bytes));
+    const bool bulk_pin_on = !bulk_pin_empty();
     int half = 0;
     bool ring_ok = false;
+    bool bulk_prioritized = false;
     if (!uncapped) {
+        size_t cap = stage_bytes_ / (L.gu_step + L.d_bytes);
         ring_ok = stage_ring_enabled() && ring_plan_for(L, &half);
         if (ring_ok)
             cap = std::min(cap, (size_t) 2 * (size_t) half);   // two rounds, a half each
-    }
-    const bool bulk_pin_on = !bulk_pin_empty();
-    const bool bulk_prioritized = bulk_pin_on && !prior_.empty() && L.ahead.size() > cap;
-    if (!prior_.empty() && (!bulk_pin_on || L.ahead.size() > cap)) {
+        bulk_prioritized = bulk_pin_on && !prior_.empty() && L.ahead.size() > cap;
+        if (!prior_.empty() && (!bulk_pin_on || L.ahead.size() > cap)) {
+            const int64_t* used = prior_.data() + (size_t) il * n_expert_;
+            std::stable_sort(L.ahead.begin(), L.ahead.end(), [used](int32_t a, int32_t b) { return used[a] > used[b]; });
+        }
+        L.ahead.resize(std::min(L.ahead.size(), cap));
+    } else if (!prior_.empty() && !bulk_pin_on) {
         const int64_t* used = prior_.data() + (size_t) il * n_expert_;
         std::stable_sort(L.ahead.begin(), L.ahead.end(), [used](int32_t a, int32_t b) { return used[a] > used[b]; });
-    }
-    if (!uncapped) {
-        L.ahead.resize(std::min(L.ahead.size(), cap));
     }
 #if defined(STRATA_GPU_METAL)
     // Preserve which experts are prioritized into Half 0 vs Half 1, while sorting each staged chunk
@@ -31759,7 +31761,7 @@ bool Engine::cuda_agg_direct_quant_ok() const {
 }
 
 bool Engine::cuda_agg_ring_nonblocking_stage() const noexcept {
-    return !mirror_of_.empty();
+    return !mirror_of_.empty() || !bulk_pin_empty();
 }
 
 void Engine::free_cuda_agg_host_buffers() noexcept {
@@ -32125,6 +32127,9 @@ void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_car
     const int64_t ff = n_ff_exp_;
     const int64_t ff2 = 2 * ff;
     const bool dt_i8 = Mmq::int8(dt, ff);
+    const bool guard = half_sum_guard_ && Mmq::half_sums(dt);
+    const bool nvfp4_fuse_on = nvfp4_swiglu_fuse_enabled();
+    const bool nvfp4_down = nvfp4_fuse_on && !guard && Mmq::nvfp4(dt, ff);
     const bool use_nvfp4_scatter =
         nvfp4_down_scatter_eligible(nvfp4_down_scatter_enabled(), Mmq::nvfp4(dt, ff), n_embd_, ff, 1);
     if (!use_nvfp4_scatter && (int) agg_tok_mark_.size() < win_tokens) {
@@ -32358,6 +32363,10 @@ void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_car
             er.ids = need_ex ? d_sub_ex : nullptr;
             if (dt_i8) {
                 swiglu_clamp_i8_rows(gu_, mq2_, n_ff_exp_, sub_rows, limit, st_, &er);
+            } else if (nvfp4_swiglu_fuse_eligible(nvfp4_fuse_on, nvfp4_down, n_ff_exp_, sub_rows, gelu_, situ_beta_) &&
+                       Mmq::swiglu_nvfp4(gu_, mq2_, dt, n_ff_exp_, sub_rows, limit, 1.0f, 1.0f, er.ids, er.gate, er.up,
+                                         st_)) {
+                // Fused SwiGLU + clamp -> NVFP4-x2 activation quantization directly into mq2_.
             } else {
                 swiglu_clamp_rows(gu_, hx_, n_ff_exp_, sub_rows, limit, st_, &er);
                 Mmq::quantize(hx_, nullptr, mq2_, dt, ff, ff, sub_rows, st_);
@@ -39139,7 +39148,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                         std::equal(L.ahead.begin(), L.ahead.end(), e.staged_.begin());
                     if (n_ahead <= 0 || already_staged) return;
                     ck(cudaStreamWaitEvent(cs(e.up_), (cudaEvent_t) e.ev_free_, 0), "cuda_agg stage");
-                    if (e.aside_ && e.mirror_of_.empty()) {
+                    if (e.aside_ && e.mirror_of_.empty() && e.bulk_pin_empty()) {
                         pending_il = il;
                         pending_L = &L;
                         task = [this, &L, n_ahead]() {
