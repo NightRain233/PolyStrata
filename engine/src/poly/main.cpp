@@ -1599,6 +1599,7 @@ struct Session {
         engine.images(pictures.at.data(), (int) pictures.at.size());
         // a long prompt read on a cut cache goes through the slow cold path: map the whole cache again first
         if (engine.kv_demoted() && n - r.resume > 256) engine.promote_kv();
+        const double resume_ms = trace_events ? ms_since(t0) : 0.0;
         const Clock::time_point trim_t0 = trace_events ? Clock::now() : Clock::time_point{};
         const size_t freed = engine.trim_kv(n);
         const double kv_trim_ms = trace_events ? ms_since(trim_t0) : 0.0;
@@ -1607,16 +1608,20 @@ struct Session {
             const double pre_copy_seq_ms = trace_meta ? std::max(0.0, trace_meta->copy_seq_ms) : 0.0;
             const double queue_wait_ms = trace_meta ? std::max(0.0, trace_meta->queue_wait_ms) : 0.0;
             const double restore_dur_ms = ms_since(t0) + pre_copy_seq_ms;
-            const std::string rid = trace_meta ? strata::poly::format_req_id_fields(trace_meta->req_id) : std::string{};
-            std::printf("TTRACE {\"kind\":\"pin_restore\",\"ts_ms\":%lld,\"dur_ms\":%.2f,"
-                        "\"reused\":%lld,\"prompt_tokens\":%lld,"
-                        "\"branch_ms\":%.2f,\"cut_ms\":%.2f,\"kv_cow_hit\":%d,"
-                        "\"queue_wait_ms\":%.2f,\"gdn_restore_ms\":%.2f,"
-                        "\"copy_seq_ms\":%.2f,\"kv_trim_ms\":%.2f%s%s}\n",
-                        (long long) unix_ms_now(), restore_dur_ms, (long long) r.resume, (long long) n,
-                        rt.branch_ms, rt.cut_ms, rt.kv_cow_hit ? 1 : 0,
-                        queue_wait_ms, rt.gdn_restore_ms, pre_copy_seq_ms, kv_trim_ms,
-                        rid.empty() ? "" : ",", rid.c_str());
+            strata::poly::PinRestoreTrace pr{};
+            pr.dur_ms = resume_ms;
+            pr.total_dur_ms = restore_dur_ms;
+            pr.reused = r.resume;
+            pr.prompt_tokens = n;
+            pr.branch_ms = rt.branch_ms;
+            pr.cut_ms = rt.cut_ms;
+            pr.kv_cow_hit = rt.kv_cow_hit;
+            pr.queue_wait_ms = queue_wait_ms;
+            pr.gdn_restore_ms = rt.gdn_restore_ms;
+            pr.copy_seq_ms = pre_copy_seq_ms;
+            pr.kv_trim_ms = kv_trim_ms;
+            if (trace_meta) pr.req_id = trace_meta->req_id;
+            std::printf("TTRACE %s\n", strata::poly::format_pin_restore_json(pr, unix_ms_now()).c_str());
             std::fflush(stdout);
         }
         if (freed) {
@@ -11161,7 +11166,8 @@ void usage() {
                  "                         the conversation grows, the expert cache having the rest until then)\n"
                  "  --kv-resident N        attention-cache cells kept resident in VRAM, streaming the rest from host\n"
                  "                         RAM (default: 0 = all of them in VRAM; with --kv-whole, fully resident)\n"
-                 "  --kv-block-cache [N]   Qwen4, --kv fp16, q8_0, q4_0, k8v4 or nvfp4, CUDA or HIP: keep the attention cache in pinned RAM behind a VRAM cache of\n"
+                 "  --kv-block-cache [N]   Qwen4 (CUDA/HIP: --kv fp16, q8_0, q4_0, k8v4 or nvfp4; Metal: --kv fp16, q8_0 or nvfp4):\n"
+                 "                         keep the attention cache in pinned RAM (file-backed on Metal) behind a VRAM/GPU cache of\n"
                  "                         N 4-cell blocks a layer (a multiple of 32, default 4096; the ring is 4096 rows). A\n"
                  "                         prompt is read with the whole cache in VRAM and the cache is cut when it ends, so decode\n"
                  "                         leaves VRAM to the experts: the same bits as the same --kv format without it\n"
@@ -11199,7 +11205,9 @@ void usage() {
                  "                         different answers; qwen35moe's, kolibri1's, Flint's and Inkling 2's,\n"
                  "                         which takes it on CUDA and HIP, not Metal); q4_0 (ggml Q4_0\n"
                  "                         blocks: 4-bit KV cache, 47%% smaller Host/PCIe footprint with --kv-resident);\n"
-                 "                         k8v4 (Qwen4 on CUDA, HIP and Metal: asymmetric K=Q8_0, V=Q4_0, 832 B/cell host/card);\n"
+                 "                         k8v4 (Qwen4: asymmetric K=Q8_0, V=Q4_0, 832 B/cell host/card; whole-cache works on\n"
+                 "                         CUDA, HIP and Metal; --kv-block-cache / --kv-resident with k8v4 is CUDA/HIP only;\n"
+                 "                         --kv-block-cache on Metal supports nvfp4, q8_0 or fp16 only);\n"
                  "                         nvfp4 (alias fp4, Qwen4 on CUDA SM80+ and Apple Silicon Metal: native unrotated\n"
                  "                         E2M1 + UE4M3 per 16 values, 576 B/cell, ~47%% smaller KV VRAM than q8_0);\n"
                  "                         int8 / int8k (Gemma 4's:\n"
@@ -12340,11 +12348,6 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata-poly: --kv-block-stage-above N needs --kv-block-cache\n");
             return 2;
         }
-        if (o.kv_format != KvFmt::kQ8_0 && o.kv_format != KvFmt::kQ4_0 && o.kv_format != KvFmt::kK8V4 &&
-            o.kv_format != KvFmt::kFp16 && o.kv_format != KvFmt::kNvfp4) {
-            std::fprintf(stderr, "strata-poly: --kv-block-cache needs --kv fp16, q8_0, q4_0, k8v4 or nvfp4 (the other KV formats are not supported)\n");
-            return 2;
-        }
         if (o.kv_block_cache < 1024 || o.kv_block_cache % 32 != 0 || o.kv_block_cache > (1 << 20)) {
             std::fprintf(stderr, "strata-poly: --kv-block-cache N needs N to be a multiple of 32, at least 1,024 and at most 1,048,576 (default %d)\n",
                          kDefaultBlockCache);
@@ -12355,14 +12358,39 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata-poly: --kv-whole takes precedence over --kv-block-cache (caches fully resident in VRAM); "
                                  "--kv-block-cache and --kv-block-stage-above are off\n");
             o.kv_block_cache = o.kv_stage_above = 0;
-        } else if (o.batch > 0) {
-            // Multi-sequence host-KV runs permanently in ring + shared block cache mode (no staged demote/promote);
-            // Engine::load() validates architecture/backend support via supports_batch_hostkv().
-            o.kv_stage_above = 0;
-            o.kv_resident = Engine::kBatchBlockRing;
         } else {
-            // kv_resident counts every row the attention arrays hold in VRAM: the ring, then the cache and its bypass
-            o.kv_resident = kBlockRing + 4 * (o.kv_block_cache + o.kv_block_bypass);
+#if defined(STRATA_GPU_METAL)
+            const bool metal_fmt_ok =
+                o.kv_format == KvFmt::kNvfp4 || o.kv_format == KvFmt::kQ8_0 || o.kv_format == KvFmt::kFp16 ||
+                (o.batch > 0 && o.kv_format == KvFmt::kAuto);
+            if (!metal_fmt_ok) {
+                if (o.kv_format == KvFmt::kAuto) {
+                    std::fprintf(stderr, "strata-poly: --kv-block-cache on Metal requires an explicit --kv format (fp16, q8_0 or nvfp4)\n");
+                } else if (o.kv_format == KvFmt::kK8V4 || o.kv_format == KvFmt::kQ4_0) {
+                    std::fprintf(stderr, "strata-poly: --kv-block-cache on Metal needs --kv nvfp4, q8_0 or fp16 "
+                                         "(k8v4 and q4_0 block-cache offload are CUDA/HIP only)\n");
+                } else {
+                    std::fprintf(stderr, "strata-poly: --kv-block-cache on Metal needs --kv nvfp4, q8_0 or fp16 "
+                                         "(the other KV formats are not supported)\n");
+                }
+                return 2;
+            }
+#else
+            if (o.kv_format != KvFmt::kQ8_0 && o.kv_format != KvFmt::kQ4_0 && o.kv_format != KvFmt::kK8V4 &&
+                o.kv_format != KvFmt::kFp16 && o.kv_format != KvFmt::kNvfp4) {
+                std::fprintf(stderr, "strata-poly: --kv-block-cache needs --kv fp16, q8_0, q4_0, k8v4 or nvfp4 (the other KV formats are not supported)\n");
+                return 2;
+            }
+#endif
+            if (o.batch > 0) {
+                // Multi-sequence host-KV runs permanently in ring + shared block cache mode (no staged demote/promote);
+                // Engine::load() validates architecture/backend support via supports_batch_hostkv().
+                o.kv_stage_above = 0;
+                o.kv_resident = Engine::kBatchBlockRing;
+            } else {
+                // kv_resident counts every row the attention arrays hold in VRAM: the ring, then the cache and its bypass
+                o.kv_resident = kBlockRing + 4 * (o.kv_block_cache + o.kv_block_bypass);
+            }
         }
     }
     if (!o.kv_grow && o.kv_resident > 0) {
@@ -12373,6 +12401,12 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata-poly: --batch takes precedence over --kv-resident (caches resident in VRAM)\n");
         o.kv_resident = 0;
     }
+#if defined(STRATA_GPU_METAL)
+    if (o.kv_resident > 0 && o.kv_block_cache <= 0) {
+        std::fprintf(stderr, "strata-poly: --kv-resident without --kv-block-cache is not supported on Metal unified memory\n");
+        return 2;
+    }
+#endif
     // over --tail-skip, as Strata's engine reads it: =0 turns a model's default off
     if (const char* v = std::getenv("STRATA_ROUTE_TAIL_SKIP")) o.tail_skip = std::atoi(v);
     if (const char* v = std::getenv("STRATA_DEFER_RANK"); v && *v) {

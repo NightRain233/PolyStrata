@@ -88,20 +88,26 @@ bool auto_moe_mpp(const MetalHwTopo& topo, bool optimize) noexcept;
 
 // ---- Verified hardware-tier whitelist predicates (zero extrapolation to unmeasured tiers) ----
 
-/// Verified Apple10 hardware tier (gpu_gen >= 17, >= 16 GPU cores, >= 64 GiB host RAM).
-inline bool is_apple10_verified_tier(const MetalHwTopo& topo) noexcept {
-    return topo.is_apple10 && topo.gpu_gen >= 17 &&
-           topo.gpu_cores >= 16 &&
+/// Verified Apple10 Pro >= 64 GiB hardware tier (gpu_gen == 17, 16..24 GPU cores, >= 64 GiB host RAM).
+/// Strictly excludes unmeasured M5 Max (32..40 cores), < 64 GiB Apple10 SKUs, and future Apple11 (gpu_gen >= 18).
+inline bool is_apple10_pro_64g_tier(const MetalHwTopo& topo) noexcept {
+    return topo.is_apple10 && topo.gpu_gen == 17 &&
+           topo.gpu_cores >= 16 && topo.gpu_cores <= 24 &&
            topo.host_ram_bytes >= (uint64_t(64) << 30);
 }
 
-/// Verified Apple10 high-RAM Ultra hardware tier (gpu_gen >= 17, >= 48 GPU cores, >= 96 GiB host RAM).
+/// Verified Apple10 high-RAM Ultra hardware tier (gpu_gen == 17, >= 48 GPU cores, >= 96 GiB host RAM).
 /// Strictly gates >= 96 GiB persistent caches / R=64..256 step unlocks and Ultra-calibrated Tree16 priors
-/// away from <= 64 GiB Pro and unmeasured <= 40-core Max SKUs.
+/// away from <= 64 GiB Pro, unmeasured <= 40-core Max SKUs, < 96 GiB 48-core SKUs, and future Apple11.
 inline bool is_apple10_ultra_96g_tier(const MetalHwTopo& topo) noexcept {
-    return is_apple10_verified_tier(topo) &&
+    return topo.is_apple10 && topo.gpu_gen == 17 &&
            topo.gpu_cores >= 48 &&
            topo.host_ram_bytes >= (uint64_t(96) << 30);
+}
+
+/// Union of hardware-verified Apple10 tiers (Pro 16..24c >= 64 GiB and Ultra >= 48c >= 96 GiB).
+inline bool is_apple10_verified_tier(const MetalHwTopo& topo) noexcept {
+    return is_apple10_pro_64g_tier(topo) || is_apple10_ultra_96g_tier(topo);
 }
 
 /// Verified Apple9 M4 hardware tier (gpu_gen >= 16, 8..16 GPU cores, <= 24 GiB host RAM).
@@ -291,11 +297,22 @@ MetalTierDefaults metal_tier_defaults_now() noexcept;
 /// "apple9-m3-24g", or "baseline".
 const char* metal_tier_profile_name(const MetalHwTopo& topo, bool autotune) noexcept;
 
+/// Comma-separated list of precision/quantization-affecting tier defaults enabled in `d`
+/// (empty string when none are enabled). Pure/deterministic helper for unit tests.
+std::string format_metal_tier_precision_flags(const MetalTierDefaults& d);
+
+/// Effective precision/quantization-affecting tier defaults after applying `metal_optimize`,
+/// `force_m3` (STRATA_METAL_FORCE_M3=1 disables Metal 4 / Apple10 MPP paths), and explicit
+/// per-flag environment overrides.
+std::string format_effective_metal_precision_flags(const MetalTierDefaults& d,
+                                                   bool metal_optimize = true,
+                                                   bool force_m3 = false);
+
 /// Unified Metal STRATA_POLY_BATCH_DF2 resolver: explicit env > metal_tier_defaults_now().batch_df2.
 bool metal_batch_df2_enabled() noexcept;
 
-/// Print one concise startup topology summary line to stderr.
-void log_metal_hw_topo();
+/// Print one concise startup topology summary line (and active autotune precision flags) to stderr.
+void log_metal_hw_topo(bool metal_optimize = true);
 
 // ---- Pure closed-form occupancy scaling equations (parameterized by physical GPU core count) ----
 

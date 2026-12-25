@@ -10771,12 +10771,14 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
         throw std::runtime_error("--kv k8v4 is not yet supported on Intel SYCL");
 #endif
     }
+    // --kv-whole (o.kv_grow == false) takes precedence over --kv-resident / --kv-block-cache
+    // (mirrors Engine::load(), which clears both when !opt_.kv_grow).
     // --kv-resident streams the attention caches from host RAM: Qwen35's and Qwen4's (kv_stage_, the pinned rows)
     const bool batch_hk_defer = (o.batch > 0 && o.kv_block_cache > 0);
-    if (o.kv_resident > 0 && !batch_hk_defer && !qwen35 && !qwen4)
+    if (o.kv_grow && o.kv_resident > 0 && !batch_hk_defer && !qwen35 && !qwen4)
         throw std::runtime_error("--kv-resident is supported for qwen35moe and qwen4exp models in v1; this is a '" +
                                  name + "' model");
-    if (o.kv_block_cache > 0) {
+    if (o.kv_grow && o.kv_block_cache > 0) {
         if (!batch_hk_defer) {
             if (!qwen4)
                 throw std::runtime_error("--kv-block-cache is supported for qwen4exp models in v1; this is a '" + name + "' model");
@@ -10791,7 +10793,12 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
                 throw std::runtime_error("--kv-block-cache needs --kv fp16, q8_0, q4_0, k8v4 or nvfp4 in v1");
 #endif
         }
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if defined(STRATA_GPU_METAL)
+        else if (qwen4 && o.kv_format != KvFmt::kAuto && o.kv_format != KvFmt::kNvfp4 &&
+                 o.kv_format != KvFmt::kQ8_0 && o.kv_format != KvFmt::kFp16) {
+            throw std::runtime_error("--kv-block-cache on Metal needs --kv nvfp4, q8_0 or fp16");
+        }
+#elif !defined(STRATA_GPU_SYCL)
         else if (qwen4 && o.kv_format != KvFmt::kQ8_0 && o.kv_format != KvFmt::kQ4_0 && o.kv_format != KvFmt::kK8V4 &&
                  o.kv_format != KvFmt::kFp16 && o.kv_format != KvFmt::kNvfp4) {
             throw std::runtime_error("--kv-block-cache needs --kv fp16, q8_0, q4_0, k8v4 or nvfp4 in v1");
@@ -10801,7 +10808,7 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
 #if defined(STRATA_GPU_METAL)
     // --kv-resident host-PCIe cache streaming is for discrete GPUs (UMA shares host/GPU memory);
     // on Metal it is only supported when paired with --kv-block-cache (file-backed QSA block cache).
-    if (o.kv_resident > 0 && o.kv_block_cache <= 0)
+    if (o.kv_grow && o.kv_resident > 0 && o.kv_block_cache <= 0)
         throw std::runtime_error("--kv-resident without --kv-block-cache is not supported on Metal unified memory");
 #endif
     // Inkling 2: the inkling2_loop files llama.cpp runs, or Unsloth's own layout of the same weights ("inkling2")
@@ -18415,7 +18422,7 @@ void Engine::load(const Options& o) {
     }
 #if defined(STRATA_GPU_METAL)
     metal_detail::metal_autotune_validate_env();
-    metal_detail::log_metal_hw_topo();
+    metal_detail::log_metal_hw_topo(opt_.metal_optimize);
     const bool metal_auto = opt_.metal_optimize && metal_detail::metal_autotune_enabled();
     if (const char* v = std::getenv("STRATA_METAL_STAGE_FIT"); v && *v) {
         opt_.stage_fit = parse_metal_bool_env(v, "STRATA_METAL_STAGE_FIT");
