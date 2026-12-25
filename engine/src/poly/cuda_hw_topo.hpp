@@ -85,6 +85,15 @@ inline bool is_cuda_sm89_24g_linux_early(const CudaHwTopo& t, bool split) noexce
     return is_cuda_sm89_24g_linux_hw(t) && !split;
 }
 
+/// Early pre-allocation predicate for verified Linux 96 GiB Blackwell hardware (non-split, partial_cache_expected == false).
+/// Only early-load fields needed before `fill_expert_cache()` / `alloc()` finalize (`mtp_bf16_to_q8` and `cuda_kv_cow`)
+/// are enabled here so partial-cache models never receive 96G resident-only defaults.
+inline bool is_cuda_sm120_96g_linux_early(const CudaHwTopo& t, bool split, bool partial_cache_expected) noexcept {
+    return !t.is_windows && !t.is_wddm && !split && !partial_cache_expected &&
+           t.sm_major == 12 && t.sm_minor == 0 &&
+           t.total_vram_bytes >= (uint64_t(80) << 30);
+}
+
 /// Early pre-allocation predicate for flags needed before all_cached() is finalized
 /// (VMM_BIG_POOL, IDX_POOL_FP16, IDX_POOL_FP16_TC, draft_cache_boost, MIRROR=0, READ_AHEAD=0,
 /// DEMOTE_RECLAIM, STAGE_LEND_DECODE, PLE_GLOBAL_PREFETCH, DENSE_TC_SKIP_OUTPUT_NOTE,
@@ -157,6 +166,15 @@ struct CudaTierDefaults {
     bool gr_norm_q8_fused = false;          // STRATA_POLY_GR_NORM_Q8_FUSED
     bool hc_fp8_gr_opt = false;             // STRATA_POLY_HC_FP8_GR_OPT
     bool hc_fp8_up_tc = false;              // STRATA_POLY_HC_FP8_UP_TC
+
+    // Phase 4d graduated sm120-96g-linux Bucket A boolean fields (bits 45..51)
+    bool cuda_kv_cow = false;               // STRATA_POLY_CUDA_KV_COW
+    bool cuda_copy_seq_batch = false;       // STRATA_POLY_CUDA_COPY_SEQ_BATCH
+    bool mtp_bf16_to_q8 = false;            // STRATA_POLY_MTP_BF16_TO_Q8
+    bool cuda_moe_hybrid_tc = false;        // STRATA_POLY_CUDA_MOE_HYBRID_TC
+    bool coalesce_warm_unread = false;      // STRATA_COALESCE_WARM_UNREAD
+    bool cuda_fuse_sh_gate_wide = false;    // STRATA_POLY_CUDA_FUSE_SH_GATE_WIDE
+    bool wide_fast_n64 = false;             // STRATA_POLY_WIDE_FAST_N64
 
     // Phase 4b/4c graduated Bucket A integer fields
     int cuda_agg_win_outer = 0;             // STRATA_POLY_CUDA_AGG_WIN_OUTER (0=off; 17408 on sm120-8g-wddm-32g)
@@ -273,6 +291,13 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
         d.cuda_step_r64 = !ctx.dump;
         d.cuda_gpu_embed = !ctx.dump && ctx.free_vram_bytes > (uint64_t(512) << 20);
         d.cuda_bf16_tc_decode = true;
+        d.cuda_kv_cow = true;
+        d.cuda_copy_seq_batch = true;
+        d.mtp_bf16_to_q8 = !ctx.dump;
+        d.cuda_moe_hybrid_tc = true;
+        d.coalesce_warm_unread = true;
+        d.cuda_fuse_sh_gate_wide = true;
+        d.wide_fast_n64 = true;
         return d;
     }
 
@@ -336,8 +361,10 @@ inline bool estimate_partial_cache_expected(const CudaHwTopo& topo, uint64_t gpu
 }
 
 /// Resolve early pre-allocation tier defaults before all_cached() is finalized.
+/// `allow_early_mtp_q8` gates irreversible load-time MTP BF16->Q8_0 conversion on verified preconditions
+/// (e.g. `gpu_experts && !dump && no STRATA_GPU_EXPERTS cap && expert_count present`).
 inline CudaTierDefaults cuda_tier_defaults_early(const CudaHwTopo& topo, bool split, bool partial_cache_expected,
-                                                 bool autotune) noexcept {
+                                                 bool autotune, bool allow_early_mtp_q8 = true) noexcept {
     CudaTierDefaults d{};
     if (!autotune) return d;
 
@@ -355,6 +382,12 @@ inline CudaTierDefaults cuda_tier_defaults_early(const CudaHwTopo& topo, bool sp
         d.dense_tc_skip_output_note = true;
         d.gr_norm_q8_fused = true;
         d.hc_fp8_gr_opt = true;        // Call site still gates on hc_fp8_active().
+        return d;
+    }
+
+    if (is_cuda_sm120_96g_linux_early(topo, split, partial_cache_expected)) {
+        d.mtp_bf16_to_q8 = allow_early_mtp_q8;
+        d.cuda_kv_cow = true;
         return d;
     }
 
@@ -382,14 +415,6 @@ inline const char* cuda_tier_profile_name(const CudaHwTopo& topo, const CudaTier
 }
 
 // ---- Cross-feature static prerequisite / mutual-exclusion helpers ----
-
-/// True iff auto cuda_indirect_graph (unset env, tier default ON) is excluded by explicit STRATA_POLY_CUDA_KV_COW=1.
-inline bool cuda_indirect_graph_excluded_by_kv_cow(const char* indirect_env, const char* kv_cow_env,
-                                                   bool tier_default) noexcept {
-    if (!tier_default) return false;
-    if (indirect_env && *indirect_env) return false;
-    return kv_cow_env != nullptr && kv_cow_env[0] == '1' && kv_cow_env[1] == '\0';
-}
 
 /// True iff auto cuda_step_r64 (unset env, tier default ON) is excluded because any wide-row companion
 /// (STRATA_POLY_CUDA_GR_PLANES_MMA, STRATA_POLY_Q8P_WIDE_TC, STRATA_POLY_CUDA_BF16_WIDE_GEMV) was explicitly
@@ -476,13 +501,6 @@ inline void reconcile_latched_idx_pool_fp16_tc(CudaTierDefaults& settled, bool l
 }
 
 /// Runtime env wrappers for static exclusion telemetry (name table avoids duplicate settings-register reads).
-inline bool cuda_indirect_graph_excluded_by_kv_cow_env(const CudaTierDefaults& d) noexcept {
-    static constexpr const char* kIndirect = "STRATA_POLY_CUDA_INDIRECT_GRAPH";
-    static constexpr const char* kKvCow = "STRATA_POLY_CUDA_KV_COW";
-    return cuda_indirect_graph_excluded_by_kv_cow(std::getenv(kIndirect), std::getenv(kKvCow),
-                                                  d.cuda_indirect_graph);
-}
-
 inline bool cuda_step_r64_excluded_by_companions_env(const CudaTierDefaults& d) noexcept {
     static constexpr const char* kStep = "STRATA_POLY_CUDA_STEP_R64";
     static constexpr const char* kGr = "STRATA_POLY_CUDA_GR_PLANES_MMA";
@@ -514,24 +532,52 @@ inline std::string format_cuda_tier_precision_switches(const CudaTierDefaults& d
     static constexpr const char* kTcEnv = "STRATA_POLY_IDX_POOL_FP16_TC";
     static constexpr const char* kKvCowEnv = "STRATA_POLY_CUDA_KV_COW";
 
+    enum class EnvBoolParser : uint8_t {
+        kOptionalBool,
+        kExactOne,
+        kNotZero,
+        kTrimmedMtp,
+    };
     struct PrecisionSpec {
         const char* label;
         const char* env;
         bool CudaTierDefaults::*field;
+        EnvBoolParser parser;
     };
     static constexpr PrecisionSpec kSpecs[] = {
-        {"qsa_pair_nvfp4", "STRATA_POLY_QSA_PAIR_NVFP4", &CudaTierDefaults::qsa_pair_nvfp4},
-        {"nvfp4_swiglu_fuse", "STRATA_POLY_NVFP4_SWIGLU_FUSE", &CudaTierDefaults::nvfp4_swiglu_fuse},
-        {"nvfp4_down_scatter", "STRATA_POLY_NVFP4_DOWN_SCATTER", &CudaTierDefaults::nvfp4_down_scatter},
-        {"q8_tma_bk64", "STRATA_POLY_Q8_TMA_BK64", &CudaTierDefaults::q8_tma_bk64},
-        {"cuda_gr_planes_mma", "STRATA_POLY_CUDA_GR_PLANES_MMA", &CudaTierDefaults::cuda_gr_planes_mma},
-        {"q8p_wide_tc", "STRATA_POLY_Q8P_WIDE_TC", &CudaTierDefaults::q8p_wide_tc},
-        {"cuda_bf16_tc_decode", "STRATA_POLY_CUDA_BF16_TC_DECODE", &CudaTierDefaults::cuda_bf16_tc_decode},
-        {"dense_q8_requant", "STRATA_POLY_DENSE_Q8_REQUANT", &CudaTierDefaults::dense_q8_requant},
-        {"gr_norm_q8_fused", "STRATA_POLY_GR_NORM_Q8_FUSED", &CudaTierDefaults::gr_norm_q8_fused},
-        {"gr_q8_down_inject_pair", "STRATA_POLY_GR_Q8_DOWN_INJECT_PAIR", &CudaTierDefaults::gr_q8_down_inject_pair},
-        {"hc_fp8_gr_opt", "STRATA_POLY_HC_FP8_GR_OPT", &CudaTierDefaults::hc_fp8_gr_opt},
-        {"hc_fp8_up_tc", "STRATA_POLY_HC_FP8_UP_TC", &CudaTierDefaults::hc_fp8_up_tc},
+        {"qsa_pair_nvfp4", "STRATA_POLY_QSA_PAIR_NVFP4", &CudaTierDefaults::qsa_pair_nvfp4, EnvBoolParser::kOptionalBool},
+        {"nvfp4_swiglu_fuse", "STRATA_POLY_NVFP4_SWIGLU_FUSE", &CudaTierDefaults::nvfp4_swiglu_fuse, EnvBoolParser::kOptionalBool},
+        {"nvfp4_down_scatter", "STRATA_POLY_NVFP4_DOWN_SCATTER", &CudaTierDefaults::nvfp4_down_scatter, EnvBoolParser::kOptionalBool},
+        {"q8_tma_bk64", "STRATA_POLY_Q8_TMA_BK64", &CudaTierDefaults::q8_tma_bk64, EnvBoolParser::kOptionalBool},
+        {"cuda_gr_planes_mma", "STRATA_POLY_CUDA_GR_PLANES_MMA", &CudaTierDefaults::cuda_gr_planes_mma, EnvBoolParser::kOptionalBool},
+        {"q8p_wide_tc", "STRATA_POLY_Q8P_WIDE_TC", &CudaTierDefaults::q8p_wide_tc, EnvBoolParser::kOptionalBool},
+        {"cuda_bf16_tc_decode", "STRATA_POLY_CUDA_BF16_TC_DECODE", &CudaTierDefaults::cuda_bf16_tc_decode, EnvBoolParser::kOptionalBool},
+        {"dense_q8_requant", "STRATA_POLY_DENSE_Q8_REQUANT", &CudaTierDefaults::dense_q8_requant, EnvBoolParser::kOptionalBool},
+        {"gr_norm_q8_fused", "STRATA_POLY_GR_NORM_Q8_FUSED", &CudaTierDefaults::gr_norm_q8_fused, EnvBoolParser::kOptionalBool},
+        {"gr_q8_down_inject_pair", "STRATA_POLY_GR_Q8_DOWN_INJECT_PAIR", &CudaTierDefaults::gr_q8_down_inject_pair, EnvBoolParser::kOptionalBool},
+        {"hc_fp8_gr_opt", "STRATA_POLY_HC_FP8_GR_OPT", &CudaTierDefaults::hc_fp8_gr_opt, EnvBoolParser::kOptionalBool},
+        {"hc_fp8_up_tc", "STRATA_POLY_HC_FP8_UP_TC", &CudaTierDefaults::hc_fp8_up_tc, EnvBoolParser::kOptionalBool},
+        {"mtp_bf16_to_q8", "STRATA_POLY_MTP_BF16_TO_Q8", &CudaTierDefaults::mtp_bf16_to_q8, EnvBoolParser::kTrimmedMtp},
+        {"cuda_moe_hybrid_tc", "STRATA_POLY_CUDA_MOE_HYBRID_TC", &CudaTierDefaults::cuda_moe_hybrid_tc, EnvBoolParser::kExactOne},
+        {"cuda_fuse_sh_gate_wide", "STRATA_POLY_CUDA_FUSE_SH_GATE_WIDE", &CudaTierDefaults::cuda_fuse_sh_gate_wide, EnvBoolParser::kNotZero},
+        {"wide_fast_n64", "STRATA_POLY_WIDE_FAST_N64", &CudaTierDefaults::wide_fast_n64, EnvBoolParser::kNotZero},
+    };
+
+    auto trimmed_mtp_true = [](const char* raw) noexcept -> bool {
+        while (*raw == ' ' || *raw == '\t' || *raw == '\r' || *raw == '\n') ++raw;
+        size_t len = std::strlen(raw);
+        while (len > 0 && (raw[len - 1] == ' ' || raw[len - 1] == '\t' || raw[len - 1] == '\r' || raw[len - 1] == '\n')) {
+            --len;
+        }
+        if (len == 0 || len > 4) return false;
+        char buf[5] = {};
+        for (size_t i = 0; i < len; ++i) {
+            unsigned char c = static_cast<unsigned char>(raw[i]);
+            if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c - 'A' + 'a');
+            buf[i] = static_cast<char>(c);
+        }
+        return std::strcmp(buf, "1") == 0 || std::strcmp(buf, "true") == 0 || std::strcmp(buf, "on") == 0 ||
+               std::strcmp(buf, "yes") == 0;
     };
 
     std::string out;
@@ -555,7 +601,24 @@ inline std::string format_cuda_tier_precision_switches(const CudaTierDefaults& d
     for (const PrecisionSpec& spec : kSpecs) {
         if (!(d.*(spec.field))) continue;
         const char* v = env_lookup(spec.env);
-        if (v && *v && parse_optional_bool_str(v) == 0) continue;
+        if (v && *v) {
+            bool active = true;
+            switch (spec.parser) {
+                case EnvBoolParser::kOptionalBool:
+                    active = (parse_optional_bool_str(v) != 0);
+                    break;
+                case EnvBoolParser::kExactOne:
+                    active = (v[0] == '1' && v[1] == '\0');
+                    break;
+                case EnvBoolParser::kNotZero:
+                    active = (v[0] != '0');
+                    break;
+                case EnvBoolParser::kTrimmedMtp:
+                    active = trimmed_mtp_true(v);
+                    break;
+            }
+            if (!active) continue;
+        }
         append(spec.label);
     }
     return out;
@@ -618,6 +681,13 @@ inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
     if (d.gr_norm_q8_fused != base.gr_norm_q8_fused) ++n;
     if (d.hc_fp8_gr_opt != base.hc_fp8_gr_opt) ++n;
     if (d.hc_fp8_up_tc != base.hc_fp8_up_tc) ++n;
+    if (d.cuda_kv_cow != base.cuda_kv_cow) ++n;
+    if (d.cuda_copy_seq_batch != base.cuda_copy_seq_batch) ++n;
+    if (d.mtp_bf16_to_q8 != base.mtp_bf16_to_q8) ++n;
+    if (d.cuda_moe_hybrid_tc != base.cuda_moe_hybrid_tc) ++n;
+    if (d.coalesce_warm_unread != base.coalesce_warm_unread) ++n;
+    if (d.cuda_fuse_sh_gate_wide != base.cuda_fuse_sh_gate_wide) ++n;
+    if (d.wide_fast_n64 != base.wide_fast_n64) ++n;
     if (d.cuda_agg_win_outer != base.cuda_agg_win_outer) ++n;
     if (d.cuda_agg_ring_stage != base.cuda_agg_ring_stage) ++n;
     if (d.cuda_agg_ring_stage_cap_mib != base.cuda_agg_ring_stage_cap_mib) ++n;
@@ -679,6 +749,13 @@ inline uint64_t pack_cuda_tier_flags(const CudaTierDefaults& d) noexcept {
     if (d.gr_norm_q8_fused) f |= (uint64_t(1) << 42);
     if (d.hc_fp8_gr_opt) f |= (uint64_t(1) << 43);
     if (d.hc_fp8_up_tc) f |= (uint64_t(1) << 44);
+    if (d.cuda_kv_cow) f |= (uint64_t(1) << 45);
+    if (d.cuda_copy_seq_batch) f |= (uint64_t(1) << 46);
+    if (d.mtp_bf16_to_q8) f |= (uint64_t(1) << 47);
+    if (d.cuda_moe_hybrid_tc) f |= (uint64_t(1) << 48);
+    if (d.coalesce_warm_unread) f |= (uint64_t(1) << 49);
+    if (d.cuda_fuse_sh_gate_wide) f |= (uint64_t(1) << 50);
+    if (d.wide_fast_n64) f |= (uint64_t(1) << 51);
     return f;
 }
 
@@ -728,6 +805,13 @@ inline void unpack_cuda_tier_flags(uint64_t f, CudaTierDefaults& d) noexcept {
     d.gr_norm_q8_fused = (f & (uint64_t(1) << 42)) != 0;
     d.hc_fp8_gr_opt = (f & (uint64_t(1) << 43)) != 0;
     d.hc_fp8_up_tc = (f & (uint64_t(1) << 44)) != 0;
+    d.cuda_kv_cow = (f & (uint64_t(1) << 45)) != 0;
+    d.cuda_copy_seq_batch = (f & (uint64_t(1) << 46)) != 0;
+    d.mtp_bf16_to_q8 = (f & (uint64_t(1) << 47)) != 0;
+    d.cuda_moe_hybrid_tc = (f & (uint64_t(1) << 48)) != 0;
+    d.coalesce_warm_unread = (f & (uint64_t(1) << 49)) != 0;
+    d.cuda_fuse_sh_gate_wide = (f & (uint64_t(1) << 50)) != 0;
+    d.wide_fast_n64 = (f & (uint64_t(1) << 51)) != 0;
 }
 
 inline uint32_t float_to_u32(float v) noexcept {

@@ -8,6 +8,7 @@
 // footprint/bandwidth, and allows all_cached() = true across all backends.
 #pragma once
 
+#include "cuda_hw_topo.hpp"
 #include "strata/quant/fp16.hpp"
 
 #include <algorithm>
@@ -44,10 +45,17 @@ inline bool mtp_bf16_to_q8_enabled_str(const char* raw) noexcept {
            std::strcmp(buf, "yes") == 0;
 }
 
-/// True when STRATA_POLY_MTP_BF16_TO_Q8 is set to a truthy value (default OFF).
+/// True when STRATA_POLY_MTP_BF16_TO_Q8 is set to a truthy value, or auto-promoted by the active CUDA tier
+/// default when unset/empty (default OFF on baseline and non-CUDA backends).
 inline bool mtp_bf16_to_q8_enabled() noexcept {
     const char* v = std::getenv("STRATA_POLY_MTP_BF16_TO_Q8");
-    return v != nullptr && *v != '\0' && mtp_bf16_to_q8_enabled_str(v);
+    if (v != nullptr && *v != '\0') return mtp_bf16_to_q8_enabled_str(v);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    return cuda_detail::active_cuda_tier_defaults().mtp_bf16_to_q8;
+#else
+    return false;
+#endif
 }
 
 inline float bf16_to_f32(uint16_t b) noexcept {

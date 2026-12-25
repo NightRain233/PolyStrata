@@ -103,6 +103,70 @@ class CoalesceWarmUnreadUnitTests(unittest.TestCase):
             self.assertFalse(e_noco._coalesce_warm_unread_enabled())
             self.assertFalse(e_noinfo._coalesce_warm_unread_enabled())
 
+    def test_toggle_honors_engine_auto_flag_and_explicit_override(self):
+        e = _make_engine(n=4, co_read=1, radix_prefix=0, shared_prefix_mib=0)
+        for auto_val in (1, "1", True):
+            e.info["coalesce_warm_unread_auto"] = auto_val
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("STRATA_COALESCE_WARM_UNREAD", None)
+                self.assertTrue(e._coalesce_warm_unread_enabled(), f"expected True for auto={auto_val!r}")
+            with mock.patch.dict(os.environ, {"STRATA_COALESCE_WARM_UNREAD": "   "}):
+                self.assertTrue(e._coalesce_warm_unread_enabled(), f"expected True for whitespace env, auto={auto_val!r}")
+            for raw in ("0", "false", "off", "no"):
+                with mock.patch.dict(os.environ, {"STRATA_COALESCE_WARM_UNREAD": raw}):
+                    self.assertFalse(e._coalesce_warm_unread_enabled(), f"explicit {raw!r} must override auto={auto_val!r}")
+
+        for auto_val in (None, 0, "0", False):
+            if auto_val is None:
+                e.info.pop("coalesce_warm_unread_auto", None)
+            else:
+                e.info["coalesce_warm_unread_auto"] = auto_val
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("STRATA_COALESCE_WARM_UNREAD", None)
+                self.assertFalse(e._coalesce_warm_unread_enabled(), f"expected False for auto={auto_val!r}")
+
+        # Capability checks still gate engine auto-promotion.
+        e_single = _make_engine(n=1, co_read=1)
+        e_single.info["coalesce_warm_unread_auto"] = 1
+        e_noco = _make_engine(n=4, co_read=0)
+        e_noco.info["coalesce_warm_unread_auto"] = 1
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("STRATA_COALESCE_WARM_UNREAD", None)
+            self.assertFalse(e_single._coalesce_warm_unread_enabled())
+            self.assertFalse(e_noco._coalesce_warm_unread_enabled())
+
+    def test_restart_does_not_carry_stale_coalesce_warm_unread_auto(self):
+        self.assertIn("coalesce_warm_unread_auto", StrataEngine._RESTART_FRESH_INFO_KEYS)
+
+        e = _make_engine(n=4, co_read=1)
+        e._info_lock = threading.Lock()
+        e.spawn = ("missing-executable", [])
+        e.close = lambda: None
+        e._clear_recent_seqs = lambda **kw: None
+        e.info["context"] = 8192
+        e.info["coalesce_warm_unread_auto"] = 1
+
+        def fake_init_omitting_auto(self_obj, *_args, **_kwargs):
+            self_obj.info = {"batch_slots": 4, "co_read": 1}
+
+        with mock.patch.object(StrataEngine, "__init__", fake_init_omitting_auto), \
+             mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("STRATA_COALESCE_WARM_UNREAD", None)
+            e.restart(tries=1)
+            self.assertNotIn("coalesce_warm_unread_auto", e.info)
+            self.assertEqual(e.info["context"], 8192)
+            self.assertFalse(e._coalesce_warm_unread_enabled())
+
+        def fake_init_with_auto(self_obj, *_args, **_kwargs):
+            self_obj.info = {"batch_slots": 4, "co_read": 1, "coalesce_warm_unread_auto": 1}
+
+        with mock.patch.object(StrataEngine, "__init__", fake_init_with_auto), \
+             mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("STRATA_COALESCE_WARM_UNREAD", None)
+            e.restart(tries=1)
+            self.assertEqual(e.info["coalesce_warm_unread_auto"], 1)
+            self.assertTrue(e._coalesce_warm_unread_enabled())
+
     def test_estimate_held_slot_unread_locked_rules(self):
         e = _make_engine(n=2)
         with e.slot_cv:

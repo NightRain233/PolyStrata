@@ -2561,7 +2561,8 @@ void test_cuda_kv_cow_prefix_sharing(const fs::path& tmp_dir) {
 
             std::unique_ptr<Engine> ref_eng;
             {
-                ScopedEnv cow_off("STRATA_POLY_CUDA_KV_COW", nullptr);
+                // Explicitly disable KV CoW so sm120-96g-linux Phase 4d auto-promotion does not turn ref_eng into CoW.
+                ScopedEnv cow_off("STRATA_POLY_CUDA_KV_COW", "0");
                 ref_eng = Engine::open(o);
             }
             if (ref_eng->supports_kv_cow_prefix()) {

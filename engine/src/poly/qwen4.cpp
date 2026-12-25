@@ -565,24 +565,39 @@ void Qwen4::drop_qwen4_metal_graphs() {
 #endif
 
 #if defined(STRATA_POLY_HAS_KV_COW)
-bool Qwen4::kv_cow_env_enabled() noexcept {
+int Qwen4::kv_cow_env_state() noexcept {
 #if defined(STRATA_GPU_METAL)
-    static const bool on = [] {
+    static const int st = [] {
         const char* v = std::getenv("STRATA_METAL_KV_COW");
-        return v && v[0] == '1' && v[1] == '\0';
+        return (v && v[0] == '1' && v[1] == '\0') ? 1 : 0;
     }();
-    return on;
+    return st;
 #else
     const char* v = std::getenv("STRATA_POLY_CUDA_KV_COW");
-    return v && v[0] == '1' && v[1] == '\0';
+    if (!v || !*v) return -1;
+    return (v[0] == '1' && v[1] == '\0') ? 1 : 0;
+#endif
+}
+
+bool Qwen4::kv_cow_on() const noexcept {
+    if (kv_cow_env_state_ >= 0) return kv_cow_env_state_ == 1;
+#if defined(STRATA_GPU_METAL)
+    return false;
+#elif !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+      !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    return cuda_detail::active_cuda_tier_defaults().cuda_kv_cow;
+#else
+    return false;
 #endif
 }
 
 bool Qwen4::kv_cow_eligible_at_alloc() const noexcept {
-    return kv_cow_env_on_ &&
 #if defined(STRATA_GPU_METAL)
+    return kv_cow_env_state_ == 1 &&
            opt_.metal_balanced && opt_.kv_grow &&
 #else
+    const bool cow_on = (kv_cow_alloc_latched_ >= 0) ? (kv_cow_alloc_latched_ == 1) : kv_cow_on();
+    return cow_on &&
            // Fail closed when STRATA_POLY_IDX_POOL_FP16=1: CUDA q4_idx_store_pool_f16 / q4_qsa_score_f16 and
            // QsaSegSlot multi-seq score kernels only implement 2-segment CoW addressing for FP32 idx_pool.
            vmm_ && opt_.kv_grow && !idx_pool_fp16() &&
@@ -612,7 +627,13 @@ int64_t Qwen4::uniform_qsa_idx_block() const noexcept {
 }
 
 bool Qwen4::supports_kv_cow_prefix() const {
-    if (!kv_cow_env_on_) return false;
+#if defined(STRATA_GPU_METAL)
+    if (kv_cow_env_state_ != 1) return false;
+#else
+    // Require both alloc-time eligibility latch (so k.kv_cow/b.kv_cow slabs match) and current effective
+    // kv_cow_on() (so an early=true -> final=baseline transition safely disables KV CoW).
+    if (kv_cow_alloc_latched_ != 1 || !kv_cow_on()) return false;
+#endif
 #if defined(STRATA_GPU_METAL)
     if (!opt_.metal_optimize || !gpu::metal::optimize()) return false;
     if (!opt_.kv_grow || !opt_.metal_balanced) return false;
@@ -3578,6 +3599,13 @@ void Qwen4::upload_loop_adapter() {
 }
 
 void Qwen4::alloc_caches() {
+#if defined(STRATA_POLY_HAS_KV_COW) && !defined(STRATA_GPU_METAL)
+    // Latch effective KV CoW state once at allocation time so k.kv_cow / b.kv_cow slab metadata and
+    // auto idx_pool_fp16 precision never disagree across subsequent alloc_caches() re-entries.
+    if (kv_cow_alloc_latched_ < 0) {
+        kv_cow_alloc_latched_ = kv_cow_on() ? 1 : 0;
+    }
+#endif
     // Latch QSA idx_pool precision (and coupled FP16 TC eligibility) once at allocation time so runtime code
     // can never observe a layout mismatch between S.idx_pool (FP32) and S.idx_pool_f16 (FP16) or drop onto
     // the 5x slower SIMT FP16 scorer if active tier defaults change later (e.g. early=true -> final=baseline).
@@ -3589,9 +3617,10 @@ void Qwen4::alloc_caches() {
         idx_pool_fp16_latched_ = cuda_idx_pool_fp16_enabled() ? 1 : 0;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
 #if defined(STRATA_POLY_HAS_KV_COW)
-        // Fail closed on auto idx_pool_fp16 whenever this Engine was opened with KV CoW enabled,
-        // even if a scoped env guard later unset STRATA_POLY_CUDA_KV_COW before alloc_caches().
-        if (kv_cow_env_on_ && g_cuda_idx_pool_fp16_override.load(std::memory_order_relaxed) < 0 &&
+        // Fail closed on auto idx_pool_fp16 whenever this Engine allocates with KV CoW enabled
+        // (explicit env captured at ctor or active CUDA tier default), even if a scoped env guard
+        // later unset STRATA_POLY_CUDA_KV_COW before alloc_caches().
+        if (kv_cow_alloc_latched_ == 1 && g_cuda_idx_pool_fp16_override.load(std::memory_order_relaxed) < 0 &&
             cuda_idx_pool_fp16_env_state() < 0) {
             idx_pool_fp16_latched_ = 0;
         }
@@ -10630,11 +10659,6 @@ int Qwen4::step_wkey_gdn_mode_key() const {
 
 bool Qwen4::step_indirect_meta_eligible(int R, bool is_multi_or_ro_tree) const noexcept {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
-#if defined(STRATA_POLY_HAS_KV_COW)
-    // Fail closed on auto indirect graph whenever this Engine was opened with KV CoW enabled,
-    // even if a scoped env guard later unset STRATA_POLY_CUDA_KV_COW before step().
-    if (kv_cow_env_on_ && poly::cuda_indirect_graph_env_state() != 1) return false;
-#endif
     if (!poly::cuda_indirect_graph_enabled()) return false;
     if (is_multi_or_ro_tree || ro_step_verify_tree_ || ro_step_verify_ || ro_verify_ || step_captures_taps()) {
         return false;

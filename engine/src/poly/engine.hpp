@@ -3803,6 +3803,7 @@ protected:
     bool bell_cap_explicit_ = false;              ///< true when STRATA_POLY_BELL_CAP was explicitly configured
     bool bell_retain_ = true;                     ///< STRATA_POLY_BELL_RETAIN: keep GPU doorbell after KV eviction
     bool started_all_cached_ = false;             ///< true when fill_expert_cache() at load cached 100% of experts
+    bool mtp_bf16_q8_applied_ = false;            ///< true when load_moe() converted draft BF16 routed experts to Q8_0
     bool bell_evict_logged_ = false;              ///< logs once on first all_cached() -> partial-VRAM transition
     void** d_zslots_ = nullptr;                   ///< d_slots_ with zero_slot_ for every expert outside VRAM
     uint8_t* zero_slot_ = nullptr;                ///< an expert of zeros: a miss's products are 0 on the card
