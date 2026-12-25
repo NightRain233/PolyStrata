@@ -1027,6 +1027,328 @@ void test_dims_misaligned_and_guards(std::mt19937& rng, cudaStream_t st) {
     std::printf("[5] idx_dim=64, misaligned fallback, geometry guards       : PASS\n");
 }
 
+// 6) Edge cases: rows=64 (done bit 63), idx_dim=256 (k_reg[8]), FP16 CUDA Graph replay,
+//    n_act=1 uniform prefix + exact b_end==pb boundary, negative pfx_blocks, and top_blocks==-1 with nv==0.
+void test_extra_edge_cases(std::mt19937& rng, cudaStream_t st) {
+    // 6a) rows == 64 (bit 63 of 64-bit done mask in multi-group Step 4b), FP32 & FP16.
+    {
+        constexpr int rows = 64, idx_heads = 4, idx_dim = 128, idx_block = 4, top_blocks = 8;
+        constexpr int pfx_blocks = 16, max_blocks = 32, score_stride = 40;
+        static_assert(rows == kQsaSegMaxRows, "bit 63 test expects rows == kQsaSegMaxRows");
+        auto pfxA32 = rand_uniform((size_t) pfx_blocks * idx_dim, rng);
+        auto pfxB32 = rand_uniform((size_t) pfx_blocks * idx_dim, rng);
+        auto sfx32 = rand_uniform((size_t) max_blocks * idx_dim, rng);
+        auto pfxA16 = to_f16_vec(pfxA32), pfxB16 = to_f16_vec(pfxB32), sfx16 = to_f16_vec(sfx32);
+        DevBuf<float> d_pfxA32(pfxA32.size()), d_pfxB32(pfxB32.size()), d_sfx32(sfx32.size());
+        DevBuf<uint16_t> d_pfxA16(pfxA16.size()), d_pfxB16(pfxB16.size()), d_sfx16(sfx16.size());
+        d_pfxA32.upload(pfxA32);
+        d_pfxB32.upload(pfxB32);
+        d_sfx32.upload(sfx32);
+        d_pfxA16.upload(pfxA16);
+        d_pfxB16.upload(pfxB16);
+        d_sfx16.upload(sfx16);
+
+        std::vector<QsaSegSlot> sl32(rows), sl16(rows);
+        std::vector<long long> at((size_t) rows * 2);
+        QsaSegRowMap rm{};
+        for (int r = 0; r < rows; ++r) {
+            rm.slot[r] = static_cast<uint8_t>(r);
+            const int nv = (r == rows - 1) ? max_blocks : (20 + (r % 13));
+            at[2 * r] = (long long) nv * idx_block - 1;
+            at[2 * r + 1] = at[2 * r];
+            if (r == rows - 1) {
+                sl32[r].idx_pool = slot_mut_ptr(d_sfx32.ptr);
+                sl16[r].idx_pool = slot_mut_ptr(d_sfx16.ptr);
+            } else if ((r & 1) == 0) {
+                sl32[r].pfx_idx_pool = slot_const_ptr(d_pfxA32.ptr);
+                sl32[r].idx_pool = slot_mut_ptr(d_sfx32.ptr);
+                sl32[r].pfx_blocks = pfx_blocks;
+                sl16[r].pfx_idx_pool = slot_const_ptr(d_pfxA16.ptr);
+                sl16[r].idx_pool = slot_mut_ptr(d_sfx16.ptr);
+                sl16[r].pfx_blocks = pfx_blocks;
+            } else {
+                sl32[r].pfx_idx_pool = slot_const_ptr(d_pfxB32.ptr);
+                sl32[r].idx_pool = slot_mut_ptr(d_sfx32.ptr);
+                sl32[r].pfx_blocks = 12;
+                sl16[r].pfx_idx_pool = slot_const_ptr(d_pfxB16.ptr);
+                sl16[r].idx_pool = slot_mut_ptr(d_sfx16.ptr);
+                sl16[r].pfx_blocks = 12;
+            }
+        }
+        auto iq = rand_uniform((size_t) rows * idx_heads * idx_dim, rng);
+        const std::vector<float> canary((size_t) rows * score_stride, kCanary);
+        DevBuf<float> d_iq(iq.size()), d_got(canary.size()), d_ref(canary.size());
+        DevBuf<long long> d_at(at.size());
+        DevBuf<QsaSegSlot> d_sl32(rows), d_sl16(rows);
+        d_iq.upload(iq);
+        d_at.upload(at);
+        d_sl32.upload(sl32);
+        d_sl16.upload(sl16);
+
+        d_got.upload(canary);
+        d_ref.upload(canary);
+        q4_qsa_score_seg(d_iq.ptr, d_sl32.ptr, rm, d_at.ptr, d_ref.ptr, score_stride, max_blocks,
+                         top_blocks, idx_heads, idx_dim, idx_block, rows, st);
+        check(q4_qsa_score_seg_shared_pfx(d_iq.ptr, d_sl32.ptr, rm, d_at.ptr, d_got.ptr, score_stride, max_blocks,
+                                          top_blocks, idx_heads, idx_dim, idx_block, rows, st, nullptr, 0, false),
+              "rows=64 fp32 launch failed");
+        ck(cudaStreamSynchronize(st), "sync rows=64 fp32");
+        verify_bit_exact("rows_64_done_bit63_fp32", d_got.download(), d_ref.download(),
+                         at, rows, score_stride, max_blocks, top_blocks, idx_block);
+
+        d_got.upload(canary);
+        d_ref.upload(canary);
+        launch_ref_f16(d_iq.ptr, d_sl16.ptr, rm, d_at.ptr, d_ref.ptr, score_stride, max_blocks,
+                       top_blocks, idx_heads, idx_dim, idx_block, rows, st);
+        check(q4_qsa_score_seg_shared_pfx(d_iq.ptr, d_sl16.ptr, rm, d_at.ptr, d_got.ptr, score_stride, max_blocks,
+                                          top_blocks, idx_heads, idx_dim, idx_block, rows, st, nullptr, 0, true),
+              "rows=64 fp16 launch failed");
+        ck(cudaStreamSynchronize(st), "sync rows=64 fp16");
+        verify_bit_exact("rows_64_done_bit63_fp16", d_got.download(), d_ref.download(),
+                         at, rows, score_stride, max_blocks, top_blocks, idx_block);
+    }
+
+    // 6b) idx_dim == 256 (full k_reg[8]), uniform prefix + mixed multi-group, FP32 & FP16.
+    {
+        constexpr int rows = 5, idx_heads = 4, idx_dim = 256, idx_block = 4, top_blocks = 8;
+        constexpr int pfx_blocks = 16, max_blocks = 28, score_stride = 32;
+        auto pfx32 = rand_uniform((size_t) pfx_blocks * idx_dim, rng);
+        auto sfxA32 = rand_uniform((size_t) (max_blocks - pfx_blocks) * idx_dim, rng);
+        auto sfxB32 = rand_uniform((size_t) max_blocks * idx_dim, rng);
+        auto pfx16 = to_f16_vec(pfx32), sfxA16 = to_f16_vec(sfxA32), sfxB16 = to_f16_vec(sfxB32);
+        DevBuf<float> d_pfx32(pfx32.size()), d_sfxA32(sfxA32.size()), d_sfxB32(sfxB32.size());
+        DevBuf<uint16_t> d_pfx16(pfx16.size()), d_sfxA16(sfxA16.size()), d_sfxB16(sfxB16.size());
+        d_pfx32.upload(pfx32);
+        d_sfxA32.upload(sfxA32);
+        d_sfxB32.upload(sfxB32);
+        d_pfx16.upload(pfx16);
+        d_sfxA16.upload(sfxA16);
+        d_sfxB16.upload(sfxB16);
+
+        std::vector<QsaSegSlot> sl32(rows), sl16(rows);
+        std::vector<long long> at((size_t) rows * 2);
+        QsaSegRowMap rm{};
+        for (int r = 0; r < rows; ++r) {
+            rm.slot[r] = static_cast<uint8_t>(r);
+            at[2 * r] = (long long) (18 + r * 2) * idx_block - 1;
+            at[2 * r + 1] = at[2 * r];
+            if (r < 3) {
+                sl32[r].pfx_idx_pool = slot_const_ptr(d_pfx32.ptr);
+                sl32[r].idx_pool = slot_mut_ptr(d_sfxA32.ptr);
+                sl32[r].pfx_blocks = pfx_blocks;
+                sl16[r].pfx_idx_pool = slot_const_ptr(d_pfx16.ptr);
+                sl16[r].idx_pool = slot_mut_ptr(d_sfxA16.ptr);
+                sl16[r].pfx_blocks = pfx_blocks;
+            } else {
+                sl32[r].idx_pool = slot_mut_ptr(d_sfxB32.ptr);
+                sl16[r].idx_pool = slot_mut_ptr(d_sfxB16.ptr);
+            }
+        }
+        auto iq = rand_uniform((size_t) rows * idx_heads * idx_dim, rng);
+        const std::vector<float> canary((size_t) rows * score_stride, kCanary);
+        DevBuf<float> d_iq(iq.size()), d_got(canary.size()), d_ref(canary.size());
+        DevBuf<long long> d_at(at.size());
+        DevBuf<QsaSegSlot> d_sl32(rows), d_sl16(rows);
+        d_iq.upload(iq);
+        d_at.upload(at);
+        d_sl32.upload(sl32);
+        d_sl16.upload(sl16);
+
+        for (int n_run : {3, rows}) {  // 3 = uniform prefix (uni_mode=1), 5 = mixed (uni_mode=0)
+            d_got.upload(canary);
+            d_ref.upload(canary);
+            q4_qsa_score_seg(d_iq.ptr, d_sl32.ptr, rm, d_at.ptr, d_ref.ptr, score_stride, max_blocks,
+                             top_blocks, idx_heads, idx_dim, idx_block, n_run, st);
+            check(q4_qsa_score_seg_shared_pfx(d_iq.ptr, d_sl32.ptr, rm, d_at.ptr, d_got.ptr, score_stride, max_blocks,
+                                              top_blocks, idx_heads, idx_dim, idx_block, n_run, st, nullptr, 0, false),
+                  "idx_dim=256 fp32 launch failed");
+            ck(cudaStreamSynchronize(st), "sync d256 fp32");
+            verify_bit_exact(n_run == 3 ? "idx_dim_256_uni_fp32" : "idx_dim_256_mix_fp32",
+                             d_got.download(), d_ref.download(), at, n_run, score_stride, max_blocks, top_blocks, idx_block);
+
+            d_got.upload(canary);
+            d_ref.upload(canary);
+            launch_ref_f16(d_iq.ptr, d_sl16.ptr, rm, d_at.ptr, d_ref.ptr, score_stride, max_blocks,
+                           top_blocks, idx_heads, idx_dim, idx_block, n_run, st);
+            check(q4_qsa_score_seg_shared_pfx(d_iq.ptr, d_sl16.ptr, rm, d_at.ptr, d_got.ptr, score_stride, max_blocks,
+                                              top_blocks, idx_heads, idx_dim, idx_block, n_run, st, nullptr, 0, true),
+                  "idx_dim=256 fp16 launch failed");
+            ck(cudaStreamSynchronize(st), "sync d256 fp16");
+            verify_bit_exact(n_run == 3 ? "idx_dim_256_uni_fp16" : "idx_dim_256_mix_fp16",
+                             d_got.download(), d_ref.download(), at, n_run, score_stride, max_blocks, top_blocks, idx_block);
+        }
+    }
+
+    // 6c) n_act==1 uniform prefix + exact b_end==pb (pfx_blocks=16, max_blocks=24) + negative pfx_blocks clamped to 0.
+    {
+        constexpr int idx_heads = 4, idx_dim = 128, idx_block = 4, top_blocks = 4;
+        constexpr int pfx_blocks = 16, max_blocks = 24, score_stride = 32;
+        auto pfx32 = rand_uniform((size_t) pfx_blocks * idx_dim, rng);
+        auto sfx32 = rand_uniform((size_t) max_blocks * idx_dim, rng);
+        DevBuf<float> d_pfx32(pfx32.size()), d_sfx32(sfx32.size());
+        d_pfx32.upload(pfx32);
+        d_sfx32.upload(sfx32);
+
+        // Subcase: n_act==1 (row 0 inactive with null pools, row 1 active with pfx_blocks=16 == exact b_end of CTA 1).
+        std::vector<QsaSegSlot> sl(2);
+        sl[1].pfx_idx_pool = slot_const_ptr(d_pfx32.ptr);
+        sl[1].idx_pool = slot_mut_ptr(d_sfx32.ptr);
+        sl[1].pfx_blocks = pfx_blocks;
+        std::vector<long long> at = {(long long) top_blocks * idx_block - 1, 0, 22LL * idx_block - 1, 0};
+        QsaSegRowMap rm{};
+        rm.slot[0] = 0;
+        rm.slot[1] = 1;
+        auto iq = rand_uniform((size_t) 2 * idx_heads * idx_dim, rng);
+        const std::vector<float> canary((size_t) 2 * score_stride, kCanary);
+        DevBuf<float> d_iq(iq.size()), d_got(canary.size()), d_ref(canary.size());
+        DevBuf<long long> d_at(at.size());
+        DevBuf<QsaSegSlot> d_sl(2);
+        d_iq.upload(iq);
+        d_at.upload(at);
+        d_sl.upload(sl);
+        d_got.upload(canary);
+        d_ref.upload(canary);
+        q4_qsa_score_seg(d_iq.ptr, d_sl.ptr, rm, d_at.ptr, d_ref.ptr, score_stride, max_blocks,
+                         top_blocks, idx_heads, idx_dim, idx_block, 2, st);
+        check(q4_qsa_score_seg_shared_pfx(d_iq.ptr, d_sl.ptr, rm, d_at.ptr, d_got.ptr, score_stride, max_blocks,
+                                          top_blocks, idx_heads, idx_dim, idx_block, 2, st),
+              "n_act=1 b_end==pb launch failed");
+        ck(cudaStreamSynchronize(st), "sync n_act=1 b_end==pb");
+        verify_bit_exact("n_act1_uni_pfx_bend_eq_pb", d_got.download(), d_ref.download(),
+                         at, 2, score_stride, max_blocks, top_blocks, idx_block);
+
+        // Subcase: negative pfx_blocks must clamp to 0 and never dereference bogus pfx_idx_pool.
+        sl[0].pfx_idx_pool = slot_const_ptr(reinterpret_cast<const void*>(uintptr_t(0xDEAD0000ULL)));
+        sl[0].idx_pool = slot_mut_ptr(d_sfx32.ptr);
+        sl[0].pfx_blocks = -5;
+        sl[1].pfx_idx_pool = slot_const_ptr(reinterpret_cast<const void*>(uintptr_t(0xBEEF0000ULL)));
+        sl[1].idx_pool = slot_mut_ptr(d_sfx32.ptr);
+        sl[1].pfx_blocks = -1;
+        at = {18LL * idx_block - 1, 0, 21LL * idx_block - 1, 0};
+        d_sl.upload(sl);
+        d_at.upload(at);
+        d_got.upload(canary);
+        d_ref.upload(canary);
+        q4_qsa_score_seg(d_iq.ptr, d_sl.ptr, rm, d_at.ptr, d_ref.ptr, score_stride, max_blocks,
+                         top_blocks, idx_heads, idx_dim, idx_block, 2, st);
+        check(q4_qsa_score_seg_shared_pfx(d_iq.ptr, d_sl.ptr, rm, d_at.ptr, d_got.ptr, score_stride, max_blocks,
+                                          top_blocks, idx_heads, idx_dim, idx_block, 2, st),
+              "negative pfx_blocks launch failed");
+        ck(cudaStreamSynchronize(st), "sync negative pfx_blocks");
+        verify_bit_exact("negative_pfx_blocks", d_got.download(), d_ref.download(),
+                         at, 2, score_stride, max_blocks, top_blocks, idx_block);
+    }
+
+    // 6d) top_blocks == -1 with empty row (at[2*r] == -1, nv == 0) holding null pool pointers.
+    {
+        constexpr int idx_heads = 4, idx_dim = 128, idx_block = 4, top_blocks = -1;
+        constexpr int max_blocks = 16, score_stride = 24, rows = 2;
+        auto sfx32 = rand_uniform((size_t) max_blocks * idx_dim, rng);
+        DevBuf<float> d_sfx32(sfx32.size());
+        d_sfx32.upload(sfx32);
+        std::vector<QsaSegSlot> sl(rows);
+        sl[1].idx_pool = slot_mut_ptr(d_sfx32.ptr);  // sl[0] stays all-null
+        QsaSegRowMap rm{};
+        rm.slot[0] = 0;
+        rm.slot[1] = 1;
+        auto iq = rand_uniform((size_t) rows * idx_heads * idx_dim, rng);
+        const std::vector<float> canary((size_t) rows * score_stride, kCanary);
+        DevBuf<float> d_iq(iq.size()), d_got(canary.size()), d_ref(canary.size());
+        DevBuf<long long> d_at(rows * 2);
+        DevBuf<QsaSegSlot> d_sl(rows);
+        d_iq.upload(iq);
+        d_sl.upload(sl);
+
+        for (int all_empty : {0, 1}) {
+            std::vector<long long> at = {-1, 0, all_empty ? -1LL : (10LL * idx_block - 1), 0};
+            d_at.upload(at);
+            d_got.upload(canary);
+            d_ref.upload(canary);
+            q4_qsa_score_seg(d_iq.ptr, d_sl.ptr, rm, d_at.ptr, d_ref.ptr, score_stride, max_blocks,
+                             top_blocks, idx_heads, idx_dim, idx_block, rows, st);
+            check(q4_qsa_score_seg_shared_pfx(d_iq.ptr, d_sl.ptr, rm, d_at.ptr, d_got.ptr, score_stride, max_blocks,
+                                              top_blocks, idx_heads, idx_dim, idx_block, rows, st),
+                  "top_blocks=-1 nv=0 launch failed");
+            ck(cudaStreamSynchronize(st), "sync top_blocks=-1 nv=0");
+            verify_bit_exact(all_empty ? "top_m1_all_empty" : "top_m1_mixed_empty",
+                             d_got.download(), d_ref.download(), at, rows, score_stride, max_blocks, top_blocks, idx_block);
+        }
+    }
+
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    // 6e) CUDA Graph capture/replay with pool_f16 == true and swapped d_row_map / d_at.
+    {
+        constexpr int idx_heads = 4, idx_dim = 128, idx_block = 4, top_blocks = 8;
+        constexpr int n_slots = 3, pfx_blocks = 24, max_blocks = 40, score_stride = 48, rows = 4, row_off = 3;
+        auto pfx16 = to_f16_vec(rand_uniform((size_t) pfx_blocks * idx_dim, rng));
+        auto sfx016 = to_f16_vec(rand_uniform((size_t) (max_blocks - pfx_blocks) * idx_dim, rng));
+        auto sfx116 = to_f16_vec(rand_uniform((size_t) (max_blocks - pfx_blocks) * idx_dim, rng));
+        auto sfx216 = to_f16_vec(rand_uniform((size_t) max_blocks * idx_dim, rng));
+        DevBuf<uint16_t> d_pfx16(pfx16.size()), d_sfx016(sfx016.size()), d_sfx116(sfx116.size()), d_sfx216(sfx216.size());
+        d_pfx16.upload(pfx16);
+        d_sfx016.upload(sfx016);
+        d_sfx116.upload(sfx116);
+        d_sfx216.upload(sfx216);
+
+        std::vector<QsaSegSlot> sl16(n_slots);
+        sl16[0].pfx_idx_pool = slot_const_ptr(d_pfx16.ptr);
+        sl16[0].idx_pool = slot_mut_ptr(d_sfx016.ptr);
+        sl16[0].pfx_blocks = pfx_blocks;
+        sl16[1].pfx_idx_pool = slot_const_ptr(d_pfx16.ptr);
+        sl16[1].idx_pool = slot_mut_ptr(d_sfx116.ptr);
+        sl16[1].pfx_blocks = pfx_blocks;
+        sl16[2].idx_pool = slot_mut_ptr(d_sfx216.ptr);
+
+        auto iq = rand_uniform((size_t) rows * idx_heads * idx_dim, rng);
+        const std::vector<float> canary((size_t) rows * score_stride, kCanary);
+        DevBuf<float> d_iq(iq.size()), d_got(canary.size()), d_ref(canary.size());
+        DevBuf<long long> d_at(rows * 2);
+        DevBuf<QsaSegSlot> d_sl16(n_slots);
+        DevBuf<QsaSegRowMap> d_rm(1);
+        d_iq.upload(iq);
+        d_sl16.upload(sl16);
+
+        QsaSegRowMap rm_a{}, rm_b{}, empty_rm{};
+        const uint8_t map_a[rows] = {0, 1, 2, 0};
+        const uint8_t map_b[rows] = {2, 0, 1, 2};
+        for (int r = 0; r < rows; ++r) {
+            rm_a.slot[row_off + r] = map_a[r];
+            rm_b.slot[row_off + r] = map_b[r];
+        }
+        std::vector<long long> at_a = {30 * 4 - 1, 0, 36 * 4 - 1, 0, 8 * 4 - 1, 0, 28 * 4 - 1, 0};
+        std::vector<long long> at_b = {32 * 4 - 1, 0, 20 * 4 - 1, 0, 38 * 4 - 1, 0, 34 * 4 - 1, 0};
+
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "f16 graph begin");
+        check(q4_qsa_score_seg_shared_pfx(d_iq.ptr, d_sl16.ptr, empty_rm, d_at.ptr, d_got.ptr, score_stride, max_blocks,
+                                          top_blocks, idx_heads, idx_dim, idx_block, rows, st, d_rm.ptr, row_off, true),
+              "f16 graph capture launch failed");
+        ck(cudaStreamEndCapture(st, &graph), "f16 graph end");
+        ck(cudaGraphInstantiateWithFlags(&exec, graph, 0), "f16 graph inst");
+
+        for (int pass = 0; pass < 2; ++pass) {
+            const auto& rm_cur = pass == 0 ? rm_a : rm_b;
+            const auto& at_cur = pass == 0 ? at_a : at_b;
+            d_rm.upload(std::vector<QsaSegRowMap>{rm_cur});
+            d_at.upload(at_cur);
+            d_got.upload(canary);
+            d_ref.upload(canary);
+            ck(cudaGraphLaunch(exec, st), "f16 graph launch");
+            launch_ref_f16(d_iq.ptr, d_sl16.ptr, empty_rm, d_at.ptr, d_ref.ptr, score_stride, max_blocks,
+                           top_blocks, idx_heads, idx_dim, idx_block, rows, st, d_rm.ptr, row_off);
+            ck(cudaStreamSynchronize(st), "sync f16 graph");
+            verify_bit_exact(pass == 0 ? "cuda_graph_f16_A" : "cuda_graph_f16_B",
+                             d_got.download(), d_ref.download(), at_cur, rows, score_stride, max_blocks, top_blocks, idx_block);
+        }
+        ck(cudaGraphExecDestroy(exec), "f16 graphExecDestroy");
+        ck(cudaGraphDestroy(graph), "f16 graphDestroy");
+    }
+#endif
+
+    std::printf("[6] R=64 bit63, d=256, n_act=1/b_end==pb, neg pb, nv=0, f16 graph: PASS (0-ULP)\n");
+}
+
 // 6) --bench mode: 10 layers, cold-L2 (256 MiB flush) + warm-L2 across 16x32K, 8x64K, and 4x128K shapes.
 void run_bench(std::mt19937& rng, cudaStream_t st) {
     struct BenchShape {
@@ -1106,13 +1428,15 @@ void run_bench(std::mt19937& rng, cudaStream_t st) {
                     q4_qsa_score_seg(d_iq.ptr, l_sl32[l].ptr, rm, d_at.ptr, d_sc.ptr, s.max_blocks, s.max_blocks,
                                      top_blocks, idx_heads, idx_dim, idx_block, s.rows, st);
                 } else if (mode == 1) {
-                    q4_qsa_score_seg_shared_pfx(d_iq.ptr, l_sl32[l].ptr, rm, d_at.ptr, d_sc.ptr, s.max_blocks,
-                                                s.max_blocks, top_blocks, idx_heads, idx_dim, idx_block, s.rows, st,
-                                                nullptr, 0, false);
+                    check(q4_qsa_score_seg_shared_pfx(d_iq.ptr, l_sl32[l].ptr, rm, d_at.ptr, d_sc.ptr, s.max_blocks,
+                                                      s.max_blocks, top_blocks, idx_heads, idx_dim, idx_block, s.rows,
+                                                      st, nullptr, 0, false),
+                          "bench shared_pfx fp32 failed");
                 } else {
-                    q4_qsa_score_seg_shared_pfx(d_iq.ptr, l_sl16[l].ptr, rm, d_at.ptr, d_sc.ptr, s.max_blocks,
-                                                s.max_blocks, top_blocks, idx_heads, idx_dim, idx_block, s.rows, st,
-                                                nullptr, 0, true);
+                    check(q4_qsa_score_seg_shared_pfx(d_iq.ptr, l_sl16[l].ptr, rm, d_at.ptr, d_sc.ptr, s.max_blocks,
+                                                      s.max_blocks, top_blocks, idx_heads, idx_dim, idx_block, s.rows,
+                                                      st, nullptr, 0, true),
+                          "bench shared_pfx fp16 failed");
                 }
             };
             // Warmup
@@ -1172,6 +1496,7 @@ int main(int argc, char** argv) {
     test_boundary_cta_straddle(rng, st);
     test_indirect_row_map_and_graph(rng, st);
     test_dims_misaligned_and_guards(rng, st);
+    test_extra_edge_cases(rng, st);
 
     ck(cudaStreamDestroy(st), "streamDestroy");
     std::printf("ALL poly_qsa_shared_pfx_test checks PASSED\n");

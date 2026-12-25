@@ -64,10 +64,9 @@ __device__ __forceinline__ float warp_sum(float v) {
 #endif
 }
 
-// Strict-aliasing-safe vectorized 4 x FP16 (64-bit) load -> float4.
+// Callers guarantee 8B alignment via kb_aligned<true>(kb); memcpy into __half2 avoids strict-aliasing UB.
 __device__ __forceinline__ float4 load_f16_4(const uint16_t* p) {
-    uint2 raw;
-    memcpy(&raw, p, sizeof(raw));
+    const uint2 raw = *reinterpret_cast<const uint2*>(p);
     __half2 h0, h1;
     memcpy(&h0, &raw.x, sizeof(h0));
     memcpy(&h1, &raw.y, sizeof(h1));
@@ -198,7 +197,7 @@ q4_qsa_score_seg_shared_pfx_kernel(const float* __restrict__ idx_q,
         const long long p = at[2 * tid];
         const long long nv = (p + 1) / idx_block;
         s_nv[tid] = nv;
-        if (nv > top_blocks) {
+        if (nv > top_blocks && nv > 0) {
             const uint8_t sid = d_row_map ? d_row_map->slot[row_off + tid] : row_map.slot[tid];
             const QsaSegSlot* const sl = &d_slots[sid];
             s_pfx_blk[tid] = sl->pfx_blocks > 0 ? sl->pfx_blocks : 0;
@@ -222,7 +221,7 @@ q4_qsa_score_seg_shared_pfx_kernel(const float* __restrict__ idx_q,
         const void* pfx0 = nullptr;
         const void* sfx0 = nullptr;
         int32_t pb0 = 0;
-        const int b_end = (b0 + 8 < max_blocks) ? (b0 + 8) : max_blocks;
+        const int b_end = (max_blocks - b0 > 8) ? (b0 + 8) : max_blocks;
 
         for (int r = 0; r < rows; ++r) {
             const long long nv = s_nv[r];
@@ -330,6 +329,7 @@ q4_qsa_score_seg_shared_pfx_kernel(const float* __restrict__ idx_q,
     }
 
     // Step 4b: general multi-group path using a 64-bit completion mask (n_act <= kQsaSegMaxRows == 64).
+    static_assert(kQsaSegMaxRows <= 64, "64-bit done mask requires kQsaSegMaxRows <= 64");
     uint64_t done = 0ULL;
     for (int i = 0; i < n_act; ++i) {
         if ((done >> i) & 1ULL) continue;

@@ -24,6 +24,7 @@
 #include "npu_xdna_linear.hpp"
 #endif
 #include "q35_scratch_arena.hpp"
+#include "qsa_tree_shared_pfx.hpp"
 #include "qwen4_compact_idx.hpp"
 #include "gdn_state_bf16.hpp"
 #include "qwen4_kernels.hpp"
@@ -49,7 +50,6 @@
 #include "strata/poly/kernels.hpp"
 #if defined(STRATA_GPU_METAL)
 #include "gdn_step_adjoint.hpp"
-#include "qsa_tree_shared_pfx.hpp"
 #include "qwen4_ple_mtp.hpp"
 #include "strata/gpu/metal.hpp"
 #include "../../metal/src/poly/bell_compat.hpp"

@@ -12,7 +12,7 @@
 
 namespace strata::poly {
 
-/// Parse STRATA_METAL_QSA_TREE_SHARED_PFX value (default OFF): only "1" / "true" / "on" / "yes"
+/// Parse STRATA_METAL_QSA_TREE_SHARED_PFX / STRATA_POLY_QSA_SHARED_PFX value (default OFF): only "1" / "true" / "on" / "yes"
 /// (ASCII case-insensitive) enables; unset, empty, "0", "false", "off", "no", and other values return false.
 inline bool parse_qsa_tree_shared_pfx_env(const char* raw) noexcept {
     if (!raw || !*raw) return false;

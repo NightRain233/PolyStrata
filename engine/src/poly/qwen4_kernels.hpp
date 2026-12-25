@@ -1634,7 +1634,7 @@ void q4_qsa_score_seg(const float* idx_q, const QsaSegSlot* d_slots, QsaSegRowMa
                       const QsaSegRowMap* d_row_map = nullptr, int row_off = 0);
 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-/// Opt-in single-launch grouped shared-prefix QSA indexer scoring over `QsaSegSlot` (`rows` in [1, kQsaSegMaxRows]).
+/// Opt-in single-launch grouped shared-prefix QSA indexer scoring over `QsaSegSlot` (`rows` in [2, kQsaSegMaxRows]).
 /// Groups rows sharing `(pfx_idx_pool, pfx_blocks)` (prefix blocks) or `idx_pool` (suffix/non-CoW blocks) on-device
 /// in shared memory so each unique pooled key block is read ONCE per warp and reused across all rows in the group
 /// (0-ULP bit-exact to `q4_qsa_score_seg`). Supports AR/Linear/BMTP, mixed multi-room batches, FP32/FP16 `idx_pool`,
