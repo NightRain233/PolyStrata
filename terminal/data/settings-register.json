@@ -55304,6 +55304,51 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_QSA_TOPK_V2",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qsa_topk_v2_test.cu",
+     "line": 203,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/qsa_topk_v2_test.cu",
+     "line": 214,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/qwen4_qsa_topk_v2.cu",
+     "line": 547,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "exploratory: Default OFF (0); set =1/true/on/yes to enable single-launch 1024-thread 11/11/10-bit radix q4_qsa_topk_seg v2 kernel (0 B extra scratch, 0-ULP bit-exact, ~8.7 KiB static SMEM). Measured 3.0x-6.4x faster than legacy 256T kernel at 32K-128K (10L CUDA Graph microbench, RTX PRO 6000 Blackwell sm_120 CUDA 13.0).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_QSA_UNION",
    "backends": [
     "cuda-hip"

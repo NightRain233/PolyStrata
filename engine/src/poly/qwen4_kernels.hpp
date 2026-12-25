@@ -1683,6 +1683,25 @@ bool q4_qsa_score_seg_shared_pfx(const float* idx_q, const QsaSegSlot* d_slots, 
 void q4_qsa_topk_seg(const float* score, int score_stride, int32_t* sel_ids, int sel_cap, int32_t* sel_count,
                      int top_blocks, int idx_block, const long long* at, int rows, void* stream);
 
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+/// Strict ASCII case-insensitive boolean env parser for STRATA_POLY_QSA_TOPK_V2 ("1", "true", "on", "yes").
+bool parse_qsa_topk_v2_env(const char* raw) noexcept;
+
+/// True when opt-in single-launch 1024-thread 11-bit radix q4_qsa_topk_seg v2 is enabled (default OFF).
+bool qsa_topk_v2_enabled() noexcept;
+
+/// Test override for STRATA_POLY_QSA_TOPK_V2: -1 = read env (default OFF), 0 = force OFF, 1 = force ON.
+void q4_qsa_topk_v2_override(int mode) noexcept;
+
+/// Pre-check SM70+ kernel attributes outside CUDA stream capture (call once before graph capture when enabled).
+bool q4_qsa_topk_v2_prepare(void* stream = nullptr) noexcept;
+
+/// Opt-in single-launch 1024-thread 11-bit radix top-K kernel for q4_qsa_topk_seg (0 B extra scratch, CUDA SM70+).
+/// Returns true if launched, false to fall back to the legacy q4_qsa_topk_seg_kernel.
+bool q4_qsa_topk_seg_v2(const float* score, int score_stride, int32_t* sel_ids, int sel_cap, int32_t* sel_count,
+                        int top_blocks, int idx_block, const long long* at, int rows, void* stream);
+#endif
+
 /// Single-launch multi-segment concurrent batch attention over `QsaSegSlot` for ALL 4 KV formats
 /// (fp16, q8_0, nvfp4, q4_0), supporting both dense causal (`sparse == false`) and sparse QSA (`sparse == true`),
 /// with optional fused sigmoid gate (`qg != nullptr`) and fused Q8_1 quantization (`q8_out != nullptr`).
