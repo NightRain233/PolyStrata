@@ -221,6 +221,7 @@ struct MetalTierDefaults {
     bool qsa_hk_qkv_overlap = false;      // STRATA_METAL_QSA_HK_QKV_OVERLAP
     int short_read_no_stage_max = 0;      // STRATA_METAL_SHORT_READ_NO_STAGE_MAX (0 = off)
     bool scratch_sized_regrow = false;    // STRATA_METAL_SCRATCH_SIZED_REGROW
+    bool mmq_sized_alloc = false;         // STRATA_METAL_MMQ_SIZED_ALLOC
     int stream_warmup_rounds = 0;         // STRATA_METAL_STREAM_WARMUP_ROUNDS (0 = legacy)
     int partial_auto_window = 0;          // STRATA_METAL_PARTIAL_AUTO_WINDOW (0 = legacy cap 2)
     bool step_bell = false;               // STRATA_METAL_STEP_BELL

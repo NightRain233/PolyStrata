@@ -28722,6 +28722,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_MMQ_SIZED_ALLOC",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 16744,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Proportional Metal deferred MoE MMQ/mqx allocation buckets ({128, 256, 512, rows_}) instead of materializing full prompt-batch rows_ on short prompts, with safe in-prompt regrow on larger batches. Default OFF on all Metal tiers; set =1 to opt in, =0 to force off.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_MM_16X32",
    "backends": [
     "metal"

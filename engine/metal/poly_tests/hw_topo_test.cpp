@@ -693,6 +693,7 @@ void check_all_tier_defaults_baseline(const MetalTierDefaults& d) {
     CHECK(!d.qsa_hk_qkv_overlap);
     CHECK(d.short_read_no_stage_max == 0);
     CHECK(!d.scratch_sized_regrow);
+    CHECK(!d.mmq_sized_alloc);
     CHECK(d.stream_warmup_rounds == 0);
     CHECK(d.partial_auto_window == 0);
     CHECK(!d.step_bell);
@@ -788,6 +789,7 @@ void check_all_tier_defaults_apple10_64g(const MetalTierDefaults& d) {
     CHECK(!d.qsa_hk_qkv_overlap);
     CHECK(d.short_read_no_stage_max == 0);
     CHECK(!d.scratch_sized_regrow);
+    CHECK(!d.mmq_sized_alloc);
     CHECK(d.stream_warmup_rounds == 0);
     CHECK(d.partial_auto_window == 0);
     CHECK(!d.step_bell);
