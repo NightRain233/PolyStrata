@@ -1216,6 +1216,146 @@ void test_ring_stage_cap_and_async_return_policy() {
           "run drain: prefill-sized n=1024 always drains");
 }
 
+void test_residency_policy() {
+    using strata::poly::cuda_agg_should_use_for_residency;
+
+    // Compile-time constexpr truth-table coverage across all 4 (enabled, all_cached) states
+    static_assert(!cuda_agg_should_use_for_residency(false, false), "disabled + partial-cache -> false");
+    static_assert(!cuda_agg_should_use_for_residency(false, true), "disabled + all_cached -> false");
+    static_assert(cuda_agg_should_use_for_residency(true, false), "enabled + partial-cache -> true");
+    static_assert(!cuda_agg_should_use_for_residency(true, true), "enabled + all_cached -> false");
+
+    // Runtime truth-table checks
+    check(!cuda_agg_should_use_for_residency(/*cuda_moe_agg_enabled=*/false, /*all_cached=*/false),
+          "residency: disabled + partial-cache -> false");
+    check(!cuda_agg_should_use_for_residency(/*cuda_moe_agg_enabled=*/false, /*all_cached=*/true),
+          "residency: disabled + all_cached -> false");
+    check(cuda_agg_should_use_for_residency(/*cuda_moe_agg_enabled=*/true, /*all_cached=*/false),
+          "residency: enabled + partial-cache -> true");
+    check(!cuda_agg_should_use_for_residency(/*cuda_moe_agg_enabled=*/true, /*all_cached=*/true),
+          "residency: enabled + all_cached -> false");
+
+    // Dynamic residency transitions across read() calls (e.g. full-resident at load -> elastic KV eviction -> reclaim)
+    {
+        const bool enabled = true;
+        bool all_cached = true;
+        check(!cuda_agg_should_use_for_residency(enabled, all_cached),
+              "residency transition: initial all_cached=true -> bypass cuda_agg");
+        all_cached = false;
+        check(cuda_agg_should_use_for_residency(enabled, all_cached),
+              "residency transition: true -> false -> activate cuda_agg");
+        all_cached = true;
+        check(!cuda_agg_should_use_for_residency(enabled, all_cached),
+              "residency transition: false -> true -> bypass cuda_agg again");
+    }
+    {
+        const bool enabled = false;
+        for (bool all_cached : {true, false, true}) {
+            check(!cuda_agg_should_use_for_residency(enabled, all_cached),
+                  "residency transition: disabled stays false across all_cached changes");
+        }
+    }
+
+    // Consistency with Engine::can_read_with_logits() and Engine::read() suppress_in_pass_for_cuda_agg semantics
+    const auto can_read_with_logits_cuda = [](bool next, bool split, bool all_cached, bool enabled, bool vmm,
+                                              bool supports_moe_agg) {
+        return !next && !split && all_cached &&
+               !cuda_agg_should_use_for_residency(enabled && vmm && supports_moe_agg, all_cached);
+    };
+    const auto suppress_in_pass_cuda = [](bool enabled, bool all_cached, bool supports_moe_agg, bool want_last_logits,
+                                          int n, int rows) {
+        return cuda_agg_should_use_for_residency(enabled, all_cached) && supports_moe_agg && !want_last_logits &&
+               n > rows;
+    };
+
+    for (bool enabled : {false, true}) {
+        for (bool vmm : {false, true}) {
+            for (bool supports_moe_agg : {false, true}) {
+                // Full-resident single-card path always preserves can_read_with_logits() fast path
+                check(can_read_with_logits_cuda(/*next=*/false, /*split=*/false, /*all_cached=*/true, enabled, vmm,
+                                                supports_moe_agg),
+                      "can_read_with_logits: all_cached=true preserved even when cuda_moe_agg_enabled=true");
+                // Partial-cache or multi-card never claims can_read_with_logits()
+                check(!can_read_with_logits_cuda(/*next=*/false, /*split=*/false, /*all_cached=*/false, enabled, vmm,
+                                                 supports_moe_agg),
+                      "can_read_with_logits: all_cached=false -> false");
+                check(!can_read_with_logits_cuda(/*next=*/true, /*split=*/false, /*all_cached=*/true, enabled, vmm,
+                                                 supports_moe_agg),
+                      "can_read_with_logits: next=true -> false");
+                check(!can_read_with_logits_cuda(/*next=*/false, /*split=*/true, /*all_cached=*/true, enabled, vmm,
+                                                 supports_moe_agg),
+                      "can_read_with_logits: split=true -> false");
+            }
+        }
+
+        for (bool supports_moe_agg : {false, true}) {
+            for (bool want_last_logits : {false, true}) {
+                for (int n : {512, 1024, 4096}) {
+                    const bool sup_all =
+                        suppress_in_pass_cuda(enabled, /*all_cached=*/true, supports_moe_agg, want_last_logits, n,
+                                              /*rows=*/1024);
+                    const bool allow_merge_all = !sup_all;
+                    check(!sup_all && allow_merge_all,
+                          "suppress_in_pass: all_cached=true never suppresses in-pass trailing mark merge");
+
+                    const bool sup_part =
+                        suppress_in_pass_cuda(enabled, /*all_cached=*/false, supports_moe_agg, want_last_logits, n,
+                                              /*rows=*/1024);
+                    const bool expect_sup_part = enabled && supports_moe_agg && !want_last_logits && n > 1024;
+                    check(sup_part == expect_sup_part,
+                          "suppress_in_pass: partial-cache matches enabled && supports_moe_agg && !logits && n > rows");
+                }
+            }
+        }
+    }
+
+    // Post-cover() all_cached(): true -> false transition with a trailing mark:
+    // evaluating after cover()/shrink_cache() suppresses in-pass merge and activates cuda_agg cleanly.
+    {
+        const bool enabled = true;
+        const bool supports_moe_agg = true;
+        const bool want_last_logits = false;
+        const int n = 4096;
+        const int rows = 1024;
+        const bool post_cover_all_cached = false;  // flipped true -> false by KV-growth shrink_cache()
+        const bool use_cuda_agg = cuda_agg_should_use_for_residency(enabled, post_cover_all_cached);
+        const bool sup = suppress_in_pass_cuda(enabled, post_cover_all_cached, supports_moe_agg, want_last_logits, n,
+                                               rows);
+        const bool allow_in_pass_merge = post_cover_all_cached && !sup;
+        check(use_cuda_agg && sup && !allow_in_pass_merge,
+              "post-cover true->false transition with trailing mark: suppress_in_pass=true, allow_in_pass_merge=false, cuda_agg=true");
+    }
+
+    // Dynamic per-chunk fuse_last fallback when all_cached() flips true -> false mid-prompt
+    {
+        const bool fuse_last_eligible = true;
+        const bool enabled = true;
+        const bool vmm = true;
+        const bool supports_moe_agg = true;
+
+        // Chunk 1: starts all_cached=true -> fuse_last=true (bypasses cuda_agg on all_cached)
+        const bool chunk1_all_cached = true;
+        const bool chunk1_fuse_last =
+            fuse_last_eligible &&
+            can_read_with_logits_cuda(/*next=*/false, /*split=*/false, chunk1_all_cached, enabled, vmm,
+                                      supports_moe_agg);
+        check(chunk1_fuse_last, "per-chunk fuse_last: chunk 1 with all_cached=true -> fuse_last=true");
+        check(!cuda_agg_should_use_for_residency(enabled, chunk1_all_cached),
+              "per-chunk fuse_last: chunk 1 with all_cached=true -> cuda_agg bypassed");
+
+        // Chunk 2 after chunk 1's cover() evicted experts (all_cached: true -> false):
+        // fuse_last dynamically flips false so cuda_agg handles up to n - 1 and final token runs after finish_read().
+        const bool chunk2_all_cached = false;
+        const bool chunk2_fuse_last =
+            fuse_last_eligible &&
+            can_read_with_logits_cuda(/*next=*/false, /*split=*/false, chunk2_all_cached, enabled, vmm,
+                                      supports_moe_agg);
+        check(!chunk2_fuse_last, "per-chunk fuse_last: chunk 2 after all_cached true->false -> fuse_last=false");
+        check(cuda_agg_should_use_for_residency(enabled, chunk2_all_cached),
+              "per-chunk fuse_last: chunk 2 after all_cached true->false -> cuda_agg active");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1228,6 +1368,7 @@ int main() {
     test_ring_disjointness_exhaustive();
     test_vram_layout_alignment();
     test_ring_stage_cap_and_async_return_policy();
+    test_residency_policy();
     std::printf("poly_cuda_moe_agg_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
 }

@@ -702,7 +702,8 @@ public:
 #if defined(STRATA_GPU_METAL)
         return !next_ && !split_ && all_cached() && !(opt_.moe_agg && supports_moe_agg());
 #elif !defined(STRATA_GPU_SYCL)
-        return !next_ && !split_ && all_cached() && !(cuda_moe_agg_enabled_ && vmm_ && supports_moe_agg());
+        return !next_ && !split_ && all_cached() &&
+               !cuda_agg_should_use_for_residency(cuda_moe_agg_enabled_ && vmm_ && supports_moe_agg(), all_cached());
 #else
         return !next_ && !split_ && all_cached();
 #endif

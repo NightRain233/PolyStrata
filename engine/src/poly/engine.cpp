@@ -38253,60 +38253,6 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         if (marks[k].at <= (k ? marks[k - 1].at : 0) || marks[k].at >= n)
             throw std::logic_error("read: the marks rise, above 0 and below the tokens read");
 
-    // the calls: up to max_rows() tokens each, and none across a mark; then each co-read's, from its start_pos.
-    // When a trailing mark (such as a 5-token chat `turn_at` header) sits inside the final `max_rows()` chunk and
-    // the architecture supports in-pass recurrent-state snapshots, merge both pieces into a single call!
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-    const bool suppress_in_pass_for_cuda_agg =
-        cuda_moe_agg_enabled_ && supports_moe_agg() && !want_last_logits && n > rows_;
-#else
-    constexpr bool suppress_in_pass_for_cuda_agg = false;
-#endif
-    const bool allow_in_pass_merge = (n_co == 0 && !next_ && all_cached() && !suppress_in_pass_for_cuda_agg);
-#if defined(STRATA_GPU_METAL)
-    const int call_max_rows =
-        short_no_stage_read ? std::min(rows_, direct_cap)
-                            : (metal_scratch_shrink_eligible_ ? std::max(1, std::min(rows_, buf_rows_)) : rows_);
-#else
-    const int call_max_rows = rows_;
-#endif
-    calls_.clear();
-    for (int at = 0, k = 0; at < n;) {
-        const int m = std::min(call_max_rows, (k < n_marks ? marks[k].at : n) - at);
-        const bool ends = k < n_marks && at + m == marks[k].at;
-        if (ends && allow_in_pass_merge && k + 1 == n_marks && (n - at) <= call_max_rows &&
-            supports_in_pass_mark(n - at, m)) {
-            calls_.push_back({at, n - at, -1, lead, pos_ + at, tokens + at, k, m});
-            at = n;
-            ++k;
-        } else {
-            calls_.push_back({at, m, ends ? k : -1, lead, pos_ + at, tokens + at, -1, 0});
-            at += m;
-            k += ends;
-        }
-    }
-    for (int j = 0, row = n; j < n_co; row += co[j].n, ++j)
-        for (int at = 0; at < co[j].n;) {
-            const int m = std::min(call_max_rows, co[j].n - at);
-            calls_.push_back({row + at, m, -1, co[j].seq, co[j].start_pos + at, co[j].tokens + at});
-            at += m;
-        }
-    const int n_calls = (int) calls_.size();
-    // Without co-reads a pack is a call, so the read's sums are split as before.  A call with a mark ends its pack:
-    // the layer's state is copied after the pack.
-    packs_.clear();
-    pack_tok_.clear();
-    for (const Call& call : calls_) {
-        Pack* p = packs_.empty() ? nullptr : &packs_.back();
-        if (n_co > 0 && p && p->m + call.m <= call_max_rows && calls_[(size_t) (p->first + p->n - 1)].mark < 0) {
-            ++p->n;
-            p->m += call.m;
-        } else {
-            packs_.push_back({(int) (&call - calls_.data()), 1, call.at, call.m});
-        }
-        if (n_co > 0) pack_tok_.insert(pack_tok_.end(), call.tok, call.tok + call.m);
-    }
-    const int n_packs = (int) packs_.size();
     OnCard here(device_, split_);
     // the co-reads' sequences at the end of them (or reset cleanly if aborted mid-read), and the read's own bound again
     struct Rebind {
@@ -38391,6 +38337,65 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     if (n > 0) on_seq_write(lead, pos_ + n);
     for (int j = 0; j < n_co; ++j)
         if (co[j].n > 0) on_seq_write(co[j].seq, co[j].start_pos + co[j].n);
+
+    // Build calls_ and packs_ after cover()/read_begins() so all_cached() reflects any KV-growth shrink_cache()
+    // eviction before deciding in-pass trailing mark merge vs. layer-by-layer / cuda_agg dispatch.
+    // the calls: up to max_rows() tokens each, and none across a mark; then each co-read's, from its start_pos.
+    // When a trailing mark (such as a 5-token chat `turn_at` header) sits inside the final `max_rows()` chunk and
+    // the architecture supports in-pass recurrent-state snapshots, merge both pieces into a single call!
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    const bool suppress_in_pass_for_cuda_agg =
+        cuda_agg_should_use_for_residency(cuda_moe_agg_enabled_, all_cached()) && supports_moe_agg() &&
+        !want_last_logits && n > rows_;
+#else
+    constexpr bool suppress_in_pass_for_cuda_agg = false;
+#endif
+    const bool allow_in_pass_merge = (n_co == 0 && !next_ && all_cached() && !suppress_in_pass_for_cuda_agg);
+#if defined(STRATA_GPU_METAL)
+    const int call_max_rows =
+        short_no_stage_read ? std::min(rows_, direct_cap)
+                            : (metal_scratch_shrink_eligible_ ? std::max(1, std::min(rows_, buf_rows_)) : rows_);
+#else
+    const int call_max_rows = rows_;
+#endif
+    calls_.clear();
+    for (int at = 0, k = 0; at < n;) {
+        const int m = std::min(call_max_rows, (k < n_marks ? marks[k].at : n) - at);
+        const bool ends = k < n_marks && at + m == marks[k].at;
+        if (ends && allow_in_pass_merge && k + 1 == n_marks && (n - at) <= call_max_rows &&
+            supports_in_pass_mark(n - at, m)) {
+            calls_.push_back({at, n - at, -1, lead, pos_ + at, tokens + at, k, m});
+            at = n;
+            ++k;
+        } else {
+            calls_.push_back({at, m, ends ? k : -1, lead, pos_ + at, tokens + at, -1, 0});
+            at += m;
+            k += ends;
+        }
+    }
+    for (int j = 0, row = n; j < n_co; row += co[j].n, ++j)
+        for (int at = 0; at < co[j].n;) {
+            const int m = std::min(call_max_rows, co[j].n - at);
+            calls_.push_back({row + at, m, -1, co[j].seq, co[j].start_pos + at, co[j].tokens + at});
+            at += m;
+        }
+    const int n_calls = (int) calls_.size();
+    // Without co-reads a pack is a call, so the read's sums are split as before.  A call with a mark ends its pack:
+    // the layer's state is copied after the pack.
+    packs_.clear();
+    pack_tok_.clear();
+    for (const Call& call : calls_) {
+        Pack* p = packs_.empty() ? nullptr : &packs_.back();
+        if (n_co > 0 && p && p->m + call.m <= call_max_rows && calls_[(size_t) (p->first + p->n - 1)].mark < 0) {
+            ++p->n;
+            p->m += call.m;
+        } else {
+            packs_.push_back({(int) (&call - calls_.data()), 1, call.at, call.m});
+        }
+        if (n_co > 0) pack_tok_.insert(pack_tok_.end(), call.tok, call.tok + call.m);
+    }
+    const int n_packs = (int) packs_.size();
+
     // On several cards, each reads through its own layers and hands the rows on, and `turn` hears of a card's
     // turns as its share of the model's layers: [lo_, to).
     const std::function<bool(int, int)>* asked = turn;
@@ -38405,6 +38410,8 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     const bool groups = carry_rows() > 0 && n_co == 0 && !next_ && !draft_ && stage_wide_ > stage_narrow_;
     // a call's carried rows reach a later card through eval(), which the card before takes such calls through below
     if (pass_ && carry_rows() > 0) throw std::logic_error("read: a later card's carried rows come through eval()");
+    const bool no_in_pass_marks =
+        std::none_of(calls_.begin(), calls_.end(), [](const Call& c) { return c.in_pass_mark >= 0; });
 #if defined(STRATA_GPU_METAL)
     // Prefer GPU routing when every expert is resident, unless long-prompt aggregation or INT8 aggregation applies.
     bool moe_mpp_prefill = false;
@@ -38459,14 +38466,13 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
 #elif !defined(STRATA_GPU_SYCL)
     const int eff_prompt_rows = prompt_lends_ ? prompt_cap_rows_ : rows_;
     const bool all_single_pack = std::all_of(packs_.begin(), packs_.end(), [](const Pack& pk) { return pk.n == 1; });
-    const bool no_in_pass_marks =
-        std::none_of(calls_.begin(), calls_.end(), [](const Call& c) { return c.in_pass_mark >= 0; });
     const bool cuda_agg_shape_ok =
-        cuda_moe_agg_enabled_ && supports_moe_agg() && mmq_ && vmm_ && !opt_.dump && !split_ && !next_ &&
-        !pass_ && !block_pass_ && !groups && n_co == 0 && all_single_pack && no_in_pass_marks && n_packs >= 2 &&
-        all > rows_ && read_rows_ > rows_ && reads_by_layer() && eff_prompt_rows >= rows_ && !prompt_lent_ &&
-        !work_lent_ && dx_ != nullptr && gu_ != nullptr && hx_ != nullptr && mq2_ != nullptr && iota_ != nullptr &&
-        !gelu_ && situ_beta_ <= 0.f && n_used_ > 0 && n_expert_ > 0 && cuda_agg_layers_ok();
+        cuda_agg_should_use_for_residency(cuda_moe_agg_enabled_, all_cached()) && supports_moe_agg() && mmq_ &&
+        vmm_ && !opt_.dump && !split_ && !next_ && !pass_ && !block_pass_ && !groups && n_co == 0 &&
+        all_single_pack && no_in_pass_marks && n_packs >= 2 && all > rows_ && read_rows_ > rows_ &&
+        reads_by_layer() && eff_prompt_rows >= rows_ && !prompt_lent_ && !work_lent_ && dx_ != nullptr &&
+        gu_ != nullptr && hx_ != nullptr && mq2_ != nullptr && iota_ != nullptr && !gelu_ && situ_beta_ <= 0.f &&
+        n_used_ > 0 && n_expert_ > 0 && cuda_agg_layers_ok();
     std::vector<CudaAggWindow> cuda_agg_wins;
     int cuda_agg_max_win = 0;
     int cuda_agg_max_win_packs = 0;
@@ -38503,7 +38509,8 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                (use_win_outer || cuda_agg_direct_quant || (int64_t) cuda_agg_max_win <= cuda_agg_dx_cap);
     };
     const bool cuda_agg_plan_ok = cuda_agg_plan_valid(want_win_outer);
-    const bool allow_agg_all_cached = all_cached() && cuda_agg_plan_ok;
+    // CUDA/HIP cuda_agg is restricted to partial-cache (!all_cached()) via cuda_agg_should_use_for_residency().
+    constexpr bool allow_agg_all_cached = false;
 #else
     constexpr bool allow_agg_all_cached = false;
 #endif
@@ -38513,8 +38520,8 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     // Co-reads always go through the layers in packs. When read_rows_ <= rows_, shared_scratch() allocates only
     // one r_ buffer (no ping-pong half(1)), so single-sequence reads with marks must route through eval().
     if (n_co == 0 &&
-        (short_no_stage_read || want_last_logits || n_calls == 1 || read_rows_ <= rows_ || !mmq_ ||
-         (all_cached() && !allow_agg_all_cached) ||
+        (short_no_stage_read || want_last_logits || !no_in_pass_marks || n_calls == 1 || read_rows_ <= rows_ ||
+         !mmq_ || (all_cached() && !allow_agg_all_cached) ||
          (!allow_agg_all_cached && all < opt_.stage_ahead) || !(reads_by_layer() || groups))) {
         if (stage_decode_lent_ && all >= kStageRows && !all_cached() && mmq_ && !recording_)
             restore_stage_from_decode();
