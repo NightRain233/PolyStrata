@@ -164,6 +164,14 @@ void metal_step_r256_set_override(int v) noexcept;
 bool metal_dense_a10_widem_enabled() noexcept;
 void metal_dense_a10_widem_set_override(int v) noexcept;
 
+/// Opt-in Apple10 K-quant (Q4_K/Q5_K/Q6_K) dense_a10 minimum-rows threshold
+/// (STRATA_METAL_DENSE_A10_KQUANT_MIN_ROWS, default 0 = disabled / legacy rows >= 4).
+/// Positive values are clamped into [4, 64] (e.g. 9 or 12); non-positive or malformed values return 0.
+int metal_dense_a10_kquant_min_rows() noexcept;
+
+/// Test-only runtime override for STRATA_METAL_DENSE_A10_KQUANT_MIN_ROWS (-1 = env default, 0 = off, >0 = clamped to [4, 64]).
+void metal_dense_a10_set_kquant_min_rows_override(int v) noexcept;
+
 /// Compile all dense_a10 Metal 4 pipelines and pre-allocate fixed scratch (~2.75 MiB) once on Apple10
 /// when enabled. Zero-cost immediate return when disabled or on non-Apple10. Safe before ICB capture.
 void warm_dense_a10_pipelines();
@@ -283,6 +291,9 @@ bool widem_verify_flag_on() noexcept;
 /// Pure env/override check and pipeline probe status for STRATA_METAL_DENSE_A10_WIDEM (policy tests).
 bool dense_a10_widem_flag_on() noexcept;
 bool dense_a10_widem_ready_probed() noexcept;
+
+/// Pure string parser for STRATA_METAL_DENSE_A10_KQUANT_MIN_ROWS (for policy tests on all Macs).
+int parse_dense_a10_kquant_min_rows_str(const char* raw) noexcept;
 
 /// Direct pure-SIMT TileQ8_0_K8 launcher for live parity & micro-benchmark sweeping on all Macs.
 bool dense_a10_simt_k8_raw(const void* const* ws, const void* x_h, float* const* ys,

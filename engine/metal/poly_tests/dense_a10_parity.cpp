@@ -711,6 +711,148 @@ int test_splitk_a10_policy(bool is_a10) {
     return bad;
 }
 
+int test_kquant_min_rows_policy(bool is_a10) {
+    struct Guard {
+        ~Guard() {
+            p::metal_dense_a10_set_kquant_min_rows_override(-1);
+            p::metal_dense_a10_q6k_v2_set_override(-1);
+            p::metal_a10_batch_r32_set_override(-1);
+            p::metal_dense_a10_set_override(-1);
+        }
+    } guard;
+
+    int bad = 0;
+    auto expect = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("FAIL kquant_min_rows_policy: %s\n", msg);
+            ++bad;
+        }
+    };
+
+    const char* raw_env = std::getenv("STRATA_METAL_DENSE_A10_KQUANT_MIN_ROWS");
+    const int want_def = md::parse_dense_a10_kquant_min_rows_str(raw_env);
+    expect(p::metal_dense_a10_kquant_min_rows() == want_def,
+           "default metal_dense_a10_kquant_min_rows() must match env (0 when unset)");
+    if (!raw_env || !*raw_env) {
+        expect(p::metal_dense_a10_kquant_min_rows() == 0,
+               "metal_dense_a10_kquant_min_rows() must default to 0");
+    }
+
+    // Hostile/unusual env string parsing & clamping into {0} U [4, 64]
+    expect(md::parse_dense_a10_kquant_min_rows_str(nullptr) == 0, "null env must parse to 0");
+    expect(md::parse_dense_a10_kquant_min_rows_str("") == 0, "empty env must parse to 0");
+    expect(md::parse_dense_a10_kquant_min_rows_str("abc") == 0, "garbage env must parse to 0");
+    expect(md::parse_dense_a10_kquant_min_rows_str("9abc") == 0, "trailing garbage must parse to 0");
+    expect(md::parse_dense_a10_kquant_min_rows_str("9 ") == 0, "trailing space must parse to 0");
+    expect(md::parse_dense_a10_kquant_min_rows_str("0x10") == 0, "hex literal must parse to 0");
+    expect(md::parse_dense_a10_kquant_min_rows_str("-5") == 0, "negative value must parse to 0");
+    expect(md::parse_dense_a10_kquant_min_rows_str("0") == 0, "0 must parse to 0");
+    expect(md::parse_dense_a10_kquant_min_rows_str("1") == 4, "1 must clamp to 4");
+    expect(md::parse_dense_a10_kquant_min_rows_str("3") == 4, "3 must clamp to 4");
+    expect(md::parse_dense_a10_kquant_min_rows_str("4") == 4, "4 must parse to 4");
+    expect(md::parse_dense_a10_kquant_min_rows_str("9") == 9, "9 must parse to 9");
+    expect(md::parse_dense_a10_kquant_min_rows_str("12") == 12, "12 must parse to 12");
+    expect(md::parse_dense_a10_kquant_min_rows_str("64") == 64, "64 must parse to 64");
+    expect(md::parse_dense_a10_kquant_min_rows_str("999") == 64, "999 must clamp to 64");
+
+    // Override clamping
+    p::metal_dense_a10_set_kquant_min_rows_override(0);
+    expect(p::metal_dense_a10_kquant_min_rows() == 0, "override(0) must return 0");
+    p::metal_dense_a10_set_kquant_min_rows_override(2);
+    expect(p::metal_dense_a10_kquant_min_rows() == 4, "override(2) must clamp to 4");
+    p::metal_dense_a10_set_kquant_min_rows_override(9);
+    expect(p::metal_dense_a10_kquant_min_rows() == 9, "override(9) must return 9");
+    p::metal_dense_a10_set_kquant_min_rows_override(999);
+    expect(p::metal_dense_a10_kquant_min_rows() == 64, "override(999) must clamp to 64");
+
+    const int pair[2] = {1024, 1024};
+    if (!is_a10) {
+        p::metal_dense_a10_set_override(1);
+        p::metal_dense_a10_set_kquant_min_rows_override(9);
+        for (int ty : {8, 12, 13, 14}) {
+            for (int r : {4, 8, 9, 16}) {
+                expect(!p::metal_dense_a10_fits(ty, 2048, 2048, r),
+                       "non-Apple10 fits must return false regardless of kquant_min_rows");
+                expect(!p::metal_dense_a10_many_fits(ty, 2048, pair, 2, r),
+                       "non-Apple10 many_fits must return false regardless of kquant_min_rows");
+            }
+        }
+        expect(md::dense_a10_scratch_allocated_bytes() == 0,
+               "non-Apple10 kquant_min_rows check must allocate 0 bytes");
+    } else {
+        p::metal_dense_a10_set_override(1);
+        p::metal_a10_batch_r32_set_override(1);
+        p::metal_dense_a10_q6k_v2_set_override(0);
+
+        p::metal_dense_a10_set_kquant_min_rows_override(0);
+        for (int ty : {12, 13, 14}) {
+            expect(p::metal_dense_a10_fits(ty, 2048, 2048, 4),
+                   "Apple10 kq_min=0: K-quant rows=4 must fit");
+            expect(p::metal_dense_a10_many_fits(ty, 2048, pair, 2, 4),
+                   "Apple10 kq_min=0: K-quant many rows=4 must fit");
+        }
+
+        p::metal_dense_a10_set_kquant_min_rows_override(9);
+        for (int ty : {12, 13, 14}) {
+            for (int r = 4; r <= 8; ++r) {
+                expect(!p::metal_dense_a10_fits(ty, 2048, 2048, r),
+                       "Apple10 kq_min=9: K-quant rows=4..8 must return false");
+                expect(!p::metal_dense_a10_many_fits(ty, 2048, pair, 2, r),
+                       "Apple10 kq_min=9: K-quant many rows=4..8 must return false");
+            }
+            for (int r = 9; r <= 16; ++r) {
+                expect(p::metal_dense_a10_fits(ty, 2048, 2048, r),
+                       "Apple10 kq_min=9: K-quant rows=9..16 must return true");
+                expect(p::metal_dense_a10_many_fits(ty, 2048, pair, 2, r),
+                       "Apple10 kq_min=9: K-quant many rows=9..16 must return true");
+            }
+        }
+        for (int r = 4; r <= 8; ++r) {
+            expect(p::metal_dense_a10_fits(8, 2048, 2048, r),
+                   "Apple10 kq_min=9: Q8_0 rows=4..8 must stay true");
+            expect(p::metal_dense_a10_many_fits(8, 2048, pair, 2, r),
+                   "Apple10 kq_min=9: Q8_0 many rows=4..8 must stay true");
+        }
+        expect(p::metal_dense_a10_head_fits(14, 2048, 248320, 4, false),
+               "Apple10 kq_min=9: head_fits LM Head rows=4 must stay untouched");
+
+        // Verify kq_min in {12, 16}: Target & Draft LM heads (both large vocab >= 65536 and shortlist < 65536
+        // via head_fits, across Q4_K/Q5_K/Q6_K) stay exempted, while non-LM-head shapes ARE gated.
+        for (int kq : {12, 16}) {
+            p::metal_dense_a10_set_kquant_min_rows_override(kq);
+            expect(!p::metal_dense_a10_fits(14, 2048, 248320, 8),
+                   "Apple10 kq_min=12/16: Q6_K Target LM Head rows=8 must keep legacy rows>=9 gate");
+            expect(p::metal_dense_a10_fits(14, 2048, 248320, 9),
+                   "Apple10 kq_min=12/16: Q6_K Target LM Head rows=9 must stay true");
+            expect(p::metal_dense_a10_fits(12, 2048, 248320, 4),
+                   "Apple10 kq_min=12/16: Q4_K Target LM Head rows=4 must stay true");
+            expect(p::metal_dense_a10_fits(13, 2048, 248320, 4),
+                   "Apple10 kq_min=12/16: Q5_K Target LM Head rows=4 must stay true");
+            expect(p::metal_dense_a10_head_fits(14, 2048, 32768, 4, false),
+                   "Apple10 kq_min=12/16: Q6_K shortlist Draft LM Head rows=4 must stay true");
+            expect(p::metal_dense_a10_head_fits(12, 2048, 248320, 4, false),
+                   "Apple10 kq_min=12/16: Q4_K Draft LM Head rows=4 must stay true");
+            expect(p::metal_dense_a10_head_fits(13, 2048, 32768, 4, false),
+                   "Apple10 kq_min=12/16: Q5_K shortlist Draft LM Head rows=4 must stay true");
+            expect(p::metal_dense_a10_head_fits(14, 2048, 248320, 4, false),
+                   "Apple10 kq_min=12/16: Q6_K Draft LM Head rows=4 must stay true");
+            for (int ty : {12, 13, 14}) {
+                for (int no : {2048, 4096, 8192}) {
+                    expect(!p::metal_dense_a10_fits(ty, 2048, no, kq - 1),
+                           "Apple10 kq_min=12/16: non-LM-head K-quant rows=kq-1 must return false");
+                    expect(p::metal_dense_a10_fits(ty, 2048, no, kq),
+                           "Apple10 kq_min=12/16: non-LM-head K-quant rows=kq must return true");
+                }
+            }
+        }
+    }
+
+    if (bad == 0) {
+        std::printf("PASS STRATA_METAL_DENSE_A10_KQUANT_MIN_ROWS policy check (is_apple10=%d)\n", int(is_a10));
+    }
+    return bad;
+}
+
 int test_apple10_policy() {
     int bad = 0;
     auto expect = [&](bool cond, const char* msg) {
@@ -6352,6 +6494,7 @@ int main(int argc, char** argv) {
         }
         // Utility kernel live parity + compile-check all MSL pipelines on non-Apple10 too.
         bad += test_splitk_a10_policy(false);
+        bad += test_kquant_min_rows_policy(false);
         bad += test_bf16_policy(false);
         bad += test_bf16_all_policy(false);
         {
@@ -6385,6 +6528,7 @@ int main(int argc, char** argv) {
     } else {
         bad += test_apple10_policy();
         bad += test_splitk_a10_policy(true);
+        bad += test_kquant_min_rows_policy(true);
         if (!p::metal_dense_a10_enabled()) {
             std::printf("NOTE: STRATA_METAL_DENSE_A10 not enabled in env; forcing override=1 for Apple10 parity\n");
             p::metal_dense_a10_set_override(1);

@@ -248,6 +248,7 @@ std::atomic<int> g_override_widem_verify{-1};
 std::atomic<int> g_override_step_r64{-1};
 std::atomic<int> g_override_step_r256{-1};
 std::atomic<int> g_override_widem{-1};
+std::atomic<int> g_override_kquant_min_rows{-1};
 std::atomic<bool> g_widem_ready_probed{false};
 std::atomic<bool> g_step_r64_ram_warned{false};
 std::atomic<bool> g_step_r256_ram_warned{false};
@@ -274,6 +275,35 @@ bool dense_a10_widem_flag_on_impl() noexcept {
     static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_DENSE_A10_WIDEM");
     if (env >= 0) return env != 0;
     return metal_detail::metal_tier_defaults_now().dense_a10_widem;
+}
+
+int clamp_kquant_min_rows(long v) noexcept {
+    if (v <= 0) return 0;
+    if (v < 4) return 4;
+    if (v > 64) return 64;
+    return int(v);
+}
+
+int parse_kquant_min_rows_str_impl(const char* raw) noexcept {
+    if (!raw || !*raw) return 0;
+    char* end = nullptr;
+    const long v = std::strtol(raw, &end, 10);
+    if (end == raw || (end && *end != '\0')) return 0;
+    return clamp_kquant_min_rows(v);
+}
+
+int dense_a10_kquant_min_rows_impl() noexcept {
+    const int ov = g_override_kquant_min_rows.load(std::memory_order_relaxed);
+    if (ov >= 0) return clamp_kquant_min_rows(long(ov));
+    static const int env_val = [] {
+        const char* raw = std::getenv("STRATA_METAL_DENSE_A10_KQUANT_MIN_ROWS");
+        if (!raw || !*raw) return 0;
+        char* end = nullptr;
+        const long v = std::strtol(raw, &end, 10);
+        if (end == raw || (end && *end != '\0')) return 0;
+        return clamp_kquant_min_rows(v);
+    }();
+    return env_val;
 }
 
 constexpr const char* kCoopPipeKernel = "poly_a10_ksg_coop_pipe_q8_0_k8_16_k8_d";
@@ -1140,6 +1170,10 @@ bool dense_a10_widem_ready_probed() noexcept {
     return g_widem_ready_probed.load(std::memory_order_acquire);
 }
 
+int parse_dense_a10_kquant_min_rows_str(const char* raw) noexcept {
+    return parse_kquant_min_rows_str_impl(raw);
+}
+
 namespace {
 
 struct PreparedK8Many {
@@ -1761,6 +1795,14 @@ void metal_dense_a10_widem_set_override(int v) noexcept {
     g_override_widem.store(v, std::memory_order_relaxed);
 }
 
+int metal_dense_a10_kquant_min_rows() noexcept {
+    return dense_a10_kquant_min_rows_impl();
+}
+
+void metal_dense_a10_set_kquant_min_rows_override(int v) noexcept {
+    g_override_kquant_min_rows.store(v, std::memory_order_relaxed);
+}
+
 void warm_dense_a10_pipelines() {
     if (!metal_dense_a10_enabled()) {
         if (metal_dense_simt_k8_standalone_enabled()) {
@@ -1974,7 +2016,9 @@ void warm_dense_a10_pipelines() {
     }
 }
 
-bool metal_dense_a10_fits(int type, int ni, int no, int rows) noexcept {
+namespace {
+
+bool dense_a10_fits_impl(int type, int ni, int no, int rows, bool apply_kq_min) noexcept {
     // BF16 (type=30): unlocked for rows >= 3 only when opt-in STRATA_METAL_DENSE_A10_BF16_ALL=1
     // (keeps rows <= 2 on poly_gemv_v4_sg and stays false when OFF so existing callers are unaffected).
     if (type == 30) {
@@ -1997,7 +2041,17 @@ bool metal_dense_a10_fits(int type, int ni, int no, int rows) noexcept {
     if (type == 14 && no >= 65536) {
         return ni >= 512 && rows >= 9;
     }
+    if (apply_kq_min && no < 65536 && (type == 12 || type == 13 || type == 14)) {
+        const int kq_min = metal_dense_a10_kquant_min_rows();
+        if (kq_min > 0 && rows < kq_min) return false;
+    }
     return ni >= 512 && no >= 512;
+}
+
+}  // namespace
+
+bool metal_dense_a10_fits(int type, int ni, int no, int rows) noexcept {
+    return dense_a10_fits_impl(type, ni, no, rows, /*apply_kq_min=*/true);
 }
 
 bool metal_dense_a10_many_fits(int type, int ni, const int* n_outs, int count, int rows) noexcept {
@@ -2047,7 +2101,7 @@ bool metal_dense_a10_head_fits(int type, int ni, int no, int rows, bool planar_q
         const size_t cap_main = size_t(metal_a10_batch_r32_enabled() ? kMaxMTiles : 1u) * kXhMainTileBytes;
         return uint64_t(rows) * uint64_t(ni) * 2ULL <= cap_main;
     }
-    return metal_dense_a10_fits(type, ni, no, rows);
+    return dense_a10_fits_impl(type, ni, no, rows, /*apply_kq_min=*/false);
 }
 
 void* metal_dense_a10_to_half(const float* x, int ni, int rows, void* stream, bool use_sh_slot) {

@@ -5703,7 +5703,8 @@ bool Qwen4::try_gr_a10(const GrWeights& w, float* r_io, const float* block_out, 
                        float* out_mixed, void* out_xq, float* out_inj, int n, void** out_xh,
                        bool use_cached_part_ss) {
     if (out_xh) *out_xh = nullptr;
-    if (opt_.metal_optimize && !use_cached_part_ss && out_xq == nullptr &&
+    if (opt_.metal_optimize && !use_cached_part_ss &&
+        (out_xq == nullptr || (poly::metal_gr_a10_allow_xq_enabled() && (n_embd_ % 32) == 0)) &&
         n >= 17 && n <= 64 && poly::metal_gr_a10_b32_enabled() &&
         w.norm.p && w.up.p && w.up.scale == 1.0f) {
         const bool hm = (w.down_inject.p != nullptr);
@@ -5718,6 +5719,9 @@ bool Qwen4::try_gr_a10(const GrWeights& w, float* r_io, const float* block_out, 
                 r_io, block_out, prev_inj, fp(w.norm),
                 out_mixed, out_inj, out_xh,
                 n_embd_, hc_, hc_lr_, n, rms_eps_, st_)) {
+            if (out_xq != nullptr) {
+                kernels::native_quantize_q8_1(out_mixed, out_xq, n_embd_ * n, 1, st_);
+            }
             return true;
         }
     }
@@ -5751,9 +5755,10 @@ bool Qwen4::try_gr_a10(const GrWeights& w, float* r_io, const float* block_out, 
                                  : 16);
     if (n < min_n || n > max_n) return false;
     if (simt_standalone && use_cached_part_ss) return false;
+    const bool allow_xq_a10 = a10_on && poly::metal_gr_a10_allow_xq_enabled();
     if (out_xq != nullptr &&
         !((n_embd_ % 32) == 0 &&
-          (bf16_up_mixed || (simt_k8_on && (simt_standalone || n < 4))))) {
+          (bf16_up_mixed || allow_xq_a10 || (simt_k8_on && (simt_standalone || n < 4))))) {
         return false;
     }
     if (simt_standalone || n < 4) {
