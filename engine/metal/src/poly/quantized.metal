@@ -1861,7 +1861,7 @@ kernel void poly_mul_k1_gu_situ_q8(constant GuSituArgs& a [[buffer(0)]],
 #define MULF16_(name,QK,NR,SUFFIX) template [[host_name("poly_mul_f16_" #name SUFFIX)]] kernel decltype(poly_mul_f16<block_##name,QK,dequantize_##name<float4x4>,NR>) poly_mul_f16<block_##name,QK,dequantize_##name<float4x4>,NR>;
 #define MULF16(name,QK) MULF16_(name,QK,4,"") MULF16_(name,QK,1,"_1")
 #define MULK1_NR_(name,QK,NR,LPR,SUFFIX) template [[host_name("poly_mul_k1_" #name SUFFIX)]] kernel decltype(poly_mul_k1_nr<block_##name,QK,dot_##name,NR,LPR>) poly_mul_k1_nr<block_##name,QK,dot_##name,NR,LPR>;
-#define MULK1_NR(name,QK) MULK1_NR_(name,QK,4,32,"_4") MULK1_NR_(name,QK,8,32,"_8") MULK1_NR_(name,QK,2,8,"_2_l8") MULK1_NR_(name,QK,4,8,"_4_l8")
+#define MULK1_NR(name,QK) MULK1_NR_(name,QK,4,32,"_4") MULK1_NR_(name,QK,4,8,"_4_l8")
 #define MULK0_(name,QK,NR,LPR,SUFFIX) template [[host_name("poly_mul_k0_" #name SUFFIX)]] kernel decltype(poly_mul_k0<block_##name,QK,dot_##name,NR,LPR>) poly_mul_k0<block_##name,QK,dot_##name,NR,LPR>;
 #define MULK0(name,QK) MULK0_(name,QK,4,32,"_4") MULK0_(name,QK,4,8,"_4_l8")
 #define MULK9_(name,QK,NR,LPR,SUFFIX) template [[host_name("poly_mul_k9_" #name SUFFIX)]] kernel decltype(poly_mul_k9<block_##name,QK,dot_##name,NR,LPR>) poly_mul_k9<block_##name,QK,dot_##name,NR,LPR>;

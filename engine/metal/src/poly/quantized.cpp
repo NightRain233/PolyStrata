@@ -177,31 +177,13 @@ uint64_t nr4_min() {
 struct K1Config {
     bool enabled=false;
     bool disabled=false;
-    int nr=4;
-    int lpr=32;
 };
 const K1Config& k1_config() {
     static const K1Config cfg=[] {
         K1Config c;
         const char* ek1=std::getenv("STRATA_METAL_K1");
-        const char* enr=std::getenv("STRATA_METAL_K1_NR");
-        const char* elpr=std::getenv("STRATA_METAL_K1_LPR");
         if(ek1 && std::string_view(ek1)=="0") { c.disabled=true; return c; }
-        int lpr=32,nr=0;
-        if(elpr && *elpr) {
-            const int v=std::atoi(elpr);
-            if(v==8 || v==32) { lpr=v; c.enabled=true; }
-        }
-        if(enr && *enr) {
-            const int v=std::atoi(enr);
-            if(v==2 || v==4 || v==8) { nr=v; c.enabled=true; }
-        }
         if(ek1 && std::string_view(ek1)=="1") c.enabled=true;
-        if(c.enabled) {
-            c.lpr=lpr;
-            if(lpr==8) c.nr=(nr==2 || nr==4)?nr:4;
-            else c.nr=(nr==4 || nr==8)?nr:4;
-        }
         return c;
     }();
     return cfg;
@@ -2514,7 +2496,7 @@ bool native_mmvq_ids(int t,const MmvqIds& a,int count,int ni,int no,void* s,int 
     }
     const auto& k1=k1_config();
     const bool grouped = a.group_buf && a.group_ready && count>1 && count<=metal_dedup_max_count();
-    const bool k1_force = k1.enabled && (k1.lpr!=8 || ni%128==0);
+    const bool k1_force = k1.enabled;
     const bool nvfp4_l8 = (t==40) && !grouped && !k1.disabled && !is_apple10() &&
                           ni%512!=0 && ni%128==0 && ni<=1536;
     const bool iq3s_k1 = (t==16 || t==21) && metal_iq3s_k1_enabled();
@@ -2587,17 +2569,16 @@ bool native_mmvq_ids(int t,const MmvqIds& a,int count,int ni,int no,void* s,int 
         return true;
     }
     if(!k1.disabled && k1_supported(t) && gpu::metal::optimize()) {
-        int nr=0,lpr=0;
+        int lpr=0;
         if(k1.enabled) {
-            if(k1.lpr!=8 || ni%128==0) { nr=k1.nr; lpr=k1.lpr; }
+            lpr=32;
         } else if(!is_apple10() && uint64_t(no)*picks_per_seq>=nr4_min()) {
-            nr=4;
             lpr=(ni%512!=0 && ni%128==0 && (ni<=1536 || (t!=20 && t!=40)))?8:32;
         }
-        if(nr) {
+        if(lpr) {
             static const auto source=quant_source();
-            const int tg_out=lpr==8?4*nr:nr;
-            const std::string kernel=std::string("poly_mul_k1_")+quant_name(t)+"_"+std::to_string(nr)+(lpr==8?"_l8":"");
+            const int tg_out=lpr==8?16:4;
+            const std::string kernel=std::string("poly_mul_k1_")+quant_name(t)+(lpr==8?"_4_l8":"_4");
             const gpu::metal::Access modes[6]={gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::W,
                                                gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R};
             const size_t sizes[6]={0,0,4ULL*((size_t(count-1)*size_t(a.y_stride))+size_t(no)),4ULL*size_t(count),0,0};

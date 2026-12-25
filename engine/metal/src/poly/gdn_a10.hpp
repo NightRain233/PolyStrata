@@ -111,17 +111,6 @@ void* metal_gdn_a10_decode_ro(const float* qkv_gate, const float* beta_alpha, co
                               int s_dim, int v_heads, int k_heads, int rows, float eps, void* stream,
                               bool state_bf16 = false);
 
-/// Opt-in gate for 2-dispatch compact-TGSM Tree16 RO-GDN Stage 2 (STRATA_METAL_GDN_A10_TREE16_COMPACT, default 0).
-/// Stage 1 (q4_gdn_conv_l2_gates_ro_tree16) stays unchanged; rare branch slots >= MAX_B replay exactly from a.state + ro_*.
-///   0 = OFF (poly_a10_gdn_state_out_h_ro_tree16_p32, 14 KiB TGSM, 7 slots)
-///   1 = p16_b2 (P=16, MAX_B=2,  8 KiB TGSM, 512 TGs @ v_heads=32, max 1024 @ kMaxVHeads=64)
-///   2 = p32_b2 (P=32, MAX_B=2,  4 KiB TGSM, 1024 TGs @ v_heads=32, max 2048 @ kMaxVHeads=64)
-///   3 = p16_b4 (P=16, MAX_B=4, 16 KiB TGSM, 512 TGs @ v_heads=32, max 1024 @ kMaxVHeads=64)
-int metal_gdn_a10_tree16_compact_mode() noexcept;
-
-/// Test-only runtime override for STRATA_METAL_GDN_A10_TREE16_COMPACT (-1 = env default, 0/1/2/3).
-void metal_gdn_a10_set_tree16_compact_override(int v) noexcept;
-
 /// Tree16 (B <= 16) RO verify GDN decode (P=32, 14 KiB branch checkpoints) -> DenseA10Scratch::xh_main FP16 buffer.
 /// Returns device half* (xh_main) on success, or nullptr if ineligible / disabled / scratch fails.
 void* metal_gdn_a10_decode_ro_tree16(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
@@ -200,9 +189,6 @@ size_t gdn_a10_scratch_allocated_bytes() noexcept;
 
 /// Pure mode string parser for unit testing (null/empty -> 1, "0" -> 0, "1" -> 1, "2" -> 2, "16" -> 16).
 int parse_gdn_a10_mode_str(const char* raw) noexcept;
-
-/// Pure mode string parser for STRATA_METAL_GDN_A10_TREE16_COMPACT (null/empty/invalid -> 0, "1".."3" -> 1..3).
-int parse_gdn_a10_tree16_compact_str(const char* raw) noexcept;
 
 /// Pure flag helper for STRATA_METAL_GDN_A10_PAD_HEAD_DONE (respects test override, independent of hw_topo).
 bool gdn_a10_pad_head_done_flag_on() noexcept;
@@ -288,15 +274,6 @@ bool gdn_a10_state_out_h_ro_tree16_raw(const float* qkv_gate, const float* qkv,
                                        const PolyTreeSpec16* d_tree,
                                        int s_dim, int v_heads, int k_heads, int rows, float eps, void* stream,
                                        uint32_t head_done_stride = 1u, bool state_bf16 = false);
-
-/// Direct raw launcher for 2-dispatch compact-TGSM Tree16 RO-GDN Stage 2 (for live parity on M4 & Apple10).
-/// compact_mode: 1 = p16_b2 (8 KiB, 512 TGs @ vh=32), 2 = p32_b2 (4 KiB, 1024 TGs @ vh=32), 3 = p16_b4 (16 KiB, 512 TGs @ vh=32).
-bool gdn_a10_state_out_h_ro_tree16_compact_raw(int compact_mode, const float* qkv_gate, const float* qkv,
-                                               const float* alpha, const float* beta, const float* state,
-                                               const float* o_norm, float* gated_io, void* out_xh, uint32_t* head_done,
-                                               const PolyTreeSpec16* d_tree,
-                                               int s_dim, int v_heads, int k_heads, int rows, float eps, void* stream,
-                                               uint32_t head_done_stride = 1u, bool state_bf16 = false);
 
 /// Dispatch vectorized P=8 float4/bfloat4 fast_math q4_gdn_commit_all_layers_v2_kernel inside poly_gdn_commit_v2[_bf16]
 /// using a caller-prepared device layer table & residency arrays (zero poly_qwen4_fm compile).
