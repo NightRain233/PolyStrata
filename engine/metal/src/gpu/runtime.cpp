@@ -130,6 +130,9 @@ struct Op {
     std::vector<uint8_t> big_args;
     metal::Grid groups, threads;
     size_t tg_bytes = 0;
+    bool is_indirect_dispatch = false;
+    MTL::Buffer* ind_dispatch_buf = nullptr;
+    size_t ind_dispatch_offset = 0;
     void* dst = nullptr;
     const void* src = nullptr;
     size_t bytes = 0;
@@ -383,7 +386,7 @@ struct Runtime {
     std::map<std::string, MTL::ComputePipelineState*> pipes;
     std::map<std::string, MTL::Library*> libs;
     struct Counters {
-        std::atomic<uint64_t> dispatches{0}, command_buffers{0}, blits{0}, host_syncs{0};
+        std::atomic<uint64_t> dispatches{0}, indirect_dispatches{0}, command_buffers{0}, blits{0}, host_syncs{0};
     } stats;
     struct ProfState {
         int level = 0;
@@ -1080,7 +1083,14 @@ Error encode_dispatch(StreamImpl* s, const Op& o, bool skip_direct_use_hold = fa
     if (o.big_args.empty()) e->setBytes(o.args, o.arg_bytes, 0);
     else e->setBytes(o.big_args.data(), o.big_args.size(), 0);
     if (o.tg_bytes) e->setThreadgroupMemoryLength(o.tg_bytes, 0);
-    e->dispatchThreadgroups(MTL::Size(o.groups.x, o.groups.y, o.groups.z), MTL::Size(o.threads.x, o.threads.y, o.threads.z));
+    if (o.is_indirect_dispatch) {
+        if (!o.ind_dispatch_buf) return fail(kErrorInvalidValue);
+        e->dispatchThreadgroups(o.ind_dispatch_buf, o.ind_dispatch_offset,
+                                MTL::Size(o.threads.x, o.threads.y, o.threads.z));
+        r.stats.indirect_dispatches.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        e->dispatchThreadgroups(MTL::Size(o.groups.x, o.groups.y, o.groups.z), MTL::Size(o.threads.x, o.threads.y, o.threads.z));
+    }
     ++r.stats.dispatches;
     if (__builtin_expect(prof_lvl > 0, 0)) {
         auto& cat_acc = r.prof.cats[static_cast<size_t>(o.prof_cat)];
@@ -1672,6 +1682,7 @@ bool build_icb_segment(GraphExecImpl& gx, size_t begin, size_t end, GraphExecSeg
     for (size_t i = begin; i < end; ++i) {
         const Op& o = gx.ops[i];
         if (o.kind != Op::Dispatch) continue;
+        if (o.is_indirect_dispatch) return false;
         if (!o.pipe || !o.pipe->supportIndirectCommandBuffers()) return false;
         const size_t ab = o.big_args.empty() ? o.arg_bytes : o.big_args.size();
         if (ab > 4096) return false;
@@ -2265,17 +2276,21 @@ Error register_indirect(const void* table, const void* const* pointers, size_t c
     return kSuccess;
 }
 
-Error dispatch(Stream st, MTL::ComputePipelineState* p, const void* args, size_t arg_bytes, Grid groups, Grid threads,
-               size_t tg_bytes, Resources resources) {
+namespace {
+Error dispatch_impl(Stream st, MTL::ComputePipelineState* p, const void* args, size_t arg_bytes, Grid groups, Grid threads,
+                    size_t tg_bytes, Resources resources, const void* indirect_buf, size_t indirect_offset,
+                    bool is_indirect) {
     const int prof_lvl = rt().prof.level;
     bool has_hint = false;
     ProfHint hint{};
     if (__builtin_expect(prof_lvl > 0, 0)) {
+        // Consume any pending thread-local hint before early-return validation so a failed call cannot leak it.
         has_hint = t_prof_has_hint;
         hint = t_prof_hint;
         t_prof_has_hint = false;
     }
     if (arg_bytes > 4096) return fail(kErrorInvalidValue);   // setBytes limit
+    if (is_indirect && (!indirect_buf || (indirect_offset & 3ULL) != 0ULL)) return fail(kErrorInvalidValue);
     {   // Metal skips a dispatch above the pipeline's maxTotalThreadsPerThreadgroup without any error (#2323): stop instead
         const uint64_t want = (uint64_t) threads.x * threads.y * threads.z;
         if (p && want > (uint64_t) p->maxTotalThreadsPerThreadgroup()) {
@@ -2299,6 +2314,8 @@ Error dispatch(Stream st, MTL::ComputePipelineState* p, const void* args, size_t
     }
     StreamImpl* s = S(st);
     std::lock_guard<std::recursive_mutex> stream_lock(s->mu);
+    // MTL::IndirectComputeCommand has no indirect-grid dispatch; reject during capture so callers can fall back.
+    if (is_indirect && s->rec) return kErrorUnsupported;
     Op o;
     o.kind = Op::Dispatch;
     bool complete = resources.complete;
@@ -2308,6 +2325,23 @@ Error dispatch(Stream st, MTL::ComputePipelineState* p, const void* args, size_t
     {
         Runtime& r = rt();
         std::lock_guard<std::mutex> lock(r.mu);
+        uint64_t ind_key = 0;
+        size_t ind_lo = 0, ind_hi = 0;
+        if (is_indirect) {
+            size_t base_off = 0;
+            const Alloc* ind_a = find_unlocked(r, indirect_buf, &base_off);
+            if (!ind_a || ind_a->purged || ind_a->retired) return fail(kErrorInvalidValue);
+            const size_t rem = ind_a->bytes - base_off;
+            if (indirect_offset > rem || rem - indirect_offset < 12ULL) return fail(kErrorInvalidValue);
+            const size_t total_off = base_off + indirect_offset;
+            if ((total_off & 3ULL) != 0ULL) return fail(kErrorInvalidValue);
+            o.is_indirect_dispatch = true;
+            o.ind_dispatch_buf = ind_a->buf;
+            o.ind_dispatch_offset = total_off;
+            ind_key = ind_a->gpu;
+            ind_lo = total_off;
+            ind_hi = total_off + 12ULL;
+        }
         if (resources.indirect_table) {
             size_t off = 0;
             const auto* allocation = find_unlocked(r, resources.indirect_table, &off);
@@ -2324,7 +2358,7 @@ Error dispatch(Stream st, MTL::ComputePipelineState* p, const void* args, size_t
         }
         if (complete) {
             std::vector<uint64_t> keys;
-            keys.reserve(resources.count);
+            keys.reserve(resources.count + (is_indirect ? 1u : 0u));
             for (size_t i = 0; i < resources.count; ++i) {
                 const void* ptr = resources.pointers ? resources.pointers[i] : nullptr;
                 if (!ptr) continue;
@@ -2340,6 +2374,11 @@ Error dispatch(Stream st, MTL::ComputePipelineState* p, const void* args, size_t
                 const Access mode = resources.modes ? resources.modes[i] : Access::RW;
                 o.add_access({a->gpu, lo, hi, mode});
             }
+            if (is_indirect) {
+                if (std::find(keys.begin(), keys.end(), ind_key) == keys.end())
+                    keys.push_back(ind_key);
+                o.add_access({ind_key, ind_lo, ind_hi, Access::R});
+            }
             auto h = std::make_shared<ResourceHold>();
             h->items.reserve(keys.size());
             for (auto key : keys) {
@@ -2347,6 +2386,12 @@ Error dispatch(Stream st, MTL::ComputePipelineState* p, const void* args, size_t
                 ++a.holds;
                 h->items.push_back({key, a.buf, a.bytes});
             }
+            o.resources = std::move(h);
+        } else if (is_indirect) {
+            auto h = std::make_shared<ResourceHold>();
+            auto& a = r.by_gpu.at(ind_key);
+            ++a.holds;
+            h->items.push_back({ind_key, a.buf, a.bytes});
             o.resources = std::move(h);
         }
     }
@@ -2382,10 +2427,27 @@ Error dispatch(Stream st, MTL::ComputePipelineState* p, const void* args, size_t
     if (s->rec) { s->rec->ops.push_back(std::move(o)); return kSuccess; }
     return encode_dispatch(s, o);
 }
+}  // namespace
+
+Error dispatch(Stream st, MTL::ComputePipelineState* p, const void* args, size_t arg_bytes, Grid groups, Grid threads,
+               size_t tg_bytes, Resources resources) {
+    return dispatch_impl(st, p, args, arg_bytes, groups, threads, tg_bytes, resources, nullptr, 0, false);
+}
+
+Error dispatch_indirect(Stream st, MTL::ComputePipelineState* p, const void* args, size_t arg_bytes,
+                        const void* indirect_buf, size_t indirect_offset, Grid threads,
+                        size_t tg_bytes, Resources resources) {
+    return dispatch_impl(st, p, args, arg_bytes, {0u, 0u, 0u}, threads, tg_bytes, resources,
+                         indirect_buf, indirect_offset, true);
+}
 
 Stats stats() {
     const auto& s=rt().stats;
     return {s.dispatches.load(),s.command_buffers.load(),s.blits.load(),s.host_syncs.load()};
+}
+
+uint64_t indirect_dispatches() {
+    return rt().stats.indirect_dispatches.load(std::memory_order_relaxed);
 }
 
 int prof_level() { return rt().prof.level; }
@@ -2489,6 +2551,9 @@ void prof_report(FILE* out) {
                  r.prof.level, (unsigned long long) dispatches, (unsigned long long) barriers,
                  dispatches ? 100.0 * double(barriers) / double(dispatches) : 0.0,
                  barrier_ns / 1e6, (unsigned long long) par_begins, (unsigned long long) par_skip);
+    if (const uint64_t ind_d = r.stats.indirect_dispatches.load(); ind_d > 0) {
+        std::fprintf(out, "[STRATA_METAL_PROF] indirect_dispatches=%llu\n", (unsigned long long) ind_d);
+    }
     std::fprintf(out, "[STRATA_METAL_PROF] cb_total=%llu (auto=%llu record_event=%llu sync=%llu submit=%llu prof=%llu) "
                       "blits=%llu host_syncs=%llu cb_commit_ms=%.3f cb_gpu_ms=%.3f blit_gpu_ms=%.3f\n",
                  (unsigned long long) cbs, (unsigned long long) cb_auto, (unsigned long long) cb_rec,
@@ -2566,6 +2631,9 @@ void prof_report(FILE* out) {
             std::fprintf(jf, "{\n");
             std::fprintf(jf, "  \"level\": %d,\n", r.prof.level);
             std::fprintf(jf, "  \"dispatches\": %llu,\n", (unsigned long long) dispatches);
+            if (const uint64_t ind_d = r.stats.indirect_dispatches.load(); ind_d > 0) {
+                std::fprintf(jf, "  \"indirect_dispatches\": %llu,\n", (unsigned long long) ind_d);
+            }
             std::fprintf(jf, "  \"barriers\": %llu,\n", (unsigned long long) barriers);
             std::fprintf(jf, "  \"barrier_encode_ns\": %llu,\n", (unsigned long long) barrier_ns);
             std::fprintf(jf, "  \"parallel_begins\": %llu,\n", (unsigned long long) par_begins);

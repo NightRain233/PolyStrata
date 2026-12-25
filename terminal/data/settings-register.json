@@ -29113,7 +29113,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/moe_a10_b64.cpp",
-     "line": 192,
+     "line": 220,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
@@ -29135,6 +29135,39 @@
    "status": "rollback",
    "owner": "metal/poly",
    "note": "Opt-in Apple10 unified single-PSO Batched-64 Routed MoE for n in [32, 64] under STRATA_METAL_DENSE_A10=1 (0=off [default], 1=on; fails closed on non-Apple10 with 0 scratch bytes). Default ON on Metal verified Apple10 >= 64 GiB (apple10-64g+ and apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_MOE_A10_B64_INDIRECT",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/moe_a10_b64.cpp",
+     "line": 228,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-26",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-26",
+   "status": "research",
+   "owner": "metal/poly",
+   "note": "Opt-in indirect gy threadgroup dispatch for Apple10 moe_a10_b64 GU/Down using group512_ind tail args (default 0=off; falls back to regular gy = min(count, n_expert_cap) during Metal ICB graph capture or mismatch).",
    "retire_after": "",
    "retired_in": ""
   },

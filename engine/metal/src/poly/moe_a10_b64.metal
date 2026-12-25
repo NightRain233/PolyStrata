@@ -2,7 +2,7 @@
 //  - Unified single-PSO GU & NW=1 DN (16 cols/TG, 64 th/TG, 2 KiB TGSM) for n in [32, 64]:
 //    inline m==1 native half4 dot, m>=2 dual-accumulator TM=32 COOP_K4 matmul2d<16,16,32>.
 //  - Group512 (6152 B, cap=512), vectorized f32_to_f16, and deterministic combine_f32 utilities.
-//  - 10 active pipelines in library "poly_moe_a10_b64" (Q4_K, Q5_K, Q6_K, TileQ6K_N8).
+//  - 11 active pipelines in library "poly_moe_a10_b64" (Q4_K, Q5_K, Q6_K, TileQ6K_N8, group512_ind).
 #include <metal_stdlib>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
@@ -26,6 +26,15 @@ struct MoeA10B64Group512Args {
     int n_expert;
 };
 static_assert(sizeof(MoeA10B64Group512Args) == 24, "MoeA10B64Group512Args size mismatch");
+
+struct MoeA10B64Group512IndArgs {
+    device void* p[2];   // 0: ids [count], 1: grp512 (>= 6272 B; indirect args at +6208/+6224)
+    int count;
+    int n_expert;
+    uint gu_gx;
+    uint dn_gx;
+};
+static_assert(sizeof(MoeA10B64Group512IndArgs) == 32, "MoeA10B64Group512IndArgs size mismatch");
 
 struct MoeA10B64CvtArgs {
     device void* p[2];   // 0: src (float4*), 1: dst (half4*)
@@ -1420,37 +1429,34 @@ kernel void poly_a10_moe_b64_dn_n8_q6_K(constant MoeA10B64Args& a [[buffer(0)]],
 // 2. BATCHED n = 32..64 UTILITY KERNELS (Pure MSL, 0 MPP - runnable on Apple9 & Apple10)
 // ====================================================================================================================
 
-kernel void poly_a10_moe_b64_group512(constant MoeA10B64Group512Args& a [[buffer(0)]],
-                                      uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup atomic_uint s_cnt[512];
-    threadgroup uint s_active_e[512];
-    threadgroup uint s_active_c[512];
-    threadgroup int  s_e2g[512];
-    threadgroup int  s_gcnt[512];
-    threadgroup int  s_gpos[512];
-    threadgroup uint s_sg[16];
-
+static inline uint b64_group512_body(device const int* ids, device int* grp_raw,
+                                     int count, int n_expert, uint tid,
+                                     threadgroup atomic_uint* s_cnt,
+                                     threadgroup uint* s_active_e,
+                                     threadgroup uint* s_active_c,
+                                     threadgroup int* s_e2g,
+                                     threadgroup int* s_gcnt,
+                                     threadgroup int* s_gpos,
+                                     threadgroup uint* s_sg) {
     const uint sg   = tid >> 5u;
     const uint lane = tid & 31u;
 
     atomic_store_explicit(&s_cnt[tid], 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    device const int* ids = static_cast<device const int*>(a.p[0]);
-    device int* grp_raw   = static_cast<device int*>(a.p[1]);
     device int* expert_id = grp_raw + 1;
     device int* start     = grp_raw + 513;
     device int* member    = grp_raw + 1026;
 
-    const int my_e = (int(tid) < a.count) ? ids[tid] : -1;
-    const bool valid = (int(tid) < a.count) && (my_e >= 0) && (my_e < a.n_expert);
+    const int my_e = (int(tid) < count) ? ids[tid] : -1;
+    const bool valid = (int(tid) < count) && (my_e >= 0) && (my_e < n_expert);
     uint rank = 0u;
     if (valid) {
         rank = atomic_fetch_add_explicit(&s_cnt[uint(my_e)], 1u, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const uint my_ecnt = (int(tid) < a.n_expert) ? atomic_load_explicit(&s_cnt[tid], memory_order_relaxed) : 0u;
+    const uint my_ecnt = (int(tid) < n_expert) ? atomic_load_explicit(&s_cnt[tid], memory_order_relaxed) : 0u;
     const uint is_act = (my_ecnt > 0u) ? 1u : 0u;
     const uint act_pre = simd_prefix_exclusive_sum(is_act);
     const uint act_tot = simd_sum(is_act);
@@ -1511,6 +1517,52 @@ kernel void poly_a10_moe_b64_group512(constant MoeA10B64Group512Args& a [[buffer
         const int g_idx = s_e2g[uint(my_e)];
         member[s_gpos[g_idx] + int(rank)] = int(tid);
     }
+    return ng;
+}
+
+kernel void poly_a10_moe_b64_group512(constant MoeA10B64Group512Args& a [[buffer(0)]],
+                                      uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup atomic_uint s_cnt[512];
+    threadgroup uint s_active_e[512];
+    threadgroup uint s_active_c[512];
+    threadgroup int  s_e2g[512];
+    threadgroup int  s_gcnt[512];
+    threadgroup int  s_gpos[512];
+    threadgroup uint s_sg[16];
+    device const int* ids = static_cast<device const int*>(a.p[0]);
+    device int* grp_raw   = static_cast<device int*>(a.p[1]);
+    (void) b64_group512_body(ids, grp_raw, a.count, a.n_expert, tid,
+                             s_cnt, s_active_e, s_active_c, s_e2g, s_gcnt, s_gpos, s_sg);
+}
+
+// Opt-in sibling PSO writing indirect {gu_gx, gy, 1} at +6208 and {dn_gx, gy, 1} at +6224
+// (64B-aligned tail after 6152 B Group512). Default-OFF path never compiles or dispatches this kernel.
+kernel void poly_a10_moe_b64_group512_ind(constant MoeA10B64Group512IndArgs& a [[buffer(0)]],
+                                          uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup atomic_uint s_cnt[512];
+    threadgroup uint s_active_e[512];
+    threadgroup uint s_active_c[512];
+    threadgroup int  s_e2g[512];
+    threadgroup int  s_gcnt[512];
+    threadgroup int  s_gpos[512];
+    threadgroup uint s_sg[16];
+    device const int* ids = static_cast<device const int*>(a.p[0]);
+    device int* grp_raw   = static_cast<device int*>(a.p[1]);
+    const uint ng = b64_group512_body(ids, grp_raw, a.count, a.n_expert, tid,
+                                      s_cnt, s_active_e, s_active_c, s_e2g, s_gcnt, s_gpos, s_sg);
+    if (tid == 0u && a.gu_gx > 0u && a.dn_gx > 0u) {
+        const int cap = min(max(a.count, 0), max(a.n_expert, 0));
+        const uint gy = uint(min(int(ng), cap));
+        device uint* ind = reinterpret_cast<device uint*>(reinterpret_cast<device uchar*>(grp_raw) + 6208u);
+        ind[0] = a.gu_gx;
+        ind[1] = gy;
+        ind[2] = 1u;
+        ind[3] = 0u;
+        ind[4] = a.dn_gx;
+        ind[5] = gy;
+        ind[6] = 1u;
+        ind[7] = 0u;
+    }
 }
 
 kernel void poly_a10_moe_b64_f32_to_f16(constant MoeA10B64CvtArgs& a [[buffer(0)]],
@@ -1561,7 +1613,7 @@ kernel void poly_a10_moe_b64_combine_f32(constant MoeA10B64CombineArgs& a [[buff
     else                   fo[out_idx]  = sum;
 }
 
-// ---- Explicit Kernel Instantiations (10 total kernels in poly_moe_a10_b64) ----
+// ---- Explicit Kernel Instantiations (11 total kernels in poly_moe_a10_b64) ----
 
 template [[host_name("poly_a10_moe_b64_gu_q6_K")]]       kernel decltype(poly_a10_moe_b64_gu<1>)       poly_a10_moe_b64_gu<1>;
 template [[host_name("poly_a10_moe_b64_gu_q4_K")]]       kernel decltype(poly_a10_moe_b64_gu<2>)       poly_a10_moe_b64_gu<2>;
