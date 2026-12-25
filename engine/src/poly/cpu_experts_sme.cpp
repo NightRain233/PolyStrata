@@ -18,8 +18,18 @@
 #include <Accelerate/Accelerate.h>
 #include <arm_neon.h>
 #include <dispatch/dispatch.h>
+#include <sys/sysctl.h>
+
+#if defined(__APPLE__) && defined(__aarch64__) && defined(__clang__) && \
+    __has_include(<arm_sme.h>) && (__clang_major__ >= 17)
+#define STRATA_HAVE_ARM_SME2_FMOPA 1
+#include <arm_sme.h>
+#else
+#define STRATA_HAVE_ARM_SME2_FMOPA 0
+#endif
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -764,7 +774,231 @@ void apply_activation_rows(const InT* gu, OutT* a_out, int m_rows, int n_ff,
     });
 }
 
+std::atomic<int> g_fmopa_override{-1};
+
+bool parse_fmopa_bool(const char* v) noexcept {
+    if (!v || !*v) return false;
+    auto eq = [&](const char* lit) noexcept {
+        for (size_t i = 0;; ++i) {
+            unsigned char a = static_cast<unsigned char>(v[i]);
+            unsigned char b = static_cast<unsigned char>(lit[i]);
+            if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+            if (a != b) return false;
+            if (b == 0) return true;
+        }
+    };
+    return eq("1") || eq("on") || eq("true") || eq("yes");
+}
+
+#if defined(__APPLE__)
+bool sme_fmopa_env_on() noexcept {
+    static const bool on = parse_fmopa_bool(std::getenv("STRATA_POLY_SME_FMOPA"));
+    return on;
+}
+#else
+bool sme_fmopa_env_on() noexcept {
+    return false;
+}
+#endif
+
+#if STRATA_HAVE_ARM_SME2_FMOPA
+// Packs up to 32 row-major FP16 rows (stride K) into SME2 K2-interleaved panel layout:
+// dst_u32[kp * 32 + r] = pair(src[r * K + 2*kp], src[r * K + 2*kp + 1]), zeroing rows >= rows_valid
+// and the padded K element when K is odd. Panel size is k2 * 64 FP16 elements (k2 * 128 bytes).
+void pack_panel32_f16_k2(const __fp16* __restrict__ src, int rows_valid, int K, __fp16* __restrict__ dst) noexcept {
+    const int k_pad = (K + 1) & ~1;
+    const int k2 = k_pad >> 1;
+    const uint8_t* s8 = reinterpret_cast<const uint8_t*>(src);
+    uint8_t* d8 = reinterpret_cast<uint8_t*>(dst);
+    const size_t row_bytes = static_cast<size_t>(K) * 2;
+
+    if (rows_valid == 32 && (K & 1) == 0) {
+        int kp = 0;
+        for (; kp + 4 <= k2; kp += 4) {
+            const size_t src_col_off = static_cast<size_t>(kp) * 4;
+            uint8_t* dp0 = d8 + static_cast<size_t>(kp + 0) * 128;
+            uint8_t* dp1 = d8 + static_cast<size_t>(kp + 1) * 128;
+            uint8_t* dp2 = d8 + static_cast<size_t>(kp + 2) * 128;
+            uint8_t* dp3 = d8 + static_cast<size_t>(kp + 3) * 128;
+            for (int r0 = 0; r0 < 32; r0 += 4) {
+                const uint8_t* p0 = s8 + static_cast<size_t>(r0 + 0) * row_bytes + src_col_off;
+                const uint8_t* p1 = s8 + static_cast<size_t>(r0 + 1) * row_bytes + src_col_off;
+                const uint8_t* p2 = s8 + static_cast<size_t>(r0 + 2) * row_bytes + src_col_off;
+                const uint8_t* p3 = s8 + static_cast<size_t>(r0 + 3) * row_bytes + src_col_off;
+                const uint32x4_t v0 = vreinterpretq_u32_u8(vld1q_u8(p0));
+                const uint32x4_t v1 = vreinterpretq_u32_u8(vld1q_u8(p1));
+                const uint32x4_t v2 = vreinterpretq_u32_u8(vld1q_u8(p2));
+                const uint32x4_t v3 = vreinterpretq_u32_u8(vld1q_u8(p3));
+                const uint32x4x2_t t01 = vtrnq_u32(v0, v1);
+                const uint32x4x2_t t23 = vtrnq_u32(v2, v3);
+                const uint64x2_t u01_0 = vreinterpretq_u64_u32(t01.val[0]);
+                const uint64x2_t u01_1 = vreinterpretq_u64_u32(t01.val[1]);
+                const uint64x2_t u23_0 = vreinterpretq_u64_u32(t23.val[0]);
+                const uint64x2_t u23_1 = vreinterpretq_u64_u32(t23.val[1]);
+                const size_t r_off = static_cast<size_t>(r0) * 4;
+                vst1q_u8(dp0 + r_off, vreinterpretq_u8_u64(vtrn1q_u64(u01_0, u23_0)));
+                vst1q_u8(dp1 + r_off, vreinterpretq_u8_u64(vtrn1q_u64(u01_1, u23_1)));
+                vst1q_u8(dp2 + r_off, vreinterpretq_u8_u64(vtrn2q_u64(u01_0, u23_0)));
+                vst1q_u8(dp3 + r_off, vreinterpretq_u8_u64(vtrn2q_u64(u01_1, u23_1)));
+            }
+        }
+        for (; kp < k2; ++kp) {
+            const size_t src_col_off = static_cast<size_t>(kp) * 4;
+            uint8_t* dp = d8 + static_cast<size_t>(kp) * 128;
+            for (int r = 0; r < 32; ++r) {
+                std::memcpy(dp + static_cast<size_t>(r) * 4, s8 + static_cast<size_t>(r) * row_bytes + src_col_off, 4);
+            }
+        }
+        return;
+    }
+
+    const int k2_full = K >> 1;
+    for (int kp = 0; kp < k2_full; ++kp) {
+        const size_t src_col_off = static_cast<size_t>(kp) * 4;
+        uint8_t* dp = d8 + static_cast<size_t>(kp) * 128;
+        for (int r = 0; r < rows_valid; ++r) {
+            uint32_t pair = 0;
+            std::memcpy(&pair, s8 + static_cast<size_t>(r) * row_bytes + src_col_off, 4);
+            std::memcpy(dp + static_cast<size_t>(r) * 4, &pair, 4);
+        }
+        if (rows_valid < 32) {
+            std::memset(dp + static_cast<size_t>(rows_valid) * 4, 0, static_cast<size_t>(32 - rows_valid) * 4);
+        }
+    }
+    if (K & 1) {
+        const size_t last_col_off = static_cast<size_t>(K - 1) * 2;
+        uint8_t* dp = d8 + static_cast<size_t>(k2_full) * 128;
+        for (int r = 0; r < rows_valid; ++r) {
+            uint16_t pair[2] = {0, 0};
+            std::memcpy(&pair[0], s8 + static_cast<size_t>(r) * row_bytes + last_col_off, 2);
+            std::memcpy(dp + static_cast<size_t>(r) * 4, pair, 4);
+        }
+        if (rows_valid < 32) {
+            std::memset(dp + static_cast<size_t>(rows_valid) * 4, 0, static_cast<size_t>(32 - rows_valid) * 4);
+        }
+    }
+}
+
+// Streaming SME2 FMOPA strip kernel (SVL == 64 bytes -> 4 x 16x16 FP32 tiles = 32x32 output tile).
+// Loops n from n0 to n1 by 32 inside a single __arm_locally_streaming call to amortize smstart/smstop.
+__arm_locally_streaming __arm_new("za")
+__attribute__((noinline, target("sme,sme2")))
+void sme2_strip_m32_f16f32(const __fp16* __restrict__ ap,
+                           const __fp16* __restrict__ bp,
+                           float* __restrict__ c_base,
+                           int m_valid,
+                           int n0,
+                           int n1,
+                           int ldc,
+                           int k2) noexcept {
+    const svbool_t ptrue16 = svptrue_b16();
+    const size_t panel_elems = static_cast<size_t>(k2) * 64;
+    const __fp16* b_panel = bp;
+    const svfloat32_t undef = svundef_f32();
+    const int m_lo = (m_valid < 16) ? m_valid : 16;
+
+    for (int n = n0; n < n1; n += 32, b_panel += panel_elems) {
+        svzero_za();
+
+        const __fp16* a_ptr = ap;
+        const __fp16* b_ptr = b_panel;
+        int kp = 0;
+        for (; kp + 2 <= k2; kp += 2) {
+            const svfloat16_t a0_0 = svld1_f16(ptrue16, a_ptr + 0);
+            const svfloat16_t a1_0 = svld1_f16(ptrue16, a_ptr + 32);
+            const svfloat16_t b0_0 = svld1_f16(ptrue16, b_ptr + 0);
+            const svfloat16_t b1_0 = svld1_f16(ptrue16, b_ptr + 32);
+            svmopa_za32_f16_m(0, ptrue16, ptrue16, a0_0, b0_0);
+            svmopa_za32_f16_m(1, ptrue16, ptrue16, a0_0, b1_0);
+            svmopa_za32_f16_m(2, ptrue16, ptrue16, a1_0, b0_0);
+            svmopa_za32_f16_m(3, ptrue16, ptrue16, a1_0, b1_0);
+
+            const svfloat16_t a0_1 = svld1_f16(ptrue16, a_ptr + 64);
+            const svfloat16_t a1_1 = svld1_f16(ptrue16, a_ptr + 96);
+            const svfloat16_t b0_1 = svld1_f16(ptrue16, b_ptr + 64);
+            const svfloat16_t b1_1 = svld1_f16(ptrue16, b_ptr + 96);
+            svmopa_za32_f16_m(0, ptrue16, ptrue16, a0_1, b0_1);
+            svmopa_za32_f16_m(1, ptrue16, ptrue16, a0_1, b1_1);
+            svmopa_za32_f16_m(2, ptrue16, ptrue16, a1_1, b0_1);
+            svmopa_za32_f16_m(3, ptrue16, ptrue16, a1_1, b1_1);
+
+            a_ptr += 128;
+            b_ptr += 128;
+        }
+        for (; kp < k2; ++kp) {
+            const svfloat16_t a0 = svld1_f16(ptrue16, a_ptr + 0);
+            const svfloat16_t a1 = svld1_f16(ptrue16, a_ptr + 32);
+            const svfloat16_t b0 = svld1_f16(ptrue16, b_ptr + 0);
+            const svfloat16_t b1 = svld1_f16(ptrue16, b_ptr + 32);
+            svmopa_za32_f16_m(0, ptrue16, ptrue16, a0, b0);
+            svmopa_za32_f16_m(1, ptrue16, ptrue16, a0, b1);
+            svmopa_za32_f16_m(2, ptrue16, ptrue16, a1, b0);
+            svmopa_za32_f16_m(3, ptrue16, ptrue16, a1, b1);
+            a_ptr += 64;
+            b_ptr += 64;
+        }
+
+        const int rem_n = n1 - n;
+        const int n_valid = (rem_n < 32) ? rem_n : 32;
+        const svbool_t p0 = svwhilelt_b32(0, n_valid);
+        const svbool_t p1 = svwhilelt_b32(16, n_valid);
+        const bool has_hi_n = (n_valid > 16);
+
+        float* c_row = c_base + n;
+        for (int r = 0; r < m_lo; ++r, c_row += ldc) {
+            const svfloat32_t z0 = svread_hor_za32_f32_m(undef, p0, 0, static_cast<uint32_t>(r));
+            svst1_f32(p0, c_row, z0);
+            if (has_hi_n) {
+                const svfloat32_t z1 = svread_hor_za32_f32_m(undef, p1, 1, static_cast<uint32_t>(r));
+                svst1_f32(p1, c_row + 16, z1);
+            }
+        }
+        if (m_valid > 16) {
+            const int m_hi = m_valid - 16;
+            for (int r = 0; r < m_hi; ++r, c_row += ldc) {
+                const svfloat32_t z2 = svread_hor_za32_f32_m(undef, p0, 2, static_cast<uint32_t>(r));
+                svst1_f32(p0, c_row, z2);
+                if (has_hi_n) {
+                    const svfloat32_t z3 = svread_hor_za32_f32_m(undef, p1, 3, static_cast<uint32_t>(r));
+                    svst1_f32(p1, c_row + 16, z3);
+                }
+            }
+        }
+    }
+}
+#endif  // STRATA_HAVE_ARM_SME2_FMOPA
+
 }  // namespace
+
+bool sme_fmopa_supported() noexcept {
+#if STRATA_HAVE_ARM_SME2_FMOPA
+    static const bool supported = []() noexcept -> bool {
+        auto sysctl_int = [](const char* name) noexcept -> int {
+            int val = 0;
+            size_t sz = sizeof(val);
+            return (sysctlbyname(name, &val, &sz, nullptr, 0) == 0 && sz == sizeof(val)) ? val : 0;
+        };
+        return sysctl_int("hw.optional.arm.FEAT_SME") != 0 &&
+               sysctl_int("hw.optional.arm.FEAT_SME2") != 0 &&
+               sysctl_int("hw.optional.arm.SME_F16F32") != 0 &&
+               sysctl_int("hw.optional.arm.sme_max_svl_b") == 64;
+    }();
+    return supported;
+#else
+    return false;
+#endif
+}
+
+bool sme_fmopa_enabled() noexcept {
+    if (!sme_fmopa_supported()) return false;
+    const int ov = g_fmopa_override.load(std::memory_order_acquire);
+    if (ov >= 0) return ov != 0;
+    return sme_fmopa_env_on();
+}
+
+void sme_set_fmopa_override_for_test(int mode) noexcept {
+    g_fmopa_override.store(mode, std::memory_order_release);
+}
 
 bool sme_can_dequant(int quant_type) noexcept {
     const Q::Type qt = static_cast<Q::Type>(quant_type);
@@ -805,6 +1039,9 @@ struct SmePrefillRunner::Impl {
     AlignedBuf<__fp16> x_f16;
     AlignedBuf<__fp16> w_f16;
     AlignedBuf<__fp16> a_f16;
+    // Lazy SME2 FMOPA packing buffers (0 bytes allocated when FMOPA is off)
+    AlignedBuf<__fp16> a_pack;
+    AlignedBuf<__fp16> b_pack;
 
     // FP32 output buffers (shared by BNNS F16xF16->F32 and cblas_sgemm FP32 fallback) + lazy FP32 input scratch
     AlignedBuf<float> x_f32;
@@ -870,6 +1107,119 @@ struct SmePrefillRunner::Impl {
         return BNNSFilterApplyTwoInput(f, a, b, c) == 0;
     }
 #pragma clang diagnostic pop
+
+    void pack_b_parallel_f16(const __fp16* b, int n, int k) {
+#if STRATA_HAVE_ARM_SME2_FMOPA
+        if (n <= 0 || k <= 0) return;
+        const int k_pad = (k + 1) & ~1;
+        const int k2 = k_pad >> 1;
+        const int nn = (n + 31) / 32;
+        const size_t panel_elems = static_cast<size_t>(k2) * 64;
+        __fp16* bp = b_pack.ensure(static_cast<size_t>(nn) * panel_elems);
+
+        const uint64_t nk = static_cast<uint64_t>(n) * static_cast<uint64_t>(k);
+        const int n_threads = (nk < 131072ULL || nn < 2) ? 1 : std::min(4, nn);
+        if (n_threads == 1) {
+            for (int np = 0; np < nn; ++np) {
+                const int nr = np * 32;
+                pack_panel32_f16_k2(b + static_cast<size_t>(nr) * k, std::min(32, n - nr), k,
+                                    bp + static_cast<size_t>(np) * panel_elems);
+            }
+            return;
+        }
+        struct PackBCtx {
+            const __fp16* b;
+            __fp16* bp;
+            int n;
+            int k;
+            int nn;
+            int n_threads;
+            size_t panel_elems;
+        } ctx{b, bp, n, k, nn, n_threads, panel_elems};
+        dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+        dispatch_apply_f(static_cast<size_t>(n_threads), q, &ctx, [](void* p, size_t t_idx) {
+            const auto* c = static_cast<const PackBCtx*>(p);
+            const int t = static_cast<int>(t_idx);
+            const int np0 = (c->nn * t) / c->n_threads;
+            const int np1 = (c->nn * (t + 1)) / c->n_threads;
+            for (int np = np0; np < np1; ++np) {
+                const int nr = np * 32;
+                pack_panel32_f16_k2(c->b + static_cast<size_t>(nr) * c->k, std::min(32, c->n - nr), c->k,
+                                    c->bp + static_cast<size_t>(np) * c->panel_elems);
+            }
+        });
+#else
+        (void) b;
+        (void) n;
+        (void) k;
+#endif
+    }
+
+    void matmul_f16_fmopa(const __fp16* a, const __fp16* b, float* c,
+                          int m, int n, int k, bool b_prepacked) {
+#if STRATA_HAVE_ARM_SME2_FMOPA
+        if (m <= 0 || n <= 0 || k <= 0) return;
+        const int k_pad = (k + 1) & ~1;
+        const int k2 = k_pad >> 1;
+        const int nm = (m + 31) / 32;
+        const int nn = (n + 31) / 32;
+        const size_t panel_elems = static_cast<size_t>(k2) * 64;
+
+        __fp16* ap = a_pack.ensure(static_cast<size_t>(nm) * panel_elems);
+        for (int mp = 0; mp < nm; ++mp) {
+            const int m0 = mp * 32;
+            pack_panel32_f16_k2(a + static_cast<size_t>(m0) * k, std::min(32, m - m0), k,
+                                ap + static_cast<size_t>(mp) * panel_elems);
+        }
+
+        __fp16* bp = b_prepacked ? b_pack.ptr : b_pack.ensure(static_cast<size_t>(nn) * panel_elems);
+
+        const uint64_t flops = 2ULL * static_cast<uint64_t>(m) * static_cast<uint64_t>(n) * static_cast<uint64_t>(k);
+        const int n_threads = (flops < 2000000ULL || nn < 2) ? 1 : std::min(4, nn);
+
+        auto run_strip = [&](int t) {
+            const int np0 = (nn * t) / n_threads;
+            const int np1 = (nn * (t + 1)) / n_threads;
+            if (np0 >= np1) return;
+            const int n0 = np0 * 32;
+            const int n1 = std::min(n, np1 * 32);
+            if (!b_prepacked) {
+                for (int np = np0; np < np1; ++np) {
+                    const int nr = np * 32;
+                    pack_panel32_f16_k2(b + static_cast<size_t>(nr) * k, std::min(32, n - nr), k,
+                                        bp + static_cast<size_t>(np) * panel_elems);
+                }
+            }
+            const __fp16* bp_strip = bp + static_cast<size_t>(np0) * panel_elems;
+            for (int mp = 0; mp < nm; ++mp) {
+                const int m0 = mp * 32;
+                const int mv = std::min(32, m - m0);
+                sme2_strip_m32_f16f32(ap + static_cast<size_t>(mp) * panel_elems, bp_strip,
+                                      c + static_cast<size_t>(m0) * n, mv, n0, n1, n, k2);
+            }
+        };
+
+        if (n_threads == 1) {
+            run_strip(0);
+            return;
+        }
+        struct StripCtx {
+            const decltype(run_strip)* fn;
+        } ctx{&run_strip};
+        dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+        dispatch_apply_f(static_cast<size_t>(n_threads), q, &ctx, [](void* p, size_t t_idx) {
+            (*static_cast<const StripCtx*>(p)->fn)(static_cast<int>(t_idx));
+        });
+#else
+        (void) a;
+        (void) b;
+        (void) c;
+        (void) m;
+        (void) n;
+        (void) k;
+        (void) b_prepacked;
+#endif
+    }
 
     void run_job_fp32(const SmeExpertJob& job, const float* xn_f32, const __fp16* xn_f16,
                       int n_embd, int n_ff,
@@ -949,26 +1299,32 @@ struct SmePrefillRunner::Impl {
         const size_t ff = static_cast<size_t>(n_ff);
         const size_t ff2 = 2 * ff;
 
-        // Pre-verify BNNS filters exist for every chunk bucket; if any fails, fall back cleanly to FP32 cblas_sgemm.
+        const bool use_fmopa = sme_fmopa_enabled();
         const int n_chunks = (m_total + kMaxBucket - 1) / kMaxBucket;
-        int max_chunk_bucket = 0;
+        int max_chunk_rows = 0;
         size_t total_a_rows = 0;
-        for (int c = 0; c < n_chunks; ++c) {
-            const int mc = std::min(kMaxBucket, m_total - c * kMaxBucket);
-            const int mb = pick_m_bucket(mc);
-            if (!get_filter(mb, 2 * n_ff, n_embd) || !get_filter(mb, n_embd, n_ff)) {
-                run_job_fp32(job, xn_f32, xn_f16, n_embd, n_ff, limit, gelu, situ_beta, situ_lb, out_cpu, timings);
-                return;
+        if (use_fmopa) {
+            max_chunk_rows = std::min(kMaxBucket, m_total);
+            total_a_rows = static_cast<size_t>(m_total);
+        } else {
+            // Pre-verify BNNS filters exist for every chunk bucket; if any fails, fall back cleanly to FP32 cblas_sgemm.
+            for (int c = 0; c < n_chunks; ++c) {
+                const int mc = std::min(kMaxBucket, m_total - c * kMaxBucket);
+                const int mb = pick_m_bucket(mc);
+                if (!get_filter(mb, 2 * n_ff, n_embd) || !get_filter(mb, n_embd, n_ff)) {
+                    run_job_fp32(job, xn_f32, xn_f16, n_embd, n_ff, limit, gelu, situ_beta, situ_lb, out_cpu, timings);
+                    return;
+                }
+                max_chunk_rows = std::max(max_chunk_rows, mb);
+                total_a_rows += static_cast<size_t>(mb);
             }
-            max_chunk_bucket = std::max(max_chunk_bucket, mb);
-            total_a_rows += static_cast<size_t>(mb);
         }
 
-        __fp16* X = x_f16.ensure(static_cast<size_t>(max_chunk_bucket) * embd);
+        __fp16* X = x_f16.ensure(static_cast<size_t>(max_chunk_rows) * embd);
         __fp16* W = w_f16.ensure(std::max(ff2 * embd, embd * ff));
-        float* GU = gu_f32.ensure(static_cast<size_t>(max_chunk_bucket) * ff2);
+        float* GU = gu_f32.ensure(static_cast<size_t>(max_chunk_rows) * ff2);
         __fp16* A = a_f16.ensure(total_a_rows * ff);
-        float* Y = y_f32.ensure(static_cast<size_t>(max_chunk_bucket) * embd);
+        float* Y = y_f32.ensure(static_cast<size_t>(max_chunk_rows) * embd);
 
         Clock::time_point t0;
 
@@ -978,12 +1334,18 @@ struct SmePrefillRunner::Impl {
         dequant_rows_f16(job.u_type, job.w_up, job.u_row_bytes, W + ff * embd, n_ff, n_embd);
         if (timings) timings->dequant_ms += ms_since(t0);
 
-        // 2. For each chunk of up to 512 rows: gather X -> BNNS gate_up MatMul -> FP32 activation into A_f16
+        if (use_fmopa && n_chunks > 1) {
+            if (timings) t0 = Clock::now();
+            pack_b_parallel_f16(W, 2 * n_ff, n_embd);
+            if (timings) timings->matmul_ms += ms_since(t0);
+        }
+
+        // 2. For each chunk of up to 512 rows: gather X -> gate_up MatMul -> FP32 activation into A_f16
         size_t a_row_off = 0;
         for (int c = 0; c < n_chunks; ++c) {
             const int off = c * kMaxBucket;
             const int mc = std::min(kMaxBucket, m_total - off);
-            const int mb = pick_m_bucket(mc);
+            const int mb = use_fmopa ? mc : pick_m_bucket(mc);
 
             if (timings) t0 = Clock::now();
             if (xn_f16) {
@@ -998,13 +1360,15 @@ struct SmePrefillRunner::Impl {
                                    X + static_cast<size_t>(r) * embd, n_embd);
                 }
             }
-            if (mb > mc) {
+            if (!use_fmopa && mb > mc) {
                 std::memset(X + static_cast<size_t>(mc) * embd, 0,
                             static_cast<size_t>(mb - mc) * embd * sizeof(__fp16));
             }
             if (timings) { timings->gather_ms += ms_since(t0); t0 = Clock::now(); }
 
-            if (!matmul_f16(X, W, GU, mb, 2 * n_ff, n_embd)) {
+            if (use_fmopa) {
+                matmul_f16_fmopa(X, W, GU, mc, 2 * n_ff, n_embd, /*b_prepacked=*/n_chunks > 1);
+            } else if (!matmul_f16(X, W, GU, mb, 2 * n_ff, n_embd)) {
                 run_job_fp32(job, xn_f32, xn_f16, n_embd, n_ff, limit, gelu, situ_beta, situ_lb, out_cpu, timings);
                 return;
             }
@@ -1012,7 +1376,7 @@ struct SmePrefillRunner::Impl {
 
             __fp16* A_chunk = A + a_row_off * ff;
             apply_activation_rows(GU, A_chunk, mc, n_ff, job.gate_scale, job.up_scale, limit, gelu, situ_beta, situ_lb);
-            if (mb > mc) {
+            if (!use_fmopa && mb > mc) {
                 std::memset(A_chunk + static_cast<size_t>(mc) * ff, 0,
                             static_cast<size_t>(mb - mc) * ff * sizeof(__fp16));
             }
@@ -1025,16 +1389,24 @@ struct SmePrefillRunner::Impl {
         dequant_rows_f16(job.d_type, job.w_down, job.d_row_bytes, W, n_embd, n_ff);
         if (timings) timings->dequant_ms += ms_since(t0);
 
-        // 4. For each chunk: BNNS down MatMul -> NEON weighted scatter-accumulate into out_cpu
+        if (use_fmopa && n_chunks > 1) {
+            if (timings) t0 = Clock::now();
+            pack_b_parallel_f16(W, n_embd, n_ff);
+            if (timings) timings->matmul_ms += ms_since(t0);
+        }
+
+        // 4. For each chunk: down MatMul -> NEON weighted scatter-accumulate into out_cpu
         a_row_off = 0;
         for (int c = 0; c < n_chunks; ++c) {
             const int off = c * kMaxBucket;
             const int mc = std::min(kMaxBucket, m_total - off);
-            const int mb = pick_m_bucket(mc);
+            const int mb = use_fmopa ? mc : pick_m_bucket(mc);
 
             if (timings) t0 = Clock::now();
             const __fp16* A_chunk = A + a_row_off * ff;
-            if (!matmul_f16(A_chunk, W, Y, mb, n_embd, n_ff)) {
+            if (use_fmopa) {
+                matmul_f16_fmopa(A_chunk, W, Y, mc, n_embd, n_ff, /*b_prepacked=*/n_chunks > 1);
+            } else if (!matmul_f16(A_chunk, W, Y, mb, n_embd, n_ff)) {
                 // Chunk-local FP32 fallback so earlier chunks already scattered into out_cpu are never duplicated.
                 float* Af = a_f32.ensure(static_cast<size_t>(mc) * ff);
                 float* Wf = w_f32.ensure(embd * ff);
