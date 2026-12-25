@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import ctypes
 import datetime
 import hashlib
 import http.client
@@ -456,10 +457,112 @@ def parse_lsof_fd_count(text: str) -> int:
     return count
 
 
+_WIN32_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+
+class _Win32ProcessMemoryCounters(ctypes.Structure):
+    _fields_ = [
+        ("cb", ctypes.c_uint32),
+        ("PageFaultCount", ctypes.c_uint32),
+        ("PeakWorkingSetSize", ctypes.c_size_t),
+        ("WorkingSetSize", ctypes.c_size_t),
+        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+        ("PagefileUsage", ctypes.c_size_t),
+        ("PeakPagefileUsage", ctypes.c_size_t),
+    ]
+
+
+def _get_win32_handle_count(pid: int) -> int | None:
+    """Return open handle count for pid on Windows via kernel32.GetProcessHandleCount."""
+    if pid <= 0 or pid > 0xFFFFFFFF:
+        return None
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        return None
+    try:
+        kernel32 = windll.kernel32
+        open_process = kernel32.OpenProcess
+        open_process.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        open_process.restype = ctypes.c_void_p
+
+        close_handle = kernel32.CloseHandle
+        close_handle.argtypes = [ctypes.c_void_p]
+        close_handle.restype = ctypes.c_int
+
+        get_handle_count = kernel32.GetProcessHandleCount
+        get_handle_count.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+        get_handle_count.restype = ctypes.c_int
+
+        handle = open_process(_WIN32_PROCESS_QUERY_LIMITED_INFORMATION, 0, int(pid))
+        if not handle:
+            return None
+        try:
+            count = ctypes.c_uint32(0)
+            if not get_handle_count(handle, ctypes.byref(count)):
+                return None
+            return int(count.value)
+        finally:
+            close_handle(handle)
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
+def _get_win32_rss_mib(pid: int) -> float | None:
+    """Return process working set (RSS) in MiB on Windows via K32GetProcessMemoryInfo/psapi."""
+    if pid <= 0 or pid > 0xFFFFFFFF:
+        return None
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        return None
+    try:
+        kernel32 = windll.kernel32
+        open_process = kernel32.OpenProcess
+        open_process.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        open_process.restype = ctypes.c_void_p
+
+        close_handle = kernel32.CloseHandle
+        close_handle.argtypes = [ctypes.c_void_p]
+        close_handle.restype = ctypes.c_int
+
+        get_mem_info = getattr(kernel32, "K32GetProcessMemoryInfo", None)
+        if get_mem_info is None:
+            psapi = getattr(windll, "psapi", None)
+            if psapi is None:
+                return None
+            get_mem_info = getattr(psapi, "GetProcessMemoryInfo", None)
+        if get_mem_info is None:
+            return None
+        get_mem_info.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(_Win32ProcessMemoryCounters),
+            ctypes.c_uint32,
+        ]
+        get_mem_info.restype = ctypes.c_int
+
+        handle = open_process(_WIN32_PROCESS_QUERY_LIMITED_INFORMATION, 0, int(pid))
+        if not handle:
+            return None
+        try:
+            pmc = _Win32ProcessMemoryCounters()
+            pmc.cb = ctypes.sizeof(pmc)
+            if not get_mem_info(handle, ctypes.byref(pmc), pmc.cb):
+                return None
+            return round(int(pmc.WorkingSetSize) / (1024.0 * 1024.0), 2)
+        finally:
+            close_handle(handle)
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
 def count_open_fds(pid: int | None) -> int | None:
-    """Return open FD count for pid on Linux (/proc) or macOS (lsof), else None."""
+    """Return open FD/handle count for pid on Linux (/proc), Windows (Win32 GetProcessHandleCount), or macOS (lsof), else None."""
     if pid is None or pid <= 0:
         return None
+    if sys.platform == "win32":
+        return _get_win32_handle_count(int(pid))
     if sys.platform.startswith("linux"):
         try:
             return len(os.listdir(f"/proc/{int(pid)}/fd"))
@@ -488,9 +591,11 @@ def parse_proc_status_rss_mib(text: str) -> float | None:
 
 
 def get_process_rss_mib(pid: int | None) -> float | None:
-    """Return process RSS in MiB using /proc/<pid>/status or `ps` fallback."""
+    """Return process RSS/working set in MiB via Windows (Win32 K32GetProcessMemoryInfo/psapi), Linux (/proc/<pid>/status), or `ps` fallback."""
     if pid is None or pid <= 0:
         return None
+    if sys.platform == "win32":
+        return _get_win32_rss_mib(int(pid))
     if sys.platform.startswith("linux"):
         try:
             txt = Path(f"/proc/{int(pid)}/status").read_text(encoding="utf-8", errors="replace")

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import http.server
 import io
 import json
@@ -13,6 +14,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -463,6 +465,143 @@ class TestParsersAndTelemetry(unittest.TestCase):
             self.assertIsNone(bench.get_swap_used_mib())
         self.assertIsNone(bench.swap_delta(None, 100.0))
         self.assertEqual(bench.swap_delta(100.0, 75.5), -24.5)
+
+    def test_win32_pagefile_pages_to_mib(self):
+        self.assertEqual(bench._win32_pagefile_pages_to_mib(0, 4096), 0.0)
+        self.assertEqual(bench._win32_pagefile_pages_to_mib(256, 4096), 1.0)
+        self.assertEqual(bench._win32_pagefile_pages_to_mib(131072, 4096), 512.0)
+        # > 4 GiB total in-use pagefile (exercises 64-bit math)
+        self.assertEqual(bench._win32_pagefile_pages_to_mib(1310720, 4096), 5120.0)
+        self.assertEqual(bench._win32_pagefile_pages_to_mib(-10, 4096), 0.0)
+        self.assertEqual(bench._win32_pagefile_pages_to_mib(100, 0), 0.0)
+
+    def test_get_swap_used_mib_win32_dispatch(self):
+        with (
+            mock.patch.object(bench.sys, "platform", "win32"),
+            mock.patch.object(bench, "_get_win32_swap_used_mib", return_value=768.25) as mocked,
+        ):
+            self.assertEqual(bench.get_swap_used_mib(), 768.25)
+            mocked.assert_called_once_with()
+
+        with (
+            mock.patch.object(bench.sys, "platform", "win32"),
+            mock.patch.object(bench, "_get_win32_swap_used_mib", return_value=None) as mocked_none,
+        ):
+            self.assertIsNone(bench.get_swap_used_mib())
+            mocked_none.assert_called_once_with()
+
+    def test_get_win32_swap_used_mib_mocked_enum_page_files(self):
+        seen_cb_sig: list[tuple] = []
+
+        def fake_winfunctype(*sig):
+            seen_cb_sig.append(sig)
+            return lambda fn: fn
+
+        def make_get_system_info(page_size: int):
+            def _get_system_info(info_ref):
+                info_ref._obj.dwPageSize = page_size
+
+            return _get_system_info
+
+        # Case 1: multi-pagefile sum via kernel32.K32EnumPageFilesW (plus NULL info_ptr guard)
+        def fake_enum_multi(cb, ctx):
+            info1 = bench._Win32EnumPageFileInfo(
+                cb=ctypes.sizeof(bench._Win32EnumPageFileInfo),
+                TotalSize=65536,
+                TotalInUse=16384,
+                PeakUsage=32768,
+            )
+            info2 = bench._Win32EnumPageFileInfo(
+                cb=ctypes.sizeof(bench._Win32EnumPageFileInfo),
+                TotalSize=65536,
+                TotalInUse=8192,
+                PeakUsage=16384,
+            )
+            self.assertEqual(cb(ctx, ctypes.pointer(info1), "C:\\pagefile.sys"), 1)
+            self.assertEqual(cb(ctx, ctypes.POINTER(bench._Win32EnumPageFileInfo)(), "C:\\null.sys"), 1)
+            self.assertEqual(cb(ctx, ctypes.pointer(info2), "D:\\pagefile.sys"), 1)
+            return 1
+
+        get_sys = make_get_system_info(4096)
+        fake_k32 = types.SimpleNamespace(
+            GetSystemInfo=get_sys,
+            K32EnumPageFilesW=fake_enum_multi,
+        )
+        fake_windll = types.SimpleNamespace(kernel32=fake_k32)
+
+        with (
+            mock.patch.object(bench.sys, "platform", "win32"),
+            mock.patch.object(bench.ctypes, "windll", fake_windll, create=True),
+            mock.patch.object(bench.ctypes, "WINFUNCTYPE", fake_winfunctype, create=True),
+        ):
+            got = bench.get_swap_used_mib()
+            first_cb_type = fake_enum_multi.argtypes[0]
+            got_again = bench.get_swap_used_mib()
+        self.assertAlmostEqual(got, 96.0)
+        self.assertAlmostEqual(got_again, 96.0)
+        self.assertEqual(len(seen_cb_sig), 1)
+        self.assertIs(fake_enum_multi.argtypes[0], first_cb_type)
+        self.assertEqual(get_sys.argtypes, [ctypes.POINTER(bench._Win32SystemInfo)])
+        self.assertIsNone(get_sys.restype)
+        self.assertEqual(fake_enum_multi.restype, ctypes.c_int)
+        self.assertEqual(fake_enum_multi.argtypes[1], ctypes.c_void_p)
+        self.assertEqual(
+            seen_cb_sig[-1],
+            (ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(bench._Win32EnumPageFileInfo), ctypes.c_wchar_p),
+        )
+
+        # Case 2: fallback to psapi.EnumPageFilesW when K32EnumPageFilesW is absent (0 pagefiles -> 0.0)
+        def fake_enum_zero(cb, ctx):
+            return 1
+
+        fake_windll_psapi = types.SimpleNamespace(
+            kernel32=types.SimpleNamespace(GetSystemInfo=make_get_system_info(4096)),
+            psapi=types.SimpleNamespace(EnumPageFilesW=fake_enum_zero),
+        )
+        with (
+            mock.patch.object(bench.sys, "platform", "win32"),
+            mock.patch.object(bench.ctypes, "windll", fake_windll_psapi, create=True),
+            mock.patch.object(bench.ctypes, "WINFUNCTYPE", fake_winfunctype, create=True),
+        ):
+            self.assertEqual(bench.get_swap_used_mib(), 0.0)
+
+        # Case 3: EnumPageFilesW failure returning 0 -> None
+        def fake_enum_fail(cb, ctx):
+            return 0
+
+        fake_windll_fail = types.SimpleNamespace(
+            kernel32=types.SimpleNamespace(
+                GetSystemInfo=make_get_system_info(4096),
+                K32EnumPageFilesW=fake_enum_fail,
+            )
+        )
+        with (
+            mock.patch.object(bench.sys, "platform", "win32"),
+            mock.patch.object(bench.ctypes, "windll", fake_windll_fail, create=True),
+            mock.patch.object(bench.ctypes, "WINFUNCTYPE", fake_winfunctype, create=True),
+        ):
+            self.assertIsNone(bench.get_swap_used_mib())
+
+        # Case 4: invalid page_size <= 0 -> None
+        fake_windll_bad_page = types.SimpleNamespace(
+            kernel32=types.SimpleNamespace(
+                GetSystemInfo=make_get_system_info(0),
+                K32EnumPageFilesW=fake_enum_multi,
+            )
+        )
+        with (
+            mock.patch.object(bench.sys, "platform", "win32"),
+            mock.patch.object(bench.ctypes, "windll", fake_windll_bad_page, create=True),
+            mock.patch.object(bench.ctypes, "WINFUNCTYPE", fake_winfunctype, create=True),
+        ):
+            self.assertIsNone(bench.get_swap_used_mib())
+
+        # Case 5: missing windll -> None
+        with (
+            mock.patch.object(bench.sys, "platform", "win32"),
+            mock.patch.object(bench.ctypes, "windll", None, create=True),
+        ):
+            self.assertIsNone(bench.get_swap_used_mib())
 
     def test_strip_thinking(self):
         self.assertEqual(bench.strip_thinking("<think>step 1\nstep 2</think>FINAL_ANSWER: 42"), "FINAL_ANSWER: 42")
