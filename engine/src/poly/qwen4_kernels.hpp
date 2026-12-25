@@ -522,10 +522,12 @@ struct KvRows {
 };
 /// The bytes of each plane of a row of the rows gathered into (and of the VRAM ring), and q4: > 0 where pinned RAM
 /// holds Q4_0 rows of q4 bytes (K in plane 0, V in plane 2) for a Q8_0 ring; a cell read from there is written as the
-/// Q8_0 codes and scales dequant_q4_to_q8() makes of it.
+/// Q8_0 codes and scales dequant_q4_to_q8() makes of it.  q4_mask selects which halves unpack from Q4_0 (bit 0 = K,
+/// bit 1 = V; default 3 = both Q4_0, 2 = K Q8_0 + V Q4_0 for --kv k8v4).
 struct KvRowSize {
     int rb[4] = {};
     int q4 = 0;
+    uint8_t q4_mask = 3;
 };
 /// The cells sel_ids [rows, sel_cap] select (sel_count [rows] each) copied into row `cell` of `dst` (its pointers are
 /// written to): from `dev`, a ring of `ring` rows, for cells >= ring_lo, else from `host` (device pointers to pinned
@@ -1537,6 +1539,7 @@ enum QsaSegKvMode : int {
     kQsaSegQ8_0  = 1,
     kQsaSegNvfp4 = 2,
     kQsaSegQ4_0  = 3,
+    kQsaSegK8V4  = 4,
 };
 
 /// Per-sequence device descriptor for one attention layer's KV & QSA indexer pools.
@@ -1605,7 +1608,7 @@ void q4_idx_store_pool_seg(const float* idx_kraw, const float* w_k_norm, const Q
                            float theta_scale, int sections, int rows, float eps, void* stream,
                            const QsaSegRowMap* d_row_map = nullptr);
 
-/// Single-launch multi-sequence K+V scatter store covering ALL 4 KV formats (fp16, q8_0, nvfp4, q4_0+q8_shadow)
+/// Single-launch multi-sequence K+V scatter store covering fp16, q8_0, nvfp4, q4_0+q8_shadow, and k8v4
 /// across up to kQsaSegMaxRows rows, reading each row's destination position from `at[2 * r]`.
 void q4_kv_store_seg(const float* k, const float* v, const QsaSegSlot* d_slots, QsaSegRowMap row_map,
                      const long long* at, int kv_mode, int n_kv, int head_dim, size_t q8_rs, int rows,
@@ -1956,11 +1959,29 @@ struct Q4HkLayer {
     int n_planes = 0;
 };
 
+/// Quantizes float rows [rows, n] with exact block_q4_0 precision and writes directly into flat Q8_0 layout
+/// (`codes` [*, n] int8_t in [-8..7], `scales` [*, n/32] uint16_t fp16 bits) without a VRAM block_q4_0 shadow.
+void q4_store_q4_to_q8(const float* x, int8_t* codes, uint16_t* scales, int n, int64_t pos, int rows, void* stream);
+void q4_store_q4_to_q8_at(const float* x, int8_t* codes, uint16_t* scales, int n, const long long* at, int rows,
+                          int ring, void* stream);
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+/// Losslessly repacks flat Q8_0 layout (`codes` in [-8..7], `scales` fp16 bits) produced by `q4_store_q4_to_q8*`
+/// back into packed 18-byte `block_q4_0` rows [rows, n/32] (bit-exact inverse of `dequant_q4_to_q8`).
+void q4_repack_q8_to_q4(const int8_t* codes, const uint16_t* scales, block_q4_0* out, int n, int rows, void* stream);
+#endif
+
 /// A recorded Q4_0 step: the `rows` Q4_0 rows of K and V in `stage_k` / `stage_v` (row i is the cell *at + i, or pos + i) go to the pinned
 /// Q4_0 mirror at their cell and, as Q8_0, into the ring at cell % ring.  `kvw` = n_kv * head_dim.
 void q4_hk_q4_store(const block_q4_0* stage_k, const block_q4_0* stage_v, const long long* at, long long pos, int rows, int ring,
                     int kvw, int8_t* k_codes, uint16_t* k_scales, int8_t* v_codes, uint16_t* v_scales, uint8_t* h_k_q4,
                     uint8_t* h_v_q4, void* stream);
+
+/// Single-launch asymmetric k8v4 host-KV store: quantizes K to Q8_0 (ring + pinned host) and V to Q4_0 (unpacked
+/// Q8_0 layout in ring + packed 18-byte block_q4_0 in pinned host).  Caller keeps `rows <= ring`.
+void q4_hk_k8v4_store(const float* k, const float* v, const long long* at, long long pos, int rows, int ring,
+                      int kvw, int8_t* k_codes, uint16_t* k_scales, int8_t* v_codes, uint16_t* v_scales,
+                      uint8_t* h_k_codes, uint8_t* h_k_scales, uint8_t* h_v_q4, void* stream);
 
 /// Scratch the layers share (one stream): `mark` has an int per block of the context (zero between calls); `miss_blk` and
 /// `miss_slot` hold `miss_cap` ints; `counters` holds 16 ints, all zero before q4_hk_reset_counters(): see qwen4_hostkv.cu.
@@ -2030,6 +2051,13 @@ void q4_hk_q4_store_chunked(const block_q4_0* stage_k, const block_q4_0* stage_v
                             int rows, int ring, int ring_base, int kvw, int8_t* k_codes, uint16_t* k_scales,
                             int8_t* v_codes, uint16_t* v_scales, uint8_t* const* h_k_q4_chunks,
                             uint8_t* const* h_v_q4_chunks, void* stream);
+
+/// Single-launch multi-sequence asymmetric k8v4 store into `ring_base + (cell % ring)` and 8192-row chunked pinned
+/// host mirror (`h_k_codes_chunks` plane 0, `h_k_scales_chunks` plane 1, `h_v_q4_chunks` plane 2).
+void q4_hk_k8v4_store_chunked(const float* k, const float* v, const long long* at, long long pos, int rows,
+                              int ring, int ring_base, int kvw, int8_t* k_codes, uint16_t* k_scales,
+                              int8_t* v_codes, uint16_t* v_scales, uint8_t* const* h_k_codes_chunks,
+                              uint8_t* const* h_k_scales_chunks, uint8_t* const* h_v_q4_chunks, void* stream);
 
 /// Updates one sequence's device-side epoch word in stream order (zero host lifetime hazard, graph-safe).
 void q4_hk_set_epoch(uint32_t* d_epoch, uint32_t val, void* stream);

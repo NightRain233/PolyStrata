@@ -8317,8 +8317,9 @@ __device__ __forceinline__ void qsa_copy_row(uint8_t* dst, const uint8_t* src, i
     }
 }
 
-// Row r of `src` into row k of `dst`, by a warp.  q4: src holds Q4_0 rows (K in plane 0, V in plane 2), each written
-// as Q8_0 codes and scales exactly as dequant_q4_to_q8_kernel writes them (one Q4_0 block a lane).
+// Row r of `src` into row k of `dst`, by a warp.  q4: src holds Q4_0 rows on the halves selected by sz.q4_mask
+// (bit 0 = K in plane 0, bit 1 = V in plane 2), each written as Q8_0 codes and scales exactly as
+// dequant_q4_to_q8_kernel writes them (one Q4_0 block a lane); unmasked halves copy Q8_0 planes directly.
 __device__ __forceinline__ void qsa_copy_cell(const KvRows& dst, long long k, const KvRows& src, long long r,
                                               const KvRowSize& sz, bool q4, int lane) {
     if (!q4) {
@@ -8329,20 +8330,27 @@ __device__ __forceinline__ void qsa_copy_cell(const KvRows& dst, long long k, co
     }
 #pragma unroll
     for (int h = 0; h < 4; h += 2) {
-        const uint8_t* in = src.p[h] + r * sz.q4;
-        int8_t* codes = (int8_t*) dst.p[h] + k * sz.rb[h];
-        uint16_t* scales = (uint16_t*) (dst.p[h + 1] + k * sz.rb[h + 1]);
-        const int nb = sz.rb[h + 1] / (int) sizeof(uint16_t);
-        for (int b = lane; b < nb; b += 32) {
-            const uint8_t* blk = in + (size_t) b * 18;   // block_q4_0: fp16 d, then 16 bytes of nibbles
-            scales[b] = (uint16_t) (blk[0] | (blk[1] << 8));
-            int8_t* cr = codes + b * 32;
+        if ((sz.q4_mask & (1u << (h >> 1))) != 0u) {
+            const uint8_t* in = src.p[h] + r * sz.q4;
+            int8_t* codes = (int8_t*) dst.p[h] + k * sz.rb[h];
+            uint16_t* scales = (uint16_t*) (dst.p[h + 1] + k * sz.rb[h + 1]);
+            const int nb = sz.rb[h + 1] / (int) sizeof(uint16_t);
+            for (int b = lane; b < nb; b += 32) {
+                const uint8_t* blk = in + (size_t) b * 18;   // block_q4_0: fp16 d, then 16 bytes of nibbles
+                scales[b] = (uint16_t) (blk[0] | (blk[1] << 8));
+                int8_t* cr = codes + b * 32;
 #pragma unroll
-            for (int j = 0; j < 16; ++j) {
-                const uint8_t byte = blk[2 + j];
-                cr[j] = (int8_t) ((int) (byte & 0x0F) - 8);
-                cr[j + 16] = (int8_t) ((int) (byte >> 4) - 8);
+                for (int j = 0; j < 16; ++j) {
+                    const uint8_t byte = blk[2 + j];
+                    cr[j] = (int8_t) ((int) (byte & 0x0F) - 8);
+                    cr[j + 16] = (int8_t) ((int) (byte >> 4) - 8);
+                }
             }
+        } else {
+            if (sz.rb[h] > 0) qsa_copy_row((uint8_t*) dst.p[h] + k * sz.rb[h], src.p[h] + r * sz.rb[h], sz.rb[h], lane);
+            if (sz.rb[h + 1] > 0)
+                qsa_copy_row((uint8_t*) dst.p[h + 1] + k * sz.rb[h + 1], src.p[h + 1] + r * sz.rb[h + 1], sz.rb[h + 1],
+                             lane);
         }
     }
 }
@@ -12570,6 +12578,110 @@ q4_kv_store_seg_q4_kernel(const float* __restrict__ k, const float* __restrict__
     }
 }
 
+__global__ void __launch_bounds__(64)
+q4_kv_store_seg_k8v4_kernel(const float* __restrict__ k, const float* __restrict__ v,
+                            const QsaSegSlot* __restrict__ d_slots, QsaSegRowMap row_map,
+                            const QsaSegRowMap* __restrict__ d_row_map,
+                            const long long* __restrict__ at, int kv_dim, int nb) {
+    const int blk = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
+    if (blk >= nb) return;
+    const int r = (int) blockIdx.y;
+    const bool is_v = blockIdx.z != 0u;
+    const uint8_t sid = d_row_map ? d_row_map->slot[r] : row_map.slot[r];
+    const QsaSegSlot* const sl = &d_slots[sid];
+    const long long pfx_len = sl->pfx_len > 0 ? (long long) sl->pfx_len : 0LL;
+    const long long pos = at[2 * r];
+    if (pos < pfx_len) return;
+    const size_t lpos = (size_t) (pos - pfx_len);
+    const float* xr = (is_v ? v : k) + (size_t) r * (size_t) kv_dim + (size_t) blk * 32;
+    uint16_t* scales = static_cast<uint16_t*>(is_v ? sl->v_aux : sl->k_aux);
+    int8_t* codes = static_cast<int8_t*>(is_v ? sl->v_primary : sl->k_primary);
+    int8_t* cr = codes + lpos * (size_t) kv_dim + (size_t) blk * 32;
+    if (!is_v) {
+        float amax = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 32; ++j) amax = fmaxf(amax, fabsf(xr[j]));
+        const float d = q4_seg_q8_clamp_scale(amax);
+        const float id = d > 0.0f ? 1.0f / d : 0.0f;
+        const half hd = __float2half(d);
+        scales[lpos * (size_t) nb + (size_t) blk] = *reinterpret_cast<const uint16_t*>(&hd);
+#pragma unroll
+        for (int j = 0; j < 32; ++j) cr[j] = q4_seg_q8_quant_rint(xr[j], id);
+    } else {
+        float amax = 0.0f, mval = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            const float val = xr[j];
+            const float a = fabsf(val);
+            if (a > amax || (a == amax && val > mval)) {
+                amax = a;
+                mval = val;
+            }
+        }
+        const float d = mval / -8.0f;
+        const float id = d != 0.0f ? 1.0f / d : 0.0f;
+        scales[lpos * (size_t) nb + (size_t) blk] = __half_as_ushort(__float2half(d));
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            const int q = __float2int_rz(xr[j] * id + 8.5f);
+            const int c = q < 0 ? 0 : (q > 15 ? 15 : q);
+            cr[j] = (int8_t) (c - 8);
+        }
+    }
+}
+
+__global__ void q4_store_q4_to_q8_kernel(const float* __restrict__ x, int8_t* __restrict__ codes,
+                                         uint16_t* __restrict__ scales, int n, int rows, int nb,
+                                         long long pos_host, const long long* __restrict__ at, int ring) {
+    const int gb = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
+    if (gb >= nb * rows) return;
+    const int trow = gb / nb, blk = gb % nb;
+    const long long base = at ? (*at + trow) : (pos_host + trow);
+    const long long row = ring > 0 ? (base % ring) : base;
+    const float* xr = x + (size_t) trow * (size_t) n + (size_t) blk * 32;
+    float amax = 0.0f, mval = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        const float val = xr[j];
+        const float a = fabsf(val);
+        if (a > amax || (a == amax && val > mval)) {
+            amax = a;
+            mval = val;
+        }
+    }
+    const float d = mval / -8.0f;
+    const float id = d != 0.0f ? 1.0f / d : 0.0f;
+    scales[(size_t) row * (size_t) nb + (size_t) blk] = __half_as_ushort(__float2half(d));
+    int8_t* cr = codes + (size_t) row * (size_t) n + (size_t) blk * 32;
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        const int q = __float2int_rz(xr[j] * id + 8.5f);
+        const int c = q < 0 ? 0 : (q > 15 ? 15 : q);
+        cr[j] = (int8_t) (c - 8);
+    }
+}
+
+__global__ void q4_repack_q8_to_q4_kernel(const int8_t* __restrict__ codes, const uint16_t* __restrict__ scales,
+                                          block_q4_0* __restrict__ out, int n, int rows, int nb) {
+    const int gb = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
+    if (gb >= nb * rows) return;
+    const int row = gb / nb, blk = gb % nb;
+    const size_t bidx = (size_t) row * (size_t) nb + (size_t) blk;
+    const uint16_t d_bits = scales[bidx];
+    block_q4_0& b = out[bidx];
+    // Write block_q4_0::d via a 2-byte aligned uint16_t* store (sizeof(block_q4_0) == 18 is always even).
+    *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(out) + bidx * sizeof(block_q4_0)) = d_bits;
+    const int8_t* cr = codes + (size_t) row * (size_t) n + (size_t) blk * 32;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        const int q0 = (int) cr[j] + 8;
+        const int q1 = (int) cr[j + 16] + 8;
+        const uint8_t c0 = (uint8_t) (q0 < 0 ? 0 : (q0 > 15 ? 15 : q0));
+        const uint8_t c1 = (uint8_t) (q1 < 0 ? 0 : (q1 > 15 ? 15 : q1));
+        b.qs[j] = (uint8_t) (c0 | (c1 << 4));
+    }
+}
+
 __global__ void q4_kv_store_seg_nvfp4_kernel(const float* __restrict__ k, const float* __restrict__ v,
                                              const QsaSegSlot* __restrict__ d_slots, QsaSegRowMap row_map,
                                              const QsaSegRowMap* __restrict__ d_row_map,
@@ -13118,6 +13230,11 @@ void q4_kv_store_seg(const float* k, const float* v, const QsaSegSlot* d_slots, 
         const int nb = kv_dim >> 5;
         q4_kv_store_seg_q4_kernel<<<dim3(grid_div(nb, 64), rows, 2), 64, 0, cs(stream)>>>(
             k, v, d_slots, row_map, d_row_map, at, kv_dim, nb);
+    } else if (kv_mode == kQsaSegK8V4) {
+        if ((kv_dim & 31) != 0) throw std::invalid_argument("q4_kv_store_seg(k8v4): kv_dim must be multiple of 32");
+        const int nb = kv_dim >> 5;
+        q4_kv_store_seg_k8v4_kernel<<<dim3(grid_div(nb, 64), rows, 2), 64, 0, cs(stream)>>>(
+            k, v, d_slots, row_map, d_row_map, at, kv_dim, nb);
     } else if (kv_mode == kQsaSegNvfp4) {
         if ((head_dim & 15) != 0 || head_dim > 1024)
             throw std::invalid_argument("q4_kv_store_seg(nvfp4): head_dim must be multiple of 16 up to 1024");
@@ -13128,6 +13245,37 @@ void q4_kv_store_seg(const float* k, const float* v, const QsaSegSlot* d_slots, 
         throw std::invalid_argument("q4_kv_store_seg: unknown kv_mode");
     }
     launched("q4_kv_store_seg");
+}
+
+void q4_store_q4_to_q8(const float* x, int8_t* codes, uint16_t* scales, int n, int64_t pos, int rows, void* stream) {
+    if (rows <= 0 || n <= 0) return;
+    if ((n & 31) != 0) throw std::invalid_argument("q4_store_q4_to_q8: n must be a multiple of 32");
+    if (!x || !codes || !scales) throw std::invalid_argument("q4_store_q4_to_q8: null pointer");
+    const int nb = n >> 5;
+    q4_store_q4_to_q8_kernel<<<grid_div((size_t) nb * (size_t) rows, 256), 256, 0, cs(stream)>>>(
+        x, codes, scales, n, rows, nb, (long long) pos, nullptr, 0);
+    launched("q4_store_q4_to_q8");
+}
+
+void q4_store_q4_to_q8_at(const float* x, int8_t* codes, uint16_t* scales, int n, const long long* at, int rows,
+                          int ring, void* stream) {
+    if (rows <= 0 || n <= 0) return;
+    if ((n & 31) != 0) throw std::invalid_argument("q4_store_q4_to_q8_at: n must be a multiple of 32");
+    if (!x || !codes || !scales || !at) throw std::invalid_argument("q4_store_q4_to_q8_at: null pointer");
+    const int nb = n >> 5;
+    q4_store_q4_to_q8_kernel<<<grid_div((size_t) nb * (size_t) rows, 256), 256, 0, cs(stream)>>>(
+        x, codes, scales, n, rows, nb, 0LL, at, ring);
+    launched("q4_store_q4_to_q8_at");
+}
+
+void q4_repack_q8_to_q4(const int8_t* codes, const uint16_t* scales, block_q4_0* out, int n, int rows, void* stream) {
+    if (rows <= 0 || n <= 0) return;
+    if ((n & 31) != 0) throw std::invalid_argument("q4_repack_q8_to_q4: n must be a multiple of 32");
+    if (!codes || !scales || !out) throw std::invalid_argument("q4_repack_q8_to_q4: null pointer");
+    const int nb = n >> 5;
+    q4_repack_q8_to_q4_kernel<<<grid_div((size_t) nb * (size_t) rows, 256), 256, 0, cs(stream)>>>(
+        codes, scales, out, n, rows, nb);
+    launched("q4_repack_q8_to_q4");
 }
 
 void q4_qsa_score_seg(const float* idx_q, const QsaSegSlot* d_slots, QsaSegRowMap row_map,

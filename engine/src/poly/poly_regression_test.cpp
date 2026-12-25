@@ -2946,6 +2946,525 @@ void test_cuda_kv_cow_prefix_sharing(const fs::path& tmp_dir) {
 }  // namespace
 #endif
 
+#if !defined(STRATA_GPU_SYCL)
+namespace {
+
+// End-to-end regression suite for opt-in Qwen4 asymmetric KV cache (--kv k8v4: K=Q8_0, V=Q4_0;
+// 832 B/cell host/card per attention slot, flat Q8_0 in VRAM).
+void test_qwen4_k8v4(const fs::path& tmp_dir) {
+    const fs::path k8v4_path = tmp_dir / "qwen4_k8v4.gguf";
+    write_synthetic_qwen4_nvfp4(k8v4_path, /*idx_top_k=*/16, /*with_draft=*/false, /*idx_dim=*/64);
+
+    const auto all_finite = [](const float* p, int n) -> bool {
+        if (!p || n <= 0) return false;
+        for (int i = 0; i < n; ++i)
+            if (!std::isfinite(p[i])) return false;
+        return true;
+    };
+    const auto bits_equal = [&](const float* a, const std::vector<float>& b) -> bool {
+        return !b.empty() && all_finite(a, (int) b.size()) &&
+               std::memcmp(a, b.data(), b.size() * sizeof(float)) == 0;
+    };
+    const auto max_diff = [](const float* a, const std::vector<float>& b) -> double {
+        double md = 0.0;
+        for (size_t i = 0; i < b.size(); ++i) {
+            if (!std::isfinite(a[i]) || !std::isfinite(b[i])) return 1e30;
+            md = std::max(md, std::fabs((double) a[i] - (double) b[i]));
+        }
+        return md;
+    };
+    const auto expected_k8v4_row_bytes = [](const Engine& e, size_t n_attn_slots, size_t n_qsa_slots,
+                                            size_t idx_dim, size_t idx_block) -> size_t {
+        const bool compact_idx = e.row_format_tag().find("cidx1") != std::string::npos;
+        const size_t idx_per_qsa = compact_idx ? (idx_dim / idx_block) * sizeof(float) : idx_dim * sizeof(float);
+        return n_attn_slots * 832u + n_qsa_slots * idx_per_qsa;
+    };
+
+    std::vector<int32_t> prompt64(64), alt64(64);
+    for (int i = 0; i < 64; ++i) {
+        prompt64[(size_t) i] = (i * 7 + 3) % 64;
+        alt64[(size_t) i] = (i * 11 + 19) % 64;
+    }
+    const int32_t dec3[3] = {17, 29, 41};
+
+    // 1. Whole-cache single-seq + exact row_bytes() (832 B/cell + idx bytes) + full & sub-slice checkpoint restore.
+    {
+        bool ok = false;
+        try {
+            Options o;
+            o.model = k8v4_path.string();
+            o.max_context = 512;
+            o.prompt_batch = 64;
+            o.graphs = true;
+            o.kv_grow = true;
+            o.kv_format = KvFmt::kK8V4;
+            auto eng = Engine::open(o);
+            const size_t want_rb = expected_k8v4_row_bytes(*eng, 1u, 1u, 64u, 4u);
+            const bool fmt_ok = eng->kv_format() == (int) KvFmt::kK8V4 && eng->row_bytes() == want_rb;
+
+            eng->eval(prompt64.data(), (int) prompt64.size(), false);
+            std::vector<uint8_t> state_ref(eng->state_bytes());
+            eng->save_state(state_ref.data());
+            const size_t full_b = 64u * eng->row_bytes();
+            std::vector<uint8_t> rows_full(full_b, 0xCCu);
+            std::vector<uint8_t> rows_part(45u * eng->row_bytes(), 0xDDu);
+            eng->save_rows(0, 64, rows_full.data());
+            eng->save_rows(7, 45, rows_part.data());
+            for (int32_t tok : dec3) eng->eval(&tok, 1, true);
+            const std::vector<float> ref_logits(eng->logits(), eng->logits() + eng->n_vocab());
+            const bool ref_fin = all_finite(ref_logits.data(), eng->n_vocab());
+
+            // Capture alt64 rows to clobber VRAM before full & sub-slice restores.
+            eng->reset();
+            eng->eval(alt64.data(), (int) alt64.size(), false);
+            std::vector<uint8_t> alt_rows(full_b, 0xAAu);
+            eng->save_rows(0, 64, alt_rows.data());
+
+            // Full checkpoint restore into reset state -> 0-bit exact logits.
+            eng->reset();
+            eng->load_rows(rows_full.data(), 0, 64, 0, 64);
+            eng->load_state(state_ref.data(), 64);
+            for (int32_t tok : dec3) eng->eval(&tok, 1, true);
+            const bool full_exact = bits_equal(eng->logits(), ref_logits);
+
+            // Sub-slice restore (from=7, count=45, first=11, n=20) after clobbering [11, 31) with alt_rows.
+            eng->reset();
+            eng->load_rows(rows_full.data(), 0, 64, 0, 64);
+            eng->load_rows(alt_rows.data(), 0, 64, 11, 20);
+            std::vector<uint8_t> clobbered(full_b, 0u);
+            eng->save_rows(0, 64, clobbered.data());
+            const bool clobber_diff = std::memcmp(clobbered.data(), rows_full.data(), full_b) != 0;
+            eng->load_rows(rows_part.data(), 7, 45, 11, 20);
+            eng->load_state(state_ref.data(), 64);
+            std::vector<uint8_t> restored(full_b, 0xEEu);
+            eng->save_rows(0, 64, restored.data());
+            const bool sub_bytes_exact = clobber_diff && std::memcmp(restored.data(), rows_full.data(), full_b) == 0;
+            for (int32_t tok : dec3) eng->eval(&tok, 1, true);
+            const bool sub_exact = bits_equal(eng->logits(), ref_logits);
+
+            ok = fmt_ok && ref_fin && full_exact && sub_bytes_exact && sub_exact;
+            if (!ok) {
+                std::fprintf(stderr,
+                             "  Qwen4 k8v4 whole/checkpoint failed: fmt=%d(rb=%zu want=%zu) fin=%d full=%d sub_b=%d sub=%d\n",
+                             (int) fmt_ok, eng->row_bytes(), want_rb, (int) ref_fin, (int) full_exact,
+                             (int) sub_bytes_exact, (int) sub_exact);
+            }
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  Qwen4 k8v4 whole/checkpoint threw: %s\n", e.what());
+        }
+        expect(ok, "Qwen4 --kv k8v4: whole-cache 832 B/cell + full & sub-slice save_rows/load_rows bit-exact");
+    }
+
+    // 2. Whole-cache multi-seq --batch 2: default multi-seg AND per-slot fallback (q4_multi_seg_attn_override(0)).
+    {
+        std::vector<int32_t> p_s0(48), p_s1(36);
+        for (size_t i = 0; i < p_s0.size(); ++i) p_s0[i] = (int32_t) ((i * 5 + 3) % 64);
+        for (size_t i = 0; i < p_s1.size(); ++i) p_s1[i] = (int32_t) ((i * 9 + 11) % 64);
+        const int32_t d0[4] = {7, 23, 31, 13};
+        const int32_t d1[4] = {19, 43, 5, 57};
+
+        std::vector<float> ref_s0, ref_s1;
+        bool ref_ok = false;
+        try {
+            Options o;
+            o.model = k8v4_path.string();
+            o.max_context = 256;
+            o.prompt_batch = 64;
+            o.graphs = false;
+            o.kv_grow = true;
+            o.kv_format = KvFmt::kK8V4;
+            auto eng = Engine::open(o);
+            eng->eval(p_s0.data(), (int) p_s0.size(), false);
+            for (int32_t t : d0) eng->eval(&t, 1, true);
+            ref_s0.assign(eng->logits(), eng->logits() + eng->n_vocab());
+            eng->reset();
+            eng->eval(p_s1.data(), (int) p_s1.size(), false);
+            for (int32_t t : d1) eng->eval(&t, 1, true);
+            ref_s1.assign(eng->logits(), eng->logits() + eng->n_vocab());
+            ref_ok = all_finite(ref_s0.data(), eng->n_vocab()) && all_finite(ref_s1.data(), eng->n_vocab());
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  Qwen4 k8v4 batch single-seq ref threw: %s\n", e.what());
+        }
+
+        auto run_batch2 = [&](bool& ok_out, double& md0_out, double& md1_out) {
+            ok_out = false;
+            md0_out = md1_out = -1.0;
+            if (!ref_ok) return;
+            try {
+                Options o;
+                o.model = k8v4_path.string();
+                o.max_context = 256;
+                o.prompt_batch = 64;
+                o.batch = 2;
+                o.graphs = true;
+                o.kv_grow = true;
+                o.kv_format = KvFmt::kK8V4;
+                auto eng = Engine::open(o);
+                eng->bind(0);
+                eng->eval(p_s0.data(), (int) p_s0.size(), false);
+                eng->bind(1);
+                eng->eval(p_s1.data(), (int) p_s1.size(), false);
+                const int seqs[2] = {0, 1};
+                for (int r = 0; r < 4; ++r) {
+                    const int32_t toks[2] = {d0[r], d1[r]};
+                    eng->step(seqs, toks, 2);
+                }
+                const float* l0 = eng->logits_of(0);
+                const float* l1 = eng->logits_of(1);
+                const int nv = eng->n_vocab();
+                md0_out = max_diff(l0, ref_s0);
+                md1_out = max_diff(l1, ref_s1);
+                ok_out = all_finite(l0, nv) && all_finite(l1, nv) &&
+                         most_likely(l0, nv) == most_likely(ref_s0.data(), nv) &&
+                         most_likely(l1, nv) == most_likely(ref_s1.data(), nv) &&
+                         md0_out <= 5e-3 && md1_out <= 5e-3;
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "  Qwen4 k8v4 --batch 2 threw: %s\n", e.what());
+            }
+        };
+
+        bool b_def_ok = false;
+        double md0 = -1.0, md1 = -1.0;
+        run_batch2(b_def_ok, md0, md1);
+        if (!b_def_ok) std::fprintf(stderr, "  Qwen4 k8v4 --batch 2 default failed: md0=%g md1=%g\n", md0, md1);
+        expect(b_def_ok, "Qwen4 --kv k8v4: whole-cache --batch 2 concurrent step() matches single-seq reference");
+
+#if !defined(STRATA_GPU_METAL)
+        struct ScopedMultiSegOff {
+            ScopedMultiSegOff() { q4_multi_seg_attn_override(0); }
+            ~ScopedMultiSegOff() { q4_multi_seg_attn_override(-1); }
+        };
+        bool b_fb_ok = false;
+        double fmd0 = -1.0, fmd1 = -1.0;
+        {
+            ScopedMultiSegOff ms_off;
+            run_batch2(b_fb_ok, fmd0, fmd1);
+        }
+        if (!b_fb_ok) std::fprintf(stderr, "  Qwen4 k8v4 --batch 2 fallback failed: md0=%g md1=%g\n", fmd0, fmd1);
+        expect(b_fb_ok, "Qwen4 --kv k8v4: whole-cache --batch 2 with STRATA_POLY_MULTI_SEG_ATTN=0 fallback matches reference");
+#endif
+    }
+
+#if defined(STRATA_GPU_METAL)
+    // 3. Metal fail-closed check: --kv k8v4 --kv-block-cache must be rejected cleanly.
+    {
+        bool rejected = false;
+        try {
+            Options o;
+            o.model = k8v4_path.string();
+            o.max_context = 512;
+            o.prompt_batch = 64;
+            o.kv_grow = true;
+            o.kv_format = KvFmt::kK8V4;
+            o.kv_block_cache = 32;
+            o.kv_block_bypass = 16;
+            o.kv_resident = 128 + 4 * (32 + 16);
+            (void) Engine::open(o);
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  Qwen4 k8v4 Metal --kv-block-cache threw unexpected exception: %s\n", e.what());
+        }
+        expect(rejected, "Qwen4 --kv k8v4: Metal rejects --kv-block-cache fail-closed");
+    }
+#else
+    const auto feed = [](Engine& e, const std::vector<int32_t>& ids) {
+        const int n = (int) ids.size();
+        for (int off = 0; off < n; off += 64)
+            e.eval(ids.data() + off, std::min(64, n - off), off + 64 >= n);
+    };
+    // 3. CUDA/HIP single-seq --kv-block-cache + --kv-block-stage-above demote/promote + checkpoint under block-cache.
+    {
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+        struct ScopedQsaV3Off {
+            ScopedQsaV3Off() { q4_qsa_v3_override(0); }
+            ~ScopedQsaV3Off() { q4_qsa_v3_override(-1); }
+        } v3_off;
+#endif
+        constexpr int kRing = 128, kCache = 32, kBypass = 16;
+        auto make_hk_opts = [&](bool cache, int stage_above) {
+            Options o;
+            o.model = k8v4_path.string();
+            o.max_context = 512;
+            o.prompt_batch = 64;
+            o.graphs = true;
+            o.kv_grow = true;
+            o.kv_format = KvFmt::kK8V4;
+            if (cache) {
+                o.kv_resident = kRing + 4 * (kCache + kBypass);
+                o.kv_block_cache = kCache;
+                o.kv_block_bypass = kBypass;
+                o.kv_stage_above = stage_above;
+            }
+            return o;
+        };
+
+        std::vector<int32_t> long_prompt(300), alt_prompt(300);
+        for (int i = 0; i < 300; ++i) {
+            long_prompt[(size_t) i] = (i * 7 + 3) % 64;
+            alt_prompt[(size_t) i] = (i * 11 + 19) % 64;
+        }
+        std::vector<int32_t> dec12(12);
+        for (int i = 0; i < 12; ++i) dec12[(size_t) i] = (i * 13 + 5) % 64;
+
+        std::vector<float> ref_prompt, ref_5, ref_12;
+        bool ref_ok = false;
+        try {
+            auto eng = Engine::open(make_hk_opts(false, 0));
+            feed(*eng, long_prompt);
+            ref_prompt.assign(eng->logits(), eng->logits() + eng->n_vocab());
+            for (int i = 0; i < 12; ++i) {
+                eng->eval(&dec12[(size_t) i], 1, true);
+                if (i == 4) ref_5.assign(eng->logits(), eng->logits() + eng->n_vocab());
+            }
+            ref_12.assign(eng->logits(), eng->logits() + eng->n_vocab());
+            ref_ok = all_finite(ref_prompt.data(), eng->n_vocab()) && all_finite(ref_5.data(), eng->n_vocab()) &&
+                     all_finite(ref_12.data(), eng->n_vocab());
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  Qwen4 k8v4 single-seq HK ref threw: %s\n", e.what());
+        }
+
+        // 3a. Staged --kv-block-stage-above: demote_kv() (kv_to_host), ring+cache decode, promote_kv()
+        //     (restore_whole_from_host), and demoted save_rows -> promoted load_rows: all 0-bit exact vs whole-cache.
+        bool staged_ok = false;
+        try {
+            if (ref_ok) {
+                auto eng = Engine::open(make_hk_opts(true, 100));
+                feed(*eng, long_prompt);
+                const bool p_exact = !eng->kv_demoted() && bits_equal(eng->logits(), ref_prompt);
+                eng->demote_kv();
+                const bool cut_ok = eng->kv_demoted();
+                for (int i = 0; i < 5; ++i) eng->eval(&dec12[(size_t) i], 1, true);
+                const bool ring_exact = bits_equal(eng->logits(), ref_5);
+
+                // Save checkpoint while demoted (exercises ring > 0 k8v4 host-plane save_card_rows).
+                std::vector<uint8_t> ckpt_rows((size_t) 305 * eng->row_bytes());
+                std::vector<uint8_t> ckpt_state(eng->state_bytes());
+                eng->save_rows(0, 305, ckpt_rows.data());
+                eng->save_state(ckpt_state.data());
+
+                // Promote back to whole VRAM (restore_whole_from_host) and finish decoding.
+                eng->promote_kv();
+                const bool prom_flag = !eng->kv_demoted();
+                for (int i = 5; i < 12; ++i) eng->eval(&dec12[(size_t) i], 1, true);
+                const bool prom_exact = prom_flag && bits_equal(eng->logits(), ref_12);
+
+                // Reset, load demoted checkpoint into whole-cache, demote again, finish decoding -> 0-bit exact.
+                eng->reset();
+                eng->load_rows(ckpt_rows.data(), 0, 305, 0, 305);
+                eng->load_state(ckpt_state.data(), 305);
+                eng->demote_kv();
+                const bool recut_flag = eng->kv_demoted();
+                for (int i = 5; i < 12; ++i) eng->eval(&dec12[(size_t) i], 1, true);
+                const bool recut_exact = recut_flag && bits_equal(eng->logits(), ref_12);
+
+                staged_ok = p_exact && cut_ok && ring_exact && prom_exact && recut_exact;
+                if (!staged_ok) {
+                    std::fprintf(stderr,
+                                 "  Qwen4 k8v4 staged HK failed: p=%d cut=%d ring=%d prom=%d recut=%d\n",
+                                 (int) p_exact, (int) cut_ok, (int) ring_exact, (int) prom_exact, (int) recut_exact);
+                }
+            }
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  Qwen4 k8v4 staged HK threw: %s\n", e.what());
+        }
+        expect(staged_ok, "Qwen4 --kv k8v4: --kv-block-stage-above demote/promote/checkpoint 0-bit exact vs whole-cache");
+
+        // 3b. Unstaged --kv-block-cache (kv_stage_above=0): streaming gather prefill + block-cache decode +
+        //     ring > 0 full & sub-slice save_rows/load_rows + sync_hot_ring round-trip.
+        bool unstaged_ok = false;
+        try {
+            if (ref_ok) {
+                auto eng = Engine::open(make_hk_opts(true, 0));
+                feed(*eng, long_prompt);
+                for (int i = 0; i < 5; ++i) eng->eval(&dec12[(size_t) i], 1, true);
+                const size_t rb = eng->row_bytes();
+                std::vector<uint8_t> ckpt_full((size_t) 305 * rb);
+                std::vector<uint8_t> ckpt_part((size_t) 45 * rb);
+                std::vector<uint8_t> ckpt_state(eng->state_bytes());
+                eng->save_rows(0, 305, ckpt_full.data());
+                eng->save_rows(7, 45, ckpt_part.data());
+                eng->save_state(ckpt_state.data());
+                for (int i = 5; i < 12; ++i) eng->eval(&dec12[(size_t) i], 1, true);
+                const std::vector<float> cold_ref(eng->logits(), eng->logits() + eng->n_vocab());
+                const double d_vs_whole = max_diff(cold_ref.data(), ref_12);
+                const bool cold_match = all_finite(cold_ref.data(), eng->n_vocab()) && d_vs_whole < 1e-3;
+
+                // Clobber with alt_prompt, restore full + sub-slice under ring > 0, verify 0-bit exact vs cold_ref.
+                eng->reset();
+                feed(*eng, alt_prompt);
+                std::vector<uint8_t> alt_rows((size_t) 300 * rb);
+                eng->save_rows(0, 300, alt_rows.data());
+                eng->reset();
+                eng->load_rows(ckpt_full.data(), 0, 305, 0, 305);
+                eng->load_rows(alt_rows.data(), 0, 300, 11, 20);
+                eng->load_rows(ckpt_part.data(), 7, 45, 11, 20);
+                eng->load_state(ckpt_state.data(), 305);
+                for (int i = 5; i < 12; ++i) eng->eval(&dec12[(size_t) i], 1, true);
+                const bool ckpt_exact = bits_equal(eng->logits(), cold_ref);
+
+                unstaged_ok = cold_match && ckpt_exact;
+                if (!unstaged_ok) {
+                    std::fprintf(stderr, "  Qwen4 k8v4 unstaged HK failed: d_whole=%g ckpt_exact=%d\n",
+                                 d_vs_whole, (int) ckpt_exact);
+                }
+            }
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  Qwen4 k8v4 unstaged HK threw: %s\n", e.what());
+        }
+        expect(unstaged_ok, "Qwen4 --kv k8v4: unstaged --kv-block-cache parity + ring>0 sub-slice checkpoint bit-exact");
+    }
+
+    // 4. CUDA/HIP multi-seq --batch 2 --kv-block-cache 1024 --batch-mtp (3-plane chunked mirror + park/restore).
+    {
+        const fs::path k8v4_bhk_path = tmp_dir / "qwen4_k8v4_bhk.gguf";
+        write_synthetic_qwen4_nvfp4(k8v4_bhk_path, /*idx_top_k=*/64, /*with_draft=*/true, /*idx_dim=*/64);
+
+        std::vector<int32_t> prompt_a(1152), prompt_b(1100), prompt_c(1088);
+        for (size_t i = 0; i < prompt_a.size(); ++i) prompt_a[i] = (int32_t) ((i * 7 + 3) % 64);
+        for (size_t i = 0; i < prompt_b.size(); ++i) prompt_b[i] = (int32_t) ((i * 11 + 5) % 64);
+        for (size_t i = 0; i < prompt_c.size(); ++i) prompt_c[i] = (int32_t) ((i * 13 + 17) % 64);
+
+        struct BhkTrace {
+            std::vector<int32_t> toks0, toks1;
+            std::vector<float> logits0, logits1;
+            int64_t pos0 = 0, pos1 = 0;
+            size_t rb = 0, want_rb = 0;
+            bool mtp_active = false;
+        };
+        auto run_bhk = [&](bool hostkv, bool do_park_restore) -> BhkTrace {
+            Options o;
+            o.model = k8v4_bhk_path.string();
+            o.max_context = 2048;
+            o.prompt_batch = 64;
+            o.batch = 2;
+            o.batch_mtp = true;
+            o.graphs = true;
+            o.kv_grow = true;
+            o.kv_format = KvFmt::kK8V4;
+            if (hostkv) {
+                o.kv_block_cache = 1024;
+                o.kv_resident = Engine::kBatchBlockRing;
+                o.kv_block_bypass = 64;
+                o.kv_stage_above = 0;
+            }
+            BhkTrace tr;
+            auto eng = Engine::open(o);
+            tr.rb = eng->row_bytes();
+            tr.want_rb = expected_k8v4_row_bytes(*eng, 2u, 1u, 64u, 4u);
+            tr.mtp_active = eng->steps_guesses();
+
+            eng->bind(0);
+            feed(*eng, prompt_a);
+            const int32_t t0 = most_likely(eng->logits(), eng->n_vocab());
+            eng->bind(1);
+            feed(*eng, prompt_b);
+            const int32_t t1 = most_likely(eng->logits(), eng->n_vocab());
+
+            if (do_park_restore) {
+                const int64_t n1 = eng->pos();
+                std::vector<uint8_t> rows_buf((size_t) n1 * eng->row_bytes());
+                std::vector<uint8_t> state_buf(eng->state_bytes());
+                eng->save_rows(0, n1, rows_buf.data());
+                eng->save_state(state_buf.data());
+                eng->reset();
+                feed(*eng, prompt_c);
+                for (int r = 0; r < 4; ++r) {
+                    const int32_t ct = (int32_t) ((r * 7 + 2) % 64);
+                    eng->eval(&ct, 1, true);
+                }
+                eng->reset();
+                eng->load_rows(rows_buf.data(), 0, n1, 0, n1);
+                eng->load_state(state_buf.data(), n1);
+            }
+
+            eng->bind(0);
+            tr.toks0.push_back(t0);
+            tr.toks1.push_back(t1);
+            const int seqs[2] = {0, 1};
+            int32_t cur[2] = {t0, t1};
+            constexpr int kRounds = 10;
+            for (int r = 0; r < kRounds; ++r) {
+                int32_t guesses[2] = {-1, -1};
+                if (tr.mtp_active) eng->draft_many(seqs, cur, 2, guesses);
+                eng->step(seqs, cur, 2, tr.mtp_active ? guesses : nullptr);
+                const int row0_idx = 0;
+                const int row1_idx = (tr.mtp_active && guesses[0] >= 0) ? 2 : 1;
+                const int32_t p0 = most_likely(eng->logits_of(row0_idx), eng->n_vocab());
+                const int32_t p1 = most_likely(eng->logits_of(row1_idx), eng->n_vocab());
+                int kept[2] = {1, 1};
+                int32_t nxt[2] = {p0, p1};
+                tr.toks0.push_back(p0);
+                tr.toks1.push_back(p1);
+                if (tr.mtp_active && guesses[0] >= 0 && p0 == guesses[0]) {
+                    kept[0] = 2;
+                    nxt[0] = most_likely(eng->logits_of(row0_idx + 1), eng->n_vocab());
+                    tr.toks0.push_back(nxt[0]);
+                }
+                if (tr.mtp_active && guesses[1] >= 0 && p1 == guesses[1]) {
+                    kept[1] = 2;
+                    nxt[1] = most_likely(eng->logits_of(row1_idx + 1), eng->n_vocab());
+                    tr.toks1.push_back(nxt[1]);
+                }
+                if (r + 1 == kRounds) {
+                    const int last0 = row0_idx + (kept[0] - 1);
+                    const int last1 = row1_idx + (kept[1] - 1);
+                    tr.logits0.assign(eng->logits_of(last0), eng->logits_of(last0) + eng->n_vocab());
+                    tr.logits1.assign(eng->logits_of(last1), eng->logits_of(last1) + eng->n_vocab());
+                }
+                if (tr.mtp_active) eng->keep_step(kept);
+                cur[0] = nxt[0];
+                cur[1] = nxt[1];
+            }
+            eng->bind(0);
+            tr.pos0 = eng->pos();
+            eng->bind(1);
+            tr.pos1 = eng->pos();
+            eng->bind(0);
+            return tr;
+        };
+
+        bool bhk_ok = false, bhk_park_ok = false;
+        try {
+            const BhkTrace ref = run_bhk(false, false);
+            const BhkTrace got = run_bhk(true, false);
+            const BhkTrace parked = run_bhk(true, true);
+            const double d0 = max_diff(got.logits0.data(), ref.logits0);
+            const double d1 = max_diff(got.logits1.data(), ref.logits1);
+            bhk_ok = ref.rb == ref.want_rb && got.rb == got.want_rb && got.mtp_active && ref.mtp_active &&
+                     got.pos0 == ref.pos0 && got.pos1 == ref.pos1 && got.pos0 > 1152 && got.pos1 > 1100 &&
+                     got.toks0 == ref.toks0 && got.toks1 == ref.toks1 &&
+                     all_finite(got.logits0.data(), (int) got.logits0.size()) &&
+                     all_finite(got.logits1.data(), (int) got.logits1.size()) && d0 <= 5e-3 && d1 <= 5e-3;
+            const bool park_exact = bits_equal(parked.logits0.data(), got.logits0) &&
+                                    bits_equal(parked.logits1.data(), got.logits1);
+            bhk_park_ok = parked.pos0 == got.pos0 && parked.pos1 == got.pos1 &&
+                          parked.toks0 == got.toks0 && parked.toks1 == got.toks1 && park_exact;
+            if (!bhk_ok) {
+                std::fprintf(stderr,
+                             "  Qwen4 k8v4 batch HK failed: rb=%zu/%zu mtp=%d/%d pos=%lld/%lld,%lld/%lld d0=%g d1=%g\n",
+                             got.rb, got.want_rb, (int) got.mtp_active, (int) ref.mtp_active,
+                             (long long) got.pos0, (long long) ref.pos0, (long long) got.pos1, (long long) ref.pos1,
+                             d0, d1);
+            }
+            if (!bhk_park_ok) {
+                std::fprintf(stderr,
+                             "  Qwen4 k8v4 batch HK park/restore failed: d0=%g d1=%g\n",
+                             max_diff(parked.logits0.data(), got.logits0),
+                             max_diff(parked.logits1.data(), got.logits1));
+            }
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  Qwen4 k8v4 batch HK threw: %s\n", e.what());
+        }
+        expect(bhk_ok, "Qwen4 --kv k8v4: --batch 2 --kv-block-cache 1024 --batch-mtp (3-plane chunked mirror) matches whole-cache");
+        expect(bhk_park_ok, "Qwen4 --kv k8v4: --batch 2 --kv-block-cache save_rows/load_rows park/restore 0-bit exact");
+    }
+#endif
+}
+
+}  // namespace
+#endif
+
 int main(int argc, char** argv) {
     bool only_26 = false;
     for (int i = 1; i < argc; ++i)
@@ -10677,6 +11196,14 @@ int main(int argc, char** argv) {
                "moe_gather_add: scalar fallback (n_embd=259) matches CPU reference");
         expect(run_gather_case(64, true, "unaligned-64"),
                "moe_gather_add: unaligned pointer fallback matches CPU reference");
+    }
+#endif
+
+#if !defined(STRATA_GPU_SYCL)
+    // 29. Opt-in Qwen4 asymmetric KV cache (--kv k8v4): whole-cache, --batch 2 (multi-seg + fallback),
+    //     full/sub-slice checkpoints, CUDA/HIP single & batch --kv-block-cache + --kv-block-stage-above, Metal fail-closed.
+    if (!only_26) {
+        test_qwen4_k8v4(tmp.path);
     }
 #endif
 
