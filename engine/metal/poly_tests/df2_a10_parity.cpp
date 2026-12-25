@@ -103,6 +103,7 @@ struct ResetOverrides {
         md::df2_kv_fp16_set_override(-1);
         md::df2_attn_mpp_set_override(-1);
         md::df2_select_fast_set_override(-1);
+        md::metal_df2_solo_par_set_override(-1);
     }
 };
 
@@ -511,8 +512,12 @@ struct SynthDf2Fixture {
     std::vector<float> embed;
     std::vector<float> head;
 
-    explicit SynthDf2Fixture(std::mt19937& rng, int nh = 8, int nkv = 2) : NH(nh), NKV(nkv) {
-        dir = std::filesystem::temp_directory_path() / "poly_df2_a10_parity_synth";
+    explicit SynthDf2Fixture(std::mt19937& rng, int nh = 8, int nkv = 2,
+                             int num_layers = 2, int vocab = 64, int hidden = 512)
+        : N(hidden), L(num_layers), NH(nh), NKV(nkv), V(vocab), mask_id(vocab - 1) {
+        dir = std::filesystem::temp_directory_path() /
+              ("poly_df2_a10_parity_synth_L" + std::to_string(L) + "_V" + std::to_string(V) +
+               "_N" + std::to_string(N));
         std::filesystem::create_directories(dir);
 
         struct StTensor { std::string name; std::vector<int64_t> shape; std::vector<uint16_t> bf16; };
@@ -1808,6 +1813,438 @@ int test_df2_opt_select_fast_parity(g::Stream s, std::mt19937& rng) {
     return bad;
 }
 
+int test_df2_solo_par(std::mt19937& rng, bool is_a10) {
+    int bad = 0;
+    auto expect = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("FAIL df2_solo_par: %s\n", msg);
+            ++bad;
+        }
+    };
+
+    struct ScopedTestState {
+        bool had_head_tile_env = false;
+        std::string orig_head_tile_env;
+        ScopedTestState() {
+            if (const char* v = std::getenv("STRATA_METAL_DF2_HEAD_TILE_Q6K_N8")) {
+                had_head_tile_env = true;
+                orig_head_tile_env = v;
+            }
+        }
+        ~ScopedTestState() {
+            md::set_hw_topo_override_for_test(nullptr);
+            md::set_metal_autotune_override_for_test(-1);
+            g::metal::set_optimize(true);
+            if (had_head_tile_env) {
+                setenv("STRATA_METAL_DF2_HEAD_TILE_Q6K_N8", orig_head_tile_env.c_str(), 1);
+            } else {
+                unsetenv("STRATA_METAL_DF2_HEAD_TILE_Q6K_N8");
+            }
+        }
+    } scoped_state;
+    ResetOverrides guard;
+
+    // 1) Default-OFF check
+    if (!std::getenv("STRATA_METAL_DF2_SOLO_PAR")) {
+        expect(!md::metal_df2_solo_par_enabled(), "STRATA_METAL_DF2_SOLO_PAR must default OFF");
+    }
+
+    // 2) Split-K policy check: allow_splitk=false forces sk=1 (16_k8) on Apple10 K/V projection shapes
+    md::df2_splitk_set_override(1);
+    expect(std::strcmp(md::df2_a10_pick_label(2048, 512, true), "16_k8_s2") == 0,
+           "pick_label(2048, 512, sk=true) must be 16_k8_s2");
+    expect(std::strcmp(md::df2_a10_pick_label(2048, 512, false), "16_k8") == 0,
+           "pick_label(2048, 512, sk=false) must be 16_k8");
+    expect(std::strcmp(md::df2_a10_pick_label(2048, 2048, true), "16_k8_s2") == 0,
+           "pick_label(2048, 2048, sk=true) must be 16_k8_s2");
+    expect(std::strcmp(md::df2_a10_pick_label(2048, 2048, false), "16_k8") == 0,
+           "pick_label(2048, 2048, sk=false) must be 16_k8");
+    expect(std::strcmp(md::df2_a10_pick_label(8192, 2048, false), "16_k8") == 0,
+           "pick_label(8192, 2048, sk=false) must be 16_k8");
+
+    // 3) Synthetic 5-layer fixture for non-Apple10 zero-VRAM + Apple10 E2E parity & barrier checks
+    SynthDf2Fixture fx(rng, /*nh=*/8, /*nkv=*/2, /*num_layers=*/5, /*vocab=*/64, /*hidden=*/512);
+    const int TAP_N = 2 * fx.N;
+    const int n_ctx = 40;
+    const auto h_taps_ctx = rand_vec(size_t(n_ctx) * size_t(TAP_N), rng, -0.5f, 0.5f);
+    const auto h_taps_4 = rand_vec(size_t(4) * size_t(TAP_N), rng, -0.5f, 0.5f);
+    const auto h_taps_2 = rand_vec(size_t(2) * size_t(TAP_N), rng, -0.5f, 0.5f);
+    Buffer d_taps_ctx(h_taps_ctx), d_taps_4(h_taps_4), d_taps_2(h_taps_2);
+    Buffer d_embed(fx.embed), d_head(fx.head);
+
+    // 3a) Non-Apple10 fail-closed check (override=1 with is_apple10=false -> disabled, 0 extra VRAM)
+    {
+        md::MetalHwTopo fake_a9 = md::hw_topo();
+        fake_a9.is_apple10 = false;
+        md::set_hw_topo_override_for_test(&fake_a9);
+        md::df2_a10_set_override(0);
+        md::df2_kv_fp16_set_override(0);
+
+        md::metal_df2_solo_par_set_override(1);
+        expect(!md::metal_df2_solo_par_enabled(),
+               "non-Apple10: metal_df2_solo_par_enabled must stay false with override=1");
+
+        p::DFlash2Drafter d0, d1;
+        std::string err;
+        p::DFlash2Drafter::LoadOptions opt;
+        opt.quant = p::DFlash2Drafter::WeightQuant::kQ8_0;
+        opt.target_n_layer = 8;
+        md::metal_df2_solo_par_set_override(0);
+        expect(d0.load(fx.dir.string(), 0, err, opt), "non-Apple10 load(off) failed");
+        md::metal_df2_solo_par_set_override(1);
+        expect(d1.load(fx.dir.string(), 0, err, opt), "non-Apple10 load(on) failed");
+        expect(d1.vram_bytes() == d0.vram_bytes(),
+               "non-Apple10: STRATA_METAL_DF2_SOLO_PAR=1 must allocate 0 extra VRAM");
+    }
+
+    // 3b) --no-metal-optimize fail-closed check on Apple10 topology
+    md::MetalHwTopo topo_a10 = md::hw_topo();
+    if (!is_a10) {
+        topo_a10.is_apple10 = true;
+        md::set_hw_topo_override_for_test(&topo_a10);
+        md::set_metal_autotune_override_for_test(0);
+        md::df2_a10_set_override(0);
+        md::df2_kv_fp16_set_override(1);
+    } else {
+        md::set_hw_topo_override_for_test(nullptr);
+        md::df2_a10_set_override(1);
+        md::df2_splitk_set_override(1);
+        md::df2_kv_fp16_set_override(1);
+    }
+    md::metal_df2_solo_par_set_override(1);
+    g::metal::set_optimize(false);
+    expect(!md::metal_df2_solo_par_enabled(),
+           "Apple10 with optimize=false: metal_df2_solo_par_enabled must stay false");
+    g::metal::set_optimize(true);
+    expect(md::metal_df2_solo_par_enabled(),
+           "Apple10 with optimize=true + override=1: metal_df2_solo_par_enabled must be true");
+
+    // 4) 5-layer Q8_0 E2E parity + 3x ICB replay + exact VRAM + barrier delta (>= 8/rd)
+    auto load_5l = [&](p::DFlash2Drafter& d, bool solo_par, std::string& err) -> bool {
+        md::metal_df2_solo_par_set_override(solo_par ? 1 : 0);
+        p::DFlash2Drafter::LoadOptions opt;
+        opt.quant = p::DFlash2Drafter::WeightQuant::kQ8_0;
+        opt.target_n_layer = 8;
+        if (!d.load(fx.dir.string(), 0, err, opt)) return false;
+        if (!d.bind_device_embed(d_embed.ptr, 0u, fx.V, err)) return false;
+        if (!d.bind_head(d_head.ptr, 0u, fx.V, {}, err)) return false;
+        return true;
+    };
+
+    struct SoloParStats {
+        uint64_t vram = 0;
+        uint64_t direct_barriers_n4 = 0;
+        uint64_t direct_barriers_n2 = 0;
+        uint64_t icb_barriers_n4 = 0;
+        uint64_t icb_dispatches_n4 = 0;
+        std::vector<int32_t> tok_n4, tok_n2, tok_icb[3];
+        std::vector<float> prob_n4, prob_n2, prob_icb[3];
+        std::vector<float> fn_n4, fn_n2, fn_icb[3];
+    };
+
+    auto run_5l_eval = [&](p::DFlash2Drafter& d, bool solo_par, SoloParStats& out, const char* tag) -> bool {
+        md::metal_df2_solo_par_set_override(solo_par ? 1 : 0);
+        std::string err;
+        out.vram = d.vram_bytes();
+        out.tok_n4.resize(size_t(fx.B - 1));
+        out.prob_n4.resize(size_t(fx.B - 1));
+        out.tok_n2.resize(size_t(fx.B - 1));
+        out.prob_n2.resize(size_t(fx.B - 1));
+
+        // Direct path (graphs OFF): warmup + measure n_new=4 and n_new=2
+        d.set_graphs_enabled(false);
+        d.reset();
+        if (!d.context(d_taps_ctx.as<float>(), n_ctx, 0, err)) {
+            std::printf("FAIL %s context: %s\n", tag, err.c_str());
+            return false;
+        }
+        // Warmup once so lazy pipelines/scratch are initialized before measuring prof_counts().
+        if (!d.draft(d_taps_4.as<float>(), 4, n_ctx, 5, out.tok_n4.data(), out.prob_n4.data(), err)) {
+            std::printf("FAIL %s warmup direct n4: %s\n", tag, err.c_str());
+            return false;
+        }
+        auto p0 = g::metal::prof_counts();
+        if (!d.draft(d_taps_4.as<float>(), 4, n_ctx, 5, out.tok_n4.data(), out.prob_n4.data(), err)) {
+            std::printf("FAIL %s direct n4: %s\n", tag, err.c_str());
+            return false;
+        }
+        auto p1 = g::metal::prof_counts();
+        out.direct_barriers_n4 = p1.barriers - p0.barriers;
+        if (!d.debug_final_hidden(out.fn_n4, err)) return false;
+
+        p0 = g::metal::prof_counts();
+        if (!d.draft(d_taps_2.as<float>(), 2, n_ctx, 5, out.tok_n2.data(), out.prob_n2.data(), err)) {
+            std::printf("FAIL %s direct n2: %s\n", tag, err.c_str());
+            return false;
+        }
+        p1 = g::metal::prof_counts();
+        out.direct_barriers_n2 = p1.barriers - p0.barriers;
+        if (!d.debug_final_hidden(out.fn_n2, err)) return false;
+
+        // ICB Graph path (graphs ON): capture + 3x replay
+        d.set_graphs_enabled(true);
+        d.reset();
+        if (!d.context(d_taps_ctx.as<float>(), n_ctx, 0, err)) return false;
+        std::vector<int32_t> cap_tok(size_t(fx.B - 1));
+        std::vector<float> cap_prob(size_t(fx.B - 1));
+        if (!d.draft(d_taps_4.as<float>(), 4, n_ctx, 5, cap_tok.data(), cap_prob.data(), err)) {
+            std::printf("FAIL %s capture n4: %s\n", tag, err.c_str());
+            return false;
+        }
+        for (int rep = 0; rep < 3; ++rep) {
+            out.tok_icb[rep].resize(size_t(fx.B - 1));
+            out.prob_icb[rep].resize(size_t(fx.B - 1));
+            const auto c0 = g::metal::prof_counts();
+            if (!d.draft(d_taps_4.as<float>(), 4, n_ctx, 5, out.tok_icb[rep].data(), out.prob_icb[rep].data(), err)) {
+                std::printf("FAIL %s icb rep%d: %s\n", tag, rep, err.c_str());
+                return false;
+            }
+            const auto c1 = g::metal::prof_counts();
+            if (rep == 0) {
+                out.icb_barriers_n4 = c1.barriers - c0.barriers;
+                out.icb_dispatches_n4 = c1.dispatches - c0.dispatches;
+            }
+            if (!d.debug_final_hidden(out.fn_icb[rep], err)) return false;
+        }
+        return true;
+    };
+
+    uint64_t observed_direct_delta_n4 = 0;
+    uint64_t observed_direct_delta_n2 = 0;
+    uint64_t observed_icb_delta_n4 = 0;
+    {
+        p::DFlash2Drafter d_off, d_on;
+        std::string err;
+        SoloParStats st_off{}, st_on{};
+        if (!load_5l(d_off, false, err) || !load_5l(d_on, true, err)) {
+            std::printf("FAIL df2_solo_par 5L load: %s\n", err.c_str());
+            return 1;
+        }
+        const uint64_t expect_kv_par_bytes =
+            uint64_t(fx.L) * 2ULL * uint64_t(p::DFlash2Drafter::kLandingRows) *
+            uint64_t(fx.NKV * fx.HD) * sizeof(float);
+        if (d_on.vram_bytes() - d_off.vram_bytes() != expect_kv_par_bytes) {
+            std::printf("FAIL df2_solo_par 5L VRAM delta: got=%llu expect=%llu\n",
+                        (unsigned long long)(d_on.vram_bytes() - d_off.vram_bytes()),
+                        (unsigned long long)expect_kv_par_bytes);
+            ++bad;
+        }
+
+        if (!run_5l_eval(d_off, false, st_off, "solo_par_off") ||
+            !run_5l_eval(d_on, true, st_on, "solo_par_on")) {
+            return 1;
+        }
+
+        // Exact token / prob / hidden parity (n_new=4 direct, n_new=2 direct, and 3x ICB replay)
+        expect(st_on.tok_n4 == st_off.tok_n4, "5L direct n4 tokens mismatch");
+        expect(st_on.tok_n2 == st_off.tok_n2, "5L direct n2 tokens mismatch");
+        bad += compare_rel(st_on.prob_n4, st_off.prob_n4, 1e-4f, "solo_par_5L_prob_n4");
+        bad += compare_rel(st_on.prob_n2, st_off.prob_n2, 1e-4f, "solo_par_5L_prob_n2");
+        bad += compare_cos_rmse(st_on.fn_n4, st_off.fn_n4, 0.99999, 1e-3, "solo_par_5L_fn_n4");
+        bad += compare_cos_rmse(st_on.fn_n2, st_off.fn_n2, 0.99999, 1e-3, "solo_par_5L_fn_n2");
+        for (int rep = 0; rep < 3; ++rep) {
+            expect(st_on.tok_icb[rep] == st_off.tok_icb[0], "5L ICB replay tokens mismatch vs OFF");
+            bad += compare_rel(st_on.prob_icb[rep], st_off.prob_icb[0], 1e-4f, "solo_par_5L_icb_prob");
+            if (rep > 0) {
+                expect(st_on.tok_icb[rep] == st_on.tok_icb[0], "5L ICB replay tokens not deterministic");
+                expect(std::memcmp(st_on.prob_icb[rep].data(), st_on.prob_icb[0].data(),
+                                   st_on.prob_icb[0].size() * sizeof(float)) == 0,
+                       "5L ICB replay probs not bitwise identical");
+                expect(std::memcmp(st_on.fn_icb[rep].data(), st_on.fn_icb[0].data(),
+                                   st_on.fn_icb[0].size() * sizeof(float)) == 0,
+                       "5L ICB replay fn not bitwise identical");
+            }
+        }
+
+        if (g::metal::prof_level() > 0) {
+            observed_direct_delta_n4 = (st_off.direct_barriers_n4 > st_on.direct_barriers_n4)
+                                           ? (st_off.direct_barriers_n4 - st_on.direct_barriers_n4)
+                                           : 0;
+            observed_direct_delta_n2 = (st_off.direct_barriers_n2 > st_on.direct_barriers_n2)
+                                           ? (st_off.direct_barriers_n2 - st_on.direct_barriers_n2)
+                                           : 0;
+            observed_icb_delta_n4 = (st_off.icb_barriers_n4 > st_on.icb_barriers_n4)
+                                        ? (st_off.icb_barriers_n4 - st_on.icb_barriers_n4)
+                                        : 0;
+            if (observed_direct_delta_n4 < 8) {
+                std::printf("FAIL df2_solo_par 5L direct n4 barriers: off=%llu on=%llu (delta=%llu < 8)\n",
+                            (unsigned long long)st_off.direct_barriers_n4,
+                            (unsigned long long)st_on.direct_barriers_n4,
+                            (unsigned long long)observed_direct_delta_n4);
+                ++bad;
+            }
+            if (observed_direct_delta_n2 < 8) {
+                std::printf("FAIL df2_solo_par 5L direct n2 barriers: off=%llu on=%llu (delta=%llu < 8)\n",
+                            (unsigned long long)st_off.direct_barriers_n2,
+                            (unsigned long long)st_on.direct_barriers_n2,
+                            (unsigned long long)observed_direct_delta_n2);
+                ++bad;
+            }
+            if (observed_icb_delta_n4 < 8) {
+                std::printf("FAIL df2_solo_par 5L ICB n4 barriers: off=%llu on=%llu (delta=%llu < 8)\n",
+                            (unsigned long long)st_off.icb_barriers_n4,
+                            (unsigned long long)st_on.icb_barriers_n4,
+                            (unsigned long long)observed_icb_delta_n4);
+                ++bad;
+            }
+
+            // RuntimeModeKey graph invalidation check: hot-toggle SOLO_PAR 1 -> 0 -> 1 on d_on
+            md::metal_df2_solo_par_set_override(0);
+            std::vector<int32_t> ht_tok(size_t(fx.B - 1));
+            std::vector<float> ht_prob(size_t(fx.B - 1));
+            expect(d_on.draft(d_taps_4.as<float>(), 4, n_ctx, 5, ht_tok.data(), ht_prob.data(), err),
+                   "hot-toggle 1->0 capture failed");
+            auto h0 = g::metal::prof_counts();
+            expect(d_on.draft(d_taps_4.as<float>(), 4, n_ctx, 5, ht_tok.data(), ht_prob.data(), err),
+                   "hot-toggle 1->0 replay failed");
+            auto h1 = g::metal::prof_counts();
+            const uint64_t ht_off_b = h1.barriers - h0.barriers;
+            expect(ht_off_b == st_off.icb_barriers_n4,
+                   "hot-toggle 1->0 ICB barrier count must match OFF baseline");
+
+            md::metal_df2_solo_par_set_override(1);
+            expect(d_on.draft(d_taps_4.as<float>(), 4, n_ctx, 5, ht_tok.data(), ht_prob.data(), err),
+                   "hot-toggle 0->1 capture failed");
+            h0 = g::metal::prof_counts();
+            expect(d_on.draft(d_taps_4.as<float>(), 4, n_ctx, 5, ht_tok.data(), ht_prob.data(), err),
+                   "hot-toggle 0->1 replay failed");
+            h1 = g::metal::prof_counts();
+            const uint64_t ht_on_b = h1.barriers - h0.barriers;
+            expect(ht_on_b == st_on.icb_barriers_n4,
+                   "hot-toggle 0->1 ICB barrier count must restore ON reduction");
+        }
+    }
+
+    // 5) 5-layer Q8_0 + TileQ6K_N8 head E2E parity + 3x ICB + FP16 head reuse check
+    uint64_t q6_icb_b_off = 0, q6_icb_b_on = 0, q6_icb_d_off = 0, q6_icb_d_on = 0;
+    {
+        setenv("STRATA_METAL_DF2_HEAD_TILE_Q6K_N8", "1", 1);
+        const int q6_n = is_a10 ? 2048 : 512;
+        SynthDf2Fixture fx_q6(rng, /*nh=*/8, /*nkv=*/2, /*num_layers=*/5, /*vocab=*/4096, /*hidden=*/q6_n);
+        const int tap_n6 = 2 * fx_q6.N;
+        const auto h_taps_ctx6 = rand_vec(size_t(n_ctx) * size_t(tap_n6), rng, -0.4f, 0.4f);
+        const auto h_taps_4_6 = rand_vec(size_t(4) * size_t(tap_n6), rng, -0.4f, 0.4f);
+        Buffer d_taps_ctx6(h_taps_ctx6), d_taps_4_6(h_taps_4_6);
+        Buffer d_embed6(fx_q6.embed);
+
+        ggml_quantize_init(GGML_TYPE_Q6_K);
+        const size_t q6_row_b = size_t(fx_q6.N / 256) * 210u;
+        std::vector<uint8_t> h_head_q6(size_t(fx_q6.V) * q6_row_b);
+        std::vector<float> imat(size_t(fx_q6.N), 1.0f);
+        ggml_quantize_chunk(GGML_TYPE_Q6_K, fx_q6.head.data(), h_head_q6.data(),
+                            0, fx_q6.V, fx_q6.N, imat.data());
+        Buffer d_head_q6(h_head_q6.size());
+        d_head_q6.put(h_head_q6.data(), h_head_q6.size());
+
+        std::vector<int32_t> draft_vocab(size_t(fx_q6.V));
+        for (int i = 0; i < fx_q6.V; ++i) draft_vocab[size_t(i)] = i;
+
+        auto run_q6 = [&](bool solo_par, std::vector<int32_t>& tok_out, std::vector<float>& prob_out,
+                          std::vector<float>& fn_out, uint64_t& icb_b, uint64_t& icb_d,
+                          const char* tag) -> bool {
+            md::metal_df2_solo_par_set_override(solo_par ? 1 : 0);
+            p::DFlash2Drafter d;
+            std::string err;
+            p::DFlash2Drafter::LoadOptions opt;
+            opt.quant = p::DFlash2Drafter::WeightQuant::kQ8_0;
+            opt.target_n_layer = 8;
+            if (!d.load(fx_q6.dir.string(), 0, err, opt)) {
+                std::printf("FAIL %s load: %s\n", tag, err.c_str());
+                return false;
+            }
+            if (!d.bind_device_embed(d_embed6.ptr, 0u, fx_q6.V, err)) {
+                std::printf("FAIL %s embed: %s\n", tag, err.c_str());
+                return false;
+            }
+            if (!d.bind_head(d_head_q6.ptr, 14u, fx_q6.V, draft_vocab, err)) {
+                std::printf("FAIL %s head: %s\n", tag, err.c_str());
+                return false;
+            }
+            d.set_graphs_enabled(true);
+            d.reset();
+            if (!d.context(d_taps_ctx6.as<float>(), n_ctx, 0, err)) {
+                std::printf("FAIL %s ctx: %s\n", tag, err.c_str());
+                return false;
+            }
+            std::vector<int32_t> t0(size_t(fx_q6.B - 1));
+            std::vector<float> p0v(size_t(fx_q6.B - 1));
+            if (!d.draft(d_taps_4_6.as<float>(), 4, n_ctx, 5, t0.data(), p0v.data(), err)) {
+                std::printf("FAIL %s capture: %s\n", tag, err.c_str());
+                return false;
+            }
+            for (int rep = 0; rep < 3; ++rep) {
+                std::vector<int32_t> tr(size_t(fx_q6.B - 1));
+                std::vector<float> pr(size_t(fx_q6.B - 1));
+                const auto c0 = g::metal::prof_counts();
+                if (!d.draft(d_taps_4_6.as<float>(), 4, n_ctx, 5, tr.data(), pr.data(), err)) {
+                    std::printf("FAIL %s icb rep%d: %s\n", tag, rep, err.c_str());
+                    return false;
+                }
+                const auto c1 = g::metal::prof_counts();
+                std::vector<float> fnr;
+                if (!d.debug_final_hidden(fnr, err)) return false;
+                if (rep == 0) {
+                    icb_b = c1.barriers - c0.barriers;
+                    icb_d = c1.dispatches - c0.dispatches;
+                    tok_out = std::move(tr);
+                    prob_out = std::move(pr);
+                    fn_out = std::move(fnr);
+                } else {
+                    if (tr != tok_out ||
+                        std::memcmp(pr.data(), prob_out.data(), prob_out.size() * sizeof(float)) != 0 ||
+                        std::memcmp(fnr.data(), fn_out.data(), fn_out.size() * sizeof(float)) != 0) {
+                        std::printf("FAIL %s icb rep%d not bitwise identical to rep0\n", tag, rep);
+                        return false;
+                    }
+                }
+            }
+            return true;
+        };
+
+        std::vector<int32_t> tok0, tok1;
+        std::vector<float> prob0, prob1, fn0, fn1;
+        if (!run_q6(false, tok0, prob0, fn0, q6_icb_b_off, q6_icb_d_off, "solo_par_q6_off") ||
+            !run_q6(true, tok1, prob1, fn1, q6_icb_b_on, q6_icb_d_on, "solo_par_q6_on")) {
+            return 1;
+        }
+        expect(tok1 == tok0, "5L TileQ6K_N8 tokens mismatch");
+        // On Apple10 (N=2048), OFF runs sk=2 Split-K while ON runs sk=1 direct across 5 layers;
+        // match q8_conv_vec_prob_solo's 5e-3f softmax prob tolerance while keeping 1e-4f strict on non-Apple10.
+        bad += compare_rel(prob1, prob0, is_a10 ? 5e-3f : 1e-4f, "solo_par_q6_prob");
+        bad += compare_cos_rmse(fn1, fn0, 0.99999, 1e-3, "solo_par_q6_fn");
+        if (g::metal::prof_level() > 0) {
+            const uint64_t q6_b_delta = (q6_icb_b_off > q6_icb_b_on) ? (q6_icb_b_off - q6_icb_b_on) : 0;
+            const uint64_t q6_d_delta = (q6_icb_d_off > q6_icb_d_on) ? (q6_icb_d_off - q6_icb_d_on) : 0;
+            const uint64_t min_b_delta = is_a10 ? 9u : 8u;
+            if (q6_b_delta < min_b_delta) {
+                std::printf("FAIL df2_solo_par 5L TileQ6K_N8 ICB barriers: off=%llu on=%llu (delta=%llu < %llu)\n",
+                            (unsigned long long)q6_icb_b_off, (unsigned long long)q6_icb_b_on,
+                            (unsigned long long)q6_b_delta, (unsigned long long)min_b_delta);
+                ++bad;
+            }
+            if (is_a10 && q6_d_delta < 1u) {
+                std::printf("FAIL df2_solo_par 5L TileQ6K_N8 ICB dispatches: off=%llu on=%llu (expected >=1 fewer)\n",
+                            (unsigned long long)q6_icb_d_off, (unsigned long long)q6_icb_d_on);
+                ++bad;
+            }
+        }
+        if (is_a10) {
+            expect(md::df2_a10_tile_arrive_all_zero(), "Apple10 tile_arrive counters must be 0 after solo_par");
+        }
+    }
+
+    std::printf("df2_solo_par (5L Q8_0 + TileQ6K_N8 + 3x ICB + hot-toggle; barriers_delta direct_n4=-%llu direct_n2=-%llu icb_n4=-%llu q6_icb=-%llu q6_disp=%llu->%llu prof=%d): %s\n",
+                (unsigned long long)observed_direct_delta_n4,
+                (unsigned long long)observed_direct_delta_n2,
+                (unsigned long long)observed_icb_delta_n4,
+                (unsigned long long)((q6_icb_b_off > q6_icb_b_on) ? (q6_icb_b_off - q6_icb_b_on) : 0),
+                (unsigned long long)q6_icb_d_off,
+                (unsigned long long)q6_icb_d_on,
+                g::metal::prof_level(),
+                bad ? "FAIL" : "OK");
+    return bad;
+}
+
 void run_bench_df2_opt(g::Stream s, std::mt19937& rng, bool is_a10) {
     ResetOverrides guard;
     if (g::metal::prof_level() != 0) {
@@ -1987,6 +2424,11 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::string_view(argv[i]) == "--bench-df2-opt") bench_df2_opt = true;
     }
+    if (!bench_df2_opt) {
+        // Enable profiling counters BEFORE first Metal runtime initialization so prof_counts()
+        // verifies per-round barrier and dispatch reductions across Direct + ICB paths.
+        setenv("STRATA_METAL_PROF", "1", 0);
+    }
 
     g::Stream s = nullptr;
     ck(g::stream_create(&s));
@@ -2003,6 +2445,7 @@ int main(int argc, char** argv) {
     bad += test_apple10_gemms(s, rng, is_a10);
     bad += test_df2_opt_attn_mpp_parity(s, rng, is_a10);
     bad += test_df2_opt_select_fast_parity(s, rng);
+    bad += test_df2_solo_par(rng, is_a10);
 
     if (bad == 0 && bench_df2_opt) {
         run_bench_df2_opt(s, rng, is_a10);

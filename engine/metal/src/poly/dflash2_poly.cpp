@@ -552,6 +552,7 @@ std::atomic<int> g_override_df2_conv_vec{-1};
 std::atomic<int> g_override_df2_kv_fp16{-1};
 std::atomic<int> g_override_df2_attn_mpp{-1};
 std::atomic<int> g_override_df2_select_fast{-1};
+std::atomic<int> g_override_df2_solo_par{-1};
 std::atomic<int> g_override_df2_ring_cache{-1};
 std::atomic<bool> g_df2_ring_cache_ram_warned{false};
 
@@ -603,6 +604,17 @@ bool df2_select_fast_enabled_impl() noexcept {
     const int ov = g_override_df2_select_fast.load(std::memory_order_relaxed);
     if (ov >= 0) return ov == 1;
     return metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_SELECT_FAST") == 1;
+}
+
+bool df2_solo_par_flag_on_impl() noexcept {
+    const int ov = g_override_df2_solo_par.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov == 1;
+    return metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_SOLO_PAR") == 1;
+}
+
+bool df2_solo_par_enabled_impl() noexcept {
+    return df2_solo_par_flag_on_impl() && metal_detail::hw_topo().is_apple10 &&
+           gpu::metal::optimize();
 }
 
 bool df2_select_fast_eligible(const Df2Args& a) noexcept {
@@ -1076,10 +1088,11 @@ struct Df2A10Cfg {
     int sk = 1;
 };
 
-Df2A10Cfg select_df2_a10_cfg(int n_in, int total_rows, uint32_t total_tiles_16) noexcept {
+Df2A10Cfg select_df2_a10_cfg(int n_in, int total_rows, uint32_t total_tiles_16,
+                             bool allow_splitk = true) noexcept {
     if (total_rows >= 10240 && (n_in % (32 * 4)) == 0) return {32, 4, 1};
     if (total_rows >= 4096 && (n_in % (32 * 4)) == 0) return {16, 4, 1};
-    if (df2_splitk_flag_on() && total_tiles_16 <= kDf2MaxSkTiles) {
+    if (allow_splitk && df2_splitk_flag_on() && total_tiles_16 <= kDf2MaxSkTiles) {
         if (total_rows <= 2048 && n_in >= 8192 && 4u <= kDf2MaxSk && (n_in % (32 * 4 * 4)) == 0) {
             return {16, 4, 4};
         }
@@ -1186,7 +1199,7 @@ bool dispatch_df2_a10_q8_cfg(const void* const* w_q, const void* const* w_d, con
 
 bool dispatch_df2_a10_q8(const void* const* w_q, const void* const* w_d, const void* x_h,
                          float* const* ys, const int* n_outs, int n_mats, int n_in, int ncols,
-                         void* stream) {
+                         void* stream, bool allow_splitk = true) {
     if (!n_outs || n_mats < 1 || n_mats > 3 || ncols < 4 || ncols > 16) return false;
     int total_rows = 0;
     uint32_t total_tiles_16 = 0u;
@@ -1195,7 +1208,7 @@ bool dispatch_df2_a10_q8(const void* const* w_q, const void* const* w_d, const v
         total_rows += n_outs[j];
         total_tiles_16 += uint32_t((n_outs[j] + 15) / 16);
     }
-    const Df2A10Cfg cfg = select_df2_a10_cfg(n_in, total_rows, total_tiles_16);
+    const Df2A10Cfg cfg = select_df2_a10_cfg(n_in, total_rows, total_tiles_16, allow_splitk);
     return dispatch_df2_a10_q8_cfg(w_q, w_d, x_h, ys, n_outs, n_mats, n_in, ncols,
                                    cfg.tn, cfg.k_sg, cfg.sk, stream);
 }
@@ -2622,6 +2635,7 @@ struct DFlash2Drafter::Impl {
         bool kv_fp16 = false;
         bool df2_attn_mpp = false;
         bool df2_select_fast = false;
+        bool df2_solo_par = false;
         bool tree16_on = false;
         int tree16_max_nodes = 8;
         int tree16_width_d0 = 0;
@@ -2634,6 +2648,7 @@ struct DFlash2Drafter::Impl {
                    df2_conv_vec == o.df2_conv_vec &&
                    kv_fp16 == o.kv_fp16 && df2_attn_mpp == o.df2_attn_mpp &&
                    df2_select_fast == o.df2_select_fast &&
+                   df2_solo_par == o.df2_solo_par &&
                    tree16_on == o.tree16_on && tree16_max_nodes == o.tree16_max_nodes &&
                    tree16_width_d0 == o.tree16_width_d0 &&
                    tree16_width_d1 == o.tree16_width_d1 &&
@@ -3002,6 +3017,8 @@ struct DFlash2Drafter::Impl {
     size_t xh_blk_elems = 0;
 
     float *fcy = nullptr, *hctx = nullptr, *kc = nullptr, *vc = nullptr;
+    std::vector<float*> kc_par, vc_par;
+    size_t kc_par_cap_rows = 0;
     float *h = nullptr, *xn = nullptr, *xc = nullptr, *dyn = nullptr;
     float *q = nullptr, *qn = nullptr, *k = nullptr, *v = nullptr, *kblk = nullptr;
     float *ao = nullptr, *o = nullptr, *gate = nullptr, *up = nullptr, *swi = nullptr, *mlp = nullptr;
@@ -3592,6 +3609,11 @@ struct DFlash2Drafter::Impl {
         fr(xh_ctx); xh_ctx = nullptr; xh_ctx_elems = 0;
         fr(xh_blk); xh_blk = nullptr; xh_blk_elems = 0;
         fr(fcy); fr(hctx); fr(kc); fr(vc);
+        for (float* p : kc_par) fr(p);
+        for (float* p : vc_par) fr(p);
+        kc_par.clear();
+        vc_par.clear();
+        kc_par_cap_rows = 0;
         fr(h); fr(xn); fr(xc); fr(dyn);
         fr(q); fr(qn); fr(k); fr(v); fr(kblk);
         fr(ao); fr(o); fr(gate); fr(up); fr(swi); fr(mlp);
@@ -3663,6 +3685,7 @@ struct DFlash2Drafter::Impl {
         k.kv_fp16 = kv_fp16;
         k.df2_attn_mpp = can_attn_mpp_f16();
         k.df2_select_fast = df2_select_fast_enabled_impl();
+        k.df2_solo_par = df2_solo_par_enabled_impl();
         k.tree16_on = tree16_on && d_tree16 != nullptr;
         k.tree16_max_nodes = k.tree16_on ? tree16_max_nodes : 0;
         k.tree16_width_d0 = k.tree16_on ? tree16_width_d0 : 0;
@@ -4046,7 +4069,7 @@ struct DFlash2Drafter::Impl {
 
     void launch_gemm(const MatSlot* const* mats, float* const* outs, int n_mats, const float* f32_in,
                      const uint8_t* xq_in, const float* xd_in, int ncols, cudaStream_t st,
-                     const uint16_t* xh_in = nullptr) {
+                     const uint16_t* xh_in = nullptr, bool allow_splitk = true) {
         if (n_mats < 1 || n_mats > 3 || ncols < 1) throw std::invalid_argument("dflash2_poly: bad gemm args");
         const int n_in = mats[0]->n_in;
         const WeightQuant fmt = mats[0]->fmt;
@@ -4110,7 +4133,8 @@ struct DFlash2Drafter::Impl {
                         throw std::runtime_error("dflash2_poly: apple10 q8 v2 gemm dispatch failed");
                     }
                 } else {
-                    if (!dispatch_df2_a10_q8(w_q, w_d, sub_xh, sub_outs, n_outs, n_mats, n_in, nc, st)) {
+                    if (!dispatch_df2_a10_q8(w_q, w_d, sub_xh, sub_outs, n_outs, n_mats, n_in, nc, st,
+                                             allow_splitk)) {
                         throw std::runtime_error("dflash2_poly: apple10 q8 gemm dispatch failed");
                     }
                 }
@@ -4615,15 +4639,11 @@ struct DFlash2Drafter::Impl {
             const size_t kv_ring_b = kv_ring_bytes();
             const size_t kv_b = size_t(n) * size_t(cfg.num_kv_heads) * size_t(kHd) * 4u;
             const bool use_ms_contig = (n_rings > 1);
-            for (int l = 0; l < cfg.num_layers; ++l) {
+            auto dispatch_kv_ring = [&](int l, const float* k_src, const float* v_src) {
                 const LayerWeights& L = layers[(size_t) l];
-                const MatSlot* ms[2] = {&L.k_proj, &L.v_proj};
-                float* os[2] = {kc_buf, vc_buf};
-                launch_gemm(ms, os, 2, h_in, xq_in, xd_in, n, st, xh_in);
-
                 Df2Args a;
-                a.p[0] = kc_buf;
-                a.p[1] = vc_buf;
+                a.p[0] = k_src;
+                a.p[1] = v_src;
                 a.p[2] = L.k_norm;
                 a.p[3] = pos;
                 a.p[4] = rt;
@@ -4650,6 +4670,34 @@ struct DFlash2Drafter::Impl {
                 run_df2(kv_fp16 ? "df2_kv_ring_f16" : "df2_kv_ring", a, st,
                         {uint32_t(n), uint32_t(cfg.num_kv_heads), 1}, kHd,
                         {a.p, 9, true, nullptr, modes, sizes});
+            };
+            const bool use_par_kv =
+                df2_solo_par_enabled_impl() && cfg.num_layers > 1 &&
+                kc_buf == kc && vc_buf == vc &&
+                (int) kc_par.size() == cfg.num_layers && (int) vc_par.size() == cfg.num_layers &&
+                n > 0 && size_t(n) <= kc_par_cap_rows;
+            if (use_par_kv) {
+                // Wave 1: run all layers' K/V projections into disjoint (kc_par[l], vc_par[l]).
+                // Disable Split-K (sk=1) so DF2_A10 Q8_0 GEMMs do not share Df2A10Scratch across layers.
+                for (int l = 0; l < cfg.num_layers; ++l) {
+                    const LayerWeights& L = layers[(size_t) l];
+                    const MatSlot* ms[2] = {&L.k_proj, &L.v_proj};
+                    float* os[2] = {kc_par[(size_t) l], vc_par[(size_t) l]};
+                    launch_gemm(ms, os, 2, h_in, xq_in, xd_in, n, st, xh_in, /*allow_splitk=*/false);
+                }
+                // Wave 2: run all layers' norm+RoPE+ring updates reading disjoint (kc_par[l], vc_par[l])
+                // and writing disjoint (kring[l], vring[l]) (only l == 0 writes tag).
+                for (int l = 0; l < cfg.num_layers; ++l) {
+                    dispatch_kv_ring(l, kc_par[(size_t) l], vc_par[(size_t) l]);
+                }
+            } else {
+                for (int l = 0; l < cfg.num_layers; ++l) {
+                    const LayerWeights& L = layers[(size_t) l];
+                    const MatSlot* ms[2] = {&L.k_proj, &L.v_proj};
+                    float* os[2] = {kc_buf, vc_buf};
+                    launch_gemm(ms, os, 2, h_in, xq_in, xd_in, n, st, xh_in);
+                    dispatch_kv_ring(l, kc_buf, vc_buf);
+                }
             }
         } catch (const std::exception& e) {
             err = e.what();
@@ -4850,12 +4898,22 @@ struct DFlash2Drafter::Impl {
 
             const int64_t lcols = head_tile_q6k_n8 ? head_pad_rows : n_dvocab;
             if (head_tile_q6k_n8) {
-                for (int r0 = 0; r0 < ndraft; r0 += 32) {
-                    const int rc = std::min(32, ndraft - r0);
-                    poly::planar_q6_n8_gemm_f32(
-                        head_w, mask_rows + size_t(r0) * size_t(N),
-                        logits + size_t(r0) * size_t(lcols),
-                        N, (int) head_pad_rows, rc, st, poly::metal_fast_math_enabled());
+                if (df2_solo_par_enabled_impl() && a10_sel) {
+                    for (int r0 = 0; r0 < ndraft; r0 += 32) {
+                        const int rc = std::min(32, ndraft - r0);
+                        poly::planar_q6_n8_gemm_f16(
+                            head_w, xh_blk + size_t(1 + r0) * size_t(N),
+                            logits + size_t(r0) * size_t(lcols),
+                            N, (int) head_pad_rows, rc, st, poly::metal_fast_math_enabled());
+                    }
+                } else {
+                    for (int r0 = 0; r0 < ndraft; r0 += 32) {
+                        const int rc = std::min(32, ndraft - r0);
+                        poly::planar_q6_n8_gemm_f32(
+                            head_w, mask_rows + size_t(r0) * size_t(N),
+                            logits + size_t(r0) * size_t(lcols),
+                            N, (int) head_pad_rows, rc, st, poly::metal_fast_math_enabled());
+                    }
                 }
             } else if (head_type == 0u) {
                 gemv_f32(static_cast<const float*>(head_w), mask_rows, logits, N, (int) n_dvocab, (int) n_dvocab,
@@ -6357,6 +6415,15 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
         if (ok && impl_->chain_on) {
             ok = dev_alloc(&impl_->spec_k[l], spec_elems) && dev_alloc(&impl_->spec_v[l], spec_elems);
         }
+    }
+    if (ok && df2_solo_par_enabled_impl() && C.num_layers > 1) {
+        impl_->kc_par.assign(size_t(C.num_layers), nullptr);
+        impl_->vc_par.assign(size_t(C.num_layers), nullptr);
+        for (int l = 0; ok && l < C.num_layers; ++l) {
+            ok = dev_alloc(&impl_->kc_par[size_t(l)], CL * KV) &&
+                 dev_alloc(&impl_->vc_par[size_t(l)], CL * KV);
+        }
+        if (ok) impl_->kc_par_cap_rows = CL;
     }
     if (!ok) {
         err = "dflash2_poly: failed allocating scratch/ring buffers on Metal";
@@ -10321,9 +10388,9 @@ bool df2_a10_v2_compile_all_pipelines() noexcept {
     return df2_a10_v2_pipelines_ready();
 }
 
-const char* df2_a10_pick_label(int n_in, int total_rows) noexcept {
+const char* df2_a10_pick_label(int n_in, int total_rows, bool allow_splitk) noexcept {
     const uint32_t tiles16 = uint32_t((total_rows + 15) / 16);
-    const Df2A10Cfg c = select_df2_a10_cfg(n_in, total_rows, tiles16);
+    const Df2A10Cfg c = select_df2_a10_cfg(n_in, total_rows, tiles16, allow_splitk);
     if (c.sk > 1) {
         if (c.k_sg == 8 && c.sk == 4) return "16_k8_s4";
         if (c.k_sg == 4 && c.sk == 4) return "16_k4_s4";
@@ -10657,6 +10724,14 @@ bool df2_select_fast_enabled() noexcept {
 
 void df2_select_fast_set_override(int v) noexcept {
     g_override_df2_select_fast.store(v, std::memory_order_relaxed);
+}
+
+bool metal_df2_solo_par_enabled() noexcept {
+    return df2_solo_par_enabled_impl();
+}
+
+void metal_df2_solo_par_set_override(int v) noexcept {
+    g_override_df2_solo_par.store(v, std::memory_order_relaxed);
 }
 
 const char* df2_select_tree16_kernel_name(bool codebook_q4, int n4, int n5, int n6, int n7) noexcept {

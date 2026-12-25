@@ -47,7 +47,7 @@ bool df2_a10_compile_all_pipelines() noexcept;
 bool df2_a10_v2_compile_all_pipelines() noexcept;
 
 /// Selected config labels for policy tests.
-const char* df2_a10_pick_label(int n_in, int total_rows) noexcept;
+const char* df2_a10_pick_label(int n_in, int total_rows, bool allow_splitk = true) noexcept;
 const char* df2_a10_v2_pick_label(int mode, int n_in, int total_rows, int ncols) noexcept;
 
 /// DFlash2 Apple10 split-planar Q8_0 COOP_K4 GEMM dispatchers (v1: ncols = 4..16; v2: ncols = 17..32).
@@ -102,6 +102,10 @@ bool df2_attn_mpp_compile_pipeline() noexcept;
 bool df2_select_fast_enabled() noexcept;
 void df2_select_fast_set_override(int v) noexcept;
 const char* df2_select_tree16_kernel_name(bool codebook_q4, int n4, int n5, int n6, int n7) noexcept;
+
+/// Opt-in Apple10 Solo DFlash2 multi-layer context KV parallelization & FP16 TileQ6K_N8 head overlap (default OFF = 0).
+bool metal_df2_solo_par_enabled() noexcept;
+void metal_df2_solo_par_set_override(int v) noexcept;
 
 /// Direct solo FP16 KV attention partition dispatchers (Apple10 MPP vs legacy reference, with optional n_spec/tag).
 bool df2_test_attn_part_f16_mpp(const float* q, const void* kring, const void* vring,

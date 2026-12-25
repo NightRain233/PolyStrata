@@ -24891,6 +24891,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_DF2_SOLO_PAR",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/dflash2_poly.cpp",
+     "line": 612,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Apple10 Solo DFlash2 multi-layer context KV parallelization (disjoint per-layer kc_par/vc_par buffers with sk=1 Q8_0 GEMMs) and FP16 TileQ6K_N8 draft head activation reuse overlapping sel_proj_w (default OFF =0; =1 enables on Apple10 when Metal optimization is enabled, 0 extra VRAM when OFF or non-Apple10).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_DF2_SPLITK",
    "backends": [
     "metal"
