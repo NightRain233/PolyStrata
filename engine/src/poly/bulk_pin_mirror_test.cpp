@@ -653,6 +653,101 @@ void test_plan_max_slabs_8_and_keep_prefix() {
     }
 }
 
+void test_cap_floor_and_partial_ws_reserve() {
+    constexpr uint64_t kMiB = uint64_t(1) << 20;
+    constexpr uint64_t kGiB = uint64_t(1) << 30;
+    constexpr uint64_t kWin31_3G = uint64_t(32051) * kMiB;   // 31.3 GiB Windows host
+    constexpr uint64_t kAvail16_3G = uint64_t(16691) * kMiB; // ~16.3 GiB free after fill_expert_cache()
+    constexpr uint64_t kOutsideIQ3S = uint64_t(8397) * kMiB; // ~8.2 GiB outside VRAM
+    constexpr uint64_t kOutsideNVFP4 = uint64_t(14131) * kMiB; // ~13.8 GiB outside VRAM
+    const uint64_t pct27_31_3 = (kWin31_3G / 100) * 27 + ((kWin31_3G % 100) * 27) / 100;
+
+    // 1. Default trailing args (0, 0) stay byte-identical to prior behavior.
+    expect(bulk_pin_mirror_cap_bytes_for(32 * kGiB, 24 * kGiB, false, true, 0, 0, 0) == 8704 * kMiB,
+           "floor=0 outside=0 matches baseline Windows 32 GiB idle");
+    expect(bulk_pin_mirror_cap_bytes_for(32 * kGiB, 10 * kGiB, false, true, 0, 0, 0) == 4 * kGiB,
+           "floor=0 outside=0 matches baseline Windows 32 GiB busy");
+
+    // 2. 31.3 GiB Win + IQ3_S (outside 8.2 GiB <= 8.45 GiB cap): full 27% cap -> 100% cold experts pinned.
+    // At floor=3.0 GiB: reserve=6.5 GiB, avail_headroom=16.3-6.5=9.8 GiB -> cap = pct27 (~8.45 GiB) >= 8.2 GiB.
+    const size_t iq3s_f3 = bulk_pin_mirror_cap_bytes_for(kWin31_3G, kAvail16_3G, false, true, 0, 3 * kGiB, kOutsideIQ3S);
+    expect(iq3s_f3 == (size_t) pct27_31_3 && iq3s_f3 >= kOutsideIQ3S,
+           "31.3 GiB Win + IQ3_S @3G floor: full ~8.45 GiB cap pins 100% cold experts without partial deduction");
+    // At soft_floor=3.5 GiB: reserve=7.0 GiB, avail_headroom=16.3-7.0=9.3 GiB -> still full ~8.45 GiB cap.
+    const size_t iq3s_f35 =
+        bulk_pin_mirror_cap_bytes_for(kWin31_3G, kAvail16_3G, false, true, 0, uint64_t(3584) * kMiB, kOutsideIQ3S);
+    expect(iq3s_f35 == (size_t) pct27_31_3 && iq3s_f35 >= kOutsideIQ3S,
+           "31.3 GiB Win + IQ3_S @3.5G soft floor: still full ~8.45 GiB cap");
+
+    // 3. 31.3 GiB Win + NVFP4 (outside 13.8 GiB > cap): partial pin deducts +2.0 GiB unpinned-WS reserve.
+    // @3.0 GiB floor: reserve=6.5 GiB, partial_reserve=8.5 GiB -> 16.3 - 8.5 = 7.8 GiB (7987 MiB).
+    const size_t nvfp4_f3 =
+        bulk_pin_mirror_cap_bytes_for(kWin31_3G, kAvail16_3G, false, true, 0, 3 * kGiB, kOutsideNVFP4);
+    expect(nvfp4_f3 == (size_t) (kAvail16_3G - (uint64_t(8704) * kMiB)),
+           "31.3 GiB Win + NVFP4 @3G floor: partial cap == avail - (3.0 + 3.5 + 2.0) GiB (~7.8 GiB)");
+
+    // @7.5 GiB (7680 MiB) floor: reserve=11.0 GiB, partial_reserve=13.0 GiB -> 16.3 - 13.0 = 3.3 GiB (3379 MiB).
+    const size_t nvfp4_f75 =
+        bulk_pin_mirror_cap_bytes_for(kWin31_3G, kAvail16_3G, false, true, 0, uint64_t(7680) * kMiB, kOutsideNVFP4);
+    expect(nvfp4_f75 == (size_t) (kAvail16_3G - (uint64_t(13312) * kMiB)),
+           "31.3 GiB Win + NVFP4 @7.5G floor: partial cap == avail - (7.5 + 3.5 + 2.0) GiB (~3.3 GiB)");
+
+    // 4. 16 GiB Win + NVFP4 (avail=9.0 GiB, floor=3.0 GiB, outside=13.8 GiB): 9.0 - 8.5 = 0.5 GiB (safe, zero OOM).
+    const size_t win16_nvfp4 =
+        bulk_pin_mirror_cap_bytes_for(16 * kGiB, 9 * kGiB, false, true, 0, 3 * kGiB, kOutsideNVFP4);
+    expect(win16_nvfp4 == uint64_t(512) * kMiB,
+           "16 GiB Win + NVFP4 (avail=9G, floor=3G): partial cap safely bounded to 0.5 GiB");
+
+    // 5. Starvation & saturation: avail below reserve or huge floor never underflows or wraps.
+    expect(bulk_pin_mirror_cap_bytes_for(kWin31_3G, 8 * kGiB, false, true, 0, 3 * kGiB, kOutsideNVFP4) == 0,
+           "partial reserve exceeding avail clamps cleanly to 0");
+    expect(bulk_pin_mirror_cap_bytes_for(kWin31_3G, kAvail16_3G, false, true, 0, UINT64_MAX, kOutsideNVFP4) == 0,
+           "UINT64_MAX host_min_free_bytes saturates cleanly to 0");
+    expect(bulk_pin_mirror_cap_bytes_for(kWin31_3G, kAvail16_3G, false, true, 0, UINT64_MAX - kGiB, kOutsideIQ3S) == 0,
+           "near-UINT64_MAX host_min_free_bytes saturates cleanly to 0");
+
+    // 6. avail_ram_bytes == 0 fallback applies floor + partial reserve against total_ram_bytes (> 8 GiB).
+    const size_t fallback_nvfp4 =
+        bulk_pin_mirror_cap_bytes_for(12 * kGiB, 0, false, true, 0, 3 * kGiB, kOutsideNVFP4);
+    // pct27(12 GiB) ~= 3.24 GiB, reserve = 6.5 GiB, partial_reserve = 8.5 GiB, 12 - 8.5 = 3.5 GiB -> min(3.24, 3.5).
+    const uint64_t pct27_12 = (12 * kGiB / 100) * 27 + ((12 * kGiB % 100) * 27) / 100;
+    expect(fallback_nvfp4 == (size_t) pct27_12, "avail=0 fallback respects pct27 when total - partial_reserve > pct27");
+    const size_t fallback_tight =
+        bulk_pin_mirror_cap_bytes_for(10 * kGiB, 0, false, true, 0, 3 * kGiB, kOutsideNVFP4);
+    // 10 - 8.5 = 1.5 GiB < pct27(10 GiB) (~2.7 GiB).
+    expect(fallback_tight == uint64_t(1536) * kMiB, "avail=0 fallback applies partial_reserve against total_ram_bytes");
+
+    // 6b. avail == 0 monotonicity across the 8.0 GiB boundary whenever host_min_free_bytes > 0.
+    const size_t fb_80_no_part = bulk_pin_mirror_cap_bytes_for(8 * kGiB, 0, false, true, 0, 3 * kGiB, 0);
+    const size_t fb_81_no_part =
+        bulk_pin_mirror_cap_bytes_for(uint64_t(8294) * kMiB, 0, false, true, 0, 3 * kGiB, 0);
+    // 8.0 GiB - 6.5 GiB = 1.5 GiB <= 8.1 GiB - 6.5 GiB (~1.6 GiB): strictly monotonic across 8.0 GiB!
+    expect(fb_80_no_part == uint64_t(1536) * kMiB && fb_80_no_part <= fb_81_no_part,
+           "avail=0 with floor > 0 is monotonic across 8.0 GiB boundary (no cliff)");
+    const size_t fb_80_part = bulk_pin_mirror_cap_bytes_for(8 * kGiB, 0, false, true, 0, 3 * kGiB, kOutsideNVFP4);
+    const size_t fb_81_part =
+        bulk_pin_mirror_cap_bytes_for(uint64_t(8294) * kMiB, 0, false, true, 0, 3 * kGiB, kOutsideNVFP4);
+    expect(fb_80_part == 0 && fb_81_part == 0,
+           "avail=0 partial pin with floor=3G at <= 8.1 GiB safely clamps to 0");
+    // Legacy avail == 0 && floor == 0 at 8.0 GiB keeps the > 8 GiB guard unchanged.
+    const uint64_t pct27_8 = (8 * kGiB / 100) * 27 + ((8 * kGiB % 100) * 27) / 100;
+    expect(bulk_pin_mirror_cap_bytes_for(8 * kGiB, 0, false, true, 0, 0, 0) == (size_t) pct27_8,
+           "legacy avail=0 floor=0 at 8.0 GiB preserves > 8 GiB guard");
+
+    // 7. Linux stays completely untouched regardless of host_min_free_bytes and outside_bytes.
+    const size_t lin_unchanged =
+        bulk_pin_mirror_cap_bytes_for(64 * kGiB, 30 * kGiB, false, false, 0, uint64_t(7680) * kMiB, kOutsideNVFP4);
+    expect(lin_unchanged == 15 * kGiB, "Linux cap ignores Windows floor/partial reserves (remains min(avail/2, total/2))");
+
+    // 8. Explicit STRATA_POLY_BULK_PIN_CAP_MIB still overrides floor/outside arguments.
+    {
+        ScopedEnv e("STRATA_POLY_BULK_PIN_CAP_MIB", "6144");
+        expect(bulk_pin_mirror_cap_bytes(kWin31_3G, kAvail16_3G, false, uint64_t(7680) * kMiB, kOutsideNVFP4) ==
+                   6144 * kMiB,
+               "STRATA_POLY_BULK_PIN_CAP_MIB overrides floor-aware auto cap");
+    }
+}
+
 }   // namespace
 
 int main() {
@@ -663,6 +758,7 @@ int main() {
     test_cold_lent_non_interleaving_and_ptr_sort();
     test_cap_and_env();
     test_plan_max_slabs_8_and_keep_prefix();
+    test_cap_floor_and_partial_ws_reserve();
     if (g_fail != 0) {
         std::fprintf(stderr, "poly_bulk_pin_mirror_test: %d failure(s)\n", g_fail);
         return 1;

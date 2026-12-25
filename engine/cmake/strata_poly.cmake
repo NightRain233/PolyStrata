@@ -1444,6 +1444,9 @@ if(STRATA_BUILD_TESTS)
   add_executable(poly_nvfp4_down_scatter_policy_test src/poly/nvfp4_down_scatter_policy_test.cpp)
   target_include_directories(poly_nvfp4_down_scatter_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
   add_test(NAME poly_nvfp4_down_scatter_policy_test COMMAND poly_nvfp4_down_scatter_policy_test)
+  add_executable(poly_host_ram_reclaim_policy_test src/poly/host_ram_reclaim_policy_test.cpp)
+  target_include_directories(poly_host_ram_reclaim_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+  add_test(NAME poly_host_ram_reclaim_policy_test COMMAND poly_host_ram_reclaim_policy_test)
 endif()
 
 # Opt-in multi-arch compiler parallelism & Ninja GPU compile job pool (all default 0 / disabled).

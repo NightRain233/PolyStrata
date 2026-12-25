@@ -15,6 +15,7 @@
 #include "canon_wkey.hpp"
 #include "dflash2_poly.hpp"
 #include "engine.hpp"
+#include "host_ram_reclaim_policy.hpp"
 #include "metal_batch_df2_policy.hpp"
 #include "runtime.hpp"
 #include "gguf_vocab.hpp"
@@ -1006,14 +1007,50 @@ struct Session {
         CacheOptions o = f.o;
         o.log = stderr;
         o.available = [&e]() { return e.effective_host_avail_bytes(); };
-        o.admit = [&e, floor = min_free_mib_to_bytes(f.min_free_mib), policy](size_t bytes) {
+        struct AdmitReclaimCooldown {
+            Clock::time_point last_empty{};
+            bool has_empty = false;
+        };
+        const auto admit_cd = std::make_shared<AdmitReclaimCooldown>();
+        const std::thread::id owner_tid = std::this_thread::get_id();
+        o.admit = [&e, floor = min_free_mib_to_bytes(f.min_free_mib), policy, owner_tid, admit_cd](size_t bytes) {
+            const auto check_admit = [&](const std::optional<uint64_t>& avail) {
+                if (policy && floor > 0) {
+                    std::lock_guard<std::mutex> lk(policy->mu);
+                    const auto d = policy->evaluate(Clock::now(), avail, true);
+                    if (d.active) return false;
+                }
+                return strata::core::conversation_memory_admit(avail, bytes, floor);
+            };
             const auto avail = e.effective_host_avail_bytes();
-            if (policy && floor > 0) {
-                std::lock_guard<std::mutex> lk(policy->mu);
-                const auto d = policy->evaluate(Clock::now(), avail, true);
-                if (d.active) return false;
+            if (check_admit(avail)) {
+                if (std::this_thread::get_id() == owner_tid) admit_cd->has_empty = false;
+                return true;
             }
-            return strata::core::conversation_memory_admit(avail, bytes, floor);
+            if (!avail || floor == 0 || std::this_thread::get_id() != owner_tid || !e.uses_mapped_cold_experts()) {
+                return false;
+            }
+            const Clock::time_point now = Clock::now();
+            if (admit_cd->has_empty && ms_since(admit_cd->last_empty) < 5000.0) {
+                return false;
+            }
+            const uint64_t recover_b = policy ? policy->recover_bytes() : floor;
+            const uint64_t need_goal =
+                std::max<uint64_t>(recover_b, strata::core::saturating_add_u64(floor, (uint64_t) bytes));
+            const uint64_t goal_phys = strata::poly::win_mapped_reclaim_goal_phys(need_goal);
+            const size_t freed = e.reclaim_mapped_cold_experts(goal_phys);
+            const auto avail2 = e.effective_host_avail_bytes();
+            if (check_admit(avail2)) {
+                admit_cd->has_empty = false;
+                return true;
+            }
+            if (freed < (size_t(16) << 20)) {
+                admit_cd->last_empty = now;
+                admit_cd->has_empty = true;
+            } else {
+                admit_cd->has_empty = false;
+            }
+            return false;
         };
         o.auto_prefix_admit = [&e, floor_b = min_free_mib_to_bytes(f.min_free_mib)](size_t need) {
             if (floor_b == 0) return true;
@@ -1191,28 +1228,53 @@ struct Session {
         const auto decision = ram_policy->evaluate(now, avail, force);
         lk.unlock();
         if (!decision.under_pressure) {
-            has_mild_shrink_ = false;
             has_empty_shrink_ = false;
             engine.note_host_ram_ok();
             return;
         }
         const uint64_t avail_b = avail.value_or(0);
         const uint64_t soft_b = ram_policy->soft_floor_bytes();
+        const uint64_t recover_b = ram_policy->recover_bytes();
         const bool severe = avail_b < ram_policy->floor_bytes() / 2;
+        const bool below_soft_floor = avail && (*avail < soft_b);
         const bool trim_mapped = engine.uses_mapped_cold_experts();
         const bool mapped_pressure = severe && engine.cold_lut_file_backed();
         if (!trim_mapped && !mapped_pressure && avail && severe) kept.clear_auto_prefixes();
         std::optional<uint64_t> after;
         size_t eng_freed = 0;
         const bool empty_cooldown = !force && has_empty_shrink_ && ms_since(last_empty_shrink_) < 5000.0;
-        if (!empty_cooldown && (severe || force || !has_mild_shrink_ || ms_since(last_mild_shrink_) >= 5000.0)) {
-            const size_t target =
-                severe ? SIZE_MAX
-                       : (size_t) std::min<uint64_t>(
-                             (avail_b < soft_b ? (soft_b - avail_b) : 0) + (uint64_t(256) << 20), SIZE_MAX);
-            eng_freed = engine.shrink_host_ram(target);
-            if (trim_mapped || (mapped_pressure && eng_freed > 0)) after = engine.effective_host_avail_bytes();
-            if (eng_freed >= (size_t(16) << 20)) {
+        const bool bypass_mild_cd = strata::poly::should_bypass_mild_cooldown_for_mapped_trim(
+            trim_mapped, trim_mapped ? kept.parked() : size_t(0), below_soft_floor, empty_cooldown);
+        if (severe || force ||
+            (!empty_cooldown && (bypass_mild_cd || !has_mild_shrink_ || ms_since(last_mild_shrink_) >= 5000.0))) {
+            bool did_full_shrink = false;
+            if (trim_mapped && !severe) {
+                const uint64_t goal_phys = strata::poly::win_mapped_reclaim_goal_phys(recover_b);
+                eng_freed = engine.reclaim_mapped_cold_experts(goal_phys);
+                after = engine.effective_host_avail_bytes();
+            }
+            const bool mapped_recovered_full = trim_mapped && !severe && after && *after >= recover_b;
+            const bool need_full_shrink =
+                severe || !trim_mapped || !after || *after < soft_b || (force && !mapped_recovered_full);
+            if (need_full_shrink) {
+                const uint64_t cur_avail = after.value_or(avail_b);
+                const size_t target =
+                    severe ? SIZE_MAX
+                           : (size_t) std::min<uint64_t>(
+                                 strata::poly::host_ram_mild_shrink_target(cur_avail, recover_b), SIZE_MAX);
+                const size_t full_freed = engine.shrink_host_ram(target);
+                eng_freed = (SIZE_MAX - eng_freed < full_freed) ? SIZE_MAX : (eng_freed + full_freed);
+                did_full_shrink = true;
+            }
+            if (did_full_shrink && (trim_mapped || (mapped_pressure && eng_freed > 0))) {
+                after = engine.effective_host_avail_bytes();
+            }
+            if (after && *after >= recover_b) {
+                std::lock_guard<std::mutex> rlk(ram_policy->mu);
+                (void) ram_policy->evaluate(Clock::now(), after, true);
+            }
+            const bool recovered_now = trim_mapped && after && *after >= soft_b;
+            if (recovered_now || eng_freed >= (size_t(16) << 20)) {
                 last_mild_shrink_ = now;
                 has_mild_shrink_ = true;
                 has_empty_shrink_ = false;
