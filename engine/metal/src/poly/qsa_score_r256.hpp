@@ -17,6 +17,11 @@ inline constexpr int kQsaScoreR256MaxRows = 256;
 bool metal_qsa_score_r256_enabled() noexcept;
 void metal_qsa_score_r256_set_override(int v) noexcept;
 
+/// Opt-in Apple10 non-contiguous multi-room grouping for R <= 256 QSA indexer block scoring
+/// (STRATA_METAL_QSA_SCORE_R256_GROUPED, default OFF / 0; requires metal_qsa_score_r256_enabled()).
+bool metal_qsa_score_r256_grouped_enabled() noexcept;
+void metal_qsa_score_r256_grouped_set_override(int v) noexcept;
+
 /// Warm all R <= 256 pipelines at startup (no-op / 0 pipelines / 0 B when disabled or non-Apple10).
 void q4_qsa_score_r256_warm_pipelines();
 
@@ -45,6 +50,15 @@ bool q4_qsa_score_seqs_r256(const float* idx_q, const void* const* pools,
                             const int32_t* max_blocks_row, float* score, int score_stride,
                             int max_blocks, int idx_heads, int idx_dim, int idx_block,
                             const long long* at, int rows, bool f16_idx, void* stream);
+
+/// Opt-in gated single-dispatch R <= 256 multi-sequence QSA indexer block scoring with
+/// non-contiguous multi-room grouping (requires metal_qsa_score_r256_grouped_enabled()).
+/// Returns true iff launched; false to fall back safely to chunk-32 scoring.
+bool q4_qsa_score_seqs_r256_grouped(const float* idx_q, const void* const* pools,
+                                    const void* const* pfx_pools, const int32_t* pfx_blocks,
+                                    const int32_t* max_blocks_row, float* score, int score_stride,
+                                    int max_blocks, int idx_heads, int idx_dim, int idx_block,
+                                    const long long* at, int rows, bool f16_idx, void* stream);
 
 /// Opt-in gated single-dispatch R <= 256 exact radix top-K selection.
 /// Returns true iff launched; false to fall back safely to q4_qsa_topk_seqs_metal.
@@ -80,6 +94,13 @@ bool qsa_score_seqs_r256_raw(const float* idx_q, const void* const* pools,
                              int max_blocks, int idx_heads, int idx_dim, int idx_block,
                              const long long* at, int rows, bool f16_idx, void* stream,
                              bool allow_mpp = true, bool dev_k = true, bool skip_pfx_simt = false);
+
+bool qsa_score_seqs_r256_grouped_raw(const float* idx_q, const void* const* pools,
+                                     const void* const* pfx_pools, const int32_t* pfx_blocks,
+                                     const int32_t* max_blocks_row, float* score, int score_stride,
+                                     int max_blocks, int idx_heads, int idx_dim, int idx_block,
+                                     const long long* at, int rows, bool f16_idx, void* stream,
+                                     bool allow_mpp = true, bool dev_k = true, bool skip_pfx_simt = false);
 
 bool qsa_topk_seqs_r256_raw(const float* score, int score_stride, int32_t* sel_ids, int sel_cap,
                             int32_t* sel_count, int top_blocks, int idx_block,

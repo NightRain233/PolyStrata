@@ -47,6 +47,7 @@ constexpr const char* kMppKernels[] = {
 };
 
 std::atomic<int> g_override_qsa_score_r256{-1};
+std::atomic<int> g_override_qsa_score_r256_grouped{-1};
 
 // ---- Device descriptor structs (must match qsa_score_r256.metal byte-for-byte) ----
 
@@ -84,8 +85,9 @@ static_assert(sizeof(QsaScoreR256SegDesc) == 16);
 struct QsaScoreSharedPfxR256Slot {
     int32_t row_max_blocks[kQsaScoreR256MaxRows]{};
     QsaScoreR256SegDesc segs[kQsaScoreR256MaxRows]{};
+    uint16_t row_map[kQsaScoreR256MaxRows]{};
 };
-static_assert(sizeof(QsaScoreSharedPfxR256Slot) == 5120);
+static_assert(sizeof(QsaScoreSharedPfxR256Slot) == 5632);
 
 struct QsaScoreSharedPfxR256Args {
     const void* idx_q = nullptr;
@@ -101,8 +103,10 @@ struct QsaScoreSharedPfxR256Args {
     int32_t idx_block = 0;
     int32_t n_segs = 0;
     int32_t total_rows = 0;
+    int32_t has_row_map = 0;
+    int32_t pad = 0;
 };
-static_assert(sizeof(QsaScoreSharedPfxR256Args) == 72);
+static_assert(sizeof(QsaScoreSharedPfxR256Args) == 80);
 
 struct QsaTopkR256Args {
     const void* score = nullptr;
@@ -171,7 +175,7 @@ static_assert(sizeof(QsaIdxStoreR256Args) == 64);
 class DescRing {
 public:
     static constexpr int kSlots = 128;
-    static constexpr size_t kSlotBytes = 12288u;  // 12 KiB/slot >= max(10,240 B KV, 6,144 B score/idx, 5,120 B pfx)
+    static constexpr size_t kSlotBytes = 12288u;  // 12 KiB/slot >= max(10,240 B KV, 6,144 B score/idx, 5,632 B pfx)
     static constexpr size_t kTotalBytes = size_t(kSlots) * kSlotBytes;  // 1.50 MiB total
 
     static_assert(kSlotBytes >= sizeof(QsaKvStoreR256RowDesc) * size_t(kQsaScoreR256MaxRows));
@@ -452,9 +456,21 @@ bool launch_score_simt_sub(const float* idx_q, const void* const* pools,
     a.skip_pfx = skip_pfx ? 1 : 0;
 
     if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        const uint64_t pool_b = (f16_idx ? 2ULL : 4ULL) * uint64_t(n_blks) * uint64_t(idx_dim) * uint64_t(rows);
+        uint64_t tot_blks = 0ULL;
+        for (int r = 0; r < rows; ++r) {
+            int eff_b = max_blocks;
+            if (max_blocks_row && max_blocks_row[r] >= 0 && max_blocks_row[r] < eff_b) {
+                eff_b = max_blocks_row[r];
+            }
+            if (skip_pfx && pfx_blocks) {
+                const int pb = pfx_blocks[r];
+                eff_b -= std::min(std::max(pb, 0), eff_b);
+            }
+            tot_blks += uint64_t(eff_b);
+        }
+        const uint64_t pool_b = (f16_idx ? 2ULL : 4ULL) * tot_blks * uint64_t(idx_dim);
         gpu::metal::prof_push_hint({gpu::metal::ProfCat::Attention, iq_b + pool_b + sc_b,
-                                    2ULL * uint64_t(rows) * uint64_t(n_blks) * uint64_t(idx_heads) * uint64_t(idx_dim)});
+                                    2ULL * tot_blks * uint64_t(idx_heads) * uint64_t(idx_dim)});
     }
 
     lease.mark_dispatched(stream);
@@ -470,8 +486,16 @@ bool launch_score_mpp_group(const float* idx_q, const void* shared_pfx, int32_t 
                             float* score, int score_stride, int max_blocks,
                             int idx_heads, int idx_block, const long long* at,
                             int rows, bool f16_idx, bool dev_k, bool run_pfx, bool run_sfx,
-                            void* stream) {
+                            void* stream,
+                            const uint16_t* row_map = nullptr, int orig_rows = 0) {
     if (rows <= 0 || max_blocks <= 0) return true;
+    const bool has_row_map = (row_map != nullptr);
+    if (has_row_map) {
+        if (orig_rows < rows || orig_rows > kQsaScoreR256MaxRows) return false;
+        for (int r = 0; r < rows; ++r) {
+            if (int(row_map[r]) >= orig_rows) return false;
+        }
+    }
     if (!metal_detail::qsa_score_r256_mpp_ready()) return false;
 
     const int eff_pfx_blocks = run_pfx ? std::min<int>(pfx_blocks, max_blocks) : 0;
@@ -484,7 +508,9 @@ bool launch_score_mpp_group(const float* idx_q, const void* shared_pfx, int32_t 
 
     auto* slot = static_cast<QsaScoreSharedPfxR256Slot*>(lease.host_ptr);
     for (int r = 0; r < rows; ++r) {
-        slot->row_max_blocks[r] = max_blocks_row ? max_blocks_row[r] : -1;
+        const int src_r = has_row_map ? int(row_map[r]) : r;
+        slot->row_max_blocks[r] = max_blocks_row ? max_blocks_row[src_r] : -1;
+        if (has_row_map) slot->row_map[r] = row_map[r];
     }
 
     int n_segs = 0;
@@ -503,9 +529,12 @@ bool launch_score_mpp_group(const float* idx_q, const void* shared_pfx, int32_t 
         }
     }
 
-    const size_t q_b = 4ULL * size_t(rows) * size_t(idx_heads) * 128ULL;
-    const size_t sc_b = 4ULL * size_t(rows) * size_t(score_stride);
-    const size_t at_b = 16ULL * size_t(rows);
+    const int span_rows = has_row_map ? orig_rows : rows;
+    const size_t q_b = 4ULL * size_t(span_rows) * size_t(idx_heads) * 128ULL;
+    const size_t sc_b = 4ULL * size_t(span_rows) * size_t(score_stride);
+    const size_t at_b = 16ULL * size_t(span_rows);
+    const size_t prof_q_b = 4ULL * size_t(rows) * size_t(idx_heads) * 128ULL;
+    const size_t prof_sc_b = 4ULL * size_t(rows) * size_t(score_stride);
     const size_t slot_b = sizeof(QsaScoreSharedPfxR256Slot);
     const uint64_t k_elem_b = f16_idx ? 2ULL : 4ULL;
     const bool use_dev_k = dev_k && f16_idx;
@@ -524,6 +553,8 @@ bool launch_score_mpp_group(const float* idx_q, const void* shared_pfx, int32_t 
     a.idx_block = idx_block;
     a.n_segs = n_segs;
     a.total_rows = rows;
+    a.has_row_map = has_row_map ? 1 : 0;
+    a.pad = 0;
 
     // Build both resource sets upfront so any overflow returns false BEFORE dispatching.
     RefSet pfx_refs;
@@ -570,7 +601,7 @@ bool launch_score_mpp_group(const float* idx_q, const void* shared_pfx, int32_t 
         if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
             const uint64_t kb = k_elem_b * uint64_t(eff_pfx_blocks) * 128ULL;
             const uint64_t fl = 2ULL * uint64_t(rows) * uint64_t(eff_pfx_blocks) * uint64_t(idx_heads) * 128ULL;
-            gpu::metal::prof_push_hint({gpu::metal::ProfCat::Attention, q_b + kb + sc_b, fl});
+            gpu::metal::prof_push_hint({gpu::metal::ProfCat::Attention, prof_q_b + kb + prof_sc_b, fl});
         }
         metal_detail::dispatch(kMppLibName, metal_detail::qsa_score_r256_mpp_source(), k_pfx, a, stream,
                                {grid_div(size_t(eff_pfx_blocks), 64u), grid_div(size_t(rows), uint32_t(tm)), 1u}, 128u,
@@ -585,7 +616,7 @@ bool launch_score_mpp_group(const float* idx_q, const void* shared_pfx, int32_t 
         if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
             const uint64_t kb = k_elem_b * uint64_t(n_segs) * uint64_t(sfx_blocks) * 128ULL;
             const uint64_t fl = 2ULL * uint64_t(rows) * uint64_t(sfx_blocks) * uint64_t(idx_heads) * 128ULL;
-            gpu::metal::prof_push_hint({gpu::metal::ProfCat::Attention, q_b + kb + sc_b, fl});
+            gpu::metal::prof_push_hint({gpu::metal::ProfCat::Attention, prof_q_b + kb + prof_sc_b, fl});
         }
         metal_detail::dispatch(kMppLibName, metal_detail::qsa_score_r256_mpp_source(), k_sfx, a, stream,
                                {grid_div(size_t(sfx_blocks), 64u), uint32_t(n_segs), 1u}, 128u,
@@ -759,12 +790,12 @@ bool qsa_kv_store_seqs_r256_raw(const float* k, const float* v, const QsaKvStore
     return true;
 }
 
-bool qsa_score_seqs_r256_raw(const float* idx_q, const void* const* pools,
-                             const void* const* pfx_pools, const int32_t* pfx_blocks,
-                             const int32_t* max_blocks_row, float* score, int score_stride,
-                             int max_blocks, int idx_heads, int idx_dim, int idx_block,
-                             const long long* at, int rows, bool f16_idx, void* stream,
-                             bool allow_mpp, bool dev_k, bool skip_pfx_simt) {
+bool qsa_score_seqs_r256_impl(const float* idx_q, const void* const* pools,
+                              const void* const* pfx_pools, const int32_t* pfx_blocks,
+                              const int32_t* max_blocks_row, float* score, int score_stride,
+                              int max_blocks, int idx_heads, int idx_dim, int idx_block,
+                              const long long* at, int rows, bool f16_idx, void* stream,
+                              bool allow_mpp, bool dev_k, bool skip_pfx_simt, bool allow_grouped) {
     if (rows < 1 || rows > kQsaScoreR256MaxRows || max_blocks <= 0 || score_stride < max_blocks) return false;
     if (idx_heads <= 0 || idx_dim <= 0 || idx_block <= 0) return false;
     if (!idx_q || !pools || !score || !at) return false;
@@ -785,7 +816,7 @@ bool qsa_score_seqs_r256_raw(const float* idx_q, const void* const* pools,
 
     const bool mpp_geom_ok = allow_mpp && (idx_dim == 128) && (idx_heads >= 1 && idx_heads <= 16) &&
                              ((uintptr_t(idx_q) & 15u) == 0u) && ((uintptr_t(score) & 3u) == 0u) &&
-                             ((uintptr_t(at) & 7u) == 0u) && qsa_score_r256_mpp_ready();
+                             ((uintptr_t(at) & 7u) == 0u) && metal_detail::qsa_score_r256_mpp_ready();
     if (!mpp_geom_ok) {
         return launch_score_simt_sub(idx_q, pools, pfx_pools, pfx_blocks, max_blocks_row,
                                      score, score_stride, max_blocks, idx_heads, idx_dim, idx_block,
@@ -800,6 +831,164 @@ bool qsa_score_seqs_r256_raw(const float* idx_q, const void* const* pools,
         }
         return true;
     };
+
+    if (allow_grouped) {
+        // Non-contiguous multi-room grouping on stack (zero heap allocs).
+        // Cap single-call leases at kSlots / 2 to avoid wrapping onto uncommitted slots within one
+        // call (event_synchronize flushes the owner CB rather than deadlocking, so cross-layer wraps
+        // over 10 QSA layers simply trigger a mid-CB flush instead of deadlock).
+        constexpr int kMaxGroupedLeases = DescRing::kSlots / 2;
+        struct GroupPlan {
+            int off = 0;
+            int count = 0;
+            const void* shared_pfx = nullptr;
+            int32_t pfx_blocks = 0;
+            bool run_pfx = false;
+            bool run_sfx = false;
+        };
+        bool assigned[kQsaScoreR256MaxRows]{};
+        uint16_t packed_rows[kQsaScoreR256MaxRows]{};
+        GroupPlan plans[kQsaScoreR256MaxRows / 2]{};
+        int packed_off = 0;
+        int n_plans = 0;
+
+        for (int i = 0; i < rows; ++i) {
+            if (assigned[i]) continue;
+            const int32_t pb = pfx_blocks ? pfx_blocks[i] : 0;
+            if (pb > 0) {
+                const void* pp = pfx_pools[i];
+                if ((uintptr_t(pp) & 15u) != 0u) continue;
+                const bool need_sfx = (max_blocks > pb);
+                int m = 0;
+                for (int r = i; r < rows; ++r) {
+                    if (assigned[r]) continue;
+                    if ((pfx_blocks ? pfx_blocks[r] : 0) != pb || pfx_pools[r] != pp) continue;
+                    if (need_sfx && pools[r] && (uintptr_t(pools[r]) & 15u) != 0u) continue;
+                    packed_rows[packed_off + m] = uint16_t(r);
+                    ++m;
+                }
+                if (m >= 2) {
+                    for (int k = 0; k < m; ++k) assigned[packed_rows[packed_off + k]] = true;
+                    plans[n_plans++] = {packed_off, m, pp, pb, /*run_pfx=*/true, need_sfx};
+                    packed_off += m;
+                }
+            } else {
+                const void* p0 = pools[i];
+                if ((uintptr_t(p0) & 15u) != 0u) continue;
+                int m = 0;
+                for (int r = i; r < rows; ++r) {
+                    if (assigned[r]) continue;
+                    if ((pfx_blocks ? pfx_blocks[r] : 0) != 0 || pools[r] != p0) continue;
+                    packed_rows[packed_off + m] = uint16_t(r);
+                    ++m;
+                }
+                if (m >= 2) {
+                    for (int k = 0; k < m; ++k) assigned[packed_rows[packed_off + k]] = true;
+                    plans[n_plans++] = {packed_off, m, p0, max_blocks, /*run_pfx=*/true, /*run_sfx=*/false};
+                    packed_off += m;
+                }
+            }
+        }
+
+        int n_simt_spans = 0;
+        for (int r = 0; r < rows; ) {
+            if (assigned[r]) {
+                ++r;
+                continue;
+            }
+            ++n_simt_spans;
+            while (r < rows && !assigned[r]) ++r;
+        }
+
+        bool all_pb0 = true;
+        bool all_contig = true;
+        for (int pi = 0; pi < n_plans; ++pi) {
+            const auto& pl = plans[pi];
+            if (pl.run_sfx || (pfx_blocks && pfx_blocks[packed_rows[pl.off]] != 0)) {
+                all_pb0 = false;
+                break;
+            }
+            const int g0 = int(packed_rows[pl.off]);
+            for (int k = 1; k < pl.count; ++k) {
+                if (int(packed_rows[pl.off + k]) != g0 + k) {
+                    all_contig = false;
+                    break;
+                }
+            }
+            if (!all_contig) break;
+        }
+        const bool prefer_contig_sfx = (all_pb0 && all_contig && n_plans >= 2 && range_aligned16(0, rows, false));
+
+        if (n_plans > 0 && !prefer_contig_sfx) {
+            if ((n_plans + n_simt_spans) > kMaxGroupedLeases) {
+                // High room count: single SIMT lease avoids mid-call DescRing slot wraparound.
+                return launch_score_simt_sub(idx_q, pools, pfx_pools, pfx_blocks, max_blocks_row,
+                                             score, score_stride, max_blocks, idx_heads, idx_dim, idx_block,
+                                             at, rows, f16_idx, stream, /*skip_pfx=*/false);
+            }
+            gpu::metal::ParallelScope grp_par(static_cast<gpu::Stream>(stream), (n_plans + n_simt_spans) > 1);
+            const void* packed_sfx[kQsaScoreR256MaxRows]{};
+            for (int pi = 0; pi < n_plans; ++pi) {
+                const auto& pl = plans[pi];
+                const int g0 = int(packed_rows[pl.off]);
+                bool is_contig = true;
+                for (int k = 1; k < pl.count; ++k) {
+                    if (int(packed_rows[pl.off + k]) != g0 + k) {
+                        is_contig = false;
+                        break;
+                    }
+                }
+                if (is_contig) {
+                    if (!launch_score_mpp_group(
+                            idx_q + size_t(g0) * iq, pl.shared_pfx, pl.pfx_blocks,
+                            pl.run_sfx ? (pools + g0) : nullptr,
+                            max_blocks_row ? (max_blocks_row + g0) : nullptr,
+                            score + size_t(g0) * size_t(score_stride), score_stride, max_blocks,
+                            idx_heads, idx_block, at + 2 * g0, pl.count, f16_idx, dev_k,
+                            pl.run_pfx, pl.run_sfx, stream)) {
+                        return false;
+                    }
+                } else {
+                    if (pl.run_sfx) {
+                        for (int k = 0; k < pl.count; ++k) {
+                            packed_sfx[k] = pools[packed_rows[pl.off + k]];
+                        }
+                    }
+                    if (!launch_score_mpp_group(
+                            idx_q, pl.shared_pfx, pl.pfx_blocks,
+                            pl.run_sfx ? packed_sfx : nullptr, max_blocks_row,
+                            score, score_stride, max_blocks,
+                            idx_heads, idx_block, at, pl.count, f16_idx, dev_k,
+                            pl.run_pfx, pl.run_sfx, stream,
+                            packed_rows + pl.off, rows)) {
+                        return false;
+                    }
+                }
+            }
+            for (int r = 0; r < rows; ) {
+                if (assigned[r]) {
+                    ++r;
+                    continue;
+                }
+                const int s0 = r;
+                while (r < rows && !assigned[r]) ++r;
+                const int m = r - s0;
+                if (!launch_score_simt_sub(
+                        idx_q + size_t(s0) * iq,
+                        pools + s0,
+                        pfx_pools ? (pfx_pools + s0) : nullptr,
+                        pfx_blocks ? (pfx_blocks + s0) : nullptr,
+                        max_blocks_row ? (max_blocks_row + s0) : nullptr,
+                        score + size_t(s0) * size_t(score_stride),
+                        score_stride, max_blocks, idx_heads, idx_dim, idx_block,
+                        at + 2 * s0, m, f16_idx, stream, /*skip_pfx=*/false)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        // n_plans == 0: fall through to existing contiguous path (handles pb==0 sfx_r256 fallback).
+    }
 
     // Partition [0, rows) into contiguous MPP-eligible groups and coalesced SIMT fallback spans.
     int g0 = 0;
@@ -891,6 +1080,30 @@ bool qsa_score_seqs_r256_raw(const float* idx_q, const void* const* pools,
         }
     }
     return flush_simt(rows);
+}
+
+bool qsa_score_seqs_r256_raw(const float* idx_q, const void* const* pools,
+                             const void* const* pfx_pools, const int32_t* pfx_blocks,
+                             const int32_t* max_blocks_row, float* score, int score_stride,
+                             int max_blocks, int idx_heads, int idx_dim, int idx_block,
+                             const long long* at, int rows, bool f16_idx, void* stream,
+                             bool allow_mpp, bool dev_k, bool skip_pfx_simt) {
+    return qsa_score_seqs_r256_impl(idx_q, pools, pfx_pools, pfx_blocks, max_blocks_row,
+                                    score, score_stride, max_blocks, idx_heads, idx_dim, idx_block,
+                                    at, rows, f16_idx, stream, allow_mpp, dev_k, skip_pfx_simt,
+                                    /*allow_grouped=*/false);
+}
+
+bool qsa_score_seqs_r256_grouped_raw(const float* idx_q, const void* const* pools,
+                                     const void* const* pfx_pools, const int32_t* pfx_blocks,
+                                     const int32_t* max_blocks_row, float* score, int score_stride,
+                                     int max_blocks, int idx_heads, int idx_dim, int idx_block,
+                                     const long long* at, int rows, bool f16_idx, void* stream,
+                                     bool allow_mpp, bool dev_k, bool skip_pfx_simt) {
+    return qsa_score_seqs_r256_impl(idx_q, pools, pfx_pools, pfx_blocks, max_blocks_row,
+                                    score, score_stride, max_blocks, idx_heads, idx_dim, idx_block,
+                                    at, rows, f16_idx, stream, allow_mpp, dev_k, skip_pfx_simt,
+                                    /*allow_grouped=*/true);
 }
 
 bool qsa_topk_seqs_r256_raw(const float* score, int score_stride, int32_t* sel_ids, int sel_cap,
@@ -1069,6 +1282,18 @@ bool metal_qsa_score_r256_enabled() noexcept {
     return metal_detail::qsa_score_r256_ready();
 }
 
+void metal_qsa_score_r256_grouped_set_override(int v) noexcept {
+    g_override_qsa_score_r256_grouped.store(v, std::memory_order_relaxed);
+}
+
+bool metal_qsa_score_r256_grouped_enabled() noexcept {
+    if (!metal_qsa_score_r256_enabled()) return false;
+    const int ov = g_override_qsa_score_r256_grouped.load(std::memory_order_relaxed);
+    if (ov >= 0) return (ov != 0);
+    static const bool env_on = (metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_SCORE_R256_GROUPED") == 1);
+    return env_on;
+}
+
 void q4_qsa_score_r256_warm_pipelines() {
     if (!metal_qsa_score_r256_enabled()) return;
     (void) metal_detail::qsa_score_r256_ready();
@@ -1087,6 +1312,18 @@ bool q4_qsa_score_seqs_r256(const float* idx_q, const void* const* pools,
                             const long long* at, int rows, bool f16_idx, void* stream) {
     if (!metal_qsa_score_r256_enabled()) return false;
     return metal_detail::qsa_score_seqs_r256_raw(
+        idx_q, pools, pfx_pools, pfx_blocks, max_blocks_row,
+        score, score_stride, max_blocks, idx_heads, idx_dim, idx_block,
+        at, rows, f16_idx, stream, /*allow_mpp=*/true, /*dev_k=*/f16_idx, /*skip_pfx_simt=*/false);
+}
+
+bool q4_qsa_score_seqs_r256_grouped(const float* idx_q, const void* const* pools,
+                                    const void* const* pfx_pools, const int32_t* pfx_blocks,
+                                    const int32_t* max_blocks_row, float* score, int score_stride,
+                                    int max_blocks, int idx_heads, int idx_dim, int idx_block,
+                                    const long long* at, int rows, bool f16_idx, void* stream) {
+    if (!metal_qsa_score_r256_grouped_enabled()) return false;
+    return metal_detail::qsa_score_seqs_r256_grouped_raw(
         idx_q, pools, pfx_pools, pfx_blocks, max_blocks_row,
         score, score_stride, max_blocks, idx_heads, idx_dim, idx_block,
         at, rows, f16_idx, stream, /*allow_mpp=*/true, /*dev_k=*/f16_idx, /*skip_pfx_simt=*/false);

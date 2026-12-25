@@ -265,6 +265,10 @@ int test_default_off_and_policy_gates(g::Stream s) {
                                             16, 16, kIdxHeads, kIdxDim, kIdxBlock, dummy.as<long long>(),
                                             1, true, s, false, false, false),
                "score must fail-closed during graph capture");
+        expect(!md::qsa_score_seqs_r256_grouped_raw(dummy.as(), pools, nullptr, nullptr, nullptr, dummy.as(),
+                                                    16, 16, kIdxHeads, kIdxDim, kIdxBlock, dummy.as<long long>(),
+                                                    1, true, s, false, false, false),
+               "score_grouped must fail-closed during graph capture");
         float* rings[1] = {dummy.as<float>()};
         void* ipools[1] = {dummy.ptr};
         expect(!md::qsa_idx_store_pool_seqs_r256_raw(dummy.as(), dummy.as(), rings, ipools,
@@ -1110,6 +1114,530 @@ int test_ring_wraparound_stress(g::Stream s) {
     return bad;
 }
 
+int test_grouped_policy_and_parity(g::Stream s, bool is_a10) {
+    int bad = 0;
+    auto expect = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("FAIL grouped_policy: %s\n", msg);
+            ++bad;
+        }
+    };
+
+    const bool env_r256_unset = (md::parse_optional_bool_env("STRATA_METAL_QSA_SCORE_R256") < 0);
+    const bool env_grp_unset = (md::parse_optional_bool_env("STRATA_METAL_QSA_SCORE_R256_GROUPED") < 0);
+
+    // 1. Default-OFF & isolation checks for STRATA_METAL_QSA_SCORE_R256_GROUPED.
+    p::metal_qsa_score_r256_set_override(-1);
+    p::metal_qsa_score_r256_grouped_set_override(-1);
+    if (env_grp_unset) {
+        expect(!p::metal_qsa_score_r256_grouped_enabled(), "grouped Default-OFF must be false when env is unset");
+    }
+    p::metal_qsa_score_r256_set_override(0);
+    p::metal_qsa_score_r256_grouped_set_override(1);
+    expect(!p::metal_qsa_score_r256_grouped_enabled(), "grouped override=1 must stay false when base R256=0");
+    if (!is_a10) {
+        p::metal_qsa_score_r256_set_override(1);
+        expect(!p::metal_qsa_score_r256_grouped_enabled(), "non-Apple10 must keep grouped OFF even with overrides=1");
+    } else {
+        md::MetalHwTopo fake_a9 = md::hw_topo();
+        fake_a9.is_apple10 = false;
+        fake_a9.gpu_gen = 16;
+        md::set_hw_topo_override_for_test(&fake_a9);
+        p::metal_qsa_score_r256_set_override(1);
+        expect(!p::metal_qsa_score_r256_grouped_enabled(), "simulated non-Apple10 must keep grouped OFF");
+        md::set_hw_topo_override_for_test(nullptr);
+
+        p::metal_qsa_score_r256_set_override(1);
+        p::metal_qsa_score_r256_grouped_set_override(0);
+        expect(!p::metal_qsa_score_r256_grouped_enabled(), "grouped override=0 must disable");
+        p::metal_qsa_score_r256_grouped_set_override(1);
+        expect(p::metal_qsa_score_r256_grouped_enabled() == g::metal::optimize(),
+               "Apple10 grouped override=1 must track gpu::metal::optimize()");
+    }
+    p::metal_qsa_score_r256_grouped_set_override(-1);
+    p::metal_qsa_score_r256_set_override(-1);
+    if (env_r256_unset && env_grp_unset) {
+        expect(!p::metal_qsa_score_r256_grouped_enabled(), "reset overrides must restore grouped Default-OFF");
+    }
+
+    auto run_simt_ref = [&](const Buffer& d_q, const std::vector<const void*>& pools,
+                            const std::vector<const void*>& pfx_pools,
+                            const std::vector<int32_t>& pfx_blocks,
+                            const std::vector<int32_t>& max_blocks_row,
+                            const Buffer& d_at, int rows, int score_stride, int max_blocks,
+                            bool f16, bool any_pfx) -> std::vector<float> {
+        const size_t sc_elems = size_t(rows) * size_t(score_stride);
+        Buffer d_ref(sc_elems * sizeof(float));
+        std::vector<float> init(sc_elems, -999.0f);
+        d_ref.put(init.data(), sc_elems * sizeof(float));
+        const size_t iq = size_t(kIdxHeads) * size_t(kIdxDim);
+        for (int off = 0; off < rows; off += p::Q4MetalKvSeqs::kMax) {
+            const int m = std::min(p::Q4MetalKvSeqs::kMax, rows - off);
+            if (f16) {
+                const uint16_t* ps[p::Q4MetalKvSeqs::kMax]{};
+                const uint16_t* pps[p::Q4MetalKvSeqs::kMax]{};
+                for (int r = 0; r < m; ++r) {
+                    ps[r] = static_cast<const uint16_t*>(pools[size_t(off + r)]);
+                    pps[r] = static_cast<const uint16_t*>(pfx_pools[size_t(off + r)]);
+                }
+                p::q4_qsa_score_seqs_metal_f16(
+                    d_q.as() + size_t(off) * iq, ps,
+                    d_ref.as() + size_t(off) * size_t(score_stride), score_stride, max_blocks,
+                    kIdxHeads, kIdxDim, kIdxBlock, d_at.as<long long>() + 2 * off, m, s,
+                    any_pfx ? pps : nullptr, any_pfx ? (pfx_blocks.data() + off) : nullptr,
+                    max_blocks_row.data() + off);
+            } else {
+                const float* ps[p::Q4MetalKvSeqs::kMax]{};
+                const float* pps[p::Q4MetalKvSeqs::kMax]{};
+                for (int r = 0; r < m; ++r) {
+                    ps[r] = static_cast<const float*>(pools[size_t(off + r)]);
+                    pps[r] = static_cast<const float*>(pfx_pools[size_t(off + r)]);
+                }
+                p::q4_qsa_score_seqs_metal(
+                    d_q.as() + size_t(off) * iq, ps,
+                    d_ref.as() + size_t(off) * size_t(score_stride), score_stride, max_blocks,
+                    kIdxHeads, kIdxDim, kIdxBlock, d_at.as<long long>() + 2 * off, m, s,
+                    any_pfx ? pps : nullptr, any_pfx ? (pfx_blocks.data() + off) : nullptr,
+                    max_blocks_row.data() + off);
+            }
+        }
+        ck(g::stream_synchronize(s));
+        return d_ref.read<float>(sc_elems);
+    };
+
+    std::mt19937 rng(0xB1600D5u);
+
+    // 2. Interleaved 2-room [A,A,B,B,A,A,B,B,...] with partial tail CTA & non-multiple-of-4 stride.
+    {
+        const int pfx_blocks = 133;
+        const int max_blocks = 177;
+        const int score_stride = 179;
+        const int ns[] = {8, 16, 32};
+        for (int f16_i = 0; f16_i < 2; ++f16_i) {
+            const bool f16 = (f16_i != 0);
+            const auto h_pa = quant_to_f16_exact(rand_f32(size_t(pfx_blocks) * size_t(kIdxDim), rng, -1.0f, 1.0f));
+            const auto h_pb = quant_to_f16_exact(rand_f32(size_t(pfx_blocks) * size_t(kIdxDim), rng, -1.0f, 1.0f));
+            auto d_pa = make_pool_buf(h_pa, f16);
+            auto d_pb = make_pool_buf(h_pb, f16);
+            for (int n : ns) {
+                const auto h_q = quant_to_f16_exact(rand_f32(size_t(n) * size_t(kIdxHeads) * size_t(kIdxDim), rng, -1.0f, 1.0f));
+                Buffer d_q(h_q);
+                std::vector<std::unique_ptr<Buffer>> sfx_bufs;
+                std::vector<const void*> pools(size_t(n), nullptr);
+                std::vector<const void*> pfx_pools(size_t(n), nullptr);
+                std::vector<int32_t> pfx_blocks_v(size_t(n), pfx_blocks);
+                std::vector<int32_t> max_blocks_row(size_t(n), max_blocks);
+                std::vector<long long> h_at(size_t(n) * 2u, 0);
+                for (int seg = 0; seg < n / 2; ++seg) {
+                    const auto h_s = quant_to_f16_exact(rand_f32(size_t(max_blocks - pfx_blocks) * size_t(kIdxDim), rng, -1.0f, 1.0f));
+                    sfx_bufs.push_back(make_pool_buf(h_s, f16));
+                    const void* pp = ((seg & 1) == 0) ? d_pa->ptr : d_pb->ptr;
+                    long long base_pos = (long long) (max_blocks - 3) * kIdxBlock + 2;
+                    if (seg == 0) base_pos = (long long) 50 * kIdxBlock;  // triggers full b0>=64 -INFINITY exit
+                    else if (seg == 1) base_pos = (long long) (pfx_blocks - 2) * kIdxBlock + 1;
+                    for (int j = 0; j < 2; ++j) {
+                        const int r = seg * 2 + j;
+                        pools[size_t(r)] = sfx_bufs.back()->ptr;
+                        pfx_pools[size_t(r)] = pp;
+                        h_at[size_t(2 * r)] = base_pos + j;
+                        h_at[size_t(2 * r + 1)] = base_pos + j;
+                        if (seg == 2 && j == 1) max_blocks_row[size_t(r)] = pfx_blocks - 5;
+                        else if (seg == 3 && j == 0) max_blocks_row[size_t(r)] = max_blocks - 9;
+                    }
+                }
+                Buffer d_at(h_at.size() * sizeof(long long));
+                d_at.put(h_at.data(), h_at.size() * sizeof(long long));
+                const auto h_ref = run_simt_ref(d_q, pools, pfx_pools, pfx_blocks_v, max_blocks_row,
+                                                d_at, n, score_stride, max_blocks, f16, /*any_pfx=*/true);
+                const size_t sc_elems = size_t(n) * size_t(score_stride);
+                const int dk_max = (is_a10 && f16) ? 2 : 1;
+                for (int dk = 0; dk < dk_max; ++dk) {
+                    Buffer d_got(sc_elems * sizeof(float));
+                    std::vector<float> sentinel(sc_elems, -999.0f);
+                    d_got.put(sentinel.data(), sc_elems * sizeof(float));
+                    const bool ok = md::qsa_score_seqs_r256_grouped_raw(
+                        d_q.as(), pools.data(), pfx_pools.data(), pfx_blocks_v.data(), max_blocks_row.data(),
+                        d_got.as(), score_stride, max_blocks, kIdxHeads, kIdxDim, kIdxBlock,
+                        d_at.as<long long>(), n, f16, s, /*allow_mpp=*/is_a10, /*dev_k=*/(dk != 0), false);
+                    if (!ok) {
+                        std::printf("FAIL score_grouped_2room launch f16=%d n=%d dk=%d\n", f16_i, n, dk);
+                        ++bad;
+                    } else {
+                        ck(g::stream_synchronize(s));
+                        char lbl[96];
+                        std::snprintf(lbl, sizeof lbl, "score_grouped_2room(f16=%d,n=%d,dk=%d)", f16_i, n, dk);
+                        bad += check_score_buf(d_got.read<float>(sc_elems), h_ref, n, score_stride, max_blocks, 1e-4f, lbl);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. 3-room interleaved (A,B,C) + non-CoW same-pool group (D) + solo CoW (E) + solo non-CoW (F)
+    //    with partial tail CTAs, odd stride, at -INFINITY masking, and max_blocks_row truncation.
+    {
+        const int n = 16;
+        const int pb_ab = 133;
+        const int pb_c = 141;
+        const int max_blocks = 177;
+        const int score_stride = 179;
+        for (int f16_i = 0; f16_i < 2; ++f16_i) {
+            const bool f16 = (f16_i != 0);
+            const auto h_q = quant_to_f16_exact(rand_f32(size_t(n) * size_t(kIdxHeads) * size_t(kIdxDim), rng, -1.0f, 1.0f));
+            Buffer d_q(h_q);
+            auto d_pa = make_pool_buf(quant_to_f16_exact(rand_f32(size_t(pb_ab) * size_t(kIdxDim), rng, -1.0f, 1.0f)), f16);
+            auto d_pb = make_pool_buf(quant_to_f16_exact(rand_f32(size_t(pb_ab) * size_t(kIdxDim), rng, -1.0f, 1.0f)), f16);
+            auto d_pc = make_pool_buf(quant_to_f16_exact(rand_f32(size_t(pb_c) * size_t(kIdxDim), rng, -1.0f, 1.0f)), f16);
+            auto d_pe = make_pool_buf(quant_to_f16_exact(rand_f32(size_t(pb_ab) * size_t(kIdxDim), rng, -1.0f, 1.0f)), f16);
+            auto d_pool_d = make_pool_buf(quant_to_f16_exact(rand_f32(size_t(max_blocks) * size_t(kIdxDim), rng, -1.0f, 1.0f)), f16);
+            auto d_pool_f = make_pool_buf(quant_to_f16_exact(rand_f32(size_t(max_blocks) * size_t(kIdxDim), rng, -1.0f, 1.0f)), f16);
+            auto make_sfx = [&](int pb) {
+                return make_pool_buf(quant_to_f16_exact(rand_f32(size_t(max_blocks - pb) * size_t(kIdxDim), rng, -1.0f, 1.0f)), f16);
+            };
+            auto sa0 = make_sfx(pb_ab), sa1 = make_sfx(pb_ab);
+            auto sb0 = make_sfx(pb_ab), sb1 = make_sfx(pb_ab);
+            auto sc0 = make_sfx(pb_c),  sc1 = make_sfx(pb_c);
+            auto se0 = make_sfx(pb_ab);
+
+            const void* pools[n] = {
+                sa0->ptr, sa0->ptr, sb0->ptr, sb0->ptr, sc0->ptr, sc0->ptr, d_pool_d->ptr, d_pool_d->ptr,
+                sa1->ptr, sa1->ptr, se0->ptr, d_pool_f->ptr, sb1->ptr, sb1->ptr, sc1->ptr, d_pool_d->ptr
+            };
+            const void* pfx_pools_a[n] = {
+                d_pa->ptr, d_pa->ptr, d_pb->ptr, d_pb->ptr, d_pc->ptr, d_pc->ptr, nullptr, nullptr,
+                d_pa->ptr, d_pa->ptr, d_pe->ptr, nullptr, d_pb->ptr, d_pb->ptr, d_pc->ptr, nullptr
+            };
+            const int32_t pb_a[n] = {
+                pb_ab, pb_ab, pb_ab, pb_ab, pb_c, pb_c, 0, 0,
+                pb_ab, pb_ab, pb_ab, 0, pb_ab, pb_ab, pb_c, 0
+            };
+            std::vector<const void*> pools_v(pools, pools + n);
+            std::vector<const void*> pfx_pools_v(pfx_pools_a, pfx_pools_a + n);
+            std::vector<int32_t> pfx_blocks_v(pb_a, pb_a + n);
+            std::vector<int32_t> max_blocks_row(size_t(n), max_blocks);
+            std::vector<long long> h_at(size_t(n) * 2u, 0);
+            for (int r = 0; r < n; ++r) {
+                long long b_pos = (long long) (max_blocks - 4 + (r % 4)) * kIdxBlock + (r % kIdxBlock);
+                if (r == 0 || r == 14) b_pos = (long long) 40 * kIdxBlock;  // scalar -INFINITY tail exit
+                else if (r == 6) b_pos = (long long) 120 * kIdxBlock + 2;
+                h_at[size_t(2 * r)] = b_pos;
+                h_at[size_t(2 * r + 1)] = b_pos;
+            }
+            max_blocks_row[2] = pb_ab - 3;
+            max_blocks_row[9] = max_blocks - 7;
+            max_blocks_row[15] = 100;
+            Buffer d_at(h_at.size() * sizeof(long long));
+            d_at.put(h_at.data(), h_at.size() * sizeof(long long));
+
+            const auto h_ref = run_simt_ref(d_q, pools_v, pfx_pools_v, pfx_blocks_v, max_blocks_row,
+                                            d_at, n, score_stride, max_blocks, f16, /*any_pfx=*/true);
+            const size_t sc_elems = size_t(n) * size_t(score_stride);
+            const int dk_max = (is_a10 && f16) ? 2 : 1;
+            for (int dk = 0; dk < dk_max; ++dk) {
+                Buffer d_got(sc_elems * sizeof(float));
+                std::vector<float> sentinel(sc_elems, -999.0f);
+                d_got.put(sentinel.data(), sc_elems * sizeof(float));
+                const bool ok = md::qsa_score_seqs_r256_grouped_raw(
+                    d_q.as(), pools_v.data(), pfx_pools_v.data(), pfx_blocks_v.data(), max_blocks_row.data(),
+                    d_got.as(), score_stride, max_blocks, kIdxHeads, kIdxDim, kIdxBlock,
+                    d_at.as<long long>(), n, f16, s, /*allow_mpp=*/is_a10, /*dev_k=*/(dk != 0), false);
+                if (!ok) {
+                    std::printf("FAIL score_grouped_3room_mixed launch f16=%d dk=%d\n", f16_i, dk);
+                    ++bad;
+                } else {
+                    ck(g::stream_synchronize(s));
+                    char lbl[96];
+                    std::snprintf(lbl, sizeof lbl, "score_grouped_3room_mixed(f16=%d,dk=%d)", f16_i, dk);
+                    bad += check_score_buf(d_got.read<float>(sc_elems), h_ref, n, score_stride, max_blocks, 1e-4f, lbl);
+                }
+            }
+        }
+    }
+
+    // 4. Unaligned pointer fallback check inside grouped mode (f16, +8 B offset = half4-aligned, not 16 B-aligned).
+    {
+        const int n = 8;
+        const int pfx_blocks = 80;
+        const int max_blocks = 112;
+        const int score_stride = 112;
+        const auto h_q = quant_to_f16_exact(rand_f32(size_t(n) * size_t(kIdxHeads) * size_t(kIdxDim), rng, -1.0f, 1.0f));
+        Buffer d_q(h_q);
+
+        auto make_off8_f16 = [&](int blks) {
+            const size_t n_h = size_t(blks) * size_t(kIdxDim) + 4u;
+            std::vector<uint16_t> buf(n_h, 0u);
+            const auto src = f32_to_f16(quant_to_f16_exact(rand_f32(size_t(blks) * size_t(kIdxDim), rng, -1.0f, 1.0f)));
+            std::copy(src.begin(), src.end(), buf.begin() + 4u);
+            auto b = std::make_unique<Buffer>(n_h * sizeof(uint16_t));
+            b->put(buf.data(), n_h * sizeof(uint16_t));
+            return b;
+        };
+        auto d_pa_aligned = make_pool_buf(quant_to_f16_exact(rand_f32(size_t(pfx_blocks) * size_t(kIdxDim), rng, -1.0f, 1.0f)), true);
+        auto d_pb_raw = make_off8_f16(pfx_blocks);
+        const void* d_pb_unalign = static_cast<const uint8_t*>(d_pb_raw->ptr) + 8u;
+        auto d_sfx_aligned = make_pool_buf(quant_to_f16_exact(rand_f32(size_t(max_blocks - pfx_blocks) * size_t(kIdxDim), rng, -1.0f, 1.0f)), true);
+        auto d_sfx_raw = make_off8_f16(max_blocks - pfx_blocks);
+        const void* d_sfx_unalign = static_cast<const uint8_t*>(d_sfx_raw->ptr) + 8u;
+
+        // Rows {0,4,6} aligned room A; row 2 room A w/ unaligned sfx; rows {1,3,5,7} unaligned room B.
+        std::vector<const void*> pools = {
+            d_sfx_aligned->ptr, d_sfx_aligned->ptr, d_sfx_unalign, d_sfx_aligned->ptr,
+            d_sfx_aligned->ptr, d_sfx_aligned->ptr, d_sfx_aligned->ptr, d_sfx_aligned->ptr
+        };
+        std::vector<const void*> pfx_pools = {
+            d_pa_aligned->ptr, d_pb_unalign, d_pa_aligned->ptr, d_pb_unalign,
+            d_pa_aligned->ptr, d_pb_unalign, d_pa_aligned->ptr, d_pb_unalign
+        };
+        std::vector<int32_t> pfx_blocks_v(size_t(n), pfx_blocks);
+        std::vector<int32_t> max_blocks_row(size_t(n), max_blocks);
+        std::vector<long long> h_at(size_t(n) * 2u, (long long) max_blocks * kIdxBlock - 1);
+        Buffer d_at(h_at.size() * sizeof(long long));
+        d_at.put(h_at.data(), h_at.size() * sizeof(long long));
+
+        const auto h_ref = run_simt_ref(d_q, pools, pfx_pools, pfx_blocks_v, max_blocks_row,
+                                        d_at, n, score_stride, max_blocks, /*f16=*/true, /*any_pfx=*/true);
+        const size_t sc_elems = size_t(n) * size_t(score_stride);
+        Buffer d_got(sc_elems * sizeof(float));
+        std::vector<float> sentinel(sc_elems, -999.0f);
+        d_got.put(sentinel.data(), sc_elems * sizeof(float));
+        const bool ok = md::qsa_score_seqs_r256_grouped_raw(
+            d_q.as(), pools.data(), pfx_pools.data(), pfx_blocks_v.data(), max_blocks_row.data(),
+            d_got.as(), score_stride, max_blocks, kIdxHeads, kIdxDim, kIdxBlock,
+            d_at.as<long long>(), n, /*f16=*/true, s, /*allow_mpp=*/is_a10, /*dev_k=*/true, false);
+        if (!ok) {
+            std::printf("FAIL score_grouped_unaligned launch\n");
+            ++bad;
+        } else {
+            ck(g::stream_synchronize(s));
+            bad += check_score_buf(d_got.read<float>(sc_elems), h_ref, n, score_stride, max_blocks, 1e-4f,
+                                   "score_grouped_unaligned_fallback(f16)");
+        }
+    }
+
+    // 5. High room-count guard (> DescRing::kSlots / 2 == 64 unique rooms): must not deadlock, 0 dropped rows.
+    {
+        constexpr int kRooms = 70;
+        constexpr int n = kRooms * 2;
+        const int pfx_blocks = 16;
+        const int max_blocks = 24;
+        const int score_stride = 24;
+        const auto h_q = quant_to_f16_exact(rand_f32(size_t(n) * size_t(kIdxHeads) * size_t(kIdxDim), rng, -1.0f, 1.0f));
+        Buffer d_q(h_q);
+        std::vector<std::unique_ptr<Buffer>> room_pfx;
+        room_pfx.reserve(kRooms);
+        for (int rm = 0; rm < kRooms; ++rm) {
+            room_pfx.push_back(make_pool_buf(quant_to_f16_exact(rand_f32(size_t(pfx_blocks) * size_t(kIdxDim), rng, -1.0f, 1.0f)), true));
+        }
+        auto d_sfx = make_pool_buf(quant_to_f16_exact(rand_f32(size_t(max_blocks - pfx_blocks) * size_t(kIdxDim), rng, -1.0f, 1.0f)), true);
+        std::vector<int32_t> pfx_blocks_v(size_t(n), pfx_blocks);
+        std::vector<int32_t> max_blocks_row(size_t(n), max_blocks);
+        std::vector<long long> h_at(size_t(n) * 2u, (long long) max_blocks * kIdxBlock - 1);
+        Buffer d_at(h_at.size() * sizeof(long long));
+        d_at.put(h_at.data(), h_at.size() * sizeof(long long));
+
+        for (int inter = 0; inter < 2; ++inter) {
+            std::vector<const void*> pools(size_t(n), d_sfx->ptr);
+            std::vector<const void*> pfx_pools(size_t(n), nullptr);
+            for (int r = 0; r < n; ++r) {
+                const int rm = inter ? (r % kRooms) : (r / 2);
+                pfx_pools[size_t(r)] = room_pfx[size_t(rm)]->ptr;
+            }
+            const auto h_ref = run_simt_ref(d_q, pools, pfx_pools, pfx_blocks_v, max_blocks_row,
+                                            d_at, n, score_stride, max_blocks, /*f16=*/true, /*any_pfx=*/true);
+            const size_t sc_elems = size_t(n) * size_t(score_stride);
+            Buffer d_got(sc_elems * sizeof(float));
+            std::vector<float> sentinel(sc_elems, -999.0f);
+            d_got.put(sentinel.data(), sc_elems * sizeof(float));
+            const bool ok = md::qsa_score_seqs_r256_grouped_raw(
+                d_q.as(), pools.data(), pfx_pools.data(), pfx_blocks_v.data(), max_blocks_row.data(),
+                d_got.as(), score_stride, max_blocks, kIdxHeads, kIdxDim, kIdxBlock,
+                d_at.as<long long>(), n, /*f16=*/true, s, /*allow_mpp=*/is_a10, /*dev_k=*/true, false);
+            if (!ok) {
+                std::printf("FAIL score_grouped_70rooms launch inter=%d\n", inter);
+                ++bad;
+            } else {
+                ck(g::stream_synchronize(s));
+                bad += check_score_buf(d_got.read<float>(sc_elems), h_ref, n, score_stride, max_blocks, 1e-4f,
+                                       inter ? "score_grouped_70rooms_inter" : "score_grouped_70rooms_contig");
+            }
+        }
+    }
+
+    // 6. Extended edge cases:
+    //    (a) TM=32 with has_row_map==1 (rows=64 interleaved 2-room, 32 rows/room, pfx=260, max=272, f32 & f16 dev_k=1)
+    //    (b) n>32 (rows=48) interleaved 3-room (3 plans in [2,64]) taking grouped MPP path
+    //    (c) 4 B-aligned (non-16 B) score pointer (+1 float offset)
+    //    (d) max_blocks_row[r] == 0
+    //    (e) pb > 0 && max_blocks > pb && pools[r] == nullptr (pure-prefix row mixed in CoW room, nv <= pb)
+    //    (f) pb > max_blocks
+    {
+        // (a) TM=32 + has_row_map==1
+        const int n = 64;
+        const int pfx_blocks = 260;
+        const int max_blocks = 272;
+        const int score_stride = 272;
+        for (int f16_i = 0; f16_i < 2; ++f16_i) {
+            const bool f16 = (f16_i != 0);
+            const auto h_q = quant_to_f16_exact(rand_f32(size_t(n) * size_t(kIdxHeads) * size_t(kIdxDim), rng, -1.0f, 1.0f));
+            Buffer d_q(h_q);
+            auto d_pa = make_pool_buf(quant_to_f16_exact(rand_f32(size_t(pfx_blocks) * size_t(kIdxDim), rng, -1.0f, 1.0f)), f16);
+            auto d_pb = make_pool_buf(quant_to_f16_exact(rand_f32(size_t(pfx_blocks) * size_t(kIdxDim), rng, -1.0f, 1.0f)), f16);
+            auto d_sfx = make_pool_buf(quant_to_f16_exact(rand_f32(size_t(max_blocks - pfx_blocks) * size_t(kIdxDim), rng, -1.0f, 1.0f)), f16);
+            std::vector<const void*> pools(size_t(n), d_sfx->ptr);
+            std::vector<const void*> pfx_pools(size_t(n), nullptr);
+            std::vector<int32_t> pfx_blocks_v(size_t(n), pfx_blocks);
+            std::vector<int32_t> max_blocks_row(size_t(n), max_blocks);
+            std::vector<long long> h_at(size_t(n) * 2u, (long long) max_blocks * kIdxBlock - 1);
+            for (int r = 0; r < n; ++r) {
+                pfx_pools[size_t(r)] = (((r / 2) & 1) == 0) ? d_pa->ptr : d_pb->ptr;
+                // Trigger TM=32 early-exit on row 0..31 and row 0/1 max_blocks_row==0.
+                if (r == 0 || r == 1) max_blocks_row[size_t(r)] = 0;
+                else if (r == 4 || r == 5) {
+                    // Pure-prefix row mixed into CoW room A (pools[r] == nullptr, nv <= pb).
+                    pools[size_t(r)] = nullptr;
+                    h_at[size_t(2 * r)] = (long long) (pfx_blocks - 2) * kIdxBlock;
+                    h_at[size_t(2 * r + 1)] = (long long) (pfx_blocks - 2) * kIdxBlock;
+                }
+            }
+            Buffer d_at(h_at.size() * sizeof(long long));
+            d_at.put(h_at.data(), h_at.size() * sizeof(long long));
+            const auto h_ref = run_simt_ref(d_q, pools, pfx_pools, pfx_blocks_v, max_blocks_row,
+                                            d_at, n, score_stride, max_blocks, f16, /*any_pfx=*/true);
+            const size_t sc_elems = size_t(n) * size_t(score_stride);
+            // Offset score by +1 float (4 B-aligned, non-16 B-aligned).
+            Buffer d_got_raw((sc_elems + 1u) * sizeof(float));
+            std::vector<float> sentinel(sc_elems + 1u, -999.0f);
+            d_got_raw.put(sentinel.data(), (sc_elems + 1u) * sizeof(float));
+            float* d_got_p = d_got_raw.as() + 1;
+            const bool ok = md::qsa_score_seqs_r256_grouped_raw(
+                d_q.as(), pools.data(), pfx_pools.data(), pfx_blocks_v.data(), max_blocks_row.data(),
+                d_got_p, score_stride, max_blocks, kIdxHeads, kIdxDim, kIdxBlock,
+                d_at.as<long long>(), n, f16, s, /*allow_mpp=*/is_a10, /*dev_k=*/f16, false);
+            if (!ok) {
+                std::printf("FAIL score_grouped_tm32_edges launch f16=%d\n", f16_i);
+                ++bad;
+            } else {
+                ck(g::stream_synchronize(s));
+                const auto got_all = d_got_raw.read<float>(sc_elems + 1u);
+                std::vector<float> got(got_all.begin() + 1, got_all.end());
+                char lbl[96];
+                std::snprintf(lbl, sizeof lbl, "score_grouped_tm32_edges(f16=%d)", f16_i);
+                bad += check_score_buf(got, h_ref, n, score_stride, max_blocks, 1e-4f, lbl);
+            }
+        }
+
+        // (b) n=48 (>32) interleaved 3-room + (c) non-16B score + (d) max_blocks_row==0 + (f) pb > max_blocks
+        {
+            const int n48 = 48;
+            const int pb48 = 128;
+            const int mb48 = 148;
+            const int st48 = 148;
+            const auto h_q = quant_to_f16_exact(rand_f32(size_t(n48) * size_t(kIdxHeads) * size_t(kIdxDim), rng, -1.0f, 1.0f));
+            Buffer d_q(h_q);
+            auto d_pa = make_pool_buf(quant_to_f16_exact(rand_f32(size_t(pb48) * size_t(kIdxDim), rng, -1.0f, 1.0f)), true);
+            auto d_pb = make_pool_buf(quant_to_f16_exact(rand_f32(size_t(pb48) * size_t(kIdxDim), rng, -1.0f, 1.0f)), true);
+            auto d_pc = make_pool_buf(quant_to_f16_exact(rand_f32(size_t(pb48) * size_t(kIdxDim), rng, -1.0f, 1.0f)), true);
+            auto d_sfx = make_pool_buf(quant_to_f16_exact(rand_f32(size_t(mb48 - pb48) * size_t(kIdxDim), rng, -1.0f, 1.0f)), true);
+            std::vector<const void*> pools(size_t(n48), d_sfx->ptr);
+            std::vector<const void*> pfx_pools(size_t(n48), nullptr);
+            std::vector<int32_t> pfx_blocks_v(size_t(n48), pb48);
+            std::vector<int32_t> max_blocks_row(size_t(n48), mb48);
+            std::vector<long long> h_at(size_t(n48) * 2u, (long long) mb48 * kIdxBlock - 1);
+            for (int r = 0; r < n48; ++r) {
+                const int rm = (r / 2) % 3;
+                pfx_pools[size_t(r)] = (rm == 0) ? d_pa->ptr : ((rm == 1) ? d_pb->ptr : d_pc->ptr);
+            }
+            max_blocks_row[7] = 0;
+            max_blocks_row[25] = 0;
+            pools[12] = nullptr;
+            h_at[24] = (long long) (pb48 - 1) * kIdxBlock - 1;
+            h_at[25] = h_at[24];
+            Buffer d_at(h_at.size() * sizeof(long long));
+            d_at.put(h_at.data(), h_at.size() * sizeof(long long));
+            const auto h_ref = run_simt_ref(d_q, pools, pfx_pools, pfx_blocks_v, max_blocks_row,
+                                            d_at, n48, st48, mb48, /*f16=*/true, /*any_pfx=*/true);
+            const size_t sc_elems = size_t(n48) * size_t(st48);
+            Buffer d_got(sc_elems * sizeof(float));
+            std::vector<float> sentinel(sc_elems, -999.0f);
+            d_got.put(sentinel.data(), sc_elems * sizeof(float));
+            const bool ok = md::qsa_score_seqs_r256_grouped_raw(
+                d_q.as(), pools.data(), pfx_pools.data(), pfx_blocks_v.data(), max_blocks_row.data(),
+                d_got.as(), st48, mb48, kIdxHeads, kIdxDim, kIdxBlock,
+                d_at.as<long long>(), n48, /*f16=*/true, s, /*allow_mpp=*/is_a10, /*dev_k=*/true, false);
+            if (!ok) {
+                std::printf("FAIL score_grouped_n48_3room launch\n");
+                ++bad;
+            } else {
+                ck(g::stream_synchronize(s));
+                bad += check_score_buf(d_got.read<float>(sc_elems), h_ref, n48, st48, mb48, 1e-4f,
+                                       "score_grouped_n48_3room(f16)");
+            }
+        }
+
+        // (f) pb > max_blocks + contiguous pb==0 multi-room fast-path check
+        {
+            const int nf = 8;
+            const int pbf = 100;
+            const int mbf = 80;
+            const int stf = 80;
+            const auto h_q = quant_to_f16_exact(rand_f32(size_t(nf) * size_t(kIdxHeads) * size_t(kIdxDim), rng, -1.0f, 1.0f));
+            Buffer d_q(h_q);
+            auto d_pa = make_pool_buf(quant_to_f16_exact(rand_f32(size_t(pbf) * size_t(kIdxDim), rng, -1.0f, 1.0f)), true);
+            auto d_pb = make_pool_buf(quant_to_f16_exact(rand_f32(size_t(pbf) * size_t(kIdxDim), rng, -1.0f, 1.0f)), true);
+            std::vector<const void*> pools(size_t(nf), nullptr);
+            std::vector<const void*> pfx_pools(size_t(nf), nullptr);
+            std::vector<int32_t> pfx_blocks_v(size_t(nf), pbf);
+            std::vector<int32_t> max_blocks_row(size_t(nf), mbf);
+            std::vector<long long> h_at(size_t(nf) * 2u, (long long) mbf * kIdxBlock - 1);
+            for (int r = 0; r < nf; ++r) {
+                pfx_pools[size_t(r)] = (((r / 2) & 1) == 0) ? d_pa->ptr : d_pb->ptr;
+            }
+            Buffer d_at(h_at.size() * sizeof(long long));
+            d_at.put(h_at.data(), h_at.size() * sizeof(long long));
+            const auto h_ref = run_simt_ref(d_q, pools, pfx_pools, pfx_blocks_v, max_blocks_row,
+                                            d_at, nf, stf, mbf, /*f16=*/true, /*any_pfx=*/true);
+            const size_t sc_elems = size_t(nf) * size_t(stf);
+            Buffer d_got(sc_elems * sizeof(float));
+            std::vector<float> sentinel(sc_elems, -999.0f);
+            d_got.put(sentinel.data(), sc_elems * sizeof(float));
+            const bool ok = md::qsa_score_seqs_r256_grouped_raw(
+                d_q.as(), pools.data(), pfx_pools.data(), pfx_blocks_v.data(), max_blocks_row.data(),
+                d_got.as(), stf, mbf, kIdxHeads, kIdxDim, kIdxBlock,
+                d_at.as<long long>(), nf, /*f16=*/true, s, /*allow_mpp=*/is_a10, /*dev_k=*/true, false);
+            if (!ok) {
+                std::printf("FAIL score_grouped_pb_gt_max launch\n");
+                ++bad;
+            } else {
+                ck(g::stream_synchronize(s));
+                bad += check_score_buf(d_got.read<float>(sc_elems), h_ref, nf, stf, mbf, 1e-4f,
+                                       "score_grouped_pb_gt_max(f16)");
+            }
+
+            // Contiguous pb==0 multi-room [A,A,A,A,B,B,B,B] -> prefer_contig_sfx fast path.
+            std::vector<const void*> pb0_pools(size_t(nf), nullptr);
+            std::vector<int32_t> pb0_blks(size_t(nf), 0);
+            for (int r = 0; r < nf; ++r) pb0_pools[size_t(r)] = (r < 4) ? d_pa->ptr : d_pb->ptr;
+            const auto h_ref0 = run_simt_ref(d_q, pb0_pools, pfx_pools, pb0_blks, max_blocks_row,
+                                             d_at, nf, stf, mbf, /*f16=*/true, /*any_pfx=*/false);
+            d_got.put(sentinel.data(), sc_elems * sizeof(float));
+            const bool ok0 = md::qsa_score_seqs_r256_grouped_raw(
+                d_q.as(), pb0_pools.data(), nullptr, nullptr, max_blocks_row.data(),
+                d_got.as(), stf, mbf, kIdxHeads, kIdxDim, kIdxBlock,
+                d_at.as<long long>(), nf, /*f16=*/true, s, /*allow_mpp=*/is_a10, /*dev_k=*/true, false);
+            if (!ok0) {
+                std::printf("FAIL score_grouped_pb0_contig launch\n");
+                ++bad;
+            } else {
+                ck(g::stream_synchronize(s));
+                bad += check_score_buf(d_got.read<float>(sc_elems), h_ref0, nf, stf, mbf, 1e-4f,
+                                       "score_grouped_pb0_contig(f16)");
+            }
+        }
+    }
+
+    return bad;
+}
+
 }  // namespace
 
 int main() {
@@ -1123,6 +1651,7 @@ int main() {
     bad += test_default_off_and_policy_gates(s);
     bad += test_pipeline_compile(is_a10);
     bad += test_score_parity(s, is_a10);
+    bad += test_grouped_policy_and_parity(s, is_a10);
     bad += test_topk_parity(s);
     bad += test_kv_store_parity(s);
     bad += test_idx_store_pool_parity(s);
