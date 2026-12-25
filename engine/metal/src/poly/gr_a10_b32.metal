@@ -7,6 +7,10 @@
 //   - poly_a10_gr_b32_up_reduce_sk8_k8: prologue-fused 8-way balanced reduction + SiLU into
 //     16 KiB s_lo + TM=32 (acc0+acc1 sharing one w_up load) + 4-stream gated mean -> FP32 out_mixed
 //     (+ optional clamped FP16 out_xh) + inline tg.x==0 8-way inject reduction -> out_inj (24 KiB TGSM)
+//   - poly_a10_gr_b32_down_sk8_devlo_k8 (opt-in STRATA_METAL_GR_A10_B32_DEVLO=1): same SK=8 down GEMM
+//     plus self-resetting last-TG epilogue writing clamped SiLU FP16 lo_h (and out_inj) once per tile
+//   - poly_a10_gr_b32_up_devlo_16_k2_k8 (opt-in STRATA_METAL_GR_A10_B32_DEVLO=1): reads device lo_h
+//     directly (0 down_part read, 0 s_lo TGSM, 8 KiB gate TGSM) -> FP32 out_mixed (+ optional out_xh)
 #include <metal_stdlib>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
@@ -59,6 +63,38 @@ struct GrB32UpReduceSk8Args {
     int rows;
 };
 static_assert(sizeof(GrB32UpReduceSk8Args) == 72, "GrB32UpReduceSk8Args size mismatch");
+
+struct GrB32DownSk8DevloArgs {
+    device const uchar* w_down;
+    device const uchar* w_inj;
+    device half* xn_h;
+    coherent(device) device float* down_part;   // [8, rows, hc_lr] + optional [8, rows, hc]
+    device half* lo_h;                          // [rows, hc_lr]
+    device atomic_uint* tile_done;              // [2 * 17 * 32], 128 B stride, self-resetting
+    device float* out_inj;                      // [rows, hc], nullable
+    ulong row_bytes;
+    int hc_dim;
+    int hc_lr;
+    int hc;
+    int rows;
+    int has_inj;
+    int pad;
+};
+static_assert(sizeof(GrB32DownSk8DevloArgs) == 88, "GrB32DownSk8DevloArgs size mismatch");
+
+struct GrB32UpDevloArgs {
+    device const uchar* w_up;
+    device half* lo_h;  // strictly read-only (non-const only for tensor<device half, ...> ctor; host binds const void* + Access::R)
+    device const half* xn_h;
+    device float* out_mixed;
+    device half* out_xh;
+    ulong row_bytes;
+    int n_embd;
+    int hc_lr;
+    int hc;
+    int rows;
+};
+static_assert(sizeof(GrB32UpDevloArgs) == 64, "GrB32UpDevloArgs size mismatch");
 
 union GrB32DownRedTgsm {
     float f[4][256];
@@ -153,25 +189,26 @@ kernel decltype(poly_a10_gr_b32_norm_write_h<true>) poly_a10_gr_b32_norm_write_h
 // ---- Kernel 2: Atomic-Free Split-K (SK=8) TM=32 TileQ8_0_K8 GR Down + Inject ----
 // acc0 + acc1 share one rw decode per K-step; requires hc_dim % 2048 == 0.
 // Grid: {hc_lr/16 + has_inj, 8, ceil(rows / 32)}, Threads: 128 (K_SG=4).
-kernel void poly_a10_gr_b32_down_sk8_k8(constant GrB32DownSk8Args& a [[buffer(0)]],
-                                        uint3 tg [[threadgroup_position_in_grid]],
-                                        ushort sg [[simdgroup_index_in_threadgroup]],
-                                        ushort lane [[thread_index_in_simdgroup]]) {
+template <typename DownPartPtr, typename DownPart4Ptr>
+static inline bool gr_b32_down_sk8_body(device const uchar* w_down,
+                                        device const uchar* w_inj,
+                                        device half* xn_h,
+                                        DownPartPtr down_part,
+                                        ulong row_bytes,
+                                        int hc_dim, int hc_lr, int hc,
+                                        int rows, int has_inj,
+                                        uint3 tg, ushort sg, ushort lane,
+                                        threadgroup GrB32DownRedTgsm& red) {
     constexpr int K_SG = 4;
-    const int hc_lr = a.hc_lr;
     const int lr_tiles = hc_lr >> 4;
     const bool is_inj = (int(tg.x) >= lr_tiles);
-    if (is_inj && (a.has_inj == 0 || int(tg.x) > lr_tiles)) return;
+    if (is_inj && (has_inj == 0 || int(tg.x) > lr_tiles)) return false;
 
     const int r0 = int(tg.z) * 32;
-    const int rows_rem = a.rows - r0;
-    if (rows_rem <= 0) return;
+    const int rows_rem = rows - r0;
+    if (rows_rem <= 0) return false;
     const int rows0 = min(16, rows_rem);
     const int rows1 = max(0, min(16, rows_rem - 16));
-
-    const int hc_dim = a.hc_dim;
-    const int hc = a.hc;
-    const ulong row_bytes = a.row_bytes;
 
     const int split_id = int(tg.y) * K_SG + int(sg);
     const int pairs_per_split = hc_dim >> 11;
@@ -179,17 +216,17 @@ kernel void poly_a10_gr_b32_down_sk8_k8(constant GrB32DownSk8Args& a [[buffer(0)
     const int p_end = p_start + pairs_per_split;
 
     device const uchar* w_base = is_inj
-                                     ? ((a.w_inj != nullptr) ? a.w_inj : (a.w_down + ulong(hc_lr) * row_bytes))
-                                     : a.w_down;
+                                     ? ((w_inj != nullptr) ? w_inj : (w_down + ulong(hc_lr) * row_bytes))
+                                     : w_down;
     const int n0 = is_inj ? 0 : (int(tg.x) * 16);
 
     constexpr auto desc = matmul2d_descriptor(16, 16, 32, false, true, false,
                                               matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroup> op;
     tensor<device half, dextents<int32_t, 2>, tensor_inline> tX0(
-        a.xn_h + ulong(r0) * ulong(hc_dim), dextents<int32_t, 2>(hc_dim, rows0));
+        xn_h + ulong(r0) * ulong(hc_dim), dextents<int32_t, 2>(hc_dim, rows0));
     tensor<device half, dextents<int32_t, 2>, tensor_inline> tX1(
-        a.xn_h + ulong(r0 + (rows1 > 0 ? 16 : 0)) * ulong(hc_dim),
+        xn_h + ulong(r0 + (rows1 > 0 ? 16 : 0)) * ulong(hc_dim),
         dextents<int32_t, 2>(hc_dim, max(1, rows1)));
     auto rw = op.template get_right_input_cooperative_tensor<half, half, float>();
     auto mA0_ref = tX0.slice(0, 0);
@@ -363,12 +400,11 @@ kernel void poly_a10_gr_b32_down_sk8_k8(constant GrB32DownSk8Args& a [[buffer(0)
         }
     }
 
-    threadgroup GrB32DownRedTgsm red;
     tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tRed(
         red.f[sg], dextents<int32_t, 2>(16, 16));
     const int tid = int(sg) * 32 + int(lane);
-    const ulong split_lo_floats = ulong(a.rows) * ulong(hc_lr);
-    const ulong tot_inj_all = ulong(a.rows) * ulong(hc);
+    const ulong split_lo_floats = ulong(rows) * ulong(hc_lr);
+    const ulong tot_inj_all = ulong(rows) * ulong(hc);
 
     acc0.store(tRed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -377,9 +413,9 @@ kernel void poly_a10_gr_b32_down_sk8_k8(constant GrB32DownSk8Args& a [[buffer(0)
             const int r = tid >> 2;
             const int f4 = tid & 3;
             const float4 part4 = (red.f4[0][tid] + red.f4[1][tid]) + (red.f4[2][tid] + red.f4[3][tid]);
-            const ulong dst_f4 =
-                (ulong(tg.y) * split_lo_floats + ulong(r0 + r) * ulong(hc_lr) + ulong(n0)) >> 2ul;
-            reinterpret_cast<device float4*>(a.down_part)[dst_f4 + ulong(f4)] = part4;
+            const ulong dst_off =
+                ulong(tg.y) * split_lo_floats + ulong(r0 + r) * ulong(hc_lr) + ulong(n0) + ulong(f4) * 4ul;
+            *reinterpret_cast<DownPart4Ptr>(down_part + dst_off) = part4;
         }
     } else {
         if (tid < rows0 * hc) {
@@ -388,7 +424,7 @@ kernel void poly_a10_gr_b32_down_sk8_k8(constant GrB32DownSk8Args& a [[buffer(0)
             const int it = r * 16 + h;
             const float part_v = (red.f[0][it] + red.f[1][it]) + (red.f[2][it] + red.f[3][it]);
             const ulong inj_base = 8ul * split_lo_floats + ulong(tg.y) * tot_inj_all;
-            a.down_part[inj_base + ulong(r0 + r) * ulong(hc) + ulong(h)] = part_v;
+            down_part[inj_base + ulong(r0 + r) * ulong(hc) + ulong(h)] = part_v;
         }
     }
     if (rows1 > 0) {
@@ -400,9 +436,9 @@ kernel void poly_a10_gr_b32_down_sk8_k8(constant GrB32DownSk8Args& a [[buffer(0)
                 const int r = tid >> 2;
                 const int f4 = tid & 3;
                 const float4 part4 = (red.f4[0][tid] + red.f4[1][tid]) + (red.f4[2][tid] + red.f4[3][tid]);
-                const ulong dst_f4 =
-                    (ulong(tg.y) * split_lo_floats + ulong(r0 + 16 + r) * ulong(hc_lr) + ulong(n0)) >> 2ul;
-                reinterpret_cast<device float4*>(a.down_part)[dst_f4 + ulong(f4)] = part4;
+                const ulong dst_off =
+                    ulong(tg.y) * split_lo_floats + ulong(r0 + 16 + r) * ulong(hc_lr) + ulong(n0) + ulong(f4) * 4ul;
+                *reinterpret_cast<DownPart4Ptr>(down_part + dst_off) = part4;
             }
         } else {
             if (tid < rows1 * hc) {
@@ -411,9 +447,103 @@ kernel void poly_a10_gr_b32_down_sk8_k8(constant GrB32DownSk8Args& a [[buffer(0)
                 const int it = r * 16 + h;
                 const float part_v = (red.f[0][it] + red.f[1][it]) + (red.f[2][it] + red.f[3][it]);
                 const ulong inj_base = 8ul * split_lo_floats + ulong(tg.y) * tot_inj_all;
-                a.down_part[inj_base + ulong(r0 + 16 + r) * ulong(hc) + ulong(h)] = part_v;
+                down_part[inj_base + ulong(r0 + 16 + r) * ulong(hc) + ulong(h)] = part_v;
             }
         }
+    }
+    return true;
+}
+
+kernel void poly_a10_gr_b32_down_sk8_k8(constant GrB32DownSk8Args& a [[buffer(0)]],
+                                        uint3 tg [[threadgroup_position_in_grid]],
+                                        ushort sg [[simdgroup_index_in_threadgroup]],
+                                        ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup GrB32DownRedTgsm red;
+    (void) gr_b32_down_sk8_body<device float*, device float4*>(
+        a.w_down, a.w_inj, a.xn_h, a.down_part,
+        a.row_bytes, a.hc_dim, a.hc_lr, a.hc, a.rows, a.has_inj,
+        tg, sg, lane, red);
+}
+
+// ---- Kernel 2b: Opt-in SK=8 GR Down + Self-Resetting Last-TG lo_h / out_inj Epilogue ----
+// Reuses the exact down_sk8_k8 matmul/partial-write body. The unique 8th arriving TG for each
+// (tg.x, tg.z) reduces down_part[0..7] once in balanced order into FP16 lo_h (or FP32 out_inj)
+// and resets tile_done[tile_id * 32u] to 0.
+// Grid: {hc_lr/16 + has_inj, 8, ceil(rows / 32)}, Threads: 128 (K_SG=4).
+kernel void poly_a10_gr_b32_down_sk8_devlo_k8(constant GrB32DownSk8DevloArgs& a [[buffer(0)]],
+                                              uint3 tg [[threadgroup_position_in_grid]],
+                                              ushort sg [[simdgroup_index_in_threadgroup]],
+                                              ushort lane [[thread_index_in_simdgroup]]) {
+    if (tg.x >= 17u || tg.z >= 2u || a.rows < 1 || a.rows > 64 ||
+        a.hc != 4 || a.hc_lr != 256 || a.hc_dim <= 0 || (a.hc_dim % 2048) != 0) {
+        return;
+    }
+    threadgroup GrB32DownRedTgsm red;
+    threadgroup uint s_is_last;
+    const bool ran = gr_b32_down_sk8_body<
+        coherent(device) device float*, coherent(device) device float4*>(
+        a.w_down, a.w_inj, a.xn_h, a.down_part,
+        a.row_bytes, a.hc_dim, a.hc_lr, a.hc, a.rows, a.has_inj,
+        tg, sg, lane, red);
+    if (!ran) return;
+
+    const int tid = int(sg) * 32 + int(lane);
+    const uint tile_id = uint(tg.z) * 17u + uint(tg.x);
+    const uint tile_slot = tile_id * 32u;  // 128 B Apple Silicon cache-line stride per tile
+    threadgroup_barrier(mem_flags::mem_device);
+    if (tid == 0) {
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+        s_is_last = (atomic_fetch_add_explicit(&a.tile_done[tile_slot], 1u, memory_order_relaxed) == 7u)
+                    ? 1u : 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (s_is_last == 0u) return;
+    if (tid == 0) {
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+
+    const int r0 = int(tg.z) * 32;
+    const int rows_t = min(32, a.rows - r0);
+    const int hc_lr = a.hc_lr;
+    const int hc = a.hc;
+    const bool is_inj = (int(tg.x) >= (hc_lr >> 4));
+    const ulong split_lo_floats = ulong(a.rows) * ulong(hc_lr);
+
+    if (!is_inj) {
+        if (tid < rows_t * 4) {
+            const int r = tid >> 2;
+            const int f4 = tid & 3;
+            const int n0 = int(tg.x) * 16;
+            const ulong split_lo_f4 = split_lo_floats >> 2ul;
+            const ulong u_f4 = ((ulong(r0 + r) * ulong(hc_lr) + ulong(n0)) >> 2ul) + ulong(f4);
+            coherent(device) device const float4* part_lo4 =
+                reinterpret_cast<coherent(device) device const float4*>(a.down_part);
+            const float4 s0 = (part_lo4[u_f4] + part_lo4[split_lo_f4 + u_f4]) +
+                              (part_lo4[2ul * split_lo_f4 + u_f4] + part_lo4[3ul * split_lo_f4 + u_f4]);
+            const float4 s1 = (part_lo4[4ul * split_lo_f4 + u_f4] + part_lo4[5ul * split_lo_f4 + u_f4]) +
+                              (part_lo4[6ul * split_lo_f4 + u_f4] + part_lo4[7ul * split_lo_f4 + u_f4]);
+            const float4 v4 = (s0 + s1) * 0.25f;
+            const float4 silu4 = v4 * gr_b32_fast_sig4(v4);
+            reinterpret_cast<device half4*>(a.lo_h)[u_f4] =
+                half4(clamp(silu4, float4(-65504.0f), float4(65504.0f)));
+        }
+    } else if (a.out_inj != nullptr) {
+        if (tid < rows_t * hc) {
+            const ulong tot_inj_all = ulong(a.rows) * ulong(hc);
+            coherent(device) device const float* part_inj = a.down_part + 8ul * split_lo_floats;
+            const ulong u_off = ulong(r0) * ulong(hc) + ulong(tid);
+            const float s0 = (part_inj[u_off] + part_inj[tot_inj_all + u_off]) +
+                             (part_inj[2ul * tot_inj_all + u_off] + part_inj[3ul * tot_inj_all + u_off]);
+            const float s1 = (part_inj[4ul * tot_inj_all + u_off] + part_inj[5ul * tot_inj_all + u_off]) +
+                             (part_inj[6ul * tot_inj_all + u_off] + part_inj[7ul * tot_inj_all + u_off]);
+            a.out_inj[u_off] = s0 + s1;
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        atomic_store_explicit(&a.tile_done[tile_slot], 0u, memory_order_relaxed);
     }
 }
 
@@ -561,6 +691,188 @@ kernel void poly_a10_gr_b32_up_reduce_sk8_k8(constant GrB32UpReduceSk8Args& a [[
         GR_B32_UP_STEP(u0_1.x, u0_1.y, u1_1.x, u1_1.y, d0_h4.z, d1_h4.z, 64)
         GR_B32_UP_STEP(u0_1.z, u0_1.w, u1_1.z, u1_1.w, d0_h4.w, d1_h4.w, 96)
 #undef GR_B32_UP_STEP
+    } else {
+        const int b_start = ks * 4;
+        const int b_end = b_start + 4;
+        for (int blk = b_start; blk < b_end; ++blk) {
+            const uint p = uint(blk & 7) >> 1u;
+            const uint odd = uint(blk) & 1u;
+#pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < half_cap; i += 4) {
+                const auto ix = rw.get_multidimensional_index(i);
+                const int n_col = c0 + int(ix[1]);
+                half4 w0 = half4(0.0h), w1 = half4(0.0h);
+                if (n_col < n_embd) {
+                    device const uint4* tile = reinterpret_cast<device const uint4*>(
+                        w_stream + ulong(n_col) * row_bytes);
+                    const uint q = uint(ix[0]) >> 2u;
+                    const uint4 u = tile[4u * p + q];
+                    const half d = reinterpret_cast<device const half*>(tile + 16)[blk];
+                    w0 = half4(as_type<char4>(odd ? u.z : u.x)) * d;
+                    w1 = half4(as_type<char4>(odd ? u.w : u.y)) * d;
+                }
+                rw[i] = w0.x; rw[i + 1] = w0.y; rw[i + 2] = w0.z; rw[i + 3] = w0.w;
+                const uint16_t j2 = i + half_cap;
+                rw[j2] = w1.x; rw[j2 + 1] = w1.y; rw[j2 + 2] = w1.z; rw[j2 + 3] = w1.w;
+            }
+            auto mA0 = tLo0.slice(blk << 5, 0);
+            op.run(mA0, rw, acc0);
+            if (rows1 > 0) {
+                auto mA1 = tLo1.slice(blk << 5, 0);
+                op.run(mA1, rw, acc1);
+            }
+        }
+    }
+
+    tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tGate(
+        gate[sg], dextents<int32_t, 2>(16, 16));
+    const ulong ne = ulong(n_embd);
+
+    acc0.store(tGate);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < rows0 * 16) {
+        const int t_loc = tid >> 4;
+        const int f = tid & 15;
+        const int col = c0 + f;
+        if (col < n_embd) {
+            const float4 g_vec = float4(gate[0][tid] + gate[1][tid], gate[2][tid] + gate[3][tid],
+                                        gate[4][tid] + gate[5][tid], gate[6][tid] + gate[7][tid]);
+            const float4 sig_vec = gr_b32_fast_sig4(g_vec);
+            const ulong base = ulong(r0 + t_loc) * 4ul * ne + ulong(col);
+            const float4 x_vec = float4(float(a.xn_h[base]), float(a.xn_h[base + ne]),
+                                        float(a.xn_h[base + 2ul * ne]), float(a.xn_h[base + 3ul * ne]));
+            const float mean = 0.25f * dot(x_vec, sig_vec);
+            const ulong out_idx = ulong(r0 + t_loc) * ne + ulong(col);
+            a.out_mixed[out_idx] = mean;
+            if (a.out_xh != nullptr) a.out_xh[out_idx] = half(clamp(mean, -65504.0f, 65504.0f));
+        }
+    }
+    if (rows1 > 0) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        acc1.store(tGate);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < rows1 * 16) {
+            const int t_loc = tid >> 4;
+            const int f = tid & 15;
+            const int col = c0 + f;
+            if (col < n_embd) {
+                const float4 g_vec = float4(gate[0][tid] + gate[1][tid], gate[2][tid] + gate[3][tid],
+                                            gate[4][tid] + gate[5][tid], gate[6][tid] + gate[7][tid]);
+                const float4 sig_vec = gr_b32_fast_sig4(g_vec);
+                const ulong base = ulong(r0 + 16 + t_loc) * 4ul * ne + ulong(col);
+                const float4 x_vec = float4(float(a.xn_h[base]), float(a.xn_h[base + ne]),
+                                            float(a.xn_h[base + 2ul * ne]), float(a.xn_h[base + 3ul * ne]));
+                const float mean = 0.25f * dot(x_vec, sig_vec);
+                const ulong out_idx = ulong(r0 + 16 + t_loc) * ne + ulong(col);
+                a.out_mixed[out_idx] = mean;
+                if (a.out_xh != nullptr) a.out_xh[out_idx] = half(clamp(mean, -65504.0f, 65504.0f));
+            }
+        }
+    }
+}
+
+// ---- Kernel 3b: Opt-in Device-lo_h TM=32 GR Up + Gate Mean (NT=1, K_SG=2) ----
+// Matches Gate 0 winner gr_up_devlo_impl<1, 2, false>: reads FP16 lo_h[rows, 256] directly from
+// device memory (0 down_part read, 0 out_inj write, 0 s_lo TGSM).
+// Grid: {ceil(n_embd / 16), ceil(rows / 32), 1}, Threads: 256 (4 streams x K_SG=2).
+// TGSM: gate[8][256] = 8 KiB <= 32 KiB.
+kernel void poly_a10_gr_b32_up_devlo_16_k2_k8(constant GrB32UpDevloArgs& a [[buffer(0)]],
+                                              uint2 tg [[threadgroup_position_in_grid]],
+                                              ushort sg [[simdgroup_index_in_threadgroup]],
+                                              ushort lane [[thread_index_in_simdgroup]]) {
+    const int n_embd = a.n_embd;
+    const int c0 = int(tg.x) * 16;
+    const int r0 = int(tg.y) * 32;
+    const int rows_rem = a.rows - r0;
+    if (c0 >= n_embd || a.hc != 4 || a.hc_lr != 256 || rows_rem <= 0) return;
+    const int rows_t = min(32, rows_rem);
+    const int rows0 = min(16, rows_t);
+    const int rows1 = max(0, rows_t - 16);
+
+    const ulong row_bytes = a.row_bytes;
+    const int s = int(sg) >> 1;
+    const int ks = int(sg) & 1;
+    const int tid = int(sg) * 32 + int(lane);
+
+    threadgroup float gate[8][256];
+
+    constexpr auto desc = matmul2d_descriptor(16, 16, 32, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tLo0(
+        a.lo_h + ulong(r0) * 256ul, dextents<int32_t, 2>(256, rows0));
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tLo1(
+        a.lo_h + ulong(r0 + (rows1 > 0 ? 16 : 0)) * 256ul, dextents<int32_t, 2>(256, max(1, rows1)));
+    auto rw = op.template get_right_input_cooperative_tensor<half, half, float>();
+    auto mA0_ref = tLo0.slice(0, 0);
+    auto acc0 = op.template get_destination_cooperative_tensor<
+        __tensor_ops_detail::__remove_addrspace_t<decltype(mA0_ref)>,
+        __tensor_ops_detail::__remove_addrspace_t<decltype(rw)>, float>();
+    auto acc1 = op.template get_destination_cooperative_tensor<
+        __tensor_ops_detail::__remove_addrspace_t<decltype(mA0_ref)>,
+        __tensor_ops_detail::__remove_addrspace_t<decltype(rw)>, float>();
+
+    for (uint16_t i = 0; i < acc0.get_capacity(); ++i) {
+        if (acc0.is_valid_element(i)) {
+            acc0[i] = 0.0f;
+            acc1[i] = 0.0f;
+        }
+    }
+
+    const uint16_t half_cap = rw.get_capacity() / 2;
+    device const uchar* w_stream = a.w_up + ulong(s) * ulong(n_embd) * row_bytes;
+
+    if (half_cap == 8) {
+        const auto ix0 = rw.get_multidimensional_index(uint16_t(0));
+        const auto ix1 = rw.get_multidimensional_index(uint16_t(4));
+        const int ncol0 = c0 + int(ix0[1]);
+        const int ncol1 = c0 + int(ix1[1]);
+        const uint q0 = uint(ix0[0]) >> 2u;
+        const uint q1 = uint(ix1[0]) >> 2u;
+        const bool v0 = (ncol0 < n_embd);
+        const bool v1 = (ncol1 < n_embd);
+        device const uint4* t0 =
+            reinterpret_cast<device const uint4*>(v0 ? (w_stream + ulong(ncol0) * row_bytes) : w_stream);
+        device const uint4* t1 =
+            reinterpret_cast<device const uint4*>(v1 ? (w_stream + ulong(ncol1) * row_bytes) : w_stream);
+        const uint p_base = uint(ks) * 2u;
+        uint4 u0_0 = uint4(0u), u1_0 = uint4(0u), u0_1 = uint4(0u), u1_1 = uint4(0u);
+        half4 d0_h4 = half4(0.0h), d1_h4 = half4(0.0h);
+        if (v0) {
+            u0_0 = t0[4u * p_base + q0];
+            u0_1 = t0[4u * (p_base + 1u) + q0];
+            d0_h4 = reinterpret_cast<device const half4*>(t0 + 16)[ks];
+        }
+        if (v1) {
+            u1_0 = t1[4u * p_base + q1];
+            u1_1 = t1[4u * (p_base + 1u) + q1];
+            d1_h4 = reinterpret_cast<device const half4*>(t1 + 16)[ks];
+        }
+        const int k_base = ks * 128;
+
+#define GR_B32_DEVLO_UP_STEP(UX, UY, UZ, UW, D0, D1, KOFF)                             \
+        {                                                                              \
+            const half4 w0a = half4(as_type<char4>(UX)) * (D0);                        \
+            const half4 w0b = half4(as_type<char4>(UY)) * (D0);                        \
+            const half4 w1a = half4(as_type<char4>(UZ)) * (D1);                        \
+            const half4 w1b = half4(as_type<char4>(UW)) * (D1);                        \
+            rw[0] = w0a.x;  rw[1] = w0a.y;  rw[2] = w0a.z;  rw[3] = w0a.w;             \
+            rw[8] = w0b.x;  rw[9] = w0b.y;  rw[10] = w0b.z; rw[11] = w0b.w;            \
+            rw[4] = w1a.x;  rw[5] = w1a.y;  rw[6] = w1a.z;  rw[7] = w1a.w;             \
+            rw[12] = w1b.x; rw[13] = w1b.y; rw[14] = w1b.z; rw[15] = w1b.w;            \
+            auto mA0 = tLo0.slice(k_base + (KOFF), 0);                                 \
+            op.run(mA0, rw, acc0);                                                     \
+            if (rows1 > 0) {                                                           \
+                auto mA1 = tLo1.slice(k_base + (KOFF), 0);                             \
+                op.run(mA1, rw, acc1);                                                 \
+            }                                                                          \
+        }
+
+        GR_B32_DEVLO_UP_STEP(u0_0.x, u0_0.y, u1_0.x, u1_0.y, d0_h4.x, d1_h4.x, 0)
+        GR_B32_DEVLO_UP_STEP(u0_0.z, u0_0.w, u1_0.z, u1_0.w, d0_h4.y, d1_h4.y, 32)
+        GR_B32_DEVLO_UP_STEP(u0_1.x, u0_1.y, u1_1.x, u1_1.y, d0_h4.z, d1_h4.z, 64)
+        GR_B32_DEVLO_UP_STEP(u0_1.z, u0_1.w, u1_1.z, u1_1.w, d0_h4.w, d1_h4.w, 96)
+#undef GR_B32_DEVLO_UP_STEP
     } else {
         const int b_start = ks * 4;
         const int b_end = b_start + 4;
