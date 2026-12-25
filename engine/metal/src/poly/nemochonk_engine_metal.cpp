@@ -5,6 +5,7 @@
 #include "dense_a10.hpp"
 #include "hw_topo.hpp"
 #include "nemochonk_metal.hpp"
+#include "phase_prof.hpp"
 #include "qwen4_ple_mtp.hpp"
 #include "repack.hpp"
 #include "router_a10.hpp"
@@ -1441,6 +1442,7 @@ void Nemochonk::metal_moe_ffn(const Block& B, int il, int n) {
         for (int t0 = 0; t0 < n; t0 += chunk_rows) {
             const int c = std::min(chunk_rows, n - t0);
             const int c_routes = c * n_used_;
+            ProfNExpertScope prof_moe_scope(n_expert_, n_used_, c);
             const float* rl_c = rl_ + (size_t) t0 * (size_t) n_expert_;
             const float* lat_c = latent_in_ + (size_t) t0 * (size_t) latent_;
             float* out_c = latent_out_ + (size_t) t0 * (size_t) latent_;

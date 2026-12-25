@@ -4,6 +4,7 @@
 #include "dense_a10.hpp"
 #include "hw_topo.hpp"
 #include "launch.hpp"
+#include "poly_prof.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 
 #include <algorithm>
@@ -525,9 +526,9 @@ bool dispatch_route_group_desc(const char* kname, const float* logits, int exper
     const size_t ids_b = 4ULL * size_t(rows) * size_t(used);
     const size_t wts_b = 4ULL * size_t(rows) * size_t(used);
     const size_t grp_b = kernels::kMmvqIdsGroupBytes;
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem,
-                                    uint64_t(logits_b + ids_b + wts_b + grp_b), 0ULL});
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::NormElem,
+                                    uint64_t(logits_b + ids_b + wts_b + grp_b), 0ULL);
     }
     const void* ptrs[4] = {logits, d_ids, d_wts, group_buf};
     const gpu::metal::Access modes[4] = {
@@ -687,11 +688,11 @@ bool router_a10_shgate_sk_raw(const void* w_gate, bool gate_is_bf16, const float
         ptrs[nres] = tile_arrive; modes[nres] = gpu::metal::Access::RW; sizes[nres++] = arrive_b;
     }
 
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        gpu::metal::prof_push_hint({
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+        strata::poly::metal_prof_hint(
             gpu::metal::ProfCat::GemvDecode,
             prof_bytes,
-            2ULL * uint64_t(rows) * uint64_t(n_expert + (has_sh ? 1 : 0)) * uint64_t(n_embd)});
+            2ULL * uint64_t(rows) * uint64_t(n_expert + (has_sh ? 1 : 0)) * uint64_t(n_embd));
     }
 
     const char* kname = gate_is_bf16 ? "poly_a10_router_shgate_bf16" : "poly_a10_router_shgate_f32";
@@ -776,11 +777,11 @@ bool router_a10_shgate_v2_sk_raw(const void* w_gate, bool gate_is_bf16, const fl
         ptrs[nres] = tile_arrive; modes[nres] = gpu::metal::Access::RW; sizes[nres++] = arrive_b;
     }
 
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        gpu::metal::prof_push_hint({
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+        strata::poly::metal_prof_hint(
             gpu::metal::ProfCat::GemvDecode,
             prof_bytes,
-            2ULL * uint64_t(rows) * uint64_t(n_expert + (has_sh ? 1 : 0)) * uint64_t(n_embd)});
+            2ULL * uint64_t(rows) * uint64_t(n_expert + (has_sh ? 1 : 0)) * uint64_t(n_embd));
     }
 
     const char* kname = nullptr;
@@ -902,11 +903,11 @@ bool router_a10_shgate_v3_raw(const void* w_gate, bool gate_is_bf16, const float
         }
     }
 
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        gpu::metal::prof_push_hint({
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+        strata::poly::metal_prof_hint(
             gpu::metal::ProfCat::GemvDecode,
             prof_bytes,
-            2ULL * uint64_t(rows) * uint64_t(n_expert + (has_sh ? 1 : 0)) * uint64_t(n_embd)});
+            2ULL * uint64_t(rows) * uint64_t(n_expert + (has_sh ? 1 : 0)) * uint64_t(n_embd));
     }
 
     dispatch(kLibNameV3, router_a10_v3_source(), kname, a, stream,

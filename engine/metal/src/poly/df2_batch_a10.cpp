@@ -4,6 +4,7 @@
 #include "df2_batch_a10.hpp"
 #include "hw_topo.hpp"
 #include "launch.hpp"
+#include "poly_prof.hpp"
 #include "quantized.hpp"
 
 #include <algorithm>
@@ -787,7 +788,7 @@ bool metal_df2_batch_attn_mpp_try(const Df2BatchAttnMppArgs& args, void* stream,
     }
 
     const int n_tiles = args.n_kv * args.q_tiles;
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
         const uint64_t kv_keys =
             uint64_t(args.window > 0 ? std::min(args.ring_slots, args.window) : args.ring_slots) +
             uint64_t(args.n_blk);
@@ -795,7 +796,7 @@ bool metal_df2_batch_attn_mpp_try(const Df2BatchAttnMppArgs& args, void* stream,
         const uint64_t kv_b = uint64_t(args.n_reqs) * 2ULL * kv_keys * uint64_t(args.n_kv) * 128ULL * 2ULL;
         const uint64_t part_b = uint64_t(args.n_reqs) * uint64_t(kMaxAttnChunks) * uint64_t(n_tiles) * 32ULL * 130ULL * 4ULL;
         const uint64_t flops = 4ULL * uint64_t(args.n_reqs) * uint64_t(args.n_blk) * uint64_t(args.n_heads) * kv_keys * 128ULL;
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::Attention, q_b + kv_b + part_b, flops});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::Attention, q_b + kv_b + part_b, flops);
     }
 
     metal_detail::dispatch(kDf2BatchAttnMppLibName, df2_batch_attn_mpp_source(), kDf2BatchAttnMppKernelName,
@@ -888,8 +889,8 @@ bool metal_df2_large_m_half_to_i8(const void* x_h, void* x_i8_out, float* x_s_ou
     const gpu::metal::Access modes[3] = {gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::W};
     const size_t sizes[3] = {xh_b, xi_b, xs_b};
 
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::DraftDs, xh_b + xi_b + xs_b, 0ULL});
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::DraftDs, xh_b + xi_b + xs_b, 0ULL);
     }
     metal_detail::dispatch(kDf2LargeMLibName, df2_large_m_source(), "df2_large_m_half_to_i8", a, stream,
                            {uint32_t(ncols), 1u, 1u}, 256u, {ptrs, 3u, true, nullptr, modes, sizes},
@@ -958,9 +959,9 @@ bool metal_df2_large_m_gemm_i8(const void* const* w_i8, const void* const* w_s,
     const uint32_t total_tiles = a.tile_off[n_mats];
     if (total_tiles == 0u) return false;
 
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::DraftDs, total_w_bytes,
-                                    2ULL * uint64_t(ncols) * total_rows * uint64_t(n_in)});
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::DraftDs, total_w_bytes,
+                                    2ULL * uint64_t(ncols) * total_rows * uint64_t(n_in));
     }
     char kname[48];
     std::snprintf(kname, sizeof kname, "df2_large_m_gemm_i8_%d_%d_4", tile.tm, tile.tn);

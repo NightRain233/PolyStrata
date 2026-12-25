@@ -15,6 +15,7 @@
 #include "gr_q8_pair_policy.hpp"
 #include "guesses.hpp"
 #include "hybrid_df2_policy.hpp"
+#include "phase_prof.hpp"
 #include "mmq.hpp"
 #if defined(STRATA_POLY_HIP_K128)
 #include "mmq_hip_wmma.hpp"
@@ -541,7 +542,10 @@ bool Qwen4::metal_qsa_hk_qkv_overlap_enabled() noexcept {
 
 void Qwen4::drop_qwen4_metal_graphs() {
     for (auto& kv : mtp_chain_graphs_)
-        if (kv.second) cudaGraphExecDestroy((cudaGraphExec_t) kv.second);
+        if (kv.second) {
+            phase_prof_unregister_graph_work(kv.second);
+            cudaGraphExecDestroy((cudaGraphExec_t) kv.second);
+        }
     mtp_chain_graphs_.clear();
     drop_draft_rows_graphs();
     mtp_chain_n_ = 0;
@@ -706,7 +710,10 @@ bool Qwen4::cuda_draft_graph_enabled() noexcept {
 #if defined(STRATA_GPU_METAL) || (!defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP))
 void Qwen4::drop_draft_rows_graphs() {
     for (auto& kv : draft_rows_graphs_)
-        if (kv.second) cudaGraphExecDestroy((cudaGraphExec_t) kv.second);
+        if (kv.second) {
+            phase_prof_unregister_graph_work(kv.second);
+            cudaGraphExecDestroy((cudaGraphExec_t) kv.second);
+        }
     draft_rows_graphs_.clear();
     draft_rows_graph_used_.clear();
 }
@@ -757,6 +764,7 @@ size_t Qwen4::drop_draft_graphs() noexcept {
     if (!ctx_ok) (void) cudaGetLastError();
     size_t freed = 0;
     for (auto& kv : draft_graphs_) {
+        if (kv.second) phase_prof_unregister_graph_work(kv.second);
         if (kv.second && ctx_ok) {
             (void) cudaGraphExecDestroy((cudaGraphExec_t) kv.second);
             ++freed;
@@ -787,6 +795,7 @@ bool Qwen4::run_draft_graph(const DraftGraphKey& key, F&& work) {
     }
     const bool prev_rec = recording_;
     recording_ = true;
+    PhaseProfGraphCaptureScope prof_cap;
     bool work_threw = false;
     try {
         work();
@@ -812,6 +821,7 @@ bool Qwen4::run_draft_graph(const DraftGraphKey& key, F&& work) {
         (void) drop_draft_graphs();
         return false;
     }
+    prof_cap.finish(exec);
 #if defined(STRATA_USE_HIP)
     (void) cudaStreamQuery(nullptr);
 #endif
@@ -15456,6 +15466,7 @@ void Qwen4::on_keep_step_multi(const int* seqs, const int64_t* pos0, const int* 
 void Qwen4::draft_batch_slots(const int* seqs, const int32_t* anchors, int n, int max_drafts,
                               int32_t* out_toks, float* out_probs) {
     if (!batch_df2_active() || !seqs || !anchors || !out_toks || n < 1 || max_drafts < 1) return;
+    PhaseProfScope prof_scope(ProfPhase::Draft, ProfQueue::Main, n, !recording_);
     const int n_use = std::min(n, DFlash2Drafter::kMaxBatchSlots);
     const int nd = std::max(1, std::min(max_drafts, df2_->block_size() - 1));
     const size_t tap_floats = (size_t) df2_->n_taps() * (size_t) n_embd_;
@@ -19149,6 +19160,7 @@ bool Qwen4::draft_batch_mini_trees(const int* seqs, const int32_t* anchors, int 
                                    PolyTreeSpec* trees_out, int max_drafts_cap) {
 #if defined(STRATA_GPU_METAL)
     if (!supports_batch_mini_tree() || !df2_ || !seqs || !anchors || n <= 0 || stride < 1) return false;
+    PhaseProfScope prof_scope(ProfPhase::Draft, ProfQueue::Main, n, !recording_);
     ensure_df2_seqs();
     for (int i = 0; i < n; ++i) {
         const int s = seqs[i];
@@ -19237,6 +19249,7 @@ bool Qwen4::draft_batch_blocks(const int* seqs, const int32_t* anchors, int n,
                                int max_drafts_cap) {
 #if defined(STRATA_GPU_METAL)
     if (!metal_win_batch_df2_active() || !df2_ || !seqs || !anchors || n <= 0 || stride < 1) return false;
+    PhaseProfScope prof_scope(ProfPhase::Draft, ProfQueue::Main, n, !recording_);
     ensure_df2_seqs();
     launch_co_df2_deferred_async();
     std::string err;
@@ -19460,6 +19473,7 @@ bool Qwen4::draft_batch_df2(const int* seqs, const int32_t* anchors, const int64
         !n_new || !out_drafts) {
         return false;
     }
+    PhaseProfScope prof_scope(ProfPhase::Draft, ProfQueue::Main, n, !recording_);
     if (df2_pending_n_ > 0) flush_df2_pending();
     std::string err;
     std::array<DFlash2Drafter::BatchSlotItem, DFlash2Drafter::kMaxBatchSlots> items{};
@@ -20384,6 +20398,7 @@ bool Qwen4::solo_df2_chain_tuned() const {
 
 int Qwen4::draft_extend(int32_t anchor2, int offset, int32_t* toks, float* probs) {
     if (!can_draft_extend() || !toks || !probs) return 0;
+    PhaseProfScope prof_scope(ProfPhase::Draft, ProfQueue::Main, 1, !recording_);
     const int B = df2_->block_size();
     if (offset != B - 1 || df2_->max_drafts() != B - 1) return 0;
     const int64_t pos_blk2 = pos_ + (int64_t) offset;
@@ -20821,6 +20836,7 @@ bool Qwen4::can_sh_lin_pair_wave(const Layer& L, int il, int n) const {
 }
 
 bool Qwen4::launch_sh_gu_swiglu_q8(const Layer& L, int il, int n) {
+    ProfNExpertScope prof_sh_scope(1, 1, n);
     const size_t xq_row = kernels::native_q8_1_bytes(n_embd_);
     const size_t up_off = (size_t) (reinterpret_cast<uintptr_t>(L.sh_up.p) - reinterpret_cast<uintptr_t>(L.sh_gate.p));
     const MmvqIdsGuSwiglu gu{d_sh_tables_ + il, d_sh_zero_ids_, 0, up_off, xq_, xq_row, 1,
@@ -20878,6 +20894,7 @@ bool Qwen4::moe_parallel_wave(Layer& L, int il, int n) {
     }
 
     const int rr = n * n_used_;
+    ProfNExpertScope prof_moe_scope(n_expert_, n_used_, n);
     const void* const* table = layer_d_slots(il);
     const size_t xq_row = kernels::native_q8_1_bytes(n_embd_), ff = (size_t) n_ff_exp_;
     const bool defer_sum = moe_sum_later(n);
@@ -21647,6 +21664,7 @@ void Qwen4::curated_head(float* logits, int rows, bool fast_tc) {
 #endif
 
 void Qwen4::draft_step(int32_t token, int i) {
+    PhaseProfScope prof_scope(ProfPhase::Draft, ProfQueue::Main, 1, !recording_);
     Layer& L = layers_[(size_t) n_layer_];
     Block& B = blocks_[(size_t) n_layer_];
     float* own = hn_ + hc_dim_;
@@ -21977,6 +21995,7 @@ bool Qwen4::try_mtp_chain_draft(int32_t token, int i, float* prob, int32_t* out_
             }
         };
         if (cudaStreamBeginCapture(cs(st_), cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+            PhaseProfGraphCaptureScope prof_cap;
             bool cap_ok = true;
             try {
                 cap_work();
@@ -21992,6 +22011,7 @@ bool Qwen4::try_mtp_chain_draft(int32_t token, int i, float* prob, int32_t* out_
             if (cap_ok && ce == cudaSuccess && graph) {
                 cudaGraphExec_t exec = nullptr;
                 if (cudaGraphInstantiate(&exec, graph, 0) == cudaSuccess && exec) {
+                    prof_cap.finish(exec);
                     g = exec;
                     mtp_chain_graphs_[key] = g;
                     recorded_ = true;
@@ -22189,6 +22209,7 @@ void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likelie
                         }
                     };
                     if (cudaStreamBeginCapture(cs(st_), cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                        PhaseProfGraphCaptureScope prof_cap;
                         bool cap_ok = true;
                         try {
                             cap_work();
@@ -22222,10 +22243,12 @@ void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likelie
                                         draft_rows_graphs_.erase(victim);
                                         if (old_g) {
                                             draft_rows_graph_used_.erase(old_g);
+                                            phase_prof_unregister_graph_work(old_g);
                                             cudaGraphExecDestroy((cudaGraphExec_t) old_g);
                                         }
                                     }
                                 }
+                                prof_cap.finish(exec);
                                 g = exec;
                                 draft_rows_graphs_[gkey] = g;
                                 recorded_ = true;
@@ -22396,6 +22419,7 @@ void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likelie
                     }
                 };
                 if (cudaStreamBeginCapture(cs(st_), cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                    PhaseProfGraphCaptureScope prof_cap;
                     try {
                         cap_work();
                     } catch (...) {
@@ -22450,10 +22474,12 @@ void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likelie
                                     draft_rows_graphs_.erase(victim);
                                     if (old_g) {
                                         draft_rows_graph_used_.erase(old_g);
+                                        phase_prof_unregister_graph_work(old_g);
                                         cudaGraphExecDestroy((cudaGraphExec_t) old_g);
                                     }
                                 }
                             }
+                            prof_cap.finish(exec);
                             g = exec;
                             draft_rows_graphs_[gkey] = g;
                             recorded_ = true;

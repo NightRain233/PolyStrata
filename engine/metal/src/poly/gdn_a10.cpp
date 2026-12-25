@@ -3,6 +3,7 @@
 #include "dense_a10.hpp"
 #include "hw_topo.hpp"
 #include "launch.hpp"
+#include "poly_prof.hpp"
 #include "poly_tree.hpp"
 #include "qwen4_kernels.hpp"
 
@@ -688,13 +689,13 @@ bool gdn_a10_fused_ro_raw(int p_tiles, const float* qkv_gate, const float* beta_
     const size_t xh_b = 2ULL * size_t(rows) * size_t(d_inner);
     const size_t hd_b = 4ULL * size_t(v_heads) * size_t(head_done_stride);
 
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
         const uint64_t bytes = qg_b + ba_b + cw_b + past_b + 2ULL * qkv_b + 2ULL * ab_b + 2ULL * vh_b +
                                st_b + on_b + 2ULL * gated_b + xh_b;
         const uint64_t flops = 10ULL * uint64_t(rows) * uint64_t(conv_dim) +
                                6ULL * uint64_t(rows) * uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim) +
                                6ULL * uint64_t(rows) * uint64_t(d_inner);
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GdnScan, bytes, flops});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::GdnScan, bytes, flops);
     }
 
     const void* ptrs[15] = {
@@ -803,13 +804,13 @@ bool gdn_a10_fused_ro_seqs_raw(int p_tiles, const float* qkv_gate, const float* 
     const size_t xh_b = 2ULL * size_t(total_rows) * size_t(d_inner);
     const size_t hd_b = 4ULL * size_t(segs.n) * size_t(v_heads);
 
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
         const uint64_t bytes = qg_b + ba_b + cw_b + past_b * uint64_t(segs.n) + 2ULL * qkv_b + 2ULL * ab_b +
                                2ULL * vh_b + st_b * uint64_t(segs.n) + on_b + 2ULL * gated_b + xh_b;
         const uint64_t flops = 10ULL * uint64_t(total_rows) * uint64_t(conv_dim) +
                                6ULL * uint64_t(total_rows) * uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim) +
                                6ULL * uint64_t(total_rows) * uint64_t(d_inner);
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GdnScan, bytes, flops});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::GdnScan, bytes, flops);
     }
 
     constexpr size_t kMaxRes = 13 + 2 * Q4GdnRoSeqs::kMaxSeqs;
@@ -962,13 +963,13 @@ bool gdn_a10_fused_ro_seqs_tree_variant_raw(int variant, const float* qkv_gate, 
     const size_t hd_b = 4ULL * size_t(segs.n) * size_t(v_heads);
     const size_t trees_b = (static_cast<size_t>(max_tree_idx) + 1u) * sizeof(PolyTreeSpec);
 
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
         const uint64_t bytes = qg_b + ba_b + cw_b + past_b * uint64_t(segs.n) + 2ULL * qkv_b + 2ULL * ab_b +
                                2ULL * vh_b + st_b * uint64_t(segs.n) + on_b + 2ULL * gated_b + xh_b + trees_b;
         const uint64_t flops = 10ULL * uint64_t(total_rows) * uint64_t(conv_dim) +
                                6ULL * uint64_t(total_rows) * uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim) +
                                6ULL * uint64_t(total_rows) * uint64_t(d_inner);
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GdnScan, bytes, flops});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::GdnScan, bytes, flops);
     }
 
     constexpr size_t kMaxRes = 14 + 2 * Q4GdnRoSeqs::kMaxSeqs;
@@ -1072,11 +1073,11 @@ bool gdn_a10_state_out_h_raw(bool ro, const float* qkv_gate, const float* qkv,
     const size_t xh_b = 2ULL * size_t(rows) * size_t(d_inner);
     const size_t hd_b = 4ULL * size_t(v_heads) * size_t(head_done_stride);
 
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
         const uint64_t bytes = (ro ? st_b : 2ULL * st_b) + qkv_b + 2ULL * ab_b + qg_b + on_b + 2ULL * gated_b + xh_b;
         const uint64_t flops = 6ULL * uint64_t(rows) * uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim) +
                                6ULL * uint64_t(rows) * uint64_t(d_inner);
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GdnScan, bytes, flops});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::GdnScan, bytes, flops);
     }
 
     const void* ptrs[9] = {qkv_gate, qkv, alpha, beta, state, o_norm, gated_io, out_xh, head_done};
@@ -1144,11 +1145,11 @@ bool gdn_a10_state_out_h_ro_tree16_raw(const float* qkv_gate, const float* qkv,
     const size_t hd_b = 4ULL * size_t(v_heads) * size_t(head_done_stride);
     const size_t tree_b = sizeof(PolyTreeSpec16);
 
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
         const uint64_t bytes = st_b + qkv_b + 2ULL * ab_b + qg_b + on_b + 2ULL * gated_b + xh_b + tree_b;
         const uint64_t flops = 6ULL * uint64_t(rows) * uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim) +
                                6ULL * uint64_t(rows) * uint64_t(d_inner);
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GdnScan, bytes, flops});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::GdnScan, bytes, flops);
     }
 
     const void* ptrs[10] = {qkv_gate, qkv, alpha, beta, state, o_norm, gated_io, out_xh, head_done, d_tree};
@@ -1228,11 +1229,11 @@ bool gdn_a10_state_out_h_ro_tree16_compact_raw(int compact_mode, const float* qk
     const size_t hd_b = 4ULL * size_t(v_heads) * size_t(head_done_stride);
     const size_t tree_b = sizeof(PolyTreeSpec16);
 
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
         const uint64_t bytes = st_b + qkv_b + 2ULL * ab_b + qg_b + on_b + 2ULL * gated_b + xh_b + tree_b;
         const uint64_t flops = 6ULL * uint64_t(rows) * uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim) +
                                6ULL * uint64_t(rows) * uint64_t(d_inner);
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GdnScan, bytes, flops});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::GdnScan, bytes, flops);
     }
 
     const void* ptrs[10] = {qkv_gate, qkv, alpha, beta, state, o_norm, gated_io, out_xh, head_done, d_tree};
@@ -1276,10 +1277,10 @@ bool gdn_a10_commit_all_layers_v2_dispatch(const void* dev_layers, uint64_t path
     a.state_blocks = state_blocks;
     a.use_path = use_path ? 1 : 0;
 
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
         const uint64_t st_b = (state_bf16 ? 2ULL : 4ULL) * uint64_t(n_layers) * uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim);
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GdnScan, 2ULL * st_b,
-                                    4ULL * uint64_t(n_layers) * uint64_t(n_keep) * uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim)});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::GdnScan, 2ULL * st_b,
+                                    4ULL * uint64_t(n_layers) * uint64_t(n_keep) * uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim));
     }
     const char* lib = state_bf16 ? kLibNameCommitV2Bf16 : kLibNameCommitV2;
     const auto& src = state_bf16 ? gdn_a10_commit_v2_bf16_source() : gdn_a10_commit_v2_source();
@@ -1372,11 +1373,11 @@ bool gdn_a10_adjoint_tree16_raw(const float* qkv_gate, const float* beta_alpha, 
     const char* s2_name = state_bf16 ? "poly_a10_gdn_adjoint_s2_v2_p16_bf16" : "poly_a10_gdn_adjoint_s2_v2_p16";
 
     // Dispatch 1: Stage-1 TGSM conv4 + SiLU + L2 + gates (no vr[16] stack spill).
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
         const uint64_t bytes = qg_b + ba_b + cw_b + past_b + 2ULL * qkv_b + 2ULL * ab_b + 2ULL * vh_b +
                                (d_tree ? tree_b : 0ULL);
         const uint64_t flops = 10ULL * uint64_t(rows) * uint64_t(conv_dim);
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GdnScan, bytes, flops});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::GdnScan, bytes, flops);
     }
     const void* s1_ptrs[11] = {
         qkv_gate, beta_alpha, conv_w, past, ro_raw_qkv, ro_qkv, ro_alpha, ro_beta, dt, a_vec, d_tree,
@@ -1393,12 +1394,12 @@ bool gdn_a10_adjoint_tree16_raw(const float* qkv_gate, const float* beta_alpha, 
 
     // Dispatch 2: Stage-2 adjoint query back-propagation + zero-loop-barrier vec4 epilogue (P=16, MAX_M=16).
     constexpr int kP = 16;
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
         const uint64_t bytes = st_b + qkv_b + 2ULL * ab_b + qg_b + on_b + 2ULL * gated_b + xh_b +
                                (d_tree ? tree_b : 0ULL);
         const uint64_t flops = 4ULL * uint64_t(rows) * uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim) +
                                6ULL * uint64_t(rows) * uint64_t(d_inner);
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GdnScan, bytes, flops});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::GdnScan, bytes, flops);
     }
     const void* s2_ptrs[10] = {qkv_gate, ro_qkv, ro_alpha, ro_beta, state, o_norm, gated_io, out_xh, head_done, d_tree};
     const gpu::metal::Access s2_modes[10] = {
@@ -1528,11 +1529,11 @@ bool gdn_a10_adjoint_seqs_raw(int p_tiles, bool state_bf16,
                                                 : "poly_a10_gdn_adjoint_seqs_s2_p16");
 
     // Dispatch 1: Stage-1 TGSM conv4 + SiLU + L2 + gates across all sequences.
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
         const uint64_t bytes = qg_b + ba_b + cw_b + past_b * uint64_t(segs.n) + 2ULL * qkv_b + 2ULL * ab_b +
                                2ULL * vh_b + (d_trees ? trees_b : 0ULL);
         const uint64_t flops = 10ULL * uint64_t(total_rows) * uint64_t(conv_dim);
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GdnScan, bytes, flops});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::GdnScan, bytes, flops);
     }
     constexpr size_t kMaxS1Res = 10 + Q4GdnRoSeqs::kMaxSeqs;
     const void* s1_ptrs[kMaxS1Res]{};
@@ -1559,12 +1560,12 @@ bool gdn_a10_adjoint_seqs_raw(int p_tiles, bool state_bf16,
              {s1_ptrs, s1_nr, true, nullptr, s1_modes, s1_sizes}, 0u, /*fast_math=*/true);
 
     // Dispatch 2: Stage-2 multi-sequence adjoint query back-propagation + zero-loop-barrier vec4 epilogue.
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
         const uint64_t bytes = st_b * uint64_t(segs.n) + qkv_b + 2ULL * ab_b + qg_b + on_b + 2ULL * gated_b +
                                xh_b + (d_trees ? trees_b : 0ULL);
         const uint64_t flops = 4ULL * uint64_t(total_rows) * uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim) +
                                6ULL * uint64_t(total_rows) * uint64_t(d_inner);
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GdnScan, bytes, flops});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::GdnScan, bytes, flops);
     }
     constexpr size_t kMaxS2Res = 9 + Q4GdnRoSeqs::kMaxSeqs;
     const void* s2_ptrs[kMaxS2Res]{};

@@ -4,6 +4,7 @@
 #include "dense_a10.hpp"
 #include "hw_topo.hpp"
 #include "launch.hpp"
+#include "poly_prof.hpp"
 #include "repack.hpp"
 #include "strata/quant/types.hpp"
 
@@ -827,10 +828,10 @@ void gr_a10_norm_write_h_raw(float* r_io, const float* block_out, const float* p
     const size_t wn_b = 4ULL * 4ULL * size_t(n_embd);
     const size_t xn_b = 2ULL * size_t(rows) * 4ULL * size_t(n_embd);
 
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
         const uint64_t bytes = (apply ? (2ULL * r_b + bo_b + inj_b) : r_b) + wn_b + xn_b;
         const uint64_t flops = (apply ? 6ULL : 4ULL) * uint64_t(rows) * 4ULL * uint64_t(n_embd);
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem, bytes, flops});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::NormElem, bytes, flops);
     }
 
     if (apply) {
@@ -884,10 +885,10 @@ void gr_a10_moe_combine_gr_write_ss_raw(float* r_io, const float* sh_fo, const f
     const size_t ss_b = out_part_ss ? (4ULL * size_t(rows) * 4ULL * size_t(n_tiles)) : 0ULL;
     const size_t tap_b = tap_dst ? (4ULL * ((size_t(rows - 1) * size_t(tap_stride)) + size_t(n_embd))) : 0ULL;
 
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem,
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::NormElem,
                                     uint64_t(2ULL * r_b + fo_b + sg_b + d_b + w_b + inj_b + ss_b + tap_b),
-                                    uint64_t(rows) * uint64_t(n_embd) * uint64_t(2 * n_used + 16)});
+                                    uint64_t(rows) * uint64_t(n_embd) * uint64_t(2 * n_used + 16));
     }
 
     const void* ptrs[8]{};
@@ -933,10 +934,10 @@ void gr_a10_apply_norm_h_raw(const float* r_io, const float* w_norm, const float
     const size_t ss_b = 4ULL * size_t(rows) * 4ULL * size_t(n_tiles);
     const size_t xn_b = 2ULL * size_t(rows) * 4ULL * size_t(n_embd);
 
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem,
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::NormElem,
                                     uint64_t(r_b + wn_b + ss_b + xn_b),
-                                    2ULL * uint64_t(rows) * 4ULL * uint64_t(n_embd)});
+                                    2ULL * uint64_t(rows) * 4ULL * uint64_t(n_embd));
     }
 
     const void* ptrs[4] = {r_io, w_norm, part_ss, xn_h};
@@ -967,10 +968,10 @@ void gr_a10_inj_v5_raw(bool is_k8, const void* w_inj, const void* xn_h, float* o
     const size_t w_b = size_t(rb) * size_t(hc);
     const size_t xn_b = 2ULL * size_t(rows) * size_t(hc_dim);
     const size_t inj_b = 4ULL * size_t(rows) * size_t(hc);
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode,
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::GemvDecode,
                                     uint64_t(w_b + xn_b + inj_b),
-                                    2ULL * uint64_t(rows) * uint64_t(hc) * uint64_t(hc_dim)});
+                                    2ULL * uint64_t(rows) * uint64_t(hc) * uint64_t(hc_dim));
     }
     const void* ptrs[3] = {w_inj, xn_h, out_inj};
     const gpu::metal::Access modes[3] = {
@@ -1024,10 +1025,10 @@ void dispatch_gr_down_inj_simt_k8(const char* kname, uint32_t grid_y, uint32_t t
     const size_t lo_b = 2ULL * size_t(rows) * size_t(hc_lr);
     const size_t inj_b = need_inj ? (4ULL * size_t(rows) * size_t(hc)) : 0ULL;
 
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode,
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::GemvDecode,
                                     uint64_t(w0_b + w1_b + xn_b + lo_b + inj_b),
-                                    2ULL * uint64_t(rows) * uint64_t(n_out) * uint64_t(hc_dim)});
+                                    2ULL * uint64_t(rows) * uint64_t(n_out) * uint64_t(hc_dim));
     }
 
     const void* ptrs[5]{};
@@ -1079,10 +1080,10 @@ void dispatch_gr_up_k8(const char* lib, const std::string& src, const char* knam
     const size_t out_b = 4ULL * size_t(rows) * size_t(n_embd);
     const size_t xh_b = out_xh ? (2ULL * size_t(rows) * size_t(n_embd)) : 0ULL;
 
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode,
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::GemvDecode,
                                     uint64_t(up_b + lo_b + xn_b + out_b + xh_b),
-                                    2ULL * uint64_t(rows) * uint64_t(hc_dim) * uint64_t(hc_lr)});
+                                    2ULL * uint64_t(rows) * uint64_t(hc_dim) * uint64_t(hc_lr));
     }
 
     const void* ptrs[5]{};
@@ -1212,10 +1213,10 @@ void gr_a10_sk8_fuse_raw(const void* w_down, const void* w_inj, bool has_inject,
         ad.rows = rows;
         ad.has_inj = need_inj ? 1 : 0;
 
-        if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-            gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode,
+        if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+            strata::poly::metal_prof_hint(gpu::metal::ProfCat::GemvDecode,
                                         uint64_t(w0_b + w1_b + xn_b + part_b),
-                                        2ULL * uint64_t(rows) * uint64_t(n_out) * uint64_t(hc_dim)});
+                                        2ULL * uint64_t(rows) * uint64_t(n_out) * uint64_t(hc_dim));
         }
 
         const void* ptrs[4]{};
@@ -1255,10 +1256,10 @@ void gr_a10_sk8_fuse_raw(const void* w_down, const void* w_inj, bool has_inject,
         au.hc = hc;
         au.rows = rows;
 
-        if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-            gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode,
+        if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+            strata::poly::metal_prof_hint(gpu::metal::ProfCat::GemvDecode,
                                         uint64_t(up_b + part_b + xn_b + out_b + xh_b + inj_b),
-                                        2ULL * uint64_t(rows) * uint64_t(hc_dim) * uint64_t(hc_lr)});
+                                        2ULL * uint64_t(rows) * uint64_t(hc_dim) * uint64_t(hc_lr));
         }
 
         const void* ptrs[6]{};
@@ -1725,10 +1726,10 @@ bool metal_gr_a10_read(int w_down_type, const void* w_down,
             ad.sk = sk;
             ad.arrive_stride = v5_arrive_stride;
 
-            if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-                gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode,
+            if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+                strata::poly::metal_prof_hint(gpu::metal::ProfCat::GemvDecode,
                                             uint64_t(w0_b + xn_b + lo_b),
-                                            2ULL * uint64_t(rows) * uint64_t(hc_lr) * uint64_t(hc_dim)});
+                                            2ULL * uint64_t(rows) * uint64_t(hc_lr) * uint64_t(hc_dim));
             }
             const void* ptrs[5]{};
             gpu::metal::Access modes[5]{};
@@ -1771,10 +1772,10 @@ bool metal_gr_a10_read(int w_down_type, const void* w_down,
         ad.sk = sk;
         ad.arrive_stride = 1u;
 
-        if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-            gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode,
+        if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+            strata::poly::metal_prof_hint(gpu::metal::ProfCat::GemvDecode,
                                         uint64_t(w0_b + w1_b + xn_b + lo_b + inj_b),
-                                        2ULL * uint64_t(rows) * uint64_t(n_out) * uint64_t(hc_dim)});
+                                        2ULL * uint64_t(rows) * uint64_t(n_out) * uint64_t(hc_dim));
         }
         const void* ptrs[7]{};
         gpu::metal::Access modes[7]{};
@@ -1838,10 +1839,10 @@ bool metal_gr_a10_read(int w_down_type, const void* w_down,
         au.hc_lr = hc_lr;
         au.rows = rows;
 
-        if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-            gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode,
+        if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+            strata::poly::metal_prof_hint(gpu::metal::ProfCat::GemvDecode,
                                         uint64_t(up_b + lo_b + xn_b + out_b + xh_b),
-                                        2ULL * uint64_t(rows) * uint64_t(hc_dim) * uint64_t(hc_lr)});
+                                        2ULL * uint64_t(rows) * uint64_t(hc_dim) * uint64_t(hc_lr));
         }
         const void* ptrs[5]{};
         gpu::metal::Access modes[5]{};

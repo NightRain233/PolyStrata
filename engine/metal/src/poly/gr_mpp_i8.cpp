@@ -3,6 +3,7 @@
 #include "gr_mpp_i8.hpp"
 #include "hw_topo.hpp"
 #include "launch.hpp"
+#include "poly_prof.hpp"
 #include "quantized.hpp"
 #include "repack.hpp"
 #include "strata/quant/types.hpp"
@@ -217,11 +218,11 @@ void launch_norm_half_4s_i8(bool write_prev, float* r, const float* block_out, c
     const size_t x_i8_b = hc_rows * size_t(n_embd);
     const size_t xs_b = 4ULL * size_t(rows);
 
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
         const uint64_t bytes =
             (write_prev ? (2ULL * r_b + bo_b + inj_b) : r_b) + wn_b + xn_b + mq_b + inv_b + x_i8_b + xs_b;
         const uint64_t flops = (write_prev ? 8ULL : 7ULL) * uint64_t(hc_rows) * uint64_t(n_embd);
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem, bytes, flops});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::NormElem, bytes, flops);
     }
 
     const void* ptrs[9]{};
@@ -293,10 +294,10 @@ void launch_norm_half_4s(bool write_prev, bool allow_i8, float* r, const float* 
     const size_t mq_b = 2ULL * hc_rows * size_t(n_embd);
     const size_t inv_b = no_xn ? (4ULL * hc_rows) : 0ULL;
 
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
         const uint64_t bytes = (write_prev ? (2ULL * r_b + bo_b + inj_b) : r_b) + wn_b + xn_b + mq_b + inv_b;
         const uint64_t flops = (write_prev ? 6ULL : 5ULL) * uint64_t(hc_rows) * uint64_t(n_embd);
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem, bytes, flops});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::NormElem, bytes, flops);
     }
 
     const void* ptrs[7]{};
@@ -341,9 +342,9 @@ void launch_silu_h(bool split, const float* src, void* lo_h, float* out_inj,
     const size_t lo_b = 2ULL * size_t(rows) * size_t(hc_lr);
     const size_t inj_b = (split && out_inj) ? (4ULL * size_t(rows) * size_t(hc)) : 0ULL;
 
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem, uint64_t(src_b + lo_b + inj_b),
-                                    4ULL * uint64_t(rows) * uint64_t(hc_lr)});
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::NormElem, uint64_t(src_b + lo_b + inj_b),
+                                    4ULL * uint64_t(rows) * uint64_t(hc_lr));
     }
 
     const void* ptrs[3]{};
@@ -382,9 +383,9 @@ void launch_silu_i8_k256(bool split, const float* src, void* lo_i8, void* lo_s, 
     const size_t lo_s_b = 4ULL * size_t(rows) * ngrp;
     const size_t inj_b = (split && out_inj) ? (4ULL * size_t(rows) * size_t(hc)) : 0ULL;
 
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem, uint64_t(src_b + lo_i8_b + lo_s_b + inj_b),
-                                    6ULL * uint64_t(rows) * uint64_t(hc_lr)});
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::NormElem, uint64_t(src_b + lo_i8_b + lo_s_b + inj_b),
+                                    6ULL * uint64_t(rows) * uint64_t(hc_lr));
     }
 
     const void* ptrs[4]{};
@@ -490,8 +491,8 @@ void gr_mpp_dequant_q8_0_to_half_raw(const void* w_q8, void* dst_h, int no, int 
 
     const size_t w_b = size_t(rb) * size_t(no);
     const size_t dst_b = 2ULL * size_t(no) * size_t(ni);
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::Quantize, uint64_t(w_b + dst_b), 0ULL});
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::Quantize, uint64_t(w_b + dst_b), 0ULL);
     }
 
     const void* ptrs[2] = {w_q8, dst_h};
@@ -522,9 +523,9 @@ void gr_mpp_up_gate_mean_f16_raw(const void* lo_h, const void* w_up_h, const voi
     const size_t xn_b = 2ULL * size_t(rows) * 4ULL * size_t(n_embd);
     const size_t out_b = 4ULL * size_t(rows) * size_t(n_embd);
 
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
         const uint64_t flops = 2ULL * uint64_t(rows) * 4ULL * uint64_t(n_embd) * uint64_t(hc_lr);
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemmPrefill, uint64_t(lo_b + w_b + xn_b + out_b), flops});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::GemmPrefill, uint64_t(lo_b + w_b + xn_b + out_b), flops);
     }
 
     const void* ptrs[4] = {lo_h, w_up_h, xn_h, out_mixed};
@@ -565,8 +566,8 @@ void gr_mpp_dequant_q8_0_to_i8_k256_raw(const void* w_q8, void* dst_i8, void* ds
     const size_t w_b = size_t(rb) * size_t(no);
     const size_t dst_i8_b = size_t(no) * size_t(ni);
     const size_t dst_s_b = 4ULL * size_t(no) * ngrp;
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::Quantize, uint64_t(w_b + dst_i8_b + dst_s_b), 0ULL});
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::Quantize, uint64_t(w_b + dst_i8_b + dst_s_b), 0ULL);
     }
 
     const void* ptrs[3] = {w_q8, dst_i8, dst_s};
@@ -604,10 +605,10 @@ void gr_mpp_up_gate_mean_i8_raw(const void* lo_i8, const void* lo_s, const void*
     const size_t xn_b = 2ULL * size_t(rows) * 4ULL * size_t(n_embd);
     const size_t out_b = 4ULL * size_t(rows) * size_t(n_embd);
 
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
         const uint64_t flops = 2ULL * uint64_t(rows) * 4ULL * uint64_t(n_embd) * uint64_t(hc_lr);
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemmPrefill,
-                                    uint64_t(lo_i8_b + lo_s_b + w_i8_b + w_s_b + xn_b + out_b), flops});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::GemmPrefill,
+                                    uint64_t(lo_i8_b + lo_s_b + w_i8_b + w_s_b + xn_b + out_b), flops);
     }
 
     const void* ptrs[6] = {lo_i8, lo_s, w_up_i8, w_up_s, xn_h, out_mixed};
@@ -645,10 +646,10 @@ void gr_mpp_up_gate_mean_i8_v2_raw(const void* lo_i8, const void* lo_s, const vo
     const size_t xn_b = 2ULL * size_t(rows) * 4ULL * size_t(n_embd);
     const size_t out_b = 4ULL * size_t(rows) * size_t(n_embd);
 
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
         const uint64_t flops = 2ULL * uint64_t(rows) * 4ULL * uint64_t(n_embd) * 256ULL;
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemmPrefill,
-                                    uint64_t(lo_i8_b + lo_s_b + w_i8_b + w_s_b + xn_b + out_b), flops});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::GemmPrefill,
+                                    uint64_t(lo_i8_b + lo_s_b + w_i8_b + w_s_b + xn_b + out_b), flops);
     }
 
     const void* ptrs[6] = {lo_i8, lo_s, w_up_i8, w_up_s, xn_h, out_mixed};

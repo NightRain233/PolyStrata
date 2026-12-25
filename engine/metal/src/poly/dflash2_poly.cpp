@@ -17,6 +17,7 @@
 
 #include "hw_topo.hpp"
 #include "launch.hpp"
+#include "poly_prof.hpp"
 #include "quantized.hpp"
 #include "moe_mpp.hpp"
 #include "strata/gpu/metal.hpp"
@@ -398,9 +399,9 @@ bool dispatch_df2_ctx_mpp_q8(const void* const* w_q, const void* const* w_d,
 
     if (!df2_ctx_mpp_pipelines_ready()) return false;
 
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::DraftDs, total_w_bytes,
-                                    2ULL * uint64_t(ncols) * total_rows * uint64_t(n_in)});
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::DraftDs, total_w_bytes,
+                                    2ULL * uint64_t(ncols) * total_rows * uint64_t(n_in));
     }
 
     const uint32_t gy = uint32_t((size_t(ncols) + 31u) / 32u);
@@ -1171,9 +1172,9 @@ bool dispatch_df2_a10_q8_cfg(const void* const* w_q, const void* const* w_d, con
         sizes[nres++] = kDf2ArriveBytes;
     }
 
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::DraftDs, total_w_bytes,
-                                    2ULL * uint64_t(ncols) * total_rows * uint64_t(n_in)});
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::DraftDs, total_w_bytes,
+                                    2ULL * uint64_t(ncols) * total_rows * uint64_t(n_in));
     }
 
     char kname[48];
@@ -1908,9 +1909,9 @@ bool dispatch_df2_a10_q8_v2_kernel(const void* const* w_q, const void* const* w_
         sizes[nres++] = kDf2ArrivePadBytes;
     }
 
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::DraftDs, total_w_bytes,
-                                    2ULL * uint64_t(ncols) * total_rows * uint64_t(n_in)});
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::DraftDs, total_w_bytes,
+                                    2ULL * uint64_t(ncols) * total_rows * uint64_t(n_in));
     }
 
     metal_detail::dispatch(kDf2A10V2LibName, df2_a10_v2_source_impl(), kname, a, stream,
@@ -3914,8 +3915,8 @@ struct DFlash2Drafter::Impl {
         const gpu::metal::Access modes[2] = {gpu::metal::Access::R, gpu::metal::Access::W};
         const size_t sizes[2] = {size_t(total) * 4u, size_t(total) * 2u};
         const int64_t items = vec4 ? (total >> 2) : total;
-        if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-            gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem, sizes[0] + sizes[1], 0ULL});
+        if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+            strata::poly::metal_prof_hint(gpu::metal::ProfCat::NormElem, sizes[0] + sizes[1], 0ULL);
         }
         run_df2("df2_f32_to_half", a, st, {grid_div(items, 256u), 1, 1}, 256,
                 {a.p, 2, true, nullptr, modes, sizes});
@@ -4219,11 +4220,11 @@ struct DFlash2Drafter::Impl {
                     return;
                 }
             }
-            if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+            if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
                 uint64_t wb = 0;
                 for (int i = 0; i < n_mats; ++i) wb += sizes[i * 3 + 0] + sizes[i * 3 + 1];
-                gpu::metal::prof_push_hint({gpu::metal::ProfCat::DraftDs, wb,
-                                            2ULL * uint64_t(ncols) * uint64_t(total_rows) * uint64_t(n_in)});
+                strata::poly::metal_prof_hint(gpu::metal::ProfCat::DraftDs, wb,
+                                            2ULL * uint64_t(ncols) * uint64_t(total_rows) * uint64_t(n_in));
             }
             const char* ctx_kname = (fmt == WeightQuant::kQ4_0) ? "df2_gemm_q4_ctx_mma" : "df2_gemm_q8_ctx_mma";
             run_df2(ctx_kname, a, st, {grid_div(total_rows, 32u), grid_div(ncols, 64u), 1}, 128u,
@@ -4279,11 +4280,11 @@ struct DFlash2Drafter::Impl {
                 }
             }
         }
-        if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+        if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
             uint64_t wb = 0;
             for (int i = 0; i < n_mats; ++i) wb += sizes[i * 3 + 0] + sizes[i * 3 + 1];
-            gpu::metal::prof_push_hint({gpu::metal::ProfCat::DraftDs, wb,
-                                        2ULL * uint64_t(ncols) * uint64_t(total_rows) * uint64_t(n_in)});
+            strata::poly::metal_prof_hint(gpu::metal::ProfCat::DraftDs, wb,
+                                        2ULL * uint64_t(ncols) * uint64_t(total_rows) * uint64_t(n_in));
         }
         run_df2(kname, a, st, {grid_div(total_rows, rows_per_tg), 1, 1}, threads,
                 {a.p, fmt == WeightQuant::kBF16 ? 10u : 11u, true, nullptr, modes, sizes});
