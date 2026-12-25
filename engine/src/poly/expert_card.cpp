@@ -208,7 +208,7 @@ void Engine::fill_expert_card() {
         throw std::runtime_error("--expert-gpu " + std::to_string(opt_.expert_gpu) + ": this process sees " +
                                  std::to_string(cards) + " CUDA device(s) and runs the model on device " +
                                  std::to_string(here) + "; name another one");
-    ecard_ = std::make_unique<ExpertCard>(opt_.expert_gpu, n_layer_, n_expert_, n_embd_, n_ff_exp_);
+    ecard_ = std::make_unique<ExpertCard>(opt_.expert_gpu, (int) layers_.size(), n_expert_, n_embd_, n_ff_exp_);
     struct Cand {
         int il, e;
         size_t bytes;
