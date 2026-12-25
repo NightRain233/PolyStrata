@@ -10,11 +10,15 @@
 using strata::poly::append_canon_step_wkey;
 using strata::poly::append_canon_win_wkey;
 using strata::poly::append_indirect_step_wkey;
+using strata::poly::cuda_draft_rows_graph_enabled;
 using strata::poly::is_indirect_step_wkey;
 using strata::poly::kCanonWkeySentinel;
 using strata::poly::kIndirectWkeySentinel;
+using strata::poly::make_indirect_draft_rows_gkey;
 using strata::poly::parse_cuda_canon_wkey_env;
+using strata::poly::parse_cuda_draft_rows_graph_env;
 using strata::poly::parse_cuda_indirect_graph_env;
+using strata::poly::resolve_cuda_draft_rows_graph_enabled;
 
 namespace {
 
@@ -485,6 +489,102 @@ void test_indirect_env_and_wkey() {
     }
 }
 
+void test_indirect_draft_rows_env_and_gkey() {
+    // Strictly Default-OFF parser: only exact "1" enables it.
+    CHECK(!parse_cuda_draft_rows_graph_env(nullptr));
+    CHECK(!parse_cuda_draft_rows_graph_env(""));
+    CHECK(!parse_cuda_draft_rows_graph_env("0"));
+    CHECK(!parse_cuda_draft_rows_graph_env("true"));
+    CHECK(!parse_cuda_draft_rows_graph_env("10"));
+    CHECK(!parse_cuda_draft_rows_graph_env(" 1"));
+    CHECK(parse_cuda_draft_rows_graph_env("1"));
+
+    // Decoupled from default-ON cuda_indirect_graph (sm120-96g 0-env):
+    // when STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH is unset/off, MUST remain OFF even when indirect_graph_on == true!
+    CHECK(!resolve_cuda_draft_rows_graph_enabled(nullptr, /*indirect_graph_on=*/true));
+    CHECK(!resolve_cuda_draft_rows_graph_enabled("", /*indirect_graph_on=*/true));
+    CHECK(!resolve_cuda_draft_rows_graph_enabled("0", /*indirect_graph_on=*/true));
+    // Requires cuda_indirect_graph_enabled() as prerequisite even when env == "1".
+    CHECK(!resolve_cuda_draft_rows_graph_enabled("1", /*indirect_graph_on=*/false));
+    // Active ONLY when BOTH STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH=1 AND indirect_graph_on == true.
+    CHECK(resolve_cuda_draft_rows_graph_enabled("1", /*indirect_graph_on=*/true));
+
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || \
+    defined(STRATA_HIP_GFX906) || defined(__HIP_PLATFORM_AMD__)
+    CHECK(!cuda_draft_rows_graph_enabled());
+#else
+    // Without STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH=1 in the process env, live getter stays OFF (0-env default-OFF).
+    const char* raw_dr = std::getenv("STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH");
+    if (!parse_cuda_draft_rows_graph_env(raw_dr)) CHECK(!cuda_draft_rows_graph_enabled());
+#endif
+
+    // Store-only mode (out == nullptr): mode=2, 5 ints, completely independent of rows[i].seq,
+    // out_h, max_room_key, and any_cow.
+    const auto store_a = make_indirect_draft_rows_gkey(false, false, 12, 0, 0, 0, false);
+    const auto store_b = make_indirect_draft_rows_gkey(false, true, 12, 0, 0, 7, true);
+    CHECK(store_a == store_b);
+    CHECK(store_a.size() == 5u);
+    CHECK(store_a[0] == 0);
+    CHECK(store_a[1] == 12);
+    CHECK(store_a[4] == 2);
+
+    // Store-only sensitivity to m, head_tag, head_rows_tag.
+    CHECK(make_indirect_draft_rows_gkey(false, false, 11, 0, 0, 0, false) != store_a);
+    CHECK(make_indirect_draft_rows_gkey(false, false, 12, 1, 0, 0, false) != store_a);
+    CHECK(make_indirect_draft_rows_gkey(false, false, 12, 0, 32768, 0, false) != store_a);
+
+    // Output mode (out != nullptr): mode=2, 7 ints, omits rows[i].seq but distinguishes
+    // out_h, m, head_tag, head_rows_tag, max_room_key, and any_cow.
+    const auto out_base = make_indirect_draft_rows_gkey(true, false, 16, 2, 32768, 3, false);
+    CHECK(out_base.size() == 7u);
+    CHECK(out_base[0] == 1);
+    CHECK(out_base[1] == 16);
+    CHECK(out_base[2] == 2);
+    CHECK(out_base[3] == 32768);
+    CHECK(out_base[4] == 2);
+    CHECK(out_base[5] == 3);
+    CHECK(out_base[6] == 0);
+
+    const auto out_h_key = make_indirect_draft_rows_gkey(true, true, 16, 2, 32768, 3, false);
+    CHECK(out_h_key[0] == 2);
+    CHECK(out_h_key != out_base);
+    CHECK(make_indirect_draft_rows_gkey(false, false, 16, 2, 32768, 3, false) != out_base);
+    CHECK(make_indirect_draft_rows_gkey(true, false, 15, 2, 32768, 3, false) != out_base);
+    CHECK(make_indirect_draft_rows_gkey(true, false, 16, 1, 32768, 3, false) != out_base);
+    CHECK(make_indirect_draft_rows_gkey(true, false, 16, 2, 65536, 3, false) != out_base);
+    CHECK(make_indirect_draft_rows_gkey(true, false, 16, 2, 32768, 4, false) != out_base);
+    const auto out_cow = make_indirect_draft_rows_gkey(true, false, 16, 2, 32768, 3, true);
+    CHECK(out_cow != out_base);
+    CHECK(out_cow[6] == 1);
+
+    // Arbitrary sequence subsets of the same cardinality m map to the same indirect draft key,
+    // and never collide with legacy mode 0 (per-row seq+head_key) or mode 1 (canonical max_rk+seq).
+    for (int m = 1; m <= 32; ++m) {
+        for (int out_code = 0; out_code <= 2; ++out_code) {
+            const bool has_out = (out_code > 0);
+            const bool has_out_h = (out_code == 2);
+            const int head_tag = has_out ? 2 : 0;
+            const int head_rows_tag = has_out ? 32768 : 0;
+            const int max_rk = has_out ? 4 : 0;
+
+            std::vector<int> leg_mode1{out_code, m, head_tag, head_rows_tag, 1, max_rk};
+            std::vector<int> leg_mode0{out_code, m, head_tag, head_rows_tag, 0};
+            for (int i = 0; i < m; ++i) {
+                leg_mode1.push_back(i);
+                leg_mode0.push_back(i);
+                leg_mode0.push_back(max_rk);
+            }
+
+            for (bool cow : {false, true}) {
+                const auto ind = make_indirect_draft_rows_gkey(has_out, has_out_h, m, head_tag, head_rows_tag, max_rk,
+                                                               cow);
+                CHECK(ind != leg_mode1);
+                CHECK(ind != leg_mode0);
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -495,6 +595,7 @@ int main() {
     test_sensitivity();
     test_disjointness_from_legacy_and_between_modes();
     test_indirect_env_and_wkey();
+    test_indirect_draft_rows_env_and_gkey();
     if (failures > 0) {
         std::fprintf(stderr, "canon_wkey_test: %d failure(s)\n", failures);
         return 1;

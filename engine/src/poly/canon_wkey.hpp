@@ -92,6 +92,33 @@ inline bool cuda_indirect_graph_enabled() noexcept {
 #endif
 }
 
+inline bool parse_cuda_draft_rows_graph_env(const char* raw) noexcept {
+    return raw != nullptr && raw[0] == '1' && raw[1] == '\0';
+}
+
+/// Pure resolver for opt-in STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH (strictly Default-OFF):
+/// requires both explicit STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH=1 and cuda_indirect_graph_enabled() as prerequisite.
+inline bool resolve_cuda_draft_rows_graph_enabled(const char* draft_rows_env,
+                                                  bool indirect_graph_on) noexcept {
+    return indirect_graph_on && parse_cuda_draft_rows_graph_env(draft_rows_env);
+}
+
+/// Opt-in CUDA indirect draft_rows_of() graph cache + fused keep_step() copy kernels.
+/// Strictly Default-OFF on all tiers (including sm120-96g 0-env where cuda_indirect_graph is default-ON);
+/// requires both STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH=1 and cuda_indirect_graph_enabled().
+inline bool cuda_draft_rows_graph_enabled() noexcept {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || \
+    defined(STRATA_HIP_GFX906) || defined(__HIP_PLATFORM_AMD__)
+    return false;
+#else
+    static const bool env = []() noexcept {
+        const char* v = std::getenv("STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH");
+        return v && v[0] == '1' && v[1] == '\0';
+    }();
+    return resolve_cuda_draft_rows_graph_enabled(env ? "1" : "0", cuda_indirect_graph_enabled());
+#endif
+}
+
 /// Appends the device-indirect whole-step CUDA Graph payload after the caller-populated wkey header
 /// (`+R` for step_impl(), `-R` for step_windows(), `-2, R` for step_batch()).  Omits per-row sequence IDs,
 /// rollback snapshot slots, segment counts, and per-layer head_key() tuples (all read via device metadata).
@@ -107,6 +134,31 @@ inline void append_indirect_step_wkey(std::vector<int>& wkey,
     wkey.push_back(gdn_mode_key);
     wkey.push_back(row_mode);
     wkey.push_back(cow_mode);
+}
+
+/// Builds the CUDA device-indirect draft_rows_of() graph cache key (mode == 2, distinct from legacy modes 0/1).
+/// Omits per-row sequence IDs (read via d_draft_row_map_).  When `has_out == false` (store-only KV/idx write),
+/// omits `max_room_key` and `any_cow` as well because `attn_rows(..., store_only=true)` returns right after
+/// `q4_kv_store_seg`, which reads per-slot `pfx_len` from `d_seg_slots_` directly.
+inline std::vector<int> make_indirect_draft_rows_gkey(bool has_out,
+                                                      bool has_out_h,
+                                                      int m,
+                                                      int head_tag,
+                                                      int head_rows_tag,
+                                                      int max_room_key,
+                                                      bool any_cow) {
+    std::vector<int> gkey;
+    gkey.reserve(has_out ? 7u : 5u);
+    gkey.push_back(has_out ? (has_out_h ? 2 : 1) : 0);
+    gkey.push_back(m);
+    gkey.push_back(head_tag);
+    gkey.push_back(head_rows_tag);
+    gkey.push_back(2);
+    if (has_out) {
+        gkey.push_back(max_room_key);
+        gkey.push_back(any_cow ? 1 : 0);
+    }
+    return gkey;
 }
 
 /// True iff `wkey` was built with `append_indirect_step_wkey()`.

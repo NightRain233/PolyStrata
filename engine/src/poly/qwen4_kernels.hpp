@@ -1806,6 +1806,25 @@ void q4_ple_conv_res_segs_ro_indirect(const float* conv_in, const float* gated, 
 /// for `--batch-mtp` / multi-draft step graphs (replaces per-row `cudaMemcpyAsync` with baked sequence pointers).
 void q4_scatter_draft_h_indirect(const float* src, const Q4StepIndirectMeta* d_meta, ptrdiff_t hn_off,
                                  size_t dh, int total_rows, void* stream);
+
+/// By-value source pointer table for single-launch `keep_step()` `step_h_` gather (up to kQsaSegMaxRows rows).
+struct Q4PtrTable {
+    const float* ptr[kQsaSegMaxRows] = {};
+};
+static_assert(sizeof(Q4PtrTable) <= 3072, "Q4PtrTable must fit kernel parameter budget");
+
+/// By-value src/dst pointer table for single-launch `keep_step()` `hn_` shift (up to kQsaSegMaxRows sequences).
+struct Q4ShiftHnTable {
+    const float* src[kQsaSegMaxRows] = {};
+    float* dst[kQsaSegMaxRows] = {};
+};
+static_assert(sizeof(Q4ShiftHnTable) <= 3072, "Q4ShiftHnTable must fit kernel parameter budget");
+
+/// Single-launch bit-exact gather of `n_rows` device rows `src_ptrs.ptr[r][0..dh)` into `dst[r * dh .. (r+1) * dh)`.
+void q4_gather_step_h_ptrs(Q4PtrTable src_ptrs, float* dst, size_t dh, int n_rows, void* stream);
+
+/// Single-launch bit-exact non-overlapping copy of `n_seqs` rows `tbl.src[i][0..dh)` -> `tbl.dst[i][0..dh)`.
+void q4_shift_hn_ptrs(Q4ShiftHnTable tbl, size_t dh, int n_seqs, void* stream);
 #endif
 #if !defined(STRATA_GPU_SYCL)
 /// True when `tok_type` and `n_embd` are supported by CUDA/HIP `q4_embed_gather`.
