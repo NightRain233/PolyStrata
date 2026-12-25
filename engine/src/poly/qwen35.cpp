@@ -953,7 +953,7 @@ void Qwen35::gdn(Block& B, int n) {
                    snap_bits_ ? snap_at_ + (B.past - state_) : nullptr, rec_n_, snap_bits_);
 #if defined(STRATA_GPU_METAL)
         if (metal_gdn_strided_enabled() && !recording_ && !in_step_ && !opt_.dump && n >= kStageRows) {
-            ensure_metal_mqx_buffer();
+            ensure_metal_mqx_buffer(n);
         }
         const bool wo_takes_half =
             metal_gdn_strided_enabled() && !recording_ && !in_step_ && !opt_.dump && n >= kStageRows &&
@@ -2233,7 +2233,7 @@ void Qwen35::moe_shared(const Layer& L, int il, int n) {
         lin(L.sh_down, h_, fo_, n, q8_);
     } else {
         if (metal_gdn_strided_enabled() && !recording_ && !in_step_ && !opt_.dump && n >= kStageRows) {
-            ensure_metal_mqx_buffer();
+            ensure_metal_mqx_buffer(n);
         }
         const bool sh_takes_half =
             metal_gdn_strided_enabled() && !recording_ && !in_step_ && !opt_.dump && n >= kStageRows &&

@@ -5745,7 +5745,7 @@ void Qwen4::gr_read(const GrWeights& w, const float* r_in, float* out_mixed, voi
 #endif
 #if defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_METAL)
 #if defined(STRATA_GPU_METAL)
-    if (n >= kStageRows) ensure_metal_mqx_buffer();
+    if (n >= kStageRows) ensure_metal_mqx_buffer(n);
 #endif
     if (const int ht = gr_half_type(w_first, n); ht >= 0) {   // the norm writes xn's halves for the products of xn
         SameX same(*this);
@@ -5893,7 +5893,7 @@ void Qwen4::gr_read_after_write(const GrWeights& w, float* r_io, const float* bl
 #endif
 #if defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_METAL)
 #if defined(STRATA_GPU_METAL)
-    if (n >= kStageRows) ensure_metal_mqx_buffer();
+    if (n >= kStageRows) ensure_metal_mqx_buffer(n);
 #endif
     if (const int ht = gr_half_type(w_first, n); ht >= 0) {
         SameX same(*this);
@@ -8465,7 +8465,7 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
         const float* b_src = B.beta_alpha.p ? beta_alpha_ : beta_;
         const int ab_str = B.beta_alpha.p ? (2 * v_heads_) : v_heads_;
         if (poly::metal_gdn_mpp_v2_fp16_out_enabled() && !recording_ && n >= kStageRows) {
-            ensure_metal_mqx_buffer();
+            ensure_metal_mqx_buffer(n);
         }
         if (poly::metal_gdn_mpp_v2_fp16_out_enabled() && !recording_ && n >= kStageRows &&
             mqx_ != nullptr && mqx_bytes_ >= (size_t) n * (size_t) d_inner_ * 2 &&
@@ -8634,7 +8634,7 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
 
 #if defined(STRATA_GPU_METAL)
     if (metal_strided) {
-        if (!recording_ && !in_step_ && n >= kStageRows) ensure_metal_mqx_buffer();
+        if (!recording_ && !in_step_ && n >= kStageRows) ensure_metal_mqx_buffer(n);
         const bool wo_takes_half =
             !recording_ && !in_step_ && n >= kStageRows && mqx_ != nullptr &&
             mm_rows_active(d_inner_) &&
@@ -21199,7 +21199,7 @@ void Qwen4::moe_shared(const Layer& L, int il, int n) {
                 lin(L.sh_down, h_, sh_dst, n, q8_);
             } else {
                 if (metal_gdn_strided_enabled() && !recording_ && !in_step_ && n >= kStageRows) {
-                    ensure_metal_mqx_buffer();
+                    ensure_metal_mqx_buffer(n);
                 }
                 const bool sh_takes_half =
                     metal_gdn_strided_enabled() && !recording_ && !in_step_ && n >= kStageRows && mqx_ != nullptr &&

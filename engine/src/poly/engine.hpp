@@ -805,6 +805,15 @@ public:
     static constexpr int kMetalShortReadNoStageMaxLimit = 256;
     static int parse_metal_short_read_no_stage_max_env(const char* raw);
     static int parse_metal_scratch_sized_regrow_env(const char* raw);
+    static int parse_metal_mmq_sized_alloc_env(const char* raw);
+    struct MetalMoeMmqLayout {
+        size_t at[7] = {};
+        size_t mqx_bytes = 0;
+        size_t total = 0;
+    };
+    static MetalMoeMmqLayout compute_metal_moe_mmq_layout(int cap_rows, int n_used, int64_t n_embd,
+                                                          int64_t n_ff_exp, int64_t q_max, bool custom_moe,
+                                                          bool mixed_tiles, bool defer_mqx) noexcept;
     static int parse_metal_moe_agg_window_env(const char* raw, uint64_t total_ram_bytes);
     static int parse_metal_moe_agg_window_env(const char* raw);
     struct AggWindow {
@@ -2834,14 +2843,23 @@ protected:
     std::atomic<bool> metal_moe_mmq_deferred_{false};
     bool metal_moe_mmq_mixed_ = false;
     bool metal_moe_mmq_has_mqx_ = false;
+    bool metal_moe_mmq_custom_moe_ = false;
     std::atomic<bool> metal_moe_mmq_captured_{false};
+    std::atomic<int> metal_moe_mmq_cap_rows_{0};
     void* metal_moe_mmq_base_ = nullptr;
     size_t metal_moe_mmq_total_ = 0;
+    std::atomic<size_t> metal_moe_mmq_cur_bytes_{0};
+    size_t metal_moe_mmq_full_mqx_bytes_ = 0;
     size_t metal_moe_mmq_at_[7] = {};
+    int metal_mmq_sized_alloc_env_ = -1;
     std::mutex metal_moe_mmq_mu_;
     void dfree_tracked(void*& p);
-    void ensure_metal_moe_mmq_buffers();
-    void ensure_metal_mqx_buffer();
+    static int metal_sized_row_bucket(int need_rows, int rows) noexcept;
+    bool metal_mmq_sized_alloc_enabled() const noexcept;
+    int metal_mmq_target_rows(int need_rows) const noexcept;
+    size_t metal_moe_mmq_bytes_for_rows(int cap_rows) const noexcept;
+    void ensure_metal_moe_mmq_buffers(int min_rows = 0);
+    void ensure_metal_mqx_buffer(int min_rows = 0);
     void release_metal_moe_mmq_buffers();
     bool metal_scratch_shrink_eligible_ = false;
     bool metal_scratch_is_few_ = false;

@@ -3120,6 +3120,10 @@ public:
     int test_short_read_no_stage_max() const noexcept { return metal_short_read_no_stage_max(); }
     void set_scratch_sized_regrow_env(int v) { metal_scratch_sized_regrow_env_ = v; }
     bool test_scratch_sized_regrow_enabled() const noexcept { return metal_scratch_sized_regrow_enabled(); }
+    void set_mmq_sized_alloc_env(int v) { metal_mmq_sized_alloc_env_ = v; }
+    bool test_mmq_sized_alloc_enabled() const noexcept { return metal_mmq_sized_alloc_enabled(); }
+    int test_mmq_target_rows(int need_rows) const noexcept { return metal_mmq_target_rows(need_rows); }
+    size_t test_mmq_bytes_for_rows(int cap_rows) const noexcept { return metal_moe_mmq_bytes_for_rows(cap_rows); }
     static bool test_bell_card_rows_enabled() noexcept { return Engine::metal_bell_card_rows_enabled(); }
     static bool test_step_bell_enabled() noexcept { return Engine::metal_step_bell_enabled(); }
     void set_stage_ahead(int v) { opt_.stage_ahead = v; }
@@ -3141,6 +3145,10 @@ public:
         }
         metal_moe_mmq_mixed_ = true;
         metal_moe_mmq_has_mqx_ = has_mqx;
+        metal_moe_mmq_custom_moe_ = false;
+        metal_moe_mmq_full_mqx_bytes_ = has_mqx ? kStep : 0;
+        metal_moe_mmq_cur_bytes_.store(0, std::memory_order_release);
+        metal_moe_mmq_cap_rows_.store(0, std::memory_order_release);
         metal_moe_mmq_captured_.store(false, std::memory_order_release);
         metal_moe_mmq_base_ = nullptr;
         gu_ = hx_ = dx_ = nullptr;
@@ -3149,21 +3157,69 @@ public:
         mqx_bytes_ = kStep;
         metal_moe_mmq_deferred_.store(total_bytes > 0, std::memory_order_release);
     }
-    void set_mqx_resident_for_test(void* p) { mqx_ = p; }
+    void setup_sized_deferred_mmq_fixture(int prompt_rows, int n_used, int64_t n_embd, int64_t n_ff_exp,
+                                          int64_t q_max, bool custom_moe = false, bool mixed_tiles = false,
+                                          bool has_mqx = true) {
+        rows_ = prompt_rows;
+        n_used_ = n_used;
+        n_embd_ = (int) n_embd;
+        n_ff_exp_ = (int) n_ff_exp;
+        prompt_q_max_ = (int) q_max;
+        const Engine::MetalMoeMmqLayout full = Engine::compute_metal_moe_mmq_layout(
+            prompt_rows, n_used, n_embd, n_ff_exp, q_max, custom_moe, mixed_tiles, has_mqx);
+        metal_moe_mmq_total_ = full.total;
+        for (size_t i = 0; i < 7; ++i) metal_moe_mmq_at_[i] = full.at[i];
+        metal_moe_mmq_mixed_ = mixed_tiles;
+        metal_moe_mmq_has_mqx_ = has_mqx;
+        metal_moe_mmq_custom_moe_ = custom_moe;
+        metal_moe_mmq_full_mqx_bytes_ =
+            has_mqx ? full.mqx_bytes : (q_max > 0 ? strata::poly::Mmq::q8_bytes(prompt_rows, q_max) : 0);
+        metal_moe_mmq_cur_bytes_.store(0, std::memory_order_release);
+        metal_moe_mmq_cap_rows_.store(0, std::memory_order_release);
+        metal_moe_mmq_captured_.store(false, std::memory_order_release);
+        metal_moe_mmq_base_ = nullptr;
+        gu_ = hx_ = dx_ = nullptr;
+        mq_ = mq2_ = mqu_ = nullptr;
+        if (has_mqx) {
+            mqx_ = nullptr;
+            mqx_bytes_ = metal_moe_mmq_full_mqx_bytes_;
+        }
+        metal_moe_mmq_deferred_.store(full.total > 0, std::memory_order_release);
+    }
+    void set_mqx_resident_for_test(void* p, size_t bytes = 0) {
+        mqx_ = p;
+        if (bytes > 0) mqx_bytes_ = bytes;
+    }
     void* mqx_ptr() const { return mqx_; }
+    size_t mqx_bytes_val() const { return mqx_bytes_; }
     void set_held_x_for_test(const float* x, const void* xq) {
         held_x_ = x;
         held_xq_ = xq;
     }
     const void* held_xq_ptr() const { return held_xq_; }
-    void call_ensure_deferred_mmq() { ensure_metal_moe_mmq_buffers(); }
-    void call_ensure_mqx() { ensure_metal_mqx_buffer(); }
+    void call_ensure_deferred_mmq(int min_rows = 0) { ensure_metal_moe_mmq_buffers(min_rows); }
+    void call_ensure_mqx(int min_rows = 0) { ensure_metal_mqx_buffer(min_rows); }
     void call_release_deferred_mmq() { release_metal_moe_mmq_buffers(); }
     void call_invalidate_graphs() { metal_invalidate_graphs(); }
     void set_deferred_mmq_captured(bool v) { metal_moe_mmq_captured_.store(v, std::memory_order_release); }
     bool deferred_mmq_captured() const { return metal_moe_mmq_captured_.load(std::memory_order_acquire); }
     bool deferred_mmq_flag() const { return metal_moe_mmq_deferred_.load(std::memory_order_acquire); }
+    int deferred_mmq_cap_rows() const { return metal_moe_mmq_cap_rows_.load(std::memory_order_acquire); }
+    size_t deferred_mmq_cur_bytes() const { return metal_moe_mmq_cur_bytes_.load(std::memory_order_acquire); }
+    size_t deferred_mmq_total_bytes() const { return metal_moe_mmq_total_; }
     void* deferred_mmq_base() const { return metal_moe_mmq_base_; }
+    bool deferred_mmq_ptrs_match_layout(const Engine::MetalMoeMmqLayout& lay) const {
+        auto* const base = static_cast<uint8_t*>(metal_moe_mmq_base_);
+        if (!base) return false;
+        const bool mqu_ok = metal_moe_mmq_mixed_ ? (mqu_ == base + lay.at[5]) : (mqu_ == nullptr);
+        const bool mqx_ok = !metal_moe_mmq_has_mqx_ || (mqx_ == base + lay.at[6] && mqx_bytes_ == lay.mqx_bytes);
+        return reinterpret_cast<uint8_t*>(gu_) == base + lay.at[0] &&
+               reinterpret_cast<uint8_t*>(hx_) == base + lay.at[1] &&
+               reinterpret_cast<uint8_t*>(dx_) == base + lay.at[2] &&
+               mq_ == base + lay.at[3] &&
+               mq2_ == base + lay.at[4] &&
+               mqu_ok && mqx_ok;
+    }
     bool deferred_mmq_ptrs_cleared() const {
         return gu_ == nullptr && hx_ == nullptr && dx_ == nullptr &&
                mq_ == nullptr && mq2_ == nullptr && mqu_ == nullptr &&
@@ -4731,6 +4787,582 @@ void test_metal_temp_stage_reclaim_and_reseed() {
             require(eng.scratch_is_few() && eng.cur_buf_rows() == strata::poly::kStageRows - 1 &&
                         eng.scratch_cur_bytes() == few_b,
                     "7d: final end_read() shrinks back to 31-row few scratch");
+        }
+    }
+
+    // 8. Opt-in proportional Metal deferred MMQ/mqx sizing (STRATA_METAL_MMQ_SIZED_ALLOC, Default-OFF):
+    //    (a) env parser + Default-OFF tier policy matrix across all tiers,
+    //    (b) compute_metal_moe_mmq_layout exact byte proportionality & flag combinations,
+    //    (c) metal_mmq_target_rows bucketing & independence from scratch_sized_regrow,
+    //    (d) Default-OFF invariance (always allocates full rows_),
+    //    (e) Sized materialize (64 -> 128, exact 1/8 full & mqx_bytes_),
+    //    (f) In-prompt safe regrow (64 -> 200 -> 600 => 128 -> 256 -> 1024, drops held_xq_, 0 leak),
+    //    (g) Release + re-materialize smaller on next turn (1024 -> release -> 64 -> 128),
+    //    (h) take_prompt() delta proactive headroom avoids unnecessary slab evictions,
+    //    (i) Capture safety (unmaterialized capture allocates full rows_ & pins; regrow during capture throws),
+    //    (j) 6-slot (has_mqx=false) sized materialize + eager (total==0) no-op guard.
+    {
+        namespace md = strata::poly::metal_detail;
+
+        // (a) Env parser + Default-OFF tier policy matrix
+        require(Engine::parse_metal_mmq_sized_alloc_env(nullptr) == -1,
+                "8a: unset STRATA_METAL_MMQ_SIZED_ALLOC returns -1");
+        require(Engine::parse_metal_mmq_sized_alloc_env("") == -1,
+                "8a: empty STRATA_METAL_MMQ_SIZED_ALLOC returns -1");
+        require(Engine::parse_metal_mmq_sized_alloc_env("0") == 0, "8a: 0 -> 0");
+        require(Engine::parse_metal_mmq_sized_alloc_env("false") == 0, "8a: false -> 0");
+        require(Engine::parse_metal_mmq_sized_alloc_env("OFF") == 0, "8a: OFF -> 0");
+        require(Engine::parse_metal_mmq_sized_alloc_env("1") == 1, "8a: 1 -> 1");
+        require(Engine::parse_metal_mmq_sized_alloc_env("true") == 1, "8a: true -> 1");
+        require(Engine::parse_metal_mmq_sized_alloc_env("ON") == 1, "8a: ON -> 1");
+        for (const char* bad : {"2", "-1", "auto", "bogus", " 1"}) {
+            bool threw = false;
+            try {
+                (void) Engine::parse_metal_mmq_sized_alloc_env(bad);
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            require(threw, "8a: invalid STRATA_METAL_MMQ_SIZED_ALLOC must throw std::runtime_error");
+        }
+        {
+            struct TopoGuard {
+                ~TopoGuard() {
+                    md::set_hw_topo_override_for_test(nullptr);
+                    md::set_metal_autotune_override_for_test(-1);
+                }
+            } guard;
+            md::MetalHwTopo m4_16g{};
+            m4_16g.is_apple10 = false;
+            m4_16g.gpu_gen = 16;
+            m4_16g.gpu_cores = 10;
+            m4_16g.host_ram_bytes = 16 * GiB;
+            md::MetalHwTopo m3_24g{};
+            m3_24g.is_apple10 = false;
+            m3_24g.gpu_gen = 15;
+            m3_24g.gpu_cores = 10;
+            m3_24g.host_ram_bytes = 24 * GiB;
+            md::MetalHwTopo a10_64g{};
+            a10_64g.is_apple10 = true;
+            a10_64g.gpu_gen = 17;
+            a10_64g.gpu_cores = 20;
+            a10_64g.host_ram_bytes = 64 * GiB;
+
+            MetalEndReadTestEngine env_eng;
+            env_eng.set_mmq_sized_alloc_env(-1);
+            for (const md::MetalHwTopo& t : {m4_16g, m3_24g, a10_64g}) {
+                md::set_hw_topo_override_for_test(&t);
+                md::set_metal_autotune_override_for_test(1);
+                require(!env_eng.test_mmq_sized_alloc_enabled(),
+                        "8a: unset STRATA_METAL_MMQ_SIZED_ALLOC must stay strictly Default-OFF on all tiers");
+                md::set_metal_autotune_override_for_test(0);
+                require(!env_eng.test_mmq_sized_alloc_enabled(),
+                        "8a: autotune=0 keeps STRATA_METAL_MMQ_SIZED_ALLOC OFF");
+            }
+            md::set_hw_topo_override_for_test(&m4_16g);
+            md::set_metal_autotune_override_for_test(1);
+            env_eng.set_mmq_sized_alloc_env(1);
+            require(env_eng.test_mmq_sized_alloc_enabled(), "8a: explicit =1 enables mmq_sized_alloc");
+            env_eng.set_mmq_sized_alloc_env(0);
+            require(!env_eng.test_mmq_sized_alloc_enabled(), "8a: explicit =0 disables mmq_sized_alloc");
+        }
+
+        // (b) compute_metal_moe_mmq_layout proportionality & flag matrix
+        {
+            const auto l128 = Engine::compute_metal_moe_mmq_layout(128, 8, 2048, 512, 8192, false, false, true);
+            const auto l256 = Engine::compute_metal_moe_mmq_layout(256, 8, 2048, 512, 8192, false, false, true);
+            const auto l512 = Engine::compute_metal_moe_mmq_layout(512, 8, 2048, 512, 8192, false, false, true);
+            const auto l1024 = Engine::compute_metal_moe_mmq_layout(1024, 8, 2048, 512, 8192, false, false, true);
+            require(l128.total > 0 && l128.mqx_bytes > 0, "8b: 128-row layout must be non-zero");
+            require(l256.total == 2 * l128.total && l512.total == 4 * l128.total && l1024.total == 8 * l128.total,
+                    "8b: 128/256/512/1024 layouts must scale exactly 1:2:4:8");
+            require(l256.mqx_bytes == 2 * l128.mqx_bytes && l512.mqx_bytes == 4 * l128.mqx_bytes &&
+                        l1024.mqx_bytes == 8 * l128.mqx_bytes,
+                    "8b: mqx_bytes must scale exactly 1:2:4:8");
+            for (int k = 0; k < 7; ++k) {
+                require((l128.at[k] & 255u) == 0, "8b: every slot offset must be 256-byte aligned");
+                if (k > 0) require(l128.at[k] >= l128.at[k - 1], "8b: offsets must be non-decreasing");
+            }
+            require(l128.at[5] == l128.at[6], "8b: non-mixed_tiles has 0-byte slot 5 (mqu_)");
+
+            const auto l128_mix = Engine::compute_metal_moe_mmq_layout(128, 8, 2048, 512, 8192, false, true, true);
+            const auto l1024_mix = Engine::compute_metal_moe_mmq_layout(1024, 8, 2048, 512, 8192, false, true, true);
+            require(l128_mix.total > l128.total && l128_mix.at[6] > l128_mix.at[5],
+                    "8b: mixed_tiles reserves non-zero slot 5 (mqu_)");
+            require(l1024_mix.total == 8 * l128_mix.total, "8b: mixed_tiles layout scales 1:8");
+
+            const auto l128_nomqx = Engine::compute_metal_moe_mmq_layout(128, 8, 2048, 512, 8192, false, false, false);
+            require(l128_nomqx.mqx_bytes == 0 && l128_nomqx.at[6] == 0 &&
+                        l128_nomqx.total == l128.at[6],
+                    "8b: defer_mqx=false excludes slot 6 and sets mqx_bytes=0");
+
+            const auto l128_cmoe = Engine::compute_metal_moe_mmq_layout(128, 8, 2048, 512, 8192, true, false, true);
+            require(l128_cmoe.at[6] == 0 && l128_cmoe.mqx_bytes == l128.mqx_bytes &&
+                        l128_cmoe.total == ((l128.mqx_bytes + 255) / 256 * 256),
+                    "8b: custom_moe=true, mixed=false, defer_mqx=true allocates only mqx_");
+
+            const auto l128_cmoe_mix = Engine::compute_metal_moe_mmq_layout(128, 8, 2048, 512, 8192, true, true, true);
+            require(l128_cmoe_mix.at[5] == 0 && l128_cmoe_mix.at[6] > 0 &&
+                        l128_cmoe_mix.total == l128_cmoe_mix.at[6] + l128_cmoe.total,
+                    "8b: custom_moe=true, mixed=true, defer_mqx=true allocates mqu_ + mqx_");
+
+            const auto l128_empty = Engine::compute_metal_moe_mmq_layout(128, 8, 2048, 512, 8192, true, false, false);
+            require(l128_empty.total == 0 && l128_empty.mqx_bytes == 0,
+                    "8b: custom_moe=true, mixed=false, defer_mqx=false has total==0");
+
+            const auto l0 = Engine::compute_metal_moe_mmq_layout(0, 8, 2048, 512, 8192, false, false, true);
+            require(l0.total == 0 && l0.mqx_bytes == 0, "8b: cap_rows==0 produces empty layout");
+        }
+
+        // (c) metal_mmq_target_rows bucketing & independence from scratch_sized_regrow
+        {
+            MetalEndReadTestEngine eng;
+            eng.set_rows_for_target_test(1024);
+            eng.set_scratch_sized_regrow_env(1);
+            eng.set_mmq_sized_alloc_env(0);
+            require(eng.test_mmq_target_rows(64) == 1024,
+                    "8c: mmq_sized_alloc=0 returns rows_ even when scratch_sized_regrow=1");
+
+            eng.set_scratch_sized_regrow_env(0);
+            eng.set_mmq_sized_alloc_env(1);
+            require(eng.test_mmq_target_rows(0) == 1024, "8c: need_rows=0 -> rows_");
+            require(eng.test_mmq_target_rows(-1) == 1024, "8c: need_rows<0 -> rows_");
+            require(eng.test_mmq_target_rows(17) == 128, "8c: 17 -> 128");
+            require(eng.test_mmq_target_rows(64) == 128, "8c: 64 -> 128 (independent of scratch_sized_regrow=0)");
+            require(eng.test_mmq_target_rows(128) == 128, "8c: 128 -> 128");
+            require(eng.test_mmq_target_rows(129) == 256, "8c: 129 -> 256");
+            require(eng.test_mmq_target_rows(200) == 256, "8c: 200 -> 256");
+            require(eng.test_mmq_target_rows(256) == 256, "8c: 256 -> 256");
+            require(eng.test_mmq_target_rows(257) == 512, "8c: 257 -> 512");
+            require(eng.test_mmq_target_rows(512) == 512, "8c: 512 -> 512");
+            require(eng.test_mmq_target_rows(513) == 1024, "8c: 513 -> 1024");
+            require(eng.test_mmq_target_rows(1024) == 1024, "8c: 1024 -> 1024");
+            require(eng.test_mmq_target_rows(2048) == 1024, "8c: 2048 -> 1024");
+
+            eng.set_rows_for_target_test(64);
+            require(eng.test_mmq_target_rows(40) == 64, "8c: rows_=64 clamps bucket 128 to rows_=64");
+        }
+
+        // (d)-(g) Default-OFF invariance, sized materialize, in-prompt safe regrow, release & re-materialize smaller
+        {
+            // Small proportional dimensions (128..1024 rows) so real Metal dmalloc stays < 2 MiB on test hardware.
+            constexpr int kRows = 1024;
+            constexpr int kUsed = 2;
+            constexpr int64_t kEmbd = 64;
+            constexpr int64_t kFfExp = 64;
+            constexpr int64_t kQMax = 128;
+            const auto l128 = Engine::compute_metal_moe_mmq_layout(128, kUsed, kEmbd, kFfExp, kQMax, false, true, true);
+            const auto l256 = Engine::compute_metal_moe_mmq_layout(256, kUsed, kEmbd, kFfExp, kQMax, false, true, true);
+            const auto l1024 = Engine::compute_metal_moe_mmq_layout(kRows, kUsed, kEmbd, kFfExp, kQMax, false, true, true);
+            require(l1024.total == 8 * l128.total && l256.total == 2 * l128.total,
+                    "8d: test fixture dimensions scale 1:2:8");
+
+            MetalEndReadTestEngine eng;
+            eng.setup_temp_stage_fixture(256 * KiB, 16 * GiB, /*env_mode=*/0);
+            eng.setup_sized_deferred_mmq_fixture(kRows, kUsed, kEmbd, kFfExp, kQMax,
+                                                 /*custom_moe=*/false, /*mixed_tiles=*/true, /*has_mqx=*/true);
+            const uint64_t dev_base = eng.tracked_dev_bytes();
+
+            // (d) Default-OFF invariance (unset -1 and explicit 0 both allocate full rows_=1024 even for min_rows=64)
+            for (int off_env : {-1, 0}) {
+                eng.set_mmq_sized_alloc_env(off_env);
+                eng.call_ensure_deferred_mmq(64);
+                require(!eng.deferred_mmq_flag() && eng.deferred_mmq_base() != nullptr &&
+                            eng.deferred_mmq_ptrs_populated(),
+                        "8d: Default-OFF materializes deferred MMQ");
+                require(eng.deferred_mmq_cap_rows() == kRows &&
+                            eng.deferred_mmq_cur_bytes() == l1024.total &&
+                            eng.mqx_bytes_val() == l1024.mqx_bytes,
+                        "8d: Default-OFF allocates full rows_=1024 even when min_rows=64");
+                require(eng.tracked_dev_bytes() == dev_base + (uint64_t) l1024.total,
+                        "8d: Default-OFF tracks exact full allocation bytes");
+                eng.end_read(/*allow_refill=*/false);
+                require(eng.deferred_mmq_flag() && eng.deferred_mmq_base() == nullptr &&
+                            eng.deferred_mmq_cap_rows() == 0 && eng.deferred_mmq_cur_bytes() == 0 &&
+                            eng.tracked_dev_bytes() == dev_base,
+                        "8d: Default-OFF end_read() frees back to dev_base");
+            }
+
+            // (e) Sized materialize (min_rows=64 -> cap_rows=128, exact 1/8 full & mqx_bytes_)
+            eng.set_mmq_sized_alloc_env(1);
+            eng.call_ensure_deferred_mmq(64);
+            void* const p128 = eng.deferred_mmq_base();
+            require(!eng.deferred_mmq_flag() && p128 != nullptr && eng.deferred_mmq_ptrs_populated(),
+                    "8e: min_rows=64 materializes 128-row deferred MMQ");
+            require(eng.deferred_mmq_cap_rows() == 128 &&
+                        eng.deferred_mmq_cur_bytes() == l128.total &&
+                        eng.deferred_mmq_cur_bytes() * 8 == l1024.total &&
+                        eng.mqx_bytes_val() == l128.mqx_bytes,
+                    "8e: 128-row materialize has exact 1/8 bytes and exact mqx_bytes_");
+            require(eng.tracked_dev_bytes() == dev_base + (uint64_t) l128.total,
+                    "8e: tracked dev_alloc_bytes_ equals exact 128-row layout");
+
+            // Fast-path reuse when subsequent call fits in 128-row bucket
+            eng.call_ensure_mqx(100);
+            require(eng.deferred_mmq_base() == p128 && eng.deferred_mmq_cap_rows() == 128,
+                    "8e: min_rows=100 reuses 128-row buffer without realloc");
+
+            // (f) In-prompt safe regrow (64 -> 200 -> 600 => 128 -> 256 -> 1024, drops held_xq_, no leak)
+            const float dummy_x = 1.0f;
+            eng.set_held_x_for_test(&dummy_x, eng.mqx_ptr());
+            eng.call_ensure_mqx(200);
+            void* const p256 = eng.deferred_mmq_base();
+            require(p256 != nullptr && eng.deferred_mmq_ptrs_populated(), "8f: 128->256 regrow populates all 7 ptrs");
+            require(eng.deferred_mmq_cap_rows() == 256 &&
+                        eng.deferred_mmq_cur_bytes() == l256.total &&
+                        eng.mqx_bytes_val() == l256.mqx_bytes,
+                    "8f: 200-row call regrows to 256-row bucket with exact bytes and mqx_bytes_");
+            require(eng.held_xq_ptr() == nullptr, "8f: 128->256 regrow must drop held_xq_");
+            require(eng.is_dev_tracked(p256) && (p128 == p256 || !eng.is_dev_tracked(p128)),
+                    "8f: old 128-row buffer untracked and new 256-row buffer tracked");
+            require(eng.tracked_dev_bytes() == dev_base + (uint64_t) l256.total,
+                    "8f: 128->256 regrow leaves zero leaked bytes");
+
+            eng.set_held_x_for_test(&dummy_x, eng.mqx_ptr());
+            eng.call_ensure_deferred_mmq(600);
+            void* const p1024 = eng.deferred_mmq_base();
+            require(p1024 != nullptr && eng.deferred_mmq_ptrs_populated(),
+                    "8f: 256->1024 regrow populates all 7 ptrs");
+            require(eng.deferred_mmq_cap_rows() == kRows &&
+                        eng.deferred_mmq_cur_bytes() == l1024.total &&
+                        eng.mqx_bytes_val() == l1024.mqx_bytes,
+                    "8f: 600-row call regrows to full 1024-row bucket with exact bytes and mqx_bytes_");
+            require(eng.held_xq_ptr() == nullptr, "8f: 256->1024 regrow must drop held_xq_");
+            require(eng.is_dev_tracked(p1024) && (p256 == p1024 || !eng.is_dev_tracked(p256)),
+                    "8f: old 256-row buffer untracked and new 1024-row buffer tracked");
+            require(eng.tracked_dev_bytes() == dev_base + (uint64_t) l1024.total,
+                    "8f: 256->1024 regrow leaves zero leaked bytes");
+
+            // Smaller call while at 1024 must NOT shrink mid-turn
+            eng.call_ensure_deferred_mmq(64);
+            require(eng.deferred_mmq_base() == p1024 && eng.deferred_mmq_cap_rows() == kRows,
+                    "8f: smaller min_rows=64 while at 1024 is a no-op");
+
+            // (g) Release + re-materialize smaller on next turn (1024 -> release -> 64 -> 128)
+            eng.end_read(/*allow_refill=*/false);
+            require(eng.deferred_mmq_flag() && eng.deferred_mmq_base() == nullptr &&
+                        eng.deferred_mmq_ptrs_cleared() && eng.deferred_mmq_cap_rows() == 0 &&
+                        eng.deferred_mmq_cur_bytes() == 0 && eng.mqx_bytes_val() == l1024.mqx_bytes &&
+                        eng.tracked_dev_bytes() == dev_base,
+                    "8g: end_read() frees 1024-row MMQ, resets cap/cur=0, restores full mqx_bytes_, zero leak");
+
+            eng.call_ensure_mqx(64);
+            require(!eng.deferred_mmq_flag() && eng.deferred_mmq_base() != nullptr &&
+                        eng.deferred_mmq_cap_rows() == 128 &&
+                        eng.deferred_mmq_cur_bytes() == l128.total &&
+                        eng.mqx_bytes_val() == l128.mqx_bytes &&
+                        eng.tracked_dev_bytes() == dev_base + (uint64_t) l128.total,
+                    "8g: next turn min_rows=64 re-materializes smaller 128-row bucket");
+            eng.call_release_deferred_mmq();
+            require(eng.deferred_mmq_flag() && eng.deferred_mmq_base() == nullptr &&
+                        eng.tracked_dev_bytes() == dev_base,
+                    "8g: release frees 128-row buffer cleanly");
+
+            // (i) Capture safety
+            //   (i.1) Unmaterialized during capture: allocates FULL rows_ (1024) and pins captured=true;
+            //         release / end_read must NOT free pinned buffer until metal_invalidate_graphs().
+            {
+                auto s = static_cast<strata::gpu::Stream>(eng.stream_ptr());
+                require(strata::gpu::begin_capture(s) == strata::gpu::kSuccess,
+                        "8i: begin_capture for unmaterialized MMQ check");
+                eng.call_ensure_deferred_mmq(64);
+                strata::gpu::Graph gr{};
+                require(strata::gpu::end_capture(s, &gr) == strata::gpu::kSuccess,
+                        "8i: end_capture for unmaterialized MMQ check");
+                if (gr) strata::gpu::graph_destroy(gr);
+            }
+            void* const p_cap = eng.deferred_mmq_base();
+            require(!eng.deferred_mmq_flag() && p_cap != nullptr && eng.deferred_mmq_captured() &&
+                        eng.deferred_mmq_cap_rows() == kRows &&
+                        eng.deferred_mmq_cur_bytes() == l1024.total &&
+                        eng.mqx_bytes_val() == l1024.mqx_bytes,
+                    "8i: ensure_metal_moe_mmq_buffers(64) during capture allocates full rows_ and pins captured=true");
+            eng.end_read(/*allow_refill=*/false);
+            require(eng.deferred_mmq_base() == p_cap && eng.deferred_mmq_ptrs_populated(),
+                    "8i: end_read() must NOT free capture-pinned MMQ buffer");
+            eng.call_release_deferred_mmq();
+            require(eng.deferred_mmq_base() == p_cap && eng.deferred_mmq_ptrs_populated(),
+                    "8i: release_metal_moe_mmq_buffers() must NOT free capture-pinned MMQ buffer");
+            eng.call_invalidate_graphs();
+            require(!eng.deferred_mmq_captured(), "8i: metal_invalidate_graphs() unpins captured MMQ");
+            eng.end_read(/*allow_refill=*/false);
+            require(eng.deferred_mmq_flag() && eng.deferred_mmq_base() == nullptr &&
+                        eng.tracked_dev_bytes() == dev_base,
+                    "8i: end_read() after metal_invalidate_graphs() reclaims unpinned MMQ cleanly");
+
+            //   (i.2) Already materialized at 128 < rows_: capture calls with min_rows <= cap_rows (32, 64)
+            //         MUST reuse the same buffer without throwing and pin captured=true (so release skips freeing);
+            //         larger min_rows (200 > 128) during capture MUST throw std::logic_error and preserve p128_live;
+            //         a subsequent non-capturing regrow (200) cleanly unpins & upgrades 128 -> 256.
+            eng.call_ensure_deferred_mmq(64);
+            void* const p128_live = eng.deferred_mmq_base();
+            require(p128_live != nullptr && eng.deferred_mmq_cap_rows() == 128 && !eng.deferred_mmq_captured(),
+                    "8i: 128-row buffer live and uncaptured before capture-reuse check");
+            {
+                auto s = static_cast<strata::gpu::Stream>(eng.stream_ptr());
+                require(strata::gpu::begin_capture(s) == strata::gpu::kSuccess,
+                        "8i: begin_capture for capture-reuse check");
+                eng.call_ensure_deferred_mmq(32);
+                eng.call_ensure_mqx(64);
+                strata::gpu::Graph gr{};
+                require(strata::gpu::end_capture(s, &gr) == strata::gpu::kSuccess,
+                        "8i: end_capture for capture-reuse check");
+                if (gr) strata::gpu::graph_destroy(gr);
+            }
+            require(!eng.deferred_mmq_flag() && eng.deferred_mmq_base() == p128_live &&
+                        eng.deferred_mmq_cap_rows() == 128 && eng.deferred_mmq_cur_bytes() == l128.total &&
+                        eng.deferred_mmq_captured() && eng.deferred_mmq_ptrs_match_layout(l128),
+                    "8i: capture with min_rows<=cap_rows reuses 128-row buffer and pins captured=true");
+            eng.call_release_deferred_mmq();
+            eng.end_read(/*allow_refill=*/false);
+            require(eng.deferred_mmq_base() == p128_live && eng.deferred_mmq_captured() &&
+                        eng.deferred_mmq_cap_rows() == 128,
+                    "8i: capture-pinned 128-row buffer must NOT be freed by release or end_read");
+
+            bool threw_cap_regrow = false;
+            {
+                auto s = static_cast<strata::gpu::Stream>(eng.stream_ptr());
+                require(strata::gpu::begin_capture(s) == strata::gpu::kSuccess,
+                        "8i: begin_capture for regrow-during-capture guard");
+                try {
+                    eng.call_ensure_deferred_mmq(200);
+                } catch (const std::logic_error&) {
+                    threw_cap_regrow = true;
+                }
+                strata::gpu::Graph gr{};
+                require(strata::gpu::end_capture(s, &gr) == strata::gpu::kSuccess,
+                        "8i: end_capture for regrow-during-capture guard");
+                if (gr) strata::gpu::graph_destroy(gr);
+            }
+            require(threw_cap_regrow, "8i: regrow during stream capture must throw std::logic_error");
+            require(!eng.deferred_mmq_flag() && eng.deferred_mmq_base() == p128_live &&
+                        eng.deferred_mmq_cap_rows() == 128 && eng.deferred_mmq_cur_bytes() == l128.total &&
+                        eng.deferred_mmq_captured() && eng.deferred_mmq_ptrs_match_layout(l128),
+                    "8i: failed regrow during capture must leave pinned 128-row buffer intact");
+
+            // Non-capturing upgrade from capture-pinned 128 -> 256 invalidates graphs, unpins, and regrows cleanly.
+            eng.call_ensure_deferred_mmq(200);
+            require(!eng.deferred_mmq_flag() && eng.deferred_mmq_base() != nullptr &&
+                        !eng.deferred_mmq_captured() && eng.deferred_mmq_cap_rows() == 256 &&
+                        eng.deferred_mmq_cur_bytes() == l256.total &&
+                        eng.deferred_mmq_ptrs_match_layout(l256) &&
+                        eng.tracked_dev_bytes() == dev_base + (uint64_t) l256.total,
+                    "8i: non-capturing regrow from pinned 128 -> 256 invalidates graphs and upgrades cleanly");
+            eng.end_read(/*allow_refill=*/false);
+            require(eng.deferred_mmq_flag() && eng.deferred_mmq_base() == nullptr &&
+                        eng.deferred_mmq_cap_rows() == 0 && eng.mqx_bytes_val() == l1024.mqx_bytes &&
+                        eng.tracked_dev_bytes() == dev_base,
+                    "8i: cleanup after capture-reuse & regrow-guard check");
+        }
+
+        // (k) Regrow failure & recovery hygiene:
+        //     (1) Headroom-shrink throw during 128 -> 256 regrow leaves previous 128-row buffer & pointers intact,
+        //         and subsequent retry recovers cleanly.
+        //     (2) Full 128 -> 256 -> 512 -> 1024 -> release -> 128 -> release cycle maintains exact layout offsets
+        //         and mqx_bytes_ consistency with zero leaked bytes.
+        {
+            constexpr int kRows = 1024;
+            constexpr int kUsed = 2;
+            constexpr int64_t kEmbd = 64;
+            constexpr int64_t kFfExp = 64;
+            constexpr int64_t kQMax = 128;
+            const auto l128 = Engine::compute_metal_moe_mmq_layout(128, kUsed, kEmbd, kFfExp, kQMax, false, true, true);
+            const auto l256 = Engine::compute_metal_moe_mmq_layout(256, kUsed, kEmbd, kFfExp, kQMax, false, true, true);
+            const auto l512 = Engine::compute_metal_moe_mmq_layout(512, kUsed, kEmbd, kFfExp, kQMax, false, true, true);
+            const auto l1024 = Engine::compute_metal_moe_mmq_layout(kRows, kUsed, kEmbd, kFfExp, kQMax, false, true, true);
+
+            MetalEndReadTestEngine eng;
+            eng.setup_temp_stage_fixture(256 * KiB, 16 * GiB, /*env_mode=*/0);
+            eng.setup_sized_deferred_mmq_fixture(kRows, kUsed, kEmbd, kFfExp, kQMax,
+                                                 /*custom_moe=*/false, /*mixed_tiles=*/true, /*has_mqx=*/true);
+            eng.setup_reclaim_and_reseed_layers(/*with_draft=*/false);
+            eng.populate_slab(0, {0, 1});
+            eng.populate_slab(0, {2, 3});
+            eng.set_mmq_sized_alloc_env(1);
+            const uint64_t dev_base = eng.tracked_dev_bytes();
+
+            eng.call_ensure_deferred_mmq(64);
+            void* const p128 = eng.deferred_mmq_base();
+            require(p128 != nullptr && eng.deferred_mmq_ptrs_match_layout(l128),
+                    "8k: initial 128-row pointers & mqx_bytes_ match layout");
+            const float dummy_x = 1.0f;
+            eng.set_held_x_for_test(&dummy_x, eng.mqx_ptr());
+
+            // Inject throw on 2nd on_drop_recordings() call (inside metal_proactive_prompt_headroom -> shrink_cache).
+            const size_t cap = eng.small_ram_cap();
+            eng.use_real_alloc_delta = false;
+            eng.mock_non_cache_metal = cap - eng.cache_bytes() - (l256.total - l128.total) + 32 * KiB;
+            eng.drop_recordings_calls = 0;
+            eng.fail_drop_recordings_on_call = 2;
+            bool threw_headroom = false;
+            try {
+                eng.call_ensure_deferred_mmq(200);
+            } catch (const std::runtime_error&) {
+                threw_headroom = true;
+            }
+            eng.fail_drop_recordings_on_call = 0;
+            require(threw_headroom, "8k: headroom-shrink failure during regrow must propagate");
+            require(!eng.deferred_mmq_flag() && eng.deferred_mmq_base() == p128 &&
+                        eng.deferred_mmq_cap_rows() == 128 && eng.deferred_mmq_cur_bytes() == l128.total &&
+                        eng.deferred_mmq_ptrs_match_layout(l128) && eng.held_xq_ptr() == nullptr &&
+                        eng.tracked_dev_bytes() == dev_base + (uint64_t) l128.total,
+                    "8k: headroom-shrink failure must leave previous 128-row buffer & pointers intact with 0 leak");
+
+            // Recovery & full bucket ladder pointer/mqx_bytes_ verification: 128 -> 256 -> 512 -> 1024 -> release -> 128 -> release
+            eng.mock_non_cache_metal = 0;
+            eng.call_ensure_deferred_mmq(200);
+            require(eng.deferred_mmq_cap_rows() == 256 && eng.deferred_mmq_cur_bytes() == l256.total &&
+                        eng.deferred_mmq_ptrs_match_layout(l256) &&
+                        eng.tracked_dev_bytes() == dev_base + (uint64_t) l256.total,
+                    "8k: retry after headroom failure recovers cleanly to 256-row layout");
+            eng.call_ensure_deferred_mmq(400);
+            require(eng.deferred_mmq_cap_rows() == 512 && eng.deferred_mmq_cur_bytes() == l512.total &&
+                        eng.deferred_mmq_ptrs_match_layout(l512) &&
+                        eng.tracked_dev_bytes() == dev_base + (uint64_t) l512.total,
+                    "8k: 256 -> 512 regrow matches exact 512-row layout & mqx_bytes_");
+            eng.call_ensure_deferred_mmq(900);
+            require(eng.deferred_mmq_cap_rows() == kRows && eng.deferred_mmq_cur_bytes() == l1024.total &&
+                        eng.deferred_mmq_ptrs_match_layout(l1024) &&
+                        eng.tracked_dev_bytes() == dev_base + (uint64_t) l1024.total,
+                    "8k: 512 -> 1024 regrow matches exact full layout & mqx_bytes_");
+            eng.call_release_deferred_mmq();
+            require(eng.deferred_mmq_flag() && eng.deferred_mmq_base() == nullptr &&
+                        eng.deferred_mmq_ptrs_cleared() && eng.deferred_mmq_cap_rows() == 0 &&
+                        eng.deferred_mmq_cur_bytes() == 0 && eng.mqx_bytes_val() == l1024.mqx_bytes &&
+                        eng.tracked_dev_bytes() == dev_base,
+                    "8k: release clears all pointers, restores full mqx_bytes_, and returns to dev_base");
+            eng.call_ensure_mqx(64);
+            require(eng.deferred_mmq_cap_rows() == 128 && eng.deferred_mmq_cur_bytes() == l128.total &&
+                        eng.deferred_mmq_ptrs_match_layout(l128) &&
+                        eng.tracked_dev_bytes() == dev_base + (uint64_t) l128.total,
+                    "8k: re-materialize after release restores exact 128-row layout & mqx_bytes_");
+            eng.call_release_deferred_mmq();
+            require(eng.deferred_mmq_flag() && eng.deferred_mmq_base() == nullptr &&
+                        eng.mqx_bytes_val() == l1024.mqx_bytes && eng.tracked_dev_bytes() == dev_base,
+                    "8k: final release returns cleanly to dev_base");
+        }
+
+        // (h) take_prompt() proactive headroom uses sized target & delta bytes (avoids unnecessary evictions)
+        {
+            constexpr int kRows = 1024;
+            constexpr int kUsed = 2;
+            constexpr int64_t kEmbd = 64;
+            constexpr int64_t kFfExp = 64;
+            constexpr int64_t kQMax = 128;
+            const auto l128 = Engine::compute_metal_moe_mmq_layout(128, kUsed, kEmbd, kFfExp, kQMax, false, true, true);
+            const auto l256 = Engine::compute_metal_moe_mmq_layout(256, kUsed, kEmbd, kFfExp, kQMax, false, true, true);
+            const auto l1024 = Engine::compute_metal_moe_mmq_layout(kRows, kUsed, kEmbd, kFfExp, kQMax, false, true, true);
+
+            MetalEndReadTestEngine eng;
+            eng.setup_scratch_shrink_fixture(/*prompt_rows=*/kRows, 16 * GiB, /*max_read_rows=*/kRows);
+            eng.set_short_read_no_stage_max(0);
+            eng.set_scratch_sized_regrow_env(0);  // keep scratch at 31 few rows for take_prompt(20)
+            eng.set_mmq_sized_alloc_env(1);
+            eng.end_read(/*allow_refill=*/false);  // shrinks scratch to 31 rows
+            eng.setup_sized_deferred_mmq_fixture(kRows, kUsed, kEmbd, kFfExp, kQMax,
+                                                 /*custom_moe=*/false, /*mixed_tiles=*/true, /*has_mqx=*/true);
+            eng.setup_reclaim_and_reseed_layers(/*with_draft=*/false);
+            eng.populate_slab(0, {0, 1});
+            eng.populate_slab(0, {2, 3});
+            const size_t cap = eng.small_ram_cap();
+            const size_t slabs_before = eng.slab_count();
+            const size_t cache_before = eng.cache_bytes();
+            require(cap != SIZE_MAX && slabs_before == 2, "8h: 16 GiB cap and 2 slabs ready");
+
+            // Keep scratch at few (31 rows) and test take_prompt(20) (in 17..31 -> no scratch regrow, MMQ only!):
+            // Leave headroom strictly between l128.total and l1024.total so sized MMQ fits with 0 evictions!
+            const size_t room_above_128 = l128.total + 64 * KiB;
+            require(room_above_128 < l1024.total, "8h: 128-row + 64 KiB must be strictly below 1024-row total");
+            eng.use_real_alloc_delta = false;
+            eng.mock_non_cache_metal = cap - cache_before - room_above_128;
+            eng.set_prompt_shrink(/*active=*/false, 0);
+
+            eng.call_take_prompt(20);
+            void* const tp128 = eng.deferred_mmq_base();
+            require(!eng.deferred_mmq_flag() && tp128 != nullptr &&
+                        eng.deferred_mmq_cap_rows() == 128 &&
+                        eng.deferred_mmq_cur_bytes() == l128.total,
+                    "8h: take_prompt(20) with mmq_sized_alloc=1 materializes 128-row MMQ");
+            require(eng.slab_count() == slabs_before && eng.cache_bytes() == cache_before,
+                    "8h: take_prompt(20) sized MMQ fits in headroom with 0 slab evictions (vs full 1024 evicting)");
+
+            // Repeat take_prompt(25) stays inside 128-row bucket with 0 realloc and 0 evictions.
+            eng.call_take_prompt(25);
+            require(eng.deferred_mmq_base() == tp128 && eng.deferred_mmq_cap_rows() == 128 &&
+                        eng.slab_count() == slabs_before,
+                    "8h: take_prompt(25) reuses 128-row MMQ with 0 evictions");
+
+            // Tighten headroom so delta (l256 - l128) exceeds remaining room by 32 KiB and verify take_prompt(200)
+            // triggers proactive shrink and upgrades 128 -> 256 cleanly (with scratch also regrown).
+            eng.set_scratch_sized_regrow_env(1);
+            eng.mock_non_cache_metal = cap - cache_before - (l256.total - l128.total) + 32 * KiB;
+            eng.call_take_prompt(200);
+            require(!eng.deferred_mmq_flag() && eng.deferred_mmq_cap_rows() == 256 &&
+                        eng.deferred_mmq_cur_bytes() == l256.total &&
+                        eng.mqx_bytes_val() == l256.mqx_bytes,
+                    "8h: take_prompt(200) upgrades MMQ 128 -> 256 cleanly");
+            require(eng.slab_count() < slabs_before && eng.cache_bytes() < cache_before,
+                    "8h: take_prompt(200) proactively shrinks cache when delta exceeds cap");
+            eng.end_read(/*allow_refill=*/false);
+            require(eng.deferred_mmq_flag() && eng.deferred_mmq_base() == nullptr &&
+                        eng.deferred_mmq_cap_rows() == 0,
+                    "8h: end_read() releases 256-row MMQ cleanly");
+
+            // Contrast under identical room_above_128 with Default-OFF (0): full 1024-row MMQ evicts slabs!
+            eng.setup_reclaim_and_reseed_layers(/*with_draft=*/false);
+            eng.populate_slab(0, {0, 1});
+            eng.populate_slab(0, {2, 3});
+            const size_t off_slabs_before = eng.slab_count();
+            const size_t off_cache_before = eng.cache_bytes();
+            eng.set_mmq_sized_alloc_env(0);
+            eng.mock_non_cache_metal = cap - off_cache_before - room_above_128;
+            eng.call_take_prompt(20);
+            require(eng.deferred_mmq_cap_rows() == kRows && eng.deferred_mmq_cur_bytes() == l1024.total,
+                    "8h: Default-OFF take_prompt(20) allocates full 1024-row MMQ");
+            require(eng.slab_count() < off_slabs_before && eng.cache_bytes() < off_cache_before,
+                    "8h: Default-OFF take_prompt(20) evicts slabs under identical headroom");
+            eng.end_read(/*allow_refill=*/false);
+        }
+
+        // (j) 6-slot (has_mqx=false) sized materialize + eager (total==0) no-op guard
+        {
+            constexpr int kRows = 1024;
+            const auto l128_6 = Engine::compute_metal_moe_mmq_layout(128, 2, 64, 64, 128, false, true, false);
+            MetalEndReadTestEngine eng;
+            eng.setup_temp_stage_fixture(256 * KiB, 16 * GiB, /*env_mode=*/0);
+            int dummy_mqx = 77;
+            eng.set_mqx_resident_for_test(&dummy_mqx, 9999);
+            eng.setup_sized_deferred_mmq_fixture(kRows, 2, 64, 64, 128,
+                                                 /*custom_moe=*/false, /*mixed_tiles=*/true, /*has_mqx=*/false);
+            eng.set_mmq_sized_alloc_env(1);
+            const uint64_t dev_base = eng.tracked_dev_bytes();
+
+            eng.call_ensure_mqx(64);
+            require(eng.deferred_mmq_flag() && eng.deferred_mmq_base() == nullptr &&
+                        eng.mqx_ptr() == &dummy_mqx && eng.mqx_bytes_val() == 9999,
+                    "8j: 6-slot ensure_metal_mqx_buffer(64) is a no-op and leaves resident mqx_ untouched");
+
+            eng.call_ensure_deferred_mmq(64);
+            require(!eng.deferred_mmq_flag() && eng.deferred_mmq_base() != nullptr &&
+                        eng.deferred_mmq_cap_rows() == 128 &&
+                        eng.deferred_mmq_cur_bytes() == l128_6.total &&
+                        eng.mqx_ptr() == &dummy_mqx && eng.mqx_bytes_val() == 9999 &&
+                        eng.tracked_dev_bytes() == dev_base + (uint64_t) l128_6.total,
+                    "8j: 6-slot sized materialize allocates 128-row MoE MMQ without touching resident mqx_");
+            eng.call_release_deferred_mmq();
+            require(eng.deferred_mmq_flag() && eng.deferred_mmq_base() == nullptr &&
+                        eng.mqx_ptr() == &dummy_mqx && eng.mqx_bytes_val() == 9999 &&
+                        eng.tracked_dev_bytes() == dev_base,
+                    "8j: 6-slot release preserves resident mqx_ and frees back to dev_base");
+            eng.set_mqx_resident_for_test(nullptr);
+
+            // Eager mode (metal_moe_mmq_total_ == 0) with mmq_sized_alloc=1 must be a total no-op
+            eng.setup_deferred_mmq_fixture(0, /*has_mqx=*/false);
+            eng.set_mmq_sized_alloc_env(1);
+            eng.call_ensure_deferred_mmq(64);
+            eng.call_ensure_mqx(64);
+            require(!eng.deferred_mmq_flag() && eng.deferred_mmq_base() == nullptr &&
+                        eng.deferred_mmq_cap_rows() == 0 && eng.tracked_dev_bytes() == dev_base,
+                    "8j: eager mode (total==0) with mmq_sized_alloc=1 is an instant no-op");
         }
     }
 
