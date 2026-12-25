@@ -4188,17 +4188,44 @@ private:
         return Restored::ok;
     }
 
-    /// pin_auto_prefix() with a non-destructive Metal 2-segment KV CoW snapshot (STRATA_METAL_KV_COW=1).
-    /// Restored::other: no snapshot was taken (the host copy goes on).
+    /// pin_auto_prefix() with a non-destructive 2-segment KV CoW snapshot (hybrid `[0, cow_len)` CoW slab
+    /// + `[cow_len, at)` host-RAM tail rows). Restored::other: no snapshot was taken (the host copy goes on).
     Restored pin_auto_prefix_cow2(Slot& s, int64_t at, size_t lazy_idx, bool* captured_new,
                                   std::string* existing_disk_path) {
         const int64_t blk = cow2_idx_block();
-        if (blk <= 0 || (at % blk) != 0 || at <= cow2_min_len()) return Restored::other;
+        if (blk <= 0) return Restored::other;
         const bool already_bound = (s.kv_cow_id != 0);
-        if (!already_bound && !s.rows.empty()) return Restored::other;
-        if (!already_bound && cow2_bound_id() != 0) return Restored::other;
-        if (already_bound && (at != s.kv_cow_len || !cow2_has(s.kv_cow_id))) return Restored::other;
-        if (!already_bound && !cow2_keep_live_supported()) return Restored::other;
+        int64_t cow_len = 0;
+        if (!already_bound) {
+            if (!s.rows.empty() || cow2_bound_id() != 0 || !cow2_keep_live_supported()) return Restored::other;
+            const int64_t aligned_at = (at / blk) * blk;
+            if (aligned_at <= cow2_min_len()) return Restored::other;
+            cow_len = aligned_at;
+        } else {
+            if (!cow2_has(s.kv_cow_id) || cow2_bound_id() != s.kv_cow_id ||
+                s.kv_cow_len <= cow2_min_len() || (s.kv_cow_len % blk) != 0)
+                return Restored::other;
+            if (at >= s.kv_cow_len) {
+                cow_len = s.kv_cow_len;
+            } else {
+                const int64_t aligned_at = (at / blk) * blk;
+                if (aligned_at <= cow2_min_len()) return Restored::other;
+                cow_len = aligned_at;
+            }
+        }
+        std::vector<Rows> shared_rows;
+        int64_t save_from = cow_len;
+        if (already_bound && at > cow_len) {
+            for (const Rows& r : s.rows) {
+                if (save_from >= at) break;
+                if (!r.blob || r.keep <= 0 || r.first != save_from) break;
+                const int64_t want = std::min(r.keep, at - r.first);
+                shared_rows.push_back({r.blob, r.first, r.count, want});
+                save_from += want;
+            }
+        }
+        const int64_t tail_n = at - save_from;
+        const size_t tail_bytes = tail_n > 0 ? (size_t) tail_n * e_.row_bytes() : 0;
 
         const auto marks = prefix_marks(s, at);
         if (marks.empty()) return Restored::other;
@@ -4207,6 +4234,8 @@ private:
             if (m && m->state) cur_blobs.push_back(m->state.get());
             if (m && m->logits) cur_blobs.push_back(m->logits.get());
         }
+        for (const Rows& r : shared_rows)
+            if (r.blob) cur_blobs.push_back(r.blob.get());
         std::sort(cur_blobs.begin(), cur_blobs.end());
         cur_blobs.erase(std::unique(cur_blobs.begin(), cur_blobs.end()), cur_blobs.end());
 
@@ -4220,25 +4249,39 @@ private:
         } else {
             if (cow2_has_capture_bytes()) {
                 const size_t est_cow = cow2_capture_bytes();
-                if (est_cow > budget || (auto_admit && !auto_admit(est_cow)) ||
-                    !fit_auto_pins(cur_blobs, est_cow, keep_ptr)) {
-                    // Do not split live buffers when the prospective slab cannot fit; let host-RAM pin_auto_prefix try `[0, at)`.
+                const size_t est_total = (est_cow > SIZE_MAX - tail_bytes) ? SIZE_MAX : (est_cow + tail_bytes);
+                if (est_total > budget || (auto_admit && !auto_admit(est_total)) ||
+                    !fit_auto_pins(cur_blobs, est_total, keep_ptr)) {
+                    // Do not split live buffers when the prospective slab + tail cannot fit; let host-RAM pin_auto_prefix try `[0, at)`.
                     return Restored::other;
                 }
-            } else if (!fit_auto_pins(cur_blobs, 0, keep_ptr)) {
+            } else if (tail_bytes > budget || (auto_admit && !auto_admit(tail_bytes)) ||
+                       !fit_auto_pins(cur_blobs, tail_bytes, keep_ptr)) {
                 return Restored::memory;
             }
-            id = cow2_capture_keep_live(at);
+            id = cow2_capture_keep_live(cow_len);
             if (id == 0) return Restored::other;
-            // `s` now owns ref #1 of the live slab bound to seq 0 (no host-RAM rows copied).
+            // `s` now owns ref #1 of the live slab bound to seq 0 (no host-RAM rows copied for `[0, cow_len)`).
             s.kv_cow_id = id;
-            s.kv_cow_len = at;
+            s.kv_cow_len = cow_len;
         }
 
         const size_t cow = is_pinned_kv_cow(id) ? 0 : cow2_bytes(id);
-        if (cow > budget || (auto_admit && !auto_admit(cow)) || !fit_auto_pins(cur_blobs, 0, keep_ptr, id)) {
+        const size_t total_need = (cow > SIZE_MAX - tail_bytes) ? SIZE_MAX : (cow + tail_bytes);
+        if (total_need > budget || (auto_admit && !auto_admit(total_need)) ||
+            !fit_auto_pins(cur_blobs, tail_bytes, keep_ptr, id)) {
             // `s` keeps ref #1 cleanly so live Turn 1 and subsequent branch_kv_cow(at) reuse the slab.
             return Restored::memory;
+        }
+
+        BlobPtr tail_blob;
+        if (tail_bytes > 0) {
+            tail_blob = blob(tail_bytes);
+            if (!tail_blob) {
+                // `s` keeps ref #1 cleanly; no retain performed yet.
+                return Restored::memory;
+            }
+            e_.save_rows(save_from, tail_n, tail_blob->data());
         }
         if (!cow2_retain(id)) {
             // `s` keeps ref #1 cleanly; no leak or dangling handle.
@@ -4248,10 +4291,12 @@ private:
         Slot in;
         KvCowSlotGuard in_cow_guard{*this, in};
         in.kv_cow_id = id;
-        in.kv_cow_len = at;
+        in.kv_cow_len = cow_len;
         in.seq.assign(s.seq.begin(), s.seq.begin() + (std::ptrdiff_t) at);
         in.prompt = at;
         for (const Checkpoint* m : marks) in.marks.push_back(*m);
+        for (Rows& r : shared_rows) in.rows.push_back(std::move(r));
+        if (tail_blob) in.rows.push_back({std::move(tail_blob), save_from, tail_n, tail_n});
         const size_t entry_bytes = slot_bytes(in);
         if (keep_ptr) {
             PinnedEntry& entry = auto_prefixes_[lazy_idx];
@@ -7511,15 +7556,32 @@ private:
             if (s.marks.empty()) return false;
             const int64_t end = s.marks.back().pos;
             if (at <= 0 || at >= end || end < o_.park_min) return false;
-            const bool reusing = s.kv_cow_id != 0;
-            if (!reusing && !s.rows.empty()) return false;
-            if (reusing && (at != s.kv_cow_len || !cow2_has(s.kv_cow_id) || cow2_bound_id() != s.kv_cow_id))
-                return false;
             const int64_t blk = cow2_idx_block();
-            if (blk <= 0 || (at % blk) != 0 || at <= cow2_min_len()) return false;
+            if (blk <= 0) return false;
+            const bool reusing = s.kv_cow_id != 0;
+            int64_t cow_len = 0;
+            int64_t existing_cov = 0;
+            if (!reusing) {
+                if (!s.rows.empty()) return false;
+                const int64_t aligned_at = (at / blk) * blk;
+                if (aligned_at <= cow2_min_len()) return false;
+                cow_len = aligned_at;
+                existing_cov = cow_len;
+            } else {
+                if (!cow2_has(s.kv_cow_id) || cow2_bound_id() != s.kv_cow_id) return false;
+                if (at < s.kv_cow_len || (at - s.kv_cow_len) > 4096) return false;
+                cow_len = s.kv_cow_len;
+                if (cow_len <= cow2_min_len() || (cow_len % blk) != 0) return false;
+                existing_cov = cow_len;
+                for (const Rows& r : s.rows) {
+                    if (!r.blob || r.keep <= 0 || r.first != existing_cov) return false;
+                    existing_cov += r.keep;
+                }
+                if (existing_cov > end) return false;
+            }
 
             const size_t row = e_.row_bytes();
-            const int64_t saved_tail = reusing ? std::max(rows_end(s), at) : at;
+            const int64_t saved_tail = existing_cov;
             const size_t tail_bytes = end > saved_tail ? (size_t) (end - saved_tail) * row : 0;
             const size_t fit_extra = tail_bytes + (reusing ? 0 : (size_t) end * row);
 
@@ -7552,6 +7614,7 @@ private:
             // Prepare `b` before mutating engine state so allocation failures roll back cleanly.
             const std::vector<Checkpoint>& preview_marks = marks_guard.active ? marks_guard.saved : s.marks;
             Slot b;
+            KvCowSlotGuard b_cow_guard{*this, b};
             b.seq.assign(s.seq.begin(), s.seq.begin() + (std::ptrdiff_t) at);
             b.prompt = std::min(s.prompt, at);
             b.lineage_id = ++next_lineage_;
@@ -7559,19 +7622,22 @@ private:
                 if (m.pos <= at) b.marks.push_back(m);
             if (s.last_prefix > 0 && s.last_prefix <= at && has_mark(b, s.last_prefix)) b.last_prefix = s.last_prefix;
             if (s.last_fork > 0 && s.last_fork <= at && has_mark(b, s.last_fork)) b.last_fork = s.last_fork;
+            const size_t max_rows = s.rows.size() + (tail_blob ? 1u : 0u);
+            s.rows.reserve(max_rows);
+            b.rows.reserve(max_rows);
             const std::vector<uint8_t> drop_mask =
                 ephemeral_guard_ ? std::vector<uint8_t>{} : compute_eager_drop_mask(slots_.size());
 
             uint64_t id = 0;
             if (!reusing) {
-                id = e_.capture_kv_cow_prefix(at, end, tail_blob ? tail_blob->data() : nullptr);
+                id = e_.capture_kv_cow_prefix(cow_len, end, tail_blob ? tail_blob->data() : nullptr);
                 if (id == 0) {
                     evict_guard.restore();
                     marks_guard.restore();
                     return false;
                 }
                 s.kv_cow_id = id;
-                s.kv_cow_len = at;
+                s.kv_cow_len = cow_len;
                 s.rows.clear();
                 // Case A: capture gave 1 cache_ref for parked `s`; retain 1 more for active `b`.
                 if (!cow2_retain(id)) {
@@ -7581,12 +7647,25 @@ private:
                     evict_guard.commit();
                     apply_eager_drop_mask(drop_mask);
                     commit_staged_evictions(staged);
+                    // capture_kv_cow_prefix() replaced the suffix VMM buffer; restore [cow_len, at) on GPU
+                    // before returning false so fallback branch(at, full_live=true) leaves [0, at) bit-exact.
+                    if (at > cow_len && row > 0 && !s.rows.empty()) {
+                        try {
+                            ScopedValueGuard slot_load_guard(loading_slot_, from);
+                            const Rows& r = s.rows.back();
+                            e_.load_rows(r.blob->data(), r.first, r.count, cow_len, at - cow_len);
+                        } catch (...) {
+                            clear_slot_keep_gpu(from);
+                            e_.reset();
+                            throw;
+                        }
+                    }
                     return false;
                 }
             } else {
                 if (tail_blob) e_.save_rows(saved_tail, end - saved_tail, tail_blob->data());
                 // Case B: `s` already owns 1 cache_ref; capture increments cache_refs by +1 for `b`.
-                id = e_.capture_kv_cow_prefix(at, end, nullptr);
+                id = e_.capture_kv_cow_prefix(cow_len, end, nullptr);
                 if (id == 0) {
                     evict_guard.restore();
                     marks_guard.restore();
@@ -7595,17 +7674,42 @@ private:
             }
 
             b.kv_cow_id = id;
-            b.kv_cow_len = at;
+            b.kv_cow_len = cow_len;
             if (tail_blob) s.rows.push_back({std::move(tail_blob), saved_tail, end - saved_tail, end - saved_tail});
+            if (at > cow_len && row > 0) {
+                for (const Rows& r : s.rows) {
+                    if (r.first >= at) break;
+                    if (r.first + r.keep <= cow_len) continue;
+                    const int64_t want = std::min(r.keep, at - r.first);
+                    b.rows.push_back({r.blob, r.first, r.count, want});
+                }
+            }
             cut(s, end);
             (void) marks_guard.release_saved();
             evict_guard.commit();
             apply_eager_drop_mask(drop_mask);
             commit_staged_evictions(staged);
 
+            // Populate GPU suffix [cow_len, at) BEFORE detaching `from` / switching `cur_ = to`:
+            // if load_rows() throws (e.g. KvFull), `cur_` remains `from` owning `phys`, preserving the
+            // `slots_[cur_].gpu_seq == active_seq_` invariant across callers such as `BranchScope`.
+            if (!b.rows.empty()) {
+                try {
+                    ScopedValueGuard slot_load_guard(loading_slot_, from);
+                    for (const Rows& r : b.rows) {
+                        e_.load_rows(r.blob->data(), r.first, r.count, r.first, r.keep);
+                    }
+                } catch (...) {
+                    clear_slot_keep_gpu(from);
+                    e_.reset();
+                    throw;
+                }
+            }
+
             detach_gpu_from_slot(from);
             const size_t to = take(from);
             move_slot_into(slots_[to], std::move(b));
+            b_cow_guard.armed = false;
             attach_gpu_to_slot(to, phys);
             cur_ = to;
             cur_fresh_ = true;

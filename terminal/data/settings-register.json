@@ -48833,6 +48833,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_CUDA_COPY_SEQ_BATCH",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 7992,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "cuda/poly",
+   "note": "Default OFF (0); set =1 to batch CUDA sequence KV/state copies (copy_seq_many) during coalesced shared-prefix fanout with a single stream synchronization (CUDA-only; engine/src/poly/engine.cpp).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_CUDA_DRAFT_GRAPH",
    "backends": [
     "cuda"
