@@ -3065,7 +3065,7 @@ struct Session {
                         const bool is_oom = msg.find("out of memory") != std::string::npos ||
                                             msg.find("Out of memory") != std::string::npos ||
                                             msg.find("no VRAM") != std::string::npos;
-                        if (!engine.has_own_blocks() || !is_oom || use.t <= 1) throw;
+                        if (!engine.has_own_blocks() || engine.is_split() || !is_oom || use.t <= 1) throw;
                         active_tree = nullptr;
                         if (active_tree16 != nullptr) {
                             active_tree16 = nullptr;

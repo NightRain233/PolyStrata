@@ -2806,13 +2806,32 @@ void Qwen4::load_block_drafter() {
     const bool want_batch_df2 =
         opt_.batch > 0 && poly_batch_df2_enabled() && !split_ && !next_ && !pass_ && !basinkv_on() && kv_ring() == 0 &&
         !loop_on() && effective_batch_mtp_mode() != BatchMtpMode::kOn;
-    if (split_ || (opt_.batch > 0 && !hybrid_df2_enabled() && !want_batch_df2)) {
+    if (!split_dflash2_stage_ok(split_, end_ >= 0, split_dflash2_enabled(), opt_.batch, hybrid_df2_enabled(),
+                                want_batch_df2)) {
         std::fprintf(stderr, "strata-poly: DFlash2 drafter disabled (%s)\n",
-                     split_ ? "--layer-split is active" : "--batch > 0 is active");
+                     (split_ && (end_ >= 0 || !split_dflash2_enabled())) ? "--layer-split is active"
+                                                                         : "--batch > 0 is active");
         return;
     }
 #endif
     batch_df2_on_ = want_batch_df2;
+    df2_max_tap_il_ = -1;
+    const char* env_df2_tap = std::getenv("STRATA_POLY_DF2_TAP");
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (split_) {
+        std::vector<int> pre_taps;
+        if (read_dflash2_tap_layers(opt_.draft_model, pre_taps)) {
+            const bool pre_bi = split_dflash2_use_block_input(pre_taps.data(), pre_taps.size(), n_layer_, env_df2_tap);
+            if (!split_dflash2_taps_local(pre_taps.data(), pre_taps.size(), pre_bi, lo_, hi_, n_layer_)) {
+                std::fprintf(stderr,
+                             "strata-poly: DFlash2 drafter disabled (split stage [%d, %d) does not cover all %zu tap layers)\n",
+                             lo_, hi_, pre_taps.size());
+                df2_tap_block_input_ = false;
+                return;
+            }
+        }
+    }
+#endif
     ck(cudaStreamSynchronize(cs(st_)), "dflash2 load sync");
 
     DFlash2Drafter::LoadOptions opts;
@@ -2827,6 +2846,19 @@ void Qwen4::load_block_drafter() {
     std::string err;
     if (!d->load(opt_.draft_model, device_, err, opts))
         throw std::runtime_error("failed to load DFlash2 drafter (" + opt_.draft_model + "): " + err);
+
+    const auto& taps = d->tap_layers();
+    // RadixArk Qwen4-35B-A3B-DFlash2 was trained on post-HC-mix block-input taps (`xn_` at `tap_layer + 1`,
+    // matching aux_hidden_state_layers and upstream Strata `tap_plan::Style::BlockInput`).
+    // STRATA_POLY_DF2_TAP=output rolls back to legacy post-layer `mean(r_)` output taps.
+    df2_tap_block_input_ = split_dflash2_use_block_input(taps.data(), taps.size(), n_layer_, env_df2_tap);
+    if (split_ && !split_dflash2_taps_local(taps.data(), taps.size(), df2_tap_block_input_, lo_, hi_, n_layer_)) {
+        std::fprintf(stderr,
+                     "strata-poly: DFlash2 drafter disabled (split stage [%d, %d) does not cover all %zu tap layers)\n",
+                     lo_, hi_, taps.size());
+        df2_tap_block_input_ = false;
+        return;
+    }
 
     const uint8_t* te = tok_embd_;
     const uint32_t tt = tok_type_;
@@ -2921,29 +2953,13 @@ void Qwen4::load_block_drafter() {
     }
 
     df2_tap_slot_.assign((size_t) n_layer_, -1);
-    const auto& taps = d->tap_layers();
-    bool can_block_input = !taps.empty();
-    for (int s = 0; s < (int) taps.size(); ++s) {
-        if (taps[(size_t) s] < 0 || taps[(size_t) s] + 1 >= n_layer_) {
-            can_block_input = false;
-            break;
-        }
-    }
-    // RadixArk Qwen4-35B-A3B-DFlash2 was trained on post-HC-mix block-input taps (`xn_` at `tap_layer + 1`,
-    // matching vLLM/SGLang aux_hidden_state_layers and upstream Strata `tap_plan::Style::BlockInput`).
-    // STRATA_POLY_DF2_TAP=output rolls back to legacy post-layer `mean(r_)` output taps.
-    df2_tap_block_input_ = can_block_input;
-    if (const char* env_tap = std::getenv("STRATA_POLY_DF2_TAP"); env_tap && *env_tap) {
-        if (std::strcmp(env_tap, "output") == 0 || std::strcmp(env_tap, "0") == 0) {
-            df2_tap_block_input_ = false;
-        } else if (std::strcmp(env_tap, "block-input") == 0 || std::strcmp(env_tap, "block_input") == 0 ||
-                   std::strcmp(env_tap, "block") == 0 || std::strcmp(env_tap, "1") == 0) {
-            df2_tap_block_input_ = can_block_input;
-        }
-    }
+    df2_max_tap_il_ = -1;
     for (int s = 0; s < (int) taps.size(); ++s) {
         const int il = taps[(size_t) s] + (df2_tap_block_input_ ? 1 : 0);
-        if (il >= 0 && il < n_layer_) df2_tap_slot_[(size_t) il] = s;
+        if (il >= 0 && il < n_layer_) {
+            df2_tap_slot_[(size_t) il] = s;
+            if (il > df2_max_tap_il_) df2_max_tap_il_ = il;
+        }
     }
 
     const size_t tap_floats = (size_t) d->n_taps() * (size_t) n_embd_;
@@ -10702,13 +10718,23 @@ void Qwen4::on_graph_launch() {
         p->prepare_for_graph(st_);
         p->mark_device_state_dirty();
     }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    if (split_ && split_dflash2_enabled() && !next_ && windowed_ && !recording_ && !halves_ &&
+        (card_routes() || bell_) && df2_ && df2_tap_block_input_ && df2_early_commit_ && !tree_verify_ &&
+        !in_read_ && !df2_in_replay_ && !df2_ring_dirty_ && df2_row_off_ == 0 && !rows_of_ && !in_step_ &&
+        df2_max_tap_il_ >= lo_ && df2_max_tap_il_ < hi_) {
+        df2_l36_ev_ready_ = true;
+    }
+#endif
 }
 
 void Qwen4::on_whole_window_graph_launch() {
     on_graph_launch();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
     if (!halves_ && df2_ && df2_tap_block_input_ && df2_early_commit_ && !tree_verify_ && !in_read_ &&
-        !df2_in_replay_ && !df2_ring_dirty_ && !split_ && df2_row_off_ == 0 && !rows_of_ && !in_step_) {
+        !df2_in_replay_ && !df2_ring_dirty_ &&
+        split_dflash2_early_commit_ok(split_, next_ != nullptr, split_dflash2_enabled()) && df2_row_off_ == 0 &&
+        !rows_of_ && !in_step_) {
         df2_l36_ev_ready_ = true;
     }
 #endif
@@ -13867,8 +13893,10 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
                 // Pillar 4A: all 5 block-input taps [20,24,28,32,36] are complete at Layer 36.
                 // Signal ev_df2_tap_ here (as an external graph event node when capturing) so Stream 2
                 // early_commit overlaps completely with Layer 36-39 + LM head (~1.6 ms window).
-                if (slot == nt - 1 && n <= DFlash2Drafter::kLandingRows && !halves_ && df2_early_commit_ &&
-                    !df2_in_replay_ && !df2_ring_dirty_ && !tree_verify_ && !split_ && df2_row_off_ == 0) {
+                if (il == df2_max_tap_il_ && n <= DFlash2Drafter::kLandingRows && !halves_ && df2_early_commit_ &&
+                    !df2_in_replay_ && !df2_ring_dirty_ && !tree_verify_ &&
+                    split_dflash2_early_commit_ok(split_, next_ != nullptr, split_dflash2_enabled()) &&
+                    df2_row_off_ == 0) {
                     const unsigned ev_flags = recording_ ? cudaEventRecordExternal : cudaEventRecordDefault;
                     ck(cudaEventRecordWithFlags((cudaEvent_t) ev_df2_tap_, cs(st_), ev_flags), "ev_df2_tap l36");
                     df2_l36_ev_ready_ = true;
@@ -15558,6 +15586,7 @@ void Qwen4::ensure_df2_owner_for_pos(int64_t pos0) {
 }
 
 bool Qwen4::df2_needs_seed() const {
+    if (next_) return next_->df2_needs_seed();
     if (!df2_) return false;
 #if defined(STRATA_GPU_METAL)
     if (metal_win_batch_df2_active()) {
@@ -20384,6 +20413,7 @@ void Qwen4::guess_block(int32_t token) {
 }
 
 bool Qwen4::can_draft_extend() const {
+    if (next_) return next_->can_draft_extend();
     const bool slot_ok =
 #if defined(STRATA_GPU_METAL)
         (opt_.batch == 0) || (metal_solo_df2_chain_enabled() && bound_ == 0 && metal_win_batch_df2_active());
@@ -20395,6 +20425,7 @@ bool Qwen4::can_draft_extend() const {
 }
 
 bool Qwen4::solo_df2_chain_tuned() const {
+    if (next_) return next_->solo_df2_chain_tuned();
 #if defined(STRATA_GPU_METAL)
     return metal_solo_df2_chain_enabled();
 #else
@@ -20403,6 +20434,7 @@ bool Qwen4::solo_df2_chain_tuned() const {
 }
 
 int Qwen4::draft_extend(int32_t anchor2, int offset, int32_t* toks, float* probs) {
+    if (next_) return next_->draft_extend(anchor2, offset, toks, probs);
     if (!can_draft_extend() || !toks || !probs) return 0;
     PhaseProfScope prof_scope(ProfPhase::Draft, ProfQueue::Main, 1, !recording_);
     const int B = df2_->block_size();
