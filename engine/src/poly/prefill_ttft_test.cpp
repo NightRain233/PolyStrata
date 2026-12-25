@@ -4,6 +4,7 @@
 #include "strata/poly/kernels.hpp"
 #include "temp_mmap_buf.hpp"
 #if defined(STRATA_GPU_METAL)
+#include "sampler.hpp"
 #include "strata/gpu/metal.hpp"
 #include "../../metal/src/poly/gr_mpp_i8.hpp"
 #include "../../metal/src/poly/hw_topo.hpp"
@@ -2474,9 +2475,19 @@ void test_metal_end_read_reclaim() {
                 "pageable h_res_buf_ releases 0 Metal bytes and must not trigger Metal refill");
     }
 
-    // 9a. STRATA_METAL_END_READ_UNCLAMP=0 rollback (16 GiB) and >18 GiB default (24 GiB) clamp strictly to
-    //     held + freed_prompt even when unrelated headroom is much larger.
+    // 9a. STRATA_METAL_END_READ_UNCLAMP=0 rollback (16 GiB) and ungraduated >18 GiB default (24 GiB M3 Pro)
+    //     clamp strictly to held + freed_prompt even when unrelated headroom is much larger.
     for (int mode = 0; mode < 2; ++mode) {
+        namespace md = strata::poly::metal_detail;
+        md::MetalHwTopo m3_pro_24g{};
+        m3_pro_24g.is_apple10 = false;
+        m3_pro_24g.gpu_gen = 15;
+        m3_pro_24g.gpu_cores = 14;
+        m3_pro_24g.host_ram_bytes = uint64_t(24) << 30;
+        struct TopoReset {
+            ~TopoReset() { md::set_hw_topo_override_for_test(nullptr); }
+        } topo_reset;
+        if (mode == 1) md::set_hw_topo_override_for_test(&m3_pro_24g);
         MetalCoverBudgetTestEngine eng;
         eng.mock_total_ram = mode == 0 ? (uint64_t(16) << 30) : (uint64_t(24) << 30);
         eng.set_end_read_unclamp_env(mode == 0 ? 0 : -1);
@@ -3042,15 +3053,49 @@ void test_metal_end_read_reclaim() {
                         "17k: autotune=0 must disable swap-reclaim on m4_16g when env is unset");
             }
 
-            // (iv) m3_24g with autotune=1 and unset env keeps legacy veto (zero extrapolation!).
+            // (iv) m3_24g with autotune=1 and unset env graduates swap-reclaim ON; explicit =0 / autotune=0 roll back.
             md::set_hw_topo_override_for_test(&m3_24g);
             md::set_metal_autotune_override_for_test(1);
             {
                 MetalCoverBudgetTestEngine eng;
                 setup_swap_eng(eng, kFreed1117, vm);
                 eng.end_read();
+                require(eng.resizes == 1 && eng.last_resize_limit == kHeld + kExpectedGrow1117 &&
+                            eng.cache_bytes() == kHeld + kExpectedGrow1117,
+                        "17k: unset STRATA_METAL_END_READ_SWAP_RECLAIM on m3_24g (autotune=1) must enable reclaim");
+            }
+            for (const char* off_v : {"0", "invalid"}) {
+                setenv(kSwapReclaimEnv, off_v, 1);
+                MetalCoverBudgetTestEngine eng;
+                setup_swap_eng(eng, kFreed1117, vm);
+                eng.end_read();
                 require(eng.resizes == 0 && eng.cache_bytes() == kHeld,
-                        "17k: m3_24g with unset STRATA_METAL_END_READ_SWAP_RECLAIM must keep legacy veto");
+                        "17k: explicit STRATA_METAL_END_READ_SWAP_RECLAIM=0/invalid must disable reclaim on m3_24g");
+            }
+            unsetenv(kSwapReclaimEnv);
+            md::set_metal_autotune_override_for_test(0);
+            {
+                MetalCoverBudgetTestEngine eng;
+                setup_swap_eng(eng, kFreed1117, vm);
+                eng.end_read();
+                require(eng.resizes == 0 && eng.cache_bytes() == kHeld,
+                        "17k: autotune=0 must disable swap-reclaim on m3_24g when env is unset");
+            }
+
+            // (v) Unmeasured m3_pro_14c_24g keeps legacy veto (zero extrapolation!).
+            md::MetalHwTopo m3_pro_14c_24g{};
+            m3_pro_14c_24g.is_apple10 = false;
+            m3_pro_14c_24g.gpu_gen = 15;
+            m3_pro_14c_24g.gpu_cores = 14;
+            m3_pro_14c_24g.host_ram_bytes = 24 * GiB;
+            md::set_hw_topo_override_for_test(&m3_pro_14c_24g);
+            md::set_metal_autotune_override_for_test(1);
+            {
+                MetalCoverBudgetTestEngine eng;
+                setup_swap_eng(eng, kFreed1117, vm);
+                eng.end_read();
+                require(eng.resizes == 0 && eng.cache_bytes() == kHeld,
+                        "17k: m3_pro_14c_24g with unset STRATA_METAL_END_READ_SWAP_RECLAIM must keep legacy veto");
             }
         }
     }
@@ -3577,6 +3622,22 @@ void test_metal_temp_stage_reclaim_and_reseed() {
     // 1. STRATA_METAL_END_READ_STAGE_FREE lifecycle: release in end_read(), 0 double-count in
     //    post_cache_vram_breakdown(), lazy re-alloc in ensure_stage(), and opt-out / >18 GiB / ahead_slots_ guards.
     {
+        namespace md = strata::poly::metal_detail;
+        struct TopoGuard {
+            ~TopoGuard() {
+                md::set_hw_topo_override_for_test(nullptr);
+                md::set_metal_autotune_override_for_test(-1);
+            }
+        } topo_guard;
+        // Pin an unmeasured non-M3 topology so block 1 validates the <=18 GiB rule on every host (M3 or M4).
+        md::MetalHwTopo m4_pro_20c_24g{};
+        m4_pro_20c_24g.is_apple10 = false;
+        m4_pro_20c_24g.gpu_gen = 16;
+        m4_pro_20c_24g.gpu_cores = 20;
+        m4_pro_20c_24g.host_ram_bytes = 24 * GiB;
+        md::set_hw_topo_override_for_test(&m4_pro_20c_24g);
+        md::set_metal_autotune_override_for_test(1);
+
         MetalEndReadTestEngine eng;
         const size_t st_bytes = 256 * KiB;
         eng.setup_temp_stage_fixture(st_bytes, 16 * GiB, /*env_mode=*/-1);
@@ -3654,6 +3715,131 @@ void test_metal_temp_stage_reclaim_and_reseed() {
         eng.end_read(/*allow_refill=*/false);
         require(eng.stage_ptr() == nullptr && eng.stage_temp_released(),
                 "explicit STRATA_METAL_END_READ_STAGE_FREE=1 releases stage_ when ahead_slots_==0");
+    }
+
+    // 1a. Targeted 18 GiB threshold bypass for apple9-m3-24g (end_read_stage_free & end_read_unclamp).
+    {
+        namespace md = strata::poly::metal_detail;
+        struct TopoGuard {
+            ~TopoGuard() {
+                md::set_hw_topo_override_for_test(nullptr);
+                md::set_metal_autotune_override_for_test(-1);
+            }
+        } topo_guard;
+        auto make_topo = [&](bool a10, int gen, int cores, uint64_t ram_gib) {
+            md::MetalHwTopo t{};
+            t.is_apple10 = a10;
+            t.gpu_gen = gen;
+            t.gpu_cores = cores;
+            t.host_ram_bytes = ram_gib * GiB;
+            return t;
+        };
+        const md::MetalHwTopo m3_8c_24 = make_topo(false, 15, 8, 24);
+        const md::MetalHwTopo m3_10c_24 = make_topo(false, 15, 10, 24);
+        const md::MetalHwTopo m3_10c_18g = make_topo(false, 15, 10, 18);
+        const md::MetalHwTopo m3_10c_16g = make_topo(false, 15, 10, 16);
+        const md::MetalHwTopo m3_pro_14c_24g = make_topo(false, 15, 14, 24);
+        const md::MetalHwTopo m4_pro_20c_24g = make_topo(false, 16, 20, 24);
+        const md::MetalHwTopo a10_64g = make_topo(true, 17, 20, 64);
+        const md::MetalHwTopo m4_16g = make_topo(false, 16, 10, 16);
+
+        MetalEndReadTestEngine eng;
+        eng.setup_temp_stage_fixture(256 * KiB, 24 * GiB, /*env_mode=*/-1);
+        eng.set_unclamp_env(-1);
+
+        // m3_8c_24 and m3_10c_24 + 24 GiB + autotune=1 + unset env -> both true.
+        for (const md::MetalHwTopo* t : {&m3_8c_24, &m3_10c_24}) {
+            md::set_hw_topo_override_for_test(t);
+            md::set_metal_autotune_override_for_test(1);
+            require(eng.stage_temp_enabled() && eng.end_read_unclamp_enabled(),
+                    "1a: m3_8c_24 / m3_10c_24 (24 GiB, autotune=1, unset env) must bypass <=18 GiB cap");
+        }
+
+        // m3_10c_18g: tier defaults remain false while engine methods still return true via <= 18 GiB cap.
+        md::set_hw_topo_override_for_test(&m3_10c_18g);
+        md::set_metal_autotune_override_for_test(1);
+        eng.mock_total_ram = 18 * GiB;
+        {
+            const md::MetalTierDefaults d18 = md::metal_tier_defaults_now();
+            require(!d18.end_read_stage_free && !d18.end_read_unclamp,
+                    "1a: m3_10c_18g tier defaults for end_read_stage_free and end_read_unclamp must stay false");
+        }
+        require(eng.stage_temp_enabled() && eng.end_read_unclamp_enabled(),
+                "1a: m3_10c_18g engine methods still return true via <= 18 GiB cap");
+        eng.mock_total_ram = 24 * GiB;
+
+        // m3_10c_16g topo with mismatched mock_total_ram=24 GiB -> fails closed (false).
+        md::set_hw_topo_override_for_test(&m3_10c_16g);
+        md::set_metal_autotune_override_for_test(1);
+        require(!eng.stage_temp_enabled() && !eng.end_read_unclamp_enabled(),
+                "1a: m3_10c_16g with mismatched mock_total_ram=24 GiB must fail closed");
+
+        // m3_10c_24 + autotune=0 -> both false.
+        md::set_hw_topo_override_for_test(&m3_10c_24);
+        md::set_metal_autotune_override_for_test(0);
+        require(!eng.stage_temp_enabled() && !eng.end_read_unclamp_enabled(),
+                "1a: m3_10c_24 with autotune=0 must return false for stage_free and unclamp");
+
+        // m3_10c_24 + explicit env=0 -> both false even when autotune=1.
+        md::set_metal_autotune_override_for_test(1);
+        eng.set_stage_temp_env(0);
+        eng.set_unclamp_env(0);
+        require(!eng.stage_temp_enabled() && !eng.end_read_unclamp_enabled(),
+                "1a: m3_10c_24 with explicit env=0 must return false for stage_free and unclamp");
+        eng.set_stage_temp_env(-1);
+        eng.set_unclamp_env(-1);
+
+        // m3_10c_24 + mocked 32 GiB -> both false (honors metal_host_total_bytes()).
+        eng.mock_total_ram = 32 * GiB;
+        require(!eng.stage_temp_enabled() && !eng.end_read_unclamp_enabled(),
+                "1a: m3_10c_24 with mock_total_ram=32 GiB must return false for stage_free and unclamp");
+
+        // Unmeasured / non-M3 tiers stay strictly false > 18 GiB.
+        for (const md::MetalHwTopo& t : {m3_pro_14c_24g, m4_pro_20c_24g, a10_64g}) {
+            md::set_hw_topo_override_for_test(&t);
+            eng.mock_total_ram = t.host_ram_bytes;
+            require(!eng.stage_temp_enabled() && !eng.end_read_unclamp_enabled(),
+                    "1a: m3_pro_14c_24g / m4_pro_20c_24g / a10_64g must return false for stage_free and unclamp");
+        }
+
+        // m4_16g keeps mmq_sized_alloc == false and stays byte-identical on <= 18 GiB rule.
+        md::set_hw_topo_override_for_test(&m4_16g);
+        eng.set_mmq_sized_alloc_env(-1);
+        require(!eng.test_mmq_sized_alloc_enabled(), "1a: m4_16g keeps mmq_sized_alloc == false");
+        eng.mock_total_ram = 16 * GiB;
+        require(eng.stage_temp_enabled() && eng.end_read_unclamp_enabled(),
+                "1a: m4_16g (16 GiB) stays true via <=18 GiB cap");
+        eng.mock_total_ram = 24 * GiB;
+        require(!eng.stage_temp_enabled() && !eng.end_read_unclamp_enabled(),
+                "1a: m4_16g with mock_total_ram=24 GiB stays false (no M3 bypass)");
+
+        // Direct Metal runtime branch matrix for STRATA_POLY_FAST_TOPP and STRATA_POLY_BCO_WARM_RESUME.
+        auto bco_warm_resume_for_env = [](const char* raw) noexcept {
+            return md::resolve_metal_bool_override(md::parse_optional_bool_str(raw),
+                                                   md::metal_tier_defaults_now().bco_warm_resume);
+        };
+        auto check_fast_and_bco_matrix = [&](const char* label, const md::MetalHwTopo& topo, int at_mode,
+                                             bool expect_default) {
+            md::set_hw_topo_override_for_test(&topo);
+            md::set_metal_autotune_override_for_test(at_mode);
+            for (const char* unset_v : {(const char*) nullptr, ""}) {
+                require(strata::poly::Sampler::fast_topp_enabled_for_env(unset_v) == expect_default, label);
+                require(bco_warm_resume_for_env(unset_v) == expect_default, label);
+            }
+            for (const char* on_v : {"1", "on", "ON", "true", "TRUE", "yes", "YES"}) {
+                require(strata::poly::Sampler::fast_topp_enabled_for_env(on_v), label);
+                require(bco_warm_resume_for_env(on_v), label);
+            }
+            for (const char* off_v : {"0", "off", "OFF", "false", "FALSE", "no", "NO", "invalid", "2", "trueish"}) {
+                require(!strata::poly::Sampler::fast_topp_enabled_for_env(off_v), label);
+                require(!bco_warm_resume_for_env(off_v), label);
+            }
+        };
+        check_fast_and_bco_matrix("1a: m3_10c_24 autotune=1", m3_10c_24, 1, true);
+        check_fast_and_bco_matrix("1a: m3_8c_24 autotune=1", m3_8c_24, 1, true);
+        check_fast_and_bco_matrix("1a: m3_10c_24 autotune=0", m3_10c_24, 0, false);
+        check_fast_and_bco_matrix("1a: m4_16g autotune=1", m4_16g, 1, false);
+        check_fast_and_bco_matrix("1a: m3_pro_14c_24g autotune=1", m3_pro_14c_24g, 1, false);
     }
 
     // 1b. Proactive headroom check in ensure_stage(): when cur + need > small_cap on 16 GiB with
@@ -4415,15 +4601,41 @@ void test_metal_temp_stage_reclaim_and_reseed() {
             require(!env_eng.test_scratch_sized_regrow_enabled(),
                     "m4_16g autotune=0 rolls back scratch_sized_regrow to false");
 
-            // On m3_24g + autotune=1, unset (-1) stays baseline 0 / false (zero extrapolation).
+            // On m3_24g + autotune=1, unset (-1) resolves to tier defaults 31 / true; explicit =0 and autotune=0 roll back.
             md::set_hw_topo_override_for_test(&m3_24g);
             md::set_metal_autotune_override_for_test(1);
+            require(env_eng.test_short_read_no_stage_max() == 31,
+                    "m3_24g unset (-1) short_read_no_stage_max resolves to tier default 31");
+            require(env_eng.test_scratch_sized_regrow_enabled(),
+                    "m3_24g unset (-1) scratch_sized_regrow resolves to tier default true");
+            env_eng.set_short_read_no_stage_max(0);
+            env_eng.set_scratch_sized_regrow_env(0);
             require(env_eng.test_short_read_no_stage_max() == 0,
-                    "m3_24g unset (-1) short_read_no_stage_max stays 0");
+                    "m3_24g explicit 0 overrides short_read_no_stage_max back to 0");
             require(!env_eng.test_scratch_sized_regrow_enabled(),
-                    "m3_24g unset (-1) scratch_sized_regrow stays false");
+                    "m3_24g explicit 0 overrides scratch_sized_regrow back to false");
+            env_eng.set_short_read_no_stage_max(-1);
+            env_eng.set_scratch_sized_regrow_env(-1);
+            md::set_metal_autotune_override_for_test(0);
+            require(env_eng.test_short_read_no_stage_max() == 0,
+                    "m3_24g autotune=0 rolls back short_read_no_stage_max to 0");
+            require(!env_eng.test_scratch_sized_regrow_enabled(),
+                    "m3_24g autotune=0 rolls back scratch_sized_regrow to false");
 
-            // Bell card-rows & step-bell tier defaults + explicit rollback + m3_24g isolation.
+            // Unmeasured m3_pro_14c_24g + autotune=1 stays baseline 0 / false (zero extrapolation).
+            md::MetalHwTopo m3_pro_14c_24g{};
+            m3_pro_14c_24g.is_apple10 = false;
+            m3_pro_14c_24g.gpu_gen = 15;
+            m3_pro_14c_24g.gpu_cores = 14;
+            m3_pro_14c_24g.host_ram_bytes = 24 * GiB;
+            md::set_hw_topo_override_for_test(&m3_pro_14c_24g);
+            md::set_metal_autotune_override_for_test(1);
+            require(env_eng.test_short_read_no_stage_max() == 0,
+                    "m3_pro_14c_24g unset (-1) short_read_no_stage_max stays 0");
+            require(!env_eng.test_scratch_sized_regrow_enabled(),
+                    "m3_pro_14c_24g unset (-1) scratch_sized_regrow stays false");
+
+            // Bell card-rows & step-bell tier defaults + explicit rollback + m3_24g graduation + m3_pro_14c_24g isolation.
             unsetenv("STRATA_METAL_BELL_CARD_ROWS");
             unsetenv("STRATA_METAL_STEP_BELL");
             md::set_hw_topo_override_for_test(&m4_16g);
@@ -4449,16 +4661,37 @@ void test_metal_temp_stage_reclaim_and_reseed() {
                     "m4_16g autotune=0 rolls back STRATA_METAL_STEP_BELL");
             md::set_hw_topo_override_for_test(&m3_24g);
             md::set_metal_autotune_override_for_test(1);
+            require(MetalEndReadTestEngine::test_bell_card_rows_enabled(),
+                    "m3_24g unset STRATA_METAL_BELL_CARD_ROWS resolves to true");
+            require(MetalEndReadTestEngine::test_step_bell_enabled(),
+                    "m3_24g unset STRATA_METAL_STEP_BELL resolves to true");
+            for (const char* off_v : {"0", "invalid"}) {
+                setenv("STRATA_METAL_BELL_CARD_ROWS", off_v, 1);
+                setenv("STRATA_METAL_STEP_BELL", off_v, 1);
+                require(!MetalEndReadTestEngine::test_bell_card_rows_enabled(),
+                        "m3_24g explicit 0/invalid rolls back STRATA_METAL_BELL_CARD_ROWS");
+                require(!MetalEndReadTestEngine::test_step_bell_enabled(),
+                        "m3_24g explicit 0/invalid rolls back STRATA_METAL_STEP_BELL");
+            }
+            unsetenv("STRATA_METAL_BELL_CARD_ROWS");
+            unsetenv("STRATA_METAL_STEP_BELL");
+            md::set_metal_autotune_override_for_test(0);
             require(!MetalEndReadTestEngine::test_bell_card_rows_enabled(),
-                    "m3_24g unset STRATA_METAL_BELL_CARD_ROWS stays false");
+                    "m3_24g autotune=0 rolls back STRATA_METAL_BELL_CARD_ROWS");
             require(!MetalEndReadTestEngine::test_step_bell_enabled(),
-                    "m3_24g unset STRATA_METAL_STEP_BELL stays false");
+                    "m3_24g autotune=0 rolls back STRATA_METAL_STEP_BELL");
+            md::set_hw_topo_override_for_test(&m3_pro_14c_24g);
+            md::set_metal_autotune_override_for_test(1);
+            require(!MetalEndReadTestEngine::test_bell_card_rows_enabled(),
+                    "m3_pro_14c_24g unset STRATA_METAL_BELL_CARD_ROWS stays false");
+            require(!MetalEndReadTestEngine::test_step_bell_enabled(),
+                    "m3_pro_14c_24g unset STRATA_METAL_STEP_BELL stays false");
             setenv("STRATA_METAL_BELL_CARD_ROWS", "1", 1);
             setenv("STRATA_METAL_STEP_BELL", "1", 1);
             require(MetalEndReadTestEngine::test_bell_card_rows_enabled(),
-                    "m3_24g explicit =1 enables STRATA_METAL_BELL_CARD_ROWS");
+                    "m3_pro_14c_24g explicit =1 enables STRATA_METAL_BELL_CARD_ROWS");
             require(MetalEndReadTestEngine::test_step_bell_enabled(),
-                    "m3_24g explicit =1 enables STRATA_METAL_STEP_BELL");
+                    "m3_pro_14c_24g explicit =1 enables STRATA_METAL_STEP_BELL");
         }
 
         require(Engine::parse_metal_scratch_sized_regrow_env(nullptr) == -1,
@@ -4841,6 +5074,11 @@ void test_metal_temp_stage_reclaim_and_reseed() {
             m3_24g.gpu_gen = 15;
             m3_24g.gpu_cores = 10;
             m3_24g.host_ram_bytes = 24 * GiB;
+            md::MetalHwTopo m3_pro_14c_24g{};
+            m3_pro_14c_24g.is_apple10 = false;
+            m3_pro_14c_24g.gpu_gen = 15;
+            m3_pro_14c_24g.gpu_cores = 14;
+            m3_pro_14c_24g.host_ram_bytes = 24 * GiB;
             md::MetalHwTopo a10_64g{};
             a10_64g.is_apple10 = true;
             a10_64g.gpu_gen = 17;
@@ -4859,7 +5097,7 @@ void test_metal_temp_stage_reclaim_and_reseed() {
 
             MetalEndReadTestEngine env_eng;
             env_eng.set_mmq_sized_alloc_env(-1);
-            for (const md::MetalHwTopo& t : {m4_16g, m3_24g, a10_64g, m5_10c_16g}) {
+            for (const md::MetalHwTopo& t : {m4_16g, m3_pro_14c_24g, a10_64g, m5_10c_16g}) {
                 md::set_hw_topo_override_for_test(&t);
                 md::set_metal_autotune_override_for_test(1);
                 require(!env_eng.test_mmq_sized_alloc_enabled(),
@@ -4879,6 +5117,18 @@ void test_metal_temp_stage_reclaim_and_reseed() {
             env_eng.set_mmq_sized_alloc_env(0);
             require(!env_eng.test_mmq_sized_alloc_enabled(),
                     "8a: explicit =0 disables STRATA_METAL_MMQ_SIZED_ALLOC on m5_8c_16g");
+            env_eng.set_mmq_sized_alloc_env(-1);
+            md::set_hw_topo_override_for_test(&m3_24g);
+            md::set_metal_autotune_override_for_test(1);
+            require(env_eng.test_mmq_sized_alloc_enabled(),
+                    "8a: unset STRATA_METAL_MMQ_SIZED_ALLOC resolves to true on m3_24g (autotune=1)");
+            md::set_metal_autotune_override_for_test(0);
+            require(!env_eng.test_mmq_sized_alloc_enabled(),
+                    "8a: autotune=0 rolls back STRATA_METAL_MMQ_SIZED_ALLOC on m3_24g");
+            md::set_metal_autotune_override_for_test(1);
+            env_eng.set_mmq_sized_alloc_env(0);
+            require(!env_eng.test_mmq_sized_alloc_enabled(),
+                    "8a: explicit =0 disables STRATA_METAL_MMQ_SIZED_ALLOC on m3_24g");
             env_eng.set_mmq_sized_alloc_env(-1);
             md::set_hw_topo_override_for_test(&m4_16g);
             md::set_metal_autotune_override_for_test(1);
