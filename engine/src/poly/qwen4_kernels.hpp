@@ -992,6 +992,11 @@ bool q4_metal_gr_v2_enabled() noexcept;
 bool q4_metal_qsa_topk_small_enabled() noexcept;
 bool q4_metal_qsa_merge_gate_q8_enabled() noexcept;
 
+/// Opt-in Metal QSA split-attend fused merge + sigmoid gate + FP16 activation output
+/// (STRATA_METAL_QSA_MERGE_GATE_HALF, default 0 = OFF).
+bool metal_qsa_merge_gate_half_enabled() noexcept;
+void metal_qsa_merge_gate_half_set_override(int v) noexcept;
+
 /// Test overrides (-1 = env default, 0 = force off, 1 = force on).
 void set_gr_v2_for_test(int mode) noexcept;
 void set_qsa_topk_small_for_test(int mode) noexcept;
@@ -1050,6 +1055,14 @@ bool q4_qsa_attend_gated_try(const float* q, const uint16_t* keys, const uint16_
                              int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
                              const QsaKv2Seg* pfx = nullptr);
 
+/// Opt-in fused QSA split-attend + merge + sigmoid gate + FP16 activation output (`out_xh`).
+/// Returns true if launched via Apple10 QSA merge_gate_half; false to fall back unfused.
+bool q4_qsa_attend_gated_half_try(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
+                                  const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                                  const float* qg, void* out_xh, float* part_buf, size_t part_floats,
+                                  int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
+                                  const QsaKv2Seg* pfx = nullptr);
+
 /// Fused Metal 4 MPP conv4+SiLU + Q/K L2-norm + FP16 pack + chunked WY GDN prefill scan (dim == 128, rows >= 64).
 /// Eliminates standalone conv4_silu_strided (and the FP32 qkv_ DRAM round-trip) when Metal 4 GDN MPP is active.
 /// Returns true if launched, false to fall back to separate conv4_silu_strided + gdn_step_sigmoid_strided.
@@ -1066,6 +1079,14 @@ bool q4_qsa_attend_nvfp4_gated_try(const float* q, const uint8_t* k_nvfp4, const
                                    float* out, const float* qg, void* q8, float* part_buf, size_t part_floats,
                                    int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
                                    const QsaKv2Seg* pfx = nullptr);
+
+/// Opt-in fused QSA split-attend + merge + sigmoid gate + FP16 activation output (`out_xh`) over NVFP4-G16 KV pools.
+/// Returns true if launched via Apple10 QSA merge_gate_half; false to fall back unfused.
+bool q4_qsa_attend_nvfp4_gated_half_try(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
+                                        const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                                        const float* qg, void* out_xh, float* part_buf, size_t part_floats,
+                                        int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
+                                        const QsaKv2Seg* pfx = nullptr);
 
 /// Release uncaptured QsaMppStore scratch at end_read() (STRATA_METAL_QSA_TOPK_PART_RELEASE; default ON on
 /// verified Apple9 tiers [apple9-m4-16g, apple9-m3-24g] and verified Apple10 >= 64 GiB [apple10-64g+] when

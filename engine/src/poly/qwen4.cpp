@@ -11401,6 +11401,10 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
 #endif
         mat_uses_q8_1(B.wo, n) && ((n_head_ * head_dim_) % 32 == 0);
     bool attn_gated_done = false;
+#if defined(STRATA_GPU_METAL)
+    bool attn_gated_half_done = false;
+    void* wo_xh = nullptr;
+#endif
 #if defined(STRATA_POLY_HIP_F16_WMMA)
     bool attn_wo_f16_ready = false;
     int attn_wo_stride_h = 0;
@@ -11544,6 +11548,16 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
         bool try_metal_gated = q_wo && !hk_rec && q4_metal_qsa_merge_gate_q8_enabled();
         bool all_metal_gated = try_metal_gated;
         bool mid_fallback_gate = false;
+        bool try_metal_gated_half =
+            opt_.metal_optimize && !q_wo && !hk_rec && !opt_.dump &&
+            n >= 1 && n <= 16 && n < kStageRows &&
+            poly::metal_qsa_merge_gate_half_enabled() &&
+            B.wo.p != nullptr && B.wo.scale == 1.0f &&
+            B.wo.n_in == n_head_ * head_dim_ && B.wo.n_out == n_embd_ &&
+            !poly::metal_planar_q8_is_registered(B.wo.p) &&
+            ((poly::metal_dense_a10_enabled() &&
+              poly::metal_dense_a10_fits((int) B.wo.type, B.wo.n_in, B.wo.n_out, n)) ||
+             poly::metal_dense_simt_k8_fits((int) B.wo.type, B.wo.p, B.wo.n_in, B.wo.n_out, n));
 #endif
         int qsa_start = 0;
         const int64_t dense_lim = qsa_dense_limit(B.idx_block);
@@ -11559,7 +11573,7 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
 #elif defined(STRATA_USE_HIP) || defined(__HIPCC__)
             && !try_hip_packed
 #elif defined(STRATA_GPU_METAL)
-            && !try_metal_gated
+            && !try_metal_gated && !try_metal_gated_half
 #endif
             ;
         if (can_dense_split) {
@@ -11613,6 +11627,16 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
                 q_chunk = std::max(1, (int) std::min<size_t>((size_t) n_qsa, sc_u16_cap / (size_t) sc_stride_u16));
                 idx_qh_scratch = (idx_qraw_ != nullptr && ((uintptr_t(idx_qraw_) & 15u) == 0u)) ? idx_qraw_ : nullptr;
                 idx_qh_bytes = (size_t) buf_rows_ * iq * sizeof(float);
+            }
+        }
+        if (try_metal_gated_half) {
+            if (qsa_start != 0 || q_chunk < n) {
+                try_metal_gated_half = false;
+            } else {
+                wo_xh = poly::metal_dense_a10_xh_buf(B.wo.n_in, n, /*use_sh_slot=*/false, st_);
+                if (wo_xh == nullptr) {
+                    try_metal_gated_half = false;
+                }
             }
         }
 #endif
@@ -11866,6 +11890,22 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
                 } else {
                     all_metal_gated = false;
                 }
+            } else if (try_metal_gated_half && off == 0 && m == n) {
+                drop_held_x();
+                const bool ok_gated_half = nvfp4_kv()
+                    ? q4_qsa_attend_nvfp4_gated_half_try(q_, S.k_nvfp4, S.v_nvfp4,
+                                                         qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
+                                                         qg_, wo_xh, score_, score_floats_,
+                                                         head_dim_, n_head_, n_kv_, m, attn_scale_, 0, st_, pfx_p)
+                    : q4_qsa_attend_gated_half_try(q_, kc, vc, kq8, vq8,
+                                                   qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
+                                                   qg_, wo_xh, score_, score_floats_,
+                                                   head_dim_, n_head_, n_kv_, m, attn_scale_, 0, st_, pfx_p);
+                if (ok_gated_half) {
+                    attn_gated_half_done = true;
+                    continue;
+                }
+                try_metal_gated_half = false;
             }
 #endif
 #if defined(STRATA_USE_HIP) || defined(__HIPCC__)
@@ -12059,6 +12099,11 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
             throw std::logic_error("attn: hip_f16_wmma_dense(B.wo) failed after direct FP16 attend");
         }
         if (B.wo.scale != 1.0f) axpy(ao_, B.wo.scale, ao_, n * B.wo.n_out, false, st_);
+    } else
+#endif
+#if defined(STRATA_GPU_METAL)
+    if (attn_gated_half_done) {
+        lin_half(B.wo, att_, ao_, n, wo_xh);
     } else
 #endif
     if (attn_gated_done) {

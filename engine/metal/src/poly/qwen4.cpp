@@ -2673,6 +2673,35 @@ bool q4_qsa_attend_gated_try(const float* q, const uint16_t* keys, const uint16_
     return true;
 }
 
+bool q4_qsa_attend_gated_half_try(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
+                                  const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                                  const float* qg, void* out_xh, float* part_buf, size_t part_floats,
+                                  int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
+                                  const QsaKv2Seg* pfx) {
+    if (!metal_qsa_merge_gate_half_enabled() || !gpu::metal::optimize()) return false;
+    if (rows < 1 || rows > 16 || sel_cap <= 0 || n_kv <= 0 || n_head <= 0 || (n_head % n_kv) != 0) return false;
+    const int G = n_head / n_kv;
+    if (dim != 256 || G < 1 || G > 16) return false;
+    if (!q || !sel_ids || !sel_count || !qg || !out_xh || !part_buf) return false;
+    const bool is_q8 = (kq8.codes != nullptr && vq8.codes != nullptr);
+    if (is_q8 && (!kq8.scales || !vq8.scales)) return false;
+    if (!is_q8 && (!keys || !vals)) return false;
+    const bool has_pfx = (pfx != nullptr && pfx->pfx_len > 0);
+    if (has_pfx && (!is_q8 || !pfx->k.codes || !pfx->k.scales || !pfx->v.codes || !pfx->v.scales)) return false;
+
+    if (!has_pfx && metal_qsa_a10_fast_enabled()) {
+        return q4_qsa_a10_attend(q, keys, vals, kq8, vq8, sel_ids, sel_cap, sel_count,
+                                 qg, out_xh, nullptr, nullptr, part_buf, part_floats,
+                                 dim, n_head, n_kv, rows, scale, ring, stream);
+    }
+    if (has_pfx && metal_qsa_a10_solo_cow_enabled()) {
+        return q4_qsa_a10_attend_solo_cow_try(q, kq8, vq8, pfx, sel_ids, sel_cap, sel_count,
+                                              qg, out_xh, nullptr, nullptr, part_buf, part_floats,
+                                              dim, n_head, n_kv, rows, scale, ring, stream);
+    }
+    return false;
+}
+
 void q4_qsa_attend_nvfp4_tc(bool on) {
     g_qsa_nvfp4_tc.store(on, std::memory_order_relaxed);
 }
@@ -3246,6 +3275,27 @@ bool q4_qsa_attend_nvfp4_gated_try(const float* q, const uint8_t* k_nvfp4, const
 
     launch_merge(n_chunks, part_acc, part_m, part_l, acc_floats, ml_floats);
     return true;
+}
+
+bool q4_qsa_attend_nvfp4_gated_half_try(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
+                                        const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                                        const float* qg, void* out_xh, float* part_buf, size_t part_floats,
+                                        int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
+                                        const QsaKv2Seg* pfx) {
+    if (!metal_qsa_merge_gate_half_enabled() || !gpu::metal::optimize()) return false;
+    if (rows < 1 || rows > 16 || sel_cap <= 0 || n_kv <= 0 || n_head <= 0 || (n_head % n_kv) != 0) return false;
+    const int G = n_head / n_kv;
+    if (dim != 256 || G < 1 || G > 16) return false;
+    const bool has_cow = (pfx != nullptr && pfx->pfx_len > 0);
+    if (!q || !sel_ids || !sel_count || !qg || !out_xh || !part_buf) return false;
+    if (has_cow) return false;
+    if (!k_nvfp4 || !v_nvfp4) return false;
+    if (metal_qsa_a10_fast_enabled() || metal_qsa_nvfp4_fast_enabled()) {
+        return q4_qsa_a10_attend_nvfp4_try(q, k_nvfp4, v_nvfp4, sel_ids, sel_cap, sel_count,
+                                           qg, out_xh, nullptr, nullptr, part_buf, part_floats,
+                                           dim, n_head, n_kv, rows, scale, ring, stream);
+    }
+    return false;
 }
 
 void q4_attend_nvfp4(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
@@ -4228,6 +4278,7 @@ namespace {
 std::atomic<int> g_gr_v2_override{-1};
 std::atomic<int> g_qsa_topk_small_override{-1};
 std::atomic<int> g_qsa_merge_gate_q8_override{-1};
+std::atomic<int> g_qsa_merge_gate_half_override{-1};
 std::atomic<int> g_qsa_topk_decode_par_override{-1};
 std::atomic<int> g_qsa_decode_u16_override{-1};
 std::atomic<int> g_qsa_score_simt_r_override{-1};
@@ -4239,6 +4290,9 @@ void set_qsa_topk_small_for_test(int mode) noexcept {
 }
 void set_qsa_merge_gate_q8_for_test(int mode) noexcept {
     g_qsa_merge_gate_q8_override.store(mode, std::memory_order_release);
+}
+void metal_qsa_merge_gate_half_set_override(int v) noexcept {
+    g_qsa_merge_gate_half_override.store(v, std::memory_order_release);
 }
 void set_qsa_topk_decode_par_for_test(int mode) noexcept {
     g_qsa_topk_decode_par_override.store(mode, std::memory_order_release);
@@ -4275,6 +4329,16 @@ bool q4_metal_qsa_merge_gate_q8_enabled() noexcept {
     return metal_detail::metal_autotune_enabled() &&
            (metal_detail::metal_m5_decode_enabled() ||
             metal_detail::is_apple9_verified_tier(metal_detail::hw_topo()));
+}
+
+bool metal_qsa_merge_gate_half_enabled() noexcept {
+    if (!gpu::metal::optimize()) return false;
+    const int ov = g_qsa_merge_gate_half_override.load(std::memory_order_acquire);
+    if (__builtin_expect(ov >= 0, 0)) return ov != 0;
+    static const bool env_on = [] {
+        return metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_MERGE_GATE_HALF") == 1;
+    }();
+    return env_on;
 }
 
 bool q4_metal_qsa_topk_decode_par_enabled() noexcept {

@@ -31424,6 +31424,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_QSA_MERGE_GATE_HALF",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/qwen4.cpp",
+     "line": 4339,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in fused QSA split-attend merge + sigmoid gate + FP16 activation output directly into DenseA10Scratch::xh_main for lin_half(B.wo) on Metal decode (default OFF =0).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_QSA_MERGE_GATE_Q8",
    "backends": [
     "metal"

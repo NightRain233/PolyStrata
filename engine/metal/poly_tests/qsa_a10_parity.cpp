@@ -12,6 +12,7 @@
 #include "qwen4_kernels.hpp"
 #include "qwen4_kv_nvfp4.hpp"
 #include "strata/gpu/metal.hpp"
+#include "strata/poly/kernels.hpp"
 
 #include "ggml.h"
 
@@ -4349,6 +4350,339 @@ int bench_nvfp4_mpp(g::Stream s, std::mt19937& rng, bool is_a10) {
     return bad;
 }
 
+int test_qsa_merge_gate_half_try(g::Stream s, std::mt19937& rng, bool is_a10) {
+    int bad = 0;
+    auto expect = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("FAIL qsa_merge_gate_half_try: %s\n", msg);
+            ++bad;
+        }
+    };
+
+    struct OverrideGuard {
+        ~OverrideGuard() {
+            p::metal_qsa_merge_gate_half_set_override(-1);
+            p::metal_qsa_a10_fast_set_override(-1);
+            p::metal_qsa_a10_fexp_set_override(-1);
+            p::metal_qsa_a10_merge_v2_set_override(-1);
+            p::metal_qsa_a10_cow_set_override(-1);
+            p::metal_qsa_a10_solo_cow_set_override(-1);
+            p::metal_qsa_nvfp4_fast_set_override(-1);
+            md::set_hw_topo_override_for_test(nullptr);
+            g::metal::set_optimize(true);
+        }
+    } guard;
+
+    const int n_head = 16;
+    const int n_kv = 2;
+    const int d_inner = n_head * kDim;
+    const float scale = 1.0f / std::sqrt(float(kDim));
+    const int sel_cap = 1024;
+    const int n_cells = 1400;
+    const size_t part_floats = size_t(16) * size_t(n_head) * 64u * size_t(kDim + 2);
+    Buffer d_part(part_floats * sizeof(float));
+
+    HostKvPool hkv_q8 = make_kv_pool(n_cells, n_kv, /*is_q8=*/true, rng, 0u, 0u);
+    DevKvPool dkv_q8(hkv_q8);
+    HostKvPool hkv_nv4 = make_nvfp4_pool(n_cells, n_kv, rng, 0.7f);
+    DevNvfp4KvPool dkv_nv4(hkv_nv4);
+
+    md::MetalHwTopo a10_topo{};
+    a10_topo.is_apple10 = true;
+    a10_topo.gpu_gen = 17;
+    a10_topo.gpu_cores = 40;
+    a10_topo.host_ram_bytes = uint64_t(64) << 30;
+    if (!is_a10) md::set_hw_topo_override_for_test(&a10_topo);
+
+    // 1. Default-OFF check: must return false (no-op, 0 dispatches, output untouched).
+    {
+        p::metal_qsa_merge_gate_half_set_override(-1);
+        p::metal_qsa_a10_fast_set_override(1);
+        p::metal_qsa_a10_merge_v2_set_override(1);
+        if (!std::getenv("STRATA_METAL_QSA_MERGE_GATE_HALF")) {
+            expect(!p::metal_qsa_merge_gate_half_enabled(), "STRATA_METAL_QSA_MERGE_GATE_HALF must default OFF");
+        }
+        p::metal_qsa_merge_gate_half_set_override(0);
+        expect(!p::metal_qsa_merge_gate_half_enabled(), "override=0 must keep flag OFF");
+
+        const int rows = 4;
+        const size_t out_n = size_t(rows) * size_t(d_inner);
+        Buffer d_q(rand_vec(out_n, rng, -0.5f, 0.5f));
+        Buffer d_qg(rand_vec(out_n * 2u, rng, -1.5f, 1.5f));
+        std::vector<int32_t> h_ids(size_t(rows) * size_t(sel_cap), 0);
+        std::vector<int32_t> h_cnt(size_t(rows), 16);
+        Buffer d_ids(h_ids.size() * sizeof(int32_t));
+        d_ids.put(h_ids.data(), h_ids.size() * sizeof(int32_t));
+        Buffer d_cnt(h_cnt.size() * sizeof(int32_t));
+        d_cnt.put(h_cnt.data(), h_cnt.size() * sizeof(int32_t));
+        Buffer d_xh(out_n * sizeof(uint16_t));
+        ck(g::memset_device(d_xh.ptr, 0xA5, out_n * sizeof(uint16_t)));
+        ck(g::stream_synchronize(s));
+
+        const uint64_t d0 = g::metal::stats().dispatches;
+        const bool ok_q8 = p::q4_qsa_attend_gated_half_try(
+            d_q.as<float>(), nullptr, nullptr, dkv_q8.kq8(), dkv_q8.vq8(),
+            d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+            d_qg.as<float>(), d_xh.ptr, d_part.as<float>(), part_floats,
+            kDim, n_head, n_kv, rows, scale, 0, s);
+        const bool ok_nv4 = p::q4_qsa_attend_nvfp4_gated_half_try(
+            d_q.as<float>(), dkv_nv4.k_buf.as<uint8_t>(), dkv_nv4.v_buf.as<uint8_t>(),
+            d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+            d_qg.as<float>(), d_xh.ptr, d_part.as<float>(), part_floats,
+            kDim, n_head, n_kv, rows, scale, 0, s);
+        expect(!ok_q8, "default-OFF q4_qsa_attend_gated_half_try must return false");
+        expect(!ok_nv4, "default-OFF q4_qsa_attend_nvfp4_gated_half_try must return false");
+        expect(g::metal::stats().dispatches == d0, "default-OFF must issue 0 GPU dispatches");
+        auto raw_xh = d_xh.read<uint8_t>(out_n * sizeof(uint16_t));
+        bool untouched = true;
+        for (uint8_t b : raw_xh) {
+            if (b != 0xA5u) {
+                untouched = false;
+                break;
+            }
+        }
+        expect(untouched, "default-OFF must leave out_xh untouched");
+
+        // Negative guards when enabled
+        p::metal_qsa_merge_gate_half_set_override(1);
+        g::metal::set_optimize(false);
+        expect(!p::metal_qsa_merge_gate_half_enabled(), "optimize=false must disable flag");
+        expect(!p::q4_qsa_attend_gated_half_try(
+                   d_q.as<float>(), nullptr, nullptr, dkv_q8.kq8(), dkv_q8.vq8(),
+                   d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                   d_qg.as<float>(), d_xh.ptr, d_part.as<float>(), part_floats,
+                   kDim, n_head, n_kv, rows, scale, 0, s),
+               "optimize=false must return false");
+        g::metal::set_optimize(true);
+
+        expect(!p::q4_qsa_attend_gated_half_try(
+                   d_q.as<float>(), nullptr, nullptr, dkv_q8.kq8(), dkv_q8.vq8(),
+                   d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                   d_qg.as<float>(), nullptr, d_part.as<float>(), part_floats,
+                   kDim, n_head, n_kv, rows, scale, 0, s),
+               "null out_xh must return false");
+        expect(!p::q4_qsa_attend_gated_half_try(
+                   d_q.as<float>(), nullptr, nullptr, dkv_q8.kq8(), dkv_q8.vq8(),
+                   d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                   nullptr, d_xh.ptr, d_part.as<float>(), part_floats,
+                   kDim, n_head, n_kv, rows, scale, 0, s),
+               "null qg must return false");
+        expect(!p::q4_qsa_attend_gated_half_try(
+                   d_q.as<float>(), nullptr, nullptr, dkv_q8.kq8(), dkv_q8.vq8(),
+                   d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                   d_qg.as<float>(), d_xh.ptr, d_part.as<float>(), part_floats,
+                   kDim, n_head, n_kv, 17, scale, 0, s),
+               "rows=17 must return false");
+        expect(!p::q4_qsa_attend_gated_half_try(
+                   d_q.as<float>(), nullptr, nullptr, dkv_q8.kq8(), dkv_q8.vq8(),
+                   d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                   d_qg.as<float>(), d_xh.ptr, d_part.as<float>(), part_floats,
+                   128, n_head, n_kv, rows, scale, 0, s),
+               "dim=128 must return false");
+
+        p::QsaKv2Seg dummy_nv4_pfx{};
+        dummy_nv4_pfx.k_nvfp4 = dkv_nv4.k_buf.as<uint8_t>();
+        dummy_nv4_pfx.v_nvfp4 = dkv_nv4.v_buf.as<uint8_t>();
+        dummy_nv4_pfx.pfx_len = 64;
+        expect(!p::q4_qsa_attend_nvfp4_gated_half_try(
+                   d_q.as<float>(), dkv_nv4.k_buf.as<uint8_t>(), dkv_nv4.v_buf.as<uint8_t>(),
+                   d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                   d_qg.as<float>(), d_xh.ptr, d_part.as<float>(), part_floats,
+                   kDim, n_head, n_kv, rows, scale, 0, s, &dummy_nv4_pfx),
+               "nvfp4 gated_half with pfx must fail closed");
+    }
+
+    // 2. Opt-in parity across rows = {1, 4, 8, 12, 16} for Q8_0 and NVFP4 KV,
+    //    with both merge_v2=false (1-warp) and merge_v2=true (8-warp w8).
+    p::metal_qsa_merge_gate_half_set_override(1);
+    p::metal_qsa_a10_fast_set_override(1);
+    p::metal_qsa_a10_fexp_set_override(0);
+    p::metal_qsa_nvfp4_fast_set_override(1);
+
+    const int row_cases[] = {1, 4, 8, 12, 16};
+    const int edge_cnts[] = {0, 1, 7, 64, 513, 1024, 128, 255};
+    std::uniform_int_distribution<int> id_dist(0, n_cells - 1);
+
+    auto f32_to_f16_ref = [](const std::vector<float>& src) {
+        std::vector<float> out(src.size());
+        for (size_t i = 0; i < src.size(); ++i) {
+            const float c = std::clamp(src[i], -65504.0f, 65504.0f);
+            out[i] = ggml_fp16_to_fp32(ggml_fp32_to_fp16(c));
+        }
+        return out;
+    };
+
+    for (int mv2 = 0; mv2 <= 1; ++mv2) {
+        p::metal_qsa_a10_merge_v2_set_override(mv2);
+        for (int rows : row_cases) {
+            const size_t out_n = size_t(rows) * size_t(d_inner);
+            std::vector<float> h_q = rand_vec(out_n, rng, -0.5f, 0.5f);
+            std::vector<float> h_qg = rand_vec(out_n * 2u, rng, -1.5f, 1.5f);
+            std::vector<int32_t> h_cnt(size_t(rows), 0);
+            std::vector<int32_t> h_ids(size_t(rows) * size_t(sel_cap), 0);
+            for (int r = 0; r < rows; ++r) {
+                h_cnt[size_t(r)] = (rows == 1) ? 513 : edge_cnts[(r + rows) % 8];
+                for (int j = 0; j < h_cnt[size_t(r)]; ++j) {
+                    h_ids[size_t(r) * size_t(sel_cap) + size_t(j)] = id_dist(rng);
+                }
+            }
+
+            Buffer d_q(h_q), d_qg(h_qg);
+            Buffer d_ids(h_ids.size() * sizeof(int32_t));
+            d_ids.put(h_ids.data(), h_ids.size() * sizeof(int32_t));
+            Buffer d_cnt(h_cnt.size() * sizeof(int32_t));
+            d_cnt.put(h_cnt.data(), h_cnt.size() * sizeof(int32_t));
+            Buffer d_ref_f32(out_n * sizeof(float));
+            Buffer d_got_xh(out_n * sizeof(uint16_t));
+
+            // (a) Q8_0 KV
+            ck(g::memset_device(d_ref_f32.ptr, 0xFF, out_n * sizeof(float)));
+            ck(g::memset_device(d_got_xh.ptr, 0xFF, out_n * sizeof(uint16_t)));
+            p::q4_qsa_attend(d_q.as<float>(), nullptr, nullptr, dkv_q8.kq8(), dkv_q8.vq8(),
+                             d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                             d_ref_f32.as<float>(), d_part.as<float>(), part_floats,
+                             kDim, n_head, n_kv, rows, scale, 0, s);
+            p::mul_sigmoid(d_ref_f32.as<float>(), d_qg.as<float>() + kDim, kDim, rows * n_head, 2 * kDim, false, s);
+
+            const uint64_t dq0 = g::metal::stats().dispatches;
+            const bool ok_q8 = p::q4_qsa_attend_gated_half_try(
+                d_q.as<float>(), nullptr, nullptr, dkv_q8.kq8(), dkv_q8.vq8(),
+                d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                d_qg.as<float>(), d_got_xh.ptr, d_part.as<float>(), part_floats,
+                kDim, n_head, n_kv, rows, scale, 0, s);
+            const uint64_t dq_diff = g::metal::stats().dispatches - dq0;
+            ck(g::stream_synchronize(s));
+            if (!ok_q8 || dq_diff != 2ULL) {
+                std::printf("FAIL gated_half Q8_0 launch (M=%d mv2=%d ok=%d dispatches=%llu)\n",
+                            rows, mv2, int(ok_q8), (unsigned long long) dq_diff);
+                ++bad;
+            } else {
+                const auto ref_xh_f32 = f32_to_f16_ref(d_ref_f32.read<float>(out_n));
+                const auto got_xh_u16 = d_got_xh.read<uint16_t>(out_n);
+                std::vector<float> got_xh(out_n);
+                for (size_t i = 0; i < out_n; ++i) got_xh[i] = ggml_fp16_to_fp32(got_xh_u16[i]);
+                const ErrStats es = compute_err(got_xh, ref_xh_f32);
+                if (es.nonfin > 0 || es.max_abs >= 2e-3f) {
+                    std::printf("FAIL gated_half Q8_0 parity (M=%d mv2=%d): nonfin=%d max_abs=%.3e\n",
+                                rows, mv2, es.nonfin, es.max_abs);
+                    ++bad;
+                }
+            }
+
+            // (b) NVFP4 KV
+            ck(g::memset_device(d_ref_f32.ptr, 0xFF, out_n * sizeof(float)));
+            ck(g::memset_device(d_got_xh.ptr, 0xFF, out_n * sizeof(uint16_t)));
+            p::q4_qsa_attend_nvfp4(d_q.as<float>(), dkv_nv4.k_buf.as<uint8_t>(), dkv_nv4.v_buf.as<uint8_t>(),
+                                   d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                                   d_ref_f32.as<float>(), d_part.as<float>(), part_floats,
+                                   kDim, n_head, n_kv, rows, scale, 0, s);
+            p::mul_sigmoid(d_ref_f32.as<float>(), d_qg.as<float>() + kDim, kDim, rows * n_head, 2 * kDim, false, s);
+
+            const uint64_t dn0 = g::metal::stats().dispatches;
+            const bool ok_nv4 = p::q4_qsa_attend_nvfp4_gated_half_try(
+                d_q.as<float>(), dkv_nv4.k_buf.as<uint8_t>(), dkv_nv4.v_buf.as<uint8_t>(),
+                d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                d_qg.as<float>(), d_got_xh.ptr, d_part.as<float>(), part_floats,
+                kDim, n_head, n_kv, rows, scale, 0, s);
+            const uint64_t dn_diff = g::metal::stats().dispatches - dn0;
+            ck(g::stream_synchronize(s));
+            if (!ok_nv4 || dn_diff != 2ULL) {
+                std::printf("FAIL gated_half NVFP4 launch (M=%d mv2=%d ok=%d dispatches=%llu)\n",
+                            rows, mv2, int(ok_nv4), (unsigned long long) dn_diff);
+                ++bad;
+            } else {
+                const auto ref_xh_f32 = f32_to_f16_ref(d_ref_f32.read<float>(out_n));
+                const auto got_xh_u16 = d_got_xh.read<uint16_t>(out_n);
+                std::vector<float> got_xh(out_n);
+                for (size_t i = 0; i < out_n; ++i) got_xh[i] = ggml_fp16_to_fp32(got_xh_u16[i]);
+                const ErrStats es = compute_err(got_xh, ref_xh_f32);
+                if (es.nonfin > 0 || es.max_abs >= 2e-3f) {
+                    std::printf("FAIL gated_half NVFP4 parity (M=%d mv2=%d): nonfin=%d max_abs=%.3e\n",
+                                rows, mv2, es.nonfin, es.max_abs);
+                    ++bad;
+                }
+            }
+        }
+    }
+
+    // 3. Q8_0 Solo-CoW path through q4_qsa_attend_gated_half_try(..., &pfx)
+    {
+        const int pfx_cells = 512;
+        const int sfx_cells = 512;
+        HostKvPool hpfx = make_kv_pool(pfx_cells, n_kv, /*is_q8=*/true, rng, 0u, 0u, 0.8f);
+        HostKvPool hsfx = make_kv_pool(sfx_cells, n_kv, /*is_q8=*/true, rng, 0u, 0u, 0.5f);
+        DevKvPool dpfx(hpfx);
+        DevKvPool dsfx(hsfx);
+        p::QsaKv2Seg pfx{};
+        pfx.k = {dpfx.k_buf.as<int8_t>(), dpfx.k_sc.as<uint16_t>()};
+        pfx.v = {dpfx.v_buf.as<int8_t>(), dpfx.v_sc.as<uint16_t>()};
+        pfx.pfx_len = pfx_cells;
+
+        p::metal_qsa_a10_cow_set_override(1);
+        p::metal_qsa_a10_solo_cow_set_override(1);
+        std::uniform_int_distribution<int> cow_id_dist(0, pfx_cells + sfx_cells - 1);
+        for (int mv2 = 0; mv2 <= 1; ++mv2) {
+            p::metal_qsa_a10_merge_v2_set_override(mv2);
+            for (int rows : {1, 8}) {
+                const size_t out_n = size_t(rows) * size_t(d_inner);
+                std::vector<float> h_q = rand_vec(out_n, rng, -0.5f, 0.5f);
+                std::vector<float> h_qg = rand_vec(out_n * 2u, rng, -1.5f, 1.5f);
+                std::vector<int32_t> h_cnt(size_t(rows), 257);
+                std::vector<int32_t> h_ids(size_t(rows) * size_t(sel_cap), -1);
+                for (int r = 0; r < rows; ++r) {
+                    for (int j = 0; j < h_cnt[size_t(r)]; ++j) {
+                        h_ids[size_t(r) * size_t(sel_cap) + size_t(j)] = cow_id_dist(rng);
+                    }
+                }
+                Buffer d_q(h_q), d_qg(h_qg);
+                Buffer d_ids(h_ids.size() * sizeof(int32_t));
+                d_ids.put(h_ids.data(), h_ids.size() * sizeof(int32_t));
+                Buffer d_cnt(h_cnt.size() * sizeof(int32_t));
+                d_cnt.put(h_cnt.data(), h_cnt.size() * sizeof(int32_t));
+                Buffer d_ref_f32(out_n * sizeof(float));
+                Buffer d_got_xh(out_n * sizeof(uint16_t));
+                ck(g::memset_device(d_ref_f32.ptr, 0xFF, out_n * sizeof(float)));
+                ck(g::memset_device(d_got_xh.ptr, 0xFF, out_n * sizeof(uint16_t)));
+
+                p::q4_qsa_attend(d_q.as<float>(), nullptr, nullptr, dsfx.kq8(), dsfx.vq8(),
+                                 d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                                 d_ref_f32.as<float>(), d_part.as<float>(), part_floats,
+                                 kDim, n_head, n_kv, rows, scale, 0, s, &pfx);
+                p::mul_sigmoid(d_ref_f32.as<float>(), d_qg.as<float>() + kDim, kDim, rows * n_head, 2 * kDim, false, s);
+
+                const uint64_t dc0 = g::metal::stats().dispatches;
+                const bool ok_cow = p::q4_qsa_attend_gated_half_try(
+                    d_q.as<float>(), nullptr, nullptr, dsfx.kq8(), dsfx.vq8(),
+                    d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                    d_qg.as<float>(), d_got_xh.ptr, d_part.as<float>(), part_floats,
+                    kDim, n_head, n_kv, rows, scale, 0, s, &pfx);
+                const uint64_t dc_diff = g::metal::stats().dispatches - dc0;
+                ck(g::stream_synchronize(s));
+                if (!ok_cow || dc_diff != 2ULL) {
+                    std::printf("FAIL gated_half Solo-CoW launch (M=%d mv2=%d ok=%d dispatches=%llu)\n",
+                                rows, mv2, int(ok_cow), (unsigned long long) dc_diff);
+                    ++bad;
+                } else {
+                    const auto ref_xh_f32 = f32_to_f16_ref(d_ref_f32.read<float>(out_n));
+                    const auto got_xh_u16 = d_got_xh.read<uint16_t>(out_n);
+                    std::vector<float> got_xh(out_n);
+                    for (size_t i = 0; i < out_n; ++i) got_xh[i] = ggml_fp16_to_fp32(got_xh_u16[i]);
+                    const ErrStats es = compute_err(got_xh, ref_xh_f32);
+                    if (es.nonfin > 0 || es.max_abs >= 2e-3f) {
+                        std::printf("FAIL gated_half Solo-CoW parity (M=%d mv2=%d): nonfin=%d max_abs=%.3e\n",
+                                    rows, mv2, es.nonfin, es.max_abs);
+                        ++bad;
+                    }
+                }
+            }
+        }
+    }
+
+    std::printf("qsa_merge_gate_half_try (default-OFF, Q8_0/NVFP4/Solo-CoW, M=1..16, merge_v2=0/1): %s\n",
+                bad ? "FAIL" : "OK");
+    return bad;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -4386,6 +4720,7 @@ int main(int argc, char** argv) {
     bad += test_graph_capture_replay(s, rng);
     bad += test_shared_pfx_score(s, rng, is_a10);
     bad += test_nvfp4_mpp_parity(s, rng, is_a10);
+    bad += test_qsa_merge_gate_half_try(s, rng, is_a10);
 
     ck(g::stream_destroy(s));
     std::printf("poly_qsa_a10_parity: %s\n", bad ? "FAIL" : "PASS");
