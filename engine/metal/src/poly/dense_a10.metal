@@ -79,96 +79,12 @@ kernel void poly_a10_swiglu_to_half(constant DenseA10ConvArgs& a [[buffer(0)]],
     }
 }
 
-struct DenseA10RepackQ6Args {
-    device const uchar* src;     // raw Q6_K [src_rows, ni]
-    device const int* row_idx;   // optional [n_rows] row gather indices (nullable -> identity)
-    device uchar* dst;           // planar Q6_K [n_rows, ni] (in-place allowed when row_idx == nullptr && row_bytes <= 4096)
-    ulong row_bytes;             // n_sb * 210
-    int n_sb;                    // ni / 256 (multiple of 8)
-    int n_rows;
-};
-static_assert(sizeof(DenseA10RepackQ6Args) == 40, "DenseA10RepackQ6Args size mismatch");
+#ifdef POLY_DENSE_A10_MPP
 
 static inline uint a10_rd32(device const uchar* p) {
     device const ushort* s = reinterpret_cast<device const ushort*>(p);
     return uint(s[0]) | (uint(s[1]) << 16);
 }
-
-static inline uint a10_rd32_tg(threadgroup const ushort* s, uint byte_off) {
-    const uint u = byte_off >> 1u;
-    return uint(s[u]) | (uint(s[u + 1u]) << 16u);
-}
-
-// Pure-Metal gather + 16B-aligned per-row SoA Planar Q6_K repack (0 extra bytes: n_sb * 210 B/row):
-//   ql_plane: [0, n_sb*128)            (16B-aligned)
-//   qh_plane: [n_sb*128, n_sb*192)     (16B-aligned)
-//   sc_plane: [n_sb*192, n_sb*208)     (16B-aligned)
-//   d_plane:  [n_sb*208, n_sb*210)     (16B-aligned when n_sb % 8 == 0)
-// Grid: {n_rows, 1, 1}, Threads: 256.
-kernel void poly_a10_repack_q6k_planar(constant DenseA10RepackQ6Args& a [[buffer(0)]],
-                                       uint r [[threadgroup_position_in_grid]],
-                                       uint tid [[thread_index_in_threadgroup]]) {
-    if (int(r) >= a.n_rows) return;
-    const uint n_sb = uint(a.n_sb);
-    const ulong row_bytes = a.row_bytes;
-    const int src_r = (a.row_idx != nullptr) ? a.row_idx[r] : int(r);
-    device const uchar* src_row = a.src + ulong(src_r) * row_bytes;
-    device uchar* dst_row = a.dst + ulong(r) * row_bytes;
-
-    device uint* dst_ql = reinterpret_cast<device uint*>(dst_row);
-    device uint* dst_qh = reinterpret_cast<device uint*>(dst_row + ulong(n_sb) * 128ul);
-    device uint* dst_sc = reinterpret_cast<device uint*>(dst_row + ulong(n_sb) * 192ul);
-    device half* dst_d  = reinterpret_cast<device half*>(dst_row + ulong(n_sb) * 208ul);
-
-    const bool in_place = (src_row == dst_row);
-    threadgroup ushort s_row[2048];
-    if (in_place) {
-        const uint n_u16 = uint(row_bytes >> 1u);
-        device const ushort* src_u16 = reinterpret_cast<device const ushort*>(src_row);
-        for (uint i = tid; i < n_u16; i += 256u) s_row[i] = src_u16[i];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint i = tid; i < n_sb * 32u; i += 256u) {
-            const uint sb = i >> 5u;
-            const uint off4 = (i & 31u) * 4u;
-            dst_ql[i] = a10_rd32_tg(s_row, sb * 210u + off4);
-        }
-        for (uint i = tid; i < n_sb * 16u; i += 256u) {
-            const uint sb = i >> 4u;
-            const uint off4 = (i & 15u) * 4u;
-            dst_qh[i] = a10_rd32_tg(s_row, sb * 210u + 128u + off4);
-        }
-        for (uint i = tid; i < n_sb * 4u; i += 256u) {
-            const uint sb = i >> 2u;
-            const uint off4 = (i & 3u) * 4u;
-            dst_sc[i] = a10_rd32_tg(s_row, sb * 210u + 192u + off4);
-        }
-        for (uint sb = tid; sb < n_sb; sb += 256u) {
-            dst_d[sb] = as_type<half>(s_row[(sb * 210u + 208u) >> 1u]);
-        }
-        return;
-    }
-
-    for (uint i = tid; i < n_sb * 32u; i += 256u) {
-        const uint sb = i >> 5u;
-        const uint off4 = (i & 31u) * 4u;
-        dst_ql[i] = a10_rd32(src_row + ulong(sb) * 210ul + ulong(off4));
-    }
-    for (uint i = tid; i < n_sb * 16u; i += 256u) {
-        const uint sb = i >> 4u;
-        const uint off4 = (i & 15u) * 4u;
-        dst_qh[i] = a10_rd32(src_row + ulong(sb) * 210ul + 128ul + ulong(off4));
-    }
-    for (uint i = tid; i < n_sb * 4u; i += 256u) {
-        const uint sb = i >> 2u;
-        const uint off4 = (i & 3u) * 4u;
-        dst_sc[i] = a10_rd32(src_row + ulong(sb) * 210ul + 192ul + ulong(off4));
-    }
-    for (uint sb = tid; sb < n_sb; sb += 256u) {
-        dst_d[sb] = *reinterpret_cast<device const half*>(src_row + ulong(sb) * 210ul + 208ul);
-    }
-}
-
-#ifdef POLY_DENSE_A10_MPP
 
 static inline float a10_rdh(device const uchar* p) {
     return float(*reinterpret_cast<device const half*>(p));
@@ -190,7 +106,7 @@ static inline void a10_scale_min_k4(int j, device const uchar* q, thread float& 
 }
 
 // COOP_K4 paired 8-weight decoders: decodes k..k+3 -> a and k+16..k+19 -> b (k % 32 < 16, 4-aligned).
-// FMT: 0 = Q8_0, 1 = Q6_K, 2 = Q4_K, 3 = Q5_K, 4 = Planar Q6_K (16B-aligned per-row SoA), 5 = BF16, 6 = TileQ8_0_K8.
+// FMT: 0 = Q8_0, 1 = Q6_K, 2 = Q4_K, 3 = Q5_K, 5 = BF16, 6 = TileQ8_0_K8.
 template <int FMT> struct DenseA10DecodeW8;
 
 template <>
@@ -281,37 +197,6 @@ struct DenseA10DecodeW8<3> {
     static inline void run(device const uchar* w_base, ulong row_bytes, int /*ni*/, int n_col, int k,
                            thread half4& a, thread half4& b) {
         run_row(w_base + ulong(n_col) * row_bytes, k, a, b);
-    }
-};
-
-template <>
-struct DenseA10DecodeW8<4> {
-    static inline void run_row(device const uchar* wrow, int ni, int k,
-                               thread half4& a, thread half4& b) {
-        const ulong n_sb = ulong(ni >> 8);
-        const ulong sb = ulong(k >> 8);
-        const int j = k & 255, n = j >> 7, jj = j & 127, qd = jj >> 5, l = jj & 31;
-        device const uint* ql = reinterpret_cast<device const uint*>(
-            wrow + sb * 128ul + ulong(64 * n + l + ((qd & 1) ? 32 : 0)));
-        device const uint* qh = reinterpret_cast<device const uint*>(
-            wrow + n_sb * 128ul + sb * 64ul + ulong(32 * n + l));
-        const float d = float(*reinterpret_cast<device const half*>(wrow + n_sb * 208ul + sb * 2ul));
-        device const char* sc = reinterpret_cast<device const char*>(wrow + n_sb * 192ul + sb * 16ul + ulong(8 * n));
-        const float dsa = d * float(sc[2 * qd]), dsb = d * float(sc[1 + 2 * qd]);
-        const uint la = ql[0], lb = ql[4];
-        const uint ha = qh[0], hb = qh[4];
-        const uint sl = (qd >> 1) ? 4u : 0u, shh = uint(2 * qd);
-        const uint4 qa = uint4(as_type<uchar4>((la >> sl) & 0x0F0F0F0Fu))
-                       | (uint4(as_type<uchar4>((ha >> shh) & 0x03030303u)) << 4);
-        const uint4 qb = uint4(as_type<uchar4>((lb >> sl) & 0x0F0F0F0Fu))
-                       | (uint4(as_type<uchar4>((hb >> shh) & 0x03030303u)) << 4);
-        a = half4(dsa * (float4(qa) - 32.0f));
-        b = half4(dsb * (float4(qb) - 32.0f));
-    }
-
-    static inline void run(device const uchar* w_base, ulong row_bytes, int ni, int n_col, int k,
-                           thread half4& a, thread half4& b) {
-        run_row(w_base + ulong(n_col) * row_bytes, ni, k, a, b);
     }
 };
 
@@ -538,92 +423,6 @@ kernel void poly_a10_ksg_coop(constant DenseA10Args& a [[buffer(0)]],
                     }
                     bl0 += 210ul;
                     bl1 += 210ul;
-                }
-            } else if constexpr (FMT == 4) {
-                const ulong n_sb = ulong(a.ni >> 8);
-                const ulong sb0 = ulong(k_start >> 8);
-                device const uchar* ql_p0 = wrow0 + sb0 * 128ul + ulong(l0);
-                device const uchar* ql_p1 = wrow1 + sb0 * 128ul + ulong(l1);
-                device const uchar* qh_p0 = wrow0 + n_sb * 128ul + sb0 * 64ul + ulong(l0);
-                device const uchar* qh_p1 = wrow1 + n_sb * 128ul + sb0 * 64ul + ulong(l1);
-                device const uint2* sc_p0 = reinterpret_cast<device const uint2*>(wrow0 + n_sb * 192ul + sb0 * 16ul);
-                device const uint2* sc_p1 = reinterpret_cast<device const uint2*>(wrow1 + n_sb * 192ul + sb0 * 16ul);
-                device const half*  d_p0  = reinterpret_cast<device const half*>(wrow0 + n_sb * 208ul) + sb0;
-                device const half*  d_p1  = reinterpret_cast<device const half*>(wrow1 + n_sb * 208ul) + sb0;
-                for (int k_sb = k_start; k_sb < k_end; k_sb += 256) {
-                    const float d0 = v0 ? float(*d_p0) : 0.0f;
-                    const float d1 = v1 ? float(*d_p1) : 0.0f;
-#pragma clang loop unroll(full)
-                    for (int n = 0; n < 2; ++n) {
-                        uint l0a0 = 0u, l0b0 = 0u, l0a1 = 0u, l0b1 = 0u, h0a = 0u, h0b = 0u;
-                        char4 s0_lo = char4(0), s0_hi = char4(0);
-                        if (v0) {
-                            device const uint* ql = reinterpret_cast<device const uint*>(ql_p0 + ulong(64 * n));
-                            device const uint* qh = reinterpret_cast<device const uint*>(qh_p0 + ulong(32 * n));
-                            l0a0 = ql[0]; l0b0 = ql[4];
-                            l0a1 = ql[8]; l0b1 = ql[12];
-                            h0a  = qh[0]; h0b  = qh[4];
-                            const uint2 sc2 = sc_p0[n];
-                            s0_lo = as_type<char4>(sc2.x);
-                            s0_hi = as_type<char4>(sc2.y);
-                        }
-                        uint l1a0 = 0u, l1b0 = 0u, l1a1 = 0u, l1b1 = 0u, h1a = 0u, h1b = 0u;
-                        char4 s1_lo = char4(0), s1_hi = char4(0);
-                        if (v1) {
-                            device const uint* ql = reinterpret_cast<device const uint*>(ql_p1 + ulong(64 * n));
-                            device const uint* qh = reinterpret_cast<device const uint*>(qh_p1 + ulong(32 * n));
-                            l1a0 = ql[0]; l1b0 = ql[4];
-                            l1a1 = ql[8]; l1b1 = ql[12];
-                            h1a  = qh[0]; h1b  = qh[4];
-                            const uint2 sc2 = sc_p1[n];
-                            s1_lo = as_type<char4>(sc2.x);
-                            s1_hi = as_type<char4>(sc2.y);
-                        }
-#pragma clang loop unroll(full)
-                        for (int qd = 0; qd < 4; ++qd) {
-                            const uint sl = (qd >> 1) ? 4u : 0u;
-                            const uint shh = uint(2 * qd);
-                            half4 w0a = half4(0.0h), w0b = half4(0.0h);
-                            half4 w1a = half4(0.0h), w1b = half4(0.0h);
-                            if (v0) {
-                                const uint la = (qd & 1) ? l0a1 : l0a0;
-                                const uint lb = (qd & 1) ? l0b1 : l0b0;
-                                const char sca = (qd == 0) ? s0_lo.x : ((qd == 1) ? s0_lo.z : ((qd == 2) ? s0_hi.x : s0_hi.z));
-                                const char scb = (qd == 0) ? s0_lo.y : ((qd == 1) ? s0_lo.w : ((qd == 2) ? s0_hi.y : s0_hi.w));
-                                const float dsa = d0 * float(sca), dsb = d0 * float(scb);
-                                const uint4 qa = uint4(as_type<uchar4>((la >> sl) & 0x0F0F0F0Fu))
-                                               | (uint4(as_type<uchar4>((h0a >> shh) & 0x03030303u)) << 4);
-                                const uint4 qb = uint4(as_type<uchar4>((lb >> sl) & 0x0F0F0F0Fu))
-                                               | (uint4(as_type<uchar4>((h0b >> shh) & 0x03030303u)) << 4);
-                                w0a = half4(dsa * (float4(qa) - 32.0f));
-                                w0b = half4(dsb * (float4(qb) - 32.0f));
-                            }
-                            if (v1) {
-                                const uint la = (qd & 1) ? l1a1 : l1a0;
-                                const uint lb = (qd & 1) ? l1b1 : l1b0;
-                                const char sca = (qd == 0) ? s1_lo.x : ((qd == 1) ? s1_lo.z : ((qd == 2) ? s1_hi.x : s1_hi.z));
-                                const char scb = (qd == 0) ? s1_lo.y : ((qd == 1) ? s1_lo.w : ((qd == 2) ? s1_hi.y : s1_hi.w));
-                                const float dsa = d1 * float(sca), dsb = d1 * float(scb);
-                                const uint4 qa = uint4(as_type<uchar4>((la >> sl) & 0x0F0F0F0Fu))
-                                               | (uint4(as_type<uchar4>((h1a >> shh) & 0x03030303u)) << 4);
-                                const uint4 qb = uint4(as_type<uchar4>((lb >> sl) & 0x0F0F0F0Fu))
-                                               | (uint4(as_type<uchar4>((h1b >> shh) & 0x03030303u)) << 4);
-                                w1a = half4(dsa * (float4(qa) - 32.0f));
-                                w1b = half4(dsb * (float4(qb) - 32.0f));
-                            }
-                            rw[0] = w0a.x; rw[1] = w0a.y; rw[2] = w0a.z; rw[3] = w0a.w;
-                            rw[8] = w0b.x; rw[9] = w0b.y; rw[10] = w0b.z; rw[11] = w0b.w;
-                            rw[4] = w1a.x; rw[5] = w1a.y; rw[6] = w1a.z; rw[7] = w1a.w;
-                            rw[12] = w1b.x; rw[13] = w1b.y; rw[14] = w1b.z; rw[15] = w1b.w;
-                            const int k0 = k_sb + (4 * n + qd) * TK;
-                            auto mA = tX.slice(k0, 0);
-                            op.run(mA, rw, acc);
-                        }
-                    }
-                    ql_p0 += 128ul; ql_p1 += 128ul;
-                    qh_p0 += 64ul;  qh_p1 += 64ul;
-                    sc_p0 += 2;     sc_p1 += 2;
-                    ++d_p0;         ++d_p1;
                 }
             } else if constexpr (FMT == 6) {
                 if (((k_start | k_end) & 255) == 0) {
@@ -1178,94 +977,6 @@ kernel void poly_a10_ksg_coop_tm32(constant DenseA10Args& a [[buffer(0)]],
                     bl0 += 210ul;
                     bl1 += 210ul;
                 }
-            } else if constexpr (FMT == 4) {
-                const ulong n_sb = ulong(a.ni >> 8);
-                const ulong sb0 = ulong(k_start >> 8);
-                device const uchar* ql_p0 = wrow0 + sb0 * 128ul + ulong(l0);
-                device const uchar* ql_p1 = wrow1 + sb0 * 128ul + ulong(l1);
-                device const uchar* qh_p0 = wrow0 + n_sb * 128ul + sb0 * 64ul + ulong(l0);
-                device const uchar* qh_p1 = wrow1 + n_sb * 128ul + sb0 * 64ul + ulong(l1);
-                device const uint2* sc_p0 = reinterpret_cast<device const uint2*>(wrow0 + n_sb * 192ul + sb0 * 16ul);
-                device const uint2* sc_p1 = reinterpret_cast<device const uint2*>(wrow1 + n_sb * 192ul + sb0 * 16ul);
-                device const half*  d_p0  = reinterpret_cast<device const half*>(wrow0 + n_sb * 208ul) + sb0;
-                device const half*  d_p1  = reinterpret_cast<device const half*>(wrow1 + n_sb * 208ul) + sb0;
-                for (int k_sb = k_start; k_sb < k_end; k_sb += 256) {
-                    const float d0 = v0 ? float(*d_p0) : 0.0f;
-                    const float d1 = v1 ? float(*d_p1) : 0.0f;
-#pragma clang loop unroll(full)
-                    for (int n = 0; n < 2; ++n) {
-                        uint l0a0 = 0u, l0b0 = 0u, l0a1 = 0u, l0b1 = 0u, h0a = 0u, h0b = 0u;
-                        char4 s0_lo = char4(0), s0_hi = char4(0);
-                        if (v0) {
-                            device const uint* ql = reinterpret_cast<device const uint*>(ql_p0 + ulong(64 * n));
-                            device const uint* qh = reinterpret_cast<device const uint*>(qh_p0 + ulong(32 * n));
-                            l0a0 = ql[0]; l0b0 = ql[4];
-                            l0a1 = ql[8]; l0b1 = ql[12];
-                            h0a  = qh[0]; h0b  = qh[4];
-                            const uint2 sc2 = sc_p0[n];
-                            s0_lo = as_type<char4>(sc2.x);
-                            s0_hi = as_type<char4>(sc2.y);
-                        }
-                        uint l1a0 = 0u, l1b0 = 0u, l1a1 = 0u, l1b1 = 0u, h1a = 0u, h1b = 0u;
-                        char4 s1_lo = char4(0), s1_hi = char4(0);
-                        if (v1) {
-                            device const uint* ql = reinterpret_cast<device const uint*>(ql_p1 + ulong(64 * n));
-                            device const uint* qh = reinterpret_cast<device const uint*>(qh_p1 + ulong(32 * n));
-                            l1a0 = ql[0]; l1b0 = ql[4];
-                            l1a1 = ql[8]; l1b1 = ql[12];
-                            h1a  = qh[0]; h1b  = qh[4];
-                            const uint2 sc2 = sc_p1[n];
-                            s1_lo = as_type<char4>(sc2.x);
-                            s1_hi = as_type<char4>(sc2.y);
-                        }
-#pragma clang loop unroll(full)
-                        for (int qd = 0; qd < 4; ++qd) {
-                            const uint sl = (qd >> 1) ? 4u : 0u;
-                            const uint shh = uint(2 * qd);
-                            half4 w0a = half4(0.0h), w0b = half4(0.0h);
-                            half4 w1a = half4(0.0h), w1b = half4(0.0h);
-                            if (v0) {
-                                const uint la = (qd & 1) ? l0a1 : l0a0;
-                                const uint lb = (qd & 1) ? l0b1 : l0b0;
-                                const char sca = (qd == 0) ? s0_lo.x : ((qd == 1) ? s0_lo.z : ((qd == 2) ? s0_hi.x : s0_hi.z));
-                                const char scb = (qd == 0) ? s0_lo.y : ((qd == 1) ? s0_lo.w : ((qd == 2) ? s0_hi.y : s0_hi.w));
-                                const float dsa = d0 * float(sca), dsb = d0 * float(scb);
-                                const uint4 qa = uint4(as_type<uchar4>((la >> sl) & 0x0F0F0F0Fu))
-                                               | (uint4(as_type<uchar4>((h0a >> shh) & 0x03030303u)) << 4);
-                                const uint4 qb = uint4(as_type<uchar4>((lb >> sl) & 0x0F0F0F0Fu))
-                                               | (uint4(as_type<uchar4>((h0b >> shh) & 0x03030303u)) << 4);
-                                w0a = half4(dsa * (float4(qa) - 32.0f));
-                                w0b = half4(dsb * (float4(qb) - 32.0f));
-                            }
-                            if (v1) {
-                                const uint la = (qd & 1) ? l1a1 : l1a0;
-                                const uint lb = (qd & 1) ? l1b1 : l1b0;
-                                const char sca = (qd == 0) ? s1_lo.x : ((qd == 1) ? s1_lo.z : ((qd == 2) ? s1_hi.x : s1_hi.z));
-                                const char scb = (qd == 0) ? s1_lo.y : ((qd == 1) ? s1_lo.w : ((qd == 2) ? s1_hi.y : s1_hi.w));
-                                const float dsa = d1 * float(sca), dsb = d1 * float(scb);
-                                const uint4 qa = uint4(as_type<uchar4>((la >> sl) & 0x0F0F0F0Fu))
-                                               | (uint4(as_type<uchar4>((h1a >> shh) & 0x03030303u)) << 4);
-                                const uint4 qb = uint4(as_type<uchar4>((lb >> sl) & 0x0F0F0F0Fu))
-                                               | (uint4(as_type<uchar4>((h1b >> shh) & 0x03030303u)) << 4);
-                                w1a = half4(dsa * (float4(qa) - 32.0f));
-                                w1b = half4(dsb * (float4(qb) - 32.0f));
-                            }
-                            rw[0] = w0a.x; rw[1] = w0a.y; rw[2] = w0a.z; rw[3] = w0a.w;
-                            rw[8] = w0b.x; rw[9] = w0b.y; rw[10] = w0b.z; rw[11] = w0b.w;
-                            rw[4] = w1a.x; rw[5] = w1a.y; rw[6] = w1a.z; rw[7] = w1a.w;
-                            rw[12] = w1b.x; rw[13] = w1b.y; rw[14] = w1b.z; rw[15] = w1b.w;
-                            const int k0 = k_sb + (4 * n + qd) * TK;
-                            auto mA0 = tX0.slice(k0, 0);
-                            auto mA1 = tX1.slice(k0, 0);
-                            op.run(mA0, rw, acc0);
-                            op.run(mA1, rw, acc1);
-                        }
-                    }
-                    ql_p0 += 128ul; ql_p1 += 128ul;
-                    qh_p0 += 64ul;  qh_p1 += 64ul;
-                    sc_p0 += 2;     sc_p1 += 2;
-                    ++d_p0;         ++d_p1;
-                }
             } else if constexpr (FMT == 6) {
                 if (((k_start | k_end) & 255) == 0) {
                     const uint q0 = uint(l0) >> 2u;
@@ -1696,18 +1407,16 @@ kernel void poly_a10_ksg_coop_tm32(constant DenseA10Args& a [[buffer(0)]],
 
 #define A10_INST_D(tag, FMT, TN, KSG) \
     template [[host_name("poly_a10_ksg_coop_" #tag "_" #TN "_k" #KSG "_d")]] \
-    kernel decltype(poly_a10_ksg_coop<FMT, TN, KSG, false>) poly_a10_ksg_coop<FMT, TN, KSG, false>; \
-    template [[host_name("poly_a10_ksg_coop_tm32_" #tag "_" #TN "_k" #KSG "_d")]] \
-    kernel decltype(poly_a10_ksg_coop_tm32<FMT, TN, KSG, false>) poly_a10_ksg_coop_tm32<FMT, TN, KSG, false>;
+    kernel decltype(poly_a10_ksg_coop<FMT, TN, KSG, false>) poly_a10_ksg_coop<FMT, TN, KSG, false>;
 
 #define A10_INST_SK(tag, FMT, TN, KSG) \
     template [[host_name("poly_a10_ksg_coop_" #tag "_" #TN "_k" #KSG "_sk")]] \
-    kernel decltype(poly_a10_ksg_coop<FMT, TN, KSG, true>) poly_a10_ksg_coop<FMT, TN, KSG, true>; \
-    template [[host_name("poly_a10_ksg_coop_tm32_" #tag "_" #TN "_k" #KSG "_sk")]] \
-    kernel decltype(poly_a10_ksg_coop_tm32<FMT, TN, KSG, true>) poly_a10_ksg_coop_tm32<FMT, TN, KSG, true>;
+    kernel decltype(poly_a10_ksg_coop<FMT, TN, KSG, true>) poly_a10_ksg_coop<FMT, TN, KSG, true>;
 
 // Q8_0 (FMT=0)
 A10_INST_D(q8_0, 0, 32, 4)
+template [[host_name("poly_a10_ksg_coop_tm32_q8_0_32_k4_d")]]
+kernel decltype(poly_a10_ksg_coop_tm32<0, 32, 4, false>) poly_a10_ksg_coop_tm32<0, 32, 4, false>;
 template [[host_name("poly_a10_ksg_coop_q8_0_32_k4_d_hoist")]]
 kernel decltype(poly_a10_ksg_coop<0, 32, 4, false, true>) poly_a10_ksg_coop<0, 32, 4, false, true>;
 template [[host_name("poly_a10_ksg_coop_tm32_q8_0_32_k4_d_hoist")]]
@@ -1731,10 +1440,6 @@ A10_INST_D(q4_K, 2, 16, 4)
 A10_INST_D(q5_K, 3, 16, 2)
 A10_INST_D(q5_K, 3, 16, 4)
 
-// Planar Q6_K (FMT=4)
-A10_INST_D(planar_q6_K, 4, 16, 2)
-A10_INST_D(planar_q6_K, 4, 16, 4)
-
 // BF16 (FMT=5, sk=1 only — safe inside ParallelScope alongside ws3)
 template [[host_name("poly_a10_ksg_coop_bf16_16_k4_d")]]
 kernel decltype(poly_a10_ksg_coop<5, 16, 4, false>) poly_a10_ksg_coop<5, 16, 4, false>;
@@ -1745,6 +1450,8 @@ kernel decltype(poly_a10_ksg_coop<5, 32, 4, false>) poly_a10_ksg_coop<5, 32, 4, 
 
 // TileQ8_0_K8 (FMT=6)
 A10_INST_D(q8_0_k8, 6, 32, 4)
+template [[host_name("poly_a10_ksg_coop_tm32_q8_0_k8_32_k4_d")]]
+kernel decltype(poly_a10_ksg_coop_tm32<6, 32, 4, false>) poly_a10_ksg_coop_tm32<6, 32, 4, false>;
 A10_INST_D(q8_0_k8, 6, 16, 2)
 A10_INST_D(q8_0_k8, 6, 16, 4)
 A10_INST_D(q8_0_k8, 6, 16, 8)
@@ -2476,86 +2183,15 @@ static inline void a10_q6_load_raw_half(device const uchar* bl0, device const uc
     }
 }
 
-template <bool FULL_TILE, int N6>
-static inline void a10_q6_load_planar_half(device const uchar* ql_p0, device const uchar* ql_p1,
-                                           device const uchar* qh_p0, device const uchar* qh_p1,
-                                           device const uint2* sc_p0, device const uint2* sc_p1,
-                                           device const half* d_p0, device const half* d_p1,
-                                           bool v0, bool v1,
-                                           thread A10Q6Half& dst, float d0_in, float d1_in) {
-    if constexpr (FULL_TILE) {
-        if constexpr (N6 == 0) {
-            dst.d0 = float(*d_p0);
-            dst.d1 = float(*d_p1);
-        } else {
-            dst.d0 = d0_in;
-            dst.d1 = d1_in;
-        }
-        device const uint* ql0 = reinterpret_cast<device const uint*>(ql_p0 + ulong(64 * N6));
-        device const uint* qh0 = reinterpret_cast<device const uint*>(qh_p0 + ulong(32 * N6));
-        dst.l0a0 = ql0[0]; dst.l0b0 = ql0[4]; dst.l0a1 = ql0[8]; dst.l0b1 = ql0[12];
-        dst.h0a  = qh0[0]; dst.h0b  = qh0[4];
-        const uint2 sc0 = sc_p0[N6];
-        dst.s0_lo = sc0.x; dst.s0_hi = sc0.y;
-
-        device const uint* ql1 = reinterpret_cast<device const uint*>(ql_p1 + ulong(64 * N6));
-        device const uint* qh1 = reinterpret_cast<device const uint*>(qh_p1 + ulong(32 * N6));
-        dst.l1a0 = ql1[0]; dst.l1b0 = ql1[4]; dst.l1a1 = ql1[8]; dst.l1b1 = ql1[12];
-        dst.h1a  = qh1[0]; dst.h1b  = qh1[4];
-        const uint2 sc1 = sc_p1[N6];
-        dst.s1_lo = sc1.x; dst.s1_hi = sc1.y;
-    } else {
-        dst.l0a0 = 0u; dst.l0b0 = 0u; dst.l0a1 = 0u; dst.l0b1 = 0u;
-        dst.h0a  = 0u; dst.h0b  = 0u; dst.s0_lo = 0u; dst.s0_hi = 0u;
-        dst.d0   = 0.0f;
-        if (v0) {
-            if constexpr (N6 == 0) dst.d0 = float(*d_p0);
-            else                   dst.d0 = d0_in;
-            device const uint* ql0 = reinterpret_cast<device const uint*>(ql_p0 + ulong(64 * N6));
-            device const uint* qh0 = reinterpret_cast<device const uint*>(qh_p0 + ulong(32 * N6));
-            dst.l0a0 = ql0[0]; dst.l0b0 = ql0[4]; dst.l0a1 = ql0[8]; dst.l0b1 = ql0[12];
-            dst.h0a  = qh0[0]; dst.h0b  = qh0[4];
-            const uint2 sc0 = sc_p0[N6];
-            dst.s0_lo = sc0.x; dst.s0_hi = sc0.y;
-        }
-        dst.l1a0 = 0u; dst.l1b0 = 0u; dst.l1a1 = 0u; dst.l1b1 = 0u;
-        dst.h1a  = 0u; dst.h1b  = 0u; dst.s1_lo = 0u; dst.s1_hi = 0u;
-        dst.d1   = 0.0f;
-        if (v1) {
-            if constexpr (N6 == 0) dst.d1 = float(*d_p1);
-            else                   dst.d1 = d1_in;
-            device const uint* ql1 = reinterpret_cast<device const uint*>(ql_p1 + ulong(64 * N6));
-            device const uint* qh1 = reinterpret_cast<device const uint*>(qh_p1 + ulong(32 * N6));
-            dst.l1a0 = ql1[0]; dst.l1b0 = ql1[4]; dst.l1a1 = ql1[8]; dst.l1b1 = ql1[12];
-            dst.h1a  = qh1[0]; dst.h1b  = qh1[4];
-            const uint2 sc1 = sc_p1[N6];
-            dst.s1_lo = sc1.x; dst.s1_hi = sc1.y;
-        }
-    }
-}
-
-template <bool PLANAR>
-static inline half a10_q6_decode_scalar(device const uchar* w_base, ulong row_bytes, int ni, int n_col, int k) {
+static inline half a10_q6_decode_scalar(device const uchar* w_base, ulong row_bytes, int n_col, int k) {
     device const uchar* wrow = w_base + ulong(n_col) * row_bytes;
     const ulong sb = ulong(k >> 8);
     const int j = k & 255, n = j >> 7, jj = j & 127, qd = jj >> 5, l = jj & 31;
-    uchar ql_b, qh_b;
-    char sc_b;
-    float d_f;
-    if constexpr (!PLANAR) {
-        device const uchar* bl = wrow + sb * 210ul;
-        ql_b = bl[64 * n + l + ((qd & 1) ? 32 : 0)];
-        qh_b = bl[128 + 32 * n + l];
-        sc_b = reinterpret_cast<device const char*>(bl + 192 + 8 * n)[2 * qd + ((l >= 16) ? 1 : 0)];
-        d_f  = float(*reinterpret_cast<device const half*>(bl + 208));
-    } else {
-        const ulong n_sb = ulong(ni >> 8);
-        ql_b = wrow[sb * 128ul + ulong(64 * n + l + ((qd & 1) ? 32 : 0))];
-        qh_b = wrow[n_sb * 128ul + sb * 64ul + ulong(32 * n + l)];
-        sc_b = reinterpret_cast<device const char*>(wrow + n_sb * 192ul + sb * 16ul + ulong(8 * n))[
-            2 * qd + ((l >= 16) ? 1 : 0)];
-        d_f  = float(*reinterpret_cast<device const half*>(wrow + n_sb * 208ul + sb * 2ul));
-    }
+    device const uchar* bl = wrow + sb * 210ul;
+    const uchar ql_b = bl[64 * n + l + ((qd & 1) ? 32 : 0)];
+    const uchar qh_b = bl[128 + 32 * n + l];
+    const char sc_b = reinterpret_cast<device const char*>(bl + 192 + 8 * n)[2 * qd + ((l >= 16) ? 1 : 0)];
+    const float d_f  = float(*reinterpret_cast<device const half*>(bl + 208));
     const uint lo4 = (qd >= 2) ? (uint(ql_b) >> 4u) : (uint(ql_b) & 0xFu);
     const uint hi2 = (uint(qh_b) >> uint(2 * qd)) & 3u;
     const int q6 = int(lo4 | (hi2 << 4u)) - 32;
@@ -2563,7 +2199,7 @@ static inline half a10_q6_decode_scalar(device const uchar* w_base, ulong row_by
     return half(q6) * ds;
 }
 
-template <int NW, bool PLANAR, bool PIPE>
+template <int NW, bool PIPE>
 kernel void poly_a10_nw_q6_K(constant DenseA10Args& a [[buffer(0)]],
                              uint3 tg [[threadgroup_position_in_grid]],
                              ushort sg [[simdgroup_index_in_threadgroup]],
@@ -2729,64 +2365,9 @@ kernel void poly_a10_nw_q6_K(constant DenseA10Args& a [[buffer(0)]],
             } \
         }
 
-#define A10_Q6_RUN_PLANAR(FULL_TILE) \
-        { \
-            const int n_sb = a.ni >> 8; \
-            const ulong n_sb_u = ulong(n_sb); \
-            device const uchar* ql_p0 = wrow0 + ulong(l0); \
-            device const uchar* ql_p1 = wrow1 + ulong(l1); \
-            device const uchar* qh_p0 = wrow0 + n_sb_u * 128ul + ulong(l0); \
-            device const uchar* qh_p1 = wrow1 + n_sb_u * 128ul + ulong(l1); \
-            device const uint2* sc_p0 = reinterpret_cast<device const uint2*>(wrow0 + n_sb_u * 192ul); \
-            device const uint2* sc_p1 = reinterpret_cast<device const uint2*>(wrow1 + n_sb_u * 192ul); \
-            device const half*  d_p0  = reinterpret_cast<device const half*>(wrow0 + n_sb_u * 208ul); \
-            device const half*  d_p1  = reinterpret_cast<device const half*>(wrow1 + n_sb_u * 208ul); \
-            if constexpr (PIPE) { \
-                A10Q6Half cur, nxt; \
-                a10_q6_load_planar_half<FULL_TILE, 0>(ql_p0, ql_p1, qh_p0, qh_p1, sc_p0, sc_p1, d_p0, d_p1, \
-                                                      v0, v1, cur, 0.0f, 0.0f); \
-                for (int sb = 0; sb < n_sb; ++sb) { \
-                    const int k_sb = sb << 8; \
-                    a10_q6_load_planar_half<FULL_TILE, 1>(ql_p0, ql_p1, qh_p0, qh_p1, sc_p0, sc_p1, d_p0, d_p1, \
-                                                          v0, v1, nxt, cur.d0, cur.d1); \
-                    A10_Q6_EXEC_HALF(cur, k_sb) \
-                    ql_p0 += 128ul; ql_p1 += 128ul; \
-                    qh_p0 += 64ul;  qh_p1 += 64ul; \
-                    sc_p0 += 2;     sc_p1 += 2; \
-                    ++d_p0;         ++d_p1; \
-                    if (sb + 1 < n_sb) { \
-                        a10_q6_load_planar_half<FULL_TILE, 0>(ql_p0, ql_p1, qh_p0, qh_p1, sc_p0, sc_p1, d_p0, d_p1, \
-                                                              v0, v1, cur, 0.0f, 0.0f); \
-                    } \
-                    A10_Q6_EXEC_HALF(nxt, k_sb + 128) \
-                } \
-            } else { \
-                A10Q6Half cur; \
-                for (int sb = 0; sb < n_sb; ++sb) { \
-                    const int k_sb = sb << 8; \
-                    a10_q6_load_planar_half<FULL_TILE, 0>(ql_p0, ql_p1, qh_p0, qh_p1, sc_p0, sc_p1, d_p0, d_p1, \
-                                                          v0, v1, cur, 0.0f, 0.0f); \
-                    A10_Q6_EXEC_HALF(cur, k_sb) \
-                    a10_q6_load_planar_half<FULL_TILE, 1>(ql_p0, ql_p1, qh_p0, qh_p1, sc_p0, sc_p1, d_p0, d_p1, \
-                                                          v0, v1, cur, cur.d0, cur.d1); \
-                    A10_Q6_EXEC_HALF(cur, k_sb + 128) \
-                    ql_p0 += 128ul; ql_p1 += 128ul; \
-                    qh_p0 += 64ul;  qh_p1 += 64ul; \
-                    sc_p0 += 2;     sc_p1 += 2; \
-                    ++d_p0;         ++d_p1; \
-                } \
-            } \
-        }
+        if (full_tile) { A10_Q6_RUN_RAW(true) }
+        else           { A10_Q6_RUN_RAW(false) }
 
-        if constexpr (!PLANAR) {
-            if (full_tile) { A10_Q6_RUN_RAW(true) }
-            else           { A10_Q6_RUN_RAW(false) }
-        } else {
-            if (full_tile) { A10_Q6_RUN_PLANAR(true) }
-            else           { A10_Q6_RUN_PLANAR(false) }
-        }
-
-#undef A10_Q6_RUN_PLANAR
 #undef A10_Q6_RUN_RAW
 #undef A10_Q6_EXEC_HALF
 #undef A10_Q6_STEP
@@ -2797,7 +2378,7 @@ kernel void poly_a10_nw_q6_K(constant DenseA10Args& a [[buffer(0)]],
                     const auto ix = rw.get_multidimensional_index(i);
                     const int n_col = n0 + ix[1];
                     rw[i] = (n_col < cur_no)
-                                ? a10_q6_decode_scalar<PLANAR>(w_base, a.row_bytes, a.ni, n_col, k0 + ix[0])
+                                ? a10_q6_decode_scalar(w_base, a.row_bytes, n_col, k0 + ix[0])
                                 : 0.0h;
                 }
             }
@@ -2848,12 +2429,8 @@ kernel void poly_a10_nw_q6_K(constant DenseA10Args& a [[buffer(0)]],
 }
 
 template [[host_name("poly_a10_nw4_q6_K_d")]]
-kernel decltype(poly_a10_nw_q6_K<4, false, true>) poly_a10_nw_q6_K<4, false, true>;
-template [[host_name("poly_a10_nw4_planar_q6_K_d")]]
-kernel decltype(poly_a10_nw_q6_K<4, true, true>) poly_a10_nw_q6_K<4, true, true>;
+kernel decltype(poly_a10_nw_q6_K<4, true>) poly_a10_nw_q6_K<4, true>;
 template [[host_name("poly_a10_nw4_lopipe_q6_K_d")]]
-kernel decltype(poly_a10_nw_q6_K<4, false, false>) poly_a10_nw_q6_K<4, false, false>;
-template [[host_name("poly_a10_nw4_lopipe_planar_q6_K_d")]]
-kernel decltype(poly_a10_nw_q6_K<4, true, false>) poly_a10_nw_q6_K<4, true, false>;
+kernel decltype(poly_a10_nw_q6_K<4, false>) poly_a10_nw_q6_K<4, false>;
 
 #endif  // POLY_DENSE_A10_MPP

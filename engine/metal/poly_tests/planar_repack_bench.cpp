@@ -457,7 +457,7 @@ int test_registry_and_guards() {
     check_cond(p::metal_planar_q6_n8_eligible(p0, 512, 103), "q6_n8 eligible [103, 512]");
     check_cond(!p::metal_planar_q6_n8_eligible(unaligned, 512, 103), "q6_n8 rejects unaligned ptr");
 
-    // Allowed checks (including STRATA_METAL_PLANAR_PACK=1 with RAII restore across all branches)
+    // Allowed checks (with RAII env restore across all branches)
     {
         struct EnvGuard {
             const char* name;
@@ -474,29 +474,10 @@ int test_registry_and_guards() {
                 else unsetenv(name);
             }
         };
-        EnvGuard g_pack("STRATA_METAL_PLANAR_PACK");
         EnvGuard g_q8("STRATA_METAL_PLANAR_Q8");
         EnvGuard g_mpp("STRATA_METAL_MPP_VERIFY");
 
-        unsetenv("STRATA_METAL_PLANAR_PACK");
         unsetenv("STRATA_METAL_PLANAR_Q8");
-        unsetenv("STRATA_METAL_MPP_VERIFY");
-        check_cond(!p::metal_planar_pack_enabled(), "disabled when unset");
-        check_cond(!p::metal_planar_pack_allowed(true, true, false, false), "disallowed when env unset");
-
-        setenv("STRATA_METAL_PLANAR_PACK", "1", 1);
-        check_cond(p::metal_planar_pack_enabled(), "enabled when STRATA_METAL_PLANAR_PACK=1");
-        check_cond(p::metal_planar_pack_allowed(true, true, false, false), "allowed when all conditions met");
-        check_cond(!p::metal_planar_pack_allowed(false, true, false, false), "disallowed when metal_optimize=false");
-        check_cond(!p::metal_planar_pack_allowed(true, false, false, false), "disallowed when all_cached=false");
-        check_cond(!p::metal_planar_pack_allowed(true, true, true, false), "disallowed when has_dense_requant=true");
-
-        setenv("STRATA_METAL_PLANAR_Q8", "1", 1);
-        check_cond(!p::metal_planar_pack_allowed(true, true, false, false), "disallowed with STRATA_METAL_PLANAR_Q8=1");
-        unsetenv("STRATA_METAL_PLANAR_Q8");
-
-        setenv("STRATA_METAL_MPP_VERIFY", "1", 1);
-        check_cond(!p::metal_planar_pack_allowed(true, true, false, false), "disallowed with STRATA_METAL_MPP_VERIFY=1");
         unsetenv("STRATA_METAL_MPP_VERIFY");
 
         // STRATA_METAL_PLANAR_Q6K parsing & gating checks
@@ -1777,7 +1758,7 @@ int test_planar_q6_n8_p1_parity(g::Stream stream) {
             }
         } ov;
 
-        // 8c-1: moe_a10_down_wide_raw (wide=16/32/64) with forced groups m={1, 2, 17, 32}
+        // 8c-1: moe_a10_down_raw (16 cols/TG) with forced groups m={1, 2, 17, 32}
         {
             const int ni = 512, no = 2048, n_exp = 8, n_used = 8;
             const size_t d_bytes = size_t(no) * size_t(ni / 256) * 210ULL;
@@ -1827,25 +1808,23 @@ int test_planar_q6_n8_p1_parity(g::Stream stream) {
                 d_mid.put(mid_h.data(), mid_h.size() * sizeof(uint16_t));
                 Buffer d_ref(size_t(count) * size_t(no) * sizeof(float));
                 Buffer d_got(size_t(count) * size_t(no) * sizeof(float));
-                for (int wide : {16, 32, 64}) {
-                    const bool ok_ref = p::metal_detail::moe_a10_down_wide_raw(
-                        GGML_TYPE_Q6_K, static_cast<const void* const*>(d_raw_tbl.ptr), gu2_off,
-                        d_grp.ptr, d_mid.ptr, d_ref.as(), ni, no, count, n_used, wide, stream, false);
-                    const bool ok_got = p::metal_detail::moe_a10_down_wide_raw(
-                        GGML_TYPE_Q6_K, static_cast<const void* const*>(d_n8_tbl.ptr), gu2_off,
-                        d_grp.ptr, d_mid.ptr, d_got.as(), ni, no, count, n_used, wide, stream, true);
-                    ck(g::stream_synchronize(stream));
-                    if (!ok_ref || !ok_got) {
-                        std::printf("FAIL p1 moe_a10_dn_n8 M=%d wide=%d ok_ref=%d ok_got=%d\n",
-                                    m_tok, wide, int(ok_ref), int(ok_got));
-                        ++bad;
-                        continue;
-                    }
-                    char lbl[128];
-                    std::snprintf(lbl, sizeof lbl, "p1 moe_a10_dn_n8 M=%d wide=%d", m_tok, wide);
-                    bad += check_err(compute_err(d_got.read<float>(size_t(count) * size_t(no)),
-                                                 d_ref.read<float>(size_t(count) * size_t(no))), lbl, 2e-2, 3e-3);
+                const bool ok_ref = p::metal_detail::moe_a10_down_raw(
+                    GGML_TYPE_Q6_K, static_cast<const void* const*>(d_raw_tbl.ptr), gu2_off,
+                    d_grp.ptr, d_mid.ptr, d_ref.as(), ni, no, count, n_used, stream, false);
+                const bool ok_got = p::metal_detail::moe_a10_down_raw(
+                    GGML_TYPE_Q6_K, static_cast<const void* const*>(d_n8_tbl.ptr), gu2_off,
+                    d_grp.ptr, d_mid.ptr, d_got.as(), ni, no, count, n_used, stream, true);
+                ck(g::stream_synchronize(stream));
+                if (!ok_ref || !ok_got) {
+                    std::printf("FAIL p1 moe_a10_dn_n8 M=%d ok_ref=%d ok_got=%d\n",
+                                m_tok, int(ok_ref), int(ok_got));
+                    ++bad;
+                    continue;
                 }
+                char lbl[128];
+                std::snprintf(lbl, sizeof lbl, "p1 moe_a10_dn_n8 M=%d", m_tok);
+                bad += check_err(compute_err(d_got.read<float>(size_t(count) * size_t(no)),
+                                             d_ref.read<float>(size_t(count) * size_t(no))), lbl, 2e-2, 3e-3);
             }
             std::printf("DONE p1 moe_a10_dn_n8 parity\n");
         }

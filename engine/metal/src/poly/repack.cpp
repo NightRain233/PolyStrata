@@ -686,29 +686,6 @@ void planar_q8_mmvq_many(const kernels::NativeMmvqMany& m, int ni, int rows, voi
 // TileQ8_0_K8 & TileQ6K_N8 Repack Library, Registry, Dequant, GEMV/GEMM & Raw Baselines
 // =================================================================================================
 
-bool metal_planar_pack_enabled() noexcept {
-    return env_is_one("STRATA_METAL_PLANAR_PACK");
-}
-
-bool metal_planar_pack_allowed(bool metal_optimize, bool all_cached, bool has_dense_requant, bool warn) noexcept {
-    if (!metal_planar_pack_enabled()) return false;
-    const char* reason = nullptr;
-    if (!metal_optimize) reason = "--no-metal-optimize";
-    else if (!all_cached) reason = "non-all-cached weights";
-    else if (has_dense_requant) reason = "--dense-requant";
-    else if (env_is_one("STRATA_METAL_PLANAR_Q8")) reason = "STRATA_METAL_PLANAR_Q8=1";
-    else if (env_is_one("STRATA_METAL_MPP_VERIFY")) reason = "STRATA_METAL_MPP_VERIFY=1";
-    if (reason) {
-        if (warn) {
-            std::fprintf(stderr,
-                         "strata-poly: disabling STRATA_METAL_PLANAR_PACK=1 (mutually exclusive with %s)\n",
-                         reason);
-        }
-        return false;
-    }
-    return true;
-}
-
 bool metal_planar_q8_k8_eligible(const void* ptr, int64_t n_in, int64_t n_out) noexcept {
     if (!ptr || (reinterpret_cast<uintptr_t>(ptr) & 15ULL) != 0ULL) return false;
     return n_in >= 256 && (n_in % 256) == 0 && n_out >= 1;

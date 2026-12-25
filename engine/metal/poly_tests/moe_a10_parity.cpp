@@ -4,13 +4,13 @@
 //
 // Runs on all Macs:
 //  - On non-Apple10 (e.g. M4): verifies metal_moe_a10_enabled() == false, metal_moe_a10_q3_enabled() == false,
-//    0 GPU bytes allocated, override semantics, live GPU parity for poly_a10_moe_group_sort_desc &
-//    poly_a10_moe_gather_x_f16, and compile-checks all 40 moe_a10.metal pipelines (20 core + 20 Q3).
-//  - On Apple10: runs disabled zero-VRAM gate check, Q3 default-OFF gate check, -1.0 MiB x_grp_h skip check
-//    under NOGATHER=1, policy & geometry guards, isolated direct-gu & wide-dn (16/32/64 + non-multiple-of-64
-//    tails) parity, end-to-end live GPU parity vs exact FP32 CPU reference across Q4_K/Q6_K, Q5_K/Q5_K,
-//    Q4_K/Q4_K, Q6_K/Q6_K, Q6_K/Q4_K, plus opt-in Q3 formats (Q3_K, IQ3_XXS, IQ3_S, IQ4_XS, IQ3_S/Q4_K,
-//    Q3_K/IQ4_XS) over M in {1, 4, 8, 16, 24}, 0xFF NaN output poisoning, ICB Graph capture & 3x bitwise-identical
+//    0 GPU bytes allocated, live GPU parity for poly_a10_moe_group_sort_desc, and compile-checks all 16
+//    moe_a10.metal pipelines (8 core + 8 Q3).
+//  - On Apple10: runs disabled zero-VRAM gate check, Q3 default-OFF gate check, 512 KiB mid_h scratch check,
+//    policy & geometry guards, isolated direct-gu & down (16 cols/TG + non-multiple-of-16/4 tails) parity,
+//    end-to-end live GPU parity vs exact FP32 CPU reference across Q4_K/Q6_K, Q5_K/Q5_K, Q4_K/Q4_K,
+//    Q6_K/Q6_K, Q6_K/Q4_K, plus opt-in Q3 formats (Q3_K, IQ3_XXS, IQ3_S, IQ4_XS, IQ3_S/Q4_K, Q3_K/IQ4_XS)
+//    over M in {1, 4, 8, 16, 24, 32}, 0xFF NaN output poisoning, ICB Graph capture & 3x bitwise-identical
 //    replay, and optional --bench / --bench-q3 SLC-cold A/B tables.
 #include "test_utils.hpp"
 #include "../src/poly/dense_a10.hpp"
@@ -48,29 +48,13 @@ namespace {
 
 constexpr const char* kAllPipelines[] = {
     "poly_a10_moe_group_sort_desc",
-    "poly_a10_moe_gather_x_f16",
-    "poly_a10_moe_gu_q4_K",
-    "poly_a10_moe_gu_q5_K",
-    "poly_a10_moe_gu_q6_K",
     "poly_a10_moe_gu_direct_q4_K",
     "poly_a10_moe_gu_direct_q5_K",
     "poly_a10_moe_gu_direct_q6_K",
-    "poly_a10_moe_gu_direct_m2r_q4_K",
-    "poly_a10_moe_gu_direct_m2r_q5_K",
-    "poly_a10_moe_gu_direct_m2r_q6_K",
     "poly_a10_moe_dn_q4_K",
     "poly_a10_moe_dn_q5_K",
     "poly_a10_moe_dn_q6_K",
-    "poly_a10_moe_dn_w32_q4_K",
-    "poly_a10_moe_dn_w32_q5_K",
-    "poly_a10_moe_dn_w32_q6_K",
-    "poly_a10_moe_dn_w64_q4_K",
-    "poly_a10_moe_dn_w64_q5_K",
-    "poly_a10_moe_dn_w64_q6_K",
-    "poly_a10_moe_gu_q3_K",
-    "poly_a10_moe_gu_iq3_xxs",
-    "poly_a10_moe_gu_iq3_s",
-    "poly_a10_moe_gu_iq4_xs",
+    "poly_a10_moe_dn_n8_q6_K",
     "poly_a10_moe_gu_direct_q3_K",
     "poly_a10_moe_gu_direct_iq3_xxs",
     "poly_a10_moe_gu_direct_iq3_s",
@@ -79,18 +63,9 @@ constexpr const char* kAllPipelines[] = {
     "poly_a10_moe_dn_iq3_xxs",
     "poly_a10_moe_dn_iq3_s",
     "poly_a10_moe_dn_iq4_xs",
-    "poly_a10_moe_dn_w32_q3_K",
-    "poly_a10_moe_dn_w32_iq3_xxs",
-    "poly_a10_moe_dn_w32_iq3_s",
-    "poly_a10_moe_dn_w32_iq4_xs",
-    "poly_a10_moe_dn_w64_q3_K",
-    "poly_a10_moe_dn_w64_iq3_xxs",
-    "poly_a10_moe_dn_w64_iq3_s",
-    "poly_a10_moe_dn_w64_iq4_xs",
 };
 
-constexpr size_t kExpectedMidBytes  = 128ULL * 2048ULL * 2ULL;  // 512 KiB
-constexpr size_t kExpectedXGrpBytes = 128ULL * 4096ULL * 2ULL;  // 1 MiB
+constexpr size_t kExpectedMidBytes = 128ULL * 2048ULL * 2ULL;  // 512 KiB
 
 struct HostMmvqIdsGroup {
     int32_t n_groups = 0;
@@ -201,13 +176,10 @@ std::vector<int32_t> gen_routing(int n_exp, int n_used, int M, double zipf_alpha
     return out;
 }
 
-int test_group_sort_and_gather_parity(g::Stream s) {
+int test_group_sort_parity(g::Stream s) {
     int bad = 0;
     struct Case {
         const char* name;
-        int M;
-        int n_used;
-        int ni;
         std::vector<int32_t> ids;
     };
     std::vector<Case> cases;
@@ -216,7 +188,7 @@ int test_group_sort_and_gather_parity(g::Stream s) {
     {
         std::vector<int32_t> ids(32);
         for (int i = 0; i < 32; ++i) ids[size_t(i)] = 100 - i;
-        cases.push_back({"all_m1_reverse_tiebreak", 4, 8, 256, ids});
+        cases.push_back({"all_m1_reverse_tiebreak", ids});
     }
     // 2) Tie-breaks with mixed m in {1, 2, 3, 4} and n_used = 4 (verifies non-8 n_used)
     {
@@ -228,25 +200,25 @@ int test_group_sort_and_gather_parity(g::Stream s) {
             3, 9, 8, 1,
             6, 2, 4, 0,
         };
-        cases.push_back({"mixed_ties_nused4", 6, 4, 512, ids});
+        cases.push_back({"mixed_ties_nused4", ids});
     }
     // 3) Skewed Zipf M=16, n_used=8 (count=128)
-    cases.push_back({"zipf_m16_nused8", 16, 8, 2048, gen_routing(256, 8, 16, 1.2, 101)});
+    cases.push_back({"zipf_m16_nused8", gen_routing(256, 8, 16, 1.2, 101)});
     // 4) Uniform M=15, n_used=8 (count=120)
-    cases.push_back({"uniform_m15_nused8", 15, 8, 2048, gen_routing(256, 8, 15, 0.0, 202)});
+    cases.push_back({"uniform_m15_nused8", gen_routing(256, 8, 15, 0.0, 202)});
     // 5) Duplicate-expert stress with m > 16 (m=37, 17, 9, 1)
     {
         std::vector<int32_t> ids(64, 0);
         for (int i = 37; i < 54; ++i) ids[size_t(i)] = 1;
         for (int i = 54; i < 63; ++i) ids[size_t(i)] = 2;
         ids[63] = 3;
-        cases.push_back({"dup_m_gt_16", 8, 8, 256, ids});
+        cases.push_back({"dup_m_gt_16", ids});
     }
     // 6) Max count=256 with negative/skipped slots (-1)
     {
         auto ids = gen_routing(64, 16, 16, 1.1, 303);
         for (int i = 0; i < 256; i += 19) ids[size_t(i)] = -1;
-        cases.push_back({"max256_with_negatives", 16, 16, 256, ids});
+        cases.push_back({"max256_with_negatives", ids});
     }
 
     Buffer d_grp(k::kMmvqIdsGroupBytes);
@@ -264,37 +236,10 @@ int test_group_sort_and_gather_parity(g::Stream s) {
         if (inv != "OK") {
             std::printf("FAIL group_sort_desc(%s): %s\n", c.name, inv.c_str());
             ++bad;
-            continue;
-        }
-
-        // Verify gather_x_f16 bitwise against CPU reference for all valid grouped rows
-        std::vector<uint16_t> x_h(size_t(c.M) * size_t(c.ni));
-        for (size_t i = 0; i < x_h.size(); ++i) {
-            x_h[i] = uint16_t(((i * 257u + 13u) & 0x7BFFu));  // finite non-NaN bit patterns
-        }
-        Buffer d_xh(x_h.size() * sizeof(uint16_t));
-        d_xh.put(x_h.data(), x_h.size() * sizeof(uint16_t));
-        Buffer d_xgrp(size_t(count) * size_t(c.ni) * sizeof(uint16_t));
-        ck(g::memset_async(d_xgrp.ptr, 0xFF, size_t(count) * size_t(c.ni) * sizeof(uint16_t), s));
-        md::moe_a10_gather_x_f16_raw(d_xh.ptr, d_grp.ptr, d_xgrp.ptr, c.M, count, c.ni, c.n_used, s);
-        ck(g::stream_synchronize(s));
-
-        const int total_valid = got.start[got.n_groups];
-        auto got_x = d_xgrp.read<uint16_t>(size_t(count) * size_t(c.ni));
-        int gmis = 0;
-        for (int row = 0; row < total_valid; ++row) {
-            const int tok = got.member[row] / c.n_used;
-            const uint16_t* ref_row = x_h.data() + size_t(tok) * size_t(c.ni);
-            const uint16_t* got_row = got_x.data() + size_t(row) * size_t(c.ni);
-            if (std::memcmp(got_row, ref_row, size_t(c.ni) * sizeof(uint16_t)) != 0) ++gmis;
-        }
-        if (gmis > 0) {
-            std::printf("FAIL gather_x_f16(%s): %d/%d rows mismatched\n", c.name, gmis, total_valid);
-            ++bad;
         }
     }
     if (bad == 0) {
-        std::printf("PASS poly_a10_moe_group_sort_desc & poly_a10_moe_gather_x_f16 parity (%zu cases)\n", cases.size());
+        std::printf("PASS poly_a10_moe_group_sort_desc parity (%zu cases)\n", cases.size());
     }
     return bad;
 }
@@ -585,38 +530,6 @@ std::vector<float> ref_moe_dn_f32(const DownBank& bank, const std::vector<float>
     return out;
 }
 
-int test_override_controls() {
-    int bad = 0;
-    auto expect = [&](bool cond, const char* msg) {
-        if (!cond) {
-            std::printf("FAIL override: %s\n", msg);
-            ++bad;
-        }
-    };
-
-    md::metal_moe_a10_set_nogather_override(0);
-    expect(!md::moe_a10_nogather_enabled(), "nogather override(0) must disable direct gather");
-    md::metal_moe_a10_set_nogather_override(1);
-    expect(md::moe_a10_nogather_enabled(), "nogather override(1) must enable direct gather");
-    md::metal_moe_a10_set_nogather_override(-1);
-
-    md::metal_moe_a10_set_dn_wide_override(0);
-    expect(md::moe_a10_dn_wide_cols() == 16, "dn_wide override(0) must select 16 cols");
-    md::metal_moe_a10_set_dn_wide_override(16);
-    expect(md::moe_a10_dn_wide_cols() == 16, "dn_wide override(16) must select 16 cols");
-    md::metal_moe_a10_set_dn_wide_override(32);
-    expect(md::moe_a10_dn_wide_cols() == 32, "dn_wide override(32) must select 32 cols");
-    md::metal_moe_a10_set_dn_wide_override(64);
-    expect(md::moe_a10_dn_wide_cols() == 64, "dn_wide override(64) must select 64 cols");
-    md::metal_moe_a10_set_dn_wide_override(-1);
-
-    if (bad == 0) {
-        std::printf("PASS moe_a10 nogather/dn_wide override controls (resolved nogather=%d, dn_wide=%d)\n",
-                    int(md::moe_a10_nogather_enabled()), md::moe_a10_dn_wide_cols());
-    }
-    return bad;
-}
-
 int test_apple10_policy() {
     int bad = 0;
     auto expect = [&](bool cond, const char* msg) {
@@ -625,8 +538,6 @@ int test_apple10_policy() {
             ++bad;
         }
     };
-
-    bad += test_override_controls();
 
     // Must allocate 0 scratch bytes when disabled (before enabling override).
     p::metal_dense_a10_set_override(0);
@@ -724,12 +635,10 @@ int test_apple10_policy() {
                        "metal_moe_a10_gu must reject 1B-misaligned offset for Q3_K/IQ3_XXS/IQ3_S");
                 expect(!p::metal_moe_a10_down(t, dummy_tab, bad_off, dummy_grp, dummy_out, 256, 256, 4, 8, nullptr),
                        "metal_moe_a10_down must reject 1B-misaligned offset for Q3_K/IQ3_XXS/IQ3_S");
-                expect(!md::moe_a10_gu_raw(t, dummy_tab, bad_off, 0ULL, dummy_grp, dummy_x, dummy_mid, 256, 256, 32, 8, nullptr),
-                       "moe_a10_gu_raw must reject 1B-misaligned gate_off for Q3_K/IQ3_XXS/IQ3_S");
                 expect(!md::moe_a10_gu_direct_raw(t, dummy_tab, 0ULL, bad_off, dummy_grp, dummy_x, dummy_mid, 256, 256, 4, 32, 8, nullptr),
                        "moe_a10_gu_direct_raw must reject 1B-misaligned up_off for Q3_K/IQ3_XXS/IQ3_S");
-                expect(!md::moe_a10_down_wide_raw(t, dummy_tab, bad_off, dummy_grp, dummy_mid, dummy_out, 256, 256, 32, 8, 32, nullptr),
-                       "moe_a10_down_wide_raw must reject 1B-misaligned down_off for Q3_K/IQ3_XXS/IQ3_S");
+                expect(!md::moe_a10_down_raw(t, dummy_tab, bad_off, dummy_grp, dummy_mid, dummy_out, 256, 256, 32, 8, nullptr),
+                       "moe_a10_down_raw must reject 1B-misaligned down_off for Q3_K/IQ3_XXS/IQ3_S");
             }
         }
         expect(md::moe_a10_offset_aligned(23, 0ULL), "IQ4_XS must accept off=0");
@@ -741,12 +650,10 @@ int test_apple10_policy() {
                    "metal_moe_a10_gu must reject 1B/2B/4B-only offset for IQ4_XS");
             expect(!p::metal_moe_a10_down(23, dummy_tab, bad_off, dummy_grp, dummy_out, 256, 256, 4, 8, nullptr),
                    "metal_moe_a10_down must reject 1B/2B/4B-only offset for IQ4_XS");
-            expect(!md::moe_a10_gu_raw(23, dummy_tab, bad_off, 0ULL, dummy_grp, dummy_x, dummy_mid, 256, 256, 32, 8, nullptr),
-                   "moe_a10_gu_raw must reject 1B/2B/4B-only gate_off for IQ4_XS");
             expect(!md::moe_a10_gu_direct_raw(23, dummy_tab, 0ULL, bad_off, dummy_grp, dummy_x, dummy_mid, 256, 256, 4, 32, 8, nullptr),
                    "moe_a10_gu_direct_raw must reject 1B/2B/4B-only up_off for IQ4_XS");
-            expect(!md::moe_a10_down_wide_raw(23, dummy_tab, bad_off, dummy_grp, dummy_mid, dummy_out, 256, 256, 32, 8, 32, nullptr),
-                   "moe_a10_down_wide_raw must reject 1B/2B/4B-only down_off for IQ4_XS");
+            expect(!md::moe_a10_down_raw(23, dummy_tab, bad_off, dummy_grp, dummy_mid, dummy_out, 256, 256, 32, 8, nullptr),
+                   "moe_a10_down_raw must reject 1B/2B/4B-only down_off for IQ4_XS");
         }
     }
     p::metal_moe_a10_set_q3_override(-1);
@@ -758,6 +665,7 @@ int test_apple10_policy() {
     expect(!p::metal_moe_a10_fits(12, 14, 2048, 384, 8, 8), "n_ff%256!=0 must be rejected");
     expect(!p::metal_moe_a10_fits(12, 14, 2048, 4096, 16, 8), "mid_h > 512 KiB must be rejected");
     expect(!p::metal_moe_a10_fits(12, 14, 256, 256, 16, 17), "rr > 256 must be rejected");
+    expect(p::metal_moe_a10_fits(12, 14, 4096, 512, 16, 16), "direct read must not require x_grp_h");
 
     // A10_BATCH_R32=0 rollback must revert max decode rows to Checkpoint #4 (<=16).
     p::metal_a10_batch_r32_set_override(0);
@@ -765,13 +673,6 @@ int test_apple10_policy() {
     expect(!p::metal_moe_a10_fits(12, 14, 2048, 512, 17, 8), "A10_BATCH_R32=0: M=17 must be rejected");
     expect(!p::metal_moe_a10_fits(12, 14, 2048, 512, 32, 8), "A10_BATCH_R32=0: M=32 must be rejected");
     p::metal_a10_batch_r32_set_override(-1);
-
-    // x_grp_h > 1 MiB must be rejected under legacy NOGATHER=0, but allowed under NOGATHER=1 when mid_h fits.
-    md::metal_moe_a10_set_nogather_override(0);
-    expect(!p::metal_moe_a10_fits(12, 14, 4096, 512, 16, 16), "x_grp_h > 1 MiB must be rejected when NOGATHER=0");
-    md::metal_moe_a10_set_nogather_override(1);
-    expect(p::metal_moe_a10_fits(12, 14, 4096, 512, 16, 16), "NOGATHER=1 must not require x_grp_h");
-    md::metal_moe_a10_set_nogather_override(-1);
 
     p::metal_a10_small_n_set_override(-1);
     p::metal_dense_a10_set_override(-1);
@@ -907,201 +808,7 @@ int test_apple10_gu_direct_parity(g::Stream s) {
     return bad;
 }
 
-int test_apple10_gu_m2r_parity(g::Stream s) {
-    struct GuFmt {
-        const char* name;
-        const char* tag;
-        int gu_type;
-    };
-    const GuFmt fmts[] = {
-        {"Q4_K", "q4_K", 12},
-        {"Q5_K", "q5_K", 13},
-        {"Q6_K", "q6_K", 14},
-    };
-    struct HostMoeA10Args {
-        const void* p[4]{};
-        uint64_t row_bytes = 0;
-        uint64_t w_off = 0;
-        uint64_t up_off = 0;
-        int32_t ni = 0;
-        int32_t no = 0;
-        int32_t n_groups_cap = 0;
-        int32_t n_used = 8;
-    };
-    static_assert(sizeof(HostMoeA10Args) == 72);
-
-    const auto& src = md::moe_a10_source();
-    constexpr int kNi = 1024, kNUsed = 8;
-    const int n_ffs[] = {512, 513, 257};
-    constexpr float kRelTol = 3e-3f;
-    int bad = 0;
-    int total_checks = 0;
-    float worst_vs_coop = 0.0f;
-    float worst_vs_cpu = 0.0f;
-
-    Buffer d_grp(k::kMmvqIdsGroupBytes);
-    for (size_t fi = 0; fi < std::size(fmts); ++fi) {
-        const auto& fc = fmts[fi];
-        std::string err;
-        const std::string kn_base = std::string("poly_a10_moe_gu_direct_") + fc.tag;
-        const std::string kn_m2r = std::string("poly_a10_moe_gu_direct_m2r_") + fc.tag;
-        auto* p_base = g::metal::pipeline("poly_moe_a10", src.c_str(), kn_base.c_str(), err);
-        auto* p_m2r = g::metal::pipeline("poly_moe_a10", src.c_str(), kn_m2r.c_str(), err);
-        if (!p_base || !p_m2r) {
-            std::printf("FAIL gu_m2r compile %s: %s\n", fc.name, err.c_str());
-            ++bad;
-            continue;
-        }
-        for (int n_ff : n_ffs) {
-            // Standalone [gate | up] bank so non-multiple-of-256 `n_ff` (513, 257) never hits down-weight block rounding.
-            const size_t gu_rb = q::row_bytes(fc.gu_type, kNi);
-            const size_t gu_bytes = gu_rb * size_t(n_ff);
-            const size_t slot_stride = (2ULL * gu_bytes + 63ULL) & ~63ULL;
-            constexpr int kNExp = 64, kNTpl = 4;
-            std::mt19937 rng(uint32_t(31000 + fi * 1000 + n_ff));
-            std::vector<std::vector<uint8_t>> tpls(static_cast<size_t>(kNTpl));
-            Buffer d_blob(slot_stride * size_t(kNTpl));
-            for (int t = 0; t < kNTpl; ++t) {
-                auto wg = make_quant_weights(fc.gu_type, kNi, n_ff, rng);
-                auto wu = make_quant_weights(fc.gu_type, kNi, n_ff, rng);
-                tpls[size_t(t)].assign(2ULL * gu_bytes, 0);
-                std::memcpy(tpls[size_t(t)].data(), wg.data(), gu_bytes);
-                std::memcpy(tpls[size_t(t)].data() + gu_bytes, wu.data(), gu_bytes);
-                ck(g::memcpy_sync(static_cast<uint8_t*>(d_blob.ptr) + slot_stride * size_t(t),
-                                  tpls[size_t(t)].data(), 2ULL * gu_bytes, g::kHostToDevice));
-            }
-            std::vector<const void*> h_tab(static_cast<size_t>(kNExp));
-            for (int e = 0; e < kNExp; ++e) {
-                h_tab[size_t(e)] = static_cast<const uint8_t*>(d_blob.ptr) + slot_stride * size_t(e % kNTpl);
-            }
-            Buffer d_tab(size_t(kNExp) * sizeof(void*));
-            d_tab.put(h_tab.data(), size_t(kNExp) * sizeof(void*));
-            ck(g::metal::register_indirect(d_tab.ptr, h_tab.data(), size_t(kNExp)));
-            const auto* gu_tr = ggml_get_type_traits(static_cast<ggml_type>(fc.gu_type));
-            std::vector<std::vector<float>> wg_f(size_t(kNTpl), std::vector<float>(size_t(n_ff) * size_t(kNi)));
-            std::vector<std::vector<float>> wu_f(size_t(kNTpl), std::vector<float>(size_t(n_ff) * size_t(kNi)));
-            for (int t = 0; t < kNTpl; ++t) {
-                const uint8_t* slot = tpls[size_t(t)].data();
-                for (int o = 0; o < n_ff; ++o) {
-                    gu_tr->to_float(slot + size_t(o) * gu_rb, wg_f[size_t(t)].data() + size_t(o) * size_t(kNi), kNi);
-                    gu_tr->to_float(slot + gu_bytes + size_t(o) * gu_rb, wu_f[size_t(t)].data() + size_t(o) * size_t(kNi), kNi);
-                }
-            }
-            struct Case {
-                const char* tag;
-                int M;
-                std::vector<int32_t> ids;
-            };
-            std::vector<Case> cases;
-            // All m==2 (ng=16, count=32)
-            {
-                std::vector<int32_t> ids(32);
-                for (int i = 0; i < 32; ++i) ids[size_t(i)] = (i / 2) * 3;
-                cases.push_back({"all_m2", 4, std::move(ids)});
-            }
-            // Mixed {17, 3, 2, 2, 2, 2, 1, 1, 1, 1} (count=32)
-            {
-                std::vector<int32_t> ids;
-                const int sz[] = {17, 3, 2, 2, 2, 2, 1, 1, 1, 1};
-                for (size_t g = 0; g < std::size(sz); ++g) {
-                    for (int r = 0; r < sz[g]; ++r) ids.push_back(int32_t(g * 5));
-                }
-                cases.push_back({"mixed_m1_2_3_17", 4, std::move(ids)});
-            }
-            for (const auto& c : cases) {
-                const int rr = c.M * kNUsed;
-                auto x_host = make_unit_rms_x(c.M, kNi, uint32_t(32000 + total_checks));
-                Buffer d_x(x_host);
-                Buffer d_xh(size_t(c.M) * size_t(kNi) * sizeof(uint16_t));
-                md::dense_a10_f32_to_half_raw(d_x.as(), d_xh.ptr, c.M * kNi, s);
-
-                Buffer d_ids(size_t(rr) * sizeof(int32_t));
-                d_ids.put(c.ids.data(), size_t(rr) * sizeof(int32_t));
-                ck(g::memset_async(d_grp.ptr, 0xFF, k::kMmvqIdsGroupBytes, s));
-                p::metal_moe_a10_group_sort_desc(d_ids.as<int32_t>(), rr, d_grp.ptr, s);
-                ck(g::stream_synchronize(s));
-
-                HostMmvqIdsGroup got_grp{};
-                ck(g::memcpy_sync(&got_grp, d_grp.ptr, sizeof(HostMmvqIdsGroup), g::kDeviceToHost));
-                std::vector<float> cpu_ref(size_t(got_grp.start[got_grp.n_groups]) * size_t(n_ff), 0.0f);
-                for (int gi = 0; gi < got_grp.n_groups; ++gi) {
-                    const int tpl = got_grp.expert_id[gi] % kNTpl;
-                    for (int row = got_grp.start[gi]; row < got_grp.start[gi + 1]; ++row) {
-                        const int tok = got_grp.member[row] / kNUsed;
-                        const float* xr = x_host.data() + size_t(tok) * size_t(kNi);
-                        float* mr = cpu_ref.data() + size_t(row) * size_t(n_ff);
-                        for (int f = 0; f < n_ff; ++f) {
-                            const float* gr = wg_f[size_t(tpl)].data() + size_t(f) * size_t(kNi);
-                            const float* ur = wu_f[size_t(tpl)].data() + size_t(f) * size_t(kNi);
-                            double ag = 0.0, au = 0.0;
-                            for (int j = 0; j < kNi; ++j) {
-                                ag += double(gr[j]) * double(xr[j]);
-                                au += double(ur[j]) * double(xr[j]);
-                            }
-                            mr[f] = std::clamp(float((ag / (1.0 + std::exp(-ag))) * au), -65504.0f, 65504.0f);
-                        }
-                    }
-                }
-
-                Buffer d_mid_base(size_t(rr) * size_t(n_ff) * sizeof(uint16_t));
-                Buffer d_mid_m2r(size_t(rr) * size_t(n_ff) * sizeof(uint16_t));
-                ck(g::memset_async(d_mid_base.ptr, 0xFF, size_t(rr) * size_t(n_ff) * sizeof(uint16_t), s));
-                ck(g::memset_async(d_mid_m2r.ptr, 0xFF, size_t(rr) * size_t(n_ff) * sizeof(uint16_t), s));
-
-                HostMoeA10Args a{};
-                a.p[0] = d_tab.ptr;
-                a.p[1] = d_grp.ptr;
-                a.p[2] = d_xh.ptr;
-                a.row_bytes = gu_rb;
-                a.w_off = 0ULL;
-                a.up_off = gu_bytes;
-                a.ni = kNi;
-                a.no = n_ff;
-                a.n_groups_cap = rr;
-                a.n_used = kNUsed;
-                const g::metal::Access modes[4] = {
-                    g::metal::Access::R, g::metal::Access::R, g::metal::Access::R, g::metal::Access::W};
-                const size_t sizes[4] = {
-                    0ULL, k::kMmvqIdsGroupBytes, size_t(c.M) * size_t(kNi) * 2ULL, size_t(rr) * size_t(n_ff) * 2ULL};
-                const g::metal::Grid grid{uint32_t((n_ff + 15) / 16), uint32_t(rr), 1u};
-
-                a.p[3] = d_mid_base.ptr;
-                ck(g::metal::dispatch(s, p_base, &a, sizeof(a), grid, {256u, 1u, 1u}, 0,
-                                      {a.p, 4u, true, d_tab.ptr, modes, sizes, true}));
-                a.p[3] = d_mid_m2r.ptr;
-                ck(g::metal::dispatch(s, p_m2r, &a, sizeof(a), grid, {256u, 1u, 1u}, 0,
-                                      {a.p, 4u, true, d_tab.ptr, modes, sizes, true}));
-                ck(g::stream_synchronize(s));
-
-                auto h_base = d_mid_base.read<uint16_t>(size_t(rr) * size_t(n_ff));
-                auto h_m2r = d_mid_m2r.read<uint16_t>(size_t(rr) * size_t(n_ff));
-                std::vector<float> f_base(h_base.size()), f_m2r(h_m2r.size());
-                for (size_t i = 0; i < h_base.size(); ++i) {
-                    f_base[i] = ggml_fp16_to_fp32(h_base[i]);
-                    f_m2r[i] = ggml_fp16_to_fp32(h_m2r[i]);
-                }
-                auto st_coop = eval_l2_err(f_m2r, f_base);
-                auto st_cpu = eval_l2_err(f_m2r, cpu_ref);
-                worst_vs_coop = std::max(worst_vs_coop, st_coop.rel_err);
-                worst_vs_cpu = std::max(worst_vs_cpu, st_cpu.rel_err);
-                ++total_checks;
-                if (!st_coop.finite || st_coop.rel_err >= kRelTol || !st_cpu.finite || st_cpu.rel_err >= kRelTol) {
-                    std::printf("FAIL gu_m2r %s n_ff=%d %s: vs_coop(fin=%d rel=%.3e) vs_cpu(fin=%d rel=%.3e)\n",
-                                fc.name, n_ff, c.tag, int(st_coop.finite), st_coop.rel_err,
-                                int(st_cpu.finite), st_cpu.rel_err);
-                    ++bad;
-                }
-            }
-        }
-    }
-    if (bad == 0) {
-        std::printf("PASS Apple10 GU_M2R parity: %d/%d cases (Q4_K/Q5_K/Q6_K, n_ff=512/513/257, m==2 & mixed), worst vs_coop=%.3e vs_cpu=%.3e\n",
-                    total_checks, total_checks, worst_vs_coop, worst_vs_cpu);
-    }
-    return bad;
-}
-
-int test_apple10_dn_wide_parity(g::Stream s) {
+int test_apple10_dn_parity(g::Stream s) {
     struct DnFmt {
         const char* name;
         int d_type;
@@ -1113,7 +820,7 @@ int test_apple10_dn_wide_parity(g::Stream s) {
     };
     constexpr int kNi = 512, kNUsed = 8;
     constexpr float kRelTol = 3e-3f;
-    // Standard aligned width + non-multiple-of-64 / non-multiple-of-16 / non-multiple-of-4 tail widths.
+    // Standard aligned width + non-multiple-of-16 / non-multiple-of-4 tail widths.
     const int tail_nos[] = {272, 288, 304, 276, 275};
     int bad = 0;
     int total_checks = 0;
@@ -1123,7 +830,7 @@ int test_apple10_dn_wide_parity(g::Stream s) {
     for (size_t fi = 0; fi < std::size(fmts); ++fi) {
         const auto& fc = fmts[fi];
 
-        // 1) Standard width (no=1024) across M in {4, 8, 12, 15, 16, 20, 24, 32} and DN_WIDE in {16, 32, 64}
+        // 1) Standard width (no=1024) across M in {4, 8, 12, 15, 16, 20, 24, 32}
         {
             const int no = 1024;
             auto bank = DownBank::build(fc.d_type, kNi, no, 128, 8, uint32_t(21000 + fi * 97));
@@ -1151,34 +858,31 @@ int test_apple10_dn_wide_parity(g::Stream s) {
                     auto ref = ref_moe_dn_f32(bank, mid_f, got_grp, rr);
 
                     Buffer d_out(size_t(rr) * size_t(no) * sizeof(float));
-                    for (int wide : {16, 32, 64}) {
-                        ck(g::memset_async(d_out.ptr, 0xFF, size_t(rr) * size_t(no) * sizeof(float), s));
-                        const bool ok = md::moe_a10_down_wide_raw(
-                            fc.d_type, bank.table_ptr(), 0ULL, d_grp.ptr, d_mid_h.ptr, d_out.as(),
-                            kNi, no, rr, kNUsed, wide, s);
-                        if (!ok) {
-                            std::printf("FAIL dn_wide %s %s M=%d no=%d wide=%d: dispatch returned false\n",
-                                        fc.name, tag, M, no, wide);
-                            ++bad;
-                            ++total_checks;
-                            continue;
-                        }
-                        ck(g::stream_synchronize(s));
-                        auto got = d_out.read(size_t(rr) * size_t(no));
-                        auto st = eval_l2_err(got, ref);
-                        worst_rel = std::max(worst_rel, st.rel_err);
+                    ck(g::memset_async(d_out.ptr, 0xFF, size_t(rr) * size_t(no) * sizeof(float), s));
+                    const bool ok = md::moe_a10_down_raw(
+                        fc.d_type, bank.table_ptr(), 0ULL, d_grp.ptr, d_mid_h.ptr, d_out.as(),
+                        kNi, no, rr, kNUsed, s);
+                    if (!ok) {
+                        std::printf("FAIL dn %s %s M=%d no=%d: dispatch returned false\n", fc.name, tag, M, no);
+                        ++bad;
                         ++total_checks;
-                        if (!st.finite || st.rel_err >= kRelTol) {
-                            std::printf("FAIL dn_wide %s %s M=%d no=%d wide=%d: finite=%d max_abs=%g rel_err=%.3e\n",
-                                        fc.name, tag, M, no, wide, int(st.finite), st.max_abs, st.rel_err);
-                            ++bad;
-                        }
+                        continue;
+                    }
+                    ck(g::stream_synchronize(s));
+                    auto got = d_out.read(size_t(rr) * size_t(no));
+                    auto st = eval_l2_err(got, ref);
+                    worst_rel = std::max(worst_rel, st.rel_err);
+                    ++total_checks;
+                    if (!st.finite || st.rel_err >= kRelTol) {
+                        std::printf("FAIL dn %s %s M=%d no=%d: finite=%d max_abs=%g rel_err=%.3e\n",
+                                    fc.name, tag, M, no, int(st.finite), st.max_abs, st.rel_err);
+                        ++bad;
                     }
                 }
             }
         }
 
-        // 2) Non-multiple-of-64 (and non-multiple-of-16/4) `no` tail checks across DN_WIDE in {16, 32, 64}
+        // 2) Non-multiple-of-16/4 `no` tail checks
         for (int no : tail_nos) {
             auto bank = DownBank::build(fc.d_type, kNi, no, 128, 4, uint32_t(25000 + fi * 1000 + no));
             for (int M : {4, 8, 24, 32}) {
@@ -1200,40 +904,37 @@ int test_apple10_dn_wide_parity(g::Stream s) {
                 auto ref = ref_moe_dn_f32(bank, mid_f, got_grp, rr);
 
                 Buffer d_out(size_t(rr) * size_t(no) * sizeof(float));
-                for (int wide : {16, 32, 64}) {
-                    ck(g::memset_async(d_out.ptr, 0xFF, size_t(rr) * size_t(no) * sizeof(float), s));
-                    const bool ok = md::moe_a10_down_wide_raw(
-                        fc.d_type, bank.table_ptr(), 0ULL, d_grp.ptr, d_mid_h.ptr, d_out.as(),
-                        kNi, no, rr, kNUsed, wide, s);
-                    if (!ok) {
-                        std::printf("FAIL dn_tail %s M=%d no=%d wide=%d: dispatch returned false\n",
-                                    fc.name, M, no, wide);
-                        ++bad;
-                        ++total_checks;
-                        continue;
-                    }
-                    ck(g::stream_synchronize(s));
-                    auto got = d_out.read(size_t(rr) * size_t(no));
-                    auto st = eval_l2_err(got, ref);
-                    worst_rel = std::max(worst_rel, st.rel_err);
+                ck(g::memset_async(d_out.ptr, 0xFF, size_t(rr) * size_t(no) * sizeof(float), s));
+                const bool ok = md::moe_a10_down_raw(
+                    fc.d_type, bank.table_ptr(), 0ULL, d_grp.ptr, d_mid_h.ptr, d_out.as(),
+                    kNi, no, rr, kNUsed, s);
+                if (!ok) {
+                    std::printf("FAIL dn_tail %s M=%d no=%d: dispatch returned false\n", fc.name, M, no);
+                    ++bad;
                     ++total_checks;
-                    if (!st.finite || st.rel_err >= kRelTol) {
-                        std::printf("FAIL dn_tail %s M=%d no=%d wide=%d: finite=%d max_abs=%g rel_err=%.3e\n",
-                                    fc.name, M, no, wide, int(st.finite), st.max_abs, st.rel_err);
-                        ++bad;
-                    }
+                    continue;
+                }
+                ck(g::stream_synchronize(s));
+                auto got = d_out.read(size_t(rr) * size_t(no));
+                auto st = eval_l2_err(got, ref);
+                worst_rel = std::max(worst_rel, st.rel_err);
+                ++total_checks;
+                if (!st.finite || st.rel_err >= kRelTol) {
+                    std::printf("FAIL dn_tail %s M=%d no=%d: finite=%d max_abs=%g rel_err=%.3e\n",
+                                fc.name, M, no, int(st.finite), st.max_abs, st.rel_err);
+                    ++bad;
                 }
             }
         }
     }
     if (bad == 0) {
-        std::printf("PASS Apple10 DN_WIDE in {16, 32, 64} isolated + non-mult-64 tail parity: %d/%d cases, worst rel_err=%.3e\n",
+        std::printf("PASS Apple10 down (16 cols/TG) isolated + tail parity: %d/%d cases, worst rel_err=%.3e\n",
                     total_checks, total_checks, worst_rel);
     }
     return bad;
 }
 
-int test_apple10_moe_parity(g::Stream s, bool nogather, const std::vector<int>& dn_wides) {
+int test_apple10_moe_parity(g::Stream s) {
     struct FmtCase {
         const char* name;
         int gu_type;
@@ -1252,8 +953,6 @@ int test_apple10_moe_parity(g::Stream s, bool nogather, const std::vector<int>& 
     int bad = 0;
     int total_checks = 0;
     float worst_rel = 0.0f;
-
-    md::metal_moe_a10_set_nogather_override(nogather ? 1 : 0);
 
     Buffer d_grp(k::kMmvqIdsGroupBytes);
     for (size_t fi = 0; fi < std::size(fmt_cases); ++fi) {
@@ -1293,56 +992,43 @@ int test_apple10_moe_parity(g::Stream s, bool nogather, const std::vector<int>& 
             d_ids.put(rs.ids.data(), size_t(rr) * sizeof(int32_t));
             Buffer d_out(size_t(rr) * size_t(fc.ni) * sizeof(float));
 
-            std::unique_ptr<Buffer> d_xh_ext;
-            void* xh = nullptr;
-            if (rs.M <= p::metal_a10_max_decode_rows()) {
-                xh = p::metal_dense_a10_to_half(d_x.as(), fc.ni, rs.M, s, false);
-            } else {
-                d_xh_ext = std::make_unique<Buffer>(size_t(rs.M) * size_t(fc.ni) * sizeof(uint16_t));
-                md::dense_a10_f32_to_half_raw(d_x.as(), d_xh_ext->ptr, rs.M * fc.ni, s);
-                xh = d_xh_ext->ptr;
-            }
+            void* xh = p::metal_dense_a10_to_half(d_x.as(), fc.ni, rs.M, s, false);
             p::metal_moe_a10_group_sort_desc(d_ids.as<int32_t>(), rr, d_grp.ptr, s);
 
-            for (int dn_wide : dn_wides) {
-                md::metal_moe_a10_set_dn_wide_override(dn_wide);
-                ck(g::memset_async(d_out.ptr, 0xFF, size_t(rr) * size_t(fc.ni) * sizeof(float), s));
-                const bool ok_gu = xh && p::metal_moe_a10_gu(fc.gu_type, bank.table_ptr(), bank.gu_bytes,
-                                                             d_grp.ptr, xh, fc.ni, fc.n_ff, rs.M, rs.n_used, s);
-                const bool ok_dn = ok_gu && p::metal_moe_a10_down(fc.d_type, bank.table_ptr(), bank.down_off,
-                                                                  d_grp.ptr, d_out.as(), fc.n_ff, fc.ni, rs.M, rs.n_used, s);
-                if (!ok_dn) {
-                    std::printf("FAIL %s %s M=%d n_used=%d (nogather=%d dn_wide=%d): dispatch returned false\n",
-                                fc.name, rs.tag, rs.M, rs.n_used, int(nogather), dn_wide);
-                    ++bad;
-                    ++total_checks;
-                    continue;
-                }
-                ck(g::stream_synchronize(s));
-                auto got = d_out.read(size_t(rr) * size_t(fc.ni));
-                auto st = eval_l2_err(got, ref);
-                worst_rel = std::max(worst_rel, st.rel_err);
+            ck(g::memset_async(d_out.ptr, 0xFF, size_t(rr) * size_t(fc.ni) * sizeof(float), s));
+            const bool ok_gu = xh && p::metal_moe_a10_gu(fc.gu_type, bank.table_ptr(), bank.gu_bytes,
+                                                         d_grp.ptr, xh, fc.ni, fc.n_ff, rs.M, rs.n_used, s);
+            const bool ok_dn = ok_gu && p::metal_moe_a10_down(fc.d_type, bank.table_ptr(), bank.down_off,
+                                                              d_grp.ptr, d_out.as(), fc.n_ff, fc.ni, rs.M, rs.n_used, s);
+            if (!ok_dn) {
+                std::printf("FAIL %s %s M=%d n_used=%d: dispatch returned false\n",
+                            fc.name, rs.tag, rs.M, rs.n_used);
+                ++bad;
                 ++total_checks;
-                if (!st.finite || st.rel_err >= kRelTol) {
-                    std::printf("FAIL %s %s M=%d n_used=%d (nogather=%d dn_wide=%d): finite=%d max_abs=%g rel_err=%.3e (tol=%.1e)\n",
-                                fc.name, rs.tag, rs.M, rs.n_used, int(nogather), dn_wide,
-                                int(st.finite), st.max_abs, st.rel_err, kRelTol);
-                    ++bad;
-                }
+                continue;
+            }
+            ck(g::stream_synchronize(s));
+            auto got = d_out.read(size_t(rr) * size_t(fc.ni));
+            auto st = eval_l2_err(got, ref);
+            worst_rel = std::max(worst_rel, st.rel_err);
+            ++total_checks;
+            if (!st.finite || st.rel_err >= kRelTol) {
+                std::printf("FAIL %s %s M=%d n_used=%d: finite=%d max_abs=%g rel_err=%.3e (tol=%.1e)\n",
+                            fc.name, rs.tag, rs.M, rs.n_used,
+                            int(st.finite), st.max_abs, st.rel_err, kRelTol);
+                ++bad;
             }
         }
     }
 
-    md::metal_moe_a10_set_nogather_override(-1);
-    md::metal_moe_a10_set_dn_wide_override(-1);
     if (bad == 0) {
-        std::printf("PASS Apple10 moe_a10 e2e parity (nogather=%d, %zu widths): %d/%d cases (M=4..32), worst rel_err=%.3e\n",
-                    int(nogather), dn_wides.size(), total_checks, total_checks, worst_rel);
+        std::printf("PASS Apple10 moe_a10 e2e parity: %d/%d cases (M=4..32), worst rel_err=%.3e\n",
+                    total_checks, total_checks, worst_rel);
     }
     return bad;
 }
 
-int test_apple10_small_n_moe_parity(g::Stream s, bool nogather) {
+int test_apple10_small_n_moe_parity(g::Stream s) {
     struct FmtCase {
         const char* name;
         int gu_type;
@@ -1361,7 +1047,6 @@ int test_apple10_small_n_moe_parity(g::Stream s, bool nogather) {
     float worst_rel = 0.0f;
 
     p::metal_a10_small_n_set_override(3);
-    md::metal_moe_a10_set_nogather_override(nogather ? 1 : 0);
 
     Buffer d_grp(k::kMmvqIdsGroupBytes);
     for (size_t fi = 0; fi < std::size(fmt_cases); ++fi) {
@@ -1412,48 +1097,39 @@ int test_apple10_small_n_moe_parity(g::Stream s, bool nogather) {
             void* xh = p::metal_dense_a10_to_half(d_x.as(), fc.ni, rs.M, s, false);
             p::metal_moe_a10_group_sort_desc(d_ids.as<int32_t>(), rr, d_grp.ptr, s);
 
-            for (int dn_wide : {16, 32, 64}) {
-                md::metal_moe_a10_set_dn_wide_override(dn_wide);
-                ck(g::memset_async(d_out.ptr, 0xFF, size_t(rr) * size_t(fc.ni) * sizeof(float), s));
-                const bool ok_gu = xh && p::metal_moe_a10_gu(fc.gu_type, bank.table_ptr(), bank.gu_bytes,
-                                                             d_grp.ptr, xh, fc.ni, fc.n_ff, rs.M, rs.n_used, s);
-                const bool ok_dn = ok_gu && p::metal_moe_a10_down(fc.d_type, bank.table_ptr(), bank.down_off,
-                                                                  d_grp.ptr, d_out.as(), fc.n_ff, fc.ni, rs.M, rs.n_used, s);
-                if (!ok_dn) {
-                    std::printf("FAIL small_n %s %s M=%d (nogather=%d dn_wide=%d): dispatch returned false\n",
-                                fc.name, rs.tag, rs.M, int(nogather), dn_wide);
-                    ++bad;
-                    ++total_checks;
-                    continue;
-                }
-                ck(g::stream_synchronize(s));
-                auto got = d_out.read(size_t(rr) * size_t(fc.ni));
-                auto st = eval_l2_err(got, ref);
-                worst_rel = std::max(worst_rel, st.rel_err);
+            ck(g::memset_async(d_out.ptr, 0xFF, size_t(rr) * size_t(fc.ni) * sizeof(float), s));
+            const bool ok_gu = xh && p::metal_moe_a10_gu(fc.gu_type, bank.table_ptr(), bank.gu_bytes,
+                                                         d_grp.ptr, xh, fc.ni, fc.n_ff, rs.M, rs.n_used, s);
+            const bool ok_dn = ok_gu && p::metal_moe_a10_down(fc.d_type, bank.table_ptr(), bank.down_off,
+                                                              d_grp.ptr, d_out.as(), fc.n_ff, fc.ni, rs.M, rs.n_used, s);
+            if (!ok_dn) {
+                std::printf("FAIL small_n %s %s M=%d: dispatch returned false\n", fc.name, rs.tag, rs.M);
+                ++bad;
                 ++total_checks;
-                if (!st.finite || st.rel_err >= kRelTol) {
-                    std::printf("FAIL small_n %s %s M=%d (nogather=%d dn_wide=%d): finite=%d max_abs=%g rel_err=%.3e\n",
-                                fc.name, rs.tag, rs.M, int(nogather), dn_wide,
-                                int(st.finite), st.max_abs, st.rel_err);
-                    ++bad;
-                }
+                continue;
+            }
+            ck(g::stream_synchronize(s));
+            auto got = d_out.read(size_t(rr) * size_t(fc.ni));
+            auto st = eval_l2_err(got, ref);
+            worst_rel = std::max(worst_rel, st.rel_err);
+            ++total_checks;
+            if (!st.finite || st.rel_err >= kRelTol) {
+                std::printf("FAIL small_n %s %s M=%d: finite=%d max_abs=%g rel_err=%.3e\n",
+                            fc.name, rs.tag, rs.M, int(st.finite), st.max_abs, st.rel_err);
+                ++bad;
             }
         }
     }
 
-    md::metal_moe_a10_set_nogather_override(-1);
-    md::metal_moe_a10_set_dn_wide_override(-1);
     p::metal_a10_small_n_set_override(-1);
     if (bad == 0) {
-        std::printf("PASS Apple10 moe_a10 small_n parity (M=1..3, nogather=%d): %d/%d cases, worst rel_err=%.3e\n",
-                    int(nogather), total_checks, total_checks, worst_rel);
+        std::printf("PASS Apple10 moe_a10 small_n parity (M=1..3): %d/%d cases, worst rel_err=%.3e\n",
+                    total_checks, total_checks, worst_rel);
     }
     return bad;
 }
 
-int test_apple10_graph_replay_cfg(g::Stream s, bool nogather, int dn_wide) {
-    md::metal_moe_a10_set_nogather_override(nogather ? 1 : 0);
-    md::metal_moe_a10_set_dn_wide_override(dn_wide);
+int test_apple10_graph_replay(g::Stream s) {
     p::warm_moe_a10_pipelines();
 
     const int ni = 2048, n_ff = 512, M = 12, n_used = 8, rr = M * n_used;
@@ -1481,19 +1157,14 @@ int test_apple10_graph_replay_cfg(g::Stream s, bool nogather, int dn_wide) {
     // Eager baseline
     ck(g::memset_async(d_out.ptr, 0xFF, size_t(rr) * size_t(ni) * sizeof(float), s));
     if (!run_seq()) {
-        std::printf("FAIL graph_replay(nogather=%d, dn_wide=%d): eager sequence failed\n", int(nogather), dn_wide);
-        md::metal_moe_a10_set_nogather_override(-1);
-        md::metal_moe_a10_set_dn_wide_override(-1);
+        std::printf("FAIL graph_replay: eager sequence failed\n");
         return 1;
     }
     ck(g::stream_synchronize(s));
     auto eager = d_out.read(size_t(rr) * size_t(ni));
     auto st = eval_l2_err(eager, ref);
     if (!st.finite || st.rel_err >= 3e-3f) {
-        std::printf("FAIL graph_replay(nogather=%d, dn_wide=%d) eager parity: finite=%d rel_err=%.3e\n",
-                    int(nogather), dn_wide, int(st.finite), st.rel_err);
-        md::metal_moe_a10_set_nogather_override(-1);
-        md::metal_moe_a10_set_dn_wide_override(-1);
+        std::printf("FAIL graph_replay eager parity: finite=%d rel_err=%.3e\n", int(st.finite), st.rel_err);
         return 1;
     }
 
@@ -1504,9 +1175,7 @@ int test_apple10_graph_replay_cfg(g::Stream s, bool nogather, int dn_wide) {
     ck(g::end_capture(s, &gr));
     if (!cap_ok) {
         g::graph_destroy(gr);
-        std::printf("FAIL graph_replay(nogather=%d, dn_wide=%d): capture sequence failed\n", int(nogather), dn_wide);
-        md::metal_moe_a10_set_nogather_override(-1);
-        md::metal_moe_a10_set_dn_wide_override(-1);
+        std::printf("FAIL graph_replay: capture sequence failed\n");
         return 1;
     }
     g::GraphExec ex{};
@@ -1519,38 +1188,25 @@ int test_apple10_graph_replay_cfg(g::Stream s, bool nogather, int dn_wide) {
         ck(g::stream_synchronize(s));
         auto got = d_out.read(size_t(rr) * size_t(ni));
         if (std::memcmp(got.data(), eager.data(), eager.size() * sizeof(float)) != 0) {
-            std::printf("FAIL graph_replay(nogather=%d, dn_wide=%d) rep=%d: output not bitwise identical to eager\n",
-                        int(nogather), dn_wide, rep);
+            std::printf("FAIL graph_replay rep=%d: output not bitwise identical to eager\n", rep);
             ++bad;
         }
     }
     g::graph_exec_destroy(ex);
     g::graph_destroy(gr);
-    md::metal_moe_a10_set_nogather_override(-1);
-    md::metal_moe_a10_set_dn_wide_override(-1);
     if (bad == 0) {
-        std::printf("PASS Apple10 ICB Graph capture & 3x replay (nogather=%d, dn_wide=%d, bitwise identical, rel_err=%.3e)\n",
-                    int(nogather), dn_wide, st.rel_err);
+        std::printf("PASS Apple10 ICB Graph capture & 3x replay (bitwise identical, rel_err=%.3e)\n", st.rel_err);
     }
     return bad;
 }
 
-int test_apple10_graph_replay(g::Stream s) {
-    int bad = 0;
-    bad += test_apple10_graph_replay_cfg(s, /*nogather=*/true, /*dn_wide=*/32);
-    bad += test_apple10_graph_replay_cfg(s, /*nogather=*/true, /*dn_wide=*/64);
-    return bad;
-}
-
 int test_apple10_q3_graph_replay_case(g::Stream s, const char* label, int gu_type, int d_type,
-                                      int dn_wide, bool capture_first) {
+                                      bool capture_first) {
     p::metal_moe_a10_set_q3_override(1);
-    md::metal_moe_a10_set_nogather_override(1);
-    md::metal_moe_a10_set_dn_wide_override(dn_wide);
     p::warm_moe_a10_pipelines();
 
     constexpr int ni = 2048, n_ff = 512, M = 12, n_used = 8, rr = M * n_used;
-    const uint32_t seed_base = uint32_t(51000 + gu_type * 131 + d_type * 17 + dn_wide);
+    const uint32_t seed_base = uint32_t(51000 + gu_type * 131 + d_type * 17);
     auto bank = ExpertBank::build(gu_type, d_type, ni, n_ff, 256, 8, seed_base);
     auto ids = gen_routing(256, n_used, M, 1.2, seed_base + 1u);
     auto x_host = make_unit_rms_x(M, ni, seed_base + 2u);
@@ -1573,8 +1229,6 @@ int test_apple10_q3_graph_replay_case(g::Stream s, const char* label, int gu_typ
     };
 
     auto restore = []() {
-        md::metal_moe_a10_set_nogather_override(-1);
-        md::metal_moe_a10_set_dn_wide_override(-1);
         p::metal_moe_a10_set_q3_override(-1);
     };
 
@@ -1586,15 +1240,15 @@ int test_apple10_q3_graph_replay_case(g::Stream s, const char* label, int gu_typ
     auto do_eager = [&]() -> bool {
         ck(g::memset_async(d_out.ptr, 0xFF, size_t(rr) * size_t(ni) * sizeof(float), s));
         if (!run_seq()) {
-            std::printf("FAIL q3_graph_replay(%s, dn_wide=%d): eager sequence failed\n", label, dn_wide);
+            std::printf("FAIL q3_graph_replay(%s): eager sequence failed\n", label);
             return false;
         }
         ck(g::stream_synchronize(s));
         eager = d_out.read(size_t(rr) * size_t(ni));
         st = eval_l2_err(eager, ref);
         if (!st.finite || st.rel_err >= 3e-3f) {
-            std::printf("FAIL q3_graph_replay(%s, dn_wide=%d) eager parity: finite=%d rel_err=%.3e\n",
-                        label, dn_wide, int(st.finite), st.rel_err);
+            std::printf("FAIL q3_graph_replay(%s) eager parity: finite=%d rel_err=%.3e\n",
+                        label, int(st.finite), st.rel_err);
             return false;
         }
         return true;
@@ -1606,7 +1260,7 @@ int test_apple10_q3_graph_replay_case(g::Stream s, const char* label, int gu_typ
         ck(g::end_capture(s, &gr));
         if (!cap_ok) {
             g::graph_destroy(gr);
-            std::printf("FAIL q3_graph_replay(%s, dn_wide=%d): capture sequence failed\n", label, dn_wide);
+            std::printf("FAIL q3_graph_replay(%s): capture sequence failed\n", label);
             return false;
         }
         ck(g::graph_instantiate(&ex, gr));
@@ -1633,8 +1287,7 @@ int test_apple10_q3_graph_replay_case(g::Stream s, const char* label, int gu_typ
         ck(g::stream_synchronize(s));
         auto got = d_out.read(size_t(rr) * size_t(ni));
         if (std::memcmp(got.data(), eager.data(), eager.size() * sizeof(float)) != 0) {
-            std::printf("FAIL q3_graph_replay(%s, dn_wide=%d) rep=%d: output not bitwise identical to eager\n",
-                        label, dn_wide, rep);
+            std::printf("FAIL q3_graph_replay(%s) rep=%d: output not bitwise identical to eager\n", label, rep);
             ++bad;
         }
     }
@@ -1642,8 +1295,8 @@ int test_apple10_q3_graph_replay_case(g::Stream s, const char* label, int gu_typ
     g::graph_destroy(gr);
     restore();
     if (bad == 0) {
-        std::printf("PASS Apple10 Q3 ICB Graph capture & 3x replay (%s, dn_wide=%d, lazy_first_cap=%d, bitwise identical, rel_err=%.3e)\n",
-                    label, dn_wide, int(capture_first), st.rel_err);
+        std::printf("PASS Apple10 Q3 ICB Graph capture & 3x replay (%s, lazy_first_cap=%d, bitwise identical, rel_err=%.3e)\n",
+                    label, int(capture_first), st.rel_err);
     }
     return bad;
 }
@@ -1661,9 +1314,7 @@ int test_apple10_q3_graph_replay(g::Stream s) {
     };
     int bad = 0;
     for (const auto& c : cases) {
-        for (int dn_wide : {32, 64}) {
-            bad += test_apple10_q3_graph_replay_case(s, c.label, c.type, c.type, dn_wide, /*capture_first=*/false);
-        }
+        bad += test_apple10_q3_graph_replay_case(s, c.label, c.type, c.type, /*capture_first=*/false);
     }
     return bad;
 }
@@ -1780,12 +1431,9 @@ void run_apple10_bench(g::Stream s) {
                         M, avg_uniq, cur_us, a10_us, cur_us / a10_us, dedup_bytes / a10_us / 1e3);
         }
 
-        // Dedicated SLC-cold A/B tables:
-        // 1) gu: legacy (gather_x_f16 + gu) vs NOGATHER=1 direct gu
-        // 2) dn: NW=1 (16-col) vs NW=2 (32-col) vs NW=4 (64-col)
+        // Isolated SLC-cold tables for direct gu & 16-col dn
         Buffer d_xh(16ULL * size_t(kNi) * sizeof(uint16_t));
         md::dense_a10_f32_to_half_raw(d_x.as(), d_xh.ptr, 16 * kNi, s);
-        Buffer d_xgrp(128ULL * size_t(kNi) * sizeof(uint16_t));
         auto mid_seed = make_unit_rms_x(128, kNFf, 5678);
         Buffer d_mid_f(mid_seed);
         Buffer d_mid_h(128ULL * size_t(kNFf) * sizeof(uint16_t));
@@ -1804,10 +1452,10 @@ void run_apple10_bench(g::Stream s) {
             {"uniform", 0.0},
         };
 
-        std::printf("\n--- GU SLC-cold A/B: legacy (gather+gu) vs NOGATHER=1 direct (%s, ni=%d, n_ff=%d) ---\n",
-                    gu_tag, kNi, kNFf);
-        std::printf("%7s | %3s | %4s | %9s | %9s | %9s | %9s | %7s\n",
-                    "dist", "M", "uniq", "leg_us", "leg_GB/s", "dir_us", "dir_GB/s", "speedup");
+        std::printf("\n--- Isolated SLC-cold GU (%s) & DN (%s, 16-col) (ni=%d, n_ff=%d) ---\n",
+                    gu_tag, dn_tag, kNi, kNFf);
+        std::printf("%7s | %3s | %4s | %9s | %9s | %9s | %9s\n",
+                    "dist", "M", "uniq", "gu_us", "gu_GB/s", "dn_us", "dn_GB/s");
 
         for (const auto& ds : dists) {
             for (int M : {4, 8, 15}) {
@@ -1830,65 +1478,6 @@ void run_apple10_bench(g::Stream s) {
                 ck(g::stream_synchronize(s));
                 const double avg_uniq = double(sum_uniq) / double(kCopies);
                 const double gu_dedup_b = avg_uniq * 2.0 * double(gu_b);
-
-                auto measure_us = [&](auto&& fn) {
-                    for (int w = 0; w < 4; ++w) fn(w);
-                    ck(g::stream_synchronize(s));
-                    double best = 1e30;
-                    const int reps = 48;
-                    for (int rd = 0; rd < 3; ++rd) {
-                        const auto t0 = std::chrono::steady_clock::now();
-                        for (int i = 0; i < reps; ++i) fn(i);
-                        ck(g::stream_synchronize(s));
-                        const double us = std::chrono::duration<double, std::micro>(
-                                              std::chrono::steady_clock::now() - t0).count() / reps;
-                        best = std::min(best, us);
-                    }
-                    return best;
-                };
-
-                const double leg_us = measure_us([&](int r) {
-                    void* gp = d_grp_rot[size_t(r % kCopies)]->ptr;
-                    md::moe_a10_gather_x_f16_raw(d_xh.ptr, gp, d_xgrp.ptr, M, rr, kNi, kNUsed, s);
-                    md::moe_a10_gu_raw(f.gu_type, table, 0ULL, gu_b, gp, d_xgrp.ptr, d_mid_h.ptr,
-                                       kNi, kNFf, rr, kNUsed, s);
-                });
-                const double dir_us = measure_us([&](int r) {
-                    void* gp = d_grp_rot[size_t(r % kCopies)]->ptr;
-                    md::moe_a10_gu_direct_raw(f.gu_type, table, 0ULL, gu_b, gp, d_xh.ptr, d_mid_h.ptr,
-                                              kNi, kNFf, M, rr, kNUsed, s);
-                });
-                std::printf("%7s | %3d | %4.1f | %9.1f | %9.1f | %9.1f | %9.1f | %6.2fx\n",
-                            ds.name, M, avg_uniq, leg_us, gu_dedup_b / leg_us / 1e3,
-                            dir_us, gu_dedup_b / dir_us / 1e3, leg_us / dir_us);
-            }
-        }
-
-        std::printf("\n--- DN SLC-cold A/B: NW=1 (16-col) vs NW=2 (32-col) vs NW=4 (64-col) (%s, ni=%d, no=%d) ---\n",
-                    dn_tag, kNFf, kNi);
-        std::printf("%7s | %3s | %4s | %8s | %8s | %8s | %8s | %8s | %8s | %6s | %6s\n",
-                    "dist", "M", "uniq", "w16_us", "w16_GBs", "w32_us", "w32_GBs", "w64_us", "w64_GBs", "32/16", "64/16");
-
-        for (const auto& ds : dists) {
-            for (int M : {4, 8, 15}) {
-                const int rr = M * kNUsed;
-                std::vector<std::unique_ptr<Buffer>> d_grp_rot;
-                int sum_uniq = 0;
-                for (int r = 0; r < kCopies; ++r) {
-                    auto ids = gen_routing(kNExp, kNUsed, M, ds.zipf,
-                                           uint32_t(9000 + (ds.zipf > 0.0 ? 0 : 1000) + M * 50 + r));
-                    std::vector<int32_t> u = ids;
-                    std::sort(u.begin(), u.end());
-                    u.erase(std::unique(u.begin(), u.end()), u.end());
-                    sum_uniq += int(u.size());
-                    Buffer d_ids_tmp(size_t(rr) * sizeof(int32_t));
-                    d_ids_tmp.put(ids.data(), size_t(rr) * sizeof(int32_t));
-                    auto gb = std::make_unique<Buffer>(k::kMmvqIdsGroupBytes);
-                    md::moe_a10_group_sort_desc_raw(d_ids_tmp.as<int32_t>(), rr, gb->ptr, s);
-                    d_grp_rot.push_back(std::move(gb));
-                }
-                ck(g::stream_synchronize(s));
-                const double avg_uniq = double(sum_uniq) / double(kCopies);
                 const double dn_dedup_b = avg_uniq * double(d_b);
 
                 auto measure_us = [&](auto&& fn) {
@@ -1907,33 +1496,26 @@ void run_apple10_bench(g::Stream s) {
                     return best;
                 };
 
-                const double w16_us = measure_us([&](int r) {
+                const double gu_us = measure_us([&](int r) {
                     void* gp = d_grp_rot[size_t(r % kCopies)]->ptr;
-                    md::moe_a10_down_wide_raw(f.d_type, table, down_off, gp, d_mid_h.ptr, d_out.as(),
-                                              kNFf, kNi, rr, kNUsed, 16, s);
+                    md::moe_a10_gu_direct_raw(f.gu_type, table, 0ULL, gu_b, gp, d_xh.ptr, d_mid_h.ptr,
+                                              kNi, kNFf, M, rr, kNUsed, s);
                 });
-                const double w32_us = measure_us([&](int r) {
+                const double dn_us = measure_us([&](int r) {
                     void* gp = d_grp_rot[size_t(r % kCopies)]->ptr;
-                    md::moe_a10_down_wide_raw(f.d_type, table, down_off, gp, d_mid_h.ptr, d_out.as(),
-                                              kNFf, kNi, rr, kNUsed, 32, s);
+                    md::moe_a10_down_raw(f.d_type, table, down_off, gp, d_mid_h.ptr, d_out.as(),
+                                         kNFf, kNi, rr, kNUsed, s);
                 });
-                const double w64_us = measure_us([&](int r) {
-                    void* gp = d_grp_rot[size_t(r % kCopies)]->ptr;
-                    md::moe_a10_down_wide_raw(f.d_type, table, down_off, gp, d_mid_h.ptr, d_out.as(),
-                                              kNFf, kNi, rr, kNUsed, 64, s);
-                });
-                std::printf("%7s | %3d | %4.1f | %8.1f | %8.1f | %8.1f | %8.1f | %8.1f | %8.1f | %5.2fx | %5.2fx\n",
+                std::printf("%7s | %3d | %4.1f | %9.1f | %9.1f | %9.1f | %9.1f\n",
                             ds.name, M, avg_uniq,
-                            w16_us, dn_dedup_b / w16_us / 1e3,
-                            w32_us, dn_dedup_b / w32_us / 1e3,
-                            w64_us, dn_dedup_b / w64_us / 1e3,
-                            w16_us / w32_us, w16_us / w64_us);
+                            gu_us, gu_dedup_b / gu_us / 1e3,
+                            dn_us, dn_dedup_b / dn_us / 1e3);
             }
         }
     }
 }
 
-int test_apple10_q3_moe_parity(g::Stream s, bool nogather, const std::vector<int>& dn_wides) {
+int test_apple10_q3_moe_parity(g::Stream s) {
     struct FmtCase {
         const char* name;
         int gu_type;
@@ -1957,7 +1539,6 @@ int test_apple10_q3_moe_parity(g::Stream s, bool nogather, const std::vector<int
     p::metal_moe_a10_set_q3_override(1);
     p::metal_a10_small_n_set_override(3);
     p::metal_a10_batch_r32_set_override(1);
-    md::metal_moe_a10_set_nogather_override(nogather ? 1 : 0);
 
     Buffer d_grp(k::kMmvqIdsGroupBytes);
     for (size_t fi = 0; fi < std::size(fmt_cases); ++fi) {
@@ -1985,8 +1566,7 @@ int test_apple10_q3_moe_parity(g::Stream s, bool nogather, const std::vector<int
             constexpr int kNUsed = 8;
             const int rr = rs.M * kNUsed;
             if (!p::metal_moe_a10_fits(fc.gu_type, fc.d_type, fc.ni, fc.n_ff, rs.M, kNUsed)) {
-                std::printf("FAIL q3_parity fits %s %s M=%d (nogather=%d)\n",
-                            fc.name, rs.tag, rs.M, int(nogather));
+                std::printf("FAIL q3_parity fits %s %s M=%d\n", fc.name, rs.tag, rs.M);
                 ++bad;
                 continue;
             }
@@ -2001,42 +1581,37 @@ int test_apple10_q3_moe_parity(g::Stream s, bool nogather, const std::vector<int
             void* xh = p::metal_dense_a10_to_half(d_x.as(), fc.ni, rs.M, s, false);
             p::metal_moe_a10_group_sort_desc(d_ids.as<int32_t>(), rr, d_grp.ptr, s);
 
-            for (int dn_wide : dn_wides) {
-                md::metal_moe_a10_set_dn_wide_override(dn_wide);
-                ck(g::memset_async(d_out.ptr, 0xFF, size_t(rr) * size_t(fc.ni) * sizeof(float), s));
-                const bool ok_gu = xh && p::metal_moe_a10_gu(fc.gu_type, bank.table_ptr(), bank.gu_bytes,
-                                                             d_grp.ptr, xh, fc.ni, fc.n_ff, rs.M, kNUsed, s);
-                const bool ok_dn = ok_gu && p::metal_moe_a10_down(fc.d_type, bank.table_ptr(), bank.down_off,
-                                                                  d_grp.ptr, d_out.as(), fc.n_ff, fc.ni, rs.M, kNUsed, s);
-                if (!ok_dn) {
-                    std::printf("FAIL q3_parity %s %s M=%d (nogather=%d dn_wide=%d): dispatch returned false\n",
-                                fc.name, rs.tag, rs.M, int(nogather), dn_wide);
-                    ++bad;
-                    ++total_checks;
-                    continue;
-                }
-                ck(g::stream_synchronize(s));
-                auto got = d_out.read(size_t(rr) * size_t(fc.ni));
-                auto st = eval_l2_err(got, ref);
-                worst_rel = std::max(worst_rel, st.rel_err);
+            ck(g::memset_async(d_out.ptr, 0xFF, size_t(rr) * size_t(fc.ni) * sizeof(float), s));
+            const bool ok_gu = xh && p::metal_moe_a10_gu(fc.gu_type, bank.table_ptr(), bank.gu_bytes,
+                                                         d_grp.ptr, xh, fc.ni, fc.n_ff, rs.M, kNUsed, s);
+            const bool ok_dn = ok_gu && p::metal_moe_a10_down(fc.d_type, bank.table_ptr(), bank.down_off,
+                                                              d_grp.ptr, d_out.as(), fc.n_ff, fc.ni, rs.M, kNUsed, s);
+            if (!ok_dn) {
+                std::printf("FAIL q3_parity %s %s M=%d: dispatch returned false\n", fc.name, rs.tag, rs.M);
+                ++bad;
                 ++total_checks;
-                if (!st.finite || st.rel_err >= kRelTol) {
-                    std::printf("FAIL q3_parity %s %s M=%d (nogather=%d dn_wide=%d): finite=%d max_abs=%g rel_err=%.3e (tol=%.1e)\n",
-                                fc.name, rs.tag, rs.M, int(nogather), dn_wide,
-                                int(st.finite), st.max_abs, st.rel_err, kRelTol);
-                    int shown = 0;
-                    for (size_t i = 0; i < ref.size() && shown < 5; ++i) {
-                        const float ad = std::fabs(got[i] - ref[i]);
-                        if (!std::isfinite(ad) || ad > 0.5f) {
-                            const int slot = int(i / size_t(fc.ni));
-                            const int col = int(i % size_t(fc.ni));
-                            std::printf("   diff slot=%d eid=%d col=%d got=%g ref=%g ad=%g\n",
-                                        slot, rs.ids[size_t(slot)], col, got[i], ref[i], ad);
-                            ++shown;
-                        }
+                continue;
+            }
+            ck(g::stream_synchronize(s));
+            auto got = d_out.read(size_t(rr) * size_t(fc.ni));
+            auto st = eval_l2_err(got, ref);
+            worst_rel = std::max(worst_rel, st.rel_err);
+            ++total_checks;
+            if (!st.finite || st.rel_err >= kRelTol) {
+                std::printf("FAIL q3_parity %s %s M=%d: finite=%d max_abs=%g rel_err=%.3e (tol=%.1e)\n",
+                            fc.name, rs.tag, rs.M, int(st.finite), st.max_abs, st.rel_err, kRelTol);
+                int shown = 0;
+                for (size_t i = 0; i < ref.size() && shown < 5; ++i) {
+                    const float ad = std::fabs(got[i] - ref[i]);
+                    if (!std::isfinite(ad) || ad > 0.5f) {
+                        const int slot = int(i / size_t(fc.ni));
+                        const int col = int(i % size_t(fc.ni));
+                        std::printf("   diff slot=%d eid=%d col=%d got=%g ref=%g ad=%g\n",
+                                    slot, rs.ids[size_t(slot)], col, got[i], ref[i], ad);
+                        ++shown;
                     }
-                    ++bad;
                 }
+                ++bad;
             }
         }
     }
@@ -2081,40 +1656,35 @@ int test_apple10_q3_moe_parity(g::Stream s, bool nogather, const std::vector<int
                     void* xh = p::metal_dense_a10_to_half(d_x.as(), oni, M, s, false);
                     p::metal_moe_a10_group_sort_desc(d_ids.as<int32_t>(), rr, d_grp.ptr, s);
 
-                    for (int dn_wide : dn_wides) {
-                        md::metal_moe_a10_set_dn_wide_override(dn_wide);
-                        ck(g::memset_async(d_out.ptr, 0xFF, size_t(rr) * size_t(oni) * sizeof(float), s));
-                        const bool ok_gu = xh && p::metal_moe_a10_gu(of.type, bank.table_ptr(), bank.gu_bytes,
-                                                                     d_grp.ptr, xh, oni, onf, M, kNUsed, s);
-                        const bool ok_dn = ok_gu && p::metal_moe_a10_down(of.type, bank.table_ptr(), bank.down_off,
-                                                                          d_grp.ptr, d_out.as(), onf, oni, M, kNUsed, s);
-                        if (!ok_dn) {
-                            std::printf("FAIL q3_odd_nb %s (%dx%d) M=%d (nogather=%d dn_wide=%d): dispatch returned false\n",
-                                        of.name, oni, onf, M, int(nogather), dn_wide);
-                            ++bad;
-                            ++total_checks;
-                            continue;
-                        }
-                        ck(g::stream_synchronize(s));
-                        auto got = d_out.read(size_t(rr) * size_t(oni));
-                        auto st = eval_l2_err(got, ref);
-                        worst_rel = std::max(worst_rel, st.rel_err);
+                    ck(g::memset_async(d_out.ptr, 0xFF, size_t(rr) * size_t(oni) * sizeof(float), s));
+                    const bool ok_gu = xh && p::metal_moe_a10_gu(of.type, bank.table_ptr(), bank.gu_bytes,
+                                                                 d_grp.ptr, xh, oni, onf, M, kNUsed, s);
+                    const bool ok_dn = ok_gu && p::metal_moe_a10_down(of.type, bank.table_ptr(), bank.down_off,
+                                                                      d_grp.ptr, d_out.as(), onf, oni, M, kNUsed, s);
+                    if (!ok_dn) {
+                        std::printf("FAIL q3_odd_nb %s (%dx%d) M=%d: dispatch returned false\n",
+                                    of.name, oni, onf, M);
+                        ++bad;
                         ++total_checks;
-                        if (!st.finite || st.rel_err >= kRelTol) {
-                            std::printf("FAIL q3_odd_nb %s (%dx%d) M=%d (nogather=%d dn_wide=%d): finite=%d max_abs=%g rel_err=%.3e\n",
-                                        of.name, oni, onf, M, int(nogather), dn_wide,
-                                        int(st.finite), st.max_abs, st.rel_err);
-                            ++bad;
-                        }
+                        continue;
+                    }
+                    ck(g::stream_synchronize(s));
+                    auto got = d_out.read(size_t(rr) * size_t(oni));
+                    auto st = eval_l2_err(got, ref);
+                    worst_rel = std::max(worst_rel, st.rel_err);
+                    ++total_checks;
+                    if (!st.finite || st.rel_err >= kRelTol) {
+                        std::printf("FAIL q3_odd_nb %s (%dx%d) M=%d: finite=%d max_abs=%g rel_err=%.3e\n",
+                                    of.name, oni, onf, M, int(st.finite), st.max_abs, st.rel_err);
+                        ++bad;
                     }
                 }
             }
         }
     }
 
-    // Non-multiple-of-64/32/16/4 down-projection tail check (no in {275, 260}) for all 4 Q3 types across m==1 and m>=2.
-    // no=260 (260 % 32 == 4) explicitly exercises pair_active==false in w32 (pair 1) and w64 (pairs 1..3) at PRE_STORE_TG_BARRIER.
-    if (nogather) {
+    // Non-multiple-of-16/4 down-projection tail check (no in {275, 260}) for all 4 Q3 types across m==1 and m>=2.
+    {
         const struct { const char* name; int type; } tail_fmts[] = {
             {"Q3_K", 11}, {"IQ3_XXS", 18}, {"IQ3_S", 21}, {"IQ4_XS", 23},
         };
@@ -2150,28 +1720,25 @@ int test_apple10_q3_moe_parity(g::Stream s, bool nogather, const std::vector<int
                     auto ref = ref_moe_dn_f32(bank, mid_f, got_grp, rr);
 
                     Buffer d_out(size_t(rr) * size_t(kNo) * sizeof(float));
-                    for (int wide : dn_wides) {
-                        ck(g::memset_async(d_out.ptr, 0xFF, size_t(rr) * size_t(kNo) * sizeof(float), s));
-                        const bool ok = md::moe_a10_down_wide_raw(
-                            tf.type, bank.table_ptr(), 0ULL, d_grp.ptr, d_mid_h.ptr, d_out.as(),
-                            kNi, kNo, rr, kNUsed, wide, s);
-                        if (!ok) {
-                            std::printf("FAIL q3_dn_tail %s M=%d no=%d wide=%d: dispatch returned false\n",
-                                        tf.name, M, kNo, wide);
-                            ++bad;
-                            ++total_checks;
-                            continue;
-                        }
-                        ck(g::stream_synchronize(s));
-                        auto got = d_out.read(size_t(rr) * size_t(kNo));
-                        auto st = eval_l2_err(got, ref);
-                        worst_rel = std::max(worst_rel, st.rel_err);
+                    ck(g::memset_async(d_out.ptr, 0xFF, size_t(rr) * size_t(kNo) * sizeof(float), s));
+                    const bool ok = md::moe_a10_down_raw(
+                        tf.type, bank.table_ptr(), 0ULL, d_grp.ptr, d_mid_h.ptr, d_out.as(),
+                        kNi, kNo, rr, kNUsed, s);
+                    if (!ok) {
+                        std::printf("FAIL q3_dn_tail %s M=%d no=%d: dispatch returned false\n", tf.name, M, kNo);
+                        ++bad;
                         ++total_checks;
-                        if (!st.finite || st.rel_err >= kRelTol) {
-                            std::printf("FAIL q3_dn_tail %s M=%d no=%d wide=%d: finite=%d max_abs=%g rel_err=%.3e\n",
-                                        tf.name, M, kNo, wide, int(st.finite), st.max_abs, st.rel_err);
-                            ++bad;
-                        }
+                        continue;
+                    }
+                    ck(g::stream_synchronize(s));
+                    auto got = d_out.read(size_t(rr) * size_t(kNo));
+                    auto st = eval_l2_err(got, ref);
+                    worst_rel = std::max(worst_rel, st.rel_err);
+                    ++total_checks;
+                    if (!st.finite || st.rel_err >= kRelTol) {
+                        std::printf("FAIL q3_dn_tail %s M=%d no=%d: finite=%d max_abs=%g rel_err=%.3e\n",
+                                    tf.name, M, kNo, int(st.finite), st.max_abs, st.rel_err);
+                        ++bad;
                     }
                 }
             }
@@ -2193,7 +1760,6 @@ int test_apple10_q3_moe_parity(g::Stream s, bool nogather, const std::vector<int
             const struct { const char* name; int type; uint64_t min_off; } ali_fmts[] = {
                 {"Q3_K", 11, 2ULL}, {"IQ3_XXS", 18, 2ULL}, {"IQ3_S", 21, 2ULL}, {"IQ4_XS", 23, 8ULL},
             };
-            md::metal_moe_a10_set_dn_wide_override(32);
             for (size_t fi = 0; fi < std::size(ali_fmts); ++fi) {
                 const auto& af = ali_fmts[fi];
                 const size_t rb = q::row_bytes(af.type, kAliNi);
@@ -2315,16 +1881,15 @@ int test_apple10_q3_moe_parity(g::Stream s, bool nogather, const std::vector<int
     }
 
     // Focused 5x back-to-back bitwise determinism regression check across ALL 4 Q3/IQ4 formats
-    // at M=24 (multi-regime, dn_wide=64) and M=9 (speculative-verify regime, dn_wide=16 & 64).
+    // at M=24 (multi-regime) and M=9 (speculative-verify regime).
     {
         constexpr int kDetNi = 2048, kDetNFf = 512, kDetNUsed = 8, kDetReps = 5;
         const struct { const char* name; int type; } det_fmts[] = {
             {"Q3_K", 11}, {"IQ3_XXS", 18}, {"IQ3_S", 21}, {"IQ4_XS", 23},
         };
-        const struct { const char* tag; int M; int dn_wide; bool multi_regime; } det_cfgs[] = {
-            {"m24_w64", 24, 64, true},
-            {"m9_w16",   9, 16, false},
-            {"m9_w64",   9, 64, false},
+        const struct { const char* tag; int M; bool multi_regime; } det_cfgs[] = {
+            {"m24", 24, true},
+            {"m9",   9, false},
         };
         for (size_t fi = 0; fi < std::size(det_fmts); ++fi) {
             const auto& df = det_fmts[fi];
@@ -2343,7 +1908,6 @@ int test_apple10_q3_moe_parity(g::Stream s, bool nogather, const std::vector<int
                 d_ids.put(ids.data(), size_t(rr) * sizeof(int32_t));
                 Buffer d_out(size_t(rr) * size_t(kDetNi) * sizeof(float));
 
-                md::metal_moe_a10_set_dn_wide_override(dc.dn_wide);
                 std::vector<float> first_out;
                 for (int rep = 0; rep < kDetReps; ++rep) {
                     ck(g::memset_async(d_out.ptr, 0xFF, size_t(rr) * size_t(kDetNi) * sizeof(float), s));
@@ -2354,8 +1918,7 @@ int test_apple10_q3_moe_parity(g::Stream s, bool nogather, const std::vector<int
                     const bool ok_dn = ok_gu && p::metal_moe_a10_down(df.type, bank.table_ptr(), bank.down_off,
                                                                       d_grp.ptr, d_out.as(), kDetNFf, kDetNi, dc.M, kDetNUsed, s);
                     if (!ok_dn) {
-                        std::printf("FAIL q3_det %s %s rep=%d (nogather=%d): dispatch returned false\n",
-                                    df.name, dc.tag, rep, int(nogather));
+                        std::printf("FAIL q3_det %s %s rep=%d: dispatch returned false\n", df.name, dc.tag, rep);
                         ++bad;
                         ++total_checks;
                         continue;
@@ -2366,16 +1929,16 @@ int test_apple10_q3_moe_parity(g::Stream s, bool nogather, const std::vector<int
                     worst_rel = std::max(worst_rel, st.rel_err);
                     ++total_checks;
                     if (!st.finite || st.rel_err >= kRelTol) {
-                        std::printf("FAIL q3_det %s %s rep=%d (nogather=%d): finite=%d max_abs=%g rel_err=%.3e (tol=%.1e)\n",
-                                    df.name, dc.tag, rep, int(nogather), int(st.finite), st.max_abs, st.rel_err, kRelTol);
+                        std::printf("FAIL q3_det %s %s rep=%d: finite=%d max_abs=%g rel_err=%.3e (tol=%.1e)\n",
+                                    df.name, dc.tag, rep, int(st.finite), st.max_abs, st.rel_err, kRelTol);
                         ++bad;
                     }
                     if (rep == 0) {
                         first_out = std::move(got);
                     } else if (!first_out.empty() &&
                                std::memcmp(got.data(), first_out.data(), first_out.size() * sizeof(float)) != 0) {
-                        std::printf("FAIL q3_det %s %s rep=%d (nogather=%d): output not bitwise identical to rep 0\n",
-                                    df.name, dc.tag, rep, int(nogather));
+                        std::printf("FAIL q3_det %s %s rep=%d: output not bitwise identical to rep 0\n",
+                                    df.name, dc.tag, rep);
                         ++bad;
                     }
                 }
@@ -2383,15 +1946,13 @@ int test_apple10_q3_moe_parity(g::Stream s, bool nogather, const std::vector<int
         }
     }
 
-    md::metal_moe_a10_set_dn_wide_override(-1);
-    md::metal_moe_a10_set_nogather_override(-1);
     p::metal_a10_batch_r32_set_override(-1);
     p::metal_a10_small_n_set_override(-1);
     p::metal_moe_a10_set_q3_override(-1);
 
     if (bad == 0) {
-        std::printf("PASS Apple10 moe_a10 Q3 parity (nogather=%d, %zu widths): %d/%d cases (Q3_K/IQ3_XXS/IQ3_S/IQ4_XS/mixed, odd-nb, tails, align, M=1..32, 5x det), worst rel_err=%.3e\n",
-                    int(nogather), dn_wides.size(), total_checks, total_checks, worst_rel);
+        std::printf("PASS Apple10 moe_a10 Q3 parity: %d/%d cases (Q3_K/IQ3_XXS/IQ3_S/IQ4_XS/mixed, odd-nb, tails, align, M=1..32, 5x det), worst rel_err=%.3e\n",
+                    total_checks, total_checks, worst_rel);
     }
     return bad;
 }
@@ -2417,10 +1978,9 @@ void run_apple10_q3_bench(g::Stream s) {
     p::metal_moe_a10_set_q3_override(1);
     p::metal_a10_small_n_set_override(3);
     p::metal_a10_batch_r32_set_override(1);
-    md::metal_moe_a10_set_nogather_override(1);
 
-    std::printf("\n=== Apple10 moe_a10 Q3 Gate-0 SLC-cold A/B (ni=%d, n_ff=%d, n_exp=%d, n_used=%d, dn_wide=%d) ===\n",
-                kNi, kNFf, kNExp, kNUsed, md::moe_a10_dn_wide_cols());
+    std::printf("\n=== Apple10 moe_a10 Q3 Gate-0 SLC-cold A/B (ni=%d, n_ff=%d, n_exp=%d, n_used=%d) ===\n",
+                kNi, kNFf, kNExp, kNUsed);
 
     for (const auto& f : fmts) {
         const size_t gu_b = q::row_bytes(f.gu_type, kNi) * size_t(kNFf);
@@ -2579,7 +2139,6 @@ void run_apple10_q3_bench(g::Stream s) {
         }
     }
 
-    md::metal_moe_a10_set_nogather_override(-1);
     p::metal_a10_batch_r32_set_override(-1);
     p::metal_a10_small_n_set_override(-1);
     p::metal_moe_a10_set_q3_override(-1);
@@ -2620,7 +2179,6 @@ int main(int argc, char** argv) {
             ++bad;
         }
         p::metal_moe_a10_set_q3_override(-1);
-        bad += test_override_controls();
         p::warm_moe_a10_pipelines();
         if (md::moe_a10_scratch_allocated_bytes() != 0) {
             std::printf("FAIL non-Apple10: warm_moe_a10_pipelines allocated %zu bytes (expected 0)\n",
@@ -2647,8 +2205,8 @@ int main(int argc, char** argv) {
             std::printf("FAIL non-Apple10: metal_moe_a10_down returned true\n");
             ++bad;
         }
-        // Live GPU parity for non-MPP utility kernels + compile-check all 40 MSL pipelines on M4 too.
-        bad += test_group_sort_and_gather_parity(s);
+        // Live GPU parity for non-MPP utility kernel + compile-check all 16 MSL pipelines on M4 too.
+        bad += test_group_sort_parity(s);
         bad += check_compile_all_pipelines();
         if (md::moe_a10_scratch_allocated_bytes() != 0) {
             std::printf("FAIL non-Apple10: scratch allocated %zu bytes (expected 0)\n",
@@ -2663,60 +2221,41 @@ int main(int argc, char** argv) {
             std::printf("NOTE: STRATA_METAL_DENSE_A10 not enabled in env; forcing override=1 for Apple10 parity\n");
             p::metal_dense_a10_set_override(1);
         }
-        // Verify NOGATHER=1 allocates ONLY mid_h (512 KiB), skipping the 1.0 MiB x_grp_h buffer.
-        md::metal_moe_a10_set_nogather_override(1);
+        // Verify warm scratch allocates ONLY mid_h (512 KiB).
         p::warm_dense_a10_pipelines();
         p::warm_moe_a10_pipelines();
         const size_t warmed_bytes = md::moe_a10_scratch_allocated_bytes();
         if (warmed_bytes != kExpectedMidBytes) {
-            std::printf("FAIL Apple10 NOGATHER=1 scratch: got %zu bytes (expected %zu = 512 KiB, skipping 1 MiB x_grp_h)\n",
+            std::printf("FAIL Apple10 warm scratch: got %zu bytes (expected %zu = 512 KiB)\n",
                         warmed_bytes, kExpectedMidBytes);
             ++bad;
         } else {
-            std::printf("PASS Apple10 NOGATHER=1 warm scratch: %zu bytes (512 KiB mid_h only, -1.0 MiB x_grp_h saved)\n",
-                        warmed_bytes);
+            std::printf("PASS Apple10 warm scratch: %zu bytes (512 KiB mid_h only)\n", warmed_bytes);
         }
-        md::metal_moe_a10_set_nogather_override(-1);
 
         // Exercise lazy Q3 pipeline compilation on first ICB Graph capture BEFORE check_compile_all_pipelines().
         if (p::metal_moe_a10_enabled()) {
-            bad += test_apple10_q3_graph_replay_case(s, "IQ3_S/IQ3_S", 21, 21, /*dn_wide=*/32, /*capture_first=*/true);
+            bad += test_apple10_q3_graph_replay_case(s, "IQ3_S/IQ3_S", 21, 21, /*capture_first=*/true);
         }
 
         bad += check_compile_all_pipelines();
-        bad += test_group_sort_and_gather_parity(s);
+        bad += test_group_sort_parity(s);
         if (p::metal_moe_a10_enabled()) {
             bad += test_apple10_gu_direct_parity(s);
-            bad += test_apple10_gu_m2r_parity(s);
-            bad += test_apple10_dn_wide_parity(s);
-            bad += test_apple10_moe_parity(s, /*nogather=*/true, {32, 64, 16});
-            bad += test_apple10_small_n_moe_parity(s, /*nogather=*/true);
-            bad += test_apple10_q3_moe_parity(s, /*nogather=*/true, {16, 32, 64});
+            bad += test_apple10_dn_parity(s);
+            bad += test_apple10_moe_parity(s);
+            bad += test_apple10_small_n_moe_parity(s);
+            bad += test_apple10_q3_moe_parity(s);
             bad += test_apple10_graph_replay(s);
             bad += test_apple10_q3_graph_replay(s);
 
-            const size_t post_ng_bytes = md::moe_a10_scratch_allocated_bytes();
-            if (post_ng_bytes != kExpectedMidBytes) {
-                std::printf("FAIL Apple10 NOGATHER=1 post-run scratch: got %zu bytes (expected %zu)\n",
-                            post_ng_bytes, kExpectedMidBytes);
+            const size_t post_bytes = md::moe_a10_scratch_allocated_bytes();
+            if (post_bytes != kExpectedMidBytes) {
+                std::printf("FAIL Apple10 post-run scratch: got %zu bytes (expected %zu)\n",
+                            post_bytes, kExpectedMidBytes);
                 ++bad;
             } else {
-                std::printf("PASS Apple10 NOGATHER=1 post-run scratch: still %zu bytes (x_grp_h never allocated)\n",
-                            post_ng_bytes);
-            }
-
-            // Rollback path (NOGATHER=0): verifies legacy gather_x_f16 + lazy x_grp_h allocation (+1.0 MiB).
-            bad += test_apple10_moe_parity(s, /*nogather=*/false, {32});
-            bad += test_apple10_small_n_moe_parity(s, /*nogather=*/false);
-            bad += test_apple10_q3_moe_parity(s, /*nogather=*/false, {16, 32, 64});
-            const size_t post_leg_bytes = md::moe_a10_scratch_allocated_bytes();
-            if (post_leg_bytes != kExpectedMidBytes + kExpectedXGrpBytes) {
-                std::printf("FAIL Apple10 NOGATHER=0 lazy x_grp_h scratch: got %zu bytes (expected %zu)\n",
-                            post_leg_bytes, kExpectedMidBytes + kExpectedXGrpBytes);
-                ++bad;
-            } else {
-                std::printf("PASS Apple10 NOGATHER=0 lazy x_grp_h scratch: %zu bytes (1.5 MiB total)\n",
-                            post_leg_bytes);
+                std::printf("PASS Apple10 post-run scratch: %zu bytes (512 KiB mid_h)\n", post_bytes);
             }
 
             if (do_bench) run_apple10_bench(s);

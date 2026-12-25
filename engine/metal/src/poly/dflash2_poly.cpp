@@ -530,12 +530,8 @@ bool df2_attn_batch_enabled() noexcept {
     return metal_detail::metal_tier_defaults_now().df2_attn_batch;
 }
 
-// Opt-in / rollback switches for compact draft LM head (private Planar Q6_K, TileQ6K_N8, solo A10 head).
+// Opt-in / rollback switches for compact draft LM head (TileQ6K_N8, solo A10 head).
 // (STRATA_METAL_DF2_COMPACT_HEAD is resolved inside bind_head() so non-Apple10 keeps 0 extra VRAM by default.)
-bool df2_planar_head_enabled() noexcept {
-    return metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_PLANAR_HEAD") != 0;
-}
-
 bool df2_head_tile_q6k_n8_enabled() noexcept {
     const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_HEAD_TILE_Q6K_N8");
     if (env >= 0) return env != 0;
@@ -2714,7 +2710,6 @@ struct DFlash2Drafter::Impl {
     int64_t n_dvocab = 0;
     float head_scale = 1.0f;
     bool head_indexed = false;
-    bool head_planar_q6k = false;
     bool head_tile_q6k_n8 = false;
     int64_t head_pad_rows = 0;
     int64_t logits_cols = 0;
@@ -2759,7 +2754,7 @@ struct DFlash2Drafter::Impl {
 
     bool head_is_planar_q6k_live() const noexcept {
         if (head_type != 14u || !poly::metal_planar_pack_registry_active()) return false;
-        const void* check_w = (head_indexed || head_planar_q6k || head_tile_q6k_n8) ? orig_head_w : head_w;
+        const void* check_w = (head_indexed || head_tile_q6k_n8) ? orig_head_w : head_w;
         return check_w && poly::metal_planar_pack_query(check_w) == poly::PlanarPackFormat::Q6_K_N8;
     }
 
@@ -2875,7 +2870,6 @@ struct DFlash2Drafter::Impl {
         int nd = 0;
         uint32_t head_type = 0;
         bool head_indexed = false;
-        bool head_planar_q6k = false;
         bool head_tile_q6k_n8 = false;
         int64_t head_pad_rows = 0;
         bool planar_q6k_tm32_ft1 = false;
@@ -2904,7 +2898,7 @@ struct DFlash2Drafter::Impl {
         uint8_t cow_has_priv[kMaxBatchReqs] = {};
         bool operator==(const BatchGraphKey& o) const noexcept {
             if (n_reqs != o.n_reqs || nd != o.nd || head_type != o.head_type ||
-                head_indexed != o.head_indexed || head_planar_q6k != o.head_planar_q6k ||
+                head_indexed != o.head_indexed ||
                 head_tile_q6k_n8 != o.head_tile_q6k_n8 || head_pad_rows != o.head_pad_rows ||
                 planar_q6k_tm32_ft1 != o.planar_q6k_tm32_ft1 || head_q6k_n8_reg != o.head_q6k_n8_reg ||
                 n_dvocab != o.n_dvocab || embed_kind != o.embed_kind ||
@@ -3823,7 +3817,6 @@ struct DFlash2Drafter::Impl {
         xh_head_elems = 0;
         xh_head_bytes = 0;
         orig_head_w = nullptr;
-        head_planar_q6k = false;
         head_tile_q6k_n8 = false;
         head_pad_rows = 0;
         logits_cols = 0;
@@ -5216,22 +5209,21 @@ struct DFlash2Drafter::Impl {
                 if (poly::metal_dense_a10_enabled() && df2_a10_solo_head_enabled() && !head_indexed &&
                     xh_head != nullptr && size_t(ndraft) * size_t(N) <= xh_head_elems &&
                     !(head_type == 8u && poly::metal_planar_q8_is_registered(head_w)) &&
-                    (head_planar_q6k || n_dvocab >= 4096) &&
-                    poly::metal_dense_a10_head_fits((int) head_type, N, (int) n_dvocab, ndraft, head_planar_q6k)) {
+                    n_dvocab >= 4096 &&
+                    poly::metal_dense_a10_head_fits((int) head_type, N, (int) n_dvocab, ndraft)) {
                     poly::metal_detail::dense_a10_f32_to_half_raw(mask_rows, xh_head, ndraft * N, st);
                     head_done = poly::metal_dense_a10_mul_f16_head(
-                        (int) head_type, head_w, xh_head, logits, N, (int) n_dvocab, ndraft, head_planar_q6k, st);
+                        (int) head_type, head_w, xh_head, logits, N, (int) n_dvocab, ndraft, st);
                 }
                 if (!head_done) {
                     bool planar_done = false;
                     if (head_type == 14u && poly::metal_planar_pack_registry_active()) {
                         int64_t no_full = 0;
-                        if (head_indexed || head_planar_q6k) {
-                            const void* idx_w = head_planar_q6k ? orig_head_w : head_w;
-                            if (poly::metal_planar_pack_query_entry(idx_w, nullptr, &no_full) ==
+                        if (head_indexed) {
+                            if (poly::metal_planar_pack_query_entry(head_w, nullptr, &no_full) ==
                                 poly::PlanarPackFormat::Q6_K_N8) {
                                 poly::planar_q6_n8_gemm_f32_indexed(
-                                    idx_w, dvocab, (int) n_dvocab, (int) no_full,
+                                    head_w, dvocab, (int) n_dvocab, (int) no_full,
                                     mask_rows, logits, N, ndraft, st, poly::metal_fast_math_enabled());
                                 planar_done = true;
                             }
@@ -5248,12 +5240,11 @@ struct DFlash2Drafter::Impl {
                     }
                     if (!planar_done) {
                         kernels::native_quantize_q8_1(mask_rows, xq_head, N, ndraft, st);
-                        if (head_indexed || head_planar_q6k) {
-                            const void* idx_w = head_planar_q6k ? orig_head_w : head_w;
+                        if (head_indexed) {
                             const size_t x_row_b = kernels::native_q8_1_bytes(N);
                             for (int r0 = 0; r0 < ndraft; r0 += 8) {
                                 const int rc = std::min(8, ndraft - r0);
-                                mmvq_rows_indexed((int) head_type, idx_w, dvocab,
+                                mmvq_rows_indexed((int) head_type, head_w, dvocab,
                                                   static_cast<const uint8_t*>(xq_head) + size_t(r0) * x_row_b,
                                                   logits + size_t(r0) * size_t(n_dvocab), N, (int) n_dvocab, rc, st);
                             }
@@ -6004,12 +5995,12 @@ struct DFlash2Drafter::Impl {
                 if (poly::metal_dense_a10_enabled() && !head_indexed && ms_xh_head != nullptr &&
                     H_all <= kMsMaxHeadRows &&
                     !(head_type == 8u && poly::metal_planar_q8_is_registered(head_w)) &&
-                    (head_planar_q6k || n_dvocab >= 4096)) {
+                    n_dvocab >= 4096) {
                     const int max_r = poly::metal_a10_max_decode_rows();
                     bool all_chunks_ok = true;
                     for (int r0 = 0; r0 < H_all; r0 += max_r) {
                         const int rc = std::min(max_r, H_all - r0);
-                        if (!poly::metal_dense_a10_head_fits((int) head_type, N, (int) n_dvocab, rc, head_planar_q6k)) {
+                        if (!poly::metal_dense_a10_head_fits((int) head_type, N, (int) n_dvocab, rc)) {
                             all_chunks_ok = false;
                             break;
                         }
@@ -6023,7 +6014,7 @@ struct DFlash2Drafter::Impl {
                                 ms_mask_fn + size_t(r0) * size_t(N), xh_dst, rc * N, st);
                             if (!poly::metal_dense_a10_mul_f16_head(
                                     (int) head_type, head_w, xh_dst, ms_logits + size_t(r0) * size_t(n_dvocab),
-                                    N, (int) n_dvocab, rc, head_planar_q6k, st)) {
+                                    N, (int) n_dvocab, rc, st)) {
                                 ok_a10 = false;
                                 break;
                             }
@@ -6035,12 +6026,11 @@ struct DFlash2Drafter::Impl {
                     bool planar_done = false;
                     if (head_type == 14u && poly::metal_planar_pack_registry_active()) {
                         int64_t no_full = 0;
-                        if (head_indexed || head_planar_q6k) {
-                            const void* idx_w = head_planar_q6k ? orig_head_w : head_w;
-                            if (poly::metal_planar_pack_query_entry(idx_w, nullptr, &no_full) ==
+                        if (head_indexed) {
+                            if (poly::metal_planar_pack_query_entry(head_w, nullptr, &no_full) ==
                                 poly::PlanarPackFormat::Q6_K_N8) {
                                 poly::planar_q6_n8_gemm_f32_indexed(
-                                    idx_w, dvocab, (int) n_dvocab, (int) no_full,
+                                    head_w, dvocab, (int) n_dvocab, (int) no_full,
                                     ms_mask_fn, ms_logits, N, H_all, st, poly::metal_fast_math_enabled());
                                 planar_done = true;
                             }
@@ -6058,11 +6048,10 @@ struct DFlash2Drafter::Impl {
                     if (!planar_done) {
                         kernels::native_quantize_q8_1(ms_mask_fn, ms_xq_head, N, H_all, st);
                         const size_t x_row_b = kernels::native_q8_1_bytes(N);
-                        if (head_indexed || head_planar_q6k) {
-                            const void* idx_w = head_planar_q6k ? orig_head_w : head_w;
+                        if (head_indexed) {
                             for (int r0 = 0; r0 < H_all; r0 += 8) {
                                 const int rc = std::min(8, H_all - r0);
-                                mmvq_rows_indexed((int) head_type, idx_w, dvocab,
+                                mmvq_rows_indexed((int) head_type, head_w, dvocab,
                                                   static_cast<const uint8_t*>(ms_xq_head) + size_t(r0) * x_row_b,
                                                   ms_logits + size_t(r0) * size_t(n_dvocab), N, (int) n_dvocab, rc, st);
                             }
@@ -6918,7 +6907,6 @@ bool DFlash2Drafter::bind_head(const void* head_w_dev, uint32_t head_type, int64
     impl_->head_w = nullptr;
     impl_->orig_head_w = nullptr;
     impl_->head_indexed = false;
-    impl_->head_planar_q6k = false;
     impl_->head_tile_q6k_n8 = false;
     impl_->head_pad_rows = 0;
     impl_->logits_cols = 0;
@@ -6976,7 +6964,6 @@ bool DFlash2Drafter::bind_head(const void* head_w_dev, uint32_t head_type, int64
             impl_->dvocab_bytes = 0;
         }
         impl_->head_indexed = false;
-        impl_->head_planar_q6k = false;
         impl_->head_tile_q6k_n8 = false;
         impl_->head_pad_rows = 0;
         impl_->logits_cols = 0;
@@ -7112,48 +7099,25 @@ bool DFlash2Drafter::bind_head(const void* head_w_dev, uint32_t head_type, int64
                             return false;
                         }
                         impl_->head_tile_q6k_n8 = true;
-                        impl_->head_planar_q6k = false;
                         impl_->head_pad_rows = pad_rows;
                     } else {
-                        const bool want_planar_q6k =
-                            (head_type == 14u) &&
-                            df2_planar_head_enabled() &&
-                            dense_a10_on &&
-                            (N >= 2048) && ((N % 2048) == 0);
-                        bool packed_planar = false;
-                        if (want_planar_q6k) {
-                            try {
-                                packed_planar = poly::metal_dense_a10_repack_q6k_planar(
-                                    head_w_dev, impl_->dvocab, impl_->dhead, N, (int) draft_vocab.size(), impl_->cs);
-                                if (packed_planar) cudaStreamSynchronize(impl_->cs);
-                            } catch (const std::exception& ex) {
-                                rollback_head_allocs();
-                                err = std::string("dflash2_poly: planar Q6_K draft head repack failed: ") + ex.what();
-                                return false;
-                            }
-                        }
-                        if (packed_planar) {
-                            impl_->head_planar_q6k = true;
-                        } else {
-                            try {
-                                Df2Args a;
-                                a.p[0] = head_w_dev;
-                                a.p[1] = impl_->dvocab;
-                                a.p[2] = impl_->dhead;
-                                a.i64[0] = (int64_t) row_bytes;
-                                a.i64[1] = (int64_t) draft_vocab.size();
-                                const gpu::metal::Access m[3] = {
-                                    gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W};
-                                const size_t sz[3] = {0u, dv_bytes, dh_bytes};
-                                run_df2("df2_gather_rows", a, impl_->cs, {uint32_t(draft_vocab.size()), 1, 1}, 256,
-                                        {a.p, 3, true, nullptr, m, sz});
-                                cudaStreamSynchronize(impl_->cs);
-                            } catch (const std::exception& ex) {
-                                rollback_head_allocs();
-                                err = std::string("dflash2_poly: draft head gather failed: ") + ex.what();
-                                return false;
-                            }
-                            impl_->head_planar_q6k = false;
+                        try {
+                            Df2Args a;
+                            a.p[0] = head_w_dev;
+                            a.p[1] = impl_->dvocab;
+                            a.p[2] = impl_->dhead;
+                            a.i64[0] = (int64_t) row_bytes;
+                            a.i64[1] = (int64_t) draft_vocab.size();
+                            const gpu::metal::Access m[3] = {
+                                gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W};
+                            const size_t sz[3] = {0u, dv_bytes, dh_bytes};
+                            run_df2("df2_gather_rows", a, impl_->cs, {uint32_t(draft_vocab.size()), 1, 1}, 256,
+                                    {a.p, 3, true, nullptr, m, sz});
+                            cudaStreamSynchronize(impl_->cs);
+                        } catch (const std::exception& ex) {
+                            rollback_head_allocs();
+                            err = std::string("dflash2_poly: draft head gather failed: ") + ex.what();
+                            return false;
                         }
                     }
                     active_head = impl_->dhead;
@@ -9735,7 +9699,7 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
             const int64_t lcols = head_tile_q6k_n8 ? head_pad_rows : n_dvocab;
             const int head_max_r = poly::metal_a10_max_decode_rows();
             auto batch_head_fits = [&](int r) noexcept -> bool {
-                return poly::metal_dense_a10_head_fits((int) head_type, N, (int) n_dvocab, r, head_planar_q6k);
+                return poly::metal_dense_a10_head_fits((int) head_type, N, (int) n_dvocab, r);
             };
             auto batch_head_chunk_rows = [&](int rem) noexcept -> int {
                 int nc = std::min(head_max_r, rem);
@@ -9756,7 +9720,7 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
                        poly::metal_dense_a10_enabled() && bw->xh != nullptr &&
                        size_t(D) * size_t(N) <= bw->xh_elems &&
                        !(head_type == 8u && poly::metal_planar_q8_is_registered(head_w)) &&
-                       (head_planar_q6k || n_dvocab >= 4096)) {
+                       n_dvocab >= 4096) {
                 bool all_ok = (head_max_r > 0);
                 for (int c0 = 0; all_ok && c0 < D;) {
                     const int nc = batch_head_chunk_rows(D - c0);
@@ -9841,8 +9805,7 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
                         run_sel_proj();
                         sel_done = true;
                         head_done = poly::metal_dense_a10_mul_f16_head(
-                            (int) head_type, head_w, bw->xh, bw->logits, N, (int) n_dvocab, D,
-                            head_planar_q6k, st);
+                            (int) head_type, head_w, bw->xh, bw->logits, N, (int) n_dvocab, D, st);
                     } else {
                         run_sel_proj();
                         sel_done = true;
@@ -9852,7 +9815,7 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
                             if (!poly::metal_dense_a10_mul_f16_head(
                                     (int) head_type, head_w, bw->xh + size_t(c0) * size_t(N),
                                     bw->logits + size_t(c0) * size_t(n_dvocab), N, (int) n_dvocab,
-                                    nc, head_planar_q6k, st)) {
+                                    nc, st)) {
                                 head_done = false;
                                 break;
                             }
@@ -9864,16 +9827,15 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
                     bool planar_done = false;
                     if (head_type == 14u && poly::metal_planar_pack_registry_active()) {
                         int64_t no_full = 0;
-                        if (head_indexed || head_planar_q6k) {
-                            const void* idx_w = head_planar_q6k ? orig_head_w : head_w;
-                            if (poly::metal_planar_pack_query_entry(idx_w, nullptr, &no_full) ==
+                        if (head_indexed) {
+                            if (poly::metal_planar_pack_query_entry(head_w, nullptr, &no_full) ==
                                 poly::PlanarPackFormat::Q6_K_N8) {
                                 if (!sel_done) {
                                     run_sel_proj();
                                     sel_done = true;
                                 }
                                 poly::planar_q6_n8_gemm_f32_indexed(
-                                    idx_w, dvocab, (int) n_dvocab, (int) no_full,
+                                    head_w, dvocab, (int) n_dvocab, (int) no_full,
                                     bw->fn_mask, bw->logits, N, D, st, poly::metal_fast_math_enabled());
                                 planar_done = true;
                             }
@@ -9902,11 +9864,10 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
                             kernels::native_quantize_q8_1(bw->fn_mask, bw->xq_head, N, D, st);
                         }
                         const size_t xq_row_b = kernels::native_q8_1_bytes(N);
-                        if (head_indexed || head_planar_q6k) {
-                            const void* idx_w = head_planar_q6k ? orig_head_w : head_w;
+                        if (head_indexed) {
                             for (int c0 = 0; c0 < D; c0 += 8) {
                                 const int nc = std::min(8, D - c0);
-                                mmvq_rows_indexed((int) head_type, idx_w, dvocab,
+                                mmvq_rows_indexed((int) head_type, head_w, dvocab,
                                                   bw->xq_head + size_t(c0) * xq_row_b,
                                                   bw->logits + size_t(c0) * size_t(n_dvocab),
                                                   N, (int) n_dvocab, nc, st);
@@ -10028,7 +9989,6 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
             key.nd = nd;
             key.head_type = head_type;
             key.head_indexed = head_indexed;
-            key.head_planar_q6k = head_planar_q6k;
             key.head_tile_q6k_n8 = head_tile_q6k_n8;
             key.head_pad_rows = head_pad_rows;
             key.planar_q6k_tm32_ft1 = poly::metal_planar_q6k_tm32_ft1_enabled();

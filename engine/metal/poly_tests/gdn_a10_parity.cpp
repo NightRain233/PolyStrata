@@ -39,9 +39,6 @@ constexpr const char* kAllPipelines[] = {
     "poly_a10_gdn_state_out_h_ro_p16",
     "poly_a10_gdn_state_out_h_mut_p16",
     "poly_a10_gdn_state_out_h_ro_tree16_p32",
-    "poly_a10_gdn_state_out_h_ro_tree16_p16_b2",
-    "poly_a10_gdn_state_out_h_ro_tree16_p32_b2",
-    "poly_a10_gdn_state_out_h_ro_tree16_p16_b4",
 };
 
 inline int fp16_ordered(uint16_t h) {
@@ -1062,42 +1059,6 @@ int test_apple10_high_level(g::Stream s, std::mt19937& rng) {
             ++bad;
         }
     }
-    // High-level Tree16 compact_override=1 vs 0 check (Apple10).
-    {
-        p::PolyTreeSpec16 ht{};
-        p::rebuild_poly_tree16_dfs(std::vector<int8_t>{-1, 0, 1, 2, 0, 4, 5, 1, 7, 2, 9, 4, 11, 5, 13, 14}.data(),
-                                   16, &ht);
-        Buffer d_ht(sizeof(p::PolyTreeSpec16));
-        d_ht.put(&ht, sizeof(p::PolyTreeSpec16));
-        p::metal_gdn_a10_set_tree16_compact_override(0);
-        void* ref_t16_xh = p::metal_gdn_a10_decode_ro_tree16(
-            d_qg.as(), d_ba.as(), d_cw.as(), d_past.as(), d_raw.as(), d_qkv.as(), d_al.as(), d_be.as(),
-            d_dt.as(), d_a.as(), d_state.as(), d_onorm.as(), d_gated.as(), d_ht.as<p::PolyTreeSpec16>(),
-            tc.s_dim, tc.v_heads, tc.k_heads, 16, tc.eps, s);
-        ck(g::stream_synchronize(s));
-        std::vector<uint16_t> ref_t16(out_elems);
-        if (ref_t16_xh) ck(g::memcpy_sync(ref_t16.data(), ref_t16_xh, out_elems * 2ULL, g::kDeviceToHost));
-        p::metal_gdn_a10_set_tree16_compact_override(1);
-        void* cmp_t16_xh = p::metal_gdn_a10_decode_ro_tree16(
-            d_qg.as(), d_ba.as(), d_cw.as(), d_past.as(), d_raw.as(), d_qkv.as(), d_al.as(), d_be.as(),
-            d_dt.as(), d_a.as(), d_state.as(), d_onorm.as(), d_gated.as(), d_ht.as<p::PolyTreeSpec16>(),
-            tc.s_dim, tc.v_heads, tc.k_heads, 16, tc.eps, s);
-        ck(g::stream_synchronize(s));
-        p::metal_gdn_a10_set_tree16_compact_override(-1);
-        if (!ref_t16_xh || !cmp_t16_xh) {
-            std::printf("FAIL high-level decode_ro_tree16 compact_override=1: null\n");
-            ++bad;
-        } else {
-            std::vector<uint16_t> got_t16(out_elems);
-            ck(g::memcpy_sync(got_t16.data(), cmp_t16_xh, out_elems * 2ULL, g::kDeviceToHost));
-            const auto st = check_f16(got_t16, ref_t16);
-            if (!st.ok || st.bit_diffs != 0) {
-                std::printf("FAIL high-level decode_ro_tree16 compact_override=1: rel=%g diffs=%zu\n",
-                            st.rel_err, st.bit_diffs);
-                ++bad;
-            }
-        }
-    }
     // High-level multi-seq RO check across modes 1 (p8), 16 (p16), and 2 (must return nullptr).
     p::metal_gdn_a10_set_seqs_override(1);
     p::warm_gdn_a10_pipelines();
@@ -1251,7 +1212,6 @@ int test_apple10_high_level(g::Stream s, std::mt19937& rng) {
         const uint64_t cnt_off0 = md::gdn_a10_adjoint_dispatch_count_for_test();
         p::metal_gdn_a10_set_override(1);
         p::metal_gdn_a10_set_tree_adjoint_override(0);
-        p::metal_gdn_a10_set_tree16_compact_override(0);
         const size_t lin6_elems = 6ULL * size_t(tc.d_inner);
         void* ref_lin6_p = p::metal_gdn_a10_decode_ro(
             d_qg.as(), d_ba.as(), d_cw.as(), d_past.as(), d_raw.as(), d_qkv.as(), d_al.as(), d_be.as(),
@@ -1299,7 +1259,6 @@ int test_apple10_high_level(g::Stream s, std::mt19937& rng) {
 
         const size_t scratch_after = md::gdn_a10_scratch_allocated_bytes();
         p::metal_gdn_a10_set_tree_adjoint_override(-1);
-        p::metal_gdn_a10_set_tree16_compact_override(-1);
 
         float rel6 = 0.0f, rel12 = 0.0f;
         int ulp6 = 0, ulp12 = 0;
@@ -3022,8 +2981,8 @@ void run_bench_adjoint(g::Stream s, std::mt19937& rng) {
                                                       lb.raw->as(), lb.qkv->as(), lb.al->as(), lb.be->as(),
                                                       lb.dt->as(), lb.a->as(), tree_p,
                                                       s_dim, v_heads, k_heads, rows, 1e-6f, s);
-            (void) md::gdn_a10_state_out_h_ro_tree16_compact_raw(
-                1, lb.qg->as(), lb.qkv->as(), lb.al->as(), lb.be->as(),
+            (void) md::gdn_a10_state_out_h_ro_tree16_raw(
+                lb.qg->as(), lb.qkv->as(), lb.al->as(), lb.be->as(),
                 lb.state->as(), lb.onorm->as(), d_gated.as(), d_xh.ptr,
                 d_hd.as<uint32_t>(), tree_p, s_dim, v_heads, k_heads, rows, 1e-6f, s, 1u);
         });
@@ -3035,7 +2994,7 @@ void run_bench_adjoint(g::Stream s, std::mt19937& rng) {
                 d_gated.as(), d_xh.ptr, d_hd.as<uint32_t>(), tree_p,
                 s_dim, v_heads, k_heads, rows, 1e-6f, s, 1u);
         });
-        print_row(rows, "base_tree16_p16_b2", base_tree_ms, base_tree_ms);
+        print_row(rows, "base_tree16", base_tree_ms, base_tree_ms);
         print_row(rows, "adjoint_tree16", adj_ms, base_tree_ms);
         std::printf("-----+------------------------+-----------+-----------+--------------+-------------\n");
     }
@@ -3320,112 +3279,6 @@ int main(int argc, char** argv) {
     bad += test_live_ro_seqs_parity_and_graph(s, rng);
     bad += test_tree16_and_pad_head_done_parity(s, rng);
     bad += test_adjoint_tree16_parity(s, rng);
-    // 2-dispatch compact-TGSM Tree16 Stage 2 parity (mode=1/2/3 vs mode=0, incl. B=7 overflow replay!)
-    {
-        int cbad = 0;
-        if (md::parse_gdn_a10_tree16_compact_str(nullptr) != 0 || md::parse_gdn_a10_tree16_compact_str("") != 0 ||
-            md::parse_gdn_a10_tree16_compact_str("0") != 0 || md::parse_gdn_a10_tree16_compact_str("1") != 1 ||
-            md::parse_gdn_a10_tree16_compact_str("2") != 2 || md::parse_gdn_a10_tree16_compact_str("3") != 3 ||
-            md::parse_gdn_a10_tree16_compact_str("4") != 0 || md::parse_gdn_a10_tree16_compact_str("on") != 0) {
-            std::printf("FAIL parse_gdn_a10_tree16_compact_str\n");
-            ++cbad;
-        }
-        p::metal_gdn_a10_set_tree16_compact_override(1);
-        if (p::metal_gdn_a10_tree16_compact_mode() != 1) ++cbad;
-        p::metal_gdn_a10_set_tree16_compact_override(4);
-        if (p::metal_gdn_a10_tree16_compact_mode() != 0) ++cbad;
-        p::metal_gdn_a10_set_tree16_compact_override(-1);
-
-        constexpr int s_dim = 128, v_heads = 32, k_heads = 16;
-        std::vector<int8_t> bin_p(16, -1);
-        for (int i = 1; i < 15; ++i) bin_p[size_t(i)] = int8_t((i - 1) / 2);
-        bin_p[15] = 7;
-        const p::PolyTreeSpec16 b7 = make_test_tree16(bin_p);
-        const p::PolyTreeSpec16 b5 = make_test_tree16({-1, 0, 1, 2, 0, 4, 5, 1, 7, 2, 9, 4, 11, 5, 13, 14});
-        const p::PolyTreeSpec16 b4 = make_test_tree16({-1, 0, 1, 2, 0, 4, 5, 1, 7, 2, 9, 4, 11, 12, 13, 14});
-        const p::PolyTreeSpec16 b3 = make_test_tree16({-1, 0, 1, 2, 3, 4, 5, 0, 7, 8, 9, 10, 11, 2, 13, 8});
-        const p::PolyTreeSpec16 trunc7 = make_test_tree16({-1, 0, 1, 0, 3, 1, 5});
-        p::PolyTreeSpec16 lin16{};
-        p::fill_linear_poly_tree16(&lin16, 16);
-
-        struct CmpCase { const char* name; int rows; p::PolyTreeSpec16 tree; uint32_t hd_stride; };
-        const CmpCase cases[] = {
-            {"linear_16",        16, lin16,  1u},
-            {"tree16_b3",        16, b3,     1u},
-            {"tree16_b4",        16, b4,     1u},
-            {"asymmetric_b5",    16, b5,     1u},
-            {"full_binary_b7",   16, b7,     1u},
-            {"trunc_n7_r16",     16, trunc7, 1u},
-            {"rows12_b7_s32",    12, b7,    32u},
-        };
-        Buffer d_hd(size_t(v_heads) * 32ULL * sizeof(uint32_t));
-        size_t max_xh_diffs = 0;
-        float max_g_diff = 0.0f;
-        for (const auto& cc : cases) {
-            constexpr uint32_t kCanary = 0xA5A55A5Au;
-            std::vector<uint32_t> hd_init(size_t(v_heads) * size_t(cc.hd_stride), kCanary);
-            for (int h = 0; h < v_heads; ++h) hd_init[size_t(h) * size_t(cc.hd_stride)] = 0u;
-            d_hd.put(hd_init.data(), hd_init.size() * sizeof(uint32_t));
-
-            GdnTestCase tc(v_heads, k_heads, cc.rows, rng);
-            const size_t qkv_elems = size_t(cc.rows) * size_t(tc.conv_dim);
-            const size_t ab_elems = size_t(cc.rows) * size_t(v_heads);
-            const size_t out_elems = size_t(cc.rows) * size_t(tc.d_inner);
-
-            Buffer d_qg(tc.qkv_gate), d_ba(tc.beta_alpha), d_cw(tc.conv_w), d_past(tc.past);
-            Buffer d_dt(tc.dt), d_a(tc.a_vec), d_state(tc.state), d_onorm(tc.o_norm);
-            Buffer d_tree(sizeof(p::PolyTreeSpec16));
-            d_tree.put(&cc.tree, sizeof(p::PolyTreeSpec16));
-            Buffer d_raw(qkv_elems * 4ULL), d_qkv(qkv_elems * 4ULL), d_al(ab_elems * 4ULL), d_be(ab_elems * 4ULL);
-            md::q4_gdn_conv_l2_gates_ro_tree16_launch(d_qg.as(), d_ba.as(), d_cw.as(), d_past.as(),
-                                                      d_raw.as(), d_qkv.as(), d_al.as(), d_be.as(),
-                                                      d_dt.as(), d_a.as(), d_tree.as<p::PolyTreeSpec16>(),
-                                                      s_dim, v_heads, k_heads, cc.rows, tc.eps, s);
-
-            Buffer d_rg(out_elems * 4ULL), d_rxh(out_elems * 2ULL);
-            const bool r_ok = md::gdn_a10_state_out_h_ro_tree16_raw(
-                d_qg.as(), d_qkv.as(), d_al.as(), d_be.as(), d_state.as(), d_onorm.as(),
-                d_rg.as(), d_rxh.ptr, d_hd.as<uint32_t>(), d_tree.as<p::PolyTreeSpec16>(),
-                s_dim, v_heads, k_heads, cc.rows, tc.eps, s, cc.hd_stride);
-            ck(g::stream_synchronize(s));
-            const bool ref_hd_ok = (cc.hd_stride == 1u)
-                                       ? check_head_done_zero(d_hd, v_heads, cc.name)
-                                       : check_head_done_padded_canary(d_hd, v_heads, cc.hd_stride, kCanary, cc.name);
-            if (!r_ok || !ref_hd_ok) { ++cbad; continue; }
-            const auto ref_g = d_rg.read(out_elems);
-            const auto ref_xh = d_rxh.read<uint16_t>(out_elems);
-
-            Buffer d_cg(out_elems * 4ULL), d_cxh(out_elems * 2ULL);
-            for (int mode : {1, 2, 3}) {
-                ck(g::memset_async(d_cg.ptr, 0x7F, out_elems * 4ULL, s));
-                ck(g::memset_async(d_cxh.ptr, 0x7F, out_elems * 2ULL, s));
-                const bool ok = md::gdn_a10_state_out_h_ro_tree16_compact_raw(
-                    mode, d_qg.as(), d_qkv.as(), d_al.as(), d_be.as(), d_state.as(), d_onorm.as(),
-                    d_cg.as(), d_cxh.ptr, d_hd.as<uint32_t>(), d_tree.as<p::PolyTreeSpec16>(),
-                    s_dim, v_heads, k_heads, cc.rows, tc.eps, s, cc.hd_stride);
-                ck(g::stream_synchronize(s));
-                const bool hd_ok = (cc.hd_stride == 1u)
-                                       ? check_head_done_zero(d_hd, v_heads, cc.name)
-                                       : check_head_done_padded_canary(d_hd, v_heads, cc.hd_stride, kCanary, cc.name);
-                if (!ok || !hd_ok) { ++cbad; continue; }
-                const auto sg = check_f32(d_cg.read(out_elems), ref_g, 1e-6f);
-                const auto sx = check_f16(d_cxh.read<uint16_t>(out_elems), ref_xh);
-                max_g_diff = std::max(max_g_diff, sg.max_abs);
-                max_xh_diffs = std::max(max_xh_diffs, sx.bit_diffs);
-                if (!sg.ok || !sx.ok) {
-                    std::printf("FAIL tree16_compact(%s, mode=%d, b=%u): g_abs=%g xh_rel=%g xh_ulp=%d diffs=%zu\n",
-                                cc.name, mode, unsigned(cc.tree.max_branch_slot),
-                                sg.max_abs, sx.rel_err, sx.max_ulp, sx.bit_diffs);
-                    ++cbad;
-                }
-            }
-        }
-        if (cbad == 0) {
-            std::printf("PASS poly_a10_gdn_state_out_h_ro_tree16_compact live parity (mode=1/2/3, B=0/3/4/5/7 overflow replay, trunc_n7_r16, rows12_s32 canary, linear, max_g_abs=%g, max_xh_diffs=%zu, head_done==0)\n",
-                        max_g_diff, max_xh_diffs);
-        }
-        bad += cbad;
-    }
 
     if (is_a10) {
         p::metal_dense_a10_set_override(1);
