@@ -1705,6 +1705,255 @@ void test_stage_lend_decode_policy() {
     }
 }
 
+void test_effective_dxgi_usage_with_claimed() {
+    // 1. Direct helper behavior: lagging driver, faster-updated driver, zero claimed, and uint64_t overflow.
+    CHECK(effective_dxgi_usage_with_claimed(3978 * MiB, 3978 * MiB, 0) == 3978 * MiB);
+    CHECK(effective_dxgi_usage_with_claimed(4020 * MiB, 3978 * MiB, 0) == 4020 * MiB);
+    CHECK(effective_dxgi_usage_with_claimed(3978 * MiB, 3978 * MiB, 512 * MiB) == 4490 * MiB);
+    CHECK(effective_dxgi_usage_with_claimed(3900 * MiB, 3978 * MiB, 256 * MiB) == 4234 * MiB);
+    CHECK(effective_dxgi_usage_with_claimed(4334 * MiB, 3978 * MiB, 256 * MiB) == 4334 * MiB);
+
+    const uint64_t umax = std::numeric_limits<uint64_t>::max();
+    CHECK(effective_dxgi_usage_with_claimed(0, umax - 10, 100) == umax);
+    CHECK(effective_dxgi_usage_with_claimed(0, 100, umax - 50) == umax);
+    CHECK(effective_dxgi_usage_with_claimed(umax, 100, 200) == umax);
+
+    // 2. Multi-step claim simulation matching RTX 5060 Laptop 8 GB WDDM 591.91 overshoot:
+    //    dxgi_budget = 6256 MiB, initial usage = 3978 MiB, cuda_free = 3231 MiB.
+    //    Covers both startup effective margin (848 MiB = 768 + 80) and post-warmup margin (768 MiB, where
+    //    captured graphs are already included in dxgi_usage).
+    constexpr uint64_t kBudget = 6256 * MiB;
+    constexpr uint64_t kBaseUsage = 3978 * MiB;
+    constexpr uint64_t kInitialCudaFree = 3231 * MiB;
+    constexpr uint64_t kPage = 2 * MiB;
+    constexpr uint64_t kStep = 256 * MiB;
+
+    auto simulate_claim = [&](bool use_guard, bool ignore_dxgi, uint64_t margin, uint64_t initial_pool,
+                              uint64_t limit_pool, auto budget_fn, auto usage_fn, auto alloc_cap_fn) -> uint64_t {
+        uint64_t claimed = 0;
+        uint64_t cuda_free = kInitialCudaFree;
+        uint64_t base_usage = kBaseUsage;
+        uint64_t prev_eff_usage = kBaseUsage;
+        for (int iter = 0; iter < 64; ++iter) {
+            const uint64_t budget = budget_fn(iter, claimed);
+            const uint64_t queried = usage_fn(iter, claimed);
+            if (claimed == 0) base_usage = queried;
+            const uint64_t eff_usage =
+                use_guard ? effective_dxgi_usage_with_claimed(queried, base_usage, claimed) : queried;
+            if (use_guard) CHECK(eff_usage >= prev_eff_usage);
+            prev_eff_usage = eff_usage;
+
+            VpoolClaimStepInput in{};
+            in.ignore_dxgi_budget = ignore_dxgi;
+            in.dxgi_valid = true;
+            in.dxgi_budget_bytes = budget;
+            in.dxgi_usage_bytes = eff_usage;
+            in.cuda_free_bytes = cuda_free;
+            in.margin_bytes = margin;
+            in.page_bytes = kPage;
+            in.step_bytes = kStep;
+            in.current_pool_bytes = initial_pool + claimed;
+            in.limit_bytes = limit_pool;
+            const uint64_t room = compute_vpool_claim_step(in);
+            if (room < kPage) break;
+            const uint64_t aligned_room = (room / kPage) * kPage;
+            const uint64_t got = std::min(aligned_room, alloc_cap_fn(iter, aligned_room));
+            claimed += got;
+            cuda_free -= got;
+            if (got + kPage <= room) break;  // mirrors Engine::vpool_claim_to_budget()
+        }
+        CHECK(cuda_free >= margin);
+        CHECK(initial_pool + claimed <= limit_pool);
+        return claimed;
+    };
+    const auto const_budget = [](int, uint64_t) { return kBudget; };
+    const auto frozen_usage = [](int, uint64_t) { return kBaseUsage; };
+    const auto full_alloc = [](int, uint64_t r) { return r; };
+
+    // Startup margin (848 MiB): unguarded hits cuda_free floor (2382 MiB); guarded stops at 1430 MiB.
+    CHECK(simulate_claim(false, false, 848 * MiB, 0, 16384 * MiB, const_budget, frozen_usage, full_alloc) ==
+          2382 * MiB);
+    const uint64_t guarded_848 =
+        simulate_claim(true, false, 848 * MiB, 0, 16384 * MiB, const_budget, frozen_usage, full_alloc);
+    CHECK(guarded_848 == 1430 * MiB);
+    CHECK(kBaseUsage + guarded_848 <= kBudget - 848 * MiB);
+
+    // Post-warmup margin (768 MiB): unguarded hits 2462 MiB; guarded stops at 1510 MiB.
+    CHECK(simulate_claim(false, false, 768 * MiB, 0, 16384 * MiB, const_budget, frozen_usage, full_alloc) ==
+          2462 * MiB);
+    const uint64_t guarded_768 =
+        simulate_claim(true, false, 768 * MiB, 0, 16384 * MiB, const_budget, frozen_usage, full_alloc);
+    CHECK(guarded_768 == 1510 * MiB);
+    CHECK(kBaseUsage + guarded_768 <= kBudget - 768 * MiB);
+
+    // Physical mode (--vram-physical) ignores DXGI budget and remains unchanged.
+    CHECK(simulate_claim(true, true, 848 * MiB, 0, 16384 * MiB, const_budget, frozen_usage, full_alloc) ==
+          2382 * MiB);
+
+    // 3. Partial DXGI lag (driver reports only 50% of claimed bytes per step).
+    const auto half_lag_usage = [](int, uint64_t claimed) { return kBaseUsage + claimed / 2; };
+    CHECK(simulate_claim(false, false, 768 * MiB, 0, 16384 * MiB, const_budget, half_lag_usage, full_alloc) ==
+          2462 * MiB);
+    const uint64_t guarded_half =
+        simulate_claim(true, false, 768 * MiB, 0, 16384 * MiB, const_budget, half_lag_usage, full_alloc);
+    CHECK(guarded_half == 1510 * MiB);
+    CHECK(kBaseUsage + guarded_half <= kBudget - 768 * MiB);
+
+    // 4. Mid-loop queried_usage drop after claimed > 0 clamps monotonically to base + claimed.
+    const auto drop_usage = [](int iter, uint64_t) { return iter == 0 ? kBaseUsage : kBaseUsage - 500 * MiB; };
+    const uint64_t guarded_drop_usage =
+        simulate_claim(true, false, 768 * MiB, 0, 16384 * MiB, const_budget, drop_usage, full_alloc);
+    CHECK(guarded_drop_usage == 1510 * MiB);
+    CHECK(kBaseUsage + guarded_drop_usage <= kBudget - 768 * MiB);
+
+    // 5. Mid-loop dxgi_budget drop stops strictly once eff_usage + margin + page > new_budget.
+    const auto drop_budget = [](int iter, uint64_t) { return iter < 2 ? kBudget : 5500 * MiB; };
+    const uint64_t guarded_drop_budget =
+        simulate_claim(true, false, 768 * MiB, 0, 16384 * MiB, drop_budget, frozen_usage, full_alloc);
+    CHECK(guarded_drop_budget == 754 * MiB);
+    CHECK(kBaseUsage + guarded_drop_budget <= 5500 * MiB - 768 * MiB);
+
+    // 6. Partial cuMemCreate failure (got_bytes < room) exits cleanly on the failed step and preserves margin.
+    const auto partial_alloc = [](int iter, uint64_t r) { return iter == 0 ? 128 * MiB : r; };
+    const uint64_t guarded_partial =
+        simulate_claim(true, false, 768 * MiB, 0, 16384 * MiB, const_budget, frozen_usage, partial_alloc);
+    CHECK(guarded_partial == 128 * MiB);
+    CHECK(kBaseUsage + guarded_partial <= kBudget - 768 * MiB);
+
+    // 7. Non-zero initial current_pool_bytes (matching resize_card_cache() limit_pool = vpool_bytes() + add_cap).
+    const uint64_t init_pool = 2048 * MiB;
+    CHECK(simulate_claim(true, false, 768 * MiB, init_pool, init_pool + 1000 * MiB, const_budget, frozen_usage,
+                         full_alloc) == 1000 * MiB);
+    const uint64_t dxgi_capped_nonzero =
+        simulate_claim(true, false, 768 * MiB, init_pool, init_pool + 2000 * MiB, const_budget, frozen_usage,
+                       full_alloc);
+    CHECK(dxgi_capped_nonzero == 1510 * MiB);
+    CHECK(kBaseUsage + dxgi_capped_nonzero <= kBudget - 768 * MiB);
+}
+
+void test_effective_cuda_free_with_claimed() {
+    // 1. Direct helper behavior: frozen cudaMemGetInfo, accurate driver update, external drop, underflow, UINT64_MAX.
+    CHECK(effective_cuda_free_with_claimed(3179 * MiB, 3179 * MiB, 0) == 3179 * MiB);
+    CHECK(effective_cuda_free_with_claimed(3179 * MiB, 3179 * MiB, 256 * MiB) == 2923 * MiB);
+    CHECK(effective_cuda_free_with_claimed(3179 * MiB, 3179 * MiB, 512 * MiB) == 2667 * MiB);
+    CHECK(effective_cuda_free_with_claimed(2923 * MiB, 3179 * MiB, 256 * MiB) == 2923 * MiB);
+    CHECK(effective_cuda_free_with_claimed(2500 * MiB, 3179 * MiB, 256 * MiB) == 2500 * MiB);
+    CHECK(effective_cuda_free_with_claimed(3179 * MiB, 3179 * MiB, 4000 * MiB) == 0);
+    CHECK(effective_cuda_free_with_claimed(100, std::numeric_limits<uint64_t>::max(), 0) == 100);
+    CHECK(effective_cuda_free_with_claimed(100, 50, std::numeric_limits<uint64_t>::max()) == 0);
+
+    // 2. 10-step RTX 5060 Laptop 8 GB WDDM 591.91 DIAG_CLAIM replay:
+    //    cudaMemGetInfo stays frozen at 3179 MiB across all 10 cuMemCreate() steps while DXGI usage advances
+    //    from 3952 MiB. Even if DXGI budget is high (8000 MiB), effective_cuda_free_with_claimed() stops cleanly
+    //    at 2410 MiB (leaving 769 >= 768 MiB margin) instead of overshooting physical free VRAM.
+    constexpr uint64_t kBaseFree = 3179 * MiB;
+    constexpr uint64_t kBaseUsage = 3952 * MiB;
+    constexpr uint64_t kMargin = 768 * MiB;
+    constexpr uint64_t kPage = 2 * MiB;
+    constexpr uint64_t kStep = 256 * MiB;
+    uint64_t claimed = 0;
+    uint64_t prev_eff_free = kBaseFree;
+    int steps = 0;
+    for (; steps < 32; ++steps) {
+        const uint64_t eff_free = effective_cuda_free_with_claimed(kBaseFree, kBaseFree, claimed);
+        CHECK(eff_free <= prev_eff_free);
+        prev_eff_free = eff_free;
+
+        VpoolClaimStepInput in{};
+        in.dxgi_valid = true;
+        in.dxgi_budget_bytes = 8000 * MiB;
+        in.dxgi_usage_bytes = kBaseUsage + claimed;
+        in.cuda_free_bytes = eff_free;
+        in.margin_bytes = kMargin;
+        in.page_bytes = kPage;
+        in.step_bytes = kStep;
+        in.current_pool_bytes = claimed;
+        in.limit_bytes = 16384 * MiB;
+        const uint64_t room = compute_vpool_claim_step(in);
+        if (room < kPage) break;
+        claimed += (room / kPage) * kPage;
+    }
+    CHECK(steps == 10);
+    CHECK(claimed == 2410 * MiB);
+    CHECK(kBaseFree - claimed == 769 * MiB);
+    CHECK(kBaseFree - claimed >= kMargin);
+}
+
+void test_vpool_wddm_cliff_cap_record_and_clear() {
+    // Replays RTX 5060 Laptop 8 GB c2_1214_rel_1ghog snap-collapse:
+    // raw DXGI budget snapped 7131 -> 6256 MiB when usage crossed 6362 MiB during VRAM 768 claim.
+    uint64_t cliff_cap = 0;
+    uint64_t cliff_peak_b = 0;
+    record_wddm_cliff_cap(cliff_cap, cliff_peak_b, 6256 * MiB, 7131 * MiB);
+    CHECK(cliff_cap == 6256 * MiB);
+    CHECK(cliff_peak_b == 7131 * MiB);
+    CHECK(!should_clear_wddm_cliff_cap(true, 7131 * MiB, cliff_cap, cliff_peak_b));
+
+    auto run_claim = [&](uint64_t raw_budget, uint64_t active_cap) -> uint64_t {
+        constexpr uint64_t kBaseUsage = 3952 * MiB;
+        constexpr uint64_t kBaseFree = 3179 * MiB;
+        constexpr uint64_t kMargin = 768 * MiB;
+        constexpr uint64_t kPage = 2 * MiB;
+        constexpr uint64_t kStep = 256 * MiB;
+        const uint64_t eff_budget = (active_cap > 0) ? std::min(raw_budget, active_cap) : raw_budget;
+        uint64_t claimed = 0;
+        for (int iter = 0; iter < 32; ++iter) {
+            VpoolClaimStepInput in{};
+            in.dxgi_valid = true;
+            in.dxgi_budget_bytes = eff_budget;
+            in.dxgi_usage_bytes = effective_dxgi_usage_with_claimed(kBaseUsage + claimed, kBaseUsage, claimed);
+            in.cuda_free_bytes = effective_cuda_free_with_claimed(kBaseFree, kBaseFree, claimed);
+            in.margin_bytes = kMargin;
+            in.page_bytes = kPage;
+            in.step_bytes = kStep;
+            in.current_pool_bytes = claimed;
+            in.limit_bytes = 16384 * MiB;
+            const uint64_t room = compute_vpool_claim_step(in);
+            if (room < kPage) break;
+            claimed += (room / kPage) * kPage;
+        }
+        return claimed;
+    };
+
+    // Unclamped raw budget (7131 MiB) claims 2410 MiB (usage 6362 MiB > 6256 MiB cliff!).
+    CHECK(run_claim(7131 * MiB, 0) == 2410 * MiB);
+    // Clamped by learned cliff cap (6256 MiB) stops at 1536 MiB (usage 5488 <= 6256 - 768).
+    const uint64_t capped_claimed = run_claim(7131 * MiB, cliff_cap);
+    CHECK(capped_claimed == 1536 * MiB);
+    CHECK(3952 * MiB + capped_claimed <= 6256 * MiB - 768 * MiB);
+
+    // Clears cleanly once raw DXGI budget rebounds to >= 7131 + 256 = 7387 MiB.
+    CHECK(should_clear_wddm_cliff_cap(true, 7400 * MiB, cliff_cap, cliff_peak_b));
+
+    // Snap predicate catches both usage > snapped_budget and usage <= snapped_budget < usage + margin.
+    CHECK(should_record_vpool_wddm_cliff_cap(7131 * MiB, 6256 * MiB, 6362 * MiB, 768 * MiB));
+    CHECK(should_record_vpool_wddm_cliff_cap(7131 * MiB, 6256 * MiB, 6100 * MiB, 768 * MiB));
+    CHECK(!should_record_vpool_wddm_cliff_cap(7131 * MiB, 6256 * MiB, 5400 * MiB, 768 * MiB));
+    CHECK(!should_record_vpool_wddm_cliff_cap(7131 * MiB, 7000 * MiB, 6362 * MiB, 768 * MiB));
+    CHECK(!should_record_vpool_wddm_cliff_cap(0, 6256 * MiB, 6362 * MiB, 768 * MiB));
+    CHECK(!should_record_vpool_wddm_cliff_cap(7131 * MiB, 0, 6362 * MiB, 768 * MiB));
+    CHECK(should_record_vpool_wddm_cliff_cap(std::numeric_limits<uint64_t>::max(),
+                                             std::numeric_limits<uint64_t>::max() - (300 * MiB),
+                                             std::numeric_limits<uint64_t>::max() - 10, 768 * MiB));
+
+    // Anti-clobber: a second claim call observing already-snapped 6256 MiB preserves pre-snap peak 7131 MiB.
+    uint64_t claim_budget_b = 0;
+    claim_budget_b = std::max<uint64_t>(claim_budget_b, 7131 * MiB);
+    claim_budget_b = std::max<uint64_t>(claim_budget_b, 6256 * MiB);
+    CHECK(claim_budget_b == 7131 * MiB);
+
+    // Settle window: early non-shrink polls (< 2000 ms) preserve wddm_claim_budget_b_ for delayed WDDM snaps;
+    // once elapsed >= settle_ms (or unarmed), healthy polls clear it.
+    CHECK(!should_clear_wddm_claim_budget(1000, 1000));
+    CHECK(!should_clear_wddm_claim_budget(2999, 1000));
+    CHECK(should_clear_wddm_claim_budget(3000, 1000));
+    CHECK(should_clear_wddm_claim_budget(5000, 1000));
+    CHECK(!should_clear_wddm_claim_budget(900, 1000));
+    CHECK(should_clear_wddm_claim_budget(1000, 0));
+    CHECK(should_clear_wddm_claim_budget(1000, -1));
+    CHECK(should_clear_wddm_claim_budget(1000, 1000, 0));
+}
+
 }  // namespace
 
 int main() {
@@ -1740,6 +1989,9 @@ int main() {
     test_wddm_cliff_step_and_recovery_818_849();
     test_wddm_prefill_kick_policy_904();
     test_stage_lend_decode_policy();
+    test_effective_dxgi_usage_with_claimed();
+    test_effective_cuda_free_with_claimed();
+    test_vpool_wddm_cliff_cap_record_and_clear();
     if (failed) {
         std::fprintf(stderr, "poly_vram_budget_test: %d failed\n", failed);
         return 1;

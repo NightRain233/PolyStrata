@@ -96,6 +96,7 @@ struct PhaseSpan {
     uint64_t flops = 0;
     uint64_t seq_id = 0;
     int32_t async_end_slot = -1;
+    int32_t gpu_ev_handle = -1;
     bool gpu_timed = false;
 };
 
@@ -120,6 +121,8 @@ struct PhaseBucketStats {
 struct PhaseProfTotals {
     uint64_t spans = 0;
     uint64_t overflow_spans = 0;
+    uint64_t gpu_timed_spans = 0;
+    uint64_t host_wall_spans = 0;
     int64_t tokens = 0;
     double wall_union_ms = 0.0;
     double raw_sum_ms = 0.0;
@@ -137,7 +140,50 @@ struct PhaseProfReport {
     PhaseProfTotals totals{};
     std::array<PhaseBucketStats, static_cast<size_t>(ProfQueue::Count)> queues{};
     std::array<PhaseBucketStats, static_cast<size_t>(ProfPhase::Count)> phases{};
+    uint64_t gpu_timed_spans = 0;
+    uint64_t host_wall_spans = 0;
 };
+
+struct PhaseGpuEventHooks {
+    int32_t (*begin_fn)(void* stream) noexcept = nullptr;
+    void (*end_fn)(void* stream, int32_t handle) noexcept = nullptr;
+    bool (*resolve_fn)(int32_t handle, int64_t& start_ns, int64_t& end_ns, bool sync) noexcept = nullptr;
+    void (*reset_fn)() noexcept = nullptr;
+    const char* timing_mode = "host_wall";
+};
+
+inline std::mutex& phase_prof_gpu_hooks_mu() noexcept {
+    static std::mutex mu;
+    return mu;
+}
+
+inline PhaseGpuEventHooks& phase_prof_gpu_hooks_storage() noexcept {
+    static PhaseGpuEventHooks h{};
+    return h;
+}
+
+inline std::atomic<bool>& phase_prof_has_gpu_hooks_flag() noexcept {
+    static std::atomic<bool> flag{false};
+    return flag;
+}
+
+inline void phase_prof_register_gpu_event_hooks(const PhaseGpuEventHooks& hooks) noexcept {
+    std::lock_guard<std::mutex> lk(phase_prof_gpu_hooks_mu());
+    phase_prof_gpu_hooks_storage() = hooks;
+    const bool valid = (hooks.begin_fn != nullptr && hooks.end_fn != nullptr && hooks.resolve_fn != nullptr);
+    phase_prof_has_gpu_hooks_flag().store(valid, std::memory_order_release);
+}
+
+inline PhaseGpuEventHooks phase_prof_get_gpu_event_hooks() noexcept {
+    if (!phase_prof_has_gpu_hooks_flag().load(std::memory_order_acquire)) return {};
+    std::lock_guard<std::mutex> lk(phase_prof_gpu_hooks_mu());
+    return phase_prof_gpu_hooks_storage();
+}
+
+inline const char* phase_prof_gpu_timing_mode() noexcept {
+    const PhaseGpuEventHooks h = phase_prof_get_gpu_event_hooks();
+    return (h.timing_mode && *h.timing_mode) ? h.timing_mode : "host_wall";
+}
 
 namespace phase_prof_detail {
 
@@ -382,41 +428,54 @@ public:
     }
 
     PhaseProfReport finalize() const {
+        const PhaseGpuEventHooks gpu_hooks = phase_prof_get_gpu_event_hooks();
         std::lock_guard<std::mutex> lk(mu_);
-        return finalize_locked();
+        return finalize_locked(gpu_hooks);
     }
 
     /// Atomically finalize the current spans into `out` and reset span accumulators.
     /// Returns false if no spans were recorded since startup or the last flush.
     /// Preserves live graph_work_ entries so overlapping Engine instances do not clobber each other.
     bool finalize_and_reset(PhaseProfReport& out) {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (spans_.empty() && overflow_spans_ == 0) return false;
-        out = finalize_locked();
-        spans_.clear();
-        overflow_spans_ = 0;
-        overflow_wall_ns_ = 0;
-        overflow_queues_.fill({});
-        overflow_phases_.fill({});
-        if (pending_async_ends_.load(std::memory_order_acquire) == 0) {
-            async_end_slots_.clear();
+        const PhaseGpuEventHooks gpu_hooks = phase_prof_get_gpu_event_hooks();
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (spans_.empty() && overflow_spans_ == 0) return false;
+            out = finalize_locked(gpu_hooks);
+            spans_.clear();
+            overflow_spans_ = 0;
+            overflow_wall_ns_ = 0;
+            overflow_queues_.fill({});
+            overflow_phases_.fill({});
+            if (pending_async_ends_.load(std::memory_order_acquire) == 0) {
+                async_end_slots_.clear();
+            }
+            total_spans_.store(0, std::memory_order_relaxed);
         }
-        total_spans_.store(0, std::memory_order_relaxed);
+        if (gpu_hooks.reset_fn != nullptr) {
+            gpu_hooks.reset_fn();
+        }
         return true;
     }
 
     void reset() {
-        std::lock_guard<std::mutex> lk(mu_);
-        spans_.clear();
-        overflow_spans_ = 0;
-        overflow_wall_ns_ = 0;
-        overflow_queues_.fill({});
-        overflow_phases_.fill({});
-        if (pending_async_ends_.load(std::memory_order_acquire) == 0) {
-            async_end_slots_.clear();
+        const PhaseGpuEventHooks gpu_hooks = phase_prof_get_gpu_event_hooks();
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            spans_.clear();
+            overflow_spans_ = 0;
+            overflow_wall_ns_ = 0;
+            overflow_queues_.fill({});
+            overflow_phases_.fill({});
+            if (pending_async_ends_.load(std::memory_order_acquire) == 0) {
+                async_end_slots_.clear();
+            }
+            graph_work_.clear();
+            total_spans_.store(0, std::memory_order_relaxed);
         }
-        graph_work_.clear();
-        total_spans_.store(0, std::memory_order_relaxed);
+        if (gpu_hooks.reset_fn != nullptr) {
+            gpu_hooks.reset_fn();
+        }
     }
 
     bool has_spans() const noexcept {
@@ -461,16 +520,34 @@ public:
     }
 
 private:
-    PhaseProfReport finalize_locked() const {
+    PhaseProfReport finalize_locked(const PhaseGpuEventHooks& gpu_hooks) const {
         PhaseProfReport rep{};
         constexpr size_t kNumQ = static_cast<size_t>(ProfQueue::Count);
         constexpr size_t kNumP = static_cast<size_t>(ProfPhase::Count);
 
-        // Pass 1: resolve deferred async GPU-completion timestamps into a working copy.
+        // Pass 1: resolve GPU-event spans or deferred async GPU-completion timestamps into a working copy.
+        // Note: long runs exceeding the backend event pool cap fall back to host_wall (or can be flushed
+        // in batches via finalize_and_reset() to keep spans within the pool).
         std::vector<PhaseSpan> resolved = spans_;
-        for (auto& s : resolved) {
-            if (s.async_end_slot >= 0 &&
-                static_cast<size_t>(s.async_end_slot) < async_end_slots_.size()) {
+        std::vector<uint8_t> is_gpu_ev_domain(resolved.size(), 0);
+        for (size_t i = 0; i < resolved.size(); ++i) {
+            auto& s = resolved[i];
+            if (s.gpu_ev_handle >= 0 && gpu_hooks.resolve_fn != nullptr) {
+                int64_t g_start_ns = 0;
+                int64_t g_end_ns = 0;
+                if (gpu_hooks.resolve_fn(s.gpu_ev_handle, g_start_ns, g_end_ns, /*sync=*/true) &&
+                    g_end_ns >= g_start_ns) {
+                    s.start_ns = g_start_ns;
+                    s.end_ns = g_end_ns;
+                    s.gpu_timed = true;
+                    is_gpu_ev_domain[i] = 1;
+                    ++rep.gpu_timed_spans;
+                } else {
+                    s.gpu_timed = false;
+                    ++rep.host_wall_spans;
+                }
+            } else if (s.async_end_slot >= 0 &&
+                       static_cast<size_t>(s.async_end_slot) < async_end_slots_.size()) {
                 const int64_t stamped = async_end_slots_[static_cast<size_t>(s.async_end_slot)]
                                             .stamped_ns.load(std::memory_order_acquire);
                 if (stamped > s.start_ns) {
@@ -479,12 +556,17 @@ private:
                 } else {
                     s.gpu_timed = false;
                 }
+                ++rep.host_wall_spans;
+            } else {
+                ++rep.host_wall_spans;
             }
         }
+        rep.host_wall_spans += overflow_spans_;
 
         // Pass 2: clamp subsequent Main-queue spans against the running Main GPU completion
-        // frontier (ordered by seq_id) so an async Prefill's GPU execution time is never stolen
-        // by a following Main-stream sync such as save_state() or eval().
+        // frontier (ordered by seq_id) within the same clock domain (steady_clock vs GPU event clock)
+        // so an async Prefill's GPU execution time is never stolen by a following Main-stream sync
+        // and fallback host_wall spans never clobber anchor-relative GPU event spans.
         std::vector<size_t> main_order;
         main_order.reserve(resolved.size());
         for (size_t i = 0; i < resolved.size(); ++i) {
@@ -495,37 +577,48 @@ private:
         std::stable_sort(main_order.begin(), main_order.end(), [&](size_t a, size_t b) {
             return resolved[a].seq_id < resolved[b].seq_id;
         });
-        int64_t main_gpu_frontier_ns = 0;
-        bool has_main_frontier = false;
+        int64_t main_frontier_ns[2] = {0, 0};
+        bool has_main_frontier[2] = {false, false};
         for (size_t idx : main_order) {
             PhaseSpan& s = resolved[idx];
-            if (has_main_frontier && s.start_ns < main_gpu_frontier_ns) {
-                s.start_ns = std::min(s.end_ns, main_gpu_frontier_ns);
+            const size_t dom = is_gpu_ev_domain[idx] ? 1u : 0u;
+            if (has_main_frontier[dom] && s.start_ns < main_frontier_ns[dom]) {
+                s.start_ns = std::min(s.end_ns, main_frontier_ns[dom]);
             }
             if (s.end_ns < s.start_ns) s.end_ns = s.start_ns;
-            if (!has_main_frontier || s.end_ns > main_gpu_frontier_ns) {
-                main_gpu_frontier_ns = s.end_ns;
-                has_main_frontier = true;
+            if (!has_main_frontier[dom] || s.end_ns > main_frontier_ns[dom]) {
+                main_frontier_ns[dom] = s.end_ns;
+                has_main_frontier[dom] = true;
             }
         }
 
-        std::vector<phase_prof_detail::TimeInterval> main_ivs;
-        std::vector<phase_prof_detail::TimeInterval> all_ivs;
-        main_ivs.reserve(resolved.size());
-        all_ivs.reserve(resolved.size());
+        std::vector<phase_prof_detail::TimeInterval> main_ivs[2];
+        std::vector<phase_prof_detail::TimeInterval> all_ivs[2];
+        main_ivs[0].reserve(resolved.size());
+        all_ivs[0].reserve(resolved.size());
 
-        for (const auto& s : resolved) {
+        for (size_t i = 0; i < resolved.size(); ++i) {
+            const auto& s = resolved[i];
             if (s.end_ns > s.start_ns) {
-                all_ivs.push_back({s.start_ns, s.end_ns});
+                const size_t dom = is_gpu_ev_domain[i] ? 1u : 0u;
+                all_ivs[dom].push_back({s.start_ns, s.end_ns});
                 if (s.queue == ProfQueue::Main) {
-                    main_ivs.push_back({s.start_ns, s.end_ns});
+                    main_ivs[dom].push_back({s.start_ns, s.end_ns});
                 }
             }
         }
 
-        const auto merged_main = phase_prof_detail::merge_intervals(std::move(main_ivs));
-        const auto merged_all = phase_prof_detail::merge_intervals(std::move(all_ivs));
-        const int64_t wall_union_ns = phase_prof_detail::interval_total_ns(merged_all) + overflow_wall_ns_;
+        const std::vector<phase_prof_detail::TimeInterval> merged_main[2] = {
+            phase_prof_detail::merge_intervals(std::move(main_ivs[0])),
+            phase_prof_detail::merge_intervals(std::move(main_ivs[1])),
+        };
+        const std::vector<phase_prof_detail::TimeInterval> merged_all[2] = {
+            phase_prof_detail::merge_intervals(std::move(all_ivs[0])),
+            phase_prof_detail::merge_intervals(std::move(all_ivs[1])),
+        };
+        const int64_t wall_union_ns = phase_prof_detail::interval_total_ns(merged_all[0]) +
+                                      phase_prof_detail::interval_total_ns(merged_all[1]) +
+                                      overflow_wall_ns_;
 
         struct BucketNs {
             uint64_t spans = 0;
@@ -540,12 +633,15 @@ private:
             uint64_t bytes = 0;
             uint64_t flops = 0;
             bool has_gpu_timing = false;
+            bool has_gpu_ev = false;
+            bool has_host_dom = false;
         };
 
         std::array<BucketNs, kNumQ> q_acc{};
         std::array<BucketNs, kNumP> p_acc{};
 
-        auto add_to = [](BucketNs& dst, const PhaseSpan& s, int64_t dur, int64_t exposed, int64_t hidden) {
+        auto add_to = [](BucketNs& dst, const PhaseSpan& s, int64_t dur, int64_t exposed, int64_t hidden,
+                         bool gpu_ev_dom) {
             ++dst.spans;
             dst.tokens += s.tokens;
             dst.raw_ns += dur;
@@ -560,22 +656,30 @@ private:
             if (s.gpu_timed || s.host_syncs > 0) {
                 dst.has_gpu_timing = true;
             }
+            if (gpu_ev_dom) {
+                dst.has_gpu_ev = true;
+            } else {
+                dst.has_host_dom = true;
+            }
         };
 
         int64_t raw_sum_ns = 0;
         int64_t exposed_sum_ns = 0;
         int64_t hidden_sum_ns = 0;
 
-        for (const auto& s : resolved) {
+        for (size_t i = 0; i < resolved.size(); ++i) {
+            const auto& s = resolved[i];
+            const bool gpu_ev_dom = (is_gpu_ev_domain[i] != 0);
             const int64_t dur = std::max<int64_t>(0, s.end_ns - s.start_ns);
             int64_t hidden = 0;
             if (s.queue != ProfQueue::Main && dur > 0) {
-                hidden = phase_prof_detail::interval_overlap_with_merged(merged_main, s.start_ns, s.end_ns);
+                const size_t dom = gpu_ev_dom ? 1u : 0u;
+                hidden = phase_prof_detail::interval_overlap_with_merged(merged_main[dom], s.start_ns, s.end_ns);
                 if (hidden > dur) hidden = dur;
             }
             const int64_t exposed = dur - hidden;
-            add_to(q_acc[static_cast<size_t>(s.queue)], s, dur, exposed, hidden);
-            add_to(p_acc[static_cast<size_t>(s.phase)], s, dur, exposed, hidden);
+            add_to(q_acc[static_cast<size_t>(s.queue)], s, dur, exposed, hidden, gpu_ev_dom);
+            add_to(p_acc[static_cast<size_t>(s.phase)], s, dur, exposed, hidden, gpu_ev_dom);
             raw_sum_ns += dur;
             exposed_sum_ns += exposed;
             hidden_sum_ns += hidden;
@@ -583,6 +687,7 @@ private:
 
         // Fold bounded-storage overflow spans conservatively (exposed = raw, hidden = 0).
         auto fold_ov = [](BucketNs& dst, const phase_prof_detail::OverflowAccum& ov) {
+            if (ov.spans == 0) return;
             dst.spans += ov.spans;
             dst.tokens += ov.tokens;
             dst.raw_ns += ov.raw_ns;
@@ -593,6 +698,7 @@ private:
             dst.host_syncs += ov.host_syncs;
             dst.bytes += ov.bytes;
             dst.flops += ov.flops;
+            dst.has_host_dom = true;
             if (ov.host_syncs > 0) {
                 dst.has_gpu_timing = true;
             }
@@ -624,8 +730,10 @@ private:
             b.flops = src.flops;
             const double sec = static_cast<double>(src.raw_ns) / 1e9;
             // Suppress misleading throughput rates for async CPU-enqueue-only GPU buckets
-            // (dispatches > 0 with neither GPU completion timestamp nor host sync).
-            const bool allow_rates = (src.dispatches == 0) || src.has_gpu_timing;
+            // (dispatches > 0 with neither GPU completion timestamp nor host sync) or for buckets
+            // mixing anchor-relative GPU event spans with steady_clock host_wall spans.
+            const bool mixed_domain = src.has_gpu_ev && src.has_host_dom;
+            const bool allow_rates = !mixed_domain && ((src.dispatches == 0) || src.has_gpu_timing);
             if (sec > 0.0 && allow_rates) {
                 b.gbps = (static_cast<double>(src.bytes) / 1e9) / sec;
                 b.tflops = (static_cast<double>(src.flops) / 1e12) / sec;
@@ -657,6 +765,8 @@ private:
         rep.totals.tokens = ph_pre.tokens + (ph_keep.spans > 0 ? ph_keep.tokens : ph_ver.tokens);
 
         rep.totals.overflow_spans = overflow_spans_;
+        rep.totals.gpu_timed_spans = rep.gpu_timed_spans;
+        rep.totals.host_wall_spans = rep.host_wall_spans;
         rep.totals.wall_union_ms = static_cast<double>(std::min(wall_union_ns, raw_sum_ns)) / 1e6;
         rep.totals.raw_sum_ms = static_cast<double>(raw_sum_ns) / 1e6;
         rep.totals.exposed_sum_ms = static_cast<double>(exposed_sum_ns) / 1e6;
@@ -719,6 +829,8 @@ inline std::string format_phase_prof_json(const PhaseProfReport& r,
         std::snprintf(buf, sizeof(buf),
                       "    \"spans\": %llu,\n"
                       "    \"overflow_spans\": %llu,\n"
+                      "    \"gpu_timed_spans\": %llu,\n"
+                      "    \"host_wall_spans\": %llu,\n"
                       "    \"tokens\": %lld,\n"
                       "    \"wall_union_ms\": %.3f,\n"
                       "    \"raw_sum_ms\": %.3f,\n"
@@ -732,6 +844,8 @@ inline std::string format_phase_prof_json(const PhaseProfReport& r,
                       "    \"flops\": %llu\n",
                       static_cast<unsigned long long>(r.totals.spans),
                       static_cast<unsigned long long>(r.totals.overflow_spans),
+                      static_cast<unsigned long long>(r.totals.gpu_timed_spans),
+                      static_cast<unsigned long long>(r.totals.host_wall_spans),
                       static_cast<long long>(r.totals.tokens),
                       phase_prof_detail::safe_finite(r.totals.wall_union_ms),
                       phase_prof_detail::safe_finite(r.totals.raw_sum_ms),
@@ -787,10 +901,12 @@ inline std::string format_phase_prof_summary(const PhaseProfReport& r,
                   doorbell_disabled ? 1 : 0, graphs_disabled ? 1 : 0);
     out.append(buf);
     std::snprintf(buf, sizeof(buf),
-                  "[STRATA_POLY_PHASE_PROF] spans=%llu (overflow=%llu) tokens=%lld wall_union_ms=%.3f "
+                  "[STRATA_POLY_PHASE_PROF] spans=%llu (overflow=%llu gpu_ev=%llu host_wall=%llu) tokens=%lld wall_union_ms=%.3f "
                   "raw_sum_ms=%.3f exposed_ms=%.3f hidden_ms=%.3f dispatches=%llu cbs=%llu blits=%llu syncs=%llu\n",
                   static_cast<unsigned long long>(r.totals.spans),
                   static_cast<unsigned long long>(r.totals.overflow_spans),
+                  static_cast<unsigned long long>(r.totals.gpu_timed_spans),
+                  static_cast<unsigned long long>(r.totals.host_wall_spans),
                   static_cast<long long>(r.totals.tokens),
                   phase_prof_detail::safe_finite(r.totals.wall_union_ms),
                   phase_prof_detail::safe_finite(r.totals.raw_sum_ms),
@@ -1097,9 +1213,10 @@ private:
 class PhaseProfScope {
 public:
     PhaseProfScope(ProfPhase phase, ProfQueue queue, int64_t tokens,
-                   bool allow = true, uint64_t explicit_bytes = 0, uint64_t explicit_flops = 0) noexcept {
+                   bool allow = true, uint64_t explicit_bytes = 0, uint64_t explicit_flops = 0,
+                   void* stream = nullptr) noexcept {
         if (STRATA_PHASE_PROF_UNLIKELY(allow && phase_prof_enabled())) {
-            begin(phase, queue, tokens, explicit_bytes, explicit_flops);
+            begin(phase, queue, tokens, explicit_bytes, explicit_flops, stream);
         }
     }
 
@@ -1117,8 +1234,31 @@ public:
         if (STRATA_PHASE_PROF_UNLIKELY(active_)) explicit_bytes_ += bytes;
     }
 
+    /// Attach a CUDA/HIP stream to record GPU-event start/end timestamps around this scope.
+    /// No-op when profiler is off, no GPU-event hooks are registered, stream is null, or already attached.
+    void attach_stream(void* stream) noexcept {
+        if (STRATA_PHASE_PROF_UNLIKELY(active_ && stream != nullptr && gpu_ev_handle_ < 0 && async_end_slot_ < 0)) {
+            const PhaseGpuEventHooks gpu_hooks = phase_prof_get_gpu_event_hooks();
+            if (gpu_hooks.begin_fn != nullptr && gpu_hooks.end_fn != nullptr && gpu_hooks.resolve_fn != nullptr) {
+                const int32_t handle = gpu_hooks.begin_fn(stream);
+                if (handle >= 0) {
+                    gpu_ev_handle_ = handle;
+                    gpu_stream_ = stream;
+                }
+            }
+        }
+    }
+
     void cancel() noexcept {
         if (STRATA_PHASE_PROF_UNLIKELY(active_)) {
+            if (gpu_ev_handle_ >= 0) {
+                const PhaseGpuEventHooks gpu_hooks = phase_prof_get_gpu_event_hooks();
+                if (gpu_hooks.end_fn != nullptr) {
+                    gpu_hooks.end_fn(nullptr, gpu_ev_handle_);
+                }
+                gpu_ev_handle_ = -1;
+                gpu_stream_ = nullptr;
+            }
             --phase_prof_tls_scope_depth();
             active_ = false;
         }
@@ -1150,7 +1290,7 @@ public:
 
 private:
     void begin(ProfPhase phase, ProfQueue queue, int64_t tokens,
-               uint64_t explicit_bytes, uint64_t explicit_flops) noexcept {
+               uint64_t explicit_bytes, uint64_t explicit_flops, void* stream) noexcept {
         // Unified per-thread re-entrancy guard across ALL queues: a single host thread cannot
         // execute two concurrent host-wall spans simultaneously. Only independent worker threads
         // (or Stage 3 GPU event spans) record concurrent Aux/Transfer intervals against Main.
@@ -1169,6 +1309,9 @@ private:
         explicit_flops_ = explicit_flops;
         start_ns_ = phase_prof_detail::steady_clock_ns();
         active_ = true;
+        if (stream != nullptr) {
+            attach_stream(stream);
+        }
     }
 
     void end() noexcept {
@@ -1182,6 +1325,18 @@ private:
         span.seq_id = seq_id_;
         span.async_end_slot = async_end_slot_;
         span.gpu_timed = gpu_timed_;
+        if (gpu_ev_handle_ >= 0) {
+            const PhaseGpuEventHooks gpu_hooks = phase_prof_get_gpu_event_hooks();
+            if (async_end_slot_ < 0 && gpu_hooks.end_fn != nullptr) {
+                gpu_hooks.end_fn(gpu_stream_, gpu_ev_handle_);
+                span.gpu_ev_handle = gpu_ev_handle_;
+                // gpu_timed remains false until resolve_fn succeeds in finalize_locked().
+            } else if (gpu_hooks.end_fn != nullptr) {
+                gpu_hooks.end_fn(nullptr, gpu_ev_handle_);
+            }
+            gpu_ev_handle_ = -1;
+            gpu_stream_ = nullptr;
+        }
         if (queue_ == ProfQueue::Main) {
             const PhaseCounterSnap snap1 = phase_prof_snapshot_counters();
             const PhaseWorkAccum work1 = phase_prof_tls_work();
@@ -1211,7 +1366,9 @@ private:
     uint64_t explicit_flops_ = 0;
     PhaseCounterSnap snap0_{};
     PhaseWorkAccum work0_{};
+    void* gpu_stream_ = nullptr;
     int32_t async_end_slot_ = -1;
+    int32_t gpu_ev_handle_ = -1;
     ProfPhase phase_ = ProfPhase::Prefill;
     ProfQueue queue_ = ProfQueue::Main;
     bool gpu_timed_ = false;

@@ -788,6 +788,337 @@ void test_async_prefill_frontier_and_enqueue_rate_guard() {
     }
 }
 
+void test_gpu_event_hooks_and_cross_stream_overlap() {
+    using namespace strata::poly;
+    constexpr int64_t kMs = 1000000LL;
+
+    struct MockSlot {
+        void* stream = nullptr;
+        int64_t start_ns = 0;
+        int64_t end_ns = 0;
+        bool ended = false;
+        bool cancelled = false;
+        bool resolve_ok = true;
+    };
+
+    static std::vector<MockSlot> g_slots;
+    static int g_next_handle = 0;
+    static int g_max_handles = 1000;
+    static bool g_capturing = false;
+    static int g_cancel_calls = 0;
+    static int g_reset_calls = 0;
+    static int g_main_stream = 1;
+    static int g_xfer_stream = 2;
+
+    auto reset_mock = [] {
+        g_slots.clear();
+        g_next_handle = 0;
+        g_max_handles = 1000;
+        g_capturing = false;
+        g_cancel_calls = 0;
+        g_reset_calls = 0;
+    };
+
+    PhaseGpuEventHooks mock_hooks{};
+    mock_hooks.timing_mode = "cuda_event";
+    mock_hooks.begin_fn = +[](void* stream) noexcept -> int32_t {
+        if (!stream || g_capturing || g_next_handle >= g_max_handles) return -1;
+        const int32_t h = static_cast<int32_t>(g_next_handle++);
+        if (static_cast<size_t>(h) >= g_slots.size()) g_slots.resize(static_cast<size_t>(h) + 1);
+        g_slots[static_cast<size_t>(h)] = {stream, 0, 0, false, false, true};
+        return h;
+    };
+    mock_hooks.end_fn = +[](void* stream, int32_t handle) noexcept {
+        if (handle < 0 || static_cast<size_t>(handle) >= g_slots.size()) return;
+        MockSlot& s = g_slots[static_cast<size_t>(handle)];
+        if (!stream) {
+            s.cancelled = true;
+            ++g_cancel_calls;
+            return;
+        }
+        s.ended = true;
+    };
+    mock_hooks.resolve_fn = +[](int32_t handle, int64_t& start_ns, int64_t& end_ns, bool /*sync*/) noexcept -> bool {
+        if (handle < 0 || static_cast<size_t>(handle) >= g_slots.size()) return false;
+        const MockSlot& s = g_slots[static_cast<size_t>(handle)];
+        if (!s.ended || s.cancelled || !s.resolve_ok) return false;
+        start_ns = s.start_ns;
+        end_ns = s.end_ns;
+        return true;
+    };
+    mock_hooks.reset_fn = +[]() noexcept { ++g_reset_calls; };
+
+    const bool prev_en = phase_prof_enabled();
+    const PhaseGpuEventHooks prev_hooks = phase_prof_get_gpu_event_hooks();
+    phase_prof_enabled_flag().store(true, std::memory_order_relaxed);
+    phase_prof_register_gpu_event_hooks(mock_hooks);
+    phase_prof_recorder().reset();
+    reset_mock();
+
+    CHECK(std::string(phase_prof_gpu_timing_mode()) == "cuda_event");
+
+    // 1. Cross-stream GPU overlap: Main [100ms, 150ms] + Transfer [120ms, 180ms]
+    //    -> Transfer raw_ms=60, hidden_ms=30, exposed_ms=30, overlap_pct=50.0%
+    {
+        {
+            PhaseProfScope main_sc(ProfPhase::DecodeVerify, ProfQueue::Main, 4, true, 0, 0, &g_main_stream);
+            phase_prof_add_work(1000000000ULL, 500000000000ULL);
+        }
+        {
+            PhaseProfScope xfer_sc(ProfPhase::AuxOverlap, ProfQueue::Transfer, 0, true, 250000000ULL, 0, &g_xfer_stream);
+        }
+        CHECK(g_next_handle == 2);
+        g_slots[0].start_ns = 100 * kMs;
+        g_slots[0].end_ns = 150 * kMs;
+        g_slots[1].start_ns = 120 * kMs;
+        g_slots[1].end_ns = 180 * kMs;
+
+        PhaseProfReport r{};
+        CHECK(phase_prof_recorder().finalize_and_reset(r));
+        CHECK(g_reset_calls == 1);
+        CHECK(r.gpu_timed_spans == 2);
+        CHECK(r.host_wall_spans == 0);
+        CHECK(r.totals.gpu_timed_spans == 2);
+        CHECK(r.totals.host_wall_spans == 0);
+        const auto& qm = r.queues[static_cast<size_t>(ProfQueue::Main)];
+        const auto& qt = r.queues[static_cast<size_t>(ProfQueue::Transfer)];
+        CHECK(approx(qm.raw_ms, 50.0));
+        CHECK(approx(qm.gbps, 20.0, 1e-3));   // 1e9 B / 0.05s = 20 GB/s
+        CHECK(approx(qm.tflops, 10.0, 1e-3)); // 5e11 F / 0.05s = 10 TFLOP/s
+        CHECK(approx(qt.raw_ms, 60.0));
+        CHECK(approx(qt.hidden_ms, 30.0));
+        CHECK(approx(qt.exposed_ms, 30.0));
+        CHECK(approx(qt.overlap_pct, 50.0));
+        CHECK(approx(r.totals.wall_union_ms, 80.0));
+        CHECK(approx(r.totals.raw_sum_ms, 110.0));
+
+        const std::string mode =
+            (r.gpu_timed_spans == 0) ? "host_wall"
+                                     : (r.host_wall_spans == 0 ? phase_prof_gpu_timing_mode() : "mixed");
+        CHECK(mode == "cuda_event");
+        const std::string json = format_phase_prof_json(
+            r, "cuda", "NVIDIA RTX 4090", mode,
+            /*metal_prof_level=*/0, /*cb_split=*/false, /*icb_disabled=*/false,
+            /*doorbell_disabled=*/false, /*graphs_disabled=*/false);
+        CHECK(json.find("\"schema\": \"polystrata.phase_prof/v1\"") != std::string::npos);
+        CHECK(json.find("\"timing_mode\": \"cuda_event\"") != std::string::npos);
+        CHECK(json.find("\"gpu_timed_spans\": 2") != std::string::npos);
+        CHECK(json.find("\"host_wall_spans\": 0") != std::string::npos);
+        CHECK(json.find("\"graphs_disabled\": false") != std::string::npos);
+    }
+
+    // 2. Capture-guard / -1 handle fallback + ring exhaustion fallback keep host_wall spans intact
+    reset_mock();
+    {
+        g_capturing = true;
+        {
+            PhaseProfScope sc(ProfPhase::DecodeVerify, ProfQueue::Main, 2, true, 0, 0, &g_main_stream);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        CHECK(g_next_handle == 0);
+        g_capturing = false;
+
+        g_max_handles = 1;
+        {
+            PhaseProfScope s1(ProfPhase::Prefill, ProfQueue::Main, 8, true, 0, 0, &g_main_stream);
+        }
+        {
+            PhaseProfScope s2(ProfPhase::DecodeKeep, ProfQueue::Main, 4, true, 0, 0, &g_main_stream);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        CHECK(g_next_handle == 1);
+        // Anchor-relative GPU timestamp is tiny (100ms) while host_wall spans are huge steady_clock values.
+        // Clock-domain isolation ensures s1's GPU duration (20ms) is NOT clobbered to 0 by sc's frontier!
+        g_slots[0].start_ns = 100 * kMs;
+        g_slots[0].end_ns = 120 * kMs;
+
+        PhaseProfReport r{};
+        CHECK(phase_prof_recorder().finalize_and_reset(r));
+        CHECK(r.totals.spans == 3);
+        CHECK(r.gpu_timed_spans == 1);
+        CHECK(r.host_wall_spans == 2);
+        CHECK(approx(r.phases[static_cast<size_t>(ProfPhase::Prefill)].raw_ms, 20.0));
+        CHECK(r.phases[static_cast<size_t>(ProfPhase::DecodeVerify)].raw_ms >= 1.0);
+        CHECK(r.phases[static_cast<size_t>(ProfPhase::DecodeKeep)].raw_ms >= 1.0);
+    }
+
+    // 2b. Mixed-domain bucket rate suppression + JSON/summary observability fields
+    reset_mock();
+    {
+        {
+            // GPU-timed DecodeVerify span with work
+            PhaseProfScope s_gpu(ProfPhase::DecodeVerify, ProfQueue::Main, 4, true, 1000000000ULL, 500000000000ULL,
+                                 &g_main_stream);
+        }
+        g_capturing = true;
+        {
+            // Fallback host_wall DecodeVerify span (mixes clock domains inside DecodeVerify bucket!)
+            PhaseProfScope s_host(ProfPhase::DecodeVerify, ProfQueue::Main, 4, true, 500000000ULL, 250000000000ULL,
+                                  &g_main_stream);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        g_capturing = false;
+        {
+            // Pure GPU-timed Prefill span in the same report keeps valid throughput rates
+            PhaseProfScope s_pre(ProfPhase::Prefill, ProfQueue::Main, 100, true, 2000000000ULL, 1000000000000ULL,
+                                 &g_main_stream);
+        }
+        CHECK(g_next_handle == 2);
+        g_slots[0].start_ns = 100 * kMs;
+        g_slots[0].end_ns = 150 * kMs;
+        g_slots[1].start_ns = 200 * kMs;
+        g_slots[1].end_ns = 250 * kMs;
+
+        PhaseProfReport r{};
+        CHECK(phase_prof_recorder().finalize_and_reset(r));
+        CHECK(r.gpu_timed_spans == 2);
+        CHECK(r.host_wall_spans == 1);
+        CHECK(r.totals.gpu_timed_spans == 2);
+        CHECK(r.totals.host_wall_spans == 1);
+
+        const auto& ph_ver = r.phases[static_cast<size_t>(ProfPhase::DecodeVerify)];
+        const auto& ph_pre = r.phases[static_cast<size_t>(ProfPhase::Prefill)];
+        CHECK(approx(ph_ver.gbps, 0.0));
+        CHECK(approx(ph_ver.tflops, 0.0));
+        CHECK(approx(ph_ver.tok_per_s, 0.0));
+        CHECK(approx(ph_pre.gbps, 40.0, 1e-3));   // 2e9 B / 0.05s
+        CHECK(approx(ph_pre.tflops, 20.0, 1e-3)); // 1e12 F / 0.05s
+        CHECK(approx(ph_pre.tok_per_s, 2000.0, 1e-2));
+
+        const std::string mode =
+            (r.gpu_timed_spans == 0) ? "host_wall"
+                                     : (r.host_wall_spans == 0 ? phase_prof_gpu_timing_mode() : "mixed");
+        CHECK(mode == "mixed");
+        const std::string json = format_phase_prof_json(r, "cuda", "RTX", mode, 0, false, false, false, false);
+        CHECK(json.find("\"timing_mode\": \"mixed\"") != std::string::npos);
+        CHECK(json.find("\"gpu_timed_spans\": 2") != std::string::npos);
+        CHECK(json.find("\"host_wall_spans\": 1") != std::string::npos);
+        const std::string summary = format_phase_prof_summary(r, "cuda", "RTX", mode, 0, false, false, false, false);
+        CHECK(summary.find("gpu_ev=2 host_wall=1") != std::string::npos);
+    }
+
+    // 2c. Generation/epoch handle ABA protection across reset_events() and in-flight end_event()
+    {
+        struct GenSlot {
+            uint32_t gen = 0;
+            uint32_t last_gen = 0;
+            bool in_use = false;
+            bool ended = false;
+            bool abandoned = false;
+            int end_calls = 0;
+        };
+        constexpr uint32_t kIdxBits = 16u;
+        constexpr uint32_t kIdxMask = (1u << kIdxBits) - 1u;
+        constexpr uint32_t kGenMask = 0x7FFFu;
+        auto next_gen = [](uint32_t g) noexcept {
+            const uint32_t ng = (g + 1u) & kGenMask;
+            return (ng == 0u) ? 1u : ng;
+        };
+        auto encode = [](uint32_t gen, size_t idx) noexcept {
+            return static_cast<int32_t>(((gen & kGenMask) << kIdxBits) | (static_cast<uint32_t>(idx) & kIdxMask));
+        };
+        auto decode = [](int32_t h, uint32_t& out_gen, size_t& out_idx) noexcept {
+            if (h < 0) return false;
+            const uint32_t u = static_cast<uint32_t>(h);
+            const uint32_t g = (u >> kIdxBits) & kGenMask;
+            if (g == 0u) return false;
+            out_gen = g;
+            out_idx = static_cast<size_t>(u & kIdxMask);
+            return true;
+        };
+
+        std::vector<GenSlot> pool(1);
+        uint32_t epoch = 1u;
+        auto begin_gen = [&]() -> int32_t {
+            GenSlot& s = pool[0];
+            uint32_t g = next_gen(s.last_gen);
+            if (g == epoch) g = next_gen(g);
+            s.last_gen = g;
+            s.gen = g;
+            s.in_use = true;
+            s.ended = false;
+            s.abandoned = false;
+            s.end_calls = 0;
+            return encode(g, 0);
+        };
+        auto end_gen = [&](int32_t h) {
+            uint32_t hg = 0;
+            size_t idx = 0;
+            if (!decode(h, hg, idx) || idx >= pool.size()) return;
+            GenSlot& s = pool[idx];
+            if (s.gen != hg || !s.in_use || s.abandoned || s.ended) return;
+            s.ended = true;
+            ++s.end_calls;
+        };
+        auto reset_gen = [&]() {
+            epoch = next_gen(epoch);
+            for (auto& s : pool) {
+                s.abandoned = (s.in_use && !s.ended);
+                s.gen = 0u;
+                s.in_use = false;
+                s.ended = false;
+            }
+        };
+
+        // Old handle created, abandoned by reset, new handle reuses idx 0; stale end MUST be a no-op!
+        const int32_t h_old = begin_gen();
+        CHECK(h_old > 0);
+        reset_gen();
+        CHECK(pool[0].abandoned);
+        end_gen(h_old);  // while idle after reset
+        CHECK(pool[0].end_calls == 0);
+        const int32_t h_new = begin_gen();
+        CHECK(h_new > 0 && h_new != h_old);
+        end_gen(h_old);  // after slot 0 reused with new generation
+        CHECK(!pool[0].ended && pool[0].end_calls == 0);
+        end_gen(h_new);
+        CHECK(pool[0].ended && pool[0].end_calls == 1);
+        // Invalid handles rejected
+        uint32_t tmp_g = 0;
+        size_t tmp_i = 0;
+        CHECK(!decode(-1, tmp_g, tmp_i));
+        CHECK(!decode(0, tmp_g, tmp_i));
+    }
+
+    // 3. Failed resolve_fn falls back cleanly to host_wall (gpu_timed=false, gpu_timed_spans=0)
+    reset_mock();
+    {
+        {
+            PhaseProfScope sc(ProfPhase::DecodeVerify, ProfQueue::Main, 1, true, 0, 0, &g_main_stream);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        CHECK(g_next_handle == 1);
+        g_slots[0].resolve_ok = false;
+
+        PhaseProfReport r{};
+        CHECK(phase_prof_recorder().finalize_and_reset(r));
+        CHECK(r.totals.spans == 1);
+        CHECK(r.gpu_timed_spans == 0);
+        CHECK(r.phases[static_cast<size_t>(ProfPhase::DecodeVerify)].raw_ms >= 1.0);
+        const std::string mode = (r.gpu_timed_spans > 0) ? phase_prof_gpu_timing_mode() : "host_wall";
+        CHECK(mode == "host_wall");
+    }
+
+    // 4. cancel() invokes end_fn(nullptr, handle) and records zero spans
+    reset_mock();
+    {
+        {
+            PhaseProfScope bad(ProfPhase::AuxOverlap, ProfQueue::Transfer, 0, true, 0, 0, &g_xfer_stream);
+            bad.cancel();
+        }
+        CHECK(g_next_handle == 1);
+        CHECK(g_cancel_calls == 1);
+        CHECK(g_slots[0].cancelled);
+        CHECK(!g_slots[0].ended);
+        CHECK(!phase_prof_recorder().has_spans());
+    }
+
+    phase_prof_register_gpu_event_hooks(prev_hooks);
+    phase_prof_recorder().reset();
+    phase_prof_enabled_flag().store(prev_en, std::memory_order_relaxed);
+    CHECK(std::string(phase_prof_gpu_timing_mode()) == (prev_hooks.timing_mode && *prev_hooks.timing_mode ? prev_hooks.timing_mode : "host_wall"));
+}
+
 }  // namespace
 
 int main() {
@@ -799,6 +1130,7 @@ int main() {
     test_default_off_and_env_parsing();
     test_nesting_cancel_and_multi_lifecycle();
     test_async_prefill_frontier_and_enqueue_rate_guard();
+    test_gpu_event_hooks_and_cross_stream_overlap();
     if (g_failures > 0) {
         std::fprintf(stderr, "poly_phase_prof_test: %d failure(s)\n", g_failures);
         return 1;
