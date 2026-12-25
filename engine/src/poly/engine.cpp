@@ -3020,6 +3020,8 @@ bool Engine::vpool_claim_to_budget(size_t margin, size_t limit, size_t& claimed)
     const bool use_dxgi = !vram_physical_;
     uint8_t local_luid[8] = {};
     const void* luid_ptr = nullptr;
+    uint64_t base_dxgi_usage = 0;
+    uint64_t base_cuda_free = 0;
     if (use_dxgi) {
         if (luid_valid_) {
             luid_ptr = luid_;
@@ -3035,6 +3037,7 @@ bool Engine::vpool_claim_to_budget(size_t margin, size_t limit, size_t& claimed)
         uint64_t budget = 0, usage = 0;
         std::string why;
         if (!strata::platform::gpu_local_memory_budget(luid_ptr, budget, usage, why)) return false;
+        base_dxgi_usage = usage;
     }
     const size_t step = size_t(256) << 20;
     for (;;) {
@@ -3044,13 +3047,38 @@ bool Engine::vpool_claim_to_budget(size_t margin, size_t limit, size_t& claimed)
             std::string why;
             if (!strata::platform::gpu_local_memory_budget(luid_ptr, budget, usage, why)) break;
             dxgi_ok = true;
+            if (claimed == 0) {
+                base_dxgi_usage = usage;
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+                if (budget > 0) wddm_claim_budget_b_ = std::max<uint64_t>(wddm_claim_budget_b_, budget);
+#endif
+            }
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+            if (!opt_.disable_wddm_cliff_cap && wddm_cliff_cap_ > 0) {
+                if (should_clear_wddm_cliff_cap(true, budget, wddm_cliff_cap_, wddm_cliff_peak_b_)) {
+                    wddm_cliff_cap_ = 0;
+                    wddm_cliff_peak_b_ = 0;
+                    wddm_claim_budget_b_ = budget;
+                    wddm_claim_budget_ms_ = 0;
+                } else {
+                    budget = std::min<uint64_t>(budget, wddm_cliff_cap_);
+                }
+            }
+#endif
+            usage = effective_dxgi_usage_with_claimed(usage, base_dxgi_usage, (uint64_t) claimed);
         }
         size_t cuda_free_b = 0, cuda_total_b = 0;
         if (cudaMemGetInfo(&cuda_free_b, &cuda_total_b) != cudaSuccess) {
             (void) cudaGetLastError();
             break;
         }
-        if (vram_physical_) cuda_free_b = sizing_free_bytes(cuda_free_b);   // --vram-physical: the card's own free VRAM (NVML)
+        if (vram_physical_) {
+            cuda_free_b = sizing_free_bytes(cuda_free_b);   // --vram-physical: the card's own free VRAM (NVML)
+        } else {
+            if (claimed == 0) base_cuda_free = (uint64_t) cuda_free_b;
+            cuda_free_b = (size_t) effective_cuda_free_with_claimed((uint64_t) cuda_free_b, base_cuda_free,
+                                                                    (uint64_t) claimed);
+        }
         VpoolClaimStepInput in{};
         in.ignore_dxgi_budget = vram_physical_;
         in.dxgi_valid = dxgi_ok;
@@ -3070,6 +3098,13 @@ bool Engine::vpool_claim_to_budget(size_t margin, size_t limit, size_t& claimed)
         claimed += got_bytes;
         if (got_bytes + pg_ <= room) break;   // the card had no more
     }
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+    if (use_dxgi && wddm_claim_budget_b_ > 0 && (claimed > 0 || wddm_claim_budget_ms_ == 0)) {
+        const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        wddm_claim_budget_ms_ = std::max<int64_t>(1, now_ms);
+    }
+#endif
     return true;
 }
 
@@ -3478,6 +3513,8 @@ VramBudgetSnapshot Engine::query_vram_snapshot(size_t extra_need_bytes, bool for
                                             wddm_cliff_peak_b_)) {
                 wddm_cliff_cap_ = 0;
                 wddm_cliff_peak_b_ = 0;
+                wddm_claim_budget_b_ = 0;
+                wddm_claim_budget_ms_ = 0;
             } else {
                 snap.dxgi_budget_bytes = std::min<uint64_t>(snap.dxgi_budget_bytes, wddm_cliff_cap_);
             }
@@ -14443,6 +14480,17 @@ void Engine::resize_card_cache(int mib) {
     if (freeze_experts_ || expert_cap_ >= 0) return;
     const bool was_all_cached = all_cached();
     OnCard here(device_, split_);
+    [[maybe_unused]] const auto reset_wddm_state_after_resize = [&]() {
+        if (!(pool_on_ && vmm_ && pool_claimed_ && !vram_physical_ && !opt_.disable_wddm_cliff_cap)) {
+            wddm_cliff_cap_ = 0;
+            wddm_hyst_.reset();
+            wddm_cliff_peak_b_ = 0;
+            wddm_claim_budget_b_ = 0;
+            wddm_claim_budget_ms_ = 0;
+        } else if (wddm_cliff_cap_ == 0) {
+            wddm_hyst_.reset();
+        }
+    };
 #if defined(STRATA_GPU_METAL)
     if (opt_.metal_balanced && (!metal_slabs_.empty() || !exp_)) {
         opt_.vram_reserve_mib = mib < 0 ? asked_reserve_mib_ : mib;
@@ -14546,9 +14594,11 @@ void Engine::resize_card_cache(int mib) {
                             opt_.vram_reserve_mib = asked_mib;
                             reserve_mib_ = new_reserve_mib;
                             if (changed) {
-                                wddm_cliff_cap_ = 0;
-                                wddm_hyst_.reset();
-                                wddm_cliff_peak_b_ = 0;
+                                reset_wddm_state_after_resize();
+                                if (wddm_cliff_cap_ == 0) {
+                                    wddm_claim_budget_b_ = 0;
+                                    wddm_claim_budget_ms_ = 0;
+                                }
                                 vram_limiter_.reset();
                             }
                             refresh_pool_budget();
@@ -14577,9 +14627,7 @@ void Engine::resize_card_cache(int mib) {
                         opt_.vram_reserve_mib = asked_mib;
                         reserve_mib_ = new_reserve_mib;
                         if (changed) {
-                            wddm_cliff_cap_ = 0;
-                            wddm_hyst_.reset();
-                            wddm_cliff_peak_b_ = 0;
+                            reset_wddm_state_after_resize();
                             vram_limiter_.reset();
                         }
                         refresh_pool_budget();
@@ -14596,9 +14644,7 @@ void Engine::resize_card_cache(int mib) {
                     if (avail >= effective_reserve) {
                         opt_.vram_reserve_mib = asked_mib;
                         reserve_mib_ = new_reserve_mib;
-                        wddm_cliff_cap_ = 0;
-                        wddm_hyst_.reset();
-                        wddm_cliff_peak_b_ = 0;
+                        reset_wddm_state_after_resize();
                         vram_limiter_.reset();
                         if (vmm_ || slab_experts_enabled()) {
                             size_t extra_room = avail - effective_reserve;
@@ -14801,9 +14847,7 @@ void Engine::resize_card_cache(int mib) {
             exp_ = nullptr;
         }
     }
-    wddm_cliff_cap_ = 0;
-    wddm_hyst_.reset();
-    wddm_cliff_peak_b_ = 0;
+    reset_wddm_state_after_resize();
 #if defined(STRATA_GPU_METAL)
     metal_cache_bytes_ = 0;
 #endif
@@ -14832,6 +14876,10 @@ void Engine::resize_card_cache(int mib) {
             vpool_release((size_t) std::min<uint64_t>(plan.release_bytes, (uint64_t) SIZE_MAX), &rel);
             dxgi_reclaim_.note_reclaim(pre_unmap_snap.dxgi_valid, pre_unmap_snap.dxgi_usage_bytes, rel);
             if (rel > 0) vram_limiter_.reset();
+            if (wddm_cliff_cap_ == 0) {
+                wddm_claim_budget_b_ = 0;
+                wddm_claim_budget_ms_ = 0;
+            }
         } else if (plan.claim_cap_bytes >= pg_) {
             size_t add_cap = (size_t) std::min<uint64_t>(plan.claim_cap_bytes, (uint64_t) SIZE_MAX);
             const uint64_t max_vram_bytes = max_vram_mib_to_bytes(opt_.max_vram_mib);
@@ -15086,6 +15134,24 @@ bool Engine::mind_card_vram(bool allow_grow, bool mid_gen) {
     VramBudgetSnapshot snap = query_vram_snapshot(0, /*force=*/true);
     VramPressureDecision dec = evaluate_vram_budget(cfg, snap);
     if (dec.action == VramPressureAction::ShrinkAndFree) {
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+        uint64_t pre_guard_raw_b = 0;
+        const uint64_t pre_guard_dxgi_usage = snap.dxgi_usage_bytes;
+        const uint64_t pre_guard_margin = dec.effective_margin_bytes;
+        const bool check_pool_cliff = pool_on_ && snap.dxgi_valid && !vram_physical_ && luid_valid_ &&
+                                      !opt_.disable_wddm_cliff_cap && wddm_claim_budget_b_ > 0;
+        if (check_pool_cliff) {
+            if (wddm_cliff_cap_ == 0) {
+                pre_guard_raw_b = snap.dxgi_budget_bytes;
+            } else {
+                uint64_t raw_u = 0;
+                std::string why;
+                if (!strata::platform::gpu_local_memory_budget(luid_, pre_guard_raw_b, raw_u, why)) {
+                    pre_guard_raw_b = 0;
+                }
+            }
+        }
+#endif
         const size_t target = (size_t) dec.shrink_target_bytes;
         const size_t had_arena_before = expert_cache_bytes();
         size_t released = 0;
@@ -15170,6 +15236,22 @@ bool Engine::mind_card_vram(bool allow_grow, bool mid_gen) {
         if (!vram_physical_ && (arena_freed_from_vram > 0 || released > 0)) {
             wddm_hyst_.note_shrink(now_ms);
         }
+        if (check_pool_cliff && released > 0 &&
+            should_record_vpool_wddm_cliff_cap(wddm_claim_budget_b_, pre_guard_raw_b, pre_guard_dxgi_usage,
+                                               pre_guard_margin)) {
+            const uint64_t prev_cap = wddm_cliff_cap_;
+            record_wddm_cliff_cap(wddm_cliff_cap_, wddm_cliff_peak_b_, pre_guard_raw_b, wddm_claim_budget_b_);
+            if (wddm_cliff_cap_ != prev_cap) {
+                std::fprintf(stderr,
+                             "strata-poly: WDDM VRAM pool cliff cap recorded %llu MiB "
+                             "(budget snapped %llu -> %llu MiB)\n",
+                             (unsigned long long) (wddm_cliff_cap_ >> 20),
+                             (unsigned long long) (wddm_claim_budget_b_ >> 20),
+                             (unsigned long long) (pre_guard_raw_b >> 20));
+            }
+            wddm_claim_budget_b_ = 0;
+            wddm_claim_budget_ms_ = 0;
+        }
 #endif
         held_is_budget();
         const auto credit_loans = [&](size_t gained) {
@@ -15212,6 +15294,11 @@ bool Engine::mind_card_vram(bool allow_grow, bool mid_gen) {
         return true;
     }
 #if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+    if (wddm_cliff_cap_ == 0 && snap.dxgi_valid && !vram_physical_ && wddm_claim_budget_b_ > 0 &&
+        !first_call && should_clear_wddm_claim_budget(now_ms, wddm_claim_budget_ms_)) {
+        wddm_claim_budget_b_ = 0;
+        wddm_claim_budget_ms_ = 0;
+    }
     if (!vram_physical_ && luid_valid_ && wddm_cliff_cap_ > 0) {
         uint64_t raw_b = 0, raw_u = 0;
         std::string why;
@@ -15222,6 +15309,8 @@ bool Engine::mind_card_vram(bool allow_grow, bool mid_gen) {
             if (next_cap != prev_cap) {
                 wddm_cliff_cap_ = next_cap;
                 if (next_cap == 0) {
+                    wddm_claim_budget_b_ = 0;
+                    wddm_claim_budget_ms_ = 0;
                     std::fprintf(stderr,
                                  "strata-poly: WDDM VRAM cliff cap cleared (was %llu MiB, raw DXGI=%llu/%llu MiB, "
                                  "cuda_free=%llu MiB)\n",

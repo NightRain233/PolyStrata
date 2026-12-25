@@ -3443,6 +3443,8 @@ protected:
     uint64_t wddm_cliff_cap_ = 0;  ///< proven highest DXGI local usage before WDDM budget snap-collapse (0 = unknown)
     WddmCacheHysteresis wddm_hyst_; ///< WDDM post-shrink grow damping and stale cliff-cap recovery
     uint64_t wddm_cliff_peak_b_ = 0;  ///< pre-collapse DXGI budget when wddm_cliff_cap_ was learned (0 = unknown)
+    uint64_t wddm_claim_budget_b_ = 0;  ///< pre-clamp raw DXGI budget observed at start of vpool_claim_to_budget() (0 = unknown)
+    int64_t wddm_claim_budget_ms_ = 0;  ///< steady_clock ms when wddm_claim_budget_b_ was last armed by a claim (0 = unarmed)
     bool wddm_small_gpu_ = false;  ///< <= 10 GiB Windows WDDM GPU (tighter batch/runtime reserve accounting)
     int wddm_prefill_kick_env_ = -1;  ///< parsed STRATA_POLY_WDDM_PREFILL_KICK_MS (-1 = auto, 0 = off, >0 = poll ms)
     size_t grain_ = 0;           ///< what the card maps VRAM in
