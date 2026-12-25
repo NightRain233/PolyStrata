@@ -21,6 +21,7 @@
 #include "stage_copy.hpp"
 #include "stage_lend_decode.hpp"
 #include "temp_mmap_buf.hpp"
+#include "ttrace.hpp"
 #include "win_direct_io.hpp"
 #include "win_read_ahead.hpp"
 #include "vmm_big_pool.hpp"
@@ -21397,11 +21398,478 @@ const Stats& Engine::stats() const {
         all_stats_.tmac_cpu_experts += s.tmac_cpu_experts;
         all_stats_.htod_bytes += s.htod_bytes + e->swap_htod_bytes_.load(std::memory_order_relaxed);
         all_stats_.htod_count += s.htod_count + e->swap_htod_count_.load(std::memory_order_relaxed);
+        all_stats_.graph_hits += s.graph_hits;
+        all_stats_.graph_rebuilds += s.graph_rebuilds;
         all_stats_.cpu_ms += s.cpu_ms;
         all_stats_.route_wait_ms += s.route_wait_ms;
         all_stats_.stage_wait_ms += s.stage_wait_ms;
     }
     return all_stats_;
+}
+
+DispatchSummary Engine::collect_dispatch_summary(int batch_slots) {
+    DispatchSummary ds{};
+#if defined(STRATA_GPU_METAL)
+    ds.backend = "metal";
+    const auto& topo = metal_detail::hw_topo();
+    ds.device = topo.device_name;
+    if (ds.device.empty()) {
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, device_) == cudaSuccess) ds.device = prop.name;
+    }
+    ds.autotune_enabled = opt_.metal_optimize && metal_detail::metal_autotune_enabled();
+    ds.autotune_tier = metal_detail::metal_tier_profile_name(topo, ds.autotune_enabled);
+    ds.gpu_cores = topo.gpu_cores;
+    ds.gpu_gen = topo.gpu_gen;
+#elif defined(STRATA_USE_HIP)
+    ds.backend = "hip";
+    {
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, device_) == cudaSuccess) ds.device = prop.name;
+    }
+    ds.autotune_enabled = false;
+    ds.autotune_tier = "default";
+#elif defined(STRATA_GPU_SYCL)
+    ds.backend = "sycl";
+    {
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, device_) == cudaSuccess) ds.device = prop.name;
+    }
+    ds.autotune_enabled = false;
+    ds.autotune_tier = "default";
+#else
+    ds.backend = "cuda";
+    {
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, device_) == cudaSuccess) ds.device = prop.name;
+    }
+    ds.autotune_enabled = false;
+    ds.autotune_tier = "default";
+#endif
+    ds.cached_experts = cached_experts();
+    ds.total_experts = total_experts();
+    ds.all_cached = (ds.total_experts == 0 || ds.cached_experts >= ds.total_experts);
+    ds.batch_slots = batch_slots;
+
+    auto join_detail = [](std::string& dst, const char* part) {
+        if (!part || !*part) return;
+        if (!dst.empty()) dst.push_back(',');
+        dst += part;
+    };
+
+    // 1. graphs
+    {
+        DispatchPathState st{};
+        st.name = "graphs";
+        st.active = opt_.graphs && !opt_.dump;
+        if (st.active) {
+            st.reason = "ok";
+        } else if (opt_.dump) {
+            st.reason = "disabled_by_option";
+            st.detail = "dump";
+            st.is_downgrade = true;
+        } else {
+            st.reason = "disabled_by_no_graphs";
+            st.is_downgrade = true;
+        }
+        ds.paths.push_back(std::move(st));
+    }
+
+    // 2. icb
+    {
+        DispatchPathState st{};
+        st.name = "icb";
+#if defined(STRATA_GPU_METAL)
+        const char* icb_env = std::getenv("STRATA_METAL_ICB");
+        const bool icb_env_off = icb_env && icb_env[0] == '0';
+        const bool prof_off = gpu::metal::prof_level() >= 2;
+        if (!opt_.graphs) {
+            st.reason = "disabled_by_no_graphs";
+            st.is_downgrade = true;
+        } else if (opt_.dump || !opt_.metal_optimize) {
+            st.reason = "disabled_by_option";
+            st.is_downgrade = true;
+        } else if (icb_env_off) {
+            st.reason = "disabled_by_env";
+            st.is_downgrade = true;
+        } else if (prof_off) {
+            st.reason = "disabled_by_prof";
+            st.is_downgrade = true;
+        } else {
+            st.active = true;
+            st.reason = "ok";
+        }
+#else
+        st.reason = "unsupported_backend";
+#endif
+        ds.paths.push_back(std::move(st));
+    }
+
+    // 3. doorbell
+    {
+        DispatchPathState st{};
+        st.name = "doorbell";
+        const bool bell1 = bell_on(1);
+        bool bell2 = false;
+        if (opt_.batch > 0 || batch_slots > 0) {
+            struct InStepGuard {
+                bool& flag;
+                bool prev;
+                explicit InStepGuard(bool& f) noexcept : flag(f), prev(f) { flag = true; }
+                ~InStepGuard() noexcept { flag = prev; }
+            } in_step_guard(in_step_);
+            bell2 = bell_on(2);
+        }
+        st.active = bell1 || bell2;
+        if (st.active) {
+            st.reason = "ok";
+            if (bell1 && bell2) st.detail = "solo+batch";
+            else if (bell1) st.detail = "solo";
+            else st.detail = "batch";
+        } else {
+#if defined(STRATA_GPU_SYCL)
+            st.reason = "unsupported_backend";
+#elif defined(STRATA_GPU_METAL)
+            const char* bell_env = std::getenv("STRATA_METAL_BELL");
+            const char* pool_bell = pool_ ? std::getenv("STRATA_POLY_BELL") : nullptr;
+            if (ds.all_cached || all_cached()) {
+                st.reason = "all_cached";
+            } else if (split_) {
+                st.reason = "split_gpu";
+                st.is_downgrade = true;
+            } else if (opt_.dump || !opt_.metal_optimize) {
+                st.reason = "disabled_by_option";
+                st.is_downgrade = true;
+            } else if ((bell_env && std::strcmp(bell_env, "0") == 0) ||
+                       (pool_bell && std::strcmp(pool_bell, "nopool") == 0)) {
+                st.reason = "disabled_by_env";
+                st.is_downgrade = true;
+            } else if (gpu::metal::prof_level() >= 2) {
+                st.reason = "disabled_by_prof";
+                st.is_downgrade = true;
+            } else if (!metal_bell_cache_ok()) {
+                st.reason = "cache_floor_not_met";
+                st.is_downgrade = true;
+            } else {
+                st.reason = "ineligible";
+                st.is_downgrade = true;
+            }
+#else
+            const char* lb = std::getenv("CUDA_LAUNCH_BLOCKING");
+            const char* pool_bell = pool_ ? std::getenv("STRATA_POLY_BELL") : nullptr;
+            if (ds.all_cached || all_cached() || (!bell_retain_ && started_all_cached_)) {
+                st.reason = "all_cached";
+            } else if (split_ && !split_elastic_) {
+                st.reason = "split_gpu";
+                st.is_downgrade = true;
+            } else if (opt_.dump) {
+                st.reason = "disabled_by_option";
+                st.is_downgrade = true;
+            } else if ((lb && *lb && std::strcmp(lb, "0") != 0) ||
+                       (pool_bell && std::strcmp(pool_bell, "nopool") == 0)) {
+                st.reason = "disabled_by_env";
+                st.is_downgrade = true;
+            } else {
+                st.reason = "ineligible";
+                st.is_downgrade = true;
+            }
+#endif
+        }
+        ds.paths.push_back(std::move(st));
+    }
+
+    // 4. dual_queue_overlap
+    {
+        DispatchPathState st{};
+        st.name = "dual_queue_overlap";
+#if defined(STRATA_GPU_METAL)
+        const bool batch_ov = metal_batch_overlap_enabled();
+        const char* qsa_ov_raw = std::getenv("STRATA_METAL_QSA_HK_QKV_OVERLAP");
+        const bool qsa_ov = (qsa_ov_raw && *qsa_ov_raw)
+                                ? parse_qsa_hk_qkv_overlap_env(qsa_ov_raw)
+                                : metal_detail::metal_tier_defaults_now().qsa_hk_qkv_overlap;
+        const char* t16_env = std::getenv("STRATA_METAL_TREE16_OVERLAP");
+        const bool tree16_ov = t16_env && t16_env[0] == '1';
+        if (batch_ov) join_detail(st.detail, "batch_overlap");
+        if (qsa_ov) join_detail(st.detail, "qsa_hk_qkv_overlap");
+        if (tree16_ov) join_detail(st.detail, "tree16_overlap");
+        st.active = batch_ov || qsa_ov || tree16_ov;
+        st.reason = st.active ? "ok" : "disabled_by_env";
+#elif defined(STRATA_GPU_SYCL)
+        st.reason = "unsupported_backend";
+#else
+        const bool has_side = (side_st_ != nullptr);
+        const bool defer_save = cuda_agg_defer_save_enabled();
+        if (has_side) join_detail(st.detail, "side_stream");
+        if (defer_save) join_detail(st.detail, "agg_defer_save");
+        st.active = has_side || defer_save;
+        st.reason = st.active ? "ok" : "ineligible";
+#endif
+        ds.paths.push_back(std::move(st));
+    }
+
+    // 5. dflash2
+    {
+        DispatchPathState st{};
+        st.name = "dflash2";
+        if (guesses_at_once() && !is_dmtp_active()) {
+            st.active = true;
+            st.reason = "ok";
+        } else if (is_dmtp_active()) {
+            st.reason = "dmtp_active";
+            st.detail = "dmtp";
+        } else if (drafts()) {
+            st.reason = "mtp_only";
+        } else {
+            st.reason = "no_drafter";
+        }
+        ds.paths.push_back(std::move(st));
+    }
+
+    // 6. batch_df2
+    {
+        DispatchPathState st{};
+        st.name = "batch_df2";
+        const bool bdf2 = batch_df2_active() || steps_windows();
+        if (bdf2) {
+            st.active = true;
+            st.reason = "ok";
+            st.detail = steps_windows() ? "step_windows" : "step_batch";
+        } else if (opt_.batch <= 0 && batch_slots <= 0) {
+            st.reason = "no_batch";
+        } else if (split_ || next_) {
+            st.reason = "split_gpu";
+            st.is_downgrade = true;
+        } else if (!drafts() || (!guesses_at_once() && !has_own_blocks())) {
+            st.reason = "no_dflash2";
+        } else {
+            st.reason = "disabled_by_env";
+        }
+        ds.paths.push_back(std::move(st));
+    }
+
+    // 7. batch_mtp
+    {
+        DispatchPathState st{};
+        st.name = "batch_mtp";
+        if (steps_guesses()) {
+            st.active = true;
+            st.reason = "ok";
+            st.detail = "k=" + std::to_string(batch_mtp_chain_k());
+        } else if (opt_.batch <= 0 && batch_slots <= 0) {
+            st.reason = "no_batch";
+        } else if (!batch_mtp_enabled()) {
+            st.reason = "disabled_by_option";
+        } else if (split_ || next_) {
+            st.reason = "split_gpu";
+            st.is_downgrade = true;
+        } else if (!drafts()) {
+            st.reason = "no_draft_block";
+        } else {
+            st.reason = "ineligible";
+            st.is_downgrade = true;
+        }
+        ds.paths.push_back(std::move(st));
+    }
+
+    // 8. kv_cow
+    {
+        DispatchPathState st{};
+        st.name = "kv_cow";
+        const bool kv2 = supports_kv_cow_prefix();
+        const bool bkv = supports_cow_prefix();
+        if (kv2 || bkv) {
+            st.active = true;
+            st.reason = "ok";
+            if (kv2) join_detail(st.detail, "2seg");
+            if (bkv) join_detail(st.detail, "basinkv_cow");
+        } else {
+#if defined(STRATA_GPU_METAL)
+            const char* v = std::getenv("STRATA_METAL_KV_COW");
+            if (v && std::strcmp(v, "1") == 0) {
+                st.reason = "ineligible";
+                st.is_downgrade = true;
+            } else {
+                st.reason = "disabled_by_env";
+            }
+#elif defined(STRATA_USE_HIP) || defined(STRATA_GPU_SYCL)
+            st.reason = "unsupported_backend";
+#else
+            const char* v = std::getenv("STRATA_POLY_CUDA_KV_COW");
+            if (v && std::strcmp(v, "1") == 0) {
+                st.reason = "ineligible";
+                st.is_downgrade = true;
+            } else {
+                st.reason = "disabled_by_env";
+            }
+#endif
+        }
+        ds.paths.push_back(std::move(st));
+    }
+
+    // 9. hybrid_tc
+    {
+        DispatchPathState st{};
+        st.name = "hybrid_tc";
+#if defined(STRATA_GPU_METAL)
+        const bool da10 = poly::metal_dense_a10_enabled();
+        const bool pa10 = metal_detail::metal_prefill_a10_enabled();
+        const bool mpp = metal_detail::moe_mpp_enabled() || poly::metal_moe_mpp_a10_enabled();
+        if (da10) join_detail(st.detail, "dense_a10");
+        if (pa10) join_detail(st.detail, "prefill_a10");
+        if (mpp) join_detail(st.detail, "moe_mpp");
+        st.active = da10 || pa10 || mpp;
+        if (st.active) {
+            st.reason = "ok";
+        } else if (!topo.is_apple10) {
+            st.reason = "ineligible";
+        } else {
+            st.reason = "disabled_by_env";
+        }
+#elif defined(STRATA_GPU_SYCL)
+        st.reason = "unsupported_backend";
+#else
+        if (is_pre_sm80()) {
+            st.reason = "pre_sm80";
+            st.is_downgrade = true;
+        } else {
+            const bool dtc =
+                dense_tc_ != nullptr &&
+                dense_tc_->supported(kTypeBF16, 256, 256, std::max(32, DenseTc::min_rows()));
+            const bool bf16_dec = cuda_bf16_tc_decode_enabled();
+            const bool mfused = poly_moe_fused_enabled();
+            const bool mtiled = poly_moe_fused_tiled_enabled();
+            const bool hcup = hc_fp8::up_tc_enabled();
+            const bool q8w = prefill_q8::q8p_wide_tc_enabled();
+            if (dtc) join_detail(st.detail, "dense_tc");
+            if (bf16_dec) join_detail(st.detail, "bf16_tc_decode");
+            if (mfused) join_detail(st.detail, "moe_fused");
+            if (mtiled) join_detail(st.detail, "moe_tiled");
+            if (hcup) join_detail(st.detail, "hc_fp8_up_tc");
+            if (q8w) join_detail(st.detail, "q8p_wide_tc");
+            st.active = dtc || bf16_dec || mfused || mtiled || hcup || q8w;
+            st.reason = st.active ? "ok" : "disabled_by_env";
+        }
+#endif
+        ds.paths.push_back(std::move(st));
+    }
+
+    // 10. planar_repack
+    {
+        DispatchPathState st{};
+        st.name = "planar_repack";
+#if defined(STRATA_GPU_METAL)
+        const int q8k8 = poly::metal_planar_q8_k8_mode();
+        const int q6k = poly::metal_planar_q6k_mode();
+        const bool want_q8 = poly::metal_planar_q8_enabled();
+        bool any_q6_moe = false;
+        for (const Layer& L : layers_) {
+            if (L.planar_q6_n8) {
+                any_q6_moe = true;
+                break;
+            }
+        }
+        const bool q8k8_active = (q8k8 != kPlanarQ8K8Off) && opt_.metal_optimize && opt_.dense_requant.empty();
+        const bool any_active = planar_q8_ok_ || output_planar_q6_n8_ || any_q6_moe || q8k8_active;
+        const bool any_requested = want_q8 || q8k8 != kPlanarQ8K8Off || q6k != kPlanarQ6KOff;
+        if (q8k8 != kPlanarQ8K8Off) {
+            const std::string s = "q8_k8=" + std::to_string(q8k8);
+            join_detail(st.detail, s.c_str());
+        }
+        if (q6k != kPlanarQ6KOff) {
+            const std::string s = "q6k=" + std::to_string(q6k);
+            join_detail(st.detail, s.c_str());
+        }
+        if (planar_q8_ok_) join_detail(st.detail, "planar_q8");
+        if (output_planar_q6_n8_) join_detail(st.detail, "out_q6");
+        if (any_q6_moe) join_detail(st.detail, "moe_q6");
+        if (any_active) {
+            st.active = true;
+            st.reason = "ok";
+        } else if (!any_requested) {
+            st.reason = "disabled_by_env";
+        } else if (!opt_.metal_optimize) {
+            st.reason = "disabled_by_option";
+            st.is_downgrade = true;
+        } else if (!opt_.dense_requant.empty()) {
+            st.reason = "excluded_by_dense_requant";
+            st.is_downgrade = true;
+        } else if ((q6k & kPlanarQ6KMoe) != 0 && !ds.all_cached) {
+            st.reason = "excluded_by_not_all_cached";
+            st.is_downgrade = true;
+        } else {
+            st.reason = "ineligible";
+            st.is_downgrade = true;
+        }
+#elif defined(STRATA_GPU_SYCL)
+        st.reason = "unsupported_backend";
+#else
+        bool any_mxfp8 = false;
+        for (const Layer& L : layers_) {
+            if (L.mxfp8_slots) {
+                any_mxfp8 = true;
+                break;
+            }
+        }
+        const bool q8p = prefill_q8::q8_planes_enabled();
+        if (any_mxfp8) join_detail(st.detail, "mxfp8_slots");
+        if (q8p) join_detail(st.detail, "q8_planes");
+        st.active = any_mxfp8 || q8p;
+        st.reason = st.active ? "ok" : "disabled_by_env";
+#endif
+        ds.paths.push_back(std::move(st));
+    }
+
+    // 11. moe_agg
+    {
+        DispatchPathState st{};
+        st.name = "moe_agg";
+#if defined(STRATA_GPU_METAL)
+        const bool eligible = (ds.total_experts > 0 && supports_moe_agg());
+        if (!eligible) {
+            st.reason = "ineligible";
+            st.is_downgrade = opt_.moe_agg;
+        } else if (!opt_.moe_agg) {
+            st.reason = "disabled_by_option";
+        } else if (opt_.dump) {
+            st.reason = "disabled_by_option";
+            st.detail = "dump";
+            st.is_downgrade = true;
+        } else if (!ds.all_cached) {
+            st.reason = "excluded_by_not_all_cached";
+            st.is_downgrade = true;
+        } else {
+            st.active = true;
+            st.reason = "ok";
+        }
+#elif defined(STRATA_USE_HIP) || defined(STRATA_GPU_SYCL)
+        st.reason = "unsupported_backend";
+#else
+        if (!cuda_moe_agg_enabled_) {
+            st.reason = "disabled_by_env";
+        } else if (ds.total_experts == 0 || !supports_moe_agg()) {
+            st.reason = "ineligible";
+            st.is_downgrade = true;
+        } else if (split_ || next_) {
+            st.reason = "split_gpu";
+            st.is_downgrade = true;
+        } else if (opt_.dump) {
+            st.reason = "disabled_by_option";
+            st.detail = "dump";
+            st.is_downgrade = true;
+        } else if (!mmq_ || !vmm_) {
+            st.reason = !vmm_ ? "no_vmm_or_grow" : "ineligible";
+            st.detail = !vmm_ ? "no_vmm" : "no_mmq";
+            st.is_downgrade = true;
+        } else {
+            st.active = true;
+            st.reason = "ok";
+        }
+#endif
+        ds.paths.push_back(std::move(st));
+    }
+
+    return ds;
 }
 
 void Engine::embed(int32_t token, float* dst) const {
@@ -32637,6 +33105,7 @@ void* Engine::record(F&& work, bool run_if_not) {
     }
 #endif
     last_record_call_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - rec_t0).count();
+    if (exec) ++stats_.graph_rebuilds;
     graphs_.push_back(exec);
     rec_made_[exec] = rec_call_;
     return exec;
@@ -32671,6 +33140,7 @@ void Engine::flush_hip_sh_side() {
 
 void Engine::launch_graph(void* g, const char* what) {
     clear_hip_xn_f16();
+    ++stats_.graph_hits;
     ck(cudaGraphLaunch((cudaGraphExec_t) g, cs(st_)), what);
 }
 
@@ -32944,6 +33414,7 @@ void* Engine::record_step(const std::function<void()>& work) {
                      step_cap_);
     }
     last_record_call_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - rec_t0).count();
+    if (exec) ++stats_.graph_rebuilds;
     return exec;
 }
 
@@ -34748,7 +35219,7 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
             if (pass) {
                 step_used_[pass] = step_no_;
                 on_graph_launch();
-                ck(cudaGraphLaunch((cudaGraphExec_t) pass, cs(st_)), "layer graph");
+                launch_graph(pass, "layer graph");
             }
         }
         for (int il = lo_; il < hi_; il = next_layer(il))

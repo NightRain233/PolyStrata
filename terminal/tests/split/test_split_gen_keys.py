@@ -18,7 +18,7 @@ ACCEPTED = {"temperature", "top_p", "top_k", "min_p", "penalty_repeat", "penalty
 # gated by StrataEngine.extra_marks_key, grammar keys are dropped (StrataEngine.sampling_keys(..., split=True);
 # generate_batched disables grammar when split=True), and logprobs / allowed / logit_bias are refused with a 400 first
 # (refuse_for_split, logit_bias.validate_request)
-DROPPED = {"pen_from", "image_pad", "extra_marks", "grammar", "gtrig", "gban", "gtool", "greplay"}  # (PolyStrata) image_pad is not put in a split engine's keys (Service._run); extra_marks/grammar keys are dropped for split engines
+DROPPED = {"pen_from", "image_pad", "extra_marks", "req_id", "grammar", "gtrig", "gban", "gtool", "greplay"}  # (PolyStrata) image_pad is not put in a split engine's keys (Service._run); extra_marks/req_id/grammar keys are dropped for split engines
 REFUSED = {"logprobs", "allowed", "logit_bias"}
 # keys only other engines are sent: the prefill-only request of serve/split.py,
 # and hold (the thinking budget's GEN hold=N:ID): the server sends it only to an engine whose READY line says "hold" (a --batch engine: "holdb" too), which is the
@@ -96,6 +96,34 @@ class SplitGenKeys(unittest.TestCase):
         self.assertNotIn("extra_marks", parser_keys())
         engine.split_engine = False
         self.assertEqual(engine.extra_marks_key(sampling, range(10)), " extra_marks=2,5")
+
+    def test_req_id_key_gating_and_sanitization(self):
+        from serve import server
+
+        class _Cancel:
+            def __init__(self, rid):
+                self._strata_request_id = rid
+
+        engine = object.__new__(server.StrataEngine)
+        engine.info = {"req_id": 1}
+        engine.split_engine = True
+        engine.hy4_engine = False
+        self.assertEqual(engine.req_id_key(_Cancel("req-123")), "")
+        self.assertNotIn("req_id", parser_keys())
+
+        engine.split_engine = False
+        engine.hy4_engine = True
+        self.assertEqual(engine.req_id_key(_Cancel("req-123")), "")
+
+        engine.hy4_engine = False
+        engine.info = {}
+        self.assertEqual(engine.req_id_key(_Cancel("req-123")), "")
+
+        engine.info = {"req_id": 1}
+        self.assertEqual(engine.req_id_key(_Cancel("chatcmpl-abc_1.2:3")), " req_id=chatcmpl-abc_1.2:3")
+        self.assertEqual(engine.req_id_key(None), "")
+        for bad in ("", "bad space", "bad\"quote", "bad\nline", "a=1", "x" * 65):
+            self.assertEqual(engine.req_id_key(_Cancel(bad)), "", f"must reject {bad!r}")
 
     def test_a_split_engine_name_is_found_by_its_executable(self):
         from serve import server

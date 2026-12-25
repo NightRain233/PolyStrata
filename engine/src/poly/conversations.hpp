@@ -311,6 +311,7 @@ public:
     struct ResumeTrace {
         double branch_ms = 0.0;
         double cut_ms = 0.0;
+        double gdn_restore_ms = 0.0;
         bool kv_cow_hit = false;
     };
 
@@ -828,10 +829,10 @@ public:
                 cur().turn_prompt_end = -1;
                 cur().yielded_unread = 0;
                 if (live_trim) {
-                    e_.load_state(nullptr, at);
+                    timed_load_state(nullptr, at);
                     materialize_live_mark(cur(), at, std::move(live_mark_buf));
                 } else {
-                    e_.load_state(state_ptr_for_load(cur(), at), at);
+                    timed_load_state(state_ptr_for_load(cur(), at), at);
                 }
                 if (cur().kv_cow_id != 0) {
                     if (cow2_bound_id() != cur().kv_cow_id) {
@@ -879,7 +880,7 @@ public:
                                 cur_fresh_ = true;
                                 cur().adopted_tail = false;
                                 cur().turn_prompt_end = -1;
-                                e_.load_state(nullptr, at);
+                                timed_load_state(nullptr, at);
                                 materialize_live_mark(cur(), at, std::move(live_mark_buf));
                                 if (cur().kv_cow_id != 0) {
                                     if (cow2_bound_id() != cur().kv_cow_id) {
@@ -937,7 +938,7 @@ public:
                         cur_fresh_ = true;
                         cur().adopted_tail = false;
                         cur().turn_prompt_end = -1;
-                        e_.load_state(state_ptr_for_load(cur(), branch_at), branch_at);
+                        timed_load_state(state_ptr_for_load(cur(), branch_at), branch_at);
                         if (cur().kv_cow_id != 0) {
                             if (cow2_bound_id() != cur().kv_cow_id) {
                                 release_slot_kv_cow(cur());
@@ -4723,7 +4724,7 @@ private:
                     }
                 }
                 const uint8_t* st_ptr = keep_checkpoints == 0 ? target_state.get() : state_at(in, need);
-                e_.load_state(st_ptr, need);
+                timed_load_state(st_ptr, need);
             } catch (const std::bad_alloc&) {
                 clear_slot_keep_gpu(cur_);
                 e_.reset();
@@ -5116,7 +5117,7 @@ private:
                 e_.reset();
                 return 0;
             }
-            e_.load_state(state_at(p, at), at);
+            timed_load_state(state_at(p, at), at);
             Slot c;
             c.seq.assign(p.seq.begin(), p.seq.begin() + (std::ptrdiff_t) at);
             c.prompt = at;
@@ -5242,7 +5243,7 @@ private:
             const int64_t a = std::max(r.first, have), b = std::min(r.first + r.keep, at);
             if (a < b) e_.load_rows(r.blob->data(), r.first, r.count, a, b - a);
         }
-        e_.load_state(state_ptr_for_load(p, at), at);
+        timed_load_state(state_ptr_for_load(p, at), at);
         while (c.marks.size() > (size_t) std::max(o_.checkpoints, 0)) c.marks.erase(c.marks.begin());
         ensure_stateless_mark(c, at);
         c.stamp = clock_;
@@ -6032,7 +6033,7 @@ private:
                     const int64_t take_n = std::min(rs.keep, need - rs.first);
                     if (take_n > 0) e_.load_rows(rs.data, rs.first, rs.count, rs.first, take_n);
                 }
-                e_.load_state(state_at(in, need), need);
+                timed_load_state(state_at(in, need), need);
             } catch (...) {
                 clear_slot_keep_gpu(cur_);
                 e_.reset();
@@ -8714,7 +8715,7 @@ private:
             if (o_.log && !msg.empty()) std::fprintf(o_.log, "strata-poly: %s\n", msg.c_str());
             return 0;
         }
-        e_.load_state(res.match_state.data(), dm.tokens);
+        timed_load_state(res.match_state.data(), dm.tokens);
 
         Slot in;
         in.seq = std::move(res.tokens);
@@ -8840,6 +8841,12 @@ private:
         AutoPrefixPruneGuard(const AutoPrefixPruneGuard&) = delete;
         AutoPrefixPruneGuard& operator=(const AutoPrefixPruneGuard&) = delete;
     };
+
+    void timed_load_state(const uint8_t* ptr, int64_t pos) {
+        const Clock::time_point lt0 = Clock::now();
+        e_.load_state(ptr, pos);
+        last_trace_.gdn_restore_ms += std::chrono::duration<double, std::milli>(Clock::now() - lt0).count();
+    }
 
     int64_t prefix_ = -1;           // prefix_at()'s place in the prompt being read; -1: none
     int64_t fork_ = -1;             // dynamic Radix fork-point checkpoint armed by resume(); -1: none

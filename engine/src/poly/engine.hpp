@@ -475,6 +475,8 @@ struct Stats {
     int64_t tmac_cpu_experts = 0;  ///< CPU experts computed through T-MAC bit-plane LUT kernels
     int64_t htod_bytes = 0;        ///< expert weight bytes transferred host-to-device (staging, ahead, swaps)
     int64_t htod_count = 0;        ///< number of expert HtoD transfer batches/uploads
+    int64_t graph_hits = 0;        ///< graph replay launches executed (launch_graph / step_replay)
+    int64_t graph_rebuilds = 0;    ///< graph captures/instantiations (record / record_step)
     double cpu_ms = 0, route_wait_ms = 0, stage_wait_ms = 0;
 };
 
@@ -523,6 +525,7 @@ struct PolyEngineAbiLayout {
     size_t eng_split_off;
 };
 
+struct DispatchSummary;
 class Engine;
 
 template <size_t OptSize, uint32_t Rev>
@@ -1056,6 +1059,8 @@ public:
     static size_t pinned_row_ring_bytes() noexcept;
 
     const Stats& stats() const;
+    /// Collect live startup dispatch path states and downgrades for TTRACE dispatch_summary.
+    DispatchSummary collect_dispatch_summary(int batch_slots);
     virtual PleTableStats ple_table_stats() const {
         return next_ ? next_->ple_table_stats() : PleTableStats{};
     }

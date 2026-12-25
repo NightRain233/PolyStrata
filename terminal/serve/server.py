@@ -3066,6 +3066,7 @@ class StrataEngine:
         self.terminal_stage_sample: dict | None = None
         self.trace_events: collections.deque = collections.deque(maxlen=4096)
         self._trace_lock = threading.Lock()
+        self.dispatch_summary: dict | None = None
         self.binary_trace_events = "--trace-events" in args
         self.prefill_tok_s_mean = None
         self.progress = None             # (read, total) prompt tokens while a prompt is read, from PP lines
@@ -3504,6 +3505,8 @@ class StrataEngine:
                         self.binary_trace_events = True
                         with self._trace_lock:
                             self.trace_events.append(ev)
+                            if ev.get("kind") == "dispatch_summary":
+                                self.dispatch_summary = ev
                 except (ValueError, TypeError):
                     pass
                 continue
@@ -4401,6 +4404,21 @@ class StrataEngine:
         if not valid:
             return ""
         return " extra_marks=" + ",".join(str(p) for p in valid)
+
+    _REQ_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
+
+    def req_id_key(self, cancel) -> str:
+        """`req_id=ID`: stable request correlation ID for TTRACE v2. Emitted only when the engine
+        advertised `req_id=1` in INFO, and never to Hy4 or split engines."""
+        info = getattr(self, "info", None)
+        if (getattr(self, "hy4_engine", False) or getattr(self, "split_engine", False)
+                or not isinstance(info, dict)
+                or info.get("req_id") != 1):
+            return ""
+        raw = getattr(cancel, "_strata_request_id", None) if cancel is not None else None
+        if not isinstance(raw, str) or not self._REQ_ID_RE.fullmatch(raw):
+            return ""
+        return f" req_id={raw}"
 
     def _send(self, text: str, proc0=None):
         btrace("send>", text[:60])
@@ -6529,6 +6547,7 @@ class StrataEngine:
                 k0 += "" if embeddings else self.extra_marks_key(eff_sampling, ids)
             if getattr(cancel, "_strata_decision", None) is not None:
                 k0 += cancel._strata_decision.wire()
+            k0 += self.req_id_key(cancel)
             return k0
 
         keys0 = _build_keys0(sampling)
@@ -8000,6 +8019,7 @@ class StrataEngine:
             keys += "" if embeddings else self.extra_marks_key(sampling, ids)
         if getattr(cancel, "_strata_decision", None) is not None:
             keys += cancel._strata_decision.wire()
+        keys += self.req_id_key(cancel)
         self._note_cvec(0 if " cvec=0" in keys else 1)
         if prefill_only:                                 # split serving (serve/split.py): read the prompt, make no token
             if embeddings or int(max_new) != 0:
@@ -13618,17 +13638,25 @@ class Service:
         now_ms = int(time.time() * 1000)
         raw_events: list[dict] = []
         binary_trace = False
+        dispatch_summary: dict | None = None
         eng = getattr(self, "engine", None)
         if eng is not None:
             binary_trace = bool(getattr(eng, "binary_trace_events", False))
             lock = getattr(eng, "_trace_lock", None)
             buf = getattr(eng, "trace_events", None)
-            if buf is not None:
-                if lock is not None:
-                    with lock:
+            if lock is not None:
+                with lock:
+                    if buf is not None:
                         raw_events = list(buf)
-                else:
+                    ds = getattr(eng, "dispatch_summary", None)
+                    if isinstance(ds, dict):
+                        dispatch_summary = ds
+            else:
+                if buf is not None:
                     raw_events = list(buf)
+                ds = getattr(eng, "dispatch_summary", None)
+                if isinstance(ds, dict):
+                    dispatch_summary = ds
         if not raw_events:
             with self.status_lock:
                 hist = list(self.history)
@@ -13641,7 +13669,7 @@ class Service:
                 decode_ms = float(rec.get("decode_ms") or 0.0)
                 dur_ms = (prompt_ms + decode_ms) or (float(dur_s or 0.0) * 1000.0)
                 end_ms = int(round(float(t_start_s) * 1000.0 + dur_ms))
-                raw_events.append({
+                fb_ev = {
                     "kind": "request_done",
                     "source": "history_fallback",
                     "ts_ms": end_ms,
@@ -13655,7 +13683,11 @@ class Service:
                     "finish": str(rec.get("finish") or ""),
                     "hit_rate": rec.get("hit_rate"),
                     "pcie_share": rec.get("pcie_share"),
-                })
+                }
+                req_id = rec.get("id") or rec.get("request_id")
+                if isinstance(req_id, str) and req_id:
+                    fb_ev["req_id"] = req_id
+                raw_events.append(fb_ev)
         events: list[dict] = []
         for ev in raw_events:
             ts = ev.get("ts_ms")
@@ -13682,7 +13714,7 @@ class Service:
             if until_ms is not None and start_ts > until_ms:
                 continue
             events.append(ev)
-        return {
+        snap = {
             "schema": "polystrata.trace/v1",
             "server_time_ms": now_ms,
             "engine": {
@@ -13693,6 +13725,9 @@ class Service:
             },
             "events": events,
         }
+        if dispatch_summary is not None:
+            snap["dispatch_summary"] = dispatch_summary
+        return snap
 
     def prometheus(self) -> str:
         """GET /metrics/prometheus: the totals and what is running in Prometheus' text format, under llama-server's

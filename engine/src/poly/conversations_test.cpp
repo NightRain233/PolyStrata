@@ -19905,12 +19905,19 @@ void multi_resident_bco_warm_resume_tests() {
         // 8b. Follower matching >= kv_cow_len (256, rewinding suffix from 402 -> 256) SUCCEEDS, preserves child's
         //     divergent tail in RAM via branch_kv_cow, and keeps slab bound!
         const size_t parked_before_8b = kept.parked();
+        const auto trace_before_8b = kept.last_resume_trace();
         const auto p_ok = kept.peek_warm_resident_for_bco(at_cow_end, {seq_lead});
         check(p_ok.gpu_seq == seq_cow && p_ok.reused == 256 && p_ok.need_rewind,
               "warm-bco-8b: peek allows warm BCO at r == kv_cow_len (256) with need_rewind=true");
         const auto a_ok = kept.acquire_warm_resident_for_bco(at_cow_end, {seq_lead});
         check(a_ok.gpu_seq == seq_cow && a_ok.reused == 256 && a_ok.need_rewind,
               "warm-bco-8b: acquire succeeds at r == kv_cow_len (256)");
+        const auto trace_after_8b = kept.last_resume_trace();
+        check(trace_after_8b.gdn_restore_ms == trace_before_8b.gdn_restore_ms &&
+                  trace_after_8b.branch_ms == trace_before_8b.branch_ms &&
+                  trace_after_8b.cut_ms == trace_before_8b.cut_ms &&
+                  trace_after_8b.kv_cow_hit == trace_before_8b.kv_cow_hit,
+              "warm-bco-8b: acquire_warm_resident_for_bco does not pollute last_resume_trace");
         check(kept.parked() == parked_before_8b + 1,
               "warm-bco-8b: child's divergent suffix tail preserved in RAM via branch_kv_cow");
         eng.bind(seq_cow);
@@ -20399,6 +20406,37 @@ int main() {
     multi_resident_disk_store_flush_and_teardown_test();
 #endif
     cached_logits_exact_resume_cases();
+    // ResumeTrace::gdn_restore_ms is populated when resume() calls load_state() and stays 0.0 on fresh miss.
+    {
+        struct DelayedLoadStateEngine : Fake {
+            int load_calls = 0;
+            void load_state(const uint8_t* src, int64_t pos) {
+                ++load_calls;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                Fake::load_state(src, pos);
+            }
+        };
+        DelayedLoadStateEngine eng;
+        CacheOptions o = options(16, 2);
+        o.every = 64;
+        Conversations<DelayedLoadStateEngine> kept(eng, o);
+        const std::vector<int32_t> pfx = text(9901, 64);
+        const std::vector<int32_t> p1 = pfx + text(9902, 32);
+        const int64_t r0 = kept.resume(p1);
+        check(r0 == 0 && kept.last_resume_trace().gdn_restore_ms == 0.0,
+              "gdn_restore_ms: fresh miss reports 0.0");
+        for (size_t i = 0; i < p1.size(); ++i) {
+            kept.before((int64_t) i, i + 1 == p1.size());
+            eng.eval(&p1[i], 1);
+            kept.read(&p1[i], 1);
+        }
+        kept.prompt_was((int64_t) p1.size());
+        const std::vector<int32_t> p2 = pfx + text(9903, 16);
+        const int64_t r1 = kept.resume(p2);
+        const auto tr = kept.last_resume_trace();
+        check(r1 == 64 && eng.load_calls >= 1 && tr.gdn_restore_ms > 0.0,
+              "gdn_restore_ms: checkpoint rewind populates positive gdn_restore_ms");
+    }
     std::printf("conversations_test: %d checks passed\n", checks);
     return 0;
 }
