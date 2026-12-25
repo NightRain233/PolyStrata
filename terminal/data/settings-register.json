@@ -31562,6 +31562,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_Q6N8_WIDE_HEAD",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/repack.cpp",
+     "line": 1068,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-26",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-26",
+   "status": "research",
+   "owner": "metal/poly",
+   "note": "Opt-in (=1, default OFF) wide-N (TN=32) cooperative row-major [rows, no] TileQ6K_N8 kernels for non-indexed planar Q6_K rows 33..64 (r64/r256) and rows 65..128 (r256) on Apple10.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_Q8_DECODE_V2",
    "backends": [
     "metal"

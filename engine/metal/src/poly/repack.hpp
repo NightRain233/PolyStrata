@@ -172,6 +172,14 @@ bool metal_planar_q6k_tm32_ft1_enabled() noexcept;
 /// Test-only runtime override for STRATA_METAL_PLANAR_Q6K_TM32_FT1 (-1 = env default, 0 = off, 1 = on).
 void metal_planar_q6k_tm32_ft1_set_override(int v) noexcept;
 
+/// Opt-in gate (STRATA_METAL_Q6N8_WIDE_HEAD, default false):
+/// Dispatches wide-N (TN=32) cooperative row-major [rows, no] TileQ6K_N8 kernels for non-indexed
+/// planar Q6_K rows 33..64 (when r64/r256 enabled) and rows 65..128 (when r256 enabled).
+bool metal_q6n8_wide_head_enabled() noexcept;
+
+/// Test-only runtime override for STRATA_METAL_Q6N8_WIDE_HEAD (-1 = env default, 0 = off, 1 = on).
+void metal_q6n8_wide_head_set_override(int v) noexcept;
+
 /// Load-time gating & mutual exclusion for STRATA_METAL_PLANAR_Q6K.
 /// Intentionally allows opt_.metal_balanced when big_ram_ok (metal_small_ram_cap() == SIZE_MAX);
 /// shrink_cache() and D2H copies guard planar_q6_n8 layers directly.
@@ -269,7 +277,10 @@ namespace metal_detail {
 /// Pure env/override check for STRATA_METAL_PLANAR_Q6K_TM32_FT1 (for policy tests on all Macs).
 bool planar_q6k_tm32_ft1_flag_on() noexcept;
 
-/// Compile-only verification of all 21 Apple10 MPP matmul2d planar pipelines (Safe + Fast).
+/// Pure env/override check for STRATA_METAL_Q6N8_WIDE_HEAD (for policy tests on all Macs).
+bool q6n8_wide_head_flag_on() noexcept;
+
+/// Compile-only verification of all Apple10 MPP matmul2d planar pipelines (Safe + Fast).
 /// Used by unit tests on macOS 26+ (including non-Apple10 M1-M4); never called on production paths.
 bool verify_planar_pack_a10_pipelines_compile(std::string* err_out = nullptr);
 }  // namespace metal_detail

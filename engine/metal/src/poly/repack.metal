@@ -2784,6 +2784,370 @@ kernel decltype(poly_a10_q6_k_n8_gemm_tm64_t<2, false>) poly_a10_q6_k_n8_gemm_tm
 template [[host_name("poly_a10_q6_k_n8_gemm_tm64_gy_k2")]]
 kernel decltype(poly_a10_q6_k_n8_gemm_tm64_t<2, true>) poly_a10_q6_k_n8_gemm_tm64_t<2, true>;
 
+// ---- 3b. Opt-in Wide-N (TN=32) Cooperative TGSM Q6_K_N8 Apple10 GEMM (row-major [rows, no]) ----
+// Decodes TN=32 columns into shared FP16 threadgroup memory once per (sb, n6) half-block so all
+// simdgroups reuse the same weights across rows. Strictly emits row-major [rows, no] FP32 output.
+template <int QD>
+static inline void rpk_wt_decode_q6_qd(threadgroup half* dst_row, int base_k, uint q,
+                                       uint qla, uint qlb, uint qha, uint qhb,
+                                       float dsa, float dsb) {
+    half4 wa, wb;
+    rpk_decode_q6_pair_h<QD>(qla, qlb, qha, qhb, dsa, dsb, wa, wb);
+    *reinterpret_cast<threadgroup half4*>(dst_row + base_k + QD * 32 + int(q) * 4) = wa;
+    *reinterpret_cast<threadgroup half4*>(dst_row + base_k + QD * 32 + 16 + int(q) * 4) = wb;
+}
+
+template <int TN, int NSG, int HALF_K>
+static inline void rpk_wt_decode_q6_n8_fast(device const uchar* w_base, int n0, int nb, int sb,
+                                            int n6_sel, ushort sg, ushort lane,
+                                            threadgroup half* sW) {
+    constexpr int N_STRIPES = TN / 8;
+    const uint tr = uint(lane) >> 2u;
+    const uint q = uint(lane) & 3u;
+    const int n6_lo = (HALF_K == 256) ? 0 : n6_sel;
+    const int n6_hi = (HALF_K == 256) ? 2 : (n6_sel + 1);
+    for (int st = int(sg); st < N_STRIPES; st += NSG) {
+        const int g = (n0 >> 3) + st;
+        device const uchar* tile = w_base + (ulong(g) * ulong(nb) + ulong(sb)) * 1680ul;
+        const float d_f = float(*reinterpret_cast<device const half*>(tile + 1664ul + ulong(tr) * 2ul));
+        device const uint4* body = reinterpret_cast<device const uint4*>(tile + ulong(tr) * 208ul);
+        const uint4 sc = body[12];
+        const uint4 qhp = body[8u + q];
+        threadgroup half* dst_row = sW + (st * 8 + int(tr)) * HALF_K;
+        for (int n6 = n6_lo; n6 < n6_hi; ++n6) {
+            const uint4 ql = body[4u * uint(n6) + q];
+            const float4 ds_lo = float4(as_type<char4>(n6 ? sc.z : sc.x)) * d_f;
+            const float4 ds_hi = float4(as_type<char4>(n6 ? sc.w : sc.y)) * d_f;
+            const uint qha = n6 ? qhp.z : qhp.x;
+            const uint qhb = n6 ? qhp.w : qhp.y;
+            const int base_k = (HALF_K == 256) ? (n6 * 128) : 0;
+            rpk_wt_decode_q6_qd<0>(dst_row, base_k, q, ql.x, ql.y, qha, qhb, ds_lo.x, ds_lo.y);
+            rpk_wt_decode_q6_qd<1>(dst_row, base_k, q, ql.z, ql.w, qha, qhb, ds_lo.z, ds_lo.w);
+            rpk_wt_decode_q6_qd<2>(dst_row, base_k, q, ql.x, ql.y, qha, qhb, ds_hi.x, ds_hi.y);
+            rpk_wt_decode_q6_qd<3>(dst_row, base_k, q, ql.z, ql.w, qha, qhb, ds_hi.z, ds_hi.w);
+        }
+    }
+}
+
+template <int TN, int NSG, int HALF_K>
+static inline void rpk_wt_decode_q6_n8_tail(device const uchar* w_base, int n0, int no, int no_full,
+                                            int nb, int sb, int n6_sel, ushort sg, ushort lane,
+                                            threadgroup half* sW) {
+    constexpr int N_STRIPES = TN / 8;
+    const uint tr = uint(lane) >> 2u;
+    const uint q = uint(lane) & 3u;
+    const int n6_lo = (HALF_K == 256) ? 0 : n6_sel;
+    const int n6_hi = (HALF_K == 256) ? 2 : (n6_sel + 1);
+    for (int st = int(sg); st < N_STRIPES; st += NSG) {
+        const int col = n0 + st * 8 + int(tr);
+        threadgroup half* dst_row = sW + (st * 8 + int(tr)) * HALF_K;
+        if (col < no) {
+            device const uchar* bp = nullptr;
+            device const uchar* dp = nullptr;
+            ulong bs = 0ul, ds = 0ul;
+            rpk_q6_row_setup(w_base, col, no_full, nb, sb, bp, bs, dp, ds);
+            const float d_f = float(*reinterpret_cast<device const half*>(dp));
+            device const uint4* body = reinterpret_cast<device const uint4*>(bp);
+            const uint4 sc = body[12];
+            const uint4 qhp = body[8u + q];
+            for (int n6 = n6_lo; n6 < n6_hi; ++n6) {
+                const uint4 ql = body[4u * uint(n6) + q];
+                const float4 ds_lo = float4(as_type<char4>(n6 ? sc.z : sc.x)) * d_f;
+                const float4 ds_hi = float4(as_type<char4>(n6 ? sc.w : sc.y)) * d_f;
+                const uint qha = n6 ? qhp.z : qhp.x;
+                const uint qhb = n6 ? qhp.w : qhp.y;
+                const int base_k = (HALF_K == 256) ? (n6 * 128) : 0;
+                rpk_wt_decode_q6_qd<0>(dst_row, base_k, q, ql.x, ql.y, qha, qhb, ds_lo.x, ds_lo.y);
+                rpk_wt_decode_q6_qd<1>(dst_row, base_k, q, ql.z, ql.w, qha, qhb, ds_lo.z, ds_lo.w);
+                rpk_wt_decode_q6_qd<2>(dst_row, base_k, q, ql.x, ql.y, qha, qhb, ds_hi.x, ds_hi.y);
+                rpk_wt_decode_q6_qd<3>(dst_row, base_k, q, ql.z, ql.w, qha, qhb, ds_hi.z, ds_hi.w);
+            }
+        } else {
+            for (int n6 = n6_lo; n6 < n6_hi; ++n6) {
+                const int base_k = (HALF_K == 256) ? (n6 * 128) : 0;
+                #pragma clang loop unroll(full)
+                for (int qd = 0; qd < 4; ++qd) {
+                    *reinterpret_cast<threadgroup half4*>(dst_row + base_k + qd * 32 + int(q) * 4) = half4(0.0h);
+                    *reinterpret_cast<threadgroup half4*>(dst_row + base_k + qd * 32 + 16 + int(q) * 4) = half4(0.0h);
+                }
+            }
+        }
+    }
+}
+
+template <int TOTAL_M, int MT, int TN, int NSG, int HALF_K>
+kernel void poly_a10_q6_k_n8_gemm_wt_t(constant PlanarGemmF16Args& a [[buffer(0)]],
+                                       uint3 tg [[threadgroup_position_in_grid]],
+                                       ushort sg [[simdgroup_index_in_threadgroup]],
+                                       ushort lane [[thread_index_in_simdgroup]]) {
+    constexpr int M_PER_SG = TOTAL_M / NSG;
+    constexpr int N_ACC = M_PER_SG / MT;
+    static_assert(N_ACC == 1 || N_ACC == 2, "unsupported N_ACC");
+    constexpr int N_N6 = (HALF_K == 256) ? 1 : 2;
+    constexpr int N_K32 = HALF_K / 32;
+
+    const int n0 = int(tg.x) * TN;
+    if (n0 >= a.no) return;
+    if (a.rows < MT || a.rows > TOTAL_M) return;
+
+    const int nb = a.ni >> 8;
+    const int no_full = a.no_full;
+    const int full_rows = no_full & ~7;
+    const bool full_n_stripe = (n0 + TN <= full_rows) && (n0 + TN <= a.no);
+    const int r_base0 = int(sg) * M_PER_SG;
+
+    threadgroup half sW[TN * HALF_K];
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tW(sW, dextents<int32_t, 2>(HALF_K, TN));
+    device half* x_ptr = const_cast<device half*>(static_cast<device const half*>(a.x));
+    device float* C = static_cast<device float*>(a.y);
+    device const uchar* w_base = static_cast<device const uchar*>(a.w);
+    const bool full_n =
+        (n0 + TN <= a.no) && ((a.no & 3) == 0) && ((reinterpret_cast<ulong>(C) & 15ul) == 0ul);
+
+    constexpr auto desc = matmul2d_descriptor(MT, TN, 32, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    auto mW_init = tW.slice(0, 0);
+
+    // Fast path: full TOTAL_M rows and full 8-row weight stripes — single tX tensor matches
+    // Gate 0 ref_single_tx codegen (avoiding dual-tensor address overhead on R=128/R=64).
+    if (a.rows == TOTAL_M && full_n_stripe) {
+        tensor<device half, dextents<int32_t, 2>, tensor_inline> tX(
+            x_ptr + ulong(r_base0) * ulong(a.ni), dextents<int32_t, 2>(a.ni, M_PER_SG));
+        auto mA_init = tX.slice(0, 0);
+        auto acc0 = op.template get_destination_cooperative_tensor<
+            __tensor_ops_detail::__remove_addrspace_t<decltype(mA_init)>,
+            __tensor_ops_detail::__remove_addrspace_t<decltype(mW_init)>, float>();
+        auto acc1 = op.template get_destination_cooperative_tensor<
+            __tensor_ops_detail::__remove_addrspace_t<decltype(mA_init)>,
+            __tensor_ops_detail::__remove_addrspace_t<decltype(mW_init)>, float>();
+        const uint16_t cap = acc0.get_capacity();
+        for (uint16_t i = 0; i < cap; ++i) {
+            if (acc0.is_valid_element(i)) {
+                acc0[i] = 0.0f;
+                if constexpr (N_ACC >= 2) acc1[i] = 0.0f;
+            }
+        }
+        for (int sb = 0; sb < nb; ++sb) {
+            for (int n6 = 0; n6 < N_N6; ++n6) {
+                rpk_wt_decode_q6_n8_fast<TN, NSG, HALF_K>(w_base, n0, nb, sb, n6, sg, lane, sW);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                const int kb = (sb << 8) + ((HALF_K == 256) ? 0 : (n6 << 7));
+                #pragma clang loop unroll(full)
+                for (int ks = 0; ks < N_K32; ++ks) {
+                    auto mW = tW.slice(ks * 32, 0);
+                    auto mA_0 = tX.slice(kb + ks * 32, 0);
+                    op.run(mA_0, mW, acc0);
+                    if constexpr (N_ACC >= 2) {
+                        auto mA_1 = tX.slice(kb + ks * 32, MT);
+                        op.run(mA_1, mW, acc1);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+        if (full_n) {
+            device float* dst = C + ulong(r_base0) * ulong(a.no) + ulong(n0);
+            tensor<device float, dextents<int32_t, 2>, tensor_inline> tY(
+                dst, dextents<int32_t, 2>(a.no, M_PER_SG));
+            acc0.store(tY.slice(0, 0));
+            if constexpr (N_ACC >= 2) acc1.store(tY.slice(0, MT));
+        } else {
+            for (uint16_t i = 0; i < cap; ++i) {
+                if (acc0.is_valid_element(i)) {
+                    const auto ix = acc0.get_multidimensional_index(i);
+                    const int gc = n0 + int(ix[0]);
+                    if (gc < a.no) {
+                        C[ulong(r_base0 + int(ix[1])) * ulong(a.no) + ulong(gc)] = acc0[i];
+                        if constexpr (N_ACC >= 2) {
+                            C[ulong(r_base0 + MT + int(ix[1])) * ulong(a.no) + ulong(gc)] = acc1[i];
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    const bool has_0 = (r_base0 < a.rows);
+    const bool full_m0 = has_0 && (r_base0 + MT <= a.rows);
+    const int r_load0 = has_0 ? (full_m0 ? r_base0 : (a.rows - MT)) : 0;
+
+    const int r_base1 = r_base0 + MT;
+    const bool has_1 = (N_ACC >= 2) && (r_base1 < a.rows);
+    const bool full_m1 = has_1 && (r_base1 + MT <= a.rows);
+    const int r_load1 = has_1 ? (full_m1 ? r_base1 : (a.rows - MT)) : 0;
+
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tX0(
+        x_ptr + ulong(r_load0) * ulong(a.ni), dextents<int32_t, 2>(a.ni, MT));
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tX1(
+        x_ptr + ulong(r_load1) * ulong(a.ni), dextents<int32_t, 2>(a.ni, MT));
+
+    auto mA_init = tX0.slice(0, 0);
+    auto acc0 = op.template get_destination_cooperative_tensor<
+        __tensor_ops_detail::__remove_addrspace_t<decltype(mA_init)>,
+        __tensor_ops_detail::__remove_addrspace_t<decltype(mW_init)>, float>();
+    auto acc1 = op.template get_destination_cooperative_tensor<
+        __tensor_ops_detail::__remove_addrspace_t<decltype(mA_init)>,
+        __tensor_ops_detail::__remove_addrspace_t<decltype(mW_init)>, float>();
+
+    const uint16_t cap = acc0.get_capacity();
+    if (has_0) {
+        for (uint16_t i = 0; i < cap; ++i) {
+            if (acc0.is_valid_element(i)) acc0[i] = 0.0f;
+        }
+    }
+    if constexpr (N_ACC >= 2) {
+        if (has_1) {
+            for (uint16_t i = 0; i < cap; ++i) {
+                if (acc1.is_valid_element(i)) acc1[i] = 0.0f;
+            }
+        }
+    }
+
+    for (int sb = 0; sb < nb; ++sb) {
+        for (int n6 = 0; n6 < N_N6; ++n6) {
+            if (full_n_stripe) {
+                rpk_wt_decode_q6_n8_fast<TN, NSG, HALF_K>(w_base, n0, nb, sb, n6, sg, lane, sW);
+            } else {
+                rpk_wt_decode_q6_n8_tail<TN, NSG, HALF_K>(w_base, n0, a.no, no_full, nb, sb, n6, sg, lane, sW);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const int kb = (sb << 8) + ((HALF_K == 256) ? 0 : (n6 << 7));
+            #pragma clang loop unroll(full)
+            for (int ks = 0; ks < N_K32; ++ks) {
+                auto mW = tW.slice(ks * 32, 0);
+                if (has_0) {
+                    auto mA_0 = tX0.slice(kb + ks * 32, 0);
+                    op.run(mA_0, mW, acc0);
+                }
+                if constexpr (N_ACC >= 2) {
+                    if (has_1) {
+                        auto mA_1 = tX1.slice(kb + ks * 32, 0);
+                        op.run(mA_1, mW, acc1);
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    if (has_0) {
+        if (full_m0 && full_n) {
+            device float* dst0 = C + ulong(r_base0) * ulong(a.no) + ulong(n0);
+            tensor<device float, dextents<int32_t, 2>, tensor_inline> tY0(
+                dst0, dextents<int32_t, 2>(a.no, MT));
+            acc0.store(tY0.slice(0, 0));
+        } else {
+            for (uint16_t i = 0; i < cap; ++i) {
+                if (acc0.is_valid_element(i)) {
+                    const auto ix = acc0.get_multidimensional_index(i);
+                    const int gr = r_load0 + int(ix[1]);
+                    const int gc = n0 + int(ix[0]);
+                    if (gr >= r_base0 && gr < a.rows && gc < a.no) {
+                        C[ulong(gr) * ulong(a.no) + ulong(gc)] = acc0[i];
+                    }
+                }
+            }
+        }
+    }
+    if constexpr (N_ACC >= 2) {
+        if (has_1) {
+            if (full_m1 && full_n) {
+                device float* dst1 = C + ulong(r_base1) * ulong(a.no) + ulong(n0);
+                tensor<device float, dextents<int32_t, 2>, tensor_inline> tY1(
+                    dst1, dextents<int32_t, 2>(a.no, MT));
+                acc1.store(tY1.slice(0, 0));
+            } else {
+                for (uint16_t i = 0; i < cap; ++i) {
+                    if (acc1.is_valid_element(i)) {
+                        const auto ix = acc1.get_multidimensional_index(i);
+                        const int gr = r_load1 + int(ix[1]);
+                        const int gc = n0 + int(ix[0]);
+                        if (gr >= r_base1 && gr < a.rows && gc < a.no) {
+                            C[ulong(gr) * ulong(a.no) + ulong(gc)] = acc1[i];
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+template <int TOTAL_M, int MT, int TN, int NSG, int HALF_K>
+kernel void poly_a10_q6_k_n8_gemm_wt_fast_t(constant PlanarGemmF16Args& a [[buffer(0)]],
+                                            uint3 tg [[threadgroup_position_in_grid]],
+                                            ushort sg [[simdgroup_index_in_threadgroup]],
+                                            ushort lane [[thread_index_in_simdgroup]]) {
+    constexpr int M_PER_SG = TOTAL_M / NSG;
+    constexpr int N_ACC = M_PER_SG / MT;
+    static_assert(N_ACC == 1 || N_ACC == 2, "unsupported N_ACC");
+    constexpr int N_N6 = (HALF_K == 256) ? 1 : 2;
+    constexpr int N_K32 = HALF_K / 32;
+
+    const int n0 = int(tg.x) * TN;
+    const int r_sg = int(sg) * M_PER_SG;
+    const int nb = a.ni >> 8;
+
+    threadgroup half sW[TN * HALF_K];
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tW(sW, dextents<int32_t, 2>(HALF_K, TN));
+    device half* x_ptr = const_cast<device half*>(static_cast<device const half*>(a.x)) + ulong(r_sg) * ulong(a.ni);
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tX(x_ptr, dextents<int32_t, 2>(a.ni, M_PER_SG));
+
+    constexpr auto desc = matmul2d_descriptor(MT, TN, 32, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    auto mA_init = tX.slice(0, 0);
+    auto mW_init = tW.slice(0, 0);
+    auto acc0 = op.template get_destination_cooperative_tensor<
+        __tensor_ops_detail::__remove_addrspace_t<decltype(mA_init)>,
+        __tensor_ops_detail::__remove_addrspace_t<decltype(mW_init)>, float>();
+    auto acc1 = op.template get_destination_cooperative_tensor<
+        __tensor_ops_detail::__remove_addrspace_t<decltype(mA_init)>,
+        __tensor_ops_detail::__remove_addrspace_t<decltype(mW_init)>, float>();
+    const uint16_t cap = acc0.get_capacity();
+    for (uint16_t i = 0; i < cap; ++i) {
+        if (acc0.is_valid_element(i)) {
+            acc0[i] = 0.0f;
+            if constexpr (N_ACC >= 2) acc1[i] = 0.0f;
+        }
+    }
+
+    device const uchar* w_base = static_cast<device const uchar*>(a.w);
+    for (int sb = 0; sb < nb; ++sb) {
+        for (int n6 = 0; n6 < N_N6; ++n6) {
+            rpk_wt_decode_q6_n8_fast<TN, NSG, HALF_K>(w_base, n0, nb, sb, n6, sg, lane, sW);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const int kb = (sb << 8) + ((HALF_K == 256) ? 0 : (n6 << 7));
+            #pragma clang loop unroll(full)
+            for (int ks = 0; ks < N_K32; ++ks) {
+                auto mW = tW.slice(ks * 32, 0);
+                auto mA_0 = tX.slice(kb + ks * 32, 0);
+                op.run(mA_0, mW, acc0);
+                if constexpr (N_ACC >= 2) {
+                    auto mA_1 = tX.slice(kb + ks * 32, MT);
+                    op.run(mA_1, mW, acc1);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    device float* dst = static_cast<device float*>(a.y) + ulong(r_sg) * ulong(a.no) + ulong(n0);
+    tensor<device float, dextents<int32_t, 2>, tensor_inline> tY(dst, dextents<int32_t, 2>(a.no, M_PER_SG));
+    acc0.store(tY.slice(0, 0));
+    if constexpr (N_ACC >= 2) acc1.store(tY.slice(0, MT));
+}
+
+template [[host_name("poly_a10_q6_k_n8_gemm_wt64_32x32_k2")]]
+kernel decltype(poly_a10_q6_k_n8_gemm_wt_t<64, 32, 32, 2, 128>) poly_a10_q6_k_n8_gemm_wt_t<64, 32, 32, 2, 128>;
+
+template [[host_name("poly_a10_q6_k_n8_gemm_sm128_tn32_k4")]]
+kernel decltype(poly_a10_q6_k_n8_gemm_wt_t<128, 16, 32, 4, 128>) poly_a10_q6_k_n8_gemm_wt_t<128, 16, 32, 4, 128>;
+
+template [[host_name("poly_a10_q6_k_n8_gemm_sm128_tn32_fast_k4")]]
+kernel decltype(poly_a10_q6_k_n8_gemm_wt_fast_t<128, 16, 32, 4, 128>) poly_a10_q6_k_n8_gemm_wt_fast_t<128, 16, 32, 4, 128>;
+
 // ---- 4. Apples-to-Apples Raw GGML Q6_K Apple10 COOP_K4 Baseline (Dense & MoE) ----
 template <int K_SG, bool MOE>
 kernel void poly_a10_raw_q6_k_gemm_t(constant PlanarGemmF16Args& a [[buffer(0)]],
