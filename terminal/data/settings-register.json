@@ -26429,6 +26429,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_GDN_WY_M3",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/recurrent.cpp",
+     "line": 814,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in pure Metal 3 (MSL 3.1) simdgroup_half8x8 chunkwise WY GDN prefill (dim == 128, chunk == 64, FP32 and BF16 state, leased DqStore scratch with zero persistent decode VRAM); default OFF. Set =1 with --metal-optimize to enable.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_GDN_WY_V3",
    "backends": [
     "metal"
