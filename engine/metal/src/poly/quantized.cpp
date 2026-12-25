@@ -7,6 +7,7 @@
 #include "launch.hpp"
 #include "hw_topo.hpp"
 #include "quantized.hpp"
+#include "gemm_swizzle.hpp"
 #include "repack.hpp"
 #include "moe_mpp.hpp"
 #include "moe_mpp_a10.hpp"
@@ -1577,9 +1578,15 @@ bool mm_gemm_ex(const void* a,const void* b,float* y,int m,int n,int k,GemmPrec 
             }
         }
     }
-    int tm=64,tn=64,sg=4;
     const bool force_auto_tile = gemm_auto_tile_override_mode.load(std::memory_order_relaxed) > 0 &&
                                  gemm_auto_tile_override_force.load(std::memory_order_relaxed);
+    if(prec!=GemmPrec::F32 && m>=128 && n>=128 && (!use_gemm_64() || force_auto_tile)) {
+        const GemmSwizzlePrec swiz_prec = prec==GemmPrec::F16 ? GemmSwizzlePrec::F16
+                                        : (prec==GemmPrec::F16_BF16 ? GemmSwizzlePrec::F16_BF16
+                                                                    : GemmSwizzlePrec::BF16);
+        if(try_dispatch_gemm_swizzle(a,b,y,m,n,k,swiz_prec,s,modes,sizes)) return true;
+    }
+    int tm=64,tn=64,sg=4;
     if(prec==GemmPrec::F32) {
         tn=n<=32?32:64;
     } else if(n<=32) {
@@ -3191,6 +3198,7 @@ bool try_dense_i8_mul(const DenseI8Config& cfg, const void* w, int type, int64_t
     constexpr int gemm_sg = 4;
     bool use_reduce_v4 = false;
     const char* gemm_kname = nullptr;
+    DenseI8RowTile row_tile_ov = DenseI8RowTile::Auto;
     if (is_k256) {
         if (nr <= 512) {
             gemm_tm = 128; gemm_tn = 32;
@@ -3203,7 +3211,8 @@ bool try_dense_i8_mul(const DenseI8Config& cfg, const void* w, int type, int64_t
             gemm_kname = "poly_gemm_i8_k256_64_64";
         }
     } else {
-        const auto tile_ov = static_cast<DenseI8RowTile>(dense_i8_row_tile_override.load(std::memory_order_relaxed));
+        row_tile_ov = static_cast<DenseI8RowTile>(dense_i8_row_tile_override.load(std::memory_order_relaxed));
+        const auto tile_ov = row_tile_ov;
         const bool can_splitk = (nc >= 512 && (nc % 256) == 0);
         const auto can_splitk_n = [&](int sk) -> bool {
             return (nc % 256) == 0 && (nc / 256) >= sk;
@@ -3535,6 +3544,10 @@ bool try_dense_i8_mul(const DenseI8Config& cfg, const void* w, int type, int64_t
             gpu::metal::Access::W
         };
         const size_t sizes[5] = {x_i8_raw, w_i8_raw, xs_raw, ws_raw, 4ULL * u_tot * u_nr};
+        if (!is_k256 && row_tile_ov == DenseI8RowTile::Auto && total >= 128 && nr >= 128 &&
+            try_dispatch_gemm_i8_row_swizzle(x_i8, w_i8, xs, ws, y, int(total), int(nr), int(nc), s, modes, sizes)) {
+            return true;
+        }
         const uint32_t gx = uint32_t((uint64_t(u_nr) + uint64_t(gemm_tn) - 1ULL) / uint64_t(gemm_tn));
         const uint32_t gy = uint32_t((uint64_t(u_tot) + uint64_t(gemm_tm) - 1ULL) / uint64_t(gemm_tm));
         dispatch("poly_mm", mm_source(), gemm_kname, ga, s, {gx, gy, 1}, uint32_t(gemm_sg * 32),

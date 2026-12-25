@@ -26565,6 +26565,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_GEMM_SWIZZLE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/gemm_swizzle.cpp",
+     "line": 43,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Apple10 Metal 4 MPP 2D Swizzle-M (GROUP_M=8) dense GEMM with 64x64_sg2 and 128x64_sg4 tiles for FP16/BF16 and per-row INT8 prefill (0=off [default], 1=on; fails closed on non-Apple10 with 0 extra pipelines and 0 extra bytes).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_GEMM_TILES",
    "backends": [
     "metal"
