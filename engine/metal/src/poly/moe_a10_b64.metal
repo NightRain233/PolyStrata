@@ -261,15 +261,16 @@ static inline float b64_dot_q6k_16lane_h4(device const uchar* bl, uint n6, uint 
     const uint q1 = (ql1 & 0x0F0F0F0Fu)         | ((qh << 2u) & 0x30303030u);
     const uint q2 = ((ql0 >> 4u) & 0x0F0F0F0Fu) | (qh & 0x30303030u);
     const uint q3 = ((ql1 >> 4u) & 0x0F0F0F0Fu) | ((qh >> 2u) & 0x30303030u);
-    const half4 p0 = (half4(as_type<uchar4>(q0)) - 32.0h) * x0;
-    const half4 p1 = (half4(as_type<uchar4>(q1)) - 32.0h) * x1;
-    const half4 p2 = (half4(as_type<uchar4>(q2)) - 32.0h) * x2;
-    const half4 p3 = (half4(as_type<uchar4>(q3)) - 32.0h) * x3;
+    // mid_h (SwiGLU output) can reach +/-65504.0h; (q - 32) in [-32, 31] overflows half at |x|>=1024.
+    const float4 p0 = (float4(as_type<uchar4>(q0)) - 32.0f) * float4(x0);
+    const float4 p1 = (float4(as_type<uchar4>(q1)) - 32.0f) * float4(x1);
+    const float4 p2 = (float4(as_type<uchar4>(q2)) - 32.0f) * float4(x2);
+    const float4 p3 = (float4(as_type<uchar4>(q3)) - 32.0f) * float4(x3);
     const float4 av = float4(
-        float(p0.x + p0.y) + float(p0.z + p0.w),
-        float(p1.x + p1.y) + float(p1.z + p1.w),
-        float(p2.x + p2.y) + float(p2.z + p2.w),
-        float(p3.x + p3.y) + float(p3.z + p3.w));
+        (p0.x + p0.y) + (p0.z + p0.w),
+        (p1.x + p1.y) + (p1.z + p1.w),
+        (p2.x + p2.y) + (p2.z + p2.w),
+        (p3.x + p3.y) + (p3.z + p3.w));
     return d_f * dot(sc_f, av);
 }
 
@@ -406,12 +407,24 @@ static inline void b64_gu_m1_body(device const uchar* wg_base,
             const half4 x1a = xb[16u * iq + 8u + 2u * ir],       x1b = xb[16u * iq + 8u + 2u * ir + 1u];
             const half4 x2a = xb[32u + 16u * iq + 2u * ir],      x2b = xb[32u + 16u * iq + 2u * ir + 1u];
             const half4 x3a = xb[32u + 16u * iq + 8u + 2u * ir], x3b = xb[32u + 16u * iq + 8u + 2u * ir + 1u];
-            const half4 s0h = x0a + x0b, s1h = x1a + x1b, s2h = x2a + x2b, s3h = x3a + x3b;
-            const float4 sy_f = float4(
-                float(s0h.x + s0h.y) + float(s0h.z + s0h.w),
-                float(s1h.x + s1h.y) + float(s1h.z + s1h.w),
-                float(s2h.x + s2h.y) + float(s2h.z + s2h.w),
-                float(s3h.x + s3h.y) + float(s3h.z + s3h.w));
+            float4 sy_f;
+            if constexpr (FMT == 3) {
+                const float4 s0f = float4(x0a) + float4(x0b), s1f = float4(x1a) + float4(x1b);
+                const float4 s2f = float4(x2a) + float4(x2b), s3f = float4(x3a) + float4(x3b);
+                sy_f = float4(
+                    (s0f.x + s0f.y) + (s0f.z + s0f.w),
+                    (s1f.x + s1f.y) + (s1f.z + s1f.w),
+                    (s2f.x + s2f.y) + (s2f.z + s2f.w),
+                    (s3f.x + s3f.y) + (s3f.z + s3f.w));
+            } else {
+                // Q4_K p0..p3 already overflow half at |x|>=1092, below s0h's |x|>16376 limit.
+                const half4 s0h = x0a + x0b, s1h = x1a + x1b, s2h = x2a + x2b, s3h = x3a + x3b;
+                sy_f = float4(
+                    float(s0h.x + s0h.y) + float(s0h.z + s0h.w),
+                    float(s1h.x + s1h.y) + float(s1h.z + s1h.w),
+                    float(s2h.x + s2h.y) + float(s2h.z + s2h.w),
+                    float(s3h.x + s3h.y) + float(s3h.z + s3h.w));
+            }
             {
                 const ulong ro = ulong(o0) * row_bytes + ulong(ib) * SB_BYTES;
                 ag0 += b64_dot_k45_8lane_h4<FMT>(wg_base + ro, iq, l0, q_off, sh_h, x0a, x0b, x1a, x1b, x2a, x2b, x3a, x3b, sy_f);
@@ -483,11 +496,13 @@ static inline void b64_dn_m1_body(device const uchar* w_base,
                 const half4 x1 = hb[16u * iq + 8u + ir];
                 const half4 x2 = hb[32u + 16u * iq + ir];
                 const half4 x3 = hb[32u + 16u * iq + 8u + ir];
+                // mid_h (SwiGLU output) can reach +/-65504.0h, overflowing half sy_f sums at |x|>32752
+                // (e.g. >=2 adjacent +/-65504.0h) and half Q4_K/Q5_K products at |x|>=2184 / |x|>=1057.
                 const float4 sy_f = float4(
-                    float(x0.x + x0.y) + float(x0.z + x0.w),
-                    float(x1.x + x1.y) + float(x1.z + x1.w),
-                    float(x2.x + x2.y) + float(x2.z + x2.w),
-                    float(x3.x + x3.y) + float(x3.z + x3.w));
+                    (float(x0.x) + float(x0.y)) + (float(x0.z) + float(x0.w)),
+                    (float(x1.x) + float(x1.y)) + (float(x1.z) + float(x1.w)),
+                    (float(x2.x) + float(x2.y)) + (float(x2.z) + float(x2.w)),
+                    (float(x3.x) + float(x3.y)) + (float(x3.z) + float(x3.w)));
 #pragma clang loop unroll(full)
                 for (int r = 0; r < 4; ++r) {
                     const int o = o0 + r;
@@ -497,30 +512,24 @@ static inline void b64_dn_m1_body(device const uchar* w_base,
                         b64_unpack_k45_iq_u(bl, iq, sc_u, mn_u);
                         const uint q1w = *reinterpret_cast<device const uint*>(bl + QS_OFF + q_off);
                         const uint q2w = *reinterpret_cast<device const uint*>(bl + QS_OFF + q_off + 64u);
-                        float4 av;
+                        float4 p0, p1, p2, p3;
                         if constexpr (FMT == 2) {
-                            // Q5_K (0..31, <= 62*|x|) overflows half at |x|>=1057, so FMT == 3 uses FP32.
-                            const half4 p0 = half4(as_type<uchar4>(q1w & 0x0F0F0F0Fu)) * x0;
-                            const half4 p1 = half4(as_type<uchar4>((q1w >> 4u) & 0x0F0F0F0Fu)) * x1;
-                            const half4 p2 = half4(as_type<uchar4>(q2w & 0x0F0F0F0Fu)) * x2;
-                            const half4 p3 = half4(as_type<uchar4>((q2w >> 4u) & 0x0F0F0F0Fu)) * x3;
-                            av = float4(
-                                float(p0.x + p0.y) + float(p0.z + p0.w),
-                                float(p1.x + p1.y) + float(p1.z + p1.w),
-                                float(p2.x + p2.y) + float(p2.z + p2.w),
-                                float(p3.x + p3.y) + float(p3.z + p3.w));
+                            p0 = float4(as_type<uchar4>(q1w & 0x0F0F0F0Fu)) * float4(x0);
+                            p1 = float4(as_type<uchar4>((q1w >> 4u) & 0x0F0F0F0Fu)) * float4(x1);
+                            p2 = float4(as_type<uchar4>(q2w & 0x0F0F0F0Fu)) * float4(x2);
+                            p3 = float4(as_type<uchar4>((q2w >> 4u) & 0x0F0F0F0Fu)) * float4(x3);
                         } else {
                             const uint hw = (*reinterpret_cast<device const uint*>(bl + 16u + l0)) >> sh_h;
-                            const float4 p0 = float4(as_type<uchar4>((q1w & 0x0F0F0F0Fu)         | ((hw << 4u) & 0x10101010u))) * float4(x0);
-                            const float4 p1 = float4(as_type<uchar4>(((q1w >> 4u) & 0x0F0F0F0Fu) | ((hw << 3u) & 0x10101010u))) * float4(x1);
-                            const float4 p2 = float4(as_type<uchar4>((q2w & 0x0F0F0F0Fu)         | (hw & 0x10101010u))) * float4(x2);
-                            const float4 p3 = float4(as_type<uchar4>(((q2w >> 4u) & 0x0F0F0F0Fu) | ((hw >> 1u) & 0x10101010u))) * float4(x3);
-                            av = float4(
-                                (p0.x + p0.y) + (p0.z + p0.w),
-                                (p1.x + p1.y) + (p1.z + p1.w),
-                                (p2.x + p2.y) + (p2.z + p2.w),
-                                (p3.x + p3.y) + (p3.z + p3.w));
+                            p0 = float4(as_type<uchar4>((q1w & 0x0F0F0F0Fu)         | ((hw << 4u) & 0x10101010u))) * float4(x0);
+                            p1 = float4(as_type<uchar4>(((q1w >> 4u) & 0x0F0F0F0Fu) | ((hw << 3u) & 0x10101010u))) * float4(x1);
+                            p2 = float4(as_type<uchar4>((q2w & 0x0F0F0F0Fu)         | (hw & 0x10101010u))) * float4(x2);
+                            p3 = float4(as_type<uchar4>(((q2w >> 4u) & 0x0F0F0F0Fu) | ((hw >> 1u) & 0x10101010u))) * float4(x3);
                         }
+                        const float4 av = float4(
+                            (p0.x + p0.y) + (p0.z + p0.w),
+                            (p1.x + p1.y) + (p1.z + p1.w),
+                            (p2.x + p2.y) + (p2.z + p2.w),
+                            (p3.x + p3.y) + (p3.z + p3.w));
                         const float d_f  = float(*reinterpret_cast<device const half*>(bl));
                         const float dm_f = float(*reinterpret_cast<device const half*>(bl + 2u));
                         acc[r] += d_f * dot(float4(as_type<uchar4>(sc_u)), av) - dm_f * dot(float4(as_type<uchar4>(mn_u)), sy_f);
