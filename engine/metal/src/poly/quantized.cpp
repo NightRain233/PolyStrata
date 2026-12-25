@@ -1333,7 +1333,8 @@ bool dq_store_release_on_end_read_enabled() noexcept {
     const uint64_t ram = hw_topo().host_ram_bytes ? hw_topo().host_ram_bytes : dq_host_ram_bytes();
     const bool legacy_955 = metal_moe_mpp_a10_mode() >= 3 ||
                             dense_i8_splitk_small_n_enabled() ||
-                            metal_gr_prefill_i8_enabled();
+                            metal_gr_prefill_i8_enabled() ||
+                            metal_gdn_wy_m3_enabled();
     return metal_dq_store_release_enabled_calc(ram, mode, legacy_955);
 }
 void set_dq_store_release_for_test(int mode) noexcept {
@@ -3072,6 +3073,8 @@ Mmq::Mmq() {
                 prewarm_gdn_mpp();
                 prewarm_qsa_mpp();
                 prewarm_gr_mpp();
+            } else if(metal_gdn_wy_m3_enabled()) {
+                prewarm_gdn_wy_m3();
             }
             if(metal_gemm_splitk_active()) {
                 const auto& mmsrc=mm_source();
@@ -3101,6 +3104,9 @@ Mmq::Mmq() {
                 strata::poly::metal_detail::pipeline("poly_mm_m3",m3src.c_str(),(std::string("poly_dq_m3_")+t).c_str(),error);
                 for(const char* tile:{"_8_64_32_2","_16_64_32_2","_32_64_32_4","_64_64_32_4"})
                     strata::poly::metal_detail::pipeline("poly_mm_m3",m3src.c_str(),(std::string("poly_mm_m3_")+t+tile).c_str(),error);
+            }
+            if(metal_gdn_wy_m3_enabled()) {
+                prewarm_gdn_wy_m3();
             }
         }
     }
