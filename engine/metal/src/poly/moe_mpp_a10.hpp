@@ -68,6 +68,23 @@ bool metal_moe_mpp_a10_run(const void* const* table, int gu_type, int d_type,
 
 namespace metal_detail {
 
+struct MetalHwTopo;
+
+struct Slc4ChunkLimits {
+    int max_ec_gu = 16;
+    int want_dn_k = 1;
+};
+
+/// Pure resolver for STRATA_METAL_MOE_SLC4_ECHUNK and STRATA_METAL_MOE_SLC4_DN_K.
+/// Default-OFF: null/empty/"0"/"off"/"false"/"no" (or invalid strings) -> {16, 1}
+/// (ignoring dn_k_raw so OFF guarantees baseline {16, 1}).
+/// "auto"/"on"/"true"/"yes"/"slc" -> {3, dn_k_override > 0 ? dn_k_override : 2} ONLY when
+/// autotune_on && is_apple10_pro_64g_tier(topo) && topo.host_ram_bytes < 96 GiB, else {16, 1}.
+/// Explicit integer "1".."64" -> {ec, dn_k} where dn_k defaults to 1 (or explicit "1".."16").
+/// Note: literal "1" means ec_gu=1 (NOT boolean true). Invalid strings cleanly fall back to {16, 1}.
+Slc4ChunkLimits resolve_slc4_chunk_limits(const MetalHwTopo& topo, bool autotune_on,
+                                          const char* echunk_raw, const char* dn_k_raw) noexcept;
+
 /// Embedded/read MSL source for moe_mpp_a10.metal (for compile-checks and parity tests).
 const std::string& moe_mpp_a10_source();
 
@@ -79,6 +96,9 @@ size_t moe_mpp_a10_warmed_q3_pipelines_for_test() noexcept;
 
 /// Test-only override for mode=3/4 SLC-tiled minimum token count threshold (< 0 restores default 2560).
 void set_moe_mpp_a10_i8_min_n_for_test(int min_n) noexcept;
+
+/// Test-only override for mode=4 SLC4 (max_ec_gu, want_dn_k) limits (<= 0 restores env/policy default).
+void set_moe_mpp_a10_slc4_limits_for_test(int max_ec_gu, int want_dn_k) noexcept;
 
 /// Explicit mode launcher for parity tests and A/B benchmarks (mode in {1, 2, 3, 4}, bypasses Apple10 gate).
 bool moe_mpp_a10_run_mode(int mode, const void* const* table, int gu_type, int d_type,

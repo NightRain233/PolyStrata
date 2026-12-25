@@ -108,6 +108,7 @@
 #include "../../metal/src/poly/moe_i8.hpp"
 #include "../../metal/src/poly/dense_a10.hpp"
 #include "../../metal/src/poly/dense_a10_b32.hpp"
+#include "../../metal/src/poly/dense_a10_row_i8.hpp"
 #include "../../metal/src/poly/gdn_a10.hpp"
 #include "../../metal/src/poly/moe_a10.hpp"
 #include "../../metal/src/poly/moe_a10_b64.hpp"
@@ -17044,6 +17045,15 @@ bool Engine::prefer_metal_agg_over_mpp(int all_tokens, uint64_t total_ram_bytes,
            all_tokens >= 8192;
 }
 
+bool Engine::prefer_metal_agg_over_mpp_layers(bool want_agg_long, bool require_all_a10,
+                                              bool saw_moe, bool all_a10_moe, bool any_a10_moe,
+                                              bool any_planar_q6_n8) noexcept {
+    if (!want_agg_long) return false;
+    if (!require_all_a10) return !any_a10_moe;
+    if (any_planar_q6_n8) return false;
+    return !(saw_moe && all_a10_moe);
+}
+
 int Engine::effective_metal_agg_window(int configured_window, bool explicit_env, bool all_cached,
                                        uint64_t total_ram_bytes, bool is_apple10, bool autotune_on) noexcept {
     if (explicit_env) return configured_window;
@@ -20180,6 +20190,7 @@ void Engine::alloc() {
     if (opt_.metal_optimize) {
         poly::warm_dense_a10_pipelines();
         poly::warm_dense_a10_b32_pipelines();
+        poly::warm_dense_a10_row_i8_pipelines();
         poly::warm_gdn_a10_pipelines();
         poly::warm_moe_a10_pipelines();
         poly::warm_moe_a10_b64_pipelines();
@@ -23672,6 +23683,25 @@ void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, f
     }
 #endif
 #else
+    if (opt_.metal_optimize && metal_parallel_depth_ == 0 && n >= 24 && n <= 128 &&
+        (xq == nullptr || xq_is_half || (xq == xq_ && x == xn_)) &&
+        w1.p && w2.p && w1.type == w2.type && w1.n_in == w2.n_in &&
+        w1.scale == 1.0f && w2.scale == 1.0f &&
+        !poly::metal_planar_q8_is_registered(w1.p) && !poly::metal_planar_q8_is_registered(w2.p) &&
+        poly::metal_dense_a10_row_i8_enabled()) {
+        const void* ws[2] = {w1.p, w2.p};
+        const int n_outs[2] = {w1.n_out, w2.n_out};
+        if (poly::metal_dense_a10_row_i8_many_fits((int) w1.type, ws, w1.n_in, n_outs, 2, n)) {
+            const void* const row_eff_xh = xh_in ? xh_in : ((xq_is_half && xq != nullptr) ? xq : nullptr);
+            const bool use_half = (row_eff_xh != nullptr);
+            const void* x_ptr = use_half ? row_eff_xh : static_cast<const void*>(x);
+            float* ys[2] = {y1, y2};
+            if (poly::metal_dense_a10_row_i8_mul_many((int) w1.type, ws, x_ptr, use_half, ys, n_outs, 2,
+                                                      w1.n_in, n, st_)) {
+                return;
+            }
+        }
+    }
     if (metal_detail::metal_dense_i8_r256_opt_enabled() && n >= 128 && n <= 256 && mmq_ && !prompt_lent_ &&
         !work_lent_ && w1.type == w2.type && w1.n_in == w2.n_in && w1.n_out == w2.n_out &&
         w1.scale == 1.0f && w2.scale == 1.0f && !(half_sum_guard_ && Mmq::half_sums((int) w1.type))) {
@@ -24150,6 +24180,19 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
     }
 #endif
 #if defined(STRATA_GPU_METAL)
+    if (opt_.metal_optimize && metal_parallel_depth_ == 0 && n >= 24 && n <= 128 &&
+        (xq == nullptr || xq_is_half || (xq == xq_ && x == xn_)) &&
+        (rows_per_x == 0 || rows_per_x == w.n_out) &&
+        w.scale == 1.0f && w.p != nullptr &&
+        !poly::metal_planar_q8_is_registered(w.p) &&
+        poly::metal_dense_a10_row_i8_fits((int) w.type, w.p, w.n_in, w.n_out, n)) {
+        const bool use_half = (xq_is_half && xq != nullptr);
+        const void* x_ptr = use_half ? xq : static_cast<const void*>(x);
+        if (poly::metal_dense_a10_row_i8_mul((int) w.type, w.p, x_ptr, use_half, y,
+                                             w.n_in, w.n_out, n, st_)) {
+            return;
+        }
+    }
     if (opt_.metal_optimize && n >= 17 && n <= 64 &&
         (xq == nullptr || xq_is_half || (xq == xq_ && x == xn_)) &&
         (rows_per_x == 0 || rows_per_x == w.n_out) &&
@@ -40619,20 +40662,46 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     const bool want_agg_long =
         prefer_metal_agg_over_mpp(all, metal_host_total_bytes(), metal_detail::hw_topo().is_apple10,
                                   metal_detail::moe_mpp_explicit(), metal_detail::metal_autotune_enabled());
-    bool has_a10_moe_layer = false;
+    static const bool require_all_a10 =
+        metal_detail::parse_optional_bool_env("STRATA_METAL_PREFILL_AGG_REQUIRE_ALL_A10") > 0;
+    bool saw_moe = false;
+    bool any_a10_moe = false;
+    bool all_a10_moe = true;
+    bool any_planar_q6_n8 = false;
     if (want_agg_long && a10_enabled && can_check_mpp) {
         for (int il = lo_; il < hi_; ++il) {
             const Layer& L = layers_[(size_t) il];
-            if (!L.moe || !L.mmq || L.mixed() || !L.h_s_gate.empty() || !L.h_s_up.empty() || !L.h_s_down.empty())
-                continue;
-            if (metal_moe_mpp_a10_ready_for((int) L.gu_type, (int) L.d_type, n_expert_, n_embd_, n_ff_exp_,
-                                            L.planar_q6_n8)) {
-                has_a10_moe_layer = true;
+            if (!L.moe) continue;
+            saw_moe = true;
+            if (L.planar_q6_n8) any_planar_q6_n8 = true;
+            const bool layer_a10 =
+                L.mmq && !L.mixed() && L.h_s_gate.empty() && L.h_s_up.empty() && L.h_s_down.empty() &&
+                metal_moe_mpp_a10_ready_for((int) L.gu_type, (int) L.d_type, n_expert_, n_embd_, n_ff_exp_,
+                                            L.planar_q6_n8) &&
+                (!require_all_a10 ||
+                 (metal_moe_mpp_a10_off_aligned((int) L.gu_type, L.gu_bytes) &&
+                  (L.planar_q6_n8 ? ((L.gu2() & 15ULL) == 0ULL)
+                                  : metal_moe_mpp_a10_off_aligned((int) L.d_type, L.gu2()))));
+            if (layer_a10) {
+                any_a10_moe = true;
+                if (!require_all_a10) break;
+            } else {
+                all_a10_moe = false;
+            }
+            if (require_all_a10 && any_planar_q6_n8) break;
+        }
+    } else if (require_all_a10 && all_cached() && opt_.moe_agg) {
+        for (int il = lo_; il < hi_; ++il) {
+            const Layer& L = layers_[(size_t) il];
+            if (L.moe && L.planar_q6_n8) {
+                any_planar_q6_n8 = true;
                 break;
             }
         }
     }
-    const bool prefer_agg_long = !has_a10_moe_layer && want_agg_long;
+    const bool prefer_agg_long =
+        prefer_metal_agg_over_mpp_layers(want_agg_long, require_all_a10, saw_moe, all_a10_moe, any_a10_moe,
+                                         any_planar_q6_n8);
     if (can_check_mpp && !prefer_agg_long && (metal_detail::moe_mpp_enabled() || a10_enabled)) {
         for (int il = lo_; il < hi_; ++il) {
             const Layer& L = layers_[(size_t) il];
@@ -40660,7 +40729,8 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     const bool allow_agg_all_cached =
         all_cached() && opt_.moe_agg && !moe_mpp_prefill && supports_moe_agg() && reads_by_layer() && !groups &&
         !opt_.dump && !split_ && !block_pass_ && mmq_ && mq_avail && n_calls >= 2 && all >= kStageRows &&
-        read_rows_ > rows_ && mm_rows_active(n_embd_) && mm_rows_active(n_ff_exp_) && (n_embd_ % 64 == 0);
+        read_rows_ > rows_ && mm_rows_active(n_embd_) && mm_rows_active(n_ff_exp_) && (n_embd_ % 64 == 0) &&
+        (!require_all_a10 || !any_planar_q6_n8);
 #elif !defined(STRATA_GPU_SYCL)
     const int eff_prompt_rows = prompt_lends_ ? prompt_cap_rows_ : rows_;
     const bool all_single_pack = std::all_of(packs_.begin(), packs_.end(), [](const Pack& pk) { return pk.n == 1; });

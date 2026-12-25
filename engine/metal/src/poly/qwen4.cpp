@@ -1906,9 +1906,17 @@ void q4_qsa_score_seqs_metal_impl(const float* idx_q, const void* const* pools, 
         }
     }
     if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
-        const uint64_t pool_b = (pool_f16 ? 2ULL : 4ULL) * uint64_t(max_blocks) * uint64_t(idx_dim) * uint64_t(rows);
+        uint64_t tot_blks = 0ULL;
+        for (int r = 0; r < rows; ++r) {
+            int eff_b = max_blocks;
+            if (max_blocks_row && max_blocks_row[r] >= 0 && max_blocks_row[r] < eff_b) {
+                eff_b = max_blocks_row[r];
+            }
+            tot_blks += uint64_t(eff_b);
+        }
+        const uint64_t pool_b = (pool_f16 ? 2ULL : 4ULL) * tot_blks * uint64_t(idx_dim);
         strata::poly::metal_prof_hint(gpu::metal::ProfCat::Attention, iq_b + pool_b + sc_b,
-                                    2ULL * uint64_t(rows) * uint64_t(max_blocks) * uint64_t(idx_heads) * uint64_t(idx_dim));
+                                    2ULL * tot_blks * uint64_t(idx_heads) * uint64_t(idx_dim));
     }
     run(pool_f16 ? "q4_qsa_score_seqs_f16_kernel" : "q4_qsa_score_seqs_kernel", a, stream,
         {grid_div(size_t(max_blocks), uint32_t(8 * bpw)), uint32_t(rows), 1u}, 256u,
