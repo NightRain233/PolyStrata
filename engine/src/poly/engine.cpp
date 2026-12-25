@@ -37920,8 +37920,7 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
 void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
     eval_aborted_ = false;
     fuse_draft_ = false;
-    fuse_tree16_draft_ = false;
-    fuse_tree16_n_stop_ = 0;
+    clear_fused_draft();
 #if defined(STRATA_GPU_METAL)
     st_host_srcs_idle_ = false;
 #endif

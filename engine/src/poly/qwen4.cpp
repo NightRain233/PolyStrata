@@ -15518,12 +15518,11 @@ bool Qwen4::can_fuse_tree16_draft() const {
     if (seq_kv_cow_pfx_len(0) != 0) return false;
 #endif
     if (metal_win_batch_df2_active()) {
-        if (df2_seqs_.empty()) return false;
+        if (co_df2_deferred_upload_ || df2_batch_early_.active || df2_seqs_.empty()) return false;
         const auto& s0 = df2_seqs_[0];
         return s0.synced_pos == pos_ && !s0.pending_from_batch && s0.pending_n == 0;
     }
-    if (hybrid_df2_enabled() && (df2_owner_seq_ != 0 || df2_synced_pos_ != pos_)) return false;
-    if (df2_pending_n_ != 0) return false;
+    if (df2_owner_seq_ != 0 || df2_synced_pos_ != pos_ || df2_pending_n_ != 0) return false;
     return true;
 }
 #endif
@@ -15572,14 +15571,11 @@ bool Qwen4::fuse_draft_after_window(const int32_t* w, int t) {
 
         const int ctx_rows = std::min(t, DFlash2Drafter::kMaxRows);
         std::string err;
+        // Phase 0 (pre-prepare, zero target state mutations, outside ParallelScope):
+        // pre-capture fused_exec[ctx_rows] and pre-warm ALL device layer tables before queuing GPU work.
         if (!df2_->prepare_fused_tree16_graph(df2_->landing(), ctx_rows, err)) {
             std::fprintf(stderr, "strata-poly: fused Tree16 DFlash2 prepare skipped (%s)\n", err.c_str());
             return false;
-        }
-
-        if (!d_tok_embd_ && h_tok_ids_) {
-            std::memcpy(h_tok_ids_, w, (size_t) t * sizeof(int32_t));
-            copy2(h_tok_ids_, d_tok_ids_, t, nullptr, nullptr, 0, st_);
         }
 
         const bool have_kv_compact = (d_kv_compact_ != nullptr && kv_compact_count_ > 0);
@@ -15614,6 +15610,20 @@ bool Qwen4::fuse_draft_after_window(const int32_t* w, int t) {
             }
         }
 
+        q4_gdn_commit_all_layers_dev_prepare(d_gdn_ro_, gdn_ro_count_, st_);
+        if (have_kv_compact) {
+            q4_kv_compact_all_layers_dev_prepare(d_kv_compact_, kv_compact_count_, st_);
+        }
+        for (const IdxGroup& grp : idx_groups) {
+            q4_tree16_idx_commit_all_layers_dev_prepare(grp.layers.data(), (int) grp.layers.size(),
+                                                        grp.idx_block, st_);
+        }
+
+        if (!d_tok_embd_ && h_tok_ids_) {
+            std::memcpy(h_tok_ids_, w, (size_t) t * sizeof(int32_t));
+            copy2(h_tok_ids_, d_tok_ids_, t, nullptr, nullptr, 0, st_);
+        }
+
         q4_df2_eval_accept_tree16(d_picks_, d_tok_ids_, d_tree16_, df2_->device_meta(), d_tree16_acc_,
                                   t, pos_, df2_->epoch_value(), df2_->mask_token(),
                                   fuse_tree16_stop_toks_, fuse_tree16_n_stop_, st_);
@@ -15644,7 +15654,11 @@ bool Qwen4::fuse_draft_after_window(const int32_t* w, int t) {
             ck(cudaEventRecord((cudaEvent_t) ev_df2_tap_, cs(st_)), "tree16 fuse pre-commit ev");
             ck(gpu::metal::submit(static_cast<gpu::Stream>(st_)), "tree16 fuse pre-commit submit");
             ck(cudaStreamWaitEvent(cs(df2_->stream()), (cudaEvent_t) ev_df2_tap_, 0), "tree16 fuse df2 wait");
+            tree16_fused_uses_cs_ = true;
             if (!df2_->draft_fused_tree16_after_window(df2_->landing(), ctx_rows, df2_->stream(), err)) {
+                std::string serr;
+                (void) df2_->sync_fused_stream(serr);
+                tree16_fused_uses_cs_ = false;
                 tree16_landing_compacted_ = true;
                 std::fprintf(stderr, "strata-poly: fused Tree16 DFlash2 launch skipped (%s)\n", err.c_str());
                 return false;
@@ -15653,13 +15667,16 @@ bool Qwen4::fuse_draft_after_window(const int32_t* w, int t) {
             run_commit_dev_on_st();
             ck(gpu::metal::submit(static_cast<gpu::Stream>(st_)), "tree16 fuse commit submit");
             tree16_fused_active_ = true;
-            tree16_fused_uses_cs_ = true;
             tree16_commit_fused_done_ = true;
         } else {
-            run_commit_dev_on_st();
+            // Mode 2 (single-CB on st_): enqueue DF2 BEFORE target device commits so a DF2 failure
+            // never leaves half-committed target GDN/PLE/KV/IDX state.
             if (!df2_->draft_fused_tree16_after_window(df2_->landing(), ctx_rows, st_, err)) {
-                throw std::runtime_error("DFlash2 fused Tree16 single-CB launch failed: " + err);
+                tree16_landing_compacted_ = true;
+                std::fprintf(stderr, "strata-poly: fused Tree16 single-CB DFlash2 launch skipped (%s)\n", err.c_str());
+                return false;
             }
+            run_commit_dev_on_st();
             tree16_fused_active_ = true;
             tree16_fused_uses_cs_ = false;
             tree16_commit_fused_done_ = true;
@@ -15732,6 +15749,13 @@ void Qwen4::on_fused_draft_synced() {
             }
         }
         const int n_acc = h_tree16_acc_ ? h_tree16_acc_[2] : 0;
+        if (n_acc < 1 || n_acc > DFlash2Drafter::kMaxRows) {
+            tree16_commit_fused_done_ = false;
+            tree16_fused_acc_n_ = 0;
+            fused_draft_ready_ = false;
+            block_n_ = 0;
+            throw std::logic_error("on_fused_draft_synced: invalid GPU tree16 n_acc=" + std::to_string(n_acc));
+        }
         const uint64_t path_lo = h_tree16_acc_
             ? (uint64_t(uint32_t(h_tree16_acc_[4])) | (uint64_t(uint32_t(h_tree16_acc_[5])) << 32))
             : 0ull;
@@ -19889,9 +19913,7 @@ void Qwen4::clear_fused_draft() {
         df2_->draft_discard_inflight();
         df2_mega_inflight_ = false;
     }
-    fused_draft_ready_ = false;
-    fuse_tree16_draft_ = false;
-    fuse_tree16_n_stop_ = 0;
+    Engine::clear_fused_draft();
 }
 #else
 void Qwen4::clear_fused_draft() {
@@ -19904,9 +19926,7 @@ void Qwen4::clear_fused_draft() {
     tree16_commit_fused_done_ = false;
     tree16_landing_compacted_ = false;
     tree16_fused_acc_n_ = 0;
-    fused_draft_ready_ = false;
-    fuse_tree16_draft_ = false;
-    fuse_tree16_n_stop_ = 0;
+    Engine::clear_fused_draft();
 }
 #endif
 

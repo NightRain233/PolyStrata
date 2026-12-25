@@ -2793,6 +2793,11 @@ struct Session {
                 } else if (use_eval_topk) {
                     engine.eval_topk();
                 }
+                strata::poly::PolyTreeSpec16 verified_tree16{};
+                if (active_tree16 != nullptr) {
+                    verified_tree16 = *active_tree16;
+                    active_tree16 = &verified_tree16;
+                }
                 bool fell_back_to_eval = false;
                 while (true) {
                     try {
@@ -2804,6 +2809,7 @@ struct Session {
                                             msg.find("Out of memory") != std::string::npos ||
                                             msg.find("no VRAM") != std::string::npos;
                         if (!engine.has_own_blocks() || !is_oom || use.t <= 1) throw;
+                        engine.clear_fused_draft();
                         armed_tree16_fuse = false;
                         active_tree = nullptr;
                         if (active_tree16 != nullptr) {
@@ -2823,7 +2829,6 @@ struct Session {
                                      "windows are %d tokens at most from here\n",
                                      use.t + 1, use.t);
                         if (use.t == 1) {
-                            engine.clear_fused_draft();
                             if (step_card_picks) engine.eval_picks(grammar != nullptr);
                             else if (use_eval_topk) engine.eval_topk();
                             engine.eval(&t, 1, true);
@@ -2842,6 +2847,7 @@ struct Session {
                 // already; the token an answer ends with is shown and never fed, as without guesses.
                 int right = 0;
                 bool more = true;
+                bool extra_matched = false;
                 if (use_leviathan) {
                     const auto& dctx = strata::poly::dflash2_draw_context();
                     const bool have_df2_q = !use.lookup && dctx.valid &&
@@ -2880,6 +2886,7 @@ struct Session {
                         }
                     }
                     if (accepted_all) t = pick_row(right);
+                    extra_matched = !more;
                 } else if (active_tree16 != nullptr || active_tree != nullptr) {
                     const int8_t* tree_parent = active_tree16 ? active_tree16->parent : active_tree->parent;
                     strata::poly::PolyCommitPath cpath{};
@@ -2910,6 +2917,7 @@ struct Session {
                         t = step_card_picks ? pick_picked_row(cur, any_override) : pick_row(cur);
                     }
                     defer_cancel = false;
+                    extra_matched = !more;
                     right = n_acc - 1;
                     engine.keep(n_acc, &cpath);
                     if (any_override) engine.clear_fused_draft();
@@ -2923,6 +2931,7 @@ struct Session {
                     t = step_card_picks ? pick_picked_row(0, any_override) : pick_row(0);
                     while (right < use.t - 1 && t == w[right + 1] && (more = show(t, /*flush=*/false)))
                         t = step_card_picks ? pick_picked_row(++right, any_override) : pick_row(++right);
+                    extra_matched = !more;
                     engine.keep(right + 1);
                     if (any_override) engine.clear_fused_draft();
                     kept.read(w, right + 1);
@@ -2933,7 +2942,7 @@ struct Session {
                 }
                 flush_tokens();
                 r.guessed += use.t - 1;
-                r.guessed_right += right + (more ? 0 : 1);
+                r.guessed_right += right + (extra_matched ? 1 : 0);
                 if (use_dcut && !use.lookup && dcut_sent > 0) guesses.observe_block(use.t - 1, right);
                 if (use_mtp_cum && !use.lookup && ask) guesses.observe_mtp(use.t - 1, right);
                 const double win_round_ms = ms_since(round);
@@ -2952,8 +2961,8 @@ struct Session {
                     obs_prob[0] = 1.0f;
                     const int obs_n = std::min(use.t, (int) active_tree16->n);
                     for (int b = 1; b < obs_n; ++b) obs_prob[b] = dp[b - 1];
-                    guesses.observe_tree16_depths(active_tree16->depth, obs_prob, obs_n, right + (more ? 0 : 1),
-                                                  /*stopped_early=*/!more);
+                    guesses.observe_tree16_depths(active_tree16->depth, obs_prob, obs_n,
+                                                  right + (extra_matched ? 1 : 0), /*stopped_early=*/!more);
                 }
                 policy.observe(use.lookup, use.t, right, match,
                                guesses.end(use.t, right + 1, win_round_ms, win_recorded, engine.fused_draft_ready(),
@@ -5242,6 +5251,11 @@ int serve(Session& ss) {
                     } else if (strata::poly::gpu_topk_enabled()) {
                         engine.eval_topk();
                     }
+                    strata::poly::PolyTreeSpec16 verified_tree16{};
+                    if (active_tree16 != nullptr) {
+                        verified_tree16 = *active_tree16;
+                        active_tree16 = &verified_tree16;
+                    }
                     engine.window(w, use.t, nullptr, active_tree16);
                     sl.held.push_back(w[0]);
                     int kept_n = 1;
@@ -5317,7 +5331,9 @@ int serve(Session& ss) {
                             solo_df2.guesses.end(use.t, kept_n, win_round_ms, win_recorded, engine.fused_draft_ready(),
                                                  win_warmup));
                     }
-                    if (more && engine.fused_draft_ready()) {
+                    if (!more) {
+                        engine.clear_fused_draft();
+                    } else if (engine.fused_draft_ready()) {
                         solo_df2.prefetched = true;
                         solo_df2.prefetched_anchor = t;
                         solo_df2.prefetched_pos = engine.pos();

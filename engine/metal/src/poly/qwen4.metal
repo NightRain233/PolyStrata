@@ -10520,7 +10520,7 @@ kernel void q4_ple_hist_commit_dev_kernel(constant Q4Args& a [[buffer(0)]],
     if (int(c) >= channels) return;
     const int hlen = a.n[1];
     device const int* acc = static_cast<device const int*>(a.p[2]);
-    const int n_keep = acc[2];
+    const int n_keep = clamp(acc[2], 0, 16);
     if (n_keep <= 0) return;
     const ulong plo = q4_acc_u64(acc, 4);
     const ulong phi = q4_acc_u64(acc, 6);
@@ -10755,7 +10755,7 @@ kernel void q4_gdn_commit_all_layers_dev_kernel_t(constant Q4Args& a [[buffer(0)
                                                   uint2 tg [[threadgroup_position_in_grid]],
                                                   uint tid [[thread_index_in_threadgroup]]) {
     device const int* acc = static_cast<device const int*>(a.p[1]);
-    const int n_keep = acc[2];
+    const int n_keep = clamp(acc[2], 0, 16);
     if (n_keep <= 0) return;
     const ulong plo = q4_acc_u64(acc, 4);
     const ulong phi = q4_acc_u64(acc, 6);
@@ -11276,7 +11276,7 @@ kernel void q4_tree16_idx_commit_all_layers_dev_tmpl(constant Q4Args& a [[buffer
     const float theta_scale = a.f[0];
     const float eps = a.f[1];
     device const int* acc = static_cast<device const int*>(a.p[1]);
-    const int n_keep = acc[2];
+    const int n_keep = clamp(acc[2], 0, 16);
     if (n_keep <= 0 || idx_block <= 0 || int(d) >= idx_dim) return;
     const ulong plo = q4_acc_u64(acc, 4);
     const ulong phi = q4_acc_u64(acc, 6);
@@ -11417,7 +11417,7 @@ kernel void q4_compact_rows_f32_kernel(constant Q4Args& a [[buffer(0)]],
 kernel void q4_kv_compact_all_layers_dev_kernel(constant Q4Args& a [[buffer(0)]],
                                                 uint2 gid [[thread_position_in_grid]]) {
     device const int* acc = static_cast<device const int*>(a.p[1]);
-    const int n_keep = acc[2];
+    const int n_keep = clamp(acc[2], 0, 16);
     if (acc[3] == 0 || n_keep <= 1) return;
     const ulong plo = q4_acc_u64(acc, 4);
     const ulong phi = q4_acc_u64(acc, 6);
@@ -11496,7 +11496,7 @@ kernel void q4_kv_compact_all_layers_dev_kernel(constant Q4Args& a [[buffer(0)]]
 kernel void q4_compact_rows_f32_dev_kernel(constant Q4Args& a [[buffer(0)]],
                                            uint gid [[thread_position_in_grid]]) {
     device const int* acc = static_cast<device const int*>(a.p[1]);
-    const int n_keep = acc[2];
+    const int n_keep = clamp(acc[2], 0, 16);
     if (acc[3] == 0 || n_keep <= 1) return;
     const ulong row_floats = a.v_rs;
     const ulong i = ulong(gid);

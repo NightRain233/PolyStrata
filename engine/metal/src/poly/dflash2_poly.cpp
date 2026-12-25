@@ -7039,8 +7039,8 @@ void DFlash2Drafter::read_fused_draft(int32_t* drafts, float* probs, int* right_
     if (anchor_out && impl_->h_acc) *anchor_out = impl_->h_acc[1];
 }
 
-int32_t* DFlash2Drafter::device_meta() const { return impl_->d_meta; }
-int32_t DFlash2Drafter::epoch_value() const { return impl_->epoch; }
+int32_t* DFlash2Drafter::device_meta() const { return impl_ ? impl_->d_meta : nullptr; }
+int32_t DFlash2Drafter::epoch_value() const { return impl_ ? impl_->epoch : 0; }
 
 bool DFlash2Drafter::prepare_fused_tree16_graph(const float* taps_dev, int ctx_rows, std::string& err) {
     if (!loaded() || !bound() || !has_device_embed() || !tree16_mode()) {
@@ -7105,13 +7105,16 @@ bool DFlash2Drafter::draft_fused_tree16_after_window(const float* taps_dev, int 
     }
     impl_->last_draw_active = false;
     cudaStream_t est = static_cast<cudaStream_t>(exec_stream);
+    const bool on_cs = (est == impl_->cs);
     if (impl_->graphs_on && impl_->fused_exec[ctx_rows] && impl_->fused_taps == taps_dev) {
         const cudaError_t le = cudaGraphLaunch(impl_->fused_exec[ctx_rows], est);
         if (le != cudaSuccess) {
             err = std::string("dflash2_poly: fused tree16 graph launch: ") + cudaGetErrorString(le);
             return false;
         }
+        if (on_cs) impl_->launched = true;
     } else {
+        if (on_cs) impl_->launched = true;
         impl_->launch_rope_table(impl_->d_meta, 2 * kMaxRows, impl_->rt_ctx, est);
         if (!impl_->record_context_with_meta(taps_dev, ctx_rows, impl_->d_meta, est, err, false)) return false;
         if (!impl_->record_block(est, err, false, false, 0)) return false;
@@ -7121,8 +7124,10 @@ bool DFlash2Drafter::draft_fused_tree16_after_window(const float* taps_dev, int 
 }
 
 bool DFlash2Drafter::sync_fused_stream(std::string& err) {
-    if (!impl_->cs) return true;
+    if (!impl_ || !impl_->cs) return true;
     const cudaError_t se = cudaStreamSynchronize(impl_->cs);
+    impl_->launched = false;
+    impl_->last_draw_active = false;
     if (se != cudaSuccess) {
         err = std::string("dflash2_poly: sync_fused_stream: ") + cudaGetErrorString(se);
         return false;
@@ -7131,7 +7136,12 @@ bool DFlash2Drafter::sync_fused_stream(std::string& err) {
 }
 
 void DFlash2Drafter::read_fused_tree16_draft(int32_t* drafts, float* probs, int max_out, int* out_n) {
+    if (!impl_) {
+        if (out_n) *out_n = 0;
+        return;
+    }
     impl_->early_inflight = false;
+    impl_->launched = false;
     const float* hp = reinterpret_cast<const float*>(impl_->h_out) + 16;
     const int raw_n = (impl_->tree16_on && impl_->h_tree16)
                           ? std::clamp(int(impl_->h_tree16->n) - 1, 0, PolyTreeSpec16::kMaxN - 1)

@@ -415,12 +415,21 @@ void q4_tree16_idx_commit_all_layers_dev(const Q4Tree16IdxCommitLayer* h_layers,
                                          float theta_scale, float eps, int64_t pos0, int64_t turn0,
                                          const int32_t* d_acc, void* stream, int32_t pfx_blocks = 0);
 
+/// Pre-warm Metal device layer tables outside ParallelScope so commit_dev dispatches never trigger
+/// prepare_write()/stream_synchronize() inside ParallelScope or after launching cross-stream DF2 work.
+void q4_gdn_commit_all_layers_dev_prepare(const Q4GdnRoLayer* d_layers, int n_layers, void* stream);
+void q4_kv_compact_all_layers_dev_prepare(const Q4KvCompactLayer* d_layers, int n_layers, void* stream);
+void q4_tree16_idx_commit_all_layers_dev_prepare(const Q4Tree16IdxCommitLayer* h_layers, int n_layers,
+                                                 int idx_block, void* stream);
+
 namespace metal_detail {
 /// Direct test launcher for device-driven GDN commit selecting V2 (try_v2=true) or fallback (try_v2=false).
 void q4_gdn_commit_all_layers_dev_raw(const Q4GdnRoLayer* d_layers, int n_layers,
                                       int s_dim, int v_heads, int k_heads,
                                       const int32_t* d_acc, void* stream,
                                       bool try_v2, bool state_bf16 = false);
+/// Test-only counter of per-idx_block Q4Tree16IdxCommitLayer table cache misses (verifies 0 thrash).
+uint64_t q4_tree16_idx_commit_cache_misses_for_test() noexcept;
 }  // namespace metal_detail
 #endif
 

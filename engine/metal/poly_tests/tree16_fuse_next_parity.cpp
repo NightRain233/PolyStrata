@@ -1074,6 +1074,354 @@ int test_icb_replay_varying_d_acc(g::Stream s) {
     return bad;
 }
 
+// ---- Test 3G: Multi-idx_block cache isolation (idx_block=4 & idx_block=8 interleaved, 0 thrash) ----
+int test_idx_commit_multi_block_cache_parity(g::Stream s) {
+    int bad = 0;
+    const int idx_dim = 128;
+    const int n_rot = 64;
+    const float theta_scale = 1.0f / std::log(1000000.0f);
+    const float eps = 1e-6f;
+    const int max_blocks = 32;
+    const int kIdxRawRing = 128;
+
+    struct Group {
+        int idx_block = 0;
+        int n_layers = 0;
+        std::vector<std::unique_ptr<Buffer>> kraw_b, wnorm_b, ref_ring, ref_pool, dev_ring, dev_pool;
+        std::vector<p::Q4Tree16IdxCommitLayer> h_dev;
+        std::vector<std::vector<float>> ring_init;
+    };
+
+    auto make_group = [&](int idx_block, int n_layers, float seed) {
+        Group grp;
+        grp.idx_block = idx_block;
+        grp.n_layers = n_layers;
+        grp.h_dev.resize(static_cast<size_t>(n_layers));
+        const size_t pool_floats = size_t(max_blocks) * size_t(idx_dim);
+        const std::vector<float> pool_zero(pool_floats, 0.0f);
+        for (int l = 0; l < n_layers; ++l) {
+            auto kraw = values(16u * size_t(idx_dim), seed + 0.07f * float(l));
+            auto wnorm = values(size_t(idx_dim), 1.0f + 0.03f * float(l));
+            auto ring0 = values(size_t(kIdxRawRing) * size_t(idx_dim), seed + 0.11f * float(l));
+            grp.ring_init.push_back(ring0);
+            auto bk = std::make_unique<Buffer>(kraw);
+            auto bw = std::make_unique<Buffer>(wnorm);
+            auto rr = std::make_unique<Buffer>(ring0);
+            auto dr = std::make_unique<Buffer>(ring0);
+            auto rp = std::make_unique<Buffer>(pool_zero);
+            auto dp = std::make_unique<Buffer>(pool_zero);
+            grp.h_dev[size_t(l)] = {bk->as<float>(), bw->as<float>(), dr->as<float>(), dp->ptr};
+            grp.kraw_b.push_back(std::move(bk));
+            grp.wnorm_b.push_back(std::move(bw));
+            grp.ref_ring.push_back(std::move(rr));
+            grp.dev_ring.push_back(std::move(dr));
+            grp.ref_pool.push_back(std::move(rp));
+            grp.dev_pool.push_back(std::move(dp));
+        }
+        return grp;
+    };
+
+    Group g4 = make_group(4, 2, 0.4f);
+    Group g8 = make_group(8, 2, 0.8f);
+
+    // Pre-warm both per-idx_block caches outside ParallelScope.
+    p::q4_tree16_idx_commit_all_layers_dev_prepare(g4.h_dev.data(), g4.n_layers, g4.idx_block, s);
+    p::q4_tree16_idx_commit_all_layers_dev_prepare(g8.h_dev.data(), g8.n_layers, g8.idx_block, s);
+    const uint64_t misses_after_prepare = md::q4_tree16_idx_commit_cache_misses_for_test();
+
+    const int n_keep = 5;
+    p::Q4CommitPath path{};
+    const int8_t pidx[5] = {0, 2, 5, 9, 13};
+    for (int i = 0; i < n_keep; ++i) path.idx[i] = pidx[i];
+    p::Q4Tree16AccState acc{};
+    fill_acc_state(acc, n_keep, path);
+    Buffer d_acc(sizeof(acc));
+    d_acc.put(&acc, sizeof(acc));
+
+    const size_t pool_floats = size_t(max_blocks) * size_t(idx_dim);
+    const std::vector<float> pool_zero(pool_floats, 0.0f);
+
+    // Interleave idx_block=4 and idx_block=8 across 3 rounds inside ParallelScope.
+    for (int round = 0; round < 3; ++round) {
+        const int64_t pos0 = 3 + round * 5;
+        const int64_t turn0 = pos0 + 2;
+        for (Group* grp : {&g4, &g8}) {
+            for (int l = 0; l < grp->n_layers; ++l) {
+                grp->ref_ring[size_t(l)]->put(grp->ring_init[size_t(l)].data(),
+                                              grp->ring_init[size_t(l)].size() * 4u);
+                grp->dev_ring[size_t(l)]->put(grp->ring_init[size_t(l)].data(),
+                                              grp->ring_init[size_t(l)].size() * 4u);
+                grp->ref_pool[size_t(l)]->put(pool_zero.data(), pool_floats * 4u);
+                grp->dev_pool[size_t(l)]->put(pool_zero.data(), pool_floats * 4u);
+            }
+        }
+        {
+            g::metal::ParallelScope par(s, true);
+            p::q4_tree16_idx_commit_all_layers_dev(g4.h_dev.data(), g4.n_layers, false, idx_dim, g4.idx_block,
+                                                   n_rot, theta_scale, eps, pos0, turn0, d_acc.as<int32_t>(), s, 0);
+            p::q4_tree16_idx_commit_all_layers_dev(g8.h_dev.data(), g8.n_layers, false, idx_dim, g8.idx_block,
+                                                   n_rot, theta_scale, eps, pos0, turn0, d_acc.as<int32_t>(), s, 0);
+        }
+        for (Group* grp : {&g4, &g8}) {
+            for (int l = 0; l < grp->n_layers; ++l) {
+                p::q4_tree16_idx_commit(grp->kraw_b[size_t(l)]->as<float>(), grp->wnorm_b[size_t(l)]->as<float>(),
+                                        grp->ref_ring[size_t(l)]->as<float>(), grp->ref_pool[size_t(l)]->ptr, false,
+                                        idx_dim, grp->idx_block, n_rot, theta_scale, eps, pos0, turn0,
+                                        n_keep, path, s, 0);
+            }
+        }
+        ck(g::stream_synchronize(s));
+
+        for (Group* grp : {&g4, &g8}) {
+            for (int l = 0; l < grp->n_layers; ++l) {
+                const auto rr = grp->ref_ring[size_t(l)]->read<float>(size_t(kIdxRawRing) * size_t(idx_dim));
+                const auto dr = grp->dev_ring[size_t(l)]->read<float>(size_t(kIdxRawRing) * size_t(idx_dim));
+                if (std::memcmp(rr.data(), dr.data(), rr.size() * 4u) != 0) {
+                    std::printf("FAIL multi_block ring mismatch idx_block=%d round=%d layer=%d\n",
+                                grp->idx_block, round, l);
+                    ++bad;
+                }
+                const auto rp = grp->ref_pool[size_t(l)]->read<float>(pool_floats);
+                const auto dp = grp->dev_pool[size_t(l)]->read<float>(pool_floats);
+                if (std::memcmp(rp.data(), dp.data(), rp.size() * 4u) != 0) {
+                    std::printf("FAIL multi_block pool mismatch idx_block=%d round=%d layer=%d\n",
+                                grp->idx_block, round, l);
+                    ++bad;
+                }
+            }
+        }
+    }
+
+    const uint64_t misses_after_runs = md::q4_tree16_idx_commit_cache_misses_for_test();
+    if (misses_after_runs != misses_after_prepare) {
+        std::printf("FAIL multi_block cache thrash: misses before=%llu after=%llu\n",
+                    (unsigned long long) misses_after_prepare, (unsigned long long) misses_after_runs);
+        ++bad;
+    }
+    std::printf("test_idx_commit_multi_block_cache_parity: %s\n", bad == 0 ? "PASS" : "FAIL");
+    return bad;
+}
+
+// ---- Test 3H: Hostile d_acc[2] clamp safety (99 -> 16, -5 -> 0 no-op across all *_dev kernels) ----
+int test_hostile_n_keep_clamp(g::Stream s) {
+    int bad = 0;
+    // Construct valid non-trivial ascending 16-entry path (indices 0..15, path[step] >= step).
+    p::Q4CommitPath path16{};
+    const int8_t p16[16] = {0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 15};
+    for (int i = 0; i < 16; ++i) path16.idx[i] = p16[i];
+
+    p::Q4Tree16AccState acc_16{};
+    fill_acc_state(acc_16, 16, path16);
+    acc_16.need_compact = 1;
+
+    p::Q4Tree16AccState acc_99 = acc_16;
+    acc_99.n_acc = 99;
+    acc_99.need_compact = 1;
+
+    p::Q4Tree16AccState acc_neg = acc_16;
+    acc_neg.n_acc = -5;
+    acc_neg.need_compact = 1;
+
+    Buffer d_acc_16(sizeof(acc_16)), d_acc_99(sizeof(acc_99)), d_acc_neg(sizeof(acc_neg));
+    d_acc_16.put(&acc_16, sizeof(acc_16));
+    d_acc_99.put(&acc_99, sizeof(acc_99));
+    d_acc_neg.put(&acc_neg, sizeof(acc_neg));
+
+    // 1. q4_compact_rows_f32_dev
+    {
+        const size_t row_floats = 1024;
+        const auto init = values(16u * row_floats, 0.7f);
+        Buffer b16(init), b99(init), bneg(init);
+        p::q4_compact_rows_f32_dev(b16.as<float>(), row_floats, d_acc_16.as<int32_t>(), s);
+        p::q4_compact_rows_f32_dev(b99.as<float>(), row_floats, d_acc_99.as<int32_t>(), s);
+        p::q4_compact_rows_f32_dev(bneg.as<float>(), row_floats, d_acc_neg.as<int32_t>(), s);
+        ck(g::stream_synchronize(s));
+        const auto v16 = b16.read<float>(init.size());
+        const auto v99 = b99.read<float>(init.size());
+        const auto vneg = bneg.read<float>(init.size());
+        if (std::memcmp(v16.data(), v99.data(), init.size() * 4u) != 0) {
+            std::printf("FAIL hostile clamp: compact_rows acc=99 != acc=16\n");
+            ++bad;
+        }
+        if (std::memcmp(init.data(), vneg.data(), init.size() * 4u) != 0) {
+            std::printf("FAIL hostile clamp: compact_rows acc=-5 modified buffer\n");
+            ++bad;
+        }
+    }
+
+    // 2. q4_gdn_commit_all_layers_dev_raw (V2 & fallback, FP32 & BF16)
+    {
+        const int s_dim = 128, v_heads = 8, k_heads = 4;
+        const int conv_dim = (2 * k_heads + v_heads) * s_dim;
+        const size_t past_n = size_t(conv_dim) * 3u;
+        const size_t st_n = size_t(v_heads) * size_t(s_dim) * size_t(s_dim);
+        const auto past0 = values(past_n, 0.5f);
+        const auto st0_f32 = values(st_n, 0.25f);
+        std::vector<uint16_t> st0_bf16(st_n);
+        for (size_t i = 0; i < st_n; ++i) st0_bf16[i] = f32_to_bf16(st0_f32[i]);
+        const auto raw_qkv = values(16u * size_t(conv_dim), 0.3f);
+        const auto qkv = values(16u * size_t(conv_dim), 0.2f);
+        const std::vector<float> alpha(16u * size_t(v_heads), 0.9f);
+        const std::vector<float> beta(16u * size_t(v_heads), 0.2f);
+
+        Buffer b_raw(raw_qkv), b_qkv(qkv), b_a(alpha), b_b(beta);
+        for (int v2_i = 0; v2_i < 2; ++v2_i) {
+            for (int bf_i = 0; bf_i < 2; ++bf_i) {
+                const bool try_v2 = (v2_i != 0);
+                const bool state_bf16 = (bf_i != 0);
+                const size_t st_bytes = st_n * (state_bf16 ? 2u : 4u);
+                Buffer p16_b(past0), p99_b(past0), pneg_b(past0);
+                Buffer s16_b(st_bytes), s99_b(st_bytes), sneg_b(st_bytes);
+                if (state_bf16) {
+                    s16_b.put(st0_bf16.data(), st_bytes);
+                    s99_b.put(st0_bf16.data(), st_bytes);
+                    sneg_b.put(st0_bf16.data(), st_bytes);
+                } else {
+                    s16_b.put(st0_f32.data(), st_bytes);
+                    s99_b.put(st0_f32.data(), st_bytes);
+                    sneg_b.put(st0_f32.data(), st_bytes);
+                }
+                p::Q4GdnRoLayer l16{p16_b.as<float>(), s16_b.as<float>(), b_raw.as<float>(),
+                                    b_qkv.as<float>(), b_a.as<float>(), b_b.as<float>()};
+                p::Q4GdnRoLayer l99{p99_b.as<float>(), s99_b.as<float>(), b_raw.as<float>(),
+                                    b_qkv.as<float>(), b_a.as<float>(), b_b.as<float>()};
+                p::Q4GdnRoLayer lneg{pneg_b.as<float>(), sneg_b.as<float>(), b_raw.as<float>(),
+                                     b_qkv.as<float>(), b_a.as<float>(), b_b.as<float>()};
+                Buffer t16(sizeof(l16)), t99(sizeof(l99)), tneg(sizeof(lneg));
+                t16.put(&l16, sizeof(l16));
+                t99.put(&l99, sizeof(l99));
+                tneg.put(&lneg, sizeof(lneg));
+
+                md::q4_gdn_commit_all_layers_dev_raw(t16.as<p::Q4GdnRoLayer>(), 1, s_dim, v_heads, k_heads,
+                                                     d_acc_16.as<int32_t>(), s, try_v2, state_bf16);
+                md::q4_gdn_commit_all_layers_dev_raw(t99.as<p::Q4GdnRoLayer>(), 1, s_dim, v_heads, k_heads,
+                                                     d_acc_99.as<int32_t>(), s, try_v2, state_bf16);
+                md::q4_gdn_commit_all_layers_dev_raw(tneg.as<p::Q4GdnRoLayer>(), 1, s_dim, v_heads, k_heads,
+                                                     d_acc_neg.as<int32_t>(), s, try_v2, state_bf16);
+                ck(g::stream_synchronize(s));
+
+                const auto vp16 = p16_b.read<float>(past_n);
+                const auto vp99 = p99_b.read<float>(past_n);
+                const auto vpneg = pneg_b.read<float>(past_n);
+                const auto vs16 = s16_b.read<uint8_t>(st_bytes);
+                const auto vs99 = s99_b.read<uint8_t>(st_bytes);
+                const auto vsneg = sneg_b.read<uint8_t>(st_bytes);
+                if (std::memcmp(vp16.data(), vp99.data(), past_n * 4u) != 0 ||
+                    std::memcmp(vs16.data(), vs99.data(), st_bytes) != 0) {
+                    std::printf("FAIL hostile clamp: gdn v2=%d bf16=%d acc=99 != acc=16\n", v2_i, bf_i);
+                    ++bad;
+                }
+                const void* st0_ptr = state_bf16 ? static_cast<const void*>(st0_bf16.data())
+                                                 : static_cast<const void*>(st0_f32.data());
+                if (std::memcmp(past0.data(), vpneg.data(), past_n * 4u) != 0 ||
+                    std::memcmp(st0_ptr, vsneg.data(), st_bytes) != 0) {
+                    std::printf("FAIL hostile clamp: gdn v2=%d bf16=%d acc=-5 modified state\n", v2_i, bf_i);
+                    ++bad;
+                }
+            }
+        }
+    }
+
+    // 3. q4_ple_hist_commit_dev
+    {
+        const int ch = 1024, k = 4, dil = 3, hlen = 9;
+        const auto ro = values(16u * size_t(ch), 0.6f);
+        const auto h0 = values(size_t(ch) * size_t(hlen), 0.4f);
+        Buffer bro(ro), h16(h0), h99(h0), hneg(h0);
+        p::q4_ple_hist_commit_dev(bro.as<float>(), h16.as<float>(), ch, k, dil, d_acc_16.as<int32_t>(), s);
+        p::q4_ple_hist_commit_dev(bro.as<float>(), h99.as<float>(), ch, k, dil, d_acc_99.as<int32_t>(), s);
+        p::q4_ple_hist_commit_dev(bro.as<float>(), hneg.as<float>(), ch, k, dil, d_acc_neg.as<int32_t>(), s);
+        ck(g::stream_synchronize(s));
+        const auto v16 = h16.read<float>(h0.size());
+        const auto v99 = h99.read<float>(h0.size());
+        const auto vneg = hneg.read<float>(h0.size());
+        if (std::memcmp(v16.data(), v99.data(), h0.size() * 4u) != 0) {
+            std::printf("FAIL hostile clamp: ple_hist acc=99 != acc=16\n");
+            ++bad;
+        }
+        if (std::memcmp(h0.data(), vneg.data(), h0.size() * 4u) != 0) {
+            std::printf("FAIL hostile clamp: ple_hist acc=-5 modified buffer\n");
+            ++bad;
+        }
+    }
+
+    // 4. q4_kv_compact_all_layers_dev (FP16)
+    {
+        const int n_kv = 2, head_dim = 256, kv_rows = 32;
+        const int64_t pos0 = 4;
+        const size_t n_u16 = size_t(kv_rows) * size_t(n_kv) * size_t(head_dim);
+        std::vector<uint16_t> kv0(n_u16);
+        for (size_t i = 0; i < n_u16; ++i) kv0[i] = static_cast<uint16_t>((i * 97u + 13u) & 0xFFFFu);
+        Buffer k16(n_u16 * 2u), v16(n_u16 * 2u), k99(n_u16 * 2u), v99(n_u16 * 2u), kneg(n_u16 * 2u), vneg(n_u16 * 2u);
+        k16.put(kv0.data(), n_u16 * 2u); v16.put(kv0.data(), n_u16 * 2u);
+        k99.put(kv0.data(), n_u16 * 2u); v99.put(kv0.data(), n_u16 * 2u);
+        kneg.put(kv0.data(), n_u16 * 2u); vneg.put(kv0.data(), n_u16 * 2u);
+        p::Q4KvCompactLayer l16{k16.ptr, v16.ptr, nullptr, nullptr, nullptr, nullptr};
+        p::Q4KvCompactLayer l99{k99.ptr, v99.ptr, nullptr, nullptr, nullptr, nullptr};
+        p::Q4KvCompactLayer lneg{kneg.ptr, vneg.ptr, nullptr, nullptr, nullptr, nullptr};
+        Buffer t16(sizeof(l16)), t99(sizeof(l99)), tneg(sizeof(lneg));
+        t16.put(&l16, sizeof(l16)); t99.put(&l99, sizeof(l99)); tneg.put(&lneg, sizeof(lneg));
+        p::q4_kv_compact_all_layers_dev(t16.as<p::Q4KvCompactLayer>(), 1, 0, n_kv, head_dim, 0, pos0,
+                                        d_acc_16.as<int32_t>(), s, 0);
+        p::q4_kv_compact_all_layers_dev(t99.as<p::Q4KvCompactLayer>(), 1, 0, n_kv, head_dim, 0, pos0,
+                                        d_acc_99.as<int32_t>(), s, 0);
+        p::q4_kv_compact_all_layers_dev(tneg.as<p::Q4KvCompactLayer>(), 1, 0, n_kv, head_dim, 0, pos0,
+                                        d_acc_neg.as<int32_t>(), s, 0);
+        ck(g::stream_synchronize(s));
+        if (k16.read<uint16_t>(n_u16) != k99.read<uint16_t>(n_u16) ||
+            v16.read<uint16_t>(n_u16) != v99.read<uint16_t>(n_u16)) {
+            std::printf("FAIL hostile clamp: kv_compact acc=99 != acc=16\n");
+            ++bad;
+        }
+        if (kneg.read<uint16_t>(n_u16) != kv0 || vneg.read<uint16_t>(n_u16) != kv0) {
+            std::printf("FAIL hostile clamp: kv_compact acc=-5 modified buffer\n");
+            ++bad;
+        }
+    }
+
+    // 5. q4_tree16_idx_commit_all_layers_dev
+    {
+        const int idx_dim = 128, idx_block = 4, n_rot = 64, kIdxRawRing = 128, max_blocks = 32;
+        const float theta_scale = 1.0f / std::log(1000000.0f);
+        const float eps = 1e-6f;
+        const int64_t pos0 = 4, turn0 = 6;
+        const auto kraw = values(16u * size_t(idx_dim), 0.5f);
+        const auto wnorm = values(size_t(idx_dim), 1.0f);
+        const auto ring0 = values(size_t(kIdxRawRing) * size_t(idx_dim), 0.2f);
+        const std::vector<float> pool0(size_t(max_blocks) * size_t(idx_dim), 0.0f);
+        Buffer bk(kraw), bw(wnorm), r16(ring0), r99(ring0), rneg(ring0), p16_b(pool0), p99_b(pool0), pneg_b(pool0);
+        p::Q4Tree16IdxCommitLayer l16{bk.as<float>(), bw.as<float>(), r16.as<float>(), p16_b.ptr};
+        p::Q4Tree16IdxCommitLayer l99{bk.as<float>(), bw.as<float>(), r99.as<float>(), p99_b.ptr};
+        p::Q4Tree16IdxCommitLayer lneg{bk.as<float>(), bw.as<float>(), rneg.as<float>(), pneg_b.ptr};
+        p::q4_tree16_idx_commit_all_layers_dev(&l16, 1, false, idx_dim, idx_block, n_rot, theta_scale, eps,
+                                               pos0, turn0, d_acc_16.as<int32_t>(), s, 0);
+        p::q4_tree16_idx_commit_all_layers_dev(&l99, 1, false, idx_dim, idx_block, n_rot, theta_scale, eps,
+                                               pos0, turn0, d_acc_99.as<int32_t>(), s, 0);
+        p::q4_tree16_idx_commit_all_layers_dev(&lneg, 1, false, idx_dim, idx_block, n_rot, theta_scale, eps,
+                                               pos0, turn0, d_acc_neg.as<int32_t>(), s, 0);
+        ck(g::stream_synchronize(s));
+        const auto vr16 = r16.read<float>(ring0.size());
+        const auto vr99 = r99.read<float>(ring0.size());
+        const auto vrneg = rneg.read<float>(ring0.size());
+        const auto vp16 = p16_b.read<float>(pool0.size());
+        const auto vp99 = p99_b.read<float>(pool0.size());
+        const auto vpneg = pneg_b.read<float>(pool0.size());
+        if (std::memcmp(vr16.data(), vr99.data(), ring0.size() * 4u) != 0 ||
+            std::memcmp(vp16.data(), vp99.data(), pool0.size() * 4u) != 0) {
+            std::printf("FAIL hostile clamp: idx_commit acc=99 != acc=16\n");
+            ++bad;
+        }
+        if (std::memcmp(ring0.data(), vrneg.data(), ring0.size() * 4u) != 0 ||
+            std::memcmp(pool0.data(), vpneg.data(), pool0.size() * 4u) != 0) {
+            std::printf("FAIL hostile clamp: idx_commit acc=-5 modified buffer\n");
+            ++bad;
+        }
+    }
+
+    std::printf("test_hostile_n_keep_clamp: %s\n", bad == 0 ? "PASS" : "FAIL");
+    return bad;
+}
+
 }  // namespace
 
 int main() {
@@ -1088,6 +1436,8 @@ int main() {
     bad += test_kv_compact_dev_parity(s);
     bad += test_idx_commit_all_layers_dev_parity(s);
     bad += test_icb_replay_varying_d_acc(s);
+    bad += test_idx_commit_multi_block_cache_parity(s);
+    bad += test_hostile_n_keep_clamp(s);
     ck(g::stream_destroy(s));
     if (bad == 0) {
         std::printf("ALL poly_tree16_fuse_next_parity tests PASSED\n");

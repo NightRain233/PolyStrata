@@ -996,6 +996,7 @@ public:
     virtual void finish_fused_draft() {}
     virtual void clear_fused_draft() {
         fused_draft_ready_ = false;
+        fuse_draft_ = false;
         fuse_tree16_draft_ = false;
         fuse_tree16_n_stop_ = 0;
     }

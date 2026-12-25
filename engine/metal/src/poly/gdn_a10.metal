@@ -2292,7 +2292,7 @@ kernel void q4_gdn_commit_all_layers_v2_dev_kernel_t(constant GdnA10CommitV2DevA
                                                      uint sg [[simdgroup_index_in_threadgroup]],
                                                      uint lane [[thread_index_in_simdgroup]]) {
     device const int* acc = a.d_acc;
-    const int n_keep = acc[2];
+    const int n_keep = clamp(acc[2], 0, 16);
     if (n_keep <= 0) return;
     const ulong path_lo = ulong(uint(acc[4])) | (ulong(uint(acc[5])) << 32ul);
     const ulong path_hi = ulong(uint(acc[6])) | (ulong(uint(acc[7])) << 32ul);
