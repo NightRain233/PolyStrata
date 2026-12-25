@@ -1,6 +1,8 @@
 // src/poly/bell_obs.hpp - doorbell event-query stride policy and decode-only stats deltas.
 #pragma once
 
+#include "cuda_hw_topo.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -85,13 +87,20 @@ constexpr bool parse_bell_spin_backoff_env(const char* raw) noexcept {
            detail::bell_ascii_ieq(raw, "on");
 }
 
-/// Process-cached opt-in flag reading STRATA_POLY_BELL_SPIN_BACKOFF (default OFF).
+/// Process-cached opt-in flag reading STRATA_POLY_BELL_SPIN_BACKOFF (default OFF; explicit env overrides CudaTierDefaults).
 inline bool bell_spin_backoff_enabled() noexcept {
-    static const bool enabled = []() noexcept {
+    static const int env = []() noexcept {
         const char* v = std::getenv("STRATA_POLY_BELL_SPIN_BACKOFF");
-        return v != nullptr && parse_bell_spin_backoff_env(v);
+        if (!v || !*v) return -1;
+        return parse_bell_spin_backoff_env(v) ? 1 : 0;
     }();
-    return enabled;
+    if (env >= 0) return env != 0;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    return cuda_detail::active_cuda_tier_defaults().bell_spin_backoff;
+#else
+    return false;
+#endif
 }
 
 /// True on idle spins where Engine::bell_serve() should check the 60-second watchdog.

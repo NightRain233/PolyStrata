@@ -8,6 +8,7 @@
 // bytes + 16 UE4M3 scales = 144 B/head at HD=256), so both prompt_attn_warp_kernel and verify_attn execute directly
 // on NVFP4-G16 with zero FWHT-256 overhead and full fused output sigmoid gating + optional Q8_1 quantization.
 #define STRATA_Q81_FASTMATH_DIV 1
+#include "cuda_hw_topo.hpp"
 #include "prefill_q8_gemm.hpp"
 #include "qwen4_kernels.hpp"
 #include "qwen4_kv_nvfp4.hpp"
@@ -107,11 +108,18 @@ int qsa_v3_mode() {
 bool qsa_pair_nvfp4_enabled() noexcept {
     const int ov = g_qsa_pair_nvfp4_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov > 0;
-    static const bool env_on = []() {
+    static const int env = []() noexcept {
         const char* s = std::getenv("STRATA_POLY_QSA_PAIR_NVFP4");
-        return s != nullptr && s[0] != '\0' && s[0] != '0';
+        if (!s || !*s) return -1;
+        return s[0] != '0' ? 1 : 0;
     }();
-    return env_on;
+    if (env >= 0) return env != 0;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    return cuda_detail::active_cuda_tier_defaults().qsa_pair_nvfp4;
+#else
+    return false;
+#endif
 }
 
 bool device_is_sm80(int& dev_out) {

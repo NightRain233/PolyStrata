@@ -2,6 +2,8 @@
 // activation quantization on Blackwell sm_120 (STRATA_POLY_NVFP4_SWIGLU_FUSE=1, default OFF).
 #pragma once
 
+#include "cuda_hw_topo.hpp"
+
 #include <cstdlib>
 
 namespace strata::poly {
@@ -31,16 +33,20 @@ inline constexpr bool parse_nvfp4_swiglu_fuse_env(const char* val) noexcept {
            detail::nvfp4_swiglu_ascii_ieq(val, "yes");
 }
 
-/// Process-cached opt-in flag reading STRATA_POLY_NVFP4_SWIGLU_FUSE (default OFF; always false on Metal/SYCL/HIP).
+/// Process-cached opt-in flag reading STRATA_POLY_NVFP4_SWIGLU_FUSE
+/// (default OFF; always false on Metal/SYCL/HIP; explicit env overrides CudaTierDefaults).
 inline bool nvfp4_swiglu_fuse_enabled() noexcept {
-#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL) || defined(STRATA_USE_HIP) || defined(GGML_USE_HIP) || defined(__HIPCC__)
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL) || defined(STRATA_USE_HIP) || defined(GGML_USE_HIP) || \
+    defined(__HIPCC__) || defined(STRATA_HIP_GFX906) || defined(__HIP_PLATFORM_AMD__)
     return false;
 #else
-    static const bool enabled = []() noexcept {
+    static const int env = []() noexcept {
         const char* v = std::getenv("STRATA_POLY_NVFP4_SWIGLU_FUSE");
-        return v != nullptr && parse_nvfp4_swiglu_fuse_env(v);
+        if (!v || !*v) return -1;
+        return parse_nvfp4_swiglu_fuse_env(v) ? 1 : 0;
     }();
-    return enabled;
+    if (env >= 0) return env != 0;
+    return cuda_detail::active_cuda_tier_defaults().nvfp4_swiglu_fuse;
 #endif
 }
 

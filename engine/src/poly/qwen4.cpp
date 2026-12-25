@@ -2,6 +2,7 @@
 // Reference: llama.cpp src/models/qwen4exp.cpp and src/llama-memory-hybrid-idx.cpp.
 #include "qwen4.hpp"
 #include "basinkv_paged.hpp"
+#include "cuda_hw_topo.hpp"
 #include "decision.hpp"
 
 #include "draft_head_q4.hpp"
@@ -404,6 +405,7 @@ void Qwen4::begin_pass() {
     head2_scratch_ = nullptr;
     head2_rows_ = 0;
 #if !defined(STRATA_GPU_METAL)
+    repacked_gr_pairs_ = 0;
     if (lm_head_sm120_) {
         q4_lm_head_sm120_destroy(lm_head_sm120_);
         lm_head_sm120_ = nullptr;
@@ -458,11 +460,17 @@ std::atomic<int> g_cuda_idx_pool_fp16_override{-1};
 bool Qwen4::cuda_idx_pool_fp16_enabled() noexcept {
     const int ov = g_cuda_idx_pool_fp16_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
+    static const int env = []() noexcept {
         const char* v = std::getenv("STRATA_POLY_IDX_POOL_FP16");
-        return v && v[0] == '1';
+        if (!v || !*v) return -1;
+        return v[0] == '1' ? 1 : 0;
     }();
-    return env_on;
+    if (env >= 0) return env != 0;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+    return cuda_detail::active_cuda_tier_defaults().idx_pool_fp16;
+#else
+    return false;
+#endif
 }
 
 void Qwen4::cuda_idx_pool_fp16_override(int mode) noexcept {
@@ -907,6 +915,7 @@ Qwen4::~Qwen4() {
                      (unsigned long long) s.bytes, s.wait_us / 1000.0);
     }
 #if !defined(STRATA_GPU_METAL)
+    repacked_gr_pairs_ = 0;
     if (lm_head_sm120_) {
         q4_lm_head_sm120_destroy(lm_head_sm120_);
         lm_head_sm120_ = nullptr;
@@ -1338,12 +1347,18 @@ void Qwen4::load_geometry() {
 #if defined(STRATA_GPU_METAL)
         constexpr bool kPleIsMetal = true;
         const uint64_t ple_host_ram = metal_host_total_bytes();
+        constexpr bool kPleCudaTierDefault = false;
+#elif !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+        constexpr bool kPleIsMetal = false;
+        const uint64_t ple_host_ram = 0;
+        const bool kPleCudaTierDefault = cuda_detail::active_cuda_tier_defaults().ple_global_prefetch;
 #else
         constexpr bool kPleIsMetal = false;
         const uint64_t ple_host_ram = 0;
+        constexpr bool kPleCudaTierDefault = false;
 #endif
         ple_global_prefetch_enabled_ = resolve_ple_global_prefetch_env(
-            std::getenv("STRATA_PLE_GLOBAL_PREFETCH"), kPleIsMetal, ple_direct_, ple_host_ram);
+            std::getenv("STRATA_PLE_GLOBAL_PREFETCH"), kPleIsMetal, ple_direct_, ple_host_ram, kPleCudaTierDefault);
         ple_prompt_hot_mib_ = parse_ple_prompt_hot_mib_env(std::getenv("STRATA_PLE_PROMPT_HOT_MIB"));
         if (ple_global_prefetch_enabled_) {
             std::fprintf(stderr, "strata-poly: qwen4: PLE global prefetch enabled (%s, prompt_hot_mib=%d)\n",
@@ -2181,14 +2196,14 @@ void Qwen4::on_draft_picked(int i) {
 }
 
 
-void Qwen4::repack_q8_planes() {
+size_t Qwen4::repack_q8_planes() {
 #if !defined(STRATA_GPU_SYCL)
 #if defined(STRATA_USE_HIP)
 #if !defined(STRATA_POLY_HIP_F16_WMMA)
-    return;
+    return 0;
 #else
-    if (!prefill_q8::q8_planes_enabled()) return;
-    if (!hip_f16_wmma_enabled() || !(hip_f16_wmma_mask() & 1) || !hip_q8_gemv_enabled()) return;
+    if (!prefill_q8::q8_planes_enabled()) return 0;
+    if (!hip_f16_wmma_enabled() || !(hip_f16_wmma_mask() & 1) || !hip_q8_gemv_enabled()) return 0;
     auto ok_mat = [](const Dev& d) {
         return d.p != nullptr && d.type == 8u /* Q8_0 */ && d.scale == 1.0f &&
                ((reinterpret_cast<uintptr_t>(d.p) & 15u) == 0u) &&
@@ -2218,7 +2233,7 @@ void Qwen4::repack_q8_planes() {
         q4_gr_planes_mma_enabled() && !q4_gr_fused_enabled() && !hc_fp8_active() &&
         hc_ == 4 && hc_lr_ == 256 && n_embd_ == 2048 && hc_dim_ == 8192 &&
         q4_gr_planes_mma_supported(device_) && q4_gr_planes_mma_warmup(device_);
-    if (!dense_planes_ok && !cuda_gr_planes_ok) return;
+    if (!dense_planes_ok && !cuda_gr_planes_ok) return 0;
     auto ok_mat = [&](const Dev& d) {
         return dense_planes_ok && d.p != nullptr && d.type == 8u /* Q8_0 */ && d.n_in >= 256 && (d.n_in % 256) == 0 &&
                d.n_out >= 32 && (d.n_out % 32) == 0;
@@ -2320,9 +2335,9 @@ void Qwen4::repack_q8_planes() {
     if (!out_hc_.down_inject.p && !out_hc_.inject.p && ok_gr_out_down(out_hc_.down) && ok_gr_up(out_hc_.up)) {
         gr_pairs.emplace_back(&out_hc_.down, &out_hc_.up);
     }
-    if (targets.empty() && gr_pairs.empty()) return;
+    if (targets.empty() && gr_pairs.empty()) return 0;
 #else
-    if (targets.empty()) return;
+    if (targets.empty()) return 0;
 #endif
 
     size_t max_bytes = 0;
@@ -2347,7 +2362,7 @@ void Qwen4::repack_q8_planes() {
         std::fprintf(stderr,
                      "strata-poly: qwen4: q8_planes repack skipped (could not allocate %.1f MiB temp scratch)\n",
                      (double) max_bytes / 1048576.0);
-        return;
+        return 0;
     }
     size_t repacked = 0;
     for (Dev* d : targets) {
@@ -2395,6 +2410,8 @@ void Qwen4::repack_q8_planes() {
                          repacked, (double) total_bytes / 1048576.0);
         }
     }
+    repacked_gr_pairs_ += repacked_gr_pairs;
+    return repacked_gr_pairs;
 #else
     prefill_q8::warm_mmvq();
     if (repacked > 0) {
@@ -2403,8 +2420,13 @@ void Qwen4::repack_q8_planes() {
                      "0 MiB extra VRAM)\n",
                      repacked, (double) total_bytes / 1048576.0);
     }
+    return 0;
 #endif
+#else
+    return 0;
 #endif
+#else
+    return 0;
 #endif
 }
 
@@ -3397,6 +3419,17 @@ void Qwen4::upload_loop_adapter() {
 }
 
 void Qwen4::alloc_caches() {
+    // Latch QSA idx_pool precision once at allocation time so runtime code can never observe a layout
+    // mismatch between S.idx_pool (FP32) and S.idx_pool_f16 (FP16) if active tier defaults change later.
+    if (idx_pool_fp16_latched_ < 0) {
+#if defined(STRATA_GPU_METAL)
+        idx_pool_fp16_latched_ = (opt_.metal_optimize && metal_idx_pool_fp16_enabled()) ? 1 : 0;
+#elif !defined(STRATA_GPU_SYCL)
+        idx_pool_fp16_latched_ = cuda_idx_pool_fp16_enabled() ? 1 : 0;
+#else
+        idx_pool_fp16_latched_ = 0;
+#endif
+    }
     const int ring = kv_ring_alloc();
     const bool batch_hk = batch_hostkv_on();
     if (ring > 0 && !axes_) {
@@ -7138,6 +7171,48 @@ void Qwen4::on_loaded() {
     q4_seg_attn_warmup(device_);
 #if !defined(STRATA_USE_HIP)
     q4_qsa_v3_warmup(device_);
+#if !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+    // Refresh post-cache CUDA tier defaults that depend on settled all_cached() state:
+    // - sm120-8g-wddm: refresh PLE global prefetch once all_cached() is known.
+    // - sm120-96g-linux: repack Q8_0 GR pairs in-place (+0 MiB) and warm up wide TC when autotune promoted them.
+    if (has_ple_) {
+        ple_global_prefetch_enabled_ = resolve_ple_global_prefetch_env(
+            std::getenv("STRATA_PLE_GLOBAL_PREFETCH"), /*is_metal=*/false, ple_direct_, /*host_ram_bytes=*/0,
+            cuda_detail::active_cuda_tier_defaults().ple_global_prefetch);
+    }
+    if (q4_gr_planes_mma_enabled()) {
+        const size_t newly_repacked = repack_q8_planes();
+        if ((newly_repacked > 0 || repacked_gr_pairs_ > 0) && hc_lr_ > 0 && (hc_lr_ % 32 == 0)) {
+            const int want_cap = std::max(64, kBatchRoMaxRows);
+            if (gr_lo_q8_cap_ < want_cap) {
+                const size_t bytes =
+                    std::max<size_t>((size_t) want_cap * kernels::native_q8_1_bytes(hc_lr_), size_t(256));
+                void* new_buf = nullptr;
+                if (cudaMalloc(&new_buf, bytes) == cudaSuccess && new_buf != nullptr) {
+                    void* old_buf = gr_lo_q8_;
+                    if (old_buf != nullptr) {
+                        auto it = std::find(dev_allocs_.begin(), dev_allocs_.end(), old_buf);
+                        if (it != dev_allocs_.end()) {
+                            *it = new_buf;
+                        } else {
+                            dev_allocs_.push_back(new_buf);
+                        }
+                        untrack_dev_alloc(old_buf);
+                        if (cudaFree(old_buf) != cudaSuccess) (void) cudaGetLastError();
+                    } else {
+                        dev_allocs_.push_back(new_buf);
+                    }
+                    track_dev_alloc(new_buf, bytes);
+                    gr_lo_q8_ = new_buf;
+                    gr_lo_q8_cap_ = want_cap;
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
+        }
+    }
+    if (prefill_q8::q8p_wide_tc_enabled()) prefill_q8::warmup_wide_tc(device_);
+#endif
 #endif
     if (!basinkv_on() && kv_ring() == 0 && !idx_pool_fp16() && n_attn_slots_ > 0 && sequences() > 0 && sequences() <= 255) {
         const int n_seq = sequences();
