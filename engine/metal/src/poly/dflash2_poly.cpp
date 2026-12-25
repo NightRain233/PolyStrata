@@ -9728,7 +9728,7 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
                 return nc;
             };
             bool use_planar_n8_wide_head = false;
-            if (!head_tile_q6k_n8 && !head_indexed && !head_planar_q6k && head_type == 14u &&
+            if (!head_tile_q6k_n8 && !head_indexed && head_type == 14u &&
                 df2_head_q6k_n8_wide_enabled() &&
                 poly::metal_planar_pack_a10_available() &&
                 poly::metal_planar_pack_registry_active() &&
