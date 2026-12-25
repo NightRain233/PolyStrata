@@ -8821,7 +8821,8 @@ int serve(Session& ss) {
                                                      e.what());
                                     }
                                 }
-                                if (engine.supports_kv_cow_prefix() && engine.kv_cow_bound_id() == 0) {
+                                if (engine.supports_kv_cow_prefix() &&
+                                    (engine.kv_cow_bound_id() == 0 || engine.kv_cow_bound_len() < split_at)) {
                                     try {
                                         (void) ss.kept.capture_cur_kv_cow_keep_live(split_at);
                                     } catch (const std::exception& e) {

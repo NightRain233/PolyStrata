@@ -1013,23 +1013,33 @@ public:
     /// Non-destructively capture `[0, at)` of `cur()` into an immutable Metal 2-segment KV CoW prefix slab while
     /// keeping `cur()` live at its current position, binding `cur().kv_cow_id` / `cur().kv_cow_len = at` so
     /// `Conversations` owns ref #1 and releases it automatically on drop/reset/eviction/destruction.
+    /// Supports both fresh capture (even with redundant host-RAM `cur().rows` covered by `[0, at)`) and
+    /// hierarchical promotion (`at > cur().kv_cow_len`), releasing any replaced prefix slab cleanly.
     uint64_t capture_cur_kv_cow_keep_live(int64_t at) {
         std::lock_guard<std::recursive_mutex> lk(m_);
         drain_pending_kv_cow_releases_locked();
         if (!cow2_keep_live_supported()) return 0;
         Slot& s = cur();
-        if (s.kv_cow_id != 0) {
-            return (s.kv_cow_len == at && cow2_has(s.kv_cow_id)) ? s.kv_cow_id : 0;
+        if (s.kv_cow_id != 0 && s.kv_cow_len == at) {
+            return cow2_has(s.kv_cow_id) ? s.kv_cow_id : 0;
         }
-        if (!s.rows.empty() || cow2_bound_id() != 0) return 0;
+        const bool promote_deeper =
+            (s.kv_cow_id != 0 && at > s.kv_cow_len && cow2_has(s.kv_cow_id) &&
+             cow2_bound_id() == s.kv_cow_id && rows_covered_by(s, at));
+        const bool fresh_capture =
+            (s.kv_cow_id == 0 && cow2_bound_id() == 0 && rows_covered_by(s, at));
+        if (!promote_deeper && !fresh_capture) return 0;
         const int64_t blk = cow2_idx_block();
         if (blk <= 0 || at <= 0 || (at % blk) != 0 || at <= cow2_min_len() || len(s) < at) return 0;
         for (int64_t i = 0; i < at; ++i)
             if (s.seq[(size_t) i] < 0) return 0;
         const uint64_t id = cow2_capture_keep_live(at);
         if (id == 0) return 0;
+        const uint64_t old_id = promote_deeper ? s.kv_cow_id : 0;
         s.kv_cow_id = id;
         s.kv_cow_len = at;
+        s.rows.clear();
+        if (old_id != 0) cow2_release(old_id);
         return id;
     }
 
@@ -4230,17 +4240,28 @@ private:
         return Restored::ok;
     }
 
+    static bool rows_covered_by(const Slot& s, int64_t at) noexcept {
+        for (const Rows& r : s.rows) {
+            if (r.first + r.keep > at) return false;
+        }
+        return true;
+    }
+
     /// pin_auto_prefix() with a non-destructive Metal 2-segment KV CoW snapshot (STRATA_METAL_KV_COW=1).
-    /// Restored::other: no snapshot was taken (the host copy goes on).
+    /// Supports exact reuse, fresh capture (clearing redundant host-RAM rows covered by `[0, at)`), and
+    /// hierarchical promotion (`at > s.kv_cow_len`). Restored::other: no snapshot was taken (the host copy goes on).
     Restored pin_auto_prefix_cow2(Slot& s, int64_t at, size_t lazy_idx, bool* captured_new,
                                   std::string* existing_disk_path) {
         const int64_t blk = cow2_idx_block();
         if (blk <= 0 || (at % blk) != 0 || at <= cow2_min_len()) return Restored::other;
-        const bool already_bound = (s.kv_cow_id != 0);
-        if (!already_bound && !s.rows.empty()) return Restored::other;
-        if (!already_bound && cow2_bound_id() != 0) return Restored::other;
-        if (already_bound && (at != s.kv_cow_len || !cow2_has(s.kv_cow_id))) return Restored::other;
-        if (!already_bound && !cow2_keep_live_supported()) return Restored::other;
+        const bool reuse_exact =
+            (s.kv_cow_id != 0 && at == s.kv_cow_len && cow2_has(s.kv_cow_id));
+        const bool promote_deeper =
+            (s.kv_cow_id != 0 && at > s.kv_cow_len && cow2_has(s.kv_cow_id) &&
+             cow2_bound_id() == s.kv_cow_id && cow2_keep_live_supported() && rows_covered_by(s, at));
+        const bool fresh_capture =
+            (s.kv_cow_id == 0 && cow2_bound_id() == 0 && cow2_keep_live_supported() && rows_covered_by(s, at));
+        if (!reuse_exact && !promote_deeper && !fresh_capture) return Restored::other;
 
         const auto marks = prefix_marks(s, at);
         if (marks.empty()) return Restored::other;
@@ -4257,7 +4278,7 @@ private:
         const auto& auto_admit = o_.auto_prefix_admit ? o_.auto_prefix_admit : o_.admit;
 
         uint64_t id = 0;
-        if (already_bound) {
+        if (reuse_exact) {
             id = s.kv_cow_id;
         } else {
             if (cow2_has_capture_bytes()) {
@@ -4272,9 +4293,12 @@ private:
             }
             id = cow2_capture_keep_live(at);
             if (id == 0) return Restored::other;
+            const uint64_t old_id = promote_deeper ? s.kv_cow_id : 0;
             // `s` now owns ref #1 of the live slab bound to seq 0 (no host-RAM rows copied).
             s.kv_cow_id = id;
             s.kv_cow_len = at;
+            s.rows.clear();
+            if (old_id != 0) cow2_release(old_id);
         }
 
         const size_t cow = is_pinned_kv_cow(id) ? 0 : cow2_bytes(id);
@@ -4960,7 +4984,17 @@ private:
         const int64_t min_delta = std::max<int64_t>(o_.radix_fork_min, 1);
         if (o_.radix_prefix && o_.checkpoints > 0 && best_lcp > resumed_at &&
             best_lcp - resumed_at >= min_delta && best_lcp < n - 1) {
-            fork_ = best_lcp;
+            int64_t target = best_lcp;
+            if (cow2_supported()) {
+                const int64_t blk = cow2_idx_block();
+                if (blk > 1) {
+                    const int64_t cand = (best_lcp / blk) * blk;
+                    if (cand > resumed_at && cand - resumed_at >= min_delta && cand > cow2_min_len()) {
+                        target = cand;
+                    }
+                }
+            }
+            fork_ = target;
         }
         if (radix_tail_mark_active() && n >= 4096) {
             int64_t tp = ((n - 1) / 256) * 256;
