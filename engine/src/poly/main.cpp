@@ -1445,7 +1445,8 @@ struct Session {
                     ThinkBudgetState* think_budget = nullptr,
                     const std::function<void(int64_t)>* on_resumed = nullptr,
                     bool defer_first_token = false,
-                    const strata::poly::Decision* decision = nullptr) {
+                    const strata::poly::Decision* decision = nullptr,
+                    bool commit_end = false) {
         Result r;
         co_piece_toks = 0;
         co_done_toks = 0;
@@ -1489,6 +1490,8 @@ struct Session {
         }
         const float* const cached_prompt_logits =
             (allow_exact_logits && r.resume == n) ? kept.resumed_logits() : nullptr;
+        const bool pictures_any = !pictures.at.empty();
+        const bool prefill_commit_end = prefill_only && commit_end && !ephemeral && !pictures_any && co_read.empty();
         if (prefill_only && ephemeral && r.resume == n) {
             asked += n;
             reused += r.resume;
@@ -1552,7 +1555,6 @@ struct Session {
         // which the engine reads faster than the calls (read()), and the checkpoints due inside are the engine's
         // to write.  A stretch with a picture in it goes in eval() calls, a picture whole, up to the checkpoint;
         // the text before and after that picture is read like a prompt without pictures.
-        const bool pictures_any = !pictures.at.empty();
         std::vector<std::pair<int64_t, uint8_t*>> due;
         std::vector<Engine::Mark> marks;
         int64_t prefill_total = std::max<int64_t>(min_prefill_scope, std::max<int64_t>(0, n - r.resume));
@@ -1580,7 +1582,7 @@ struct Session {
             engine.prepare_prompt_kv(n);
         }
         if (!pictures_any && co_read.empty()) {
-            const int64_t unread_read = n - 1 - r.resume;
+            const int64_t unread_read = prefill_commit_end ? (n - r.resume) : (n - 1 - r.resume);
             if (unread_read >= strata::poly::kStageRows && engine.pos() == r.resume) {
                 engine.prompt_begins(ids.data() + r.resume, engine.pos(), unread_read);
             }
@@ -1690,8 +1692,9 @@ struct Session {
                 break;
             }
             const bool fuse_last = fuse_last_eligible && engine.can_read_with_logits();
-            const bool last = !fuse_last && (i == n - 1);
-            const int64_t end_target = fuse_last ? n : (n - 1);
+            const bool read_to_end = fuse_last || prefill_commit_end;
+            const bool last = !read_to_end && (i == n - 1);
+            const int64_t end_target = read_to_end ? n : (n - 1);
             const int64_t most =
                 between ? (piece_max_tokens > 0 ? piece_max_tokens : (int64_t) piece_calls * engine.max_rows())
                         : INT64_MAX;
@@ -1812,7 +1815,7 @@ struct Session {
             // and batched prefills don't enqueue back-to-back GPU pieces ahead of BYIELD.
             const bool more_prefill = i < end_target || !co_rem.empty();
             if (between && more_prefill) engine.sync_stream("prefill_piece");
-            if (ms_since(shown) >= 500.0 || last || piece_ends_prompt) {
+            if (ms_since(shown) >= 500.0 || last || piece_ends_prompt || (prefill_commit_end && i == n)) {
                 on_progress(i, n, ms_since(t0), false);
                 shown = Clock::now();
             }
@@ -1837,6 +1840,8 @@ struct Session {
         finish_read(/*allow_refill=*/!cancelled && !stop.load() && g_sig_quit == 0);
         if (fused_last_done && !cancelled && !stop.load() && g_sig_quit == 0) {
             kept.after_prompt(n, engine.logits(), (size_t) engine.n_vocab());
+        } else if (prefill_commit_end && !cancelled && !stop.load() && g_sig_quit == 0) {
+            kept.after_prompt(n, nullptr, 0);
         }
         kept.prompt_was(r.deferred_first_token ? (n - 1) : n);
         r.prompt_ms = ms_since(t0);
@@ -3122,10 +3127,12 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
                bool& ephemeral, std::vector<uint64_t>& img_keys, int& req_cvec, std::vector<int64_t>& extra_marks,
                GenGrammarReq& gram, ThinkBudgetConfig& think_cfg, strata::poly::Decision& decision, int vocab,
                const std::vector<int32_t>* bin_ids = nullptr,
-               bool* co_wait = nullptr, bool* no_preempt = nullptr) {
+               bool* co_wait = nullptr, bool* no_preempt = nullptr,
+               bool* commit_end = nullptr) {
     req_cvec = 1;   // a loaded control vector is on unless a request says cvec=0
     if (co_wait) *co_wait = false;
     if (no_preempt) *no_preempt = false;
+    if (commit_end) *commit_end = false;
     const bool geni = line.rfind("GENI ", 0) == 0;
     prefill_only = false;
     ephemeral = false;
@@ -3257,6 +3264,8 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
             if (co_wait) *co_wait = std::atoi(v) != 0;
         } else if (key == "no_preempt") {
             if (no_preempt) *no_preempt = std::atoi(v) != 0;
+        } else if (key == "commit_end") {
+            if (commit_end) *commit_end = std::atoi(v) != 0;
         }
         // other keys belong to the other engine and are skipped
     }
@@ -3266,6 +3275,7 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
         think_cfg.soft_tail_max_tokens = env_think_tail_max;
     }
     if (ephemeral && !prefill_only) return false;
+    if (commit_end && *commit_end && (!prefill_only || ephemeral)) return false;
     if (prefill_only ? (max_new != 0 || geni) : max_new < 1) return false;
     pictures.clear();
     if (bin_ids && !bin_ids->empty()) {
@@ -4345,7 +4355,7 @@ int serve(Session& ss) {
                 "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_used_mib=%lld vram_elastic=1 "
                 "batch_slots=%d slot_cache=%d co_read=%d co_wave=1 sessions=1 cache_flush=1 vision_shm=1 probe_prefix=1 bin_tok=1 logit_bias=1%s think_budget=1 pinned_tokens=%lld pinned_slots=%zu disk_pins=1 "
                 "shared_prefix_mib=%lld prefix_at=%d shared_prefix_persist=%d radix_prefix=%d prefill_cache_bias=%.6g prefill_cache_bias_max=%d prefill_prefetch=%d "
-                "grammar=%d grammar_tool=%d stage_fit=%d moe_agg=%d ephemeral_prefill=1 ephemeral_transactional=1 cold_expert_prefetch=%d ple_direct=%d engine=" STRATA_VERSION,
+                "grammar=%d grammar_tool=%d stage_fit=%d moe_agg=%d ephemeral_prefill=1 ephemeral_transactional=1 prefill_commit_end=1 cold_expert_prefetch=%d ple_direct=%d engine=" STRATA_VERSION,
                 engine.max_context(), cached_experts, total_experts,
                 (total_experts == 0 || cached_experts >= total_experts) ? 1 : 0,
                 (long long) (engine.cached_gib() * 1024.0),
@@ -7374,8 +7384,9 @@ int serve(Session& ss) {
         if (!include_slots) return best;
         for (size_t b = 0; b < slots.size(); ++b) {
             if (slot_seq(b) < 0) continue;
+            if (allow_exact && !slots[b].first.empty()) continue;
             const std::vector<int32_t>& h = slots[b].held;
-            if (h.empty() || h.size() >= pids.size()) continue;
+            if (h.empty() || (allow_exact ? h.size() > pids.size() : h.size() >= pids.size())) continue;
             size_t m = 0;
             while (m < h.size() && m < pids.size() && h[m] == pids[m]) ++m;
             if (m == h.size() && (int64_t) m > best) best = (int64_t) m;
@@ -7398,8 +7409,11 @@ int serve(Session& ss) {
         for (size_t b = 0; b < slots.size(); ++b) {
             validate_bcok_slot(b);
             if (slot_seq(b) < 0) continue;
+            if (allow_exact && !slots[b].first.empty()) continue;
             const std::vector<int32_t>& h = slots[b].held;
-            if (!h.empty() && h.size() < ids.size() && common(h) == h.size() && h.size() > most) best = b, most = h.size();
+            if (!h.empty() && (allow_exact ? h.size() <= ids.size() : h.size() < ids.size()) &&
+                common(h) == h.size() && h.size() > most)
+                best = b, most = h.size();
         }
         if (best == slots.size()) return;
         const int64_t matched_n = (int64_t) slots[best].held.size();
@@ -8368,6 +8382,7 @@ int serve(Session& ss) {
         }
         bool req_prefill_only = false;
         bool req_ephemeral = false;
+        bool req_commit_end = false;
         std::vector<uint64_t> img_keys;
         int req_cvec = 1;
         std::vector<int64_t> extra_marks;
@@ -8378,7 +8393,7 @@ int serve(Session& ss) {
         strata::poly::Decision decision;
         if (!parse_gen(line, max_new, s, pad, turn_at, prefix_at, file, ids, req_prefill_only, req_ephemeral,
                        img_keys, req_cvec, extra_marks, gen_gram, gen_think_cfg, decision, engine.n_vocab(),
-                       &bin_ids, &req_co_wait, &req_no_preempt) ||
+                       &bin_ids, &req_co_wait, &req_no_preempt, &req_commit_end) ||
             ((decision.cache || decision.stable) && (!decision_kv || decision.ids.empty() || req_ephemeral ||
                                 (decision.stable && turn_at != prefix_at) ||
                                 prefix_at < 16 || prefix_at >= (int64_t) ids.size() ||
@@ -9058,7 +9073,7 @@ int serve(Session& ss) {
                     resumed_yielded_unread, capture_prefix ? &capture_prefix : nullptr, &flush_stdout,
                     &on_cache_change, extra_marks.empty() ? nullptr : &extra_marks, req_grammar.get(), req_ephemeral,
                     req_think_budget.get(), on_resumed ? &on_resumed : nullptr, want_defer_first,
-                    decision.ids.empty() ? nullptr : &decision);
+                    decision.ids.empty() ? nullptr : &decision, req_commit_end);
                 co_ok = ss.co_done && std::strcmp(r.finish, "cancel") != 0 && !r.ephemeral_refused;
                 ss.co_read.clear();
                 if (!co_ok) release_unused_bco();
