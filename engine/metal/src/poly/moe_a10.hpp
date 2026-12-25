@@ -1,7 +1,8 @@
-// metal/src/poly/moe_a10.hpp - Apple10 Metal 4 Routed MoE (Q4_K, Q5_K, Q6_K) using
-// descending-m GPU group sort, direct FP16 input read (optional legacy gather rollback),
-// unified Dual-SG COOP_K4 gate+up+SwiGLU->FP16 with 0-TGSM native half4 m==1 path, and
-// wide K_SG=2 COOP_K4 down->FP32 (16/32/64 cols/TG) with m==1 path.
+// metal/src/poly/moe_a10.hpp - Apple10 Metal 4 Routed MoE (Q4_K, Q5_K, Q6_K; opt-in Q3_K,
+// IQ3_XXS, IQ3_S, IQ4_XS via STRATA_METAL_MOE_A10_Q3=1) using descending-m GPU group sort,
+// direct FP16 input read (optional legacy gather rollback), unified Dual-SG COOP_K4
+// gate+up+SwiGLU->FP16 with 0-TGSM native half4 m==1 path, and wide K_SG=2 COOP_K4
+// down->FP32 (16/32/64 cols/TG) with m==1 path.
 #pragma once
 
 #include <cstddef>
@@ -13,6 +14,13 @@ namespace strata::poly {
 /// Opt-in gate (requires metal_dense_a10_enabled() AND moe_a10 pipelines ready).
 /// On non-Apple10 GPUs or when disabled: allocates 0 bytes and compiles 0 Metal 4 pipelines.
 bool metal_moe_a10_enabled() noexcept;
+
+/// Opt-in gate (STRATA_METAL_MOE_A10_Q3, default 0): extends moe_a10 to Q3_K (11), IQ3_XXS (18),
+/// IQ3_S (21), and IQ4_XS (23) with lazy per-type pipeline compilation (0 extra pipelines or VRAM when OFF).
+bool metal_moe_a10_q3_enabled() noexcept;
+
+/// Test-only runtime override for STRATA_METAL_MOE_A10_Q3 (-1 = env default [off], 0 = off, 1 = on).
+void metal_moe_a10_set_q3_override(int v) noexcept;
 
 /// Compile all moe_a10 Metal 4 pipelines and pre-allocate fixed scratch (512 KiB mid_h by default;
 /// +1.0 MiB x_grp_h lazily if STRATA_METAL_MOE_A10_NOGATHER=0) on Apple10 when enabled.
@@ -59,6 +67,9 @@ bool moe_a10_nogather_enabled() noexcept;
 
 /// Current resolved down-projection width in output columns per threadgroup (16 [default], 32, or 64).
 int moe_a10_dn_wide_cols() noexcept;
+
+/// Offset alignment check for moe_a10 weight sub-buffers (8B for Q4_K/Q5_K/IQ4_XS, 2B for Q3_K/Q6_K/IQ3_XXS/IQ3_S).
+bool moe_a10_offset_aligned(int type, uint64_t off) noexcept;
 
 /// Direct utility kernel launchers into caller-supplied device buffers (for unit parity tests on M4 & Apple10).
 void moe_a10_group_sort_desc_raw(const int32_t* ids, int count, void* group_buf, void* stream);
