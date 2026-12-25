@@ -1231,7 +1231,7 @@ class ElasticReleaseAfterEncode(unittest.TestCase):
         vis = CachingTraceVision(d)
         svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"), vision=vis)
         svc.free_vram_mib = lambda: None
-        self.addCleanup(lambda: getattr(svc.embeddings, "path", None) and svc.embeddings.path.unlink(missing_ok=True))
+        self.addCleanup(svc.drop_embeddings)
         return svc, eng, vis, trace
 
     def test_prepare_unloads_and_restores_vram_before_returning_and_skips_on_cache_hit(self):
@@ -1583,6 +1583,291 @@ class ElasticReleaseAfterEncode(unittest.TestCase):
         self.assertEqual(eng.calls, [0])
         self.assertIn("the image encoder stopped after deferred post-encode release", out.getvalue())
         self.assertNotIn("without a picture", out.getvalue())
+
+    def test_darwin_elastic_ask_mib_size_aware_and_reader_args_fast_warmup(self):
+        base = {"exe": "e", "mmproj": "m", "model": "t", "gpu": True, "elastic": True}
+        with mock.patch.object(sys, "platform", "darwin"):
+            # Missing/dummy path keeps 1024 MiB default
+            self.assertEqual(Vision.elastic_ask_mib(base, 1024), 1024)
+            # Small Q8_0 projectors (<= 700 MiB) stay at 1024 MiB floor at 1024 tokens
+            with mock.patch("serve.server.os.path.getsize", return_value=500 * (1 << 20)):
+                self.assertEqual(Vision.elastic_ask_mib(base, 1024), 1024)
+            with mock.patch("serve.server.os.path.getsize", return_value=700 * (1 << 20)):
+                self.assertEqual(Vision.elastic_ask_mib(base, 1024), 1024)
+            # 902.8 MB BF16 Qwen4 mmproj -> 1216 MiB at 1024 tokens, 1344 MiB at 2048 tokens, 3136 at 0 (16384)
+            with mock.patch("serve.server.os.path.getsize", return_value=902822048):
+                self.assertEqual(Vision.elastic_ask_mib(base, 1024), 1216)
+                self.assertEqual(Vision.elastic_ask_mib(base, 2048), 1344)
+                self.assertEqual(Vision.elastic_ask_mib(base, 0), 3136)
+                # Explicit elastic_mib override is always preserved
+                self.assertEqual(Vision.elastic_ask_mib({**base, "elastic_mib": 2500}, 2048), 2500)
+                self.assertEqual(Vision.elastic_ask_mib({**base, "elastic_mib": 768}, 1024), 768)
+
+        # Opt-in fast_warmup in Vision.reader_args(cfg): emitted ONLY when gpu is truthy and fast_warmup is True
+        self.assertNotIn("--fast-warmup", Vision.reader_args(base))
+        for non_true in (False, None, "true", 1, 0):
+            self.assertNotIn("--fast-warmup", Vision.reader_args({**base, "fast_warmup": non_true}))
+        self.assertIn("--fast-warmup", Vision.reader_args({**base, "fast_warmup": True}))
+        # CPU mode (gpu=False) and GPU->CPU fallback never emit --fast-warmup
+        self.assertNotIn("--fast-warmup", Vision.reader_args({**base, "gpu": False, "fast_warmup": True}))
+        with mock.patch.object(Vision, "work_dir", return_value=Path(tempfile.gettempdir())):
+            v_fw = Vision({**base, "exe": "/engine/strata-vision", "fast_warmup": True}, lazy=True)
+        self.assertIn("--fast-warmup", v_fw.spawn[0])
+        self.assertIsNotNone(v_fw.fallback)
+        self.assertNotIn("--fast-warmup", v_fw.fallback[0])
+
+    def test_mixed_tool_and_user_images_share_single_start_and_release_cycle(self):
+        # 1) Mixed uncached tool image + uncached user image -> encoder starts ONCE, encodes both, unloads & restores ONCE
+        svc, eng, vis, trace = self._make_recording(release_after_encode=True)
+        msgs = [
+            {"role": "user", "content": [{"type": "text", "text": "compare"}, {"type": "image", "source": "user.png"}]},
+            {"role": "tool", "tool_call_id": "t1", "content": [{"type": "image", "source": "tool.png"}]},
+        ]
+        ids, _, _ = svc.prepare(msgs, None, {})
+        self.assertGreater(len(ids), 0)
+        self.assertEqual(vis.starts, 1)
+        self.assertEqual(vis.unloads, 1)
+        self.assertFalse(vis.up)
+        self.assertFalse(svc.vision_held)
+        self.assertEqual(eng.calls, [2048, 0])
+        self.assertEqual(trace[0:2], [("vram", 2048), ("restart",)])
+        self.assertEqual(trace[-2:], [("unload",), ("vram", 0)])
+        self.assertEqual(trace.count(("restart",)), 1)
+        self.assertEqual(trace.count(("unload",)), 1)
+
+        # 2) Mixed uncached tool image + already-cached user image -> does NOT defer release;
+        #    releases immediately inside _note_unreadable_tool_images and keeps _vision_deferred_depth == 0.
+        svc2, eng2, vis2, trace2 = self._make_recording(release_after_encode=True)
+        vis2.cache["user_cached.png"] = (vis2.rows, 3)
+        mid2: dict = {}
+        orig_ep2 = svc2.encode_prompt
+
+        def spy_ep2(*a, **kw):
+            mid2["depth"] = svc2._vision_deferred_depth
+            mid2["alive"] = vis2.alive()
+            mid2["unloads"] = vis2.unloads
+            return orig_ep2(*a, **kw)
+
+        svc2.encode_prompt = spy_ep2
+        msgs2 = [
+            {"role": "user", "content": [{"type": "text", "text": "compare"}, {"type": "image", "source": "user_cached.png"}]},
+            {"role": "tool", "tool_call_id": "t1", "content": [{"type": "image", "source": "tool_new.png"}]},
+        ]
+        ids2, _, _ = svc2.prepare(msgs2, None, {})
+        self.assertGreater(len(ids2), 0)
+        self.assertEqual(mid2, {"depth": 0, "alive": False, "unloads": 1})
+        self.assertEqual(vis2.starts, 1)
+        self.assertEqual(vis2.unloads, 1)
+        self.assertFalse(vis2.up)
+        self.assertFalse(svc2.vision_held)
+        self.assertEqual(eng2.calls, [2048, 0])
+        self.assertEqual(trace2, [("vram", 2048), ("restart",), ("encode", "tool_new.png"), ("unload",), ("vram", 0)])
+
+        # 2a) Mixed uncached tool image + has_meta()-cached historical user image (probe_prefix=True) ->
+        #     does NOT defer release across prepare(); releases immediately and keeps _vision_deferred_depth == 0.
+        svc2a, eng2a, vis2a, trace2a = self._make_recording(release_after_encode=True)
+        eng2a.info["probe_prefix"] = True
+        eng2a.probe_prefix = lambda ids, pad, meta, cancel=None: len(ids)
+        vis2a.prepare_keys = lambda imgs, cancel=None: [(src, f"k32:{src}", f"k16:{src}") for src in imgs]
+        vis2a.lookup_meta_entry = lambda k32, k16: (3, 1, 3)
+        vis2a.lookup_emb_cached = lambda k32, held_shm=None, held_temps=None: (
+            vis2a.cache[k32[4:]] if k32[4:] in vis2a.cache else None
+        )
+        vis2a.has_meta = lambda src: src == "user_hist.png"
+        mid2a: dict = {}
+        orig_ep2a = svc2a.encode_prompt
+
+        def spy_ep2a(*a, **kw):
+            mid2a["depth"] = svc2a._vision_deferred_depth
+            mid2a["alive"] = vis2a.alive()
+            mid2a["unloads"] = vis2a.unloads
+            return orig_ep2a(*a, **kw)
+
+        svc2a.encode_prompt = spy_ep2a
+        msgs2a = [
+            {"role": "user", "content": [{"type": "text", "text": "hist"}, {"type": "image", "source": "user_hist.png"}]},
+            {"role": "tool", "tool_call_id": "t1", "content": [{"type": "image", "source": "tool_new_a.png"}]},
+        ]
+        ids2a, _, _ = svc2a.prepare(msgs2a, None, {})
+        self.assertGreater(len(ids2a), 0)
+        self.assertEqual(mid2a, {"depth": 0, "alive": False, "unloads": 1})
+        self.assertEqual(vis2a.starts, 1)
+        self.assertEqual(vis2a.unloads, 1)
+        self.assertFalse(vis2a.up)
+        self.assertFalse(svc2a.vision_held)
+        self.assertEqual(eng2a.calls, [2048, 0])
+        self.assertEqual(trace2a, [("vram", 2048), ("restart",), ("encode", "tool_new_a.png"), ("unload",), ("vram", 0)])
+
+        # 2b) Mixed uncached tool image + KV-skipped user image (probe_prefix meta flow, no has_meta pre-check) ->
+        #     defers release during tool image, then releases cleanly in prepare()'s finally!
+        svc2b, eng2b, vis2b, trace2b = self._make_recording(release_after_encode=True)
+        eng2b.info["probe_prefix"] = True
+        eng2b.probe_prefix = lambda ids, pad, meta, cancel=None: len(ids)
+
+        def _prep_keys(imgs, cancel=None):
+            return [(src, f"k32:{src}", f"k16:{src}") for src in imgs]
+
+        vis2b.prepare_keys = _prep_keys
+        vis2b.lookup_meta_entry = lambda k32, k16: (3, 1, 3)
+        vis2b.lookup_emb_cached = lambda k32, held_shm=None, held_temps=None: (
+            vis2b.cache[k32[4:]] if k32[4:] in vis2b.cache else None
+        )
+        msgs2b = [
+            {"role": "user", "content": [{"type": "text", "text": "old"}, {"type": "image", "source": "user_kv.png"}]},
+            {"role": "tool", "tool_call_id": "t1", "content": [{"type": "image", "source": "tool_fresh.png"}]},
+        ]
+        ids2b, _, _ = svc2b.prepare(msgs2b, None, {})
+        self.assertGreater(len(ids2b), 0)
+        self.assertEqual(vis2b.starts, 1)
+        self.assertEqual(vis2b.unloads, 1)
+        self.assertFalse(vis2b.up)
+        self.assertFalse(svc2b.vision_held)
+        self.assertEqual(eng2b.calls, [2048, 0])
+        self.assertEqual(trace2b, [("vram", 2048), ("restart",), ("encode", "tool_fresh.png"), ("unload",), ("vram", 0)])
+
+        # 3a) Mixed uncached tool image + failing user image during encode (ValueError) -> STILL releases
+        svc3, eng3, vis3, trace3 = self._make_recording(release_after_encode=True)
+        orig_enc3 = vis3.encode
+
+        def fail_user(source):
+            if source == "user_bad.png":
+                trace3.append(("encode", source))
+                raise ValueError("corrupt user image")
+            return orig_enc3(source)
+
+        vis3.encode = fail_user
+        msgs3 = [
+            {"role": "user", "content": [{"type": "text", "text": "bad"}, {"type": "image", "source": "user_bad.png"}]},
+            {"role": "tool", "tool_call_id": "t1", "content": [{"type": "image", "source": "tool_ok.png"}]},
+        ]
+        with self.assertRaisesRegex(ValueError, "corrupt user image"):
+            svc3.prepare(msgs3, None, {})
+        self.assertEqual(vis3.starts, 1)
+        self.assertEqual(vis3.unloads, 1)
+        self.assertFalse(vis3.up)
+        self.assertFalse(svc3.vision_held)
+        self.assertEqual(eng3.calls, [2048, 0])
+
+        # 3b) Mixed uncached tool image + failing user image BEFORE encode (ClientGone on cancel) -> STILL releases
+        svc3b, eng3b, vis3b, _ = self._make_recording(release_after_encode=True)
+        cancel = threading.Event()
+        orig_enc3b = vis3b.encode
+
+        def encode_then_cancel(source):
+            res = orig_enc3b(source)
+            cancel.set()
+            return res
+
+        vis3b.encode = encode_then_cancel
+        msgs3b = [
+            {"role": "user", "content": [{"type": "text", "text": "cancel"}, {"type": "image", "source": "user_after.png"}]},
+            {"role": "tool", "tool_call_id": "t1", "content": [{"type": "image", "source": "tool_before.png"}]},
+        ]
+        with self.assertRaises(ClientGone):
+            svc3b.prepare(msgs3b, None, {}, cancel=cancel)
+        self.assertEqual(vis3b.starts, 1)
+        self.assertEqual(vis3b.unloads, 1)
+        self.assertFalse(vis3b.up)
+        self.assertFalse(svc3b.vision_held)
+        self.assertEqual(eng3b.calls, [2048, 0])
+
+        # 4) Direct call svc._note_unreadable_tool_images(messages) (default release_after=True) releases immediately
+        svc4, eng4, vis4, trace4 = self._make_recording(release_after_encode=True)
+        msgs4 = [
+            {"role": "user", "content": [{"type": "text", "text": "u"}, {"type": "image", "source": "user.png"}]},
+            {"role": "tool", "tool_call_id": "t1", "content": [{"type": "image", "source": "tool_direct.png"}]},
+        ]
+        svc4._note_unreadable_tool_images(msgs4)
+        self.assertEqual(vis4.starts, 1)
+        self.assertEqual(vis4.unloads, 1)
+        self.assertFalse(vis4.up)
+        self.assertFalse(svc4.vision_held)
+        self.assertEqual(eng4.calls, [2048, 0])
+        self.assertEqual(trace4, [("vram", 2048), ("restart",), ("encode", "tool_direct.png"), ("unload",), ("vram", 0)])
+
+    def test_deferred_release_blocks_idle_down_and_concurrent_release_until_prepare_finishes(self):
+        svc, eng, vis, trace = self._make_recording(release_after_encode=True)
+        orig_encode_prompt = svc.encode_prompt
+        observed: dict = {}
+
+        def spy_encode_prompt(*args, **kwargs):
+            # Inside prepare() after _note_unreadable_tool_images(release_after=False):
+            # self.fifo is NOT held here, so _vision_idle_down(force=False) would race without _vision_deferred_depth.
+            observed["depth_mid"] = svc._vision_deferred_depth
+            observed["alive_mid"] = vis.alive()
+            observed["idle_mid"] = svc._vision_idle_down(force=False)
+            observed["alive_after_idle"] = vis.alive()
+            observed["unloads_after_idle"] = vis.unloads
+
+            # A concurrent non-deferring thread calling _vision_release_after_encode() must also leave encoder up.
+            other_done = threading.Event()
+
+            def other_release():
+                svc.embeddings.telemetry = {}
+                svc._vision_release_after_encode()
+                other_done.set()
+
+            t = threading.Thread(target=other_release)
+            t.start()
+            t.join(timeout=5.0)
+            self.assertTrue(other_done.is_set())
+            observed["alive_after_other_release"] = vis.alive()
+            observed["depth_after_other_release"] = svc._vision_deferred_depth
+            return orig_encode_prompt(*args, **kwargs)
+
+        svc.encode_prompt = spy_encode_prompt
+        msgs = [
+            {"role": "user", "content": [{"type": "text", "text": "compare"}, {"type": "image", "source": "user_u.png"}]},
+            {"role": "tool", "tool_call_id": "t1", "content": [{"type": "image", "source": "tool_u.png"}]},
+        ]
+        ids, _, _ = svc.prepare(msgs, None, {})
+        self.assertGreater(len(ids), 0)
+        self.assertEqual(observed["depth_mid"], 1)
+        self.assertTrue(observed["alive_mid"])
+        self.assertEqual(observed["idle_mid"], "busy")
+        self.assertTrue(observed["alive_after_idle"])
+        self.assertEqual(observed["unloads_after_idle"], 0)
+        self.assertTrue(observed["alive_after_other_release"])
+        self.assertEqual(observed["depth_after_other_release"], 1)
+
+        # Once prepare() completes, refcount is back to 0 and encoder/VRAM are released cleanly.
+        self.assertEqual(svc._vision_deferred_depth, 0)
+        self.assertEqual(vis.starts, 1)
+        self.assertEqual(vis.unloads, 1)
+        self.assertFalse(vis.up)
+        self.assertFalse(svc.vision_held)
+        self.assertEqual(eng.calls, [2048, 0])
+        self.assertEqual(trace[0:2], [("vram", 2048), ("restart",)])
+        self.assertEqual(trace[-2:], [("unload",), ("vram", 0)])
+
+        # If deferred cleanup in prepare()'s finally fails before _vision_release_after_encode() runs,
+        # _vision_deferred_depth still drops to 0 so _vision_idle_down(force=False) can retry and recover.
+        svc2, eng2, vis2, _ = self._make_recording(release_after_encode=True)
+        svc2.offline = True
+        orig_quiesce = svc2._quiesce_batch
+
+        @contextlib.contextmanager
+        def fail_deferred_quiesce(cancel=None, timeout=None):
+            if svc2._vision_deferred_depth > 0:
+                raise ModelBusy("busy during deferred cleanup")
+            with orig_quiesce(cancel=cancel, timeout=timeout):
+                yield
+
+        svc2._quiesce_batch = fail_deferred_quiesce
+        msgs2 = [
+            {"role": "user", "content": [{"type": "text", "text": "url"}, {"type": "image", "source": "https://example.invalid/u.png"}]},
+            {"role": "tool", "tool_call_id": "t1", "content": [{"type": "image", "source": "tool_fresh2.png"}]},
+        ]
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaisesRegex(ValueError, "offline mode"):
+            svc2.prepare(msgs2, None, {})
+        self.assertIn("deferred post-encode release skipped", out.getvalue())
+        self.assertEqual(svc2._vision_deferred_depth, 0)
+        self.assertTrue(vis2.up)
+        self.assertEqual(svc2._vision_idle_down(force=False), "down")
+        self.assertFalse(vis2.up)
+        self.assertFalse(svc2.vision_held)
+        self.assertEqual(eng2.calls, [2048, 0])
 
 
 if __name__ == "__main__":

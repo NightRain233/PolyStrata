@@ -1610,6 +1610,84 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
         )
         self.assertAlmostEqual(plan['kv_q8_max_gb'], round(est['kv_max_bytes'] / (1 << 30), 3), places=3)
 
+    def test_qwen4_gsq_and_swift_parity_validation_plans_and_shared_prefix_dir(self):
+        # 1) Validation: qwen4-gsq and qwen4-gsq-swift accept --poly-kv q8_0 and nvfp4;
+        #    unsupported family error message names all three Qwen4 families.
+        for fam in ('qwen4-gsq', 'qwen4-gsq-swift'):
+            for kv in ('q8_0', 'nvfp4', 'fp4'):
+                with self.subTest(validate_family=fam, kv=kv):
+                    P.validate(args('--family', fam, '--poly-kv', kv), M.MAC_POLY_FAMILIES)
+        with self.assertRaises(ValueError) as cm:
+            P.validate(args('--family', 'lfm25', '--poly-kv', 'q8_0'), M.MAC_POLY_FAMILIES)
+        self.assertIn('qwen4 (qwen4, qwen4-gsq, qwen4-gsq-swift)', str(cm.exception))
+
+        # 2) recommend_poly_args parity on 16 / 24 / 64 GB Macs for qwen4-gsq and qwen4-gsq-swift
+        for fam in ('qwen4-gsq', 'qwen4-gsq-swift'):
+            with self.subTest(family=fam):
+                # 16 GB single 16K lossless
+                p16 = self._plan('Apple M4', 16, fam, 'IQ3_XXS', context=16384, parallel=1, profile='lossless')
+                self.assertEqual(p16['regime'], 'partial_cache')
+                self.assertIn('--ple-direct', p16['args'])
+                self.assertEqual(P.flag_value(p16['args'], '--conversation-cache-mib'), '1024')
+                self.assertEqual(P.flag_value(p16['args'], '--shared-prefix-mib'), '512')
+                self.assertEqual(P.flag_value(p16['args'], '--snap-dtype'), 'fp16')
+                self.assertEqual(P.flag_value(p16['args'], '--kv'), 'q8_0')
+                self.assertEqual(P.flag_value(p16['args'], '--window'), '2')
+
+                # 16 GB single 16K fast
+                p16f = self._plan('Apple M4', 16, fam, 'IQ3_XXS', context=16384, parallel=1, profile='fast')
+                self.assertEqual(P.flag_value(p16f['args'], '--dense-requant'), 'q4_k')
+                self.assertEqual(P.flag_value(p16f['args'], '--cache-bias'), '1.0')
+                self.assertIn('--prefill-prefetch', p16f['args'])
+
+                # 24 GB batch=2 32K lossless -> --kv nvfp4 + fp16 snapshots + --ple-direct
+                p24 = self._plan('Apple M4', 24, fam, 'IQ3_XXS', context=32768, parallel=2, profile='lossless')
+                self.assertEqual(p24['regime'], 'partial_cache')
+                self.assertIn('--ple-direct', p24['args'])
+                self.assertEqual(P.flag_value(p24['args'], '--conversation-cache-mib'), '1024')
+                self.assertEqual(P.flag_value(p24['args'], '--shared-prefix-mib'), '1024')
+                self.assertEqual(P.flag_value(p24['args'], '--snap-dtype'), 'fp16')
+                self.assertEqual(P.flag_value(p24['args'], '--kv'), 'nvfp4')
+                self.assertEqual(P.flag_value(p24['args'], '--batch-mtp'), 'auto')
+
+                # 64 GB single 32K lossless -> all_cached, --kv-whole, --kv q8_0, no --ple-direct / --snap-dtype
+                p64 = self._plan('Apple M4 Max', 64, fam, 'IQ3_XXS', context=32768, parallel=1, profile='lossless')
+                self.assertEqual(p64['regime'], 'all_cached')
+                self.assertIn('--kv-whole', p64['args'])
+                self.assertEqual(P.flag_value(p64['args'], '--kv'), 'q8_0')
+                self.assertEqual(P.flag_value(p64['args'], '--conversation-cache-mib'), '2048')
+                self.assertEqual(P.flag_value(p64['args'], '--shared-prefix-mib'), '4096')
+                self.assertNotIn('--ple-direct', p64['args'])
+                self.assertNotIn('--snap-dtype', p64['args'])
+
+                # ple_gb fallback when model_spec omits ple_gb (21.76 for GSQ variants vs 11.52 for qwen4)
+                p_fb = self._plan('Apple M4', 24, fam, 'IQ3_XXS', context=16384, parallel=1,
+                                  model_spec={'download_gb': 37.3},
+                                  headers=[qwen4_header(draft=True, has_ple=True)])
+                self.assertAlmostEqual(p_fb['ple_gb'], 21.76, places=2)
+                self.assertIn('--ple-direct', p_fb['args'])
+
+                # 3) apply_auto_profile sets --shared-prefix-dir on <=24 GB Macs
+                cfg = {'args': ['--metal-optimize', '--metal-memory', 'balanced'],
+                       'tokenizer': f'/tmp/packs/{fam}-iq3_xxs/tokenizer'}
+                P.apply_auto_profile(
+                    cfg, args('--family', fam), {},
+                    info={'chip': 'Apple M4', 'ram_gb': 24.0, 'perf_cores': 4},
+                    family=fam, model='IQ3_XXS',
+                    model_spec=M.S.family_models(fam)['IQ3_XXS'],
+                    context=32768, parallel=2,
+                )
+                self.assertEqual(
+                    P.flag_value(cfg['args'], '--shared-prefix-dir'),
+                    str(Path(cfg['tokenizer']).parent / 'shared-prefix'),
+                )
+
+        # qwen4 fallback stays 11.52 when spec omits ple_gb
+        p_q4_fb = self._plan('Apple M4', 24, 'qwen4', 'UD-IQ2_XS', context=16384, parallel=1,
+                             model_spec={'download_gb': 24.5},
+                             headers=[qwen4_header(draft=True, has_ple=True)])
+        self.assertAlmostEqual(p_q4_fb['ple_gb'], 11.52, places=2)
+
 
 if __name__ == '__main__':
     unittest.main()

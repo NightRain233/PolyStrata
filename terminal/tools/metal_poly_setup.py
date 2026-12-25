@@ -9,11 +9,12 @@ from strata_control import user_args
 from strata_control.mac_fit import parse_apple_chip
 from tools.gguf_reader import GGUFFile
 
-Q8_FAMILIES = frozenset({"qwen36", "ornith", "tiel", "minicpmv", "qwen4", "inkling"})
+QWEN4_FAMILIES = frozenset({"qwen4", "qwen4-gsq", "qwen4-gsq-swift"})
+Q8_FAMILIES = frozenset({"qwen36", "ornith", "tiel", "minicpmv", "inkling"}) | QWEN4_FAMILIES
 Q4_FAMILIES = frozenset({"inkling"})
-NVFP4_FAMILIES = frozenset({"qwen4", "qwen4-gsq", "qwen4-gsq-swift"})
-BASINKV_FAMILIES = frozenset({"qwen4", "qwen36", "ornith", "ornith122", "tiel", "clover"})
-GDN_FAMILIES = frozenset({"qwen4", "qwen36", "ornith", "ornith122", "tiel"})
+NVFP4_FAMILIES = QWEN4_FAMILIES
+BASINKV_FAMILIES = frozenset({"qwen36", "ornith", "ornith122", "tiel", "clover"}) | QWEN4_FAMILIES
+GDN_FAMILIES = frozenset({"qwen36", "ornith", "ornith122", "tiel"}) | QWEN4_FAMILIES
 POLY_PROFILES = ("lossless", "fast", "off")
 _BOOL_FLAGS = frozenset({
     "--ple-direct", "--ple-mmap", "--basinkv", "--kv-sparse", "--kv-whole",
@@ -71,7 +72,7 @@ def validate(a, poly_families):
         )
     kv = normalize_poly_kv(getattr(a, "poly_kv", None))
     if kv == "q8_0" and a.family not in Q8_FAMILIES:
-        raise ValueError("--poly-kv q8_0 requires qwen36, ornith, tiel, minicpmv (Qwen35MoE), qwen4 (Qwen4) or inkling")
+        raise ValueError("--poly-kv q8_0 requires qwen36, ornith, tiel, minicpmv (Qwen35MoE), qwen4 (qwen4, qwen4-gsq, qwen4-gsq-swift) or inkling")
     if kv == "q4_0" and a.family not in Q4_FAMILIES:
         raise ValueError("--poly-kv q4_0 requires inkling")
     if kv == "nvfp4" and a.family not in NVFP4_FAMILIES:
@@ -536,10 +537,10 @@ def recommend_poly_args(info, *, family, model="", model_spec=None, context=8192
     spec = model_spec or {}
     est = estimate or {}
     header_has_ple = any(t.name == "per_layer_token_embd.weight" for h in (headers or ()) for t in getattr(h, "tensors", ()))
-    has_ple = bool(est.get("has_ple")) or header_has_ple or float(spec.get("ple_gb") or 0.0) > 0.0 or family == "qwen4"
+    has_ple = bool(est.get("has_ple")) or header_has_ple or float(spec.get("ple_gb") or 0.0) > 0.0 or family in QWEN4_FAMILIES
     ple_gb = float(spec.get("ple_gb") or 0.0)
-    if ple_gb <= 0.0 and (est.get("has_ple") or header_has_ple) and family == "qwen4":
-        ple_gb = 11.52
+    if ple_gb <= 0.0 and (est.get("has_ple") or header_has_ple) and family in QWEN4_FAMILIES:
+        ple_gb = 21.76 if family in ("qwen4-gsq", "qwen4-gsq-swift") else 11.52
     if "arena_gb" in spec and "dense_gb" in spec:
         active_weights_gb = float(spec["arena_gb"]) + float(spec["dense_gb"])
     elif "download_gb" in spec:
@@ -595,7 +596,7 @@ def recommend_poly_args(info, *, family, model="", model_spec=None, context=8192
         args += ["--conversation-cache-min-free-mib", str(min_free)]
         reasons.append(f"{ram_gb:g} GB unified memory: proportional host RAM floor {min_free} MiB")
 
-    if family == "qwen4" and 0.0 < ram_gb <= 24.0:
+    if family in QWEN4_FAMILIES and 0.0 < ram_gb <= 24.0:
         args += ["--conversation-cache-mib", "1024"]
         reasons.append("conversation KV cache (1024 MiB, bounded by host RAM floor) survives interleaved requests")
     elif regime == "all_cached" and ram_gb >= 48.0:
@@ -651,7 +652,7 @@ def recommend_poly_args(info, *, family, model="", model_spec=None, context=8192
         args += ["--defer-rank", "0"]
         reasons.append("async cold-expert deferral overlaps CPU experts with Metal GPU execution")
 
-    if ram_gb > 0.0 and (parallel >= 2 or context >= 16384 or (family == "qwen4" and ram_gb <= 24.0)):
+    if ram_gb > 0.0 and (parallel >= 2 or context >= 16384 or (family in QWEN4_FAMILIES and ram_gb <= 24.0)):
         if ram_gb <= 16.0:
             sp_mib = 1024 if parallel >= 2 else 512
         elif ram_gb <= 24.0:
@@ -664,7 +665,7 @@ def recommend_poly_args(info, *, family, model="", model_spec=None, context=8192
         reasons.append(f"shared-prefix KV cache ({sp_mib} MiB)")
 
     has_cache_snap = _has_flag(args, "--shared-prefix-mib") or _has_flag(args, "--conversation-cache-mib")
-    if family == "qwen4" and (
+    if family in QWEN4_FAMILIES and (
         (0.0 < ram_gb <= 24.0 and has_cache_snap)
         or (parallel >= 2 and draft and (regime in ("partial_cache", "tight_fit") or 0.0 < ram_gb <= 32.0))
     ):
@@ -676,11 +677,11 @@ def recommend_poly_args(info, *, family, model="", model_spec=None, context=8192
         reasons.append("auto active-decode slot cap avoids memory thrash under high concurrency")
 
     if profile == "fast" and regime in ("partial_cache", "tight_fit"):
-        if family == "qwen4" and regime == "partial_cache":
+        if family in QWEN4_FAMILIES and regime == "partial_cache":
             args += ["--dense-requant", "q4_k"]
             reasons.append("fast profile: Q4_K dense requant frees VRAM for additional hot experts")
         if family in GDN_FAMILIES:
-            if family == "qwen4" and 0.0 < ram_gb <= 24.0:
+            if family in QWEN4_FAMILIES and 0.0 < ram_gb <= 24.0:
                 if parallel <= 1:
                     args += ["--cache-bias", "1.0", "--cache-bias-from-rank", "2",
                              "--skip-weight", "0.06", "--tail-renorm",
@@ -850,7 +851,7 @@ def apply_auto_profile(cfg, a, old, *, info, family, model="", model_spec=None,
         _has_flag(existing, "--shared-prefix-dir") or _has_flag(user_preserved, "--shared-prefix-dir")
         or bool(cfg.get("shared_prefix_dir")) or bool(old.get("shared_prefix_dir"))
     )
-    if (auto_added_sp_mib and family == "qwen4" and 0.0 < ram_gb <= 24.0
+    if (auto_added_sp_mib and family in QWEN4_FAMILIES and 0.0 < ram_gb <= 24.0
             and not has_sp_dir and isinstance(cfg.get("tokenizer"), str) and cfg["tokenizer"].strip()):
         sp_dir = str(Path(cfg["tokenizer"]).parent / "shared-prefix")
         existing += ["--shared-prefix-dir", sp_dir]
