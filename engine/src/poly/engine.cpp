@@ -34827,6 +34827,7 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
     const bool topk = !next_ && !picks && want_topk && d_topk_ != nullptr && d_topk_part_ != nullptr;
     topk_active_ = false;
     eval_topk_active_ = false;
+    clear_next_step_picks();
     ++step_no_;
     struct BoolGuard {
         bool& on;
@@ -35432,6 +35433,15 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
     const bool topk = !next_ && !picks && want_topk && d_topk_ != nullptr && d_topk_part_ != nullptr;
     topk_active_ = false;
     eval_topk_active_ = false;
+    // If this stage throws before invoking next_->step(), clear any propagated step_picks() flags on downstream
+    // stages so an aborted step never leaves stale picks for the next step() call.
+    struct ClearNextStepPicks {
+        Engine& e;
+        bool active = false;
+        ~ClearNextStepPicks() {
+            if (active) e.clear_next_step_picks();
+        }
+    } clear_next_step_picks{*this, next_ != nullptr};
     ++step_no_;   // (step_replay()'s clock)
     struct InStep {
         bool& on;
@@ -35673,6 +35683,15 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
     snap_bits_ = 0;
     const size_t e_row = (size_t) n_embd_, r_row = (size_t) streams() * e_row;
     const float scale = embed_scale();
+    struct ZeroCopyPassSync {
+        Engine& e;
+        bool pending = false;
+        ~ZeroCopyPassSync() {
+            if (pending) {
+                try { e.sync_st("step pass unwind"); } catch (...) {}
+            }
+        }
+    } zero_copy_pass_sync{*this, false};
 #if defined(STRATA_GPU_METAL) || (!defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP))
 #if defined(STRATA_GPU_METAL)
     bool step_gpu_embed = !pass_ && d_tok_embd_ && d_tok_ids_;
@@ -35711,7 +35730,12 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
                         scale, st_);
     } else {
 #endif
-    if (pass_) std::memcpy(h_r_, pass_, (size_t) R * r_row * sizeof(float));   // a later card
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+    constexpr bool zero_copy_pass = false;
+#else
+    const bool zero_copy_pass = split_step_zero_copy_pass(pass_ != nullptr, split_whole_step_enabled());
+#endif
+    if (pass_ && !zero_copy_pass) std::memcpy(h_r_, pass_, (size_t) R * r_row * sizeof(float));   // a later card
     for (int i = 0; i < R; ++i) {
         use(rseq[(size_t) i]);
         float* r = h_r_ + (size_t) i * r_row;
@@ -35723,7 +35747,15 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
         h_at_[2 * i] = at[(size_t) i];
         h_at_[2 * i + 1] = turn(at[(size_t) i]);
     }
-    copy2(h_r_, r_, R * (int) r_row, nullptr, nullptr, 0, st_);
+    if (zero_copy_pass) {
+        // Stage 0 allocates pass_ via hmalloc(..., live=false) (non-portable/non-coherent on HIP & Windows WDDM),
+        // so upload via H2D DMA rather than copy2_kernel dereferencing host pointers from a downstream GPU.
+        ck(cudaMemcpyAsync(r_, pass_, (size_t) R * r_row * sizeof(float), cudaMemcpyHostToDevice, cs(st_)),
+           "the card before");
+        zero_copy_pass_sync.pending = true;
+    } else {
+        copy2(h_r_, r_, R * (int) r_row, nullptr, nullptr, 0, st_);
+    }
 #if defined(STRATA_GPU_METAL) || (!defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP))
     }
 #endif
@@ -35865,7 +35897,12 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
     // Once every layer has shown it routes on the card, the step's layers and its logits are one recording, as
     // run()'s are: the card waited 2 to 4 microseconds from one recording to the next, four of them a layer, and
     // after the last for the host's launch of the logits.  The same launches as the layer by layer replays.
-    bool whole = replay && card && batch_heads() && !next_;
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+    constexpr bool allow_split_whole = false;
+#else
+    const bool allow_split_whole = split_whole_step_enabled();
+#endif
+    bool whole = split_stage_whole_step_eligible(replay, card, batch_heads(), next_ != nullptr, allow_split_whole);
     for (int il = lo_; il < hi_ && whole; ++il) {
         const Layer& L = layers_[(size_t) il];
         whole = L.fixed && (!L.moe || (L.card == 1 && !batched(L, R)));
@@ -36264,7 +36301,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
                     layer_tail(L, il, R);
                     rows_of_ = nullptr;
                 }
-                logits_rows(0, R);
+                if (!next_) logits_rows(0, R);
             };
         const size_t max_whole_step_graphs = cuda_step_r64_active() ? 64u : 16u;
         if (!step_passes_.count(wkey) && step_passes_.size() >= max_whole_step_graphs) {
@@ -36304,7 +36341,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
         }
         for (int il = lo_; il < hi_; il = next_layer(il))
             stats_.gpu_experts += layers_[(size_t) il].moe ? R * n_used_ : 0;
-        out_done[0] = out_done[1] = true;
+        if (!next_) out_done[0] = out_done[1] = true;
         if (bell_) bell_serve();
 #endif
     }
@@ -36659,13 +36696,20 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
         ck(cudaMemcpyAsync(h, r_, (size_t) R * r_row * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)), "the next card");
         carry_out(h, R);
         sync_st("the next card");
+        zero_copy_pass_sync.pending = false;
         if (split_elastic_) fold_stage_use_and_rank(R);
+        clear_next_step_picks.active = false;
+        struct ResetNextPass {
+            const float*& p;
+            ~ResetNextPass() { p = nullptr; }
+        } reset_next_pass{next_->pass_};
         next_->pass_ = h;
         next_->step(seqs, tokens, n);
     } else {
         if (!(out_done[0] && out_done[1])) logits_rows(0, R);
         const bool folded_use = queue_fold_use();
         sync_st("step");
+        zero_copy_pass_sync.pending = false;
         topk_active_ = use_topk;
         finish_fold_use(folded_use);
         async_rank_last_written_ = R;
@@ -37039,6 +37083,7 @@ void Engine::step_batch(const int* seqs, const int32_t* tokens, const int* row_c
     const bool topk = !next_ && !picks && want_topk && d_topk_ != nullptr && d_topk_part_ != nullptr;
     topk_active_ = false;
     eval_topk_active_ = false;
+    clear_next_step_picks();
     ++step_no_;
     if (n < 1 || n > sequences()) throw std::logic_error("step_batch: n must be in 1..sequences()");
     if (!step_ro_verify_supported() || !supports_batch_df2())

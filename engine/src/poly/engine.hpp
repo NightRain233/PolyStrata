@@ -32,6 +32,7 @@
 #include "cpu_experts_sme.hpp"
 #endif
 #include "poly_tree.hpp"
+#include "split_step_graph.hpp"
 #include "stage_rest_coalesce.hpp"
 #include "strata/poly/kernels.hpp"
 #include "strata/poly/vram_budget.hpp"
@@ -860,9 +861,18 @@ public:
         return next_ ? next_->logits_of(i) : (wlogits_host_ ? wlogits_host_ : h_wlogits_) + (size_t) i * n_vocab_;
     }
     /// The next step() leaves its rows' most likely tokens (picked()) on the host in place of their scores, which
-    /// stay on the card: the scores of 8 rows of Qwen3.6 are 7.9 MB to copy and to search on the host.  On one card;
-    /// a step() takes it back.  picked() is the token either way.
+    /// stay on the card: the scores of 8 rows of Qwen3.6 are 7.9 MB to copy and to search on the host.  On one card,
+    /// or on the last card of a layer split when STRATA_POLY_SPLIT_WHOLE_STEP=1; a step() takes it back.  picked() is
+    /// the token either way.
     void step_picks(bool keep_logits = false) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        if (split_step_picks_propagate(next_ != nullptr, split_whole_step_enabled())) {
+            step_picks_ = false;
+            step_picks_keep_logits_ = false;
+            next_->step_picks(keep_logits);
+            return;
+        }
+#endif
         step_picks_ = !next_;
         step_picks_keep_logits_ = !next_ && keep_logits;
     }
@@ -3554,6 +3564,12 @@ protected:
     int d_topk_rows_ = 0;                                 ///< allocated rows in d_topk_ / h_topk_
     bool step_topk_ = false, eval_topk_ = false;          ///< requested for next step*() / eval() / window()
     bool topk_active_ = false, eval_topk_active_ = false; ///< what the last step*()/window() or eval() left in h_topk_
+    void clear_next_step_picks() noexcept {
+        for (Engine* e = next_.get(); e; e = e->next_.get()) {
+            e->step_picks_ = false;
+            e->step_picks_keep_logits_ = false;
+        }
+    }
     virtual void draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out,
                                float* out_h = nullptr);
     std::vector<int> step_seqs_, step_rows_, step_snap_idx_;   ///< the sequences of the step, row counts, and snap slots

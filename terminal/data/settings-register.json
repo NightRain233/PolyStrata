@@ -55210,6 +55210,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_SPLIT_WHOLE_STEP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/split_step_graph.hpp",
+     "line": 55,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "1: on CUDA/HIP --layer-split runs, propagate step_picks() to the final stage for GPU argmax picks, enable whole-stage step graph capture/replay on earlier split stages (with indirect graph metadata and deferred GR fusion), and upload pinned pass_ inputs directly via cudaMemcpyAsync H2D DMA without host memcpy (default OFF; engine/src/poly/split_step_graph.hpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_STAGED_TILES",
    "backends": [
     "cuda-hip"
