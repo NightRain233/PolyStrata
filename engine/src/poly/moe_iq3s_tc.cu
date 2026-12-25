@@ -31,12 +31,14 @@ constexpr int kTileCn = 64;
 constexpr int kRawStride = 144;            // 9 * 16 B (avoids 8-way GU bank conflicts vs 128 B)
 [[maybe_unused]] constexpr int kRawChunks = 8;  // 8 * 16 B = 128 B >= max(s_off + 110) = 124 B
 constexpr int kEpStr = 33;                 // float[64][33] fits in s_raw[0]/s_raw[1] (8,448 <= 9,216 B)
+constexpr int kDnEpStr = 65;               // float[64][65] fits in s_raw[0..1] (16,640 <= 18,432 B)
 constexpr int kSbBytes = 110;
 constexpr int kMaxDevs = 64;
 constexpr int kMaxGridY = 65535;
 
 static_assert(sizeof(block_iq3_s) == kSbBytes, "block_iq3_s must be 110 bytes");
 static_assert(kTileCn * kEpStr * sizeof(float) <= 64 * kRawStride, "epilogue buffer must fit s_raw[0]");
+static_assert(kTileCn * kDnEpStr * sizeof(float) <= 2 * 64 * kRawStride, "dn scatter epilogue buffer must fit s_raw");
 
 std::atomic<int> g_override{-1};
 std::atomic<int> g_dev_supported[kMaxDevs]{};  // 0 = unknown, 1 = unsupported, 2 = supported
@@ -66,6 +68,15 @@ bool env_enabled() noexcept {
         return e;
     }();
     return on;
+}
+
+bool report_cuda_err(const char* where) noexcept {
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "[strata-poly] moe_iq3s_tc: %s failed: %s\n", where, cudaGetErrorString(e));
+        return false;
+    }
+    return true;
 }
 
 __global__ void probe_arch_k(int* out) {
@@ -547,19 +558,21 @@ __global__ void __launch_bounds__(128) gu_iq3s_tc_k(
 #endif
 }
 
-// ---- Down projection with scatter write (4M x 1N, 128T, USE_CA=true) ----
-template <int N_SB_FIXED>
+// ---- Down projection with scatter write or fused weighted atomicAdd scatter (4M x 1N, 128T, USE_CA=true) ----
+template <int N_SB_FIXED, bool SCATTER>
 __global__ void __launch_bounds__(128) dn_iq3s_tc_k(
     const uint8_t* __restrict__ slot0,
     const int64_t* __restrict__ slot_at,
     const GroupDesc* __restrict__ groups,
-    const int32_t* __restrict__ place_ids,
+    const int32_t* __restrict__ row_ids,   // place_ids when !SCATTER, tok_ids when SCATTER
+    const float* __restrict__ row_w,       // nullptr when !SCATTER, router weights [rc] when SCATTER
     const uint8_t* __restrict__ HQ,
     const float* __restrict__ HD,
     float* __restrict__ out,
     size_t down_off,
     int n_embd,
-    int n_ff) {
+    int n_ff,
+    int acc_rows) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     __shared__ __align__(16) uint8_t s_raw[2][64][kRawStride];
     __shared__ __align__(16) uint32_t s_grid[512];
@@ -671,27 +684,56 @@ __global__ void __launch_bounds__(128) dn_iq3s_tc_k(
         if (kbx + 1 < n_sb) __syncthreads();
     }
 
-    const int out_r0 = r0 + mr0;
-    const int out_r1 = r0 + mr1;
+    if constexpr (!SCATTER) {
+        const int out_r0 = r0 + mr0;
+        const int out_r1 = r0 + mr1;
 #pragma unroll
-    for (int nt = 0; nt < kTileCn / 8; ++nt) {
-        const int cb = nt * 8;
-        if (cb < cn) {
+        for (int nt = 0; nt < kTileCn / 8; ++nt) {
+            const int cb = nt * 8;
+            if (cb < cn) {
 #pragma unroll
-            for (int l = 0; l < 2; ++l) {
-                const int tl = cb + 2 * t + l;
-                if (tl < cn) {
-                    const int dst_row = __ldg(place_ids + c0 + tl);
-                    float* const y_row = out + static_cast<size_t>(dst_row) * static_cast<size_t>(n_embd);
-                    y_row[out_r0] = acc[nt][l];
-                    y_row[out_r1] = acc[nt][2 + l];
+                for (int l = 0; l < 2; ++l) {
+                    const int tl = cb + 2 * t + l;
+                    if (tl < cn) {
+                        const int dst_row = __ldg(row_ids + c0 + tl);
+                        float* const y_row = out + static_cast<size_t>(dst_row) * static_cast<size_t>(n_embd);
+                        y_row[out_r0] = acc[nt][l];
+                        y_row[out_r1] = acc[nt][2 + l];
+                    }
                 }
             }
         }
+    } else {
+        // The last kbx iteration skips __syncthreads(); ensure all warps finish reading s_raw before epilogue reuse.
+        __syncthreads();
+        float (*s_ep)[kDnEpStr] = reinterpret_cast<float (*)[kDnEpStr]>(s_raw);
+#pragma unroll
+        for (int nt = 0; nt < kTileCn / 8; ++nt) {
+            const int cb = nt * 8;
+            if (cb < cn) {
+#pragma unroll
+                for (int l = 0; l < 2; ++l) {
+                    const int tl = cb + 2 * t + l;
+                    if (tl < cn) {
+                        s_ep[tl][mr0] = acc[nt][l];
+                        s_ep[tl][mr1] = acc[nt][2 + l];
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        for (int tl = warp; tl < cn; tl += 4) {
+            const int dst_tok = __ldg(row_ids + c0 + tl);
+            if (dst_tok < 0 || dst_tok >= acc_rows) continue;
+            const float w = __ldg(row_w + c0 + tl);
+            float* const y_row = out + static_cast<size_t>(dst_tok) * static_cast<size_t>(n_embd) + r0;
+            atomicAdd(y_row + lane, s_ep[tl][lane] * w);
+            atomicAdd(y_row + lane + 32, s_ep[tl][lane + 32] * w);
+        }
     }
 #else
-    (void)slot0; (void)slot_at; (void)groups; (void)place_ids; (void)HQ; (void)HD;
-    (void)out; (void)down_off; (void)n_embd; (void)n_ff;
+    (void)slot0; (void)slot_at; (void)groups; (void)row_ids; (void)row_w; (void)HQ; (void)HD;
+    (void)out; (void)down_off; (void)n_embd; (void)n_ff; (void)acc_rows;
 #endif
 }
 
@@ -780,7 +822,7 @@ bool run_gu(const Args& a, void* stream, bool plan_groups) noexcept {
     cudaStream_t s = cs(stream);
     if (plan_groups) {
         plan_groups_k<<<1, 256, 0, s>>>(a.bounds, a.n_cached, a.rc, groups, max_groups);
-        if (cudaGetLastError() != cudaSuccess) return false;
+        if (!report_cuda_err("run_gu plan_groups_k")) return false;
     }
 
     const dim3 gu_grid(static_cast<unsigned>(a.n_ff / 32), static_cast<unsigned>(max_groups));
@@ -791,7 +833,7 @@ bool run_gu(const Args& a, void* stream, bool plan_groups) noexcept {
         gu_iq3s_tc_k<0><<<gu_grid, 128, 0, s>>>(a.slot0, a.slot_at, groups, a.tok_ids, x_q, x_d,
                                                  h_q, h_d, h_ds, a.n_embd, a.n_ff, a.clamp_limit);
     }
-    return cudaGetLastError() == cudaSuccess;
+    return report_cuda_err("gu_iq3s_tc_k");
 }
 
 bool run_dn(const Args& a, void* stream, bool plan_groups) noexcept {
@@ -804,18 +846,53 @@ bool run_dn(const Args& a, void* stream, bool plan_groups) noexcept {
     cudaStream_t s = cs(stream);
     if (plan_groups) {
         plan_groups_k<<<1, 256, 0, s>>>(a.bounds, a.n_cached, a.rc, groups, max_groups);
-        if (cudaGetLastError() != cudaSuccess) return false;
+        if (!report_cuda_err("run_dn plan_groups_k")) return false;
     }
 
     const dim3 dn_grid(static_cast<unsigned>(a.n_embd / 64), static_cast<unsigned>(max_groups));
     if (a.n_ff == 512) {
-        dn_iq3s_tc_k<2><<<dn_grid, 128, 0, s>>>(a.slot0, a.slot_at, groups, a.place_ids,
-                                                h_q, h_d, a.out, a.down_off, a.n_embd, a.n_ff);
+        dn_iq3s_tc_k<2, false><<<dn_grid, 128, 0, s>>>(a.slot0, a.slot_at, groups, a.place_ids, nullptr,
+                                                       h_q, h_d, a.out, a.down_off, a.n_embd, a.n_ff, 0);
     } else {
-        dn_iq3s_tc_k<0><<<dn_grid, 128, 0, s>>>(a.slot0, a.slot_at, groups, a.place_ids,
-                                                h_q, h_d, a.out, a.down_off, a.n_embd, a.n_ff);
+        dn_iq3s_tc_k<0, false><<<dn_grid, 128, 0, s>>>(a.slot0, a.slot_at, groups, a.place_ids, nullptr,
+                                                       h_q, h_d, a.out, a.down_off, a.n_embd, a.n_ff, 0);
     }
-    return cudaGetLastError() == cudaSuccess;
+    return report_cuda_err("dn_iq3s_tc_k");
+}
+
+bool dn_scatter_ok(const Args& a) noexcept {
+    if (!check_common(a)) return false;
+    if (!a.tok_ids || !a.row_w || !a.out || a.acc_rows <= 0) return false;
+    if (a.d_type != kTypeIq3s) return false;
+    const size_t exp_dn = static_cast<size_t>(a.n_embd) * static_cast<size_t>(a.n_ff / 256) * kSbBytes;
+    if (a.d_bytes != exp_dn || (a.d_bytes & 15u) != 0 || (a.down_off & 15u) != 0) return false;
+    if ((reinterpret_cast<uintptr_t>(a.hq) & 15u) != 0) return false;
+    if ((reinterpret_cast<uintptr_t>(a.out) & 3u) != 0) return false;
+    return true;
+}
+
+bool run_dn_scatter(const Args& a, void* stream, bool plan_groups) noexcept {
+    if (!dn_scatter_ok(a)) return false;
+    const int max_groups = static_cast<int>(static_cast<size_t>(a.n_cached) + static_cast<size_t>(a.rc / 64));
+    auto* const groups = static_cast<GroupDesc*>(a.scratch);
+    const auto* const h_q = static_cast<const uint8_t*>(a.hq);
+    const auto* const h_d = reinterpret_cast<const float*>(h_q + static_cast<size_t>(a.rc) * static_cast<size_t>(a.n_ff));
+
+    cudaStream_t s = cs(stream);
+    if (plan_groups) {
+        plan_groups_k<<<1, 256, 0, s>>>(a.bounds, a.n_cached, a.rc, groups, max_groups);
+        if (!report_cuda_err("run_dn_scatter plan_groups_k")) return false;
+    }
+
+    const dim3 dn_grid(static_cast<unsigned>(a.n_embd / 64), static_cast<unsigned>(max_groups));
+    if (a.n_ff == 512) {
+        dn_iq3s_tc_k<2, true><<<dn_grid, 128, 0, s>>>(a.slot0, a.slot_at, groups, a.tok_ids, a.row_w,
+                                                      h_q, h_d, a.out, a.down_off, a.n_embd, a.n_ff, a.acc_rows);
+    } else {
+        dn_iq3s_tc_k<0, true><<<dn_grid, 128, 0, s>>>(a.slot0, a.slot_at, groups, a.tok_ids, a.row_w,
+                                                      h_q, h_d, a.out, a.down_off, a.n_embd, a.n_ff, a.acc_rows);
+    }
+    return report_cuda_err("dn_iq3s_tc_k<scatter>");
 }
 
 bool run(const Args& a, void* stream) noexcept {
