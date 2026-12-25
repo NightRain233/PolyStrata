@@ -21,6 +21,7 @@
 #include "ple_global_prefetch.hpp"
 #include "q4k_quant.hpp"
 #include "sampler.hpp"
+#include "split_ro_verify.hpp"
 #include "stage_copy.hpp"
 #include "stage_lend_decode.hpp"
 #include "temp_mmap_buf.hpp"
@@ -19382,11 +19383,11 @@ void Engine::alloc() {
     const size_t snap_eb = snap_elem_bytes();
     snap_stride_ = snap_dtype_ == SnapDtype::kF32 ? rec_dev_n_ : ((rec_dev_n_ + 15u) & ~size_t(15u));
 #if defined(STRATA_GPU_METAL)
-    const bool ro_reduces_snaps = ro_verify_supported();
+    const bool ro_reduces_snaps = !split_ && ro_verify_supported();
 #else
-    // Non-Metal --batch > 0 defers RO verify post-cache, so keep baseline snap_places_
-    // for partial-VRAM (!all_cached()) fallback paths.
-    const bool ro_reduces_snaps = ro_verify_supported() && opt_.batch == 0;
+    // Non-Metal --batch > 0 defers RO verify post-cache, and --layer-split may fall back to
+    // snapshot replay if another stage lacks RO verify, so keep baseline snap_places_ for both.
+    const bool ro_reduces_snaps = !split_ && ro_verify_supported() && opt_.batch == 0;
 #endif
     if (ro_reduces_snaps) {
         snap_places_ = (rec_dev_n_ > 0 && opt_.window > 1) ? 1 : 0;
@@ -42010,6 +42011,31 @@ unsigned Engine::snap_tokens(int t) const {
     return bits;
 }
 
+bool Engine::split_all_stages_ro_ready(int t) const {
+    if (!split_ && !next_ && !pass_) return ro_verify_active(t);
+    if (!split_ || !split_ro_verify_enabled()) return false;
+    const Engine* root = split_root_ ? split_root_ : this;
+    constexpr size_t kInlineStages = 64;
+    SplitRoStageState inline_states[kInlineStages];
+    std::vector<SplitRoStageState> heap_states;
+    size_t count = 0;
+    for (const Engine* e = root; e; e = e->next_.get()) {
+        const SplitRoStageState st{e->ro_verify_active(t), e->rec_dev_n_ > 0};
+        if (count < kInlineStages && heap_states.empty()) {
+            inline_states[count++] = st;
+        } else {
+            if (heap_states.empty()) {
+                heap_states.assign(inline_states, inline_states + count);
+            }
+            heap_states.push_back(st);
+        }
+    }
+    if (!heap_states.empty()) {
+        return split_ro_verify_pipeline_ready(true, heap_states.data(), heap_states.size());
+    }
+    return split_ro_verify_pipeline_ready(true, inline_states, count);
+}
+
 // The recurrent layers are the only ones a wrong guess would spoil: every other layer's row of a position is
 // written again when the position gets its real token.  So they leave the state as it was after tokens of the
 // window (snap_, snap_tokens()), and keep() puts back the one after the last token that was right.
@@ -42063,9 +42089,11 @@ void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree, cons
     full_graph_synced_ = false;
     const bool want_tree8 = !want_tree16 && !next_ && !pass_ && tree != nullptr && !tree->is_linear &&
                             t >= 2 && t <= 8 && tree_verify_active(t);
-    if (want_tree16 || want_tree8) halves_ = false;
+    const bool split_opt_in = split_ && split_ro_verify_enabled();
+    const bool split_ro_ok = split_opt_in && split_all_stages_ro_ready(t);
+    if (want_tree16 || want_tree8 || split_ro_ok) halves_ = false;
     // the two ways are a choice only with experts on the CPU; a call that records launches says nothing of them
-    const bool timed = !want_tree16 && !want_tree8 && t > 1 && t <= opt_.window && t <= 8 &&
+    const bool timed = !want_tree16 && !want_tree8 && !split_ro_ok && t > 1 && t <= opt_.window && t <= 8 &&
                        !card_routes() && !bell_on(t);
     const bool recorded = std::exchange(recorded_, false);
     // Under a freeze the way is the measured times', not the request's: a frozen answer's sums are the ones its
@@ -42083,7 +42111,10 @@ void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree, cons
     const Clock::time_point t0 = Clock::now();
     const bool use_tree16 = want_tree16 && !halves_;
     const bool use_tree = use_tree16 || (want_tree8 && !halves_);
-    const bool use_ro = use_tree || (!next_ && !pass_ && !halves_ && t >= 2 && ro_verify_active(t));
+    const bool stage_ro_ready = ro_verify_active(t) || (split_ro_ok && rec_dev_n_ == 0);
+    const bool use_ro = use_tree || (!halves_ && t >= 2 &&
+                                     split_ro_verify_stage_ok(split_, next_ != nullptr, pass_ != nullptr,
+                                                              split_opt_in, stage_ro_ready, split_ro_ok));
     const bool eff_want_fuse = want_fuse && !use_tree;
     if (use_tree16) {
         cur_tree16_ = *tree16;
