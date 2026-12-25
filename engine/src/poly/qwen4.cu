@@ -3243,7 +3243,7 @@ q4_hip_qsa_attend_tiled_kernel(
     const uint16_t* k_head = nullptr;
     const uint16_t* v_head = nullptr;
     if constexpr (SEG) {
-        const QsaSegSlot sl = d_slots[row_map.slot[qi]];
+        const QsaSegSlot sl = d_slots[row_map.at(qi)];
         k_head = static_cast<const uint16_t*>(sl.k_primary) + (size_t) kvh * 256u;
         v_head = static_cast<const uint16_t*>(sl.v_primary) + (size_t) kvh * 256u;
     } else {
@@ -8887,7 +8887,7 @@ q4_attn_prep_f16_kernel(const float* __restrict__ qg, const float* __restrict__ 
             half* k_dst = keys;
             half* v_dst = vals;
             if constexpr (SEG) {
-                const uint8_t sid = d_row_map ? d_row_map->slot[tok] : row_map.slot[tok];
+                const uint8_t sid = d_row_map ? d_row_map->slot[tok] : row_map.at(tok);
                 const QsaSegSlot sl = d_slots[sid];
                 k_dst = static_cast<half*>(sl.k_primary);
                 v_dst = static_cast<half*>(sl.v_primary);
@@ -12437,8 +12437,7 @@ __global__ void q4_idx_store_pool_seg_kernel(
     __shared__ float s_part[8];
     const int r = blockIdx.x;
     const int d = threadIdx.x;
-    const uint8_t* rm = d_row_map ? d_row_map->slot : row_map.slot;
-    const uint8_t sid = rm[r];
+    const uint8_t sid = d_row_map ? d_row_map->slot[r] : row_map.at(r);
     const QsaSegSlot* const sl = &d_slots[sid];
     const long long pfx_len = sl->pfx_len > 0 ? (long long) sl->pfx_len : 0LL;
     const long long pfx_blocks = sl->pfx_blocks > 0 ? (long long) sl->pfx_blocks : 0LL;
@@ -12449,7 +12448,11 @@ __global__ void q4_idx_store_pool_seg_kernel(
     float* pool = sl->idx_pool;
 
     int r0 = r;
-    while (r0 > 0 && rm[r0 - 1] == sid) --r0;
+    if (d_row_map) {
+        while (r0 > 0 && d_row_map->slot[r0 - 1] == sid) --r0;
+    } else {
+        while (r0 > 0 && row_map.at(r0 - 1) == sid) --r0;
+    }
     const long long p0 = at[2 * r0];
     const float* raw_cur = idx_kraw + (size_t) r0 * (size_t) idx_dim;
 
@@ -12475,7 +12478,7 @@ q4_kv_store_seg_f16_kernel(const float* __restrict__ k, const float* __restrict_
     if (i >= kv_dim) return;
     const int r = (int) blockIdx.y;
     const bool is_v = blockIdx.z != 0u;
-    const uint8_t sid = d_row_map ? d_row_map->slot[r] : row_map.slot[r];
+    const uint8_t sid = d_row_map ? d_row_map->slot[r] : row_map.at(r);
     const QsaSegSlot* const sl = &d_slots[sid];
     const long long pfx_len = sl->pfx_len > 0 ? (long long) sl->pfx_len : 0LL;
     const long long pos = at[2 * r];
@@ -12496,7 +12499,7 @@ q4_kv_store_seg_q8_kernel(const float* __restrict__ k, const float* __restrict__
     if (blk >= nb) return;
     const int r = (int) blockIdx.y;
     const bool is_v = blockIdx.z != 0u;
-    const uint8_t sid = d_row_map ? d_row_map->slot[r] : row_map.slot[r];
+    const uint8_t sid = d_row_map ? d_row_map->slot[r] : row_map.at(r);
     const QsaSegSlot* const sl = &d_slots[sid];
     const long long pfx_len = sl->pfx_len > 0 ? (long long) sl->pfx_len : 0LL;
     const long long pos = at[2 * r];
@@ -12526,7 +12529,7 @@ q4_kv_store_seg_q4_kernel(const float* __restrict__ k, const float* __restrict__
     if (blk >= nb) return;
     const int r = (int) blockIdx.y;
     const bool is_v = blockIdx.z != 0u;
-    const uint8_t sid = d_row_map ? d_row_map->slot[r] : row_map.slot[r];
+    const uint8_t sid = d_row_map ? d_row_map->slot[r] : row_map.at(r);
     const QsaSegSlot* const sl = &d_slots[sid];
     const long long pfx_len = sl->pfx_len > 0 ? (long long) sl->pfx_len : 0LL;
     const long long pos = at[2 * r];
@@ -12579,7 +12582,7 @@ __global__ void q4_kv_store_seg_nvfp4_kernel(const float* __restrict__ k, const 
     const bool is_v = blockIdx.z != 0u;
     const int tid = (int) threadIdx.x;
 
-    const uint8_t sid = d_row_map ? d_row_map->slot[r] : row_map.slot[r];
+    const uint8_t sid = d_row_map ? d_row_map->slot[r] : row_map.at((int) r);
     const QsaSegSlot* const sl = &d_slots[sid];
     const long long pfx_len = sl->pfx_len > 0 ? (long long) sl->pfx_len : 0LL;
     const long long pos = at[2 * r];
@@ -12628,7 +12631,7 @@ q4_qsa_score_seg_kernel(const float* __restrict__ idx_q, const QsaSegSlot* __res
         return;
     }
 
-    const uint8_t sid = d_row_map ? d_row_map->slot[row_off + t] : row_map.slot[t];
+    const uint8_t sid = d_row_map ? d_row_map->slot[row_off + t] : row_map.at(t);
     const QsaSegSlot* const sl = &d_slots[sid];
     const int pfx_blocks = sl->pfx_blocks > 0 ? sl->pfx_blocks : 0;
     const bool in_pfx = (b < pfx_blocks);
@@ -13034,7 +13037,7 @@ q4_seg_attend_generic_kernel(const float* __restrict__ q, const QsaSegSlot* __re
     const int G = n_head / n_kv;
     const int kvh = h / G;
 
-    const uint8_t sid = d_row_map ? d_row_map->slot[qi] : row_map.slot[qi];
+    const uint8_t sid = d_row_map ? d_row_map->slot[qi] : row_map.at(qi);
     const QsaSegSlot* const sl = &d_slots[sid];
     const int n_ids = SPARSE ? sel_count[qi] : (int) (at[2 * qi] + 1);
     const int32_t* ids = SPARSE ? (sel_ids + (size_t) qi * (size_t) sel_cap) : nullptr;
@@ -14504,7 +14507,7 @@ q4_seg_attend_split_hip_kernel(const float* __restrict__ q, const QsaSegSlot* __
         return;
     }
 
-    const QsaSegSlot sl = d_slots[row_map.slot[qi]];
+    const QsaSegSlot sl = d_slots[row_map.at(qi)];
     const float* q_base = q + ((size_t) qi * (size_t) n_head + (size_t) kvh * (size_t) G) * (size_t) dim;
     for (int i = tid; i < G * dim; i += 256) {
         sq[i / dim][i % dim] = q_base[i];

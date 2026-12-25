@@ -3475,7 +3475,7 @@ attn_chunk_v2_seg_kernel(SegDecArgs a) {
     const int n_here = min(DEC_CHUNK, n_ids - c0);
     if (n_here <= 0) return;
 
-    const uint8_t sid = a.d_row_map ? a.d_row_map->slot[a.row_off + qi] : a.row_map.slot[qi];
+    const uint8_t sid = a.d_row_map ? a.d_row_map->slot[a.row_off + qi] : a.row_map.at(qi);
     const QsaSegSlot* const slp = &a.slots[sid];
     const int32_t* ids = SPARSE ? (a.sel_ids + (size_t) qi * (size_t) a.sel_cap) : nullptr;
     const int cell = (t < n_here) ? (SPARSE ? ((c0 + t < a.sel_cap) ? ids[c0 + t] : -1) : (c0 + t)) : -1;
@@ -3737,7 +3737,7 @@ verify_attn_seg_kernel(SegDecArgs a) {
     const int e0 = span * VSPAN;
     if (e0 >= n_ids) return;
 
-    const uint8_t sid = a.d_row_map ? a.d_row_map->slot[a.row_off + row] : a.row_map.slot[row];
+    const uint8_t sid = a.d_row_map ? a.d_row_map->slot[a.row_off + row] : a.row_map.at(row);
     const QsaSegSlot* const slp = &a.slots[sid];
     const int ntiles = min(VTPS, (n_ids - e0 + VT - 1) / VT);
     const int32_t* ids = SPARSE ? (a.sel_ids + (size_t) row * (size_t) a.sel_cap) : nullptr;
