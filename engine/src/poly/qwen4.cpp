@@ -84,6 +84,7 @@
 #include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -1729,6 +1730,9 @@ void Qwen4::load_geometry() {
         prev_b6_rows_ = kernels::native_mmvq_b6_rows();
         kernels::native_mmvq_set_b6_rows(2);
     }
+#endif
+#if defined(STRATA_GPU_METAL)
+    hk_prefill_rows_ = parse_qwen4_hk_prefill_rows_env(std::getenv("STRATA_QWEN4_HK_PREFILL_ROWS"));
 #endif
 }
 
@@ -4679,7 +4683,14 @@ void Qwen4::assign_scratch() {
     if (qsa_sel_count_ && qsa_sel_cap_ > 0 && !basinkv_on())
         zero_dev(qsa_sel_count_, n * sizeof(int32_t), "zero qsa_sel_count");
     if (hostkv_planned() && qsa_sel_cap_ > 0 && hk_ids_ == nullptr) {   // assign_scratch() runs more than once: allocate once
-        const size_t miss_cap = (size_t) kHkRows * (size_t) (qsa_sel_cap_ / 4 + 2);
+#if defined(STRATA_GPU_METAL)
+        const int hk_rows_alloc = std::max(kHkRows, hk_prefill_rows_);
+#else
+        const int hk_rows_alloc = kHkRows;
+#endif
+        const size_t miss_cap = qwen4_hk_miss_cap(hk_rows_alloc, qsa_sel_cap_);
+        if (miss_cap > static_cast<size_t>(INT_MAX))
+            throw std::runtime_error("host-KV miss_cap exceeds INT_MAX");
         const size_t blocks = (size_t) (opt_.max_context + 3) / 4 + 8;
         hk_scratch_.mark = (int32_t*) dmalloc(blocks * sizeof(int32_t), "host-KV block marks");
         hk_scratch_.miss_blk = (int32_t*) dmalloc(miss_cap * sizeof(int32_t), "host-KV miss list");
@@ -4687,13 +4698,20 @@ void Qwen4::assign_scratch() {
         hk_scratch_.counters = (int32_t*) dmalloc(16 * sizeof(int32_t), "host-KV counters");
         zero_dev(hk_scratch_.counters, 16 * sizeof(int32_t), "host-KV counters");
         hk_scratch_.miss_cap = (int) miss_cap;
-        hk_ids_ = (int32_t*) dmalloc((size_t) kHkRows * (size_t) qsa_sel_cap_ * sizeof(int32_t), "host-KV translated ids");
-        hk_at_off_ = (long long*) dmalloc((size_t) kHkRows * sizeof(long long), "host-KV piece positions");
+        hk_ids_ = (int32_t*) dmalloc((size_t) hk_rows_alloc * (size_t) qsa_sel_cap_ * sizeof(int32_t), "host-KV translated ids");
+        hk_at_off_ = (long long*) dmalloc((size_t) hk_rows_alloc * sizeof(long long), "host-KV piece positions");
         zero_dev(hk_scratch_.mark, blocks * sizeof(int32_t), "host-KV mark");
         hk_init_state();
         std::fprintf(stderr, "strata-poly: Qwen4 host-KV block cache: %d blocks + %d bypass a layer, %d rows resident\n",
                      hk_cache(), opt_.kv_block_bypass,
                      kv_staged_ ? kv_stage_resident_ - 4 * (hk_cache() + opt_.kv_block_bypass) : kv_ring());
+#if defined(STRATA_GPU_METAL)
+        if (hk_rows_alloc > kHkRows) {
+            std::fprintf(stderr,
+                         "strata-poly: Qwen4 host-KV prefill batch: up to %d rows/sync (STRATA_QWEN4_HK_PREFILL_ROWS=0 to disable)\n",
+                         hk_rows_alloc);
+        }
+#endif
         if ((kv_staged_ ? kv_stage_resident_ - 4 * (hk_cache() + opt_.kv_block_bypass) : kv_ring()) < 2 * kHkSlack || !hk_rows_ok())
             throw std::runtime_error("--kv-block-cache needs a ring of at least 128 rows and K/V rows of a multiple of 16 bytes");
     }
@@ -10338,8 +10356,9 @@ void Qwen4::attn_stream_qsa(Block& B, CacheSlot& CS, int slot_idx, int64_t pos, 
         if (hostkv_on() && CS.hk_ent != nullptr && hk_format() && hk_ids_ != nullptr) {
             if (!hk_ready_cur()) hk_clear_all();   // seq_alloc() memory is not zeroed
             // Adjacent QSA rows share ~90-98% of their selected blocks, so start optimistically at up to kHkRows (32)
-            // rows per call (1 sync per MTP verify window or 32-row prefill slice) and halve cleanly on rare overflow.
-            int cur_step = std::min(kHkRows, m);
+            // rows per call (or up to hk_prefill_rows_ during prefill when STRATA_QWEN4_HK_PREFILL_ROWS is set)
+            // and halve cleanly on rare overflow.
+            int cur_step = resolve_qwen4_hk_step_rows(in_read_, hk_prefill_rows_, m, kHkRows);
             for (int sub = 0; sub < m;) {
                 int sm = std::min(cur_step, m - sub);
                 const int32_t* ids_s = qsa_sel_ids_ + (size_t) sub * (size_t) qsa_sel_cap_;
