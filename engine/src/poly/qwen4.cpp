@@ -12957,8 +12957,10 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
         int nvfp4_mpp_max_room = 1;
         bool r256_kv_stored = false;
         bool r256_score_done = false;
+        const bool r256_grouped = metal_qsa_score_r256_grouped_enabled();
         if (metal_qsa_score_r256_enabled() && !ro_step_verify_tree_ &&
-            n > Q4MetalKvSeqs::kMax && n <= kQsaScoreR256MaxRows && n <= buf_rows_) {
+            (n > Q4MetalKvSeqs::kMax || (r256_grouped && !store_only && any_sparse && n >= 2)) &&
+            n <= kQsaScoreR256MaxRows && n <= buf_rows_) {
             QsaKvStoreR256Desc kv_r256{};
             kv_r256.n_rows = n;
             kv_r256.is_q8 = q8 ? 1 : 0;
@@ -13020,7 +13022,10 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
                 const int max_score_rows = (score_stride > 0)
                     ? std::min(n, (int) (score_floats_ / (size_t) score_stride))
                     : 0;
-                if (max_score_rows > Q4MetalKvSeqs::kMax) {
+                const bool r256_score_ok = (max_score_rows > Q4MetalKvSeqs::kMax) ||
+                                           (r256_grouped && max_score_rows >= 2 &&
+                                            (n <= Q4MetalKvSeqs::kMax || use_nvfp4_mpp_full));
+                if (r256_score_ok) {
                     const void* pools_r256[kQsaScoreR256MaxRows]{};
                     const void* pfx_pools_r256[kQsaScoreR256MaxRows]{};
                     int32_t pfx_blocks_r256[kQsaScoreR256MaxRows]{};
@@ -13046,13 +13051,22 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
                             if (back > off) end = back;
                         }
                         const int chunk = end - off;
-                        if (!q4_qsa_score_seqs_r256(
-                                idx_q_ + (size_t) off * iq, pools_r256 + off,
-                                any_pfx_r256 ? (pfx_pools_r256 + off) : nullptr,
-                                any_pfx_r256 ? (pfx_blocks_r256 + off) : nullptr,
-                                max_blocks_row_r256 + off, score_, score_stride, max_blocks_all_r256,
-                                idx_heads_, idx_dim_, B.idx_block, at + 2 * off, chunk,
-                                idx_pool_fp16(), st_) ||
+                        const bool score_ok = r256_grouped
+                            ? q4_qsa_score_seqs_r256_grouped(
+                                  idx_q_ + (size_t) off * iq, pools_r256 + off,
+                                  any_pfx_r256 ? (pfx_pools_r256 + off) : nullptr,
+                                  any_pfx_r256 ? (pfx_blocks_r256 + off) : nullptr,
+                                  max_blocks_row_r256 + off, score_, score_stride, max_blocks_all_r256,
+                                  idx_heads_, idx_dim_, B.idx_block, at + 2 * off, chunk,
+                                  idx_pool_fp16(), st_)
+                            : q4_qsa_score_seqs_r256(
+                                  idx_q_ + (size_t) off * iq, pools_r256 + off,
+                                  any_pfx_r256 ? (pfx_pools_r256 + off) : nullptr,
+                                  any_pfx_r256 ? (pfx_blocks_r256 + off) : nullptr,
+                                  max_blocks_row_r256 + off, score_, score_stride, max_blocks_all_r256,
+                                  idx_heads_, idx_dim_, B.idx_block, at + 2 * off, chunk,
+                                  idx_pool_fp16(), st_);
+                        if (!score_ok ||
                             !q4_qsa_topk_seqs_r256(
                                 score_, score_stride,
                                 qsa_sel_ids_ + (size_t) off * (size_t) qsa_sel_cap_,

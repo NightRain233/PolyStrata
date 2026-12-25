@@ -701,8 +701,9 @@ static_assert(sizeof(QsaScoreR256SegDesc) == 16, "QsaScoreR256SegDesc size misma
 struct QsaScoreSharedPfxR256Slot {
     int row_max_blocks[256];
     QsaScoreR256SegDesc segs[256];
+    ushort row_map[256];
 };
-static_assert(sizeof(QsaScoreSharedPfxR256Slot) == 5120, "QsaScoreSharedPfxR256Slot size mismatch");
+static_assert(sizeof(QsaScoreSharedPfxR256Slot) == 5632, "QsaScoreSharedPfxR256Slot size mismatch");
 
 struct QsaScoreSharedPfxR256Args {
     device const void* idx_q;
@@ -718,8 +719,10 @@ struct QsaScoreSharedPfxR256Args {
     int idx_block;
     int n_segs;
     int total_rows;
+    int has_row_map;
+    int pad;
 };
-static_assert(sizeof(QsaScoreSharedPfxR256Args) == 72, "QsaScoreSharedPfxR256Args size mismatch");
+static_assert(sizeof(QsaScoreSharedPfxR256Args) == 80, "QsaScoreSharedPfxR256Args size mismatch");
 
 // Stage 1: Single-dispatch R <= 256 Shared-Prefix QSA Score over columns [0, eff_pfx_blocks).
 // Grid: {ceil(eff_pfx_blocks / 64), ceil(total_rows / TM), 1}, Threads: 128 (SG = 4).
@@ -745,6 +748,7 @@ kernel void q4_qsa_score_shared_pfx_r256_kernel(constant QsaScoreSharedPfxR256Ar
     const int b0 = int(group.x) * TN;
     const int t0 = int(group.y) * TM;
     if (b0 >= eff_pfx_blocks || t0 >= total_rows) return;
+    const bool has_rm = (a.has_row_map != 0);
 
     device const long* at = static_cast<device const long*>(a.at);
     device const QsaScoreSharedPfxR256Slot* slot = static_cast<device const QsaScoreSharedPfxR256Slot*>(a.slot);
@@ -753,7 +757,8 @@ kernel void q4_qsa_score_shared_pfx_r256_kernel(constant QsaScoreSharedPfxR256Ar
         const int t = t0 + int(tid);
         long my_nv = 0l;
         if (t < total_rows) {
-            const long p = at[2 * t];
+            const int dst = has_rm ? int(slot->row_map[t]) : t;
+            const long p = at[2 * dst];
             const long nv_raw = (p + 1l) / long(idx_block);
             const int mb_row = slot->row_max_blocks[t];
             my_nv = max(0l, (mb_row >= 0) ? min(nv_raw, long(mb_row)) : nv_raw);
@@ -769,7 +774,7 @@ kernel void q4_qsa_score_shared_pfx_r256_kernel(constant QsaScoreSharedPfxR256Ar
     device float* score = static_cast<device float*>(a.score);
     if (long(b0) >= nv_max) {
         const int r_lim = min(TM, total_rows - t0);
-        if (b0 + TN <= eff_pfx_blocks && (score_stride & 3) == 0 && (ulong(score) & 15ul) == 0ul) {
+        if (!has_rm && b0 + TN <= eff_pfx_blocks && (score_stride & 3) == 0 && (ulong(score) & 15ul) == 0ul) {
             const int total_v4 = r_lim << 4;
             const float4 neg_inf4 = float4(-INFINITY);
             for (int v = int(tid); v < total_v4; v += NTH) {
@@ -785,7 +790,9 @@ kernel void q4_qsa_score_shared_pfx_r256_kernel(constant QsaScoreSharedPfxR256Ar
                 const int r = idx >> 6;
                 const int c = idx & 63;
                 if (c < c_lim) {
-                    score[ulong(t0 + r) * ulong(score_stride) + ulong(b0 + c)] = -INFINITY;
+                    const int t = t0 + r;
+                    const int dst = has_rm ? int(slot->row_map[t]) : t;
+                    score[ulong(dst) * ulong(score_stride) + ulong(b0 + c)] = -INFINITY;
                 }
             }
         }
@@ -818,8 +825,9 @@ kernel void q4_qsa_score_shared_pfx_r256_kernel(constant QsaScoreSharedPfxR256Ar
                 const int t     = t0 + t_loc;
                 half4 qh = half4(0.0h);
                 if (t < total_rows) {
+                    const int dst = has_rm ? int(slot->row_map[t]) : t;
                     const float4 qv = *reinterpret_cast<device const float4*>(
-                        q_ptr + ulong(t) * q_row_stride + ulong(h) * 128ul + ulong(d4 * 4));
+                        q_ptr + ulong(dst) * q_row_stride + ulong(h) * 128ul + ulong(d4 * 4));
                     qh = half4(clamp(qv, float4(-kR256MppHalfMax), float4(kR256MppHalfMax)));
                 }
                 *reinterpret_cast<threadgroup half4*>(sQ + idx4 * 4) = qh;
@@ -845,8 +853,9 @@ kernel void q4_qsa_score_shared_pfx_r256_kernel(constant QsaScoreSharedPfxR256Ar
                 const int  t_loc = int(ids[1]);
                 const int  t     = t0 + t_loc;
                 if (t < total_rows && b < eff_pfx_blocks) {
+                    const int dst = has_rm ? int(slot->row_map[t]) : t;
                     const bool masked = (long(b) >= s_nv[t_loc]);
-                    score[ulong(t) * ulong(score_stride) + ulong(b)] =
+                    score[ulong(dst) * ulong(score_stride) + ulong(b)] =
                         masked ? -INFINITY : (cTot[i] * inv_sqrt_d);
                 }
             }
@@ -884,8 +893,9 @@ kernel void q4_qsa_score_shared_pfx_r256_kernel(constant QsaScoreSharedPfxR256Ar
                 const int t     = t0 + t_loc;
                 half4 qh = half4(0.0h);
                 if (t < total_rows) {
+                    const int dst = has_rm ? int(slot->row_map[t]) : t;
                     const float4 qv = *reinterpret_cast<device const float4*>(
-                        q_ptr + ulong(t) * q_row_stride + ulong(h) * 128ul + ulong(d4 * 4));
+                        q_ptr + ulong(dst) * q_row_stride + ulong(h) * 128ul + ulong(d4 * 4));
                     qh = half4(clamp(qv, float4(-kR256MppHalfMax), float4(kR256MppHalfMax)));
                 }
                 *reinterpret_cast<threadgroup half4*>(sQ + idx4 * 4) = qh;
@@ -911,8 +921,9 @@ kernel void q4_qsa_score_shared_pfx_r256_kernel(constant QsaScoreSharedPfxR256Ar
                 const int  t_loc = int(ids[1]);
                 const int  t     = t0 + t_loc;
                 if (t < total_rows && b < eff_pfx_blocks) {
+                    const int dst = has_rm ? int(slot->row_map[t]) : t;
                     const bool masked = (long(b) >= s_nv[t_loc]);
-                    score[ulong(t) * ulong(score_stride) + ulong(b)] =
+                    score[ulong(dst) * ulong(score_stride) + ulong(b)] =
                         masked ? -INFINITY : (cTot[i] * inv_sqrt_d);
                 }
             }
@@ -966,12 +977,14 @@ kernel void q4_qsa_score_sfx_r256_16x64_kernel(constant QsaScoreSharedPfxR256Arg
     const int score_stride = a.score_stride;
     const int idx_heads    = a.idx_heads;
     const int idx_block    = a.idx_block;
+    const bool has_rm      = (a.has_row_map != 0);
 
     if (tid < ushort(TM)) {
         long my_nv = 0l;
         if (int(tid) < s_rows) {
             const int t = first + int(tid);
-            const long p = at[2 * t];
+            const int dst = has_rm ? int(slot->row_map[t]) : t;
+            const long p = at[2 * dst];
             const long nv_raw = (p + 1l) / long(idx_block);
             const int mb_row = slot->row_max_blocks[t];
             my_nv = max(0l, (mb_row >= 0) ? min(nv_raw, long(mb_row)) : nv_raw);
@@ -987,7 +1000,7 @@ kernel void q4_qsa_score_sfx_r256_16x64_kernel(constant QsaScoreSharedPfxR256Arg
 
     device float* score = static_cast<device float*>(a.score);
     if (long(b0) >= nv_max) {
-        if (b0 + TN <= max_blocks && (b0 & 3) == 0 && (score_stride & 3) == 0 && (ulong(score) & 15ul) == 0ul) {
+        if (!has_rm && b0 + TN <= max_blocks && (b0 & 3) == 0 && (score_stride & 3) == 0 && (ulong(score) & 15ul) == 0ul) {
             const int total_v4 = s_rows << 4;
             const float4 neg_inf4 = float4(-INFINITY);
             for (int v = int(tid); v < total_v4; v += NTH) {
@@ -1003,7 +1016,9 @@ kernel void q4_qsa_score_sfx_r256_16x64_kernel(constant QsaScoreSharedPfxR256Arg
                 const int r = idx >> 6;
                 const int c = idx & 63;
                 if (c < c_lim) {
-                    score[ulong(first + r) * ulong(score_stride) + ulong(b0 + c)] = -INFINITY;
+                    const int t = first + r;
+                    const int dst = has_rm ? int(slot->row_map[t]) : t;
+                    score[ulong(dst) * ulong(score_stride) + ulong(b0 + c)] = -INFINITY;
                 }
             }
         }
@@ -1035,8 +1050,10 @@ kernel void q4_qsa_score_sfx_r256_16x64_kernel(constant QsaScoreSharedPfxR256Arg
                 const int d4 = idx4 & 31;
                 half4 qh = half4(0.0h);
                 if (r < s_rows) {
+                    const int t = first + r;
+                    const int dst = has_rm ? int(slot->row_map[t]) : t;
                     const float4 qv = *reinterpret_cast<device const float4*>(
-                        q_ptr + ulong(first + r) * q_row_stride + ulong(h) * 128ul + ulong(d4 * 4));
+                        q_ptr + ulong(dst) * q_row_stride + ulong(h) * 128ul + ulong(d4 * 4));
                     qh = half4(clamp(qv, float4(-kR256MppHalfMax), float4(kR256MppHalfMax)));
                 }
                 *reinterpret_cast<threadgroup half4*>(sQ + idx4 * 4) = qh;
@@ -1061,8 +1078,10 @@ kernel void q4_qsa_score_sfx_r256_16x64_kernel(constant QsaScoreSharedPfxR256Arg
                 const int  b   = b0 + int(ids[0]);
                 const int  r   = int(ids[1]);
                 if (r < s_rows && b < max_blocks) {
+                    const int t = first + r;
+                    const int dst = has_rm ? int(slot->row_map[t]) : t;
                     const bool masked = (long(b) >= s_nv[r]);
-                    score[ulong(first + r) * ulong(score_stride) + ulong(b)] =
+                    score[ulong(dst) * ulong(score_stride) + ulong(b)] =
                         masked ? -INFINITY : (cTot[i] * inv_sqrt_d);
                 }
             }
@@ -1100,8 +1119,10 @@ kernel void q4_qsa_score_sfx_r256_16x64_kernel(constant QsaScoreSharedPfxR256Arg
                 const int d4 = idx4 & 31;
                 half4 qh = half4(0.0h);
                 if (r < s_rows) {
+                    const int t = first + r;
+                    const int dst = has_rm ? int(slot->row_map[t]) : t;
                     const float4 qv = *reinterpret_cast<device const float4*>(
-                        q_ptr + ulong(first + r) * q_row_stride + ulong(h) * 128ul + ulong(d4 * 4));
+                        q_ptr + ulong(dst) * q_row_stride + ulong(h) * 128ul + ulong(d4 * 4));
                     qh = half4(clamp(qv, float4(-kR256MppHalfMax), float4(kR256MppHalfMax)));
                 }
                 *reinterpret_cast<threadgroup half4*>(sQ + idx4 * 4) = qh;
@@ -1126,8 +1147,10 @@ kernel void q4_qsa_score_sfx_r256_16x64_kernel(constant QsaScoreSharedPfxR256Arg
                 const int  b   = b0 + int(ids[0]);
                 const int  r   = int(ids[1]);
                 if (r < s_rows && b < max_blocks) {
+                    const int t = first + r;
+                    const int dst = has_rm ? int(slot->row_map[t]) : t;
                     const bool masked = (long(b) >= s_nv[r]);
-                    score[ulong(first + r) * ulong(score_stride) + ulong(b)] =
+                    score[ulong(dst) * ulong(score_stride) + ulong(b)] =
                         masked ? -INFINITY : (cTot[i] * inv_sqrt_d);
                 }
             }
