@@ -505,7 +505,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 61;
+constexpr uint32_t kPolyEngineAbiRev = 62;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -4383,6 +4383,8 @@ protected:
 
     // Layer-split elastic KV, split adaptive swaps, and bounded pinned MTP row bounce (STRATA_POLY_SPLIT_ELASTIC=1).
     bool split_elastic_ = true;
+    /// Non-last split stage hint set in Engine::open() before load(): last stage may load an MTP draft block.
+    bool split_has_draft_ = false;
     size_t stage_pool_bytes_ = 0;
     float* h_mtp_bounce_ = nullptr;
     int h_mtp_bounce_rows_ = 0;
