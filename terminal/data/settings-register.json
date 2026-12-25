@@ -22464,7 +22464,7 @@
    "last_date": "2026-12-24",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Opt-in Apple10 (gpu_gen >= 17) small-N decode gate for rows 1..3 (0=off [default], 1=Dense SIMT-K8 strictly on TileQ8_0_K8 + GDN fused B.wo, 2=+moe_a10/router_a10/gr_a10 combine min rows 2, 3=+moe_a10/router_a10/gr_a10 combine min rows 1; fails closed to 0 on Apple9/M4). Default 3 on verified Apple10 >= 64 GiB (apple10-64g+) under STRATA_METAL_AUTOTUNE; 0 on other tiers. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "Opt-in Apple10 (gpu_gen >= 17) small-N decode gate for rows 1..3 (0=off [default], 1=Dense SIMT-K8 strictly on TileQ8_0_K8 + GDN fused B.wo, 2=+moe_a10/router_a10/gr_a10 combine min rows 2, 3=+moe_a10/router_a10/gr_a10 combine min rows 1; fails closed to 0 on Apple9/M4). Default 3 on verified Apple10 tiers (apple10-m5-16g, apple10-64g+, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE; 0 on other tiers. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -23546,7 +23546,7 @@
    "last_date": "2026-12-24",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Apple10 Metal 4 matmul2d dense decode and MoE decode suite (off by default; =1 enables on Apple10). Default ON on Metal verified Apple10 >= 64 GiB (apple10-64g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "Apple10 Metal 4 matmul2d dense decode and MoE decode suite (off by default; =1 enables on Apple10). Default ON on Metal verified Apple10 tiers (apple10-m5-16g, apple10-64g+, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -23607,7 +23607,7 @@
    "last_date": "2026-12-24",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Apple10 Metal 4 BF16 matmul2d decode path for PLE/indexer/dense projections (off by default; =1 enables with STRATA_METAL_DENSE_A10=1). Default ON on Metal verified Apple10 >= 64 GiB (apple10-64g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "Apple10 Metal 4 BF16 matmul2d decode path for PLE/indexer/dense projections (off by default; =1 enables with STRATA_METAL_DENSE_A10=1). Default ON on Metal verified Apple10 tiers (apple10-m5-16g, apple10-64g+, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -23800,7 +23800,7 @@
    "last_date": "2026-12-24",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Disables 2-way Split-K dispatch in dense_a10 under STRATA_METAL_DENSE_A10=1 (off by default; =1 disables SK=2). Default m17 (2) on verified Apple10 >= 64 GiB (apple10-64g+) under STRATA_METAL_AUTOTUNE; 0 on other tiers. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "Disables 2-way Split-K dispatch in dense_a10 under STRATA_METAL_DENSE_A10=1 (off by default; =1 disables SK=2). Default m17 (2) on verified Apple10 tiers (apple10-m5-16g, apple10-64g+, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE; 0 on other tiers. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -23833,7 +23833,7 @@
    "last_date": "2026-12-24",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Opt-in (=1, default OFF) 128-byte cache-line padding for dense_a10 Split-K arrival counters under STRATA_METAL_DENSE_A10=1. Default ON on Metal verified Apple10 >= 64 GiB (apple10-64g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "Opt-in (=1, default OFF) 128-byte cache-line padding for dense_a10 Split-K arrival counters under STRATA_METAL_DENSE_A10=1. Default ON on Metal verified Apple10 tiers (apple10-m5-16g, apple10-64g+, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -23866,7 +23866,7 @@
    "last_date": "2026-12-22",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Opt-in Apple10 Q6_K matmul2d v2 dense decode kernel under STRATA_METAL_DENSE_A10=1 (0=off [default], 1=nw4_pipe, 2=nw4_lopipe). Default 1 (nw4_pipe) on verified Apple10 >= 64 GiB (apple10-64g+) under STRATA_METAL_AUTOTUNE; 0 on other tiers. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "Opt-in Apple10 Q6_K matmul2d v2 dense decode kernel under STRATA_METAL_DENSE_A10=1 (0=off [default], 1=nw4_pipe, 2=nw4_lopipe). Default 1 (nw4_pipe) on verified Apple10 tiers (apple10-m5-16g, apple10-64g+, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE; 0 on other tiers. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -23998,7 +23998,7 @@
    "last_date": "2026-12-24",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Opt-in (=1, default OFF) hoisted Q8_0 loader for TN=32 dense_a10 kernels. Default ON on Metal verified Apple10 >= 64 GiB (apple10-64g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "Opt-in (=1, default OFF) hoisted Q8_0 loader for TN=32 dense_a10 kernels. Default ON on Metal verified Apple10 tiers (apple10-m5-16g, apple10-64g+, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -24313,7 +24313,7 @@
    "last_date": "2026-12-24",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Opt-in Metal 4 Row-INT8 Split-K dense prefill GEMM for narrow-N shapes (e.g. GDN/QSA projections) on Apple10; default OFF. Default ON on Metal verified Apple10 >= 64 GiB (apple10-64g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "Opt-in Metal 4 Row-INT8 Split-K dense prefill GEMM for narrow-N shapes (e.g. GDN/QSA projections) on Apple10; default OFF. Default ON on Metal verified Apple10 tiers (apple10-m5-16g, apple10-64g+, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -25468,7 +25468,7 @@
    "last_date": "2026-12-24",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Allow net-negative end_read() Metal expert-cache reclaim (returning >= max(25%, 256 MiB) of >= 512 MiB freed wired prompt buffers) when prefill triggers transient swap growth or brief CRITICAL pressure below the calm swap ceiling (0/1, off/on, false/true). Default ON on verified Apple9 M4 <= 24 GiB (apple9-m4-16g) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers (including apple9-m3-24g and apple10-64g+) and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "Allow net-negative end_read() Metal expert-cache reclaim (returning >= max(25%, 256 MiB) of >= 512 MiB freed wired prompt buffers) when prefill triggers transient swap growth or brief CRITICAL pressure below the calm swap ceiling (0/1, off/on, false/true). Default ON on verified Apple9 M4 <= 24 GiB (apple9-m4-16g) and verified Apple10 M5 16 GiB (apple10-m5-16g) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers (including apple9-m3-24g and apple10-64g+) and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -26178,7 +26178,7 @@
    "last_date": "2026-12-24",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Apple10 fused Gated Delta Net (GDN) decode and read-only verify kernels (off by default; =1 enables on Apple10). Default 2 on verified Apple10 >= 64 GiB (apple10-64g+) under STRATA_METAL_AUTOTUNE; 1 (when DENSE_A10 active) on other tiers. Set =0/1 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "Apple10 fused Gated Delta Net (GDN) decode and read-only verify kernels (off by default; =1 enables on Apple10). Default 2 on verified Apple10 tiers (apple10-m5-16g, apple10-64g+, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE; 1 (when DENSE_A10 active) on other tiers. Set =0/1 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -26211,7 +26211,7 @@
    "last_date": "2026-12-24",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Opt-in (=1, default OFF) 128B cacheline-padded per-head arrival counter for gdn_a10. Default ON on Metal verified Apple10 >= 64 GiB (apple10-64g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "Opt-in (=1, default OFF) 128B cacheline-padded per-head arrival counter for gdn_a10. Default ON on Metal verified Apple10 tiers (apple10-m5-16g, apple10-64g+, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -26376,7 +26376,7 @@
    "last_date": "2026-12-24",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Opt-in (=1, default OFF) vectorized P=8 float4/bfloat4 fast_math GDN commit v2 kernel. Default ON on Metal verified Apple10 >= 64 GiB (apple10-64g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "Opt-in (=1, default OFF) vectorized P=8 float4/bfloat4 fast_math GDN commit v2 kernel. Default ON on Metal verified Apple10 tiers (apple10-m5-16g, apple10-64g+, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -26635,7 +26635,7 @@
    "last_date": "2026-12-24",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Opt-in direct FP16 output mode for Apple10 GDN Prefill WY V2/V3; default OFF. Default ON on Metal verified Apple10 >= 64 GiB (apple10-64g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "Opt-in direct FP16 output mode for Apple10 GDN Prefill WY V2/V3; default OFF. Default ON on Metal verified Apple10 tiers (apple10-m5-16g, apple10-64g+, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -26734,7 +26734,7 @@
    "last_date": "2026-12-24",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Opt-in Apple10 GDN Prefill WY V3 (v_tile=16, 4-barrier TGSM-persistent FP32 state); default OFF. Default ON on Metal verified Apple10 >= 64 GiB (apple10-64g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "Opt-in Apple10 GDN Prefill WY V3 (v_tile=16, 4-barrier TGSM-persistent FP32 state); default OFF. Default ON on Metal verified Apple10 tiers (apple10-m5-16g, apple10-64g+, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -27561,7 +27561,7 @@
    "last_date": "2026-12-24",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Opt-in Apple10 INT8 Gated-Residual (GR) prefill V1 up_gate_mean kernel and dual-INT8 4-stream norm; default OFF. Default ON on Metal verified Apple10 >= 64 GiB (apple10-64g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "Opt-in Apple10 INT8 Gated-Residual (GR) prefill V1 up_gate_mean kernel and dual-INT8 4-stream norm; default OFF. Default ON on Metal verified Apple10 tiers (apple10-m5-16g, apple10-64g+, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -27594,7 +27594,7 @@
    "last_date": "2026-12-24",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Opt-in Apple10 INT8 Gated-Residual (GR) prefill V2 (4-SG 64x64x256 TGSM-staged up_gate_mean); default OFF. Default ON on Metal verified Apple10 >= 64 GiB (apple10-64g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "Opt-in Apple10 INT8 Gated-Residual (GR) prefill V2 (4-SG 64x64x256 TGSM-staged up_gate_mean); default OFF. Default ON on Metal verified Apple10 tiers (apple10-m5-16g, apple10-64g+, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -28307,7 +28307,7 @@
    "last_date": "2026-12-24",
    "status": "rollback",
    "owner": "poly/metal",
-   "note": "Compact row-interleaved [K_row, V_row] layout + 16 KiB VM-page gap coalescing for Metal file-backed cold KV in engine/src/poly/qwen4.cpp:442 (unset/empty (auto): ON on verified Apple9 tiers [apple9-m4-16g, apple9-m3-24g] when STRATA_METAL_AUTOTUNE!=0, OFF on Apple10 and unmeasured tiers; =0 forces legacy planar layout + contiguous-only runs; =1 forces interleaved layout + gap coalescing).",
+   "note": "Compact row-interleaved [K_row, V_row] layout + 16 KiB VM-page gap coalescing for Metal file-backed cold KV in engine/src/poly/qwen4.cpp:442 (unset/empty (auto): ON on verified Apple9 tiers [apple9-m4-16g, apple9-m3-24g] and verified Apple10 M5 16 GiB [apple10-m5-16g] when STRATA_METAL_AUTOTUNE!=0, OFF on other Apple10 and unmeasured tiers; =0 forces legacy planar layout + contiguous-only runs; =1 forces interleaved layout + gap coalescing).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -28340,7 +28340,7 @@
    "last_date": "2026-12-24",
    "status": "rollback",
    "owner": "poly/metal",
-   "note": "Condvar-parked I/O worker count (1..64) for Metal file-backed cold-KV preads in Qwen4::hk_attend() (0 = legacy workers_ path; 1 = serial; 2..64 = dedicated KvColdIoPool). Default 24 on verified Apple9 M4 <= 24 GiB (apple9-m4-16g) under STRATA_METAL_AUTOTUNE; 0 on other Metal tiers (including apple9-m3-24g and apple10-64g+) and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "Condvar-parked I/O worker count (1..64) for Metal file-backed cold-KV preads in Qwen4::hk_attend() (0 = legacy workers_ path; 1 = serial; 2..64 = dedicated KvColdIoPool). Default 24 on verified Apple9 M4 <= 24 GiB (apple9-m4-16g) and verified Apple10 M5 16 GiB (apple10-m5-16g) under STRATA_METAL_AUTOTUNE; 0 on other Metal tiers (including apple9-m3-24g and apple10-64g+) and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -28827,7 +28827,7 @@
    "last_date": "2026-12-21",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Cap Metal Engine::read() host residual buffer in MiB: auto scales as total_ram / 32 on Apple10 (64+ GiB stays 2048 MiB) and total_ram / 64 on Apple9 and older (128+ GiB stays 2048 MiB), clamped to 64..2048 MiB; 0 rolls back to full 2048 MiB; explicit integer in 64..2048.",
+   "note": "Cap Metal Engine::read() host residual buffer in MiB: auto scales as total_ram / 32 on Apple10 (64+ GiB stays 2048 MiB) and total_ram / 64 on Apple9 and older (128+ GiB stays 2048 MiB) as well as verified Apple10 M5 16 GiB (apple10-m5-16g) under STRATA_METAL_AUTOTUNE (256 MiB on 16 GiB; STRATA_METAL_AUTOTUNE=0 rolls back to total_ram / 32), clamped to 64..2048 MiB; 0 rolls back to full 2048 MiB; explicit integer in 64..2048.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -28963,9 +28963,9 @@
    "since": null,
    "last_commit": "",
    "last_date": "",
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "metal/poly",
-   "note": "Proportional Metal deferred MoE MMQ/mqx allocation buckets ({128, 256, 512, rows_}) instead of materializing full prompt-batch rows_ on short prompts, with safe in-prompt regrow on larger batches. Default OFF on all Metal tiers; set =1 to opt in, =0 to force off.",
+   "note": "Proportional Metal deferred MoE MMQ/mqx allocation buckets ({128, 256, 512, rows_}) instead of materializing full prompt-batch rows_ on short prompts, with safe in-prompt regrow on larger batches. Default ON on verified Apple10 M5 16 GiB (apple10-m5-16g) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back; =1 to opt in on other tiers.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -30454,7 +30454,7 @@
    "last_date": "2026-12-25",
    "status": "rollback",
    "owner": "poly/metal",
-   "note": "Metal partial-cache auto-window cap when --window is omitted and STRATA_AUTO_WINDOW is enabled (0/<2 = legacy cap 2; 2..8 = cap up to kPartialWindowMax, clamped to 4 on Apple9 partial-cache). Default 3 on verified Apple9 M4 <= 24 GiB (apple9-m4-16g) under STRATA_METAL_AUTOTUNE; 0 (legacy cap 2) on other Metal tiers (including apple9-m3-24g and apple10-64g+) and non-Metal backends. Set =0 (or =2) or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "Metal partial-cache auto-window cap when --window is omitted and STRATA_AUTO_WINDOW is enabled (0/<2 = legacy cap 2; 2..8 = cap up to kPartialWindowMax, clamped to 4 on low-RAM Metal partial-cache: Apple9 and apple10-m5-16g under STRATA_METAL_AUTOTUNE). Default 3 on verified Apple9 M4 <= 24 GiB (apple9-m4-16g) and verified Apple10 M5 16 GiB (apple10-m5-16g) under STRATA_METAL_AUTOTUNE; 0 (legacy cap 2) on other Metal tiers (including apple9-m3-24g and apple10-64g+) and non-Metal backends. Set =0 (or =2) or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -30859,7 +30859,7 @@
    "last_date": "2026-12-24",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Opt-in master switch enabling Apple10 prefill optimizations (Dense/GR/GDN sub-paths and 2048 writing chunk auto); default OFF. Default ON on Metal verified Apple10 >= 64 GiB (apple10-64g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "Opt-in master switch enabling Apple10 prefill optimizations (Dense/GR/GDN sub-paths and 2048 writing chunk auto); default OFF. Default ON on Metal verified Apple10 tiers (apple10-m5-16g, apple10-64g+, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -31724,7 +31724,7 @@
    "last_date": "2026-12-24",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Opt-in Apple10 0-TGSM 0-barrier QSA decode attention for Q8_0, FP16, and NVFP4-G16 KV caches (default OFF =0; =1 enables on Apple10 when Metal optimization is enabled). Default ON on Metal verified Apple10 >= 64 GiB (apple10-64g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "Opt-in Apple10 0-TGSM 0-barrier QSA decode attention for Q8_0, FP16, and NVFP4-G16 KV caches (default OFF =0; =1 enables on Apple10 when Metal optimization is enabled). Default ON on Metal verified Apple10 tiers (apple10-64g+, apple10-ultra-96g+, and apple10-m5-16g guarded to rows <= 16 decode slices unless set explicitly) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -31757,7 +31757,7 @@
    "last_date": "2026-12-24",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Opt-in fast::exp2 online softmax variant for Q8_0 and NVFP4-G16 QSA decode kernels (default OFF =0; requires STRATA_METAL_QSA_A10_FAST=1). Default ON on Metal verified Apple10 >= 64 GiB (apple10-64g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "Opt-in fast::exp2 online softmax variant for Q8_0 and NVFP4-G16 QSA decode kernels (default OFF =0; requires STRATA_METAL_QSA_A10_FAST=1). Default ON on Metal verified Apple10 tiers (apple10-m5-16g, apple10-64g+, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -31790,7 +31790,7 @@
    "last_date": "2026-12-24",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Opt-in 8-warp FP32 merge and higher adaptive split counts for Apple10 QSA decode attention (default OFF =0; requires STRATA_METAL_QSA_A10_FAST=1). Default ON on Metal verified Apple10 >= 64 GiB (apple10-64g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "Opt-in 8-warp FP32 merge and higher adaptive split counts for Apple10 QSA decode attention (default OFF =0; requires STRATA_METAL_QSA_A10_FAST=1). Default ON on Metal verified Apple10 tiers (apple10-m5-16g, apple10-64g+, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -32011,7 +32011,7 @@
    "last_date": "2026-12-24",
    "status": "rollback",
    "owner": "poly/metal",
-   "note": "Metal file-backed cold-KV QSA decode overlap: submits Q/K/V projection, RoPE, and hot-ring store on GPU immediately after q4_hk_probe_claim() to run concurrently with CPU cold-KV preads. Default ON on verified Apple9 M4 <= 24 GiB (apple9-m4-16g) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers (including apple9-m3-24g and apple10-64g+) and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "Metal file-backed cold-KV QSA decode overlap: submits Q/K/V projection, RoPE, and hot-ring store on GPU immediately after q4_hk_probe_claim() to run concurrently with CPU cold-KV preads. Default ON on verified Apple9 M4 <= 24 GiB (apple9-m4-16g) and verified Apple10 M5 16 GiB (apple10-m5-16g) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers (including apple9-m3-24g and apple10-64g+) and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -32176,7 +32176,7 @@
    "last_date": "2026-12-24",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Opt-in Metal 4 QSA Prefill V3 batched attention for FP16/Q8_0/NVFP4 KV caches (rows > 16); default OFF. Default ON on Metal verified Apple10 >= 64 GiB (apple10-64g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "Opt-in Metal 4 QSA Prefill V3 batched attention for FP16/Q8_0/NVFP4 KV caches (rows > 16); default OFF. Default ON on Metal verified Apple10 tiers (apple10-m5-16g, apple10-64g+, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -32209,7 +32209,7 @@
    "last_date": "2026-12-24",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Opt-in ring-free Q8_0/NVFP4 fast variant of QSA Prefill V3 when ring == 0; default OFF. Default ON on Metal verified Apple10 >= 64 GiB (apple10-64g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "Opt-in ring-free Q8_0/NVFP4 fast variant of QSA Prefill V3 when ring == 0; default OFF. Default ON on Metal verified Apple10 tiers (apple10-m5-16g, apple10-64g+, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -32308,7 +32308,7 @@
    "last_date": "2026-12-24",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Opt-in Metal 4 64x64 monotonic-uint16 QSA indexer score + uint16 top-K prefill path (compatible with FP16/Q8_0/NVFP4 KV); default OFF. Default ON on Metal verified Apple10 >= 64 GiB (apple10-64g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "Opt-in Metal 4 64x64 monotonic-uint16 QSA indexer score + uint16 top-K prefill path (compatible with FP16/Q8_0/NVFP4 KV); default OFF. Default ON on Metal verified Apple10 tiers (apple10-m5-16g, apple10-64g+, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -32341,7 +32341,7 @@
    "last_date": "2026-12-24",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Opt-in QSA Score V4 64x64 uint16 indexer kernel variant (used when STRATA_METAL_QSA_SCORE_V3=1); default OFF. Default ON on Metal verified Apple10 >= 64 GiB (apple10-64g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "Opt-in QSA Score V4 64x64 uint16 indexer kernel variant (used when STRATA_METAL_QSA_SCORE_V3=1); default OFF. Default ON on Metal verified Apple10 tiers (apple10-m5-16g, apple10-64g+, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -32407,7 +32407,7 @@
    "last_date": "2026-12-25",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Cross-chip parallel QSA decode top-K on Metal (1-dispatch bitset for 4097..16384 blocks and 2-stage histogram+select for >16384 blocks with pre-capture scratch prewarm). Default ON on Metal verified Apple9 tiers (apple9-m4-16g, apple9-m3-24g) and verified Apple10 >= 64 GiB (apple10-64g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "Cross-chip parallel QSA decode top-K on Metal (1-dispatch bitset for 4097..16384 blocks and 2-stage histogram+select for >16384 blocks with pre-capture scratch prewarm). Default ON on Metal verified Apple9 tiers (apple9-m4-16g, apple9-m3-24g) and verified Apple10 tiers (apple10-m5-16g, apple10-64g+, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -32440,7 +32440,7 @@
    "last_date": "2026-12-23",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Release uncaptured QsaMppStore scratch buffers at end_read() on Metal. Default ON on verified Apple9 tiers (apple9-m4-16g, apple9-m3-24g) and verified Apple10 >= 64 GiB (apple10-64g+) under STRATA_METAL_AUTOTUNE; OFF on other tiers. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back; =1 forces.",
+   "note": "Release uncaptured QsaMppStore scratch buffers at end_read() on Metal. Default ON on verified Apple9 tiers (apple9-m4-16g, apple9-m3-24g) and verified Apple10 tiers (apple10-m5-16g, apple10-64g+, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE; OFF on other tiers. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back; =1 forces.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -33174,7 +33174,7 @@
    "last_date": "2026-12-25",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Deferred allocation and end_read() release of Metal MoE MMQ scratch buffers (including mqx_ when Apple10 moe_mpp_a10 is inactive); preserves zero-alloc of MoE MMQ on Apple10 with moe_mpp_a10. Default ON on verified Apple9 tiers (apple9-m4-16g, apple9-m3-24g) and verified Apple10 >= 64 GiB (apple10-64g+) under STRATA_METAL_AUTOTUNE; OFF on other tiers. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back; =1 forces.",
+   "note": "Deferred allocation and end_read() release of Metal MoE MMQ scratch buffers (including mqx_ when Apple10 moe_mpp_a10 is inactive); preserves zero-alloc of MoE MMQ on Apple10 with moe_mpp_a10. Default ON on verified Apple9 tiers (apple9-m4-16g, apple9-m3-24g) and verified Apple10 tiers (apple10-m5-16g, apple10-64g+, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE; OFF on other tiers. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back; =1 forces.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -33712,7 +33712,7 @@
    "last_date": "2026-12-25",
    "status": "rollback",
    "owner": "poly/metal",
-   "note": "1: lifts only the low-worker (< 12) non-deferred step() gate in Metal Engine::bell_on(n) while keeping metal_bell_cache_ok() and graph-recording or direct-doorbell guards intact (engine/src/poly/engine.cpp). Default ON on verified Apple9 M4 <= 24 GiB (apple9-m4-16g) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers (including apple9-m3-24g and apple10-64g+) and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "1: lifts only the low-worker (< 12) non-deferred step() gate in Metal Engine::bell_on(n) while keeping metal_bell_cache_ok() and graph-recording or direct-doorbell guards intact (engine/src/poly/engine.cpp). Default ON on verified Apple9 M4 <= 24 GiB (apple9-m4-16g) and verified Apple10 M5 16 GiB (apple10-m5-16g) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers (including apple9-m3-24g and apple10-64g+) and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -33961,7 +33961,7 @@
    "last_date": "2026-12-25",
    "status": "rollback",
    "owner": "poly/metal",
-   "note": "Metal partial-cache streaming warmup round cap for Guesses::end() (0 = legacy swap-delta check; 1..64 = treat only the first N decode steps per request as warmup when experts are partially cached). Default 4 on verified Apple9 M4 <= 24 GiB (apple9-m4-16g) under STRATA_METAL_AUTOTUNE; 0 on other Metal tiers (including apple9-m3-24g and apple10-64g+) and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "Metal partial-cache streaming warmup round cap for Guesses::end() (0 = legacy swap-delta check; 1..64 = treat only the first N decode steps per request as warmup when experts are partially cached). Default 4 on verified Apple9 M4 <= 24 GiB (apple9-m4-16g) and verified Apple10 M5 16 GiB (apple10-m5-16g) under STRATA_METAL_AUTOTUNE; 0 on other Metal tiers (including apple9-m3-24g and apple10-64g+) and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -50207,7 +50207,7 @@
    "last_date": "2026-12-22",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "DFlash2 drafter Q4_0 codebook quantization override for lower VRAM. Default ON on CUDA, HIP, SYCL, and Metal verified Apple9 M4 <= 24 GiB (apple9-m4-16g) under STRATA_METAL_AUTOTUNE; OFF (BF16) on other Metal tiers (including apple9-m3-24g and apple10-64g+). Set =0 (or STRATA_METAL_AUTOTUNE=0 on Metal) to roll back.",
+   "note": "DFlash2 drafter Q4_0 codebook quantization override for lower VRAM. Default ON on CUDA, HIP, SYCL, and Metal verified Apple9 M4 <= 24 GiB (apple9-m4-16g) and Apple10 M5 16 GiB (apple10-m5-16g) under STRATA_METAL_AUTOTUNE; OFF (BF16) on other Metal tiers (including apple9-m3-24g and apple10-64g+). Set =0 (or STRATA_METAL_AUTOTUNE=0 on Metal) to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -50893,7 +50893,7 @@
    "last_date": "2026-12-22",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "DFlash2 drafter weight quantization override (bf16/q8_0/q4_0). Default q4_0 on CUDA, HIP, SYCL, and Metal verified Apple9 M4 <= 24 GiB (apple9-m4-16g) under STRATA_METAL_AUTOTUNE; default q8_0 on other Metal tiers (including apple9-m3-24g and apple10-64g+). Set =q8_0 or =bf16 (or STRATA_METAL_AUTOTUNE=0 on Metal) to roll back.",
+   "note": "DFlash2 drafter weight quantization override (bf16/q8_0/q4_0). Default q4_0 on CUDA, HIP, SYCL, and Metal verified Apple9 M4 <= 24 GiB (apple9-m4-16g) and Apple10 M5 16 GiB (apple10-m5-16g) under STRATA_METAL_AUTOTUNE; default q8_0 on other Metal tiers (including apple9-m3-24g and apple10-64g+). Set =q8_0 or =bf16 (or STRATA_METAL_AUTOTUNE=0 on Metal) to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -55389,7 +55389,7 @@
    "last_date": "2026-12-22",
    "status": "rollback",
    "owner": "poly-engine",
-   "note": "Default OFF (0); set =1 to capture a radix prefix tail mark on shared-prefix admission for higher prefix reuse. Default ON on Metal verified Apple9 M4 <= 24 GiB (apple9-m4-16g) and verified Apple10 >= 64 GiB (apple10-64g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers (including apple9-m3-24g) and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "Default OFF (0); set =1 to capture a radix prefix tail mark on shared-prefix admission for higher prefix reuse. Default ON on Metal verified Apple9 M4 <= 24 GiB (apple9-m4-16g) and verified Apple10 tiers (apple10-m5-16g, apple10-64g+, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers (including apple9-m3-24g) and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },

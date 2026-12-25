@@ -2356,6 +2356,16 @@ void q4_qsa_topk(const float* score, int score_stride, int32_t* sel_ids, int sel
     run(kname, a, stream, {uint32_t(rows), 1, 1}, 256, {a.p, 4, true, nullptr, modes, sizes});
 }
 
+static bool qsa_a10_fast_allowed_for_rows(int rows) noexcept {
+    // On 8c Apple10 <= 18 GiB (apple10-m5-16g), rows=17..32 prefill slices hit n_splits=1
+    // in the decode-oriented qsa_a10_attend kernel (-27.6% 64K PP); keep <= 16 for decode
+    // unless STRATA_METAL_AUTOTUNE=0 or STRATA_METAL_QSA_A10_FAST is set explicitly.
+    if (rows <= 16) return true;
+    if (!metal_detail::metal_autotune_enabled()) return true;
+    if (!metal_detail::is_apple10_m5_16g_tier(metal_detail::hw_topo())) return true;
+    return metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_A10_FAST") >= 0;
+}
+
 void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
                    const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                    float* out, float* part_buf, size_t part_floats,
@@ -2369,7 +2379,7 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
     const bool has_pfx = (is_q8 && pfx != nullptr && pfx->pfx_len > 0);
     if (has_pfx && (!pfx->k.codes || !pfx->k.scales || !pfx->v.codes || !pfx->v.scales))
         throw std::invalid_argument("q4_qsa_attend: null pfx Q8 plane with pfx_len > 0");
-    if (!has_pfx && metal_qsa_a10_fast_enabled()) {
+    if (!has_pfx && metal_qsa_a10_fast_enabled() && qsa_a10_fast_allowed_for_rows(rows)) {
         if (q4_qsa_a10_attend(q, keys, vals, kq8, vq8, sel_ids, sel_cap, sel_count,
                               nullptr, nullptr, out, nullptr, part_buf, part_floats,
                               dim, n_head, n_kv, rows, scale, ring, stream)) {
@@ -2786,7 +2796,9 @@ void q4_qsa_attend_nvfp4(const float* q, const uint8_t* k_nvfp4, const uint8_t* 
         throw std::invalid_argument("q4_qsa_attend_nvfp4: null NVFP4 pools");
     }
 
-    if (!has_cow && (metal_qsa_a10_fast_enabled() || (rows <= 16 && metal_qsa_nvfp4_fast_enabled())) &&
+    if (!has_cow &&
+        ((metal_qsa_a10_fast_enabled() && qsa_a10_fast_allowed_for_rows(rows)) ||
+         (rows <= 16 && metal_qsa_nvfp4_fast_enabled())) &&
         q4_qsa_a10_attend_nvfp4_try(q, k_nvfp4, v_nvfp4, sel_ids, sel_cap, sel_count,
                                     nullptr, nullptr, out, nullptr, part_buf, part_floats,
                                     dim, n_head, n_kv, rows, scale, ring, stream)) {
@@ -2989,7 +3001,8 @@ bool q4_qsa_attend_nvfp4_is_single_dispatch(int dim, int n_head, int n_kv, int r
     if (n_kv <= 0 || n_head <= 0 || (n_head % n_kv) != 0) return false;
     const int G = n_head / n_kv;
     if (dim <= 0 || dim > 256 || (dim % kKvNvfp4Group) != 0 || G < 1 || G > 16) return false;
-    if (!has_cow && rows <= 32 && dim == 256 && metal_qsa_a10_fast_enabled()) return false;
+    if (!has_cow && rows <= 32 && dim == 256 && metal_qsa_a10_fast_enabled() &&
+        qsa_a10_fast_allowed_for_rows(rows)) return false;
     if (!has_cow || qsa_v3_cow_enabled()) {
         const bool v3_active = (dim == 256 && G <= 8 && gpu::metal::optimize() &&
                                 g_qsa_nvfp4_tc.load(std::memory_order_relaxed) && qsa_mpp_enabled() &&
