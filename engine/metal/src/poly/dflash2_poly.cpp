@@ -6452,6 +6452,7 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
     if (impl_->wquant == WeightQuant::kQ8_0 && df2_a10_enabled_impl()) {
         (void) metal_df2_large_m_enabled();
     }
+    (void) impl_->can_attn_mpp_f16();
     impl_->graph_ctx_mpp = (impl_->wquant == WeightQuant::kQ8_0 && df2_ctx_mpp_enabled_impl()) ? 1 : 0;
     impl_->loaded = true;
     return true;

@@ -1825,10 +1825,13 @@ void warm_dense_a10_pipelines() {
             }
         }
     }
-    if (metal_dense_a10_widem_enabled() && dense_a10_fast_math_flag_on_impl()) {
-        const auto& src = metal_detail::dense_a10_source();
-        std::string err;
-        strata::poly::metal_detail::pipeline(kLibName, src.c_str(), kCoopPipeKernel, err, /*fast_math=*/true);
+    if (metal_dense_a10_widem_enabled()) {
+        (void) dense_a10_widem_ready();
+        if (dense_a10_fast_math_flag_on_impl()) {
+            const auto& src = metal_detail::dense_a10_source();
+            std::string err;
+            strata::poly::metal_detail::pipeline(kLibName, src.c_str(), kCoopPipeKernel, err, /*fast_math=*/true);
+        }
     }
 }
 

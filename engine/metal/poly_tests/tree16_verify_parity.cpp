@@ -1371,6 +1371,11 @@ int test_df2_select_tree16_depth_adaptive(g::Stream s) {
 }
 
 int test_tree16_3bucket_pruning() {
+    struct AdaptModeGuard {
+        AdaptModeGuard() { p::Guesses::set_tree16_adapt_override_for_test(1); }
+        ~AdaptModeGuard() { p::Guesses::set_tree16_adapt_override_for_test(-1); }
+    } adapt_guard;
+
     int bad = 0;
 
     // Build a 12-node branching tree in DFS order:

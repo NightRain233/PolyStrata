@@ -597,45 +597,58 @@ public:
         }
     }
 
-    /// Test-only runtime override for tree16_adapt_enabled(): -1 = env, 0 = off, 1 = on.
+    /// Test-only runtime override for tree16_adapt_mode(): -1 = env, 0 = off, 1 = legacy {4,8,12}, 2 = v2 {4,6,8,12}.
     static void set_tree16_adapt_override_for_test(int mode) noexcept { tree16_adapt_override_() = mode; }
 
-    /// Opt-in Apple10 Metal depth-adaptive Tree16 selector + 3-bucket {4, 8, 12} controller (default OFF).
-    static bool tree16_adapt_enabled() noexcept {
+    /// Opt-in Apple10 Metal adaptive Tree16 mode (default 0 / OFF):
+    ///   0: off (fixed bucket verify)
+    ///   1: legacy depth-adaptive shape (6/3/2, off_spine=0.75, decay=0.90) + 3-bucket {4, 8, 12}
+    ///   2: calibrated v2 uniform-width + 4-bucket {4, 6, 8, 12}
+    static int tree16_adapt_mode() noexcept {
         const int ov = tree16_adapt_override_();
-        if (ov >= 0) return ov != 0;
+        if (ov >= 0) return (ov == 2) ? 2 : ((ov == 1) ? 1 : 0);
 #if defined(STRATA_GPU_METAL)
-        static const bool on = [] {
+        static const int mode = [] {
             const char* v = std::getenv("STRATA_METAL_TREE16_ADAPT");
-            return v != nullptr && v[0] == '1';
+            if (!v || !*v) return 0;
+            if (std::strcmp(v, "2") == 0) return 2;
+            if (std::strcmp(v, "1") == 0) return 1;
+            return 0;
         }();
-        return on;
+        return mode;
 #else
-        return false;
+        return 0;
 #endif
     }
 
-    /// Estimated round time (verify+draft+keep, ms) for fixed Tree16 ICB buckets b in {4, 8, 12}.
-    /// Unmeasured buckets scale smoothly from any measured bucket via prior ratios (1.00 : 1.09 : 1.18)
+    static bool tree16_adapt_enabled() noexcept { return tree16_adapt_mode() > 0; }
+
+    /// Estimated round time (verify+draft+keep, ms) for fixed Tree16 ICB buckets b in {4, 6, 8, 12}.
+    /// Unmeasured buckets scale smoothly from the nearest measured bucket via mode-specific prior ratios
+    /// (v1: 1.00 : 1.09 : 1.18 on {4,8,12}; v2: 1.00 : 1.08 : 1.16 : 1.26 on {4,6,8,12})
     /// so cold-start rounds never thrash or probe bogus bucket sizes.
     double tree16_bucket_ms(int b) const noexcept {
+        const bool v2 = (tree16_adapt_mode() == 2);
+        const double* prior_ms = v2 ? kTree16PriorMsV2 : kTree16PriorMsV1;
+        const double* prior_ratio = v2 ? kTree16PriorRatioV2 : kTree16PriorRatioV1;
         const int idx = tree16_adapt_bucket_idx_(b);
-        if (idx < 0) return kTree16PriorMs[1];
+        if (idx < 0) return prior_ms[2];
         if (t16_measured_[idx]) return t16_ms_[idx];
         int anchor = -1;
         int best_dist = 99;
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < 4; ++i) {
+            if (!v2 && i == 1) continue;
             if (!t16_measured_[i]) continue;
-            const int d = std::abs(i - idx);
+            const int d = std::abs(kTree16BucketN[i] - kTree16BucketN[idx]);
             if (d < best_dist) {
                 best_dist = d;
                 anchor = i;
             }
         }
         if (anchor >= 0) {
-            return t16_ms_[anchor] * (kTree16PriorRatio[idx] / kTree16PriorRatio[anchor]);
+            return t16_ms_[anchor] * (prior_ratio[idx] / prior_ratio[anchor]);
         }
-        return kTree16PriorMs[idx];
+        return prior_ms[idx];
     }
 
     int tree16_bucket_seen(int b) const noexcept {
@@ -648,7 +661,7 @@ public:
         return idx >= 0 && t16_measured_[idx];
     }
 
-    /// Observe actual round time for a Tree16 fixed bucket b in {4, 8, 12}.
+    /// Observe actual round time for a Tree16 fixed bucket b in {4, 6, 8, 12}.
     /// Ignores ICB-capture (`recorded`), cold-swap (`warmup`), each bucket's very first observation
     /// (`t16_seen_[idx] == 0`), and transient `> 2x` latency spikes so cold captures never pollute the EMA.
     void observe_tree16_bucket(int b, double round_ms, bool recorded, bool warmup) noexcept {
@@ -745,10 +758,13 @@ public:
     }
 
 private:
-    static constexpr double kTree16PriorMs[3] = {13.8, 15.0, 16.3};
-    static constexpr double kTree16PriorRatio[3] = {1.00, 1.09, 1.18};
+    static constexpr int kTree16BucketN[4] = {4, 6, 8, 12};
+    static constexpr double kTree16PriorMsV1[4] = {13.8, 14.4, 15.0, 16.3};
+    static constexpr double kTree16PriorRatioV1[4] = {1.00, 1.045, 1.09, 1.18};
+    static constexpr double kTree16PriorMsV2[4] = {13.0, 14.0, 15.1, 16.4};
+    static constexpr double kTree16PriorRatioV2[4] = {1.00, 1.08, 1.16, 1.26};
     static int tree16_adapt_bucket_idx_(int b) noexcept {
-        return (b == 4) ? 0 : ((b == 8) ? 1 : ((b == 12) ? 2 : -1));
+        return (b == 4) ? 0 : ((b == 6) ? 1 : ((b == 8) ? 2 : ((b == 12) ? 3 : -1)));
     }
     static int& tree16_adapt_override_() noexcept {
         static int mode = -1;
@@ -823,17 +839,18 @@ private:
     double round_ask_ms_ = 0.0;
     double one_ = 1.0, more_ = kUnmeasured, sure_ = 1.0, tokens_ = 1.0;
     double default_min_slope_ = 0.16;
-    // online fixed-bucket {4, 8, 12} round-time EMA for opt-in STRATA_METAL_TREE16_ADAPT=1
-    double t16_ms_[3] = {kTree16PriorMs[0], kTree16PriorMs[1], kTree16PriorMs[2]};
-    int t16_seen_[3] = {};
-    int t16_high_streak_[3] = {};
-    bool t16_measured_[3] = {};
+    // online fixed-bucket {4, 6, 8, 12} round-time EMA for opt-in STRATA_METAL_TREE16_ADAPT=1/2
+    double t16_ms_[4] = {kTree16PriorMsV1[0], kTree16PriorMsV1[1], kTree16PriorMsV1[2], kTree16PriorMsV1[3]};
+    int t16_seen_[4] = {};
+    int t16_high_streak_[4] = {};
+    bool t16_measured_[4] = {};
 };
 
-/// Select the highest expected-tokens/ms fixed Tree16 ICB bucket B in {4, 8, 12} (<= bt16.n and <= max_allowed)
-/// by greedily growing nested best-first connected subtrees rooted at node 0.
+/// Select the highest expected-tokens/ms fixed Tree16 ICB bucket B in {4, 8, 12} (mode != 2) or
+/// {4, 6, 8, 12} (mode == 2) (<= bt16.n and <= max_allowed) by greedily growing nested best-first
+/// connected subtrees rooted at node 0.
 /// Writes the chosen node indices (in `bt16` DFS numbering) into `sel_order_out[0..B-1]` if non-null.
-/// Never emits unbucketed sizes (5, 6, 7, 9, 10, 11, 13..15) when `bt16.n >= 4 && max_allowed >= 4`.
+/// Never emits unbucketed sizes when `bt16.n >= 4 && max_allowed >= 4`.
 /// Falls back to `bt16.n` if `bt16.n < 4 && bt16.n <= max_allowed`, else `0`.
 inline int choose_tree16_bucket(const PolyTreeSpec16& bt16, const float* bt_prob, int max_allowed,
                                 const Guesses& guesses, int* sel_order_out = nullptr) noexcept {
@@ -879,12 +896,14 @@ inline int choose_tree16_bucket(const PolyTreeSpec16& bt16, const float* bt_prob
         built = sz;
     }
 
+    const bool v2 = (Guesses::tree16_adapt_mode() == 2);
     const bool has4 = (4 <= built && 4 <= max_allowed);
+    const bool has6 = v2 && (6 <= built && 6 <= max_allowed);
     const bool has8 = (8 <= built && 8 <= max_allowed);
     const bool has12 = (12 <= built && 12 <= max_allowed);
     int best_B = 0;
     if (!has8) {
-        best_B = has4 ? 4 : 0;
+        best_B = has6 ? 6 : (has4 ? 4 : 0);
     } else {
         // Anchor cold start smoothly on B=8 and require a clear margin before triggering an unmeasured bucket capture.
         const double r8 = exp_at[8] / std::max(1e-6, guesses.tree16_bucket_ms(8));
@@ -896,6 +915,14 @@ inline int choose_tree16_bucket(const PolyTreeSpec16& bt16, const float* bt_prob
             if (r12 > m12 * r8) {
                 best_B = 12;
                 best_rate = r12;
+            }
+        }
+        if (has6 && guesses.tree16_bucket_seen(8) >= 1) {
+            const double r6 = exp_at[6] / std::max(1e-6, guesses.tree16_bucket_ms(6));
+            const double m6 = guesses.tree16_bucket_measured(6) ? 1.01 : 1.04;
+            if (r6 > m6 * r8 && r6 > best_rate) {
+                best_B = 6;
+                best_rate = r6;
             }
         }
         if (has4 && guesses.tree16_bucket_seen(8) >= 1) {
@@ -914,8 +941,9 @@ inline int choose_tree16_bucket(const PolyTreeSpec16& bt16, const float* bt_prob
     return best_B;
 }
 
-/// Select the optimal fixed bucket B in {4, 8, 12} (<= min(bt16.n, max_allowed)) and, when B < bt16.n,
-/// rebuild a canonical DFS PolyTreeSpec16 into `pruned_out` with remapped draft tokens/probs in `out_d`/`out_dp`.
+/// Select the optimal fixed bucket B in {4, 8, 12} (mode != 2) or {4, 6, 8, 12} (mode == 2)
+/// (<= min(bt16.n, max_allowed)) and, when B < bt16.n, rebuild a canonical DFS PolyTreeSpec16 into `pruned_out`
+/// with remapped draft tokens/probs in `out_d`/`out_dp`.
 /// Returns `&bt16` when B == bt16.n, `&pruned_out` when pruned, or `nullptr` if no valid bucket fits.
 inline const PolyTreeSpec16* select_and_prune_tree16_bucket(
     const PolyTreeSpec16& bt16, const int32_t* bt_tok, const float* bt_prob, int max_allowed,
@@ -924,7 +952,9 @@ inline const PolyTreeSpec16* select_and_prune_tree16_bucket(
     if (tn < 4 || max_allowed < 4 || !bt_tok || !bt_prob || !out_d || !out_dp) return nullptr;
     int sel_order[PolyTreeSpec16::kMaxN] = {};
     const int best_B = choose_tree16_bucket(bt16, bt_prob, max_allowed, guesses, sel_order);
-    if ((best_B != 4 && best_B != 8 && best_B != 12) || best_B > tn || best_B > max_allowed) return nullptr;
+    const bool v2 = (Guesses::tree16_adapt_mode() == 2);
+    const bool valid_B = (best_B == 4 || best_B == 8 || best_B == 12 || (v2 && best_B == 6));
+    if (!valid_B || best_B > tn || best_B > max_allowed) return nullptr;
     if (best_B == tn) {
         for (int b = 1; b < tn; ++b) {
             out_d[b - 1] = bt_tok[b];

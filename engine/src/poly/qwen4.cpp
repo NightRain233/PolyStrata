@@ -1534,12 +1534,15 @@ void Qwen4::load_geometry() {
                 tree16_width_ = std::clamp(has_tree_w_env ? tree_width_ : 3, 2, 4);
                 tree16_temp_ = std::clamp(tree_temp_, 0.05f, 4.0f);
                 tree16_decay_ = std::clamp(tree_decay_, 0.50f, 1.0f);
-                if (Guesses::tree16_adapt_enabled()) {
+                const int adapt_mode = Guesses::tree16_adapt_mode();
+                if (adapt_mode > 0) {
                     if (!has_tree_d_env) tree16_decay_ = 0.90f;
-                    tree16_width_d0_ = 6;
-                    tree16_width_d1_ = 3;
-                    tree16_width_d2_ = 2;
-                    tree16_off_spine_permille_ = 750;
+                    if (adapt_mode == 1) {
+                        tree16_width_d0_ = 6;
+                        tree16_width_d1_ = 3;
+                        tree16_width_d2_ = 2;
+                        tree16_off_spine_permille_ = 750;
+                    }
                 }
             }
         }
@@ -18275,13 +18278,21 @@ void Qwen4::alloc_ro_verify() {
                     (size_t) qsa_ro_max_rows_ * (size_t) idx_dim_ * sizeof(float),
                     "QSA tree16 spec pool");
             }
-            if (Guesses::tree16_adapt_enabled()) {
+            const int adapt_mode = Guesses::tree16_adapt_mode();
+            if (adapt_mode == 1) {
                 std::fprintf(stderr,
                              "strata-poly: qwen4: Metal Apple10 Tree16 verify ready (N=%d, width=%d, "
                              "adapt_shape=%d/%d/%d, off_spine=%d, temp=%.2f, decay=%.2f, "
                              "%d QSA layers, %d-row stash)\n",
                              tree16_max_nodes_, tree16_width_, tree16_width_d0_, tree16_width_d1_, tree16_width_d2_,
                              tree16_off_spine_permille_, tree16_temp_, tree16_decay_, qsa_ro_count_, qsa_ro_max_rows_);
+            } else if (adapt_mode == 2) {
+                std::fprintf(stderr,
+                             "strata-poly: qwen4: Metal Apple10 Tree16 verify ready (N=%d, width=%d, "
+                             "adapt=v2 uniform, buckets=4/6/8/12, temp=%.2f, decay=%.2f, "
+                             "%d QSA layers, %d-row stash)\n",
+                             tree16_max_nodes_, tree16_width_, tree16_temp_, tree16_decay_, qsa_ro_count_,
+                             qsa_ro_max_rows_);
             } else {
                 std::fprintf(stderr,
                              "strata-poly: qwen4: Metal Apple10 Tree16 verify ready (N=%d, width=%d, temp=%.2f, "

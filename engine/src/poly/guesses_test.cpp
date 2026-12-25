@@ -548,6 +548,336 @@ int main() {
               "partial-cache warmup=4: choose_block adapts to steep learned verify curve vs blinded default",
               double(last_k_off - last_k_on));
     }
+
+    // Opt-in Apple10 Tree16 Adaptive v2 ({4, 6, 8, 12}, uniform-W, calibrated ratios) vs legacy mode 1 ({4, 8, 12}).
+    {
+        struct Tree16AdaptGuard {
+            ~Tree16AdaptGuard() { Guesses::set_tree16_adapt_override_for_test(-1); }
+        } guard;
+
+        using strata::poly::PolyTreeSpec16;
+        using strata::poly::choose_tree16_bucket;
+        using strata::poly::rebuild_poly_tree16_dfs;
+        using strata::poly::select_and_prune_tree16_bucket;
+
+        // Build a 12-node branching tree: spine 0->1->2->3->4->5, branches from 0 (6,7), 1 (8,9), 2 (10,11).
+        int8_t raw_par12[12] = {-1, 0, 1, 2, 3, 4, 0, 0, 1, 1, 2, 2};
+        PolyTreeSpec16 t12{};
+        rebuild_poly_tree16_dfs(raw_par12, 12, &t12);
+        int32_t tok12[12];
+        for (int i = 0; i < 12; ++i) tok12[i] = 1000 + i;
+
+        auto verify_dfs_invariants = [&](const PolyTreeSpec16& ts, const char* tag) {
+            check(ts.n >= 2 && ts.n <= PolyTreeSpec16::kMaxN, tag, ts.n);
+            check(ts.parent[0] == -1 && ts.depth[0] == 0 && ts.mask[0] == 1u && ts.anc[0][0] == 0, tag, ts.depth[0]);
+            int nch[PolyTreeSpec16::kMaxN] = {};
+            for (int b = 1; b < int(ts.n); ++b) {
+                const int par = int(ts.parent[b]);
+                check(par >= 0 && par < b, tag, par);
+                check(int(ts.depth[b]) == int(ts.depth[par]) + 1, tag, ts.depth[b]);
+                check(ts.mask[b] == uint16_t(ts.mask[par] | (1u << b)), tag, ts.mask[b]);
+                check(int(ts.anc[b][ts.depth[b]]) == b, tag, ts.anc[b][ts.depth[b]]);
+                ++nch[par];
+            }
+            int expected_bslots = 0;
+            for (int b = 0; b < int(ts.n); ++b) {
+                if (nch[b] >= 2) ++expected_bslots;
+            }
+            check(int(ts.max_branch_slot) == expected_bslots, tag, ts.max_branch_slot);
+        };
+
+        // (1) Default-OFF (mode == 0) and mode override transitions.
+        Guesses::set_tree16_adapt_override_for_test(0);
+        check(Guesses::tree16_adapt_mode() == 0 && !Guesses::tree16_adapt_enabled(),
+              "tree16_adapt_mode(0): off", Guesses::tree16_adapt_mode());
+        Guesses::set_tree16_adapt_override_for_test(1);
+        check(Guesses::tree16_adapt_mode() == 1 && Guesses::tree16_adapt_enabled(),
+              "tree16_adapt_mode(1): legacy enabled", Guesses::tree16_adapt_mode());
+        Guesses::set_tree16_adapt_override_for_test(2);
+        check(Guesses::tree16_adapt_mode() == 2 && Guesses::tree16_adapt_enabled(),
+              "tree16_adapt_mode(2): v2 enabled", Guesses::tree16_adapt_mode());
+        // Non-Metal build without override defaults to 0.
+#if !defined(STRATA_GPU_METAL)
+        Guesses::set_tree16_adapt_override_for_test(-1);
+        check(Guesses::tree16_adapt_mode() == 0 && !Guesses::tree16_adapt_enabled(),
+              "tree16_adapt_mode(-1) on non-Metal defaults to 0", Guesses::tree16_adapt_mode());
+#endif
+
+        // (2) Legacy mode == 1 preserves exact {13.8, 15.0, 16.3} priors, {1.00, 1.09, 1.18} scaling,
+        // ignores B=6 as an anchor, and never selects B=6 across any max_allowed / confidence profile.
+        {
+            Guesses::set_tree16_adapt_override_for_test(1);
+            Guesses g1;
+            check(std::fabs(g1.tree16_bucket_ms(4) - 13.8) < 1e-9, "mode=1 prior B=4 is 13.8", g1.tree16_bucket_ms(4));
+            check(std::fabs(g1.tree16_bucket_ms(8) - 15.0) < 1e-9, "mode=1 prior B=8 is 15.0", g1.tree16_bucket_ms(8));
+            check(std::fabs(g1.tree16_bucket_ms(12) - 16.3) < 1e-9, "mode=1 prior B=12 is 16.3", g1.tree16_bucket_ms(12));
+
+            // Even if B=6 was observed, mode=1 never uses B=6 as an anchor for {4, 8, 12}.
+            g1.observe_tree16_bucket(6, 20.0, false, false);
+            g1.observe_tree16_bucket(6, 20.0, false, false);
+            check(g1.tree16_bucket_measured(6), "observe_tree16_bucket records B=6", g1.tree16_bucket_ms(6));
+            check(std::fabs(g1.tree16_bucket_ms(4) - 13.8) < 1e-9 &&
+                      std::fabs(g1.tree16_bucket_ms(8) - 15.0) < 1e-9 &&
+                      std::fabs(g1.tree16_bucket_ms(12) - 16.3) < 1e-9,
+                  "mode=1 ignores B=6 anchor when scaling {4,8,12}", g1.tree16_bucket_ms(8));
+
+            // Scaling from measured B=8 uses legacy 1.00 : 1.09 : 1.18.
+            g1.observe_tree16_bucket(8, 10.9, false, false);
+            g1.observe_tree16_bucket(8, 10.9, false, false);
+            check(std::fabs(g1.tree16_bucket_ms(4) - 10.0) < 1e-5 &&
+                      std::fabs(g1.tree16_bucket_ms(12) - 11.8) < 1e-5,
+                  "mode=1 scales from B=8 via 1.00:1.09:1.18", g1.tree16_bucket_ms(12));
+
+            // Sweep max_allowed in [4..12]: mode=1 never emits 6.
+            float p_med6[12] = {1.0f, 0.90f, 0.85f, 0.80f, 0.75f, 0.70f, 0.01f, 0.01f, 0.01f, 0.01f, 0.01f, 0.01f};
+            for (int max_a = 4; max_a <= 12; ++max_a) {
+                const int b = choose_tree16_bucket(t12, p_med6, max_a, g1);
+                check(b == 4 || b == 8 || b == 12, "mode=1 never selects B=6 or unbucketed", b);
+                check(b <= max_a, "mode=1 bucket respects max_allowed", b);
+            }
+            check(choose_tree16_bucket(t12, p_med6, 6, g1) == 4, "mode=1 max_allowed=6 falls back to 4",
+                  choose_tree16_bucket(t12, p_med6, 6, g1));
+            check(choose_tree16_bucket(t12, p_med6, 7, g1) == 4, "mode=1 max_allowed=7 falls back to 4",
+                  choose_tree16_bucket(t12, p_med6, 7, g1));
+        }
+
+        // (3) Mode == 2 calibrated priors {13.0, 14.0, 15.1, 16.4} and ratio scaling 1.00 : 1.08 : 1.16 : 1.26.
+        {
+            Guesses::set_tree16_adapt_override_for_test(2);
+            Guesses g2;
+            check(std::fabs(g2.tree16_bucket_ms(4) - 13.0) < 1e-9, "mode=2 prior B=4 is 13.0", g2.tree16_bucket_ms(4));
+            check(std::fabs(g2.tree16_bucket_ms(6) - 14.0) < 1e-9, "mode=2 prior B=6 is 14.0", g2.tree16_bucket_ms(6));
+            check(std::fabs(g2.tree16_bucket_ms(8) - 15.1) < 1e-9, "mode=2 prior B=8 is 15.1", g2.tree16_bucket_ms(8));
+            check(std::fabs(g2.tree16_bucket_ms(12) - 16.4) < 1e-9, "mode=2 prior B=12 is 16.4", g2.tree16_bucket_ms(12));
+
+            // Spike / warmup / recorded / first-obs protection on B=6.
+            g2.observe_tree16_bucket(6, 99.0, /*recorded=*/true, /*warmup=*/false);
+            g2.observe_tree16_bucket(6, 99.0, /*recorded=*/false, /*warmup=*/true);
+            g2.observe_tree16_bucket(6, 70.0, /*recorded=*/false, /*warmup=*/false);  // seen 0 -> 1, skipped
+            check(g2.tree16_bucket_seen(6) == 1 && !g2.tree16_bucket_measured(6),
+                  "mode=2 B=6 first obs skipped", g2.tree16_bucket_seen(6));
+            g2.observe_tree16_bucket(6, 40.0, false, false);  // > 2x prior 14.0, skipped
+            check(!g2.tree16_bucket_measured(6), "mode=2 B=6 >2x spike skipped", g2.tree16_bucket_ms(6));
+
+            // Measure B=6 at 10.8 ms -> anchors B=4 (10.0), B=8 (11.6), B=12 (12.6) via 1.00:1.08:1.16:1.26.
+            g2.observe_tree16_bucket(6, 10.8, false, false);
+            check(g2.tree16_bucket_measured(6), "mode=2 B=6 measured after steady obs", g2.tree16_bucket_ms(6));
+            check(std::fabs(g2.tree16_bucket_ms(4) - 10.0) < 1e-5 &&
+                      std::fabs(g2.tree16_bucket_ms(6) - 10.8) < 1e-5 &&
+                      std::fabs(g2.tree16_bucket_ms(8) - 11.6) < 1e-5 &&
+                      std::fabs(g2.tree16_bucket_ms(12) - 12.6) < 1e-5,
+                  "mode=2 scales {4,8,12} from B=6 anchor via 1.00:1.08:1.16:1.26", g2.tree16_bucket_ms(12));
+        }
+
+        // (4) Mode == 2 regime selection: cold-start anchor B=8, high -> B=12, medium -> B=6 (over 4 & 8),
+        // low -> B=4, max_allowed=6 -> B=6, max_allowed=7 -> B=6 (never unbucketed 7).
+        {
+            Guesses::set_tree16_adapt_override_for_test(2);
+            Guesses g_cold;
+
+            // Medium-confidence profile peaking cleanly at 6 nodes:
+            // Nodes 1..5 have strong cumulative probs (spine 0->1->2->3->4->5), nodes 6..11 are tiny.
+            // exp_at[4] = 1 + 0.90 + 0.85 + 0.80 = 3.55 -> r4 = 3.55/13.0 = 0.2731
+            // exp_at[6] = 3.55 + 0.75 + 0.70 = 5.00     -> r6 = 5.00/14.0 = 0.3571 (> 1.04 * r8 = 0.3457, > r4)
+            // exp_at[8] = 5.00 + 0.01 + 0.01 = 5.02     -> r8 = 5.02/15.1 = 0.3325
+            float p_med6[12] = {1.0f, 0.90f, 0.85f, 0.80f, 0.75f, 0.70f, 0.01f, 0.01f, 0.01f, 0.01f, 0.01f, 0.01f};
+
+            // Cold start (seen(8) == 0): must anchor on B=8 rather than immediately jumping to B=6 or B=4.
+            check(choose_tree16_bucket(t12, p_med6, 12, g_cold) == 8,
+                  "mode=2 cold start anchors on B=8", choose_tree16_bucket(t12, p_med6, 12, g_cold));
+
+            // max_allowed=6 and max_allowed=7 when !has8 -> cleanly selects B=6 (never unbucketed 7!).
+            check(choose_tree16_bucket(t12, p_med6, 6, g_cold) == 6,
+                  "mode=2 max_allowed=6 -> B=6", choose_tree16_bucket(t12, p_med6, 6, g_cold));
+            check(choose_tree16_bucket(t12, p_med6, 7, g_cold) == 6,
+                  "mode=2 max_allowed=7 -> B=6 (never unbucketed 7)", choose_tree16_bucket(t12, p_med6, 7, g_cold));
+
+            // After seeing B=8 once:
+            g_cold.observe_tree16_bucket(8, 15.1, false, false);
+            check(g_cold.tree16_bucket_seen(8) == 1, "mode=2 seen(8) == 1", g_cold.tree16_bucket_seen(8));
+
+            // Medium-confidence selects B=6 distinctively over 4 and 8.
+            const int b_med = choose_tree16_bucket(t12, p_med6, 12, g_cold);
+            check(b_med == 6, "mode=2 medium-confidence selects B=6 over 4 and 8", b_med);
+
+            // High-confidence selects B=12.
+            // exp_at[8] = 1 + 7*0.60 = 5.20 -> r8 = 5.20/15.1 = 0.3444
+            // exp_at[12] = 5.20 + 4*0.40 = 6.80 -> r12 = 6.80/16.4 = 0.4146 (> 1.03 * r8)
+            float p_hi[12] = {1.0f, 0.60f, 0.60f, 0.60f, 0.60f, 0.60f, 0.60f, 0.60f, 0.40f, 0.40f, 0.40f, 0.40f};
+            check(choose_tree16_bucket(t12, p_hi, 12, g_cold) == 12,
+                  "mode=2 high-confidence selects B=12", choose_tree16_bucket(t12, p_hi, 12, g_cold));
+
+            // Low-confidence selects B=4.
+            // exp_at[4] = 1 + 0.35 + 0.15 + 0.05 = 1.55 -> r4 = 1.55/13.0 = 0.1192
+            // exp_at[6] = 1.57 -> r6 = 1.57/14.0 = 0.1121
+            // exp_at[8] = 1.59 -> r8 = 1.59/15.1 = 0.1053 (r4/r8 = 1.132 > 1.05, r4 > r6)
+            float p_low[12] = {1.0f, 0.35f, 0.15f, 0.05f, 0.01f, 0.01f, 0.01f, 0.01f, 0.01f, 0.01f, 0.01f, 0.01f};
+            check(choose_tree16_bucket(t12, p_low, 12, g_cold) == 4,
+                  "mode=2 low-confidence selects B=4", choose_tree16_bucket(t12, p_low, 12, g_cold));
+
+            // B=6 hysteresis check: unmeasured requires 1.04 vs r8, measured requires 1.01 vs r8.
+            // exp_at[6] = 1 + 0.70 + 0.60 + 0.50 + 0.30 + 0.20 = 3.30 -> r6 = 3.30/14.0 = 0.23571
+            // exp_at[8] = 3.30 + 0.10 + 0.08 = 3.48 -> r8 = 3.48/15.1 = 0.23046 -> r6/r8 = 1.0228 in (1.01, 1.04)
+            // exp_at[4] = 1 + 0.70 + 0.60 + 0.50 = 2.80 -> r4 = 2.80/13.0 = 0.21538 (< r8)
+            float p_hyst6[12] = {1.0f, 0.70f, 0.60f, 0.50f, 0.30f, 0.20f, 0.10f, 0.08f, 0.01f, 0.01f, 0.01f, 0.01f};
+            check(choose_tree16_bucket(t12, p_hyst6, 12, g_cold) == 8,
+                  "mode=2 B=6 unmeasured hysteresis (1.04) keeps B=8", choose_tree16_bucket(t12, p_hyst6, 12, g_cold));
+            g_cold.observe_tree16_bucket(6, 14.0, false, false);
+            g_cold.observe_tree16_bucket(6, 14.0, false, false);
+            check(g_cold.tree16_bucket_measured(6), "mode=2 B=6 becomes measured", g_cold.tree16_bucket_ms(6));
+            check(choose_tree16_bucket(t12, p_hyst6, 12, g_cold) == 6,
+                  "mode=2 B=6 measured hysteresis (1.01) switches to B=6", choose_tree16_bucket(t12, p_hyst6, 12, g_cold));
+
+            // Sweep all tn in {6, 8, 12, 16} and max_allowed in [4..16]: never emit unbucketed size.
+            float p_sw[16];
+            p_sw[0] = 1.0f;
+            for (int i = 1; i < 16; ++i) p_sw[i] = 0.50f - 0.025f * float(i);
+            for (int tn : {6, 8, 12, 16}) {
+                int8_t rp[16] = {};
+                rp[0] = -1;
+                for (int i = 1; i < tn; ++i) rp[i] = int8_t((i - 1) / 2);
+                PolyTreeSpec16 ts{};
+                rebuild_poly_tree16_dfs(rp, tn, &ts);
+                for (int max_a = 4; max_a <= 16; ++max_a) {
+                    const int b = choose_tree16_bucket(ts, p_sw, max_a, g_cold);
+                    check(b == 4 || b == 6 || b == 8 || b == 12, "mode=2 sweep emits only {4,6,8,12}", b);
+                    check(b <= tn && b <= max_a, "mode=2 sweep respects min(tn, max_allowed)", b);
+                }
+            }
+        }
+
+        // (5) select_and_prune_tree16_bucket for B=6 produces a valid canonical DFS PolyTreeSpec16
+        // with exact remapped parent->child tokens and probabilities (branching subtree).
+        {
+            Guesses::set_tree16_adapt_override_for_test(2);
+            Guesses g2;
+            g2.observe_tree16_bucket(8, 15.1, false, false);
+
+            // Make a branching 6-node top set: root 0 + two children of 0 + child of each + branch.
+            // Assign high probs to DFS indices 1, 2, 6, 7, 8 (so the 6 selected nodes include root 0 plus
+            // branches off root 0 and node 1, exercising non-trivial DFS renumbering).
+            float p_br6[12] = {1.0f, 0.01f, 0.01f, 0.01f, 0.01f, 0.01f, 0.01f, 0.01f, 0.01f, 0.01f, 0.01f, 0.01f};
+            // Find children of root 0 in t12 and children of the first child of 0.
+            int root_children[4] = {};
+            int n_rc = 0;
+            for (int b = 1; b < 12 && n_rc < 4; ++b) {
+                if (t12.parent[b] == 0) root_children[n_rc++] = b;
+            }
+            check(n_rc >= 3, "t12 root has >= 3 children", n_rc);
+            p_br6[root_children[0]] = 0.92f;
+            p_br6[root_children[1]] = 0.82f;
+            p_br6[root_children[2]] = 0.74f;
+            int child_of_c0[4] = {};
+            int n_c0 = 0;
+            for (int b = 1; b < 12 && n_c0 < 4; ++b) {
+                if (t12.parent[b] == root_children[0]) child_of_c0[n_c0++] = b;
+            }
+            check(n_c0 >= 2, "t12 first child has >= 2 children", n_c0);
+            p_br6[child_of_c0[0]] = 0.86f;
+            p_br6[child_of_c0[1]] = 0.78f;
+
+            PolyTreeSpec16 pruned{};
+            int32_t out_d[16] = {};
+            float out_dp[16] = {};
+            int out_t = 0;
+            const PolyTreeSpec16* sel =
+                select_and_prune_tree16_bucket(t12, tok12, p_br6, 12, g2, pruned, out_d, out_dp, out_t);
+            check(sel == &pruned && out_t == 6, "mode=2 select_and_prune_tree16_bucket builds B=6 pruned tree", out_t);
+            verify_dfs_invariants(*sel, "pruned_B6_branching");
+            check(sel->is_linear == 0 && sel->max_branch_slot >= 2,
+                  "pruned B=6 tree preserves branching structure", sel->max_branch_slot);
+
+            // Verify every remapped node has exact parent->child edge and exact probability from t12.
+            bool seen_orig[12] = {};
+            seen_orig[0] = true;
+            for (int b = 1; b < out_t; ++b) {
+                const int32_t ctok = out_d[b - 1];
+                const int orig_c = ctok - 1000;
+                check(orig_c >= 1 && orig_c < 12 && !seen_orig[orig_c],
+                      "pruned B=6 remapped token is valid and unique", orig_c);
+                seen_orig[orig_c] = true;
+                const int par = int(sel->parent[b]);
+                const int32_t ptok = (par == 0) ? tok12[0] : out_d[par - 1];
+                const int orig_p = int(t12.parent[orig_c]);
+                check(orig_p >= 0 && tok12[orig_p] == ptok, "pruned B=6 preserves exact parent->child edge", b);
+                check(std::fabs(out_dp[b - 1] - p_br6[orig_c]) < 1e-6f,
+                      "pruned B=6 preserves exact node probability", out_dp[b - 1] - p_br6[orig_c]);
+            }
+            check(seen_orig[root_children[0]] && seen_orig[root_children[1]] && seen_orig[root_children[2]] &&
+                      seen_orig[child_of_c0[0]] && seen_orig[child_of_c0[1]],
+                  "pruned B=6 contains exact top-5 high-prob nodes", 1.0);
+        }
+
+        // (6) Hostile inputs: NaN/Inf/negative probs, tn < 4, max_allowed < 4, null pointers fail closed cleanly.
+        {
+            Guesses::set_tree16_adapt_override_for_test(2);
+            Guesses g2;
+            g2.observe_tree16_bucket(8, 15.1, false, false);
+
+            const float qnan = std::numeric_limits<float>::quiet_NaN();
+            const float inf = std::numeric_limits<float>::infinity();
+            float p_hostile[12] = {1.0f, qnan, inf, -inf, -0.5f, qnan, 0.0f, qnan, -1.0f, inf, qnan, -2.0f};
+            PolyTreeSpec16 pruned{};
+            int32_t out_d[16] = {};
+            float out_dp[16] = {};
+            int out_t = 0;
+
+            const int b_nan = choose_tree16_bucket(t12, p_hostile, 12, g2);
+            check(b_nan == 4 || b_nan == 6 || b_nan == 8 || b_nan == 12,
+                  "mode=2 NaN/Inf probs still yield valid bucket without NaN crash", b_nan);
+            const PolyTreeSpec16* sel_nan =
+                select_and_prune_tree16_bucket(t12, tok12, p_hostile, 12, g2, pruned, out_d, out_dp, out_t);
+            check(sel_nan != nullptr && out_t == b_nan, "mode=2 select_and_prune handles NaN/Inf probs cleanly", out_t);
+            verify_dfs_invariants(*sel_nan, "pruned_hostile_nan");
+
+            // tn < 4 fails closed (returns nullptr from select_and_prune; choose_tree16_bucket falls back cleanly).
+            int8_t rp3[3] = {-1, 0, 1};
+            PolyTreeSpec16 t3{};
+            rebuild_poly_tree16_dfs(rp3, 3, &t3);
+            float p3[3] = {1.0f, 0.9f, 0.8f};
+            int32_t tok3[3] = {1, 2, 3};
+            check(choose_tree16_bucket(t3, p3, 12, g2) == 3, "choose_tree16_bucket tn=3 <= max_allowed returns 3",
+                  choose_tree16_bucket(t3, p3, 12, g2));
+            check(choose_tree16_bucket(t3, p3, 2, g2) == 0, "choose_tree16_bucket tn=3 > max_allowed=2 returns 0",
+                  choose_tree16_bucket(t3, p3, 2, g2));
+            check(select_and_prune_tree16_bucket(t3, tok3, p3, 12, g2, pruned, out_d, out_dp, out_t) == nullptr,
+                  "select_and_prune_tree16_bucket tn<4 fails closed (nullptr)", 0.0);
+
+            // max_allowed < 4 fails closed cleanly.
+            check(choose_tree16_bucket(t12, p_hostile, 3, g2) == 0, "choose_tree16_bucket max_allowed=3 returns 0",
+                  choose_tree16_bucket(t12, p_hostile, 3, g2));
+            check(choose_tree16_bucket(t12, p_hostile, 0, g2) == 0, "choose_tree16_bucket max_allowed=0 returns 0",
+                  choose_tree16_bucket(t12, p_hostile, 0, g2));
+            check(choose_tree16_bucket(t12, p_hostile, -5, g2) == 0, "choose_tree16_bucket max_allowed=-5 returns 0",
+                  choose_tree16_bucket(t12, p_hostile, -5, g2));
+            check(select_and_prune_tree16_bucket(t12, tok12, p_hostile, 3, g2, pruned, out_d, out_dp, out_t) == nullptr,
+                  "select_and_prune_tree16_bucket max_allowed<4 fails closed (nullptr)", 0.0);
+
+            // Null pointers fail closed cleanly.
+            check(choose_tree16_bucket(t12, nullptr, 12, g2) == 0, "choose_tree16_bucket nullptr probs -> 0", 0.0);
+            check(select_and_prune_tree16_bucket(t12, nullptr, p_hostile, 12, g2, pruned, out_d, out_dp, out_t) ==
+                      nullptr,
+                  "select_and_prune_tree16_bucket nullptr bt_tok -> nullptr", 0.0);
+            check(select_and_prune_tree16_bucket(t12, tok12, nullptr, 12, g2, pruned, out_d, out_dp, out_t) == nullptr,
+                  "select_and_prune_tree16_bucket nullptr bt_prob -> nullptr", 0.0);
+            check(select_and_prune_tree16_bucket(t12, tok12, p_hostile, 12, g2, pruned, nullptr, out_dp, out_t) ==
+                      nullptr,
+                  "select_and_prune_tree16_bucket nullptr out_d -> nullptr", 0.0);
+            check(select_and_prune_tree16_bucket(t12, tok12, p_hostile, 12, g2, pruned, out_d, nullptr, out_t) ==
+                      nullptr,
+                  "select_and_prune_tree16_bucket nullptr out_dp -> nullptr", 0.0);
+
+            // observe_tree16_bucket ignores NaN/Inf/<=0.1/invalid bucket sizes.
+            g2.observe_tree16_bucket(6, qnan, false, false);
+            g2.observe_tree16_bucket(6, inf, false, false);
+            g2.observe_tree16_bucket(6, 0.05, false, false);
+            g2.observe_tree16_bucket(7, 14.0, false, false);
+            check(g2.tree16_bucket_seen(6) == 0 && !g2.tree16_bucket_measured(6),
+                  "observe_tree16_bucket ignores hostile round_ms", g2.tree16_bucket_seen(6));
+            check(g2.tree16_bucket_seen(7) == 0 && !g2.tree16_bucket_measured(7),
+                  "observe_tree16_bucket ignores invalid bucket 7", g2.tree16_bucket_seen(7));
+        }
+    }
     std::printf("guesses_test: %d checks passed\n", checks);
     return 0;
 }

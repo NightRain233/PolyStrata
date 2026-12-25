@@ -33478,7 +33478,7 @@
    "reads": [
     {
      "file": "engine/src/poly/guesses.hpp",
-     "line": 609,
+     "line": 612,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -33499,7 +33499,7 @@
    "last_date": "",
    "status": "opt-in",
    "owner": "metal/poly",
-   "note": "Opt-in Apple10 Metal depth-adaptive Tree16 selector (w0=6, w1=3, w2=2, off_spine=0.75, decay=0.90) + online cost-calibrated 3-bucket {4, 8, 12} controller (default 0 / off). Requires STRATA_METAL_TREE_VERIFY=1 (and STRATA_METAL_TREE_MAX_N=12 to unlock the B=12 bucket).",
+   "note": "Opt-in Apple10 Metal adaptive Tree16 controller (default 0 / off). Mode 1: legacy depth-adaptive shape (w0=6, w1=3, w2=2, off_spine=0.75, decay=0.90) + 3-bucket {4, 8, 12}. Mode 2: uniform-width v2 (decay=0.90, preserves DF2_SELECT_FAST eligibility) + calibrated 4-bucket {4, 6, 8, 12} ratios (1.00:1.08:1.16:1.26). Requires STRATA_METAL_TREE_VERIFY=1 (and STRATA_METAL_TREE_MAX_N=12 to unlock the B=12 bucket).",
    "retire_after": "",
    "retired_in": ""
   },

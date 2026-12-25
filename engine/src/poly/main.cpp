@@ -2362,7 +2362,7 @@ struct Session {
                         if (Guesses::tree16_adapt_enabled() && bt16 && !bt16->is_linear &&
                             (int) bt16->n >= 4 && (int) bt16->n <= t16_cap &&
                             (int) bt16->n - 1 <= engine.block_drafts() && !use.lookup) {
-                            // Opt-in STRATA_METAL_TREE16_ADAPT=1: cost-calibrated 3-bucket {4, 8, 12} selector.
+                            // Opt-in STRATA_METAL_TREE16_ADAPT=1/2: cost-calibrated bucket selector ({4,8,12} or v2 {4,6,8,12}).
                             const int tn = (int) bt16->n;
                             const int64_t avail_ctx = engine.max_context() - engine.pos();
                             const int64_t avail_new = (int64_t) max_new - (int64_t) r.produced;
