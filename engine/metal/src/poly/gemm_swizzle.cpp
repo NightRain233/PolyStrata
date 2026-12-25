@@ -45,6 +45,7 @@ bool gemm_swizzle_env_on() noexcept {
 }
 
 bool gemm_swizzle_ready() noexcept {
+    if (metal_force_m3_enabled()) return false;
     static const bool ok = [] {
         try {
             std::string err;

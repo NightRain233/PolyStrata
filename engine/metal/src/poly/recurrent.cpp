@@ -28,17 +28,22 @@ const std::string& gdn_mpp_source() {
     return src;
 }
 bool gdn_mpp_ready() {
+    if (metal_detail::metal_force_m3_enabled()) return false;
     static const bool ok = [] {
-        const std::string& src = gdn_mpp_source();
-        if (src.empty()) return false;
-        std::string err;
-        return strata::poly::metal_detail::pipeline("poly_gdn_mpp", src.c_str(), "poly_gdn_wy_norm_pack", err) != nullptr &&
-               strata::poly::metal_detail::pipeline("poly_gdn_mpp", src.c_str(), "poly_gdn_conv4_norm_pack", err) != nullptr &&
-               strata::poly::metal_detail::pipeline("poly_gdn_mpp", src.c_str(), "poly_gdn_conv4_state_update", err) != nullptr &&
-               strata::poly::metal_detail::pipeline("poly_gdn_mpp", src.c_str(), "poly_gdn_wy_prepare", err) != nullptr &&
-               strata::poly::metal_detail::pipeline("poly_gdn_mpp", src.c_str(), "poly_gdn_wy_state_scan", err) != nullptr &&
-               strata::poly::metal_detail::pipeline("poly_gdn_mpp", src.c_str(), "poly_gdn_wy_state_scan_v32", err) != nullptr &&
-               strata::poly::metal_detail::pipeline("poly_gdn_mpp", src.c_str(), "poly_gdn_wy_out_fused", err) != nullptr;
+        try {
+            const std::string& src = gdn_mpp_source();
+            if (src.empty()) return false;
+            std::string err;
+            return strata::poly::metal_detail::pipeline("poly_gdn_mpp", src.c_str(), "poly_gdn_wy_norm_pack", err) != nullptr &&
+                   strata::poly::metal_detail::pipeline("poly_gdn_mpp", src.c_str(), "poly_gdn_conv4_norm_pack", err) != nullptr &&
+                   strata::poly::metal_detail::pipeline("poly_gdn_mpp", src.c_str(), "poly_gdn_conv4_state_update", err) != nullptr &&
+                   strata::poly::metal_detail::pipeline("poly_gdn_mpp", src.c_str(), "poly_gdn_wy_prepare", err) != nullptr &&
+                   strata::poly::metal_detail::pipeline("poly_gdn_mpp", src.c_str(), "poly_gdn_wy_state_scan", err) != nullptr &&
+                   strata::poly::metal_detail::pipeline("poly_gdn_mpp", src.c_str(), "poly_gdn_wy_state_scan_v32", err) != nullptr &&
+                   strata::poly::metal_detail::pipeline("poly_gdn_mpp", src.c_str(), "poly_gdn_wy_out_fused", err) != nullptr;
+        } catch (...) {
+            return false;
+        }
     }();
     return ok;
 }
@@ -51,13 +56,17 @@ const std::string& gdn_mpp_bf16_source() {
     return src;
 }
 bool gdn_mpp_bf16_ready() {
+    if (!gdn_mpp_ready()) return false;
     static const bool ok = [] {
-        if (!gdn_mpp_ready()) return false;
-        const std::string& src = gdn_mpp_bf16_source();
-        if (src.empty()) return false;
-        std::string err;
-        return strata::poly::metal_detail::pipeline("poly_gdn_mpp_bf16", src.c_str(), "poly_gdn_wy_state_scan_bf16", err) != nullptr &&
-               strata::poly::metal_detail::pipeline("poly_gdn_mpp_bf16", src.c_str(), "poly_gdn_wy_state_scan_v32_bf16", err) != nullptr;
+        try {
+            const std::string& src = gdn_mpp_bf16_source();
+            if (src.empty()) return false;
+            std::string err;
+            return strata::poly::metal_detail::pipeline("poly_gdn_mpp_bf16", src.c_str(), "poly_gdn_wy_state_scan_bf16", err) != nullptr &&
+                   strata::poly::metal_detail::pipeline("poly_gdn_mpp_bf16", src.c_str(), "poly_gdn_wy_state_scan_v32_bf16", err) != nullptr;
+        } catch (...) {
+            return false;
+        }
     }();
     return ok;
 }

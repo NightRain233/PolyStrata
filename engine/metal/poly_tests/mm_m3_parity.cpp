@@ -15,12 +15,32 @@
 #include "strata/poly/kernels.hpp"
 #include "strata/quant/dequant.hpp"
 #include "mmq.hpp"
+#include "../src/poly/hw_topo.hpp"
 #include "../src/poly/quantized.hpp"
 #include "../src/poly/moe_i8.hpp"
 #include "../src/poly/moe_mpp.hpp"
+#include "../src/poly/dense_a10.hpp"
+#include "../src/poly/dense_a10_b32.hpp"
+#include "../src/poly/gr_a10.hpp"
+#include "../src/poly/gr_a10_b32.hpp"
+#include "../src/poly/gr_mpp_i8.hpp"
+#include "../src/poly/gdn_mpp_v2.hpp"
+#include "../src/poly/moe_a10.hpp"
+#include "../src/poly/moe_a10_b64.hpp"
+#include "../src/poly/moe_mpp_a10.hpp"
+#include "../src/poly/router_a10.hpp"
+#include "../src/poly/repack.hpp"
+#include "../src/poly/qsa_a10.hpp"
+#include "../src/poly/qsa_a10_nvfp4_mpp.hpp"
+#include "../src/poly/nemochonk_metal.hpp"
+#include "../src/poly/dflash2_a10_test.hpp"
+#include "../src/poly/dflash2_ctx_mpp_test.hpp"
+#include "../src/poly/df2_batch_a10.hpp"
+#include "../src/poly/gemm_swizzle.hpp"
 #include "ggml.h"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -188,6 +208,162 @@ int test_backend_guards() {
 
     md::set_mm_backend_for_test(-1);
     std::printf("[2/4] Backend & M4-only guards: %s (%d failures)\n", bad == 0 ? "PASS" : "FAIL", bad);
+    return bad;
+}
+
+// 2b. Unified STRATA_METAL_FORCE_M3 pure Metal 3 fallback guards across all MPP paths
+int test_force_m3_full_fallback_guards(bool has_m4) {
+    int bad = 0;
+    g::metal::set_optimize(true);
+    md::allow_mm_rows(true);
+
+    md::set_mm_backend_for_test(-1);
+    md::set_metal_force_m3_override_for_test(1);
+
+    // Force opt-in MPP switches ON and verify STRATA_METAL_FORCE_M3 suppresses every single one.
+    md::set_dense_i8_mode(2, true);
+    md::set_moe_i8_override_for_test(1, true, 16);
+    md::set_mpp_overrides_for_test(1, 1, 8, 1, 1);
+    md::set_prefill_a10_for_test(1, 1, false);
+    p::metal_dense_a10_set_override(1);
+    p::metal_dense_a10_b32_set_override(1);
+    p::metal_gr_a10_set_override(1);
+    p::metal_gr_a10_b32_set_override(1);
+    p::metal_prefill_a10_gr_set_override(1);
+    p::metal_prefill_a10_gdn_set_override(1);
+    p::metal_moe_a10_b64_set_override(1);
+    p::metal_moe_mpp_a10_set_override(4);
+    p::metal_router_a10_set_override(1);
+    p::metal_qsa_decode_shared_pfx_set_override(1);
+    p::metal_qsa_a10_nvfp4_mpp_set_override(1);
+    p::set_qsa_decode_u16_for_test(1);
+    md::df2_a10_set_override(1);
+    md::df2_attn_mpp_set_override(1);
+    md::df2_ctx_mpp_set_override(1);
+    p::metal_df2_batch_a10_mpp_set_override(1);
+    p::metal_df2_large_m_set_override(1);
+    md::metal_gemm_swizzle_set_override(1, false);
+
+    auto lower_env = [](const char* name) -> std::string {
+        const char* raw = std::getenv(name);
+        if (!raw) return {};
+        std::string s(raw);
+        for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        return s;
+    };
+    const std::string mm_env = lower_env("STRATA_METAL_MM_BACKEND");
+    const bool env_scalar = (mm_env == "scalar");
+
+    auto check_all_gates = [&](const char* topo_tag) {
+        if (!env_scalar && md::mm_backend() != md::MmBackend::Metal3Simdgroup) {
+            std::printf("FAIL [%s]: force_m3 expected Metal3Simdgroup, got %s\n", topo_tag, md::mm_backend_name());
+            ++bad;
+        }
+        if (md::mm_backend() == md::MmBackend::Metal4Mpp) {
+            std::printf("FAIL [%s]: force_m3 allowed Metal4Mpp\n", topo_tag);
+            ++bad;
+        }
+        const std::string flash_name = md::metal_flash_backend_name();
+        if (flash_name == "metal4" || (flash_name != "metal3-mma" && flash_name != "scalar")) {
+            std::printf("FAIL [%s]: force_m3 unexpected flash backend '%s'\n", topo_tag, flash_name.c_str());
+            ++bad;
+        }
+        auto expect_false = [&](bool v, const char* what) {
+            if (v) {
+                std::printf("FAIL [%s]: force_m3 %s remained true\n", topo_tag, what);
+                ++bad;
+            }
+        };
+        expect_false(md::coop_k4(), "coop_k4");
+        expect_false(md::dense_i8_x_cache_active(), "dense_i8_x_cache_active");
+        expect_false(md::metal_moe_i8_active(), "metal_moe_i8_active");
+        expect_false(p::metal_moe_mpp_ready_for(12, 12, 64, 2048, 1024), "metal_moe_mpp_ready_for");
+        expect_false(p::metal_dense_a10_enabled(), "metal_dense_a10_enabled");
+        expect_false(p::metal_gr_a10_enabled(), "metal_gr_a10_enabled");
+        expect_false(p::metal_moe_a10_enabled(), "metal_moe_a10_enabled");
+        expect_false(p::metal_router_a10_enabled(), "metal_router_a10_enabled");
+        expect_false(p::metal_planar_pack_a10_available(), "metal_planar_pack_a10_available");
+        expect_false(p::metal_qsa_decode_shared_pfx_enabled(), "metal_qsa_decode_shared_pfx_enabled");
+        expect_false(p::q4_metal_qsa_decode_u16_enabled(), "q4_metal_qsa_decode_u16_enabled");
+        expect_false(p::nemochonk_metal::mpp_ready(), "nemochonk_metal::mpp_ready");
+        expect_false(md::df2_a10_enabled(), "df2_a10_enabled");
+        expect_false(md::df2_attn_mpp_enabled(), "df2_attn_mpp_enabled");
+        expect_false(md::df2_ctx_mpp_enabled(), "df2_ctx_mpp_enabled");
+        expect_false(p::metal_prefill_a10_gdn_enabled(), "metal_prefill_a10_gdn_enabled");
+        expect_false(p::metal_prefill_a10_gr_enabled(), "metal_prefill_a10_gr_enabled");
+        expect_false(p::metal_moe_mpp_a10_enabled(), "metal_moe_mpp_a10_enabled");
+        expect_false(p::metal_dense_a10_b32_enabled(), "metal_dense_a10_b32_enabled");
+        expect_false(p::metal_gr_a10_b32_enabled(), "metal_gr_a10_b32_enabled");
+        expect_false(p::metal_moe_a10_b64_enabled(), "metal_moe_a10_b64_enabled");
+        expect_false(p::metal_df2_batch_a10_mpp_enabled(), "metal_df2_batch_a10_mpp_enabled");
+        expect_false(p::metal_df2_large_m_enabled(), "metal_df2_large_m_enabled");
+        expect_false(p::metal_qsa_a10_nvfp4_mpp_enabled(), "metal_qsa_a10_nvfp4_mpp_enabled");
+        expect_false(md::metal_gemm_swizzle_enabled(), "metal_gemm_swizzle_enabled");
+    };
+
+    // 1. Live host topology
+    check_all_gates("live");
+
+    // 2. Simulated Apple10 64 GiB and 96 GiB topologies (genuinely exercises Apple10 gates on M1-M4 hosts)
+    md::MetalHwTopo sim_a10{};
+    sim_a10.is_apple10 = true;
+    sim_a10.gpu_gen = 17;
+    sim_a10.gpu_cores = 20;
+    sim_a10.host_ram_bytes = uint64_t(64) << 30;
+    md::set_hw_topo_override_for_test(&sim_a10);
+    check_all_gates("sim_a10_64g");
+
+    sim_a10.host_ram_bytes = uint64_t(96) << 30;
+    md::set_hw_topo_override_for_test(&sim_a10);
+    check_all_gates("sim_a10_96g");
+
+    md::set_hw_topo_override_for_test(nullptr);
+
+    // Restore all opt-in overrides before reversibility check.
+    md::metal_gemm_swizzle_set_override(-1, false);
+    p::metal_df2_large_m_set_override(-1);
+    p::metal_df2_batch_a10_mpp_set_override(-1);
+    md::df2_ctx_mpp_set_override(-1);
+    md::df2_attn_mpp_set_override(-1);
+    md::df2_a10_set_override(-1);
+    p::set_qsa_decode_u16_for_test(-1);
+    p::metal_qsa_a10_nvfp4_mpp_set_override(-1);
+    p::metal_qsa_decode_shared_pfx_set_override(-1);
+    p::metal_router_a10_set_override(-1);
+    p::metal_moe_mpp_a10_set_override(-1);
+    p::metal_moe_a10_b64_set_override(-1);
+    p::metal_prefill_a10_gdn_set_override(-1);
+    p::metal_prefill_a10_gr_set_override(-1);
+    p::metal_gr_a10_b32_set_override(-1);
+    p::metal_gr_a10_set_override(-1);
+    p::metal_dense_a10_b32_set_override(-1);
+    p::metal_dense_a10_set_override(-1);
+    md::set_prefill_a10_for_test(-1, -1, false);
+    md::set_mpp_overrides_for_test(-1, -1, -1, -1, -1);
+    md::set_moe_i8_override_for_test(-1, false);
+    md::set_dense_i8_mode(-1);
+
+    // 3. Dynamic reversibility check (catches static-cache poisoning when force_m3 is toggled off)
+    md::set_metal_force_m3_override_for_test(0);
+    if (has_m4) {
+        if (mm_env != "m3" && mm_env != "scalar" && md::mm_backend() != md::MmBackend::Metal4Mpp) {
+            std::printf("FAIL [reversibility]: expected Metal4Mpp after force_m3=0, got %s\n", md::mm_backend_name());
+            ++bad;
+        }
+        const char* no_mpp_flash = std::getenv("STRATA_METAL_FLASH_NO_MPP");
+        if (!(no_mpp_flash && std::string(no_mpp_flash) == "1") &&
+            std::string(md::metal_flash_backend_name()) != "metal4") {
+            std::printf("FAIL [reversibility]: expected metal4 flash backend after force_m3=0, got %s\n",
+                        md::metal_flash_backend_name());
+            ++bad;
+        }
+    }
+
+    md::set_metal_force_m3_override_for_test(-1);
+    md::set_mm_backend_for_test(-1);
+
+    std::printf("[2b/4] STRATA_METAL_FORCE_M3 full fallback guards: %s (%d failures)\n",
+                bad == 0 ? "PASS" : "FAIL", bad);
     return bad;
 }
 
@@ -839,6 +1015,7 @@ int main(int argc, char** argv) {
     int bad = 0;
     bad += test_msl31_compile_gate();
     bad += test_backend_guards();
+    bad += test_force_m3_full_fallback_guards(has_m4);
     bad += test_gemm_parity(stream, has_m4);
     bad += test_quantized_m3_parity(stream, has_m4);
 

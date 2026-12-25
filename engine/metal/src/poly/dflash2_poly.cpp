@@ -305,11 +305,17 @@ bool df2_ctx_mpp_pipe_ok(const char* name, uint32_t need_threads) noexcept {
 }
 
 bool df2_ctx_mpp_pipelines_ready() noexcept {
-    if (metal_detail::mm_backend() != metal_detail::MmBackend::Metal4Mpp) return false;
-    static const bool ok =
-        df2_ctx_mpp_pipe_ok("df2_ctx_mpp_i8_32_32_k2", 64u) &&
-        df2_ctx_mpp_pipe_ok("df2_ctx_mpp_i8_32_32_k4", 128u) &&
-        df2_ctx_mpp_pipe_ok("df2_ctx_mpp_i8_32_32_k8", 256u);
+    if (metal_detail::metal_force_m3_enabled() ||
+        metal_detail::mm_backend() != metal_detail::MmBackend::Metal4Mpp) return false;
+    static const bool ok = [] {
+        try {
+            return df2_ctx_mpp_pipe_ok("df2_ctx_mpp_i8_32_32_k2", 64u) &&
+                   df2_ctx_mpp_pipe_ok("df2_ctx_mpp_i8_32_32_k4", 128u) &&
+                   df2_ctx_mpp_pipe_ok("df2_ctx_mpp_i8_32_32_k8", 256u);
+        } catch (...) {
+            return false;
+        }
+    }();
     return ok;
 }
 
@@ -1048,7 +1054,7 @@ const std::string& df2_a10_source_impl() {
 }
 
 bool df2_a10_pipelines_ready() noexcept {
-    if (!metal_detail::hw_topo().is_apple10) return false;
+    if (metal_detail::metal_force_m3_enabled() || !metal_detail::hw_topo().is_apple10) return false;
     static const bool ok = [] {
         try {
             std::string err;
@@ -1740,17 +1746,28 @@ bool df2_v2_pipe_ok(const char* name, uint32_t need_threads) noexcept {
 }
 
 bool df2_a10_v2_pipelines_ready() noexcept {
-    if (!metal_detail::hw_topo().is_apple10) return false;
-    static const bool ok =
-        df2_v2_pipe_ok("df2_a10_q8_coop_pad_16_k8_sk", 256u) &&
-        df2_v2_pipe_ok("df2_a10_q8_coop_pad_m32_16_k8_sk", 256u) &&
-        df2_v2_pipe_ok("df2_a10_q8_coop_pad_m32_32_k4", 128u);
+    if (metal_detail::metal_force_m3_enabled() || !metal_detail::hw_topo().is_apple10) return false;
+    static const bool ok = [] {
+        try {
+            return df2_v2_pipe_ok("df2_a10_q8_coop_pad_16_k8_sk", 256u) &&
+                   df2_v2_pipe_ok("df2_a10_q8_coop_pad_m32_16_k8_sk", 256u) &&
+                   df2_v2_pipe_ok("df2_a10_q8_coop_pad_m32_32_k4", 128u);
+        } catch (...) {
+            return false;
+        }
+    }();
     return ok;
 }
 
 bool df2_a10_v2_m32_nosk_ready() noexcept {
-    if (!metal_detail::hw_topo().is_apple10) return false;
-    static const bool ok = df2_v2_pipe_ok("df2_a10_q8_coop_pad_m32_16_k8", 256u);
+    if (metal_detail::metal_force_m3_enabled() || !metal_detail::hw_topo().is_apple10) return false;
+    static const bool ok = [] {
+        try {
+            return df2_v2_pipe_ok("df2_a10_q8_coop_pad_m32_16_k8", 256u);
+        } catch (...) {
+            return false;
+        }
+    }();
     return ok;
 }
 
@@ -2251,7 +2268,8 @@ const std::string& df2_attn_mpp_source_impl() {
 }
 
 bool df2_attn_mpp_pipelines_ready() noexcept {
-    if (!metal_detail::hw_topo().is_apple10 ||
+    if (metal_detail::metal_force_m3_enabled() ||
+        !metal_detail::hw_topo().is_apple10 ||
         metal_detail::mm_backend() != metal_detail::MmBackend::Metal4Mpp) {
         return false;
     }

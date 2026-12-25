@@ -4277,6 +4277,15 @@ int test_gr_up_mean_mpp(g::Stream s) {
         g::metal::set_optimize(true);
     }
 
+    if (p::metal_detail::mm_backend() != p::metal_detail::MmBackend::Metal4Mpp) {
+        std::printf("SKIP gr_up_mean_mpp parity/bench (requires Metal 4 MPP backend, current=%s)\n",
+                    p::metal_detail::mm_backend_name());
+        p::metal_detail::set_hw_topo_override_for_test(nullptr);
+        restore_env();
+        g::metal::set_optimize(prev_opt);
+        return bad;
+    }
+
     p::Mmq mmq;
     const int weight_types[] = {
         int(GGML_TYPE_F16),
