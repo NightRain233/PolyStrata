@@ -932,7 +932,8 @@ def test_monitor_js_backward_compatible_with_ttrace_v2() -> None:
             {
                 "kind": "pin_restore",
                 "ts_ms": 1100,
-                "dur_ms": 18.5,
+                "dur_ms": 14.3,
+                "total_dur_ms": 18.5,
                 "reused": 4096,
                 "prompt_tokens": 4200,
                 "branch_ms": 2.1,
@@ -940,7 +941,7 @@ def test_monitor_js_backward_compatible_with_ttrace_v2() -> None:
                 "kv_cow_hit": 1,
                 "queue_wait_ms": 1.2,
                 "gdn_restore_ms": 3.4,
-                "copy_seq_ms": 0.0,
+                "copy_seq_ms": 3.6,
                 "kv_trim_ms": 0.6,
                 "req_id": "req-1",
             },
@@ -1326,6 +1327,52 @@ def test_env_audit_startup_opt_in_zero_emission_and_trace_stream(monkeypatch, tm
     assert snap_mock["env_audit"] == svc_on.env_audit
     assert [e["kind"] for e in snap_mock["events"]] == ["env_audit", "request_done"]
     assert snap_mock["events"][1]["source"] == "history_fallback"
+
+
+def test_pin_restore_passthrough_dur_ms_and_total_dur_ms() -> None:
+    eng = server.StrataEngine("strata-poly", ["--max-context", "4096", "--trace-events"], lazy=True)
+    eng.lines = queue.Queue()
+    eng.slot_q = []
+    eng.slot_busy = []
+    pin_ev = {
+        "kind": "pin_restore",
+        "ts_ms": 4200,
+        "dur_ms": 11.25,
+        "total_dur_ms": 15.80,
+        "reused": 2048,
+        "prompt_tokens": 2100,
+        "branch_ms": 1.50,
+        "cut_ms": 0.30,
+        "kv_cow_hit": 1,
+        "queue_wait_ms": 0.90,
+        "gdn_restore_ms": 2.10,
+        "copy_seq_ms": 3.25,
+        "kv_trim_ms": 1.30,
+        "req_id": "req-pin-1",
+    }
+    eng.proc = types.SimpleNamespace(stdout=[f"TTRACE {json.dumps(pin_ev)}\n"])
+    eng._pump()
+
+    assert eng.binary_trace_events is True
+    assert list(eng.trace_events) == [pin_ev]
+
+    svc = object.__new__(server.Service)
+    svc.engine = eng
+    svc.model = "qwen4-35b-a3b"
+    svc.backend = "metal"
+    svc.status_lock = threading.Lock()
+    svc.history = collections.deque()
+    svc.reported_ctx = lambda: 32768
+    snap = svc.trace_snapshot(since_ms=4000, until_ms=4500)
+    assert len(snap["events"]) == 1
+    got = snap["events"][0]
+    assert got["kind"] == "pin_restore"
+    assert got["dur_ms"] == 11.25
+    assert got["total_dur_ms"] == 15.80
+    assert got["kv_trim_ms"] == 1.30
+    assert got["copy_seq_ms"] == 3.25
+    assert got["req_id"] == "req-pin-1"
+
 
 
 

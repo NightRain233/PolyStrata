@@ -3146,7 +3146,7 @@ void test_qwen4_k8v4(const fs::path& tmp_dir) {
     }
 
 #if defined(STRATA_GPU_METAL)
-    // 3. Metal fail-closed check: --kv k8v4 --kv-block-cache must be rejected cleanly.
+    // 3. Metal fail-closed checks: --kv k8v4 with --kv-block-cache (solo & --batch) or --kv-resident must be rejected cleanly.
     {
         bool rejected = false;
         try {
@@ -3166,6 +3166,83 @@ void test_qwen4_k8v4(const fs::path& tmp_dir) {
             std::fprintf(stderr, "  Qwen4 k8v4 Metal --kv-block-cache threw unexpected exception: %s\n", e.what());
         }
         expect(rejected, "Qwen4 --kv k8v4: Metal rejects --kv-block-cache fail-closed");
+    }
+    {
+        bool rejected = false;
+        try {
+            Options o;
+            o.model = k8v4_path.string();
+            o.max_context = 512;
+            o.prompt_batch = 64;
+            o.batch = 2;
+            o.kv_grow = true;
+            o.kv_format = KvFmt::kK8V4;
+            o.kv_block_cache = 32;
+            o.kv_block_bypass = 16;
+            o.kv_resident = Engine::kBatchBlockRing;
+            (void) Engine::open(o);
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  Qwen4 k8v4 Metal --batch 2 --kv-block-cache threw unexpected exception: %s\n", e.what());
+        }
+        expect(rejected, "Qwen4 --kv k8v4: Metal rejects --batch 2 --kv-block-cache fail-closed");
+    }
+    {
+        bool rejected = false;
+        try {
+            Options o;
+            o.model = k8v4_path.string();
+            o.max_context = 512;
+            o.prompt_batch = 64;
+            o.kv_grow = true;
+            o.kv_format = KvFmt::kK8V4;
+            o.kv_resident = 256;
+            (void) Engine::open(o);
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  Qwen4 k8v4 Metal --kv-resident threw unexpected exception: %s\n", e.what());
+        }
+        expect(rejected, "Qwen4 --kv k8v4: Metal rejects --kv-resident without --kv-block-cache fail-closed");
+    }
+    // 3b. Metal precedence checks: default KvFmt::kAuto + --batch 2 --kv-block-cache and
+    //     --kv-whole (kv_grow=false) + --kv k8v4 --kv-block-cache must still open cleanly.
+    {
+        bool auto_batch_ok = false;
+        try {
+            Options o;
+            o.model = k8v4_path.string();
+            o.max_context = 256;
+            o.prompt_batch = 64;
+            o.batch = 2;
+            o.kv_grow = true;
+            o.kv_format = KvFmt::kAuto;
+            o.kv_block_cache = 1024;
+            o.kv_resident = Engine::kBatchBlockRing;
+            auto eng = Engine::open(o);
+            auto_batch_ok = (eng != nullptr);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  Qwen4 Metal kAuto --batch 2 --kv-block-cache threw: %s\n", e.what());
+        }
+        expect(auto_batch_ok, "Qwen4 Metal: default KvFmt::kAuto with --batch 2 --kv-block-cache opens cleanly");
+    }
+    {
+        bool whole_prec_ok = false;
+        try {
+            Options o;
+            o.model = k8v4_path.string();
+            o.max_context = 256;
+            o.prompt_batch = 64;
+            o.kv_grow = false;
+            o.kv_format = KvFmt::kK8V4;
+            o.kv_block_cache = 1024;
+            auto eng = Engine::open(o);
+            whole_prec_ok = (eng != nullptr);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  Qwen4 Metal --kv k8v4 --kv-whole --kv-block-cache threw: %s\n", e.what());
+        }
+        expect(whole_prec_ok, "Qwen4 Metal: --kv-whole takes precedence over --kv-block-cache with --kv k8v4");
     }
 #else
     const auto feed = [](Engine& e, const std::vector<int32_t>& ids) {

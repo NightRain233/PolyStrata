@@ -525,6 +525,68 @@ void test_dispatch_path_evaluators() {
     }
 }
 
+void test_format_pin_restore_json() {
+    using strata::poly::PinRestoreTrace;
+    using strata::poly::format_pin_restore_json;
+
+    PinRestoreTrace pr{};
+    pr.dur_ms = 12.34;
+    pr.total_dur_ms = 18.75;
+    pr.reused = 4096;
+    pr.prompt_tokens = 4200;
+    pr.branch_ms = 2.10;
+    pr.cut_ms = 0.40;
+    pr.kv_cow_hit = true;
+    pr.queue_wait_ms = 1.25;
+    pr.gdn_restore_ms = 3.45;
+    pr.copy_seq_ms = 4.11;
+    pr.kv_trim_ms = 2.30;
+    pr.req_id = "req-99";
+
+    const std::string j = format_pin_restore_json(pr, 1700000012345LL);
+    check(j.find('\n') == std::string::npos, "pin_restore: single-line JSON");
+    check(j ==
+              "{\"kind\":\"pin_restore\",\"ts_ms\":1700000012345,\"dur_ms\":12.34,\"total_dur_ms\":18.75,"
+              "\"reused\":4096,\"prompt_tokens\":4200,"
+              "\"branch_ms\":2.10,\"cut_ms\":0.40,\"kv_cow_hit\":1,"
+              "\"queue_wait_ms\":1.25,\"gdn_restore_ms\":3.45,"
+              "\"copy_seq_ms\":4.11,\"kv_trim_ms\":2.30,\"req_id\":\"req-99\"}",
+          "pin_restore: exact JSON layout with separate dur_ms and total_dur_ms");
+
+    // Empty req_id omits req_id field; negative, NaN, and +/-Inf durations sanitize to 0.00.
+    PinRestoreTrace pr_min{};
+    pr_min.dur_ms = -1.5;
+    pr_min.total_dur_ms = std::nan("");
+    pr_min.reused = 64;
+    pr_min.prompt_tokens = 128;
+    pr_min.branch_ms = INFINITY;
+    pr_min.cut_ms = -INFINITY;
+    pr_min.queue_wait_ms = -3.0;
+    pr_min.gdn_restore_ms = std::nan("");
+    pr_min.copy_seq_ms = INFINITY;
+    pr_min.kv_trim_ms = -5.0;
+    const std::string j_min = format_pin_restore_json(pr_min, 1000LL);
+    check(j_min ==
+              "{\"kind\":\"pin_restore\",\"ts_ms\":1000,\"dur_ms\":0.00,\"total_dur_ms\":0.00,"
+              "\"reused\":64,\"prompt_tokens\":128,"
+              "\"branch_ms\":0.00,\"cut_ms\":0.00,\"kv_cow_hit\":0,"
+              "\"queue_wait_ms\":0.00,\"gdn_restore_ms\":0.00,"
+              "\"copy_seq_ms\":0.00,\"kv_trim_ms\":0.00}",
+          "pin_restore: sanitizes negative/NaN/Inf durations across all 8 fields and omits empty req_id");
+
+    // Large finite floats forcing >512-byte snprintf dynamic resize produce complete, untruncated JSON.
+    PinRestoreTrace pr_big{};
+    pr_big.dur_ms = 1e200;
+    pr_big.total_dur_ms = 2e200;
+    pr_big.branch_ms = 3e200;
+    pr_big.req_id = "big-req";
+    const std::string j_big = format_pin_restore_json(pr_big, 2000LL);
+    check(j_big.size() > 512u, "pin_restore: large floats exercise >512-byte dynamic resize path");
+    check(j_big.find("{\"kind\":\"pin_restore\"") == 0u, "pin_restore: dynamic resize starts cleanly");
+    check(j_big.rfind(",\"req_id\":\"big-req\"}") == j_big.size() - std::string(",\"req_id\":\"big-req\"}").size(),
+          "pin_restore: dynamic resize preserves full suffix and closing brace");
+}
+
 void test_sample_process_memory() {
     const auto mem = strata::poly::sample_process_memory_mib();
 #if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
@@ -544,6 +606,7 @@ int main() {
     test_req_id_validation();
     test_decode_window();
     test_format_dispatch_summary_and_req_id_fields();
+    test_format_pin_restore_json();
     test_dispatch_path_evaluators();
     test_sample_process_memory();
     if (g_failed != 0) {

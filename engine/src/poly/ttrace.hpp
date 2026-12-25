@@ -608,4 +608,80 @@ inline std::string format_req_id_fields(const std::string& req_id,
     return out;
 }
 
+/// Payload fields for a TTRACE `pin_restore` event.
+/// `dur_ms` preserves pre-trim resume wall time for backward compatibility with TTRACE v1 consumers;
+/// `total_dur_ms` records full restore latency including `kv_trim_ms` and pre-`copy_seq_ms`.
+struct PinRestoreTrace {
+    double dur_ms = 0.0;
+    double total_dur_ms = 0.0;
+    int64_t reused = 0;
+    int64_t prompt_tokens = 0;
+    double branch_ms = 0.0;
+    double cut_ms = 0.0;
+    bool kv_cow_hit = false;
+    double queue_wait_ms = 0.0;
+    double gdn_restore_ms = 0.0;
+    double copy_seq_ms = 0.0;
+    double kv_trim_ms = 0.0;
+    std::string req_id;
+};
+
+/// Formats a compact single-line JSON payload for a TTRACE `pin_restore` event.
+inline std::string format_pin_restore_json(const PinRestoreTrace& ev, int64_t ts_ms) {
+    auto clean_ms = [](double v) noexcept { return (std::isfinite(v) && v > 0.0) ? v : 0.0; };
+    const double dur = clean_ms(ev.dur_ms);
+    const double total = clean_ms(ev.total_dur_ms);
+    const double branch = clean_ms(ev.branch_ms);
+    const double cut = clean_ms(ev.cut_ms);
+    const double qwait = clean_ms(ev.queue_wait_ms);
+    const double gdn = clean_ms(ev.gdn_restore_ms);
+    const double copy_seq = clean_ms(ev.copy_seq_ms);
+    const double kv_trim = clean_ms(ev.kv_trim_ms);
+    constexpr const char* kFmt =
+        "{\"kind\":\"pin_restore\",\"ts_ms\":%lld,\"dur_ms\":%.2f,\"total_dur_ms\":%.2f,"
+        "\"reused\":%lld,\"prompt_tokens\":%lld,"
+        "\"branch_ms\":%.2f,\"cut_ms\":%.2f,\"kv_cow_hit\":%d,"
+        "\"queue_wait_ms\":%.2f,\"gdn_restore_ms\":%.2f,"
+        "\"copy_seq_ms\":%.2f,\"kv_trim_ms\":%.2f";
+    constexpr const char* kFallback =
+        "{\"kind\":\"pin_restore\",\"ts_ms\":0,\"dur_ms\":0.00,\"total_dur_ms\":0.00,"
+        "\"reused\":0,\"prompt_tokens\":0,"
+        "\"branch_ms\":0.00,\"cut_ms\":0.00,\"kv_cow_hit\":0,"
+        "\"queue_wait_ms\":0.00,\"gdn_restore_ms\":0.00,"
+        "\"copy_seq_ms\":0.00,\"kv_trim_ms\":0.00";
+    char buf[512];
+    const int n = std::snprintf(
+        buf, sizeof(buf), kFmt,
+        static_cast<long long>(ts_ms), dur, total,
+        static_cast<long long>(ev.reused), static_cast<long long>(ev.prompt_tokens),
+        branch, cut, ev.kv_cow_hit ? 1 : 0,
+        qwait, gdn, copy_seq, kv_trim);
+    std::string out;
+    if (n < 0) {
+        out = kFallback;
+    } else if (static_cast<size_t>(n) < sizeof(buf)) {
+        out.assign(buf, static_cast<size_t>(n));
+    } else {
+        out.resize(static_cast<size_t>(n) + 1u);
+        const int n2 = std::snprintf(
+            &out[0], out.size(), kFmt,
+            static_cast<long long>(ts_ms), dur, total,
+            static_cast<long long>(ev.reused), static_cast<long long>(ev.prompt_tokens),
+            branch, cut, ev.kv_cow_hit ? 1 : 0,
+            qwait, gdn, copy_seq, kv_trim);
+        if (n2 > 0 && static_cast<size_t>(n2) < out.size()) {
+            out.resize(static_cast<size_t>(n2));
+        } else {
+            out = kFallback;
+        }
+    }
+    const std::string rid = format_req_id_fields(ev.req_id);
+    if (!rid.empty()) {
+        out.push_back(',');
+        out += rid;
+    }
+    out.push_back('}');
+    return out;
+}
+
 }  // namespace strata::poly
