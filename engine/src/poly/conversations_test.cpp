@@ -20313,13 +20313,14 @@ void multi_resident_disk_store_flush_and_teardown_test() {
 }
 #endif
 
+std::vector<int32_t> diverge_at(const std::vector<int32_t>& src, int64_t at, int seed, int tail_len = 40) {
+    std::vector<int32_t> out(src.begin(), src.begin() + (std::ptrdiff_t) at);
+    out.push_back(at < (int64_t) src.size() ? (src[(size_t) at] ^ 1) : 777777);
+    if (tail_len > 1) out = out + text(seed, tail_len - 1);
+    return out;
+}
+
 void drop_of_tight_tail_pair_cases() {
-    auto diverge_at = [](const std::vector<int32_t>& src, int64_t at, int seed, int tail_len = 40) {
-        std::vector<int32_t> out(src.begin(), src.begin() + (std::ptrdiff_t) at);
-        out.push_back(at < (int64_t) src.size() ? (src[(size_t) at] ^ 1) : 777777);
-        if (tail_len > 1) out = out + text(seed, tail_len - 1);
-        return out;
-    };
 
     // 1. 25-turn long-session trace (checkpoints=6, every=2048, radix_prefix=false, n=16000 + turn*1000,
     //    turn_at = n - 3, prompt_end = n - 1). Exercised on both step-by-step before() (far=0) and
@@ -20814,6 +20815,363 @@ void drop_of_tight_tail_pair_cases() {
 #endif
 }
 
+// Track 2 (#706): reading-interval proactive turn precommit (`GEN 0 prefill=1 commit_end=1`), exercising
+// `after_prompt(n, nullptr, 0)` across room switches, RAM parking, `.bcs` disk spill, idempotent exact hits,
+// `preserve_thinking=False` stripped-thinking rewrites, mid-prefill cancellation rewind, and tool-call turns.
+void proactive_turn_precommit_cases() {
+    auto precommit_end = [](Conversations<Fake>& kept, Fake& e, const std::vector<int32_t>& warm_ids,
+                            int64_t turn_pos) -> int64_t {
+        const int64_t n = (int64_t) warm_ids.size();
+        const int64_t r = kept.resume(warm_ids, /*allow_exact=*/true);
+        check(r >= 0 && r <= n && e.at == r, "precommit_end: resume leaves engine at r");
+        kept.turn_at(turn_pos);
+        for (int64_t i = r; i < n;) {
+            const int64_t m = kept.until_checkpoint(i, n - i);
+            kept.before(i, /*last=*/false);
+            e.eval(warm_ids.data() + i, m);
+            kept.read(warm_ids.data() + i, m);
+            i += m;
+        }
+        kept.after_prompt(n, nullptr, 0);
+        kept.prompt_was(n);
+        check(e.holds(warm_ids) && kept.seq() == warm_ids, "precommit_end: bit-exact engine state");
+        kept.release();
+        return r;
+    };
+
+    // 1a. End-of-reply after_prompt(n, nullptr, 0) preserves generated assistant KV + GDN state across room switch
+    //     and RAM parking while retaining turn_at for edit/retry.
+    {
+        CacheOptions o = options(/*park_mib=*/8, /*slots=*/3);
+        o.checkpoints = 6;
+        o.every = 2048;
+        o.radix_prefix = false;
+        Chat c(o);
+
+        // Room A: prompt 5000 (turn_at=4997), generates 2500 tokens (len=7500).
+        std::vector<int32_t> roomA = text(9800, 5000);
+        c.ask(roomA, /*reply=*/2500, /*turn=*/4997);
+        check(roomA.size() == 7500, "precommit 1a: Room A length after 2500-token reply is 7500");
+
+        // Proactive precommit reads 2 closing tokens (<|im_end|>\n -> n=7502) and commits checkpoint at 7502.
+        std::vector<int32_t> warmA = roomA + text(9801, 2);
+        check(warmA.size() == 7502, "precommit 1a: warmA has 7502 tokens");
+        const int64_t r_pre = precommit_end(c.kept, c.e, warmA, /*turn_pos=*/4997);
+        check(r_pre == 7500, "precommit 1a: precommit resumes at live tip 7500 and reads only 2 closing tokens");
+
+        // Both 7502 (end-of-reply) and 4997 (turn_at) must survive.
+        check(c.kept.max_reach(warmA + text(9802, 40)) == 7502,
+              "precommit 1a: 7502 end-of-reply mark survives");
+        check(c.kept.max_reach(diverge_at(warmA, 4998, 9803, 20)) == 4997,
+              "precommit 1a: turn_at=4997 survives alongside 7502");
+
+        // Switch to Room B -> parks Room A in RAM.
+        std::vector<int32_t> roomB = text(9810, 3000);
+        c.ask(roomB, /*reply=*/100, /*turn=*/2997);
+        check(c.kept.parked() == 1, "precommit 1a: Room A parked in RAM during Room B");
+
+        // Return to Room A with Turn k+1 (warmA + 40 user tokens): MUST restore at exact 7502 (0 assistant re-read).
+        std::vector<int32_t> turn2A = warmA + text(9804, 40);
+        check(c.kept.max_reach(turn2A) == 7502,
+              "precommit 1a: parked Room A exposes exact 7502 for Turn k+1");
+        check(c.kept.max_reach(diverge_at(warmA, 4998, 9805, 50)) == 4997,
+              "precommit 1a: parked Room A exposes exact turn_at=4997 for Turn k edit/retry");
+        const int64_t r_t2 = c.ask(turn2A, /*reply=*/10, /*turn=*/(int64_t) turn2A.size() - 3);
+        check(r_t2 == 7502 && c.e.holds(turn2A),
+              "precommit 1a: Room A Turn k+1 restores from RAM park at exact 7502 bit-exact");
+    }
+    // 1a-retry: Returning from RAM park to edit/retry Turn k (before Turn k+1 runs) hits exact turn_at=4997.
+    {
+        CacheOptions o = options(/*park_mib=*/8, /*slots=*/3);
+        o.checkpoints = 6;
+        o.every = 2048;
+        o.radix_prefix = false;
+        Chat c(o);
+
+        std::vector<int32_t> roomA = text(9806, 5000);
+        c.ask(roomA, /*reply=*/2500, /*turn=*/4997);
+        std::vector<int32_t> warmA = roomA + text(9807, 2);
+        check(precommit_end(c.kept, c.e, warmA, /*turn_pos=*/4997) == 7500,
+              "precommit 1a-retry: Room A precommits 2 closing tokens to 7502");
+        std::vector<int32_t> roomB = text(9808, 3000);
+        c.ask(roomB, /*reply=*/100, /*turn=*/2997);
+        check(c.kept.parked() == 1, "precommit 1a-retry: Room A parked in RAM during Room B");
+
+        std::vector<int32_t> retryA = diverge_at(warmA, 4998, 9809, 50);
+        const int64_t r_retry = c.ask(retryA, /*reply=*/5, /*turn=*/(int64_t) retryA.size() - 3);
+        check(r_retry == 4997 && c.e.holds(retryA),
+              "precommit 1a-retry: editing/retrying Turn k from RAM park hits turn_at=4997 bit-exact");
+    }
+
+#if STRATA_POLY_HAVE_DISK_STORE
+    // 1b. Same Room A 7502 + turn_at=4997 end-of-reply precommit survives tight park_mib LRU eviction to .bcs disk!
+    {
+        const std::string dir = disk_test_dir("precommit_bcs");
+        {
+            CacheOptions o = options(/*park_mib=*/1, /*slots=*/2);
+            o.checkpoints = 6;
+            o.every = 2048;
+            o.park_checkpoints = 0;
+            o.radix_prefix = false;
+            o.disk_dir = dir;
+            o.disk_mib = 64;
+            o.disk_min_tokens = 1024;
+            o.disk_space_floor_bytes = 0;
+            o.read_disk_env = false;
+            Chat c(o);
+            c.e.state = 128 << 10;   // Room A (~757 KiB) fits in 1 MiB; + Room B (~581 KiB) triggers LRU spill to .bcs
+            check(c.kept.disk_enabled(), "precommit 1b .bcs: DiskConversationStore enabled");
+
+            // Room A: prompt 5000 (turn_at=4997) + 2500 reply + 2 closing tokens precommit -> 7502.
+            std::vector<int32_t> roomA = text(9820, 5000);
+            c.ask(roomA, /*reply=*/2500, /*turn=*/4997);
+            std::vector<int32_t> warmA = roomA + text(9821, 2);
+            check(precommit_end(c.kept, c.e, warmA, /*turn_pos=*/4997) == 7500,
+                  "precommit 1b .bcs: Room A precommits 2 closing tokens to 7502");
+
+            // Room B parks Room A in RAM; Room C parks Room B and spills Room A to .bcs disk.
+            std::vector<int32_t> roomB = text(9822, 4400);
+            c.ask(roomB, /*reply=*/100, /*turn=*/4397);
+            std::vector<int32_t> roomC = text(9823, 4400);
+            c.ask(roomC, /*reply=*/100, /*turn=*/4397);
+            check(c.kept.flush_disk_for(std::chrono::milliseconds(5000)),
+                  "precommit 1b .bcs: drained async disk writes");
+            check(c.kept.evictions() >= 1 && c.kept.disk_stats().files >= 1,
+                  "precommit 1b .bcs: Room A spilled to .bcs disk tier");
+
+            std::vector<int32_t> turn2A = warmA + text(9824, 40);
+            check(c.kept.max_reach(turn2A) == 0,
+                  "precommit 1b .bcs: Room A evicted from RAM before disk restore");
+            const uint64_t restored_before = c.kept.disk_stats().restored;
+            const int64_t r_t2 = c.ask(turn2A, /*reply=*/10, /*turn=*/(int64_t) turn2A.size() - 3);
+            check(r_t2 == 7502 && c.kept.disk_stats().restored == restored_before + 1 && c.e.holds(turn2A),
+                  "precommit 1b .bcs: Room A restores from .bcs at exact 7502 bit-exact");
+        }
+        std::error_code ec;
+        std::filesystem::remove_all(std::filesystem::path(dir), ec);
+    }
+    // 1b-retry: Turn k edit/retry at turn_at=4997 ALSO survives the .bcs spill/restore round-trip bit-exact.
+    {
+        const std::string dir = disk_test_dir("precommit_bcs_retry");
+        {
+            CacheOptions o = options(/*park_mib=*/1, /*slots=*/2);
+            o.checkpoints = 6;
+            o.every = 2048;
+            o.park_checkpoints = 0;
+            o.radix_prefix = false;
+            o.disk_dir = dir;
+            o.disk_mib = 64;
+            o.disk_min_tokens = 1024;
+            o.disk_space_floor_bytes = 0;
+            o.read_disk_env = false;
+            Chat c(o);
+            c.e.state = 128 << 10;
+            check(c.kept.disk_enabled(), "precommit 1b-retry .bcs: DiskConversationStore enabled");
+
+            std::vector<int32_t> roomA = text(9826, 5000);
+            c.ask(roomA, /*reply=*/2500, /*turn=*/4997);
+            std::vector<int32_t> warmA = roomA + text(9827, 2);
+            check(precommit_end(c.kept, c.e, warmA, /*turn_pos=*/4997) == 7500,
+                  "precommit 1b-retry .bcs: Room A precommits 2 closing tokens to 7502");
+
+            std::vector<int32_t> roomB = text(9828, 4400);
+            c.ask(roomB, /*reply=*/100, /*turn=*/4397);
+            std::vector<int32_t> roomC = text(9829, 4400);
+            c.ask(roomC, /*reply=*/100, /*turn=*/4397);
+            check(c.kept.flush_disk_for(std::chrono::milliseconds(5000)),
+                  "precommit 1b-retry .bcs: drained async disk writes");
+            check(c.kept.evictions() >= 1 && c.kept.disk_stats().files >= 1,
+                  "precommit 1b-retry .bcs: Room A spilled to .bcs disk tier");
+
+            std::vector<int32_t> retryA = diverge_at(warmA, 4998, 9825, 40);
+            check(c.kept.max_reach(retryA) == 0,
+                  "precommit 1b-retry .bcs: Room A evicted from RAM before disk restore");
+            const uint64_t restored_before = c.kept.disk_stats().restored;
+            const int64_t r_retry = c.ask(retryA, /*reply=*/4, /*turn=*/(int64_t) retryA.size() - 3);
+            check(r_retry == 4997 && c.kept.disk_stats().restored == restored_before + 1 && c.e.holds(retryA),
+                  "precommit 1b-retry .bcs: Room A turn_at=4997 survived .bcs spill/restore bit-exact");
+        }
+        std::error_code ec;
+        std::filesystem::remove_all(std::filesystem::path(dir), ec);
+    }
+#endif
+
+    // 2. Exact-match r.resume == n idempotency + null-logits safety.
+    {
+        CacheOptions o = options(/*park_mib=*/4, /*slots=*/2);
+        o.checkpoints = 6;
+        o.every = 2048;
+        o.radix_prefix = false;
+        Fake e;
+        Conversations<Fake> kept(e, o);
+
+        std::vector<int32_t> p = text(9830, 3000);
+        check(kept.resume(p, /*allow_exact=*/true) == 0, "precommit 2: fresh resume == 0");
+        kept.turn_at(2997);
+        for (int64_t i = 0; i < (int64_t) p.size();) {
+            const int64_t m = kept.until_checkpoint(i, (int64_t) p.size() - i);
+            kept.before(i, /*last=*/false);
+            e.eval(p.data() + i, m);
+            kept.read(p.data() + i, m);
+            i += m;
+        }
+        kept.prompt_was((int64_t) p.size());
+        // Live tip is now at n=3000 with NO checkpoint at 3000 yet (only 2048 and 2997).
+        const int64_t saves_before = e.save_state_calls;
+        check(kept.resume(p, /*allow_exact=*/true) == 3000,
+              "precommit 2: exact resume at live tip returns n=3000");
+        kept.after_prompt(3000, nullptr, 0);
+        check(e.save_state_calls == saves_before + 1,
+              "precommit 2: first after_prompt(3000, nullptr, 0) writes missing mark at n");
+
+        // Repeating after_prompt(3000, nullptr, 0) is idempotent (no duplicate mark or extra save_state).
+        kept.after_prompt(3000, nullptr, 0);
+        check(e.save_state_calls == saves_before + 1,
+              "precommit 2: repeated after_prompt(3000, nullptr, 0) does not duplicate mark");
+
+        // allow_exact=true returns exact n=3000.
+        check(kept.resume(p, /*allow_exact=*/true) == 3000 && e.holds(p),
+              "precommit 2: resume(p, allow_exact=true) returns 3000");
+
+        // allow_exact=false with allow_exact_logits=true MUST NOT return 3000 when mark has null logits;
+        // it safely falls back to < n with resumed_logits() == nullptr so the final token is evaluated.
+        const int64_t r_logits = kept.resume(p, /*allow_exact=*/false, /*ephemeral=*/false,
+                                             /*allow_exact_logits=*/true);
+        check(r_logits < 3000 && r_logits == 2997 && kept.resumed_logits() == nullptr &&
+                  kept.resumed_logits_count() == 0,
+              "precommit 2: null-logits mark refuses exact-logits shortcut and lands at 2997");
+        e.eval(p.data() + r_logits, (int64_t) p.size() - r_logits);
+        kept.read(p.data() + r_logits, (int64_t) p.size() - r_logits);
+        check(e.holds(p), "precommit 2: evaluating remaining tokens after null-logits fallback is bit-exact");
+    }
+
+    // 3. preserve_thinking=False stripped-thinking proactive precommit.
+    {
+        CacheOptions o = options(/*park_mib=*/8, /*slots=*/3);
+        o.checkpoints = 6;
+        o.every = 2048;
+        o.radix_prefix = false;
+        Chat c(o);
+
+        // Turn k prompt 5000 (turn_at=4997); reply had <think>(800) + answer(1200) -> 7000 tokens.
+        std::vector<int32_t> prompt = text(9840, 5000);
+        std::vector<int32_t> live = prompt;
+        c.ask(live, /*reply=*/2000, /*turn=*/4997);
+        check(live.size() == 7000, "precommit 3: live sequence length after think+answer reply is 7000");
+
+        // Canonical stripped turn: prefix up to turn_at=4997 + stripped answer (1200) + <|im_end|>\n (2) = 6199.
+        std::vector<int32_t> stripped(prompt.begin(), prompt.begin() + 4997);
+        stripped = stripped + text(9841, 1200) + text(9842, 2);
+        const int64_t n_stripped = (int64_t) stripped.size();
+        check(n_stripped == 6199, "precommit 3: stripped canonical warm_ids has 6199 tokens");
+
+        const int64_t r_pre = precommit_end(c.kept, c.e, stripped, /*turn_pos=*/4997);
+        check(r_pre == 4997, "precommit 3: stripped-thinking precommit rewinds cleanly to turn_at=4997");
+
+        // Park Room A by switching to Room B, then return with Turn k+1 (stripped + 40 user tokens).
+        // Branching at 4997 may also park the prior pre-strip branch, so parked() >= 1.
+        std::vector<int32_t> roomB = text(9845, 2200);
+        c.ask(roomB, /*reply=*/50, /*turn=*/2197);
+        std::vector<int32_t> next_turn = stripped + text(9843, 40);
+        check(c.kept.parked() >= 1 && c.kept.max_reach(next_turn) == n_stripped,
+              "precommit 3: Room A stripped branch parked and exposes exact n_stripped=6199");
+
+        const int64_t r_next = c.ask(next_turn, /*reply=*/10, /*turn=*/(int64_t) next_turn.size() - 3);
+        check(r_next == n_stripped && c.e.holds(next_turn),
+              "precommit 3: Turn k+1 hits exact n_stripped=6199 with bit-exact state");
+    }
+
+    // 4. Mid-prefill cancellation / rewind safety (does not corrupt earlier marks or parked Room B).
+    {
+        CacheOptions o = options(/*park_mib=*/8, /*slots=*/3);
+        o.checkpoints = 6;
+        o.every = 2048;
+        o.radix_prefix = false;
+        Chat c(o);
+
+        // Room B runs first and will be parked when Room A runs.
+        std::vector<int32_t> roomB = text(9850, 3200);
+        c.ask(roomB, /*reply=*/80, /*turn=*/3197);
+        std::vector<int32_t> warmB = roomB + text(9851, 2);
+        check(precommit_end(c.kept, c.e, warmB, /*turn_pos=*/3197) == 3280,
+              "precommit 4: Room B precommitted at 3282");
+
+        // Room A finishes Turn k (prompt 5000, turn_at=4997, reply 1200); Room B is parked.
+        std::vector<int32_t> promptA = text(9852, 5000);
+        std::vector<int32_t> liveA = promptA;
+        c.ask(liveA, /*reply=*/1200, /*turn=*/4997);
+        check(c.kept.parked() == 1, "precommit 4: Room B parked while Room A active");
+
+        // Start a stripped-thinking precommit on Room A that gets cancelled halfway through engine.read().
+        std::vector<int32_t> strippedA(promptA.begin(), promptA.begin() + 4997);
+        strippedA = strippedA + text(9853, 1200) + text(9854, 2);
+        const int64_t r_start = c.kept.resume(strippedA, /*allow_exact=*/true);
+        check(r_start == 4997, "precommit 4: cancelled precommit starts from turn_at=4997");
+        c.kept.turn_at(4997);
+        std::vector<std::pair<int64_t, uint8_t*>> due;
+        c.kept.before(4997, /*last=*/false);
+        c.kept.inside(4997, 1202, due);
+        // Simulate partial read of 400 tokens followed by cancel -> rewind() (without calling read() or after_prompt()).
+        c.e.eval(strippedA.data() + 4997, 400);
+        const int64_t rw = c.kept.rewind();
+        check(rw == 4997, "precommit 4: rewind() restores cleanly to turn_at=4997");
+        std::vector<int32_t> prefix4997(promptA.begin(), promptA.begin() + 4997);
+        check(c.e.holds(prefix4997) && c.kept.seq() == prefix4997,
+              "precommit 4: engine and conversation hold exact prefix4997 after rewind()");
+
+        // Earlier marks (4096) and turn_at (4997) are intact; next Room A turn succeeds bit-exact.
+        check(c.kept.max_reach(diverge_at(prefix4997, 4500, 9855, 20)) == 4096,
+              "precommit 4: earlier checkpoint 4096 intact after rewind");
+        std::vector<int32_t> nextA = prefix4997 + text(9856, 300);
+        const int64_t r_nextA = c.ask(nextA, /*reply=*/10, /*turn=*/(int64_t) nextA.size() - 3);
+        check(r_nextA == 4997 && c.e.holds(nextA),
+              "precommit 4: Room A resumes cleanly at 4997 after cancelled precommit");
+
+        // Room B parked state is completely uncorrupted and hits exact 3282.
+        std::vector<int32_t> nextB = warmB + text(9857, 30);
+        const int64_t r_nextB = c.ask(nextB, /*reply=*/10, /*turn=*/(int64_t) nextB.size() - 3);
+        check(r_nextB == 3282 && c.e.holds(nextB),
+              "precommit 4: parked Room B uncorrupted and hits exact 3282");
+    }
+
+    // 5. Tool-call turn (thinking preserved across tool response) + multi-room isolation.
+    {
+        CacheOptions o = options(/*park_mib=*/8, /*slots=*/3);
+        o.checkpoints = 6;
+        o.every = 2048;
+        o.radix_prefix = false;
+        Chat c(o);
+
+        // Room A: prompt 5000 (turn_at=4997), generates thinking (600) + tool call (200) -> 5800 tokens.
+        std::vector<int32_t> roomA = text(9860, 5000);
+        c.ask(roomA, /*reply=*/800, /*turn=*/4997);
+        std::vector<int32_t> warmA = roomA + text(9861, 2);   // <|im_end|>\n -> nA = 5802
+        check(warmA.size() == 5802, "precommit 5: Room A tool-call warmA has 5802 tokens");
+        check(precommit_end(c.kept, c.e, warmA, /*turn_pos=*/4997) == 5800,
+              "precommit 5: Room A precommits tool-call turn closing tail to 5802");
+
+        // Room B runs its own turn and precommits to nB = 4502, parking Room A.
+        std::vector<int32_t> roomB = text(9870, 4200);
+        c.ask(roomB, /*reply=*/300, /*turn=*/4197);
+        std::vector<int32_t> warmB = roomB + text(9871, 2);   // nB = 4502
+        check(precommit_end(c.kept, c.e, warmB, /*turn_pos=*/4197) == 4500,
+              "precommit 5: Room B precommits closing tail to 4502");
+        check(c.kept.parked() == 1, "precommit 5: Room A parked while Room B active");
+
+        // Room A resumes with tool response (+120 tokens): MUST hit exact nA=5802 with thinking intact.
+        std::vector<int32_t> toolRespA = warmA + text(9862, 120);
+        const int64_t rA = c.ask(toolRespA, /*reply=*/25, /*turn=*/(int64_t) toolRespA.size() - 3);
+        check(rA == 5802 && c.e.holds(toolRespA),
+              "precommit 5: Room A tool-response turn hits exact 5802 bit-exact");
+
+        // Room B resumes with its next turn (+50 tokens): MUST hit exact nB=4502, zero cross-room bleed.
+        std::vector<int32_t> nextB = warmB + text(9872, 50);
+        const int64_t rB = c.ask(nextB, /*reply=*/15, /*turn=*/(int64_t) nextB.size() - 3);
+        check(rB == 4502 && c.e.holds(nextB),
+              "precommit 5: Room B remains uncorrupted and hits exact 4502 bit-exact");
+    }
+}
+
 int main() {
     spill();
     spill_read_pin_releases_heap();
@@ -20901,6 +21259,7 @@ int main() {
 #endif
     cached_logits_exact_resume_cases();
     drop_of_tight_tail_pair_cases();
+    proactive_turn_precommit_cases();
     std::printf("conversations_test: %d checks passed\n", checks);
     return 0;
 }
