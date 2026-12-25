@@ -47406,7 +47406,7 @@
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 299,
+     "line": 300,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -47529,6 +47529,39 @@
    "status": "rollback",
    "owner": "poly-engine",
    "note": "Default OFF (0); set =1 to fuse the first decode step across coalesced BCO lead and follower slots into a single batch step. Default ON on Metal verified Apple10 >= 64 GiB (apple10-64g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_BCO_NO_SPLIT_MARK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 305,
+     "backend": "cuda-hip",
+     "fn": "env_flag_truthy"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly-engine",
+   "note": "Default OFF (0); set =1 to suppress mid-read split marks (tail_mark_, periodic every, and mid-suffix turn_) on coalesced BCO lead sequences whose own unread suffix fits within engine.max_rows() so lead and followers merge into a single prefill pack.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -74534,7 +74567,7 @@
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 11590,
+     "line": 11609,
      "backend": "cuda-hip",
      "fn": "env_flag_truthy"
     }
@@ -74572,7 +74605,7 @@
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 11591,
+     "line": 11610,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
