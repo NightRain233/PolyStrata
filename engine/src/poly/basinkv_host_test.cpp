@@ -4,6 +4,7 @@
 
 #include <cmath>
 #include <algorithm>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -520,8 +521,158 @@ void test_paged_pool_sizing_and_footprint() {
     expect_true(uninit_pool.vram_bytes() == 0u, "uninitialized host-only BasinKvPool reports 0 vram_bytes");
 }
 
+void test_reseed_diff_skip_policy() {
+    constexpr int32_t W      = 128;
+    constexpr int32_t B      = 16;
+    constexpr int32_t sink   = 4;
+    constexpr int32_t sparse = 112;
+    constexpr int32_t local  = 12;
+    constexpr int32_t lstart = sink + sparse;  // 116
+    constexpr int32_t tslot  = W - 1;          // 127
+    static_assert(sink + sparse + local == W, "geometry sum");
+
+    // 1) Realistic cross-block rollback: 2515 (157 full + 3 open) -> 2506 (156 full + 10 open).
+    //    Simulate 1 sparse slot displaced into the local ring (old block 145 -> backfilled 144).
+    {
+        const int32_t old_len = 2515;
+        const int32_t new_len = 2506;
+        const int32_t full_blks = new_len / B;  // 156
+        std::vector<int32_t> old_g(W, -1), new_g(W, -1);
+
+        // Sink slots [0, 4)
+        for (int32_t s = 0; s < sink; ++s) {
+            old_g[s] = s;
+            new_g[s] = s;
+        }
+        // Preserved sparse slots [4, 115) and displaced sparse slot 115
+        for (int32_t s = sink; s < lstart - 1; ++s) {
+            old_g[s] = s;
+            new_g[s] = s;
+        }
+        old_g[lstart - 1] = 145;
+        new_g[lstart - 1] = 144;
+        // Local ring [116, 127): old had [146..156], new has [145..155] in canonical ring slots
+        for (int32_t b = 146; b < 157; ++b) {
+            const int32_t rs = lstart + (b % (local - 1));
+            old_g[rs] = b;
+        }
+        for (int32_t b = 145; b < 156; ++b) {
+            const int32_t rs = lstart + (b % (local - 1));
+            new_g[rs] = b;
+        }
+        // Open tail slot 127: old had 157, new has 156 (== full_blks, handled separately)
+        old_g[tslot] = 157;
+        new_g[tslot] = 156;
+
+        int32_t dirty_skip = 0;
+        int32_t dirty_full = 0;
+        int32_t dirty_def  = 0;
+        for (int32_t s = 0; s < W; ++s) {
+            const bool need_skip = basinkv_slot_needs_reseed(
+                /*allow_diff_skip=*/true, /*hot_slab_deferred=*/false,
+                old_len, new_len, W, B, lstart, s, old_g[s], new_g[s]);
+            const bool need_full = basinkv_slot_needs_reseed(
+                /*allow_diff_skip=*/false, /*hot_slab_deferred=*/false,
+                old_len, new_len, W, B, lstart, s, old_g[s], new_g[s]);
+            const bool need_def = basinkv_slot_needs_reseed(
+                /*allow_diff_skip=*/true, /*hot_slab_deferred=*/true,
+                old_len, new_len, W, B, lstart, s, old_g[s], new_g[s]);
+
+            if (s < sink) {
+                expect_true(!need_skip, "cross-block diff-skip skips unchanged sink slot");
+            } else if (s < lstart - 1) {
+                expect_true(!need_skip, "cross-block diff-skip skips unchanged sparse slot");
+            } else if (s == lstart - 1) {
+                expect_true(need_skip, "cross-block diff-skip reseeds replaced/backfilled sparse slot");
+            } else if (s < tslot) {
+                expect_true(need_skip, "cross-block diff-skip reseeds local ring slot even when old_blk == new_blk");
+            } else {
+                expect_true(!need_skip && !need_full && !need_def,
+                            "open tail slot (new_blk == full_blks) excluded from full-block reseed");
+            }
+            if (s < tslot) {
+                expect_true(need_full, "allow_diff_skip=false reseeds all valid full slots");
+                expect_true(need_def, "hot_slab_deferred=true forces full reseed even with allow_diff_skip=true");
+            }
+            dirty_skip += need_skip ? 1 : 0;
+            dirty_full += need_full ? 1 : 0;
+            dirty_def  += need_def ? 1 : 0;
+        }
+        expect_true(full_blks == 156, "2506 / 16 == 156");
+        expect_true(dirty_skip == 12, "cross-block diff-skip marks exactly 12 dirty slots (11 ring + 1 replaced sparse)");
+        expect_true(dirty_full == 127, "allow_diff_skip=false marks all 127 full slots dirty");
+        expect_true(dirty_def == 127, "hot_slab_deferred=true marks all 127 full slots dirty");
+    }
+
+    // 2) Exact block-boundary rollback: 2515 -> 2496 (full_blks=156, open=0, tslot holds full block 155).
+    {
+        const int32_t old_len = 2515;
+        const int32_t new_len = 2496;
+        int32_t dirty_skip = 0;
+        int32_t dirty_full = 0;
+        int32_t dirty_def  = 0;
+        for (int32_t s = 0; s < W; ++s) {
+            const int32_t old_blk = (s < lstart) ? s : (146 + (s - lstart));
+            const int32_t new_blk = (s < lstart) ? s : (144 + (s - lstart));
+            const bool need_skip = basinkv_slot_needs_reseed(
+                true, false, old_len, new_len, W, B, lstart, s, old_blk, new_blk);
+            const bool need_full = basinkv_slot_needs_reseed(
+                false, false, old_len, new_len, W, B, lstart, s, old_blk, new_blk);
+            const bool need_def = basinkv_slot_needs_reseed(
+                true, true, old_len, new_len, W, B, lstart, s, old_blk, new_blk);
+            if (s < lstart) {
+                expect_true(!need_skip, "exact-boundary diff-skip skips unchanged sink/sparse slots");
+            } else {
+                expect_true(need_skip, "exact-boundary diff-skip reseeds local ring and full tslot (155 < 156)");
+            }
+            expect_true(need_full && need_def, "exact-boundary full/deferred reseeds all 128 slots");
+            dirty_skip += need_skip ? 1 : 0;
+            dirty_full += need_full ? 1 : 0;
+            dirty_def  += need_def ? 1 : 0;
+        }
+        expect_true(dirty_skip == local, "exact-boundary diff-skip reseeds exactly local (12) slots");
+        expect_true(dirty_full == W && dirty_def == W, "exact-boundary full/deferred reseeds all 128 slots");
+    }
+
+    // 3) Transitions across W * B = 2048 and short->short must always force full reseed.
+    expect_true(basinkv_slot_needs_reseed(true, false, 2064, 2048, W, B, lstart, 0, 0, 0),
+                "long->short crossing W*B (new_seq_len == W*B) forces reseed");
+    expect_true(basinkv_slot_needs_reseed(true, false, 2048, 2064, W, B, lstart, 0, 0, 0),
+                "short->long crossing W*B (old_seq_len == W*B) forces reseed");
+    expect_true(basinkv_slot_needs_reseed(true, false, 500, 400, W, B, lstart, 0, 0, 0),
+                "short->short rollback forces reseed");
+    expect_true(!basinkv_slot_needs_reseed(true, false, 2049, 2049, W, B, lstart, 0, 0, 0),
+                "strictly > W*B on both sides allows diff-skip for unchanged sink slot");
+    expect_true(basinkv_slot_needs_reseed(true, false, 2064, 2064, W, B, lstart, 4, -1, 4),
+                "old_blk == -1 (unavailable old page table) forces reseed");
+
+    // 4) Edge / hostile inputs and int32 overflow safety for W * B.
+    expect_true(!basinkv_slot_needs_reseed(true, false, 2515, 2506, W, B, lstart, 0, 0, -1),
+                "new_blk == -1 returns false");
+    expect_true(!basinkv_slot_needs_reseed(true, false, 2515, 2506, W, B, lstart, 127, 156, 156),
+                "new_blk == full_blks returns false");
+    expect_true(!basinkv_slot_needs_reseed(true, false, 2515, 2506, W, B, lstart, 127, 157, 157),
+                "new_blk > full_blks returns false");
+    expect_true(!basinkv_slot_needs_reseed(true, false, 2515, 2506, W, B, lstart, -1, 0, 0),
+                "negative slot returns false");
+    expect_true(!basinkv_slot_needs_reseed(true, false, 2515, 2506, W, B, lstart, W, 0, 0),
+                "slot == W returns false");
+    expect_true(!basinkv_slot_needs_reseed(true, false, 2515, 2506, W, 0, lstart, 0, 0, 0),
+                "B == 0 returns false");
+    expect_true(!basinkv_slot_needs_reseed(true, false, 2515, 2506, 0, B, lstart, 0, 0, 0),
+                "W == 0 returns false");
+    expect_true(!basinkv_slot_needs_reseed(true, false, 2515, 0, W, B, lstart, 0, 0, 0),
+                "new_seq_len == 0 returns false");
+    expect_true(!basinkv_slot_needs_reseed(true, false, 2515, -16, W, B, lstart, 0, 0, 0),
+                "negative new_seq_len returns false");
+    // 100000 * 100000 = 1e10 > INT32_MAX: int64_t resident prevents signed overflow wrap.
+    expect_true(basinkv_slot_needs_reseed(true, false, INT32_MAX, INT32_MAX, 100000, 100000, 1000, 0, 0, 0),
+                "huge W * B does not overflow int32 and forces reseed");
+}
+
 int main() {
     test_paged_pool_sizing_and_footprint();
+    test_reseed_diff_skip_policy();
     test_partition_window();
     test_parsers();
     test_validate_and_alpha();

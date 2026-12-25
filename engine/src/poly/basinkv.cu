@@ -2117,10 +2117,9 @@ __global__ void rebuild_page_table_uva_kernel(
         __syncthreads();
 
         for (int32_t s = tid; s < W; s += static_cast<int32_t>(blockDim.x)) {
-            const int32_t b = g_row[s];
-            const bool valid_full = (b >= 0 && b < full_blks);
-            const bool unchanged  = allow_diff_skip && (old_seq_len > W * B) && (s < lstart) && (old_g[s] == b);
-            dirty_row[s] = (valid_full && !unchanged) ? 1u : 0u;
+            dirty_row[s] = basinkv_slot_needs_reseed(
+                allow_diff_skip, /*hot_slab_deferred=*/false,
+                old_seq_len, new_seq_len, W, B, lstart, s, old_g[s], g_row[s]) ? 1u : 0u;
         }
     } else {
         for (int32_t s = tid; s < W; s += static_cast<int32_t>(blockDim.x)) {
@@ -5073,7 +5072,7 @@ struct BasinKvPool::Impl {
                 }
                 bck(cudaGetLastError(), "reseed_hot_from_host_kernel");
             } else {
-                // Non-UVA: gather all resident full blocks via staging
+                // Non-UVA: gather dirty resident full blocks via staging
                 const size_t hd = static_cast<size_t>(cfg.host_kv_dim());
                 const size_t be = static_cast<size_t>(B) * hd;
                 std::vector<int8_t> pk, pv;
@@ -5081,8 +5080,13 @@ struct BasinKvPool::Impl {
                 std::vector<int32_t> ph, ps;
                 for (int32_t h = 0; h < H; ++h) {
                     for (int32_t s = 0; s < W; ++s) {
-                        int32_t blk = g2c[static_cast<size_t>(h) * W + s];
-                        if (blk < 0 || blk >= full_blks) continue;
+                        const int32_t blk = g2c[static_cast<size_t>(h) * W + s];
+                        const int32_t old_blk = old_g2c.empty() ? -1 : old_g2c[static_cast<size_t>(h) * W + s];
+                        if (!basinkv_slot_needs_reseed(allow_diff_skip, st.hot_slab_deferred,
+                                                       prev_hot_seq_len, new_seq_len,
+                                                       W, B, lstart, s, old_blk, blk)) {
+                            continue;
+                        }
                         const size_t idx = static_cast<size_t>(h) * M + static_cast<size_t>(blk);
                         const size_t cur = ph.size();
                         pk.resize((cur + 1) * be); pv.resize((cur + 1) * be);
@@ -6098,7 +6102,11 @@ void BasinKvPool::truncate_layer(int32_t layer, int32_t new_seq_len, void* main_
             tail_from_slot = dst_slot;
         }
     }
-    impl_->rebuild_hot_slab_for_len(layer, new_seq_len, /*preserve_sparse=*/true, tail_from_slot, ms);
+    // Unchanged sink/sparse slots [0, lstart) remain valid in the hot slab across block-boundary
+    // speculative rollbacks; eff_diff_skip inside rebuild_hot_slab_for_len automatically forces a
+    // full reseed when hot_slab_deferred is set or either length is <= W * B.
+    impl_->rebuild_hot_slab_for_len(layer, new_seq_len, /*preserve_sparse=*/true, tail_from_slot, ms,
+                                    /*allow_diff_skip=*/true);
     }();
     impl_->record_write_stream(ms);
     // Paged: drop block mappings past the rows the cold tier still holds (after every kernel above
