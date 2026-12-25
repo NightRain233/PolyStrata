@@ -2006,6 +2006,10 @@ void planar_q6_n8_gemm_f32_indexed(const void* w_n8, const int32_t* row_ids, int
 namespace metal_detail {
 
 bool verify_planar_pack_a10_pipelines_compile(std::string* err_out) {
+    if (metal_force_m3_enabled()) {
+        if (err_out) *err_out = "skipped (STRATA_METAL_FORCE_M3=1)";
+        return true;
+    }
 #if defined(__APPLE__)
     if (__builtin_available(macOS 26.0, *)) {
         static constexpr const char* kKernels[23] = {

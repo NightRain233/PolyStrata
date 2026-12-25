@@ -556,6 +556,11 @@ int test_q8_k8_prefill_mmq_parity(g::Stream stream) {
 }
 
 int test_q8_k8_prefill_i8_parity(g::Stream stream) {
+    if (p::metal_detail::mm_backend() != p::metal_detail::MmBackend::Metal4Mpp) {
+        std::printf("SKIP q8_k8_Mmq_i8 (requires Metal 4 MPP backend, current=%s)\n",
+                    p::metal_detail::mm_backend_name());
+        return 0;
+    }
     int bad = 0;
     g::metal::set_optimize(true);
     p::metal_detail::allow_mm_rows(true);

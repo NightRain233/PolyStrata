@@ -115,14 +115,20 @@ const std::string& moe_mpp_source() {
 }
 
 bool moe_mpp_ready() {
+    if (metal_force_m3_enabled()) return false;
     static const bool ok = [] {
-        std::string err;
-        return strata::poly::metal_detail::pipeline("poly_moe_mpp", moe_mpp_source().c_str(), "poly_moe_plan_scan", err) != nullptr;
+        try {
+            std::string err;
+            return strata::poly::metal_detail::pipeline("poly_moe_mpp", moe_mpp_source().c_str(), "poly_moe_plan_scan", err) != nullptr;
+        } catch (...) {
+            return false;
+        }
     }();
     return ok;
 }
 
 bool moe_mpp_tg_exact_ready() noexcept {
+    if (metal_force_m3_enabled()) return false;
     static const bool ok = [] {
         try {
             std::string err;
@@ -166,14 +172,18 @@ template [[host_name("poly_coop_layout_64")]] kernel decltype(poly_coop_layout<6
 )MSL";
 
 bool probe_coop_k4_hw() {
-    if (!is_apple10()) return false;
+    if (metal_force_m3_enabled() || !is_apple10()) return false;
     if (const char* e = std::getenv("COOP_K4")) return std::atoi(e) != 0;
     std::string err;
     const char* tiles[3] = {"poly_coop_layout_16", "poly_coop_layout_32", "poly_coop_layout_64"};
     MTL::ComputePipelineState* pipes[3]{};
-    for (int t = 0; t < 3; ++t) {
-        pipes[t] = strata::poly::metal_detail::pipeline("poly_coop_probe", kCoopProbeSource, tiles[t], err);
-        if (!pipes[t]) return false;
+    try {
+        for (int t = 0; t < 3; ++t) {
+            pipes[t] = strata::poly::metal_detail::pipeline("poly_coop_probe", kCoopProbeSource, tiles[t], err);
+            if (!pipes[t]) return false;
+        }
+    } catch (...) {
+        return false;
     }
     constexpr size_t kInts = 32 * 128 * 4;
     // Process-lifetime RAII buffer: never call free_device() inside probe_coop_k4_hw() because free_device()
@@ -594,7 +604,7 @@ int moe_mpp_env_mode() noexcept {
 }  // namespace
 
 bool coop_k4() {
-    if (mm_backend() != MmBackend::Metal4Mpp) return false;
+    if (metal_force_m3_enabled() || mm_backend() != MmBackend::Metal4Mpp) return false;
     static const bool ok = probe_coop_k4_hw();
     return ok;
 }

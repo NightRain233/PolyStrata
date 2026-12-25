@@ -25750,6 +25750,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_FORCE_M3",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/hw_topo.cpp",
+     "line": 253,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Disable all Metal 4 MPP libraries across strata-poly and strata-vision to exercise the pure Metal 3 fallback path (default off; set =1/on/true/yes to force pure Metal 3).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_FULL_SNAPS",
    "backends": [
     "metal"

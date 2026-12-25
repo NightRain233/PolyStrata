@@ -626,6 +626,7 @@ int parse_qsa_seqs_split_boost_env(const char* raw) noexcept {
 }
 
 bool qsa_a10_shared_pfx_ready() noexcept {
+    if (metal_force_m3_enabled()) return false;
     static const bool ok = [] {
         try {
             const auto& src = qsa_a10_mpp_source();

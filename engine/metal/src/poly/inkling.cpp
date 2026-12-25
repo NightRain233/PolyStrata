@@ -4,6 +4,7 @@
 // poly_norm's arithmetic, so that native_add_rms_norm_q8_1() and the launches it stands for agree.
 #include "inkling2_kernels.hpp"
 
+#include "hw_topo.hpp"
 #include "launch.hpp"
 #include "poly_prof.hpp"
 #include "quantized.hpp"
@@ -38,6 +39,22 @@ const std::string& source() {
 const std::string& flash_source() {
     static const std::string s = metal_detail::read_source(STRATA_POLY_INKLING_FLASH_SOURCE);
     return s;
+}
+
+bool ink_flash_mpp_ready() noexcept {
+    if (metal_detail::metal_force_m3_enabled()) return false;
+    static const bool ready = [] {
+        try {
+            const std::string& flash = flash_source();
+            std::string error;
+            return strata::poly::metal_detail::pipeline("poly_inkling_flash", flash.c_str(), "ink_flash_128_direct", error) != nullptr &&
+                   strata::poly::metal_detail::pipeline("poly_inkling_flash", flash.c_str(), "ink_flash_128_direct_ring", error) != nullptr &&
+                   strata::poly::metal_detail::pipeline("poly_inkling_flash", flash.c_str(), "ink_flash_128_g_3_0", error) != nullptr;
+        } catch (...) {
+            return false;
+        }
+    }();
+    return ready;
 }
 
 template <class A>
@@ -1243,18 +1260,12 @@ void ink_attend(const InkAttn& c, void* stream) {
 
 bool ink_attend_batch(const InkAttn& c, void* stream) {
     if (c.rows <= 0) return true;
-    const std::string& flash = flash_source();
-    static const bool ready = [] {
-        std::string error;
-        return strata::poly::metal_detail::pipeline("poly_inkling_flash", flash_source().c_str(), "ink_flash_128_direct", error) != nullptr &&
-               strata::poly::metal_detail::pipeline("poly_inkling_flash", flash_source().c_str(), "ink_flash_128_direct_ring", error) != nullptr &&
-               strata::poly::metal_detail::pipeline("poly_inkling_flash", flash_source().c_str(), "ink_flash_128_g_3_0", error) != nullptr;
-    }();
-    if (!(ready && gpu::metal::optimize() && c.dim == 128 && c.n_rel == 16 && !c.at && !c.q8 && !c.hot_cap && c.n_kv > 0 &&
+    if (!(ink_flash_mpp_ready() && gpu::metal::optimize() && c.dim == 128 && c.n_rel == 16 && !c.at && !c.q8 && !c.hot_cap && c.n_kv > 0 &&
           c.n_head % c.n_kv == 0)) {
         ink_attend(c, stream);
         return true;
     }
+    const std::string& flash = flash_source();
     const int fmt = c.kvq4 ? 3 : c.kvq8 ? 2 : c.kv8 ? 1 : 0;
     const int per = c.n_head / c.n_kv;
     const int g_tile = std::min(per, 4), n_gqa = (per + g_tile - 1) / g_tile;
@@ -1298,10 +1309,21 @@ bool ink_attend_batch(const InkAttn& c, void* stream) {
 bool ink_kv8_ok() { return true; }
 
 void ink_warmup() {
+    if (!metal_detail::metal_force_m3_enabled()) {
+        static const bool warmed_flash = [] {
+            try {
+                const std::string& flash = flash_source();
+                std::string err;
+                for (const char* fk : {"ink_flash_128_direct", "ink_flash_128_direct_ring", "ink_flash_128_g_3_2", "ink_flash_128_g_3_3"})
+                    strata::poly::metal_detail::pipeline("poly_inkling_flash", flash.c_str(), fk, err);
+            } catch (...) {
+            }
+            return true;
+        }();
+        (void) warmed_flash;
+    }
     static const bool warmed = [] {
         std::string err;
-        for (const char* fk : {"ink_flash_128_direct", "ink_flash_128_direct_ring", "ink_flash_128_g_3_2", "ink_flash_128_g_3_3"})
-            strata::poly::metal_detail::pipeline("poly_inkling_flash", flash_source().c_str(), fk, err);
         for (const char* k : {"ink_mix", "ink_norm_q8", "ink_ctrl_down_bf16", "ink_ctrl_down_f32",
                               "ink_control3_gate_bf16", "ink_control3_gate_f32", "ink_gemv_set", "ink_cat_norm",
                               "ink_gate", "ink_conv_few", "ink_conv_rows", "ink_conv_tail", "ink_moe_conv_add",

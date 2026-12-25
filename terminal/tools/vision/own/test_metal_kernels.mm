@@ -7,6 +7,7 @@
 #include "image_prep.h"
 #include "vit_geometry.h"
 #include "vit_gpu.h"
+#include "vit_metal_compat.h"
 #include "vit_metal_src.h"
 #include "vit_ref.h"
 
@@ -337,8 +338,10 @@ void test_vit_gpu_e2e() {
         const double cos = cosine(ref_rows.data(), gpu_rows.data(), ref_rows.size());
         double max_d = 0.0;
         for (size_t i = 0; i < ref_rows.size(); ++i) max_d = std::max(max_d, (double) std::fabs(ref_rows[i] - gpu_rows[i]));
+        const char* mpp_note = std::getenv("STRATA_VIT_NO_MPP") ? "STRATA_VIT_NO_MPP"
+                             : (vit_env_truthy("STRATA_METAL_FORCE_M3") ? "STRATA_METAL_FORCE_M3" : "unset");
         std::printf("VitGpu synthetic E2E (64 patches, HD=72, NO_MPP=%s): cosine=%.8f max_diff=%.6g\n",
-                    std::getenv("STRATA_VIT_NO_MPP") ? "1" : "unset", cos, max_d);
+                    mpp_note, cos, max_d);
         CHECK(cos > 0.9999 && max_d < 1e-2);
     }
     std::remove(path.c_str());
@@ -482,9 +485,8 @@ void run_bench(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> lib31) {
     }
 
     // Optional Metal 4 MPP reference if supported and not suppressed
-    if (std::getenv("STRATA_VIT_NO_MPP") == nullptr) {
-        bool metal4 = false;
-        if (@available(macOS 26.0, *)) metal4 = [dev supportsFamily:MTLGPUFamilyMetal4];
+    if (std::getenv("STRATA_VIT_NO_MPP") == nullptr && !vit_env_truthy("STRATA_METAL_FORCE_M3")) {
+        const bool metal4 = vit_dev_supports_metal4(dev);
         if (metal4) {
             MTLCompileOptions* o = [MTLCompileOptions new];
             if (@available(macOS 15.0, *)) o.mathMode = MTLMathModeSafe;

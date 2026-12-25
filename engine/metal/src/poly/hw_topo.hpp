@@ -53,6 +53,13 @@ bool metal_serve_warmup_enabled() noexcept;
 /// Test-only runtime override for metal_autotune_enabled(): -1 = env, 0 = off, 1 = on.
 void set_metal_autotune_override_for_test(int mode);
 
+/// Unified pure Metal 3 fallback toggle (STRATA_METAL_FORCE_M3, default off).
+/// When enabled, suppresses all Metal 4 MPP library compilations across strata-poly.
+bool metal_force_m3_enabled() noexcept;
+
+/// Test-only runtime override for metal_force_m3_enabled(): -1 = env, 0 = off, 1 = on.
+void set_metal_force_m3_override_for_test(int mode) noexcept;
+
 /// Pure tri-state boolean parser for a raw string: nullptr/empty -> -1,
 /// 1/on/true/yes (case-insensitive) -> 1, any other non-empty string -> 0.
 inline int parse_optional_bool_str(const char* v) noexcept {

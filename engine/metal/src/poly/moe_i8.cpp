@@ -1,6 +1,7 @@
 // metal/src/poly/moe_i8.cpp - Batched multi-expert INT8 MoE orchestration for --moe-agg on Apple10 Metal 4
 // Neural Accelerators (0 extra large memory: strictly reuses dq_store <= 64 MiB).
 #include "moe_i8.hpp"
+#include "hw_topo.hpp"
 #include "poly_prof.hpp"
 #include "quantized.hpp"
 #include "launch.hpp"
@@ -95,10 +96,15 @@ const std::string& moe_i8_source() {
 }
 
 bool moe_i8_ready() {
+    if (metal_force_m3_enabled()) return false;
     static const bool ok = [] {
-        std::string err;
-        return strata::poly::metal_detail::pipeline("poly_moe_i8", moe_i8_source().c_str(), "poly_gemm_i8_row_moe_64_64", err) !=
-               nullptr;
+        try {
+            std::string err;
+            return strata::poly::metal_detail::pipeline("poly_moe_i8", moe_i8_source().c_str(), "poly_gemm_i8_row_moe_64_64", err) !=
+                   nullptr;
+        } catch (...) {
+            return false;
+        }
     }();
     return ok;
 }

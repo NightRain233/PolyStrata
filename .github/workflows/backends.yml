@@ -26,6 +26,7 @@ on:
       - engine/sycl/**
       - engine/metal/**
       - terminal/setup.py
+      - terminal/tools/vision/**
       - tools/packaging/build_cuda_linux.sh
       - tools/packaging/build_hip_linux.sh
       - tools/packaging/build_sycl_linux.sh
@@ -42,6 +43,7 @@ on:
       - engine/sycl/**
       - engine/metal/**
       - terminal/setup.py
+      - terminal/tools/vision/**
       - tools/packaging/build_cuda_linux.sh
       - tools/packaging/build_hip_linux.sh
       - tools/packaging/build_sycl_linux.sh
@@ -209,3 +211,48 @@ jobs:
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
       - name: Build and link strata
         run: cmake --build build-metal --target strata
+
+  metal-poly-macos15:
+    name: Metal strata-poly + strata-vision (macOS 15 SDK)
+    if: ${{ github.event_name != 'pull_request' || (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'run-backends') && (github.event.action != 'labeled' || github.event.label.name == 'run-backends')) }}
+    # Builds strata-poly (plus poly_hw_topo_test) and strata-vision (plus strata-vision-own-metal-test) against the macOS 15 SDK,
+    # intentionally skipping upstream strata / mtl_rt whose upstream mtl_rt.mm requires the macOS 26 SDK.
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      # engine/metal/setup_mac.py's metal-cpp pin
+      METAL_CPP_URL: https://developer.apple.com/metal/cpp/files/metal-cpp_26.zip
+      METAL_CPP_SHA256: 4df3c078b9aadcb516212e9cb03004cbc5ce9a3e9c068fa3144d021db585a3a4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Tools
+        run: brew install ninja ccache
+      - name: metal-cpp
+        run: |
+          curl -fsSL "$METAL_CPP_URL" -o metal-cpp.zip
+          echo "$METAL_CPP_SHA256  metal-cpp.zip" | shasum -a 256 -c -
+          unzip -q metal-cpp.zip -d _mcpp
+      - uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-metal-poly-macos15-${{ hashFiles('engine/CMakeLists.txt', 'engine/src/**', 'engine/include/**', 'engine/metal/**', 'terminal/tools/vision/**') }}
+          restore-keys: ccache-metal-poly-macos15-
+      - name: Configure strata-poly (macOS 15 SDK)
+        run: |
+          sw_vers
+          xcrun --show-sdk-version
+          cmake -S engine/metal -B build-metal-poly -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DSTRATA_METAL_POLY=ON -DMETAL_CPP_DIR="$PWD/_mcpp/metal-cpp" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+      - name: Build strata-poly, poly_hw_topo_test, and poly_mm_m3_parity
+        run: cmake --build build-metal-poly --target strata-poly poly_hw_topo_test poly_mm_m3_parity
+      - name: Configure and build strata-vision (macOS 15 SDK)
+        run: |
+          cmake -S terminal/tools/vision -B build-vision -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DSTRATA_VISION_METAL=ON \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build build-vision --target strata-vision strata-vision-own-metal-test
+      - name: Cache statistics
+        run: ccache -s | head -8

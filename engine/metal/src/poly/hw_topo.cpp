@@ -26,6 +26,7 @@ std::mutex g_topo_mu;
 MetalHwTopo g_topo_override_storage;
 std::atomic<const MetalHwTopo*> g_topo_override{nullptr};
 std::atomic<int> g_autotune_override{-1};  // -1 = env, 0 = off, 1 = on
+std::atomic<int> g_force_m3_override{-1};  // -1 = env, 0 = off, 1 = on
 
 std::string lower_copy(const char* raw) {
     std::string s(raw);
@@ -248,6 +249,17 @@ void set_metal_autotune_override_for_test(int mode) {
     g_autotune_override.store(mode, std::memory_order_release);
 }
 
+bool metal_force_m3_enabled() noexcept {
+    const int ov = g_force_m3_override.load(std::memory_order_acquire);
+    if (ov >= 0) return ov != 0;
+    static const bool env_on = (parse_optional_bool_env("STRATA_METAL_FORCE_M3") == 1);
+    return env_on;
+}
+
+void set_metal_force_m3_override_for_test(int mode) noexcept {
+    g_force_m3_override.store(mode, std::memory_order_release);
+}
+
 int parse_optional_bool_env(const char* name) noexcept {
     if (!name || !*name) return -1;
     return parse_optional_bool_str(std::getenv(name));
@@ -463,12 +475,14 @@ void log_metal_hw_topo() {
     }
     const char var_ch = (t.gpu_var >= 32 && t.gpu_var <= 126) ? t.gpu_var : '?';
     const bool at = metal_autotune_enabled();
+    const bool fm3 = metal_force_m3_enabled();
     std::fprintf(stderr,
-                 "strata-poly: Metal topology: %s (%s, %d GPU cores%s, %d mGPUs, gen=%d, var=%c, RAM=%.1f GiB, autotune=%s, profile=%s)\n",
+                 "strata-poly: Metal topology: %s (%s, %d GPU cores%s, %d mGPUs, gen=%d, var=%c, RAM=%.1f GiB, autotune=%s, profile=%s%s)\n",
                  name, arch, t.gpu_cores, src_note, t.num_mgpus, t.gpu_gen, var_ch,
                  double(t.host_ram_bytes) / double(uint64_t(1) << 30),
                  at ? "on" : "off",
-                 metal_tier_profile_name(t, at));
+                 metal_tier_profile_name(t, at),
+                 fm3 ? ", force_m3=on" : "");
 }
 
 }  // namespace strata::poly::metal_detail
