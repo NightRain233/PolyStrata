@@ -22,12 +22,18 @@ Suites (--suites all | comma-separated subset):
   - slo_audit:             Aggregates structured [strata] slo: lines, cache
                            restore timings, /v1/trace events, and fallback
                            reason counts.
+  - concurrent_agent_soak: (opt-in) Multi-wave concurrent shared-prefix agent
+                           soak (seed -> burst -> mixed_collision with cold
+                           intruders, side titles, and mid-stream cancel/retry
+                           -> warm_resume) with tail-latency p95/max and
+                           resource-drift gating.
 """
 
 from __future__ import annotations
 
 import argparse
 import base64
+import concurrent.futures
 import ctypes
 import datetime
 import hashlib
@@ -81,13 +87,20 @@ ALL_SUITES = (
     "protocol_responses",
     "slo_audit",
 )
+OPTIONAL_SUITES = ("concurrent_agent_soak",)
+VALID_SUITES = ALL_SUITES + OPTIONAL_SUITES
 BASE_FALLBACK_KEYS = (
     "sam_disabled",
     "ro_verify_off",
     "kv_cow_miss",
     "swap_throttled",
 )
-OPTIONAL_CHAT_FIELDS = ("stream_options", "chat_template_kwargs", "presence_penalty")
+OPTIONAL_CHAT_FIELDS = (
+    "stream_options",
+    "chat_template_kwargs",
+    "presence_penalty",
+    "reasoning_budget_tokens",
+)
 TEXT_ONLY_VISION_PHRASES = (
     "without the vision encoder",
     "cannot read images",
@@ -852,6 +865,7 @@ def stream_chat_completion_ux(
     top_p: float | None = None,
     presence_penalty: float | None = None,
     chat_template_kwargs: dict[str, Any] | None = None,
+    reasoning_budget_tokens: int | None = None,
     tools: list[dict[str, Any]] | None = None,
     tool_choice: Any = None,
     include_usage: bool = True,
@@ -885,6 +899,14 @@ def stream_chat_completion_ux(
         if chat_template_kwargs is not None and "chat_template_kwargs" not in dropped:
             body["chat_template_kwargs"] = chat_template_kwargs
             active_optional["chat_template_kwargs"] = chat_template_kwargs
+        if (
+            reasoning_budget_tokens is not None
+            and int(reasoning_budget_tokens) > 0
+            and "reasoning_budget_tokens" not in dropped
+        ):
+            rb_val = int(reasoning_budget_tokens)
+            body["reasoning_budget_tokens"] = rb_val
+            active_optional["reasoning_budget_tokens"] = rb_val
         if tools is not None:
             body["tools"] = tools
             if tool_choice is not None:
@@ -970,6 +992,7 @@ def stream_chat_completion_ux(
         reasoning = "".join(reasoning_parts)
         tool_calls = [tool_calls_map[k] for k in sorted(tool_calls_map)]
         first_ts = chunk_ts[0] if chunk_ts else t_end
+        last_ts = chunk_ts[-1] if chunk_ts else t_end
         ttft_ms = (first_ts - t0) * 1000.0
         itl_ms_list = [(chunk_ts[i] - chunk_ts[i - 1]) * 1000.0 for i in range(1, len(chunk_ts))]
         tps_info = _compute_reasoning_answer_tps(
@@ -990,10 +1013,15 @@ def stream_chat_completion_ux(
         return {
             "status_code": status_code,
             "wall_s": round(t_end - t0, 3),
+            "t_start": t0,
+            "first_ts": first_ts,
+            "last_ts": last_ts,
+            "end_ts": t_end,
             "ttft_ms": round(ttft_ms, 2),
             "itl_ms_list": itl_ms_list,
             "itl_max_ms": _round_opt(max(itl_ms_list) if itl_ms_list else None, 2),
             "itl_p90_ms": _round_opt(_pct(itl_ms_list, 90.0), 2),
+            "itl_p95_ms": _round_opt(_pct(itl_ms_list, 95.0), 2),
             "prompt_tokens": prompt_tokens,
             "cached_tokens": cached_tokens,
             "completion_tokens": comp_tokens,
@@ -1022,6 +1050,14 @@ def run_mid_stream_cancel(
     cancel_after_s: float = 15.0,
     cancel_settle_s: float = 0.2,
     timeout_s: float = 300.0,
+    messages: list[dict[str, Any]] | None = None,
+    max_tokens: int = 256,
+    enable_thinking: bool = True,
+    reasoning_budget_tokens: int | None = None,
+    probe_messages: list[dict[str, Any]] | None = None,
+    probe_max_tokens: int = 64,
+    probe_enable_thinking: bool | None = None,
+    probe_itl_out: list[float] | None = None,
 ) -> dict[str, Any]:
     """Open a streaming request with http.client, abort socket mid-stream, and probe recovery."""
     parsed = urllib.parse.urlparse(base_url)
@@ -1031,6 +1067,21 @@ def run_mid_stream_cancel(
     base_path = parsed.path.rstrip("/")
     req_path = base_path + "/v1/chat/completions"
     headers = build_headers(api_key)
+
+    cancel_msgs = (
+        messages
+        if messages is not None
+        else [
+            {"role": "system", "content": "You are a thorough systems engineer."},
+            {
+                "role": "user",
+                "content": (
+                    "Write a detailed 12-point explanation of how paged KV caches, speculative "
+                    "decoding, and prefix reuse interact under concurrent load."
+                ),
+            },
+        ]
+    )
 
     dropped: set[str] = set()
     warnings: list[str] = []
@@ -1042,17 +1093,8 @@ def run_mid_stream_cancel(
     for _attempt in range(len(OPTIONAL_CHAT_FIELDS) + 1):
         body: dict[str, Any] = {
             "model": model,
-            "messages": [
-                {"role": "system", "content": "You are a thorough systems engineer."},
-                {
-                    "role": "user",
-                    "content": (
-                        "Write a detailed 12-point explanation of how paged KV caches, speculative "
-                        "decoding, and prefix reuse interact under concurrent load."
-                    ),
-                },
-            ],
-            "max_tokens": 256,
+            "messages": cancel_msgs,
+            "max_tokens": int(max_tokens),
             "temperature": 0.6,
             "top_p": 0.95,
             "stream": True,
@@ -1062,8 +1104,16 @@ def run_mid_stream_cancel(
             body["presence_penalty"] = 0.2
             active_optional["presence_penalty"] = 0.2
         if "chat_template_kwargs" not in dropped:
-            body["chat_template_kwargs"] = {"enable_thinking": True}
-            active_optional["chat_template_kwargs"] = {"enable_thinking": True}
+            body["chat_template_kwargs"] = {"enable_thinking": bool(enable_thinking)}
+            active_optional["chat_template_kwargs"] = {"enable_thinking": bool(enable_thinking)}
+        if (
+            reasoning_budget_tokens is not None
+            and int(reasoning_budget_tokens) > 0
+            and "reasoning_budget_tokens" not in dropped
+        ):
+            rb_val = int(reasoning_budget_tokens)
+            body["reasoning_budget_tokens"] = rb_val
+            active_optional["reasoning_budget_tokens"] = rb_val
 
         payload = json.dumps(body).encode("utf-8")
         conn_timeout = min(max(1.0, float(timeout_s)), max(1.0, float(cancel_after_s)))
@@ -1161,20 +1211,32 @@ def run_mid_stream_cancel(
     probe_ok = False
     probe_error: str | None = None
     try:
+        probe_kwargs: dict[str, Any] = {
+            "max_tokens": int(probe_max_tokens),
+            "api_key": api_key,
+            "timeout_s": timeout_s,
+        }
+        if probe_enable_thinking is not None:
+            probe_kwargs["chat_template_kwargs"] = {"enable_thinking": bool(probe_enable_thinking)}
+        if reasoning_budget_tokens is not None and int(reasoning_budget_tokens) > 0:
+            probe_kwargs["reasoning_budget_tokens"] = int(reasoning_budget_tokens)
         probe = stream_chat_completion_ux(
             base_url,
             model,
-            [{"role": "user", "content": "Reply with OK only."}],
-            max_tokens=64,
-            api_key=api_key,
-            timeout_s=timeout_s,
+            probe_messages if probe_messages is not None else [{"role": "user", "content": "Reply with OK only."}],
+            **probe_kwargs,
         )
+        warnings.extend(probe.get("warnings") or [])
+        if probe_itl_out is not None:
+            probe_itl_out.extend(probe["itl_ms_list"])
         non_empty = bool(probe["content"].strip() or probe["reasoning"].strip())
         probe_ok = probe["status_code"] == 200 and non_empty
         probe_info = {
             "status_code": probe["status_code"],
             "ttft_ms": probe["ttft_ms"],
             "completion_tokens": probe["completion_tokens"],
+            "cached_tokens": probe["cached_tokens"],
+            "itl_max_ms": probe["itl_max_ms"],
             "non_empty": non_empty,
             "preview": (probe["final_text"] or probe["reasoning"])[:80],
         }
@@ -2917,7 +2979,7 @@ def run_suite_slo_audit(
                     think_tps_samples.append(float(t["thinking_tps"]))
                 if _is_real_num(t.get("answer_tps")):
                     ans_tps_samples.append(float(t["answer_tps"]))
-        elif sname == "multiroom_soak":
+        elif sname in ("multiroom_soak", "concurrent_agent_soak"):
             cache_checks_total += int(sdata.get("returning_visits") or 0)
             cache_checks_hit += int(sdata.get("returning_cache_hits") or 0)
         elif sname == "protocol_anthropic":
@@ -2984,6 +3046,7 @@ def run_suite_slo_audit(
     slo_metrics = {
         "ttft_ms_p50": _round_opt(_pct(ttft_samples, 50.0), 2),
         "ttft_ms_p90": _round_opt(_pct(ttft_samples, 90.0), 2),
+        "ttft_ms_p95": _round_opt(_pct(ttft_samples, 95.0), 2),
         "vision_ms_total": round(sum(vision_ms_samples), 2),
         "vision_ms_p50": _round_opt(_pct(vision_ms_samples, 50.0), 2),
         "vision_hit_total": vision_hit_total,
@@ -2995,8 +3058,10 @@ def run_suite_slo_audit(
         "thinking_tps_p10": _round_opt(_pct(think_tps_samples, 10.0), 2),
         "thinking_tps_p50": _round_opt(_pct(think_tps_samples, 50.0), 2),
         "answer_tps_p50": _round_opt(_pct(ans_tps_samples, 50.0), 2),
-        "itl_max_ms": _round_opt(max(itl_samples) if itl_samples else None, 2),
+        "itl_p50_ms": _round_opt(_pct(itl_samples, 50.0), 2),
         "itl_p90_ms": _round_opt(_pct(itl_samples, 90.0), 2),
+        "itl_p95_ms": _round_opt(_pct(itl_samples, 95.0), 2),
+        "itl_max_ms": _round_opt(max(itl_samples) if itl_samples else None, 2),
         "cached_tokens_hit_rate": cached_hit_rate,
         "cached_tokens_hit_pct": cached_hit_pct,
         "draft_acc_pct": draft_acc_pct,
@@ -3013,6 +3078,746 @@ def run_suite_slo_audit(
         "cache_event_count": len(cache_events),
         "trace_event_count": len(trace_events),
     }
+
+
+# ---------------------------------------------------------------------------
+# Suite 7 (opt-in): concurrent_agent_soak
+# ---------------------------------------------------------------------------
+
+
+def _compact_stream_record(label_key: str, label_val: Any, rec: dict[str, Any]) -> dict[str, Any]:
+    if not rec.get("ok"):
+        return {
+            label_key: label_val,
+            "ok": False,
+            "status_code": rec.get("status_code"),
+            "error": rec.get("error"),
+        }
+    res = rec["res"]
+    return {
+        label_key: label_val,
+        "ok": True,
+        "status_code": res["status_code"],
+        "wall_s": res["wall_s"],
+        "ttft_ms": res["ttft_ms"],
+        "itl_p50_ms": _round_opt(_pct(res["itl_ms_list"], 50.0), 2),
+        "itl_p95_ms": res["itl_p95_ms"],
+        "itl_max_ms": res["itl_max_ms"],
+        "prompt_tokens": res["prompt_tokens"],
+        "cached_tokens": res["cached_tokens"],
+        "completion_tokens": res["completion_tokens"],
+    }
+
+
+def _summarize_concurrent_wave(
+    stream_recs: list[dict[str, Any]],
+    *,
+    cache_recs: list[dict[str, Any]] | None = None,
+    extra_ttft: list[float] | None = None,
+    extra_itl: list[float] | None = None,
+    extra_ok: int = 0,
+    extra_total: int = 0,
+) -> dict[str, Any]:
+    ok_stream = [r for r in stream_recs if r.get("ok")]
+    total = len(stream_recs) + int(extra_total)
+    ok_count = len(ok_stream) + int(extra_ok)
+
+    ttft_vals: list[float] = [float(r["res"]["ttft_ms"]) for r in ok_stream]
+    if extra_ttft:
+        ttft_vals.extend(float(x) for x in extra_ttft if _is_real_num(x))
+    itl_vals: list[float] = []
+    for r in ok_stream:
+        itl_vals.extend(r["res"]["itl_ms_list"])
+    if extra_itl:
+        itl_vals.extend(float(x) for x in extra_itl if _is_real_num(x))
+
+    if ok_stream:
+        t_start_min = min(float(r["res"]["t_start"]) for r in ok_stream)
+        t_end_max = max(float(r["res"]["end_ts"]) for r in ok_stream)
+        t_first_min = min(float(r["res"]["first_ts"]) for r in ok_stream)
+        t_last_max = max(float(r["res"]["last_ts"]) for r in ok_stream)
+        total_comp = sum(int(r["res"].get("completion_tokens") or 0) for r in ok_stream)
+        decode_window_s = t_last_max - t_first_min
+        wall_window_s = max(t_end_max - t_start_min, 1e-6)
+        if decode_window_s > _MIN_DT_S and total_comp >= 2:
+            agg_decode_tps: float | None = round(max(1, total_comp - 1) / decode_window_s, 2)
+        elif total_comp > 0:
+            agg_decode_tps = round(total_comp / wall_window_s, 2)
+        else:
+            agg_decode_tps = 0.0
+    else:
+        agg_decode_tps = None
+
+    cache_pool = cache_recs if cache_recs is not None else stream_recs
+    if cache_pool:
+        cache_hits = sum(
+            1
+            for r in cache_pool
+            if r.get("ok")
+            and _is_real_int(r["res"].get("cached_tokens"))
+            and int(r["res"]["cached_tokens"]) > 0
+        )
+        cache_hit_pct: float | None = round(100.0 * cache_hits / len(cache_pool), 2)
+    else:
+        cache_hit_pct = None
+
+    return {
+        "ok_count": ok_count,
+        "total": total,
+        "agg_decode_tps": agg_decode_tps,
+        "ttft_p50_ms": _round_opt(_pct(ttft_vals, 50.0), 2),
+        "ttft_p95_ms": _round_opt(_pct(ttft_vals, 95.0), 2),
+        "ttft_max_ms": _round_opt(max(ttft_vals) if ttft_vals else None, 2),
+        "itl_p50_ms": _round_opt(_pct(itl_vals, 50.0), 2),
+        "itl_p95_ms": _round_opt(_pct(itl_vals, 95.0), 2),
+        "itl_max_ms": _round_opt(max(itl_vals) if itl_vals else None, 2),
+        "cache_hit_pct": cache_hit_pct,
+    }
+
+
+def _check_resource_gates(
+    resources: dict[str, Any],
+    failures: list[str],
+    *,
+    max_fd_delta: int,
+    max_rss_delta_mib: float | None,
+    max_swap_delta_mib: float | None,
+    max_vram_delta_mib: float | None,
+) -> None:
+    if resources["fd_delta"] is not None and resources["fd_delta"] > max_fd_delta:
+        failures.append(f"fd_delta={resources['fd_delta']} exceeded --max-fd-delta={max_fd_delta}")
+    if max_rss_delta_mib is not None and resources["rss_delta_mib"] is not None:
+        if resources["rss_delta_mib"] > max_rss_delta_mib:
+            failures.append(
+                f"rss_delta_mib={resources['rss_delta_mib']} exceeded --max-rss-delta-mib={max_rss_delta_mib}"
+            )
+    if max_swap_delta_mib is not None and resources["swap_delta_mib"] is not None:
+        if resources["swap_delta_mib"] > max_swap_delta_mib:
+            failures.append(
+                f"swap_delta_mib={resources['swap_delta_mib']} exceeded --max-swap-delta-mib={max_swap_delta_mib}"
+            )
+    if max_vram_delta_mib is not None and resources["vram_delta_mib"] is not None:
+        if resources["vram_delta_mib"] > max_vram_delta_mib:
+            failures.append(
+                f"vram_delta_mib={resources['vram_delta_mib']} exceeded --max-vram-delta-mib={max_vram_delta_mib}"
+            )
+
+
+def run_suite_concurrent_agent_soak(
+    *,
+    base_url: str,
+    model: str,
+    api_key: str | None,
+    engine_cursor: LogTailCursor | None,
+    server_cursor: LogTailCursor | None,
+    server_pid: int | None,
+    gpu_index: int | None,
+    timeout_s: float,
+    prefix_tokens: int = 8192,
+    concurrent_rooms: int = 8,
+    max_tokens: int = 128,
+    concurrent_thinking: bool = False,
+    concurrent_think_budget: int = 0,
+    cold_intruders: int = 1,
+    cancel_probes: int = 1,
+    cancel_after_chunks: int = 3,
+    cancel_after_s: float = 15.0,
+    cancel_settle_s: float = 0.2,
+    max_itl_p95_ms: float | None = None,
+    max_itl_max_ms: float | None = None,
+    max_itl_ms: float = 10000.0,
+    max_fd_delta: int = 8,
+    max_rss_delta_mib: float | None = None,
+    max_swap_delta_mib: float | None = None,
+    max_vram_delta_mib: float | None = None,
+) -> dict[str, Any]:
+    log_cursors = _collect_distinct_log_cursors(engine_cursor, server_cursor)
+    log_marks = [(label, cur, cur.mark()) for label, cur in log_cursors]
+    eng_mark = engine_cursor.mark() if engine_cursor else None
+
+    shared_prefix = build_deterministic_corpus(
+        prefix_tokens,
+        [
+            (0.25, "CODEBASE_INVARIANT_A: scheduler_slot_isolation = strict."),
+            (0.50, "CODEBASE_INVARIANT_B: prefix_cache_shared_root = enabled."),
+            (0.75, "CODEBASE_INVARIANT_C: tail_latency_budget_guard = active."),
+        ],
+        header="SHARED CODEBASE CONTEXT FOR CONCURRENT AGENT SESSIONS\n",
+    )
+    shared_system_msg: dict[str, Any] = {
+        "role": "system",
+        "content": (
+            "You are a systems engineering coding agent working inside a shared repository. "
+            "Answer concisely and accurately based on the repository context.\n\n"
+            + shared_prefix
+        ),
+    }
+
+    room_ids = [f"R{i:02d}" for i in range(1, concurrent_rooms + 1)]
+    histories: dict[str, list[dict[str, Any]]] = {rid: [dict(shared_system_msg)] for rid in room_ids}
+    think_budget_opt = int(concurrent_think_budget) if int(concurrent_think_budget) > 0 else None
+    room_chat_kwargs = {"enable_thinking": bool(concurrent_thinking)}
+
+    samples: list[dict[str, Any]] = [sample_resources(server_pid, gpu_index, "before")]
+    failures: list[str] = []
+    warnings: list[str] = []
+    ttft_samples: list[float] = []
+    itl_samples: list[float] = []
+    waves: dict[str, Any] = {}
+
+    def _finish_report(returning_visits: int, returning_cache_hits: int) -> dict[str, Any]:
+        resources = summarize_resource_samples(samples)
+        _check_resource_gates(
+            resources,
+            failures,
+            max_fd_delta=max_fd_delta,
+            max_rss_delta_mib=max_rss_delta_mib,
+            max_swap_delta_mib=max_swap_delta_mib,
+            max_vram_delta_mib=max_vram_delta_mib,
+        )
+
+        ttft_p50_ms = _round_opt(_pct(ttft_samples, 50.0), 2)
+        ttft_p95_ms = _round_opt(_pct(ttft_samples, 95.0), 2)
+        itl_p50_ms = _round_opt(_pct(itl_samples, 50.0), 2)
+        itl_p95_ms = _round_opt(_pct(itl_samples, 95.0), 2)
+        itl_max_ms = _round_opt(max(itl_samples) if itl_samples else None, 2)
+
+        eff_max_itl_max_ms = max_itl_max_ms if max_itl_max_ms is not None else max_itl_ms
+        if max_itl_p95_ms is not None and itl_p95_ms is not None and itl_p95_ms > max_itl_p95_ms:
+            failures.append(
+                f"itl_p95_ms={itl_p95_ms} exceeded --concurrent-max-itl-p95-ms={max_itl_p95_ms}"
+            )
+        if itl_max_ms is not None and itl_max_ms > eff_max_itl_max_ms:
+            flag_name = "--concurrent-max-itl-max-ms" if max_itl_max_ms is not None else "--max-itl-ms"
+            failures.append(f"itl_max_ms={itl_max_ms} exceeded {flag_name}={eff_max_itl_max_ms}")
+
+        wave_tps_vals = [
+            float(waves[w]["agg_decode_tps"])
+            for w in ("burst", "mixed_collision", "warm_resume")
+            if isinstance(waves.get(w), dict) and _is_real_num(waves[w].get("agg_decode_tps"))
+        ]
+        agg_decode_tps = round(sum(wave_tps_vals) / len(wave_tps_vals), 2) if wave_tps_vals else None
+
+        restore_ms: list[float] = []
+        for label, cur, mark in log_marks:
+            parsed = parse_structured_logs(cur.read_text_since(mark), source=label)
+            restore_ms.extend(parsed["restore_ms"])
+        eng_slice = engine_cursor.read_engine_since(eng_mark) if engine_cursor else None
+        cached_hit_rate = round(returning_cache_hits / returning_visits, 4) if returning_visits > 0 else None
+
+        return {
+            "status": "PASS" if not failures else "FAIL",
+            "failures": failures,
+            "warnings": warnings,
+            "prefix_tokens": prefix_tokens,
+            "concurrent_rooms": concurrent_rooms,
+            "max_tokens": max_tokens,
+            "concurrent_thinking": bool(concurrent_thinking),
+            "concurrent_think_budget": int(concurrent_think_budget),
+            "cold_intruders": int(cold_intruders),
+            "cancel_probes": int(cancel_probes),
+            "returning_visits": returning_visits,
+            "returning_cache_hits": returning_cache_hits,
+            "cached_hit_rate": cached_hit_rate,
+            "restore_ms": restore_ms,
+            "ttft_p50_ms": ttft_p50_ms,
+            "ttft_p95_ms": ttft_p95_ms,
+            "itl_p50_ms": itl_p50_ms,
+            "itl_p95_ms": itl_p95_ms,
+            "agg_decode_tps": agg_decode_tps,
+            **_compact_timing_stats(ttft_samples, itl_samples),
+            "waves": waves,
+            "resources": resources,
+            "_ttft_ms_samples": ttft_samples,
+            "_itl_ms_samples": itl_samples,
+            "engine": eng_slice,
+        }
+
+    # Wave 0 (seed): single serial request warming the shared prefix.
+    seed_msgs = [
+        dict(shared_system_msg),
+        {
+            "role": "user",
+            "content": "Seed warmup: confirm you loaded the shared codebase context in one short sentence.",
+        },
+    ]
+    try:
+        seed_res = stream_chat_completion_ux(
+            base_url,
+            model,
+            seed_msgs,
+            max_tokens=32,
+            chat_template_kwargs={"enable_thinking": False},
+            api_key=api_key,
+            timeout_s=timeout_s,
+        )
+        warnings.extend(seed_res["warnings"])
+        ttft_samples.append(seed_res["ttft_ms"])
+        itl_samples.extend(seed_res["itl_ms_list"])
+        waves["seed"] = {
+            "ok": True,
+            "status_code": seed_res["status_code"],
+            "wall_s": seed_res["wall_s"],
+            "ttft_ms": seed_res["ttft_ms"],
+            "prompt_tokens": seed_res["prompt_tokens"],
+            "cached_tokens": seed_res["cached_tokens"],
+            "completion_tokens": seed_res["completion_tokens"],
+        }
+    except Exception as exc:
+        failures.append(f"wave 0 seed warmup failed: {exc}")
+        waves["seed"] = {
+            "ok": False,
+            "status_code": getattr(exc, "status_code", None),
+            "error": str(exc)[:200],
+        }
+        samples.append(sample_resources(server_pid, gpu_index, "after"))
+        return _finish_report(0, 0)
+
+    # Wave 1 (burst): concurrent_rooms parallel streams sharing the seeded prefix.
+    burst_barrier = threading.Barrier(concurrent_rooms)
+    burst_prompts = {
+        rid: (
+            f"Concurrent room {rid} burst turn 1: list 3 key invariants from the shared codebase "
+            f"for module_{idx:02d}."
+        )
+        for idx, rid in enumerate(room_ids, start=1)
+    }
+
+    def _run_burst_room(rid: str) -> dict[str, Any]:
+        req_msgs = list(histories[rid]) + [{"role": "user", "content": burst_prompts[rid]}]
+        try:
+            burst_barrier.wait(timeout=min(30.0, timeout_s))
+        except threading.BrokenBarrierError:
+            pass
+        try:
+            res = stream_chat_completion_ux(
+                base_url,
+                model,
+                req_msgs,
+                max_tokens=max_tokens,
+                chat_template_kwargs=room_chat_kwargs,
+                reasoning_budget_tokens=think_budget_opt,
+                api_key=api_key,
+                timeout_s=timeout_s,
+            )
+            return {"ok": True, "room": rid, "res": res}
+        except Exception as exc:
+            return {
+                "ok": False,
+                "room": rid,
+                "status_code": getattr(exc, "status_code", None),
+                "error": str(exc)[:200],
+            }
+
+    burst_by_room: dict[str, dict[str, Any]] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=concurrent_rooms) as pool:
+        futs = {pool.submit(_run_burst_room, rid): rid for rid in room_ids}
+        for fut in concurrent.futures.as_completed(futs):
+            rec = fut.result()
+            burst_by_room[rec["room"]] = rec
+
+    burst_recs = [burst_by_room[rid] for rid in room_ids]
+    for rec in burst_recs:
+        rid = rec["room"]
+        if rec["ok"]:
+            res = rec["res"]
+            warnings.extend(res["warnings"])
+            ttft_samples.append(res["ttft_ms"])
+            itl_samples.extend(res["itl_ms_list"])
+            histories[rid].append({"role": "user", "content": burst_prompts[rid]})
+            asst_msg: dict[str, Any] = {
+                "role": "assistant",
+                "content": res["content"] or ("OK" if not res["reasoning"] else ""),
+            }
+            if res["reasoning"]:
+                asst_msg["reasoning_content"] = res["reasoning"]
+            histories[rid].append(asst_msg)
+        else:
+            failures.append(f"wave 1 burst room {rid} failed: {rec['error']}")
+
+    burst_summary = _summarize_concurrent_wave(burst_recs)
+    burst_summary["results"] = [_compact_stream_record("room", r["room"], r) for r in burst_recs]
+    waves["burst"] = burst_summary
+
+    samples.append(sample_resources(server_pid, gpu_index, "mid"))
+
+    # Wave 2 (mixed_collision): Turn 2 rooms (second half staggered) + cold intruders +
+    # 2 side titles + mid-stream abrupt cancel & immediate post-cancel retry on same room history.
+    wave2_base_histories = {rid: list(histories[rid]) for rid in room_ids}
+    wave2_prompts = {
+        rid: (
+            _build_delta_text(rid, 2, 128)
+            + f"\nConcurrent room {rid} mixed_collision turn 2: summarize this delta concisely."
+        )
+        for rid in room_ids
+    }
+    first_half_n = max(1, concurrent_rooms // 2)
+    cold_tokens = min(prefix_tokens, 4096)
+    cold_payloads: list[list[dict[str, Any]]] = []
+    for ci in range(cold_intruders):
+        cold_corpus = build_deterministic_corpus(
+            cold_tokens,
+            [(0.5, f"COLD_INTRUDER_ANCHOR_{ci + 1}: unrelated_prefix=true.")],
+            header=f"UNRELATED COLD INTRUDER #{ci + 1} ARCHIVE\n",
+        )
+        cold_payloads.append([
+            {"role": "system", "content": f"Cold intruder #{ci + 1} session.\n\n{cold_corpus}"},
+            {"role": "user", "content": f"Cold intruder #{ci + 1}: summarize the top 2 anomalies briefly."},
+        ])
+
+    side_payloads = [
+        [
+            {"role": "system", "content": "Generate a concise 3-word thread title."},
+            {
+                "role": "user",
+                "content": f"Side title #{si + 1}: reviewing concurrent room {room_ids[si % len(room_ids)]} metrics.",
+            },
+        ]
+        for si in range(2)
+    ]
+
+    def _run_wave2_room(idx: int, rid: str) -> dict[str, Any]:
+        if idx >= first_half_n:
+            stagger_s = min(0.25, 0.05 + 0.03 * (idx - first_half_n))
+            time.sleep(stagger_s)
+        req_msgs = list(wave2_base_histories[rid]) + [{"role": "user", "content": wave2_prompts[rid]}]
+        try:
+            res = stream_chat_completion_ux(
+                base_url,
+                model,
+                req_msgs,
+                max_tokens=max_tokens,
+                chat_template_kwargs=room_chat_kwargs,
+                reasoning_budget_tokens=think_budget_opt,
+                api_key=api_key,
+                timeout_s=timeout_s,
+            )
+            return {"kind": "room", "ok": True, "room": rid, "res": res}
+        except Exception as exc:
+            return {
+                "kind": "room",
+                "ok": False,
+                "room": rid,
+                "status_code": getattr(exc, "status_code", None),
+                "error": str(exc)[:200],
+            }
+
+    def _run_cold_intruder(ci: int) -> dict[str, Any]:
+        time.sleep(min(0.15, 0.03 + 0.02 * ci))
+        try:
+            res = stream_chat_completion_ux(
+                base_url,
+                model,
+                cold_payloads[ci],
+                max_tokens=min(64, max_tokens),
+                chat_template_kwargs={"enable_thinking": False},
+                api_key=api_key,
+                timeout_s=timeout_s,
+            )
+            return {"kind": "cold_intruder", "ok": True, "index": ci + 1, "res": res}
+        except Exception as exc:
+            return {
+                "kind": "cold_intruder",
+                "ok": False,
+                "index": ci + 1,
+                "status_code": getattr(exc, "status_code", None),
+                "error": str(exc)[:200],
+            }
+
+    def _run_side_title(si: int) -> dict[str, Any]:
+        time.sleep(0.04 + 0.04 * si)
+        try:
+            res = stream_chat_completion_ux(
+                base_url,
+                model,
+                side_payloads[si],
+                max_tokens=24,
+                chat_template_kwargs={"enable_thinking": False},
+                api_key=api_key,
+                timeout_s=timeout_s,
+            )
+            return {"kind": "side_title", "ok": True, "index": si + 1, "res": res}
+        except Exception as exc:
+            return {
+                "kind": "side_title",
+                "ok": False,
+                "index": si + 1,
+                "status_code": getattr(exc, "status_code", None),
+                "error": str(exc)[:200],
+            }
+
+    def _run_cancel_probe(pi: int) -> dict[str, Any]:
+        time.sleep(min(0.15, 0.02 + 0.03 * pi))
+        target_rid = room_ids[pi % len(room_ids)]
+        cancel_msgs = list(wave2_base_histories[target_rid]) + [
+            {
+                "role": "user",
+                "content": (
+                    f"Concurrent cancel probe {pi + 1} on room {target_rid}: write a detailed "
+                    "12-point explanation of how prefix caching, batching, and slot recovery "
+                    "interact under mixed agent load."
+                ),
+            }
+        ]
+        retry_msgs = list(wave2_base_histories[target_rid]) + [
+            {
+                "role": "user",
+                "content": (
+                    f"Post-cancel retry {pi + 1} on room {target_rid}: confirm continuity in one short sentence."
+                ),
+            }
+        ]
+        retry_itl: list[float] = []
+        try:
+            cres = run_mid_stream_cancel(
+                base_url,
+                model,
+                api_key=api_key,
+                cancel_after_chunks=cancel_after_chunks,
+                cancel_after_s=cancel_after_s,
+                cancel_settle_s=cancel_settle_s,
+                timeout_s=timeout_s,
+                messages=cancel_msgs,
+                max_tokens=max(128, max_tokens),
+                enable_thinking=bool(concurrent_thinking),
+                reasoning_budget_tokens=think_budget_opt,
+                probe_messages=retry_msgs,
+                probe_max_tokens=min(64, max_tokens),
+                probe_enable_thinking=bool(concurrent_thinking),
+                probe_itl_out=retry_itl,
+            )
+            return {
+                "kind": "cancel_probe",
+                "probe_index": pi + 1,
+                "room": target_rid,
+                "passed": bool(cres.get("passed")),
+                "cancel_http_status": cres.get("cancel_http_status"),
+                "chunks_read": cres.get("chunks_read"),
+                "aborted": cres.get("aborted"),
+                "probe": cres.get("probe"),
+                "warnings": list(cres.get("warnings") or []),
+                "error": cres.get("error"),
+                "retry_itl": retry_itl,
+            }
+        except Exception as exc:
+            return {
+                "kind": "cancel_probe",
+                "probe_index": pi + 1,
+                "room": target_rid,
+                "passed": False,
+                "cancel_http_status": None,
+                "chunks_read": 0,
+                "aborted": False,
+                "probe": None,
+                "warnings": [],
+                "error": str(exc)[:200],
+                "retry_itl": retry_itl,
+            }
+
+    wave2_workers = concurrent_rooms + cold_intruders + len(side_payloads) + cancel_probes
+    w2_rooms_map: dict[str, dict[str, Any]] = {}
+    w2_intruders_map: dict[int, dict[str, Any]] = {}
+    w2_sides_map: dict[int, dict[str, Any]] = {}
+    w2_cancels_map: dict[int, dict[str, Any]] = {}
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, wave2_workers)) as pool:
+        futs_w2: list[concurrent.futures.Future[dict[str, Any]]] = []
+        for idx, rid in enumerate(room_ids):
+            futs_w2.append(pool.submit(_run_wave2_room, idx, rid))
+        for ci in range(cold_intruders):
+            futs_w2.append(pool.submit(_run_cold_intruder, ci))
+        for si in range(len(side_payloads)):
+            futs_w2.append(pool.submit(_run_side_title, si))
+        for pi in range(cancel_probes):
+            futs_w2.append(pool.submit(_run_cancel_probe, pi))
+        for fut in concurrent.futures.as_completed(futs_w2):
+            rec = fut.result()
+            kind = rec["kind"]
+            if kind == "room":
+                w2_rooms_map[rec["room"]] = rec
+            elif kind == "cold_intruder":
+                w2_intruders_map[rec["index"]] = rec
+            elif kind == "side_title":
+                w2_sides_map[rec["index"]] = rec
+            elif kind == "cancel_probe":
+                w2_cancels_map[rec["probe_index"]] = rec
+
+    w2_room_recs = [w2_rooms_map[rid] for rid in room_ids]
+    w2_intruder_recs = [w2_intruders_map[i] for i in sorted(w2_intruders_map)]
+    w2_side_recs = [w2_sides_map[i] for i in sorted(w2_sides_map)]
+    w2_cancel_recs = [w2_cancels_map[i] for i in sorted(w2_cancels_map)]
+
+    for rec in w2_room_recs:
+        rid = rec["room"]
+        if rec["ok"]:
+            res = rec["res"]
+            warnings.extend(res["warnings"])
+            ttft_samples.append(res["ttft_ms"])
+            itl_samples.extend(res["itl_ms_list"])
+            histories[rid].append({"role": "user", "content": wave2_prompts[rid]})
+            asst_msg = {
+                "role": "assistant",
+                "content": res["content"] or ("OK" if not res["reasoning"] else ""),
+            }
+            if res["reasoning"]:
+                asst_msg["reasoning_content"] = res["reasoning"]
+            histories[rid].append(asst_msg)
+        else:
+            failures.append(f"wave 2 mixed_collision room {rid} failed: {rec['error']}")
+
+    for rec in w2_intruder_recs:
+        if rec["ok"]:
+            res = rec["res"]
+            warnings.extend(res["warnings"])
+            ttft_samples.append(res["ttft_ms"])
+            itl_samples.extend(res["itl_ms_list"])
+        else:
+            failures.append(f"wave 2 cold intruder #{rec['index']} failed: {rec['error']}")
+
+    for rec in w2_side_recs:
+        if rec["ok"]:
+            res = rec["res"]
+            warnings.extend(res["warnings"])
+            ttft_samples.append(res["ttft_ms"])
+            itl_samples.extend(res["itl_ms_list"])
+        else:
+            failures.append(f"wave 2 side title #{rec['index']} failed: {rec['error']}")
+
+    cancel_extra_ttft: list[float] = []
+    cancel_extra_itl: list[float] = []
+    cancel_ok_count = 0
+    for rec in w2_cancel_recs:
+        warnings.extend(rec["warnings"])
+        probe_info = rec.get("probe")
+        if isinstance(probe_info, dict) and _is_real_num(probe_info.get("ttft_ms")):
+            t_val = float(probe_info["ttft_ms"])
+            ttft_samples.append(t_val)
+            cancel_extra_ttft.append(t_val)
+        if rec["retry_itl"]:
+            itl_samples.extend(rec["retry_itl"])
+            cancel_extra_itl.extend(rec["retry_itl"])
+        if rec["passed"]:
+            cancel_ok_count += 1
+        else:
+            failures.append(
+                f"wave 2 cancel probe #{rec['probe_index']} (room {rec['room']}) failed: "
+                f"{rec.get('error') or 'cancel/retry failed'}"
+            )
+
+    w2_all_streams = w2_room_recs + w2_intruder_recs + w2_side_recs
+    w2_summary = _summarize_concurrent_wave(
+        w2_all_streams,
+        cache_recs=w2_room_recs,
+        extra_ttft=cancel_extra_ttft,
+        extra_itl=cancel_extra_itl,
+        extra_ok=cancel_ok_count,
+        extra_total=len(w2_cancel_recs),
+    )
+    w2_rooms_ok = sum(1 for r in w2_room_recs if r["ok"])
+    w2_intruders_ok = sum(1 for r in w2_intruder_recs if r["ok"])
+    w2_sides_ok = sum(1 for r in w2_side_recs if r["ok"])
+    w2_summary["rooms"] = {
+        "ok_count": w2_rooms_ok,
+        "total": len(w2_room_recs),
+        "passed": w2_rooms_ok == len(w2_room_recs),
+        "results": [_compact_stream_record("room", r["room"], r) for r in w2_room_recs],
+    }
+    w2_summary["cold_intruders"] = {
+        "ok_count": w2_intruders_ok,
+        "total": len(w2_intruder_recs),
+        "passed": w2_intruders_ok == len(w2_intruder_recs),
+        "results": [_compact_stream_record("index", r["index"], r) for r in w2_intruder_recs],
+    }
+    w2_summary["side_titles"] = {
+        "ok_count": w2_sides_ok,
+        "total": len(w2_side_recs),
+        "passed": w2_sides_ok == len(w2_side_recs),
+        "results": [_compact_stream_record("index", r["index"], r) for r in w2_side_recs],
+    }
+    w2_summary["cancel_retries"] = {
+        "ok_count": cancel_ok_count,
+        "total": len(w2_cancel_recs),
+        "passed": cancel_ok_count == len(w2_cancel_recs),
+        "results": [
+            {
+                "probe_index": r["probe_index"],
+                "room": r["room"],
+                "passed": r["passed"],
+                "cancel_http_status": r["cancel_http_status"],
+                "chunks_read": r["chunks_read"],
+                "aborted": r["aborted"],
+                "probe": r["probe"],
+                "error": r["error"],
+            }
+            for r in w2_cancel_recs
+        ],
+    }
+    waves["mixed_collision"] = w2_summary
+
+    # Wave 3 (warm_resume): all rooms run Turn 3 concurrently to confirm shared-prefix retention.
+    resume_barrier = threading.Barrier(concurrent_rooms)
+    resume_prompts = {
+        rid: (
+            f"Concurrent room {rid} warm_resume turn 3: confirm shared codebase continuity and "
+            "prior turn summary in two concise lines."
+        )
+        for rid in room_ids
+    }
+
+    def _run_resume_room(rid: str) -> dict[str, Any]:
+        req_msgs = list(histories[rid]) + [{"role": "user", "content": resume_prompts[rid]}]
+        try:
+            resume_barrier.wait(timeout=min(30.0, timeout_s))
+        except threading.BrokenBarrierError:
+            pass
+        try:
+            res = stream_chat_completion_ux(
+                base_url,
+                model,
+                req_msgs,
+                max_tokens=max_tokens,
+                chat_template_kwargs=room_chat_kwargs,
+                reasoning_budget_tokens=think_budget_opt,
+                api_key=api_key,
+                timeout_s=timeout_s,
+            )
+            return {"ok": True, "room": rid, "res": res}
+        except Exception as exc:
+            return {
+                "ok": False,
+                "room": rid,
+                "status_code": getattr(exc, "status_code", None),
+                "error": str(exc)[:200],
+            }
+
+    resume_by_room: dict[str, dict[str, Any]] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=concurrent_rooms) as pool:
+        futs_w3 = {pool.submit(_run_resume_room, rid): rid for rid in room_ids}
+        for fut in concurrent.futures.as_completed(futs_w3):
+            rec = fut.result()
+            resume_by_room[rec["room"]] = rec
+
+    resume_recs = [resume_by_room[rid] for rid in room_ids]
+    returning_visits = len(resume_recs)
+    returning_cache_hits = 0
+    for rec in resume_recs:
+        rid = rec["room"]
+        if rec["ok"]:
+            res = rec["res"]
+            warnings.extend(res["warnings"])
+            ttft_samples.append(res["ttft_ms"])
+            itl_samples.extend(res["itl_ms_list"])
+            if _is_real_int(res.get("cached_tokens")) and int(res["cached_tokens"]) > 0:
+                returning_cache_hits += 1
+        else:
+            failures.append(f"wave 3 warm_resume room {rid} failed: {rec['error']}")
+
+    resume_summary = _summarize_concurrent_wave(resume_recs)
+    resume_summary["results"] = [_compact_stream_record("room", r["room"], r) for r in resume_recs]
+    waves["warm_resume"] = resume_summary
+
+    samples.append(sample_resources(server_pid, gpu_index, "after"))
+    return _finish_report(returning_visits, returning_cache_hits)
 
 
 # ---------------------------------------------------------------------------
@@ -3072,13 +3877,18 @@ def aggregate_engine_summary(
 def build_headline(report: dict[str, Any]) -> dict[str, Any]:
     slo = report.get("slo") or {}
     res = report.get("resources") or {}
+    conc = (report.get("suites") or {}).get("concurrent_agent_soak") or {}
     return {
         "thinking_tps_p10": slo.get("thinking_tps_p10"),
         "thinking_tps_p50": slo.get("thinking_tps_p50"),
         "answer_tps_p50": slo.get("answer_tps_p50"),
         "ttft_ms_p50": slo.get("ttft_ms_p50"),
         "ttft_ms_p90": slo.get("ttft_ms_p90"),
+        "ttft_ms_p95": slo.get("ttft_ms_p95"),
+        "itl_p50_ms": slo.get("itl_p50_ms"),
+        "itl_p95_ms": slo.get("itl_p95_ms"),
         "itl_max_ms": slo.get("itl_max_ms"),
+        "concurrent_agg_decode_tps": conc.get("agg_decode_tps") if isinstance(conc, dict) else None,
         "cached_tokens_hit_pct": slo.get("cached_tokens_hit_pct"),
         "draft_acc_pct": slo.get("draft_acc_pct"),
         "vision_ms_p50": slo.get("vision_ms_p50"),
@@ -3096,7 +3906,11 @@ DIFF_METRICS: list[tuple[str, str, str, str, bool]] = [
     ("answer_tps_p50", "Answer TPS p50", "tok/s", "higher", True),
     ("ttft_ms_p50", "TTFT p50", "ms", "lower", False),
     ("ttft_ms_p90", "TTFT p90", "ms", "lower", True),
+    ("ttft_ms_p95", "TTFT p95", "ms", "lower", True),
+    ("itl_p50_ms", "ITL p50", "ms", "lower", False),
+    ("itl_p95_ms", "ITL p95", "ms", "lower", True),
     ("itl_max_ms", "ITL max", "ms", "lower", True),
+    ("concurrent_agg_decode_tps", "Concurrent agg decode", "tok/s", "higher", True),
     ("cached_tokens_hit_pct", "Cached tokens hit", "%", "higher", True),
     ("draft_acc_pct", "Draft acceptance", "%", "higher", True),
     ("vision_ms_p50", "Vision p50", "ms", "lower", False),
@@ -3240,13 +4054,13 @@ def format_report_summary(report: dict[str, Any]) -> str:
             detail = f" ({sdata.get('skip_reason', '')})"
         elif st == "FAIL":
             detail = f" ({'; '.join(sdata.get('failures') or [])})"
-        lines.append(f"  [{sname:<20}] {st}{detail}")
+        lines.append(f"  [{sname:<21}] {st}{detail}")
     slo = report.get("slo") or {}
     lines.append(
         "SLO: "
-        f"ttft p50/p90={slo.get('ttft_ms_p50')}/{slo.get('ttft_ms_p90')} ms | "
+        f"ttft p50/p90/p95={slo.get('ttft_ms_p50')}/{slo.get('ttft_ms_p90')}/{slo.get('ttft_ms_p95')} ms | "
         f"think p10/p50={slo.get('thinking_tps_p10')}/{slo.get('thinking_tps_p50')} tok/s | "
-        f"itl_max={slo.get('itl_max_ms')} ms | "
+        f"itl p50/p95/max={slo.get('itl_p50_ms')}/{slo.get('itl_p95_ms')}/{slo.get('itl_max_ms')} ms | "
         f"cache_hit={slo.get('cached_tokens_hit_pct')}% | "
         f"draft_acc={slo.get('draft_acc_pct')}%"
     )
@@ -3269,8 +4083,13 @@ def parse_suites_arg(raw: str) -> list[str]:
         s = part.strip().lower()
         if not s:
             continue
-        if s not in ALL_SUITES:
-            raise ValueError(f"Unknown suite {s!r}; expected 'all' or subset of {','.join(ALL_SUITES)}")
+        if s == "all":
+            for item in ALL_SUITES:
+                if item not in chosen:
+                    chosen.append(item)
+            continue
+        if s not in VALID_SUITES:
+            raise ValueError(f"Unknown suite {s!r}; expected 'all' or subset of {','.join(VALID_SUITES)}")
         if s not in chosen:
             chosen.append(s)
     if not chosen:
@@ -3283,18 +4102,22 @@ def parse_suites_arg(raw: str) -> list[str]:
 
 
 def build_dry_run_report(args: argparse.Namespace, suites: list[str]) -> dict[str, Any]:
-    png_cache = PngCache(size=args.cua_image_size)
-    schedule = build_cua_image_schedule(args.cua_turns, args.cua_min_images, args.cua_max_images)
-    max_imgs = max(schedule) if schedule else 0
-    sample_pngs = [
-        {
-            "image_id": i,
-            "size": args.cua_image_size,
-            "bytes": len(png_cache.get_bytes(i)),
-            "sha256_prefix": png_cache.get_sha256(i)[:16],
-        }
-        for i in range(min(max_imgs, 4))
-    ]
+    schedule: list[int] = []
+    max_imgs = 0
+    sample_pngs: list[dict[str, Any]] = []
+    if "cua_multiturn_vision" in suites:
+        png_cache = PngCache(size=args.cua_image_size)
+        schedule = build_cua_image_schedule(args.cua_turns, args.cua_min_images, args.cua_max_images)
+        max_imgs = max(schedule) if schedule else 0
+        sample_pngs = [
+            {
+                "image_id": i,
+                "size": args.cua_image_size,
+                "bytes": len(png_cache.get_bytes(i)),
+                "sha256_prefix": png_cache.get_sha256(i)[:16],
+            }
+            for i in range(min(max_imgs, 4))
+        ]
     plan_suites: dict[str, Any] = {}
     for sname in suites:
         entry: dict[str, Any] = {"status": "SKIPPED", "skip_reason": "dry-run"}
@@ -3348,6 +4171,27 @@ def build_dry_run_report(args: argparse.Namespace, suites: list[str]) -> dict[st
             entry["plan"] = {
                 "fail_on_fallback": _parse_fail_on_fallback(args.fail_on_fallback),
             }
+        elif sname == "concurrent_agent_soak":
+            entry["plan"] = {
+                "concurrent_prefix_tokens": args.concurrent_prefix_tokens,
+                "concurrent_rooms": args.concurrent_rooms,
+                "concurrent_max_tokens": args.concurrent_max_tokens,
+                "concurrent_thinking": args.concurrent_thinking,
+                "concurrent_think_budget": args.concurrent_think_budget,
+                "concurrent_cold_intruders": args.concurrent_cold_intruders,
+                "concurrent_cancel_probes": args.concurrent_cancel_probes,
+                "concurrent_max_itl_p95_ms": args.concurrent_max_itl_p95_ms,
+                "concurrent_max_itl_max_ms": (
+                    args.concurrent_max_itl_max_ms
+                    if args.concurrent_max_itl_max_ms is not None
+                    else args.max_itl_ms
+                ),
+                "waves": ["seed", "burst", "mixed_collision", "warm_resume"],
+                "max_fd_delta": args.max_fd_delta,
+                "max_rss_delta_mib": args.max_rss_delta_mib,
+                "max_swap_delta_mib": args.max_swap_delta_mib,
+                "max_vram_delta_mib": args.max_vram_delta_mib,
+            }
         plan_suites[sname] = entry
 
     report: dict[str, Any] = {
@@ -3376,6 +4220,7 @@ def build_dry_run_report(args: argparse.Namespace, suites: list[str]) -> dict[st
         "slo": {
             "ttft_ms_p50": None,
             "ttft_ms_p90": None,
+            "ttft_ms_p95": None,
             "vision_ms_total": 0.0,
             "vision_ms_p50": None,
             "vision_hit_total": 0,
@@ -3387,8 +4232,10 @@ def build_dry_run_report(args: argparse.Namespace, suites: list[str]) -> dict[st
             "thinking_tps_p10": None,
             "thinking_tps_p50": None,
             "answer_tps_p50": None,
-            "itl_max_ms": None,
+            "itl_p50_ms": None,
             "itl_p90_ms": None,
+            "itl_p95_ms": None,
+            "itl_max_ms": None,
             "cached_tokens_hit_rate": None,
             "cached_tokens_hit_pct": None,
             "draft_acc_pct": None,
@@ -3492,6 +4339,34 @@ def run_gate(args: argparse.Namespace, suites: list[str]) -> dict[str, Any]:
                 protocol_prefix_tokens=args.protocol_prefix_tokens,
                 responses_max_tokens=args.responses_max_tokens,
             )
+        elif name == "concurrent_agent_soak":
+            suite_results[name] = run_suite_concurrent_agent_soak(
+                base_url=args.url,
+                model=resolved_model,
+                api_key=args.api_key,
+                engine_cursor=engine_cursor,
+                server_cursor=server_cursor,
+                server_pid=args.server_pid,
+                gpu_index=args.gpu_index,
+                timeout_s=args.timeout,
+                prefix_tokens=args.concurrent_prefix_tokens,
+                concurrent_rooms=args.concurrent_rooms,
+                max_tokens=args.concurrent_max_tokens,
+                concurrent_thinking=args.concurrent_thinking,
+                concurrent_think_budget=args.concurrent_think_budget,
+                cold_intruders=args.concurrent_cold_intruders,
+                cancel_probes=args.concurrent_cancel_probes,
+                cancel_after_chunks=args.cancel_after_chunks,
+                cancel_after_s=args.cancel_after_s,
+                cancel_settle_s=args.cancel_settle_s,
+                max_itl_p95_ms=args.concurrent_max_itl_p95_ms,
+                max_itl_max_ms=args.concurrent_max_itl_max_ms,
+                max_itl_ms=args.max_itl_ms,
+                max_fd_delta=args.max_fd_delta,
+                max_rss_delta_mib=args.max_rss_delta_mib,
+                max_swap_delta_mib=args.max_swap_delta_mib,
+                max_vram_delta_mib=args.max_vram_delta_mib,
+            )
         elif name == "slo_audit":
             if standalone_slo_audit and not args.no_trace:
                 ok, tevs = _fetch_new_trace_events(
@@ -3563,9 +4438,14 @@ def run_gate(args: argparse.Namespace, suites: list[str]) -> dict[str, Any]:
         slo_summary = audit["slo"]
         fallback_reasons = audit["fallback_reasons"]
 
-    # Prefer multiroom_soak resource series when available; else sample minimal swap delta.
+    # Prefer multiroom_soak resource series when available; fall back to concurrent_agent_soak if present.
     if "multiroom_soak" in suite_results and isinstance(suite_results["multiroom_soak"].get("resources"), dict):
         resources_summary = suite_results["multiroom_soak"]["resources"]
+    elif (
+        "concurrent_agent_soak" in suite_results
+        and isinstance(suite_results["concurrent_agent_soak"].get("resources"), dict)
+    ):
+        resources_summary = suite_results["concurrent_agent_soak"]["resources"]
     else:
         resources_summary = summarize_resource_samples([])
 
@@ -3649,7 +4529,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--suites",
         default="all",
-        help="Suites to run: 'all' or comma-separated subset of " + ",".join(ALL_SUITES),
+        help=(
+            "Suites to run: 'all' (" + ",".join(ALL_SUITES) + ") or comma-separated subset of "
+            + ",".join(VALID_SUITES)
+            + " (may combine 'all' with opt-in suites)"
+        ),
     )
     run.add_argument("--dry-run", action="store_true", help="Validate args/plan and PNG metadata without HTTP calls")
     run.add_argument("--save", default=None, help="Write structured agent-ux-gate.v1 JSON report to this path")
@@ -3728,6 +4612,61 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Comma-separated fallback reason names (or 'any') that fail slo_audit when count > 0",
     )
+
+    s7 = p.add_argument_group("Suite 7 (opt-in): concurrent_agent_soak")
+    s7.add_argument(
+        "--concurrent-prefix-tokens",
+        type=int,
+        default=8192,
+        help="Shared codebase prefix tokens for concurrent_agent_soak (default: 8192)",
+    )
+    s7.add_argument(
+        "--concurrent-rooms",
+        type=int,
+        default=8,
+        help="Number of concurrent rooms in concurrent_agent_soak (default: 8, min: 2)",
+    )
+    s7.add_argument(
+        "--concurrent-max-tokens",
+        type=int,
+        default=128,
+        help="Max tokens per concurrent room turn (default: 128, min: 16)",
+    )
+    s7.add_argument(
+        "--concurrent-thinking",
+        action="store_true",
+        help="Enable thinking during concurrent_agent_soak room turns",
+    )
+    s7.add_argument(
+        "--concurrent-think-budget",
+        type=int,
+        default=0,
+        help="Optional reasoning_budget_tokens when > 0 during concurrent_agent_soak (default: 0)",
+    )
+    s7.add_argument(
+        "--concurrent-cold-intruders",
+        type=int,
+        default=1,
+        help="Cold-prefix intruder requests during Wave 2 mixed_collision (default: 1, min: 0)",
+    )
+    s7.add_argument(
+        "--concurrent-cancel-probes",
+        type=int,
+        default=1,
+        help="Abrupt mid-stream cancel + retry probes during Wave 2 mixed_collision (default: 1, min: 0)",
+    )
+    s7.add_argument(
+        "--concurrent-max-itl-p95-ms",
+        type=float,
+        default=None,
+        help="Optional ITL p95 ceiling in ms for concurrent_agent_soak",
+    )
+    s7.add_argument(
+        "--concurrent-max-itl-max-ms",
+        type=float,
+        default=None,
+        help="Optional ITL max ceiling in ms for concurrent_agent_soak (defaults to --max-itl-ms)",
+    )
     return p
 
 
@@ -3746,6 +4685,12 @@ def _validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) ->
         ("--cua-max-images", args.cua_max_images, 1),
         ("--cua-image-size", args.cua_image_size, 16),
         ("--cua-bg-workers", args.cua_bg_workers, 1),
+        ("--concurrent-prefix-tokens", args.concurrent_prefix_tokens, 1),
+        ("--concurrent-rooms", args.concurrent_rooms, 2),
+        ("--concurrent-max-tokens", args.concurrent_max_tokens, 16),
+        ("--concurrent-think-budget", args.concurrent_think_budget, 0),
+        ("--concurrent-cold-intruders", args.concurrent_cold_intruders, 0),
+        ("--concurrent-cancel-probes", args.concurrent_cancel_probes, 0),
     )
     for flag, val, lo in checks:
         if val < lo:
@@ -3762,6 +4707,14 @@ def _validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) ->
         parser.error("--cancel-settle-s must be >= 0")
     if args.max_vision_recompute < 0:
         parser.error("--max-vision-recompute must be >= 0")
+    if args.concurrent_max_itl_p95_ms is not None and (
+        not math.isfinite(args.concurrent_max_itl_p95_ms) or args.concurrent_max_itl_p95_ms <= 0
+    ):
+        parser.error("--concurrent-max-itl-p95-ms must be a finite number > 0")
+    if args.concurrent_max_itl_max_ms is not None and (
+        not math.isfinite(args.concurrent_max_itl_max_ms) or args.concurrent_max_itl_max_ms <= 0
+    ):
+        parser.error("--concurrent-max-itl-max-ms must be a finite number > 0")
     return suites
 
 
@@ -3797,6 +4750,15 @@ def main(argv: list[str] | None = None) -> int:
             print(
                 f"Dry-run plan: CUA schedule={cua_plan['image_schedule']} "
                 f"distinct_pngs={cua_plan['distinct_images_total']} size={cua_plan['cua_image_size']}px"
+            )
+        conc_plan = ((report.get("suites") or {}).get("concurrent_agent_soak") or {}).get("plan")
+        if conc_plan:
+            print(
+                f"Dry-run plan: concurrent_agent_soak rooms={conc_plan['concurrent_rooms']} "
+                f"prefix={conc_plan['concurrent_prefix_tokens']} "
+                f"max_tokens={conc_plan['concurrent_max_tokens']} "
+                f"cold_intruders={conc_plan['concurrent_cold_intruders']} "
+                f"cancel_probes={conc_plan['concurrent_cancel_probes']}"
             )
         return 0
 
