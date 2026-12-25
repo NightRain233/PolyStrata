@@ -16653,6 +16653,10 @@ void Engine::copy_loan_batches() {
     size_t batch = 0;
     int pin_b = 0;
     for (size_t first = 0; first < total;) {
+        PhaseProfScope prof_loan(ProfPhase::AuxOverlap, ProfQueue::Transfer, 0, true);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        prof_loan.attach_stream(cs(up_));
+#endif
         const size_t last = std::min(total, first + kLoanReturnBatch);
         for (size_t i = first; i < last; ++i) {
             const LoanEntry& le = loan_ret_.entries[i];
@@ -16690,13 +16694,18 @@ void Engine::copy_loan_batches() {
                 loan_ret_.copy_error = cudaGetErrorString(err);
                 break;
             }
+            prof_loan.add_bytes(uint64_t(bytes));
             swap_htod_bytes_.fetch_add((int64_t) bytes, std::memory_order_relaxed);
             swap_htod_count_.fetch_add(htod_ops, std::memory_order_relaxed);
         }
-        if (!loan_ret_.copy_error.empty()) break;
+        if (!loan_ret_.copy_error.empty()) {
+            prof_loan.cancel();
+            break;
+        }
         const cudaEvent_t ev = (cudaEvent_t) loan_ret_.events[batch];
         if (const cudaError_t rec = cudaEventRecord(ev, cs(up_)); rec != cudaSuccess) {
             loan_ret_.copy_error = cudaGetErrorString(rec);
+            prof_loan.cancel();
             break;
         }
         ++batch;
@@ -16704,6 +16713,7 @@ void Engine::copy_loan_batches() {
         // Throttle copy engine: sleep (BlockingSync) until this 64-expert batch lands before submitting the next.
         if (const cudaError_t sync = cudaEventSynchronize(ev); sync != cudaSuccess) {
             loan_ret_.copy_error = cudaGetErrorString(sync);
+            prof_loan.cancel();
             return;
         }
         first = last;
@@ -17614,6 +17624,7 @@ void Engine::follow_loop() {
 #endif
             err = cudaMemcpyAsync(s->slot, mirrored, gu2 + L.d_bytes, cudaMemcpyHostToDevice, cs(swap_st_));
             if (err == cudaSuccess) {
+                prof_swap.add_bytes(uint64_t(gu2 + L.d_bytes));
                 swap_htod_bytes_.fetch_add((int64_t) (gu2 + L.d_bytes), std::memory_order_relaxed);
                 swap_htod_count_.fetch_add(1, std::memory_order_relaxed);
                 if (from_warm) warm_pin_swaps_.fetch_add(1, std::memory_order_relaxed);
@@ -17624,6 +17635,7 @@ void Engine::follow_loop() {
                 err = cudaMemcpyAsync(s->slot + gu2, bulk_pin_d(s->il, s->e), L.d_bytes, cudaMemcpyHostToDevice,
                                       cs(swap_st_));
             if (err == cudaSuccess) {
+                prof_swap.add_bytes(uint64_t(gu2 + L.d_bytes));
                 swap_htod_bytes_.fetch_add((int64_t) (gu2 + L.d_bytes), std::memory_order_relaxed);
                 swap_htod_count_.fetch_add(2, std::memory_order_relaxed);
             }

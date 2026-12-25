@@ -785,9 +785,13 @@ void Qwen4::collect_arch_dispatch_paths(std::vector<DispatchPathState>& paths) c
                     }
                     break;
                 }
-                if (cur->gr_up_scratch_latched_ == 0 || cur->buf_rows_ < kStageRows || !cur->gr_inv_ ||
-                    !cur->gr_lob_ || !cur->gr_wup_ || !cur->gr_lo_ ||
-                    !a16(cur->gr_inv_) || !a16(cur->gr_lob_) || !a16(cur->gr_wup_)) {
+                if (cur->gr_up_scratch_latched_ == 0) {
+                    in.gr_scratch_ok = false;
+                } else if (cur->buf_rows_ < kStageRows && !cur->gr_inv_ && !cur->gr_lob_ && !cur->gr_wup_) {
+                    in.gr_scratch_deferred = true;
+                    if (!cur->gr_lo_) in.gr_scratch_ok = false;
+                } else if (!cur->gr_inv_ || !cur->gr_lob_ || !cur->gr_wup_ || !cur->gr_lo_ ||
+                           !a16(cur->gr_inv_) || !a16(cur->gr_lob_) || !a16(cur->gr_wup_)) {
                     in.gr_scratch_ok = false;
                 }
                 auto inspect_gr = [&](const GrWeights& w) {
