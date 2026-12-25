@@ -29128,7 +29128,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/moe_a10.cpp",
-     "line": 198,
+     "line": 208,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -29161,7 +29161,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/moe_a10.cpp",
-     "line": 50,
+     "line": 60,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
@@ -29194,7 +29194,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/moe_a10.cpp",
-     "line": 189,
+     "line": 199,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
@@ -29216,6 +29216,39 @@
    "status": "research",
    "owner": "metal/poly",
    "note": "Apple10 moe_a10 ungathered FP16 gate+up input read under STRATA_METAL_DENSE_A10=1 (=0 reverts to gathered x_grp_h).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_MOE_A10_Q3",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/moe_a10.cpp",
+     "line": 451,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Apple10 Metal 4 moe_a10 extension for Q3_K, IQ3_XXS, IQ3_S, and IQ4_XS routed experts with lazy per-type pipeline compilation under STRATA_METAL_DENSE_A10=1 (0=off [default], 1=on; fails closed on non-Apple10 with 0 scratch bytes).",
    "retire_after": "",
    "retired_in": ""
   },
