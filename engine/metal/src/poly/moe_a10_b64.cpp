@@ -29,6 +29,7 @@ constexpr size_t kXHBytes  = 64ULL * 4096ULL * 2ULL;   // 512 KiB (n<=64, n_embd
 constexpr size_t kOutBytes = 512ULL * 2048ULL * 4ULL;  // 4 MiB (rr<=512, n_embd<=2048)
 
 std::atomic<int> g_override_b64{-1};
+std::atomic<int> g_override_b64_ind{-1};
 
 const char* b64_type_tag(int type) noexcept {
     switch (type) {
@@ -61,6 +62,16 @@ struct MoeA10B64Group512Args {
     int32_t n_expert = 0;
 };
 static_assert(sizeof(MoeA10B64Group512Args) == 24);
+
+struct MoeA10B64Group512IndArgs {
+    const void* p[2]{};
+    int32_t count = 0;
+    int32_t n_expert = 0;
+    uint32_t gu_gx = 0;
+    uint32_t dn_gx = 0;
+};
+static_assert(sizeof(MoeA10B64Group512IndArgs) == 32);
+static_assert(metal_detail::kMoeA10B64Group512IndBytes <= kGrpBytes);
 
 struct MoeA10B64CvtArgs {
     const void* p[2]{};
@@ -179,6 +190,21 @@ bool moe_a10_b64_n8_ready() noexcept {
     return ok;
 }
 
+bool moe_a10_b64_ind_ready() noexcept {
+    static const bool ok = [] {
+        try {
+            std::string err;
+            const auto& src = metal_detail::moe_a10_b64_source();
+            auto* p = strata::poly::metal_detail::pipeline(
+                kLibName, src.c_str(), "poly_a10_moe_b64_group512_ind", err);
+            return p != nullptr && gpu::metal::max_threads(p) >= 512u;
+        } catch (...) {
+            return false;
+        }
+    }();
+    return ok;
+}
+
 }  // namespace
 
 namespace metal_detail {
@@ -194,6 +220,19 @@ bool moe_a10_b64_flag_enabled() noexcept {
     static const int env = parse_optional_bool_env("STRATA_METAL_MOE_A10_B64");
     if (env >= 0) return env != 0;
     return metal_tier_defaults_now().moe_a10_b64;
+}
+
+bool moe_a10_b64_indirect_flag_enabled() noexcept {
+    const int ov = g_override_b64_ind.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const int env = parse_optional_bool_env("STRATA_METAL_MOE_A10_B64_INDIRECT");
+    return env == 1;
+}
+
+bool moe_a10_b64_indirect_enabled() noexcept {
+    if (!moe_a10_b64_indirect_flag_enabled()) return false;
+    if (!metal_moe_a10_b64_enabled()) return false;
+    return moe_a10_b64_ind_ready();
 }
 
 size_t moe_a10_b64_scratch_allocated_bytes() noexcept {
@@ -216,6 +255,31 @@ void moe_a10_b64_group512_raw(const int32_t* ids, int count, int n_expert, void*
     const gpu::metal::Access modes[2] = {gpu::metal::Access::R, gpu::metal::Access::W};
     const size_t sizes[2] = {ids_b, grp_b};
     dispatch(kLibName, moe_a10_b64_source(), "poly_a10_moe_b64_group512", a, stream,
+             {1u, 1u, 1u}, 512u, {a.p, 2u, true, nullptr, modes, sizes});
+}
+
+void moe_a10_b64_group512_ind_raw(const int32_t* ids, int count, int n_expert,
+                                  uint32_t gu_gx, uint32_t dn_gx, void* grp512_buf, void* stream) {
+    if (!ids || !grp512_buf || count < 0 || count > 512 || n_expert < 1 || n_expert > 512 ||
+        gu_gx == 0u || dn_gx == 0u) {
+        return;
+    }
+    MoeA10B64Group512IndArgs a{};
+    a.p[0] = ids;
+    a.p[1] = grp512_buf;
+    a.count = count;
+    a.n_expert = n_expert;
+    a.gu_gx = gu_gx;
+    a.dn_gx = dn_gx;
+
+    const size_t ids_b = 4ULL * size_t(std::max(count, 1));
+    const size_t grp_b = kMoeA10B64Group512IndBytes;
+    if (__builtin_expect(metal_prof_any_active(), 0)) {
+        metal_prof_hint(gpu::metal::ProfCat::NormElem, uint64_t(ids_b + grp_b), 0ULL);
+    }
+    const gpu::metal::Access modes[2] = {gpu::metal::Access::R, gpu::metal::Access::W};
+    const size_t sizes[2] = {ids_b, grp_b};
+    dispatch(kLibName, moe_a10_b64_source(), "poly_a10_moe_b64_group512_ind", a, stream,
              {1u, 1u, 1u}, 512u, {a.p, 2u, true, nullptr, modes, sizes});
 }
 
@@ -272,10 +336,33 @@ void moe_a10_b64_combine_f32_raw(const float* d_out, const int32_t* ids, const f
              {a.p, 4u, true, nullptr, modes, sizes});
 }
 
+namespace {
+template <class Args>
+void b64_dispatch_maybe_indirect(const char* kname, const Args& a, void* stream,
+                                 uint32_t gx, uint32_t gy, uint32_t threads,
+                                 const gpu::metal::Resources& res,
+                                 bool prof_on, const gpu::metal::ProfHint& ph,
+                                 const void* ind_buf, size_t ind_off, uint32_t ind_expected_gx) {
+    if (ind_buf != nullptr && ind_expected_gx == gx && (ind_off & 3ULL) == 0ULL &&
+        !gpu::stream_capturing(static_cast<gpu::Stream>(stream))) {
+        if (prof_on) metal_prof_hint(ph.cat, ph.bytes, ph.flops);
+        const gpu::Error ind_rc = try_dispatch_indirect(
+            kLibName, moe_a10_b64_source(), kname, a, stream, ind_buf, ind_off, threads, res);
+        if (ind_rc == gpu::kSuccess) return;
+        if (ind_rc != gpu::kErrorUnsupported && gpu::peek_last_error() == ind_rc) {
+            (void) gpu::get_last_error();
+        }
+    }
+    if (prof_on) metal_prof_hint(ph.cat, ph.bytes, ph.flops);
+    dispatch(kLibName, moe_a10_b64_source(), kname, a, stream, {gx, gy, 1u}, threads, res);
+}
+}  // namespace
+
 bool moe_a10_b64_gu_raw(int gu_type, const void* const* table, uint64_t gate_off, uint64_t up_off,
                         const void* grp512_buf, const void* x_h, void* mid_h,
                         int n_embd, int n_ff_exp, int n_tok, int count, int n_used,
-                        float clamp_limit, int n_expert_cap, void* stream) {
+                        float clamp_limit, int n_expert_cap, void* stream,
+                        const void* ind_buf, size_t ind_off, uint32_t ind_expected_gx) {
     if (!metal_moe_a10_enabled()) return false;
     const char* tag = b64_type_tag(gu_type);
     if (!tag || !table || !grp512_buf || !x_h || !mid_h) return false;
@@ -314,24 +401,28 @@ bool moe_a10_b64_gu_raw(int gu_type, const void* const* table, uint64_t gate_off
     const uint32_t gx = uint32_t((n_ff_exp + 15) / 16);
     const uint32_t gy = uint32_t(gy_i);
 
-    if (__builtin_expect(metal_prof_any_active(), 0)) {
+    const bool prof_on = __builtin_expect(metal_prof_any_active(), 0);
+    gpu::metal::ProfHint ph{};
+    if (prof_on) {
         const int n_exp = (n_expert_cap > 0) ? n_expert_cap : prof_n_expert_hint();
         const uint64_t est_w_b = moe_weight_bytes_euniq(
             2ULL * row_bytes * uint64_t(n_ff_exp), n_exp, n_used, n_tok, count);
         const uint64_t est_flops = 4ULL * uint64_t(count) * uint64_t(n_embd) * uint64_t(n_ff_exp);
-        metal_prof_hint(gpu::metal::ProfCat::GemvDecode,
-                        est_w_b + uint64_t(x_b) + uint64_t(mid_b), est_flops);
+        ph = {gpu::metal::ProfCat::GemvDecode,
+              est_w_b + uint64_t(x_b) + uint64_t(mid_b), est_flops};
     }
     char kname[64];
     std::snprintf(kname, sizeof kname, "poly_a10_moe_b64_gu_%s", tag);
-    dispatch(kLibName, moe_a10_b64_source(), kname, a, stream, {gx, gy, 1u}, 256u, res);
+    b64_dispatch_maybe_indirect(kname, a, stream, gx, gy, 256u, res, prof_on, ph,
+                                ind_buf, ind_off, ind_expected_gx);
     return true;
 }
 
 bool moe_a10_b64_down_raw(int d_type, const void* const* table, uint64_t down_off,
                           const void* grp512_buf, const void* mid_h, float* d_out,
                           int n_ff_exp, int n_embd, int count, int n_used,
-                          int n_expert_cap, void* stream, bool planar_q6_n8) {
+                          int n_expert_cap, void* stream, bool planar_q6_n8,
+                          const void* ind_buf, size_t ind_off, uint32_t ind_expected_gx) {
     if (!metal_moe_a10_enabled()) return false;
     const char* tag = b64_type_tag(d_type);
     if (!tag || !table || !grp512_buf || !mid_h || !d_out) return false;
@@ -370,19 +461,22 @@ bool moe_a10_b64_down_raw(int d_type, const void* const* table, uint64_t down_of
     const uint32_t gx = uint32_t((n_embd + 15) / 16);
     const uint32_t gy = uint32_t(gy_i);
 
-    if (__builtin_expect(metal_prof_any_active(), 0)) {
+    const bool prof_on = __builtin_expect(metal_prof_any_active(), 0);
+    gpu::metal::ProfHint ph{};
+    if (prof_on) {
         const int n_exp = (n_expert_cap > 0) ? n_expert_cap : prof_n_expert_hint();
         const int n_tok = std::max(1, (count + n_used - 1) / n_used);
         const uint64_t est_w_b = moe_weight_bytes_euniq(
             row_bytes * uint64_t(n_embd), n_exp, n_used, n_tok, count);
         const uint64_t est_flops = 2ULL * uint64_t(count) * uint64_t(n_ff_exp) * uint64_t(n_embd);
-        metal_prof_hint(gpu::metal::ProfCat::GemvDecode,
-                        est_w_b + uint64_t(mid_b) + uint64_t(out_b), est_flops);
+        ph = {gpu::metal::ProfCat::GemvDecode,
+              est_w_b + uint64_t(mid_b) + uint64_t(out_b), est_flops};
     }
     char kname[64];
     if (planar_q6_n8) std::snprintf(kname, sizeof kname, "poly_a10_moe_b64_dn_n8_q6_K");
     else              std::snprintf(kname, sizeof kname, "poly_a10_moe_b64_dn_%s", tag);
-    dispatch(kLibName, moe_a10_b64_source(), kname, a, stream, {gx, gy, 1u}, 64u, res);
+    b64_dispatch_maybe_indirect(kname, a, stream, gx, gy, 64u, res, prof_on, ph,
+                                ind_buf, ind_off, ind_expected_gx);
     return true;
 }
 
@@ -396,6 +490,10 @@ bool metal_moe_a10_b64_enabled() noexcept {
 
 void metal_moe_a10_b64_set_override(int mode) noexcept {
     g_override_b64.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+
+void metal_moe_a10_b64_indirect_set_override(int mode) noexcept {
+    g_override_b64_ind.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
 }
 
 void warm_moe_a10_b64_pipelines() {
@@ -426,6 +524,16 @@ void warm_moe_a10_b64_pipelines() {
             return true;
         }();
         (void) warmed_n8;
+    }
+
+    if (metal_detail::moe_a10_b64_indirect_flag_enabled()) {
+        static const bool warmed_ind = [] {
+            const auto& src = metal_detail::moe_a10_b64_source();
+            std::string err;
+            strata::poly::metal_detail::pipeline(kLibName, src.c_str(), "poly_a10_moe_b64_group512_ind", err);
+            return true;
+        }();
+        (void) warmed_ind;
     }
 
     (void) b64_scratch().ensure(nullptr);
@@ -478,25 +586,37 @@ bool metal_moe_a10_b64_run(const void* const* table, int gu_type, int d_type,
 
     const float clean_clamp = (std::isfinite(clamp_limit) && clamp_limit > 0.0f) ? clamp_limit : 0.0f;
 
+    const uint32_t gu_gx = uint32_t((n_ff_exp + 15) / 16);
+    const uint32_t dn_gx = uint32_t((n_embd + 15) / 16);
+    const bool use_ind =
+        metal_detail::moe_a10_b64_indirect_enabled() &&
+        !gpu::stream_capturing(static_cast<gpu::Stream>(stream));
+
     // 1. Build Group512 descriptor and convert FP32 xn -> FP16 x_h concurrently inside one
     // ParallelScope (disjoint outputs; group512 first triggers any pending entry barrier on ids).
     {
         gpu::metal::ParallelScope par(static_cast<gpu::Stream>(stream), true);
-        metal_detail::moe_a10_b64_group512_raw(ids, int(rr), n_expert, sc.grp512, stream);
+        if (use_ind) {
+            metal_detail::moe_a10_b64_group512_ind_raw(ids, int(rr), n_expert, gu_gx, dn_gx, sc.grp512, stream);
+        } else {
+            metal_detail::moe_a10_b64_group512_raw(ids, int(rr), n_expert, sc.grp512, stream);
+        }
         metal_detail::moe_a10_b64_f32_to_f16_raw(xn, sc.x_h, n_tok * n_embd, stream);
     }
 
     // 2. Unified single-PSO Gate+Up+SwiGLU -> mid_h.
     if (!metal_detail::moe_a10_b64_gu_raw(
             gu_type, table, 0ULL, up_off, sc.grp512, sc.x_h, sc.mid_h,
-            n_embd, n_ff_exp, n_tok, int(rr), n_used, clean_clamp, n_expert, stream)) {
+            n_embd, n_ff_exp, n_tok, int(rr), n_used, clean_clamp, n_expert, stream,
+            use_ind ? sc.grp512 : nullptr, metal_detail::kMoeA10B64IndArgsOffset, use_ind ? gu_gx : 0u)) {
         return false;
     }
 
     // 3. Unified single-PSO NW=1 Down -> d_out.
     if (!metal_detail::moe_a10_b64_down_raw(
             d_type, table, down_off, sc.grp512, sc.mid_h, static_cast<float*>(sc.d_out),
-            n_ff_exp, n_embd, int(rr), n_used, n_expert, stream, planar_q6_n8)) {
+            n_ff_exp, n_embd, int(rr), n_used, n_expert, stream, planar_q6_n8,
+            use_ind ? sc.grp512 : nullptr, metal_detail::kMoeA10B64IndDnOffset, use_ind ? dn_gx : 0u)) {
         return false;
     }
 
