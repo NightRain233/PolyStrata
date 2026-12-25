@@ -20,6 +20,7 @@
 #include "kv_cold_layout.hpp"
 #include "ple_global_prefetch.hpp"
 #include "ple_warmer.hpp"
+#include "qwen4_hk_prefill.hpp"
 #include "qwen4_kernels.hpp"
 #include "qwen4_kv_nvfp4.hpp"
 #include "qwen4_loop.hpp"
@@ -1096,7 +1097,7 @@ private:
     // --kv-block-cache (hostkv_on()): shared scratch of q4_hk_translate(), the translated ids, and the last call's counters
     Q4HkScratch hk_scratch_;
     long long* hk_at_off_ = nullptr;     ///< device positions of the later pieces of a recorded call that the cache takes in pieces
-    int32_t* hk_ids_ = nullptr;          ///< [kHkRows * qsa_sel_cap_]
+    int32_t* hk_ids_ = nullptr;          ///< [hk_rows_alloc * qsa_sel_cap_] (kHkRows by default; up to hk_prefill_rows_ on Metal)
     std::vector<uint8_t> hk_ready_seq_;  ///< per-sequence flag: S.hk_ent has been emptied since seq_alloc()
     bool hk_counters_init_ = false;      ///< shared hk_scratch_.counters clock initialized to 1 once
     bool hk_shared_cleared_ = false;     ///< batch host-KV: shared S.hk_ent tables zeroed once
@@ -1107,6 +1108,10 @@ private:
         return bound_ >= 0 && (size_t) bound_ < hk_ready_seq_.size() && hk_ready_seq_[(size_t) bound_] != 0;
     }
     static constexpr int kHkRows = 32;
+    static_assert(kQwen4HkDefaultRows == kHkRows, "kQwen4HkDefaultRows must match Qwen4::kHkRows");
+#if defined(STRATA_GPU_METAL)
+    int hk_prefill_rows_ = kHkRows;      ///< STRATA_QWEN4_HK_PREFILL_ROWS: opt-in prefill rows/sync cap (default OFF = kHkRows)
+#endif
     // A window of guessed tokens writes its rows into the ring before it is checked; the ones that are turned down leave
     // the oldest cells of the ring overwritten. The cells that close to the ring's old end come from the pinned rows.
     static constexpr int kHkSlack = 64;                         ///< cells at the ring's old end that are read from the pinned rows (the engine's windows are at most 8)
