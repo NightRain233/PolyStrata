@@ -13,6 +13,7 @@
 #include "bco_chunk.hpp"
 #include "bell_obs.hpp"
 #include "canon_wkey.hpp"
+#include "cuda_hw_topo.hpp"
 #include "dflash2_poly.hpp"
 #include "engine.hpp"
 #include "metal_batch_df2_policy.hpp"
@@ -273,11 +274,18 @@ bool env_flag_truthy(const char* name) {
 }
 
 bool bco_chunk_enabled() {
-    static const bool on = [] {
+    static const int env = []() noexcept {
         const char* v = std::getenv("STRATA_POLY_BCO_CHUNK");
-        return v && v[0] == '1' && v[1] == '\0';
+        if (!v || !*v) return -1;
+        return (v[0] == '1' && v[1] == '\0') ? 1 : 0;
     }();
-    return on;
+    if (env >= 0) return env != 0;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+    return strata::poly::cuda_detail::active_cuda_tier_defaults().bco_chunk;
+#else
+    return false;
+#endif
 }
 
 void emit_ttrace_stats(const char* kind, int64_t ts_ms, double dur_ms, const strata::poly::Stats& cur,
@@ -11332,6 +11340,10 @@ int main(int argc, char** argv) {
     std::unique_ptr<Engine> loaded;
     try {
         check_options_abi(o, "main");
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+        strata::poly::cuda_detail::cuda_autotune_validate_env();
+#endif
         // Upload control vectors before Engine::open() captures any CUDA graph.
         std::string cvec_err;
         if (!poly_load_control_vectors(o, cvec_err)) {

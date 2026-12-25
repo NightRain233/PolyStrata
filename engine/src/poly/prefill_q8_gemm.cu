@@ -3,6 +3,7 @@
 //
 // Portions of the 128x128 adjacent-register INT8 MMA tile schedule, vectorized warp quantizer, and
 // SM90+ TMA loader are adapted from Basalt (Apache-2.0).
+#include "cuda_hw_topo.hpp"
 #include "prefill_q8_gemm.hpp"
 
 #include <algorithm>
@@ -144,27 +145,35 @@ bool q8p_wide_tc_enabled() noexcept {
     if (!q8_tc_device_supported()) return false;
     const int ov = g_q8p_wide_tc_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov > 0;
-    static const bool env_on = []() {
+    static const int env = []() noexcept {
         const char* v = std::getenv("STRATA_POLY_Q8P_WIDE_TC");
-        // Default OFF: opt-in wide COLS=32/64 q8_planes INT8 TC decode (=1 on CUDA SM80+).
-        return v != nullptr && v[0] != '\0' && v[0] != '0';
+        if (!v || !*v) return -1;
+        return v[0] != '0' ? 1 : 0;
     }();
-    return env_on;
+    if (env >= 0) return env != 0;
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+    return cuda_detail::active_cuda_tier_defaults().q8p_wide_tc;
+#else
+    return false;
+#endif
 }
 
 void q8p_wide_tc_override(int mode) noexcept { g_q8p_wide_tc_override.store(mode, std::memory_order_relaxed); }
 
 bool q8_tma_bk64_enabled() noexcept {
-#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && defined(STRATA_PREFILL_Q8_HAVE_TMA_HDR)
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && defined(STRATA_PREFILL_Q8_HAVE_TMA_HDR)
     if (!q8_tc_device_supported()) return false;
     const int ov = g_q8_tma_bk64_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov > 0;
-    static const bool env_on = []() noexcept {
+    static const int env = []() noexcept {
         const char* v = std::getenv("STRATA_POLY_Q8_TMA_BK64");
-        // Default OFF: opt-in BK=64 2-CTA/SM SM90+ TMA q8_planes prefill GEMM (=1/true/on/yes).
-        return v != nullptr && parse_q8_tma_bk64_env(v);
+        if (!v || !*v) return -1;
+        return parse_q8_tma_bk64_env(v) ? 1 : 0;
     }();
-    return env_on;
+    if (env >= 0) return env != 0;
+    return cuda_detail::active_cuda_tier_defaults().q8_tma_bk64;
 #else
     return false;
 #endif

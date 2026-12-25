@@ -3,6 +3,7 @@
 //
 // Zero register spills, PDL-compatible, and CUDA-Graph capturable.
 #define STRATA_Q81_FASTMATH_DIV 1
+#include "cuda_hw_topo.hpp"
 #include "qwen4_gr_planes_mma.hpp"
 
 #include "prefill_q8_gemm.hpp"
@@ -538,11 +539,18 @@ int up_tier_for_rows(int rows) noexcept {
 bool q4_gr_planes_mma_enabled() noexcept {
     const int ov = g_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov > 0;
-    static const bool env_on = []() {
+    static const int env = []() noexcept {
         const char* v = std::getenv("STRATA_POLY_CUDA_GR_PLANES_MMA");
-        return v != nullptr && v[0] != '\0' && v[0] != '0';
+        if (!v || !*v) return -1;
+        return v[0] != '0' ? 1 : 0;
     }();
-    return env_on;
+    if (env >= 0) return env != 0;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    return cuda_detail::active_cuda_tier_defaults().cuda_gr_planes_mma;
+#else
+    return false;
+#endif
 }
 
 void q4_gr_planes_mma_override(int mode) noexcept {

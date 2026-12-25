@@ -492,7 +492,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 59;
+constexpr uint32_t kPolyEngineAbiRev = 60;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -1735,6 +1735,8 @@ protected:
     /// Bytes of the model's files the architecture reads straight from disk, with no page cache (Qwen4's PLE n-gram
     /// table through the Direct reader): they are not RAM the files need, which fill_expert_cache()'s reserve counts.
     virtual size_t direct_file_bytes() const { return 0; }
+    /// True when the architecture actively uses direct file I/O for its PLE table (e.g. Qwen4 --ple-direct / resolved auto).
+    virtual bool ple_direct_active() const noexcept { return false; }
     /// Bytes of external architecture-owned files outside gg_/dg_ (e.g. Qwen4's --ple-gguf), so fill_expert_cache()
     /// accounts for them in RAM-tightness checks.
     virtual size_t extra_file_bytes() const { return 0; }
@@ -4294,6 +4296,7 @@ private:
     KvReclaimHook kv_reclaim_hook_;
     PagedKvReclaimHook paged_kv_reclaim_hook_;
     bool in_kv_reclaim_hook_ = false;
+    bool owns_cuda_tier_defaults_ = false;
     size_t stage_kv_reclaimed_bytes_ = 0;
     std::vector<int> active_protect_seqs_;
     Engine& pipeline_root() noexcept { return root_ ? *root_ : *this; }

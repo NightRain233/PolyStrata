@@ -4989,6 +4989,40 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_CUDA_AUTOTUNE",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/cuda_hw_topo.cpp",
+     "line": 201,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo.cpp",
+     "line": 210,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "rollback",
+   "owner": "cuda/poly",
+   "note": "Master CUDA hardware-tier autotune toggle for verified Bucket A defaults (engine/src/poly/cuda_hw_topo.cpp:201). Default OFF in Phase 4a (unset/0/off/false/no keeps byte-identical origin/main baseline); set =1/on/true/yes/auto to activate verified hardware-tier defaults (sm120-8g-wddm-32g, sm120-96g-linux); explicit per-feature env vars always override.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_CVEC_FUSE",
    "backends": [
     "cuda-hip",
