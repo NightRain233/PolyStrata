@@ -4406,6 +4406,351 @@ void test_cross_stream_io_scratch_fence() {
     cudaStreamDestroy(st_b);
 }
 
+// Test 28: Cross-block & exact-boundary truncate_layer() with differential hot-slab reseed skip
+// across UVA FP16, UVA Q8_0, and non-UVA staged FP16 paths.
+void test_truncate_cross_block_diff_skip() {
+    std::printf("Test 28: Cross-block & exact-boundary truncate_layer() differential reseed skip...\n");
+    struct ModeCase {
+        BasinHotQuant hot_quant;
+        bool          disable_uva;
+        const char*   name;
+    };
+    const ModeCase cases[] = {
+        {BasinHotQuant::kF16,  false, "t28_uva_f16"},
+        {BasinHotQuant::kQ8_0, false, "t28_uva_q8"},
+        {BasinHotQuant::kF16,  true,  "t28_staged_f16"},
+    };
+
+    for (const ModeCase& mc : cases) {
+        BasinKvConfig cfg;
+        cfg.n_layers      = 1;
+        cfg.n_head_q      = 8;
+        cfg.n_head_kv     = 2;
+        cfg.head_dim      = 128;
+        cfg.rope_dim      = 64;
+        cfg.block_size    = 16;
+        cfg.sink_blocks   = 2;
+        cfg.sparse_blocks = 10;
+        cfg.local_blocks  = 4;   // W = 16 -> resident = 256
+        cfg.max_seq_len   = 512; // M = 32
+        cfg.transfer_cap  = 4;
+        cfg.index_mode    = BasinIndexMode::kQuestInt8;
+        cfg.host_quant    = BasinHostQuant::kInt8;
+        cfg.hot_quant     = mc.hot_quant;
+        cfg.disable_uva   = mc.disable_uva;
+
+        BasinKvPool pool;
+        pool.init(cfg);
+        if (mc.disable_uva) {
+            expect_true(!pool.is_using_uva(), "t28 disable_uva forces staged path");
+        }
+
+        const bool    is_q8     = cfg.hot_is_q8();
+        const int32_t Hq        = cfg.n_head_q;
+        const int32_t Hk        = cfg.n_head_kv;
+        const int32_t D         = cfg.head_dim;
+        const int32_t B         = cfg.block_size;
+        const int32_t W         = cfg.resident_blocks();
+        const int32_t M         = cfg.max_blocks();
+        const int32_t lstart    = cfg.local_slot_start();
+        const int32_t tslot     = cfg.tail_slot();
+        const int32_t G         = Hq / Hk;
+        const size_t  kv_stride = static_cast<size_t>(Hk) * static_cast<size_t>(D);
+        const size_t  sc_stride = kv_stride / 32u;
+        const size_t  hq_stride = static_cast<size_t>(Hq) * static_cast<size_t>(D);
+        const int32_t prefill_n = 320; // 20 full blocks
+        const int32_t mid_n     = 332; // +12 decode tokens
+        const int32_t peak_n    = 340; // +8 tokens across block boundary (21 full + 4 open)
+        const int32_t cold_n    = 336; // 21 flushed blocks [0..20]
+
+        std::mt19937 rng(2800 + (is_q8 ? 10 : 0) + (mc.disable_uva ? 1 : 0));
+        std::normal_distribution<float> nd(0.0f, 0.7f);
+        std::vector<float> h_k(static_cast<size_t>(peak_n) * kv_stride);
+        std::vector<float> h_v(static_cast<size_t>(peak_n) * kv_stride);
+        std::vector<float> h_q0(hq_stride), h_q1(hq_stride);
+        for (float& x : h_k) x = nd(rng);
+        for (float& x : h_v) x = nd(rng);
+        for (float& x : h_q0) x = nd(rng);
+        for (float& x : h_q1) x = nd(rng);
+
+        // Plant strong needles: block 4 for q0 (stays sparse across rollback) and block 17 for q1
+        // (admitted into sparse at seq_len=340, then displaced back into local ring on rollback to 333).
+        for (int32_t t = 0; t < B; ++t) {
+            for (int32_t h = 0; h < Hk; ++h) {
+                for (int32_t d = 0; d < D; ++d) {
+                    const size_t idx4  = (static_cast<size_t>(4 * B + t) * Hk + h) * D + d;
+                    const size_t idx17 = (static_cast<size_t>(17 * B + t) * Hk + h) * D + d;
+                    h_k[idx4]  = 4.0f * h_q0[static_cast<size_t>(h * G) * D + d];
+                    h_k[idx17] = 4.0f * h_q1[static_cast<size_t>(h * G) * D + d];
+                }
+            }
+        }
+
+        cudaStream_t st = nullptr;
+        check_cuda(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), "t28 stream");
+        float *d_k = nullptr, *d_v = nullptr, *d_q0 = nullptr, *d_q1 = nullptr;
+        uint16_t *d_ref_k = nullptr, *d_ref_v = nullptr;
+        check_cuda(cudaMalloc(&d_k, h_k.size() * sizeof(float)), "t28 dk");
+        check_cuda(cudaMalloc(&d_v, h_v.size() * sizeof(float)), "t28 dv");
+        check_cuda(cudaMalloc(&d_q0, h_q0.size() * sizeof(float)), "t28 dq0");
+        check_cuda(cudaMalloc(&d_q1, h_q1.size() * sizeof(float)), "t28 dq1");
+        check_cuda(cudaMalloc(&d_ref_k, static_cast<size_t>(cold_n) * kv_stride * sizeof(uint16_t)), "t28 drefk");
+        check_cuda(cudaMalloc(&d_ref_v, static_cast<size_t>(cold_n) * kv_stride * sizeof(uint16_t)), "t28 drefv");
+        check_cuda(cudaMemcpy(d_k, h_k.data(), h_k.size() * sizeof(float), cudaMemcpyHostToDevice), "t28 h2d k");
+        check_cuda(cudaMemcpy(d_v, h_v.data(), h_v.size() * sizeof(float), cudaMemcpyHostToDevice), "t28 h2d v");
+        check_cuda(cudaMemcpy(d_q0, h_q0.data(), h_q0.size() * sizeof(float), cudaMemcpyHostToDevice), "t28 h2d q0");
+        check_cuda(cudaMemcpy(d_q1, h_q1.data(), h_q1.size() * sizeof(float), cudaMemcpyHostToDevice), "t28 h2d q1");
+
+        // 1) Prefill 320 tokens and run lookahead to populate sparse slots (admits block 4).
+        pool.append_prefill_chunk_f32(0, d_k, d_v, 0, prefill_n, st);
+        pool.submit_lookahead_f32(0, d_q0, st);
+        pool.wait_layer_ready(0, st);
+
+        // 2) Decode 12 tokens to 332, then advance 8 tokens across block boundary (336) to 340.
+        for (int32_t pos = prefill_n; pos < mid_n; ++pos) {
+            pool.append_decode_token_f32(0, d_k + static_cast<size_t>(pos) * kv_stride,
+                                         d_v + static_cast<size_t>(pos) * kv_stride, pos, st);
+        }
+        for (int32_t pos = mid_n; pos < peak_n; ++pos) {
+            pool.append_decode_token_f32(0, d_k + static_cast<size_t>(pos) * kv_stride,
+                                         d_v + static_cast<size_t>(pos) * kv_stride, pos, st);
+        }
+        // Admit block 17 into sparse slots while ring starts at 18 so rolling back to 333 displaces it.
+        pool.submit_lookahead_f32(0, d_q1, st);
+        pool.wait_layer_ready(0, st);
+        check_cuda(cudaStreamSynchronize(st), "t28 peak sync");
+
+        // Materialize freshly decoded cold KV for all 21 flushed blocks [0..20] and export packed cold rows.
+        pool.materialize_range_f16(0, 0, cold_n, d_ref_k, d_ref_v, st);
+        check_cuda(cudaStreamSynchronize(st), "t28 ref mat sync");
+        std::vector<uint16_t> ref_k(static_cast<size_t>(cold_n) * kv_stride);
+        std::vector<uint16_t> ref_v(static_cast<size_t>(cold_n) * kv_stride);
+        check_cuda(cudaMemcpy(ref_k.data(), d_ref_k, ref_k.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost), "t28 d2h refk");
+        check_cuda(cudaMemcpy(ref_v.data(), d_ref_v, ref_v.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost), "t28 d2h refv");
+
+        const size_t row_b = pool.packed_row_bytes();
+        std::vector<uint8_t> packed_cold(static_cast<size_t>(cold_n) * row_b);
+        pool.export_rows_packed(0, 0, cold_n, packed_cold.data(), st);
+
+        const size_t hot_elems  = static_cast<size_t>(W) * static_cast<size_t>(B) * kv_stride;
+        const size_t hot_scales = static_cast<size_t>(W) * static_cast<size_t>(B) * sc_stride;
+
+        auto snapshot_hot_f16 = [&](BasinKvPool& p, std::vector<uint16_t>& hk, std::vector<uint16_t>& hv) {
+            hk.resize(hot_elems);
+            hv.resize(hot_elems);
+            check_cuda(cudaMemcpy(hk.data(), p.hot_k(0), hot_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost), "t28 d2h hk");
+            check_cuda(cudaMemcpy(hv.data(), p.hot_v(0), hot_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost), "t28 d2h hv");
+        };
+        auto snapshot_hot_q8 = [&](BasinKvPool& p, std::vector<int8_t>& hk, std::vector<int8_t>& hv,
+                                   std::vector<uint16_t>& hks, std::vector<uint16_t>& hvs) {
+            hk.resize(hot_elems);
+            hv.resize(hot_elems);
+            hks.resize(hot_scales);
+            hvs.resize(hot_scales);
+            check_cuda(cudaMemcpy(hk.data(), p.hot_k_q8(0), hot_elems * sizeof(int8_t), cudaMemcpyDeviceToHost), "t28 d2h hk_q8");
+            check_cuda(cudaMemcpy(hv.data(), p.hot_v_q8(0), hot_elems * sizeof(int8_t), cudaMemcpyDeviceToHost), "t28 d2h hv_q8");
+            check_cuda(cudaMemcpy(hks.data(), p.hot_k_scale(0), hot_scales * sizeof(uint16_t), cudaMemcpyDeviceToHost), "t28 d2h hks");
+            check_cuda(cudaMemcpy(hvs.data(), p.hot_v_scale(0), hot_scales * sizeof(uint16_t), cudaMemcpyDeviceToHost), "t28 d2h hvs");
+        };
+
+        auto check_truncate = [&](int32_t trunc_len, bool expect_displaced_sparse) {
+            std::vector<int32_t> pre_g2c, pre_c2g;
+            pool.read_page_tables(0, pre_g2c, pre_c2g, st);
+            std::vector<uint16_t> pre_hk_f16, pre_hv_f16;
+            std::vector<int8_t>   pre_hk_q8, pre_hv_q8;
+            std::vector<uint16_t> pre_hks_q8, pre_hvs_q8;
+            if (is_q8) snapshot_hot_q8(pool, pre_hk_q8, pre_hv_q8, pre_hks_q8, pre_hvs_q8);
+            else       snapshot_hot_f16(pool, pre_hk_f16, pre_hv_f16);
+
+            pool.truncate_layer(0, trunc_len, st);
+            check_cuda(cudaStreamSynchronize(st), "t28 trunc sync");
+            expect_true(pool.seq_len(0) == trunc_len, "t28 truncate_layer sets exact seq_len");
+            verify_page_table_invariants(pool, 0, mc.name);
+
+            std::vector<int32_t> g2c, c2g;
+            pool.read_page_tables(0, g2c, c2g, st);
+
+            const int32_t full_blks = trunc_len / B;
+            const int32_t open_rows = trunc_len % B;
+            for (int32_t h = 0; h < Hk; ++h) {
+                int32_t unchanged_sparse = 0;
+                int32_t replaced_sparse  = 0;
+                for (int32_t s = cfg.sink_blocks; s < lstart; ++s) {
+                    const size_t hw = static_cast<size_t>(h) * W + s;
+                    if (pre_g2c[hw] == g2c[hw]) ++unchanged_sparse;
+                    else                        ++replaced_sparse;
+                }
+                expect_true(unchanged_sparse > 0, "t28 rollback preserves unchanged sparse slots");
+                if (expect_displaced_sparse) {
+                    expect_true(replaced_sparse > 0, "t28 cross-block rollback displaces & backfills sparse slot");
+                }
+            }
+
+            if (!is_q8) {
+                std::vector<uint16_t> hk, hv;
+                snapshot_hot_f16(pool, hk, hv);
+                bool full_exact = true;
+                bool tail_exact = true;
+                bool zero_exact = true;
+                bool kept_exact = true;
+                for (int32_t h = 0; h < Hk; ++h) {
+                    for (int32_t s = 0; s < W; ++s) {
+                        const size_t  hw  = static_cast<size_t>(h) * W + s;
+                        const int32_t blk = g2c[hw];
+                        if (blk < full_blks) {
+                            for (int32_t t = 0; t < B; ++t) {
+                                const size_t h_off = (static_cast<size_t>(s) * B + t) * kv_stride + static_cast<size_t>(h) * D;
+                                const size_t r_off = (static_cast<size_t>(blk) * B + t) * kv_stride + static_cast<size_t>(h) * D;
+                                if (std::memcmp(&hk[h_off], &ref_k[r_off], static_cast<size_t>(D) * sizeof(uint16_t)) != 0 ||
+                                    std::memcmp(&hv[h_off], &ref_v[r_off], static_cast<size_t>(D) * sizeof(uint16_t)) != 0) {
+                                    full_exact = false;
+                                }
+                                if (s < lstart && pre_g2c[hw] == blk) {
+                                    if (std::memcmp(&hk[h_off], &pre_hk_f16[h_off], static_cast<size_t>(D) * sizeof(uint16_t)) != 0 ||
+                                        std::memcmp(&hv[h_off], &pre_hv_f16[h_off], static_cast<size_t>(D) * sizeof(uint16_t)) != 0) {
+                                        kept_exact = false;
+                                    }
+                                }
+                            }
+                        } else {
+                            expect_true(s == tslot && open_rows > 0 && blk == full_blks,
+                                        "t28 non-full resident slot must be open tail block");
+                            for (int32_t t = 0; t < open_rows; ++t) {
+                                const size_t h_off = (static_cast<size_t>(s) * B + t) * kv_stride + static_cast<size_t>(h) * D;
+                                const size_t r_off = (static_cast<size_t>(blk) * B + t) * kv_stride + static_cast<size_t>(h) * D;
+                                if (std::memcmp(&hk[h_off], &ref_k[r_off], static_cast<size_t>(D) * sizeof(uint16_t)) != 0 ||
+                                    std::memcmp(&hv[h_off], &ref_v[r_off], static_cast<size_t>(D) * sizeof(uint16_t)) != 0) {
+                                    tail_exact = false;
+                                }
+                            }
+                            for (int32_t t = open_rows; t < B; ++t) {
+                                const size_t h_off = (static_cast<size_t>(s) * B + t) * kv_stride + static_cast<size_t>(h) * D;
+                                for (int32_t d = 0; d < D; ++d) {
+                                    if (hk[h_off + d] != 0u || hv[h_off + d] != 0u) zero_exact = false;
+                                }
+                            }
+                        }
+                    }
+                }
+                expect_true(full_exact, "t28 FP16 hot-slab resident full blocks match materialized cold KV bit-for-bit");
+                expect_true(kept_exact, "t28 FP16 unchanged sink/sparse slots stay bit-identical across rollback");
+                expect_true(tail_exact, "t28 FP16 open tail rows match materialized cold KV bit-for-bit");
+                expect_true(zero_exact, "t28 FP16 unused open tail rows are exact zeros");
+            } else {
+                // Build a fresh Q8_0 reference pool via deferred import + settle (full non-skipped reseed).
+                BasinKvPool ref_q8;
+                ref_q8.init(cfg);
+                ref_q8.import_rows_packed(0, packed_cold.data(), 0, trunc_len, st);
+                ref_q8.join_all_pending(st);
+                check_cuda(cudaStreamSynchronize(st), "t28 ref_q8 settle sync");
+                std::vector<int32_t> ref_g2c, ref_c2g;
+                ref_q8.read_page_tables(0, ref_g2c, ref_c2g, st);
+
+                std::vector<int8_t>   hk, hv, rk, rv;
+                std::vector<uint16_t> hks, hvs, rks, rvs;
+                snapshot_hot_q8(pool, hk, hv, hks, hvs);
+                snapshot_hot_q8(ref_q8, rk, rv, rks, rvs);
+
+                const int32_t nb_head = D / 32;
+                bool ref_exact  = true;
+                bool kept_exact = true;
+                bool deq_ok     = true;
+                bool tail_exact = true;
+                bool zero_exact = true;
+                for (int32_t h = 0; h < Hk; ++h) {
+                    for (int32_t s = 0; s < W; ++s) {
+                        const size_t  hw  = static_cast<size_t>(h) * W + s;
+                        const int32_t blk = g2c[hw];
+                        if (blk < full_blks) {
+                            const int32_t rs = ref_c2g[static_cast<size_t>(h) * M + blk];
+                            for (int32_t t = 0; t < B; ++t) {
+                                const size_t h_c = (static_cast<size_t>(s) * B + t) * kv_stride + static_cast<size_t>(h) * D;
+                                const size_t h_s = (static_cast<size_t>(s) * B + t) * sc_stride + static_cast<size_t>(h) * nb_head;
+                                if (rs >= 0) {
+                                    const size_t r_c = (static_cast<size_t>(rs) * B + t) * kv_stride + static_cast<size_t>(h) * D;
+                                    const size_t r_s = (static_cast<size_t>(rs) * B + t) * sc_stride + static_cast<size_t>(h) * nb_head;
+                                    if (std::memcmp(&hk[h_c], &rk[r_c], static_cast<size_t>(D)) != 0 ||
+                                        std::memcmp(&hv[h_c], &rv[r_c], static_cast<size_t>(D)) != 0 ||
+                                        std::memcmp(&hks[h_s], &rks[r_s], static_cast<size_t>(nb_head) * sizeof(uint16_t)) != 0 ||
+                                        std::memcmp(&hvs[h_s], &rvs[r_s], static_cast<size_t>(nb_head) * sizeof(uint16_t)) != 0) {
+                                        ref_exact = false;
+                                    }
+                                }
+                                if (s < lstart && pre_g2c[hw] == blk) {
+                                    if (std::memcmp(&hk[h_c], &pre_hk_q8[h_c], static_cast<size_t>(D)) != 0 ||
+                                        std::memcmp(&hv[h_c], &pre_hv_q8[h_c], static_cast<size_t>(D)) != 0 ||
+                                        std::memcmp(&hks[h_s], &pre_hks_q8[h_s], static_cast<size_t>(nb_head) * sizeof(uint16_t)) != 0 ||
+                                        std::memcmp(&hvs[h_s], &pre_hvs_q8[h_s], static_cast<size_t>(nb_head) * sizeof(uint16_t)) != 0) {
+                                        kept_exact = false;
+                                    }
+                                }
+                                const size_t m_off = (static_cast<size_t>(blk) * B + t) * kv_stride + static_cast<size_t>(h) * D;
+                                for (int32_t g = 0; g < nb_head; ++g) {
+                                    const float sk = __half2float(*reinterpret_cast<const half*>(&hks[h_s + g]));
+                                    const float sv = __half2float(*reinterpret_cast<const half*>(&hvs[h_s + g]));
+                                    for (int32_t j = 0; j < 32; ++j) {
+                                        const int32_t d = g * 32 + j;
+                                        const float dk = static_cast<float>(hk[h_c + d]) * sk;
+                                        const float dv = static_cast<float>(hv[h_c + d]) * sv;
+                                        const float mk = __half2float(*reinterpret_cast<const half*>(&ref_k[m_off + d]));
+                                        const float mv = __half2float(*reinterpret_cast<const half*>(&ref_v[m_off + d]));
+                                        if (std::fabs(dk - mk) > 0.75f * sk + 5e-3f ||
+                                            std::fabs(dv - mv) > 0.75f * sv + 5e-3f) {
+                                            deq_ok = false;
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            expect_true(s == tslot && open_rows > 0 && blk == full_blks,
+                                        "t28 Q8_0 non-full resident slot must be open tail block");
+                            for (int32_t t = 0; t < open_rows; ++t) {
+                                const size_t h_c = (static_cast<size_t>(s) * B + t) * kv_stride + static_cast<size_t>(h) * D;
+                                const size_t h_s = (static_cast<size_t>(s) * B + t) * sc_stride + static_cast<size_t>(h) * nb_head;
+                                if (std::memcmp(&hk[h_c], &rk[h_c], static_cast<size_t>(D)) != 0 ||
+                                    std::memcmp(&hv[h_c], &rv[h_c], static_cast<size_t>(D)) != 0 ||
+                                    std::memcmp(&hks[h_s], &rks[h_s], static_cast<size_t>(nb_head) * sizeof(uint16_t)) != 0 ||
+                                    std::memcmp(&hvs[h_s], &rvs[h_s], static_cast<size_t>(nb_head) * sizeof(uint16_t)) != 0) {
+                                    tail_exact = false;
+                                }
+                            }
+                            for (int32_t t = open_rows; t < B; ++t) {
+                                const size_t h_c = (static_cast<size_t>(s) * B + t) * kv_stride + static_cast<size_t>(h) * D;
+                                const size_t h_s = (static_cast<size_t>(s) * B + t) * sc_stride + static_cast<size_t>(h) * nb_head;
+                                for (int32_t d = 0; d < D; ++d) {
+                                    if (hk[h_c + d] != 0 || hv[h_c + d] != 0) zero_exact = false;
+                                }
+                                for (int32_t g = 0; g < nb_head; ++g) {
+                                    if (hks[h_s + g] != 0u || hvs[h_s + g] != 0u) zero_exact = false;
+                                }
+                            }
+                        }
+                    }
+                }
+                expect_true(ref_exact, "t28 Q8_0 hot-slab blocks match full-reseed reference codes & scales bit-for-bit");
+                expect_true(kept_exact, "t28 Q8_0 unchanged sink/sparse slots stay bit-identical across rollback");
+                expect_true(deq_ok, "t28 Q8_0 all resident full blocks dequantize accurately to materialized cold KV");
+                expect_true(tail_exact, "t28 Q8_0 open tail rows match full-reseed reference bit-for-bit");
+                expect_true(zero_exact, "t28 Q8_0 unused open tail rows and scales are exact zeros");
+            }
+        };
+
+        // Cross-block rollback: 340 -> 333 (full_blks=20, open=13, crosses block boundary 336).
+        check_truncate(333, /*expect_displaced_sparse=*/true);
+        // Exact block-boundary rollback: 333 -> 320 (full_blks=20, open=0, tslot holds full block 19).
+        check_truncate(320, /*expect_displaced_sparse=*/false);
+
+        pool.destroy();
+        cudaFree(d_ref_v);
+        cudaFree(d_ref_k);
+        cudaFree(d_q1);
+        cudaFree(d_q0);
+        cudaFree(d_v);
+        cudaFree(d_k);
+        cudaStreamDestroy(st);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -4477,6 +4822,7 @@ int main() {
     test_packed_io_opt_multisegment_and_deferred(BasinIndexMode::kSphereInt4, BasinHostQuant::kWhtInt4, BasinHotQuant::kQ8_0, true,  false);
     test_vram_bytes_lifecycle();
     test_cross_stream_io_scratch_fence();
+    test_truncate_cross_block_diff_skip();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "poly_basinkv_test: %d failure(s)\n", g_failures);

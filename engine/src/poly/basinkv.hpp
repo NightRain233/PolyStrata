@@ -222,6 +222,34 @@ void basinkv_quantize_f16_rows_to_q8(const uint16_t* src_f16, int32_t n_rows, in
 /// True when this build includes the GPU implementation (CUDA, HIP, or Metal).
 bool basinkv_gpu_available() noexcept;
 
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#define STRATA_BASINKV_HD __host__ __device__
+#else
+#define STRATA_BASINKV_HD
+#endif
+
+/// Differential hot-slab reseed predicate shared by UVA and staged hot-slab rebuilds.
+/// Returns true when hot slot `slot` mapped to cold block `new_blk` must be re-materialized
+/// from cold host KV. Unchanged sink and sparse slots (`slot < lstart && old_blk == new_blk`)
+/// are skipped only when `allow_diff_skip && !hot_slab_deferred && old_seq_len > W * B && new_seq_len > W * B`.
+STRATA_BASINKV_HD inline bool basinkv_slot_needs_reseed(
+    bool allow_diff_skip, bool hot_slab_deferred,
+    int32_t old_seq_len, int32_t new_seq_len,
+    int32_t W, int32_t B, int32_t lstart,
+    int32_t slot, int32_t old_blk, int32_t new_blk) noexcept {
+    if (B <= 0 || W <= 0 || new_seq_len <= 0 || slot < 0 || slot >= W) return false;
+    const int32_t full_blks = new_seq_len / B;
+    if (new_blk < 0 || new_blk >= full_blks) return false;
+    const int64_t resident = static_cast<int64_t>(W) * static_cast<int64_t>(B);
+    const bool eff_skip = allow_diff_skip && !hot_slab_deferred &&
+                          (static_cast<int64_t>(old_seq_len) > resident) &&
+                          (static_cast<int64_t>(new_seq_len) > resident);
+    const bool unchanged = eff_skip && (slot < lstart) && (old_blk == new_blk);
+    return !unchanged;
+}
+
+#undef STRATA_BASINKV_HD
+
 class BasinKvPool;
 
 /// Opt-in paged shared cold-block pool (CUDA and Metal). One store per model holds the
