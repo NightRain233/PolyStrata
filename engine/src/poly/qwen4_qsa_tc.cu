@@ -3060,37 +3060,6 @@ bool dispatch_prompt_pair_nvfp4(PromptV3Args a, int rows, int dev, cudaStream_t 
                              : launch_prompt_pair_nvfp4<false>(a, rows, dev, st);
 }
 
-template <bool GATE>
-bool launch_prompt_pair_nvfp4(PromptV3Args a, int rows, int dev, cudaStream_t st) {
-    static std::atomic<bool> done[64];
-    constexpr size_t bytes = sizeof(Smem3PairNvfp4);
-    if (!opt_in_smem_once(dev, done, prompt_attn_pair_nvfp4_kernel<GATE>, bytes)) return false;
-    const size_t hq = (size_t) a.n_head * HD;
-    // Keep chunk size even so only the very last chunk can have an odd tail row.
-    constexpr int kMaxChunkRows = 65535 * 2;
-    for (int q0 = 0; q0 < rows; q0 += kMaxChunkRows) {
-        const int nb = std::min(rows - q0, kMaxChunkRows);
-        const int pairs = (nb + 1) >> 1;
-        PromptV3Args sub = a;
-        sub.q = a.q + (size_t) q0 * hq;
-        if (a.out) sub.out = a.out + (size_t) q0 * hq;
-        if (a.qg) sub.qg = a.qg + (size_t) q0 * (2 * hq);
-        if (a.q8_out) sub.q8_out = a.q8_out + (size_t) q0 * (hq / 32);
-        sub.sel_ids = a.sel_ids + (size_t) q0 * a.sel_cap;
-        sub.sel_count = a.sel_count + q0;
-        sub.rows = nb;
-        prompt_attn_pair_nvfp4_kernel<GATE>
-            <<<dim3((unsigned) pairs, (unsigned) a.n_kv), THREADS, bytes, st>>>(sub);
-    }
-    checked_launch("prompt_attn_pair_nvfp4_kernel");
-    return true;
-}
-
-bool dispatch_prompt_pair_nvfp4(PromptV3Args a, int rows, int dev, cudaStream_t st) {
-    return (a.qg != nullptr) ? launch_prompt_pair_nvfp4<true>(a, rows, dev, st)
-                             : launch_prompt_pair_nvfp4<false>(a, rows, dev, st);
-}
-
 template <int KV_MODE>
 std::atomic<bool> g_verify_attn_one_done[64]{};
 template <int KV_MODE>
