@@ -116,9 +116,18 @@ double max_abs_diff(const float* got, const float* ref, size_t n, int* nonfinite
     return mx;
 }
 
+struct OverrideGuard {
+    ~OverrideGuard() {
+        strata::poly::cuda_bf16_wide_gemv_override(-1);
+        strata::poly::cuda_fuse_sh_gate_wide_override(-1);
+    }
+};
+
 }  // namespace
 
 int main() {
+    OverrideGuard override_guard;
+
     // 1. Default-OFF & override contract check.
     const char* env_raw = std::getenv("STRATA_POLY_CUDA_BF16_WIDE_GEMV");
     if (env_raw == nullptr) {
@@ -132,6 +141,19 @@ int main() {
     expect(!strata::poly::cuda_bf16_wide_gemv_enabled(), "override(0) disables wide BF16 GEMV");
     strata::poly::cuda_bf16_wide_gemv_override(-1);
     expect(strata::poly::cuda_bf16_wide_gemv_enabled() == env_state, "override(-1) restores env state");
+
+    const char* sh_env_raw = std::getenv("STRATA_POLY_CUDA_FUSE_SH_GATE_WIDE");
+    if (sh_env_raw == nullptr) {
+        expect(!strata::poly::cuda_fuse_sh_gate_wide_enabled(),
+               "STRATA_POLY_CUDA_FUSE_SH_GATE_WIDE is default OFF when unset");
+    }
+    const bool sh_env_state = strata::poly::cuda_fuse_sh_gate_wide_enabled();
+    strata::poly::cuda_fuse_sh_gate_wide_override(1);
+    expect(strata::poly::cuda_fuse_sh_gate_wide_enabled(), "override(1) enables wide sh_gate fuse");
+    strata::poly::cuda_fuse_sh_gate_wide_override(0);
+    expect(!strata::poly::cuda_fuse_sh_gate_wide_enabled(), "override(0) disables wide sh_gate fuse");
+    strata::poly::cuda_fuse_sh_gate_wide_override(-1);
+    expect(strata::poly::cuda_fuse_sh_gate_wide_enabled() == sh_env_state, "override(-1) restores sh_gate env state");
 
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev <= 0) {
@@ -445,7 +467,170 @@ int main() {
         }
     }
 
-    strata::poly::cuda_bf16_wide_gemv_override(-1);
+    // 6. Opt-in STRATA_POLY_CUDA_FUSE_SH_GATE_WIDE=1 checks:
+    //    (a) standalone n_out=1 GEMV (BF16 and F32) at rows=32, 33, 64 -> gemv_vec1_kernel
+    //    (b) paired (256, 1) BF16 gemv_pair at rows=32, 33, 64 with BF16_WIDE_GEMV forced OFF
+    //    (c) CUDA Graph replay bit-exact parity
+    {
+        OverrideGuard section_guard;
+        constexpr int kShIn = 2048;
+        constexpr int kShOut1 = 256;
+        constexpr int kShOut2 = 1;
+        constexpr double kShTol = 1e-4;
+
+        ck(cudaMemcpy(d_w1, h_w1.data(), static_cast<size_t>(kShOut1) * kShIn * sizeof(uint16_t),
+                      cudaMemcpyHostToDevice),
+           "h2d sh_gate w1");
+        ck(cudaMemcpy(d_w2, h_w2.data(), static_cast<size_t>(kShOut2) * kShIn * sizeof(uint16_t),
+                      cudaMemcpyHostToDevice),
+           "h2d sh_gate w2");
+        ck(cudaMemcpy(d_x, h_x.data(), static_cast<size_t>(64) * kShIn * sizeof(float),
+                      cudaMemcpyHostToDevice),
+           "h2d sh_gate x");
+
+        std::vector<float> ref_r1(static_cast<size_t>(64) * kShOut1);
+        std::vector<float> ref_r2(static_cast<size_t>(64) * kShOut2);
+        compute_ref_plain(h_w1.data(), h_x.data(), ref_r1.data(), kShIn, kShOut1, 64);
+        compute_ref_plain(h_w2.data(), h_x.data(), ref_r2.data(), kShIn, kShOut2, 64);
+
+        // 6a. Standalone gemv_bf16 (n_out=1, n_in=2048, rows=32, 33, 64) with fuse_sh_gate_wide=1
+        //     both standalone (bf16_wide=0) and composed (bf16_wide=1).
+        for (int wide_mode : {0, 1}) {
+            strata::poly::cuda_bf16_wide_gemv_override(wide_mode);
+            strata::poly::cuda_fuse_sh_gate_wide_override(1);
+            for (int rows : {32, 33, 64}) {
+                const size_t out_n = static_cast<size_t>(rows) * kShOut2;
+                const size_t sent_n = 16;
+                ck(cudaMemsetAsync(d_y2, 0xA5, (out_n + sent_n) * sizeof(float), st), "poison sh_gate vec1");
+                strata::poly::gemv_bf16(d_w2, d_x, d_y2, kShIn, kShOut2, kShOut2, rows, st);
+                ck(cudaStreamSynchronize(st), "sync sh_gate vec1");
+                ck(cudaMemcpy(h_got2.data(), d_y2, (out_n + sent_n) * sizeof(float), cudaMemcpyDeviceToHost),
+                   "d2h sh_gate vec1");
+                int nf = 0;
+                const double err = max_abs_diff(h_got2.data(), ref_r2.data(), out_n, &nf);
+                const bool sent_ok = check_sentinel(h_got2, out_n, sent_n);
+                if (nf != 0 || err >= kShTol || !sent_ok) {
+                    std::fprintf(stderr,
+                                 "SH_GATE VEC1 BF16 FAIL wide=%d rows=%d: max_abs=%.3e nf=%d sent=%d\n",
+                                 wide_mode, rows, err, nf, sent_ok ? 1 : 0);
+                }
+                expect(nf == 0 && err < kShTol, "gemv_bf16 n_out=1 wide sh_gate matches FP64 reference < 1e-4");
+                expect(sent_ok, "gemv_bf16 n_out=1 wide sh_gate does not overwrite past rows");
+            }
+        }
+
+        // 6b. Standalone gemv_f32 (n_out=1, n_in=2048, rows=32, 33, 64) with fuse_sh_gate_wide=1.
+        {
+            std::vector<float> h_wf32(kShIn);
+            for (int i = 0; i < kShIn; ++i) h_wf32[static_cast<size_t>(i)] = bf16_to_f32(h_w2[static_cast<size_t>(i)]);
+            float* d_wf32 = nullptr;
+            ck(cudaMalloc(&d_wf32, static_cast<size_t>(kShIn) * sizeof(float)), "malloc d_wf32");
+            ck(cudaMemcpy(d_wf32, h_wf32.data(), static_cast<size_t>(kShIn) * sizeof(float),
+                          cudaMemcpyHostToDevice),
+               "h2d d_wf32");
+            strata::poly::cuda_bf16_wide_gemv_override(0);
+            strata::poly::cuda_fuse_sh_gate_wide_override(1);
+            for (int rows : {32, 33, 64}) {
+                const size_t out_n = static_cast<size_t>(rows) * kShOut2;
+                const size_t sent_n = 16;
+                ck(cudaMemsetAsync(d_y2, 0xA5, (out_n + sent_n) * sizeof(float), st), "poison sh_gate f32");
+                strata::poly::gemv_f32(d_wf32, d_x, d_y2, kShIn, kShOut2, kShOut2, rows, st);
+                ck(cudaStreamSynchronize(st), "sync sh_gate f32");
+                ck(cudaMemcpy(h_got2.data(), d_y2, (out_n + sent_n) * sizeof(float), cudaMemcpyDeviceToHost),
+                   "d2h sh_gate f32");
+                int nf = 0;
+                const double err = max_abs_diff(h_got2.data(), ref_r2.data(), out_n, &nf);
+                const bool sent_ok = check_sentinel(h_got2, out_n, sent_n);
+                expect(nf == 0 && err < kShTol, "gemv_f32 n_out=1 wide sh_gate matches FP64 reference < 1e-4");
+                expect(sent_ok, "gemv_f32 n_out=1 wide sh_gate does not overwrite past rows");
+            }
+            cudaFree(d_wf32);
+        }
+
+        // 6c. Paired gemv_pair(1, 256, 1) with fuse_sh_gate_wide=1 and bf16_wide_gemv=0 (standalone mode).
+        strata::poly::cuda_bf16_wide_gemv_override(0);
+        strata::poly::cuda_fuse_sh_gate_wide_override(1);
+        for (int rows : {32, 33, 64}) {
+            const size_t out1_n = static_cast<size_t>(rows) * kShOut1;
+            const size_t out2_n = static_cast<size_t>(rows) * kShOut2;
+            const size_t sent2_n = 16;
+            ck(cudaMemsetAsync(d_y1, 0xA5, (out1_n + kShOut1) * sizeof(float), st), "poison sh_gate pair y1");
+            ck(cudaMemsetAsync(d_y2, 0xA5, (out2_n + sent2_n) * sizeof(float), st), "poison sh_gate pair y2");
+            strata::poly::gemv_pair(1, d_w1, d_w2, d_x, d_y1, d_y2, kShIn, kShOut1, kShOut2, rows, st);
+            ck(cudaStreamSynchronize(st), "sync sh_gate pair");
+            ck(cudaMemcpy(h_got1.data(), d_y1, (out1_n + kShOut1) * sizeof(float), cudaMemcpyDeviceToHost),
+               "d2h sh_gate pair y1");
+            ck(cudaMemcpy(h_got2.data(), d_y2, (out2_n + sent2_n) * sizeof(float), cudaMemcpyDeviceToHost),
+               "d2h sh_gate pair y2");
+            int nf1 = 0, nf2 = 0;
+            const double e1 = max_abs_diff(h_got1.data(), ref_r1.data(), out1_n, &nf1);
+            const double e2 = max_abs_diff(h_got2.data(), ref_r2.data(), out2_n, &nf2);
+            const bool s1 = check_sentinel(h_got1, out1_n, static_cast<size_t>(kShOut1));
+            const bool s2 = check_sentinel(h_got2, out2_n, sent2_n);
+            if (nf1 != 0 || nf2 != 0 || std::max(e1, e2) >= kShTol || !s1 || !s2) {
+                std::fprintf(stderr,
+                             "SH_GATE PAIR FAIL rows=%d: e1=%.3e e2=%.3e nf=%d/%d sent=%d/%d\n",
+                             rows, e1, e2, nf1, nf2, s1 ? 1 : 0, s2 ? 1 : 0);
+            }
+            expect(nf1 == 0 && nf2 == 0 && std::max(e1, e2) < kShTol,
+                   "gemv_pair (256,1) wide sh_gate standalone matches FP64 reference < 1e-4");
+            expect(s1 && s2, "gemv_pair (256,1) wide sh_gate standalone does not overwrite past rows*n_out");
+        }
+
+        // 6d. CUDA Graph capture + replay parity for both standalone vec1 and fused (256, 1) pair.
+        for (int rows : {32, 64}) {
+            const size_t nb1 = static_cast<size_t>(rows) * kShOut1 * sizeof(float);
+            const size_t nb2 = static_cast<size_t>(rows) * kShOut2 * sizeof(float);
+            std::vector<float> e1(static_cast<size_t>(rows) * kShOut1), e2(static_cast<size_t>(rows) * kShOut2);
+            std::vector<float> r1(static_cast<size_t>(rows) * kShOut1), r2(static_cast<size_t>(rows) * kShOut2);
+
+            // Standalone vec1 graph parity
+            ck(cudaMemsetAsync(d_y2, 0xA5, nb2, st), "poison eager sh_gate vec1 graph");
+            strata::poly::gemv_bf16(d_w2, d_x, d_y2, kShIn, kShOut2, kShOut2, rows, st);
+            ck(cudaStreamSynchronize(st), "sync eager sh_gate vec1 graph");
+            ck(cudaMemcpy(e2.data(), d_y2, nb2, cudaMemcpyDeviceToHost), "d2h eager sh_gate vec1 graph");
+
+            ck(cudaMemsetAsync(d_y2, 0x5A, nb2, st), "poison replay sh_gate vec1 graph");
+            cudaGraph_t g = nullptr;
+            cudaGraphExec_t ge = nullptr;
+            ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed), "begin capture sh_gate vec1");
+            strata::poly::gemv_bf16(d_w2, d_x, d_y2, kShIn, kShOut2, kShOut2, rows, st);
+            ck(cudaStreamEndCapture(st, &g), "end capture sh_gate vec1");
+            ck(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0), "instantiate sh_gate vec1");
+            ck(cudaGraphLaunch(ge, st), "launch sh_gate vec1");
+            ck(cudaStreamSynchronize(st), "sync replay sh_gate vec1");
+            ck(cudaMemcpy(r2.data(), d_y2, nb2, cudaMemcpyDeviceToHost), "d2h replay sh_gate vec1");
+            expect(std::memcmp(e2.data(), r2.data(), nb2) == 0,
+                   "CUDA Graph replay matches eager gemv_bf16 n_out=1 bit-for-bit");
+            cudaGraphExecDestroy(ge);
+            cudaGraphDestroy(g);
+
+            // Fused (256, 1) pair graph parity
+            ck(cudaMemsetAsync(d_y1, 0xA5, nb1, st), "poison eager sh_gate pair graph y1");
+            ck(cudaMemsetAsync(d_y2, 0xA5, nb2, st), "poison eager sh_gate pair graph y2");
+            strata::poly::gemv_pair(1, d_w1, d_w2, d_x, d_y1, d_y2, kShIn, kShOut1, kShOut2, rows, st);
+            ck(cudaStreamSynchronize(st), "sync eager sh_gate pair graph");
+            ck(cudaMemcpy(e1.data(), d_y1, nb1, cudaMemcpyDeviceToHost), "d2h eager sh_gate pair graph y1");
+            ck(cudaMemcpy(e2.data(), d_y2, nb2, cudaMemcpyDeviceToHost), "d2h eager sh_gate pair graph y2");
+
+            ck(cudaMemsetAsync(d_y1, 0x5A, nb1, st), "poison replay sh_gate pair graph y1");
+            ck(cudaMemsetAsync(d_y2, 0x5A, nb2, st), "poison replay sh_gate pair graph y2");
+            g = nullptr;
+            ge = nullptr;
+            ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed), "begin capture sh_gate pair");
+            strata::poly::gemv_pair(1, d_w1, d_w2, d_x, d_y1, d_y2, kShIn, kShOut1, kShOut2, rows, st);
+            ck(cudaStreamEndCapture(st, &g), "end capture sh_gate pair");
+            ck(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0), "instantiate sh_gate pair");
+            ck(cudaGraphLaunch(ge, st), "launch sh_gate pair");
+            ck(cudaStreamSynchronize(st), "sync replay sh_gate pair");
+            ck(cudaMemcpy(r1.data(), d_y1, nb1, cudaMemcpyDeviceToHost), "d2h replay sh_gate pair y1");
+            ck(cudaMemcpy(r2.data(), d_y2, nb2, cudaMemcpyDeviceToHost), "d2h replay sh_gate pair y2");
+            expect(std::memcmp(e1.data(), r1.data(), nb1) == 0 && std::memcmp(e2.data(), r2.data(), nb2) == 0,
+                   "CUDA Graph replay matches eager gemv_pair (256,1) wide sh_gate bit-for-bit");
+            cudaGraphExecDestroy(ge);
+            cudaGraphDestroy(g);
+        }
+    }
 
     cudaFree(d_w1);
     cudaFree(d_w2);

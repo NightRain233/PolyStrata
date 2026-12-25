@@ -23054,8 +23054,9 @@ void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, f
                                       w2.n_out, n, st_))
         return;
     const bool cuda_wide_bf16_pair =
-        w1.type == kTypeBF16 && w2.type == kTypeBF16 && (recording_ || !dense_tc_) &&
-        cuda_bf16_wide_gemv_enabled() && w1.n_out > 0 && w2.n_out > 0 &&
+        w1.type == kTypeBF16 && w2.type == kTypeBF16 && w1.n_out > 0 && w2.n_out > 0 &&
+        (((recording_ || !dense_tc_) && cuda_bf16_wide_gemv_enabled()) ||
+         (cuda_fuse_sh_gate_wide_enabled() && w2.n_out == 1)) &&
         cuda_bf16_wide_gemv_fit(w1.p, w2.p, x, w1.n_in, w1.n_out, w2.n_out, n);
 #else
     constexpr bool cuda_wide_bf16_pair = false;
