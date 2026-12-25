@@ -3595,12 +3595,11 @@ void Qwen4::alloc_caches() {
         }
 #endif
         static constexpr const char* kTcEnv = "STRATA_POLY_IDX_POOL_FP16_TC";
-        idx_pool_fp16_tc_latched_ =
-            (idx_pool_fp16_latched_ == 1 &&
-             cuda_detail::resolve_cuda_idx_pool_fp16_tc_enabled(
-                 std::getenv(kTcEnv), cuda_detail::active_cuda_tier_defaults().idx_pool_fp16_tc))
-                ? 1
-                : 0;
+        const char* tc_env = std::getenv(kTcEnv);
+        const bool tc_auto_promoted =
+            cuda_detail::should_latch_auto_idx_pool_fp16_tc(
+                idx_pool_fp16_latched_ == 1, tc_env, cuda_detail::active_cuda_tier_defaults().idx_pool_fp16_tc);
+        idx_pool_fp16_tc_latched_ = tc_auto_promoted ? 1 : 0;
 #else
         idx_pool_fp16_tc_latched_ = 0;
 #endif

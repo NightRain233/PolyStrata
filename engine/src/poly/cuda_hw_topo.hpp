@@ -460,6 +460,14 @@ inline bool resolve_cuda_idx_pool_fp16_tc_enabled(const char* tc_env, bool tier_
     return tier_default || latched_tc;
 }
 
+/// True iff alloc_caches() should latch auto-promoted idx_pool_fp16_tc (only when FP16 pool is latched
+/// AND STRATA_POLY_IDX_POOL_FP16_TC is unset AND the active tier auto-promoted TC, so explicit TC=1
+/// never leaks into process-global active_cuda_tier_defaults() across engines or autotune=0).
+inline bool should_latch_auto_idx_pool_fp16_tc(bool fp16_latched, const char* tc_env,
+                                               bool tier_tc_default) noexcept {
+    return fp16_latched && !(tc_env && *tc_env) && tier_tc_default;
+}
+
 /// Reconcile settled tier defaults with an early alloc_caches() FP16+TC latch so an early=true -> final=baseline
 /// transition on 8 GiB WDDM keeps `idx_pool_fp16_tc` enabled (preventing 5x slower SIMT FP16 QSA fallback).
 /// Explicit STRATA_POLY_IDX_POOL_FP16_TC=0 still wins at dispatch.

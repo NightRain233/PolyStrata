@@ -18819,7 +18819,7 @@ void Engine::load(const Options& o) {
         const cuda_detail::CudaHwTopo& topo = cuda_detail::cuda_hw_topo(device_);
         const bool autotune = cuda_detail::cuda_autotune_enabled();
         cuda_detail::CudaTierDefaults final_d = cuda_detail::cuda_tier_defaults(topo, ctx, autotune);
-        cuda_detail::reconcile_latched_idx_pool_fp16_tc(final_d, latched_idx_pool_fp16_tc());
+        if (autotune) cuda_detail::reconcile_latched_idx_pool_fp16_tc(final_d, latched_idx_pool_fp16_tc());
         cuda_tier_guard.arm();
         cuda_detail::set_active_cuda_tier_defaults(final_d);
         demote_reclaim_ = resolve_demote_reclaim_enabled();
@@ -22866,7 +22866,16 @@ DispatchSummary Engine::collect_dispatch_summary(int batch_slots) {
         in.co_reads_ok = co_reads();
         in.split_gpu = (next_ != nullptr || split_);
         in.reads_by_layer_ok = reads_by_layer();
-        in.warm_resume_req = parse_ttrace_bool_env(std::getenv("STRATA_POLY_BCO_WARM_RESUME"));
+        const char* wr_raw = std::getenv("STRATA_POLY_BCO_WARM_RESUME");
+        const bool wr_env_set = (wr_raw != nullptr && *wr_raw != '\0');
+        in.warm_resume_req = wr_env_set && parse_ttrace_bool_env(wr_raw);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+        in.warm_resume_active =
+            wr_env_set ? in.warm_resume_req : cuda_detail::active_cuda_tier_defaults().bco_warm_resume;
+#else
+        in.warm_resume_active = in.warm_resume_req;
+#endif
         const char* chunk_raw = std::getenv("STRATA_POLY_BCO_CHUNK");
         const bool chunk_env_set = (chunk_raw != nullptr && *chunk_raw != '\0');
         in.chunk_req = chunk_env_set && (chunk_raw[0] == '1' && chunk_raw[1] == '\0');
@@ -22960,22 +22969,28 @@ DispatchSummary Engine::collect_dispatch_summary(int batch_slots) {
             }
             ds.paths.push_back(std::move(st));
         }
-        if (cuda_detail::cuda_idx_pool_fp16_excluded_by_tc_env(tier_d)) {
-            DispatchPathState st{};
-            st.name = "cuda_idx_pool_fp16";
-            st.active = false;
-            st.reason = "excluded_by_fp16_tc_off";
-            st.detail = "STRATA_POLY_IDX_POOL_FP16_TC=0";
-            st.is_downgrade = true;
-            ds.paths.push_back(std::move(st));
-        } else if (cuda_detail::cuda_idx_pool_fp16_excluded_by_kv_cow_env(tier_d)) {
-            DispatchPathState st{};
-            st.name = "cuda_idx_pool_fp16";
-            st.active = false;
-            st.reason = "excluded_by_kv_cow";
-            st.detail = "STRATA_POLY_CUDA_KV_COW=1";
-            st.is_downgrade = true;
-            ds.paths.push_back(std::move(st));
+        {
+            static constexpr const char* kFp16Env = "STRATA_POLY_IDX_POOL_FP16";
+            const char* fp16_env = std::getenv(kFp16Env);
+            const bool fp16_env_unset = !(fp16_env && *fp16_env);
+            if (cuda_detail::cuda_idx_pool_fp16_excluded_by_tc_env(tier_d)) {
+                DispatchPathState st{};
+                st.name = "cuda_idx_pool_fp16";
+                st.active = false;
+                st.reason = "excluded_by_fp16_tc_off";
+                st.detail = "STRATA_POLY_IDX_POOL_FP16_TC=0";
+                st.is_downgrade = true;
+                ds.paths.push_back(std::move(st));
+            } else if ((tier_d.idx_pool_fp16 && fp16_env_unset && supports_kv_cow_prefix()) ||
+                       cuda_detail::cuda_idx_pool_fp16_excluded_by_kv_cow_env(tier_d)) {
+                DispatchPathState st{};
+                st.name = "cuda_idx_pool_fp16";
+                st.active = false;
+                st.reason = "excluded_by_kv_cow";
+                st.detail = "STRATA_POLY_CUDA_KV_COW=1";
+                st.is_downgrade = true;
+                ds.paths.push_back(std::move(st));
+            }
         }
         {
             DispatchPathState st{};
@@ -22985,6 +23000,9 @@ DispatchSummary Engine::collect_dispatch_summary(int batch_slots) {
                 st.reason = "ok";
             } else if (gpu_topk_enabled() && !split_ && !next_) {
                 st.reason = "no_topk_buffers";
+                st.is_downgrade = true;
+            } else if (gpu_topk_enabled()) {
+                st.reason = "split_gpu";
                 st.is_downgrade = true;
             } else {
                 st.reason = "disabled_by_env";

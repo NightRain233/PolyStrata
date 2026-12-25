@@ -961,13 +961,19 @@ void test_static_exclusions_and_policy_wiring() {
             CHECK(early_d.idx_pool_fp16 && early_d.idx_pool_fp16_tc);
             set_active_cuda_tier_defaults(early_d);
 
-            // Simulate Qwen4::alloc_caches() latching FP16 + TC while early defaults are active.
+            // Simulate Qwen4::alloc_caches() latching FP16 + auto-promoted TC while early defaults are active.
             const bool fp16_latched =
                 resolve_cuda_idx_pool_fp16_enabled(nullptr, nullptr, nullptr, active_cuda_tier_defaults().idx_pool_fp16);
             const bool tc_latched =
-                fp16_latched &&
-                resolve_cuda_idx_pool_fp16_tc_enabled(nullptr, active_cuda_tier_defaults().idx_pool_fp16_tc);
+                should_latch_auto_idx_pool_fp16_tc(fp16_latched, nullptr, active_cuda_tier_defaults().idx_pool_fp16_tc);
             CHECK(fp16_latched && tc_latched);
+
+            // Explicit STRATA_POLY_IDX_POOL_FP16_TC=1 must NOT latch into process-global tier defaults
+            // (so baseline/autotune=0 final_d.idx_pool_fp16_tc stays false across engines).
+            CHECK(!should_latch_auto_idx_pool_fp16_tc(/*fp16_latched=*/true, "1", /*tier_tc_default=*/false));
+            CHECK(!should_latch_auto_idx_pool_fp16_tc(/*fp16_latched=*/true, "1", /*tier_tc_default=*/true));
+            CHECK(!should_latch_auto_idx_pool_fp16_tc(/*fp16_latched=*/true, "0", /*tier_tc_default=*/true));
+            CHECK(!should_latch_auto_idx_pool_fp16_tc(/*fp16_latched=*/false, nullptr, /*tier_tc_default=*/true));
 
             // Now fill_expert_cache() settles all_cached == true -> final defaults drop to baseline.
             CudaTierContext final_ctx{};
@@ -978,6 +984,20 @@ void test_static_exclusions_and_policy_wiring() {
             // Even BEFORE reconciliation, per-instance tc_latched keeps TC enabled unless env=0.
             CHECK(resolve_cuda_idx_pool_fp16_tc_enabled(nullptr, final_d.idx_pool_fp16_tc, tc_latched));
             CHECK(!resolve_cuda_idx_pool_fp16_tc_enabled("0", final_d.idx_pool_fp16_tc, tc_latched));
+
+            // When autotune == false (or explicit TC=1 was not auto-latched), settled baseline keeps idx_pool_fp16_tc=false.
+            {
+                const bool autotune_off = false;
+                CudaTierDefaults off_d = cuda_tier_defaults(win8g, final_ctx, autotune_off);
+                if (autotune_off) reconcile_latched_idx_pool_fp16_tc(off_d, tc_latched);
+                CHECK(!off_d.idx_pool_fp16_tc);
+
+                CudaTierDefaults explicit_tc_d = cuda_tier_defaults(win8g, final_ctx, /*autotune=*/true);
+                const bool tc_explicit_not_latched =
+                    should_latch_auto_idx_pool_fp16_tc(/*fp16_latched=*/true, "1", /*tier_tc_default=*/false);
+                reconcile_latched_idx_pool_fp16_tc(explicit_tc_d, tc_explicit_not_latched);
+                CHECK(!explicit_tc_d.idx_pool_fp16_tc);
+            }
 
             // Reconciling settled defaults preserves idx_pool_fp16_tc in active_cuda_tier_defaults() too.
             reconcile_latched_idx_pool_fp16_tc(final_d, tc_latched);

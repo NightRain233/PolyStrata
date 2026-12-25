@@ -388,6 +388,22 @@ void test_dispatch_path_evaluators() {
         st = evaluate_bco_dispatch(in);
         check(st.active && st.reason == "ok" && st.detail.empty() && !st.is_downgrade,
               "bco: batch active with default options");
+
+        // Auto-promoted warm_resume (tier default active without explicit env request):
+        // emits detail="warm_resume" when batch is active, without causing a false downgrade when batch is off.
+        in = {};
+        in.has_batch = true;
+        in.co_reads_ok = true;
+        in.warm_resume_req = false;
+        in.warm_resume_active = true;
+        st = evaluate_bco_dispatch(in);
+        check(st.active && st.reason == "ok" && st.detail == "warm_resume" && !st.is_downgrade,
+              "bco: auto-promoted warm_resume_active emits detail=warm_resume");
+
+        in.has_batch = false;
+        st = evaluate_bco_dispatch(in);
+        check(!st.active && st.reason == "no_batch" && st.detail.empty() && !st.is_downgrade,
+              "bco: auto-promoted warm_resume_active with no_batch is not a downgrade");
     }
 
     // 3. qsa_cow_fast

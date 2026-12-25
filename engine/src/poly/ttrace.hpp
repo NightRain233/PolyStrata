@@ -295,6 +295,7 @@ struct BcoDispatchInputs {
     bool split_gpu = false;
     bool reads_by_layer_ok = true;
     bool warm_resume_req = false;
+    bool warm_resume_active = false;
     bool chunk_req = false;
     bool chunk_active = false;
     bool chunk_blocked_by_batch_df2 = false;
@@ -338,7 +339,7 @@ inline DispatchPathState evaluate_bco_dispatch(const BcoDispatchInputs& in) {
     const bool chunk_eligible = !in.chunk_blocked_by_batch_df2 && !in.chunk_blocked_by_basinkv_paged;
     const bool eff_chunk_active = in.chunk_active && chunk_eligible;
     st.active = true;
-    if (in.warm_resume_req) join_detail(st.detail, "warm_resume");
+    if (in.warm_resume_active || in.warm_resume_req) join_detail(st.detail, "warm_resume");
     if (eff_chunk_active) join_detail(st.detail, "chunk");
     if (in.fuse_first_step_active) join_detail(st.detail, "fuse_first_step");
     if (in.chunk_req && !chunk_eligible) {
