@@ -129,6 +129,9 @@ int test_msl31_compile_gate() {
         "poly_dq_m3_q4_K", "poly_dq_m3_iq3_xxs", "poly_dq_m3_nvfp4", "poly_dq_m3_q8_0",
         "poly_gemm_m3_half_half_16_32_1", "poly_gemm_m3_half_half_16_64_2",
         "poly_gemm_m3_half_half_32_64_4", "poly_gemm_m3_half_half_64_32_4", "poly_gemm_m3_half_half_64_64_4",
+        "poly_gemm_m3_half_bfloat_f16_16_32_1", "poly_gemm_m3_half_bfloat_f16_16_64_2",
+        "poly_gemm_m3_half_bfloat_f16_32_64_4", "poly_gemm_m3_half_bfloat_f16_64_32_4",
+        "poly_gemm_m3_half_bfloat_f16_64_64_4",
         "poly_gemm_m3_half_bfloat_16_32_1", "poly_gemm_m3_half_bfloat_64_64_4",
         "poly_gemm_m3_bfloat_bfloat_16_64_2", "poly_gemm_m3_bfloat_bfloat_64_64_4",
         "poly_gemm_m3_float_16_32_1", "poly_gemm_m3_float_64_32_4", "poly_gemm_m3_float_64_64_4",
@@ -203,6 +206,29 @@ int test_backend_guards() {
     if (md::mm_backend() != md::MmBackend::None || std::string(md::mm_backend_name()) != "scalar" ||
         md::mm_rows(64) || md::mm_gemm_ready()) {
         std::printf("FAIL: scalar backend override failed\n");
+        ++bad;
+    }
+
+    // STRATA_METAL_M3_BF16_F16: default OFF unless explicitly enabled via env, and honors test overrides (0/1/-1).
+    const bool env_bf16_f16_on = (md::parse_optional_bool_str(std::getenv("STRATA_METAL_M3_BF16_F16")) == 1);
+    if (md::metal_m3_bf16_f16_enabled() != env_bf16_f16_on) {
+        std::printf("FAIL: metal_m3_bf16_f16_enabled initial state mismatch (expected %d, got %d)\n",
+                    int(env_bf16_f16_on), int(md::metal_m3_bf16_f16_enabled()));
+        ++bad;
+    }
+    md::set_metal_m3_bf16_f16_for_test(0);
+    if (md::metal_m3_bf16_f16_enabled()) {
+        std::printf("FAIL: set_metal_m3_bf16_f16_for_test(0) did not disable fast path\n");
+        ++bad;
+    }
+    md::set_metal_m3_bf16_f16_for_test(1);
+    if (!md::metal_m3_bf16_f16_enabled()) {
+        std::printf("FAIL: set_metal_m3_bf16_f16_for_test(1) did not enable fast path\n");
+        ++bad;
+    }
+    md::set_metal_m3_bf16_f16_for_test(-1);
+    if (md::metal_m3_bf16_f16_enabled() != env_bf16_f16_on) {
+        std::printf("FAIL: set_metal_m3_bf16_f16_for_test(-1) did not restore env default\n");
         ++bad;
     }
 
@@ -387,6 +413,7 @@ int test_gemm_parity(g::Stream stream, bool has_m4) {
     };
     const char* prec_names[] = {"F16", "F16_BF16", "BF16", "F32"};
 
+    md::set_metal_m3_bf16_f16_for_test(0);
     for (int pi = 0; pi < 4; ++pi) {
         const md::GemmPrec prec = precs[pi];
         const bool a_is_f32 = (prec == md::GemmPrec::F32);
@@ -510,9 +537,263 @@ int test_gemm_parity(g::Stream stream, bool has_m4) {
         }
     }
 
+    // 3b. Opt-in Metal 3 simdgroup_half8x8 fast path for GemmPrec::F16_BF16 (STRATA_METAL_M3_BF16_F16=1)
+    {
+        md::set_metal_m3_bf16_f16_for_test(1);
+        std::vector<Shape> bf16_f16_shapes = shapes;
+        // Ensure all 5 tile variants hit both interior aligned fast path and edge epilogue (incl. 16x32 & 64x64).
+        bf16_f16_shapes.push_back({16, 32, 64});
+        bf16_f16_shapes.push_back({128, 576, 64});
+        bf16_f16_shapes.push_back({65, 513, 64});
+
+        for (const Shape& sh : bf16_f16_shapes) {
+            auto af = values(size_t(sh.m) * size_t(sh.k), 0.55f);
+            auto bf = values(size_t(sh.n) * size_t(sh.k), 0.45f);
+            for (size_t i = 0; i < bf.size(); ++i) bf[i] = 0.45f * std::cos(float(i) * 0.23f - 0.41f);
+
+            std::vector<float> a_ref(af.size()), b_ref(bf.size());
+            std::vector<uint8_t> a_raw(af.size() * 2), b_raw(bf.size() * 2);
+            auto* a_dst = reinterpret_cast<_Float16*>(a_raw.data());
+            for (size_t i = 0; i < af.size(); ++i) {
+                a_dst[i] = _Float16(af[i]);
+                a_ref[i] = float(a_dst[i]);
+            }
+            auto* b_dst = reinterpret_cast<uint16_t*>(b_raw.data());
+            for (size_t i = 0; i < bf.size(); ++i) {
+                b_dst[i] = float_to_bf16(bf[i]);
+                b_ref[i] = bf16_to_float(b_dst[i]);
+            }
+
+            const size_t y_elems = size_t(sh.m) * size_t(sh.n);
+            const size_t guard_elems = 128;
+            Buffer da(a_raw.size()), db(b_raw.size()), dy((y_elems + guard_elems) * sizeof(float));
+            da.put(a_raw.data(), a_raw.size());
+            db.put(b_raw.data(), b_raw.size());
+            std::vector<float> init_y(y_elems + guard_elems, -777.25f);
+            dy.put(init_y.data(), init_y.size() * sizeof(float));
+
+            md::set_mm_backend_for_test(1);
+            if (!md::mm_gemm_ex(da.ptr, db.ptr, dy.as(), sh.m, sh.n, sh.k, md::GemmPrec::F16_BF16, stream)) {
+                std::printf("FAIL: mm_gemm_ex returned false on m3 F16_BF16_F16 %dx%dx%d\n", sh.m, sh.n, sh.k);
+                ++bad;
+                continue;
+            }
+            ck(g::stream_synchronize(stream));
+            auto got_full = dy.read(y_elems + guard_elems);
+            for (size_t i = y_elems; i < y_elems + guard_elems; ++i) {
+                if (got_full[i] != -777.25f) {
+                    std::printf("FAIL: OOB write at +%zu for F16_BF16_F16 %dx%dx%d (got %g)\n",
+                                i - y_elems, sh.m, sh.n, sh.k, got_full[i]);
+                    ++bad;
+                    break;
+                }
+            }
+            std::vector<float> got(got_full.begin(), got_full.begin() + ptrdiff_t(y_elems));
+
+            std::vector<float> ref(y_elems, 0.0f);
+            for (int r = 0; r < sh.m; ++r) {
+                for (int c = 0; c < sh.n; ++c) {
+                    double sum = 0.0;
+                    for (int i = 0; i < sh.k; ++i) {
+                        sum += double(a_ref[size_t(r) * size_t(sh.k) + size_t(i)]) *
+                               double(b_ref[size_t(c) * size_t(sh.k) + size_t(i)]);
+                    }
+                    ref[size_t(r) * size_t(sh.n) + size_t(c)] = float(sum);
+                }
+            }
+
+            int mismatches = 0;
+            float max_err = 0.0f;
+            for (size_t i = 0; i < y_elems; ++i) {
+                const float d = std::abs(got[i] - ref[i]);
+                max_err = std::max(max_err, d);
+                if (!std::isfinite(got[i]) || d > 5e-4f * (1.0f + std::abs(ref[i]))) ++mismatches;
+            }
+            if (mismatches > 0) {
+                std::printf("FAIL: mm_gemm_ex m3 F16_BF16_F16 %dx%dx%d: %d mismatches, max err %g\n",
+                            sh.m, sh.n, sh.k, mismatches, max_err);
+                bad += mismatches;
+            }
+
+            if (has_m4 && sh.m == 128 && sh.n == 256 && sh.k == 256) {
+                Buffer dy4(y_elems * sizeof(float));
+                md::set_mm_backend_for_test(2);
+                if (md::mm_gemm_ex(da.ptr, db.ptr, dy4.as(), sh.m, sh.n, sh.k, md::GemmPrec::F16_BF16, stream)) {
+                    ck(g::stream_synchronize(stream));
+                    auto got4 = dy4.read(y_elems);
+                    int d4 = 0;
+                    float me4 = 0.0f;
+                    for (size_t i = 0; i < y_elems; ++i) {
+                        const float d = std::abs(got[i] - got4[i]);
+                        me4 = std::max(me4, d);
+                        if (!std::isfinite(got4[i]) || d > 2e-3f * (1.0f + std::abs(got4[i]))) ++d4;
+                    }
+                    if (d4 > 0) {
+                        std::printf("FAIL: mm_gemm_ex m3 F16_BF16_F16 vs m4 %dx%dx%d: %d mismatches, max diff %g\n",
+                                    sh.m, sh.n, sh.k, d4, me4);
+                        bad += d4;
+                    }
+                }
+            }
+        }
+
+        // Unaligned pointer (+2 B) check forcing a.pad == 0 general fallback on an aligned-K shape (64x64x64)
+        {
+            const int m = 64, n = 64, k = 64;
+            auto af = values(size_t(m) * size_t(k), 0.55f);
+            auto bf = values(size_t(n) * size_t(k), 0.45f);
+            for (size_t i = 0; i < bf.size(); ++i) bf[i] = 0.45f * std::cos(float(i) * 0.29f + 0.13f);
+            std::vector<float> a_ref(af.size()), b_ref(bf.size());
+            std::vector<uint8_t> a_raw(af.size() * 2 + 2, 0), b_raw(bf.size() * 2 + 2, 0);
+            auto* a_dst = reinterpret_cast<_Float16*>(a_raw.data() + 2);
+            for (size_t i = 0; i < af.size(); ++i) {
+                a_dst[i] = _Float16(af[i]);
+                a_ref[i] = float(a_dst[i]);
+            }
+            auto* b_dst = reinterpret_cast<uint16_t*>(b_raw.data() + 2);
+            for (size_t i = 0; i < bf.size(); ++i) {
+                b_dst[i] = float_to_bf16(bf[i]);
+                b_ref[i] = bf16_to_float(b_dst[i]);
+            }
+            const size_t y_elems = size_t(m) * size_t(n);
+            const size_t guard_elems = 128;
+            Buffer da(a_raw.size()), db(b_raw.size()), dy((y_elems + guard_elems) * sizeof(float));
+            da.put(a_raw.data(), a_raw.size());
+            db.put(b_raw.data(), b_raw.size());
+            std::vector<float> init_y(y_elems + guard_elems, -777.25f);
+            dy.put(init_y.data(), init_y.size() * sizeof(float));
+
+            md::set_mm_backend_for_test(1);
+            const void* a_unaligned = static_cast<const uint8_t*>(da.ptr) + 2;
+            const void* b_unaligned = static_cast<const uint8_t*>(db.ptr) + 2;
+            if (!md::mm_gemm_ex(a_unaligned, b_unaligned, dy.as(), m, n, k, md::GemmPrec::F16_BF16, stream)) {
+                std::printf("FAIL: mm_gemm_ex returned false on m3 F16_BF16_F16 unaligned +2B 64x64x64\n");
+                ++bad;
+            } else {
+                ck(g::stream_synchronize(stream));
+                auto got_full = dy.read(y_elems + guard_elems);
+                for (size_t i = y_elems; i < y_elems + guard_elems; ++i) {
+                    if (got_full[i] != -777.25f) {
+                        std::printf("FAIL: OOB write at +%zu for F16_BF16_F16 unaligned +2B 64x64x64 (got %g)\n",
+                                    i - y_elems, got_full[i]);
+                        ++bad;
+                        break;
+                    }
+                }
+                std::vector<float> ref(y_elems, 0.0f);
+                for (int r = 0; r < m; ++r) {
+                    for (int c = 0; c < n; ++c) {
+                        double sum = 0.0;
+                        for (int i = 0; i < k; ++i) {
+                            sum += double(a_ref[size_t(r) * size_t(k) + size_t(i)]) *
+                                   double(b_ref[size_t(c) * size_t(k) + size_t(i)]);
+                        }
+                        ref[size_t(r) * size_t(n) + size_t(c)] = float(sum);
+                    }
+                }
+                int mismatches = 0;
+                float max_err = 0.0f;
+                for (size_t i = 0; i < y_elems; ++i) {
+                    const float d = std::abs(got_full[i] - ref[i]);
+                    max_err = std::max(max_err, d);
+                    if (!std::isfinite(got_full[i]) || d > 5e-4f * (1.0f + std::abs(ref[i]))) ++mismatches;
+                }
+                if (mismatches > 0) {
+                    std::printf("FAIL: mm_gemm_ex m3 F16_BF16_F16 unaligned +2B 64x64x64: %d mismatches, max err %g\n",
+                                mismatches, max_err);
+                    bad += mismatches;
+                }
+            }
+        }
+
+        // Extreme BF16 weight clamp check (+/-1e10f weights with mixed 0.0f and non-zero activations -> 0 NaN/Inf)
+        const std::vector<Shape> extreme_shapes = {{64, 64, 64}, {17, 35, 35}};
+        for (const Shape& sh : extreme_shapes) {
+            std::vector<_Float16> a_h(size_t(sh.m) * size_t(sh.k));
+            std::vector<uint16_t> b_bf(size_t(sh.n) * size_t(sh.k));
+            std::vector<float> a_ref(a_h.size()), b_ref(b_bf.size());
+            for (int r = 0; r < sh.m; ++r) {
+                for (int i = 0; i < sh.k; ++i) {
+                    const size_t idx = size_t(r) * size_t(sh.k) + size_t(i);
+                    float av = 0.0f;
+                    if (r % 3 != 0 && ((r + i) & 1) == 0) {
+                        av = ((i & 2) == 0) ? 1e-3f : -1e-3f;
+                    }
+                    a_h[idx] = _Float16(av);
+                    a_ref[idx] = float(a_h[idx]);
+                }
+            }
+            for (size_t i = 0; i < b_bf.size(); ++i) {
+                float bv = 0.25f;
+                switch (i % 6) {
+                    case 0: bv = 1e10f; break;
+                    case 1: bv = -1e10f; break;
+                    case 2: bv = 3e38f; break;
+                    case 3: bv = -3e38f; break;
+                    case 4: bv = 0.5f; break;
+                    default: bv = -0.25f; break;
+                }
+                b_bf[i] = float_to_bf16(bv);
+                const float clamped = std::clamp(bf16_to_float(b_bf[i]), -65504.0f, 65504.0f);
+                b_ref[i] = float(_Float16(clamped));
+            }
+            const size_t y_elems = size_t(sh.m) * size_t(sh.n);
+            const size_t guard_elems = 128;
+            Buffer da(a_h.size() * 2), db(b_bf.size() * 2), dy((y_elems + guard_elems) * sizeof(float));
+            da.put(a_h.data(), a_h.size() * 2);
+            db.put(b_bf.data(), b_bf.size() * 2);
+            std::vector<float> init_y(y_elems + guard_elems, -777.25f);
+            dy.put(init_y.data(), init_y.size() * sizeof(float));
+
+            md::set_mm_backend_for_test(1);
+            if (!md::mm_gemm_ex(da.ptr, db.ptr, dy.as(), sh.m, sh.n, sh.k, md::GemmPrec::F16_BF16, stream)) {
+                std::printf("FAIL: mm_gemm_ex returned false on m3 F16_BF16_F16 extreme %dx%dx%d\n", sh.m, sh.n, sh.k);
+                ++bad;
+                continue;
+            }
+            ck(g::stream_synchronize(stream));
+            auto got_full = dy.read(y_elems + guard_elems);
+            for (size_t i = y_elems; i < y_elems + guard_elems; ++i) {
+                if (got_full[i] != -777.25f) {
+                    std::printf("FAIL: OOB write at +%zu for F16_BF16_F16 extreme %dx%dx%d (got %g)\n",
+                                i - y_elems, sh.m, sh.n, sh.k, got_full[i]);
+                    ++bad;
+                    break;
+                }
+            }
+            int nonfinite = 0;
+            int mismatches = 0;
+            float max_err = 0.0f;
+            for (int r = 0; r < sh.m; ++r) {
+                for (int c = 0; c < sh.n; ++c) {
+                    double sum = 0.0;
+                    for (int i = 0; i < sh.k; ++i) {
+                        sum += double(a_ref[size_t(r) * size_t(sh.k) + size_t(i)]) *
+                               double(b_ref[size_t(c) * size_t(sh.k) + size_t(i)]);
+                    }
+                    const float ref_v = float(sum);
+                    const float got_v = got_full[size_t(r) * size_t(sh.n) + size_t(c)];
+                    if (!std::isfinite(got_v)) {
+                        ++nonfinite;
+                    } else {
+                        const float d = std::abs(got_v - ref_v);
+                        max_err = std::max(max_err, d);
+                        if (d > 5e-4f * (1.0f + std::abs(ref_v))) ++mismatches;
+                    }
+                }
+            }
+            if (nonfinite > 0 || mismatches > 0) {
+                std::printf("FAIL: mm_gemm_ex m3 F16_BF16_F16 extreme %dx%dx%d: %d non-finite, %d mismatches, max err %g\n",
+                            sh.m, sh.n, sh.k, nonfinite, mismatches, max_err);
+                bad += nonfinite + mismatches;
+            }
+        }
+        md::set_metal_m3_bf16_f16_for_test(-1);
+    }
+
     md::set_mm_backend_for_test(-1);
-    std::printf("[3/4] mm_gemm_ex parity (4 precs x %zu shapes): %s (%d failures)\n",
-                shapes.size(), bad == 0 ? "PASS" : "FAIL", bad);
+    std::printf("[3/4] mm_gemm_ex parity (4 precs + F16_BF16_F16 fast path): %s (%d failures)\n",
+                bad == 0 ? "PASS" : "FAIL", bad);
     return bad;
 }
 
@@ -990,6 +1271,76 @@ void run_bench(g::Stream stream, bool has_m4) {
             std::printf("\n");
         }
     }
+
+    struct GemmBenchCase {
+        const char* label;
+        int m, n, k;
+    };
+    const std::vector<GemmBenchCase> gemm_cases = {
+        {"Dense F16_BF16 M=1024 N=8192 K=256",  1024, 8192,  256},
+        {"Dense F16_BF16 M=1024 N=2048 K=2048", 1024, 2048, 2048},
+    };
+    for (const auto& gc : gemm_cases) {
+        auto af = values(size_t(gc.m) * size_t(gc.k), 0.5f);
+        auto bf = values(size_t(gc.n) * size_t(gc.k), 0.4f);
+        std::vector<_Float16> a_h(af.size());
+        std::vector<uint16_t> b_bf(bf.size());
+        for (size_t i = 0; i < af.size(); ++i) a_h[i] = _Float16(af[i]);
+        for (size_t i = 0; i < bf.size(); ++i) b_bf[i] = float_to_bf16(bf[i]);
+
+        Buffer da(a_h.size() * 2), db(b_bf.size() * 2), dy(size_t(gc.m) * size_t(gc.n) * sizeof(float));
+        da.put(a_h.data(), a_h.size() * 2);
+        db.put(b_bf.data(), b_bf.size() * 2);
+
+        const double flops = 2.0 * double(gc.m) * double(gc.n) * double(gc.k);
+        const char* cfg_names[] = {"m3_f32", "m3_bf16_f16", "m4"};
+        double ms_res[3] = {0.0, 0.0, 0.0};
+
+        std::printf("\n%s\n", gc.label);
+        for (int ci = 0; ci < 3; ++ci) {
+            if (ci == 2 && !has_m4) {
+                std::printf("  %-12s  (unavailable on this macOS)\n", cfg_names[ci]);
+                continue;
+            }
+            if (ci == 0) {
+                md::set_mm_backend_for_test(1);
+                md::set_metal_m3_bf16_f16_for_test(0);
+            } else if (ci == 1) {
+                md::set_mm_backend_for_test(1);
+                md::set_metal_m3_bf16_f16_for_test(1);
+            } else {
+                md::set_mm_backend_for_test(2);
+                md::set_metal_m3_bf16_f16_for_test(-1);
+            }
+            auto run_once = [&]() {
+                md::mm_gemm_ex(da.ptr, db.ptr, dy.as(), gc.m, gc.n, gc.k, md::GemmPrec::F16_BF16, stream);
+            };
+            for (int w = 0; w < 3; ++w) run_once();
+            ck(g::stream_synchronize(stream));
+
+            const int reps = (ci == 0) ? 5 : 15;
+            double best_ms = 1e30;
+            for (int round = 0; round < 3; ++round) {
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int r = 0; r < reps; ++r) run_once();
+                ck(g::stream_synchronize(stream));
+                const double ms = std::chrono::duration<double, std::milli>(
+                                      std::chrono::steady_clock::now() - t0)
+                                      .count() /
+                                  double(reps);
+                best_ms = std::min(best_ms, ms);
+            }
+            ms_res[ci] = best_ms;
+            const double tflops = (flops / (best_ms * 1e-3)) * 1e-12;
+            std::printf("  %-12s  %8.3f ms   %6.2f TFLOP/s\n", cfg_names[ci], best_ms, tflops);
+        }
+        if (ms_res[0] > 0.0 && ms_res[1] > 0.0) {
+            std::printf("  speedup: m3_bf16_f16 vs m3_f32 = %.2fx", ms_res[0] / ms_res[1]);
+            if (ms_res[2] > 0.0) std::printf("   |   m3_bf16_f16 vs m4 = %.2fx", ms_res[2] / ms_res[1]);
+            std::printf("\n");
+        }
+    }
+    md::set_metal_m3_bf16_f16_for_test(-1);
     md::set_mm_backend_for_test(-1);
 }
 

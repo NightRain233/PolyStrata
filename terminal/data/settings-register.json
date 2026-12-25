@@ -28283,6 +28283,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_M3_BF16_F16",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/quantized.cpp",
+     "line": 108,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in pure Metal 3 (MSL 3.1) simdgroup_half8x8 fast path for GemmPrec::F16_BF16 (converts BF16 weights to finite-clamped FP16 into TGSM with FP32 accumulation); default OFF (=0 keeps FP32 simdgroup_float8x8 poly_gemm_m3_half_bfloat_*).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_M41_FP8",
    "backends": [
     "metal"

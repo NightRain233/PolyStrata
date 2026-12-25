@@ -58,6 +58,10 @@ bool mm_backend_is_m4() noexcept;
 const char* mm_backend_name();
 /// Test override: -1 = env/auto, 0 = None (scalar), 1 = Metal3Simdgroup, 2 = Metal4Mpp.
 void set_mm_backend_for_test(int mode) noexcept;
+/// Opt-in Metal 3 simdgroup_half8x8 fast path for GemmPrec::F16_BF16 (STRATA_METAL_M3_BF16_F16=1, default OFF).
+bool metal_m3_bf16_f16_enabled() noexcept;
+/// Test override: -1 = env, 0 = off, 1 = on for STRATA_METAL_M3_BF16_F16.
+void set_metal_m3_bf16_f16_for_test(int mode) noexcept;
 /// Concatenated MSL 3.1 source for poly_mm_m3 (block_source() + mm_m3.metal), for runtime dispatch and compile gates.
 const std::string& mm_m3_source();
 /// Mmq::quantize() keeps rows of `cols` values in fp16 and Mmq::mul() multiplies them on the matrix units (mm.metal
