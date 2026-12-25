@@ -193,6 +193,36 @@ int main() {
         check(!gr_norm_q8_fused_eligible(e), "inject n_out<1 rejected");
     }
 
+    // 6. gr_up_bf16_dequant_ready() for kTypeQ8Planes (repacked by STRATA_POLY_CUDA_GR_PLANES_MMA=1)
+    check(gr_up_bf16_dequant_ready(kGrNormQ8TypeQ8Planes, /*strata_dequant_supported=*/false, 8192, 256, true, true),
+          "Q8Planes w.up accepted even when strata::kernels::dequant_bf16_supported is false");
+    check(gr_up_bf16_dequant_ready(kGrNormQ8TypeQ8Planes, false, 64, 32, true, true),
+          "Q8Planes w.up 64x32 accepted");
+    check(!gr_up_bf16_dequant_ready(kGrNormQ8TypeQ8Planes, false, 0, 256, true, true),
+          "Q8Planes w.up n_out<=0 rejected");
+    check(!gr_up_bf16_dequant_ready(kGrNormQ8TypeQ8Planes, false, 8192, 0, true, true),
+          "Q8Planes w.up n_in<=0 rejected");
+    check(!gr_up_bf16_dequant_ready(kGrNormQ8TypeQ8Planes, false, 8192, 48, true, true),
+          "Q8Planes w.up non-multiple-of-32 n_in rejected");
+    check(!gr_up_bf16_dequant_ready(kGrNormQ8TypeQ8Planes, false, 8192, 256, false, true),
+          "Q8Planes w.up unaligned weight rejected");
+    check(!gr_up_bf16_dequant_ready(kGrNormQ8TypeQ8Planes, false, 8192, 256, true, false),
+          "Q8Planes w.up unaligned gr_wup rejected");
+    check(gr_up_bf16_dequant_ready(kGrNormQ8TypeQ8_0, true, 8192, 256, false, false),
+          "non-Q8Planes delegates to strata_dequant_supported=true");
+    check(!gr_up_bf16_dequant_ready(kGrNormQ8TypeQ8_0, false, 8192, 256, true, true),
+          "non-Q8Planes delegates to strata_dequant_supported=false");
+
+    // Integrated eligibility check: merged Q8Planes down_inject + Q8Planes w.up (GR_PLANES_MMA + GR_NORM_Q8_FUSED)
+    {
+        auto e = merged;
+        e.n = 128;
+        e.gr_up_fusable = gr_up_bf16_dequant_ready(kGrNormQ8TypeQ8Planes, false, 8192, 256, true, true);
+        check(gr_norm_q8_fused_eligible(e), "merged Q8Planes down_inject + Q8Planes w.up eligible for prefill");
+        e.gr_up_fusable = gr_up_bf16_dequant_ready(kGrNormQ8TypeQ8Planes, false, 8192, 256, false, true);
+        check(!gr_norm_q8_fused_eligible(e), "unaligned Q8Planes w.up blocks gr_norm_q8_fused eligibility");
+    }
+
     std::printf("poly_gr_norm_q8_policy_test: %s\n", bad ? "FAIL" : "PASS");
     return bad ? 1 : 0;
 }

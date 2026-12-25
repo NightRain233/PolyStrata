@@ -5414,9 +5414,14 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
 // Hardware/buffer/shape readiness for gr_up_fused() independent of hc_up_fused_switch().
 bool Qwen4::gr_up_tc_ready(const GrWeights& w, int n) const {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    static_assert(kGrNormQ8TypeQ8Planes == static_cast<int>(prefill_q8::kTypeQ8Planes),
+                  "kGrNormQ8TypeQ8Planes must match prefill_q8::kTypeQ8Planes");
+    const auto a16 = [](const void* p) noexcept { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u; };
     return !draft_graph_rec_ && n >= kStageRows && hc_ == 4 && gr_inv_ && gr_lob_ && gr_wup_ && w.norm.p && w.up.p &&
            w.up.scale == 1.0f && w.up.n_in == hc_lr_ && w.up.n_out == hc_dim_ &&
-           strata::kernels::dequant_bf16_supported((int) w.up.type);
+           gr_up_bf16_dequant_ready((int) w.up.type,
+                                    strata::kernels::dequant_bf16_supported((int) w.up.type),
+                                    w.up.n_out, w.up.n_in, a16(w.up.p), a16(gr_wup_));
 #else
     (void) w; (void) n;
     return false;
@@ -5454,6 +5459,8 @@ bool Qwen4::gr_up_fused(const GrWeights& w, const float* r, float* out_mixed, vo
             }
         }
         hc_fp8::dequant_bf16(w.up.p, hc_dim_, hc_lr_, gr_wup_, st_);
+    } else if (w.up.type == prefill_q8::kTypeQ8Planes) {
+        if (!prefill_q8::dequant_planes_to_bf16(w.up.p, hc_dim_, hc_lr_, gr_wup_, st_)) return false;
     } else {
         strata::kernels::dequant_bf16((int) w.up.type, w.up.p, 0, hc_dim_, hc_lr_, gr_wup_, st_);
     }

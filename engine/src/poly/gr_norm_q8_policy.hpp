@@ -71,6 +71,18 @@ struct GrNormQ8Eligibility {
     int inject_n_out = 0;
 };
 
+/// Pure predicate for whether `w.up` in `Qwen4::gr_up_tc_ready()` can be dequantized to BF16
+/// via `prefill_q8::dequant_planes_to_bf16` (kTypeQ8Planes) or `strata::kernels::dequant_bf16`.
+constexpr bool gr_up_bf16_dequant_ready(int w_up_type, bool strata_dequant_supported,
+                                        int w_up_n_out, int w_up_n_in,
+                                        bool w_up_aligned16, bool gr_wup_aligned16) noexcept {
+    if (w_up_type == kGrNormQ8TypeQ8Planes) {
+        return w_up_n_out > 0 && w_up_n_in > 0 && (w_up_n_in % 32) == 0 &&
+               w_up_aligned16 && gr_wup_aligned16;
+    }
+    return strata_dequant_supported;
+}
+
 /// Pure eligibility predicate for fused GR norm -> direct q8_planes activation quantization + DenseTc::mul_q8_prepared.
 constexpr bool gr_norm_q8_fused_eligible(const GrNormQ8Eligibility& e) noexcept {
     if (!e.opt_in || !e.gr_up_fusable || e.q_first) return false;
