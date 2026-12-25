@@ -327,6 +327,34 @@ struct VpoolClaimStepInput {
     uint64_t limit_bytes = 0;
 };
 
+// Guard against WDDM DXGI CurrentUsage lag during bursts of cuMemCreate() calls:
+// never let queried usage fall below initial_usage + already_claimed_bytes.
+inline uint64_t effective_dxgi_usage_with_claimed(uint64_t queried_usage_bytes,
+                                                  uint64_t base_usage_bytes,
+                                                  uint64_t claimed_bytes) noexcept {
+    return std::max(queried_usage_bytes, vram_saturating_add(base_usage_bytes, claimed_bytes));
+}
+
+// Guard against WDDM cudaMemGetInfo lag during bursts of cuMemCreate() calls:
+// never let queried free VRAM exceed initial_free - already_claimed_bytes.
+inline uint64_t effective_cuda_free_with_claimed(uint64_t queried_free_bytes,
+                                                 uint64_t base_free_bytes,
+                                                 uint64_t claimed_bytes) noexcept {
+    return std::min(queried_free_bytes, vram_saturating_sub(base_free_bytes, claimed_bytes));
+}
+
+// Detects a genuine WDDM budget snap-collapse after vpool_claim_to_budget(): raw DXGI budget
+// dropped by at least min_drop_bytes below claim_budget while usage + margin exceeds the snapped budget.
+inline bool should_record_vpool_wddm_cliff_cap(uint64_t claim_budget_bytes,
+                                               uint64_t raw_budget_bytes,
+                                               uint64_t dxgi_usage_bytes,
+                                               uint64_t effective_margin_bytes,
+                                               uint64_t min_drop_bytes = uint64_t(256) << 20) noexcept {
+    return raw_budget_bytes > 0 && claim_budget_bytes > raw_budget_bytes &&
+           (claim_budget_bytes - raw_budget_bytes) >= min_drop_bytes &&
+           vram_saturating_add(dxgi_usage_bytes, effective_margin_bytes) > raw_budget_bytes;
+}
+
 // One claim step for --vram-pool.  Always preserves `margin_bytes` of physical free VRAM (`cuda_free_bytes`) and never
 // exceeds `limit_bytes`.  By default (ignore_dxgi_budget == false), also stays `margin_bytes` under the Windows DXGI
 // budget when `dxgi_valid` is true.  Returns 0 when no further `page_bytes`-sized handle can be claimed safely.
