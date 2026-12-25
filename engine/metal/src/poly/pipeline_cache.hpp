@@ -16,6 +16,17 @@ namespace strata::poly::metal_detail {
 MTL::ComputePipelineState* pipeline(const char* source_name, const char* source, const char* function,
                                     std::string& err, bool fast_math = false);
 
+/// True iff the active Metal device supports Apple GPU family 11 (Apple11 / Metal 4.1).
+/// Process-cached; never throws.
+bool metal_device_supports_apple11() noexcept;
+
+/// Compile or retrieve a Metal 4.1 (MTLLanguageVersion4_1) compute pipeline state for strata-poly.
+/// Fails closed (returns nullptr and sets `err`) if !metal_device_supports_apple11().
+/// Caches libraries/pipelines in-memory (and in MTLBinaryArchive when STRATA_METAL_ARCHIVE_DIR is active)
+/// under distinct "msl41" keys so MSL 4.0 and MSL 4.1 artifacts never collide.
+MTL::ComputePipelineState* pipeline_msl41(const char* source_name, const char* source, const char* function,
+                                          std::string& err, bool fast_math = false);
+
 /// Atomically persist any dirty MTLBinaryArchive entries to disk. Never throws.
 void flush_pipeline_archives() noexcept;
 
@@ -42,6 +53,7 @@ void set_pipeline_archive_dir_for_test(const char* dir);
 /// Test-only deterministic SHA-256 hex digest helper matching production archive key derivation.
 std::string compute_pipeline_archive_key_for_test(const char* source_name, const char* source, bool fast_math,
                                                   bool icb_on, const char* dev_name, const char* arch_name,
-                                                  const char* os_ver, const char* os_rel);
+                                                  const char* os_ver, const char* os_rel,
+                                                  bool msl41 = false);
 
 }  // namespace strata::poly::metal_detail

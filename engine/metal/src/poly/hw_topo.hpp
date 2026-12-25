@@ -17,6 +17,7 @@ struct MetalHwTopo {
     uint64_t host_ram_bytes = 0;    // sysctl hw.memsize
     uint64_t working_set_bytes = 0; // prop.totalGlobalMem
     bool is_apple10 = false;        // prop.gcnArchName == "apple10"
+    bool is_apple11 = false;        // device supports MTL::GPUFamilyApple11 (1011) / Metal 4.1
     bool has_sme = false;           // sysctl hw.optional.arm.FEAT_SME
     bool from_iokit = false;        // true if gpu_cores read from AGXAccelerator
     std::string device_name;        // prop.name
