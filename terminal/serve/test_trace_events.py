@@ -1065,6 +1065,7 @@ def test_find_unknown_strata_envs_against_real_register(tmp_path: Path) -> None:
         "STRATA_POLY_BCO_WARM_RESUME": "1",
         "STRATA_POLY_BCO_CHUNK": "1",
         "STRATA_METAL_QSA_A10_COW": "1",
+        "STRATA_METAL_QSA_A9_COW_FAST": "1",
         "STRATA_API_KEY": "secret-key",
         "STRATA_OFFLINE": "1",
         "STRATA_SLO_LOG": "/tmp/slo.jsonl",
@@ -1107,7 +1108,7 @@ def test_find_unknown_strata_envs_against_real_register(tmp_path: Path) -> None:
     bad_env = {
         **clean_env,
         "STRATA_POLY_BCO_WARM_RESUM": "1",
-        "STRATA_METAL_QSA_A9_COW_FAST": "1",
+        "STRATA_METAL_QSA_A9_COW_FST": "1",
         "STRATA_POLY_Q4_GR_MMA": "0",
         "STRATA_CUDA_TOTALLY_BOGUS_XYZ": "",
         "STRATA_DF2_GATE": "1",
@@ -1118,7 +1119,7 @@ def test_find_unknown_strata_envs_against_real_register(tmp_path: Path) -> None:
     by_name = {item["name"]: item for item in found}
     assert [item["name"] for item in found] == sorted(by_name)
     assert by_name["STRATA_POLY_BCO_WARM_RESUM"]["suggestion"] == "STRATA_POLY_BCO_WARM_RESUME"
-    assert by_name["STRATA_METAL_QSA_A9_COW_FAST"]["suggestion"] == "STRATA_METAL_QSA_A10_FAST"
+    assert by_name["STRATA_METAL_QSA_A9_COW_FST"]["suggestion"] == "STRATA_METAL_QSA_A9_COW_FAST"
     assert by_name["STRATA_POLY_Q4_GR_MMA"]["suggestion"] == "STRATA_POLY_GR_MMA"
     assert by_name["STRATA_CUDA_TOTALLY_BOGUS_XYZ"]["suggestion"] is None
     assert by_name["STRATA_DF2_GATE"]["suggestion"] is None
