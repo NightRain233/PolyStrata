@@ -4443,6 +4443,38 @@ int test_qsa_merge_gate_half_try(g::Stream s, std::mt19937& rng, bool is_a10) {
         }
         expect(untouched, "default-OFF must leave out_xh untouched");
 
+        // Non-Apple10 fail-closed check (even with override=1 and nvfp4_fast=1)
+        {
+            md::MetalHwTopo non_a10_topo{};
+            non_a10_topo.is_apple10 = false;
+            non_a10_topo.gpu_gen = 16;
+            non_a10_topo.gpu_cores = 10;
+            non_a10_topo.host_ram_bytes = uint64_t(16) << 30;
+            md::set_hw_topo_override_for_test(&non_a10_topo);
+            p::metal_qsa_merge_gate_half_set_override(1);
+            p::metal_qsa_a10_fast_set_override(1);
+            p::metal_qsa_nvfp4_fast_set_override(1);
+
+            const uint64_t d_na0 = g::metal::stats().dispatches;
+            expect(!p::metal_qsa_merge_gate_half_enabled(),
+                   "non-Apple10: metal_qsa_merge_gate_half_enabled must stay OFF even with override=1");
+            expect(!p::q4_qsa_attend_gated_half_try(
+                       d_q.as<float>(), nullptr, nullptr, dkv_q8.kq8(), dkv_q8.vq8(),
+                       d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                       d_qg.as<float>(), d_xh.ptr, d_part.as<float>(), part_floats,
+                       kDim, n_head, n_kv, rows, scale, 0, s),
+                   "non-Apple10: q4_qsa_attend_gated_half_try must return false even with override=1");
+            expect(!p::q4_qsa_attend_nvfp4_gated_half_try(
+                       d_q.as<float>(), dkv_nv4.k_buf.as<uint8_t>(), dkv_nv4.v_buf.as<uint8_t>(),
+                       d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                       d_qg.as<float>(), d_xh.ptr, d_part.as<float>(), part_floats,
+                       kDim, n_head, n_kv, rows, scale, 0, s),
+                   "non-Apple10: q4_qsa_attend_nvfp4_gated_half_try must return false even with override=1");
+            expect(g::metal::stats().dispatches == d_na0, "non-Apple10: must issue 0 GPU dispatches");
+
+            md::set_hw_topo_override_for_test(is_a10 ? nullptr : &a10_topo);
+        }
+
         // Negative guards when enabled
         p::metal_qsa_merge_gate_half_set_override(1);
         g::metal::set_optimize(false);

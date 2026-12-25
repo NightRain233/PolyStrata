@@ -11553,6 +11553,7 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
             n >= 1 && n <= 16 && n < kStageRows &&
             poly::metal_qsa_merge_gate_half_enabled() &&
             B.wo.p != nullptr && B.wo.scale == 1.0f &&
+            ((reinterpret_cast<uintptr_t>(B.wo.p) & 15u) == 0u) &&
             B.wo.n_in == n_head_ * head_dim_ && B.wo.n_out == n_embd_ &&
             !poly::metal_planar_q8_is_registered(B.wo.p) &&
             ((poly::metal_dense_a10_enabled() &&
@@ -11634,7 +11635,7 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
                 try_metal_gated_half = false;
             } else {
                 wo_xh = poly::metal_dense_a10_xh_buf(B.wo.n_in, n, /*use_sh_slot=*/false, st_);
-                if (wo_xh == nullptr) {
+                if (wo_xh == nullptr || (reinterpret_cast<uintptr_t>(wo_xh) & 7u) != 0u) {
                     try_metal_gated_half = false;
                 }
             }
@@ -12103,7 +12104,10 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
 #endif
 #if defined(STRATA_GPU_METAL)
     if (attn_gated_half_done) {
-        lin_half(B.wo, att_, ao_, n, wo_xh);
+        if (!wo_xh || !poly::metal_dense_a10_mul_f16((int) B.wo.type, B.wo.p, wo_xh, ao_,
+                                                     B.wo.n_in, B.wo.n_out, n, st_)) {
+            throw std::logic_error("Qwen4::attn: metal_dense_a10_mul_f16 failed after qsa_merge_gate_half");
+        }
     } else
 #endif
     if (attn_gated_done) {

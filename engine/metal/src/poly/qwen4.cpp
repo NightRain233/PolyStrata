@@ -4333,6 +4333,7 @@ bool q4_metal_qsa_merge_gate_q8_enabled() noexcept {
 
 bool metal_qsa_merge_gate_half_enabled() noexcept {
     if (!gpu::metal::optimize()) return false;
+    if (!metal_detail::hw_topo().is_apple10) return false;
     const int ov = g_qsa_merge_gate_half_override.load(std::memory_order_acquire);
     if (__builtin_expect(ov >= 0, 0)) return ov != 0;
     static const bool env_on = [] {
