@@ -46832,6 +46832,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_BCO_NO_SPLIT_MARK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 286,
+     "backend": "cuda-hip",
+     "fn": "env_flag_truthy"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly-engine",
+   "note": "Default OFF (0); set =1 to suppress mid-read split marks (tail_mark_, periodic every, and mid-suffix turn_) on coalesced BCO lead sequences whose own unread suffix fits within engine.max_rows() so lead and followers merge into a single prefill pack.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_BCO_WARM_RESUME",
    "backends": [
     "cuda-hip"
