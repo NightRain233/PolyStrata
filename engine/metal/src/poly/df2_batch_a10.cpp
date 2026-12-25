@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
 
 namespace strata::poly {
@@ -90,6 +91,35 @@ bool df2_large_m_hw_capable() noexcept {
            topo.is_apple10 &&
            metal_detail::mm_backend() == metal_detail::MmBackend::Metal4Mpp &&
            topo.host_ram_bytes >= kDf2LargeMMinRamBytes;
+}
+
+constexpr const char* kDf2LargeMOptLibName = "poly_dflash2_large_m_opt_a10";
+// Upper bound for ksk4 (tgs_64_64 <= 64, SK=4): sum(no[j]) * ncols <= 64 * 4096 = 262,144 int32 elems
+// -> 4 * 262,144 * 4 B = 4 MiB, plus <= 3 * 256 B alignment padding across up to 3 matrices.
+constexpr size_t kDf2LargeMOptPartCapBytes = (4ULL << 20) + 1024ULL;
+constexpr const char* kDf2LargeMOptPipelines[] = {
+    "df2_lm_ktgsm_32_32_2048",
+    "df2_lm_ktgsm_32_32_4096",
+    "df2_lm_ktgsm_64_32_2048",
+    "df2_lm_ktgsm_64_32_4096",
+    "df2_lm_ksk4_32_32_512",
+    "df2_lm_ksk4_32_32_1024",
+    "df2_lm_ksk4_64_32_512",
+    "df2_lm_ksk4_64_32_1024",
+    "df2_lm_ksk4_64_64_512",
+    "df2_lm_ksk4_64_64_1024",
+    "df2_lm_sk_reduce_4",
+};
+
+std::atomic<int> g_override_df2_large_m_opt{-1};
+std::atomic<uint64_t> g_df2_lm_opt_ksk4_dispatches{0};
+std::atomic<uint64_t> g_df2_lm_opt_ktgsm_dispatches{0};
+
+bool df2_large_m_opt_flag_on() noexcept {
+    const int ov = g_override_df2_large_m_opt.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov == 1;
+    static const bool env_on = (metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_LARGE_M_OPT") == 1);
+    return env_on;
 }
 
 const char* kDf2BatchAttnMppMslSource = R"MSL(
@@ -1369,6 +1399,454 @@ const std::string& df2_large_m_source() {
     return src;
 }
 
+// ============================================================================
+// Opt-in Large-M ksk4 / ktgsm specialization ("poly_dflash2_large_m_opt_a10")
+// Default OFF (STRATA_METAL_DF2_LARGE_M_OPT=1 enables; requires DF2_LARGE_M=1).
+// Keeps stock df2_large_m_gemm_i8_* and select_df2_large_m_tile 100% untouched.
+// ============================================================================
+
+struct Df2LargeMSplitKArgs {
+    const void* x = nullptr;      // int8_t[ncols, ni]
+    const void* x_s = nullptr;    // float[ncols]
+    const void* w[3]{};           // int8_t[no[j], ni]
+    const void* w_s[3]{};         // float[no[j]]
+    void* y[3]{};                 // float[ncols, no[j]]
+    void* part[3]{};              // int32_t[sk, ncols, no[j]]
+    uint32_t no[4]{};
+    uint32_t tile_off[4]{};
+    int32_t ni = 0;
+    int32_t ncols = 0;
+    int32_t n_mats = 0;
+    int32_t sk = 0;
+};
+static_assert(sizeof(Df2LargeMSplitKArgs) == 160, "Df2LargeMSplitKArgs size mismatch");
+
+const char* kDf2LargeMOptMslSource = R"MSL(
+#include <metal_stdlib>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+using namespace mpp::tensor_ops;
+
+struct Df2LargeMGemmArgs {
+    device void* x;
+    device void* x_s;
+    device void* w[3];
+    device void* w_s[3];
+    device void* y[3];
+    uint no[4];
+    uint tile_off[4];
+    int ni;
+    int ncols;
+    int n_mats;
+    int pad0;
+};
+static_assert(sizeof(Df2LargeMGemmArgs) == 136, "Df2LargeMGemmArgs size mismatch");
+
+struct Df2LargeMSplitKArgs {
+    device void* x;
+    device void* x_s;
+    device void* w[3];
+    device void* w_s[3];
+    device void* y[3];
+    device void* part[3];
+    uint no[4];
+    uint tile_off[4];
+    int ni;
+    int ncols;
+    int n_mats;
+    int sk;
+};
+static_assert(sizeof(Df2LargeMSplitKArgs) == 160, "Df2LargeMSplitKArgs size mismatch");
+
+// Static-K + TGSM coalesced float4 epilogue (requires cur_no % 4 == 0 and 16B-aligned w_s/y).
+// TGSM bytes: 32x32=4 KiB, 64x32=8 KiB.
+template <int TM, int TN, int KSTATIC>
+kernel void df2_lm_ktgsm_impl(constant Df2LargeMGemmArgs& a [[buffer(0)]],
+                              uint3 tg [[threadgroup_position_in_grid]],
+                              ushort tid [[thread_index_in_threadgroup]]) {
+    const int r0 = int(tg.y) * TM;
+    if (r0 >= a.ncols) return;
+    int j = 0;
+    int f0 = int(tg.x) * TN;
+    if (a.n_mats > 1) {
+        for (; j + 1 < a.n_mats && tg.x >= a.tile_off[j + 1]; ++j) {}
+        f0 = int(tg.x - a.tile_off[j]) * TN;
+    }
+    const int cur_no = int(a.no[j]);
+    if (f0 >= cur_no) return;
+
+    constexpr int TN4 = TN >> 2;
+    threadgroup int4 s_i4[TM * TN4];
+    threadgroup int32_t* s_i32 = reinterpret_cast<threadgroup int32_t*>(s_i4);
+
+    tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tA(
+        static_cast<device int8_t*>(a.x), dextents<int32_t, 2>(KSTATIC, a.ncols));
+    tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tB(
+        static_cast<device int8_t*>(a.w[j]), dextents<int32_t, 2>(KSTATIC, cur_no));
+    tensor<threadgroup int32_t, dextents<int32_t, 2>, tensor_inline> tS(
+        s_i32, dextents<int32_t, 2>(TN, TM));
+    constexpr auto desc = matmul2d_descriptor(TM, TN, KSTATIC, false, true, false);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto mA = tA.slice(0, r0);
+    auto mB = tB.slice(0, f0);
+    auto ci = op.template get_destination_cooperative_tensor<
+        __tensor_ops_detail::__remove_addrspace_t<decltype(mA)>,
+        __tensor_ops_detail::__remove_addrspace_t<decltype(mB)>, int32_t>();
+    op.run(mA, mB, ci);
+    ci.store(tS);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    constexpr uint r_step = (TN == 64) ? 8u : 16u;
+    const uint r_sub = (TN == 64) ? (uint(tid) >> 4u) : (uint(tid) >> 3u);
+    const uint c4 = (TN == 64) ? (uint(tid) & 15u) : (uint(tid) & 7u);
+    if (f0 + int(c4) * 4 < cur_no) {
+        device const float* As = static_cast<device const float*>(a.x_s);
+        device const float* Bs = static_cast<device const float*>(a.w_s[j]);
+        device float* C = static_cast<device float*>(a.y[j]);
+        const float4 bs = *reinterpret_cast<device const float4*>(Bs + ulong(f0) + ulong(c4) * 4ul);
+        device float4* C4 = reinterpret_cast<device float4*>(C + ulong(f0) + ulong(c4) * 4ul);
+        const ulong no4 = ulong(cur_no) >> 2u;
+        for (uint rb = 0u; rb < uint(TM); rb += r_step) {
+            const uint r = rb + r_sub;
+            if (r0 + int(r) < a.ncols) {
+                const float as_r = As[r0 + int(r)];
+                const float4 v = float4(s_i4[r * uint(TN4) + c4]) * (as_r * bs);
+                C4[ulong(r0 + int(r)) * no4] = v;
+            }
+        }
+    }
+}
+
+template [[host_name("df2_lm_ktgsm_32_32_2048")]] kernel decltype(df2_lm_ktgsm_impl<32, 32, 2048>) df2_lm_ktgsm_impl<32, 32, 2048>;
+template [[host_name("df2_lm_ktgsm_32_32_4096")]] kernel decltype(df2_lm_ktgsm_impl<32, 32, 4096>) df2_lm_ktgsm_impl<32, 32, 4096>;
+template [[host_name("df2_lm_ktgsm_64_32_2048")]] kernel decltype(df2_lm_ktgsm_impl<64, 32, 2048>) df2_lm_ktgsm_impl<64, 32, 2048>;
+template [[host_name("df2_lm_ktgsm_64_32_4096")]] kernel decltype(df2_lm_ktgsm_impl<64, 32, 4096>) df2_lm_ktgsm_impl<64, 32, 4096>;
+
+// Static-K Split-K=4 pass 1: deterministic int32_t partials via TGSM coalesced int4 store.
+// TGSM bytes: 32x32=4 KiB, 64x32=8 KiB, 64x64=16 KiB.
+template <int TM, int TN, int KCHUNK>
+kernel void df2_lm_ksk4_impl(constant Df2LargeMSplitKArgs& a [[buffer(0)]],
+                             uint3 tg [[threadgroup_position_in_grid]],
+                             ushort tid [[thread_index_in_threadgroup]]) {
+    const int r0 = int(tg.y) * TM;
+    if (r0 >= a.ncols) return;
+    int j = 0;
+    int f0 = int(tg.x) * TN;
+    if (a.n_mats > 1) {
+        for (; j + 1 < a.n_mats && tg.x >= a.tile_off[j + 1]; ++j) {}
+        f0 = int(tg.x - a.tile_off[j]) * TN;
+    }
+    const int cur_no = int(a.no[j]);
+    if (f0 >= cur_no) return;
+    const int k0 = int(tg.z) * KCHUNK;
+
+    constexpr int TN4 = TN >> 2;
+    threadgroup int4 s_i4[TM * TN4];
+    threadgroup int32_t* s_i32 = reinterpret_cast<threadgroup int32_t*>(s_i4);
+
+    tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tA(
+        static_cast<device int8_t*>(a.x), dextents<int32_t, 2>(a.ni, a.ncols));
+    tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tB(
+        static_cast<device int8_t*>(a.w[j]), dextents<int32_t, 2>(a.ni, cur_no));
+    tensor<threadgroup int32_t, dextents<int32_t, 2>, tensor_inline> tS(
+        s_i32, dextents<int32_t, 2>(TN, TM));
+    constexpr auto desc = matmul2d_descriptor(TM, TN, KCHUNK, false, true, false);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto mA = tA.slice(k0, r0);
+    auto mB = tB.slice(k0, f0);
+    auto ci = op.template get_destination_cooperative_tensor<
+        __tensor_ops_detail::__remove_addrspace_t<decltype(mA)>,
+        __tensor_ops_detail::__remove_addrspace_t<decltype(mB)>, int32_t>();
+    op.run(mA, mB, ci);
+    ci.store(tS);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    constexpr uint r_step = (TN == 64) ? 8u : 16u;
+    const uint r_sub = (TN == 64) ? (uint(tid) >> 4u) : (uint(tid) >> 3u);
+    const uint c4 = (TN == 64) ? (uint(tid) & 15u) : (uint(tid) & 7u);
+    if (f0 + int(c4) * 4 < cur_no) {
+        const ulong no4 = ulong(cur_no) >> 2u;
+        device int4* P4 = static_cast<device int4*>(a.part[j]) +
+                          ulong(tg.z) * ulong(a.ncols) * no4 + ulong(f0 >> 2) + ulong(c4);
+        for (uint rb = 0u; rb < uint(TM); rb += r_step) {
+            const uint r = rb + r_sub;
+            if (r0 + int(r) < a.ncols) {
+                P4[ulong(r0 + int(r)) * no4] = s_i4[r * uint(TN4) + c4];
+            }
+        }
+    }
+}
+
+template [[host_name("df2_lm_ksk4_32_32_512")]]  kernel decltype(df2_lm_ksk4_impl<32, 32, 512>)  df2_lm_ksk4_impl<32, 32, 512>;
+template [[host_name("df2_lm_ksk4_32_32_1024")]] kernel decltype(df2_lm_ksk4_impl<32, 32, 1024>) df2_lm_ksk4_impl<32, 32, 1024>;
+template [[host_name("df2_lm_ksk4_64_32_512")]]  kernel decltype(df2_lm_ksk4_impl<64, 32, 512>)  df2_lm_ksk4_impl<64, 32, 512>;
+template [[host_name("df2_lm_ksk4_64_32_1024")]] kernel decltype(df2_lm_ksk4_impl<64, 32, 1024>) df2_lm_ksk4_impl<64, 32, 1024>;
+template [[host_name("df2_lm_ksk4_64_64_512")]]  kernel decltype(df2_lm_ksk4_impl<64, 64, 512>)  df2_lm_ksk4_impl<64, 64, 512>;
+template [[host_name("df2_lm_ksk4_64_64_1024")]] kernel decltype(df2_lm_ksk4_impl<64, 64, 1024>) df2_lm_ksk4_impl<64, 64, 1024>;
+
+// Split-K pass 2: exact int32_t sum across SK=4 slices + scale into float4 output.
+template <int SK>
+kernel void df2_lm_sk_reduce_impl(constant Df2LargeMSplitKArgs& a [[buffer(0)]],
+                                  uint3 tg [[threadgroup_position_in_grid]],
+                                  ushort tid [[thread_index_in_threadgroup]],
+                                  uint3 nth [[threads_per_threadgroup]]) {
+    const int j = int(tg.z);
+    const int r = int(tg.y);
+    if (j >= a.n_mats || r >= a.ncols) return;
+    const ulong no4 = ulong(a.no[j]) >> 2u;
+    const ulong c4 = ulong(tg.x) * ulong(nth.x) + ulong(tid);
+    if (c4 >= no4) return;
+    const ulong stride4 = ulong(a.ncols) * no4;
+    const ulong off4 = ulong(r) * no4 + c4;
+    device const int4* p4 = static_cast<device const int4*>(a.part[j]);
+    int4 acc = p4[off4];
+#pragma clang loop unroll(full)
+    for (int s = 1; s < SK; ++s) {
+        acc += p4[ulong(s) * stride4 + off4];
+    }
+    const float as_r = static_cast<device const float*>(a.x_s)[r];
+    const float4 bs4 = reinterpret_cast<device const float4*>(a.w_s[j])[c4];
+    reinterpret_cast<device float4*>(a.y[j])[off4] = float4(acc) * (as_r * bs4);
+}
+
+template [[host_name("df2_lm_sk_reduce_4")]] kernel decltype(df2_lm_sk_reduce_impl<4>) df2_lm_sk_reduce_impl<4>;
+)MSL";
+
+const std::string& df2_large_m_opt_source() {
+    static const std::string src(kDf2LargeMOptMslSource);
+    return src;
+}
+
+// Fixed, non-aliasing, process-lifetime Split-K partial buffer (~4 MiB on Apple10 >= 96 GiB when
+// OPT=1 and ksk4 is first used; strictly 0 bytes when disabled or on unsupported tiers).
+// Single-stream serial scratch contract (matching GrB32Scratch). Never allocates/frees in capture.
+struct Df2LargeMOptScratch {
+    std::mutex mu;
+    void* part = nullptr;
+    std::atomic<size_t> alloc_bytes{0};
+    std::atomic<bool> ready{false};
+    bool failed = false;
+
+    ~Df2LargeMOptScratch() {
+        if (part) {
+            gpu::device_synchronize();
+            gpu::free_device(part);
+            part = nullptr;
+        }
+    }
+
+    void* ensure(void* stream) {
+        if (ready.load(std::memory_order_acquire)) return part;
+        std::lock_guard<std::mutex> lk(mu);
+        if (ready.load(std::memory_order_relaxed)) return part;
+        if (failed) return nullptr;
+        if (gpu::stream_capturing(static_cast<gpu::Stream>(stream))) return nullptr;
+        void* p = nullptr;
+        if (gpu::malloc_device_raw(&p, kDf2LargeMOptPartCapBytes) != gpu::kSuccess || !p) {
+            failed = true;
+            return nullptr;
+        }
+        part = p;
+        alloc_bytes.store(kDf2LargeMOptPartCapBytes, std::memory_order_relaxed);
+        ready.store(true, std::memory_order_release);
+        return part;
+    }
+};
+
+Df2LargeMOptScratch& df2_large_m_opt_scratch() {
+    static Df2LargeMOptScratch sc;
+    return sc;
+}
+
+bool try_dispatch_df2_large_m_opt(const void* const* w_i8, const void* const* w_s,
+                                  void* x_i8_scratch, float* x_s_scratch,
+                                  float* const* ys, const int* n_outs, int n_mats,
+                                  int n_in, int ncols, void* stream) {
+    if (n_in != 2048 && n_in != 4096) return false;
+    uint64_t sum_no = 0;
+    uint64_t tiles_64 = 0;
+    uint64_t total_w_bytes = 0;
+    for (int j = 0; j < n_mats; ++j) {
+        if ((n_outs[j] & 3) != 0) return false;
+        if ((reinterpret_cast<uintptr_t>(w_s[j]) & 15ULL) != 0ULL) return false;
+        if ((reinterpret_cast<uintptr_t>(ys[j]) & 15ULL) != 0ULL) return false;
+        sum_no += uint64_t(n_outs[j]);
+        tiles_64 += uint64_t((uint64_t(n_outs[j]) + 63ULL) / 64ULL);
+        total_w_bytes += uint64_t(n_outs[j]) * uint64_t(n_in) + uint64_t(n_outs[j]) * sizeof(float);
+    }
+    const uint64_t tgs_64_64 = tiles_64 * ((uint64_t(ncols) + 63ULL) / 64ULL);
+    const size_t xi_b = size_t(ncols) * size_t(n_in);
+    const size_t xs_b = size_t(ncols) * sizeof(float);
+
+    if (tgs_64_64 <= 64ULL) {
+        int tm = 64;
+        int tn = 64;
+        if (sum_no <= 256ULL || tgs_64_64 <= 16ULL) {
+            tm = 32;
+            tn = 32;
+        } else if (sum_no <= 1024ULL) {
+            tm = 64;
+            tn = 32;
+        }
+
+        size_t part_off[3]{};
+        size_t part_bytes[3]{};
+        size_t cursor = 0;
+        for (int j = 0; j < n_mats; ++j) {
+            const uint64_t pb = 4ULL * uint64_t(ncols) * uint64_t(n_outs[j]) * sizeof(float);
+            const size_t aligned = (cursor + 255ULL) & ~size_t(255ULL);
+            if (pb > uint64_t(kDf2LargeMOptPartCapBytes) || aligned > kDf2LargeMOptPartCapBytes ||
+                size_t(pb) > kDf2LargeMOptPartCapBytes - aligned) {
+                return false;
+            }
+            part_off[j] = aligned;
+            part_bytes[j] = size_t(pb);
+            cursor = aligned + size_t(pb);
+        }
+        void* part_base = df2_large_m_opt_scratch().ensure(stream);
+        if (!part_base) return false;
+
+        Df2LargeMSplitKArgs a{};
+        a.x = x_i8_scratch;
+        a.x_s = x_s_scratch;
+        a.ni = n_in;
+        a.ncols = ncols;
+        a.n_mats = n_mats;
+        a.sk = 4;
+        a.tile_off[0] = 0u;
+
+        const void* p1_ptrs[7]{};
+        gpu::metal::Access p1_modes[7]{};
+        size_t p1_sizes[7]{};
+        size_t p1_nr = 0;
+        p1_ptrs[p1_nr] = x_i8_scratch;
+        p1_modes[p1_nr] = gpu::metal::Access::R;
+        p1_sizes[p1_nr++] = xi_b;
+
+        const void* p2_ptrs[10]{};
+        gpu::metal::Access p2_modes[10]{};
+        size_t p2_sizes[10]{};
+        size_t p2_nr = 0;
+        p2_ptrs[p2_nr] = x_s_scratch;
+        p2_modes[p2_nr] = gpu::metal::Access::R;
+        p2_sizes[p2_nr++] = xs_b;
+
+        uint32_t max_no4 = 0u;
+        uint64_t total_part_b = 0;
+        uint64_t total_y_b = 0;
+        for (int j = 0; j < n_mats; ++j) {
+            void* pj = static_cast<uint8_t*>(part_base) + part_off[j];
+            a.w[j] = w_i8[j];
+            a.w_s[j] = w_s[j];
+            a.y[j] = ys[j];
+            a.part[j] = pj;
+            a.no[j] = uint32_t(n_outs[j]);
+            a.tile_off[j + 1] = a.tile_off[j] + uint32_t((n_outs[j] + tn - 1) / tn);
+            max_no4 = std::max(max_no4, uint32_t(n_outs[j] >> 2));
+            const size_t w_b = size_t(n_outs[j]) * size_t(n_in);
+            const size_t ws_b = size_t(n_outs[j]) * sizeof(float);
+            const size_t y_b = size_t(ncols) * size_t(n_outs[j]) * sizeof(float);
+            p1_ptrs[p1_nr] = w_i8[j];
+            p1_modes[p1_nr] = gpu::metal::Access::R;
+            p1_sizes[p1_nr++] = w_b;
+            p1_ptrs[p1_nr] = pj;
+            p1_modes[p1_nr] = gpu::metal::Access::W;
+            p1_sizes[p1_nr++] = part_bytes[j];
+            p2_ptrs[p2_nr] = pj;
+            p2_modes[p2_nr] = gpu::metal::Access::R;
+            p2_sizes[p2_nr++] = part_bytes[j];
+            p2_ptrs[p2_nr] = w_s[j];
+            p2_modes[p2_nr] = gpu::metal::Access::R;
+            p2_sizes[p2_nr++] = ws_b;
+            p2_ptrs[p2_nr] = ys[j];
+            p2_modes[p2_nr] = gpu::metal::Access::W;
+            p2_sizes[p2_nr++] = y_b;
+            total_part_b += uint64_t(part_bytes[j]);
+            total_y_b += uint64_t(y_b);
+        }
+        const uint32_t total_tiles = a.tile_off[n_mats];
+        if (total_tiles == 0u || max_no4 == 0u) return false;
+
+        if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+            strata::poly::metal_prof_hint(gpu::metal::ProfCat::DraftDs, total_w_bytes + total_part_b,
+                                          2ULL * uint64_t(ncols) * sum_no * uint64_t(n_in));
+        }
+        char kname[48];
+        std::snprintf(kname, sizeof kname, "df2_lm_ksk4_%d_%d_%d", tm, tn, n_in / 4);
+        const uint32_t gy = uint32_t((size_t(ncols) + size_t(tm) - 1u) / size_t(tm));
+        metal_detail::dispatch(kDf2LargeMOptLibName, df2_large_m_opt_source(), kname, a, stream,
+                               {total_tiles, gy, 4u}, 128u, {p1_ptrs, p1_nr, true, nullptr, p1_modes, p1_sizes},
+                               /*threadgroup_bytes=*/0, /*fast_math=*/false);
+
+        if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+            strata::poly::metal_prof_hint(gpu::metal::ProfCat::DraftDs, total_part_b + total_y_b, 0ULL);
+        }
+        const uint32_t rth = (max_no4 <= 64u) ? 64u : 128u;
+        const uint32_t rgx = (max_no4 + rth - 1u) / rth;
+        metal_detail::dispatch(kDf2LargeMOptLibName, df2_large_m_opt_source(), "df2_lm_sk_reduce_4", a, stream,
+                               {rgx, uint32_t(ncols), uint32_t(n_mats)}, rth,
+                               {p2_ptrs, p2_nr, true, nullptr, p2_modes, p2_sizes},
+                               /*threadgroup_bytes=*/0, /*fast_math=*/false);
+        g_df2_lm_opt_ksk4_dispatches.fetch_add(1ULL, std::memory_order_relaxed);
+        return true;
+    }
+
+    const int tm = (tgs_64_64 <= 128ULL) ? 32 : 64;
+    const int tn = 32;
+    Df2LargeMGemmArgs a{};
+    a.x = x_i8_scratch;
+    a.x_s = x_s_scratch;
+    a.ni = n_in;
+    a.ncols = ncols;
+    a.n_mats = n_mats;
+    a.tile_off[0] = 0u;
+
+    const void* ptrs[11]{};
+    gpu::metal::Access modes[11]{};
+    size_t sizes[11]{};
+    size_t nres = 0;
+    ptrs[nres] = x_i8_scratch;
+    modes[nres] = gpu::metal::Access::R;
+    sizes[nres++] = xi_b;
+    ptrs[nres] = x_s_scratch;
+    modes[nres] = gpu::metal::Access::R;
+    sizes[nres++] = xs_b;
+    for (int j = 0; j < n_mats; ++j) {
+        a.w[j] = w_i8[j];
+        a.w_s[j] = w_s[j];
+        a.y[j] = ys[j];
+        a.no[j] = uint32_t(n_outs[j]);
+        a.tile_off[j + 1] = a.tile_off[j] + uint32_t((n_outs[j] + tn - 1) / tn);
+        const size_t w_b = size_t(n_outs[j]) * size_t(n_in);
+        const size_t ws_b = size_t(n_outs[j]) * sizeof(float);
+        const size_t y_b = size_t(ncols) * size_t(n_outs[j]) * sizeof(float);
+        ptrs[nres] = w_i8[j];
+        modes[nres] = gpu::metal::Access::R;
+        sizes[nres++] = w_b;
+        ptrs[nres] = w_s[j];
+        modes[nres] = gpu::metal::Access::R;
+        sizes[nres++] = ws_b;
+        ptrs[nres] = ys[j];
+        modes[nres] = gpu::metal::Access::W;
+        sizes[nres++] = y_b;
+    }
+    const uint32_t total_tiles = a.tile_off[n_mats];
+    if (total_tiles == 0u) return false;
+
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::DraftDs, total_w_bytes,
+                                      2ULL * uint64_t(ncols) * sum_no * uint64_t(n_in));
+    }
+    char kname[48];
+    std::snprintf(kname, sizeof kname, "df2_lm_ktgsm_%d_%d_%d", tm, tn, n_in);
+    const uint32_t gy = uint32_t((size_t(ncols) + size_t(tm) - 1u) / size_t(tm));
+    metal_detail::dispatch(kDf2LargeMOptLibName, df2_large_m_opt_source(), kname, a, stream,
+                           {total_tiles, gy, 1u}, 128u, {ptrs, nres, true, nullptr, modes, sizes},
+                           /*threadgroup_bytes=*/0, /*fast_math=*/false);
+    g_df2_lm_opt_ktgsm_dispatches.fetch_add(1ULL, std::memory_order_relaxed);
+    return true;
+}
+
 struct Df2LargeMTile {
     int tm = 64;
     int tn = 64;
@@ -1794,6 +2272,56 @@ bool metal_df2_large_m_enabled() noexcept {
     return metal_df2_large_m_ready();
 }
 
+void metal_df2_large_m_opt_set_override(int mode) noexcept {
+    g_override_df2_large_m_opt.store(mode, std::memory_order_relaxed);
+}
+
+bool metal_df2_large_m_opt_ready() noexcept {
+    const auto& topo = metal_detail::hw_topo();
+    if (!topo.is_apple10 ||
+        metal_detail::mm_backend() != metal_detail::MmBackend::Metal4Mpp ||
+        topo.host_ram_bytes < kDf2LargeMMinRamBytes) {
+        return false;
+    }
+    static const bool ok = []() noexcept {
+        try {
+            std::string err;
+            const auto& src = df2_large_m_opt_source();
+            for (const char* k : kDf2LargeMOptPipelines) {
+                auto* p = metal_detail::pipeline(kDf2LargeMOptLibName, src.c_str(), k, err, /*fast_math=*/false);
+                if (!p || gpu::metal::max_threads(p) < 128u) return false;
+            }
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }();
+    return ok;
+}
+
+bool metal_df2_large_m_opt_enabled() noexcept {
+    if (!df2_large_m_opt_flag_on()) return false;
+    if (!metal_df2_large_m_enabled()) return false;
+    return metal_df2_large_m_opt_ready();
+}
+
+size_t metal_df2_large_m_opt_scratch_allocated_bytes() noexcept {
+    return df2_large_m_opt_scratch().alloc_bytes.load(std::memory_order_relaxed);
+}
+
+uint64_t metal_df2_large_m_opt_ksk4_dispatches() noexcept {
+    return g_df2_lm_opt_ksk4_dispatches.load(std::memory_order_relaxed);
+}
+
+uint64_t metal_df2_large_m_opt_ktgsm_dispatches() noexcept {
+    return g_df2_lm_opt_ktgsm_dispatches.load(std::memory_order_relaxed);
+}
+
+void metal_df2_large_m_opt_reset_stats() noexcept {
+    g_df2_lm_opt_ksk4_dispatches.store(0ULL, std::memory_order_relaxed);
+    g_df2_lm_opt_ktgsm_dispatches.store(0ULL, std::memory_order_relaxed);
+}
+
 bool metal_df2_q8_to_i8_row(const void* w_q, const void* w_d, void* w_i8_out, float* w_s_out,
                             int n_out, int n_in, void* stream) {
     if (!metal_df2_large_m_enabled()) return false;
@@ -1861,6 +2389,12 @@ bool metal_df2_large_m_gemm_i8(const void* const* w_i8, const void* const* w_s,
 
     if (!metal_df2_large_m_half_to_i8(x_h, x_i8_scratch, x_s_scratch, ncols, n_in, stream)) {
         return false;
+    }
+
+    if (g_override_df2_large_m_tile.load(std::memory_order_relaxed) == 0 &&
+        metal_df2_large_m_opt_enabled() &&
+        try_dispatch_df2_large_m_opt(w_i8, w_s, x_i8_scratch, x_s_scratch, ys, n_outs, n_mats, n_in, ncols, stream)) {
+        return true;
     }
 
     const Df2LargeMTile tile = select_df2_large_m_tile(n_outs, n_mats, ncols);

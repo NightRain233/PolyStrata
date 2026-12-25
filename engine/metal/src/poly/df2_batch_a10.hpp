@@ -158,12 +158,37 @@ bool metal_df2_large_m_half_to_i8(const void* x_h, void* x_i8_out, float* x_s_ou
                                   int ncols, int n_in, void* stream);
 
 /// Dispatch Large-M INT8 MPP GEMM (quantizes x_h -> x_i8/x_s then runs single INT8 MPP GEMM for n_mats in [1,3];
-/// caller supplies reusable device scratch x_i8 [>= ncols * n_in bytes] and x_s [>= ncols floats]).
-/// Precondition: emits two dependent dispatches (half_to_i8 -> gemm_i8) and MUST NOT be called inside
-/// gpu::metal::ParallelScope (which disables inter-dispatch barriers).
+/// or up to 3 dependent dispatches half_to_i8 -> ksk4 -> sk_reduce_4 when STRATA_METAL_DF2_LARGE_M_OPT=1).
+/// Caller supplies reusable device scratch x_i8 [>= ncols * n_in bytes] and x_s [>= ncols floats].
+/// Precondition: emits dependent dispatches and MUST NOT be called inside gpu::metal::ParallelScope
+/// (which disables inter-dispatch barriers).
 bool metal_df2_large_m_gemm_i8(const void* const* w_i8, const void* const* w_s,
                                const void* x_h, void* x_i8_scratch, float* x_s_scratch,
                                float* const* ys, const int* n_outs, int n_mats,
                                int n_in, int ncols, void* stream);
+
+// ---- Opt-in Large-M ksk4 / ktgsm specialization (STRATA_METAL_DF2_LARGE_M_OPT, default OFF) ----
+// Single-stream serial scratch contract: ksk4 uses a lazy fixed-capacity (~4 MiB) process-lifetime
+// Split-K partial buffer on Apple10 Metal 4 (>= 96 GiB RAM) when enabled; strictly 0 bytes when OFF
+// or on unsupported tiers. Never allocates or frees inside Metal ICB graph capture (pre-warm eagerly
+// before capturing ksk4 graphs; un-warmed capture falls back cleanly to stock df2_large_m_gemm_i8).
+
+/// Test override for STRATA_METAL_DF2_LARGE_M_OPT: -1 = env (default OFF), 0 = force off, 1 = force on.
+void metal_df2_large_m_opt_set_override(int mode) noexcept;
+
+/// True when opt-in Large-M ksk4/ktgsm specialization is enabled (requires metal_df2_large_m_enabled())
+/// and the dedicated Metal 4 library "poly_dflash2_large_m_opt_a10" compiled cleanly.
+bool metal_df2_large_m_opt_enabled() noexcept;
+
+/// True when "poly_dflash2_large_m_opt_a10" compiled cleanly on Apple10 Metal 4 (>= 96 GiB RAM).
+bool metal_df2_large_m_opt_ready() noexcept;
+
+/// Bytes currently allocated in the ksk4 Split-K partial buffer (guaranteed 0 when OFF or unsupported).
+size_t metal_df2_large_m_opt_scratch_allocated_bytes() noexcept;
+
+/// Test/observability counters proving ksk4 and ktgsm paths activated.
+uint64_t metal_df2_large_m_opt_ksk4_dispatches() noexcept;
+uint64_t metal_df2_large_m_opt_ktgsm_dispatches() noexcept;
+void metal_df2_large_m_opt_reset_stats() noexcept;
 
 }  // namespace strata::poly

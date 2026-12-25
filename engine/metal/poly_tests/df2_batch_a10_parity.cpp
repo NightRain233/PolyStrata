@@ -53,7 +53,9 @@ struct ResetOverrides {
         p::metal_df2_attn_1pass_set_override(-1);
         p::metal_df2_ring_cow_set_override(-1);
         p::metal_df2_large_m_set_override(-1);
+        p::metal_df2_large_m_opt_set_override(-1);
         p::metal_df2_large_m_tile_set_override(0);
+        md::set_mm_backend_for_test(-1);
         md::set_hw_topo_override_for_test(nullptr);
         md::df2_a10_set_override(-1);
         md::df2_splitk_set_override(-1);
@@ -146,6 +148,11 @@ int test_policy_and_guards(g::Stream s, bool is_a10_m4) {
     if (!std::getenv("STRATA_METAL_DF2_RING_COW")) {
         expect(!p::metal_df2_ring_cow_enabled(), "DF2_RING_COW must default OFF");
     }
+    if (!std::getenv("STRATA_METAL_DF2_LARGE_M_OPT")) {
+        expect(!p::metal_df2_large_m_opt_enabled(), "DF2_LARGE_M_OPT must default OFF");
+        expect(p::metal_df2_large_m_opt_scratch_allocated_bytes() == 0,
+               "DF2_LARGE_M_OPT default OFF must allocate 0 scratch bytes");
+    }
 
     // Adaptive chunk selection boundaries
     expect(p::metal_df2_attn_adapt_chunks(1) == 33, "adapt_chunks(1) == 33");
@@ -162,16 +169,21 @@ int test_policy_and_guards(g::Stream s, bool is_a10_m4) {
     p::metal_df2_attn_1pass_set_override(1);
     p::metal_df2_ring_cow_set_override(1);
     p::metal_df2_large_m_set_override(1);
+    p::metal_df2_large_m_opt_set_override(1);
     g::metal::set_optimize(false);
     expect(!p::metal_df2_batch_a10_mpp_enabled(), "optimize=false must disable DF2_BATCH_A10_MPP");
     expect(!p::metal_df2_batch_m32_nosk_enabled(), "optimize=false must disable m32_nosk");
     expect(!p::metal_df2_attn_1pass_enabled(), "optimize=false must disable DF2_ATTN_1PASS");
     expect(!p::metal_df2_ring_cow_enabled(), "optimize=false must disable DF2_RING_COW");
     expect(!p::metal_df2_large_m_enabled(), "optimize=false must disable DF2_LARGE_M");
+    expect(!p::metal_df2_large_m_opt_enabled(), "optimize=false must disable DF2_LARGE_M_OPT");
+    expect(p::metal_df2_large_m_opt_scratch_allocated_bytes() == 0,
+           "optimize=false must keep DF2_LARGE_M_OPT scratch at 0 B");
     g::metal::set_optimize(true);
     p::metal_df2_attn_1pass_set_override(-1);
     p::metal_df2_ring_cow_set_override(-1);
     p::metal_df2_large_m_set_override(-1);
+    p::metal_df2_large_m_opt_set_override(-1);
 
     // Non-Apple10 fail-closed check via hw_topo override (even with override=1)
     {
@@ -188,24 +200,54 @@ int test_policy_and_guards(g::Stream s, bool is_a10_m4) {
         p::metal_df2_ring_cow_set_override(-1);
     }
 
-    // RAM-tier gate check: < 96 GiB Apple10 and Apple9 must fail closed on DF2_LARGE_M even with override=1
+    // RAM-tier, parent-flag, and backend gate check for DF2_LARGE_M and DF2_LARGE_M_OPT
     {
         md::MetalHwTopo fake64 = md::hw_topo();
         fake64.is_apple10 = true;
         fake64.host_ram_bytes = uint64_t(64) << 30;
         md::set_hw_topo_override_for_test(&fake64);
         p::metal_df2_large_m_set_override(1);
+        p::metal_df2_large_m_opt_set_override(1);
         expect(!p::metal_df2_large_m_enabled(), "64 GiB Apple10 must fail closed on DF2_LARGE_M=1");
+        expect(!p::metal_df2_large_m_opt_ready(), "64 GiB Apple10 must fail closed on large_m_opt_ready()");
+        expect(!p::metal_df2_large_m_opt_enabled(), "64 GiB Apple10 must fail closed on DF2_LARGE_M_OPT=1");
 
         md::MetalHwTopo fake_a9 = md::hw_topo();
         fake_a9.is_apple10 = false;
         fake_a9.host_ram_bytes = uint64_t(256) << 30;
         md::set_hw_topo_override_for_test(&fake_a9);
         p::metal_df2_large_m_set_override(1);
+        p::metal_df2_large_m_opt_set_override(1);
         expect(!p::metal_df2_large_m_enabled(), "Apple9 must fail closed on DF2_LARGE_M=1");
+        expect(!p::metal_df2_large_m_opt_ready(), "Apple9 must fail closed on large_m_opt_ready()");
+        expect(!p::metal_df2_large_m_opt_enabled(), "Apple9 must fail closed on DF2_LARGE_M_OPT=1");
 
         md::set_hw_topo_override_for_test(nullptr);
+
+        // Non-Metal4Mpp backend must block DF2_LARGE_M_OPT=1 with 0 bytes scratch
+        md::set_mm_backend_for_test(1);
+        expect(!p::metal_df2_large_m_opt_ready(), "Metal3Simdgroup must fail closed on large_m_opt_ready()");
+        expect(!p::metal_df2_large_m_opt_enabled(), "Metal3Simdgroup must fail closed on DF2_LARGE_M_OPT=1");
+        md::set_mm_backend_for_test(0);
+        expect(!p::metal_df2_large_m_opt_enabled(), "MmBackend::None must fail closed on DF2_LARGE_M_OPT=1");
+        md::set_mm_backend_for_test(-1);
+
+        // LARGE_M=0 must block OPT=1
+        p::metal_df2_large_m_set_override(0);
+        p::metal_df2_large_m_opt_set_override(1);
+        expect(!p::metal_df2_large_m_opt_enabled(), "LARGE_M=0 must block DF2_LARGE_M_OPT=1");
+
+        // Invalid override=2 and explicit override=0 must stay disabled
+        p::metal_df2_large_m_set_override(1);
+        p::metal_df2_large_m_opt_set_override(2);
+        expect(!p::metal_df2_large_m_opt_enabled(), "DF2_LARGE_M_OPT invalid override=2 -> disabled");
+        p::metal_df2_large_m_opt_set_override(0);
+        expect(!p::metal_df2_large_m_opt_enabled(), "DF2_LARGE_M_OPT override=0 -> disabled");
+        expect(p::metal_df2_large_m_opt_scratch_allocated_bytes() == 0,
+               "DF2_LARGE_M_OPT disabled/blocked gates must allocate 0 scratch bytes");
+
         p::metal_df2_large_m_set_override(-1);
+        p::metal_df2_large_m_opt_set_override(-1);
     }
 
     // Prepare minimal valid GPU buffers so guard tests never dereference bogus pointers
@@ -2304,6 +2346,377 @@ int test_large_m_gemm_parity(g::Stream s, std::mt19937& rng) {
 }
 
 // ============================================================================
+// Test 4C: Opt-in Large-M ksk4 / ktgsm Specialization Parity & ICB Replay
+// (STRATA_METAL_DF2_LARGE_M_OPT=1, requires Apple10 Metal 4 >= 96 GiB RAM)
+// ============================================================================
+
+int test_large_m_opt_ksk4_ktgsm_parity(g::Stream s, std::mt19937& rng) {
+    if (md::hw_topo().host_ram_bytes < (uint64_t(96) << 30)) {
+        std::printf("[SKIP] test_large_m_opt_ksk4_ktgsm_parity requires >= 96 GiB host RAM\n");
+        return 0;
+    }
+    int bad = 0;
+    ResetOverrides guard;
+    p::metal_df2_large_m_set_override(1);
+    p::metal_df2_large_m_opt_set_override(1);
+    p::metal_df2_large_m_tile_set_override(0);
+    p::metal_df2_large_m_opt_reset_stats();
+
+    if (!p::metal_df2_large_m_opt_ready() || !p::metal_df2_large_m_opt_enabled()) {
+        std::printf("FAIL large_m_opt: ready=%d enabled=%d (compile or max_threads check failed)\n",
+                    int(p::metal_df2_large_m_opt_ready()), int(p::metal_df2_large_m_opt_enabled()));
+        return 1;
+    }
+    if (p::metal_df2_large_m_opt_scratch_allocated_bytes() != 0) {
+        std::printf("FAIL large_m_opt: expected 0 B scratch before first ksk4 call, got %zu\n",
+                    p::metal_df2_large_m_opt_scratch_allocated_bytes());
+        ++bad;
+    }
+
+    std::uniform_int_distribution<int> cdist(-127, 127);
+    std::uniform_real_distribution<float> sdist(0.001f, 0.005f);
+    constexpr int kGuardFloats = 16;
+    constexpr float kGuardVal = 54321.125f;
+
+    auto make_weights = [&](int n_in, const std::vector<int>& n_outs,
+                            std::vector<std::unique_ptr<Buffer>>& d_wq,
+                            std::vector<std::unique_ptr<Buffer>>& d_wd,
+                            std::vector<std::unique_ptr<Buffer>>& d_wi8,
+                            std::vector<std::unique_ptr<Buffer>>& d_ws,
+                            const void* wi8_p[3], const void* ws_p[3]) -> bool {
+        const int n_mats = int(n_outs.size());
+        const int nb = n_in >> 5;
+        for (int j = 0; j < n_mats; ++j) {
+            const int no = n_outs[size_t(j)];
+            std::vector<int8_t> h_wq(size_t(no) * size_t(n_in));
+            std::vector<uint16_t> h_wd(size_t(no) * size_t(nb));
+            for (auto& c : h_wq) c = int8_t(cdist(rng));
+            for (auto& d : h_wd) d = ggml_fp32_to_fp16(sdist(rng));
+            d_wq.push_back(std::make_unique<Buffer>(h_wq.size()));
+            d_wq.back()->put(h_wq.data(), h_wq.size());
+            d_wd.push_back(std::make_unique<Buffer>(h_wd.size() * sizeof(uint16_t)));
+            d_wd.back()->put(h_wd.data(), h_wd.size() * sizeof(uint16_t));
+            d_wi8.push_back(std::make_unique<Buffer>(size_t(no) * size_t(n_in)));
+            d_ws.push_back(std::make_unique<Buffer>(size_t(no) * sizeof(float)));
+            wi8_p[j] = d_wi8.back()->ptr;
+            ws_p[j] = d_ws.back()->ptr;
+            if (!p::metal_df2_q8_to_i8_row(d_wq.back()->ptr, d_wd.back()->ptr,
+                                           d_wi8.back()->ptr, d_ws.back()->as<float>(),
+                                           no, n_in, s)) {
+                return false;
+            }
+        }
+        ck(g::stream_synchronize(s));
+        return true;
+    };
+
+    // 1) Cold capture safety: un-warmed ksk4 inside Metal ICB capture must NOT allocate scratch.
+    {
+        std::vector<std::unique_ptr<Buffer>> d_wq, d_wd, d_wi8, d_ws;
+        const void *wi8_p[3]{}, *ws_p[3]{};
+        const std::vector<int> nos = {256};
+        if (!make_weights(2048, nos, d_wq, d_wd, d_wi8, d_ws, wi8_p, ws_p)) {
+            std::printf("FAIL large_m_opt cold_capture: q8_to_i8_row failed\n");
+            return bad + 1;
+        }
+        constexpr int ncols = 64;
+        Buffer d_xh(size_t(ncols) * 2048u * sizeof(uint16_t));
+        Buffer d_xi8(size_t(ncols) * 2048u);
+        Buffer d_xs(size_t(ncols) * sizeof(float));
+        Buffer d_y(size_t(ncols) * 256u * sizeof(float));
+        float* yp[1] = {d_y.as<float>()};
+        int no1[1] = {256};
+        const uint64_t ksk_pre = p::metal_df2_large_m_opt_ksk4_dispatches();
+        g::Graph gr = nullptr;
+        ck(g::begin_capture(s));
+        const bool ok_cap = p::metal_df2_large_m_gemm_i8(wi8_p, ws_p, d_xh.ptr, d_xi8.ptr, d_xs.as<float>(),
+                                                         yp, no1, 1, 2048, ncols, s);
+        ck(g::end_capture(s, &gr));
+        if (gr) ck(g::graph_destroy(gr));
+        if (!ok_cap || p::metal_df2_large_m_opt_scratch_allocated_bytes() != 0 ||
+            p::metal_df2_large_m_opt_ksk4_dispatches() != ksk_pre) {
+            std::printf("FAIL large_m_opt cold_capture: ok=%d scratch=%zu ksk4=%llu->%llu\n",
+                        int(ok_cap), p::metal_df2_large_m_opt_scratch_allocated_bytes(),
+                        static_cast<unsigned long long>(ksk_pre),
+                        static_cast<unsigned long long>(p::metal_df2_large_m_opt_ksk4_dispatches()));
+            ++bad;
+        }
+    }
+
+    // 2) All 7 DF-1 shapes x ncols {64, 96, 128, 129, 256} + tail n_outs % 4 == 0 (non-multiple of 32/64)
+    struct Shape {
+        const char* tag;
+        int n_in;
+        std::vector<int> n_outs;
+        std::vector<int> m_list;
+    };
+    const std::vector<Shape> shapes = {
+        {"attn_conv",      2048, {1024},           {64, 96, 128, 129, 256}},
+        {"mlp_conv",       2048, {1024},           {64, 96, 128, 129, 256}},
+        {"qkv",            2048, {2048, 512, 512}, {64, 96, 128, 129, 256}},
+        {"o",              2048, {2048},           {64, 96, 128, 129, 256}},
+        {"gu",             2048, {4096, 4096},     {64, 96, 128, 129, 256}},
+        {"dn",             4096, {2048},           {64, 96, 128, 129, 256}},
+        {"sel",            2048, {256},            {64, 96, 128, 129, 256}},
+        {"tail4_ksk4",     2048, {100, 252, 508},  {64, 129, 256}},
+        {"tail4_edge_ksk", 2048, {1000, 1004},     {128}},
+        {"tail4_ktgsm",    2048, {1000, 1068},     {128}},
+    };
+
+    float worst_abs = 0.0f;
+    double min_cos = 1.0;
+    int total_checks = 0;
+
+    for (const auto& sh : shapes) {
+        const int n_mats = int(sh.n_outs.size());
+        std::vector<std::unique_ptr<Buffer>> d_wq, d_wd, d_wi8, d_ws;
+        const void *wi8_p[3]{}, *ws_p[3]{};
+        if (!make_weights(sh.n_in, sh.n_outs, d_wq, d_wd, d_wi8, d_ws, wi8_p, ws_p)) {
+            std::printf("FAIL large_m_opt %s: q8_to_i8_row failed\n", sh.tag);
+            return bad + 1;
+        }
+        uint64_t tiles_64 = 0;
+        for (int no : sh.n_outs) tiles_64 += uint64_t((no + 63) / 64);
+
+        for (int ncols : sh.m_list) {
+            auto h_xh = f32_to_f16_vec(rand_f32(size_t(ncols) * size_t(sh.n_in), rng, -0.5f, 0.5f));
+            Buffer d_xh(h_xh.size() * sizeof(uint16_t));
+            d_xh.put(h_xh.data(), h_xh.size() * sizeof(uint16_t));
+            Buffer d_xi8(size_t(ncols) * size_t(sh.n_in));
+            Buffer d_xs(size_t(ncols) * sizeof(float));
+
+            std::vector<std::unique_ptr<Buffer>> d_yref, d_ygot;
+            float *yref_p[3]{}, *ygot_p[3]{};
+            for (int j = 0; j < n_mats; ++j) {
+                const size_t n_el = size_t(ncols) * size_t(sh.n_outs[size_t(j)]);
+                d_yref.push_back(std::make_unique<Buffer>(n_el * sizeof(float)));
+                d_ygot.push_back(std::make_unique<Buffer>((n_el + kGuardFloats) * sizeof(float)));
+                yref_p[j] = d_yref.back()->as<float>();
+                ygot_p[j] = d_ygot.back()->as<float>();
+                std::vector<float> init(n_el + kGuardFloats, NAN);
+                for (int gi = 0; gi < kGuardFloats; ++gi) init[n_el + size_t(gi)] = kGuardVal;
+                d_ygot.back()->put(init.data(), init.size() * sizeof(float));
+                ck(g::memset_device(d_yref.back()->ptr, 0xFF, n_el * sizeof(float)));
+            }
+
+            p::metal_df2_large_m_opt_set_override(0);
+            if (!p::metal_df2_large_m_gemm_i8(wi8_p, ws_p, d_xh.ptr, d_xi8.ptr, d_xs.as<float>(),
+                                              yref_p, sh.n_outs.data(), n_mats, sh.n_in, ncols, s)) {
+                std::printf("FAIL large_m_opt %s(M=%d): stock dispatch false\n", sh.tag, ncols);
+                ++bad;
+                continue;
+            }
+            const uint64_t ksk_pre = p::metal_df2_large_m_opt_ksk4_dispatches();
+            const uint64_t ktg_pre = p::metal_df2_large_m_opt_ktgsm_dispatches();
+            p::metal_df2_large_m_opt_set_override(1);
+            if (!p::metal_df2_large_m_gemm_i8(wi8_p, ws_p, d_xh.ptr, d_xi8.ptr, d_xs.as<float>(),
+                                              ygot_p, sh.n_outs.data(), n_mats, sh.n_in, ncols, s)) {
+                std::printf("FAIL large_m_opt %s(M=%d): opt dispatch false\n", sh.tag, ncols);
+                ++bad;
+                continue;
+            }
+            ck(g::stream_synchronize(s));
+
+            const uint64_t tgs_64_64 = tiles_64 * uint64_t((ncols + 63) / 64);
+            const uint64_t dksk = p::metal_df2_large_m_opt_ksk4_dispatches() - ksk_pre;
+            const uint64_t dktg = p::metal_df2_large_m_opt_ktgsm_dispatches() - ktg_pre;
+            const bool expect_ksk = (tgs_64_64 <= 64ULL);
+            if (dksk != (expect_ksk ? 1ULL : 0ULL) || dktg != (expect_ksk ? 0ULL : 1ULL)) {
+                std::printf("FAIL large_m_opt %s(M=%d,tgs=%llu): wrong path dksk=%llu dktg=%llu (expect_ksk=%d)\n",
+                            sh.tag, ncols, static_cast<unsigned long long>(tgs_64_64),
+                            static_cast<unsigned long long>(dksk),
+                            static_cast<unsigned long long>(dktg), int(expect_ksk));
+                ++bad;
+            }
+
+            for (int j = 0; j < n_mats; ++j) {
+                const size_t n_el = size_t(ncols) * size_t(sh.n_outs[size_t(j)]);
+                auto got = d_ygot[size_t(j)]->read<float>(n_el + kGuardFloats);
+                auto ref = d_yref[size_t(j)]->read<float>(n_el);
+                int oob = 0;
+                for (int gi = 0; gi < kGuardFloats; ++gi) {
+                    if (got[n_el + size_t(gi)] != kGuardVal) ++oob;
+                }
+                if (oob > 0) {
+                    std::printf("FAIL large_m_opt %s(M=%d,mat=%d): %d OOB guard writes\n",
+                                sh.tag, ncols, j, oob);
+                    bad += oob;
+                }
+                int nonfin = 0;
+                float max_abs = 0.0f;
+                double dot = 0.0, ng = 0.0, nr = 0.0;
+                for (size_t i = 0; i < n_el; ++i) {
+                    if (!std::isfinite(got[i]) || !std::isfinite(ref[i])) { ++nonfin; continue; }
+                    max_abs = std::max(max_abs, std::fabs(got[i] - ref[i]));
+                    dot += double(got[i]) * double(ref[i]);
+                    ng += double(got[i]) * double(got[i]);
+                    nr += double(ref[i]) * double(ref[i]);
+                }
+                const double cos_sim = (ng > 0.0 && nr > 0.0) ? (dot / std::sqrt(ng * nr)) : 1.0;
+                worst_abs = std::max(worst_abs, max_abs);
+                min_cos = std::min(min_cos, cos_sim);
+                ++total_checks;
+                if (nonfin > 0 || max_abs > 1e-5f || cos_sim < 0.999999) {
+                    std::printf("FAIL large_m_opt %s(M=%d,mat=%d): nonfin=%d max_abs=%.4e cos=%.7f\n",
+                                sh.tag, ncols, j, nonfin, max_abs, cos_sim);
+                    ++bad;
+                }
+            }
+        }
+    }
+
+    if (p::metal_df2_large_m_opt_ksk4_dispatches() == 0 ||
+        p::metal_df2_large_m_opt_ktgsm_dispatches() == 0) {
+        std::printf("FAIL large_m_opt: expected both ksk4 and ktgsm dispatches > 0 (ksk4=%llu ktgsm=%llu)\n",
+                    static_cast<unsigned long long>(p::metal_df2_large_m_opt_ksk4_dispatches()),
+                    static_cast<unsigned long long>(p::metal_df2_large_m_opt_ktgsm_dispatches()));
+        ++bad;
+    }
+
+    // 3) Fallback guards: ineligible shapes/alignments/tile overrides must NOT enter ksk4/ktgsm
+    {
+        std::vector<std::unique_ptr<Buffer>> d_wq, d_wd, d_wi8, d_ws;
+        const void *wi8_p[3]{}, *ws_p[3]{};
+        const std::vector<int> nos_odd = {515, 257, 131};
+        if (!make_weights(2048, nos_odd, d_wq, d_wd, d_wi8, d_ws, wi8_p, ws_p)) return bad + 1;
+        constexpr int ncols = 128;
+        Buffer d_xh(size_t(ncols) * 2048u * sizeof(uint16_t));
+        Buffer d_xi8(size_t(ncols) * 2048u);
+        Buffer d_xs(size_t(ncols) * sizeof(float));
+        Buffer d_y0(size_t(ncols) * 515u * sizeof(float));
+        Buffer d_y1(size_t(ncols) * 257u * sizeof(float));
+        Buffer d_y2(size_t(ncols) * 131u * sizeof(float));
+        float* yp[3] = {d_y0.as<float>(), d_y1.as<float>(), d_y2.as<float>()};
+        const uint64_t ksk_pre = p::metal_df2_large_m_opt_ksk4_dispatches();
+        const uint64_t ktg_pre = p::metal_df2_large_m_opt_ktgsm_dispatches();
+
+        p::metal_df2_large_m_opt_set_override(1);
+        p::metal_df2_large_m_tile_set_override(0);
+        if (!p::metal_df2_large_m_gemm_i8(wi8_p, ws_p, d_xh.ptr, d_xi8.ptr, d_xs.as<float>(),
+                                          yp, nos_odd.data(), 3, 2048, ncols, s)) ++bad;
+
+        int no_ni1024[1] = {256};
+        Buffer d_y1024(size_t(ncols) * 256u * sizeof(float));
+        float* y1024_p[1] = {d_y1024.as<float>()};
+        if (!p::metal_df2_large_m_gemm_i8(wi8_p, ws_p, d_xh.ptr, d_xi8.ptr, d_xs.as<float>(),
+                                          y1024_p, no_ni1024, 1, 1024, ncols, s)) ++bad;
+
+        int no256[1] = {256};
+        Buffer d_ymis((size_t(ncols) * 256u + 4u) * sizeof(float));
+        float* ymis_p[1] = {d_ymis.as<float>() + 1};  // +4B misaligned
+        if (!p::metal_df2_large_m_gemm_i8(wi8_p, ws_p, d_xh.ptr, d_xi8.ptr, d_xs.as<float>(),
+                                          ymis_p, no256, 1, 2048, ncols, s)) ++bad;
+
+        float* y256_p[1] = {d_ymis.as<float>()};
+        p::metal_df2_large_m_tile_set_override(1);
+        if (!p::metal_df2_large_m_gemm_i8(wi8_p, ws_p, d_xh.ptr, d_xi8.ptr, d_xs.as<float>(),
+                                          y256_p, no256, 1, 2048, ncols, s)) ++bad;
+        p::metal_df2_large_m_tile_set_override(0);
+        ck(g::stream_synchronize(s));
+
+        if (p::metal_df2_large_m_opt_ksk4_dispatches() != ksk_pre ||
+            p::metal_df2_large_m_opt_ktgsm_dispatches() != ktg_pre) {
+            std::printf("FAIL large_m_opt fallback guards unexpectedly hit opt path\n");
+            ++bad;
+        }
+    }
+
+    // 4) ICB graph capture & 3x mutated replay on both ksk4 (o) and ktgsm (gu, qkv) at ncols=128
+    const std::vector<Shape> icb_shapes = {
+        {"icb_ksk4_o",    2048, {2048},           {128}},
+        {"icb_ktgsm_gu",  2048, {4096, 4096},     {128}},
+        {"icb_ktgsm_qkv", 2048, {2048, 512, 512}, {128}},
+    };
+    for (const auto& sh : icb_shapes) {
+        const int n_mats = int(sh.n_outs.size());
+        const int ncols = sh.m_list[0];
+        std::vector<std::unique_ptr<Buffer>> d_wq, d_wd, d_wi8, d_ws, d_ygot, d_yref;
+        const void *wi8_p[3]{}, *ws_p[3]{};
+        float *ygot_p[3]{}, *yref_p[3]{};
+        if (!make_weights(sh.n_in, sh.n_outs, d_wq, d_wd, d_wi8, d_ws, wi8_p, ws_p)) return bad + 1;
+        for (int j = 0; j < n_mats; ++j) {
+            const size_t n_el = size_t(ncols) * size_t(sh.n_outs[size_t(j)]);
+            d_ygot.push_back(std::make_unique<Buffer>((n_el + kGuardFloats) * sizeof(float)));
+            d_yref.push_back(std::make_unique<Buffer>(n_el * sizeof(float)));
+            ygot_p[j] = d_ygot.back()->as<float>();
+            yref_p[j] = d_yref.back()->as<float>();
+        }
+        Buffer d_xh(size_t(ncols) * size_t(sh.n_in) * sizeof(uint16_t));
+        Buffer d_xi8(size_t(ncols) * size_t(sh.n_in));
+        Buffer d_xs(size_t(ncols) * sizeof(float));
+
+        p::metal_df2_large_m_opt_set_override(1);
+        p::metal_df2_large_m_tile_set_override(0);
+        const uint64_t ksk_pre = p::metal_df2_large_m_opt_ksk4_dispatches();
+        const uint64_t ktg_pre = p::metal_df2_large_m_opt_ktgsm_dispatches();
+        g::Graph graph = nullptr;
+        g::GraphExec exec = nullptr;
+        ck(g::begin_capture(s));
+        const bool cap_ok = p::metal_df2_large_m_gemm_i8(wi8_p, ws_p, d_xh.ptr, d_xi8.ptr, d_xs.as<float>(),
+                                                         ygot_p, sh.n_outs.data(), n_mats, sh.n_in, ncols, s);
+        ck(g::end_capture(s, &graph));
+        const bool is_ksk = (std::strcmp(sh.tag, "icb_ksk4_o") == 0);
+        if (!cap_ok ||
+            (p::metal_df2_large_m_opt_ksk4_dispatches() - ksk_pre) != (is_ksk ? 1ULL : 0ULL) ||
+            (p::metal_df2_large_m_opt_ktgsm_dispatches() - ktg_pre) != (is_ksk ? 0ULL : 1ULL)) {
+            if (graph) ck(g::graph_destroy(graph));
+            std::printf("FAIL %s: cap_ok=%d dksk=%llu dktg=%llu\n", sh.tag, int(cap_ok),
+                        static_cast<unsigned long long>(p::metal_df2_large_m_opt_ksk4_dispatches() - ksk_pre),
+                        static_cast<unsigned long long>(p::metal_df2_large_m_opt_ktgsm_dispatches() - ktg_pre));
+            ++bad;
+            continue;
+        }
+        ck(g::graph_instantiate(&exec, graph));
+        ck(g::graph_destroy(graph));
+
+        int icb_bad = 0;
+        for (int it = 0; it < 3; ++it) {
+            auto h_xh = f32_to_f16_vec(rand_f32(size_t(ncols) * size_t(sh.n_in), rng, -0.5f, 0.5f));
+            d_xh.put(h_xh.data(), h_xh.size() * sizeof(uint16_t));
+            for (int j = 0; j < n_mats; ++j) {
+                const size_t n_el = size_t(ncols) * size_t(sh.n_outs[size_t(j)]);
+                std::vector<float> init(n_el + kGuardFloats, NAN);
+                for (int gi = 0; gi < kGuardFloats; ++gi) init[n_el + size_t(gi)] = kGuardVal;
+                d_ygot[size_t(j)]->put(init.data(), init.size() * sizeof(float));
+                ck(g::memset_device(d_yref[size_t(j)]->ptr, 0xFF, n_el * sizeof(float)));
+            }
+            ck(g::graph_launch(exec, s));
+            const bool ref_ok = p::metal_df2_large_m_gemm_i8(wi8_p, ws_p, d_xh.ptr, d_xi8.ptr, d_xs.as<float>(),
+                                                             yref_p, sh.n_outs.data(), n_mats, sh.n_in, ncols, s);
+            if (!ref_ok) { ++icb_bad; break; }
+            ck(g::stream_synchronize(s));
+            for (int j = 0; j < n_mats; ++j) {
+                const size_t n_el = size_t(ncols) * size_t(sh.n_outs[size_t(j)]);
+                auto got = d_ygot[size_t(j)]->read<float>(n_el + kGuardFloats);
+                auto ref = d_yref[size_t(j)]->read<float>(n_el);
+                for (int gi = 0; gi < kGuardFloats; ++gi) {
+                    if (got[n_el + size_t(gi)] != kGuardVal) ++icb_bad;
+                }
+                for (size_t i = 0; i < n_el; ++i) {
+                    if (!std::isfinite(got[i]) || std::fabs(got[i] - ref[i]) > 1e-5f) {
+                        ++icb_bad;
+                        break;
+                    }
+                }
+            }
+        }
+        ck(g::graph_exec_destroy(exec));
+        if (icb_bad > 0) {
+            std::printf("FAIL %s: 3x mutated replay had %d errors\n", sh.tag, icb_bad);
+            bad += icb_bad;
+        }
+    }
+
+    std::printf("test_large_m_opt_ksk4_ktgsm_parity (%d checks, ksk4=%llu, ktgsm=%llu, scratch=%zu B): %s (worst_abs=%.4e min_cos=%.7f)\n",
+                total_checks,
+                static_cast<unsigned long long>(p::metal_df2_large_m_opt_ksk4_dispatches()),
+                static_cast<unsigned long long>(p::metal_df2_large_m_opt_ktgsm_dispatches()),
+                p::metal_df2_large_m_opt_scratch_allocated_bytes(),
+                bad ? "FAIL" : "OK", worst_abs, min_cos);
+    return bad;
+}
+
+// ============================================================================
 // Test 5: Synthetic DFlash2Drafter sync_runtime_mode() + BatchGraphKey Invalidation
 // (Runs on ALL Macs; exercises both MPP attention & M=32 sk=1 GEMM on Apple10)
 // ============================================================================
@@ -4019,6 +4432,11 @@ int main(int argc, char** argv) {
 
     int bad = 0;
     bad += test_policy_and_guards(s, is_a10_m4);
+    if (is_a10_m4) {
+        // Run before test_drafter_graph_invalidation so cold-capture (0 -> 0 B scratch)
+        // is verified even when STRATA_METAL_DF2_LARGE_M_OPT=1 is set in the environment.
+        bad += test_large_m_opt_ksk4_ktgsm_parity(s, rng);
+    }
     bad += test_drafter_graph_invalidation(rng);
 
     if (!is_a10_m4) {
