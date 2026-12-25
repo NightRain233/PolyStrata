@@ -507,7 +507,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 63;
+constexpr uint32_t kPolyEngineAbiRev = 64;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -1781,8 +1781,8 @@ protected:
     virtual bool reads_by_layer() const { return true; }
     /// Whether this architecture supports whole-layer token-aggregated streaming MoE prefill (--moe-agg).
     virtual bool supports_moe_agg() const { return false; }
-    /// Whether Q8_0 gated-residual up projections were repacked in-place to kTypeQ8Planes (excludes gr_norm_q8_fused).
-    virtual bool has_repacked_gr_up_planes() const noexcept { return false; }
+    /// Whether early alloc_caches() latched an auto-promoted FP16 QSA index pool that requires TC.
+    virtual bool latched_idx_pool_fp16_tc() const noexcept { return false; }
     /// Per-token scratch floats preserved from layer_head() to layer_tail() across Phase B (e.g. Qwen4 gr_inj_ffn_).
     virtual int agg_tail_state_floats() const { return 0; }
     virtual float* agg_tail_state_ptr() { return nullptr; }

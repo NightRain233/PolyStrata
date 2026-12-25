@@ -17932,9 +17932,10 @@ void Engine::load(const Options& o) {
                     topo, gpu_weight_bytes, static_cast<uint64_t>(early_free), reserve_bytes);
             }
         }
+        const bool is_multi_gpu = cuda_detail::is_cuda_multi_gpu(split_, opt_.expert_gpu);
         cuda_tier_guard.arm();
         cuda_detail::set_active_cuda_tier_defaults(
-            cuda_detail::cuda_tier_defaults_early(topo, split_, partial_cache_expected, autotune));
+            cuda_detail::cuda_tier_defaults_early(topo, is_multi_gpu, partial_cache_expected, autotune));
         demote_reclaim_ = resolve_demote_reclaim_enabled();
     }
 #endif
@@ -18807,7 +18808,7 @@ void Engine::load(const Options& o) {
         }
         cuda_detail::CudaTierContext ctx{};
         ctx.all_cached = all_cached();
-        ctx.split = split_;
+        ctx.split = cuda_detail::is_cuda_multi_gpu(split_, opt_.expert_gpu);
         ctx.dump = opt_.dump;
         ctx.kv_nvfp4 = (opt_.kv_format == KvFmt::kNvfp4);
         ctx.kv_block_cache = (opt_.kv_block_cache > 0 || kv_staged_);
@@ -18817,9 +18818,10 @@ void Engine::load(const Options& o) {
         ctx.free_vram_bytes = static_cast<uint64_t>(cur_free);
         const cuda_detail::CudaHwTopo& topo = cuda_detail::cuda_hw_topo(device_);
         const bool autotune = cuda_detail::cuda_autotune_enabled();
+        cuda_detail::CudaTierDefaults final_d = cuda_detail::cuda_tier_defaults(topo, ctx, autotune);
+        cuda_detail::reconcile_latched_idx_pool_fp16_tc(final_d, latched_idx_pool_fp16_tc());
         cuda_tier_guard.arm();
-        cuda_detail::set_active_cuda_tier_defaults(
-            cuda_detail::cuda_tier_defaults(topo, ctx, autotune));
+        cuda_detail::set_active_cuda_tier_defaults(final_d);
         demote_reclaim_ = resolve_demote_reclaim_enabled();
 #if !defined(STRATA_VMM_RELEASE_WITH_ADDRESSES)
         stage_lend_decode_ = resolve_stage_lend_decode_enabled();
@@ -22420,7 +22422,7 @@ DispatchSummary Engine::collect_dispatch_summary(int batch_slots) {
         }
         cuda_detail::CudaTierContext ctx{};
         ctx.all_cached = all_cached();
-        ctx.split = split_;
+        ctx.split = cuda_detail::is_cuda_multi_gpu(split_, opt_.expert_gpu);
         ctx.dump = opt_.dump;
         ctx.kv_nvfp4 = (opt_.kv_format == KvFmt::kNvfp4);
         ctx.kv_block_cache = (opt_.kv_block_cache > 0 || kv_staged_);
@@ -22966,6 +22968,14 @@ DispatchSummary Engine::collect_dispatch_summary(int batch_slots) {
             st.detail = "STRATA_POLY_IDX_POOL_FP16_TC=0";
             st.is_downgrade = true;
             ds.paths.push_back(std::move(st));
+        } else if (cuda_detail::cuda_idx_pool_fp16_excluded_by_kv_cow_env(tier_d)) {
+            DispatchPathState st{};
+            st.name = "cuda_idx_pool_fp16";
+            st.active = false;
+            st.reason = "excluded_by_kv_cow";
+            st.detail = "STRATA_POLY_CUDA_KV_COW=1";
+            st.is_downgrade = true;
+            ds.paths.push_back(std::move(st));
         }
         {
             DispatchPathState st{};
@@ -22978,23 +22988,6 @@ DispatchSummary Engine::collect_dispatch_summary(int batch_slots) {
                 st.is_downgrade = true;
             } else {
                 st.reason = "disabled_by_env";
-            }
-            ds.paths.push_back(std::move(st));
-        }
-        {
-            DispatchPathState st{};
-            st.name = "gr_norm_q8_fused";
-            if (!gr_norm_q8_fused_enabled()) {
-                st.reason = "disabled_by_env";
-            } else if (has_repacked_gr_up_planes()) {
-                st.reason = "excluded_by_gr_planes_mma";
-                st.detail = "w.up=q8_planes";
-                st.is_downgrade = true;
-            } else if (dense_tc_ != nullptr) {
-                st.active = true;
-                st.reason = "ok";
-            } else {
-                st.reason = "ineligible";
             }
             ds.paths.push_back(std::move(st));
         }

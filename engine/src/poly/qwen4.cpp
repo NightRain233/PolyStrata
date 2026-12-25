@@ -447,6 +447,15 @@ void Qwen4::begin_pass() {
 namespace {
 std::atomic<int> g_cuda_idx_pool_fp16_override{-1};
 
+int cuda_idx_pool_fp16_env_state() noexcept {
+    static const int env = []() noexcept {
+        const char* v = std::getenv("STRATA_POLY_IDX_POOL_FP16");
+        if (!v || !*v) return -1;
+        return v[0] == '1' ? 1 : 0;
+    }();
+    return env;
+}
+
 bool resolve_draft_graph_enabled() noexcept {
     const char* dv = std::getenv("STRATA_POLY_DRAFT_GRAPH");
     if (dv && *dv) return draft_graph_flag_on(dv);
@@ -461,21 +470,13 @@ bool resolve_draft_graph_enabled() noexcept {
 bool Qwen4::cuda_idx_pool_fp16_enabled() noexcept {
     const int ov = g_cuda_idx_pool_fp16_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const int env = []() noexcept {
-        const char* v = std::getenv("STRATA_POLY_IDX_POOL_FP16");
-        if (!v || !*v) return -1;
-        return v[0] == '1' ? 1 : 0;
-    }();
+    const int env = cuda_idx_pool_fp16_env_state();
     if (env >= 0) return env != 0;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
-    static const int tc_env = []() noexcept {
-        static constexpr const char* kTcEnv = "STRATA_POLY_IDX_POOL_FP16_TC";
-        const char* v = std::getenv(kTcEnv);
-        if (!v || !*v) return -1;
-        return (v[0] == '1' && v[1] == '\0') ? 1 : 0;
-    }();
-    if (tc_env == 0) return false;
-    return cuda_detail::active_cuda_tier_defaults().idx_pool_fp16;
+    // Dynamically check STRATA_POLY_IDX_POOL_FP16_TC and STRATA_POLY_CUDA_KV_COW (never static-cached)
+    // so explicit KV CoW (=1) or TC rollback (=0) suppresses auto-promoted FP16 idx_pool without stale caching.
+    return cuda_detail::resolve_cuda_idx_pool_fp16_auto_env(
+        cuda_detail::active_cuda_tier_defaults().idx_pool_fp16);
 #else
     return false;
 #endif
@@ -3575,15 +3576,37 @@ void Qwen4::upload_loop_adapter() {
 }
 
 void Qwen4::alloc_caches() {
-    // Latch QSA idx_pool precision once at allocation time so runtime code can never observe a layout
-    // mismatch between S.idx_pool (FP32) and S.idx_pool_f16 (FP16) if active tier defaults change later.
+    // Latch QSA idx_pool precision (and coupled FP16 TC eligibility) once at allocation time so runtime code
+    // can never observe a layout mismatch between S.idx_pool (FP32) and S.idx_pool_f16 (FP16) or drop onto
+    // the 5x slower SIMT FP16 scorer if active tier defaults change later (e.g. early=true -> final=baseline).
     if (idx_pool_fp16_latched_ < 0) {
 #if defined(STRATA_GPU_METAL)
         idx_pool_fp16_latched_ = (opt_.metal_optimize && metal_idx_pool_fp16_enabled()) ? 1 : 0;
+        idx_pool_fp16_tc_latched_ = 0;
 #elif !defined(STRATA_GPU_SYCL)
         idx_pool_fp16_latched_ = cuda_idx_pool_fp16_enabled() ? 1 : 0;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+#if defined(STRATA_POLY_HAS_KV_COW)
+        // Fail closed on auto idx_pool_fp16 whenever this Engine was opened with KV CoW enabled,
+        // even if a scoped env guard later unset STRATA_POLY_CUDA_KV_COW before alloc_caches().
+        if (kv_cow_env_on_ && g_cuda_idx_pool_fp16_override.load(std::memory_order_relaxed) < 0 &&
+            cuda_idx_pool_fp16_env_state() < 0) {
+            idx_pool_fp16_latched_ = 0;
+        }
+#endif
+        static constexpr const char* kTcEnv = "STRATA_POLY_IDX_POOL_FP16_TC";
+        idx_pool_fp16_tc_latched_ =
+            (idx_pool_fp16_latched_ == 1 &&
+             cuda_detail::resolve_cuda_idx_pool_fp16_tc_enabled(
+                 std::getenv(kTcEnv), cuda_detail::active_cuda_tier_defaults().idx_pool_fp16_tc))
+                ? 1
+                : 0;
+#else
+        idx_pool_fp16_tc_latched_ = 0;
+#endif
 #else
         idx_pool_fp16_latched_ = 0;
+        idx_pool_fp16_tc_latched_ = 0;
 #endif
     }
     const int ring = kv_ring_alloc();
@@ -9276,7 +9299,8 @@ void Qwen4::qsa_score_pool(const float* idx_q, const void* pool_base, float* sco
 #elif !defined(STRATA_GPU_SYCL)
     if (idx_pool_fp16()) {
         q4_qsa_score_f16(idx_q, static_cast<const uint16_t*>(pool_base), score, score_stride, max_blocks,
-                         idx_heads_, idx_dim_, idx_block, pos, rows, st_, at);
+                         idx_heads_, idx_dim_, idx_block, pos, rows, st_, at,
+                         idx_pool_fp16_tc_latched_ == 1);
         return;
     }
 #endif

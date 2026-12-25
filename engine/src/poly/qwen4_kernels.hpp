@@ -592,6 +592,8 @@ void q4_qsa_score_f16(const float* idx_q, const uint16_t* idx_pool_f16, float* s
                       int64_t pos, int rows, void* stream, const long long* at = nullptr
 #if defined(STRATA_GPU_METAL)
                       , const QsaKv2Seg* pfx = nullptr, bool uniform_committed = false
+#else
+                      , bool latched_tc = false
 #endif
                       );
 #if !defined(STRATA_GPU_METAL)

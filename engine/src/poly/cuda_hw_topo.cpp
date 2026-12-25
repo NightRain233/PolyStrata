@@ -261,8 +261,14 @@ void log_cuda_hw_topo(int device, const CudaTierContext& ctx) {
         };
         if (cuda_indirect_graph_excluded_by_kv_cow_env(d)) add_excl("cuda_indirect_graph(kv_cow=1)");
         if (cuda_step_r64_excluded_by_companions_env(d)) add_excl("cuda_step_r64(companion=0)");
-        if (cuda_idx_pool_fp16_excluded_by_tc_env(d)) add_excl("idx_pool_fp16(fp16_tc=0)");
-        if (cuda_gr_norm_q8_fused_excluded_by_gr_planes_mma_env(d)) add_excl("gr_norm_q8_fused(gr_planes_mma=1)");
+        const bool fp16_excl_tc = cuda_idx_pool_fp16_excluded_by_tc_env(d);
+        const bool fp16_excl_cow = cuda_idx_pool_fp16_excluded_by_kv_cow_env(d);
+        if (fp16_excl_tc) add_excl("idx_pool_fp16(fp16_tc=0)");
+        if (fp16_excl_cow) {
+            if (!excl.empty()) excl += ",";
+            excl += "idx_pool_fp16(kv_cow=1)";
+            if (!fp16_excl_tc) ++excl_count;
+        }
         const int eff_active = active_count > excl_count ? (active_count - excl_count) : 0;
         if (!excl.empty()) {
             std::fprintf(stderr,

@@ -52149,7 +52149,7 @@
    "last_date": null,
    "status": "rollback",
    "owner": "poly",
-   "note": "CUDA fused HC/GR RMSNorm -> direct q8_planes activation quantization and unmerged hc_*.down repack. Default ON on verified sm120-8g-wddm-32g (cuda_gr_planes_mma=false) under STRATA_CUDA_AUTOTUNE; held OFF on sm89-24g-linux-resident and sm120-96g-linux due to kTypeQ8Planes w.up repack incompatibility with STRATA_POLY_CUDA_GR_PLANES_MMA. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
+   "note": "CUDA fused HC/GR RMSNorm -> direct q8_planes activation quantization and unmerged hc_*.down repack. Default ON on verified sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -53323,7 +53323,7 @@
    "last_date": "2026-12-23",
    "status": "rollback",
    "owner": "poly",
-   "note": "FP16 QSA index pool storage on CUDA (auto-coupled with STRATA_POLY_IDX_POOL_FP16_TC; fails closed if TC is explicitly disabled). Default ON on verified sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
+   "note": "FP16 QSA index pool storage on CUDA (auto-coupled with STRATA_POLY_IDX_POOL_FP16_TC; auto-promotion yields to explicit STRATA_POLY_IDX_POOL_FP16_TC=0 and explicit STRATA_POLY_CUDA_KV_COW=1). Default ON on verified sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
