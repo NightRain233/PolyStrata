@@ -8886,8 +8886,13 @@ bool Engine::cuda_copy_seq_batch_enabled() noexcept {
 #if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL) || defined(STRATA_USE_HIP) || defined(__HIPCC__)
     return false;
 #else
-    static const bool on = parse_cuda_copy_seq_batch_env(std::getenv("STRATA_POLY_CUDA_COPY_SEQ_BATCH"));
-    return on;
+    const char* v = std::getenv("STRATA_POLY_CUDA_COPY_SEQ_BATCH");
+    if (v && *v) return parse_cuda_copy_seq_batch_env(v);
+#if !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+    return cuda_detail::active_cuda_tier_defaults().cuda_copy_seq_batch;
+#else
+    return false;
+#endif
 #endif
 }
 
@@ -10989,6 +10994,7 @@ void Engine::load_moe(int il, bool shared) {
             }
             const double orig_mib = (double) plan.orig_bf16_bytes / 1048576.0;
             const double q8_mib = (double) plan.total_q8_bytes / 1048576.0;
+            mtp_bf16_q8_applied_ = true;
             std::fprintf(stderr, "[strata] blk.%d MTP BF16->Q8_0: %d experts (%.1f -> %.1f MiB, %.1f ms)\n",
                          il, n_expert_, orig_mib, q8_mib, ms_since(t0));
         }
@@ -18821,9 +18827,11 @@ void Engine::load(const Options& o) {
         const cuda_detail::CudaHwTopo& topo = cuda_detail::cuda_hw_topo(cur_dev);
         const bool autotune = cuda_detail::cuda_autotune_enabled();
         bool partial_cache_expected = false;
+        bool has_expert_count = false;
         if (opt_.gpu_experts && topo.total_vram_bytes > 0) {
             const MetaValue* exp_cnt = meta_in(*gg_, "expert_count");
             if (exp_cnt && exp_cnt->u > 0) {
+                has_expert_count = true;
                 uint64_t gpu_weight_bytes = 0;
                 uint64_t moe_layers = 0;
                 const auto has_suffix = [](const std::string& s, const char* suf) -> bool {
@@ -18856,10 +18864,13 @@ void Engine::load(const Options& o) {
                     total_moe_experts);
             }
         }
+        const bool has_expert_cap = (expert_cap_ >= 0);
+        const bool allow_early_mtp_q8 = opt_.gpu_experts && !opt_.dump && !has_expert_cap && has_expert_count;
         const bool is_multi_gpu = cuda_detail::is_cuda_multi_gpu(split_, opt_.expert_gpu);
         cuda_tier_guard.arm(this, owns_cuda_tier_defaults_);
         cuda_detail::register_cuda_tier_owner(
-            this, cuda_detail::cuda_tier_defaults_early(topo, is_multi_gpu, partial_cache_expected, autotune));
+            this, cuda_detail::cuda_tier_defaults_early(topo, is_multi_gpu, partial_cache_expected, autotune,
+                                                        allow_early_mtp_q8));
         demote_reclaim_ = resolve_demote_reclaim_enabled();
     }
 #endif
@@ -19771,7 +19782,21 @@ void Engine::load(const Options& o) {
         bell_prearm_ = resolve_bell_prearm_enabled();
         ensure_gpu_topk_buffers();
         poly::cuda_bf16_tc_decode_warm();
+        if (poly_moe_fused_enabled() && poly_moe_hybrid_tc_enabled() && n_ff_exp_ > 0) {
+            poly_moe_hybrid_tc_prepare(kPolyMoeMaxGroupSlots, n_ff_exp_, st_);
+        }
         cuda_detail::log_cuda_hw_topo(device_, ctx, latched_idx_pool_fp16_tc());
+        if (mtp_bf16_q8_applied_ && !final_d.mtp_bf16_to_q8) {
+            const char* mtp_q8_env = std::getenv("STRATA_POLY_MTP_BF16_TO_Q8");
+            if (!(mtp_q8_env && *mtp_q8_env)) {
+                const char* profile = cuda_detail::cuda_tier_profile_name(topo, ctx, autotune);
+                std::fprintf(stderr,
+                             "strata-poly: warning: MTP draft BF16->Q8_0 conversion ran during early load, "
+                             "but final tier profile '%s' disables mtp_bf16_to_q8 "
+                             "(set STRATA_POLY_MTP_BF16_TO_Q8=0 to disable early conversion)\n",
+                             profile);
+            }
+        }
     }
 #endif
 #if !defined(STRATA_GPU_METAL)
@@ -23628,7 +23653,14 @@ DispatchSummary Engine::collect_dispatch_summary(int batch_slots) {
             st.reason = "unsupported_backend";
 #else
             const char* v = std::getenv("STRATA_POLY_CUDA_KV_COW");
-            if (v && std::strcmp(v, "1") == 0) {
+            const bool env_set = (v && *v);
+            const bool env_on = env_set && std::strcmp(v, "1") == 0;
+#if !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+            const bool tier_on = !env_set && cuda_detail::active_cuda_tier_defaults().cuda_kv_cow;
+#else
+            const bool tier_on = false;
+#endif
+            if (env_on || tier_on) {
                 st.reason = "ineligible";
                 st.is_downgrade = true;
             } else {
@@ -23878,17 +23910,9 @@ DispatchSummary Engine::collect_dispatch_summary(int batch_slots) {
         {
             DispatchPathState st{};
             st.name = "cuda_indirect_graph";
-            if (tier_d.cuda_indirect_graph && cuda_indirect_graph_env_state() < 0 && supports_kv_cow_prefix()) {
-                st.reason = "excluded_by_kv_cow";
-                st.detail = "STRATA_POLY_CUDA_KV_COW=1";
-                st.is_downgrade = true;
-            } else if (cuda_indirect_graph_enabled()) {
+            if (cuda_indirect_graph_enabled()) {
                 st.active = true;
                 st.reason = "ok";
-            } else if (cuda_detail::cuda_indirect_graph_excluded_by_kv_cow_env(tier_d)) {
-                st.reason = "excluded_by_kv_cow";
-                st.detail = "STRATA_POLY_CUDA_KV_COW=1";
-                st.is_downgrade = true;
             } else {
                 st.reason = "disabled_by_env";
             }

@@ -3738,7 +3738,7 @@ class StrataEngine:
     # never carried forward from a predecessor binary across restart().
     _RESTART_FRESH_INFO_KEYS = frozenset((
         "ephemeral_prefill", "ephemeral_transactional", "prefill_commit_end",
-        "all_cached", "think_budget", "probe_prefix",
+        "all_cached", "think_budget", "probe_prefix", "coalesce_warm_unread_auto",
     ))
 
     @staticmethod
@@ -5591,14 +5591,15 @@ class StrataEngine:
         return raw.strip().lower() in ("1", "true", "on", "yes")
 
     def _coalesce_warm_unread_enabled(self) -> bool:
-        """Opt-in STRATA_COALESCE_WARM_UNREAD toggle (default off; 1/true/on/yes enables when
-        batch>1 and co_read=1)."""
+        """STRATA_COALESCE_WARM_UNREAD toggle (default off unless the engine advertises
+        coalesce_warm_unread_auto=1; explicit 1/true/on/yes enables and 0/false/off/no disables
+        when batch>1 and co_read=1)."""
         info = self.info or {}
         if self.batch <= 1 or info.get("co_read") != 1:
             return False
         raw = os.environ.get("STRATA_COALESCE_WARM_UNREAD")
         if raw is None or raw.strip() == "":
-            return False
+            return info.get("coalesce_warm_unread_auto") in (1, "1", True)
         return raw.strip().lower() in ("1", "true", "on", "yes")
 
     def _valid_slot_held_locked(self, slot: int):

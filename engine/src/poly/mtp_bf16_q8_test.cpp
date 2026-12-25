@@ -88,6 +88,23 @@ void test_env_flag_parsing() {
     CHECK(mtp_bf16_to_q8_enabled());
     set_test_env(env_key, nullptr);
     CHECK(!mtp_bf16_to_q8_enabled());
+
+    // Active CUDA tier default interaction (baseline OFF, tier ON, explicit =0 override, non-CUDA always OFF).
+    cuda_detail::CudaTierDefaults d{};
+    d.mtp_bf16_to_q8 = true;
+    cuda_detail::set_active_cuda_tier_defaults(d);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    CHECK(mtp_bf16_to_q8_enabled());
+    set_test_env(env_key, "0");
+    CHECK(!mtp_bf16_to_q8_enabled());
+    set_test_env(env_key, nullptr);
+    cuda_detail::reset_active_cuda_tier_defaults();
+    CHECK(!mtp_bf16_to_q8_enabled());
+#else
+    CHECK(!mtp_bf16_to_q8_enabled());
+    cuda_detail::reset_active_cuda_tier_defaults();
+#endif
 }
 
 void test_bf16_to_f32() {
