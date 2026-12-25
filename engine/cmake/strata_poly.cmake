@@ -279,6 +279,10 @@ if(STRATA_BUILD_TESTS)
   add_executable(poly_basinkv_host_test src/poly/basinkv_host_test.cpp src/poly/basinkv.cpp)
   target_compile_definitions(poly_basinkv_host_test PRIVATE STRATA_BASINKV_HOST_ONLY=1)
   add_test(NAME poly_basinkv_host_test COMMAND poly_basinkv_host_test)
+  add_executable(poly_hip_coop_guard_test src/poly/hip_coop_guard_test.cpp)
+  target_include_directories(poly_hip_coop_guard_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                              ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+  add_test(NAME poly_hip_coop_guard_test COMMAND poly_hip_coop_guard_test)
   add_executable(poly_hk_chunked_mirror_test src/poly/hk_chunked_mirror_test.cpp)
   target_include_directories(poly_hk_chunked_mirror_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
   add_test(NAME poly_hk_chunked_mirror_test COMMAND poly_hk_chunked_mirror_test)
@@ -771,6 +775,16 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                            ${_strata_poly_driver}
                                            Threads::Threads)
   _strata_poly_attach_stack(strata-poly)
+  if(WIN32 AND STRATA_ENABLE_HIP)
+    # Match strata.exe (strata_gpu_engine.cmake): ROCm math DLLs live in <package>\rocm\bin, which may not be on
+    # PATH when strata-poly.exe is launched directly; delay-load them so main() can register <exe_dir>\rocm\bin
+    # with SetDllDirectoryW before first BLAS call.
+    target_link_libraries(strata-poly PRIVATE delayimp)
+    target_link_options(strata-poly PRIVATE
+      "LINKER:/DELAYLOAD:hipblas.dll"
+      "LINKER:/DELAYLOAD:libhipblaslt.dll"
+      "LINKER:/DELAYLOAD:rocblas.dll")
+  endif()
   # needs the model file, so it is run by hand: poly_expert_parity MODEL.gguf
   add_executable(poly_expert_parity src/poly/expert_parity.cpp src/poly/cpu_experts.cpp src/poly/kernels.cu)
   target_include_directories(poly_expert_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
