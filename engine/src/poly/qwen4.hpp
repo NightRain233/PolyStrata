@@ -244,6 +244,7 @@ protected:
     size_t recurrent_device_floats() const override;
     bool compact_gdn_state_bf16() const override { return gdn_state_bf16_; }
     void unpack_saved_state(uint8_t* raw_dst) const override;
+    void unpack_saved_state_to(const uint8_t* raw_src, uint8_t* raw_dst) const override;
     void pack_load_state(const uint8_t* raw_src, uint8_t* dev_dst) const override;
     bool snaps_spread() const override { return !full_snaps_; }
     bool bells() const override {
@@ -881,6 +882,9 @@ private:
     static int metal_mtp_chain_k() noexcept;
     static bool metal_df2_fuse_next_enabled() noexcept;
     void drop_qwen4_metal_graphs();
+#elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    static bool cuda_gdn_state_bf16_enabled() noexcept;
+    float* ensure_gdn_mma_f32_s();
 #endif
     static bool cuda_draft_graph_enabled() noexcept;
 #if defined(STRATA_GPU_METAL) || (!defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP))
@@ -919,6 +923,10 @@ private:
     size_t ple_extra_off_ = 0;
     size_t ple_logical_off_ = 0;
     bool gdn_state_bf16_ = false;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    float* d_gdn_mma_f32_s_ = nullptr;   ///< lazy reusable FP32 scratch [v_heads * s_dim * s_dim] for BF16 prefill bridge
+    size_t d_gdn_mma_f32_s_elems_ = 0;
+#endif
     GdnMmaControl gdn_mma_;
     int chunk_ = 1;
 
