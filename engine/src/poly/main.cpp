@@ -25,6 +25,7 @@
 #include "sampler.hpp"
 #include "think_budget.hpp"
 #include "guesses.hpp"
+#include "hip_coop_guard.hpp"
 #include "host_ram_guard_policy.hpp"
 #include "suffix_tree.hpp"
 #include "conv_disk_writer.hpp"
@@ -65,6 +66,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <sstream>
@@ -10793,6 +10795,27 @@ int main(int argc, char** argv) {
     std::set_terminate(on_terminate);
     install_poly_stop_signals();
     no_power_throttling();
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+    {
+        // Grow buffer for longPathAware installations (up to 32 KiB Windows NT path limit).
+        std::wstring exe(512, L'\0');
+        DWORD n = 0;
+        while (exe.size() <= 32768) {
+            n = GetModuleFileNameW(nullptr, exe.data(), (DWORD) exe.size());
+            if (n == 0 || n < exe.size()) break;
+            exe.resize(exe.size() * 2);
+        }
+        if (n > 0 && n < exe.size()) {
+            const std::wstring dir = strata::poly::resolve_win_rocm_bin_dir(std::wstring_view(exe.data(), n));
+            if (!dir.empty()) {
+                const DWORD attr = GetFileAttributesW(dir.c_str());
+                if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                    SetDllDirectoryW(dir.c_str());
+                }
+            }
+        }
+    }
+#endif
 #if defined(__aarch64__) || defined(_M_ARM64)
     // Enable ARM64 NEON multi-row dot kernels by default unless the caller explicitly sets STRATA_NEON_DOT_ROWS (e.g. =0).
 #ifdef _WIN32

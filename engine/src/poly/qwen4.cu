@@ -4,6 +4,7 @@
 // Pure CUDA/HIP C++ (no CUDA-only inline PTX) so CUDA and wave32 HIP build identically.
 #define STRATA_Q81_FASTMATH_DIV 1
 #include "bell.cuh"
+#include "hip_coop_guard.hpp"
 #include "moe_grouped.hpp"
 #include "qwen4_gr_planes_mma.hpp"
 #include "qwen4_kernels.hpp"
@@ -30,6 +31,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -9117,7 +9119,12 @@ void q4_split_2d(const float* in, float* out_a, float* out_b, int na, int nb, in
 }
 
 #if defined(STRATA_USE_HIP) || defined(__HIPCC__)
-static int q4_hip_cu_count() noexcept;
+struct Q4HipDeviceInfo {
+    int cus = 0;
+    int warp_size = 0;
+    char gcn_arch[256] = {};
+};
+static Q4HipDeviceInfo q4_hip_device_info() noexcept;
 #endif
 
 void q4_gdn_decode_fused(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
@@ -9145,35 +9152,34 @@ void q4_gdn_decode_fused(const float* qkv_gate, const float* beta_alpha, const f
     const unsigned sn_s = snap_state ? snaps : 0u;
 
 #if defined(STRATA_USE_HIP) || defined(__HIPCC__)
-    static const bool hip_gdn_1launch = []() {
-        const char* v = std::getenv("STRATA_POLY_HIP_GDN_1LAUNCH");
-        return !(v && v[0] == '0');
-    }();
-    if (hip_gdn_1launch && pair_cnt && rows >= 1 && rows <= 8 && !snap_past && !snap_state &&
-        sn_p == 0u && sn_s == 0u && v_heads == 2 * k_heads && k_heads <= 16 &&
-        q4_hip_is_wave32() && q4_hip_cu_count() >= (v_heads / 2)) {
-        const SeqStates no_s{};
-        if (rows == 1) {
-            if (out_xq)
-                q4_hip_gdn_decode_1launch_kernel<true, 0, 1><<<dim3((unsigned) v_heads, 1u), 256, 0, cs(stream)>>>(
-                    qkv_gate, beta_alpha, conv_w, past, dt, a, state, o_norm, no_s, no_s,
-                    out, (QB*) out_xq, pair_cnt, s_dim, v_heads, k_heads, 1, eps);
-            else
-                q4_hip_gdn_decode_1launch_kernel<false, 0, 1><<<dim3((unsigned) v_heads, 1u), 256, 0, cs(stream)>>>(
-                    qkv_gate, beta_alpha, conv_w, past, dt, a, state, o_norm, no_s, no_s,
-                    out, (QB*) nullptr, pair_cnt, s_dim, v_heads, k_heads, 1, eps);
-        } else {
-            if (out_xq)
-                q4_hip_gdn_decode_1launch_kernel<true, 0, 8><<<dim3((unsigned) v_heads, 1u), 256, 0, cs(stream)>>>(
-                    qkv_gate, beta_alpha, conv_w, past, dt, a, state, o_norm, no_s, no_s,
-                    out, (QB*) out_xq, pair_cnt, s_dim, v_heads, k_heads, rows, eps);
-            else
-                q4_hip_gdn_decode_1launch_kernel<false, 0, 8><<<dim3((unsigned) v_heads, 1u), 256, 0, cs(stream)>>>(
-                    qkv_gate, beta_alpha, conv_w, past, dt, a, state, o_norm, no_s, no_s,
-                    out, (QB*) nullptr, pair_cnt, s_dim, v_heads, k_heads, rows, eps);
+    static const int gdn_env = parse_hip_coop_env(std::getenv("STRATA_POLY_HIP_GDN_1LAUNCH"));
+    if (gdn_env != 0 && pair_cnt && rows >= 1 && rows <= 8 && !snap_past && !snap_state &&
+        sn_p == 0u && sn_s == 0u) {
+        const Q4HipDeviceInfo dev_info = q4_hip_device_info();
+        if (hip_gdn_1launch_c1_allowed(dev_info.cus, dev_info.warp_size, v_heads, k_heads, gdn_env)) {
+            const SeqStates no_s{};
+            if (rows == 1) {
+                if (out_xq)
+                    q4_hip_gdn_decode_1launch_kernel<true, 0, 1><<<dim3((unsigned) v_heads, 1u), 256, 0, cs(stream)>>>(
+                        qkv_gate, beta_alpha, conv_w, past, dt, a, state, o_norm, no_s, no_s,
+                        out, (QB*) out_xq, pair_cnt, s_dim, v_heads, k_heads, 1, eps);
+                else
+                    q4_hip_gdn_decode_1launch_kernel<false, 0, 1><<<dim3((unsigned) v_heads, 1u), 256, 0, cs(stream)>>>(
+                        qkv_gate, beta_alpha, conv_w, past, dt, a, state, o_norm, no_s, no_s,
+                        out, (QB*) nullptr, pair_cnt, s_dim, v_heads, k_heads, 1, eps);
+            } else {
+                if (out_xq)
+                    q4_hip_gdn_decode_1launch_kernel<true, 0, 8><<<dim3((unsigned) v_heads, 1u), 256, 0, cs(stream)>>>(
+                        qkv_gate, beta_alpha, conv_w, past, dt, a, state, o_norm, no_s, no_s,
+                        out, (QB*) out_xq, pair_cnt, s_dim, v_heads, k_heads, rows, eps);
+                else
+                    q4_hip_gdn_decode_1launch_kernel<false, 0, 8><<<dim3((unsigned) v_heads, 1u), 256, 0, cs(stream)>>>(
+                        qkv_gate, beta_alpha, conv_w, past, dt, a, state, o_norm, no_s, no_s,
+                        out, (QB*) nullptr, pair_cnt, s_dim, v_heads, k_heads, rows, eps);
+            }
+            launched("q4_hip_gdn_decode_1launch");
+            return;
         }
-        launched("q4_hip_gdn_decode_1launch");
-        return;
     }
 #endif
 
@@ -16109,30 +16115,51 @@ bool q4_hip_router_bf16_shgate_route(const void* w_gate, const void* w_sh, const
 //   Phase 4 (if QUANT): CTAs 0..63 quantize mixed[t, d] -> out_xq (Q8_1).
 //   Self-reset: 80th exiting CTA clears sync_st[0..3] = 0 via AGENT-scope ACQ_REL atomic.
 
-static int q4_hip_cu_count() noexcept {
-    static const int cus = []() {
-        int dev = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
-            (void) cudaGetLastError();
-            return 0;
+static Q4HipDeviceInfo q4_hip_device_info() noexcept {
+    constexpr int kMaxDevices = 16;
+    struct CacheSlot {
+        std::atomic<bool> ready{false};
+        Q4HipDeviceInfo info{};
+    };
+    static std::mutex mu;
+    static CacheSlot cache[kMaxDevices];
+
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
+        (void) cudaGetLastError();
+        return {};
+    }
+    if (dev < kMaxDevices && cache[dev].ready.load(std::memory_order_acquire)) {
+        return cache[dev].info;
+    }
+    cudaDeviceProp p{};
+    if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return {};
+    }
+    Q4HipDeviceInfo info{};
+    info.cus = p.multiProcessorCount;
+    info.warp_size = p.warpSize;
+    const std::size_t arch_cap = std::min(sizeof(info.gcn_arch) - 1, sizeof(p.gcnArchName));
+    std::size_t arch_len = 0;
+    while (arch_len < arch_cap && p.gcnArchName[arch_len] != '\0') ++arch_len;
+    if (arch_len > 0) std::memcpy(info.gcn_arch, p.gcnArchName, arch_len);
+    info.gcn_arch[arch_len] = '\0';
+    if (dev < kMaxDevices) {
+        std::lock_guard<std::mutex> lock(mu);
+        if (!cache[dev].ready.load(std::memory_order_relaxed)) {
+            cache[dev].info = info;
+            cache[dev].ready.store(true, std::memory_order_release);
         }
-        cudaDeviceProp p{};
-        if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) {
-            (void) cudaGetLastError();
-            return 0;
-        }
-        return (p.warpSize == 32) ? p.multiProcessorCount : 0;
-    }();
-    return cus;
+        return cache[dev].info;
+    }
+    return info;
 }
 
 bool q4_hip_hc_mix_fused_enabled() noexcept {
-    static const bool on = []() {
-        const char* v = std::getenv("STRATA_POLY_HIP_HC_FUSED");
-        if (v && v[0] == '0') return false;
-        return q4_hip_cu_count() >= 20;
-    }();
-    return on;
+    static const int env_mode = parse_hip_coop_env(std::getenv("STRATA_POLY_HIP_HC_FUSED"));
+    const Q4HipDeviceInfo info = q4_hip_device_info();
+    return hip_hc_mix_fused_allowed(info.cus, info.warp_size, info.gcn_arch, env_mode);
 }
 
 __device__ __forceinline__ void hip_hc_done(unsigned* cnt) {
