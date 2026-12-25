@@ -367,6 +367,25 @@ try:
 except ImportError:
     _FAST_STREAM_MOD = None
 
+try:
+    from .turn_precommit import (
+        PrecommitContext,
+        ServiceTurnPrecommitBackend,
+        TurnPrecommitConfig,
+        TurnPrecommitScheduler,
+        add_proactive_turn_precommit_arg,
+        parse_proactive_turn_precommit,
+    )
+except ImportError:
+    from turn_precommit import (
+        PrecommitContext,
+        ServiceTurnPrecommitBackend,
+        TurnPrecommitConfig,
+        TurnPrecommitScheduler,
+        add_proactive_turn_precommit_arg,
+        parse_proactive_turn_precommit,
+    )
+
 
 _RAW_SSE_BATCH = object()
 
@@ -3712,7 +3731,8 @@ class StrataEngine:
     # Process-local capability flags must come strictly from the restarted process's own INFO line,
     # never carried forward from a predecessor binary across restart().
     _RESTART_FRESH_INFO_KEYS = frozenset((
-        "ephemeral_prefill", "ephemeral_transactional", "all_cached", "think_budget", "probe_prefix",
+        "ephemeral_prefill", "ephemeral_transactional", "prefill_commit_end",
+        "all_cached", "think_budget", "probe_prefix",
     ))
 
     @staticmethod
@@ -7884,7 +7904,8 @@ class StrataEngine:
             return [dict(solo_live, slot=0)]
         return [{"slot": 0, "state": "idle", "held_tokens": 0}]
 
-    def generate(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False, ephemeral=False):
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False, ephemeral=False,
+                 commit_end=False):
         """Yields token ids, and None as a heartbeat every 10 s while the engine is quiet (reading a long prompt):
         the HTTP layer turns it into an SSE comment, which keeps clients' watchdogs calm and notices a client that
         has gone.  A consumer that stops early (or `cancel`) makes the engine STOP, so it does not run to max_new."""
@@ -7902,13 +7923,14 @@ class StrataEngine:
             with self._exclusive_control():
                 yield from self._generate_solo(ids, max_new, sampling, cancel,
                                                embeddings=embeddings, prefill_only=prefill_only,
-                                               ephemeral=ephemeral)
+                                               ephemeral=ephemeral, commit_end=commit_end)
             return
         yield from self._generate_solo(ids, max_new, sampling, cancel,
                                        embeddings=embeddings, prefill_only=prefill_only,
-                                       ephemeral=ephemeral)
+                                       ephemeral=ephemeral, commit_end=commit_end)
 
-    def _generate_solo(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False, ephemeral=False):
+    def _generate_solo(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False, ephemeral=False,
+                       commit_end=False):
         hy4 = getattr(self, "hy4_engine", False)
         split = getattr(self, "split_engine", False)
         raw_gspec = None if prefill_only else (sampling or {}).get(GRAMMAR_SPEC_KEY)
@@ -7954,7 +7976,7 @@ class StrataEngine:
             emitted = False
             sub = self._generate_solo_once(ids, max_new, sampling, cancel,
                                            embeddings=embeddings, prefill_only=prefill_only,
-                                           ephemeral=ephemeral)
+                                           ephemeral=ephemeral, commit_end=commit_end)
             try:
                 for item in sub:
                     if item is not None:
@@ -7991,7 +8013,8 @@ class StrataEngine:
             finally:
                 sub.close()
 
-    def _generate_solo_once(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False, ephemeral=False):
+    def _generate_solo_once(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False, ephemeral=False,
+                            commit_end=False):
         self.progress, self.progress_ms, self.reused = None, 0, 0
         self.prefill_tok_s_mean = None
         lines_q, wlock, stop_line = self.lines, getattr(self, "wlock", None), "STOP\n"
@@ -8031,7 +8054,12 @@ class StrataEngine:
                 if (ephemeral and (getattr(self, "info", None) or {}).get("ephemeral_prefill") in (1, True, "1"))
                 else ""
             )
-            self._send_gen("GEN", 0, " prefill=1" + eph_key + keys, ids, proc0=proc0, via_send=False)
+            commit_key = (
+                " commit_end=1"
+                if (commit_end and (getattr(self, "info", None) or {}).get("prefill_commit_end") in (1, True, "1"))
+                else ""
+            )
+            self._send_gen("GEN", 0, " prefill=1" + eph_key + commit_key + keys, ids, proc0=proc0, via_send=False)
         else:
             self._send_gen("GEN", int(max_new), keys, ids, embeddings=embeddings, proc0=proc0, via_send=False)   # (a bad id stays the request's own ValueError)
         done = False
@@ -8065,7 +8093,8 @@ class StrataEngine:
         silence_grace_used = 0.0
         last_silence_act = self._activity() if allow > 0 else None
         tracker = getattr(cancel, "_strata_progress", None)
-        solo_live = {
+        hide_solo_live = bool(prefill_only and commit_end)
+        solo_live = None if hide_solo_live else {
             "slot": 0, "request_id": getattr(cancel, "_strata_request_id", None),
             "state": "reading", "prefill_started": True,
             "prompt_tokens": len(ids), "prompt_total": len(ids),
@@ -8074,7 +8103,8 @@ class StrataEngine:
         }
         if cancel is not None:
             cancel._strata_send_clean_stop = send_stop
-        self._solo_live = solo_live
+        if not hide_solo_live:
+            self._solo_live = solo_live
         try:
             while True:
                 wait = 10.0
@@ -11256,6 +11286,9 @@ class Service:
         self.pin_preempt = threading.Event()              # set while interactive request is pending or running
         self._pin_lock = threading.Lock()
         self.real_requests_pending = 0
+        self._turn_precommit = TurnPrecommitScheduler(
+            ServiceTurnPrecommitBackend(self), TurnPrecommitConfig(enabled=False)
+        )
         self.models_root = ROOT                          # where the installation's run configs are (serve/models.py)
         # "memory_debug": true in the config (or $STRATA_MEMORY_DEBUG): a switch prints the free VRAM around it
         self.memory_debug = bool(os.environ.get("STRATA_MEMORY_DEBUG"))
@@ -11898,6 +11931,8 @@ class Service:
         again (SwitchFailed says so).  #37: the new model runs with its own run config's settings (model_settings());
         a config with a bad value is refused (ValueError) before anything is stopped."""
         cfg, settings, tok, template = self.model_config(target)
+        if hasattr(self, "_turn_precommit"):
+            self._turn_precommit.cancel_and_wait()
         if not self.fifo.acquire(timeout=self.switch_wait_s):
             raise ModelBusy("a request is still running; switch when it has finished")
         try:
@@ -12311,7 +12346,11 @@ class Service:
         with self.admission_changed:
             self.draining = True
             self.admission_changed.notify_all()
-            return self.admission_reserved
+            reserved = self.admission_reserved
+        sched = self.__dict__.get("_turn_precommit")
+        if sched is not None:
+            sched.on_request_start()
+        return reserved
 
     def wait_for_drain(self, timeout: float) -> int:
         """Wait for reserved inference calls; return the number still in flight."""
@@ -12357,6 +12396,9 @@ class Service:
                 os.lstat(path)                              # the engine opens it without following a link
             except OSError:
                 return error(404, f"no saved session named {filename}")
+        sched = self.__dict__.get("_turn_precommit")
+        if sched is not None:
+            sched.cancel_and_wait()
         self.last_request_at = time.time()                  # the idle unload counts this as activity
         with self.status_lock:
             self.status["queued"] += 1
@@ -12413,6 +12455,23 @@ class Service:
                 self.set_aliases(value)
             else:
                 setattr(self, key, value)
+
+    @property
+    def proactive_turn_precommit(self) -> bool:
+        sched = self.__dict__.get("_turn_precommit")
+        return bool(sched is not None and sched.enabled)
+
+    @proactive_turn_precommit.setter
+    def proactive_turn_precommit(self, value: bool) -> None:
+        sched = self.__dict__.get("_turn_precommit")
+        if sched is not None:
+            sched.set_enabled(bool(value))
+
+    def turn_precommit_stats(self) -> dict:
+        sched = self.__dict__.get("_turn_precommit")
+        if sched is None:
+            return {"enabled": False}
+        return sched.stats()
 
     def read_shared(self, config_path) -> None:
         """The settings shared with other apps (POST /settings), kept next to the model's run config as
@@ -13117,6 +13176,9 @@ class Service:
         An unloaded engine applies it when it loads.  -> {"status": ..., and the engine's figures}."""
         if not hasattr(self.engine, "vram") or (self.loaded() and not self._engine_has_vram_command()):
             raise ValueError("this engine cannot resize its VRAM use")
+        sched = self.__dict__.get("_turn_precommit")
+        if sched is not None:
+            sched.cancel_and_wait()
         if not self.fifo.acquire(timeout=self.vram_wait_s):
             raise ModelBusy("a request is still running; try again when it has finished")
         # parallel requests do not hold the fifo: the engine's control lines (a prompt being admitted) are taken too,
@@ -13352,6 +13414,10 @@ class Service:
         with idle_for: one ran more recently than that) or "unsupported"."""
         if not hasattr(self.engine, "unload"):
             return "unsupported"
+        if idle_for is not None and time.time() - (self.last_request_at or self.started_at) < idle_for:
+            return "busy"
+        if hasattr(self, "_turn_precommit"):
+            self._turn_precommit.cancel_and_wait()
         if not self.fifo.acquire(blocking=False):
             return "busy"
         try:
@@ -13989,6 +14055,9 @@ class Service:
     @contextlib.contextmanager
     def _interactive_preempt(self):
         """Mark an interactive request active so background `pin_prefix` warm-ups yield immediately."""
+        sched = self.__dict__.get("_turn_precommit")
+        if sched is not None:
+            sched.on_request_start()
         lock = self.__dict__.get("status_lock")
         ev = self.__dict__.get("pin_preempt")
         if lock is None or ev is None:
@@ -14310,7 +14379,7 @@ class Service:
             raw = self.template.render(filtered, tools=tools, **ink_kw)
         if self._render_inc_cache is not None and any(m.get("role") != "system" for m in filtered):
             self._tpl_cache_put(self._render_inc_cache, (n_msg, eff_key), (_freeze_val(filtered), raw))
-        return raw + INK_TEXT_OPEN if off else raw
+        return raw + INK_TEXT_OPEN if (off and bool(kwargs.get("add_generation_prompt", True))) else raw
 
     def _render_qwen_cached(self, messages, tools, kw: dict, agp: bool) -> str:
         filtered = _filter_empty_turns(messages)
@@ -14422,7 +14491,7 @@ class Service:
                                           **inkling_template_kwargs(kwargs, default=self.inkling_default_effort()))
             # at effort 0 the model still opens a thinking block now and then: a reply that must not think starts
             # in its text block (the parser is told: _read_tokenizer()'s text_open_ids)
-            return prompt + INK_TEXT_OPEN if off else prompt
+            return prompt + INK_TEXT_OPEN if (off and bool(kwargs.get("add_generation_prompt", True))) else prompt
         qwen_inc_ok = (
             self.call_format == "function"
             and getattr(self.template, "_has_last_query", False)
@@ -14432,21 +14501,26 @@ class Service:
             if qwen_inc_ok:
                 return self._render_qwen_cached(messages, tools, kwargs, bool(kwargs.get("add_generation_prompt", True)))
             prompt = self.template.render(messages, tools=tools, **kwargs)
-            if self.call_format == "gemma":
+            if self.call_format == "gemma" and bool(kwargs.get("add_generation_prompt", True)):
                 return gemma_model_turn(prompt, not off)
             # GLM's template has no switch for thinking and always ends on an open <think>: closing it at once is
             # the empty thinking block the template itself writes into the history
             return prompt + "</think>" if off and prompt.endswith("<think>") else prompt
-        base = {k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking")}
+        agp = bool(kwargs.get("add_generation_prompt", True))
+        kw_no_agp = {k: v for k, v in kwargs.items() if k != "add_generation_prompt"}
+        base = {k: v for k, v in kw_no_agp.items() if k not in ("reasoning_effort", "enable_thinking")}
+        if not agp:
+            return self._render_qwen_cached(messages, tools, base, False) if qwen_inc_ok else \
+                self.template.render(messages, tools=tools, add_generation_prompt=False, **base)
         if getattr(self.template, "_effort_only_at_agp", False):
             history = self._render_qwen_cached(messages, tools, base, False) if qwen_inc_ok else \
                 self.template.render(messages, tools=tools, add_generation_prompt=False, **base)
-            _, gen_suffix = self._qwen_const_parts({k: v for k, v in kwargs.items() if k != "add_generation_prompt"})
+            _, gen_suffix = self._qwen_const_parts(kw_no_agp)
             tail = "" if off else EFFORT_TURN.format(EFFORT_TEXT.get(effort, EFFORT_TEXT["medium"]))
             return history + tail + gen_suffix
         history = self.template.render(messages, tools=tools, add_generation_prompt=False, **base)
-        full = self.template.render(messages, tools=tools, add_generation_prompt=True, **kwargs)
-        mine = self.template.render(messages, tools=tools, add_generation_prompt=False, **kwargs)
+        full = self.template.render(messages, tools=tools, add_generation_prompt=True, **kw_no_agp)
+        mine = self.template.render(messages, tools=tools, add_generation_prompt=False, **kw_no_agp)
         if not full.startswith(mine):                  # a template this cannot take apart: rendered as asked
             return full
         tail = "" if off else EFFORT_TURN.format(EFFORT_TEXT.get(effort, EFFORT_TEXT["medium"]))
@@ -15268,7 +15342,11 @@ class Service:
         prompt; with thinking, Service.run writes it once the thinking is over."""
         # `cancel` (#1999): set when the client hangs up; the downloads, the wait for the turn and the encodes stop
         # between pictures and raise ClientGone
+        sched = self.__dict__.get("_turn_precommit")
+        if sched is not None:
+            sched.on_request_start()
         self.embeddings.recovery_rerender = None
+        self.embeddings.precommit_ctx = None
         vision_telemetry = {
             "vision_ms": 0.0,
             "vision_hit": 0,
@@ -15687,6 +15765,33 @@ class Service:
                     return low_ids if low_ids != rec_orig_ids else None
 
                 self.embeddings.recovery_rerender = (rec_orig_ids, _rerender)
+        if (hasattr(self, "_turn_precommit")
+                and self._turn_precommit.enabled
+                and not has_any_images
+                and not truncated
+                and not force
+                and not pin_prefill_only
+                and getattr(cancel, "_strata_decision", None) is None):
+            raw_cvec = req.get("cvec") if isinstance(req, dict) else None
+            if raw_cvec is None and isinstance(req, dict):
+                raw_cvec = req.get("experimental_speed_projection")
+            cvec_val = (
+                int(raw_cvec)
+                if isinstance(raw_cvec, bool)
+                else (int(bool(CVEC_STATE["enabled"])) if CVEC_STATE["loaded"] else None)
+            )
+            self.embeddings.precommit_ctx = PrecommitContext(
+                prompt_ids_digest=self._ids_digest(ids),
+                prompt_len=len(ids),
+                messages=tuple(dict(m) if isinstance(m, dict) else m for m in messages),
+                tools=list(tools) if tools is not None else None,
+                kwargs=dict(kwargs),
+                cvec=cvec_val,
+                has_images=False,
+                extra_marks=tuple(cache_marks_out) if cache_marks_out else (),
+            )
+        else:
+            self.embeddings.precommit_ctx = None
         return ids, thinking_on, max_new
 
     PREFIX_END = "\u0001strata-prefix-end\u0001"          # marks where a message's shared part ends in the rendered prompt
@@ -16111,6 +16216,9 @@ class Service:
         """
         if resident == "spill":
             resident = "disk"
+        sched = self.__dict__.get("_turn_precommit")
+        if sched is not None:
+            sched.on_request_start()
 
         class _CombinedCancel:
             _fast_poll = True
@@ -16364,6 +16472,8 @@ class Service:
         then nothing else would.  The handler calls this when a request is done."""
         path, self.embeddings.path = getattr(self.embeddings, "path", None), None
         self.embeddings.recovery_rerender = None
+        self.embeddings.precommit_ctx = None
+        self.embeddings.precommit_gen = None
         self.embeddings.lazy_fallback = None
         self.embeddings.telemetry = None
         if path is not None:
@@ -16445,33 +16555,93 @@ class Service:
         ka = self.keep_awake
         if ka is not None:
             ka.acquire()
+        precommit_ctx = getattr(self.embeddings, "precommit_ctx", None)
+        self.embeddings.precommit_ctx = None
+        self.embeddings.precommit_gen = None
         try:
             capture_recent = bool(getattr(self, "restore_reasoning_enabled", False) and hasattr(self, "_reasoning_lock"))
-            if not capture_recent:
+            sched = self.__dict__.get("_turn_precommit")
+            capture_precommit = bool(sched is not None and sched.enabled and precommit_ctx is not None)
+            if not capture_recent and not capture_precommit:
                 yield from self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred,
                                      suppress_tools=suppress_tools, cache_marks=cache_marks)
                 return
             reasoning, text, calls = [], [], []
-            for kind, payload in self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred,
-                                           suppress_tools=suppress_tools, cache_marks=cache_marks):
-                if kind == "event":
-                    if payload.kind == "reasoning":
-                        reasoning.append(payload.text or "")
-                    elif payload.kind == "content":
-                        text.append(payload.text or "")
-                    elif payload.kind == "tool_call" and payload.call is not None:
-                        calls.append(payload.call)
-                elif kind == "sse_batch":
-                    field, _sse_bytes, joined = payload
-                    if field == "reasoning_content":
-                        reasoning.append(joined or "")
-                    elif field == "content":
-                        text.append(joined or "")
-                elif kind == "done":
-                    finished_ok = (payload.get("finish") != "cancel") if isinstance(payload, dict) else True
-                    if finished_ok:
-                        self._remember_reasoning(ids, "".join(text), calls, "".join(reasoning))
-                yield kind, payload
+            done_payload = None
+            had_error = False
+            try:
+                for kind, payload in self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred,
+                                               suppress_tools=suppress_tools, cache_marks=cache_marks):
+                    if kind == "event":
+                        if payload.kind == "reasoning":
+                            reasoning.append(payload.text or "")
+                        elif payload.kind == "content":
+                            text.append(payload.text or "")
+                        elif payload.kind == "tool_call" and payload.call is not None:
+                            calls.append(payload.call)
+                    elif kind == "sse_batch":
+                        field, _sse_bytes, joined = payload
+                        if field == "reasoning_content":
+                            reasoning.append(joined or "")
+                        elif field == "content":
+                            text.append(joined or "")
+                    elif kind == "done":
+                        done_payload = payload if isinstance(payload, dict) else None
+                        finished_ok = (payload.get("finish") != "cancel") if isinstance(payload, dict) else True
+                        if capture_recent and finished_ok:
+                            self._remember_reasoning(ids, "".join(text), calls, "".join(reasoning))
+                    yield kind, payload
+            except BaseException:
+                had_error = True
+                raise
+            finally:
+                precommit_gen = getattr(cancel, "_strata_precommit_gen", None)
+                if precommit_gen is None:
+                    precommit_gen = getattr(self.embeddings, "precommit_gen", None)
+                self.embeddings.precommit_gen = None
+                if (capture_precommit
+                        and not had_error
+                        and not (cancel is not None and cancel.is_set())
+                        and isinstance(done_payload, dict)
+                        and done_payload.get("finish") == "stop"
+                        and not done_payload.get("stop_sequence")
+                        and not done_payload.get("rejected_tool_calls")
+                        and not done_payload.get("unread_tool_markup")
+                        and precommit_ctx.prompt_len == len(ids)
+                        and precommit_ctx.prompt_ids_digest == self._ids_digest(ids)):
+                    ctx_use = precommit_ctx
+                    new_cvec = ctx_use.cvec
+                    if isinstance(sampling, dict):
+                        s_cvec = sampling.get("cvec")
+                        if s_cvec is None:
+                            s_cvec = sampling.get("experimental_speed_projection")
+                        if isinstance(s_cvec, bool):
+                            new_cvec = int(s_cvec)
+                    new_marks = ctx_use.extra_marks
+                    if cache_marks and not new_marks:
+                        new_marks = tuple(
+                            p for p in cache_marks
+                            if isinstance(p, int) and not isinstance(p, bool)
+                        )
+                    if new_cvec != ctx_use.cvec or new_marks != ctx_use.extra_marks:
+                        ctx_use = PrecommitContext(
+                            prompt_ids_digest=ctx_use.prompt_ids_digest,
+                            prompt_len=ctx_use.prompt_len,
+                            messages=ctx_use.messages,
+                            tools=ctx_use.tools,
+                            kwargs=ctx_use.kwargs,
+                            cvec=new_cvec,
+                            has_images=ctx_use.has_images,
+                            extra_marks=new_marks,
+                        )
+                    sched.schedule(
+                        ctx_use,
+                        ids,
+                        "".join(text),
+                        "".join(reasoning),
+                        calls,
+                        expected_gen=precommit_gen,
+                    )
         finally:
             if ka is not None:
                 ka.release()
@@ -16862,6 +17032,15 @@ class Service:
         if emb and getattr(self.engine, "split_engine", False) is not True:
             sampling = {**(sampling or {}), "image_pad": self.embeddings.pad}
         self.warm_stop.set()                            # a warm read (start_warm()) gives way
+        sched = self.__dict__.get("_turn_precommit")
+        if sched is not None:
+            precommit_gen = sched.on_request_start()
+            self.embeddings.precommit_gen = precommit_gen
+            if cancel is not None:
+                try:
+                    setattr(cancel, "_strata_precommit_gen", precommit_gen)
+                except (AttributeError, TypeError):
+                    pass
         real_counted = False
         if self.warm_start and tools and not emb:
             self.keep_start(ids)
@@ -21212,10 +21391,12 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
         min_answer = number("min_answer_tokens", int, "a whole number of tokens")
     if isinstance(min_answer, bool) or min_answer < 0:
         raise ValueError(f'"min_answer_tokens" must be 0 or more, not {min_answer!r}')
+    proactive_precommit = parse_proactive_turn_precommit(cfg, over)
     return {
         # on unless the command line or the config turns it off (0.2.17: a max_tokens that does not fit is shortened, not a 400)
         "fit_max_tokens": over["fit_max_tokens"] if "fit_max_tokens" in over else cfg.get("fit_max_tokens") is not False,
         "min_answer_tokens": min_answer,
+        "proactive_turn_precommit": proactive_precommit,
         "reasoning_close_retry": cfg.get("reasoning_close_retry") is True,   # #1053: opt-in, off by default
         "drop_oldest": cfg.get("drop_oldest") is True,                       # #17: opt-in, off by default
         "truncate_middle": cfg.get("truncate_middle") is True,               # opt-in, off by default
@@ -21403,7 +21584,8 @@ def shutdown(svc: Service, httpd, hub=None) -> None:
     ones the server started with (#37) - and the MCP servers PolyStrata started."""
     engine, vision = svc.engine, svc.vision
     svc.idle_stop.set()                                 # no idle unload of an engine that is being closed
-    closers = [httpd.shutdown, getattr(engine, "close", None), vision.shutdown if vision else None,
+    precommit_shutdown = svc._turn_precommit.shutdown if hasattr(svc, "_turn_precommit") else None
+    closers = [httpd.shutdown, precommit_shutdown, getattr(engine, "close", None), vision.shutdown if vision else None,
                hub.close if hub is not None else None]
     for close in filter(None, closers):
         try:
@@ -21601,6 +21783,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                          "fit_max_tokens; prompts leaving fewer tokens return 400 so IDE clients can compact "
                          "before hitting the hard context limit (also \"min_answer_tokens\" in the config; "
                          "default 0 = built-in floor of 1024, or 1/4 of a small context)")
+    add_proactive_turn_precommit_arg(ap)
     ap.add_argument("--api-key", default=os.environ.get("STRATA_API_KEY", ""),
                     help="require this key on /v1/* (Authorization: Bearer ... or x-api-key); also $STRATA_API_KEY. "
                          "Several keys: separate them with commas (key1,key2), as llama.cpp does")
@@ -21929,6 +22112,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         overrides["pin_dir"] = a.pin_dir
     if a.min_answer_tokens is not None:
         overrides["min_answer_tokens"] = a.min_answer_tokens
+    if a.proactive_turn_precommit is not None:
+        overrides["proactive_turn_precommit"] = a.proactive_turn_precommit
     if a.cache_dir is not None:
         overrides["cache_dir"] = a.cache_dir
     if a.pin_cache_mib is not None:
@@ -22250,7 +22435,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             # #6055: without --shutdown-timeout there is no wait, but a request that arrives while the engine closes is
             # still refused (503 server_draining, retry elsewhere) instead of being accepted and cut off with 0 tokens
             svc.begin_drain()
-        closers =[httpd.shutdown, getattr(engine, "close", None), vision.shutdown if vision else None,
+        precommit_shutdown = svc._turn_precommit.shutdown if hasattr(svc, "_turn_precommit") else None
+        closers = [httpd.shutdown, precommit_shutdown, getattr(engine, "close", None), vision.shutdown if vision else None,
                    hub.close if hub is not None else None]
         try:
             for close in filter(None, closers):
