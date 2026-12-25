@@ -97,11 +97,23 @@ struct Grid {
 Error dispatch(Stream s, MTL::ComputePipelineState* p, const void* args, size_t arg_bytes, Grid threadgroups, Grid threads,
                size_t threadgroup_bytes = 0, Resources resources = {});
 
+/// Indirect compute dispatch via MTL::ComputeCommandEncoder::dispatchThreadgroups(indirectBuffer, offset, threads).
+/// Reads MTLDispatchThreadgroupsIndirectArguments ({gx, gy, gz}, 12 bytes, 4-byte aligned) from device buffer
+/// `indirect_buf` at byte offset `indirect_offset`, and records [offset, offset + 12) as Access::R for intra-pass
+/// barrier hazard tracking. Returns kErrorUnsupported while capturing a Metal graph (ICB has no indirect-grid
+/// command) and kErrorInvalidValue if `indirect_buf` is null/unregistered/purged or `indirect_offset` is unaligned
+/// or out of bounds.
+Error dispatch_indirect(Stream s, MTL::ComputePipelineState* p, const void* args, size_t arg_bytes,
+                        const void* indirect_buf, size_t indirect_offset, Grid threads,
+                        size_t threadgroup_bytes = 0, Resources resources = {});
+
 /// Counters for tests and the dispatch-cost budget.
 struct Stats {
     uint64_t dispatches = 0, command_buffers = 0, blits = 0, host_syncs = 0;
 };
 Stats stats();
+/// Count of indirect compute dispatches encoded since process start (also included in stats().dispatches).
+uint64_t indirect_dispatches();
 
 /// Opt-in fine-grained profiling (gated by STRATA_METAL_PROF=1|2 and STRATA_METAL_PROF_JSON).
 enum class ProfCat : uint8_t {
