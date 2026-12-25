@@ -814,6 +814,17 @@ int metal_stream_warmup_rounds() noexcept {
 #endif
 }
 
+#if defined(STRATA_GPU_METAL)
+// Metal multi-slot batched DFlash2 (step_multi) row budget cap (0 = uncapped; tier default 6 on apple9-m4-16g).
+// When `k_explicit` is true (STRATA_METAL_BATCH_DF2_K set), an unset env bypasses the implicit tier default.
+int metal_batch_df2_max_rows(bool k_explicit) noexcept {
+    return strata::poly::resolve_metal_batch_df2_max_rows(
+        std::getenv("STRATA_METAL_BATCH_DF2_MAX_ROWS"),
+        strata::poly::metal_detail::metal_tier_defaults_now().batch_df2_max_rows,
+        k_explicit);
+}
+#endif
+
 bool engine_all_cached(const Engine& engine) noexcept {
     const int tot = engine.total_experts();
     return tot == 0 || engine.cached_experts() >= tot;
@@ -5589,9 +5600,7 @@ int serve(Session& ss) {
                 const char* v = std::getenv("STRATA_METAL_BATCH_DF2_K");
                 return (v && *v) ? std::atoi(v) : -1;
             }();
-            static const int max_rows_budget = [] {
-                return strata::poly::parse_metal_batch_df2_max_rows(std::getenv("STRATA_METAL_BATCH_DF2_MAX_ROWS"));
-            }();
+            const int max_rows_budget = metal_batch_df2_max_rows(env_batch_df2_k >= 0);
             static const bool batch_df2_conf_cut_on = [] {
                 const char* v = std::getenv("STRATA_POLY_BATCH_DF2_CONF_CUT");
                 return v && std::strcmp(v, "1") == 0;
@@ -5629,7 +5638,11 @@ int serve(Session& ss) {
                 if (max_req_k >= 1 && !d_seqs.empty()) {
                     try {
                         std::vector<int32_t> d_out(d_seqs.size() * (size_t) max_req_k, 0);
-                        const float batch_conf_cut = batch_df2_conf_cut_on ? engine.effective_dflash2_conf_cut() : 0.f;
+                        const float engine_conf_cut = batch_df2_conf_cut_on ? engine.effective_dflash2_conf_cut() : 0.f;
+                        const float auto_conf_cut =
+                            (batch_df2_conf_cut_on && !(engine_conf_cut > 0.f)) ? engine.auto_dflash2_conf_cut() : 0.f;
+                        const float batch_conf_cut = strata::poly::resolve_batch_df2_conf_cut(
+                            batch_df2_conf_cut_on, engine_conf_cut, auto_conf_cut);
                         std::vector<float> d_probs;
                         if (batch_conf_cut > 0.f) d_probs.assign(d_seqs.size() * (size_t) max_req_k, 0.f);
                         engine.draft_batch_slots(d_seqs.data(), d_feed.data(), (int) d_seqs.size(), max_req_k,
