@@ -22722,6 +22722,7 @@ void kv_cow_radix_align_and_promotion_test() {
             Fake::save_rows(from, n, dst);
         }
         bool supports_kv_cow_prefix() const { return cow2_on; }
+        bool supports_kv_cow_promote() const noexcept { return cow2_on; }
         int64_t kv_cow_idx_block() const { return cow2_on ? idx_block : 0; }
         int64_t kv_cow_min_len() const { return cow2_on ? min_len : 0; }
         uint64_t capture_kv_cow_prefix(int64_t len, int64_t tail_end, uint8_t* tail_dst) {
@@ -23078,6 +23079,380 @@ void kv_cow_radix_align_and_promotion_test() {
     }
 }
 
+void kv_cow_review_fixes_test() {
+    using Restored = Conversations<Fake>::Restored;
+    struct FixState {
+        struct Slab {
+            int64_t len = 0;
+            int refs = 0;
+            size_t reported_bytes = 0;
+            std::vector<uint64_t> sa;
+            std::vector<uint64_t> sb;
+        };
+        std::unordered_map<uint64_t, Slab> slabs;
+        uint64_t next_id = 1;
+        int keep_live_calls = 0;
+        int retain_calls = 0;
+        int release_calls = 0;
+        int64_t last_capture_bytes_at = -999;
+        std::vector<std::pair<int64_t, int64_t>> save_ranges;
+    };
+
+    struct FixFake : Fake {
+        FixState* st = nullptr;
+        uint64_t bound_id = 0;
+        int64_t bound_len = 0;
+        int64_t idx_block = 4;
+        int64_t min_len = 64;
+        bool cow2_on = true;
+        bool promote_on = true;
+        bool detach_on_rewind = false;
+        bool report_nonzero_bound_capture = false;
+        size_t override_slab_bytes = 0;
+        size_t override_unbounded_capture_bytes = 0;
+        size_t override_at_capture_bytes = 0;
+
+        void reset() {
+            Fake::reset();
+            bound_id = 0;
+            bound_len = 0;
+        }
+        void load_state(const uint8_t* src, int64_t pos) {
+            Fake::load_state(src, pos);
+            if (bound_id != 0 && pos < bound_len) {
+                if (detach_on_rewind) {
+                    bound_id = 0;
+                    bound_len = 0;
+                } else {
+                    bound_len = pos;
+                }
+            }
+        }
+        void save_rows(int64_t from, int64_t n, uint8_t* dst) const {
+            if (st) st->save_ranges.push_back({from, n});
+            Fake::save_rows(from, n, dst);
+        }
+        bool supports_kv_cow_prefix() const { return cow2_on; }
+        bool supports_kv_cow_promote() const noexcept { return cow2_on && promote_on; }
+        int64_t kv_cow_idx_block() const { return cow2_on ? idx_block : 0; }
+        int64_t kv_cow_min_len() const { return cow2_on ? min_len : 0; }
+        uint64_t capture_kv_cow_prefix(int64_t len, int64_t tail_end, uint8_t* tail_dst) {
+            if (!st || !cow2_on || len <= 0 || (len % idx_block) != 0 || len <= min_len ||
+                tail_end < len || tail_end > at)
+                return 0;
+            if (bound_id != 0) {
+                if (len != bound_len) return 0;
+                if (tail_dst && tail_end > len) save_rows(len, tail_end - len, tail_dst);
+                auto it = st->slabs.find(bound_id);
+                if (it == st->slabs.end()) return 0;
+                ++it->second.refs;
+                at = len;
+                return bound_id;
+            }
+            if (tail_dst && tail_end > len) save_rows(len, tail_end - len, tail_dst);
+            const uint64_t id = st->next_id++;
+            FixState::Slab sl;
+            sl.len = len;
+            sl.refs = 1;
+            sl.reported_bytes = override_slab_bytes ? override_slab_bytes : static_cast<size_t>(len) * row_bytes();
+            sl.sa.assign(a.begin(), a.begin() + static_cast<std::ptrdiff_t>(len));
+            sl.sb.assign(b.begin(), b.begin() + static_cast<std::ptrdiff_t>(len));
+            st->slabs.emplace(id, std::move(sl));
+            bound_id = id;
+            bound_len = len;
+            at = len;
+            return id;
+        }
+        uint64_t capture_kv_cow_prefix_keep_live(int64_t len) {
+            if (!st || !cow2_on) return 0;
+            if (len <= 0 || (len % idx_block) != 0 || len <= min_len || len > at) return 0;
+            if (bound_id != 0 && (!promote_on || len <= bound_len)) return 0;
+            ++st->keep_live_calls;
+            const uint64_t id = st->next_id++;
+            FixState::Slab sl;
+            sl.len = len;
+            sl.refs = 1;
+            sl.reported_bytes = override_slab_bytes ? override_slab_bytes : static_cast<size_t>(len) * row_bytes();
+            sl.sa.assign(a.begin(), a.begin() + static_cast<std::ptrdiff_t>(len));
+            sl.sb.assign(b.begin(), b.begin() + static_cast<std::ptrdiff_t>(len));
+            st->slabs.emplace(id, std::move(sl));
+            bound_id = id;
+            bound_len = len;
+            return id;
+        }
+        bool mount_kv_cow_prefix(uint64_t id, int64_t len) {
+            if (!st) return false;
+            const auto it = st->slabs.find(id);
+            if (it == st->slabs.end() || len <= 0 || len > it->second.len) return false;
+            std::copy_n(it->second.sa.begin(), len, a.begin());
+            std::copy_n(it->second.sb.begin(), len, b.begin());
+            bound_id = id;
+            bound_len = len;
+            return true;
+        }
+        bool has_kv_cow_prefix(uint64_t id) const {
+            if (!st) return false;
+            const auto it = st->slabs.find(id);
+            return it != st->slabs.end() && it->second.refs > 0;
+        }
+        size_t kv_cow_prefix_bytes(uint64_t id) const {
+            if (!st) return 0;
+            const auto it = st->slabs.find(id);
+            return it != st->slabs.end() ? it->second.reported_bytes : 0;
+        }
+        size_t kv_cow_capture_bytes(int64_t target_at = -1) const noexcept {
+            if (st) st->last_capture_bytes_at = target_at;
+            if (bound_id != 0) {
+                if (!promote_on && !report_nonzero_bound_capture) return 0;
+                if (target_at > 0 && override_at_capture_bytes) return override_at_capture_bytes;
+                if (override_unbounded_capture_bytes) return override_unbounded_capture_bytes;
+            }
+            return override_slab_bytes ? override_slab_bytes : static_cast<size_t>(at) * row_bytes();
+        }
+        bool retain_kv_cow_prefix(uint64_t id) noexcept {
+            if (!st) return false;
+            const auto it = st->slabs.find(id);
+            if (it == st->slabs.end() || it->second.refs <= 0) return false;
+            ++it->second.refs;
+            ++st->retain_calls;
+            return true;
+        }
+        void release_kv_cow_prefix(uint64_t id) noexcept {
+            if (!st) return;
+            const auto it = st->slabs.find(id);
+            if (it == st->slabs.end()) return;
+            ++st->release_calls;
+            if (--it->second.refs <= 0) st->slabs.erase(it);
+        }
+        uint64_t kv_cow_bound_id() const noexcept { return bound_id; }
+        int64_t kv_cow_bound_len() const noexcept { return bound_len; }
+    };
+
+    static_assert(strata::poly::detail::HasKvCowPromoteApi<FixFake>::value,
+                  "FixFake implements HasKvCowPromoteApi");
+    static_assert(strata::poly::detail::HasKvCowCaptureBytesAtApi<FixFake>::value,
+                  "FixFake implements HasKvCowCaptureBytesAtApi");
+
+    const std::vector<int32_t> t_shared = text(9950, 1024);
+    const std::vector<int32_t> t_convA = t_shared + text(9951, 1200);
+    const std::vector<int32_t> u_convB = t_shared + text(9952, 1200);
+
+    // Fix 1: rewind() syncs Slot::kv_cow_id / kv_cow_len so divergent Request B never aliases old slab id1.
+    // Test all 3 variants: (a) shrink + promote=true, (b) shrink + promote=false, (c) detach on rewind.
+    for (int variant = 0; variant < 3; ++variant) {
+        const bool detach = (variant == 2);
+        const bool promote = (variant != 1);
+        FixState st;
+        {
+            CacheOptions o = options(64, 4);
+            o.park_min = 64;
+            o.every = 0;
+            o.checkpoints = 8;
+            o.auto_prefix_mib = 64;
+            o.auto_prefix_min = 256;
+            o.auto_prefix_slots = 4;
+            ChatT<FixFake> c(o);
+            c.e.st = &st;
+            c.e.detach_on_rewind = detach;
+            c.e.promote_on = promote;
+
+            // Step 1: Conv A marks at 1024, reads T[0..2048), captures id1 at 2048, reads past 2048.
+            check(c.kept.resume(t_convA) == 0, "fix1 rewind: cold resume conv A");
+            c.kept.split_mark_at(1024);
+            c.e.eval(t_convA.data(), 1024);
+            c.kept.read(t_convA.data(), 1024);
+            c.kept.before(1024, false);
+            c.e.eval(t_convA.data() + 1024, 1024);
+            c.kept.read(t_convA.data() + 1024, 1024);
+            const uint64_t id1 = c.kept.capture_cur_kv_cow_keep_live(2048);
+            check(id1 != 0 && c.e.kv_cow_bound_id() == id1 && c.e.kv_cow_bound_len() == 2048 &&
+                      st.slabs.at(id1).refs == 1,
+                  "fix1 rewind: captured id1 at 2048");
+            c.e.eval(t_convA.data() + 2048, 128);
+            c.kept.read(t_convA.data() + 2048, 128);
+
+            // Step 2: rewind() back to 1024 -> syncs kv_cow_len / kv_cow_id immediately!
+            check(c.kept.rewind() == 1024, "fix1 rewind: rewound to 1024");
+            if (detach) {
+                check(c.e.kv_cow_bound_id() == 0 && st.slabs.empty(),
+                      "fix1 rewind detach: released id1 cleanly on rewind");
+            } else {
+                check(c.e.kv_cow_bound_id() == id1 && c.e.kv_cow_bound_len() == 1024 &&
+                          st.slabs.at(id1).refs == 1,
+                      "fix1 rewind shrink: synced bound_len to 1024");
+                check(c.kept.capture_cur_kv_cow_keep_live(1024) == id1,
+                      "fix1 rewind shrink: synced cur().kv_cow_len == 1024");
+            }
+
+            // Step 3: Request B resumes at 1024, reads divergent U[1024..2048), marks 2048, pins 2048.
+            check(c.kept.resume(u_convB) == 1024 && c.e.holds(t_shared),
+                  "fix1 rewind: Request B resumed at 1024");
+            c.kept.split_mark_at(2048);
+            c.e.eval(u_convB.data() + 1024, 1024);
+            c.kept.read(u_convB.data() + 1024, 1024);
+            c.kept.before(2048, false);
+            c.e.eval(u_convB.data() + 2048, 128);
+            c.kept.read(u_convB.data() + 2048, 128);
+            c.kept.prompt_was(2176);
+
+            bool cap_new = false;
+            check(c.kept.pin_auto_prefix(2048, &cap_new) == Restored::ok && cap_new,
+                  "fix1 rewind: Request B pin_auto_prefix(2048) succeeded");
+            if (detach) {
+                const uint64_t id2 = c.e.kv_cow_bound_id();
+                check(id2 != 0 && id2 != id1 && c.e.kv_cow_bound_len() == 2048 &&
+                          st.slabs.at(id2).refs == 2,
+                      "fix1 rewind detach: Request B captured fresh slab id2 != id1");
+                // Also verify capture_cur_kv_cow_keep_live(2048) returns id2 (not id1) idempotently.
+                check(c.kept.capture_cur_kv_cow_keep_live(2048) == id2,
+                      "fix1 rewind detach: capture_cur_kv_cow_keep_live returns id2");
+            } else if (promote) {
+                const uint64_t id2 = c.e.kv_cow_bound_id();
+                check(id2 != 0 && id2 != id1 && c.e.kv_cow_bound_len() == 2048 &&
+                          st.slabs.at(id2).refs == 2 && st.slabs.count(id1) == 0,
+                      "fix1 rewind shrink+promote: Request B promoted to distinct slab id2 != id1 and freed id1");
+            } else {
+                // promote_on == false: MUST NOT alias id1 (bound_len is 1024 != 2048); fell back cleanly to host rows!
+                check(c.e.kv_cow_bound_id() == id1 && c.e.kv_cow_bound_len() == 1024 && !st.save_ranges.empty(),
+                      "fix1 rewind shrink+no-promote: did not alias id1, fell back cleanly to host copy");
+            }
+            // Verify Request B's cached auto_prefix restores Request B's divergent U tokens bit-exact!
+            c.kept.drop_all();
+            c.e.reset();
+            const std::vector<int32_t> u_pfx2048(u_convB.begin(), u_convB.begin() + 2048);
+            const std::vector<int32_t> u_probe = u_pfx2048 + text(9953, 32);
+            check(c.kept.resume(u_probe) == 2048 && c.e.holds(u_pfx2048),
+                  "fix1 rewind: Request B auto_prefix restores divergent U[0..2048) bit-exact");
+        }
+        check(st.slabs.empty(), "fix1 rewind: 0 leaked slabs on teardown");
+    }
+
+    // Fix 2A: CUDA-like supports_kv_cow_promote() == false MUST NOT evict existing auto_prefixes_ entries!
+    {
+        FixState st;
+        {
+            CacheOptions o = options(64, 4);
+            o.park_min = 64;
+            o.every = 0;
+            o.checkpoints = 8;
+            o.auto_prefix_mib = 1;  // 1 MiB budget
+            o.auto_prefix_min = 256;
+            o.auto_prefix_slots = 4;
+            bool refuse_host_admit = false;
+            o.auto_prefix_admit = [&](size_t) { return !refuse_host_admit; };
+            ChatT<FixFake> c(o);
+            c.e.st = &st;
+            c.e.promote_on = false;
+            c.e.report_nonzero_bound_capture = true;  // proves promote_deeper short-circuits before fit_auto_pins()
+            c.e.override_slab_bytes = size_t(450) << 10;  // 2 * (450 KiB + state) <= 1 MiB < 3 * 450 KiB
+
+            // Pin unrelated prefix P_other (512 KiB)
+            const std::vector<int32_t> p_other = text(9960, 512) + text(9961, 64);
+            check(c.kept.resume(p_other) == 0, "fix2a cuda: cold P_other");
+            c.kept.split_mark_at(512);
+            c.e.eval(p_other.data(), 512);
+            c.kept.read(p_other.data(), 512);
+            c.kept.before(512, false);
+            c.e.eval(p_other.data() + 512, 64);
+            c.kept.read(p_other.data() + 512, 64);
+            c.kept.prompt_was(576);
+            check(c.kept.pin_auto_prefix(512) == Restored::ok, "fix2a cuda: pinned P_other");
+
+            // Prime conv with id1 at 1020 (512 KiB) -> budget now 1024 KiB / 1024 KiB (2 entries).
+            const std::vector<int32_t> p_deep = text(9962, 4200);
+            check(c.kept.resume(p_deep) == 0, "fix2a cuda: cold p_deep");
+            c.kept.split_mark_at(1020);
+            c.e.eval(p_deep.data(), 1020);
+            c.kept.read(p_deep.data(), 1020);
+            c.kept.before(1020, false);
+            check(c.kept.pin_auto_prefix(1020) == Restored::ok, "fix2a cuda: pinned id1 at 1020");
+            const uint64_t id1 = c.e.kv_cow_bound_id();
+            check(id1 != 0 && c.kept.auto_prefix_count() == 2, "fix2a cuda: 2 auto_prefixes_ at full budget");
+
+            // Extend to 4096 with checkpoint at 4096; refuse host fallback so ONLY pin_auto_prefix_cow2 runs.
+            c.kept.split_mark_at(4096);
+            c.e.eval(p_deep.data() + 1020, 4096 - 1020);
+            c.kept.read(p_deep.data() + 1020, 4096 - 1020);
+            c.kept.before(4096, false);
+            c.e.eval(p_deep.data() + 4096, 104);
+            c.kept.read(p_deep.data() + 4096, 104);
+            c.kept.prompt_was(4200);
+
+            refuse_host_admit = true;
+            const int calls_before = st.keep_live_calls;
+            check(c.kept.pin_auto_prefix(4096) == Restored::memory,
+                  "fix2a cuda: deeper pin declines cow2 promote cleanly and hits host admit refusal");
+            check(st.keep_live_calls == calls_before && c.kept.auto_prefix_count() == 2 &&
+                      c.e.kv_cow_bound_id() == id1,
+                  "fix2a cuda: zero keep_live calls and zero auto_prefixes_ evicted");
+            check(c.kept.capture_cur_kv_cow_keep_live(4096) == 0 && st.keep_live_calls == calls_before,
+                  "fix2a cuda: capture_cur_kv_cow_keep_live also gated on supports_kv_cow_promote()");
+        }
+        check(st.slabs.empty(), "fix2a cuda: 0 leaked slabs");
+    }
+
+    // Fix 2B: Metal-like kv_cow_capture_bytes(at) tight promoted estimate avoids host fallback & over-eviction.
+    {
+        FixState st;
+        {
+            CacheOptions o = options(64, 4);
+            o.park_min = 64;
+            o.every = 0;
+            o.checkpoints = 8;
+            o.auto_prefix_mib = 1;  // 1 MiB budget
+            o.auto_prefix_min = 256;
+            o.auto_prefix_slots = 4;
+            ChatT<FixFake> c(o);
+            c.e.st = &st;
+            c.e.promote_on = true;
+            c.e.override_slab_bytes = size_t(400) << 10;                  // 400 KiB actual slab
+            c.e.override_unbounded_capture_bytes = size_t(2) << 20;       // 2 MiB (> 1 MiB budget if unbounded!)
+            c.e.override_at_capture_bytes = size_t(400) << 10;            // 400 KiB exact when `at` is passed
+
+            // Pin unrelated prefix P_other (400 KiB)
+            const std::vector<int32_t> p_other = text(9970, 512) + text(9971, 64);
+            check(c.kept.resume(p_other) == 0, "fix2b metal: cold P_other");
+            c.kept.split_mark_at(512);
+            c.e.eval(p_other.data(), 512);
+            c.kept.read(p_other.data(), 512);
+            c.kept.before(512, false);
+            c.e.eval(p_other.data() + 512, 64);
+            c.kept.read(p_other.data() + 512, 64);
+            c.kept.prompt_was(576);
+            check(c.kept.pin_auto_prefix(512) == Restored::ok, "fix2b metal: pinned P_other (400 KiB)");
+
+            // Bind id1 at 1020 on cur() (NOT in auto_prefixes_), extend to 4096, promote via pin_auto_prefix(4096).
+            // 400 KiB (P_other) + 400 KiB (promoted id2) = 800 KiB <= 1 MiB budget!
+            const std::vector<int32_t> p_deep = text(9972, 4200);
+            check(c.kept.resume(p_deep) == 0, "fix2b metal: cold p_deep");
+            c.e.eval(p_deep.data(), 1020);
+            c.kept.read(p_deep.data(), 1020);
+            const uint64_t id1 = c.kept.capture_cur_kv_cow_keep_live(1020);
+            check(id1 != 0, "fix2b metal: bound id1 at 1020");
+
+            c.kept.split_mark_at(4096);
+            c.e.eval(p_deep.data() + 1020, 4096 - 1020);
+            c.kept.read(p_deep.data() + 1020, 4096 - 1020);
+            c.kept.before(4096, false);
+            c.e.eval(p_deep.data() + 4096, 104);
+            c.kept.read(p_deep.data() + 4096, 104);
+            c.kept.prompt_was(4200);
+
+            st.save_ranges.clear();
+            st.last_capture_bytes_at = -999;
+            check(c.kept.pin_auto_prefix(4096) == Restored::ok,
+                  "fix2b metal: pin_auto_prefix(4096) succeeded using tight kv_cow_capture_bytes(4096)");
+            const uint64_t id2 = c.e.kv_cow_bound_id();
+            check(st.last_capture_bytes_at == 4096, "fix2b metal: passed at=4096 to kv_cow_capture_bytes(at)");
+            check(id2 != 0 && id2 != id1 && st.save_ranges.empty(),
+                  "fix2b metal: promoted to id2 with 0 host save_rows fallback");
+            check(c.kept.auto_prefix_count() == 2 && st.slabs.count(id1) == 0,
+                  "fix2b metal: P_other preserved (no over-eviction) and old id1 released");
+        }
+        check(st.slabs.empty(), "fix2b metal: 0 leaked slabs");
+    }
+}
+
 int main() {
     spill();
     spill_read_pin_releases_heap();
@@ -23201,6 +23576,7 @@ int main() {
     bco_no_split_mark_cases();
     split_mark_and_capture_cur_kv_cow_keep_live_test();
     kv_cow_radix_align_and_promotion_test();
+    kv_cow_review_fixes_test();
     std::printf("conversations_test: %d checks passed\n", checks);
     return 0;
 }

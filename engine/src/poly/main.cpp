@@ -9202,6 +9202,7 @@ int serve(Session& ss) {
                 std::function<void(int64_t, bool)> attach_bco_followers;
                 std::function<void(int64_t)> on_resumed;
                 std::function<void(int64_t)> on_bco_split;
+                int64_t bco_split_planned_first_most = INT64_MAX;
                 if (!decision.stable && !decision.cache && !retried_paged_gen && !co_set.empty() &&
                     admit >= 0 && !req_prefill_only && pictures.at.empty() && engine.co_reads()) {
                     if (!engine.basinkv_paged()) {
@@ -9228,9 +9229,10 @@ int serve(Session& ss) {
                                                                : (int64_t) ss.piece_calls * engine.max_rows())
                                     : INT64_MAX;
                             const int64_t lead_rem = std::max<int64_t>(0, n - 1 - fork_pos);
+                            const int64_t stage2_first_most = std::min<int64_t>(first_most, bco_split_planned_first_most);
                             const int64_t lead_first_m =
                                 is_split_stage
-                                    ? strata::poly::bco_stage2_lead_reserve(lead_rem, engine.max_read(), first_most)
+                                    ? strata::poly::bco_stage2_lead_reserve(lead_rem, engine.max_read(), stage2_first_most)
                                     : std::min<int64_t>({lead_rem, (int64_t) engine.max_read(), first_most});
                             int64_t co_rows = lead_first_m;
                             struct PlannedCo {
@@ -9430,7 +9432,8 @@ int serve(Session& ss) {
                                     }
                                 }
                                 if (engine.supports_kv_cow_prefix() &&
-                                    (engine.kv_cow_bound_id() == 0 || engine.kv_cow_bound_len() < split_at)) {
+                                    (engine.kv_cow_bound_id() == 0 ||
+                                     (engine.supports_kv_cow_promote() && engine.kv_cow_bound_len() < split_at))) {
                                     try {
                                         (void) ss.kept.capture_cur_kv_cow_keep_live(split_at);
                                     } catch (const std::exception& e) {
@@ -9446,6 +9449,7 @@ int serve(Session& ss) {
                     }
                     on_resumed = [&](int64_t lead_resumed) {
                         if (!engine.basinkv_paged()) {
+                            bco_split_planned_first_most = INT64_MAX;
                             if (bco_cold_prefix_split_enabled() && !req_prefill_only && !req_ephemeral &&
                                 pictures.at.empty()) {
                                 const int64_t first_most =
@@ -9476,6 +9480,7 @@ int serve(Session& ss) {
                                     min_pfx);
                                 if (plan.split_at > lead_resumed && plan.split_at < n) {
                                     ss.bco_split_at = plan.split_at;
+                                    bco_split_planned_first_most = first_most;
                                     return;
                                 }
                             }

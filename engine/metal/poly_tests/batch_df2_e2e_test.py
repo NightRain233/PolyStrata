@@ -1158,9 +1158,11 @@ def run_cold_bco_split_stage1_stop_case(
     prompts_a = [prefix_after + s for s in sufs_after]
     bg_prompt = [((i * 41 + 9) % 240) + 1 for i in range(24)]
     env = {
+        "STRATA_METAL_AUTOTUNE": "0",
         "STRATA_COALESCE_SHARED_PREFIX": "1",
         "STRATA_POLY_BCO_COLD_PREFIX_SPLIT": "1",
         "STRATA_METAL_KV_COW": "1",
+        "STRATA_METAL_QSA_NVFP4_FAST": "1",
         "STRATA_METAL_QSA_A9_COW_FAST": "1",
     }
     proc, q, log = start_serve(
@@ -1727,11 +1729,17 @@ def main() -> int:
         cold_baselines = {}
         cold_warm_base = {}
         for kv_fmt in ("nvfp4", "q8_0"):
+            base_env = (
+                {"STRATA_METAL_AUTOTUNE": "0", "STRATA_METAL_QSA_NVFP4_FAST": "1"}
+                if kv_fmt == "nvfp4"
+                else {"STRATA_METAL_AUTOTUNE": "0"}
+            )
             cold_baselines[kv_fmt] = [
                 run_single_baseline(
                     exe, tree256_model, cold_prefix + suf, cold_max_new, max_ctx=512, prompt_batch=256,
                     kv_flag="--kv-grow",
                     extra_args=("--kv", kv_fmt, "--metal-optimize", "--metal-memory", "balanced"),
+                    env_overrides=base_env,
                 )
                 for suf in cold_sufs
             ]
@@ -1739,6 +1747,7 @@ def main() -> int:
                 exe, tree256_model, cold_warm, cold_max_new, max_ctx=512, prompt_batch=256,
                 kv_flag="--kv-grow",
                 extra_args=("--kv", kv_fmt, "--metal-optimize", "--metal-memory", "balanced"),
+                env_overrides=base_env,
             )
 
         # 12a) Cold split ON under --kv nvfp4 (KV_COW=1, A9_COW_FAST=1) and --kv q8_0 (KV_COW=1 and 0)
@@ -1747,8 +1756,10 @@ def main() -> int:
                 "nvfp4_cow1_a9fast",
                 "nvfp4",
                 {
+                    "STRATA_METAL_AUTOTUNE": "0",
                     "STRATA_POLY_BCO_COLD_PREFIX_SPLIT": "1",
                     "STRATA_METAL_KV_COW": "1",
+                    "STRATA_METAL_QSA_NVFP4_FAST": "1",
                     "STRATA_METAL_QSA_A9_COW_FAST": "1",
                 },
                 304,
@@ -1758,6 +1769,7 @@ def main() -> int:
                 "q8_0_cow1",
                 "q8_0",
                 {
+                    "STRATA_METAL_AUTOTUNE": "0",
                     "STRATA_POLY_BCO_COLD_PREFIX_SPLIT": "1",
                     "STRATA_METAL_KV_COW": "1",
                 },
@@ -1768,6 +1780,7 @@ def main() -> int:
                 "q8_0_cow0",
                 "q8_0",
                 {
+                    "STRATA_METAL_AUTOTUNE": "0",
                     "STRATA_POLY_BCO_COLD_PREFIX_SPLIT": "1",
                     "STRATA_METAL_KV_COW": "0",
                 },
@@ -1808,8 +1821,8 @@ def main() -> int:
 
         # 12b) Rollback check: default-OFF (unset) and explicit STRATA_POLY_BCO_COLD_PREFIX_SPLIT=0
         for label, cenv in (
-            ("default_unset", {"STRATA_METAL_KV_COW": "1"}),
-            ("explicit_0", {"STRATA_POLY_BCO_COLD_PREFIX_SPLIT": "0", "STRATA_METAL_KV_COW": "1"}),
+            ("default_unset", {"STRATA_METAL_AUTOTUNE": "0", "STRATA_METAL_KV_COW": "1", "STRATA_METAL_QSA_NVFP4_FAST": "1"}),
+            ("explicit_0", {"STRATA_METAL_AUTOTUNE": "0", "STRATA_POLY_BCO_COLD_PREFIX_SPLIT": "0", "STRATA_METAL_KV_COW": "1", "STRATA_METAL_QSA_NVFP4_FAST": "1"}),
         ):
             got_rb, _, _, _, _, _ = run_cold_bco_split_case(
                 exe, tree256_model, "nvfp4", cold_prefix, cold_sufs, cold_max_new, cenv,
@@ -1837,6 +1850,7 @@ def main() -> int:
                 exe, tree256_model, stop_prefix_a + suf, cold_max_new, max_ctx=512, prompt_batch=64,
                 kv_flag="--kv-grow",
                 extra_args=("--kv", "nvfp4", "--metal-optimize", "--metal-memory", "balanced"),
+                env_overrides={"STRATA_METAL_AUTOTUNE": "0", "STRATA_METAL_QSA_NVFP4_FAST": "1"},
             )
             for suf in stop_sufs_a
         ]

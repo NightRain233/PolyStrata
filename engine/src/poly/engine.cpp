@@ -7654,9 +7654,45 @@ uint64_t Engine::capture_kv_cow_prefix(int64_t at, int64_t tail_end, uint8_t* ta
 #endif
 }
 
-size_t Engine::kv_cow_capture_bytes() const noexcept {
+bool Engine::supports_kv_cow_promote() const noexcept {
+#if defined(STRATA_GPU_METAL)
+    return supports_kv_cow_prefix();
+#else
+    return false;
+#endif
+}
+
+size_t Engine::kv_cow_capture_bytes(int64_t at) const noexcept {
 #if defined(STRATA_POLY_HAS_KV_COW)
-    size_t total = kv_cow_pfx_ ? kv_cow_pfx_->bytes : 0;
+    if (kv_cow_pfx_) {
+#if defined(STRATA_GPU_METAL)
+        const int64_t idx_blk = kv_cow_idx_block();
+        if (at > kv_cow_pfx_len_ && idx_blk > 0 && (at % idx_blk) == 0) {
+            size_t exact = 0;
+            bool exact_ok = true;
+            bool any_kv_cow = false;
+            for (const Buf& b : bufs_) {
+                if (!b.kv_cow) continue;
+                any_kv_cow = true;
+                if (b.per <= 0 || (at % b.per) != 0) {
+                    exact_ok = false;
+                    break;
+                }
+                exact += size_t(at / b.per) * b.bytes;
+            }
+            if (exact_ok && any_kv_cow) return exact;
+        }
+        size_t total = kv_cow_pfx_->bytes;
+        for (const Buf& b : bufs_)
+            if (b.kv_cow) total += b.capacity;
+        return total;
+#else
+        (void) at;
+        return 0;
+#endif
+    }
+    (void) at;
+    size_t total = 0;
     for (const Buf& b : bufs_) {
         if (!b.kv_cow) continue;
 #if defined(STRATA_GPU_METAL)
@@ -7667,6 +7703,7 @@ size_t Engine::kv_cow_capture_bytes() const noexcept {
     }
     return total;
 #else
+    (void) at;
     return 0;
 #endif
 }

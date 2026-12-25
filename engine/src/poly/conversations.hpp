@@ -199,6 +199,24 @@ struct HasKvCowCaptureBytesApi<T, std::void_t<
     decltype(std::declval<const T&>().kv_cow_capture_bytes())
 >> : std::true_type {};
 
+/// Engines reporting whether hierarchical KV CoW prefix promotion (`at > bound_len`) is supported.
+template<class T, class = void>
+struct HasKvCowPromoteApi : std::false_type {};
+
+template<class T>
+struct HasKvCowPromoteApi<T, std::void_t<
+    decltype(std::declval<const T&>().supports_kv_cow_promote())
+>> : std::true_type {};
+
+/// Engines reporting target-length KV CoW capture bytes (`kv_cow_capture_bytes(at)`).
+template<class T, class = void>
+struct HasKvCowCaptureBytesAtApi : std::false_type {};
+
+template<class T>
+struct HasKvCowCaptureBytesAtApi<T, std::void_t<
+    decltype(std::declval<const T&>().kv_cow_capture_bytes(int64_t{}))
+>> : std::true_type {};
+
 /// Engines exposing aggregate Metal KV CoW prefix slab bytes across live slabs.
 template<class T, class = void>
 struct HasKvCowTotalBytesApi : std::false_type {};
@@ -1034,11 +1052,14 @@ public:
         if (!cow2_keep_live_supported()) return 0;
         Slot& s = cur();
         if (s.kv_cow_id != 0 && s.kv_cow_len == at) {
-            return cow2_has(s.kv_cow_id) ? s.kv_cow_id : 0;
+            return (cow2_bound_id() == s.kv_cow_id && cow2_bound_len_matches(at) && cow2_has(s.kv_cow_id))
+                       ? s.kv_cow_id
+                       : 0;
         }
         const bool promote_deeper =
             (s.kv_cow_id != 0 && at > s.kv_cow_len && cow2_has(s.kv_cow_id) &&
-             cow2_bound_id() == s.kv_cow_id && rows_covered_by(s, at));
+             cow2_bound_id() == s.kv_cow_id && cow2_bound_len_matches(s.kv_cow_len) &&
+             cow2_promote_supported() && rows_covered_by(s, at));
         const bool fresh_capture =
             (s.kv_cow_id == 0 && cow2_bound_id() == 0 && rows_covered_by(s, at));
         if (!promote_deeper && !fresh_capture) return 0;
@@ -1355,6 +1376,24 @@ public:
         cut(s, at);
         s.incomplete = true;
         e_.load_state(state_ptr_for_load(s, at), at);
+        if (s.kv_cow_id != 0) {
+            if (cow2_bound_id() != s.kv_cow_id) {
+                release_slot_kv_cow(s);
+                s.rows.clear();
+            } else if constexpr (detail::HasKvCowBoundLenApi<E>::value) {
+                const int64_t blen = e_.kv_cow_bound_len();
+                if (blen <= 0) {
+                    release_slot_kv_cow(s);
+                    s.rows.clear();
+                } else if (blen < s.kv_cow_len || at < s.kv_cow_len) {
+                    s.kv_cow_len = std::min(at, blen);
+                    s.rows.clear();
+                }
+            } else if (at < s.kv_cow_len) {
+                s.kv_cow_len = at;
+                s.rows.clear();
+            }
+        }
         return at;
     }
     /// The first n tokens of the conversation are the prompt the client sent.
@@ -4183,14 +4222,28 @@ private:
         if constexpr (detail::HasKvCowBoundLenApi<E>::value) return e_.kv_cow_bound_len();
         return 0;
     }
+    bool cow2_bound_len_matches(int64_t want) const noexcept {
+        if constexpr (detail::HasKvCowBoundLenApi<E>::value) return e_.kv_cow_bound_len() == want;
+        (void) want;
+        return true;
+    }
     bool cow2_keep_live_supported() const noexcept {
         return detail::HasKvCowKeepLiveApi<E>::value && cow2_supported();
     }
-    bool cow2_has_capture_bytes() const noexcept {
-        return detail::HasKvCowCaptureBytesApi<E>::value;
+    bool cow2_promote_supported() const noexcept {
+        if constexpr (detail::HasKvCowPromoteApi<E>::value) return e_.supports_kv_cow_promote();
+        return false;
     }
-    size_t cow2_capture_bytes() const noexcept {
-        if constexpr (detail::HasKvCowCaptureBytesApi<E>::value) return e_.kv_cow_capture_bytes();
+    bool cow2_has_capture_bytes() const noexcept {
+        return detail::HasKvCowCaptureBytesAtApi<E>::value || detail::HasKvCowCaptureBytesApi<E>::value;
+    }
+    size_t cow2_capture_bytes(int64_t at = -1) const noexcept {
+        if constexpr (detail::HasKvCowCaptureBytesAtApi<E>::value) return e_.kv_cow_capture_bytes(at);
+        else if constexpr (detail::HasKvCowCaptureBytesApi<E>::value) {
+            (void) at;
+            return e_.kv_cow_capture_bytes();
+        }
+        (void) at;
         return 0;
     }
     uint64_t cow2_capture_keep_live(int64_t at) {
@@ -4339,14 +4392,15 @@ private:
             need_capture = true;
         } else {
             if (!cow2_has(s.kv_cow_id) || cow2_bound_id() != s.kv_cow_id ||
+                !cow2_bound_len_matches(s.kv_cow_len) ||
                 s.kv_cow_len <= cow2_min_len() || (s.kv_cow_len % blk) != 0)
                 return Restored::other;
             if (at == s.kv_cow_len) {
                 cow_len = s.kv_cow_len;
             } else if (at > s.kv_cow_len) {
                 const int64_t aligned_at = (at / blk) * blk;
-                if ((at % blk) == 0 && aligned_at > s.kv_cow_len && cow2_keep_live_supported() &&
-                    rows_covered_by(s, aligned_at)) {
+                if (aligned_at > s.kv_cow_len && cow2_keep_live_supported() &&
+                    cow2_promote_supported() && rows_covered_by(s, aligned_at)) {
                     cow_len = aligned_at;
                     need_capture = true;
                     promote_deeper = true;
@@ -4394,7 +4448,7 @@ private:
             id = s.kv_cow_id;
         } else {
             if (cow2_has_capture_bytes()) {
-                const size_t est_cow = cow2_capture_bytes();
+                const size_t est_cow = cow2_capture_bytes(cow_len);
                 const size_t est_total = (est_cow > SIZE_MAX - tail_bytes) ? SIZE_MAX : (est_cow + tail_bytes);
                 if (est_total > budget || (auto_admit && !auto_admit(est_total)) ||
                     !fit_auto_pins(cur_blobs, est_total, keep_ptr)) {

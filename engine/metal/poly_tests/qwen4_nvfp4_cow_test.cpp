@@ -580,6 +580,7 @@ void run_suite1(const char* exe, const std::string& f256, const std::string& f64
         auto args_on = base_args;  args_on[2] = f_on.path;
         auto args_off = base_args; args_off[2] = f_off.path;
         const std::vector<std::pair<std::string, std::string>> fast_env = {
+            {"STRATA_METAL_QSA_A10_FAST", "0"},
             {"STRATA_METAL_QSA_NVFP4_FAST", "1"},
             {"STRATA_METAL_QSA_A9_COW_FAST", "1"},
             {"STRATA_METAL_KV_COW_SFX_GROW", "0"},
@@ -611,11 +612,13 @@ void run_suite1(const char* exe, const std::string& f256, const std::string& f64
         auto args_1k = base_args; args_1k[2] = f_grow1k.path;
         auto args_0 = base_args;  args_0[2] = f_grow0.path;
         const std::vector<std::pair<std::string, std::string>> env_1k = {
+            {"STRATA_METAL_QSA_A10_FAST", "0"},
             {"STRATA_METAL_QSA_NVFP4_FAST", "1"},
             {"STRATA_METAL_QSA_A9_COW_FAST", "1"},
             {"STRATA_METAL_KV_COW_SFX_GROW", "1024"},
         };
         const std::vector<std::pair<std::string, std::string>> env_0 = {
+            {"STRATA_METAL_QSA_A10_FAST", "0"},
             {"STRATA_METAL_QSA_NVFP4_FAST", "1"},
             {"STRATA_METAL_QSA_A9_COW_FAST", "1"},
             {"STRATA_METAL_KV_COW_SFX_GROW", "0"},
@@ -647,6 +650,7 @@ void run_suite1(const char* exe, const std::string& f256, const std::string& f64
         TempFile f_on("/tmp/strata_nv4_cow_s1_promo_on_" + pid + ".bin");
         TempFile f_off("/tmp/strata_nv4_cow_s1_promo_off_" + pid + ".bin");
         const std::vector<std::pair<std::string, std::string>> promo_env = {
+            {"STRATA_METAL_QSA_A10_FAST", "0"},
             {"STRATA_METAL_QSA_NVFP4_FAST", "1"},
             {"STRATA_METAL_QSA_A9_COW_FAST", "1"},
             {"STRATA_METAL_KV_COW_SFX_GROW", "1024"},
