@@ -6731,7 +6731,7 @@ void Engine::free_kv_cow_slab(PfxSlab& slab) noexcept {
 #else
     if (split_) (void) cudaSetDevice(device_);
     try {
-        drop_all_recordings();
+        drop_non_indirect_recordings();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "strata-poly: kv_cow invalidate graphs warning: %s\n", e.what());
     }
@@ -6909,7 +6909,7 @@ void Engine::materialize_kv_cow_slab(const std::shared_ptr<PfxSlab>& slab_in, in
         if (kv_cow_pfx_) {
             detach_bound_kv_cow_pfx();
             slab_pin.release();
-            drop_all_recordings();
+            drop_non_indirect_recordings();
             kv_rows_ = cuda_kv_rows_cap(false, 0);
             {
                 AgainGuard guard(again_);
@@ -7019,7 +7019,7 @@ void Engine::materialize_kv_cow_slab(const std::shared_ptr<PfxSlab>& slab_in, in
     }
     std::vector<Kv> old_sfx;
     old_sfx.reserve(fresh.size());
-    drop_all_recordings();
+    drop_non_indirect_recordings();
     size_t net_added = 0;
     for (FreshKv& f : fresh) {
         Kv& slot_kv = kv_[f.kv_idx];
@@ -7059,7 +7059,7 @@ void Engine::handle_kv_cow_pos_change(int64_t pos) {
         metal_invalidate_graphs();
         kv_rows_ = metal_all_per_rows_cap();
 #else
-        drop_all_recordings();
+        drop_non_indirect_recordings();
         kv_rows_ = cuda_kv_rows_cap(false, 0);
 #endif
         {
@@ -7077,7 +7077,7 @@ void Engine::handle_kv_cow_pos_change(int64_t pos) {
             metal_invalidate_graphs();
 #else
             kv_rows_ = cuda_kv_rows_cap(true, kv_cow_pfx_len_);
-            drop_all_recordings();
+            drop_non_indirect_recordings();
 #endif
             {
                 AgainGuard guard(again_);
@@ -7244,7 +7244,7 @@ uint64_t Engine::capture_kv_cow_prefix(int64_t at, int64_t tail_end, uint8_t* ta
             fresh.push_back(std::move(f));
         }
         slab = init_kv_cow_slab(at, idx_blk, tail_end);
-        drop_all_recordings();
+        drop_non_indirect_recordings();
         kv_cow_slabs_.emplace(slab->id, slab);
     } catch (const std::exception&) {
         if (slab) kv_cow_slabs_.erase(slab->id);
@@ -7594,7 +7594,7 @@ uint64_t Engine::capture_kv_cow_prefix_keep_live(int64_t at) {
     bool swapped = false;
     bool bytes_added = false;
     try {
-        drop_all_recordings();
+        drop_non_indirect_recordings();
         size_t added = 0;
         for (FreshKv& f : fresh) {
             added += f.kv.mapped;
@@ -7684,7 +7684,7 @@ bool Engine::mount_kv_cow_prefix(uint64_t id, int64_t len) {
             metal_invalidate_graphs();
             kv_rows_ = metal_all_per_rows_cap();
 #else
-            drop_all_recordings();
+            drop_non_indirect_recordings();
             kv_rows_ = cuda_kv_rows_cap(false, 0);
 #endif
             {
@@ -7711,7 +7711,7 @@ bool Engine::mount_kv_cow_prefix(uint64_t id, int64_t len) {
 #if defined(STRATA_GPU_METAL)
         metal_invalidate_graphs();
 #else
-        drop_all_recordings();
+        drop_non_indirect_recordings();
 #endif
         {
             AgainGuard guard(again_);
@@ -7912,7 +7912,7 @@ void Engine::copy_seq(int from, int to) {
             metal_invalidate_graphs();
             kv_rows_ = kv_cow_pfx_ ? (kv_cow_pfx_len_ + metal_kv_cow_sfx_rows_cap()) : metal_all_per_rows_cap();
 #else
-            drop_all_recordings();
+            drop_non_indirect_recordings();
             kv_rows_ = cuda_kv_rows_cap(kv_cow_pfx_ != nullptr, kv_cow_pfx_len_);
 #endif
             {
@@ -7981,6 +7981,19 @@ bool Engine::metal_copy_seq_df2_batch_enabled() noexcept {
 #endif
 }
 
+bool Engine::parse_cuda_copy_seq_batch_env(const char* raw) noexcept {
+    return raw != nullptr && raw[0] == '1' && raw[1] == '\0';
+}
+
+bool Engine::cuda_copy_seq_batch_enabled() noexcept {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL) || defined(STRATA_USE_HIP) || defined(__HIPCC__)
+    return false;
+#else
+    static const bool on = parse_cuda_copy_seq_batch_env(std::getenv("STRATA_POLY_CUDA_COPY_SEQ_BATCH"));
+    return on;
+#endif
+}
+
 double Engine::default_dcut_min_slope() const noexcept {
 #if defined(STRATA_GPU_METAL)
     return solo_df2_chain_tuned() ? 0.05 : 0.16;
@@ -8024,7 +8037,7 @@ float Engine::effective_dflash2_conf_cut() const noexcept {
 
 void Engine::copy_seq_many(int from, const std::vector<int>& dsts) {
     if (dsts.empty()) return;
-    if ((!metal_copy_seq_batch_enabled() && !metal_copy_seq_df2_batch_enabled()) ||
+    if ((!metal_copy_seq_batch_enabled() && !metal_copy_seq_df2_batch_enabled() && !cuda_copy_seq_batch_enabled()) ||
         dsts.size() <= 1 || next_ != nullptr || basinkv_paged()) {
         for (int to : dsts) copy_seq(from, to);
         return;
@@ -8072,6 +8085,13 @@ void Engine::copy_seq_many(int from, const std::vector<int>& dsts) {
     const int64_t src_pfx_blocks = kv_cow_pfx_blocks_;
 #endif
 
+    // Protect source and all destinations from kv_reclaim_hook_ eviction while Pass 1 maps KV/suffix pages.
+    std::vector<int> protect_seqs;
+    protect_seqs.reserve(1 + clean_dsts.size());
+    protect_seqs.push_back(from);
+    protect_seqs.insert(protect_seqs.end(), clean_dsts.begin(), clean_dsts.end());
+    ActiveProtectScope active_protect(pipeline_root(), protect_seqs.data(), (int) protect_seqs.size());
+
     // Pass 1: Attach/detach KV CoW prefix slabs and pre-reserve KV/sfx pages before any GPU D2D copies.
 #if defined(STRATA_POLY_HAS_KV_COW)
     bool any_pfx_changed = false;
@@ -8091,7 +8111,7 @@ void Engine::copy_seq_many(int from, const std::vector<int>& dsts) {
 #if defined(STRATA_GPU_METAL)
                 metal_invalidate_graphs();
 #else
-                drop_all_recordings();
+                drop_non_indirect_recordings();
 #endif
                 any_pfx_changed = true;
             }
@@ -8127,10 +8147,25 @@ void Engine::copy_seq_many(int from, const std::vector<int>& dsts) {
     // Pass 2: Enqueue all src -> dst KV/buf/state D2D copies asynchronously on st_ with ONE final sync_st().
     hold(from);
     if (pos_ < pos) throw KvFull("copy_seq_many: source sequence was evicted during KV growth");
+#if defined(STRATA_POLY_HAS_KV_COW)
+    if (kv_cow_pfx_.get() != src_pfx.get() || kv_cow_pfx_len_ != src_pfx_len)
+        throw KvFull("copy_seq_many: source KV CoW binding changed during KV growth");
+#endif
     const std::vector<Buf> src = bufs_;
     const float* state = state_;
     for (int to : clean_dsts) {
         hold(to);
+#if defined(STRATA_GPU_METAL)
+        const bool kv_grow_active = opt_.metal_balanced && opt_.kv_grow;
+#else
+        const bool kv_grow_active = !kv_.empty() && opt_.kv_resident <= 0;
+#endif
+        if (pos > 0 && kv_grow_active && kv_rows_ < pos)
+            throw KvFull("copy_seq_many: destination sequence was evicted during KV growth");
+#if defined(STRATA_POLY_HAS_KV_COW)
+        if (kv_cow_pfx_.get() != src_pfx.get() || kv_cow_pfx_len_ != src_pfx_len)
+            throw KvFull("copy_seq_many: destination KV CoW binding changed during KV growth");
+#endif
         for (size_t i = 0; i < bufs_.size(); ++i) {
             const Buf& b = src[i];
             size_t bytes = 0;
@@ -8476,6 +8511,125 @@ void Engine::drop_all_recordings() {
         q.full_window_passes.clear(); q.tail = q.tail_picks = q.tail_picks_logits = q.tail_topk = nullptr;
     }
     recorded_ = false;
+    full_graph_synced_ = false;
+#endif
+}
+
+void Engine::drop_non_indirect_recordings() {
+#if !defined(STRATA_GPU_METAL)
+    std::vector<void*> preserved;
+    size_t preserved_step_entries = 0;
+    for (const auto& [k, g] : step_passes_) {
+        if (poly::is_indirect_step_wkey(k)) {
+            ++preserved_step_entries;
+            if (g) preserved.push_back(g);
+        }
+    }
+    std::sort(preserved.begin(), preserved.end());
+    preserved.erase(std::unique(preserved.begin(), preserved.end()), preserved.end());
+
+    const auto is_preserved = [&](void* g) noexcept {
+        return std::binary_search(preserved.begin(), preserved.end(), g);
+    };
+
+    bool graphs_all_preserved = (graphs_.size() == preserved.size());
+    if (graphs_all_preserved) {
+        for (void* g : graphs_) {
+            if (!is_preserved(g)) {
+                graphs_all_preserved = false;
+                break;
+            }
+        }
+    }
+
+    bool has_non_indirect = !graphs_all_preserved || (arch_graph_count() > 0) ||
+                            !passes_.empty() || !pass_used_.empty() ||
+                            !full_eval_passes_.empty() || !full_window_passes_.empty() ||
+                            tail_ != nullptr || tail_picks_ != nullptr ||
+                            tail_picks_logits_ != nullptr || tail_topk_ != nullptr ||
+                            (step_passes_.size() != preserved_step_entries);
+    if (!has_non_indirect) {
+        for (const Layer& l : layers_) {
+            if (!l.heads.empty() || !l.shared.empty() || !l.tail.empty() ||
+                !l.card_moe.empty() || !l.rows_heads.empty() || !l.rows_tails.empty()) {
+                has_non_indirect = true;
+                break;
+            }
+        }
+    }
+    if (!has_non_indirect) {
+        for (const Seq& q : seqs_) {
+            if (!q.heads.empty() || !q.passes.empty() || !q.pass_used.empty() ||
+                !q.full_eval_passes.empty() || !q.full_window_passes.empty() ||
+                q.tail != nullptr || q.tail_picks != nullptr ||
+                q.tail_picks_logits != nullptr || q.tail_topk != nullptr) {
+                has_non_indirect = true;
+                break;
+            }
+        }
+    }
+    if (!has_non_indirect) {
+        full_graph_synced_ = false;
+        return;
+    }
+
+    finish_async_loan_return(true);
+    ck(cudaDeviceSynchronize(), "dropping non-indirect recordings");
+    std::vector<void*> kept_graphs;
+    kept_graphs.reserve(preserved.size());
+    for (void* g : graphs_) {
+        if (is_preserved(g)) {
+            kept_graphs.push_back(g);
+        } else {
+            ck(cudaGraphExecDestroy((cudaGraphExec_t) g), "a recording");
+        }
+    }
+    graphs_ = std::move(kept_graphs);
+    clear_arch_graphs();
+    for (Layer& l : layers_) {
+        l.heads.clear();
+        l.shared.clear();
+        l.tail.clear();
+        l.card_moe.clear();
+        l.rows_heads.clear();
+        l.rows_tails.clear();
+        if (preserved.empty()) l.card = -1;
+    }
+    passes_.clear();
+    pass_used_.clear();
+    full_eval_passes_.clear();
+    full_window_passes_.clear();
+    for (auto it = step_passes_.begin(); it != step_passes_.end();) {
+        if (poly::is_indirect_step_wkey(it->first)) {
+            ++it;
+        } else {
+            it = step_passes_.erase(it);
+        }
+    }
+    for (auto it = step_used_.begin(); it != step_used_.end();) {
+        if (is_preserved(it->first)) {
+            ++it;
+        } else {
+            it = step_used_.erase(it);
+        }
+    }
+    for (auto it = rec_made_.begin(); it != rec_made_.end();) {
+        if (is_preserved(it->first)) {
+            ++it;
+        } else {
+            it = rec_made_.erase(it);
+        }
+    }
+    tail_ = tail_picks_ = tail_picks_logits_ = tail_topk_ = nullptr;
+    for (Seq& q : seqs_) {
+        q.heads.clear();
+        q.passes.clear();
+        q.pass_used.clear();
+        q.full_eval_passes.clear();
+        q.full_window_passes.clear();
+        q.tail = q.tail_picks = q.tail_picks_logits = q.tail_topk = nullptr;
+    }
+    if (preserved.empty()) recorded_ = false;
     full_graph_synced_ = false;
 #endif
 }
@@ -9275,7 +9429,7 @@ size_t Engine::release_card_kv() {
         metal_invalidate_graphs();
         kv_rows_ = metal_all_per_rows_cap();
 #else
-        drop_all_recordings();
+        drop_non_indirect_recordings();
         kv_rows_ = cuda_kv_rows_cap(false, 0);
 #endif
         {
@@ -19662,7 +19816,7 @@ void Engine::reset() {
         metal_invalidate_graphs();
         kv_rows_ = metal_all_per_rows_cap();
 #else
-        drop_all_recordings();
+        drop_non_indirect_recordings();
         kv_rows_ = cuda_kv_rows_cap(false, 0);
 #endif
         {
@@ -35309,7 +35463,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
             }
         } indirect_guard{*this, false};
         bool use_indirect_wkey = false;
-        if (!any_cow && step_indirect_meta_eligible(R, is_multi || ro_verify_) &&
+        if (step_indirect_meta_eligible(R, is_multi || ro_verify_) &&
             prepare_step_indirect_meta(rows.data(), R)) {
             indirect_guard.active = true;
             use_indirect_wkey = true;
@@ -35325,7 +35479,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
             const int row_mode = is_multi ? (is_multi_mtp ? 11 : 10)
                                           : (guesses ? (any_guess ? (1 + (int) snap_dtype_) : (5 + (int) snap_dtype_))
                                                      : 0);
-            poly::append_indirect_step_wkey(wkey, max_rk, step_wkey_gdn_mode_key(), row_mode);
+            poly::append_indirect_step_wkey(wkey, max_rk, step_wkey_gdn_mode_key(), row_mode, any_cow ? 1 : 0);
         } else if (use_canon_wkey && (int) rcow.size() == R && step_wkey_uses_max_room(R)) {
             int max_rk = 0;
             for (int i = 0; i < R; ++i) {
@@ -36697,7 +36851,7 @@ void Engine::step_batch(const int* seqs, const int32_t* tokens, const int* row_c
             }
         } indirect_guard{*this, false};
         bool use_indirect_wkey = false;
-        if (!any_cow && step_indirect_meta_eligible(R, false) &&
+        if (step_indirect_meta_eligible(R, false) &&
             prepare_step_indirect_meta(rows.data(), R)) {
             indirect_guard.active = true;
             use_indirect_wkey = true;
@@ -36710,7 +36864,7 @@ void Engine::step_batch(const int* seqs, const int32_t* tokens, const int* row_c
                 if (i == 0 || rk > max_rk) max_rk = rk;
             }
             pos_ = keep;
-            poly::append_indirect_step_wkey(wkey, max_rk, step_wkey_gdn_mode_key(), 12);
+            poly::append_indirect_step_wkey(wkey, max_rk, step_wkey_gdn_mode_key(), 12, any_cow ? 1 : 0);
         } else
 #endif
         {

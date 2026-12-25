@@ -1316,11 +1316,15 @@ public:
     /// Sequence `to` becomes what sequence `from` is: its position, state, rows and pictures, copied on the card.
     void copy_seq(int from, int to);
     /// Batched variant of copy_seq(): pre-reserves KV for every destination in `dsts` and enqueues all D2D copies
-    /// asynchronously on st_ with a single final synchronization (STRATA_METAL_COPY_SEQ_BATCH=1 on Metal, default OFF).
+    /// asynchronously on st_ with a single final synchronization (STRATA_METAL_COPY_SEQ_BATCH=1 on Metal,
+    /// STRATA_POLY_CUDA_COPY_SEQ_BATCH=1 on CUDA; default OFF).
     void copy_seq_many(int from, const std::vector<int>& dsts);
     static bool metal_copy_seq_batch_enabled() noexcept;
     /// Opt-in batched Pass 3 (`on_copy_seq_many` + `df2_->copy_slot_many` + fast slot init; STRATA_METAL_COPY_SEQ_DF2_BATCH=1, default OFF).
     static bool metal_copy_seq_df2_batch_enabled() noexcept;
+    /// Opt-in batched CUDA sequence KV/state fanout (STRATA_POLY_CUDA_COPY_SEQ_BATCH=1, default OFF; CUDA-only).
+    static bool parse_cuda_copy_seq_batch_env(const char* raw) noexcept;
+    static bool cuda_copy_seq_batch_enabled() noexcept;
     /// Whether Metal's MTLSharedEvent doorbell (which adds deferred CPU expert sums directly into fo_)
     /// is valid for this architecture when --defer-rank >= 0.
     virtual bool metal_bell_defer_ok() const { return true; }
@@ -1517,6 +1521,9 @@ protected:
     virtual void kv_to_host(int64_t pos) { (void) pos; }
     /// Every recording dropped: the launches of the next calls are recorded again (the layers' plan changed)
     void drop_all_recordings();
+    /// Drops all recordings except device-indirect step graphs (`kIndirectWkeySentinel`), which read KV slab
+    /// pointers through the in-place `d_seg_slots_` table and stay valid across KV CoW transitions.
+    void drop_non_indirect_recordings();
     virtual void on_before_step(const int* seqs, int n) {
         (void) seqs;
         (void) n;

@@ -12154,7 +12154,9 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
 
         const int kv_mode = nv4 ? kQsaSegNvfp4 : (q4 ? kQsaSegQ4_0 : (q8 ? kQsaSegQ8_0 : kQsaSegFp16));
         bool idx_q_seg_done = false;
-        if (!stable_decision_read && !store_only && kv_mode == kQsaSegFp16 &&
+        // q4_attn_prep_f16_seg writes directly to sl.k_primary[dst_row] without subtracting sl.pfx_len;
+        // when any_cow is active, use head_norm_rope_rows + CoW-aware q4_kv_store_seg instead.
+        if (!any_cow && !stable_decision_read && !store_only && kv_mode == kQsaSegFp16 &&
             head_dim_ > 0 && head_dim_ <= 256 && (!any_sparse || (idx_dim_ > 0 && idx_dim_ <= 256))) {
             q4_attn_prep_f16_seg(qg_, kraw_, v_, fp(B.q_norm), fp(B.k_norm),
                                  q_, layer_slots, row_map, at,

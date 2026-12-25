@@ -2144,6 +2144,277 @@ void run_cow_v3_prefill_bench(cudaStream_t st) {
 }
 #endif
 
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+// Verifies CUDA Graph capture + replay with `any_cow=true` (`TWO_SEG=true`) + `d_row_map != nullptr`
+// (indirect row map), where `d_slots`, `d_row_map`, and `d_at` are updated in-place between replays
+// (swapping prefix/suffix bindings, attaching a prefix to a previously contiguous slot, and changing `pfx_len`)
+// WITHOUT recapturing the graph, across both `q8_0` and `nvfp4` (both FP32 split-K and TC verify paths).
+void run_cow_indirect_graph_test(cudaStream_t st) {
+    const int n_head = 16, n_kv = 2, hd = 256;
+    const int idx_heads = 4, idx_dim = 128, idx_block = 4, top_blocks = 128;
+    const int kv_dim = n_kv * hd;
+    const float scale = 1.0f / std::sqrt((float) hd);
+    const int n_slots = 4;
+    const int n_rows = 6;
+    const int pfx_a_len = 2048, pfx_a_blks = pfx_a_len / idx_block;
+    const int pfx_b_len = 1024, pfx_b_blks = pfx_b_len / idx_block;
+    const int max_blocks = (pfx_a_len + 512 + idx_block - 1) / idx_block;
+    const int sel_cap = top_blocks * idx_block + idx_block;
+    const size_t part_floats =
+        std::max<size_t>((size_t) n_rows * (size_t) max_blocks,
+                         (size_t) 16 * (size_t) n_head * (size_t) ((sel_cap + 63) / 64) * (size_t) (hd + 2));
+    const size_t q8_bytes = (size_t) n_rows * ((size_t) n_head * hd / 32) * 36;
+
+    std::printf("\n--- 2-Segment KV CoW + Indirect Graph (d_row_map + in-place d_slots update) Parity ---\n");
+
+    for (bool use_tc : {false, true}) {
+        for (int kv_mode : {kQsaSegQ8_0, kQsaSegNvfp4}) {
+            std::mt19937 rng(91337u + (unsigned) kv_mode * 131u + (use_tc ? 53u : 0u));
+            std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+
+            // Build two distinct immutable prefix slabs: pfx_a (2048 rows) and pfx_b (1024 rows).
+            SlotPools pfx_a, pfx_b;
+            auto init_pfx = [&](SlotPools& p, int plen, int pblks) {
+                alloc_slot_pool(p, kv_mode, plen, n_kv, hd, true, idx_dim, pblks);
+                std::vector<float> hk((size_t) plen * kv_dim), hv((size_t) plen * kv_dim);
+                for (float& x : hk) x = dist(rng);
+                for (float& x : hv) x = dist(rng);
+                DevBuf<float> dk, dv;
+                dk.upload(hk);
+                dv.upload(hv);
+                fill_pool_rows(p, kv_mode, dk.ptr, dv.ptr, 0, plen, n_kv, hd, st);
+                std::vector<float> hpool((size_t) pblks * idx_dim);
+                for (float& x : hpool) x = dist(rng);
+                p.idx_pool.upload(hpool);
+                CK(cudaStreamSynchronize(st));
+            };
+            init_pfx(pfx_a, pfx_a_len, pfx_a_blks);
+            init_pfx(pfx_b, pfx_b_len, pfx_b_blks);
+            const PoolSnapshot pfx_a_snap = snap_pool(pfx_a, kv_mode, true);
+            const PoolSnapshot pfx_b_snap = snap_pool(pfx_b, kv_mode, true);
+
+            struct SlotCfg {
+                const SlotPools* pfx;
+                int pfx_len;
+                int tail_len;
+            };
+            struct StagePools {
+                std::vector<SlotPools> ref_pools;
+                std::vector<SlotPools> cow_tails;
+                std::vector<QsaSegSlot> h_ref_slots;
+                std::vector<QsaSegSlot> h_cow_slots;
+                DevBuf<QsaSegSlot> d_ref_slots;
+                QsaSegRowMap rm{};
+                std::vector<long long> h_at;
+            };
+
+            auto build_stage = [&](const std::vector<SlotCfg>& cfgs,
+                                   const std::vector<RowSpec>& rows) -> StagePools {
+                StagePools sp;
+                sp.ref_pools.resize((size_t) n_slots);
+                sp.cow_tails.resize((size_t) n_slots);
+                sp.h_ref_slots.resize((size_t) n_slots);
+                sp.h_cow_slots.resize((size_t) n_slots);
+                DevBuf<float> dk, dv;
+                for (int s = 0; s < n_slots; ++s) {
+                    const SlotCfg& c = cfgs[(size_t) s];
+                    const int pblks = c.pfx_len / idx_block;
+                    const int tcap = c.tail_len + 16;
+                    const int rcap = c.pfx_len + tcap;
+                    const int tblks_cap = (tcap + idx_block - 1) / idx_block;
+                    const int rblks_cap = pblks + tblks_cap;
+                    alloc_slot_pool(sp.ref_pools[(size_t) s], kv_mode, rcap, n_kv, hd, true, idx_dim, rblks_cap);
+                    alloc_slot_pool(sp.cow_tails[(size_t) s], kv_mode, tcap, n_kv, hd, true, idx_dim, tblks_cap);
+                    if (c.pfx && c.pfx_len > 0) {
+                        copy_pool_rows_d2d(sp.ref_pools[(size_t) s], 0, *c.pfx, 0, c.pfx_len, kv_mode, n_kv, hd, st);
+                        CK(cudaMemcpyAsync(sp.ref_pools[(size_t) s].idx_pool.ptr, c.pfx->idx_pool.ptr,
+                                           (size_t) pblks * idx_dim * sizeof(float), cudaMemcpyDeviceToDevice, st));
+                    }
+                    if (c.tail_len > 0) {
+                        std::vector<float> hk((size_t) c.tail_len * kv_dim), hv((size_t) c.tail_len * kv_dim);
+                        for (float& x : hk) x = dist(rng);
+                        for (float& x : hv) x = dist(rng);
+                        dk.upload(hk);
+                        dv.upload(hv);
+                        fill_pool_rows(sp.ref_pools[(size_t) s], kv_mode, dk.ptr, dv.ptr, c.pfx_len, c.tail_len, n_kv,
+                                       hd, st);
+                        fill_pool_rows(sp.cow_tails[(size_t) s], kv_mode, dk.ptr, dv.ptr, 0, c.tail_len, n_kv, hd, st);
+                    }
+                    const int tblks_init = c.tail_len / idx_block;
+                    if (tblks_init > 0) {
+                        std::vector<float> htp((size_t) tblks_init * idx_dim);
+                        for (float& x : htp) x = dist(rng);
+                        DevBuf<float> dtp;
+                        dtp.upload(htp);
+                        const size_t bytes = (size_t) tblks_init * idx_dim * sizeof(float);
+                        CK(cudaMemcpyAsync(sp.ref_pools[(size_t) s].idx_pool.ptr + (size_t) pblks * idx_dim,
+                                           dtp.ptr, bytes, cudaMemcpyDeviceToDevice, st));
+                        CK(cudaMemcpyAsync(sp.cow_tails[(size_t) s].idx_pool.ptr,
+                                           dtp.ptr, bytes, cudaMemcpyDeviceToDevice, st));
+                        CK(cudaStreamSynchronize(st));
+                    }
+                    std::vector<float> hring((size_t) 32 * idx_dim);
+                    for (float& x : hring) x = dist(rng);
+                    sp.ref_pools[(size_t) s].idx_raw_ring.upload(hring);
+                    sp.cow_tails[(size_t) s].idx_raw_ring.upload(hring);
+                    CK(cudaStreamSynchronize(st));
+
+                    bind_seg_slot(sp.h_ref_slots[(size_t) s], sp.ref_pools[(size_t) s], nullptr, kv_mode, 0, 0);
+                    bind_seg_slot(sp.h_cow_slots[(size_t) s], sp.cow_tails[(size_t) s],
+                                  c.pfx_len > 0 ? c.pfx : nullptr, kv_mode, c.pfx_len, pblks);
+                }
+                sp.d_ref_slots.upload(sp.h_ref_slots);
+                sp.h_at.resize((size_t) (2 * n_rows));
+                for (int r = 0; r < n_rows; ++r) {
+                    sp.rm.slot[r] = (uint8_t) rows[(size_t) r].slot;
+                    sp.h_at[(size_t) (2 * r)] = rows[(size_t) r].pos;
+                    sp.h_at[(size_t) (2 * r + 1)] = rows[(size_t) r].pos;
+                }
+                return sp;
+            };
+
+            // Stage 1 (Capture + Replay 1): mixed pfx_a(2048), contiguous(0), pfx_b(1024), pfx_a(2048).
+            const StagePools stage1 = build_stage(
+                {{&pfx_a, pfx_a_len, 63}, {nullptr, 0, 256}, {&pfx_b, pfx_b_len, 127}, {&pfx_a, pfx_a_len, 192}},
+                {{0, 2048 + 63}, {0, 2048 + 64}, {1, 256}, {2, 1024 + 127}, {2, 1024 + 128}, {3, 2048 + 192}});
+
+            // Stage 2 (Replay 2 WITHOUT recapturing graph!):
+            //  - Slot 0 and Slot 2 swap prefix slabs (pfx_b <-> pfx_a) + suffix pools
+            //  - Slot 1 transitions from contiguous (pfx_len=0) -> pfx_b (pfx_len=1024)
+            //  - Slot 3 shrinks pfx_len from 2048 -> sub-prefix 1024 of pfx_a
+            //  - Row map is permuted in place: [2, 2, 3, 0, 0, 1]
+            const StagePools stage2 = build_stage(
+                {{&pfx_b, pfx_b_len, 127}, {&pfx_b, pfx_b_len, 95}, {&pfx_a, pfx_a_len, 63}, {&pfx_a, 1024, 159}},
+                {{2, 2048 + 63}, {2, 2048 + 64}, {3, 1024 + 159}, {0, 1024 + 127}, {0, 1024 + 128}, {1, 1024 + 95}});
+
+            std::vector<float> h_q((size_t) n_rows * n_head * hd);
+            std::vector<float> h_qg((size_t) n_rows * n_head * 2 * hd);
+            std::vector<float> h_k((size_t) n_rows * kv_dim);
+            std::vector<float> h_v((size_t) n_rows * kv_dim);
+            std::vector<float> h_idx_q((size_t) n_rows * idx_heads * idx_dim);
+            std::vector<float> h_idx_kraw((size_t) n_rows * idx_dim);
+            std::vector<float> h_idx_knorm((size_t) idx_dim, 1.0f);
+            for (float& x : h_q) x = dist(rng);
+            for (float& x : h_qg) x = dist(rng);
+            for (float& x : h_k) x = dist(rng);
+            for (float& x : h_v) x = dist(rng);
+            for (float& x : h_idx_q) x = dist(rng);
+            for (float& x : h_idx_kraw) x = dist(rng);
+
+            DevBuf<float> d_q, d_qg, d_k, d_v, d_idx_q, d_idx_kraw, d_idx_knorm;
+            d_q.upload(h_q); d_qg.upload(h_qg); d_k.upload(h_k); d_v.upload(h_v);
+            d_idx_q.upload(h_idx_q); d_idx_kraw.upload(h_idx_kraw); d_idx_knorm.upload(h_idx_knorm);
+
+            DevBuf<QsaSegSlot> d_slots((size_t) n_slots);
+            DevBuf<QsaSegRowMap> d_rm(1);
+            DevBuf<long long> d_at((size_t) (2 * n_rows));
+            DevBuf<float> d_scratch(part_floats);
+            DevBuf<float> d_score_ref((size_t) n_rows * (size_t) max_blocks);
+            DevBuf<float> d_score_cow((size_t) n_rows * (size_t) max_blocks);
+            DevBuf<int32_t> d_sel_ids_ref((size_t) n_rows * sel_cap), d_sel_ids_cow((size_t) n_rows * sel_cap);
+            DevBuf<int32_t> d_sel_cnt_ref((size_t) n_rows), d_sel_cnt_cow((size_t) n_rows);
+            DevBuf<float> d_out_ref((size_t) n_rows * n_head * hd);
+            DevBuf<float> d_out_eager((size_t) n_rows * n_head * hd);
+            DevBuf<float> d_out_graph((size_t) n_rows * n_head * hd);
+            DevBuf<uint8_t> d_q8_ref(q8_bytes), d_q8_eager(q8_bytes), d_q8_graph(q8_bytes);
+
+            // Poison host row_map so any accidental fallback from d_row_map to host row_map fails immediately.
+            QsaSegRowMap poison_rm{};
+            for (int r = 0; r < n_rows; ++r) poison_rm.slot[r] = 3u;
+
+            q4_qsa_v3_override(use_tc ? 1 : 2);
+
+            auto launch_pipeline = [&](const QsaSegSlot* slots_ptr, QsaSegRowMap host_rm,
+                                       const QsaSegRowMap* dev_rm, bool any_cow,
+                                       float* score_ptr, int32_t* sel_ids_ptr, int32_t* sel_cnt_ptr,
+                                       float* out_ptr, uint8_t* q8_ptr) {
+                q4_idx_store_pool_seg(d_idx_kraw.ptr, d_idx_knorm.ptr, slots_ptr, host_rm, d_at.ptr,
+                                      idx_dim, idx_block, 64, 0.99f, 1, n_rows, 1e-6f, st, dev_rm);
+                q4_kv_store_seg(d_k.ptr, d_v.ptr, slots_ptr, host_rm, d_at.ptr,
+                                kv_mode, n_kv, hd, 0, n_rows, st, dev_rm);
+                q4_qsa_score_seg(d_idx_q.ptr, slots_ptr, host_rm, d_at.ptr, score_ptr,
+                                 max_blocks, max_blocks, top_blocks, idx_heads, idx_dim, idx_block, n_rows, st,
+                                 dev_rm, 0);
+                q4_qsa_topk_seg(score_ptr, max_blocks, sel_ids_ptr, sel_cap, sel_cnt_ptr,
+                                top_blocks, idx_block, d_at.ptr, n_rows, st);
+                const bool ok = q4_seg_attend(d_q.ptr, slots_ptr, host_rm, d_at.ptr,
+                                              sel_ids_ptr, sel_cap, sel_cnt_ptr,
+                                              out_ptr, d_scratch.ptr, part_floats,
+                                              kv_mode, true, sel_cap, hd, n_head, n_kv, 0, n_rows, scale, st,
+                                              d_qg.ptr, q8_ptr, dev_rm, any_cow);
+                if (!ok) {
+                    std::fprintf(stderr, "FAIL: q4_seg_attend returned false in indirect CoW test (kv=%s tc=%d)\n",
+                                 kv_mode_name(kv_mode), (int) use_tc);
+                    std::exit(1);
+                }
+            };
+
+            // Upload Stage 1 metadata and capture ONE indirect 2-segment CUDA Graph.
+            d_slots.upload(stage1.h_cow_slots);
+            d_rm.upload({stage1.rm});
+            d_at.upload(stage1.h_at);
+
+            cudaGraph_t graph = nullptr;
+            cudaGraphExec_t exec = nullptr;
+            CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+            launch_pipeline(d_slots.ptr, poison_rm, d_rm.ptr, true,
+                            d_score_cow.ptr, d_sel_ids_cow.ptr, d_sel_cnt_cow.ptr,
+                            d_out_graph.ptr, d_q8_graph.ptr);
+            CK(cudaStreamEndCapture(st, &graph));
+            CK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+
+            auto verify_stage = [&](const char* tag, const StagePools& sp) {
+                d_slots.upload(sp.h_cow_slots);
+                d_rm.upload({sp.rm});
+                d_at.upload(sp.h_at);
+                CK(cudaMemsetAsync(d_score_ref.ptr, 0, d_score_ref.count * sizeof(float), st));
+                CK(cudaMemsetAsync(d_score_cow.ptr, 0, d_score_cow.count * sizeof(float), st));
+                launch_pipeline(sp.d_ref_slots.ptr, sp.rm, nullptr, false,
+                                d_score_ref.ptr, d_sel_ids_ref.ptr, d_sel_cnt_ref.ptr,
+                                d_out_ref.ptr, d_q8_ref.ptr);
+                launch_pipeline(d_slots.ptr, poison_rm, d_rm.ptr, true,
+                                d_score_cow.ptr, d_sel_ids_cow.ptr, d_sel_cnt_cow.ptr,
+                                d_out_eager.ptr, d_q8_eager.ptr);
+                CK(cudaStreamSynchronize(st));
+                const auto oref = d_out_ref.download(d_out_ref.count);
+                const auto oeag = d_out_eager.download(d_out_eager.count);
+                const auto q8_eag = d_q8_eager.download(q8_bytes);
+
+                // Replay the SAME captured graph (no recapture!).
+                CK(cudaMemsetAsync(d_score_cow.ptr, 0, d_score_cow.count * sizeof(float), st));
+                CK(cudaGraphLaunch(exec, st));
+                CK(cudaStreamSynchronize(st));
+                const auto ogrp = d_out_graph.download(d_out_graph.count);
+                const auto q8_grp = d_q8_graph.download(q8_bytes);
+
+                const float diff_ref = max_abs_diff(oref, ogrp);
+                const bool exact_eager =
+                    (std::memcmp(oeag.data(), ogrp.data(), ogrp.size() * sizeof(float)) == 0) &&
+                    (std::memcmp(q8_eag.data(), q8_grp.data(), q8_bytes) == 0);
+                if (diff_ref > 1e-5f || !exact_eager) {
+                    std::fprintf(stderr,
+                                 "FAIL: CoW indirect graph %s mismatch kv=%s tc=%d diff_ref=%.3e exact_eager=%d\n",
+                                 tag, kv_mode_name(kv_mode), (int) use_tc, diff_ref, (int) exact_eager);
+                    std::exit(1);
+                }
+                std::printf("  PASS CoW-indirect-graph %-8s kv=%-5s tc=%d  diff_ref=%.2e graph==eager=bit-exact\n",
+                            tag, kv_mode_name(kv_mode), (int) use_tc, diff_ref);
+            };
+
+            verify_stage("replay-1", stage1);
+            verify_stage("replay-2", stage2);
+
+            CK(cudaGraphExecDestroy(exec));
+            CK(cudaGraphDestroy(graph));
+
+            assert_pool_unchanged(pfx_a, pfx_a_snap, kv_mode, true, "cow-indirect-graph-pfx-a");
+            assert_pool_unchanged(pfx_b, pfx_b_snap, kv_mode, true, "cow-indirect-graph-pfx-b");
+            q4_qsa_v3_override(-1);
+        }
+    }
+}
+#endif
+
 void run_cow_2seg_tests(cudaStream_t st, bool run_bench) {
     // Qwen4-35B-A3B exact shape: n_head=16, n_kv=2 (G=8), hd=256, idx_heads=4, idx_dim=128, idx_block=4, top_blocks=512
     // (Note: kIdxRawRing == 32 in qwen4.cu, so idx_block=4, top_blocks=512 gives 2048 selected cells per row.)
@@ -2191,6 +2462,12 @@ void run_cow_2seg_tests(cudaStream_t st, bool run_bench) {
                           {2, 1, 3, 2},
                           true, false, 16, 2, 128, 2, 64, 4, 32, false);
     }
+
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    // 4b. CoW + indirect row map (`d_row_map != nullptr`) CUDA Graph capture & replay across in-place
+    //     `d_slots` / `pfx_len` / `d_row_map` mutations without recapturing the graph.
+    run_cow_indirect_graph_test(st);
+#endif
 
     // 5. Coalesced 2-slab strided Q8_0 (attn_n=11, layer_idx=7, q8_rs = 11 * 2 * n_kv * hd) 2-seg CoW parity:
     //    covers q4_kv_store_seg + q4_seg_attend (TC + chunk + Graph), q4_seg_attend_generic (hd=128),
