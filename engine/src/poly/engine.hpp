@@ -4389,6 +4389,8 @@ protected:
 
     // Layer-split elastic KV, split adaptive swaps, and bounded pinned MTP row bounce (STRATA_POLY_SPLIT_ELASTIC=1).
     bool split_elastic_ = true;
+    /// Non-last split stage hint set in Engine::open() before load(): last stage may load an MTP draft block.
+    bool split_has_draft_ = false;
     size_t stage_pool_bytes_ = 0;
     float* h_mtp_bounce_ = nullptr;
     int h_mtp_bounce_rows_ = 0;

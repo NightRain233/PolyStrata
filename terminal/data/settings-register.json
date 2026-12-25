@@ -55171,6 +55171,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_SPLIT_BATCH_MTP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/split_batch_mtp.hpp",
+     "line": 36,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "1: enable cross-stage --batch-mtp speculative batching across --layer-split stages by allocating per-sequence rollback snapshots on non-last stages and forwarding draft_many()/step(..., guesses)/keep_step() across the split chain (default OFF).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_SPLIT_ELASTIC",
    "backends": [
     "cuda-hip"
