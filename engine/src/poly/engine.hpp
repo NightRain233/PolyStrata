@@ -1440,6 +1440,13 @@ public:
     void release_kv_cow_prefix(uint64_t id) noexcept;
     uint64_t kv_cow_bound_id() const noexcept;
     int64_t kv_cow_bound_len() const noexcept;
+    /// Parse STRATA_METAL_KV_COW_SFX_GROW: unset/empty/0/off/false/no -> 0 (default OFF);
+    /// 1/on/true/yes -> 1024; positive base-10 integer clamped to [256, kKvGrow] and rounded up to 64.
+    static int64_t parse_metal_kv_cow_sfx_grow_env(const char* raw) noexcept;
+    /// Active Metal KV CoW suffix growth step (0 = default kKvGrow path, else [256, kKvGrow]).
+    static int64_t metal_kv_cow_sfx_grow_step() noexcept;
+    /// Test-only override for STRATA_METAL_KV_COW_SFX_GROW (-1 = env default, 0 = off, >0 = explicit step).
+    static void set_metal_kv_cow_sfx_grow_for_test(int64_t v) noexcept;
     struct KvCowRawSpan {
         const uint8_t* ptr = nullptr;  ///< nullptr means `len` zero bytes (unless aux_off != SIZE_MAX)
         size_t len = 0;
@@ -3431,6 +3438,7 @@ protected:
     size_t kv_cow_live_bytes_ = 0;
 #if defined(STRATA_GPU_METAL)
     int64_t metal_kv_cow_sfx_rows_cap() const noexcept;
+    int64_t metal_kv_cow_sfx_rows_for(int64_t sfx_end, int64_t rem_ctx) const noexcept;
     int64_t metal_all_per_rows_cap() const noexcept;
 #else
     int64_t cuda_kv_rows_cap(bool has_cow, int64_t pfx_len) const noexcept;
