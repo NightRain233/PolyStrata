@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstddef>
 #if defined(STRATA_GPU_METAL)
+#include "../../metal/src/poly/hw_topo.hpp"
 #include <cstdlib>
 #endif
 
@@ -45,8 +46,9 @@ inline bool gdn_step_adjoint_enabled() noexcept {
     const int ov = detail::gdn_step_adjoint_override_slot().load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
 #if defined(STRATA_GPU_METAL)
-    static const bool env_on = parse_gdn_step_adjoint_env(std::getenv("STRATA_METAL_GDN_STEP_ADJOINT"));
-    return env_on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_GDN_STEP_ADJOINT");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().gdn_step_adjoint;
 #else
     return false;
 #endif

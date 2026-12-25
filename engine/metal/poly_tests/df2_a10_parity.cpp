@@ -7,8 +7,10 @@
 //     live Metal 4 COOP_K4 GEMM + Split-K + v2 M=17..32 + ICB Graph + synthetic E2E on Apple10)
 //   - Q4_0 fast-path regression check alongside DF2_CONV_VEC & DF2_KV_FP16
 #include "test_utils.hpp"
+#include "../src/poly/df2_batch_a10.hpp"
 #include "../src/poly/dflash2_a10_test.hpp"
 #include "../src/poly/hw_topo.hpp"
+#include "../src/poly/quantized.hpp"
 #include "dflash2_poly.hpp"
 #include "strata/gpu/metal.hpp"
 
@@ -103,6 +105,7 @@ struct ResetOverrides {
         md::df2_kv_fp16_set_override(-1);
         md::df2_attn_mpp_set_override(-1);
         md::df2_select_fast_set_override(-1);
+        p::metal_df2_batch_m32_nosk_set_override(-1);
     }
 };
 
@@ -162,8 +165,14 @@ int test_policy_and_zero_vram(bool is_a10) {
     expect(std::strcmp(md::df2_a10_pick_label(2048, 2048), "16_k8_s2") == 0, "pick_label 2048x2048 sk=2");
     md::df2_splitk_set_override(0);
     expect(std::strcmp(md::df2_a10_pick_label(8192, 2048), "16_k8") == 0, "pick_label splitk=0 -> 16_k8");
+    p::metal_df2_batch_m32_nosk_set_override(0);
     expect(std::strcmp(md::df2_a10_v2_pick_label(1, 2048, 2048, 24), "none") == 0,
-           "v2 pick_label splitk=0 2048x2048 -> none");
+           "v2 pick_label splitk=0 m32_nosk=0 2048x2048 -> none");
+    p::metal_df2_batch_m32_nosk_set_override(-1);
+    if (is_a10 && p::metal_df2_batch_m32_nosk_enabled()) {
+        expect(std::strcmp(md::df2_a10_v2_pick_label(1, 2048, 2048, 24), "pad_m32_16_k8") == 0,
+               "v2 pick_label splitk=0 m32_nosk=on 2048x2048 -> pad_m32_16_k8");
+    }
     expect(std::strcmp(md::df2_a10_v2_pick_label(1, 2048, 12288, 24), "pad_m32_32_k4") == 0,
            "v2 pick_label 2048x12288 -> pad_m32_32_k4");
     md::df2_splitk_set_override(-1);
@@ -1302,9 +1311,20 @@ std::vector<uint8_t> pack_q4_codebook(const std::vector<uint16_t>& bf16, int n_r
 int test_df2_opt_attn_mpp_parity(g::Stream s, std::mt19937& rng, bool is_a10) {
     int bad = 0;
     ResetOverrides guard;
-    if (!std::getenv("STRATA_METAL_DF2_ATTN_MPP") && md::df2_attn_mpp_enabled()) {
-        std::printf("FAIL df2_opt_attn_mpp: STRATA_METAL_DF2_ATTN_MPP must default OFF\n");
-        ++bad;
+    if (!std::getenv("STRATA_METAL_DF2_ATTN_MPP")) {
+        const bool expect_on = is_a10 && md::mm_backend() == md::MmBackend::Metal4Mpp &&
+                               g::metal::optimize() && md::metal_tier_defaults_now().df2_attn_mpp;
+        if (md::df2_attn_mpp_enabled() != expect_on) {
+            std::printf("FAIL df2_opt_attn_mpp: default mismatch (got=%d exp=%d)\n",
+                        int(md::df2_attn_mpp_enabled()), int(expect_on));
+            ++bad;
+        }
+        md::set_metal_autotune_override_for_test(0);
+        if (md::df2_attn_mpp_enabled()) {
+            std::printf("FAIL df2_opt_attn_mpp: autotune=0 must roll back to OFF\n");
+            ++bad;
+        }
+        md::set_metal_autotune_override_for_test(-1);
     }
     if (!is_a10) {
         md::df2_attn_mpp_set_override(1);
@@ -1601,9 +1621,19 @@ int test_df2_opt_attn_mpp_parity(g::Stream s, std::mt19937& rng, bool is_a10) {
 int test_df2_opt_select_fast_parity(g::Stream s, std::mt19937& rng) {
     int bad = 0;
     ResetOverrides guard;
-    if (!std::getenv("STRATA_METAL_DF2_SELECT_FAST") && md::df2_select_fast_enabled()) {
-        std::printf("FAIL df2_opt_select_fast: STRATA_METAL_DF2_SELECT_FAST must default OFF\n");
-        ++bad;
+    if (!std::getenv("STRATA_METAL_DF2_SELECT_FAST")) {
+        const bool expect_on = md::metal_tier_defaults_now().df2_select_fast;
+        if (md::df2_select_fast_enabled() != expect_on) {
+            std::printf("FAIL df2_opt_select_fast: default mismatch (got=%d exp=%d)\n",
+                        int(md::df2_select_fast_enabled()), int(expect_on));
+            ++bad;
+        }
+        md::set_metal_autotune_override_for_test(0);
+        if (md::df2_select_fast_enabled()) {
+            std::printf("FAIL df2_opt_select_fast: autotune=0 must roll back to OFF\n");
+            ++bad;
+        }
+        md::set_metal_autotune_override_for_test(-1);
     }
     md::df2_select_fast_set_override(1);
     if (!md::df2_select_fast_enabled()) {

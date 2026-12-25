@@ -189,8 +189,9 @@ const std::string& moe_a10_b64_source() {
 bool moe_a10_b64_flag_enabled() noexcept {
     const int ov = g_override_b64.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = parse_optional_bool_env("STRATA_METAL_MOE_A10_B64") == 1;
-    return env_on;
+    static const int env = parse_optional_bool_env("STRATA_METAL_MOE_A10_B64");
+    if (env >= 0) return env != 0;
+    return metal_tier_defaults_now().moe_a10_b64;
 }
 
 size_t moe_a10_b64_scratch_allocated_bytes() noexcept {

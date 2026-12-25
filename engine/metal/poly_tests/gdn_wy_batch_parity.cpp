@@ -124,8 +124,14 @@ int test_policy_and_zero_vram(g::Stream s, bool is_a10) {
 
     const int env_batch = md::parse_optional_bool_env("STRATA_METAL_GDN_WY_BATCH");
     if (env_batch < 0) {
-        expect(!p::metal_gdn_wy_batch_enabled(),
-               "default STRATA_METAL_GDN_WY_BATCH unset must be OFF");
+        const bool has_m4 = (md::mm_backend() == md::MmBackend::Metal4Mpp);
+        const bool expect_on = has_m4 && is_a10 && p::metal_prefill_a10_gdn_enabled() &&
+                               md::metal_tier_defaults_now().gdn_wy_batch;
+        expect(p::metal_gdn_wy_batch_enabled() == expect_on,
+               "default STRATA_METAL_GDN_WY_BATCH unset must match tier default");
+        md::set_metal_autotune_override_for_test(0);
+        expect(!p::metal_gdn_wy_batch_enabled(), "autotune=0 must roll GDN_WY_BATCH back to OFF");
+        md::set_metal_autotune_override_for_test(-1);
     }
 
     // Explicit override=0 must disable everywhere.

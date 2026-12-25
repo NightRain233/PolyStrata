@@ -2263,12 +2263,15 @@ int test_qsa_tree_shared_pfx_score_parity(g::Stream s) {
     {
         p::set_qsa_tree_shared_pfx_for_test(-1);
         const char* raw_env = std::getenv("STRATA_METAL_QSA_TREE_SHARED_PFX");
-        const bool expected_env = p::parse_qsa_tree_shared_pfx_env(raw_env);
+        const int env_tri = md::parse_optional_bool_env("STRATA_METAL_QSA_TREE_SHARED_PFX");
+        const bool expected_active = (env_tri >= 0) ? (env_tri != 0) : md::metal_tier_defaults_now().qsa_tree_shared_pfx;
+        expect(p::qsa_tree_shared_pfx_enabled() == expected_active,
+               "qsa_tree_shared_pfx_enabled() must match explicit env or tier default");
         if (!raw_env || !*raw_env) {
-            expect(!p::qsa_tree_shared_pfx_enabled(), "default OFF when STRATA_METAL_QSA_TREE_SHARED_PFX unset");
-        } else {
-            expect(p::qsa_tree_shared_pfx_enabled() == expected_env,
-                   "env-backed qsa_tree_shared_pfx_enabled() matches parser");
+            md::set_metal_autotune_override_for_test(0);
+            expect(!p::qsa_tree_shared_pfx_enabled(),
+                   "autotune=0 must roll qsa_tree_shared_pfx_enabled() back to OFF");
+            md::set_metal_autotune_override_for_test(-1);
         }
 
         expect(!p::parse_qsa_tree_shared_pfx_env(nullptr), "env parser null -> false");
@@ -2292,7 +2295,7 @@ int test_qsa_tree_shared_pfx_score_parity(g::Stream s) {
         p::set_qsa_tree_shared_pfx_for_test(0);
         expect(!p::qsa_tree_shared_pfx_enabled(), "override 0 disables toggle");
         p::set_qsa_tree_shared_pfx_for_test(-1);
-        expect(p::qsa_tree_shared_pfx_enabled() == expected_env, "override -1 rolls back to env");
+        expect(p::qsa_tree_shared_pfx_enabled() == expected_active, "override -1 rolls back to env/tier default");
 
         // Non-Apple10 stay-OFF check: even when both toggles are forced ON, prerequisite stays OFF on non-Apple10.
         {

@@ -6,6 +6,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#if defined(STRATA_GPU_METAL)
+#include "../../metal/src/poly/hw_topo.hpp"
+#endif
 
 namespace strata::poly {
 
@@ -43,10 +46,9 @@ inline bool qsa_tree_shared_pfx_enabled() noexcept {
     const int ov = detail::qsa_tree_shared_pfx_override().load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
 #if defined(STRATA_GPU_METAL)
-    static const bool env_on = []() noexcept {
-        return parse_qsa_tree_shared_pfx_env(std::getenv("STRATA_METAL_QSA_TREE_SHARED_PFX"));
-    }();
-    return env_on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_TREE_SHARED_PFX");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().qsa_tree_shared_pfx;
 #else
     return false;
 #endif

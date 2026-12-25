@@ -2256,8 +2256,10 @@ int test_qsa_policy_and_cpu_invariants() {
                md::q4_qsa_prefill_v3_enabled, md::set_qsa_prefill_v3_for_test);
     check_flag("STRATA_METAL_QSA_PREFILL_V3_FAST", td.qsa_prefill_v3_fast,
                md::q4_qsa_prefill_v3_fast_enabled, md::set_qsa_prefill_v3_fast_for_test);
-    check_flag("STRATA_METAL_QSA_V3_COW", false,
+    check_flag("STRATA_METAL_QSA_V3_COW", td.qsa_v3_cow,
                md::q4_qsa_v3_cow_enabled, md::set_qsa_v3_cow_for_test);
+    check_flag("STRATA_METAL_PACK_HEAD_COW_PAR", td.pack_head_cow_par,
+               md::q4_pack_head_cow_par_enabled, md::set_pack_head_cow_par_for_test);
     check_flag("STRATA_METAL_QSA_SCORE_V3", td.qsa_score_v3,
                p::q4_metal_qsa_score_v3_enabled, p::set_qsa_score_v3_for_test);
     check_flag("STRATA_METAL_QSA_SCORE_V4", td.qsa_score_v4,
