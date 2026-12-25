@@ -718,6 +718,10 @@ void check_all_tier_defaults_baseline(const MetalTierDefaults& d) {
     CHECK(d.batch_df2_max_rows == 0);
     CHECK(!d.df2_q4);
     CHECK(!d.df2_cb_q4);
+    CHECK(!d.end_read_stage_free);
+    CHECK(!d.end_read_unclamp);
+    CHECK(!d.fast_topp);
+    CHECK(!d.bco_warm_resume);
     // Apple10 Phase 4B Verified Suite (22 shared Apple10 + 9 Ultra-only)
     CHECK(!d.dense_a10_widem);
     CHECK(!d.gr_a10_widem);
@@ -847,6 +851,10 @@ void check_all_tier_defaults_apple10_64g(const MetalTierDefaults& d, bool ultra_
     CHECK(d.batch_df2_max_rows == 0);
     CHECK(!d.df2_q4);
     CHECK(!d.df2_cb_q4);
+    CHECK(!d.end_read_stage_free);
+    CHECK(!d.end_read_unclamp);
+    CHECK(!d.fast_topp);
+    CHECK(!d.bco_warm_resume);
     // Apple10 Phase 4B Verified Suite: 22 fields ON for both apple10-64g+ and apple10-ultra-96g+
     CHECK(d.gr_a10_widem);
     CHECK(d.gr_a10_sk_fuse);
@@ -969,6 +977,11 @@ void test_gate1_tier_defaults_matrix() {
         CHECK(d.radix_tail_mark);
         CHECK(d.df2_q4);
         CHECK(d.df2_cb_q4);
+        CHECK(!d.mmq_sized_alloc);
+        CHECK(!d.end_read_stage_free);
+        CHECK(!d.end_read_unclamp);
+        CHECK(!d.fast_topp);
+        CHECK(!d.bco_warm_resume);
         // Clear the 3 shared Apple9 + 13 M4-verified fields and confirm every other field is strictly baseline OFF!
         d.skip_unused_mmq = false;
         d.qsa_topk_part_release = false;
@@ -990,8 +1003,8 @@ void test_gate1_tier_defaults_matrix() {
     }
     check_all_tier_defaults_baseline(metal_tier_defaults(m4_16g, false));
 
-    // Verified Apple9 M3 24 GiB tier (8c/10c): ONLY skip_unused_mmq, qsa_topk_part_release, and
-    // qsa_topk_decode_par ON; zero Apple10 flags; autotune=false -> "off" and all baseline OFF.
+    // Verified Apple9 M3 24 GiB tier (8c/10c): 3 shared Apple9 fields + 18 M3-24G graduated fields ON;
+    // zero Apple10 flags; autotune=false -> "off" and all baseline OFF.
     for (const MetalHwTopo& t : {m3_8c_24g, m3_10c_24g}) {
         CHECK(!is_apple9_m4_tier(t));
         CHECK(is_apple9_m3_24g_tier(t));
@@ -1003,9 +1016,45 @@ void test_gate1_tier_defaults_matrix() {
         CHECK(d.skip_unused_mmq);
         CHECK(d.qsa_topk_part_release);
         CHECK(d.qsa_topk_decode_par);
+        CHECK(d.end_read_swap_reclaim);
+        CHECK(d.bell_card_rows);
+        CHECK(d.kv_cold_io_threads == 24);
+        CHECK(d.qsa_hk_qkv_overlap);
+        CHECK(d.short_read_no_stage_max == 31);
+        CHECK(d.scratch_sized_regrow);
+        CHECK(d.mmq_sized_alloc);
+        CHECK(d.stream_warmup_rounds == 4);
+        CHECK(d.partial_auto_window == 3);
+        CHECK(d.step_bell);
+        CHECK(d.batch_df2_max_rows == 6);
+        CHECK(d.radix_tail_mark);
+        CHECK(d.df2_q4);
+        CHECK(d.df2_cb_q4);
+        CHECK(d.end_read_stage_free);
+        CHECK(d.end_read_unclamp);
+        CHECK(d.fast_topp);
+        CHECK(d.bco_warm_resume);
         d.skip_unused_mmq = false;
         d.qsa_topk_part_release = false;
         d.qsa_topk_decode_par = false;
+        d.end_read_swap_reclaim = false;
+        d.bell_card_rows = false;
+        d.kv_cold_io_threads = 0;
+        d.qsa_hk_qkv_overlap = false;
+        d.short_read_no_stage_max = 0;
+        d.scratch_sized_regrow = false;
+        d.mmq_sized_alloc = false;
+        d.stream_warmup_rounds = 0;
+        d.partial_auto_window = 0;
+        d.step_bell = false;
+        d.batch_df2_max_rows = 0;
+        d.radix_tail_mark = false;
+        d.df2_q4 = false;
+        d.df2_cb_q4 = false;
+        d.end_read_stage_free = false;
+        d.end_read_unclamp = false;
+        d.fast_topp = false;
+        d.bco_warm_resume = false;
         check_all_tier_defaults_baseline(d);
         check_all_tier_defaults_baseline(metal_tier_defaults(t, false));
     }
@@ -1137,7 +1186,7 @@ void test_gate1_tier_defaults_matrix() {
     if (!std::getenv("STRATA_METAL_PLANAR_Q8_K8")) CHECK(strata::poly::metal_planar_q8_k8_mode() == strata::poly::kPlanarQ8K8Off);
     if (parse_optional_bool_env("STRATA_POLY_BATCH_DF2") < 0) CHECK(!metal_batch_df2_enabled());
 
-    // Flip topology to M3 10c 24 GiB with autotune=1: ONLY the 3 verified Apple9 tier defaults + IQ4XS_FAST ON,
+    // Flip topology to M3 10c 24 GiB with autotune=1: 3 shared Apple9 + 18 M3-24G graduated fields + IQ4XS_FAST ON,
     // zero Apple10 / weight-duplicating flags; autotune=0 rolls all back cleanly.
     set_hw_topo_override_for_test(&m3_10c_24g);
     set_metal_autotune_override_for_test(1);
@@ -1146,9 +1195,45 @@ void test_gate1_tier_defaults_matrix() {
         CHECK(d.skip_unused_mmq);
         CHECK(d.qsa_topk_part_release);
         CHECK(d.qsa_topk_decode_par);
+        CHECK(d.end_read_swap_reclaim);
+        CHECK(d.bell_card_rows);
+        CHECK(d.kv_cold_io_threads == 24);
+        CHECK(d.qsa_hk_qkv_overlap);
+        CHECK(d.short_read_no_stage_max == 31);
+        CHECK(d.scratch_sized_regrow);
+        CHECK(d.mmq_sized_alloc);
+        CHECK(d.stream_warmup_rounds == 4);
+        CHECK(d.partial_auto_window == 3);
+        CHECK(d.step_bell);
+        CHECK(d.batch_df2_max_rows == 6);
+        CHECK(d.radix_tail_mark);
+        CHECK(d.df2_q4);
+        CHECK(d.df2_cb_q4);
+        CHECK(d.end_read_stage_free);
+        CHECK(d.end_read_unclamp);
+        CHECK(d.fast_topp);
+        CHECK(d.bco_warm_resume);
         d.skip_unused_mmq = false;
         d.qsa_topk_part_release = false;
         d.qsa_topk_decode_par = false;
+        d.end_read_swap_reclaim = false;
+        d.bell_card_rows = false;
+        d.kv_cold_io_threads = 0;
+        d.qsa_hk_qkv_overlap = false;
+        d.short_read_no_stage_max = 0;
+        d.scratch_sized_regrow = false;
+        d.mmq_sized_alloc = false;
+        d.stream_warmup_rounds = 0;
+        d.partial_auto_window = 0;
+        d.step_bell = false;
+        d.batch_df2_max_rows = 0;
+        d.radix_tail_mark = false;
+        d.df2_q4 = false;
+        d.df2_cb_q4 = false;
+        d.end_read_stage_free = false;
+        d.end_read_unclamp = false;
+        d.fast_topp = false;
+        d.bco_warm_resume = false;
         check_all_tier_defaults_baseline(d);
     }
     if (parse_optional_bool_env("STRATA_METAL_IQ4XS_FAST") < 0) CHECK(metal_iq4xs_fast_enabled());
@@ -1264,7 +1349,7 @@ void test_apple9_m4_phase4_dynamic_override_and_rollback() {
     CHECK(std::strcmp(metal_tier_profile_name(hw_topo(), metal_autotune_enabled()), "off") == 0);
     check_all_tier_defaults_baseline(metal_tier_defaults_now());
 
-    // 3. Dynamic switch to M3 24 GiB + autotune=1 keeps ONLY the 3 shared Apple9 fields (zero M4 extrapolation!).
+    // 3. Dynamic switch to M3 24 GiB + autotune=1 enables the exact 3 shared Apple9 + 18 M3-24G graduated fields.
     set_hw_topo_override_for_test(&m3_10c_24g);
     set_metal_autotune_override_for_test(1);
     {
@@ -1273,9 +1358,45 @@ void test_apple9_m4_phase4_dynamic_override_and_rollback() {
         CHECK(d.skip_unused_mmq);
         CHECK(d.qsa_topk_part_release);
         CHECK(d.qsa_topk_decode_par);
+        CHECK(d.end_read_swap_reclaim);
+        CHECK(d.bell_card_rows);
+        CHECK(d.kv_cold_io_threads == 24);
+        CHECK(d.qsa_hk_qkv_overlap);
+        CHECK(d.short_read_no_stage_max == 31);
+        CHECK(d.scratch_sized_regrow);
+        CHECK(d.mmq_sized_alloc);
+        CHECK(d.stream_warmup_rounds == 4);
+        CHECK(d.partial_auto_window == 3);
+        CHECK(d.step_bell);
+        CHECK(d.batch_df2_max_rows == 6);
+        CHECK(d.radix_tail_mark);
+        CHECK(d.df2_q4);
+        CHECK(d.df2_cb_q4);
+        CHECK(d.end_read_stage_free);
+        CHECK(d.end_read_unclamp);
+        CHECK(d.fast_topp);
+        CHECK(d.bco_warm_resume);
         d.skip_unused_mmq = false;
         d.qsa_topk_part_release = false;
         d.qsa_topk_decode_par = false;
+        d.end_read_swap_reclaim = false;
+        d.bell_card_rows = false;
+        d.kv_cold_io_threads = 0;
+        d.qsa_hk_qkv_overlap = false;
+        d.short_read_no_stage_max = 0;
+        d.scratch_sized_regrow = false;
+        d.mmq_sized_alloc = false;
+        d.stream_warmup_rounds = 0;
+        d.partial_auto_window = 0;
+        d.step_bell = false;
+        d.batch_df2_max_rows = 0;
+        d.radix_tail_mark = false;
+        d.df2_q4 = false;
+        d.df2_cb_q4 = false;
+        d.end_read_stage_free = false;
+        d.end_read_unclamp = false;
+        d.fast_topp = false;
+        d.bco_warm_resume = false;
         check_all_tier_defaults_baseline(d);
     }
 
@@ -1636,10 +1757,9 @@ void test_metal_tier_precision_flags_and_log() {
     CHECK(format_metal_tier_precision_flags(metal_tier_defaults(m5_pro_64g, false)).empty());
     CHECK(format_metal_tier_precision_flags(metal_tier_defaults(m5_ultra_256g, false)).empty());
 
-    // apple9-m3-24g: zero precision-affecting tier defaults
-    CHECK(format_metal_tier_precision_flags(metal_tier_defaults(m3_10c_24g, true)).empty());
-
-    // apple9-m4-16g: df2_q4 + df2_cb_q4 only
+    // apple9-m3-24g and apple9-m4-16g: df2_q4 + df2_cb_q4 only
+    CHECK(format_metal_tier_precision_flags(metal_tier_defaults(m3_10c_24g, false)).empty());
+    CHECK(format_metal_tier_precision_flags(metal_tier_defaults(m3_10c_24g, true)) == "df2_q4,df2_cb_q4");
     CHECK(format_metal_tier_precision_flags(metal_tier_defaults(m4_16g, true)) == "df2_q4,df2_cb_q4");
 
     // apple10-64g+ and apple10-ultra-96g+: exact precision-affecting Apple10 suite (including df2_ctx_mpp)
@@ -1696,31 +1816,40 @@ void test_metal_tier_precision_flags_and_log() {
             }
         } env_guard(kEnvVars, sizeof(kEnvVars) / sizeof(kEnvVars[0]));
 
+        const MetalTierDefaults d_m3 = metal_tier_defaults(m3_10c_24g, true);
         const MetalTierDefaults d_m4 = metal_tier_defaults(m4_16g, true);
         const MetalTierDefaults d_a10 = metal_tier_defaults(m5_pro_64g, true);
 
         // Clean env + metal_optimize=true + force_m3=false -> matches tier defaults
+        CHECK(format_effective_metal_precision_flags(d_m3, /*metal_optimize=*/true, /*force_m3=*/false) ==
+              "df2_q4,df2_cb_q4");
         CHECK(format_effective_metal_precision_flags(d_m4, /*metal_optimize=*/true, /*force_m3=*/false) ==
               "df2_q4,df2_cb_q4");
         CHECK(format_effective_metal_precision_flags(d_a10, /*metal_optimize=*/true, /*force_m3=*/false) ==
               kExpectedA10);
 
         // metal_optimize=false (--no-metal-optimize) -> empty on all tiers
+        CHECK(format_effective_metal_precision_flags(d_m3, /*metal_optimize=*/false, /*force_m3=*/false).empty());
         CHECK(format_effective_metal_precision_flags(d_m4, /*metal_optimize=*/false, /*force_m3=*/false).empty());
         CHECK(format_effective_metal_precision_flags(d_a10, /*metal_optimize=*/false, /*force_m3=*/false).empty());
 
         // force_m3=true (STRATA_METAL_FORCE_M3=1): suppresses all Apple10 Metal 4 MPP flags; keeps Metal 3 DF2 flags
+        CHECK(format_effective_metal_precision_flags(d_m3, /*metal_optimize=*/true, /*force_m3=*/true) ==
+              "df2_q4,df2_cb_q4");
         CHECK(format_effective_metal_precision_flags(d_m4, /*metal_optimize=*/true, /*force_m3=*/true) ==
               "df2_q4,df2_cb_q4");
         CHECK(format_effective_metal_precision_flags(d_a10, /*metal_optimize=*/true, /*force_m3=*/true) ==
               "df2_kv_fp16");
 
-        // Explicit M4 env rollback: STRATA_POLY_DF2_QUANT=q8_0 and STRATA_POLY_DF2_CB_Q4=0
+        // Explicit M3/M4 env rollback: STRATA_POLY_DF2_QUANT=q8_0 and STRATA_POLY_DF2_CB_Q4=0
         setenv("STRATA_POLY_DF2_QUANT", "q8_0", 1);
+        CHECK(format_effective_metal_precision_flags(d_m3, true, false) == "df2_cb_q4");
         CHECK(format_effective_metal_precision_flags(d_m4, true, false) == "df2_cb_q4");
         setenv("STRATA_POLY_DF2_CB_Q4", "0", 1);
+        CHECK(format_effective_metal_precision_flags(d_m3, true, false).empty());
         CHECK(format_effective_metal_precision_flags(d_m4, true, false).empty());
         setenv("STRATA_POLY_DF2_QUANT", "q4_0", 1);
+        CHECK(format_effective_metal_precision_flags(d_m3, true, false) == "df2_q4");
         CHECK(format_effective_metal_precision_flags(d_m4, true, false) == "df2_q4");
         unsetenv("STRATA_POLY_DF2_QUANT");
         unsetenv("STRATA_POLY_DF2_CB_Q4");

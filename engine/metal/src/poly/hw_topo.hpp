@@ -80,6 +80,11 @@ inline int parse_optional_bool_str(const char* v) noexcept {
 /// Shared tri-state boolean env helper: -1 = unset/empty, 1 = truthy (1/on/true/yes), 0 = falsy.
 int parse_optional_bool_env(const char* name) noexcept;
 
+/// Resolve a tri-state boolean env override (-1 = unset/empty, 0 = off, 1 = on) against a tier default.
+inline bool resolve_metal_bool_override(int env_state, bool tier_default) noexcept {
+    return (env_state >= 0) ? (env_state != 0) : tier_default;
+}
+
 /// Unified master prefill-fusion switch (STRATA_METAL_PREFILL_FUSE): explicit env > metal_autotune_enabled().
 bool metal_prefill_fuse_enabled() noexcept;
 
@@ -251,6 +256,10 @@ struct MetalTierDefaults {
     int batch_df2_max_rows = 0;           // STRATA_METAL_BATCH_DF2_MAX_ROWS (0 = uncapped)
     bool df2_q4 = false;                  // STRATA_POLY_DF2_QUANT (false = kQ8_0, true = kQ4_0)
     bool df2_cb_q4 = false;               // STRATA_POLY_DF2_CB_Q4 (false = BF16, true = Q4_0)
+    bool end_read_stage_free = false;     // STRATA_METAL_END_READ_STAGE_FREE (bypasses <=18 GiB cap on verified tiers)
+    bool end_read_unclamp = false;        // STRATA_METAL_END_READ_UNCLAMP (bypasses <=18 GiB cap on verified tiers)
+    bool fast_topp = false;               // STRATA_POLY_FAST_TOPP (Metal tier default)
+    bool bco_warm_resume = false;         // STRATA_POLY_BCO_WARM_RESUME (Metal tier default)
 
     // Apple10 Phase 4B Verified Suite (apple10-64g+ and apple10-ultra-96g+)
     bool gr_a10_widem = false;            // STRATA_METAL_GR_A10_WIDEM

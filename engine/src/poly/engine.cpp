@@ -6159,7 +6159,9 @@ bool Engine::metal_end_read_stage_free_enabled() const noexcept {
     if (metal_end_read_stage_free_env_ == 0) return false;
     if (metal_end_read_stage_free_env_ > 0) return true;
     const uint64_t ram = metal_host_total_bytes();
-    return ram > 0 && ram <= kMetal16GbTierMaxBytes;
+    if (ram > 0 && ram <= kMetal16GbTierMaxBytes) return true;
+    return metal_detail::is_apple9_m3_24g_tier(metal_detail::hw_topo(), ram) &&
+           metal_detail::metal_tier_defaults_now().end_read_stage_free;
 }
 
 size_t Engine::release_metal_temp_stage() {
@@ -6194,7 +6196,9 @@ bool Engine::metal_end_read_unclamp_enabled() const noexcept {
     if (metal_end_read_unclamp_env_ == 0) return false;
     if (metal_end_read_unclamp_env_ > 0) return true;
     const uint64_t ram = metal_host_total_bytes();
-    return ram > 0 && ram <= kMetal16GbTierMaxBytes;
+    if (ram > 0 && ram <= kMetal16GbTierMaxBytes) return true;
+    return metal_detail::is_apple9_m3_24g_tier(metal_detail::hw_topo(), ram) &&
+           metal_detail::metal_tier_defaults_now().end_read_unclamp;
 }
 
 bool Engine::metal_end_read_reseed_enabled() const noexcept {
@@ -23343,15 +23347,22 @@ DispatchSummary Engine::collect_dispatch_summary(int batch_slots) {
         in.co_reads_ok = co_reads();
         in.split_gpu = (next_ != nullptr || split_);
         in.reads_by_layer_ok = reads_by_layer();
+#if defined(STRATA_GPU_METAL)
+        const int wr_env = metal_detail::parse_optional_bool_env("STRATA_POLY_BCO_WARM_RESUME");
+        in.warm_resume_req = (wr_env == 1);
+        in.warm_resume_active =
+            metal_detail::resolve_metal_bool_override(wr_env, metal_detail::metal_tier_defaults_now().bco_warm_resume);
+#else
         const char* wr_raw = std::getenv("STRATA_POLY_BCO_WARM_RESUME");
         const bool wr_env_set = (wr_raw != nullptr && *wr_raw != '\0');
         in.warm_resume_req = wr_env_set && parse_ttrace_bool_env(wr_raw);
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
         in.warm_resume_active =
             wr_env_set ? in.warm_resume_req : cuda_detail::active_cuda_tier_defaults().bco_warm_resume;
 #else
         in.warm_resume_active = in.warm_resume_req;
+#endif
 #endif
         const char* chunk_raw = std::getenv("STRATA_POLY_BCO_CHUNK");
         const bool chunk_env_set = (chunk_raw != nullptr && *chunk_raw != '\0');
