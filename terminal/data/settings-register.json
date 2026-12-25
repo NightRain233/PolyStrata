@@ -26300,6 +26300,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_GEMM_SMALL_N_SK",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/quantized.cpp",
+     "line": 1190,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Apple10 Metal 4 MPP small-N Split-K dense GEMM (poly_gemm_*_sk_64_32_4 + reduce) for n <= 128, m >= 64, k >= 1024; default OFF, fail-closed on non-Apple10.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_GEMM_SPLITK",
    "backends": [
     "metal"
