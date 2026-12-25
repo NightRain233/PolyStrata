@@ -48,6 +48,7 @@ std::atomic<int> g_override_gr_a10_v5_gz2{-1};
 std::atomic<int> g_override_gr_a10_down_inj_simt_k8{-1};
 std::atomic<int> g_override_gr_a10_widem{-1};
 std::atomic<int> g_override_gr_a10_sk_fuse{-1};
+std::atomic<int> g_override_allow_xq{-1};
 std::atomic<bool> g_sk_fuse_ready_probed{false};
 
 bool gr_a10_flag_on() noexcept {
@@ -151,6 +152,15 @@ bool gr_a10_sk_fuse_flag_on_impl() noexcept {
     if (ov >= 0) return ov != 0;
     static const bool env_on = [] {
         return metal_detail::parse_optional_bool_env("STRATA_METAL_GR_A10_SK_FUSE") == 1;
+    }();
+    return env_on;
+}
+
+bool gr_a10_allow_xq_flag_on_impl() noexcept {
+    const int ov = g_override_allow_xq.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov > 0;
+    static const bool env_on = [] {
+        return metal_detail::parse_optional_bool_env("STRATA_METAL_GR_A10_ALLOW_XQ") == 1;
     }();
     return env_on;
 }
@@ -800,6 +810,10 @@ bool gr_a10_sk_fuse_flag_on() noexcept {
     return gr_a10_sk_fuse_flag_on_impl();
 }
 
+bool gr_a10_allow_xq_flag_on() noexcept {
+    return gr_a10_allow_xq_flag_on_impl();
+}
+
 bool gr_a10_sk_fuse_ready_probed() noexcept {
     return g_sk_fuse_ready_probed.load(std::memory_order_acquire);
 }
@@ -1375,6 +1389,15 @@ bool metal_gr_a10_sk_fuse_enabled() noexcept {
 
 void metal_gr_a10_set_sk_fuse_override(int v) noexcept {
     g_override_gr_a10_sk_fuse.store(v, std::memory_order_relaxed);
+}
+
+bool metal_gr_a10_allow_xq_enabled() noexcept {
+    if (!metal_gr_a10_enabled()) return false;
+    return gr_a10_allow_xq_flag_on_impl();
+}
+
+void metal_gr_a10_set_allow_xq_override(int v) noexcept {
+    g_override_allow_xq.store(v, std::memory_order_relaxed);
 }
 
 bool metal_gr_simt_k8_standalone_enabled() noexcept {

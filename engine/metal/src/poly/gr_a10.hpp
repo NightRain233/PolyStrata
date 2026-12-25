@@ -95,6 +95,15 @@ bool metal_gr_a10_sk_fuse_enabled() noexcept;
 /// Test-only runtime override for STRATA_METAL_GR_A10_SK_FUSE (-1 = env default, 0 = off, 1 = on).
 void metal_gr_a10_set_sk_fuse_override(int v) noexcept;
 
+/// Opt-in gate (STRATA_METAL_GR_A10_ALLOW_XQ, default OFF, 0-VRAM):
+/// Allows Qwen4::try_gr_a10 to enter metal_gr_a10_read / metal_gr_a10_b32_read when out_xq != nullptr
+/// (and (n_embd % 32) == 0), following with native_quantize_q8_1(out_mixed, out_xq, ...).
+/// Requires metal_gr_a10_enabled() && flag ON.
+bool metal_gr_a10_allow_xq_enabled() noexcept;
+
+/// Test-only runtime override for STRATA_METAL_GR_A10_ALLOW_XQ (-1 = env default, 0 = off, 1 = on).
+void metal_gr_a10_set_allow_xq_override(int v) noexcept;
+
 /// Standalone pure-SIMT TileQ8_0_K8 GR gate for non-Apple10 Apple9+ (M4+) GPUs.
 /// Strictly default OFF (requires STRATA_METAL_GR_A10_DOWN_INJ_SIMT_K8=1, gpu_gen >= 16,
 /// !metal_gr_a10_enabled(), optimize, and ready SIMT+norm pipelines). Allocates 0 bytes when OFF.
@@ -125,7 +134,8 @@ bool metal_gr_a10_moe_combine_gr_write_ss(float* r_io, const float* sh_fo, const
 /// buffer and stores its device pointer in *out_xh_ptr (eliminating downstream poly_a10_f32_to_half).
 /// When use_cached_part_ss == true (and !apply && v3_norm enabled), uses 512-TG poly_a10_gr_apply_norm_h
 /// consuming GrA10Scratch::part_ss written by metal_gr_a10_moe_combine_gr_write_ss.
-/// Callers needing Q8_1 xq must not call this path (gr_a10 never writes Q8_1 xq).
+/// Writes FP32 out_mixed (never writes Q8_1 xq directly); callers (e.g. Qwen4::try_gr_a10) may follow
+/// with native_quantize_q8_1(out_mixed, out_xq, ...) when STRATA_METAL_GR_A10_ALLOW_XQ=1.
 bool metal_gr_a10_read(int w_down_type, const void* w_down,
                        int w_inj_type, const void* w_inj,
                        bool has_inject,
@@ -183,6 +193,9 @@ bool gr_a10_widem_flag_on() noexcept;
 
 /// Pure env/override check for STRATA_METAL_GR_A10_SK_FUSE (for policy tests on all Macs).
 bool gr_a10_sk_fuse_flag_on() noexcept;
+
+/// Pure env/override check for STRATA_METAL_GR_A10_ALLOW_XQ (for policy tests on all Macs).
+bool gr_a10_allow_xq_flag_on() noexcept;
 
 /// True iff gr_a10_sk_fuse_ready() has been probed/compiled in this process (guaranteed false when OFF or non-Apple10).
 bool gr_a10_sk_fuse_ready_probed() noexcept;
