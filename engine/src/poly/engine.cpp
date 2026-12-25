@@ -70,6 +70,7 @@
 #include "runtime.hpp"
 #include "strata/kernels/cvec.hpp"
 
+#include "split_dflash2.hpp"
 #include "split_plan.hpp"
 #include "wide_cap.hpp"
 #include "guesses.hpp"
@@ -1450,7 +1451,7 @@ std::vector<int> layer_starts(const std::string& split, const Shards& file, int 
     for (int d = 1; d < cards; ++d) {
         share += room[(size_t) d - 1] / all_room;
         int il = starts.back() + 1;   // card d starts where the layers before it pass the cards before it's share
-        const int most = n_layer - 2 * (cards - d);
+        const int most = split_dflash2_auto_stage_most(d, cards, n_layer, keep_lo, keep_hi);
         while (il < most && before[(size_t) il] < share * before[(size_t) n_layer]) ++il;
         if (inside(il)) {
             const double want = share * before[(size_t) n_layer];
@@ -9684,6 +9685,7 @@ void Engine::load_shape() {
     n_layer_ = shape_i("block_count") - (nextn ? (int) nextn->u : 0);
     const bool ext_block_drafter = !opt_.draft_model.empty() && !dg_;
     bool native_batch_df2 = false;
+    bool split_df2 = false;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     {
         const MetaValue* arch = gg_->get("general.architecture");
@@ -9692,11 +9694,24 @@ void Engine::load_shape() {
         native_batch_df2 = ext_block_drafter && is_qwen4 && opt_.batch > 0 && !split_ &&
                            poly_batch_df2_enabled() && !opt_.basinkv && !kv_ring_active &&
                            opt_.loop_adapter.empty() && effective_batch_mtp_mode() != BatchMtpMode::kOn;
+        const char* env_dmtp = std::getenv("STRATA_POLY_DMTP_DIR");
+        const bool dmtp_req = !opt_.dmtp_dir.empty() || (env_dmtp && *env_dmtp);
+        if (ext_block_drafter && is_qwen4 && !dmtp_req && split_ &&
+            split_dflash2_stage_ok(split_, end_ >= 0, split_dflash2_enabled(), opt_.batch,
+                                   hybrid_df2_enabled(), false)) {
+            std::vector<int> df2_taps;
+            if (read_dflash2_tap_layers(opt_.draft_model, df2_taps)) {
+                const bool bi = split_dflash2_use_block_input(
+                    df2_taps.data(), df2_taps.size(), n_layer_, std::getenv("STRATA_POLY_DF2_TAP"));
+                const int stage_hi = end_ < 0 ? n_layer_ : end_;
+                split_df2 = split_dflash2_taps_local(df2_taps.data(), df2_taps.size(), bi, lo_, stage_hi, n_layer_);
+            }
+        }
     }
 #endif
     if (should_load_embedded_draft(opt_.draft, opt_.window, ext_block_drafter, split_, opt_.batch,
                                    hybrid_df2_enabled(), batch_mtp_enabled(),
-                                   native_batch_df2 || batch_df2_configured())) {
+                                   native_batch_df2 || batch_df2_configured(), split_df2)) {
         const std::string probe = blk(n_layer_, "nextn.eh_proj.weight");
         if (dg_ && dg_->find(probe)) block_ = dg_.get();
         else if (nextn && nextn->u == 1 && gg_->find(probe)) block_ = gg_.get();
@@ -10154,8 +10169,10 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
         const MetaValue* blocks = file.get(name + ".block_count");
         const MetaValue* nextn = file.get(name + ".nextn_predict_layers");
         if (!blocks) throw std::runtime_error("the GGUF has no " + name + ".block_count");
+        const int n_layer_total = (int) blocks->u - (nextn ? (int) nextn->u : 0);
         // Inkling 2's loop runs on one card: a later pass of it runs the core's layers again (Inkling2::next_layer())
         int keep_lo = 0, keep_hi = 0, loop_runs = 1;
+        bool df2_pinned = false;
         if (inkling) {
             const auto get_key = [&](const char* k1, const char* k2) -> const MetaValue* {
                 if (const MetaValue* v = file.get(name + "." + k1)) return v;
@@ -10175,10 +10192,38 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
             keep_hi = lcfg.core_end;
             loop_runs = o.loop_passes > 0 ? o.loop_passes : lcfg.num_passes;
         }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        else if (o.layer_split == "auto" && qwen4 && keep_lo == 0 && keep_hi == 0 && split_dflash2_enabled() &&
+                 !o.draft_model.empty() && is_external_draft(o.draft_model) && o.draft && o.window != 1 &&
+                 o.batch == 0 && o.dmtp_dir.empty() && !o.dump && std::min(o.prompt_batch, o.max_context) > 1) {
+            const char* env_dmtp = std::getenv("STRATA_POLY_DMTP_DIR");
+            if (!(env_dmtp && *env_dmtp)) {
+                std::vector<int> df2_taps;
+                if (read_dflash2_tap_layers(o.draft_model, df2_taps)) {
+                    const bool bi = split_dflash2_use_block_input(
+                        df2_taps.data(), df2_taps.size(), n_layer_total, std::getenv("STRATA_POLY_DF2_TAP"));
+                    const int min_il = split_dflash2_min_tap_il(df2_taps.data(), df2_taps.size(), bi, n_layer_total);
+                    if (min_il >= cards - 1 && min_il >= 1 && min_il < n_layer_total) {
+                        keep_lo = min_il;
+                        keep_hi = n_layer_total;
+                        df2_pinned = true;
+                    }
+                }
+            }
+        }
+#endif
         int was = 0;
         ck(cudaGetDevice(&was), "cudaGetDevice");
-        starts = layer_starts(o.layer_split, file, (int) blocks->u - (nextn ? (int) nextn->u : 0), cards, keep_lo,
-                              keep_hi, loop_runs, &swap);
+        if (df2_pinned) {
+            try {
+                starts = layer_starts(o.layer_split, file, n_layer_total, cards, keep_lo, keep_hi, loop_runs, &swap);
+            } catch (const std::runtime_error&) {
+                swap = false;
+                starts = layer_starts(o.layer_split, file, n_layer_total, cards, 0, 0, 1, &swap);
+            }
+        } else {
+            starts = layer_starts(o.layer_split, file, n_layer_total, cards, keep_lo, keep_hi, loop_runs, &swap);
+        }
         ck(cudaSetDevice(was), "cudaSetDevice");
     }
     if (starts.empty()) {
@@ -10249,6 +10294,15 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
         prev = at;
     }
     ck(cudaSetDevice(device_at(0, devices)), "cudaSetDevice");
+    // If a downstream stage clamped opt_.window (e.g. DFlash2 block_size < --window), propagate the minimum
+    // window back across all stages so window() bounds and max_window() stay consistent on every card.
+    if (first) {
+        int min_win = first->opt_.window;
+        for (const Engine* e = first->next_.get(); e; e = e->next_.get())
+            min_win = std::min(min_win, e->opt_.window);
+        for (Engine* e = first.get(); e; e = e->next_.get())
+            e->opt_.window = min_win;
+    }
     for (Engine* e = first.get(); e; e = e->next_.get()) {
         e->split_root_ = first.get();
         OnCard here(e->device_, e->split_);
@@ -37260,7 +37314,7 @@ float* Engine::pass_rows(int n) {
 
 bool Engine::has_draft_stage() const {
     for (const Engine* e = this; e; e = e->next_.get())
-        if (e->draft_) return true;
+        if (e->draft_ || e->block_guess_) return true;
     return false;
 }
 
@@ -38553,7 +38607,22 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 behind.wait();
                 hand_on(pos_, call.m, pass_rows_for(call.m, /*mtp_window=*/false));
                 if (split_elastic_) fold_stage_use_and_rank(0);
-                behind.go([this, t = tokens + call.at, m = call.m] { next_->eval(t, m, false); });
+                behind.go([this, t = tokens + call.at, m = call.m] {
+                    struct DownstreamInReadGuard {
+                        std::vector<std::pair<Engine*, bool>> saved;
+                        explicit DownstreamInReadGuard(Engine* head, bool active) {
+                            if (!active) return;
+                            for (Engine* e = head; e; e = e->next_.get()) {
+                                saved.emplace_back(e, e->in_read_);
+                                e->in_read_ = true;
+                            }
+                        }
+                        ~DownstreamInReadGuard() {
+                            for (auto& p : saved) p.first->in_read_ = p.second;
+                        }
+                    } in_read_downstream(next_.get(), split_dflash2_enabled() && m > 1);
+                    next_->eval(t, m, false);
+                });
                 pos_ += call.m;
                 draft_pos_ = pos_;
                 stats_.tokens += call.m;
@@ -40895,7 +40964,15 @@ void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree, cons
         if (timed && !recorded_ && !freeze_experts_) took_way(t, ms_since(t0));
         recorded_ = recorded_ || recorded;
         win_ = t;
-        next_->window(tokens, t);
+        try {
+            next_->window(tokens, t);
+        } catch (...) {
+            win_ = 0;
+            win_ro_verify_ = false;
+            win_tree_verify_ = false;
+            win_tree16_verify_ = false;
+            throw;
+        }
         return;
     }
 #if defined(STRATA_GPU_METAL)

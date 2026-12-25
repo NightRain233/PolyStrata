@@ -271,6 +271,9 @@ if(STRATA_BUILD_TESTS)
   add_test(NAME poly_stage_rest_coalesce_test COMMAND poly_stage_rest_coalesce_test)
   add_executable(poly_split_plan_test src/poly/split_plan_test.cpp)
   add_test(NAME poly_split_plan_test COMMAND poly_split_plan_test)
+  add_executable(poly_split_dflash2_test src/poly/split_dflash2_test.cpp)
+  target_include_directories(poly_split_dflash2_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+  add_test(NAME poly_split_dflash2_test COMMAND poly_split_dflash2_test)
   # the column Qwen3Next takes out of the file's fused beta/alpha (qwen3next.hpp), replayed against the steps of
   # llama.cpp's graph on labelled columns: host only, no engine, no GPU, no model file
   add_executable(poly_qwen3next_ba_test src/poly/qwen3next_test.cpp)
