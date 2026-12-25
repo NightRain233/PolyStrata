@@ -87,11 +87,12 @@ int main(int argc, char** argv) {
         else if (a == "--threads") o.threads = std::atoi(next().c_str());
         else if (a == "--max-tokens") o.max_tokens = std::atoi(next().c_str());
         else if (a == "--min-tokens") o.min_tokens = std::atoi(next().c_str());   // the smallest picture's token count (#767)
+        else if (a == "--fast-warmup") o.fast_warmup = true;
         else if (a == "--flash-attn") next();        // llama.cpp's switch; our attention has one exact path per backend
         else { std::fprintf(stderr, "unknown argument %s\n", a.c_str()); return 2; }
     }
     if (o.mmproj.empty()) {
-        std::fprintf(stderr, "usage: strata-vision --mmproj <mmproj.gguf> [--model <model.gguf>] [--gpu] [--threads N] [--max-tokens N] [--min-tokens N]\n");
+        std::fprintf(stderr, "usage: strata-vision --mmproj <mmproj.gguf> [--model <model.gguf>] [--gpu] [--threads N] [--max-tokens N] [--min-tokens N] [--fast-warmup]\n");
         return 2;
     }
     // On the CPU the GPU stays unseen: a CUDA build otherwise opens a context there (measured: 0.4-0.7 GB of VRAM,

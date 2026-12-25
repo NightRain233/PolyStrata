@@ -263,11 +263,32 @@ VISION_SHA256 = {"mmproj-Qwen3.8-Flash-Next-BF16.gguf":
 VISION_EXE = ROOT / "build-vision" / "bin" / "strata-vision"
 
 
-def build_vision(llama: Path) -> Path:
+def vision_source_digest() -> str:
+    """What strata-vision is built from: terminal/tools/vision/ sources plus engine/include/strata/core/vision_shm.hpp."""
+    h = hashlib.sha256()
+    vision_dir = ROOT.parent / "terminal" / "tools" / "vision"
+    exts = (".cpp", ".cc", ".c", ".h", ".hpp", ".mm", ".metal", ".txt", ".cmake")
+    if vision_dir.is_dir():
+        for f in sorted(vision_dir.rglob("*")):
+            if not f.is_file() or f.suffix not in exts:
+                continue
+            rel = f.relative_to(vision_dir)
+            if any(part.startswith("build") or part in ("CMakeFiles", "__pycache__") for part in rel.parts[:-1]):
+                continue
+            st = f.stat()
+            h.update(f"vision/{rel.as_posix()}|{st.st_size}|{int(st.st_mtime)}\n".encode())
+    shm_hdr = ROOT / "include" / "strata" / "core" / "vision_shm.hpp"
+    if shm_hdr.is_file():
+        st = shm_hdr.stat()
+        h.update(f"engine/include/strata/core/vision_shm.hpp|{st.st_size}|{int(st.st_mtime)}\n".encode())
+    return h.hexdigest()
+
+
+def build_vision(llama: Path, jobs: int | None = None) -> Path:
     """strata-vision (terminal/tools/vision: the Strata project's own vision towers, no llama.cpp or ggml), with the towers' Metal
     kernels: --gpu reads the picture on the GPU, and without it the same program reads on the CPU."""
     stamp = ROOT / "build-vision" / "BUILD.json"
-    src = source_digest()
+    src = vision_source_digest()
     try:
         if VISION_EXE.exists() and json.loads(stamp.read_text(encoding="utf-8")).get("source") == src:
             S.ok(f"image encoder: {VISION_EXE}")
@@ -282,7 +303,7 @@ def build_vision(llama: Path) -> Path:
         for cmd in ([tool("cmake"), "-S", str(ROOT.parent / "terminal" / "tools" / "vision"), "-B", str(ROOT / "build-vision"), "-G", "Ninja",
                      "-DCMAKE_BUILD_TYPE=Release", f"-DCMAKE_MAKE_PROGRAM={tool('ninja')}",
                      "-DSTRATA_VISION_CUDA=OFF", "-DSTRATA_VISION_METAL=ON", "-DSTRATA_PORTABLE=OFF"],
-                    [tool("ninja"), "-C", str(ROOT / "build-vision"), "strata-vision"]):
+                    [tool("ninja"), "-C", str(ROOT / "build-vision"), "strata-vision"] + (["-j", str(jobs)] if jobs else [])):
             if subprocess.call(cmd, stdout=f, stderr=subprocess.STDOUT, env=env) != 0:
                 S.fail(f"the image encoder did not build (see {log})")
     stamp.write_text(json.dumps({"source": src}), encoding="utf-8")
@@ -461,6 +482,8 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
             model = "UD-Q4_K_XL"
         elif a.family == "qwen4" and ram_gb >= 32.0 and "UD-Q3_K_XL" in sizes:
             model = "UD-Q3_K_XL"
+        elif a.family in ("qwen4-gsq", "qwen4-gsq-swift") and ram_gb >= 24.0 and "IQ3_XXS" in sizes:
+            model = "IQ3_XXS"
         else:
             model = next((m for m in measured if m in sizes and fits(m)), smallest)
         if not a.model and not a.yes:
@@ -481,7 +504,7 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
     tag = fam["tag"] + (custom_base or model)
     if a.context:
         ctx = a.context
-    elif a.family == "qwen4":
+    elif a.family in P.QWEN4_FAMILIES:
         ram_gb = float(info.get("ram_gb") or 0.0)
         ctx = 131072 if ram_gb >= 96.0 else 32768 if ram_gb >= 32.0 else 8192
     else:
@@ -502,6 +525,9 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
     if vision and not fam.get("vision"):
         S.fail(f"{fam['title']} has no image encoder")
     vision_gpu = vision and not cpu_tower and a.vision != "cpu"
+    if vision and not vision_gpu and not cpu_tower:
+        from strata_control import vision_reader as VR
+        S.say("  " + VR.MAC_CPU_NOTE)
     models_root = Path(a.models_dir) if a.models_dir else data / "models"
     if custom_shards:
         folder = custom_shards[0].parent
@@ -524,7 +550,7 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
     if a.update:
         return 0
 
-    def asset(path: Path, url: str) -> Path:
+    def asset(path: Path, url: str, *, own: bool = False) -> Path:
         if path.is_file() and (S.done(path) or S.whole_shard(path)):
             S.ok(f"using {path}")
         else:
@@ -533,7 +559,10 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
             path.parent.mkdir(parents=True, exist_ok=True)
             S.download(url, path)
         pin = (d.get("sha256") or {}).get(path.name) or S.shard_pin(fam, path.name)
-        S.verify_sha256(path, *pin)
+        if own:
+            S.verify_sha256(path, *pin, own=True)
+        else:
+            S.verify_sha256(path, *pin)
         return path
 
     S.step(5, f"{fam['title']} {model}")
@@ -636,8 +665,36 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
             mmproj = local_mm
             S.ok(f"using {mmproj}")
         else:
-            mmproj_dst = (models_root / tag / fam["mmproj"]) if custom_shards else (folder / fam["mmproj"])
-            mmproj = asset(mmproj_dst, fam["mmproj_hf"] + fam["mmproj"])
+            mm_pin = (d.get("sha256") or {}).get(fam["mmproj"]) or S.shard_pin(fam, fam["mmproj"])
+            mm_size = mm_pin[0] if mm_pin else None
+            if custom_shards:
+                mmproj = asset(models_root / tag / fam["mmproj"], fam["mmproj_hf"] + fam["mmproj"])
+            elif a.gguf_dir:
+                beside = S.mmproj_beside(a.gguf_dir, fam["mmproj"], mm_size)
+                if beside is not None and beside.parent != folder:
+                    if mm_pin is not None:
+                        S.verify_shared_mmproj(beside, *mm_pin)
+                    S.ok(f"using {beside}")
+                    mmproj = beside
+                else:
+                    mmproj_dst = beside if beside is not None else (folder / fam["mmproj"])
+                    mmproj = asset(mmproj_dst, fam["mmproj_hf"] + fam["mmproj"], own=beside is not None)
+            else:
+                mmproj_dst = folder / fam["mmproj"]
+                if (not mmproj_dst.is_file() and mm_pin is not None
+                        and S.share_sibling_file(mmproj_dst, models_root, fam["mmproj"], mm_size)):
+                    try:
+                        matched = S.sha256_matches(mmproj_dst, *mm_pin)
+                    except OSError:
+                        matched = False
+                    if matched:
+                        S.say(f"  {fam['mmproj']}: reused from another {fam['title']} size (no download)")
+                    else:
+                        mmproj_dst.unlink(missing_ok=True)
+                        S.warn(f"{fam['mmproj']}: sibling copy failed SHA-256 check; downloading a fresh copy")
+                mmproj = asset(mmproj_dst, fam["mmproj_hf"] + fam["mmproj"])
+        if a.build:
+            (ROOT / "build-vision" / "BUILD.json").unlink(missing_ok=True)
         vexe = build_vision(llama)
 
     S.step(6, "preparing the tokenizer")
@@ -905,7 +962,7 @@ def main(argv=None) -> int:
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--update", action="store_true")
     ap.add_argument("--build", action="store_true", help="build the engine again even when it is current")
-    ap.add_argument("--vision", choices=["yes", "no", "gpu", "cpu"],
+    ap.add_argument("--vision", choices=["yes", "no", "none", "gpu", "cpu"],
                     help="let the model read images (the image encoder, built here; yes = gpu: it reads on the Mac's GPU, cpu is ~100x "
                          "slower; default: asked, yes)")
     P.add_arguments(ap)
@@ -1000,7 +1057,7 @@ def main(argv=None) -> int:
         from strata_control import vision_reader as VR
         S.warn(VR.MAC_CPU_NOTE)
     vision_gpu = vision != "cpu"
-    vision = "no" if vision == "no" else "yes"
+    vision = "no" if vision in ("no", "none") else "yes"
     ctx = a.context or recommend_context(info["ram_gb"])
     if ctx > TESTED_CONTEXT:
         S.say(f"  context {ctx}: measured on the Mac up to {TESTED_CONTEXT} (needles found at 8K-32K); longer is kept")

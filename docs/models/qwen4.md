@@ -32,8 +32,15 @@ Useful options:
 - **Smaller PCs (16-24 GB RAM):** pick `--model UD-IQ2_XS`, `--model UD-Q2_K_XL` or `--model UD-Q3_K_XL`.
 - **Compile locally:** pass `--build` to compile `strata-poly` from `engine/` instead of downloading a ready-made
   `strata-poly` release archive.
-- **Vision (images, NVIDIA CUDA):** pass `--vision yes` (or `--vision gpu` / `--vision cpu`) to fetch Unsloth's pinned
-  `mmproj-BF16.gguf` (902.8 MB, `qwen3vl_merger`). Uses the GPU encoder at 15.5 GB+ VRAM and the CPU encoder below that.
+- **Vision (images, NVIDIA CUDA and Apple Silicon Metal):** pass `--vision yes` (or `--vision gpu` / `--vision cpu` /
+  `--vision none`) to fetch the pinned 902.8 MB BF16 projector (`mmproj-BF16.gguf` for `qwen4`,
+  `mmproj-Qwen4-35B-A3B-BF16.gguf` for `qwen4-gsq` and `qwen4-gsq-swift`; `qwen3vl_merger`). On NVIDIA CUDA it uses
+  the GPU encoder at 15.5 GB+ VRAM and the CPU encoder below that. On Apple Silicon Macs it builds and runs
+  `strata-vision` on Metal (`--vision gpu` by default, `--vision cpu` opt-in); on 16–24 GB Macs `server.py` starts the
+  encoder on demand, reserves a projector-size-aware VRAM cushion (`1,216 MiB` at `1,024` tokens / `1,344 MiB` at
+  `2,048` tokens for the 902.8 MB BF16 projector), and unloads it right after encoding so the expert cache takes its
+  memory back before prompt prefill. Pass `--vision-fast-warmup` to `run-qwen4.sh` (or `"fast_warmup": true` in
+  `vision` config / `STRATA_VIT_FAST_WARMUP=1`) to skip the full `2048x2048` startup warmup image on opt-in GPU starts.
 - **Speculative decoding:** embedded MTP (`blk.40`) is enabled by default on `strata-poly` (CUDA, HIP and Metal); pass
   `--mtp off` or `--no-draft` to disable it (`--no-draft` in the run config). With `--batch N` (or `"parallel": N`), pass
   `--batch-mtp` (or `STRATA_BATCH_MTP=1`) so concurrent batch slots also draft and verify embedded/standalone MTP
@@ -594,3 +601,45 @@ shared memory at a time instead of reading every block once a token, and the top
 
 The times are by the host's clock after a synchronize at each step (`STRATA_Q4_KTIME=3`, a test build), so the prompt
 speeds are a little below a normal run's. Prompts under 2,048 tokens do not use the indexer and are unchanged.
+
+## Vision on Apple Silicon (Metal)
+
+`strata-vision` (PolyStrata's own vision stack, Metal backend, no llama.cpp) supports Qwen4's 902.8 MB BF16 projector
+(`qwen3vl_merger`, 27 layers, width 1,152, 16 heads × head dim 72, FFN 4,304, output dim 2,048).
+
+### Encoder parity and startup (`mmproj-Qwen4-35B-A3B-BF16.gguf`)
+
+Measured against the float32 CPU reference (`VitRef`) on a 24 GB Apple M3 (`strata-vision-own-compare`):
+
+- **NEON CPU (`VitCpu`):** cosine `1.000000` on `shapes.png`, `code4217.png`, and `big1024.png` (`maxabs <= 3.2e-4`; encode `1.43 s` / `2.11 s` / `12.76 s`).
+- **Metal GPU (`--gpu`):** cosine `0.999956` (`shapes.png`, `260` tokens), `0.999997` (`code4217.png`, `350` tokens), and `0.999998` (`big1024.png`, `1,024` tokens).
+- **Opt-in `--fast-warmup` vs default `2048x2048` warmup** (same-window back-to-back runs; output cosine `1.000000`, `maxabs = 0`, `rel_rms = 0` on all three images):
+
+| Mac | `max_tokens` | Default ready | `--fast-warmup` ready | Peak footprint | `shapes.png` | `big1024.png` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Apple M4 (16 GB) | 1,024 | 3.53 s | 0.43 s (8.1×) | 1,141 → 1,127 MiB | 428 → 427 ms | 2,840 → 2,833 ms |
+| Apple M4 (16 GB) | 2,048 | 9.44 s | 0.44 s (21.5×) | 1,232 → 1,190 MiB | 431 → 428 ms | 2,834 → 2,838 ms |
+| Apple M3 (24 GB) | 1,024 | 4.08 s | 0.53 s (7.7×) | 1,140 MiB | 514 → 513 ms | 3,430 → 3,428 ms |
+| Apple M3 (24 GB) | 2,048 | 11.57 s | 0.53 s (21.9×) | 1,231 MiB | 516 → 515 ms | 3,423 → 3,429 ms |
+
+### End-to-end 16 GB and 24 GB coexistence (`GSQ-RCO-IQ3_XXS`)
+
+Same-window HTTP server runs (`serve.server`) covering OpenAI `/v1/chat/completions`, Anthropic `/v1/messages`, and a
+5-turn multi-image agent loop (including a mixed turn with both a new `role="tool"` `1,024`-token image and a new
+`1280x720` `role="user"` UI screenshot, plus a 4-image cached follow-up turn; `temperature=0`, thinking disabled):
+
+| Mac & Settings | Vision Mode | Encoder Start | Single-Image TTFT (`shapes` / `code4217`) | Mixed Tool+User Turn (starts / TTFT / Decode) | 4-Image Cached Turn (starts / TTFT / Decode) | Total Swap Delta (9 turns) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| **Apple M4 16 GB**, `IQ3_XXS`, `--kv nvfp4 --batch 2 --ple-direct --max-context 24576` | GPU elastic (default) | 3.5–4.0 s | 11.97 s / 11.08 s | 1 / 23.60 s / 13.95 tok/s | 0 / 1.38 s / 13.12 tok/s | +5.6 MiB |
+| Same 16 GB M4 | GPU elastic + `--fast-warmup` | 0.8 s | 7.82 s / 8.35 s | 1 / 20.62 s / 14.32 tok/s | 0 / 1.46 s / 14.13 tok/s | +0.0 MiB |
+| Same 16 GB M4 | CPU resident (`--vision cpu`) | 0.5 s | 7.21 s / 6.69 s | 0 (resident) / 30.21 s / 10.72 tok/s | 0 / 1.65 s / 11.90 tok/s | +278.9 MiB |
+| **Apple M3 24 GB**, `IQ3_XXS`, `--kv q8_0 --batch 2 --ple-direct --max-context 32768` (with 3.7 GB background 4B service) | GPU elastic (default) | 4.2–6.0 s | 24.83 s / 20.83 s | 1 / 42.41 s / 11.84 tok/s | 0 / 0.99 s / 17.66 tok/s | -385.3 MiB |
+| Same 24 GB M3 | GPU elastic + `--fast-warmup` | 0.8–0.9 s | 16.22 s / 15.36 s | 1 / 30.25 s / 14.86 tok/s | 0 / 0.89 s / 7.79 tok/s (128 tok) | -87.0 MiB |
+
+On 16 GB Macs, on-demand Metal GPU vision (`1,216 MiB` reserve, unloaded right after encoding) keeps swap flat (`+0.0` to
+`+5.6 MiB` across all 9 turns), outperforms resident CPU vision on multi-image latency and decode throughput, and avoids
+re-encoding historical screenshots via `PROBE_PREFIX` cache hits (`3,204 / 3,246` cached tokens on Turn 4). All text
+and UI OCR checks passed across OpenAI and Anthropic endpoints with zero leftover processes after shutdown.
+
+Not yet measured on Apple Silicon: 64 GB / 256 GB M5 Metal Qwen4 Vision, `UD-Q3_K_XL` / `UD-Q4_K_XL` multimodal runs,
+and non-Mac CUDA/HIP `--fast-warmup`.

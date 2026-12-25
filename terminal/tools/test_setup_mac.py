@@ -1339,5 +1339,352 @@ class CustomGgufMac(unittest.TestCase):
             M.main(["--custom-gguf", "a.gguf", "--gguf-dir", "dir", "--yes", "--no-start"])
 
 
+class Qwen4VisionAndDigestMac(unittest.TestCase):
+    """Mac setup wiring for Qwen4 / Qwen4-GSQ vision (--vision yes/gpu/cpu/none), mmproj discovery/sharing, and
+    vision_source_digest() isolation."""
+
+    def setUp(self):
+        no_feed(self)
+
+    def _run_poly(self, root: Path, argv: list[str], *, ram_gb: float = 24.0, models_dir: Path | None = None,
+                  gguf_dir: Path | None = None, done_fn=None, shard_pin_override=None,
+                  download_side_effect=None, verify_side_effect=None, real_done: bool = False):
+        from contextlib import ExitStack
+        with ExitStack() as stack:
+            def patch(obj, name, **kw):
+                return stack.enter_context(mock.patch.object(obj, name, **kw))
+            eng_root = root / "engine"
+            eng_root.mkdir(exist_ok=True)
+            (root / "terminal" / "data").mkdir(parents=True, exist_ok=True)
+            (root / "terminal" / "data" / "expert-profile-qwen4.txt").write_text("", encoding="utf-8")
+            patch(M, "ROOT", new=eng_root)
+            patch(setup, "_CONTROL_HOME", new=root)
+            patch(setup, "feed_models_setup")
+            patch(M, "mac_configs", return_value=[])
+            patch(M, "mac_info", return_value={
+                "chip": "Apple M4", "ram_gb": ram_gb, "macos": "26.0", "arm64": True,
+                "clt": "/tools", "perf_cores": 8,
+            })
+            patch(setup, "data_folder", return_value=(root, []))
+            patch(setup, "free_gb", return_value=500.0)
+            patch(setup, "pip_install")
+            patch(setup, "llama_override", return_value=root / "llama")
+            patch(M, "build_engine", return_value=root / "strata-poly")
+            build_v = patch(M, "build_vision", return_value=root / "strata-vision")
+            download = patch(
+                setup, "download",
+                side_effect=download_side_effect or AssertionError("unexpected download"),
+            )
+            if not real_done:
+                if done_fn is not None:
+                    patch(setup, "done", side_effect=done_fn)
+                else:
+                    patch(setup, "done", return_value=True)
+            if shard_pin_override is not None:
+                patch(setup, "shard_pin", side_effect=shard_pin_override)
+            verify = patch(setup, "verify_sha256", **({"side_effect": verify_side_effect} if verify_side_effect else {}))
+            verify_shared = patch(setup, "verify_shared_mmproj", wraps=setup.verify_shared_mmproj)
+            patch(setup, "check_shards")
+            patch(setup, "run")
+            patch(setup, "find_in", return_value=None)
+            write = patch(setup, "write_setup_config")
+            patch(setup, "write_run_script", return_value=root / "run.sh")
+            patch(M, "start", side_effect=AssertionError("no start"))
+            says = patch(setup, "say")
+            warns = patch(setup, "warn")
+            for fn in ("ok", "step"):
+                patch(setup, fn)
+            full_argv = list(argv)
+            if gguf_dir is not None:
+                full_argv += ["--gguf-dir", str(gguf_dir)]
+            if models_dir is not None:
+                full_argv += ["--models-dir", str(models_dir)]
+            rc = M.main(full_argv)
+            cfg = write.call_args.args[1] if write.call_args else None
+            return {
+                "rc": rc,
+                "cfg": cfg,
+                "build_v": build_v,
+                "download": download,
+                "verify": verify,
+                "verify_shared": verify_shared,
+                "says": [" ".join(str(x) for x in c.args) for c in says.call_args_list],
+                "warns": [" ".join(str(x) for x in c.args) for c in warns.call_args_list],
+                "eng_root": eng_root,
+            }
+
+    def test_qwen4_and_qwen4_gsq_vision_modes_and_default_model_context(self):
+        from strata_control import vision_reader as VR
+        for family, model in (("qwen4", "UD-IQ2_XS"), ("qwen4-gsq", "IQ3_XXS")):
+            fam = setup.QWEN4_FAMILIES[family]
+            for mode in ("yes", "gpu", "cpu", "none"):
+                with self.subTest(family=family, vision=mode), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    gguf_dir = root / "model"
+                    gguf_dir.mkdir()
+                    for i in (1, 2):
+                        (gguf_dir / setup.model_file(fam, model, i)).write_bytes(b"fixture")
+                    (gguf_dir / fam["mmproj"]).write_bytes(b"mmproj")
+                    stamp = root / "engine" / "build-vision" / "BUILD.json"
+                    stamp.parent.mkdir(parents=True)
+                    stamp.write_text('{"source":"old"}', encoding="utf-8")
+
+                    argv = ["--family", family, "--yes", "--no-start", "--no-download-models", "--vision", mode]
+                    if family == "qwen4":
+                        argv += ["--model", model]
+                    if mode == "gpu":
+                        argv += ["--build"]
+                    res = self._run_poly(root, argv, ram_gb=32.0 if family == "qwen4-gsq" else 24.0,
+                                         gguf_dir=gguf_dir)
+                    self.assertEqual(res["rc"], 0)
+                    cfg = res["cfg"]
+                    self.assertEqual(cfg["args"][cfg["args"].index("--model") + 1],
+                                     str(gguf_dir / setup.model_file(fam, model, 1)))
+                    if family == "qwen4-gsq":
+                        # 32 GB default context for qwen4-gsq matches QWEN4_FAMILIES (32768)
+                        self.assertEqual(cfg["args"][cfg["args"].index("--max-context") + 1], "32768")
+                    if mode == "none":
+                        self.assertNotIn("vision", cfg)
+                        res["build_v"].assert_not_called()
+                        self.assertTrue(stamp.exists())
+                    else:
+                        res["build_v"].assert_called_once()
+                        self.assertEqual(cfg["vision"]["gpu"], mode != "cpu")
+                        self.assertEqual(cfg["vision"]["max_tokens"], 1024)
+                        self.assertEqual(Path(cfg["vision"]["mmproj"]), gguf_dir / fam["mmproj"])
+                        if mode == "cpu":
+                            self.assertEqual(cfg["vision"]["threads"], 8)
+                            self.assertTrue(any(VR.MAC_CPU_NOTE in s for s in res["says"]), res["says"])
+                            self.assertFalse(any(VR.MAC_CPU_NOTE in w for w in res["warns"]), res["warns"])
+                        else:
+                            self.assertNotIn("threads", cfg["vision"])
+                        if mode == "gpu":
+                            self.assertFalse(stamp.exists(), "--build with vision must unlink build-vision/BUILD.json")
+
+        # qwen4-gsq on 16 GB keeps smallest (IQ2_S) until 16 GB verification; >=24 GB picks IQ3_XXS
+        fam_gsq = setup.QWEN4_FAMILIES["qwen4-gsq"]
+        for ram_gb, want_model, want_ctx in ((16.0, "IQ2_S", "8192"), (24.0, "IQ3_XXS", "8192"),
+                                             (96.0, "IQ3_XXS", "131072")):
+            with self.subTest(gsq_ram=ram_gb), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                gguf_dir = root / "gsq"
+                gguf_dir.mkdir()
+                for m in setup.family_models("qwen4-gsq"):
+                    for i in (1, 2):
+                        (gguf_dir / setup.model_file(fam_gsq, m, i)).write_bytes(b"fixture")
+                res = self._run_poly(root, ["--family", "qwen4-gsq", "--yes", "--no-start",
+                                            "--no-download-models", "--vision", "none"],
+                                     ram_gb=ram_gb, gguf_dir=gguf_dir)
+                self.assertEqual(res["rc"], 0)
+                a = res["cfg"]["args"]
+                self.assertEqual(a[a.index("--model") + 1], str(gguf_dir / setup.model_file(fam_gsq, want_model, 1)))
+                self.assertEqual(a[a.index("--max-context") + 1], want_ctx)
+
+    def test_mmproj_beside_parent_dir_and_sibling_hardlink_reuse(self):
+        import hashlib
+        fam = setup.QWEN4_FAMILIES["qwen4-gsq"]
+        mm_name = fam["mmproj"]
+        fake_bytes = b"mmproj-payload-bytes"
+        bad_bytes = b"CORRUPT-payload-data"
+        self.assertEqual(len(fake_bytes), len(bad_bytes))
+        fake_size = len(fake_bytes)
+        fake_sha = hashlib.sha256(fake_bytes).hexdigest()
+        real_shard_pin = setup.shard_pin
+        real_verify_sha256 = setup.verify_sha256
+
+        def fake_pin(f, name):
+            if name == mm_name:
+                return (fake_size, fake_sha)
+            return real_shard_pin(f, name)
+
+        def verify_mm_only(path, size, sha, **kw):
+            if Path(path).name == mm_name:
+                return real_verify_sha256(Path(path), size, sha, **kw)
+            return None
+
+        # 1a) --gguf-dir discovers mmproj in parent directory via mmproj_beside: uses verify_shared_mmproj,
+        #     writes NO .done file into the user's parent directory, and does not download.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            parent_dir = root / "models"
+            gguf_dir = parent_dir / "qwen4-gsq-IQ3_XXS"
+            gguf_dir.mkdir(parents=True)
+            for i in (1, 2):
+                (gguf_dir / setup.model_file(fam, "IQ3_XXS", i)).write_bytes(b"fixture")
+            parent_mm = parent_dir / mm_name
+            parent_mm.write_bytes(fake_bytes)
+
+            res = self._run_poly(
+                root,
+                ["--family", "qwen4-gsq", "--model", "IQ3_XXS", "--yes", "--no-start",
+                 "--no-download-models", "--vision", "yes"],
+                gguf_dir=gguf_dir,
+                done_fn=lambda p: Path(p).parent == gguf_dir,
+                shard_pin_override=fake_pin,
+                verify_side_effect=verify_mm_only,
+            )
+            self.assertEqual(res["rc"], 0)
+            res["download"].assert_not_called()
+            res["verify_shared"].assert_called_once_with(parent_mm, fake_size, fake_sha)
+            self.assertEqual(Path(res["cfg"]["vision"]["mmproj"]), parent_mm)
+            self.assertFalse((parent_dir / (mm_name + ".done")).exists(),
+                             "must not write .done mark into user's parent directory")
+
+        # 1b) --gguf-dir parent mmproj with wrong SHA-256 fails cleanly WITHOUT renaming/deleting the user file
+        #     and without writing a .done mark into the parent directory.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            parent_dir = root / "models"
+            gguf_dir = parent_dir / "qwen4-gsq-IQ3_XXS"
+            gguf_dir.mkdir(parents=True)
+            for i in (1, 2):
+                (gguf_dir / setup.model_file(fam, "IQ3_XXS", i)).write_bytes(b"fixture")
+            parent_mm = parent_dir / mm_name
+            parent_mm.write_bytes(bad_bytes)
+
+            with self.assertRaises(SystemExit):
+                self._run_poly(
+                    root,
+                    ["--family", "qwen4-gsq", "--model", "IQ3_XXS", "--yes", "--no-start",
+                     "--no-download-models", "--vision", "yes"],
+                    gguf_dir=gguf_dir,
+                    done_fn=lambda p: Path(p).parent == gguf_dir,
+                    shard_pin_override=fake_pin,
+                    verify_side_effect=verify_mm_only,
+                )
+            self.assertTrue(parent_mm.is_file(), "user parent mmproj must never be deleted or renamed")
+            self.assertEqual(parent_mm.read_bytes(), bad_bytes)
+            self.assertFalse((parent_dir / (mm_name + ".done")).exists())
+
+        # 1c) --gguf-dir mmproj inside folder passes own=True to verify_sha256 (never deletes/renames on mismatch).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gguf_dir = root / "qwen4-gsq-IQ3_XXS"
+            gguf_dir.mkdir(parents=True)
+            for i in (1, 2):
+                (gguf_dir / setup.model_file(fam, "IQ3_XXS", i)).write_bytes(b"fixture")
+            own_mm = gguf_dir / mm_name
+            own_mm.write_bytes(bad_bytes)
+
+            with self.assertRaises(SystemExit):
+                self._run_poly(
+                    root,
+                    ["--family", "qwen4-gsq", "--model", "IQ3_XXS", "--yes", "--no-start",
+                     "--no-download-models", "--vision", "yes"],
+                    gguf_dir=gguf_dir,
+                    shard_pin_override=fake_pin,
+                    verify_side_effect=verify_mm_only,
+                )
+            self.assertTrue(own_mm.is_file(), "user --gguf-dir mmproj must never be deleted or renamed")
+            self.assertEqual(own_mm.read_bytes(), bad_bytes)
+
+        # 2a) Without --gguf-dir, valid sibling mmproj is SHA-256 verified and hardlinked without downloading.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            models_dir = root / "models"
+            sibling_dir = models_dir / (fam["tag"] + "IQ3_XXS")
+            sibling_dir.mkdir(parents=True)
+            sibling_mm = sibling_dir / mm_name
+            sibling_mm.write_bytes(fake_bytes)
+
+            target_dir = models_dir / (fam["tag"] + "IQ3_S")
+            target_dir.mkdir(parents=True)
+            for i in (1, 2):
+                shard = target_dir / setup.model_file(fam, "IQ3_S", i)
+                shard.write_bytes(b"fixture")
+                setup.mark(shard)
+
+            res = self._run_poly(
+                root,
+                ["--family", "qwen4-gsq", "--model", "IQ3_S", "--yes", "--no-start",
+                 "--no-download-models", "--vision", "yes"],
+                models_dir=models_dir,
+                real_done=True,
+                shard_pin_override=fake_pin,
+                verify_side_effect=verify_mm_only,
+            )
+            self.assertEqual(res["rc"], 0)
+            res["download"].assert_not_called()
+            linked_mm = target_dir / mm_name
+            self.assertTrue(linked_mm.is_file())
+            self.assertEqual(linked_mm.stat().st_ino, sibling_mm.stat().st_ino, "must hardlink sibling mmproj")
+            self.assertEqual(Path(res["cfg"]["vision"]["mmproj"]), linked_mm)
+            self.assertTrue(setup.done(linked_mm))
+
+        # 2b) Corrupt sibling mmproj (matching byte size, wrong SHA-256): unlinks bad hardlink, warns,
+        #     falls through to S.download without modifying/deleting the sibling file.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            models_dir = root / "models"
+            sibling_dir = models_dir / (fam["tag"] + "IQ3_XXS")
+            sibling_dir.mkdir(parents=True)
+            sibling_mm = sibling_dir / mm_name
+            sibling_mm.write_bytes(bad_bytes)
+
+            target_dir = models_dir / (fam["tag"] + "IQ3_S")
+            target_dir.mkdir(parents=True)
+            for i in (1, 2):
+                shard = target_dir / setup.model_file(fam, "IQ3_S", i)
+                shard.write_bytes(b"fixture")
+                setup.mark(shard)
+
+            def fake_dl(url, dst, *a, **kw):
+                Path(dst).write_bytes(fake_bytes)
+
+            res = self._run_poly(
+                root,
+                ["--family", "qwen4-gsq", "--model", "IQ3_S", "--yes", "--no-start", "--vision", "yes"],
+                models_dir=models_dir,
+                real_done=True,
+                shard_pin_override=fake_pin,
+                download_side_effect=fake_dl,
+                verify_side_effect=verify_mm_only,
+            )
+            self.assertEqual(res["rc"], 0)
+            self.assertTrue(any("sibling copy failed SHA-256 check" in w for w in res["warns"]), res["warns"])
+            res["download"].assert_called_once()
+            self.assertEqual(Path(res["download"].call_args.args[1]), target_dir / mm_name)
+            fresh_mm = target_dir / mm_name
+            self.assertEqual(fresh_mm.read_bytes(), fake_bytes)
+            self.assertNotEqual(fresh_mm.stat().st_ino, sibling_mm.stat().st_ino)
+            self.assertEqual(sibling_mm.read_bytes(), bad_bytes, "corrupt sibling file must remain untouched")
+
+    def test_vision_source_digest_tracks_vision_and_shm_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            eng = repo / "engine"
+            vis = repo / "terminal" / "tools" / "vision"
+            (vis / "own").mkdir(parents=True)
+            (vis / "build-tmp").mkdir(parents=True)
+            (eng / "include" / "strata" / "core").mkdir(parents=True)
+            (eng / "src").mkdir(parents=True)
+
+            vis_cpp = vis / "own" / "own_reader.cpp"
+            vis_cpp.write_text("int a = 1;\n", encoding="utf-8")
+            shm_hpp = eng / "include" / "strata" / "core" / "vision_shm.hpp"
+            shm_hpp.write_text("#pragma once\n", encoding="utf-8")
+            unrelated = eng / "src" / "other.cpp"
+            unrelated.write_text("int b = 1;\n", encoding="utf-8")
+            build_art = vis / "build-tmp" / "gen.cpp"
+            build_art.write_text("int c = 1;\n", encoding="utf-8")
+
+            with mock.patch.object(M, "ROOT", new=eng):
+                d0 = M.vision_source_digest()
+                # Unrelated engine/src/ edit must NOT invalidate vision digest
+                unrelated.write_text("int b = 123456789;\n", encoding="utf-8")
+                self.assertEqual(M.vision_source_digest(), d0)
+                # Build directory artifact under terminal/tools/vision/build* must NOT invalidate vision digest
+                build_art.write_text("int c = 987654321;\n", encoding="utf-8")
+                self.assertEqual(M.vision_source_digest(), d0)
+                # Edit under terminal/tools/vision/ MUST change vision digest
+                vis_cpp.write_text("int a = 123456789;\n", encoding="utf-8")
+                d1 = M.vision_source_digest()
+                self.assertNotEqual(d1, d0)
+                # Edit to vision_shm.hpp MUST change vision digest
+                shm_hpp.write_text("#pragma once\n// updated\n", encoding="utf-8")
+                d2 = M.vision_source_digest()
+                self.assertNotEqual(d2, d1)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -215,9 +215,12 @@ int own_reader_run(const OwnReaderOptions& o) {
 #ifdef STRATA_VIT_GPU
     if (gpu) {   // warm up at the largest picture before READY: the work buffers are taken now, not at the first real picture
         const auto w0 = clock::now();
+        const char* fw = std::getenv("STRATA_VIT_FAST_WARMUP");
+        const bool fast_warmup = o.fast_warmup || (fw && *fw && std::strcmp(fw, "0") != 0);
         ImageU8 gray;
-        gray.w = gray.h = 2048;
-        gray.rgb.assign((size_t) 2048 * 2048 * 3, 128);
+        const int side = fast_warmup ? std::max(256, geo.align() * 4) : 2048;
+        gray.w = gray.h = side;
+        gray.rgb.assign((size_t) side * (size_t) side * 3, 128);
         PreparedImage wp;
         TiledImage wt;
         std::vector<float> rows;
@@ -227,8 +230,9 @@ int own_reader_run(const OwnReaderOptions& o) {
         const bool prepared = err.empty() && (geo.minicpmv() ? prepare_tiles(gray, geo, wt, err) : prepare_image(gray, geo, o.min_tokens, o.max_tokens, wp, err));
         if (prepared && geo.minicpmv()) wp = std::move(wt.overview);
         if (prepared && encode(wp, rows, nx, ny, err))
-            std::fprintf(stderr, "strata-vision: warmed up at %d image tokens in %.1f s, %.0f MiB of GPU memory\n", nx * ny,
-                         std::chrono::duration<double>(clock::now() - w0).count(), (double) gpu->device_bytes() / 1048576.0);
+            std::fprintf(stderr, "strata-vision: warmed up at %d image tokens in %.1f s, %.0f MiB of GPU memory%s\n", nx * ny,
+                         std::chrono::duration<double>(clock::now() - w0).count(), (double) gpu->device_bytes() / 1048576.0,
+                         fast_warmup ? " (fast warmup)" : "");
         else
             return fail("the vision encoder failed its warm-up (" + err + ")", 1);
     }
