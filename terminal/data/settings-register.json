@@ -31849,6 +31849,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_QSA_SCORE_R256",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/qsa_score_r256.cpp",
+     "line": 1065,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Apple10 single-dispatch R <= 256 QSA non-attend batch pipeline (shared-prefix + suffix MPP score, general score, radix top-K, KV store, and indexer pool store) backed by a lazily allocated per-slot gpu::Event device descriptor ring; default OFF (=0), fail-closed on non-Apple10 and during Metal graph/ICB capture.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_QSA_SCORE_SIMT_R",
    "backends": [
     "metal"
