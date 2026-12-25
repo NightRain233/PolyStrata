@@ -3630,10 +3630,18 @@ int main() {
                     else unsetenv(key);
                 }
             };
-            EnvGuard g_bell("STRATA_METAL_BELL"), g_force("STRATA_METAL_BELL_FORCE"), g_chunk("STRATA_METAL_BELL_CHUNK");
+            EnvGuard g_bell("STRATA_METAL_BELL"), g_force("STRATA_METAL_BELL_FORCE"),
+                g_chunk("STRATA_METAL_BELL_CHUNK"), g_step_bell("STRATA_METAL_STEP_BELL");
+            struct TopoAutotuneGuard {
+                ~TopoAutotuneGuard() {
+                    strata::poly::metal_detail::set_hw_topo_override_for_test(nullptr);
+                    strata::poly::metal_detail::set_metal_autotune_override_for_test(-1);
+                }
+            } g_topo_at;
             unsetenv("STRATA_METAL_BELL");
             unsetenv("STRATA_METAL_BELL_FORCE");
             unsetenv("STRATA_METAL_BELL_CHUNK");
+            unsetenv("STRATA_METAL_STEP_BELL");
 
             auto vec_exact = [](const std::vector<float>& a, const std::vector<float>& b) {
                 if (a.size() != b.size()) return false;
@@ -3655,8 +3663,10 @@ int main() {
 
             StepBellEngine eng;
             // 0) Verify in_step_ Metal Doorbell gating without STRATA_METAL_BELL_FORCE=1 (< 12 workers vs >= 12 vs defer):
+            //    Force autotune=0 first to check legacy baseline gating on any Mac (including apple9-m4-16g).
+            strata::poly::metal_detail::set_metal_autotune_override_for_test(0);
             require(!eng.test_in_step_bell_on(2, /*defer_rank=*/-1),
-                    "in_step_ bell_on(2) must be false when defer_rank < 0 and workers < 12 without FORCE=1");
+                    "in_step_ bell_on(2) must be false when defer_rank < 0, workers < 12, and autotune=0 without FORCE=1");
             require(eng.test_in_step_bell_on(2, /*defer_rank=*/0),
                     "in_step_ bell_on(2) must be true when defer_rank >= 0, !tail_by_rows(), and metal_bell_defer_ok()");
             eng.tail_by_rows_flag = true;
@@ -3677,6 +3687,53 @@ int main() {
             setenv("STRATA_METAL_BELL", "0", 1);
             require(!eng.test_in_step_bell_on(2, /*defer_rank=*/-1),
                     "STRATA_METAL_BELL=0 must still override STRATA_METAL_BELL_FORCE=1 during in_step_");
+
+            // 0b) Tier-default step_bell on apple9-m4-16g (autotune=1) vs rollback and apple9-m3-24g zero-extrapolation:
+            {
+                namespace md = strata::poly::metal_detail;
+                unsetenv("STRATA_METAL_BELL");
+                unsetenv("STRATA_METAL_BELL_FORCE");
+                unsetenv("STRATA_METAL_STEP_BELL");
+                constexpr uint64_t kGiB = uint64_t(1) << 30;
+                md::MetalHwTopo m4_16g{};
+                m4_16g.is_apple10 = false;
+                m4_16g.gpu_gen = 16;
+                m4_16g.gpu_cores = 10;
+                m4_16g.host_ram_bytes = 16 * kGiB;
+                md::MetalHwTopo m3_24g{};
+                m3_24g.is_apple10 = false;
+                m3_24g.gpu_gen = 15;
+                m3_24g.gpu_cores = 10;
+                m3_24g.host_ram_bytes = 24 * kGiB;
+
+                md::set_hw_topo_override_for_test(&m4_16g);
+                md::set_metal_autotune_override_for_test(1);
+                require(eng.test_in_step_bell_on(2, /*defer_rank=*/-1),
+                        "m4_16g tier default step_bell must enable non-deferred in_step_ bell_on(2) for < 12 workers");
+                eng.tail_by_rows_flag = true;
+                require(!eng.test_in_step_bell_on(2, /*defer_rank=*/0),
+                        "m4_16g tier default step_bell must still exclude deferred step() when tail_by_rows() is true");
+                eng.tail_by_rows_flag = false;
+                eng.bell_defer_ok_flag = false;
+                require(!eng.test_in_step_bell_on(2, /*defer_rank=*/0),
+                        "m4_16g tier default step_bell must still exclude deferred step() when metal_bell_defer_ok() is false");
+                eng.bell_defer_ok_flag = true;
+                setenv("STRATA_METAL_STEP_BELL", "0", 1);
+                require(!eng.test_in_step_bell_on(2, /*defer_rank=*/-1),
+                        "STRATA_METAL_STEP_BELL=0 must roll back m4_16g step_bell default");
+                unsetenv("STRATA_METAL_STEP_BELL");
+                md::set_metal_autotune_override_for_test(0);
+                require(!eng.test_in_step_bell_on(2, /*defer_rank=*/-1),
+                        "autotune=0 must roll back m4_16g step_bell default");
+
+                md::set_hw_topo_override_for_test(&m3_24g);
+                md::set_metal_autotune_override_for_test(1);
+                require(!eng.test_in_step_bell_on(2, /*defer_rank=*/-1),
+                        "m3_24g must keep step_bell OFF when STRATA_METAL_STEP_BELL is unset");
+
+                md::set_hw_topo_override_for_test(nullptr);
+                md::set_metal_autotune_override_for_test(-1);
+            }
 
             // Synchronous CPU references (STRATA_METAL_BELL=0) for defer_rank=-1 and defer_rank=1.
             unsetenv("STRATA_METAL_BELL_FORCE");

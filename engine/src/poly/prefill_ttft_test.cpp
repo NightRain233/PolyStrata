@@ -2801,21 +2801,27 @@ void test_metal_end_read_reclaim() {
             eng.attach_mock_prompt_h_res(freed_bytes);
         };
 
-        // 17a. Unset, "0", and invalid values keep exact legacy veto under swap_growing=true.
-        for (const char* v : {static_cast<const char*>(nullptr), "0", "invalid"}) {
-            if (v) setenv(kSwapReclaimEnv, v, 1);
-            else unsetenv(kSwapReclaimEnv);
-            MetalCoverBudgetTestEngine eng;
-            const strata::poly::MetalVmSample vm{4000 * MiB, 2000 * MiB, 6000 * MiB, 4 * GiB, true,
-                                                 strata::poly::kMetalVmPressureWarn, 200 * MiB};
-            setup_swap_eng(eng, kFreed1117, vm);
+        // 17a. With autotune=0 (baseline tier), unset, "0", and invalid values keep exact legacy veto under swap_growing=true.
+        {
+            struct AutotuneOffGuard {
+                AutotuneOffGuard() { strata::poly::metal_detail::set_metal_autotune_override_for_test(0); }
+                ~AutotuneOffGuard() { strata::poly::metal_detail::set_metal_autotune_override_for_test(-1); }
+            } at_guard;
+            for (const char* v : {static_cast<const char*>(nullptr), "0", "invalid"}) {
+                if (v) setenv(kSwapReclaimEnv, v, 1);
+                else unsetenv(kSwapReclaimEnv);
+                MetalCoverBudgetTestEngine eng;
+                const strata::poly::MetalVmSample vm{4000 * MiB, 2000 * MiB, 6000 * MiB, 4 * GiB, true,
+                                                     strata::poly::kMetalVmPressureWarn, 200 * MiB};
+                setup_swap_eng(eng, kFreed1117, vm);
 
-            eng.end_read();
-            require(!eng.has_h_res(), "17a: blocked end_read() must still free prompt buffers");
-            require(eng.resizes == 0 && eng.cache_bytes() == kHeld,
-                    "17a: STRATA_METAL_END_READ_SWAP_RECLAIM unset/0/invalid must keep legacy swap_growing veto");
-            require(eng.swap_prev_bytes() == 4 * GiB && eng.swapout_window_base_bytes() == 100 * MiB,
-                    "17a: blocked end_read() must preserve VM swap baseline");
+                eng.end_read();
+                require(!eng.has_h_res(), "17a: blocked end_read() must still free prompt buffers");
+                require(eng.resizes == 0 && eng.cache_bytes() == kHeld,
+                        "17a: STRATA_METAL_END_READ_SWAP_RECLAIM unset/0/invalid must keep legacy swap_growing veto");
+                require(eng.swap_prev_bytes() == 4 * GiB && eng.swapout_window_base_bytes() == 100 * MiB,
+                        "17a: blocked end_read() must preserve VM swap baseline");
+            }
         }
 
         // 17b. =1 with swap_growing=true and 1117 MiB freed grows strictly within net-negative cap and refreshes VM baseline.
@@ -2975,6 +2981,78 @@ void test_metal_end_read_reclaim() {
             require(eng.vm_stats_calls == 4,
                     "17j: settled CRITICAL at swap ceiling must skip metal_compute_target_cache_bytes()");
         }
+
+        // 17k. Tier-default graduation strictly on apple9-m4-16g under autotune=1, with explicit =0 / autotune=0
+        //      rollback and zero extrapolation to apple9-m3-24g.
+        {
+            namespace md = strata::poly::metal_detail;
+            struct TopoAutotuneGuard {
+                ~TopoAutotuneGuard() {
+                    md::set_hw_topo_override_for_test(nullptr);
+                    md::set_metal_autotune_override_for_test(-1);
+                }
+            } topo_guard;
+
+            md::MetalHwTopo m4_16g{};
+            m4_16g.is_apple10 = false;
+            m4_16g.gpu_gen = 16;
+            m4_16g.gpu_cores = 10;
+            m4_16g.host_ram_bytes = 16 * GiB;
+
+            md::MetalHwTopo m3_24g{};
+            m3_24g.is_apple10 = false;
+            m3_24g.gpu_gen = 15;
+            m3_24g.gpu_cores = 10;
+            m3_24g.host_ram_bytes = 24 * GiB;
+
+            const strata::poly::MetalVmSample vm{4000 * MiB, 2000 * MiB, 6000 * MiB, 4 * GiB, true,
+                                                 strata::poly::kMetalVmPressureWarn, 200 * MiB};
+
+            // (i) Unset env on m4_16g with autotune=1 enables swap-reclaim cleanly.
+            unsetenv(kSwapReclaimEnv);
+            md::set_hw_topo_override_for_test(&m4_16g);
+            md::set_metal_autotune_override_for_test(1);
+            {
+                MetalCoverBudgetTestEngine eng;
+                setup_swap_eng(eng, kFreed1117, vm);
+                eng.end_read();
+                require(eng.resizes == 1 && eng.last_resize_limit == kHeld + kExpectedGrow1117 &&
+                            eng.cache_bytes() == kHeld + kExpectedGrow1117,
+                        "17k: unset STRATA_METAL_END_READ_SWAP_RECLAIM on m4_16g (autotune=1) must enable reclaim");
+            }
+
+            // (ii) Explicit =0 (and invalid) overrides m4_16g tier default back to legacy veto.
+            for (const char* off_v : {"0", "invalid"}) {
+                setenv(kSwapReclaimEnv, off_v, 1);
+                MetalCoverBudgetTestEngine eng;
+                setup_swap_eng(eng, kFreed1117, vm);
+                eng.end_read();
+                require(eng.resizes == 0 && eng.cache_bytes() == kHeld,
+                        "17k: explicit STRATA_METAL_END_READ_SWAP_RECLAIM=0/invalid must disable reclaim on m4_16g");
+            }
+
+            // (iii) autotune=0 disables tier default on m4_16g when env is unset.
+            unsetenv(kSwapReclaimEnv);
+            md::set_metal_autotune_override_for_test(0);
+            {
+                MetalCoverBudgetTestEngine eng;
+                setup_swap_eng(eng, kFreed1117, vm);
+                eng.end_read();
+                require(eng.resizes == 0 && eng.cache_bytes() == kHeld,
+                        "17k: autotune=0 must disable swap-reclaim on m4_16g when env is unset");
+            }
+
+            // (iv) m3_24g with autotune=1 and unset env keeps legacy veto (zero extrapolation!).
+            md::set_hw_topo_override_for_test(&m3_24g);
+            md::set_metal_autotune_override_for_test(1);
+            {
+                MetalCoverBudgetTestEngine eng;
+                setup_swap_eng(eng, kFreed1117, vm);
+                eng.end_read();
+                require(eng.resizes == 0 && eng.cache_bytes() == kHeld,
+                        "17k: m3_24g with unset STRATA_METAL_END_READ_SWAP_RECLAIM must keep legacy veto");
+            }
+        }
     }
 #endif
     std::printf("  [PASS] test_metal_end_read_reclaim\n");
@@ -3041,6 +3119,9 @@ public:
     void set_short_read_no_stage_max(int v) { metal_short_read_no_stage_max_env_ = v; }
     int test_short_read_no_stage_max() const noexcept { return metal_short_read_no_stage_max(); }
     void set_scratch_sized_regrow_env(int v) { metal_scratch_sized_regrow_env_ = v; }
+    bool test_scratch_sized_regrow_enabled() const noexcept { return metal_scratch_sized_regrow_enabled(); }
+    static bool test_bell_card_rows_enabled() noexcept { return Engine::metal_bell_card_rows_enabled(); }
+    static bool test_step_bell_enabled() noexcept { return Engine::metal_step_bell_enabled(); }
     void set_stage_ahead(int v) { opt_.stage_ahead = v; }
     void set_host_pool_bytes(size_t b) { pool_bytes_ = b; }
     void set_external_reserve_mib(int asked_mib, int vram_res_mib) {
@@ -4210,13 +4291,118 @@ void test_metal_temp_stage_reclaim_and_reseed() {
             require(threw, "invalid STRATA_METAL_SHORT_READ_NO_STAGE_MAX must throw std::runtime_error");
         }
         {
+            namespace md = strata::poly::metal_detail;
+            auto save_env = [](const char* k) {
+                const char* v = std::getenv(k);
+                return std::pair<bool, std::string>(v != nullptr, v ? std::string(v) : std::string());
+            };
+            const auto saved_bcr = save_env("STRATA_METAL_BELL_CARD_ROWS");
+            const auto saved_sb = save_env("STRATA_METAL_STEP_BELL");
+            struct TierPolicyGuard {
+                std::pair<bool, std::string> bcr, sb;
+                ~TierPolicyGuard() {
+                    md::set_hw_topo_override_for_test(nullptr);
+                    md::set_metal_autotune_override_for_test(-1);
+                    if (bcr.first) setenv("STRATA_METAL_BELL_CARD_ROWS", bcr.second.c_str(), 1);
+                    else unsetenv("STRATA_METAL_BELL_CARD_ROWS");
+                    if (sb.first) setenv("STRATA_METAL_STEP_BELL", sb.second.c_str(), 1);
+                    else unsetenv("STRATA_METAL_STEP_BELL");
+                }
+            } guard{saved_bcr, saved_sb};
+
+            md::MetalHwTopo m4_16g{};
+            m4_16g.is_apple10 = false;
+            m4_16g.gpu_gen = 16;
+            m4_16g.gpu_cores = 10;
+            m4_16g.host_ram_bytes = 16 * GiB;
+
+            md::MetalHwTopo m3_24g{};
+            m3_24g.is_apple10 = false;
+            m3_24g.gpu_gen = 15;
+            m3_24g.gpu_cores = 10;
+            m3_24g.host_ram_bytes = 24 * GiB;
+
             MetalEndReadTestEngine env_eng;
+            // With autotune=0 (baseline), unset (-1) resolves to 0 / false.
+            md::set_metal_autotune_override_for_test(0);
             env_eng.set_short_read_no_stage_max(-1);
-            require(env_eng.test_short_read_no_stage_max() == 0, "unset (-1) resolves to 0 (default OFF)");
+            env_eng.set_scratch_sized_regrow_env(-1);
+            require(env_eng.test_short_read_no_stage_max() == 0,
+                    "unset (-1) with autotune=0 resolves to 0 (baseline OFF)");
+            require(!env_eng.test_scratch_sized_regrow_enabled(),
+                    "unset (-1) sized_regrow with autotune=0 resolves to false (baseline OFF)");
             env_eng.set_short_read_no_stage_max(0);
             require(env_eng.test_short_read_no_stage_max() == 0, "explicit 0 resolves to 0");
             env_eng.set_short_read_no_stage_max(31);
             require(env_eng.test_short_read_no_stage_max() == 31, "explicit 31 resolves to 31");
+
+            // On m4_16g + autotune=1, unset (-1) resolves to tier defaults 31 / true; explicit =0 and autotune=0 roll back.
+            md::set_hw_topo_override_for_test(&m4_16g);
+            md::set_metal_autotune_override_for_test(1);
+            env_eng.set_short_read_no_stage_max(-1);
+            env_eng.set_scratch_sized_regrow_env(-1);
+            require(env_eng.test_short_read_no_stage_max() == 31,
+                    "m4_16g unset (-1) short_read_no_stage_max resolves to tier default 31");
+            require(env_eng.test_scratch_sized_regrow_enabled(),
+                    "m4_16g unset (-1) scratch_sized_regrow resolves to tier default true");
+            env_eng.set_short_read_no_stage_max(0);
+            env_eng.set_scratch_sized_regrow_env(0);
+            require(env_eng.test_short_read_no_stage_max() == 0,
+                    "m4_16g explicit 0 overrides short_read_no_stage_max back to 0");
+            require(!env_eng.test_scratch_sized_regrow_enabled(),
+                    "m4_16g explicit 0 overrides scratch_sized_regrow back to false");
+            env_eng.set_short_read_no_stage_max(-1);
+            env_eng.set_scratch_sized_regrow_env(-1);
+            md::set_metal_autotune_override_for_test(0);
+            require(env_eng.test_short_read_no_stage_max() == 0,
+                    "m4_16g autotune=0 rolls back short_read_no_stage_max to 0");
+            require(!env_eng.test_scratch_sized_regrow_enabled(),
+                    "m4_16g autotune=0 rolls back scratch_sized_regrow to false");
+
+            // On m3_24g + autotune=1, unset (-1) stays baseline 0 / false (zero extrapolation).
+            md::set_hw_topo_override_for_test(&m3_24g);
+            md::set_metal_autotune_override_for_test(1);
+            require(env_eng.test_short_read_no_stage_max() == 0,
+                    "m3_24g unset (-1) short_read_no_stage_max stays 0");
+            require(!env_eng.test_scratch_sized_regrow_enabled(),
+                    "m3_24g unset (-1) scratch_sized_regrow stays false");
+
+            // Bell card-rows & step-bell tier defaults + explicit rollback + m3_24g isolation.
+            unsetenv("STRATA_METAL_BELL_CARD_ROWS");
+            unsetenv("STRATA_METAL_STEP_BELL");
+            md::set_hw_topo_override_for_test(&m4_16g);
+            md::set_metal_autotune_override_for_test(1);
+            require(MetalEndReadTestEngine::test_bell_card_rows_enabled(),
+                    "m4_16g unset STRATA_METAL_BELL_CARD_ROWS resolves to true");
+            require(MetalEndReadTestEngine::test_step_bell_enabled(),
+                    "m4_16g unset STRATA_METAL_STEP_BELL resolves to true");
+            for (const char* off_v : {"0", "invalid"}) {
+                setenv("STRATA_METAL_BELL_CARD_ROWS", off_v, 1);
+                setenv("STRATA_METAL_STEP_BELL", off_v, 1);
+                require(!MetalEndReadTestEngine::test_bell_card_rows_enabled(),
+                        "m4_16g explicit 0/invalid rolls back STRATA_METAL_BELL_CARD_ROWS");
+                require(!MetalEndReadTestEngine::test_step_bell_enabled(),
+                        "m4_16g explicit 0/invalid rolls back STRATA_METAL_STEP_BELL");
+            }
+            unsetenv("STRATA_METAL_BELL_CARD_ROWS");
+            unsetenv("STRATA_METAL_STEP_BELL");
+            md::set_metal_autotune_override_for_test(0);
+            require(!MetalEndReadTestEngine::test_bell_card_rows_enabled(),
+                    "m4_16g autotune=0 rolls back STRATA_METAL_BELL_CARD_ROWS");
+            require(!MetalEndReadTestEngine::test_step_bell_enabled(),
+                    "m4_16g autotune=0 rolls back STRATA_METAL_STEP_BELL");
+            md::set_hw_topo_override_for_test(&m3_24g);
+            md::set_metal_autotune_override_for_test(1);
+            require(!MetalEndReadTestEngine::test_bell_card_rows_enabled(),
+                    "m3_24g unset STRATA_METAL_BELL_CARD_ROWS stays false");
+            require(!MetalEndReadTestEngine::test_step_bell_enabled(),
+                    "m3_24g unset STRATA_METAL_STEP_BELL stays false");
+            setenv("STRATA_METAL_BELL_CARD_ROWS", "1", 1);
+            setenv("STRATA_METAL_STEP_BELL", "1", 1);
+            require(MetalEndReadTestEngine::test_bell_card_rows_enabled(),
+                    "m3_24g explicit =1 enables STRATA_METAL_BELL_CARD_ROWS");
+            require(MetalEndReadTestEngine::test_step_bell_enabled(),
+                    "m3_24g explicit =1 enables STRATA_METAL_STEP_BELL");
         }
 
         require(Engine::parse_metal_scratch_sized_regrow_env(nullptr) == -1,

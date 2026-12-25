@@ -801,12 +801,13 @@ strata::poly::DiskPrefixLoad load_shared_prefix_file(Engine& engine, uint64_t bi
                                                      bool unlink_on_corrupt = true);
 std::string index_disk_pin_named(Session& ss, const std::string& slot_name, const std::string& file_name, bool& io);
 
-// Opt-in Metal partial-cache streaming warmup round cap (0 = Default-OFF legacy swap-delta check).
+// Metal partial-cache streaming warmup round cap (0 = legacy swap-delta check; tier default 4 on apple9-m4-16g).
 int metal_stream_warmup_rounds() noexcept {
 #if defined(STRATA_GPU_METAL)
-    static const int n = strata::poly::parse_stream_warmup_rounds_env(
-        std::getenv("STRATA_METAL_STREAM_WARMUP_ROUNDS"));
-    return n;
+    if (const char* raw = std::getenv("STRATA_METAL_STREAM_WARMUP_ROUNDS"); raw && *raw) {
+        return strata::poly::parse_stream_warmup_rounds_env(raw);
+    }
+    return strata::poly::metal_detail::metal_tier_defaults_now().stream_warmup_rounds;
 #else
     return 0;
 #endif
@@ -11680,7 +11681,8 @@ int main(int argc, char** argv) {
 #if defined(STRATA_GPU_METAL)
         {
             const auto tier_d = strata::poly::metal_detail::metal_tier_defaults_now();
-            if (tier_d.radix_tail_mark) cache.o.radix_tail_mark = true;
+            const char* rtm = std::getenv("STRATA_POLY_RADIX_TAIL_MARK");
+            if (!(rtm && *rtm) && tier_d.radix_tail_mark) cache.o.radix_tail_mark = true;
             if (tier_d.prefix_zero_copy) cache.o.prefix_zero_copy = true;
         }
 #endif
