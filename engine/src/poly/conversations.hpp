@@ -3614,6 +3614,235 @@ public:
         sl.stamp = ++clock_;
         return {chosen, r, need_rewind};
     }
+    struct BcoPrefixMatch {
+        int64_t reused = 0;   // reusable prefix length in resident cache (0 < reused <= n - 1)
+        bool kv_cow = false;  // true iff the matched entry starts with a live KV CoW slab
+    };
+    /// Pure read-only query: find the best already-resident prefix (`pinned_`, `auto_prefixes_`, or RAM-parked
+    /// `slots_`) for restoring onto a `BCO` follower sequence without disk I/O or state mutation.
+    BcoPrefixMatch peek_prefix_for_bco(const std::vector<int32_t>& ids) const {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        const BcoPrefixCandidate cand = find_prefix_for_bco_locked(ids);
+        if (cand.source == BcoPrefixSource::none || cand.reused <= 0) return {};
+        return {cand.reused, cand.p_cow};
+    }
+    /// Restore the best already-resident prefix (`pinned_`, `auto_prefixes_`, or RAM-parked `slots_`) onto `dst_seq`
+    /// for a `BCO` follower `ids` without disk I/O or touching `cur_`. Restores engine binding on all return and
+    /// exception paths and rolls back `dst_seq` cleanly on failure. Returns restored prefix length (`0` on miss/fail).
+    int64_t restore_prefix_for_bco(int dst_seq, const std::vector<int32_t>& ids) {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        drain_pending_kv_cow_releases_locked();
+        prune_dead_cow_locked();
+
+        size_t bco_idx = slots_.size();
+        if (multi_gpu_enabled()) {
+            if (dst_seq < 0 || dst_seq >= max_gpu_seqs_) return 0;
+            bco_idx = seq_owner_[(size_t) dst_seq];
+            if (bco_idx >= slots_.size() || !slots_[bco_idx].batch_locked ||
+                slots_[bco_idx].gpu_seq != dst_seq || dst_seq == slots_[cur_].gpu_seq) {
+                return 0;
+            }
+        } else {
+            if (dst_seq < 0 || dst_seq == active_seq_) return 0;
+            if constexpr (detail::HasMultiSeqApi<E>::value) {
+                if (dst_seq >= max_gpu_seqs_) return 0;
+            }
+        }
+
+        const BcoPrefixCandidate cand = find_prefix_for_bco_locked(ids);
+        if (cand.source == BcoPrefixSource::none || cand.reused <= 0) return 0;
+
+        const Slot* src_slot = nullptr;
+        if (cand.source == BcoPrefixSource::pinned) {
+            src_slot = &pinned_[cand.index].slot;
+        } else if (cand.source == BcoPrefixSource::auto_prefix) {
+            src_slot = &auto_prefixes_[cand.index].slot;
+        } else {
+            src_slot = &slots_[cand.index];
+        }
+
+        const int64_t r = cand.reused;
+        const bool p_cow = cand.p_cow;
+        const uint64_t src_cow_id = p_cow ? src_slot->kv_cow_id : 0;
+        const int64_t src_cow_len = p_cow ? src_slot->kv_cow_len : 0;
+
+        // Copy handles and metadata locally before touching engine state so reentrant callbacks cannot dangle.
+        BlobPtr state_keep;
+        const uint8_t* st_ptr = nullptr;
+        if (e_.state_bytes() > 0) {
+            const size_t sb = e_.state_bytes();
+            for (const Checkpoint& m : src_slot->marks) {
+                if (m.pos == r && m.state && m.state->bytes() == sb) {
+                    state_keep = m.state;
+                    st_ptr = state_keep->data();
+                    break;
+                }
+            }
+            if (!st_ptr) return 0;
+        } else {
+            st_ptr = state_ptr_for_load(*src_slot, r);
+            if (!st_ptr) return 0;
+        }
+
+        std::vector<int32_t> src_seq(src_slot->seq.begin(), src_slot->seq.begin() + (std::ptrdiff_t) r);
+        std::vector<Checkpoint> src_marks;
+        src_marks.reserve(src_slot->marks.size());
+        for (const Checkpoint& m : src_slot->marks) {
+            if (m.pos <= r) src_marks.push_back(m);
+        }
+        std::vector<Rows> src_rows;
+        src_rows.reserve(src_slot->rows.size());
+        for (const Rows& rw : src_slot->rows) {
+            if (rw.first >= r) break;
+            src_rows.push_back(rw);
+        }
+
+        // Protect matched source entry from reentrant `evict_for_kv_growth()` and protect `cur_` from reentrant
+        // `evict_idle_gpu_for_vram()` during engine calls (even for direct callers without an outer guard).
+        AutoPrefixPruneGuard auto_prune_guard(*this);
+        ScopedValueGuard<size_t> auto_load_guard(
+            loading_auto_prefix_, cand.source == BcoPrefixSource::auto_prefix ? cand.index : SIZE_MAX);
+        ScopedValueGuard<size_t> slot_load_guard(
+            loading_slot_, cand.source == BcoPrefixSource::ram_slot ? cand.index : SIZE_MAX);
+        ScopedValueGuard<int> cur_protect_guard(
+            protected_gpu_seq_,
+            (multi_gpu_enabled() && protected_gpu_seq_ < 0) ? slots_[cur_].gpu_seq : protected_gpu_seq_);
+
+        const int orig_active = active_seq_;
+        int orig_bound = active_seq_;
+        if constexpr (detail::HasMultiSeqApi<E>::value) {
+            orig_bound = e_.bound();
+        }
+        struct RestoreBinding {
+            Conversations& self;
+            int orig_bound;
+            int orig_active;
+            ~RestoreBinding() noexcept {
+                try {
+                    if constexpr (detail::HasMultiSeqApi<E>::value) {
+                        if (self.e_.bound() != orig_bound) self.e_.bind(orig_bound);
+                    }
+                } catch (...) {}
+                self.active_seq_ = orig_active;
+            }
+        } restore_binding{*this, orig_bound, orig_active};
+
+        if constexpr (detail::HasMultiSeqApi<E>::value) {
+            if (e_.bound() != dst_seq) e_.bind(dst_seq);
+        }
+        active_seq_ = dst_seq;
+
+        struct RollbackGuard {
+            Conversations& self;
+            int dst_seq;
+            size_t bco_idx;
+            bool multi_gpu;
+            uint64_t retained_cow_id = 0;
+            bool active = true;
+            ~RollbackGuard() noexcept {
+                if (!active) return;
+                try {
+                    if constexpr (detail::HasMultiSeqApi<E>::value) {
+                        if (self.e_.bound() != dst_seq) self.e_.bind(dst_seq);
+                    }
+                    self.e_.reset();
+                } catch (...) {}
+                if (retained_cow_id != 0) {
+                    self.cow2_release(retained_cow_id);
+                    retained_cow_id = 0;
+                }
+                if (multi_gpu && bco_idx < self.slots_.size()) {
+                    Slot& sl = self.slots_[bco_idx];
+                    self.release_slot_kv_cow(sl);
+                    sl.seq.clear();
+                    sl.prompt = 0;
+                    sl.marks.clear();
+                    sl.rows.clear();
+                    sl.tip_logits.reset();
+                    sl.tip_logits_pos = -1;
+                }
+            }
+        } rollback_guard{*this, dst_seq, bco_idx, multi_gpu_enabled()};
+
+        int64_t have = 0;
+        uint64_t dst_cow_id = 0;
+        int64_t dst_cow_len = 0;
+        if (p_cow) {
+            const int64_t mount_len = std::min(src_cow_len, r);
+            if (mount_len <= 0 || !cow2_mount(src_cow_id, mount_len)) return 0;
+            have = mount_len;
+            if (multi_gpu_enabled() && cow2_bound_id() == src_cow_id) {
+                if (!cow2_retain(src_cow_id)) return 0;
+                dst_cow_id = src_cow_id;
+                dst_cow_len = mount_len;
+                rollback_guard.retained_cow_id = dst_cow_id;
+            }
+        } else if (cow2_bound_id() != 0) {
+            e_.reset();
+        }
+
+        for (const Rows& rw : src_rows) {
+            if (rw.first >= r) break;
+            if (!rw.blob || rw.keep <= 0) continue;
+            const int64_t a = std::max(rw.first, have);
+            const int64_t b = std::min(rw.first + rw.keep, r);
+            if (a < b) {
+                e_.load_rows(rw.blob->data(), rw.first, rw.count, a, b - a);
+                have = b;
+            }
+        }
+        e_.load_state(st_ptr, r);
+        if constexpr (requires(const E& e) { e.pos(); }) {
+            if (e_.pos() != r) return 0;
+        }
+
+        if (multi_gpu_enabled()) {
+            Slot c;
+            c.seq = std::move(src_seq);
+            c.prompt = r;
+            c.marks = std::move(src_marks);
+            while (c.marks.size() > (size_t) std::max(o_.checkpoints, 0)) c.marks.erase(c.marks.begin());
+            bool inherit_rows = true;
+            for (const Rows& rw : src_rows) {
+                if (rw.first >= r) break;
+                if (dst_cow_id != 0 && rw.first < dst_cow_len) continue;
+                const int64_t want = std::min(rw.keep, r - rw.first);
+                if (inherit_rows && (dst_cow_id != 0 || !p_cow)) {
+                    if (stateless_kv() && want < rw.count) {
+                        inherit_rows = false;
+                    } else {
+                        c.rows.push_back({rw.blob, rw.first, rw.count, want});
+                    }
+                }
+            }
+            ensure_stateless_mark(c, r);
+            c.stamp = ++clock_;
+
+            const int saved_gpu_seq = slots_[bco_idx].gpu_seq;
+            const bool saved_locked = slots_[bco_idx].batch_locked;
+            const uint64_t saved_lock_gen = slots_[bco_idx].lock_gen;
+            c.kv_cow_id = dst_cow_id;
+            c.kv_cow_len = dst_cow_len;
+            rollback_guard.retained_cow_id = 0;
+            move_slot_into(slots_[bco_idx], std::move(c));
+            slots_[bco_idx].gpu_seq = saved_gpu_seq;
+            slots_[bco_idx].batch_locked = saved_locked;
+            slots_[bco_idx].bco_pending = false;
+            slots_[bco_idx].lock_gen = saved_lock_gen;
+            seq_owner_[(size_t) dst_seq] = bco_idx;
+        }
+
+        if (cand.source == BcoPrefixSource::pinned) {
+            pinned_[cand.index].stamp = ++clock_;
+        } else if (cand.source == BcoPrefixSource::auto_prefix) {
+            auto_prefixes_[cand.index].stamp = ++clock_;
+        } else {
+            slots_[cand.index].stamp = ++clock_;
+        }
+
+        rollback_guard.active = false;
+        return r;
+    }
     /// Reserve a physical sequence for `BCO` coalesced prefill, avoiding `batch_locked` and `exclude_seqs`,
     /// preferring FREE/empty -> ephemeral -> short -> LRU idle GPU seq (parking Tier 3 to RAM if eligible).
     /// Resets the acquired sequence, marks it `batch_locked`, and restores binding to `cur_`. Returns `-1` if none.
@@ -7463,6 +7692,101 @@ private:
             }
         }
         return {best_idx, best_r};
+    }
+
+    enum class BcoPrefixSource : int {
+        none = -1,
+        ram_slot = 0,
+        auto_prefix = 1,
+        pinned = 2,
+    };
+    struct BcoPrefixCandidate {
+        BcoPrefixSource source = BcoPrefixSource::none;
+        size_t index = 0;
+        int64_t reused = 0;
+        bool p_cow = false;
+        int64_t cow_cover = 0;
+        uint64_t stamp = 0;
+    };
+    BcoPrefixCandidate find_prefix_for_bco_locked(const std::vector<int32_t>& ids) const {
+        if (ids.size() < 2) return {};
+        for (int32_t t : ids)
+            if (t < 0) return {};
+        const int64_t n = (int64_t) ids.size();
+        const size_t sb = e_.state_bytes();
+        const size_t rb = e_.row_bytes();
+        const auto has_valid_state = [&](const Slot& src, int64_t r) -> bool {
+            if (sb == 0) return state_ptr_for_load(src, r) != nullptr;
+            for (const Checkpoint& m : src.marks) {
+                if (m.pos == r && m.state && m.state->bytes() == sb) return true;
+            }
+            return false;
+        };
+
+        BcoPrefixCandidate best;
+        const auto consider = [&](BcoPrefixSource source, size_t idx, const Slot& src, int64_t r, uint64_t stamp) {
+            if (r <= 0 || r > n - 1 || r > len(src)) return;
+            if (!has_valid_state(src, r)) return;
+            const bool p_cow = (src.kv_cow_id != 0 && src.kv_cow_len > 0 && cow2_has(src.kv_cow_id));
+            if (src.kv_cow_id != 0 && !p_cow) return;
+            const int64_t cow_cover = p_cow ? std::min(src.kv_cow_len, r) : 0;
+            int64_t cov = cow_cover;
+            for (const Rows& rw : src.rows) {
+                if (cov >= r) break;
+                if (rw.blob && rw.keep > 0 && rw.first <= cov && rw.first + rw.keep > cov) {
+                    cov = std::min(r, rw.first + rw.keep);
+                }
+            }
+            if (cov < r && (p_cow || rb > 0)) return;
+
+            bool better = (best.source == BcoPrefixSource::none);
+            if (!better) {
+                if (r != best.reused) {
+                    better = (r > best.reused);
+                } else if (p_cow != best.p_cow) {
+                    better = p_cow;
+                } else if (cow_cover != best.cow_cover) {
+                    better = (cow_cover > best.cow_cover);
+                } else if (source != best.source) {
+                    better = ((int) source > (int) best.source);
+                } else {
+                    better = (stamp > best.stamp);
+                }
+            }
+            if (better) {
+                best.source = source;
+                best.index = idx;
+                best.reused = r;
+                best.p_cow = p_cow;
+                best.cow_cover = cow_cover;
+                best.stamp = stamp;
+            }
+        };
+
+        for (size_t i = 0; i < pinned_.size(); ++i) {
+            const PinnedEntry& p = pinned_[i];
+            if (p.disk_lazy || p.slot.seq.empty()) continue;
+            const int64_t c = common(p.slot.seq, ids);
+            const int64_t r = pinned_reach(p.slot, c, n, /*allow_exact=*/false, /*allow_exact_logits=*/false);
+            consider(BcoPrefixSource::pinned, i, p.slot, r, p.stamp);
+        }
+        for (size_t i = 0; i < auto_prefixes_.size(); ++i) {
+            const PinnedEntry& p = auto_prefixes_[i];
+            if (p.disk_lazy || p.stable_decision || p.cow_id != 0 || p.slot.seq.empty()) continue;
+            const int64_t c = common(p.slot.seq, ids);
+            const int64_t r = pinned_reach(p.slot, c, n, /*allow_exact=*/false, /*allow_exact_logits=*/false);
+            consider(BcoPrefixSource::auto_prefix, i, p.slot, r, p.stamp);
+        }
+        for (size_t i = 0; i < slots_.size(); ++i) {
+            if (i == loading_slot_) continue;
+            const Slot& s = slots_[i];
+            if (s.gpu_seq >= 0 || s.batch_locked || s.seq.empty() || has_image_tokens(s)) continue;
+            const int64_t c = common(s.seq, ids);
+            const int64_t r =
+                reach(i, c, n, /*allow_exact=*/false, /*allow_live_trim=*/false, /*allow_exact_logits=*/false);
+            consider(BcoPrefixSource::ram_slot, i, s, r, s.stamp);
+        }
+        return best;
     }
 
     void bind_seq(int s) {
