@@ -20,6 +20,8 @@ using namespace strata::poly::metal_detail;
 
 static_assert(noexcept(hw_topo()), "hw_topo() must be noexcept");
 static_assert(noexcept(metal_autotune_enabled()), "metal_autotune_enabled() must be noexcept");
+static_assert(noexcept(metal_force_m3_enabled()), "metal_force_m3_enabled() must be noexcept");
+static_assert(noexcept(set_metal_force_m3_override_for_test(-1)), "set_metal_force_m3_override_for_test() must be noexcept");
 static_assert(noexcept(metal_prefill_fuse_enabled()), "metal_prefill_fuse_enabled() must be noexcept");
 static_assert(noexcept(metal_serve_warmup_enabled()), "metal_serve_warmup_enabled() must be noexcept");
 static_assert(noexcept(metal_tier_defaults(hw_topo(), true)), "metal_tier_defaults() must be noexcept");
@@ -1171,12 +1173,39 @@ void test_apple9_m4_phase4_dynamic_override_and_rollback() {
     CHECK(hw_topo().gpu_cores == orig.gpu_cores);
 }
 
+void test_force_m3_env_and_override() {
+    set_metal_force_m3_override_for_test(-1);
+    const int env_tri = parse_optional_bool_env("STRATA_METAL_FORCE_M3");
+    const bool expected_env = (env_tri == 1);
+    CHECK(metal_force_m3_enabled() == expected_env);
+    if (env_tri < 0) {
+        CHECK(!metal_force_m3_enabled());
+    }
+
+    set_metal_force_m3_override_for_test(1);
+    CHECK(metal_force_m3_enabled());
+    set_metal_force_m3_override_for_test(0);
+    CHECK(!metal_force_m3_enabled());
+    set_metal_force_m3_override_for_test(-1);
+    CHECK(metal_force_m3_enabled() == expected_env);
+
+    CHECK(parse_optional_bool_str(nullptr) == -1);
+    CHECK(parse_optional_bool_str("") == -1);
+    for (const char* t : {"1", "on", "ON", "true", "TRUE", "yes", "YES"}) {
+        CHECK(parse_optional_bool_str(t) == 1);
+    }
+    for (const char* f : {"0", "off", "OFF", "false", "FALSE", "no", "NO", "2", "auto"}) {
+        CHECK(parse_optional_bool_str(f) == 0);
+    }
+}
+
 }  // namespace
 
 int main() {
     test_live_iokit_probe();
     test_closed_form_equations();
     test_autotune_env_and_precedence();
+    test_force_m3_env_and_override();
     test_full_mac_matrix();
     test_gpu_cores_env_parsing();
     test_topo_default_prompt_batch();

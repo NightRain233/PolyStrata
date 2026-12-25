@@ -4,7 +4,9 @@
 #include "cpu_experts.hpp"
 #include "dense_a10.hpp"
 #include "hw_topo.hpp"
+#include "moe_mpp.hpp"
 #include "nemochonk_metal.hpp"
+#include "quantized.hpp"
 #include "qwen4_ple_mtp.hpp"
 #include "repack.hpp"
 #include "router_a10.hpp"
@@ -590,6 +592,8 @@ void Nemochonk::metal_on_loaded() {
         // When Apple10 INT8 dense prefill is active (default on apple10-64g+), Mmq::mul uses 1 B/weight
         // w_i8 <= 64 MiB so 3072x12288 dense FFN matrices (36 MiB INT8) repack cleanly to TileQ8_0_K8 too!
         const bool i8_prefill_safe = metal_detail::hw_topo().is_apple10 &&
+                                     metal_detail::mm_backend() == metal_detail::MmBackend::Metal4Mpp &&
+                                     metal_detail::coop_k4() &&
                                      metal_detail::metal_tier_defaults_now().prefill_a10 &&
                                      !std::getenv("STRATA_METAL_PREFILL_A10") &&
                                      !std::getenv("STRATA_METAL_DENSE_I8");
@@ -644,8 +648,8 @@ void Nemochonk::metal_on_loaded() {
                 repack_grp({&L.sh_down});
             }
         }
-        // Also repack output.weight (only ever runs n <= 16 decode/verify/draft_step) and draft d_proj_!
-        if (!next_ && can_k8(output_, false)) {
+        // Also repack output.weight (skip >64 MiB FP16 when INT8 prefill is unavailable) and draft d_proj_!
+        if (!next_ && can_k8(output_, /*check_dq_cap=*/!i8_prefill_safe)) {
             const size_t hb = do_k8(output_);
             ms_->output_k8_ptr = output_.p;
             ms_->output_k8_bytes = hb;
@@ -657,7 +661,8 @@ void Nemochonk::metal_on_loaded() {
         }
         sync_st("nemo q8_k8 post-repack");
         if (n_k8 > 0) {
-            std::fprintf(stderr, "strata-poly: Nemochonk Metal 4: repacked %d Q8_0 matrices -> TileQ8_0_K8 (%.1f MiB, 0 extra B)\n",
+            std::fprintf(stderr, "strata-poly: Nemochonk %s: repacked %d Q8_0 matrices -> TileQ8_0_K8 (%.1f MiB, 0 extra B)\n",
+                         nemochonk_metal::mpp_ready() ? "Metal 4" : "Metal",
                          n_k8, double(k8_bytes) / 1048576.0);
         }
     }
@@ -679,7 +684,8 @@ void Nemochonk::metal_on_loaded() {
             ms_->head_screen_is_k8 = is_k8;
             nemochonk_metal::pack_head_2bit_q8(output_.p, ms_->head_screen, n_embd_, nr_head, is_k8, st_);
             sync_st("nemo head 2bit pack");
-            std::fprintf(stderr, "strata-poly: Nemochonk Metal 4: 2-bit shortlist LM head ready (%d rows, %.1f MiB, %s rescore)\n",
+            std::fprintf(stderr, "strata-poly: Nemochonk %s: 2-bit shortlist LM head ready (%d rows, %.1f MiB, %s rescore)\n",
+                         nemochonk_metal::mpp_ready() ? "Metal 4" : "Metal",
                          nr_head, double(sb) / 1048576.0, is_k8 ? "TileQ8_0_K8" : "Q8_0");
         }
     }
@@ -694,9 +700,11 @@ void Nemochonk::metal_on_loaded() {
         if (il < ms_->down_tile256.size() && ms_->down_tile256[il]) ++n_t256_layers;
     }
     if (n_tiled_layers > 0) {
-        std::fprintf(stderr, "strata-poly: Nemochonk Metal 4: exact zero-skipping MXFP4 %s + tile16-up active on %d MoE layers (mpp=%s)\n",
+        const bool has_mpp = nemochonk_metal::mpp_ready();
+        std::fprintf(stderr, "strata-poly: Nemochonk %s: exact zero-skipping MXFP4 %s + tile16-up active on %d MoE layers (mpp=%s)\n",
+                     has_mpp ? "Metal 4" : "Metal",
                      (n_t256_layers == n_tiled_layers) ? "tile256" : "tile32",
-                     n_tiled_layers, nemochonk_metal::mpp_ready() ? "yes" : "no");
+                     n_tiled_layers, has_mpp ? "yes" : "no");
     }
 
     // Warm token_embd pages into unified memory when running all-cached on big-RAM Apple Silicon (prevents NAS page faults!)
@@ -1181,7 +1189,14 @@ void Nemochonk::metal_lin_group(const void* mats_ptr, int count, int ni,
                 to_half(xr, ms_->xh_hid, ni, ni, c, st_);
                 float* ys1[1] = {mats[i].y + (size_t) r0 * (size_t) w.n_out};
                 if (!metal_dense_a10_mul_many_f16(8, ws1, ms_->xh_hid, ys1, no1, 1, ni, c, st_)) {
-                    throw std::runtime_error("nemochonk metal: big TileQ8_0_K8 chunk dispatch failed");
+                    if (xq != nullptr) {
+                        planar_q8_k8_mmvq(
+                            w.p,
+                            static_cast<const uint8_t*>(xq) + size_t(r0) * kernels::native_q8_1_bytes(ni),
+                            ys1[0], ni, w.n_out, c, st_);
+                    } else {
+                        throw std::runtime_error("nemochonk metal: big TileQ8_0_K8 chunk dispatch failed");
+                    }
                 }
                 r0 += c;
             }

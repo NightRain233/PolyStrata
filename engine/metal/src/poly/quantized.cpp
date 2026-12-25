@@ -63,6 +63,7 @@ MmBackendPref mm_backend_env_pref() {
 std::atomic<int> g_mm_backend_override{-1};
 // Metal 4 MPP matrix library (mm.metal), probed once.
 bool mm_m4_ready() {
+    if(metal_force_m3_enabled()) return false;
     static const bool ready=[] {
         try {
             std::string error;
@@ -105,6 +106,10 @@ MmBackend mm_backend() {
     if(ov==0) return MmBackend::None;
     if(ov==1) return mm_m3_ready()?MmBackend::Metal3Simdgroup:MmBackend::None;
     if(ov==2) return mm_m4_ready()?MmBackend::Metal4Mpp:MmBackend::None;
+    if(metal_force_m3_enabled()) {
+        if(mm_backend_env_pref()==MmBackendPref::Scalar) return MmBackend::None;
+        return mm_m3_ready()?MmBackend::Metal3Simdgroup:MmBackend::None;
+    }
     switch(mm_backend_env_pref()) {
     case MmBackendPref::Scalar: return MmBackend::None;
     case MmBackendPref::M3: return mm_m3_ready()?MmBackend::Metal3Simdgroup:MmBackend::None;

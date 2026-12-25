@@ -12,6 +12,7 @@
 
 #include "vit_f16.h"
 #include "vit_gpu.h"
+#include "vit_metal_compat.h"
 #include "vit_metal_src.h"     // generated at build time: kVitMetalSrc, kVitMetalMppSrc
 
 #include <algorithm>
@@ -1181,9 +1182,10 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
         // the tensor-op products: Metal 4 only, then per product a self-test against the plain kernel
         std::string mpp_why;
         const bool no_mpp = std::getenv("STRATA_VIT_NO_MPP") != nullptr;
-        bool metal4 = false;
-        if (@available(macOS 26.0, *)) metal4 = [m.dev supportsFamily:MTLGPUFamilyMetal4];
+        const bool force_m3 = !no_mpp && vit_env_truthy("STRATA_METAL_FORCE_M3");
+        const bool metal4 = (!no_mpp && !force_m3) && vit_dev_supports_metal4(m.dev);
         if (no_mpp) mpp_why = "STRATA_VIT_NO_MPP";
+        else if (force_m3) mpp_why = "STRATA_METAL_FORCE_M3";
         else if (!metal4) mpp_why = "no Metal 4 on this GPU or macOS";
         else {
             MTLCompileOptions* o = [MTLCompileOptions new];

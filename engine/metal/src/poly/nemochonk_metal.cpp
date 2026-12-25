@@ -299,6 +299,7 @@ void run_mpp(const char* fn, const Args& a, void* stream, gpu::metal::Grid g, ui
 }  // namespace
 
 bool mpp_ready() noexcept {
+    if (metal_detail::metal_force_m3_enabled()) return false;
     static const bool ok = [] {
         if (!metal_detail::hw_topo().is_apple10) return false;
         try {
@@ -396,7 +397,9 @@ void warm_pipelines() {
             throw std::runtime_error(std::string("nemochonk metal fast pipeline ") + fn + ": " + err);
         }
     }
-    (void) mpp_ready();
+    if (!metal_detail::metal_force_m3_enabled()) {
+        (void) mpp_ready();
+    }
 }
 
 void hc3_pre_norm(float* r, const float* wa, const float* na,
