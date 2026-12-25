@@ -28384,6 +28384,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_KV_COW_SFX_GROW",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 6883,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Default OFF (0 = baseline kKvGrow=4096); set =1/on/true/yes for 1024-row CoW suffix growth step or an explicit base-10 integer clamped to [256, 4096] (rounded up to a multiple of 64) to reduce per-sequence KV suffix VRAM allocation when a Metal 2-segment KV CoW prefix is mounted.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_LAZY_FOLD",
    "backends": [
     "metal"
@@ -31830,6 +31858,34 @@
    "status": "rollback",
    "owner": "metal/poly",
    "note": "Opt-in 2-segment Q8_0 KV Copy-on-Write support for Apple10 0-TGSM 0-barrier single-sequence QSA decode attention (default OFF =0; requires STRATA_METAL_QSA_A10_FAST=1 and STRATA_METAL_QSA_A10_COW=1). Default ON on Metal verified Apple10 >= 64 GiB (apple10-64g+ and apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_QSA_A9_COW_FAST",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/qsa_a10.cpp",
+     "line": 1342,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "string",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Apple9 Metal 3 SIMT 0-TGSM 0-barrier 2-segment KV CoW QSA decode kernels for solo NVFP4 CoW (rows<=16) and multi-sequence NVFP4/Q8_0 CoW (default OFF =0; =1 enables without requiring Apple10).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -47336,6 +47392,37 @@
    "status": "opt-in",
    "owner": "poly-engine",
    "note": "Default OFF (0); set =1 to chunk BCO (co_read) lead and follower prefill tokens into bounded pieces with decode-burst yields between pieces when --batch slots are active.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_BCO_COLD_PREFIX_SPLIT",
+   "backends": [
+    "cuda",
+    "hip",
+    "sycl",
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 299,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly-engine",
+   "note": "Default OFF (0); set =1/on/true/yes to split cold or partial-warm shared-prefix BCO prefill into two stages: Lead reads [lead_resumed, split_at) alone, captures/pins the aligned shared prefix (non-destructive Metal 2-segment KV CoW when enabled), forks shared followers via copy_seq_many(), and coalesces Stage-2 suffixes.",
    "retire_after": "",
    "retired_in": ""
   },

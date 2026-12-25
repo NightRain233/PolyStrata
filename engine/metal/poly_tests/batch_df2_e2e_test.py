@@ -15,6 +15,11 @@ single-stream --window 1 --no-draft baseline across:
   8) Generic Metal 4-way Mini-Tree E2E (STRATA_POLY_BATCH_MINI_TREE=1, FP16, Q8_0 & NVFP4 KV)
   9) Uniform-QSA STRATA_METAL_KV_COW=1 positive hit (--kv q8_0 & --kv nvfp4 -> kv_cow_hit=1,
      including STRATA_METAL_BATCH_NVFP4=0 rollback) and fail-closed check (--kv fp16 -> kv_cow_hit=0)
+ 10) STRATA_POLY_COMPACT_IDX_SAVE=1 park/restore at pos % idx_block == 0
+ 11) STRATA_POLY_PACK_HEAD_BATCH=1 + STRATA_POLY_PACK_QSA_PAR=1 MPP FP32/CoW parity
+ 12) Cold 4-way shared-prefix two-stage BCO split (STRATA_POLY_BCO_COLD_PREFIX_SPLIT=1) under
+     --kv nvfp4 (KV_COW=1, A9_COW_FAST=1) & --kv q8_0 (KV_COW=1/0), warm follow-up kv_cow_hit=1,
+     default-OFF / =0 rollback, and mid-Stage-1 STOP cancellation recovery
 """
 import json
 import os
@@ -153,6 +158,7 @@ def clean_env(overrides):
             "STRATA_POLY_BATCH_MINI_TREE",
             "STRATA_POLY_BATCH_MINI_TREE_M",
             "STRATA_POLY_BATCH_MINI_TREE_WIDTH",
+            "STRATA_POLY_BCO_COLD_PREFIX_SPLIT",
             "STRATA_POLY_BCO_DF2_TAPS",
             "STRATA_POLY_BCO_FUSE_FIRST_STEP",
             "STRATA_POLY_MIXED_BATCH",
@@ -170,6 +176,8 @@ def clean_env(overrides):
             "STRATA_METAL_SOLO_DF2_CHAIN",
             "STRATA_METAL_BATCH_NVFP4",
             "STRATA_METAL_KV_COW",
+            "STRATA_METAL_KV_COW_SFX_GROW",
+            "STRATA_METAL_QSA_A9_COW_FAST",
             "STRATA_TRACE_EVENTS",
         )
     }
@@ -985,6 +993,336 @@ def run_compact_idx_park_restore_case(exe: str, model: str, conv_a, conv_b, conv
         log.close()
 
 
+def run_cold_bco_split_case(
+    exe: str,
+    model: str,
+    kv_fmt: str,
+    prefix,
+    sufs,
+    max_new: int,
+    env_overrides,
+    *,
+    expect_split: bool,
+    warm_prompt=None,
+    prompt_batch: int = 256,
+    max_ctx: int = 512,
+):
+    """Run cold 4-way shared-prefix BCO (no warm prime) with optional warm follow-up turn."""
+    prompts = [prefix + s for s in sufs]
+    env = {
+        "STRATA_COALESCE_SHARED_PREFIX": "1",
+        "STRATA_TRACE_EVENTS": "1",
+    }
+    env.update(env_overrides)
+    proc, q, log = start_serve(
+        exe,
+        model,
+        None,
+        env,
+        batch=4,
+        max_ctx=max_ctx,
+        prompt_batch=prompt_batch,
+        kv_flag="--kv-grow",
+        extra_args=(
+            "--kv", kv_fmt,
+            "--metal-optimize",
+            "--metal-memory", "balanced",
+            "--conversation-cache-mib", "64",
+            "--conversation-cache-min-tokens", "32",
+            "--shared-prefix-mib", "256",
+        ),
+    )
+    try:
+        read_until_ready(q)
+        proc.stdin.write(
+            f"BCO 1 {fmt(prompts[1])}\n"
+            f"BCO 2 {fmt(prompts[2])}\n"
+            f"BCO 3 {fmt(prompts[3])}\n"
+            f"BGEN 0 {max_new} temperature=0 {fmt(prompts[0])}\n"
+        )
+        proc.stdin.flush()
+
+        adm_tok = {}
+        slot_bts = {i: [] for i in range(4)}
+        bdone = {}
+        bcoks = {}
+        follower_resumes = {}
+        last_t = None
+        while 0 not in adm_tok:
+            ln = q.get(timeout=90)
+            assert ln is not None and not ln.startswith("ERR") and not ln.startswith("SERR"), ln
+            if ln.startswith("TTRACE "):
+                continue
+            f = ln.split()
+            if f[0] == "T":
+                last_t = int(f[1])
+            elif f[0] == "BCOK":
+                bcoks[int(f[1])] = int(f[2])
+            elif f[0] == "BADM":
+                assert f[1] == "0" and f[2] == "1", ln
+                assert last_t is not None, ln
+                adm_tok[0] = last_t
+                last_t = None
+            elif f[0] == "BT":
+                slot_bts[int(f[1])].append(int(f[2]))
+            elif f[0] == "BDONE":
+                bdone[int(f[1])] = ln
+
+        if expect_split:
+            assert bcoks == {1: len(prompts[1]), 2: len(prompts[2]), 3: len(prompts[3])}, (
+                f"Expected all 3 followers BCOK under cold split, got {bcoks}"
+            )
+        else:
+            assert bcoks == {}, f"Expected 0 BCOK lines under rollback/default-OFF, got {bcoks}"
+
+        for s in (1, 2, 3):
+            proc.stdin.write(f"BGEN {s} {max_new} temperature=0 {fmt(prompts[s])}\n")
+            proc.stdin.flush()
+            while True:
+                ln = q.get(timeout=90)
+                assert ln is not None and not ln.startswith("ERR") and not ln.startswith("SERR"), ln
+                if ln.startswith("TTRACE "):
+                    continue
+                f = ln.split()
+                if f[0] == "RESUME":
+                    follower_resumes[s] = int(f[1])
+                elif f[0] == "T":
+                    last_t = int(f[1])
+                elif f[0] == "BADM":
+                    assert int(f[1]) == s and f[2] == "1", ln
+                    assert last_t is not None, ln
+                    adm_tok[s] = last_t
+                    last_t = None
+                    break
+                elif f[0] == "BT":
+                    slot_bts[int(f[1])].append(int(f[2]))
+                elif f[0] == "BDONE":
+                    bdone[int(f[1])] = ln
+
+        while len(bdone) < 4:
+            ln = q.get(timeout=90)
+            assert ln is not None and not ln.startswith("ERR") and not ln.startswith("SERR"), ln
+            if ln.startswith("TTRACE "):
+                continue
+            f = ln.split()
+            if f[0] == "BT":
+                slot_bts[int(f[1])].append(int(f[2]))
+            elif f[0] == "BDONE":
+                bdone[int(f[1])] = ln
+
+        warm_toks = None
+        warm_resume = None
+        warm_traces = []
+        if warm_prompt is not None:
+            proc.stdin.write(f"GEN {max_new} temperature=0 {fmt(warm_prompt)}\n")
+            proc.stdin.flush()
+            warm_toks = []
+            while True:
+                ln = q.get(timeout=90)
+                assert ln is not None and not ln.startswith("ERR") and not ln.startswith("SERR"), ln
+                if ln.startswith("TTRACE "):
+                    warm_traces.append(json.loads(ln[len("TTRACE "):]))
+                elif ln.startswith("RESUME "):
+                    warm_resume = int(ln.split()[1])
+                elif ln.startswith("T "):
+                    warm_toks.append(int(ln.split()[1]))
+                elif ln.startswith("DONE "):
+                    break
+
+        proc.stdin.write("QUIT\n")
+        proc.stdin.flush()
+        assert proc.wait(timeout=30) == 0
+        return [[adm_tok[i]] + slot_bts[i] for i in range(4)], bcoks, follower_resumes, warm_toks, warm_resume, warm_traces
+    except Exception:
+        log.seek(0)
+        print(log.read(), file=sys.stderr)
+        raise
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        log.close()
+
+
+def run_cold_bco_split_stage1_stop_case(
+    exe: str,
+    model: str,
+    prefix_cancel,
+    sufs_cancel,
+    prefix_after,
+    sufs_after,
+    max_new: int,
+):
+    """Cancel lead mid-Stage-1 via STOP, confirm 0 BCOK / 0 leaked slots, then run a clean 4-way cold split."""
+    prompts_c = [prefix_cancel + s for s in sufs_cancel]
+    prompts_a = [prefix_after + s for s in sufs_after]
+    bg_prompt = [((i * 41 + 9) % 240) + 1 for i in range(24)]
+    env = {
+        "STRATA_METAL_AUTOTUNE": "0",
+        "STRATA_COALESCE_SHARED_PREFIX": "1",
+        "STRATA_POLY_BCO_COLD_PREFIX_SPLIT": "1",
+        "STRATA_METAL_KV_COW": "1",
+        "STRATA_METAL_QSA_NVFP4_FAST": "1",
+        "STRATA_METAL_QSA_A9_COW_FAST": "1",
+    }
+    proc, q, log = start_serve(
+        exe,
+        model,
+        None,
+        env,
+        batch=4,
+        max_ctx=512,
+        prompt_batch=64,
+        kv_flag="--kv-grow",
+        extra_args=(
+            "--kv", "nvfp4",
+            "--metal-optimize",
+            "--metal-memory", "balanced",
+            "--conversation-cache-mib", "64",
+            "--conversation-cache-min-tokens", "32",
+            "--shared-prefix-mib", "256",
+        ),
+    )
+    try:
+        read_until_ready(q)
+        # Keep slot 3 decoding so Stage 1 runs in bounded 64-token pieces with between() bursts.
+        proc.stdin.write(f"BGEN 3 32 temperature=0 {fmt(bg_prompt)}\n")
+        proc.stdin.flush()
+        bg_done = False
+        while True:
+            ln = q.get(timeout=60)
+            assert ln is not None and not ln.startswith("ERR") and not ln.startswith("SERR"), ln
+            if ln.startswith("BADM 3 "):
+                assert ln.split()[2] == "1", ln
+                break
+            if ln.startswith("BDONE 3 "):
+                bg_done = True
+
+        # Start cold-split batch on slots 0..2 and send STOP immediately upon RESUME 0 (mid-Stage-1).
+        proc.stdin.write(
+            f"BCO 1 {fmt(prompts_c[1])}\n"
+            f"BCO 2 {fmt(prompts_c[2])}\n"
+            f"BGEN 0 {max_new} temperature=0 {fmt(prompts_c[0])}\n"
+        )
+        proc.stdin.flush()
+        cancel_bcoks = {}
+        cancel_finish = None
+        cancel_badm_act = None
+        sent_stop = False
+        while cancel_badm_act is None:
+            ln = q.get(timeout=90)
+            assert ln is not None and not ln.startswith("ERR") and not ln.startswith("SERR"), ln
+            f = ln.split()
+            if f[0] == "RESUME" and not sent_stop:
+                proc.stdin.write("STOP\n")
+                proc.stdin.flush()
+                sent_stop = True
+            elif f[0] == "BCOK":
+                cancel_bcoks[int(f[1])] = int(f[2])
+            elif f[0] == "DONE":
+                cancel_finish = f[5]
+            elif f[0] == "BADM" and f[1] == "0":
+                cancel_badm_act = int(f[2])
+            elif f[0] == "BDONE" and f[1] == "3":
+                bg_done = True
+
+        assert sent_stop, "Never saw RESUME before BADM 0"
+        assert cancel_finish == "cancel" and cancel_badm_act == 0 and cancel_bcoks == {}, (
+            f"Mid-Stage-1 STOP expected cancel with 0 BCOK and BADM 0 0: "
+            f"finish={cancel_finish} act={cancel_badm_act} bcoks={cancel_bcoks}"
+        )
+
+        # Drain/stop background slot 3 so all 4 slots are idle before the recovery batch.
+        if not bg_done:
+            proc.stdin.write("BSTOP 3\n")
+            proc.stdin.flush()
+            while not bg_done:
+                ln = q.get(timeout=60)
+                assert ln is not None and not ln.startswith("ERR") and not ln.startswith("SERR"), ln
+                if ln.startswith("BDONE 3"):
+                    bg_done = True
+
+        # Subsequent 4-way cold-split batch on the same server must succeed cleanly with all 4 slots.
+        proc.stdin.write(
+            f"BCO 1 {fmt(prompts_a[1])}\n"
+            f"BCO 2 {fmt(prompts_a[2])}\n"
+            f"BCO 3 {fmt(prompts_a[3])}\n"
+            f"BGEN 0 {max_new} temperature=0 {fmt(prompts_a[0])}\n"
+        )
+        proc.stdin.flush()
+        adm_tok = {}
+        slot_bts = {i: [] for i in range(4)}
+        bdone = {}
+        bcoks = {}
+        follower_resumes = {}
+        last_t = None
+        while 0 not in adm_tok:
+            ln = q.get(timeout=90)
+            assert ln is not None and not ln.startswith("ERR") and not ln.startswith("SERR"), ln
+            f = ln.split()
+            if f[0] == "T":
+                last_t = int(f[1])
+            elif f[0] == "BCOK":
+                bcoks[int(f[1])] = int(f[2])
+            elif f[0] == "BADM":
+                assert f[1] == "0" and f[2] == "1", ln
+                assert last_t is not None, ln
+                adm_tok[0] = last_t
+                last_t = None
+            elif f[0] == "BT":
+                slot_bts[int(f[1])].append(int(f[2]))
+            elif f[0] == "BDONE":
+                bdone[int(f[1])] = ln
+
+        assert bcoks == {1: len(prompts_a[1]), 2: len(prompts_a[2]), 3: len(prompts_a[3])}, (
+            f"Recovery batch after Stage-1 STOP expected 3 BCOKs, got {bcoks}"
+        )
+        for s in (1, 2, 3):
+            proc.stdin.write(f"BGEN {s} {max_new} temperature=0 {fmt(prompts_a[s])}\n")
+            proc.stdin.flush()
+            while True:
+                ln = q.get(timeout=90)
+                assert ln is not None and not ln.startswith("ERR") and not ln.startswith("SERR"), ln
+                f = ln.split()
+                if f[0] == "RESUME":
+                    follower_resumes[s] = int(f[1])
+                elif f[0] == "T":
+                    last_t = int(f[1])
+                elif f[0] == "BADM":
+                    assert int(f[1]) == s and f[2] == "1", ln
+                    assert last_t is not None, ln
+                    adm_tok[s] = last_t
+                    last_t = None
+                    break
+                elif f[0] == "BT":
+                    slot_bts[int(f[1])].append(int(f[2]))
+                elif f[0] == "BDONE":
+                    bdone[int(f[1])] = ln
+
+        while len(bdone) < 4:
+            ln = q.get(timeout=90)
+            assert ln is not None and not ln.startswith("ERR") and not ln.startswith("SERR"), ln
+            f = ln.split()
+            if f[0] == "BT":
+                slot_bts[int(f[1])].append(int(f[2]))
+            elif f[0] == "BDONE":
+                bdone[int(f[1])] = ln
+
+        proc.stdin.write("QUIT\n")
+        proc.stdin.flush()
+        assert proc.wait(timeout=30) == 0
+        return [[adm_tok[i]] + slot_bts[i] for i in range(4)], follower_resumes
+    except Exception:
+        log.seek(0)
+        print(log.read(), file=sys.stderr)
+        raise
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        log.close()
+
+
 def main() -> int:
     exe, model = sys.argv[1:3]
     extra_cli = sys.argv[3:]
@@ -1378,12 +1716,163 @@ def main() -> int:
                     f"C2 cow_2seg_mpp expected kv_cow_hit=1: {c2_tr}"
                 )
 
+        # 12) Two-stage cold shared-prefix BCO split (STRATA_POLY_BCO_COLD_PREFIX_SPLIT=1):
+        #     307-token non-4-aligned prefix + distinct 28..34-token suffixes with --prompt-batch 256 --max-context 512
+        #     so full_n batch overflows max_read (334 + 336 > 512), forcing cold split to align down to 304 under KV CoW.
+        cold_prefix = [((i * 37 + 13) % 240) + 1 for i in range(307)]
+        cold_sufs = [
+            [((i * 19 + 5 + s * 17) % 240) + 1 for i in range(28 + s * 2)]
+            for s in range(4)
+        ]
+        cold_warm = cold_prefix + [((i * 23 + 11) % 240) + 1 for i in range(30)]
+        cold_max_new = 12
+        cold_baselines = {}
+        cold_warm_base = {}
+        for kv_fmt in ("nvfp4", "q8_0"):
+            base_env = (
+                {"STRATA_METAL_AUTOTUNE": "0", "STRATA_METAL_QSA_NVFP4_FAST": "1"}
+                if kv_fmt == "nvfp4"
+                else {"STRATA_METAL_AUTOTUNE": "0"}
+            )
+            cold_baselines[kv_fmt] = [
+                run_single_baseline(
+                    exe, tree256_model, cold_prefix + suf, cold_max_new, max_ctx=512, prompt_batch=256,
+                    kv_flag="--kv-grow",
+                    extra_args=("--kv", kv_fmt, "--metal-optimize", "--metal-memory", "balanced"),
+                    env_overrides=base_env,
+                )
+                for suf in cold_sufs
+            ]
+            cold_warm_base[kv_fmt] = run_single_baseline(
+                exe, tree256_model, cold_warm, cold_max_new, max_ctx=512, prompt_batch=256,
+                kv_flag="--kv-grow",
+                extra_args=("--kv", kv_fmt, "--metal-optimize", "--metal-memory", "balanced"),
+                env_overrides=base_env,
+            )
+
+        # 12a) Cold split ON under --kv nvfp4 (KV_COW=1, A9_COW_FAST=1) and --kv q8_0 (KV_COW=1 and 0)
+        cold_split_cases = [
+            (
+                "nvfp4_cow1_a9fast",
+                "nvfp4",
+                {
+                    "STRATA_METAL_AUTOTUNE": "0",
+                    "STRATA_POLY_BCO_COLD_PREFIX_SPLIT": "1",
+                    "STRATA_METAL_KV_COW": "1",
+                    "STRATA_METAL_QSA_NVFP4_FAST": "1",
+                    "STRATA_METAL_QSA_A9_COW_FAST": "1",
+                },
+                304,
+                True,
+            ),
+            (
+                "q8_0_cow1",
+                "q8_0",
+                {
+                    "STRATA_METAL_AUTOTUNE": "0",
+                    "STRATA_POLY_BCO_COLD_PREFIX_SPLIT": "1",
+                    "STRATA_METAL_KV_COW": "1",
+                },
+                304,
+                True,
+            ),
+            (
+                "q8_0_cow0",
+                "q8_0",
+                {
+                    "STRATA_METAL_AUTOTUNE": "0",
+                    "STRATA_POLY_BCO_COLD_PREFIX_SPLIT": "1",
+                    "STRATA_METAL_KV_COW": "0",
+                },
+                307,
+                False,
+            ),
+        ]
+        for label, kv_fmt, cenv, expect_resume, expect_cow_hit in cold_split_cases:
+            got_cold, _, fresumes, got_warm, wresume, wtraces = run_cold_bco_split_case(
+                exe, tree256_model, kv_fmt, cold_prefix, cold_sufs, cold_max_new, cenv,
+                expect_split=True, warm_prompt=cold_warm,
+            )
+            assert fresumes == {1: expect_resume, 2: expect_resume, 3: expect_resume}, (
+                f"Cold BCO split [{label}] expected RESUME {expect_resume} for followers 1..3, got {fresumes}"
+            )
+            for i in range(4):
+                assert got_cold[i] == cold_baselines[kv_fmt][i], (
+                    f"Cold BCO split [{label}] mismatch slot {i}:\n"
+                    f"  got : {got_cold[i]}\n  base: {cold_baselines[kv_fmt][i]}"
+                )
+            assert wresume == expect_resume, (
+                f"Cold BCO split [{label}] warm follow-up expected RESUME {expect_resume}, got {wresume}"
+            )
+            assert got_warm == cold_warm_base[kv_fmt], (
+                f"Cold BCO split [{label}] warm follow-up mismatch:\n"
+                f"  got : {got_warm}\n  base: {cold_warm_base[kv_fmt]}"
+            )
+            wpins = [t for t in wtraces if t.get("kind") == "pin_restore"]
+            assert wpins, f"Cold BCO split [{label}] warm follow-up missing pin_restore TTRACE: {wtraces}"
+            if expect_cow_hit:
+                assert any(t.get("kv_cow_hit") == 1 for t in wpins), (
+                    f"Cold BCO split [{label}] warm follow-up expected kv_cow_hit=1, got {wpins}"
+                )
+            else:
+                assert all(t.get("kv_cow_hit") == 0 for t in wpins), (
+                    f"Cold BCO split [{label}] KV_COW=0 warm follow-up must have kv_cow_hit=0, got {wpins}"
+                )
+
+        # 12b) Rollback check: default-OFF (unset) and explicit STRATA_POLY_BCO_COLD_PREFIX_SPLIT=0
+        for label, cenv in (
+            ("default_unset", {"STRATA_METAL_AUTOTUNE": "0", "STRATA_METAL_KV_COW": "1", "STRATA_METAL_QSA_NVFP4_FAST": "1"}),
+            ("explicit_0", {"STRATA_METAL_AUTOTUNE": "0", "STRATA_POLY_BCO_COLD_PREFIX_SPLIT": "0", "STRATA_METAL_KV_COW": "1", "STRATA_METAL_QSA_NVFP4_FAST": "1"}),
+        ):
+            got_rb, _, _, _, _, _ = run_cold_bco_split_case(
+                exe, tree256_model, "nvfp4", cold_prefix, cold_sufs, cold_max_new, cenv,
+                expect_split=False,
+            )
+            for i in range(4):
+                assert got_rb[i] == cold_baselines["nvfp4"][i], (
+                    f"Cold BCO split rollback [{label}] mismatch slot {i}:\n"
+                    f"  got : {got_rb[i]}\n  base: {cold_baselines['nvfp4'][i]}"
+                )
+
+        # 12c) Mid-Stage-1 STOP cancellation leaves 0 leaked/locked slots and subsequent cold-split batch matches solo
+        stop_prefix_c = [((i * 43 + 7) % 240) + 1 for i in range(307)]
+        stop_sufs_c = [
+            [((i * 29 + 3 + s * 13) % 240) + 1 for i in range(28 + s * 2)]
+            for s in range(3)
+        ]
+        stop_prefix_a = [((i * 53 + 19) % 240) + 1 for i in range(307)]
+        stop_sufs_a = [
+            [((i * 31 + 11 + s * 19) % 240) + 1 for i in range(28 + s * 2)]
+            for s in range(4)
+        ]
+        stop_base_a = [
+            run_single_baseline(
+                exe, tree256_model, stop_prefix_a + suf, cold_max_new, max_ctx=512, prompt_batch=64,
+                kv_flag="--kv-grow",
+                extra_args=("--kv", "nvfp4", "--metal-optimize", "--metal-memory", "balanced"),
+                env_overrides={"STRATA_METAL_AUTOTUNE": "0", "STRATA_METAL_QSA_NVFP4_FAST": "1"},
+            )
+            for suf in stop_sufs_a
+        ]
+        got_after_stop, after_resumes = run_cold_bco_split_stage1_stop_case(
+            exe, tree256_model, stop_prefix_c, stop_sufs_c, stop_prefix_a, stop_sufs_a, cold_max_new
+        )
+        assert after_resumes == {1: 304, 2: 304, 3: 304}, (
+            f"Recovery batch after mid-Stage-1 STOP expected RESUME 304, got {after_resumes}"
+        )
+        for i in range(4):
+            assert got_after_stop[i] == stop_base_a[i], (
+                f"Recovery batch after mid-Stage-1 STOP mismatch slot {i}:\n"
+                f"  got : {got_after_stop[i]}\n  base: {stop_base_a[i]}"
+            )
+
     print(
         f"batch_df2_e2e_test ({kv_flag}): ALL PASSED (4x shared-prefix, staggered 1->4->reuse->1, "
         "prefill-pause M=1 -> batch_df2 resume, adaptive budget waterfill ON/OFF, BCO warm taps + "
         "fused step(B=4) + PACK_QSA_PAR + COPY_SEQ_BATCH ON/OFF, SOLO_DF2_CHAIN ON/OFF, "
         "4-way generic Metal Mini-Tree FP16/Q8_0/NVFP4, uniform-QSA KV CoW Q8_0/NVFP4 hit & FP16 fail-closed, "
         "COMPACT_IDX_SAVE park/restore at pos%idx_block==0, PACK_QSA_PAR MPP FP32/CoW parity, "
+        "cold 4-way shared-prefix BCO split ON/OFF + warm kv_cow_hit=1 + mid-Stage-1 STOP recovery, "
         "and default-OFF / BATCH_DF2=0 rollback)"
     )
     return 0

@@ -17607,23 +17607,51 @@ void pin_auto_prefix_cow2_test() {
         check(st.slabs.empty(), "cow2 pin 4: all slabs freed cleanly");
     }
 
-    // 5. Pre-existing non-empty s.rows when s.kv_cow_id == 0 falls back cleanly without dropping rows.
+    // 5. Pre-existing non-empty s.rows when s.kv_cow_id == 0:
+    //    5a) rows extending past `at` ([0, 320) with at=256) fail closed without dropping s.rows;
+    //    5b) rows fully covered by `at` ([0, 256) with at=256) upgrade cleanly to a PfxSlab via keep_live.
     {
         Cow2State st;
-        ChatT<KvCowKeepLiveFake> c(make_opts());
-        c.e.st = &st;
-        std::vector<int32_t> t_base = pfx + text(9120, 120);
-        check(c.ask(t_base, 1, -1, 256, /*auto_capture=*/false) == 0, "cow2 pin 5: prime without auto_capture");
-        // Populate s.rows via host-RAM pin_auto_prefix with cow2 temporarily disabled.
-        c.e.cow2_on = false;
-        check(c.kept.pin_auto_prefix(256) == Restored::ok, "cow2 pin 5: host pin populates s.rows");
-        check(!st.save_ranges.empty(), "cow2 pin 5: s.rows populated by host save_rows");
-        c.kept.clear_auto_prefixes();
-        // Now re-enable cow2 and pin again: must NOT call keep_live or discard s.rows.
-        c.e.cow2_on = true;
-        st.keep_live_calls = 0;
-        check(c.kept.pin_auto_prefix(256) == Restored::ok, "cow2 pin 5: second pin falls back cleanly");
-        check(st.keep_live_calls == 0, "cow2 pin 5: keep_live skipped when s.rows non-empty");
+        {
+            ChatT<KvCowKeepLiveFake> c(make_opts());
+            c.e.st = &st;
+            std::vector<int32_t> t_base = pfx + text(9120, 120);
+            check(c.ask(t_base, 1, /*turn=*/320, /*prefix=*/256, /*auto_capture=*/false) == 0,
+                  "cow2 pin 5a: prime with marks at 256 and 320");
+            // Populate s.rows up to 320 (> 256) via host-RAM pin_auto_prefix with cow2 temporarily disabled.
+            c.e.cow2_on = false;
+            check(c.kept.pin_auto_prefix(320) == Restored::ok, "cow2 pin 5a: host pin populates s.rows [0, 320)");
+            check(!st.save_ranges.empty(), "cow2 pin 5a: s.rows populated by host save_rows");
+            c.kept.clear_auto_prefixes();
+            // Re-enable cow2 and pin at 256 < 320: must skip keep_live and preserve s.rows [0, 320).
+            c.e.cow2_on = true;
+            st.keep_live_calls = 0;
+            check(c.kept.pin_auto_prefix(256) == Restored::ok, "cow2 pin 5a: pin(256) falls back cleanly");
+            check(st.keep_live_calls == 0 && c.e.kv_cow_bound_id() == 0,
+                  "cow2 pin 5a: keep_live skipped when s.rows extends past at");
+        }
+        check(st.slabs.empty(), "cow2 pin 5a: 0 leaked slabs");
+    }
+    {
+        Cow2State st;
+        {
+            ChatT<KvCowKeepLiveFake> c(make_opts());
+            c.e.st = &st;
+            std::vector<int32_t> t_base = pfx + text(9120, 120);
+            check(c.ask(t_base, 1, -1, 256, /*auto_capture=*/false) == 0, "cow2 pin 5b: prime without auto_capture");
+            c.e.cow2_on = false;
+            check(c.kept.pin_auto_prefix(256) == Restored::ok, "cow2 pin 5b: host pin populates s.rows [0, 256)");
+            c.kept.clear_auto_prefixes();
+            // Re-enable cow2 and pin at 256 (rows covered by [0, 256)): upgrades to keep_live PfxSlab cleanly.
+            c.e.cow2_on = true;
+            st.keep_live_calls = 0;
+            st.save_ranges.clear();
+            check(c.kept.pin_auto_prefix(256) == Restored::ok, "cow2 pin 5b: second pin upgrades via cow2");
+            const uint64_t id = c.e.kv_cow_bound_id();
+            check(st.keep_live_calls == 1 && st.save_ranges.empty() && id != 0 && st.slabs.at(id).refs == 2,
+                  "cow2 pin 5b: keep_live upgraded covered s.rows cleanly");
+        }
+        check(st.slabs.empty(), "cow2 pin 5b: 0 leaked slabs");
     }
 
     // 6. s.kv_cow_id == 0 && cow2_bound_id() != 0 falls back cleanly without double-binding.
@@ -21847,6 +21875,1074 @@ void proactive_turn_precommit_cases() {
     }
 }
 
+void split_mark_and_capture_cur_kv_cow_keep_live_test() {
+    // 1. split_mark_at() takes a checkpoint at non-periodic `split_at` even when radix_prefix=false,
+    //    is honored by until_checkpoint(), before(), and inside(), and is cleared on the next resume().
+    {
+        CacheOptions o = options(16, 4);
+        o.every = 2048;
+        o.radix_prefix = false;
+        o.checkpoints = 6;
+        o.auto_prefix_mib = 0;
+        ChatT<Fake> c(o);
+
+        const std::vector<int32_t> pfx = text(9801, 304);
+        const std::vector<int32_t> p1 = pfx + text(9802, 50);
+        check(c.kept.resume(p1) == 0, "split_mark 1: cold resume returns 0");
+        // Strict no-op when <= 0
+        c.kept.split_mark_at(0);
+        check(c.kept.until_checkpoint(0, 1000) == 1000, "split_mark 1: split_mark_at(0) is no-op");
+        c.kept.split_mark_at(-5);
+        check(c.kept.until_checkpoint(0, 1000) == 1000, "split_mark 1: split_mark_at(-5) is no-op");
+
+        // Arm split_mark at non-periodic 304
+        c.kept.split_mark_at(304);
+        check(c.kept.until_checkpoint(0, 1000) == 304, "split_mark 1: until_checkpoint stops at 304");
+        std::vector<std::pair<int64_t, uint8_t*>> due;
+        c.kept.inside(0, 500, due);
+        check(due.size() == 1 && due[0].first == 304 && due[0].second != nullptr,
+              "split_mark 1: inside() schedules non-periodic split_mark at 304");
+        // Clear pending due_ from the inside(0, 500) probe before testing the Stage-1 before(304, false) path.
+        c.kept.inside(0, 304, due);
+        check(due.empty(), "split_mark 1: inside(0, 304) has no interior split mark");
+
+        // Read Stage 1 [0, 304) and call before(304, false)
+        c.e.eval(p1.data(), 304);
+        c.kept.read(p1.data(), 304);
+        c.kept.before(304, /*last=*/false);
+        // Idempotent repeat before(304, false)
+        c.kept.before(304, /*last=*/false);
+        // Finish remaining tokens
+        c.e.eval(p1.data() + 304, static_cast<int64_t>(p1.size()) - 304);
+        c.kept.read(p1.data() + 304, static_cast<int64_t>(p1.size()) - 304);
+        c.kept.prompt_was(static_cast<int64_t>(p1.size()));
+
+        // A sibling sharing [0, 304) must resume cleanly at 304!
+        const std::vector<int32_t> p2 = pfx + text(9803, 40);
+        const int64_t r2 = c.kept.resume(p2);
+        check(r2 == 304 && c.e.holds(pfx), "split_mark 1: sibling resumed at non-periodic split_mark 304");
+
+        // Next resume() cleared split_mark_ so unrelated prompts are no longer split at 304.
+        const std::vector<int32_t> p3 = text(9804, 600);
+        check(c.kept.resume(p3) == 0, "split_mark 1: unrelated prompt starts fresh");
+        check(c.kept.until_checkpoint(0, 1000) == 1000, "split_mark 1: split_mark_ cleared on next resume()");
+        c.kept.inside(0, 500, due);
+        check(due.empty(), "split_mark 1: inside() has no stale split_mark after resume()");
+
+        // Verify inside() end-to-end checkpoint capture when engine writes due[0].second at split_mark_ = 304.
+        c.kept.split_mark_at(304);
+        c.kept.inside(0, 500, due);
+        check(due.size() == 1 && due[0].first == 304 && due[0].second != nullptr,
+              "split_mark 1b: inside() schedules 304");
+        c.e.eval(p3.data(), 304);
+        c.e.save_state(due[0].second);
+        c.e.eval(p3.data() + 304, 196);
+        c.kept.read(p3.data(), 500);
+        c.kept.prompt_was(500);
+        const std::vector<int32_t> p3_pfx(p3.begin(), p3.begin() + 304);
+        const std::vector<int32_t> p3_sib = p3_pfx + text(9805, 40);
+        check(c.kept.resume(p3_sib) == 304 && c.e.holds(p3_pfx),
+              "split_mark 1b: inside() split_mark checkpoint resumes bit-exact at 304");
+    }
+
+    // 2. capture_cur_kv_cow_keep_live(): works with auto_prefix_mib == 0, binds cur().kv_cow_id,
+    //    is idempotent, fails closed on bad align/min_len/len/non-empty rows, and leaks 0 PfxSlab refs
+    //    across drop(), drop_all(), overwrite, and ~Conversations().
+    struct CowLiveState {
+        struct Slab {
+            int64_t len = 0;
+            int refs = 0;
+            std::vector<uint64_t> sa;
+            std::vector<uint64_t> sb;
+        };
+        std::unordered_map<uint64_t, Slab> slabs;
+        uint64_t next_id = 1;
+        int keep_live_calls = 0;
+        int retain_calls = 0;
+        int release_calls = 0;
+    };
+
+    struct CowLiveFake : Fake {
+        CowLiveState* st = nullptr;
+        uint64_t bound_id = 0;
+        int64_t bound_len = 0;
+        int64_t idx_block = 4;
+        int64_t min_len = 64;
+        bool cow2_on = true;
+
+        void reset() {
+            Fake::reset();
+            bound_id = 0;
+            bound_len = 0;
+        }
+        bool supports_kv_cow_prefix() const { return cow2_on; }
+        int64_t kv_cow_idx_block() const { return idx_block; }
+        int64_t kv_cow_min_len() const { return min_len; }
+        uint64_t capture_kv_cow_prefix(int64_t len, int64_t tail_end, uint8_t* tail_dst) {
+            if (!st || len <= 0 || (len % idx_block) != 0 || len <= min_len || tail_end < len || tail_end > at)
+                return 0;
+            if (bound_id != 0) {
+                if (len != bound_len) return 0;
+                if (tail_dst && tail_end > len) save_rows(len, tail_end - len, tail_dst);
+                auto it = st->slabs.find(bound_id);
+                if (it == st->slabs.end()) return 0;
+                ++it->second.refs;
+                at = len;
+                return bound_id;
+            }
+            return 0;
+        }
+        uint64_t capture_kv_cow_prefix_keep_live(int64_t len) {
+            if (!st || !cow2_on || bound_id != 0) return 0;
+            if (len <= 0 || (len % idx_block) != 0 || len <= min_len || len > at) return 0;
+            ++st->keep_live_calls;
+            const uint64_t id = st->next_id++;
+            CowLiveState::Slab sl;
+            sl.len = len;
+            sl.refs = 1;
+            sl.sa.assign(a.begin(), a.begin() + static_cast<std::ptrdiff_t>(len));
+            sl.sb.assign(b.begin(), b.begin() + static_cast<std::ptrdiff_t>(len));
+            st->slabs.emplace(id, std::move(sl));
+            bound_id = id;
+            bound_len = len;
+            return id;
+        }
+        bool mount_kv_cow_prefix(uint64_t id, int64_t len) {
+            if (!st) return false;
+            const auto it = st->slabs.find(id);
+            if (it == st->slabs.end() || len <= 0 || len > it->second.len) return false;
+            std::copy_n(it->second.sa.begin(), len, a.begin());
+            std::copy_n(it->second.sb.begin(), len, b.begin());
+            bound_id = id;
+            bound_len = len;
+            return true;
+        }
+        bool has_kv_cow_prefix(uint64_t id) const {
+            if (!st) return false;
+            const auto it = st->slabs.find(id);
+            return it != st->slabs.end() && it->second.refs > 0;
+        }
+        size_t kv_cow_prefix_bytes(uint64_t id) const {
+            if (!st) return 0;
+            const auto it = st->slabs.find(id);
+            return it != st->slabs.end() ? static_cast<size_t>(it->second.len) * row_bytes() : 0;
+        }
+        bool retain_kv_cow_prefix(uint64_t id) noexcept {
+            if (!st) return false;
+            const auto it = st->slabs.find(id);
+            if (it == st->slabs.end() || it->second.refs <= 0) return false;
+            ++it->second.refs;
+            ++st->retain_calls;
+            return true;
+        }
+        void release_kv_cow_prefix(uint64_t id) noexcept {
+            if (!st) return;
+            const auto it = st->slabs.find(id);
+            if (it == st->slabs.end()) return;
+            ++st->release_calls;
+            if (--it->second.refs <= 0) st->slabs.erase(it);
+        }
+        uint64_t kv_cow_bound_id() const noexcept { return bound_id; }
+        int64_t kv_cow_bound_len() const noexcept { return bound_len; }
+    };
+
+    const std::vector<int32_t> pfx304 = text(9810, 304);
+
+    // 2a. auto_prefix_mib == 0: capture, idempotency, fail-closed checks, and drop() cleanup
+    {
+        CowLiveState st;
+        {
+            CacheOptions o = options(0, 0);
+            o.auto_prefix_mib = 0;
+            o.every = 0;
+            o.checkpoints = 4;
+            ChatT<CowLiveFake> c(o);
+            c.e.st = &st;
+
+            check(c.kept.resume(pfx304) == 0, "capture_cur_cow2 2a: cold resume");
+            c.e.eval(pfx304.data(), 304);
+            c.kept.read(pfx304.data(), 304);
+
+            // Fail-closed: unaligned, <= min_len, > len(cur), unsupported
+            check(c.kept.capture_cur_kv_cow_keep_live(303) == 0, "capture_cur_cow2 2a: unaligned rejected");
+            check(c.kept.capture_cur_kv_cow_keep_live(64) == 0, "capture_cur_cow2 2a: == min_len rejected");
+            check(c.kept.capture_cur_kv_cow_keep_live(60) == 0, "capture_cur_cow2 2a: < min_len rejected");
+            check(c.kept.capture_cur_kv_cow_keep_live(0) == 0, "capture_cur_cow2 2a: zero rejected");
+            check(c.kept.capture_cur_kv_cow_keep_live(308) == 0, "capture_cur_cow2 2a: > len(cur) rejected");
+            c.e.cow2_on = false;
+            check(c.kept.capture_cur_kv_cow_keep_live(304) == 0, "capture_cur_cow2 2a: supports=false rejected");
+            c.e.cow2_on = true;
+            check(st.keep_live_calls == 0 && c.e.kv_cow_bound_id() == 0,
+                  "capture_cur_cow2 2a: failed checks made zero engine calls");
+
+            // Valid capture at 304
+            const uint64_t id = c.kept.capture_cur_kv_cow_keep_live(304);
+            check(id != 0 && c.e.kv_cow_bound_id() == id && c.e.kv_cow_bound_len() == 304,
+                  "capture_cur_cow2 2a: captured and bound slab at 304");
+            check(st.keep_live_calls == 1 && st.slabs.at(id).refs == 1,
+                  "capture_cur_cow2 2a: refcount == 1 owned by cur()");
+            check(c.e.at == 304, "capture_cur_cow2 2a: engine stays live at 304");
+
+            // Idempotent repeat returns same id with zero extra refs; mismatched length fails closed
+            check(c.kept.capture_cur_kv_cow_keep_live(304) == id && st.keep_live_calls == 1 &&
+                  st.slabs.at(id).refs == 1,
+                  "capture_cur_cow2 2a: idempotent repeat leaks 0 refs");
+            check(c.kept.capture_cur_kv_cow_keep_live(256) == 0 && st.slabs.at(id).refs == 1,
+                  "capture_cur_cow2 2a: mismatched length while bound returns 0");
+
+            // drop() releases cur().kv_cow_id cleanly
+            c.kept.drop();
+            c.e.reset();
+            check(st.slabs.empty(), "capture_cur_cow2 2a: drop() released slab cleanly (0 leaks)");
+        }
+        check(st.slabs.empty(), "capture_cur_cow2 2a: zero leaks after destruction");
+    }
+
+    // 2b. Overwrite by unrelated resume() and ~Conversations() destruction release cleanly with 0 leaks
+    {
+        CowLiveState st;
+        {
+            CacheOptions o = options(0, 0);
+            o.auto_prefix_mib = 0;
+            o.every = 0;
+            o.checkpoints = 4;
+            ChatT<CowLiveFake> c(o);
+            c.e.st = &st;
+
+            check(c.kept.resume(pfx304) == 0, "capture_cur_cow2 2b: cold resume 1");
+            c.e.eval(pfx304.data(), 304);
+            c.kept.read(pfx304.data(), 304);
+            const uint64_t id1 = c.kept.capture_cur_kv_cow_keep_live(304);
+            check(id1 != 0 && st.slabs.at(id1).refs == 1, "capture_cur_cow2 2b: captured id1");
+
+            // Unrelated prompt overwrites cur() (park_mib == 0) -> releases id1 immediately
+            const std::vector<int32_t> other = text(9811, 304);
+            check(c.kept.resume(other) == 0, "capture_cur_cow2 2b: unrelated resume overwrites cur()");
+            check(st.slabs.empty(), "capture_cur_cow2 2b: overwrite released id1 cleanly");
+
+            // Capture id2 and leave it alive until ~Conversations() destruction
+            c.e.eval(other.data(), 304);
+            c.kept.read(other.data(), 304);
+            const uint64_t id2 = c.kept.capture_cur_kv_cow_keep_live(304);
+            check(id2 != 0 && id2 != id1 && st.slabs.at(id2).refs == 1, "capture_cur_cow2 2b: captured id2");
+        }
+        check(st.slabs.empty(), "capture_cur_cow2 2b: ~Conversations() released id2 cleanly (0 leaks)");
+    }
+
+    // 2c. drop_all() releases cleanly and Fake (no HasKvCowKeepLiveApi) returns 0
+    {
+        CowLiveState st;
+        {
+            CacheOptions o = options(16, 4);
+            o.park_min = 64;
+            o.auto_prefix_mib = 0;
+            o.every = 0;
+            o.checkpoints = 4;
+            ChatT<CowLiveFake> c(o);
+            c.e.st = &st;
+
+            check(c.kept.resume(pfx304) == 0, "capture_cur_cow2 2c: cold resume");
+            c.e.eval(pfx304.data(), 304);
+            c.kept.read(pfx304.data(), 304);
+            const uint64_t id = c.kept.capture_cur_kv_cow_keep_live(304);
+            check(id != 0 && st.slabs.at(id).refs == 1, "capture_cur_cow2 2c: captured slab");
+            c.kept.drop_all();
+            c.e.reset();
+            check(st.slabs.empty(), "capture_cur_cow2 2c: drop_all() released slab cleanly");
+
+            // Fail-closed when cur().rows is already populated (restored from host-RAM parked slot)
+            c.e.cow2_on = false;
+            std::vector<int32_t> p_host = pfx304 + text(9812, 20);
+            const int64_t p_host_prompt = static_cast<int64_t>(p_host.size());
+            std::vector<int32_t> p_other = text(9813, 304);
+            check(c.ask(p_host, 1) == 0, "capture_cur_cow2 2c: prime host-parked conv");
+            check(c.ask(p_other, 1) == 0, "capture_cur_cow2 2c: park host conv");
+            check(c.kept.resume(p_host) == p_host_prompt - 1,
+                  "capture_cur_cow2 2c: restore host conv with non-empty cur().rows");
+            c.e.cow2_on = true;
+            const int calls_before = st.keep_live_calls;
+            check(c.kept.capture_cur_kv_cow_keep_live(304) == 0 && st.keep_live_calls == calls_before,
+                  "capture_cur_cow2 2c: non-empty cur().rows fails closed");
+        }
+        check(st.slabs.empty(), "capture_cur_cow2 2c: 0 leaks");
+
+        // Engine without HasKvCowKeepLiveApi returns 0 cleanly
+        {
+            ChatT<Fake> plain(options(0, 0));
+            plain.kept.resume(pfx304);
+            plain.e.eval(pfx304.data(), 304);
+            plain.kept.read(pfx304.data(), 304);
+            check(plain.kept.capture_cur_kv_cow_keep_live(304) == 0,
+                  "capture_cur_cow2 2c: non-cow2 engine returns 0");
+        }
+    }
+}
+
+void kv_cow_radix_align_and_promotion_test() {
+    using Restored = Conversations<Fake>::Restored;
+    struct PromoState {
+        struct Slab {
+            int64_t len = 0;
+            int refs = 0;
+            std::vector<uint64_t> sa;
+            std::vector<uint64_t> sb;
+        };
+        std::unordered_map<uint64_t, Slab> slabs;
+        uint64_t next_id = 1;
+        int keep_live_calls = 0;
+        int retain_calls = 0;
+        int release_calls = 0;
+        std::vector<std::pair<int64_t, int64_t>> save_ranges;
+    };
+
+    struct PromoFake : Fake {
+        PromoState* st = nullptr;
+        uint64_t bound_id = 0;
+        int64_t bound_len = 0;
+        int64_t idx_block = 4;
+        int64_t min_len = 64;
+        bool cow2_on = true;
+
+        void reset() {
+            Fake::reset();
+            bound_id = 0;
+            bound_len = 0;
+        }
+        void save_rows(int64_t from, int64_t n, uint8_t* dst) const {
+            if (st) st->save_ranges.push_back({from, n});
+            Fake::save_rows(from, n, dst);
+        }
+        bool supports_kv_cow_prefix() const { return cow2_on; }
+        int64_t kv_cow_idx_block() const { return cow2_on ? idx_block : 0; }
+        int64_t kv_cow_min_len() const { return cow2_on ? min_len : 0; }
+        uint64_t capture_kv_cow_prefix(int64_t len, int64_t tail_end, uint8_t* tail_dst) {
+            if (!st || !cow2_on || len <= 0 || (len % idx_block) != 0 || len <= min_len ||
+                tail_end < len || tail_end > at)
+                return 0;
+            if (bound_id != 0) {
+                if (len != bound_len) return 0;
+                if (tail_dst && tail_end > len) save_rows(len, tail_end - len, tail_dst);
+                auto it = st->slabs.find(bound_id);
+                if (it == st->slabs.end()) return 0;
+                ++it->second.refs;
+                at = len;
+                return bound_id;
+            }
+            if (tail_dst && tail_end > len) save_rows(len, tail_end - len, tail_dst);
+            const uint64_t id = st->next_id++;
+            PromoState::Slab sl;
+            sl.len = len;
+            sl.refs = 1;
+            sl.sa.assign(a.begin(), a.begin() + static_cast<std::ptrdiff_t>(len));
+            sl.sb.assign(b.begin(), b.begin() + static_cast<std::ptrdiff_t>(len));
+            st->slabs.emplace(id, std::move(sl));
+            bound_id = id;
+            bound_len = len;
+            at = len;
+            return id;
+        }
+        uint64_t capture_kv_cow_prefix_keep_live(int64_t len) {
+            if (!st || !cow2_on) return 0;
+            if (len <= 0 || (len % idx_block) != 0 || len <= min_len || len > at) return 0;
+            if (bound_id != 0 && len <= bound_len) return 0;
+            ++st->keep_live_calls;
+            const uint64_t id = st->next_id++;
+            PromoState::Slab sl;
+            sl.len = len;
+            sl.refs = 1;
+            sl.sa.assign(a.begin(), a.begin() + static_cast<std::ptrdiff_t>(len));
+            sl.sb.assign(b.begin(), b.begin() + static_cast<std::ptrdiff_t>(len));
+            st->slabs.emplace(id, std::move(sl));
+            bound_id = id;
+            bound_len = len;
+            return id;
+        }
+        bool mount_kv_cow_prefix(uint64_t id, int64_t len) {
+            if (!st) return false;
+            const auto it = st->slabs.find(id);
+            if (it == st->slabs.end() || len <= 0 || len > it->second.len) return false;
+            std::copy_n(it->second.sa.begin(), len, a.begin());
+            std::copy_n(it->second.sb.begin(), len, b.begin());
+            bound_id = id;
+            bound_len = len;
+            return true;
+        }
+        bool has_kv_cow_prefix(uint64_t id) const {
+            if (!st) return false;
+            const auto it = st->slabs.find(id);
+            return it != st->slabs.end() && it->second.refs > 0;
+        }
+        size_t kv_cow_prefix_bytes(uint64_t id) const {
+            if (!st) return 0;
+            const auto it = st->slabs.find(id);
+            return it != st->slabs.end() ? static_cast<size_t>(it->second.len) * row_bytes() : 0;
+        }
+        size_t kv_cow_capture_bytes() const noexcept {
+            return static_cast<size_t>(at) * row_bytes();
+        }
+        bool retain_kv_cow_prefix(uint64_t id) noexcept {
+            if (!st) return false;
+            const auto it = st->slabs.find(id);
+            if (it == st->slabs.end() || it->second.refs <= 0) return false;
+            ++it->second.refs;
+            ++st->retain_calls;
+            return true;
+        }
+        void release_kv_cow_prefix(uint64_t id) noexcept {
+            if (!st) return;
+            const auto it = st->slabs.find(id);
+            if (it == st->slabs.end()) return;
+            ++st->release_calls;
+            if (--it->second.refs <= 0) st->slabs.erase(it);
+        }
+        uint64_t kv_cow_bound_id() const noexcept { return bound_id; }
+        int64_t kv_cow_bound_len() const noexcept { return bound_len; }
+    };
+
+    // 1. arm_radix_fork() alignment: aligns 1022 -> 1020 and 16382 -> 16380 when cow2_supported(),
+    //    stays 1022 when !cow2_supported(), and respects min_delta & cow2_min_len.
+    {
+        PromoState st;
+        CacheOptions o = options(64, 4);
+        o.park_min = 64;
+        o.every = 0;
+        o.checkpoints = 6;
+        o.radix_prefix = true;
+        o.radix_fork_min = 128;
+
+        // 1a. cow2_supported() == true: 1022 -> 1020 and 16382 -> 16380
+        {
+            ChatT<PromoFake> c(o);
+            c.e.st = &st;
+            const std::vector<int32_t> pfx1022 = text(9901, 1022);
+            std::vector<int32_t> p1 = pfx1022 + text(9902, 400);
+            check(c.ask(p1, 1) == 0, "radix_align 1a: prime 1K");
+            const std::vector<int32_t> p2 = pfx1022 + text(9903, 400);
+            check(c.kept.resume(p2) == 0, "radix_align 1a: resume p2 cold");
+            check(c.kept.armed_fork_pos() == 1020, "radix_align 1a: 1022 aligns down to 1020");
+
+            const std::vector<int32_t> pfx16382 = text(9904, 16382);
+            std::vector<int32_t> p3 = pfx16382 + text(9905, 400);
+            check(c.ask(p3, 1) == 0, "radix_align 1a: prime 16K");
+            const std::vector<int32_t> p4 = pfx16382 + text(9906, 400);
+            check(c.kept.resume(p4) == 0, "radix_align 1a: resume p4 cold");
+            check(c.kept.armed_fork_pos() == 16380, "radix_align 1a: 16382 aligns down to 16380");
+
+            // Respects cow2_min_len: min_len = 256 -> best_lcp = 258 -> cand = 256 (not > 256) -> keeps 258
+            c.e.min_len = 256;
+            const std::vector<int32_t> pfx258 = text(9907, 258);
+            std::vector<int32_t> p5 = pfx258 + text(9908, 120);
+            check(c.ask(p5, 1) == 0, "radix_align 1a: prime 258");
+            const std::vector<int32_t> p6 = pfx258 + text(9909, 120);
+            check(c.kept.resume(p6) == 0, "radix_align 1a: resume p6");
+            check(c.kept.armed_fork_pos() == 258,
+                  "radix_align 1a: cand == cow2_min_len must fall back to unaligned best_lcp");
+
+            // Respects min_delta: resumed_at = 65, best_lcp = 194 -> cand = 192, 192 - 65 = 127 < 128 -> keeps 194
+            c.e.min_len = 64;
+            const std::vector<int32_t> pfx194 = text(9910, 194);
+            std::vector<int32_t> p7 = pfx194 + text(9911, 120);
+            check(c.ask(p7, 1, /*turn=*/65) == 0, "radix_align 1a: prime with turn mark at 65");
+            const std::vector<int32_t> p8 = pfx194 + text(9912, 120);
+            check(c.kept.resume(p8) == 65, "radix_align 1a: resume p8 at 65");
+            check(c.kept.armed_fork_pos() == 194,
+                  "radix_align 1a: aligned cand below min_delta must fall back to unaligned best_lcp");
+        }
+
+        // 1b. !cow2_supported(): strictly byte-identical (keeps 1022 unaligned)
+        {
+            ChatT<PromoFake> c(o);
+            c.e.st = &st;
+            c.e.cow2_on = false;
+            const std::vector<int32_t> pfx1022 = text(9913, 1022);
+            std::vector<int32_t> p1 = pfx1022 + text(9914, 400);
+            check(c.ask(p1, 1) == 0, "radix_align 1b: prime 1K with cow2 off");
+            const std::vector<int32_t> p2 = pfx1022 + text(9915, 400);
+            check(c.kept.resume(p2) == 0, "radix_align 1b: resume p2 cold");
+            check(c.kept.armed_fork_pos() == 1022,
+                  "radix_align 1b: !cow2_supported must keep unaligned 1022");
+        }
+        check(st.slabs.empty(), "radix_align: 0 leaked slabs");
+    }
+
+    // 2. Non-empty cur().rows with saved <= at succeeds in BOTH pin_auto_prefix_cow2 and
+    //    capture_cur_kv_cow_keep_live, while rows extending past `at` fail closed.
+    {
+        const std::vector<int32_t> base324 = text(9920, 324);
+        const std::vector<int32_t> ext = text(9921, 200);
+        // 2a. pin_auto_prefix_cow2 with auto_prefix_mib > 0
+        {
+            PromoState st;
+            {
+                CacheOptions o = options(64, 4);
+                o.park_min = 64;
+                o.every = 0;
+                o.checkpoints = 6;
+                o.auto_prefix_mib = 16;
+                o.auto_prefix_min = 256;
+                ChatT<PromoFake> c(o);
+                c.e.st = &st;
+                c.e.cow2_on = false;
+                std::vector<int32_t> p_host = base324;
+                std::vector<int32_t> p_other = text(9922, 304);
+                check(c.ask(p_host, 1) == 0, "rows_cov 2a: prime host conv");
+                check(c.ask(p_other, 1) == 0, "rows_cov 2a: park host conv");
+
+                // Restore p_host (cur().rows covers [0, 323)), enable cow2, extend to 512 with checkpoint at 512.
+                std::vector<int32_t> p_ext(base324.begin(), base324.begin() + 323);
+                p_ext.insert(p_ext.end(), ext.begin(), ext.end());
+                check(c.kept.resume(p_ext) == 323, "rows_cov 2a: restored host conv with cur().rows up to 323");
+                c.e.cow2_on = true;
+                c.kept.split_mark_at(512);
+                c.e.eval(p_ext.data() + 323, 512 - 323);
+                c.kept.read(p_ext.data() + 323, 512 - 323);
+                c.kept.before(512, false);
+                c.e.eval(p_ext.data() + 512, static_cast<int64_t>(p_ext.size()) - 512);
+                c.kept.read(p_ext.data() + 512, static_cast<int64_t>(p_ext.size()) - 512);
+                c.kept.prompt_was(static_cast<int64_t>(p_ext.size()));
+
+                // at = 304 < 323 (rows extend past 304) -> fail closed for cow2 capture
+                check(c.kept.capture_cur_kv_cow_keep_live(304) == 0 && st.keep_live_calls == 0,
+                      "rows_cov 2a: at < saved(rows) fails closed");
+
+                // at = 512 >= 323 (rows covered by 512) -> pin_auto_prefix uses cow2, clears cur().rows, 0 save_rows!
+                st.save_ranges.clear();
+                bool cap_new = false;
+                check(c.kept.pin_auto_prefix(512, &cap_new) == Restored::ok && cap_new,
+                      "rows_cov 2a: pin_auto_prefix(512) succeeds via cow2 despite non-empty cur().rows <= 512");
+                check(st.keep_live_calls == 1 && st.save_ranges.empty(),
+                      "rows_cov 2a: keep_live called once with zero host save_rows");
+                const uint64_t id = c.e.kv_cow_bound_id();
+                check(id != 0 && c.e.kv_cow_bound_len() == 512 && st.slabs.at(id).refs == 2,
+                      "rows_cov 2a: bound at 512 with refs=2 (cur + auto_prefixes_)");
+            }
+            check(st.slabs.empty(), "rows_cov 2a: 0 leaked slabs");
+        }
+        // 2b. capture_cur_kv_cow_keep_live with auto_prefix_mib == 0
+        {
+            PromoState st;
+            {
+                CacheOptions o = options(64, 4);
+                o.park_min = 64;
+                o.every = 0;
+                o.checkpoints = 6;
+                o.auto_prefix_mib = 0;
+                ChatT<PromoFake> c(o);
+                c.e.st = &st;
+                c.e.cow2_on = false;
+                std::vector<int32_t> p_host = base324;
+                std::vector<int32_t> p_other = text(9923, 304);
+                check(c.ask(p_host, 1) == 0, "rows_cov 2b: prime host conv");
+                check(c.ask(p_other, 1) == 0, "rows_cov 2b: park host conv");
+
+                std::vector<int32_t> p_ext(base324.begin(), base324.begin() + 323);
+                p_ext.insert(p_ext.end(), ext.begin(), ext.end());
+                check(c.kept.resume(p_ext) == 323, "rows_cov 2b: restored host conv with cur().rows up to 323");
+                c.e.cow2_on = true;
+                c.e.eval(p_ext.data() + 323, 512 - 323);
+                c.kept.read(p_ext.data() + 323, 512 - 323);
+
+                check(c.kept.capture_cur_kv_cow_keep_live(304) == 0 && st.keep_live_calls == 0,
+                      "rows_cov 2b: at < saved(rows) fails closed");
+                const uint64_t id = c.kept.capture_cur_kv_cow_keep_live(512);
+                check(id != 0 && c.e.kv_cow_bound_id() == id && c.e.kv_cow_bound_len() == 512 &&
+                          st.slabs.at(id).refs == 1,
+                      "rows_cov 2b: capture_cur_kv_cow_keep_live(512) succeeds when cur().rows <= 512");
+            }
+            check(st.slabs.empty(), "rows_cov 2b: 0 leaked slabs");
+        }
+    }
+
+    // 3. Hierarchical promotion 1020 -> 4096 in BOTH pin_auto_prefix and capture_cur_kv_cow_keep_live,
+    //    releasing old_id cleanly with 0 refcount leaks across branch, drop, eviction, and destruction.
+    {
+        const std::vector<int32_t> pfx1020 = text(9930, 1020);
+        const std::vector<int32_t> pfx4096 = pfx1020 + text(9931, 4096 - 1020);
+
+        // 3a. pin_auto_prefix hierarchical promotion 1020 -> 4096
+        {
+            PromoState st;
+            {
+                CacheOptions o = options(64, 4);
+                o.park_min = 64;
+                o.every = 0;
+                o.checkpoints = 8;
+                o.auto_prefix_mib = 64;
+                o.auto_prefix_min = 256;
+                o.auto_prefix_slots = 4;
+                ChatT<PromoFake> c(o);
+                c.e.st = &st;
+
+                const std::vector<int32_t> p1 = pfx4096 + text(9932, 140);
+                check(c.kept.resume(p1) == 0, "promo 3a: cold resume");
+                c.kept.split_mark_at(1020);
+                c.e.eval(p1.data(), 1020);
+                c.kept.read(p1.data(), 1020);
+                c.kept.before(1020, false);
+
+                bool cap1 = false;
+                st.save_ranges.clear();
+                check(c.kept.pin_auto_prefix(1020, &cap1) == Restored::ok && cap1,
+                      "promo 3a: pin_auto_prefix(1020) captured");
+                const uint64_t id1 = c.e.kv_cow_bound_id();
+                check(id1 != 0 && c.e.kv_cow_bound_len() == 1020 && st.slabs.at(id1).refs == 2 &&
+                          st.save_ranges.empty(),
+                      "promo 3a: id1 bound at 1020 with refs=2 (cur + auto_prefixes_)");
+
+                // Continue to 4096, checkpoint at 4096, finish prompt, then promote 1020 -> 4096.
+                c.kept.split_mark_at(4096);
+                c.e.eval(p1.data() + 1020, 4096 - 1020);
+                c.kept.read(p1.data() + 1020, 4096 - 1020);
+                c.kept.before(4096, false);
+                c.e.eval(p1.data() + 4096, static_cast<int64_t>(p1.size()) - 4096);
+                c.kept.read(p1.data() + 4096, static_cast<int64_t>(p1.size()) - 4096);
+                c.kept.before(static_cast<int64_t>(p1.size()) - 1, true);
+                c.kept.prompt_was(static_cast<int64_t>(p1.size()));
+
+                bool cap2 = false;
+                st.save_ranges.clear();
+                check(c.kept.pin_auto_prefix(4096, &cap2) == Restored::ok && cap2,
+                      "promo 3a: pin_auto_prefix(4096) promoted hierarchically");
+                const uint64_t id2 = c.e.kv_cow_bound_id();
+                check(id2 != 0 && id2 != id1 && c.e.kv_cow_bound_len() == 4096 && st.save_ranges.empty(),
+                      "promo 3a: id2 bound at 4096 with 0 host save_rows");
+                check(st.slabs.at(id2).refs == 2 && st.slabs.at(id1).refs == 1,
+                      "promo 3a: cur released old id1 (refs=1 in auto_prefixes_) and owns id2 (refs=2)");
+                check(c.kept.auto_prefix_count() == 2, "promo 3a: both 1020 and 4096 cached in auto_prefixes_");
+
+                // Sibling sharing 4096 hits branch_kv_cow(4096) with kv_cow_hit=1!
+                const std::vector<int32_t> p_sib4k = pfx4096 + text(9933, 80);
+                const int64_t r4k = c.kept.resume(p_sib4k);
+                check(r4k == 4096 && c.kept.last_resume_trace().kv_cow_hit && c.e.holds(pfx4096),
+                      "promo 3a: sibling hit branch_kv_cow(4096) with kv_cow_hit=1");
+                check(st.slabs.at(id2).refs == 3, "promo 3a: id2 refs=3 (parked p1 + auto_prefixes_ + active p_sib4k)");
+
+                // Drop all slots; sibling sharing only 1020 still restores from auto_prefixes_ (id1).
+                c.kept.drop_all();
+                c.e.reset();
+                check(st.slabs.at(id1).refs == 1 && st.slabs.at(id2).refs == 1,
+                      "promo 3a: after drop_all(), auto_prefixes_ owns 1 ref each for id1 and id2");
+                const std::vector<int32_t> p_sib1k = pfx1020 + text(9934, 80);
+                check(c.kept.resume(p_sib1k) == 1020 && c.e.holds(pfx1020),
+                      "promo 3a: 1020 auto_prefix still restores bit-exact after drop_all()");
+            }
+            check(st.slabs.empty(), "promo 3a: 0 leaked slabs after destruction");
+        }
+
+        // 3b. capture_cur_kv_cow_keep_live hierarchical promotion 1020 -> 4096 with auto_prefix_mib == 0
+        {
+            PromoState st;
+            {
+                CacheOptions o = options(0, 0);
+                o.auto_prefix_mib = 0;
+                o.every = 0;
+                o.checkpoints = 4;
+                ChatT<PromoFake> c(o);
+                c.e.st = &st;
+
+                check(c.kept.resume(pfx4096) == 0, "promo 3b: cold resume");
+                c.e.eval(pfx4096.data(), 1020);
+                c.kept.read(pfx4096.data(), 1020);
+                const uint64_t id1 = c.kept.capture_cur_kv_cow_keep_live(1020);
+                check(id1 != 0 && c.e.kv_cow_bound_id() == id1 && c.e.kv_cow_bound_len() == 1020 &&
+                          st.slabs.at(id1).refs == 1,
+                      "promo 3b: initial capture at 1020");
+
+                c.e.eval(pfx4096.data() + 1020, 4096 - 1020);
+                c.kept.read(pfx4096.data() + 1020, 4096 - 1020);
+                const uint64_t id2 = c.kept.capture_cur_kv_cow_keep_live(4096);
+                check(id2 != 0 && id2 != id1 && c.e.kv_cow_bound_id() == id2 && c.e.kv_cow_bound_len() == 4096,
+                      "promo 3b: promoted 1020 -> 4096");
+                check(st.slabs.count(id1) == 0 && st.slabs.at(id2).refs == 1,
+                      "promo 3b: old id1 released immediately (0 leaks) and id2 refs==1");
+                check(c.kept.capture_cur_kv_cow_keep_live(1020) == 0,
+                      "promo 3b: smaller at returns 0");
+                check(c.kept.capture_cur_kv_cow_keep_live(4096) == id2 && st.slabs.at(id2).refs == 1,
+                      "promo 3b: idempotent repeat at 4096 leaks 0 refs");
+
+                c.kept.drop();
+                c.e.reset();
+                check(st.slabs.empty(), "promo 3b: drop() freed id2 cleanly");
+            }
+            check(st.slabs.empty(), "promo 3b: 0 leaked slabs after destruction");
+        }
+    }
+}
+
+void kv_cow_review_fixes_test() {
+    using Restored = Conversations<Fake>::Restored;
+    struct FixState {
+        struct Slab {
+            int64_t len = 0;
+            int refs = 0;
+            size_t reported_bytes = 0;
+            std::vector<uint64_t> sa;
+            std::vector<uint64_t> sb;
+        };
+        std::unordered_map<uint64_t, Slab> slabs;
+        uint64_t next_id = 1;
+        int keep_live_calls = 0;
+        int retain_calls = 0;
+        int release_calls = 0;
+        int64_t last_capture_bytes_at = -999;
+        std::vector<std::pair<int64_t, int64_t>> save_ranges;
+    };
+
+    struct FixFake : Fake {
+        FixState* st = nullptr;
+        uint64_t bound_id = 0;
+        int64_t bound_len = 0;
+        int64_t idx_block = 4;
+        int64_t min_len = 64;
+        bool cow2_on = true;
+        bool promote_on = true;
+        bool detach_on_rewind = false;
+        bool report_nonzero_bound_capture = false;
+        size_t override_slab_bytes = 0;
+        size_t override_unbounded_capture_bytes = 0;
+        size_t override_at_capture_bytes = 0;
+
+        void reset() {
+            Fake::reset();
+            bound_id = 0;
+            bound_len = 0;
+        }
+        void load_state(const uint8_t* src, int64_t pos) {
+            Fake::load_state(src, pos);
+            if (bound_id != 0 && pos < bound_len) {
+                if (detach_on_rewind) {
+                    bound_id = 0;
+                    bound_len = 0;
+                } else {
+                    bound_len = pos;
+                }
+            }
+        }
+        void save_rows(int64_t from, int64_t n, uint8_t* dst) const {
+            if (st) st->save_ranges.push_back({from, n});
+            Fake::save_rows(from, n, dst);
+        }
+        bool supports_kv_cow_prefix() const { return cow2_on; }
+        bool supports_kv_cow_promote() const noexcept { return cow2_on && promote_on; }
+        int64_t kv_cow_idx_block() const { return cow2_on ? idx_block : 0; }
+        int64_t kv_cow_min_len() const { return cow2_on ? min_len : 0; }
+        uint64_t capture_kv_cow_prefix(int64_t len, int64_t tail_end, uint8_t* tail_dst) {
+            if (!st || !cow2_on || len <= 0 || (len % idx_block) != 0 || len <= min_len ||
+                tail_end < len || tail_end > at)
+                return 0;
+            if (bound_id != 0) {
+                if (len != bound_len) return 0;
+                if (tail_dst && tail_end > len) save_rows(len, tail_end - len, tail_dst);
+                auto it = st->slabs.find(bound_id);
+                if (it == st->slabs.end()) return 0;
+                ++it->second.refs;
+                at = len;
+                return bound_id;
+            }
+            if (tail_dst && tail_end > len) save_rows(len, tail_end - len, tail_dst);
+            const uint64_t id = st->next_id++;
+            FixState::Slab sl;
+            sl.len = len;
+            sl.refs = 1;
+            sl.reported_bytes = override_slab_bytes ? override_slab_bytes : static_cast<size_t>(len) * row_bytes();
+            sl.sa.assign(a.begin(), a.begin() + static_cast<std::ptrdiff_t>(len));
+            sl.sb.assign(b.begin(), b.begin() + static_cast<std::ptrdiff_t>(len));
+            st->slabs.emplace(id, std::move(sl));
+            bound_id = id;
+            bound_len = len;
+            at = len;
+            return id;
+        }
+        uint64_t capture_kv_cow_prefix_keep_live(int64_t len) {
+            if (!st || !cow2_on) return 0;
+            if (len <= 0 || (len % idx_block) != 0 || len <= min_len || len > at) return 0;
+            if (bound_id != 0 && (!promote_on || len <= bound_len)) return 0;
+            ++st->keep_live_calls;
+            const uint64_t id = st->next_id++;
+            FixState::Slab sl;
+            sl.len = len;
+            sl.refs = 1;
+            sl.reported_bytes = override_slab_bytes ? override_slab_bytes : static_cast<size_t>(len) * row_bytes();
+            sl.sa.assign(a.begin(), a.begin() + static_cast<std::ptrdiff_t>(len));
+            sl.sb.assign(b.begin(), b.begin() + static_cast<std::ptrdiff_t>(len));
+            st->slabs.emplace(id, std::move(sl));
+            bound_id = id;
+            bound_len = len;
+            return id;
+        }
+        bool mount_kv_cow_prefix(uint64_t id, int64_t len) {
+            if (!st) return false;
+            const auto it = st->slabs.find(id);
+            if (it == st->slabs.end() || len <= 0 || len > it->second.len) return false;
+            std::copy_n(it->second.sa.begin(), len, a.begin());
+            std::copy_n(it->second.sb.begin(), len, b.begin());
+            bound_id = id;
+            bound_len = len;
+            return true;
+        }
+        bool has_kv_cow_prefix(uint64_t id) const {
+            if (!st) return false;
+            const auto it = st->slabs.find(id);
+            return it != st->slabs.end() && it->second.refs > 0;
+        }
+        size_t kv_cow_prefix_bytes(uint64_t id) const {
+            if (!st) return 0;
+            const auto it = st->slabs.find(id);
+            return it != st->slabs.end() ? it->second.reported_bytes : 0;
+        }
+        size_t kv_cow_capture_bytes(int64_t target_at = -1) const noexcept {
+            if (st) st->last_capture_bytes_at = target_at;
+            if (bound_id != 0) {
+                if (!promote_on && !report_nonzero_bound_capture) return 0;
+                if (target_at > 0 && override_at_capture_bytes) return override_at_capture_bytes;
+                if (override_unbounded_capture_bytes) return override_unbounded_capture_bytes;
+            }
+            return override_slab_bytes ? override_slab_bytes : static_cast<size_t>(at) * row_bytes();
+        }
+        bool retain_kv_cow_prefix(uint64_t id) noexcept {
+            if (!st) return false;
+            const auto it = st->slabs.find(id);
+            if (it == st->slabs.end() || it->second.refs <= 0) return false;
+            ++it->second.refs;
+            ++st->retain_calls;
+            return true;
+        }
+        void release_kv_cow_prefix(uint64_t id) noexcept {
+            if (!st) return;
+            const auto it = st->slabs.find(id);
+            if (it == st->slabs.end()) return;
+            ++st->release_calls;
+            if (--it->second.refs <= 0) st->slabs.erase(it);
+        }
+        uint64_t kv_cow_bound_id() const noexcept { return bound_id; }
+        int64_t kv_cow_bound_len() const noexcept { return bound_len; }
+    };
+
+    static_assert(strata::poly::detail::HasKvCowPromoteApi<FixFake>::value,
+                  "FixFake implements HasKvCowPromoteApi");
+    static_assert(strata::poly::detail::HasKvCowCaptureBytesAtApi<FixFake>::value,
+                  "FixFake implements HasKvCowCaptureBytesAtApi");
+
+    const std::vector<int32_t> t_shared = text(9950, 1024);
+    const std::vector<int32_t> t_convA = t_shared + text(9951, 1200);
+    const std::vector<int32_t> u_convB = t_shared + text(9952, 1200);
+
+    // Fix 1: rewind() syncs Slot::kv_cow_id / kv_cow_len so divergent Request B never aliases old slab id1.
+    // Test all 3 variants: (a) shrink + promote=true, (b) shrink + promote=false, (c) detach on rewind.
+    for (int variant = 0; variant < 3; ++variant) {
+        const bool detach = (variant == 2);
+        const bool promote = (variant != 1);
+        FixState st;
+        {
+            CacheOptions o = options(64, 4);
+            o.park_min = 64;
+            o.every = 0;
+            o.checkpoints = 8;
+            o.auto_prefix_mib = 64;
+            o.auto_prefix_min = 256;
+            o.auto_prefix_slots = 4;
+            ChatT<FixFake> c(o);
+            c.e.st = &st;
+            c.e.detach_on_rewind = detach;
+            c.e.promote_on = promote;
+
+            // Step 1: Conv A marks at 1024, reads T[0..2048), captures id1 at 2048, reads past 2048.
+            check(c.kept.resume(t_convA) == 0, "fix1 rewind: cold resume conv A");
+            c.kept.split_mark_at(1024);
+            c.e.eval(t_convA.data(), 1024);
+            c.kept.read(t_convA.data(), 1024);
+            c.kept.before(1024, false);
+            c.e.eval(t_convA.data() + 1024, 1024);
+            c.kept.read(t_convA.data() + 1024, 1024);
+            const uint64_t id1 = c.kept.capture_cur_kv_cow_keep_live(2048);
+            check(id1 != 0 && c.e.kv_cow_bound_id() == id1 && c.e.kv_cow_bound_len() == 2048 &&
+                      st.slabs.at(id1).refs == 1,
+                  "fix1 rewind: captured id1 at 2048");
+            c.e.eval(t_convA.data() + 2048, 128);
+            c.kept.read(t_convA.data() + 2048, 128);
+
+            // Step 2: rewind() back to 1024 -> syncs kv_cow_len / kv_cow_id immediately!
+            check(c.kept.rewind() == 1024, "fix1 rewind: rewound to 1024");
+            if (detach) {
+                check(c.e.kv_cow_bound_id() == 0 && st.slabs.empty(),
+                      "fix1 rewind detach: released id1 cleanly on rewind");
+            } else {
+                check(c.e.kv_cow_bound_id() == id1 && c.e.kv_cow_bound_len() == 1024 &&
+                          st.slabs.at(id1).refs == 1,
+                      "fix1 rewind shrink: synced bound_len to 1024");
+                check(c.kept.capture_cur_kv_cow_keep_live(1024) == id1,
+                      "fix1 rewind shrink: synced cur().kv_cow_len == 1024");
+            }
+
+            // Step 3: Request B resumes at 1024, reads divergent U[1024..2048), marks 2048, pins 2048.
+            check(c.kept.resume(u_convB) == 1024 && c.e.holds(t_shared),
+                  "fix1 rewind: Request B resumed at 1024");
+            c.kept.split_mark_at(2048);
+            c.e.eval(u_convB.data() + 1024, 1024);
+            c.kept.read(u_convB.data() + 1024, 1024);
+            c.kept.before(2048, false);
+            c.e.eval(u_convB.data() + 2048, 128);
+            c.kept.read(u_convB.data() + 2048, 128);
+            c.kept.prompt_was(2176);
+
+            bool cap_new = false;
+            check(c.kept.pin_auto_prefix(2048, &cap_new) == Restored::ok && cap_new,
+                  "fix1 rewind: Request B pin_auto_prefix(2048) succeeded");
+            if (detach) {
+                const uint64_t id2 = c.e.kv_cow_bound_id();
+                check(id2 != 0 && id2 != id1 && c.e.kv_cow_bound_len() == 2048 &&
+                          st.slabs.at(id2).refs == 2,
+                      "fix1 rewind detach: Request B captured fresh slab id2 != id1");
+                // Also verify capture_cur_kv_cow_keep_live(2048) returns id2 (not id1) idempotently.
+                check(c.kept.capture_cur_kv_cow_keep_live(2048) == id2,
+                      "fix1 rewind detach: capture_cur_kv_cow_keep_live returns id2");
+            } else if (promote) {
+                const uint64_t id2 = c.e.kv_cow_bound_id();
+                check(id2 != 0 && id2 != id1 && c.e.kv_cow_bound_len() == 2048 &&
+                          st.slabs.at(id2).refs == 2 && st.slabs.count(id1) == 0,
+                      "fix1 rewind shrink+promote: Request B promoted to distinct slab id2 != id1 and freed id1");
+            } else {
+                // promote_on == false: MUST NOT alias id1 (bound_len is 1024 != 2048); fell back cleanly to host rows!
+                check(c.e.kv_cow_bound_id() == id1 && c.e.kv_cow_bound_len() == 1024 && !st.save_ranges.empty(),
+                      "fix1 rewind shrink+no-promote: did not alias id1, fell back cleanly to host copy");
+            }
+            // Verify Request B's cached auto_prefix restores Request B's divergent U tokens bit-exact!
+            c.kept.drop_all();
+            c.e.reset();
+            const std::vector<int32_t> u_pfx2048(u_convB.begin(), u_convB.begin() + 2048);
+            const std::vector<int32_t> u_probe = u_pfx2048 + text(9953, 32);
+            check(c.kept.resume(u_probe) == 2048 && c.e.holds(u_pfx2048),
+                  "fix1 rewind: Request B auto_prefix restores divergent U[0..2048) bit-exact");
+        }
+        check(st.slabs.empty(), "fix1 rewind: 0 leaked slabs on teardown");
+    }
+
+    // Fix 2A: CUDA-like supports_kv_cow_promote() == false MUST NOT evict existing auto_prefixes_ entries!
+    {
+        FixState st;
+        {
+            CacheOptions o = options(64, 4);
+            o.park_min = 64;
+            o.every = 0;
+            o.checkpoints = 8;
+            o.auto_prefix_mib = 1;  // 1 MiB budget
+            o.auto_prefix_min = 256;
+            o.auto_prefix_slots = 4;
+            bool refuse_host_admit = false;
+            o.auto_prefix_admit = [&](size_t) { return !refuse_host_admit; };
+            ChatT<FixFake> c(o);
+            c.e.st = &st;
+            c.e.promote_on = false;
+            c.e.report_nonzero_bound_capture = true;  // proves promote_deeper short-circuits before fit_auto_pins()
+            c.e.override_slab_bytes = size_t(450) << 10;  // 2 * (450 KiB + state) <= 1 MiB < 3 * 450 KiB
+
+            // Pin unrelated prefix P_other (512 KiB)
+            const std::vector<int32_t> p_other = text(9960, 512) + text(9961, 64);
+            check(c.kept.resume(p_other) == 0, "fix2a cuda: cold P_other");
+            c.kept.split_mark_at(512);
+            c.e.eval(p_other.data(), 512);
+            c.kept.read(p_other.data(), 512);
+            c.kept.before(512, false);
+            c.e.eval(p_other.data() + 512, 64);
+            c.kept.read(p_other.data() + 512, 64);
+            c.kept.prompt_was(576);
+            check(c.kept.pin_auto_prefix(512) == Restored::ok, "fix2a cuda: pinned P_other");
+
+            // Prime conv with id1 at 1020 (512 KiB) -> budget now 1024 KiB / 1024 KiB (2 entries).
+            const std::vector<int32_t> p_deep = text(9962, 4200);
+            check(c.kept.resume(p_deep) == 0, "fix2a cuda: cold p_deep");
+            c.kept.split_mark_at(1020);
+            c.e.eval(p_deep.data(), 1020);
+            c.kept.read(p_deep.data(), 1020);
+            c.kept.before(1020, false);
+            check(c.kept.pin_auto_prefix(1020) == Restored::ok, "fix2a cuda: pinned id1 at 1020");
+            const uint64_t id1 = c.e.kv_cow_bound_id();
+            check(id1 != 0 && c.kept.auto_prefix_count() == 2, "fix2a cuda: 2 auto_prefixes_ at full budget");
+
+            // Extend to 4096 with checkpoint at 4096; refuse host fallback so ONLY pin_auto_prefix_cow2 runs.
+            c.kept.split_mark_at(4096);
+            c.e.eval(p_deep.data() + 1020, 4096 - 1020);
+            c.kept.read(p_deep.data() + 1020, 4096 - 1020);
+            c.kept.before(4096, false);
+            c.e.eval(p_deep.data() + 4096, 104);
+            c.kept.read(p_deep.data() + 4096, 104);
+            c.kept.prompt_was(4200);
+
+            refuse_host_admit = true;
+            const int calls_before = st.keep_live_calls;
+            check(c.kept.pin_auto_prefix(4096) == Restored::memory,
+                  "fix2a cuda: deeper pin declines cow2 promote cleanly and hits host admit refusal");
+            check(st.keep_live_calls == calls_before && c.kept.auto_prefix_count() == 2 &&
+                      c.e.kv_cow_bound_id() == id1,
+                  "fix2a cuda: zero keep_live calls and zero auto_prefixes_ evicted");
+            check(c.kept.capture_cur_kv_cow_keep_live(4096) == 0 && st.keep_live_calls == calls_before,
+                  "fix2a cuda: capture_cur_kv_cow_keep_live also gated on supports_kv_cow_promote()");
+        }
+        check(st.slabs.empty(), "fix2a cuda: 0 leaked slabs");
+    }
+
+    // Fix 2B: Metal-like kv_cow_capture_bytes(at) tight promoted estimate avoids host fallback & over-eviction.
+    {
+        FixState st;
+        {
+            CacheOptions o = options(64, 4);
+            o.park_min = 64;
+            o.every = 0;
+            o.checkpoints = 8;
+            o.auto_prefix_mib = 1;  // 1 MiB budget
+            o.auto_prefix_min = 256;
+            o.auto_prefix_slots = 4;
+            ChatT<FixFake> c(o);
+            c.e.st = &st;
+            c.e.promote_on = true;
+            c.e.override_slab_bytes = size_t(400) << 10;                  // 400 KiB actual slab
+            c.e.override_unbounded_capture_bytes = size_t(2) << 20;       // 2 MiB (> 1 MiB budget if unbounded!)
+            c.e.override_at_capture_bytes = size_t(400) << 10;            // 400 KiB exact when `at` is passed
+
+            // Pin unrelated prefix P_other (400 KiB)
+            const std::vector<int32_t> p_other = text(9970, 512) + text(9971, 64);
+            check(c.kept.resume(p_other) == 0, "fix2b metal: cold P_other");
+            c.kept.split_mark_at(512);
+            c.e.eval(p_other.data(), 512);
+            c.kept.read(p_other.data(), 512);
+            c.kept.before(512, false);
+            c.e.eval(p_other.data() + 512, 64);
+            c.kept.read(p_other.data() + 512, 64);
+            c.kept.prompt_was(576);
+            check(c.kept.pin_auto_prefix(512) == Restored::ok, "fix2b metal: pinned P_other (400 KiB)");
+
+            // Bind id1 at 1020 on cur() (NOT in auto_prefixes_), extend to 4096, promote via pin_auto_prefix(4096).
+            // 400 KiB (P_other) + 400 KiB (promoted id2) = 800 KiB <= 1 MiB budget!
+            const std::vector<int32_t> p_deep = text(9972, 4200);
+            check(c.kept.resume(p_deep) == 0, "fix2b metal: cold p_deep");
+            c.e.eval(p_deep.data(), 1020);
+            c.kept.read(p_deep.data(), 1020);
+            const uint64_t id1 = c.kept.capture_cur_kv_cow_keep_live(1020);
+            check(id1 != 0, "fix2b metal: bound id1 at 1020");
+
+            c.kept.split_mark_at(4096);
+            c.e.eval(p_deep.data() + 1020, 4096 - 1020);
+            c.kept.read(p_deep.data() + 1020, 4096 - 1020);
+            c.kept.before(4096, false);
+            c.e.eval(p_deep.data() + 4096, 104);
+            c.kept.read(p_deep.data() + 4096, 104);
+            c.kept.prompt_was(4200);
+
+            st.save_ranges.clear();
+            st.last_capture_bytes_at = -999;
+            check(c.kept.pin_auto_prefix(4096) == Restored::ok,
+                  "fix2b metal: pin_auto_prefix(4096) succeeded using tight kv_cow_capture_bytes(4096)");
+            const uint64_t id2 = c.e.kv_cow_bound_id();
+            check(st.last_capture_bytes_at == 4096, "fix2b metal: passed at=4096 to kv_cow_capture_bytes(at)");
+            check(id2 != 0 && id2 != id1 && st.save_ranges.empty(),
+                  "fix2b metal: promoted to id2 with 0 host save_rows fallback");
+            check(c.kept.auto_prefix_count() == 2 && st.slabs.count(id1) == 0,
+                  "fix2b metal: P_other preserved (no over-eviction) and old id1 released");
+        }
+        check(st.slabs.empty(), "fix2b metal: 0 leaked slabs");
+    }
+}
+
 int main() {
     spill();
     spill_read_pin_releases_heap();
@@ -21936,6 +23032,9 @@ int main() {
     cached_logits_exact_resume_cases();
     drop_of_tight_tail_pair_cases();
     proactive_turn_precommit_cases();
+    split_mark_and_capture_cur_kv_cow_keep_live_test();
+    kv_cow_radix_align_and_promotion_test();
+    kv_cow_review_fixes_test();
     std::printf("conversations_test: %d checks passed\n", checks);
     return 0;
 }

@@ -1895,6 +1895,20 @@ void metal_qsa_decode_shared_pfx_set_override(int v) noexcept;
 bool metal_qsa_nvfp4_fast_enabled() noexcept;
 void metal_qsa_nvfp4_fast_set_override(int v) noexcept;
 
+/// Opt-in Apple9 (Metal 3 SIMT) 0-TGSM 0-barrier 2-segment KV CoW QSA decode attend toggle
+/// (STRATA_METAL_QSA_A9_COW_FAST: 0 = off [default], 1 = on).
+bool metal_qsa_a9_cow_fast_enabled() noexcept;
+void metal_qsa_a9_cow_fast_set_override(int v) noexcept;
+
+/// Opt-in gated single-sequence 2-segment CoW NVFP4-G16 QSA attend (supports out_f32, out_xh, q8_out,
+/// q8_out+out_f32, out_xh+out_f32). Returns true iff launched; false to fall back safely to existing paths.
+bool q4_qsa_a10_attend_nvfp4_cow_try(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
+                                     const QsaKv2Seg* pfx, const int32_t* sel_ids, int sel_cap,
+                                     const int32_t* sel_count, const float* qg, void* out_xh,
+                                     float* out_f32, void* q8_out, float* part_buf, size_t part_floats,
+                                     int dim, int n_head, int n_kv, int rows, float scale, int ring,
+                                     void* stream);
+
 /// Cross-chip parallel decode QSA top-K toggle
 /// (STRATA_METAL_QSA_TOPK_DECODE_PAR: 0 = off, 1 = on, unset = autotune && (apple9-m4-16g || apple9-m3-24g || apple10-64g+)).
 bool q4_metal_qsa_topk_decode_par_enabled() noexcept;

@@ -277,14 +277,24 @@ void eval_chunked(Engine& e, const std::vector<int32_t>& toks, bool want_last_lo
 }
 
 int spawn_self_with_env(const char* exe, const std::vector<std::string>& args,
-                        const char* cow_val) {
+                        const char* cow_val,
+                        const std::vector<std::pair<std::string, std::string>>& extra_env = {}) {
     std::vector<std::string> env_strs;
     for (char** p = environ; p && *p; ++p) {
         std::string s(*p);
         if (s.rfind("STRATA_METAL_KV_COW=", 0) == 0) continue;
+        bool override_key = false;
+        for (const auto& kv : extra_env) {
+            if (s.rfind(kv.first + "=", 0) == 0) {
+                override_key = true;
+                break;
+            }
+        }
+        if (override_key) continue;
         env_strs.push_back(std::move(s));
     }
     if (cow_val != nullptr) env_strs.push_back(std::string("STRATA_METAL_KV_COW=") + cow_val);
+    for (const auto& kv : extra_env) env_strs.push_back(kv.first + "=" + kv.second);
     std::vector<char*> envp;
     envp.reserve(env_strs.size() + 1);
     for (auto& s : env_strs) envp.push_back(s.data());
@@ -308,6 +318,7 @@ int spawn_self_with_env(const char* exe, const std::vector<std::string>& args,
 
 struct ParityRunResult {
     size_t copy_vram_delta = 0;
+    size_t sfx_step_vram_delta = 0;
     std::vector<float> logits;
     std::vector<int32_t> picks;
 };
@@ -315,8 +326,9 @@ struct ParityRunResult {
 void write_result_file(const std::string& path, const ParityRunResult& r) {
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     require_fatal(out.good(), "failed to open result file for write: " + path);
-    const uint64_t meta[3] = {
+    const uint64_t meta[4] = {
         (uint64_t) r.copy_vram_delta,
+        (uint64_t) r.sfx_step_vram_delta,
         (uint64_t) r.logits.size(),
         (uint64_t) r.picks.size(),
     };
@@ -331,13 +343,14 @@ void write_result_file(const std::string& path, const ParityRunResult& r) {
 ParityRunResult read_result_file(const std::string& path) {
     std::ifstream in(path, std::ios::binary);
     require_fatal(in.good(), "failed to open result file for read: " + path);
-    uint64_t meta[3] = {};
+    uint64_t meta[4] = {};
     in.read(reinterpret_cast<char*>(meta), sizeof(meta));
     require_fatal(in.good(), "failed to read result header: " + path);
     ParityRunResult r;
     r.copy_vram_delta = (size_t) meta[0];
-    r.logits.resize((size_t) meta[1]);
-    r.picks.resize((size_t) meta[2]);
+    r.sfx_step_vram_delta = (size_t) meta[1];
+    r.logits.resize((size_t) meta[2]);
+    r.picks.resize((size_t) meta[3]);
     if (!r.logits.empty())
         in.read(reinterpret_cast<char*>(r.logits.data()), (std::streamsize) (r.logits.size() * sizeof(float)));
     if (!r.picks.empty())
@@ -419,6 +432,7 @@ ParityRunResult run_suite1_workload(const std::string& model_path, int max_ctx, 
     }
 
     // 4-way concurrent divergent steps.
+    const size_t metal_before_steps = gpu::metal::current_allocated_bytes();
     const int seqs[4] = {0, 1, 2, 3};
     int32_t cur_toks[4] = {
         (next0 + 1) % 250 + 1,
@@ -468,6 +482,9 @@ ParityRunResult run_suite1_workload(const std::string& model_path, int max_ctx, 
             }
         }
     }
+    const size_t metal_after_steps = gpu::metal::current_allocated_bytes();
+    res.sfx_step_vram_delta =
+        metal_after_steps > metal_before_steps ? (metal_after_steps - metal_before_steps) : 0;
 
     // Solo draft() + window() + keep() on seq 1 (validates blk.3 MTP dense NVFP4 CoW).
     if (draft) {
@@ -550,6 +567,171 @@ void run_suite1(const char* exe, const std::string& f256, const std::string& f64
                     std::string("Suite 1.") + std::to_string(ci + 1) + " COW=1 must save KV VRAM vs COW=0");
         }
     }
+
+    // Suite 1.6: prefill=256, max_ctx=512 with BOTH STRATA_METAL_QSA_NVFP4_FAST=1 and STRATA_METAL_QSA_A9_COW_FAST=1
+    // must achieve 0-ULP exact parity between COW=1 and COW=0.
+    {
+        std::printf("[Suite 1.6] HD=256 prefill=256 max_ctx=512 NVFP4_FAST=1 + A9_COW_FAST=1 (0-ULP parity)...\n");
+        TempFile f_on("/tmp/strata_nv4_cow_s1_a9_on_" + pid + ".bin");
+        TempFile f_off("/tmp/strata_nv4_cow_s1_a9_off_" + pid + ".bin");
+        const std::vector<std::string> base_args = {
+            "--child-suite1", f256, "", "512", "256", "1", "1", "1", "0", "0",
+        };
+        auto args_on = base_args;  args_on[2] = f_on.path;
+        auto args_off = base_args; args_off[2] = f_off.path;
+        const std::vector<std::pair<std::string, std::string>> fast_env = {
+            {"STRATA_METAL_QSA_A10_FAST", "0"},
+            {"STRATA_METAL_QSA_NVFP4_FAST", "1"},
+            {"STRATA_METAL_QSA_A9_COW_FAST", "1"},
+            {"STRATA_METAL_KV_COW_SFX_GROW", "0"},
+        };
+        const int rc_on = spawn_self_with_env(exe, args_on, "1", fast_env);
+        const int rc_off = spawn_self_with_env(exe, args_off, "0", fast_env);
+        require(rc_on == 0, "Suite 1.6 NVFP4_FAST+A9_COW_FAST COW=1 child failed");
+        require(rc_off == 0, "Suite 1.6 NVFP4_FAST+A9_COW_FAST COW=0 child failed");
+        if (rc_on == 0 && rc_off == 0) {
+            const ParityRunResult r_on = read_result_file(f_on.path);
+            const ParityRunResult r_off = read_result_file(f_off.path);
+            require(r_on.picks == r_off.picks, "Suite 1.6 greedy picks mismatch");
+            const bool exact_0ulp = (r_on.logits.size() == r_off.logits.size()) &&
+                                    (std::memcmp(r_on.logits.data(), r_off.logits.data(),
+                                                 r_on.logits.size() * sizeof(float)) == 0);
+            require(exact_0ulp, "Suite 1.6 NVFP4_FAST=1 + A9_COW_FAST=1 logits must match 0-ULP vs COW=0");
+        }
+    }
+
+    // Suite 1.7: STRATA_METAL_KV_COW_SFX_GROW=1024 with NVFP4_FAST=1 + A9_COW_FAST=1 must match 0-ULP
+    // and allocate strictly smaller KV suffix VRAM delta than SFX_GROW=0 (prefill=256, max_ctx=8192).
+    {
+        std::printf("[Suite 1.7] HD=256 prefill=256 max_ctx=8192 A9_COW_FAST=1 + KV_COW_SFX_GROW=1024 (0-ULP + VRAM)...\n");
+        TempFile f_grow1k("/tmp/strata_nv4_cow_s1_sfx1k_" + pid + ".bin");
+        TempFile f_grow0("/tmp/strata_nv4_cow_s1_sfx0_" + pid + ".bin");
+        const std::vector<std::string> base_args = {
+            "--child-suite1", f256, "", "8192", "256", "1", "1", "1", "0", "0",
+        };
+        auto args_1k = base_args; args_1k[2] = f_grow1k.path;
+        auto args_0 = base_args;  args_0[2] = f_grow0.path;
+        const std::vector<std::pair<std::string, std::string>> env_1k = {
+            {"STRATA_METAL_QSA_A10_FAST", "0"},
+            {"STRATA_METAL_QSA_NVFP4_FAST", "1"},
+            {"STRATA_METAL_QSA_A9_COW_FAST", "1"},
+            {"STRATA_METAL_KV_COW_SFX_GROW", "1024"},
+        };
+        const std::vector<std::pair<std::string, std::string>> env_0 = {
+            {"STRATA_METAL_QSA_A10_FAST", "0"},
+            {"STRATA_METAL_QSA_NVFP4_FAST", "1"},
+            {"STRATA_METAL_QSA_A9_COW_FAST", "1"},
+            {"STRATA_METAL_KV_COW_SFX_GROW", "0"},
+        };
+        const int rc_1k = spawn_self_with_env(exe, args_1k, "1", env_1k);
+        const int rc_0 = spawn_self_with_env(exe, args_0, "1", env_0);
+        require(rc_1k == 0, "Suite 1.7 KV_COW_SFX_GROW=1024 child failed");
+        require(rc_0 == 0, "Suite 1.7 KV_COW_SFX_GROW=0 child failed");
+        if (rc_1k == 0 && rc_0 == 0) {
+            const ParityRunResult r_1k = read_result_file(f_grow1k.path);
+            const ParityRunResult r_0 = read_result_file(f_grow0.path);
+            require(r_1k.picks == r_0.picks, "Suite 1.7 greedy picks mismatch");
+            const bool exact_0ulp = (r_1k.logits.size() == r_0.logits.size()) &&
+                                    (std::memcmp(r_1k.logits.data(), r_0.logits.data(),
+                                                 r_1k.logits.size() * sizeof(float)) == 0);
+            require(exact_0ulp, "Suite 1.7 KV_COW_SFX_GROW=1024 logits must match 0-ULP vs SFX_GROW=0");
+            std::printf("  post-capture suffix growth Metal VRAM delta: SFX_GROW=1024 %zu B vs SFX_GROW=0 %zu B\n",
+                        r_1k.sfx_step_vram_delta, r_0.sfx_step_vram_delta);
+            require(r_1k.sfx_step_vram_delta < r_0.sfx_step_vram_delta,
+                    "Suite 1.7 KV_COW_SFX_GROW=1024 must yield strictly smaller KV suffix VRAM delta than SFX_GROW=0");
+        }
+    }
+
+    // Suite 1.8: Hierarchical KV CoW promotion (128 -> 256) via capture_kv_cow_prefix_keep_live()
+    // under NVFP4_FAST=1 + A9_COW_FAST=1 + KV_COW_SFX_GROW=1024 must achieve 0-ULP bit-exact parity
+    // vs non-CoW baseline across +16 greedy decode tokens and cleanly release both slabs.
+    {
+        std::printf("[Suite 1.8] HD=256 hierarchical keep_live promotion 128->256 + 16 greedy tokens (0-ULP parity)...\n");
+        TempFile f_on("/tmp/strata_nv4_cow_s1_promo_on_" + pid + ".bin");
+        TempFile f_off("/tmp/strata_nv4_cow_s1_promo_off_" + pid + ".bin");
+        const std::vector<std::pair<std::string, std::string>> promo_env = {
+            {"STRATA_METAL_QSA_A10_FAST", "0"},
+            {"STRATA_METAL_QSA_NVFP4_FAST", "1"},
+            {"STRATA_METAL_QSA_A9_COW_FAST", "1"},
+            {"STRATA_METAL_KV_COW_SFX_GROW", "1024"},
+        };
+        const int rc_on = spawn_self_with_env(exe, {"--child-suite1-promote", f256, f_on.path}, "1", promo_env);
+        const int rc_off = spawn_self_with_env(exe, {"--child-suite1-promote", f256, f_off.path}, "0", promo_env);
+        require(rc_on == 0, "Suite 1.8 hierarchical promotion COW=1 child failed");
+        require(rc_off == 0, "Suite 1.8 hierarchical promotion COW=0 child failed");
+        if (rc_on == 0 && rc_off == 0) {
+            const ParityRunResult r_on = read_result_file(f_on.path);
+            const ParityRunResult r_off = read_result_file(f_off.path);
+            require(r_on.picks.size() == 18 && r_on.picks == r_off.picks,
+                    "Suite 1.8 hierarchical promotion greedy picks mismatch");
+            const bool exact_0ulp = (r_on.logits.size() == r_off.logits.size()) &&
+                                    (std::memcmp(r_on.logits.data(), r_off.logits.data(),
+                                                 r_on.logits.size() * sizeof(float)) == 0);
+            require(exact_0ulp, "Suite 1.8 hierarchical promotion logits must match 0-ULP vs COW=0");
+        }
+    }
+}
+
+ParityRunResult run_suite1_promote_workload(const std::string& model_path) {
+    ParityRunResult res;
+    Options o = make_qwen4_opts(model_path, /*max_ctx=*/2048, /*batch=*/2,
+                                /*graphs=*/true, /*draft=*/true, /*batch_mtp=*/false);
+    auto eng = Engine::open(o);
+    const int V = eng->n_vocab();
+    const bool cow_on = eng->supports_kv_cow_prefix();
+
+    eng->bind(0);
+    auto p1 = make_tokens(128, 13);
+    eval_chunked(*eng, p1, /*want_last_logits=*/true);
+    res.logits.insert(res.logits.end(), eng->logits(), eng->logits() + V);
+    int32_t tok = most_likely(eng->logits(), V);
+    res.picks.push_back(tok);
+
+    uint64_t sid1 = 0, sid2 = 0;
+    if (cow_on) {
+        sid1 = eng->capture_kv_cow_prefix_keep_live(128);
+        require(sid1 != 0 && eng->kv_cow_bound_id() == sid1 && eng->kv_cow_bound_len() == 128 &&
+                    eng->pos() == 128 && eng->has_kv_cow_prefix(sid1),
+                "Suite 1.8: initial capture_kv_cow_prefix_keep_live(128) must succeed");
+    }
+
+    auto p2 = make_tokens(128, 79);
+    eval_chunked(*eng, p2, /*want_last_logits=*/true);
+    res.logits.insert(res.logits.end(), eng->logits(), eng->logits() + V);
+    tok = most_likely(eng->logits(), V);
+    res.picks.push_back(tok);
+
+    if (cow_on) {
+        sid2 = eng->capture_kv_cow_prefix_keep_live(256);
+        require(sid2 != 0 && sid2 != sid1 && eng->kv_cow_bound_id() == sid2 && eng->kv_cow_bound_len() == 256 &&
+                    eng->pos() == 256 && eng->has_kv_cow_prefix(sid2),
+                "Suite 1.8: hierarchical promotion capture_kv_cow_prefix_keep_live(256) must succeed");
+        require(eng->capture_kv_cow_prefix_keep_live(256) == 0 &&
+                    eng->capture_kv_cow_prefix_keep_live(128) == 0,
+                "Suite 1.8: at <= kv_cow_bound_len must fail closed");
+        // Release sid1 immediately to prove subsequent decode reads strictly from promoted sid2 + suffix.
+        eng->release_kv_cow_prefix(sid1);
+        require(!eng->has_kv_cow_prefix(sid1) &&
+                    eng->kv_cow_total_prefix_bytes() == eng->kv_cow_prefix_bytes(sid2),
+                "Suite 1.8: releasing sid1 after promotion must free sid1 cleanly");
+    }
+
+    for (int step = 0; step < 16; ++step) {
+        eng->eval(&tok, 1, /*want_logits=*/true);
+        res.logits.insert(res.logits.end(), eng->logits(), eng->logits() + V);
+        tok = most_likely(eng->logits(), V);
+        res.picks.push_back(tok);
+    }
+
+    if (cow_on) {
+        eng->release_kv_cow_prefix(sid2);
+        eng->reset();
+        eng->release_kv();
+        require(eng->kv_cow_total_prefix_bytes() == 0 && !eng->has_kv_cow_prefix(sid1) &&
+                    !eng->has_kv_cow_prefix(sid2) && eng->kv_cow_bound_id() == 0,
+                "Suite 1.8: clean teardown must release both slabs with 0 leaked bytes");
+    }
+    return res;
 }
 
 void run_suite2_child(const std::string& model_path) {
@@ -751,6 +933,12 @@ int main(int argc, char** argv) {
                 std::atoi(argv[6]) != 0, std::atoi(argv[7]) != 0,
                 std::atoi(argv[8]) != 0, std::atoi(argv[9]) != 0,
                 std::atoi(argv[10]));
+            write_result_file(argv[3], r);
+            return g_failures == 0 ? 0 : 1;
+        }
+        if (argc >= 2 && std::strcmp(argv[1], "--child-suite1-promote") == 0) {
+            require_fatal(argc == 4, "bad --child-suite1-promote args");
+            const ParityRunResult r = run_suite1_promote_workload(argv[2]);
             write_result_file(argv[3], r);
             return g_failures == 0 ? 0 : 1;
         }

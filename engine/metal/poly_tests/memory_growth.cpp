@@ -6600,6 +6600,332 @@ int main() {
                                     cow_rel.test_kv_cow_pfx_ptr(0) == nullptr,
                                 "11c: releasing final seq ref must free PfxSlab bytes completely");
                     }
+
+                    // 11d. STRATA_METAL_KV_COW_SFX_GROW parser edge cases + 1024 -> 2048 -> 4096 suffix growth
+                    //      + keep_live + trim_card_kv + rollback to 0.
+                    {
+                        using strata::poly::Engine;
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env(nullptr) == 0, "11d: null -> 0");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env("") == 0, "11d: empty -> 0");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env("  \t\r\n ") == 0, "11d: whitespace -> 0");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env("0") == 0, "11d: 0 -> 0");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env(" 000 ") == 0, "11d: 000 -> 0");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env("off") == 0, "11d: off -> 0");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env(" FALSE ") == 0, "11d: FALSE -> 0");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env("No") == 0, "11d: No -> 0");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env("1") == 1024, "11d: 1 -> 1024");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env(" on ") == 1024, "11d: on -> 1024");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env("\tTRUE\n") == 1024, "11d: TRUE -> 1024");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env("yes") == 1024, "11d: yes -> 1024");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env("2") == 256, "11d: 2 clamps to 256");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env("255") == 256, "11d: 255 clamps to 256");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env("256") == 256, "11d: 256 -> 256");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env("257") == 320, "11d: 257 rounds up to 320");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env("1000") == 1024, "11d: 1000 rounds up to 1024");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env(" 1024\t") == 1024, "11d: 1024 -> 1024");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env("2048") == 2048, "11d: 2048 -> 2048");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env("4095") == 4096, "11d: 4095 -> 4096");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env("4096") == 4096, "11d: 4096 -> 4096");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env("8192") == 4096, "11d: 8192 clamps to 4096");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env("-256") == 0, "11d: negative -> 0");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env("+1024") == 0, "11d: plus sign -> 0");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env("1024x") == 0, "11d: trailing junk -> 0");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env("1024 512") == 0, "11d: embedded space -> 0");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env("1024.5") == 0, "11d: float -> 0");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env("bogus") == 0, "11d: bogus -> 0");
+                        require(Engine::parse_metal_kv_cow_sfx_grow_env("9999999999999999999999999999") == 0,
+                                "11d: overflow -> 0");
+
+                        struct SfxGrowGuard {
+                            ~SfxGrowGuard() { Engine::set_metal_kv_cow_sfx_grow_for_test(-1); }
+                        } sfx_grow_guard;
+
+                        if (!std::getenv("STRATA_METAL_KV_COW_SFX_GROW")) {
+                            Engine::set_metal_kv_cow_sfx_grow_for_test(-1);
+                            require(Engine::metal_kv_cow_sfx_grow_step() == 0,
+                                    "11d: default env step must be 0 (OFF)");
+                        }
+                        Engine::set_metal_kv_cow_sfx_grow_for_test(300);
+                        require(Engine::metal_kv_cow_sfx_grow_step() == 320,
+                                "11d: override 300 must round up to 320");
+                        Engine::set_metal_kv_cow_sfx_grow_for_test(1024);
+                        require(Engine::metal_kv_cow_sfx_grow_step() == 1024,
+                                "11d: override 1024 must return 1024");
+
+                        // 1) Suffix growth across 1024 -> 2048 -> 4096 rows preserving live suffix bytes.
+                        {
+                            MemoryEngine cow_sfx(/*balanced=*/true, /*whole=*/false,
+                                                 /*key_row_bytes=*/64, /*val_row_bytes=*/16,
+                                                 /*with_draft=*/false, /*with_kv_cow=*/true);
+                            cow_sfx.grow(64);
+                            cow_sfx.set_position(64);
+                            const uint64_t sid = cow_sfx.capture_kv_cow_prefix(64, 64, nullptr);
+                            require(sid != 0 && cow_sfx.covered() == 64 && cow_sfx.test_buf_cap(0) == 0,
+                                    "11d: capture_kv_cow_prefix must leave empty suffix at 64");
+
+                            // 1 suffix token -> allocates 1024 rows (instead of 4096).
+                            cow_sfx.grow(65);
+                            require(cow_sfx.covered() == 64 + 1024 &&
+                                        cow_sfx.test_buf_cap(0) == 1024 * 64 &&
+                                        cow_sfx.test_buf_cap(1) == (1024 / 4) * 16,
+                                    "11d: initial CoW suffix growth must allocate 1024 rows");
+
+                            // Projected growth check at boundary pos = 64 + 1023.
+                            cow_sfx.set_position(64 + 1023);
+                            const int seq0[1] = {0};
+                            const int32_t no_guess[1] = {-1};
+                            const int32_t one_guess[1] = {7};
+                            require(cow_sfx.test_projected_step_kv_bytes(seq0, 1, no_guess) == 0,
+                                    "11d: end == 64+1024 must project 0 bytes");
+                            require(cow_sfx.test_projected_step_kv_bytes(seq0, 1, one_guess) == 2048 * 64,
+                                    "11d: crossing 1024 must project 2048-row sequential peak");
+
+                            // Paint all 1024 rows, then grow past 1024 -> 2048 rows.
+                            auto* sfx_p1 = static_cast<uint8_t*>(g::host_view(cow_sfx.test_buf_ptr(0)));
+                            require(sfx_p1 != nullptr, "11d: 1024-row suffix host_view");
+                            for (size_t r = 0; r < 1024; ++r) {
+                                std::memset(sfx_p1 + r * 64, int((r * 7 + 11) & 0xFF), 64);
+                            }
+                            cow_sfx.grow(64 + 1025);
+                            require(cow_sfx.covered() == 64 + 2048 &&
+                                        cow_sfx.test_buf_cap(0) == 2048 * 64 &&
+                                        cow_sfx.test_buf_cap(1) == (2048 / 4) * 16,
+                                    "11d: second CoW suffix growth must step 1024 -> 2048 rows");
+                            auto* sfx_p2 = static_cast<uint8_t*>(g::host_view(cow_sfx.test_buf_ptr(0)));
+                            require(sfx_p2 != nullptr, "11d: 2048-row suffix host_view");
+                            for (size_t r = 0; r < 1024; ++r) {
+                                const uint8_t want = uint8_t((r * 7 + 11) & 0xFF);
+                                for (size_t b = 0; b < 64; ++b) {
+                                    require(sfx_p2[r * 64 + b] == want,
+                                            "11d: 1024 -> 2048 growth must preserve suffix rows byte-for-byte");
+                                }
+                            }
+
+                            // Grow to 3500 suffix rows (3500 + ahead 256 -> 4096 rows).
+                            cow_sfx.grow(64 + 3500);
+                            require(cow_sfx.covered() == 64 + 4096 &&
+                                        cow_sfx.test_buf_cap(0) == 4096 * 64 &&
+                                        cow_sfx.test_buf_cap(1) == (4096 / 4) * 16,
+                                    "11d: third CoW suffix growth must step to 4096 rows");
+                            cow_sfx.release_kv_cow_prefix(sid);
+                        }
+
+                        // 2) capture_kv_cow_prefix_keep_live(64) with 36 live suffix rows allocates 1024 rows.
+                        {
+                            MemoryEngine cow_live(/*balanced=*/true, /*whole=*/false,
+                                                  /*key_row_bytes=*/64, /*val_row_bytes=*/16,
+                                                  /*with_draft=*/false, /*with_kv_cow=*/true);
+                            cow_live.grow(100);
+                            cow_live.set_position(100);
+                            auto* k_all = static_cast<uint8_t*>(g::host_view(cow_live.test_buf_ptr(0)));
+                            require(k_all != nullptr, "11d: keep_live host_view");
+                            for (size_t r = 64; r < 100; ++r) {
+                                std::memset(k_all + r * 64, int((r * 13 + 3) & 0xFF), 64);
+                            }
+                            const uint64_t sid = cow_live.capture_kv_cow_prefix_keep_live(64);
+                            require(sid != 0 && cow_live.kv_cow_bound_id() == sid &&
+                                        cow_live.kv_cow_bound_len() == 64 &&
+                                        cow_live.covered() == 64 + 1024 &&
+                                        cow_live.test_buf_cap(0) == 1024 * 64 &&
+                                        cow_live.test_buf_cap(1) == (1024 / 4) * 16,
+                                    "11d: capture_kv_cow_prefix_keep_live must size live suffix to 1024 rows");
+                            auto* sfx_live = static_cast<uint8_t*>(g::host_view(cow_live.test_buf_ptr(0)));
+                            require(sfx_live != nullptr, "11d: keep_live suffix host_view");
+                            for (size_t r = 0; r < 36; ++r) {
+                                const uint8_t want = uint8_t(((64 + r) * 13 + 3) & 0xFF);
+                                for (size_t b = 0; b < 64; ++b) {
+                                    require(sfx_live[r * 64 + b] == want,
+                                            "11d: keep_live must copy live suffix rows byte-for-byte");
+                                }
+                            }
+                            cow_live.release_kv_cow_prefix(sid);
+                        }
+
+                        // 3) trim_card_kv() shrinks oversized suffix down to 1024 rows under SFX_GROW=1024.
+                        {
+                            MemoryEngine cow_trim1k(/*balanced=*/true, /*whole=*/false,
+                                                    /*key_row_bytes=*/16384, /*val_row_bytes=*/16,
+                                                    /*with_draft=*/false, /*with_kv_cow=*/true);
+                            cow_trim1k.grow(64);
+                            cow_trim1k.set_position(64);
+                            const uint64_t sid = cow_trim1k.capture_kv_cow_prefix(64, 64, nullptr);
+                            require(sid != 0, "11d: trim1k capture");
+                            cow_trim1k.grow(64 + 3500);  // -> 4096 suffix rows (64 MiB)
+                            require(cow_trim1k.covered() == 64 + 4096, "11d: trim1k grew to 4096 suffix rows");
+                            require(cow_trim1k.test_trim_card_kv(64 + 16) == 0,
+                                    "11d: trim1k turn 1 hysteresis must keep 4096 rows");
+                            const size_t freed = cow_trim1k.test_trim_card_kv(64 + 16);
+                            require(freed >= (size_t(48) << 20) && cow_trim1k.covered() == 64 + 1024 &&
+                                        cow_trim1k.test_buf_cap(0) == 1024 * 16384,
+                                    "11d: trim1k turn 2 must shrink CoW suffix 4096 -> 1024 rows");
+                            cow_trim1k.release_kv_cow_prefix(sid);
+                        }
+
+                        // 4) Rollback to 0 restores exact baseline kKvGrow=4096 suffix allocation.
+                        Engine::set_metal_kv_cow_sfx_grow_for_test(0);
+                        require(Engine::metal_kv_cow_sfx_grow_step() == 0, "11d: rollback override 0");
+                        {
+                            MemoryEngine cow_rb(/*balanced=*/true, /*whole=*/false,
+                                                /*key_row_bytes=*/64, /*val_row_bytes=*/16,
+                                                /*with_draft=*/false, /*with_kv_cow=*/true);
+                            cow_rb.grow(64);
+                            cow_rb.set_position(64);
+                            const uint64_t sid = cow_rb.capture_kv_cow_prefix(64, 64, nullptr);
+                            require(sid != 0, "11d: rollback capture");
+                            cow_rb.grow(65);
+                            require(cow_rb.covered() == 64 + 4096 &&
+                                        cow_rb.test_buf_cap(0) == 4096 * 64 &&
+                                        cow_rb.test_buf_cap(1) == (4096 / 4) * 16,
+                                    "11d: rollback to 0 must restore baseline 4096-row suffix allocation");
+                            cow_rb.release_kv_cow_prefix(sid);
+                        }
+                    }
+
+                    // 11e. Hierarchical promotion in capture_kv_cow_prefix_keep_live(at > kv_cow_pfx_len_):
+                    //      capture at 64 -> grow & paint suffix [64, 160) -> rollback check -> promote to 128 ->
+                    //      verify merged prefix bytes [0, 64) + [64, 128), preserved live suffix [128, 160),
+                    //      fail-closed for at <= 128, and zero leaked slab bytes across SFX_GROW=0 and 1024.
+                    {
+                        using strata::poly::Engine;
+                        struct SfxGrowGuard11e {
+                            ~SfxGrowGuard11e() { Engine::set_metal_kv_cow_sfx_grow_for_test(-1); }
+                        } sfx_grow_guard;
+
+                        for (const int64_t sfx_step : {int64_t(0), int64_t(1024)}) {
+                            Engine::set_metal_kv_cow_sfx_grow_for_test(sfx_step);
+                            const int64_t want_sfx_rows = (sfx_step == 1024) ? 1024 : 4096;
+
+                            MemoryEngine cow_prom(/*balanced=*/true, /*whole=*/false,
+                                                  /*key_row_bytes=*/64, /*val_row_bytes=*/16,
+                                                  /*with_draft=*/false, /*with_kv_cow=*/true);
+                            cow_prom.grow(64);
+                            cow_prom.set_position(64);
+                            auto* k0 = static_cast<uint8_t*>(g::host_view(cow_prom.test_buf_ptr(0)));
+                            auto* v0 = static_cast<uint8_t*>(g::host_view(cow_prom.test_buf_ptr(1)));
+                            require(k0 != nullptr && v0 != nullptr, "11e: initial buffer host_views");
+                            for (size_t r = 0; r < 64; ++r) {
+                                std::memset(k0 + r * 64, int((r * 5 + 7) & 0xFF), 64);
+                            }
+                            for (size_t blk = 0; blk < 16; ++blk) {
+                                std::memset(v0 + blk * 16, int((blk * 11 + 3) & 0xFF), 16);
+                            }
+
+                            const uint64_t sid1 = cow_prom.capture_kv_cow_prefix_keep_live(64);
+                            require(sid1 != 0 && cow_prom.kv_cow_bound_id() == sid1 &&
+                                        cow_prom.kv_cow_bound_len() == 64 && cow_prom.has_kv_cow_prefix(sid1),
+                                    "11e: initial keep_live capture at 64");
+                            const size_t sid1_bytes = cow_prom.kv_cow_prefix_bytes(sid1);
+                            require(sid1_bytes > 0 && cow_prom.kv_cow_total_prefix_bytes() == sid1_bytes,
+                                    "11e: sid1 live bytes tracked");
+
+                            cow_prom.grow(160);
+                            cow_prom.set_position(160);
+                            const size_t want_sid2_bytes = size_t(128) * 64 + size_t(128 / 4) * 16;
+                            require(cow_prom.supports_kv_cow_promote(),
+                                    "11e: Metal KV CoW engine must report supports_kv_cow_promote() == true");
+                            require(cow_prom.kv_cow_capture_bytes() ==
+                                        sid1_bytes + cow_prom.test_buf_cap(0) + cow_prom.test_buf_cap(1),
+                                    "11e: kv_cow_capture_bytes(-1) must include bound prefix bytes + suffix capacity");
+                            require(cow_prom.kv_cow_capture_bytes(128) == want_sid2_bytes,
+                                    "11e: kv_cow_capture_bytes(128) must equal exact promoted prefix bytes");
+
+                            // Paint suffix [64, 160) (96 rows of key, 24 blocks of value).
+                            auto* sfx_k = static_cast<uint8_t*>(g::host_view(cow_prom.test_buf_ptr(0)));
+                            auto* sfx_v = static_cast<uint8_t*>(g::host_view(cow_prom.test_buf_ptr(1)));
+                            require(sfx_k != nullptr && sfx_v != nullptr, "11e: suffix host_views");
+                            for (size_t r = 0; r < 96; ++r) {
+                                std::memset(sfx_k + r * 64, int(((64 + r) * 13 + 19) & 0xFF), 64);
+                            }
+                            for (size_t blk = 0; blk < 24; ++blk) {
+                                std::memset(sfx_v + blk * 16, int(((16 + blk) * 17 + 29) & 0xFF), 16);
+                            }
+
+                            // Injected alloc_caches() failure must roll back cleanly leaving sid1 & suffix intact.
+                            cow_prom.fail_rebind = true;
+                            require(cow_prom.capture_kv_cow_prefix_keep_live(128) == 0,
+                                    "11e: injected rebind failure must return 0");
+                            require(cow_prom.kv_cow_bound_id() == sid1 && cow_prom.kv_cow_bound_len() == 64 &&
+                                        cow_prom.kv_cow_total_prefix_bytes() == sid1_bytes &&
+                                        cow_prom.pos() == 160,
+                                    "11e: failed promotion rollback must preserve sid1 and live state");
+
+                            // Promote 64 -> 128 preserving live suffix [128, 160).
+                            const uint64_t sid2 = cow_prom.capture_kv_cow_prefix_keep_live(128);
+                            require(sid2 != 0 && sid2 != sid1 && cow_prom.kv_cow_bound_id() == sid2 &&
+                                        cow_prom.kv_cow_bound_len() == 128 && cow_prom.has_kv_cow_prefix(sid2) &&
+                                        cow_prom.pos() == 160,
+                                    "11e: hierarchical promotion to 128 must succeed and preserve pos=160");
+                            require(cow_prom.kv_cow_prefix_bytes(sid2) == want_sid2_bytes &&
+                                        cow_prom.kv_cow_total_prefix_bytes() == sid1_bytes + want_sid2_bytes,
+                                    "11e: sid2 prefix bytes and total live bytes accounted");
+                            require(cow_prom.test_buf_cap(0) == size_t(want_sfx_rows) * 64 &&
+                                        cow_prom.test_buf_cap(1) == size_t(want_sfx_rows / 4) * 16,
+                                    "11e: promoted live suffix capacity must respect SFX_GROW");
+
+                            // Verify merged sid2 prefix bytes: [0, 64) from sid1 + [64, 128) from suffix.
+                            auto* pfx2_k = static_cast<const uint8_t*>(g::host_view(cow_prom.test_kv_cow_pfx_ptr(0)));
+                            auto* pfx2_v = static_cast<const uint8_t*>(g::host_view(cow_prom.test_kv_cow_pfx_ptr(1)));
+                            require(pfx2_k != nullptr && pfx2_v != nullptr, "11e: sid2 prefix host_views");
+                            for (size_t r = 0; r < 64; ++r) {
+                                const uint8_t want = uint8_t((r * 5 + 7) & 0xFF);
+                                for (size_t b = 0; b < 64; ++b)
+                                    require(pfx2_k[r * 64 + b] == want, "11e: sid2 key [0, 64) mismatch");
+                            }
+                            for (size_t r = 64; r < 128; ++r) {
+                                const uint8_t want = uint8_t((r * 13 + 19) & 0xFF);
+                                for (size_t b = 0; b < 64; ++b)
+                                    require(pfx2_k[r * 64 + b] == want, "11e: sid2 key [64, 128) mismatch");
+                            }
+                            for (size_t blk = 0; blk < 16; ++blk) {
+                                const uint8_t want = uint8_t((blk * 11 + 3) & 0xFF);
+                                for (size_t b = 0; b < 16; ++b)
+                                    require(pfx2_v[blk * 16 + b] == want, "11e: sid2 val [0, 16) mismatch");
+                            }
+                            for (size_t blk = 16; blk < 32; ++blk) {
+                                const uint8_t want = uint8_t((blk * 17 + 29) & 0xFF);
+                                for (size_t b = 0; b < 16; ++b)
+                                    require(pfx2_v[blk * 16 + b] == want, "11e: sid2 val [16, 32) mismatch");
+                            }
+
+                            // Verify preserved live suffix [128, 160) (32 key rows, 8 value blocks).
+                            auto* sfx2_k = static_cast<const uint8_t*>(g::host_view(cow_prom.test_buf_ptr(0)));
+                            auto* sfx2_v = static_cast<const uint8_t*>(g::host_view(cow_prom.test_buf_ptr(1)));
+                            require(sfx2_k != nullptr && sfx2_v != nullptr, "11e: post-promote suffix host_views");
+                            for (size_t r = 0; r < 32; ++r) {
+                                const uint8_t want = uint8_t(((128 + r) * 13 + 19) & 0xFF);
+                                for (size_t b = 0; b < 64; ++b)
+                                    require(sfx2_k[r * 64 + b] == want, "11e: live suffix key [128, 160) mismatch");
+                            }
+                            for (size_t blk = 0; blk < 8; ++blk) {
+                                const uint8_t want = uint8_t(((32 + blk) * 17 + 29) & 0xFF);
+                                for (size_t b = 0; b < 16; ++b)
+                                    require(sfx2_v[blk * 16 + b] == want, "11e: live suffix val [128, 160) mismatch");
+                            }
+
+                            // at <= 128 must fail closed cleanly.
+                            require(cow_prom.capture_kv_cow_prefix_keep_live(128) == 0 &&
+                                        cow_prom.capture_kv_cow_prefix_keep_live(124) == 0 &&
+                                        cow_prom.capture_kv_cow_prefix_keep_live(64) == 0 &&
+                                        cow_prom.kv_cow_bound_id() == sid2 &&
+                                        cow_prom.kv_cow_bound_len() == 128,
+                                    "11e: at <= kv_cow_pfx_len_ must return 0");
+
+                            // Releasing sid1 drops its final cache_ref (seq_ref already dropped to 0 on promote).
+                            cow_prom.release_kv_cow_prefix(sid1);
+                            require(!cow_prom.has_kv_cow_prefix(sid1) &&
+                                        cow_prom.kv_cow_total_prefix_bytes() == want_sid2_bytes,
+                                    "11e: releasing sid1 must free sid1 immediately");
+
+                            // Releasing sid2 + dropping final seq_ref via release_card_kv frees all slab bytes to 0.
+                            cow_prom.release_kv_cow_prefix(sid2);
+                            cow_prom.set_position(0);
+                            (void) cow_prom.test_release_card_kv();
+                            require(!cow_prom.has_kv_cow_prefix(sid2) &&
+                                        cow_prom.kv_cow_bound_id() == 0 &&
+                                        cow_prom.kv_cow_total_prefix_bytes() == 0,
+                                    "11e: releasing sid1 and sid2 must bring kv_cow_live_bytes back to 0");
+                        }
+                    }
                 }
             }
         }

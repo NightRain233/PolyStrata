@@ -1469,11 +1469,12 @@ public:
     /// Opt-in 2-segment CoW KV prefix slabs (Metal: STRATA_METAL_KV_COW=1; CUDA: STRATA_POLY_CUDA_KV_COW=1, default OFF).
     /// Separate from BasinKV's cow_prefix API above so BasinKV and 2-segment KV CoW never interfere.
     virtual bool supports_kv_cow_prefix() const { return false; }
+    bool supports_kv_cow_promote() const noexcept;
     virtual int64_t kv_cow_idx_block() const { return 0; }
     virtual int64_t kv_cow_min_len() const { return 0; }
     uint64_t capture_kv_cow_prefix(int64_t at, int64_t tail_end, uint8_t* tail_dst);
     uint64_t capture_kv_cow_prefix_keep_live(int64_t at);
-    size_t kv_cow_capture_bytes() const noexcept;
+    size_t kv_cow_capture_bytes(int64_t at = -1) const noexcept;
     bool mount_kv_cow_prefix(uint64_t id, int64_t len);
     bool has_kv_cow_prefix(uint64_t id) const;
     size_t kv_cow_prefix_bytes(uint64_t id) const;
@@ -1482,6 +1483,13 @@ public:
     void release_kv_cow_prefix(uint64_t id) noexcept;
     uint64_t kv_cow_bound_id() const noexcept;
     int64_t kv_cow_bound_len() const noexcept;
+    /// Parse STRATA_METAL_KV_COW_SFX_GROW: unset/empty/0/off/false/no -> 0 (default OFF);
+    /// 1/on/true/yes -> 1024; positive base-10 integer clamped to [256, kKvGrow] and rounded up to 64.
+    static int64_t parse_metal_kv_cow_sfx_grow_env(const char* raw) noexcept;
+    /// Active Metal KV CoW suffix growth step (0 = default kKvGrow path, else [256, kKvGrow]).
+    static int64_t metal_kv_cow_sfx_grow_step() noexcept;
+    /// Test-only override for STRATA_METAL_KV_COW_SFX_GROW (-1 = env default, 0 = off, >0 = explicit step).
+    static void set_metal_kv_cow_sfx_grow_for_test(int64_t v) noexcept;
     struct KvCowRawSpan {
         const uint8_t* ptr = nullptr;  ///< nullptr means `len` zero bytes (unless aux_off != SIZE_MAX)
         size_t len = 0;
@@ -3498,6 +3506,7 @@ protected:
     size_t kv_cow_live_bytes_ = 0;
 #if defined(STRATA_GPU_METAL)
     int64_t metal_kv_cow_sfx_rows_cap() const noexcept;
+    int64_t metal_kv_cow_sfx_rows_for(int64_t sfx_end, int64_t rem_ctx) const noexcept;
     int64_t metal_all_per_rows_cap() const noexcept;
 #else
     int64_t cuda_kv_rows_cap(bool has_cow, int64_t pfx_len) const noexcept;

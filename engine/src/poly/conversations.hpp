@@ -199,6 +199,24 @@ struct HasKvCowCaptureBytesApi<T, std::void_t<
     decltype(std::declval<const T&>().kv_cow_capture_bytes())
 >> : std::true_type {};
 
+/// Engines reporting whether hierarchical KV CoW prefix promotion (`at > bound_len`) is supported.
+template<class T, class = void>
+struct HasKvCowPromoteApi : std::false_type {};
+
+template<class T>
+struct HasKvCowPromoteApi<T, std::void_t<
+    decltype(std::declval<const T&>().supports_kv_cow_promote())
+>> : std::true_type {};
+
+/// Engines reporting target-length KV CoW capture bytes (`kv_cow_capture_bytes(at)`).
+template<class T, class = void>
+struct HasKvCowCaptureBytesAtApi : std::false_type {};
+
+template<class T>
+struct HasKvCowCaptureBytesAtApi<T, std::void_t<
+    decltype(std::declval<const T&>().kv_cow_capture_bytes(int64_t{}))
+>> : std::true_type {};
+
 /// Engines exposing aggregate Metal KV CoW prefix slab bytes across live slabs.
 template<class T, class = void>
 struct HasKvCowTotalBytesApi : std::false_type {};
@@ -427,6 +445,7 @@ public:
         const int64_t prev_turn = turn_;
         const int64_t prev_prefix = prefix_;
         const int64_t prev_fork = fork_;
+        const int64_t prev_split_mark = split_mark_;
         const int64_t prev_reused_branch = reused_branch_;
         const int64_t prev_resumed_yielded_unread = last_resumed_yielded_unread_;
         const size_t orig_cur = cur_;
@@ -441,6 +460,7 @@ public:
             turn_ = prev_turn;
             prefix_ = prev_prefix;
             fork_ = prev_fork;
+            split_mark_ = prev_split_mark;
             reused_branch_ = prev_reused_branch;
             last_resumed_yielded_unread_ = prev_resumed_yielded_unread;
             resumed_logits_ = prev_resumed_logits;
@@ -456,6 +476,7 @@ public:
         resumed_logits_.reset();
         turn_ = -1;
         prefix_ = -1;
+        split_mark_ = -1;
         reset_radix_request();
         cur_fresh_ = false;
         last_resumed_yielded_unread_ = 0;
@@ -851,6 +872,7 @@ public:
                     turn_ = prev_turn;
                     prefix_ = prev_prefix;
                     fork_ = prev_fork;
+                    split_mark_ = prev_split_mark;
                     reused_branch_ = prev_reused_branch;
                     last_resumed_yielded_unread_ = prev_resumed_yielded_unread;
                     extra_marks_ = std::move(prev_extra_marks);
@@ -999,6 +1021,49 @@ public:
         if (at > 0 && has_mark(cur(), at)) cur().last_prefix = at;
     }
 
+    /// One-shot checkpoint position for a mid-prompt BCO cold-prefix split (STRATA_POLY_BCO_COLD_PREFIX_SPLIT=1).
+    /// Strict no-op when `at <= 0` so the default path stays byte-identical.
+    void split_mark_at(int64_t at) {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        split_mark_ = (at > 0) ? at : -1;
+    }
+
+    /// Non-destructively capture `[0, at)` of `cur()` into an immutable Metal 2-segment KV CoW prefix slab while
+    /// keeping `cur()` live at its current position, binding `cur().kv_cow_id` / `cur().kv_cow_len = at` so
+    /// `Conversations` owns ref #1 and releases it automatically on drop/reset/eviction/destruction.
+    /// Supports both fresh capture (even with redundant host-RAM `cur().rows` covered by `[0, at)`) and
+    /// hierarchical promotion (`at > cur().kv_cow_len`), releasing any replaced prefix slab cleanly.
+    uint64_t capture_cur_kv_cow_keep_live(int64_t at) {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        drain_pending_kv_cow_releases_locked();
+        if (!cow2_keep_live_supported()) return 0;
+        Slot& s = cur();
+        if (s.kv_cow_id != 0 && s.kv_cow_len == at) {
+            return (cow2_bound_id() == s.kv_cow_id && cow2_bound_len_matches(at) && cow2_has(s.kv_cow_id))
+                       ? s.kv_cow_id
+                       : 0;
+        }
+        const bool promote_deeper =
+            (s.kv_cow_id != 0 && at > s.kv_cow_len && cow2_has(s.kv_cow_id) &&
+             cow2_bound_id() == s.kv_cow_id && cow2_bound_len_matches(s.kv_cow_len) &&
+             cow2_promote_supported() && rows_covered_by(s, at));
+        const bool fresh_capture =
+            (s.kv_cow_id == 0 && cow2_bound_id() == 0 && rows_covered_by(s, at));
+        if (!promote_deeper && !fresh_capture) return 0;
+        const int64_t blk = cow2_idx_block();
+        if (blk <= 0 || at <= 0 || (at % blk) != 0 || at <= cow2_min_len() || len(s) < at) return 0;
+        for (int64_t i = 0; i < at; ++i)
+            if (s.seq[(size_t) i] < 0) return 0;
+        const uint64_t id = cow2_capture_keep_live(at);
+        if (id == 0) return 0;
+        const uint64_t old_id = promote_deeper ? s.kv_cow_id : 0;
+        s.kv_cow_id = id;
+        s.kv_cow_len = at;
+        s.rows.clear();
+        if (old_id != 0) cow2_release(old_id);
+        return id;
+    }
+
     /// Explicit client cache breakpoints (up to 4) for the prompt resume() took up.
     /// Strict no-op when radix_prefix is false or checkpoints < 1 so the default path stays byte-identical.
     void extra_marks(const std::vector<int64_t>& marks) {
@@ -1058,6 +1123,7 @@ public:
         if (turn_ > at) want = std::min(want, turn_ - at);
         if (prefix_ > at) want = std::min(want, prefix_ - at);
         if (fork_ > at) want = std::min(want, fork_ - at);
+        if (split_mark_ > at) want = std::min(want, split_mark_ - at);
         if (tail_mark_ > at) want = std::min(want, tail_mark_ - at);
         for (int64_t p : extra_marks_)
             if (p > at) want = std::min(want, p - at);
@@ -1118,8 +1184,8 @@ public:
         std::lock_guard<std::recursive_mutex> lk(m_);
         if (o_.checkpoints < 1 || at < 1) return;
         const bool is_extra = is_extra_mark(at);
-        if (!last && at != turn_ && at != prefix_ && at != fork_ && at != tail_mark_ && !is_extra &&
-            (o_.every < 1 || suppress_every_ || at % o_.every != 0))
+        if (!last && at != turn_ && at != prefix_ && at != fork_ && at != split_mark_ && at != tail_mark_ &&
+            !is_extra && (o_.every < 1 || suppress_every_ || at % o_.every != 0))
             return;
         if (const BlobPtr b = mark(at, is_extra)) e_.save_state(b->data());
         if (at == turn_ && has_mark(cur(), at)) cur().last_turn = at;
@@ -1151,6 +1217,7 @@ public:
         add_due(turn_);
         add_due(prefix_);
         add_due(fork_);
+        add_due(split_mark_);
         add_due(tail_mark_);
         for (int64_t p : extra_marks_) add_due(p);
         if (due.empty()) return;
@@ -1237,6 +1304,24 @@ public:
         cut(s, at);
         s.incomplete = true;
         e_.load_state(state_ptr_for_load(s, at), at);
+        if (s.kv_cow_id != 0) {
+            if (cow2_bound_id() != s.kv_cow_id) {
+                release_slot_kv_cow(s);
+                s.rows.clear();
+            } else if constexpr (detail::HasKvCowBoundLenApi<E>::value) {
+                const int64_t blen = e_.kv_cow_bound_len();
+                if (blen <= 0) {
+                    release_slot_kv_cow(s);
+                    s.rows.clear();
+                } else if (blen < s.kv_cow_len || at < s.kv_cow_len) {
+                    s.kv_cow_len = std::min(at, blen);
+                    s.rows.clear();
+                }
+            } else if (at < s.kv_cow_len) {
+                s.kv_cow_len = at;
+                s.rows.clear();
+            }
+        }
         return at;
     }
     /// The first n tokens of the conversation are the prompt the client sent.
@@ -1267,6 +1352,7 @@ public:
         due_.clear();
         turn_ = -1;
         prefix_ = -1;
+        split_mark_ = -1;
         reset_radix_request();
     }
 
@@ -1289,6 +1375,7 @@ public:
         after_.clear();
         turn_ = -1;
         prefix_ = -1;
+        split_mark_ = -1;
         reset_radix_request();
     }
 
@@ -1310,6 +1397,7 @@ public:
         due_.clear();
         turn_ = -1;
         prefix_ = -1;
+        split_mark_ = -1;
         reset_radix_request();
     }
     /// Monotonic lineage token for the conversation currently in the engine (0 when empty).
@@ -1455,6 +1543,7 @@ public:
         due_.clear();
         turn_ = -1;
         prefix_ = -1;
+        split_mark_ = -1;
         reset_radix_request();
     }
 
@@ -3195,6 +3284,7 @@ public:
         due_.clear();
         turn_ = -1;
         prefix_ = -1;
+        split_mark_ = -1;
         reset_radix_request();
 
         // 1. Prefer an already-attached empty non-locked physical seq.
@@ -3609,6 +3699,7 @@ public:
         due_.clear();
         turn_ = -1;
         prefix_ = -1;
+        split_mark_ = -1;
         reset_radix_request();
         return true;
     }
@@ -4059,14 +4150,28 @@ private:
         if constexpr (detail::HasKvCowBoundLenApi<E>::value) return e_.kv_cow_bound_len();
         return 0;
     }
+    bool cow2_bound_len_matches(int64_t want) const noexcept {
+        if constexpr (detail::HasKvCowBoundLenApi<E>::value) return e_.kv_cow_bound_len() == want;
+        (void) want;
+        return true;
+    }
     bool cow2_keep_live_supported() const noexcept {
         return detail::HasKvCowKeepLiveApi<E>::value && cow2_supported();
     }
-    bool cow2_has_capture_bytes() const noexcept {
-        return detail::HasKvCowCaptureBytesApi<E>::value;
+    bool cow2_promote_supported() const noexcept {
+        if constexpr (detail::HasKvCowPromoteApi<E>::value) return e_.supports_kv_cow_promote();
+        return cow2_keep_live_supported();
     }
-    size_t cow2_capture_bytes() const noexcept {
-        if constexpr (detail::HasKvCowCaptureBytesApi<E>::value) return e_.kv_cow_capture_bytes();
+    bool cow2_has_capture_bytes() const noexcept {
+        return detail::HasKvCowCaptureBytesAtApi<E>::value || detail::HasKvCowCaptureBytesApi<E>::value;
+    }
+    size_t cow2_capture_bytes(int64_t at = -1) const noexcept {
+        if constexpr (detail::HasKvCowCaptureBytesAtApi<E>::value) return e_.kv_cow_capture_bytes(at);
+        else if constexpr (detail::HasKvCowCaptureBytesApi<E>::value) {
+            (void) at;
+            return e_.kv_cow_capture_bytes();
+        }
+        (void) at;
         return 0;
     }
     uint64_t cow2_capture_keep_live(int64_t at) {
@@ -4188,34 +4293,51 @@ private:
         return Restored::ok;
     }
 
+    static bool rows_covered_by(const Slot& s, int64_t at) noexcept {
+        for (const Rows& r : s.rows) {
+            if (r.first + r.keep > at) return false;
+        }
+        return true;
+    }
+
     /// pin_auto_prefix() with a non-destructive 2-segment KV CoW snapshot (hybrid `[0, cow_len)` CoW slab
-    /// + `[cow_len, at)` host-RAM tail rows). Restored::other: no snapshot was taken (the host copy goes on).
+    /// + `[cow_len, at)` host-RAM tail rows, plus Metal hierarchical promotion when `at > s.kv_cow_len`
+    /// and `(at % blk) == 0`). Restored::other: no snapshot was taken (the host copy goes on).
     Restored pin_auto_prefix_cow2(Slot& s, int64_t at, size_t lazy_idx, bool* captured_new,
                                   std::string* existing_disk_path) {
         const int64_t blk = cow2_idx_block();
         if (blk <= 0) return Restored::other;
         const bool already_bound = (s.kv_cow_id != 0);
+        const int64_t aligned_at = (at / blk) * blk;
+        bool promote_deeper = false;
+        bool reuse_existing = false;
         int64_t cow_len = 0;
         if (!already_bound) {
-            if (!s.rows.empty() || cow2_bound_id() != 0 || !cow2_keep_live_supported()) return Restored::other;
-            const int64_t aligned_at = (at / blk) * blk;
             if (aligned_at <= cow2_min_len()) return Restored::other;
+            if (cow2_bound_id() != 0 || !cow2_keep_live_supported() || !rows_covered_by(s, aligned_at))
+                return Restored::other;
             cow_len = aligned_at;
         } else {
             if (!cow2_has(s.kv_cow_id) || cow2_bound_id() != s.kv_cow_id ||
+                !cow2_bound_len_matches(s.kv_cow_len) ||
                 s.kv_cow_len <= cow2_min_len() || (s.kv_cow_len % blk) != 0)
                 return Restored::other;
-            if (at >= s.kv_cow_len) {
+            if (at > s.kv_cow_len && (at % blk) == 0 && cow2_keep_live_supported() &&
+                cow2_promote_supported() && rows_covered_by(s, at)) {
+                promote_deeper = true;
+                cow_len = at;
+            } else if (at >= s.kv_cow_len) {
+                reuse_existing = true;
                 cow_len = s.kv_cow_len;
             } else {
-                const int64_t aligned_at = (at / blk) * blk;
                 if (aligned_at <= cow2_min_len()) return Restored::other;
+                reuse_existing = true;
                 cow_len = aligned_at;
             }
         }
         std::vector<Rows> shared_rows;
         int64_t save_from = cow_len;
-        if (already_bound && at > cow_len) {
+        if (reuse_existing && at > cow_len) {
             for (const Rows& r : s.rows) {
                 if (save_from >= at) break;
                 if (!r.blob || r.keep <= 0 || r.first != save_from) break;
@@ -4244,11 +4366,11 @@ private:
         const auto& auto_admit = o_.auto_prefix_admit ? o_.auto_prefix_admit : o_.admit;
 
         uint64_t id = 0;
-        if (already_bound) {
+        if (reuse_existing) {
             id = s.kv_cow_id;
         } else {
             if (cow2_has_capture_bytes()) {
-                const size_t est_cow = cow2_capture_bytes();
+                const size_t est_cow = cow2_capture_bytes(cow_len);
                 const size_t est_total = (est_cow > SIZE_MAX - tail_bytes) ? SIZE_MAX : (est_cow + tail_bytes);
                 if (est_total > budget || (auto_admit && !auto_admit(est_total)) ||
                     !fit_auto_pins(cur_blobs, est_total, keep_ptr)) {
@@ -4261,9 +4383,12 @@ private:
             }
             id = cow2_capture_keep_live(cow_len);
             if (id == 0) return Restored::other;
+            const uint64_t old_id = promote_deeper ? s.kv_cow_id : 0;
             // `s` now owns ref #1 of the live slab bound to seq 0 (no host-RAM rows copied for `[0, cow_len)`).
             s.kv_cow_id = id;
             s.kv_cow_len = cow_len;
+            s.rows.clear();
+            if (old_id != 0) cow2_release(old_id);
         }
 
         const size_t cow = is_pinned_kv_cow(id) ? 0 : cow2_bytes(id);
@@ -4933,6 +5058,7 @@ private:
 
     void reset_radix_request() {
         fork_ = -1;
+        split_mark_ = -1;
         reused_branch_ = -1;
         tail_mark_ = -1;
         tail_every_ = -1;
@@ -4962,7 +5088,17 @@ private:
         const int64_t min_delta = std::max<int64_t>(o_.radix_fork_min, 1);
         if (o_.radix_prefix && o_.checkpoints > 0 && best_lcp > resumed_at &&
             best_lcp - resumed_at >= min_delta && best_lcp < n - 1) {
-            fork_ = best_lcp;
+            int64_t target = best_lcp;
+            if (cow2_supported()) {
+                const int64_t blk = cow2_idx_block();
+                if (blk > 1) {
+                    const int64_t cand = (best_lcp / blk) * blk;
+                    if (cand > resumed_at && cand - resumed_at >= min_delta && cand > cow2_min_len()) {
+                        target = cand;
+                    }
+                }
+            }
+            fork_ = target;
         }
         if (radix_tail_mark_active() && n >= 4096) {
             int64_t tp = ((n - 1) / 256) * 256;
@@ -5480,18 +5616,22 @@ private:
     size_t drop_for_current(const std::vector<int64_t>& pos) const {
         const bool protect_turn =
             turn_ > 0 && (o_.park_checkpoints > 0 || (pos.size() >= 5 && turn_ != pos[pos.size() - 2]));
-        if (!o_.radix_prefix) return drop_of(pos, prefix_, protect_turn ? turn_ : -1);
+        if (!o_.radix_prefix && split_mark_ <= 0)
+            return drop_of(pos, prefix_, protect_turn ? turn_ : -1);
         std::vector<int64_t> tier1;
-        tier1.reserve(6);
+        tier1.reserve(7);
         if (prefix_ > 0) tier1.push_back(prefix_);
         if (protect_turn) tier1.push_back(turn_);
-        if (fork_ > 0) tier1.push_back(fork_);
-        if (reused_branch_ > 0) tier1.push_back(reused_branch_);
-        if (radix_tail_mark_active()) {
-            if (tail_mark_ > 0) tier1.push_back(tail_mark_);
-            if (tail_every_ > 0) tier1.push_back(tail_every_);
+        if (split_mark_ > 0) tier1.push_back(split_mark_);
+        if (o_.radix_prefix) {
+            if (fork_ > 0) tier1.push_back(fork_);
+            if (reused_branch_ > 0) tier1.push_back(reused_branch_);
+            if (radix_tail_mark_active()) {
+                if (tail_mark_ > 0) tier1.push_back(tail_mark_);
+                if (tail_every_ > 0) tier1.push_back(tail_every_);
+            }
         }
-        return drop_of(pos, tier1, extra_marks_);
+        return drop_of(pos, tier1, o_.radix_prefix ? extra_marks_ : std::vector<int64_t>{});
     }
 
     static void cut(Slot& s, int64_t at) {
@@ -8980,6 +9120,7 @@ private:
 
     int64_t prefix_ = -1;           // prefix_at()'s place in the prompt being read; -1: none
     int64_t fork_ = -1;             // dynamic Radix fork-point checkpoint armed by resume(); -1: none
+    int64_t split_mark_ = -1;       // one-shot BCO cold-prefix split checkpoint armed by caller; -1: none
     int64_t reused_branch_ = -1;    // slots_ checkpoint branched/reused by resume() for hot-node promotion; -1: none
     int64_t tail_mark_ = -1;        // fine-grained Radix tail checkpoint (< prompt_end - 1) armed by resume(); -1: none
     int64_t tail_every_ = -1;       // nearest every-aligned checkpoint (< prompt_end - 1) protected with tail_mark_; -1: none

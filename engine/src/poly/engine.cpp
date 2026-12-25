@@ -3047,8 +3047,7 @@ size_t Engine::projected_step_kv_bytes(const int* seqs, int n, const int32_t* gu
         if (opt_.kv_resident > 0 && s_kv_rows >= opt_.kv_resident) continue;
         const int64_t rows = kv_rows_for(end);
         const int64_t sfx_rows = s_has_cow
-            ? std::min<int64_t>(std::max<int64_t>(0, opt_.max_context - s_pfx_len),
-                                kv_rows_for(std::max<int64_t>(1, end - s_pfx_len)))
+            ? metal_kv_cow_sfx_rows_for(end - s_pfx_len, std::max<int64_t>(0, opt_.max_context - s_pfx_len))
             : 0;
         std::vector<MetalCoverGrowthItem> items;
         items.reserve(s_bufs.size());
@@ -3155,8 +3154,7 @@ size_t Engine::projected_step_windows_kv_bytes(const int* seqs, const int* count
         if (opt_.kv_resident > 0 && s_kv_rows >= opt_.kv_resident) continue;
         const int64_t rows = kv_rows_for(end);
         const int64_t sfx_rows = s_has_cow
-            ? std::min<int64_t>(std::max<int64_t>(0, opt_.max_context - s_pfx_len),
-                                kv_rows_for(std::max<int64_t>(1, end - s_pfx_len)))
+            ? metal_kv_cow_sfx_rows_for(end - s_pfx_len, std::max<int64_t>(0, opt_.max_context - s_pfx_len))
             : 0;
         std::vector<MetalCoverGrowthItem> items;
         items.reserve(s_bufs.size());
@@ -6287,8 +6285,7 @@ void Engine::metal_cover(int64_t end) {
     const int64_t rows = kv_rows_for(end);
     const int64_t pfx_len = kv_cow_pfx_ ? kv_cow_pfx_len_ : 0;
     const int64_t sfx_rows = kv_cow_pfx_
-        ? std::min<int64_t>(std::max<int64_t>(0, opt_.max_context - pfx_len),
-                            kv_rows_for(std::max<int64_t>(1, end - pfx_len)))
+        ? metal_kv_cow_sfx_rows_for(end - pfx_len, std::max<int64_t>(0, opt_.max_context - pfx_len))
         : 0;
     struct Replacement { size_t index, capacity; };
     std::vector<Replacement> next;
@@ -6824,6 +6821,72 @@ void Engine::hold(int s) {
     on_bind(prev, s);
 }
 
+#if defined(STRATA_GPU_METAL)
+static std::atomic<int64_t> g_metal_kv_cow_sfx_grow_override{-1};
+#endif
+
+int64_t Engine::parse_metal_kv_cow_sfx_grow_env(const char* raw) noexcept {
+    if (!raw) return 0;
+    auto is_ws = [](unsigned char c) noexcept {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v';
+    };
+    const char* s = raw;
+    while (*s && is_ws(static_cast<unsigned char>(*s))) ++s;
+    const char* e = s;
+    while (*e) ++e;
+    while (e > s && is_ws(static_cast<unsigned char>(e[-1]))) --e;
+    const size_t len = size_t(e - s);
+    if (len == 0) return 0;
+
+    auto eq_ci = [&](const char* lit) noexcept {
+        for (size_t i = 0; i < len; ++i) {
+            unsigned char a = static_cast<unsigned char>(s[i]);
+            unsigned char b = static_cast<unsigned char>(lit[i]);
+            if (b == 0) return false;
+            if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+            if (a != b) return false;
+        }
+        return lit[len] == '\0';
+    };
+    if (eq_ci("0") || eq_ci("off") || eq_ci("false") || eq_ci("no")) return 0;
+    if (eq_ci("1") || eq_ci("on") || eq_ci("true") || eq_ci("yes")) return 1024;
+
+    int64_t val = 0;
+    for (size_t i = 0; i < len; ++i) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c < '0' || c > '9') return 0;
+        const int64_t digit = int64_t(c - '0');
+        if (val > (INT64_MAX - digit) / 10) return 0;
+        val = val * 10 + digit;
+    }
+    if (val <= 0) return 0;
+    const int64_t clamped = std::clamp<int64_t>(val, 256, kKvGrow);
+    return std::min<int64_t>(kKvGrow, ((clamped + 63) / 64) * 64);
+}
+
+void Engine::set_metal_kv_cow_sfx_grow_for_test(int64_t v) noexcept {
+#if defined(STRATA_GPU_METAL)
+    g_metal_kv_cow_sfx_grow_override.store(v, std::memory_order_relaxed);
+#else
+    (void) v;
+#endif
+}
+
+int64_t Engine::metal_kv_cow_sfx_grow_step() noexcept {
+#if defined(STRATA_GPU_METAL)
+    const int64_t ov = g_metal_kv_cow_sfx_grow_override.load(std::memory_order_relaxed);
+    if (ov >= 0) {
+        if (ov == 0) return 0;
+        const int64_t clamped = std::clamp<int64_t>(ov, 256, kKvGrow);
+        return std::min<int64_t>(kKvGrow, ((clamped + 63) / 64) * 64);
+    }
+    static const int64_t env_step = parse_metal_kv_cow_sfx_grow_env(std::getenv("STRATA_METAL_KV_COW_SFX_GROW"));
+    return env_step;
+#else
+    return 0;
+#endif
+}
+
 #if defined(STRATA_POLY_HAS_KV_COW)
 int64_t Engine::seq_kv_cow_pfx_len(int s) const noexcept {
     if (s < 0 || s >= (int) seqs_.size()) return 0;
@@ -6872,6 +6935,21 @@ int64_t Engine::metal_kv_cow_sfx_rows_cap() const noexcept {
         cap = std::min(cap, rows);
     }
     return found ? cap : 0;
+}
+
+int64_t Engine::metal_kv_cow_sfx_rows_for(int64_t sfx_end, int64_t rem_ctx) const noexcept {
+    if (rem_ctx <= 0) return 0;
+    const int64_t step = metal_kv_cow_sfx_grow_step();
+    if (step <= 0 || opt_.kv_resident > 0) {
+        return std::min<int64_t>(rem_ctx, kv_rows_for(std::max<int64_t>(1, sfx_end)));
+    }
+    const int64_t blk = std::max<int64_t>(1, kv_cow_idx_block());
+    const int64_t aligned_step = std::min<int64_t>(kKvGrow, ((step + blk - 1) / blk) * blk);
+    const int64_t ahead = std::min<int64_t>(kKvAhead, std::max<int64_t>(64, aligned_step / 4));
+    const int64_t need = std::max<int64_t>(1, sfx_end);
+    if (need >= rem_ctx) return rem_ctx;
+    const int64_t rows = ((need + ahead + aligned_step - 1) / aligned_step) * aligned_step;
+    return std::min<int64_t>(rem_ctx, std::max<int64_t>(need, rows));
 }
 
 int64_t Engine::metal_all_per_rows_cap() const noexcept {
@@ -7499,8 +7577,44 @@ uint64_t Engine::capture_kv_cow_prefix(int64_t at, int64_t tail_end, uint8_t* ta
 #endif
 }
 
-size_t Engine::kv_cow_capture_bytes() const noexcept {
+bool Engine::supports_kv_cow_promote() const noexcept {
+#if defined(STRATA_GPU_METAL)
+    return supports_kv_cow_prefix();
+#else
+    return false;
+#endif
+}
+
+size_t Engine::kv_cow_capture_bytes(int64_t at) const noexcept {
 #if defined(STRATA_POLY_HAS_KV_COW)
+    if (kv_cow_pfx_) {
+#if defined(STRATA_GPU_METAL)
+        const int64_t idx_blk = kv_cow_idx_block();
+        if (at > kv_cow_pfx_len_ && idx_blk > 0 && (at % idx_blk) == 0) {
+            size_t exact = 0;
+            bool exact_ok = true;
+            bool any_kv_cow = false;
+            for (const Buf& b : bufs_) {
+                if (!b.kv_cow) continue;
+                any_kv_cow = true;
+                if (b.per <= 0 || (at % b.per) != 0) {
+                    exact_ok = false;
+                    break;
+                }
+                exact += size_t(at / b.per) * b.bytes;
+            }
+            if (exact_ok && any_kv_cow) return exact;
+        }
+        size_t total = kv_cow_pfx_->bytes;
+        for (const Buf& b : bufs_)
+            if (b.kv_cow) total += b.capacity;
+        return total;
+#else
+        (void) at;
+        return 0;
+#endif
+    }
+    (void) at;
     size_t total = 0;
     for (const Buf& b : bufs_) {
         if (!b.kv_cow) continue;
@@ -7512,17 +7626,29 @@ size_t Engine::kv_cow_capture_bytes() const noexcept {
     }
     return total;
 #else
+    (void) at;
     return 0;
 #endif
 }
 
 uint64_t Engine::capture_kv_cow_prefix_keep_live(int64_t at) {
 #if defined(STRATA_POLY_HAS_KV_COW)
+#if defined(STRATA_GPU_METAL)
+    if (bound_ < 0 || bound_ >= sequences() || !supports_kv_cow_prefix()) return 0;
+#else
     if (bound_ < 0 || bound_ >= sequences() || kv_cow_pfx_ || !supports_kv_cow_prefix()) return 0;
+#endif
     const int64_t idx_blk = kv_cow_idx_block();
     if (idx_blk <= 0 || at <= 0 || (at % idx_blk) != 0 || at <= kv_cow_min_len()) return 0;
     if (at > pos_ || pos_ > opt_.max_context) return 0;
-    if (!validate_kv_cow_bufs(pos_, at)) return 0;
+
+    const bool promoting = (kv_cow_pfx_ != nullptr);
+    if (promoting) {
+        if (kv_cow_pfx_len_ <= 0 || (kv_cow_pfx_len_ % idx_blk) != 0 || at <= kv_cow_pfx_len_) return 0;
+        if (!validate_kv_cow_bufs(pos_ - kv_cow_pfx_len_, at)) return 0;
+    } else {
+        if (!validate_kv_cow_bufs(pos_, at)) return 0;
+    }
 
 #if defined(STRATA_GPU_METAL)
     int64_t saved_kv_rows = kv_rows_;
@@ -7537,6 +7663,10 @@ uint64_t Engine::capture_kv_cow_prefix_keep_live(int64_t at) {
         size_t off = 0;
         size_t copy_bytes = 0;
         void* p = nullptr;
+        size_t new_pfx_cap = 0;
+        size_t old_pfx_bytes = 0;
+        size_t add_bytes = 0;
+        void* new_pfx_p = nullptr;
     };
     std::vector<Replacement> next;
 
@@ -7567,9 +7697,7 @@ uint64_t Engine::capture_kv_cow_prefix_keep_live(int64_t at) {
         saved_ahead_pos = ahead_pos_;
 
         const int64_t rem_ctx = std::max<int64_t>(0, opt_.max_context - at);
-        const int64_t sfx_rows = rem_ctx > 0
-            ? std::min<int64_t>(rem_ctx, kv_rows_for(std::max<int64_t>(1, saved_pos - at)))
-            : 0;
+        const int64_t sfx_rows = metal_kv_cow_sfx_rows_for(saved_pos - at, rem_ctx);
 
         for (size_t i = 0; i < bufs_.size(); ++i) {
             const Buf& b = bufs_[i];
@@ -7577,7 +7705,19 @@ uint64_t Engine::capture_kv_cow_prefix_keep_live(int64_t at) {
             Replacement r;
             r.index = i;
             r.cap = sfx_rows > 0 ? size_t((sfx_rows + b.per - 1) / b.per) * b.bytes : 0;
-            if (saved_pos > at) {
+            if (promoting) {
+                if (i >= kv_cow_pfx_->p.size() || !kv_cow_pfx_->p[i] || i >= kv_cow_pfx_->cap.size()) return 0;
+                if (b.per <= 0 || (kv_cow_pfx_len_ % b.per) != 0 || (at % b.per) != 0) return 0;
+                r.old_pfx_bytes = size_t(kv_cow_pfx_len_ / b.per) * b.bytes;
+                r.add_bytes = size_t((at - kv_cow_pfx_len_) / b.per) * b.bytes;
+                if (r.old_pfx_bytes > kv_cow_pfx_->cap[i] || r.add_bytes > b.capacity) return 0;
+                r.new_pfx_cap = r.old_pfx_bytes + r.add_bytes;
+                if (saved_pos > at) {
+                    r.off = r.add_bytes;
+                    r.copy_bytes = size_t((saved_pos - at + b.per - 1) / b.per) * b.bytes;
+                    if (r.off > b.capacity || r.copy_bytes > b.capacity - r.off || r.copy_bytes > r.cap) return 0;
+                }
+            } else if (saved_pos > at) {
                 r.off = size_t(at / b.per) * b.bytes;
                 r.copy_bytes = size_t((saved_pos - at + b.per - 1) / b.per) * b.bytes;
                 if (r.off > b.capacity || r.copy_bytes > b.capacity - r.off || r.copy_bytes > r.cap) return 0;
@@ -7585,7 +7725,7 @@ uint64_t Engine::capture_kv_cow_prefix_keep_live(int64_t at) {
             next.push_back(r);
         }
 
-        slab = init_kv_cow_slab(at, idx_blk, saved_pos);
+        slab = init_kv_cow_slab(at, idx_blk, promoting ? at : saved_pos);
         old_ptrs.reserve(next.size());
         old_caps.reserve(next.size());
         for (const Replacement& r : next) {
@@ -7594,8 +7734,21 @@ uint64_t Engine::capture_kv_cow_prefix_keep_live(int64_t at) {
         }
         kv_cow_slabs_.reserve(kv_cow_slabs_.size() + 1);
         for (Replacement& r : next) {
-            if (r.cap == 0) continue;
             const Buf& b = bufs_[r.index];
+            if (promoting) {
+                r.new_pfx_p = dmalloc(r.new_pfx_cap, "promoting KV CoW prefix");
+                if (r.old_pfx_bytes > 0) {
+                    ck(cudaMemcpyAsync(r.new_pfx_p, kv_cow_pfx_->p[r.index], r.old_pfx_bytes,
+                                       cudaMemcpyDeviceToDevice, cs(st_)),
+                       "promoting KV CoW prefix");
+                }
+                if (r.add_bytes > 0) {
+                    ck(cudaMemcpyAsync((uint8_t*) r.new_pfx_p + r.old_pfx_bytes, b.p, r.add_bytes,
+                                       cudaMemcpyDeviceToDevice, cs(st_)),
+                       "promoting KV CoW prefix");
+                }
+            }
+            if (r.cap == 0) continue;
             r.p = dmalloc(r.cap, "capturing KV CoW suffix");
             if (r.copy_bytes > 0) {
                 ck(cudaMemcpyAsync(r.p, (const uint8_t*) b.p + r.off, r.copy_bytes,
@@ -7609,7 +7762,10 @@ uint64_t Engine::capture_kv_cow_prefix_keep_live(int64_t at) {
         if (!next.empty()) sync_st("capture_kv_cow_keep_live");
     } catch (const std::exception&) {
         (void) cudaStreamSynchronize(cs(st_));
-        for (const Replacement& r : next) release_raw(r.p);
+        for (const Replacement& r : next) {
+            release_raw(r.p);
+            release_raw(r.new_pfx_p);
+        }
         kv_rows_ = saved_kv_rows;
         kv_reach_ = saved_kv_reach;
         pos_ = saved_pos;
@@ -7620,17 +7776,28 @@ uint64_t Engine::capture_kv_cow_prefix_keep_live(int64_t at) {
 
     const uint64_t slab_id = slab->id;
     bool bytes_added = false;
+    std::shared_ptr<PfxSlab> old_pfx = kv_cow_pfx_;
+    const int64_t old_pfx_len = kv_cow_pfx_len_;
+    const int64_t old_pfx_blocks = kv_cow_pfx_blocks_;
     try {
         metal_invalidate_graphs();
         kv_cow_slabs_.emplace(slab_id, slab);
         for (size_t k = 0; k < next.size(); ++k) {
             const Replacement& r = next[k];
             Buf& b = bufs_[r.index];
-            slab->p[r.index] = b.p;
-            slab->cap[r.index] = b.capacity;
-            slab->bytes += b.capacity;
-            const auto it = std::find(dev_allocs_.begin(), dev_allocs_.end(), b.p);
-            if (it != dev_allocs_.end()) dev_allocs_.erase(it);
+            if (promoting) {
+                slab->p[r.index] = r.new_pfx_p;
+                slab->cap[r.index] = r.new_pfx_cap;
+                slab->bytes += r.new_pfx_cap;
+                const auto it = std::find(dev_allocs_.begin(), dev_allocs_.end(), r.new_pfx_p);
+                if (it != dev_allocs_.end()) dev_allocs_.erase(it);
+            } else {
+                slab->p[r.index] = b.p;
+                slab->cap[r.index] = b.capacity;
+                slab->bytes += b.capacity;
+                const auto it = std::find(dev_allocs_.begin(), dev_allocs_.end(), b.p);
+                if (it != dev_allocs_.end()) dev_allocs_.erase(it);
+            }
             b.p = r.p;
             b.capacity = r.cap;
         }
@@ -7651,12 +7818,23 @@ uint64_t Engine::capture_kv_cow_prefix_keep_live(int64_t at) {
         kv_cow_live_bytes_ += slab->bytes;
         bytes_added = true;
         on_kv_cow_changed();
+        if (promoting) {
+            if (old_pfx) {
+                if (old_pfx->seq_refs > 0) --old_pfx->seq_refs;
+                if (old_pfx->seq_refs == 0 && old_pfx->cache_refs == 0) {
+                    const auto it = kv_cow_slabs_.find(old_pfx->id);
+                    if (it != kv_cow_slabs_.end() && it->second.get() == old_pfx.get()) kv_cow_slabs_.erase(it);
+                    free_kv_cow_slab(*old_pfx);
+                }
+            }
+            for (void* p : old_ptrs) release_raw(p);
+        }
         return slab_id;
     } catch (const std::exception&) {
         kv_cow_slabs_.erase(slab_id);
-        kv_cow_pfx_.reset();
-        kv_cow_pfx_len_ = 0;
-        kv_cow_pfx_blocks_ = 0;
+        kv_cow_pfx_ = old_pfx;
+        kv_cow_pfx_len_ = old_pfx_len;
+        kv_cow_pfx_blocks_ = old_pfx_blocks;
         if (bytes_added) {
             kv_cow_live_bytes_ -= std::min(kv_cow_live_bytes_, slab->bytes);
         }
@@ -7666,7 +7844,7 @@ uint64_t Engine::capture_kv_cow_prefix_keep_live(int64_t at) {
             bufs_[i].capacity = old_caps[k];
             slab->p[i] = nullptr;
             slab->cap[i] = 0;
-            if (old_ptrs[k] &&
+            if (!promoting && old_ptrs[k] &&
                 std::find(dev_allocs_.begin(), dev_allocs_.end(), old_ptrs[k]) == dev_allocs_.end()) {
                 dev_allocs_.push_back(old_ptrs[k]);
             }
@@ -7683,7 +7861,10 @@ uint64_t Engine::capture_kv_cow_prefix_keep_live(int64_t at) {
         } catch (...) {
             std::terminate();
         }
-        for (const Replacement& r : next) release_raw(r.p);
+        for (const Replacement& r : next) {
+            release_raw(r.p);
+            release_raw(r.new_pfx_p);
+        }
         return 0;
     }
 #else
@@ -9462,8 +9643,7 @@ size_t Engine::trim_card_kv(int64_t end) {
         const int64_t pfx_len = kv_cow_pfx_ ? kv_cow_pfx_len_ : 0;
         const int64_t rows = kv_rows_for(target_end);
         const int64_t sfx_rows = kv_cow_pfx_
-            ? std::min<int64_t>(std::max<int64_t>(0, opt_.max_context - pfx_len),
-                                kv_rows_for(std::max<int64_t>(1, target_end - pfx_len)))
+            ? metal_kv_cow_sfx_rows_for(target_end - pfx_len, std::max<int64_t>(0, opt_.max_context - pfx_len))
             : 0;
         const int64_t target_kv_rows = kv_cow_pfx_ ? (pfx_len + sfx_rows) : rows;
         if (target_kv_rows <= 0 || target_kv_rows > kv_rows_) return 0;

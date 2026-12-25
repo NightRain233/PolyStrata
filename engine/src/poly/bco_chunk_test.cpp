@@ -1,7 +1,10 @@
-// src/poly/bco_chunk_test.cpp - host-only tests for BCO piece chunking (bco_chunk.hpp).
+// src/poly/bco_chunk_test.cpp - host-only tests for BCO piece chunking (bco_chunk.hpp)
+// and two-stage cold/partial-warm shared-prefix BCO split planning (bco_cold_split.hpp).
 #include "bco_chunk.hpp"
+#include "bco_cold_split.hpp"
 
 #include <algorithm>
+#include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <numeric>
@@ -461,6 +464,318 @@ void test_no_preempt_total_token_accounting() {
     run_case(/*lead_n=*/500, /*n_followers=*/7, /*follower_n=*/1000, /*max_read=*/2048);
 }
 
+std::vector<int32_t> concat_tokens(const std::vector<int32_t>& a, const std::vector<int32_t>& b) {
+    std::vector<int32_t> out;
+    out.reserve(a.size() + b.size());
+    out.insert(out.end(), a.begin(), a.end());
+    out.insert(out.end(), b.begin(), b.end());
+    return out;
+}
+
+void test_cold_split_env_parser() {
+    using strata::poly::parse_bco_cold_prefix_split_env;
+    // Falsy / default-OFF values
+    CHECK(!parse_bco_cold_prefix_split_env(nullptr));
+    CHECK(!parse_bco_cold_prefix_split_env(""));
+    CHECK(!parse_bco_cold_prefix_split_env("   \t\r\n"));
+    CHECK(!parse_bco_cold_prefix_split_env("0"));
+    CHECK(!parse_bco_cold_prefix_split_env(" 0 "));
+    CHECK(!parse_bco_cold_prefix_split_env("off"));
+    CHECK(!parse_bco_cold_prefix_split_env("OFF"));
+    CHECK(!parse_bco_cold_prefix_split_env("false"));
+    CHECK(!parse_bco_cold_prefix_split_env("False"));
+    CHECK(!parse_bco_cold_prefix_split_env("no"));
+    CHECK(!parse_bco_cold_prefix_split_env("NO"));
+    CHECK(!parse_bco_cold_prefix_split_env("2"));
+    CHECK(!parse_bco_cold_prefix_split_env("true1"));
+    CHECK(!parse_bco_cold_prefix_split_env("on_please"));
+    CHECK(!parse_bco_cold_prefix_split_env("auto"));
+
+    // Truthy values (case-insensitive + ASCII whitespace trim)
+    CHECK(parse_bco_cold_prefix_split_env("1"));
+    CHECK(parse_bco_cold_prefix_split_env(" 1\t"));
+    CHECK(parse_bco_cold_prefix_split_env("\n1\r"));
+    CHECK(parse_bco_cold_prefix_split_env("on"));
+    CHECK(parse_bco_cold_prefix_split_env("ON"));
+    CHECK(parse_bco_cold_prefix_split_env("  On  "));
+    CHECK(parse_bco_cold_prefix_split_env("true"));
+    CHECK(parse_bco_cold_prefix_split_env("TRUE"));
+    CHECK(parse_bco_cold_prefix_split_env("\tTrUe\n"));
+    CHECK(parse_bco_cold_prefix_split_env("yes"));
+    CHECK(parse_bco_cold_prefix_split_env("YES"));
+    CHECK(parse_bco_cold_prefix_split_env("\v\fYeS "));
+}
+
+void test_cold_split_stage2_lead_reserve() {
+    using strata::poly::bco_stage2_lead_reserve;
+    CHECK(bco_stage2_lead_reserve(0, 8192, INT64_MAX) == 0);
+    CHECK(bco_stage2_lead_reserve(-5, 8192, INT64_MAX) == 0);
+    CHECK(bco_stage2_lead_reserve(100, 0, INT64_MAX) == 0);
+    CHECK(bco_stage2_lead_reserve(115, 8192, INT64_MAX) == 115);
+    CHECK(bco_stage2_lead_reserve(115, 8192, 0) == 115);
+    CHECK(bco_stage2_lead_reserve(1000, 8192, 512) == 512);
+    // Long lead suffix >= max_read reserves half max_read so followers can still coalesce.
+    CHECK(bco_stage2_lead_reserve(12000, 8192, INT64_MAX) == 4096);
+    CHECK(bco_stage2_lead_reserve(8192, 8192, 8192) == 4096);
+    CHECK(bco_stage2_lead_reserve(12000, 8192, 0) == 4096);
+    // Bounded first_most < max_read stays untouched.
+    CHECK(bco_stage2_lead_reserve(12000, 8192, 512) == 512);
+}
+
+void test_cold_split_planner() {
+    using strata::poly::BcoColdCandidate;
+    using strata::poly::BcoColdSplitPlan;
+    using strata::poly::plan_bco_cold_prefix_split;
+
+    // 1. Cold 4-way 16K on Apple9-style max_read = 8192
+    {
+        const auto pfx = make_tokens(1, 16384);
+        const auto lead = concat_tokens(pfx, make_tokens(500000, 116));
+        const auto f1 = concat_tokens(pfx, make_tokens(600000, 100));
+        const auto f2 = concat_tokens(pfx, make_tokens(700000, 150));
+        const auto f3 = concat_tokens(pfx, make_tokens(800000, 200));
+        const std::vector<BcoColdCandidate> cands = {
+            {f1.data(), static_cast<int64_t>(f1.size())},
+            {f2.data(), static_cast<int64_t>(f2.size())},
+            {f3.data(), static_cast<int64_t>(f3.size())},
+        };
+        const BcoColdSplitPlan plan = plan_bco_cold_prefix_split(
+            lead.data(), static_cast<int64_t>(lead.size()), /*lead_resumed=*/0, cands,
+            /*max_read=*/8192, /*lead_first_most=*/INT64_MAX, /*kv_cow_align=*/4, /*min_prefix_len=*/68);
+        CHECK(plan.split_at == 16384);
+        CHECK(plan.shared_followers == 3);
+        CHECK(plan.saved_tokens == 16384 * 3);
+    }
+
+    // 2. Cold 4-way 4K on Apple10-style max_read = 65536
+    {
+        const auto pfx = make_tokens(10, 4096);
+        const auto lead = concat_tokens(pfx, make_tokens(100000, 104));
+        const auto f1 = concat_tokens(pfx, make_tokens(200000, 80));
+        const auto f2 = concat_tokens(pfx, make_tokens(300000, 96));
+        const auto f3 = concat_tokens(pfx, make_tokens(400000, 120));
+        const std::vector<BcoColdCandidate> cands = {
+            {f1.data(), static_cast<int64_t>(f1.size())},
+            {f2.data(), static_cast<int64_t>(f2.size())},
+            {f3.data(), static_cast<int64_t>(f3.size())},
+        };
+        const BcoColdSplitPlan plan = plan_bco_cold_prefix_split(
+            lead.data(), static_cast<int64_t>(lead.size()), /*lead_resumed=*/0, cands,
+            /*max_read=*/65536, /*lead_first_most=*/INT64_MAX, /*kv_cow_align=*/4, /*min_prefix_len=*/68);
+        CHECK(plan.split_at == 4096);
+        CHECK(plan.shared_followers == 3);
+        CHECK(plan.saved_tokens == 4096 * 3);
+    }
+
+    // 3. Non-aligned 14703 -> 14700 rounding with align = 4
+    {
+        const auto pfx = make_tokens(100, 14703);
+        const auto lead = concat_tokens(pfx, make_tokens(500000, 50));
+        const auto f1 = concat_tokens(pfx, make_tokens(600000, 60));
+        const auto f2 = concat_tokens(pfx, make_tokens(700000, 70));
+        const std::vector<BcoColdCandidate> cands = {
+            {f1.data(), static_cast<int64_t>(f1.size())},
+            {f2.data(), static_cast<int64_t>(f2.size())},
+        };
+        const BcoColdSplitPlan plan = plan_bco_cold_prefix_split(
+            lead.data(), static_cast<int64_t>(lead.size()), 0, cands,
+            /*max_read=*/8192, INT64_MAX, /*kv_cow_align=*/4, /*min_prefix_len=*/68);
+        CHECK(plan.split_at == 14700);
+        CHECK(plan.shared_followers == 2);
+        CHECK(plan.saved_tokens == 14700 * 2);
+    }
+
+    // 4. Partial warm lead_resumed = 4096 -> split_at = 16384
+    {
+        const auto pfx = make_tokens(1, 16384);
+        const auto lead = concat_tokens(pfx, make_tokens(500000, 120));
+        const auto f1 = concat_tokens(pfx, make_tokens(600000, 110));
+        const auto f2 = concat_tokens(pfx, make_tokens(700000, 130));
+        const auto f3 = concat_tokens(pfx, make_tokens(800000, 140));
+        const std::vector<BcoColdCandidate> cands = {
+            {f1.data(), static_cast<int64_t>(f1.size())},
+            {f2.data(), static_cast<int64_t>(f2.size())},
+            {f3.data(), static_cast<int64_t>(f3.size())},
+        };
+        const BcoColdSplitPlan plan = plan_bco_cold_prefix_split(
+            lead.data(), static_cast<int64_t>(lead.size()), /*lead_resumed=*/4096, cands,
+            /*max_read=*/8192, INT64_MAX, /*kv_cow_align=*/4, /*min_prefix_len=*/68);
+        CHECK(plan.split_at == 16384);
+        CHECK(plan.shared_followers == 3);
+        CHECK(plan.saved_tokens == (16384 - 4096) * 3);
+    }
+
+    // 5. Mixed shared + unrelated follower
+    {
+        const auto pfx = make_tokens(1, 2048);
+        const auto lead = concat_tokens(pfx, make_tokens(500000, 80));
+        const auto unrel = make_tokens(900000, 300);
+        const auto f1 = concat_tokens(pfx, make_tokens(600000, 90));
+        const auto f2 = concat_tokens(pfx, make_tokens(700000, 100));
+        const std::vector<BcoColdCandidate> cands = {
+            {unrel.data(), static_cast<int64_t>(unrel.size())},
+            {f1.data(), static_cast<int64_t>(f1.size())},
+            {f2.data(), static_cast<int64_t>(f2.size())},
+        };
+        const BcoColdSplitPlan plan = plan_bco_cold_prefix_split(
+            lead.data(), static_cast<int64_t>(lead.size()), 0, cands,
+            /*max_read=*/8192, INT64_MAX, /*kv_cow_align=*/4, /*min_prefix_len=*/68);
+        CHECK(plan.split_at == 2048);
+        CHECK(plan.shared_followers == 2);
+        CHECK(plan.saved_tokens == 2048 * 2);
+    }
+
+    // 6. Multi-tier LCP: maximizes saved tokens, and tie-breaks on larger split_at
+    {
+        const auto p1000 = make_tokens(1, 1000);
+        const auto p2000 = concat_tokens(p1000, make_tokens(20000, 1000));
+        const auto lead = concat_tokens(p2000, make_tokens(500000, 40));
+        const auto deep_f = concat_tokens(p2000, make_tokens(600000, 40));
+        const auto mid_f1 = concat_tokens(p1000, make_tokens(700000, 40));
+        const auto mid_f2 = concat_tokens(p1000, make_tokens(800000, 40));
+        // 3 followers at 1000 -> saved 3000 > 1 follower at 2000 -> saved 2000
+        {
+            const std::vector<BcoColdCandidate> cands = {
+                {deep_f.data(), static_cast<int64_t>(deep_f.size())},
+                {mid_f1.data(), static_cast<int64_t>(mid_f1.size())},
+                {mid_f2.data(), static_cast<int64_t>(mid_f2.size())},
+            };
+            const BcoColdSplitPlan plan = plan_bco_cold_prefix_split(
+                lead.data(), static_cast<int64_t>(lead.size()), 0, cands,
+                /*max_read=*/8192, INT64_MAX, /*kv_cow_align=*/4, /*min_prefix_len=*/68);
+            CHECK(plan.split_at == 1000);
+            CHECK(plan.shared_followers == 3);
+            CHECK(plan.saved_tokens == 3000);
+        }
+        // Tie: 2 followers at 1000 -> saved 2000 == 1 follower at 2000 -> saved 2000 -> larger split_at (2000) wins!
+        {
+            const std::vector<BcoColdCandidate> cands = {
+                {mid_f1.data(), static_cast<int64_t>(mid_f1.size())},
+                {deep_f.data(), static_cast<int64_t>(deep_f.size())},
+            };
+            const BcoColdSplitPlan plan = plan_bco_cold_prefix_split(
+                lead.data(), static_cast<int64_t>(lead.size()), 0, cands,
+                /*max_read=*/8192, INT64_MAX, /*kv_cow_align=*/4, /*min_prefix_len=*/68);
+            CHECK(plan.split_at == 2000);
+            CHECK(plan.shared_followers == 1);
+            CHECK(plan.saved_tokens == 2000);
+        }
+    }
+
+    // 7. Exact-duplicate-only batch -> split_at == 0
+    {
+        const auto lead = make_tokens(1, 2048);
+        const auto dup1 = lead;
+        const auto dup2 = lead;
+        const std::vector<BcoColdCandidate> cands = {
+            {dup1.data(), static_cast<int64_t>(dup1.size())},
+            {dup2.data(), static_cast<int64_t>(dup2.size())},
+        };
+        const BcoColdSplitPlan plan = plan_bco_cold_prefix_split(
+            lead.data(), static_cast<int64_t>(lead.size()), 0, cands,
+            /*max_read=*/8192, INT64_MAX, /*kv_cow_align=*/4, /*min_prefix_len=*/68);
+        CHECK(plan.split_at == 0 && plan.saved_tokens == 0 && plan.shared_followers == 0);
+    }
+
+    // 8. Below min_gain or below min_prefix_len -> split_at == 0
+    {
+        const auto pfx = make_tokens(1, 500);
+        const auto lead = concat_tokens(pfx, make_tokens(500000, 100));
+        const auto f1 = concat_tokens(pfx, make_tokens(600000, 100));
+        const std::vector<BcoColdCandidate> cands = {{f1.data(), static_cast<int64_t>(f1.size())}};
+        // lead_resumed = 300 -> gain = 200 < 256
+        const BcoColdSplitPlan low_gain = plan_bco_cold_prefix_split(
+            lead.data(), static_cast<int64_t>(lead.size()), /*lead_resumed=*/300, cands,
+            /*max_read=*/8192, INT64_MAX, /*kv_cow_align=*/4, /*min_prefix_len=*/68, /*min_gain=*/256);
+        CHECK(low_gain.split_at == 0);
+        // min_prefix_len = 512 > 500
+        const BcoColdSplitPlan low_abs = plan_bco_cold_prefix_split(
+            lead.data(), static_cast<int64_t>(lead.size()), /*lead_resumed=*/0, cands,
+            /*max_read=*/8192, INT64_MAX, /*kv_cow_align=*/4, /*min_prefix_len=*/512, /*min_gain=*/256);
+        CHECK(low_abs.split_at == 0);
+    }
+
+    // 9. Long lead suffix reserves half max_read so short followers still coalesce
+    {
+        const auto pfx = make_tokens(1, 16384);
+        const auto lead = concat_tokens(pfx, make_tokens(500000, 12000));
+        const auto f1 = concat_tokens(pfx, make_tokens(600000, 200));
+        const auto f2 = concat_tokens(pfx, make_tokens(700000, 200));
+        const auto f3 = concat_tokens(pfx, make_tokens(800000, 200));
+        const std::vector<BcoColdCandidate> cands = {
+            {f1.data(), static_cast<int64_t>(f1.size())},
+            {f2.data(), static_cast<int64_t>(f2.size())},
+            {f3.data(), static_cast<int64_t>(f3.size())},
+        };
+        const BcoColdSplitPlan plan = plan_bco_cold_prefix_split(
+            lead.data(), static_cast<int64_t>(lead.size()), 0, cands,
+            /*max_read=*/8192, INT64_MAX, /*kv_cow_align=*/4, /*min_prefix_len=*/68);
+        CHECK(plan.split_at == 16384);
+        CHECK(plan.shared_followers == 3);
+        CHECK(plan.saved_tokens == 16384 * 3);
+    }
+
+    // 10. split_at == lead_len - 1 when lead and follower differ only on the last token
+    {
+        const auto pfx = make_tokens(1, 512);
+        auto lead = pfx;
+        lead.push_back(999001);
+        auto f1 = pfx;
+        f1.push_back(999002);
+        const std::vector<BcoColdCandidate> cands = {{f1.data(), static_cast<int64_t>(f1.size())}};
+        const BcoColdSplitPlan plan = plan_bco_cold_prefix_split(
+            lead.data(), static_cast<int64_t>(lead.size()), 0, cands,
+            /*max_read=*/256, INT64_MAX, /*kv_cow_align=*/4, /*min_prefix_len=*/68);
+        CHECK(plan.split_at == 512);
+        CHECK(plan.split_at == static_cast<int64_t>(lead.size()) - 1);
+        CHECK(plan.shared_followers == 1);
+        CHECK(plan.saved_tokens == 512);
+    }
+
+    // 11. Follower suffixes exceeding remaining max_read budget -> returns empty plan
+    {
+        const auto pfx = make_tokens(1, 1024);
+        const auto lead = concat_tokens(pfx, make_tokens(500000, 200));
+        const auto f1 = concat_tokens(pfx, make_tokens(600000, 400));
+        const std::vector<BcoColdCandidate> cands = {{f1.data(), static_cast<int64_t>(f1.size())}};
+        // max_read=256: lead_rem=199 -> lead_budget=199; f1 suffix_n=399 -> 199+399 > 256 -> 0 fit
+        const BcoColdSplitPlan plan = plan_bco_cold_prefix_split(
+            lead.data(), static_cast<int64_t>(lead.size()), 0, cands,
+            /*max_read=*/256, INT64_MAX, /*kv_cow_align=*/4, /*min_prefix_len=*/68);
+        CHECK(plan.split_at == 0 && plan.shared_followers == 0);
+    }
+
+    // 12. Stage-1 planned first_most upper bound preserved when Stage-2 first_most grows (e.g. active decode
+    //     finishes during Stage 1): max_read=2048, lead n=5120, follower shares [0, 2048) with suffix_n=1200,
+    //     Stage-1 first_most=512 -> Stage-2 first_most=2048.
+    {
+        const auto pfx = make_tokens(1, 2048);
+        const auto lead = concat_tokens(pfx, make_tokens(500000, 5120 - 2048));
+        const auto f1 = concat_tokens(pfx, make_tokens(600000, 1201));  // suffix_n = 1200
+        const std::vector<BcoColdCandidate> cands = {{f1.data(), static_cast<int64_t>(f1.size())}};
+        const int64_t max_read = 2048;
+        const int64_t planned_first_most = 512;
+        const int64_t stage2_unbounded_first_most = 2048;
+        const BcoColdSplitPlan plan = plan_bco_cold_prefix_split(
+            lead.data(), static_cast<int64_t>(lead.size()), 0, cands,
+            max_read, planned_first_most, /*kv_cow_align=*/4, /*min_prefix_len=*/68);
+        CHECK(plan.split_at == 2048);
+        CHECK(plan.shared_followers == 1);
+        CHECK(plan.saved_tokens == 2048);
+
+        const int64_t lead_rem = static_cast<int64_t>(lead.size()) - 1 - plan.split_at;  // 3071
+        const int64_t suffix_n = static_cast<int64_t>(f1.size()) - 1 - plan.split_at;    // 1200
+        // Without capping by planned_first_most, Stage-2 lead reserve would jump to 1024 and drop f1 (1024+1200 > 2048).
+        const int64_t uncapped_reserve =
+            strata::poly::bco_stage2_lead_reserve(lead_rem, max_read, stage2_unbounded_first_most);
+        CHECK(uncapped_reserve == 1024 && uncapped_reserve + suffix_n > max_read);
+        // Preserving min(stage2_first_most, planned_first_most) keeps lead_reserve == 512 so 512 + 1200 <= 2048!
+        const int64_t stage2_first_most = std::min<int64_t>(stage2_unbounded_first_most, planned_first_most);
+        const int64_t capped_reserve = strata::poly::bco_stage2_lead_reserve(lead_rem, max_read, stage2_first_most);
+        CHECK(capped_reserve == 512 && capped_reserve + suffix_n <= max_read);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -474,6 +789,9 @@ int main() {
     test_mid_drain_abort_leaves_co_done_false();
     test_degenerate_inputs();
     test_no_preempt_total_token_accounting();
+    test_cold_split_env_parser();
+    test_cold_split_stage2_lead_reserve();
+    test_cold_split_planner();
     if (failures) {
         std::fprintf(stderr, "bco_chunk_test: %d FAILED\n", failures);
         return 1;
