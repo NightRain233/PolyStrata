@@ -1111,7 +1111,7 @@ void run_cow_2seg_case(cudaStream_t st, const char* label, int kv_mode,
                                      sparse_case ? sel_cnt_ptr : nullptr,
                                      out_raw, d_scratch.ptr, part_floats,
                                      kv_mode, sparse_case, max_kv_cells, hd, n_head, n_kv, 0, n_rows, scale, st,
-                                     nullptr, nullptr, any_cow);
+                                     nullptr, nullptr, nullptr, any_cow);
         }
         if (out_gated) {
             ok = ok && q4_seg_attend(d_q.ptr, slots_ptr, row_map, d_at.ptr,
@@ -1119,7 +1119,7 @@ void run_cow_2seg_case(cudaStream_t st, const char* label, int kv_mode,
                                      sparse_case ? sel_cnt_ptr : nullptr,
                                      out_gated, d_scratch.ptr, part_floats,
                                      kv_mode, sparse_case, max_kv_cells, hd, n_head, n_kv, 0, n_rows, scale, st,
-                                     d_qg.ptr, q8_ptr, any_cow);
+                                     d_qg.ptr, q8_ptr, nullptr, any_cow);
         }
         if (!ok) {
             std::fprintf(stderr, "FAIL: q4_seg_attend returned false in %s kv=%s any_cow=%d\n",
@@ -1552,7 +1552,7 @@ void run_cow_2seg_bench(cudaStream_t st) {
                             bc.sparse ? d_sel_cnt.ptr : nullptr,
                             out_ptr, d_scratch.ptr, part_floats,
                             kv_mode, bc.sparse, max_kv_cells, hd, n_head, n_kv, 0, n_rows, scale, st,
-                            d_qg.ptr, d_q8.ptr, any_cow);
+                            d_qg.ptr, d_q8.ptr, nullptr, any_cow);
                         if (!ok) {
                             std::fprintf(stderr, "FAIL: bench q4_seg_attend returned false\n");
                             std::exit(1);
@@ -2404,12 +2404,14 @@ void run_cow_2seg_tests(cudaStream_t st, bool run_bench) {
                 if (out_raw) {
                     ok = ok && q4_seg_attend(d_q.ptr, slots_ptr, row_map, d_at.ptr, ids_p, sel_cap, cnt_p,
                                              out_raw, d_scratch.ptr, part_floats, kQsaSegQ8_0, true, sel_cap,
-                                             c_hd, c_n_head, c_n_kv, rs_arg, n_rows, scale, st, nullptr, nullptr, any_cow);
+                                             c_hd, c_n_head, c_n_kv, rs_arg, n_rows, scale, st, nullptr, nullptr,
+                                             nullptr, any_cow);
                 }
                 if (out_g) {
                     ok = ok && q4_seg_attend(d_q.ptr, slots_ptr, row_map, d_at.ptr, ids_p, sel_cap, cnt_p,
                                              out_g, d_scratch.ptr, part_floats, kQsaSegQ8_0, true, sel_cap,
-                                             c_hd, c_n_head, c_n_kv, rs_arg, n_rows, scale, st, d_qg.ptr, q8_p, any_cow);
+                                             c_hd, c_n_head, c_n_kv, rs_arg, n_rows, scale, st, d_qg.ptr, q8_p,
+                                             nullptr, any_cow);
                 }
                 if (!ok) {
                     std::fprintf(stderr, "FAIL: strided q4_seg_attend returned false in %s\n", label);

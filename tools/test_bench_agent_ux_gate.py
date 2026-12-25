@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ast
 import base64
+import ctypes
 import http.server
 import io
 import json
@@ -19,6 +20,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 import zlib
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
@@ -1459,6 +1461,231 @@ class BenchAgentUxGateTests(unittest.TestCase):
             ]
             self.assertFalse(gate.validate_responses_sse(inc_events)["valid"])
             self.assertTrue(gate.validate_responses_sse(inc_events, allow_incomplete=True)["valid"])
+
+    def test_18_win32_handle_count_rss_and_sample_resources(self) -> None:
+        fake_handle = 0x00000123456789AB  # 64-bit handle (> 32-bit range)
+
+        # Invalid or out-of-DWORD-range PIDs return None cleanly on win32 without calling OpenProcess or subprocess.
+        def fake_open_must_not_run(*_args: Any) -> int:
+            raise AssertionError("OpenProcess must not be called for invalid/out-of-range PID")
+
+        fake_k32_guard = types.SimpleNamespace(OpenProcess=fake_open_must_not_run)
+        with (
+            mock.patch.object(sys, "platform", "win32"),
+            mock.patch.object(gate.ctypes, "windll", types.SimpleNamespace(kernel32=fake_k32_guard), create=True),
+            mock.patch.object(gate.subprocess, "check_output", side_effect=AssertionError("must not spawn subprocess")),
+        ):
+            for bad_pid in (None, 0, -5, 0x1_0000_0000):
+                self.assertIsNone(gate.count_open_fds(bad_pid))
+                self.assertIsNone(gate.get_process_rss_mib(bad_pid))
+
+        # 1) count_open_fds on win32: success + CloseHandle called + argtypes/restype checked
+        closed_handles: list[int] = []
+        opened_calls: list[tuple[int, int, int]] = []
+
+        def fake_open_ok(access: int, inherit: int, pid: int) -> int:
+            opened_calls.append((access, inherit, pid))
+            return fake_handle
+
+        def fake_close(handle: int) -> int:
+            closed_handles.append(handle)
+            return 1
+
+        def fake_get_handles_ok(handle: int, count_ref: Any) -> int:
+            self.assertEqual(handle, fake_handle)
+            count_ref._obj.value = 317
+            return 1
+
+        fake_k32_ok = types.SimpleNamespace(
+            OpenProcess=fake_open_ok,
+            CloseHandle=fake_close,
+            GetProcessHandleCount=fake_get_handles_ok,
+        )
+        with (
+            mock.patch.object(sys, "platform", "win32"),
+            mock.patch.object(gate.ctypes, "windll", types.SimpleNamespace(kernel32=fake_k32_ok), create=True),
+            mock.patch.object(gate.subprocess, "check_output", side_effect=AssertionError("must not call lsof")),
+        ):
+            self.assertEqual(gate.count_open_fds(4321), 317)
+        self.assertEqual(opened_calls, [(0x1000, 0, 4321)])
+        self.assertEqual(closed_handles, [fake_handle])
+        self.assertEqual(fake_open_ok.argtypes, [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32])
+        self.assertEqual(fake_open_ok.restype, ctypes.c_void_p)
+        self.assertEqual(fake_close.argtypes, [ctypes.c_void_p])
+        self.assertEqual(fake_close.restype, ctypes.c_int)
+        self.assertEqual(fake_get_handles_ok.argtypes, [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)])
+        self.assertEqual(fake_get_handles_ok.restype, ctypes.c_int)
+
+        # 2) count_open_fds on win32: OpenProcess failure -> None, no CloseHandle, no lsof
+        closed_open_fail: list[int] = []
+
+        def fake_open_fail(access: int, inherit: int, pid: int) -> int:
+            return 0
+
+        def fake_close_unused(handle: int) -> int:
+            closed_open_fail.append(handle)
+            return 1
+
+        fake_k32_open_fail = types.SimpleNamespace(
+            OpenProcess=fake_open_fail,
+            CloseHandle=fake_close_unused,
+            GetProcessHandleCount=fake_get_handles_ok,
+        )
+        with (
+            mock.patch.object(sys, "platform", "win32"),
+            mock.patch.object(gate.ctypes, "windll", types.SimpleNamespace(kernel32=fake_k32_open_fail), create=True),
+            mock.patch.object(gate.subprocess, "check_output", side_effect=AssertionError("must not call lsof")),
+        ):
+            self.assertIsNone(gate.count_open_fds(4321))
+        self.assertEqual(closed_open_fail, [])
+
+        # 3) count_open_fds on win32: GetProcessHandleCount failure -> None, CloseHandle STILL called
+        closed_hc_fail: list[int] = []
+
+        def fake_close_hc_fail(handle: int) -> int:
+            closed_hc_fail.append(handle)
+            return 1
+
+        def fake_get_handles_fail(handle: int, count_ref: Any) -> int:
+            return 0
+
+        fake_k32_hc_fail = types.SimpleNamespace(
+            OpenProcess=fake_open_ok,
+            CloseHandle=fake_close_hc_fail,
+            GetProcessHandleCount=fake_get_handles_fail,
+        )
+        with (
+            mock.patch.object(sys, "platform", "win32"),
+            mock.patch.object(gate.ctypes, "windll", types.SimpleNamespace(kernel32=fake_k32_hc_fail), create=True),
+            mock.patch.object(gate.subprocess, "check_output", side_effect=AssertionError("must not call lsof")),
+        ):
+            self.assertIsNone(gate.count_open_fds(4321))
+        self.assertEqual(closed_hc_fail, [fake_handle])
+
+        # 4) get_process_rss_mib on win32: K32GetProcessMemoryInfo success (>4 GiB) + CloseHandle + argtypes/restype
+        closed_rss_ok: list[int] = []
+
+        def fake_close_rss_ok(handle: int) -> int:
+            closed_rss_ok.append(handle)
+            return 1
+
+        def fake_mem_info_ok(handle: int, pmc_ref: Any, cb: int) -> int:
+            self.assertEqual(handle, fake_handle)
+            pmc = pmc_ref._obj
+            self.assertEqual(cb, ctypes.sizeof(gate._Win32ProcessMemoryCounters))
+            self.assertEqual(pmc.cb, cb)
+            # 5120.5 MiB -> tests >4 GiB 64-bit c_size_t
+            pmc.WorkingSetSize = int(5120.5 * 1024 * 1024)
+            return 1
+
+        fake_k32_rss_ok = types.SimpleNamespace(
+            OpenProcess=fake_open_ok,
+            CloseHandle=fake_close_rss_ok,
+            K32GetProcessMemoryInfo=fake_mem_info_ok,
+        )
+        with (
+            mock.patch.object(sys, "platform", "win32"),
+            mock.patch.object(gate.ctypes, "windll", types.SimpleNamespace(kernel32=fake_k32_rss_ok), create=True),
+            mock.patch.object(gate.subprocess, "check_output", side_effect=AssertionError("must not call ps")),
+        ):
+            self.assertEqual(gate.get_process_rss_mib(9001), 5120.5)
+        self.assertEqual(closed_rss_ok, [fake_handle])
+        self.assertEqual(
+            fake_mem_info_ok.argtypes,
+            [ctypes.c_void_p, ctypes.POINTER(gate._Win32ProcessMemoryCounters), ctypes.c_uint32],
+        )
+        self.assertEqual(fake_mem_info_ok.restype, ctypes.c_int)
+
+        # 5) get_process_rss_mib on win32: psapi.GetProcessMemoryInfo fallback + failure closes handle without calling ps
+        closed_rss_psapi: list[int] = []
+
+        def fake_close_psapi(handle: int) -> int:
+            closed_rss_psapi.append(handle)
+            return 1
+
+        def fake_psapi_mem_ok(handle: int, pmc_ref: Any, cb: int) -> int:
+            pmc_ref._obj.WorkingSetSize = 256 * 1024 * 1024 + 524288  # 256.5 MiB
+            return 1
+
+        fake_windll_psapi = types.SimpleNamespace(
+            kernel32=types.SimpleNamespace(OpenProcess=fake_open_ok, CloseHandle=fake_close_psapi),
+            psapi=types.SimpleNamespace(GetProcessMemoryInfo=fake_psapi_mem_ok),
+        )
+        with (
+            mock.patch.object(sys, "platform", "win32"),
+            mock.patch.object(gate.ctypes, "windll", fake_windll_psapi, create=True),
+            mock.patch.object(gate.subprocess, "check_output", side_effect=AssertionError("must not call ps")),
+        ):
+            self.assertEqual(gate.get_process_rss_mib(9001), 256.5)
+        self.assertEqual(closed_rss_psapi, [fake_handle])
+
+        closed_rss_fail: list[int] = []
+
+        def fake_close_rss_fail(handle: int) -> int:
+            closed_rss_fail.append(handle)
+            return 1
+
+        def fake_mem_info_fail(handle: int, pmc_ref: Any, cb: int) -> int:
+            return 0
+
+        fake_k32_rss_fail = types.SimpleNamespace(
+            OpenProcess=fake_open_ok,
+            CloseHandle=fake_close_rss_fail,
+            K32GetProcessMemoryInfo=fake_mem_info_fail,
+        )
+        with (
+            mock.patch.object(sys, "platform", "win32"),
+            mock.patch.object(gate.ctypes, "windll", types.SimpleNamespace(kernel32=fake_k32_rss_fail), create=True),
+            mock.patch.object(gate.subprocess, "check_output", side_effect=AssertionError("must not call ps")),
+        ):
+            self.assertIsNone(gate.get_process_rss_mib(9001))
+        self.assertEqual(closed_rss_fail, [fake_handle])
+
+        # Missing windll returns None for both without calling lsof or ps.
+        with (
+            mock.patch.object(sys, "platform", "win32"),
+            mock.patch.object(gate.ctypes, "windll", None, create=True),
+            mock.patch.object(gate.subprocess, "check_output", side_effect=AssertionError("must not spawn subprocess")),
+        ):
+            self.assertIsNone(gate.count_open_fds(4321))
+            self.assertIsNone(gate.get_process_rss_mib(4321))
+
+        # 6) sample_resources integrates Win32 handles, RSS, and pagefile swap telemetry cleanly.
+        def fake_get_sys_info(info_ref: Any) -> None:
+            info_ref._obj.dwPageSize = 4096
+
+        def fake_enum_pf(cb: Any, ctx: Any) -> int:
+            pf_cls = gate.get_swap_used_mib.__globals__["_Win32EnumPageFileInfo"]
+            pf = pf_cls(cb=ctypes.sizeof(pf_cls), TotalSize=131072, TotalInUse=32768, PeakUsage=65536)
+            cb(ctx, ctypes.pointer(pf), "C:\\pagefile.sys")
+            return 1
+
+        def fake_winfunctype(*_sig: Any) -> Any:
+            return lambda fn: fn
+
+        combined_windll = types.SimpleNamespace(
+            kernel32=types.SimpleNamespace(
+                OpenProcess=fake_open_ok,
+                CloseHandle=fake_close_rss_ok,
+                GetProcessHandleCount=fake_get_handles_ok,
+                K32GetProcessMemoryInfo=fake_mem_info_ok,
+                GetSystemInfo=fake_get_sys_info,
+                K32EnumPageFilesW=fake_enum_pf,
+            )
+        )
+        with (
+            mock.patch.object(sys, "platform", "win32"),
+            mock.patch.object(gate.ctypes, "windll", combined_windll, create=True),
+            mock.patch.object(gate.ctypes, "WINFUNCTYPE", fake_winfunctype, create=True),
+            mock.patch.object(gate, "get_vram_used_mib", return_value=3072.0),
+            mock.patch.object(gate.subprocess, "check_output", side_effect=AssertionError("must not call lsof/ps/sysctl")),
+        ):
+            sample = gate.sample_resources(4321, 0, "win32_before")
+        self.assertEqual(sample["label"], "win32_before")
+        self.assertEqual(sample["open_fds"], 317)
+        self.assertEqual(sample["rss_mib"], 5120.5)
+        self.assertEqual(sample["swap_used_mib"], 128.0)
+        self.assertEqual(sample["vram_used_mib"], 3072.0)
 
 
 if __name__ == "__main__":

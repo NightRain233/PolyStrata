@@ -8734,21 +8734,21 @@ bool q4_qsa_attend_gated_try(const float* q, const uint16_t* keys, const uint16_
     const dim3 blocks(n_chunks, n_kv, rows);
     if (is_q8) {
         if (G <= 8)
-            q4_qsa_attend_split_kernel<true, 8, false><<<blocks, 256, 0, cs(stream)>>>(
-                q, nullptr, nullptr, kq8, vq8, QsaQ8PfxArg{}, sel_ids, sel_cap, sel_count,
+            q4_qsa_attend_split_kernel<true, 8><<<blocks, 256, 0, cs(stream)>>>(
+                q, nullptr, nullptr, kq8, vq8, sel_ids, sel_cap, sel_count,
                 part_acc, part_m, part_l, n_chunks, chunk_len, dim, n_head, n_kv, scale, ring);
         else
-            q4_qsa_attend_split_kernel<true, 16, false><<<blocks, 256, 0, cs(stream)>>>(
-                q, nullptr, nullptr, kq8, vq8, QsaQ8PfxArg{}, sel_ids, sel_cap, sel_count,
+            q4_qsa_attend_split_kernel<true, 16><<<blocks, 256, 0, cs(stream)>>>(
+                q, nullptr, nullptr, kq8, vq8, sel_ids, sel_cap, sel_count,
                 part_acc, part_m, part_l, n_chunks, chunk_len, dim, n_head, n_kv, scale, ring);
     } else {
         if (G <= 8)
-            q4_qsa_attend_split_kernel<false, 8, false><<<blocks, 256, 0, cs(stream)>>>(
-                q, keys, vals, Kvq8{}, Kvq8{}, QsaQ8PfxArg{}, sel_ids, sel_cap, sel_count,
+            q4_qsa_attend_split_kernel<false, 8><<<blocks, 256, 0, cs(stream)>>>(
+                q, keys, vals, Kvq8{}, Kvq8{}, sel_ids, sel_cap, sel_count,
                 part_acc, part_m, part_l, n_chunks, chunk_len, dim, n_head, n_kv, scale, ring);
         else
-            q4_qsa_attend_split_kernel<false, 16, false><<<blocks, 256, 0, cs(stream)>>>(
-                q, keys, vals, Kvq8{}, Kvq8{}, QsaQ8PfxArg{}, sel_ids, sel_cap, sel_count,
+            q4_qsa_attend_split_kernel<false, 16><<<blocks, 256, 0, cs(stream)>>>(
+                q, keys, vals, Kvq8{}, Kvq8{}, sel_ids, sel_cap, sel_count,
                 part_acc, part_m, part_l, n_chunks, chunk_len, dim, n_head, n_kv, scale, ring);
     }
     q4_qsa_merge_kernel<true><<<dim3(n_head, rows), 256, 0, cs(stream)>>>(
@@ -9785,7 +9785,6 @@ bool q4_gr_up_gate_mean_quant(int w_type, const void* w_up, const void* lo_xq, c
             }
 #else
             if (w_type == kTypeQ8Planes_Id) return false;
-            if (rows > 8) return false;
             if (!lo_xq || (hc_lr % 32) != 0) return false;
             static const bool gr_up_q8_mma_on = [] {
                 const char* v = std::getenv("STRATA_POLY_GR_UP_Q8_MMA");
@@ -14437,7 +14436,7 @@ __device__ __forceinline__ void seg_load_kv8_hip(const QsaSegSlot& sl, size_t ce
 #pragma unroll
         for (int j = 0; j < 8; ++j) out8[j] = float(b[j]) * sc;
     } else if constexpr (KV_MODE == kQsaSegNvfp4) {
-        load_k8_nvfp4<false>(static_cast<const uint8_t*>(prim), QsaNv4PfxArg{}, cell, kvh, n_kv, dim, d0, out8);
+        load_k8_nvfp4(static_cast<const uint8_t*>(prim), cell, kvh, n_kv, dim, d0, out8);
     } else {
         const int nb_head = dim >> 5;
         const int nb_row = n_kv * nb_head;
@@ -15005,7 +15004,7 @@ bool q4_seg_attend(const float* q, const QsaSegSlot* d_slots, QsaSegRowMap row_m
     if (part_floats < per_row_floats) {
         return q4_seg_attend_generic(q, d_slots, row_map, at, sel_ids, sel_cap, sel_count,
                                      out, kv_mode, sparse, dim, n_head, n_kv, q8_rs, rows, scale, stream,
-                                     qg, q8_out, any_cow);
+                                     qg, q8_out, d_row_map, any_cow);
     }
 
     const int max_rows_pass = std::max(1, (int) std::min<size_t>((size_t) rows, part_floats / per_row_floats));

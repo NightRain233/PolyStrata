@@ -4679,6 +4679,7 @@ void test_bell_add_q4_defer(std::mt19937& rng, cudaStream_t st) {
     std::printf("PASS bell_add_q4_defer (imm -> fo_, prev_inj ping-pong def -> r_, rows=1/3)\n");
 }
 #endif
+
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
 void test_step_indirect_meta_graph_replay(std::mt19937& rng, cudaStream_t st) {
     struct ReplayCase {

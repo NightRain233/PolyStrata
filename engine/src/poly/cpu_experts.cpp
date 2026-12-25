@@ -1,8 +1,8 @@
 // src/poly/cpu_experts.cpp - see the header.
 #include "cpu_experts.hpp"
 #include "cpu_iq_avx2_8row.hpp"
-#include "cpu_nvfp4_avx512.hpp"
 #include "cpu_nemo_avx2.hpp"
+#include "cpu_nvfp4_avx512.hpp"
 
 #if defined(__linux__)
 #include <pthread.h>
@@ -1300,16 +1300,16 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                         } else {
                             for (int q = 0; q < span;) {
                                 const int nr = q + 4 <= span ? 4 : 1;
-                                products(tg, n_embd, nr, m, gs_tile + q, e.gate + (size_t) (rb + q) * gu_row, gu_row, as,
-                                         use_scales ? dys : nullptr, use_x2_up ? qps : nullptr,
+                                products(tg, n_embd, nr, m, gs_tile + q, e.gate + (size_t) (rb + q) * gu_row, gu_row,
+                                         as, use_scales ? dys : nullptr, use_x2_up ? qps : nullptr,
                                          use_x2_up ? sds : nullptr);
                                 q += nr;
                             }
                         }
                     }
                     if (nvfp4_u) {
-                        cpu_nvfp4_avx512_rows(n_embd, span, m, &us_tile[0][0], kUses, e.up + (size_t) rb * u_row, u_row,
-                                              aus);
+                        cpu_nvfp4_avx512_rows(n_embd, span, m, &us_tile[0][0], kUses, e.up + (size_t) rb * u_row,
+                                              u_row, aus);
                     } else {
                         for (int q = 0; q < span;) {
                             const int nr = q + 4 <= span ? 4 : 1;

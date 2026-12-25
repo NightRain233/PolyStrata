@@ -2412,6 +2412,7 @@ void test_cuda_pinned_row_ring_parity(const fs::path& qwen4_s128_path) {
         expect(case_ok, label.c_str());
     }
 }
+
 }  // namespace
 #endif
 
@@ -10560,7 +10561,6 @@ int main(int argc, char** argv) {
         test_cuda_pinned_row_ring_parity(q4_ring_path);
     }
 #endif
-
 #if defined(STRATA_POLY_HAS_KV_COW) && !defined(STRATA_GPU_METAL)
     // 27. CUDA VMM zero-copy 2-segment KV CoW prefix sharing (STRATA_POLY_CUDA_KV_COW=1, Q8_0 & NVFP4).
     test_cuda_kv_cow_prefix_sharing(tmp.path);
@@ -10569,7 +10569,7 @@ int main(int argc, char** argv) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     // 28. CUDA/HIP moe_gather_add kernel parity: float4 fast path (n_embd=2048), scalar fallback (n_embd=259),
     //     unaligned pointer fallback, empty range (p0 == p1), single/multi-row, non-contiguous tok_ids, zero-work.
-    {
+    if (!only_26) {
         auto run_gather_case = [&](int n_embd, bool unaligned_dx, const char* label) -> bool {
             const int acc_rows = 64;
             // Unique non-contiguous token indices covering multi-row, single-row, and empty range (p0 == p1).
@@ -10679,6 +10679,7 @@ int main(int argc, char** argv) {
                "moe_gather_add: unaligned pointer fallback matches CPU reference");
     }
 #endif
+
     std::printf("%d checks, %d failed\n", checks, failed);
     return failed ? 1 : 0;
 }

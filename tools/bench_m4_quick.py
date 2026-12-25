@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import ctypes
 import datetime
 import json
 import math
@@ -179,8 +180,117 @@ def parse_macos_swapusage(text: str) -> float | None:
     return val
 
 
+class _Win32SystemInfo(ctypes.Structure):
+    _fields_ = [
+        ("dwOemId", ctypes.c_uint32),
+        ("dwPageSize", ctypes.c_uint32),
+        ("lpMinimumApplicationAddress", ctypes.c_void_p),
+        ("lpMaximumApplicationAddress", ctypes.c_void_p),
+        ("dwActiveProcessorMask", ctypes.c_size_t),
+        ("dwNumberOfProcessors", ctypes.c_uint32),
+        ("dwProcessorType", ctypes.c_uint32),
+        ("dwAllocationGranularity", ctypes.c_uint32),
+        ("wProcessorLevel", ctypes.c_uint16),
+        ("wProcessorRevision", ctypes.c_uint16),
+    ]
+
+
+class _Win32EnumPageFileInfo(ctypes.Structure):
+    _fields_ = [
+        ("cb", ctypes.c_uint32),
+        ("Reserved", ctypes.c_uint32),
+        ("TotalSize", ctypes.c_size_t),
+        ("TotalInUse", ctypes.c_size_t),
+        ("PeakUsage", ctypes.c_size_t),
+    ]
+
+
+def _win32_pagefile_pages_to_mib(total_in_use_pages: int, page_size: int) -> float:
+    """Convert Windows pagefile in-use page count and page size into MiB."""
+    if total_in_use_pages <= 0 or page_size <= 0:
+        return 0.0
+    return (int(total_in_use_pages) * int(page_size)) / (1024.0 * 1024.0)
+
+
+_WIN32_ENUM_PAGEFILE_CB_LOCK = threading.Lock()
+_WIN32_ENUM_PAGEFILE_CB_CACHE: tuple[Any, Any] | None = None
+
+
+def _get_win32_enum_pagefile_cb_type(winfunctype: Any) -> Any:
+    """Return a cached WINFUNCTYPE callback type for EnumPageFilesW per winfunctype factory."""
+    global _WIN32_ENUM_PAGEFILE_CB_CACHE
+    cached = _WIN32_ENUM_PAGEFILE_CB_CACHE
+    if cached is not None and cached[0] is winfunctype:
+        return cached[1]
+    with _WIN32_ENUM_PAGEFILE_CB_LOCK:
+        cached = _WIN32_ENUM_PAGEFILE_CB_CACHE
+        if cached is not None and cached[0] is winfunctype:
+            return cached[1]
+        cb_type = winfunctype(
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.POINTER(_Win32EnumPageFileInfo),
+            ctypes.c_wchar_p,
+        )
+        _WIN32_ENUM_PAGEFILE_CB_CACHE = (winfunctype, cb_type)
+        return cb_type
+
+
+def _get_win32_swap_used_mib() -> float | None:
+    """Return total in-use Windows pagefile size in MiB via K32EnumPageFilesW/psapi."""
+    windll = getattr(ctypes, "windll", None)
+    winfunctype = getattr(ctypes, "WINFUNCTYPE", None)
+    if windll is None or winfunctype is None:
+        return None
+    try:
+        kernel32 = windll.kernel32
+        get_system_info = kernel32.GetSystemInfo
+        sys_info_argtypes = (ctypes.POINTER(_Win32SystemInfo),)
+        if tuple(getattr(get_system_info, "argtypes", None) or ()) != sys_info_argtypes:
+            get_system_info.argtypes = list(sys_info_argtypes)
+        if not hasattr(get_system_info, "restype") or get_system_info.restype is not None:
+            get_system_info.restype = None
+
+        sys_info = _Win32SystemInfo()
+        get_system_info(ctypes.byref(sys_info))
+        page_size = int(sys_info.dwPageSize)
+        if page_size <= 0:
+            return None
+
+        enum_page_files = getattr(kernel32, "K32EnumPageFilesW", None)
+        if enum_page_files is None:
+            psapi = getattr(windll, "psapi", None)
+            if psapi is None:
+                return None
+            enum_page_files = getattr(psapi, "EnumPageFilesW", None)
+        if enum_page_files is None:
+            return None
+
+        cb_type = _get_win32_enum_pagefile_cb_type(winfunctype)
+        enum_argtypes = (cb_type, ctypes.c_void_p)
+        if tuple(getattr(enum_page_files, "argtypes", None) or ()) != enum_argtypes:
+            enum_page_files.argtypes = list(enum_argtypes)
+        if getattr(enum_page_files, "restype", None) is not ctypes.c_int:
+            enum_page_files.restype = ctypes.c_int
+
+        total_in_use_pages = 0
+
+        def _callback(_ctx: Any, info_ptr: Any, _filename: Any) -> int:
+            nonlocal total_in_use_pages
+            if bool(info_ptr):
+                total_in_use_pages += int(info_ptr.contents.TotalInUse)
+            return 1
+
+        cb = cb_type(_callback)
+        if not enum_page_files(cb, None):
+            return None
+        return _win32_pagefile_pages_to_mib(total_in_use_pages, page_size)
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
 def get_swap_used_mib() -> float | None:
-    """Return host swap used in MiB (macOS sysctl, Linux /proc/meminfo fallback, else None)."""
+    """Return host swap used in MiB (macOS sysctl, Linux /proc/meminfo, Windows Win32 pagefiles, else None)."""
     if sys.platform == "darwin":
         try:
             out = subprocess.check_output(["sysctl", "-n", "vm.swapusage"], text=True, stderr=subprocess.DEVNULL)
@@ -200,6 +310,8 @@ def get_swap_used_mib() -> float | None:
                 return max(0.0, (total_kb - free_kb) / 1024.0)
         except OSError:
             return None
+    if sys.platform == "win32":
+        return _get_win32_swap_used_mib()
     return None
 
 

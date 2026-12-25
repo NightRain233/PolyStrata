@@ -208,7 +208,6 @@ protected:
                       const PolyCommitPath* paths = nullptr) override;
     void on_abandon_step() override;
     void on_drop_recordings() override;
-    size_t drop_extra_recordings() override;
     size_t arch_graph_count() const noexcept override;
     void clear_arch_graphs() override;
     void on_keep_truncate(int64_t new_pos, int kept, int win) override;
@@ -875,12 +874,12 @@ private:
 #if defined(STRATA_GPU_METAL)
     static bool metal_idx_pool_fp16_enabled() noexcept;
     static bool metal_kv_cold_interleave_enabled() noexcept;
-    static int metal_kv_cold_io_threads() noexcept;
-    static bool metal_qsa_hk_qkv_overlap_enabled() noexcept;
     static bool metal_gpu_ple_enabled() noexcept;
     static bool metal_mtp_chain_enabled() noexcept;
     static int metal_mtp_chain_k() noexcept;
     static bool metal_df2_fuse_next_enabled() noexcept;
+    static int metal_kv_cold_io_threads() noexcept;
+    static bool metal_qsa_hk_qkv_overlap_enabled() noexcept;
     void drop_qwen4_metal_graphs();
 #elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
     static bool cuda_gdn_state_bf16_enabled() noexcept;
@@ -1379,6 +1378,16 @@ private:
     bool df2_mega_inflight_ = false;
     QsaSegSlot* d_seg_slots_ = nullptr;
     int seg_slot_stride_ = 0;
+#if !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    bool step_multi_seg_max_room_ok(int R) const noexcept;
+    Q4StepIndirectMeta* d_step_indirect_meta_ = nullptr;
+    Q4StepIndirectMeta* h_step_meta_ = nullptr;
+    const QsaSegRowMap* d_active_row_map_ = nullptr;
+    bool step_indirect_meta_active_ = false;
+    int step_indirect_meta_rows_ = 0;
+#elif !defined(STRATA_GPU_SYCL)
+    bool step_multi_seg_max_room_ok(int R) const noexcept;
+#endif
     void sync_seg_slots_table();
 #if !defined(STRATA_GPU_SYCL)
     bool draft_graph_ = false;
@@ -1387,14 +1396,6 @@ private:
     size_t drop_draft_graphs() noexcept;
     template <class F>
     bool run_draft_graph(const DraftGraphKey& key, F&& work);
-    bool step_multi_seg_max_room_ok(int R) const noexcept;
-#if !defined(STRATA_USE_HIP)
-    Q4StepIndirectMeta* d_step_indirect_meta_ = nullptr;
-    Q4StepIndirectMeta* h_step_meta_ = nullptr;
-    const QsaSegRowMap* d_active_row_map_ = nullptr;
-    bool step_indirect_meta_active_ = false;
-    int step_indirect_meta_rows_ = 0;
-#endif
 #endif
 #endif
     bool ro_verify_en_ = true;

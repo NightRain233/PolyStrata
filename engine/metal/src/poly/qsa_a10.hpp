@@ -189,6 +189,7 @@ void qsa_a10_launch_merge_raw(const float* part_acc, const float* part_m, const 
                               bool want_xh, bool want_q8,
                               int n_splits, int n_head, int rows, void* stream,
                               bool use_w8 = true);
+
 }  // namespace metal_detail
 
 /// Opt-in Apple10 multi-sequence NVFP4-G16 QSA attend toggle (1-seg and 2-seg CoW)

@@ -1280,6 +1280,7 @@ void qsa_a10_launch_merge_raw(const float* part_acc, const float* part_m, const 
                          qg, out_xh, out_f32, q8_out, want_xh, want_q8,
                          n_splits, n_head, rows, stream, use_w8);
 }
+
 }  // namespace metal_detail
 
 void metal_qsa_a10_fast_set_override(int v) noexcept {

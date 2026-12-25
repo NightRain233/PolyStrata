@@ -4916,9 +4916,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "",
-   "owner": "",
-   "note": "",
+   "status": "research",
+   "owner": "poly",
+   "note": "1: print per-call CPU expert timing and sparse-down activation density stats to stderr (default off; engine/src/poly/cpu_experts.cpp)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -5530,6 +5530,39 @@
    "status": "rollback",
    "owner": "",
    "note": "AngelSpec D-cut adaptive verification depth is on by default for speculative drafting; STRATA_DCUT=0 disables it.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DECISION_MODE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 3868,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "558c16c16d",
+   "first_date": "2026-12-23",
+   "since": null,
+   "last_commit": "558c16c16d",
+   "last_date": "2026-12-23",
+   "status": "opt-in",
+   "owner": "poly-engine",
+   "note": "Off by default. Set to 1 on both the server and engine to enable first-token scoring for classifier and systemone requests.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -23324,13 +23357,13 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 7231,
+     "line": 7251,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     },
     {
      "file": "engine/metal/src/poly/dflash2_poly.cpp",
-     "line": 616,
+     "line": 623,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
@@ -23470,7 +23503,7 @@
     }
    ],
    "parse": "string",
-   "default_state": null,
+   "default_state": "off",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -24110,7 +24143,7 @@
     }
    ],
    "parse": "string",
-   "default_state": null,
+   "default_state": "off",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -24409,7 +24442,7 @@
     }
    ],
    "parse": "string",
-   "default_state": null,
+   "default_state": "off",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -24640,7 +24673,7 @@
     }
    ],
    "parse": "string",
-   "default_state": null,
+   "default_state": "off",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -24799,13 +24832,13 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/dflash2_poly.cpp",
-     "line": 10023,
+     "line": 10833,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
    ],
    "parse": "flag",
-   "default_state": null,
+   "default_state": "off",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -26277,7 +26310,7 @@
     }
    ],
    "parse": "string",
-   "default_state": null,
+   "default_state": "off",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -26565,6 +26598,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_GEMM_SWIZZLE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/gemm_swizzle.cpp",
+     "line": 43,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Apple10 Metal 4 MPP 2D Swizzle-M (GROUP_M=8) dense GEMM with 64x64_sg2 and 128x64_sg4 tiles for FP16/BF16 and per-row INT8 prefill (0=off [default], 1=on; fails closed on non-Apple10 with 0 extra pipelines and 0 extra bytes).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_GEMM_TILES",
    "backends": [
     "metal"
@@ -26743,7 +26809,7 @@
     }
    ],
    "parse": "string",
-   "default_state": null,
+   "default_state": "off",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -27040,7 +27106,7 @@
     }
    ],
    "parse": "string",
-   "default_state": null,
+   "default_state": "off",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -29451,9 +29517,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "",
-   "owner": "",
-   "note": "",
+   "status": "rollback",
+   "owner": "poly/metal",
+   "note": "0: disable the 2-bit shortlist LM head screening path for greedy plain/window picks and draft MTP on Metal NemoChonk (default on; engine/metal/src/poly/nemochonk_engine_metal.cpp)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -29484,9 +29550,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "",
-   "owner": "",
-   "note": "",
+   "status": "rollback",
+   "owner": "poly/metal",
+   "note": "0: disable Metal 4 MPP kernels for NemoChonk MXFP4 MoE up/down prefill chunks with >=256 rows (default on; engine/metal/src/poly/nemochonk_engine_metal.cpp)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -29517,9 +29583,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "",
-   "owner": "",
-   "note": "",
+   "status": "rollback",
+   "owner": "poly/metal",
+   "note": "0: disable GPU-chained multi-step MTP drafting on Metal NemoChonk and fall back to step-by-step host drafting (default on; engine/metal/src/poly/nemochonk_engine_metal.cpp)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -29550,9 +29616,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "",
-   "owner": "",
-   "note": "",
+   "status": "rollback",
+   "owner": "poly/metal",
+   "note": "0: disable read-only GDP state speculative verify on Metal NemoChonk and roll back to snapshot/replay verify (default on; engine/metal/src/poly/nemochonk_engine_metal.cpp)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -29583,9 +29649,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "",
-   "owner": "",
-   "note": "",
+   "status": "rollback",
+   "owner": "poly/metal",
+   "note": "0: disable tiled MXFP4 sparse-down MoE kernels on Metal NemoChonk and fall back to generic expert paths (default on; engine/metal/src/poly/nemochonk_engine_metal.cpp)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -29696,7 +29762,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 11838,
+     "line": 12923,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -31145,7 +31211,7 @@
     }
    ],
    "parse": "string",
-   "default_state": null,
+   "default_state": "off",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -31200,13 +31266,13 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/qsa_a10.cpp",
-     "line": 1380,
+     "line": 1391,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
    ],
-   "parse": "string",
-   "default_state": null,
+   "parse": "flag",
+   "default_state": "off",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -31794,13 +31860,13 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/qwen4.cpp",
-     "line": 736,
+     "line": 737,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
    ],
-   "parse": "string",
-   "default_state": null,
+   "parse": "flag",
+   "default_state": "off",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -33412,14 +33478,14 @@
    "reads": [
     {
      "file": "engine/src/poly/guesses.hpp",
-     "line": 489,
+     "line": 609,
      "backend": "metal",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
    "default_state": "off",
-   "code_default": null,
+   "code_default": "0",
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
@@ -36111,7 +36177,7 @@
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 2802,
+     "line": 2985,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -36163,9 +36229,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "",
-   "owner": "",
-   "note": "",
+   "status": "rollback",
+   "owner": "poly",
+   "note": "0: disable split-K decode attention (attend_split_kernel) for NemoChonk single-token decode and fall back to single-block attention (default on; engine/src/poly/nemochonk_kernels.cu)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -36223,9 +36289,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "",
-   "owner": "",
-   "note": "",
+   "status": "rollback",
+   "owner": "poly",
+   "note": "CUDA: default on (=1 enables SM80+ Tensor Core attention for rows>=64; >=2 lowers threshold to rows>=1; =0 disables and falls back to scalar/split attention). HIP: opt-in (=1 enables RDNA4 WMMA prompt attention for rows>=64; default off) (engine/src/poly/nemochonk_kernels.cu, docs/NEMOCHONK.md)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -36258,9 +36324,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "",
-   "owner": "",
-   "note": "",
+   "status": "research",
+   "owner": "poly",
+   "note": "1: print per-layer NemoChonk decode GPU vs CPU routed-expert counts to stderr (default off; engine/src/poly/nemochonk.cpp)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -36291,9 +36357,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "",
-   "owner": "",
-   "note": "",
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "1: enable per-layer CUDA/HIP decode graph capture for NemoChonk single-token GDP layers (default off; engine/src/poly/nemochonk.cpp)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -36324,9 +36390,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "",
-   "owner": "",
-   "note": "",
+   "status": "default",
+   "owner": "poly",
+   "note": "Max VRAM-resident routed experts allowed for the NemoChonk MTP draft block (default 16 on <=12 GiB GPUs when slot_bytes > 3 MiB, uncapped otherwise; engine/src/poly/nemochonk.cpp)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -36357,9 +36423,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "",
-   "owner": "",
-   "note": "",
+   "status": "research",
+   "owner": "poly",
+   "note": "1: call cudaStreamQuery() to flush the GPU command buffer after queued NemoChonk work (default off; engine/src/poly/nemochonk.cpp)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -36390,9 +36456,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "",
-   "owner": "",
-   "note": "",
+   "status": "rollback",
+   "owner": "poly",
+   "note": "0: disable the CUDA zero-barrier float4 GDP recurrence kernel (gdp_recurrence_f4_kernel) and fall back to the generic GDP recurrence kernel (default on on CUDA; engine/src/poly/nemochonk_kernels.cu)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -36431,9 +36497,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "",
-   "owner": "",
-   "note": "",
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in host RAM expert cache budget in MiB for NemoChonk (0 or unset off; auto/prefetch or MiB number locks cold experts in RAM via mlock/VirtualLock and prefetches remaining cold experts; alias NC_HOST_CACHE_MIB; engine/src/poly/nemochonk.cpp, docs/NEMOCHONK.md)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -36474,9 +36540,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "",
-   "owner": "",
-   "note": "",
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Controls dynamic expert swaps when STRATA_NEMO_HOST_CACHE_MB is enabled: on Linux opt-in (=1 keeps VRAM experts' source pages locked and leaves swaps on; default off); on Windows swaps stay on unless =0 (engine/src/poly/nemochonk.cpp, docs/NEMOCHONK.md)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -36507,9 +36573,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "",
-   "owner": "",
-   "note": "",
+   "status": "rollback",
+   "owner": "poly",
+   "note": "0: disable the specialized 4-head 128-dim lightning indexer kernel (idx_score4) and fall back to generic idx_score_f16 (default on; engine/src/poly/nemochonk.cpp)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -36544,9 +36610,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "",
-   "owner": "",
-   "note": "",
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "1: enable RDNA4 (gfx12) WMMA prompt lightning indexer scoring for rows>=16 on HIP NemoChonk (default off, scalar path; engine/src/poly/nemochonk_kernels.cu, docs/NEMOCHONK.md)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -36583,9 +36649,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "",
-   "owner": "",
-   "note": "",
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "1: enable multi-lane native_mmvq_slots dispatch for VRAM-resident NemoChonk routed experts during CUDA decode and verify windows (default off; engine/src/poly/nemochonk.cpp)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -36616,9 +36682,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "",
-   "owner": "",
-   "note": "",
+   "status": "rollback",
+   "owner": "poly",
+   "note": "0: disable batched mixed-quant decode projections (native_mmvq_mixed / native_mmvq_mixed_rows) in NemoChonk decode_q8_many() and fall back to separate lin() launches (default on; engine/src/poly/nemochonk.cpp)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -36649,9 +36715,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "",
-   "owner": "",
-   "note": "",
+   "status": "research",
+   "owner": "poly",
+   "note": "1: override the <=10 GiB GPU guard that disables NemoChonk MTP drafting when VRAM expert coverage is low (default off; engine/src/poly/nemochonk.cpp)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -36684,9 +36750,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "",
-   "owner": "",
-   "note": "",
+   "status": "research",
+   "owner": "poly",
+   "note": "NemoChonk phase-timing profiler mode: 0 off (default), 1 sync stream at each phase boundary for device times, 2 host-side times only (engine/src/poly/nemochonk.cpp)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -36717,9 +36783,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "",
-   "owner": "",
-   "note": "",
+   "status": "research",
+   "owner": "poly",
+   "note": "Number of frames averaged per printed line when STRATA_NEMO_PROFILE is enabled (default 16, clamped to >=16; engine/src/poly/nemochonk.cpp)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -36752,9 +36818,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "",
-   "owner": "",
-   "note": "",
+   "status": "rollback",
+   "owner": "poly",
+   "note": "0: disable the grouped GPU MoE prompt prefill path (gemm_iq_i8_grouped) and run prompt routed experts on CPU (default on; engine/src/poly/nemochonk.cpp, docs/NEMOCHONK.md)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -36785,9 +36851,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "",
-   "owner": "",
-   "note": "",
+   "status": "research",
+   "owner": "poly",
+   "note": "1: log per-layer NemoChonk prompt MoE routing, copy, and GPU/CPU execution stats to stderr (default off; engine/src/poly/nemochonk.cpp)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -36818,9 +36884,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "",
-   "owner": "",
-   "note": "",
+   "status": "research",
+   "owner": "poly",
+   "note": "Set to compare NemoChonk GPU top-k routing IDs and weights against the CPU router on every prompt chunk and report mismatches (default off; engine/src/poly/nemochonk.cpp)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -36854,9 +36920,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "",
-   "owner": "",
-   "note": "",
+   "status": "default",
+   "owner": "poly",
+   "note": "Prompt grouped-expert route chunk size for NemoChonk GPU prefill (default 512, clamped to 64..4096; engine/src/poly/nemochonk.cpp, docs/NEMOCHONK.md)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -36890,9 +36956,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "",
-   "owner": "",
-   "note": "",
+   "status": "rollback",
+   "owner": "poly",
+   "note": "0: disable GPU top-k expert routing for NemoChonk prompt chunks and fall back to CPU routing (default on; engine/src/poly/nemochonk.cpp)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -36923,9 +36989,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "",
-   "owner": "",
-   "note": "",
+   "status": "rollback",
+   "owner": "poly",
+   "note": "0: disable read-only GDP state speculative window verification on CUDA/HIP NemoChonk and fall back to snapshot/replay verify (default on; engine/src/poly/nemochonk.cpp)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -36959,9 +37025,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "",
-   "owner": "",
-   "note": "",
+   "status": "default",
+   "owner": "poly",
+   "note": "Number of query rows scored per lightning indexer launch in NemoChonk (default 64, or 16 for small prompt buffers; valid range 1..256; engine/src/poly/nemochonk.cpp, docs/NEMOCHONK.md)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -36994,9 +37060,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "",
-   "owner": "",
-   "note": "",
+   "status": "default",
+   "owner": "poly",
+   "note": "GPU prompt expert streaming staging-ring size in MiB for NemoChonk (default auto by VRAM: 64/128/256/512 MiB static, 512 MiB lent; 0 disables ring allocation; engine/src/poly/nemochonk.cpp, docs/NEMOCHONK.md)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -37029,9 +37095,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "",
-   "owner": "",
-   "note": "",
+   "status": "rollback",
+   "owner": "poly",
+   "note": "0: disable streaming frequently reused uncached NemoChonk routed experts through the GPU staging ring during prompt prefill (default on; engine/src/poly/nemochonk.cpp, docs/NEMOCHONK.md)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -37064,9 +37130,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "",
-   "owner": "",
-   "note": "",
+   "status": "default",
+   "owner": "poly",
+   "note": "Minimum uses in a NemoChonk prompt chunk before an uncached routed expert is streamed into the GPU staging ring (default 16; engine/src/poly/nemochonk.cpp, docs/NEMOCHONK.md)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -46310,13 +46376,13 @@
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 5636,
+     "line": 6219,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": null,
+   "default_state": "off",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -46739,7 +46805,7 @@
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 4020,
+     "line": 4376,
      "backend": "cuda-hip",
      "fn": "env_flag_truthy"
     }
@@ -46904,7 +46970,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 15505,
+     "line": 17548,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -47720,9 +47786,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "",
-   "owner": "",
-   "note": "",
+   "status": "rollback",
+   "owner": "poly",
+   "note": "0: disable 4-row AVX2/AVX-VNNI CPU expert dot kernels (cpu_nemo_dot_x4) for Q2_K/IQ2_XXS/IQ2_XS/IQ1_S/IQ2_S/MXFP4 weights and fall back to 1-row kernels (default on when AVX2 is available; engine/src/poly/cpu_experts.cpp)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -47734,7 +47800,7 @@
    "reads": [
     {
      "file": "engine/src/poly/cpu_experts.cpp",
-     "line": 230,
+     "line": 354,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -47786,9 +47852,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "",
-   "owner": "",
-   "note": "",
+   "status": "rollback",
+   "owner": "poly",
+   "note": "0: disable non-zero activation-block skipping for ungated squared-ReLU CPU down-projections when cpu_nemo_dot_x4 is active (default on; engine/src/poly/cpu_experts.cpp)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -47854,9 +47920,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "",
-   "owner": "",
-   "note": "",
+   "status": "rollback",
+   "owner": "poly",
+   "note": "0: disable 2-weight-row AVX-512 prepared-activation MXFP4 CPU expert kernels (up/down) and fall back to generic CPU kernels (default on when AVX-512 is available; engine/src/poly/cpu_experts.cpp, docs/NEMOCHONK.md)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -47868,7 +47934,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 15558,
+     "line": 16604,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -47934,7 +48000,7 @@
    "reads": [
     {
      "file": "engine/src/poly/cuda_moe_agg.hpp",
-     "line": 60,
+     "line": 92,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -47967,7 +48033,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 15526,
+     "line": 16598,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -48000,7 +48066,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 15554,
+     "line": 16600,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -48028,13 +48094,20 @@
   {
    "name": "STRATA_POLY_CUDA_AGG_WIN_OUTER",
    "backends": [
+    "cuda",
     "cuda-hip"
    ],
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 15517,
+     "line": 17500,
      "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 6651,
+     "backend": "cuda",
      "fn": "getenv"
     }
    ],
@@ -48054,7 +48127,7 @@
    "last_date": null,
    "status": "opt-in",
    "owner": "poly",
-   "note": "Opt-in Window-Outer multi-window prefill mode for STRATA_POLY_CUDA_MOE_AGG=1 (0/unset=off, 1=8192 tokens, positive integer clamped to [2048, 16384]). Eliminates host residual h_res_buf_ PCIe traffic and enables deferred layer_tail across multi-window prefills, with automatic OOM fallback.",
+   "note": "Opt-in Window-Outer multi-window prefill mode for STRATA_POLY_CUDA_MOE_AGG=1 (0/unset=off, 1=8192 tokens, positive integer clamped to [2048, 16384] by default or [2048, 20480] when STRATA_POLY_CUDA_AGG_RING_STAGE > 0). Eliminates host residual h_res_buf_ PCIe traffic and enables deferred layer_tail across multi-window prefills, with automatic OOM fallback.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -48178,7 +48251,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 553,
+     "line": 681,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -48211,7 +48284,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 2668,
+     "line": 2767,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -48317,7 +48390,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cu",
-     "line": 7360,
+     "line": 7790,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -48373,7 +48446,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 498,
+     "line": 546,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -48396,13 +48469,20 @@
   {
    "name": "STRATA_POLY_CUDA_MOE_AGG",
    "backends": [
+    "cuda",
     "cuda-hip"
    ],
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 15516,
+     "line": 17495,
      "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 6648,
+     "backend": "cuda",
      "fn": "getenv"
     }
    ],
@@ -48662,7 +48742,7 @@
    "reads": [
     {
      "file": "engine/src/poly/dense_tc.cu",
-     "line": 502,
+     "line": 504,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -48695,7 +48775,7 @@
    "reads": [
     {
      "file": "engine/src/poly/dense_tc.cu",
-     "line": 515,
+     "line": 517,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -50349,7 +50429,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 1328,
+     "line": 1482,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -51231,7 +51311,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cu",
-     "line": 5956,
+     "line": 9643,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -51327,39 +51407,6 @@
    "status": "opt-in",
    "owner": "poly",
    "note": "Opt-in (default 0; requires --hc-fp8 / STRATA_POLY_HC_FP8=1 on CUDA): load-time merges separate hc_*.down + hc_*.inject into a single row-scaled FP8 down_inject matrix for the 3-kernel decode PDL chain, and enables fused BF16 TC q4_gr_up_mean_tc + gr_xn-skipping norm_encode with out_inv for FP8 HC prefill.",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_POLY_HC_FP8_UP_TC",
-   "backends": [
-    "cuda"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/hc_fp8.cu",
-     "line": 1764,
-     "backend": "cuda",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": "off",
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
-   "since": null,
-   "last_commit": null,
-   "last_date": null,
-   "status": "opt-in",
-   "owner": "poly",
-   "note": "Opt-in (default 0; requires --hc-fp8 + STRATA_POLY_HC_FP8_GR_OPT=1 on CUDA SM89+): use native FP8 E4M3 m16n8k32 Tensor Core gr_up_mean_tc directly on row-scaled FP8 up weights in prefill, eliminating dequant_bf16 and reusing gr_wup_ scratch.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -53262,7 +53309,7 @@
    "last_date": "2026-12-24",
    "status": "opt-in",
    "owner": "poly",
-   "note": "Opt-in (default OFF; accepts 1/true/on/yes ASCII case-insensitively): fuse SwiGLU + clamp directly into two-term NVFP4 activation quantization on Blackwell sm_120 (STRATA_PREFILL_NVFP4=w4a4x2), eliminating the FP32 hx_ HBM round-trip between gate/up and down projections (bit-exact 0-ULP vs swiglu_clamp_rows + nvfp4_x2_quantize; engine/src/poly/mmq_nvfp4_x2.cu).",
+   "note": "Opt-in (default OFF; accepts 1/true/on/yes ASCII case-insensitively): fuse SwiGLU + clamp directly into two-term NVFP4 activation quantization on Blackwell sm_120 (STRATA_PREFILL_NVFP4=w4a4x2) in both standard MoE prefill and cuda_moe_rows_agg when active, eliminating the FP32 hx_ HBM round-trip between gate/up and down projections (bit-exact 0-ULP vs swiglu_clamp_rows + nvfp4_x2_quantize; engine/src/poly/mmq_nvfp4_x2.cu).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -53591,7 +53638,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 5690,
+     "line": 6640,
      "backend": "cuda-hip",
      "fn": "getenv"
     }

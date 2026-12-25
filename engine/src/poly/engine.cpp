@@ -1,6 +1,7 @@
 // src/poly/engine.cpp - see the header.  What every architecture shares: the files, the weights' way to VRAM, the
 // routed experts (the cache, the CPU, a prompt batch), the sequence's state, and the calls that feed tokens.
 #include "engine.hpp"
+#include "decision.hpp"
 #include "batch_df2_buckets.hpp"
 #include "bell_limits.hpp"
 #include "bell_obs.hpp"
@@ -15849,24 +15850,23 @@ void Engine::plan_ahead(Layer& L, int il, bool uncapped) {
     L.ahead.clear();
     for (int e = 0; e < n_expert_; ++e)
         if (!L.slot[(size_t) e]) L.ahead.push_back(e);
-    const bool bulk_pin_on = !bulk_pin_empty();
     int half = 0;
     bool ring_ok = false;
-    bool bulk_prioritized = false;
+    size_t cap = L.ahead.size();
     if (!uncapped) {
-        size_t cap = stage_bytes_ / (L.gu_step + L.d_bytes);
+        cap = stage_bytes_ / (L.gu_step + L.d_bytes);
         ring_ok = stage_ring_enabled() && ring_plan_for(L, &half);
         if (ring_ok)
             cap = std::min(cap, (size_t) 2 * (size_t) half);   // two rounds, a half each
-        bulk_prioritized = bulk_pin_on && !prior_.empty() && L.ahead.size() > cap;
-        if (!prior_.empty() && (!bulk_pin_on || L.ahead.size() > cap)) {
-            const int64_t* used = prior_.data() + (size_t) il * n_expert_;
-            std::stable_sort(L.ahead.begin(), L.ahead.end(), [used](int32_t a, int32_t b) { return used[a] > used[b]; });
-        }
-        L.ahead.resize(std::min(L.ahead.size(), cap));
-    } else if (!prior_.empty() && !bulk_pin_on) {
+    }
+    const bool bulk_pin_on = !bulk_pin_empty();
+    const bool bulk_prioritized = bulk_pin_on && !prior_.empty() && L.ahead.size() > cap;
+    if (!prior_.empty() && (!bulk_pin_on || L.ahead.size() > cap)) {
         const int64_t* used = prior_.data() + (size_t) il * n_expert_;
         std::stable_sort(L.ahead.begin(), L.ahead.end(), [used](int32_t a, int32_t b) { return used[a] > used[b]; });
+    }
+    if (!uncapped) {
+        L.ahead.resize(std::min(L.ahead.size(), cap));
     }
 #if defined(STRATA_GPU_METAL)
     // Preserve which experts are prioritized into Half 0 vs Half 1, while sorting each staged chunk
@@ -28886,7 +28886,8 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         std::stable_sort(spare_.begin(), spare_.end(),
                          [&](int32_t a, int32_t b) { return count_[(size_t) a] < count_[(size_t) b]; });
         n_spare = (int) spare_.size();
-        const double s = opt_.cpu_share > 0 ? std::min(opt_.cpu_share, 1.f) : share_[size];
+        const double s = opt_.cpu_share > 0 ? std::min(opt_.cpu_share, 1.f)
+                                             : stable_decision_read ? 0.5 : share_[size];
         n_cpu = (int) std::lround(s * n_spare);
         for (int j = 0; j < n_cpu; ++j) on_cpu_[(size_t) spare_[(size_t) j]] = 1;
     }
@@ -29986,7 +29987,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         stats_.cpu_ms += cpu;
         stats_.cpu_experts += (int64_t) host_.size();
         // the share that would have had both done at once, if each one's time grows with its share
-        if (opt_.cpu_share < 0 && n_cpu < n_spare && !freeze_experts_) {
+        if (opt_.cpu_share < 0 && n_cpu < n_spare && !freeze_experts_ && !stable_decision_read) {
             const double s = (double) n_cpu / n_spare, c = cpu / s, g = gpu / (1 - s);
             share_[size] = std::clamp(0.5 * share_[size] + 0.5 * g / (c + g), 0.05, 0.95);
         }
@@ -32738,17 +32739,15 @@ size_t Engine::drop_recordings() {
     std::set<void*> gone;
     for (const auto& [g, call] : rec_made_)
         if (call != rec_call_) gone.insert(g);
-    const size_t extra = drop_extra_recordings();
     const size_t arch_n = arch_graph_count();
     if (gone.empty()) {
-        if (arch_n > 0) on_drop_recordings();
-        const size_t dropped = extra + arch_n;
-        if (dropped == 0) return 0;
-        rec_dropped_ += dropped;
+        if (arch_n == 0) return 0;
+        on_drop_recordings();
+        rec_dropped_ += arch_n;
         std::fprintf(stderr, "strata-poly: recordings: dropped %zu arch recordings, %zu held; %zu dropped, %zu runs "
                              "unrecorded in all\n",
-                     dropped, rec_made_.size(), rec_dropped_, rec_unrecorded_);
-        return dropped;
+                     arch_n, rec_made_.size(), rec_dropped_, rec_unrecorded_);
+        return arch_n;
     }
     const auto drop = [&](void*& g) {
         if (g && gone.count(g)) g = nullptr;
@@ -32807,7 +32806,7 @@ size_t Engine::drop_recordings() {
         metal_bell_chunk_slots_.erase(g);
 #endif
     }
-    const size_t dropped = gone.size() + extra + arch_n;
+    const size_t dropped = gone.size() + arch_n;
     rec_dropped_ += dropped;
     std::fprintf(stderr, "strata-poly: recordings: dropped %zu made before this call, %zu held; %zu dropped, %zu runs "
                          "unrecorded in all\n",

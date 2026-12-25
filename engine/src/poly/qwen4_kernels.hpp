@@ -1123,7 +1123,8 @@ void q4_qsa_mpp_reset_capture_pin_for_test() noexcept;
 }  // namespace metal_detail
 #else
 /// Test override for STRATA_POLY_GR_FAST (opt-in float4 MoE combine + fence-free GR + Q4_K/Q5_K GR):
-/// -1 = read STRATA_POLY_GR_FAST env / backend default (ON on HIP and low-SM CUDA), 0 = force OFF, 1 = force ON, 2 = force col32, 3 = force SM80+ Q6_K/Q8_0 GR-up INT8 TC MMA.
+/// -1 = read STRATA_POLY_GR_FAST env / backend default (ON on HIP and low-SM CUDA), 0 = force OFF, 1 = force ON,
+/// 2 = force col32, 3 = force SM80+ Q6_K/Q8_0 GR-up INT8 TC MMA.
 void q4_gr_fast_override(int mode);
 bool q4_gr_fast_enabled() noexcept;
 
@@ -1241,8 +1242,6 @@ void q4_qsa_attend_nvfp4(const float* q, const uint8_t* k_nvfp4, const uint8_t* 
                          int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream
 #if defined(STRATA_POLY_HAS_KV_COW)
                          , const QsaKv2Seg* pfx = nullptr
-#elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
-                         , bool sel_sorted = true
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
                          , bool sel_sorted = true
@@ -1647,16 +1646,6 @@ bool q4_seg_attend(const float* q, const QsaSegSlot* d_slots, QsaSegRowMap row_m
                    size_t q8_rs, int rows, float scale, void* stream,
                    const float* qg = nullptr, void* q8_out = nullptr,
                    const QsaSegRowMap* d_row_map = nullptr, bool any_cow = false);
-inline bool q4_seg_attend(const float* q, const QsaSegSlot* d_slots, QsaSegRowMap row_map,
-                          const long long* at, const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
-                          float* out, float* part_buf, size_t part_floats,
-                          int kv_mode, bool sparse, int max_kv_cells, int dim, int n_head, int n_kv,
-                          size_t q8_rs, int rows, float scale, void* stream,
-                          const float* qg, void* q8_out, bool any_cow) {
-    return q4_seg_attend(q, d_slots, row_map, at, sel_ids, sel_cap, sel_count,
-                         out, part_buf, part_floats, kv_mode, sparse, max_kv_cells, dim, n_head, n_kv,
-                         q8_rs, rows, scale, stream, qg, q8_out, nullptr, any_cow);
-}
 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
 /// CUDA SM80+ Tensor Core / split-K fast path for multi-segment attention (`qwen4_qsa_tc.cu`).
@@ -1668,16 +1657,6 @@ bool q4_seg_attend_tc(const float* q, const QsaSegSlot* d_slots, QsaSegRowMap ro
                       size_t q8_rs, int rows, float scale, void* stream,
                       const float* qg = nullptr, void* q8_out = nullptr,
                       const QsaSegRowMap* d_row_map = nullptr, bool any_cow = false);
-inline bool q4_seg_attend_tc(const float* q, const QsaSegSlot* d_slots, QsaSegRowMap row_map,
-                             const long long* at, const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
-                             float* out, float* part_buf, size_t part_floats,
-                             int kv_mode, bool sparse, int max_kv_cells, int dim, int n_head, int n_kv,
-                             size_t q8_rs, int rows, float scale, void* stream,
-                             const float* qg, void* q8_out, bool any_cow) {
-    return q4_seg_attend_tc(q, d_slots, row_map, at, sel_ids, sel_cap, sel_count,
-                            out, part_buf, part_floats, kv_mode, sparse, max_kv_cells, dim, n_head, n_kv,
-                            q8_rs, rows, scale, stream, qg, q8_out, nullptr, any_cow);
-}
 #endif
 
 /// Generic (arbitrary head_dim / pre-SM80 / HIP) single-launch multi-segment attention fallback.
@@ -1687,15 +1666,6 @@ bool q4_seg_attend_generic(const float* q, const QsaSegSlot* d_slots, QsaSegRowM
                            size_t q8_rs, int rows, float scale, void* stream,
                            const float* qg = nullptr, void* q8_out = nullptr,
                            const QsaSegRowMap* d_row_map = nullptr, bool any_cow = false);
-inline bool q4_seg_attend_generic(const float* q, const QsaSegSlot* d_slots, QsaSegRowMap row_map,
-                                  const long long* at, const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
-                                  float* out, int kv_mode, bool sparse, int dim, int n_head, int n_kv,
-                                  size_t q8_rs, int rows, float scale, void* stream,
-                                  const float* qg, void* q8_out, bool any_cow) {
-    return q4_seg_attend_generic(q, d_slots, row_map, at, sel_ids, sel_cap, sel_count,
-                                 out, kv_mode, sparse, dim, n_head, n_kv, q8_rs, rows, scale, stream,
-                                 qg, q8_out, nullptr, any_cow);
-}
 
 /// Fused multi-sequence GDN decode for concurrent batch steps (up to 64 sequences, 1 or 2 rows/seq + optional snap).
 /// Replaces 2x q4_split_2d + conv4_silu_seqs + gdn_step_seqs_sigmoid + Q8_1 quant (7 launches -> 3 launches).
@@ -1754,16 +1724,6 @@ void q4_ple_hist_commit_segs(const float* ro_in, size_t ple_hist_off, const Q4Ba
 void q4_gather_batch_df2_taps(const float* step_taps, float* dst_taps, const Q4TapGatherMap& map,
                               int tap_floats, void* stream);
 
-#if !defined(STRATA_GPU_SYCL)
-/// True when `tok_type` and `n_embd` are supported by CUDA/HIP `q4_embed_gather`.
-bool q4_embed_gather_supported(uint32_t tok_type, int n_embd) noexcept;
-
-/// GPU token_embd gather + dequantize + optional scale + multi-stream broadcast (CUDA/HIP).
-/// Output layout: `[rows, streams, n_embd]` FP32 (matching Metal's `q4_embed_gather` in `qwen4_ple_mtp.hpp`).
-void q4_embed_gather(const void* tok_embd_dev, uint32_t tok_type, size_t row_bytes, uint64_t n_vocab,
-                     const int32_t* d_tokens, float* out, int n_embd, int streams, int rows, float scale,
-                     void* stream);
-#endif
 #if !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
 /// Device-indirect fused multi-sequence GDN decode (reads segment layout, state bases, and snap bases from `d_meta`).
 /// Launches with static `grid.y = total_rows` (CUDA Graph capturable for up to kQsaSegMaxRows segments).
@@ -1798,6 +1758,16 @@ void q4_ple_conv_res_segs_ro_indirect(const float* conv_in, const float* gated, 
 /// for `--batch-mtp` / multi-draft step graphs (replaces per-row `cudaMemcpyAsync` with baked sequence pointers).
 void q4_scatter_draft_h_indirect(const float* src, const Q4StepIndirectMeta* d_meta, ptrdiff_t hn_off,
                                  size_t dh, int total_rows, void* stream);
+#endif
+#if !defined(STRATA_GPU_SYCL)
+/// True when `tok_type` and `n_embd` are supported by CUDA/HIP `q4_embed_gather`.
+bool q4_embed_gather_supported(uint32_t tok_type, int n_embd) noexcept;
+
+/// GPU token_embd gather + dequantize + optional scale + multi-stream broadcast (CUDA/HIP).
+/// Output layout: `[rows, streams, n_embd]` FP32 (matching Metal's `q4_embed_gather` in `qwen4_ple_mtp.hpp`).
+void q4_embed_gather(const void* tok_embd_dev, uint32_t tok_type, size_t row_bytes, uint64_t n_vocab,
+                     const int32_t* d_tokens, float* out, int n_embd, int streams, int rows, float scale,
+                     void* stream);
 #endif
 #else
 struct Q4MetalKvSeqs {

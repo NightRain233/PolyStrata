@@ -582,6 +582,21 @@ public:
         return force_max;
     }
 
+    /// Record actual host wait time spent finishing an async fused draft (e.g. async finish_fused_draft)
+    /// without perturbing ask_ms_ (which tracks full standalone draft latency). Updates prefetched_wait_ms_ EMA.
+    void add_fused_wait_ms(double ms) {
+        if (ms > 0.0) round_ask_ms_ += ms;
+        if (!fixed_) {
+            const double w = std::max(0.0, ms);
+            prefetched_wait_ms_ =
+                fresh(prefetched_at_)
+                    ? prefetched_wait_ms_ +
+                          0.15 * (std::min(w, std::max(2.0 * prefetched_wait_ms_, 4.0)) - prefetched_wait_ms_)
+                    : w;
+            prefetched_at_ = round_;
+        }
+    }
+
     /// Test-only runtime override for tree16_adapt_enabled(): -1 = env, 0 = off, 1 = on.
     static void set_tree16_adapt_override_for_test(int mode) noexcept { tree16_adapt_override_() = mode; }
 
@@ -695,21 +710,6 @@ public:
             const double y = (accepted_depth >= dep) ? 1.0 : 0.0;
             pred_sum_[di] = pred_sum_[di] * 0.95 + q;
             acc_sum_[di] = acc_sum_[di] * 0.95 + y;
-        }
-    }
-
-    /// Record actual host wait time spent finishing an async fused draft (e.g. async finish_fused_draft)
-    /// without perturbing ask_ms_ (which tracks full standalone draft latency). Updates prefetched_wait_ms_ EMA.
-    void add_fused_wait_ms(double ms) {
-        if (ms > 0.0) round_ask_ms_ += ms;
-        if (!fixed_) {
-            const double w = std::max(0.0, ms);
-            prefetched_wait_ms_ =
-                fresh(prefetched_at_)
-                    ? prefetched_wait_ms_ +
-                          0.15 * (std::min(w, std::max(2.0 * prefetched_wait_ms_, 4.0)) - prefetched_wait_ms_)
-                    : w;
-            prefetched_at_ = round_;
         }
     }
 

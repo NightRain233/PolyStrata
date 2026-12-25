@@ -502,7 +502,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 59;
+constexpr uint32_t kPolyEngineAbiRev = 60;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -1550,8 +1550,6 @@ protected:
     }
     virtual void on_abandon_step() {}
     virtual void on_drop_recordings() {}
-    /// Free any architecture-owned graph execs outside Engine::graphs_ during OOM recovery; returns count freed.
-    virtual size_t drop_extra_recordings() { return 0; }
     /// Number of architecture-private graphs (outside graphs_/rec_made_) currently held and reclaimable by
     /// on_drop_recordings().
     virtual size_t arch_graph_count() const noexcept { return 0; }
