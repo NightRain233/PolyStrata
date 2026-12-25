@@ -40499,7 +40499,7 @@ static bool report_slice_progress(const std::function<bool(int, int)>& turn, int
 // the layer's state is what save_state() would find there, and it is copied before the next call changes it.
 bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                   const std::function<bool(int, int)>* turn, const CoRead* co, int n_co,
-                  bool want_last_logits) {
+                  bool want_last_logits, bool want_bco_logits) {
     PhaseProfScope prof_scope(ProfPhase::Prefill, ProfQueue::Main, n, !recording_);
     full_graph_synced_ = false;
     kv_demote_skipped_ = false;
@@ -40663,6 +40663,8 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
 #else
     const int call_max_rows = rows_;
 #endif
+    int lead_last_call = -1;
+    std::vector<int> co_last_call((size_t) std::max(0, n_co), -1);
     calls_.clear();
     for (int at = 0, k = 0; at < n;) {
         const int m = std::min(call_max_rows, (k < n_marks ? marks[k].at : n) - at);
@@ -40677,13 +40679,16 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             at += m;
             k += ends;
         }
+        if (at == n) lead_last_call = (int) calls_.size() - 1;
     }
-    for (int j = 0, row = n; j < n_co; row += co[j].n, ++j)
+    for (int j = 0, row = n; j < n_co; row += co[j].n, ++j) {
         for (int at = 0; at < co[j].n;) {
             const int m = std::min(call_max_rows, co[j].n - at);
             calls_.push_back({row + at, m, -1, co[j].seq, co[j].start_pos + at, co[j].tokens + at});
             at += m;
         }
+        if (co[j].n > 0) co_last_call[(size_t) j] = (int) calls_.size() - 1;
+    }
     const int n_calls = (int) calls_.size();
     // Without co-reads a pack is a call, so the read's sums are split as before.  A call with a mark ends its pack:
     // the layer's state is copied after the pack.
@@ -40821,6 +40826,33 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
 #endif
     if (want_last_logits && (n_co > 0 || n <= 0 || next_)) {
         throw std::logic_error("read(want_last_logits=true) requires single-card non-co-read with n > 0");
+    }
+    if (want_bco_logits) {
+        if (want_last_logits || n_co <= 0 || n <= 0 || !can_bco_read_with_logits(1 + n_co)) {
+            throw std::logic_error(
+                "read(want_bco_logits=true) requires eligible single-card non-draft co-read with n > 0");
+        }
+        for (int j = 0; j < n_co; ++j) {
+            if (co[j].n <= 0) {
+                throw std::logic_error("read(want_bco_logits=true) requires every co-read to have n > 0");
+            }
+        }
+    }
+    const int bco_out_rows = want_bco_logits ? (1 + n_co) : 0;
+    std::vector<int> bco_out_slot;
+    if (want_bco_logits) {
+        bco_out_slot.assign((size_t) n_calls, -1);
+        if (lead_last_call < 0 || lead_last_call >= n_calls) {
+            throw std::logic_error("read(want_bco_logits=true): missing lead final call");
+        }
+        bco_out_slot[(size_t) lead_last_call] = 0;
+        for (int j = 0; j < n_co; ++j) {
+            const int cidx = co_last_call[(size_t) j];
+            if (cidx < 0 || cidx >= n_calls) {
+                throw std::logic_error("read(want_bco_logits=true): missing co-read final call");
+            }
+            bco_out_slot[(size_t) cidx] = 1 + j;
+        }
     }
     // Co-reads always go through the layers in packs. When read_rows_ <= rows_, shared_scratch() allocates only
     // one r_ buffer (no ping-pong half(1)), so single-sequence reads with marks must route through eval().
@@ -42738,6 +42770,17 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                         save_last(to);
                     }
                 }
+                if (want_bco_logits && k == turns - 1) {
+                    for (int c = pk.first; c < pk.first + pk.n; ++c) {
+                        const int out_i = bco_out_slot[(size_t) c];
+                        if (out_i < 0) continue;
+                        const Call& out_call = calls_[(size_t) c];
+                        const float* src = half(p) + (size_t) ((out_call.at - pk.at) + out_call.m - 1) * r_row;
+                        float* dst = uma_res ? (r0 + (size_t) out_i * r_row) : (wlogits_ + (size_t) out_i * r_row);
+                        ck(cudaMemcpyAsync(dst, src, r_bytes, cudaMemcpyDeviceToDevice, cs(st_)),
+                           "bco fold last gather");
+                    }
+                }
                 // The card's work on the next pack starts now.  This pack's rows leave beside it, unless this was
                 // the last turn, and the half is the next pack's that uses it: the one two on, or the one with
                 // this half at the next turn.  After the last turn the next card reads them.
@@ -42750,6 +42793,26 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                                        cs(rs_)),
                        "read");
                 if (!last || p + 2 < n_packs) fetch(p + 2 < n_packs ? p + 2 : p % 2);
+            }
+            if (want_bco_logits && k == turns - 1) {
+#if defined(STRATA_GPU_METAL)
+                if (n_packs >= 2) dq_cache_pause(st_);
+#endif
+                if (!uma_res) {
+                    ck(cudaMemcpyAsync(r0, wlogits_, (size_t) bco_out_rows * r_bytes, cudaMemcpyDeviceToDevice,
+                                       cs(st_)),
+                       "bco fold last stage");
+                }
+                r_ = r0;
+                hip_xn_f16_rows_ = 0;
+                output_rows(0, bco_out_rows, xn_);
+                lin(output_, xn_, wlogits_, bco_out_rows);
+                finish_logits(wlogits_, bco_out_rows);
+                if (!wlogits_host_ || wlogits_host_ == h_wlogits_) {
+                    ck(cudaMemcpyAsync(h_wlogits_, wlogits_, (size_t) bco_out_rows * (size_t) n_vocab_ * sizeof(float),
+                                       cudaMemcpyDeviceToHost, cs(st_)),
+                       "bco fold last logits");
+                }
             }
 #if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
             if (win_layer_release && il < n_layer_ && layers_[(size_t) il].moe_cache) {
@@ -42828,8 +42891,10 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             if (m.state) m.state += card_raw_state_bytes();
         if (!next_->read(tokens, n, on.data(), n_marks, asked)) return false;
     }
-    if (n_co > 0) on_co_read_done();
-    else if (n > 0) {
+    if (n_co > 0) {
+        on_co_read_done();
+        if (want_bco_logits) flush_co_read_deferred();
+    } else if (n > 0) {
         on_read_done(pos0, n);
         if (!checkpoint_packed()) {
             const bool mid_read = wants_mid_read_state_saved();
