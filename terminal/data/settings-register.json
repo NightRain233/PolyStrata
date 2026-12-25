@@ -49571,7 +49571,7 @@
    "doc_mentions": [],
    "status": "rollback",
    "owner": "cuda/poly",
-   "note": "CUDA VMM zero-copy 2-segment Copy-on-Write KV prefix slabs on Qwen4 (--kv-grow with VMM) for --kv q8_0 (uniform-QSA layers) and --kv nvfp4 (QSA and dense layers including blk.40 MTP draft; fails closed on fp16/q4_0/ring/BasinKV/STRATA_POLY_IDX_POOL_FP16=1). Default ON on verified sm120-96g-linux under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
+   "note": "CUDA VMM zero-copy 2-segment Copy-on-Write KV prefix slabs on Qwen4 (--kv-grow with VMM) for --kv q8_0 (uniform-QSA layers) and --kv nvfp4 (QSA and dense layers including blk.40 MTP draft), including STRATA_POLY_IDX_POOL_FP16=1 (fails closed on fp16/q4_0/ring/BasinKV). Default ON on verified sm120-96g-linux under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
