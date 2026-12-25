@@ -1048,3 +1048,283 @@ def test_monitor_js_backward_compatible_with_ttrace_v2() -> None:
     assert "NaN" not in got["reqHtml"] and "undefined" not in got["reqHtml"]
 
 
+def test_find_unknown_strata_envs_against_real_register(tmp_path: Path) -> None:
+    import re
+    from serve import trace_env_audit
+
+    reg_path = TERMINAL_DIR / "data" / "settings-register.json"
+    assert reg_path.is_file()
+
+    # Known active registered engine STRATA_* vars + valid server/CLI/launcher vars produce [].
+    clean_env = {
+        "PATH": "/usr/bin",
+        "STRATA_TRACE_EVENTS": "1",
+        "STRATA_TRACE_SLOW_STEP_MS": "50",
+        "STRATA_POLY_GR_NORM_Q8_FUSED": "1",
+        "STRATA_POLY_GR_MMA": "0",
+        "STRATA_POLY_BCO_WARM_RESUME": "1",
+        "STRATA_POLY_BCO_CHUNK": "1",
+        "STRATA_METAL_QSA_A10_COW": "1",
+        "STRATA_API_KEY": "secret-key",
+        "STRATA_OFFLINE": "1",
+        "STRATA_SLO_LOG": "/tmp/slo.jsonl",
+        "STRATA_COALESCE_PREFILL": "1",
+        "STRATA_DECODE_QUANTUM": "8",
+        "STRATA_LIFELINE": "1",
+        "STRATA_BACKTRACE": "1",
+        "STRATA_POLY_CONV_CACHE_MIB": "2048",
+        "STRATA_SYCL_BIN": "/opt/sycl/strata",
+        "STRATA_SYCL_ROOT": "/opt/intel/oneapi",
+        "STRATA_SYCL_A770_FAST": "1",
+    }
+    assert trace_env_audit.find_unknown_strata_envs(clean_env, reg_path) == []
+    assert server.find_unknown_strata_envs(clean_env, reg_path) == []
+
+    # Codebase-wide zero-false-positive regression check: every real STRATA_* read in non-test
+    # terminal/serve, terminal/strata_cli, terminal/strata_control, terminal/tools, and terminal/setup.py
+    # must produce 0 unknown warnings.
+    name_re = re.compile(r"\bSTRATA_[A-Z0-9_]+[A-Z0-9]\b")
+    repo_vars: set[str] = set()
+    scan_roots = [
+        TERMINAL_DIR / "serve",
+        TERMINAL_DIR / "strata_cli",
+        TERMINAL_DIR / "strata_control",
+        TERMINAL_DIR / "tools",
+        TERMINAL_DIR / "setup.py",
+    ]
+    for root in scan_roots:
+        files = [root] if root.is_file() else [p for p in root.rglob("*.py") if p.is_file()]
+        for py in files:
+            if py.name.startswith("test_") or "/tests/" in py.as_posix():
+                continue
+            repo_vars.update(name_re.findall(py.read_text(encoding="utf-8", errors="ignore")))
+    assert len(repo_vars) >= 60
+    false_positives = trace_env_audit.find_unknown_strata_envs({k: "1" for k in repo_vars}, reg_path)
+    assert false_positives == [], f"false-positive unknown STRATA_* vars: {false_positives}"
+
+    # Engine-prefix typos, empty/zero-valued unknown engine vars, and retired vars (engine & non-engine)
+    # are detected deterministically with helpful suggestions.
+    bad_env = {
+        **clean_env,
+        "STRATA_POLY_BCO_WARM_RESUM": "1",
+        "STRATA_METAL_QSA_A9_COW_FAST": "1",
+        "STRATA_POLY_Q4_GR_MMA": "0",
+        "STRATA_CUDA_TOTALLY_BOGUS_XYZ": "",
+        "STRATA_DF2_GATE": "1",
+        "STRATA_METAL_PARTIAL": "1",
+    }
+    found = trace_env_audit.find_unknown_strata_envs(bad_env, reg_path)
+    assert found is not None
+    by_name = {item["name"]: item for item in found}
+    assert [item["name"] for item in found] == sorted(by_name)
+    assert by_name["STRATA_POLY_BCO_WARM_RESUM"]["suggestion"] == "STRATA_POLY_BCO_WARM_RESUME"
+    assert by_name["STRATA_METAL_QSA_A9_COW_FAST"]["suggestion"] == "STRATA_METAL_QSA_A10_FAST"
+    assert by_name["STRATA_POLY_Q4_GR_MMA"]["suggestion"] == "STRATA_POLY_GR_MMA"
+    assert by_name["STRATA_CUDA_TOTALLY_BOGUS_XYZ"]["suggestion"] is None
+    assert by_name["STRATA_DF2_GATE"]["suggestion"] is None
+    assert by_name["STRATA_DF2_GATE"].get("retired_in")
+    assert by_name["STRATA_METAL_PARTIAL"]["suggestion"] is None
+    assert by_name["STRATA_METAL_PARTIAL"].get("retired_in")
+
+    # Missing or malformed settings-register.json degrades gracefully without raising.
+    assert trace_env_audit.find_unknown_strata_envs(bad_env, tmp_path / "missing.json") is None
+    broken = tmp_path / "broken.json"
+    broken.write_text("{not-json", encoding="utf-8")
+    assert trace_env_audit.find_unknown_strata_envs(bad_env, broken) is None
+    wrong_shape = tmp_path / "wrong.json"
+    wrong_shape.write_text(json.dumps({"settings": "not-a-list"}), encoding="utf-8")
+    assert trace_env_audit.find_unknown_strata_envs(bad_env, wrong_shape) is None
+
+
+def test_trace_events_enabled_validates_args_and_env() -> None:
+    from serve import trace_env_audit
+
+    # Non-sequence or string/bytes args must not raise TypeError or substring-match "--trace-events".
+    assert trace_env_audit.trace_events_enabled(cfg={}, environ={}, args=None) is False
+    assert trace_env_audit.trace_events_enabled(cfg={}, environ={}, args=123) is False  # type: ignore[arg-type]
+    assert trace_env_audit.trace_events_enabled(cfg={}, environ={}, args="--no-trace-events") is False
+    assert trace_env_audit.trace_events_enabled(cfg={}, environ={}, args="--trace-events") is False
+    assert trace_env_audit.trace_events_enabled(cfg={}, environ={}, args=b"--trace-events") is False  # type: ignore[arg-type]
+    assert trace_env_audit.trace_events_enabled(cfg={}, environ={}, args=["--no-trace-events"]) is False
+    assert trace_env_audit.trace_events_enabled(cfg={}, environ={}, args=["--trace-events"]) is True
+    assert trace_env_audit.trace_events_enabled(cfg={}, environ={"STRATA_TRACE_EVENTS": None}) is False  # type: ignore[dict-item]
+    assert trace_env_audit.trace_events_enabled(cfg={}, environ={"STRATA_TRACE_EVENTS": " ON "}) is True
+
+
+def test_env_audit_startup_opt_in_zero_emission_and_trace_stream(monkeypatch, tmp_path: Path) -> None:
+    import contextlib
+    import io
+    import time
+    from serve import trace_env_audit
+
+    reg_path = TERMINAL_DIR / "data" / "settings-register.json"
+    ring: collections.deque = collections.deque(maxlen=4096)
+    lock = threading.Lock()
+    err = io.StringIO()
+
+    # When STRATA_TRACE_EVENTS is OFF, do NOTHING (no register read, no event, no stderr).
+    called = []
+    orig_find = trace_env_audit.find_unknown_strata_envs
+
+    def spy_find(*args, **kwargs):
+        called.append((args, kwargs))
+        return orig_find(*args, **kwargs)
+
+    monkeypatch.setattr(trace_env_audit, "find_unknown_strata_envs", spy_find)
+    ev_off = trace_env_audit.audit_startup_envs(
+        {"STRATA_POLY_BCO_WARM_RESUM": "1"},
+        cfg={},
+        args=(),
+        register_path=reg_path,
+        trace_events=ring,
+        trace_lock=lock,
+        stderr=err,
+    )
+    assert ev_off is None
+    assert called == []
+    assert len(ring) == 0
+    assert err.getvalue() == ""
+
+    # When STRATA_TRACE_EVENTS=1 is ON, emit env_audit event + concise 1-line stderr warning (never leaking values).
+    ev_on = trace_env_audit.audit_startup_envs(
+        {"STRATA_TRACE_EVENTS": "1", "STRATA_POLY_BCO_WARM_RESUM": "SUPER_SECRET_VALUE", "STRATA_API_KEY": "TOP_SECRET"},
+        cfg={"env": {"STRATA_POLY_Q4_GR_MMA": "1"}},
+        args=(),
+        register_path=reg_path,
+        trace_events=ring,
+        trace_lock=lock,
+        stderr=err,
+        ts_ms=1700000005555,
+    )
+    assert len(called) == 1
+    assert ev_on == {
+        "kind": "env_audit",
+        "ts_ms": 1700000005555,
+        "unknown_strata_envs": [
+            {"name": "STRATA_POLY_BCO_WARM_RESUM", "suggestion": "STRATA_POLY_BCO_WARM_RESUME"},
+            {"name": "STRATA_POLY_Q4_GR_MMA", "suggestion": "STRATA_POLY_GR_MMA"},
+        ],
+    }
+    assert list(ring) == [ev_on]
+    warn_lines = [ln for ln in err.getvalue().splitlines() if ln.strip()]
+    assert len(warn_lines) == 1
+    assert "STRATA_POLY_BCO_WARM_RESUM" in warn_lines[0]
+    assert "STRATA_POLY_BCO_WARM_RESUME" in warn_lines[0]
+    assert "STRATA_POLY_Q4_GR_MMA" in warn_lines[0]
+    assert "STRATA_API_KEY" not in warn_lines[0]
+    assert "SUPER_SECRET_VALUE" not in warn_lines[0]
+    assert "TOP_SECRET" not in warn_lines[0]
+
+    # Service.record_env_audit attaches to ring without timestamp inversion relative to dispatch_summary,
+    # preserves history_fallback when no non-audit engine events exist, and survives ring eviction.
+    eng = server.StrataEngine("strata-poly", ["--max-context", "4096", "--trace-events"], lazy=True)
+    svc = object.__new__(server.Service)
+    svc.model = "qwen4-35b-a3b"
+    svc.backend = "metal"
+    svc.status_lock = threading.Lock()
+    svc.history = collections.deque(
+        [
+            {
+                "id": "chatcmpl-fb-1",
+                "time": 1700000006.0,
+                "prompt_tokens": 256,
+                "reused": 128,
+                "prompt_read": 128,
+                "prompt_ms": 40.0,
+                "output_tokens": 16,
+                "decode_ms": 160.0,
+                "finish": "stop",
+            }
+        ]
+    )
+    svc.reported_ctx = lambda: 32768
+    svc.env_audit = None
+    svc.engine = eng
+    svc.record_env_audit(ev_on)
+
+    # With only env_audit in eng.trace_events (e.g. engine without native TTRACE), history_fallback still runs.
+    snap_fb = svc.trace_snapshot()
+    assert snap_fb["env_audit"] == ev_on
+    assert [e["kind"] for e in snap_fb["events"]] == ["env_audit", "request_done"]
+    assert snap_fb["events"][1]["source"] == "history_fallback"
+    assert snap_fb["events"][1]["req_id"] == "chatcmpl-fb-1"
+    assert snap_fb["events"][0]["ts_ms"] <= snap_fb["events"][1]["ts_ms"]
+
+    # When dispatch_summary arrived with a newer ts_ms before record_env_audit, timestamps stay non-decreasing.
+    eng2 = server.StrataEngine("strata-poly", ["--max-context", "4096", "--trace-events"], lazy=True)
+    ds_later = {"kind": "dispatch_summary", "ts_ms": 1700000007000, "backend": "metal", "paths": {}, "downgrades": []}
+    eng2.trace_events.append(ds_later)
+    eng2.dispatch_summary = ds_later
+    svc.engine = eng2
+    svc.record_env_audit(ev_on)
+    snap_ordered = svc.trace_snapshot()
+    assert [e["kind"] for e in snap_ordered["events"]] == ["env_audit", "dispatch_summary"]
+    assert snap_ordered["events"][0]["ts_ms"] <= snap_ordered["events"][1]["ts_ms"]
+
+    # Evict env_audit from the 4096-entry ring buffer; top-level snap["env_audit"] still survives.
+    for i in range(4100):
+        eng2.trace_events.append({"kind": "decode_window", "ts_ms": 1700000010000 + i, "dur_ms": 100.0, "tokens": 4})
+    assert all(e.get("kind") != "env_audit" for e in eng2.trace_events)
+    snap_evicted = svc.trace_snapshot(since_ms=1700000014090, until_ms=1700000014099)
+    assert snap_evicted["env_audit"] == ev_on
+
+    # End-to-end server.main: OFF emits nothing; --trace-events emits env_audit once and preserves history_fallback.
+    class _StopEarly(Exception):
+        pass
+
+    captured: list[object] = []
+
+    def fake_serve(service, *args, **kwargs):
+        captured.append(service)
+        raise _StopEarly()
+
+    monkeypatch.setattr(server, "serve", fake_serve)
+    monkeypatch.delenv("STRATA_TRACE_EVENTS", raising=False)
+    monkeypatch.setenv("STRATA_POLY_BCO_WARM_RESUM", "1")
+    monkeypatch.setenv("STRATA_API_KEY", "do-not-warn-or-leak")
+
+    err_off = io.StringIO()
+    with contextlib.redirect_stderr(err_off):
+        try:
+            server.main(["--engine", "mock", "--port", "0"])
+        except _StopEarly:
+            pass
+    assert len(captured) == 1
+    assert getattr(captured[0], "env_audit", None) is None
+    assert "STRATA_POLY_BCO_WARM_RESUM" not in err_off.getvalue()
+
+    captured.clear()
+    err_on = io.StringIO()
+    with contextlib.redirect_stderr(err_on):
+        try:
+            server.main(["--engine", "mock", "--port", "0", "--trace-events"])
+        except _StopEarly:
+            pass
+    assert len(captured) == 1
+    svc_on = captured[0]
+    assert isinstance(svc_on.env_audit, dict)
+    assert svc_on.env_audit["kind"] == "env_audit"
+    assert [x["name"] for x in svc_on.env_audit["unknown_strata_envs"]] == ["STRATA_POLY_BCO_WARM_RESUM"]
+    assert "STRATA_POLY_BCO_WARM_RESUM" in err_on.getvalue()
+    assert "STRATA_API_KEY" not in err_on.getvalue()
+    assert "do-not-warn-or-leak" not in err_on.getvalue()
+    svc_on.history.append(
+        {
+            "id": "chatcmpl-mock-1",
+            "time": time.time(),
+            "prompt_tokens": 32,
+            "reused": 0,
+            "prompt_read": 32,
+            "prompt_ms": 5.0,
+            "output_tokens": 8,
+            "decode_ms": 20.0,
+            "finish": "stop",
+        }
+    )
+    snap_mock = svc_on.trace_snapshot()
+    assert snap_mock["env_audit"] == svc_on.env_audit
+    assert [e["kind"] for e in snap_mock["events"]] == ["env_audit", "request_done"]
+    assert snap_mock["events"][1]["source"] == "history_fallback"
+
+
+

@@ -264,6 +264,21 @@ struct TtraceDecodeWindow {
     }
 };
 
+/// Strict ASCII case-insensitive boolean env parser: accepts "1", "true", "yes", "on" only.
+inline constexpr bool parse_ttrace_bool_env(const char* raw) noexcept {
+    if (!raw || !*raw) return false;
+    auto eq_ci = [](const char* a, const char* b) noexcept {
+        while (*a != '\0' && *b != '\0') {
+            const char la = (*a >= 'A' && *a <= 'Z') ? static_cast<char>(*a - 'A' + 'a') : *a;
+            if (la != *b) return false;
+            ++a;
+            ++b;
+        }
+        return *a == '\0' && *b == '\0';
+    };
+    return eq_ci(raw, "1") || eq_ci(raw, "true") || eq_ci(raw, "yes") || eq_ci(raw, "on");
+}
+
 /// State of one acceleration / execution dispatch path at engine startup.
 struct DispatchPathState {
     std::string name;
@@ -272,6 +287,220 @@ struct DispatchPathState {
     std::string detail;
     bool is_downgrade = false;
 };
+
+/// Pure inputs for startup BCO (Batch Coalesce) dispatch path classification.
+struct BcoDispatchInputs {
+    bool has_batch = false;
+    bool co_reads_ok = false;
+    bool split_gpu = false;
+    bool reads_by_layer_ok = true;
+    bool warm_resume_req = false;
+    bool chunk_req = false;
+    bool chunk_active = false;
+    bool chunk_blocked_by_batch_df2 = false;
+    bool chunk_blocked_by_basinkv_paged = false;
+    bool fuse_first_step_req = false;
+    bool fuse_first_step_active = false;
+};
+
+/// Pure classification of startup BCO dispatch state and downgrades.
+inline DispatchPathState evaluate_bco_dispatch(const BcoDispatchInputs& in) {
+    auto join_detail = [](std::string& dst, const char* part) {
+        if (!part || !*part) return;
+        if (!dst.empty()) dst.push_back(',');
+        dst += part;
+    };
+    DispatchPathState st{};
+    st.name = "bco";
+    const bool any_explicit_req = in.warm_resume_req || in.chunk_req || in.fuse_first_step_req;
+    if (!in.has_batch) {
+        st.active = false;
+        st.reason = "no_batch";
+        if (in.warm_resume_req) join_detail(st.detail, "warm_resume");
+        if (in.chunk_req) join_detail(st.detail, "chunk");
+        if (in.fuse_first_step_req) join_detail(st.detail, "fuse_first_step");
+        st.is_downgrade = any_explicit_req;
+        return st;
+    }
+    if (!in.co_reads_ok) {
+        st.active = false;
+        st.reason = "unsupported_topology";
+        if (in.split_gpu) {
+            join_detail(st.detail, "split_gpu");
+        } else if (!in.reads_by_layer_ok) {
+            join_detail(st.detail, "no_reads_by_layer");
+        } else {
+            join_detail(st.detail, "read_rows_cap");
+        }
+        st.is_downgrade = any_explicit_req;
+        return st;
+    }
+    const bool chunk_eligible = !in.chunk_blocked_by_batch_df2 && !in.chunk_blocked_by_basinkv_paged;
+    const bool eff_chunk_active = in.chunk_active && chunk_eligible;
+    st.active = true;
+    if (in.warm_resume_req) join_detail(st.detail, "warm_resume");
+    if (eff_chunk_active) join_detail(st.detail, "chunk");
+    if (in.fuse_first_step_active) join_detail(st.detail, "fuse_first_step");
+    if (in.chunk_req && !chunk_eligible) {
+        st.reason = in.chunk_blocked_by_batch_df2 ? "chunk_excluded_by_batch_df2"
+                                                  : "chunk_excluded_by_basinkv_paged";
+        st.is_downgrade = true;
+    } else {
+        st.reason = "ok";
+    }
+    return st;
+}
+
+/// Pure inputs for Metal KV CoW QSA fast-path startup classification.
+struct QsaCowFastDispatchInputs {
+    bool is_metal = false;
+    bool kv_cow_active = false;
+    bool is_apple10 = false;
+    bool metal_optimize = false;
+    bool a10_cow_env_req = false;
+    bool a10_cow_tier_default = false;
+    bool a10_cow_active = false;
+    bool a10_solo_cow_active = false;
+    bool a10_fast_active = false;
+};
+
+/// Pure classification of Metal KV CoW QSA fast-path tier and downgrades.
+inline DispatchPathState evaluate_qsa_cow_fast_dispatch(const QsaCowFastDispatchInputs& in) {
+    DispatchPathState st{};
+    st.name = "qsa_cow_fast";
+    if (!in.is_metal) {
+        st.reason = "unsupported_backend";
+        return st;
+    }
+    if (!in.kv_cow_active) {
+        st.reason = "kv_cow_inactive";
+        if (in.a10_cow_env_req) {
+            st.is_downgrade = true;
+            st.detail = in.is_apple10 ? "qsa_a10_cow_requested" : "not_apple10";
+        }
+        return st;
+    }
+    if (in.a10_cow_active) {
+        st.active = true;
+        st.reason = "ok";
+        st.detail = in.a10_solo_cow_active ? "qsa_a10_cow,solo_cow" : "qsa_a10_cow";
+        return st;
+    }
+    // Metal KV CoW is active without a dedicated fast QSA CoW kernel; using generic CoW path.
+    st.active = false;
+    st.detail = "generic_cow";
+    const bool a10_cow_wanted = in.a10_cow_env_req || in.a10_cow_tier_default;
+    if (!in.is_apple10) {
+        st.reason = "not_apple10";
+        st.is_downgrade = in.a10_cow_env_req;
+    } else if (a10_cow_wanted) {
+        if (!in.metal_optimize) {
+            st.reason = "disabled_by_option";
+        } else if (!in.a10_fast_active) {
+            st.reason = "qsa_a10_fast_disabled";
+        } else {
+            st.reason = "pipeline_unavailable";
+        }
+        st.is_downgrade = true;
+    } else {
+        st.reason = "disabled_by_env";
+    }
+    return st;
+}
+
+/// Pure inputs for CUDA Qwen4 fused GR norm -> q8_planes startup classification.
+struct GrNormQ8DispatchInputs {
+    bool is_cuda = false;
+    bool enabled_by_env = false;
+    bool is_qwen4 = false;
+    bool excluded_by_hc_fp8 = false;
+    bool has_dense_tc = false;
+    bool q8_tc_disabled = false;
+    bool shape_ok = false;
+    bool gr_scratch_ok = false;
+    int checked_gr_layers = 0;
+    bool gr_up_tc_ineligible = false;
+    int bad_w_up_type = 0;
+    bool q_first_active = false;
+    bool has_mmq = true;
+    bool gr_down_ineligible = false;
+    int bad_w_down_type = 0;
+};
+
+/// Pure classification of CUDA Qwen4 gr_norm_q8_fused dispatch state and downgrades.
+inline DispatchPathState evaluate_gr_norm_q8_dispatch(const GrNormQ8DispatchInputs& in) {
+    DispatchPathState st{};
+    st.name = "gr_norm_q8_fused";
+    if (!in.is_cuda) {
+        st.reason = "unsupported_backend";
+        return st;
+    }
+    if (!in.enabled_by_env) {
+        st.reason = "disabled_by_env";
+        return st;
+    }
+    if (!in.is_qwen4) {
+        st.reason = "ineligible";
+        st.detail = "unsupported_arch";
+        st.is_downgrade = true;
+        return st;
+    }
+    if (in.excluded_by_hc_fp8) {
+        st.reason = "excluded_by_hc_fp8";
+        st.is_downgrade = true;
+        return st;
+    }
+    if (in.q8_tc_disabled) {
+        st.reason = "q8_tc_disabled";
+        st.is_downgrade = true;
+        return st;
+    }
+    if (!in.has_dense_tc) {
+        st.reason = "no_dense_tc";
+        st.is_downgrade = true;
+        return st;
+    }
+    if (!in.shape_ok) {
+        st.reason = "ineligible";
+        st.detail = "shape";
+        st.is_downgrade = true;
+        return st;
+    }
+    if (!in.gr_scratch_ok) {
+        st.reason = "gr_up_tc_ineligible";
+        st.detail = "no_gr_scratch";
+        st.is_downgrade = true;
+        return st;
+    }
+    if (in.gr_up_tc_ineligible) {
+        st.reason = "gr_up_tc_ineligible";
+        st.detail = "w_up_type=" + std::to_string(in.bad_w_up_type);
+        if (in.bad_w_up_type == 1002) st.detail += ",q8_planes";
+        st.is_downgrade = true;
+        return st;
+    }
+    if (in.q_first_active) {
+        st.reason = "q_first_active";
+        if (!in.has_mmq) st.detail = "no_mmq";
+        st.is_downgrade = true;
+        return st;
+    }
+    if (in.gr_down_ineligible) {
+        st.reason = "ineligible";
+        st.detail = "w_down_type=" + std::to_string(in.bad_w_down_type);
+        st.is_downgrade = true;
+        return st;
+    }
+    if (in.checked_gr_layers <= 0) {
+        st.reason = "ineligible";
+        st.detail = "no_gr_layers";
+        st.is_downgrade = true;
+        return st;
+    }
+    st.active = true;
+    st.reason = "ok";
+    return st;
+}
 
 /// Engine-wide startup dispatch summary emitted once under --trace-events / STRATA_TRACE_EVENTS=1.
 struct DispatchSummary {

@@ -214,6 +214,7 @@ protected:
     void on_abandon_step() override;
     void on_drop_recordings() override;
     size_t arch_graph_count() const noexcept override;
+    void collect_arch_dispatch_paths(std::vector<DispatchPathState>& paths) const override;
     void clear_arch_graphs() override;
     void on_keep_truncate(int64_t new_pos, int kept, int win) override;
     void on_after_keep(int64_t new_pos) override;

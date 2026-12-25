@@ -507,7 +507,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 62;
+constexpr uint32_t kPolyEngineAbiRev = 63;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -528,6 +528,7 @@ struct PolyEngineAbiLayout {
     size_t eng_split_off;
 };
 
+struct DispatchPathState;
 struct DispatchSummary;
 class Engine;
 
@@ -1591,6 +1592,8 @@ protected:
     /// Number of architecture-private graphs (outside graphs_/rec_made_) currently held and reclaimable by
     /// on_drop_recordings().
     virtual size_t arch_graph_count() const noexcept { return 0; }
+    /// Append architecture-specific startup dispatch path states for TTRACE dispatch_summary.
+    virtual void collect_arch_dispatch_paths(std::vector<DispatchPathState>& paths) const;
     /// Whether the model has a top-level output_norm.weight tensor (false for Qwen4, which uses output_hc_*).
     virtual bool has_output_norm() const { return true; }
     /// Width in floats of one row stored in hn_ for the draft block (n_embd_ by default; hc * n_embd_ for Qwen4).

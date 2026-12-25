@@ -78,6 +78,8 @@ CVEC_STATE = {"loaded": False, "enabled": True}
 
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
+from serve import trace_env_audit  # noqa: E402
+from serve.trace_env_audit import find_unknown_strata_envs  # noqa: E402, F401
 from serve.server_parts.anthropic_api import (  # noqa: F401  (moved unchanged, file split)
     anthropic_collect,
 )
@@ -10299,16 +10301,7 @@ def trace_events_args(args: list[str], exe: str | None = None, cfg: dict | None 
     """Opt-in lightweight engine trace control lines (TTRACE) via --trace-events, cfg["trace_events"], or STRATA_TRACE_EVENTS."""
     if "--trace-events" in args:
         return args
-    want = cfg.get("trace_events") if isinstance(cfg, dict) else None
-    if not isinstance(want, bool):
-        cfg_env = cfg.get("env") if isinstance(cfg, dict) else None
-        if isinstance(cfg_env, dict) and "STRATA_TRACE_EVENTS" in cfg_env:
-            val = cfg_env.get("STRATA_TRACE_EVENTS")
-            raw = "" if val is None else str(val).strip().lower()
-        else:
-            raw = (os.environ.get("STRATA_TRACE_EVENTS") or "").strip().lower()
-        want = raw in ("1", "true", "yes", "on")
-    if not want:
+    if not trace_env_audit.trace_events_enabled(cfg=cfg, environ=os.environ, args=args):
         return args
     if not exe or engine_has_text(exe, b"--trace-events") is not True:
         return args
@@ -11267,6 +11260,7 @@ class Service:
         # so it is off unless the config's "api_monitor" (or --api-monitor) turns it on
         self.api_monitor = False
         self.api_requests = collections.deque(maxlen=100)  # bounded I/O in memory; no headers or API keys
+        self.env_audit: dict | None = None
         self.request_trace = threading.local()
         self.history = collections.deque(maxlen=500)    # the last finished requests, newest last (GET /metrics)
         # since the server started (the Monitor's totals, issue #35)
@@ -13775,17 +13769,54 @@ class Service:
                 "hardware_static": static, "history": tel["history"],
                 "bottleneck": diagnose_bottleneck(live, tel["now"], engine), "time": now}
 
+    def record_env_audit(self, ev: dict | None) -> None:
+        """Attach a startup env_audit TTRACE event to this Service and its engine trace ring."""
+        if not isinstance(ev, dict):
+            return
+        self.env_audit = ev
+        eng = getattr(self, "engine", None)
+        buf = getattr(eng, "trace_events", None) if eng is not None else None
+        if buf is not None:
+            def _insert() -> None:
+                ev_ts = ev.get("ts_ms")
+                first_ts = buf[0].get("ts_ms") if buf and isinstance(buf[0], dict) else None
+                maxlen = getattr(buf, "maxlen", None)
+                if (
+                    hasattr(buf, "appendleft")
+                    and isinstance(ev_ts, (int, float))
+                    and not isinstance(ev_ts, bool)
+                    and isinstance(first_ts, (int, float))
+                    and not isinstance(first_ts, bool)
+                    and ev_ts <= first_ts
+                    and (maxlen is None or len(buf) < maxlen)
+                ):
+                    buf.appendleft(ev)
+                else:
+                    buf.append(ev)
+
+            lock = getattr(eng, "_trace_lock", None)
+            if lock is not None:
+                with lock:
+                    _insert()
+            else:
+                _insert()
+
     def trace_snapshot(self, since_ms: int | None = None, until_ms: int | None = None) -> dict:
         """GET /v1/trace: bounded ring buffer of lightweight engine trace events for external profilers."""
         now_ms = int(time.time() * 1000)
         raw_events: list[dict] = []
         binary_trace = False
         dispatch_summary: dict | None = None
+        env_audit: dict | None = getattr(self, "env_audit", None)
+        if not isinstance(env_audit, dict):
+            env_audit = None
         eng = getattr(self, "engine", None)
+        has_eng_trace_buf = False
         if eng is not None:
             binary_trace = bool(getattr(eng, "binary_trace_events", False))
             lock = getattr(eng, "_trace_lock", None)
             buf = getattr(eng, "trace_events", None)
+            has_eng_trace_buf = buf is not None
             if lock is not None:
                 with lock:
                     if buf is not None:
@@ -13799,7 +13830,13 @@ class Service:
                 ds = getattr(eng, "dispatch_summary", None)
                 if isinstance(ds, dict):
                     dispatch_summary = ds
-        if not raw_events:
+        if env_audit is not None and not has_eng_trace_buf:
+            raw_events.append(env_audit)
+        has_non_audit_events = any(
+            isinstance(e, dict) and e.get("kind") != "env_audit"
+            for e in raw_events
+        )
+        if not has_non_audit_events:
             with self.status_lock:
                 hist = list(self.history)
             for rec in hist:
@@ -13856,6 +13893,8 @@ class Service:
             if until_ms is not None and start_ts > until_ms:
                 continue
             events.append(ev)
+        if env_audit is not None and len(events) > 1:
+            events.sort(key=lambda e: e["ts_ms"])
         snap = {
             "schema": "polystrata.trace/v1",
             "server_time_ms": now_ms,
@@ -13869,6 +13908,8 @@ class Service:
         }
         if dispatch_summary is not None:
             snap["dispatch_summary"] = dispatch_summary
+        if env_audit is not None:
+            snap["env_audit"] = env_audit
         return snap
 
     def prometheus(self) -> str:
@@ -22352,6 +22393,13 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         settings = model_settings(cfg, overrides)       # #37: the model's own settings, read again at every switch
     except ValueError as e:
         raise SystemExit(f"[strata] config {e}")
+    env_audit_ev = trace_env_audit.audit_startup_envs(
+        os.environ,
+        cfg=cfg,
+        args=cfg.get("args") or (),
+        register_path=ROOT / "data" / "settings-register.json",
+        stderr=sys.stderr,
+    )
     if a.engine == "strata":
         if not cfg:
             ap.error("--engine strata needs --config")
@@ -22375,6 +22423,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                   model_name=default_model_name(cfg), vision=vision,
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False))
+    if env_audit_ev is not None:
+        svc.record_env_audit(env_audit_ev)
     svc.launch_attestation = launch_attestation
     svc.offline = a.offline
     svc.max_queue = max_queue

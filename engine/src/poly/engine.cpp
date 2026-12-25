@@ -13,6 +13,7 @@
 #include "demote_reclaim.hpp"
 #include "device_pick.hpp"
 #include "draft_graph_policy.hpp"
+#include "gr_norm_q8_policy.hpp"
 #include "host_ram_guard_policy.hpp"
 #include "host_ram_reclaim_policy.hpp"
 #include "nvfp4_down_scatter_policy.hpp"
@@ -22119,6 +22120,18 @@ const Stats& Engine::stats() const {
     return all_stats_;
 }
 
+void Engine::collect_arch_dispatch_paths(std::vector<DispatchPathState>& paths) const {
+    GrNormQ8DispatchInputs in{};
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && !defined(__HIPCC__)
+    in.is_cuda = true;
+    in.enabled_by_env = gr_norm_q8_fused_enabled();
+    in.is_qwen4 = false;
+#else
+    in.is_cuda = false;
+#endif
+    paths.push_back(evaluate_gr_norm_q8_dispatch(in));
+}
+
 DispatchSummary Engine::collect_dispatch_summary(int batch_slots) {
     DispatchSummary ds{};
 #if defined(STRATA_GPU_METAL)
@@ -22580,6 +22593,66 @@ DispatchSummary Engine::collect_dispatch_summary(int batch_slots) {
 #endif
         ds.paths.push_back(std::move(st));
     }
+
+    // 12. bco
+    {
+        BcoDispatchInputs in{};
+        in.has_batch = (opt_.batch > 0 || batch_slots > 0);
+        in.co_reads_ok = co_reads();
+        in.split_gpu = (next_ != nullptr || split_);
+        in.reads_by_layer_ok = reads_by_layer();
+        in.warm_resume_req = parse_ttrace_bool_env(std::getenv("STRATA_POLY_BCO_WARM_RESUME"));
+        const char* chunk_raw = std::getenv("STRATA_POLY_BCO_CHUNK");
+        const bool chunk_env_set = (chunk_raw != nullptr && *chunk_raw != '\0');
+        in.chunk_req = chunk_env_set && (chunk_raw[0] == '1' && chunk_raw[1] == '\0');
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+        in.chunk_active = chunk_env_set ? in.chunk_req : cuda_detail::active_cuda_tier_defaults().bco_chunk;
+#else
+        in.chunk_active = in.chunk_req;
+#endif
+        in.chunk_blocked_by_batch_df2 = batch_df2_active() || supports_batch_df2();
+        in.chunk_blocked_by_basinkv_paged = basinkv_paged();
+#if defined(STRATA_GPU_METAL)
+        const int fuse_env = metal_detail::parse_optional_bool_env("STRATA_POLY_BCO_FUSE_FIRST_STEP");
+        in.fuse_first_step_req = (fuse_env == 1);
+        in.fuse_first_step_active =
+            (fuse_env >= 0) ? (fuse_env != 0) : metal_detail::metal_tier_defaults_now().bco_fuse_first_step;
+#else
+        const char* fuse_raw = std::getenv("STRATA_POLY_BCO_FUSE_FIRST_STEP");
+        in.fuse_first_step_req = (fuse_raw != nullptr && fuse_raw[0] == '1');
+        in.fuse_first_step_active = in.fuse_first_step_req;
+#endif
+        ds.paths.push_back(evaluate_bco_dispatch(in));
+    }
+
+    // 13. qsa_cow_fast
+    {
+        QsaCowFastDispatchInputs in{};
+#if defined(STRATA_GPU_METAL)
+        in.is_metal = true;
+        in.kv_cow_active = supports_kv_cow_prefix();
+        in.is_apple10 = topo.is_apple10;
+        in.metal_optimize = opt_.metal_optimize && gpu::metal::optimize();
+        const int cow_env = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_A10_COW");
+        in.a10_cow_env_req = (cow_env == 1);
+        in.a10_cow_tier_default = (cow_env < 0) && metal_detail::metal_tier_defaults_now().qsa_a10_cow;
+        if (in.kv_cow_active) {
+            in.a10_cow_active = metal_qsa_a10_cow_enabled();
+            if (in.a10_cow_active) {
+                in.a10_solo_cow_active = metal_qsa_a10_solo_cow_enabled();
+            } else if ((in.a10_cow_env_req || in.a10_cow_tier_default) && in.is_apple10 && in.metal_optimize) {
+                in.a10_fast_active = metal_qsa_a10_fast_enabled();
+            }
+        }
+#else
+        in.is_metal = false;
+#endif
+        ds.paths.push_back(evaluate_qsa_cow_fast_dispatch(in));
+    }
+
+    // 14+. Model-specific dispatch paths (e.g. Qwen4 gr_norm_q8_fused).
+    collect_arch_dispatch_paths(ds.paths);
 
     return ds;
 }

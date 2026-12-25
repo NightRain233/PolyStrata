@@ -39,6 +39,7 @@
 #endif
 #include "runtime.hpp"
 #include "split_ro_verify.hpp"
+#include "ttrace.hpp"
 #include "vram_physical.hpp"
 #include "wide_cap.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -729,6 +730,108 @@ size_t Qwen4::arch_graph_count() const noexcept {
 #else
     return 0;
 #endif
+}
+
+void Qwen4::collect_arch_dispatch_paths(std::vector<DispatchPathState>& paths) const {
+    GrNormQ8DispatchInputs in{};
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL) || defined(STRATA_USE_HIP) || defined(__HIPCC__)
+    in.is_cuda = false;
+#else
+    in.is_cuda = true;
+    in.enabled_by_env = gr_norm_q8_fused_enabled();
+    in.is_qwen4 = true;
+    if (in.enabled_by_env) {
+        in.excluded_by_hc_fp8 = hc_fp8_active();
+        if (!in.excluded_by_hc_fp8) {
+            in.has_dense_tc = true;
+            in.shape_ok = (n_embd_ == 2048 && hc_ == 4 && hc_dim_ == 8192 && hc_lr_ > 0 && (hc_lr_ % 32) == 0);
+            in.gr_scratch_ok = true;
+            in.has_mmq = true;
+            const auto a16 = [](const void* p) noexcept { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u; };
+            const int probe_n = std::max(kStageRows, 65);
+            for (const Qwen4* cur = this; cur != nullptr; cur = dynamic_cast<const Qwen4*>(cur->next_.get())) {
+                if (!cur->dense_tc_) {
+                    in.has_dense_tc = false;
+                    break;
+                }
+                if (!cur->dense_tc_->supported(prefill_q8::kTypeQ8Planes, cur->hc_dim_, 32, kStageRows)) {
+                    if (!prefill_q8::q8_tc_enabled()) {
+                        in.q8_tc_disabled = true;
+                    } else {
+                        in.has_dense_tc = false;
+                    }
+                    break;
+                }
+                if (cur->buf_rows_ < kStageRows || !cur->gr_inv_ || !cur->gr_lob_ || !cur->gr_wup_ || !cur->gr_lo_ ||
+                    !a16(cur->gr_inv_) || !a16(cur->gr_lob_) || !a16(cur->gr_wup_)) {
+                    in.gr_scratch_ok = false;
+                }
+                auto inspect_gr = [&](const GrWeights& w) {
+                    if (!w.norm.p && !w.up.p && !w.down_inject.p && !w.down.p) return;
+                    ++in.checked_gr_layers;
+                    if (!cur->gr_up_tc_ready(w, probe_n)) {
+                        if (!in.gr_up_tc_ineligible) {
+                            in.gr_up_tc_ineligible = true;
+                            in.bad_w_up_type = static_cast<int>(w.up.type);
+                        }
+                        return;
+                    }
+                    const bool has_merged = (w.down_inject.p != nullptr);
+                    const Dev& w_first = has_merged ? w.down_inject : w.down;
+                    const bool has_inj = (!has_merged && w.inject.p != nullptr);
+                    const bool q_first =
+                        (cur->mat_uses_q8_1(w_first, probe_n) || cur->gr_planes_mma_active_for(w, probe_n)) &&
+                        (cur->n_embd_ % 32 == 0);
+                    if (q_first) {
+                        in.q_first_active = true;
+                        if (!cur->mmq_) in.has_mmq = false;
+                        return;
+                    }
+                    const GrNormQ8Eligibility elig{
+                        /*opt_in=*/true,
+                        /*gr_up_fusable=*/true,
+                        /*q_first=*/q_first,
+                        /*n=*/probe_n,
+                        /*n_embd=*/cur->n_embd_,
+                        /*hc=*/cur->hc_,
+                        /*merged_down_inject=*/has_merged,
+                        /*w_first_type=*/static_cast<int>(w_first.type),
+                        /*w_first_scale=*/w_first.scale,
+                        /*w_first_n_in=*/w_first.n_in,
+                        /*w_first_n_out=*/w_first.n_out,
+                        /*has_inject=*/has_inj,
+                        /*inject_type=*/has_inj ? static_cast<int>(w.inject.type) : 0,
+                        /*inject_scale=*/has_inj ? w.inject.scale : 0.0f,
+                        /*inject_n_in=*/has_inj ? w.inject.n_in : 0,
+                        /*inject_n_out=*/has_inj ? w.inject.n_out : 0,
+                    };
+                    const bool down_ok =
+                        w_first.p != nullptr && (!has_merged || cur->gr_lo_inj_ != nullptr) &&
+                        (has_merged ? (w.down_inject.n_out == cur->hc_lr_ + cur->hc_)
+                                    : (w.down.n_out == cur->hc_lr_)) &&
+                        (!has_inj || w.inject.n_out == cur->hc_) && gr_norm_q8_fused_eligible(elig) &&
+                        a16(w.norm.p) &&
+                        (w_first.type != prefill_q8::kTypeQ8Planes || a16(w_first.p)) &&
+                        (!has_inj || w.inject.type != prefill_q8::kTypeQ8Planes || a16(w.inject.p));
+                    if (!down_ok && !in.gr_down_ineligible) {
+                        in.gr_down_ineligible = true;
+                        in.bad_w_down_type = static_cast<int>(w_first.type);
+                    }
+                };
+                const int n_blocks = std::min(cur->n_layer_, static_cast<int>(cur->blocks_.size()));
+                for (int il = 0; il < n_blocks; ++il) {
+                    if (!cur->runs(il)) continue;
+                    inspect_gr(cur->blocks_[static_cast<size_t>(il)].hc_attn);
+                    inspect_gr(cur->blocks_[static_cast<size_t>(il)].hc_ffn);
+                    if (in.gr_up_tc_ineligible) break;
+                }
+                if (!in.gr_up_tc_ineligible) inspect_gr(cur->out_hc_);
+                if (in.gr_up_tc_ineligible) break;
+            }
+        }
+    }
+#endif
+    paths.push_back(evaluate_gr_norm_q8_dispatch(in));
 }
 
 void Qwen4::clear_arch_graphs() {

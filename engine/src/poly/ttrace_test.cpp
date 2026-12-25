@@ -196,6 +196,319 @@ void test_format_dispatch_summary_and_req_id_fields() {
           "format_req_id_fields: multi req_ids omits singular req_id");
 }
 
+void test_dispatch_path_evaluators() {
+    using strata::poly::BcoDispatchInputs;
+    using strata::poly::DispatchSummary;
+    using strata::poly::GrNormQ8DispatchInputs;
+    using strata::poly::QsaCowFastDispatchInputs;
+    using strata::poly::evaluate_bco_dispatch;
+    using strata::poly::evaluate_gr_norm_q8_dispatch;
+    using strata::poly::evaluate_qsa_cow_fast_dispatch;
+    using strata::poly::format_dispatch_summary_json;
+    using strata::poly::parse_ttrace_bool_env;
+
+    // 0. parse_ttrace_bool_env
+    check(!parse_ttrace_bool_env(nullptr), "parse_ttrace_bool_env: null");
+    check(!parse_ttrace_bool_env(""), "parse_ttrace_bool_env: empty");
+    check(!parse_ttrace_bool_env("0"), "parse_ttrace_bool_env: 0");
+    check(!parse_ttrace_bool_env("false"), "parse_ttrace_bool_env: false");
+    check(!parse_ttrace_bool_env("off"), "parse_ttrace_bool_env: off");
+    check(!parse_ttrace_bool_env("1a"), "parse_ttrace_bool_env: 1a");
+    check(parse_ttrace_bool_env("1"), "parse_ttrace_bool_env: 1");
+    check(parse_ttrace_bool_env("true"), "parse_ttrace_bool_env: true");
+    check(parse_ttrace_bool_env("TRUE"), "parse_ttrace_bool_env: TRUE");
+    check(parse_ttrace_bool_env("Yes"), "parse_ttrace_bool_env: Yes");
+    check(parse_ttrace_bool_env("oN"), "parse_ttrace_bool_env: oN");
+
+    // 1. gr_norm_q8_fused
+    {
+        GrNormQ8DispatchInputs in{};
+        in.is_cuda = false;
+        auto st = evaluate_gr_norm_q8_dispatch(in);
+        check(st.name == "gr_norm_q8_fused" && !st.active && st.reason == "unsupported_backend" && !st.is_downgrade,
+              "gr_norm_q8_fused: non-CUDA unsupported_backend");
+
+        in.is_cuda = true;
+        in.enabled_by_env = false;
+        st = evaluate_gr_norm_q8_dispatch(in);
+        check(!st.active && st.reason == "disabled_by_env" && !st.is_downgrade,
+              "gr_norm_q8_fused: CUDA disabled_by_env");
+
+        in.enabled_by_env = true;
+        in.is_qwen4 = false;
+        st = evaluate_gr_norm_q8_dispatch(in);
+        check(!st.active && st.reason == "ineligible" && st.detail == "unsupported_arch" && st.is_downgrade,
+              "gr_norm_q8_fused: CUDA non-Qwen4 downgrade");
+
+        in.is_qwen4 = true;
+        in.excluded_by_hc_fp8 = true;
+        st = evaluate_gr_norm_q8_dispatch(in);
+        check(!st.active && st.reason == "excluded_by_hc_fp8" && st.is_downgrade,
+              "gr_norm_q8_fused: excluded_by_hc_fp8 downgrade");
+
+        in.excluded_by_hc_fp8 = false;
+        in.q8_tc_disabled = true;
+        st = evaluate_gr_norm_q8_dispatch(in);
+        check(!st.active && st.reason == "q8_tc_disabled" && st.is_downgrade,
+              "gr_norm_q8_fused: q8_tc_disabled downgrade");
+
+        in.q8_tc_disabled = false;
+        in.has_dense_tc = false;
+        st = evaluate_gr_norm_q8_dispatch(in);
+        check(!st.active && st.reason == "no_dense_tc" && st.is_downgrade,
+              "gr_norm_q8_fused: no_dense_tc downgrade");
+
+        in.has_dense_tc = true;
+        in.shape_ok = false;
+        st = evaluate_gr_norm_q8_dispatch(in);
+        check(!st.active && st.reason == "ineligible" && st.detail == "shape" && st.is_downgrade,
+              "gr_norm_q8_fused: shape mismatch downgrade");
+
+        in.shape_ok = true;
+        in.gr_scratch_ok = false;
+        st = evaluate_gr_norm_q8_dispatch(in);
+        check(!st.active && st.reason == "gr_up_tc_ineligible" && st.detail == "no_gr_scratch" && st.is_downgrade,
+              "gr_norm_q8_fused: no_gr_scratch downgrade");
+
+        in.gr_scratch_ok = true;
+        in.checked_gr_layers = 1;
+        in.gr_up_tc_ineligible = true;
+        in.bad_w_up_type = 1002;
+        st = evaluate_gr_norm_q8_dispatch(in);
+        check(!st.active && st.reason == "gr_up_tc_ineligible" && st.detail == "w_up_type=1002,q8_planes" &&
+                  st.is_downgrade,
+              "gr_norm_q8_fused: Q8Planes w.up downgrade");
+
+        in.bad_w_up_type = 14;
+        st = evaluate_gr_norm_q8_dispatch(in);
+        check(!st.active && st.reason == "gr_up_tc_ineligible" && st.detail == "w_up_type=14" && st.is_downgrade,
+              "gr_norm_q8_fused: generic w.up downgrade");
+
+        in.gr_up_tc_ineligible = false;
+        in.q_first_active = true;
+        in.has_mmq = false;
+        st = evaluate_gr_norm_q8_dispatch(in);
+        check(!st.active && st.reason == "q_first_active" && st.detail == "no_mmq" && st.is_downgrade,
+              "gr_norm_q8_fused: q_first_active without mmq downgrade");
+
+        in.has_mmq = true;
+        st = evaluate_gr_norm_q8_dispatch(in);
+        check(!st.active && st.reason == "q_first_active" && st.detail.empty() && st.is_downgrade,
+              "gr_norm_q8_fused: q_first_active with mmq downgrade");
+
+        in.q_first_active = false;
+        in.gr_down_ineligible = true;
+        in.bad_w_down_type = 14;
+        st = evaluate_gr_norm_q8_dispatch(in);
+        check(!st.active && st.reason == "ineligible" && st.detail == "w_down_type=14" && st.is_downgrade,
+              "gr_norm_q8_fused: w_down_type downgrade");
+
+        in.gr_down_ineligible = false;
+        in.checked_gr_layers = 0;
+        st = evaluate_gr_norm_q8_dispatch(in);
+        check(!st.active && st.reason == "ineligible" && st.detail == "no_gr_layers" && st.is_downgrade,
+              "gr_norm_q8_fused: no_gr_layers downgrade");
+
+        in.checked_gr_layers = 80;
+        st = evaluate_gr_norm_q8_dispatch(in);
+        check(st.active && st.reason == "ok" && st.detail.empty() && !st.is_downgrade,
+              "gr_norm_q8_fused: eligible ok");
+    }
+
+    // 2. bco
+    {
+        BcoDispatchInputs in{};
+        auto st = evaluate_bco_dispatch(in);
+        check(st.name == "bco" && !st.active && st.reason == "no_batch" && st.detail.empty() && !st.is_downgrade,
+              "bco: no_batch without env request");
+
+        in.warm_resume_req = true;
+        in.chunk_req = true;
+        st = evaluate_bco_dispatch(in);
+        check(!st.active && st.reason == "no_batch" && st.detail == "warm_resume,chunk" && st.is_downgrade,
+              "bco: no_batch with explicit warm_resume+chunk flags downgrade");
+
+        in = {};
+        in.has_batch = true;
+        in.co_reads_ok = false;
+        in.split_gpu = true;
+        st = evaluate_bco_dispatch(in);
+        check(!st.active && st.reason == "unsupported_topology" && st.detail == "split_gpu" && !st.is_downgrade,
+              "bco: split_gpu unsupported_topology without env request");
+
+        in.warm_resume_req = true;
+        st = evaluate_bco_dispatch(in);
+        check(!st.active && st.reason == "unsupported_topology" && st.detail == "split_gpu" && st.is_downgrade,
+              "bco: split_gpu unsupported_topology with explicit env request downgrade");
+
+        in = {};
+        in.has_batch = true;
+        in.co_reads_ok = false;
+        in.reads_by_layer_ok = false;
+        in.chunk_req = true;
+        st = evaluate_bco_dispatch(in);
+        check(!st.active && st.reason == "unsupported_topology" && st.detail == "no_reads_by_layer" && st.is_downgrade,
+              "bco: looped/non-reads_by_layer unsupported_topology downgrade");
+
+        in = {};
+        in.has_batch = true;
+        in.co_reads_ok = true;
+        in.chunk_active = true;
+        in.warm_resume_req = true;
+        in.fuse_first_step_active = true;
+        st = evaluate_bco_dispatch(in);
+        check(st.active && st.reason == "ok" && st.detail == "warm_resume,chunk,fuse_first_step" && !st.is_downgrade,
+              "bco: batch active with warm_resume,chunk,fuse_first_step");
+
+        // Tier-default chunk excluded by batch_df2: chunk omitted from detail, no downgrade.
+        in.chunk_req = false;
+        in.chunk_blocked_by_batch_df2 = true;
+        st = evaluate_bco_dispatch(in);
+        check(st.active && st.reason == "ok" && st.detail == "warm_resume,fuse_first_step" && !st.is_downgrade,
+              "bco: tier-default chunk excluded by batch_df2 cleanly");
+
+        // Explicit STRATA_POLY_BCO_CHUNK=1 excluded by batch_df2 -> downgrade.
+        in.chunk_req = true;
+        st = evaluate_bco_dispatch(in);
+        check(st.active && st.reason == "chunk_excluded_by_batch_df2" && st.detail == "warm_resume,fuse_first_step" &&
+                  st.is_downgrade,
+              "bco: explicit chunk excluded by batch_df2 downgrade");
+
+        // Explicit STRATA_POLY_BCO_CHUNK=1 excluded by basinkv_paged -> downgrade.
+        in.chunk_blocked_by_batch_df2 = false;
+        in.chunk_blocked_by_basinkv_paged = true;
+        st = evaluate_bco_dispatch(in);
+        check(st.active && st.reason == "chunk_excluded_by_basinkv_paged" &&
+                  st.detail == "warm_resume,fuse_first_step" && st.is_downgrade,
+              "bco: explicit chunk excluded by basinkv_paged downgrade");
+
+        in = {};
+        in.has_batch = true;
+        in.co_reads_ok = true;
+        st = evaluate_bco_dispatch(in);
+        check(st.active && st.reason == "ok" && st.detail.empty() && !st.is_downgrade,
+              "bco: batch active with default options");
+    }
+
+    // 3. qsa_cow_fast
+    {
+        QsaCowFastDispatchInputs in{};
+        in.is_metal = false;
+        auto st = evaluate_qsa_cow_fast_dispatch(in);
+        check(st.name == "qsa_cow_fast" && !st.active && st.reason == "unsupported_backend" && !st.is_downgrade,
+              "qsa_cow_fast: non-Metal unsupported_backend");
+
+        in.is_metal = true;
+        in.kv_cow_active = false;
+        in.is_apple10 = true;
+        in.a10_cow_tier_default = true;
+        st = evaluate_qsa_cow_fast_dispatch(in);
+        check(!st.active && st.reason == "kv_cow_inactive" && st.detail.empty() && !st.is_downgrade,
+              "qsa_cow_fast: kv_cow_inactive with tier default only is not a downgrade");
+
+        in.a10_cow_env_req = true;
+        st = evaluate_qsa_cow_fast_dispatch(in);
+        check(!st.active && st.reason == "kv_cow_inactive" && st.detail == "qsa_a10_cow_requested" && st.is_downgrade,
+              "qsa_cow_fast: kv_cow_inactive with explicit A10 request downgrade");
+
+        in.is_apple10 = false;
+        in.a10_cow_tier_default = false;
+        st = evaluate_qsa_cow_fast_dispatch(in);
+        check(!st.active && st.reason == "kv_cow_inactive" && st.detail == "not_apple10" && st.is_downgrade,
+              "qsa_cow_fast: kv_cow_inactive on Apple9 with explicit A10 request downgrade");
+
+        in.kv_cow_active = true;
+        in.a10_cow_env_req = false;
+        st = evaluate_qsa_cow_fast_dispatch(in);
+        check(!st.active && st.reason == "not_apple10" && st.detail == "generic_cow" && !st.is_downgrade,
+              "qsa_cow_fast: Apple9 generic_cow without A10 request");
+
+        in.a10_cow_env_req = true;
+        st = evaluate_qsa_cow_fast_dispatch(in);
+        check(!st.active && st.reason == "not_apple10" && st.detail == "generic_cow" && st.is_downgrade,
+              "qsa_cow_fast: Apple9 generic_cow with explicit A10 request downgrade");
+
+        in.is_apple10 = true;
+        in.metal_optimize = true;
+        in.a10_fast_active = false;
+        st = evaluate_qsa_cow_fast_dispatch(in);
+        check(!st.active && st.reason == "qsa_a10_fast_disabled" && st.detail == "generic_cow" && st.is_downgrade,
+              "qsa_cow_fast: Apple10 with A10 fast disabled downgrade");
+
+        // Apple10 tier-default enabled, fast active, but cow pipeline unavailable -> pipeline_unavailable downgrade.
+        in.a10_cow_env_req = false;
+        in.a10_cow_tier_default = true;
+        in.a10_fast_active = true;
+        in.a10_cow_active = false;
+        st = evaluate_qsa_cow_fast_dispatch(in);
+        check(!st.active && st.reason == "pipeline_unavailable" && st.detail == "generic_cow" && st.is_downgrade,
+              "qsa_cow_fast: Apple10 tier-default pipeline_unavailable downgrade");
+
+        // Explicitly disabled by STRATA_METAL_QSA_A10_COW=0 -> disabled_by_env, not downgrade.
+        in.a10_cow_tier_default = false;
+        st = evaluate_qsa_cow_fast_dispatch(in);
+        check(!st.active && st.reason == "disabled_by_env" && st.detail == "generic_cow" && !st.is_downgrade,
+              "qsa_cow_fast: Apple10 disabled_by_env");
+
+        in.a10_cow_active = true;
+        in.a10_solo_cow_active = false;
+        st = evaluate_qsa_cow_fast_dispatch(in);
+        check(st.active && st.reason == "ok" && st.detail == "qsa_a10_cow" && !st.is_downgrade,
+              "qsa_cow_fast: Apple10 qsa_a10_cow active");
+
+        in.a10_solo_cow_active = true;
+        st = evaluate_qsa_cow_fast_dispatch(in);
+        check(st.active && st.reason == "ok" && st.detail == "qsa_a10_cow,solo_cow" && !st.is_downgrade,
+              "qsa_cow_fast: Apple10 qsa_a10_cow + solo_cow active");
+    }
+
+    // 4. End-to-end DispatchSummary JSON serialization with all 3 new paths and downgrades.
+    {
+        DispatchSummary ds{};
+        ds.backend = "cuda";
+        ds.device = "RTX 4090";
+        ds.all_cached = true;
+        ds.cached_experts = 256;
+        ds.total_experts = 256;
+        ds.batch_slots = 0;
+
+        BcoDispatchInputs bco{};
+        bco.has_batch = false;
+        bco.warm_resume_req = true;
+        ds.paths.push_back(evaluate_bco_dispatch(bco));
+
+        QsaCowFastDispatchInputs qsa{};
+        qsa.is_metal = false;
+        ds.paths.push_back(evaluate_qsa_cow_fast_dispatch(qsa));
+
+        GrNormQ8DispatchInputs gr{};
+        gr.is_cuda = true;
+        gr.enabled_by_env = true;
+        gr.is_qwen4 = true;
+        gr.has_dense_tc = true;
+        gr.shape_ok = true;
+        gr.gr_scratch_ok = true;
+        gr.checked_gr_layers = 80;
+        gr.gr_up_tc_ineligible = true;
+        gr.bad_w_up_type = 1002;
+        ds.paths.push_back(evaluate_gr_norm_q8_dispatch(gr));
+
+        const std::string j = format_dispatch_summary_json(ds, 1700000009999LL);
+        check(j.find('\n') == std::string::npos, "dispatch_summary_v2: single-line JSON");
+        check(j.find("\"bco\":{\"active\":false,\"reason\":\"no_batch\",\"detail\":\"warm_resume\"}") != std::string::npos,
+              "dispatch_summary_v2: bco path serialized");
+        check(j.find("\"qsa_cow_fast\":{\"active\":false,\"reason\":\"unsupported_backend\"}") != std::string::npos,
+              "dispatch_summary_v2: qsa_cow_fast path serialized");
+        check(j.find("\"gr_norm_q8_fused\":{\"active\":false,\"reason\":\"gr_up_tc_ineligible\",\"detail\":\"w_up_type=1002,q8_planes\"}") !=
+                  std::string::npos,
+              "dispatch_summary_v2: gr_norm_q8_fused path serialized");
+        check(j.find("\"downgrades\":[{\"path\":\"bco\",\"reason\":\"no_batch\",\"detail\":\"warm_resume\"},"
+                     "{\"path\":\"gr_norm_q8_fused\",\"reason\":\"gr_up_tc_ineligible\",\"detail\":\"w_up_type=1002,q8_planes\"}]") !=
+                  std::string::npos,
+              "dispatch_summary_v2: downgrades includes bco and gr_norm_q8_fused only");
+    }
+}
+
 void test_sample_process_memory() {
     const auto mem = strata::poly::sample_process_memory_mib();
 #if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
@@ -215,6 +528,7 @@ int main() {
     test_req_id_validation();
     test_decode_window();
     test_format_dispatch_summary_and_req_id_fields();
+    test_dispatch_path_evaluators();
     test_sample_process_memory();
     if (g_failed != 0) {
         std::fprintf(stderr, "poly_ttrace_test: %d of %d checks failed\n", g_failed, g_checks);
