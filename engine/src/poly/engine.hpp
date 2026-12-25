@@ -1180,6 +1180,11 @@ public:
     void warn_host_ram_config() const;
     void note_host_ram_ok();
     size_t shrink_host_ram(size_t target_bytes = SIZE_MAX);
+    /// Lightweight Windows-only mapped cold-expert reclamation via VirtualUnlock (drop_pages):
+    /// releases unpinned mapped cold experts until physical available RAM reaches `desired_phys_free`
+    /// (UINT64_MAX drops all) without synchronizing GPU streams or tearing down scratch/PLE buffers.
+    /// Returns actual physical RAM gained (0 on non-Windows or when physical RAM already meets target).
+    size_t reclaim_mapped_cold_experts(uint64_t desired_phys_free);
     /// Optional host-RAM reclaim callback invoked by balanced Metal KV growth when headroom is tight
     /// (e.g. evicting parked conversations and auto-captured shared prefixes). Takes target deficit bytes
     /// and returns exact host heap bytes freed. Must never call back into Engine.
@@ -1198,7 +1203,7 @@ public:
     /// remain. Re-entrancy is guarded by `in_kv_reclaim_hook_`.
     using PagedKvReclaimHook = std::function<size_t(int protect_seq, const int* extra_protect, int n_extra_protect)>;
     void set_paged_kv_reclaim_hook(PagedKvReclaimHook hook);
-    bool uses_mapped_cold_experts() const { return soft_mmap_ || (next_ && next_->uses_mapped_cold_experts()); }
+    bool uses_mapped_cold_experts() const;
     static int metal_auto_window(int default_window, bool has_recurrent, bool partial_cache, bool auto_enabled,
                                  int partial_cap = 2) noexcept {
         return metal_auto_window_cap(default_window, has_recurrent, partial_cache, auto_enabled, partial_cap);
@@ -4120,8 +4125,13 @@ protected:
     bool win_cold_pass_warmed_ = false;   ///< true after a full Windows prefill pass warmed all cold layers into Standby
     bool mapped_expert(int il, size_t e) const;
     bool stage_expert_uncached(int il, size_t e) const noexcept;
+    bool has_reclaimable_mapped_cold_experts() const;
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL)
+    size_t win_reclaim_mapped_cold(bool require_kept, uint64_t desired_phys_free);
+#endif
     void trim_mapped_experts(bool hot, uint64_t target_free);
-    void trim_soft_budget(uint64_t target_free);
+    size_t trim_soft_budget(uint64_t target_free);
+    size_t trim_soft_budget(uint64_t target_free, uint64_t hot_target_free);
     bool bounded_pinned_ = false;   ///< --lock-experts combined with --ram-experts-mib >= 0
     std::vector<std::pair<void*, uint64_t>> pinned_host_ranges_;   ///< host buffers locked via lock_resident_ranges()
     void rekeep();

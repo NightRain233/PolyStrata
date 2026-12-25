@@ -14,6 +14,7 @@
 #include "device_pick.hpp"
 #include "draft_graph_policy.hpp"
 #include "host_ram_guard_policy.hpp"
+#include "host_ram_reclaim_policy.hpp"
 #include "nvfp4_down_scatter_policy.hpp"
 #include "nvfp4_swiglu_fuse_policy.hpp"
 #include "ple_global_prefetch.hpp"
@@ -774,14 +775,23 @@ LinuxNumaDecision stay_near(const std::vector<std::pair<const uint8_t*, size_t>>
 }
 
 #ifdef _WIN32
+size_t ram_available_phys();
+
 // The spans' bytes read through the file cache, 16 MiB a request, into a buffer that is thrown away.  A span that
 // is not in the model's files (a draft's own file) or a read that fails is left to map_pages()'s faults.
 void read_cached(const std::vector<std::pair<const uint8_t*, size_t>>& spans, const Shards& model,
-                 const std::atomic<bool>& quit) {
+                 const std::atomic<bool>& quit, const std::atomic<bool>* local_stop = nullptr,
+                 uint64_t stop_below_phys_bytes = 0) {
     constexpr size_t kPiece = size_t(1) << 24;
+    const auto stopped = [&]() noexcept {
+        return quit.load(std::memory_order_relaxed) ||
+               (local_stop && local_stop->load(std::memory_order_relaxed));
+    };
     std::vector<HANDLE> files(model.paths().size(), INVALID_HANDLE_VALUE);
     std::vector<uint8_t> buf(kPiece);
+    bool below_floor = false;
     for (const auto& s : spans) {
+        if (below_floor || stopped()) break;
         const auto [file, off] = model.place(s.first);
         if (file < 0) continue;
         HANDLE& h = files[(size_t) file];
@@ -789,7 +799,14 @@ void read_cached(const std::vector<std::pair<const uint8_t*, size_t>>& spans, co
             h = CreateFileA(model.paths()[(size_t) file].c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
                             OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
         if (h == INVALID_HANDLE_VALUE) continue;
-        for (size_t at = 0; at < s.second && !quit.load(std::memory_order_relaxed); at += kPiece) {
+        for (size_t at = 0; at < s.second && !stopped(); at += kPiece) {
+            if (stop_below_phys_bytes > 0) {
+                const size_t phys = ram_available_phys();
+                if (phys > 0 && phys <= stop_below_phys_bytes) {
+                    below_floor = true;
+                    break;
+                }
+            }
             OVERLAPPED o{};
             o.Offset = (DWORD) (off + at);
             o.OffsetHigh = (DWORD) ((off + at) >> 32);
@@ -936,16 +953,30 @@ void touch_pages(const uint8_t* p, size_t n) {
 // empty cache it runs ahead and the touches find the pages in memory.  When the cache holds them it only copies
 // what it reads, beside the touches.  PrefetchVirtualMemory() returns at once and brings nothing in.
 void map_pages(const std::vector<std::pair<const uint8_t*, size_t>>& spans, const Shards& model,
-               const std::atomic<bool>& quit) {
+               const std::atomic<bool>& quit, uint64_t stop_below_phys_bytes = 0) {
 #ifdef _WIN32
-    std::jthread reader(read_cached, std::cref(spans), std::cref(model), std::cref(quit));
+    std::atomic<bool> local_stop{false};
+    struct StopGuard {
+        std::atomic<bool>& flag;
+        ~StopGuard() { flag.store(true, std::memory_order_relaxed); }
+    };
+    std::jthread reader(read_cached, std::cref(spans), std::cref(model), std::cref(quit), &local_stop,
+                        stop_below_phys_bytes);
+    StopGuard stop_reader{local_stop};
 #else
     (void) model;
+    (void) stop_below_phys_bytes;
 #endif
     constexpr size_t kLook = size_t(1) << 24;   // `quit` is looked at every 16 MiB
     for (const auto& s : spans)
         for (size_t at = 0; at < s.second; at += kLook) {
             if (quit.load(std::memory_order_relaxed)) return;
+#ifdef _WIN32
+            if (stop_below_phys_bytes > 0) {
+                const size_t phys = ram_available_phys();
+                if (phys > 0 && phys <= stop_below_phys_bytes) return;
+            }
+#endif
             touch_pages(s.first + at, std::min(kLook, s.second - at));
         }
 }
@@ -18756,10 +18787,20 @@ void Engine::load(const Options& o) {
             }
         } else
 #endif
-        start_mapper([this, cpu = std::move(cpu), outside = std::move(outside)] {
-            map_pages(cpu, *gg_, map_quit_);
-            if (!outside.empty()) lock_outside(outside);
-        });
+        {
+#ifdef _WIN32
+            const uint64_t map_stop_phys = win_map_pages_stop_phys_floor(host_min_free_bytes_);
+            start_mapper([this, cpu = std::move(cpu), outside = std::move(outside), map_stop_phys] {
+                map_pages(cpu, *gg_, map_quit_, map_stop_phys);
+                if (!outside.empty()) lock_outside(outside);
+            });
+#else
+            start_mapper([this, cpu = std::move(cpu), outside = std::move(outside)] {
+                map_pages(cpu, *gg_, map_quit_);
+                if (!outside.empty()) lock_outside(outside);
+            });
+#endif
+        }
     }
 #if defined(STRATA_GPU_METAL)
     if (!split_ && metal_gpu_embed_enabled() && tok_embd_ && q4_metal_gather_type_supported(tok_type_)) {
@@ -21158,6 +21199,36 @@ int Engine::resolve_metal_prompt_batch(const Options& opt, size_t small_ram_cap)
 }
 #endif
 
+bool Engine::has_reclaimable_mapped_cold_experts() const {
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL)
+    if (all_cached() || !mirror_of_.empty() || pool_ || bounded_pinned_ || cold_lut_active()) return false;
+    const bool locks_ready = locks_ready_.load(std::memory_order_acquire);
+    for (size_t il = 0; il < layers_.size(); ++il) {
+        const Layer& L = layers_[il];
+        if (!L.moe_cache || L.slot.empty()) continue;
+        for (int e = 0; e < n_expert_; ++e) {
+            if (L.slot[(size_t) e]) continue;
+            if (bulk_pin_has((int) il, e)) continue;
+            const size_t x = il * (size_t) n_expert_ + (size_t) e;
+            if (locks_ready && !locked_.empty() && locked_[x]) continue;
+            return true;
+        }
+    }
+    return false;
+#else
+    return false;
+#endif
+}
+
+bool Engine::uses_mapped_cold_experts() const {
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL)
+    const bool self = has_reclaimable_mapped_cold_experts();
+#else
+    const bool self = soft_mmap_;
+#endif
+    return self || (next_ && next_->uses_mapped_cold_experts());
+}
+
 // Drop whole mapped pages in contiguous expert runs. During pressure, stop as soon as the OS
 // reports enough available RAM. A later poll can trim pages that have since been faulted back in.
 void Engine::trim_mapped_experts(bool hot, uint64_t target_free) {
@@ -21172,17 +21243,138 @@ void Engine::trim_mapped_experts(bool hot, uint64_t target_free) {
         expert_runs(L, n_expert_, [&](int e) {
             const size_t x = il * (size_t) n_expert_ + (size_t) e;
             return !L.slot[(size_t) e] && (kept_[x] != 0) == hot &&
+                   !bulk_pin_has((int) il, e) &&
                    (!locks_ready || locked_.empty() || !locked_[x]);
         }, drop_pages);
     }
 }
 
-void Engine::trim_soft_budget(uint64_t target_free) {
-    const size_t available = ram_available_phys();
-    if (!available || available >= target_free || kept_.empty()) return;
+size_t Engine::trim_soft_budget(uint64_t target_free) {
+    return trim_soft_budget(target_free, host_min_free_bytes_);
+}
+
+size_t Engine::trim_soft_budget(uint64_t target_free, uint64_t hot_target_free) {
+    if (kept_.empty()) return 0;
+    const size_t before = ram_available_phys();
+    const bool need_cold = (target_free == UINT64_MAX) || (before > 0 && before < target_free);
+    const bool need_hot =
+        (hot_target_free == UINT64_MAX) || (before > 0 && hot_target_free > 0 && before < hot_target_free);
+    if (!need_cold && !need_hot) return 0;
     std::lock_guard<std::mutex> l(swap_m_);
-    trim_mapped_experts(false, target_free);
-    if (host_min_free_bytes_) trim_mapped_experts(true, host_min_free_bytes_);
+    if (need_cold) {
+        trim_mapped_experts(false, target_free == UINT64_MAX ? 0 : target_free);
+    }
+    if (hot_target_free == UINT64_MAX) {
+        trim_mapped_experts(true, 0);
+    } else if (before > 0 && hot_target_free > 0) {
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL)
+        (void) win_reclaim_mapped_cold(/*require_kept=*/true, hot_target_free);
+#else
+        trim_mapped_experts(true, hot_target_free);
+#endif
+    }
+    const size_t after = ram_available_phys();
+    return (before > 0 && after > before) ? (after - before) : 0;
+}
+
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL)
+size_t Engine::win_reclaim_mapped_cold(bool require_kept, uint64_t desired_phys_free) {
+    if (desired_phys_free == 0) return 0;
+    const size_t phys_before = ram_available_phys();
+    const bool emergency = (desired_phys_free == UINT64_MAX);
+    if (!emergency && (phys_before == 0 || phys_before >= desired_phys_free)) return 0;
+    const size_t ne = (size_t) n_expert_;
+    const size_t total = layers_.size() * ne;
+    if (host_dropped_.size() != total) host_dropped_.assign(total, 0);
+    const bool locks_ready = locks_ready_.load(std::memory_order_acquire);
+    const auto hotness = [&](size_t x) {
+        return (x < recent_.size() ? recent_[x] : 0.f) + 0.001f * (x < use_.size() ? float(use_[x]) : 0.f);
+    };
+    struct DropCand {
+        float score;
+        size_t il;
+        int e;
+    };
+    const auto cold_first = [](const DropCand& a, const DropCand& b) {
+        if (a.score != b.score) return a.score < b.score;
+        if (a.il != b.il) return a.il < b.il;
+        return a.e < b.e;
+    };
+    std::vector<DropCand> fresh_cands;
+    std::vector<DropCand> refault_cands;
+    for (size_t il = 0; il < layers_.size(); ++il) {
+        const Layer& L = layers_[il];
+        if (!L.moe_cache || L.slot.empty()) continue;
+        for (int e = 0; e < n_expert_; ++e) {
+            const size_t x = il * ne + (size_t) e;
+            if (L.slot[(size_t) e]) continue;
+            if (require_kept && !kept_[x]) continue;
+            if (mirror((int) il, e) || bulk_pin_has((int) il, e)) continue;
+            if (locks_ready && !locked_.empty() && locked_[x]) continue;
+            if (has_cold_lut((int) il, e)) continue;
+            if (host_dropped_[x]) refault_cands.push_back({hotness(x), il, e});
+            else fresh_cands.push_back({hotness(x), il, e});
+        }
+    }
+    const auto phys_satisfied = [&]() -> bool {
+        if (emergency) return false;
+        const size_t cur = ram_available_phys();
+        return cur > 0 && cur >= desired_phys_free;
+    };
+    size_t dropped_any = 0;
+    const auto drop_pass = [&](std::vector<DropCand>& cands) -> bool {
+        if (cands.empty()) return phys_satisfied();
+        if (!emergency) std::sort(cands.begin(), cands.end(), cold_first);
+        size_t step = 0;
+        for (const DropCand& c : cands) {
+            if ((step & 15) == 0 && step > 0 && phys_satisfied()) return true;
+            const Layer& L = layers_[c.il];
+            const size_t x = c.il * ne + (size_t) c.e;
+            expert_bytes(L, c.e, c.e + 1, [&](const uint8_t* p, size_t n) { drop_pages(p, n); });
+            host_dropped_[x] = 1;
+            ++step;
+            ++dropped_any;
+        }
+        return phys_satisfied();
+    };
+    const bool met_after_pass1 = drop_pass(fresh_cands);
+    if (!met_after_pass1) {
+        (void) drop_pass(refault_cands);
+    }
+    if (dropped_any > 0) host_pages_dropped_ = true;
+    const size_t phys_after = ram_available_phys();
+    return (phys_before > 0 && phys_after > phys_before) ? (phys_after - phys_before) : 0;
+}
+#endif
+
+size_t Engine::reclaim_mapped_cold_experts(uint64_t desired_phys_free) {
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL)
+    if (desired_phys_free == 0) return 0;
+    size_t gained = 0;
+    const size_t phys_before = ram_available_phys();
+    const bool emergency = (desired_phys_free == UINT64_MAX);
+    const bool self_needed = emergency || (phys_before > 0 && phys_before < desired_phys_free);
+    if (self_needed && !all_cached() && mirror_of_.empty() && !pool_ && !bounded_pinned_ && !cold_lut_active()) {
+        if (soft_mmap_) {
+            gained = saturating_add_sz(gained, trim_soft_budget(desired_phys_free, desired_phys_free));
+        } else if (!kept_.empty()) {
+            std::lock_guard<std::mutex> l(swap_m_);
+            gained = saturating_add_sz(gained, win_reclaim_mapped_cold(/*require_kept=*/true, desired_phys_free));
+        } else {
+            gained = saturating_add_sz(gained, win_reclaim_mapped_cold(/*require_kept=*/false, desired_phys_free));
+        }
+    }
+    if (next_) {
+        const size_t cur = ram_available_phys();
+        if (emergency || (cur > 0 && cur < desired_phys_free)) {
+            gained = saturating_add_sz(gained, next_->reclaim_mapped_cold_experts(desired_phys_free));
+        }
+    }
+    return gained;
+#else
+    (void) desired_phys_free;
+    return 0;
+#endif
 }
 
 void Engine::set_host_min_free_bytes(uint64_t bytes) {
@@ -21338,7 +21530,8 @@ size_t Engine::shrink_host_ram(size_t target_bytes) {
     };
     if (allow_ro_mmap_drop && freed < target_bytes) {
         if (soft_mmap_) {
-            trim_soft_budget(host_min_free_bytes_);
+            const uint64_t desired_free = win_reclaim_desired_phys_free(host_min_free_bytes_, target_bytes, freed);
+            freed = saturating_add_sz(freed, trim_soft_budget(desired_free, desired_free));
         } else if (!kept_.empty()) {
             std::lock_guard<std::mutex> l(swap_m_);
             const size_t total = layers_.size() * ne;
@@ -21368,34 +21561,47 @@ size_t Engine::shrink_host_ram(size_t target_bytes) {
                     }
                 }
             } else {
-                std::vector<DropCand> cands;
-                for (size_t il = 0; il < layers_.size(); ++il) {
-                    const Layer& L = layers_[il];
-                    if (!L.moe_cache) continue;
-                    for (int e = 0; e < n_expert_; ++e) {
-                        const size_t x = il * ne + (size_t) e;
-                        if (L.slot[(size_t) e] || !kept_[x]) continue;
-                        if (mirror((int) il, e) || bulk_pin_has((int) il, e)) continue;
-                        if (!pool_ && x < host_dropped_.size() && host_dropped_[x]) continue;
-                        if (locks_ready && !locked_.empty() && locked_[x]) continue;
-                        if (has_cold_lut((int) il, e)) continue;
-                        cands.push_back({hotness(x), il, e});
+                bool handled_win_phys = false;
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL)
+                if (!pool_) {
+                    const uint64_t desired_free =
+                        win_reclaim_desired_phys_free(host_min_free_bytes_, target_bytes, freed);
+                    if (desired_free > 0 && ram_available_phys() > 0) {
+                        freed = saturating_add_sz(freed, win_reclaim_mapped_cold(/*require_kept=*/true, desired_free));
+                        handled_win_phys = true;
                     }
                 }
-                std::sort(cands.begin(), cands.end(), cold_first);
-                for (const DropCand& c : cands) {
-                    if (freed >= target_bytes) break;
-                    const Layer& L = layers_[c.il];
-                    const size_t x = c.il * ne + (size_t) c.e;
-                    expert_bytes(L, c.e, c.e + 1, [&](const uint8_t* p, size_t n) {
-                        drop_pages(p, n);
-                        freed += n;
-                    });
-                    if (pool_) kept_[x] = 0;
-                    else if (x < host_dropped_.size()) host_dropped_[x] = 1;
+#endif
+                if (!handled_win_phys) {
+                    std::vector<DropCand> cands;
+                    for (size_t il = 0; il < layers_.size(); ++il) {
+                        const Layer& L = layers_[il];
+                        if (!L.moe_cache) continue;
+                        for (int e = 0; e < n_expert_; ++e) {
+                            const size_t x = il * ne + (size_t) e;
+                            if (L.slot[(size_t) e] || !kept_[x]) continue;
+                            if (mirror((int) il, e) || bulk_pin_has((int) il, e)) continue;
+                            if (!pool_ && x < host_dropped_.size() && host_dropped_[x]) continue;
+                            if (locks_ready && !locked_.empty() && locked_[x]) continue;
+                            if (has_cold_lut((int) il, e)) continue;
+                            cands.push_back({hotness(x), il, e});
+                        }
+                    }
+                    std::sort(cands.begin(), cands.end(), cold_first);
+                    for (const DropCand& c : cands) {
+                        if (freed >= target_bytes) break;
+                        const Layer& L = layers_[c.il];
+                        const size_t x = c.il * ne + (size_t) c.e;
+                        expert_bytes(L, c.e, c.e + 1, [&](const uint8_t* p, size_t n) {
+                            drop_pages(p, n);
+                            freed += n;
+                        });
+                        if (pool_) kept_[x] = 0;
+                        else if (x < host_dropped_.size()) host_dropped_[x] = 1;
+                    }
                 }
             }
-        } else if (!bounded_pinned_ && (target_bytes == SIZE_MAX || !host_pages_dropped_)) {
+        } else if (!bounded_pinned_) {
             const size_t total = layers_.size() * ne;
             if (host_dropped_.size() != total) host_dropped_.assign(total, 0);
             if (target_bytes == SIZE_MAX) {
@@ -21425,34 +21631,45 @@ size_t Engine::shrink_host_ram(size_t target_bytes) {
                     freed += dropped;
                 }
             } else {
-                std::vector<DropCand> cands;
-                for (size_t il = 0; il < layers_.size(); ++il) {
-                    const Layer& L = layers_[il];
-                    if (!L.moe_cache) continue;
-                    for (int e = 0; e < n_expert_; ++e) {
-                        const size_t x = il * ne + (size_t) e;
-                        if (L.slot[(size_t) e] || host_dropped_[x]) continue;
-                        if (mirror((int) il, e) || bulk_pin_has((int) il, e)) continue;
-                        if (locks_ready && !locked_.empty() && locked_[x]) continue;
-                        if (has_cold_lut((int) il, e)) continue;
-                        cands.push_back({hotness(x), il, e});
+                bool handled_win_phys = false;
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL)
+                const uint64_t desired_free =
+                    win_reclaim_desired_phys_free(host_min_free_bytes_, target_bytes, freed);
+                if (desired_free > 0 && ram_available_phys() > 0) {
+                    freed = saturating_add_sz(freed, win_reclaim_mapped_cold(/*require_kept=*/false, desired_free));
+                    handled_win_phys = true;
+                }
+#endif
+                if (!handled_win_phys && !host_pages_dropped_) {
+                    std::vector<DropCand> cands;
+                    for (size_t il = 0; il < layers_.size(); ++il) {
+                        const Layer& L = layers_[il];
+                        if (!L.moe_cache) continue;
+                        for (int e = 0; e < n_expert_; ++e) {
+                            const size_t x = il * ne + (size_t) e;
+                            if (L.slot[(size_t) e] || host_dropped_[x]) continue;
+                            if (mirror((int) il, e) || bulk_pin_has((int) il, e)) continue;
+                            if (locks_ready && !locked_.empty() && locked_[x]) continue;
+                            if (has_cold_lut((int) il, e)) continue;
+                            cands.push_back({hotness(x), il, e});
+                        }
                     }
-                }
-                std::sort(cands.begin(), cands.end(), cold_first);
-                size_t dropped_cnt = 0;
-                for (const DropCand& c : cands) {
-                    if (freed >= target_bytes) break;
-                    const Layer& L = layers_[c.il];
-                    const size_t x = c.il * ne + (size_t) c.e;
-                    expert_bytes(L, c.e, c.e + 1, [&](const uint8_t* p, size_t n) {
-                        drop_pages(p, n);
-                        freed += n;
-                    });
-                    host_dropped_[x] = 1;
-                    ++dropped_cnt;
-                }
-                if (!cands.empty() && dropped_cnt == cands.size()) {
-                    host_pages_dropped_ = true;
+                    std::sort(cands.begin(), cands.end(), cold_first);
+                    size_t dropped_cnt = 0;
+                    for (const DropCand& c : cands) {
+                        if (freed >= target_bytes) break;
+                        const Layer& L = layers_[c.il];
+                        const size_t x = c.il * ne + (size_t) c.e;
+                        expert_bytes(L, c.e, c.e + 1, [&](const uint8_t* p, size_t n) {
+                            drop_pages(p, n);
+                            freed += n;
+                        });
+                        host_dropped_[x] = 1;
+                        ++dropped_cnt;
+                    }
+                    if (!cands.empty() && dropped_cnt == cands.size()) {
+                        host_pages_dropped_ = true;
+                    }
                 }
             }
         }
@@ -26526,40 +26743,28 @@ void Engine::win_release_cold_layer_pages(int il) const {
         return;
     const Layer& FL = layers_[(size_t) il];
     if (!FL.moe_cache || FL.slot.empty()) return;
-    if (cuda_agg_ring_stage_ > 0) {
-        const bool locks_ready = locks_ready_.load(std::memory_order_acquire);
-        const auto should_drop = [&](int e) -> bool {
-            const size_t x = (size_t) il * (size_t) n_expert_ + (size_t) e;
-            return !FL.slot[(size_t) e] && !kept_[x] && !mirror(il, e) &&
-                   (!locks_ready || locked_.empty() || !locked_[x]);
-        };
-        bool any_drop = false;
-        for (int e = 0; e < n_expert_; ++e) {
-            if (should_drop(e)) {
-                any_drop = true;
-                break;
-            }
+    const uint64_t keep_floor = win_release_cold_keep_floor(host_min_free_bytes_);
+    const size_t phys_avail = ram_available_phys();
+    if (phys_avail > 0 && phys_avail >= keep_floor) return;
+    const bool locks_ready = locks_ready_.load(std::memory_order_acquire);
+    const auto droppable = [&](int e) {
+        const size_t x = (size_t) il * (size_t) n_expert_ + (size_t) e;
+        return !FL.slot[(size_t) e] && !kept_[x] && !mirror(il, e) && !bulk_pin_has(il, e) &&
+               (!locks_ready || locked_.empty() || !locked_[x]);
+    };
+    bool any_droppable = false;
+    for (int e = 0; e < n_expert_; ++e) {
+        if (droppable(e)) {
+            any_droppable = true;
+            break;
         }
-        if (!any_drop) return;
-        // #573: drain in-flight GPU/DMA streams before releasing cold mapped pages on Windows.
-        if (up_) ck(cudaStreamSynchronize(cs(up_)), "win_release_cold_layer_pages");
-        if (st_) ck(cudaStreamSynchronize(cs(st_)), "win_release_cold_layer_pages");
-        if (swap_st_) ck(cudaStreamSynchronize(cs(swap_st_)), "win_release_cold_layer_pages");
-        expert_runs(FL, n_expert_, should_drop, drop_pages);
-        return;
     }
+    if (!any_droppable) return;
     // #573: drain in-flight GPU/DMA streams before releasing cold mapped pages on Windows.
     if (up_) ck(cudaStreamSynchronize(cs(up_)), "win_release_cold_layer_pages");
     if (st_) ck(cudaStreamSynchronize(cs(st_)), "win_release_cold_layer_pages");
     if (swap_st_) ck(cudaStreamSynchronize(cs(swap_st_)), "win_release_cold_layer_pages");
-    const bool locks_ready = locks_ready_.load(std::memory_order_acquire);
-    expert_runs(
-        FL, n_expert_,
-        [&](int e) {
-            const size_t x = (size_t) il * (size_t) n_expert_ + (size_t) e;
-            return !FL.slot[(size_t) e] && !kept_[x] && (!locks_ready || locked_.empty() || !locked_[x]);
-        },
-        drop_pages);
+    expert_runs(FL, n_expert_, droppable, drop_pages);
 #else
     (void) il;
 #endif
@@ -27364,17 +27569,19 @@ void Engine::build_mirror() {
     if (bulk_pin_mirror_enabled()) {
         int unified = 0;
         cudaDeviceGetAttribute(&unified, cudaDevAttrUnifiedAddressing, device_);
-        if (!unified || opt_.ram_experts_mib != -1 || pool_ || !mmq_ || !stage_ || all_cached() || split_ ||
+        const bool bounded_pool_ram = (opt_.ram_experts_mib >= 0 && !soft_mmap_);
+        if (!unified || bounded_pool_ram || pool_ || bounded_pinned_ || !mmq_ || !stage_ || all_cached() || split_ ||
             n_trade_ < 1 || cold_lut_active()) {
-            const char* why = !unified                     ? "no unified addressing"
-                              : opt_.ram_experts_mib != -1 ? "bounded --ram-experts-mib"
-                              : pool_                      ? "RAM pool active"
-                              : !mmq_                      ? "no MMQ"
-                              : !stage_                    ? "no staging buffer"
-                              : all_cached()               ? "all experts cached in VRAM"
-                              : split_                     ? "layer-split active"
-                              : n_trade_ < 1               ? "no trade classes"
-                                                           : "cold LUT active";
+            const char* why = !unified           ? "no unified addressing"
+                              : bounded_pool_ram ? "bounded --ram-experts-mib pool"
+                              : pool_            ? "RAM pool active"
+                              : bounded_pinned_  ? "bounded pinned RAM active"
+                              : !mmq_            ? "no MMQ"
+                              : !stage_          ? "no staging buffer"
+                              : all_cached()     ? "all experts cached in VRAM"
+                              : split_           ? "layer-split active"
+                              : n_trade_ < 1     ? "no trade classes"
+                                                 : "cold LUT active";
             std::fprintf(stderr, "strata-poly: bulk pinned mirror skipped (%s)\n", why);
             if (opt_.lock_experts && !all_cached() && !bounded_pinned_ && !cold_lut_active())
                 std::fprintf(stderr, "strata-poly: --lock-experts: no pinned copy of the experts outside VRAM in this "
@@ -27444,7 +27651,8 @@ void Engine::build_mirror() {
 #else
         total_ram = strata::platform::total_physical_memory();
 #endif
-        const size_t cap_bytes = bulk_pin_mirror_cap_bytes(total_ram, avail_ram, opt_.ple_direct != 0);
+        const size_t cap_bytes =
+            bulk_pin_mirror_cap_bytes(total_ram, avail_ram, opt_.ple_direct != 0, host_min_free_bytes_, outside_bytes_);
         const size_t slab_align = std::max<size_t>(4096, page_bytes());
         const BulkPinPlan plan = plan_bulk_pin_mirror(inputs, cap_bytes, 8, slab_align);
         if (plan.total_bytes == 0 || plan.slabs.empty()) {

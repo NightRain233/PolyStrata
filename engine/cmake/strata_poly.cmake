@@ -1566,6 +1566,9 @@ if(STRATA_BUILD_TESTS)
     add_test(NAME poly_cpu_nvfp4_avx512_test_avx2 COMMAND poly_cpu_nvfp4_avx512_test)
     set_tests_properties(poly_cpu_nvfp4_avx512_test_avx2 PROPERTIES ENVIRONMENT "STRATA_FORCE_ISA=avx2")
   endif()
+  add_executable(poly_host_ram_reclaim_policy_test src/poly/host_ram_reclaim_policy_test.cpp)
+  target_include_directories(poly_host_ram_reclaim_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+  add_test(NAME poly_host_ram_reclaim_policy_test COMMAND poly_host_ram_reclaim_policy_test)
 endif()
 
 # Opt-in multi-arch compiler parallelism & Ninja GPU compile job pool (all default 0 / disabled).
