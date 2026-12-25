@@ -1124,6 +1124,7 @@ bool metal_gemm_splitk_active() {
     if (ov >= 0) return ov != 0;
     return metal_gemm_splitk_env();
 }
+std::atomic<int> gemm_small_n_sk_override{-1};
 bool metal_mm_16x32_env() {
     static const int env = parse_optional_bool_env("STRATA_METAL_MM_16X32");
     if (env >= 0) return env != 0;
@@ -1221,6 +1222,36 @@ void set_gemm_auto_tile_mode(int mode, bool force_non_a10) {
 }
 void set_gemm_splitk_mode(int mode) {
     gemm_splitk_override_mode.store(mode, std::memory_order_relaxed);
+}
+void metal_gemm_small_n_sk_set_override(int v) noexcept {
+    gemm_small_n_sk_override.store(v, std::memory_order_release);
+}
+bool metal_gemm_small_n_sk_enabled() noexcept {
+    static const int env = parse_optional_bool_env("STRATA_METAL_GEMM_SMALL_N_SK");
+    const int ov = gemm_small_n_sk_override.load(std::memory_order_acquire);
+    const bool requested = (ov >= 0) ? (ov != 0) : (env == 1);
+    if (!requested) return false;
+    if (!gpu::metal::optimize() || !hw_topo().is_apple10) return false;
+    try {
+        return mm_backend() == MmBackend::Metal4Mpp;
+    } catch (...) {
+        return false;
+    }
+}
+int metal_gemm_small_n_sk_choose_ks(int m, int n, int k, int gpu_cores) noexcept {
+    if (m < 64 || n <= 0 || n > 128 || k < 1024 || k < 8 * n) return 0;
+    const uint64_t target_tgs = std::max<uint64_t>(uint64_t(std::max(gpu_cores, 1)), 32ULL);
+    const uint64_t base_tgs = ((uint64_t(m) + 63ULL) / 64ULL) * ((uint64_t(n) + 31ULL) / 32ULL);
+    if (base_tgs >= target_tgs) return 0;
+    const size_t out_bytes = 4ULL * size_t(m) * size_t(n);
+    int ks = 0;
+    for (int cand : {2, 4, 8}) {
+        if ((k % (cand * 256)) != 0) continue;
+        if (size_t(cand) * out_bytes > kSplitKMax) continue;
+        ks = cand;
+        if (base_tgs * uint64_t(cand) >= target_tgs) break;
+    }
+    return ks;
 }
 void set_mm_16x32_mode(int mode) {
     mm_16x32_override.store(mode, std::memory_order_relaxed);
@@ -1553,33 +1584,41 @@ bool mm_gemm_ex(const void* a,const void* b,float* y,int m,int n,int k,GemmPrec 
                  uint32_t(sg*32),{g.p,3,true,nullptr,modes,sizes});
         return true;
     }
-    if(metal_gemm_splitk_active() && (prec==GemmPrec::F16 || prec==GemmPrec::F16_BF16) &&
-       !gpu::stream_capturing(static_cast<gpu::Stream>(s)) &&
-       m>=128 && m<=512 && n>128 && k>=2048) {
+    if((prec==GemmPrec::F16 || prec==GemmPrec::F16_BF16) &&
+       !gpu::stream_capturing(static_cast<gpu::Stream>(s))) {
         int ks=0;
         int sk_tm=64,sk_tn=64,sk_sg=4;
         const size_t out_bytes=4ULL*size_t(m)*size_t(n);
-        if(is_apple10()) {
-            if(n<=2048 && k>=2*n && uint64_t(m)*uint64_t(k)*2ULL<=(8ULL<<20)) {
-                const uint64_t target_tgs=topo_gemm_min_tgs(hw_topo().gpu_cores);
-                const uint64_t base_tgs=((uint64_t(m)+63ULL)/64ULL)*((uint64_t(n)+63ULL)/64ULL);
-                if(base_tgs<target_tgs) {
-                    for(int cand:{2,4,8}) {
-                        if((k%(cand*256))!=0) continue;
-                        if(size_t(cand)*out_bytes>kSplitKMax) continue;
-                        ks=cand;
-                        if(base_tgs*uint64_t(cand)>=target_tgs*2ULL) break;
+        if(metal_gemm_small_n_sk_enabled() &&
+           n<=128 && m>=64 && k>=1024 && k>=8*n) {
+            ks=metal_gemm_small_n_sk_choose_ks(m,n,k,hw_topo().gpu_cores);
+            if(ks>=2) {
+                sk_tm=64;sk_tn=32;sk_sg=4;
+            }
+        } else if(metal_gemm_splitk_active() &&
+                  m>=128 && m<=512 && n>128 && k>=2048) {
+            if(is_apple10()) {
+                if(n<=2048 && k>=2*n && uint64_t(m)*uint64_t(k)*2ULL<=(8ULL<<20)) {
+                    const uint64_t target_tgs=topo_gemm_min_tgs(hw_topo().gpu_cores);
+                    const uint64_t base_tgs=((uint64_t(m)+63ULL)/64ULL)*((uint64_t(n)+63ULL)/64ULL);
+                    if(base_tgs<target_tgs) {
+                        for(int cand:{2,4,8}) {
+                            if((k%(cand*256))!=0) continue;
+                            if(size_t(cand)*out_bytes>kSplitKMax) continue;
+                            ks=cand;
+                            if(base_tgs*uint64_t(cand)>=target_tgs*2ULL) break;
+                        }
+                        sk_tm=64;sk_tn=64;sk_sg=4;
                     }
-                    sk_tm=64;sk_tn=64;sk_sg=4;
                 }
+            } else if(n<=384 && k>=4096 && k>=16*n) {
+                if((k%1024)==0 && size_t(4)*out_bytes<=kSplitKMax) {
+                    ks=4;
+                } else if((k%512)==0 && size_t(2)*out_bytes<=kSplitKMax) {
+                    ks=2;
+                }
+                sk_tm=64;sk_tn=32;sk_sg=4;
             }
-        } else if(n<=384 && k>=4096 && k>=16*n) {
-            if((k%1024)==0 && size_t(4)*out_bytes<=kSplitKMax) {
-                ks=4;
-            } else if((k%512)==0 && size_t(2)*out_bytes<=kSplitKMax) {
-                ks=2;
-            }
-            sk_tm=64;sk_tn=32;sk_sg=4;
         }
         if(ks>=2) {
             const size_t part_bytes=size_t(ks)*out_bytes;
@@ -3060,6 +3099,12 @@ Mmq::Mmq() {
                 const auto& mmsrc=mm_source();
                 for(const char* k:{"poly_gemm_half_half_sk_64_64_4","poly_gemm_half_half_sk_64_32_4",
                                    "poly_gemm_half_bfloat_sk_64_64_4","poly_gemm_half_bfloat_sk_64_32_4",
+                                   "poly_gemm_sk_reduce"})
+                    strata::poly::metal_detail::pipeline("poly_mm",mmsrc.c_str(),k,error);
+            } else if(metal_gemm_small_n_sk_enabled()) {
+                const auto& mmsrc=mm_source();
+                for(const char* k:{"poly_gemm_half_half_sk_64_32_4",
+                                   "poly_gemm_half_bfloat_sk_64_32_4",
                                    "poly_gemm_sk_reduce"})
                     strata::poly::metal_detail::pipeline("poly_mm",mmsrc.c_str(),k,error);
             }

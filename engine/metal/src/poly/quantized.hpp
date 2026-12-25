@@ -85,6 +85,13 @@ void set_dense_i8_mode(int mode, bool force_non_a10 = false, int min_n = -1, int
 void set_gemm_auto_tile_mode(int mode, bool force_non_a10 = false);
 /// Test hook: mode -1 = env default, 0 = off, 1 = on for STRATA_METAL_GEMM_SPLITK.
 void set_gemm_splitk_mode(int mode);
+/// Opt-in Apple10 small-N Split-K dense GEMM occupancy path (STRATA_METAL_GEMM_SMALL_N_SK, default 0).
+/// Active only when gpu::metal::optimize(), hw_topo().is_apple10, and mm_backend() == MmBackend::Metal4Mpp.
+bool metal_gemm_small_n_sk_enabled() noexcept;
+/// Test hook: v = -1 (env default), 0 (off), 1 (on; still subject to optimize/Apple10/Metal4Mpp gates).
+void metal_gemm_small_n_sk_set_override(int v) noexcept;
+/// Choose small-N Split-K factor in {0, 2, 4, 8} for poly_gemm_*_sk_64_32_4 (K-split aligned to 256).
+int metal_gemm_small_n_sk_choose_ks(int m, int n, int k, int gpu_cores) noexcept;
 /// Test hook: mode -1 = env default, 0 = off, 1 = on.
 void set_mm_16x32_mode(int mode);
 /// Test hook: parse an MM tile string ("TM,TN,TK,SG" or "TMxTNxTKxSG") using the same validator as STRATA_METAL_MM_TILE*.
