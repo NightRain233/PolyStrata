@@ -5172,7 +5172,29 @@ class StrataEngine:
         finally:
             self.end_tokenizing(tok)
 
-    CO_OK_PRIORITY_TTL_S = 0.25   # bounded TTL on BCOK follower ctl priority (prevents stalled-client ctl freeze)
+    CO_OK_PRIORITY_TTL_S = 0.25             # bounded TTL on BCOK follower ctl priority (prevents stalled-client ctl freeze)
+    CO_OK_PRIORITY_TTL_STABILIZE_S = 1.0    # opt-in STRATA_COALESCE_WAVE_STABILIZE=1 BCOK priority TTL for large waves
+    COALESCE_TOK_WAIT_S = 0.150             # default in-flight tokenization coalescing wait cap
+    COALESCE_TOK_WAIT_STABILIZE_S = 0.400   # opt-in STRATA_COALESCE_WAVE_STABILIZE=1 tokenization wait cap
+
+    @staticmethod
+    def _coalesce_wave_stabilize_enabled() -> bool:
+        """Opt-in STRATA_COALESCE_WAVE_STABILIZE toggle (default off; 1/true/on/yes enables longer
+        in-flight tokenization wait and BCOK priority TTL for high-concurrency bursts)."""
+        raw = os.environ.get("STRATA_COALESCE_WAVE_STABILIZE")
+        if raw is None or raw.strip() == "":
+            return False
+        return raw.strip().lower() in ("1", "true", "on", "yes")
+
+    @staticmethod
+    def _co_ok_priority_ttl_for(eng) -> float:
+        """Effective BCOK follower priority TTL for `eng` (honors explicit instance override)."""
+        d = getattr(eng, "__dict__", None)
+        if d is not None and "CO_OK_PRIORITY_TTL_S" in d:
+            return float(d["CO_OK_PRIORITY_TTL_S"])
+        if StrataEngine._coalesce_wave_stabilize_enabled():
+            return StrataEngine.CO_OK_PRIORITY_TTL_STABILIZE_S
+        return float(getattr(eng, "CO_OK_PRIORITY_TTL_S", StrataEngine.CO_OK_PRIORITY_TTL_S))
 
     @staticmethod
     def _coalesce_wave_size_for(eng) -> int:
@@ -5223,7 +5245,7 @@ class StrataEngine:
             if not co_ok:
                 return False, False, None
         now = time.monotonic()
-        ttl = float(getattr(eng, "CO_OK_PRIORITY_TTL_S", StrataEngine.CO_OK_PRIORITY_TTL_S))
+        ttl = StrataEngine._co_ok_priority_ttl_for(eng)
         active_priority = set()
         min_rem: float | None = None
         for b in list(co_ok):
@@ -5525,17 +5547,6 @@ class StrataEngine:
         with self.slot_cv:
             self._release_preslot_locked(cancel)
 
-    @staticmethod
-    def _lcp_len(a, b) -> int:
-        """Longest common prefix length of two token id lists (256-token slice steps for <0.05 ms at 32K)."""
-        lim = min(len(a), len(b))
-        i = 0
-        while i + 256 <= lim and a[i:i + 256] == b[i:i + 256]:
-            i += 256
-        while i < lim and a[i] == b[i]:
-            i += 1
-        return i
-
     def _coalesce_shared_prefix_enabled(self) -> bool:
         """Opt-in STRATA_COALESCE_SHARED_PREFIX toggle (default off; 1/true/on/yes enables when
         batch>1, co_read=1, and shared_prefix_mib>0 or radix_prefix=1)."""
@@ -5835,7 +5846,12 @@ class StrataEngine:
                 if not has_non_shared_room_locked() and not has_retry_preslot_locked():
                     return 0
         if shared_sp or solo_wait:
-            tok_until = time.monotonic() + 0.150
+            tok_wait_s = (
+                StrataEngine.COALESCE_TOK_WAIT_STABILIZE_S
+                if StrataEngine._coalesce_wave_stabilize_enabled()
+                else StrataEngine.COALESCE_TOK_WAIT_S
+            )
+            tok_until = time.monotonic() + tok_wait_s
             non_shared_budget = (
                 max(0, co_tok_lim - (lead_eff if warm_unread else len(lead_prompt)))
                 if solo_wait
@@ -6231,24 +6247,30 @@ class StrataEngine:
 
     @staticmethod
     def _lcp_len(a, b) -> int:
-        """Longest common prefix length of two token sequences via O(N) C-level memoryview comparisons."""
+        """Longest common prefix length of two token sequences.
+
+        Uses zero-copy C-level memoryview binary search when both inputs are matching 1-D
+        memoryview/array buffers, and incremental slice stepping otherwise (avoiding full
+        int32 array copies and int32 overflow on Python lists/tuples).
+        """
         n = min(len(a), len(b))
         if n == 0 or a[0] != b[0]:
             return 0
-        if not isinstance(a, memoryview):
-            a = memoryview(a if isinstance(a, array.array) and a.typecode == "i" else array.array("i", a[:n]))
-        if not isinstance(b, memoryview):
-            b = memoryview(b if isinstance(b, array.array) and b.typecode == "i" else array.array("i", b[:n]))
-        if a[:n] == b[:n]:
-            return n
-        lo, hi = 1, n
-        while lo + 1 < hi:
-            mid = (lo + hi) // 2
-            if a[lo:mid] == b[lo:mid]:
-                lo = mid
-            else:
-                hi = mid
-        return lo
+        if isinstance(a, (memoryview, array.array)) and isinstance(b, (memoryview, array.array)):
+            a_mv = a if isinstance(a, memoryview) else memoryview(a)
+            b_mv = b if isinstance(b, memoryview) else memoryview(b)
+            if a_mv.ndim == 1 and b_mv.ndim == 1 and a_mv.format == b_mv.format:
+                if a_mv[:n] == b_mv[:n]:
+                    return n
+                lo, hi = 1, n
+                while lo + 1 < hi:
+                    mid = (lo + hi) // 2
+                    if a_mv[lo:mid] == b_mv[lo:mid]:
+                        lo = mid
+                    else:
+                        hi = mid
+                return lo
+        return StrataEngine._lcp_len_seq(a, b, n)
 
     @classmethod
     def _lcp_len_seq(cls, a, b, lim: int) -> int:
@@ -7534,7 +7556,7 @@ class StrataEngine:
                                     if getattr(rq, "_strata_preslot", None) is None:
                                         unprefilled_waiters += 1
                             now_w = time.monotonic()
-                            ttl_w = float(getattr(self, "CO_OK_PRIORITY_TTL_S", StrataEngine.CO_OK_PRIORITY_TTL_S))
+                            ttl_w = StrataEngine._co_ok_priority_ttl_for(self)
                             co_ok_ts_w = self.__dict__.get("slot_co_ok_ts")
                             fresh_co_ok = any(
                                 (co_ok_ts_w is None or co_ok_ts_w.get(b) is None or (now_w - co_ok_ts_w[b]) < ttl_w)
@@ -8108,18 +8130,10 @@ class StrataEngine:
     TURN_ID = 248045        # <|im_start|>: the engine's default --turn-token (its turn checkpoint sits at the last one)
 
     def _slot_agree(self, b: int, prompt: list[int], agreed: dict) -> int:
-        """How many leading tokens slot b's held stream and the prompt share (slice compares: streams reach 100k
-        tokens); `agreed` keeps the answers of one decision."""
+        """How many leading tokens slot b's held stream and the prompt share; `agreed` keeps the answers
+        of one decision."""
         if b not in agreed:
-            h = self.slot_held[b]
-            lo, hi = 0, min(len(h), len(prompt))
-            while lo < hi:
-                mid = (lo + hi + 1) // 2
-                if h[:mid] == prompt[:mid]:
-                    lo = mid
-                else:
-                    hi = mid - 1
-            agreed[b] = lo
+            agreed[b] = self._lcp_len(self.slot_held[b], prompt)
         return agreed[b]
 
     def _slot_prefix(self, b: int, prompt: list[int], agreed: dict) -> int:
