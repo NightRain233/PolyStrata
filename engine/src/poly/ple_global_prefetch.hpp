@@ -58,12 +58,13 @@ inline bool should_metal_auto_ple_direct(bool is_metal, bool is_qwen4, int ple_d
 
 /// Resolve effective `STRATA_PLE_GLOBAL_PREFETCH` setting:
 /// - Explicit non-empty env value is strictly parsed and honored on every backend/tier (`0`/`1`/etc.; invalid throws).
-/// - When unset/empty, defaults ON strictly on `<= 18 GiB` Metal Macs when direct PLE (`ple_direct`) is active;
-///   defaults OFF everywhere else (`> 18 GiB` Macs, `--ple-mmap`, CUDA/HIP/SYCL).
+/// - When unset/empty, defaults ON on `<= 18 GiB` Metal Macs when `ple_direct` is active, or on CUDA when
+///   `ple_direct` and `cuda_tier_default` are both true; defaults OFF everywhere else.
 inline bool resolve_ple_global_prefetch_env(const char* raw, bool is_metal, bool ple_direct,
-                                            uint64_t host_ram_bytes) {
+                                            uint64_t host_ram_bytes, bool cuda_tier_default = false) {
     if (raw && *raw) return parse_ple_global_prefetch_env(raw);
-    return is_metal && ple_direct && host_ram_bytes > 0 && host_ram_bytes <= kMetal16GbTierMaxBytes;
+    if (is_metal) return ple_direct && host_ram_bytes > 0 && host_ram_bytes <= kMetal16GbTierMaxBytes;
+    return ple_direct && cuda_tier_default;
 }
 
 /// Parse STRATA_PLE_PROMPT_HOT_MIB: integer in 0..512 (default 32 when unset/empty; 0 disables hot cache).

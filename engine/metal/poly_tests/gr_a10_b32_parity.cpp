@@ -221,13 +221,23 @@ int test_default_off_and_policy_gates(g::Stream s, bool is_a10, bool has_m4) {
         }
     };
 
-    // 1. Default-OFF check (before any override or pipeline compile).
+    // 1. Tier-aware default check + autotune=0 rollback (before any override or pipeline compile).
     const int env_b32 = md::parse_optional_bool_env("STRATA_METAL_GR_A10_B32");
+    const bool expect_b32 = (env_b32 >= 0) ? (env_b32 != 0) : md::metal_tier_defaults_now().gr_a10_b32;
     p::metal_gr_a10_b32_set_override(-1);
-    expect(md::gr_a10_b32_flag_on() == (env_b32 == 1),
-           "default flag must be OFF unless STRATA_METAL_GR_A10_B32=1");
-    if (env_b32 != 1) {
-        expect(!p::metal_gr_a10_b32_enabled(), "must be Default-OFF when env is unset/0");
+    expect(md::gr_a10_b32_flag_on() == expect_b32,
+           "default flag must match explicit env or metal_tier_defaults_now().gr_a10_b32");
+    if (env_b32 < 0) {
+        md::set_metal_autotune_override_for_test(0);
+        expect(!md::gr_a10_b32_flag_on(), "autotune=0 must roll flag back to OFF");
+        expect(!p::metal_gr_a10_b32_enabled(), "autotune=0 must disable gr_a10_b32");
+        p::warm_gr_a10_b32_pipelines();
+        expect(md::gr_a10_b32_scratch_allocated_bytes() == 0,
+               "autotune=0 warm_gr_a10_b32_pipelines must allocate 0 bytes");
+        md::set_metal_autotune_override_for_test(-1);
+    }
+    if (!expect_b32) {
+        expect(!p::metal_gr_a10_b32_enabled(), "must be OFF when tier default & env are OFF");
         p::warm_gr_a10_b32_pipelines();
         expect(md::gr_a10_b32_scratch_allocated_bytes() == 0,
                "Default-OFF warm_gr_a10_b32_pipelines must allocate 0 bytes");
@@ -843,9 +853,9 @@ int main() {
 
     const bool is_a10 = md::is_apple10();
     const bool has_m4 = (md::mm_backend() == md::MmBackend::Metal4Mpp);
-    std::printf("gr_a10_b32_parity: is_apple10=%d, mm_backend=%s, optimize=%d, default_enabled=%d\n",
+    std::printf("gr_a10_b32_parity: is_apple10=%d, mm_backend=%s, optimize=%d, default_flag=%d\n",
                 int(is_a10), md::mm_backend_name(), int(g::metal::optimize()),
-                int(p::metal_gr_a10_b32_enabled()));
+                int(md::gr_a10_b32_flag_on()));
 
     int bad = 0;
     bad += test_default_off_and_policy_gates(s, is_a10, has_m4);

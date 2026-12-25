@@ -311,6 +311,7 @@ public:
     struct ResumeTrace {
         double branch_ms = 0.0;
         double cut_ms = 0.0;
+        double gdn_restore_ms = 0.0;
         bool kv_cow_hit = false;
     };
 
@@ -828,10 +829,10 @@ public:
                 cur().turn_prompt_end = -1;
                 cur().yielded_unread = 0;
                 if (live_trim) {
-                    e_.load_state(nullptr, at);
+                    timed_load_state(nullptr, at);
                     materialize_live_mark(cur(), at, std::move(live_mark_buf));
                 } else {
-                    e_.load_state(state_ptr_for_load(cur(), at), at);
+                    timed_load_state(state_ptr_for_load(cur(), at), at);
                 }
                 if (cur().kv_cow_id != 0) {
                     if (cow2_bound_id() != cur().kv_cow_id) {
@@ -879,7 +880,7 @@ public:
                                 cur_fresh_ = true;
                                 cur().adopted_tail = false;
                                 cur().turn_prompt_end = -1;
-                                e_.load_state(nullptr, at);
+                                timed_load_state(nullptr, at);
                                 materialize_live_mark(cur(), at, std::move(live_mark_buf));
                                 if (cur().kv_cow_id != 0) {
                                     if (cow2_bound_id() != cur().kv_cow_id) {
@@ -937,7 +938,7 @@ public:
                         cur_fresh_ = true;
                         cur().adopted_tail = false;
                         cur().turn_prompt_end = -1;
-                        e_.load_state(state_ptr_for_load(cur(), branch_at), branch_at);
+                        timed_load_state(state_ptr_for_load(cur(), branch_at), branch_at);
                         if (cur().kv_cow_id != 0) {
                             if (cow2_bound_id() != cur().kv_cow_id) {
                                 release_slot_kv_cow(cur());
@@ -4723,7 +4724,7 @@ private:
                     }
                 }
                 const uint8_t* st_ptr = keep_checkpoints == 0 ? target_state.get() : state_at(in, need);
-                e_.load_state(st_ptr, need);
+                timed_load_state(st_ptr, need);
             } catch (const std::bad_alloc&) {
                 clear_slot_keep_gpu(cur_);
                 e_.reset();
@@ -5116,7 +5117,7 @@ private:
                 e_.reset();
                 return 0;
             }
-            e_.load_state(state_at(p, at), at);
+            timed_load_state(state_at(p, at), at);
             Slot c;
             c.seq.assign(p.seq.begin(), p.seq.begin() + (std::ptrdiff_t) at);
             c.prompt = at;
@@ -5242,7 +5243,7 @@ private:
             const int64_t a = std::max(r.first, have), b = std::min(r.first + r.keep, at);
             if (a < b) e_.load_rows(r.blob->data(), r.first, r.count, a, b - a);
         }
-        e_.load_state(state_ptr_for_load(p, at), at);
+        timed_load_state(state_ptr_for_load(p, at), at);
         while (c.marks.size() > (size_t) std::max(o_.checkpoints, 0)) c.marks.erase(c.marks.begin());
         ensure_stateless_mark(c, at);
         c.stamp = clock_;
@@ -5334,16 +5335,37 @@ private:
         return b;
     }
 
+    // True when the last two checkpoints form a tight tail pair (e.g. `turn_at` right before `prompt_end`,
+    // separated by <= 64 tokens and much closer to each other than to `pos[size - 3]`), and enough checkpoints
+    // remain (`pos.size() >= 5`, i.e. `checkpoints >= 4`) to spare `pos[size - 3]` as the previous turn's
+    // recovery mark without starving earlier history or misfiring on uniform small `every` intervals.
+    static bool has_tight_tail_pair(const std::vector<int64_t>& pos) noexcept {
+        const size_t n = pos.size();
+        if (n < 5) return false;
+        const int64_t tail_gap = pos[n - 1] - pos[n - 2];
+        const int64_t prev_gap = pos[n - 2] - pos[n - 3];
+        return tail_gap > 0 && tail_gap <= 64 && prev_gap >= tail_gap * 4;
+    }
+
     // Of more checkpoints than are kept, the one that goes: the one whose neighbours are closest together.  The
-    // last two stay, the end of this prompt and of the one before being where a client most often comes back to.
-    // An active `protect` position (prefix_at) is spared whenever another droppable intermediate checkpoint exists.
+    // last two stay, the end of this prompt and of the one before being where a client most often comes back to;
+    // when the last two form a tight tail pair (`turn_at` right before `prompt_end`), the third from the end is
+    // also spared as the previous turn's recovery mark whenever enough earlier checkpoints remain (`size >= 5`).
+    // Active `protect` / `protect2` positions are spared whenever another droppable checkpoint exists.
     static size_t drop_of(const std::vector<int64_t>& pos, int64_t protect = -1, int64_t protect2 = -1) {
+        const size_t tail_keep = has_tight_tail_pair(pos) ? 3 : 2;
         size_t drop = 0;
         int64_t gap = INT64_MAX;
-        for (size_t k = 0; k + 2 < pos.size(); ++k) {
+        for (size_t k = 0; k + tail_keep < pos.size(); ++k) {
             if ((protect > 0 && pos[k] == protect) || (protect2 > 0 && pos[k] == protect2)) continue;
             const int64_t g = pos[k + 1] - (k ? pos[k - 1] : 0);
             if (g < gap) gap = g, drop = k;
+        }
+        if (gap == INT64_MAX && tail_keep == 3) {
+            const size_t third = pos.size() - 3;
+            const int64_t p3 = pos[third];
+            const bool p3_protected = (protect > 0 && p3 == protect) || (protect2 > 0 && p3 == protect2);
+            if (!p3_protected) return third;
         }
         if (gap == INT64_MAX && pos.size() >= 3) {
             const int64_t penult = pos[pos.size() - 2];
@@ -5367,13 +5389,20 @@ private:
                 if (q > 0 && p == q) return true;
             return false;
         };
+        const size_t tail_keep = has_tight_tail_pair(pos) ? 3 : 2;
         size_t drop = 0;
         int64_t gap = INT64_MAX;
         // Pass 1: drop unprotected intermediate checkpoint (neither Tier 1 nor Tier 2)
-        for (size_t k = 0; k + 2 < pos.size(); ++k) {
+        for (size_t k = 0; k + tail_keep < pos.size(); ++k) {
             if (in_vec(tier1, pos[k]) || in_vec(tier2, pos[k])) continue;
             const int64_t g = pos[k + 1] - (k ? pos[k - 1] : 0);
             if (g < gap) gap = g, drop = k;
+        }
+        // Pass 1a: spare protected Tier-1/Tier-2 checkpoints over an unprotected 3rd-from-end mark
+        if (gap == INT64_MAX && tail_keep == 3) {
+            const size_t third = pos.size() - 3;
+            const int64_t p3 = pos[third];
+            if (!in_vec(tier1, p3) && !in_vec(tier2, p3)) return third;
         }
         // Pass 1b: spare protected Tier-1/Tier-2 checkpoints over an unprotected penultimate mark (e.g. `--prompt-cache 2`)
         if (gap == INT64_MAX && pos.size() >= 3) {
@@ -5382,11 +5411,14 @@ private:
         }
         // Pass 2: if all intermediates are protected, drop a Tier-2 (extra_marks_) checkpoint before Tier 1
         if (gap == INT64_MAX) {
-            for (size_t k = 0; k + 2 < pos.size(); ++k) {
+            for (size_t k = 0; k + tail_keep < pos.size(); ++k) {
                 if (in_vec(tier1, pos[k])) continue;
                 const int64_t g = pos[k + 1] - (k ? pos[k - 1] : 0);
                 if (g < gap) gap = g, drop = k;
             }
+        }
+        if (gap == INT64_MAX && tail_keep == 3 && !in_vec(tier1, pos[pos.size() - 3])) {
+            return pos.size() - 3;
         }
         if (gap == INT64_MAX && pos.size() >= 3 && !in_vec(tier1, pos[pos.size() - 2])) {
             return pos.size() - 2;
@@ -5402,11 +5434,13 @@ private:
     }
 
     size_t drop_for_current(const std::vector<int64_t>& pos) const {
-        if (!o_.radix_prefix) return drop_of(pos, prefix_, o_.park_checkpoints > 0 ? turn_ : -1);
+        const bool protect_turn =
+            turn_ > 0 && (o_.park_checkpoints > 0 || (pos.size() >= 5 && turn_ != pos[pos.size() - 2]));
+        if (!o_.radix_prefix) return drop_of(pos, prefix_, protect_turn ? turn_ : -1);
         std::vector<int64_t> tier1;
         tier1.reserve(6);
         if (prefix_ > 0) tier1.push_back(prefix_);
-        if (o_.park_checkpoints > 0 && turn_ > 0) tier1.push_back(turn_);
+        if (protect_turn) tier1.push_back(turn_);
         if (fork_ > 0) tier1.push_back(fork_);
         if (reused_branch_ > 0) tier1.push_back(reused_branch_);
         if (radix_tail_mark_active()) {
@@ -6032,7 +6066,7 @@ private:
                     const int64_t take_n = std::min(rs.keep, need - rs.first);
                     if (take_n > 0) e_.load_rows(rs.data, rs.first, rs.count, rs.first, take_n);
                 }
-                e_.load_state(state_at(in, need), need);
+                timed_load_state(state_at(in, need), need);
             } catch (...) {
                 clear_slot_keep_gpu(cur_);
                 e_.reset();
@@ -8714,7 +8748,7 @@ private:
             if (o_.log && !msg.empty()) std::fprintf(o_.log, "strata-poly: %s\n", msg.c_str());
             return 0;
         }
-        e_.load_state(res.match_state.data(), dm.tokens);
+        timed_load_state(res.match_state.data(), dm.tokens);
 
         Slot in;
         in.seq = std::move(res.tokens);
@@ -8840,6 +8874,12 @@ private:
         AutoPrefixPruneGuard(const AutoPrefixPruneGuard&) = delete;
         AutoPrefixPruneGuard& operator=(const AutoPrefixPruneGuard&) = delete;
     };
+
+    void timed_load_state(const uint8_t* ptr, int64_t pos) {
+        const Clock::time_point lt0 = Clock::now();
+        e_.load_state(ptr, pos);
+        last_trace_.gdn_restore_ms += std::chrono::duration<double, std::milli>(Clock::now() - lt0).count();
+    }
 
     int64_t prefix_ = -1;           // prefix_at()'s place in the prompt being read; -1: none
     int64_t fork_ = -1;             // dynamic Radix fork-point checkpoint armed by resume(); -1: none

@@ -776,11 +776,78 @@ __global__ void indexed_float_head(const W* w, const int32_t* ids, const float* 
     acc = block_sum(acc, part);
     if (threadIdx.x == 0) y[(size_t)t * count + row] = acc;
 }
+
+// Indexed counterpart of gemv_rows_bf16_vec8_kernel (kernels.cu): identical 128-bit uint4/float4 loads,
+// reverse-nested fmaf chain, warp_sum, and cross-warp reduction order. Gives 0-ULP bit-exact parity with
+// CUDA gemv_bf16() (gemv_rows_bf16_vec8_kernel and wide vec8 kernels) and provides a vectorized BF16 indexed
+// path on HIP Wave32 (where gemv_bf16() uses k-rotated gemv_hip_vec_kernel).
+__global__ void __launch_bounds__(256)
+indexed_bf16_vec8_head(const uint16_t* __restrict__ w, const int32_t* __restrict__ ids,
+                       const float* __restrict__ x, float* __restrict__ y,
+                       int width, int count, int cols) {
+    __shared__ float part[8][GEMV_ROWS];
+    const int row = int(blockIdx.x);
+    const int n8 = width >> 3;
+    const int tid = int(threadIdx.x);
+    float w0 = 0.f, w1v = 0.f, w2v = 0.f, w3 = 0.f, w4 = 0.f, w5 = 0.f, w6 = 0.f, w7 = 0.f;
+    if (tid < n8) {
+        const uint4 raw = reinterpret_cast<const uint4*>(w + size_t(ids[row]) * width)[tid];
+        w0 = __uint_as_float(raw.x << 16);
+        w1v = __uint_as_float(raw.x & 0xffff0000u);
+        w2v = __uint_as_float(raw.y << 16);
+        w3 = __uint_as_float(raw.y & 0xffff0000u);
+        w4 = __uint_as_float(raw.z << 16);
+        w5 = __uint_as_float(raw.z & 0xffff0000u);
+        w6 = __uint_as_float(raw.w << 16);
+        w7 = __uint_as_float(raw.w & 0xffff0000u);
+    }
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    for (int t = 0; t < cols; ++t) {
+        float acc = 0.0f;
+        if (tid < n8) {
+            const float4* xr = reinterpret_cast<const float4*>(x + size_t(t) * width) + (tid << 1);
+            const float4 a = xr[0], b = xr[1];
+            acc = fmaf(w0, a.x, fmaf(w1v, a.y, fmaf(w2v, a.z, fmaf(w3, a.w,
+                  fmaf(w4, b.x, fmaf(w5, b.y, fmaf(w6, b.z, w7 * b.w)))))));
+        }
+        acc = warp_sum(acc);
+        if (lane == 0) part[warp][t] = acc;
+    }
+    __syncthreads();
+    if (tid < cols) {
+        float s = 0.0f;
+        const int nw = int(blockDim.x) >> 5;
+        for (int k = 0; k < nw; ++k) s += part[k][tid];
+        y[size_t(tid) * count + row] = s;
+    }
+}
 }  // namespace
 
 void q4_draft_head_indexed_float(const void* w, uint32_t type, const int32_t* ids, const float* x,
                                  float* y, int width, int count, int cols, void* stream) {
     if (!dhq4_is_wave32()) throw std::runtime_error("indexed float draft head requires warpSize == 32");
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (type == 30 && cuda_bf16_wide_gemv_enabled() &&
+        cuda_bf16_wide_gemv_fit(w, nullptr, x, width, count, 0, cols)) {
+        const int t8 = ((width >> 3) + 31) & ~31;
+        for (int c0 = 0; c0 < cols; c0 += GEMV_ROWS) {
+            const int chunk = std::min(GEMV_ROWS, cols - c0);
+            indexed_bf16_vec8_head<<<count, t8, 0, dhq4_cs(stream)>>>(
+                static_cast<const uint16_t*>(w), ids, x + size_t(c0) * size_t(width),
+                y + size_t(c0) * size_t(count), width, count, chunk);
+            dhq4_launched("indexed float draft head");
+        }
+        return;
+    }
+#endif
+    if (type == 30 && gemv_rows_bf16_vec8_fit(w, w, x, width, cols)) {
+        const int t8 = ((width >> 3) + 31) & ~31;
+        indexed_bf16_vec8_head<<<count, t8, 0, dhq4_cs(stream)>>>(
+            static_cast<const uint16_t*>(w), ids, x, y, width, count, cols);
+        dhq4_launched("indexed float draft head");
+        return;
+    }
     const int threads = width >= 128 ? sum_threads(width) : 32;
     const dim3 grid(count, cols);
     if (type == 0) indexed_float_head<<<grid, threads, 0, dhq4_cs(stream)>>>(static_cast<const float*>(w), ids, x, y, width, count);

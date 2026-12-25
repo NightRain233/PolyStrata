@@ -32,10 +32,9 @@ std::atomic<int> g_override_gr_a10_b32{-1};
 bool gr_b32_flag_on_impl() noexcept {
     const int ov = g_override_gr_a10_b32.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
-        return metal_detail::parse_optional_bool_env("STRATA_METAL_GR_A10_B32") == 1;
-    }();
-    return env_on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_GR_A10_B32");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().gr_a10_b32;
 }
 
 struct GrB32NormArgs {

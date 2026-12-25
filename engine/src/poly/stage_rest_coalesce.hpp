@@ -2,6 +2,8 @@
 // for Engine::stage_rest() (STRATA_POLY_STAGE_REST_COALESCE=1, default OFF).
 #pragma once
 
+#include "cuda_hw_topo.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -30,13 +32,21 @@ inline bool parse_stage_rest_coalesce_env(const char* val) noexcept {
            stage_rest_iequals_ascii(val, "on") || stage_rest_iequals_ascii(val, "yes");
 }
 
-/// Cached process-wide opt-in flag for planar + coalesced H2D staging in Engine::stage_rest().
+/// Process-wide opt-in flag for planar + coalesced H2D staging in Engine::stage_rest()
+/// (explicit env overrides CudaTierDefaults).
 inline bool stage_rest_coalesce_enabled() noexcept {
-    static const bool on = []() noexcept {
+    static const int env = []() noexcept {
         const char* v = std::getenv("STRATA_POLY_STAGE_REST_COALESCE");
-        return v != nullptr && parse_stage_rest_coalesce_env(v);
+        if (!v || !*v) return -1;
+        return parse_stage_rest_coalesce_env(v) ? 1 : 0;
     }();
-    return on;
+    if (env >= 0) return env != 0;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    return cuda_detail::active_cuda_tier_defaults().stage_rest_coalesce;
+#else
+    return false;
+#endif
 }
 
 /// A maximal contiguous ascending run of destination slot indices j = j0 .. j0 + count - 1

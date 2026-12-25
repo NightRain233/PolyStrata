@@ -477,6 +477,8 @@ struct Stats {
     int64_t tmac_cpu_experts = 0;  ///< CPU experts computed through T-MAC bit-plane LUT kernels
     int64_t htod_bytes = 0;        ///< expert weight bytes transferred host-to-device (staging, ahead, swaps)
     int64_t htod_count = 0;        ///< number of expert HtoD transfer batches/uploads
+    int64_t graph_hits = 0;        ///< graph replay launches executed (launch_graph / step_replay)
+    int64_t graph_rebuilds = 0;    ///< graph captures/instantiations (record / record_step)
     double cpu_ms = 0, route_wait_ms = 0, stage_wait_ms = 0;
 };
 
@@ -504,7 +506,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 60;
+constexpr uint32_t kPolyEngineAbiRev = 61;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -525,6 +527,7 @@ struct PolyEngineAbiLayout {
     size_t eng_split_off;
 };
 
+struct DispatchSummary;
 class Engine;
 
 template <size_t OptSize, uint32_t Rev>
@@ -704,7 +707,8 @@ public:
 #if defined(STRATA_GPU_METAL)
         return !next_ && !split_ && all_cached() && !(opt_.moe_agg && supports_moe_agg());
 #elif !defined(STRATA_GPU_SYCL)
-        return !next_ && !split_ && all_cached() && !(cuda_moe_agg_enabled_ && vmm_ && supports_moe_agg());
+        return !next_ && !split_ && all_cached() &&
+               !cuda_agg_should_use_for_residency(cuda_moe_agg_enabled_ && vmm_ && supports_moe_agg(), all_cached());
 #else
         return !next_ && !split_ && all_cached();
 #endif
@@ -807,6 +811,15 @@ public:
     static constexpr int kMetalShortReadNoStageMaxLimit = 256;
     static int parse_metal_short_read_no_stage_max_env(const char* raw);
     static int parse_metal_scratch_sized_regrow_env(const char* raw);
+    static int parse_metal_mmq_sized_alloc_env(const char* raw);
+    struct MetalMoeMmqLayout {
+        size_t at[7] = {};
+        size_t mqx_bytes = 0;
+        size_t total = 0;
+    };
+    static MetalMoeMmqLayout compute_metal_moe_mmq_layout(int cap_rows, int n_used, int64_t n_embd,
+                                                          int64_t n_ff_exp, int64_t q_max, bool custom_moe,
+                                                          bool mixed_tiles, bool defer_mqx) noexcept;
     static int parse_metal_moe_agg_window_env(const char* raw, uint64_t total_ram_bytes);
     static int parse_metal_moe_agg_window_env(const char* raw);
     struct AggWindow {
@@ -973,6 +986,8 @@ public:
     virtual bool solo_df2_chain_tuned() const { return false; }
     /// Default dcut minimum marginal slope (fraction of one_ per extra token) when STRATA_POLY_DCUT_MIN_SLOPE is unset.
     double default_dcut_min_slope() const noexcept;
+    /// Hardware-tier auto DFlash2 cumulative confidence cutoff (same value used by `--dflash2-conf-cut auto`).
+    float auto_dflash2_conf_cut() const noexcept;
     /// Effective DFlash2 cumulative confidence cutoff (0 = off, (0, 1] = threshold).
     /// Explicit CLI (--dflash2-conf-cut) wins over STRATA_POLY_DF2_CONF_CUT; default off.
     float effective_dflash2_conf_cut() const noexcept;
@@ -1058,6 +1073,8 @@ public:
     static size_t pinned_row_ring_bytes() noexcept;
 
     const Stats& stats() const;
+    /// Collect live startup dispatch path states and downgrades for TTRACE dispatch_summary.
+    DispatchSummary collect_dispatch_summary(int batch_slots);
     virtual PleTableStats ple_table_stats() const {
         return next_ ? next_->ple_table_stats() : PleTableStats{};
     }
@@ -1182,6 +1199,11 @@ public:
     void warn_host_ram_config() const;
     void note_host_ram_ok();
     size_t shrink_host_ram(size_t target_bytes = SIZE_MAX);
+    /// Lightweight Windows-only mapped cold-expert reclamation via VirtualUnlock (drop_pages):
+    /// releases unpinned mapped cold experts until physical available RAM reaches `desired_phys_free`
+    /// (UINT64_MAX drops all) without synchronizing GPU streams or tearing down scratch/PLE buffers.
+    /// Returns actual physical RAM gained (0 on non-Windows or when physical RAM already meets target).
+    size_t reclaim_mapped_cold_experts(uint64_t desired_phys_free);
     /// Optional host-RAM reclaim callback invoked by balanced Metal KV growth when headroom is tight
     /// (e.g. evicting parked conversations and auto-captured shared prefixes). Takes target deficit bytes
     /// and returns exact host heap bytes freed. Must never call back into Engine.
@@ -1200,7 +1222,7 @@ public:
     /// remain. Re-entrancy is guarded by `in_kv_reclaim_hook_`.
     using PagedKvReclaimHook = std::function<size_t(int protect_seq, const int* extra_protect, int n_extra_protect)>;
     void set_paged_kv_reclaim_hook(PagedKvReclaimHook hook);
-    bool uses_mapped_cold_experts() const { return soft_mmap_ || (next_ && next_->uses_mapped_cold_experts()); }
+    bool uses_mapped_cold_experts() const;
     static int metal_auto_window(int default_window, bool has_recurrent, bool partial_cache, bool auto_enabled,
                                  int partial_cap = 2) noexcept {
         return metal_auto_window_cap(default_window, has_recurrent, partial_cache, auto_enabled, partial_cap);
@@ -1764,6 +1786,8 @@ protected:
     /// Bytes of the model's files the architecture reads straight from disk, with no page cache (Qwen4's PLE n-gram
     /// table through the Direct reader): they are not RAM the files need, which fill_expert_cache()'s reserve counts.
     virtual size_t direct_file_bytes() const { return 0; }
+    /// True when the architecture actively uses direct file I/O for its PLE table (e.g. Qwen4 --ple-direct / resolved auto).
+    virtual bool ple_direct_active() const noexcept { return false; }
     /// Bytes of external architecture-owned files outside gg_/dg_ (e.g. Qwen4's --ple-gguf), so fill_expert_cache()
     /// accounts for them in RAM-tightness checks.
     virtual size_t extra_file_bytes() const { return 0; }
@@ -2836,14 +2860,23 @@ protected:
     std::atomic<bool> metal_moe_mmq_deferred_{false};
     bool metal_moe_mmq_mixed_ = false;
     bool metal_moe_mmq_has_mqx_ = false;
+    bool metal_moe_mmq_custom_moe_ = false;
     std::atomic<bool> metal_moe_mmq_captured_{false};
+    std::atomic<int> metal_moe_mmq_cap_rows_{0};
     void* metal_moe_mmq_base_ = nullptr;
     size_t metal_moe_mmq_total_ = 0;
+    std::atomic<size_t> metal_moe_mmq_cur_bytes_{0};
+    size_t metal_moe_mmq_full_mqx_bytes_ = 0;
     size_t metal_moe_mmq_at_[7] = {};
+    int metal_mmq_sized_alloc_env_ = -1;
     std::mutex metal_moe_mmq_mu_;
     void dfree_tracked(void*& p);
-    void ensure_metal_moe_mmq_buffers();
-    void ensure_metal_mqx_buffer();
+    static int metal_sized_row_bucket(int need_rows, int rows) noexcept;
+    bool metal_mmq_sized_alloc_enabled() const noexcept;
+    int metal_mmq_target_rows(int need_rows) const noexcept;
+    size_t metal_moe_mmq_bytes_for_rows(int cap_rows) const noexcept;
+    void ensure_metal_moe_mmq_buffers(int min_rows = 0);
+    void ensure_metal_mqx_buffer(int min_rows = 0);
     void release_metal_moe_mmq_buffers();
     bool metal_scratch_shrink_eligible_ = false;
     bool metal_scratch_is_few_ = false;
@@ -4120,8 +4153,13 @@ protected:
     bool win_cold_pass_warmed_ = false;   ///< true after a full Windows prefill pass warmed all cold layers into Standby
     bool mapped_expert(int il, size_t e) const;
     bool stage_expert_uncached(int il, size_t e) const noexcept;
+    bool has_reclaimable_mapped_cold_experts() const;
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL)
+    size_t win_reclaim_mapped_cold(bool require_kept, uint64_t desired_phys_free);
+#endif
     void trim_mapped_experts(bool hot, uint64_t target_free);
-    void trim_soft_budget(uint64_t target_free);
+    size_t trim_soft_budget(uint64_t target_free);
+    size_t trim_soft_budget(uint64_t target_free, uint64_t hot_target_free);
     bool bounded_pinned_ = false;   ///< --lock-experts combined with --ram-experts-mib >= 0
     std::vector<std::pair<void*, uint64_t>> pinned_host_ranges_;   ///< host buffers locked via lock_resident_ranges()
     void rekeep();
@@ -4358,6 +4396,7 @@ private:
     KvReclaimHook kv_reclaim_hook_;
     PagedKvReclaimHook paged_kv_reclaim_hook_;
     bool in_kv_reclaim_hook_ = false;
+    bool owns_cuda_tier_defaults_ = false;
     size_t stage_kv_reclaimed_bytes_ = 0;
     std::vector<int> active_protect_seqs_;
     Engine& pipeline_root() noexcept { return root_ ? *root_ : *this; }

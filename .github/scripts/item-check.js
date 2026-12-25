@@ -22,20 +22,43 @@ function hasAreaPrefix(title) {
   return TITLE_RE.test(String(title || ''));
 }
 
-// Issue forms render as "### Label\n\nvalue". Returns { label: value } for those headings.
+// Parse Markdown headings into { label: value }. Nested subheadings contribute their body lines
+// (not the subheading line itself) to open ancestor sections; fenced code blocks are ignored.
 function parseSections(body) {
   const out = {};
-  let cur = null;
+  const stack = [];
+  let fence = null;
+  const closeTo = (level) => {
+    while (stack.length && stack[stack.length - 1].level >= level) {
+      const done = stack.pop();
+      out[done.key] = done.lines.join('\n').trim();
+    }
+  };
   for (const line of stripComments(body).split(/\r?\n/)) {
-    const m = /^#{1,6}\s+(.+?)\s*#*\s*$/.exec(line);
+    if (fence) {
+      const cm = /^[ \t]*(`{3,}|~{3,})[ \t]*$/.exec(line);
+      if (cm && cm[1][0] === fence.char && cm[1].length >= fence.len) fence = null;
+      for (const sec of stack) sec.lines.push(line);
+      continue;
+    }
+    const fm = /^[ \t]*(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fm && (fm[1][0] === '~' || !fm[2].includes('`'))) {
+      fence = { char: fm[1][0], len: fm[1].length };
+      for (const sec of stack) sec.lines.push(line);
+      continue;
+    }
+    const m = /^(#{1,6})\s+(.+?)\s*#*\s*$/.exec(line);
     if (m) {
-      cur = m[1].trim();
-      out[cur] = '';
-    } else if (cur !== null) {
-      out[cur] += line + '\n';
+      const level = m[1].length;
+      const key = m[2].trim();
+      closeTo(level);
+      out[key] = '';
+      stack.push({ level, key, lines: [] });
+    } else {
+      for (const sec of stack) sec.lines.push(line);
     }
   }
-  for (const k of Object.keys(out)) out[k] = out[k].trim();
+  closeTo(0);
   return out;
 }
 

@@ -9,6 +9,7 @@
 //   - 16-warp (NT=512) specialization for Qwen4 2048x512 on sm_89 and sm_120
 //   - 16-lane sub-warp down path when n_items == 16 (n_ff == 512 on IQ*/Q2_K/Q3_K/IQ4_XS): 100% active lanes, 0-ULP
 #define STRATA_Q81_FASTMATH_DIV 1
+#include "cuda_hw_topo.hpp"
 #include "moe_grouped.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/pdl.hpp"
@@ -1781,14 +1782,17 @@ bool poly_moe_fused_enabled() noexcept {
 }
 
 bool poly_moe_fused_tiled_enabled() noexcept {
-#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
     const int ov = g_tiled_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool on = [] {
+    static const int env = []() noexcept {
         const char* v = std::getenv("STRATA_POLY_CUDA_MOE_TILED");
-        return v && v[0] == '1' && v[1] == '\0';
+        if (!v || !*v) return -1;
+        return (v[0] == '1' && v[1] == '\0') ? 1 : 0;
     }();
-    return on;
+    if (env >= 0) return env != 0;
+    return cuda_detail::active_cuda_tier_defaults().cuda_moe_tiled;
 #else
     return false;
 #endif

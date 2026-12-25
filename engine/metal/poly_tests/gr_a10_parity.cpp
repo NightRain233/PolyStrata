@@ -683,9 +683,10 @@ int test_apple10_policy(g::Stream s) {
     g::metal::set_optimize(true);
     expect(p::metal_gr_a10_enabled(), "optimize=true must re-enable gr_a10");
 
-    // v1 valid & rejected shapes (GR_A10_V3=0, V5=0, DOWN_INJ_SIMT_K8=0 so Apple10 >= 64 GiB tier defaults don't bypass v1 bounds)
+    // v1 valid & rejected shapes (GR_A10_V3=0, V5=0, DOWN_INJ_SIMT_K8=0, WIDEM=0 so Apple10 >= 64 GiB tier defaults don't bypass v1 bounds)
     p::metal_gr_a10_set_v5_override(0);
     p::metal_gr_a10_set_down_inj_simt_k8_override(0);
+    p::metal_gr_a10_widem_set_override(0);
     expect(p::metal_gr_a10_fits(8, 0, nullptr, true, 8, 2048, 4, 256, 4), "v1 ne=2048 r=4 must fit");
     expect(p::metal_gr_a10_fits(8, 0, nullptr, true, 8, 2048, 4, 256, 16), "v1 ne=2048 r=16 must fit");
     expect(p::metal_gr_a10_fits(8, 0, nullptr, false, 8, 4096, 4, 256, 15), "v1 ne=4096 r=15 no_inj must fit");
@@ -701,6 +702,7 @@ int test_apple10_policy(g::Stream s) {
     expect(!p::metal_gr_a10_fits(8, 0, nullptr, true, 14, 2048, 4, 256, 8), "up Q6_K must be rejected");
     expect(!p::metal_gr_a10_fits(8, 12, reinterpret_cast<const void*>(0x100), true, 8, 2048, 4, 256, 8),
            "sep Q4_K inj must be rejected");
+    p::metal_gr_a10_widem_set_override(-1);
 
     // v3 valid & rejected shapes + V3_NORM switch
     p::metal_gr_a10_v3_set_override(1);
@@ -792,10 +794,17 @@ int test_apple10_policy(g::Stream s) {
     g::metal::set_optimize(true);
     p::metal_gr_a10_set_v5_gz2_override(-1);
 
-    // WIDEM policy checks (opt-in, default OFF unless STRATA_METAL_GR_A10_WIDEM=1)
+    // WIDEM policy checks (tier-aware default + autotune=0 / override rollback)
     p::metal_gr_a10_widem_set_override(-1);
     const int env_widem = md::parse_optional_bool_env("STRATA_METAL_GR_A10_WIDEM");
-    expect(md::gr_a10_widem_flag_on() == (env_widem == 1), "widem flag default must follow env == 1");
+    const bool expect_widem = (env_widem >= 0) ? (env_widem != 0) : md::metal_tier_defaults_now().gr_a10_widem;
+    expect(md::gr_a10_widem_flag_on() == expect_widem, "widem flag default must match env or tier default");
+    if (env_widem < 0) {
+        md::set_metal_autotune_override_for_test(0);
+        expect(!md::gr_a10_widem_flag_on(), "widem autotune=0 must roll flag back to OFF");
+        expect(!p::metal_gr_a10_widem_enabled(), "widem autotune=0 must disable widem");
+        md::set_metal_autotune_override_for_test(-1);
+    }
     p::metal_gr_a10_widem_set_override(0);
     expect(!md::gr_a10_widem_flag_on(), "widem override(0) must set flag OFF");
     expect(!p::metal_gr_a10_widem_enabled(), "widem override(0) must disable widem");
@@ -3288,6 +3297,10 @@ int test_down_inj_simt_k8_parity(g::Stream s, bool is_a10) {
 
     // 4. Apple10 metal_gr_a10_read integration + 0 extra VRAM + ICB 3x replay.
     if (is_a10) {
+        struct SkFuseGuard {
+            SkFuseGuard() { p::metal_gr_a10_set_sk_fuse_override(0); }
+            ~SkFuseGuard() { p::metal_gr_a10_set_sk_fuse_override(-1); }
+        } sk_fuse_guard;
         p::metal_dense_a10_set_override(1);
         p::metal_gr_a10_set_override(1);
         p::metal_gr_a10_v3_set_override(1);
@@ -3902,15 +3915,23 @@ int test_widem_parity(g::Stream s, bool is_a10) {
     constexpr int hc = 4;
     std::mt19937 rng(340202u);
 
-    // 1. Default-OFF & non-Apple10 policy checks.
+    // 1. Tier-aware default, autotune=0 rollback, & non-Apple10 policy checks.
     {
-        const char* raw_env = std::getenv("STRATA_METAL_GR_A10_WIDEM");
+        const int env_widem = md::parse_optional_bool_env("STRATA_METAL_GR_A10_WIDEM");
+        const bool expect_widem = (env_widem >= 0) ? (env_widem != 0) : md::metal_tier_defaults_now().gr_a10_widem;
         p::metal_gr_a10_widem_set_override(-1);
-        if (!raw_env || !*raw_env) {
+        if (md::gr_a10_widem_flag_on() != expect_widem) {
+            std::printf("FAIL widem policy: STRATA_METAL_GR_A10_WIDEM flag mismatch (got=%d exp=%d)\n",
+                        int(md::gr_a10_widem_flag_on()), int(expect_widem));
+            ++bad;
+        }
+        if (env_widem < 0) {
+            md::set_metal_autotune_override_for_test(0);
             if (md::gr_a10_widem_flag_on() || p::metal_gr_a10_widem_enabled()) {
-                std::printf("FAIL widem policy: STRATA_METAL_GR_A10_WIDEM must default OFF\n");
+                std::printf("FAIL widem policy: autotune=0 must disable widem\n");
                 ++bad;
             }
+            md::set_metal_autotune_override_for_test(-1);
         }
         p::metal_gr_a10_widem_set_override(0);
         if (md::gr_a10_widem_flag_on() || p::metal_gr_a10_widem_enabled()) {
@@ -4158,6 +4179,10 @@ int test_widem_parity(g::Stream s, bool is_a10) {
     //    WIDEM=1 parity (both DOWN_INJ_SIMT_K8=1 and standalone DOWN_INJ_SIMT_K8=0),
     //    and ICB Graph capture + 3x bitwise replay at M=12 & M=10.
     if (is_a10) {
+        struct SkFuseGuard {
+            SkFuseGuard() { p::metal_gr_a10_set_sk_fuse_override(0); }
+            ~SkFuseGuard() { p::metal_gr_a10_set_sk_fuse_override(-1); }
+        } sk_fuse_guard;
         p::metal_dense_a10_set_override(1);
         p::metal_gr_a10_set_override(1);
         p::metal_gr_a10_v3_set_override(1);
@@ -4879,11 +4904,18 @@ int main(int argc, char** argv) {
         bad += check_compile_all_pipelines();
 
         // Existing Checkpoint #3 v1 parity, stress & graph replay (intact!)
+        // Pin SK_FUSE=0 across v1/v3/v5/v5_gz2/widem integration sections and WIDEM=0 across v1/v3/v5/v5_gz2
+        // so default-ON SK_FUSE/WIDEM do not intercept rows 9..16 before those paths execute.
+        struct SkFuseIsolateGuard {
+            SkFuseIsolateGuard() { p::metal_gr_a10_set_sk_fuse_override(0); }
+            ~SkFuseIsolateGuard() { p::metal_gr_a10_set_sk_fuse_override(-1); }
+        } sk_fuse_iso;
         p::metal_dense_a10_set_override(1);
         p::metal_gr_a10_set_override(1);
         p::metal_gr_a10_v3_set_override(0);
         p::metal_gr_a10_set_v5_override(0);
         p::metal_gr_a10_set_down_inj_simt_k8_override(0);
+        p::metal_gr_a10_widem_set_override(0);
         bad += test_apple10_full_parity(s);
         bad += test_apple10_splitk_stress(s, /*use_v3=*/false, /*rows=*/8);
         bad += test_apple10_graph_replay(s);
@@ -4915,6 +4947,7 @@ int main(int argc, char** argv) {
         }
 
         // Apple10 wide-M (M=9..16) TileQ8_0_K8 GR kernels parity, WIDEM=0 policy, & ICB 3x replay
+        p::metal_gr_a10_widem_set_override(-1);
         bad += test_widem_parity(s, /*is_a10=*/true);
 
         if (do_bench) {

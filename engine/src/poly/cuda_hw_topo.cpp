@@ -1,0 +1,253 @@
+// src/poly/cuda_hw_topo.cpp - CUDA physical topology probe, x86 AVX-512 VNNI CPUID detection,
+// and STRATA_CUDA_AUTOTUNE escape hatch. Compiles cleanly as a safe stub on non-CUDA builds.
+#include "cuda_hw_topo.hpp"
+
+#include <array>
+#include <atomic>
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_CUDA_HW_TOPO_NO_CUDA)
+#define STRATA_CUDA_HW_TOPO_HAS_CUDA 1
+#include <cuda_runtime.h>
+#endif
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#elif defined(__linux__)
+#include <sys/sysinfo.h>
+#elif defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
+
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#define STRATA_CUDA_TOPO_X86 1
+#if defined(_MSC_VER)
+#include <intrin.h>
+#else
+#include <cpuid.h>
+#endif
+#endif
+
+namespace strata::poly::cuda_detail {
+namespace {
+
+constexpr int kMaxCachedDevices = 64;
+
+std::mutex g_topo_mu;
+CudaHwTopo g_topo_override_storage;
+std::atomic<const CudaHwTopo*> g_topo_override{nullptr};
+std::atomic<int> g_autotune_override{-1};  // -1 = env, 0 = off, 1 = on
+
+std::array<std::once_flag, kMaxCachedDevices> g_dev_once;
+std::array<CudaHwTopo, kMaxCachedDevices> g_dev_cache;
+
+std::string lower_copy(const char* raw) {
+    std::string s(raw);
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+uint64_t probe_host_ram_bytes() noexcept {
+#if defined(_WIN32)
+    MEMORYSTATUSEX st{};
+    st.dwLength = sizeof(st);
+    if (GlobalMemoryStatusEx(&st)) return static_cast<uint64_t>(st.ullTotalPhys);
+    return 0;
+#elif defined(__linux__)
+    struct sysinfo si{};
+    if (sysinfo(&si) == 0) {
+        return static_cast<uint64_t>(si.totalram) * static_cast<uint64_t>(si.mem_unit);
+    }
+    return 0;
+#elif defined(__APPLE__)
+    uint64_t mem = 0;
+    size_t len = sizeof(mem);
+    if (sysctlbyname("hw.memsize", &mem, &len, nullptr, 0) == 0 && len == sizeof(mem)) return mem;
+    return 0;
+#else
+    return 0;
+#endif
+}
+
+#if defined(STRATA_CUDA_TOPO_X86)
+void x86_cpuid(unsigned leaf, unsigned sub, unsigned r[4]) noexcept {
+#if defined(_MSC_VER)
+    int a[4] = {0, 0, 0, 0};
+    __cpuidex(a, static_cast<int>(leaf), static_cast<int>(sub));
+    for (int i = 0; i < 4; ++i) r[i] = static_cast<unsigned>(a[i]);
+#else
+    __cpuid_count(leaf, sub, r[0], r[1], r[2], r[3]);
+#endif
+}
+
+uint64_t x86_xgetbv0() noexcept {
+#if defined(_MSC_VER)
+    return static_cast<uint64_t>(_xgetbv(0));
+#else
+    unsigned eax = 0;
+    unsigned edx = 0;
+    __asm__ volatile("xgetbv" : "=a"(eax), "=d"(edx) : "c"(0));
+    return (static_cast<uint64_t>(edx) << 32) | static_cast<uint64_t>(eax);
+#endif
+}
+
+bool probe_cpu_avx512_vnni() noexcept {
+    unsigned r[4] = {0, 0, 0, 0};
+    x86_cpuid(0, 0, r);
+    const unsigned max_leaf = r[0];
+    if (max_leaf < 7u) return false;
+    x86_cpuid(1, 0, r);
+    const bool osxsave = ((r[2] >> 27) & 1u) != 0u;
+    if (!osxsave) return false;
+    const uint64_t xcr0 = x86_xgetbv0();
+    // Require OS-enabled XMM/YMM (bits 1..2) and opmask/ZMM (bits 5..7).
+    if ((xcr0 & 0xE6ULL) != 0xE6ULL) return false;
+    x86_cpuid(7, 0, r);
+    const unsigned ebx = r[1];
+    const unsigned ecx = r[2];
+    const bool avx512_base = ((ebx >> 16) & 1u) != 0u &&  // AVX-512F
+                             ((ebx >> 17) & 1u) != 0u &&  // AVX-512DQ
+                             ((ebx >> 30) & 1u) != 0u &&  // AVX-512BW
+                             ((ebx >> 31) & 1u) != 0u;    // AVX-512VL
+    const bool avx512_vnni = ((ecx >> 11) & 1u) != 0u;    // AVX-512VNNI
+    return avx512_base && avx512_vnni;
+}
+#else
+bool probe_cpu_avx512_vnni() noexcept { return false; }
+#endif
+
+CudaHwTopo probe_cuda_hw_topo(int device) noexcept {
+    CudaHwTopo topo{};
+    try {
+#if defined(_WIN32)
+        topo.is_windows = true;
+#else
+        topo.is_windows = false;
+#endif
+        topo.host_ram_bytes = probe_host_ram_bytes();
+        topo.cpu_has_avx512_vnni = probe_cpu_avx512_vnni();
+#if defined(STRATA_CUDA_HW_TOPO_HAS_CUDA)
+        if (device < 0) device = 0;
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, device) == cudaSuccess) {
+            topo.sm_major = prop.major;
+            topo.sm_minor = prop.minor;
+            topo.sm_count = prop.multiProcessorCount;
+            topo.total_vram_bytes = static_cast<uint64_t>(prop.totalGlobalMem);
+            topo.device_name = prop.name;
+#if defined(_WIN32)
+            int tcc = 0;
+            if (cudaDeviceGetAttribute(&tcc, cudaDevAttrTccDriver, device) == cudaSuccess) {
+                topo.is_wddm = (tcc == 0);
+            } else {
+                (void) cudaGetLastError();
+                topo.is_wddm = (prop.tccDriver == 0);
+            }
+#else
+            topo.is_wddm = false;
+#endif
+        } else {
+            (void) cudaGetLastError();
+        }
+        int rt_ver = 0;
+        if (cudaRuntimeGetVersion(&rt_ver) == cudaSuccess) {
+            topo.cuda_runtime_ver = rt_ver;
+        } else {
+            (void) cudaGetLastError();
+        }
+        int drv_ver = 0;
+        if (cudaDriverGetVersion(&drv_ver) == cudaSuccess) {
+            topo.cuda_driver_ver = drv_ver;
+        } else {
+            (void) cudaGetLastError();
+        }
+#else
+        (void) device;
+#endif
+    } catch (...) {
+        // Never throw out of topology probing; fall back to zeroed/partial topo (baseline tier).
+    }
+    return topo;
+}
+
+}  // namespace
+
+bool parse_cuda_autotune_env(const char* raw, bool default_on) {
+    if (!raw || !*raw) return default_on;
+    const std::string s = lower_copy(raw);
+    if (s == "1" || s == "on" || s == "true" || s == "yes" || s == "auto") return true;
+    if (s == "0" || s == "off" || s == "false" || s == "no") return false;
+    throw std::runtime_error(
+        std::string("invalid STRATA_CUDA_AUTOTUNE (expected 0/1/off/on/true/false/yes/no/auto): ") + raw);
+}
+
+bool cuda_autotune_enabled() noexcept {
+    const int ov = g_autotune_override.load(std::memory_order_acquire);
+    if (ov >= 0) return ov != 0;
+    static const bool env_on = []() noexcept {
+        try {
+            return parse_cuda_autotune_env(std::getenv("STRATA_CUDA_AUTOTUNE"), /*default_on=*/false);
+        } catch (...) {
+            return false;
+        }
+    }();
+    return env_on;
+}
+
+void cuda_autotune_validate_env() {
+    (void) parse_cuda_autotune_env(std::getenv("STRATA_CUDA_AUTOTUNE"), /*default_on=*/false);
+}
+
+const CudaHwTopo& cuda_hw_topo(int device) noexcept {
+    if (const CudaHwTopo* ov = g_topo_override.load(std::memory_order_acquire)) return *ov;
+    const int slot = (device >= 0 && device < kMaxCachedDevices) ? device : 0;
+    std::call_once(g_dev_once[static_cast<size_t>(slot)], [slot]() noexcept {
+        g_dev_cache[static_cast<size_t>(slot)] = probe_cuda_hw_topo(slot);
+    });
+    return g_dev_cache[static_cast<size_t>(slot)];
+}
+
+void set_cuda_hw_topo_override_for_test(const CudaHwTopo* topo) {
+    std::lock_guard<std::mutex> lk(g_topo_mu);
+    if (!topo) {
+        g_topo_override.store(nullptr, std::memory_order_release);
+    } else {
+        g_topo_override_storage = *topo;
+        g_topo_override.store(&g_topo_override_storage, std::memory_order_release);
+    }
+}
+
+void set_cuda_autotune_override_for_test(int mode) {
+    g_autotune_override.store(mode, std::memory_order_release);
+}
+
+void log_cuda_hw_topo(int device, const CudaTierContext& ctx) {
+    const CudaHwTopo& t = cuda_hw_topo(device);
+    const bool at = cuda_autotune_enabled();
+    const char* name = !t.device_name.empty() ? t.device_name.c_str() : "CUDA GPU";
+    const char* os_str = t.is_windows ? (t.is_wddm ? "win-wddm" : "win-tcc") : "linux";
+    std::fprintf(stderr,
+                 "strata-poly: CUDA topology: %s (sm_%d%d, %d SMs, VRAM=%.1f GiB, RAM=%.1f GiB, %s, "
+                 "cuda=%d/%d, all_cached=%s, autotune=%s, profile=%s)\n",
+                 name, t.sm_major, t.sm_minor, t.sm_count,
+                 double(t.total_vram_bytes) / double(uint64_t(1) << 30),
+                 double(t.host_ram_bytes) / double(uint64_t(1) << 30),
+                 os_str, t.cuda_runtime_ver, t.cuda_driver_ver,
+                 ctx.all_cached ? "yes" : "no",
+                 at ? "on" : "off",
+                 cuda_tier_profile_name(t, ctx, at));
+}
+
+}  // namespace strata::poly::cuda_detail

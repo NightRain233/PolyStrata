@@ -347,10 +347,18 @@ int check_policy_and_guards(bool is_a10, g::Stream s) {
         }
     };
 
-    // Env default check (must be OFF when STRATA_METAL_GR_A10_SK_FUSE is unset/0)
+    // Tier-aware env/default check + autotune=0 rollback
     p::metal_gr_a10_set_sk_fuse_override(-1);
-    const bool env_expect = (md::parse_optional_bool_env("STRATA_METAL_GR_A10_SK_FUSE") == 1);
-    expect(md::gr_a10_sk_fuse_flag_on() == env_expect, "default flag must match STRATA_METAL_GR_A10_SK_FUSE");
+    const int env_sk = md::parse_optional_bool_env("STRATA_METAL_GR_A10_SK_FUSE");
+    const bool env_expect = (env_sk >= 0) ? (env_sk != 0) : md::metal_tier_defaults_now().gr_a10_sk_fuse;
+    expect(md::gr_a10_sk_fuse_flag_on() == env_expect, "default flag must match STRATA_METAL_GR_A10_SK_FUSE or tier default");
+    if (env_sk < 0) {
+        md::set_metal_autotune_override_for_test(0);
+        expect(!md::gr_a10_sk_fuse_flag_on(), "autotune=0 must roll SK_FUSE flag back to OFF");
+        expect(!p::metal_gr_a10_sk_fuse_enabled(), "autotune=0 must keep metal_gr_a10_sk_fuse_enabled() == false");
+        expect(!md::gr_a10_sk_fuse_ready_probed(), "autotune=0 must not probe/compile SK_FUSE pipelines");
+        md::set_metal_autotune_override_for_test(-1);
+    }
     if (!env_expect) {
         expect(!p::metal_gr_a10_sk_fuse_enabled(), "default OFF must keep metal_gr_a10_sk_fuse_enabled() == false");
         expect(!md::gr_a10_sk_fuse_ready_probed(), "default OFF must not probe/compile SK_FUSE pipelines");
@@ -359,10 +367,8 @@ int check_policy_and_guards(bool is_a10, g::Stream s) {
     // Override parsing check on all Macs
     p::metal_gr_a10_set_sk_fuse_override(0);
     expect(!md::gr_a10_sk_fuse_flag_on(), "override(0) -> false");
-    if (!env_expect) {
-        expect(!p::metal_gr_a10_sk_fuse_enabled(), "override(0) must disable sk_fuse");
-        expect(!md::gr_a10_sk_fuse_ready_probed(), "override(0) must not probe/compile SK_FUSE pipelines");
-    }
+    expect(!p::metal_gr_a10_sk_fuse_enabled(), "override(0) must disable sk_fuse");
+    expect(!md::gr_a10_sk_fuse_ready_probed(), "override(0) must not probe/compile SK_FUSE pipelines");
     p::metal_gr_a10_set_sk_fuse_override(1);
     expect(md::gr_a10_sk_fuse_flag_on(), "override(1) -> true");
 
@@ -393,16 +399,12 @@ int check_policy_and_guards(bool is_a10, g::Stream s) {
     expect(!p::metal_gr_a10_sk_fuse_enabled(), "dense_a10=0 must disable sk_fuse");
     p::warm_gr_a10_pipelines();
     expect(md::gr_a10_scratch_allocated_bytes() == 0, "disabled gr_a10 must allocate 0 bytes");
-    if (!env_expect) {
-        expect(!md::gr_a10_sk_fuse_ready_probed(), "dense_a10=0 must not probe/compile SK_FUSE pipelines");
-    }
+    expect(!md::gr_a10_sk_fuse_ready_probed(), "dense_a10=0 must not probe/compile SK_FUSE pipelines");
 
     p::metal_dense_a10_set_override(1);
     p::metal_gr_a10_set_override(0);
     expect(!p::metal_gr_a10_sk_fuse_enabled(), "GR_A10=0 must disable sk_fuse");
-    if (!env_expect) {
-        expect(!md::gr_a10_sk_fuse_ready_probed(), "GR_A10=0 must not probe/compile SK_FUSE pipelines");
-    }
+    expect(!md::gr_a10_sk_fuse_ready_probed(), "GR_A10=0 must not probe/compile SK_FUSE pipelines");
 
     p::metal_gr_a10_set_override(1);
     g::metal::set_optimize(false);
@@ -411,9 +413,7 @@ int check_policy_and_guards(bool is_a10, g::Stream s) {
 
     p::metal_gr_a10_set_sk_fuse_override(0);
     expect(!p::metal_gr_a10_sk_fuse_enabled(), "SK_FUSE=0 must keep sk_fuse off");
-    if (!env_expect) {
-        expect(!md::gr_a10_sk_fuse_ready_probed(), "SK_FUSE=0 must not probe/compile SK_FUSE pipelines");
-    }
+    expect(!md::gr_a10_sk_fuse_ready_probed(), "SK_FUSE=0 must not probe/compile SK_FUSE pipelines");
 
     // Fail-closed checks: raw Q8_0 weights, rows=20 (>16), hc_lr=128 (!=256), hc_dim=1024 (1024 % 2048 != 0)
     // plus explicit bit-for-bit fall-through check for rows in {1, 2, 4, 6, 8}!
@@ -599,10 +599,8 @@ int check_policy_and_guards(bool is_a10, g::Stream s) {
         }
 
         // All ineligible / rows<=8 calls above must not have triggered lazy SK_FUSE PSO compilation!
-        if (!env_expect) {
-            expect(!md::gr_a10_sk_fuse_ready_probed(),
-                   "ineligible / raw Q8_0 / rows<=8 calls must not probe/compile SK_FUSE pipelines");
-        }
+        expect(!md::gr_a10_sk_fuse_ready_probed(),
+               "ineligible / raw Q8_0 / rows<=8 calls must not probe/compile SK_FUSE pipelines");
     }
 
     // Finally verify SK_FUSE=1 enables & compiles SK_FUSE pipelines on Apple10.

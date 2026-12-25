@@ -596,13 +596,17 @@ bool df2_kv_fp16_enabled_impl() noexcept {
 bool df2_attn_mpp_flag_on_impl() noexcept {
     const int ov = g_override_df2_attn_mpp.load(std::memory_order_relaxed);
     if (ov >= 0) return ov == 1;
-    return metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_ATTN_MPP") == 1;
+    const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_ATTN_MPP");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().df2_attn_mpp;
 }
 
 bool df2_select_fast_enabled_impl() noexcept {
     const int ov = g_override_df2_select_fast.load(std::memory_order_relaxed);
     if (ov >= 0) return ov == 1;
-    return metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_SELECT_FAST") == 1;
+    const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_SELECT_FAST");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().df2_select_fast;
 }
 
 bool df2_select_fast_eligible(const Df2Args& a) noexcept {
@@ -620,7 +624,9 @@ const char* df2_select_tree16_kernel_name_impl(bool cb_q4, const Df2Args& a) noe
 }
 
 bool df2_copy_seq_batch_enabled_impl() noexcept {
-    return metal_detail::parse_optional_bool_env("STRATA_METAL_COPY_SEQ_DF2_BATCH") == 1;
+    const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_COPY_SEQ_DF2_BATCH");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().copy_seq_df2_batch;
 }
 
 bool df2_conv_rms_vec_eligible(int H, int group, int dyn_stride, const void* xq_out, const void* xd_out,
@@ -10838,8 +10844,13 @@ void dispatch_df2_select_tree16_fast_test(
 bool metal_df2_ring_cache_enabled() noexcept {
     constexpr uint64_t kMinRamBytes = uint64_t(64) << 30;
     const int ov = g_override_df2_ring_cache.load(std::memory_order_relaxed);
-    const bool want = (ov >= 0) ? (ov != 0)
-                                : (metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_RING_CACHE") == 1);
+    bool want = false;
+    if (ov >= 0) {
+        want = (ov != 0);
+    } else {
+        const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_RING_CACHE");
+        want = (env >= 0) ? (env != 0) : metal_detail::metal_tier_defaults_now().df2_ring_cache;
+    }
     if (!want) return false;
     const auto& topo = metal_detail::hw_topo();
     if (topo.host_ram_bytes < kMinRamBytes) {

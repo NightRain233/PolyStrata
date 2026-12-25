@@ -761,3 +761,290 @@ def test_monitor_ttrace_viewer_structure_and_node_aggregation() -> None:
     assert bad["recent_requests"][0]["batch"] is True
     assert bad["recent_requests"][0]["decode_tps"] is None
 
+
+def test_dispatch_summary_survives_ring_eviction_and_window_filters() -> None:
+    eng = server.StrataEngine("strata-poly", ["--max-context", "4096"], lazy=True)
+    eng.lines = queue.Queue()
+    eng.slot_q = []
+    eng.slot_busy = []
+    ds_ev = {
+        "kind": "dispatch_summary",
+        "ts_ms": 1000,
+        "backend": "metal",
+        "device": "Apple M4",
+        "all_cached": False,
+        "cached_experts": 64,
+        "total_experts": 128,
+        "batch_slots": 4,
+        "autotune": {"enabled": True, "tier": "apple9-m4-16g", "gpu_cores": 10, "gpu_gen": 16},
+        "paths": {"graphs": {"active": True, "reason": "ok"}},
+        "downgrades": [],
+    }
+    lines = [f"TTRACE {json.dumps(ds_ev)}\n"]
+    for i in range(4100):
+        ev = {"kind": "decode_window", "ts_ms": 2000 + i, "dur_ms": 250.0, "tokens": 4, "req_id": f"req-{i}"}
+        lines.append(f"TTRACE {json.dumps(ev)}\n")
+    eng.proc = types.SimpleNamespace(stdout=lines)
+    eng._pump()
+
+    assert eng.binary_trace_events is True
+    assert eng.dispatch_summary == ds_ev
+    assert len(eng.trace_events) == 4096
+    assert all(e.get("kind") != "dispatch_summary" for e in eng.trace_events)
+
+    svc = object.__new__(server.Service)
+    svc.model = "qwen4-35b-a3b"
+    svc.backend = "metal"
+    svc.status_lock = threading.Lock()
+    svc.history = collections.deque()
+    svc.reported_ctx = lambda: 32768
+    svc.engine = eng
+
+    # Narrow time window and empty time window still return top-level dispatch_summary.
+    snap = svc.trace_snapshot(since_ms=6090, until_ms=6099)
+    assert snap["schema"] == "polystrata.trace/v1"
+    assert snap["dispatch_summary"] == ds_ev
+    assert len(snap["events"]) == 10
+
+    empty_snap = svc.trace_snapshot(since_ms=999999, until_ms=1000000)
+    assert empty_snap["schema"] == "polystrata.trace/v1"
+    assert empty_snap["dispatch_summary"] == ds_ev
+    assert empty_snap["events"] == []
+
+    # History fallback propagates req_id when present on history record.
+    eng.trace_events.clear()
+    eng.binary_trace_events = False
+    svc.history.append({
+        "id": "chatcmpl-hist-1",
+        "time": 100.0,
+        "prompt_tokens": 128,
+        "reused": 64,
+        "prompt_read": 64,
+        "prompt_ms": 50.0,
+        "output_tokens": 16,
+        "decode_ms": 200.0,
+        "finish": "stop",
+    })
+    fb_snap = svc.trace_snapshot()
+    assert len(fb_snap["events"]) == 1
+    assert fb_snap["events"][0]["source"] == "history_fallback"
+    assert fb_snap["events"][0]["req_id"] == "chatcmpl-hist-1"
+
+
+def test_pump_slow_step_and_req_id_key() -> None:
+    eng = server.StrataEngine("strata-poly", ["--max-context", "4096"], lazy=True)
+    eng.lines = queue.Queue()
+    eng.slot_q = []
+    eng.slot_busy = []
+    slow_ev = {
+        "kind": "slow_step",
+        "ts_ms": 9000,
+        "dur_ms": 84.5,
+        "mode": "solo",
+        "exec_ms": 72.1,
+        "draft_ms": 4.2,
+        "verify_ms": 60.0,
+        "commit_ms": 7.9,
+        "host_gap_ms": 12.4,
+        "active_slots": 1,
+        "rows": 8,
+        "tokens": 5,
+        "graph_hits": 1,
+        "graph_rebuilds": 0,
+        "deferred_experts": 2,
+        "multi_bell_serves": 1,
+        "multi_bell_deferred": 1,
+        "req_id": "req-42",
+    }
+    eng.proc = types.SimpleNamespace(stdout=[f"TTRACE {json.dumps(slow_ev)}\n"])
+    eng._pump()
+    assert eng.binary_trace_events is True
+    assert list(eng.trace_events) == [slow_ev]
+
+    cancel = types.SimpleNamespace(_strata_request_id="req_ok.1:2-3")
+    eng.info = {"req_id": 1}
+    eng.split_engine = False
+    eng.hy4_engine = False
+    assert eng.req_id_key(cancel) == " req_id=req_ok.1:2-3"
+    eng.split_engine = True
+    assert eng.req_id_key(cancel) == ""
+    eng.split_engine = False
+    eng.hy4_engine = True
+    assert eng.req_id_key(cancel) == ""
+    eng.hy4_engine = False
+    eng.info = {}
+    assert eng.req_id_key(cancel) == ""
+    eng.info = {"req_id": 1}
+    assert eng.req_id_key(types.SimpleNamespace(_strata_request_id="bad\"id")) == ""
+    assert eng.req_id_key(types.SimpleNamespace(_strata_request_id="a" * 65)) == ""
+
+
+def test_monitor_js_backward_compatible_with_ttrace_v2() -> None:
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if not node:
+        return
+
+    web = TERMINAL_DIR / "serve" / "web"
+    js = (web / "app.js").read_text(encoding="utf-8")
+
+    def _fn_src(name: str) -> str:
+        s = js.index(f"function {name}(")
+        e = js.index("\n}\n", s) + 3
+        return js[s:e]
+
+    payload_v2 = {
+        "schema": "polystrata.trace/v1",
+        "server_time_ms": 1700000015000,
+        "engine": {"model": "qwen4-35b-a3b", "backend": "metal", "binary_trace": True, "max_context": 24576},
+        "dispatch_summary": {
+            "kind": "dispatch_summary",
+            "ts_ms": 1000,
+            "backend": "metal",
+            "device": "Apple M4",
+            "all_cached": False,
+            "cached_experts": 64,
+            "total_experts": 128,
+            "batch_slots": 4,
+            "autotune": {"enabled": True, "tier": "apple9-m4-16g", "gpu_cores": 10, "gpu_gen": 16},
+            "paths": {
+                "graphs": {"active": True, "reason": "ok"},
+                "doorbell": {"active": True, "reason": "ok", "detail": "solo+batch"},
+            },
+            "downgrades": [],
+        },
+        "events": [
+            {
+                "kind": "dispatch_summary",
+                "ts_ms": 1000,
+                "backend": "metal",
+                "device": "Apple M4",
+                "all_cached": False,
+                "cached_experts": 64,
+                "total_experts": 128,
+                "batch_slots": 4,
+                "autotune": {"enabled": True, "tier": "apple9-m4-16g", "gpu_cores": 10, "gpu_gen": 16},
+                "paths": {"graphs": {"active": True, "reason": "ok"}},
+                "downgrades": [],
+            },
+            {
+                "kind": "pin_restore",
+                "ts_ms": 1100,
+                "dur_ms": 18.5,
+                "reused": 4096,
+                "prompt_tokens": 4200,
+                "branch_ms": 2.1,
+                "cut_ms": 0.4,
+                "kv_cow_hit": 1,
+                "queue_wait_ms": 1.2,
+                "gdn_restore_ms": 3.4,
+                "copy_seq_ms": 0.0,
+                "kv_trim_ms": 0.6,
+                "req_id": "req-1",
+            },
+            {
+                "kind": "slow_step",
+                "ts_ms": 1500,
+                "dur_ms": 95.0,
+                "mode": "solo",
+                "exec_ms": 80.0,
+                "draft_ms": 5.0,
+                "verify_ms": 70.0,
+                "commit_ms": 5.0,
+                "host_gap_ms": 15.0,
+                "active_slots": 1,
+                "rows": 8,
+                "tokens": 4,
+                "deferred_experts": 1,
+                "multi_bell_serves": 2,
+                "multi_bell_deferred": 1,
+                "graph_hits": 1,
+                "graph_rebuilds": 0,
+                "req_id": "req-1",
+            },
+            {
+                "kind": "decode_window",
+                "ts_ms": 2000,
+                "dur_ms": 300.0,
+                "tokens": 12,
+                "steps": 4,
+                "step_ms_max": 95.0,
+                "step_ms_p95": 95.0,
+                "draft_ms": 20.0,
+                "verify_ms": 240.0,
+                "commit_ms": 16.0,
+                "host_gap_ms": 24.0,
+                "rss_mib": 11200.5,
+                "swap_used_mib": 128.0,
+                "gpu_experts": 190,
+                "cpu_experts": 10,
+                "deferred_experts": 2,
+                "multi_bell_serves": 4,
+                "multi_bell_deferred": 1,
+                "graph_hits": 4,
+                "graph_rebuilds": 0,
+                "route_wait_ms": 15.0,
+                "stage_wait_ms": 10.0,
+                "cpu_ms": 40.0,
+                "drafts_offered": 16,
+                "drafts_accepted": 12,
+                "req_id": "req-1",
+                "req_ids": ["req-1"],
+            },
+            {
+                "kind": "request_done",
+                "ts_ms": 2100,
+                "dur_ms": 400.0,
+                "prompt_tokens": 4200,
+                "reused": 4096,
+                "prompt_read": 104,
+                "prompt_ms": 100.0,
+                "copy_seq_ms": 1.5,
+                "generated": 12,
+                "decode_ms": 300.0,
+                "drafts_offered": 16,
+                "drafts_accepted": 12,
+                "finish": "stop",
+                "req_id": "req-1",
+            },
+        ],
+    }
+
+    script = (
+        "const TTRACE_STALL_MS = 1500;\n"
+        "const els = {};\n"
+        "const $ = (id) => (els[id] ||= {id, textContent: '', innerHTML: '', hidden: false, dataset: {}, className: '', querySelectorAll: () => []});\n"
+        "const esc = (s) => String(s);\n"
+        "const fmt = (n, d = 0) => (n == null ? '–' : Number(n).toFixed(d));\n"
+        "const kfmt = (n) => String(n);\n"
+        "const timeStr = (ms) => `T${ms}`;\n"
+        "let ttraceSubTab = 'decode', lastTtrace = null, ttraceErr = null;\n"
+        + _fn_src("summarizeTtrace")
+        + _fn_src("renderTtraceBar")
+        + _fn_src("renderTtraceTable")
+        + _fn_src("renderTtrace")
+        + f"const snap = {json.dumps(payload_v2)};\n"
+        + "lastTtrace = snap;\n"
+        + "renderTtrace();\n"
+        + "const decodeHtml = $('ttrace-table-wrap').innerHTML;\n"
+        + "ttraceSubTab = 'requests';\n"
+        + "renderTtraceTable(summarizeTtrace(snap));\n"
+        + "const reqHtml = $('ttrace-table-wrap').innerHTML;\n"
+        + "console.log(JSON.stringify({sum: summarizeTtrace(snap), decodeHtml, reqHtml}));\n"
+    )
+    res = subprocess.run([node, "-e", script], check=True, capture_output=True, text=True)
+    got = json.loads(res.stdout)
+    s = got["sum"]
+    assert s["binary_trace"] is True
+    assert s["has_live_ttrace"] is True
+    assert s["total_requests"] == 1
+    assert s["decode"]["count"] == 1
+    assert abs(s["decode_gpu_hit_pct"] - 95.0) < 1e-6
+    assert s["drafts_offered"] == 16
+    assert s["drafts_accepted"] == 12
+    assert "NaN" not in got["decodeHtml"] and "undefined" not in got["decodeHtml"]
+    assert "NaN" not in got["reqHtml"] and "undefined" not in got["reqHtml"]
+
+

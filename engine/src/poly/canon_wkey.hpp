@@ -7,6 +7,8 @@
 // mapping, while GDN layers do not depend on per-row positions.  Opt-in via STRATA_POLY_CUDA_CANON_WKEY=1.
 #pragma once
 
+#include "cuda_hw_topo.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -40,11 +42,17 @@ inline bool parse_cuda_indirect_graph_env(const char* raw) noexcept {
 }
 
 inline bool cuda_indirect_graph_enabled() noexcept {
-#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL) || defined(STRATA_USE_HIP) || defined(__HIPCC__)
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || \
+    defined(STRATA_HIP_GFX906) || defined(__HIP_PLATFORM_AMD__)
     return false;
 #else
-    static const bool on = parse_cuda_indirect_graph_env(std::getenv("STRATA_POLY_CUDA_INDIRECT_GRAPH"));
-    return on;
+    static const int env = []() noexcept {
+        const char* v = std::getenv("STRATA_POLY_CUDA_INDIRECT_GRAPH");
+        if (!v || !*v) return -1;
+        return parse_cuda_indirect_graph_env(v) ? 1 : 0;
+    }();
+    if (env >= 0) return env != 0;
+    return cuda_detail::active_cuda_tier_defaults().cuda_indirect_graph;
 #endif
 }
 

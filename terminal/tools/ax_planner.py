@@ -325,7 +325,7 @@ class AXPlanner:
         deadline = time.monotonic() + timeout
         try:
             for reverse in ((False, True) if self.balanced and len(screen.targets) > 1 else (False,)):
-                remaining = deadline - time.monotonic()
+                remaining = min(timeout, deadline - time.monotonic())
                 if remaining <= 0:
                     return False
                 data = self.post(screen.request(self.model, "", prepare=True, reverse=reverse), remaining)
@@ -355,7 +355,7 @@ class AXPlanner:
             if need_reverse:
                 if screen.version != get_version():
                     return Pick("stale", screen.version)
-                remaining = deadline - time.monotonic()
+                remaining = min(timeout, deadline - time.monotonic())
                 if remaining <= 0:
                     return Pick("plan", screen.version)
                 mirror = self.post(screen.request(self.model, text, reverse=True), remaining) or {}

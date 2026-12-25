@@ -4735,11 +4735,18 @@ int test_widem_zero_compile_policy(bool is_a10) {
         }
     };
 
-    const bool env_widem_on = (md::parse_optional_bool_env("STRATA_METAL_DENSE_A10_WIDEM") == 1);
+    const int env_widem = md::parse_optional_bool_env("STRATA_METAL_DENSE_A10_WIDEM");
+    const bool expect_widem = (env_widem >= 0) ? (env_widem != 0) : md::metal_tier_defaults_now().dense_a10_widem;
     p::metal_dense_a10_widem_set_override(-1);
-    expect(md::dense_a10_widem_flag_on() == env_widem_on,
-           "default flag must follow STRATA_METAL_DENSE_A10_WIDEM == 1");
-    if (!env_widem_on) {
+    expect(md::dense_a10_widem_flag_on() == expect_widem,
+           "default flag must match explicit env or metal_tier_defaults_now().dense_a10_widem");
+    if (env_widem < 0) {
+        md::set_metal_autotune_override_for_test(0);
+        expect(!md::dense_a10_widem_flag_on(), "autotune=0 must roll WIDEM flag back to OFF");
+        expect(!p::metal_dense_a10_widem_enabled(), "autotune=0 must disable WIDEM enabled()");
+        md::set_metal_autotune_override_for_test(-1);
+    }
+    if (!expect_widem) {
         expect(!p::metal_dense_a10_widem_enabled(), "WIDEM default OFF must disable enabled()");
         expect(!md::dense_a10_widem_ready_probed(),
                "WIDEM=0 warm_dense_a10_pipelines must compile 0 WIDEM pipelines");
@@ -4748,7 +4755,7 @@ int test_widem_zero_compile_policy(bool is_a10) {
     p::metal_dense_a10_widem_set_override(0);
     expect(!md::dense_a10_widem_flag_on(), "override(0) must turn WIDEM flag OFF");
     expect(!p::metal_dense_a10_widem_enabled(), "override(0) must disable WIDEM");
-    if (!env_widem_on) {
+    if (!expect_widem) {
         expect(!md::dense_a10_widem_ready_probed(), "override(0) must not probe WIDEM pipelines");
     }
 
@@ -4787,7 +4794,7 @@ int test_widem_zero_compile_policy(bool is_a10) {
         expect(!p::metal_dense_a10_widem_enabled(), "optimize=false must disable WIDEM");
         g::metal::set_optimize(true);
 
-        if (!env_widem_on) {
+        if (!expect_widem) {
             expect(!md::dense_a10_widem_ready_probed(),
                    "fail-closed WIDEM checks must not probe/compile WIDEM pipelines");
         }
@@ -4795,7 +4802,7 @@ int test_widem_zero_compile_policy(bool is_a10) {
     }
 
     if (bad == 0) {
-        std::printf("PASS STRATA_METAL_DENSE_A10_WIDEM default-OFF zero-compile & fail-closed policy (is_apple10=%d)\n",
+        std::printf("PASS STRATA_METAL_DENSE_A10_WIDEM tier-aware policy, autotune=0 rollback, & fail-closed checks (is_apple10=%d)\n",
                     int(is_a10));
     }
     return bad;

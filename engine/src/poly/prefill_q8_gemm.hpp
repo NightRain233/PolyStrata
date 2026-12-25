@@ -177,6 +177,11 @@ bool repack_q8_0_to_planes_inplace(void* buf, int64_t rows, int64_t cols,
 /// Inverse repack from q8_planes layout back to raw ggml Q8_0 blocks (for roundtrip verification).
 void unpack_planes_to_q8_0(const void* planes, int64_t rows, int64_t cols, void* blocks, void* stream);
 
+/// Dequantizes a q8_planes matrix [n_out][n_in] directly into contiguous row-major BF16 [n_out][n_in],
+/// bit-exact with strata::kernels::dequant_bf16(GGML_TYPE_Q8_0, ...).
+/// Returns false (fail-closed, no launch) on invalid arguments, misaligned pointers, or non-CUDA builds.
+bool dequant_planes_to_bf16(const void* planes, int n_out, int n_in, void* dst_bf16, void* st);
+
 /// Pre-unpacked weight segment: int8 codes `w` [rows][w_cols] and coalesced transposed FP16 scales `w_scales_t`
 /// [w_cols / 32][scale_plane_ld(rows)].
 struct Segment {

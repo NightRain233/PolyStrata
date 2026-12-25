@@ -734,15 +734,17 @@ bool qsa_prefill_v3_fast_enabled() noexcept {
 bool qsa_v3_cow_enabled() noexcept {
     const int ov = g_qsa_v3_cow_override.load(std::memory_order_acquire);
     if (__builtin_expect(ov >= 0, 0)) return ov != 0;
-    static const bool on = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_V3_COW") == 1;
-    return on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_V3_COW");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().qsa_v3_cow;
 }
 
 bool pack_head_cow_par_enabled() noexcept {
     const int ov = g_pack_head_cow_par_override.load(std::memory_order_acquire);
     if (__builtin_expect(ov >= 0, 0)) return ov != 0;
-    static const bool on = metal_detail::parse_optional_bool_env("STRATA_METAL_PACK_HEAD_COW_PAR") == 1;
-    return on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_PACK_HEAD_COW_PAR");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().pack_head_cow_par;
 }
 
 int pack_head_cow_par_max_calls() noexcept {

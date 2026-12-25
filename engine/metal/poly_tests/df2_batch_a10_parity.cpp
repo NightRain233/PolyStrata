@@ -115,13 +115,28 @@ int test_policy_and_guards(g::Stream s, bool is_a10_m4) {
     };
     ResetOverrides guard;
 
-    // Default-OFF invariant
+    // Tier-aware default & autotune=0 rollback invariant
+    const auto td = md::metal_tier_defaults_now();
     if (!std::getenv("STRATA_METAL_DF2_BATCH_A10_MPP")) {
-        expect(!p::metal_df2_batch_a10_mpp_enabled(), "DF2_BATCH_A10_MPP must default OFF");
-        expect(!p::metal_df2_batch_m32_nosk_enabled(), "m32_nosk must default OFF");
+        const bool expect_batch_mpp = is_a10_m4 && td.df2_batch_a10_mpp;
+        expect(p::metal_df2_batch_a10_mpp_enabled() == expect_batch_mpp,
+               "DF2_BATCH_A10_MPP default must match tier default");
+        expect(p::metal_df2_batch_m32_nosk_enabled() == expect_batch_mpp,
+               "m32_nosk default must match tier default");
+        md::set_metal_autotune_override_for_test(0);
+        expect(!p::metal_df2_batch_a10_mpp_enabled(), "DF2_BATCH_A10_MPP autotune=0 must roll back to OFF");
+        expect(!p::metal_df2_batch_m32_nosk_enabled(), "m32_nosk autotune=0 must roll back to OFF");
+        md::set_metal_autotune_override_for_test(-1);
     }
     if (!std::getenv("STRATA_METAL_DF2_LARGE_M")) {
-        expect(!p::metal_df2_large_m_enabled(), "DF2_LARGE_M must default OFF");
+        const bool expect_large_m = is_a10_m4 &&
+                                    md::hw_topo().host_ram_bytes >= (uint64_t(96) << 30) &&
+                                    td.df2_large_m;
+        expect(p::metal_df2_large_m_enabled() == expect_large_m,
+               "DF2_LARGE_M default must match tier default");
+        md::set_metal_autotune_override_for_test(0);
+        expect(!p::metal_df2_large_m_enabled(), "DF2_LARGE_M autotune=0 must roll back to OFF");
+        md::set_metal_autotune_override_for_test(-1);
     }
 
     // optimize()==false must keep all disabled even with overrides

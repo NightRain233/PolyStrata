@@ -1,6 +1,8 @@
 // src/poly/sampler.hpp - token sampling, repetition penalties, and per-request logit_bias (#436) for strata-poly.
 #pragma once
 
+#include "cuda_hw_topo.hpp"
+
 #ifndef STRATA_POLY_SAMPLER_STANDALONE
 #include "engine.hpp"
 #endif
@@ -210,11 +212,18 @@ public:
     void reset_nonfinite_stats() noexcept { nonfinite_stats_ = {}; }
 
     static bool fast_topp_enabled() noexcept {
-        static const bool on = [] {
+        static const int env = []() noexcept {
             const char* v = std::getenv("STRATA_POLY_FAST_TOPP");
-            return v != nullptr && (v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y');
+            if (!v || !*v) return -1;
+            return (v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y') ? 1 : 0;
         }();
-        return on;
+        if (env >= 0) return env != 0;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+        return cuda_detail::active_cuda_tier_defaults().fast_topp;
+#else
+        return false;
+#endif
     }
 
     void set_fast_topp(bool on) noexcept { fast_topp_mode_ = on ? 1 : 0; }
