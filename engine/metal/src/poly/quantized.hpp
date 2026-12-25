@@ -52,6 +52,9 @@ int metal_dedup_max_count() noexcept;
 enum class MmBackend : int { None = 0, Metal3Simdgroup = 1, Metal4Mpp = 2 };
 /// Active matrix-unit backend (honors STRATA_METAL_MM_BACKEND and set_mm_backend_for_test).
 MmBackend mm_backend();
+/// True iff STRATA_METAL_MM_BACKEND / test override permits Metal 4 MPP (auto or m4; false for m3/scalar).
+/// Lock-free / compile-free policy query (never compiles pipelines).
+bool mm_backend_is_m4() noexcept;
 const char* mm_backend_name();
 /// Test override: -1 = env/auto, 0 = None (scalar), 1 = Metal3Simdgroup, 2 = Metal4Mpp.
 void set_mm_backend_for_test(int mode) noexcept;
@@ -140,6 +143,8 @@ bool metal_dense_i8_mul_f32(const void* w, int type, int64_t nr, int64_t nc,
 /// Returns false when STRATA_METAL_DENSE_I8_R256_OPT or PersistentWCache is off/ineligible (0 B on < 96 GiB).
 bool metal_dense_i8_mul_pair(const void* w1, const void* w2, int type, int64_t nr1, int64_t nr2, int64_t nc,
                              const void* x, bool x_is_f32, int64_t total, float* y1, float* y2, void* stream);
+/// Read-only MSL block preamble (`metal_stdlib` + `strata-quant-common.h` + `dequant.metal`).
+const std::string& quant_block_source();
 /// Read-only MSL source for poly_mm (block_source() + mm.metal), for compile checks and parity tests.
 const std::string& mm_source();
 /// Release one active DqStore lease (paired with DqStoreLease / dense_i8_prepare_prequant_row_x).

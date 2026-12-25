@@ -8,6 +8,7 @@
 #include "hw_topo.hpp"
 #include "quantized.hpp"
 #include "gemm_swizzle.hpp"
+#include "m41_prefill.hpp"
 #include "repack.hpp"
 #include "moe_mpp.hpp"
 #include "moe_mpp_a10.hpp"
@@ -89,12 +90,16 @@ bool mm_ready() {
     return mm_backend()!=MmBackend::None;
 }
 }   // (out of the anonymous namespace: quantized.hpp declares it for the other poly sources)
+const std::string& quant_block_source() {
+    static const std::string source=block_source();
+    return source;
+}
 const std::string& mm_source() {
-    static const std::string source=block_source()+read_source(STRATA_POLY_MM_SOURCE);
+    static const std::string source=quant_block_source()+read_source(STRATA_POLY_MM_SOURCE);
     return source;
 }
 const std::string& mm_m3_source() {
-    static const std::string source=block_source()+read_source(STRATA_POLY_MM_M3_SOURCE);
+    static const std::string source=quant_block_source()+read_source(STRATA_POLY_MM_M3_SOURCE);
     return source;
 }
 void set_mm_backend_for_test(int mode) noexcept {
@@ -114,6 +119,17 @@ MmBackend mm_backend() {
         if(mm_m4_ready()) return MmBackend::Metal4Mpp;
         if(mm_m3_ready()) return MmBackend::Metal3Simdgroup;
         return MmBackend::None;
+    }
+}
+bool mm_backend_is_m4() noexcept {
+    const int ov=g_mm_backend_override.load(std::memory_order_acquire);
+    if(ov==0 || ov==1) return false;
+    if(ov==2) return true;
+    try {
+        const MmBackendPref pref=mm_backend_env_pref();
+        return pref==MmBackendPref::Auto || pref==MmBackendPref::M4;
+    } catch (...) {
+        return false;
     }
 }
 const char* mm_backend_name() {
@@ -1580,6 +1596,11 @@ bool mm_gemm_ex(const void* a,const void* b,float* y,int m,int n,int k,GemmPrec 
     }
     const bool force_auto_tile = gemm_auto_tile_override_mode.load(std::memory_order_relaxed) > 0 &&
                                  gemm_auto_tile_override_force.load(std::memory_order_relaxed);
+    if(prec!=GemmPrec::F32 && metal_m41_fp8_enabled() &&
+       try_dispatch_m41_fp8_gemm(a,b,y,m,n,k,prec==GemmPrec::BF16,
+                                 prec==GemmPrec::F16_BF16 || prec==GemmPrec::BF16,s)) {
+        return true;
+    }
     if(prec!=GemmPrec::F32 && m>=128 && n>=128 && (!use_gemm_64() || force_auto_tile)) {
         const GemmSwizzlePrec swiz_prec = prec==GemmPrec::F16 ? GemmSwizzlePrec::F16
                                         : (prec==GemmPrec::F16_BF16 ? GemmSwizzlePrec::F16_BF16
@@ -3852,6 +3873,7 @@ void Mmq::mul(const void* w,int type,int64_t nr,int64_t nc,size_t stride,int n,c
             if(cur_dq) invalidate_dense_i8_x_cache();
             if(!cur_dq) poly::metal_planar_q8_abort_unsupported("Mmq::mul(dq_store OOM)",w);
             poly::planar_q8_dq_to_f16(w,cur_dq,nr,nc,s);
+            ScopedSuppressM41Fp8 suppress_fp8;
             mm_gemm(x,cur_dq,y,int(total),int(nr),int(nc),false,s);
             return;
         }
@@ -3900,6 +3922,7 @@ void Mmq::mul(const void* w,int type,int64_t nr,int64_t nc,size_t stride,int n,c
                     throw;
                 }
             }
+            ScopedSuppressM41Fp8 suppress_fp8;
             mm_gemm(x,cur_dq,y,int(total),int(nr),int(nc),false,s);
             return;
         }
@@ -3931,6 +3954,14 @@ void Mmq::mul(const void* w,int type,int64_t nr,int64_t nc,size_t stride,int n,c
             return;
         }
     }
+    if(metal_m41_fp8_enabled() && mm_rows(nc) && !bounds && !ids && !from && n==1 && ld==nr &&
+       try_dispatch_m41_fp8_mul(w,type,nr,nc,x,total,y,s)) {
+        return;
+    }
+    if(type==39 && metal_m41_mxfp4_force_on() && mm_rows(nc) && !bounds && !ids && !from && n==1 && ld==nr &&
+       try_dispatch_m41_mxfp4_mul(w,nr,nc,x,total,y,s)) {
+        return;
+    }
     if(const DenseI8Config i8_cfg=dense_i8_active_config();
        i8_cfg.mode!=DenseI8Mode::Off && mm_rows(nc) && !bounds && !ids && !from && n==1 && ld==nr &&
        try_dense_i8_mul(i8_cfg,w,type,nr,nc,x,total,y,s)) {
@@ -3940,9 +3971,15 @@ void Mmq::mul(const void* w,int type,int64_t nr,int64_t nc,size_t stride,int n,c
     if(mm_rows(nc) && !bounds && !ids && ld==nr && total>=kDqRows && half_bytes<=kDqMax) {
         DqStore::Lease dq_lease;
         if(const void* cur_dq=dq_to_half_cached_impl(w,type,nr,nc,s,&dq_lease)) {
+            ScopedSuppressM41Fp8 suppress_fp8;
             mm_gemm(x,cur_dq,y,int(total),int(nr),int(nc),false,s);
             return;
         }
+    }
+    if(type==39 && !metal_m41_mxfp4_force_on() && metal_m41_mxfp4_flag_on() && mm_rows(nc) &&
+       !bounds && !ids && !from && n==1 && ld==nr &&
+       try_dispatch_m41_mxfp4_mul(w,nr,nc,x,total,y,s)) {
+        return;
     }
     if(mm_rows(nc)) {   // TM rows of one matrix and TN outputs a threadgroup, the rows past a matrix's bounds idle
         // STRATA_METAL_MPP_VERIFY=1 (off by default) also sends the dense prompt products here, so it changes dense

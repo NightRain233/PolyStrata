@@ -1,5 +1,6 @@
 // metal/src/poly/hw_topo.cpp - IOKit AGXAccelerator topology probe and STRATA_METAL_AUTOTUNE policy.
 #include "hw_topo.hpp"
+#include "pipeline_cache.hpp"
 #include "strata/gpu/metal.hpp"
 
 #include <atomic>
@@ -138,6 +139,7 @@ MetalHwTopo probe_hw_topo() noexcept {
             topo.is_apple10 = (std::strcmp(prop.gcnArchName, "apple10") == 0);
             topo.device_name = prop.name;
         }
+        topo.is_apple11 = metal_device_supports_apple11();
 #if defined(__APPLE__)
         {
             uint64_t mem = 0;
