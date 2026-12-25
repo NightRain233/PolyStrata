@@ -114,6 +114,12 @@ struct ProcessMemoryMib {
     double swap_used_mib = -1.0;
 };
 
+/// Converts Windows pagefile in-use page count and OS page size (bytes) into MiB.
+inline double compute_pagefile_used_mib(uint64_t total_in_use_pages, uint64_t page_size_bytes) noexcept {
+    if (total_in_use_pages == 0 || page_size_bytes == 0) return 0.0;
+    return (static_cast<double>(total_in_use_pages) * static_cast<double>(page_size_bytes)) / 1048576.0;
+}
+
 /// Lightweight OS memory sample intended ONLY for decode_window flush boundaries (never per-step).
 inline ProcessMemoryMib sample_process_memory_mib() noexcept {
     ProcessMemoryMib out{};
@@ -168,15 +174,27 @@ inline ProcessMemoryMib sample_process_memory_mib() noexcept {
     if (K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) {
         out.rss_mib = static_cast<double>(pmc.WorkingSetSize) / 1048576.0;
     }
-    MEMORYSTATUSEX mst{};
-    mst.dwLength = sizeof(mst);
-    if (GlobalMemoryStatusEx(&mst)) {
-        const unsigned long long commit_used =
-            mst.ullTotalPageFile >= mst.ullAvailPageFile ? (mst.ullTotalPageFile - mst.ullAvailPageFile) : 0ull;
-        const unsigned long long phys_used =
-            mst.ullTotalPhys >= mst.ullAvailPhys ? (mst.ullTotalPhys - mst.ullAvailPhys) : 0ull;
-        const unsigned long long swap_spill = commit_used > phys_used ? (commit_used - phys_used) : 0ull;
-        out.swap_used_mib = static_cast<double>(swap_spill) / 1048576.0;
+    struct PageFileEnumState {
+        uint64_t total_in_use_pages = 0;
+        uint64_t count = 0;
+        static BOOL CALLBACK cb(LPVOID ctx, PENUM_PAGE_FILE_INFORMATION pfi, LPCWSTR) noexcept {
+            if (ctx && pfi) {
+                auto* st = static_cast<PageFileEnumState*>(ctx);
+                const uint64_t in_use = static_cast<uint64_t>(pfi->TotalInUse);
+                st->total_in_use_pages =
+                    (UINT64_MAX - st->total_in_use_pages < in_use) ? UINT64_MAX : (st->total_in_use_pages + in_use);
+                ++st->count;
+            }
+            return TRUE;
+        }
+    };
+    PageFileEnumState pf{};
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    if (K32EnumPageFilesW(&PageFileEnumState::cb, &pf) && pf.count > 0 && si.dwPageSize > 0) {
+        out.swap_used_mib = compute_pagefile_used_mib(pf.total_in_use_pages, static_cast<uint64_t>(si.dwPageSize));
+    } else {
+        out.swap_used_mib = 0.0;
     }
 #endif
     return out;
@@ -418,6 +436,7 @@ struct GrNormQ8DispatchInputs {
     bool q8_tc_disabled = false;
     bool shape_ok = false;
     bool gr_scratch_ok = false;
+    bool gr_scratch_deferred = false;
     int checked_gr_layers = 0;
     bool gr_up_tc_ineligible = false;
     int bad_w_up_type = 0;
@@ -495,6 +514,13 @@ inline DispatchPathState evaluate_gr_norm_q8_dispatch(const GrNormQ8DispatchInpu
         st.reason = "ineligible";
         st.detail = "no_gr_layers";
         st.is_downgrade = true;
+        return st;
+    }
+    if (in.gr_scratch_deferred) {
+        st.active = false;
+        st.reason = "deferred_until_prefill";
+        st.detail = "buf_rows<kStageRows";
+        st.is_downgrade = false;
         return st;
     }
     st.active = true;

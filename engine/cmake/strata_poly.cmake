@@ -750,6 +750,9 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   if(_strata_host_libstdcxx)
     target_link_libraries(strata_poly_mmq PUBLIC "${_strata_host_libstdcxx}")
   endif()
+  if(MSVC)
+    set_source_files_properties(src/poly/engine.cpp PROPERTIES COMPILE_OPTIONS "/bigobj")
+  endif()
 
   if(STRATA_ENABLE_CUDA AND TARGET strata_gdn_mma)
     target_compile_definitions(strata_poly_mmq PUBLIC STRATA_POLY_GDN_MMA=1)

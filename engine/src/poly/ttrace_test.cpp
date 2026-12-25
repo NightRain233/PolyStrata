@@ -313,6 +313,28 @@ void test_dispatch_path_evaluators() {
         st = evaluate_gr_norm_q8_dispatch(in);
         check(st.active && st.reason == "ok" && st.detail.empty() && !st.is_downgrade,
               "gr_norm_q8_fused: eligible ok");
+
+        in.gr_scratch_deferred = true;
+        st = evaluate_gr_norm_q8_dispatch(in);
+        check(!st.active && st.reason == "deferred_until_prefill" && st.detail == "buf_rows<kStageRows" &&
+                  !st.is_downgrade,
+              "gr_norm_q8_fused: deferred_until_prefill when buf_rows<kStageRows");
+
+        in.gr_up_tc_ineligible = true;
+        in.bad_w_up_type = 1002;
+        st = evaluate_gr_norm_q8_dispatch(in);
+        check(!st.active && st.reason == "gr_up_tc_ineligible" && st.detail == "w_up_type=1002,q8_planes" &&
+                  st.is_downgrade,
+              "gr_norm_q8_fused: deferred still reports gr_up_tc_ineligible downgrade");
+        in.gr_up_tc_ineligible = false;
+        in.bad_w_up_type = 0;
+
+        in.gr_scratch_ok = false;
+        st = evaluate_gr_norm_q8_dispatch(in);
+        check(!st.active && st.reason == "gr_up_tc_ineligible" && st.detail == "no_gr_scratch" && st.is_downgrade,
+              "gr_norm_q8_fused: deferred still reports no_gr_scratch downgrade");
+        in.gr_scratch_ok = true;
+        in.gr_scratch_deferred = false;
     }
 
     // 2. bco
@@ -509,6 +531,19 @@ void test_dispatch_path_evaluators() {
     }
 }
 
+void test_compute_pagefile_used_mib() {
+    using strata::poly::compute_pagefile_used_mib;
+    check(compute_pagefile_used_mib(0, 4096) == 0.0, "compute_pagefile_used_mib: 0 pages -> 0.0");
+    check(compute_pagefile_used_mib(614400, 0) == 0.0, "compute_pagefile_used_mib: 0 page size -> 0.0");
+    check(compute_pagefile_used_mib(0, 0) == 0.0, "compute_pagefile_used_mib: both 0 -> 0.0");
+    check(approx_eq(compute_pagefile_used_mib(614400, 4096), 2400.0),
+          "compute_pagefile_used_mib: 614400 * 4096 -> 2400.0 MiB");
+    const double huge = compute_pagefile_used_mib(UINT64_MAX, 4096);
+    const double expected_huge = (static_cast<double>(UINT64_MAX) * 4096.0) / 1048576.0;
+    check(std::isfinite(huge) && huge > 0.0 && approx_eq(huge, expected_huge, 1.0),
+          "compute_pagefile_used_mib: large page count avoids uint64 overflow");
+}
+
 void test_sample_process_memory() {
     const auto mem = strata::poly::sample_process_memory_mib();
 #if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
@@ -529,6 +564,7 @@ int main() {
     test_decode_window();
     test_format_dispatch_summary_and_req_id_fields();
     test_dispatch_path_evaluators();
+    test_compute_pagefile_used_mib();
     test_sample_process_memory();
     if (g_failed != 0) {
         std::fprintf(stderr, "poly_ttrace_test: %d of %d checks failed\n", g_failed, g_checks);
