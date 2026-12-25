@@ -12088,11 +12088,6 @@ void Engine::fill_expert_cache() {
     size_t snap_headroom = 0;
     bool has_snap_headroom = false;
     if (metal_skip_unused_mmq_enabled() && expert_cap_ < 0) {
-        auto a10_off_aligned = [](int type, size_t off) noexcept {
-            if (type == 12 || type == 13) return (off & 15ULL) == 0ULL;
-            if (type == 8 || type == 14) return (off & 1ULL) == 0ULL;
-            return false;
-        };
         bool saw_moe = false;
         bool all_a10_moe = metal_moe_mpp_a10_enabled();
         for (int il = 0; il < n_layer_ && all_a10_moe; ++il) {
@@ -12102,8 +12097,9 @@ void Engine::fill_expert_cache() {
             all_a10_moe = !L.mixed() && L.h_s_gate.empty() && L.h_s_up.empty() && L.h_s_down.empty() &&
                           metal_moe_mpp_a10_ready_for((int) L.gu_type, (int) L.d_type, n_expert_, n_embd_,
                                                       n_ff_exp_, L.planar_q6_n8) &&
-                          a10_off_aligned((int) L.gu_type, L.gu_bytes) &&
-                          (L.planar_q6_n8 ? ((L.gu2() & 15ULL) == 0ULL) : a10_off_aligned((int) L.d_type, L.gu2()));
+                          metal_moe_mpp_a10_off_aligned((int) L.gu_type, L.gu_bytes) &&
+                          (L.planar_q6_n8 ? ((L.gu2() & 15ULL) == 0ULL)
+                                          : metal_moe_mpp_a10_off_aligned((int) L.d_type, L.gu2()));
         }
         all_a10_moe = saw_moe && all_a10_moe;
         const bool mmq_deferred = metal_moe_mmq_deferred_.load(std::memory_order_acquire) && metal_moe_mmq_total_ > 0;

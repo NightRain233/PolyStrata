@@ -4,7 +4,8 @@
 // M_CAP=128, 0 extra VRAM via ye_h/xs_i8 weight chunk aliasing, auto-fallback to mode=2 on small chunks),
 // and opt-in SLC-Hot Persistent M_CAP=64 INT8 + static-K NAX + coalesced TGSM epilogue (mode=4;
 // M_CAP=64, 2-slot ping-pong e_chunk<=16, block_th=512, 0 extra VRAM <= mode=3, auto-fallback to mode=2 on small chunks),
-// hoisted superblock weight decoders (Q4_K/Q5_K/Q6_K/Q8_0/TileQ6K_N8), FP16 YE, and vectorized FP16 combine.
+// hoisted superblock weight decoders (Q4_K/Q5_K/Q6_K/Q8_0/TileQ6K_N8, plus opt-in Q3_K/IQ3_XXS/IQ3_S/IQ4_XS),
+// FP16 YE, and vectorized FP16 combine.
 #pragma once
 
 #include <cstddef>
@@ -30,10 +31,20 @@ bool metal_moe_mpp_a10_enabled() noexcept;
 ///  3 = SLC-tiled 0-barrier per-row INT8 NAX, 4 = SLC-hot persistent M_CAP=64 per-row INT8 NAX).
 void metal_moe_mpp_a10_set_override(int mode) noexcept;
 
+/// Opt-in gate for Q3_K / IQ3_XXS / IQ3_S / IQ4_XS routed MoE support under STRATA_METAL_PREFILL_A10_MOE_Q3=1.
+/// Strictly Default-OFF; always returns false when !metal_moe_mpp_a10_enabled().
+bool metal_moe_mpp_a10_q3_enabled() noexcept;
+
+/// Test-only runtime override for STRATA_METAL_PREFILL_A10_MOE_Q3 (-1 = env/default, 0 = off, 1 = on).
+void metal_moe_mpp_a10_set_q3_override(int v) noexcept;
+
 /// Eligibility check for (gu_type, d_type, n_expert, n_embd, n_ff) under current gate state.
 /// When `planar_q6_n8` is true, also requires d_type == 14 and the active mode's q6_K_n8 Down kernel ready.
 bool metal_moe_mpp_a10_ready_for(int gu_type, int d_type, int n_expert, int n_embd, int n_ff,
                                  bool planar_q6_n8 = false) noexcept;
+
+/// Required byte alignment for a superblock-quantized weight offset in moe_mpp_a10 kernels.
+bool metal_moe_mpp_a10_off_aligned(int type, size_t off) noexcept;
 
 /// Pre-warm active moe_mpp_a10 pipelines during Engine::alloc(). Zero-cost immediate return
 /// (0 pipelines compiled, 0 scratch bytes allocated) when disabled or on non-Apple10.
@@ -62,6 +73,9 @@ const std::string& moe_mpp_a10_source();
 
 /// Total bytes currently allocated in MoeMppA10Scratch (strictly 0 when disabled or non-Apple10).
 size_t moe_mpp_a10_scratch_allocated_bytes() noexcept;
+
+/// Count of Q3/IQ4 pipelines warmed by warm_moe_mpp_a10_pipelines() (strictly 0 while Q3 gate is OFF).
+size_t moe_mpp_a10_warmed_q3_pipelines_for_test() noexcept;
 
 /// Test-only override for mode=3/4 SLC-tiled minimum token count threshold (< 0 restores default 2560).
 void set_moe_mpp_a10_i8_min_n_for_test(int min_n) noexcept;
