@@ -46748,6 +46748,37 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_BCO_COLD_PREFIX_SPLIT",
+   "backends": [
+    "cuda",
+    "hip",
+    "sycl",
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 285,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly-engine",
+   "note": "Default OFF (0); set =1/on/true/yes to split cold or partial-warm shared-prefix BCO prefill into two stages: Lead reads [lead_resumed, split_at) alone, captures/pins the aligned shared prefix (non-destructive Metal 2-segment KV CoW when enabled), forks shared followers via copy_seq_many(), and coalesces Stage-2 suffixes.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_BCO_DF2_TAIL",
    "backends": [
     "metal"

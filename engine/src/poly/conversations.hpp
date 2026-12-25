@@ -427,6 +427,7 @@ public:
         const int64_t prev_turn = turn_;
         const int64_t prev_prefix = prefix_;
         const int64_t prev_fork = fork_;
+        const int64_t prev_split_mark = split_mark_;
         const int64_t prev_reused_branch = reused_branch_;
         const int64_t prev_resumed_yielded_unread = last_resumed_yielded_unread_;
         const size_t orig_cur = cur_;
@@ -441,6 +442,7 @@ public:
             turn_ = prev_turn;
             prefix_ = prev_prefix;
             fork_ = prev_fork;
+            split_mark_ = prev_split_mark;
             reused_branch_ = prev_reused_branch;
             last_resumed_yielded_unread_ = prev_resumed_yielded_unread;
             resumed_logits_ = prev_resumed_logits;
@@ -456,6 +458,7 @@ public:
         resumed_logits_.reset();
         turn_ = -1;
         prefix_ = -1;
+        split_mark_ = -1;
         reset_radix_request();
         cur_fresh_ = false;
         last_resumed_yielded_unread_ = 0;
@@ -851,6 +854,7 @@ public:
                     turn_ = prev_turn;
                     prefix_ = prev_prefix;
                     fork_ = prev_fork;
+                    split_mark_ = prev_split_mark;
                     reused_branch_ = prev_reused_branch;
                     last_resumed_yielded_unread_ = prev_resumed_yielded_unread;
                     extra_marks_ = std::move(prev_extra_marks);
@@ -999,6 +1003,36 @@ public:
         if (at > 0 && has_mark(cur(), at)) cur().last_prefix = at;
     }
 
+    /// One-shot checkpoint position for a mid-prompt BCO cold-prefix split (STRATA_POLY_BCO_COLD_PREFIX_SPLIT=1).
+    /// Strict no-op when `at <= 0` so the default path stays byte-identical.
+    void split_mark_at(int64_t at) {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        split_mark_ = (at > 0) ? at : -1;
+    }
+
+    /// Non-destructively capture `[0, at)` of `cur()` into an immutable Metal 2-segment KV CoW prefix slab while
+    /// keeping `cur()` live at its current position, binding `cur().kv_cow_id` / `cur().kv_cow_len = at` so
+    /// `Conversations` owns ref #1 and releases it automatically on drop/reset/eviction/destruction.
+    uint64_t capture_cur_kv_cow_keep_live(int64_t at) {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        drain_pending_kv_cow_releases_locked();
+        if (!cow2_keep_live_supported()) return 0;
+        Slot& s = cur();
+        if (s.kv_cow_id != 0) {
+            return (s.kv_cow_len == at && cow2_has(s.kv_cow_id)) ? s.kv_cow_id : 0;
+        }
+        if (!s.rows.empty() || cow2_bound_id() != 0) return 0;
+        const int64_t blk = cow2_idx_block();
+        if (blk <= 0 || at <= 0 || (at % blk) != 0 || at <= cow2_min_len() || len(s) < at) return 0;
+        for (int64_t i = 0; i < at; ++i)
+            if (s.seq[(size_t) i] < 0) return 0;
+        const uint64_t id = cow2_capture_keep_live(at);
+        if (id == 0) return 0;
+        s.kv_cow_id = id;
+        s.kv_cow_len = at;
+        return id;
+    }
+
     /// Explicit client cache breakpoints (up to 4) for the prompt resume() took up.
     /// Strict no-op when radix_prefix is false or checkpoints < 1 so the default path stays byte-identical.
     void extra_marks(const std::vector<int64_t>& marks) {
@@ -1058,6 +1092,7 @@ public:
         if (turn_ > at) want = std::min(want, turn_ - at);
         if (prefix_ > at) want = std::min(want, prefix_ - at);
         if (fork_ > at) want = std::min(want, fork_ - at);
+        if (split_mark_ > at) want = std::min(want, split_mark_ - at);
         if (tail_mark_ > at) want = std::min(want, tail_mark_ - at);
         for (int64_t p : extra_marks_)
             if (p > at) want = std::min(want, p - at);
@@ -1118,8 +1153,8 @@ public:
         std::lock_guard<std::recursive_mutex> lk(m_);
         if (o_.checkpoints < 1 || at < 1) return;
         const bool is_extra = is_extra_mark(at);
-        if (!last && at != turn_ && at != prefix_ && at != fork_ && at != tail_mark_ && !is_extra &&
-            (o_.every < 1 || suppress_every_ || at % o_.every != 0))
+        if (!last && at != turn_ && at != prefix_ && at != fork_ && at != split_mark_ && at != tail_mark_ &&
+            !is_extra && (o_.every < 1 || suppress_every_ || at % o_.every != 0))
             return;
         if (const BlobPtr b = mark(at, is_extra)) e_.save_state(b->data());
         if (at == turn_ && has_mark(cur(), at)) cur().last_turn = at;
@@ -1151,6 +1186,7 @@ public:
         add_due(turn_);
         add_due(prefix_);
         add_due(fork_);
+        add_due(split_mark_);
         add_due(tail_mark_);
         for (int64_t p : extra_marks_) add_due(p);
         if (due.empty()) return;
@@ -1267,6 +1303,7 @@ public:
         due_.clear();
         turn_ = -1;
         prefix_ = -1;
+        split_mark_ = -1;
         reset_radix_request();
     }
 
@@ -1289,6 +1326,7 @@ public:
         after_.clear();
         turn_ = -1;
         prefix_ = -1;
+        split_mark_ = -1;
         reset_radix_request();
     }
 
@@ -1310,6 +1348,7 @@ public:
         due_.clear();
         turn_ = -1;
         prefix_ = -1;
+        split_mark_ = -1;
         reset_radix_request();
     }
     /// Monotonic lineage token for the conversation currently in the engine (0 when empty).
@@ -1455,6 +1494,7 @@ public:
         due_.clear();
         turn_ = -1;
         prefix_ = -1;
+        split_mark_ = -1;
         reset_radix_request();
     }
 
@@ -3195,6 +3235,7 @@ public:
         due_.clear();
         turn_ = -1;
         prefix_ = -1;
+        split_mark_ = -1;
         reset_radix_request();
 
         // 1. Prefer an already-attached empty non-locked physical seq.
@@ -3609,6 +3650,7 @@ public:
         due_.clear();
         turn_ = -1;
         prefix_ = -1;
+        split_mark_ = -1;
         reset_radix_request();
         return true;
     }
@@ -4888,6 +4930,7 @@ private:
 
     void reset_radix_request() {
         fork_ = -1;
+        split_mark_ = -1;
         reused_branch_ = -1;
         tail_mark_ = -1;
         tail_every_ = -1;
@@ -5402,18 +5445,22 @@ private:
     }
 
     size_t drop_for_current(const std::vector<int64_t>& pos) const {
-        if (!o_.radix_prefix) return drop_of(pos, prefix_, o_.park_checkpoints > 0 ? turn_ : -1);
+        if (!o_.radix_prefix && split_mark_ <= 0)
+            return drop_of(pos, prefix_, o_.park_checkpoints > 0 ? turn_ : -1);
         std::vector<int64_t> tier1;
-        tier1.reserve(6);
+        tier1.reserve(7);
         if (prefix_ > 0) tier1.push_back(prefix_);
         if (o_.park_checkpoints > 0 && turn_ > 0) tier1.push_back(turn_);
-        if (fork_ > 0) tier1.push_back(fork_);
-        if (reused_branch_ > 0) tier1.push_back(reused_branch_);
-        if (radix_tail_mark_active()) {
-            if (tail_mark_ > 0) tier1.push_back(tail_mark_);
-            if (tail_every_ > 0) tier1.push_back(tail_every_);
+        if (split_mark_ > 0) tier1.push_back(split_mark_);
+        if (o_.radix_prefix) {
+            if (fork_ > 0) tier1.push_back(fork_);
+            if (reused_branch_ > 0) tier1.push_back(reused_branch_);
+            if (radix_tail_mark_active()) {
+                if (tail_mark_ > 0) tier1.push_back(tail_mark_);
+                if (tail_every_ > 0) tier1.push_back(tail_every_);
+            }
         }
-        return drop_of(pos, tier1, extra_marks_);
+        return drop_of(pos, tier1, o_.radix_prefix ? extra_marks_ : std::vector<int64_t>{});
     }
 
     static void cut(Slot& s, int64_t at) {
@@ -8843,6 +8890,7 @@ private:
 
     int64_t prefix_ = -1;           // prefix_at()'s place in the prompt being read; -1: none
     int64_t fork_ = -1;             // dynamic Radix fork-point checkpoint armed by resume(); -1: none
+    int64_t split_mark_ = -1;       // one-shot BCO cold-prefix split checkpoint armed by caller; -1: none
     int64_t reused_branch_ = -1;    // slots_ checkpoint branched/reused by resume() for hot-node promotion; -1: none
     int64_t tail_mark_ = -1;        // fine-grained Radix tail checkpoint (< prompt_end - 1) armed by resume(); -1: none
     int64_t tail_every_ = -1;       // nearest every-aligned checkpoint (< prompt_end - 1) protected with tail_mark_; -1: none
