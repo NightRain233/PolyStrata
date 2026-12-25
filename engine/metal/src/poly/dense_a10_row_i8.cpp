@@ -22,7 +22,7 @@ namespace {
 constexpr const char* kLibName = "poly_dense_a10_row_i8";
 constexpr int kMinRows = 24;
 constexpr int kMaxRows = 128;
-constexpr int kMinNi = 1024;
+constexpr int kMinNi = 512;
 constexpr int kMaxNi = 131072;  // 131072 * 127 * 127 < INT32_MAX
 constexpr int kMinGpuCores = 48;
 constexpr uint64_t kMinHostRamBytes = 96ULL << 30;
@@ -176,6 +176,8 @@ DenseA10RowI8Scratch& row_i8_scratch() {
     return sc;
 }
 
+std::atomic<bool> g_row_i8_has_32x32{false};
+
 bool row_i8_ready() noexcept {
     if (!row_i8_tier_allowed(/*warn=*/true)) {
         return false;
@@ -202,11 +204,22 @@ bool row_i8_ready() noexcept {
                 kLibName, src.c_str(), "poly_a10_row_i8_h_to_i8", err, /*fast_math=*/false);
             auto* p_mm = metal_detail::pipeline(
                 kLibName, src.c_str(), "poly_a10_row_i8_32x16_tk128_k4", err, /*fast_math=*/true);
-            return p_dq != nullptr && p_f32 != nullptr && p_h != nullptr && p_mm != nullptr &&
-                   gpu::metal::max_threads(p_dq) >= 256u &&
-                   gpu::metal::max_threads(p_f32) >= 256u &&
-                   gpu::metal::max_threads(p_h) >= 256u &&
-                   gpu::metal::max_threads(p_mm) >= 128u;
+            const bool base_ok = p_dq != nullptr && p_f32 != nullptr && p_h != nullptr && p_mm != nullptr &&
+                                 gpu::metal::max_threads(p_dq) >= 256u &&
+                                 gpu::metal::max_threads(p_f32) >= 256u &&
+                                 gpu::metal::max_threads(p_h) >= 256u &&
+                                 gpu::metal::max_threads(p_mm) >= 128u;
+            if (!base_ok) return false;
+            try {
+                std::string err_32x32;
+                auto* p_mm32 = metal_detail::pipeline(
+                    kLibName, src.c_str(), "poly_a10_row_i8_32x32_tk128_k2", err_32x32, /*fast_math=*/true);
+                const bool ok32 = p_mm32 != nullptr && gpu::metal::max_threads(p_mm32) >= 64u;
+                g_row_i8_has_32x32.store(ok32, std::memory_order_release);
+            } catch (...) {
+                g_row_i8_has_32x32.store(false, std::memory_order_release);
+            }
+            return true;
         } catch (...) {
             return false;
         }
@@ -269,7 +282,7 @@ bool metal_dense_a10_row_i8_many_fits(int type, const void* const* ws, int ni, c
         if (metal_planar_q8_is_registered(ws[j])) return false;
         sum_no += uint64_t(n_outs[j]);
     }
-    const uint64_t min_sum_no = (rows <= 64) ? 2048ULL : 512ULL;
+    const uint64_t min_sum_no = (rows <= 64) ? 1024ULL : 512ULL;
     return sum_no >= min_sum_no;
 }
 
@@ -411,7 +424,16 @@ bool metal_dense_a10_row_i8_mul_many(int type, const void* const* ws, const void
                                {q_ptrs, 3u, true, nullptr, q_modes, q_sizes},
                                /*threadgroup_bytes=*/0u, /*fast_math=*/false);
 
-        // 3. Single multi-matrix matmul2d<32, 16, 128> dispatch into int32_t with final sa*sw scale.
+        // 3. Single multi-matrix matmul2d into int32_t with final sa*sw scale.
+        //    Measured on 64-core Apple10 M5 Ultra (119): 32x32_tk128_k2 wins at rows > 32
+        //    (e.g. R=64: 2.808 ms vs 3.498 ms); 32x16_tk128_k4 wins at rows <= 32
+        //    (R=32: 2.377 ms vs 2.641 ms).
+        const bool use_32x32 = (rows > 32) && g_row_i8_has_32x32.load(std::memory_order_acquire);
+        const uint32_t tile_n = use_32x32 ? 32u : 16u;
+        const uint32_t tg_threads = use_32x32 ? 64u : 128u;
+        const char* mm_kname = use_32x32 ? "poly_a10_row_i8_32x32_tk128_k2"
+                                         : "poly_a10_row_i8_32x16_tk128_k4";
+
         DenseA10RowI8Args a{};
         a.x_i8 = x_i8;
         a.x_s = x_s;
@@ -434,7 +456,7 @@ bool metal_dense_a10_row_i8_mul_many(int type, const void* const* ws, const void
             a.w_s[j] = w_s;
             a.no[j] = uint32_t(n_outs[j]);
             a.tile_off[j] = tiles;
-            tiles += uint32_t((uint32_t(n_outs[j]) + 15u) / 16u);
+            tiles += uint32_t((uint32_t(n_outs[j]) + tile_n - 1u) / tile_n);
             const size_t y_bytes = size_t(rows) * size_t(n_outs[j]) * sizeof(float);
             ptrs[nres] = w_i8;
             modes[nres] = gpu::metal::Access::R;
@@ -466,8 +488,8 @@ bool metal_dense_a10_row_i8_mul_many(int type, const void* const* ws, const void
                 2ULL * uint64_t(rows) * sum_no * uint64_t(ni));
         }
         const uint32_t gz = uint32_t((rows + 31) / 32);
-        metal_detail::dispatch(kLibName, src, "poly_a10_row_i8_32x16_tk128_k4", a, stream,
-                               {tiles, 1u, gz}, 128u,
+        metal_detail::dispatch(kLibName, src, mm_kname, a, stream,
+                               {tiles, 1u, gz}, tg_threads,
                                {ptrs, nres, true, nullptr, modes, sizes},
                                /*threadgroup_bytes=*/0u, /*fast_math=*/true);
     } catch (...) {
