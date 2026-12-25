@@ -244,6 +244,16 @@ public:
     /// Batched variant of copy_slot(): when `src_empty == true`, resets owned `to_slots` (0 blits, 0 allocs);
     /// otherwise allocates missing `to_slots`, enqueues all D2D copies on `cs`, and synchronizes once.
     bool copy_slot_many(int from_slot, const std::vector<int>& to_slots, bool src_empty, std::string& err);
+    /// Rewind/truncate a slot's logical context position (clamps CoW shared-prefix split if attached).
+    void truncate_slot(int slot, int64_t pos);
+    /// Materialize a CoW shared-prefix view into `slot`'s private KV ring on demand (no-op if not CoW).
+    bool materialize_slot(int slot, std::string& err);
+    /// Diagnostics / unit tests: shared-prefix CoW refcount held by `slot` (0 if none).
+    int debug_slot_cow_use_count(int slot) const;
+    /// Diagnostics / unit tests: true when `slot` has an allocated private KV ring (`slot == 0` or lazily allocated).
+    bool debug_slot_has_private_ring(int slot) const;
+    /// Diagnostics / unit tests: CoW shared-prefix split boundary `pfx_s` for `slot` (0 if none).
+    int32_t debug_slot_cow_pfx_s(int slot) const;
     /// Asynchronously enqueue `n` context rows into `slot`'s KV ring on `stream()` without syncing between slots
     /// or touching shared `h_meta` (uses per-slot device epoch + `ctx_batch` chunking).
     /// Call `flush_async()` once after enqueueing a wave; `context_wait()` / `draft_batch()` synchronizes before use.
