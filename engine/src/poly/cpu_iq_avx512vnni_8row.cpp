@@ -181,10 +181,15 @@ alignas(16) static constexpr uint8_t kAbsIq4nl[16] = {
 
 // Keep read-only 1-2 KB VBMI LUT pointers inside the block loop so LICM does not hoist 16-32 ZMM loads onto the stack.
 inline const uint8_t* no_hoist_ptr(const uint8_t* p) noexcept {
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(_MSC_VER) && !defined(__clang__)
+    volatile std::uintptr_t v = reinterpret_cast<std::uintptr_t>(p);
+    return reinterpret_cast<const uint8_t*>(v);
+#elif defined(__GNUC__) || defined(__clang__)
     __asm__ volatile("" : "+r"(p));
-#endif
     return p;
+#else
+    return p;
+#endif
 }
 
 inline float hsum8(__m256 v) noexcept {
@@ -235,6 +240,33 @@ inline void prefetch_ahead(const uint8_t* p) noexcept {
 }
 
 // ---- IQ3_S (21, 110 B): VBMI vpermi2b full-block grid decode + raw 64-bit sign mask + 512-bit VPDPWSSD ----
+inline void decode_iq3s_block(const uint8_t* blk, __m512i order, const uint8_t* planes_raw, __m512i g[4]) noexcept {
+    const __m512i qs = _mm512_permutexvar_epi8(order, _mm512_loadu_si512(static_cast<const void*>(blk + 2)));
+    const uint64_t qh = u64_le(blk + 66);
+    const __mmask64 hi = _mm512_movepi8_mask(
+        _mm512_permutexvar_epi8(order, _mm512_movm_epi8(static_cast<__mmask64>(qh))));
+    const __mmask64 b7 = _mm512_movepi8_mask(qs);
+    const uint8_t* pbase = no_hoist_ptr(planes_raw);
+
+    __m512i P[4];
+    for (int b = 0; b < 4; ++b) {
+        const __m512i* pt = reinterpret_cast<const __m512i*>(pbase + static_cast<size_t>(b) * 512);
+        const __m512i r0 = _mm512_permutex2var_epi8(_mm512_load_si512(pt + 0), qs, _mm512_load_si512(pt + 1));
+        const __m512i r1 = _mm512_permutex2var_epi8(_mm512_load_si512(pt + 2), qs, _mm512_load_si512(pt + 3));
+        const __m512i r2 = _mm512_permutex2var_epi8(_mm512_load_si512(pt + 4), qs, _mm512_load_si512(pt + 5));
+        const __m512i r3 = _mm512_permutex2var_epi8(_mm512_load_si512(pt + 6), qs, _mm512_load_si512(pt + 7));
+        P[b] = _mm512_mask_blend_epi8(hi, _mm512_mask_blend_epi8(b7, r0, r1), _mm512_mask_blend_epi8(b7, r2, r3));
+    }
+    const __m512i l01 = _mm512_unpacklo_epi8(P[0], P[1]);
+    const __m512i h01 = _mm512_unpackhi_epi8(P[0], P[1]);
+    const __m512i l23 = _mm512_unpacklo_epi8(P[2], P[3]);
+    const __m512i h23 = _mm512_unpackhi_epi8(P[2], P[3]);
+    g[0] = _mm512_unpacklo_epi16(l01, l23);
+    g[1] = _mm512_unpackhi_epi16(l01, l23);
+    g[2] = _mm512_unpacklo_epi16(h01, h23);
+    g[3] = _mm512_unpackhi_epi16(h01, h23);
+}
+
 template <int NT>
 STRATA_IQ8_NOINLINE void row_dot_iq3s(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res,
                                       const Iq3sPlanes& planes) noexcept {
@@ -248,32 +280,8 @@ STRATA_IQ8_NOINLINE void row_dot_iq3s(const uint8_t* row, int nblocks, const blo
         const uint8_t* blk = row + static_cast<size_t>(i) * 110;
         prefetch_ahead(blk + kPrefetchAhead);
 
-        const __m512i qs = _mm512_permutexvar_epi8(order, _mm512_loadu_si512(static_cast<const void*>(blk + 2)));
-        const uint64_t qh = u64_le(blk + 66);
-        const __mmask64 hi = _mm512_movepi8_mask(
-            _mm512_permutexvar_epi8(order, _mm512_movm_epi8(static_cast<__mmask64>(qh))));
-        const __mmask64 b7 = _mm512_movepi8_mask(qs);
-        const uint8_t* pbase = no_hoist_ptr(planes_raw);
-
-        __m512i P[4];
-        for (int b = 0; b < 4; ++b) {
-            const __m512i* pt = reinterpret_cast<const __m512i*>(pbase + static_cast<size_t>(b) * 512);
-            const __m512i r0 = _mm512_permutex2var_epi8(_mm512_load_si512(pt + 0), qs, _mm512_load_si512(pt + 1));
-            const __m512i r1 = _mm512_permutex2var_epi8(_mm512_load_si512(pt + 2), qs, _mm512_load_si512(pt + 3));
-            const __m512i r2 = _mm512_permutex2var_epi8(_mm512_load_si512(pt + 4), qs, _mm512_load_si512(pt + 5));
-            const __m512i r3 = _mm512_permutex2var_epi8(_mm512_load_si512(pt + 6), qs, _mm512_load_si512(pt + 7));
-            P[b] = _mm512_mask_blend_epi8(hi, _mm512_mask_blend_epi8(b7, r0, r1), _mm512_mask_blend_epi8(b7, r2, r3));
-        }
-        const __m512i l01 = _mm512_unpacklo_epi8(P[0], P[1]);
-        const __m512i h01 = _mm512_unpackhi_epi8(P[0], P[1]);
-        const __m512i l23 = _mm512_unpacklo_epi8(P[2], P[3]);
-        const __m512i h23 = _mm512_unpackhi_epi8(P[2], P[3]);
-        const __m512i g[4] = {
-            _mm512_unpacklo_epi16(l01, l23),
-            _mm512_unpackhi_epi16(l01, l23),
-            _mm512_unpacklo_epi16(h01, h23),
-            _mm512_unpackhi_epi16(h01, h23),
-        };
+        __m512i g[4];
+        decode_iq3s_block(blk, order, planes_raw, g);
 
         __m512i acci[NT];
         for (int t = 0; t < NT; ++t) acci[t] = zero;
@@ -298,6 +306,28 @@ STRATA_IQ8_NOINLINE void row_dot_iq3s(const uint8_t* row, int nblocks, const blo
 }
 
 // ---- IQ3_XXS (18, 98 B): VBMI vpermi2b full-block grid decode + 8-bit even-sign mask + 512-bit VPDPWSSD ----
+inline void decode_iq3xxs_block(const uint8_t* blk, __m512i order, const uint8_t* planes_raw, __m512i g[4]) noexcept {
+    const __m512i qs = _mm512_permutexvar_epi8(order, _mm512_loadu_si512(static_cast<const void*>(blk + 2)));
+    const __mmask64 b7 = _mm512_movepi8_mask(qs);
+    const uint8_t* pbase = no_hoist_ptr(planes_raw);
+
+    __m512i P[4];
+    for (int b = 0; b < 4; ++b) {
+        const __m512i* pt = reinterpret_cast<const __m512i*>(pbase + static_cast<size_t>(b) * 256);
+        const __m512i r0 = _mm512_permutex2var_epi8(_mm512_load_si512(pt + 0), qs, _mm512_load_si512(pt + 1));
+        const __m512i r1 = _mm512_permutex2var_epi8(_mm512_load_si512(pt + 2), qs, _mm512_load_si512(pt + 3));
+        P[b] = _mm512_mask_blend_epi8(b7, r0, r1);
+    }
+    const __m512i l01 = _mm512_unpacklo_epi8(P[0], P[1]);
+    const __m512i h01 = _mm512_unpackhi_epi8(P[0], P[1]);
+    const __m512i l23 = _mm512_unpacklo_epi8(P[2], P[3]);
+    const __m512i h23 = _mm512_unpackhi_epi8(P[2], P[3]);
+    g[0] = _mm512_unpacklo_epi16(l01, l23);
+    g[1] = _mm512_unpackhi_epi16(l01, l23);
+    g[2] = _mm512_unpacklo_epi16(h01, h23);
+    g[3] = _mm512_unpackhi_epi16(h01, h23);
+}
+
 template <int NT>
 STRATA_IQ8_NOINLINE void row_dot_iq3xxs(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res,
                                         const Iq3xxsPlanes& planes) noexcept {
@@ -311,27 +341,8 @@ STRATA_IQ8_NOINLINE void row_dot_iq3xxs(const uint8_t* row, int nblocks, const b
         const uint8_t* blk = row + static_cast<size_t>(i) * 98;
         prefetch_ahead(blk + kPrefetchAhead);
 
-        const __m512i qs = _mm512_permutexvar_epi8(order, _mm512_loadu_si512(static_cast<const void*>(blk + 2)));
-        const __mmask64 b7 = _mm512_movepi8_mask(qs);
-        const uint8_t* pbase = no_hoist_ptr(planes_raw);
-
-        __m512i P[4];
-        for (int b = 0; b < 4; ++b) {
-            const __m512i* pt = reinterpret_cast<const __m512i*>(pbase + static_cast<size_t>(b) * 256);
-            const __m512i r0 = _mm512_permutex2var_epi8(_mm512_load_si512(pt + 0), qs, _mm512_load_si512(pt + 1));
-            const __m512i r1 = _mm512_permutex2var_epi8(_mm512_load_si512(pt + 2), qs, _mm512_load_si512(pt + 3));
-            P[b] = _mm512_mask_blend_epi8(b7, r0, r1);
-        }
-        const __m512i l01 = _mm512_unpacklo_epi8(P[0], P[1]);
-        const __m512i h01 = _mm512_unpackhi_epi8(P[0], P[1]);
-        const __m512i l23 = _mm512_unpacklo_epi8(P[2], P[3]);
-        const __m512i h23 = _mm512_unpackhi_epi8(P[2], P[3]);
-        const __m512i g[4] = {
-            _mm512_unpacklo_epi16(l01, l23),
-            _mm512_unpackhi_epi16(l01, l23),
-            _mm512_unpacklo_epi16(h01, h23),
-            _mm512_unpackhi_epi16(h01, h23),
-        };
+        __m512i g[4];
+        decode_iq3xxs_block(blk, order, planes_raw, g);
 
         __m512i acci[NT];
         for (int t = 0; t < NT; ++t) acci[t] = zero;
@@ -354,6 +365,149 @@ STRATA_IQ8_NOINLINE void row_dot_iq3xxs(const uint8_t* row, int nblocks, const b
         }
     }
     for (int t = 0; t < NT; ++t) res[t] = 0.25f * hsum8(accf[t]);
+}
+
+// ---- Opt-in nr-row L1-packed IQ3_S / IQ3_XXS kernels (single outer frame, single planes() lookup) ----
+template <int NT>
+inline void pack_q8k_blocks(int nblocks, const block_q8_K* const* y, int8_t* qs_pack, float* d_pack) noexcept {
+    for (int i = 0; i < nblocks; ++i) {
+        for (int t = 0; t < NT; ++t) {
+            const int idx = i * NT + t;
+            d_pack[idx] = y[t][i].d;
+            const int8_t* src = y[t][i].qs;
+            int8_t* dst = qs_pack + static_cast<size_t>(idx) * 256;
+            for (int c = 0; c < 8; ++c) {
+                _mm256_store_si256(
+                    reinterpret_cast<__m256i*>(dst + 32 * c),
+                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + 32 * c)));
+            }
+        }
+    }
+}
+
+template <int TY, int NT, bool Packed, bool Prefetch>
+inline void nr_rows_iq3_body(int nblocks, int nr, float* out, int out_stride, const uint8_t* w,
+                             size_t row_bytes, const block_q8_K* const* y, const int8_t* qs_pack,
+                             const float* d_pack, const uint8_t* pbase) noexcept {
+    static_assert(TY == 21 || TY == 18, "nr_rows_iq3_body supports only IQ3_S (21) and IQ3_XXS (18)");
+    constexpr size_t kBlkBytes = (TY == 21) ? 110 : 98;
+    const __m512i zero = _mm512_setzero_si512();
+    const __m512i order = _mm512_load_si512(static_cast<const void*>(kIq3Order.v));
+    for (int r = 0; r < nr; ++r) {
+        const uint8_t* row = w + static_cast<size_t>(r) * row_bytes;
+        const size_t total_rem = static_cast<size_t>(nr - r) * row_bytes;
+        __m256 accf[NT];
+        for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
+        for (int i = 0; i < nblocks; ++i) {
+            const size_t blk_off = static_cast<size_t>(i) * kBlkBytes;
+            const uint8_t* blk = row + blk_off;
+            if constexpr (Prefetch) {
+                if (total_rem > blk_off && total_rem - blk_off > 512u) {
+                    _mm_prefetch(reinterpret_cast<const char*>(blk + 512), _MM_HINT_T0);
+                }
+            }
+            __m512i g[4];
+            if constexpr (TY == 21) {
+                decode_iq3s_block(blk, order, pbase, g);
+            } else {
+                decode_iq3xxs_block(blk, order, pbase, g);
+            }
+            __m512i acci[NT];
+            for (int t = 0; t < NT; ++t) acci[t] = zero;
+            for (int p = 0; p < 4; ++p) {
+                __mmask64 sg;
+                __m512i sc;
+                if constexpr (TY == 21) {
+                    sg = static_cast<__mmask64>(u64_le(blk + 74 + 8 * p));
+                    const uint8_t ls = blk[106 + p];
+                    sc = sc32x2(2 * (ls & 15) + 1, 2 * (ls >> 4) + 1);
+                } else {
+                    const uint32_t w0 = u32_le(blk + 66 + 8 * p);
+                    const uint32_t w1 = u32_le(blk + 70 + 8 * p);
+                    sg = even_sign_mask64(w0, w1);
+                    sc = sc32x2(2 * static_cast<int>(w0 >> 28) + 1, 2 * static_cast<int>(w1 >> 28) + 1);
+                }
+                const int off = 64 * p;
+                for (int t = 0; t < NT; ++t) {
+                    __m512i yv;
+                    if constexpr (Packed) {
+                        yv = _mm512_load_si512(static_cast<const void*>(qs_pack + static_cast<size_t>(i * NT + t) * 256 + off));
+                    } else {
+                        yv = _mm512_loadu_si512(static_cast<const void*>(y[t][i].qs + off));
+                    }
+                    const __m512i ys = _mm512_mask_sub_epi8(yv, sg, zero, yv);
+                    acci[t] = _mm512_dpwssd_epi32(acci[t], _mm512_maddubs_epi16(g[p], ys), sc);
+                }
+            }
+            const float dx = h2f(u16_le(blk));
+            for (int t = 0; t < NT; ++t) {
+                float dy;
+                if constexpr (Packed) {
+                    dy = d_pack[i * NT + t];
+                } else {
+                    dy = y[t][i].d;
+                }
+                accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * dy), _mm256_cvtepi32_ps(sum512_to_256(acci[t])),
+                                          accf[t]);
+            }
+        }
+        float* dst = out + static_cast<size_t>(r) * out_stride;
+        for (int t = 0; t < NT; ++t) {
+            if constexpr (TY == 21) {
+                dst[t] = hsum8(accf[t]);
+            } else {
+                dst[t] = 0.25f * hsum8(accf[t]);
+            }
+        }
+    }
+}
+
+template <int TY, int NT, int PackBlocks, bool Prefetch>
+STRATA_IQ8_NOINLINE void nr_rows_iq3_tier(int nblocks, int nr, float* out, int out_stride, const uint8_t* w,
+                                          size_t row_bytes, const void* const* act_rows,
+                                          const uint8_t* pbase) noexcept {
+    const block_q8_K* y[NT];
+    for (int t = 0; t < NT; ++t) y[t] = static_cast<const block_q8_K*>(act_rows[t]);
+    if constexpr (PackBlocks > 0) {
+        alignas(64) int8_t qs_pack[PackBlocks * NT * 256];
+        float d_pack[PackBlocks * NT];
+        pack_q8k_blocks<NT>(nblocks, y, qs_pack, d_pack);
+        nr_rows_iq3_body<TY, NT, true, Prefetch>(nblocks, nr, out, out_stride, w, row_bytes, y, qs_pack, d_pack, pbase);
+    } else {
+        nr_rows_iq3_body<TY, NT, false, Prefetch>(nblocks, nr, out, out_stride, w, row_bytes, y, nullptr, nullptr,
+                                                  pbase);
+    }
+}
+
+template <int TY, int NT>
+inline void nr_rows_iq3(int nblocks, int nr, float* out, int out_stride, const uint8_t* w, size_t row_bytes,
+                        const void* const* act_rows, const uint8_t* pbase) noexcept {
+    if (nblocks <= 2) {
+        nr_rows_iq3_tier<TY, NT, 2, true>(nblocks, nr, out, out_stride, w, row_bytes, act_rows, pbase);
+    } else if (nblocks <= 8) {
+        nr_rows_iq3_tier<TY, NT, 8, false>(nblocks, nr, out, out_stride, w, row_bytes, act_rows, pbase);
+    } else {
+        nr_rows_iq3_tier<TY, NT, 0, false>(nblocks, nr, out, out_stride, w, row_bytes, act_rows, pbase);
+    }
+}
+
+template <int TY>
+inline void dispatch_nr_rows_iq3(int nblocks, int nr, int m, float* out, int out_stride, const uint8_t* w_base,
+                                 size_t row_bytes, const void* const* act_rows, const uint8_t* pbase) noexcept {
+    for (int t0 = 0; t0 < m;) {
+        const int k = (m - t0) < 8 ? (m - t0) : 8;
+        switch (k) {
+            case 1: nr_rows_iq3<TY, 1>(nblocks, nr, out + t0, out_stride, w_base, row_bytes, act_rows + t0, pbase); break;
+            case 2: nr_rows_iq3<TY, 2>(nblocks, nr, out + t0, out_stride, w_base, row_bytes, act_rows + t0, pbase); break;
+            case 3: nr_rows_iq3<TY, 3>(nblocks, nr, out + t0, out_stride, w_base, row_bytes, act_rows + t0, pbase); break;
+            case 4: nr_rows_iq3<TY, 4>(nblocks, nr, out + t0, out_stride, w_base, row_bytes, act_rows + t0, pbase); break;
+            case 5: nr_rows_iq3<TY, 5>(nblocks, nr, out + t0, out_stride, w_base, row_bytes, act_rows + t0, pbase); break;
+            case 6: nr_rows_iq3<TY, 6>(nblocks, nr, out + t0, out_stride, w_base, row_bytes, act_rows + t0, pbase); break;
+            case 7: nr_rows_iq3<TY, 7>(nblocks, nr, out + t0, out_stride, w_base, row_bytes, act_rows + t0, pbase); break;
+            default: nr_rows_iq3<TY, 8>(nblocks, nr, out + t0, out_stride, w_base, row_bytes, act_rows + t0, pbase); break;
+        }
+        t0 += k;
+    }
 }
 
 // ---- IQ4_XS (23, 136 B): 512-bit ZMM nibble LUT + bit3 sign mask + VPDPWSSD ----
@@ -872,6 +1026,20 @@ void cpu_iq8_dot_rows_avx512vnni(int type, int n, int m, float* out, const uint8
         case 22: dot_rows_tiled8<22>(n, m, out, w_row, act_rows); break;
         case 23: dot_rows_tiled8<23>(n, m, out, w_row, act_rows); break;
         default: break;
+    }
+}
+
+void cpu_iq8_dot_nr_rows_avx512vnni(int type, int n, int nr, int m, float* out, int out_stride,
+                                    const uint8_t* w_base, std::size_t row_bytes,
+                                    const void* const* act_rows) noexcept {
+    if (m <= 0 || n <= 0 || nr <= 0 || out_stride < m || (n % QK_K) != 0 || !out || !w_base || !act_rows) return;
+    const int nblocks = n / QK_K;
+    if (type == 21) {
+        dispatch_nr_rows_iq3<21>(nblocks, nr, m, out, out_stride, w_base, row_bytes, act_rows,
+                                 reinterpret_cast<const uint8_t*>(iq3s_planes().t));
+    } else if (type == 18) {
+        dispatch_nr_rows_iq3<18>(nblocks, nr, m, out, out_stride, w_base, row_bytes, act_rows,
+                                 reinterpret_cast<const uint8_t*>(iq3xxs_planes().t));
     }
 }
 
