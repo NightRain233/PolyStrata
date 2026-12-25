@@ -656,6 +656,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   # avoids recompiling the heavy .cu units per binary and lets cuobjdump scan their
   # compiled stack usage once before engine.cpp compiles (STRATA_POLY_TRIM_STACK=1).
   add_library(strata_poly_kernels STATIC src/poly/basinkv.cu src/poly/qwen4.cu src/poly/qwen4_qsa_idx_f16.cu
+                                         src/poly/qwen4_qsa_shared_pfx.cu
                                          src/poly/qwen4_hostkv.cu
                                          src/poly/qwen4_lm_head_sm120.cu src/poly/gpu_topk.cu src/poly/dense_tc.cu
                                          src/poly/dense_q8_requant.cu src/poly/inkling2.cu src/poly/dflash2_poly.cu
@@ -1111,6 +1112,17 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   endif()
   add_test(NAME poly_qsa_idx_f16_test COMMAND poly_qsa_idx_f16_test)
   set_tests_properties(poly_qsa_idx_f16_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  # Opt-in grouped shared-prefix QSA indexer scoring (STRATA_POLY_QSA_SHARED_PFX=1): parity, graph replay, --bench
+  add_executable(poly_qsa_shared_pfx_test src/poly/qsa_shared_pfx_test.cu src/poly/qwen4_qsa_shared_pfx.cu src/poly/qwen4.cu src/poly/kernels.cu)
+  target_include_directories(poly_qsa_shared_pfx_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                              ${_strata_gpu_include_directories})
+  target_link_libraries(poly_qsa_shared_pfx_test PRIVATE ${_strata_poly_upstream_lib} ${_strata_gpu_blas_target}
+                                                         ${_strata_gpu_runtime_target})
+  if(TARGET strata_poly_qwen4_opt)
+    target_link_libraries(poly_qsa_shared_pfx_test PRIVATE strata_poly_qwen4_opt)
+  endif()
+  add_test(NAME poly_qsa_shared_pfx_test COMMAND poly_qsa_shared_pfx_test)
+  set_tests_properties(poly_qsa_shared_pfx_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   # Native strata-poly DFlash2 drafter (dflash2_poly.cu): synthetic causal/non-causal CPU reference parity across
   # BF16/Q8_0/Q4_0, tap-layer bounds validation, graph vs non-graph parity, plus optional real-weight parity & bench.
   add_executable(poly_dflash2_test src/poly/dflash2_poly_test.cu src/poly/dflash2_poly.cu src/poly/kernels.cu src/poly/wide_mmvq.cu)

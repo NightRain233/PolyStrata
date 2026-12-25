@@ -12416,9 +12416,14 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
                 if (!d_rm) {
                     for (int r = 0; r < m; ++r) sub_map.slot[r] = row_map.slot[off + r];
                 }
-                q4_qsa_score_seg(idx_q_ + (size_t) off * iq, layer_slots, sub_map, at + 2 * off,
-                                 score_, max_blocks, max_blocks, top_blocks, idx_heads_, idx_dim_, B.idx_block, m, st_,
-                                 d_rm, off);
+                if (!(m >= 2 && qsa_shared_pfx_enabled() &&
+                      q4_qsa_score_seg_shared_pfx(idx_q_ + (size_t) off * iq, layer_slots, sub_map, at + 2 * off,
+                                                  score_, max_blocks, max_blocks, top_blocks, idx_heads_, idx_dim_,
+                                                  B.idx_block, m, st_, d_rm, off, idx_pool_fp16()))) {
+                    q4_qsa_score_seg(idx_q_ + (size_t) off * iq, layer_slots, sub_map, at + 2 * off,
+                                     score_, max_blocks, max_blocks, top_blocks, idx_heads_, idx_dim_,
+                                     B.idx_block, m, st_, d_rm, off);
+                }
                 q4_qsa_topk_seg(score_, max_blocks, qsa_sel_ids_ + (size_t) off * (size_t) qsa_sel_cap_,
                                 qsa_sel_cap_, qsa_sel_count_ + off, top_blocks, B.idx_block, at + 2 * off, m, st_);
             }

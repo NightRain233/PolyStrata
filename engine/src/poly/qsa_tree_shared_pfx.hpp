@@ -33,6 +33,11 @@ inline std::atomic<int>& qsa_tree_shared_pfx_override() noexcept {
     static std::atomic<int> ov{-1};
     return ov;
 }
+
+inline std::atomic<int>& qsa_shared_pfx_override() noexcept {
+    static std::atomic<int> ov{-1};
+    return ov;
+}
 }  // namespace detail
 
 /// Test override for qsa_tree_shared_pfx_enabled(): -1 = read env, 0 = force off, 1 = force on.
@@ -49,6 +54,24 @@ inline bool qsa_tree_shared_pfx_enabled() noexcept {
     static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_TREE_SHARED_PFX");
     if (env >= 0) return env != 0;
     return metal_detail::metal_tier_defaults_now().qsa_tree_shared_pfx;
+#else
+    return false;
+#endif
+}
+
+/// Test override for qsa_shared_pfx_enabled(): -1 = read env, 0 = force off, 1 = force on.
+inline void set_qsa_shared_pfx_for_test(int v) noexcept {
+    detail::qsa_shared_pfx_override().store(v, std::memory_order_relaxed);
+}
+
+/// Opt-in toggle for CUDA/HIP grouped shared-prefix QSA indexer scoring in concurrent batch decode
+/// (STRATA_POLY_QSA_SHARED_PFX, default OFF / 0).
+inline bool qsa_shared_pfx_enabled() noexcept {
+    const int ov = detail::qsa_shared_pfx_override().load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    static const bool env = parse_qsa_tree_shared_pfx_env(std::getenv("STRATA_POLY_QSA_SHARED_PFX"));
+    return env;
 #else
     return false;
 #endif
