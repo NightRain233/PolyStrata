@@ -1,7 +1,8 @@
-// metal/src/poly/moe_a10.cpp - Apple10 Metal 4 Routed MoE (Q4_K, Q5_K, Q6_K) using
-// descending-m GPU group sort, direct FP16 input read (optional legacy gather rollback),
-// unified Dual-SG COOP_K4 gate+up+SwiGLU->FP16 with 0-TGSM native half4 m==1 path, and
-// wide K_SG=2 COOP_K4 down->FP32 (16/32/64 cols/TG) with m==1 path.
+// metal/src/poly/moe_a10.cpp - Apple10 Metal 4 Routed MoE (Q4_K, Q5_K, Q6_K; opt-in Q3_K,
+// IQ3_XXS, IQ3_S, IQ4_XS via STRATA_METAL_MOE_A10_Q3=1) using descending-m GPU group sort,
+// direct FP16 input read (optional legacy gather rollback), unified Dual-SG COOP_K4
+// gate+up+SwiGLU->FP16 with 0-TGSM native half4 m==1 path, and wide K_SG=2 COOP_K4
+// down->FP32 (16/32/64 cols/TG) with m==1 path.
 #include "moe_a10.hpp"
 #include "dense_a10.hpp"
 #include "hw_topo.hpp"
@@ -27,6 +28,7 @@ constexpr size_t kMidBytes  = 128ULL * 2048ULL * 2ULL;  // 512 KiB (e.g. rr<=256
 
 std::atomic<int> g_override_moe_a10_nogather{-1};
 std::atomic<int> g_override_moe_a10_dn_wide{-1};
+std::atomic<int> g_override_moe_a10_q3{-1};
 
 int normalize_dn_wide(int v) noexcept {
     if (v == 32) return 32;
@@ -34,17 +36,25 @@ int normalize_dn_wide(int v) noexcept {
     return 16;
 }
 
+bool is_moe_a10_q3_type(int type) noexcept {
+    return type == 11 || type == 18 || type == 21 || type == 23;
+}
+
 const char* moe_a10_type_tag(int type) noexcept {
     switch (type) {
     case 12: return "q4_K";
     case 13: return "q5_K";
     case 14: return "q6_K";
+    case 11: return metal_moe_a10_q3_enabled() ? "q3_K" : nullptr;
+    case 18: return metal_moe_a10_q3_enabled() ? "iq3_xxs" : nullptr;
+    case 21: return metal_moe_a10_q3_enabled() ? "iq3_s" : nullptr;
+    case 23: return metal_moe_a10_q3_enabled() ? "iq4_xs" : nullptr;
     default: return nullptr;
     }
 }
 
 bool moe_a10_offset_aligned(int type, uint64_t off) noexcept {
-    return (type == 14) ? ((off & 1ULL) == 0ULL) : ((off & 7ULL) == 0ULL);
+    return metal_detail::moe_a10_offset_aligned(type, off);
 }
 
 bool metal_moe_a10_gu_m2r_enabled() noexcept {
@@ -337,9 +347,10 @@ bool moe_a10_gu_direct_raw(int gu_type, const void* const* table, uint64_t gate_
         gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W};
     const size_t sizes[4] = {0ULL, kernels::kMmvqIdsGroupBytes, x_b, mid_b};
 
+    const bool use_m2r = !is_moe_a10_q3_type(gu_type) && metal_moe_a10_gu_m2r_enabled();
     char kname[48];
     std::snprintf(kname, sizeof kname,
-                  metal_moe_a10_gu_m2r_enabled() ? "poly_a10_moe_gu_direct_m2r_%s" : "poly_a10_moe_gu_direct_%s",
+                  use_m2r ? "poly_a10_moe_gu_direct_m2r_%s" : "poly_a10_moe_gu_direct_%s",
                   tag);
     dispatch(kLibName, moe_a10_source(), kname, a, stream,
              {uint32_t((n_ff_exp + 15) / 16), uint32_t(count), 1u}, 256u,
@@ -418,11 +429,41 @@ bool moe_a10_down_raw(int d_type, const void* const* table, uint64_t down_off,
                                  planar_q6_n8);
 }
 
+bool moe_a10_offset_aligned(int type, uint64_t off) noexcept {
+    switch (type) {
+    case 12:
+    case 13:
+    case 23:
+        return (off & 7ULL) == 0ULL;
+    case 11:
+    case 14:
+    case 18:
+    case 21:
+        return (off & 1ULL) == 0ULL;
+    default:
+        return false;
+    }
+}
+
 }  // namespace metal_detail
 
 bool metal_moe_a10_enabled() noexcept {
     if (!metal_dense_a10_enabled()) return false;
     return moe_a10_ready();
+}
+
+bool metal_moe_a10_q3_enabled() noexcept {
+    if (!metal_moe_a10_enabled()) return false;
+    const int ov = g_override_moe_a10_q3.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool env_on = [] {
+        return metal_detail::parse_optional_bool_env("STRATA_METAL_MOE_A10_Q3") == 1;
+    }();
+    return env_on;
+}
+
+void metal_moe_a10_set_q3_override(int v) noexcept {
+    g_override_moe_a10_q3.store(v, std::memory_order_relaxed);
 }
 
 void warm_moe_a10_pipelines() {
