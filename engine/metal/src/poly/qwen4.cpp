@@ -2792,6 +2792,12 @@ void q4_qsa_attend_nvfp4(const float* q, const uint8_t* k_nvfp4, const uint8_t* 
                                     dim, n_head, n_kv, rows, scale, ring, stream)) {
         return;
     }
+    if (has_cow && rows <= 16 && metal_qsa_a9_cow_fast_enabled() &&
+        q4_qsa_a10_attend_nvfp4_cow_try(q, k_nvfp4, v_nvfp4, pfx, sel_ids, sel_cap, sel_count,
+                                        nullptr, nullptr, out, nullptr, part_buf, part_floats,
+                                        dim, n_head, n_kv, rows, scale, ring, stream)) {
+        return;
+    }
 
     const int n_chunks = (sel_cap + kQsaChunk - 1) / kQsaChunk;
     const size_t acc_floats = size_t(rows) * size_t(n_head) * size_t(n_chunks) * size_t(dim);
@@ -3149,6 +3155,12 @@ bool q4_qsa_attend_nvfp4_gated_try(const float* q, const uint8_t* k_nvfp4, const
         q4_qsa_a10_attend_nvfp4_try(q, k_nvfp4, v_nvfp4, sel_ids, sel_cap, sel_count,
                                     qg, nullptr, out, q8, part_buf, part_floats,
                                     dim, n_head, n_kv, rows, scale, ring, stream)) {
+        return true;
+    }
+    if (has_cow && metal_qsa_a9_cow_fast_enabled() &&
+        q4_qsa_a10_attend_nvfp4_cow_try(q, k_nvfp4, v_nvfp4, pfx, sel_ids, sel_cap, sel_count,
+                                        qg, nullptr, out, q8, part_buf, part_floats,
+                                        dim, n_head, n_kv, rows, scale, ring, stream)) {
         return true;
     }
 

@@ -13420,9 +13420,13 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
                     ? (qsa_sel_count_ + blk_off)
                     : qsa_sel_count_;
                 bool a10_done = false;
-                if ((!nv4 || metal_qsa_a10_nvfp4_seqs_enabled()) &&
+                const bool a10_seqs_try =
+                    (!nv4 || metal_qsa_a10_nvfp4_seqs_enabled()) &&
                     (!ro_step_verify_tree_ || metal_qsa_a10_cow_enabled()) && metal_qsa_a10_fast_enabled() &&
-                    (!any_pfx_kv || metal_qsa_a10_cow_enabled())) {
+                    (!any_pfx_kv || metal_qsa_a10_cow_enabled());
+                const bool a9_cow_seqs_try =
+                    !ro_step_verify_tree_ && (nv4 || q8) && metal_qsa_a9_cow_fast_enabled();
+                if (a10_seqs_try || a9_cow_seqs_try) {
                     if (q_wo) {
                         a10_done = q4_qsa_a10_attend_seqs(q_ + (size_t) blk_off * hq, kv_seqs,
                                                           sel_ids_blk, qsa_sel_cap_, sel_cnt_blk,
