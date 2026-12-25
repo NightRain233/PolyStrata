@@ -27,6 +27,8 @@ constexpr const char* kLibNameAdjoint = "poly_gdn_adjoint";
 constexpr const char* kLibNameAdjointBf16 = "poly_gdn_adjoint_bf16";
 constexpr const char* kLibNameAdjointSeqs = "poly_gdn_adjoint_seqs";
 constexpr const char* kLibNameAdjointSeqsBf16 = "poly_gdn_adjoint_seqs_bf16";
+constexpr const char* kLibNameRoSeqsP8 = "poly_gdn_ro_seqs_p8";
+constexpr const char* kKernelNameRoSeqsP8 = "q4_gdn_state_reg_ro_128_seqs_p8_f4";
 constexpr int kMaxVHeads = 64;
 constexpr size_t kHeadDoneCount = 1024ULL;  // up to 16 seqs * 64 v_heads
 constexpr size_t kHeadDoneBytes = kHeadDoneCount * sizeof(uint32_t);  // 4 KiB
@@ -44,8 +46,10 @@ std::atomic<int> g_override_gdn_a10_tree16_compact{-1};
 std::atomic<int> g_override_gdn_a10_tree_adjoint{-1};
 std::atomic<int> g_override_gdn_a10_seqs_adjoint{-1};
 std::atomic<int> g_override_gdn_state_bf16{-1};
+std::atomic<int> g_override_gdn_ro_seqs_p8{-1};
 std::atomic<uint64_t> g_adjoint_dispatch_count{0};
 std::atomic<uint64_t> g_adjoint_seqs_dispatch_count{0};
+std::atomic<uint64_t> g_ro_seqs_p8_dispatch_count{0};
 
 bool gdn_a10_seqs_flag_on() noexcept {
     const int ov = g_override_gdn_a10_seqs.load(std::memory_order_relaxed);
@@ -172,6 +176,28 @@ struct GdnA10CommitV2Args {
     int32_t pad = 0;
 };
 static_assert(sizeof(GdnA10CommitV2Args) == 48);
+
+static_assert(Q4GdnRoSeqs::kMaxSeqs == 64);
+
+struct GdnRoSeqsP8Args {
+    const float* ro_qkv = nullptr;
+    const float* ro_alpha = nullptr;
+    const float* ro_beta = nullptr;
+    float* out = nullptr;
+    const void* state[Q4GdnRoSeqs::kMaxSeqs]{};
+    int32_t first[Q4GdnRoSeqs::kMaxSeqs]{};
+    int32_t rows[Q4GdnRoSeqs::kMaxSeqs]{};
+    int32_t v_heads = 0;
+    int32_t k_heads = 0;
+    int32_t n_seqs = 0;
+    int32_t pad = 0;
+};
+static_assert(sizeof(GdnRoSeqsP8Args) == 1072);
+static_assert(sizeof(GdnRoSeqsP8Args) < 4096);
+static_assert(offsetof(GdnRoSeqsP8Args, state) == 32);
+static_assert(offsetof(GdnRoSeqsP8Args, first) == 544);
+static_assert(offsetof(GdnRoSeqsP8Args, rows) == 800);
+static_assert(offsetof(GdnRoSeqsP8Args, v_heads) == 1056);
 
 // Lazy, process-lifetime per-head arrival counter buffers (never freed mid-capture).
 // - head_done: 4 KiB unpadded (used when STRATA_METAL_GDN_A10_PAD_HEAD_DONE=0 and by multi-seq RO_SEQS).
@@ -372,6 +398,22 @@ bool gdn_a10_adjoint_seqs_ready(bool state_bf16 = false) noexcept {
         return ok_bf16;
     }
     static const bool ok = compile(false);
+    return ok;
+}
+
+bool gdn_ro_seqs_p8_ready() noexcept {
+    static const bool ok = [] {
+        try {
+            std::string err;
+            const auto& src = metal_detail::gdn_ro_seqs_p8_source();
+            // CRITICAL: fast_math=false (MTL::MathModeSafe) is mandatory; fast_math=true regresses 2.15x on Apple10.
+            auto* p = strata::poly::metal_detail::pipeline(
+                kLibNameRoSeqsP8, src.c_str(), kKernelNameRoSeqsP8, err, /*fast_math=*/false);
+            return p != nullptr && gpu::metal::max_threads(p) >= 128u;
+        } catch (...) {
+            return false;
+        }
+    }();
     return ok;
 }
 
@@ -629,6 +671,106 @@ bool gdn_state_bf16_flag_on() noexcept {
     if (ov >= 0) return ov != 0;
     static const bool env_on = [] {
         return metal_detail::parse_optional_bool_env("STRATA_METAL_GDN_STATE_BF16") == 1;
+    }();
+    return env_on;
+}
+
+const std::string& gdn_ro_seqs_p8_source() {
+    static const std::string src = R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+
+struct GdnRoSeqsP8Args {
+    device const float* ro_qkv;
+    device const float* ro_alpha;
+    device const float* ro_beta;
+    device float* out;
+    device const float* state[64];
+    int first[64];
+    int rows[64];
+    int v_heads;
+    int k_heads;
+    int n_seqs;
+    int pad;
+};
+static_assert(sizeof(GdnRoSeqsP8Args) == 1072, "GdnRoSeqsP8Args size mismatch");
+
+// Apple10 vectorized P=8 (RPSG=4) float4 multi-sequence read-only GDN state kernel (s_dim == 128, FP32 state).
+// Compiled strictly with fast_math=false (MTL::MathModeSafe); fast_math=true regresses 2.15x on Apple10.
+kernel void q4_gdn_state_reg_ro_128_seqs_p8_f4(
+    constant GdnRoSeqsP8Args& a [[buffer(0)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    const int si = int(group.y);
+    if (si >= a.n_seqs) return;
+    const int first = a.first[si];
+    const int m = a.rows[si];
+    if (m <= 0) return;
+
+    const int n_head = a.v_heads;
+    const int k_heads = a.k_heads;
+    const int tg = int(group.x);
+    const int h = tg >> 3;
+    if (h >= n_head) return;
+    const int p = tg & 7;
+    const int hk = h % k_heads;
+    const int j0 = p * 16 + int(sg) * 4;
+
+    device const float* qkv = a.ro_qkv;
+    device const float* decay = a.ro_alpha;
+    device const float* share = a.ro_beta;
+    device const float* s = a.state[si];
+    device float* out = a.out;
+
+    const ulong keys = 128ul * ulong(k_heads);
+    const ulong d_inner = 128ul * ulong(n_head);
+    const ulong row_n = 2ul * keys + d_inner;
+
+    float4 c[4];
+#pragma clang loop unroll(full)
+    for (int r = 0; r < 4; ++r) {
+        const ulong mine = (ulong(h) * 128ul + ulong(j0 + r)) * 128ul;
+        c[r] = reinterpret_cast<device const float4*>(s + mine)[lane];
+    }
+
+    const ulong q_off = ulong(hk) * 128ul + ulong(lane) * 4ul;
+    const ulong k_off = keys + ulong(hk) * 128ul + ulong(lane) * 4ul;
+    const ulong v_off = 2ul * keys + ulong(h) * 128ul + ulong(j0);
+    const ulong out_h_j0 = ulong(h) * 128ul + ulong(j0);
+
+    for (int t = 0; t < m; ++t) {
+        const int row = first + t;
+        device const float* x = qkv + ulong(row) * row_n;
+        const float4 q4 = *reinterpret_cast<device const float4*>(x + q_off);
+        const float4 k4 = *reinterpret_cast<device const float4*>(x + k_off);
+        const float4 v4 = *reinterpret_cast<device const float4*>(x + v_off);
+        const float dc = decay[ulong(row) * ulong(n_head) + ulong(h)];
+        const float sh = share[ulong(row) * ulong(n_head) + ulong(h)];
+
+        float out_r[4];
+#pragma clang loop unroll(full)
+        for (int r = 0; r < 4; ++r) {
+            const float sk = simd_sum(dot(c[r], k4)) * dc;
+            const float dl = (v4[r] - sk) * sh;
+            c[r] = fma(float4(dc), c[r], k4 * dl);
+            out_r[r] = simd_sum(dot(c[r], q4));
+        }
+        if (lane == 0u) {
+            *reinterpret_cast<device float4*>(out + ulong(row) * d_inner + out_h_j0) =
+                float4(out_r[0], out_r[1], out_r[2], out_r[3]);
+        }
+    }
+}
+)MSL";
+    return src;
+}
+
+bool gdn_ro_seqs_p8_flag_on() noexcept {
+    const int ov = g_override_gdn_ro_seqs_p8.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool env_on = [] {
+        return metal_detail::parse_optional_bool_env("STRATA_METAL_GDN_RO_SEQS_P8") == 1;
     }();
     return env_on;
 }
@@ -1600,6 +1742,45 @@ uint64_t gdn_a10_adjoint_seqs_dispatch_count_for_test() noexcept {
     return g_adjoint_seqs_dispatch_count.load(std::memory_order_relaxed);
 }
 
+bool gdn_ro_seqs_p8_dispatch(const float* ro_qkv, const float* ro_alpha, const float* ro_beta,
+                             const void* const* states, const int* first, const int* rows,
+                             float* out, int s_dim, int v_heads, int k_heads, int n_seqs,
+                             void* stream, const gpu::metal::Resources& res) {
+    if (s_dim != 128 || v_heads <= 0 || k_heads <= 0 || n_seqs < 1 || n_seqs > Q4GdnRoSeqs::kMaxSeqs) {
+        return false;
+    }
+    if (!ro_qkv || !ro_alpha || !ro_beta || !states || !first || !rows || !out) return false;
+    if (!is_aligned16(ro_qkv) || !is_aligned16(out)) return false;
+
+    GdnRoSeqsP8Args a{};
+    a.ro_qkv = ro_qkv;
+    a.ro_alpha = ro_alpha;
+    a.ro_beta = ro_beta;
+    a.out = out;
+    a.v_heads = v_heads;
+    a.k_heads = k_heads;
+    a.n_seqs = n_seqs;
+    for (int si = 0; si < n_seqs; ++si) {
+        if (!states[si] || !is_aligned16(states[si]) || first[si] < 0 || rows[si] < 1) {
+            return false;
+        }
+        a.state[si] = states[si];
+        a.first[si] = first[si];
+        a.rows[si] = rows[si];
+    }
+    if (!gdn_ro_seqs_p8_ready()) return false;
+    g_ro_seqs_p8_dispatch_count.fetch_add(1ULL, std::memory_order_relaxed);
+    // CRITICAL: fast_math=false (MTL::MathModeSafe) is mandatory; fast_math=true regresses 2.15x on Apple10.
+    dispatch(kLibNameRoSeqsP8, gdn_ro_seqs_p8_source(), kKernelNameRoSeqsP8, a, stream,
+             {uint32_t(v_heads * 8), uint32_t(n_seqs), 1u}, 128u, res,
+             /*threadgroup_bytes=*/0u, /*fast_math=*/false);
+    return true;
+}
+
+uint64_t gdn_ro_seqs_p8_dispatch_count_for_test() noexcept {
+    return g_ro_seqs_p8_dispatch_count.load(std::memory_order_relaxed);
+}
+
 uint32_t* gdn_a10_ensure_head_done_for_test(size_t need_count, void* stream) {
     return gdn_a10_scratch().ensure_for(need_count, stream);
 }
@@ -1723,6 +1904,17 @@ void metal_gdn_a10_set_seqs_adjoint_override(int v) noexcept {
     g_override_gdn_a10_seqs_adjoint.store(v, std::memory_order_relaxed);
 }
 
+bool metal_gdn_ro_seqs_p8_enabled() noexcept {
+    if (!metal_detail::gdn_ro_seqs_p8_flag_on()) return false;
+    if (!gpu::metal::optimize()) return false;
+    if (!metal_detail::hw_topo().is_apple10) return false;
+    return gdn_ro_seqs_p8_ready();
+}
+
+void metal_gdn_ro_seqs_p8_set_override(int v) noexcept {
+    g_override_gdn_ro_seqs_p8.store(v, std::memory_order_relaxed);
+}
+
 void warm_gdn_a10_pipelines() {
     const bool warm_bf16 = metal_gdn_state_bf16_enabled();
     if (metal_gdn_a10_enabled()) {
@@ -1819,6 +2011,9 @@ void warm_gdn_a10_pipelines() {
         }();
         (void) warmed_commit_v2;
         if (warm_bf16) (void) gdn_commit_v2_ready(true);
+    }
+    if (metal_gdn_ro_seqs_p8_enabled()) {
+        (void) gdn_ro_seqs_p8_ready();
     }
 }
 

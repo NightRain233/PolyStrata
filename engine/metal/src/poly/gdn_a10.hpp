@@ -8,6 +8,10 @@
 #include <cstdint>
 #include <string>
 
+namespace strata::gpu::metal {
+struct Resources;
+}  // namespace strata::gpu::metal
+
 namespace strata::poly {
 
 struct PolyCommitPath;
@@ -79,8 +83,17 @@ bool metal_gdn_a10_seqs_adjoint_enabled(bool state_bf16 = false) noexcept;
 /// Test-only runtime override for STRATA_METAL_GDN_A10_SEQS_ADJOINT (-1 = env default, 0 = off, 1 = on).
 void metal_gdn_a10_set_seqs_adjoint_override(int v) noexcept;
 
-/// Compile all gdn_a10 pipelines (and multi-seq / commit_v2 / adjoint_seqs pipelines when enabled) and pre-allocate
-/// head_done scratch once when gdn_a10 is enabled. Zero-cost immediate return when disabled
+/// Opt-in gate for Apple10 vectorized P=8 float4 strict (fast_math=false) multi-sequence read-only GDN state
+/// kernel q4_gdn_state_reg_ro_128_seqs_p8_f4 (STRATA_METAL_GDN_RO_SEQS_P8, default OFF / 0).
+/// Active ONLY when gpu::metal::optimize() && hw_topo().is_apple10 && flag == 1 && pipeline compiled cleanly.
+/// Compiles 0 pipelines and allocates 0 bytes when disabled or on non-Apple10.
+bool metal_gdn_ro_seqs_p8_enabled() noexcept;
+
+/// Test-only runtime override for STRATA_METAL_GDN_RO_SEQS_P8 (-1 = env default, 0 = off, 1 = on).
+void metal_gdn_ro_seqs_p8_set_override(int v) noexcept;
+
+/// Compile all gdn_a10 pipelines (and multi-seq / commit_v2 / adjoint_seqs / ro_seqs_p8 pipelines when enabled)
+/// and pre-allocate head_done scratch once when gdn_a10 is enabled. Zero-cost immediate return when disabled
 /// or on non-Apple10. Safe before ICB capture.
 void warm_gdn_a10_pipelines();
 
@@ -305,6 +318,24 @@ bool gdn_a10_seqs_adjoint_flag_on() noexcept;
 
 /// Pure flag helper for STRATA_METAL_GDN_STATE_BF16 (respects test override, independent of hw_topo).
 bool gdn_state_bf16_flag_on() noexcept;
+
+/// MSL source for opt-in Apple10 vectorized P=8 float4 strict (fast_math=false) multi-sequence RO GDN kernel
+/// (dedicated library poly_gdn_ro_seqs_p8, kernel q4_gdn_state_reg_ro_128_seqs_p8_f4).
+const std::string& gdn_ro_seqs_p8_source();
+
+/// Pure flag helper for STRATA_METAL_GDN_RO_SEQS_P8 (respects test override, independent of hw_topo).
+bool gdn_ro_seqs_p8_flag_on() noexcept;
+
+/// Dispatch q4_gdn_state_reg_ro_128_seqs_p8_f4 (FP32 state, s_dim == 128, n_seqs in 1..64, fast_math=false)
+/// using the caller's exact Metal Resources for identical ICB residency and dependency tracking.
+/// Returns false with 0 GPU side effects if any pointer is null/misaligned, shape invalid, or pipeline unavailable.
+bool gdn_ro_seqs_p8_dispatch(const float* ro_qkv, const float* ro_alpha, const float* ro_beta,
+                             const void* const* states, const int* first, const int* rows,
+                             float* out, int s_dim, int v_heads, int k_heads, int n_seqs,
+                             void* stream, const gpu::metal::Resources& res);
+
+/// Test-only counter incremented once per validated gdn_ro_seqs_p8_dispatch launch.
+uint64_t gdn_ro_seqs_p8_dispatch_count_for_test() noexcept;
 
 /// Direct raw launcher for the winning 2-dispatch adjoint Tree16/linear GDN champion
 /// (poly_a10_gdn_conv_l2_gates_ro_tree16_tgsm + poly_a10_gdn_adjoint_s2_v2_p16[_bf16], fast_math=true).

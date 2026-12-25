@@ -5829,6 +5829,12 @@ void q4_gdn_decode_fused_seqs_ro(const float* qkv_gate, const float* beta_alpha,
             run_bf16("q4_gdn_state_reg_ro_128_seqs_kernel_bf16", a, stream,
                      {uint32_t(v_heads * (s_dim / 4)), uint32_t(n_seqs), 1u}, 128u,
                      {r2, cnt, true, nullptr, m2, s2});
+        } else if (s_dim == 128 && metal_gdn_ro_seqs_p8_enabled() &&
+                   metal_detail::gdn_ro_seqs_p8_dispatch(
+                       ro_qkv, ro_alpha, ro_beta, a.state, a.first, a.rows, out,
+                       s_dim, v_heads, k_heads, n_seqs, stream,
+                       {r2, cnt, true, nullptr, m2, s2})) {
+            // Opt-in Apple10 vectorized P=8 float4 strict (fast_math=false) kernel dispatched.
         } else {
             run("q4_gdn_state_reg_ro_128_seqs_kernel", a, stream,
                 {uint32_t(v_heads * (s_dim / 4)), uint32_t(n_seqs), 1u}, 128u,
@@ -6645,6 +6651,12 @@ void q4_gdn_decode_fused_ro_seqs(const float* qkv_gate, const float* beta_alpha,
             run_bf16("q4_gdn_state_reg_ro_128_seqs_kernel_bf16", a, stream,
                      {uint32_t(v_heads * (s_dim / 4)), uint32_t(segs.n), 1u}, 128u,
                      {r2, nr, true, nullptr, m2, s2});
+        } else if (s_dim == 128 && metal_gdn_ro_seqs_p8_enabled() &&
+                   metal_detail::gdn_ro_seqs_p8_dispatch(
+                       ro_qkv, ro_alpha, ro_beta, a.state, a.first, a.rows, out,
+                       s_dim, v_heads, k_heads, segs.n, stream,
+                       {r2, nr, true, nullptr, m2, s2})) {
+            // Opt-in Apple10 vectorized P=8 float4 strict (fast_math=false) kernel dispatched.
         } else {
             run("q4_gdn_state_reg_ro_128_seqs_kernel", a, stream,
                 {uint32_t(v_heads * (s_dim / 4)), uint32_t(segs.n), 1u}, 128u,
