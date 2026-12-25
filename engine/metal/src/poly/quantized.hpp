@@ -326,8 +326,16 @@ void metal_persistent_wcache_rollback_alloc(void* stream, const void* w, int typ
 DqCacheStats metal_dense_i8_wcache_stats();
 void metal_dense_i8_wcache_reset_stats() noexcept;
 void prewarm_gdn_mpp();
+void prewarm_gdn_wy_m3();
 void prewarm_qsa_mpp();
 void prewarm_gr_mpp();
+/// Opt-in pure Metal 3 (MSL 3.1) chunkwise WY GDN prefill (STRATA_METAL_GDN_WY_M3=1, default OFF).
+bool metal_gdn_wy_m3_enabled() noexcept;
+/// Test hook: mode -1 = env/default, 0 = off, 1 = on for STRATA_METAL_GDN_WY_M3.
+void set_metal_gdn_wy_m3_for_test(int mode) noexcept;
+/// MSL 3.1 source for gdn_wy_m3.metal (FP32 state and BF16 state variants), for runtime dispatch and compile gates.
+const std::string& gdn_wy_m3_source();
+const std::string& gdn_wy_m3_bf16_source();
 /// Fused residual add (optional) + RMS norm + FP16 output (for Metal prefill paths); falls back when unoptimized.
 /// When y_half is non-null, requires y != nullptr and (n % 4) == 0 so fused and fallback paths share one contract.
 void add_rms_norm_half(float* x, const float* add, const float* w, float* y, void* y_half,

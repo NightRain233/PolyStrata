@@ -1,7 +1,13 @@
+#include <Foundation/Foundation.hpp>
+#include <Metal/Metal.hpp>
+
 #include "test_utils.hpp"
 #include "qwen4_kernels.hpp"
 #include "strata/gpu/metal.hpp"
 #include "strata/poly/kernels.hpp"
+#include "../src/poly/hw_topo.hpp"
+#include "../src/poly/quantized.hpp"
+#include "../src/poly/gdn_mpp_v2.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -10,7 +16,43 @@
 #include <limits>
 #include <string>
 namespace p=strata::poly;
+namespace md=strata::poly::metal_detail;
 namespace {
+struct ScopedGdnWyM3 {
+    explicit ScopedGdnWyM3(int mode) { md::set_metal_gdn_wy_m3_for_test(mode); }
+    ~ScopedGdnWyM3() { md::set_metal_gdn_wy_m3_for_test(-1); }
+    ScopedGdnWyM3(const ScopedGdnWyM3&) = delete;
+    ScopedGdnWyM3& operator=(const ScopedGdnWyM3&) = delete;
+};
+struct ScopedHwTopo {
+    explicit ScopedHwTopo(const md::MetalHwTopo& topo) { md::set_hw_topo_override_for_test(&topo); }
+    ~ScopedHwTopo() { md::set_hw_topo_override_for_test(nullptr); }
+    ScopedHwTopo(const ScopedHwTopo&) = delete;
+    ScopedHwTopo& operator=(const ScopedHwTopo&) = delete;
+};
+uint16_t f32_to_bf16_rtne(float v) {
+    uint32_t u = 0;
+    std::memcpy(&u, &v, 4);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return uint16_t(0x7FC0u);
+    u += 0x7FFFu + ((u >> 16u) & 1u);
+    return uint16_t(u >> 16u);
+}
+float bf16_to_f32(uint16_t b) {
+    const uint32_t u = uint32_t(b) << 16u;
+    float f = 0.0f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+std::vector<uint16_t> pack_bf16(const std::vector<float>& v) {
+    std::vector<uint16_t> out(v.size());
+    for (size_t i = 0; i < v.size(); ++i) out[i] = f32_to_bf16_rtne(v[i]);
+    return out;
+}
+std::vector<float> unpack_bf16(const std::vector<uint16_t>& b) {
+    std::vector<float> out(b.size());
+    for (size_t i = 0; i < b.size(); ++i) out[i] = bf16_to_f32(b[i]);
+    return out;
+}
 struct ScopedEnv {
     const char* name;
     bool had = false;
@@ -162,6 +204,140 @@ void cpu_conv4_gdn_sigmoid_ref(
         }
     }
     for (size_t i = 0; i < state.size(); ++i) state[i] = float(st[i]);
+}
+void cpu_gdn_ref(
+    const std::vector<float>& qkv_in, const std::vector<float>& alpha, const std::vector<float>& beta, int ab_stride,
+    const std::vector<float>& dt, const std::vector<float>& decay, std::vector<float>& state,
+    const std::vector<float>& z, int z_stride, const std::vector<float>& norm,
+    std::vector<float>& out, int dim, int heads, int keys, int rows, float eps, bool sigmoid_gate) {
+    const int conv_dim = (2 * keys + heads) * dim;
+    const int d_inner = heads * dim;
+    const int eff_z = (z_stride > 0) ? z_stride : d_inner;
+    const int eff_ab = (ab_stride > 0) ? ab_stride : heads;
+    out.assign(size_t(rows) * size_t(d_inner), 0.0f);
+    std::vector<double> qkv(size_t(conv_dim), 0.0);
+    std::vector<double> st(state.begin(), state.end());
+    for (int r = 0; r < rows; ++r) {
+        const float* x = qkv_in.data() + size_t(r) * size_t(conv_dim);
+        for (int c = 0; c < conv_dim; ++c) qkv[size_t(c)] = double(x[c]);
+        for (int hk = 0; hk < keys; ++hk) {
+            double qs = 0.0, ks = 0.0;
+            for (int i = 0; i < dim; ++i) {
+                const double qv = qkv[size_t(hk * dim + i)];
+                const double kv = qkv[size_t((keys + hk) * dim + i)];
+                qs += qv * qv;
+                ks += kv * kv;
+            }
+            const double qi = 1.0 / (std::sqrt(qs + double(eps)) * std::sqrt(double(dim)));
+            const double ki = 1.0 / std::sqrt(ks + double(eps));
+            for (int i = 0; i < dim; ++i) {
+                qkv[size_t(hk * dim + i)] *= qi;
+                qkv[size_t((keys + hk) * dim + i)] *= ki;
+            }
+        }
+        for (int h = 0; h < heads; ++h) {
+            const int hk = h % keys;
+            const double g_in = double(alpha[size_t(r) * size_t(eff_ab) + size_t(h)]) + double(dt[size_t(h)]);
+            const double sp = (g_in > 20.0) ? g_in : std::log1p(std::exp(g_in));
+            const double g_dec = std::exp(sp * double(decay[size_t(h)]));
+            const double b_val = 1.0 / (1.0 + std::exp(-double(beta[size_t(r) * size_t(eff_ab) + size_t(h)])));
+            double o_row[256];
+            double ss = 0.0;
+            for (int j = 0; j < dim; ++j) {
+                double* col = st.data() + size_t(h * dim + j) * size_t(dim);
+                double sk = 0.0;
+                for (int i = 0; i < dim; ++i) sk += col[i] * g_dec * qkv[size_t((keys + hk) * dim + i)];
+                const double d = (qkv[size_t((2 * keys + h) * dim + j)] - sk) * b_val;
+                double o = 0.0;
+                for (int i = 0; i < dim; ++i) {
+                    col[i] = col[i] * g_dec + qkv[size_t((keys + hk) * dim + i)] * d;
+                    o += col[i] * qkv[size_t(hk * dim + i)];
+                }
+                o_row[j] = o;
+                ss += o * o;
+            }
+            const double inv = 1.0 / std::sqrt(ss / double(dim) + double(eps));
+            for (int j = 0; j < dim; ++j) {
+                const double zv = double(z[size_t(r) * size_t(eff_z) + size_t(h * dim + j)]);
+                const double gate = sigmoid_gate ? (1.0 / (1.0 + std::exp(-zv))) : (zv / (1.0 + std::exp(-zv)));
+                out[size_t(r) * size_t(d_inner) + size_t(h * dim + j)] = float(o_row[j] * inv * double(norm[size_t(j)]) * gate);
+            }
+        }
+    }
+    for (size_t i = 0; i < state.size(); ++i) state[i] = float(st[i]);
+}
+int test_gdn_wy_m3_msl31_compile_gate() {
+    int bad = 0;
+    MTL::Device* dev = g::metal::device();
+    if (!dev) {
+        std::printf("FAIL: gdn_wy_m3 MSL 3.1 compile gate: no Metal device\n");
+        return 1;
+    }
+    struct KernelSpec {
+        const char* name;
+        uint32_t min_threads;
+    };
+    NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
+    auto check_src = [&](const std::string& src, const char* tag, const std::vector<KernelSpec>& specs) {
+        if (src.empty()) {
+            std::printf("FAIL: gdn_wy_m3 MSL 3.1 (%s): empty source\n", tag);
+            ++bad;
+            return;
+        }
+        MTL::CompileOptions* co = MTL::CompileOptions::alloc()->init();
+        co->setLanguageVersion(MTL::LanguageVersion3_1);
+        co->setMathMode(MTL::MathModeSafe);
+        NS::Error* err = nullptr;
+        MTL::Library* lib = dev->newLibrary(NS::String::string(src.c_str(), NS::UTF8StringEncoding), co, &err);
+        co->release();
+        if (!lib) {
+            std::printf("FAIL: gdn_wy_m3 MSL 3.1 (%s) compile failed: %s\n",
+                        tag, err ? err->localizedDescription()->utf8String() : "unknown error");
+            ++bad;
+            return;
+        }
+        for (const KernelSpec& spec : specs) {
+            MTL::Function* fn = lib->newFunction(NS::String::string(spec.name, NS::UTF8StringEncoding));
+            if (!fn) {
+                std::printf("FAIL: gdn_wy_m3 MSL 3.1 (%s) missing function %s\n", tag, spec.name);
+                ++bad;
+                continue;
+            }
+            MTL::ComputePipelineState* pso = dev->newComputePipelineState(fn, &err);
+            fn->release();
+            if (!pso) {
+                std::printf("FAIL: gdn_wy_m3 MSL 3.1 (%s) PSO failed for %s: %s\n",
+                            tag, spec.name, err ? err->localizedDescription()->utf8String() : "unknown error");
+                ++bad;
+                continue;
+            }
+            const uint32_t max_th = static_cast<uint32_t>(pso->maxTotalThreadsPerThreadgroup());
+            if (max_th < spec.min_threads) {
+                std::printf("FAIL: gdn_wy_m3 MSL 3.1 (%s) %s maxTotalThreadsPerThreadgroup=%u < %u\n",
+                            tag, spec.name, max_th, spec.min_threads);
+                ++bad;
+            }
+            pso->release();
+        }
+        lib->release();
+    };
+    check_src(md::gdn_wy_m3_source(), "F32", {
+        {"poly_gdn_wy_m3_norm_pack", 256u},
+        {"poly_gdn_wy_m3_conv4_norm_pack", 32u},
+        {"poly_gdn_wy_m3_conv4_state_update", 256u},
+        {"poly_gdn_wy_m3_gram", 128u},
+        {"poly_gdn_wy_m3_prepare", 128u},
+        {"poly_gdn_wy_m3_state_scan", 256u},
+        {"poly_gdn_wy_m3_out_fused", 128u},
+    });
+    check_src(md::gdn_wy_m3_bf16_source(), "BF16", {
+        {"poly_gdn_wy_m3_state_scan_bf16", 256u},
+    });
+    pool->release();
+    if (bad == 0) {
+        std::printf("gdn_wy_m3 MSL 3.1 compile gate: PASS (8/8 PSOs under LanguageVersion3_1 + MathModeSafe, maxThreads verified)\n");
+    }
+    return bad;
 }
 }
 int main(){
@@ -411,6 +587,7 @@ int main(){
     }
     // Fused Metal 4 MPP conv4 + SiLU + Q/K L2-norm + WY GDN prefill parity, rollback, and Qwen4 microbenchmark.
     {
+        ScopedGdnWyM3 disable_m3_for_mpp(0);
         const bool prev_opt = g::metal::optimize();
         g::metal::set_optimize(true);
         const char* orig_env = std::getenv("STRATA_METAL_GDN_MPP");
@@ -782,6 +959,546 @@ int main(){
                 std::printf("gdn_conv4_step_sigmoid_strided_try: Metal 4 GDN MPP unavailable on this OS/GPU, skipping MPP tests\n");
             }
         }
+        g::metal::set_optimize(prev_opt);
+    }
+    // Pure Metal 3 (MSL 3.1) simdgroup_half8x8 chunkwise WY GDN prefill: compile gate, default-OFF & zero-VRAM,
+    // FP64 parity (conv4 fused + post-conv SiLU + BF16 state), multi-slice boundary (rows=1025), and microbench.
+    {
+        const bool prev_opt = g::metal::optimize();
+        g::metal::set_optimize(true);
+
+        // 1. Strict MSL 3.1 + MathModeSafe compile gate for all 8 kernel PSOs (F32 + BF16).
+        bad += test_gdn_wy_m3_msl31_compile_gate();
+
+        // 2. Default-OFF, zero-persistent-VRAM (via production dq_cache_free on simulated 32 GiB tier),
+        //    and stream-capture non-pinning checks.
+        {
+            const char* m3_env = std::getenv("STRATA_METAL_GDN_WY_M3");
+            if (!m3_env || !*m3_env) {
+                if (md::metal_gdn_wy_m3_enabled()) {
+                    std::printf("FAIL: metal_gdn_wy_m3_enabled() must be false by default\n");
+                    ++bad;
+                }
+            }
+            {
+                ScopedGdnWyM3 off_guard(0);
+                if (md::metal_gdn_wy_m3_enabled()) {
+                    std::printf("FAIL: set_metal_gdn_wy_m3_for_test(0) did not disable gdn_wy_m3\n");
+                    ++bad;
+                }
+            }
+            md::dq_store_release_uncaptured(stream);
+            const size_t mpp_store_before = md::gdn_mpp_store_allocated_bytes();
+            {
+                ScopedEnv mpp_off("STRATA_METAL_GDN_MPP");
+                mpp_off.set("0");
+                ScopedGdnWyM3 on_guard(1);
+                md::MetalHwTopo topo32 = md::hw_topo();
+                topo32.is_apple10 = false;
+                topo32.host_ram_bytes = uint64_t(32) << 30;
+                ScopedHwTopo topo_guard(topo32);
+                const bool rel_forced_off = (md::parse_optional_bool_str(std::getenv("STRATA_METAL_DQ_STORE_RELEASE")) == 0);
+                if (!rel_forced_off && !md::dq_store_release_on_end_read_enabled()) {
+                    std::printf("FAIL: dq_store_release_on_end_read_enabled() must be true when gdn_wy_m3 is enabled (even on 32 GiB tier)\n");
+                    ++bad;
+                }
+
+                const int dim = 128, heads = 4, keys = 2, rows = 64;
+                const int conv_dim = (2 * keys + heads) * dim, d_inner = heads * dim;
+                const int stride = conv_dim + d_inner + 2 * heads;
+                auto pack = values(size_t(rows) * size_t(stride), 0.7f);
+                auto cw = values(size_t(conv_dim) * 4, 0.3f);
+                auto cs = values(size_t(conv_dim) * 3, 0.2f);
+                auto dt = values(size_t(heads), 0.1f);
+                std::vector<float> dec = {-0.05f, -0.25f, -0.55f, -1.20f};
+                auto st = values(size_t(heads) * size_t(dim) * size_t(dim), 0.04f);
+                auto norm = values(size_t(dim), 0.1f);
+                for (auto& v : norm) v += 1.0f;
+                Buffer dpack(pack), dcw(cw), dcs(cs), ddt(dt), ddec(dec), dst(st), dnorm(norm);
+                Buffer dout(size_t(rows) * size_t(d_inner) * 4);
+                const bool ran = p::gdn_conv4_step_sigmoid_strided_try(
+                    dpack.as(), stride, dcs.as(), dcw.as(),
+                    dpack.as() + conv_dim + d_inner + heads, dpack.as() + conv_dim + d_inner, stride,
+                    ddt.as(), ddec.as(), dst.as(), dpack.as() + conv_dim, stride, dnorm.as(),
+                    dout.as(), nullptr, dim, heads, keys, rows, 1e-5f, stream);
+                ck(g::stream_synchronize(stream));
+                if (!ran) {
+                    std::printf("FAIL: gdn_wy_m3 fused conv4 returned false when enabled\n");
+                    ++bad;
+                }
+                const size_t mpp_store_after = md::gdn_mpp_store_allocated_bytes();
+                const size_t dq_cap_during = md::dq_store_cap_bytes();
+                p::dq_cache_free(stream);
+                const size_t dq_cap_after = md::dq_store_cap_bytes();
+                if (mpp_store_after != mpp_store_before) {
+                    std::printf("FAIL: gdn_wy_m3 increased GdnMppStore bytes (%zu -> %zu)\n",
+                                mpp_store_before, mpp_store_after);
+                    ++bad;
+                }
+                if (dq_cap_during == 0 || (!rel_forced_off && dq_cap_after != 0)) {
+                    std::printf("FAIL: gdn_wy_m3 DqStore lease/dq_cache_free check failed (during=%zu, after=%zu)\n",
+                                dq_cap_during, dq_cap_after);
+                    ++bad;
+                }
+                if (ran && mpp_store_after == mpp_store_before && dq_cap_during > 0 && (rel_forced_off || dq_cap_after == 0)) {
+                    std::printf("gdn_wy_m3 default-OFF & zero-persistent-VRAM check: PASS (GdnMppStore +%zu B, DqStore %zu -> %zu B via dq_cache_free on 32 GiB tier)\n",
+                                mpp_store_after - mpp_store_before, dq_cap_during, dq_cap_after);
+                }
+
+                // Stream-capture non-pinning check: during graph capture, gdn_wy_m3 must decline (return false
+                // on conv4_try, fall back to legacy on gdn_step_strided) and never touch/pin DqStore.
+                md::dq_store_release_uncaptured(stream);
+                Buffer dqkv_cap(size_t(rows) * size_t(conv_dim) * 4);
+                Buffer dpack_cap(pack), dcs_cap(cs), dst_cap(st), dout_cap(size_t(rows) * size_t(d_inner) * 4);
+                ck(g::memset_async(dqkv_cap.ptr, 0, size_t(rows) * size_t(conv_dim) * 4, stream));
+                ck(g::stream_synchronize(stream));
+                ck(g::begin_capture(stream));
+                if (!g::stream_capturing(stream)) {
+                    std::printf("FAIL: gdn_wy_m3 capture test: stream_capturing(stream) is false after begin_capture\n");
+                    ++bad;
+                }
+                const bool cap_conv4 = p::gdn_conv4_step_sigmoid_strided_try(
+                    dpack_cap.as(), stride, dcs_cap.as(), dcw.as(),
+                    dpack_cap.as() + conv_dim + d_inner + heads, dpack_cap.as() + conv_dim + d_inner, stride,
+                    ddt.as(), ddec.as(), dst_cap.as(), dpack_cap.as() + conv_dim, stride, dnorm.as(),
+                    dout_cap.as(), nullptr, dim, heads, keys, rows, 1e-5f, stream);
+                p::gdn_step_strided(
+                    dqkv_cap.as(), dpack_cap.as() + conv_dim + d_inner + heads,
+                    dpack_cap.as() + conv_dim + d_inner, stride,
+                    ddt.as(), ddec.as(), dst_cap.as(), dpack_cap.as() + conv_dim, stride, dnorm.as(),
+                    dout_cap.as(), nullptr, dim, heads, keys, rows, 1e-5f, stream);
+                g::Graph cap_graph = nullptr;
+                ck(g::end_capture(stream, &cap_graph));
+                if (cap_graph) ck(g::graph_destroy(cap_graph));
+                const size_t dq_cap_after_capture = md::dq_store_cap_bytes();
+                if (cap_conv4) {
+                    std::printf("FAIL: gdn_wy_m3 conv4_try unexpectedly returned true during stream capture\n");
+                    ++bad;
+                }
+                if (dq_cap_after_capture != 0) {
+                    std::printf("FAIL: gdn_wy_m3 touched DqStore during stream capture (cap=%zu B)\n",
+                                dq_cap_after_capture);
+                    ++bad;
+                }
+                // Confirm DqStore remains unpinned: uncaptured gdn_wy_m3 acquires it and dq_cache_free frees back to 0 B.
+                const bool post_cap_ran = p::gdn_conv4_step_sigmoid_strided_try(
+                    dpack.as(), stride, dcs.as(), dcw.as(),
+                    dpack.as() + conv_dim + d_inner + heads, dpack.as() + conv_dim + d_inner, stride,
+                    ddt.as(), ddec.as(), dst.as(), dpack.as() + conv_dim, stride, dnorm.as(),
+                    dout.as(), nullptr, dim, heads, keys, rows, 1e-5f, stream);
+                ck(g::stream_synchronize(stream));
+                const size_t dq_cap_post = md::dq_store_cap_bytes();
+                p::dq_cache_free(stream);
+                if (rel_forced_off) md::dq_store_release_uncaptured(stream);
+                const size_t dq_cap_post_free = md::dq_store_cap_bytes();
+                if (!post_cap_ran || dq_cap_post == 0 || dq_cap_post_free != 0) {
+                    std::printf("FAIL: gdn_wy_m3 post-capture DqStore unpinned release failed (ran=%d during=%zu after=%zu)\n",
+                                int(post_cap_ran), dq_cap_post, dq_cap_post_free);
+                    ++bad;
+                } else if (!cap_conv4 && dq_cap_after_capture == 0) {
+                    std::printf("gdn_wy_m3 stream-capture non-pinning check: PASS (conv4_try=false, capture DqStore=0 B, post-capture %zu -> 0 B)\n",
+                                dq_cap_post);
+                }
+            }
+        }
+
+        // 3. CPU FP64 ground-truth parity across keys={2,4}, heads=4, rows={64,65,81,97,113,130}:
+        //    - fused gdn_conv4_step_sigmoid_strided_try (FP32 & FP16 out, FP32 state)
+        //    - post-conv gdn_step_strided (SiLU gate, FP32 & FP16 out, FP32 state)
+        //    - BF16 state: metal_gdn_conv4_step_sigmoid_strided_bf16_try & metal_gdn_step_sigmoid_strided_bf16
+        {
+            ScopedEnv mpp_off("STRATA_METAL_GDN_MPP");
+            mpp_off.set("0");
+            ScopedGdnWyM3 on_guard(1);
+
+            for (int keys : {2, 4}) {
+                const int dim = 128, heads = 4;
+                const int conv_dim = (2 * keys + heads) * dim;
+                const int d_inner = heads * dim;
+                const int stride = conv_dim + d_inner + 2 * heads;
+                const size_t st_n = size_t(heads) * size_t(dim) * size_t(dim);
+
+                for (int rows : {64, 65, 81, 97, 113, 130}) {
+                    const size_t out_n = size_t(rows) * size_t(d_inner);
+                    const size_t qkv_n = size_t(rows) * size_t(conv_dim);
+                    auto packed = values(size_t(rows) * size_t(stride), 0.7f);
+                    auto cw = values(size_t(conv_dim) * 4, 0.3f);
+                    auto cs0 = values(size_t(conv_dim) * 3, 0.25f);
+                    auto dt = values(size_t(heads), 0.1f);
+                    std::vector<float> dec = {-0.01f, -0.15f, -0.45f, -1.50f};
+                    auto st0 = values(st_n, 0.04f);
+                    auto st0_bf = pack_bf16(st0);
+                    auto st0_bf_f32 = unpack_bf16(st0_bf);
+                    auto norm = values(size_t(dim), 0.1f);
+                    for (auto& v : norm) v += 1.0f;
+
+                    std::vector<float> qkv_only(qkv_n);
+                    std::vector<float> z_ref(out_n);
+                    std::vector<float> a_ref(size_t(rows) * size_t(heads));
+                    std::vector<float> b_ref(size_t(rows) * size_t(heads));
+                    for (int r = 0; r < rows; ++r) {
+                        const float* row = packed.data() + size_t(r) * size_t(stride);
+                        std::copy(row, row + conv_dim, qkv_only.data() + size_t(r) * size_t(conv_dim));
+                        std::copy(row + conv_dim, row + conv_dim + d_inner, z_ref.data() + size_t(r) * size_t(d_inner));
+                        std::copy(row + conv_dim + d_inner, row + conv_dim + d_inner + heads, b_ref.data() + size_t(r) * size_t(heads));
+                        std::copy(row + conv_dim + d_inner + heads, row + conv_dim + d_inner + 2 * heads, a_ref.data() + size_t(r) * size_t(heads));
+                    }
+
+                    // (3a) Fused conv4 + sigmoid gate (FP32 state: FP32 & FP16 out; BF16 state: FP32 & FP16 out).
+                    auto cs_ref = cs0;
+                    auto st_ref = st0;
+                    std::vector<float> out_ref;
+                    cpu_conv4_gdn_sigmoid_ref(packed, stride, cs_ref, cw, a_ref, b_ref, heads,
+                                              dt, dec, st_ref, z_ref, d_inner, norm, out_ref,
+                                              dim, heads, keys, rows, 1e-5f);
+                    auto cs_bf_ref = cs0;
+                    auto st_bf_ref = st0_bf_f32;
+                    std::vector<float> out_bf_ref;
+                    cpu_conv4_gdn_sigmoid_ref(packed, stride, cs_bf_ref, cw, a_ref, b_ref, heads,
+                                              dt, dec, st_bf_ref, z_ref, d_inner, norm, out_bf_ref,
+                                              dim, heads, keys, rows, 1e-5f);
+
+                    Buffer dpack(packed), dcw(cw), ddt(dt), ddec(dec), dnorm(norm);
+                    Buffer dcs_f32(cs0), dst_f32(st0), dout_f32(out_n * 4);
+                    Buffer dcs_f16(cs0), dst_f16(st0), dout_f16(out_n * 2);
+                    Buffer dcs_bf32(cs0), dst_bf32(st_n * 2), dout_bf32(out_n * 4);
+                    Buffer dcs_bf16(cs0), dst_bf16(st_n * 2), dout_bf16(out_n * 2);
+                    dst_bf32.put(st0_bf.data(), st_n * 2);
+                    dst_bf16.put(st0_bf.data(), st_n * 2);
+
+                    const bool ok1 = p::gdn_conv4_step_sigmoid_strided_try(
+                        dpack.as(), stride, dcs_f32.as(), dcw.as(),
+                        dpack.as() + conv_dim + d_inner + heads, dpack.as() + conv_dim + d_inner, stride,
+                        ddt.as(), ddec.as(), dst_f32.as(), dpack.as() + conv_dim, stride, dnorm.as(),
+                        dout_f32.as(), nullptr, dim, heads, keys, rows, 1e-5f, stream);
+                    const bool ok2 = p::gdn_conv4_step_sigmoid_strided_try(
+                        dpack.as(), stride, dcs_f16.as(), dcw.as(),
+                        dpack.as() + conv_dim + d_inner + heads, dpack.as() + conv_dim + d_inner, stride,
+                        ddt.as(), ddec.as(), dst_f16.as(), dpack.as() + conv_dim, stride, dnorm.as(),
+                        nullptr, dout_f16.ptr, dim, heads, keys, rows, 1e-5f, stream);
+                    const bool ok3 = p::metal_gdn_conv4_step_sigmoid_strided_bf16_try(
+                        dpack.as(), stride, dcs_bf32.as(), dcw.as(),
+                        dpack.as() + conv_dim + d_inner + heads, dpack.as() + conv_dim + d_inner, stride,
+                        ddt.as(), ddec.as(), dst_bf32.as(), dpack.as() + conv_dim, stride, dnorm.as(),
+                        dout_bf32.as(), nullptr, dim, heads, keys, rows, 1e-5f, stream);
+                    const bool ok4 = p::metal_gdn_conv4_step_sigmoid_strided_bf16_try(
+                        dpack.as(), stride, dcs_bf16.as(), dcw.as(),
+                        dpack.as() + conv_dim + d_inner + heads, dpack.as() + conv_dim + d_inner, stride,
+                        ddt.as(), ddec.as(), dst_bf16.as(), dpack.as() + conv_dim, stride, dnorm.as(),
+                        nullptr, dout_bf16.ptr, dim, heads, keys, rows, 1e-5f, stream);
+                    ck(g::stream_synchronize(stream));
+                    if (!ok1 || !ok2 || !ok3 || !ok4) {
+                        std::printf("FAIL: gdn_wy_m3 conv4 h=%d k=%d r=%d returned false (%d,%d,%d,%d)\n",
+                                    heads, keys, rows, ok1, ok2, ok3, ok4);
+                        ++bad;
+                    }
+                    char lbl[144];
+                    std::snprintf(lbl, sizeof(lbl), "gdn_wy_m3 conv4 vs FP64 h=%d k=%d r=%d conv_state", heads, keys, rows);
+                    bad += compare_f32_exact(dcs_f32.read(cs_ref.size()), cs_ref, lbl);
+                    std::snprintf(lbl, sizeof(lbl), "gdn_wy_m3 conv4 vs FP64 h=%d k=%d r=%d f32 out", heads, keys, rows);
+                    bad += compare(dout_f32.read(out_ref.size()), out_ref, lbl, 3e-3f);
+                    std::snprintf(lbl, sizeof(lbl), "gdn_wy_m3 conv4 vs FP64 h=%d k=%d r=%d f32 state", heads, keys, rows);
+                    bad += compare(dst_f32.read(st_ref.size()), st_ref, lbl, 3e-3f);
+                    std::snprintf(lbl, sizeof(lbl), "gdn_wy_m3 conv4 vs FP64 h=%d k=%d r=%d f16 out", heads, keys, rows);
+                    bad += compare(unpack_f16(dout_f16.read<uint16_t>(out_ref.size())), out_ref, lbl, 5e-3f);
+                    std::snprintf(lbl, sizeof(lbl), "gdn_wy_m3 conv4 vs FP64 h=%d k=%d r=%d f16 state", heads, keys, rows);
+                    bad += compare(dst_f16.read(st_ref.size()), st_ref, lbl, 3e-3f);
+                    std::snprintf(lbl, sizeof(lbl), "gdn_wy_m3 conv4 bf16 vs FP64 h=%d k=%d r=%d conv_state", heads, keys, rows);
+                    bad += compare_f32_exact(dcs_bf32.read(cs_bf_ref.size()), cs_bf_ref, lbl);
+                    std::snprintf(lbl, sizeof(lbl), "gdn_wy_m3 conv4 bf16 vs FP64 h=%d k=%d r=%d f32 out", heads, keys, rows);
+                    bad += compare(dout_bf32.read(out_bf_ref.size()), out_bf_ref, lbl, 3e-3f);
+                    std::snprintf(lbl, sizeof(lbl), "gdn_wy_m3 conv4 bf16 vs FP64 h=%d k=%d r=%d state", heads, keys, rows);
+                    bad += compare(unpack_bf16(dst_bf32.read<uint16_t>(st_n)), st_bf_ref, lbl, 1e-2f);
+                    std::snprintf(lbl, sizeof(lbl), "gdn_wy_m3 conv4 bf16 vs FP64 h=%d k=%d r=%d f16 out", heads, keys, rows);
+                    bad += compare(unpack_f16(dout_bf16.read<uint16_t>(out_bf_ref.size())), out_bf_ref, lbl, 5e-3f);
+                    std::snprintf(lbl, sizeof(lbl), "gdn_wy_m3 conv4 bf16 vs FP64 h=%d k=%d r=%d f16 state", heads, keys, rows);
+                    bad += compare(unpack_bf16(dst_bf16.read<uint16_t>(st_n)), st_bf_ref, lbl, 1e-2f);
+
+                    // (3b) Post-conv gdn_step_strided (SiLU gate, FP32 & FP16 out) and
+                    //      metal_gdn_step_sigmoid_strided_bf16 (Sigmoid gate, BF16 state, FP32 & FP16 out).
+                    auto st_silu_ref = st0;
+                    std::vector<float> out_silu_ref;
+                    cpu_gdn_ref(qkv_only, a_ref, b_ref, heads, dt, dec, st_silu_ref, z_ref, d_inner, norm,
+                                out_silu_ref, dim, heads, keys, rows, 1e-5f, /*sigmoid_gate=*/false);
+
+                    auto st_sbf_ref = st0_bf_f32;
+                    std::vector<float> out_sbf_ref;
+                    cpu_gdn_ref(qkv_only, a_ref, b_ref, heads, dt, dec, st_sbf_ref, z_ref, d_inner, norm,
+                                out_sbf_ref, dim, heads, keys, rows, 1e-5f, /*sigmoid_gate=*/true);
+
+                    Buffer dqkv(qkv_only);
+                    Buffer dst_s32(st0), dout_s32(out_n * 4);
+                    Buffer dst_s16(st0), dout_s16_tmp(out_n * 4), douth_s16(out_n * 2);
+                    Buffer dst_sb32(st_n * 2), dout_sb32(out_n * 4);
+                    Buffer dst_sb16(st_n * 2), dout_sb16_tmp(out_n * 4), douth_sb16(out_n * 2);
+                    dst_sb32.put(st0_bf.data(), st_n * 2);
+                    dst_sb16.put(st0_bf.data(), st_n * 2);
+
+                    p::gdn_step_strided(
+                        dqkv.as(), dpack.as() + conv_dim + d_inner + heads, dpack.as() + conv_dim + d_inner, stride,
+                        ddt.as(), ddec.as(), dst_s32.as(), dpack.as() + conv_dim, stride, dnorm.as(),
+                        dout_s32.as(), nullptr, dim, heads, keys, rows, 1e-5f, stream);
+                    p::gdn_step_strided(
+                        dqkv.as(), dpack.as() + conv_dim + d_inner + heads, dpack.as() + conv_dim + d_inner, stride,
+                        ddt.as(), ddec.as(), dst_s16.as(), dpack.as() + conv_dim, stride, dnorm.as(),
+                        dout_s16_tmp.as(), douth_s16.ptr, dim, heads, keys, rows, 1e-5f, stream);
+                    p::metal_gdn_step_sigmoid_strided_bf16(
+                        dqkv.as(), dpack.as() + conv_dim + d_inner + heads, dpack.as() + conv_dim + d_inner, stride,
+                        ddt.as(), ddec.as(), dst_sb32.as(), dpack.as() + conv_dim, stride, dnorm.as(),
+                        dout_sb32.as(), nullptr, dim, heads, keys, rows, 1e-5f, stream);
+                    p::metal_gdn_step_sigmoid_strided_bf16(
+                        dqkv.as(), dpack.as() + conv_dim + d_inner + heads, dpack.as() + conv_dim + d_inner, stride,
+                        ddt.as(), ddec.as(), dst_sb16.as(), dpack.as() + conv_dim, stride, dnorm.as(),
+                        dout_sb16_tmp.as(), douth_sb16.ptr, dim, heads, keys, rows, 1e-5f, stream);
+                    ck(g::stream_synchronize(stream));
+
+                    std::snprintf(lbl, sizeof(lbl), "gdn_wy_m3 step(silu) vs FP64 h=%d k=%d r=%d f32 out", heads, keys, rows);
+                    bad += compare(dout_s32.read(out_n), out_silu_ref, lbl, 3e-3f);
+                    std::snprintf(lbl, sizeof(lbl), "gdn_wy_m3 step(silu) vs FP64 h=%d k=%d r=%d f32 state", heads, keys, rows);
+                    bad += compare(dst_s32.read(st_n), st_silu_ref, lbl, 3e-3f);
+                    std::snprintf(lbl, sizeof(lbl), "gdn_wy_m3 step(silu) vs FP64 h=%d k=%d r=%d f16 out", heads, keys, rows);
+                    bad += compare(unpack_f16(douth_s16.read<uint16_t>(out_n)), out_silu_ref, lbl, 5e-3f);
+                    std::snprintf(lbl, sizeof(lbl), "gdn_wy_m3 step(silu) vs FP64 h=%d k=%d r=%d f16 state", heads, keys, rows);
+                    bad += compare(dst_s16.read(st_n), st_silu_ref, lbl, 3e-3f);
+                    std::snprintf(lbl, sizeof(lbl), "gdn_wy_m3 step(sig,bf16) vs FP64 h=%d k=%d r=%d f32 out", heads, keys, rows);
+                    bad += compare(dout_sb32.read(out_n), out_sbf_ref, lbl, 3e-3f);
+                    std::snprintf(lbl, sizeof(lbl), "gdn_wy_m3 step(sig,bf16) vs FP64 h=%d k=%d r=%d state", heads, keys, rows);
+                    bad += compare(unpack_bf16(dst_sb32.read<uint16_t>(st_n)), st_sbf_ref, lbl, 1e-2f);
+                    std::snprintf(lbl, sizeof(lbl), "gdn_wy_m3 step(sig,bf16) vs FP64 h=%d k=%d r=%d f16 out", heads, keys, rows);
+                    bad += compare(unpack_f16(douth_sb16.read<uint16_t>(out_n)), out_sbf_ref, lbl, 5e-3f);
+                    std::snprintf(lbl, sizeof(lbl), "gdn_wy_m3 step(sig,bf16) vs FP64 h=%d k=%d r=%d f16 state", heads, keys, rows);
+                    bad += compare(unpack_bf16(dst_sb16.read<uint16_t>(st_n)), st_sbf_ref, lbl, 1e-2f);
+                }
+            }
+        }
+
+        // 4. Multi-slice boundary test: rows=1025, heads=32, keys=16 (slice 0 = 1024 + slice 1 = 1!)
+        //    Compares fused gdn_wy_m3 against unfused legacy conv4_silu_strided + gdn_step_sigmoid_strided.
+        {
+            ScopedEnv mpp_off("STRATA_METAL_GDN_MPP");
+            mpp_off.set("0");
+            const int dim = 128, heads = 32, keys = 16, rows = 1025;
+            const int conv_dim = (2 * keys + heads) * dim;  // 8192
+            const int d_inner = heads * dim;                // 4096
+            const int stride = conv_dim + d_inner + 2 * heads;
+            const size_t out_n = size_t(rows) * size_t(d_inner);
+            const size_t qkv_n = size_t(rows) * size_t(conv_dim);
+            const size_t cs_n = size_t(conv_dim) * 3;
+            const size_t st_n = size_t(heads) * size_t(dim) * size_t(dim);
+
+            auto pack = values(size_t(rows) * size_t(stride), 0.7f);
+            auto cw = values(size_t(conv_dim) * 4, 0.3f);
+            auto cs0 = values(cs_n, 0.2f);
+            auto dt = values(size_t(heads), 0.1f);
+            auto dec = values(size_t(heads), 0.12f);
+            for (auto& v : dec) v = -0.4f - std::abs(v);
+            auto st0 = values(st_n, 0.03f);
+            auto norm = values(size_t(dim), 0.1f);
+            for (auto& v : norm) v += 1.0f;
+
+            Buffer dpack(pack), dcw(cw), ddt(dt), ddec(dec), dnorm(norm);
+            Buffer dcs_m3(cs0), dst_m3(st0), dout_m3(out_n * 4);
+            Buffer dcs_m3h(cs0), dst_m3h(st0), douth_m3(out_n * 2);
+            {
+                ScopedGdnWyM3 on_guard(1);
+                const bool ok_f32 = p::gdn_conv4_step_sigmoid_strided_try(
+                    dpack.as(), stride, dcs_m3.as(), dcw.as(),
+                    dpack.as() + conv_dim + d_inner + heads, dpack.as() + conv_dim + d_inner, stride,
+                    ddt.as(), ddec.as(), dst_m3.as(), dpack.as() + conv_dim, stride, dnorm.as(),
+                    dout_m3.as(), nullptr, dim, heads, keys, rows, 1e-5f, stream);
+                const bool ok_f16 = p::gdn_conv4_step_sigmoid_strided_try(
+                    dpack.as(), stride, dcs_m3h.as(), dcw.as(),
+                    dpack.as() + conv_dim + d_inner + heads, dpack.as() + conv_dim + d_inner, stride,
+                    ddt.as(), ddec.as(), dst_m3h.as(), dpack.as() + conv_dim, stride, dnorm.as(),
+                    nullptr, douth_m3.ptr, dim, heads, keys, rows, 1e-5f, stream);
+                ck(g::stream_synchronize(stream));
+                if (!ok_f32 || !ok_f16) {
+                    std::printf("FAIL: gdn_wy_m3 multi-slice rows=1025 returned false (%d,%d)\n", ok_f32, ok_f16);
+                    ++bad;
+                }
+            }
+            // Input buffer must remain untouched by fused gdn_wy_m3.
+            bad += compare_f32_exact(dpack.read(pack.size()), pack, "gdn_wy_m3 rows=1025 input untouched");
+
+            // Legacy unfused reference (MPP=0, M3=0) on fresh copy since poly_gdn_gates mutates alpha/beta.
+            Buffer dpack_leg(pack), dqkv_leg(qkv_n * 4), dcs_leg(cs0), dst_leg(st0), dout_leg(out_n * 4);
+            {
+                ScopedGdnWyM3 off_guard(0);
+                p::conv4_silu_strided(dpack_leg.as(), stride, dcs_leg.as(), dcw.as(), dqkv_leg.as(), conv_dim, rows, stream);
+                p::gdn_step_sigmoid_strided(
+                    dqkv_leg.as(), dpack_leg.as() + conv_dim + d_inner + heads,
+                    dpack_leg.as() + conv_dim + d_inner, stride, ddt.as(), ddec.as(),
+                    dst_leg.as(), dpack_leg.as() + conv_dim, stride, dnorm.as(),
+                    dout_leg.as(), nullptr, dim, heads, keys, rows, 1e-5f, stream);
+                ck(g::stream_synchronize(stream));
+            }
+            const auto leg_cs = dcs_leg.read(cs_n);
+            const auto leg_out = dout_leg.read(out_n);
+            const auto leg_st = dst_leg.read(st_n);
+            bad += compare_f32_exact(dcs_m3.read(cs_n), leg_cs, "gdn_wy_m3 rows=1025 vs legacy conv_state");
+            bad += compare_f32_exact(dcs_m3h.read(cs_n), leg_cs, "gdn_wy_m3(f16) rows=1025 vs legacy conv_state");
+            bad += compare(dout_m3.read(out_n), leg_out, "gdn_wy_m3 rows=1025 vs legacy f32 out", 3e-3f);
+            bad += compare(dst_m3.read(st_n), leg_st, "gdn_wy_m3 rows=1025 vs legacy f32 state", 3e-3f);
+            bad += compare(unpack_f16(douth_m3.read<uint16_t>(out_n)), leg_out, "gdn_wy_m3 rows=1025 vs legacy f16 out", 5e-3f);
+            bad += compare(dst_m3h.read(st_n), leg_st, "gdn_wy_m3 rows=1025 vs legacy f16 state", 3e-3f);
+
+            // (4b) Multi-slice rows=1025 BF16 state: fused metal_gdn_conv4_step_sigmoid_strided_bf16_try vs unfused legacy.
+            {
+                auto st0_bf = pack_bf16(st0);
+                Buffer dcs_bf(cs0), dst_bf(st_n * 2), dout_bf(out_n * 4);
+                Buffer dcs_bfh(cs0), dst_bfh(st_n * 2), douth_bf(out_n * 2);
+                dst_bf.put(st0_bf.data(), st_n * 2);
+                dst_bfh.put(st0_bf.data(), st_n * 2);
+                {
+                    ScopedGdnWyM3 on_guard(1);
+                    const bool ok_bf32 = p::metal_gdn_conv4_step_sigmoid_strided_bf16_try(
+                        dpack.as(), stride, dcs_bf.as(), dcw.as(),
+                        dpack.as() + conv_dim + d_inner + heads, dpack.as() + conv_dim + d_inner, stride,
+                        ddt.as(), ddec.as(), dst_bf.as(), dpack.as() + conv_dim, stride, dnorm.as(),
+                        dout_bf.as(), nullptr, dim, heads, keys, rows, 1e-5f, stream);
+                    const bool ok_bf16 = p::metal_gdn_conv4_step_sigmoid_strided_bf16_try(
+                        dpack.as(), stride, dcs_bfh.as(), dcw.as(),
+                        dpack.as() + conv_dim + d_inner + heads, dpack.as() + conv_dim + d_inner, stride,
+                        ddt.as(), ddec.as(), dst_bfh.as(), dpack.as() + conv_dim, stride, dnorm.as(),
+                        nullptr, douth_bf.ptr, dim, heads, keys, rows, 1e-5f, stream);
+                    ck(g::stream_synchronize(stream));
+                    if (!ok_bf32 || !ok_bf16) {
+                        std::printf("FAIL: gdn_wy_m3 multi-slice bf16 rows=1025 returned false (%d,%d)\n", ok_bf32, ok_bf16);
+                        ++bad;
+                    }
+                }
+                Buffer dpack_bf_leg(pack), dqkv_bf_leg(qkv_n * 4), dcs_bf_leg(cs0), dst_bf_leg(st_n * 2), dout_bf_leg(out_n * 4);
+                dst_bf_leg.put(st0_bf.data(), st_n * 2);
+                {
+                    ScopedGdnWyM3 off_guard(0);
+                    p::conv4_silu_strided(dpack_bf_leg.as(), stride, dcs_bf_leg.as(), dcw.as(), dqkv_bf_leg.as(), conv_dim, rows, stream);
+                    p::metal_gdn_step_sigmoid_strided_bf16(
+                        dqkv_bf_leg.as(), dpack_bf_leg.as() + conv_dim + d_inner + heads,
+                        dpack_bf_leg.as() + conv_dim + d_inner, stride, ddt.as(), ddec.as(),
+                        dst_bf_leg.as(), dpack_bf_leg.as() + conv_dim, stride, dnorm.as(),
+                        dout_bf_leg.as(), nullptr, dim, heads, keys, rows, 1e-5f, stream);
+                    ck(g::stream_synchronize(stream));
+                }
+                const auto leg_bf_cs = dcs_bf_leg.read(cs_n);
+                const auto leg_bf_out = dout_bf_leg.read(out_n);
+                const auto leg_bf_st = unpack_bf16(dst_bf_leg.read<uint16_t>(st_n));
+                bad += compare_f32_exact(dcs_bf.read(cs_n), leg_bf_cs, "gdn_wy_m3(bf16) rows=1025 vs legacy conv_state");
+                bad += compare_f32_exact(dcs_bfh.read(cs_n), leg_bf_cs, "gdn_wy_m3(bf16,f16) rows=1025 vs legacy conv_state");
+                bad += compare(dout_bf.read(out_n), leg_bf_out, "gdn_wy_m3(bf16) rows=1025 vs legacy f32 out", 3e-3f);
+                bad += compare(unpack_bf16(dst_bf.read<uint16_t>(st_n)), leg_bf_st, "gdn_wy_m3(bf16) rows=1025 vs legacy state", 1e-2f);
+                bad += compare(unpack_f16(douth_bf.read<uint16_t>(out_n)), leg_bf_out, "gdn_wy_m3(bf16) rows=1025 vs legacy f16 out", 5e-3f);
+                bad += compare(unpack_bf16(dst_bfh.read<uint16_t>(st_n)), leg_bf_st, "gdn_wy_m3(bf16,f16) rows=1025 vs legacy state", 1e-2f);
+            }
+
+            // (4c) Multi-slice rows=1025 post-conv gdn_step_strided (SiLU gate) vs unfused legacy.
+            {
+                std::vector<float> qkv_post(qkv_n);
+                for (int r = 0; r < rows; ++r) {
+                    const float* row = pack.data() + size_t(r) * size_t(stride);
+                    std::copy(row, row + conv_dim, qkv_post.data() + size_t(r) * size_t(conv_dim));
+                }
+                Buffer dqkv_m3(qkv_post), dst_s32(st0), dout_s32(out_n * 4);
+                Buffer dst_s16(st0), dout_s16_tmp(out_n * 4), douth_s16(out_n * 2);
+                {
+                    ScopedGdnWyM3 on_guard(1);
+                    p::gdn_step_strided(
+                        dqkv_m3.as(), dpack.as() + conv_dim + d_inner + heads,
+                        dpack.as() + conv_dim + d_inner, stride, ddt.as(), ddec.as(),
+                        dst_s32.as(), dpack.as() + conv_dim, stride, dnorm.as(),
+                        dout_s32.as(), nullptr, dim, heads, keys, rows, 1e-5f, stream);
+                    p::gdn_step_strided(
+                        dqkv_m3.as(), dpack.as() + conv_dim + d_inner + heads,
+                        dpack.as() + conv_dim + d_inner, stride, ddt.as(), ddec.as(),
+                        dst_s16.as(), dpack.as() + conv_dim, stride, dnorm.as(),
+                        dout_s16_tmp.as(), douth_s16.ptr, dim, heads, keys, rows, 1e-5f, stream);
+                    ck(g::stream_synchronize(stream));
+                }
+                bad += compare_f32_exact(dqkv_m3.read(qkv_n), qkv_post, "gdn_wy_m3 step(silu) rows=1025 qkv untouched");
+
+                Buffer dqkv_s_leg(qkv_post), dpack_s_leg(pack), dst_s_leg(st0), dout_s_leg(out_n * 4);
+                {
+                    ScopedGdnWyM3 off_guard(0);
+                    p::gdn_step_strided(
+                        dqkv_s_leg.as(), dpack_s_leg.as() + conv_dim + d_inner + heads,
+                        dpack_s_leg.as() + conv_dim + d_inner, stride, ddt.as(), ddec.as(),
+                        dst_s_leg.as(), dpack_s_leg.as() + conv_dim, stride, dnorm.as(),
+                        dout_s_leg.as(), nullptr, dim, heads, keys, rows, 1e-5f, stream);
+                    ck(g::stream_synchronize(stream));
+                }
+                const auto leg_s_out = dout_s_leg.read(out_n);
+                const auto leg_s_st = dst_s_leg.read(st_n);
+                bad += compare(dout_s32.read(out_n), leg_s_out, "gdn_wy_m3 step(silu) rows=1025 vs legacy f32 out", 3e-3f);
+                bad += compare(dst_s32.read(st_n), leg_s_st, "gdn_wy_m3 step(silu) rows=1025 vs legacy f32 state", 3e-3f);
+                bad += compare(unpack_f16(douth_s16.read<uint16_t>(out_n)), leg_s_out, "gdn_wy_m3 step(silu) rows=1025 vs legacy f16 out", 5e-3f);
+                bad += compare(dst_s16.read(st_n), leg_s_st, "gdn_wy_m3 step(silu) rows=1025 vs legacy f16 state", 3e-3f);
+            }
+        }
+
+        // 5. Concise Qwen4 microbenchmark: rows=1024, h=32, k=16, d=128 (legacy vs gdn_wy_m3 fused).
+        {
+            ScopedEnv mpp_off("STRATA_METAL_GDN_MPP");
+            mpp_off.set("0");
+            const int dim = 128, heads = 32, keys = 16, rows = 1024;
+            const int conv_dim = (2 * keys + heads) * dim;
+            const int d_inner = heads * dim;
+            const int stride = conv_dim + d_inner + 2 * heads;
+            const size_t out_n = size_t(rows) * size_t(d_inner);
+            const size_t qkv_n = size_t(rows) * size_t(conv_dim);
+            const size_t cs_n = size_t(conv_dim) * 3;
+            const size_t st_n = size_t(heads) * size_t(dim) * size_t(dim);
+
+            auto pack = values(size_t(rows) * size_t(stride), 0.7f);
+            auto cw = values(size_t(conv_dim) * 4, 0.3f);
+            auto cs0 = values(cs_n, 0.2f);
+            auto dt = values(size_t(heads), 0.1f);
+            auto dec = values(size_t(heads), 0.12f);
+            for (auto& v : dec) v = -0.4f - std::abs(v);
+            auto st0 = values(st_n, 0.03f);
+            auto norm = values(size_t(dim), 0.1f);
+            for (auto& v : norm) v += 1.0f;
+
+            Buffer dpack(pack), dpack_leg(pack), dcw(cw), dcs(cs0), ddt(dt), ddec(dec), dst(st0), dnorm(norm);
+            Buffer dqkv(qkv_n * 4), dout(out_n * 4), douth(out_n * 2);
+
+            const int warmup = 5, iters = 20;
+            auto time_fn = [&](auto&& fn) -> double {
+                for (int i = 0; i < warmup; ++i) fn();
+                ck(g::stream_synchronize(stream));
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int i = 0; i < iters; ++i) fn();
+                ck(g::stream_synchronize(stream));
+                const auto t1 = std::chrono::steady_clock::now();
+                return std::chrono::duration<double, std::milli>(t1 - t0).count() / double(iters);
+            };
+
+            double ms_leg = 0.0, ms_m3 = 0.0;
+            {
+                ScopedGdnWyM3 off_guard(0);
+                ms_leg = time_fn([&] {
+                    p::conv4_silu_strided(dpack_leg.as(), stride, dcs.as(), dcw.as(), dqkv.as(), conv_dim, rows, stream);
+                    p::gdn_step_sigmoid_strided(dqkv.as(),
+                                                dpack_leg.as() + conv_dim + d_inner + heads,
+                                                dpack_leg.as() + conv_dim + d_inner, stride, ddt.as(), ddec.as(),
+                                                dst.as(), dpack_leg.as() + conv_dim, stride, dnorm.as(),
+                                                dout.as(), douth.ptr, dim, heads, keys, rows, 1e-5f, stream);
+                });
+            }
+            {
+                ScopedGdnWyM3 on_guard(1);
+                ms_m3 = time_fn([&] {
+                    p::gdn_conv4_step_sigmoid_strided_try(
+                        dpack.as(), stride, dcs.as(), dcw.as(),
+                        dpack.as() + conv_dim + d_inner + heads, dpack.as() + conv_dim + d_inner, stride,
+                        ddt.as(), ddec.as(), dst.as(), dpack.as() + conv_dim, stride, dnorm.as(),
+                        dout.as(), douth.ptr, dim, heads, keys, rows, 1e-5f, stream);
+                });
+            }
+            std::printf("Qwen4 GDN Prefill M3 Microbench (rows=%d, h=%d, k=%d, d=%d): legacy=%.3f ms vs gdn_wy_m3 (fused)=%.3f ms (%.2fx)\n",
+                        rows, heads, keys, dim, ms_leg, ms_m3, ms_leg / ms_m3);
+        }
+
+        md::dq_store_release_uncaptured(stream);
+        md::set_metal_gdn_wy_m3_for_test(-1);
         g::metal::set_optimize(prev_opt);
     }
     ck(g::stream_destroy(stream));return bad?1:0;
