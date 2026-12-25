@@ -1,6 +1,7 @@
 #include "phase_prof.hpp"
 #include "moe_prof_bytes.hpp"
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -748,7 +749,11 @@ void test_async_prefill_frontier_and_enqueue_rate_guard() {
         static std::thread g_cb_thread;
         phase_prof_register_async_end_hook(+[](void*, void (*cb)(void*), void* arg) noexcept -> bool {
             g_cb_thread = std::thread([cb, arg] {
-                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                const auto min_end = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+                std::this_thread::sleep_for(std::chrono::milliseconds(60));
+                while (std::chrono::steady_clock::now() < min_end) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
                 cb(arg);
             });
             return true;
@@ -761,7 +766,12 @@ void test_async_prefill_frontier_and_enqueue_rate_guard() {
         {
             PhaseProfScope kv(ProfPhase::KvTransfer, ProfQueue::Main, 0);
             if (g_cb_thread.joinable()) g_cb_thread.join();
-            std::this_thread::sleep_for(std::chrono::milliseconds(3));
+            // Busy-yield instead of sleep_for so Windows' default 15.625ms timer tick cannot
+            // quantize this short tail work above the async Prefill duration.
+            const auto kv_end = std::chrono::steady_clock::now() + std::chrono::milliseconds(4);
+            while (std::chrono::steady_clock::now() < kv_end) {
+                std::this_thread::yield();
+            }
         }
         {
             const PhaseProfReport r = phase_prof_recorder().finalize();
