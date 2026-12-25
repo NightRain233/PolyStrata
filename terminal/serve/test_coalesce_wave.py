@@ -576,6 +576,96 @@ class CoalesceWaveProtocolTests(FakeEngineCase):
         self.assertNotIn("co_wait=1", opts_off, f"WAVE_SIZE=0 must NOT get co_wait=1: {opts_off}")
         self.assertNotIn("no_preempt=1", opts_off, f"WAVE_SIZE=0 must NOT get no_preempt=1: {opts_off}")
 
+    def test_no_preempt_guard_rejects_prefilling_and_stale_epoch_slot_active_prompt(self):
+        """no_preempt=1 must ignore slot_active_prompt while another slot is still prefilling (first_token=None)
+        or has a stale epoch, and emit no_preempt=1 only once first_token is set with matching epoch and <=4096 unread."""
+        self._start_wave(slots=4, co_wave=True)
+        shared = [65 + (i % 26) for i in range(4800)]
+        p_active = shared + [65 + ((i + 1) % 26) for i in range(200)]
+        p_short_suffix = shared + [65 + ((i + 7) % 26) for i in range(200)]    # 5000 total (>4096 cold, 200 unread warm)
+        p_long_suffix = shared + [65 + ((i + 13) % 26) for i in range(4200)]   # 9000 total (4200 unread > 4096 even warm)
+
+        sent_bgens: list[tuple[int, str]] = []
+        orig_send_gen = self.engine._send_gen
+
+        def spy_send_gen(cmd, max_new, opts, prompt, embeddings=None, slot=None, payload_bytes=None):
+            if cmd == "BGEN":
+                sent_bgens.append((slot, opts))
+            return orig_send_gen(cmd, max_new, opts, prompt, embeddings=embeddings, slot=slot, payload_bytes=payload_bytes)
+
+        def clear_other_held():
+            with self.engine.slot_cv:
+                for b in range(1, self.engine.batch):
+                    self.engine.slot_held[b] = []
+                    if hasattr(self.engine, "_slot_held_epoch") and b < len(self.engine._slot_held_epoch):
+                        self.engine._slot_held_epoch[b] = -1
+
+        with mock.patch.object(self.engine, "_send_gen", side_effect=spy_send_gen), \
+             mock.patch.object(server, "COALESCE_WAIT_MS", 0), \
+             mock.patch.dict(os.environ, {"STRATA_COALESCE_WAVE_SIZE": "2", "STRATA_COALESCE_SHARED_PREFIX": "1"}):
+            with self.engine.slot_cv:
+                self.engine.slot_busy[0] = True
+                self.engine.slot_claims.add(0)
+                self.engine.slot_held[0] = []
+                self.engine.slot_active_prompt[0] = list(p_active)
+                self.engine._stamp_slot_active_locked(0)
+                self.engine.slot_live[0] = {"state": "reading", "first_token": None, "prompt_tokens": len(p_active)}
+            try:
+                # 1) Slot 0 is still prefilling (first_token is None): must NOT get no_preempt=1.
+                out1 = [t for t in self.engine.generate_batched(p_short_suffix, 2, {}, threading.Event()) if t is not None]
+                self.assertTrue(out1)
+                clear_other_held()
+
+                # 2) Slot 0 has slot_live[0] = None: fail-closed, must NOT get no_preempt=1.
+                with self.engine.slot_cv:
+                    self.engine.slot_live[0] = None
+                out2 = [t for t in self.engine.generate_batched(p_short_suffix, 2, {}, threading.Event()) if t is not None]
+                self.assertTrue(out2)
+                clear_other_held()
+
+                # 3) Slot 0 finishes prefill (first_token set) with matching epoch:
+                #    <=4096 suffix MUST get no_preempt=1; >4096 suffix MUST NOT get no_preempt=1.
+                with self.engine.slot_cv:
+                    self.engine.slot_live[0] = {"state": "decoding", "first_token": time.time(), "prompt_tokens": len(p_active)}
+                out3 = [t for t in self.engine.generate_batched(p_short_suffix, 2, {}, threading.Event()) if t is not None]
+                self.assertTrue(out3)
+                clear_other_held()
+
+                out4 = [t for t in self.engine.generate_batched(p_long_suffix, 2, {}, threading.Event()) if t is not None]
+                self.assertTrue(out4)
+                clear_other_held()
+
+                # 4) Epoch bump invalidates slot_active_prompt[0] even with first_token set; re-stamping restores it.
+                self.engine._clear_recent_seqs()
+                out5 = [t for t in self.engine.generate_batched(p_short_suffix, 2, {}, threading.Event()) if t is not None]
+                self.assertTrue(out5)
+                clear_other_held()
+
+                with self.engine.slot_cv:
+                    self.engine._stamp_slot_active_locked(0)
+                out6 = [t for t in self.engine.generate_batched(p_short_suffix, 2, {}, threading.Event()) if t is not None]
+                self.assertTrue(out6)
+                clear_other_held()
+            finally:
+                with self.engine.slot_cv:
+                    self.engine.slot_busy[0] = False
+                    self.engine.slot_claims.discard(0)
+                    self.engine.slot_live[0] = None
+                    self.engine.slot_active_prompt[0] = []
+                    self.engine._stamp_slot_active_locked(0, valid=False)
+                    self.engine.slot_cv.notify_all()
+
+        self.assertEqual(len(sent_bgens), 6, f"expected 6 BGEN calls, got {sent_bgens}")
+        opts_reading, opts_none_live, opts_decoding_short, opts_decoding_long, opts_stale_ep, opts_restamped = [
+            o for _, o in sent_bgens
+        ]
+        self.assertNotIn("no_preempt=1", opts_reading, f"prefilling slot (first_token=None) must NOT trigger no_preempt=1: {opts_reading}")
+        self.assertNotIn("no_preempt=1", opts_none_live, f"slot_live=None must NOT trigger no_preempt=1: {opts_none_live}")
+        self.assertIn("no_preempt=1", opts_decoding_short, f"decoding slot with <=4096 unread MUST trigger no_preempt=1: {opts_decoding_short}")
+        self.assertNotIn("no_preempt=1", opts_decoding_long, f"decoding slot with >4096 unread must NOT trigger no_preempt=1: {opts_decoding_long}")
+        self.assertNotIn("no_preempt=1", opts_stale_ep, f"stale _slot_active_epoch must NOT trigger no_preempt=1: {opts_stale_ep}")
+        self.assertIn("no_preempt=1", opts_restamped, f"re-stamped epoch MUST trigger no_preempt=1: {opts_restamped}")
+
 
 if __name__ == "__main__":
     unittest.main()
