@@ -38456,6 +38456,11 @@ void Engine::keep_step(const int* kept, const PolyCommitPath* paths) {
     // where it guessed from it.
     std::vector<Row> rows;
     std::vector<int32_t> toks;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+    const bool fuse_step_h_gather = draft_ && poly::cuda_draft_rows_graph_enabled();
+    std::vector<const float*> gather_srcs;
+    if (fuse_step_h_gather) gather_srcs.reserve(step_seqs_.size() * 2u);
+#endif
     for (size_t i = 0; i < step_seqs_.size(); ++i) {
         const int k = kept[i], m = step_rows_[i];
         if (k < 1 || k > m) throw std::logic_error("keep_step keeps 1 to the sequence's rows");
@@ -38467,15 +38472,44 @@ void Engine::keep_step(const int* kept, const PolyCommitPath* paths) {
         }
         const int32_t* t = step_tok_.data() + 2 * i;
         for (int j = ahead_pos_ == pos_ && t[0] == ahead_tok_ ? 1 : 0; j < k; ++j) {
-            ck(cudaMemcpyAsync(step_h_ + rows.size() * dh, hn_ + (size_t) j * dh, dh * sizeof(float),
-                               cudaMemcpyDeviceToDevice, cs(st_)),
-               "keep_step");
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+            if (fuse_step_h_gather) {
+                gather_srcs.push_back(hn_ + (size_t) j * dh);
+            } else
+#endif
+            {
+                ck(cudaMemcpyAsync(step_h_ + rows.size() * dh, hn_ + (size_t) j * dh, dh * sizeof(float),
+                                   cudaMemcpyDeviceToDevice, cs(st_)),
+                   "keep_step");
+            }
             rows.push_back({step_seqs_[i], pos_ + j});
             toks.push_back(t[j]);
         }
     }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+    if (fuse_step_h_gather && !gather_srcs.empty()) {
+        const int n_rows = (int) gather_srcs.size();
+        if (n_rows <= kQsaSegMaxRows) {
+            Q4PtrTable tbl{};
+            for (int r = 0; r < n_rows; ++r) tbl.ptr[r] = gather_srcs[(size_t) r];
+            q4_gather_step_h_ptrs(tbl, step_h_, dh, n_rows, st_);
+        } else {
+            for (int r = 0; r < n_rows; ++r) {
+                ck(cudaMemcpyAsync(step_h_ + (size_t) r * dh, gather_srcs[(size_t) r], dh * sizeof(float),
+                                   cudaMemcpyDeviceToDevice, cs(st_)),
+                   "keep_step");
+            }
+        }
+    }
+#endif
     if (!rows.empty()) draft_rows_of(rows.data(), toks.data(), (int) rows.size(), nullptr);
     int gate_offered = 0, gate_accepted = 0;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+    const bool fuse_hn_shift =
+        draft_ && poly::cuda_draft_rows_graph_enabled() && step_seqs_.size() <= (size_t) kQsaSegMaxRows;
+    Q4ShiftHnTable shift_tbl{};
+    int shift_n = 0;
+#endif
     for (size_t i = 0; i < step_seqs_.size(); ++i) {
         const int k = kept[i], m = step_rows_[i];
         if (m == 2) {
@@ -38492,12 +38526,26 @@ void Engine::keep_step(const int* kept, const PolyCommitPath* paths) {
         if (k < m) on_keep_truncate(pos_ + k, k, m);
         on_after_keep(pos_ + k);
         // the output the next token pairs with
-        if (draft_) copy2(hn_ + (size_t) k * dh, hn_, (int) dh, nullptr, nullptr, 0, st_);
+        if (draft_) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+            if (fuse_hn_shift) {
+                shift_tbl.src[shift_n] = hn_ + (size_t) k * dh;
+                shift_tbl.dst[shift_n] = hn_;
+                ++shift_n;
+            } else
+#endif
+            {
+                copy2(hn_ + (size_t) k * dh, hn_, (int) dh, nullptr, nullptr, 0, st_);
+            }
+        }
         pos_ += k;
         draft_pos_ = pos_;
         ahead_pos_ = -1;
         stats_.tokens += k;
     }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+    if (shift_n > 0) q4_shift_hn_ptrs(shift_tbl, dh, shift_n, st_);
+#endif
     step_seqs_.clear();
     step_snap_idx_.clear();
     if (!next_ && !split_ && effective_batch_mtp_mode() == BatchMtpMode::kAuto && gate_offered > 0) {

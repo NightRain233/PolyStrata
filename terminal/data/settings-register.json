@@ -49165,6 +49165,45 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/canon_wkey.hpp",
+     "line": 115,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/canon_wkey_test.cpp",
+     "line": 517,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "cuda/poly",
+   "note": "Default OFF (0) on all tiers (decoupled from sm120-96g default-ON STRATA_POLY_CUDA_INDIRECT_GRAPH). Set =1 (requires cuda_indirect_graph_enabled() prerequisite) to enable device-indirect Qwen4::draft_rows_of() graph caching (d_draft_row_map_) and fused Engine::keep_step() copy kernels (q4_gather_step_h_ptrs, q4_shift_hn_ptrs).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_CUDA_FUSE_SH_GATE_WIDE",
    "backends": [
     "cuda",

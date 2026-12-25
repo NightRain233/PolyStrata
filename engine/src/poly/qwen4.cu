@@ -14371,6 +14371,44 @@ q4_scatter_draft_h_indirect_kernel(const float* __restrict__ src,
     }
 }
 
+template <bool VEC4>
+__global__ void __launch_bounds__(256)
+q4_gather_step_h_ptrs_kernel(Q4PtrTable src_ptrs, float* __restrict__ dst, size_t dh, int n_rows) {
+    const int r = (int) blockIdx.y;
+    if (r >= n_rows) return;
+    const size_t tid = (size_t) blockIdx.x * (size_t) blockDim.x + (size_t) threadIdx.x;
+    const float* __restrict__ s = src_ptrs.ptr[r];
+    float* __restrict__ d = dst + (size_t) r * dh;
+    if constexpr (VEC4) {
+        if (tid < (dh >> 2)) {
+            reinterpret_cast<uint4*>(d)[tid] = reinterpret_cast<const uint4*>(s)[tid];
+        }
+    } else {
+        if (tid < dh) {
+            reinterpret_cast<uint32_t*>(d)[tid] = reinterpret_cast<const uint32_t*>(s)[tid];
+        }
+    }
+}
+
+template <bool VEC4>
+__global__ void __launch_bounds__(256)
+q4_shift_hn_ptrs_kernel(Q4ShiftHnTable tbl, size_t dh, int n_seqs) {
+    const int s = (int) blockIdx.y;
+    if (s >= n_seqs) return;
+    const size_t tid = (size_t) blockIdx.x * (size_t) blockDim.x + (size_t) threadIdx.x;
+    const float* __restrict__ src = tbl.src[s];
+    float* __restrict__ dst = tbl.dst[s];
+    if constexpr (VEC4) {
+        if (tid < (dh >> 2)) {
+            reinterpret_cast<uint4*>(dst)[tid] = reinterpret_cast<const uint4*>(src)[tid];
+        }
+    } else {
+        if (tid < dh) {
+            reinterpret_cast<uint32_t*>(dst)[tid] = reinterpret_cast<const uint32_t*>(src)[tid];
+        }
+    }
+}
+
 }  // namespace
 
 void q4_gdn_decode_fused_seqs_indirect(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
@@ -14486,6 +14524,47 @@ void q4_scatter_draft_h_indirect(const float* src, const Q4StepIndirectMeta* d_m
     q4_scatter_draft_h_indirect_kernel<<<dim3(grid_div(dh, 256), (unsigned) total_rows), 256, 0, cs(stream)>>>(
         src, d_meta, hn_off, dh);
     launched("q4_scatter_draft_h_indirect");
+}
+
+void q4_gather_step_h_ptrs(Q4PtrTable src_ptrs, float* dst, size_t dh, int n_rows, void* stream) {
+    if (n_rows <= 0 || dh == 0) return;
+    if (n_rows > kQsaSegMaxRows || !dst)
+        throw std::invalid_argument("q4_gather_step_h_ptrs: invalid args");
+    bool vec4 = ((dh & 3u) == 0u) && ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0u);
+    for (int r = 0; r < n_rows; ++r) {
+        if (!src_ptrs.ptr[r]) throw std::invalid_argument("q4_gather_step_h_ptrs: null src ptr");
+        if ((reinterpret_cast<uintptr_t>(src_ptrs.ptr[r]) & 15u) != 0u) vec4 = false;
+    }
+    if (vec4) {
+        q4_gather_step_h_ptrs_kernel<true><<<dim3(grid_div(dh >> 2, 256), (unsigned) n_rows), 256, 0, cs(stream)>>>(
+            src_ptrs, dst, dh, n_rows);
+    } else {
+        q4_gather_step_h_ptrs_kernel<false><<<dim3(grid_div(dh, 256), (unsigned) n_rows), 256, 0, cs(stream)>>>(
+            src_ptrs, dst, dh, n_rows);
+    }
+    launched("q4_gather_step_h_ptrs");
+}
+
+void q4_shift_hn_ptrs(Q4ShiftHnTable tbl, size_t dh, int n_seqs, void* stream) {
+    if (n_seqs <= 0 || dh == 0) return;
+    if (n_seqs > kQsaSegMaxRows)
+        throw std::invalid_argument("q4_shift_hn_ptrs: invalid args");
+    bool vec4 = ((dh & 3u) == 0u);
+    for (int s = 0; s < n_seqs; ++s) {
+        if (!tbl.src[s] || !tbl.dst[s]) throw std::invalid_argument("q4_shift_hn_ptrs: null src/dst ptr");
+        if (((reinterpret_cast<uintptr_t>(tbl.src[s]) & 15u) != 0u) ||
+            ((reinterpret_cast<uintptr_t>(tbl.dst[s]) & 15u) != 0u)) {
+            vec4 = false;
+        }
+    }
+    if (vec4) {
+        q4_shift_hn_ptrs_kernel<true><<<dim3(grid_div(dh >> 2, 256), (unsigned) n_seqs), 256, 0, cs(stream)>>>(
+            tbl, dh, n_seqs);
+    } else {
+        q4_shift_hn_ptrs_kernel<false><<<dim3(grid_div(dh, 256), (unsigned) n_seqs), 256, 0, cs(stream)>>>(
+            tbl, dh, n_seqs);
+    }
+    launched("q4_shift_hn_ptrs");
 }
 #endif
 
