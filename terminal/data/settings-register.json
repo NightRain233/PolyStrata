@@ -55272,6 +55272,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_QSA_SHARED_PFX",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qsa_tree_shared_pfx.hpp",
+     "line": 73,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "0",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "cuda/poly",
+   "note": "exploratory: =1/true/on/yes enables opt-in single-launch grouped shared-prefix QSA indexer scoring for concurrent batch decode (AR/Linear/BMTP, mixed multi-room, FP32/FP16 idx_pool, indirect CUDA Graph d_row_map + row_off; default OFF \"0\"; engine/src/poly/qsa_tree_shared_pfx.hpp, engine/src/poly/qwen4_qsa_shared_pfx.cu)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_QSA_UNION",
    "backends": [
     "cuda-hip"
