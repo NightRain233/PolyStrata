@@ -5366,44 +5366,66 @@ bool Qwen4::try_gr_a10(const GrWeights& w, float* r_io, const float* block_out, 
     const bool a10_on = poly::metal_gr_a10_enabled();
     const bool simt_standalone = !a10_on && poly::metal_gr_simt_k8_standalone_enabled();
     if (!opt_.metal_optimize || (!a10_on && !simt_standalone)) return false;
-    const bool simt_k8_on = simt_standalone || poly::metal_gr_a10_down_inj_simt_k8_enabled();
-    const int min_n = simt_k8_on ? 1 : 4;
-    const int max_n = simt_standalone ? 8 : ((poly::metal_gr_a10_v3_enabled() || simt_k8_on) ? 32 : 16);
-    if (n < min_n || n > max_n) return false;
-    if (simt_standalone && use_cached_part_ss) return false;
-    if (out_xq != nullptr && !(simt_k8_on && (simt_standalone || n < 4) && (n_embd_ % 32) == 0)) {
-        return false;
-    }
     if (!w.norm.p || !w.up.p || w.up.scale != 1.0f) return false;
     const bool has_merged = (w.down_inject.p != nullptr);
     const Dev& wd = has_merged ? w.down_inject : w.down;
     if (!wd.p || wd.scale != 1.0f) return false;
-    const bool has_inj = has_merged || (w.inject.p != nullptr);
-    if (!has_merged && w.inject.p && w.inject.scale != 1.0f) return false;
+    const bool has_sep_inj = (!has_merged && w.inject.p != nullptr);
+    const bool has_inj = has_merged || has_sep_inj;
+    if (has_sep_inj && w.inject.scale != 1.0f) return false;
+
+    const bool bf16_up_mixed =
+        a10_on && w.up.type == kTypeBF16 && wd.type == 8u &&
+        (!has_sep_inj || w.inject.type == 8u) &&
+        poly::metal_gr_a10_bf16_up_enabled();
+    const bool down_is_k8 =
+        bf16_up_mixed &&
+        poly::metal_planar_pack_query(wd.p) == poly::PlanarPackFormat::Q8_0_K8 &&
+        (!has_sep_inj || poly::metal_planar_pack_query(w.inject.p) == poly::PlanarPackFormat::Q8_0_K8);
+
+    const bool simt_k8_on = simt_standalone || poly::metal_gr_a10_down_inj_simt_k8_enabled();
+    const int min_n = (simt_k8_on || (bf16_up_mixed && down_is_k8)) ? 1 : 4;
+    const int max_n = simt_standalone
+                          ? 8
+                          : ((poly::metal_gr_a10_v3_enabled() || simt_k8_on ||
+                              poly::gr_a10_v5_enabled() || (bf16_up_mixed && down_is_k8))
+                                 ? 32
+                                 : 16);
+    if (n < min_n || n > max_n) return false;
+    if (simt_standalone && use_cached_part_ss) return false;
+    if (out_xq != nullptr &&
+        !((n_embd_ % 32) == 0 &&
+          (bf16_up_mixed || (simt_k8_on && (simt_standalone || n < 4))))) {
+        return false;
+    }
     if (simt_standalone || n < 4) {
-        if (poly::metal_planar_pack_query(wd.p) != poly::PlanarPackFormat::Q8_0_K8 ||
-            poly::metal_planar_pack_query(w.up.p) != poly::PlanarPackFormat::Q8_0_K8) {
-            return false;
-        }
-        if (!has_merged && w.inject.p &&
-            poly::metal_planar_pack_query(w.inject.p) != poly::PlanarPackFormat::Q8_0_K8) {
-            return false;
+        if (bf16_up_mixed) {
+            // For rows=1..3 with raw Q8_0 down + BF16 up, keep on existing prod_fused (q4_gr_fused_read).
+            // When down (+sep inject) was repacked in-place to TileQ8_0_K8, q4_gr_fused_read rejects
+            // TileQ8_0_K8 so gr_a10 handles rows=1..3 cleanly via TileQ8_0_K8 down + poly_a10_gr_up_bf16_mpp.
+            if (!down_is_k8) return false;
+        } else {
+            if (poly::metal_planar_pack_query(wd.p) != poly::PlanarPackFormat::Q8_0_K8 ||
+                poly::metal_planar_pack_query(w.up.p) != poly::PlanarPackFormat::Q8_0_K8) {
+                return false;
+            }
+            if (has_sep_inj &&
+                poly::metal_planar_pack_query(w.inject.p) != poly::PlanarPackFormat::Q8_0_K8) {
+                return false;
+            }
         }
     }
     if (!poly::metal_gr_a10_read(
             (int) wd.type, wd.p,
-            (!has_merged && w.inject.p) ? (int) w.inject.type : 0,
-            (!has_merged && w.inject.p) ? w.inject.p : nullptr,
+            has_sep_inj ? (int) w.inject.type : 0,
+            has_sep_inj ? w.inject.p : nullptr,
             has_inj,
             (int) w.up.type, w.up.p,
             r_io, block_out, prev_inj, fp(w.norm),
             out_mixed, out_inj, out_xh,
             n_embd_, hc_, hc_lr_, n, rms_eps_, st_,
-            use_cached_part_ss)) {
+            use_cached_part_ss, out_xq)) {
         return false;
-    }
-    if (out_xq != nullptr) {
-        kernels::native_quantize_q8_1(out_mixed, out_xq, n_embd_ * n, 1, st_);
     }
     return true;
 }
@@ -20202,11 +20224,13 @@ void Qwen4::maybe_repack_planar_q8_k8() {
         poly::metal_gr_a10_widem_enabled() ||
         poly::metal_gr_simt_k8_standalone_enabled() ||
         poly::metal_gr_a10_sk_fuse_enabled();
-    if (mode == poly::kPlanarQ8K8Off && !want_hc_simt_k8) return;
+    const bool want_hc_bf16_up = poly::metal_gr_a10_bf16_up_enabled();
+    if (mode == poly::kPlanarQ8K8Off && !want_hc_simt_k8 && !want_hc_bf16_up) return;
     if (!poly::metal_planar_q8_k8_env_allowed(opt_.metal_optimize, !opt_.dense_requant.empty(), /*warn=*/true)) {
         return;
     }
-    const bool do_hc = ((mode & poly::kPlanarQ8K8Hc) != 0) || want_hc_simt_k8;
+    const bool do_hc_q8_up = ((mode & poly::kPlanarQ8K8Hc) != 0) || want_hc_simt_k8;
+    const bool do_hc = do_hc_q8_up || want_hc_bf16_up;
     const bool do_dense = (mode & (poly::kPlanarQ8K8Dense | poly::kPlanarQ8K8DenseNarrow)) != 0;
     const bool narrow_only = (mode == poly::kPlanarQ8K8DenseNarrow);
     const bool hc_ok = do_hc && (poly::metal_gr_a10_enabled() || poly::metal_gr_simt_k8_standalone_enabled() ||
@@ -20250,11 +20274,19 @@ void Qwen4::maybe_repack_planar_q8_k8() {
         Dev* wd = has_merged ? &gw.down_inject : &gw.down;
         if (!wd->p || !gw.up.p) return;
         const bool has_sep_inj = (!has_merged && gw.inject.p != nullptr);
-        if (!can_repack_dev(*wd) || !can_repack_dev(gw.up)) return;
+        const bool mixed_bf16_up =
+            want_hc_bf16_up &&
+            gw.up.type == kTypeBF16 && gw.up.scale == 1.0f &&
+            (reinterpret_cast<uintptr_t>(gw.up.p) & 7ULL) == 0ULL &&
+            hc_ == 4 && hc_lr_ > 0 && hc_lr_ <= 256 && (hc_lr_ % 32) == 0 &&
+            n_embd_ >= 32 && n_embd_ <= 4096 && (n_embd_ % 32) == 0;
+        if (!mixed_bf16_up && !do_hc_q8_up) return;
+        if (!can_repack_dev(*wd)) return;
         if (has_sep_inj && !can_repack_dev(gw.inject)) return;
+        if (!mixed_bf16_up && !can_repack_dev(gw.up)) return;
         repack_dev(*wd);
         if (has_sep_inj) repack_dev(gw.inject);
-        repack_dev(gw.up);
+        if (!mixed_bf16_up) repack_dev(gw.up);
     };
     auto try_repack_group = [&](std::initializer_list<Dev*> group) {
         int q8_members = 0;
