@@ -4,6 +4,8 @@
 // Pure C++17 header with no OS or GPU headers so CUDA/HIP/Metal/SYCL builds and standalone host unit tests
 // share the exact same policy decisions. Guarded by STRATA_POLY_HOST_RAM_GUARD_OPT=1 (default OFF).
 
+#include "cuda_hw_topo.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -26,9 +28,24 @@ inline bool parse_host_ram_guard_opt_env(const char* val) noexcept {
     return ieq(val, "1") || ieq(val, "true") || ieq(val, "on") || ieq(val, "yes");
 }
 
+inline bool host_ram_guard_opt_explicit_env_on() noexcept {
+    const char* v = std::getenv("STRATA_POLY_HOST_RAM_GUARD_OPT");
+    return parse_host_ram_guard_opt_env(v);
+}
+
 inline bool host_ram_guard_opt_enabled() noexcept {
-    static const bool enabled = parse_host_ram_guard_opt_env(std::getenv("STRATA_POLY_HOST_RAM_GUARD_OPT"));
-    return enabled;
+    static const int env = []() noexcept {
+        const char* v = std::getenv("STRATA_POLY_HOST_RAM_GUARD_OPT");
+        if (!v || !*v) return -1;
+        return parse_host_ram_guard_opt_env(v) ? 1 : 0;
+    }();
+    if (env >= 0) return env != 0;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    return cuda_detail::active_cuda_tier_defaults().host_ram_guard_opt;
+#else
+    return false;
+#endif
 }
 
 // Whether shrink_host_ram() should free pinned checkpoint staging buffers (h_marks_).

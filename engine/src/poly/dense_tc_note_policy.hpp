@@ -3,6 +3,8 @@
 // unused Q8_0 transposed-scale or BF16 scratch VRAM before expert cache sizing.
 #pragma once
 
+#include "cuda_hw_topo.hpp"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -35,11 +37,20 @@ inline bool parse_dense_tc_skip_output_note_env(const char* val) noexcept {
     return ieq("1") || ieq("true") || ieq("on") || ieq("yes");
 }
 
-/// Process-cached opt-in flag from STRATA_POLY_DENSE_TC_SKIP_OUTPUT_NOTE (default OFF).
+/// Process-level flag from STRATA_POLY_DENSE_TC_SKIP_OUTPUT_NOTE (explicit env overrides CudaTierDefaults).
 inline bool dense_tc_skip_output_note_enabled() noexcept {
-    static const bool enabled = parse_dense_tc_skip_output_note_env(
-        std::getenv("STRATA_POLY_DENSE_TC_SKIP_OUTPUT_NOTE"));
-    return enabled;
+    static const int env = []() noexcept {
+        const char* v = std::getenv("STRATA_POLY_DENSE_TC_SKIP_OUTPUT_NOTE");
+        if (!v || !*v) return -1;
+        return parse_dense_tc_skip_output_note_env(v) ? 1 : 0;
+    }();
+    if (env >= 0) return env != 0;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    return cuda_detail::active_cuda_tier_defaults().dense_tc_skip_output_note;
+#else
+    return false;
+#endif
 }
 
 /// Returns true when the engine configuration can pass enough rows to output.weight

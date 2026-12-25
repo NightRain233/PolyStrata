@@ -2,6 +2,7 @@
 // Reference: llama.cpp src/models/qwen4exp.cpp and src/llama-memory-hybrid-idx.cpp.
 #include "qwen4.hpp"
 #include "basinkv_paged.hpp"
+#include "bf16_wide_gemv.hpp"
 #include "cuda_hw_topo.hpp"
 #include "decision.hpp"
 
@@ -42,6 +43,7 @@
 #include "ttrace.hpp"
 #include "vram_physical.hpp"
 #include "wide_cap.hpp"
+#include "wide_mmvq.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/cold_budget.hpp"
 #include "strata/kernels/cvec.hpp"
@@ -446,19 +448,37 @@ void Qwen4::begin_pass() {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 namespace {
 std::atomic<int> g_cuda_idx_pool_fp16_override{-1};
-}  // namespace
 
-bool Qwen4::cuda_idx_pool_fp16_enabled() noexcept {
-    const int ov = g_cuda_idx_pool_fp16_override.load(std::memory_order_relaxed);
-    if (ov >= 0) return ov != 0;
+int cuda_idx_pool_fp16_env_state() noexcept {
     static const int env = []() noexcept {
         const char* v = std::getenv("STRATA_POLY_IDX_POOL_FP16");
         if (!v || !*v) return -1;
         return v[0] == '1' ? 1 : 0;
     }();
+    return env;
+}
+
+bool resolve_draft_graph_enabled() noexcept {
+    const char* dv = std::getenv("STRATA_POLY_DRAFT_GRAPH");
+    if (dv && *dv) return draft_graph_flag_on(dv);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    return cuda_detail::active_cuda_tier_defaults().draft_graph;
+#else
+    return false;
+#endif
+}
+}  // namespace
+
+bool Qwen4::cuda_idx_pool_fp16_enabled() noexcept {
+    const int ov = g_cuda_idx_pool_fp16_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    const int env = cuda_idx_pool_fp16_env_state();
     if (env >= 0) return env != 0;
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
-    return cuda_detail::active_cuda_tier_defaults().idx_pool_fp16;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    // Dynamically check STRATA_POLY_IDX_POOL_FP16_TC and STRATA_POLY_CUDA_KV_COW (never static-cached)
+    // so explicit KV CoW (=1) or TC rollback (=0) suppresses auto-promoted FP16 idx_pool without stale caching.
+    return cuda_detail::resolve_cuda_idx_pool_fp16_auto_env(
+        cuda_detail::active_cuda_tier_defaults().idx_pool_fp16);
 #else
     return false;
 #endif
@@ -686,12 +706,15 @@ QsaKv2Seg Qwen4::kv2seg_of(int seq, const CacheSlot& S) const noexcept {
 #endif
 
 bool Qwen4::cuda_draft_graph_enabled() noexcept {
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
-    static const bool on = [] {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    static const int env = []() noexcept {
         const char* v = std::getenv("STRATA_POLY_CUDA_DRAFT_GRAPH");
-        return v != nullptr && std::strcmp(v, "1") == 0;
+        if (!v || !*v) return -1;
+        return std::strcmp(v, "1") == 0 ? 1 : 0;
     }();
-    return on;
+    if (env >= 0) return env != 0;
+    return cuda_detail::active_cuda_tier_defaults().cuda_draft_graph;
 #else
     return false;
 #endif
@@ -1595,11 +1618,9 @@ void Qwen4::load_geometry() {
     }
 #if !defined(STRATA_GPU_SYCL)
     // STRATA_POLY_DRAFT_GRAPH: opt-in CUDA/HIP graph capture for position/token-independent non-MoE segments of
-    // Qwen4::draft_step() (pre-MoE, shared expert, post-MoE tail; routed MoE stays outside); default OFF.
-    {
-        const char* dv = std::getenv("STRATA_POLY_DRAFT_GRAPH");
-        draft_graph_ = draft_graph_flag_on(dv);
-    }
+    // Qwen4::draft_step() (pre-MoE, shared expert, post-MoE tail; routed MoE stays outside); explicit env overrides
+    // CudaTierDefaults.
+    draft_graph_ = resolve_draft_graph_enabled();
 #endif
 #endif
 #if !defined(STRATA_GPU_SYCL)
@@ -3557,15 +3578,36 @@ void Qwen4::upload_loop_adapter() {
 }
 
 void Qwen4::alloc_caches() {
-    // Latch QSA idx_pool precision once at allocation time so runtime code can never observe a layout
-    // mismatch between S.idx_pool (FP32) and S.idx_pool_f16 (FP16) if active tier defaults change later.
+    // Latch QSA idx_pool precision (and coupled FP16 TC eligibility) once at allocation time so runtime code
+    // can never observe a layout mismatch between S.idx_pool (FP32) and S.idx_pool_f16 (FP16) or drop onto
+    // the 5x slower SIMT FP16 scorer if active tier defaults change later (e.g. early=true -> final=baseline).
     if (idx_pool_fp16_latched_ < 0) {
 #if defined(STRATA_GPU_METAL)
         idx_pool_fp16_latched_ = (opt_.metal_optimize && metal_idx_pool_fp16_enabled()) ? 1 : 0;
+        idx_pool_fp16_tc_latched_ = 0;
 #elif !defined(STRATA_GPU_SYCL)
         idx_pool_fp16_latched_ = cuda_idx_pool_fp16_enabled() ? 1 : 0;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+#if defined(STRATA_POLY_HAS_KV_COW)
+        // Fail closed on auto idx_pool_fp16 whenever this Engine was opened with KV CoW enabled,
+        // even if a scoped env guard later unset STRATA_POLY_CUDA_KV_COW before alloc_caches().
+        if (kv_cow_env_on_ && g_cuda_idx_pool_fp16_override.load(std::memory_order_relaxed) < 0 &&
+            cuda_idx_pool_fp16_env_state() < 0) {
+            idx_pool_fp16_latched_ = 0;
+        }
+#endif
+        static constexpr const char* kTcEnv = "STRATA_POLY_IDX_POOL_FP16_TC";
+        const char* tc_env = std::getenv(kTcEnv);
+        const bool tc_auto_promoted =
+            cuda_detail::should_latch_auto_idx_pool_fp16_tc(
+                idx_pool_fp16_latched_ == 1, tc_env, cuda_detail::active_cuda_tier_defaults().idx_pool_fp16_tc);
+        idx_pool_fp16_tc_latched_ = tc_auto_promoted ? 1 : 0;
+#else
+        idx_pool_fp16_tc_latched_ = 0;
+#endif
 #else
         idx_pool_fp16_latched_ = 0;
+        idx_pool_fp16_tc_latched_ = 0;
 #endif
     }
     const int ring = kv_ring_alloc();
@@ -6859,7 +6901,16 @@ int Qwen4::ple_window_stride() const {
     }
 #endif
 #if !defined(STRATA_GPU_METAL)
-    const int env_stride = parse_ple_win_stride_env(std::getenv("STRATA_POLY_PLE_WIN_STRIDE"));
+    int env_stride = 0;
+    if (const char* v = std::getenv("STRATA_POLY_PLE_WIN_STRIDE"); v && *v) {
+        env_stride = parse_ple_win_stride_env(v);
+    }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    else {
+        env_stride = cuda_detail::active_cuda_tier_defaults().ple_win_stride;
+    }
+#endif
 #else
     constexpr int env_stride = 0;
 #endif
@@ -6867,10 +6918,9 @@ int Qwen4::ple_window_stride() const {
     bool cuda_moe_agg_on = false;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
     if (env_stride == -1) {
-        const char* agg_on = std::getenv("STRATA_POLY_CUDA_MOE_AGG");
-        cuda_moe_agg_on = (agg_on && agg_on[0] == '1' && agg_on[1] == '\0');
+        cuda_moe_agg_on = cuda_moe_agg_enabled_;
         if (cuda_moe_agg_on) {
-            cuda_agg_win_outer = parse_cuda_agg_win_outer_env(std::getenv("STRATA_POLY_CUDA_AGG_WIN_OUTER"));
+            cuda_agg_win_outer = cuda_agg_win_outer_cap_;
         }
     }
 #endif
@@ -7362,16 +7412,19 @@ void Qwen4::on_loaded() {
     q4_qsa_v3_warmup(device_);
 #if !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
     // Refresh post-cache CUDA tier defaults that depend on settled all_cached() state:
-    // - sm120-8g-wddm: refresh PLE global prefetch once all_cached() is known.
-    // - sm120-96g-linux: repack Q8_0 GR pairs in-place (+0 MiB) and warm up wide TC when autotune promoted them.
+    // - sm120-8g-wddm: refresh PLE global prefetch and draft_graph once all_cached() is known.
+    // - sm120-96g-linux & sm89-24g-linux-resident: repack Q8_0 GR pairs / unmerged hc_*.down in-place (+0 MiB)
+    //   and warm up wide TC when autotune promoted them.
+    draft_graph_ = resolve_draft_graph_enabled();
     if (has_ple_) {
         ple_global_prefetch_enabled_ = resolve_ple_global_prefetch_env(
             std::getenv("STRATA_PLE_GLOBAL_PREFETCH"), /*is_metal=*/false, ple_direct_, /*host_ram_bytes=*/0,
             cuda_detail::active_cuda_tier_defaults().ple_global_prefetch);
     }
-    if (q4_gr_planes_mma_enabled()) {
+    if (q4_gr_planes_mma_enabled() || gr_norm_q8_fused_enabled()) {
         const size_t newly_repacked = repack_q8_planes();
-        if ((newly_repacked > 0 || repacked_gr_pairs_ > 0) && hc_lr_ > 0 && (hc_lr_ % 32 == 0)) {
+        if (q4_gr_planes_mma_enabled() &&
+            (newly_repacked > 0 || repacked_gr_pairs_ > 0) && hc_lr_ > 0 && (hc_lr_ % 32 == 0)) {
             const int want_cap = std::max(64, kBatchRoMaxRows);
             if (gr_lo_q8_cap_ < want_cap) {
                 const size_t bytes =
@@ -9247,7 +9300,8 @@ void Qwen4::qsa_score_pool(const float* idx_q, const void* pool_base, float* sco
 #elif !defined(STRATA_GPU_SYCL)
     if (idx_pool_fp16()) {
         q4_qsa_score_f16(idx_q, static_cast<const uint16_t*>(pool_base), score, score_stride, max_blocks,
-                         idx_heads_, idx_dim_, idx_block, pos, rows, st_, at);
+                         idx_heads_, idx_dim_, idx_block, pos, rows, st_, at,
+                         idx_pool_fp16_tc_latched_ == 1);
         return;
     }
 #endif
@@ -10576,6 +10630,11 @@ int Qwen4::step_wkey_gdn_mode_key() const {
 
 bool Qwen4::step_indirect_meta_eligible(int R, bool is_multi_or_ro_tree) const noexcept {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+#if defined(STRATA_POLY_HAS_KV_COW)
+    // Fail closed on auto indirect graph whenever this Engine was opened with KV CoW enabled,
+    // even if a scoped env guard later unset STRATA_POLY_CUDA_KV_COW before step().
+    if (kv_cow_env_on_ && poly::cuda_indirect_graph_env_state() != 1) return false;
+#endif
     if (!poly::cuda_indirect_graph_enabled()) return false;
     if (is_multi_or_ro_tree || ro_step_verify_tree_ || ro_step_verify_ || ro_verify_ || step_captures_taps()) {
         return false;
@@ -21088,7 +21147,10 @@ bool Qwen4::fuse_sh_gate(const Layer& L, int il, int n) const {
     if (ahead_slots_ > 0 || (n >= kStageRows && !(in_step_ && all_cached() && n <= 64)) ||
         il < 0 || il >= (int) blocks_.size()) return false;
 #else
-    if (ahead_slots_ > 0 || n >= kStageRows || il < 0 || il >= (int) blocks_.size()) return false;
+    const bool wide_step_fuse =
+        cuda_fuse_sh_gate_wide_enabled() && in_step_ && all_cached() && n <= 64;
+    if (ahead_slots_ > 0 || (n >= kStageRows && !wide_step_fuse) ||
+        il < 0 || il >= (int) blocks_.size()) return false;
 #endif
     const Dev& g = L.gate_inp;
     const Dev& s = blocks_[(size_t) il].sh_gate_inp;
@@ -22957,10 +23019,16 @@ void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likelie
                                      rms_eps_, st_);
                     const int total_s = m * hc_;
                     const int max_lin_rows = std::min(rows_, buf_rows_);
-                    if (total_s < kStageRows && total_s <= max_lin_rows && !(prompt_lent_ || work_lent_)) {
+                    const bool wide_dproj =
+                        strata::poly::wide_mmvq::wide_fast_n64_enabled() && cuda_fast && all_cached() &&
+                        !(prompt_lent_ || work_lent_);
+                    if ((total_s < kStageRows || (wide_dproj && total_s <= 64)) &&
+                        total_s <= max_lin_rows && !(prompt_lent_ || work_lent_)) {
                         lin(d_proj_, gr_xn_, r_, total_s);
                     } else {
-                        const int sub = std::max(1, std::min({16, kStageRows - 1, max_lin_rows}));
+                        const int sub = wide_dproj
+                                            ? std::max(1, std::min(64, max_lin_rows))
+                                            : std::max(1, std::min({16, kStageRows - 1, max_lin_rows}));
                         for (int s_off = 0; s_off < total_s; s_off += sub) {
                             const int ms = std::min(sub, total_s - s_off);
                             lin(d_proj_, gr_xn_ + (size_t) s_off * (size_t) (2 * n_embd_), r_ + (size_t) s_off * e, ms);
@@ -23093,13 +23161,27 @@ void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likelie
         q4_mtp_eh_concat(cur_, chunk_h, fp(d_enorm_), fp(d_hnorm_), gr_xn_, n_embd_, hc_, m, rms_eps_, st_);
         const int total_s = m * hc_;
         const int max_lin_rows = std::min(rows_, buf_rows_);
-        if (total_s < kStageRows && total_s <= max_lin_rows && !(prompt_lent_ || work_lent_)) {
-            lin(d_proj_, gr_xn_, r_, total_s);
-        } else {
-            const int sub = std::max(1, std::min({cuda_fast ? 16 : 8, kStageRows - 1, max_lin_rows}));
-            for (int s_off = 0; s_off < total_s; s_off += sub) {
-                const int ms = std::min(sub, total_s - s_off);
-                lin(d_proj_, gr_xn_ + (size_t) s_off * (size_t) (2 * n_embd_), r_ + (size_t) s_off * e, ms);
+        const bool wide_dproj =
+            strata::poly::wide_mmvq::wide_fast_n64_enabled() && cuda_fast && all_cached() &&
+            !(prompt_lent_ || work_lent_);
+        {
+            struct DraftRecGuard {
+                bool& flag;
+                bool prev;
+                ~DraftRecGuard() { flag = prev; }
+            } dproj_guard{draft_graph_rec_, draft_graph_rec_};
+            if (wide_dproj) draft_graph_rec_ = true;
+            if ((total_s < kStageRows || (wide_dproj && total_s <= 64)) &&
+                total_s <= max_lin_rows && !(prompt_lent_ || work_lent_)) {
+                lin(d_proj_, gr_xn_, r_, total_s);
+            } else {
+                const int sub = wide_dproj
+                                    ? std::max(1, std::min(64, max_lin_rows))
+                                    : std::max(1, std::min({cuda_fast ? 16 : 8, kStageRows - 1, max_lin_rows}));
+                for (int s_off = 0; s_off < total_s; s_off += sub) {
+                    const int ms = std::min(sub, total_s - s_off);
+                    lin(d_proj_, gr_xn_ + (size_t) s_off * (size_t) (2 * n_embd_), r_ + (size_t) s_off * e, ms);
+                }
             }
         }
         gr_read(B.hc_attn, r_, xn_, xq_, gr_inj_attn_, m);

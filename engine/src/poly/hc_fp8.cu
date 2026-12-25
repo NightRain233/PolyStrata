@@ -5,6 +5,7 @@
 // FP32-accumulate FP8 TC with unit UE8M0 scale 0x7F), and HIP (clean fallback / unsupported).
 // All kernels fit in <= 24 KiB SMEM (< 32 KiB Blackwell limit) with zero register spill.
 #define STRATA_Q81_FASTMATH_DIV 1
+#include "cuda_hw_topo.hpp"
 #include "hc_fp8.hpp"
 
 #include "strata/kernels/pdl.hpp"
@@ -1758,11 +1759,17 @@ bool env_enabled() noexcept {
 void set_override(int mode) noexcept { g_override.store(mode, std::memory_order_relaxed); }
 
 bool up_tc_enabled() noexcept {
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(__HIP_PLATFORM_AMD__) && \
+    !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIPCC__)
     const int ov = g_up_tc_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = parse_strict_flag(std::getenv("STRATA_POLY_HC_FP8_UP_TC"));
-    return env_on;
+    static const int env = []() noexcept {
+        const char* v = std::getenv("STRATA_POLY_HC_FP8_UP_TC");
+        if (!v || !*v) return -1;
+        return parse_strict_flag(v) ? 1 : 0;
+    }();
+    if (env >= 0) return env != 0;
+    return cuda_detail::active_cuda_tier_defaults().hc_fp8_up_tc;
 #else
     return false;
 #endif

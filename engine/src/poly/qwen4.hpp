@@ -358,6 +358,9 @@ protected:
 #endif
     void reserve_cold(const int* seqs, const int* tokens, int n) override;
     bool supports_moe_agg() const override { return true; }
+    bool latched_idx_pool_fp16_tc() const noexcept override {
+        return idx_pool_fp16_latched_ == 1 && idx_pool_fp16_tc_latched_ == 1;
+    }
     int agg_tail_state_floats() const override { return hc_; }
     float* agg_tail_state_ptr() override { return gr_inj_ffn_; }
     bool agg_can_defer_tail(int il) const override;
@@ -985,7 +988,8 @@ private:
     /// (ple_ahead_raw_, ple_pr_, ple_global_) are freed.
     std::unique_ptr<strata::ngram::PleReader> ple_reader_;   ///< rows straight from disk (--ple-direct); null when mapped
     bool ple_direct_ = false;        ///< the reader is open; ple_table_ stays null with it
-    int8_t idx_pool_fp16_latched_ = -1;  ///< -1 = unlatched; 0 = FP32, 1 = FP16 (latched once in alloc_caches())
+    int8_t idx_pool_fp16_latched_ = -1;     ///< -1 = unlatched; 0 = FP32, 1 = FP16 (latched once in alloc_caches())
+    int8_t idx_pool_fp16_tc_latched_ = -1;  ///< -1 = unlatched; 0 = off, 1 = TC latched alongside FP16 pool in alloc_caches()
     void* head2_ = nullptr;          ///< the output matrix's 2-bit copy for the draft block's guesses (pick_guess())
     void* head2_scratch_ = nullptr;
     int head2_rows_ = 0;

@@ -77,4 +77,25 @@ void poly_moe_fused_set_tiled(int mode) noexcept;
 /// Test / benchmark override for CUDA Q3 register/dispatch/SWAR/warp-coop opt: -1 = env, 0 = off, 1 = on.
 void poly_moe_fused_set_q3_opt(int mode) noexcept;
 
+/// True when STRATA_POLY_CUDA_MOE_HYBRID_TC=1 on CUDA SM80+ (default false; always false on HIP/Metal/SYCL).
+bool poly_moe_hybrid_tc_enabled() noexcept;
+
+/// Test override for CUDA SM80+ hybrid Hot-TC + Cold-SIMT MoE dispatch: -1 = env, 0 = off, 1 = on.
+void poly_moe_hybrid_tc_set(int mode) noexcept;
+
+/// Pre-allocates per-(device, stream) hybrid TC side stream, events, and cold scratch outside CUDA Graph capture.
+/// No-op when disabled or on non-CUDA / < SM80 devices.
+void poly_moe_hybrid_tc_prepare(int max_rr, int n_ff, void* stream = nullptr) noexcept;
+
+namespace detail {
+
+/// Internal CUDA SM80+ hybrid Hot-TC + Cold-SIMT dispatcher (returns false cleanly when unsupported or unready).
+bool poly_moe_hybrid_tc_run(int gu_type, int d_type, const PolyMoeFusedArgs& args, void* stream);
+
+/// Internal SIMT cold-bucket launcher reusing poly_gu_fused_kernel + poly_down_lds_kernel on pre-built groups.
+bool poly_moe_fused_run_cold(int gu_type, int d_type, const PolyMoeFusedArgs& args, int max_cn, int grid_y_cap,
+                             void* stream);
+
+}  // namespace detail
+
 }  // namespace strata::poly

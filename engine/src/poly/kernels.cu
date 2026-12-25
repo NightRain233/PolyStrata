@@ -305,6 +305,7 @@ inline bool gemv_rows_bf16_vec8_fit(const void* w1, const void* w2, const float*
 
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 std::atomic<int> g_bf16_wide_gemv_override{-1};
+std::atomic<int> g_fuse_sh_gate_wide_override{-1};
 
 __device__ __forceinline__ float bf16_vec8_dot8(uint4 raw, float4 a, float4 b) {
     return fmaf(__uint_as_float(raw.x << 16), a.x,
@@ -721,6 +722,13 @@ void gemv(const W* w, const float* x, float* y, int n_in, int n_out, int rows_pe
 #endif
     const int threads = n_in >= 128 ? sum_threads(n_in) : 32;
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (cuda_fuse_sh_gate_wide_enabled() &&
+        n_out == 1 && rows_per_x == 1 && rows >= 32 && (n_in & 3) == 0 &&
+        ((reinterpret_cast<uintptr_t>(x) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(w) & (sizeof(W) == 2 ? 7u : 15u)) == 0u)) {
+        gemv_vec1_kernel<W><<<(rows + 7) >> 3, 256, 0, (cudaStream_t) stream>>>(w, x, y, n_in, rows);
+        return;
+    }
     if constexpr (std::is_same_v<W, uint16_t>) {
         if (rows_per_x == n_out && cuda_bf16_wide_gemv_enabled() &&
             cuda_bf16_wide_gemv_fit(w, nullptr, x, n_in, n_out, 0, rows)) {
@@ -4914,6 +4922,20 @@ bool cuda_bf16_wide_gemv_enabled() noexcept {
 void cuda_bf16_wide_gemv_override(int mode) noexcept {
     g_bf16_wide_gemv_override.store(mode, std::memory_order_relaxed);
 }
+
+bool cuda_fuse_sh_gate_wide_enabled() noexcept {
+    const int ov = g_fuse_sh_gate_wide_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool env_on = [] {
+        const char* v = std::getenv("STRATA_POLY_CUDA_FUSE_SH_GATE_WIDE");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    return env_on;
+}
+
+void cuda_fuse_sh_gate_wide_override(int mode) noexcept {
+    g_fuse_sh_gate_wide_override.store(mode, std::memory_order_relaxed);
+}
 #endif
 
 void gemv_f32(const float* w, const float* x, float* y, int n_in, int n_out, int rows_per_x, int rows, void* stream) {
@@ -4938,7 +4960,8 @@ void gemv_pair(int type, const void* w1, const void* w2, const float* x, float* 
 #endif
     const int threads = n_in >= 128 ? sum_threads(n_in) : 32;
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-    if (type == 1 && cuda_bf16_wide_gemv_enabled() &&
+    if (type == 1 &&
+        (cuda_bf16_wide_gemv_enabled() || (cuda_fuse_sh_gate_wide_enabled() && n_out2 == 1)) &&
         cuda_bf16_wide_gemv_fit(w1, w2, x, n_in, n_out1, n_out2, rows)) {
         launch_gemv_rows_bf16_wide((const uint16_t*) w1, (const uint16_t*) w2, x, y1, y2,
                                    n_in, n_out1, n_out2, rows, cs(stream));

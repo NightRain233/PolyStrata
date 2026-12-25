@@ -1,5 +1,7 @@
 #pragma once
 
+#include "cuda_hw_topo.hpp"
+
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
@@ -461,9 +463,21 @@ inline size_t bulk_pin_mirror_cap_bytes_for(uint64_t total_ram_bytes, uint64_t a
 }
 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+inline bool bulk_pin_mirror_explicit_env_on() noexcept {
+    const char* v = std::getenv("STRATA_POLY_BULK_PIN_MIRROR");
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+
 inline bool bulk_pin_mirror_enabled() noexcept {
     const char* v = std::getenv("STRATA_POLY_BULK_PIN_MIRROR");
-    return v && v[0] == '1' && v[1] == '\0';
+    if (v != nullptr && v[0] != '\0') return v[0] == '1' && v[1] == '\0';
+#if !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    const char* m = std::getenv("STRATA_POLY_MIRROR");
+    if (m != nullptr && m[0] == '0') return false;
+    return cuda_detail::active_cuda_tier_defaults().bulk_pin_mirror;
+#else
+    return false;
+#endif
 }
 
 inline uint64_t bulk_pin_mirror_cap_mib_env() noexcept {

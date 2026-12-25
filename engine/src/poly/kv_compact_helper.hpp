@@ -1,6 +1,8 @@
 // src/poly/kv_compact_helper.hpp - opt-in lazy KV compact table refresh helpers (STRATA_POLY_LAZY_KV_COMPACT=1).
 #pragma once
 
+#include "cuda_hw_topo.hpp"
+
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
@@ -15,13 +17,20 @@ constexpr bool parse_lazy_kv_compact_env(const char* v) noexcept {
     return v != nullptr && v[0] == '1' && v[1] == '\0';
 }
 
-/// Cached process-level check for STRATA_POLY_LAZY_KV_COMPACT=1 (default OFF).
+/// Process-level check for STRATA_POLY_LAZY_KV_COMPACT (explicit env overrides CudaTierDefaults).
 inline bool lazy_kv_compact_enabled() noexcept {
-    static const bool on = []() noexcept {
+    static const int env = []() noexcept {
         const char* v = std::getenv("STRATA_POLY_LAZY_KV_COMPACT");
-        return v && v[0] == '1' && parse_lazy_kv_compact_env(v);
+        if (!v || !*v) return -1;
+        return (v[0] == '1' && parse_lazy_kv_compact_env(v)) ? 1 : 0;
     }();
-    return on;
+    if (env >= 0) return env != 0;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    return cuda_detail::active_cuda_tier_defaults().lazy_kv_compact;
+#else
+    return false;
+#endif
 }
 
 /// Exception-safe RAII guard setting Engine::in_take_bound_ true while Engine::take_bound()

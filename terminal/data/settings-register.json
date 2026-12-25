@@ -4991,26 +4991,53 @@
   {
    "name": "STRATA_CUDA_AUTOTUNE",
    "backends": [
-    "cuda"
+    "cuda-hip"
    ],
    "reads": [
     {
      "file": "engine/src/poly/cuda_hw_topo.cpp",
      "line": 201,
-     "backend": "cuda",
+     "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/cuda_hw_topo.cpp",
      "line": 210,
-     "backend": "cuda",
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1072,
+     "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
    "parse": "string",
    "default_state": null,
    "code_default": null,
-   "engine_sets": [],
+   "engine_sets": [
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1122
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1124
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1126
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1128
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1131
+    }
+   ],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
@@ -5018,7 +5045,7 @@
    "doc_mentions": [],
    "status": "rollback",
    "owner": "cuda/poly",
-   "note": "Master CUDA hardware-tier autotune toggle for verified Bucket A defaults (engine/src/poly/cuda_hw_topo.cpp:201). Default OFF in Phase 4a (unset/0/off/false/no keeps byte-identical origin/main baseline); set =1/on/true/yes/auto to activate verified hardware-tier defaults (sm120-8g-wddm-32g, sm120-96g-linux); explicit per-feature env vars always override.",
+   "note": "Master CUDA hardware-tier autotune toggle for verified Bucket A defaults (engine/src/poly/cuda_hw_topo.cpp:201). Default ON in Phase 4c on strictly whitelisted verified tiers (sm120-96g-linux, sm89-24g-linux-resident, sm89-24g-linux-partial, sm120-8g-wddm-32g); unmeasured hardware remains byte-identical baseline. Set =0/off/false/no for instant pre-Phase-4 baseline rollback; explicit per-feature env vars always override.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -46283,13 +46310,20 @@
   {
    "name": "STRATA_PLE_GLOBAL_PREFETCH",
    "backends": [
+    "cuda",
     "cuda-hip"
    ],
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 1125,
+     "line": 1381,
      "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 7236,
+     "backend": "cuda",
      "fn": "getenv"
     }
    ],
@@ -46309,7 +46343,7 @@
    "last_date": "2026-12-23",
    "status": "rollback",
    "owner": "poly",
-   "note": "Qwen4 prompt-wide PLE deduplication, single-window ascending-LBA PleReader::issue() with zero-reissue consumption, cross-window async prefetch, bounded prompt-scoped heavy-hitter cache, and opt-in --ple-mmap batch dedup + offset-sort (0/1/on/off/true/false). Default ON strictly on <= 18 GiB Metal Macs with --ple-direct (measured +42% 64K Prefill, 14.4x less PLE wait, +5.6% Decode on 16 GB M4); default OFF on > 18 GiB Macs, --ple-mmap, and CUDA/HIP/SYCL. Set 0 to roll back.",
+   "note": "Qwen4 prompt-wide PLE deduplication, single-window ascending-LBA PleReader::issue() with zero-reissue consumption, cross-window async prefetch, bounded prompt-scoped heavy-hitter cache, and opt-in --ple-mmap batch dedup + offset-sort (0/1/on/off/true/false). Default ON strictly on <= 18 GiB Metal Macs with --ple-direct (measured +42% 64K Prefill, 14.4x less PLE wait, +5.6% Decode on 16 GB M4); default OFF on > 18 GiB Macs, --ple-mmap, and CUDA/HIP/SYCL. Set 0 to roll back. Also default ON on verified CUDA sm120-8g-wddm-32g when --ple-direct is active under STRATA_CUDA_AUTOTUNE; set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -47370,13 +47404,13 @@
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 274,
+     "line": 282,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -47389,10 +47423,10 @@
    "since": null,
    "last_commit": "cf9758e395",
    "last_date": "2026-12-25",
-   "status": "opt-in",
+   "status": "retire-candidate",
    "owner": "poly-engine",
-   "note": "Default OFF (0); set =1 to chunk BCO (co_read) lead and follower prefill tokens into bounded pieces with decode-burst yields between pieces when --batch slots are active.",
-   "retire_after": "",
+   "note": "Falsified on concurrent agent soak (3.22x ITL p95 regression and -9.4% burst throughput; hard-disabled in CudaHwTopo; engine/src/poly/main.cpp:282).",
+   "retire_after": "0.2.21",
    "retired_in": ""
   },
   {
@@ -47573,14 +47607,14 @@
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 4376,
+     "line": 296,
      "backend": "cuda-hip",
-     "fn": "env_flag_truthy"
+     "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "off",
-   "code_default": "0",
+   "default_state": null,
+   "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
@@ -47592,9 +47626,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "poly-engine",
-   "note": "Default OFF (0); set =1 to resume already GPU-resident BCO followers in place under multi-resident GPU pooling instead of resetting and cold re-prefilling from pos 0.",
+   "note": "Pass-0 warm GPU-resident follower resumption in batch co_read scheduling. Default ON on verified sm120-96g-linux and sm89-24g-linux-resident under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -47738,13 +47772,13 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 17548,
+     "line": 928,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -47757,9 +47791,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "poly",
-   "note": "1: pre-arm Layer::card=1 on Token 0 under CUDA/HIP GPU doorbell in Engine::run() so the whole-pass graph captures directly without throwaway per-layer graphs; opt-in, default OFF leaving Metal/SYCL and the default path untouched (engine/src/poly/engine.cpp)",
+   "note": "Pre-arm Layer::card=1 on Token 0 under CUDA doorbell so the whole-pass graph captures directly. Default ON on verified sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -47810,13 +47844,13 @@
    "reads": [
     {
      "file": "engine/src/poly/bell_obs.hpp",
-     "line": 91,
+     "line": 93,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -47829,9 +47863,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "poly",
-   "note": "Opt-in (default OFF; accepts 1/true/yes/on ASCII case-insensitively): adaptive exponential backoff for cudaEventQuery() polling inside Engine::bell_serve() (stride 64 through spin 256, 256 through 4096, 1024 beyond 4096; resets to spin 1 after each doorbell ring), reducing driver query overhead during long hybrid CPU+GPU decode steps while keeping the fixed 64-spin path unchanged when OFF (engine/src/poly/bell_obs.hpp, engine/src/poly/engine.cpp).",
+   "note": "Adaptive exponential idle-spin backoff for GPU doorbell event queries. Default ON on verified sm120-8g-wddm-32g and sm89-24g-linux-partial under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -47914,15 +47948,28 @@
    "reads": [
     {
      "file": "engine/src/poly/bulk_pin_mirror.hpp",
-     "line": 443,
+     "line": 467,
      "backend": "cuda",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": null,
    "code_default": null,
-   "engine_sets": [],
+   "engine_sets": [
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1043
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1098
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1100
+    }
+   ],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
@@ -47933,9 +47980,9 @@
    "since": null,
    "last_commit": "31984ad8a4",
    "last_date": "2026-12-24",
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "poly",
-   "note": "1: opt-in immutable contiguous-plane bulk pinned host mirror (1..8 VirtualAlloc/posix_memalign + cudaHostRegisterPortable slabs with partial-prefix retention on OOM) for coalesced 2-call H2D Copy Engine staging on CUDA; default OFF leaving legacy mirror and staging paths byte-identical (engine/src/poly/bulk_pin_mirror.hpp, engine/src/poly/engine.cpp)",
+   "note": "Bulk host-pinned cold-expert mirror slabs with dynamic host-RAM headroom cap. Default ON on verified sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -48563,18 +48610,25 @@
   {
    "name": "STRATA_POLY_CPU_NVFP4_AVX512",
    "backends": [
+    "cuda",
     "cuda-hip"
    ],
    "reads": [
     {
      "file": "engine/src/poly/cpu_experts.cpp",
-     "line": 354,
+     "line": 355,
      "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/cpu_nvfp4_avx512_test.cpp",
+     "line": 137,
+     "backend": "cuda",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -48587,9 +48641,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "poly",
-   "note": "Opt-in EVEX AVX-512 VNNI multi-token NVFP4 (type 40) CPU expert dot kernel for gate/up/down projections (accepts 1/true/on/yes, default off; engine/src/poly/cpu_experts.cpp).",
+   "note": "EVEX AVX-512 VNNI multi-token NVFP4 CPU routed-expert dot kernel. Default ON on verified sm120-8g-wddm-32g when runtime CPUID reports AVX-512 VNNI under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -48702,13 +48756,13 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 16604,
+     "line": 918,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -48721,9 +48775,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "poly",
-   "note": "Opt-in async post-prefill expert-cache loan return after STRATA_POLY_CUDA_MOE_AGG=1 (default off; accepts 1/true/on/yes). Skips synchronous finish_async_loan_return(true) in end_read() and Decode-sized Engine::run() (via settle_swaps(false)) so loan_ret_ streams 64-expert batches on up_ while Decode polls finish_async_loan_return(false); freeze_experts_ and all memory/layout mutations always drain synchronously.",
+   "note": "Asynchronous post-prefill VMM loan return overlapped with Decode on CUDA. Default ON on verified sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -48735,15 +48789,20 @@
    "reads": [
     {
      "file": "engine/src/poly/cuda_agg_defer_save.hpp",
-     "line": 51,
+     "line": 55,
      "backend": "cuda",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": null,
    "code_default": null,
-   "engine_sets": [],
+   "engine_sets": [
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 920
+    }
+   ],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
@@ -48754,9 +48813,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "poly",
-   "note": "Opt-in deferred save_layer() D2H via 4-slot (2-slot fallback) x 4 MiB D2D snapshot ring carved from the temporary cuda_agg VMM loan and drained on dedicated non-blocking stream save_st_ (1/true/on/yes; default off, CUDA only). Avoids single-Copy-Engine head-of-line stalls on st_ behind cold-expert H2D during cuda_agg prefill without contending on up_, with direct D2H fallback on tight VRAM, unpinned mark destinations, or slot overflow.",
+   "note": "Deferred save_layer() D2H via D2D snapshot buffer and dedicated save_st_ stream during CUDA token-aggregated MoE prefill. Default ON on verified sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -48768,15 +48827,28 @@
    "reads": [
     {
      "file": "engine/src/poly/cuda_moe_agg.hpp",
-     "line": 92,
+     "line": 104,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": null,
    "code_default": null,
-   "engine_sets": [],
+   "engine_sets": [
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1044
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1102
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1104
+    }
+   ],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
@@ -48787,9 +48859,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "poly",
-   "note": "Opt-in CUDA/HIP Window-Outer 1x single-stream CPU embed + 2-slot async H2D + 0-ULP GPU broadcast_streams_f32 (default off; accepts 1/true/on/yes). Eliminates redundant multi-stream CPU memcpy replication and per-pack sync_st(\"embed\") stalls for multi-stream Hyper-Connections models.",
+   "note": "GPU stream broadcast of token embeddings during CUDA token-aggregated MoE prefill. Default ON on verified sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -48801,119 +48873,13 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 16598,
+     "line": 885,
      "backend": "cuda-hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "int",
-   "default_state": "off",
-   "code_default": "0",
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
-   "since": null,
-   "last_commit": null,
-   "last_date": null,
-   "status": "opt-in",
-   "owner": "poly",
-   "note": "Opt-in sub-layer ring staging inside existing stage_bytes_ for CUDA/HIP Window-Outer cuda_moe_rows_agg (0/unset=off, 1=3 slots, 2..4=2..4 slots, >4 clamped to 4). Overlaps cold-expert H2D DMA on up_ with GPU MoE compute on st_ across chunks and layer boundaries (0 extra VRAM), unlocks STRATA_POLY_CUDA_AGG_WIN_OUTER up to 20480 tokens, enables per-pack direct NVFP4 x2 quantization into cuda_agg_xq_ (eliminating cuda_agg_xn_), balances Window-Outer partitions, and skips redundant cold-page release syncs when host RAM headroom is plentiful.",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_POLY_CUDA_AGG_RING_STAGE_CAP_MIB",
-   "backends": [
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/engine.cpp",
-     "line": 16600,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "string",
-   "default_state": "off",
-   "code_default": "0",
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
-   "since": null,
-   "last_commit": null,
-   "last_date": null,
-   "status": "opt-in",
-   "owner": "poly",
-   "note": "Opt-in stage_map_ widening cap in MiB for single-window cuda_agg prompts when STRATA_POLY_CUDA_AGG_RING_STAGE >= 2 is active (0/unset=off, auto=192 MiB, integer clamped to [64, 1024] MiB). Bounds widen_stage() while enforcing >= stage_narrow_ and >= K * align256(max_exp + kTail + 256) so every MoE layer keeps per_slot >= 1, and switches RingStagePipe plan_ahead() to uncapped mode so all cold experts stream through the K-slot ring with zero overflow.",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_POLY_CUDA_AGG_WIN_OUTER",
-   "backends": [
-    "cuda",
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/engine.cpp",
-     "line": 17500,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/src/poly/qwen4.cpp",
-     "line": 6651,
-     "backend": "cuda",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "int",
-   "default_state": "off",
-   "code_default": "0",
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
-   "since": null,
-   "last_commit": null,
-   "last_date": null,
-   "status": "opt-in",
-   "owner": "poly",
-   "note": "Opt-in Window-Outer multi-window prefill mode for STRATA_POLY_CUDA_MOE_AGG=1 (0/unset=off, 1=8192 tokens, positive integer clamped to [2048, 16384] by default or [2048, 20480] when STRATA_POLY_CUDA_AGG_RING_STAGE > 0). Eliminates host residual h_res_buf_ PCIe traffic and enables deferred layer_tail across multi-window prefills, with automatic OOM fallback.",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_POLY_CUDA_BF16_TC_DECODE",
-   "backends": [
-    "cuda"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/bf16_tc_decode.cu",
-     "line": 239,
-     "backend": "cuda",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -48926,9 +48892,108 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "poly",
-   "note": "1: opt-in SM80+ BF16 Tensor Core warp-split-K decode kernel (m16n8k16, rows 8..64, single/paired n_out1+n_out2 >= 1024, zero extra VRAM, CUDA Graph safe; default OFF; engine/src/poly/bf16_tc_decode.cu)",
+   "note": "Sub-layer ring-staging slot count inside stage_bytes_ for CUDA token-aggregated MoE prefill. Default 3 on verified sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE; 0 on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_CUDA_AGG_RING_STAGE_CAP_MIB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 895,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "poly",
+   "note": "Staging cap in MiB (or 'auto'=192 MiB) for CUDA ring-staged MoE prefill. Default 192 MiB on verified sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE; 0 on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_CUDA_AGG_WIN_OUTER",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 906,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "poly",
+   "note": "Window-Outer token budget for CUDA token-aggregated MoE prefill. Default 17408 on verified sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE; 0 on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_CUDA_BF16_TC_DECODE",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/bf16_tc_decode.cu",
+     "line": 240,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "poly",
+   "note": "SM80+ BF16 Tensor Core warp-split-K decode GEMM for wide BF16 dense projections (rows 8..64). Default ON on verified sm120-96g-linux under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -48947,7 +49012,7 @@
     },
     {
      "file": "engine/src/poly/kernels.cu",
-     "line": 4615,
+     "line": 4902,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -48955,7 +49020,24 @@
    "parse": "flag",
    "default_state": null,
    "code_default": null,
-   "engine_sets": [],
+   "engine_sets": [
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 961
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 974
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 987
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1027
+    }
+   ],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
@@ -48966,9 +49048,9 @@
    "since": null,
    "last_commit": "4197099e42",
    "last_date": "2026-12-25",
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "poly",
-   "note": "Opt-in wide BF16 multi-row GEMV on CUDA (default OFF): enables 1-row/CTA vec8_wide and 4-row/CTA vec8_4out kernels for 1 <= rows <= 64 inside CUDA Graphs for single gemv_bf16 and paired gemv_pair.",
+   "note": "Wide multi-row BF16 GEMV for rows 1..64 on CUDA. Default ON on verified sm120-96g-linux and sm89-24g-linux-resident under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -48980,13 +49062,13 @@
    "reads": [
     {
      "file": "engine/src/poly/canon_wkey.hpp",
-     "line": 33,
+     "line": 36,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/canon_wkey_test.cpp",
-     "line": 143,
+     "line": 146,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -48994,7 +49076,12 @@
    "parse": "string",
    "default_state": null,
    "code_default": null,
-   "engine_sets": [],
+   "engine_sets": [
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 922
+    }
+   ],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
@@ -49005,9 +49092,9 @@
    "since": null,
    "last_commit": "faa8be7625",
    "last_date": "2026-12-24",
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "poly",
-   "note": "1: canonicalize whole-step CUDA/HIP graph cache keys (wkey) by batch-wide max room_key + GDN mode + CoW mask instead of per-row, per-layer head_key() tuples on Qwen4 multi-segment batch attention (default OFF; always inactive on Metal/SYCL; engine/src/poly/canon_wkey.hpp)",
+   "note": "Canonical whole-step CUDA Graph cache keys for multi-segment batch attention. Default ON on verified sm120-8g-wddm-32g, sm120-96g-linux, sm89-24g-linux-resident, and sm89-24g-linux-partial under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -49052,7 +49139,47 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 681,
+     "line": 715,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "poly",
+   "note": "CUDA Graph capture for Qwen4::draft_rows_of() batched draft decode. Default ON on verified sm120-96g-linux and sm89-24g-linux-resident under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_CUDA_FUSE_SH_GATE_WIDE",
+   "backends": [
+    "cuda",
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/bf16_wide_gemv_test.cu",
+     "line": 145,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/kernels.cu",
+     "line": 4923,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -49073,7 +49200,7 @@
    "last_date": null,
    "status": "opt-in",
    "owner": "poly",
-   "note": "Opt-in (=1) CUDA graphed fast path for Qwen4::draft_rows_of() (--batch-mtp): enables GPU-resident moe_card, SM80+ m16n8k32 indexed draft head, single-launch batched q4_likeliest_remap_batch, and CUDA Graph capture with 0 MB extra VRAM.",
+   "note": "Opt-in wide shared-expert gate fusion on CUDA (default OFF): allows Qwen4::fuse_sh_gate() up to 64 rows when in_step_ && all_cached(), routes paired BF16 (n_out2 == 1) through wide vec8 GEMV, and guards standalone n_out == 1 (rows >= 32) with gemv_vec1_kernel.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -49113,15 +49240,20 @@
    "reads": [
     {
      "file": "engine/src/poly/cuda_step_r64.hpp",
-     "line": 60,
+     "line": 129,
      "backend": "cuda",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": null,
    "code_default": null,
-   "engine_sets": [],
+   "engine_sets": [
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 925
+    }
+   ],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
@@ -49132,9 +49264,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "poly",
-   "note": "1: upload token_embd.weight to CUDA VRAM (when free_vram > emb_bytes + 512 MiB on all-cached single-GPU) and gather embeddings on GPU in step()/step_windows()/draft_rows_of() via q4_embed_gather (default OFF).",
+   "note": "Device-resident token embedding gather for all-cached single-GPU CUDA decode (gated on !dump and > 512 MiB free VRAM). Default ON on verified sm120-96g-linux under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -49146,27 +49278,48 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4_gr_planes_mma.cu",
-     "line": 542,
+     "line": 543,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/qwen4_gr_planes_mma_test.cu",
-     "line": 188,
+     "line": 229,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/qwen4_gr_planes_mma_test.cu",
-     "line": 205,
+     "line": 246,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "on",
+   "default_state": null,
    "code_default": null,
-   "engine_sets": [],
+   "engine_sets": [
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 959
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 972
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 985
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 998
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1025
+    }
+   ],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
@@ -49177,9 +49330,9 @@
    "since": null,
    "last_commit": "1f98f7a26c",
    "last_date": "2026-12-25",
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "cuda/poly",
-   "note": "strata-poly CUDA SM80+ Qwen4: =1 enables in-place q8_planes INT8 Tensor Core GR down/up kernels and float4+sub-warp Q8_1 gr_norm fast path (default OFF, 0 MiB extra VRAM)",
+   "note": "In-place q8_planes INT8 Tensor Core GR down/up kernels and float4+sub-warp Q8_1 gr_norm fast path (0 MiB extra VRAM). Default ON on verified sm120-96g-linux and sm89-24g-linux-resident under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -49191,13 +49344,13 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cu",
-     "line": 7790,
+     "line": 7791,
      "backend": "cuda",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -49205,9 +49358,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "cuda/poly",
-   "note": "Opt-in (default OFF; =1 enables): Qwen4 CUDA Gated-Residual prefill fast path skipping unused Q8_1 quantization on batched prefill (engaging float4 q4_gr_gate_mean_kernel and QUANT=false q4_gr_up_mean_tc_kernel) and enabling the 2-float4 register path for n_embd==2048 in q4_gr_norm_kernel (engine/src/poly/qwen4.cpp, engine/src/poly/qwen4.cu).",
+   "note": "CUDA GR prefill fast paths (skip unused Q8_1 quantization and vec4 gr_norm for n_embd==2048). Default ON on verified sm120-8g-wddm-32g and sm89-24g-linux-resident under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -49219,23 +49372,42 @@
    "reads": [
     {
      "file": "engine/src/poly/canon_wkey.hpp",
-     "line": 46,
+     "line": 71,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/canon_wkey_test.cpp",
+     "line": 333,
      "backend": "cuda",
      "fn": "getenv"
     }
    ],
-   "parse": "flag",
-   "default_state": "off",
+   "parse": "string",
+   "default_state": null,
    "code_default": null,
-   "engine_sets": [],
+   "engine_sets": [
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 923
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1005
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1016
+    }
+   ],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "poly",
-   "note": "1: upload per-step sequence/segment metadata (Q4StepIndirectMeta) to device before CUDA Graph replay/capture so whole-step graph wkeys omit rseq[]/rsnap_slot[]/counts[] and batch_mtp_rr stays fixed when cap >= n_act; covers R < kStageRows (31) on origin/main and scales to R <= 64 when wider step graphs are enabled (default OFF; CUDA-only; engine/src/poly/canon_wkey.hpp)",
+   "note": "Device-indirect whole-step CUDA Graph cache keys eliminating per-slot graph rebuilds (auto-excluded when STRATA_POLY_CUDA_KV_COW=1 is set). Default ON on verified sm120-96g-linux under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -49270,19 +49442,45 @@
   {
    "name": "STRATA_POLY_CUDA_MOE_AGG",
    "backends": [
-    "cuda",
     "cuda-hip"
    ],
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 17495,
+     "line": 875,
      "backend": "cuda-hip",
      "fn": "getenv"
-    },
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "poly",
+   "note": "CUDA large-M token-aggregated MoE prefill for partial-cache models using temporary VMM loans and grouped MMA sub-batches. Default ON on verified sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_CUDA_MOE_HYBRID_TC",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
     {
-     "file": "engine/src/poly/qwen4.cpp",
-     "line": 6648,
+     "file": "engine/src/poly/moe_grouped_tc.cu",
+     "line": 2057,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -49303,7 +49501,7 @@
    "last_date": null,
    "status": "opt-in",
    "owner": "poly",
-   "note": "Opt-in CUDA/HIP large-M token-aggregated MoE prefill (=1 only; default off). Aggregates multi-pack prefill windows up to 4096 tokens using temporary VMM loan/reclaim (cuda_agg_take()/cuda_agg_give()), coarse descending-count grouped INT8/NVFP4 MMA sub-batches, race-free moe_gather_add, and 6-slot monotonic residual ring.",
+   "note": "1: CUDA SM80+ 2-stream hybrid grouped MoE fast path for n_tok > 32 (rr <= 512) splitting hot experts (HOT_MIN=8, TILE_CN=32) to mma.sync.m16n8k32 INT8 Tensor Core GU+Down kernels (Q4_K/Q5_K/Q6_K/Q8_0) concurrently with cold experts on a per-(device, stream) side stream running SIMT poly_gu_fused+poly_down_lds, graph-capturable via event fork/join; n_tok <= 32 stays byte-identical on SIMT/tiled (default OFF; always inactive on HIP/Metal/SYCL/<sm_80; engine/src/poly/moe_grouped_tc.cu)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -49338,7 +49536,8 @@
   {
    "name": "STRATA_POLY_CUDA_MOE_TILED",
    "backends": [
-    "cuda"
+    "cuda",
+    "cuda-hip"
    ],
    "reads": [
     {
@@ -49346,10 +49545,16 @@
      "line": 2098,
      "backend": "cuda",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/moe_grouped_test.cu",
+     "line": 421,
+     "backend": "cuda-hip",
+     "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -49357,9 +49562,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "poly",
-   "note": "1: CUDA-only parallel SMEM-histogram 2-bucket hot-first work-tile splitting (TILE_CN=4 at n_tok<=16, TILE_CN=8 and MAX_CN=8 at n_tok>16, dn NT=256 at n_tok>=48) for poly_moe_fused_run (default OFF; always inactive on HIP/Metal/SYCL; engine/src/poly/moe_grouped.cu)",
+   "note": "Tiled grouped MoE decode GEMM on CUDA. Default ON on verified sm120-96g-linux under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -49371,15 +49576,40 @@
    "reads": [
     {
      "file": "engine/src/poly/cuda_step_r64.hpp",
-     "line": 45,
+     "line": 104,
      "backend": "cuda",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": null,
    "code_default": null,
-   "engine_sets": [],
+   "engine_sets": [
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 924
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 958
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 971
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 984
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 997
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1024
+    }
+   ],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
@@ -49390,9 +49620,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "poly",
-   "note": "1: lift all-cached single-GPU CUDA step() decode row cap from 31 to 64 inside whole-step CUDA Graphs (with 64-entry graph cache and graph-safe wide_mmvq/native_mmvq dispatch; default OFF).",
+   "note": "CUDA R=32..64 all-cached single-GPU step() decode scaling (requires wide-row companion kernels; auto-excluded if any partner env is explicitly 0 or --dump is active). Default ON on verified sm120-96g-linux and sm89-24g-linux-resident under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -49533,13 +49763,20 @@
   {
    "name": "STRATA_POLY_DEMOTE_RECLAIM",
    "backends": [
-    "cuda-hip"
+    "cuda-hip",
+    "metal"
    ],
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 16119,
+     "line": 851,
      "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 17324,
+     "backend": "metal",
      "fn": "getenv"
     }
    ],
@@ -49557,9 +49794,9 @@
    "since": null,
    "last_commit": "4ff0808305",
    "last_date": "2026-12-25",
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "poly",
-   "note": "Default OFF (0); set =1 to skip non-forced demote_kv() when whole KV fits within kv_stage_resident (with proactive demote on decode overflow) and drain un-lent pending loan cuts back into the expert cache immediately after post-prefill KV trim (engine/src/poly/engine.cpp).",
+   "note": "VMM reclaim of demoted expert cache slabs back to the pool. Default ON on verified sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -49571,13 +49808,13 @@
    "reads": [
     {
      "file": "engine/src/poly/dense_tc.cu",
-     "line": 504,
+     "line": 505,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -49590,9 +49827,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "poly",
-   "note": "Opt-in (=1 enables, default OFF): on-the-fly quantized dense weight (Q4_K/Q5_K/Q6_K/IQ4_XS) -> q8_planes INT8 Tensor Core prefill GEMM in DenseTc on CUDA SM80+ with 0 bytes permanent Decode VRAM (freed in end_read(); engine/src/poly/dense_tc.cu, engine/src/poly/dense_q8_requant.cu)",
+   "note": "On-the-fly quantized dense weight -> q8_planes INT8 Tensor Core prefill GEMM on CUDA SM80+. Default ON on verified sm120-8g-wddm-32g and sm89-24g-linux-resident under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -49736,15 +49973,20 @@
    "reads": [
     {
      "file": "engine/src/poly/dense_tc_note_policy.hpp",
-     "line": 41,
+     "line": 43,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": null,
    "code_default": null,
-   "engine_sets": [],
+   "engine_sets": [
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 915
+    }
+   ],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
@@ -49755,9 +49997,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "poly",
-   "note": "Opt-in (default OFF; set 1/true/on/yes): skip or narrow DenseTc::note() for output.weight during Engine::upload() so DenseTc::reserve() does not pre-allocate unused Q8_0 transposed-scale or BF16 scratch VRAM before expert cache sizing. Skips output.weight unless all_logits, wide window, or wide batch step can reach DenseTc (in which case Q8_0 output.weight notes activation width only without q8_wscale_, and non-Q8_0 notes in full).",
+   "note": "Skip DenseTc::note() pre-reservation on output.weight so unused scratch VRAM stays available for expert caching. Default ON on verified sm120-8g-wddm-32g and sm89-24g-linux-resident under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -51258,13 +51500,13 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 1482,
+     "line": 460,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -51277,9 +51519,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "poly",
-   "note": "1: capture position/token-independent non-MoE segments of Qwen4::draft_step() (pre-MoE, shared expert, post-MoE tail; routed MoE stays outside with 0 extra L40 VRAM) into CUDA/HIP graphs; opt-in, default OFF leaving Metal/SYCL and the default path untouched (engine/src/poly/qwen4.cpp)",
+   "note": "CUDA Graph capture for position/token-independent non-MoE segments of Qwen4::draft_step(). Default ON on verified sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -51464,7 +51706,7 @@
    "reads": [
     {
      "file": "engine/src/poly/sampler.hpp",
-     "line": 213,
+     "line": 216,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -51488,9 +51730,9 @@
    "since": null,
    "last_commit": "8a604fa560",
    "last_date": "2026-12-24",
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "poly",
-   "note": "Opt-in exact O(V) interval-certified top_p nucleus reduction for unconstrained top_k=0 sampling; off by default (engine/src/poly/sampler.hpp:213).",
+   "note": "Fast top-p/top-k host sampler shortlist path. Default ON on verified sm120-8g-wddm-32g, sm120-96g-linux, sm89-24g-linux-resident, and sm89-24g-linux-partial under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -51796,7 +52038,7 @@
    "reads": [
     {
      "file": "engine/src/poly/gpu_topk.cu",
-     "line": 331,
+     "line": 333,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -51810,9 +52052,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "poly",
-   "note": "1: opt-in CUDA GPU exact top-64 logits selection fast path with compact pinned D2H, O(64) lossless CPU sampling with boundary verification, and transparent single-row D2H fallback (default OFF; engine/src/poly/gpu_topk.cu)",
+   "note": "2-stage exact pigeonhole GPU top-64 logits selection kernel on CUDA. Default ON on verified sm120-96g-linux and sm89-24g-linux-resident under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -52041,15 +52283,20 @@
    "reads": [
     {
      "file": "engine/src/poly/gr_norm_q8_policy.hpp",
-     "line": 46,
+     "line": 49,
      "backend": "cuda",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": null,
    "code_default": null,
-   "engine_sets": [],
+   "engine_sets": [
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 916
+    }
+   ],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
@@ -52060,9 +52307,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "poly",
-   "note": "Opt-in (default 0, CUDA only): fuse Qwen4 Hyper-Connection RMSNorm directly into prefill_q8 activation quantization (skipping dead FP32 gr_xn_ write when gr_up_fused is active) and repack eligible Q8_0 hc_attn/ffn down/down_inject weights to q8_planes in-place.",
+   "note": "CUDA fused HC/GR RMSNorm -> direct q8_planes activation quantization and unmerged hc_*.down repack. Default ON on verified sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -52074,15 +52321,20 @@
    "reads": [
     {
      "file": "engine/src/poly/gr_q8_pair_policy.hpp",
-     "line": 29,
+     "line": 34,
      "backend": "cuda",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": null,
    "code_default": null,
-   "engine_sets": [],
+   "engine_sets": [
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 917
+    }
+   ],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
@@ -52093,9 +52345,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "poly",
-   "note": "Opt-in (default OFF; =1/true/on/yes): fuse unmerged Q8_0 gated-residual down and inject prefill projections into a single 2-segment INT8 Tensor Core GEMM launch sharing one quantized activation plane (engine/src/poly/gr_q8_pair_policy.hpp, engine/src/poly/qwen4.cpp).",
+   "note": "Fused 2-segment Q8_0 prefill GEMM for unmerged gated-residual down + inject projections. Default ON on verified sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -52142,15 +52394,20 @@
    "reads": [
     {
      "file": "engine/src/poly/hc_fp8_gr_opt_policy.hpp",
-     "line": 42,
+     "line": 46,
      "backend": "cuda",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": null,
    "code_default": null,
-   "engine_sets": [],
+   "engine_sets": [
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 918
+    }
+   ],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
@@ -52161,9 +52418,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "poly",
-   "note": "Opt-in (default 0; requires --hc-fp8 / STRATA_POLY_HC_FP8=1 on CUDA): load-time merges separate hc_*.down + hc_*.inject into a single row-scaled FP8 down_inject matrix for the 3-kernel decode PDL chain, and enables fused BF16 TC q4_gr_up_mean_tc + gr_xn-skipping norm_encode with out_inv for FP8 HC prefill.",
+   "note": "CUDA --hc-fp8 unmerged GR down+inject load-time merge and fused FP8 up+gate-mean prefill. Default ON on verified sm120-8g-wddm-32g when --hc-fp8 is active under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -52175,13 +52432,13 @@
    "reads": [
     {
      "file": "engine/src/poly/hc_fp8.cu",
-     "line": 1764,
+     "line": 1767,
      "backend": "cuda",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -52194,9 +52451,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "poly",
-   "note": "Opt-in (default 0; requires --hc-fp8 + STRATA_POLY_HC_FP8_GR_OPT=1 on CUDA SM89+): use native FP8 E4M3 m16n8k32 Tensor Core gr_up_mean_tc directly on row-scaled FP8 up weights in prefill, eliminating dequant_bf16 and reusing gr_wup_ scratch.",
+   "note": "CUDA --hc-fp8 Tensor Core up-projection kernel. Default ON on verified sm120-8g-wddm-32g when --hc-fp8 is active under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -53116,15 +53373,26 @@
    "reads": [
     {
      "file": "engine/src/poly/host_ram_guard_policy.hpp",
+     "line": 33,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/host_ram_guard_policy_test.cpp",
      "line": 30,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "off",
-   "code_default": "0",
-   "engine_sets": [],
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 914
+    }
+   ],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
@@ -53135,9 +53403,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "poly",
-   "note": "Opt-in host-RAM pressure guard and checkpoint-buffer retention (off by default; 1/true/on/yes enables): retains pinned checkpoint buffers up to 128 MiB across mild shrinks on discrete-VRAM hosts and halves their headroom floor up to 128 MiB, skips Windows read-only mmap VirtualUnlock when only pagefile commit is tight, tracks severe engine-shrink cooldowns independently (2000 ms consecutive cap, immediate mild->severe escalation), and subtracts pinned mirror bytes from Windows prefill read-ahead outside-expert accounting.",
+   "note": "Host-RAM pressure guard optimization (preserves <= 128 MiB checkpoint staging during mild shrink and avoids futile readonly-mmap drops on Windows). Default ON on verified sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -53182,25 +53450,25 @@
    "reads": [
     {
      "file": "engine/src/poly/poly_regression_test.cpp",
-     "line": 3823,
+     "line": 4432,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/poly_regression_test.cpp",
-     "line": 3823,
+     "line": 4432,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 435,
+     "line": 474,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -53213,9 +53481,9 @@
    "since": null,
    "last_commit": "04a28e68e5",
    "last_date": "2026-12-23",
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "poly",
-   "note": "Opt-in native FP16 QSA indexer idx_pool storage and scoring on CUDA/HIP (default OFF =0; =1 halves QSA idx_pool VRAM footprint and scoring bandwidth while preserving FP32 card-row compatibility).",
+   "note": "FP16 QSA index pool storage on CUDA (auto-coupled with STRATA_POLY_IDX_POOL_FP16_TC; auto-promotion yields to explicit STRATA_POLY_IDX_POOL_FP16_TC=0 and explicit STRATA_POLY_CUDA_KV_COW=1). Default ON on verified sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -53233,7 +53501,7 @@
     },
     {
      "file": "engine/src/poly/qwen4_qsa_idx_f16.cu",
-     "line": 416,
+     "line": 417,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -53252,9 +53520,9 @@
    "since": null,
    "last_commit": "35760452b0",
    "last_date": "2026-12-25",
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "poly",
-   "note": "Opt-in CUDA SM80+ Tensor Core FP16 QSA indexer prompt scorer (default OFF =0; =1 uses m16n8k16 FP16 MMA when STRATA_POLY_IDX_POOL_FP16=1 and rows>=16, leaving the SIMT tiled path bit-exact when OFF).",
+   "note": "SM80+ Tensor Core FP16 QSA prompt scorer paired with STRATA_POLY_IDX_POOL_FP16. Default ON on verified sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 (also disables auto FP16 pool) or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -53374,15 +53642,20 @@
    "reads": [
     {
      "file": "engine/src/poly/kv_compact_helper.hpp",
-     "line": 21,
+     "line": 23,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": null,
    "code_default": null,
-   "engine_sets": [],
+   "engine_sets": [
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 921
+    }
+   ],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
@@ -53393,9 +53666,9 @@
    "since": null,
    "last_commit": "1093858850",
    "last_date": "2026-12-24",
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "poly",
-   "note": "1: skips redundant Qwen4::refresh_kv_compact_table() inside Engine::take_bound() pointer-rebind passes and updates only bound_'s KV compact slice via a stack buffer without O(n_seq) seq_buf() scans; applies to Qwen4 on CUDA, HIP, and Metal (default OFF; engine/src/poly/kv_compact_helper.hpp, engine/src/poly/qwen4.cpp)",
+   "note": "Incremental per-sequence KV compact table refresh on bind. Default ON on verified sm120-8g-wddm-32g, sm120-96g-linux, sm89-24g-linux-resident, and sm89-24g-linux-partial under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -53727,6 +54000,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_MTP_BF16_TO_Q8",
+   "backends": [
+    "cuda-hip",
+    "metal",
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/mtp_bf16_q8.hpp",
+     "line": 49,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "1: convert BF16 routed expert tensors on MTP draft layers only (il >= n_layer_) to GGML Q8_0 in host memory at load time inside Engine::load_moe() so draft layers can enter VRAM and allow all_cached() = true across all backends while keeping trunk layers and target logits untouched (default OFF; engine/src/poly/mtp_bf16_q8.hpp).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_MTP_CUM",
    "backends": [
     "cuda-hip"
@@ -53946,15 +54249,20 @@
    "reads": [
     {
      "file": "engine/src/poly/nvfp4_down_scatter_policy.hpp",
-     "line": 46,
+     "line": 48,
      "backend": "cuda",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": null,
    "code_default": null,
-   "engine_sets": [],
+   "engine_sets": [
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 919
+    }
+   ],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
@@ -53965,9 +54273,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "poly",
-   "note": "Opt-in CUDA Blackwell sm_120 2-stage NVFP4 x2 pipeline (38,912 B SMEM, 2 CTAs/SM) and fused Down-projection weighted atomic scatter-add in cuda_moe_rows_agg() (default OFF; accepts 1/true/on/yes; compiles to false on Metal/SYCL/HIP).",
+   "note": "Blackwell sm_120 2-stage NVFP4 pipeline and fused Down-projection scatter-add. Default ON on verified sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -54012,7 +54320,7 @@
    "reads": [
     {
      "file": "engine/src/poly/nvfp4_swiglu_fuse_policy.hpp",
-     "line": 40,
+     "line": 44,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -54031,9 +54339,9 @@
    "since": null,
    "last_commit": "3087d7bf20",
    "last_date": "2026-12-24",
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "poly",
-   "note": "Opt-in (default OFF; accepts 1/true/on/yes ASCII case-insensitively): fuse SwiGLU + clamp directly into two-term NVFP4 activation quantization on Blackwell sm_120 (STRATA_PREFILL_NVFP4=w4a4x2) in both standard MoE prefill and cuda_moe_rows_agg when active, eliminating the FP32 hx_ HBM round-trip between gate/up and down projections (bit-exact 0-ULP vs swiglu_clamp_rows + nvfp4_x2_quantize; engine/src/poly/mmq_nvfp4_x2.cu).",
+   "note": "Blackwell sm_120 fused SwiGLU + clamp -> NVFP4-x2 activation quantization. Default ON on verified sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -54146,22 +54454,36 @@
   {
    "name": "STRATA_POLY_PARTIAL_WRITING_CHUNK",
    "backends": [
-    "cuda-hip",
-    "metal",
-    "sycl"
+    "cuda-hip"
    ],
    "reads": [
     {
      "file": "engine/src/poly/prefill_slice.hpp",
-     "line": 116,
+     "line": 118,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
    "parse": "int",
    "default_state": null,
-   "code_default": "0",
+   "code_default": null,
    "engine_sets": [
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1042
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1092
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1094
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1096
+    },
     {
      "file": "engine/src/poly/prefill_slice_test.cpp",
      "line": 514
@@ -54204,9 +54526,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "poly",
-   "note": "Default OFF (0); opt-in prefill piece size in tokens ([1024, 8192], multiple of 64) for partial-cache MoE models while other --batch slots are decoding. Values > prompt_batch (e.g. 2048/4096 for --prompt-batch 1024) yield n_calls >= 2 and enter Engine::read() layer-major mode instead of re-streaming cold experts per 512-token slice while preserving between-piece decode bursts; values <= prompt_batch enlarge the single eval() slice up to prompt_batch (all-cached and dense models untouched).",
+   "note": "Concurrent prefill writing chunk size for partial-cache MoE models. Default 4096 on verified sm120-8g-wddm-32g when --batch >= 2 and KV block cache is active under STRATA_CUDA_AUTOTUNE; 0 on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -54311,49 +54633,49 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 18949,
+     "line": 20310,
      "backend": "cuda",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/poly_regression_test.cpp",
-     "line": 2142,
+     "line": 2221,
      "backend": "cuda",
      "fn": "env_ring_off"
     },
     {
      "file": "engine/src/poly/poly_regression_test.cpp",
-     "line": 2182,
+     "line": 2261,
      "backend": "cuda",
      "fn": "env_ring_on"
     },
     {
      "file": "engine/src/poly/poly_regression_test.cpp",
-     "line": 2193,
+     "line": 2272,
      "backend": "cuda",
      "fn": "env_ring_on"
     },
     {
      "file": "engine/src/poly/poly_regression_test.cpp",
-     "line": 2203,
+     "line": 2282,
      "backend": "cuda",
      "fn": "env_ring_on"
     },
     {
      "file": "engine/src/poly/poly_regression_test.cpp",
-     "line": 2234,
+     "line": 2313,
      "backend": "cuda",
      "fn": "env_ring_on"
     },
     {
      "file": "engine/src/poly/poly_regression_test.cpp",
-     "line": 2258,
+     "line": 2337,
      "backend": "cuda",
      "fn": "env_ring_on"
     },
     {
      "file": "engine/src/poly/poly_regression_test.cpp",
-     "line": 2287,
+     "line": 2366,
      "backend": "cuda",
      "fn": "env_ring_on"
     }
@@ -54372,9 +54694,9 @@
    "since": null,
    "last_commit": "01cb75f34e",
    "last_date": "2026-12-24",
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "poly",
-   "note": "Default OFF (0); CUDA opt-in double-buffered pinned host staging ring with multi-threaded copy for save_rows()/load_rows() (1 = 64 MiB/half, N >= 16 = clamp(N, 16, 64) MiB/half).",
+   "note": "Pinned host staging ring size in MiB for batched row transfers. Default 64 MiB on verified sm120-96g-linux under STRATA_CUDA_AUTOTUNE; 0 on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -54422,23 +54744,23 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 6640,
+     "line": 6721,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
-   "parse": "string",
-   "default_state": "off",
-   "code_default": "0",
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "poly",
-   "note": "Opt-in Qwen4 PLE global-prefetch window stride on non-Metal backends (0/unset=off, byte-identical to read_rows_; positive integer clamped to [kStageRows, read_rows_]; 'auto' aligns to STRATA_POLY_CUDA_AGG_WIN_OUTER when STRATA_POLY_CUDA_MOE_AGG=1 is active). Enables cross-window prompt hot-cache and async next-window prefetch on long prompts.",
+   "note": "PLE global-prefetch window stride in tokens (or 'auto' aligned to CUDA MoE agg Window-Outer). Default 'auto' on verified sm120-8g-wddm-32g when --ple-direct is active under STRATA_CUDA_AUTOTUNE; 0 on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -54537,7 +54859,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 35023,
+     "line": 38440,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -54559,10 +54881,10 @@
    "since": null,
    "last_commit": "2e565cfb69",
    "last_date": "2026-12-09",
-   "status": "opt-in",
+   "status": "retire-candidate",
    "owner": "poly",
-   "note": "Opt-in (default off) prefill speedup: raises default prompt_batch to 2048 on >=20 GiB GPUs and allows Windows pinned expert mirror without subtracting OS file cache (engine/src/poly/engine.cpp)",
-   "retire_after": "",
+   "note": "Falsified on 8 GiB WDDM partial-cache prefill; superseded by STRATA_POLY_CUDA_MOE_AGG (engine/src/poly/engine.cpp:38440).",
+   "retire_after": "0.2.21",
    "retired_in": ""
   },
   {
@@ -54761,7 +55083,7 @@
    "reads": [
     {
      "file": "engine/src/poly/prefill_q8_gemm.cu",
-     "line": 147,
+     "line": 149,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -54775,7 +55097,24 @@
    "parse": "flag",
    "default_state": null,
    "code_default": null,
-   "engine_sets": [],
+   "engine_sets": [
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 960
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 973
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 986
+    },
+    {
+     "file": "engine/src/poly/cuda_hw_topo_test.cpp",
+     "line": 1026
+    }
+   ],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
@@ -54786,9 +55125,9 @@
    "since": null,
    "last_commit": "3cf36d08e7",
    "last_date": "2026-12-24",
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "poly",
-   "note": "=1: opt-in wide COLS=32/64 q8_planes INT8 Tensor Core decode dispatch for mmvq_multi/mmvq and fused shared-expert mmvq_swiglu_q8_1 on CUDA SM80+ (default OFF keeps COLS=16 ceiling byte-identical; engine/src/poly/prefill_q8_gemm.cu)",
+   "note": "Wide-N q8_planes INT8 Tensor Core decode/verify GEMM (ncols > 16). Default ON on verified sm120-96g-linux and sm89-24g-linux-resident under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -54866,19 +55205,19 @@
    "reads": [
     {
      "file": "engine/src/poly/prefill_q8_gemm.cu",
-     "line": 163,
+     "line": 171,
      "backend": "cuda",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/prefill_q8_gemm_test.cu",
-     "line": 479,
+     "line": 603,
      "backend": "cuda",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -54886,9 +55225,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "poly",
-   "note": "=1/true/on/yes: opt-in BK=64 (35,888 B SMEM, 2 CTAs/SM, 256 threads, 64B swizzle) SM90+/SM120 TMA 2D kernel for pre-unpacked q8_planes prefill GEMM (default OFF keeps BK=128 TMA path byte-identical; always false on HIP/Metal/SYCL; engine/src/poly/prefill_q8_gemm.cu)",
+   "note": "Blackwell sm_120 TMA BK=64 q8_planes INT8 Tensor Core GEMM. Default ON on verified sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -54907,7 +55246,7 @@
     },
     {
      "file": "engine/src/poly/qwen4_qsa_tc.cu",
-     "line": 111,
+     "line": 112,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -54926,9 +55265,9 @@
    "since": null,
    "last_commit": "73d6a2ebd0",
    "last_date": "2026-12-25",
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "poly",
-   "note": "1: opt-in 2-query paired NVFP4 QSA prompt attention kernel on CUDA SM80+ (G==8, unbounded 4-warp streaming merge over sorted sel_ids; default OFF; engine/src/poly/qwen4_qsa_tc.cu)",
+   "note": "Fused 2-pass NVFP4 QSA attention kernel on CUDA. Default ON on verified sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -55653,12 +55992,12 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 16468,
+     "line": 863,
      "backend": "cuda",
      "fn": "getenv"
     }
    ],
-   "parse": "string",
+   "parse": "flag",
    "default_state": null,
    "code_default": null,
    "engine_sets": [],
@@ -55672,9 +56011,9 @@
    "since": null,
    "last_commit": "e03f8bd779",
    "last_date": "2026-12-25",
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "poly",
-   "note": "1: on single-card CUDA VMM builds (guarded by !STRATA_GPU_METAL && !STRATA_GPU_SYCL && !STRATA_USE_HIP && !STRATA_VMM_RELEASE_WITH_ADDRESSES), end_read() unmaps the narrow expert staging buffer down to a >= 16 MiB (or one-expert) floor while keeping stage_'s virtual address intact and lends the freed VRAM to the expert cache during decode, restoring stage_narrow_ on demand before prefill staging. Default off.",
+   "note": "VMM decode-time lending of narrow stage_map_ down to >= 16 MiB floor. Default ON on verified sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -55760,7 +56099,7 @@
    "reads": [
     {
      "file": "engine/src/poly/stage_rest_coalesce.hpp",
-     "line": 36,
+     "line": 39,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -55779,9 +56118,9 @@
    "since": null,
    "last_commit": "1fb8a0d0ec",
    "last_date": "2026-12-24",
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "poly",
-   "note": "Default OFF (0); set to 1/true/on/yes to enable planar host packing and contiguous-run coalesced H2D staging for unmirrored experts in Engine::stage_rest() (engine/src/poly/stage_rest_coalesce.hpp, engine/src/poly/engine.cpp).",
+   "note": "Planar host packing and contiguous-run H2D coalescing in Engine::stage_rest(). Default ON on verified sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -56307,12 +56646,12 @@
    "reads": [
     {
      "file": "engine/src/poly/vmm_big_pool.hpp",
-     "line": 26,
+     "line": 28,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
-   "parse": "string",
+   "parse": "flag",
    "default_state": null,
    "code_default": null,
    "engine_sets": [
@@ -56339,9 +56678,9 @@
    "since": null,
    "last_commit": "274dc88d0c",
    "last_date": "2026-12-24",
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "poly/cuda",
-   "note": "Opt-in CUDA two-tier VMM handle pool for --vram-pool: keeps 2 MiB handles for KV/index/tail mappings and uses larger handles (STRATA_POLY_VMM_BIG_MIB, default 16 MiB) for bulk slabs (arena, stage, prompt, work, carry) with batched cuMemSetAccess and zero-waste on-demand splitting (default OFF; =1 enables).",
+   "note": "Two-tier CUDA VMM handle pool (2 MiB for KV/index/tail, 16 MiB handles for bulk slabs with batched cuMemSetAccess). Default ON on verified sm120-8g-wddm-32g, sm89-24g-linux-resident, and sm89-24g-linux-partial under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -56554,18 +56893,18 @@
   {
    "name": "STRATA_POLY_WIDE_FAST_N32",
    "backends": [
-    "cuda-hip"
+    "cuda"
    ],
    "reads": [
     {
      "file": "engine/src/poly/wide_mmvq.cu",
-     "line": 1194,
-     "backend": "cuda-hip",
+     "line": 1196,
+     "backend": "cuda",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -56578,9 +56917,42 @@
    "since": null,
    "last_commit": "",
    "last_date": "2026-12-23",
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "cuda/poly",
-   "note": "Opt-in (default OFF) on CUDA SM80+: =1 enables double-buffered static-SMEM unmasked tiled INT8 TC MMA (NTILES=2 for ncols=9..16, NTILES=4 for ncols>16) across Q6_K, Q5_K, and Q4_K (engine/src/poly/wide_mmvq.cu).",
+   "note": "Fast N<=32 masked-MMA wide MMVQ path for Q4_K/Q5_K/Q6_K on CUDA. Default ON on verified sm120-96g-linux and sm89-24g-linux-resident under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_WIDE_FAST_N64",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/wide_mmvq.hpp",
+     "line": 49,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in (default OFF) on CUDA SM80+: truthy enables 1-pass 64-col K-quant MMA (NTILES=8 with bias-trick i2f_fast) across Q6_K/Q5_K/Q4_K, 1-pass 16-col indexed MTP draft head (NTILES=2), and 64-row MTP d_proj_ inside Qwen4::draft_rows_of().",
    "retire_after": "",
    "retired_in": ""
   },

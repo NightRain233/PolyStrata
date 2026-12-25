@@ -11,6 +11,8 @@
 // vary within normal FP rounding tolerance depending on concurrent decode scheduling.
 // See engine/metal/poly_tests/prefill_chunk_parity.cpp for verified state/KV/logits bounds.
 
+#include "cuda_hw_topo.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -119,6 +121,13 @@ struct PrefillSliceConfig {
             const long long x = std::strtoll(v, &end, 10);
             if (end != v && x > 0) c.partial_writing_chunk = clamp_chunk_64(x, 1024, 8192);
         }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+        else {
+            const int def_chunk = cuda_detail::active_cuda_tier_defaults().partial_writing_chunk;
+            if (def_chunk > 0) c.partial_writing_chunk = clamp_chunk_64(def_chunk, 1024, 8192);
+        }
+#endif
         c.interleave_fair = env_truthy("STRATA_POLY_BATCH_INTERLEAVE_FAIR", false);
 #if defined(STRATA_GPU_METAL)
         c.auto_large_writing_chunk = metal_detail::metal_prefill_a10_enabled();

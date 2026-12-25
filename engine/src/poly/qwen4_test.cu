@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -25,6 +26,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 using namespace strata::poly;
@@ -6453,6 +6455,223 @@ void test_step_indirect_meta_graph_replay(std::mt19937& rng, cudaStream_t st) {
 }
 #endif
 
+static_assert(sizeof(QsaSegRowMap) == kQsaSegMaxRows, "QsaSegRowMap size must remain 64 bytes");
+static_assert(std::is_trivially_copyable_v<QsaSegRowMap>, "QsaSegRowMap must remain trivially copyable");
+static_assert(std::is_standard_layout_v<QsaSegRowMap>, "QsaSegRowMap must remain standard layout");
+static_assert(offsetof(QsaSegRowMap, slot) == 0, "QsaSegRowMap::slot must remain at offset 0");
+
+#if (defined(__CUDACC__) || defined(__HIPCC__)) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+__global__ void test_qsa_row_map_at_kernel(QsaSegRowMap row_map, const int* __restrict__ idx_order,
+                                           uint8_t* __restrict__ out) {
+    const int tid = (int) threadIdx.x;
+    if (tid < kQsaSegMaxRows) {
+        const int idx = idx_order ? idx_order[tid] : tid;
+        out[tid] = row_map.at(idx);
+    }
+}
+
+void test_qsa_row_map_at_and_score_seg(std::mt19937& rng, cudaStream_t st) {
+    // 1. Exhaustive QsaSegRowMap::at(0..63) verification across distinct non-trivial byte patterns
+    //    (both sequential and runtime-permuted index order).
+    std::vector<QsaSegRowMap> patterns(4);
+    const uint8_t edge_bytes[8] = {0x00u, 0x01u, 0x7Fu, 0x80u, 0x81u, 0xAAu, 0xFEu, 0xFFu};
+    for (int i = 0; i < kQsaSegMaxRows; ++i) {
+        patterns[0].slot[i] = (uint8_t) ((i * 37 + 19) & 0xFF);
+        patterns[1].slot[i] = (uint8_t) (((63 - i) * 41 + 0x83) & 0xFF);
+        patterns[2].slot[i] = edge_bytes[((i >> 3) + (i & 7)) & 7];
+        patterns[3].slot[i] = (uint8_t) (rng() & 0xFFu);
+    }
+
+    std::vector<int> h_perm(kQsaSegMaxRows);
+    std::iota(h_perm.begin(), h_perm.end(), 0);
+    std::shuffle(h_perm.begin(), h_perm.end(), rng);
+
+    int* d_perm = nullptr;
+    uint8_t* d_out = nullptr;
+    ck(cudaMalloc(&d_perm, (size_t) kQsaSegMaxRows * sizeof(int)), "rm_at d_perm");
+    ck(cudaMalloc(&d_out, (size_t) kQsaSegMaxRows * sizeof(uint8_t)), "rm_at d_out");
+    ck(cudaMemcpy(d_perm, h_perm.data(), (size_t) kQsaSegMaxRows * sizeof(int), cudaMemcpyHostToDevice), "rm_at perm");
+
+    std::vector<uint8_t> h_out(kQsaSegMaxRows);
+    for (size_t p = 0; p < patterns.size(); ++p) {
+        for (int use_perm = 0; use_perm < 2; ++use_perm) {
+            ck(cudaMemsetAsync(d_out, 0x55, (size_t) kQsaSegMaxRows, st), "rm_at memset");
+            test_qsa_row_map_at_kernel<<<1, kQsaSegMaxRows, 0, st>>>(
+                patterns[p], use_perm ? d_perm : nullptr, d_out);
+            ck(cudaGetLastError(), "rm_at launch");
+            ck(cudaStreamSynchronize(st), "rm_at sync");
+            ck(cudaMemcpy(h_out.data(), d_out, (size_t) kQsaSegMaxRows, cudaMemcpyDeviceToHost), "rm_at d2h");
+            for (int i = 0; i < kQsaSegMaxRows; ++i) {
+                const int idx = use_perm ? h_perm[i] : i;
+                if (h_out[i] != patterns[p].slot[idx]) {
+                    std::fprintf(stderr,
+                                 "FAIL QsaSegRowMap::at pattern=%zu perm=%d tid=%d idx=%d: got=0x%02x want=0x%02x\n",
+                                 p, use_perm, i, idx, (unsigned) h_out[i], (unsigned) patterns[p].slot[idx]);
+                    std::exit(1);
+                }
+            }
+        }
+    }
+    cudaFree(d_perm);
+    cudaFree(d_out);
+
+    // 2. Full-64-row q4_qsa_score_seg parity: host by-value row_map (d_row_map == nullptr) vs
+    //    device indirect (d_row_map != nullptr, both full and chunked row_off) vs FP64 host reference.
+    const int rows = kQsaSegMaxRows;
+    const int n_slots = 16;
+    const int idx_heads = 4;
+    const int idx_block = 4;
+    const int max_blocks = 12;
+    const int score_stride = 16;
+    const int top_blocks = 4;
+    const float sentinel = 1234.5f;
+
+    QsaSegRowMap rm{};
+    std::vector<long long> h_at((size_t) rows * 2u, 0);
+    for (int t = 0; t < rows; ++t) {
+        rm.slot[t] = (uint8_t) ((t * 7 + 3) % n_slots);
+        long long pos = 0;
+        if (t == 0) {
+            pos = 0;  // nv == 0 <= top_blocks (short row early exit)
+        } else if ((t % 9) == 0) {
+            const int nv = 1 + (t % top_blocks);  // 1..top_blocks (short row early exit)
+            pos = (long long) nv * idx_block - 1;
+        } else {
+            const int nv = top_blocks + 1 + (t % (max_blocks - top_blocks));  // top_blocks+1..max_blocks
+            pos = (long long) nv * idx_block + (t % idx_block) - 1;
+        }
+        h_at[2 * t] = pos;
+        h_at[2 * t + 1] = pos;
+    }
+
+    QsaSegRowMap* d_rm = nullptr;
+    long long* d_at = nullptr;
+    QsaSegSlot* d_slots = nullptr;
+    ck(cudaMalloc(&d_rm, sizeof(QsaSegRowMap)), "score_seg d_rm");
+    ck(cudaMalloc(&d_at, h_at.size() * sizeof(long long)), "score_seg d_at");
+    ck(cudaMalloc(&d_slots, (size_t) n_slots * sizeof(QsaSegSlot)), "score_seg d_slots");
+    ck(cudaMemcpy(d_rm, &rm, sizeof(QsaSegRowMap), cudaMemcpyHostToDevice), "score_seg rm h2d");
+    ck(cudaMemcpy(d_at, h_at.data(), h_at.size() * sizeof(long long), cudaMemcpyHostToDevice), "score_seg at h2d");
+
+    double worst_err = 0.0;
+    for (const int idx_dim : {128, 64}) {
+        const auto h_pools = rand_vec((size_t) n_slots * (size_t) max_blocks * (size_t) idx_dim, rng, 1.0f);
+        const auto h_idx_q = rand_vec((size_t) rows * (size_t) idx_heads * (size_t) idx_dim, rng, 1.0f);
+        const std::vector<float> h_init((size_t) rows * (size_t) score_stride, sentinel);
+
+        float *d_pools = nullptr, *d_idx_q = nullptr;
+        float *d_score_val = nullptr, *d_score_ind = nullptr, *d_score_chunk = nullptr;
+        const size_t score_bytes = h_init.size() * sizeof(float);
+        ck(cudaMalloc(&d_pools, h_pools.size() * sizeof(float)), "score_seg pools");
+        ck(cudaMalloc(&d_idx_q, h_idx_q.size() * sizeof(float)), "score_seg idx_q");
+        ck(cudaMalloc(&d_score_val, score_bytes), "score_seg val");
+        ck(cudaMalloc(&d_score_ind, score_bytes), "score_seg ind");
+        ck(cudaMalloc(&d_score_chunk, score_bytes), "score_seg chunk");
+        ck(cudaMemcpy(d_pools, h_pools.data(), h_pools.size() * sizeof(float), cudaMemcpyHostToDevice), "pools h2d");
+        ck(cudaMemcpy(d_idx_q, h_idx_q.data(), h_idx_q.size() * sizeof(float), cudaMemcpyHostToDevice), "idx_q h2d");
+        ck(cudaMemcpy(d_score_val, h_init.data(), score_bytes, cudaMemcpyHostToDevice), "val init");
+        ck(cudaMemcpy(d_score_ind, h_init.data(), score_bytes, cudaMemcpyHostToDevice), "ind init");
+        ck(cudaMemcpy(d_score_chunk, h_init.data(), score_bytes, cudaMemcpyHostToDevice), "chunk init");
+
+        std::vector<QsaSegSlot> h_slots((size_t) n_slots);
+        for (int s = 0; s < n_slots; ++s) {
+            h_slots[(size_t) s].idx_pool = d_pools + (size_t) s * (size_t) max_blocks * (size_t) idx_dim;
+        }
+        ck(cudaMemcpy(d_slots, h_slots.data(), (size_t) n_slots * sizeof(QsaSegSlot), cudaMemcpyHostToDevice),
+           "slots h2d");
+
+        // By-value row_map (d_row_map == nullptr)
+        q4_qsa_score_seg(d_idx_q, d_slots, rm, d_at, d_score_val, score_stride, max_blocks,
+                         top_blocks, idx_heads, idx_dim, idx_block, rows, st, nullptr, 0);
+
+        // Device indirect d_row_map != nullptr with zeroed by-value row_map
+        const QsaSegRowMap zero_rm{};
+        q4_qsa_score_seg(d_idx_q, d_slots, zero_rm, d_at, d_score_ind, score_stride, max_blocks,
+                         top_blocks, idx_heads, idx_dim, idx_block, rows, st, d_rm, 0);
+
+        // Chunked device indirect with non-zero row_off
+        const int split = 25;
+        q4_qsa_score_seg(d_idx_q, d_slots, zero_rm, d_at, d_score_chunk, score_stride, max_blocks,
+                         top_blocks, idx_heads, idx_dim, idx_block, split, st, d_rm, 0);
+        q4_qsa_score_seg(d_idx_q + (size_t) split * (size_t) idx_heads * (size_t) idx_dim, d_slots, zero_rm,
+                         d_at + 2 * split, d_score_chunk + (size_t) split * (size_t) score_stride, score_stride,
+                         max_blocks, top_blocks, idx_heads, idx_dim, idx_block, rows - split, st, d_rm, split);
+
+        ck(cudaStreamSynchronize(st), "score_seg sync");
+
+        std::vector<float> h_val(h_init.size()), h_ind(h_init.size()), h_chunk(h_init.size());
+        ck(cudaMemcpy(h_val.data(), d_score_val, score_bytes, cudaMemcpyDeviceToHost), "val d2h");
+        ck(cudaMemcpy(h_ind.data(), d_score_ind, score_bytes, cudaMemcpyDeviceToHost), "ind d2h");
+        ck(cudaMemcpy(h_chunk.data(), d_score_chunk, score_bytes, cudaMemcpyDeviceToHost), "chunk d2h");
+
+        if (std::memcmp(h_val.data(), h_ind.data(), score_bytes) != 0) {
+            std::fprintf(stderr, "FAIL q4_qsa_score_seg by-value vs device-indirect mismatch (idx_dim=%d)\n", idx_dim);
+            std::exit(1);
+        }
+        if (std::memcmp(h_val.data(), h_chunk.data(), score_bytes) != 0) {
+            std::fprintf(stderr, "FAIL q4_qsa_score_seg by-value vs chunked row_off mismatch (idx_dim=%d)\n", idx_dim);
+            std::exit(1);
+        }
+
+        const double inv_sqrt_d = 1.0 / std::sqrt((double) idx_dim);
+        for (int t = 0; t < rows; ++t) {
+            const long long nv = (h_at[2 * t] + 1) / idx_block;
+            const int sid = (int) rm.slot[t];
+            for (int b = 0; b < score_stride; ++b) {
+                const float got = h_val[(size_t) t * (size_t) score_stride + (size_t) b];
+                if (b >= max_blocks || nv <= top_blocks) {
+                    if (got != sentinel) {
+                        std::fprintf(stderr,
+                                     "FAIL q4_qsa_score_seg sentinel overwritten (idx_dim=%d t=%d b=%d nv=%lld): got=%g\n",
+                                     idx_dim, t, b, nv, (double) got);
+                        std::exit(1);
+                    }
+                } else if (b >= nv) {
+                    if (!(std::isinf(got) && got < 0.0f)) {
+                        std::fprintf(stderr,
+                                     "FAIL q4_qsa_score_seg tail not -inf (idx_dim=%d t=%d b=%d nv=%lld): got=%g\n",
+                                     idx_dim, t, b, nv, (double) got);
+                        std::exit(1);
+                    }
+                } else {
+                    double total = 0.0;
+                    const size_t k_off = ((size_t) sid * (size_t) max_blocks + (size_t) b) * (size_t) idx_dim;
+                    for (int h = 0; h < idx_heads; ++h) {
+                        const size_t q_off = ((size_t) t * (size_t) idx_heads + (size_t) h) * (size_t) idx_dim;
+                        double dot = 0.0;
+                        for (int d = 0; d < idx_dim; ++d) {
+                            dot += (double) h_pools[k_off + (size_t) d] * (double) h_idx_q[q_off + (size_t) d];
+                        }
+                        if (dot > 0.0) total += dot;
+                    }
+                    const double ref = total * inv_sqrt_d;
+                    const double err = std::fabs((double) got - ref);
+                    worst_err = std::max(worst_err, err);
+                    if (err > 1e-4) {
+                        std::fprintf(stderr,
+                                     "FAIL q4_qsa_score_seg ref mismatch (idx_dim=%d t=%d b=%d sid=%d): got=%.6f ref=%.6f err=%.3e\n",
+                                     idx_dim, t, b, sid, (double) got, ref, err);
+                        std::exit(1);
+                    }
+                }
+            }
+        }
+
+        cudaFree(d_pools);
+        cudaFree(d_idx_q);
+        cudaFree(d_score_val);
+        cudaFree(d_score_ind);
+        cudaFree(d_score_chunk);
+    }
+
+    cudaFree(d_rm);
+    cudaFree(d_at);
+    cudaFree(d_slots);
+    std::printf("PASS qsa_row_map_at_and_score_seg (4 patterns x seq/perm idx=0..63 + 64-row score_seg by-value/indirect/chunked 0-ULP, idx_dim=128/64, max_fp64_err=%.2e)\n",
+                worst_err);
+}
+#endif
+
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
 static double rel_l2_diff(const std::vector<float>& a, const std::vector<float>& b) {
     double num = 0.0, den = 0.0;
@@ -8047,6 +8266,9 @@ int main(int argc, char** argv) {
     test_batch_kv_f16(rng, st);
     test_draft_head_q4_and_vocab(st);
     test_bell_add_q4_defer(rng, st);
+#if defined(__CUDACC__) || defined(__HIPCC__)
+    test_qsa_row_map_at_and_score_seg(rng, st);
+#endif
 #if !defined(STRATA_USE_HIP)
     test_step_indirect_meta_graph_replay(rng, st);
 #endif
