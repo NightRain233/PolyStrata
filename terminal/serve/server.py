@@ -21346,7 +21346,7 @@ def _cuda_elastic_budget_enabled() -> bool:
 
 
 def _cuda_visible_devices(cfg: dict) -> tuple[bool, list[str]]:
-    """Effective CUDA_VISIBLE_DEVICES matching child_env(cfg) precedence (cfg['env'] over os.environ)."""
+    """Effective CUDA_VISIBLE_DEVICES matching child_env precedence (cfg['env'] over os.environ)."""
     cfg_env = cfg.get("env") if isinstance(cfg.get("env"), dict) else {}
     if "CUDA_VISIBLE_DEVICES" in cfg_env:
         raw = str(cfg_env["CUDA_VISIBLE_DEVICES"] or "").strip()
