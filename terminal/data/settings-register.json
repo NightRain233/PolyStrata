@@ -53547,6 +53547,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_MTP_BF16_TO_Q8",
+   "backends": [
+    "cuda-hip",
+    "metal",
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/mtp_bf16_q8.hpp",
+     "line": 49,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "1: convert BF16 routed expert tensors on MTP draft layers only (il >= n_layer_) to GGML Q8_0 in host memory at load time inside Engine::load_moe() so draft layers can enter VRAM and allow all_cached() = true across all backends while keeping trunk layers and target logits untouched (default OFF; engine/src/poly/mtp_bf16_q8.hpp).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_MTP_CUM",
    "backends": [
     "cuda-hip"

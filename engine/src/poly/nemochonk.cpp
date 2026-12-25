@@ -504,6 +504,7 @@ void Nemochonk::init_host_cache() {
     for (size_t il = 0; il < n_layers; ++il) {
         if (!runs((int) il) || ffn_of_[il] != Ffn::kMoe) continue;
         const Layer& L = layers_[il];
+        if (L.exp_owned_mem) continue;
         if (L.gu_bytes == 0 || L.d_bytes == 0 || L.u_bytes != 0) continue;
         for (int e = 0; e < n_expert_; ++e) {
             if (L.slot[(size_t) e]) continue;
@@ -732,6 +733,7 @@ void Nemochonk::init_host_cache() {
     for (size_t il = 0; il < n_layers; ++il) {
         if (!runs((int) il) || ffn_of_[il] != Ffn::kMoe) continue;
         const Layer& L = layers_[il];
+        if (L.exp_owned_mem) continue;
         for (int e = 0; e < n_expert_; ++e) {
             if (!L.slot[(size_t) e]) continue;
             const uint8_t* up = L.exp_gate + (size_t) e * L.gu_stride;
