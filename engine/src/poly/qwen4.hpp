@@ -170,6 +170,7 @@ protected:
     void on_read_done(int64_t pos0, int n) override;
     void on_co_read_begin(int lead, int64_t lead_pos0, int lead_n, const CoRead* co, int n_co) override;
     void on_co_read_done() override;
+    void flush_co_read_deferred() override;
     void on_co_read_abort() override;
     void on_end_read() override;
 #if defined(STRATA_GPU_METAL)
@@ -286,6 +287,9 @@ protected:
     }
     bool can_read_with_logits() const noexcept override {
         return Engine::can_read_with_logits() && (!dmtp_ || dmtp_l39_slot_ < 0);
+    }
+    bool can_bco_read_with_logits(int total_seqs) const noexcept override {
+        return Engine::can_bco_read_with_logits(total_seqs) && (!dmtp_ || dmtp_l39_slot_ < 0);
     }
     bool supports_in_pass_mark(int call_rows, int mark_row) const noexcept override;
     bool router_bf16() const override { return true; }

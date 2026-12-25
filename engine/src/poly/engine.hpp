@@ -17,6 +17,7 @@
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
 #include "bulk_pin_mirror.hpp"
 #endif
+#include "bco_fold_last.hpp"
 #include "checkpoint_dtype.hpp"
 #include "cpu_experts.hpp"
 #include "cuda_agg_defer_save.hpp"
@@ -711,6 +712,14 @@ public:
         return !next_ && !split_ && all_cached();
 #endif
     }
+    /// True when `read(..., want_bco_logits=true)` can fold the final token of the lead and all
+    /// co-read sequences into the layer-major pass and evaluate their batched LM-head logits once
+    /// at the end of the last layer.
+    virtual bool can_bco_read_with_logits(int total_seqs) const noexcept {
+        return bco_fold_last_can_fit_logits(next_ != nullptr, split_, draft_, opt_.dump, co_reads(),
+                                            wlogits_ != nullptr && wlogits_host_ != nullptr, total_seqs,
+                                            wlogits_rows_, rows_, buf_rows_, streams(), n_embd_, n_vocab_);
+    }
     /// True when a short trailing segment after `mark_row` (e.g. 5-token chat `turn_at` header) can be merged
     /// into a single `call_rows` prefill pass with an in-pass recurrent-state snapshot at `mark_row` (avoiding a
     /// full second 40-layer pass over all model weights).
@@ -721,7 +730,7 @@ public:
     }
     bool read(const int32_t* tokens, int n, const Mark* marks = nullptr, int n_marks = 0,
               const std::function<bool(int, int)>* turn = nullptr, const CoRead* co = nullptr, int n_co = 0,
-              bool want_last_logits = false);
+              bool want_last_logits = false, bool want_bco_logits = false);
     /// Pre-grow the bound sequence's attention caches once for a prompt reaching `end` rows before a multi-chunk
     /// read() loop (Metal balanced + kv_grow only; no-op elsewhere or when `end` is out of range or already covered).
     void prepare_prompt_kv(int64_t end);
@@ -1507,6 +1516,7 @@ protected:
         (void) n_co;
     }
     virtual void on_co_read_done() {}
+    virtual void flush_co_read_deferred() {}
     virtual void on_co_read_abort() {}
     virtual void on_end_read() {}
     /// Lifecycle hooks for model-owned drafter side-caches keyed by the saved card state buffer & position.
