@@ -224,6 +224,7 @@ struct MetalTierDefaults {
     int stream_warmup_rounds = 0;         // STRATA_METAL_STREAM_WARMUP_ROUNDS (0 = legacy)
     int partial_auto_window = 0;          // STRATA_METAL_PARTIAL_AUTO_WINDOW (0 = legacy cap 2)
     bool step_bell = false;               // STRATA_METAL_STEP_BELL
+    int batch_df2_max_rows = 0;           // STRATA_METAL_BATCH_DF2_MAX_ROWS (0 = uncapped)
     bool df2_q4 = false;                  // STRATA_POLY_DF2_QUANT (false = kQ8_0, true = kQ4_0)
     bool df2_cb_q4 = false;               // STRATA_POLY_DF2_CB_Q4 (false = BF16, true = Q4_0)
 };

@@ -295,6 +295,7 @@ MetalTierDefaults metal_tier_defaults(const MetalHwTopo& topo, bool autotune) no
             d.stream_warmup_rounds = 4;
             d.partial_auto_window = 3;
             d.step_bell = true;
+            d.batch_df2_max_rows = 6;
             d.radix_tail_mark = true;
             d.df2_q4 = true;
             d.df2_cb_q4 = true;

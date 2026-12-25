@@ -7991,6 +7991,17 @@ double Engine::default_dcut_min_slope() const noexcept {
 #endif
 }
 
+float Engine::auto_dflash2_conf_cut() const noexcept {
+    const int tot = total_experts();
+    const bool all_resident = (tot == 0) || (cached_experts() >= tot);
+#if defined(STRATA_GPU_METAL)
+    const int gpu_cores = metal_detail::hw_topo().gpu_cores;
+#else
+    const int gpu_cores = 0;
+#endif
+    return resolve_df2_conf_cut_auto(gpu_cores, all_resident);
+}
+
 float Engine::effective_dflash2_conf_cut() const noexcept {
     float mode = opt_.dflash2_conf_cut;
     if (mode == -2.f) {
@@ -8008,16 +8019,7 @@ float Engine::effective_dflash2_conf_cut() const noexcept {
             return 0.f;
         }
     }
-    if (mode == -1.f) {
-        const int tot = total_experts();
-        const bool all_resident = (tot == 0) || (cached_experts() >= tot);
-#if defined(STRATA_GPU_METAL)
-        const int gpu_cores = metal_detail::hw_topo().gpu_cores;
-#else
-        const int gpu_cores = 0;
-#endif
-        return resolve_df2_conf_cut_auto(gpu_cores, all_resident);
-    }
+    if (mode == -1.f) return auto_dflash2_conf_cut();
     if (!std::isfinite(mode) || mode <= 0.f) return 0.f;
     return std::min(mode, 1.f);
 }
