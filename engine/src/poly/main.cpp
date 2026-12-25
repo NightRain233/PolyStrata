@@ -11,6 +11,7 @@
 #include "batch_df2_buckets.hpp"
 #include "batch_df2_policy.hpp"
 #include "bco_chunk.hpp"
+#include "bco_cold_split.hpp"
 #include "bell_obs.hpp"
 #include "canon_wkey.hpp"
 #include "cuda_hw_topo.hpp"
@@ -294,6 +295,12 @@ bool bco_chunk_enabled() {
 
 bool bco_no_split_mark_enabled() {
     static const bool on = env_flag_truthy("STRATA_POLY_BCO_NO_SPLIT_MARK");
+    return on;
+}
+
+bool bco_cold_prefix_split_enabled() {
+    static const bool on = strata::poly::parse_bco_cold_prefix_split_env(
+        std::getenv("STRATA_POLY_BCO_COLD_PREFIX_SPLIT"));
     return on;
 }
 
@@ -980,6 +987,7 @@ struct Session {
     bool co_done = false;                 // and that read took them
     int64_t co_piece_toks = 0;            // BCO follower tokens committed since the last between() call (STRATA_POLY_BCO_CHUNK=1)
     int64_t co_done_toks = 0;             // total BCO follower tokens committed in this generate() call (STRATA_POLY_BCO_CHUNK=1)
+    int64_t bco_split_at = 0;             // two-stage cold/partial-warm shared-prefix BCO split position (STRATA_POLY_BCO_COLD_PREFIX_SPLIT=1)
     bool trace_events = false;            // --trace-events / STRATA_TRACE_EVENTS=1: opt-in TTRACE control lines
     double slow_step_ms = 0.0;            // STRATA_TRACE_SLOW_STEP_MS: opt-in slow-step threshold in ms (0 = off)
     int mtp_window = kBlockWindow;        // --mtp-window / STRATA_POLY_MTP_WINDOW (default 8 on Qwen4 when window>=8, else 4)
@@ -1516,18 +1524,22 @@ struct Session {
                     bool defer_first_token = false,
                     const strata::poly::Decision* decision = nullptr,
                     const strata::poly::TraceReqMeta* trace_meta = nullptr,
-                    bool commit_end = false) {
+                    bool commit_end = false,
+                    const std::function<void(int64_t)>* on_bco_split = nullptr) {
         Result r;
         co_piece_toks = 0;
         co_done_toks = 0;
+        bco_split_at = 0;
         struct ResetCoToks {
             int64_t& piece;
             int64_t& done;
+            int64_t& split_at;
             ~ResetCoToks() {
                 piece = 0;
                 done = 0;
+                split_at = 0;
             }
-        } reset_co_toks{co_piece_toks, co_done_toks};
+        } reset_co_toks{co_piece_toks, co_done_toks, bco_split_at};
         Conversations<Engine>::ScopedSuppressKvReclaim suppress_kv_reclaim(kept, ephemeral);
         const int64_t n = (int64_t) ids.size();
         Clock::time_point t0 = Clock::now(), shown = t0;   // bringing a parked conversation back is prompt time
@@ -1611,6 +1623,10 @@ struct Session {
                          double(freed) / double(1ull << 30), had, engine.cached_experts());
         }
         if (on_resumed && *on_resumed) (*on_resumed)(r.resume);
+        const bool bco_split_active =
+            (bco_split_at > r.resume && bco_split_at < n && !pictures_any && on_bco_split && *on_bco_split);
+        if (!bco_split_active) bco_split_at = 0;
+        if (bco_split_active) kept.split_mark_at(bco_split_at);
         kept.turn_at(turn_at);
         if (!co_read.empty()) {
             const int64_t lead_unread = std::max<int64_t>(0, n - 1 - r.resume);
@@ -1648,7 +1664,7 @@ struct Session {
         for (const auto& c : co_read) prefill_total += c.n;
         const int prefill_scope_n = (int) std::min<int64_t>(prefill_total, INT_MAX);
         Engine::PrefillScope prefill_scope(engine, prefill_scope_n);
-        if (!pictures_any && co_read.empty()) engine.set_prompt_end_hint(n);
+        if (!pictures_any && co_read.empty() && !bco_split_active) engine.set_prompt_end_hint(n);
         // Solo mode only (!between): under --batch >= 2, BYIELD can preempt after chunk 1, so pre-growing
         // seq 0 KV to the full prompt length would pin unused unified memory that Metal trim_kv() does not shrink.
         if (!between && !stop.load() && n > engine.pos() && n <= engine.max_context()) {
@@ -1668,7 +1684,7 @@ struct Session {
             } cache_sync_guard{*this, on_cache_change, engine.cached_experts()};
             engine.prepare_prompt_kv(n);
         }
-        if (!pictures_any && co_read.empty()) {
+        if (!pictures_any && co_read.empty() && !bco_split_active) {
             const int64_t unread_read = prefill_commit_end ? (n - r.resume) : (n - 1 - r.resume);
             if (unread_read >= strata::poly::kStageRows && engine.pos() == r.resume) {
                 engine.prompt_begins(ids.data() + r.resume, engine.pos(), unread_read);
@@ -1682,11 +1698,14 @@ struct Session {
                 if (on_cache_change && *on_cache_change) (*on_cache_change)();
             }
         };
-        const bool fuse_last_eligible =
-            fuse_last_token_on && !decision && !prefill_only && !defer_first_token && !pictures_any && co_read.empty();
+        const bool fuse_last_eligible = fuse_last_token_on && !decision && !prefill_only && !defer_first_token &&
+                                        !pictures_any && co_read.empty() && !bco_split_active;
         bool fused_last_done = false;
-        const bool chunk_co = bco_chunk_enabled() && between != nullptr && !co_read.empty() &&
-                              !engine.batch_df2_active() && !engine.supports_batch_df2() && !engine.basinkv_paged();
+        bool bco_split_fired = false;
+        const bool chunk_co_eligible = bco_chunk_enabled() && between != nullptr &&
+                                       !engine.batch_df2_active() && !engine.supports_batch_df2() &&
+                                       !engine.basinkv_paged();
+        bool chunk_co = chunk_co_eligible && !co_read.empty();
         std::vector<Engine::CoRead> co_rem;
         if (chunk_co) {
             co_rem = std::move(co_read);
@@ -1778,24 +1797,49 @@ struct Session {
                 r.finish = "cancel";
                 break;
             }
+            if (bco_split_active && !bco_split_fired && i == bco_split_at) {
+                bco_split_fired = true;
+                kept.before(i, /*last=*/false);
+                (*on_bco_split)(i);
+                if (!co_read.empty()) {
+                    const int64_t lead_unread = std::max<int64_t>(0, n - 1 - i);
+                    if (strata::poly::bco_should_suppress_split_marks(
+                            bco_no_split_mark_enabled(), /*has_co_read=*/true, lead_unread,
+                            (int64_t) engine.max_rows())) {
+                        kept.suppress_bco_split_marks();
+                    } else {
+                        int64_t co_toks = lead_unread;
+                        for (const auto& c : co_read) co_toks += c.n;
+                        if (co_toks <= (int64_t) engine.max_rows()) kept.suppress_tail_mark();
+                    }
+                    if (chunk_co_eligible) {
+                        chunk_co = true;
+                        co_rem = std::move(co_read);
+                        co_read.clear();
+                        co_done = false;
+                    }
+                }
+            }
             const bool fuse_last = fuse_last_eligible && engine.can_read_with_logits();
             const bool read_to_end = fuse_last || prefill_commit_end;
             const bool last = !read_to_end && (i == n - 1);
             const int64_t end_target = read_to_end ? n : (n - 1);
+            const int64_t end_for_iter =
+                (bco_split_active && !bco_split_fired && i < bco_split_at) ? bco_split_at : end_target;
             const int64_t most =
                 between ? (piece_max_tokens > 0 ? piece_max_tokens : (int64_t) piece_calls * engine.max_rows())
                         : INT64_MAX;
-            // How far the text from i runs: to the next picture's first row, or to end_target (`n` when fusing the
-            // last token into the final prefill batch + saving logits in ccache, else `n - 1`).
+            // How far the text from i runs: to the next picture's first row, or to end_for_iter (`bco_split_at` in
+            // Stage 1 of a cold BCO split, else `end_target`).
             int64_t picture_at = n;
             bool in_picture = false;
             for (const auto& im : pictures.at) {
                 if (i >= im.at && i < im.at + im.n) in_picture = true;
                 else if (im.at > i && im.at < picture_at) picture_at = im.at;
             }
-            const int64_t text_run = in_picture ? 0 : std::min<int64_t>(picture_at, end_target) - i;
+            const int64_t text_run = in_picture ? 0 : std::min<int64_t>(picture_at, end_for_iter) - i;
             const bool text = !pictures_any || text_run >= engine.max_rows();
-            const int64_t room = std::min<int64_t>({text ? text_run : (end_target - i),
+            const int64_t room = std::min<int64_t>({text ? text_run : (end_for_iter - i),
                                                     text ? engine.max_read() : engine.max_rows(), most});
             // Make an uncached score perform the same two reads as prepare + resume.
             int64_t m = last ? 1 : stable && i < prefix_at ? std::min(room, prefix_at - i)
@@ -1807,6 +1851,11 @@ struct Session {
                 strata::poly::plan_bco_piece(std::min<int64_t>(text_run, (int64_t) engine.max_read()), co_rem, most,
                                              engine.max_read(), m_lead, co_piece, co_idx);
                 m = m_lead;
+            } else if (!chunk_co && text && !last && !co_read.empty()) {
+                int64_t co_sum = 0;
+                for (const auto& cr : co_read) co_sum += cr.n;
+                const int64_t max_lead = std::max<int64_t>(0, (int64_t) engine.max_read() - co_sum);
+                if (m > max_lead) m = max_lead;
             }
             const bool piece_ends_prompt = fuse_last && (i + m == n);
             kept.before(i, last);
@@ -1892,7 +1941,7 @@ struct Session {
                 if (last) finish_read(/*allow_refill=*/true);   // the last token, as the answer's, with the whole expert cache
                 engine.eval(ids.data() + i, (int) m, last && !prefill_only);
             }
-            kept.read(ids.data() + i, m);
+            if (m > 0) kept.read(ids.data() + i, m);
             i += m;
             r.read += m;
             // Engine::read()'s eval(..., false) fast path returns asynchronously after CPU command
@@ -1900,7 +1949,7 @@ struct Session {
             // `(*between)(i)` so PP/TTRACE report true GPU piece latency, active decode bursts see
             // real prefill time (piece_ms) without absorbing queued prefill in their first step(),
             // and batched prefills don't enqueue back-to-back GPU pieces ahead of BYIELD.
-            const bool more_prefill = i < end_target || !co_rem.empty();
+            const bool more_prefill = i < end_target || !co_rem.empty() || (bco_split_active && !bco_split_fired);
             if (between && more_prefill) engine.sync_stream("prefill_piece");
             if (ms_since(shown) >= 500.0 || last || piece_ends_prompt || (prefill_commit_end && i == n)) {
                 on_progress(i, n, ms_since(t0), false);
@@ -9150,36 +9199,40 @@ int serve(Session& ss) {
                 co_seqs.clear();
                 co_reused_prefix.clear();
                 co_exact_prompt.clear();
+                std::function<void(int64_t, bool)> attach_bco_followers;
                 std::function<void(int64_t)> on_resumed;
+                std::function<void(int64_t)> on_bco_split;
                 if (!decision.stable && !decision.cache && !retried_paged_gen && !co_set.empty() &&
-                    admit >= 0 && !req_prefill_only &&
-                    pictures.at.empty() && engine.co_reads()) {
-                    on_resumed = [&](int64_t lead_resumed) {
-                        const int lead_seq = ss.kept.cur_gpu_seq();
-                        Conversations<Engine>::ScopedProtectGpuSeq protect_lead(ss.kept, lead_seq);
-                        std::vector<int> co_exclude;
-                        co_exclude.reserve(1 + co_set.size());
-                        if (ss.kept.multi_gpu_enabled()) co_exclude.push_back(lead_seq);
-                        const auto alloc_bco_seq = [&](const CoReq& c) -> int {
-                            if (!ss.kept.multi_gpu_enabled()) return c.slot + 1;
-                            validate_bcok_slot((size_t) c.slot);
-                            if (slots[(size_t) c.slot].seq >= 0) end_slot((size_t) c.slot);
-                            const int bco_seq = ss.kept.acquire_seq_for_bco(co_exclude);
-                            if (bco_seq < 0) return -1;
-                            co_exclude.push_back(bco_seq);
-                            slots[(size_t) c.slot] = Slot{};
-                            slots[(size_t) c.slot].seq = bco_seq;
-                            return bco_seq;
-                        };
-                        const int64_t first_most =
-                            (!slots.empty() && !req_prefill_only)
-                                ? (ss.piece_max_tokens > 0 ? ss.piece_max_tokens
-                                                           : (int64_t) ss.piece_calls * engine.max_rows())
-                                : INT64_MAX;
-                        const int64_t lead_first_m = std::min<int64_t>(
-                            {std::max<int64_t>(0, n - 1 - lead_resumed), (int64_t) engine.max_read(), first_most});
-                        int64_t co_rows = lead_first_m;
-                        if (!engine.basinkv_paged()) {
+                    admit >= 0 && !req_prefill_only && pictures.at.empty() && engine.co_reads()) {
+                    if (!engine.basinkv_paged()) {
+                        attach_bco_followers = [&](int64_t fork_pos, bool is_split_stage) {
+                            const int lead_seq = ss.kept.cur_gpu_seq();
+                            Conversations<Engine>::ScopedProtectGpuSeq protect_lead(ss.kept, lead_seq);
+                            std::vector<int> co_exclude;
+                            co_exclude.reserve(1 + co_set.size());
+                            if (ss.kept.multi_gpu_enabled()) co_exclude.push_back(lead_seq);
+                            const auto alloc_bco_seq = [&](const CoReq& c) -> int {
+                                if (!ss.kept.multi_gpu_enabled()) return c.slot + 1;
+                                validate_bcok_slot((size_t) c.slot);
+                                if (slots[(size_t) c.slot].seq >= 0) end_slot((size_t) c.slot);
+                                const int bco_seq = ss.kept.acquire_seq_for_bco(co_exclude);
+                                if (bco_seq < 0) return -1;
+                                co_exclude.push_back(bco_seq);
+                                slots[(size_t) c.slot] = Slot{};
+                                slots[(size_t) c.slot].seq = bco_seq;
+                                return bco_seq;
+                            };
+                            const int64_t first_most =
+                                (!slots.empty() && !req_prefill_only)
+                                    ? (ss.piece_max_tokens > 0 ? ss.piece_max_tokens
+                                                               : (int64_t) ss.piece_calls * engine.max_rows())
+                                    : INT64_MAX;
+                            const int64_t lead_rem = std::max<int64_t>(0, n - 1 - fork_pos);
+                            const int64_t lead_first_m =
+                                is_split_stage
+                                    ? strata::poly::bco_stage2_lead_reserve(lead_rem, engine.max_read(), first_most)
+                                    : std::min<int64_t>({lead_rem, (int64_t) engine.max_read(), first_most});
+                            int64_t co_rows = lead_first_m;
                             struct PlannedCo {
                                 const CoReq* req = nullptr;
                                 int dst_seq = -1;
@@ -9223,14 +9276,14 @@ int serve(Session& ss) {
                                         continue;
                                     if (c.ids == ids) continue;
                                     int64_t lcp = 0;
-                                    const int64_t lim = std::min<int64_t>(lead_resumed, (int64_t) c.ids.size());
+                                    const int64_t lim = std::min<int64_t>(fork_pos, (int64_t) c.ids.size());
                                     while (lcp < lim && ids[(size_t) lcp] == c.ids[(size_t) lcp]) ++lcp;
                                     const auto warm = ss.kept.peek_warm_resident_for_bco(c.ids, co_exclude);
                                     if (warm.gpu_seq < 0 || warm.reused <= 0) continue;
-                                    if (lead_resumed > 0 && lcp == lead_resumed &&
-                                        (int64_t) c.ids.size() >= lead_resumed + 1 &&
-                                        (lead_resumed > warm.reused ||
-                                         (lead_resumed == warm.reused && warm.need_rewind)))
+                                    if (fork_pos > 0 && lcp == fork_pos &&
+                                        (int64_t) c.ids.size() >= fork_pos + 1 &&
+                                        (fork_pos > warm.reused ||
+                                         (fork_pos == warm.reused && warm.need_rewind)))
                                         continue;
                                     const int64_t suffix_n = (int64_t) c.ids.size() - warm.reused - 1;
                                     if (suffix_n < 0 || co_rows + suffix_n > engine.max_read()) continue;
@@ -9256,51 +9309,69 @@ int serve(Session& ss) {
                                                        actual_suffix_n, acquired.reused});
                                 }
                             }
-                            for (const CoReq& c : co_set) {
+                            auto consider_co = [&](const CoReq& c, bool shared_only) {
                                 if (c.slot == admit || slots[(size_t) c.slot].active ||
                                     (int64_t) c.ids.size() + 1 > engine.max_context() ||
                                     std::any_of(planned.begin(), planned.end(),
                                                 [&](const PlannedCo& u) { return u.req->slot == c.slot; }))
-                                    continue;
+                                    return;
                                 if (c.ids == ids) {
                                     const int dst_seq = alloc_bco_seq(c);
-                                    if (dst_seq < 0) continue;
-                                    planned.push_back({&c, dst_seq, false, true, false, lead_resumed, 0, lead_resumed});
-                                    continue;
+                                    if (dst_seq < 0) return;
+                                    planned.push_back({&c, dst_seq, false, true, false, fork_pos, 0, fork_pos});
+                                    return;
                                 }
                                 int64_t lcp = 0;
-                                const int64_t lim = std::min<int64_t>(lead_resumed, (int64_t) c.ids.size());
+                                const int64_t lim = std::min<int64_t>(fork_pos, (int64_t) c.ids.size());
                                 while (lcp < lim && ids[(size_t) lcp] == c.ids[(size_t) lcp]) ++lcp;
-                                if (lead_resumed > 0 && lcp == lead_resumed && (int64_t) c.ids.size() >= lead_resumed + 1) {
-                                    const int64_t suffix_n = (int64_t) c.ids.size() - lead_resumed - 1;
-                                    if (co_rows + suffix_n > engine.max_read()) continue;
+                                if (fork_pos > 0 && lcp == fork_pos && (int64_t) c.ids.size() >= fork_pos + 1) {
+                                    const int64_t suffix_n = (int64_t) c.ids.size() - fork_pos - 1;
+                                    if (co_rows + suffix_n > engine.max_read()) return;
                                     const int dst_seq = alloc_bco_seq(c);
-                                    if (dst_seq < 0) continue;
+                                    if (dst_seq < 0) return;
                                     co_rows += suffix_n;
                                     planned.push_back(
-                                        {&c, dst_seq, true, false, false, lead_resumed, suffix_n, lead_resumed});
+                                        {&c, dst_seq, true, false, false, fork_pos, suffix_n, fork_pos});
                                     fork_dsts.push_back(dst_seq);
                                     fork_slots.push_back(c.slot);
-                                } else {
+                                } else if (!shared_only) {
                                     const int64_t full_n = (int64_t) c.ids.size() - 1;
-                                    if (full_n < 1 || co_rows + full_n > engine.max_read()) continue;
+                                    if (full_n < 1 || co_rows + full_n > engine.max_read()) return;
                                     const int dst_seq = alloc_bco_seq(c);
-                                    if (dst_seq < 0) continue;
+                                    if (dst_seq < 0) return;
                                     co_rows += full_n;
                                     planned.push_back({&c, dst_seq, false, false, false, 0, full_n, 0});
                                 }
+                            };
+                            if (is_split_stage) {
+                                for (const CoReq& c : co_set) consider_co(c, /*shared_only=*/true);
+                                for (const CoReq& c : co_set) consider_co(c, /*shared_only=*/false);
+                            } else {
+                                for (const CoReq& c : co_set) consider_co(c, /*shared_only=*/false);
                             }
                             if (!fork_dsts.empty()) {
                                 if (!ss.kept.multi_gpu_enabled()) {
                                     for (int fs : fork_slots) slots[(size_t) fs] = Slot{};
                                 }
-                                for (int dst : fork_dsts) {
-                                    engine.bind(dst);
-                                    engine.images(nullptr, 0);
+                                try {
+                                    for (int dst : fork_dsts) {
+                                        engine.bind(dst);
+                                        engine.images(nullptr, 0);
+                                    }
+                                    const Clock::time_point cst0 = ss.trace_events ? Clock::now() : Clock::time_point{};
+                                    engine.copy_seq_many(lead_seq, fork_dsts);
+                                    if (ss.trace_events) req_copy_seq_ms += ms_since(cst0);
+                                } catch (const strata::poly::KvFull& e) {
+                                    if (!is_split_stage) throw;
+                                    if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
+                                    std::fprintf(stderr,
+                                                 "strata-poly: cold-split BCO fork skipped (%s); lead continues solo\n",
+                                                 e.what());
+                                    return;
+                                } catch (const std::exception& e) {
+                                    if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
+                                    throw;
                                 }
-                                const Clock::time_point cst0 = ss.trace_events ? Clock::now() : Clock::time_point{};
-                                engine.copy_seq_many(lead_seq, fork_dsts);
-                                if (ss.trace_events) req_copy_seq_ms += ms_since(cst0);
                             }
                             for (const PlannedCo& pc : planned) {
                                 const CoReq& c = *pc.req;
@@ -9326,8 +9397,113 @@ int serve(Session& ss) {
                             if (!co_used.empty() && ss.co_read.empty()) ss.co_done = true;
                             planned_cleanup.active = false;
                             bind_cur();
+                        };
+                        if (bco_cold_prefix_split_enabled()) {
+                            on_bco_split = [&](int64_t split_at) {
+                                if (!req_ephemeral && ss.flags.o.auto_prefix_mib > 0) {
+                                    try {
+                                        ss.drain_completed_prefix_saves();
+                                        bool captured_new = false;
+                                        bool explicit_pin_hit = false;
+                                        std::string existing_disk;
+                                        if (ss.kept.pin_auto_prefix(split_at, &captured_new, &existing_disk,
+                                                                    &explicit_pin_hit) ==
+                                            Conversations<Engine>::Restored::ok) {
+                                            if (captured_new && !explicit_pin_hit)
+                                                new_auto_prefix_ats.push_back(split_at);
+                                            if (!explicit_pin_hit && !ss.shared_prefix_dir.empty()) {
+                                                if (captured_new || existing_disk.empty()) {
+                                                    save_shared_prefix_file(ss, split_at, ids);
+                                                } else {
+                                                    std::error_code tec;
+                                                    std::filesystem::last_write_time(
+                                                        session_path(existing_disk),
+                                                        std::filesystem::file_time_type::clock::now(), tec);
+                                                }
+                                            }
+                                        }
+                                    } catch (const std::exception& e) {
+                                        if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
+                                        std::fprintf(stderr,
+                                                     "strata-poly: cold-split shared prefix pin skipped (%s)\n",
+                                                     e.what());
+                                    }
+                                }
+                                if (engine.supports_kv_cow_prefix() && engine.kv_cow_bound_id() == 0) {
+                                    try {
+                                        (void) ss.kept.capture_cur_kv_cow_keep_live(split_at);
+                                    } catch (const std::exception& e) {
+                                        if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
+                                        std::fprintf(stderr,
+                                                     "strata-poly: cold-split KV CoW capture skipped (%s)\n",
+                                                     e.what());
+                                    }
+                                }
+                                attach_bco_followers(split_at, /*is_split_stage=*/true);
+                            };
+                        }
+                    }
+                    on_resumed = [&](int64_t lead_resumed) {
+                        if (!engine.basinkv_paged()) {
+                            if (bco_cold_prefix_split_enabled() && !req_prefill_only && !req_ephemeral &&
+                                pictures.at.empty()) {
+                                const int64_t first_most =
+                                    (!slots.empty() && !req_prefill_only)
+                                        ? (ss.piece_max_tokens > 0 ? ss.piece_max_tokens
+                                                                   : (int64_t) ss.piece_calls * engine.max_rows())
+                                        : INT64_MAX;
+                                std::vector<strata::poly::BcoColdCandidate> cands;
+                                std::vector<int> seen_slots;
+                                cands.reserve(co_set.size());
+                                seen_slots.reserve(co_set.size());
+                                for (const CoReq& c : co_set) {
+                                    if (c.slot == admit || slots[(size_t) c.slot].active ||
+                                        (int64_t) c.ids.size() + 1 > engine.max_context() ||
+                                        std::find(seen_slots.begin(), seen_slots.end(), c.slot) != seen_slots.end()) {
+                                        continue;
+                                    }
+                                    seen_slots.push_back(c.slot);
+                                    cands.push_back({c.ids.data(), (int64_t) c.ids.size()});
+                                }
+                                const bool kv_cow_ok = engine.supports_kv_cow_prefix();
+                                const int64_t kv_cow_align =
+                                    kv_cow_ok ? std::max<int64_t>(1, engine.kv_cow_idx_block()) : 1;
+                                const int64_t min_pfx =
+                                    kv_cow_ok ? (engine.kv_cow_min_len() + kv_cow_align) : 256;
+                                const strata::poly::BcoColdSplitPlan plan = strata::poly::plan_bco_cold_prefix_split(
+                                    ids.data(), n, lead_resumed, cands, engine.max_read(), first_most, kv_cow_align,
+                                    min_pfx);
+                                if (plan.split_at > lead_resumed && plan.split_at < n) {
+                                    ss.bco_split_at = plan.split_at;
+                                    return;
+                                }
+                            }
+                            attach_bco_followers(lead_resumed, /*is_split_stage=*/false);
                             return;
                         }
+                        const int lead_seq = ss.kept.cur_gpu_seq();
+                        Conversations<Engine>::ScopedProtectGpuSeq protect_lead(ss.kept, lead_seq);
+                        std::vector<int> co_exclude;
+                        if (ss.kept.multi_gpu_enabled()) co_exclude.push_back(lead_seq);
+                        const auto alloc_bco_seq = [&](const CoReq& c) -> int {
+                            if (!ss.kept.multi_gpu_enabled()) return c.slot + 1;
+                            validate_bcok_slot((size_t) c.slot);
+                            if (slots[(size_t) c.slot].seq >= 0) end_slot((size_t) c.slot);
+                            const int bco_seq = ss.kept.acquire_seq_for_bco(co_exclude);
+                            if (bco_seq < 0) return -1;
+                            co_exclude.push_back(bco_seq);
+                            slots[(size_t) c.slot] = Slot{};
+                            slots[(size_t) c.slot].seq = bco_seq;
+                            return bco_seq;
+                        };
+                        const int64_t first_most =
+                            (!slots.empty() && !req_prefill_only)
+                                ? (ss.piece_max_tokens > 0 ? ss.piece_max_tokens
+                                                           : (int64_t) ss.piece_calls * engine.max_rows())
+                                : INT64_MAX;
+                        const int64_t lead_first_m = std::min<int64_t>(
+                            {std::max<int64_t>(0, n - 1 - lead_resumed), (int64_t) engine.max_read(), first_most});
+                        int64_t co_rows = lead_first_m;
                         for (const CoReq& c : co_set) {
                             if (c.slot == admit || slots[(size_t) c.slot].active ||
                                 (int64_t) c.ids.size() + 1 > engine.max_context() ||
@@ -9572,7 +9748,8 @@ int serve(Session& ss) {
                     resumed_yielded_unread, capture_prefix ? &capture_prefix : nullptr, &flush_stdout,
                     &on_cache_change, extra_marks.empty() ? nullptr : &extra_marks, req_grammar.get(), req_ephemeral,
                     req_think_budget.get(), on_resumed ? &on_resumed : nullptr, want_defer_first,
-                    decision.ids.empty() ? nullptr : &decision, trace_step ? &req_trace_meta : nullptr, req_commit_end);
+                    decision.ids.empty() ? nullptr : &decision, trace_step ? &req_trace_meta : nullptr, req_commit_end,
+                    on_bco_split ? &on_bco_split : nullptr);
                 co_ok = ss.co_done && std::strcmp(r.finish, "cancel") != 0 && !r.ephemeral_refused;
                 ss.co_read.clear();
                 if (!co_ok) release_unused_bco();
