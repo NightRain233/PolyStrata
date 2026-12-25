@@ -4467,6 +4467,24 @@ int test_a9_cow_fast_solo_and_seqs(g::Stream s, std::mt19937& rng) {
                 std::printf("FAIL a9_cow_fast guard: 2B-misaligned pfx->k_nvfp4 must return false\n");
                 ++bad;
             }
+            // Apple10 ownership guard: when metal_qsa_a10_fast_enabled() is active (Apple10 + a10_fast=1),
+            // Apple9 solo CoW helper must return false so Apple10 gating stays symmetric and never bypasses
+            // STRATA_METAL_QSA_A10_COW=0; on Apple9 (where a10_fast stays false) it must still launch cleanly.
+            p::metal_qsa_a10_fast_set_override(1);
+            const bool launched_with_a10_ov = p::q4_qsa_a10_attend_nvfp4_cow_try(
+                d_q1.as<float>(), d_k_sfx.as<uint8_t>(), d_v_sfx.as<uint8_t>(),
+                &pfx, d_ids1.as<int32_t>(), sel_cap, d_cnt1.as<int32_t>(),
+                nullptr, nullptr, d_out1.as<float>(), nullptr,
+                d_part.as<float>(), part_floats, kDim, n_head, n_kv, 1, scale, 0, s);
+            ck(g::stream_synchronize(s));
+            if (p::metal_qsa_a10_fast_enabled() && launched_with_a10_ov) {
+                std::printf("FAIL a9_cow_fast guard: a10_fast=1 + a9_cow_fast=1 must return false\n");
+                ++bad;
+            } else if (!p::metal_qsa_a10_fast_enabled() && !launched_with_a10_ov) {
+                std::printf("FAIL a9_cow_fast guard: non-Apple10 must still launch with a9_cow_fast=1\n");
+                ++bad;
+            }
+            p::metal_qsa_a10_fast_set_override(0);
         }
 
         const int row_cases[] = {1, 4};
@@ -5001,7 +5019,6 @@ int main(int argc, char** argv) {
     int bad = 0;
     if (bench_mpp) {
         bad += test_nvfp4_mpp_parity(s, rng, is_a10);
-    bad += test_a9_cow_fast_solo_and_seqs(s, rng);
         bad += bench_nvfp4_mpp(s, rng, is_a10);
         ck(g::stream_destroy(s));
         std::printf("poly_qsa_a10_parity (--bench-nvfp4-mpp): %s\n", bad ? "FAIL" : "PASS");
@@ -5020,6 +5037,7 @@ int main(int argc, char** argv) {
     bad += test_graph_capture_replay(s, rng);
     bad += test_shared_pfx_score(s, rng, is_a10);
     bad += test_nvfp4_mpp_parity(s, rng, is_a10);
+    bad += test_a9_cow_fast_solo_and_seqs(s, rng);
 
     ck(g::stream_destroy(s));
     std::printf("poly_qsa_a10_parity: %s\n", bad ? "FAIL" : "PASS");

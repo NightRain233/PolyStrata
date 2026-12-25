@@ -6820,9 +6820,14 @@ int main() {
 
                             cow_prom.grow(160);
                             cow_prom.set_position(160);
+                            const size_t want_sid2_bytes = size_t(128) * 64 + size_t(128 / 4) * 16;
+                            require(cow_prom.supports_kv_cow_promote(),
+                                    "11e: Metal KV CoW engine must report supports_kv_cow_promote() == true");
                             require(cow_prom.kv_cow_capture_bytes() ==
                                         sid1_bytes + cow_prom.test_buf_cap(0) + cow_prom.test_buf_cap(1),
-                                    "11e: kv_cow_capture_bytes must include bound prefix bytes + suffix capacity");
+                                    "11e: kv_cow_capture_bytes(-1) must include bound prefix bytes + suffix capacity");
+                            require(cow_prom.kv_cow_capture_bytes(128) == want_sid2_bytes,
+                                    "11e: kv_cow_capture_bytes(128) must equal exact promoted prefix bytes");
 
                             // Paint suffix [64, 160) (96 rows of key, 24 blocks of value).
                             auto* sfx_k = static_cast<uint8_t*>(g::host_view(cow_prom.test_buf_ptr(0)));
@@ -6846,7 +6851,6 @@ int main() {
 
                             // Promote 64 -> 128 preserving live suffix [128, 160).
                             const uint64_t sid2 = cow_prom.capture_kv_cow_prefix_keep_live(128);
-                            const size_t want_sid2_bytes = size_t(128) * 64 + size_t(128 / 4) * 16;
                             require(sid2 != 0 && sid2 != sid1 && cow_prom.kv_cow_bound_id() == sid2 &&
                                         cow_prom.kv_cow_bound_len() == 128 && cow_prom.has_kv_cow_prefix(sid2) &&
                                         cow_prom.pos() == 160,

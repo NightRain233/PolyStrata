@@ -12941,7 +12941,8 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
                     (!ro_step_verify_tree_ || metal_qsa_a10_cow_enabled()) && metal_qsa_a10_fast_enabled() &&
                     (!any_pfx_kv || metal_qsa_a10_cow_enabled());
                 const bool a9_cow_seqs_try =
-                    !ro_step_verify_tree_ && (nv4 || q8) && metal_qsa_a9_cow_fast_enabled();
+                    !metal_qsa_a10_fast_enabled() && !ro_step_verify_tree_ && (nv4 || q8) &&
+                    metal_qsa_a9_cow_fast_enabled();
                 if (a10_seqs_try || a9_cow_seqs_try) {
                     if (q_wo) {
                         a10_done = q4_qsa_a10_attend_seqs(q_ + (size_t) blk_off * hq, kv_seqs,

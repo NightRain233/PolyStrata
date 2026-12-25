@@ -744,6 +744,36 @@ void test_cold_split_planner() {
             /*max_read=*/256, INT64_MAX, /*kv_cow_align=*/4, /*min_prefix_len=*/68);
         CHECK(plan.split_at == 0 && plan.shared_followers == 0);
     }
+
+    // 12. Stage-1 planned first_most upper bound preserved when Stage-2 first_most grows (e.g. active decode
+    //     finishes during Stage 1): max_read=2048, lead n=5120, follower shares [0, 2048) with suffix_n=1200,
+    //     Stage-1 first_most=512 -> Stage-2 first_most=2048.
+    {
+        const auto pfx = make_tokens(1, 2048);
+        const auto lead = concat_tokens(pfx, make_tokens(500000, 5120 - 2048));
+        const auto f1 = concat_tokens(pfx, make_tokens(600000, 1201));  // suffix_n = 1200
+        const std::vector<BcoColdCandidate> cands = {{f1.data(), static_cast<int64_t>(f1.size())}};
+        const int64_t max_read = 2048;
+        const int64_t planned_first_most = 512;
+        const int64_t stage2_unbounded_first_most = 2048;
+        const BcoColdSplitPlan plan = plan_bco_cold_prefix_split(
+            lead.data(), static_cast<int64_t>(lead.size()), 0, cands,
+            max_read, planned_first_most, /*kv_cow_align=*/4, /*min_prefix_len=*/68);
+        CHECK(plan.split_at == 2048);
+        CHECK(plan.shared_followers == 1);
+        CHECK(plan.saved_tokens == 2048);
+
+        const int64_t lead_rem = static_cast<int64_t>(lead.size()) - 1 - plan.split_at;  // 3071
+        const int64_t suffix_n = static_cast<int64_t>(f1.size()) - 1 - plan.split_at;    // 1200
+        // Without capping by planned_first_most, Stage-2 lead reserve would jump to 1024 and drop f1 (1024+1200 > 2048).
+        const int64_t uncapped_reserve =
+            strata::poly::bco_stage2_lead_reserve(lead_rem, max_read, stage2_unbounded_first_most);
+        CHECK(uncapped_reserve == 1024 && uncapped_reserve + suffix_n > max_read);
+        // Preserving min(stage2_first_most, planned_first_most) keeps lead_reserve == 512 so 512 + 1200 <= 2048!
+        const int64_t stage2_first_most = std::min<int64_t>(stage2_unbounded_first_most, planned_first_most);
+        const int64_t capped_reserve = strata::poly::bco_stage2_lead_reserve(lead_rem, max_read, stage2_first_most);
+        CHECK(capped_reserve == 512 && capped_reserve + suffix_n <= max_read);
+    }
 }
 
 }  // namespace

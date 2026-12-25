@@ -1427,11 +1427,12 @@ public:
     /// Opt-in 2-segment CoW KV prefix slabs (Metal: STRATA_METAL_KV_COW=1; CUDA: STRATA_POLY_CUDA_KV_COW=1, default OFF).
     /// Separate from BasinKV's cow_prefix API above so BasinKV and 2-segment KV CoW never interfere.
     virtual bool supports_kv_cow_prefix() const { return false; }
+    bool supports_kv_cow_promote() const noexcept;
     virtual int64_t kv_cow_idx_block() const { return 0; }
     virtual int64_t kv_cow_min_len() const { return 0; }
     uint64_t capture_kv_cow_prefix(int64_t at, int64_t tail_end, uint8_t* tail_dst);
     uint64_t capture_kv_cow_prefix_keep_live(int64_t at);
-    size_t kv_cow_capture_bytes() const noexcept;
+    size_t kv_cow_capture_bytes(int64_t at = -1) const noexcept;
     bool mount_kv_cow_prefix(uint64_t id, int64_t len);
     bool has_kv_cow_prefix(uint64_t id) const;
     size_t kv_cow_prefix_bytes(uint64_t id) const;

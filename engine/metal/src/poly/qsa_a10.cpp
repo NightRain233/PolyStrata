@@ -1487,7 +1487,7 @@ void q4_qsa_a10_warm_pipelines() {
     if (metal_qsa_nvfp4_fast_enabled()) {
         (void) metal_detail::qsa_a10_nvfp4_ready();
     }
-    if (metal_qsa_a9_cow_fast_enabled()) {
+    if (!metal_qsa_a10_fast_enabled() && metal_qsa_a9_cow_fast_enabled()) {
         (void) metal_detail::qsa_a10_nvfp4_seqs_ready();
         (void) metal_detail::qsa_a10_cow_ready();
         (void) qsa_a10_ready();
@@ -1557,6 +1557,7 @@ bool q4_qsa_a10_attend_nvfp4_cow_try(const float* q, const uint8_t* k_nvfp4, con
                                      float* out_f32, void* q8_out, float* part_buf, size_t part_floats,
                                      int dim, int n_head, int n_kv, int rows, float scale, int ring,
                                      void* stream) {
+    if (metal_qsa_a10_fast_enabled()) return false;
     if (!metal_qsa_a9_cow_fast_enabled()) return false;
     if (ring != 0 || rows < 1 || rows > 16 || rows > Q4MetalKvSeqs::kMax) return false;
     if (dim != 256 || n_kv <= 0 || n_head <= 0 || (n_head % n_kv) != 0) return false;
@@ -1580,9 +1581,7 @@ bool q4_qsa_a10_attend_nvfp4_cow_try(const float* q, const uint8_t* k_nvfp4, con
         q, seqs, sel_ids, sel_cap, sel_count,
         qg, out_xh, out_f32, q8_out, part_buf, part_floats,
         dim, n_head, n_kv, scale, stream,
-        /*fexp=*/metal_qsa_a10_fexp_enabled(),
-        /*force_merge_v2=*/metal_qsa_a10_merge_v2_enabled() ? 1 : 0,
-        /*force_boost=*/0);
+        /*fexp=*/false, /*force_merge_v2=*/0, /*force_boost=*/0);
 }
 
 bool q4_qsa_a10_attend_seqs(const float* q, const Q4MetalKvSeqs& seqs,
