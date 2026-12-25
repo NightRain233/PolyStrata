@@ -55707,6 +55707,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_WIDE_FAST_N64",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/wide_mmvq.hpp",
+     "line": 49,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in (default OFF) on CUDA SM80+: truthy enables 1-pass 64-col K-quant MMA (NTILES=8 with bias-trick i2f_fast) across Q6_K/Q5_K/Q4_K, 1-pass 16-col indexed MTP draft head (NTILES=2), and 64-row MTP d_proj_ inside Qwen4::draft_rows_of().",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_WIDE_MMA",
    "backends": [
     "cuda-hip"

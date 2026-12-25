@@ -39,6 +39,7 @@
 #include "runtime.hpp"
 #include "vram_physical.hpp"
 #include "wide_cap.hpp"
+#include "wide_mmvq.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/cold_budget.hpp"
 #include "strata/kernels/cvec.hpp"
@@ -22253,10 +22254,16 @@ void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likelie
                                      rms_eps_, st_);
                     const int total_s = m * hc_;
                     const int max_lin_rows = std::min(rows_, buf_rows_);
-                    if (total_s < kStageRows && total_s <= max_lin_rows && !(prompt_lent_ || work_lent_)) {
+                    const bool wide_dproj =
+                        strata::poly::wide_mmvq::wide_fast_n64_enabled() && cuda_fast && all_cached() &&
+                        !(prompt_lent_ || work_lent_);
+                    if ((total_s < kStageRows || (wide_dproj && total_s <= 64)) &&
+                        total_s <= max_lin_rows && !(prompt_lent_ || work_lent_)) {
                         lin(d_proj_, gr_xn_, r_, total_s);
                     } else {
-                        const int sub = std::max(1, std::min({16, kStageRows - 1, max_lin_rows}));
+                        const int sub = wide_dproj
+                                            ? std::max(1, std::min(64, max_lin_rows))
+                                            : std::max(1, std::min({16, kStageRows - 1, max_lin_rows}));
                         for (int s_off = 0; s_off < total_s; s_off += sub) {
                             const int ms = std::min(sub, total_s - s_off);
                             lin(d_proj_, gr_xn_ + (size_t) s_off * (size_t) (2 * n_embd_), r_ + (size_t) s_off * e, ms);
@@ -22386,13 +22393,27 @@ void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likelie
         q4_mtp_eh_concat(cur_, chunk_h, fp(d_enorm_), fp(d_hnorm_), gr_xn_, n_embd_, hc_, m, rms_eps_, st_);
         const int total_s = m * hc_;
         const int max_lin_rows = std::min(rows_, buf_rows_);
-        if (total_s < kStageRows && total_s <= max_lin_rows && !(prompt_lent_ || work_lent_)) {
-            lin(d_proj_, gr_xn_, r_, total_s);
-        } else {
-            const int sub = std::max(1, std::min({cuda_fast ? 16 : 8, kStageRows - 1, max_lin_rows}));
-            for (int s_off = 0; s_off < total_s; s_off += sub) {
-                const int ms = std::min(sub, total_s - s_off);
-                lin(d_proj_, gr_xn_ + (size_t) s_off * (size_t) (2 * n_embd_), r_ + (size_t) s_off * e, ms);
+        const bool wide_dproj =
+            strata::poly::wide_mmvq::wide_fast_n64_enabled() && cuda_fast && all_cached() &&
+            !(prompt_lent_ || work_lent_);
+        {
+            struct DraftRecGuard {
+                bool& flag;
+                bool prev;
+                ~DraftRecGuard() { flag = prev; }
+            } dproj_guard{draft_graph_rec_, draft_graph_rec_};
+            if (wide_dproj) draft_graph_rec_ = true;
+            if ((total_s < kStageRows || (wide_dproj && total_s <= 64)) &&
+                total_s <= max_lin_rows && !(prompt_lent_ || work_lent_)) {
+                lin(d_proj_, gr_xn_, r_, total_s);
+            } else {
+                const int sub = wide_dproj
+                                    ? std::max(1, std::min(64, max_lin_rows))
+                                    : std::max(1, std::min({cuda_fast ? 16 : 8, kStageRows - 1, max_lin_rows}));
+                for (int s_off = 0; s_off < total_s; s_off += sub) {
+                    const int ms = std::min(sub, total_s - s_off);
+                    lin(d_proj_, gr_xn_ + (size_t) s_off * (size_t) (2 * n_embd_), r_ + (size_t) s_off * e, ms);
+                }
             }
         }
         gr_read(B.hc_attn, r_, xn_, xq_, gr_inj_attn_, m);

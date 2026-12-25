@@ -21583,7 +21583,7 @@ void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, f
         (w1.type == prefill_q8::kTypeQ8Planes || w2.type == prefill_q8::kTypeQ8Planes);
 #if !defined(STRATA_USE_HIP)
     const bool skip_dense_tc =
-        recording_ || (in_step_ && cuda_step_r64_active() && n <= cuda_step_r64_cap());
+        recording_ || draft_graph_rec_ || (in_step_ && cuda_step_r64_active() && n <= cuda_step_r64_cap());
 #else
     const bool skip_dense_tc = recording_;
 #endif
@@ -22016,7 +22016,7 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 #if !defined(STRATA_USE_HIP)
     const bool skip_dense_tc =
-        recording_ || (in_step_ && cuda_step_r64_active() && n <= cuda_step_r64_cap());
+        recording_ || draft_graph_rec_ || (in_step_ && cuda_step_r64_active() && n <= cuda_step_r64_cap());
 #else
     const bool skip_dense_tc = recording_;
 #endif
