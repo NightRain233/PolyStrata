@@ -31095,6 +31095,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_PREFILL_AGG_REQUIRE_ALL_A10",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 40632,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": "2026-12-25",
+   "since": null,
+   "last_commit": null,
+   "last_date": "2026-12-25",
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Default OFF (0). Graduation-candidate opt-in: when =1/true/on/yes, disable long-context Metal MoE aggregation (prefer_agg_long) if any MoE layer uses TileQ6K_N8 repacking (planar_q6_n8, unsupported by moe_rows_agg()), and otherwise keep aggregation enabled unless at least one MoE layer exists and ALL MoE layers in [lo_, hi_) are A10-ready (alignment checked via shared metal_moe_mpp_a10_off_aligned(), covering Q4_K/Q5_K/Q6_K/Q8_0 and opt-in Q3_K/IQ3_XXS/IQ3_S/IQ4_XS under STRATA_METAL_PREFILL_A10_MOE_Q3=1). Prevents packs mixing A10-ready non-planar_q6_n8 layers with non-A10 layers (e.g. IQ3_S + IQ2_S) from dropping non-A10 layers onto unaggregated mmq. Unset/empty/0/false preserves legacy !any_a10_moe && want_agg_long behavior.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_PREFILL_FUSE",
    "backends": [
     "metal"

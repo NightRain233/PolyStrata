@@ -6016,6 +6016,53 @@ int main() {
         require(!Engine::prefer_metal_agg_over_mpp(8192, 64 * GiB, true, true, true), "explicit STRATA_METAL_MOE_MPP -> false");
         require(!Engine::prefer_metal_agg_over_mpp(8192, 64 * GiB, true, false, false), "autotune=0 disables auto agg switch");
 
+        // 9c-2. prefer_metal_agg_over_mpp_layers
+        for (bool req_all : {false, true}) {
+            for (bool saw : {false, true}) {
+                for (bool all_a10 : {false, true}) {
+                    for (bool any_a10 : {false, true}) {
+                        for (bool any_planar : {false, true}) {
+                            require(!Engine::prefer_metal_agg_over_mpp_layers(false, req_all, saw, all_a10, any_a10,
+                                                                              any_planar),
+                                    "want_agg_long=false -> false in all cases");
+                        }
+                    }
+                }
+            }
+        }
+        require(!Engine::prefer_metal_agg_over_mpp_layers(true, false, true, false, true),
+                "default: mixed MoE layers -> false");
+        require(!Engine::prefer_metal_agg_over_mpp_layers(true, false, true, true, true),
+                "default: all A10 MoE layers -> false");
+        require(Engine::prefer_metal_agg_over_mpp_layers(true, false, true, false, false),
+                "default: no A10 MoE layers -> true");
+        require(Engine::prefer_metal_agg_over_mpp_layers(true, false, false, true, false),
+                "default: zero MoE layers -> true");
+        require(!Engine::prefer_metal_agg_over_mpp_layers(true, false, true, false, true, true),
+                "default with planar_q6_n8: mixed MoE layers unchanged -> false");
+        require(!Engine::prefer_metal_agg_over_mpp_layers(true, false, true, true, true, true),
+                "default with planar_q6_n8: all A10 MoE layers unchanged -> false");
+        require(Engine::prefer_metal_agg_over_mpp_layers(true, false, true, false, false, true),
+                "default with planar_q6_n8: no A10 MoE layers unchanged -> true");
+        require(Engine::prefer_metal_agg_over_mpp_layers(true, false, false, true, false, true),
+                "default with planar_q6_n8: zero MoE layers unchanged -> true");
+        require(Engine::prefer_metal_agg_over_mpp_layers(true, true, true, false, true),
+                "require_all_a10: mixed MoE layers keep agg -> true");
+        require(!Engine::prefer_metal_agg_over_mpp_layers(true, true, true, true, true),
+                "require_all_a10: all A10 MoE layers disable agg -> false");
+        require(Engine::prefer_metal_agg_over_mpp_layers(true, true, true, false, false),
+                "require_all_a10: no A10 MoE layers keep agg -> true");
+        require(Engine::prefer_metal_agg_over_mpp_layers(true, true, false, true, false),
+                "require_all_a10: zero MoE layers keep agg -> true");
+        require(!Engine::prefer_metal_agg_over_mpp_layers(true, true, true, false, true, true),
+                "require_all_a10 with planar_q6_n8: mixed MoE layers disable agg -> false");
+        require(!Engine::prefer_metal_agg_over_mpp_layers(true, true, true, true, true, true),
+                "require_all_a10 with planar_q6_n8: all A10 MoE layers disable agg -> false");
+        require(!Engine::prefer_metal_agg_over_mpp_layers(true, true, true, false, false, true),
+                "require_all_a10 with planar_q6_n8: no A10 MoE layers disable agg -> false");
+        require(!Engine::prefer_metal_agg_over_mpp_layers(true, true, false, true, false, true),
+                "require_all_a10 with planar_q6_n8: zero MoE layers disable agg -> false");
+
         // 9d. effective_metal_agg_window
         require(Engine::effective_metal_agg_window(8192, true, true, 64 * GiB, true, true) == 8192,
                 "explicit env 8192 wins on 64 GiB Apple10");
