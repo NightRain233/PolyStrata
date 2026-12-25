@@ -6066,6 +6066,20 @@ int Engine::metal_end_read_reseed() {
     return applied;
 }
 
+namespace {
+std::atomic<int> g_metal_kv_cover_batch_override{-1};
+}
+
+void Engine::set_metal_kv_cover_batch_override_for_test(int mode) noexcept {
+    g_metal_kv_cover_batch_override.store(mode, std::memory_order_release);
+}
+
+bool Engine::metal_kv_cover_batch_enabled() noexcept {
+    const int ov = g_metal_kv_cover_batch_override.load(std::memory_order_acquire);
+    if (ov >= 0) return ov != 0;
+    return metal_detail::parse_optional_bool_env("STRATA_METAL_KV_COVER_BATCH") == 1;
+}
+
 void Engine::metal_cover(int64_t end) {
     if (end < 0 || end > opt_.max_context) throw std::runtime_error("the context is full");
     if (end <= kv_rows_) { kv_reach_ = std::max(kv_reach_, end); return; }
@@ -6234,38 +6248,114 @@ void Engine::metal_cover(int64_t end) {
         if (nothrow) (void) cudaFree(p);
         else ck(cudaFree(p), "retiring a Metal attention cache");
     };
+    bool use_batch = false;
+    if (metal_kv_cover_batch_enabled() && next.size() > 1) {
+        size_t batch_new_bytes = 0;
+        bool batch_overflow = false;
+        for (const Replacement& r : next) {
+            if (r.capacity > SIZE_MAX - batch_new_bytes) {
+                batch_overflow = true;
+                break;
+            }
+            batch_new_bytes += r.capacity;
+        }
+        use_batch = !batch_overflow && batch_new_bytes <= hb.room;
+    }
     bool graphs_invalidated = false;
     bool any_migrated = false;
+    std::vector<void*> old_ptrs;
     try {
-        for (const Replacement& r : next) {
-            void* const old_p = bufs_[r.index].p;
-            const size_t old_cap = bufs_[r.index].capacity;
-            void* p = dmalloc(r.capacity, "growing the attention cache");
+        if (use_batch) {
+            // Phase 1: allocate all replacement buffers upfront; any allocation failure rolls back atomically.
+            std::vector<void*> new_ptrs(next.size(), nullptr);
+            old_ptrs.assign(next.size(), nullptr);
             try {
-                const bool need_zero = bufs_[r.index].draft && r.capacity > old_cap;
-                if (need_zero) zero_vram((uint8_t*) p + old_cap, r.capacity - old_cap);
-                // Preserve the entire old capacity: speculative draft rows can extend beyond pos_.
-                if (old_cap > 0)
-                    ck(cudaMemcpyAsync(p, old_p, old_cap, cudaMemcpyDeviceToDevice, cs(st_)),
-                       "copying the attention cache");
-                if (need_zero || old_cap > 0) sync_st("copying the attention cache");
+                for (size_t i = 0; i < next.size(); ++i) {
+                    new_ptrs[i] = dmalloc(next[i].capacity, "growing the attention cache");
+                }
+            } catch (...) {
+                for (void* p : new_ptrs) release(p, /*nothrow=*/true);
+                old_ptrs.clear();
+                throw;
+            }
+            // Phase 2: enqueue all draft-tail zeroes and D2D copies into one stream batch, then sync once.
+            try {
+                bool any_work = false;
+                for (size_t i = 0; i < next.size(); ++i) {
+                    const Replacement& r = next[i];
+                    void* const old_p = bufs_[r.index].p;
+                    const size_t old_cap = bufs_[r.index].capacity;
+                    const bool need_zero = bufs_[r.index].draft && r.capacity > old_cap;
+                    if (need_zero) {
+                        zero_vram((uint8_t*) new_ptrs[i] + old_cap, r.capacity - old_cap);
+                        any_work = true;
+                    }
+                    // Preserve the entire old capacity: speculative draft rows can extend beyond pos_.
+                    if (old_cap > 0) {
+                        ck(cudaMemcpyAsync(new_ptrs[i], old_p, old_cap, cudaMemcpyDeviceToDevice, cs(st_)),
+                           "copying the attention cache");
+                        any_work = true;
+                    }
+                }
+                if (any_work) sync_st("copying the attention cache");
                 if (!graphs_invalidated) {
                     metal_invalidate_graphs();
                     graphs_invalidated = true;
                 }
             } catch (...) {
                 (void) cudaStreamSynchronize(cs(st_));
-                release(p, /*nothrow=*/true);
+                for (void* p : new_ptrs) release(p, /*nothrow=*/true);
+                old_ptrs.clear();
                 throw;
             }
-            bufs_[r.index].p = p;
-            bufs_[r.index].capacity = r.capacity;
+            // Phase 3: swap all buffer pointers atomically (noexcept), rebind caches, then retire old buffers.
+            for (size_t i = 0; i < next.size(); ++i) {
+                const Replacement& r = next[i];
+                old_ptrs[i] = bufs_[r.index].p;
+                bufs_[r.index].p = new_ptrs[i];
+                bufs_[r.index].capacity = r.capacity;
+            }
             any_migrated = true;
-            release(old_p);
+            again_ = 0;
+            alloc_caches();
+            again_ = SIZE_MAX;
+            for (void*& op : old_ptrs) {
+                if (!op) continue;
+                void* const p = op;
+                op = nullptr;
+                release(p);
+            }
+        } else {
+            for (const Replacement& r : next) {
+                void* const old_p = bufs_[r.index].p;
+                const size_t old_cap = bufs_[r.index].capacity;
+                void* p = dmalloc(r.capacity, "growing the attention cache");
+                try {
+                    const bool need_zero = bufs_[r.index].draft && r.capacity > old_cap;
+                    if (need_zero) zero_vram((uint8_t*) p + old_cap, r.capacity - old_cap);
+                    // Preserve the entire old capacity: speculative draft rows can extend beyond pos_.
+                    if (old_cap > 0)
+                        ck(cudaMemcpyAsync(p, old_p, old_cap, cudaMemcpyDeviceToDevice, cs(st_)),
+                           "copying the attention cache");
+                    if (need_zero || old_cap > 0) sync_st("copying the attention cache");
+                    if (!graphs_invalidated) {
+                        metal_invalidate_graphs();
+                        graphs_invalidated = true;
+                    }
+                } catch (...) {
+                    (void) cudaStreamSynchronize(cs(st_));
+                    release(p, /*nothrow=*/true);
+                    throw;
+                }
+                bufs_[r.index].p = p;
+                bufs_[r.index].capacity = r.capacity;
+                any_migrated = true;
+                release(old_p);
+            }
+            again_ = 0;
+            alloc_caches();
+            again_ = SIZE_MAX;
         }
-        again_ = 0;
-        alloc_caches();
-        again_ = SIZE_MAX;
     } catch (...) {
         // Already-migrated buffers hold an exact copy of 0..old_cap and their old pointers were retired;
         // rebind live bufs_ pointers while leaving kv_rows_ unchanged so existing rows remain valid.
@@ -6275,6 +6365,12 @@ void Engine::metal_cover(int64_t end) {
             again_ = SIZE_MAX;
         } else {
             again_ = SIZE_MAX;
+        }
+        for (void*& op : old_ptrs) {
+            if (!op) continue;
+            void* const p = op;
+            op = nullptr;
+            release(p, /*nothrow=*/true);
         }
         throw;
     }

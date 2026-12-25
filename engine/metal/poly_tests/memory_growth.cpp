@@ -2298,6 +2298,573 @@ private:
     float* draft_rl_ = nullptr;
 };
 
+// Multi-buffer harness exercising Engine::metal_cover() batched single-CB growth (STRATA_METAL_KV_COVER_BATCH=1),
+// headroom fallback, and atomic failure rollback across Phases 1..3.
+class BatchedCoverTestEngine final : public strata::poly::Engine {
+public:
+    struct KvBufSpec {
+        size_t bytes = 0;
+        int per = 1;
+        bool draft = false;
+    };
+
+    uint64_t mock_total_ram = uint64_t(64) << 30;
+    std::optional<uint64_t> mock_host = uint64_t(64) << 30;
+    std::optional<uint64_t> mock_small_host;
+    std::optional<size_t> mock_metal_used;
+    size_t mock_host_extra = 0;
+    Engine::MetalVmStats mock_vm{0, 0, 0, 0, true, 1, 0};
+    bool fail_drop_recordings_once = false;
+    bool fail_alloc_caches_once = false;
+    unsigned alloc_caches_calls = 0;
+
+    explicit BatchedCoverTestEngine(std::vector<KvBufSpec> specs, int64_t max_ctx = 65536,
+                                    bool with_kv_cow = false)
+        : specs_(std::move(specs)), with_kv_cow_(with_kv_cow) {
+        opt_.metal_balanced = true;
+        opt_.kv_grow = true;
+        opt_.max_context = max_ctx;
+        opt_.gpu_experts = false;
+        g::Stream stream;
+        ck(g::stream_create(&stream));
+        st_ = stream;
+        layers_.resize(1);
+        alloc_caches();
+        cover(1);
+        seqs_.resize(1);
+        // Drain any initial draft zero_vram() blits so subsequent stats deltas reflect only metal_cover().
+        ck(g::stream_synchronize(static_cast<g::Stream>(st_)));
+    }
+
+    void grow(int64_t rows) { cover(rows); }
+    void set_position(int64_t pos) { pos_ = pos; }
+    int64_t covered() const { return kv_rows_; }
+    size_t buf_count() const { return bufs_.size(); }
+    void* buf_ptr(size_t i) const { return bufs_[i].p; }
+    size_t buf_cap(size_t i) const { return bufs_[i].capacity; }
+    bool buf_draft(size_t i) const { return bufs_[i].draft; }
+    void* bound_ptr(size_t i) const { return bound_ptrs_[i]; }
+    const void* test_kv_cow_pfx_ptr(size_t i) const { return kv_cow_buf_view(bound_, i).pfx; }
+    void* test_stream() const { return st_; }
+    size_t dev_alloc_count() const { return dev_allocs_.size(); }
+    uint64_t dev_alloc_bytes() const { return dev_alloc_bytes_; }
+    size_t host_reserve() const { return metal_host_reserve(); }
+    size_t small_cap() const { return metal_small_ram_cap(); }
+    bool supports_kv_cow_prefix() const override { return with_kv_cow_; }
+    int64_t kv_cow_idx_block() const override { return with_kv_cow_ ? 4 : 0; }
+    int64_t kv_cow_min_len() const override { return 0; }
+
+    void cache_graph(void* resource = nullptr) {
+        auto s = static_cast<g::Stream>(st_);
+        g::Graph graph;
+        g::GraphExec exec;
+        ck(g::begin_capture(s));
+        ck(g::memset_async(resource ? resource : bufs_[0].p, 0, 8, s));
+        ck(g::end_capture(s, &graph));
+        ck(g::graph_instantiate(&exec, graph));
+        ck(g::graph_destroy(graph));
+        graphs_.push_back(exec);
+        passes_[{1}] = exec;
+        tail_ = exec;
+    }
+
+    void check_graphs_empty() const {
+        require(graphs_.empty() && passes_.empty() && !tail_,
+                "batched metal_cover() did not invalidate cached graphs");
+    }
+
+protected:
+    MetalVmStats metal_vm_stats() const override { return mock_vm; }
+    std::optional<uint64_t> metal_host_available() const override { return mock_host; }
+    std::optional<uint64_t> metal_small_ram_host_avail() const override {
+        return mock_small_host ? mock_small_host : mock_host;
+    }
+    uint64_t metal_host_total_bytes() const override { return mock_total_ram; }
+    size_t metal_current_allocated_bytes() const override {
+        return mock_metal_used ? *mock_metal_used : Engine::metal_current_allocated_bytes();
+    }
+    size_t host_extra_bytes() const override { return mock_host_extra; }
+    void on_drop_recordings() override {
+        if (fail_drop_recordings_once) {
+            fail_drop_recordings_once = false;
+            throw std::runtime_error("injected batched drop_recordings failure");
+        }
+    }
+    void alloc_caches() override {
+        ++alloc_caches_calls;
+        if (fail_alloc_caches_once) {
+            fail_alloc_caches_once = false;
+            throw std::runtime_error("injected batched alloc_caches failure");
+        }
+        bound_ptrs_.clear();
+        bound_ptrs_.reserve(specs_.size());
+        for (const KvBufSpec& s : specs_) {
+            alloc_for_draft_ = s.draft;
+            alloc_for_kv_cow_ = with_kv_cow_ && s.per > 0;
+            void* p = s.per > 0 ? kv_alloc(s.bytes, s.per) : seq_alloc(s.bytes, "test fixed seq");
+            alloc_for_kv_cow_ = false;
+            alloc_for_draft_ = false;
+            bound_ptrs_.push_back(p);
+        }
+    }
+    void load_geometry() override {}
+    void load_layer(int) override {}
+    size_t recurrent_floats() const override { return 0; }
+    size_t card_row_bytes() const override { return 0; }
+    void save_card_rows(int64_t, int64_t, uint8_t*) override {}
+    void load_card_rows(const uint8_t*, int64_t, int64_t, int64_t, int64_t) override {}
+    void assign_scratch() override {}
+    int widest() const override { return 1; }
+    int streams() const override { return 1; }
+    void layer_head(Layer&, int, int) override {}
+    void layer_tail(Layer&, int, int) override {}
+    void output_rows(int, int, float*) override {}
+    void route(int, const float*, int32_t, int*, float*, float*) const override {}
+    void moe_shared(const Layer&, int, int) override {}
+    void save_layer(int, int64_t, uint8_t*) override {}
+
+private:
+    std::vector<KvBufSpec> specs_;
+    bool with_kv_cow_ = false;
+    std::vector<void*> bound_ptrs_;
+};
+
+static void test_metal_kv_cover_batch() {
+    using strata::poly::Engine;
+    using Spec = BatchedCoverTestEngine::KvBufSpec;
+    constexpr size_t MiB = size_t(1) << 20;
+
+    struct KvCoverBatchGuard {
+        bool had_env = false;
+        std::string saved_env;
+        KvCoverBatchGuard() {
+            if (const char* v = std::getenv("STRATA_METAL_KV_COVER_BATCH")) {
+                had_env = true;
+                saved_env = v;
+            }
+            Engine::set_metal_kv_cover_batch_override_for_test(-1);
+        }
+        ~KvCoverBatchGuard() {
+            Engine::set_metal_kv_cover_batch_override_for_test(-1);
+            if (had_env) ::setenv("STRATA_METAL_KV_COVER_BATCH", saved_env.c_str(), 1);
+            else ::unsetenv("STRATA_METAL_KV_COVER_BATCH");
+        }
+    } env_guard;
+
+    // 12a. Default-OFF flag policy & env/override parsing for STRATA_METAL_KV_COVER_BATCH.
+    {
+        ::unsetenv("STRATA_METAL_KV_COVER_BATCH");
+        Engine::set_metal_kv_cover_batch_override_for_test(-1);
+        require(!Engine::metal_kv_cover_batch_enabled(),
+                "12a: STRATA_METAL_KV_COVER_BATCH must default OFF when unset");
+        for (const char* truthy : {"1", "on", "ON", "true", "True", "yes", "YES"}) {
+            ::setenv("STRATA_METAL_KV_COVER_BATCH", truthy, 1);
+            require(Engine::metal_kv_cover_batch_enabled(),
+                    "12a: STRATA_METAL_KV_COVER_BATCH truthy value must enable batching");
+        }
+        for (const char* falsy : {"", "0", "off", "false", "no", "2", "bogus"}) {
+            ::setenv("STRATA_METAL_KV_COVER_BATCH", falsy, 1);
+            require(!Engine::metal_kv_cover_batch_enabled(),
+                    "12a: STRATA_METAL_KV_COVER_BATCH falsy/invalid value must stay OFF");
+        }
+        ::setenv("STRATA_METAL_KV_COVER_BATCH", "0", 1);
+        Engine::set_metal_kv_cover_batch_override_for_test(1);
+        require(Engine::metal_kv_cover_batch_enabled(), "12a: test override 1 must enable batching");
+        ::setenv("STRATA_METAL_KV_COVER_BATCH", "1", 1);
+        Engine::set_metal_kv_cover_batch_override_for_test(0);
+        require(!Engine::metal_kv_cover_batch_enabled(), "12a: test override 0 must disable batching");
+        Engine::set_metal_kv_cover_batch_override_for_test(-1);
+        ::unsetenv("STRATA_METAL_KV_COVER_BATCH");
+    }
+
+    auto stamp_buffers = [](BatchedCoverTestEngine& e, size_t fixed_len, uint8_t salt,
+                            std::vector<size_t>& old_caps_out) {
+        old_caps_out.resize(e.buf_count());
+        for (size_t i = 0; i < e.buf_count(); ++i) {
+            old_caps_out[i] = e.buf_cap(i);
+            uint8_t* hv = static_cast<uint8_t*>(g::host_view(e.buf_ptr(i)));
+            require(hv != nullptr, "12: host_view before grow");
+            const size_t len = (old_caps_out[i] == 0) ? fixed_len : old_caps_out[i];
+            for (size_t k = 0; k < len; ++k) {
+                hv[k] = static_cast<uint8_t>((i * 37u + k * 11u + salt) & 0xFFu);
+            }
+        }
+    };
+    auto verify_buffers = [](const BatchedCoverTestEngine& e, const std::vector<size_t>& old_caps,
+                             size_t fixed_len, uint8_t salt, const char* tag, bool expect_grew = true) {
+        for (size_t i = 0; i < e.buf_count(); ++i) {
+            require(e.bound_ptr(i) == e.buf_ptr(i), tag);
+            const uint8_t* hv = static_cast<const uint8_t*>(g::host_view(e.buf_ptr(i)));
+            require(hv != nullptr, tag);
+            const size_t check_len = (old_caps[i] == 0) ? fixed_len : old_caps[i];
+            for (size_t k = 0; k < check_len; ++k) {
+                require(hv[k] == static_cast<uint8_t>((i * 37u + k * 11u + salt) & 0xFFu), tag);
+            }
+            if (expect_grew && e.buf_draft(i)) {
+                require(e.buf_cap(i) > old_caps[i], tag);
+                for (size_t k = old_caps[i]; k < e.buf_cap(i); ++k) {
+                    require(hv[k] == 0u, tag);
+                }
+            }
+        }
+    };
+
+    // 12b. 50-buffer KV growth (10 attention layers x 5 buffers, incl. 5 draft + 1 fixed seq_alloc):
+    //      verify default-OFF takes 50 CBs / 101 host_syncs (on 1 stream: 1 initial + 50 per-buffer sync_st +
+    //      50 cudaFree synchronize_all) while STRATA_METAL_KV_COVER_BATCH=1 takes 1 CB / 52 host_syncs
+    //      (matching seq_syncs == bat_syncs + 49) with byte-exact parity.
+    {
+        std::vector<Spec> specs;
+        specs.push_back({4096, 0, false});  // fixed seq_alloc (per == 0)
+        size_t expected_net_delta = 0;
+        for (int layer = 0; layer < 10; ++layer) {
+            specs.push_back({32, 1, false});
+            specs.push_back({32, 1, false});
+            specs.push_back({16, 1, false});
+            specs.push_back({16, 1, false});
+            specs.push_back({16, 1, (layer % 2) == 0});
+            expected_net_delta += size_t(4096) * (32 + 32 + 16 + 16 + 16);
+        }
+
+        // Sequential baseline (default OFF)
+        uint64_t seq_cbs = 0, seq_syncs = 0, seq_blits = 0;
+        {
+            Engine::set_metal_kv_cover_batch_override_for_test(0);
+            BatchedCoverTestEngine e_seq(specs, /*max_ctx=*/16384);
+            std::vector<size_t> old_caps_seq;
+            stamp_buffers(e_seq, 4096, 0x17, old_caps_seq);
+            e_seq.cache_graph();
+            void* const fixed_seq = e_seq.buf_ptr(0);
+            const size_t allocs_seq = e_seq.dev_alloc_count();
+            const uint64_t bytes_seq = e_seq.dev_alloc_bytes();
+            const size_t rt_seq = g::metal::testing::allocated_bytes();
+            const auto s0_seq = g::metal::stats();
+            e_seq.grow(4097);
+            const auto s1_seq = g::metal::stats();
+            seq_cbs = s1_seq.command_buffers - s0_seq.command_buffers;
+            seq_syncs = s1_seq.host_syncs - s0_seq.host_syncs;
+            seq_blits = s1_seq.blits - s0_seq.blits;
+            require(e_seq.covered() == 8192, "12b: sequential 50-buf grow must reach 8192 rows");
+            require(seq_cbs == 50, "12b: sequential 50-buf grow must submit 50 command buffers");
+            require(seq_blits == 55,
+                    "12b: sequential 50-buf grow must encode 50 D2D copies + 5 draft zeroes");
+            e_seq.check_graphs_empty();
+            require(e_seq.buf_ptr(0) == fixed_seq && e_seq.bound_ptr(0) == fixed_seq,
+                    "12b: sequential grow must leave per==0 buffer untouched");
+            require(e_seq.dev_alloc_count() == allocs_seq &&
+                        e_seq.dev_alloc_bytes() == bytes_seq + expected_net_delta &&
+                        g::metal::testing::allocated_bytes() == rt_seq + expected_net_delta,
+                    "12b: sequential 50-buf grow accounting mismatch");
+            verify_buffers(e_seq, old_caps_seq, 4096, 0x17, "12b: sequential byte parity");
+        }
+
+        // Batched single-CB path (STRATA_METAL_KV_COVER_BATCH=1)
+        uint64_t bat_cbs = 0, bat_syncs = 0, bat_blits = 0;
+        {
+            Engine::set_metal_kv_cover_batch_override_for_test(1);
+            BatchedCoverTestEngine e_bat(specs, /*max_ctx=*/16384);
+            std::vector<size_t> old_caps_bat;
+            stamp_buffers(e_bat, 4096, 0x17, old_caps_bat);
+            e_bat.cache_graph();
+            void* const fixed_bat = e_bat.buf_ptr(0);
+            const size_t allocs_bat = e_bat.dev_alloc_count();
+            const uint64_t bytes_bat = e_bat.dev_alloc_bytes();
+            const size_t rt_bat = g::metal::testing::allocated_bytes();
+            const auto s0_bat = g::metal::stats();
+            e_bat.grow(4097);
+            const auto s1_bat = g::metal::stats();
+            bat_cbs = s1_bat.command_buffers - s0_bat.command_buffers;
+            bat_syncs = s1_bat.host_syncs - s0_bat.host_syncs;
+            bat_blits = s1_bat.blits - s0_bat.blits;
+            require(e_bat.covered() == 8192, "12b: batched 50-buf grow must reach 8192 rows");
+            require(bat_cbs == 1, "12b: batched 50-buf grow must collapse 50 command buffers into 1");
+            require(bat_blits == seq_blits,
+                    "12b: batched 50-buf grow must encode exact 50 D2D copies + 5 draft zeroes");
+            require(seq_syncs == bat_syncs + 49,
+                    "12b: batched 50-buf grow must eliminate 49 per-buffer stream syncs (50 -> 1)");
+            e_bat.check_graphs_empty();
+            require(e_bat.buf_ptr(0) == fixed_bat && e_bat.bound_ptr(0) == fixed_bat,
+                    "12b: batched grow must leave per==0 buffer untouched");
+            require(e_bat.dev_alloc_count() == allocs_bat &&
+                        e_bat.dev_alloc_bytes() == bytes_bat + expected_net_delta &&
+                        g::metal::testing::allocated_bytes() == rt_bat + expected_net_delta,
+                    "12b: batched 50-buf grow accounting mismatch / leak");
+            verify_buffers(e_bat, old_caps_bat, 4096, 0x17, "12b: batched byte parity");
+        }
+    }
+
+    // 12c. Headroom gate & automatic fallback when batch_new_bytes > hb.room (exact boundary + 16 GiB).
+    {
+        Engine::set_metal_kv_cover_batch_override_for_test(1);
+
+        // (i) Exact threshold boundary on 64 GiB mock using live host_reserve() (isolated from
+        //     external STRATA_METAL_HOST_RESERVE_MIB, and also verified under an explicit 2048 MiB override):
+        //     10 buffers x 32 B/row growing 4096 -> 8192: batch_new_bytes = 2560 KiB, sequential peak = 1408 KiB.
+        std::vector<Spec> specs10;
+        for (int i = 0; i < 9; ++i) specs10.push_back({32, 1, false});
+        specs10.push_back({32, 1, true});
+        constexpr size_t kBatchNewBytes = size_t(10) * 8192 * 32;  // 2560 KiB
+
+        auto run_exact_boundary = [&]() {
+            // hb.room == batch_new_bytes - 1 -> MUST fall back to sequential (10 CBs), zero KvFull.
+            uint64_t fb_syncs = 0;
+            {
+                BatchedCoverTestEngine fb(specs10, /*max_ctx=*/16384);
+                std::vector<size_t> old_caps;
+                stamp_buffers(fb, 0, 0x29, old_caps);
+                fb.mock_host = uint64_t(fb.host_reserve()) + (kBatchNewBytes - 1);
+                const size_t allocs_before = fb.dev_alloc_count();
+                const auto s0 = g::metal::stats();
+                fb.grow(4097);
+                const auto s1 = g::metal::stats();
+                fb_syncs = s1.host_syncs - s0.host_syncs;
+                require(fb.covered() == 8192, "12c.i: headroom fallback must succeed");
+                require(s1.command_buffers - s0.command_buffers == 10,
+                        "12c.i: batch_new_bytes > hb.room must fall back to 10-CB sequential loop");
+                require(fb.dev_alloc_count() == allocs_before, "12c.i: fallback leaked allocations");
+                verify_buffers(fb, old_caps, 0, 0x29, "12c.i: fallback byte parity");
+            }
+
+            // hb.room == batch_new_bytes -> MUST take batched path (1 CB, 9 fewer stream syncs).
+            {
+                BatchedCoverTestEngine ok(specs10, /*max_ctx=*/16384);
+                std::vector<size_t> old_caps;
+                stamp_buffers(ok, 0, 0x3B, old_caps);
+                ok.mock_host = uint64_t(ok.host_reserve()) + kBatchNewBytes;
+                const size_t allocs_before = ok.dev_alloc_count();
+                const auto s0 = g::metal::stats();
+                ok.grow(4097);
+                const auto s1 = g::metal::stats();
+                require(ok.covered() == 8192, "12c.i: exact-headroom batched grow must succeed");
+                require(s1.command_buffers - s0.command_buffers == 1,
+                        "12c.i: batch_new_bytes == hb.room must take single-CB batched path");
+                require(fb_syncs == (s1.host_syncs - s0.host_syncs) + 9,
+                        "12c.i: exact-headroom batched path must eliminate 9 per-buffer stream syncs (10 -> 1)");
+                require(ok.dev_alloc_count() == allocs_before, "12c.i: exact-headroom batched leaked allocations");
+                verify_buffers(ok, old_caps, 0, 0x3B, "12c.i: exact-headroom batched byte parity");
+            }
+        };
+        run_exact_boundary();
+        {
+            struct HostReserveGuard {
+                std::optional<std::string> prev;
+                HostReserveGuard() {
+                    if (const char* v = std::getenv("STRATA_METAL_HOST_RESERVE_MIB")) prev = v;
+                    ::setenv("STRATA_METAL_HOST_RESERVE_MIB", "2048", 1);
+                }
+                ~HostReserveGuard() {
+                    if (prev) ::setenv("STRATA_METAL_HOST_RESERVE_MIB", prev->c_str(), 1);
+                    else ::unsetenv("STRATA_METAL_HOST_RESERVE_MIB");
+                }
+            } hr_guard;
+            run_exact_boundary();
+        }
+
+        // (ii) Simulated 16 GiB memory-pressure pole: 33 KV buffers growing 61440 -> 65536
+        //      (sequential peak = 4.625 MiB <= hb.room = 10 MiB < batch_new_bytes = 55 MiB).
+        {
+            std::vector<Spec> specs33;
+            for (int i = 0; i < 11; ++i) specs33.push_back({16, 1, false});
+            for (int i = 0; i < 21; ++i) specs33.push_back({32, 1, false});
+            specs33.push_back({32, 1, true});
+
+            BatchedCoverTestEngine tight(specs33, /*max_ctx=*/65536);
+            tight.mock_total_ram = uint64_t(16) << 30;
+            const size_t cap16 = tight.small_cap();
+            tight.mock_vm = {4000 * MiB, 1000 * MiB, 6000 * MiB, 0, true, 1, 0};
+            tight.mock_host = 6000 * MiB;
+            tight.mock_metal_used = 1000 * MiB;
+            tight.grow(57345);  // advance to 61440 rows with ample headroom
+            require(tight.covered() == 61440, "12c.ii: setup grow to 61440 rows");
+
+            std::vector<size_t> old_caps;
+            stamp_buffers(tight, 0, 0x51, old_caps);
+            tight.mock_metal_used = cap16 - 10 * MiB;
+            const size_t allocs_before = tight.dev_alloc_count();
+            const auto s0 = g::metal::stats();
+            tight.grow(61441);  // 61440 -> 65536 rows
+            const auto s1 = g::metal::stats();
+            require(tight.covered() == 65536, "12c.ii: 16 GiB pressure must grow without KvFull");
+            require(s1.command_buffers - s0.command_buffers == 33,
+                    "12c.ii: 16 GiB pressure (10 MiB room < 55 MiB batch) must fall back to 33-CB sequential loop");
+            require(tight.dev_alloc_count() == allocs_before, "12c.ii: 16 GiB fallback leaked allocations");
+            verify_buffers(tight, old_caps, 0, 0x51, "12c.ii: 16 GiB fallback byte parity");
+        }
+    }
+
+    // 12d. Atomic rollback & failure paths under batched mode (Phase 1, Phase 2, and Phase 3).
+    {
+        Engine::set_metal_kv_cover_batch_override_for_test(1);
+        std::vector<Spec> specs8;
+        size_t expected_net_delta = 0;
+        for (int i = 0; i < 4; ++i) { specs8.push_back({16, 1, false}); expected_net_delta += 4096 * 16; }
+        for (int i = 0; i < 4; ++i) { specs8.push_back({32, 1, i == 3}); expected_net_delta += 4096 * 32; }
+
+        BatchedCoverTestEngine fail(specs8, /*max_ctx=*/16384);
+        std::vector<size_t> caps_before;
+        stamp_buffers(fail, 0, 0x73, caps_before);
+        std::vector<void*> ptrs_before(fail.buf_count());
+        for (size_t i = 0; i < fail.buf_count(); ++i) ptrs_before[i] = fail.buf_ptr(i);
+        const size_t allocs_before = fail.dev_alloc_count();
+        const uint64_t bytes_before = fail.dev_alloc_bytes();
+        const size_t rt_before = g::metal::testing::allocated_bytes();
+
+        // (1) Phase 1 mid-allocation failure: 3 allocations succeed, 4th fails -> atomic rollback, 0 leaks.
+        {
+            struct AllocFailGuard {
+                AllocFailGuard() { g::metal::testing::fail_allocation_after(3); }
+                ~AllocFailGuard() { g::metal::testing::fail_allocation_after(-1); }
+            } alloc_fail;
+            bool threw = false;
+            try { fail.grow(4097); } catch (const std::runtime_error&) { threw = true; }
+            require(threw, "12d.1: Phase 1 mid-allocation failure must throw");
+        }
+        require(fail.covered() == 4096, "12d.1: Phase 1 failure must preserve kv_rows_");
+        require(fail.dev_alloc_count() == allocs_before &&
+                    fail.dev_alloc_bytes() == bytes_before &&
+                    g::metal::testing::allocated_bytes() == rt_before,
+                "12d.1: Phase 1 failure must free all partial new allocations without leaking");
+        for (size_t i = 0; i < fail.buf_count(); ++i) {
+            require(fail.buf_ptr(i) == ptrs_before[i] && fail.buf_cap(i) == caps_before[i] &&
+                        fail.bound_ptr(i) == ptrs_before[i],
+                    "12d.1: Phase 1 failure must leave bufs_ and bound pointers 100% untouched");
+        }
+        verify_buffers(fail, caps_before, 0, 0x73, "12d.1: Phase 1 rollback data intact", /*expect_grew=*/false);
+
+        // (2) Phase 2 failure inside metal_invalidate_graphs() -> sync + free all 8 new buffers, 0 leaks.
+        fail.fail_drop_recordings_once = true;
+        bool threw_drop = false;
+        try { fail.grow(4097); } catch (const std::runtime_error&) { threw_drop = true; }
+        require(threw_drop, "12d.2: Phase 2 metal_invalidate_graphs failure must propagate");
+        require(fail.covered() == 4096, "12d.2: Phase 2 failure must preserve kv_rows_");
+        require(fail.dev_alloc_count() == allocs_before &&
+                    fail.dev_alloc_bytes() == bytes_before &&
+                    g::metal::testing::allocated_bytes() == rt_before,
+                "12d.2: Phase 2 failure must free all 8 new buffers without leaking");
+        for (size_t i = 0; i < fail.buf_count(); ++i) {
+            require(fail.buf_ptr(i) == ptrs_before[i] && fail.buf_cap(i) == caps_before[i] &&
+                        fail.bound_ptr(i) == ptrs_before[i],
+                    "12d.2: Phase 2 failure must leave bufs_ and bound pointers 100% untouched");
+        }
+        verify_buffers(fail, caps_before, 0, 0x73, "12d.2: Phase 2 rollback data intact", /*expect_grew=*/false);
+
+        // (3) Phase 3 failure inside alloc_caches(): recovery rebind + retire all 8 old_ptrs, 0 leaks.
+        const unsigned calls_before = fail.alloc_caches_calls;
+        fail.fail_alloc_caches_once = true;
+        bool threw_rebind = false;
+        try { fail.grow(4097); } catch (const std::runtime_error&) { threw_rebind = true; }
+        require(threw_rebind, "12d.3: Phase 3 alloc_caches failure must propagate");
+        require(fail.covered() == 4096, "12d.3: Phase 3 alloc_caches failure must leave kv_rows_ unchanged");
+        require(fail.alloc_caches_calls == calls_before + 2,
+                "12d.3: Phase 3 catch block must invoke recovery alloc_caches()");
+        require(fail.dev_alloc_count() == allocs_before &&
+                    fail.dev_alloc_bytes() == bytes_before + expected_net_delta &&
+                    g::metal::testing::allocated_bytes() == rt_before + expected_net_delta,
+                "12d.3: Phase 3 failure must retire all old_ptrs with zero leaks");
+        for (size_t i = 0; i < fail.buf_count(); ++i) {
+            require(fail.buf_ptr(i) != ptrs_before[i] && fail.buf_cap(i) == caps_before[i] * 2 &&
+                        fail.bound_ptr(i) == fail.buf_ptr(i),
+                    "12d.3: Phase 3 recovery must rebind all pointers to live grown buffers");
+        }
+        verify_buffers(fail, caps_before, 0, 0x73, "12d.3: Phase 3 recovery data intact");
+
+        // Retry completes cleanly with 0 CBs because all capacities already cover 8192 rows.
+        const auto s0_retry = g::metal::stats();
+        fail.grow(4097);
+        const auto s1_retry = g::metal::stats();
+        require(fail.covered() == 8192, "12d.3: retry after Phase 3 recovery must advance kv_rows_");
+        require(s1_retry.command_buffers == s0_retry.command_buffers,
+                "12d.3: retry when buffers already cover target must submit 0 CBs");
+        require(fail.dev_alloc_count() == allocs_before, "12d.3: retry leaked allocations");
+    }
+
+    // 12e. Single-buffer (next.size() == 1) with batching enabled stays cleanly on the 1-buffer path.
+    {
+        Engine::set_metal_kv_cover_batch_override_for_test(1);
+        BatchedCoverTestEngine single({{32, 1, true}}, /*max_ctx=*/16384);
+        std::vector<size_t> old_caps;
+        stamp_buffers(single, 0, 0x91, old_caps);
+        const auto s0 = g::metal::stats();
+        single.grow(4097);
+        const auto s1 = g::metal::stats();
+        require(single.covered() == 8192, "12e: single-buffer grow must reach 8192 rows");
+        require(s1.command_buffers - s0.command_buffers == 1, "12e: single-buffer grow must submit 1 CB");
+        verify_buffers(single, old_caps, 0, 0x91, "12e: single-buffer byte parity");
+    }
+
+    // 12f. KV CoW first-suffix growth (old_cap == 0, old_p == nullptr for every growing buffer):
+    //      verifies batched path skips sync_st() when any_work == false (0 CBs, 0 blits),
+    //      skips release(nullptr) for all old_ptrs, invalidates cached graphs, and cleanly grows
+    //      again on the next 4K boundary once suffix buffers are live.
+    {
+        Engine::set_metal_kv_cover_batch_override_for_test(1);
+        std::vector<Spec> cow_specs;
+        cow_specs.push_back({4096, 0, false});  // fixed seq_alloc (non-CoW, stays live for cache_graph)
+        size_t sfx_4096_bytes = 0;
+        for (int i = 0; i < 3; ++i) {
+            cow_specs.push_back({32, 1, false});  // K/V per=1
+            cow_specs.push_back({16, 4, false});  // idx per=4
+            sfx_4096_bytes += size_t(4096) * 32 + size_t(4096 / 4) * 16;
+        }
+        BatchedCoverTestEngine cow(cow_specs, /*max_ctx=*/16384, /*with_kv_cow=*/true);
+        cow.grow(64);
+        cow.set_position(64);
+        for (size_t i = 1; i < cow.buf_count(); ++i) {
+            uint8_t* hv = static_cast<uint8_t*>(g::host_view(cow.buf_ptr(i)));
+            require(hv != nullptr, "12f: host_view before capture");
+            std::memset(hv, int(0x40 + i), cow.buf_cap(i));
+        }
+        const uint64_t sid = cow.capture_kv_cow_prefix(64, 64, nullptr);
+        require(sid != 0 && cow.covered() == 64, "12f: capture_kv_cow_prefix");
+        for (size_t i = 1; i < cow.buf_count(); ++i) {
+            require(cow.buf_ptr(i) == nullptr && cow.buf_cap(i) == 0 && cow.bound_ptr(i) == nullptr,
+                    "12f: captured CoW suffix buffers must start with old_p==nullptr, old_cap==0");
+        }
+        cow.cache_graph(cow.buf_ptr(0));
+        ck(g::stream_synchronize(static_cast<g::Stream>(cow.test_stream())));
+        const size_t allocs_before = cow.dev_alloc_count();
+        const uint64_t bytes_before = cow.dev_alloc_bytes();
+        const size_t rt_before = g::metal::testing::allocated_bytes();
+        const auto s0 = g::metal::stats();
+        cow.grow(65);  // first suffix growth: 6 growing non-draft buffers, all old_cap == 0 & old_p == nullptr
+        const auto s1 = g::metal::stats();
+        require(cow.covered() == 64 + 4096, "12f: first suffix growth must cover prefix + 4096 suffix rows");
+        require(s1.command_buffers == s0.command_buffers,
+                "12f: all-empty old_cap==0 batched growth (any_work==false) must submit 0 CBs");
+        require(s1.blits == s0.blits,
+                "12f: all-empty old_cap==0 batched growth (any_work==false) must encode 0 blits");
+        require(s1.host_syncs - s0.host_syncs == 1,
+                "12f: all-empty old_cap==0 batched growth must skip sync_st() and release(nullptr) (1 initial sync only)");
+        cow.check_graphs_empty();
+        require(cow.dev_alloc_count() == allocs_before + 6 &&
+                    cow.dev_alloc_bytes() == bytes_before + sfx_4096_bytes &&
+                    g::metal::testing::allocated_bytes() == rt_before + sfx_4096_bytes,
+                "12f: first suffix growth accounting mismatch");
+        for (size_t i = 1; i < cow.buf_count(); ++i) {
+            require(cow.buf_ptr(i) != nullptr && cow.buf_cap(i) > 0 && cow.bound_ptr(i) == cow.buf_ptr(i),
+                    "12f: first suffix growth must allocate and rebind every suffix buffer");
+            const void* pfx = cow.test_kv_cow_pfx_ptr(i);
+            require(pfx != nullptr, "12f: PfxSlab pointer must remain live");
+            const uint8_t* phv = static_cast<const uint8_t*>(g::host_view(pfx));
+            require(phv != nullptr && phv[0] == uint8_t(0x40 + i), "12f: PfxSlab bytes corrupted");
+        }
+
+        // Second suffix growth (now old_cap > 0, old_p != nullptr) collapses all 6 buffers into 1 CB.
+        std::vector<size_t> sfx_caps_before;
+        stamp_buffers(cow, 4096, 0xA3, sfx_caps_before);
+        const auto s2 = g::metal::stats();
+        cow.grow(64 + 4097);  // suffix grows 4096 -> 8192 rows
+        const auto s3 = g::metal::stats();
+        require(cow.covered() == 64 + 8192, "12f: second suffix growth must cover prefix + 8192 suffix rows");
+        require(s3.command_buffers - s2.command_buffers == 1,
+                "12f: second suffix growth must collapse all 6 buffers into 1 CB");
+        require(s3.blits - s2.blits == 6,
+                "12f: second suffix growth must encode 6 D2D copies");
+        verify_buffers(cow, sfx_caps_before, 4096, 0xA3, "12f: second suffix growth byte parity");
+        cow.release_kv_cow_prefix(sid);
+    }
+}
+
 
 int main() {
     try {
@@ -6603,6 +7170,7 @@ int main() {
                 }
             }
         }
+        test_metal_kv_cover_batch();
         std::puts("Metal KV growth, rollback, graphs, sequences and memory reserve: OK");
     } catch (const std::exception& e) { std::fprintf(stderr, "%s\n", e.what()); return 1; }
 }

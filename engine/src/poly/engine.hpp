@@ -817,6 +817,10 @@ public:
     static bool should_agg_win_outer(bool agg_base_ok, bool has_next, bool has_pass, bool all_cached_now,
                                      size_t n_windows, bool has_agg_win, bool has_defer_layer,
                                      bool defer_gr_enabled) noexcept;
+    /// Opt-in batched single-CB Metal KV cache growth in Engine::metal_cover() (STRATA_METAL_KV_COVER_BATCH=1, default OFF).
+    static bool metal_kv_cover_batch_enabled() noexcept;
+    /// Test-only runtime override for STRATA_METAL_KV_COVER_BATCH (-1 = env default, 0 = off, 1 = on).
+    static void set_metal_kv_cover_batch_override_for_test(int mode) noexcept;
 #endif
     /// Optional hint from caller before a multi-chunk prompt read loop giving the total target prompt length,
     /// allowing sliding-window drafters (DFlash2/DMTP) to skip D2H/context work for tokens outside the final window.
