@@ -639,6 +639,15 @@ if(STRATA_METAL_POLY)
     set_tests_properties(poly_gr_a10_b32_parity PROPERTIES
       LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 180)
   endif()
+  add_executable(poly_gr_a10_bf16_parity poly_tests/gr_a10_bf16_parity.cpp)
+  target_include_directories(poly_gr_a10_bf16_parity PRIVATE ${S}/poly ${_strata_ggml_root}/ggml/include)
+  target_link_libraries(poly_gr_a10_bf16_parity PRIVATE strata_poly_metal_kernels ggml-base)
+  if(BUILD_TESTING)
+    add_test(NAME poly_gr_a10_bf16_parity COMMAND poly_gr_a10_bf16_parity)
+    set_tests_properties(poly_gr_a10_bf16_parity PROPERTIES
+      LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 240
+      ENVIRONMENT "STRATA_METAL_DENSE_A10=1")
+  endif()
   add_executable(poly_router_a10_parity poly_tests/router_a10_parity.cpp)
   target_include_directories(poly_router_a10_parity PRIVATE ${S}/poly ${_strata_ggml_root}/ggml/include)
   target_link_libraries(poly_router_a10_parity PRIVATE strata_poly_metal_kernels ggml-base)

@@ -3587,4 +3587,161 @@ kernel void poly_a10_gr_up_v5_reduce_sk8_k8(constant GrA10UpReduceSk8Args& a [[b
     }
 }
 
+// =================================================================================================
+// Apple10 Metal 4 MPP BF16 GR Up (opt-in STRATA_METAL_GR_A10_BF16_UP=1, fast_math=true):
+//   - poly_a10_gr_up_bf16_mpp: hoisted TM=16, TN=16, TK=32, 8 SGs (4 streams x 2 K-halves),
+//     direct device-half lo_h read (1 barrier), peeled BF16 ushort4 decode -> out_mixed (+out_xh).
+// =================================================================================================
+
+static inline ushort4 gr_a10_rd_bf16x4(device const uchar* p, int k) {
+    if ((k & 3) == 0) {
+        return *reinterpret_cast<device const ushort4*>(p);
+    }
+    device const ushort* s = reinterpret_cast<device const ushort*>(p);
+    return ushort4(s[0], s[1], s[2], s[3]);
+}
+
+static inline half4 gr_a10_bf16x4_to_half(ushort4 u) {
+    const float4 f = as_type<float4>(uint4(u) << 16u);
+    return half4(clamp(f, float4(-65504.0f), float4(65504.0f)));
+}
+
+static inline void gr_a10_decode_bf16_pair(device const uchar* wrow, int k,
+                                           thread half4& a, thread half4& b) {
+    const ushort4 ua = gr_a10_rd_bf16x4(wrow + ulong(k) * 2ul, k);
+    const ushort4 ub = gr_a10_rd_bf16x4(wrow + ulong(k + 16) * 2ul, k + 16);
+    a = gr_a10_bf16x4_to_half(ua);
+    b = gr_a10_bf16x4_to_half(ub);
+}
+
+// Grid: {ceil(n_embd / 16), ceil(rows / 16), 1}, Threads: 256 (8 SGs = 4 streams x 2 K-halves).
+kernel void poly_a10_gr_up_bf16_mpp(constant GrA10UpArgs& a [[buffer(0)]],
+                                    uint2 tg [[threadgroup_position_in_grid]],
+                                    ushort sg [[simdgroup_index_in_threadgroup]],
+                                    ushort lane [[thread_index_in_simdgroup]]) {
+    const int n_embd = a.n_embd;
+    const int c0 = int(tg.x) * 16;
+    const int r0 = int(tg.y) * 16;
+    const int rm = min(16, a.rows - r0);
+    if (c0 >= n_embd || rm <= 0) return;
+
+    const int hc_lr = a.hc_lr;
+    const ulong row_bytes = a.row_bytes;
+    const int n_blks = hc_lr >> 5;
+    const int s = int(sg) >> 1;
+    const int ks = int(sg) & 1;
+    const int tid = int(sg) * 32 + int(lane);
+
+    const int b_start = (ks * n_blks) / 2;
+    const int b_end = ((ks + 1) * n_blks) / 2;
+    const int k_start = b_start << 5;
+    const int k_end = b_end << 5;
+
+    device const uchar* w_stream = a.w_up + ulong(s) * ulong(n_embd) * row_bytes;
+
+    threadgroup float gate[8][256];
+    constexpr auto desc = matmul2d_descriptor(16, 16, 32, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tLo(
+        a.lo_h + ulong(r0) * ulong(hc_lr), dextents<int32_t, 2>(hc_lr, rm));
+    auto rw = op.template get_right_input_cooperative_tensor<half, half, float>();
+    auto mA0 = tLo.slice(0, 0);
+    auto acc = op.template get_destination_cooperative_tensor<
+        __tensor_ops_detail::__remove_addrspace_t<decltype(mA0)>,
+        __tensor_ops_detail::__remove_addrspace_t<decltype(rw)>, float>();
+
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) acc[i] = 0.0f;
+    }
+
+    const uint16_t half_cap = rw.get_capacity() / 2;
+    if (half_cap == 8) {
+        const auto ix0 = rw.get_multidimensional_index(uint16_t(0));
+        const auto ix1 = rw.get_multidimensional_index(uint16_t(4));
+        const int ncol0 = c0 + int(ix0[1]);
+        const int l0 = int(ix0[0]);
+        const int ncol1 = c0 + int(ix1[1]);
+        const int l1 = int(ix1[0]);
+        const bool v0 = (ncol0 < n_embd);
+        const bool v1 = (ncol1 < n_embd);
+        device const uchar* wrow0 = v0 ? (w_stream + ulong(ncol0) * row_bytes) : w_stream;
+        device const uchar* wrow1 = v1 ? (w_stream + ulong(ncol1) * row_bytes) : w_stream;
+
+        if (k_start < k_end) {
+            half4 w0a = half4(0.0h), w0b = half4(0.0h);
+            half4 w1a = half4(0.0h), w1b = half4(0.0h);
+            if (v0) gr_a10_decode_bf16_pair(wrow0, k_start + l0, w0a, w0b);
+            if (v1) gr_a10_decode_bf16_pair(wrow1, k_start + l1, w1a, w1b);
+            for (int k0 = k_start; k0 + 32 < k_end; k0 += 32) {
+                rw[0] = w0a.x;  rw[1] = w0a.y;  rw[2] = w0a.z;  rw[3] = w0a.w;
+                rw[8] = w0b.x;  rw[9] = w0b.y;  rw[10] = w0b.z; rw[11] = w0b.w;
+                rw[4] = w1a.x;  rw[5] = w1a.y;  rw[6] = w1a.z;  rw[7] = w1a.w;
+                rw[12] = w1b.x; rw[13] = w1b.y; rw[14] = w1b.z; rw[15] = w1b.w;
+                if (v0) gr_a10_decode_bf16_pair(wrow0, k0 + 32 + l0, w0a, w0b);
+                if (v1) gr_a10_decode_bf16_pair(wrow1, k0 + 32 + l1, w1a, w1b);
+                auto mA = tLo.slice(k0, 0);
+                op.run(mA, rw, acc);
+            }
+            rw[0] = w0a.x;  rw[1] = w0a.y;  rw[2] = w0a.z;  rw[3] = w0a.w;
+            rw[8] = w0b.x;  rw[9] = w0b.y;  rw[10] = w0b.z; rw[11] = w0b.w;
+            rw[4] = w1a.x;  rw[5] = w1a.y;  rw[6] = w1a.z;  rw[7] = w1a.w;
+            rw[12] = w1b.x; rw[13] = w1b.y; rw[14] = w1b.z; rw[15] = w1b.w;
+            auto mA_last = tLo.slice(k_end - 32, 0);
+            op.run(mA_last, rw, acc);
+        }
+    } else {
+        for (int k0 = k_start; k0 < k_end; k0 += 32) {
+#pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < half_cap; i += 4) {
+                const auto ix = rw.get_multidimensional_index(i);
+                const int n_col = c0 + int(ix[1]);
+                half4 w0 = half4(0.0h), w1 = half4(0.0h);
+                if (n_col < n_embd) {
+                    gr_a10_decode_bf16_pair(w_stream + ulong(n_col) * row_bytes, k0 + int(ix[0]), w0, w1);
+                }
+                rw[i] = w0.x; rw[i + 1] = w0.y; rw[i + 2] = w0.z; rw[i + 3] = w0.w;
+                const uint16_t j2 = i + half_cap;
+                rw[j2] = w1.x; rw[j2 + 1] = w1.y; rw[j2 + 2] = w1.z; rw[j2 + 3] = w1.w;
+            }
+            auto mA = tLo.slice(k0, 0);
+            op.run(mA, rw, acc);
+        }
+    }
+
+    tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tGate(
+        gate[sg], dextents<int32_t, 2>(16, 16));
+    acc.store(tGate);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int tot_el = rm * 16;
+    if (tid < tot_el) {
+        const int t_loc = tid >> 4;
+        const int f = tid & 15;
+        const int col = c0 + f;
+        if (col < n_embd) {
+            const float4 g_vec = float4(
+                gate[0][tid] + gate[1][tid],
+                gate[2][tid] + gate[3][tid],
+                gate[4][tid] + gate[5][tid],
+                gate[6][tid] + gate[7][tid]);
+            const float4 sig_vec = gr_a10_fast_sig4(g_vec);
+            const int r_abs = r0 + t_loc;
+            const ulong ne = ulong(n_embd);
+            const ulong base = ulong(r_abs) * 4ul * ne + ulong(col);
+            const float4 x_vec = float4(
+                float(a.xn_h[base]),
+                float(a.xn_h[base + ne]),
+                float(a.xn_h[base + 2ul * ne]),
+                float(a.xn_h[base + 3ul * ne]));
+            const float mean = 0.25f * dot(x_vec, sig_vec);
+            const ulong out_idx = ulong(r_abs) * ne + ulong(col);
+            a.out_mixed[out_idx] = mean;
+            if (a.out_xh != nullptr) {
+                a.out_xh[out_idx] = half(clamp(mean, -65504.0f, 65504.0f));
+            }
+        }
+    }
+}
+
 #endif  // POLY_GR_A10_MPP
