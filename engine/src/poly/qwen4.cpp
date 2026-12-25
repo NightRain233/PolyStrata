@@ -20180,7 +20180,11 @@ void Qwen4::commit_ro_verify_tree(int n, const PolyCommitPath& path) {
 #else
             if (need_compact) q4_compact_rows_f32(kraw_src, (size_t) idx_dim_, n, path, st_);
             idx_store_pool_raw(kraw_src, fp(B.idx_k_norm), S.idx_raw_ring, idx_pool_ptr(S),
-                               B.idx_block, pos_, turn0, n, nullptr, nullptr);
+                               B.idx_block, pos_, turn0, n, nullptr, nullptr
+#if defined(STRATA_POLY_HAS_KV_COW)
+                               , (int32_t) seq_kv_cow_pfx_blocks(bound_)
+#endif
+                               );
 #endif
         }
     }

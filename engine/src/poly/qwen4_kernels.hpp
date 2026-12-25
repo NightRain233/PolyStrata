@@ -561,6 +561,8 @@ void q4_qsa_score_tiled(bool on);   // the tiled prompt kernel (default) or the 
 #if !defined(STRATA_GPU_SYCL)
 /// Native FP16 idx_pool variants (clamps pooled keys to [-65504, 65504] before FP16 store; halves
 /// idx_pool VRAM & scoring bandwidth on Metal and opt-in CUDA/HIP STRATA_POLY_IDX_POOL_FP16=1).
+/// With `pfx_blocks > 0`, `idx_pool_f16 == nullptr` is allowed strictly for pure-prefix CoW segments where no
+/// completed block reaches `b >= pfx_blocks`; `idx_raw_ring` is still updated.
 void q4_idx_store_pool_f16(const float* idx_kraw, const float* w_k_norm, float* idx_raw_ring, uint16_t* idx_pool_f16,
                            int idx_dim, int idx_block, int n_rot, float theta_scale, int sections,
                            int64_t pos, int64_t turn0, int rows, float eps, void* stream,
@@ -1604,6 +1606,7 @@ void q4_seg_attn_warmup(int dev);
 
 /// Single-launch multi-sequence QSA indexer raw ring write & block-mean pool across up to kQsaSegMaxRows rows.
 /// When `pool_f16` is true, `QsaSegSlot::idx_pool` holds clamped IEEE FP16 keys (`uint16_t*`).
+/// `QsaSegSlot::idx_pool == nullptr` is allowed strictly for pure-prefix CoW slots (no completed block >= pfx_blocks).
 void q4_idx_store_pool_seg(const float* idx_kraw, const float* w_k_norm, const QsaSegSlot* d_slots,
                            QsaSegRowMap row_map, const long long* at, int idx_dim, int idx_block, int n_rot,
                            float theta_scale, int sections, int rows, float eps, void* stream,

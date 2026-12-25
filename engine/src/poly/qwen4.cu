@@ -5,6 +5,7 @@
 #define STRATA_Q81_FASTMATH_DIV 1
 #include "bell.cuh"
 #include "moe_grouped.hpp"
+#include "qsa_idx_f16_helpers.cuh"
 #include "qwen4_gr_planes_mma.hpp"
 #include "qwen4_kernels.hpp"
 #if defined(STRATA_POLY_HIP_F16_WMMA) && defined(__linux__)
@@ -1558,21 +1559,6 @@ q4_compact_rows_f32_kernel(float* __restrict__ buf, size_t row_floats, int n_kee
 
 // ---- 3. QSA Indexer & Sparse GQA Attention Kernels ----
 
-__device__ __forceinline__ uint16_t q4_idx_f32_to_f16(float x) {
-    if (isnan(x)) return 0x7E00u;
-    constexpr float kF16Max = 65504.0f;
-    const float clamped = x < -kF16Max ? -kF16Max : (x > kF16Max ? kF16Max : x);
-    return __half_as_ushort(__float2half_rn(clamped));
-}
-
-__device__ __forceinline__ float4 q4_idx_load_f16_4(const uint16_t* p) {
-    const uint2 raw = *reinterpret_cast<const uint2*>(p);
-    const __half2* h2 = reinterpret_cast<const __half2*>(&raw);
-    const float2 f0 = __half22float2(h2[0]);
-    const float2 f1 = __half22float2(h2[1]);
-    return make_float4(f0.x, f0.y, f1.x, f1.y);
-}
-
 template <bool POOL_F16 = false>
 __device__ __forceinline__ void pool_and_rope_block(
         const float* __restrict__ raw_cur, const float* __restrict__ raw_ring,
@@ -1612,8 +1598,8 @@ __device__ __forceinline__ void pool_and_rope_block(
         const float y1 = x0 * s + x1 * c;
         if constexpr (POOL_F16) {
             uint16_t* dst = static_cast<uint16_t*>(dst_pool);
-            dst[d] = q4_idx_f32_to_f16(y0);
-            dst[d + half] = q4_idx_f32_to_f16(y1);
+            dst[d] = detail::q4_f32_to_idx_f16(y0);
+            dst[d + half] = detail::q4_f32_to_idx_f16(y1);
         } else {
             float* dst = static_cast<float*>(dst_pool);
             dst[d] = y0;
@@ -1621,7 +1607,7 @@ __device__ __forceinline__ void pool_and_rope_block(
         }
     } else if (d >= n_rot) {
         if constexpr (POOL_F16) {
-            static_cast<uint16_t*>(dst_pool)[d] = q4_idx_f32_to_f16(s_vec[d]);
+            static_cast<uint16_t*>(dst_pool)[d] = detail::q4_f32_to_idx_f16(s_vec[d]);
         } else {
             static_cast<float*>(dst_pool)[d] = s_vec[d];
         }
@@ -12331,21 +12317,24 @@ __global__ void q4_idx_store_pool_seg_kernel(
 
     if (p % idx_block == idx_block - 1) {
         const long long b = p / idx_block;
-        if (b < pfx_blocks) return;
-        const long long lb = b - pfx_blocks;
-        const long long turn_first = trn - (idx_block - 1);
-        if constexpr (POOL_F16) {
-            uint16_t* pool = static_cast<uint16_t*>(sl->idx_pool);
-            if (pool) {
-                pool_and_rope_block<true>(raw_cur, ring, w_k_norm, pool + (size_t) lb * (size_t) idx_dim,
-                                          idx_dim, idx_block, n_rot, theta_scale, sections,
-                                          p, p0, turn_first, nullptr, eps, s_vec, s_part);
+        // Skip only the pool write when b < pfx_blocks so ring[p] stays updated (matching small/seqs kernels).
+        if (b >= pfx_blocks) {
+            const long long lb = b - pfx_blocks;
+            const long long turn_first = trn - (idx_block - 1);
+            if constexpr (POOL_F16) {
+                // sl->idx_pool may be null strictly for pure-prefix CoW slots (no completed block >= pfx_blocks).
+                uint16_t* pool = static_cast<uint16_t*>(sl->idx_pool);
+                if (pool) {
+                    pool_and_rope_block<true>(raw_cur, ring, w_k_norm, pool + (size_t) lb * (size_t) idx_dim,
+                                              idx_dim, idx_block, n_rot, theta_scale, sections,
+                                              p, p0, turn_first, nullptr, eps, s_vec, s_part);
+                }
+            } else {
+                float* pool = static_cast<float*>(sl->idx_pool);
+                pool_and_rope_block<false>(raw_cur, ring, w_k_norm, pool + (size_t) lb * (size_t) idx_dim,
+                                           idx_dim, idx_block, n_rot, theta_scale, sections,
+                                           p, p0, turn_first, nullptr, eps, s_vec, s_part);
             }
-        } else {
-            float* pool = static_cast<float*>(sl->idx_pool);
-            pool_and_rope_block<false>(raw_cur, ring, w_k_norm, pool + (size_t) lb * (size_t) idx_dim,
-                                       idx_dim, idx_block, n_rot, theta_scale, sections,
-                                       p, p0, turn_first, nullptr, eps, s_vec, s_part);
         }
     }
     ring[(size_t) (p & (kIdxRawRing - 1)) * (size_t) idx_dim + (size_t) d] =
@@ -12635,7 +12624,7 @@ q4_qsa_score_seg_kernel(const float* __restrict__ idx_q, const QsaSegSlot* __res
                             ((reinterpret_cast<uintptr_t>(kb) & 7u) == 0u) &&
                             ((reinterpret_cast<uintptr_t>(qt) & 15u) == 0u);
         if (vec128) {
-            const float4 k4 = q4_idx_load_f16_4(kb + lane * 4);
+            const float4 k4 = detail::q4_load_f16_4(kb + lane * 4);
             for (int h = 0; h < idx_heads; ++h) {
                 const float4 q4 = *reinterpret_cast<const float4*>(qt + (size_t) h * 128u + (size_t) lane * 4u);
                 float d = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;

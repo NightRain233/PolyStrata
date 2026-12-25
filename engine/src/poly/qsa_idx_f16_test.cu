@@ -1304,11 +1304,12 @@ void test_idx_store_pool_f16_cow(std::mt19937& rng, cudaStream_t st) {
         if (std::memcmp(rr.data(), rc.data(), rr.size() * sizeof(float)) != 0) ++straddle_ring_mm;
     }
 
-    // Pure-prefix boundary with idx_pool_f16 == nullptr (host pos + device at): must succeed & update raw ring.
+    // Pure-prefix boundary with idx_pool_f16 == nullptr (host pos + device at + large batch > kRing - idx_block):
+    // must succeed & update raw ring.
     int null_pfx_ring_mm = 0;
     {
         DevBuf<float> dr_ref((size_t) kRing * idx_dim), dr_cow((size_t) kRing * idx_dim);
-        DevBuf<uint16_t> dp_ref((size_t) pfx_blocks * idx_dim);
+        DevBuf<uint16_t> dp_ref((size_t) 8 * idx_dim);
         DevBuf<long long> d_at_pfx(2);
         dr_ref.zero();
         dr_cow.zero();
@@ -1329,11 +1330,26 @@ void test_idx_store_pool_f16_cow(std::mt19937& rng, cudaStream_t st) {
                               idx_dim, idx_block, n_rot, theta_scale, sections, 0, 0, 3, eps, st,
                               d_at_pfx.ptr, nullptr, pfx_blocks);
         ck(cudaStreamSynchronize(st), "sync store_pool_f16_cow pure_pfx");
-        const auto rr = dr_ref.download(), rc = dr_cow.download();
+        auto rr = dr_ref.download(), rc = dr_cow.download();
+        if (std::memcmp(rr.data(), rc.data(), rr.size() * sizeof(float)) != 0) ++null_pfx_ring_mm;
+
+        // Large batch (rows=32 > kRing - idx_block=28) strictly inside pfx_blocks=8 with idx_pool_f16 == nullptr.
+        dr_ref.zero();
+        dr_cow.zero();
+        dp_ref.zero();
+        q4_idx_store_pool_f16(d_kraw.ptr, d_wn.ptr, dr_ref.ptr, dp_ref.ptr,
+                              idx_dim, idx_block, n_rot, theta_scale, sections, 0, 0, 32, eps, st,
+                              nullptr, nullptr, 0);
+        q4_idx_store_pool_f16(d_kraw.ptr, d_wn.ptr, dr_cow.ptr, nullptr,
+                              idx_dim, idx_block, n_rot, theta_scale, sections, 0, 0, 32, eps, st,
+                              nullptr, nullptr, 8);
+        ck(cudaStreamSynchronize(st), "sync store_pool_f16_cow pure_pfx_large");
+        rr = dr_ref.download();
+        rc = dr_cow.download();
         if (std::memcmp(rr.data(), rc.data(), rr.size() * sizeof(float)) != 0) ++null_pfx_ring_mm;
     }
 
-    bool threw_null_no_pfx = false, threw_null_past_pfx = false;
+    bool threw_null_no_pfx = false, threw_null_past_pfx = false, threw_null_large_past_pfx = false;
     try {
         q4_idx_store_pool_f16(d_kraw.ptr, d_wn.ptr, d_ring_cow.ptr, nullptr,
                               idx_dim, idx_block, n_rot, theta_scale, sections, 0, 0, 4, eps, st,
@@ -1344,6 +1360,11 @@ void test_idx_store_pool_f16_cow(std::mt19937& rng, cudaStream_t st) {
                               idx_dim, idx_block, n_rot, theta_scale, sections, 16, 16, 8, eps, st,
                               nullptr, nullptr, pfx_blocks);
     } catch (const std::invalid_argument&) { threw_null_past_pfx = true; }
+    try {
+        q4_idx_store_pool_f16(d_kraw.ptr, d_wn.ptr, d_ring_cow.ptr, nullptr,
+                              idx_dim, idx_block, n_rot, theta_scale, sections, 0, 0, 36, eps, st,
+                              nullptr, nullptr, 8);
+    } catch (const std::invalid_argument&) { threw_null_large_past_pfx = true; }
 
     std::printf("[7] q4_idx_store_pool_f16_cow: bit_mm=%d canary=%d ring_exact=%d straddle=%d/%d/%d null_pfx_ring=%d\n",
                 bit_mm, canary_mm, (int) ring_exact, straddle_mm, straddle_canary_mm, straddle_ring_mm,
@@ -1352,7 +1373,8 @@ void test_idx_store_pool_f16_cow(std::mt19937& rng, cudaStream_t st) {
     check(straddle_mm == 0 && straddle_canary_mm == 0 && straddle_ring_mm == 0,
           "q4_idx_store_pool_f16_cow straddle mismatch");
     check(null_pfx_ring_mm == 0, "q4_idx_store_pool_f16_cow pure-prefix null suffix ring mismatch");
-    check(threw_null_no_pfx && threw_null_past_pfx, "q4_idx_store_pool_f16_cow null validation failed");
+    check(threw_null_no_pfx && threw_null_past_pfx && threw_null_large_past_pfx,
+          "q4_idx_store_pool_f16_cow null validation failed");
 }
 
 // 8) q4_idx_store_pool_seqs_f16 2-segment CoW addressing: mixed pfx_blocks = {0, 3, 5, 0},
@@ -1497,8 +1519,9 @@ void test_idx_store_pool_seqs_f16_cow(std::mt19937& rng, cudaStream_t st) {
     }
 }
 
-// 9) q4_qsa_score_f16 2-segment CoW addressing: decode_kernel<true>, generic_kernel<true>, TC bypass,
-//    pure-prefix null suffix, misaligned prefix/suffix fallback, causal -INFINITY, and padding guard.
+// 9) q4_qsa_score_f16 2-segment CoW addressing: decode_kernel<true>, tiled_kernel<true>, generic_kernel<true>,
+//    TC bypass, pure-prefix null suffix, malformed pfx rejection, misaligned prefix/suffix fallback, causal -INFINITY,
+//    and padding guard.
 void test_qsa_score_f16_cow(std::mt19937& rng, cudaStream_t st) {
     RefExactScoreGuard ref_exact;
     struct CowScoreCase {
@@ -1517,9 +1540,9 @@ void test_qsa_score_f16_cow(std::mt19937& rng, cudaStream_t st) {
     const CowScoreCase cases[] = {
         {"cow_decode_r1_d128",        1, 137,  64, 144,  540, 4, 128, 4, false, false},
         {"cow_decode_r4_d128_at",     4, 259, 127, 264,  510, 4, 128, 4, true,  false},
-        {"cow_decode_r16_d128",      16, 517, 200, 528, 1980, 4, 128, 4, false, false},
-        {"cow_generic_r17_d128",     17, 200,  73, 208,  700, 4, 128, 4, false, false},
-        {"cow_generic_r37_tc_byp",   37, 259, 101, 272,  950, 4, 128, 4, true,  true},
+        {"cow_decode_r16_d128_tc",   16, 517, 200, 528, 1980, 4, 128, 4, false, true},
+        {"cow_tiled_r17_d128",       17, 200,  73, 208,  700, 4, 128, 4, false, false},
+        {"cow_tiled_r37_tc_byp",     37, 259, 101, 272,  950, 4, 128, 4, true,  true},
         {"cow_generic_r19_d64",      19, 129,  50, 136,  450, 4,  64, 4, false, false},
         {"cow_pure_pfx_r4_null",      4,  64,  64,  72,  200, 4, 128, 4, false, false},
         {"cow_pure_pfx_r37_tc_null", 37,  80,  80,  88,  280, 4, 128, 4, false, true},
@@ -1554,7 +1577,8 @@ void test_qsa_score_f16_cow(std::mt19937& rng, cudaStream_t st) {
         const std::vector<float> sentinel((size_t) tc.rows * tc.score_stride, 777.0f);
         DevBuf<float> d_iq(iq.size()), d_pool_deq(pool_deq.size());
         DevBuf<uint16_t> d_pool_f16(pool_f16.size()), d_pfx(pfx_elems), d_sfx(sfx_elems);
-        DevBuf<float> d_sc_cow(sentinel.size()), d_sc_mono(sentinel.size()), d_sc_deq(sentinel.size());
+        DevBuf<float> d_sc_cow(sentinel.size()), d_sc_cow_gen(sentinel.size()),
+                      d_sc_mono(sentinel.size()), d_sc_deq(sentinel.size());
         DevBuf<long long> d_at(1);
         d_iq.upload(iq);
         d_pool_deq.upload(pool_deq);
@@ -1562,6 +1586,7 @@ void test_qsa_score_f16_cow(std::mt19937& rng, cudaStream_t st) {
         d_pfx.upload(pfx_h);
         if (sfx_elems > 0) d_sfx.upload(sfx_h);
         d_sc_cow.upload(sentinel);
+        d_sc_cow_gen.upload(sentinel);
         d_sc_mono.upload(sentinel);
         d_sc_deq.upload(sentinel);
         d_at.upload(std::vector<long long>{(long long) tc.pos});
@@ -1572,9 +1597,18 @@ void test_qsa_score_f16_cow(std::mt19937& rng, cudaStream_t st) {
         pfx.idx_pool = d_pfx.ptr;
         pfx.pfx_blocks = tc.pfx_blocks;
 
-        q4_qsa_score_f16(d_iq.ptr, sfx_elems > 0 ? d_sfx.ptr : nullptr, d_sc_cow.ptr, tc.score_stride,
-                         tc.max_blocks, tc.idx_heads, tc.idx_dim, tc.idx_block, call_pos, tc.rows, st, at_p,
-                         &pfx, /*uniform_committed=*/false);
+        {
+            TiledGuard cow_fast(true);
+            q4_qsa_score_f16(d_iq.ptr, sfx_elems > 0 ? d_sfx.ptr : nullptr, d_sc_cow.ptr, tc.score_stride,
+                             tc.max_blocks, tc.idx_heads, tc.idx_dim, tc.idx_block, call_pos, tc.rows, st, at_p,
+                             &pfx, /*uniform_committed=*/false);
+        }
+        {
+            TiledGuard cow_gen(false);
+            q4_qsa_score_f16(d_iq.ptr, sfx_elems > 0 ? d_sfx.ptr : nullptr, d_sc_cow_gen.ptr, tc.score_stride,
+                             tc.max_blocks, tc.idx_heads, tc.idx_dim, tc.idx_block, call_pos, tc.rows, st, at_p,
+                             &pfx, /*uniform_committed=*/false);
+        }
         {
             TcGuard mono_tc(0);
             TiledGuard mono_gen(false);
@@ -1586,18 +1620,20 @@ void test_qsa_score_f16_cow(std::mt19937& rng, cudaStream_t st) {
         ck(cudaStreamSynchronize(st), "sync qsa_score_f16_cow");
 
         const auto gc = d_sc_cow.download();
+        const auto gg = d_sc_cow_gen.download();
         const auto gm = d_sc_mono.download();
         const auto gd = d_sc_deq.download();
-        int bit_mm = 0, pad_mm = 0, causal_mm = 0;
+        int bit_mm = 0, fast_vs_gen_mm = 0, pad_mm = 0, causal_mm = 0;
         float max_err = 0.0f;
         for (int t = 0; t < tc.rows; ++t) {
             const int64_t nv = (tc.pos + t + 1) / tc.idx_block;
             for (int b = 0; b < tc.score_stride; ++b) {
                 const size_t idx = (size_t) t * tc.score_stride + (size_t) b;
                 if (b >= tc.max_blocks) {
-                    if (f32_bits(gc[idx]) != pad_bits) ++pad_mm;
+                    if (f32_bits(gc[idx]) != pad_bits || f32_bits(gg[idx]) != pad_bits) ++pad_mm;
                     continue;
                 }
+                if (f32_bits(gc[idx]) != f32_bits(gg[idx])) ++fast_vs_gen_mm;
                 if (f32_bits(gc[idx]) != f32_bits(gm[idx])) ++bit_mm;
                 if (b >= nv) {
                     if (f32_bits(gc[idx]) != neg_inf_bits) ++causal_mm;
@@ -1607,8 +1643,9 @@ void test_qsa_score_f16_cow(std::mt19937& rng, cudaStream_t st) {
                 }
             }
         }
-        std::printf("[9] q4_qsa_score_f16_cow %-24s: bit_mm=%d pad=%d causal=%d err_deq=%.2e\n",
-                    tc.name, bit_mm, pad_mm, causal_mm, max_err);
+        std::printf("[9] q4_qsa_score_f16_cow %-24s: bit_mm=%d fast_vs_gen=%d pad=%d causal=%d err_deq=%.2e\n",
+                    tc.name, bit_mm, fast_vs_gen_mm, pad_mm, causal_mm, max_err);
+        check(fast_vs_gen_mm == 0, "q4_qsa_score_f16_cow fast/tiled<true> not bit-identical to generic<true>");
         check(bit_mm == 0, "q4_qsa_score_f16_cow not bit-identical to monolithic generic FP16");
         check(pad_mm == 0, "q4_qsa_score_f16_cow modified score padding");
         check(causal_mm == 0, "q4_qsa_score_f16_cow causal -INFINITY / finite check failed");
@@ -1682,7 +1719,7 @@ void test_qsa_score_f16_cow(std::mt19937& rng, cudaStream_t st) {
         std::printf("[9] q4_qsa_score_f16_cow misalign_r%d (pfx/sfx/+1/+1): PASS\n", rows);
     }
 
-    // Null suffix rejected when max_blocks > pfx_blocks.
+    // Null suffix rejected when max_blocks > pfx_blocks, and malformed pfx (pfx_blocks > 0, idx_pool == nullptr) rejected.
     {
         DevBuf<float> d_iq(4 * 128), d_sc(64);
         DevBuf<uint16_t> d_pfx(16 * 128);
@@ -1694,6 +1731,20 @@ void test_qsa_score_f16_cow(std::mt19937& rng, cudaStream_t st) {
             q4_qsa_score_f16(d_iq.ptr, nullptr, d_sc.ptr, 32, 32, 4, 128, 4, 60, 1, st, nullptr, &pfx, false);
         } catch (const std::invalid_argument&) { threw = true; }
         check(threw, "q4_qsa_score_f16_cow must reject null suffix when max_blocks > pfx_blocks");
+
+        for (int tc_mode : {0, 1}) {
+            TcGuard tc_g(tc_mode);
+            QsaKv2Seg bad_pfx{};
+            bad_pfx.idx_pool = nullptr;
+            bad_pfx.pfx_blocks = 16;
+            bool threw_bad_pfx = false;
+            try {
+                q4_qsa_score_f16(d_iq.ptr, d_pfx.ptr, d_sc.ptr, 32, 32, 4, 128, 4, 60, 1, st, nullptr,
+                                 &bad_pfx, false);
+            } catch (const std::invalid_argument&) { threw_bad_pfx = true; }
+            check(threw_bad_pfx,
+                  "q4_qsa_score_f16_cow must reject pfx_blocks > 0 with null pfx->idx_pool");
+        }
     }
 }
 #endif  // STRATA_POLY_HAS_KV_COW
@@ -1788,29 +1839,22 @@ void test_seg_idx_f16_cow(std::mt19937& rng, cudaStream_t st) {
                                   idx_dim, idx_block, n_rot, theta_scale, sections, total_rows, eps, st,
                                   use_drm ? d_rm.ptr : nullptr, /*pool_f16=*/true);
 
-            // Reference monolithic runs on the non-skipped rows of each slot (matching p < pfx_len and b < pfx_blocks skips).
+            // Reference monolithic runs on rows >= pfx_len (pool write skipped when b < pfx_blocks, ring STILL updated).
             int row_cursor = 0;
             for (int s = 0; s < n_slots; ++s) {
                 const auto& posv = sl_pos[(size_t) s];
                 const int m = (int) posv.size();
                 int j = 0;
                 while (j < m) {
-                    const int64_t pj = posv[(size_t) j];
-                    if (pj < sl_pfx_len[s] ||
-                        (pj % idx_block == idx_block - 1 && (pj / idx_block) < sl_pfx_blk[s])) {
+                    if (posv[(size_t) j] < sl_pfx_len[s]) {
                         ++j;
                         continue;
                     }
                     int k = j + 1;
-                    while (k < m) {
-                        const int64_t pk = posv[(size_t) k];
-                        if (pk < sl_pfx_len[s] ||
-                            (pk % idx_block == idx_block - 1 && (pk / idx_block) < sl_pfx_blk[s])) break;
-                        ++k;
-                    }
+                    while (k < m && posv[(size_t) k] >= sl_pfx_len[s]) ++k;
                     q4_idx_store_pool_f16(d_kraw.ptr + (size_t) (row_cursor + j) * idx_dim, d_wn.ptr,
                                           rings_ref[s].ptr, ref_pools[s].ptr, idx_dim, idx_block, n_rot, theta_scale,
-                                          sections, pj, pj, k - j, eps, st);
+                                          sections, posv[(size_t) j], posv[(size_t) j], k - j, eps, st);
                     j = k;
                 }
                 row_cursor += m;
@@ -1838,6 +1882,81 @@ void test_seg_idx_f16_cow(std::mt19937& rng, cudaStream_t st) {
                 const auto rg_ref = rings_ref[s].download();
                 check(std::memcmp(rg_got.data(), rg_ref.data(), rg_got.size() * sizeof(float)) == 0,
                       "seg idx store f16 raw ring mismatch (skipped row wrote ring or active row missed)");
+            }
+
+            // Follow-up batch check on unaligned pfx_len=18, pfx_blocks=5:
+            // Batch 1 submits {17 (skip < pfx_len), 18 (ring), 19 (b=4<5 skip pool, STILL write ring[19])}.
+            // Batch 2 submits {20, 21, 22, 23} pooling b=5 into sfx[0]; assert ring[19] != kRingCanary and sfx[0] matches.
+            {
+                auto kraw2 = rand_uniform((size_t) 7 * idx_dim, rng, 0.7f);
+                DevBuf<float> d_kraw2(kraw2.size());
+                DevBuf<float> dr_seg((size_t) kRing * idx_dim), dr_ref((size_t) kRing * idx_dim);
+                DevBuf<uint16_t> dp_pfx((size_t) 5 * idx_dim), dp_sfx((size_t) 8 * idx_dim),
+                                 dp_ref((size_t) 8 * idx_dim);
+                d_kraw2.upload(kraw2);
+                const std::vector<float> r_init((size_t) kRing * idx_dim, kRingCanary);
+                dr_seg.upload(r_init);
+                dr_ref.upload(r_init);
+                dp_pfx.upload(std::vector<uint16_t>(dp_pfx.count, kPfxCanary));
+                dp_sfx.upload(std::vector<uint16_t>(dp_sfx.count, kSfxCanary));
+                dp_ref.upload(std::vector<uint16_t>(dp_ref.count, kSfxCanary));
+
+                QsaSegSlot sl2{};
+                sl2.idx_raw_ring = dr_seg.ptr;
+                sl2.idx_pool = dp_sfx.ptr;
+                sl2.pfx_idx_pool = dp_pfx.ptr;
+                sl2.pfx_len = 18;
+                sl2.pfx_blocks = 5;
+                DevBuf<QsaSegSlot> d_sl2(1);
+                d_sl2.upload(std::vector<QsaSegSlot>{sl2});
+
+                QsaSegRowMap rm1{}, rm2{};
+                std::vector<long long> at1 = {17, 17, 18, 18, 19, 19};
+                std::vector<long long> at2 = {20, 20, 21, 21, 22, 22, 23, 23};
+                DevBuf<long long> d_at1(at1.size()), d_at2(at2.size());
+                d_at1.upload(at1);
+                d_at2.upload(at2);
+                DevBuf<QsaSegRowMap> d_rm1(1), d_rm2(1);
+                d_rm1.upload(std::vector<QsaSegRowMap>{rm1});
+                d_rm2.upload(std::vector<QsaSegRowMap>{rm2});
+
+                q4_idx_store_pool_seg(d_kraw2.ptr, d_wn.ptr, d_sl2.ptr, use_drm ? QsaSegRowMap{} : rm1, d_at1.ptr,
+                                      idx_dim, idx_block, n_rot, theta_scale, sections, 3, eps, st,
+                                      use_drm ? d_rm1.ptr : nullptr, /*pool_f16=*/true);
+                ck(cudaStreamSynchronize(st), "sync seg_idx_store_f16 follow-up b1");
+                const auto r1_got = dr_seg.download();
+                for (int d = 0; d < idx_dim; ++d) {
+                    check(r1_got[(size_t) 17 * idx_dim + (size_t) d] == kRingCanary,
+                          "seg idx store f16 p=17 < pfx_len must not write ring[17]");
+                    check(f32_bits(r1_got[(size_t) 19 * idx_dim + (size_t) d]) ==
+                          f32_bits(kraw2[(size_t) 2 * idx_dim + (size_t) d]),
+                          "seg idx store f16 p=19 >= pfx_len (b<pfx_blocks) must update ring[19]");
+                }
+                const auto sfx1 = dp_sfx.download();
+                for (uint16_t v : sfx1) check(v == kSfxCanary, "seg idx store f16 batch1 must not write suffix");
+
+                q4_idx_store_pool_seg(d_kraw2.ptr + (size_t) 3 * idx_dim, d_wn.ptr, d_sl2.ptr,
+                                      use_drm ? QsaSegRowMap{} : rm2, d_at2.ptr,
+                                      idx_dim, idx_block, n_rot, theta_scale, sections, 4, eps, st,
+                                      use_drm ? d_rm2.ptr : nullptr, /*pool_f16=*/true);
+                q4_idx_store_pool_f16(d_kraw2.ptr + (size_t) idx_dim, d_wn.ptr, dr_ref.ptr, dp_ref.ptr,
+                                      idx_dim, idx_block, n_rot, theta_scale, sections, 18, 18, 6, eps, st);
+                ck(cudaStreamSynchronize(st), "sync seg_idx_store_f16 follow-up b2");
+                const auto pfx2 = dp_pfx.download();
+                for (uint16_t v : pfx2) check(v == kPfxCanary, "seg idx store f16 follow-up modified prefix");
+                const auto sfx2 = dp_sfx.download();
+                const auto ref2 = dp_ref.download();
+                for (int b = 0; b < 8; ++b) {
+                    for (int d = 0; d < idx_dim; ++d) {
+                        const uint16_t gv = sfx2[(size_t) b * idx_dim + (size_t) d];
+                        const uint16_t ev = (b == 0) ? ref2[(size_t) 5 * idx_dim + (size_t) d] : kSfxCanary;
+                        check(gv == ev, "seg idx store f16 follow-up b=5 mismatch or canary clobbered");
+                    }
+                }
+                const auto r2_got = dr_seg.download();
+                const auto r2_ref = dr_ref.download();
+                check(std::memcmp(r2_got.data(), r2_ref.data(), r2_got.size() * sizeof(float)) == 0,
+                      "seg idx store f16 follow-up raw ring mismatch");
             }
             std::printf("[10.A] q4_idx_store_pool_seg(f16) dim=%d drm=%d: PASS\n", idx_dim, use_drm);
         }

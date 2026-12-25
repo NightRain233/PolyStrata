@@ -168,9 +168,10 @@ struct Qwen4RoVerifyTestAccess {
         if (nblks > 0) {
             const size_t bb = e.idx_pool_block_bytes();
             for (const auto& S : e.slots_) {
-                if (!S.idx_pool || e.blocks_[(size_t) S.il].idx_block <= 0) continue;
-                if (suffix_blk_from > 0 && !any_nonzero_dev(S.idx_pool, bb)) return false;
-                if (!all_zero_dev((const uint8_t*) S.idx_pool + (size_t) suffix_blk_from * bb, (size_t) nblks * bb))
+                const void* ip = e.idx_pool_ptr(S);
+                if (!ip || e.blocks_[(size_t) S.il].idx_block <= 0) continue;
+                if (suffix_blk_from > 0 && !any_nonzero_dev(ip, bb)) return false;
+                if (!all_zero_dev((const uint8_t*) ip + (size_t) suffix_blk_from * bb, (size_t) nblks * bb))
                     return false;
             }
         }
@@ -2420,21 +2421,32 @@ void test_cuda_pinned_row_ring_parity(const fs::path& qwen4_s128_path) {
 namespace {
 void test_cuda_kv_cow_prefix_sharing(const fs::path& tmp_dir) {
     const fs::path model_path = tmp_dir / "qwen4_cuda_kv_cow.gguf";
+    const fs::path idx128_model_path = tmp_dir / "qwen4_cuda_kv_cow_idx128.gguf";
     const fs::path draft_model_path = tmp_dir / "qwen4_cuda_kv_cow_draft.gguf";
     const fs::path multi_qsa_model_path = tmp_dir / "qwen4_cuda_kv_cow_4qsa.gguf";
     write_synthetic_qwen4_nvfp4(model_path, /*idx_top_k=*/16, /*with_draft=*/false, /*idx_dim=*/64);
+    write_synthetic_qwen4_nvfp4(idx128_model_path, /*idx_top_k=*/16, /*with_draft=*/false, /*idx_dim=*/128);
     write_synthetic_qwen4_nvfp4(draft_model_path, /*idx_top_k=*/16, /*with_draft=*/true, /*idx_dim=*/64);
     write_synthetic_qwen4_nvfp4(multi_qsa_model_path, /*idx_top_k=*/16, /*with_draft=*/false, /*idx_dim=*/64,
                                 /*omit_vocab_meta=*/false, /*pad_4d=*/false, /*n_qsa_layers=*/4);
 
-    // Fail-closed guard: CUDA 2-segment KV CoW requires FP32 idx_pool (must decline when STRATA_POLY_IDX_POOL_FP16=1).
-    {
-        bool fail_closed_ok = false;
+    struct ScopedIdxF16Override {
+        int prev_restore;
+        explicit ScopedIdxF16Override(int mode, int restore = -1) : prev_restore(restore) {
+            Qwen4::cuda_idx_pool_fp16_override(mode);
+        }
+        ~ScopedIdxF16Override() { Qwen4::cuda_idx_pool_fp16_override(prev_restore); }
+    };
+    struct ScopedIdxF16TcOverride {
+        explicit ScopedIdxF16TcOverride(int mode) { q4_qsa_score_f16_tc_override(mode); }
+        ~ScopedIdxF16TcOverride() { q4_qsa_score_f16_tc_override(-1); }
+    };
+
+    // CUDA 2-segment KV CoW supports STRATA_POLY_IDX_POOL_FP16=1 for both NVFP4 and Q8_0.
+    for (KvFmt fmt : {KvFmt::kNvfp4, KvFmt::kQ8_0}) {
+        bool f16_cow_ok = false;
         try {
-            struct IdxF16Guard {
-                IdxF16Guard() { Qwen4::cuda_idx_pool_fp16_override(1); }
-                ~IdxF16Guard() { Qwen4::cuda_idx_pool_fp16_override(-1); }
-            } f16_guard;
+            ScopedIdxF16Override f16_guard(1);
             ScopedEnv cow_on("STRATA_POLY_CUDA_KV_COW", "1");
             Options o;
             o.model = model_path.string();
@@ -2444,16 +2456,18 @@ void test_cuda_kv_cow_prefix_sharing(const fs::path& tmp_dir) {
             o.draft = false;
             o.kv_grow = true;
             o.batch = 1;
-            o.kv_format = KvFmt::kNvfp4;
+            o.kv_format = fmt;
             o.gpu_experts = true;
             o.freeze_experts = true;
             o.cpu_share = 0.0f;
             auto eng = Engine::open(o);
-            fail_closed_ok = !eng->supports_kv_cow_prefix();
+            f16_cow_ok = eng->supports_kv_cow_prefix();
         } catch (const std::exception& e) {
-            std::fprintf(stderr, "  CUDA KV CoW + IDX_POOL_FP16 fail-closed check threw: %s\n", e.what());
+            std::fprintf(stderr, "  CUDA KV CoW + IDX_POOL_FP16 enable check threw: %s\n", e.what());
         }
-        expect(fail_closed_ok, "CUDA KV CoW fails closed when STRATA_POLY_IDX_POOL_FP16=1");
+        expect(f16_cow_ok, fmt == KvFmt::kNvfp4
+                               ? "CUDA KV CoW enables prefix sharing for NVFP4 + STRATA_POLY_IDX_POOL_FP16=1"
+                               : "CUDA KV CoW enables prefix sharing for Q8_0 + STRATA_POLY_IDX_POOL_FP16=1");
     }
 
     auto argmax_of = [](const float* p, int n) -> int32_t {
@@ -2504,6 +2518,9 @@ void test_cuda_kv_cow_prefix_sharing(const fs::path& tmp_dir) {
         bool fp32_exact;
         uint32_t n_qsa_layers;
         const char* tag;
+        bool idx_pool_f16 = false;
+        bool idx_dim_128 = false;
+        bool idx_f16_tc = false;
     };
     const CowCase cases[] = {
         {KvFmt::kQ8_0,  24, false, false, false, false, true,  1, "CUDA KV CoW Q8_0 QSA pfx=24 (FP32 exact)"},
@@ -2517,6 +2534,10 @@ void test_cuda_kv_cow_prefix_sharing(const fs::path& tmp_dir) {
         {KvFmt::kNvfp4, 24, false, false, false, false, false, 1, "CUDA KV CoW NVFP4 QSA pfx=24 (default TC)"},
         {KvFmt::kQ8_0,  24, true,  false, false, true,  true,  4, "CUDA KV CoW Q8_0 4-layer QSA pfx=24 --vram-pool + trim_kv (FP32 exact)"},
         {KvFmt::kQ8_0,  24, false, false, false, false, false, 4, "CUDA KV CoW Q8_0 4-layer QSA pfx=24 (default TC)"},
+        {KvFmt::kQ8_0,  24, false, false, false, false, true,  1, "CUDA KV CoW Q8_0 QSA pfx=24 + IDX_POOL_FP16 (FP32 exact)", true, false, false},
+        {KvFmt::kNvfp4, 24, false, false, false, false, true,  1, "CUDA KV CoW NVFP4 QSA pfx=24 + IDX_POOL_FP16 (FP32 exact)", true, false, false},
+        {KvFmt::kNvfp4, 24, false, false, true,  false, true,  1, "CUDA KV CoW NVFP4 QSA pfx=24 + IDX_POOL_FP16 MULTI_SEG_ATTN=0", true, false, false},
+        {KvFmt::kNvfp4, 24, false, false, false, false, true,  1, "CUDA KV CoW NVFP4 QSA pfx=24 + IDX_POOL_FP16 dim=128 + TC=1", true, true, true},
     };
 
     for (const CowCase& tc : cases) {
@@ -2525,25 +2546,33 @@ void test_cuda_kv_cow_prefix_sharing(const fs::path& tmp_dir) {
         try {
             ScopedEnv gpu_cap("STRATA_GPU_EXPERTS", tc.cap_experts_for_trim ? "2" : nullptr);
             ScopedEnv seg_env("STRATA_POLY_MULTI_SEG_ATTN", tc.single_seg_fallback ? "0" : nullptr);
+            ScopedEnv idx_f16_env("STRATA_POLY_IDX_POOL_FP16", tc.idx_pool_f16 ? "1" : nullptr);
+            ScopedEnv idx_tc_env("STRATA_POLY_IDX_POOL_FP16_TC", tc.idx_f16_tc ? "1" : nullptr);
             ScopedEnv qsa_v3_env("STRATA_QSA_V3", tc.fp32_exact ? "0" : nullptr);
             ScopedEnv fdec_xor_env("STRATA_POLY_FDEC_XOR", tc.fp32_exact ? "0" : nullptr);
             ScopedEnv qsa_sel_env("STRATA_QSA_SELECT_V2", tc.fp32_exact ? "0" : nullptr);
             ScopedEnv fattn_env("STRATA_FATTN", tc.fp32_exact ? "0" : nullptr);
             ScopedEnv fdec_env("STRATA_FDEC", tc.fp32_exact ? "0" : nullptr);
             ScopedMultiSegOverride seg_ovr(tc.single_seg_fallback ? 0 : -1);
+            ScopedIdxF16Override idx_f16_ovr(tc.idx_pool_f16 ? 1 : -1);
+            ScopedIdxF16TcOverride idx_tc_ovr(tc.idx_f16_tc ? 1 : -1);
             ScopedFp32AttnOverrides fp32_ovr(tc.fp32_exact);
 
             // Across 4 stacked QSA layers, cow_eng's tail chunk (m=6 <= 16) falls back from V3 BF16-TC to FP32
             // q4_qsa_attend while ref_eng uses V3 TC, accumulating ~2.5e-3 FP32-vs-BF16-TC diff (4-layer FP32-exact
             // still enforces 1e-4, and 1-layer default TC still enforces 1e-3).
-            const double step_tol =
-                tc.fp32_exact ? 1e-4 : (tc.single_seg_fallback ? 1.5e-2 : (tc.n_qsa_layers > 1 ? 5e-3 : 1e-3));
-            const double prefill_tol = tc.fp32_exact ? 1e-4 : 5e-4;
-            const double solo_tol = tc.fp32_exact ? 1e-4 : 1.5e-2;
+            // With idx_f16_tc, ref_eng uses SM80+ FP16 TC on prefill chunks while cow_eng uses tiled<true>.
+            const double step_tol = tc.idx_f16_tc
+                ? 5e-3
+                : (tc.fp32_exact ? 1e-4 : (tc.single_seg_fallback ? 1.5e-2 : (tc.n_qsa_layers > 1 ? 5e-3 : 1e-3)));
+            const double prefill_tol = tc.idx_f16_tc ? 5e-3 : (tc.fp32_exact ? 1e-4 : 5e-4);
+            const double solo_tol = tc.idx_f16_tc ? 5e-3 : (tc.fp32_exact ? 1e-4 : 1.5e-2);
 
             Options o;
-            o.model = (tc.n_qsa_layers > 1 ? multi_qsa_model_path
-                                           : (tc.with_draft ? draft_model_path : model_path)).string();
+            o.model = (tc.idx_dim_128
+                           ? idx128_model_path
+                           : (tc.n_qsa_layers > 1 ? multi_qsa_model_path
+                                                  : (tc.with_draft ? draft_model_path : model_path))).string();
             o.max_context = (tc.use_vpool || tc.cap_experts_for_trim) ? 8192 : 128;
             o.prompt_batch = 32;
             o.window = 4;
@@ -2803,6 +2832,47 @@ void test_cuda_kv_cow_prefix_sharing(const fs::path& tmp_dir) {
             }
             cow_eng->eval(&probe_tok, 1, true);
             (void) check_logits("5b materializing load_rows", cow_eng->logits(), ref_probe_logits.data(), solo_tol);
+
+            // 5b-f16. Cross-mode FP16 CoW <-> FP32 card-row round-trip (skipped if COMPACT_IDX_SAVE=1 alters row width).
+            if (tc.idx_pool_f16 && !tc.single_seg_fallback && !tc.idx_f16_tc) {
+                std::unique_ptr<Engine> f32_eng;
+                {
+                    ScopedEnv f32_env("STRATA_POLY_IDX_POOL_FP16", nullptr);
+                    ScopedEnv cow_off("STRATA_POLY_CUDA_KV_COW", nullptr);
+                    ScopedIdxF16Override f32_ovr(0, 1);
+                    Options o_f32 = o;
+                    o_f32.batch = 0;
+                    o_f32.graphs = false;
+                    f32_eng = Engine::open(o_f32);
+                }
+                if (f32_eng->row_bytes() == rb) {
+                    f32_eng->load_rows(saved_all_rows.data(), 0, pos0, 0, pos0);
+                    f32_eng->load_state(saved_s0_state.data(), pos0);
+                    std::vector<uint8_t> f32_rows((size_t) pos0 * rb);
+                    f32_eng->save_rows(0, pos0, f32_rows.data());
+                    f32_eng->eval(&probe_tok, 1, true);
+                    const double d_cross_f32 = max_diff_of(f32_eng->logits(), ref_probe_logits.data(), n_vocab);
+                    if (!std::isfinite(d_cross_f32) || d_cross_f32 >= 0.5) {
+                        fail_msg = "5b-f16 CoW FP16 -> FP32 load_rows diverged: md=" + std::to_string(d_cross_f32);
+                        throw std::runtime_error(fail_msg);
+                    }
+                    cow_eng->bind(2);
+                    cow_eng->reset();
+                    if (!cow_eng->mount_kv_cow_prefix(slab_id, pfx_at)) {
+                        fail_msg = "5b-f16 remount on seq 2 failed";
+                        throw std::runtime_error(fail_msg);
+                    }
+                    cow_eng->load_rows(f32_rows.data(), 0, pos0, pfx_at, pos0 - pfx_at);
+                    cow_eng->load_state(saved_s0_state.data(), pos0);
+                    if (cow_eng->kv_cow_bound_id() != slab_id || cow_eng->kv_cow_bound_len() != pfx_at) {
+                        fail_msg = "5b-f16 FP32 -> CoW FP16 suffix load_rows detached slab";
+                        throw std::runtime_error(fail_msg);
+                    }
+                    cow_eng->eval(&probe_tok, 1, true);
+                    (void) check_logits("5b-f16 FP32 -> CoW FP16 suffix load_rows",
+                                        cow_eng->logits(), ref_probe_logits.data(), solo_tol);
+                }
+            }
 
             // 5c. trim_kv() on a CoW sequence (both live-suffix no-stall trim and post-rewind suffix unmap).
             cow_eng->bind(0);
@@ -4901,7 +4971,8 @@ int main(int argc, char** argv) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
         // 8e. Opt-in CUDA/HIP native FP16 QSA indexer idx_pool (STRATA_POLY_IDX_POOL_FP16=1, idx_dim=128):
         //     solo --kv nvfp4 (SM80+) / q8_0 --kv-block-cache (prefill + decode + park/restore card-row round-trip +
-        //     FP32->FP16 cross-restore) and --batch 2 concurrent step (exercising d_seg_slots_ guard + seqs_f16).
+        //     FP32->FP16 cross-restore) and --batch 2 concurrent step (both multi-seg QsaSegSlot and MULTI_SEG_ATTN=0
+        //     exercising q4_idx_store_pool_seqs_f16).
         {
             const fs::path qwen4_idx128_path = tmp.path / "qwen4_idx128.gguf";
             write_synthetic_qwen4_nvfp4(qwen4_idx128_path, 16, /*with_draft=*/false, /*idx_dim=*/128);
@@ -5013,9 +5084,13 @@ int main(int argc, char** argv) {
                               std::isfinite(d_vs_f32) && d_vs_f32 < 0.5;
                 }
 
-                // FP16 candidate: --batch 2 concurrent step (ring == 0, exercises d_seg_slots_ guard + seqs_f16)
+                // FP16 candidate: --batch 2 concurrent step (multi-seg QsaSegSlot + MULTI_SEG_ATTN=0 seqs_f16 path)
                 {
                     CudaIdxF16Guard g(1);
+                    struct MultiSegGuard {
+                        explicit MultiSegGuard(int mode) { q4_multi_seg_attn_override(mode); }
+                        ~MultiSegGuard() { q4_multi_seg_attn_override(-1); }
+                    };
                     std::vector<int32_t> p48(48);
                     for (int i = 0; i < 48; ++i) p48[(size_t) i] = (i * 11 + 5) % 64;
                     std::vector<float> solo_r0;
@@ -5025,23 +5100,32 @@ int main(int argc, char** argv) {
                         for (int32_t tok : dec_toks) solo->eval(&tok, 1, true);
                         solo_r0.assign(solo->logits(), solo->logits() + solo->n_vocab());
                     }
-                    auto eng = Engine::open(make_idx16_opts(/*block_cache=*/false, /*batch=*/2, /*graphs=*/false));
-                    eng->bind(0);
-                    eng->eval(p48.data(), (int) p48.size(), true);
-                    eng->bind(1);
-                    eng->eval(p48.data(), (int) p48.size(), true);
-                    for (int32_t tok : dec_toks) {
-                        const int seqs[2] = {0, 1};
-                        const int32_t toks[2] = {tok, tok};
-                        eng->step(seqs, toks, 2);
+                    batch_ok = all_finite(solo_r0);
+                    d_batch_solo = 0.0;
+                    d_batch_pair = 0.0;
+                    for (int multi_seg : {1, 0}) {
+                        ScopedEnv seg_env("STRATA_POLY_MULTI_SEG_ATTN", multi_seg ? nullptr : "0");
+                        MultiSegGuard seg_g(multi_seg ? -1 : 0);
+                        auto eng = Engine::open(make_idx16_opts(/*block_cache=*/false, /*batch=*/2, /*graphs=*/false));
+                        eng->bind(0);
+                        eng->eval(p48.data(), (int) p48.size(), true);
+                        eng->bind(1);
+                        eng->eval(p48.data(), (int) p48.size(), true);
+                        for (int32_t tok : dec_toks) {
+                            const int seqs[2] = {0, 1};
+                            const int32_t toks[2] = {tok, tok};
+                            eng->step(seqs, toks, 2);
+                        }
+                        std::vector<float> l0(eng->logits_of(0), eng->logits_of(0) + eng->n_vocab());
+                        std::vector<float> l1(eng->logits_of(1), eng->logits_of(1) + eng->n_vocab());
+                        const double cur_solo = std::max(maxdiff(l0.data(), solo_r0), maxdiff(l1.data(), solo_r0));
+                        const double cur_pair = maxdiff(l0.data(), l1);
+                        d_batch_solo = std::max(d_batch_solo, cur_solo);
+                        d_batch_pair = std::max(d_batch_pair, cur_pair);
+                        batch_ok = batch_ok && all_finite(l0) && all_finite(l1) &&
+                                   std::isfinite(cur_pair) && cur_pair < 1e-4 &&
+                                   std::isfinite(cur_solo) && cur_solo < 1e-3;
                     }
-                    std::vector<float> l0(eng->logits_of(0), eng->logits_of(0) + eng->n_vocab());
-                    std::vector<float> l1(eng->logits_of(1), eng->logits_of(1) + eng->n_vocab());
-                    d_batch_solo = std::max(maxdiff(l0.data(), solo_r0), maxdiff(l1.data(), solo_r0));
-                    d_batch_pair = maxdiff(l0.data(), l1);
-                    batch_ok = all_finite(solo_r0) && all_finite(l0) && all_finite(l1) &&
-                               std::isfinite(d_batch_pair) && d_batch_pair < 1e-4 &&
-                               std::isfinite(d_batch_solo) && d_batch_solo < 1e-3;
                 }
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "  8e QSA idx_pool FP16 E2E failed: %s\n", e.what());
