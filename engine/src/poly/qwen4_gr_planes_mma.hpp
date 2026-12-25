@@ -15,6 +15,15 @@
 
 namespace strata::poly {
 
+/// True iff q4_gr_planes_down_silu_q8 / q4_gr_planes_up_gate_mean_q8 should handle `n` rows.
+/// For decode/verify (`1 <= n <= cap`, e.g. <= 64), during CUDA Graph recording, or when DenseTc
+/// does not support the pair, run the fused q8_planes GR MMA path directly.
+/// For eager multi-chunk prefill (`n > cap`) when DenseTc supports both kTypeQ8Planes projections,
+/// hand off to DenseTc prefill_q8::gemm_segmented so GR weights are read once instead of ceil(n / cap) times.
+inline constexpr bool q4_gr_planes_mma_use_for_rows(int n, int cap, bool recording, bool dense_tc_ok) noexcept {
+    return n >= 1 && cap > 0 && (n <= cap || recording || !dense_tc_ok);
+}
+
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || \
     defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
 
