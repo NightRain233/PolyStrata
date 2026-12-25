@@ -1567,6 +1567,30 @@ static constexpr int kQsaSegMaxRows = 64;
 /// By-value query-row -> sequence-slot mapping for multi-segment batch kernels (CUDA Graph safe).
 struct QsaSegRowMap {
     uint8_t slot[kQsaSegMaxRows] = {};
+#if defined(__CUDACC__) || defined(__HIPCC__)
+    /// Compile-time-constant-offset byte lookup from constant-memory argument without spilling `slot[]` to local stack.
+    __device__ __forceinline__ uint8_t at(int idx) const {
+        static_assert(kQsaSegMaxRows == 64, "QsaSegRowMap::at assumes 64 entries");
+#define POLY_QSA_ROWMAP_PACK8(B)                                               \
+    (uint64_t(slot[(B) + 0])        | (uint64_t(slot[(B) + 1]) << 8)  |        \
+     (uint64_t(slot[(B) + 2]) << 16) | (uint64_t(slot[(B) + 3]) << 24) |       \
+     (uint64_t(slot[(B) + 4]) << 32) | (uint64_t(slot[(B) + 5]) << 40) |       \
+     (uint64_t(slot[(B) + 6]) << 48) | (uint64_t(slot[(B) + 7]) << 56))
+        uint64_t word = 0;
+        switch (idx >> 3) {
+            case 0:  word = POLY_QSA_ROWMAP_PACK8(0);  break;
+            case 1:  word = POLY_QSA_ROWMAP_PACK8(8);  break;
+            case 2:  word = POLY_QSA_ROWMAP_PACK8(16); break;
+            case 3:  word = POLY_QSA_ROWMAP_PACK8(24); break;
+            case 4:  word = POLY_QSA_ROWMAP_PACK8(32); break;
+            case 5:  word = POLY_QSA_ROWMAP_PACK8(40); break;
+            case 6:  word = POLY_QSA_ROWMAP_PACK8(48); break;
+            default: word = POLY_QSA_ROWMAP_PACK8(56); break;
+        }
+#undef POLY_QSA_ROWMAP_PACK8
+        return static_cast<uint8_t>((word >> ((idx & 7) << 3)) & 0xFFu);
+    }
+#endif
 };
 
 /// Compact device-indirect per-step metadata uploaded once via cudaMemcpyAsync before whole-step CUDA Graph
