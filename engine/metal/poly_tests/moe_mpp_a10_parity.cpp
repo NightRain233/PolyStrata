@@ -311,6 +311,79 @@ struct ExpertPool {
     }
 };
 
+int test_resolve_slc4_chunk_limits() {
+    int bad = 0;
+    auto check_eq = [&](const md::MetalHwTopo& topo, bool autotune,
+                        const char* ec_raw, const char* dk_raw,
+                        int want_ec, int want_dk, const char* label) {
+        const md::Slc4ChunkLimits got = md::resolve_slc4_chunk_limits(topo, autotune, ec_raw, dk_raw);
+        if (got.max_ec_gu != want_ec || got.want_dn_k != want_dk) {
+            std::printf("FAIL resolve_slc4_chunk_limits [%s]: ec=%s dk=%s at=%d -> {%d,%d}, want {%d,%d}\n",
+                        label, ec_raw ? ec_raw : "(null)", dk_raw ? dk_raw : "(null)",
+                        int(autotune), got.max_ec_gu, got.want_dn_k, want_ec, want_dk);
+            ++bad;
+        }
+    };
+    auto make_topo = [](bool a10, int gen, int cores, uint64_t ram_gib) {
+        md::MetalHwTopo t{};
+        t.is_apple10 = a10;
+        t.gpu_gen = gen;
+        t.gpu_cores = cores;
+        t.host_ram_bytes = ram_gib << 30;
+        return t;
+    };
+
+    const md::MetalHwTopo pro_20c_64g   = make_topo(true, 17, 20, 64);
+    const md::MetalHwTopo pro_20c_32g   = make_topo(true, 17, 20, 32);
+    const md::MetalHwTopo ultra_64c_256 = make_topo(true, 17, 64, 256);
+    const md::MetalHwTopo ultra_80c_256 = make_topo(true, 17, 80, 256);
+    const md::MetalHwTopo max_32c_64g   = make_topo(true, 17, 32, 64);
+    const md::MetalHwTopo pro_24c_96g   = make_topo(true, 17, 24, 96);
+    const md::MetalHwTopo a11_20c_64g   = make_topo(true, 18, 20, 64);
+    const md::MetalHwTopo m4_10c_16g    = make_topo(false, 16, 10, 16);
+
+    // Default-OFF / falsy / invalid strings always return baseline {16, 1} even if dn_k is set.
+    for (const char* off : {static_cast<const char*>(nullptr), "", "0", "off", "OFF", "false", "no",
+                            "abc", "-2", "+3", " 3", "999", "65", "4x", "99999999999999999999999999"}) {
+        check_eq(pro_20c_64g, true, off, nullptr, 16, 1, "pro-off-or-invalid");
+        check_eq(pro_20c_64g, true, off, "2", 16, 1, "pro-off-ignores-dk");
+    }
+
+    // Symbolic auto/on/true/yes/slc enables {3, 2} ONLY on Pro 20c 64G with autotune=true.
+    for (const char* tok : {"auto", "AUTO", "on", "true", "yes", "slc", "SLC"}) {
+        check_eq(pro_20c_64g, true, tok, nullptr, 3, 2, "pro-auto-default");
+        check_eq(pro_20c_64g, true, tok, "4", 3, 4, "pro-auto-dk-override");
+        check_eq(pro_20c_64g, true, tok, "0", 3, 2, "pro-auto-dk-zero");
+        check_eq(pro_20c_64g, true, tok, "17", 3, 2, "pro-auto-dk-oob");
+        check_eq(pro_20c_64g, true, tok, "2x", 3, 2, "pro-auto-dk-garbage");
+        check_eq(pro_20c_64g, false, tok, nullptr, 16, 1, "pro-autotune-off");
+        check_eq(pro_20c_32g, true, tok, nullptr, 16, 1, "pro-32g-blocked");
+        check_eq(ultra_64c_256, true, tok, nullptr, 16, 1, "ultra-64c-blocked");
+        check_eq(ultra_80c_256, true, tok, nullptr, 16, 1, "ultra-80c-blocked");
+        check_eq(max_32c_64g, true, tok, nullptr, 16, 1, "max-32c-blocked");
+        check_eq(pro_24c_96g, true, tok, nullptr, 16, 1, "pro-96g-blocked");
+        check_eq(a11_20c_64g, true, tok, nullptr, 16, 1, "a11-20c-64g-blocked");
+        check_eq(m4_10c_16g, true, tok, nullptr, 16, 1, "m4-blocked");
+    }
+
+    // Literal "1" means ec_gu=1 (NOT boolean true).
+    check_eq(pro_20c_64g, true, "1", nullptr, 1, 1, "literal-1-pro");
+    check_eq(pro_20c_64g, true, "1", "2", 1, 2, "literal-1-dk2");
+    check_eq(ultra_64c_256, false, "1", nullptr, 1, 1, "literal-1-ultra-at0");
+
+    // Explicit integer "3"/"4"/"64" applies directly with dn_k defaulting to 1.
+    check_eq(pro_20c_64g, true, "3", nullptr, 3, 1, "explicit-3");
+    check_eq(pro_20c_64g, true, "3", "2", 3, 2, "explicit-3-dk2");
+    check_eq(ultra_64c_256, false, "4", nullptr, 4, 1, "explicit-4-ultra");
+    check_eq(m4_10c_16g, true, "4", "3", 4, 3, "explicit-4-dk3-m4");
+    check_eq(pro_20c_64g, true, "4", "abc", 4, 1, "explicit-4-bad-dk");
+    check_eq(pro_20c_64g, true, "4", "-1", 4, 1, "explicit-4-neg-dk");
+    check_eq(pro_20c_64g, true, "64", "16", 64, 16, "explicit-max-bounds");
+
+    if (bad == 0) std::printf("PASS resolve_slc4_chunk_limits\n");
+    return bad;
+}
+
 int test_policy_and_zero_vram(g::Stream s) {
     int bad = 0;
     auto expect = [&](bool cond, const char* msg) {
@@ -1862,6 +1935,7 @@ int main(int argc, char** argv) {
         return bad ? 1 : 0;
     }
     // 1. Policy & zero-VRAM gates MUST run first before any run() allocates MoeMppA10Scratch.
+    bad += test_resolve_slc4_chunk_limits();
     bad += test_policy_and_zero_vram(s);
     if (md::mm_backend() != md::MmBackend::Metal4Mpp) {
         std::printf("[SKIP] Metal 4 MPP backend unavailable (mm_backend=%s)\n", md::mm_backend_name());
@@ -1946,6 +2020,33 @@ int main(int argc, char** argv) {
 
     // 3c. Opt-in Q3_K / IQ3_XXS / IQ3_S / IQ4_XS parity across all 4 modes (fast n_sb==8/2 + generic 2-pass + fallback).
     bad += test_q3_iq4_parity(s);
+
+    // 3d. Focused mode=4 SLC4 decoupled-chunk parity (ec_gu=3, dn_k=2, ec_dn=6, n_slots=2,
+    //     n_expert=256 -> uneven tail e_count=4, chunk_cnt=2 > 1).
+    {
+        struct Slc4TestGuard {
+            ~Slc4TestGuard() {
+                md::set_moe_mpp_a10_slc4_limits_for_test(0, 0);
+                md::set_moe_mpp_a10_i8_min_n_for_test(-1);
+            }
+        } guard;
+        md::set_moe_mpp_a10_i8_min_n_for_test(1);
+        md::set_moe_mpp_a10_slc4_limits_for_test(3, 2);
+        ExpertPool pool_slc4;
+        pool_slc4.init(kT_Q4_K, kT_Q6_K, 256, 2048, 512, /*distinct=*/8, 84001ULL);
+        std::vector<int32_t> ids;
+        std::vector<float> wts;
+        make_zipf_routing(1024, 256, 8, 84010ULL, ids, wts, /*include_invalid=*/true);
+        // Guarantee chunk 0 (0..5) and tail dn chunk c=42 (252..254 in c_gu=84, 255 in c_gu=85) are active.
+        const int forced[] = {0, 1, 2, 3, 4, 5, 252, 253, 254, 255};
+        for (int fi = 0; fi < 10; ++fi) {
+            for (int r = 0; r < 17; ++r) {
+                ids[size_t(fi * 17 + r) * 8ULL] = forced[fi];
+            }
+        }
+        bad += run_parity_case_routing(s, pool_slc4, 1024, 8, ids, wts, 0.0f, true, false, 84020ULL,
+                                       "Q4K+Q6K slc4_decoupled(ec=3,dn_k=2,ne=256,n=1024)", /*unchunked=*/true);
+    }
 
     // 4. Scratch VRAM savings check: mode=4 <= mode=3 < mode=2.
     bad += test_scratch_savings_mode3_vs_mode2(s);
