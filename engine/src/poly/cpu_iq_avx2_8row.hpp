@@ -5,6 +5,7 @@
 // non-AVX-512 CPUs never SIGILL.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 namespace strata::poly {
@@ -14,6 +15,13 @@ bool cpu_iq8_enabled() noexcept;
 
 /// Test / benchmark override: -1 = read STRATA_POLY_CPU_IQ8 (default ON), 0 = force OFF, 1 = force ON.
 void cpu_iq8_override(int mode) noexcept;
+
+/// True when STRATA_POLY_CPU_IQ8_NR is explicitly enabled (default OFF; accepts "1", "true", "on", "yes",
+/// ASCII case-insensitive), or forced via cpu_iq8_nr_override().
+bool cpu_iq8_nr_enabled() noexcept;
+
+/// Test / benchmark override: -1 = read STRATA_POLY_CPU_IQ8_NR (default OFF), 0 = force OFF, 1 = force ON.
+void cpu_iq8_nr_override(int mode) noexcept;
 
 /// True when this build compiled the EVEX AVX-512 VNNI+VBMI 8-row unit AND the host CPU/OS supports AVX-512
 /// F + DQ + BW + VL + VBMI + VNNI (cached CPUID + XCR0 probe; respects STRATA_FORCE_ISA / STRATA_FORCE_AVX2).
@@ -28,6 +36,15 @@ bool cpu_iq8_supported(int type) noexcept;
 /// Caller must verify cpu_iq8_supported(type) before calling.
 void cpu_iq8_dot_rows(int type, int n, int m, float* out, const uint8_t* w_row, const void* const* act_rows) noexcept;
 
+/// Computes out[q * out_stride + k] = dot(w_base + q * row_bytes, act_rows[k]) for 0 <= q < nr, 0 <= k < m.
+/// No-op if nr <= 0, m <= 0, n <= 0, (n % 256) != 0, out_stride < m, or any pointer is null.
+/// Routes to the opt-in AVX-512 VNNI+VBMI nr-row L1-packed kernel only when cpu_iq8_enabled() && cpu_iq8_nr_enabled()
+/// && (type == 21 || type == 18) && cpu_iq8_has_avx512vnni(); otherwise falls back row-by-row to cpu_iq8_dot_rows
+/// (caller must verify cpu_iq8_supported(type) and apply cpu_iq8_min_m policy).
+/// Unused columns [m, out_stride) in each row are left untouched.
+void cpu_iq8_dot_nr_rows(int type, int n, int nr, int m, float* out, int out_stride, const uint8_t* w_base,
+                         std::size_t row_bytes, const void* const* act_rows) noexcept;
+
 #ifdef STRATA_POLY_HAVE_CPU_IQ8
 namespace detail {
 void cpu_iq8_dot_rows_avx2(int type, int n, int m, float* out, const uint8_t* w_row, const void* const* act_rows) noexcept;
@@ -36,6 +53,9 @@ void cpu_iq8_dot_rows_avxvnni(int type, int n, int m, float* out, const uint8_t*
 #endif
 #ifdef STRATA_POLY_HAVE_CPU_IQ8_AVX512VNNI
 void cpu_iq8_dot_rows_avx512vnni(int type, int n, int m, float* out, const uint8_t* w_row, const void* const* act_rows) noexcept;
+void cpu_iq8_dot_nr_rows_avx512vnni(int type, int n, int nr, int m, float* out, int out_stride,
+                                    const uint8_t* w_base, std::size_t row_bytes,
+                                    const void* const* act_rows) noexcept;
 #endif
 }  // namespace detail
 #endif

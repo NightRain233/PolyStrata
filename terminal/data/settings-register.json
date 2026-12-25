@@ -48575,6 +48575,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_CPU_IQ8_NR",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/cpu_experts.cpp",
+     "line": 416,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in AVX-512 VNNI+VBMI nr-row L1-packed 0-ULP kernel for IQ3_S (21) and IQ3_XXS (18) CPU expert dot products (default OFF; accepts 1/true/on/yes case-insensitive; lifecycle: graduation-candidate; engine/src/poly/cpu_experts.cpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_CPU_NEMO_X4",
    "backends": [
     "cuda-hip"
