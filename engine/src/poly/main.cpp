@@ -292,6 +292,11 @@ bool bco_chunk_enabled() {
 #endif
 }
 
+bool bco_no_split_mark_enabled() {
+    static const bool on = env_flag_truthy("STRATA_POLY_BCO_NO_SPLIT_MARK");
+    return on;
+}
+
 void emit_ttrace_stats(const char* kind, int64_t ts_ms, double dur_ms, const strata::poly::Stats& cur,
                        const strata::poly::Stats& prev, const char* extra_fields) {
     const int64_t gpu_exp = std::max<int64_t>(0, cur.gpu_experts - prev.gpu_experts);
@@ -1606,12 +1611,19 @@ struct Session {
                          double(freed) / double(1ull << 30), had, engine.cached_experts());
         }
         if (on_resumed && *on_resumed) (*on_resumed)(r.resume);
-        if (!co_read.empty()) {
-            int64_t co_toks = std::max<int64_t>(0, n - 1 - r.resume);
-            for (const auto& c : co_read) co_toks += c.n;
-            if (co_toks <= (int64_t) engine.max_rows()) kept.suppress_tail_mark();
-        }
         kept.turn_at(turn_at);
+        if (!co_read.empty()) {
+            const int64_t lead_unread = std::max<int64_t>(0, n - 1 - r.resume);
+            if (strata::poly::bco_should_suppress_split_marks(
+                    bco_no_split_mark_enabled(), /*has_co_read=*/true, lead_unread,
+                    (int64_t) engine.max_rows())) {
+                kept.suppress_bco_split_marks();
+            } else {
+                int64_t co_toks = lead_unread;
+                for (const auto& c : co_read) co_toks += c.n;
+                if (co_toks <= (int64_t) engine.max_rows()) kept.suppress_tail_mark();
+            }
+        }
         if (prefix_at > 0 && prefix_at < n) kept.prefix_at(prefix_at);
         if (flags.o.radix_prefix && extra_marks && !extra_marks->empty()) {
             std::vector<int64_t> filtered;

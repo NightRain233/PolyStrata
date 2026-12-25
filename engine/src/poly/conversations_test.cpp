@@ -21179,6 +21179,508 @@ void proactive_turn_precommit_cases() {
     }
 }
 
+void bco_no_split_mark_cases() {
+    // 0. Pure policy helper bco_should_suppress_split_marks() boundary checks.
+    check(!strata::poly::bco_should_suppress_split_marks(false, true, 0, 256),
+          "bco_no_split_mark policy: opt_in=false never suppresses (lead_unread=0)");
+    check(!strata::poly::bco_should_suppress_split_marks(false, true, 30, 256),
+          "bco_no_split_mark policy: opt_in=false never suppresses (lead_unread=30)");
+    check(!strata::poly::bco_should_suppress_split_marks(false, true, 256, 256),
+          "bco_no_split_mark policy: opt_in=false never suppresses (lead_unread=256)");
+    check(!strata::poly::bco_should_suppress_split_marks(true, false, 30, 256),
+          "bco_no_split_mark policy: has_co_read=false never suppresses");
+    check(!strata::poly::bco_should_suppress_split_marks(true, true, 30, 0),
+          "bco_no_split_mark policy: max_rows=0 never suppresses");
+    check(!strata::poly::bco_should_suppress_split_marks(true, true, 30, -1),
+          "bco_no_split_mark policy: negative max_rows never suppresses");
+    check(!strata::poly::bco_should_suppress_split_marks(true, true, -1, 256),
+          "bco_no_split_mark policy: negative lead_unread never suppresses");
+    check(strata::poly::bco_should_suppress_split_marks(true, true, 0, 256),
+          "bco_no_split_mark policy: lead_unread=0 <= max_rows suppresses");
+    check(strata::poly::bco_should_suppress_split_marks(true, true, 30, 256),
+          "bco_no_split_mark policy: short lead suffix suppresses regardless of follower tokens");
+    check(strata::poly::bco_should_suppress_split_marks(true, true, 256, 256),
+          "bco_no_split_mark policy: lead_unread == max_rows boundary suppresses");
+    check(!strata::poly::bco_should_suppress_split_marks(true, true, 257, 256),
+          "bco_no_split_mark policy: lead_unread > max_rows does not suppress");
+
+    const auto make_opts = [](bool with_auto_prefix = false) {
+        CacheOptions o = options(64);
+        o.radix_prefix = true;
+        o.radix_tail_mark = true;
+        o.radix_fork_min = 32;
+        o.checkpoints = 24;
+        o.every = 2048;
+        if (with_auto_prefix) o.auto_prefix_mib = 64;
+        return o;
+    };
+
+    const std::vector<int32_t> shared = text(9101, 32700);
+    constexpr int64_t kMaxRows = 256;
+
+    // 1. Default-OFF preserves mid-suffix turn_ and tail_mark_/every when co_toks > max_rows,
+    //    and legacy suppress_tail_mark() still preserves mid-suffix turn_ when co_toks <= max_rows.
+    {
+        Chat c(make_opts());
+        std::vector<int32_t> prime = shared + text(9102, 1);   // 32,701 tokens -> checkpoint at 32,700
+        check(c.ask(prime, 0, /*turn=*/32650) == 0, "bco_no_split_mark default-off: prime reads from 0");
+
+        std::vector<int32_t> r0 = shared + text(9103, 120);   // 32,820 tokens -> n-1=32,819, lead_unread=119
+        const int64_t r0_n = (int64_t) r0.size();
+        const int64_t res = c.kept.resume(r0);
+        check(res == 32700, "bco_no_split_mark default-off: resumes at 32700");
+        const int64_t lead_unread = r0_n - 1 - res;
+        check(lead_unread == 119, "bco_no_split_mark default-off: lead_unread == 119");
+
+        const int64_t co_toks_multi = lead_unread + 16 * 30;
+        c.kept.turn_at(32790);
+        if (strata::poly::bco_should_suppress_split_marks(false, true, lead_unread, kMaxRows)) {
+            c.kept.suppress_bco_split_marks();
+        } else if (co_toks_multi <= kMaxRows) {
+            c.kept.suppress_tail_mark();
+        }
+        check(c.kept.armed_tail_mark_pos() == 32768,
+              "bco_no_split_mark default-off: tail_mark_ stays armed when co_toks > max_rows");
+        check(c.kept.armed_turn_pos() == 32790,
+              "bco_no_split_mark default-off: mid-suffix turn_ stays armed when co_toks > max_rows");
+        check(c.kept.until_checkpoint(res, lead_unread) == 68,
+              "bco_no_split_mark default-off: until_checkpoint still splits at 32768");
+        std::vector<std::pair<int64_t, uint8_t*>> due;
+        c.kept.inside(res, lead_unread, due);
+        check(due.size() == 2 && due[0].first == 68 && due[1].first == 90,
+              "bco_no_split_mark default-off: inside() keeps both 32768 and mid-suffix turn_ 32790");
+
+        // Legacy suppress_tail_mark() suppresses 32768 (tail_mark_ + every) while leaving mid-suffix turn_ intact.
+        c.kept.suppress_tail_mark();
+        check(c.kept.armed_tail_mark_pos() == -1, "legacy suppress_tail_mark clears tail_mark_");
+        check(c.kept.armed_turn_pos() == 32790, "legacy suppress_tail_mark leaves mid-suffix turn_ intact");
+        check(c.kept.until_checkpoint(res, lead_unread) == 90,
+              "legacy suppress_tail_mark still splits until_checkpoint at mid-suffix turn_");
+        c.kept.inside(res, lead_unread, due);
+        check(due.size() == 1 && due[0].first == 90,
+              "legacy suppress_tail_mark still emits mid-suffix turn_ in inside()");
+    }
+
+    // 2a. Opt-in ON with lead_unread <= max_rows suppresses tail_mark_, periodic every, and mid-suffix turn_
+    //     without clobbering cur().expected_turn / known_turn / last_turn, while keeping end-of-prompt checkpoint.
+    // 4.  Subsequent turn's resume() restores normal every / tail_mark_ / turn_ behavior.
+    {
+        Chat c(make_opts());
+        std::vector<int32_t> prime = shared;   // 32,700 tokens -> live tip at 32,700 with turn mark at 32,650
+        check(c.ask(prime, 0, /*turn=*/32650) == 0, "bco_no_split_mark opt-in: prime reads from 0");
+
+        std::vector<int32_t> r0 = prime + text(9104, 120);   // linear continuation: 32,820 tokens -> res=32,700, lead_unread=119 <= 256
+        const int64_t r0_n = (int64_t) r0.size();
+        const int64_t res = c.kept.resume(r0);
+        check(res == 32700, "bco_no_split_mark opt-in: resumes at 32700");
+        const int64_t lead_unread = r0_n - 1 - res;
+        check(c.kept.armed_tail_mark_pos() == 32768, "bco_no_split_mark opt-in: tail_mark_ armed before suppress");
+        check(c.kept.cur_known_turn() == 32650 && c.kept.cur_last_turn() == 32650,
+              "bco_no_split_mark opt-in: prior known_turn/last_turn present before turn_at");
+
+        c.kept.turn_at(32790);
+        check(strata::poly::bco_should_suppress_split_marks(true, true, lead_unread, kMaxRows),
+              "bco_no_split_mark opt-in: policy enables suppression for lead_unread=119");
+        c.kept.suppress_bco_split_marks();
+
+        check(c.kept.armed_tail_mark_pos() == -1, "bco_no_split_mark opt-in: tail_mark_ cleared");
+        check(c.kept.armed_turn_pos() == -1, "bco_no_split_mark opt-in: mid-suffix turn_ cleared");
+        check(c.kept.cur_expected_turn() == 32790,
+              "bco_no_split_mark opt-in: cur().expected_turn preserved");
+        check(c.kept.cur_known_turn() == 32650,
+              "bco_no_split_mark opt-in: cur().known_turn preserved");
+        check(c.kept.cur_last_turn() == 32650,
+              "bco_no_split_mark opt-in: cur().last_turn preserved");
+        check(c.kept.until_checkpoint(res, lead_unread) == lead_unread,
+              "bco_no_split_mark opt-in: until_checkpoint(res, lead_unread) == lead_unread");
+        std::vector<std::pair<int64_t, uint8_t*>> due;
+        c.kept.inside(res, lead_unread, due);
+        check(due.empty(), "bco_no_split_mark opt-in: inside() emits zero mid-read split marks");
+
+        // Idempotent when called repeatedly.
+        c.kept.suppress_bco_split_marks();
+        check(c.kept.cur_expected_turn() == 32790 && c.kept.armed_turn_pos() == -1 &&
+                  c.kept.until_checkpoint(res, lead_unread) == lead_unread,
+              "bco_no_split_mark opt-in: repeated suppress_bco_split_marks() is idempotent");
+
+        // Complete the unsplit read across turn_at (32790): verify before(32790, false) saves NO mark while
+        // read() still advances cur().known_turn to 32790 (keeping cur().last_turn at 32650), and end-of-prompt
+        // checkpoint at r0_n - 1 is saved.
+        c.kept.before(res, false);
+        c.e.eval(r0.data() + res, 32790 - res);
+        c.kept.read(r0.data() + res, 32790 - res);
+        c.kept.before(32790, false);
+        check(!c.kept.cur_has_mark(32790),
+              "bco_no_split_mark opt-in: before(turn_at, false) saves no mid-suffix checkpoint");
+        check(c.kept.cur_known_turn() == 32790,
+              "bco_no_split_mark opt-in: read() advances cur().known_turn to 32790 once passed");
+        check(c.kept.cur_last_turn() == 32650,
+              "bco_no_split_mark opt-in: cur().last_turn stays 32650 without a mark at 32790");
+        c.e.eval(r0.data() + 32790, (r0_n - 1) - 32790);
+        c.kept.read(r0.data() + 32790, (r0_n - 1) - 32790);
+        c.kept.before(r0_n - 1, true);
+        c.e.eval(r0.data() + (r0_n - 1), 1);
+        c.kept.read(r0.data() + (r0_n - 1), 1);
+        c.kept.prompt_was(r0_n);
+        check(c.e.holds(r0), "bco_no_split_mark opt-in: engine state bit-exact after unsplit read");
+        check(c.kept.cur_known_turn() == 32790 && !c.kept.cur_has_mark(32790) && c.kept.cur_last_turn() == 32650 &&
+                  c.kept.cur_has_mark(r0_n - 1),
+              "bco_no_split_mark opt-in: post-read known_turn==32790, no mark at 32790, tip mark at n-1");
+
+        // Subsequent turn: resume() hits end-of-prompt checkpoint at r0_n - 1 and restores every/tail_mark_/turn_.
+        std::vector<int32_t> next_p(r0.begin(), r0.end() - 1);
+        next_p = next_p + text(9130, 2301);   // 35,120 tokens -> n-1=35,119, every=34,816, tail_mark_=35,072
+        const int64_t next_n = (int64_t) next_p.size();
+        const int64_t res2 = c.kept.resume(next_p);
+        check(res2 == r0_n - 1,
+              "bco_no_split_mark next turn: end-of-prompt checkpoint at r0_n - 1 survived suppression");
+        check(c.kept.armed_tail_mark_pos() == 35072,
+              "bco_no_split_mark next turn: resume() re-armed tail_mark_ at 35072");
+        c.kept.turn_at(35095);
+        check(c.kept.armed_turn_pos() == 35095,
+              "bco_no_split_mark next turn: turn_at() armed normally after resume()");
+        const int64_t next_unread = next_n - 1 - res2;
+        check(c.kept.until_checkpoint(res2, next_unread) == 34816 - res2,
+              "bco_no_split_mark next turn: resume() restored periodic every splitting at 34816");
+        c.kept.inside(res2, next_unread, due);
+        check(due.size() == 3 && due[0].first == 34816 - res2 && due[1].first == 35072 - res2 &&
+                  due[2].first == 35095 - res2,
+              "bco_no_split_mark next turn: inside() restores every (34816), tail_mark_ (35072), and turn_ (35095)");
+
+        // Execute next_p with checkpoints and verify turn_ 35095 was saved and is resumable.
+        int64_t done = 0;
+        for (const auto& d : due) {
+            c.e.eval(next_p.data() + res2 + done, d.first - done);
+            done = d.first;
+            if (d.second) c.e.save_state(d.second);
+        }
+        c.e.eval(next_p.data() + res2 + done, next_unread - done);
+        c.kept.read(next_p.data() + res2, next_unread);
+        c.kept.before(next_n - 1, true);
+        c.e.eval(next_p.data() + (next_n - 1), 1);
+        c.kept.read(next_p.data() + (next_n - 1), 1);
+        c.kept.prompt_was(next_n);
+        check(c.e.holds(next_p), "bco_no_split_mark next turn: engine state bit-exact");
+
+        std::vector<int32_t> probe_turn(next_p.begin(), next_p.begin() + 35095);
+        probe_turn = probe_turn + text(9131, 10);
+        check(c.kept.resume(probe_turn) == 35095,
+              "bco_no_split_mark next turn: subsequent turn_ checkpoint at 35095 is resumable");
+    }
+
+    // 2b. Fresh Turn 1 with suppress_bco_split_marks(): known_turn starts -1 and advances to turn_at after read().
+    {
+        Chat c(make_opts());
+        std::vector<int32_t> t1 = text(9140, 200);   // n=200, n-1=199 <= 256, turn_at=180
+        const int64_t t1_n = (int64_t) t1.size();
+        check(c.kept.resume(t1) == 0, "bco_no_split_mark fresh-t1: resumes at 0");
+        check(c.kept.cur_known_turn() == -1 && c.kept.cur_last_turn() == -1,
+              "bco_no_split_mark fresh-t1: known_turn/last_turn start -1");
+        c.kept.turn_at(180);
+        c.kept.suppress_bco_split_marks();
+        check(c.kept.armed_turn_pos() == -1, "bco_no_split_mark fresh-t1: mid-suffix turn_ suppressed");
+        check(c.kept.until_checkpoint(0, t1_n - 1) == t1_n - 1,
+              "bco_no_split_mark fresh-t1: until_checkpoint does not split at 180");
+        std::vector<std::pair<int64_t, uint8_t*>> due;
+        c.kept.inside(0, t1_n - 1, due);
+        check(due.empty(), "bco_no_split_mark fresh-t1: inside() emits no marks");
+
+        c.e.eval(t1.data(), 180);
+        c.kept.read(t1.data(), 180);
+        c.kept.before(180, false);
+        check(!c.kept.cur_has_mark(180), "bco_no_split_mark fresh-t1: before(180, false) saves no mark");
+        c.e.eval(t1.data() + 180, t1_n - 1 - 180);
+        c.kept.read(t1.data() + 180, t1_n - 1 - 180);
+        c.kept.before(t1_n - 1, true);
+        c.e.eval(t1.data() + (t1_n - 1), 1);
+        c.kept.read(t1.data() + (t1_n - 1), 1);
+        c.kept.prompt_was(t1_n);
+        check(c.e.holds(t1), "bco_no_split_mark fresh-t1: engine state bit-exact");
+        check(c.kept.cur_known_turn() == 180 && !c.kept.cur_has_mark(180) && c.kept.cur_last_turn() == -1 &&
+                  c.kept.cur_has_mark(t1_n - 1),
+              "bco_no_split_mark fresh-t1: known_turn advanced from -1 to 180 without mid-read mark");
+    }
+
+    // 2c. Opt-in ON preserves prefix_, fork_, extra_marks_, and turn_ <= len(cur()).
+    {
+        Chat c(make_opts(/*with_auto_prefix=*/true));
+        std::vector<int32_t> prime = shared + text(9102, 1);
+        check(c.ask(prime, 0, /*turn=*/32650) == 0, "bco_no_split_mark preserve: prime reads from 0");
+
+        // Build a sibling sharing 40 tokens past checkpoint 32700 so resume() arms fork_ = 32740.
+        const std::vector<int32_t> ext40 = text(9110, 40);
+        std::vector<int32_t> sibling = shared + ext40 + text(9111, 200);
+        check(c.ask(sibling, 0, /*turn=*/32650) == 32700, "bco_no_split_mark preserve: sibling resumes at 32700");
+
+        std::vector<int32_t> r0 = shared + ext40 + text(9112, 80);   // 32,820 tokens -> lead_unread=119
+        const int64_t r0_n = (int64_t) r0.size();
+        const int64_t res = c.kept.resume(r0);
+        check(res == 32700, "bco_no_split_mark preserve: r0 resumes at 32700");
+        check(c.kept.armed_fork_pos() == 32740, "bco_no_split_mark preserve: fork_ armed at 32740");
+        check(c.kept.armed_tail_mark_pos() == 32768, "bco_no_split_mark preserve: tail_mark_ armed at 32768");
+
+        const int64_t lead_unread = r0_n - 1 - res;
+        c.kept.turn_at(32790);
+        c.kept.prefix_at(32750);
+        c.kept.extra_marks({32760});
+        c.kept.suppress_bco_split_marks();
+
+        check(c.kept.armed_tail_mark_pos() == -1, "bco_no_split_mark preserve: tail_mark_ suppressed");
+        check(c.kept.armed_turn_pos() == -1, "bco_no_split_mark preserve: mid-suffix turn_ suppressed");
+        check(c.kept.cur_expected_turn() == 32790, "bco_no_split_mark preserve: expected_turn preserved");
+        check(c.kept.armed_fork_pos() == 32740, "bco_no_split_mark preserve: fork_ preserved");
+        check(c.kept.until_checkpoint(res, lead_unread) == 40,
+              "bco_no_split_mark preserve: until_checkpoint stops at preserved fork_ (32740)");
+        std::vector<std::pair<int64_t, uint8_t*>> due;
+        c.kept.inside(res, lead_unread, due);
+        check(due.size() == 3 && due[0].first == 40 && due[1].first == 50 && due[2].first == 60,
+              "bco_no_split_mark preserve: inside() keeps fork_(32740), prefix_(32750), extra_(32760) only");
+
+        // Re-arming via subsequent turn_at() clears suppress_turn_ and restores armed_turn_pos()/until_checkpoint().
+        c.kept.turn_at(32730);
+        check(c.kept.armed_turn_pos() == 32730 && c.kept.cur_expected_turn() == 32730,
+              "bco_no_split_mark re-arm: subsequent turn_at() clears suppress_turn_");
+        check(c.kept.until_checkpoint(res, lead_unread) == 30,
+              "bco_no_split_mark re-arm: until_checkpoint splits at re-armed turn_ (32730)");
+        c.kept.inside(res, lead_unread, due);
+        check(due.size() == 4 && due[0].first == 30 && due[1].first == 40 && due[2].first == 50 && due[3].first == 60,
+              "bco_no_split_mark re-arm: inside() includes re-armed turn_ alongside preserved marks");
+
+        // When turn_ <= len(cur()), suppress_bco_split_marks() must NOT suppress turn_.
+        c.kept.turn_at(32650);
+        c.kept.suppress_bco_split_marks();
+        check(c.kept.armed_turn_pos() == 32650,
+              "bco_no_split_mark preserve: turn_ <= len(cur()) is not suppressed");
+        check(c.kept.cur_expected_turn() == 32650 && c.kept.cur_known_turn() == 32650 &&
+                  c.kept.cur_last_turn() == 32650,
+              "bco_no_split_mark preserve: turn metadata <= len(cur()) preserved");
+    }
+
+    // 2d. turn_at == n - 1: before(n - 1, true) saves end-of-prompt mark AND updates last_turn & known_turn.
+    {
+        Chat c(make_opts());
+        std::vector<int32_t> prime = shared;
+        check(c.ask(prime, 0, /*turn=*/32650) == 0, "bco_no_split_mark turn-at-end: prime reads from 0");
+        std::vector<int32_t> r0 = prime + text(9141, 120);   // 32,820 tokens -> n-1=32,819
+        const int64_t r0_n = (int64_t) r0.size();
+        const int64_t res = c.kept.resume(r0);
+        check(res == 32700, "bco_no_split_mark turn-at-end: resumes at 32700");
+        const int64_t lead_unread = r0_n - 1 - res;
+        c.kept.turn_at(r0_n - 1);
+        c.kept.suppress_bco_split_marks();
+        std::vector<std::pair<int64_t, uint8_t*>> due;
+        c.kept.inside(res, lead_unread, due);
+        check(due.empty() && c.kept.until_checkpoint(res, lead_unread) == lead_unread,
+              "bco_no_split_mark turn-at-end: no mid-read split");
+
+        c.e.eval(r0.data() + res, lead_unread);
+        c.kept.read(r0.data() + res, lead_unread);
+        c.kept.before(r0_n - 1, true);
+        check(c.kept.cur_has_mark(r0_n - 1) && c.kept.cur_last_turn() == r0_n - 1,
+              "bco_no_split_mark turn-at-end: before(n-1, true) saves mark and updates cur().last_turn");
+        c.e.eval(r0.data() + (r0_n - 1), 1);
+        c.kept.read(r0.data() + (r0_n - 1), 1);
+        c.kept.prompt_was(r0_n);
+        check(c.e.holds(r0) && c.kept.cur_known_turn() == r0_n - 1 && c.kept.cur_last_turn() == r0_n - 1,
+              "bco_no_split_mark turn-at-end: known_turn and last_turn both equal n-1");
+    }
+
+    // 2e. Coinciding turn_at == prefix_ (via inside()/read()) and turn_at == extra_marks_ (via before()):
+    //     preserved mark is still taken AND updates both last_turn and known_turn.
+    {
+        Chat c(make_opts(/*with_auto_prefix=*/true));
+        std::vector<int32_t> prime = shared;
+        check(c.ask(prime, 0, /*turn=*/32650) == 0, "bco_no_split_mark coincide-prefix: prime reads from 0");
+        std::vector<int32_t> r0 = prime + text(9142, 120);
+        const int64_t r0_n = (int64_t) r0.size();
+        const int64_t res = c.kept.resume(r0);
+        const int64_t lead_unread = r0_n - 1 - res;
+        c.kept.turn_at(32750);
+        c.kept.prefix_at(32750);
+        c.kept.suppress_bco_split_marks();
+        std::vector<std::pair<int64_t, uint8_t*>> due;
+        c.kept.inside(res, lead_unread, due);
+        check(due.size() == 1 && due[0].first == 50,
+              "bco_no_split_mark coincide-prefix: inside() keeps preserved prefix_ mark at 32750");
+        int64_t done = 0;
+        for (const auto& d : due) {
+            c.e.eval(r0.data() + res + done, d.first - done);
+            done = d.first;
+            if (d.second) c.e.save_state(d.second);
+        }
+        c.e.eval(r0.data() + res + done, lead_unread - done);
+        c.kept.read(r0.data() + res, lead_unread);
+        check(c.kept.cur_has_mark(32750) && c.kept.cur_last_turn() == 32750 && c.kept.cur_known_turn() == 32750,
+              "bco_no_split_mark coincide-prefix: preserved prefix_ mark updates last_turn and known_turn");
+
+        Chat c2(make_opts());
+        std::vector<int32_t> prime2 = shared;
+        check(c2.ask(prime2, 0, /*turn=*/32650) == 0, "bco_no_split_mark coincide-extra: prime reads from 0");
+        std::vector<int32_t> r1 = prime2 + text(9143, 120);
+        const int64_t r1_n = (int64_t) r1.size();
+        const int64_t res1 = c2.kept.resume(r1);
+        const int64_t unread1 = r1_n - 1 - res1;
+        c2.kept.turn_at(32760);
+        c2.kept.extra_marks({32760});
+        c2.kept.suppress_bco_split_marks();
+        check(c2.kept.until_checkpoint(res1, unread1) == 60,
+              "bco_no_split_mark coincide-extra: until_checkpoint stops at preserved extra_marks_ (32760)");
+        c2.e.eval(r1.data() + res1, 60);
+        c2.kept.read(r1.data() + res1, 60);
+        c2.kept.before(32760, false);
+        check(c2.kept.cur_has_mark(32760) && c2.kept.cur_last_turn() == 32760 && c2.kept.cur_known_turn() == 32760,
+              "bco_no_split_mark coincide-extra: before() takes extra_marks_ and updates last_turn and known_turn");
+    }
+
+    // 2f. Mid-prefill rewind() marks cur() incomplete and clears suppress_turn_/suppress_every_.
+    {
+        Chat c(make_opts());
+        std::vector<int32_t> prime = shared + text(9102, 1);
+        check(c.ask(prime, 0, /*turn=*/32650) == 0, "bco_no_split_mark rewind: prime reads from 0");
+        std::vector<int32_t> r0 = shared + text(9144, 120);
+        const int64_t r0_n = (int64_t) r0.size();
+        const int64_t res = c.kept.resume(r0);
+        const int64_t lead_unread = r0_n - 1 - res;
+        c.kept.turn_at(32790);
+        c.kept.suppress_bco_split_marks();
+        check(c.kept.armed_turn_pos() == -1, "bco_no_split_mark rewind: suppressed before rewind");
+
+        c.e.eval(r0.data() + res, 50);
+        const int64_t back = c.kept.rewind();
+        check(back == 32700 && c.kept.cur_is_incomplete(),
+              "bco_no_split_mark rewind: rewind() returns to 32700 and marks slot incomplete");
+        check(c.kept.armed_turn_pos() == 32790 && c.kept.until_checkpoint(back, lead_unread) == 68,
+              "bco_no_split_mark rewind: rewind() clears suppress_turn_ and suppress_every_");
+        check(c.kept.resume(r0) == 32700 && !c.kept.cur_is_incomplete(),
+              "bco_no_split_mark rewind: subsequent resume() clears incomplete state");
+        c.kept.turn_at(32790);
+        check(c.kept.armed_turn_pos() == 32790 && c.kept.until_checkpoint(32700, lead_unread) == 68,
+              "bco_no_split_mark rewind: next turn_at() after resume() works without stale suppression");
+
+        // Exact-hit ephemeral resume() preserves suppress_turn_ alongside prev_turn.
+        c.kept.suppress_bco_split_marks();
+        check(c.kept.armed_turn_pos() == -1, "bco_no_split_mark ephemeral: suppressed before exact-hit probe");
+        std::vector<int32_t> cur_seq = c.kept.seq();
+        check(c.kept.resume(cur_seq, /*allow_exact=*/true, /*ephemeral=*/true) == (int64_t) cur_seq.size(),
+              "bco_no_split_mark ephemeral: exact-hit ephemeral resume succeeds");
+        check(c.kept.armed_turn_pos() == -1,
+              "bco_no_split_mark ephemeral: exact-hit ephemeral resume restored suppress_turn_");
+    }
+
+    // 2g. adopt() and same_session_older_than() superseding invariants after suppress_bco_split_marks().
+    {
+        // (i) adopt() inherits known_turn (32790) and sets adopted_tail=true (32819 - 32790 = 29 <= 64).
+        Chat c(make_opts());
+        std::vector<int32_t> prime = shared;
+        check(c.ask(prime, 0, /*turn=*/32650) == 0, "bco_no_split_mark adopt: prime reads from 0");
+        std::vector<int32_t> r0 = prime + text(9145, 120);
+        const int64_t r0_n = (int64_t) r0.size();
+        const int64_t res = c.kept.resume(r0);
+        const int64_t lead_unread = r0_n - 1 - res;
+        c.kept.turn_at(32790);
+        c.kept.suppress_bco_split_marks();
+        c.e.eval(r0.data() + res, lead_unread);
+        c.kept.read(r0.data() + res, lead_unread);
+        c.kept.before(r0_n - 1, true);
+        c.e.eval(r0.data() + (r0_n - 1), 1);
+        c.kept.read(r0.data() + (r0_n - 1), 1);
+        c.kept.prompt_was(r0_n);
+        const uint64_t lin = c.kept.current_lineage();
+        check(c.kept.cur_known_turn() == 32790 && !c.kept.cur_has_mark(32790),
+              "bco_no_split_mark adopt: Turn 2 recorded known_turn==32790 without mid-suffix mark");
+
+        // Park Turn 2 by switching to an unrelated conversation, then promote a batch-grown copy via adopt().
+        std::vector<int32_t> other = text(9146, 2000);
+        check(c.ask(other, 0) == 0, "bco_no_split_mark adopt: unrelated request parks Turn 2");
+        std::vector<int32_t> grown = r0 + text(9147, 200);
+        c.e.reset();
+        c.e.eval(grown.data(), (int64_t) grown.size());
+        c.kept.adopt(grown, /*origin_lineage=*/lin, /*origin_prompt=*/r0_n);
+        check(c.kept.cur_known_turn() == 32790 && c.kept.cur_adopted_tail() && c.kept.cur_expected_turn() == 32790,
+              "bco_no_split_mark adopt: adopt() inherits known_turn==32790 and sets adopted_tail=true");
+
+        // (ii) Thinking-stripped Turn 2 with suppress_bco_split_marks() supersedes parked Turn 1 under
+        //      park_slots pressure instead of evicting older unrelated conversation B.
+        CacheOptions so = options(64, /*park_slots=*/2);
+        so.radix_prefix = false;
+        so.checkpoints = 24;
+        so.every = 2048;
+        Chat cs(so);
+        std::vector<int32_t> conv_b = text(9152, 25000);
+        check(cs.ask(conv_b, 0) == 0, "bco_no_split_mark supersede: conv B reads from 0");
+
+        const std::vector<int32_t> base = text(9150, 25000);
+        const std::vector<int32_t> hdr_assist = {99001, 99002, 99003, 99004};
+        std::vector<int32_t> a1 = base + hdr_assist + text(9151, 20);   // 25,024 tokens, last_turn=25,000
+        check(cs.ask(a1, 0, /*turn=*/25000) == 0, "bco_no_split_mark supersede: A1 parks B");
+        check(cs.kept.parked() == 1, "bco_no_split_mark supersede: B parked");
+
+        // Thinking-stripped Turn 2 diverges right after hdr_assist, branches at 25,000 (parking A1),
+        // and runs with suppress_bco_split_marks() + turn_at=25,060.
+        std::vector<int32_t> a2 = base + hdr_assist + text(9153, 80);   // 25,084 tokens -> n-1=25,083
+        const int64_t a2_n = (int64_t) a2.size();
+        const int64_t res_a2 = cs.kept.resume(a2);
+        check(res_a2 == 25000 && cs.kept.parked() == 2,
+              "bco_no_split_mark supersede: A2 branched at A1.last_turn=25000 with B & A1 parked");
+        const int64_t a2_unread = a2_n - 1 - res_a2;
+        cs.kept.turn_at(25060);
+        cs.kept.suppress_bco_split_marks();
+        cs.e.eval(a2.data() + res_a2, a2_unread);
+        cs.kept.read(a2.data() + res_a2, a2_unread);
+        cs.kept.before(a2_n - 1, true);
+        cs.e.eval(a2.data() + (a2_n - 1), 1);
+        cs.kept.read(a2.data() + (a2_n - 1), 1);
+        cs.kept.prompt_was(a2_n);
+        check(cs.e.holds(a2) && cs.kept.cur_known_turn() == 25060 && !cs.kept.cur_has_mark(25060),
+              "bco_no_split_mark supersede: A2 completed with known_turn==25060 and no mark at 25060");
+
+        // Parking A2 into park_slots=2 must evict superseded A1 (Tier 1), NOT older unrelated conv B!
+        cs.kept.leave();
+        std::vector<int32_t> b_probe(conv_b.begin(), conv_b.end() - 1);
+        b_probe = b_probe + text(9154, 5);
+        std::vector<int32_t> a2_probe(a2.begin(), a2.end() - 1);
+        a2_probe = a2_probe + text(9155, 5);
+        std::vector<int32_t> a1_probe(a1.begin(), a1.end() - 1);
+        a1_probe = a1_probe + text(9156, 5);
+        check(cs.kept.max_reach(b_probe) == (int64_t) conv_b.size() - 1,
+              "bco_no_split_mark supersede: older unrelated conv B survived parking A2");
+        check(cs.kept.max_reach(a2_probe) == a2_n - 1,
+              "bco_no_split_mark supersede: A2 parked intact");
+        check(cs.kept.max_reach(a1_probe) == 25000,
+              "bco_no_split_mark supersede: superseded Turn 1 (A1) evicted instead of B");
+    }
+
+    // 3. Opt-in ON with lead_unread > max_rows does NOT suppress tail_mark_, every, or turn_.
+    {
+        Chat c(make_opts());
+        std::vector<int32_t> prime = shared + text(9102, 1);
+        check(c.ask(prime, 0, /*turn=*/32650) == 0, "bco_no_split_mark long-lead: prime reads from 0");
+
+        std::vector<int32_t> r_long = shared + text(9120, 401);   // 33,101 tokens -> lead_unread=400 > 256
+        const int64_t r_n = (int64_t) r_long.size();
+        const int64_t res = c.kept.resume(r_long);
+        check(res == 32700, "bco_no_split_mark long-lead: resumes at 32700");
+        const int64_t lead_unread = r_n - 1 - res;
+        check(lead_unread == 400, "bco_no_split_mark long-lead: lead_unread == 400");
+
+        c.kept.turn_at(33070);
+        const bool suppress = strata::poly::bco_should_suppress_split_marks(true, true, lead_unread, kMaxRows);
+        check(!suppress, "bco_no_split_mark long-lead: policy refuses suppression when lead_unread > max_rows");
+        if (suppress) c.kept.suppress_bco_split_marks();
+
+        check(c.kept.armed_tail_mark_pos() == 33024,
+              "bco_no_split_mark long-lead: tail_mark_ stays armed at 33024");
+        check(c.kept.armed_turn_pos() == 33070,
+              "bco_no_split_mark long-lead: turn_ stays armed at 33070");
+        check(c.kept.until_checkpoint(res, lead_unread) == 68,
+              "bco_no_split_mark long-lead: until_checkpoint still splits at every=32768");
+        std::vector<std::pair<int64_t, uint8_t*>> due;
+        c.kept.inside(res, lead_unread, due);
+        check(due.size() == 3 && due[0].first == 68 && due[1].first == 324 && due[2].first == 370,
+              "bco_no_split_mark long-lead: inside() keeps every(32768), tail_mark_(33024), and turn_(33070)");
+    }
+}
+
 int main() {
     spill();
     spill_read_pin_releases_heap();
@@ -21298,6 +21800,7 @@ int main() {
     }
     drop_of_tight_tail_pair_cases();
     proactive_turn_precommit_cases();
+    bco_no_split_mark_cases();
     std::printf("conversations_test: %d checks passed\n", checks);
     return 0;
 }

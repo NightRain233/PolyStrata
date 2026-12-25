@@ -302,6 +302,14 @@ struct CacheOptions {
     bool read_disk_env = true;                         ///< read STRATA_POLY_CONV_DISK_* env vars when disk_dir empty
 };
 
+/// Opt-in BCO pack-merge policy: suppress mid-read split marks (tail_mark_, periodic every, and mid-suffix
+/// turn_) during a coalesced BCO co-read when the lead sequence's own unread suffix fits within one max_rows()
+/// prefill pack, regardless of total follower token count.
+inline bool bco_should_suppress_split_marks(bool opt_in, bool has_co_read, int64_t lead_unread,
+                                            int64_t max_rows) noexcept {
+    return opt_in && has_co_read && max_rows > 0 && lead_unread >= 0 && lead_unread <= max_rows;
+}
+
 template<class E>
 class Conversations {
 public:
@@ -426,6 +434,7 @@ public:
         const uint64_t prev_clock = clock_;
         const bool prev_cur_fresh = cur_fresh_;
         const int64_t prev_turn = turn_;
+        const bool prev_suppress_turn = suppress_turn_;
         const int64_t prev_prefix = prefix_;
         const int64_t prev_fork = fork_;
         const int64_t prev_reused_branch = reused_branch_;
@@ -440,6 +449,7 @@ public:
             clock_ = prev_clock;
             cur_fresh_ = prev_cur_fresh;
             turn_ = prev_turn;
+            suppress_turn_ = prev_suppress_turn;
             prefix_ = prev_prefix;
             fork_ = prev_fork;
             reused_branch_ = prev_reused_branch;
@@ -850,6 +860,7 @@ public:
                     clock_ = prev_clock;
                     cur_fresh_ = false;
                     turn_ = prev_turn;
+                    suppress_turn_ = prev_suppress_turn;
                     prefix_ = prev_prefix;
                     fork_ = prev_fork;
                     reused_branch_ = prev_reused_branch;
@@ -977,6 +988,7 @@ public:
     void turn_at(int64_t at) {
         std::lock_guard<std::recursive_mutex> lk(m_);
         turn_ = at;
+        suppress_turn_ = false;
         cur().expected_turn = at > 0 ? at : -1;
         if (at > len(cur())) {
             cur().adopted_tail = false;
@@ -1041,6 +1053,48 @@ public:
         return tail_mark_;
     }
 
+    /// Diagnostic/test helper: the currently armed turn checkpoint position (-1 when none).
+    int64_t armed_turn_pos() const {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        return suppress_turn_ ? -1 : turn_;
+    }
+
+    /// Diagnostic/test helper: the current slot's caller-announced expected_turn (-1 when none).
+    int64_t cur_expected_turn() const {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        return cur().expected_turn;
+    }
+
+    /// Diagnostic/test helper: the current slot's known_turn (-1 when none).
+    int64_t cur_known_turn() const {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        return cur().known_turn;
+    }
+
+    /// Diagnostic/test helper: the current slot's last_turn (-1 when none).
+    int64_t cur_last_turn() const {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        return cur().last_turn;
+    }
+
+    /// Diagnostic/test helper: true when the current slot holds a checkpoint at `pos`.
+    bool cur_has_mark(int64_t pos) const {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        return has_mark(cur(), pos);
+    }
+
+    /// Diagnostic/test helper: true when the current slot is incomplete/cancelled.
+    bool cur_is_incomplete() const {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        return slot_is_incomplete(cur());
+    }
+
+    /// Diagnostic/test helper: true when the current slot inherited a near-tip adopted_tail flag.
+    bool cur_adopted_tail() const {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        return cur().adopted_tail;
+    }
+
     /// Suppress mid-read tail & periodic checkpoints for the current request (e.g. a single-pack BCO co-read
     /// where splitting at `tail_mark_` or `every` would force 2 passes over MoE weights). Normal end-of-prompt
     /// checkpointing and explicit turn/prefix/fork/extra marks remain intact, and the next resume() re-enables them.
@@ -1051,12 +1105,28 @@ public:
         suppress_every_ = true;
     }
 
+    /// Suppress mid-read split marks for a coalesced BCO lead sequence whose unread suffix fits within one
+    /// prefill pack: clears `tail_mark_`, `tail_every_`, periodic `every`, and suppresses mid-suffix `turn_`
+    /// (`> len(cur())`) via `suppress_turn_` so `inside()`/`until_checkpoint()`/`before()` do not split the lead
+    /// read into a solo pack before merging with BCO followers. Keeps `turn_` intact so `read()`, `before()`,
+    /// and `after_prompt()` continue to maintain `cur().known_turn` and `cur().last_turn` when `turn_` is passed
+    /// or coincides with a preserved (`prefix_`/`fork_`/`extra_marks_`) or end-of-prompt mark. Also preserves
+    /// `cur().expected_turn`, `prefix_`, `fork_`, `extra_marks_`, and end-of-prompt checkpointing; the next
+    /// `resume()`, `rewind()`, or `turn_at()` clears `suppress_turn_` and re-enables all marks.
+    void suppress_bco_split_marks() {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        tail_mark_ = -1;
+        tail_every_ = -1;
+        suppress_every_ = true;
+        if (turn_ > len(cur())) suppress_turn_ = true;
+    }
+
     /// Of `want` tokens from position `at`, how many to read before the next checkpoint is due.
     int64_t until_checkpoint(int64_t at, int64_t want) const {
         std::lock_guard<std::recursive_mutex> lk(m_);
         if (o_.checkpoints < 1) return want;
         if (o_.every > 0 && !suppress_every_) want = std::min(want, (at / o_.every + 1) * o_.every - at);
-        if (turn_ > at) want = std::min(want, turn_ - at);
+        if (turn_ > at && !suppress_turn_) want = std::min(want, turn_ - at);
         if (prefix_ > at) want = std::min(want, prefix_ - at);
         if (fork_ > at) want = std::min(want, fork_ - at);
         if (tail_mark_ > at) want = std::min(want, tail_mark_ - at);
@@ -1119,7 +1189,8 @@ public:
         std::lock_guard<std::recursive_mutex> lk(m_);
         if (o_.checkpoints < 1 || at < 1) return;
         const bool is_extra = is_extra_mark(at);
-        if (!last && at != turn_ && at != prefix_ && at != fork_ && at != tail_mark_ && !is_extra &&
+        const bool turn_due = (at == turn_ && !suppress_turn_);
+        if (!last && !turn_due && at != prefix_ && at != fork_ && at != tail_mark_ && !is_extra &&
             (o_.every < 1 || suppress_every_ || at % o_.every != 0))
             return;
         if (const BlobPtr b = mark(at, is_extra)) e_.save_state(b->data());
@@ -1149,7 +1220,7 @@ public:
             if (pos > at && pos < at + n && !std::binary_search(due.begin(), due.end(), pos))
                 due.insert(std::upper_bound(due.begin(), due.end(), pos), pos);
         };
-        add_due(turn_);
+        if (!suppress_turn_) add_due(turn_);
         add_due(prefix_);
         add_due(fork_);
         add_due(tail_mark_);
@@ -4893,6 +4964,7 @@ private:
         tail_mark_ = -1;
         tail_every_ = -1;
         suppress_every_ = false;
+        suppress_turn_ = false;
         extra_marks_.clear();
     }
 
@@ -8887,6 +8959,7 @@ private:
     int64_t tail_mark_ = -1;        // fine-grained Radix tail checkpoint (< prompt_end - 1) armed by resume(); -1: none
     int64_t tail_every_ = -1;       // nearest every-aligned checkpoint (< prompt_end - 1) protected with tail_mark_; -1: none
     bool suppress_every_ = false;   // single-pack BCO co-read: suppress periodic every/tail splits for this request only
+    bool suppress_turn_ = false;    // opt-in BCO pack-merge: suppress mid-suffix turn_ split/checkpoint for this request only
     std::vector<int64_t> extra_marks_;  // explicit client breakpoints from extra_marks(); empty when none
     BlobPtr resumed_logits_;            // cached FP32 logits from exact-match resume(..., allow_exact_logits=true)
     ResumeTrace last_trace_{};
