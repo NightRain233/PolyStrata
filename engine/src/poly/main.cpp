@@ -4657,6 +4657,7 @@ int serve(Session& ss) {
     }();
 #endif
     const bool bco_warm_resume_en = env_flag_truthy("STRATA_POLY_BCO_WARM_RESUME");
+    const bool bco_prefix_restore_en = env_flag_truthy("STRATA_POLY_BCO_PREFIX_RESTORE");
     const int batch_cost_max_rows =
         std::min(engine.metal_step_r256_enabled() ? 256 : 64, std::max(1, engine.step_windows_max_rows()));
     strata::poly::ConcaveStepCostModel batch_cost_model(
@@ -8914,7 +8915,8 @@ int serve(Session& ss) {
         try {
             if (ahead) {
                 emitted_any = true;
-                const bool use_co_reused = bco_warm_resume_en ? (ahead_co_reused >= 0) : (ahead_co_reused > 0);
+                const bool use_co_reused =
+                    (bco_warm_resume_en || bco_prefix_restore_en) ? (ahead_co_reused >= 0) : (ahead_co_reused > 0);
                 r.resume = use_co_reused ? ahead_co_reused : n;
                 r.read = use_co_reused ? std::max<int64_t>(0, n - ahead_co_reused) : 0;
                 if (use_co_reused) {
@@ -9001,6 +9003,7 @@ int serve(Session& ss) {
                                 bool fork = false;
                                 bool exact = false;
                                 bool warm_resume = false;
+                                bool prefix_restore = false;
                                 int64_t start_pos = 0;
                                 int64_t len = 0;
                                 int64_t reused = 0;
@@ -9067,8 +9070,8 @@ int serve(Session& ss) {
                                     slots[(size_t) c.slot] = Slot{};
                                     slots[(size_t) c.slot].seq = acquired.gpu_seq;
                                     co_rows += actual_suffix_n;
-                                    planned.push_back({&c, acquired.gpu_seq, false, false, true, acquired.reused,
-                                                       actual_suffix_n, acquired.reused});
+                                    planned.push_back({&c, acquired.gpu_seq, false, false, true, false,
+                                                       acquired.reused, actual_suffix_n, acquired.reused});
                                 }
                             }
                             for (const CoReq& c : co_set) {
@@ -9080,20 +9083,84 @@ int serve(Session& ss) {
                                 if (c.ids == ids) {
                                     const int dst_seq = alloc_bco_seq(c);
                                     if (dst_seq < 0) continue;
-                                    planned.push_back({&c, dst_seq, false, true, false, lead_resumed, 0, lead_resumed});
+                                    planned.push_back(
+                                        {&c, dst_seq, false, true, false, false, lead_resumed, 0, lead_resumed});
                                     continue;
                                 }
                                 int64_t lcp = 0;
                                 const int64_t lim = std::min<int64_t>(lead_resumed, (int64_t) c.ids.size());
                                 while (lcp < lim && ids[(size_t) lcp] == c.ids[(size_t) lcp]) ++lcp;
-                                if (lead_resumed > 0 && lcp == lead_resumed && (int64_t) c.ids.size() >= lead_resumed + 1) {
+                                const bool can_fork = (lead_resumed > 0 && lcp == lead_resumed &&
+                                                       (int64_t) c.ids.size() >= lead_resumed + 1);
+                                if (bco_prefix_restore_en && c.ids.size() >= 2) {
+                                    const auto pfx = ss.kept.peek_prefix_for_bco(c.ids);
+                                    if (pfx.reused > 0 && (!can_fork || pfx.reused > lead_resumed)) {
+                                        const int64_t suffix_n = (int64_t) c.ids.size() - pfx.reused - 1;
+                                        if (suffix_n >= 0 && co_rows + suffix_n <= engine.max_read()) {
+                                            const int dst_seq = alloc_bco_seq(c);
+                                            if (dst_seq < 0) continue;
+                                            const auto rollback_prefix_dst = [&]() {
+                                                if (ss.kept.multi_gpu_enabled()) {
+                                                    end_slot((size_t) c.slot);
+                                                    co_exclude.erase(
+                                                        std::remove(co_exclude.begin(), co_exclude.end(), dst_seq),
+                                                        co_exclude.end());
+                                                } else {
+                                                    slots[(size_t) c.slot] = Slot{};
+                                                    try {
+                                                        engine.bind(dst_seq);
+                                                        engine.reset();
+                                                        engine.images(nullptr, 0);
+                                                    } catch (const std::exception& re) {
+                                                        if (is_fatal_gpu_exception(re)) exit_poly_fatal_gpu(re.what());
+                                                        std::fprintf(
+                                                            stderr,
+                                                            "strata-poly: batch co-read prefix rollback: %s\n",
+                                                            re.what());
+                                                    }
+                                                    bind_cur();
+                                                }
+                                            };
+                                            int64_t restored = 0;
+                                            bool skipped_recoverable = false;
+                                            try {
+                                                restored = ss.kept.restore_prefix_for_bco(dst_seq, c.ids);
+                                            } catch (const std::exception& e) {
+                                                if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
+                                                if (dynamic_cast<const strata::poly::KvFull*>(&e) != nullptr) {
+                                                    std::fprintf(
+                                                        stderr,
+                                                        "strata-poly: batch co-read prefix restore: %s; slot %d skipped\n",
+                                                        e.what(), c.slot);
+                                                    rollback_prefix_dst();
+                                                    skipped_recoverable = true;
+                                                } else {
+                                                    rollback_prefix_dst();
+                                                    throw;
+                                                }
+                                            }
+                                            if (skipped_recoverable) continue;
+                                            const int64_t actual_suffix_n = (int64_t) c.ids.size() - restored - 1;
+                                            if (restored > 0 && (!can_fork || restored > lead_resumed) &&
+                                                actual_suffix_n >= 0 &&
+                                                co_rows + actual_suffix_n <= engine.max_read()) {
+                                                co_rows += actual_suffix_n;
+                                                planned.push_back({&c, dst_seq, false, false, false, true, restored,
+                                                                   actual_suffix_n, restored});
+                                                continue;
+                                            }
+                                            rollback_prefix_dst();
+                                        }
+                                    }
+                                }
+                                if (can_fork) {
                                     const int64_t suffix_n = (int64_t) c.ids.size() - lead_resumed - 1;
                                     if (co_rows + suffix_n > engine.max_read()) continue;
                                     const int dst_seq = alloc_bco_seq(c);
                                     if (dst_seq < 0) continue;
                                     co_rows += suffix_n;
-                                    planned.push_back(
-                                        {&c, dst_seq, true, false, false, lead_resumed, suffix_n, lead_resumed});
+                                    planned.push_back({&c, dst_seq, true, false, false, false, lead_resumed, suffix_n,
+                                                       lead_resumed});
                                     fork_dsts.push_back(dst_seq);
                                     fork_slots.push_back(c.slot);
                                 } else {
@@ -9102,7 +9169,7 @@ int serve(Session& ss) {
                                     const int dst_seq = alloc_bco_seq(c);
                                     if (dst_seq < 0) continue;
                                     co_rows += full_n;
-                                    planned.push_back({&c, dst_seq, false, false, false, 0, full_n, 0});
+                                    planned.push_back({&c, dst_seq, false, false, false, false, 0, full_n, 0});
                                 }
                             }
                             if (!fork_dsts.empty()) {
@@ -9113,6 +9180,7 @@ int serve(Session& ss) {
                                     engine.bind(dst);
                                     engine.images(nullptr, 0);
                                 }
+                                if (bco_prefix_restore_en) bind_cur();
                                 const Clock::time_point cst0 = ss.trace_events ? Clock::now() : Clock::time_point{};
                                 engine.copy_seq_many(lead_seq, fork_dsts);
                                 if (ss.trace_events) req_copy_seq_ms += ms_since(cst0);
@@ -9120,7 +9188,7 @@ int serve(Session& ss) {
                             for (const PlannedCo& pc : planned) {
                                 const CoReq& c = *pc.req;
                                 if (!ss.kept.multi_gpu_enabled()) slots[(size_t) c.slot] = Slot{};
-                                if (pc.warm_resume) {
+                                if (pc.warm_resume || pc.prefix_restore) {
                                     engine.bind(pc.dst_seq);
                                     engine.images(nullptr, 0);
                                 } else if (!pc.fork && !pc.exact) {
