@@ -19136,8 +19136,12 @@ void Engine::load(const Options& o) {
                 ? (pw_env_set ? parse_metal_partial_auto_window_env(raw_pw)
                               : metal_detail::metal_tier_defaults_now().partial_auto_window)
                 : 0;
+            const auto& topo = metal_detail::hw_topo();
             const int resolved_cap = resolve_metal_partial_auto_window_cap(
-                partial_cap_req, metal_detail::hw_topo().is_apple10, /*partial_cache=*/true);
+                partial_cap_req,
+                topo.is_apple10 && !(metal_detail::metal_autotune_enabled() &&
+                                     metal_detail::is_apple10_m5_16g_tier(topo)),
+                /*partial_cache=*/true);
             const int next_w = metal_auto_window(opt_.window, has_recurrent, true, auto_window, resolved_cap);
             const int wide_w = partial_window(opt_.window, next_w, snaps_spread(), opt_.partial_window, kSnapPlaces);
             if (wide_w != next_w) {
@@ -19152,7 +19156,7 @@ void Engine::load(const Options& o) {
                 if (partial_cap_req > resolved_cap) {
                     std::fprintf(stderr,
                                  "strata-poly: partial-cache Metal unified memory: auto --window %d "
-                                 "(STRATA_METAL_PARTIAL_AUTO_WINDOW=%d clamped to %d on Apple9 partial-cache; "
+                                 "(STRATA_METAL_PARTIAL_AUTO_WINDOW=%d clamped to %d on low-RAM Metal partial-cache; "
                                  "override with --window N or STRATA_AUTO_WINDOW=0)\n",
                                  opt_.window, partial_cap_req, resolved_cap);
                 } else {
@@ -20126,9 +20130,13 @@ void Engine::alloc() {
         poly::warm_gr_mpp_i8_pipelines();
         poly::warm_moe_mpp_a10_pipelines();
     }
+    const auto& topo = metal_detail::hw_topo();
+    const uint64_t host_ram = metal_host_total_bytes();
     const size_t read_cap = compute_metal_read_bytes_cap(
-        std::getenv("STRATA_METAL_MAX_READ_MIB"), metal_host_total_bytes(), kReadBytes,
-        metal_detail::hw_topo().is_apple10);
+        std::getenv("STRATA_METAL_MAX_READ_MIB"), host_ram, kReadBytes,
+        topo.is_apple10 &&
+            !(metal_detail::metal_autotune_enabled() &&
+              metal_detail::is_apple10_m5_16g_tier(topo, host_ram)));
 #else
     const size_t read_cap = kReadBytes;
 #endif
@@ -33094,7 +33102,9 @@ void Engine::moe_rows_agg(Layer& L, int il, int n, int next_moe_il, int mid_toke
     const char* sh_env = std::getenv("STRATA_POLY_SME_SHARE");
     const char* mr_env = std::getenv("STRATA_POLY_SME_MIN_ROWS");
     const metal_detail::MetalHwTopo& hw = metal_detail::hw_topo();
-    const bool small_non_a10_gpu = !hw.is_apple10 && hw.gpu_cores > 0 && hw.gpu_cores <= 16;
+    const bool small_gpu_skip_bandit =
+        (!hw.is_apple10 && hw.gpu_cores > 0 && hw.gpu_cores <= 16) ||
+        metal_detail::is_apple10_m5_16g_tier(hw);
     const SmePrefillEnv sme_env = read_sme_prefill_env();
     // Keep default --moe-agg GPU-only unless STRATA_METAL_SME_LONG=1 or explicit STRATA_POLY_SME_PREFILL is set.
     const bool sme_opt_in = (!sme_env.auto_mode || sme_env.long_prefill);
@@ -33127,8 +33137,9 @@ void Engine::moe_rows_agg(Layer& L, int il, int n, int next_moe_il, int mid_toke
             sme_cand_.push_back(e);
         }
         if (sme_auto_long_share) {
-            // Skip bandit sync stalls on small-core non-Apple10 GPUs; keep bandit for explicit SME_LONG on >16-core/Apple10 GPUs.
-            if (!small_non_a10_gpu && metal_detail::metal_autotune_enabled() && !sme_cand_.empty() &&
+            // Skip bandit sync stalls on small-core non-Apple10 GPUs and apple10-m5-16g (8c M5);
+            // keep bandit for explicit SME_LONG on >16-core / other Apple10 GPUs.
+            if (!small_gpu_skip_bandit && metal_detail::metal_autotune_enabled() && !sme_cand_.empty() &&
                 (int) (0.30f * (float) rg_all) > 0) {
                 const auto pick = sme_share_bandit_.pick();
                 sme_bandit_arm = pick.arm;

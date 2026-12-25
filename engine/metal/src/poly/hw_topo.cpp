@@ -336,6 +336,52 @@ MetalTierDefaults metal_tier_defaults(const MetalHwTopo& topo, bool autotune) no
         return d;
     }
 
+    if (is_apple10_m5_16g_tier(topo)) {
+        // Streaming / Zero-VRAM (Group A; excludes scratch-shrink-gated bell_card_rows /
+        // short_read_no_stage_max / scratch_sized_regrow because scratch shrink stays off on Apple10)
+        d.skip_unused_mmq = true;
+        d.qsa_topk_part_release = true;
+        d.qsa_topk_decode_par = true;
+        d.end_read_swap_reclaim = true;
+        d.kv_cold_io_threads = 24;
+        d.qsa_hk_qkv_overlap = true;
+        d.mmq_sized_alloc = true;
+        d.stream_warmup_rounds = 4;
+        d.partial_auto_window = 3;
+        d.step_bell = true;
+        d.radix_tail_mark = true;
+        d.df2_q4 = true;
+        d.df2_cb_q4 = true;
+
+        // Zero-VRAM Apple10 Prefill Suite (keep prefill_a10_moe_mode at legacy 2)
+        d.prefill_a10 = true;
+        d.gr_prefill_i8 = true;
+        d.gr_prefill_i8_v2 = true;
+        d.gdn_v2_fp16_out = true;
+        d.gdn_wy_v3 = true;
+        d.qsa_prefill_v3 = true;
+        d.qsa_prefill_v3_fast = true;
+        d.qsa_score_v3 = true;
+        d.qsa_score_v4 = true;
+        d.dense_i8_splitk_small_n = true;
+
+        // Zero-VRAM Apple10 Decode Winners (qsa_a10_fast paired with rows <= 16 guard in qwen4.cpp)
+        d.dense_a10 = true;
+        d.dense_a10_pad_arrive = true;
+        d.dense_a10_tn32_hoist = true;
+        d.dense_a10_no_sk2_mode = 2;
+        d.dense_a10_q6k_v2_mode = 1;
+        d.dense_a10_bf16 = true;
+        d.a10_small_n_mode = 3;
+        d.gdn_a10_mode = 2;
+        d.gdn_commit_v2 = true;
+        d.gdn_a10_pad_head_done = true;
+        d.qsa_a10_fast = true;
+        d.qsa_a10_fexp = true;
+        d.qsa_a10_merge_v2 = true;
+        return d;
+    }
+
     if (is_apple10_verified_tier(topo)) {
         // Zero-VRAM & Load
         d.skip_unused_mmq = true;
@@ -471,6 +517,7 @@ const char* metal_tier_profile_name(const MetalHwTopo& topo, bool autotune) noex
     if (!autotune) return "off";
     if (is_apple10_ultra_96g_tier(topo)) return "apple10-ultra-96g+";
     if (is_apple10_pro_64g_tier(topo)) return "apple10-64g+";
+    if (is_apple10_m5_16g_tier(topo)) return "apple10-m5-16g";
     if (is_apple9_m4_tier(topo)) return "apple9-m4-16g";
     if (is_apple9_m3_24g_tier(topo)) return "apple9-m3-24g";
     return "baseline";

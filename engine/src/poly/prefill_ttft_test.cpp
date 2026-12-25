@@ -5084,29 +5084,42 @@ void test_metal_temp_stage_reclaim_and_reseed() {
             a10_64g.gpu_gen = 17;
             a10_64g.gpu_cores = 20;
             a10_64g.host_ram_bytes = 64 * GiB;
+            md::MetalHwTopo m5_8c_16g{};
+            m5_8c_16g.is_apple10 = true;
+            m5_8c_16g.gpu_gen = 17;
+            m5_8c_16g.gpu_cores = 8;
+            m5_8c_16g.host_ram_bytes = 16 * GiB;
+            md::MetalHwTopo m5_10c_16g{};
+            m5_10c_16g.is_apple10 = true;
+            m5_10c_16g.gpu_gen = 17;
+            m5_10c_16g.gpu_cores = 10;
+            m5_10c_16g.host_ram_bytes = 16 * GiB;
 
             MetalEndReadTestEngine env_eng;
             env_eng.set_mmq_sized_alloc_env(-1);
-            for (const md::MetalHwTopo& t : {m4_16g, m3_pro_14c_24g, a10_64g}) {
+            for (const md::MetalHwTopo& t : {m4_16g, m3_pro_14c_24g, a10_64g, m5_10c_16g}) {
                 md::set_hw_topo_override_for_test(&t);
                 md::set_metal_autotune_override_for_test(1);
                 require(!env_eng.test_mmq_sized_alloc_enabled(),
-                        "8a: unset STRATA_METAL_MMQ_SIZED_ALLOC must stay strictly Default-OFF on non-M3-24g tiers");
+                        "8a: unset STRATA_METAL_MMQ_SIZED_ALLOC must stay strictly Default-OFF on non-graduated tiers");
                 md::set_metal_autotune_override_for_test(0);
                 require(!env_eng.test_mmq_sized_alloc_enabled(),
                         "8a: autotune=0 keeps STRATA_METAL_MMQ_SIZED_ALLOC OFF");
             }
-            md::set_hw_topo_override_for_test(&m3_24g);
-            md::set_metal_autotune_override_for_test(1);
-            require(env_eng.test_mmq_sized_alloc_enabled(),
-                    "8a: unset STRATA_METAL_MMQ_SIZED_ALLOC resolves to true on m3_24g (autotune=1)");
-            md::set_metal_autotune_override_for_test(0);
-            require(!env_eng.test_mmq_sized_alloc_enabled(),
-                    "8a: autotune=0 rolls back STRATA_METAL_MMQ_SIZED_ALLOC on m3_24g");
-            md::set_metal_autotune_override_for_test(1);
-            env_eng.set_mmq_sized_alloc_env(0);
-            require(!env_eng.test_mmq_sized_alloc_enabled(),
-                    "8a: explicit =0 disables STRATA_METAL_MMQ_SIZED_ALLOC on m3_24g");
+            for (const md::MetalHwTopo& t : {m3_24g, m5_8c_16g}) {
+                env_eng.set_mmq_sized_alloc_env(-1);
+                md::set_hw_topo_override_for_test(&t);
+                md::set_metal_autotune_override_for_test(1);
+                require(env_eng.test_mmq_sized_alloc_enabled(),
+                        "8a: unset STRATA_METAL_MMQ_SIZED_ALLOC resolves to true on graduated m3_24g/m5_8c_16g tiers (autotune=1)");
+                md::set_metal_autotune_override_for_test(0);
+                require(!env_eng.test_mmq_sized_alloc_enabled(),
+                        "8a: autotune=0 rolls back STRATA_METAL_MMQ_SIZED_ALLOC on graduated m3_24g/m5_8c_16g tiers");
+                md::set_metal_autotune_override_for_test(1);
+                env_eng.set_mmq_sized_alloc_env(0);
+                require(!env_eng.test_mmq_sized_alloc_enabled(),
+                        "8a: explicit =0 disables STRATA_METAL_MMQ_SIZED_ALLOC on graduated m3_24g/m5_8c_16g tiers");
+            }
             env_eng.set_mmq_sized_alloc_env(-1);
             md::set_hw_topo_override_for_test(&m4_16g);
             md::set_metal_autotune_override_for_test(1);

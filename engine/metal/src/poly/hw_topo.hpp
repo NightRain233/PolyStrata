@@ -93,6 +93,18 @@ bool auto_moe_mpp(const MetalHwTopo& topo, bool optimize) noexcept;
 
 // ---- Verified hardware-tier whitelist predicates (zero extrapolation to unmeasured tiers) ----
 
+/// Verified Apple10 M5 16 GiB streaming hardware tier (gpu_gen == 17, 8 GPU cores, <= 18 GiB host RAM).
+/// Strictly excludes unmeasured 10c M5, Apple9 (M1..M4), Apple11 (M6 24 GiB), and >= 24 GiB Pro/Max/Ultra SKUs.
+inline bool is_apple10_m5_16g_tier(const MetalHwTopo& topo, uint64_t ram_bytes) noexcept {
+    return topo.is_apple10 && !topo.is_apple11 && topo.gpu_gen == 17 &&
+           topo.gpu_cores == 8 &&
+           ram_bytes > 0 && ram_bytes <= (uint64_t(18) << 30);
+}
+
+inline bool is_apple10_m5_16g_tier(const MetalHwTopo& topo) noexcept {
+    return is_apple10_m5_16g_tier(topo, topo.host_ram_bytes);
+}
+
 /// Verified Apple10 Pro >= 64 GiB hardware tier (gpu_gen == 17, 16..24 GPU cores, >= 64 GiB host RAM).
 /// Strictly excludes unmeasured M5 Max (32..40 cores), < 64 GiB Apple10 SKUs, and future Apple11 (gpu_gen >= 18).
 inline bool is_apple10_pro_64g_tier(const MetalHwTopo& topo) noexcept {
@@ -151,7 +163,7 @@ inline bool is_apple9_verified_tier(const MetalHwTopo& topo) noexcept {
 inline bool metal_kv_cold_interleave_policy(int env_tri, bool autotune_on,
                                             const MetalHwTopo& topo) noexcept {
     if (env_tri >= 0) return env_tri != 0;
-    return autotune_on && is_apple9_verified_tier(topo);
+    return autotune_on && (is_apple9_verified_tier(topo) || is_apple10_m5_16g_tier(topo));
 }
 
 /// Centralized, declarative per-tier defaults for Metal opt-in features.
@@ -303,8 +315,8 @@ MetalTierDefaults metal_tier_defaults(const MetalHwTopo& topo, bool autotune) no
 /// Resolve tier defaults dynamically for the active hw_topo() and metal_autotune_enabled().
 MetalTierDefaults metal_tier_defaults_now() noexcept;
 
-/// Human-readable tier profile label: "off", "apple10-ultra-96g+", "apple10-64g+", "apple9-m4-16g",
-/// "apple9-m3-24g", or "baseline".
+/// Human-readable tier profile label: "off", "apple10-ultra-96g+", "apple10-64g+", "apple10-m5-16g",
+/// "apple9-m4-16g", "apple9-m3-24g", or "baseline".
 const char* metal_tier_profile_name(const MetalHwTopo& topo, bool autotune) noexcept;
 
 /// Comma-separated list of precision/quantization-affecting tier defaults enabled in `d`
