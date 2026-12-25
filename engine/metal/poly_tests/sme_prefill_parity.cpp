@@ -240,8 +240,11 @@ int check_rel_l2(const std::vector<float>& got, const std::vector<float>& ref, d
     return ok ? 0 : 1;
 }
 
-int test_expert_e2e_parity() {
-    std::printf("\n=== Test 2: Full Expert gate_up -> Act -> down -> scatter vs FP32 reference ===\n");
+int test_expert_e2e_parity(bool fmopa_mode) {
+    const char* tag = fmopa_mode ? "FMOPA" : "BNNS";
+    std::printf("\n=== Test %s: Full Expert gate_up -> Act -> down -> scatter vs FP32 reference (%s) ===\n",
+                fmopa_mode ? "2b" : "2", fmopa_mode ? "Direct ARM SME2 FMOPA" : "Accelerate BNNS SME2");
+    p::sme_set_fmopa_override_for_test(fmopa_mode ? 1 : 0);
     std::mt19937 rng(4242);
     int failures = 0;
     p::SmePrefillRunner runner;
@@ -304,10 +307,10 @@ int test_expert_e2e_parity() {
                         gs, us, ds, INFINITY, false, situ_beta, situ_lb, out_ref);
 
         char label[96];
-        std::snprintf(label, sizeof label, "SiTU Q2_0 FP16 SME2 (M=%d, 2304x1152)", m_e);
+        std::snprintf(label, sizeof label, "%s SiTU Q2_0 (M=%d, 2304x1152)", tag, m_e);
         failures += check_rel_l2(out_sme, out_ref, 5e-3, label);
 
-        if (m_e == 37) {
+        if (!fmopa_mode && m_e == 37) {
             // Also verify FP32 fallback mode on non-bucket M=37
             std::vector<float> out_fp32((size_t) n_tokens * n_embd, 0.0f);
             runner.run_experts(&job, 1, xn.data(), n_tokens, n_embd, n_ff, INFINITY, false, situ_beta, situ_lb, out_fp32.data(), true);
@@ -643,7 +646,7 @@ int test_expert_e2e_parity() {
                                 label, norm_max, max_abs, max_ref);
                     ++failures;
                 }
-                if (m_e == 37) {
+                if (!fmopa_mode && m_e == 37) {
                     std::vector<float> out_fp32((size_t) q4_tok * q4_embd, 0.0f);
                     runner.run_experts(&job, 1, xn_q4.data(), q4_tok, q4_embd, q4_ff,
                                        INFINITY, false, 0.0f, 0.0f, out_fp32.data(), true);
@@ -697,30 +700,32 @@ int test_expert_e2e_parity() {
                 job.up_scale = 1.0f;
                 job.down_scale = 1.0f;
 
-                std::vector<float> out_f16_bnns((size_t) q4_tok * q4_embd, 0.0f);
-                std::vector<float> out_f32_bnns((size_t) q4_tok * q4_embd, 0.0f);
-                std::vector<float> out_f16_fp32((size_t) q4_tok * q4_embd, 0.0f);
-                std::vector<float> out_ref_f16((size_t) q4_tok * q4_embd, 0.0f);
+                std::vector<float> out_f16_path((size_t) q4_tok * q4_embd, 0.0f);
+                std::vector<float> out_f32_path((size_t) q4_tok * q4_embd, 0.0f);
 
                 runner.run_experts_f16(&job, 1, xn_q4_f16.data(), q4_tok, q4_embd, q4_ff,
-                                       INFINITY, false, 0.0f, 0.0f, out_f16_bnns.data(), false);
+                                       INFINITY, false, 0.0f, 0.0f, out_f16_path.data(), false);
                 runner.run_experts(&job, 1, xn_q4.data(), q4_tok, q4_embd, q4_ff,
-                                   INFINITY, false, 0.0f, 0.0f, out_f32_bnns.data(), false);
-                runner.run_experts_f16(&job, 1, xn_q4_f16.data(), q4_tok, q4_embd, q4_ff,
-                                       INFINITY, false, 0.0f, 0.0f, out_f16_fp32.data(), true);
-                ref_expert_fp32(wg_f, wu_f, wd_f, xn_q4_from_f16, tr, tw, q4_embd, q4_ff,
-                                1.0f, 1.0f, 1.0f, INFINITY, false, 0.0f, 0.0f, out_ref_f16);
+                                   INFINITY, false, 0.0f, 0.0f, out_f32_path.data(), false);
 
                 char label[96];
-                std::snprintf(label, sizeof label, "%s M=%d BNNS vs run_experts", tc.name, m_e);
-                failures += check_rel_l2(out_f16_bnns, out_f32_bnns, 1e-5, label);
-                std::snprintf(label, sizeof label, "%s M=%d force_fp32 vs FP32 ref", tc.name, m_e);
-                failures += check_rel_l2(out_f16_fp32, out_ref_f16, 1e-4, label);
+                std::snprintf(label, sizeof label, "%s M=%d %s vs run_experts", tc.name, m_e, tag);
+                failures += check_rel_l2(out_f16_path, out_f32_path, 1e-5, label);
+                if (!fmopa_mode) {
+                    std::vector<float> out_f16_fp32((size_t) q4_tok * q4_embd, 0.0f);
+                    std::vector<float> out_ref_f16((size_t) q4_tok * q4_embd, 0.0f);
+                    runner.run_experts_f16(&job, 1, xn_q4_f16.data(), q4_tok, q4_embd, q4_ff,
+                                           INFINITY, false, 0.0f, 0.0f, out_f16_fp32.data(), true);
+                    ref_expert_fp32(wg_f, wu_f, wd_f, xn_q4_from_f16, tr, tw, q4_embd, q4_ff,
+                                    1.0f, 1.0f, 1.0f, INFINITY, false, 0.0f, 0.0f, out_ref_f16);
+                    std::snprintf(label, sizeof label, "%s M=%d force_fp32 vs FP32 ref", tc.name, m_e);
+                    failures += check_rel_l2(out_f16_fp32, out_ref_f16, 1e-4, label);
+                }
             }
         }
 
         // Odd n_embd=70 (64+4+2) check to cover NEON 8-half, 4-half, and scalar tail paths in f16_to_f32_row().
-        {
+        if (!fmopa_mode) {
             const int oe = 70, off = 32, ot = 20, om = 13;
             std::vector<__fp16> ox_h((size_t) ot * oe);
             std::vector<float> ox_f((size_t) ot * oe);
@@ -746,14 +751,172 @@ int test_expert_e2e_parity() {
             failures += check_rel_l2(out_o, ref_o, 1e-4, "f16 odd n_embd=70 force_fp32 tail vs FP32 ref");
         }
     }
+    p::sme_set_fmopa_override_for_test(-1);
+    return failures;
+}
+
+int test_fmopa_policy_and_edge_cases() {
+    std::printf("\n=== Test 1b: Opt-in Direct ARM SME2 FMOPA Policy & Edge Cases ===\n");
+    int failures = 0;
+
+    // Policy check 1 (before touching any override): Default-OFF when STRATA_POLY_SME_FMOPA is unset/empty.
+    const char* raw_env = std::getenv("STRATA_POLY_SME_FMOPA");
+    if (!raw_env || !*raw_env) {
+        if (p::sme_fmopa_enabled()) {
+            std::printf("  FAIL: Default-OFF violation: sme_fmopa_enabled() returned true with unset env\n");
+            ++failures;
+        } else {
+            std::printf("  %-52s: [PASS]\n", "Policy: Default-OFF (env unset, fresh state)");
+        }
+    } else {
+        std::printf("  (env STRATA_POLY_SME_FMOPA='%s' set externally; verifying explicit overrides)\n", raw_env);
+    }
+
+    // Policy check 2: override=0 always forces OFF.
+    p::sme_set_fmopa_override_for_test(0);
+    if (p::sme_fmopa_enabled()) {
+        std::printf("  FAIL: override=0 did not disable sme_fmopa_enabled()\n");
+        ++failures;
+    }
+
+    if (!p::sme_fmopa_supported()) {
+        // Fail-closed check: even override=1 must stay false when hardware/compiler lacks SME2 FMOPA.
+        p::sme_set_fmopa_override_for_test(1);
+        if (p::sme_fmopa_enabled()) {
+            std::printf("  FAIL: sme_fmopa_enabled() returned true when sme_fmopa_supported() is false\n");
+            ++failures;
+        }
+        p::sme_set_fmopa_override_for_test(-1);
+        std::printf("  (ARM SME2 FMOPA not supported on this host/toolchain; skipping FMOPA kernel checks)\n");
+        return failures;
+    }
+
+    p::sme_set_fmopa_override_for_test(1);
+    if (!p::sme_fmopa_enabled()) {
+        std::printf("  FAIL: override=1 failed to enable sme_fmopa_enabled() on supported host\n");
+        p::sme_set_fmopa_override_for_test(-1);
+        return failures + 1;
+    }
+    std::printf("  %-52s: [PASS]\n", "Policy: override=1 activates FMOPA on SME2 host");
+
+    std::mt19937 rng(7331);
+    std::normal_distribution<float> xd(0.0f, 0.45f);
+    p::SmePrefillRunner runner;
+
+    // Edge case 1: M=1 single-row Q2_0 expert + SmeTimings accounting check
+    {
+        const int n_embd = 2304, n_ff = 1152, n_tokens = 8, m_e = 1;
+        std::vector<float> xn((size_t) n_tokens * n_embd);
+        for (float& v : xn) v = xd(rng);
+        const int qt = (int) q::Type::Q2_0;
+        auto wg = quantize_or_synthesize(qt, n_ff, n_embd, rng);
+        auto wu = quantize_or_synthesize(qt, n_ff, n_embd, rng);
+        auto wd = quantize_or_synthesize(qt, n_embd, n_ff, rng);
+        auto wg_f = dequant_matrix_f32(qt, wg, n_ff, n_embd);
+        auto wu_f = dequant_matrix_f32(qt, wu, n_ff, n_embd);
+        auto wd_f = dequant_matrix_f32(qt, wd, n_embd, n_ff);
+        std::vector<int32_t> tr = {3};
+        std::vector<float> tw = {0.42f};
+
+        p::SmeExpertJob job{};
+        job.expert_id = 7;
+        job.w_gate = wg.data(); job.w_up = wu.data(); job.w_down = wd.data();
+        job.gu_type = qt; job.u_type = qt; job.d_type = qt;
+        job.gu_row_bytes = q::row_bytes(qt, n_embd);
+        job.u_row_bytes = q::row_bytes(qt, n_embd);
+        job.d_row_bytes = q::row_bytes(qt, n_ff);
+        job.tok_rows = tr.data(); job.tok_weights = tw.data(); job.m_rows = m_e;
+        job.gate_scale = 1.23f; job.up_scale = 0.78f; job.down_scale = 0.91f;
+
+        std::vector<float> out_fmopa((size_t) n_tokens * n_embd, 0.0f);
+        std::vector<float> out_ref((size_t) n_tokens * n_embd, 0.0f);
+        p::SmeTimings tm{};
+        runner.run_experts(&job, 1, xn.data(), n_tokens, n_embd, n_ff, INFINITY, false, 4.0f, 6.0f,
+                           out_fmopa.data(), false, &tm);
+        ref_expert_fp32(wg_f, wu_f, wd_f, xn, tr, tw, n_embd, n_ff,
+                        job.gate_scale, job.up_scale, job.down_scale, INFINITY, false, 4.0f, 6.0f, out_ref);
+        failures += check_rel_l2(out_fmopa, out_ref, 5e-3, "FMOPA SiTU Q2_0 (M=1, 2304x1152)");
+        if (!(tm.dequant_ms > 0.0 && tm.matmul_ms > 0.0 && tm.act_ms > 0.0 && tm.scatter_ms > 0.0)) {
+            std::printf("  FAIL: FMOPA M=1 SmeTimings missing stage (dq=%.3f mm=%.3f act=%.3f sc=%.3f)\n",
+                        tm.dequant_ms, tm.matmul_ms, tm.act_ms, tm.scatter_ms);
+            ++failures;
+        }
+    }
+
+    // Edge case 2: Odd K & non-multiple-of-32/odd N (single-chunk and >512 multi-chunk) via run_experts & run_experts_f16
+    {
+        struct OddCase {
+            const char* name;
+            int embd;
+            int ff;
+            int m_e;
+        };
+        const OddCase odd_cases[] = {
+            {"FMOPA odd K/N (E=70, FF=35, M=19)",   70, 35, 19},
+            {"FMOPA odd K/N (E=53, FF=27, M=1)",    53, 27, 1},
+            {"FMOPA odd K/N (E=53, FF=27, M=530)",  53, 27, 530},
+        };
+        for (const OddCase& oc : odd_cases) {
+            const int ot = std::max(oc.m_e + 8, 40);
+            std::vector<float> ox_f((size_t) ot * oc.embd);
+            std::vector<__fp16> ox_h((size_t) ot * oc.embd);
+            for (size_t i = 0; i < ox_f.size(); ++i) {
+                ox_f[i] = xd(rng);
+                ox_h[i] = static_cast<__fp16>(ox_f[i]);
+            }
+            std::vector<float> wg_o((size_t) oc.ff * oc.embd);
+            std::vector<float> wu_o((size_t) oc.ff * oc.embd);
+            std::vector<float> wd_o((size_t) oc.embd * oc.ff);
+            for (float& v : wg_o) v = xd(rng) * 0.35f;
+            for (float& v : wu_o) v = xd(rng) * 0.35f;
+            for (float& v : wd_o) v = xd(rng) * 0.35f;
+
+            std::vector<int32_t> otr((size_t) oc.m_e);
+            std::vector<float> otw((size_t) oc.m_e);
+            for (int r = 0; r < oc.m_e; ++r) {
+                otr[(size_t) r] = (r * 5 + 1) % ot;
+                otw[(size_t) r] = 0.2f + 0.01f * (float) (r % 13);
+            }
+
+            p::SmeExpertJob ojob{};
+            ojob.expert_id = 3;
+            ojob.w_gate = wg_o.data(); ojob.w_up = wu_o.data(); ojob.w_down = wd_o.data();
+            ojob.gu_type = (int) q::Type::F32; ojob.u_type = (int) q::Type::F32; ojob.d_type = (int) q::Type::F32;
+            ojob.gu_row_bytes = (size_t) oc.embd * sizeof(float);
+            ojob.u_row_bytes = (size_t) oc.embd * sizeof(float);
+            ojob.d_row_bytes = (size_t) oc.ff * sizeof(float);
+            ojob.tok_rows = otr.data(); ojob.tok_weights = otw.data(); ojob.m_rows = oc.m_e;
+            ojob.gate_scale = 1.07f; ojob.up_scale = 0.93f; ojob.down_scale = 0.89f;
+
+            std::vector<float> out_f32in((size_t) ot * oc.embd, 0.0f);
+            std::vector<float> out_f16in((size_t) ot * oc.embd, 0.0f);
+            std::vector<float> ref_o((size_t) ot * oc.embd, 0.0f);
+            p::SmeTimings tm{};
+            runner.run_experts(&ojob, 1, ox_f.data(), ot, oc.embd, oc.ff, INFINITY, false, 4.0f, 6.0f,
+                               out_f32in.data(), false, &tm);
+            runner.run_experts_f16(&ojob, 1, ox_h.data(), ot, oc.embd, oc.ff, INFINITY, false, 4.0f, 6.0f,
+                                   out_f16in.data(), false);
+            ref_expert_fp32(wg_o, wu_o, wd_o, ox_f, otr, otw, oc.embd, oc.ff,
+                            ojob.gate_scale, ojob.up_scale, ojob.down_scale, INFINITY, false, 4.0f, 6.0f, ref_o);
+
+            char label[96];
+            std::snprintf(label, sizeof label, "%s [f32]", oc.name);
+            failures += check_rel_l2(out_f32in, ref_o, 5e-3, label);
+            std::snprintf(label, sizeof label, "%s [f16]", oc.name);
+            failures += check_rel_l2(out_f16in, ref_o, 5e-3, label);
+            if (oc.m_e == 530 && !(tm.dequant_ms > 0.0 && tm.matmul_ms > 0.0 && tm.act_ms > 0.0 && tm.scatter_ms > 0.0)) {
+                std::printf("  FAIL: FMOPA M=530 SmeTimings missing stage (dq=%.3f mm=%.3f act=%.3f sc=%.3f)\n",
+                            tm.dequant_ms, tm.matmul_ms, tm.act_ms, tm.scatter_ms);
+                ++failures;
+            }
+        }
+    }
+
+    p::sme_set_fmopa_override_for_test(-1);
     return failures;
 }
 
 void bench_sme_throughput() {
-    std::printf("\n=== Test 3: M4 Wall-Clock Timing & Effective GFLOP/s (dequant + BNNS SME2 MatMul) ===\n");
-    std::mt19937 rng(999);
-    p::SmePrefillRunner runner;
-
     struct Case {
         const char* name;
         int gu_type;
@@ -776,63 +939,77 @@ void bench_sme_throughput() {
     std::vector<float> xn((size_t) n_tokens * 2304, 0.25f);
     std::vector<float> out((size_t) n_tokens * 2304, 0.0f);
 
-    std::printf("  %-18s | %4s | %7s | %7s | %7s | %6s | %6s | %8s | %8s\n",
-                "Format (E x FF)", "M_e", "Total", "Dequant", "MatMul", "Act", "G+S", "Eff GF/s", "MM GF/s");
-    std::printf("  -------------------+------+---------+---------+---------+--------+--------+----------+---------\n");
+    auto run_table = [&](const char* heading) {
+        std::printf("\n%s\n", heading);
+        std::mt19937 rng(999);
+        p::SmePrefillRunner runner;
 
-    for (const Case& c : cases) {
-        auto wg = quantize_or_synthesize(c.gu_type, c.n_ff, c.n_embd, rng);
-        auto wu = quantize_or_synthesize(c.gu_type, c.n_ff, c.n_embd, rng);
-        auto wd = quantize_or_synthesize(c.d_type,  c.n_embd, c.n_ff, rng);
+        std::printf("  %-18s | %4s | %7s | %7s | %7s | %6s | %6s | %8s | %8s\n",
+                    "Format (E x FF)", "M_e", "Total", "Dequant", "MatMul", "Act", "G+S", "Eff GF/s", "MM GF/s");
+        std::printf("  -------------------+------+---------+---------+---------+--------+--------+----------+---------\n");
 
-        for (int m_e : {32, 64, 128}) {
-            std::vector<int32_t> tr((size_t) m_e);
-            std::vector<float> tw((size_t) m_e, 0.25f);
-            for (int r = 0; r < m_e; ++r) tr[(size_t) r] = r % n_tokens;
+        for (const Case& c : cases) {
+            auto wg = quantize_or_synthesize(c.gu_type, c.n_ff, c.n_embd, rng);
+            auto wu = quantize_or_synthesize(c.gu_type, c.n_ff, c.n_embd, rng);
+            auto wd = quantize_or_synthesize(c.d_type,  c.n_embd, c.n_ff, rng);
 
-            p::SmeExpertJob job{};
-            job.expert_id = 0;
-            job.w_gate = wg.data();
-            job.w_up = wu.data();
-            job.w_down = wd.data();
-            job.gu_type = c.gu_type;
-            job.u_type = c.gu_type;
-            job.d_type = c.d_type;
-            job.gu_row_bytes = q::row_bytes(c.gu_type, c.n_embd);
-            job.u_row_bytes = q::row_bytes(c.gu_type, c.n_embd);
-            job.d_row_bytes = q::row_bytes(c.d_type, c.n_ff);
-            job.tok_rows = tr.data();
-            job.tok_weights = tw.data();
-            job.m_rows = m_e;
-            job.gate_scale = 1.0f;
-            job.up_scale = 1.0f;
-            job.down_scale = 1.0f;
+            for (int m_e : {32, 64, 128}) {
+                std::vector<int32_t> tr((size_t) m_e);
+                std::vector<float> tw((size_t) m_e, 0.25f);
+                for (int r = 0; r < m_e; ++r) tr[(size_t) r] = r % n_tokens;
 
-            // Warmup (builds BNNS filters & warms L2)
-            for (int w = 0; w < 3; ++w) {
-                runner.run_experts(&job, 1, xn.data(), n_tokens, c.n_embd, c.n_ff, INFINITY, false, 4.0f, 6.0f, out.data());
+                p::SmeExpertJob job{};
+                job.expert_id = 0;
+                job.w_gate = wg.data();
+                job.w_up = wu.data();
+                job.w_down = wd.data();
+                job.gu_type = c.gu_type;
+                job.u_type = c.gu_type;
+                job.d_type = c.d_type;
+                job.gu_row_bytes = q::row_bytes(c.gu_type, c.n_embd);
+                job.u_row_bytes = q::row_bytes(c.gu_type, c.n_embd);
+                job.d_row_bytes = q::row_bytes(c.d_type, c.n_ff);
+                job.tok_rows = tr.data();
+                job.tok_weights = tw.data();
+                job.m_rows = m_e;
+                job.gate_scale = 1.0f;
+                job.up_scale = 1.0f;
+                job.down_scale = 1.0f;
+
+                // Warmup (builds filters / buffers & warms L2)
+                for (int w = 0; w < 3; ++w) {
+                    runner.run_experts(&job, 1, xn.data(), n_tokens, c.n_embd, c.n_ff, INFINITY, false, 4.0f, 6.0f, out.data());
+                }
+
+                constexpr int kIters = 12;
+                p::SmeTimings tm{};
+                const auto t0 = Clock::now();
+                for (int it = 0; it < kIters; ++it) {
+                    std::memset(out.data(), 0, (size_t) m_e * (size_t) c.n_embd * sizeof(float));
+                    runner.run_experts(&job, 1, xn.data(), n_tokens, c.n_embd, c.n_ff, INFINITY, false, 4.0f, 6.0f, out.data(), false, &tm);
+                }
+                const double total_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count() / kIters;
+                const double dq_ms = tm.dequant_ms / kIters;
+                const double mm_ms = tm.matmul_ms / kIters;
+                const double act_ms = tm.act_ms / kIters;
+                const double gs_ms = (tm.gather_ms + tm.scatter_ms) / kIters;
+                // 3 matmuls of [m_e x n_embd] x [n_embd x n_ff] = 6 * m_e * n_embd * n_ff FLOPs
+                const double flops = 6.0 * (double) m_e * (double) c.n_embd * (double) c.n_ff;
+                const double eff_gflops = flops / (total_ms * 1e6);
+                const double mm_gflops = flops / (mm_ms * 1e6);
+                std::printf("  %-18s | %4d | %5.2fms | %5.2fms | %5.2fms | %4.2fms | %4.2fms | %8.1f | %8.1f\n",
+                            c.name, m_e, total_ms, dq_ms, mm_ms, act_ms, gs_ms, eff_gflops, mm_gflops);
             }
-
-            constexpr int kIters = 12;
-            p::SmeTimings tm{};
-            const auto t0 = Clock::now();
-            for (int it = 0; it < kIters; ++it) {
-                std::memset(out.data(), 0, (size_t) m_e * (size_t) c.n_embd * sizeof(float));
-                runner.run_experts(&job, 1, xn.data(), n_tokens, c.n_embd, c.n_ff, INFINITY, false, 4.0f, 6.0f, out.data(), false, &tm);
-            }
-            const double total_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count() / kIters;
-            const double dq_ms = tm.dequant_ms / kIters;
-            const double mm_ms = tm.matmul_ms / kIters;
-            const double act_ms = tm.act_ms / kIters;
-            const double gs_ms = (tm.gather_ms + tm.scatter_ms) / kIters;
-            // 3 matmuls of [m_e x n_embd] x [n_embd x n_ff] = 6 * m_e * n_embd * n_ff FLOPs
-            const double flops = 6.0 * (double) m_e * (double) c.n_embd * (double) c.n_ff;
-            const double eff_gflops = flops / (total_ms * 1e6);
-            const double mm_gflops = flops / (mm_ms * 1e6);
-            std::printf("  %-18s | %4d | %5.2fms | %5.2fms | %5.2fms | %4.2fms | %4.2fms | %8.1f | %8.1f\n",
-                        c.name, m_e, total_ms, dq_ms, mm_ms, act_ms, gs_ms, eff_gflops, mm_gflops);
         }
+    };
+
+    p::sme_set_fmopa_override_for_test(0);
+    run_table("=== Test 3: Wall-Clock Timing & Effective GFLOP/s (dequant + BNNS SME2 MatMul) ===");
+    if (p::sme_fmopa_supported()) {
+        p::sme_set_fmopa_override_for_test(1);
+        run_table("=== Test 3b: Wall-Clock Timing & Effective GFLOP/s (dequant + Direct ARM SME2 FMOPA) ===");
     }
+    p::sme_set_fmopa_override_for_test(-1);
 }
 
 }  // namespace
@@ -840,7 +1017,11 @@ void bench_sme_throughput() {
 int main() {
     int failures = 0;
     failures += test_dequant_parity();
-    failures += test_expert_e2e_parity();
+    failures += test_fmopa_policy_and_edge_cases();
+    failures += test_expert_e2e_parity(/*fmopa_mode=*/false);
+    if (p::sme_fmopa_supported()) {
+        failures += test_expert_e2e_parity(/*fmopa_mode=*/true);
+    }
     bench_sme_throughput();
     if (failures != 0) {
         std::printf("\nFAILED: %d check(s) failed\n", failures);

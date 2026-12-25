@@ -16,6 +16,18 @@ bool sme_can_dequant(int quant_type) noexcept;
 /// Matches half(strata::quant::dequant_row(...)) bit-for-bit across all supported quant types.
 void dequant_rows_f16(int quant_type, const void* src, size_t row_bytes, __fp16* dst, int rows, int cols);
 
+/// Returns true if built with ARM SME2 FMOPA support and running on Apple Silicon with
+/// FEAT_SME, FEAT_SME2, SME_F16F32, and SVL == 64 bytes.
+bool sme_fmopa_supported() noexcept;
+
+/// Returns true if the opt-in direct ARM SME2 FMOPA (FP16 x FP16 -> FP32) matmul backend is active.
+/// Strictly Default-OFF: honors sme_set_fmopa_override_for_test() first, then STRATA_POLY_SME_FMOPA,
+/// and always requires sme_fmopa_supported().
+bool sme_fmopa_enabled() noexcept;
+
+/// Test-only runtime override for sme_fmopa_enabled(): -1 = follow env, 0 = force off, 1 = force on.
+void sme_set_fmopa_override_for_test(int mode) noexcept;
+
 struct SmeExpertJob {
     int expert_id = 0;
     const void* w_gate = nullptr;
