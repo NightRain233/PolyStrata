@@ -3006,6 +3006,7 @@ Mmq::Mmq() {
                     strata::poly::metal_detail::pipeline("poly_mm",mmsrc.c_str(),k,error);
             }
         } else if(backend == MmBackend::Metal3Simdgroup) {
+            poly::warm_dense_a10_pipelines();
             const auto& m3src=mm_m3_source();
             for(const char* k:{"poly_gemm_m3_half_half_16_32_1","poly_gemm_m3_half_half_16_64_2",
                                "poly_gemm_m3_half_half_32_64_4","poly_gemm_m3_half_half_64_32_4",

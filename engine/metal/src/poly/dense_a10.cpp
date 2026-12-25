@@ -1434,9 +1434,22 @@ bool metal_dense_simt_k8_standalone_enabled() noexcept {
     if (metal_dense_a10_enabled()) return false;
     if (!gpu::metal::optimize()) return false;
     if (metal_detail::hw_topo().gpu_gen < 16) return false;
-    // Standalone SIMT-K8 (when DENSE_A10 is disabled) requires explicit override or env opt-in,
-    // never tier-default fallback, so STRATA_METAL_DENSE_A10=0 rolls back cleanly with 0 scratch.
-    if (!dense_a10_simt_k8_explicit_on_impl()) return false;
+    // Standalone pure-MSL-3.2 SIMT-K8 activates when:
+    //  1) Explicitly requested via override or STRATA_METAL_DENSE_A10_SIMT_K8=1, OR
+    //  2) On Apple10 where dense_a10, dense_a10_simt_k8, and dense TileQ8_0_K8
+    //     (planar_q8_k8_mode) are enabled (not rolled back via STRATA_METAL_DENSE_A10=0,
+    //     STRATA_METAL_DENSE_A10_SIMT_K8=0, STRATA_METAL_PLANAR_Q8_K8=0/hc, or
+    //     STRATA_METAL_AUTOTUNE=0), and dense_a10 is inactive solely because Metal 4 COOP_K4
+    //     is unavailable (e.g., macOS 15 or STRATA_METAL_MM_BACKEND=m3).
+    const bool planar_dense_on =
+        (metal_planar_q8_k8_mode() & (kPlanarQ8K8Dense | kPlanarQ8K8DenseNarrow)) != 0;
+    const bool m3_tier_fallback =
+        metal_detail::hw_topo().is_apple10 &&
+        dense_a10_flag_on() &&
+        dense_a10_simt_k8_flag_on_impl() &&
+        planar_dense_on &&
+        !metal_detail::coop_k4();
+    if (!dense_a10_simt_k8_explicit_on_impl() && !m3_tier_fallback) return false;
     return dense_a10_simt_k8_ready() && dense_a10_util_ready();
 }
 
