@@ -1425,7 +1425,7 @@ void Inkling2::ds_commit2(int n) {
         const void* xq = reuse_q8 ? ds_yq_ : nullptr;
 #if defined(STRATA_GPU_METAL)
         {
-            gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_),
+            MetalParallelScope par(*this,
                                           reuse_q8 && L.wk.scale == 1.0f && L.wv.scale == 1.0f);
             lin_pair(L.wk, L.wv, ds2_enc_, ds_k_, ds_v_, n, xq);
         }
@@ -1485,13 +1485,13 @@ void Inkling2::ds_block2(int nb, bool from_gpu) {
             }
         }
         if (!qkv_done) {
-            gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_),
+            MetalParallelScope par(*this,
                                           qkv_q && L.wq.scale == 1.0f && L.wk.scale == 1.0f && L.wv.scale == 1.0f);
             lin(L.wq, ds2_cv_, ds_q_, nb, qkv_xq);
             lin_pair(L.wk, L.wv, ds2_cv_, ds_k_, ds_v_, nb, qkv_xq);
         }
         {
-            gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_));
+            MetalParallelScope par(*this);
             ds_rope(ds_q_, ds_heads_, nb, L.q_norm, ds_eps_, ds_theta_, p, nullptr, 0, nullptr, nullptr, st_);
             ds_rope(ds_k_, n_kv_, nb, L.k_norm, ds_eps_, ds_theta_, p, L.keys, L.cap, ds_v_, L.vals, st_, L.tags);
         }
@@ -1535,7 +1535,7 @@ void Inkling2::ds_block2(int nb, bool from_gpu) {
         if (mlp_q) kernels::native_quantize_q8_1(ds2_cv_, ds_yq_, n_embd_ * nb, 1, st_);
 #if defined(STRATA_GPU_METAL)
         {
-            gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_),
+            MetalParallelScope par(*this,
                                           mlp_q && L.gate.scale == 1.0f && L.up.scale == 1.0f);
             lin_pair(L.gate, L.up, ds2_cv_, ds_g_, ds_u_, nb, mlp_q ? ds_yq_ : nullptr);
         }
@@ -1558,7 +1558,7 @@ void Inkling2::ds_block2(int nb, bool from_gpu) {
         kernels::native_quantize_q8_1(ds_h_, ds_hq_, n_embd_ * nd, 1, st_);
 #if defined(STRATA_GPU_METAL)
         {
-            gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_), ds2_sel_h_.scale == 1.0f);
+            MetalParallelScope par(*this, ds2_sel_h_.scale == 1.0f);
             ds_head_base(ds_screen(), ds_hq_, nd, ds_approx_, st_);
             lin(ds2_sel_h_, ds_h_, ds2_gate_, nd, is_q(ds2_sel_h_) ? ds_hq_ : nullptr);
         }
@@ -1717,17 +1717,17 @@ void Inkling2::ds_block(int nb, bool from_gpu) {
             if (kernels::native_mmvq_many_rows_fits((int) L.wq.type, m, n_embd_, nb)) {
                 kernels::native_mmvq_many_rows((int) L.wq.type, m, n_embd_, nb, st_);
             } else {
-                gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_));
+                MetalParallelScope par(*this);
                 lin(L.wq, ds_y_, ds_q_, nb, ds_yq_);
                 lin_pair(L.wk, L.wv, ds_y_, ds_k_, ds_v_, nb, ds_yq_);
             }
         } else {
-            gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_));
+            MetalParallelScope par(*this);
             lin(L.wq, ds_y_, ds_q_, nb, ds_yq_);
             lin_pair(L.wk, L.wv, ds_y_, ds_k_, ds_v_, nb, ds_yq_);
         }
         {
-            gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_));
+            MetalParallelScope par(*this);
             ds_rope(ds_q_, ds_heads_, nb, L.q_norm, ds_eps_, ds_theta_, p, nullptr, 0, nullptr, nullptr, st_);
             ds_rope(ds_k_, n_kv_, nb, L.k_norm, ds_eps_, ds_theta_, p, L.keys, L.cap, ds_v_, L.vals, st_, L.tags);
         }
@@ -1736,7 +1736,7 @@ void Inkling2::ds_block(int nb, bool from_gpu) {
         lin(L.wo, ds_att_, ds_y_, nb, ds_gq_);
         ink_add_norm_q8_rows(ds_x_, ds_y_, L.ffn_norm, ds_y_, ds_yq_, n_embd_, nb, ds_eps_, st_);
         {
-            gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_));
+            MetalParallelScope par(*this);
             lin_pair(L.gate, L.up, ds_y_, ds_g_, ds_u_, nb, ds_yq_);
         }
         kernels::native_swiglu_quantize_q8_1(ds_g_, ds_u_, ds_gq_, ds_ff_, nb, st_);
@@ -1754,12 +1754,12 @@ void Inkling2::ds_block(int nb, bool from_gpu) {
         // ds_hq_ was already populated by the last layer's ink_add_norm_q8_rows
     }
     if (screen) {
-        gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_), ds_wh_.scale == 1.0f && ds_wf_.scale == 1.0f);
+        MetalParallelScope par(*this, ds_wh_.scale == 1.0f && ds_wf_.scale == 1.0f);
         ds_head_base(ds_screen(), ds_hq_, nd, ds_approx_, st_);
         lin(ds_wh_, ds_h_, ds_ctxh_, nd);
         lin(ds_wf_, ds_frc_, ds_ctxf_, 1);
     } else {
-        gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_),
+        MetalParallelScope par(*this,
                                       output_.scale == 1.0f && ds_wh_.scale == 1.0f && ds_wf_.scale == 1.0f);
         lin(output_, ds_h_, ds_base_, nd, ds_hq_);
         lin(ds_wh_, ds_h_, ds_ctxh_, nd, ds_hq_);
@@ -2503,7 +2503,7 @@ bool Inkling2::project(const Block& B, const float* const* x, int n, bool quanti
     // when extras is requested), all running concurrently without barriers.
     if (n >= 1 && n <= 8) {
         if (!quantized) kernels::native_quantize_q8_1_many(xs, qs, nx, n_embd_ * n, st_);
-        gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_));
+        MetalParallelScope par(*this);
         bool done[5] = {};
         for (int i = 0; i < 5; ++i) {
             if (done[i]) continue;
@@ -2641,7 +2641,7 @@ bool Inkling2::project(const Block& B, const float* const* x, int n, bool quanti
     const auto window_way = [&] {
         if (!quantized) kernels::native_quantize_q8_1_many(xs, qs, nx, n_embd_ * n, st_);
 #if defined(STRATA_GPU_METAL)
-        gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_));
+        MetalParallelScope par(*this);
 #endif
         bool done[5] = {};   // two products of one input a launch (lin_pair())
         for (int i = 0; i < 5; ++i) {
@@ -3038,8 +3038,8 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
     // one launch for all of it, the same bits (step()'s rows: a launch a row; load_geometry() takes no other heads)
     if ((n == 1 || per_row) && head_dim_ <= 128 && n_rel_ <= 128) {
 #if defined(STRATA_GPU_METAL)
-        std::optional<gpu::metal::ParallelScope> par_qkv;
-        if (per_row && each > 1) par_qkv.emplace(static_cast<gpu::Stream>(st_));
+        std::optional<MetalParallelScope> par_qkv;
+        if (per_row && each > 1) par_qkv.emplace(*this);
 #endif
         for (int i = 0; i < each; ++i) {
             const Slot s = run_slot(il, i);
@@ -3530,8 +3530,8 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
 #endif
 #if defined(STRATA_GPU_METAL)
         {
-            std::optional<gpu::metal::ParallelScope> par_conv;
-            if (per_row && each > 1) par_conv.emplace(static_cast<gpu::Stream>(st_));
+            std::optional<MetalParallelScope> par_conv;
+            if (per_row && each > 1) par_conv.emplace(*this);
             for (int i = 0; i < each; ++i) {
                 const size_t t = (size_t) i * n_embd_;
                 ink_conv_add(aoraw_ + t, past_a(run_slot(il, i)), fp(B.a_conv), ao_ + t, r_ + t, keep ? keep + t : nullptr,
@@ -3621,7 +3621,7 @@ void Inkling2::tail_rows(int il, int n) {
             if (rows_of_) {
                 flush_pending_convs();
                 ink_moe_sum_rows(d_, d_wts_, moe_left_scale_, d_ids_, n_used_, fo_, n_embd_, n, st_);
-                gpu::metal::ParallelScope par_fconv(static_cast<gpu::Stream>(st_));
+                MetalParallelScope par_fconv(*this);
                 for (int i = 0; i < n; ++i) {
                     const size_t t = (size_t) i * n_embd_;
                     ink_conv_add(fo_ + t, past_f(run_slot(il, i)), fp(blocks_[(size_t) il].f_conv), fc_ + t, r_ + t,
@@ -3648,7 +3648,7 @@ void Inkling2::tail_rows(int il, int n) {
                 return;
             }
             if (pending_aconv_.x || pending_fconv_.x) {
-                gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_));
+                MetalParallelScope par(*this);
                 flush_pending_convs();
                 ink_moe_conv_add_rows(d_, d_wts_, moe_left_scale_, d_ids_, n_used_, fo_, past_f(S),
                                       fp(blocks_[(size_t) il].f_conv), fc_, r_, 1.f, n_embd_, taps_, n, st_,
@@ -3740,8 +3740,8 @@ void Inkling2::tail_rows(int il, int n) {
         }
 #endif
 #if defined(STRATA_GPU_METAL)
-        std::optional<gpu::metal::ParallelScope> par_tconv;
-        if (rows_of_ && n > 1) par_tconv.emplace(static_cast<gpu::Stream>(st_));
+        std::optional<MetalParallelScope> par_tconv;
+        if (rows_of_ && n > 1) par_tconv.emplace(*this);
 #endif
         for (int i = 0; i < (rows_of_ ? n : 1); ++i) {
             const size_t t = (size_t) i * n_embd_;

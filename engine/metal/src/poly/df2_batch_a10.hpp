@@ -1,5 +1,7 @@
 // metal/src/poly/df2_batch_a10.hpp - Opt-in Apple10 Metal 4 batched DFlash2 shared-KV MPP attention
-// (up to 64 reqs), zero-atomic M=17..32 Q8_0 GEMM (STRATA_METAL_DF2_BATCH_A10_MPP, default OFF),
+// (up to 64 reqs), adaptive 1-pass / 4-chunk MPP attention (STRATA_METAL_DF2_ATTN_1PASS, default OFF),
+// 2-segment CoW shared-prefix DF2 KV ring (STRATA_METAL_DF2_RING_COW, default OFF),
+// zero-atomic M=17..32 Q8_0 GEMM (STRATA_METAL_DF2_BATCH_A10_MPP, default OFF),
 // and Large-M (>=64) cached INT8 MPP GEMM (STRATA_METAL_DF2_LARGE_M, default OFF).
 #pragma once
 
@@ -56,6 +58,82 @@ bool metal_df2_batch_attn_mpp_ready() noexcept;
 /// Attempt to dispatch df2_attn_part_batch_f16_mpp (32-Q shared-KV MPP attention for n_reqs <= 64, n_blk == 8, gqa % 4 == 0).
 /// Returns false cleanly (without dispatching) when disabled or any shape/pointer guard fails.
 bool metal_df2_batch_attn_mpp_try(const Df2BatchAttnMppArgs& args, void* stream, gpu::metal::Resources res);
+
+// ---- Opt-in Adaptive 1-Pass / 4-Chunk Attention (STRATA_METAL_DF2_ATTN_1PASS, default OFF)
+//      and 2-Segment Shared-Prefix CoW DF2 KV Ring (STRATA_METAL_DF2_RING_COW, default OFF) ----
+
+/// Argument block for adaptive N-chunk / 1-pass direct-out + optional 2-segment CoW batched MPP attention.
+/// Fits within Metal's 4096-byte setBytes / ICB argument limit.
+struct Df2BatchAttnAdaptArgs {
+    const void* q = nullptr;
+    const void* kblk = nullptr;
+    const void* vblk = nullptr;
+    const void* meta = nullptr;
+    void* part = nullptr;          ///< unused (may be nullptr) when effective n_chunks == 1
+    const void* spec_k = nullptr;
+    const void* spec_v = nullptr;
+    void* ao_out = nullptr;        ///< optional FP32 output [n_reqs * n_blk, n_heads * 128]
+    void* xq_out = nullptr;        ///< optional Q8_0 output [n_reqs * n_blk, n_heads * 128]
+    void* xd_out = nullptr;        ///< optional Q8_0 scales [n_reqs * n_blk, n_heads * 4]
+    void* xh_out = nullptr;        ///< optional FP16 output [n_reqs * n_blk, n_heads * 128]
+    const void* kring[64]{};       ///< per-req private K ring (may be nullptr when pure CoW with no suffix yet)
+    const void* vring[64]{};       ///< per-req private V ring (may be nullptr when pure CoW with no suffix yet)
+    const void* tag[64]{};         ///< per-req private ring tags (may be nullptr)
+    const void* pfx_kring[64]{};   ///< per-req immutable shared-prefix K ring (UseCow only, may be nullptr)
+    const void* pfx_vring[64]{};   ///< per-req immutable shared-prefix V ring (UseCow only, may be nullptr)
+    const void* pfx_tag[64]{};     ///< per-req immutable shared-prefix ring tags (UseCow only, may be nullptr)
+    int32_t pfx_s[64]{};           ///< per-req prefix split position fallback when pfx_s_off < 0
+    int32_t pfx_epoch[64]{};       ///< per-req immutable prefix tag epoch
+    int32_t ring_slots = 0;
+    int32_t window = 0;
+    int32_t n_heads = 0;
+    int32_t n_kv = 0;
+    int32_t q_tiles = 0;
+    int32_t n_blk = 0;
+    int32_t is_causal = 0;
+    int32_t n_spec = 0;
+    int32_t n_reqs = 0;
+    int32_t meta_stride = 0;
+    int32_t s_off = 0;
+    int32_t ep_off = 0;
+    int32_t pfx_s_off = -1;        ///< >= 0: read dynamic pfx_s from meta[req * meta_stride + pfx_s_off]
+    int32_t n_chunks = 0;          ///< 0 = auto by n_reqs (1 for >=32, 4 for 12..31, 33 for <12), or explicit 1..33
+};
+static_assert(sizeof(Df2BatchAttnAdaptArgs) == 3728, "Df2BatchAttnAdaptArgs size mismatch");
+static_assert(sizeof(Df2BatchAttnAdaptArgs) <= 4096, "Df2BatchAttnAdaptArgs must fit Metal 4 KiB setBytes/ICB limit");
+
+/// Test override for STRATA_METAL_DF2_ATTN_1PASS: -1 = env (default OFF), 0 = force off, 1 = force on.
+void metal_df2_attn_1pass_set_override(int mode) noexcept;
+
+/// True when opt-in adaptive 1-pass / 4-chunk DF2 batch attention is enabled on Apple10 Metal 4.
+bool metal_df2_attn_1pass_enabled() noexcept;
+
+/// Test override for STRATA_METAL_DF2_RING_COW: -1 = env (default OFF), 0 = force off, 1 = force on.
+void metal_df2_ring_cow_set_override(int mode) noexcept;
+
+/// True when opt-in 2-segment Shared-Prefix CoW DF2 KV ring is enabled on Apple10 Metal 4.
+bool metal_df2_ring_cow_enabled() noexcept;
+
+/// True when the dedicated Metal 4 library "poly_dflash2_batch_attn_adapt_mpp" compiled on Apple10 Metal 4.
+bool metal_df2_batch_attn_adapt_ready() noexcept;
+
+/// Adaptive chunk count selector: n_reqs >= 32 -> 1 (direct out), n_reqs in [12, 31] -> 4, n_reqs < 12 -> 33.
+int metal_df2_attn_adapt_chunks(int n_reqs) noexcept;
+
+/// Attempt to run adaptive 1-pass / N-chunk (and optional 2-segment CoW) batched MPP attention
+/// plus its matching N-chunk merge when effective n_chunks > 1. When effective n_chunks == 1,
+/// writes normalized outputs directly to ao_out/xh_out/xq_out+xd_out with 0 part traffic and 0 merge dispatch.
+/// Returns false cleanly (without dispatching) when disabled or any shape/pointer guard fails.
+bool metal_df2_batch_attn_adapt_try(const Df2BatchAttnAdaptArgs& args, size_t meta_bytes,
+                                    bool use_cow, void* stream);
+
+/// Race-free 2-segment CoW ring materialization for one layer: preserves valid private entries
+/// (pos >= pfx_s with priv_epoch) and copies valid prefix entries (pos < pfx_s with pfx_epoch)
+/// re-stamped with priv_epoch. Pass write_tag=true ONLY on the final layer.
+bool metal_df2_cow_materialize_f16(const void* pfx_kring, const void* pfx_vring, const void* pfx_tag,
+                                   void* priv_kring, void* priv_vring, void* priv_tag,
+                                   int ring_slots, int n_kv, int pfx_s,
+                                   int pfx_epoch, int priv_epoch, bool write_tag, void* stream);
 
 // ---- Opt-in Large-M (ncols >= 64) cached per-row INT8 MPP DF2 GEMM (STRATA_METAL_DF2_LARGE_M, default OFF) ----
 
