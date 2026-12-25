@@ -404,7 +404,6 @@ MetalTierDefaults metal_tier_defaults(const MetalHwTopo& topo, bool autotune) no
         d.batch_idx_seqs = true;
 
         // Apple10 Phase 4B Verified Suite (apple10-64g+ and apple10-ultra-96g+)
-        d.dense_a10_widem = true;
         d.gr_a10_widem = true;
         d.gr_a10_sk_fuse = true;
         d.gr_a10_b32 = true;
@@ -429,6 +428,7 @@ MetalTierDefaults metal_tier_defaults(const MetalHwTopo& topo, bool autotune) no
         d.batch_df2_single_in_prefill = true;
 
         if (is_apple10_ultra_96g_tier(topo)) {
+            d.dense_a10_widem = true;
             d.tree16_adapt = true;
             d.step_r64 = true;
             d.step_r256 = true;

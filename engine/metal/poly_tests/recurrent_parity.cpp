@@ -30,6 +30,12 @@ struct ScopedHwTopo {
     ScopedHwTopo(const ScopedHwTopo&) = delete;
     ScopedHwTopo& operator=(const ScopedHwTopo&) = delete;
 };
+struct ScopedForceM3 {
+    explicit ScopedForceM3(int mode) { md::set_metal_force_m3_override_for_test(mode); }
+    ~ScopedForceM3() { md::set_metal_force_m3_override_for_test(-1); }
+    ScopedForceM3(const ScopedForceM3&) = delete;
+    ScopedForceM3& operator=(const ScopedForceM3&) = delete;
+};
 uint16_t f32_to_bf16_rtne(float v) {
     uint32_t u = 0;
     std::memcpy(&u, &v, 4);
@@ -64,6 +70,7 @@ struct ScopedEnv {
         }
     }
     void set(const char* v) { setenv(name, v, 1); }
+    void unset() { unsetenv(name); }
     ~ScopedEnv() {
         if (had) setenv(name, prev.c_str(), 1);
         else unsetenv(name);
@@ -336,6 +343,195 @@ int test_gdn_wy_m3_msl31_compile_gate() {
     pool->release();
     if (bad == 0) {
         std::printf("gdn_wy_m3 MSL 3.1 compile gate: PASS (8/8 PSOs under LanguageVersion3_1 + MathModeSafe, maxThreads verified)\n");
+    }
+    return bad;
+}
+int test_gdn_wy_m3_routing_priority(g::Stream stream) {
+    int bad = 0;
+    auto expect = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("FAIL: gdn_wy_m3 routing priority: %s\n", msg);
+            ++bad;
+        }
+    };
+
+    // 1. Pure routing priority matrix (covers all Apple10/Apple9, Metal 4/Metal 3, MPP env, and WY_M3 combinations).
+    static_assert(md::select_gdn_wy_backend(/*is_apple10=*/true, -1, true, true, true) == md::GdnWyBackend::Metal4Mpp,
+                  "Apple10 + Metal 4 ready + MPP=default + WY_M3=1 must select gdn_mpp");
+    static_assert(md::select_gdn_wy_backend(/*is_apple10=*/true, -1, false, true, true) == md::GdnWyBackend::Metal3Wy,
+                  "Apple10 + Metal 3 (mpp_ready=false) + MPP=default + WY_M3=1 must fall back to gdn_wy_m3");
+    static_assert(md::select_gdn_wy_backend(/*is_apple10=*/true, 0, true, true, true) == md::GdnWyBackend::Metal3Wy,
+                  "Apple10 + Metal 4 ready + MPP=0 + WY_M3=1 must honor explicit MPP=0 and select gdn_wy_m3");
+    static_assert(md::select_gdn_wy_backend(/*is_apple10=*/false, -1, true, true, true) == md::GdnWyBackend::Metal3Wy,
+                  "Apple9 M4 + MPP=default + WY_M3=1 must select gdn_wy_m3");
+    static_assert(md::select_gdn_wy_backend(/*is_apple10=*/false, -1, false, true, true) == md::GdnWyBackend::Metal3Wy,
+                  "Apple9 M4 + Metal 3 + MPP=default + WY_M3=1 must select gdn_wy_m3");
+    static_assert(md::select_gdn_wy_backend(/*is_apple10=*/false, 1, true, true, true) == md::GdnWyBackend::Metal4Mpp,
+                  "Apple9 M4 + Metal 4 ready + explicit MPP=1 + WY_M3=1 must select gdn_mpp");
+    static_assert(md::select_gdn_wy_backend(/*is_apple10=*/true, -1, true, false, true) == md::GdnWyBackend::Metal4Mpp,
+                  "Apple10 + Metal 4 ready + MPP=default + WY_M3=0 must select gdn_mpp");
+    static_assert(md::select_gdn_wy_backend(/*is_apple10=*/true, -1, false, false, true) == md::GdnWyBackend::Legacy,
+                  "Apple10 + Metal 3 + MPP=default + WY_M3=0 must fall back to legacy");
+    static_assert(md::select_gdn_wy_backend(/*is_apple10=*/false, -1, true, false, true) == md::GdnWyBackend::Legacy,
+                  "Apple9 M4 + MPP=default + WY_M3=0 must fall back to legacy");
+    static_assert(md::select_gdn_wy_backend(/*is_apple10=*/true, 0, true, true, false) == md::GdnWyBackend::Legacy,
+                  "WY_M3 enabled but not ready with MPP=0 must fall back to legacy");
+    static_assert(!md::should_try_gdn_wy_m3(/*gdn_mpp_ran=*/true, true, true),
+                  "should_try_gdn_wy_m3 must return false when gdn_mpp already ran");
+    static_assert(md::should_try_gdn_wy_m3(/*gdn_mpp_ran=*/false, true, true),
+                  "should_try_gdn_wy_m3 must return true when gdn_mpp did not run and WY_M3 is enabled & ready");
+    static_assert(!md::should_try_gdn_wy_m3(/*gdn_mpp_ran=*/false, false, true),
+                  "should_try_gdn_wy_m3 must return false when WY_M3 is disabled");
+    static_assert(!md::should_try_gdn_wy_m3(/*gdn_mpp_ran=*/false, true, false),
+                  "should_try_gdn_wy_m3 must return false when WY_M3 is not ready");
+
+    // 2. Live GPU dispatch priority verification across BOTH call sites
+    //    (gdn_conv4_step_sigmoid_strided_try and gdn_step_strided, FP32 + BF16 state):
+    //    - gdn_mpp allocates from GdnMppStore and leaves DqStore at 0 B.
+    //    - gdn_wy_m3 leases DqStore (dq_store_cap_bytes() > 0).
+    //    - Legacy poly_gdn_norm mutates qkv in place (whereas both WY paths leave qkv untouched).
+    const int dim = 128, heads = 4, keys = 2, rows = 64;
+    const int conv_dim = (2 * keys + heads) * dim;
+    const int d_inner = heads * dim;
+    const int stride = conv_dim + d_inner + 2 * heads;
+    const size_t qkv_n = size_t(rows) * size_t(conv_dim);
+    const size_t st_n = size_t(heads) * size_t(dim) * size_t(dim);
+
+    auto pack = values(size_t(rows) * size_t(stride), 0.7f);
+    auto cw = values(size_t(conv_dim) * 4, 0.3f);
+    auto cs0 = values(size_t(conv_dim) * 3, 0.2f);
+    auto dt = values(size_t(heads), 0.1f);
+    std::vector<float> dec = {-0.05f, -0.25f, -0.55f, -1.20f};
+    auto st0 = values(st_n, 0.04f);
+    auto st0_bf = pack_bf16(st0);
+    auto norm = values(size_t(dim), 0.1f);
+    for (auto& v : norm) v += 1.0f;
+    std::vector<float> qkv_only(qkv_n);
+    for (int r = 0; r < rows; ++r) {
+        const float* row = pack.data() + size_t(r) * size_t(stride);
+        std::copy(row, row + conv_dim, qkv_only.data() + size_t(r) * size_t(conv_dim));
+    }
+
+    Buffer dpack(pack), dcw(cw), ddt(dt), ddec(dec), dnorm(norm);
+    Buffer dcs(cs0), dst(st0), dst_bf(st_n * 2), dout(size_t(rows) * size_t(d_inner) * 4);
+    dst_bf.put(st0_bf.data(), st_n * 2);
+
+    // Probe whether this OS/GPU can compile Metal 4 gdn_mpp pipelines (FP32 and BF16).
+    bool host_has_m4_mpp = false;
+    bool host_has_m4_mpp_bf16 = false;
+    {
+        ScopedForceM3 allow_m4(0);
+        ScopedGdnWyM3 disable_m3(0);
+        ScopedEnv mpp_env("STRATA_METAL_GDN_MPP");
+        mpp_env.set("1");
+        host_has_m4_mpp = p::gdn_conv4_step_sigmoid_strided_try(
+            dpack.as(), stride, dcs.as(), dcw.as(),
+            dpack.as() + conv_dim + d_inner + heads, dpack.as() + conv_dim + d_inner, stride,
+            ddt.as(), ddec.as(), dst.as(), dpack.as() + conv_dim, stride, dnorm.as(),
+            dout.as(), nullptr, dim, heads, keys, rows, 1e-5f, stream);
+        host_has_m4_mpp_bf16 = p::metal_gdn_conv4_step_sigmoid_strided_bf16_try(
+            dpack.as(), stride, dcs.as(), dcw.as(),
+            dpack.as() + conv_dim + d_inner + heads, dpack.as() + conv_dim + d_inner, stride,
+            ddt.as(), ddec.as(), dst_bf.as(), dpack.as() + conv_dim, stride, dnorm.as(),
+            dout.as(), nullptr, dim, heads, keys, rows, 1e-5f, stream);
+        ck(g::stream_synchronize(stream));
+    }
+
+    auto verify_live_case = [&](const char* label, bool is_apple10, int force_m3,
+                                const char* mpp_env_val, md::GdnWyBackend want, bool check_bf16) {
+        md::MetalHwTopo topo = md::hw_topo();
+        topo.is_apple10 = is_apple10;
+        ScopedHwTopo topo_guard(topo);
+        ScopedForceM3 fm3_guard(force_m3);
+        ScopedGdnWyM3 m3_guard(1);
+        ScopedEnv mpp_env("STRATA_METAL_GDN_MPP");
+        if (mpp_env_val) mpp_env.set(mpp_env_val);
+        else mpp_env.unset();
+
+        const bool want_dq = (want == md::GdnWyBackend::Metal3Wy);
+        auto check_conv4 = [&](bool state_bf16) {
+            md::dq_store_release_uncaptured(stream);
+            expect(md::dq_store_cap_bytes() == 0, "DqStore must be 0 B before routing probe");
+            Buffer dcs_c(cs0), dst_c(st0), dst_cbf(st_n * 2), dout_c(size_t(rows) * size_t(d_inner) * 4);
+            if (state_bf16) dst_cbf.put(st0_bf.data(), st_n * 2);
+            const bool ran = state_bf16
+                ? p::metal_gdn_conv4_step_sigmoid_strided_bf16_try(
+                      dpack.as(), stride, dcs_c.as(), dcw.as(),
+                      dpack.as() + conv_dim + d_inner + heads, dpack.as() + conv_dim + d_inner, stride,
+                      ddt.as(), ddec.as(), dst_cbf.as(), dpack.as() + conv_dim, stride, dnorm.as(),
+                      dout_c.as(), nullptr, dim, heads, keys, rows, 1e-5f, stream)
+                : p::gdn_conv4_step_sigmoid_strided_try(
+                      dpack.as(), stride, dcs_c.as(), dcw.as(),
+                      dpack.as() + conv_dim + d_inner + heads, dpack.as() + conv_dim + d_inner, stride,
+                      ddt.as(), ddec.as(), dst_c.as(), dpack.as() + conv_dim, stride, dnorm.as(),
+                      dout_c.as(), nullptr, dim, heads, keys, rows, 1e-5f, stream);
+            ck(g::stream_synchronize(stream));
+            const size_t dq_after = md::dq_store_cap_bytes();
+            md::dq_store_release_uncaptured(stream);
+            if (!ran || (dq_after > 0) != want_dq) {
+                std::printf("FAIL: gdn_wy_m3 routing [%s] conv4(%s): ran=%d dq_cap=%zu (want %s)\n",
+                            label, state_bf16 ? "bf16" : "f32", int(ran), dq_after,
+                            want_dq ? "gdn_wy_m3 (dq>0)" : "gdn_mpp (dq==0)");
+                ++bad;
+            }
+        };
+        auto check_step = [&](bool state_bf16) {
+            md::dq_store_release_uncaptured(stream);
+            expect(md::dq_store_cap_bytes() == 0, "DqStore must be 0 B before gdn_step routing probe");
+            Buffer dqkv_c(qkv_only), dst_c(st0), dst_cbf(st_n * 2), dout_c(size_t(rows) * size_t(d_inner) * 4);
+            if (state_bf16) dst_cbf.put(st0_bf.data(), st_n * 2);
+            if (state_bf16) {
+                p::metal_gdn_step_sigmoid_strided_bf16(
+                    dqkv_c.as(), dpack.as() + conv_dim + d_inner + heads,
+                    dpack.as() + conv_dim + d_inner, stride, ddt.as(), ddec.as(),
+                    dst_cbf.as(), dpack.as() + conv_dim, stride, dnorm.as(),
+                    dout_c.as(), nullptr, dim, heads, keys, rows, 1e-5f, stream);
+            } else {
+                p::gdn_step_strided(
+                    dqkv_c.as(), dpack.as() + conv_dim + d_inner + heads,
+                    dpack.as() + conv_dim + d_inner, stride, ddt.as(), ddec.as(),
+                    dst_c.as(), dpack.as() + conv_dim, stride, dnorm.as(),
+                    dout_c.as(), nullptr, dim, heads, keys, rows, 1e-5f, stream);
+            }
+            ck(g::stream_synchronize(stream));
+            const size_t dq_after = md::dq_store_cap_bytes();
+            md::dq_store_release_uncaptured(stream);
+            const auto qkv_after = dqkv_c.read(qkv_n);
+            const bool qkv_untouched = (std::memcmp(qkv_after.data(), qkv_only.data(), qkv_n * sizeof(float)) == 0);
+            if (!qkv_untouched || (dq_after > 0) != want_dq) {
+                std::printf("FAIL: gdn_wy_m3 routing [%s] step(%s): qkv_untouched=%d dq_cap=%zu (want %s)\n",
+                            label, state_bf16 ? "bf16" : "f32", int(qkv_untouched), dq_after,
+                            want_dq ? "gdn_wy_m3 (dq>0)" : "gdn_mpp (dq==0)");
+                ++bad;
+            }
+        };
+
+        check_conv4(false);
+        check_step(false);
+        if (check_bf16) {
+            check_conv4(true);
+            check_step(true);
+        }
+    };
+
+    if (host_has_m4_mpp) {
+        verify_live_case("Apple10 + Metal 4 ready + MPP=default + WY_M3=1",
+                         /*is_apple10=*/true, /*force_m3=*/0, /*mpp_env_val=*/nullptr,
+                         md::GdnWyBackend::Metal4Mpp, host_has_m4_mpp_bf16);
+    }
+    verify_live_case("Apple10 + Metal 3 (gdn_mpp_ready=false) + MPP=default + WY_M3=1",
+                     /*is_apple10=*/true, /*force_m3=*/1, /*mpp_env_val=*/nullptr,
+                     md::GdnWyBackend::Metal3Wy, /*check_bf16=*/true);
+    verify_live_case("Apple10 + Metal 4 ready + MPP=0 + WY_M3=1",
+                     /*is_apple10=*/true, /*force_m3=*/0, /*mpp_env_val=*/"0",
+                     md::GdnWyBackend::Metal3Wy, /*check_bf16=*/true);
+    verify_live_case("Apple9 M4 + MPP=default + WY_M3=1",
+                     /*is_apple10=*/false, /*force_m3=*/0, /*mpp_env_val=*/nullptr,
+                     md::GdnWyBackend::Metal3Wy, /*check_bf16=*/true);
+
+    if (bad == 0) {
+        std::printf("gdn_wy_m3 routing priority matrix: PASS (pure matrix + live conv4 & step dispatch; host_m4_mpp=%d, host_m4_mpp_bf16=%d)\n",
+                    int(host_has_m4_mpp), int(host_has_m4_mpp_bf16));
     }
     return bad;
 }
@@ -969,6 +1165,9 @@ int main(){
 
         // 1. Strict MSL 3.1 + MathModeSafe compile gate for all 8 kernel PSOs (F32 + BF16).
         bad += test_gdn_wy_m3_msl31_compile_gate();
+
+        // 1b. Routing priority matrix (gdn_mpp Metal 4 first -> gdn_wy_m3 Metal 3 fallback -> legacy).
+        bad += test_gdn_wy_m3_routing_priority(stream);
 
         // 2. Default-OFF, zero-persistent-VRAM (via production dq_cache_free on simulated 32 GiB tier),
         //    and stream-capture non-pinning checks.

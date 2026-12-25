@@ -4,6 +4,8 @@
 //
 // Zero CUDA/HIP/Windows headers so all backends and standalone host unit tests share the exact logic.
 
+#include "cuda_hw_topo.hpp"
+
 #include <cstdint>
 #include <cstdlib>
 
@@ -37,16 +39,18 @@ constexpr bool parse_nvfp4_down_scatter_env(const char* val) noexcept {
            detail::nvfp4_down_scatter_ieq(val, "yes");
 }
 
-/// Process-cached opt-in check for STRATA_POLY_NVFP4_DOWN_SCATTER (default OFF).
+/// Process-level check for STRATA_POLY_NVFP4_DOWN_SCATTER (explicit env overrides CudaTierDefaults).
 /// Compiles to false on Metal, SYCL, and HIP builds.
 inline bool nvfp4_down_scatter_enabled() noexcept {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
-    !defined(GGML_USE_HIP) && !defined(__HIPCC__)
-    static const bool enabled = []() noexcept {
+    !defined(GGML_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+    static const int env = []() noexcept {
         const char* val = std::getenv("STRATA_POLY_NVFP4_DOWN_SCATTER");
-        return val != nullptr && parse_nvfp4_down_scatter_env(val);
+        if (!val || !*val) return -1;
+        return parse_nvfp4_down_scatter_env(val) ? 1 : 0;
     }();
-    return enabled;
+    if (env >= 0) return env != 0;
+    return cuda_detail::active_cuda_tier_defaults().nvfp4_down_scatter;
 #else
     return false;
 #endif

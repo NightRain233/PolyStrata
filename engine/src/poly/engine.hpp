@@ -512,7 +512,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 62;
+constexpr uint32_t kPolyEngineAbiRev = 64;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -533,6 +533,7 @@ struct PolyEngineAbiLayout {
     size_t eng_split_off;
 };
 
+struct DispatchPathState;
 struct DispatchSummary;
 class Engine;
 
@@ -1611,6 +1612,8 @@ protected:
     /// Number of architecture-private graphs (outside graphs_/rec_made_) currently held and reclaimable by
     /// on_drop_recordings().
     virtual size_t arch_graph_count() const noexcept { return 0; }
+    /// Append architecture-specific startup dispatch path states for TTRACE dispatch_summary.
+    virtual void collect_arch_dispatch_paths(std::vector<DispatchPathState>& paths) const;
     /// Whether the model has a top-level output_norm.weight tensor (false for Qwen4, which uses output_hc_*).
     virtual bool has_output_norm() const { return true; }
     /// Width in floats of one row stored in hn_ for the draft block (n_embd_ by default; hc * n_embd_ for Qwen4).
@@ -1791,6 +1794,8 @@ protected:
     virtual bool reads_by_layer() const { return true; }
     /// Whether this architecture supports whole-layer token-aggregated streaming MoE prefill (--moe-agg).
     virtual bool supports_moe_agg() const { return false; }
+    /// Whether early alloc_caches() latched an auto-promoted FP16 QSA index pool that requires TC.
+    virtual bool latched_idx_pool_fp16_tc() const noexcept { return false; }
     /// Per-token scratch floats preserved from layer_head() to layer_tail() across Phase B (e.g. Qwen4 gr_inj_ffn_).
     virtual int agg_tail_state_floats() const { return 0; }
     virtual float* agg_tail_state_ptr() { return nullptr; }
@@ -2228,6 +2233,7 @@ protected:
     void read_expert_weights(const Shards& source, int il, Layer& L) const;
     void load_moe(int il, bool shared = true);
     void alloc();
+    void ensure_gpu_topk_buffers();
     void shared_scratch();
     float* draft_input(const int32_t* tokens, int64_t row, const float* h, int n);
     virtual void draft_rows(const int32_t* tokens, int first, int n);
@@ -4270,6 +4276,7 @@ protected:
     std::vector<PoolSize> pool_sizes_;
     std::vector<uint8_t> pool_size_of_;   ///< per layer: its experts' place in pool_sizes_
     bool ram_experts_all_asked_ = false;  ///< --ram-experts-mib -1 given, not settled by the automatic pool
+    bool ram_experts_cap_asked_ = false;  ///< explicit --ram-experts-mib N (>= 0) given, not settled automatically
     size_t pool_bytes_ = 0;               ///< of Options::ram_experts_mib, what the GGUF slots take
     bool pool_uncached_ = false;          ///< cgroup limit or opt-in --pool-uncached: read_file() bypasses OS file cache
     bool stage_uncached_ = false;         ///< cyclic-scan uncached cold-expert prefill staging (F_NOCACHE / O_DIRECT)

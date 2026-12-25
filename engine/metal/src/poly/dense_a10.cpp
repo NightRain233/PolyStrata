@@ -5,6 +5,7 @@
 #include "hw_topo.hpp"
 #include "launch.hpp"
 #include "moe_mpp.hpp"
+#include "poly_prof.hpp"
 #include "quantized.hpp"
 #include "repack.hpp"
 #include "strata/quant/types.hpp"
@@ -924,10 +925,10 @@ bool dispatch_many_cfg(int type, const void* const* ws, const void* x_h, float* 
         return false;
     }
 
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode,
-                                    total_w_bytes + x_bytes + total_y_bytes,
-                                    2ULL * uint64_t(rows) * uint64_t(ni) * total_no});
+    if (__builtin_expect(metal_prof_any_active(), 0)) {
+        metal_prof_hint(gpu::metal::ProfCat::GemvDecode,
+                        total_w_bytes + x_bytes + total_y_bytes,
+                        2ULL * uint64_t(rows) * uint64_t(ni) * total_no);
     }
 
     const auto rc = gpu::metal::dispatch(static_cast<gpu::Stream>(stream), pipe, &a, sizeof(a),
@@ -978,10 +979,10 @@ bool dispatch_q6k_v2(const void* w, const void* x_h, float* y,
         gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W};
     const size_t sizes[3] = {x_bytes, w_bytes, y_bytes};
 
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode,
-                                    w_bytes + x_bytes + y_bytes,
-                                    2ULL * uint64_t(rows) * uint64_t(ni) * uint64_t(no)});
+    if (__builtin_expect(metal_prof_any_active(), 0)) {
+        metal_prof_hint(gpu::metal::ProfCat::GemvDecode,
+                        w_bytes + x_bytes + y_bytes,
+                        2ULL * uint64_t(rows) * uint64_t(ni) * uint64_t(no));
     }
 
     const char* kname = nullptr;
@@ -1026,8 +1027,8 @@ void dense_a10_f32_to_half_raw(const float* src, void* dst_h, int total, void* s
 
     const size_t src_b = size_t(total) * 4ULL;
     const size_t dst_b = size_t(total) * 2ULL;
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem, src_b + dst_b, 0ULL});
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::NormElem, src_b + dst_b, 0ULL);
     }
     const gpu::metal::Access modes[2] = {gpu::metal::Access::R, gpu::metal::Access::W};
     const size_t sizes[2] = {src_b, dst_b};
@@ -1049,8 +1050,8 @@ void dense_a10_swiglu_to_half_raw(const float* gate, const float* up, void* dst_
 
     const size_t in_b = size_t(total) * 4ULL;
     const size_t dst_b = size_t(total) * 2ULL;
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem, 2ULL * in_b + dst_b, 4ULL * uint64_t(total)});
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::NormElem, 2ULL * in_b + dst_b, 4ULL * uint64_t(total));
     }
     const gpu::metal::Access modes[3] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W};
     const size_t sizes[3] = {in_b, in_b, dst_b};
@@ -1257,10 +1258,10 @@ bool dense_a10_simt_k8_raw(const void* const* ws, const void* x_h, float* const*
     char kname[64];
     std::snprintf(kname, sizeof kname, "poly_a10_dense_simt_k8_k%d_r%d", k_sg, rows);
     const uint32_t threads = 128u;
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode,
-                                    prep.total_bytes,
-                                    2ULL * uint64_t(rows) * uint64_t(ni) * prep.total_no});
+    if (__builtin_expect(metal_prof_any_active(), 0)) {
+        metal_prof_hint(gpu::metal::ProfCat::GemvDecode,
+                        prep.total_bytes,
+                        2ULL * uint64_t(rows) * uint64_t(ni) * prep.total_no);
     }
     dispatch(kSimtLibName, dense_a10_simt_source(), kname, prep.args, stream,
              {prep.total_tiles, 1u, 1u}, threads, {prep.ptrs, prep.nres, true, nullptr, prep.modes, prep.sizes},
@@ -1291,10 +1292,10 @@ bool dense_a10_mul_many_f16_pipe16_k8_d(const void* const* ws, const void* x_h, 
         return false;
     }
 
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode,
-                                    prep.total_bytes,
-                                    2ULL * uint64_t(rows) * uint64_t(ni) * prep.total_no});
+    if (__builtin_expect(metal_prof_any_active(), 0)) {
+        metal_prof_hint(gpu::metal::ProfCat::GemvDecode,
+                        prep.total_bytes,
+                        2ULL * uint64_t(rows) * uint64_t(ni) * prep.total_no);
     }
 
     const auto rc = gpu::metal::dispatch(static_cast<gpu::Stream>(stream), pipe, &prep.args, sizeof(prep.args),
@@ -1409,10 +1410,10 @@ bool dense_a10_simt_k8_h16_raw(const void* const* ws, const void* x_h, float* co
     char kname[64];
     std::snprintf(kname, sizeof kname, "poly_a10_dense_simt_k8_h16_k%d_r%d", k_sg, rows);
     const uint32_t threads = 128u;
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode,
-                                    prep.total_bytes,
-                                    2ULL * uint64_t(rows) * uint64_t(ni) * prep.total_no});
+    if (__builtin_expect(metal_prof_any_active(), 0)) {
+        metal_prof_hint(gpu::metal::ProfCat::GemvDecode,
+                        prep.total_bytes,
+                        2ULL * uint64_t(rows) * uint64_t(ni) * prep.total_no);
     }
     dispatch(kSimtLibName, dense_a10_simt_source(), kname, prep.args, stream,
              {prep.total_tiles, 1u, 1u}, threads, {prep.ptrs, prep.nres, true, nullptr, prep.modes, prep.sizes},

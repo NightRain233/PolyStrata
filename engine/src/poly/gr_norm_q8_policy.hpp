@@ -2,6 +2,8 @@
 // activation quantization (STRATA_POLY_GR_NORM_Q8_FUSED=1, default OFF).
 #pragma once
 
+#include "cuda_hw_topo.hpp"
+
 #include <cstdlib>
 
 namespace strata::poly {
@@ -38,15 +40,18 @@ constexpr bool parse_gr_norm_q8_fused_env(const char* val) noexcept {
            detail::gr_norm_q8_eq_ascii_ci(val, "on") || detail::gr_norm_q8_eq_ascii_ci(val, "yes");
 }
 
-/// True when opt-in CUDA fused GR norm -> q8_planes activation quantization is enabled (default OFF).
-/// Always false on Metal, SYCL, and HIP.
+/// True when CUDA fused GR norm -> q8_planes activation quantization is enabled
+/// (explicit env overrides CudaTierDefaults; always false on Metal, SYCL, and HIP).
 inline bool gr_norm_q8_fused_enabled() noexcept {
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
-    static const bool on = []() noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+    static const int env = []() noexcept {
         const char* v = std::getenv("STRATA_POLY_GR_NORM_Q8_FUSED");
-        return v != nullptr && parse_gr_norm_q8_fused_env(v);
+        if (!v || !*v) return -1;
+        return parse_gr_norm_q8_fused_env(v) ? 1 : 0;
     }();
-    return on;
+    if (env >= 0) return env != 0;
+    return cuda_detail::active_cuda_tier_defaults().gr_norm_q8_fused;
 #else
     return false;
 #endif
@@ -70,6 +75,18 @@ struct GrNormQ8Eligibility {
     int inject_n_in = 0;
     int inject_n_out = 0;
 };
+
+/// Pure predicate for whether `w.up` in `Qwen4::gr_up_tc_ready()` can be dequantized to BF16
+/// via `prefill_q8::dequant_planes_to_bf16` (kTypeQ8Planes) or `strata::kernels::dequant_bf16`.
+constexpr bool gr_up_bf16_dequant_ready(int w_up_type, bool strata_dequant_supported,
+                                        int w_up_n_out, int w_up_n_in,
+                                        bool w_up_aligned16, bool gr_wup_aligned16) noexcept {
+    if (w_up_type == kGrNormQ8TypeQ8Planes) {
+        return w_up_n_out > 0 && w_up_n_in > 0 && (w_up_n_in % 32) == 0 &&
+               w_up_aligned16 && gr_wup_aligned16;
+    }
+    return strata_dequant_supported;
+}
 
 /// Pure eligibility predicate for fused GR norm -> direct q8_planes activation quantization + DenseTc::mul_q8_prepared.
 constexpr bool gr_norm_q8_fused_eligible(const GrNormQ8Eligibility& e) noexcept {

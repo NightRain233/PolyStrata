@@ -78,6 +78,8 @@ CVEC_STATE = {"loaded": False, "enabled": True}
 
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
+from serve import trace_env_audit  # noqa: E402
+from serve.trace_env_audit import find_unknown_strata_envs  # noqa: E402, F401
 from serve.server_parts.anthropic_api import (  # noqa: F401  (moved unchanged, file split)
     anthropic_collect,
 )
@@ -181,6 +183,7 @@ from serve.server_parts.core import (  # noqa: F401  (moved unchanged, file spli
 from serve.server_parts.end_tokens import (  # noqa: F401  (moved unchanged, file split)
     end_token_ids,
 )
+from serve.server_parts import vision_preencode
 from serve.server_parts.vision_shm import (
     VisionMetaRef,
     VisionMixedRef,
@@ -7525,7 +7528,7 @@ class StrataEngine:
                                 prompt, cvec=my_cvec, cand_slot=slot, radix_prefix=radix_prefix,
                             )
                             if (
-                                pre_warm_unread_epoch == self.__dict__.get("_slot_hint_epoch", 0)
+                                pre_warm_unread_epoch == cur_epoch
                                 and isinstance(pre_warm_unread_est, int) and not isinstance(pre_warm_unread_est, bool)
                                 and 0 < pre_warm_unread_est < lead_held_unread
                             ):
@@ -9209,6 +9212,7 @@ class Vision:
         self.proc = None
         self.stopped = True
         self.lock = threading.Lock()
+        self.frame_store = vision_preencode.FrameStore()
         self.cache: dict[str, tuple[Path, int]] = {}
         self.meta_cache: collections.OrderedDict[str, tuple[int, int, int]] = collections.OrderedDict()
         # opt-in (the vision section's "elastic": true, with the config's "vram_elastic"): the encoder starts with the
@@ -10629,16 +10633,7 @@ def trace_events_args(args: list[str], exe: str | None = None, cfg: dict | None 
     """Opt-in lightweight engine trace control lines (TTRACE) via --trace-events, cfg["trace_events"], or STRATA_TRACE_EVENTS."""
     if "--trace-events" in args:
         return args
-    want = cfg.get("trace_events") if isinstance(cfg, dict) else None
-    if not isinstance(want, bool):
-        cfg_env = cfg.get("env") if isinstance(cfg, dict) else None
-        if isinstance(cfg_env, dict) and "STRATA_TRACE_EVENTS" in cfg_env:
-            val = cfg_env.get("STRATA_TRACE_EVENTS")
-            raw = "" if val is None else str(val).strip().lower()
-        else:
-            raw = (os.environ.get("STRATA_TRACE_EVENTS") or "").strip().lower()
-        want = raw in ("1", "true", "yes", "on")
-    if not want:
+    if not trace_env_audit.trace_events_enabled(cfg=cfg, environ=os.environ, args=args):
         return args
     if not exe or engine_has_text(exe, b"--trace-events") is not True:
         return args
@@ -11597,6 +11592,7 @@ class Service:
         # so it is off unless the config's "api_monitor" (or --api-monitor) turns it on
         self.api_monitor = False
         self.api_requests = collections.deque(maxlen=100)  # bounded I/O in memory; no headers or API keys
+        self.env_audit: dict | None = None
         self.request_trace = threading.local()
         self.history = collections.deque(maxlen=500)    # the last finished requests, newest last (GET /metrics)
         # since the server started (the Monitor's totals, issue #35)
@@ -12023,11 +12019,16 @@ class Service:
         )
 
     def _batch_slots_busy(self) -> bool:
-        slot_cv = getattr(self.engine, "slot_cv", None)
-        if slot_cv is not None:
-            with slot_cv:
-                return any(getattr(self.engine, "slot_busy", ()))
-        return any(getattr(self.engine, "slot_busy", ()))
+        engines = getattr(self.engine, "engines", None)
+        for eng in (engines if engines is not None else (self.engine,)):
+            slot_cv = getattr(eng, "slot_cv", None)
+            if slot_cv is not None:
+                with slot_cv:
+                    if any(getattr(eng, "slot_busy", ())):
+                        return True
+            elif any(getattr(eng, "slot_busy", ())):
+                return True
+        return False
 
     @contextlib.contextmanager
     def _hold_batch_ctl(self):
@@ -13827,18 +13828,30 @@ class Service:
         if not self.fifo.acquire(blocking=False):
             return "busy"
         try:
-            if not self.engine.alive():
-                self._release_orphan_encoder()                  # POST /unload gives the card back even when the engine already died (#4352)
-                return "not loaded"
             with self.status_lock:
                 if self.status.get("busy") or self.status.get("queued"):
                     return "busy"
-            if idle_for is not None and time.time() - (self.last_request_at or self.started_at) < idle_for:
+            gate = getattr(self, "gate", None)
+            if gate is not None:
+                with getattr(gate, "_cond", contextlib.nullcontext()):
+                    if gate.users or gate.switching is not None:
+                        return "busy"
+            store = getattr(self.vision, "frame_store", None)
+            if store is not None and not store.worker.acquire(blocking=False):
                 return "busy"
-            self.engine.unload()
-            if self.vision is not None and hasattr(self.vision, "unload"):
-                self.vision.unload()
-            self.vision_held = False
+            try:
+                if not self.engine.alive():
+                    self._release_orphan_encoder()                  # POST /unload gives the card back even when the engine already died (#4352)
+                    return "not loaded"
+                if idle_for is not None and time.time() - (self.last_request_at or self.started_at) < idle_for:
+                    return "busy"
+                self.engine.unload()
+                if self.vision is not None and hasattr(self.vision, "unload"):
+                    self.vision.unload()
+                self.vision_held = False
+            finally:
+                if store is not None:
+                    store.worker.release()
             print(f"[strata] model unloaded{f' after {idle_for:.0f} s idle' if idle_for else ''}; "
                   "the next request loads it again", flush=True)
             return "unloaded"
@@ -14105,17 +14118,54 @@ class Service:
                 "hardware_static": static, "history": tel["history"],
                 "bottleneck": diagnose_bottleneck(live, tel["now"], engine), "time": now}
 
+    def record_env_audit(self, ev: dict | None) -> None:
+        """Attach a startup env_audit TTRACE event to this Service and its engine trace ring."""
+        if not isinstance(ev, dict):
+            return
+        self.env_audit = ev
+        eng = getattr(self, "engine", None)
+        buf = getattr(eng, "trace_events", None) if eng is not None else None
+        if buf is not None:
+            def _insert() -> None:
+                ev_ts = ev.get("ts_ms")
+                first_ts = buf[0].get("ts_ms") if buf and isinstance(buf[0], dict) else None
+                maxlen = getattr(buf, "maxlen", None)
+                if (
+                    hasattr(buf, "appendleft")
+                    and isinstance(ev_ts, (int, float))
+                    and not isinstance(ev_ts, bool)
+                    and isinstance(first_ts, (int, float))
+                    and not isinstance(first_ts, bool)
+                    and ev_ts <= first_ts
+                    and (maxlen is None or len(buf) < maxlen)
+                ):
+                    buf.appendleft(ev)
+                else:
+                    buf.append(ev)
+
+            lock = getattr(eng, "_trace_lock", None)
+            if lock is not None:
+                with lock:
+                    _insert()
+            else:
+                _insert()
+
     def trace_snapshot(self, since_ms: int | None = None, until_ms: int | None = None) -> dict:
         """GET /v1/trace: bounded ring buffer of lightweight engine trace events for external profilers."""
         now_ms = int(time.time() * 1000)
         raw_events: list[dict] = []
         binary_trace = False
         dispatch_summary: dict | None = None
+        env_audit: dict | None = getattr(self, "env_audit", None)
+        if not isinstance(env_audit, dict):
+            env_audit = None
         eng = getattr(self, "engine", None)
+        has_eng_trace_buf = False
         if eng is not None:
             binary_trace = bool(getattr(eng, "binary_trace_events", False))
             lock = getattr(eng, "_trace_lock", None)
             buf = getattr(eng, "trace_events", None)
+            has_eng_trace_buf = buf is not None
             if lock is not None:
                 with lock:
                     if buf is not None:
@@ -14129,7 +14179,13 @@ class Service:
                 ds = getattr(eng, "dispatch_summary", None)
                 if isinstance(ds, dict):
                     dispatch_summary = ds
-        if not raw_events:
+        if env_audit is not None and not has_eng_trace_buf:
+            raw_events.append(env_audit)
+        has_non_audit_events = any(
+            isinstance(e, dict) and e.get("kind") != "env_audit"
+            for e in raw_events
+        )
+        if not has_non_audit_events:
             with self.status_lock:
                 hist = list(self.history)
             for rec in hist:
@@ -14186,6 +14242,8 @@ class Service:
             if until_ms is not None and start_ts > until_ms:
                 continue
             events.append(ev)
+        if env_audit is not None and len(events) > 1:
+            events.sort(key=lambda e: e["ts_ms"])
         snap = {
             "schema": "polystrata.trace/v1",
             "server_time_ms": now_ms,
@@ -14199,6 +14257,8 @@ class Service:
         }
         if dispatch_summary is not None:
             snap["dispatch_summary"] = dispatch_summary
+        if env_audit is not None:
+            snap["env_audit"] = env_audit
         return snap
 
     def prometheus(self) -> str:
@@ -20298,6 +20358,17 @@ def make_handler(svc: Service):
                     except EngineDied as e:
                         self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                     return
+                if path == "/v1/vision/preencode":
+                    if not vision_preencode.enabled():
+                        return self._json(404, {"error": {"message": "preencode disabled"}})
+                    model_err = svc.check_model(req)
+                    if model_err is not None:
+                        return self._json(404, {"error": model_err})
+                    owner = vision_preencode.scope(getattr(self, "headers", None) or {})
+                    self.cancel = threading.Event()
+                    self._watch_client(self.cancel)
+                    code, reply = vision_preencode.preencode(svc, owner, req, self.cancel)
+                    return self._json(code, reply)
                 self._ephemeral_skip = None
                 if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
                     model_err = svc.check_model(req)
@@ -20335,6 +20406,13 @@ def make_handler(svc: Service):
                                                      "the engine again", "type": "server_error"}}
                     self._json(code, body)
                 elif path == "/v1/chat/completions":
+                    headers = getattr(self, "headers", None) or {}
+                    if self._ephemeral_skip is None and vision_preencode._header(headers, "x-skydive-frames") == "1":
+                        if not vision_preencode.enabled() or svc.vision is None:
+                            return self._json(409, {"missingKeys": [], "error": "frame cache unavailable"})
+                        missing = svc.vision.frame_store.hydrate(vision_preencode.scope(headers), req.get("messages"))
+                        if missing:
+                            return self._json(409, {"missingKeys": missing})
                     if decision is not None:
                         self.cancel._strata_decision = decision
                     self._openai(req)
@@ -21690,7 +21768,7 @@ def _cuda_elastic_budget_enabled() -> bool:
 
 
 def _cuda_visible_devices(cfg: dict) -> tuple[bool, list[str]]:
-    """Effective CUDA_VISIBLE_DEVICES matching child_env(cfg) precedence (cfg['env'] over os.environ)."""
+    """Effective CUDA_VISIBLE_DEVICES matching child_env precedence (cfg['env'] over os.environ)."""
     cfg_env = cfg.get("env") if isinstance(cfg.get("env"), dict) else {}
     if "CUDA_VISIBLE_DEVICES" in cfg_env:
         raw = str(cfg_env["CUDA_VISIBLE_DEVICES"] or "").strip()
@@ -22682,6 +22760,13 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         settings = model_settings(cfg, overrides)       # #37: the model's own settings, read again at every switch
     except ValueError as e:
         raise SystemExit(f"[strata] config {e}")
+    env_audit_ev = trace_env_audit.audit_startup_envs(
+        os.environ,
+        cfg=cfg,
+        args=cfg.get("args") or (),
+        register_path=ROOT / "data" / "settings-register.json",
+        stderr=sys.stderr,
+    )
     if a.engine == "strata":
         if not cfg:
             ap.error("--engine strata needs --config")
@@ -22705,6 +22790,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                   model_name=default_model_name(cfg), vision=vision,
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False))
+    if env_audit_ev is not None:
+        svc.record_env_audit(env_audit_ev)
     svc.launch_attestation = launch_attestation
     svc.offline = a.offline
     svc.max_queue = max_queue

@@ -2,6 +2,7 @@
 // GPU token_embd gather, GPU-chained MTP pick, and DFlash2 fused greedy accept.
 #include "qwen4_ple_mtp.hpp"
 #include "launch.hpp"
+#include "poly_prof.hpp"
 #include "quantized.hpp"
 
 #include <Metal/Metal.hpp>
@@ -92,9 +93,9 @@ void q4_ple_gather_dequant(const void* ple_table_dev, uint32_t ple_type, size_t 
         size_t(n_heads) * sizeof(uint64_t),
         size_t(rows) * size_t(n_heads) * size_t(head_dim) * sizeof(float),
     };
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
         const uint64_t b = uint64_t(rows) * uint64_t(n_heads) * (uint64_t(row_bytes) + 4ULL * uint64_t(head_dim));
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem, b, 0});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::NormElem, b, 0);
     }
     const std::string kname = std::string("q4_ple_gather_") + suf;
     metal_detail::dispatch("poly_qwen4_ple_mtp", ple_mtp_source(), kname.c_str(), a, stream,
@@ -130,9 +131,9 @@ void q4_embed_gather(const void* tok_embd_dev, uint32_t tok_type, size_t row_byt
         size_t(rows) * sizeof(int32_t),
         size_t(rows) * size_t(streams) * size_t(n_embd) * sizeof(float),
     };
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
         const uint64_t b = uint64_t(rows) * (uint64_t(row_bytes) + 4ULL * uint64_t(streams) * uint64_t(n_embd));
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem, b, 0});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::NormElem, b, 0);
     }
     const std::string kname = std::string("q4_embed_gather_") + suf;
     const uint32_t gx = unquant ? grid_div(size_t(n_embd), 256u) : grid_div(size_t(n_embd), 512u);

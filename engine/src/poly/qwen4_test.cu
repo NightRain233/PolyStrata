@@ -186,9 +186,10 @@ float bf16_to_float(uint16_t h) {
     return f;
 }
 
-// STRATA_POLY_HC_UP_FUSED's kernels: q4_gr_norm_rs_quant (the norm kernels' bits, plus each row's inverse RMS), the
-// silu kernels' BF16 copy of lo, and q4_gr_up_mean_tc (up projection + gate mean, BF16 tensor cores) vs FP64, with
-// its Q8_1 bytes, repeat, graph, token-tail and refusal checks.  Off sm_80+ CUDA the fused kernel must refuse.
+// Fused HC up-projection kernels (used by STRATA_POLY_GR_NORM_Q8_FUSED / STRATA_POLY_HC_FP8_GR_OPT):
+// q4_gr_norm_rs_quant (the norm kernels' bits, plus each row's inverse RMS), the silu kernels' BF16 copy of lo, and
+// q4_gr_up_mean_tc (up projection + gate mean, BF16 tensor cores) vs FP64, with its Q8_1 bytes, repeat, graph,
+// token-tail and refusal checks.  Off sm_80+ CUDA the fused kernel must refuse.
 void test_gr_up_mean_tc(std::mt19937& rng, cudaStream_t st) {
 #if defined(STRATA_USE_HIP) || defined(__HIPCC__)
     const bool tc = false;

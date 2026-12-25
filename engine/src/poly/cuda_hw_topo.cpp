@@ -198,7 +198,7 @@ bool cuda_autotune_enabled() noexcept {
     if (ov >= 0) return ov != 0;
     static const bool env_on = []() noexcept {
         try {
-            return parse_cuda_autotune_env(std::getenv("STRATA_CUDA_AUTOTUNE"), /*default_on=*/false);
+            return parse_cuda_autotune_env(std::getenv("STRATA_CUDA_AUTOTUNE"), /*default_on=*/true);
         } catch (...) {
             return false;
         }
@@ -207,7 +207,7 @@ bool cuda_autotune_enabled() noexcept {
 }
 
 void cuda_autotune_validate_env() {
-    (void) parse_cuda_autotune_env(std::getenv("STRATA_CUDA_AUTOTUNE"), /*default_on=*/false);
+    (void) parse_cuda_autotune_env(std::getenv("STRATA_CUDA_AUTOTUNE"), /*default_on=*/true);
 }
 
 const CudaHwTopo& cuda_hw_topo(int device) noexcept {
@@ -238,6 +238,7 @@ void log_cuda_hw_topo(int device, const CudaTierContext& ctx) {
     const bool at = cuda_autotune_enabled();
     const char* name = !t.device_name.empty() ? t.device_name.c_str() : "CUDA GPU";
     const char* os_str = t.is_windows ? (t.is_wddm ? "win-wddm" : "win-tcc") : "linux";
+    const char* profile = cuda_tier_profile_name(t, ctx, at);
     std::fprintf(stderr,
                  "strata-poly: CUDA topology: %s (sm_%d%d, %d SMs, VRAM=%.1f GiB, RAM=%.1f GiB, %s, "
                  "cuda=%d/%d, all_cached=%s, autotune=%s, profile=%s)\n",
@@ -247,7 +248,42 @@ void log_cuda_hw_topo(int device, const CudaTierContext& ctx) {
                  os_str, t.cuda_runtime_ver, t.cuda_driver_ver,
                  ctx.all_cached ? "yes" : "no",
                  at ? "on" : "off",
-                 cuda_tier_profile_name(t, ctx, at));
+                 profile);
+    if (at && std::strcmp(profile, "off") != 0 && std::strcmp(profile, "baseline") != 0) {
+        const CudaTierDefaults d = cuda_tier_defaults(t, ctx, at);
+        const int active_count = count_active_cuda_tier_features(d);
+        int excl_count = 0;
+        std::string excl;
+        auto add_excl = [&](const char* item) {
+            if (!excl.empty()) excl += ",";
+            excl += item;
+            ++excl_count;
+        };
+        if (cuda_indirect_graph_excluded_by_kv_cow_env(d)) add_excl("cuda_indirect_graph(kv_cow=1)");
+        if (cuda_step_r64_excluded_by_companions_env(d)) add_excl("cuda_step_r64(companion=0)");
+        const bool fp16_excl_tc = cuda_idx_pool_fp16_excluded_by_tc_env(d);
+        const bool fp16_excl_cow = cuda_idx_pool_fp16_excluded_by_kv_cow_env(d);
+        if (fp16_excl_tc) add_excl("idx_pool_fp16(fp16_tc=0)");
+        if (fp16_excl_cow) {
+            if (!excl.empty()) excl += ",";
+            excl += "idx_pool_fp16(kv_cow=1)";
+            if (!fp16_excl_tc) ++excl_count;
+        }
+        const std::string prec = format_cuda_tier_precision_switches(d);
+        const char* prec_str = prec.empty() ? "none" : prec.c_str();
+        const int eff_active = active_count > excl_count ? (active_count - excl_count) : 0;
+        if (!excl.empty()) {
+            std::fprintf(stderr,
+                         "strata-poly: CUDA autotune (%s): %d features active, precision=[%s], exclusions=[%s] "
+                         "(STRATA_CUDA_AUTOTUNE=0 to roll back)\n",
+                         profile, eff_active, prec_str, excl.c_str());
+        } else {
+            std::fprintf(stderr,
+                         "strata-poly: CUDA autotune (%s): %d features active, precision=[%s] "
+                         "(STRATA_CUDA_AUTOTUNE=0 to roll back)\n",
+                         profile, eff_active, prec_str);
+        }
+    }
 }
 
 }  // namespace strata::poly::cuda_detail

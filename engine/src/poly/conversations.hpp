@@ -4232,7 +4232,7 @@ private:
     }
     bool cow2_promote_supported() const noexcept {
         if constexpr (detail::HasKvCowPromoteApi<E>::value) return e_.supports_kv_cow_promote();
-        return cow2_keep_live_supported();
+        return false;
     }
     bool cow2_has_capture_bytes() const noexcept {
         return detail::HasKvCowCaptureBytesAtApi<E>::value || detail::HasKvCowCaptureBytesApi<E>::value;
@@ -4373,43 +4373,49 @@ private:
     }
 
     /// pin_auto_prefix() with a non-destructive 2-segment KV CoW snapshot (hybrid `[0, cow_len)` CoW slab
-    /// + `[cow_len, at)` host-RAM tail rows, plus Metal hierarchical promotion when `at > s.kv_cow_len`
-    /// and `(at % blk) == 0`). Restored::other: no snapshot was taken (the host copy goes on).
+    /// + `[cow_len, at)` host-RAM tail rows). Supports exact reuse, fresh capture (clearing redundant host-RAM
+    /// rows covered by `[0, cow_len)`), hybrid reuse/sub-prefix, and hierarchical promotion (`at > s.kv_cow_len`).
+    /// Restored::other: no snapshot was taken (the host copy goes on).
     Restored pin_auto_prefix_cow2(Slot& s, int64_t at, size_t lazy_idx, bool* captured_new,
                                   std::string* existing_disk_path) {
         const int64_t blk = cow2_idx_block();
         if (blk <= 0) return Restored::other;
         const bool already_bound = (s.kv_cow_id != 0);
-        const int64_t aligned_at = (at / blk) * blk;
-        bool promote_deeper = false;
-        bool reuse_existing = false;
         int64_t cow_len = 0;
+        bool need_capture = false;
+        bool promote_deeper = false;
         if (!already_bound) {
-            if (aligned_at <= cow2_min_len()) return Restored::other;
-            if (cow2_bound_id() != 0 || !cow2_keep_live_supported() || !rows_covered_by(s, aligned_at))
-                return Restored::other;
+            if (cow2_bound_id() != 0 || !cow2_keep_live_supported()) return Restored::other;
+            const int64_t aligned_at = (at / blk) * blk;
+            if (aligned_at <= cow2_min_len() || !rows_covered_by(s, aligned_at)) return Restored::other;
             cow_len = aligned_at;
+            need_capture = true;
         } else {
             if (!cow2_has(s.kv_cow_id) || cow2_bound_id() != s.kv_cow_id ||
                 !cow2_bound_len_matches(s.kv_cow_len) ||
                 s.kv_cow_len <= cow2_min_len() || (s.kv_cow_len % blk) != 0)
                 return Restored::other;
-            if (at > s.kv_cow_len && (at % blk) == 0 && cow2_keep_live_supported() &&
-                cow2_promote_supported() && rows_covered_by(s, at)) {
-                promote_deeper = true;
-                cow_len = at;
-            } else if (at >= s.kv_cow_len) {
-                reuse_existing = true;
+            if (at == s.kv_cow_len) {
                 cow_len = s.kv_cow_len;
+            } else if (at > s.kv_cow_len) {
+                const int64_t aligned_at = (at / blk) * blk;
+                if (aligned_at > s.kv_cow_len && cow2_keep_live_supported() &&
+                    cow2_promote_supported() && rows_covered_by(s, aligned_at)) {
+                    cow_len = aligned_at;
+                    need_capture = true;
+                    promote_deeper = true;
+                } else {
+                    cow_len = s.kv_cow_len;
+                }
             } else {
+                const int64_t aligned_at = (at / blk) * blk;
                 if (aligned_at <= cow2_min_len()) return Restored::other;
-                reuse_existing = true;
                 cow_len = aligned_at;
             }
         }
         std::vector<Rows> shared_rows;
         int64_t save_from = cow_len;
-        if (reuse_existing && at > cow_len) {
+        if (!need_capture && at > cow_len) {
             for (const Rows& r : s.rows) {
                 if (save_from >= at) break;
                 if (!r.blob || r.keep <= 0 || r.first != save_from) break;
@@ -4438,7 +4444,7 @@ private:
         const auto& auto_admit = o_.auto_prefix_admit ? o_.auto_prefix_admit : o_.admit;
 
         uint64_t id = 0;
-        if (reuse_existing) {
+        if (!need_capture) {
             id = s.kv_cow_id;
         } else {
             if (cow2_has_capture_bytes()) {

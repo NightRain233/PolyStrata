@@ -717,7 +717,7 @@ void check_all_tier_defaults_baseline(const MetalTierDefaults& d) {
     CHECK(d.batch_df2_max_rows == 0);
     CHECK(!d.df2_q4);
     CHECK(!d.df2_cb_q4);
-    // Apple10 Phase 4B Verified Suite (23 shared Apple10 + 7 Ultra-only)
+    // Apple10 Phase 4B Verified Suite (22 shared Apple10 + 8 Ultra-only)
     CHECK(!d.dense_a10_widem);
     CHECK(!d.gr_a10_widem);
     CHECK(!d.gr_a10_sk_fuse);
@@ -845,8 +845,7 @@ void check_all_tier_defaults_apple10_64g(const MetalTierDefaults& d, bool ultra_
     CHECK(d.batch_df2_max_rows == 0);
     CHECK(!d.df2_q4);
     CHECK(!d.df2_cb_q4);
-    // Apple10 Phase 4B Verified Suite: 23 fields ON for both apple10-64g+ and apple10-ultra-96g+
-    CHECK(d.dense_a10_widem);
+    // Apple10 Phase 4B Verified Suite: 22 fields ON for both apple10-64g+ and apple10-ultra-96g+
     CHECK(d.gr_a10_widem);
     CHECK(d.gr_a10_sk_fuse);
     CHECK(d.gr_a10_b32);
@@ -870,6 +869,7 @@ void check_all_tier_defaults_apple10_64g(const MetalTierDefaults& d, bool ultra_
     CHECK(d.batch_df2_in_prefill);
     CHECK(d.batch_df2_single_in_prefill);
     // Apple10 Phase 4B Ultra-only High-RAM Suite: ON iff ultra_96g (>= 48c, >= 96 GiB)
+    CHECK(d.dense_a10_widem == ultra_96g);
     CHECK(d.tree16_adapt == ultra_96g);
     CHECK(d.step_r64 == ultra_96g);
     CHECK(d.step_r256 == ultra_96g);
@@ -1277,32 +1277,6 @@ void test_apple9_m4_phase4_dynamic_override_and_rollback() {
     CHECK(hw_topo().gpu_cores == orig.gpu_cores);
 }
 
-void test_force_m3_env_and_override() {
-    set_metal_force_m3_override_for_test(-1);
-    const int env_tri = parse_optional_bool_env("STRATA_METAL_FORCE_M3");
-    const bool expected_env = (env_tri == 1);
-    CHECK(metal_force_m3_enabled() == expected_env);
-    if (env_tri < 0) {
-        CHECK(!metal_force_m3_enabled());
-    }
-
-    set_metal_force_m3_override_for_test(1);
-    CHECK(metal_force_m3_enabled());
-    set_metal_force_m3_override_for_test(0);
-    CHECK(!metal_force_m3_enabled());
-    set_metal_force_m3_override_for_test(-1);
-    CHECK(metal_force_m3_enabled() == expected_env);
-
-    CHECK(parse_optional_bool_str(nullptr) == -1);
-    CHECK(parse_optional_bool_str("") == -1);
-    for (const char* t : {"1", "on", "ON", "true", "TRUE", "yes", "YES"}) {
-        CHECK(parse_optional_bool_str(t) == 1);
-    }
-    for (const char* f : {"0", "off", "OFF", "false", "FALSE", "no", "NO", "2", "auto"}) {
-        CHECK(parse_optional_bool_str(f) == 0);
-    }
-}
-
 void test_apple10_phase4b_tier_defaults_and_rollback() {
     auto make_topo = [](int cores, uint64_t ram_gib, int gen, bool is_a10) {
         MetalHwTopo t{};
@@ -1373,7 +1347,7 @@ void test_apple10_phase4b_tier_defaults_and_rollback() {
     // 2. Dynamic runtime getter verification across apple10-ultra-96g+, apple10-64g+, apple9-m4-16g, and autotune=0
     auto verify_getters = [&](bool expect_a10, bool expect_ultra) {
         if (parse_optional_bool_env("STRATA_METAL_DENSE_A10_WIDEM") < 0)
-            CHECK(dense_a10_widem_flag_on() == expect_a10);
+            CHECK(dense_a10_widem_flag_on() == expect_ultra);
         if (parse_optional_bool_env("STRATA_METAL_GR_A10_WIDEM") < 0)
             CHECK(gr_a10_widem_flag_on() == expect_a10);
         if (parse_optional_bool_env("STRATA_METAL_GR_A10_SK_FUSE") < 0)
@@ -1431,6 +1405,32 @@ void test_apple10_phase4b_tier_defaults_and_rollback() {
     set_hw_topo_override_for_test(nullptr);
     set_metal_autotune_override_for_test(-1);
     CHECK(hw_topo().gpu_cores == orig.gpu_cores);
+}
+
+void test_force_m3_env_and_override() {
+    set_metal_force_m3_override_for_test(-1);
+    const int env_tri = parse_optional_bool_env("STRATA_METAL_FORCE_M3");
+    const bool expected_env = (env_tri == 1);
+    CHECK(metal_force_m3_enabled() == expected_env);
+    if (env_tri < 0) {
+        CHECK(!metal_force_m3_enabled());
+    }
+
+    set_metal_force_m3_override_for_test(1);
+    CHECK(metal_force_m3_enabled());
+    set_metal_force_m3_override_for_test(0);
+    CHECK(!metal_force_m3_enabled());
+    set_metal_force_m3_override_for_test(-1);
+    CHECK(metal_force_m3_enabled() == expected_env);
+
+    CHECK(parse_optional_bool_str(nullptr) == -1);
+    CHECK(parse_optional_bool_str("") == -1);
+    for (const char* t : {"1", "on", "ON", "true", "TRUE", "yes", "YES"}) {
+        CHECK(parse_optional_bool_str(t) == 1);
+    }
+    for (const char* f : {"0", "off", "OFF", "false", "FALSE", "no", "NO", "2", "auto"}) {
+        CHECK(parse_optional_bool_str(f) == 0);
+    }
 }
 
 void test_metal3_q8k8_simt_fallback() {

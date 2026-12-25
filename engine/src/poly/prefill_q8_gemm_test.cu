@@ -2,7 +2,6 @@
 //   (a) W8A8 Q8_0 INT8 Tensor Core GEMM (128x128 & 64x64, raw Q8_0 direct & q8_planes, 1..3 fused segments,
 //       non-multiple M/N/K edge shapes, FP32/FP16/BF16 quantizers, Store/Add/StoreBF16, out_scale, DenseTc)
 //   (b) Zero-extra-VRAM in-place q8_planes repack roundtrip & bitwise parity (#2015)
-//   (c) 64x64 Thin Prefill Kernel (BF16/FP16, 1..3 segments, beta=0/1, scale, edge shapes, DenseTc) (81c623d4)
 //   (d) QSA Prompt Block-Union Attention (ULIMIT=2048) vs per-query warp TC across FP16/Q8_0/NVFP4,
 //       including fused gate + Q8_1, empty queries, and overflow > ULIMIT fallback (#1964)
 //   (e) INT8 KV Finite-Scale Guard (#1999): extreme outlier (1e8, +-inf, NaN) write clamp + corrupted inf/NaN
@@ -1172,148 +1171,6 @@ void test_q8_planes_mmvq_decode(std::mt19937& rng, cudaStream_t st) {
 }
 
 // ============================================================================
-// Test (c): 64x64 Thin Prefill Kernel (81c623d4) vs FP32 reference
-// ============================================================================
-void test_thin_prefill(std::mt19937& rng, cudaStream_t st) {
-    auto run_mode = [&](bool f16) {
-        const int t = 131, k = 256;
-        const int ns[3] = {128, 65, 33};
-        const int64_t lds[3] = {132, 68, 36};
-        const float scales[3] = {1.0f, 0.5f, 1.25f};
-        const auto hxf = make_randn(static_cast<size_t>(t * k), rng, 0.7f);
-        std::vector<uint16_t> hx16(hxf.size());
-        std::vector<float> hx_q(hxf.size());
-        for (size_t i = 0; i < hxf.size(); ++i) {
-            if (f16) {
-                const __half h = __float2half_rn(hxf[i]);
-                std::memcpy(&hx16[i], &h, 2);
-                hx_q[i] = __half2float(h);
-            } else {
-                const __nv_bfloat16 b = __float2bfloat16_rn(hxf[i]);
-                std::memcpy(&hx16[i], &b, 2);
-                hx_q[i] = __bfloat162float(b);
-            }
-        }
-        uint16_t* d_x = d_upload(hx16);
-
-        uint16_t* d_w[3] = {};
-        float* d_y[3] = {};
-        std::vector<std::vector<float>> ref(3);
-        for (int s = 0; s < 3; ++s) {
-            const auto hwf = make_randn(static_cast<size_t>(ns[s] * k), rng, 0.6f);
-            std::vector<uint16_t> hw16(hwf.size());
-            std::vector<float> hw_q(hwf.size());
-            for (size_t i = 0; i < hwf.size(); ++i) {
-                if (f16) {
-                    const __half h = __float2half_rn(hwf[i]);
-                    std::memcpy(&hw16[i], &h, 2);
-                    hw_q[i] = __half2float(h);
-                } else {
-                    const __nv_bfloat16 b = __float2bfloat16_rn(hwf[i]);
-                    std::memcpy(&hw16[i], &b, 2);
-                    hw_q[i] = __bfloat162float(b);
-                }
-            }
-            d_w[s] = d_upload(hw16);
-            ref[s].assign(static_cast<size_t>(t * ns[s]), 0.0f);
-            for (int r = 0; r < t; ++r) {
-                for (int c = 0; c < ns[s]; ++c) {
-                    double acc = 0.0;
-                    for (int j = 0; j < k; ++j)
-                        acc += static_cast<double>(hx_q[static_cast<size_t>(r * k + j)]) *
-                               static_cast<double>(hw_q[static_cast<size_t>(c * k + j)]);
-                    ref[s][static_cast<size_t>(r * ns[s] + c)] = static_cast<float>(acc * scales[s]);
-                }
-            }
-            std::vector<float> y_init(static_cast<size_t>(t * lds[s]), 123.45f);
-            d_y[s] = d_upload(y_init);
-        }
-
-        // beta = 0.0f (3-matrix single launch), then beta = 1.0f (doubles result).
-        const ThinSeg segs[3] = {
-            {d_w[0], d_y[0], ns[0], lds[0], scales[0]},
-            {d_w[1], d_y[1], ns[1], lds[1], scales[1]},
-            {d_w[2], d_y[2], ns[2], lds[2], scales[2]},
-        };
-        if (!DenseTc::thin_gemm(f16, d_x, segs, 3, t, k, 0.0f, st)) fail("thin_gemm beta=0 failed");
-        if (!DenseTc::thin_gemm(f16, d_x, segs, 3, t, k, 1.0f, st)) fail("thin_gemm beta=1 failed");
-        ck(cudaStreamSynchronize(st), "sync thin");
-
-        for (int s = 0; s < 3; ++s) {
-            const auto got = d_download(d_y[s], static_cast<size_t>(t * lds[s]));
-            double max_abs = 0.0, max_ref = 0.0;
-            for (int r = 0; r < t; ++r) {
-                for (int c = 0; c < ns[s]; ++c) {
-                    const float g = got[static_cast<size_t>(r * lds[s] + c)];
-                    const float e = 2.0f * ref[s][static_cast<size_t>(r * ns[s] + c)];
-                    if (!std::isfinite(g)) fail("NaN in thin_gemm");
-                    max_abs = std::max(max_abs, static_cast<double>(std::fabs(g - e)));
-                    max_ref = std::max(max_ref, static_cast<double>(std::fabs(e)));
-                }
-                for (int c = ns[s]; c < lds[s]; ++c) {
-                    if (got[static_cast<size_t>(r * lds[s] + c)] != 123.45f) fail("OOB write in thin_gemm");
-                }
-            }
-            const double rel = max_ref > 0.0 ? max_abs / max_ref : max_abs;
-            if (rel > 5e-5) {
-                std::fprintf(stderr, "FAIL thin_gemm (f16=%d seg=%d): rel=%.3e\n", (int) f16, s, rel);
-                std::exit(1);
-            }
-            cudaFree(d_w[s]);
-            cudaFree(d_y[s]);
-        }
-        cudaFree(d_x);
-    };
-
-    run_mode(false);  // BF16
-    run_mode(true);   // FP16
-
-    // DenseTc BF16 thin_prefill=1 vs =0 (cuBLAS) parity.
-    {
-        cublasHandle_t blas = nullptr;
-        if (cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS) fail("cublasCreate");
-        cublasSetStream(blas, st);
-
-        const int m = 160, k = 2048, n = 128;
-        const auto hx = make_randn(static_cast<size_t>(m * k), rng, 0.5f);
-        const auto hwf = make_randn(static_cast<size_t>(n * k), rng, 0.5f);
-        std::vector<uint16_t> hwbf(hwf.size());
-        for (size_t i = 0; i < hwf.size(); ++i) {
-            const __nv_bfloat16 b = __float2bfloat16_rn(hwf[i]);
-            std::memcpy(&hwbf[i], &b, 2);
-        }
-        float* d_x = d_upload(hx);
-        uint16_t* d_w = d_upload(hwbf);
-        float* d_y0 = d_alloc<float>(static_cast<size_t>(m * n));
-        float* d_y1 = d_alloc<float>(static_cast<size_t>(m * n));
-
-        DenseTc dtc;
-        DenseTc::thin_override(0);
-        if (!dtc.mul(blas, 30, d_w, k, n, d_x, d_y0, m, st)) fail("DenseTc BF16 cuBLAS failed");
-        DenseTc::thin_override(1);
-        if (!dtc.mul(blas, 30, d_w, k, n, d_x, d_y1, m, st)) fail("DenseTc BF16 thin failed");
-        DenseTc::thin_override(-1);
-        ck(cudaStreamSynchronize(st), "sync dtc thin");
-
-        const auto st_cmp = compare_vec(d_download(d_y1, static_cast<size_t>(m * n)),
-                                        d_download(d_y0, static_cast<size_t>(m * n)));
-        if (st_cmp.nans || st_cmp.cosine < 0.999999 || st_cmp.max_abs > 5e-3) {
-            std::fprintf(stderr, "FAIL DenseTc thin vs cuBLAS: cos=%.8f max_abs=%.3e\n",
-                         st_cmp.cosine, st_cmp.max_abs);
-            std::exit(1);
-        }
-        dtc.release();
-        cudaFree(d_x);
-        cudaFree(d_w);
-        cudaFree(d_y0);
-        cudaFree(d_y1);
-        cublasDestroy(blas);
-    }
-
-    std::printf("[PASS] (c) 64x64 Thin Prefill Kernel (BF16/FP16, 3-seg, beta=0/1, DenseTc)\n");
-}
-
-// ============================================================================
 // Test (d): QSA Prompt Block-Union (ULIMIT=2048) vs per-query warp TC across
 //           FP16, Q8_0, NVFP4, including overflow > ULIMIT fallback (#1964)
 // ============================================================================
@@ -2263,7 +2120,6 @@ int main(int argc, char** argv) {
     test_w8a8_q8_tma_bk64(rng, st);
     test_inplace_q8_planes_repack(rng, st);
     test_q8_planes_mmvq_decode(rng, st);
-    test_thin_prefill(rng, st);
     test_qsa_prompt_union(rng, st);
     test_kv_q8_finite_scale_guard(rng, st);
     test_gr_norm_rs_q8_planes_and_prepared(rng, st);

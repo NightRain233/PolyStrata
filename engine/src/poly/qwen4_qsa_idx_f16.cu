@@ -410,7 +410,7 @@ std::atomic<bool> g_qsa_score_f16_tiled{true};
 std::atomic<int> g_qsa_score_f16_tc_override{-1};
 
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
-bool q4_qsa_score_f16_tc_enabled() {
+bool q4_qsa_score_f16_tc_enabled(bool latched_tc = false) {
     const int ov = g_qsa_score_f16_tc_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
     static const int env = []() noexcept {
@@ -420,8 +420,9 @@ bool q4_qsa_score_f16_tc_enabled() {
     }();
     if (env >= 0) return env != 0;
 #if !defined(STRATA_HIP_GFX906)
-    return cuda_detail::active_cuda_tier_defaults().idx_pool_fp16_tc;
+    return latched_tc || cuda_detail::active_cuda_tier_defaults().idx_pool_fp16_tc;
 #else
+    (void) latched_tc;
     return false;
 #endif
 }
@@ -699,7 +700,7 @@ void q4_idx_store_pool_seqs_f16(const float* idx_kraw, const float* w_k_norm, co
 
 void q4_qsa_score_f16(const float* idx_q, const uint16_t* idx_pool_f16, float* score, int score_stride,
                       int max_blocks, int idx_heads, int idx_dim, int idx_block,
-                      int64_t pos, int rows, void* stream, const long long* at) {
+                      int64_t pos, int rows, void* stream, const long long* at, bool latched_tc) {
     if (rows < 0 || max_blocks < 0)
         throw std::invalid_argument("q4_qsa_score_f16: negative rows or max_blocks");
     if (rows == 0 || max_blocks == 0) return;
@@ -719,7 +720,7 @@ void q4_qsa_score_f16(const float* idx_q, const uint16_t* idx_pool_f16, float* s
                              ((reinterpret_cast<uintptr_t>(idx_q) & 15u) == 0u);
     const bool fast_on = g_qsa_score_f16_tiled.load(std::memory_order_relaxed);
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
-    if (fast_on && q4_qsa_score_f16_tc_enabled() && rows >= 16 &&
+    if (fast_on && q4_qsa_score_f16_tc_enabled(latched_tc) && rows >= 16 &&
         idx_heads == kTcIdxHeads && idx_dim == kTcIdxDim &&
         (((reinterpret_cast<uintptr_t>(idx_q) | reinterpret_cast<uintptr_t>(idx_pool_f16)) & 15u) == 0u)) {
         int dev = 0, major = 0, sms = 0;
@@ -736,6 +737,8 @@ void q4_qsa_score_f16(const float* idx_q, const uint16_t* idx_pool_f16, float* s
             return;
         }
     }
+#else
+    (void) latched_tc;
 #endif
     if (fast_on && aligned_128 && rows <= 16) {
         q4_qsa_score_f16_decode_kernel<<<grid_div(max_blocks, 8), 256, 0, cs(stream)>>>(

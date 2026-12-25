@@ -3,6 +3,7 @@
 #include "qsa_a10_nvfp4_mpp.hpp"
 #include "hw_topo.hpp"
 #include "launch.hpp"
+#include "poly_prof.hpp"
 #include "quantized.hpp"
 
 #include <algorithm>
@@ -925,8 +926,8 @@ bool launch_qdev_impl(const float* q, void* q_h_buf, size_t q_h_bytes,
         const void* prefs[2] = {q, q_h_buf};
         const gpu::metal::Access pmodes[2] = {gpu::metal::Access::R, gpu::metal::Access::W};
         const size_t psizes[2] = {q_b, qh_b};
-        if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-            gpu::metal::prof_push_hint({gpu::metal::ProfCat::Attention, q_b + qh_b, 0ULL});
+        if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+            strata::poly::metal_prof_hint(gpu::metal::ProfCat::Attention, q_b + qh_b, 0ULL);
         }
         metal_detail::dispatch(kLibQdev, mpp_qdev_source(), "q4_qsa_a10_pack_q_nvfp4_mpp", pa, stream,
                                {uint32_t(rows_pad), uint32_t(n_kv), 1u}, 256u,
@@ -957,11 +958,11 @@ bool launch_qdev_impl(const float* q, void* q_h_buf, size_t q_h_bytes,
         ? "q4_qsa_a10_attend_seqs_mpp_nvfp4_qdev_cow"
         : "q4_qsa_a10_attend_seqs_mpp_nvfp4_qdev";
 
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
         const uint64_t kv_b = 2ULL * uint64_t(rows) * uint64_t(sel_cap) * uint64_t(n_kv) * 144ULL;
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::Attention,
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::Attention,
                                     qh_b + grp_b + ids_b + cnt_b + acc_b + 2ULL * ml_b + kv_b,
-                                    4ULL * uint64_t(rows) * uint64_t(n_head) * uint64_t(sel_cap) * 256ULL});
+                                    4ULL * uint64_t(rows) * uint64_t(n_head) * uint64_t(sel_cap) * 256ULL);
     }
 
     metal_detail::dispatch(kLibQdev, mpp_qdev_source(), ksplit, a, stream,

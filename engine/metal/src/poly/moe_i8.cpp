@@ -2,6 +2,7 @@
 // Neural Accelerators (0 extra large memory: strictly reuses dq_store <= 64 MiB).
 #include "moe_i8.hpp"
 #include "hw_topo.hpp"
+#include "poly_prof.hpp"
 #include "quantized.hpp"
 #include "launch.hpp"
 #include "strata/quant/types.hpp"
@@ -180,7 +181,7 @@ void dispatch_chunked_dq_and_gemm(const void* w_base, const int64_t* d_at, const
         ? uint32_t((uint64_t(nr) * uint64_t(n_blk) + 15ULL) / 16ULL)
         : uint32_t(nr);
     const auto& src = moe_i8_source();
-    const bool prof = __builtin_expect(gpu::metal::prof_level() > 0, 0);
+    const bool prof = __builtin_expect(metal_prof_any_active(), 0);
     constexpr size_t kMaxRefs = 48;
     static_assert(kMaxRefs >= 4 + 32);
     max_e = std::min<size_t>(max_e, kMaxRefs - 4);
@@ -270,7 +271,7 @@ void dispatch_chunked_dq_and_gemm(const void* w_base, const int64_t* d_at, const
 
             if (prof) {
                 const uint64_t bytes = uint64_t(active_e) * (uint64_t(w_one_bytes) + uint64_t(w_i8_one_raw) + uint64_t(ws_one_raw));
-                gpu::metal::prof_push_hint({gpu::metal::ProfCat::Quantize, bytes, 0});
+                metal_prof_hint(gpu::metal::ProfCat::Quantize, bytes, 0);
             }
             dispatch("poly_moe_i8", src, dq_kname.c_str(), da, stream,
                      {dq_gx, uint32_t(chunk_e), 1u}, 256u, {refs, nref, true, nullptr, modes, sizes});
@@ -304,7 +305,7 @@ void dispatch_chunked_dq_and_gemm(const void* w_base, const int64_t* d_at, const
                                        uint64_t(active_e) * uint64_t(ws_one_raw) +
                                        4ULL * uint64_t(chunk_rows) * uint64_t(nr);
                 const uint64_t flops = 2ULL * uint64_t(chunk_rows) * uint64_t(nr) * uint64_t(nc);
-                gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemmPrefill, bytes, flops});
+                metal_prof_hint(gpu::metal::ProfCat::GemmPrefill, bytes, flops);
             }
             const gpu::metal::Access modes[6] = {
                 gpu::metal::Access::R, gpu::metal::Access::R,
@@ -494,9 +495,9 @@ bool metal_moe_i8_gu(const MoeI8GuParams& p) {
         ga.sub_rows = p.sub_rows;
         ga.n_tok = p.n_tok;
         ga.pad = 0;
-        if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+        if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
             const uint64_t bytes = 2ULL * uint64_t(u_rows) * uint64_t(u_nc) + uint64_t(x_i8_raw) + uint64_t(xs_raw);
-            gpu::metal::prof_push_hint({gpu::metal::ProfCat::Quantize, bytes, 0});
+            strata::poly::metal_prof_hint(gpu::metal::ProfCat::Quantize, bytes, 0);
         }
         const gpu::metal::Access modes[4] = {
             gpu::metal::Access::R, gpu::metal::Access::R,
@@ -593,9 +594,9 @@ bool metal_moe_i8_down(const MoeI8DownParams& p) {
         const uint32_t gx = is_k256
             ? uint32_t((uint64_t(u_rows) * uint64_t(n_blk) + 15ULL) / 16ULL)
             : uint32_t(p.sub_rows);
-        if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+        if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
             const uint64_t bytes = 8ULL * uint64_t(u_rows) * uint64_t(u_nc) + uint64_t(x_i8_raw) + uint64_t(xs_raw);
-            gpu::metal::prof_push_hint({gpu::metal::ProfCat::Quantize, bytes, 5ULL * uint64_t(u_rows) * uint64_t(u_nc)});
+            strata::poly::metal_prof_hint(gpu::metal::ProfCat::Quantize, bytes, 5ULL * uint64_t(u_rows) * uint64_t(u_nc));
         }
         const gpu::metal::Access modes[3] = {
             gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::W
@@ -614,9 +615,9 @@ bool metal_moe_i8_down(const MoeI8DownParams& p) {
         const uint32_t gx = is_k256
             ? uint32_t((uint64_t(u_rows) * uint64_t(n_blk) + 15ULL) / 16ULL)
             : uint32_t(p.sub_rows);
-        if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+        if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
             const uint64_t bytes = 2ULL * uint64_t(u_rows) * uint64_t(u_nc) + uint64_t(x_i8_raw) + uint64_t(xs_raw);
-            gpu::metal::prof_push_hint({gpu::metal::ProfCat::Quantize, bytes, 0});
+            strata::poly::metal_prof_hint(gpu::metal::ProfCat::Quantize, bytes, 0);
         }
         const gpu::metal::Access modes[3] = {
             gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::W

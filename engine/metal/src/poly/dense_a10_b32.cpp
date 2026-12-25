@@ -3,6 +3,7 @@
 #include "dense_a10_b32.hpp"
 #include "hw_topo.hpp"
 #include "launch.hpp"
+#include "poly_prof.hpp"
 #include "moe_mpp.hpp"
 #include "quantized.hpp"
 #include "repack.hpp"
@@ -218,8 +219,8 @@ void* metal_dense_a10_b32_to_half(const float* x, int ni, int rows, void* stream
     const void* ptrs[2] = {x, dst};
     const gpu::metal::Access modes[2] = {gpu::metal::Access::R, gpu::metal::Access::W};
     const size_t sizes[2] = {src_bytes, dst_bytes};
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem, src_bytes + dst_bytes, 0ULL});
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::NormElem, src_bytes + dst_bytes, 0ULL);
     }
     const uint32_t gx = uint32_t(((uint32_t(ni) >> 2u) + 255u) / 256u);
     metal_detail::dispatch(kLibName, metal_detail::dense_a10_b32_source(),
@@ -283,10 +284,10 @@ bool metal_dense_a10_b32_mul_many_f16(int type, const void* const* ws, const voi
     a.tile_off[count] = tiles;
     if (tiles == 0u) return false;
 
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode,
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::GemvDecode,
                                     tot_wb,
-                                    2ULL * uint64_t(rows) * sum_no * uint64_t(ni)});
+                                    2ULL * uint64_t(rows) * sum_no * uint64_t(ni));
     }
     const uint32_t gz = uint32_t((rows + 31) / 32);
     metal_detail::dispatch(kLibName, metal_detail::dense_a10_b32_source(), kname, a, stream,

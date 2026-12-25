@@ -1,6 +1,8 @@
-// src/poly/cuda_step_r64.hpp - Opt-in CUDA high-concurrency decode scaling switches
-// (STRATA_POLY_CUDA_STEP_R64=1, STRATA_POLY_CUDA_GPU_EMBED=1; both Default-OFF, always false on HIP/Metal/SYCL).
+// src/poly/cuda_step_r64.hpp - CUDA high-concurrency decode scaling switches
+// (STRATA_POLY_CUDA_STEP_R64, STRATA_POLY_CUDA_GPU_EMBED; always false on HIP/Metal/SYCL).
 #pragma once
+
+#include "cuda_hw_topo.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -13,57 +15,6 @@ inline constexpr int kCudaStepR64MaxRows = 64;
 
 inline bool parse_cuda_flag_env(const char* v) noexcept {
     return v != nullptr && v[0] == '1';
-}
-
-namespace detail {
-inline std::atomic<int>& cuda_step_r64_override_ref() noexcept {
-    static std::atomic<int> ov{-1};
-    return ov;
-}
-inline std::atomic<int>& cuda_gpu_embed_override_ref() noexcept {
-    static std::atomic<int> ov{-1};
-    return ov;
-}
-}  // namespace detail
-
-/// Test override for STRATA_POLY_CUDA_STEP_R64 (-1 = read env, 0 = force off, 1 = force on on CUDA).
-inline void cuda_step_r64_override(int mode) noexcept {
-    detail::cuda_step_r64_override_ref().store(mode, std::memory_order_relaxed);
-}
-
-/// Test override for STRATA_POLY_CUDA_GPU_EMBED (-1 = read env, 0 = force off, 1 = force on on CUDA).
-inline void cuda_gpu_embed_override(int mode) noexcept {
-    detail::cuda_gpu_embed_override_ref().store(mode, std::memory_order_relaxed);
-}
-
-/// True when STRATA_POLY_CUDA_STEP_R64=1 on CUDA (default OFF; always false on HIP/Metal/SYCL).
-inline bool cuda_step_r64_enabled() noexcept {
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
-    const int ov = detail::cuda_step_r64_override_ref().load(std::memory_order_relaxed);
-    if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
-        const char* v = std::getenv("STRATA_POLY_CUDA_STEP_R64");
-        return parse_cuda_flag_env(v);
-    }();
-    return env_on;
-#else
-    return false;
-#endif
-}
-
-/// True when STRATA_POLY_CUDA_GPU_EMBED=1 on CUDA (default OFF; always false on HIP/Metal/SYCL).
-inline bool cuda_gpu_embed_enabled() noexcept {
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
-    const int ov = detail::cuda_gpu_embed_override_ref().load(std::memory_order_relaxed);
-    if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
-        const char* v = std::getenv("STRATA_POLY_CUDA_GPU_EMBED");
-        return parse_cuda_flag_env(v);
-    }();
-    return env_on;
-#else
-    return false;
-#endif
 }
 
 /// Companion wide-R CUDA kernel switches required for R=32..64 step scaling to beat the baseline 31-row cap.
@@ -80,31 +31,132 @@ inline bool parse_cuda_step_r64_companions_env(const char* gr_planes_mma, const 
            parse_cuda_flag_env(bf16_wide_gemv);
 }
 
+/// Companion wide-R switches (`STRATA_POLY_CUDA_GR_PLANES_MMA`, `STRATA_POLY_Q8P_WIDE_TC`,
+/// `STRATA_POLY_CUDA_BF16_WIDE_GEMV`) parse any non-empty value with `v[0] != '0'` as truthy.
+inline bool parse_cuda_companion_env(const char* v) noexcept {
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+}
+
+/// Pure resolver for STRATA_POLY_CUDA_STEP_R64 with static prerequisite guard:
+/// explicit non-empty step_env wins; when unset (auto from tier_default), fails closed if any
+/// required wide-row partner env was explicitly disabled (`0`, matching their `v[0] != '0'` parser).
+inline bool resolve_cuda_step_r64_enabled(const char* step_env, const char* gr_planes_mma,
+                                          const char* q8p_wide_tc, const char* bf16_wide_gemv,
+                                          bool tier_default) noexcept {
+    if (step_env && *step_env) return parse_cuda_flag_env(step_env);
+    if (!tier_default) return false;
+    if (cuda_detail::cuda_step_r64_excluded_by_companions(step_env, gr_planes_mma, q8p_wide_tc, bf16_wide_gemv,
+                                                          tier_default)) {
+        return false;
+    }
+    return true;
+}
+
+/// Pure resolver for companion readiness: explicit non-empty env (`v[0] != '0'`) overrides CudaTierDefaults per companion.
+inline bool resolve_cuda_step_r64_companions_ready(const char* gr_planes_mma, const char* q8p_wide_tc,
+                                                   const char* bf16_wide_gemv,
+                                                   const cuda_detail::CudaTierDefaults& d) noexcept {
+    const bool gr_ok = (gr_planes_mma && *gr_planes_mma) ? parse_cuda_companion_env(gr_planes_mma) : d.cuda_gr_planes_mma;
+    const bool q8p_ok = (q8p_wide_tc && *q8p_wide_tc) ? parse_cuda_companion_env(q8p_wide_tc) : d.q8p_wide_tc;
+    const bool bf16_ok =
+        (bf16_wide_gemv && *bf16_wide_gemv) ? parse_cuda_companion_env(bf16_wide_gemv) : d.cuda_bf16_wide_gemv;
+    return gr_ok && q8p_ok && bf16_ok;
+}
+
 namespace detail {
+inline std::atomic<int>& cuda_step_r64_override_ref() noexcept {
+    static std::atomic<int> ov{-1};
+    return ov;
+}
+inline std::atomic<int>& cuda_gpu_embed_override_ref() noexcept {
+    static std::atomic<int> ov{-1};
+    return ov;
+}
 inline std::atomic<int>& cuda_step_r64_companions_override_ref() noexcept {
     static std::atomic<int> ov{-1};
     return ov;
 }
+inline int parse_cuda_companion_env_tri(const char* name) noexcept {
+    const char* v = std::getenv(name);
+    if (!v || !*v) return -1;
+    return parse_cuda_companion_env(v) ? 1 : 0;
+}
 }  // namespace detail
+
+/// Test override for STRATA_POLY_CUDA_STEP_R64 (-1 = read env, 0 = force off, 1 = force on on CUDA).
+inline void cuda_step_r64_override(int mode) noexcept {
+    detail::cuda_step_r64_override_ref().store(mode, std::memory_order_relaxed);
+}
+
+/// Test override for STRATA_POLY_CUDA_GPU_EMBED (-1 = read env, 0 = force off, 1 = force on on CUDA).
+inline void cuda_gpu_embed_override(int mode) noexcept {
+    detail::cuda_gpu_embed_override_ref().store(mode, std::memory_order_relaxed);
+}
+
+/// True when STRATA_POLY_CUDA_STEP_R64 is enabled on CUDA (explicit env overrides CudaTierDefaults;
+/// auto mode fails closed if any wide-row companion env was explicitly set to 0; always false on HIP/Metal/SYCL).
+inline bool cuda_step_r64_enabled() noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    const int ov = detail::cuda_step_r64_override_ref().load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const int step_env = []() noexcept {
+        const char* v = std::getenv("STRATA_POLY_CUDA_STEP_R64");
+        if (!v || !*v) return -1;
+        return parse_cuda_flag_env(v) ? 1 : 0;
+    }();
+    if (step_env >= 0) return step_env != 0;
+    if (!cuda_detail::active_cuda_tier_defaults().cuda_step_r64) return false;
+    static const bool any_partner_env_off = []() noexcept {
+        return detail::parse_cuda_companion_env_tri(kCudaStepR64CompanionEnvs[0]) == 0 ||
+               detail::parse_cuda_companion_env_tri(kCudaStepR64CompanionEnvs[1]) == 0 ||
+               detail::parse_cuda_companion_env_tri(kCudaStepR64CompanionEnvs[2]) == 0;
+    }();
+    return !any_partner_env_off;
+#else
+    return false;
+#endif
+}
+
+/// True when STRATA_POLY_CUDA_GPU_EMBED is enabled on CUDA (explicit env overrides CudaTierDefaults;
+/// always false on HIP/Metal/SYCL).
+inline bool cuda_gpu_embed_enabled() noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    const int ov = detail::cuda_gpu_embed_override_ref().load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const int env = []() noexcept {
+        const char* v = std::getenv("STRATA_POLY_CUDA_GPU_EMBED");
+        if (!v || !*v) return -1;
+        return parse_cuda_flag_env(v) ? 1 : 0;
+    }();
+    if (env >= 0) return env != 0;
+    return cuda_detail::active_cuda_tier_defaults().cuda_gpu_embed;
+#else
+    return false;
+#endif
+}
 
 /// Test override for companion wide-R CUDA switches (-1 = read env, 0 = force off, 1 = force on on CUDA).
 inline void cuda_step_r64_companions_override(int mode) noexcept {
     detail::cuda_step_r64_companions_override_ref().store(mode, std::memory_order_relaxed);
 }
 
-/// True when all 3 companion wide-R CUDA switches are enabled
-/// (STRATA_POLY_CUDA_GR_PLANES_MMA=1, STRATA_POLY_Q8P_WIDE_TC=1, STRATA_POLY_CUDA_BF16_WIDE_GEMV=1;
+/// True when all 3 companion wide-R CUDA switches are enabled (explicit env overrides CudaTierDefaults;
 /// always false on HIP/Metal/SYCL).
 inline bool cuda_step_r64_companions_ready() noexcept {
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
     const int ov = detail::cuda_step_r64_companions_override_ref().load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
-        return parse_cuda_step_r64_companions_env(std::getenv(kCudaStepR64CompanionEnvs[0]),
-                                                  std::getenv(kCudaStepR64CompanionEnvs[1]),
-                                                  std::getenv(kCudaStepR64CompanionEnvs[2]));
-    }();
-    return env_on;
+    static const int gr_env = detail::parse_cuda_companion_env_tri(kCudaStepR64CompanionEnvs[0]);
+    static const int q8p_env = detail::parse_cuda_companion_env_tri(kCudaStepR64CompanionEnvs[1]);
+    static const int bf16_env = detail::parse_cuda_companion_env_tri(kCudaStepR64CompanionEnvs[2]);
+    const cuda_detail::CudaTierDefaults d = cuda_detail::active_cuda_tier_defaults();
+    const bool gr_ok = (gr_env >= 0) ? (gr_env != 0) : d.cuda_gr_planes_mma;
+    const bool q8p_ok = (q8p_env >= 0) ? (q8p_env != 0) : d.q8p_wide_tc;
+    const bool bf16_ok = (bf16_env >= 0) ? (bf16_env != 0) : d.cuda_bf16_wide_gemv;
+    return gr_ok && q8p_ok && bf16_ok;
 #else
     return false;
 #endif

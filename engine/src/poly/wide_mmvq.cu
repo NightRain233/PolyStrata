@@ -3,6 +3,7 @@
 //
 // Default ON on CUDA SM80+ (set STRATA_POLY_WIDE_MMA=0 to roll back to stock native_mmvq).
 // Compiles cleanly on sm_75, sm_89, sm_120, and HIP (no-op on < sm_80 and HIP).
+#include "cuda_hw_topo.hpp"
 #include "wide_mmvq.hpp"
 
 #include "strata/kernels/dp4a.hpp"
@@ -1251,14 +1252,17 @@ void set_override(int mode) noexcept { g_override.store(mode, std::memory_order_
 bool fast_wide_enabled() noexcept {
     const int ov = g_fast_wide_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
+#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP) || defined(STRATA_GPU_METAL) || \
+    defined(STRATA_GPU_SYCL) || defined(STRATA_HIP_GFX906) || defined(__HIPCC__)
     return false;
 #else
-    static const bool env_on = [] {
+    static const int env = []() noexcept {
         const char* v = std::getenv("STRATA_POLY_WIDE_FAST_N32");
-        return v && v[0] == '1';
+        if (!v || !*v) return -1;
+        return v[0] == '1' ? 1 : 0;
     }();
-    return env_on;
+    if (env >= 0) return env != 0;
+    return cuda_detail::active_cuda_tier_defaults().wide_fast_n32;
 #endif
 }
 

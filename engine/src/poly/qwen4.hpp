@@ -214,6 +214,7 @@ protected:
     void on_abandon_step() override;
     void on_drop_recordings() override;
     size_t arch_graph_count() const noexcept override;
+    void collect_arch_dispatch_paths(std::vector<DispatchPathState>& paths) const override;
     void clear_arch_graphs() override;
     void on_keep_truncate(int64_t new_pos, int kept, int win) override;
     void on_after_keep(int64_t new_pos) override;
@@ -357,6 +358,9 @@ protected:
 #endif
     void reserve_cold(const int* seqs, const int* tokens, int n) override;
     bool supports_moe_agg() const override { return true; }
+    bool latched_idx_pool_fp16_tc() const noexcept override {
+        return idx_pool_fp16_latched_ == 1 && idx_pool_fp16_tc_latched_ == 1;
+    }
     int agg_tail_state_floats() const override { return hc_; }
     float* agg_tail_state_ptr() override { return gr_inj_ffn_; }
     bool agg_can_defer_tail(int il) const override;
@@ -731,7 +735,7 @@ private:
                              const Q4GrMoeCombine* moe_combine = nullptr, void** out_xh = nullptr);
     /// A prompt batch's HC up projection and gate mean as one kernel (q4_gr_up_mean_tc): the FP32 gate is never
     /// written.  The norm before it wrote gr_inv_; false, nothing done, where it does not apply.
-    /// rs / w_norm: in place of gr_inv_ and the norm's weights (--hc-fp8's path passes xn as r, and ones).
+    /// rs / w_norm: optional overrides for gr_inv_ and w.norm.
     bool gr_up_fused(const GrWeights& w, const float* r, float* out_mixed, void* out_xq, int n,
                      const float* rs = nullptr, const float* w_norm = nullptr);
     bool gr_up_tc_ready(const GrWeights& w, int n) const;
@@ -984,7 +988,8 @@ private:
     /// (ple_ahead_raw_, ple_pr_, ple_global_) are freed.
     std::unique_ptr<strata::ngram::PleReader> ple_reader_;   ///< rows straight from disk (--ple-direct); null when mapped
     bool ple_direct_ = false;        ///< the reader is open; ple_table_ stays null with it
-    int8_t idx_pool_fp16_latched_ = -1;  ///< -1 = unlatched; 0 = FP32, 1 = FP16 (latched once in alloc_caches())
+    int8_t idx_pool_fp16_latched_ = -1;     ///< -1 = unlatched; 0 = FP32, 1 = FP16 (latched once in alloc_caches())
+    int8_t idx_pool_fp16_tc_latched_ = -1;  ///< -1 = unlatched; 0 = off, 1 = TC latched alongside FP16 pool in alloc_caches()
     void* head2_ = nullptr;          ///< the output matrix's 2-bit copy for the draft block's guesses (pick_guess())
     void* head2_scratch_ = nullptr;
     int head2_rows_ = 0;
@@ -1047,7 +1052,6 @@ private:
     float *gr_inj_attn_ = nullptr, *gr_inj_ffn_ = nullptr, *gr_inj_def_ = nullptr, *d_def_ = nullptr;
     uint16_t* gr_lob_ = nullptr;    ///< a prompt batch's HC read: silu's rows in BF16 for q4_gr_up_mean_tc
     uint16_t* gr_wup_ = nullptr;    ///< ... the up projection in BF16 (dequant_bf16 a call)
-    float *gr_one_rs_ = nullptr, *gr_one_w_ = nullptr;   ///< ones, for gr_up_fused() after --hc-fp8's norm
     unsigned* gr_q8_cnt_ = nullptr;
     unsigned* hip_gdn_pair_cnt_ = nullptr;
     int hip_routed_layer_ = -1;

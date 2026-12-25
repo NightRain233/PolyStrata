@@ -6,6 +6,8 @@
 #include "hw_topo.hpp"
 #include "launch.hpp"
 #include "moe_a10.hpp"
+#include "moe_prof_bytes.hpp"
+#include "poly_prof.hpp"
 #include "repack.hpp"
 #include "strata/quant/types.hpp"
 
@@ -208,8 +210,8 @@ void moe_a10_b64_group512_raw(const int32_t* ids, int count, int n_expert, void*
 
     const size_t ids_b = 4ULL * size_t(std::max(count, 1));
     const size_t grp_b = kMoeA10B64Group512Bytes;
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem, uint64_t(ids_b + grp_b), 0ULL});
+    if (__builtin_expect(metal_prof_any_active(), 0)) {
+        metal_prof_hint(gpu::metal::ProfCat::NormElem, uint64_t(ids_b + grp_b), 0ULL);
     }
     const gpu::metal::Access modes[2] = {gpu::metal::Access::R, gpu::metal::Access::W};
     const size_t sizes[2] = {ids_b, grp_b};
@@ -227,8 +229,8 @@ void moe_a10_b64_f32_to_f16_raw(const float* src, void* dst_h, int total, void* 
 
     const size_t src_b = size_t(total) * 4ULL;
     const size_t dst_b = size_t(total) * 2ULL;
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::Quantize, uint64_t(src_b + dst_b), 0ULL});
+    if (__builtin_expect(metal_prof_any_active(), 0)) {
+        metal_prof_hint(gpu::metal::ProfCat::Quantize, uint64_t(src_b + dst_b), 0ULL);
     }
     const gpu::metal::Access modes[2] = {gpu::metal::Access::R, gpu::metal::Access::W};
     const size_t sizes[2] = {src_b, dst_b};
@@ -256,10 +258,10 @@ void moe_a10_b64_combine_f32_raw(const float* d_out, const int32_t* ids, const f
     const size_t ids_b  = count * 4ULL;
     const size_t wts_b  = count * 4ULL;
     const size_t fo_b   = size_t(n_tok) * size_t(no) * 4ULL;
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem,
-                                    uint64_t(dout_b + ids_b + wts_b + (add_to_out ? 2ULL * fo_b : fo_b)),
-                                    uint64_t(2ULL * count * size_t(no))});
+    if (__builtin_expect(metal_prof_any_active(), 0)) {
+        metal_prof_hint(gpu::metal::ProfCat::NormElem,
+                        uint64_t(dout_b + ids_b + wts_b + (add_to_out ? 2ULL * fo_b : fo_b)),
+                        uint64_t(2ULL * count * size_t(no)));
     }
     const gpu::metal::Access modes[4] = {
         gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
@@ -312,11 +314,13 @@ bool moe_a10_b64_gu_raw(int gu_type, const void* const* table, uint64_t gate_off
     const uint32_t gx = uint32_t((n_ff_exp + 15) / 16);
     const uint32_t gy = uint32_t(gy_i);
 
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        const uint64_t est_w_b = 2ULL * row_bytes * uint64_t(n_ff_exp) * uint64_t(count);
+    if (__builtin_expect(metal_prof_any_active(), 0)) {
+        const int n_exp = (n_expert_cap > 0) ? n_expert_cap : prof_n_expert_hint();
+        const uint64_t est_w_b = moe_weight_bytes_euniq(
+            2ULL * row_bytes * uint64_t(n_ff_exp), n_exp, n_used, n_tok, count);
         const uint64_t est_flops = 4ULL * uint64_t(count) * uint64_t(n_embd) * uint64_t(n_ff_exp);
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode,
-                                    est_w_b + uint64_t(x_b) + uint64_t(mid_b), est_flops});
+        metal_prof_hint(gpu::metal::ProfCat::GemvDecode,
+                        est_w_b + uint64_t(x_b) + uint64_t(mid_b), est_flops);
     }
     char kname[64];
     std::snprintf(kname, sizeof kname, "poly_a10_moe_b64_gu_%s", tag);
@@ -366,11 +370,14 @@ bool moe_a10_b64_down_raw(int d_type, const void* const* table, uint64_t down_of
     const uint32_t gx = uint32_t((n_embd + 15) / 16);
     const uint32_t gy = uint32_t(gy_i);
 
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        const uint64_t est_w_b = row_bytes * uint64_t(n_embd) * uint64_t(count);
+    if (__builtin_expect(metal_prof_any_active(), 0)) {
+        const int n_exp = (n_expert_cap > 0) ? n_expert_cap : prof_n_expert_hint();
+        const int n_tok = std::max(1, (count + n_used - 1) / n_used);
+        const uint64_t est_w_b = moe_weight_bytes_euniq(
+            row_bytes * uint64_t(n_embd), n_exp, n_used, n_tok, count);
         const uint64_t est_flops = 2ULL * uint64_t(count) * uint64_t(n_ff_exp) * uint64_t(n_embd);
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode,
-                                    est_w_b + uint64_t(mid_b) + uint64_t(out_b), est_flops});
+        metal_prof_hint(gpu::metal::ProfCat::GemvDecode,
+                        est_w_b + uint64_t(mid_b) + uint64_t(out_b), est_flops);
     }
     char kname[64];
     if (planar_q6_n8) std::snprintf(kname, sizeof kname, "poly_a10_moe_b64_dn_n8_q6_K");

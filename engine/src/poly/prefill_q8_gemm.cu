@@ -268,6 +268,7 @@ bool repack_q8_0_to_planes_inplace(void*, int64_t, int64_t, void*, size_t, void*
 void unpack_planes_to_q8_0(const void*, int64_t, int64_t, void*, void*) {}
 #endif
 
+bool dequant_planes_to_bf16(const void*, int, int, void*, void*) { return false; }
 bool q8_tc_device_supported() noexcept { return false; }
 void quantize_f32(const float*, int64_t, int64_t, int64_t, void*, void*) {}
 void quantize_h16(const uint16_t*, bool, int64_t, int64_t, int64_t, void*, void*) {}
@@ -1416,6 +1417,53 @@ __global__ void unpack_planes_to_q8_0_kernel(const uint8_t* __restrict__ src, in
     }
 }
 
+__device__ __forceinline__ uint16_t f32_to_bf16_rn(float f) {
+    uint32_t u = __float_as_uint(f);
+    // Match strata::kernels::dequant_bf16 / ggml_compute_fp32_to_bf16: preserve NaN as quiet NaN.
+    if ((u & 0x7fffffffu) > 0x7f800000u) return static_cast<uint16_t>((u >> 16) | 64u);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
+}
+
+__device__ __forceinline__ uint32_t q8x2_to_bf16x2(int8_t q0, int8_t q1, float d) {
+    const uint32_t b0 = f32_to_bf16_rn(static_cast<float>(q0) * d);
+    const uint32_t b1 = f32_to_bf16_rn(static_cast<float>(q1) * d);
+    return b0 | (b1 << 16);
+}
+
+// 4 threads per 32-value block: 1x uint2 (8 int8 codes) + shared fp16 scale -> 1x uint4 (8 BF16 outputs).
+__global__ void __launch_bounds__(256)
+dequant_planes_to_bf16_vec8_kernel(const uint2* __restrict__ codes_v2,
+                                   const uint16_t* __restrict__ scales,
+                                   uint4* __restrict__ dst_v4,
+                                   size_t n_vec8) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n_vec8) return;
+    const float d = __half2float(__ushort_as_half(__ldg(scales + (i >> 2))));
+    const uint2 q = __ldg(codes_v2 + i);
+    uint4 out;
+    out.x = q8x2_to_bf16x2(static_cast<int8_t>(q.x & 0xFFu),
+                           static_cast<int8_t>((q.x >> 8) & 0xFFu), d);
+    out.y = q8x2_to_bf16x2(static_cast<int8_t>((q.x >> 16) & 0xFFu),
+                           static_cast<int8_t>((q.x >> 24) & 0xFFu), d);
+    out.z = q8x2_to_bf16x2(static_cast<int8_t>(q.y & 0xFFu),
+                           static_cast<int8_t>((q.y >> 8) & 0xFFu), d);
+    out.w = q8x2_to_bf16x2(static_cast<int8_t>((q.y >> 16) & 0xFFu),
+                           static_cast<int8_t>((q.y >> 24) & 0xFFu), d);
+    dst_v4[i] = out;
+}
+
+__global__ void __launch_bounds__(256)
+dequant_planes_to_bf16_scalar_kernel(const int8_t* __restrict__ codes,
+                                     const uint16_t* __restrict__ scales,
+                                     uint16_t* __restrict__ dst_bf16,
+                                     size_t total_elems) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= total_elems) return;
+    const float d = __half2float(__ushort_as_half(__ldg(scales + (i >> 5))));
+    dst_bf16[i] = f32_to_bf16_rn(static_cast<float>(__ldg(codes + i)) * d);
+}
+
 template <typename Fn>
 bool opt_in_smem_once(int dev, std::atomic<int8_t> (&state)[64], Fn kernel, int bytes) noexcept {
     const int8_t cur = state[dev].load(std::memory_order_acquire);
@@ -1576,6 +1624,29 @@ void unpack_planes_to_q8_0(const void* planes, int64_t rows, int64_t cols, void*
     unpack_planes_to_q8_0_kernel<<<static_cast<unsigned>((nblocks + 7) / 8), 256, 0, cs(stream)>>>(
         static_cast<const uint8_t*>(planes), rows, nb, static_cast<uint8_t*>(blocks));
     ck("unpack_planes_to_q8_0");
+}
+
+bool dequant_planes_to_bf16(const void* planes, int n_out, int n_in, void* dst_bf16, void* st) {
+    if (!planes || !dst_bf16 || n_out <= 0 || n_in <= 0 || (n_in & 31) != 0) return false;
+    const uintptr_t p_addr = reinterpret_cast<uintptr_t>(planes);
+    const uintptr_t d_addr = reinterpret_cast<uintptr_t>(dst_bf16);
+    if ((p_addr & 1u) != 0u || (d_addr & 1u) != 0u) return false;
+
+    const size_t total = static_cast<size_t>(n_out) * static_cast<size_t>(n_in);
+    const uint16_t* scales = q8_planes_scales(planes, n_out, n_in);
+    if (((p_addr & 7u) == 0u) && ((d_addr & 15u) == 0u)) {
+        const size_t n_vec8 = total >> 3;
+        const size_t grid = (n_vec8 + 255u) / 256u;
+        if (grid > 0x7fffffffu) return false;
+        dequant_planes_to_bf16_vec8_kernel<<<static_cast<unsigned>(grid), 256, 0, cs(st)>>>(
+            static_cast<const uint2*>(planes), scales, static_cast<uint4*>(dst_bf16), n_vec8);
+    } else {
+        const size_t grid = (total + 255u) / 256u;
+        if (grid > 0x7fffffffu) return false;
+        dequant_planes_to_bf16_scalar_kernel<<<static_cast<unsigned>(grid), 256, 0, cs(st)>>>(
+            static_cast<const int8_t*>(planes), scales, static_cast<uint16_t*>(dst_bf16), total);
+    }
+    return cudaGetLastError() == cudaSuccess;
 }
 
 bool gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t rows,

@@ -32,8 +32,17 @@ inline bool cuda_canon_wkey_enabled() noexcept {
 #if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
     return false;
 #else
-    static const bool on = parse_cuda_canon_wkey_env(std::getenv("STRATA_POLY_CUDA_CANON_WKEY"));
-    return on;
+    static const int env = []() noexcept {
+        const char* v = std::getenv("STRATA_POLY_CUDA_CANON_WKEY");
+        if (!v || !*v) return -1;
+        return parse_cuda_canon_wkey_env(v) ? 1 : 0;
+    }();
+    if (env >= 0) return env != 0;
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+    return cuda_detail::active_cuda_tier_defaults().cuda_canon_wkey;
+#else
+    return false;
+#endif
 #endif
 }
 
@@ -41,17 +50,44 @@ inline bool parse_cuda_indirect_graph_env(const char* raw) noexcept {
     return raw != nullptr && raw[0] == '1' && raw[1] == '\0';
 }
 
-inline bool cuda_indirect_graph_enabled() noexcept {
+/// Pure resolver for STRATA_POLY_CUDA_INDIRECT_GRAPH with static mutual-exclusion guard against
+/// explicit STRATA_POLY_CUDA_KV_COW=1 when STRATA_POLY_CUDA_INDIRECT_GRAPH is unset (auto).
+inline bool resolve_cuda_indirect_graph_enabled(const char* indirect_env, const char* kv_cow_env,
+                                                bool tier_default) noexcept {
+    if (indirect_env && *indirect_env) return parse_cuda_indirect_graph_env(indirect_env);
+    if (cuda_detail::cuda_indirect_graph_excluded_by_kv_cow(indirect_env, kv_cow_env, tier_default)) {
+        return false;
+    }
+    return tier_default;
+}
+
+/// Cached tri-state for explicit STRATA_POLY_CUDA_INDIRECT_GRAPH (-1 = unset/empty, 0 = off, 1 = on).
+inline int cuda_indirect_graph_env_state() noexcept {
 #if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || \
     defined(STRATA_HIP_GFX906) || defined(__HIP_PLATFORM_AMD__)
-    return false;
+    return 0;
 #else
     static const int env = []() noexcept {
         const char* v = std::getenv("STRATA_POLY_CUDA_INDIRECT_GRAPH");
         if (!v || !*v) return -1;
         return parse_cuda_indirect_graph_env(v) ? 1 : 0;
     }();
+    return env;
+#endif
+}
+
+inline bool cuda_indirect_graph_enabled() noexcept {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || \
+    defined(STRATA_HIP_GFX906) || defined(__HIP_PLATFORM_AMD__)
+    return false;
+#else
+    const int env = cuda_indirect_graph_env_state();
     if (env >= 0) return env != 0;
+    // Check STRATA_POLY_CUDA_KV_COW dynamically (never cache) so multi-Engine sessions and ScopedEnv tests
+    // observe live KV CoW state changes without stale poisoning.
+    static constexpr const char* kKvCowEnv = "STRATA_POLY_CUDA_KV_COW";
+    const char* kv_cow = std::getenv(kKvCowEnv);
+    if (kv_cow != nullptr && kv_cow[0] == '1' && kv_cow[1] == '\0') return false;
     return cuda_detail::active_cuda_tier_defaults().cuda_indirect_graph;
 #endif
 }

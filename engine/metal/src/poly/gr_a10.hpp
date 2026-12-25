@@ -108,7 +108,7 @@ void metal_gr_a10_set_bf16_up_override(int v) noexcept;
 
 /// Opt-in gate (STRATA_METAL_GR_A10_ALLOW_XQ, default OFF, 0-VRAM):
 /// Allows Qwen4::try_gr_a10 to enter metal_gr_a10_read / metal_gr_a10_b32_read when out_xq != nullptr
-/// (and (n_embd % 32) == 0), quantizing out_mixed to Q8_1 via native_quantize_q8_1 into out_xq.
+/// (and (n_embd % 32) == 0), quantizing out_mixed into out_xq via native_quantize_q8_1.
 /// Requires metal_gr_a10_enabled() && flag ON.
 bool metal_gr_a10_allow_xq_enabled() noexcept;
 

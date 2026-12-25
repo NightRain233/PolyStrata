@@ -632,11 +632,13 @@ def gpu_turn(svc, gen: ImageGen, job: dict, cancel: threading.Event | None = Non
                 with svc.status_lock:
                     svc.status.update(busy=True, phase="generating an image", started=time.time(),
                                       first_token=None, prompt_tokens=None, generated=None, max_tokens=None)
-                restore = _make_room(svc, gen, policy, need)
+                restore = None
                 try:
+                    restore = _make_room(svc, gen, policy, need, cancel)
                     yield policy
                 finally:
-                    _give_back(svc, gen, policy, restore)
+                    if restore is not None:
+                        _give_back(svc, gen, policy, restore)
                     with svc.status_lock:
                         svc.status["busy"] = False
                     svc.last_request_at = time.time()
@@ -649,7 +651,7 @@ def gpu_turn(svc, gen: ImageGen, job: dict, cancel: threading.Event | None = Non
                 svc.status["queued"] -= 1
 
 
-def _make_room(svc, gen: ImageGen, policy: str, need: int):
+def _make_room(svc, gen: ImageGen, policy: str, need: int, cancel: threading.Event | None = None):
     """Do what `policy` says before the job; -> what _give_back needs."""
     eng = svc.engine
     if policy == "shrink":
@@ -661,21 +663,32 @@ def _make_room(svc, gen: ImageGen, policy: str, need: int):
             gen._say(f"image job: the engine could not give VRAM back ({e}); the job runs with what is free")
             return None
     if policy == "unload":
-        saved = None
-        if hasattr(eng, "session_file") and not getattr(eng, "batch", 0):
-            path = str(gen.dir / f"llm-session-{secrets.token_hex(6)}.bin")
-            try:
-                r = eng.session_file("save", path)
-                saved = path
-                gen._say(f"image job: the conversation ({r.get('tokens')} tokens) saved; unloading the model")
-            except Exception as e:                   # noqa: BLE001 - unloading still frees the GPU
-                gen._say(f"image job: the conversation could not be saved ({e}); unloading the model")
-                with contextlib.suppress(OSError):
-                    os.unlink(path)
-        eng.unload()
-        if svc.vision is not None and hasattr(svc.vision, "unload"):
-            svc.vision.unload()
-        return saved or "unloaded"
+        store = getattr(svc.vision, "frame_store", None)
+        acquired = False
+        if store is not None:
+            while not store.worker.acquire(timeout=0.25):
+                if cancel is not None and cancel.is_set():
+                    raise _client_gone(svc)
+            acquired = True
+        try:
+            saved = None
+            if hasattr(eng, "session_file") and not getattr(eng, "batch", 0):
+                path = str(gen.dir / f"llm-session-{secrets.token_hex(6)}.bin")
+                try:
+                    r = eng.session_file("save", path)
+                    saved = path
+                    gen._say(f"image job: the conversation ({r.get('tokens')} tokens) saved; unloading the model")
+                except Exception as e:                   # noqa: BLE001 - unloading still frees the GPU
+                    gen._say(f"image job: the conversation could not be saved ({e}); unloading the model")
+                    with contextlib.suppress(OSError):
+                        os.unlink(path)
+            eng.unload()
+            if svc.vision is not None and hasattr(svc.vision, "unload"):
+                svc.vision.unload()
+            return saved or "unloaded"
+        finally:
+            if acquired:
+                store.worker.release()
     return None
 
 

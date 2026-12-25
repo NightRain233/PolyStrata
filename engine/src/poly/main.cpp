@@ -295,14 +295,25 @@ bool bco_chunk_enabled() {
 #endif
 }
 
-bool bco_cold_prefix_split_enabled() {
-    static const bool on = strata::poly::parse_bco_cold_prefix_split_env(
-        std::getenv("STRATA_POLY_BCO_COLD_PREFIX_SPLIT"));
+bool bco_no_split_mark_enabled() {
+    static const bool on = env_flag_truthy("STRATA_POLY_BCO_NO_SPLIT_MARK");
     return on;
 }
 
-bool bco_no_split_mark_enabled() {
-    static const bool on = env_flag_truthy("STRATA_POLY_BCO_NO_SPLIT_MARK");
+bool bco_warm_resume_enabled() {
+    const char* raw = std::getenv("STRATA_POLY_BCO_WARM_RESUME");
+    if (raw && *raw) return strata::poly::cuda_detail::parse_optional_bool_str(raw) == 1;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    return strata::poly::cuda_detail::active_cuda_tier_defaults().bco_warm_resume;
+#else
+    return false;
+#endif
+}
+
+bool bco_cold_prefix_split_enabled() {
+    static const bool on = strata::poly::parse_bco_cold_prefix_split_env(
+        std::getenv("STRATA_POLY_BCO_COLD_PREFIX_SPLIT"));
     return on;
 }
 
@@ -1525,9 +1536,9 @@ struct Session {
                     const std::function<void(int64_t)>* on_resumed = nullptr,
                     bool defer_first_token = false,
                     const strata::poly::Decision* decision = nullptr,
+                    const strata::poly::TraceReqMeta* trace_meta = nullptr,
                     bool commit_end = false,
-                    const std::function<void(int64_t)>* on_bco_split = nullptr,
-                    const strata::poly::TraceReqMeta* trace_meta = nullptr) {
+                    const std::function<void(int64_t)>* on_bco_split = nullptr) {
         Result r;
         co_piece_toks = 0;
         co_done_toks = 0;
@@ -1700,9 +1711,8 @@ struct Session {
                 if (on_cache_change && *on_cache_change) (*on_cache_change)();
             }
         };
-        const bool fuse_last_eligible =
-            fuse_last_token_on && !decision && !prefill_only && !defer_first_token && !pictures_any && co_read.empty() &&
-            !bco_split_active;
+        const bool fuse_last_eligible = fuse_last_token_on && !decision && !prefill_only && !defer_first_token &&
+                                        !pictures_any && co_read.empty() && !bco_split_active;
         bool fused_last_done = false;
         bool bco_split_fired = false;
         const bool chunk_co_eligible = bco_chunk_enabled() && between != nullptr &&
@@ -3381,13 +3391,13 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
                bool& ephemeral, std::vector<uint64_t>& img_keys, int& req_cvec, std::vector<int64_t>& extra_marks,
                GenGrammarReq& gram, ThinkBudgetConfig& think_cfg, strata::poly::Decision& decision, int vocab,
                const std::vector<int32_t>* bin_ids = nullptr,
-               bool* co_wait = nullptr, bool* no_preempt = nullptr,
-               bool* commit_end = nullptr, std::string* req_id = nullptr) {
+               bool* co_wait = nullptr, bool* no_preempt = nullptr, std::string* req_id = nullptr,
+               bool* commit_end = nullptr) {
     req_cvec = 1;   // a loaded control vector is on unless a request says cvec=0
     if (co_wait) *co_wait = false;
     if (no_preempt) *no_preempt = false;
-    if (commit_end) *commit_end = false;
     if (req_id) req_id->clear();
+    if (commit_end) *commit_end = false;
     const bool geni = line.rfind("GENI ", 0) == 0;
     prefill_only = false;
     ephemeral = false;
@@ -3519,11 +3529,11 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
             if (co_wait) *co_wait = std::atoi(v) != 0;
         } else if (key == "no_preempt") {
             if (no_preempt) *no_preempt = std::atoi(v) != 0;
-        } else if (key == "commit_end") {
-            if (commit_end) *commit_end = std::atoi(v) != 0;
         } else if (key == "req_id") {
             if (!strata::poly::is_valid_ttrace_req_id(v)) return false;
             if (req_id) *req_id = v;
+        } else if (key == "commit_end") {
+            if (commit_end) *commit_end = std::atoi(v) != 0;
         }
         // other keys belong to the other engine and are skipped
     }
@@ -4817,7 +4827,7 @@ int serve(Session& ss) {
         return v && v[0] == '1';
     }();
 #endif
-    const bool bco_warm_resume_en = env_flag_truthy("STRATA_POLY_BCO_WARM_RESUME");
+    const bool bco_warm_resume_en = bco_warm_resume_enabled();
     const int batch_cost_max_rows =
         std::min(engine.metal_step_r256_enabled() ? 256 : 64, std::max(1, engine.step_windows_max_rows()));
     strata::poly::ConcaveStepCostModel batch_cost_model(
@@ -8923,7 +8933,7 @@ int serve(Session& ss) {
         strata::poly::Decision decision;
         if (!parse_gen(line, max_new, s, pad, turn_at, prefix_at, file, ids, req_prefill_only, req_ephemeral,
                        img_keys, req_cvec, extra_marks, gen_gram, gen_think_cfg, decision, engine.n_vocab(),
-                       &bin_ids, &req_co_wait, &req_no_preempt, &req_commit_end, &current_req_id) ||
+                       &bin_ids, &req_co_wait, &req_no_preempt, &current_req_id, &req_commit_end) ||
             ((decision.cache || decision.stable) && (!decision_kv || decision.ids.empty() || req_ephemeral ||
                                 (decision.stable && turn_at != prefix_at) ||
                                 prefix_at < 16 || prefix_at >= (int64_t) ids.size() ||
@@ -9757,8 +9767,8 @@ int serve(Session& ss) {
                     resumed_yielded_unread, capture_prefix ? &capture_prefix : nullptr, &flush_stdout,
                     &on_cache_change, extra_marks.empty() ? nullptr : &extra_marks, req_grammar.get(), req_ephemeral,
                     req_think_budget.get(), on_resumed ? &on_resumed : nullptr, want_defer_first,
-                    decision.ids.empty() ? nullptr : &decision, req_commit_end,
-                    on_bco_split ? &on_bco_split : nullptr, trace_step ? &req_trace_meta : nullptr);
+                    decision.ids.empty() ? nullptr : &decision, trace_step ? &req_trace_meta : nullptr, req_commit_end,
+                    on_bco_split ? &on_bco_split : nullptr);
                 co_ok = ss.co_done && std::strcmp(r.finish, "cancel") != 0 && !r.ephemeral_refused;
                 ss.co_read.clear();
                 if (!co_ok) release_unused_bco();
@@ -10593,7 +10603,7 @@ int once(Session& ss, const std::vector<int32_t>& ids, const Pictures& pictures,
             out += (out.empty() ? "" : ",") + std::to_string(t);
         },
         [](int64_t, int64_t, double, bool) {}, nullptr, false, -1, 0, nullptr, nullptr, nullptr, nullptr, grammar,
-        false, nullptr, nullptr, false, nullptr, false, nullptr,
+        false, nullptr, nullptr, false, nullptr,
         (ss.trace_events || ss.slow_step_ms > 0.0) ? &once_meta : nullptr);
     std::printf("%s\n", out.c_str());
     const strata::poly::Stats& st = ss.engine.stats();

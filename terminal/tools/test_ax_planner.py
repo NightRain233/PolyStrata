@@ -2,8 +2,9 @@
 
 import math
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
+import ax_planner
 import requests
 from ax_planner import (
     AXPlanner,
@@ -213,6 +214,34 @@ class TestAX(unittest.TestCase):
             reply(self.screen.options(reverse=True), "t0", 0.95, logit_margin=3.0),
         ]
         self.assertEqual(std.select(self.screen, "find", lambda: self.version).kind, "plan")
+
+    def test_remaining_timeout_clamped_on_coarse_monotonic_tick(self):
+        # On coarse monotonic clocks (e.g. Windows ~15.625 ms ticks), two reads
+        # in the same tick return the same float t, where (t + timeout) - t can
+        # round slightly above timeout in IEEE-754 arithmetic.
+        tick = 1000.0
+        self.assertGreater((tick + 0.45) - tick, 0.45)
+        self.assertGreater((tick + 1.6) - tick, 1.6)
+
+        std = AXPlanner("http://127.0.0.1:18427/v1", "local", None, self.http, mode="standard", adaptive_margin=4.0)
+        with patch.object(ax_planner.time, "monotonic", return_value=tick):
+            self.response.json.side_effect = [
+                reply(self.screen.options(), "t1", 0.80, logit_margin=1.5),
+                reply(self.screen.options(reverse=True), "t1", 0.99, logit_margin=5.5),
+            ]
+            self.assertEqual(std.select(self.screen, "find", lambda: self.version, timeout=0.45).uid, "ax-19")
+            self.assertEqual(self.http.post.call_count, 2)
+            a, b = self.http.post.call_args_list
+            self.assertLessEqual(a.kwargs["timeout"], 0.45)
+            self.assertLessEqual(b.kwargs["timeout"], a.kwargs["timeout"])
+
+            self.http.post.reset_mock()
+            self.response.json.side_effect = None
+            self.response.json.return_value = {"model": "local", "prepared": True}
+            self.assertTrue(std.prepare(self.screen, timeout=1.6))
+            self.assertEqual(self.http.post.call_count, 2)
+            for call in self.http.post.call_args_list:
+                self.assertLessEqual(call.kwargs["timeout"], 1.6)
 
     def test_balanced_stale_between_orders(self):
         self.client.balanced = True
