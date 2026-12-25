@@ -26231,6 +26231,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_GDN_RO_SEQS_P8",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/gdn_a10.cpp",
+     "line": 772,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in (=1, default OFF) Apple10 vectorized P=8 float4 strict (fast_math=false) multi-sequence read-only GDN state kernel (q4_gdn_state_reg_ro_128_seqs_p8_f4, FP32 state, s_dim=128). Active only when --metal-optimize and Apple10; fails closed on non-Apple10 with 0 compiled pipelines and 0 B extra VRAM.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_GDN_SCAN",
    "backends": [
     "metal"
