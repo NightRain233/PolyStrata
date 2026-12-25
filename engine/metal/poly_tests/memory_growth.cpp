@@ -6780,6 +6780,148 @@ int main() {
                             cow_rb.release_kv_cow_prefix(sid);
                         }
                     }
+
+                    // 11e. Hierarchical promotion in capture_kv_cow_prefix_keep_live(at > kv_cow_pfx_len_):
+                    //      capture at 64 -> grow & paint suffix [64, 160) -> rollback check -> promote to 128 ->
+                    //      verify merged prefix bytes [0, 64) + [64, 128), preserved live suffix [128, 160),
+                    //      fail-closed for at <= 128, and zero leaked slab bytes across SFX_GROW=0 and 1024.
+                    {
+                        using strata::poly::Engine;
+                        struct SfxGrowGuard11e {
+                            ~SfxGrowGuard11e() { Engine::set_metal_kv_cow_sfx_grow_for_test(-1); }
+                        } sfx_grow_guard;
+
+                        for (const int64_t sfx_step : {int64_t(0), int64_t(1024)}) {
+                            Engine::set_metal_kv_cow_sfx_grow_for_test(sfx_step);
+                            const int64_t want_sfx_rows = (sfx_step == 1024) ? 1024 : 4096;
+
+                            MemoryEngine cow_prom(/*balanced=*/true, /*whole=*/false,
+                                                  /*key_row_bytes=*/64, /*val_row_bytes=*/16,
+                                                  /*with_draft=*/false, /*with_kv_cow=*/true);
+                            cow_prom.grow(64);
+                            cow_prom.set_position(64);
+                            auto* k0 = static_cast<uint8_t*>(g::host_view(cow_prom.test_buf_ptr(0)));
+                            auto* v0 = static_cast<uint8_t*>(g::host_view(cow_prom.test_buf_ptr(1)));
+                            require(k0 != nullptr && v0 != nullptr, "11e: initial buffer host_views");
+                            for (size_t r = 0; r < 64; ++r) {
+                                std::memset(k0 + r * 64, int((r * 5 + 7) & 0xFF), 64);
+                            }
+                            for (size_t blk = 0; blk < 16; ++blk) {
+                                std::memset(v0 + blk * 16, int((blk * 11 + 3) & 0xFF), 16);
+                            }
+
+                            const uint64_t sid1 = cow_prom.capture_kv_cow_prefix_keep_live(64);
+                            require(sid1 != 0 && cow_prom.kv_cow_bound_id() == sid1 &&
+                                        cow_prom.kv_cow_bound_len() == 64 && cow_prom.has_kv_cow_prefix(sid1),
+                                    "11e: initial keep_live capture at 64");
+                            const size_t sid1_bytes = cow_prom.kv_cow_prefix_bytes(sid1);
+                            require(sid1_bytes > 0 && cow_prom.kv_cow_total_prefix_bytes() == sid1_bytes,
+                                    "11e: sid1 live bytes tracked");
+
+                            cow_prom.grow(160);
+                            cow_prom.set_position(160);
+                            require(cow_prom.kv_cow_capture_bytes() ==
+                                        sid1_bytes + cow_prom.test_buf_cap(0) + cow_prom.test_buf_cap(1),
+                                    "11e: kv_cow_capture_bytes must include bound prefix bytes + suffix capacity");
+
+                            // Paint suffix [64, 160) (96 rows of key, 24 blocks of value).
+                            auto* sfx_k = static_cast<uint8_t*>(g::host_view(cow_prom.test_buf_ptr(0)));
+                            auto* sfx_v = static_cast<uint8_t*>(g::host_view(cow_prom.test_buf_ptr(1)));
+                            require(sfx_k != nullptr && sfx_v != nullptr, "11e: suffix host_views");
+                            for (size_t r = 0; r < 96; ++r) {
+                                std::memset(sfx_k + r * 64, int(((64 + r) * 13 + 19) & 0xFF), 64);
+                            }
+                            for (size_t blk = 0; blk < 24; ++blk) {
+                                std::memset(sfx_v + blk * 16, int(((16 + blk) * 17 + 29) & 0xFF), 16);
+                            }
+
+                            // Injected alloc_caches() failure must roll back cleanly leaving sid1 & suffix intact.
+                            cow_prom.fail_rebind = true;
+                            require(cow_prom.capture_kv_cow_prefix_keep_live(128) == 0,
+                                    "11e: injected rebind failure must return 0");
+                            require(cow_prom.kv_cow_bound_id() == sid1 && cow_prom.kv_cow_bound_len() == 64 &&
+                                        cow_prom.kv_cow_total_prefix_bytes() == sid1_bytes &&
+                                        cow_prom.pos() == 160,
+                                    "11e: failed promotion rollback must preserve sid1 and live state");
+
+                            // Promote 64 -> 128 preserving live suffix [128, 160).
+                            const uint64_t sid2 = cow_prom.capture_kv_cow_prefix_keep_live(128);
+                            const size_t want_sid2_bytes = size_t(128) * 64 + size_t(128 / 4) * 16;
+                            require(sid2 != 0 && sid2 != sid1 && cow_prom.kv_cow_bound_id() == sid2 &&
+                                        cow_prom.kv_cow_bound_len() == 128 && cow_prom.has_kv_cow_prefix(sid2) &&
+                                        cow_prom.pos() == 160,
+                                    "11e: hierarchical promotion to 128 must succeed and preserve pos=160");
+                            require(cow_prom.kv_cow_prefix_bytes(sid2) == want_sid2_bytes &&
+                                        cow_prom.kv_cow_total_prefix_bytes() == sid1_bytes + want_sid2_bytes,
+                                    "11e: sid2 prefix bytes and total live bytes accounted");
+                            require(cow_prom.test_buf_cap(0) == size_t(want_sfx_rows) * 64 &&
+                                        cow_prom.test_buf_cap(1) == size_t(want_sfx_rows / 4) * 16,
+                                    "11e: promoted live suffix capacity must respect SFX_GROW");
+
+                            // Verify merged sid2 prefix bytes: [0, 64) from sid1 + [64, 128) from suffix.
+                            auto* pfx2_k = static_cast<const uint8_t*>(g::host_view(cow_prom.test_kv_cow_pfx_ptr(0)));
+                            auto* pfx2_v = static_cast<const uint8_t*>(g::host_view(cow_prom.test_kv_cow_pfx_ptr(1)));
+                            require(pfx2_k != nullptr && pfx2_v != nullptr, "11e: sid2 prefix host_views");
+                            for (size_t r = 0; r < 64; ++r) {
+                                const uint8_t want = uint8_t((r * 5 + 7) & 0xFF);
+                                for (size_t b = 0; b < 64; ++b)
+                                    require(pfx2_k[r * 64 + b] == want, "11e: sid2 key [0, 64) mismatch");
+                            }
+                            for (size_t r = 64; r < 128; ++r) {
+                                const uint8_t want = uint8_t((r * 13 + 19) & 0xFF);
+                                for (size_t b = 0; b < 64; ++b)
+                                    require(pfx2_k[r * 64 + b] == want, "11e: sid2 key [64, 128) mismatch");
+                            }
+                            for (size_t blk = 0; blk < 16; ++blk) {
+                                const uint8_t want = uint8_t((blk * 11 + 3) & 0xFF);
+                                for (size_t b = 0; b < 16; ++b)
+                                    require(pfx2_v[blk * 16 + b] == want, "11e: sid2 val [0, 16) mismatch");
+                            }
+                            for (size_t blk = 16; blk < 32; ++blk) {
+                                const uint8_t want = uint8_t((blk * 17 + 29) & 0xFF);
+                                for (size_t b = 0; b < 16; ++b)
+                                    require(pfx2_v[blk * 16 + b] == want, "11e: sid2 val [16, 32) mismatch");
+                            }
+
+                            // Verify preserved live suffix [128, 160) (32 key rows, 8 value blocks).
+                            auto* sfx2_k = static_cast<const uint8_t*>(g::host_view(cow_prom.test_buf_ptr(0)));
+                            auto* sfx2_v = static_cast<const uint8_t*>(g::host_view(cow_prom.test_buf_ptr(1)));
+                            require(sfx2_k != nullptr && sfx2_v != nullptr, "11e: post-promote suffix host_views");
+                            for (size_t r = 0; r < 32; ++r) {
+                                const uint8_t want = uint8_t(((128 + r) * 13 + 19) & 0xFF);
+                                for (size_t b = 0; b < 64; ++b)
+                                    require(sfx2_k[r * 64 + b] == want, "11e: live suffix key [128, 160) mismatch");
+                            }
+                            for (size_t blk = 0; blk < 8; ++blk) {
+                                const uint8_t want = uint8_t(((32 + blk) * 17 + 29) & 0xFF);
+                                for (size_t b = 0; b < 16; ++b)
+                                    require(sfx2_v[blk * 16 + b] == want, "11e: live suffix val [128, 160) mismatch");
+                            }
+
+                            // at <= 128 must fail closed cleanly.
+                            require(cow_prom.capture_kv_cow_prefix_keep_live(128) == 0 &&
+                                        cow_prom.capture_kv_cow_prefix_keep_live(124) == 0 &&
+                                        cow_prom.capture_kv_cow_prefix_keep_live(64) == 0 &&
+                                        cow_prom.kv_cow_bound_id() == sid2 &&
+                                        cow_prom.kv_cow_bound_len() == 128,
+                                    "11e: at <= kv_cow_pfx_len_ must return 0");
+
+                            // Releasing sid1 drops its final cache_ref (seq_ref already dropped to 0 on promote).
+                            cow_prom.release_kv_cow_prefix(sid1);
+                            require(!cow_prom.has_kv_cow_prefix(sid1) &&
+                                        cow_prom.kv_cow_total_prefix_bytes() == want_sid2_bytes,
+                                    "11e: releasing sid1 must free sid1 immediately");
+
+                            // Releasing sid2 + dropping final seq_ref via release_card_kv frees all slab bytes to 0.
+                            cow_prom.release_kv_cow_prefix(sid2);
+                            cow_prom.set_position(0);
+                            (void) cow_prom.test_release_card_kv();
+                            require(!cow_prom.has_kv_cow_prefix(sid2) &&
+                                        cow_prom.kv_cow_bound_id() == 0 &&
+                                        cow_prom.kv_cow_total_prefix_bytes() == 0,
+                                    "11e: releasing sid1 and sid2 must bring kv_cow_live_bytes back to 0");
+                        }
+                    }
                 }
             }
         }
