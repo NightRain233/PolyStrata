@@ -24783,6 +24783,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_DF2_HEAD_Q6K_N8_WIDE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/dflash2_poly.cpp",
+     "line": 547,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "metal/poly",
+   "note": "Exploratory opt-in wide-row planar Q6_K_N8 dispatch (tm64_k2 / tm64_gy_k2 via planar_q6_n8_gemm_f16) for registered full-vocab DFlash2 draft heads on Apple10 (default OFF; =1 enables; requires n_dvocab == n_out_reg).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_DF2_HEAD_TILE_Q6K_N8",
    "backends": [
     "metal"
