@@ -446,6 +446,16 @@ void Qwen4::begin_pass() {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 namespace {
 std::atomic<int> g_cuda_idx_pool_fp16_override{-1};
+
+bool resolve_draft_graph_enabled() noexcept {
+    const char* dv = std::getenv("STRATA_POLY_DRAFT_GRAPH");
+    if (dv && *dv) return draft_graph_flag_on(dv);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    return cuda_detail::active_cuda_tier_defaults().draft_graph;
+#else
+    return false;
+#endif
+}
 }  // namespace
 
 bool Qwen4::cuda_idx_pool_fp16_enabled() noexcept {
@@ -457,7 +467,14 @@ bool Qwen4::cuda_idx_pool_fp16_enabled() noexcept {
         return v[0] == '1' ? 1 : 0;
     }();
     if (env >= 0) return env != 0;
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    static const int tc_env = []() noexcept {
+        static constexpr const char* kTcEnv = "STRATA_POLY_IDX_POOL_FP16_TC";
+        const char* v = std::getenv(kTcEnv);
+        if (!v || !*v) return -1;
+        return (v[0] == '1' && v[1] == '\0') ? 1 : 0;
+    }();
+    if (tc_env == 0) return false;
     return cuda_detail::active_cuda_tier_defaults().idx_pool_fp16;
 #else
     return false;
@@ -686,12 +703,15 @@ QsaKv2Seg Qwen4::kv2seg_of(int seq, const CacheSlot& S) const noexcept {
 #endif
 
 bool Qwen4::cuda_draft_graph_enabled() noexcept {
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
-    static const bool on = [] {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    static const int env = []() noexcept {
         const char* v = std::getenv("STRATA_POLY_CUDA_DRAFT_GRAPH");
-        return v != nullptr && std::strcmp(v, "1") == 0;
+        if (!v || !*v) return -1;
+        return std::strcmp(v, "1") == 0 ? 1 : 0;
     }();
-    return on;
+    if (env >= 0) return env != 0;
+    return cuda_detail::active_cuda_tier_defaults().cuda_draft_graph;
 #else
     return false;
 #endif
@@ -1595,11 +1615,9 @@ void Qwen4::load_geometry() {
     }
 #if !defined(STRATA_GPU_SYCL)
     // STRATA_POLY_DRAFT_GRAPH: opt-in CUDA/HIP graph capture for position/token-independent non-MoE segments of
-    // Qwen4::draft_step() (pre-MoE, shared expert, post-MoE tail; routed MoE stays outside); default OFF.
-    {
-        const char* dv = std::getenv("STRATA_POLY_DRAFT_GRAPH");
-        draft_graph_ = draft_graph_flag_on(dv);
-    }
+    // Qwen4::draft_step() (pre-MoE, shared expert, post-MoE tail; routed MoE stays outside); explicit env overrides
+    // CudaTierDefaults.
+    draft_graph_ = resolve_draft_graph_enabled();
 #endif
 #endif
 #if !defined(STRATA_GPU_SYCL)
@@ -6859,7 +6877,16 @@ int Qwen4::ple_window_stride() const {
     }
 #endif
 #if !defined(STRATA_GPU_METAL)
-    const int env_stride = parse_ple_win_stride_env(std::getenv("STRATA_POLY_PLE_WIN_STRIDE"));
+    int env_stride = 0;
+    if (const char* v = std::getenv("STRATA_POLY_PLE_WIN_STRIDE"); v && *v) {
+        env_stride = parse_ple_win_stride_env(v);
+    }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    else {
+        env_stride = cuda_detail::active_cuda_tier_defaults().ple_win_stride;
+    }
+#endif
 #else
     constexpr int env_stride = 0;
 #endif
@@ -6867,10 +6894,9 @@ int Qwen4::ple_window_stride() const {
     bool cuda_moe_agg_on = false;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
     if (env_stride == -1) {
-        const char* agg_on = std::getenv("STRATA_POLY_CUDA_MOE_AGG");
-        cuda_moe_agg_on = (agg_on && agg_on[0] == '1' && agg_on[1] == '\0');
+        cuda_moe_agg_on = cuda_moe_agg_enabled_;
         if (cuda_moe_agg_on) {
-            cuda_agg_win_outer = parse_cuda_agg_win_outer_env(std::getenv("STRATA_POLY_CUDA_AGG_WIN_OUTER"));
+            cuda_agg_win_outer = cuda_agg_win_outer_cap_;
         }
     }
 #endif
@@ -7362,16 +7388,19 @@ void Qwen4::on_loaded() {
     q4_qsa_v3_warmup(device_);
 #if !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
     // Refresh post-cache CUDA tier defaults that depend on settled all_cached() state:
-    // - sm120-8g-wddm: refresh PLE global prefetch once all_cached() is known.
-    // - sm120-96g-linux: repack Q8_0 GR pairs in-place (+0 MiB) and warm up wide TC when autotune promoted them.
+    // - sm120-8g-wddm: refresh PLE global prefetch and draft_graph once all_cached() is known.
+    // - sm120-96g-linux & sm89-24g-linux-resident: repack Q8_0 GR pairs / unmerged hc_*.down in-place (+0 MiB)
+    //   and warm up wide TC when autotune promoted them.
+    draft_graph_ = resolve_draft_graph_enabled();
     if (has_ple_) {
         ple_global_prefetch_enabled_ = resolve_ple_global_prefetch_env(
             std::getenv("STRATA_PLE_GLOBAL_PREFETCH"), /*is_metal=*/false, ple_direct_, /*host_ram_bytes=*/0,
             cuda_detail::active_cuda_tier_defaults().ple_global_prefetch);
     }
-    if (q4_gr_planes_mma_enabled()) {
+    if (q4_gr_planes_mma_enabled() || gr_norm_q8_fused_enabled()) {
         const size_t newly_repacked = repack_q8_planes();
-        if ((newly_repacked > 0 || repacked_gr_pairs_ > 0) && hc_lr_ > 0 && (hc_lr_ % 32 == 0)) {
+        if (q4_gr_planes_mma_enabled() &&
+            (newly_repacked > 0 || repacked_gr_pairs_ > 0) && hc_lr_ > 0 && (hc_lr_ % 32 == 0)) {
             const int want_cap = std::max(64, kBatchRoMaxRows);
             if (gr_lo_q8_cap_ < want_cap) {
                 const size_t bytes =
@@ -10576,6 +10605,11 @@ int Qwen4::step_wkey_gdn_mode_key() const {
 
 bool Qwen4::step_indirect_meta_eligible(int R, bool is_multi_or_ro_tree) const noexcept {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+#if defined(STRATA_POLY_HAS_KV_COW)
+    // Fail closed on auto indirect graph whenever this Engine was opened with KV CoW enabled,
+    // even if a scoped env guard later unset STRATA_POLY_CUDA_KV_COW before step().
+    if (kv_cow_env_on_ && poly::cuda_indirect_graph_env_state() != 1) return false;
+#endif
     if (!poly::cuda_indirect_graph_enabled()) return false;
     if (is_multi_or_ro_tree || ro_step_verify_tree_ || ro_step_verify_ || ro_verify_ || step_captures_taps()) {
         return false;

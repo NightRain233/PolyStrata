@@ -3,6 +3,7 @@
 // default OFF; active only when --hc-fp8 is also enabled).
 #pragma once
 
+#include "cuda_hw_topo.hpp"
 #include "hc_fp8.hpp"
 
 #include <cstddef>
@@ -36,11 +37,18 @@ constexpr bool parse_hc_fp8_gr_opt_env(const char* val) noexcept {
            detail::hc_fp8_ascii_ieq(val, "on") || detail::hc_fp8_ascii_ieq(val, "yes");
 }
 
-/// Process-cached opt-in switch for STRATA_POLY_HC_FP8_GR_OPT (CUDA only; always false on Metal/SYCL/HIP).
+/// Process-level switch for STRATA_POLY_HC_FP8_GR_OPT (CUDA only; explicit env overrides CudaTierDefaults;
+/// always false on Metal/SYCL/HIP).
 inline bool hc_fp8_gr_opt_enabled() noexcept {
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__)
-    static const bool on = parse_hc_fp8_gr_opt_env(std::getenv("STRATA_POLY_HC_FP8_GR_OPT"));
-    return on;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906) && !defined(__HIPCC__)
+    static const int env = []() noexcept {
+        const char* v = std::getenv("STRATA_POLY_HC_FP8_GR_OPT");
+        if (!v || !*v) return -1;
+        return parse_hc_fp8_gr_opt_env(v) ? 1 : 0;
+    }();
+    if (env >= 0) return env != 0;
+    return cuda_detail::active_cuda_tier_defaults().hc_fp8_gr_opt;
 #else
     return false;
 #endif

@@ -1781,6 +1781,8 @@ protected:
     virtual bool reads_by_layer() const { return true; }
     /// Whether this architecture supports whole-layer token-aggregated streaming MoE prefill (--moe-agg).
     virtual bool supports_moe_agg() const { return false; }
+    /// Whether Q8_0 gated-residual up projections were repacked in-place to kTypeQ8Planes (excludes gr_norm_q8_fused).
+    virtual bool has_repacked_gr_up_planes() const noexcept { return false; }
     /// Per-token scratch floats preserved from layer_head() to layer_tail() across Phase B (e.g. Qwen4 gr_inj_ffn_).
     virtual int agg_tail_state_floats() const { return 0; }
     virtual float* agg_tail_state_ptr() { return nullptr; }
@@ -2218,6 +2220,7 @@ protected:
     void read_expert_weights(const Shards& source, int il, Layer& L) const;
     void load_moe(int il, bool shared = true);
     void alloc();
+    void ensure_gpu_topk_buffers();
     void shared_scratch();
     float* draft_input(const int32_t* tokens, int64_t row, const float* h, int n);
     virtual void draft_rows(const int32_t* tokens, int first, int n);
@@ -4259,6 +4262,7 @@ protected:
     std::vector<PoolSize> pool_sizes_;
     std::vector<uint8_t> pool_size_of_;   ///< per layer: its experts' place in pool_sizes_
     bool ram_experts_all_asked_ = false;  ///< --ram-experts-mib -1 given, not settled by the automatic pool
+    bool ram_experts_cap_asked_ = false;  ///< explicit --ram-experts-mib N (>= 0) given, not settled automatically
     size_t pool_bytes_ = 0;               ///< of Options::ram_experts_mib, what the GGUF slots take
     bool pool_uncached_ = false;          ///< cgroup limit or opt-in --pool-uncached: read_file() bypasses OS file cache
     bool stage_uncached_ = false;         ///< cyclic-scan uncached cold-expert prefill staging (F_NOCACHE / O_DIRECT)

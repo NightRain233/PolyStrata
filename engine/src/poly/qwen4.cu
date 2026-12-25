@@ -4,6 +4,7 @@
 // Pure CUDA/HIP C++ (no CUDA-only inline PTX) so CUDA and wave32 HIP build identically.
 #define STRATA_Q81_FASTMATH_DIV 1
 #include "bell.cuh"
+#include "cuda_hw_topo.hpp"
 #include "moe_grouped.hpp"
 #include "qwen4_gr_planes_mma.hpp"
 #include "qwen4_kernels.hpp"
@@ -7654,11 +7655,17 @@ void q4_draft_head_indexed_gemv_fast(const void* w, uint32_t type, const int32_t
 bool q4_cuda_gr_prefill_opt_enabled() noexcept {
     const int ov = g_cuda_gr_prefill_opt_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
+    static const int env = []() noexcept {
         const char* v = std::getenv("STRATA_POLY_CUDA_GR_PREFILL_OPT");
-        return v != nullptr && std::strcmp(v, "1") == 0;
+        if (!v || !*v) return -1;
+        return std::strcmp(v, "1") == 0 ? 1 : 0;
     }();
-    return env_on;
+    if (env >= 0) return env != 0;
+#if !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+    return cuda_detail::active_cuda_tier_defaults().cuda_gr_prefill_opt;
+#else
+    return false;
+#endif
 }
 
 void q4_cuda_gr_prefill_opt_override(int mode) noexcept {

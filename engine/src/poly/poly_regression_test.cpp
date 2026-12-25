@@ -6846,6 +6846,8 @@ int main(int argc, char** argv) {
             return any_nz;
         };
 
+        // Isolate #538 --stage-next 0 vs 1 bit-exact comparison from auto-promoted token-aggregated MoE prefill.
+        ScopedEnv no_agg("STRATA_POLY_CUDA_MOE_AGG", "0");
         std::vector<float> base_logits;
         {
             ScopedEnv no_mirror("STRATA_POLY_MIRROR", "0");

@@ -23,6 +23,8 @@ bool gpu_topk_rows(const float*, int, int, void*, TopKRow*, void*) { return fals
 }  // namespace strata::poly
 #elif !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 
+#include "cuda_hw_topo.hpp"
+
 #include <cuda_runtime.h>
 
 #include <atomic>
@@ -327,11 +329,17 @@ std::atomic<int> g_gpu_topk_override{-1};
 bool gpu_topk_enabled() noexcept {
     const int ov = g_gpu_topk_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
+    static const int env = []() noexcept {
         const char* v = std::getenv("STRATA_POLY_GPU_TOPK");
-        return v != nullptr && (v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y');
+        if (!v || !*v) return -1;
+        return (v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y') ? 1 : 0;
     }();
-    return env_on;
+    if (env >= 0) return env != 0;
+#if !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    return cuda_detail::active_cuda_tier_defaults().gpu_topk;
+#else
+    return false;
+#endif
 }
 
 void gpu_topk_set_override(int mode) noexcept {

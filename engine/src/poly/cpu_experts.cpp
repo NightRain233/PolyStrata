@@ -3,6 +3,7 @@
 #include "cpu_iq_avx2_8row.hpp"
 #include "cpu_nemo_avx2.hpp"
 #include "cpu_nvfp4_avx512.hpp"
+#include "cuda_hw_topo.hpp"
 
 #if defined(__linux__)
 #include <pthread.h>
@@ -350,11 +351,18 @@ void nvfp4_down_run(int n_ff, int n, int r0, int r1, int i0, int i1, const uint8
 bool cpu_nvfp4_avx512_enabled() noexcept {
     const int ov = g_cpu_nvfp4_avx512_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
+    static const int env = []() noexcept {
         const char* v = std::getenv("STRATA_POLY_CPU_NVFP4_AVX512");
-        return v != nullptr && parse_cpu_nvfp4_avx512_env(v);
+        if (!v || !*v) return -1;
+        return parse_cpu_nvfp4_avx512_env(v) ? 1 : 0;
     }();
-    return env_on;
+    if (env >= 0) return env != 0;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    return cuda_detail::active_cuda_tier_defaults().cpu_nvfp4_avx512;
+#else
+    return false;
+#endif
 }
 
 void cpu_nvfp4_avx512_override(int mode) noexcept {

@@ -358,6 +358,13 @@ protected:
 #endif
     void reserve_cold(const int* seqs, const int* tokens, int n) override;
     bool supports_moe_agg() const override { return true; }
+    bool has_repacked_gr_up_planes() const noexcept override {
+#if !defined(STRATA_GPU_METAL)
+        return repacked_gr_pairs_ > 0;
+#else
+        return false;
+#endif
+    }
     int agg_tail_state_floats() const override { return hc_; }
     float* agg_tail_state_ptr() override { return gr_inj_ffn_; }
     bool agg_can_defer_tail(int il) const override;

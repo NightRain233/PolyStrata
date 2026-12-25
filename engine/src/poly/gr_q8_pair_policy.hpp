@@ -2,6 +2,8 @@
 // on unmerged gated-residual down + inject projections (STRATA_POLY_GR_Q8_DOWN_INJECT_PAIR=1).
 #pragma once
 
+#include "cuda_hw_topo.hpp"
+
 #include <cstdlib>
 
 namespace strata::poly {
@@ -23,11 +25,18 @@ inline bool parse_gr_q8_down_inject_pair_env(const char* val) noexcept {
     return eq_ci("1") || eq_ci("true") || eq_ci("on") || eq_ci("yes");
 }
 
-/// Cached opt-in toggle for fused Q8_0 gated-residual down + inject prefill GEMM (default OFF).
+/// Process-level toggle for fused Q8_0 gated-residual down + inject prefill GEMM
+/// (explicit env overrides CudaTierDefaults).
 inline bool gr_q8_down_inject_pair_enabled() noexcept {
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
-    static const bool on = parse_gr_q8_down_inject_pair_env(std::getenv("STRATA_POLY_GR_Q8_DOWN_INJECT_PAIR"));
-    return on;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    static const int env = []() noexcept {
+        const char* v = std::getenv("STRATA_POLY_GR_Q8_DOWN_INJECT_PAIR");
+        if (!v || !*v) return -1;
+        return parse_gr_q8_down_inject_pair_env(v) ? 1 : 0;
+    }();
+    if (env >= 0) return env != 0;
+    return cuda_detail::active_cuda_tier_defaults().gr_q8_down_inject_pair;
 #else
     return false;
 #endif

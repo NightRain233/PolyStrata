@@ -3,6 +3,7 @@
 #if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 
 #include "bf16_tc_decode.hpp"
+#include "cuda_hw_topo.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -235,11 +236,20 @@ bool cuda_bf16_tc_decode_enabled() noexcept {
     const int ov = g_override.load(std::memory_order_relaxed);
     if (ov == 0) return false;
     if (ov < 0) {
-        static const bool env_on = []() noexcept {
+        static const int env = []() noexcept {
             const char* v = std::getenv("STRATA_POLY_CUDA_BF16_TC_DECODE");
-            return v && v[0] == '1' && parse_cuda_bf16_tc_decode_env(v);
+            if (!v || !*v) return -1;
+            return (v[0] == '1' && parse_cuda_bf16_tc_decode_env(v)) ? 1 : 0;
         }();
-        if (!env_on) return false;
+        const bool want =
+            (env >= 0)
+                ? (env != 0)
+#if !defined(STRATA_HIP_GFX906)
+                : cuda_detail::active_cuda_tier_defaults().cuda_bf16_tc_decode;
+#else
+                : false;
+#endif
+        if (!want) return false;
     }
     return device_is_sm80();
 }

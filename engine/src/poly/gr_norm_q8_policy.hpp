@@ -2,6 +2,8 @@
 // activation quantization (STRATA_POLY_GR_NORM_Q8_FUSED=1, default OFF).
 #pragma once
 
+#include "cuda_hw_topo.hpp"
+
 #include <cstdlib>
 
 namespace strata::poly {
@@ -38,15 +40,18 @@ constexpr bool parse_gr_norm_q8_fused_env(const char* val) noexcept {
            detail::gr_norm_q8_eq_ascii_ci(val, "on") || detail::gr_norm_q8_eq_ascii_ci(val, "yes");
 }
 
-/// True when opt-in CUDA fused GR norm -> q8_planes activation quantization is enabled (default OFF).
-/// Always false on Metal, SYCL, and HIP.
+/// True when CUDA fused GR norm -> q8_planes activation quantization is enabled
+/// (explicit env overrides CudaTierDefaults; always false on Metal, SYCL, and HIP).
 inline bool gr_norm_q8_fused_enabled() noexcept {
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
-    static const bool on = []() noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+    static const int env = []() noexcept {
         const char* v = std::getenv("STRATA_POLY_GR_NORM_Q8_FUSED");
-        return v != nullptr && parse_gr_norm_q8_fused_env(v);
+        if (!v || !*v) return -1;
+        return parse_gr_norm_q8_fused_env(v) ? 1 : 0;
     }();
-    return on;
+    if (env >= 0) return env != 0;
+    return cuda_detail::active_cuda_tier_defaults().gr_norm_q8_fused;
 #else
     return false;
 #endif

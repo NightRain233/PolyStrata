@@ -4,6 +4,8 @@
 //
 // Zero CUDA/HIP/Windows headers so all backends and standalone host unit tests share the exact logic.
 
+#include "cuda_hw_topo.hpp"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -96,11 +98,16 @@ constexpr bool cuda_agg_run_drains_loan_ret(bool async_return_opt, bool freeze_e
     return !(async_return_opt && !freeze_experts && n > 0 && n < moe_stage_min_rows);
 }
 
-/// Opt-in check for STRATA_POLY_CUDA_AGG_EMBED_BCAST (default OFF; CUDA/HIP only).
+/// Opt-in check for STRATA_POLY_CUDA_AGG_EMBED_BCAST (explicit env overrides CudaTierDefaults; CUDA/HIP only).
 inline bool cuda_agg_embed_bcast_enabled() noexcept {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     const char* val = std::getenv("STRATA_POLY_CUDA_AGG_EMBED_BCAST");
-    return val != nullptr && parse_cuda_agg_embed_bcast_env(val);
+    if (val != nullptr && val[0] != '\0') return parse_cuda_agg_embed_bcast_env(val);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    return cuda_detail::active_cuda_tier_defaults().cuda_agg_embed_bcast;
+#else
+    return false;
+#endif
 #else
     return false;
 #endif

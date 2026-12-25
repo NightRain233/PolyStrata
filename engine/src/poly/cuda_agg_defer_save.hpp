@@ -4,6 +4,8 @@
 //
 // Zero CUDA/HIP/Metal/SYCL/Windows headers so all backends and standalone host unit tests share the exact logic.
 
+#include "cuda_hw_topo.hpp"
+
 #include <cstddef>
 #include <cstdlib>
 #include <limits>
@@ -44,12 +46,18 @@ constexpr bool parse_cuda_agg_defer_save_env(const char* val) noexcept {
            detail::defer_save_ascii_ieq(val, "on") || detail::defer_save_ascii_ieq(val, "yes");
 }
 
-/// Process-cached opt-in switch for deferred save_layer() D2H via D2D snapshot + dedicated save_st_ stream.
-/// Compiles to false on Metal, SYCL, and HIP; active on CUDA only when explicitly opted in.
+/// Process-level switch for deferred save_layer() D2H via D2D snapshot + dedicated save_st_ stream.
+/// Compiles to false on Metal, SYCL, and HIP; explicit env overrides CudaTierDefaults on CUDA.
 inline bool cuda_agg_defer_save_enabled() noexcept {
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
-    static const bool on = parse_cuda_agg_defer_save_env(std::getenv("STRATA_POLY_CUDA_AGG_DEFER_SAVE"));
-    return on;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    static const int env = []() noexcept {
+        const char* v = std::getenv("STRATA_POLY_CUDA_AGG_DEFER_SAVE");
+        if (!v || !*v) return -1;
+        return parse_cuda_agg_defer_save_env(v) ? 1 : 0;
+    }();
+    if (env >= 0) return env != 0;
+    return cuda_detail::active_cuda_tier_defaults().cuda_agg_defer_save;
 #else
     return false;
 #endif

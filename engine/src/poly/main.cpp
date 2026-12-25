@@ -297,6 +297,17 @@ bool bco_no_split_mark_enabled() {
     return on;
 }
 
+bool bco_warm_resume_enabled() {
+    const char* raw = std::getenv("STRATA_POLY_BCO_WARM_RESUME");
+    if (raw && *raw) return strata::poly::cuda_detail::parse_optional_bool_str(raw) == 1;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    return strata::poly::cuda_detail::active_cuda_tier_defaults().bco_warm_resume;
+#else
+    return false;
+#endif
+}
+
 void emit_ttrace_stats(const char* kind, int64_t ts_ms, double dur_ms, const strata::poly::Stats& cur,
                        const strata::poly::Stats& prev, const char* extra_fields) {
     const int64_t gpu_exp = std::max<int64_t>(0, cur.gpu_experts - prev.gpu_experts);
@@ -4765,7 +4776,7 @@ int serve(Session& ss) {
         return v && v[0] == '1';
     }();
 #endif
-    const bool bco_warm_resume_en = env_flag_truthy("STRATA_POLY_BCO_WARM_RESUME");
+    const bool bco_warm_resume_en = bco_warm_resume_enabled();
     const int batch_cost_max_rows =
         std::min(engine.metal_step_r256_enabled() ? 256 : 64, std::max(1, engine.step_windows_max_rows()));
     strata::poly::ConcaveStepCostModel batch_cost_model(

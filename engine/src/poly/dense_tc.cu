@@ -1,6 +1,7 @@
 // src/poly/dense_tc.cu - Tensor Core dense prefill GEMM dispatcher:
 //  - W8A8 Q8_0 INT8 Tensor Core GEMM (STRATA_POLY_Q8_TC, prefill_q8_gemm.cu)
 //  - BF16 Tensor Core cuBLAS GEMM for large dense prefill projections (STRATA_POLY_DENSE_TC)
+#include "cuda_hw_topo.hpp"
 #include "dense_tc.hpp"
 #include "dense_q8_requant.hpp"
 #include "prefill_q8_gemm.hpp"
@@ -290,11 +291,18 @@ bool DenseTc::enabled() noexcept {
 bool DenseTc::q8_requant_enabled() noexcept {
     const int ov = g_q8_requant_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov > 0;
-    static const bool on = [] {
+    static const int env = []() noexcept {
         const char* v = std::getenv("STRATA_POLY_DENSE_Q8_REQUANT");
-        return v && v[0] == '1' && v[1] == '\0';
+        if (!v || !*v) return -1;
+        return (v[0] == '1' && v[1] == '\0') ? 1 : 0;
     }();
-    return on;
+    if (env >= 0) return env != 0;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    return cuda_detail::active_cuda_tier_defaults().dense_q8_requant;
+#else
+    return false;
+#endif
 }
 
 void DenseTc::q8_requant_override(int mode) noexcept {

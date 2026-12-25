@@ -875,6 +875,71 @@ bool resolve_stage_lend_decode_enabled() noexcept {
 }
 #endif
 
+#if !defined(STRATA_GPU_SYCL)
+bool resolve_cuda_moe_agg_enabled() noexcept {
+    const char* v = std::getenv("STRATA_POLY_CUDA_MOE_AGG");
+    if (v && *v) return cuda_moe_agg_flag_on(v);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    return cuda_detail::active_cuda_tier_defaults().cuda_moe_agg;
+#else
+    return false;
+#endif
+}
+
+int resolve_cuda_agg_ring_stage() noexcept {
+    const char* v = std::getenv("STRATA_POLY_CUDA_AGG_RING_STAGE");
+    if (v && *v) return parse_cuda_agg_ring_stage(v);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    return cuda_detail::active_cuda_tier_defaults().cuda_agg_ring_stage;
+#else
+    return 0;
+#endif
+}
+
+int resolve_cuda_agg_ring_stage_cap_mib() noexcept {
+    const char* v = std::getenv("STRATA_POLY_CUDA_AGG_RING_STAGE_CAP_MIB");
+    if (v && *v) return parse_cuda_agg_ring_stage_cap_mib(v);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    return cuda_detail::active_cuda_tier_defaults().cuda_agg_ring_stage_cap_mib;
+#else
+    return 0;
+#endif
+}
+
+int resolve_cuda_agg_win_outer_cap(int ring_stage) noexcept {
+    const int max_cap = ring_stage > 0 ? kCudaAggWinOuterRingMax : kCudaAggWinOuterMax;
+    const char* v = std::getenv("STRATA_POLY_CUDA_AGG_WIN_OUTER");
+    if (v && *v) return parse_cuda_agg_win_outer(v, max_cap);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    const int def = cuda_detail::active_cuda_tier_defaults().cuda_agg_win_outer;
+    if (def <= 0) return 0;
+    return std::clamp(def, kCudaAggWinOuterMin, max_cap);
+#else
+    return 0;
+#endif
+}
+
+bool resolve_cuda_agg_async_return() noexcept {
+    const char* v = std::getenv("STRATA_POLY_CUDA_AGG_ASYNC_RETURN");
+    if (v && *v) return parse_cuda_agg_async_return_env(v);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    return cuda_detail::active_cuda_tier_defaults().cuda_agg_async_return;
+#else
+    return false;
+#endif
+}
+
+bool resolve_bell_prearm_enabled() noexcept {
+    const char* v = std::getenv("STRATA_POLY_BELL_PREARM");
+    if (v && *v) return draft_graph_flag_on(v);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    return cuda_detail::active_cuda_tier_defaults().bell_prearm;
+#else
+    return false;
+#endif
+}
+#endif
+
 bool read_ahead_on() {
 #ifdef _WIN32
     return should_win_load_read_ahead(win_read_ahead_mode());
@@ -17856,7 +17921,15 @@ void Engine::load(const Options& o) {
                         t.name.find("ple_") != std::string::npos) return;
                     gpu_weight_bytes += tensor_payload_bytes(t);
                 });
-                partial_cache_expected = gpu_weight_bytes > topo.total_vram_bytes;
+                size_t early_free = 0, early_total = 0;
+                if (cudaMemGetInfo(&early_free, &early_total) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    early_free = 0;
+                }
+                const uint64_t reserve_bytes =
+                    opt_.vram_reserve_mib > 0 ? (static_cast<uint64_t>(opt_.vram_reserve_mib) << 20) : 0u;
+                partial_cache_expected = cuda_detail::estimate_partial_cache_expected(
+                    topo, gpu_weight_bytes, static_cast<uint64_t>(early_free), reserve_bytes);
             }
         }
         cuda_tier_guard.arm();
@@ -18106,15 +18179,16 @@ void Engine::load(const Options& o) {
     if (opt_.host_min_free_bytes > 0) host_min_free_bytes_ = opt_.host_min_free_bytes;
 #if !defined(STRATA_GPU_METAL)
 #if !defined(STRATA_GPU_SYCL)
-    // Opt-in CUDA/HIP large-M token-aggregated MoE prefill (default OFF; active only for exact "1").
-    cuda_moe_agg_enabled_ = cuda_moe_agg_flag_on(std::getenv("STRATA_POLY_CUDA_MOE_AGG"));
-    cuda_agg_ring_stage_ = parse_cuda_agg_ring_stage(std::getenv("STRATA_POLY_CUDA_AGG_RING_STAGE"));
-    cuda_agg_ring_stage_cap_mib_ =
-        parse_cuda_agg_ring_stage_cap_mib(std::getenv("STRATA_POLY_CUDA_AGG_RING_STAGE_CAP_MIB"));
-    cuda_agg_win_outer_cap_ = parse_cuda_agg_win_outer(
-        std::getenv("STRATA_POLY_CUDA_AGG_WIN_OUTER"),
-        cuda_agg_ring_stage_ > 0 ? kCudaAggWinOuterRingMax : kCudaAggWinOuterMax);
-    cuda_agg_async_return_ = parse_cuda_agg_async_return_env(std::getenv("STRATA_POLY_CUDA_AGG_ASYNC_RETURN"));
+    // CUDA/HIP large-M token-aggregated MoE prefill (explicit env overrides CudaTierDefaults;
+    // explicit --stage-next 1 / STRATA_POLY_STAGE_NEXT=1 wins over auto-promoted cuda_moe_agg).
+    {
+        const char* agg_env = std::getenv("STRATA_POLY_CUDA_MOE_AGG");
+        cuda_moe_agg_enabled_ = (opt_.stage_next && !(agg_env && *agg_env)) ? false : resolve_cuda_moe_agg_enabled();
+    }
+    cuda_agg_ring_stage_ = resolve_cuda_agg_ring_stage();
+    cuda_agg_ring_stage_cap_mib_ = resolve_cuda_agg_ring_stage_cap_mib();
+    cuda_agg_win_outer_cap_ = resolve_cuda_agg_win_outer_cap(cuda_agg_ring_stage_);
+    cuda_agg_async_return_ = resolve_cuda_agg_async_return();
 #endif
     // STRATA_POLY_BELL_MULTI: multi-row GPU doorbell (up to kBellMaxRows / bell_cap_jobs_); default ON on CUDA.
     {
@@ -18158,11 +18232,8 @@ void Engine::load(const Options& o) {
     }
 #if !defined(STRATA_GPU_SYCL)
     // STRATA_POLY_BELL_PREARM: pre-arm Layer::card=1 on Token 0 under CUDA/HIP doorbell so the whole-pass graph
-    // captures directly without throwaway per-layer graphs; opt-in (=1), default OFF.
-    {
-        const char* v = std::getenv("STRATA_POLY_BELL_PREARM");
-        bell_prearm_ = draft_graph_flag_on(v);
-    }
+    // captures directly without throwaway per-layer graphs (explicit env overrides CudaTierDefaults).
+    bell_prearm_ = resolve_bell_prearm_enabled();
 #else
     bell_prearm_ = false;
 #endif
@@ -18754,6 +18825,17 @@ void Engine::load(const Options& o) {
         stage_lend_decode_ = resolve_stage_lend_decode_enabled();
         if (!stage_lend_decode_) stage_decode_floor_ = 0;
 #endif
+        {
+            const char* agg_env = std::getenv("STRATA_POLY_CUDA_MOE_AGG");
+            cuda_moe_agg_enabled_ = (opt_.stage_next && !(agg_env && *agg_env)) ? false : resolve_cuda_moe_agg_enabled();
+        }
+        cuda_agg_ring_stage_ = resolve_cuda_agg_ring_stage();
+        cuda_agg_ring_stage_cap_mib_ = resolve_cuda_agg_ring_stage_cap_mib();
+        cuda_agg_win_outer_cap_ = resolve_cuda_agg_win_outer_cap(cuda_agg_ring_stage_);
+        cuda_agg_async_return_ = resolve_cuda_agg_async_return();
+        bell_prearm_ = resolve_bell_prearm_enabled();
+        ensure_gpu_topk_buffers();
+        poly::cuda_bf16_tc_decode_warm();
         cuda_detail::log_cuda_hw_topo(device_, ctx);
     }
 #endif
@@ -18856,6 +18938,7 @@ void Engine::load(const Options& o) {
             std::fprintf(stderr, "strata-poly: STRATA_COVER_DUMP: %d%% of the use outside VRAM in %zu MiB, of %zu MiB "
                                  "outside\n", pct, covering(pct) >> 20, outside_bytes_ >> 20);
     ram_experts_all_asked_ = opt_.ram_experts_mib == -1;   // asked for, not settled below
+    ram_experts_cap_asked_ = opt_.ram_experts_mib >= 0;    // explicit --ram-experts-mib N given
     size_t avail_for_stage = 0, headroom_for_stage = 0;
     if (opt_.ram_experts_mib < -1) {
         const bool fast_ram = prefill_fast_enabled();
@@ -19514,6 +19597,24 @@ void Engine::load_drafter() {
 }
 
 // Per-token buffers hold buf_rows_ tokens, row after row.
+void Engine::ensure_gpu_topk_buffers() {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+    if (!d_topk_ && gpu_topk_enabled() && !split_ && !next_) {
+        const size_t topk_rows = std::max<size_t>((size_t) wlogits_rows_, 1u);
+        const size_t part_bytes = gpu_topk_part_bytes((int) topk_rows);
+        if (part_bytes > 0) {
+            void* part = dmalloc(part_bytes, "scratch");
+            TopKRow* dev = (TopKRow*) dmalloc(topk_rows * sizeof(TopKRow), "scratch");
+            TopKRow* host = (TopKRow*) hmalloc(topk_rows * sizeof(TopKRow), "pinned memory");
+            d_topk_part_ = part;
+            d_topk_ = dev;
+            h_topk_ = host;
+            d_topk_rows_ = (int) topk_rows;
+        }
+    }
+#endif
+}
+
 void Engine::shared_scratch() {
     const size_t n = (size_t) buf_rows_, e = n * n_embd_;
     const size_t ff = n * std::max({n_ff_, n_ff_shexp_, 2 * n_ff_exp_});
@@ -19711,18 +19812,7 @@ void Engine::alloc() {
     d_picks_rows_ = (int) pick_rows;
     d_picks_ = (Likeliest*) dmalloc(pick_rows * sizeof(Likeliest), "scratch");   // step_picks(), eval_picks(), burst_window()
     h_picks_ = (Likeliest*) hmalloc(pick_rows * sizeof(Likeliest), "pinned memory");
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
-    if (gpu_topk_enabled() && !split_ && !next_) {
-        const size_t topk_rows = std::max<size_t>(logit_rows, 1u);
-        const size_t part_bytes = gpu_topk_part_bytes((int) topk_rows);
-        if (part_bytes > 0) {
-            d_topk_rows_ = (int) topk_rows;
-            d_topk_part_ = dmalloc(part_bytes, "scratch");
-            d_topk_ = (TopKRow*) dmalloc(topk_rows * sizeof(TopKRow), "scratch");
-            h_topk_ = (TopKRow*) hmalloc(topk_rows * sizeof(TopKRow), "pinned memory");
-        }
-    }
-#endif
+    ensure_gpu_topk_buffers();
     alloc_caches();
     cover(1);   // a short conversation's rows, before the expert cache is sized
     // --batch: the other sequences, each with a state and caches of its own (bind())
@@ -21982,8 +22072,9 @@ size_t Engine::shrink_host_ram(size_t target_bytes) {
         freed = saturating_add_sz(freed, arch_freed);
 #endif
     }
+    const bool ro_mmap_guard_opt = guard_opt && (!ram_experts_cap_asked_ || host_ram_guard_opt_explicit_env_on());
     const bool allow_ro_mmap_drop =
-        should_shrink_drop_readonly_mmap(guard_opt, kWinNonMetal, (size_t) host_min_free_bytes_, phys_now);
+        should_shrink_drop_readonly_mmap(ro_mmap_guard_opt, kWinNonMetal, (size_t) host_min_free_bytes_, phys_now);
     const size_t ne = (size_t) n_expert_;
     const bool locks_ready = locks_ready_.load(std::memory_order_acquire);
     if (allow_ro_mmap_drop && cold_lut_mapped_ && freed < target_bytes) {
@@ -22297,7 +22388,7 @@ DispatchSummary Engine::collect_dispatch_summary(int batch_slots) {
     ds.autotune_tier = metal_detail::metal_tier_profile_name(topo, ds.autotune_enabled);
     ds.gpu_cores = topo.gpu_cores;
     ds.gpu_gen = topo.gpu_gen;
-#elif defined(STRATA_USE_HIP)
+#elif defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(__HIP_PLATFORM_AMD__)
     ds.backend = "hip";
     {
         cudaDeviceProp prop{};
@@ -22316,11 +22407,32 @@ DispatchSummary Engine::collect_dispatch_summary(int batch_slots) {
 #else
     ds.backend = "cuda";
     {
-        cudaDeviceProp prop{};
-        if (cudaGetDeviceProperties(&prop, device_) == cudaSuccess) ds.device = prop.name;
+        const cuda_detail::CudaHwTopo& topo = cuda_detail::cuda_hw_topo(device_);
+        ds.device = topo.device_name;
+        if (ds.device.empty()) {
+            cudaDeviceProp prop{};
+            if (cudaGetDeviceProperties(&prop, device_) == cudaSuccess) ds.device = prop.name;
+        }
+        size_t cur_free = 0, cur_total = 0;
+        if (cudaMemGetInfo(&cur_free, &cur_total) != cudaSuccess) {
+            (void) cudaGetLastError();
+            cur_free = 0;
+        }
+        cuda_detail::CudaTierContext ctx{};
+        ctx.all_cached = all_cached();
+        ctx.split = split_;
+        ctx.dump = opt_.dump;
+        ctx.kv_nvfp4 = (opt_.kv_format == KvFmt::kNvfp4);
+        ctx.kv_block_cache = (opt_.kv_block_cache > 0 || kv_staged_);
+        ctx.hc_fp8 = hc_fp8_on_;
+        ctx.ple_direct = ple_direct_active();
+        ctx.batch = opt_.batch;
+        ctx.free_vram_bytes = static_cast<uint64_t>(cur_free);
+        ds.autotune_enabled = cuda_detail::cuda_autotune_enabled();
+        ds.autotune_tier = cuda_detail::cuda_tier_profile_name(topo, ctx, ds.autotune_enabled);
+        ds.gpu_cores = topo.sm_count;
+        ds.gpu_gen = topo.sm_major * 10 + topo.sm_minor;
     }
-    ds.autotune_enabled = false;
-    ds.autotune_tier = "default";
 #endif
     ds.cached_experts = cached_experts();
     ds.total_experts = total_experts();
@@ -22804,6 +22916,90 @@ DispatchSummary Engine::collect_dispatch_summary(int batch_slots) {
 
     // 14+. Model-specific dispatch paths (e.g. Qwen4 gr_norm_q8_fused).
     collect_arch_dispatch_paths(ds.paths);
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+    // 15. CUDA Phase 4 static prerequisite / mutual-exclusion guards
+    {
+        const cuda_detail::CudaTierDefaults tier_d = cuda_detail::active_cuda_tier_defaults();
+        {
+            DispatchPathState st{};
+            st.name = "cuda_indirect_graph";
+            if (tier_d.cuda_indirect_graph && cuda_indirect_graph_env_state() < 0 && supports_kv_cow_prefix()) {
+                st.reason = "excluded_by_kv_cow";
+                st.detail = "STRATA_POLY_CUDA_KV_COW=1";
+                st.is_downgrade = true;
+            } else if (cuda_indirect_graph_enabled()) {
+                st.active = true;
+                st.reason = "ok";
+            } else if (cuda_detail::cuda_indirect_graph_excluded_by_kv_cow_env(tier_d)) {
+                st.reason = "excluded_by_kv_cow";
+                st.detail = "STRATA_POLY_CUDA_KV_COW=1";
+                st.is_downgrade = true;
+            } else {
+                st.reason = "disabled_by_env";
+            }
+            ds.paths.push_back(std::move(st));
+        }
+        {
+            DispatchPathState st{};
+            st.name = "cuda_step_r64_prereq";
+            if (cuda_step_r64_active()) {
+                st.active = true;
+                st.reason = "ok";
+            } else if (cuda_detail::cuda_step_r64_excluded_by_companions_env(tier_d)) {
+                st.reason = "excluded_by_companion_env";
+                st.detail = "wide_row_partner=0";
+                st.is_downgrade = true;
+            } else if (cuda_step_r64_enabled()) {
+                st.reason = "ineligible";
+            } else {
+                st.reason = "disabled_by_env";
+            }
+            ds.paths.push_back(std::move(st));
+        }
+        if (cuda_detail::cuda_idx_pool_fp16_excluded_by_tc_env(tier_d)) {
+            DispatchPathState st{};
+            st.name = "cuda_idx_pool_fp16";
+            st.active = false;
+            st.reason = "excluded_by_fp16_tc_off";
+            st.detail = "STRATA_POLY_IDX_POOL_FP16_TC=0";
+            st.is_downgrade = true;
+            ds.paths.push_back(std::move(st));
+        }
+        {
+            DispatchPathState st{};
+            st.name = "gpu_topk";
+            if (gpu_topk_enabled() && d_topk_ != nullptr && d_topk_part_ != nullptr) {
+                st.active = true;
+                st.reason = "ok";
+            } else if (gpu_topk_enabled() && !split_ && !next_) {
+                st.reason = "no_topk_buffers";
+                st.is_downgrade = true;
+            } else {
+                st.reason = "disabled_by_env";
+            }
+            ds.paths.push_back(std::move(st));
+        }
+        {
+            DispatchPathState st{};
+            st.name = "gr_norm_q8_fused";
+            if (!gr_norm_q8_fused_enabled()) {
+                st.reason = "disabled_by_env";
+            } else if (has_repacked_gr_up_planes()) {
+                st.reason = "excluded_by_gr_planes_mma";
+                st.detail = "w.up=q8_planes";
+                st.is_downgrade = true;
+            } else if (dense_tc_ != nullptr) {
+                st.active = true;
+                st.reason = "ok";
+            } else {
+                st.reason = "ineligible";
+            }
+            ds.paths.push_back(std::move(st));
+        }
+    }
+#endif
 
     return ds;
 }
@@ -28622,7 +28818,8 @@ void Engine::build_mirror() {
     if (bulk_pin_mirror_enabled()) {
         int unified = 0;
         cudaDeviceGetAttribute(&unified, cudaDevAttrUnifiedAddressing, device_);
-        const bool bounded_pool_ram = (opt_.ram_experts_mib >= 0 && !soft_mmap_);
+        const bool bounded_pool_ram =
+            (opt_.ram_experts_mib >= 0 && (!soft_mmap_ || (ram_experts_cap_asked_ && !bulk_pin_mirror_explicit_env_on())));
         if (!unified || bounded_pool_ram || pool_ || bounded_pinned_ || !mmq_ || !stage_ || all_cached() || split_ ||
             n_trade_ < 1 || cold_lut_active()) {
             const char* why = !unified           ? "no unified addressing"
