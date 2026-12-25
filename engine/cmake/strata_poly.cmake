@@ -232,6 +232,8 @@ endif()
 if(STRATA_BUILD_TESTS)
   add_executable(poly_bell_limits_test src/poly/bell_limits_test.cpp)
   add_test(NAME poly_bell_limits_test COMMAND poly_bell_limits_test)
+  add_executable(poly_metal_batch_df2_policy_test src/poly/metal_batch_df2_policy_test.cpp)
+  add_test(NAME poly_metal_batch_df2_policy_test COMMAND poly_metal_batch_df2_policy_test)
   add_executable(poly_demote_reclaim_test src/poly/demote_reclaim_test.cpp)
   add_test(NAME poly_demote_reclaim_test COMMAND poly_demote_reclaim_test)
   add_executable(poly_metal_batch_df2_policy_test src/poly/metal_batch_df2_policy_test.cpp)
@@ -256,6 +258,8 @@ if(STRATA_BUILD_TESTS)
   add_test(NAME poly_nvfp4_swiglu_fuse_policy_test COMMAND poly_nvfp4_swiglu_fuse_policy_test)
   add_executable(poly_gr_norm_q8_policy_test src/poly/gr_norm_q8_policy_test.cpp)
   add_test(NAME poly_gr_norm_q8_policy_test COMMAND poly_gr_norm_q8_policy_test)
+  add_executable(poly_q8_tma_bk64_policy_test src/poly/prefill_q8_tma_bk64_policy_test.cpp)
+  add_test(NAME poly_q8_tma_bk64_policy_test COMMAND poly_q8_tma_bk64_policy_test)
   add_executable(poly_device_pick_test src/poly/device_pick_test.cpp)
   add_test(NAME poly_device_pick_test COMMAND poly_device_pick_test)
   add_executable(poly_gdn_mma_control_test src/poly/gdn_mma_control_test.cpp)
@@ -339,8 +343,9 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
       src/platform/memory.cpp
       src/platform/io_priority.cpp)
     if(STRATA_ENABLE_HIP)
-      set_source_files_properties(src/poly/pdl_minimal.cu PROPERTIES LANGUAGE HIP)
+      set_source_files_properties(src/poly/pdl_minimal.cu src/core/device.cu PROPERTIES LANGUAGE HIP)
       target_sources(strata_poly_upstream_min PRIVATE
+        src/core/device.cu
         src/kernels/cuda/nvfp4_decode_sm120_absent.cpp
         src/kernels/hip/hip_unsloth_wmma.cu
         src/kernels/hip/hip_unsloth_dp4a.cu)
@@ -500,31 +505,45 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   target_link_libraries(strata_poly_moe_grouped PUBLIC ${_strata_poly_upstream_lib} ${_strata_gpu_runtime_target})
   target_link_libraries(strata_poly_mmq PUBLIC strata_poly_moe_grouped)
 
-  # Poly-owned IQ CPU expert dots: 2-4 activation rows for IQ2_XS, and 8-token AVX2 / AVX-VNNI / AVX-512 VNNI+VBMI kernels.
+  # Poly-owned IQ CPU expert dots: 2-4 activation rows for IQ2_XS, 8-token AVX2 / AVX-VNNI / AVX-512 VNNI+VBMI,
+  # and 4-weight-row + exact zero-skipping sparse-down AVX2 / AVX-VNNI kernels for NemoChonk / MoE.
   if(STRATA_CPU_X86)
-    add_library(strata_poly_cpu_iq8 STATIC src/poly/cpu_iq_avx2_8row.cpp src/poly/cpu_iq2xs_avx2.cpp)
+    add_library(strata_poly_cpu_iq8 STATIC src/poly/cpu_iq_avx2_8row.cpp src/poly/cpu_iq2xs_avx2.cpp
+                                       src/poly/cpu_mxfp4_avx512.cpp src/poly/cpu_nemo_avx2.cpp)
     target_include_directories(strata_poly_cpu_iq8 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-    target_compile_definitions(strata_poly_cpu_iq8 PUBLIC STRATA_POLY_HAVE_CPU_IQ8=1)
+    target_compile_definitions(strata_poly_cpu_iq8 PUBLIC STRATA_POLY_HAVE_CPU_IQ8=1
+                                                           STRATA_POLY_HAVE_CPU_MXFP4_AVX512=1
+                                                           STRATA_POLY_HAVE_CPU_NEMO_X4=1)
     set_property(SOURCE src/poly/cpu_experts.cpp APPEND PROPERTY COMPILE_DEFINITIONS STRATA_POLY_HAVE_IQ2XS_AVX2=1)
     include(CheckCXXCompilerFlag)
     if(MSVC)
-      set_source_files_properties(src/poly/cpu_iq_avx2_8row.cpp src/poly/cpu_iq2xs_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
-      target_sources(strata_poly_cpu_iq8 PRIVATE src/poly/cpu_iq_avxvnni_8row.cpp src/poly/cpu_iq_avx512vnni_8row.cpp)
+      set_source_files_properties(src/poly/cpu_iq_avx2_8row.cpp src/poly/cpu_iq2xs_avx2.cpp
+                                  src/poly/cpu_nemo_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+      if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+        set_source_files_properties(src/poly/cpu_mxfp4_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512;/clang:-mavx512vnni")
+      else()
+        set_source_files_properties(src/poly/cpu_mxfp4_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+      endif()
+      target_sources(strata_poly_cpu_iq8 PRIVATE src/poly/cpu_iq_avxvnni_8row.cpp src/poly/cpu_nemo_avxvnni.cpp
+                                                 src/poly/cpu_iq_avx512vnni_8row.cpp)
       target_compile_definitions(strata_poly_cpu_iq8 PUBLIC STRATA_POLY_HAVE_CPU_IQ8_VNNI=1 STRATA_POLY_HAVE_CPU_IQ8_AVX512VNNI=1)
       if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
-        set_source_files_properties(src/poly/cpu_iq_avxvnni_8row.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2;/clang:-mavxvnni")
+        set_source_files_properties(src/poly/cpu_iq_avxvnni_8row.cpp src/poly/cpu_nemo_avxvnni.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2;/clang:-mavxvnni")
         set_source_files_properties(src/poly/cpu_iq_avx512vnni_8row.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512;/clang:-mavx512vnni;/clang:-mavx512vbmi")
       else()
-        set_source_files_properties(src/poly/cpu_iq_avxvnni_8row.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+        set_source_files_properties(src/poly/cpu_iq_avxvnni_8row.cpp src/poly/cpu_nemo_avxvnni.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
         set_source_files_properties(src/poly/cpu_iq_avx512vnni_8row.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
       endif()
     else()
-      set_source_files_properties(src/poly/cpu_iq_avx2_8row.cpp src/poly/cpu_iq2xs_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+      set_source_files_properties(src/poly/cpu_iq_avx2_8row.cpp src/poly/cpu_iq2xs_avx2.cpp
+                                  src/poly/cpu_nemo_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+      set_source_files_properties(src/poly/cpu_mxfp4_avx512.cpp PROPERTIES COMPILE_OPTIONS
+                                  "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx2;-mfma;-mf16c;-ffp-contract=fast")
       check_cxx_compiler_flag(-mavxvnni STRATA_POLY_HAS_MAVXVNNI)
       if(STRATA_POLY_HAS_MAVXVNNI)
-        target_sources(strata_poly_cpu_iq8 PRIVATE src/poly/cpu_iq_avxvnni_8row.cpp)
+        target_sources(strata_poly_cpu_iq8 PRIVATE src/poly/cpu_iq_avxvnni_8row.cpp src/poly/cpu_nemo_avxvnni.cpp)
         target_compile_definitions(strata_poly_cpu_iq8 PUBLIC STRATA_POLY_HAVE_CPU_IQ8_VNNI=1)
-        set_source_files_properties(src/poly/cpu_iq_avxvnni_8row.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-mavxvnni")
+        set_source_files_properties(src/poly/cpu_iq_avxvnni_8row.cpp src/poly/cpu_nemo_avxvnni.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-mavxvnni")
       endif()
       check_cxx_compiler_flag(-mavx512f STRATA_POLY_HAS_MAVX512F)
       check_cxx_compiler_flag(-mavx512dq STRATA_POLY_HAS_MAVX512DQ)
@@ -616,7 +635,8 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                          src/poly/qwen4_hostkv.cu src/poly/qwen4_gr_fused.cu
                                          src/poly/qwen4_lm_head_sm120.cu src/poly/gpu_topk.cu src/poly/dense_tc.cu
                                          src/poly/dense_q8_requant.cu src/poly/inkling2.cu src/poly/dflash2_poly.cu
-                                         src/poly/kernels.cu src/poly/kernels_dsv4.cu src/poly/wide_mmvq.cu)
+                                         src/poly/kernels.cu src/poly/kernels_dsv4.cu src/poly/wide_mmvq.cu
+                                         src/poly/nemochonk_kernels.cu)
   if(STRATA_ENABLE_CUDA)
     target_sources(strata_poly_kernels PRIVATE $<TARGET_OBJECTS:strata_poly_fp8_mxfp8_obj>
                                                src/poly/bf16_tc_decode.cu)
@@ -726,7 +746,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     add_test(NAME poly_gdn_head_map_test COMMAND poly_gdn_head_map_test)
     set_tests_properties(poly_gdn_head_map_test PROPERTIES SKIP_RETURN_CODE 77)
     # Optional model/state check; run by hand with an MTP GGUF and frozen prompt IDs.
-    add_executable(poly_gdn_mma_state_test src/poly/gdn_mma_state_test.cpp src/poly/engine.cpp src/poly/basinkv.cpp src/poly/expert_card.cpp src/poly/glm5next.cpp
+    add_executable(poly_gdn_mma_state_test src/poly/gdn_mma_state_test.cpp src/poly/engine.cpp src/poly/basinkv.cpp src/poly/expert_card.cpp src/poly/glm5next.cpp src/poly/nemochonk.cpp
                    src/poly/qwen35.cpp src/poly/qwen3next.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp src/poly/lfm2moe.cpp
                    src/poly/flint.cpp src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/qwen4.cpp src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp src/poly/cpu_experts.cpp
                    src/core/conversation_memory.cpp)
@@ -736,7 +756,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     _strata_poly_attach_stack(poly_gdn_mma_state_test)
   endif()
 
-  add_executable(strata-poly src/poly/main.cpp src/poly/grammar.cpp src/poly/engine.cpp src/poly/basinkv.cpp src/poly/expert_card.cpp src/poly/glm5next.cpp src/poly/qwen35.cpp src/poly/qwen3next.cpp
+  add_executable(strata-poly src/poly/main.cpp src/poly/grammar.cpp src/poly/engine.cpp src/poly/basinkv.cpp src/poly/expert_card.cpp src/poly/glm5next.cpp src/poly/nemochonk.cpp src/poly/qwen35.cpp src/poly/qwen3next.cpp
                             src/poly/gemma4.cpp src/poly/deepseek4.cpp src/poly/lfm2moe.cpp src/poly/flint.cpp
                             src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/qwen4.cpp src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp src/poly/cpu_experts.cpp
                             src/poly/spill.cpp src/core/conversation_memory.cpp)
@@ -762,7 +782,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                   Threads::Threads)
   # a read with the draft block repeats bit for bit; needs the model file, so it is run by hand:
   # poly_draft_race_test MODEL.gguf [RUNS] [LAYER_SPLIT]
-  add_executable(poly_draft_race_test src/poly/draft_race_test.cpp src/poly/engine.cpp src/poly/basinkv.cpp src/poly/expert_card.cpp src/poly/glm5next.cpp
+  add_executable(poly_draft_race_test src/poly/draft_race_test.cpp src/poly/engine.cpp src/poly/basinkv.cpp src/poly/expert_card.cpp src/poly/glm5next.cpp src/poly/nemochonk.cpp
                                       src/poly/qwen35.cpp src/poly/qwen3next.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp
                                       src/poly/lfm2moe.cpp src/poly/flint.cpp src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/qwen4.cpp src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp
                                       src/poly/cpu_experts.cpp
@@ -775,7 +795,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   _strata_poly_attach_stack(poly_draft_race_test)
   # a layer split's greedy tokens, picked on the card and from the logits, against one card's; needs the model file,
   # so it is run by hand: poly_layer_split_picks_test MODEL.gguf [LAYER_SPLIT] [TOKENS]
-  add_executable(poly_layer_split_picks_test src/poly/layer_split_picks_test.cpp src/poly/engine.cpp src/poly/basinkv.cpp src/poly/expert_card.cpp src/poly/glm5next.cpp
+  add_executable(poly_layer_split_picks_test src/poly/layer_split_picks_test.cpp src/poly/engine.cpp src/poly/basinkv.cpp src/poly/expert_card.cpp src/poly/glm5next.cpp src/poly/nemochonk.cpp
                                              src/poly/qwen35.cpp src/poly/qwen3next.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp
                                              src/poly/lfm2moe.cpp src/poly/flint.cpp src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/qwen4.cpp src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp
                                              src/poly/cpu_experts.cpp
@@ -788,7 +808,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   _strata_poly_attach_stack(poly_layer_split_picks_test)
   # the engine's logits for a list of tokens as raw floats, to compare two builds or settings; needs the model file,
   # so it is run by hand: poly_logits_dump MODEL.gguf --tokens ID,ID,... (its usage says the rest)
-  add_executable(poly_logits_dump src/poly/logits_dump.cpp src/poly/engine.cpp src/poly/basinkv.cpp src/poly/expert_card.cpp src/poly/glm5next.cpp
+  add_executable(poly_logits_dump src/poly/logits_dump.cpp src/poly/engine.cpp src/poly/basinkv.cpp src/poly/expert_card.cpp src/poly/glm5next.cpp src/poly/nemochonk.cpp
                                   src/poly/qwen35.cpp src/poly/qwen3next.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp
                                   src/poly/lfm2moe.cpp src/poly/flint.cpp src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/qwen4.cpp src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp
                                   src/poly/cpu_experts.cpp
@@ -898,6 +918,22 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     target_link_libraries(poly_inkling2_wmma_test PRIVATE ${_strata_poly_upstream_lib} ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
     add_test(NAME poly_inkling2_wmma_test COMMAND poly_inkling2_wmma_test)
     set_tests_properties(poly_inkling2_wmma_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+    # NemoChonk's RDNA4 WMMA prompt attention against the scalar path it replaces; needs a gfx12 card (77 = skipped)
+    add_executable(poly_nemochonk_wmma_test src/poly/nemochonk_wmma_test.cu src/poly/nemochonk_kernels.cu)
+    target_include_directories(poly_nemochonk_wmma_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                                 ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                                                                 ${_strata_gpu_include_directories})
+    target_link_libraries(poly_nemochonk_wmma_test PRIVATE ${_strata_poly_upstream_lib} ${_strata_gpu_blas_target}
+                                                          ${_strata_gpu_runtime_target})
+    add_test(NAME poly_nemochonk_wmma_test COMMAND poly_nemochonk_wmma_test)
+    set_tests_properties(poly_nemochonk_wmma_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+    add_executable(poly_idx_select_test src/poly/idx_select_test.cu)
+    target_include_directories(poly_idx_select_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                             ${_strata_gpu_include_directories})
+    target_link_libraries(poly_idx_select_test PRIVATE strata_poly_kernels ${_strata_gpu_blas_target}
+                                                       ${_strata_gpu_runtime_target})
+    add_test(NAME poly_idx_select_test COMMAND poly_idx_select_test)
+    set_tests_properties(poly_idx_select_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
   endif()
   # attend_batch() against attend() with Flint's heads, sinks and window ring; needs a card
   add_executable(poly_sink_attend_test src/poly/sink_attend_test.cu src/poly/kernels.cu)
@@ -1095,6 +1131,10 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   set_tests_properties(poly_cpu_iq8_test PROPERTIES SKIP_RETURN_CODE 77)
   add_test(NAME poly_cpu_iq8_test_avx2 COMMAND poly_cpu_iq8_test)
   set_tests_properties(poly_cpu_iq8_test_avx2 PROPERTIES ENVIRONMENT "STRATA_FORCE_ISA=avx2" SKIP_RETURN_CODE 77)
+  # Poly-owned NemoChonk CPU x4, exact zero-skipping sparse-down, AVX2 sqrelu, and Win32/Linux hybrid topology test
+  add_executable(poly_cpu_nemo_test src/poly/cpu_nemo_test.cpp src/poly/cpu_experts.cpp)
+  target_link_libraries(poly_cpu_nemo_test PRIVATE strata_poly_cpu_iq8 strata_quant Threads::Threads)
+  add_test(NAME poly_cpu_nemo_test COMMAND poly_cpu_nemo_test)
   # T-MAC CPU cold-expert microbenchmark (native cpu_experts vs Path A vs Path B across ISAs and thread counts)
   add_executable(tmac_bench tests/quant/tmac_bench.cpp src/poly/cpu_experts.cpp)
   target_include_directories(tmac_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
@@ -1200,7 +1240,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
 
     # End-to-end synthetic regression test for cross-TU ABI parity, Gemma 4 draft/no-draft (#448),
     # Inkling 2 batch/kv validation (#492/#439), and sentinel n_expert routing safety (#483/#418).
-    add_executable(poly_regression_test src/poly/poly_regression_test.cpp src/poly/engine.cpp src/poly/basinkv.cpp
+    add_executable(poly_regression_test src/poly/poly_regression_test.cpp src/poly/engine.cpp src/poly/basinkv.cpp src/poly/nemochonk.cpp
                                         src/poly/expert_card.cpp src/poly/glm5next.cpp
                                         src/poly/qwen35.cpp src/poly/qwen3next.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp
                                         src/poly/lfm2moe.cpp src/poly/flint.cpp src/poly/kolibri1.cpp
@@ -1217,7 +1257,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     set_tests_properties(poly_regression_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 
     # Unit tests for save_extra_only() and burst_needs_extra() across poly architectures.
-    add_executable(poly_save_extra_only_test src/poly/save_extra_only_test.cpp src/poly/engine.cpp src/poly/basinkv.cpp
+    add_executable(poly_save_extra_only_test src/poly/save_extra_only_test.cpp src/poly/engine.cpp src/poly/basinkv.cpp src/poly/nemochonk.cpp
                                              src/poly/expert_card.cpp src/poly/glm5next.cpp
                                              src/poly/qwen35.cpp src/poly/qwen3next.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp
                                              src/poly/lfm2moe.cpp src/poly/flint.cpp
@@ -1234,8 +1274,27 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     add_test(NAME poly_save_extra_only_test COMMAND poly_save_extra_only_test)
     set_tests_properties(poly_save_extra_only_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 
+    # End-to-end deterministic NemoChonk test: forward parity (all-GPU/all-CPU/mixed), L.moe_cache lifecycle,
+    # batched MTP verify + rollback + draft_step, --kv q8_0 snapshot, BasinKV + batch>1, and idx_select SMEM.
+    add_executable(poly_nemochonk_test src/poly/nemochonk_test.cpp src/poly/engine.cpp src/poly/basinkv.cpp
+                                       src/poly/nemochonk.cpp src/poly/expert_card.cpp src/poly/glm5next.cpp
+                                       src/poly/qwen35.cpp src/poly/qwen3next.cpp src/poly/gemma4.cpp
+                                       src/poly/deepseek4.cpp src/poly/lfm2moe.cpp src/poly/flint.cpp
+                                       src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/qwen4.cpp
+                                       src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp src/poly/cpu_experts.cpp
+                                       src/core/conversation_memory.cpp)
+    target_include_directories(poly_nemochonk_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                           ${_strata_gpu_include_directories})
+    target_link_libraries(poly_nemochonk_test PRIVATE strata_poly_kernels strata_poly_mmq ${_strata_poly_upstream_lib}
+                                                      strata_spec strata_quant ${_strata_gpu_blas_target}
+                                                      ${_strata_gpu_runtime_target} ${_strata_poly_driver}
+                                                      Threads::Threads)
+    _strata_poly_attach_stack(poly_nemochonk_test)
+    add_test(NAME poly_nemochonk_test COMMAND poly_nemochonk_test)
+    set_tests_properties(poly_nemochonk_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
     # GPU likeliest()/likeliest_rows() + Engine::picked() non-finite logits guardrail test.
-    add_executable(poly_likeliest_guard_test src/poly/likeliest_guard_test.cpp src/poly/engine.cpp src/poly/basinkv.cpp
+    add_executable(poly_likeliest_guard_test src/poly/likeliest_guard_test.cpp src/poly/engine.cpp src/poly/basinkv.cpp src/poly/nemochonk.cpp
                                              src/poly/expert_card.cpp src/poly/glm5next.cpp
                                              src/poly/qwen35.cpp src/poly/qwen3next.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp
                                              src/poly/lfm2moe.cpp src/poly/flint.cpp
@@ -1385,7 +1444,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     set_tests_properties(moe_mxfp8_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 
     # W2-C Deliverable 2: Layer-split elastic KV, startup per-card ceilings, split adaptive swaps, & pinned MTP bounce
-    add_executable(split_elastic_test src/poly/split_elastic_test.cpp src/poly/engine.cpp src/poly/basinkv.cpp
+    add_executable(split_elastic_test src/poly/split_elastic_test.cpp src/poly/engine.cpp src/poly/basinkv.cpp src/poly/nemochonk.cpp
                                       src/poly/expert_card.cpp src/poly/glm5next.cpp
                                       src/poly/qwen35.cpp src/poly/qwen3next.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp
                                       src/poly/lfm2moe.cpp src/poly/flint.cpp src/poly/kolibri1.cpp

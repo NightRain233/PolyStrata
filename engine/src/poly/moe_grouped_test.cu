@@ -55,6 +55,17 @@ std::vector<float> download(const float* d, size_t n) {
     return h;
 }
 
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+void quantize_q8_1_rows(const float* d_x, void* d_xq, int n_embd, int n_rows, size_t xq_row, cudaStream_t st) {
+    for (int off = 0; off < n_rows; off += 32) {
+        const int m = std::min(32, n_rows - off);
+        k::native_quantize_q8_1(d_x + static_cast<size_t>(off) * n_embd,
+                                static_cast<uint8_t*>(d_xq) + static_cast<size_t>(off) * xq_row,
+                                n_embd, m, st);
+    }
+}
+#endif
+
 // Fill random quantized weight matrix with valid small FP16 scales so outputs stay well-conditioned and finite.
 std::vector<uint8_t> make_random_weights(int type, int n_in, int n_out, std::mt19937& rng) {
     const int qk = (type == 8) ? 32 : 256;
@@ -405,6 +416,796 @@ void run_bench(const FormatCase& fc, int n_tok, std::mt19937& rng, cudaStream_t 
     cudaFree(d_ids); cudaFree(d_x); cudaFree(d_xq); cudaFree(d_hq); cudaFree(d_grp); cudaFree(d_g); cudaFree(d_out);
 }
 
+void test_tiled_default_off() {
+    p::poly_moe_fused_set_tiled(-1);
+    const char* env = std::getenv("STRATA_POLY_CUDA_MOE_TILED");
+    const bool env_is_one = (env != nullptr && std::strcmp(env, "1") == 0);
+    const bool got_default = p::poly_moe_fused_tiled_enabled();
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+    const bool want_default = env_is_one;
+    if (got_default != want_default) {
+        std::printf("%-58s got=%d want=%d  FAIL\n", "tiled default-off env check", got_default ? 1 : 0, want_default ? 1 : 0);
+        ++g_failures;
+    } else {
+        std::printf("%-58s got=%d (env=%s)  ok\n", "tiled default-off env check", got_default ? 1 : 0, env ? env : "<unset>");
+    }
+    p::poly_moe_fused_set_tiled(1);
+    const bool got_on = p::poly_moe_fused_tiled_enabled();
+    p::poly_moe_fused_set_tiled(0);
+    const bool got_off = p::poly_moe_fused_tiled_enabled();
+    p::poly_moe_fused_set_tiled(-1);
+    const bool got_restored = p::poly_moe_fused_tiled_enabled();
+    if (!got_on || got_off || got_restored != want_default) {
+        std::printf("%-58s on=%d off=%d restored=%d  FAIL\n", "tiled override api (-1/0/1)",
+                    got_on ? 1 : 0, got_off ? 1 : 0, got_restored ? 1 : 0);
+        ++g_failures;
+    } else {
+        std::printf("%-58s on=1 off=0 restored=%d  ok\n", "tiled override api (-1/0/1)", got_restored ? 1 : 0);
+    }
+#else
+    (void) env_is_one;
+    if (got_default) {
+        std::printf("%-58s got=1 want=0 (non-CUDA)  FAIL\n", "tiled default-off non-CUDA check");
+        ++g_failures;
+    } else {
+        std::printf("%-58s got=0 (non-CUDA)  ok\n", "tiled default-off non-CUDA check");
+    }
+#endif
+}
+
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+void verify_tiled_groups(const std::string& label, const void* d_grp, const std::vector<int32_t>& h_ids,
+                         int n_used, int tile_cn) {
+    const int rr = static_cast<int>(h_ids.size());
+    p::PolyMoeGroups hg{};
+    ck(cudaDeviceSynchronize(), "sync grp");
+    ck(cudaMemcpy(&hg, d_grp, sizeof(hg), cudaMemcpyDeviceToHost), "d2h grp");
+
+    // Compute per-expert total counts to verify exact n_groups and hot-first 2-bucket ordering.
+    std::vector<int32_t> sorted_ids = h_ids;
+    std::sort(sorted_ids.begin(), sorted_ids.end());
+    int expected_n_groups = 0;
+    for (size_t i = 0; i < sorted_ids.size(); ) {
+        size_t j = i + 1;
+        while (j < sorted_ids.size() && sorted_ids[j] == sorted_ids[i]) ++j;
+        const int c = static_cast<int>(j - i);
+        expected_n_groups += (c >= tile_cn) ? ((c + tile_cn - 1) / tile_cn) : 1;
+        i = j;
+    }
+    auto expert_count = [&](int32_t e) -> int {
+        auto range = std::equal_range(sorted_ids.begin(), sorted_ids.end(), e);
+        return static_cast<int>(range.second - range.first);
+    };
+
+    bool ok = true;
+    const char* err = "";
+    if (hg.n_groups != expected_n_groups) {
+        ok = false;
+        err = "n_groups != expected_n_groups";
+    } else if (hg.n_groups < 1 || hg.n_groups > rr) {
+        ok = false;
+        err = "n_groups out of range";
+    } else if (hg.grp_start[0] != 0 || static_cast<int>(hg.grp_start[hg.n_groups]) != rr) {
+        ok = false;
+        err = "grp_start endpoints mismatch";
+    }
+
+    std::vector<uint8_t> seen(static_cast<size_t>(rr), 0);
+    bool seen_cold = false;
+    if (ok) {
+        for (int g = 0; g < hg.n_groups; ++g) {
+            const int s0 = static_cast<int>(hg.grp_start[g]);
+            const int s1 = static_cast<int>(hg.grp_start[g + 1]);
+            const int len = s1 - s0;
+            if (len < 1 || len > tile_cn || s0 < 0 || s1 > rr) {
+                ok = false;
+                err = "tile len out of [1, TILE_CN]";
+                break;
+            }
+            const int32_t exp_id = hg.grp_expert[g];
+            const int tot_c = expert_count(exp_id);
+            if (tot_c >= tile_cn) {
+                if (seen_cold) {
+                    ok = false;
+                    err = "hot expert appeared after cold expert";
+                    break;
+                }
+            } else {
+                seen_cold = true;
+            }
+            for (int pos = s0; pos < s1; ++pos) {
+                const int slot = static_cast<int>(hg.ent_slot[pos]);
+                const int tok = static_cast<int>(hg.ent_tok[pos]);
+                if (slot < 0 || slot >= rr || seen[static_cast<size_t>(slot)] != 0) {
+                    ok = false;
+                    err = "duplicate or OOB ent_slot";
+                    break;
+                }
+                if (tok != slot / n_used || h_ids[static_cast<size_t>(slot)] != exp_id) {
+                    ok = false;
+                    err = "ent_tok or expert mismatch";
+                    break;
+                }
+                seen[static_cast<size_t>(slot)] = 1;
+            }
+            if (!ok) break;
+        }
+    }
+    if (ok) {
+        for (int i = 0; i < rr; ++i) {
+            if (seen[static_cast<size_t>(i)] == 0) {
+                ok = false;
+                err = "missing slot";
+                break;
+            }
+        }
+    }
+    if (!ok) {
+        std::printf("%-58s grp_invariants(%s, ng=%d, exp=%d)  FAIL\n",
+                    label.c_str(), err, hg.n_groups, expected_n_groups);
+        ++g_failures;
+    }
+}
+
+std::vector<int32_t> make_uniform_ids(int n_tok, int n_used, int n_expert) {
+    const int rr = n_tok * n_used;
+    std::vector<int32_t> ids(static_cast<size_t>(rr));
+    for (int t = 0; t < n_tok; ++t) {
+        for (int u = 0; u < n_used; ++u) {
+            // Spread across all 16 warps in [0, n_expert) with realistic moderate reuse.
+            ids[static_cast<size_t>(t * n_used + u)] = static_cast<int32_t>(((t * 11 + u * 63 + 5) % n_expert));
+        }
+    }
+    return ids;
+}
+
+std::vector<int32_t> make_skew_ids(int n_tok, int n_used, std::mt19937& rng) {
+    const int rr = n_tok * n_used;
+    // Reserved boundary expert IDs spanning warps 0..15 with exact target counts {64, 61, 17, 9, 8, 7, 5, 4, 3, 1}.
+    constexpr int32_t kSentinels[10] = {0, 31, 32, 127, 255, 256, 383, 447, 510, 511};
+    auto is_sentinel = [&](int32_t e) {
+        for (int32_t s : kSentinels) {
+            if (e == s) return true;
+        }
+        return false;
+    };
+    std::vector<int32_t> fillers;
+    fillers.reserve(502);
+    for (int32_t e = 0; e < 512; ++e) {
+        if (!is_sentinel(e)) fillers.push_back(e);
+    }
+
+    std::vector<int32_t> ids(static_cast<size_t>(rr), 0);
+    // Assign u=2 segments for mixed exact counts: 17, 9, 8, 7, 5, 4, 3, 1 (total 54 tokens).
+    constexpr int kSegCounts[8] = {17, 9, 8, 7, 5, 4, 3, 1};
+    constexpr int32_t kSegExperts[8] = {32, 127, 255, 256, 383, 447, 510, 511};
+    std::vector<int32_t> u2_map(static_cast<size_t>(n_tok), -1);
+    int cur = 0;
+    for (int s = 0; s < 8 && cur < n_tok; ++s) {
+        const int take = std::min(kSegCounts[s], n_tok - cur);
+        for (int k = 0; k < take; ++k) u2_map[static_cast<size_t>(cur++)] = kSegExperts[s];
+    }
+
+    for (int t = 0; t < n_tok; ++t) {
+        int32_t* row = ids.data() + static_cast<size_t>(t) * n_used;
+        for (int u = 0; u < n_used; ++u) {
+            if (u == 0) {
+                row[u] = 0;  // cnt = n_tok (64 at n_tok=64)
+            } else if (u == 1 && (n_tok == 64 ? t < 61 : t < std::max(1, n_tok - 1))) {
+                row[u] = 31;  // cnt = 61 at n_tok=64
+            } else if (u == 2 && u2_map[static_cast<size_t>(t)] >= 0) {
+                row[u] = u2_map[static_cast<size_t>(t)];
+            } else {
+                row[u] = fillers[static_cast<size_t>((t * 7 + u) % static_cast<int>(fillers.size()))];
+            }
+        }
+        std::shuffle(row, row + n_used, rng);
+    }
+    return ids;
+}
+
+void run_tiled_parity_suite(std::mt19937& rng, cudaStream_t st) {
+    const int n_embd = 2048, n_ff = 512, n_used = 8, n_expert = 512, n_pool = 32;
+    const int max_n = 64;
+    const int max_rr = max_n * n_used;
+    const float inf = std::numeric_limits<float>::infinity();
+    const int kNs[] = {1, 2, 4, 8, 16, 24, 32, 48, 64};
+    const FormatCase kFmts[] = {
+        {12, 14, "Q4_K+Q6_K"},
+        {13, 13, "Q5_K+Q5_K"},
+        {8,  8,  "Q8_0+Q8_0"},
+        {21, 21, "IQ3_S+IQ3_S"},
+    };
+
+    std::normal_distribution<float> nd(0.0f, 0.7f);
+    std::vector<float> h_x(static_cast<size_t>(max_n) * n_embd);
+    for (float& v : h_x) v = nd(rng);
+    float* d_x = upload(h_x);
+
+    const size_t xq_row = k::native_q8_1_bytes(n_embd);
+    const size_t hq_row = k::native_q8_1_bytes(n_ff);
+    const size_t grp_cap = std::max(k::kMmvqIdsGroupBytes, p::kPolyMoeGroupBytes);
+    void *d_xq = nullptr, *d_hq = nullptr, *d_grp_ref = nullptr, *d_grp_tiled = nullptr;
+    float *d_out_ref = nullptr, *d_out_got = nullptr;
+    int32_t* d_ids = nullptr;
+    ck(cudaMalloc(&d_xq, static_cast<size_t>(max_n) * xq_row), "tiled xq");
+    ck(cudaMalloc(&d_hq, static_cast<size_t>(max_rr) * hq_row), "tiled hq");
+    ck(cudaMalloc(&d_grp_ref, grp_cap), "tiled grp_ref");
+    ck(cudaMalloc(&d_grp_tiled, grp_cap), "tiled grp_tiled");
+    ck(cudaMalloc(&d_out_ref, static_cast<size_t>(max_rr) * n_embd * sizeof(float)), "tiled out_ref");
+    ck(cudaMalloc(&d_out_got, static_cast<size_t>(max_rr) * n_embd * sizeof(float)), "tiled out_got");
+    ck(cudaMalloc(&d_ids, static_cast<size_t>(max_rr) * sizeof(int32_t)), "tiled ids");
+    quantize_q8_1_rows(d_x, d_xq, n_embd, max_n, xq_row, st);
+
+    for (const FormatCase& fc : kFmts) {
+        const size_t gu_bytes = k::native_mmvq_weight_bytes(fc.gu_type, n_embd, n_ff);
+        const size_t gu2 = 2 * gu_bytes;
+        const size_t d_bytes = k::native_mmvq_weight_bytes(fc.d_type, n_ff, n_embd);
+        std::vector<void*> d_blobs(static_cast<size_t>(n_pool), nullptr);
+        for (int b = 0; b < n_pool; ++b) {
+            auto wg = make_random_weights(fc.gu_type, n_embd, n_ff, rng);
+            auto wu = make_random_weights(fc.gu_type, n_embd, n_ff, rng);
+            auto wd = make_random_weights(fc.d_type, n_ff, n_embd, rng);
+            std::vector<uint8_t> blob(gu2 + d_bytes);
+            std::memcpy(blob.data(), wg.data(), gu_bytes);
+            std::memcpy(blob.data() + gu_bytes, wu.data(), gu_bytes);
+            std::memcpy(blob.data() + gu2, wd.data(), d_bytes);
+            d_blobs[static_cast<size_t>(b)] = upload(blob);
+        }
+        std::vector<void*> h_table(static_cast<size_t>(n_expert));
+        for (int e = 0; e < n_expert; ++e) h_table[static_cast<size_t>(e)] = d_blobs[static_cast<size_t>(e % n_pool)];
+        const void* const* d_table = reinterpret_cast<const void* const*>(upload(h_table));
+
+        auto run_one = [&](int n_tok, const std::string& dist_name, const std::vector<int32_t>& h_ids, int nt512_mode) {
+            const int rr = n_tok * n_used;
+            ck(cudaMemcpyAsync(d_ids, h_ids.data(), static_cast<size_t>(rr) * sizeof(int32_t), cudaMemcpyHostToDevice, st),
+               "h2d ids");
+            p::PolyMoeFusedArgs fa;
+            fa.table = d_table;
+            fa.ids = d_ids;
+            fa.up_off = gu_bytes;
+            fa.down_off = gu2;
+            fa.xq = d_xq;
+            fa.hq = d_hq;
+            fa.grp_bytes = grp_cap;
+            fa.clamp_limit = inf;
+            fa.n_tok = n_tok;
+            fa.n_used = n_used;
+            fa.n_embd = n_embd;
+            fa.n_ff = n_ff;
+
+            p::poly_moe_fused_set_nt512(nt512_mode);
+            p::poly_moe_fused_set_force_group(-1);
+
+            // Reference: tiled = 0
+            p::poly_moe_fused_set_tiled(0);
+            fa.out = d_out_ref;
+            fa.grp_buf = d_grp_ref;
+            ck(cudaMemsetAsync(d_out_ref, 0, static_cast<size_t>(rr) * n_embd * sizeof(float), st), "zero ref");
+            if (!p::poly_moe_fused_run(fc.gu_type, fc.d_type, fa, st)) {
+                std::fprintf(stderr, "poly_moe_fused_run(tiled=0) returned false for %s\n", fc.name);
+                ++g_failures;
+                return;
+            }
+            const auto ref = download(d_out_ref, static_cast<size_t>(rr) * n_embd);
+
+            // Candidate: tiled = 1
+            p::poly_moe_fused_set_tiled(1);
+            fa.out = d_out_got;
+            fa.grp_buf = d_grp_tiled;
+            ck(cudaMemsetAsync(d_out_got, 0, static_cast<size_t>(rr) * n_embd * sizeof(float), st), "zero got");
+            if (!p::poly_moe_fused_run(fc.gu_type, fc.d_type, fa, st)) {
+                std::fprintf(stderr, "poly_moe_fused_run(tiled=1) returned false for %s\n", fc.name);
+                ++g_failures;
+                return;
+            }
+            const auto got = download(d_out_got, static_cast<size_t>(rr) * n_embd);
+            const std::string tag = std::string("TILED ") + fc.name + " n=" + std::to_string(n_tok) + " " + dist_name +
+                                    (nt512_mode == 0 ? " nt256" : (nt512_mode == 1 ? " nt512" : ""));
+            check_compare(tag, ref, got, true);
+            if (n_tok > 1) verify_tiled_groups(tag, d_grp_tiled, h_ids, n_used, n_tok <= 16 ? 4 : 8);
+        };
+
+        for (int n_tok : kNs) {
+            run_one(n_tok, "unif", make_uniform_ids(n_tok, n_used, n_expert), -1);
+            const auto skew = make_skew_ids(n_tok, n_used, rng);
+            run_one(n_tok, "skew", skew, -1);
+            if (n_tok == 16 || n_tok == 32 || n_tok == 64) {
+                run_one(n_tok, "skew", skew, 0);
+            }
+            if (n_tok == 32 || n_tok == 64) {
+                run_one(n_tok, "skew", skew, 1);
+            }
+        }
+
+        // Edge cases on Q4_K+Q6_K: all-512 unique cold experts, all-512 single expert, and caller-provided grp_ready=true.
+        if (fc.gu_type == 12 && fc.d_type == 14) {
+            std::vector<int32_t> all_cold(static_cast<size_t>(max_rr));
+            for (int i = 0; i < max_rr; ++i) all_cold[static_cast<size_t>(i)] = i;
+            run_one(64, "all512_cold", all_cold, -1);
+
+            std::vector<int32_t> single_hot(static_cast<size_t>(max_rr), 42);
+            run_one(64, "all512_1exp", single_hot, -1);
+
+            // Verify a.grp_ready == true preserves caller PolyMoeGroups and stays 0-ULP bit-exact under tiled=1.
+            const auto skew64 = make_skew_ids(64, n_used, rng);
+            ck(cudaMemcpyAsync(d_ids, skew64.data(), static_cast<size_t>(max_rr) * sizeof(int32_t),
+                               cudaMemcpyHostToDevice, st),
+               "h2d grp_ready");
+            p::poly_moe_group_run(d_ids, max_rr, n_used, d_grp_ref, st);
+            p::PolyMoeGroups before_grp{};
+            ck(cudaDeviceSynchronize(), "sync before grp_ready");
+            ck(cudaMemcpy(&before_grp, d_grp_ref, sizeof(before_grp), cudaMemcpyDeviceToHost), "d2h before grp_ready");
+
+            p::PolyMoeFusedArgs fa;
+            fa.table = d_table; fa.ids = d_ids; fa.up_off = gu_bytes; fa.down_off = gu2;
+            fa.xq = d_xq; fa.hq = d_hq; fa.grp_buf = d_grp_ref; fa.grp_bytes = grp_cap; fa.grp_ready = true;
+            fa.clamp_limit = inf; fa.n_tok = 64; fa.n_used = n_used; fa.n_embd = n_embd; fa.n_ff = n_ff;
+
+            p::poly_moe_fused_set_nt512(-1);
+            p::poly_moe_fused_set_force_group(-1);
+            p::poly_moe_fused_set_tiled(0);
+            fa.out = d_out_ref;
+            ck(cudaMemsetAsync(d_out_ref, 0, static_cast<size_t>(max_rr) * n_embd * sizeof(float), st), "zero gr0");
+            p::poly_moe_fused_run(fc.gu_type, fc.d_type, fa, st);
+            const auto ref_gr = download(d_out_ref, static_cast<size_t>(max_rr) * n_embd);
+
+            p::poly_moe_fused_set_tiled(1);
+            fa.out = d_out_got;
+            ck(cudaMemsetAsync(d_out_got, 0, static_cast<size_t>(max_rr) * n_embd * sizeof(float), st), "zero gr1");
+            p::poly_moe_fused_run(fc.gu_type, fc.d_type, fa, st);
+            const auto got_gr = download(d_out_got, static_cast<size_t>(max_rr) * n_embd);
+
+            p::PolyMoeGroups after_grp{};
+            ck(cudaMemcpy(&after_grp, d_grp_ref, sizeof(after_grp), cudaMemcpyDeviceToHost), "d2h after grp_ready");
+            const bool unchanged = (std::memcmp(&before_grp, &after_grp, sizeof(before_grp)) == 0);
+            if (!unchanged) {
+                std::printf("%-58s grp_buf overwritten!  FAIL\n", "TILED Q4_K+Q6_K n=64 grp_ready preserve");
+                ++g_failures;
+            } else {
+                std::printf("%-58s unchanged  ok\n", "TILED Q4_K+Q6_K n=64 grp_ready preserve");
+            }
+            check_compare("TILED Q4_K+Q6_K n=64 grp_ready (0-ULP)", ref_gr, got_gr, true);
+        }
+
+        cudaFree(const_cast<void**>(d_table));
+        for (void* b : d_blobs) cudaFree(b);
+    }
+
+    p::poly_moe_fused_set_tiled(-1);
+    p::poly_moe_fused_set_nt512(-1);
+    p::poly_moe_fused_set_force_group(-1);
+    cudaFree(d_x); cudaFree(d_xq); cudaFree(d_hq);
+    cudaFree(d_grp_ref); cudaFree(d_grp_tiled);
+    cudaFree(d_out_ref); cudaFree(d_out_got); cudaFree(d_ids);
+}
+
+void run_tiled_hostile_600_test(std::mt19937& rng, cudaStream_t st) {
+    const int n_embd = 2048, n_ff = 512, n_used = 8, n_expert = 600, n_pool = 32;
+    const int max_n = 64;
+    const int max_rr = max_n * n_used;
+    const float inf = std::numeric_limits<float>::infinity();
+    const FormatCase kFmts[] = {
+        {12, 14, "Q4_K+Q6_K"},
+        {8,  8,  "Q8_0+Q8_0"},
+    };
+
+    std::normal_distribution<float> nd(0.0f, 0.7f);
+    std::vector<float> h_x(static_cast<size_t>(max_n) * n_embd);
+    for (float& v : h_x) v = nd(rng);
+    float* d_x = upload(h_x);
+
+    const size_t xq_row = k::native_q8_1_bytes(n_embd);
+    const size_t hq_row = k::native_q8_1_bytes(n_ff);
+    const size_t grp_cap = std::max(k::kMmvqIdsGroupBytes, p::kPolyMoeGroupBytes);
+    void *d_xq = nullptr, *d_hq = nullptr, *d_grp_ref = nullptr, *d_grp_tiled = nullptr;
+    float *d_out_ref = nullptr, *d_out_got = nullptr;
+    int32_t* d_ids = nullptr;
+    ck(cudaMalloc(&d_xq, static_cast<size_t>(max_n) * xq_row), "oob xq");
+    ck(cudaMalloc(&d_hq, static_cast<size_t>(max_rr) * hq_row), "oob hq");
+    ck(cudaMalloc(&d_grp_ref, grp_cap), "oob grp_ref");
+    ck(cudaMalloc(&d_grp_tiled, grp_cap), "oob grp_tiled");
+    ck(cudaMalloc(&d_out_ref, static_cast<size_t>(max_rr) * n_embd * sizeof(float)), "oob out_ref");
+    ck(cudaMalloc(&d_out_got, static_cast<size_t>(max_rr) * n_embd * sizeof(float)), "oob out_got");
+    ck(cudaMalloc(&d_ids, static_cast<size_t>(max_rr) * sizeof(int32_t)), "oob ids");
+    quantize_q8_1_rows(d_x, d_xq, n_embd, max_n, xq_row, st);
+
+    for (const FormatCase& fc : kFmts) {
+        const size_t gu_bytes = k::native_mmvq_weight_bytes(fc.gu_type, n_embd, n_ff);
+        const size_t gu2 = 2 * gu_bytes;
+        const size_t d_bytes = k::native_mmvq_weight_bytes(fc.d_type, n_ff, n_embd);
+        std::vector<void*> d_blobs(static_cast<size_t>(n_pool), nullptr);
+        for (int b = 0; b < n_pool; ++b) {
+            auto wg = make_random_weights(fc.gu_type, n_embd, n_ff, rng);
+            auto wu = make_random_weights(fc.gu_type, n_embd, n_ff, rng);
+            auto wd = make_random_weights(fc.d_type, n_ff, n_embd, rng);
+            std::vector<uint8_t> blob(gu2 + d_bytes);
+            std::memcpy(blob.data(), wg.data(), gu_bytes);
+            std::memcpy(blob.data() + gu_bytes, wu.data(), gu_bytes);
+            std::memcpy(blob.data() + gu2, wd.data(), d_bytes);
+            d_blobs[static_cast<size_t>(b)] = upload(blob);
+        }
+        std::vector<void*> h_table(static_cast<size_t>(n_expert));
+        for (int e = 0; e < n_expert; ++e) h_table[static_cast<size_t>(e)] = d_blobs[static_cast<size_t>(e % n_pool)];
+        const void* const* d_table = reinterpret_cast<const void* const*>(upload(h_table));
+
+        auto test_oob = [&](int n_tok, const std::string& name, const std::vector<int32_t>& h_ids) {
+            const int rr = n_tok * n_used;
+            ck(cudaMemcpyAsync(d_ids, h_ids.data(), static_cast<size_t>(rr) * sizeof(int32_t),
+                               cudaMemcpyHostToDevice, st),
+               "h2d oob");
+            p::PolyMoeFusedArgs fa;
+            fa.table = d_table; fa.ids = d_ids; fa.up_off = gu_bytes; fa.down_off = gu2;
+            fa.xq = d_xq; fa.hq = d_hq; fa.grp_bytes = grp_cap; fa.clamp_limit = inf;
+            fa.n_tok = n_tok; fa.n_used = n_used; fa.n_embd = n_embd; fa.n_ff = n_ff;
+
+            p::poly_moe_fused_set_nt512(-1);
+            p::poly_moe_fused_set_force_group(-1);
+            p::poly_moe_fused_set_tiled(0);
+            fa.out = d_out_ref; fa.grp_buf = d_grp_ref;
+            ck(cudaMemsetAsync(d_out_ref, 0, static_cast<size_t>(rr) * n_embd * sizeof(float), st), "zero oob0");
+            p::poly_moe_fused_run(fc.gu_type, fc.d_type, fa, st);
+            const auto ref = download(d_out_ref, static_cast<size_t>(rr) * n_embd);
+
+            p::poly_moe_fused_set_tiled(1);
+            fa.out = d_out_got; fa.grp_buf = d_grp_tiled;
+            ck(cudaMemsetAsync(d_out_got, 0, static_cast<size_t>(rr) * n_embd * sizeof(float), st), "zero oob1");
+            p::poly_moe_fused_run(fc.gu_type, fc.d_type, fa, st);
+            const auto got = download(d_out_got, static_cast<size_t>(rr) * n_embd);
+
+            const std::string tag = std::string("OOB600 ") + fc.name + " n=" + std::to_string(n_tok) + " " + name;
+            check_compare(tag, ref, got, true);
+            verify_tiled_groups(tag, d_grp_tiled, h_ids, n_used, n_tok <= 16 ? 4 : 8);
+        };
+
+        for (int n_tok : {16, 64}) {
+            const int rr = n_tok * n_used;
+            // Pattern A: hot & cold experts both < 512 and >= 512 (up to 599).
+            std::vector<int32_t> mixed(static_cast<size_t>(rr));
+            for (int t = 0; t < n_tok; ++t) {
+                mixed[static_cast<size_t>(t * n_used + 0)] = 599;               // hot OOB (cnt=n_tok)
+                mixed[static_cast<size_t>(t * n_used + 1)] = (t < 17) ? 512 : 550;  // hot OOB boundary 512 + 550
+                mixed[static_cast<size_t>(t * n_used + 2)] = (t < 9) ? 0 : (513 + (t % 80));
+                for (int u = 3; u < n_used; ++u) {
+                    mixed[static_cast<size_t>(t * n_used + u)] = (t * 13 + u * 71) % n_expert;
+                }
+            }
+            test_oob(n_tok, "mixed_hot_oob", mixed);
+
+            // Pattern B: single boundary ID == 512 at the very last slot (all other slots < 512).
+            auto single_oob = make_skew_ids(n_tok, n_used, rng);
+            single_oob[static_cast<size_t>(rr - 1)] = 512;
+            test_oob(n_tok, "single_512_tail", single_oob);
+        }
+
+        cudaFree(const_cast<void**>(d_table));
+        for (void* b : d_blobs) cudaFree(b);
+    }
+
+    p::poly_moe_fused_set_tiled(-1);
+    p::poly_moe_fused_set_nt512(-1);
+    p::poly_moe_fused_set_force_group(-1);
+    cudaFree(d_x); cudaFree(d_xq); cudaFree(d_hq);
+    cudaFree(d_grp_ref); cudaFree(d_grp_tiled);
+    cudaFree(d_out_ref); cudaFree(d_out_got); cudaFree(d_ids);
+}
+
+void run_tiled_cuda_graph_test(std::mt19937& rng, cudaStream_t st) {
+    const int n_embd = 2048, n_ff = 512, n_used = 8, n_expert = 600, n_pool = 32;
+    const int max_n = 64;
+    const int max_rr = max_n * n_used;
+    const float inf = std::numeric_limits<float>::infinity();
+    const FormatCase kFmts[] = {
+        {12, 14, "Q4_K+Q6_K"},
+        {8,  8,  "Q8_0+Q8_0"},
+    };
+
+    std::normal_distribution<float> nd(0.0f, 0.7f);
+    std::vector<float> h_x(static_cast<size_t>(max_n) * n_embd);
+    for (float& v : h_x) v = nd(rng);
+    float* d_x = upload(h_x);
+
+    const size_t xq_row = k::native_q8_1_bytes(n_embd);
+    const size_t hq_row = k::native_q8_1_bytes(n_ff);
+    const size_t grp_cap = std::max(k::kMmvqIdsGroupBytes, p::kPolyMoeGroupBytes);
+    void *d_xq = nullptr, *d_hq = nullptr, *d_grp_ref = nullptr, *d_grp_graph = nullptr;
+    float *d_out_ref = nullptr, *d_out_graph = nullptr;
+    int32_t* d_ids = nullptr;
+    ck(cudaMalloc(&d_xq, static_cast<size_t>(max_n) * xq_row), "graph xq");
+    ck(cudaMalloc(&d_hq, static_cast<size_t>(max_rr) * hq_row), "graph hq");
+    ck(cudaMalloc(&d_grp_ref, grp_cap), "graph grp_ref");
+    ck(cudaMalloc(&d_grp_graph, grp_cap), "graph grp_graph");
+    ck(cudaMalloc(&d_out_ref, static_cast<size_t>(max_rr) * n_embd * sizeof(float)), "graph out_ref");
+    ck(cudaMalloc(&d_out_graph, static_cast<size_t>(max_rr) * n_embd * sizeof(float)), "graph out_graph");
+    ck(cudaMalloc(&d_ids, static_cast<size_t>(max_rr) * sizeof(int32_t)), "graph ids");
+    quantize_q8_1_rows(d_x, d_xq, n_embd, max_n, xq_row, st);
+
+    for (const FormatCase& fc : kFmts) {
+        const size_t gu_bytes = k::native_mmvq_weight_bytes(fc.gu_type, n_embd, n_ff);
+        const size_t gu2 = 2 * gu_bytes;
+        const size_t d_bytes = k::native_mmvq_weight_bytes(fc.d_type, n_ff, n_embd);
+        std::vector<void*> d_blobs(static_cast<size_t>(n_pool), nullptr);
+        for (int b = 0; b < n_pool; ++b) {
+            auto wg = make_random_weights(fc.gu_type, n_embd, n_ff, rng);
+            auto wu = make_random_weights(fc.gu_type, n_embd, n_ff, rng);
+            auto wd = make_random_weights(fc.d_type, n_ff, n_embd, rng);
+            std::vector<uint8_t> blob(gu2 + d_bytes);
+            std::memcpy(blob.data(), wg.data(), gu_bytes);
+            std::memcpy(blob.data() + gu_bytes, wu.data(), gu_bytes);
+            std::memcpy(blob.data() + gu2, wd.data(), d_bytes);
+            d_blobs[static_cast<size_t>(b)] = upload(blob);
+        }
+        std::vector<void*> h_table(static_cast<size_t>(n_expert));
+        for (int e = 0; e < n_expert; ++e) h_table[static_cast<size_t>(e)] = d_blobs[static_cast<size_t>(e % n_pool)];
+        const void* const* d_table = reinterpret_cast<const void* const*>(upload(h_table));
+
+        for (int n_tok : {16, 64}) {
+            const int rr = n_tok * n_used;
+            // Build 4 distinct replay routing patterns (uniform, extreme skew, all-unique cold, hostile >=512 OOB).
+            std::vector<std::vector<int32_t>> replays;
+            replays.push_back(make_uniform_ids(n_tok, n_used, 512));
+            replays.push_back(make_skew_ids(n_tok, n_used, rng));
+            {
+                std::vector<int32_t> uniq(static_cast<size_t>(rr));
+                for (int i = 0; i < rr; ++i) uniq[static_cast<size_t>(i)] = i;
+                replays.push_back(std::move(uniq));
+            }
+            {
+                std::vector<int32_t> oob(static_cast<size_t>(rr));
+                for (int t = 0; t < n_tok; ++t) {
+                    oob[static_cast<size_t>(t * n_used + 0)] = 599;
+                    oob[static_cast<size_t>(t * n_used + 1)] = 512;
+                    for (int u = 2; u < n_used; ++u) oob[static_cast<size_t>(t * n_used + u)] = (t * 17 + u * 53) % n_expert;
+                }
+                replays.push_back(std::move(oob));
+            }
+
+            // Seed d_ids before capture.
+            ck(cudaMemcpyAsync(d_ids, replays[0].data(), static_cast<size_t>(rr) * sizeof(int32_t),
+                               cudaMemcpyHostToDevice, st),
+               "seed capture ids");
+            ck(cudaStreamSynchronize(st), "sync pre-capture");
+
+            p::PolyMoeFusedArgs fa;
+            fa.table = d_table; fa.ids = d_ids; fa.up_off = gu_bytes; fa.down_off = gu2;
+            fa.xq = d_xq; fa.hq = d_hq; fa.out = d_out_graph; fa.grp_buf = d_grp_graph;
+            fa.grp_bytes = grp_cap; fa.clamp_limit = inf;
+            fa.n_tok = n_tok; fa.n_used = n_used; fa.n_embd = n_embd; fa.n_ff = n_ff;
+
+            p::poly_moe_fused_set_nt512(-1);
+            p::poly_moe_fused_set_force_group(-1);
+            p::poly_moe_fused_set_tiled(1);
+
+            // Capture once into CUDA Graph.
+            cudaGraph_t graph = nullptr;
+            cudaGraphExec_t exec = nullptr;
+            ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "begin capture");
+            const bool cap_ok = p::poly_moe_fused_run(fc.gu_type, fc.d_type, fa, st);
+            ck(cudaStreamEndCapture(st, &graph), "end capture");
+            if (!cap_ok) {
+                std::fprintf(stderr, "poly_moe_fused_run returned false during capture\n");
+                ++g_failures;
+                if (graph) cudaGraphDestroy(graph);
+                continue;
+            }
+            ck(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "graph instantiate");
+
+            // Replay all 4 distinct routing patterns with zero recapture via async H2D d_ids updates.
+            const char* kReplayNames[4] = {"unif", "skew", "all_cold", "oob600"};
+            for (size_t r = 0; r < replays.size(); ++r) {
+                ck(cudaMemsetAsync(d_out_graph, 0, static_cast<size_t>(rr) * n_embd * sizeof(float), st), "zero g_out");
+                ck(cudaMemcpyAsync(d_ids, replays[r].data(), static_cast<size_t>(rr) * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, st),
+                   "async h2d replay ids");
+                ck(cudaGraphLaunch(exec, st), "graph launch");
+                const auto got = download(d_out_graph, static_cast<size_t>(rr) * n_embd);
+
+                // Eager tiled=0 reference on the same d_ids.
+                p::poly_moe_fused_set_tiled(0);
+                p::PolyMoeFusedArgs fa_ref = fa;
+                fa_ref.out = d_out_ref;
+                fa_ref.grp_buf = d_grp_ref;
+                ck(cudaMemsetAsync(d_out_ref, 0, static_cast<size_t>(rr) * n_embd * sizeof(float), st), "zero r_out");
+                p::poly_moe_fused_run(fc.gu_type, fc.d_type, fa_ref, st);
+                const auto ref = download(d_out_ref, static_cast<size_t>(rr) * n_embd);
+                p::poly_moe_fused_set_tiled(1);
+
+                const std::string tag = std::string("GRAPH ") + fc.name + " n=" + std::to_string(n_tok) +
+                                        " replay" + std::to_string(r) + "(" + kReplayNames[r] + ")";
+                check_compare(tag, ref, got, true);
+            }
+
+            ck(cudaGraphExecDestroy(exec), "destroy exec");
+            ck(cudaGraphDestroy(graph), "destroy graph");
+        }
+
+        cudaFree(const_cast<void**>(d_table));
+        for (void* b : d_blobs) cudaFree(b);
+    }
+
+    p::poly_moe_fused_set_tiled(-1);
+    p::poly_moe_fused_set_nt512(-1);
+    p::poly_moe_fused_set_force_group(-1);
+    cudaFree(d_x); cudaFree(d_xq); cudaFree(d_hq);
+    cudaFree(d_grp_ref); cudaFree(d_grp_graph);
+    cudaFree(d_out_ref); cudaFree(d_out_graph); cudaFree(d_ids);
+}
+
+// Verify n_embd=4096 (where chunk_nt=8 would exceed 32 KiB dynamic SMEM) falls back cleanly to TILE_CN=4 / MAX_CN=4
+// with 0-ULP parity and CUDA Graph capture safety.
+void run_tiled_wide4096_test(std::mt19937& rng, cudaStream_t st) {
+    const int n_embd = 4096, n_ff = 512, n_tok = 32, n_used = 8, n_expert = 512, n_pool = 16;
+    const int rr = n_tok * n_used;
+    const float inf = std::numeric_limits<float>::infinity();
+    const FormatCase fc{12, 14, "Q4_K+Q6_K"};
+
+    const size_t gu_bytes = k::native_mmvq_weight_bytes(fc.gu_type, n_embd, n_ff);
+    const size_t gu2 = 2 * gu_bytes;
+    const size_t d_bytes = k::native_mmvq_weight_bytes(fc.d_type, n_ff, n_embd);
+    std::vector<void*> d_blobs(static_cast<size_t>(n_pool), nullptr);
+    for (int b = 0; b < n_pool; ++b) {
+        auto wg = make_random_weights(fc.gu_type, n_embd, n_ff, rng);
+        auto wu = make_random_weights(fc.gu_type, n_embd, n_ff, rng);
+        auto wd = make_random_weights(fc.d_type, n_ff, n_embd, rng);
+        std::vector<uint8_t> blob(gu2 + d_bytes);
+        std::memcpy(blob.data(), wg.data(), gu_bytes);
+        std::memcpy(blob.data() + gu_bytes, wu.data(), gu_bytes);
+        std::memcpy(blob.data() + gu2, wd.data(), d_bytes);
+        d_blobs[static_cast<size_t>(b)] = upload(blob);
+    }
+    std::vector<void*> h_table(static_cast<size_t>(n_expert));
+    for (int e = 0; e < n_expert; ++e) h_table[static_cast<size_t>(e)] = d_blobs[static_cast<size_t>(e % n_pool)];
+    const void* const* d_table = reinterpret_cast<const void* const*>(upload(h_table));
+
+    std::normal_distribution<float> nd(0.0f, 0.7f);
+    std::vector<float> h_x(static_cast<size_t>(n_tok) * n_embd);
+    for (float& v : h_x) v = nd(rng);
+    float* d_x = upload(h_x);
+
+    const auto h_ids = make_skew_ids(n_tok, n_used, rng);
+    int32_t* d_ids = upload(h_ids);
+
+    const size_t xq_row = k::native_q8_1_bytes(n_embd);
+    const size_t hq_row = k::native_q8_1_bytes(n_ff);
+    const size_t grp_cap = std::max(k::kMmvqIdsGroupBytes, p::kPolyMoeGroupBytes);
+    void *d_xq = nullptr, *d_hq = nullptr, *d_grp_ref = nullptr, *d_grp_tiled = nullptr;
+    float *d_out_ref = nullptr, *d_out_got = nullptr;
+    ck(cudaMalloc(&d_xq, static_cast<size_t>(n_tok) * xq_row), "w4096 xq");
+    ck(cudaMalloc(&d_hq, static_cast<size_t>(rr) * hq_row), "w4096 hq");
+    ck(cudaMalloc(&d_grp_ref, grp_cap), "w4096 grp_ref");
+    ck(cudaMalloc(&d_grp_tiled, grp_cap), "w4096 grp_tiled");
+    ck(cudaMalloc(&d_out_ref, static_cast<size_t>(rr) * n_embd * sizeof(float)), "w4096 out_ref");
+    ck(cudaMalloc(&d_out_got, static_cast<size_t>(rr) * n_embd * sizeof(float)), "w4096 out_got");
+    quantize_q8_1_rows(d_x, d_xq, n_embd, n_tok, xq_row, st);
+
+    p::PolyMoeFusedArgs fa;
+    fa.table = d_table; fa.ids = d_ids; fa.up_off = gu_bytes; fa.down_off = gu2;
+    fa.xq = d_xq; fa.hq = d_hq; fa.grp_bytes = grp_cap; fa.clamp_limit = inf;
+    fa.n_tok = n_tok; fa.n_used = n_used; fa.n_embd = n_embd; fa.n_ff = n_ff;
+
+    p::poly_moe_fused_set_nt512(-1);
+    p::poly_moe_fused_set_force_group(-1);
+
+    p::poly_moe_fused_set_tiled(0);
+    fa.out = d_out_ref; fa.grp_buf = d_grp_ref;
+    ck(cudaMemsetAsync(d_out_ref, 0, static_cast<size_t>(rr) * n_embd * sizeof(float), st), "w4096 zero ref");
+    p::poly_moe_fused_run(fc.gu_type, fc.d_type, fa, st);
+    const auto ref = download(d_out_ref, static_cast<size_t>(rr) * n_embd);
+
+    p::poly_moe_fused_set_tiled(1);
+    fa.out = d_out_got; fa.grp_buf = d_grp_tiled;
+    ck(cudaMemsetAsync(d_out_got, 0, static_cast<size_t>(rr) * n_embd * sizeof(float), st), "w4096 zero got");
+    p::poly_moe_fused_run(fc.gu_type, fc.d_type, fa, st);
+    const auto got = download(d_out_got, static_cast<size_t>(rr) * n_embd);
+    check_compare("TILED Q4_K+Q6_K 4096x512 n=32 skew (tile4 cap)", ref, got, true);
+    verify_tiled_groups("TILED Q4_K+Q6_K 4096x512 n=32 skew (tile4 cap)", d_grp_tiled, h_ids, n_used, 4);
+
+    // Also verify CUDA Graph capture + replay succeeds cleanly at n_embd=4096.
+    ck(cudaStreamSynchronize(st), "w4096 sync pre-capture");
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "w4096 begin capture");
+    p::poly_moe_fused_run(fc.gu_type, fc.d_type, fa, st);
+    ck(cudaStreamEndCapture(st, &graph), "w4096 end capture");
+    ck(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "w4096 instantiate");
+    ck(cudaMemsetAsync(d_out_got, 0, static_cast<size_t>(rr) * n_embd * sizeof(float), st), "w4096 zero graph");
+    ck(cudaGraphLaunch(exec, st), "w4096 launch");
+    const auto got_g = download(d_out_got, static_cast<size_t>(rr) * n_embd);
+    check_compare("GRAPH Q4_K+Q6_K 4096x512 n=32 skew (tile4 cap)", ref, got_g, true);
+    ck(cudaGraphExecDestroy(exec), "w4096 destroy exec");
+    ck(cudaGraphDestroy(graph), "w4096 destroy graph");
+
+    p::poly_moe_fused_set_tiled(-1);
+    p::poly_moe_fused_set_nt512(-1);
+    p::poly_moe_fused_set_force_group(-1);
+    cudaFree(const_cast<void**>(d_table));
+    for (void* b : d_blobs) cudaFree(b);
+    cudaFree(d_ids); cudaFree(d_x); cudaFree(d_xq); cudaFree(d_hq);
+    cudaFree(d_grp_ref); cudaFree(d_grp_tiled); cudaFree(d_out_ref); cudaFree(d_out_got);
+}
+
+// Verify max-SMEM 8 KiB sgrid format (IQ2_S = 22) at n_embd=3584, n_ff=512, n_tok=32:
+// exercises use_tile8=true / MAX_CN=8 with sh_gu=32,256 B + res[8][64]=2,048 B + sgrid=8,192 B = 42,496 B < 48 KiB.
+void run_tiled_max_smem_sgrid_test(std::mt19937& rng, cudaStream_t st) {
+    const int n_embd = 3584, n_ff = 512, n_tok = 32, n_used = 8, n_expert = 512, n_pool = 16;
+    const int rr = n_tok * n_used;
+    const float inf = std::numeric_limits<float>::infinity();
+    const FormatCase fc{22, 22, "IQ2_S+IQ2_S"};
+
+    const size_t gu_bytes = k::native_mmvq_weight_bytes(fc.gu_type, n_embd, n_ff);
+    const size_t gu2 = 2 * gu_bytes;
+    const size_t d_bytes = k::native_mmvq_weight_bytes(fc.d_type, n_ff, n_embd);
+    std::vector<void*> d_blobs(static_cast<size_t>(n_pool), nullptr);
+    for (int b = 0; b < n_pool; ++b) {
+        auto wg = make_random_weights(fc.gu_type, n_embd, n_ff, rng);
+        auto wu = make_random_weights(fc.gu_type, n_embd, n_ff, rng);
+        auto wd = make_random_weights(fc.d_type, n_ff, n_embd, rng);
+        std::vector<uint8_t> blob(gu2 + d_bytes);
+        std::memcpy(blob.data(), wg.data(), gu_bytes);
+        std::memcpy(blob.data() + gu_bytes, wu.data(), gu_bytes);
+        std::memcpy(blob.data() + gu2, wd.data(), d_bytes);
+        d_blobs[static_cast<size_t>(b)] = upload(blob);
+    }
+    std::vector<void*> h_table(static_cast<size_t>(n_expert));
+    for (int e = 0; e < n_expert; ++e) h_table[static_cast<size_t>(e)] = d_blobs[static_cast<size_t>(e % n_pool)];
+    const void* const* d_table = reinterpret_cast<const void* const*>(upload(h_table));
+
+    std::normal_distribution<float> nd(0.0f, 0.7f);
+    std::vector<float> h_x(static_cast<size_t>(n_tok) * n_embd);
+    for (float& v : h_x) v = nd(rng);
+    float* d_x = upload(h_x);
+
+    const auto h_ids = make_skew_ids(n_tok, n_used, rng);
+    int32_t* d_ids = upload(h_ids);
+
+    const size_t xq_row = k::native_q8_1_bytes(n_embd);
+    const size_t hq_row = k::native_q8_1_bytes(n_ff);
+    const size_t grp_cap = std::max(k::kMmvqIdsGroupBytes, p::kPolyMoeGroupBytes);
+    void *d_xq = nullptr, *d_hq = nullptr, *d_grp_ref = nullptr, *d_grp_tiled = nullptr;
+    float *d_out_ref = nullptr, *d_out_got = nullptr;
+    ck(cudaMalloc(&d_xq, static_cast<size_t>(n_tok) * xq_row), "sgrid xq");
+    ck(cudaMalloc(&d_hq, static_cast<size_t>(rr) * hq_row), "sgrid hq");
+    ck(cudaMalloc(&d_grp_ref, grp_cap), "sgrid grp_ref");
+    ck(cudaMalloc(&d_grp_tiled, grp_cap), "sgrid grp_tiled");
+    ck(cudaMalloc(&d_out_ref, static_cast<size_t>(rr) * n_embd * sizeof(float)), "sgrid out_ref");
+    ck(cudaMalloc(&d_out_got, static_cast<size_t>(rr) * n_embd * sizeof(float)), "sgrid out_got");
+    quantize_q8_1_rows(d_x, d_xq, n_embd, n_tok, xq_row, st);
+
+    p::PolyMoeFusedArgs fa;
+    fa.table = d_table; fa.ids = d_ids; fa.up_off = gu_bytes; fa.down_off = gu2;
+    fa.xq = d_xq; fa.hq = d_hq; fa.grp_bytes = grp_cap; fa.clamp_limit = inf;
+    fa.n_tok = n_tok; fa.n_used = n_used; fa.n_embd = n_embd; fa.n_ff = n_ff;
+
+    p::poly_moe_fused_set_force_group(-1);
+    for (int nt_mode : {0, 1}) {
+        p::poly_moe_fused_set_nt512(nt_mode);
+        p::poly_moe_fused_set_tiled(0);
+        fa.out = d_out_ref; fa.grp_buf = d_grp_ref;
+        ck(cudaMemsetAsync(d_out_ref, 0, static_cast<size_t>(rr) * n_embd * sizeof(float), st), "sgrid zero ref");
+        p::poly_moe_fused_run(fc.gu_type, fc.d_type, fa, st);
+        const auto ref = download(d_out_ref, static_cast<size_t>(rr) * n_embd);
+
+        p::poly_moe_fused_set_tiled(1);
+        fa.out = d_out_got; fa.grp_buf = d_grp_tiled;
+        ck(cudaMemsetAsync(d_out_got, 0, static_cast<size_t>(rr) * n_embd * sizeof(float), st), "sgrid zero got");
+        p::poly_moe_fused_run(fc.gu_type, fc.d_type, fa, st);
+        const auto got = download(d_out_got, static_cast<size_t>(rr) * n_embd);
+        const std::string tag = std::string("TILED IQ2_S 3584x512 n=32 skew (tile8 ") +
+                                (nt_mode == 1 ? "nt512)" : "nt256)");
+        check_compare(tag, ref, got, true);
+        verify_tiled_groups(tag, d_grp_tiled, h_ids, n_used, 8);
+    }
+
+    p::poly_moe_fused_set_tiled(-1);
+    p::poly_moe_fused_set_nt512(-1);
+    p::poly_moe_fused_set_force_group(-1);
+    cudaFree(const_cast<void**>(d_table));
+    for (void* b : d_blobs) cudaFree(b);
+    cudaFree(d_ids); cudaFree(d_x); cudaFree(d_xq); cudaFree(d_hq);
+    cudaFree(d_grp_ref); cudaFree(d_grp_tiled); cudaFree(d_out_ref); cudaFree(d_out_got);
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -422,6 +1223,8 @@ int main(int argc, char** argv) {
     ck(cudaStreamCreate(&st), "stream");
     std::mt19937 rng(0x5011u);
     const float inf = std::numeric_limits<float>::infinity();
+
+    test_tiled_default_off();
 
     const FormatCase kCases[] = {
         {16, 16, "IQ2_XXS"},
@@ -541,6 +1344,14 @@ int main(int argc, char** argv) {
     };
     run_exact8x8({12, 14, "Q4_K+Q6_K(8x8)"});
     run_exact8x8({13, 13, "Q5_K(8x8)"});
+
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+    run_tiled_parity_suite(rng, st);
+    run_tiled_hostile_600_test(rng, st);
+    run_tiled_cuda_graph_test(rng, st);
+    run_tiled_wide4096_test(rng, st);
+    run_tiled_max_smem_sgrid_test(rng, st);
+#endif
 
     if (bench) {
         const FormatCase kBench[] = {

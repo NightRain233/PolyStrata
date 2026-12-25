@@ -32,6 +32,9 @@ inline bool vit_gpu_is_gfx1151(const std::string& gfx) { return gfx.rfind("gfx11
 // The largest attention head size the GPU attention kernels handle (the Qwen3.8 and Qwen3.6 towers have 72).  A reader file with a larger one is a start error
 // of the GPU reader (the server then starts the CPU reader, which has no such limit).
 constexpr int kVitGpuMaxHeadDim = 96;
+// Pixtral (Mistral's patch_merge tower) has 128-value heads (width 2048, 16 heads): its own path handles them, and the
+// generic attention kernels take up to 128; Qwen's towers keep the 96 limit above.
+constexpr int kVitGpuPixtralMaxHeadDim = 128;
 // Starting the GPU context on a GPU that shares the system RAM (DGX Spark GB10, cudaDevAttrIntegrated): a new CUDA context needs physically contiguous memory
 // (blocks of 2 MiB and up); when the kernel has almost none free, cudaSetDevice fails with "out of memory" although tens of GiB are free, and the same call 1 to 5 s
 // later succeeds (the kernel compacts memory in between; RESULTS-SPARK.md, 11-11: a probe context failed at 5 of 6 starts, every retry within 5 s succeeded).

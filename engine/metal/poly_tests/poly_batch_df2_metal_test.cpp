@@ -4710,7 +4710,6 @@ int test_dflash2_copy_slot_many_parity(const std::string& model_dir) {
     return bad;
 }
 
-
 }  // namespace
 
 int main() {

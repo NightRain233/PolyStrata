@@ -95,7 +95,7 @@ public:
     }
     bool test_ensure_vram_for_kv(size_t more, bool allow_reclaim = true,
                                  strata::poly::MetalPendingFreeSnapshot* persist = nullptr) {
-        return ensure_vram_for_kv(more, allow_reclaim, persist);
+        return ensure_vram_for_kv(more, allow_reclaim, /*protect_seq=*/-2, persist);
     }
     int64_t ahead_pos_for_test() const { return ahead_pos_; }
     void set_ahead_pos_for_test(int64_t p) { ahead_pos_ = p; }
@@ -118,6 +118,7 @@ public:
         expert_cap_ = expert_cap;
         Layer& L = layers_[0];
         L.moe = true;
+        L.moe_cache = true;
         L.gu_type = L.u_type = L.d_type = kTestQ8_0;
         L.gu_bytes = L.u_bytes = L.d_bytes = mat_bytes;
         L.gu_stride = L.u_stride = mat_bytes;
@@ -158,6 +159,7 @@ public:
         n_expert_ = 4;
         cached_ = all_cached ? 4 : 1;
         layers_[0].moe = true;
+        layers_[0].moe_cache = true;
         layers_[0].mmq = enable_mmq;
         in_step_ = in_step;
         windowed_ = windowed;
@@ -170,6 +172,7 @@ public:
         layers_.resize(1);
         Layer& L = layers_[0];
         L.moe = true;
+        L.moe_cache = true;
         L.exp_gate = L.exp_up = L.exp_down = nullptr;
         L.gu_bytes = L.u_bytes = L.d_bytes = 0;
         L.gu_stride = L.u_stride = 0;
@@ -223,6 +226,7 @@ public:
         n_expert_ = 4;
         layers_.resize(1);
         layers_[0].moe = true;
+        layers_[0].moe_cache = true;
         layers_[0].slot.assign(4, nullptr);
         prompt_use_.assign(4, 10.f);
         pool_uncached_ = true;
@@ -356,6 +360,7 @@ public:
         }
         Layer& L = layers_[0];
         L.moe = true;
+        L.moe_cache = true;
         L.gu_type = L.u_type = L.d_type = kTestQ8_0;
         L.gu_bytes = L.u_bytes = L.d_bytes = mat_bytes;
         L.gu_stride = L.u_stride = mat_bytes;
@@ -457,6 +462,7 @@ public:
         dummy_exp_backing.assign((size_t) n_exp * mat_bytes, 0);
         Layer& L = layers_[0];
         L.moe = true;
+        L.moe_cache = true;
         L.gu_type = L.u_type = L.d_type = kTestQ8_0;
         L.gu_bytes = L.u_bytes = L.d_bytes = mat_bytes;
         L.gu_stride = L.u_stride = mat_bytes;
@@ -713,6 +719,7 @@ public:
         layers_.resize(kLayers);
         for (int il = 0; il < kLayers; ++il) {
             layers_[il].moe = true;
+            layers_[il].moe_cache = true;
             layers_[il].slot.assign(kExperts, nullptr);
         }
         dummy_slot_ = static_cast<uint8_t*>(dmalloc(64, "test dummy slot"));
@@ -895,6 +902,7 @@ public:
         layers_.resize(1);
         Layer& L = layers_[0];
         L.moe = true;
+        L.moe_cache = true;
         L.gu_type = L.u_type = L.d_type = kTestQ8_0;
         L.gu_bytes = L.u_bytes = L.d_bytes = kMatBytes;
         L.gu_stride = L.u_stride = kMatBytes;
@@ -1085,9 +1093,11 @@ public:
 
             if (il == 0 || il == kLayers - 1) {
                 L.moe = false;
+                L.moe_cache = false;
                 continue;
             }
             L.moe = true;
+            L.moe_cache = true;
             L.gu_type = L.u_type = L.d_type = kTestQ8_0;
             L.gu_bytes = L.u_bytes = L.d_bytes = kMatBytes;
             L.gu_stride = L.u_stride = kMatBytes;
@@ -1436,9 +1446,11 @@ public:
 
             if (il == 0 || il == kLayers - 1) {
                 L.moe = false;
+                L.moe_cache = false;
                 continue;
             }
             L.moe = true;
+            L.moe_cache = true;
             L.gu_type = L.u_type = L.d_type = kTestQ8_0;
             L.gu_bytes = L.u_bytes = L.d_bytes = kMatBytes;
             L.gu_stride = L.u_stride = kMatBytes;
@@ -2101,6 +2113,7 @@ public:
             Layer& L = layers_[(size_t) il];
             L.fixed = true;
             L.moe = true;
+            L.moe_cache = true;
             L.gu_type = L.u_type = L.d_type = kTestQ8_0;
             L.gu_bytes = L.u_bytes = L.d_bytes = kMatBytes;
             L.gu_stride = L.u_stride = kMatBytes;
@@ -6517,8 +6530,8 @@ int main() {
                         require(cow_rel.kv_cow_bound_id() == sid && cow_rel.kv_cow_bound_len() == 64,
                                 "11c: seq 0 still holds shared PfxSlab");
                         cow_rel.release_kv_cow_prefix(sid);
-                        require(!cow_rel.has_kv_cow_prefix(sid) && cow_rel.kv_cow_total_prefix_bytes() == 0,
-                                "11c: cache_refs dropped -> slab removed from kv_cow_slabs_");
+                        require(!cow_rel.has_kv_cow_prefix(sid) && cow_rel.kv_cow_total_prefix_bytes() == slab_b,
+                                "11c: cache_refs dropped -> slab removed from kv_cow_slabs_ while live bytes stay accounted until final seq_ref drops");
                         require(cow_rel.test_kv_cow_pfx_ptr(0) != nullptr,
                                 "11c: PfxSlab GPU buffer stays alive while seq 0 still mounts it");
                         // Clear pos_ directly (without reset(), which detaches kv_cow_pfx_) so release_card_kv()
@@ -6526,6 +6539,7 @@ int main() {
                         cow_rel.set_position(0);
                         const size_t rel0 = cow_rel.test_release_card_kv();
                         require(rel0 == slab_b && cow_rel.kv_cow_bound_id() == 0 && cow_rel.covered() == 0 &&
+                                    cow_rel.kv_cow_total_prefix_bytes() == 0 &&
                                     cow_rel.test_kv_cow_pfx_ptr(0) == nullptr,
                                 "11c: releasing final seq ref must free PfxSlab bytes completely");
                     }

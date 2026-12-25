@@ -158,8 +158,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                     help="zip/tar.gz/dir from a prior release to reuse matching family strata-poly.exe")
     ap.add_argument("--reuse-strict", action="store_true",
                     help="fail instead of falling back to compiling when --reuse-engine-from does not match")
-    ap.add_argument("--zip-level", type=int, default=9,
-                    help="DEFLATE compression level 1..9 for output family zips (default: 9)")
+    ap.add_argument("--zip-level", type=int, default=1,
+                    help="DEFLATE compression level 1..9 for output family zips (default: 1)")
     ap.add_argument("--delta-from", type=Path, help="directory of prior full Windows HIP family ZIPs")
     ap.add_argument("--delta-only", action="store_true",
                     help="produce deltas for the full ZIPs already in OUT_DIR, without building")
@@ -309,7 +309,7 @@ def package_family(
     src: str,
     out: Path,
     *,
-    zip_level: int = 9,
+    zip_level: int = 1,
 ) -> Path:
     zip_level = validate_zip_level(zip_level)
     rbin = rocm_root / "bin"

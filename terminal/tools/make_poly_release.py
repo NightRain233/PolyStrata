@@ -1358,13 +1358,20 @@ def _check_clean_sources(platform_key: str) -> None:
         sys.exit("the engine sources are not those of a commit:\n" + dirty)
 
 
-def _pack_archive(stage_dir: Path, archive_path: Path, platform_key: str) -> None:
+def validate_zip_level(level: int) -> int:
+    if isinstance(level, bool) or not isinstance(level, int) or not (1 <= level <= 9):
+        sys.exit(f"--zip-level must be an integer between 1 and 9 (got {level!r})")
+    return level
+
+
+def _pack_archive(stage_dir: Path, archive_path: Path, platform_key: str, *, zip_level: int = 1) -> None:
     key = normalize_platform(platform_key)
+    zip_level = validate_zip_level(zip_level)
     archive_path.parent.mkdir(parents=True, exist_ok=True)
     archive_path.unlink(missing_ok=True)
     files = sorted(p for p in stage_dir.rglob("*") if p.is_file())
     if key == "win32-x64":
-        with zipfile.ZipFile(archive_path, "w", zipfile.ZIP_DEFLATED) as zf:
+        with zipfile.ZipFile(archive_path, "w", zipfile.ZIP_DEFLATED, compresslevel=zip_level) as zf:
             for p in files:
                 zf.write(p, p.relative_to(stage_dir).as_posix())
     else:
@@ -1424,6 +1431,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
                     help="write SHA256SUMS.txt covering generated archive, attestation, and optional --source-archive")
     ap.add_argument("--source-archive-only", action="store_true",
                     help="only emit source-archive.sha256.json / SHA256SUMS.txt without building binaries")
+    ap.add_argument("--zip-level", type=int, default=1,
+                    help="DEFLATE compression level 1..9 for Windows .zip release archives (default: 1)")
     ap.add_argument("--skip-clean-check", action="store_true",
                     help="skip git clean working-tree check (for testing / pre-tagged checkouts)")
     return ap
@@ -1435,6 +1444,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.clean and args.reuse_build:
         ap.error("--clean and --reuse-build are mutually exclusive")
+    zip_level = validate_zip_level(args.zip_level)
 
     commit = args.commit.strip() or _git_head_commit()
     tag = args.tag.strip() or _git_exact_tag() or f"v{setup.source_version()}"
@@ -1772,7 +1782,7 @@ def main(argv: list[str] | None = None) -> int:
 
         asset_name = poly_release_asset_name(platform_key, combined_src)
         archive_path = out / asset_name
-        _pack_archive(stage, archive_path, platform_key)
+        _pack_archive(stage, archive_path, platform_key, zip_level=zip_level)
 
         produced: list[Path] = [archive_path]
         if args.emit_attestation:

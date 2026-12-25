@@ -1756,7 +1756,10 @@ __device__ __forceinline__ int block_before(int x, int* part, int* all) {
 __global__ void __launch_bounds__(IDX_SELECT)
     idx_select_kernel(const float* __restrict__ score, int score_stride, int32_t* __restrict__ sel, int sel_stride,
                       int n_top, int kpool, long long pos) {
-    extern __shared__ uint32_t chosen[];
+    // The chosen pools are packed as (ordered score key << 32) | ~pool index in this dynamic shared array, padded
+    // to a power of two with ~0 and bitonic-sorted descending by score (ties: lower pool index first).  That order
+    // is what the previous O(n_top^2) rank loop produced, in O(n_top log^2 n_top).
+    extern __shared__ uint64_t chosen[];
     __shared__ int hist[IDX_SELECT / WARP][256], part[IDX_SELECT / WARP], pick[2];
     const long long at = pos + blockIdx.x;
     const int n_pool = int((at + 1) / kpool);
@@ -1790,7 +1793,11 @@ __global__ void __launch_bounds__(IDX_SELECT)
         want -= pick[1];
         __syncthreads();
     }
-    // the pools above the cut, and of those on it the lowest, in the order of the pools
+    int npow = 1;
+    while (npow < n_top) npow <<= 1;
+    for (int i = (int) threadIdx.x; i < npow; i += (int) blockDim.x) chosen[i] = ~uint64_t(0);
+    __syncthreads();
+    // the pools above the cut, and of those on it the lowest, in pool order
     const int per = (n_pool + int(blockDim.x) - 1) / int(blockDim.x);
     const int lo = threadIdx.x * per, hi = min(lo + per, n_pool);
     int g = 0, e = 0;
@@ -1803,25 +1810,41 @@ __global__ void __launch_bounds__(IDX_SELECT)
     const int g0 = block_before(g, part, &g_all);   // in the threads before this one
     int e0 = block_before(e, part, &e_all);
     const int need = n_top - g_all;
-    int out = g0 + min(e0, need);
+    const int out0 = g0 + min(e0, need);
+    int out = out0;
     for (int i = lo; i < hi; ++i) {
         const uint32_t k = idx_key(s[i]);
-        if (k > cut || (k == cut && e0++ < need)) {
-            chosen[out] = i;
-            chosen[n_top + out++] = k;
-        }
+        if (k > cut || (k == cut && e0++ < need))
+            chosen[out++] = ((uint64_t) (~k) << 32) | uint32_t(i);
     }
     __syncthreads();
-    // a chosen pool's place: behind those with a higher score and the lower pools with its own
-    for (int c = threadIdx.x; c < n_top; c += blockDim.x) {
-        const uint32_t mine = chosen[n_top + c];
-        int rank = 0;
-        for (int k = 0; k < n_top; ++k) rank += chosen[n_top + k] > mine || (chosen[n_top + k] == mine && k < c);
-        int32_t* row = sel + size_t(blockIdx.x) * sel_stride + size_t(rank) * kpool;
-        for (int j = 0; j < kpool; ++j) row[j] = int32_t(chosen[c]) * kpool + j;
+    // Bitonic sort ascending over (~key, pool): higher score first, the lower pool first on a tie; padding ~0 last.
+    for (int k = 2; k <= npow; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int i = (int) threadIdx.x; i < npow; i += (int) blockDim.x) {
+                const int ixj = i ^ j;
+                if (ixj > i) {
+                    uint64_t* a = &chosen[i];
+                    uint64_t* b = &chosen[ixj];
+                    const uint64_t va = *a, vb = *b;
+                    const bool up = ((i & k) == 0);
+                    if (up ? (va > vb) : (va < vb)) {
+                        *a = vb;
+                        *b = va;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+    int32_t* dst = sel + size_t(blockIdx.x) * sel_stride;
+    for (int c = (int) threadIdx.x; c < n_top; c += (int) blockDim.x) {
+        const int pool = (int) (uint32_t) chosen[c];
+        int32_t* row = dst + size_t(c) * kpool;
+        for (int j = 0; j < kpool; ++j) row[j] = int32_t(pool) * kpool + j;
     }
     if (threadIdx.x != 0) return;
-    int32_t* tail = sel + size_t(blockIdx.x) * sel_stride + size_t(n_top) * kpool;
+    int32_t* tail = dst + size_t(n_top) * kpool;
     for (long long p = (long long) n_pool * kpool; p <= at; ++p) *tail++ = int32_t(p);
 }
 
@@ -5161,7 +5184,23 @@ void idx_score(const float* q, const float* w, const float* pool, float* score, 
 
 void idx_select(const float* score, int score_stride, int32_t* sel, int sel_stride, int n_top, int kpool,
                 int64_t pos, int rows, void* stream) {
-    idx_select_kernel<<<rows, IDX_SELECT, 2 * size_t(n_top) * sizeof(uint32_t), cs(stream)>>>(
+    // The block's static shared memory (hist, part, pick) plus dynamic chosen[] exceeds 48 KiB at n_top = 2048.
+    // Configure per-device so multi-GPU (--layer-split) configures every card, and support rows == 0 as a
+    // pre-capture opt-in call so Blackwell sm_120 never calls cudaFuncSetAttribute inside CUDA Graph capture.
+    int npow = 1;
+    while (npow < n_top) npow <<= 1;
+    const size_t smem = (size_t) npow * sizeof(uint64_t);
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) dev = 0;
+    static std::atomic<size_t> configured_smem[64] = {};
+    if (smem > configured_smem[dev].load(std::memory_order_acquire)) {
+        const cudaError_t e = cudaFuncSetAttribute(idx_select_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+        if (e != cudaSuccess) throw std::runtime_error(std::string("idx_select: shared memory: ") + cudaGetErrorString(e));
+        size_t prev = configured_smem[dev].load(std::memory_order_relaxed);
+        while (prev < smem && !configured_smem[dev].compare_exchange_weak(prev, smem, std::memory_order_release)) {}
+    }
+    if (rows <= 0) return;
+    idx_select_kernel<<<rows, IDX_SELECT, smem, cs(stream)>>>(
         score, score_stride, sel, sel_stride, n_top, kpool, (long long) pos);
 }
 

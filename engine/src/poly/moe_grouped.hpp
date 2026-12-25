@@ -49,6 +49,9 @@ struct PolyMoeFusedArgs {
 /// True when STRATA_POLY_MOE_FUSED=1 (default false).
 bool poly_moe_fused_enabled() noexcept;
 
+/// True when STRATA_POLY_CUDA_MOE_TILED=1 on CUDA (default false; always false on HIP/Metal/SYCL).
+bool poly_moe_fused_tiled_enabled() noexcept;
+
 /// True when the fused 2-launch MoE path supports these quant formats and dimensions.
 bool poly_moe_fused_supported(int gu_type, int d_type, int n_embd, int n_ff) noexcept;
 
@@ -64,5 +67,8 @@ void poly_moe_fused_set_nt512(int mode) noexcept;
 
 /// Test override for GPU expert dedup grouping: -1 = auto (n_tok > 1 && rr <= 64), 0 = off, 1 = force on when rr <= 64.
 void poly_moe_fused_set_force_group(int mode) noexcept;
+
+/// Test override for CUDA tiled SMEM-histogram grouping + MAX_CN=8 dispatch: -1 = env, 0 = off, 1 = on.
+void poly_moe_fused_set_tiled(int mode) noexcept;
 
 }  // namespace strata::poly

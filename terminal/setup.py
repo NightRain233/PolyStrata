@@ -156,6 +156,8 @@ HF_REVISIONS = {
     "RadixArk/Qwen4-35B-A3B-Dflash2": "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7",
     "nxtlvltech/DBlaze-FT-Qwen4-35B-A3B": "e51eddfdceab82247fa024e14487ce8f47d159cf",                  # 2026-12-12 (the weights' first upload)
     "lmstudio-community/Qwen3-Next-80B-A3B-Instruct-GGUF": "2dd69eccf76af19553d07170e3b5eea4951e3de6",  # 2026-12-18 (the two Q6_K shards the qwen3next port runs on, and the Q4_K_M file and three Q8_0 shards pinned the same day from this revision's LFS pointers)
+    "AtomicChat/NemoChonk-Nano-95B-A7B-GGUF": "bba6846a4e3ac82f21905d03d70607fab2810fda",             # 2026-12-18 (Q4_K_M, BF16 vision encoder)
+    "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF": "25d0e9572ce7fec24a70273d1b1e745f5f052290",         # 2026-12-18 (UD-Q4_K_XL, UD-Q8_K_XL, mmproj)
 }
 
 
@@ -1395,6 +1397,67 @@ FAMILIES = {
                              (32785752352, "43bdc1b0cb764b5531d320816fb6004245256a414bfd55f1fdb69e3db42eaa57"),
                              "mmproj-F16.gguf":
                              (908724544, "39db176176a904b101f5173a4f03e785990f9279f94ab373c4fd629ae7011817")}},
+    # Mistral 5 Nano (NemoChonk 95B-A7B Preview, llama.cpp's "nemochonk"): text and images, run by strata-poly from
+    # AtomicChat's MXFP4_MOE split GGUF (two shards, 53.4 GB) or Unsloth's dynamic builds (UD-Q4_K_XL with Q8_0
+    # dense weights, UD-Q8_K_XL with BF16 dense weights; the same 32 GDP mixers, 8 sparse-attention layers, 28 MoE
+    # layers of 512 experts top-10 + 1 shared and 4 dense layers): the engine runs MXFP4, Q8_0, BF16 and the K/IQ
+    # quantizations its kernels cover.  Pictures use the 3.4 GB Pixtral (patch_merge) vision encoder; its tower runs
+    # on the CPU in this version.  Its default context is 64K (the cache rows are 12,288 B a token); 200K is offered
+    # too.  No chat template with tools comes in the file, so setup writes the model's own
+    # (serve/mistral_nemochonk.jinja) into the tokenizer.
+    "nemochonk": {"title": "Mistral 5 Nano (NemoChonk)",
+                  "by": "Mistral AI; GGUFs by AtomicChat and Unsloth, BF16 vision encoder by AtomicChat",
+                  "about": "on the strata-poly engine: Linux, one NVIDIA or AMD card (run on 16 GB), 64K context by "
+                           "default; a 53 GB GGUF, ~57 GB of RAM beside an 8 GB card; reads pictures with a 3.4 GB "
+                           "vision encoder",
+                  "hf": hf("AtomicChat/NemoChonk-Nano-95B-A7B-GGUF") +
+                        "NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE/",
+                  "file": "NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-0000{i}-of-00002.gguf", "shards": 2,
+                  "tag": "nemochonk-", "name": "mistral-5-nano", "arch": "nemochonk", "engine": "poly",
+                  "vision": True, "vision_gpu_min_gb": 23.5,
+                  "mmproj_hf": hf("AtomicChat/NemoChonk-Nano-95B-A7B-GGUF"),
+                  "mmproj": "mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf",
+                  "vision_gb": 3.4, "vision_vram_gb": 4.5,
+                  "experimental": True, "one_card": True, "one_request": True, "row_bytes": 12288,
+                  "default_context": 65536,
+                  "contexts": [8192, 32768, 65536, 131072, 204800],
+                  "local_template": "serve/mistral_nemochonk.jinja",
+                  "models": {"MXFP4_MOE": {
+                      "about": "MXFP4 routed experts (E8M0-scaled 4-bit), Q8_0 dense weights (AtomicChat)",
+                      "download_gb": 53.4, "ram_gb": 57, "arena_gb": 47.9, "vram_beside_gb": 7.2},
+                             "Q4_K_M": {
+                      "about": "Q4_K/Q6_K routed experts, Q4_K/Q6_K dense weights (AtomicChat; larger than MXFP4_MOE)",
+                      "hf": hf("AtomicChat/NemoChonk-Nano-95B-A7B-GGUF"),
+                      "file": "NemoChonk-Nano-95B-A7B-Preview-Q4_K_M/NemoChonk-Nano-95B-A7B-Preview-Q4_K_M-0000{i}-of-00002.gguf",
+                      "shards": 2, "download_gb": 59.1, "ram_gb": 63, "arena_gb": 55.7, "vram_beside_gb": 5.2},
+                             "UD-Q4_K_XL": {
+                      "about": "MXFP4 routed experts, Q8_0 dense weights (Unsloth Dynamic; same memory as MXFP4_MOE)",
+                      "hf": hf("unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF"),
+                      "file": "UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-0000{i}-of-00002.gguf",
+                      "shards": 2, "download_gb": 53.4, "ram_gb": 57, "arena_gb": 47.9, "vram_beside_gb": 7.2},
+                             "UD-Q8_K_XL": {
+                      "about": "MXFP4 routed experts, BF16 dense weights (Unsloth Dynamic; larger dense weights)",
+                      "hf": hf("unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF"),
+                      "file": "UD-Q8_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-0000{i}-of-00002.gguf",
+                      "shards": 2, "download_gb": 58.0, "ram_gb": 62, "arena_gb": 47.9, "vram_beside_gb": 11.0}},
+                  "sha256": {"NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf":
+                             (31282506496, "49135fb4e723d9f8756642bb64b0b9b3aa467a59a3498468509f462d72ab34ed"),
+                             "NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00002-of-00002.gguf":
+                             (22100037408, "d8b7bbf6b827438a287b2e8472941ebcc6c9eecf4861cc7115ca918d96e90bd7"),
+                             "mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf":
+                             (3375478720, "89b57b7d5c2a9b0085b7ea87cef42567d34dcf51c0918cce0d7f29bcd18fc4fd"),
+                             "NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf":
+                             (49524185280, "acaa1922b5c5ec587179a7781ae1d144a985b7929406e9a21c4d59dc0a594c8d"),
+                             "NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00002-of-00002.gguf":
+                             (3858659584, "c874ab8b2eac25887ac94889ef1bf966f91945e35f107f020d1f1b84b94ff5c4"),
+                             "NemoChonk-Nano-95B-A7B-Preview-Q4_K_M-00001-of-00002.gguf":
+                             (32013085984, "3689ac1bfa0cc400892639db220d08e65f4c95b96ee8d0d87c735c058aa6ec3b"),
+                             "NemoChonk-Nano-95B-A7B-Preview-Q4_K_M-00002-of-00002.gguf":
+                             (27039804640, "4d2c313b970968882139a7ef0d8143dcbee70786821947946eb489b96a8b4299"),
+                             "NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00001-of-00002.gguf":
+                             (49963182176, "6ec65a7884ab65aa334d30bdfd8f918a779ee9d35745221f1950abf883701392"),
+                             "NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00002-of-00002.gguf":
+                             (8061577568, "9186494fce5b6b12c1dd8a3dfc8ce05d28cc10bd8b6d5e82c95be21d1b286c26")}},
 }
 MMPROJ = "mmproj-Qwen3.8-Flash-Next-BF16.gguf"
 # Qwen3.6-35B-A3B (GGUF architecture qwen35moe), Unsloth's GGUFs with the MTP block: a family with an engine path of its
@@ -4846,7 +4909,8 @@ def sha256_matches(s: Path, size: int, sha: str) -> bool:
 # code by; the families not listed are qwen35moe
 POLY_GGUF_ARCHS = {"glm": ("glm5-next", "glm5next"), "deepseek": ("deepseek4",), "lfm25": ("lfm2moe",),
                    "gemma4": ("gemma4",), "flint": ("flint",), "kolibri": ("kolibri1",), "clover": ("clover_moe",),
-                   "inkling": ("inkling2_loop", "inkling2"), "qwen3next": ("qwen3next",)}
+                   "inkling": ("inkling2_loop", "inkling2"), "qwen3next": ("qwen3next",),
+                   "nemochonk": ("nemochonk",)}
 
 
 def gguf_arch(s: Path) -> str:
@@ -12164,15 +12228,20 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
     # images: the encoder on the GPU takes VRAM the experts would have, so a small card gets it on the CPU
     vision = "none"
     if sees:
-        auto = "gpu" if vram >= POLY_VISION_GPU_GB else "cpu"
+        vmin = fam.get("vision_gpu_min_gb", POLY_VISION_GPU_GB)
+        auto = "cpu" if fam.get("vision_cpu_only") else ("gpu" if vram >= vmin else "cpu")
         if a.vision:
             vision = {"yes": auto, "no": "none"}.get(a.vision, a.vision)
+            if vision == "gpu" and fam.get("vision_cpu_only"):
+                warn(f"--vision gpu: {title}'s picture reader runs on the CPU in this version; using the CPU reader")
+                vision = "cpu"
         else:
             say()
             say(f"  Images: the model can also read pictures (screenshots, photos, scanned pages). This adds a "
                 f"{fam['vision_gb']} GB")
             say("  download and a compile of the image encoder, which " +
-                (f"keeps ~{fam['vision_vram_gb']} GB of VRAM (--vision cpu: none, a few seconds a picture)."
+                ("runs on the CPU in this version (a few seconds a picture)." if fam.get("vision_cpu_only") else
+                 f"keeps ~{fam['vision_vram_gb']} GB of VRAM (--vision cpu: none, a few seconds a picture)."
                  if auto == "gpu" else
                  f"runs on the CPU on this card (a few seconds a picture; --vision gpu: ~{fam['vision_vram_gb']} "
                  "GB of VRAM)."))
@@ -12228,16 +12297,18 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
         say("  Context length = how much text the model can see at once (your chat, files, tool output).")
         say("  Longer takes VRAM from the expert cache:")
         row = fam.get("row_bytes", GLM_ROW_BYTES)
+        default_ctx = fam.get("default_context", 32768)
+        ctxs = fam.get("contexts", POLY_CONTEXTS)
         # writing after a prompt that fills the context, tokens/s, on the 8 GB laptop (docs/BACKENDS.md, docs/LFM.md)
         laptop = fam.get("laptop_tps") or ({32768: "52-58", 65536: "42-46", 131072: "28-30"}
                                            if fam.get("ran_on_gb") == 8 else {})
-        for i, c in enumerate(POLY_CONTEXTS, 1):
+        for i, c in enumerate(ctxs, 1):
             on8 = f"; 8 GB card: {laptop[c]} tokens/s after a full prompt" if c in laptop else ""
-            note = f"   (recommended{on8})" if c == 32768 else \
+            note = f"   (recommended{on8})" if c == default_ctx else \
                 f"   ({(c - 32768) * row / 1e9:.1f} GB more VRAM{on8 or '; no long prompt run'})" if c > 32768 else ""
             say(f"  {i}) {c // 1024}K tokens{note}")
-        ctx = POLY_CONTEXTS[int(ask("Context?", [str(i) for i in range(1, len(POLY_CONTEXTS) + 1)],
-                                   str(POLY_CONTEXTS.index(32768) + 1), a.yes)) - 1]
+        ctx = ctxs[int(ask("Context?", [str(i) for i in range(1, len(ctxs) + 1)],
+                           str(ctxs.index(default_ctx) + 1), a.yes)) - 1]
     ok(f"context: {ctx} tokens")
 
     # the conversation cache: asked once, then kept as the model's run config has it
@@ -12418,6 +12489,14 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
             env=dict(os.environ, **gguf_py_env()))   # writes <pack>/tokenizer/
     # a file without a chat template gets the model's own from the model's repository, pinned like the files
     tpl = pack / "tokenizer" / "chat_template.jinja"
+    if fam.get("local_template"):
+        # a converter's GGUF may carry a minimal template (AtomicChat's NemoChonk file has no tools or reasoning
+        # history): bundle the model's full template when the file's own lacks the tool-call form.
+        src_tpl = ROOT / fam["local_template"]
+        cur = tpl.read_text(encoding="utf-8") if tpl.exists() else ""
+        if ("[AVAILABLE_TOOLS]" not in cur or "[TOOL_CALLS]" not in cur) and src_tpl.is_file():
+            tpl.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src_tpl, tpl)
     if fam.get("template") and not tpl.exists():
         name, size, sha = fam["template"]
         download(fam["template_hf"] + name, tpl, "chat template")

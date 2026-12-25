@@ -15,6 +15,7 @@
 #include "glm5next.hpp"
 #include "inkling2.hpp"
 #include "kolibri1.hpp"
+#include "nemochonk.hpp"
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 #include "laguna.hpp"
 #endif
@@ -766,6 +767,111 @@ struct SaveExtraOnlyTestAccess {
                   "burst dispatch (guard): burst_extra_ cleared after save_extra_only() throw");
         }
     }
+
+    static void test_nemochonk() {
+        Nemochonk nc;
+        StreamScope ss(nc);
+
+        CHECK(nc.extra_bytes() == 0, "nemochonk: extra_bytes() == 0");
+        CHECK(!nc.burst_needs_extra(0), "nemochonk: burst_needs_extra(0) == false");
+        CHECK(!nc.burst_needs_extra(4), "nemochonk: burst_needs_extra(4) == false");
+        CHECK(!nc.can_record(1), "nemochonk: can_record(1) == false");
+        CHECK(!nc.can_record(4), "nemochonk: can_record(4) == false");
+        CHECK(nc.snaps_spread(), "nemochonk: snaps_spread() == true");
+        CHECK(nc.custom_moe_in_head(), "nemochonk: custom_moe_in_head() == true");
+
+        // Distinct row_format_tag() across fp16, q8_0, and basinkv.
+        nc.opt_.basinkv = false;
+        nc.kv_q8_ = false;
+        const std::string tag_fp16 = nc.row_format_tag();
+        nc.kv_q8_ = true;
+        const std::string tag_q8 = nc.row_format_tag();
+        nc.opt_.basinkv = true;
+        nc.opt_.basinkv_kv_quant = "wht_int4";
+        const std::string tag_basin = nc.row_format_tag();
+        CHECK(tag_fp16 != tag_q8 && tag_fp16 != tag_basin && tag_q8 != tag_basin,
+              "nemochonk: distinct row_format_tag() for fp16, q8_0, and basinkv");
+
+        // GDP save_layer() exact copy from state_.
+        const size_t st_floats = 64;
+        DevBuf d_state(st_floats * sizeof(float));
+        const auto pat = make_pattern(d_state.bytes, 4242);
+        d_state.upload(pat.data(), pat.size(), ss.st);
+        nc.state_ = (float*) d_state.ptr;
+        nc.state_n_ = st_floats;
+        struct ClearStateGuard {
+            Nemochonk& e;
+            ~ClearStateGuard() { e.state_ = nullptr; }
+        } clear_state{nc};
+
+        nc.n_layer_ = 2;
+        nc.lo_ = 0;
+        nc.hi_ = 2;
+        nc.draft_ = true;
+        nc.blocks_.resize(3);
+        nc.blocks_[0].state_off = 0;
+        nc.blocks_[0].state_len = st_floats;
+        nc.blocks_[1].basin_layer = 0;
+        nc.blocks_[2].basin_layer = 1;
+
+        std::vector<uint8_t> saved(d_state.bytes, 0xeeu);
+        nc.save_layer(0, 0, saved.data());
+        ck_gpu(cudaStreamSynchronize(ss.st), "nemochonk save_layer sync");
+        CHECK(saved == pat, "nemochonk: save_layer() copies exact GDP state bytes");
+
+        // BasinKV multi-sequence lifecycle: save_extra_only, copy_seq, load_extra, keep/after_keep, reset.
+        BasinKvConfig cfg;
+        cfg.n_layers = 2;   // layer 0: main attn, layer 1: draft attn
+        cfg.n_head_q = 4;
+        cfg.n_head_kv = 1;
+        cfg.head_dim = 64;
+        cfg.rope_dim = 0;
+        cfg.block_size = 16;
+        basinkv_partition_window(256, cfg.block_size, cfg.sink_blocks, cfg.sparse_blocks, cfg.local_blocks);
+        cfg.max_seq_len = 512;
+        cfg.index_mode = BasinIndexMode::kSphereInt4;
+        cfg.host_quant = BasinHostQuant::kWhtInt4;
+        cfg.hot_quant = BasinHotQuant::kF16;
+        nc.basinkvs_.resize(2);
+        for (int s = 0; s < 2; ++s) {
+            nc.basinkvs_[(size_t) s] = std::make_unique<BasinKvPool>();
+            nc.basinkvs_[(size_t) s]->init(cfg);
+            nc.basinkvs_[(size_t) s]->set_seq_tag(s);
+        }
+        nc.bound_ = 0;
+        DevBuf d_kv((size_t) 64 * sizeof(float));
+        std::vector<float> h_kv(64, 0.25f);
+        d_kv.upload(h_kv.data(), d_kv.bytes, ss.st);
+        for (int p = 0; p < 5; ++p) {
+            nc.basinkvs_[0]->append_decode_token_f32(0, (const float*) d_kv.ptr, (const float*) d_kv.ptr, p, ss.st);
+            nc.basinkvs_[0]->append_decode_token_f32(1, (const float*) d_kv.ptr, (const float*) d_kv.ptr, p, ss.st);
+        }
+        nc.save_extra_only(nullptr);
+        nc.on_copy_seq(0, 1);
+        CHECK(nc.basinkvs_[1]->seq_len(0) == 5 && nc.basinkvs_[1]->seq_len(1) == 5,
+              "nemochonk: on_copy_seq(0, 1) clones BasinKV pool");
+
+        // Truncate seq 0 main layer only via on_keep_truncate(), leaving draft layer & seq 1 intact.
+        nc.on_keep_truncate(3, 1, 3);
+        CHECK(nc.basinkvs_[0]->seq_len(0) == 3, "nemochonk: on_keep_truncate() truncates main layer");
+        CHECK(nc.basinkvs_[0]->seq_len(1) == 5, "nemochonk: on_keep_truncate() leaves draft layer for on_after_keep()");
+        CHECK(nc.basinkvs_[1]->seq_len(0) == 5, "nemochonk: on_keep_truncate() leaves seq 1 untouched");
+
+        nc.on_after_keep(3);
+        CHECK(nc.basinkvs_[0]->seq_len(1) == 3, "nemochonk: on_after_keep() truncates draft layer");
+
+        // load_extra() truncates bound seq only; on_reset() resets bound seq only.
+        nc.load_extra(nullptr, 2);
+        CHECK(nc.basinkvs_[0]->seq_len(0) == 2 && nc.basinkvs_[0]->seq_len(1) == 2,
+              "nemochonk: load_extra() truncates all layers of bound seq");
+        CHECK(nc.basinkvs_[1]->seq_len(0) == 5, "nemochonk: load_extra() preserves seq 1");
+
+        nc.on_reset();
+        CHECK(nc.basinkvs_[0]->seq_len(0) == 0 && nc.basinkvs_[0]->seq_len(1) == 0,
+              "nemochonk: on_reset() resets bound seq");
+        CHECK(nc.basinkvs_[1]->seq_len(0) == 5 && nc.basinkvs_[1]->seq_len(1) == 5,
+              "nemochonk: on_reset() preserves seq 1");
+    }
 };
 
 }  // namespace strata::poly
@@ -783,6 +889,7 @@ int main() {
     strata::poly::SaveExtraOnlyTestAccess::test_inkling2();
     strata::poly::SaveExtraOnlyTestAccess::test_swa_architectures_burst_needs_extra();
     strata::poly::SaveExtraOnlyTestAccess::test_burst_window_dispatch();
+    strata::poly::SaveExtraOnlyTestAccess::test_nemochonk();
 
     std::printf("save_extra_only_test: %d checks passed\n", g_checks);
     return 0;

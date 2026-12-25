@@ -232,3 +232,173 @@ class HardFallback(unittest.TestCase):
         self.assertIsNone(engine.proc)
         if os.name == "posix":
             self.assertEqual(victim.returncode, -signal.SIGKILL, "it ignored SIGTERM, so only the kill ended it")
+
+
+class InheritedChildReaper(unittest.TestCase):
+    """#1008: a background child left behind by a start wrapper across exec must be reaped without touching
+    children spawned by the server itself."""
+
+    def test_parse_proc_stat_ppid_handles_spaces_and_parens(self):
+        from serve import lifeline
+        self.assertEqual(lifeline._parse_proc_stat_ppid("1464643 (polystrata-star) Z 1464519 1464519 0"), 1464519)
+        self.assertEqual(lifeline._parse_proc_stat_ppid("42 (weird (proc) name) S 999 999 0"), 999)
+        self.assertIsNone(lifeline._parse_proc_stat_ppid("malformed"))
+        self.assertIsNone(lifeline._parse_proc_stat_ppid("42 (only-state) Z"))
+        self.assertIsNone(lifeline._parse_proc_stat_ppid("42 (bad-ppid) Z notanint 0"))
+
+    def test_inherited_children_discovery_and_selective_reap(self):
+        from serve import lifeline
+
+        with tempfile.TemporaryDirectory(prefix="strata-proc-") as fake_proc:
+            me = 5000
+            entries = {
+                "5000": "5000 (python3) S 1 5000 0",
+                "5001": "5001 (wrapper-bg) Z 5000 5000 0",     # inherited zombie
+                "5002": "5002 (warm-up) S 5000 5000 0",        # inherited still running
+                "5003": "5003 (engine) S 5000 5000 0",         # tracked child (must be excluded)
+                "6000": "6000 (other) S 1 6000 0",             # unrelated parent
+            }
+            for pid, line in entries.items():
+                p = Path(fake_proc) / pid
+                p.mkdir()
+                (p / "stat").write_text(line, encoding="utf-8")
+            (Path(fake_proc) / "self").mkdir()
+
+            found = lifeline._inherited_children_pids(parent_pid=me, proc_root=fake_proc, exclude={5003})
+            self.assertEqual(found, {5001, 5002})
+
+            # First sweep: 5001 is reaped, 5002 is still running (returns 0).
+            calls = []
+
+            def fake_waitpid(pid, flags):
+                calls.append((pid, flags))
+                if pid == 5001:
+                    return (5001, 0)
+                return (0, 0)
+
+            reaped = lifeline._reap_inherited(found, waitpid=fake_waitpid)
+            self.assertEqual(reaped, [5001])
+            self.assertEqual(found, {5002})
+            self.assertNotIn(5003, [p for p, _ in calls])
+
+            # Transient non-ECHILD OSError keeps pid tracked; ChildProcessError (ECHILD) drops it cleanly.
+            def fake_waitpid_einval(pid, flags):
+                raise PermissionError
+
+            self.assertEqual(lifeline._reap_inherited(found, waitpid=fake_waitpid_einval), [])
+            self.assertEqual(found, {5002})
+
+            def fake_waitpid_echild(pid, flags):
+                raise ChildProcessError
+
+            self.assertEqual(lifeline._reap_inherited(found, waitpid=fake_waitpid_echild), [])
+            self.assertEqual(found, set())
+
+    def test_install_inherited_reaper_idempotent_chaining_and_sig_ign(self):
+        from unittest import mock
+        from serve import lifeline
+        installed = []
+        prev_calls = []
+
+        def prev_handler(signum, frame):
+            prev_calls.append(signum)
+
+        sig_state = {"cur": prev_handler}
+
+        def fake_getsignal(sig):
+            return sig_state["cur"]
+
+        def fake_signal(sig, handler):
+            installed.append(handler)
+            sig_state["cur"] = handler
+            return prev_handler
+
+        reap_state = {"ready": False}
+
+        def fake_waitpid(pid, flags):
+            return (pid, 0) if reap_state["ready"] else (0, 0)
+
+        saved_pids = set(lifeline._inherited_pids)
+        saved_handler = lifeline._inherited_handler
+        saved_scanned = lifeline._inherited_scanned
+        try:
+            lifeline._inherited_pids.clear()
+            lifeline._inherited_handler = None
+            lifeline._inherited_scanned = False
+            with mock.patch.object(lifeline, "LINUX", True), \
+                    mock.patch.object(lifeline, "_inherited_children_pids", return_value={7001}), \
+                    mock.patch.object(lifeline.os, "waitpid", fake_waitpid, create=True), \
+                    mock.patch.object(lifeline.signal, "SIGCHLD", 17, create=True), \
+                    mock.patch.object(lifeline.signal, "getsignal", fake_getsignal), \
+                    mock.patch.object(lifeline.signal, "signal", fake_signal):
+                # First call installs our handler; second call is a one-shot no-op (no re-scan, no wrapper stacking).
+                self.assertEqual(lifeline.install_inherited_reaper(), {7001})
+                self.assertEqual(len(installed), 1)
+                self.assertEqual(lifeline.install_inherited_reaper(), set())
+                self.assertEqual(len(installed), 1)
+
+                # Once the child exits, SIGCHLD reaps it, restores prev_handler, and chains prev_handler.
+                reap_state["ready"] = True
+                sig_state["cur"](17, None)
+                self.assertEqual(lifeline._inherited_pids, set())
+                self.assertIs(sig_state["cur"], prev_handler)
+                self.assertEqual(prev_calls, [17])
+                self.assertIsNone(lifeline._inherited_handler)
+
+                # SIG_IGN and None handlers are never overwritten.
+                for untouched in (signal.SIG_IGN, None):
+                    installed.clear()
+                    reap_state["ready"] = False
+                    sig_state["cur"] = untouched
+                    lifeline._inherited_pids.clear()
+                    lifeline._inherited_scanned = False
+                    lifeline.install_inherited_reaper()
+                    self.assertEqual(installed, [])
+        finally:
+            lifeline._inherited_pids.clear()
+            lifeline._inherited_pids.update(saved_pids)
+            lifeline._inherited_handler = saved_handler
+            lifeline._inherited_scanned = saved_scanned
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "live /proc zombie test requires Linux")
+    def test_reaps_inherited_background_child_leaving_popen_untouched(self):
+        script = textwrap.dedent(f"""
+            import os, subprocess, sys, time
+            sys.path.insert(0, {str(ROOT)!r})
+            from serve import lifeline
+
+            # 1) Pre-existing <defunct> zombie already exited before install_stop_handlers() runs.
+            r_fd, w_fd = os.pipe()
+            z_pid = os.fork()
+            if z_pid == 0:
+                os.close(r_fd)
+                os.write(w_fd, b"x")
+                os.close(w_fd)
+                os._exit(0)
+            os.close(w_fd)
+            os.read(r_fd, 1)
+            os.close(r_fd)
+            time.sleep(0.05)  # let z_pid enter Z state before install_stop_handlers()
+
+            # 2) Still-running background child that exits after install_stop_handlers() runs.
+            bg_pid = os.fork()
+            if bg_pid == 0:
+                time.sleep(0.2)
+                os._exit(0)
+
+            lifeline.install_stop_handlers(lambda reason: None)
+
+            # Spawn a server-owned child via Popen; the inherited reaper must NOT steal its exit status.
+            owned = subprocess.Popen([sys.executable, "-c", "import sys, time; time.sleep(0.3); sys.exit(7)"])
+            deadline = time.monotonic() + 5.0
+            both_gone = False
+            while time.monotonic() < deadline:
+                if not os.path.exists(f"/proc/{{z_pid}}") and not os.path.exists(f"/proc/{{bg_pid}}"):
+                    both_gone = True
+                    break
+                time.sleep(0.05)
+            rc = owned.wait(timeout=5)
+            print(f"{{int(both_gone)}} {{rc}}", flush=True)
+        """)
+        out = subprocess.check_output([sys.executable, "-c", script], text=True, timeout=15).strip()
+        self.assertEqual(out, "1 7")

@@ -1612,6 +1612,7 @@ struct StageNextTestAccess {
             if (cudaMalloc((void**) &d_verify, sb) != cudaSuccess) break;
             if (cudaMalloc((void**) &d_busy_a, kBusyBytes) != cudaSuccess) break;
             if (cudaMalloc((void**) &d_busy_b, kBusyBytes) != cudaSuccess) break;
+            if (cudaMemset(d_busy_a, 0x11, kBusyBytes) != cudaSuccess) break;
 
             // Fill evicted slot with 0x5A before queuing work on st_.
             if (cudaMemsetAsync(orig_slot, 0x5A, sb, (cudaStream_t) e.st_) != cudaSuccess) break;
@@ -1649,6 +1650,248 @@ struct StageNextTestAccess {
         if (d_busy_a) cudaFree(d_busy_a);
         if (d_busy_b) cudaFree(d_busy_b);
         return ok;
+#endif
+    }
+
+    // #1066 regression:
+    //   1) follow() and mirror_give() must be clean no-ops when st_ is in cudaStreamCaptureStatusActive
+    //      (no cudaEventRecord(s->freed, st_), no cudaStreamSynchronize(st_), capture ends cleanly).
+    //   2) follow() dispatching a swap with busy st_ (recording s->freed + waking follow_loop) immediately
+    //      followed by record() must quiesce swap_st_ before cudaStreamBeginCapture without mutating L.slot
+    //      mid-pass, preserving both graph capture isolation and #573 WAR safety.
+    static bool test_follow_and_mirror_give_graph_capture_isolation(Engine& e) {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+        (void) e;
+        return true;
+#else
+        // Unfreeze STRATA_GPU_EXPERTS cap (which sets freeze_experts_=true and opt_.expert_swaps=0 at load)
+        // so swap_st_, follow_loop(), follow(), and quiesce_swaps_for_capture() are active.
+        e.freeze_experts_ = false;
+        if (e.opt_.expert_swaps <= 0) e.opt_.expert_swaps = 2;
+        if (!e.swap_) e.start_swaps();
+        if (!e.swap_ || e.n_swap_ <= 0 || !e.st_ || !e.swap_st_ || e.all_cached()) return false;
+        int il = -1, out_e = -1, in_e = -1;
+        for (int l = e.lo_; l < e.hi_ && il < 0; ++l) {
+            const Layer& L = e.layers_[(size_t) l];
+            if (!L.moe || L.trade < 0 || L.slot_bytes == 0) continue;
+            int r = -1, u = -1;
+            for (int ex = 0; ex < e.n_expert_; ++ex) {
+                if (L.slot[(size_t) ex] && r < 0) r = ex;
+                if (!L.slot[(size_t) ex] && u < 0) u = ex;
+            }
+            if (r >= 0 && u >= 0) { il = l; out_e = r; in_e = u; }
+        }
+        if (il < 0) return false;
+        Layer& L = e.layers_[(size_t) il];
+        const int c = L.trade;
+        const size_t ne = (size_t) e.n_expert_;
+        const size_t sb = L.slot_bytes;
+
+        e.settle_swaps();
+        e.card_far_ = false;
+        e.async_swap_ = false;
+
+        // 1) follow() and mirror_give() while st_ is actively capturing must not record s->freed, sync st_,
+        //    evict slots, recycle mirrors, or invalidate graph capture.
+        bool cap_guard_ok = false;
+        uint8_t* h_mir = nullptr;
+        uint8_t* d_cap = nullptr;
+        uint8_t* d_verify = nullptr;
+        uint8_t* d_busy_a = nullptr;
+        uint8_t* d_busy_b = nullptr;
+        constexpr size_t kBusyBytes = size_t(2) << 20;
+        const auto saved_mirror_of = e.mirror_of_;
+        const auto saved_mirror_spare = e.mirror_spare_;
+        do {
+            if (cudaMallocHost((void**) &h_mir, 4096) != cudaSuccess) break;
+            if (cudaMalloc((void**) &d_cap, 4096) != cudaSuccess) break;
+            if (cudaMalloc((void**) &d_verify, sb) != cudaSuccess) break;
+            if (cudaMalloc((void**) &d_busy_a, kBusyBytes) != cudaSuccess) break;
+            if (cudaMalloc((void**) &d_busy_b, kBusyBytes) != cudaSuccess) break;
+            if (cudaMemset(d_busy_a, 0x11, kBusyBytes) != cudaSuccess) break;
+
+            e.mirror_of_.assign(e.layers_.size() * ne, nullptr);
+            if (e.mirror_spare_.size() <= (size_t) c) e.mirror_spare_.resize((size_t) c + 1);
+            const size_t spare_before = e.mirror_spare_[(size_t) c].size();
+            e.mirror_of_[(size_t) il * ne + (size_t) out_e] = h_mir;
+
+            e.recent_.assign(e.layers_.size() * ne, 0.f);
+            e.use_.assign(e.layers_.size() * ne, 0);
+            if (!e.prior_.empty()) e.prior_.assign(e.layers_.size() * ne, 0);
+            e.coming_.assign(e.layers_.size() * ne, 0);
+            for (size_t l = 0; l < e.layers_.size(); ++l) {
+                const Layer& LL = e.layers_[l];
+                if (LL.trade < 0) continue;
+                for (size_t ex = 0; ex < ne; ++ex)
+                    if (LL.slot[ex]) e.recent_[l * ne + ex] = 50.f;
+            }
+            e.recent_[(size_t) il * ne + (size_t) in_e] = 1000.f;
+            e.recent_[(size_t) il * ne + (size_t) out_e] = 0.f;
+            uint8_t* const slot_before = L.slot[(size_t) out_e];
+
+            if (cudaStreamBeginCapture((cudaStream_t) e.st_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) break;
+            bool threw = false;
+            try {
+                if (cudaMemsetAsync(d_cap, 0x22, 4096, (cudaStream_t) e.st_) != cudaSuccess) threw = true;
+                e.follow(1);
+                e.mirror_give(il, out_e);
+            } catch (...) {
+                threw = true;
+            }
+            cudaGraph_t g = nullptr;
+            const cudaError_t end_rc = cudaStreamEndCapture((cudaStream_t) e.st_, &g);
+            if (g) cudaGraphDestroy(g);
+            const bool slot_untouched = (L.slot[(size_t) out_e] == slot_before);
+            const bool mirror_untouched = (e.mirror_of_[(size_t) il * ne + (size_t) out_e] == h_mir) &&
+                                          (e.mirror_spare_[(size_t) c].size() == spare_before);
+            // Outside capture, mirror_give() must reclaim normally.
+            e.mirror_give(il, out_e);
+            const bool mirror_reclaimed = (e.mirror_of_[(size_t) il * ne + (size_t) out_e] == nullptr) &&
+                                          (e.mirror_spare_[(size_t) c].size() == spare_before + 1);
+            cap_guard_ok = !threw && (end_rc == cudaSuccess) && slot_untouched && mirror_untouched &&
+                           mirror_reclaimed && (cudaGetLastError() == cudaSuccess);
+        } while (false);
+
+        e.mirror_of_ = saved_mirror_of;
+        e.mirror_spare_ = saved_mirror_spare;
+        if (h_mir) cudaFreeHost(h_mir);
+
+        // 2) Repeated busy-st_ -> follow(1) -> record() -> launch_graph() -> settle_swaps() rounds.
+        bool record_race_ok = cap_guard_ok;
+        e.mirror_of_.clear();
+        for (int iter = 0; record_race_ok && iter < 8; ++iter) {
+            const int cur_out = (iter % 2 == 0) ? out_e : in_e;
+            const int cur_in = (iter % 2 == 0) ? in_e : out_e;
+            uint8_t* const orig_slot = L.slot[(size_t) cur_out];
+            if (!orig_slot || L.slot[(size_t) cur_in] != nullptr) {
+                record_race_ok = false;
+                break;
+            }
+
+            const uint8_t pat_slot = (uint8_t) (0x50 + iter);
+            const uint8_t pat_cap = (uint8_t) (0xA0 + iter);
+            if (cudaMemsetAsync(orig_slot, pat_slot, sb, (cudaStream_t) e.st_) != cudaSuccess ||
+                cudaMemsetAsync(d_cap, 0, 4096, (cudaStream_t) e.st_) != cudaSuccess ||
+                cudaStreamSynchronize((cudaStream_t) e.st_) != cudaSuccess) {
+                record_race_ok = false;
+                break;
+            }
+
+            // Busy-pad st_ so follow(1) sees cudaErrorNotReady and records s->freed + sets wait_freed=true.
+            for (int r = 0; r < 24; ++r) {
+                if (cudaMemcpyAsync(d_busy_b, d_busy_a, kBusyBytes, cudaMemcpyDeviceToDevice, (cudaStream_t) e.st_) != cudaSuccess) {
+                    record_race_ok = false;
+                    break;
+                }
+            }
+            if (!record_race_ok) break;
+            if (cudaMemcpyAsync(d_verify, orig_slot, sb, cudaMemcpyDeviceToDevice, (cudaStream_t) e.st_) != cudaSuccess) {
+                record_race_ok = false;
+                break;
+            }
+
+            e.recent_.assign(e.layers_.size() * ne, 0.f);
+            e.use_.assign(e.layers_.size() * ne, 0);
+            if (!e.prior_.empty()) e.prior_.assign(e.layers_.size() * ne, 0);
+            e.coming_.assign(e.layers_.size() * ne, 0);
+            for (size_t l = 0; l < e.layers_.size(); ++l) {
+                const Layer& LL = e.layers_[l];
+                if (LL.trade < 0) continue;
+                for (size_t ex = 0; ex < ne; ++ex)
+                    if (LL.slot[ex]) e.recent_[l * ne + ex] = 50.f;
+            }
+            e.recent_[(size_t) il * ne + (size_t) cur_in] = 1000.f;
+            e.recent_[(size_t) il * ne + (size_t) cur_out] = 0.f;
+
+            cudaGraphExec_t exec = nullptr;
+            try {
+                e.follow(1);
+                if (L.slot[(size_t) cur_out] != nullptr) {
+                    record_race_ok = false;
+                    break;
+                }
+                // Immediately quiesce swaps and capture a graph on st_ while follow_loop() is racing to process s->freed.
+                e.quiesce_swaps_for_capture();
+                if (cudaStreamBeginCapture((cudaStream_t) e.st_, cudaStreamCaptureModeThreadLocal) != cudaSuccess)
+                    throw std::runtime_error("begin capture");
+                const cudaError_t m_rc = cudaMemsetAsync(d_cap, pat_cap, 4096, (cudaStream_t) e.st_);
+                cudaGraph_t g = nullptr;
+                const cudaError_t end_rc = cudaStreamEndCapture((cudaStream_t) e.st_, &g);
+                if (m_rc != cudaSuccess || end_rc != cudaSuccess || !g) {
+                    if (g) cudaGraphDestroy(g);
+                    throw std::runtime_error("end capture");
+                }
+                const cudaError_t inst_rc = cudaGraphInstantiateWithFlags(&exec, g, 0);
+                cudaGraphDestroy(g);
+                if (inst_rc != cudaSuccess || !exec) throw std::runtime_error("instantiate");
+            } catch (const std::exception& ex) {
+                if (exec) cudaGraphExecDestroy(exec);
+                std::fprintf(stderr, "  #1066 iter %d threw: %s\n", iter, ex.what());
+                record_race_ok = false;
+                break;
+            }
+
+            // quiesce_swaps_for_capture() must NOT mutate L.slot[cur_in] mid-pass before settle_swaps().
+            if (!exec || L.slot[(size_t) cur_in] != nullptr) {
+                if (exec) cudaGraphExecDestroy(exec);
+                record_race_ok = false;
+                break;
+            }
+            const cudaError_t launch_rc = cudaGraphLaunch(exec, (cudaStream_t) e.st_);
+            const cudaError_t sync_rc = cudaStreamSynchronize((cudaStream_t) e.st_);
+            cudaGraphExecDestroy(exec);
+            if (launch_rc != cudaSuccess || sync_rc != cudaSuccess) {
+                record_race_ok = false;
+                break;
+            }
+            try {
+                e.settle_swaps();
+            } catch (const std::exception& ex) {
+                std::fprintf(stderr, "  #1066 iter %d settle_swaps threw: %s\n", iter, ex.what());
+                record_race_ok = false;
+                break;
+            }
+
+            std::vector<uint8_t> got_cap(4096, 0), got_verify(sb, 0);
+            if (cudaMemcpy(got_cap.data(), d_cap, 4096, cudaMemcpyDeviceToHost) != cudaSuccess ||
+                cudaMemcpy(got_verify.data(), d_verify, sb, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                record_race_ok = false;
+                break;
+            }
+            bool bytes_ok = (L.slot[(size_t) cur_in] == orig_slot);
+            for (size_t i = 0; bytes_ok && i < 4096; i += 64)
+                if (got_cap[i] != pat_cap) bytes_ok = false;
+            for (size_t i = 0; bytes_ok && i < sb; i += 256)
+                if (got_verify[i] != pat_slot) bytes_ok = false;
+            if (!bytes_ok || cudaGetLastError() != cudaSuccess) record_race_ok = false;
+        }
+
+        // 3) End-to-end eval() with graphs=true and partial expert cache exercises Engine::run() -> follow() -> record().
+        if (record_race_ok) {
+            try {
+                const int32_t prompt[4] = {1, 2, 3, 4};
+                e.eval(prompt, 4, true);
+                for (int step = 0; step < 6; ++step) {
+                    const int32_t tok = (int32_t) (5 + step);
+                    e.eval(&tok, 1, true);
+                    if (!std::isfinite(e.logits()[0])) {
+                        record_race_ok = false;
+                        break;
+                    }
+                }
+                if (cudaGetLastError() != cudaSuccess) record_race_ok = false;
+            } catch (const std::exception& ex) {
+                std::fprintf(stderr, "  #1066 end-to-end eval threw: %s\n", ex.what());
+                record_race_ok = false;
+            }
+        }
+
+        e.drop_recordings();
+        if (d_cap) cudaFree(d_cap);
+        if (d_verify) cudaFree(d_verify);
+        if (d_busy_a) cudaFree(d_busy_a);
+        if (d_busy_b) cudaFree(d_busy_b);
+        return record_race_ok;
 #endif
     }
 };
@@ -2702,7 +2945,12 @@ void test_cuda_kv_cow_prefix_sharing(const fs::path& tmp_dir) {
 }  // namespace
 #endif
 
-int main() {
+int main(int argc, char** argv) {
+    bool only_26 = false;
+    for (int i = 1; i < argc; ++i)
+        if (std::string(argv[i]) == "--only-26") only_26 = true;
+    TempDir tmp;
+    if (!only_26) {
     // 1. Cross-TU ABI layout parity & mismatch detection (#439, #448, #492).
     {
         Options o;
@@ -2831,7 +3079,6 @@ int main() {
         return failed ? 1 : 77;
     }
 
-    TempDir tmp;
     const fs::path gemma_path = tmp.path / "gemma4.gguf";
     const fs::path gemma_draft_path = tmp.path / "gemma4_assistant.gguf";
     const fs::path inkling_path = tmp.path / "inkling2.gguf";
@@ -4137,7 +4384,7 @@ int main() {
         //     FP32->FP16 cross-restore) and --batch 2 concurrent step (exercising d_seg_slots_ guard + seqs_f16).
         {
             const fs::path qwen4_idx128_path = tmp.path / "qwen4_idx128.gguf";
-            write_synthetic_qwen4_nvfp4(qwen4_idx128_path, 16, 128);
+            write_synthetic_qwen4_nvfp4(qwen4_idx128_path, 16, /*with_draft=*/false, /*idx_dim=*/128);
             struct CudaIdxF16Guard {
                 explicit CudaIdxF16Guard(int mode) { Qwen4::cuda_idx_pool_fp16_override(mode); }
                 ~CudaIdxF16Guard() { Qwen4::cuda_idx_pool_fp16_override(-1); }
@@ -4639,6 +4886,53 @@ int main() {
                         std::fprintf(stderr, "  8d-5 %srelease_kv reuse failed: %s\n", P.c_str(), e.what());
                     }
                     expect(ok, (P + "8d-5 reset() + release_kv() + slot reuse matches baseline with sibling seq live").c_str());
+                }
+
+                // 8d-6: load_state(pos < ring) on seq 1 under --batch --kv-block-cache must clear seq 1's own
+                // ring slice [bound_*ring + pos, (bound_+1)*ring) without corrupting seq 0's live KV ring.
+                {
+                    bool ok = false;
+                    double d0 = -1.0;
+                    try {
+                        std::vector<int32_t> s0_prompt(160), s1_prefix(32), s1_tail(96);
+                        for (size_t i = 0; i < s0_prompt.size(); ++i) s0_prompt[i] = (int32_t) ((i * 5 + 3) % 64);
+                        for (size_t i = 0; i < s1_prefix.size(); ++i) s1_prefix[i] = (int32_t) ((i * 11 + 1) % 64);
+                        for (size_t i = 0; i < s1_tail.size(); ++i) s1_tail[i] = (int32_t) ((i * 13 + 7) % 64);
+                        const auto run_seq0_after_seq1_restore = [&](bool do_restore) {
+                            auto eng = Engine::open(make_bhk_opts(/*hostkv=*/true));
+                            eng->bind(0);
+                            feed_chunks(*eng, s0_prompt);
+                            eng->bind(1);
+                            feed_chunks(*eng, s1_prefix);
+                            std::vector<uint8_t> snap1(eng->state_bytes());
+                            if (do_restore) {
+                                eng->save_state(snap1.data());
+                                feed_chunks(*eng, s1_tail);
+                                eng->load_state(snap1.data(), (int64_t) s1_prefix.size());
+                            }
+                            eng->bind(0);
+                            std::vector<float> logits;
+                            for (int r = 0; r < 4; ++r) {
+                                const int32_t tok = (int32_t) ((r * 17 + 9) % 64);
+                                eng->eval(&tok, 1, true);
+                                if (r == 3) {
+                                    logits.assign(eng->logits(), eng->logits() + eng->n_vocab());
+                                }
+                            }
+                            return logits;
+                        };
+                        const std::vector<float> ref = run_seq0_after_seq1_restore(false);
+                        const std::vector<float> got = run_seq0_after_seq1_restore(true);
+                        d0 = max_logit_diff(got, ref);
+                        ok = !got.empty() && std::isfinite(got[0]) && d0 == 0.0;
+                        if (!ok) {
+                            std::fprintf(stderr, "  8d-6 %sseq1 restore corrupted seq0 live ring: max |dlogit|=%g\n",
+                                         P.c_str(), d0);
+                        }
+                    } catch (const std::exception& e) {
+                        std::fprintf(stderr, "  8d-6 %sseq1 restore isolation failed: %s\n", P.c_str(), e.what());
+                    }
+                    expect(ok, (P + "8d-6 seq 1 load_state(pos < ring) preserves seq 0 live KV ring bit-for-bit").c_str());
                 }
             }
         }
@@ -10083,6 +10377,7 @@ int main() {
         expect(batch_ok, "#869: all_cached() host-routed Qwen4 draft_many() matches GPU card-routed draft()");
         expect(trunk_ok, "#869: trunk decode logits match bit-exact across STRATA_POLY_MEGA_GRAPH=0 and 1");
     }
+    }  // !only_26
 
     // 26. #573: Cross-stream synchronization regressions (mirror_give WAR sync, Qwen4 PLE async WAR event,
     //     follow() dispatch_pair unconditional s->freed fence when card_far_ == false).
@@ -10234,12 +10529,32 @@ int main() {
             std::fprintf(stderr, "  #573 follow swap test threw: %s\n", e.what());
         }
         expect(follow_573_ok, "#573: follow() dispatch_pair fences swap_st_ behind st_ via s->freed even when card_far_=false");
+
+        // 26d: #1066 graph capture isolation across follow(), mirror_give(), and follow_loop()/swap_st_
+        bool capture_1066_ok = false;
+        try {
+            ScopedEnv cap_exp("STRATA_GPU_EXPERTS", "4");
+            Options o;
+            o.model = q4_573_path.string();
+            o.max_context = 128;
+            o.prompt_batch = 32;
+            o.graphs = true;
+            o.draft = false;
+            o.kv_grow = false;
+            o.gpu_experts = true;
+            o.expert_swaps = 2;
+            auto eng_cap = Engine::open(o);
+            capture_1066_ok = StageNextTestAccess::test_follow_and_mirror_give_graph_capture_isolation(*eng_cap);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  #1066 capture isolation test threw: %s\n", e.what());
+        }
+        expect(capture_1066_ok, "#1066: follow()/mirror_give() respect st_ capture and record() quiesces swap_st_ cleanly");
     }
 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
     !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
-    // 26. Opt-in CUDA double-buffered pinned staging ring for save_rows() / load_rows() (STRATA_POLY_PINNED_ROW_RING).
-    {
+    // 27. Opt-in CUDA double-buffered pinned staging ring for save_rows() / load_rows() (STRATA_POLY_PINNED_ROW_RING).
+    if (!only_26) {
         const fs::path q4_ring_path = tmp.path / "qwen4_pinned_ring.gguf";
         write_synthetic_qwen4_s128(q4_ring_path);
         test_cuda_pinned_row_ring_parity(q4_ring_path);

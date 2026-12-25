@@ -1464,6 +1464,72 @@ __global__ void k_dequant_q8_0_f16(const uint8_t* __restrict__ src, uint16_t* __
     }
 }
 
+
+// ---- Pixtral's tower (pixtral; the CPU tower's encode_pixtral has the maths step by step) ----
+
+// the joined q, k, v product of the rows row0 .. -> F16 [N][D] each: Pixtral's 2D rotary on q and k (adjacent pairs; the first half of a
+// head turns with the patch row at the even frequencies theta^(-4j/HD), the second with its column at the odd frequencies
+// theta^(-(4j+2)/HD)), q times qscale.  No biases.
+__global__ void k_pix_qkv(const float* __restrict__ y, int row0, int pw, int heads, int hd, float theta, float qscale,
+                          uint16_t* __restrict__ q, uint16_t* __restrict__ k, uint16_t* __restrict__ v) {
+    const int t = row0 + blockIdx.x, D = heads * hd, half = hd / 2, quarter = hd / 4;
+    __shared__ float sc_r[64], ss_r[64], sc_c[64], ss_c[64];
+    for (int j = threadIdx.x; j < quarter; j += blockDim.x) {
+        const float fr = powf(theta, -4.0f * (float) j / (float) hd);
+        const float fc = powf(theta, -(4.0f * (float) j + 2.0f) / (float) hd);
+        sincosf((float) (t / pw) * fr, &ss_r[j], &sc_r[j]);
+        sincosf((float) (t % pw) * fc, &ss_c[j], &sc_c[j]);
+    }
+    __syncthreads();
+    const float* yr = y + (size_t) blockIdx.x * 3 * D;
+    const size_t out = (size_t) t * D;
+    for (int p = threadIdx.x; p < heads * half; p += blockDim.x) {
+        const int h = p / half, pair = p % half, second = pair >= quarter, j = second ? pair - quarter : pair;
+        const int e0 = h * hd + (second ? half : 0) + 2 * j;
+        const float c = second ? sc_c[j] : sc_r[j], s = second ? ss_c[j] : ss_r[j];
+        const float q0 = yr[e0], q1 = yr[e0 + 1], k0 = yr[D + e0], k1 = yr[D + e0 + 1];
+        q[out + e0] = f_to_f16bits((q0 * c - q1 * s) * qscale);
+        q[out + e0 + 1] = f_to_f16bits((q0 * s + q1 * c) * qscale);
+        k[out + e0] = f_to_f16bits(k0 * c - k1 * s);
+        k[out + e0 + 1] = f_to_f16bits(k0 * s + k1 * c);
+    }
+    for (int i = threadIdx.x; i < D; i += blockDim.x) v[out + i] = f_to_f16bits(yr[2 * D + i]);
+}
+
+// x += y (both [rows][D] float32)
+__global__ void k_pix_add(float* __restrict__ x, const float* __restrict__ y, size_t n) {
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x) x[i] += y[i];
+}
+
+// out = silu(gate) * up into `kind`, from the joined product's row [gate | up] (2n) of each token
+__global__ void k_pix_silu_gate_cast(const float* __restrict__ gu, int n, void* out, int kind) {
+    const float* gate = gu + (size_t) blockIdx.x * 2 * n;
+    const float* up = gate + n;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float a = gate[i];
+        store_kind(out, (size_t) blockIdx.x * n + i, a / (1.0f + expf(-a)) * up[i], kind);
+    }
+}
+
+// out = gelu_tanh(y) into `kind` (the pixtral projector's tanh GELU, no bias)
+__global__ void k_pix_gelu_cast(const float* __restrict__ y, int n, void* out, int kind) {
+    const size_t base = (size_t) blockIdx.x * n;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) store_kind(out, base + i, d_gelu_tanh(y[base + i]), kind);
+}
+
+// each KxK merged patch block of the patch grid gathered channel-major (ggml's im2col: channel after channel, ky outer, kx inner) into `out`
+// [rn][K*K*D] for chunk rows [r0, r0 + rn), cast to `kind`.  x is the patch grid [pw*ph][D] in reading order; merged row m is (by, bx) = (m / ox, m % ox).
+__global__ void k_pix_gather_cast(const float* __restrict__ x, int pw, int K, int D, int r0, void* out, int kind) {
+    const int ox = pw / K, m = r0 + (int) blockIdx.x, by = m / ox, bx = m % ox;
+    const int K2 = K * K, Kin = K2 * D;
+    const size_t dstbase = (size_t) blockIdx.x * (size_t) Kin;
+    for (int e = (int) threadIdx.x; e < Kin; e += (int) blockDim.x) {
+        const int d = e / K2, r = e % K2, ky = r / K, kx = r % K;
+        const int t = (by * K + ky) * pw + (bx * K + kx);
+        store_kind(out, dstbase + (size_t) e, x[(size_t) t * (size_t) D + (size_t) d], kind);
+    }
+}
+
 // ---- host side ----
 uint16_t host_f32_to_bf16(float f) {
     uint32_t u;
@@ -1502,6 +1568,15 @@ struct VitGpuImpl {
     float *std_bias = nullptr, *std_scale = nullptr;
     DevW proj;                       // gemma4v: mm.input_projection
     bool gemma() const { return g.projector == "gemma4v"; }
+    struct DevPix {       // pixtral: RMS norm weights, no biases, joined q/k/v and gate/up products, SiLU-gated FFN
+        float *ln1 = nullptr, *ln2 = nullptr;
+        DevW qkv, o, gu, down;
+    };
+    std::vector<DevPix> players;
+    float *pix_pre_w = nullptr, *pix_in_norm = nullptr;
+    DevW pix_pm, pix_mm1, pix_mm2;
+    std::vector<float> pix_img_break;   // host copy of v.token_embd.img_break (empty when the file has none)
+    bool pixtral() const { return g.projector == "pixtral"; }
     // minicpmv4_7: the layers are `layers` (q, k, v joined into qkv, their biases into qkv_b); wm the window merger's attention (ln1, qkv, o)
     DevLayer wm;
     float *ds_ln_w = nullptr, *ds_ln_b = nullptr, *ds_up_b = nullptr, *ds_down_b = nullptr, *mmn_w = nullptr, *mmn_b = nullptr, *mm_up_b = nullptr,
@@ -1569,6 +1644,8 @@ struct VitGpuImpl {
     float *cls = nullptr, *pre_w = nullptr, *pre_b = nullptr;
     bool load_inkling(const Gguf& gg, std::string& err);
     bool encode_inkling(const PreparedImage& img, std::vector<float>& rows, int& nx, int& ny, std::string& err);
+    bool load_pixtral(const Gguf& gg, std::string& err);
+    bool encode_pixtral(const PreparedImage& img, std::vector<float>& rows, int& nx, int& ny, std::string& err);
     bool q8_expand = false;           // STRATA_VIT_Q8_EXPAND=1: opt out of compact Q8_0 weight storage (#6470)
     uint16_t* d_q8_f16 = nullptr;     // shared F16 dequant scratch for compact Q8_0 weight matrices (#6470)
     size_t q8_scratch_elems = 0;
@@ -2022,8 +2099,8 @@ struct VitGpuImpl {
         const size_t R = std::min<size_t>(N, (size_t) kRows);
         // d_ctx holds, one after the other: the patch matrix, the attention context, and at the end the projector's output rows (d_out)
         const size_t ctx_elems = std::max({N * D, N * K0, (N / 4) * (size_t) g.out_dim});
-        // (Gemma 4: gate and up in one product, 2 ffn a row)
-        y_elems = R * std::max<size_t>(3 * D, gemma() ? 2 * F : F);
+        // (Gemma 4 and Pixtral: gate and up in one product, 2 ffn a row)
+        y_elems = R * std::max<size_t>(3 * D, (gemma() || pixtral()) ? 2 * F : F);
         y_elems = std::max(y_elems, N * K0);   // the picture goes up into d_y whole (3 P P floats a patch) for GPU k_patches
         bool ok = alloc(d_x, N * D, err, false) && alloc(d_ctx, ctx_elems, err, false) && alloc(d_y, y_elems, err, false) &&
                   alloc(d_a, R * D, err, false) && alloc(d_f16, R * F, err, false) &&
@@ -2102,7 +2179,8 @@ std::string VitGpu::arch_name() {
 bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patches, std::string& err) {
     VitGpuImpl& m = *impl_;
     std::string why;
-    if (!vit_geometry_supported(g, why) || (g.projector != "gemma4v" && !g.minicpmv() && !g.inkling() && !vit_geometry_qwen(g, why))) {
+    if (!vit_geometry_supported(g, why) ||
+        !(g.projector == "gemma4v" || g.minicpmv() || g.inkling() || g.pixtral() || vit_geometry_qwen(g, why))) {
         err = "this tower is not supported: " + why;
         return false;
     }
@@ -2171,6 +2249,8 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
         if (!m.load_minicpmv(gg, err)) return false;
     } else if (g.inkling()) {
         if (!m.load_inkling(gg, err)) return false;
+    } else if (g.pixtral()) {
+        if (!m.load_pixtral(gg, err)) return false;
     } else {
         // the patch embedding: the two temporal taps summed, kept in float32 (a small matrix)
         {
@@ -2235,6 +2315,7 @@ bool VitGpu::encode(const PreparedImage& img, std::vector<float>& rows, int& nx,
     if (m.gemma()) return m.encode_gemma4(img, rows, nx, ny, err);
     if (g.minicpmv()) return m.encode_minicpmv(img, rows, nx, ny, err);
     if (g.inkling()) return m.encode_inkling(img, rows, nx, ny, err);
+    if (g.pixtral()) return m.encode_pixtral(img, rows, nx, ny, err);
     if (m.layers.empty()) { err = "the tower is not loaded"; return false; }
     if (img.w <= 0 || img.h <= 0 || img.w % g.align() != 0 || img.h % g.align() != 0) { err = "the picture size is not a multiple of patch * merge"; return false; }
     if (g.head_dim > 96 || g.head_dim % 4 != 0) { err = "this head size is not handled by the GPU attention kernel"; return false; }
@@ -2873,6 +2954,159 @@ bool VitGpuImpl::encode_inkling(const PreparedImage& img, std::vector<float>& ro
     }
     nx = ox;
     ny = oy;
+    return true;
+}
+
+
+bool VitGpuImpl::load_pixtral(const Gguf& gg, std::string& err) {
+    if (!upload_f32(patch_w, gg, "v.patch_embd.weight", err) || !upload_f32(pix_pre_w, gg, "v.pre_ln.weight", err) ||
+        !upload_f32(pix_in_norm, gg, "mm.input_norm.weight", err) || !upload_matrix(pix_pm, gg, "mm.patch_merger.weight", err) ||
+        !upload_matrix(pix_mm1, gg, "mm.1.weight", err) || !upload_matrix(pix_mm2, gg, "mm.2.weight", err))
+        return false;
+    if (g.img_break) {
+        const GgufTensorInfo* t = gg.tensor("v.token_embd.img_break");
+        if (!t) { err = "the mmproj file lacks v.token_embd.img_break"; return false; }
+        pix_img_break.resize((size_t) t->nelem());
+        if (!gg.read_f32(*t, pix_img_break.data(), err)) return false;
+    }
+    players.assign((size_t) g.layers, DevPix{});
+    for (int il = 0; il < g.layers; ++il) {
+        DevPix& L = players[(size_t) il];
+        const std::string p = "v.blk." + std::to_string(il) + ".";
+        if (!upload_f32(L.ln1, gg, p + "ln1.weight", err) || !upload_f32(L.ln2, gg, p + "ln2.weight", err) ||
+            !upload_matrix(L.qkv, gg, std::vector<std::string>{p + "attn_q.weight", p + "attn_k.weight", p + "attn_v.weight"}, err) ||
+            !upload_matrix(L.o, gg, p + "attn_out.weight", err) ||
+            !upload_matrix(L.gu, gg, std::vector<std::string>{p + "ffn_gate.weight", p + "ffn_up.weight"}, err) ||
+            !upload_matrix(L.down, gg, p + "ffn_down.weight", err))
+            return false;
+    }
+    return true;
+}
+
+// Pixtral's tower on the GPU: VitCpu's encode_pixtral with the products by the BLAS (16-bit inputs, float32 sums) and the attention by attend().
+// Patches stay in reading order; the 2x2 merger gathers channel-major (ggml's im2col) and the [IMG_BREAK] row goes after every merged row but
+// the last when the file has one.
+bool VitGpuImpl::encode_pixtral(const PreparedImage& img, std::vector<float>& rows, int& nx, int& ny, std::string& err) {
+    if (players.empty()) { err = "the tower is not loaded"; return false; }
+    const int P = g.patch, D = g.width, H = g.heads, HD = g.head_dim, F = g.ffn, K = g.merge;
+    if (HD > 128 || HD % 4 != 0) { err = "this head size is not handled by the GPU attention kernel"; return false; }
+    if (img.w <= 0 || img.h <= 0 || img.w % (P * K) != 0 || img.h % (P * K) != 0) {
+        err = "the picture size is not a multiple of patch * merge";
+        return false;
+    }
+    const int pw = img.w / P, ph = img.h / P, N = pw * ph;
+    if (cudaSetDevice(device) != cudaSuccess) { err = "cannot use the GPU"; return false; }
+    if (!size_buffers(N, err)) return false;
+    auto sync_err = [&](const char* what) {
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) { err = std::string(what) + ": " + cudaGetErrorString(e); return false; }
+        return true;
+    };
+    static const bool prof = std::getenv("STRATA_VIT_PROF") != nullptr;
+    double pt[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    auto pclock = [] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+    double pmark = prof ? pclock() : 0.0;
+    auto stage = [&](int i) {
+        if (!prof) return;
+        (void) cudaDeviceSynchronize();
+        const double now = pclock();
+        pt[i] += now - pmark;
+        pmark = now;
+    };
+    const int K0 = 3 * P * P;
+    const size_t n_chw = img.chw.size();
+    if (3 * (size_t) img.w * (size_t) img.h > y_elems) { err = "the picture is larger than the work buffers"; return false; }
+    {
+        const float* src_chw = img.chw.data();
+        if (float* pin = ensure_pin(n_chw)) {
+            std::memcpy(pin, src_chw, n_chw * sizeof(float));
+            src_chw = pin;
+        }
+        if (cudaMemcpy(d_y, src_chw, n_chw * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) { err = "GPU copy failed"; return false; }
+        k_patches<<<N, 256>>>(d_y, img.w, img.h, P, pw, 0, 0, 1.0f, 0.0f, d_ctx);
+    }
+    DevW pw_w;
+    pw_w.p = patch_w;
+    pw_w.kind = K_F32;
+    pw_w.rows = D;
+    pw_w.cols = K0;
+    if (!gemm(pw_w, d_ctx, N, d_x, CUDA_R_32F, err)) return false;
+    k_rms_cast<<<N, 256>>>(d_x, pix_pre_w, g.eps, D, d_x, (int) K_F32);
+    if (!sync_err("patch embedding")) return false;
+    stage(0);
+
+    const float qscale = 1.0f / sqrtf((float) HD);
+    const int R = kRows;
+    uint16_t* const a16 = d_a;
+    for (int il = 0; il < (int) players.size(); ++il) {
+        const DevPix& L = players[(size_t) il];
+        for (int r0 = 0; r0 < N; r0 += R) {
+            const int rn = std::min(R, N - r0);
+            k_rms_cast<<<rn, 256>>>(d_x + (size_t) r0 * D, L.ln1, g.eps, D, a16, (int) L.qkv.kind);
+            if (!gemm(L.qkv, a16, rn, d_y, dtype(L.qkv.kind), err)) return false;
+            k_pix_qkv<<<rn, 256>>>(d_y, r0, pw, H, HD, g.rope_theta, qscale, d_q16, d_k16, d_v16);
+        }
+        stage(2);
+        if (!attend(N, err)) return false;
+        stage(3);
+        for (int r0 = 0; r0 < N; r0 += R) {
+            const int rn = std::min(R, N - r0);
+            k_cast<<<blocks_for((size_t) rn * D), 256>>>(d_ctx + (size_t) r0 * D, (size_t) rn * D, a16, (int) L.o.kind);
+            if (!gemm(L.o, a16, rn, d_y, dtype(L.o.kind), err)) return false;
+            k_pix_add<<<blocks_for((size_t) rn * D), 256>>>(d_x + (size_t) r0 * D, d_y, (size_t) rn * D);
+            k_rms_cast<<<rn, 256>>>(d_x + (size_t) r0 * D, L.ln2, g.eps, D, a16, (int) L.gu.kind);
+            if (!gemm(L.gu, a16, rn, d_y, dtype(L.gu.kind), err)) return false;
+            k_pix_silu_gate_cast<<<rn, 256>>>(d_y, F, d_f16, (int) L.down.kind);
+            if (!gemm(L.down, d_f16, rn, d_y, dtype(L.down.kind), err)) return false;
+            k_pix_add<<<blocks_for((size_t) rn * D), 256>>>(d_x + (size_t) r0 * D, d_y, (size_t) rn * D);
+        }
+        stage(4);
+    }
+    if (!sync_err("the layers")) return false;
+    k_rms_cast<<<N, 256>>>(d_x, pix_in_norm, g.eps, D, d_x, (int) K_F32);
+
+    const int ox = pw / K, oy = ph / K, M = ox * oy, O = g.out_dim;
+    const int RM = std::max(1, R / (K * K));
+    for (int r0 = 0; r0 < M; r0 += RM) {
+        const int rn = std::min(RM, M - r0);
+        k_pix_gather_cast<<<rn, 256>>>(d_x, pw, K, D, r0, a16, (int) pix_pm.kind);
+        if (!gemm(pix_pm, a16, rn, d_y, dtype(pix_pm.kind), err)) return false;
+        k_cast<<<blocks_for((size_t) rn * (size_t) g.patch_merger_out), 256>>>(d_y, (size_t) rn * (size_t) g.patch_merger_out,
+                                                                                d_f16, (int) pix_mm1.kind);
+        if (!gemm(pix_mm1, d_f16, rn, d_y, dtype(pix_mm1.kind), err)) return false;
+        k_pix_gelu_cast<<<rn, 256>>>(d_y, g.merger_hidden, d_f16, (int) pix_mm2.kind);
+        if (!gemm(pix_mm2, d_f16, rn, d_out + (size_t) r0 * O, dtype(pix_mm2.kind), err)) return false;
+    }
+    if (!sync_err("the merger")) return false;
+    stage(5);
+
+    std::vector<float> merged((size_t) M * (size_t) O);
+    if (float* pin = ensure_pin(merged.size())) {
+        if (cudaMemcpy(pin, d_out, merged.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) { err = std::string("GPU copy failed: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+        std::memcpy(merged.data(), pin, merged.size() * 4);
+    } else {
+        if (cudaMemcpy(merged.data(), d_out, merged.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) { err = std::string("GPU copy failed: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+    }
+    const int total = M + (g.img_break ? std::max(0, oy - 1) : 0);
+    rows.assign((size_t) total * (size_t) O, 0.0f);
+    if (g.img_break && (size_t) O != pix_img_break.size()) {
+        err = "the [IMG_BREAK] embedding has an unexpected size";
+        return false;
+    }
+    int dst_row = 0;
+    for (int gy = 0; gy < oy; ++gy) {
+        for (int gx = 0; gx < ox; ++gx)
+            std::memcpy(&rows[(size_t) dst_row++ * (size_t) O], &merged[(size_t) (gy * ox + gx) * (size_t) O], sizeof(float) * (size_t) O);
+        if (g.img_break && gy + 1 < oy) {
+            std::memcpy(&rows[(size_t) dst_row++ * (size_t) O], pix_img_break.data(), sizeof(float) * (size_t) O);
+        }
+    }
+    nx = total;
+    ny = 1;
+    stage(6);
+    if (prof)
+        std::fprintf(stderr, "vit-prof pixtral N=%d: patches %.2f, norm+qkv %.2f, attention %.2f, o-proj+ffn %.2f, merger %.2f, copy-out %.2f ms\n", N,
+                     pt[0], pt[2], pt[3], pt[4], pt[5], pt[6]);
     return true;
 }
 

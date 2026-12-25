@@ -3060,6 +3060,37 @@ bool dispatch_prompt_pair_nvfp4(PromptV3Args a, int rows, int dev, cudaStream_t 
                              : launch_prompt_pair_nvfp4<false>(a, rows, dev, st);
 }
 
+template <bool GATE>
+bool launch_prompt_pair_nvfp4(PromptV3Args a, int rows, int dev, cudaStream_t st) {
+    static std::atomic<bool> done[64];
+    constexpr size_t bytes = sizeof(Smem3PairNvfp4);
+    if (!opt_in_smem_once(dev, done, prompt_attn_pair_nvfp4_kernel<GATE>, bytes)) return false;
+    const size_t hq = (size_t) a.n_head * HD;
+    // Keep chunk size even so only the very last chunk can have an odd tail row.
+    constexpr int kMaxChunkRows = 65535 * 2;
+    for (int q0 = 0; q0 < rows; q0 += kMaxChunkRows) {
+        const int nb = std::min(rows - q0, kMaxChunkRows);
+        const int pairs = (nb + 1) >> 1;
+        PromptV3Args sub = a;
+        sub.q = a.q + (size_t) q0 * hq;
+        if (a.out) sub.out = a.out + (size_t) q0 * hq;
+        if (a.qg) sub.qg = a.qg + (size_t) q0 * (2 * hq);
+        if (a.q8_out) sub.q8_out = a.q8_out + (size_t) q0 * (hq / 32);
+        sub.sel_ids = a.sel_ids + (size_t) q0 * a.sel_cap;
+        sub.sel_count = a.sel_count + q0;
+        sub.rows = nb;
+        prompt_attn_pair_nvfp4_kernel<GATE>
+            <<<dim3((unsigned) pairs, (unsigned) a.n_kv), THREADS, bytes, st>>>(sub);
+    }
+    checked_launch("prompt_attn_pair_nvfp4_kernel");
+    return true;
+}
+
+bool dispatch_prompt_pair_nvfp4(PromptV3Args a, int rows, int dev, cudaStream_t st) {
+    return (a.qg != nullptr) ? launch_prompt_pair_nvfp4<true>(a, rows, dev, st)
+                             : launch_prompt_pair_nvfp4<false>(a, rows, dev, st);
+}
+
 template <int KV_MODE>
 std::atomic<bool> g_verify_attn_one_done[64]{};
 template <int KV_MODE>
@@ -3428,6 +3459,8 @@ struct SegDecArgs {
     const float* q;
     const QsaSegSlot* slots;
     QsaSegRowMap row_map;
+    const QsaSegRowMap* d_row_map;
+    int row_off;
     const long long* at;
     const int32_t* sel_ids;
     const int32_t* sel_count;
@@ -3465,7 +3498,8 @@ attn_chunk_v2_seg_kernel(SegDecArgs a) {
     const int n_here = min(DEC_CHUNK, n_ids - c0);
     if (n_here <= 0) return;
 
-    const QsaSegSlot* const slp = &a.slots[a.row_map.slot[qi]];
+    const uint8_t sid = a.d_row_map ? a.d_row_map->slot[a.row_off + qi] : a.row_map.slot[qi];
+    const QsaSegSlot* const slp = &a.slots[sid];
     const int32_t* ids = SPARSE ? (a.sel_ids + (size_t) qi * (size_t) a.sel_cap) : nullptr;
     const int cell = (t < n_here) ? (SPARSE ? ((c0 + t < a.sel_cap) ? ids[c0 + t] : -1) : (c0 + t)) : -1;
 
@@ -3726,7 +3760,8 @@ verify_attn_seg_kernel(SegDecArgs a) {
     const int e0 = span * VSPAN;
     if (e0 >= n_ids) return;
 
-    const QsaSegSlot* const slp = &a.slots[a.row_map.slot[row]];
+    const uint8_t sid = a.d_row_map ? a.d_row_map->slot[a.row_off + row] : a.row_map.slot[row];
+    const QsaSegSlot* const slp = &a.slots[sid];
     const int ntiles = min(VTPS, (n_ids - e0 + VT - 1) / VT);
     const int32_t* ids = SPARSE ? (a.sel_ids + (size_t) row * (size_t) a.sel_cap) : nullptr;
     const int g = warp >> 1, w = warp & 1;
@@ -4331,7 +4366,7 @@ bool q4_seg_attend_tc(const float* q, const QsaSegSlot* d_slots, QsaSegRowMap ro
                       float* out, float* part_buf, size_t part_floats,
                       int kv_mode, bool sparse, int max_kv_cells, int dim, int n_head, int n_kv,
                       size_t q8_rs, int rows, float scale, void* stream,
-                      const float* qg, void* q8_out, bool any_cow) {
+                      const float* qg, void* q8_out, const QsaSegRowMap* d_row_map, bool any_cow) {
     if (rows <= 0 || rows > kQsaSegMaxRows || !q || !d_slots) return false;
     if (!sparse && !at) return false;
     if (sparse && (!sel_ids || !sel_count || sel_cap <= 0)) return false;
@@ -4370,7 +4405,11 @@ bool q4_seg_attend_tc(const float* q, const QsaSegSlot* d_slots, QsaSegRowMap ro
         SegDecArgs da{};
         da.q = q + (size_t) q0 * hq;
         da.slots = d_slots;
-        for (int r = 0; r < nr; ++r) da.row_map.slot[r] = row_map.slot[q0 + r];
+        da.d_row_map = d_row_map;
+        da.row_off = q0;
+        if (!d_row_map) {
+            for (int r = 0; r < nr; ++r) da.row_map.slot[r] = row_map.slot[q0 + r];
+        }
         da.at = at ? (at + (size_t) (2 * q0)) : nullptr;
         da.sel_ids = sel_ids ? (sel_ids + (size_t) q0 * (size_t) sel_cap) : nullptr;
         da.sel_count = sel_count ? (sel_count + q0) : nullptr;

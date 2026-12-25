@@ -143,6 +143,8 @@ class ChatTemplate:
         messages = _filter_empty_turns(messages)
         if getattr(self, "compact_think", False):
             messages = _split_inline_think(messages)
+        if "[TOOL_CALLS]" in self.source and "[ARGS]" in self.source:
+            messages = _mistral_prepare_added_tools(messages)
         if self._is_hy4 and kwargs:
             from serve import hy4_dialect
             kwargs = hy4_dialect.template_kwargs(kwargs)
@@ -165,6 +167,31 @@ class ChatTemplate:
         tools = [{"name": f"strata_caps_call_{i}", "description": "strata_caps_description",
                   "parameters": {"type": "object", "properties": {"arg": {"type": "string"}}}}
                  for i in range(2)]
+        history = [user, {"role": "assistant", "content": "strata_caps_answer",
+                          "reasoning_content": "strata_caps_reasoning"}, user]
+        if MISTRAL_TOOL_CALLS in self.source and MISTRAL_ARGS in self.source:
+            oa_tools = [{"type": "function", "function": t} for t in tools]
+            tool_prompt = render([user], oa_tools)
+
+            def mistral_calls(count):
+                calls = [{"id": f"strata_caps_id_{i}", "type": "function",
+                          "function": {"name": f"strata_caps_call_{i}",
+                                       "arguments": {"arg": f"strata_caps_arg_{i}"}}} for i in range(count)]
+                messages = [user, {"role": "assistant", "content": "", "tool_calls": calls}]
+                replies = [f"strata_caps_result_{i}" for i in range(count)]
+                messages += [{"role": "tool", "content": reply, "tool_call_id": f"strata_caps_id_{i}"}
+                             for i, reply in enumerate(replies)] + [user]
+                prompt = render(messages, oa_tools)
+                return (all(f"{MISTRAL_TOOL_CALLS}strata_caps_call_{i}{MISTRAL_ARGS}" in prompt and
+                            f'"arg": "strata_caps_arg_{i}"' in prompt for i in range(count)) and
+                        all(reply in prompt for reply in replies))
+            return {"supports_tools": all(s in tool_prompt for s in ("strata_caps_call_0", "strata_caps_description",
+                                                                     "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]")),
+                    "supports_tool_calls": mistral_calls(1),
+                    "supports_system_role": "strata_caps_system" in render(
+                        [{"role": "system", "content": "strata_caps_system"}, user]),
+                    "supports_parallel_tool_calls": mistral_calls(2),
+                    "supports_preserve_reasoning": "strata_caps_reasoning" in render(history, oa_tools)}
         tool_prompt = render([user], tools)
 
         def calls_supported(count):
@@ -186,8 +213,6 @@ class ChatTemplate:
             return [{"name": call.name, "arguments": call.arguments} for call in parsed] == calls \
                 and all(reply in prompt for reply in replies)
 
-        history = [user, {"role": "assistant", "content": "strata_caps_answer",
-                          "reasoning_content": "strata_caps_reasoning"}, user]
         if "<tool_calls{}>" in self.source:      # Hy4-Flash (serve/hy4_dialect.py): its own spelling of the same capabilities
             def hy4_calls(count):
                 calls = [{"name": f"strata_caps_call_{i}", "arguments": {"arg": f"strata_caps_arg_{i}"}} for i in range(count)]
@@ -242,6 +267,11 @@ _EFFORT_QWEN4 = {"none": None, "off": None, "minimal": None, "disabled": None, "
 _EFFORT_INKLING = {"none": None, "off": None, "disabled": None, "false": None,
                    "minimal": "minimal", "low": "low", "medium": 0.4, "high": "high",
                    "xhigh": "xhigh", "max": "max", "maximum": "max"}
+# Mistral 5 Nano (NemoChonk; the Tekken tokenizer's `tekken-num3` pre-tokenizer): its template accepts low, high
+# and max, and has no switch to turn thinking off.  "none" and "off" fall back to its lightest effort, low.
+_EFFORT_MISTRAL = {"none": "low", "off": "low", "minimal": "low", "disabled": "low", "false": "low",
+                   "low": "low", "medium": "high", "high": "high",
+                   "xhigh": "max", "max": "max", "maximum": "max"}
 _FAMILY: str | None = None
 
 
@@ -262,6 +292,9 @@ def use_family(family: str | None) -> None:
     if family == "qwen4":
         EFFORT.update(_EFFORT_QWEN4)
         return
+    if family == "mistral":
+        EFFORT.update(_EFFORT_MISTRAL)
+        return
     EFFORT.update(_EFFORT_QWEN)
 
 
@@ -270,11 +303,18 @@ def effort_kwargs(value) -> dict:
     if value is None or value == "":
         return {}
     if value is False:
+        if _FAMILY == "mistral":
+            return {"reasoning_effort": "low"}
         return {"enable_thinking": False}
     if _FAMILY == "hy4":
         from serve import hy4_dialect
         mode = hy4_dialect.normalize_effort(value)
         return {"enable_thinking": False} if mode == "no_think" else {"reasoning_effort": mode}
+    if _FAMILY == "mistral":
+        key = str(value).strip().lower()
+        if key in EFFORT:
+            return {"reasoning_effort": EFFORT[key]}
+        raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium, high or max")
     if _FAMILY == "inkling":
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             n = float(value)
@@ -999,6 +1039,19 @@ def _tool_additions(req: dict) -> list[dict]:
     return out
 
 
+def _collect_tool_references(content, deferred: dict) -> list[dict]:
+    """The deferred tool dicts a tool_result's tool_reference blocks load, in order, each name once."""
+    if not isinstance(content, list) or not deferred:
+        return []
+    out, seen = [], set()
+    for part in content:
+        name = part.get("tool_name") if isinstance(part, dict) and part.get("type") == "tool_reference" else None
+        if isinstance(name, str) and name in deferred and name not in seen:
+            seen.add(name)
+            out.append(deferred[name])
+    return out
+
+
 def _tool_references(content, deferred: dict):
     """A tool_result's tool_reference blocks (a tool search's results) -> the referenced deferred tools' definitions,
     in the form the prompt lists tools: the model sees a tool where it was loaded, and the prompt's start (its tool
@@ -1041,7 +1094,7 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
                 isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
             messages.append({"role": "user", "content": _parts_of(content)})
             continue
-        text, reasoning, calls, parts = [], [], [], []
+        text, reasoning, calls, parts, added_tools = [], [], [], [], []
         for j, block in enumerate(content or []):
             if not isinstance(block, dict):       # a non-object block is skipped leniently, as _text_of / _check_parts
                 continue                          # do on OpenAI; it used to raise AttributeError here (a generic 400)
@@ -1065,8 +1118,9 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
                                  "without a tool definition" if d is None else f"in a {m.get('role')} message")
                 elif d["name"] not in shown:
                     shown.add(d["name"])
-                    added = ("<tools>\n" + json.dumps(_anthropic_tool(callable_defs[d["name"]]), ensure_ascii=False) +
-                             "\n</tools>")
+                    tdef = _anthropic_tool(callable_defs[d["name"]])
+                    added_tools.append(tdef)
+                    added = "<tools>\n" + json.dumps(tdef, ensure_ascii=False) + "\n</tools>"
                     text.append(added)
                     parts.append({"type": "text", "text": added})
             elif kind == "tool_use":
@@ -1076,11 +1130,16 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
             elif kind == "tool_result":
                 # A tool's image (Claude Code's Read of a picture) reaches the encoder like a user's, as the OpenAI
                 # path's tool messages already do; a text-only result is one string, as before.
-                messages.append({"role": "tool", "content": _parts_of(_check_parts(
-                    _tool_references(block.get("content"), deferred),
+                raw_content = block.get("content")
+                refs = _collect_tool_references(raw_content, deferred)
+                tmsg = {"role": "tool", "content": _parts_of(_check_parts(
+                    _tool_references(raw_content, deferred),
                     f"messages[{i}].content[{j}].content", TEXT_PARTS + IMAGE_PARTS)),
-                                 "_call_id": block.get("tool_use_id"),
-                                 **({"tool_call_id": block["tool_use_id"]} if block.get("tool_use_id") else {})})
+                        "_call_id": block.get("tool_use_id"),
+                        **({"tool_call_id": block["tool_use_id"]} if block.get("tool_use_id") else {})}
+                if refs:
+                    tmsg["added_tools"] = refs
+                messages.append(tmsg)
         if text or calls or reasoning or parts:
             # an image sent beside tool results stays in this turn instead of being dropped
             out = {"role": m["role"], "content": _parts_of(parts) if _has_image(parts) else "".join(text)}
@@ -1088,6 +1147,8 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
                 out["reasoning_content"] = "".join(reasoning)
             if calls:
                 out["tool_calls"] = calls
+            if added_tools:
+                out["added_tools"] = added_tools
             messages.append(out)
     # A client may send results in the order its tools finished (Claude Code does for parallel calls)
     _order_chat_tool_results(messages)
@@ -4398,10 +4459,347 @@ class Hy4OutputParser(OutputParser):
         return out + super().finish(reason)
 
 
+def _mistral_prepare_added_tools(messages):
+    """For the Mistral 5 Nano template: late-loaded tools (`added_tools` on a system, tool or user message, from
+    Claude Code's tool search or tool_addition) are emitted inline as `[AVAILABLE_TOOLS]` at that turn, not as
+    Qwen `<tools>` text (which the model reads as plain text).  The `<tools>` wrapper is replaced with a short
+    confirmation or dropped; the prompt's leading tool list stays unchanged, so the prefix cache is kept."""
+    out, changed = [], False
+    for m in messages:
+        added = m.get("added_tools") if isinstance(m, dict) else None
+        if not added:
+            out.append(m)
+            continue
+        changed = True
+        repls, wrapped = [], []
+        for t in added:
+            if not isinstance(t, dict):
+                continue
+            fn = t.get("function") if isinstance(t.get("function"), dict) else None
+            name = (fn or t).get("name", "")
+            raw = "<tools>\n" + json.dumps(t, ensure_ascii=False) + "\n</tools>"
+            rep = "" if m.get("role") == "system" else (f"Loaded tool: {name}." if name else "")
+            repls.append((raw, rep))
+            wrapped.append(t if fn else {"type": "function", "function": t})
+        content = m.get("content")
+        if isinstance(content, str):
+            for raw, rep in repls:
+                content = content.replace(raw, rep)
+        elif isinstance(content, list):
+            parts = []
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
+                    txt = part["text"]
+                    for raw, rep in repls:
+                        txt = txt.replace(raw, rep)
+                    if txt or m.get("role") != "system":
+                        parts.append({**part, "text": txt})
+                else:
+                    parts.append(part)
+            content = parts
+        out.append({**m, "content": content, "added_tools": wrapped})
+    return out if changed else messages
+
+
+MISTRAL_THINK_OPEN = "[THINK]"
+MISTRAL_THINK_END = "[/THINK]"
+MISTRAL_TOOL_CALLS = "[TOOL_CALLS]"
+MISTRAL_ARGS = "[ARGS]"
+
+
+def _mistral_json_object(s: str, tags=(MISTRAL_TOOL_CALLS, MISTRAL_THINK_OPEN, MISTRAL_THINK_END)):
+    """The arguments of a call: `s` starts (after whitespace) with `{`.  Returns (end, fixed, cut):
+      * (-2, None, -1)   not a JSON object, or a closer has no opener of its kind;
+      * (-1, None, -1)   still open;
+      * (-3, None, k)    still open when a next tag starts outside a string, at index k: only this call is text and
+                         what follows is read as usual;
+      * (end, None, -1)  closed as written, `end` just past the closing `}`;
+      * (end, fixed, -1) closed after a repair (missing `]` before `}`, or `]` where an object was open): the model
+                         wrote `}]}` for `]}]}` (Mistral 5 Nano Preview does this now and then); only the brackets of
+                         the other kind on top of the stack are closed directly before the closer it wrote.
+    """
+    i = 0
+    while i < len(s) and s[i].isspace():
+        i += 1
+    if i >= len(s):
+        return -1, None, -1
+    if s[i] != "{":
+        return -2, None, -1
+    stack = []
+    inserts = []
+    in_str = esc = False
+    pair = {"}": "{", "]": "["}
+    close = {"{": "}", "[": "]"}
+    for k in range(i, len(s)):
+        c = s[k]
+        if in_str:
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == '"':
+                in_str = False
+            continue
+        if c == '"':
+            in_str = True
+        elif c in "{[":
+            if c == "[" and any(s.startswith(t, k) for t in tags):
+                return -3, None, k
+            stack.append(c)
+        elif c in "}]":
+            if pair[c] not in stack:
+                return -2, None, -1
+            while stack[-1] != pair[c]:
+                inserts.append((k, close[stack.pop()]))
+            stack.pop()
+            if not stack:
+                if not inserts:
+                    return k + 1, None, -1
+                fixed = []
+                last = i
+                for at, ch in inserts:
+                    fixed.append(s[last:at] + ch)
+                    last = at
+                fixed.append(s[last:k + 1])
+                return k + 1, "".join(fixed), -1
+    return -1, None, -1
+
+
+def _mistral_held_tail(text: str, tags: tuple[str, ...]) -> int:
+    """How many characters at the end of `text` may start one of `tags` (which begin with '[')."""
+    if not text:
+        return 0
+    max_hold = max(len(t) for t in tags) - 1
+    for n in range(min(len(text), max_hold), 0, -1):
+        if any(t.startswith(text[-n:]) for t in tags):
+            return n
+    return 0
+
+
+def mistral_forced_call(force: str | None) -> str | None:
+    """forced_call()'s opening in Mistral 5 Nano's `[TOOL_CALLS]name[ARGS]` form."""
+    if not force:
+        return None
+    if force == CALL_START + "\n":
+        return MISTRAL_TOOL_CALLS
+    if force.startswith(CALL_START + "\n" + FUNC_START):
+        name = force[len(CALL_START) + len("\n") + len(FUNC_START):].split(">", 1)[0]
+        return MISTRAL_TOOL_CALLS + name + MISTRAL_ARGS
+    if force.startswith(CALL_START + "\n<function="):
+        name = force[len(CALL_START) + len("\n<function="):].split(">", 1)[0]
+        return MISTRAL_TOOL_CALLS + name + MISTRAL_ARGS
+    return force
+
+
+class MistralOutputParser(OutputParser):
+    """The parser for Mistral 5 Nano (NemoChonk; tokenizer `tekken-num3`): reasoning in `[THINK]...[/THINK]` and
+    tool calls in the template's `[TOOL_CALLS]name[ARGS]{json}` form (several calls follow one another).  A call is a
+    call only for a tool the request declared, as in OutputParser; unknown or malformed text is kept as content."""
+
+    def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
+                 recover: bool = False, declared_only: bool = False, deferred: bool = False,
+                 call_format: str = "mistral", opened: bool = False, compact_think: bool = False,
+                 plain_content: bool = False):
+        self._mode = "content"
+        self._call_name = ""
+        self._call_raw = ""
+        super().__init__(thinking=thinking, tools=tools, stream_tools=stream_tools, recover=False,
+                         declared_only=declared_only, deferred=deferred, call_format="function", opened=False,
+                         plain_content=plain_content)
+        self.call_format = "mistral"
+        self.think_open, self.think_end = MISTRAL_THINK_OPEN, MISTRAL_THINK_END
+        self.opening = False
+        self._mode = "content"
+
+    @property
+    def state(self) -> str:
+        mode = getattr(self, "_mode", "content")
+        return "reasoning" if mode == "reasoning" else "call" if mode in ("name", "json") else "content"
+
+    @state.setter
+    def state(self, value: str) -> None:
+        self._state = value
+        if not hasattr(self, "_mode"):
+            self._mode = "content"
+
+    @property
+    def clean(self) -> bool:
+        return not self.buf
+
+    def feed(self, delta: str) -> list[Event]:
+        if delta:
+            self.buf += delta
+        return self._read(False)
+
+    def finish(self, reason: str | None = None) -> list[Event]:
+        return self._read(True)
+
+    def _call_text(self) -> str:
+        return MISTRAL_TOOL_CALLS + self._call_name + MISTRAL_ARGS + self.buf
+
+    def _finish_call(self, value, raw: str, out: list[Event]) -> None:
+        name = self._call_name.strip()
+        resolved = self.aliases.get(name, name)
+        args = value
+        if isinstance(args, str):
+            try:
+                parsed = json.loads(args)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, dict):
+                args = parsed
+        if not isinstance(args, dict) or not self._callable(resolved):
+            if self.schemas:
+                self.unread += 1
+                if len(self.unread_names) < 5:
+                    self.unread_names.append(name[:80])
+            out.append(Event("content", MISTRAL_TOOL_CALLS + name + MISTRAL_ARGS + raw))
+            return
+        call = ToolCall(resolved, args)
+        if self.stream_tools:
+            started = ToolCall(resolved, {})
+            call.id = started.id
+            out.append(Event("tool_start", call=started))
+            out.append(Event("tool_args", json.dumps(args, ensure_ascii=False), call=call))
+        out.append(Event("tool_call", call=call))
+        self.scall = None
+        self.lead = True
+
+    def _read(self, final: bool) -> list[Event]:
+        out: list[Event] = []
+        while True:
+            s = self.buf
+            if self._mode == "content":
+                if not s:
+                    break
+                hits = [(s.find(t), t) for t in (MISTRAL_THINK_OPEN, MISTRAL_TOOL_CALLS) if s.find(t) >= 0]
+                if not hits:
+                    hold = 0 if final else _mistral_held_tail(s, (MISTRAL_THINK_OPEN, MISTRAL_TOOL_CALLS))
+                    text = s[:len(s) - hold]
+                    if text:
+                        out.append(Event("content", text))
+                    self.buf = s[len(text):]
+                    if final:
+                        if self.buf:
+                            out.append(Event("content", self.buf))
+                            self.buf = ""
+                    break
+                at, tag = min(hits)
+                if at > 0:
+                    out.append(Event("content", s[:at]))
+                self.buf = s[at + len(tag):]
+                if tag == MISTRAL_THINK_OPEN:
+                    self._mode = "reasoning"
+                else:
+                    self._mode, self._call_name = "name", ""
+                    if self.stream_tools:
+                        self.scall = None
+                continue
+            if self._mode == "reasoning":
+                if not s:
+                    if final:
+                        self._mode = "content"
+                    break
+                at = s.find(MISTRAL_THINK_END)
+                if at < 0:
+                    hold = 0 if final else _mistral_held_tail(s, (MISTRAL_THINK_END,))
+                    text = s[:len(s) - hold]
+                    if text:
+                        out.append(Event("reasoning", text))
+                    self.buf = s[len(text):]
+                    if final:
+                        if self.buf:
+                            out.append(Event("reasoning", self.buf))
+                            self.buf = ""
+                        self._mode = "content"
+                    break
+                if at > 0:
+                    out.append(Event("reasoning", s[:at]))
+                self.buf = s[at + len(MISTRAL_THINK_END):]
+                self._mode = "content"
+                continue
+            if self._mode == "name":
+                at = s.find(MISTRAL_ARGS)
+                if at < 0:
+                    if final:
+                        out.append(Event("content", MISTRAL_TOOL_CALLS + s))
+                        self.buf = ""
+                        self._mode = "content"
+                    break
+                self._call_name = s[:at].strip()
+                self.buf = s[at + len(MISTRAL_ARGS):]
+                self._mode = "json"
+                continue
+            if self._mode == "json":
+                if not s:
+                    if final:
+                        out.append(Event("content", self._call_text()))
+                        self.buf = ""
+                        self._mode = "content"
+                    break
+                stripped = s.lstrip()
+                ws = len(s) - len(stripped)
+                if not stripped:
+                    if final:
+                        out.append(Event("content", self._call_text()))
+                        self.buf = ""
+                        self._mode = "content"
+                    break
+                end, fixed, cut = _mistral_json_object(stripped)
+                if end == -3:
+                    # The next call (or thinking block) began before this call's JSON closed: only this call is
+                    # text; what follows is parsed as usual.
+                    out.append(Event("content", MISTRAL_TOOL_CALLS + self._call_name + MISTRAL_ARGS + s[:cut]))
+                    self.buf = s[cut:]
+                    self._mode = "content"
+                    continue
+                if end == -2:
+                    # Not a JSON object, or a closer with no opener: this call is text; keep a following tag so
+                    # later calls in the same reply still run.
+                    tags = (MISTRAL_TOOL_CALLS, MISTRAL_THINK_OPEN, MISTRAL_THINK_END)
+                    hits = [(stripped.find(t), t) for t in tags if stripped.find(t) >= 0]
+                    if hits:
+                        at = min(hits)[0]
+                        out.append(Event("content", MISTRAL_TOOL_CALLS + self._call_name + MISTRAL_ARGS +
+                                         s[:ws + at]))
+                        self.buf = s[ws + at:]
+                    else:
+                        out.append(Event("content", MISTRAL_TOOL_CALLS + self._call_name + MISTRAL_ARGS + s))
+                        self.buf = ""
+                    self._mode = "content"
+                    continue
+                if end == -1:
+                    if final:
+                        out.append(Event("content", MISTRAL_TOOL_CALLS + self._call_name + MISTRAL_ARGS + s))
+                        self.buf = ""
+                        self._mode = "content"
+                    break
+                raw = stripped[:end]
+                args_text = fixed if fixed is not None else raw
+                self.buf = stripped[end:]
+                try:
+                    value = json.loads(args_text)
+                except ValueError:
+                    value = None
+                if not isinstance(value, dict):
+                    out.append(Event("content", MISTRAL_TOOL_CALLS + self._call_name + MISTRAL_ARGS + raw))
+                    self._mode = "content"
+                    continue
+                self._finish_call(value, args_text, out)
+                self._mode = "content"
+                continue
+        self.buf = self.buf if self._mode in ("name", "json", "reasoning") or self.buf else ""
+        return out
+
+
 def parser_for_template(source: str | None):
     """The OutputParser class for a chat template's text, by the tool-call form the template documents (serve/toolformat.py):
-    the JSON form gets JsonOutputParser; the XML form every PolyStrata model ships with, templates without tools, and forms nothing
-    here reads keep OutputParser (the same class as before this existed)."""
+    Mistral 5 Nano's `[TOOL_CALLS]name[ARGS]` form gets MistralOutputParser; the JSON form gets JsonOutputParser; the
+    XML form every PolyStrata model ships with, templates without tools, and forms nothing here reads keep OutputParser
+    (the same class as before this existed)."""
     from serve import toolformat
-    kind = toolformat.tool_format(source or "")
+    src = source or ""
+    if MISTRAL_TOOL_CALLS in src and MISTRAL_ARGS in src:
+        return MistralOutputParser
+    kind = toolformat.tool_format(src)
     return Hy4OutputParser if kind == "hy4" else JsonOutputParser if kind == "json" else OutputParser

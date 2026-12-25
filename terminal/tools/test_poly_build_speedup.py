@@ -920,8 +920,16 @@ class ReleaseScriptsAndSetupTests(unittest.TestCase):
         rocm = Path("/rocm")
         a_def = make_poly_hip_release.parse_args(["out", "--families", "rdna4"])
         self.assertTrue(a_def.minimal_upstream)
-        self.assertEqual(a_def.zip_level, 9)
+        self.assertEqual(a_def.zip_level, 1)
         self.assertFalse(a_def.clean)
+
+        a_rel = make_poly_release.build_arg_parser().parse_args(["out"])
+        self.assertEqual(a_rel.zip_level, 1)
+        self.assertEqual(make_poly_release.validate_zip_level(1), 1)
+        self.assertEqual(make_poly_release.validate_zip_level(9), 9)
+        for bad in (0, 10, -1, True):
+            with self.assertRaises(SystemExit):
+                make_poly_release.validate_zip_level(bad)
 
         defs_fast = make_poly_hip_release.build_family_cmake_defs(
             ["gfx1200", "gfx1201"], rocm,
@@ -1046,7 +1054,7 @@ class ReleaseScriptsAndSetupTests(unittest.TestCase):
                 (bdir / "CMakeCache.txt").write_text("CMAKE_GENERATOR:INTERNAL=Ninja\n", encoding="utf-8")
                 (bdir / "strata-poly.exe").write_bytes(PE_BYTES + b"BUILT")
 
-            def fake_package(fam, archs, exe, rocm_root, rocm_ver, cdir, src, out_dir, *, zip_level=9):
+            def fake_package(fam, archs, exe, rocm_root, rocm_ver, cdir, src, out_dir, *, zip_level=1):
                 pkg_calls.append((fam, exe.read_bytes(), zip_level))
                 return out_dir / f"strata-poly-windows-x64-hip-{fam}-{src}.zip"
 
@@ -1119,7 +1127,8 @@ class StaticCmakeInvariantsTests(unittest.TestCase):
         block_m = re.search(r"if\s*\(\s*STRATA_POLY_MINIMAL_UPSTREAM\s*\)(.*?)set\(_strata_poly_upstream_lib strata_poly_upstream_min\)", self.cmake_text, re.S)
         self.assertIsNotNone(block_m)
         sources = sorted(set(unconditional_sources) | set(re.findall(r"src/[^\s\)\"]+", block_m.group(1))))
-        self.assertGreaterEqual(len(sources), 15)
+        self.assertIn("src/core/device.cu", sources)
+        self.assertGreaterEqual(len(sources), 16)
         for rel in sources:
             self.assertTrue((REPO_ROOT / "engine" / rel).is_file(), f"missing source listed in strata_poly.cmake: {rel}")
 

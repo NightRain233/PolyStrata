@@ -89,7 +89,11 @@ def main() -> int:
     ap.add_argument("--vision-cpu", type=Path, help="strata-vision.exe built for the CPU (tools/vision, STRATA_PORTABLE=ON)")
     ap.add_argument("--vision-hip", type=Path, help="strata-vision-hip.exe built for the same archs (STRATA_VISION_HIP=ON)")
     ap.add_argument("--split-2", type=Path, help="strata-split-2.exe built with STRATA_BUILD_SPLIT=ON (packaged as strata-split-2-amd.exe)")
+    ap.add_argument("--zip-level", type=int, default=1,
+                    help="DEFLATE compression level 1..9 for output zip (default: 1)")
     a = ap.parse_args()
+    if isinstance(a.zip_level, bool) or not (1 <= a.zip_level <= 9):
+        sys.exit(f"--zip-level must be an integer between 1 and 9 (got {a.zip_level!r})")
     archs = [x for x in re.split(r"[;, ]+", a.archs) if x]
     rbin = a.rocm / "bin"
     objdump = a.rocm / "lib" / "llvm" / "bin" / "llvm-objdump.exe"
@@ -208,7 +212,7 @@ def main() -> int:
 
     z = a.out / ASSET
     z.unlink(missing_ok=True)
-    with zipfile.ZipFile(z, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as f:
+    with zipfile.ZipFile(z, "w", zipfile.ZIP_DEFLATED, compresslevel=a.zip_level) as f:
         for p in sorted(stage.rglob("*")):
             if p.is_file():
                 f.write(p, p.relative_to(stage).as_posix())

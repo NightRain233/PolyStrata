@@ -137,7 +137,9 @@ static inline unsigned __funnelshift_l(unsigned lo, unsigned hi, unsigned shift)
     const unsigned long long v = ((unsigned long long) hi << 32) | lo;
     return (unsigned) (((v << (shift & 31)) >> 32) & 0xffffffffu);
 }
+#if !defined(__GLIBC__)
 static inline float rsqrtf(float a) { return 1.0f / __builtin_sqrtf(a); }
+#endif
 // __expf, __logf, __sinf, __cosf and sincosf: glibc declares them (<math.h>), and no host file calls them
 static inline int __float2int_rn(float a) { return (int) __builtin_roundf(a); }
 static inline int __float2int_rz(float a) { return (int) a; }

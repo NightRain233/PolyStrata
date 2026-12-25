@@ -297,6 +297,24 @@ FALLBACK_FAMILIES = {
                                             "download_gb": 79.7, "ram_gb": 66, "arena_gb": 73.0},
                              "Q8_0": {"about": "8-bit throughout: the closest to the model as trained",
                                       "download_gb": 132.6, "ram_gb": 119, "arena_gb": 125.8}}},
+    "nemochonk": {"title": "Mistral 5 Nano (NemoChonk)",
+                  "about": "on the strata-poly engine: Linux, one NVIDIA or AMD card (run on 16 GB), 64K context by "
+                           "default; a 53 GB GGUF, ~57 GB of RAM beside an 8 GB card; reads pictures with a 3.4 GB "
+                           "vision encoder",
+                  "tag": "nemochonk-", "engine": "poly", "vision": True, "experimental": True,
+                  "default_context": 65536,
+                  "models": {"MXFP4_MOE": {
+                      "about": "MXFP4 routed experts (E8M0-scaled 4-bit), Q8_0 dense weights (AtomicChat)",
+                      "download_gb": 53.4, "ram_gb": 57, "arena_gb": 47.9},
+                             "Q4_K_M": {
+                      "about": "Q4_K/Q6_K routed experts, Q4_K/Q6_K dense weights (AtomicChat; larger than MXFP4_MOE)",
+                      "download_gb": 59.1, "ram_gb": 63, "arena_gb": 55.7},
+                             "UD-Q4_K_XL": {
+                      "about": "MXFP4 routed experts, Q8_0 dense weights (Unsloth Dynamic; same memory as MXFP4_MOE)",
+                      "download_gb": 53.4, "ram_gb": 57, "arena_gb": 47.9},
+                             "UD-Q8_K_XL": {
+                      "about": "MXFP4 routed experts, BF16 dense weights (Unsloth Dynamic; larger dense weights)",
+                      "download_gb": 58.0, "ram_gb": 62, "arena_gb": 47.9}}},
 }
 OWN_PATH_ENGINE = (0, 1, 45)   # the first engine that runs Qwen3.6-35B-A3B with pictures and parallel requests (setup.py MIN_ENGINE note)
 MEMORY_TIERS = ((62.0, "qwen", "IQ3_S"), (46.0, "qwen", "IQ3_XXS"), (38.0, "swift", "IQ2_XS"))   # as setup.py's: RAM + VRAM floors of the owner's 64 / 48 / 40 GB tiers
@@ -2709,7 +2727,7 @@ class Tools:
             if own:                                   # Qwen3.6: the largest size that fits the card when 128K does not (#5715, setup's own rule)
                 context = s.setup_module().own_path_context(own, max((g["vram_gb"] for g in usable), default=0.0), model)
             if families[family].get("engine") == "poly":
-                context = 32768                         # the one it was measured with, setup's own default
+                context = int(families[family].get("default_context", 32768))   # setup's own default for the family
         if vision in ("yes", "gpu", "cpu") and md.get("vision", families[family].get("vision")) is False:
             raise ToolError(f"images are not available with {families[family]['title']} {model} yet: use vision=no")
         if vision is None:

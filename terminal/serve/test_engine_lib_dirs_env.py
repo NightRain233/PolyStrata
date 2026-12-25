@@ -50,6 +50,16 @@ class EnginePackageLibDirsEnv(unittest.TestCase):
             env = server.child_env({"exe": "/x/engine-poly/strata-poly", "backend": "cuda", "args": []})
             self.assertNotIn("/x/engine-poly", env.get("PATH" if os.name == "nt" else "LD_LIBRARY_PATH", ""))
 
+    def test_bare_exe_folder_prepends_exe_parent_to_lib_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe = root / "strata"
+            exe.write_bytes(b"")
+            var = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"
+            env = server.child_env({"exe": str(exe), "backend": "cuda", "args": []})
+            parts = env.get(var, "").split(os.pathsep)
+            self.assertEqual(parts[0], str(root))
+
 
 if __name__ == "__main__":
     unittest.main()

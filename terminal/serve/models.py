@@ -21,7 +21,9 @@ import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
+from strata_control import user_args  # noqa: E402
 
 # what an architecture is run by, and what the registry calls it
 BACKENDS = {
@@ -38,6 +40,7 @@ BACKENDS = {
     "laguna": "laguna",
     "inkling2_loop": "inkling2_loop",
     "inkling2": "inkling2_loop",   # Unsloth's top-level files: the same engine (inkling2.cpp)
+    "nemochonk": "nemochonk",      # Mistral 5 Nano (NemoChonk): strata-poly's Nemochonk engine
 }
 # a routed expert's tensors: they stay in the file and are held in VRAM as far as it has room
 EXPERT = re.compile(r"\.ffn_(gate|up|down|gate_up)_exps\.weight$")
@@ -79,10 +82,39 @@ def _gguf(path: Path) -> dict:
         "experts_used": m.get(arch + ".expert_used_count"),
         "mtp": bool(m.get(arch + ".nextn_predict_layers")),
         "dense_bytes": dense, "expert_bytes": experts, "parts": parts,
+        "split_no": m.get("split.no", 0),
         "types": g.by_type(),
     }
     _seen[key] = out
     return out
+
+
+def _companions(path: Path, g: dict, args: list, cwd: Path):
+    """Files the engine needs beside the model. Their presence can change while the first header stays cached."""
+    ple = _arg(args, "--ple-gguf") if g["backend"] == "qwen4exp" else None
+    if ple:
+        yield cwd / ple  # a standalone table, even if its name looks like part of another split
+    extras = [cwd / value for flag, value in zip(args, args[1:]) if flag == "--shard"]
+    if extras:
+        yield from extras
+        return
+
+    m = re.search(r"-([0-9]{5})-of-([0-9]{5})\.gguf$", path.name)
+    if not m:
+        return
+    number, count = map(int, m.groups())
+    if not 1 <= number <= count:
+        return
+    # --native expands any numbered filename. strata-poly's Shards uses the first file's metadata too.
+    last = count
+    if "--model" in args:
+        if number != 1 or g["split_no"] != 0 or g["parts"] != count:
+            return
+        if ple:
+            last -= 1  # only the tail can be absent with --ple-gguf
+    for i in range(1, last + 1):
+        if i != number:
+            yield path.with_name(f"{path.name[:m.start()]}-{i:05d}-of-{count:05d}.gguf")
 
 
 def _params(label) -> tuple[str | None, str | None]:
@@ -117,7 +149,9 @@ def describe(config: Path) -> dict | None:
         return None
     args = [str(a) for a in cfg["args"]]
     cwd = Path(cfg.get("cwd") or ROOT)
-    model = _arg(args, "--model") or _arg(args, "--native")
+    # A hand-set --shard or --ple-gguf overrides the generated paths at startup (server.engine_args).
+    file_args = user_args.merge(args, user_args.capture(cfg)) if cfg.get("user_args") else args
+    model = _arg(file_args, "--model") or _arg(file_args, "--native")
     path = (cwd / model) if model and not Path(model).is_absolute() else Path(model) if model else None
     exe = Path(cfg["exe"]) if Path(cfg["exe"]).is_absolute() else cwd / cfg["exe"]
     ctx = _arg(args, "--max-context") or _arg(args, "--ctx")
@@ -144,6 +178,7 @@ def describe(config: Path) -> dict | None:
         else:
             try:
                 g = _gguf(path)
+                missing = next((p for p in _companions(path, g, file_args, cwd) if not p.is_file()), None)
             except (OSError, ValueError, KeyError) as err:
                 e["status"], e["problem"] = "unavailable", f"the model file cannot be read ({err})"
             else:
@@ -160,6 +195,8 @@ def describe(config: Path) -> dict | None:
                                     "all": round((g["dense_bytes"] + g["expert_bytes"]) / 1e9 + 1.0, 1)}
                 if not g["runnable"]:
                     e["status"], e["problem"] = "unavailable", f"no engine here runs a '{g['backend']}' model"
+                elif missing is not None and e["status"] == "available":
+                    e["status"], e["problem"] = "unavailable", f"the model shard is missing ({missing})"
     # the name setup gave it, else the file's own (a file's can be a converter's leftover), else the id
     e["display_name"] = cfg.get("display_name") or e["display_name"] or e["id"]
     return e

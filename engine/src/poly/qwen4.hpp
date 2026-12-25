@@ -418,6 +418,10 @@ protected:
     int tail_key(int il, int n) const override;
     bool step_wkey_uses_max_room(int R) const override;
     int step_wkey_gdn_mode_key() const override;
+    bool step_indirect_meta_eligible(int R, bool is_multi_or_ro_tree) const noexcept override;
+    bool prepare_step_indirect_meta(const Row* rows, int R) override;
+    void clear_step_indirect_meta() noexcept override;
+    bool scatter_step_draft_h_indirect(const float* src, int r0, int m) override;
     bool batch_heads() const override { return true; }
     bool rows_snaps() const override { return true; }
     int64_t turn(int64_t row) const override;
@@ -1375,6 +1379,14 @@ private:
     size_t drop_draft_graphs() noexcept;
     template <class F>
     bool run_draft_graph(const DraftGraphKey& key, F&& work);
+    bool step_multi_seg_max_room_ok(int R) const noexcept;
+#if !defined(STRATA_USE_HIP)
+    Q4StepIndirectMeta* d_step_indirect_meta_ = nullptr;
+    Q4StepIndirectMeta* h_step_meta_ = nullptr;
+    const QsaSegRowMap* d_active_row_map_ = nullptr;
+    bool step_indirect_meta_active_ = false;
+    int step_indirect_meta_rows_ = 0;
+#endif
 #endif
 #endif
     bool ro_verify_en_ = true;

@@ -2115,6 +2115,49 @@ int main(int argc, char** argv) {
             (void) cudaFree(d_mix_ref); (void) cudaFree(d_mix_got); (void) cudaFree(d_mxq_ref); (void) cudaFree(d_mxq_got);
         }
 
+        // #1069 regression: q4_gr_fast_active() must default to true on AMD HIP when STRATA_POLY_GR_FAST is unset,
+        // and honor explicit override toggles (0 -> false, 1 -> true, -1 -> default).
+        {
+            struct ResetGrFast {
+                ~ResetGrFast() { q4_gr_fast_override(-1); }
+            } reset_gr_fast;
+            q4_gr_fast_override(-1);
+            const char* env_gr_fast = std::getenv("STRATA_POLY_GR_FAST");
+            const bool env_unset = (env_gr_fast == nullptr || env_gr_fast[0] == '\0');
+            if (env_unset && !q4_gr_fast_enabled())
+                fail("q4_gr_fast_enabled() defaulted to false on HIP (#1069)");
+            q4_gr_fast_override(0);
+            if (q4_gr_fast_enabled())
+                fail("q4_gr_fast_enabled() ignored override=0 (#1069)");
+            q4_gr_fast_override(1);
+            if (!q4_gr_fast_enabled())
+                fail("q4_gr_fast_enabled() ignored override=1 (#1069)");
+            q4_gr_fast_override(-1);
+            if (env_unset && !q4_gr_fast_enabled())
+                fail("q4_gr_fast_enabled() did not restore true default on HIP (#1069)");
+            std::printf("PASS q4_gr_fast_enabled HIP default=true & override toggles (#1069)\n");
+        }
+
+        // #1042 regression: Q6_K (type 14) fused GR-up kernel only instantiates up to MAX_T=8 on HIP;
+        // rows > 8 (9..31) must return false cleanly so the caller takes the general path instead of writing OOB.
+        {
+            const int n_embd = 2048, hc = 4, hc_lr = 256, max_rows = 31;
+            size_t rb = 0;
+            uint8_t* d_wup6 = d_up(make_quant_mat(14, hc * n_embd, hc_lr, rng, rb));
+            void* d_loxq = d_alloc<uint8_t>((size_t) max_rows * strata::kernels::native_q8_1_bytes(hc_lr));
+            float* d_xn = d_alloc<float>((size_t) max_rows * hc * n_embd);
+            float* d_mix = d_alloc<float>((size_t) max_rows * n_embd);
+            uint8_t* d_mxq = d_alloc<uint8_t>((size_t) max_rows * strata::kernels::native_q8_1_bytes(n_embd));
+            for (int rows : {9, 12, 16, 31}) {
+                if (q4_gr_up_gate_mean_quant(14, d_wup6, d_loxq, nullptr, d_xn, d_mix, d_mxq, nullptr,
+                                             n_embd, hc, hc_lr, rows, st))
+                    fail("q4_gr_up_gate_mean_quant Q6_K accepted rows > 8 on HIP (#1042)");
+                std::printf("PASS q4_gr_up_q6k rows=%d (>8) refused cleanly (#1042)\n", rows);
+            }
+            (void) cudaFree(d_wup6); (void) cudaFree(d_loxq); (void) cudaFree(d_xn);
+            (void) cudaFree(d_mix); (void) cudaFree(d_mxq);
+        }
+
         // Microbench hip_q8_mmvq_many_ahead vs native_mmvq_many at Qwen4 GDN QKVZ+BA shape (opt-in via --bench)
         if (run_bench && hip_q8_gemv_enabled()) {
             const int K = 2048, o0 = 6144, o1 = 4096, o2 = 64;

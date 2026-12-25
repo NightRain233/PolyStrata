@@ -336,6 +336,154 @@ def popen(args, role: str = "engine", **kw) -> subprocess.Popen:
     return child
 
 
+# ------------------------------------------------------------------------------------------- inherited children
+
+_inherited_pids: set[int] = set()
+_inherited_handler = None
+_inherited_scanned = False
+
+
+def _parse_proc_stat_ppid(stat_text: str) -> int | None:
+    """Return the parent PID from a Linux `/proc/<pid>/stat` line (handles spaces and `)` inside comm)."""
+    rparen = stat_text.rfind(")")
+    if rparen < 0:
+        return None
+    rest = stat_text[rparen + 1:].split()
+    if len(rest) < 2:
+        return None
+    try:
+        return int(rest[1])
+    except ValueError:
+        return None
+
+
+def _tracked_pids() -> set[int]:
+    """PIDs owned by lifeline or Python's subprocess module; never reaped by the inherited-child sweep."""
+    pids: set[int] = set()
+    with _children_lock:
+        for child in _children:
+            pid = getattr(child, "pid", None)
+            if pid is not None:
+                pids.add(pid)
+    with _watchers_lock:
+        for pid, watcher in _watchers.items():
+            pids.add(pid)
+            wpid = getattr(watcher, "pid", None)
+            if wpid is not None:
+                pids.add(wpid)
+    active = getattr(subprocess, "_active", None)
+    if active:
+        for proc in list(active):
+            pid = getattr(proc, "pid", None)
+            if pid is not None:
+                pids.add(pid)
+    return pids
+
+
+def _inherited_children_pids(parent_pid: int | None = None, *, proc_root: str = "/proc",
+                             exclude: set[int] | None = None) -> set[int]:
+    """Find untracked direct child PIDs inherited across `exec` (for example a start wrapper's background job)."""
+    me = os.getpid() if parent_pid is None else parent_pid
+    skip = _tracked_pids() if exclude is None else exclude
+    try:
+        entries = os.listdir(proc_root)
+    except OSError:
+        return set()
+    found: set[int] = set()
+    for name in entries:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid == me or pid in skip:
+            continue
+        try:
+            with open(os.path.join(proc_root, name, "stat"), "r", encoding="utf-8", errors="replace") as fh:
+                ppid = _parse_proc_stat_ppid(fh.read())
+        except OSError:
+            continue
+        if ppid == me:
+            found.add(pid)
+    return found
+
+
+def _reap_inherited(pids: set[int] | None = None, *, waitpid=None) -> list[int]:
+    """Non-blocking reap of inherited foreign child PIDs only; never touches tracked subprocess children."""
+    wp = waitpid if waitpid is not None else getattr(os, "waitpid", None)
+    if wp is None:
+        return []
+    wnohang = getattr(os, "WNOHANG", 0)
+    reaped: list[int] = []
+    target = _inherited_pids if pids is None else pids
+    for pid in list(target):
+        try:
+            got_pid, _ = wp(pid, wnohang)
+        except ChildProcessError:
+            target.discard(pid)
+            continue
+        except OSError:
+            continue
+        if got_pid == pid:
+            target.discard(pid)
+            reaped.append(pid)
+    return reaped
+
+
+def install_inherited_reaper(*, proc_root: str = "/proc") -> set[int]:
+    """Reap any background children a start wrapper left behind across `exec` (#1008).
+
+    Scans `/proc` once at server startup (before the server spawns any `subprocess.Popen` children) and only
+    ever reaps those pre-existing untracked PIDs. Subsequent calls are no-ops so live `subprocess.Popen`
+    children spawned later are never touched. Must be called from the main thread.
+    """
+    global _inherited_handler, _inherited_scanned
+    sigchld = getattr(signal, "SIGCHLD", None)
+    if not LINUX or sigchld is None or not hasattr(os, "waitpid"):
+        return set()
+    if _inherited_scanned:
+        return set()
+    _inherited_scanned = True
+    found = _inherited_children_pids(proc_root=proc_root)
+    if not found:
+        return set()
+    _inherited_pids.update(found)
+    _reap_inherited()
+    if not _inherited_pids:
+        return found
+    try:
+        prev = signal.getsignal(sigchld)
+        # If our reaper is already installed, nothing more to wrap; if SIGCHLD is ignored (kernel auto-reaps)
+        # or owned by an unknown C handler (prev is None), leave the handler untouched.
+        if prev is _inherited_handler or prev == signal.SIG_IGN or prev is None:
+            return found
+
+        def on_sigchld(signum, frame):
+            global _inherited_handler
+            _reap_inherited()
+            if not _inherited_pids:
+                if signal.getsignal(sigchld) is on_sigchld:
+                    try:
+                        signal.signal(sigchld, prev)
+                    except (ValueError, OSError, TypeError):
+                        pass
+                if _inherited_handler is on_sigchld:
+                    _inherited_handler = None
+            if callable(prev):
+                prev(signum, frame)
+
+        _inherited_handler = on_sigchld
+        signal.signal(sigchld, on_sigchld)
+        # Re-check once after installing the handler in case a child exited between the initial sweep and signal().
+        _reap_inherited()
+        if not _inherited_pids:
+            if signal.getsignal(sigchld) is on_sigchld:
+                signal.signal(sigchld, prev)
+            if _inherited_handler is on_sigchld:
+                _inherited_handler = None
+    except (ValueError, OSError, TypeError):                # not the main thread or unreplaceable handler
+        pass
+    return found
+
+
 # ------------------------------------------------------------------------------------------- stop signals
 
 _console_handler = None            # the ctypes callback must stay referenced for the life of the process
@@ -347,6 +495,7 @@ def install_stop_handlers(request_stop, finished: threading.Event | None = None)
     * POSIX: SIGTERM (docker stop, systemd, `kill`), SIGHUP (the terminal closed, the ssh connection dropped; not when it
       was ignored at start, which is what `nohup` does on purpose).
       SIGINT keeps Python's own handler (Ctrl+C, and a second Ctrl+C to stop waiting).
+      Also reaps any untracked background children inherited across `exec` from a start wrapper (#1008).
     * Windows: SIGBREAK, and the console's close, logoff and shutdown events. Those arrive on a thread of their own and
       the system ends the process a few seconds after the handler returns, so the handler waits for `finished` (up to
       4.5 s) and then returns; whatever is still running is ended by the job object.
@@ -367,6 +516,7 @@ def install_stop_handlers(request_stop, finished: threading.Event | None = None)
         except (ValueError, OSError):                       # not the main thread
             pass
     if os.name != "nt":
+        install_inherited_reaper()
         return
     import ctypes
     from ctypes import wintypes

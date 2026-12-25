@@ -188,12 +188,11 @@ inline const uint8_t* no_hoist_ptr(const uint8_t* p) noexcept {
 }
 
 inline float hsum8(__m256 v) noexcept {
-    const __m128 lo = _mm256_castps256_ps128(v);
-    const __m128 hi = _mm256_extractf128_ps(v, 1);
-    __m128 s = _mm_add_ps(lo, hi);
-    s = _mm_hadd_ps(s, s);
-    s = _mm_hadd_ps(s, s);
-    return _mm_cvtss_f32(s);
+    // Match cpu_iq_avx2_8row.inc / quant hsum_float_8() reduction order for bit-exact parity.
+    __m128 s = _mm256_extractf128_ps(v, 1);
+    s = _mm_add_ps(s, _mm256_castps256_ps128(v));
+    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    return _mm_cvtss_f32(_mm_add_ss(s, _mm_movehdup_ps(s)));
 }
 
 inline __m256i sum512_to_256(__m512i v) noexcept {
@@ -348,13 +347,13 @@ STRATA_IQ8_NOINLINE void row_dot_iq3xxs(const uint8_t* row, int nblocks, const b
                 acci[t] = _mm512_dpwssd_epi32(acci[t], _mm512_maddubs_epi16(g[p], ys), sc);
             }
         }
-        const float dx = h2f(u16_le(blk)) * 0.25f;
+        const float dx = h2f(u16_le(blk));
         for (int t = 0; t < NT; ++t) {
             accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), _mm256_cvtepi32_ps(sum512_to_256(acci[t])),
                                       accf[t]);
         }
     }
-    for (int t = 0; t < NT; ++t) res[t] = hsum8(accf[t]);
+    for (int t = 0; t < NT; ++t) res[t] = 0.25f * hsum8(accf[t]);
 }
 
 // ---- IQ4_XS (23, 136 B): 512-bit ZMM nibble LUT + bit3 sign mask + VPDPWSSD ----
@@ -441,13 +440,13 @@ STRATA_IQ8_NOINLINE void row_dot_iq2xxs(const uint8_t* row, int nblocks, const b
                 acci[t] = _mm512_dpwssd_epi32(acci[t], _mm512_maddubs_epi16(g, ys), sc);
             }
         }
-        const float dx = h2f(u16_le(blk)) * 0.125f;
+        const float dx = h2f(u16_le(blk));
         for (int t = 0; t < NT; ++t) {
             accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), _mm256_cvtepi32_ps(sum512_to_256(acci[t])),
                                       accf[t]);
         }
     }
-    for (int t = 0; t < NT; ++t) res[t] = hsum8(accf[t]);
+    for (int t = 0; t < NT; ++t) res[t] = 0.125f * hsum8(accf[t]);
 }
 
 // ---- IQ2_XS (17, 74 B): 512-bit ZMM grid decode + 8-bit even-sign mask + VPDPWSSD ----
@@ -493,13 +492,13 @@ STRATA_IQ8_NOINLINE void row_dot_iq2xs(const uint8_t* row, int nblocks, const bl
                 acci[t] = _mm512_dpwssd_epi32(acci[t], _mm512_maddubs_epi16(g, ys), sc);
             }
         }
-        const float dx = h2f(u16_le(blk)) * 0.125f;
+        const float dx = h2f(u16_le(blk));
         for (int t = 0; t < NT; ++t) {
             accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), _mm256_cvtepi32_ps(sum512_to_256(acci[t])),
                                       accf[t]);
         }
     }
-    for (int t = 0; t < NT; ++t) res[t] = hsum8(accf[t]);
+    for (int t = 0; t < NT; ++t) res[t] = 0.125f * hsum8(accf[t]);
 }
 
 // ---- IQ2_S (22, 82 B): 512-bit ZMM grid decode + raw 64-bit sign mask + VPDPWSSD ----
@@ -537,13 +536,13 @@ STRATA_IQ8_NOINLINE void row_dot_iq2s(const uint8_t* row, int nblocks, const blo
                 acci[t] = _mm512_dpwssd_epi32(acci[t], _mm512_maddubs_epi16(g, ys), sc);
             }
         }
-        const float dx = h2f(u16_le(blk)) * 0.125f;
+        const float dx = h2f(u16_le(blk));
         for (int t = 0; t < NT; ++t) {
             accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), _mm256_cvtepi32_ps(sum512_to_256(acci[t])),
                                       accf[t]);
         }
     }
-    for (int t = 0; t < NT; ++t) res[t] = hsum8(accf[t]);
+    for (int t = 0; t < NT; ++t) res[t] = 0.125f * hsum8(accf[t]);
 }
 
 // ---- Q3_K (11, 110 B): 512-bit ZMM decode + VPDPWSSD ----

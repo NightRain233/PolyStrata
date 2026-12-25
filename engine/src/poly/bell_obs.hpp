@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 
 namespace strata::poly {
@@ -16,16 +17,81 @@ constexpr unsigned kBellEventQueryStride = 64u;
 constexpr unsigned kBellWatchdogStride = 4096u;
 constexpr unsigned kBellPostRingSpin = 1u;
 
+// Opt-in adaptive exponential backoff thresholds and strides (STRATA_POLY_BELL_SPIN_BACKOFF=1).
+// Preserves the fine 64-spin stride through spin 256 so fast all-GPU steps keep sub-microsecond
+// completion latency, then widens to 256 through spin 4096 and caps at 1024 beyond 4096.
+constexpr unsigned kBellBackoffMidThreshold = 256u;
+constexpr unsigned kBellBackoffMidStride = 256u;
+constexpr unsigned kBellBackoffMaxThreshold = 4096u;
+constexpr unsigned kBellBackoffMaxStride = 1024u;
+
 static_assert(kBellEventQueryStride > 0u && (kBellEventQueryStride & (kBellEventQueryStride - 1u)) == 0u,
               "kBellEventQueryStride must be a power of two");
 static_assert(kBellWatchdogStride > 0u && (kBellWatchdogStride & (kBellWatchdogStride - 1u)) == 0u,
               "kBellWatchdogStride must be a power of two");
 static_assert((kBellWatchdogStride & (kBellEventQueryStride - 1u)) == 0u,
               "kBellWatchdogStride must be a multiple of kBellEventQueryStride");
+static_assert(kBellBackoffMidStride > 0u && (kBellBackoffMidStride & (kBellBackoffMidStride - 1u)) == 0u,
+              "kBellBackoffMidStride must be a power of two");
+static_assert(kBellBackoffMaxStride > 0u && (kBellBackoffMaxStride & (kBellBackoffMaxStride - 1u)) == 0u,
+              "kBellBackoffMaxStride must be a power of two");
+static_assert(kBellBackoffMidStride >= kBellEventQueryStride && kBellBackoffMaxStride >= kBellBackoffMidStride,
+              "backoff strides must be monotonically non-decreasing");
+static_assert(kBellBackoffMidThreshold < kBellBackoffMaxThreshold,
+              "kBellBackoffMidThreshold must be less than kBellBackoffMaxThreshold");
+static_assert((kBellWatchdogStride & (kBellBackoffMaxStride - 1u)) == 0u,
+              "kBellWatchdogStride must be a multiple of kBellBackoffMaxStride");
 
 /// True on idle spins where Engine::bell_serve() should call cudaEventQuery().
 constexpr bool bell_query_due(unsigned spins) noexcept {
     return (spins & (kBellEventQueryStride - 1u)) == 0u;
+}
+
+/// Adaptive exponential backoff variant of bell_query_due() (opt-in via STRATA_POLY_BELL_SPIN_BACKOFF=1).
+/// Keeps stride 64 through spin 256 (including immediate spin 0), widens to stride 256 through spin 4096,
+/// and caps at stride 1024 beyond 4096.
+constexpr bool bell_query_due_backoff(unsigned spins) noexcept {
+    if (spins <= kBellBackoffMidThreshold) {
+        return (spins & (kBellEventQueryStride - 1u)) == 0u;
+    }
+    if (spins <= kBellBackoffMaxThreshold) {
+        return (spins & (kBellBackoffMidStride - 1u)) == 0u;
+    }
+    return (spins & (kBellBackoffMaxStride - 1u)) == 0u;
+}
+
+namespace detail {
+
+constexpr bool bell_ascii_ieq(const char* a, const char* b) noexcept {
+    if (!a || !b) return false;
+    while (*a && *b) {
+        const char ca = (*a >= 'A' && *a <= 'Z') ? static_cast<char>(*a - 'A' + 'a') : *a;
+        const char cb = (*b >= 'A' && *b <= 'Z') ? static_cast<char>(*b - 'A' + 'a') : *b;
+        if (ca != cb) return false;
+        ++a;
+        ++b;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+}  // namespace detail
+
+/// Parses STRATA_POLY_BELL_SPIN_BACKOFF: accepts "1", "true", "yes", "on" (ASCII case-insensitive); default false.
+constexpr bool parse_bell_spin_backoff_env(const char* raw) noexcept {
+    if (!raw || !*raw) return false;
+    return detail::bell_ascii_ieq(raw, "1") ||
+           detail::bell_ascii_ieq(raw, "true") ||
+           detail::bell_ascii_ieq(raw, "yes") ||
+           detail::bell_ascii_ieq(raw, "on");
+}
+
+/// Process-cached opt-in flag reading STRATA_POLY_BELL_SPIN_BACKOFF (default OFF).
+inline bool bell_spin_backoff_enabled() noexcept {
+    static const bool enabled = []() noexcept {
+        const char* v = std::getenv("STRATA_POLY_BELL_SPIN_BACKOFF");
+        return v != nullptr && parse_bell_spin_backoff_env(v);
+    }();
+    return enabled;
 }
 
 /// True on idle spins where Engine::bell_serve() should check the 60-second watchdog.

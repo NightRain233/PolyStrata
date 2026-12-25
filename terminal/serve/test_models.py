@@ -129,6 +129,72 @@ class Registry(unittest.TestCase):
         self.assertIn("missing", by["gone"]["problem"])
         self.assertEqual(Path(by["gone"]["config"]), cfg)
 
+    def test_missing_shard_is_checked_on_each_scan(self):
+        install(self.root, "split", "qwen35moe", "model-00001-of-00002.gguf", split__no=0, split__count=2)
+        second = self.root / "model-00002-of-00002.gguf"
+
+        def scan():
+            return registry.find(registry.discover(self.root), "split")
+
+        entry = scan()
+        self.assertEqual(entry["status"], "unavailable")
+        self.assertIn("missing", entry["problem"])
+        self.assertIn(second.name, entry["problem"])
+        gguf(second, split__no=1, split__count=2)
+        entry = scan()
+        self.assertEqual((entry["status"], entry["problem"]), ("available", None))
+        second.unlink()
+        self.assertEqual(scan()["status"], "unavailable")
+
+    def test_named_shards_replace_the_numbered_files(self):
+        cfg = install(self.root, "named", "gemma4", "model-00001-of-00003.gguf", split__no=0, split__count=3)
+        data = json.loads(cfg.read_text())
+        data["args"] += ["--shard", "middle.gguf", "--shard", "last.gguf"]
+        cfg.write_text(json.dumps(data))
+        gguf(self.root / "middle.gguf")
+        entry = registry.describe(cfg)
+        self.assertEqual(entry["status"], "unavailable")
+        self.assertIn("last.gguf", entry["problem"])
+        gguf(self.root / "last.gguf")
+        self.assertEqual(registry.describe(cfg)["status"], "available")
+
+    def test_standalone_ple_can_replace_only_the_last_qwen4_shard(self):
+        cfg = install(self.root, "qwen4", "qwen4exp", "qwen-00001-of-00003.gguf", split__no=0, split__count=3)
+        table = gguf(self.root / "shared-00002-of-00002.gguf", split__no=1, split__count=2)
+        data = json.loads(cfg.read_text())
+        data["args"] += ["--ple-gguf", table.name]
+        cfg.write_text(json.dumps(data))
+        middle = self.root / "qwen-00002-of-00003.gguf"
+        entry = registry.describe(cfg)
+        self.assertEqual(entry["status"], "unavailable")
+        self.assertIn(middle.name, entry["problem"])
+        gguf(middle, split__no=1, split__count=3)
+        self.assertEqual(registry.describe(cfg)["status"], "available")
+        table.unlink()
+        entry = registry.describe(cfg)
+        self.assertEqual(entry["status"], "unavailable")
+        self.assertIn(table.name, entry["problem"])
+
+    def test_qwen4_table_named_in_user_args(self):
+        cfg = install(self.root, "qwen4", "qwen4exp", "qwen-00001-of-00002.gguf", split__no=0, split__count=2)
+        table = gguf(self.root / "table.gguf", split__no=1, split__count=2)
+        data = json.loads(cfg.read_text())
+        for flag in ("--ple-gguf", "--shard"):
+            with self.subTest(flag=flag):
+                data["user_args"] = [flag, str(table)]
+                cfg.write_text(json.dumps(data))
+                self.assertEqual(registry.describe(cfg)["status"], "available")
+
+    def test_only_native_finds_shards_by_filename_alone(self):
+        cfg = install(self.root, "single", "qwen4exp", "model-00001-of-00002.gguf")
+        self.assertEqual(registry.describe(cfg)["status"], "available")
+        data = json.loads(cfg.read_text())
+        data["args"][0] = "--native"
+        cfg.write_text(json.dumps(data))
+        entry = registry.describe(cfg)
+        self.assertEqual(entry["status"], "unavailable")
+        self.assertIn("model-00002-of-00002.gguf", entry["problem"])
+
     def test_models_json_adds_and_corrects(self):
         (self.root / "models.json").write_text(json.dumps({"gemma": {"display_name": "Gemma 4", "status": "x"}}))
         g = registry.find(registry.discover(self.root), "gemma")

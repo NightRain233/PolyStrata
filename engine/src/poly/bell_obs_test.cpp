@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
 
 namespace {
@@ -44,6 +45,54 @@ static_assert(!strata::poly::bell_watchdog_due(1u));
 static_assert(!strata::poly::bell_watchdog_due(64u));
 static_assert(strata::poly::bell_watchdog_due(4096u));
 
+static_assert(strata::poly::kBellBackoffMidThreshold == 256u);
+static_assert(strata::poly::kBellBackoffMidStride == 256u);
+static_assert(strata::poly::kBellBackoffMaxThreshold == 4096u);
+static_assert(strata::poly::kBellBackoffMaxStride == 1024u);
+static_assert(strata::poly::bell_query_due_backoff(0u));
+static_assert(!strata::poly::bell_query_due_backoff(1u));
+static_assert(!strata::poly::bell_query_due_backoff(63u));
+static_assert(strata::poly::bell_query_due_backoff(64u));
+static_assert(strata::poly::bell_query_due_backoff(128u));
+static_assert(strata::poly::bell_query_due_backoff(192u));
+static_assert(strata::poly::bell_query_due_backoff(256u));
+static_assert(!strata::poly::bell_query_due_backoff(257u));
+static_assert(!strata::poly::bell_query_due_backoff(320u));
+static_assert(!strata::poly::bell_query_due_backoff(511u));
+static_assert(strata::poly::bell_query_due_backoff(512u));
+static_assert(strata::poly::bell_query_due_backoff(768u));
+static_assert(strata::poly::bell_query_due_backoff(4096u));
+static_assert(!strata::poly::bell_query_due_backoff(4097u));
+static_assert(!strata::poly::bell_query_due_backoff(4352u));
+static_assert(!strata::poly::bell_query_due_backoff(5119u));
+static_assert(strata::poly::bell_query_due_backoff(5120u));
+static_assert(strata::poly::bell_query_due_backoff(6144u));
+static_assert(!strata::poly::bell_query_due_backoff(std::numeric_limits<unsigned>::max()));
+static_assert(strata::poly::bell_query_due_backoff(std::numeric_limits<unsigned>::max() + 1u));
+
+static_assert(!strata::poly::parse_bell_spin_backoff_env(nullptr));
+static_assert(!strata::poly::parse_bell_spin_backoff_env(""));
+static_assert(!strata::poly::parse_bell_spin_backoff_env("0"));
+static_assert(!strata::poly::parse_bell_spin_backoff_env("false"));
+static_assert(!strata::poly::parse_bell_spin_backoff_env("off"));
+static_assert(!strata::poly::parse_bell_spin_backoff_env("no"));
+static_assert(strata::poly::parse_bell_spin_backoff_env("1"));
+static_assert(strata::poly::parse_bell_spin_backoff_env("true"));
+static_assert(strata::poly::parse_bell_spin_backoff_env("TRUE"));
+static_assert(strata::poly::parse_bell_spin_backoff_env("yes"));
+static_assert(strata::poly::parse_bell_spin_backoff_env("YES"));
+static_assert(strata::poly::parse_bell_spin_backoff_env("on"));
+static_assert(strata::poly::parse_bell_spin_backoff_env("ON"));
+
+void set_test_env(const char* name, const char* val) {
+#ifdef _WIN32
+    _putenv_s(name, val ? val : "");
+#else
+    if (val) setenv(name, val, 1);
+    else unsetenv(name);
+#endif
+}
+
 void test_bell_query_stride() {
     using strata::poly::bell_query_due;
     using strata::poly::bell_watchdog_due;
@@ -75,6 +124,89 @@ void test_bell_query_stride() {
     // Unsigned 32-bit wraparound preserves stride cleanly.
     CHECK(!bell_query_due(std::numeric_limits<unsigned>::max()));
     CHECK(bell_query_due(std::numeric_limits<unsigned>::max() + 1u));
+}
+
+void test_bell_query_backoff_and_env() {
+    using strata::poly::bell_query_due;
+    using strata::poly::bell_query_due_backoff;
+    using strata::poly::bell_spin_backoff_enabled;
+    using strata::poly::bell_watchdog_due;
+    using strata::poly::kBellBackoffMaxStride;
+    using strata::poly::kBellBackoffMaxThreshold;
+    using strata::poly::kBellBackoffMidStride;
+    using strata::poly::kBellBackoffMidThreshold;
+    using strata::poly::kBellEventQueryStride;
+    using strata::poly::kBellPostRingSpin;
+    using strata::poly::kBellWatchdogStride;
+    using strata::poly::parse_bell_spin_backoff_env;
+
+    // Band 1: spins <= 256 -> immediate spin 0 plus fine stride 64 (64, 128, 192, 256).
+    CHECK(bell_query_due_backoff(0u));
+    CHECK(!bell_query_due_backoff(kBellPostRingSpin));
+    for (unsigned s = 1u; s <= kBellBackoffMidThreshold; ++s) {
+        const bool expected = (s % kBellEventQueryStride) == 0u;
+        CHECK(bell_query_due_backoff(s) == expected);
+    }
+
+    // Band 2: 256 < spins <= 4096 -> stride 256 (257..511 false; 512, 768, ..., 4096 true).
+    for (unsigned s = kBellBackoffMidThreshold + 1u; s <= kBellBackoffMaxThreshold; ++s) {
+        const bool expected = (s % kBellBackoffMidStride) == 0u;
+        CHECK(bell_query_due_backoff(s) == expected);
+    }
+
+    // Band 3: spins > 4096 -> stride 1024 (4097..5119 false; 5120, 6144, ... true).
+    for (unsigned s = kBellBackoffMaxThreshold + 1u; s < 65536u; ++s) {
+        const bool expected = (s % kBellBackoffMaxStride) == 0u;
+        CHECK(bell_query_due_backoff(s) == expected);
+    }
+
+    // Query-count reduction across [0, 65535] (65,536 idle spins) vs fixed stride 64:
+    //   fixed:   65536 / 64 = 1024 queries
+    //   backoff: 1 (spin 0) + 4 (64..256) + 15 (512..4096) + 59 (5120..64512) = 79 queries (~12.96x fewer)
+    // Including spin 65536 adds +1 (60 in the >4096 band, 80 total vs 1025 fixed).
+    unsigned fixed_count = 0u;
+    unsigned backoff_count = 0u;
+    for (unsigned s = 0u; s < 65536u; ++s) {
+        if (bell_query_due(s)) ++fixed_count;
+        if (bell_query_due_backoff(s)) ++backoff_count;
+        if (bell_watchdog_due(s)) {
+            CHECK(bell_query_due_backoff(s));
+        }
+    }
+    CHECK(fixed_count == 1024u);
+    CHECK(backoff_count == 1u + 4u + 15u + 59u);
+    CHECK(backoff_count == 79u);
+    CHECK(bell_query_due_backoff(65536u));
+    CHECK(bell_watchdog_due(kBellWatchdogStride));
+    CHECK(bell_query_due_backoff(kBellWatchdogStride));
+
+    // Unsigned wrap-around safety.
+    CHECK(!bell_query_due_backoff(std::numeric_limits<unsigned>::max()));
+    CHECK(bell_query_due_backoff(std::numeric_limits<unsigned>::max() + 1u));
+
+    // Strict ASCII case-insensitive env parser: truthy values.
+    const char* truthy[] = {"1", "true", "TRUE", "True", "tRuE", "yes", "YES", "Yes", "yEs", "on", "ON", "On", "oN"};
+    for (const char* s : truthy) {
+        CHECK(parse_bell_spin_backoff_env(s));
+    }
+
+    // Strict ASCII case-insensitive env parser: default-OFF / falsy / invalid values.
+    const char* falsy[] = {
+        nullptr, "", "0", "false", "FALSE", "False", "off", "OFF", "Off", "no", "NO",
+        "2", "-1", "01", "10", " 1", "1 ", "\t1", "1\n", " true", "true ",
+        "true1", "on1", "yes!", "enable", "enabled", "y", "t"
+    };
+    for (const char* s : falsy) {
+        CHECK(!parse_bell_spin_backoff_env(s));
+    }
+
+    // Process-cached env getter matches initial environment and ignores subsequent mutations.
+    constexpr const char* kEnvVar = "STRATA_POLY_BELL_SPIN_BACKOFF";
+    const bool expected_env = parse_bell_spin_backoff_env(std::getenv(kEnvVar));
+    const bool first = bell_spin_backoff_enabled();
+    CHECK(first == expected_env);
+    set_test_env(kEnvVar, expected_env ? "0" : "1");
+    CHECK(bell_spin_backoff_enabled() == first);
 }
 
 void test_decode_stats_normal_and_prefill_dilution_immunity() {
@@ -316,6 +448,7 @@ void test_decode_stats_non_finite_doubles() {
 
 int main() {
     test_bell_query_stride();
+    test_bell_query_backoff_and_env();
     test_decode_stats_normal_and_prefill_dilution_immunity();
     test_decode_stats_speculative_steps_denominator();
     test_decode_stats_zero_and_one_produced();

@@ -1606,6 +1606,7 @@ void Inkling2::guess_block(int32_t token) {
         if (!g) {
             cudaGraph_t graph = nullptr;
             hip_xn_f16_rows_ = 0;
+            quiesce_swaps_for_capture();
             ck(cudaStreamBeginCapture(cs(st_), cudaStreamCaptureModeThreadLocal), "cudaStreamBeginCapture");
             try {
                 ds_block(nb);
@@ -1648,6 +1649,7 @@ bool Inkling2::fuse_draft_after_window(const int32_t* w, int t) {
         if (!g) {
             cudaGraph_t graph = nullptr;
             hip_xn_f16_rows_ = 0;
+            quiesce_swaps_for_capture();
             ck(cudaStreamBeginCapture(cs(st_), cudaStreamCaptureModeThreadLocal), "cudaStreamBeginCapture");
             try {
                 ds_block(nb, true);

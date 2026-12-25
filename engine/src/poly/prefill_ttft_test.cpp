@@ -43,6 +43,7 @@ public:
         cached_ = 2;
         layers_.resize(1);
         layers_[0].moe = true;
+        layers_[0].moe_cache = true;
         layers_[0].slot.assign(8, nullptr);
         dummy_vram_.assign(2, 1);
         layers_[0].slot[0] = &dummy_vram_[0];
@@ -276,6 +277,7 @@ public:
             const int trades[nl] = {0, 0, 1, 1, 2, -1};
             for (size_t il = 0; il < nl; ++il) {
                 layers_[il].moe = (il != 5);
+                layers_[il].moe_cache = (il != 5);
                 layers_[il].trade = trades[il];
                 layers_[il].slot.assign(ne, nullptr);
                 if (trades[il] >= 0) {
@@ -429,6 +431,7 @@ public:
                 cached_ = 0;
                 for (size_t il = 0; il < nl; ++il) {
                     layers_[il].moe = true;
+                    layers_[il].moe_cache = true;
                     layers_[il].trade = (int) (il % (size_t) n_trade_);
                     layers_[il].slot.assign(ne, nullptr);
                     for (size_t e = 0; e < ne; ++e) {
@@ -516,6 +519,7 @@ public:
         cached_ = 0;
         for (size_t il = 0; il < nl; ++il) {
             layers_[il].moe = true;
+            layers_[il].moe_cache = true;
             layers_[il].trade = (il == 3) ? 1 : 0;
             layers_[il].slot.assign(ne, nullptr);
             for (size_t e = 0; e < 12; ++e) {
@@ -533,8 +537,10 @@ public:
         require(!draft_has_moe(), "draft_has_moe() must be false when draft_ == false");
         draft_ = true;
         layers_[3].moe = false;
+        layers_[3].moe_cache = false;
         require(!draft_has_moe(), "draft_has_moe() must be false when draft layer has !moe");
         layers_[3].moe = true;
+        layers_[3].moe_cache = true;
         require(draft_has_moe(), "draft_has_moe() must be true for MoE draft layer");
 
         start_async_ranker();
@@ -1182,6 +1188,7 @@ public:
         cached_ = 0;
         for (Layer& L : layers_) {
             L.moe = true;
+            L.moe_cache = true;
             L.slot.assign((size_t) kRingExperts, nullptr);
             L.gu_bytes = gu_bytes;
             L.u_bytes = gu_bytes;
@@ -1596,6 +1603,7 @@ public:
         layers_.resize(1);
         Layer& L = layers_[0];
         L.moe = true;
+        L.moe_cache = true;
         L.gu_step = step;
         L.d_bytes = down;
         L.slot.assign((size_t) n_exp, nullptr);
@@ -3009,6 +3017,7 @@ public:
         stage_bytes_ = stage_narrow_ = stage_wide_ = stage_bytes;
         layers_.resize(1);
         layers_[0].moe = true;
+        layers_[0].moe_cache = true;
         layers_[0].slot.assign(4, nullptr);
     }
 
@@ -3258,6 +3267,7 @@ public:
         {
             Layer& L0 = layers_[0];
             L0.moe = true;
+            L0.moe_cache = true;
             L0.gu_type = L0.u_type = L0.d_type = kTypeQ8_0;
             L0.gu_bytes = L0.gu_stride = l0_gu;
             L0.u_bytes = L0.u_stride = l0_u;
@@ -3283,6 +3293,7 @@ public:
             }
             Layer& L1 = layers_[1];
             L1.moe = true;
+            L1.moe_cache = true;
             L1.gu_type = L1.u_type = L1.d_type = kTypeQ8_0;
             L1.gu_bytes = L1.gu_stride = l1_gu;
             L1.u_bytes = L1.u_stride = l1_u;
