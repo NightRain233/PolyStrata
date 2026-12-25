@@ -19809,6 +19809,9 @@ void Engine::alloc() {
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
         d_grp_ = dmalloc(std::max(kernels::kMmvqIdsGroupBytes, kPolyMoeGroupBytes), "scratch");
+        if (poly_moe_fused_enabled() && poly_moe_hybrid_tc_enabled() && n_ff_exp_ > 0) {
+            poly_moe_hybrid_tc_prepare(kPolyMoeMaxGroupSlots, n_ff_exp_, st_);
+        }
 #else
         d_grp_ = dmalloc(kernels::kMmvqIdsGroupBytes, "scratch");
 #endif
