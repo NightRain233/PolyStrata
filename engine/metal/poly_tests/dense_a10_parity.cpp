@@ -4828,7 +4828,7 @@ int test_widem_parity(g::Stream s, std::mt19937& rng) {
 
     auto verify_f64_ref = [&](const std::vector<float>& got, const std::vector<uint8_t>& raw,
                               const std::vector<uint16_t>& x_h, int ni, int no, int rows,
-                              int step_r, const char* lbl) -> int {
+                              int step_r, const char* lbl, float tol = 5e-3f) -> int {
         const size_t w_rb = size_t(ni / 32) * 34ULL;
         for (size_t i = 0; i < got.size(); ++i) {
             if (!std::isfinite(got[i])) {
@@ -4852,14 +4852,15 @@ int test_widem_parity(g::Stream s, std::mt19937& rng) {
         const float rel = max_abs / (1e-6f + max_ref);
         worst_abs = std::max(worst_abs, max_abs);
         worst_rel = std::max(worst_rel, rel);
-        if (max_abs > 5e-3f && rel > 5e-3f) {
-            std::printf("FAIL widem %s: max_abs=%.4e rel=%.4e (max_ref=%.4e)\n", lbl, max_abs, rel, max_ref);
+        if (max_abs > tol && rel > tol) {
+            std::printf("FAIL widem %s: max_abs=%.4e rel=%.4e (max_ref=%.4e tol=%.1e)\n",
+                        lbl, max_abs, rel, max_ref, tol);
             return 1;
         }
         return 0;
     };
 
-    // ---- Section A: FP16-FMA Pure-SIMT TileQ8_0_K8 (`simt_k8_h16`) on ALL Macs ----
+    // ---- Section A: FP32-FMA Pure-SIMT TileQ8_0_K8 (`simt_k8_h16`) on ALL Macs ----
     {
         struct H16Shape {
             const char* name;
@@ -4922,7 +4923,8 @@ int test_widem_parity(g::Stream s, std::mt19937& rng) {
                     auto got = dy[size_t(j)]->read(size_t(rows) * size_t(sh.n_outs[size_t(j)]));
                     char lbl[96];
                     std::snprintf(lbl, sizeof(lbl), "%s[%d]_k%d_r%d", sh.name, j, k_sg, rows);
-                    bad += verify_f64_ref(got, raws[size_t(j)], x_h, sh.ni, sh.n_outs[size_t(j)], rows, sh.step_r, lbl);
+                    bad += verify_f64_ref(got, raws[size_t(j)], x_h, sh.ni, sh.n_outs[size_t(j)],
+                                          rows, sh.step_r, lbl, /*tol=*/1e-4f);
                 }
             }
 
@@ -4965,10 +4967,10 @@ int test_widem_parity(g::Stream s, std::mt19937& rng) {
             }
         }
 
-        // Numerical edge cases for simt_k8_h16 (fast_math=false + split p0/p1 -> float4):
-        // (1) +/-4096 cancellation with w = 2.0h (catches half horizontal pr.x+pr.y -> +/-Inf/NaN).
-        // (2) Outliers |x| in {1000, 4000} with d in {1e-4, 1e-6} (catches subnormal d FTZ).
-        // (3) Small-scale subnormal products |x| = 0.01 with d in {1e-4, 1e-6} (catches FP16 FTZ).
+        // Numerical edge cases for simt_k8_h16 (fast_math=false + FP32 inner FMA & factored scales):
+        // (1) +/-4096 cancellation with w = 2.0h (catches overflow/cancellation loss).
+        // (2) Outliers |x| in {1000, 4000} with d in {1e-4, 1e-6} (catches subnormal d FTZ / FP16 rounding drift).
+        // (3) Small-scale subnormal products |x| = 0.01 with d in {1e-4, 1e-6} (catches FP16 FTZ / mantissa loss).
         {
             constexpr int ni = 256, no = 16;
             const size_t w_rb = size_t(ni / 32) * 34ULL;
@@ -5072,7 +5074,7 @@ int test_widem_parity(g::Stream s, std::mt19937& rng) {
                 for (int t = 0; t < 8; ++t) {
                     x_h[size_t(t) * size_t(ni)] = ggml_fp32_to_fp16((t & 1) ? -ot.x_mag : ot.x_mag);
                 }
-                run_h16_edge(ot.tag, raw, x_h, 0.0f, 5e-3f);
+                run_h16_edge(ot.tag, raw, x_h, 0.0f, 1e-4f);
             }
 
             // (3) Small-scale subnormal products |x| = 0.01 with d in {1e-4, 1e-6}.
@@ -5082,15 +5084,15 @@ int test_widem_parity(g::Stream s, std::mt19937& rng) {
                     const uint16_t xv = ggml_fp32_to_fp16((t & 1) ? -0.01f : 0.01f);
                     for (int i = 0; i < ni; ++i) x_small[size_t(t) * size_t(ni) + size_t(i)] = xv;
                 }
-                // d=1e-4, q=1 -> wa*x = 1e-6 (FP16 subnormal); FTZ flushes to 0.0f (rel=1.0).
+                // d=1e-4, q=1 -> wa*x = 1e-6 (would be FP16 subnormal without FP32 inner FMA).
                 run_h16_edge("subnorm_x001_d1e4_q1", make_const_q8(ggml_fp32_to_fp16(1e-4f), 1),
-                             x_small, 0.0f, 5e-2f);
-                // d=1e-6 (0x0011 subnormal), q=127 -> wa*x = 1.29e-6 (FP16 subnormal); FTZ flushes to 0.0f (rel=1.0).
+                             x_small, 0.0f, 1e-4f);
+                // d=1e-6 (0x0011 subnormal), q=127 -> wa*x = 1.29e-6 (would lose precision in FP16).
                 run_h16_edge("subnorm_x001_d1e6_q127", make_const_q8(ggml_fp32_to_fp16(1e-6f), 127),
-                             x_small, 0.0f, 5e-2f);
+                             x_small, 0.0f, 1e-4f);
                 // d=1e-4 with random q in [-127, 127] and |x|=0.01.
                 run_h16_edge("subnorm_x001_d1e4_rand", l25_outlier_q8(ni, no, ggml_fp32_to_fp16(1e-4f), rng),
-                             x_small, 1e-4f, 5e-2f);
+                             x_small, 1e-6f, 1e-4f);
             }
         }
     }

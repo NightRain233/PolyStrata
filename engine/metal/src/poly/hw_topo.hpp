@@ -237,7 +237,6 @@ struct MetalTierDefaults {
     bool df2_cb_q4 = false;               // STRATA_POLY_DF2_CB_Q4 (false = BF16, true = Q4_0)
 
     // Apple10 Phase 4B Verified Suite (apple10-64g+ and apple10-ultra-96g+)
-    bool dense_a10_widem = false;         // STRATA_METAL_DENSE_A10_WIDEM
     bool gr_a10_widem = false;            // STRATA_METAL_GR_A10_WIDEM
     bool gr_a10_sk_fuse = false;          // STRATA_METAL_GR_A10_SK_FUSE
     bool gr_a10_b32 = false;              // STRATA_METAL_GR_A10_B32
@@ -262,6 +261,7 @@ struct MetalTierDefaults {
     bool batch_df2_single_in_prefill = false; // STRATA_POLY_BATCH_DF2_SINGLE_IN_PREFILL
 
     // Apple10 Phase 4B Ultra-only High-RAM Suite (apple10-ultra-96g+ only: >= 48c, >= 96 GiB)
+    bool dense_a10_widem = false;         // STRATA_METAL_DENSE_A10_WIDEM
     bool tree16_adapt = false;            // STRATA_METAL_TREE16_ADAPT
     bool step_r64 = false;                // STRATA_METAL_STEP_R64
     bool step_r256 = false;               // STRATA_METAL_STEP_R256

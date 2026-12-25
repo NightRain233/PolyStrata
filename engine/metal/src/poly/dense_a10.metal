@@ -2088,7 +2088,7 @@ DA10_INST_SIMT_K4(8)
 #undef DA10_INST_SIMT_K4
 
 // =================================================================================================
-// Apple10 Wide-M FP16-FMA (half4) Pure-SIMT TileQ8_0_K8 Dense GEMM (0 atomics, sk=1, k4_r4/k1_r6/k4_r6/k1_r8)
+// Apple10 Wide-M FP32-FMA Pure-SIMT TileQ8_0_K8 Dense GEMM (0 atomics, sk=1, k4_r4/k1_r6/k4_r6/k1_r8)
 // =================================================================================================
 
 template <int K_SG, int ROWS>
@@ -2121,17 +2121,18 @@ static inline void da10_simt_k8_h16_accum(constant DenseA10Args& a, int j, int n
         device const uint4* tile = reinterpret_cast<device const uint4*>(wrow + ulong(sb) * 272ul);
         const uint4 u = tile[word];
         const half2 dp = reinterpret_cast<device const half2*>(tile + 16)[p];
-        const half d0_h = dp.x, d1_h = dp.y;
-        const half4 wa = half4(as_type<char4>(u.x)) * d0_h;
-        const half4 wb = half4(as_type<char4>(u.y)) * d0_h;
-        const half4 wc = half4(as_type<char4>(u.z)) * d1_h;
-        const half4 wd = half4(as_type<char4>(u.w)) * d1_h;
+        const float d0_f = float(dp.x);
+        const float d1_f = float(dp.y);
+        const float4 qa = float4(as_type<char4>(u.x));
+        const float4 qb = float4(as_type<char4>(u.y));
+        const float4 qc = float4(as_type<char4>(u.z));
+        const float4 qd = float4(as_type<char4>(u.w));
 #pragma clang loop unroll(full)
         for (int r = 0; r < ROWS; ++r) {
-            half4 p0 = fma(wb, xb[r], wa * xa[r]);
-            half4 p1 = fma(wd, xd[r], wc * xc[r]);
-            float4 pf = float4(p0) + float4(p1);
-            acc[r] += (pf.x + pf.y) + (pf.z + pf.w);
+            const float4 s0 = fma(qb, float4(xb[r]), qa * float4(xa[r]));
+            const float4 s1 = fma(qd, float4(xd[r]), qc * float4(xc[r]));
+            acc[r] += d0_f * ((s0.x + s0.y) + (s0.z + s0.w))
+                    + d1_f * ((s1.x + s1.y) + (s1.z + s1.w));
         }
     }
 }

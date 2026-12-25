@@ -23943,7 +23943,7 @@
    "last_date": "2026-12-24",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Opt-in (=1, default OFF) Apple10 Wide-M & software-pipelined TileQ8_0_K8 dense decode path (FP16-FMA simt_k8_h16 k4_r4/k1_r6/k4_r6/k1_r8 + pair-aligned pipelined pipe_16_k8_d for M=8..16; fails closed on non-Apple10). Default ON on Metal verified Apple10 >= 64 GiB (apple10-64g+ and apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "Opt-in (=1, default OFF) Apple10 Wide-M & software-pipelined TileQ8_0_K8 dense decode path (FP32-FMA simt_k8_h16 k4_r4/k1_r6/k4_r6/k1_r8 + pair-aligned pipelined pipe_16_k8_d for M=8..16; fails closed on non-Apple10). Default ON on Metal verified Apple10 high-RAM Ultra (>= 48 GPU cores, >= 96 GiB RAM, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE; OFF on <= 64 GiB / <= 40-core Apple10, other Metal tiers, and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },

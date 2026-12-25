@@ -713,7 +713,7 @@ void check_all_tier_defaults_baseline(const MetalTierDefaults& d) {
     CHECK(!d.step_bell);
     CHECK(!d.df2_q4);
     CHECK(!d.df2_cb_q4);
-    // Apple10 Phase 4B Verified Suite (23 shared Apple10 + 7 Ultra-only)
+    // Apple10 Phase 4B Verified Suite (22 shared Apple10 + 8 Ultra-only)
     CHECK(!d.dense_a10_widem);
     CHECK(!d.gr_a10_widem);
     CHECK(!d.gr_a10_sk_fuse);
@@ -839,8 +839,7 @@ void check_all_tier_defaults_apple10_64g(const MetalTierDefaults& d, bool ultra_
     CHECK(!d.step_bell);
     CHECK(!d.df2_q4);
     CHECK(!d.df2_cb_q4);
-    // Apple10 Phase 4B Verified Suite: 23 fields ON for both apple10-64g+ and apple10-ultra-96g+
-    CHECK(d.dense_a10_widem);
+    // Apple10 Phase 4B Verified Suite: 22 fields ON for both apple10-64g+ and apple10-ultra-96g+
     CHECK(d.gr_a10_widem);
     CHECK(d.gr_a10_sk_fuse);
     CHECK(d.gr_a10_b32);
@@ -864,6 +863,7 @@ void check_all_tier_defaults_apple10_64g(const MetalTierDefaults& d, bool ultra_
     CHECK(d.batch_df2_in_prefill);
     CHECK(d.batch_df2_single_in_prefill);
     // Apple10 Phase 4B Ultra-only High-RAM Suite: ON iff ultra_96g (>= 48c, >= 96 GiB)
+    CHECK(d.dense_a10_widem == ultra_96g);
     CHECK(d.tree16_adapt == ultra_96g);
     CHECK(d.step_r64 == ultra_96g);
     CHECK(d.step_r256 == ultra_96g);
@@ -1336,7 +1336,7 @@ void test_apple10_phase4b_tier_defaults_and_rollback() {
     // 2. Dynamic runtime getter verification across apple10-ultra-96g+, apple10-64g+, apple9-m4-16g, and autotune=0
     auto verify_getters = [&](bool expect_a10, bool expect_ultra) {
         if (parse_optional_bool_env("STRATA_METAL_DENSE_A10_WIDEM") < 0)
-            CHECK(dense_a10_widem_flag_on() == expect_a10);
+            CHECK(dense_a10_widem_flag_on() == expect_ultra);
         if (parse_optional_bool_env("STRATA_METAL_GR_A10_WIDEM") < 0)
             CHECK(gr_a10_widem_flag_on() == expect_a10);
         if (parse_optional_bool_env("STRATA_METAL_GR_A10_SK_FUSE") < 0)

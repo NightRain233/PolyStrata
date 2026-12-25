@@ -149,7 +149,7 @@ void metal_step_r256_set_override(int v) noexcept;
 
 /// Opt-in Apple10 Wide-M & software-pipelined TileQ8_0_K8 dense decode path
 /// (STRATA_METAL_DENSE_A10_WIDEM, default 0). Routes M in {4, 6, 8}..16 TileQ8_0_K8 dense projections
-/// through FP16-FMA pure-SIMT (`simt_k8_h16` k4_r4/k1_r6/k4_r6/k1_r8) and software-pipelined
+/// through FP32-FMA pure-SIMT (`simt_k8_h16` k4_r4/k1_r6/k4_r6/k1_r8) and software-pipelined
 /// `pipe16_k8_d` (`& 63` pair-aligned fast path, sk=1, 0 atomics). Strictly default OFF and fail-closed
 /// on non-Apple10 / gpu_gen < 17 (0 extra scratch, 0 extra Metal pipelines compiled when OFF or on non-Apple10).
 bool metal_dense_a10_widem_enabled() noexcept;
@@ -283,7 +283,7 @@ bool dense_a10_simt_k8_raw(const void* const* ws, const void* x_h, float* const*
 bool dense_a10_mul_many_f16_pipe16_k8_d(const void* const* ws, const void* x_h, float* const* ys,
                                         const int* n_outs, int count, int ni, int rows, void* stream);
 
-/// Direct FP16-FMA pure-SIMT TileQ8_0_K8 launcher (`simt_k8_h16`: k4_r4, k1_r6, k4_r6, k1_r8; sk=1).
+/// Direct FP32-FMA pure-SIMT TileQ8_0_K8 launcher (`simt_k8_h16`: k4_r4, k1_r6, k4_r6, k1_r8; sk=1).
 bool dense_a10_simt_k8_h16_raw(const void* const* ws, const void* x_h, float* const* ys,
                                const int* n_outs, int count, int ni, int rows,
                                int k_sg, void* stream);
