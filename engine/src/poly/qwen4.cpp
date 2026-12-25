@@ -39,6 +39,7 @@
 #include "strata/kernels/dequant_bf16.hpp"
 #endif
 #include "runtime.hpp"
+#include "split_ro_verify.hpp"
 #include "vram_physical.hpp"
 #include "wide_cap.hpp"
 #include "wide_mmvq.hpp"
@@ -18254,7 +18255,8 @@ void Qwen4::on_burst_rollback() {
 
 bool Qwen4::ro_verify_supported() const {
     if (!ro_verify_en_ || s_dim_ != 128 || n_gdn_slots_ <= 0 || opt_.window <= 1 || opt_.window > 16) return false;
-    if (split_ || next_ || pass_ || loop_on()) return false;
+    if (loop_on()) return false;
+    if ((split_ || next_ || Engine::pass_ != nullptr) && !split_ro_verify_enabled()) return false;
     for (const CacheSlot& S : slots_) {
         if (!runs(S.il)) continue;
         const Block& B = blocks_[(size_t) S.il];
@@ -18299,7 +18301,8 @@ void Qwen4::alloc_ro_verify() {
         if (chain_ro > max_rows) max_rows = chain_ro;
     }
 #else
-    const int max_rows = std::max(std::min(opt_.window, 16), 15);
+    // burst_window() is single-card only (!split_), so --layer-split only needs opt_.window rows.
+    const int max_rows = split_ ? std::min(opt_.window, 16) : std::max(std::min(opt_.window, 16), 15);
 #endif
 
     auto up64 = [](size_t v) -> size_t { return (v + 63u) & ~size_t(63u); };
@@ -18318,7 +18321,7 @@ void Qwen4::alloc_ro_verify() {
     const size_t ple_bytes =
         (has_ple_ && runs(ple_layer_)) ? ((size_t) max_rows * (size_t) hc_dim_ * sizeof(float)) : 0u;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-    const bool want_tree_alloc = tree_en_ && !basinkv_on() && kv_ring() == 0 && opt_.window <= 8;
+    const bool want_tree_alloc = !split_ && tree_en_ && !basinkv_on() && kv_ring() == 0 && opt_.window <= 8;
     size_t tree_bytes = 0;
     if (want_tree_alloc) {
         size_t kv_cnt = 0;
@@ -18510,7 +18513,7 @@ void Qwen4::alloc_ro_verify() {
     }
 #elif defined(STRATA_GPU_METAL)
     // Opt-in Apple10 Metal solo Tree16 verify resources (0 B allocated when OFF or on Apple9).
-    if (tree16_window_cap() > 0 && opt_.metal_optimize && metal_detail::hw_topo().is_apple10) {
+    if (!split_ && tree16_window_cap() > 0 && opt_.metal_optimize && metal_detail::hw_topo().is_apple10) {
         bool layers_ok = true;
         bool has_dense_only_attn = false;
         bool has_qsa_layer = false;

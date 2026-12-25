@@ -4401,6 +4401,7 @@ protected:
     void fold_stage_use_and_rank(int written);
     StageKvCeiling kv_ceiling_card(int stage_idx, int64_t cap_tokens = -1) const;
     const Engine* stage_at(int stage) const;
+    bool split_all_stages_ro_ready(int t) const;
     bool in_kv_reclaim_hook() const noexcept { return in_kv_reclaim_hook_; }
 
     // Opt-in CUDA double-buffered pinned staging ring for save_rows()/load_rows() (STRATA_POLY_PINNED_ROW_RING).
