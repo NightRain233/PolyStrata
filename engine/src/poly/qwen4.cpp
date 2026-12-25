@@ -127,11 +127,9 @@ inline bool q4_score_v3_pools_ok(const float* idx_q, const void* idx_pool, int m
 }
 // Opt-in Metal Tree16 pre-commit overlap of ev_df2_tap_ + async commit submit (default OFF =0).
 bool q4_metal_tree16_overlap_enabled() noexcept {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_METAL_TREE16_OVERLAP");
-        return v && v[0] == '1';
-    }();
-    return on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_TREE16_OVERLAP");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().tree16_overlap;
 }
 #endif
 #if defined(STRATA_GPU_SYCL)
@@ -14037,11 +14035,9 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
 
 static bool pack_head_nvfp4_enabled() noexcept {
 #if defined(STRATA_GPU_METAL)
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_METAL_PACK_HEAD_NVFP4");
-        return v && v[0] == '1' && v[1] == '\0';
-    }();
-    return on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_PACK_HEAD_NVFP4");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().pack_head_nvfp4;
 #else
     return false;
 #endif

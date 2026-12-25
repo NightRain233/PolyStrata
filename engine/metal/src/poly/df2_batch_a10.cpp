@@ -38,8 +38,9 @@ std::atomic<int> g_override_df2_large_m_tile{0};
 bool df2_batch_a10_mpp_flag_on() noexcept {
     const int ov = g_override_df2_batch_a10_mpp.load(std::memory_order_relaxed);
     if (ov >= 0) return ov == 1;
-    static const bool env_on = (metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_BATCH_A10_MPP") == 1);
-    return env_on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_BATCH_A10_MPP");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().df2_batch_a10_mpp;
 }
 
 bool df2_batch_a10_hw_capable() noexcept {
@@ -51,8 +52,9 @@ bool df2_batch_a10_hw_capable() noexcept {
 bool df2_large_m_flag_on() noexcept {
     const int ov = g_override_df2_large_m.load(std::memory_order_relaxed);
     if (ov >= 0) return ov == 1;
-    static const bool env_on = (metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_LARGE_M") == 1);
-    return env_on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_LARGE_M");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().df2_large_m;
 }
 
 bool df2_large_m_hw_capable() noexcept {

@@ -130,8 +130,9 @@ std::atomic<int> g_override_bf16_gemv_wide{-1};
 int metal_bf16_gemv_wide_mode() noexcept {
     const int ov = g_override_bf16_gemv_wide.load(std::memory_order_relaxed);
     if (ov >= 0) return ov;
-    static const int env_mode = metal_detail::parse_optional_bool_env("STRATA_METAL_BF16_GEMV_WIDE") == 1 ? 1 : 0;
-    return env_mode;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_BF16_GEMV_WIDE");
+    if (env >= 0) return env != 0 ? 1 : 0;
+    return metal_detail::metal_tier_defaults_now().bf16_gemv_wide ? 1 : 0;
 }
 }
 namespace metal_detail {

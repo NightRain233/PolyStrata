@@ -1022,8 +1022,14 @@ int test_q6_n8_tm64_parity(g::Stream stream) {
         return 0;
     }
     struct OverrideGuard {
-        OverrideGuard() { p::metal_step_r64_set_override(1); }
-        ~OverrideGuard() { p::metal_step_r64_set_override(-1); }
+        OverrideGuard() {
+            p::metal_step_r64_set_override(1);
+            p::metal_step_r256_set_override(0);
+        }
+        ~OverrideGuard() {
+            p::metal_step_r256_set_override(-1);
+            p::metal_step_r64_set_override(-1);
+        }
     } r64_guard;
 
     int bad = 0;

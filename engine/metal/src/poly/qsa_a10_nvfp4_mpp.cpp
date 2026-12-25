@@ -35,8 +35,9 @@ std::atomic<int> g_override_nvfp4_mpp{-1};
 bool nvfp4_mpp_flag_on() noexcept {
     const int ov = g_override_nvfp4_mpp.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = (metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_A10_NVFP4_MPP") == 1);
-    return env_on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_A10_NVFP4_MPP");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().qsa_a10_nvfp4_mpp;
 }
 
 bool nvfp4_mpp_hw_capable() noexcept {

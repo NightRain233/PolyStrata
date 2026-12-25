@@ -8056,7 +8056,9 @@ bool Engine::metal_copy_seq_batch_enabled() noexcept {
 
 bool Engine::metal_copy_seq_df2_batch_enabled() noexcept {
 #if defined(STRATA_GPU_METAL)
-    return metal_detail::parse_optional_bool_env("STRATA_METAL_COPY_SEQ_DF2_BATCH") == 1;
+    const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_COPY_SEQ_DF2_BATCH");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().copy_seq_df2_batch;
 #else
     return false;
 #endif

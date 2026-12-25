@@ -324,15 +324,21 @@ int test_policy_and_guards(g::Stream s, bool is_a10, std::mt19937& rng) {
     p::metal_qsa_a10_nvfp4_seqs_set_override(-1);
 
     if (!std::getenv("STRATA_METAL_QSA_A10_NVFP4_SEQS")) {
-        expect(!p::metal_qsa_a10_nvfp4_seqs_enabled(), "QSA_A10_NVFP4_SEQS must default OFF");
+        const bool expect_on = p::metal_qsa_a10_fast_enabled() &&
+                               md::metal_tier_defaults_now().qsa_a10_nvfp4_seqs;
+        expect(p::metal_qsa_a10_nvfp4_seqs_enabled() == expect_on,
+               "QSA_A10_NVFP4_SEQS default must match tier default");
+        md::set_metal_autotune_override_for_test(0);
+        expect(!p::metal_qsa_a10_nvfp4_seqs_enabled(), "QSA_A10_NVFP4_SEQS autotune=0 must roll back to OFF");
         expect(!p::q4_qsa_a10_attend_seqs(d_q.as<float>(), valid_1seg, d_ids.as<int32_t>(), sel_cap,
                                           d_cnt.as<int32_t>(), nullptr, nullptr, d_out.as<float>(), nullptr,
                                           d_part.as<float>(), part_floats, kDim, n_head, n_kv, scale, s),
-               "public attend_seqs 1-seg NVFP4 must return false when Default-OFF");
+               "public attend_seqs 1-seg NVFP4 must return false under autotune=0 rollback");
         expect(!p::q4_qsa_a10_attend_seqs(d_q.as<float>(), valid_cow, d_ids.as<int32_t>(), sel_cap,
                                           d_cnt.as<int32_t>(), nullptr, nullptr, d_out.as<float>(), nullptr,
                                           d_part.as<float>(), part_floats, kDim, n_head, n_kv, scale, s),
-               "public attend_seqs CoW NVFP4 must return false when Default-OFF");
+               "public attend_seqs CoW NVFP4 must return false under autotune=0 rollback");
+        md::set_metal_autotune_override_for_test(-1);
     }
 
     // 2. Raw launcher contract & format guards

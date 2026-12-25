@@ -87,6 +87,15 @@ inline bool is_apple10_verified_tier(const MetalHwTopo& topo) noexcept {
            topo.host_ram_bytes >= (uint64_t(64) << 30);
 }
 
+/// Verified Apple10 high-RAM Ultra hardware tier (gpu_gen >= 17, >= 48 GPU cores, >= 96 GiB host RAM).
+/// Strictly gates >= 96 GiB persistent caches / R=64..256 step unlocks and Ultra-calibrated Tree16 priors
+/// away from <= 64 GiB Pro and unmeasured <= 40-core Max SKUs.
+inline bool is_apple10_ultra_96g_tier(const MetalHwTopo& topo) noexcept {
+    return is_apple10_verified_tier(topo) &&
+           topo.gpu_cores >= 48 &&
+           topo.host_ram_bytes >= (uint64_t(96) << 30);
+}
+
 /// Verified Apple9 M4 hardware tier (gpu_gen >= 16, 8..16 GPU cores, <= 24 GiB host RAM).
 inline bool is_apple9_m4_tier(const MetalHwTopo& topo, uint64_t ram_bytes) noexcept {
     return !topo.is_apple10 && topo.gpu_gen >= 16 &&
@@ -226,6 +235,40 @@ struct MetalTierDefaults {
     bool step_bell = false;               // STRATA_METAL_STEP_BELL
     bool df2_q4 = false;                  // STRATA_POLY_DF2_QUANT (false = kQ8_0, true = kQ4_0)
     bool df2_cb_q4 = false;               // STRATA_POLY_DF2_CB_Q4 (false = BF16, true = Q4_0)
+
+    // Apple10 Phase 4B Verified Suite (apple10-64g+ and apple10-ultra-96g+)
+    bool dense_a10_widem = false;         // STRATA_METAL_DENSE_A10_WIDEM
+    bool gr_a10_widem = false;            // STRATA_METAL_GR_A10_WIDEM
+    bool gr_a10_sk_fuse = false;          // STRATA_METAL_GR_A10_SK_FUSE
+    bool gr_a10_b32 = false;              // STRATA_METAL_GR_A10_B32
+    bool dense_a10_b32 = false;           // STRATA_METAL_DENSE_A10_B32
+    bool moe_a10_b64 = false;             // STRATA_METAL_MOE_A10_B64
+    bool gdn_wy_batch = false;            // STRATA_METAL_GDN_WY_BATCH
+    bool bf16_gemv_wide = false;          // STRATA_METAL_BF16_GEMV_WIDE
+    bool tree16_overlap = false;          // STRATA_METAL_TREE16_OVERLAP
+    bool df2_attn_mpp = false;            // STRATA_METAL_DF2_ATTN_MPP
+    bool df2_select_fast = false;         // STRATA_METAL_DF2_SELECT_FAST
+    bool df2_batch_a10_mpp = false;       // STRATA_METAL_DF2_BATCH_A10_MPP
+    bool qsa_v3_cow = false;              // STRATA_METAL_QSA_V3_COW
+    bool qsa_a10_solo_cow = false;        // STRATA_METAL_QSA_A10_SOLO_COW
+    bool qsa_tree_shared_pfx = false;     // STRATA_METAL_QSA_TREE_SHARED_PFX
+    bool gdn_step_adjoint = false;        // STRATA_METAL_GDN_STEP_ADJOINT
+    bool qsa_a10_nvfp4_seqs = false;      // STRATA_METAL_QSA_A10_NVFP4_SEQS
+    bool qsa_a10_nvfp4_mpp = false;       // STRATA_METAL_QSA_A10_NVFP4_MPP
+    bool pack_head_nvfp4 = false;         // STRATA_METAL_PACK_HEAD_NVFP4
+    bool pack_head_cow_par = false;       // STRATA_METAL_PACK_HEAD_COW_PAR
+    bool copy_seq_df2_batch = false;      // STRATA_METAL_COPY_SEQ_DF2_BATCH
+    bool batch_df2_in_prefill = false;    // STRATA_POLY_BATCH_DF2_IN_PREFILL
+    bool batch_df2_single_in_prefill = false; // STRATA_POLY_BATCH_DF2_SINGLE_IN_PREFILL
+
+    // Apple10 Phase 4B Ultra-only High-RAM Suite (apple10-ultra-96g+ only: >= 48c, >= 96 GiB)
+    bool tree16_adapt = false;            // STRATA_METAL_TREE16_ADAPT
+    bool step_r64 = false;                // STRATA_METAL_STEP_R64
+    bool step_r256 = false;               // STRATA_METAL_STEP_R256
+    bool dense_i8_wcache = false;         // STRATA_METAL_DENSE_I8_WCACHE
+    bool dense_i8_r256_opt = false;       // STRATA_METAL_DENSE_I8_R256_OPT
+    bool df2_large_m = false;             // STRATA_METAL_DF2_LARGE_M
+    bool df2_ring_cache = false;          // STRATA_METAL_DF2_RING_CACHE
 };
 
 /// Resolve tier defaults for a given hardware topology and autotune state.
@@ -234,7 +277,8 @@ MetalTierDefaults metal_tier_defaults(const MetalHwTopo& topo, bool autotune) no
 /// Resolve tier defaults dynamically for the active hw_topo() and metal_autotune_enabled().
 MetalTierDefaults metal_tier_defaults_now() noexcept;
 
-/// Human-readable tier profile label: "off", "apple10-64g+", "apple9-m4-16g", "apple9-m3-24g", or "baseline".
+/// Human-readable tier profile label: "off", "apple10-ultra-96g+", "apple10-64g+", "apple9-m4-16g",
+/// "apple9-m3-24g", or "baseline".
 const char* metal_tier_profile_name(const MetalHwTopo& topo, bool autotune) noexcept;
 
 /// Unified Metal STRATA_POLY_BATCH_DF2 resolver: explicit env > metal_tier_defaults_now().batch_df2.

@@ -274,6 +274,10 @@ def read_until_ready(q, timeout=60):
             return buf
 
 
+def is_verified_apple10_profile(stderr_txt: str) -> bool:
+    return ("profile=apple10-64g+" in stderr_txt) or ("profile=apple10-ultra-96g+" in stderr_txt)
+
+
 def run_shared_prefix_batch(
     exe: str,
     model: str,
@@ -330,7 +334,7 @@ def run_shared_prefix_batch(
 
         log.seek(0)
         stderr_txt = log.read()
-        want_active = ("profile=apple10-64g+" in stderr_txt) if expect_active is None else bool(expect_active)
+        want_active = is_verified_apple10_profile(stderr_txt) if expect_active is None else bool(expect_active)
         if want_active:
             assert "batch ro-gdn/ple verify active" in stderr_txt.lower(), (
                 f"Expected batch RO-GDN/PLE verify activation in stderr:\n{stderr_txt}"
@@ -713,7 +717,7 @@ def run_bco_df2_shared_prefix(
             f"Expected batch RO-GDN/PLE verify active in BCO stderr:\n{stderr_txt}"
         )
         m = re.search(r"BCO DFlash2 warm taps uploaded \(([^)]+)\)", stderr_txt)
-        want_warm = ("profile=apple10-64g+" in stderr_txt) if expect_warm_taps is None else bool(expect_warm_taps)
+        want_warm = is_verified_apple10_profile(stderr_txt) if expect_warm_taps is None else bool(expect_warm_taps)
         if want_warm:
             assert m is not None, f"Expected BCO DFlash2 warm taps uploaded log in stderr:\n{stderr_txt}"
             warm = {}
@@ -1083,7 +1087,12 @@ def main() -> int:
         }
         for label, s_env, expect_single_drafts in (
             ("single_in_prefill_on", {**env_in_pf, "STRATA_POLY_BATCH_DF2_SINGLE_IN_PREFILL": "1"}, True),
-            ("single_in_prefill_default_off", env_in_pf, False),
+            ("single_in_prefill_explicit_off", {**env_in_pf, "STRATA_POLY_BATCH_DF2_SINGLE_IN_PREFILL": "0"}, False),
+            (
+                "single_in_prefill_autotune_0_off",
+                {**env_in_pf, "STRATA_METAL_AUTOTUNE": "0"},
+                False,
+            ),
             (
                 "single_does_not_override_in_prefill_off",
                 {**env_on, "STRATA_POLY_BATCH_DF2_IN_PREFILL": "0", "STRATA_POLY_BATCH_DF2_SINGLE_IN_PREFILL": "1"},

@@ -13,6 +13,7 @@
 //    --bench pre-faulted cold UMA pool A/B vs moe_mpp_a10 at M={32,48,64} for alpha={1.25,1.65}.
 #include "test_utils.hpp"
 #include "../src/poly/dense_a10.hpp"
+#include "../src/poly/hw_topo.hpp"
 #include "../src/poly/moe_a10.hpp"
 #include "../src/poly/moe_a10_b64.hpp"
 #include "../src/poly/moe_mpp_a10.hpp"
@@ -643,6 +644,18 @@ int test_override_controls(bool is_a10) {
             ++bad;
         }
     };
+    const int env_b64 = md::parse_optional_bool_env("STRATA_METAL_MOE_A10_B64");
+    const bool expect_b64 = (env_b64 >= 0) ? (env_b64 != 0) : md::metal_tier_defaults_now().moe_a10_b64;
+    p::metal_moe_a10_b64_set_override(-1);
+    expect(md::moe_a10_b64_flag_enabled() == expect_b64,
+           "default flag must match explicit env or metal_tier_defaults_now().moe_a10_b64");
+    if (env_b64 < 0) {
+        md::set_metal_autotune_override_for_test(0);
+        expect(!md::moe_a10_b64_flag_enabled(), "autotune=0 must roll flag back to OFF");
+        expect(!p::metal_moe_a10_b64_enabled(), "autotune=0 must disable enabled()");
+        md::set_metal_autotune_override_for_test(-1);
+    }
+
     p::metal_moe_a10_b64_set_override(0);
     expect(!md::moe_a10_b64_flag_enabled(), "override=0 must disable flag");
     expect(!p::metal_moe_a10_b64_enabled(), "override=0 enabled must be false");
@@ -1154,9 +1167,9 @@ int main(int argc, char** argv) {
 
     int bad = 0;
     const bool is_a10 = md::is_apple10();
-    std::printf("moe_a10_b64_parity: is_apple10=%d, optimize=%d, dense_a10=%d, moe_a10=%d, moe_a10_b64=%d\n",
+    std::printf("moe_a10_b64_parity: is_apple10=%d, optimize=%d, dense_a10=%d, moe_a10=%d, moe_a10_b64_flag=%d\n",
                 int(is_a10), int(g::metal::optimize()), int(p::metal_dense_a10_enabled()),
-                int(p::metal_moe_a10_enabled()), int(p::metal_moe_a10_b64_enabled()));
+                int(p::metal_moe_a10_enabled()), int(md::moe_a10_b64_flag_enabled()));
 
     if (!is_a10) {
         if (p::metal_moe_a10_b64_enabled()) {
