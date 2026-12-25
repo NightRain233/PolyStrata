@@ -522,9 +522,10 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     endif()
   endif()
 
-  # Poly-owned 2-launch fused MoE grouped kernels (STRATA_POLY_MOE_FUSED=1, opt-in): compiled once and linked by
-  # strata-poly and its engine tests via strata_poly_mmq.
-  add_library(strata_poly_moe_grouped STATIC src/poly/moe_grouped.cu)
+  # Poly-owned 2-launch fused MoE grouped kernels (STRATA_POLY_MOE_FUSED=1, opt-in) + CUDA SM80+ hybrid
+  # Hot-TC / Cold-SIMT path (STRATA_POLY_CUDA_MOE_HYBRID_TC=1, opt-in): compiled once and linked by strata-poly
+  # and its engine tests via strata_poly_mmq.
+  add_library(strata_poly_moe_grouped STATIC src/poly/moe_grouped.cu src/poly/moe_grouped_tc.cu)
   target_include_directories(strata_poly_moe_grouped PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
   target_link_libraries(strata_poly_moe_grouped PUBLIC ${_strata_poly_upstream_lib} ${_strata_gpu_runtime_target})
   target_link_libraries(strata_poly_mmq PUBLIC strata_poly_moe_grouped)

@@ -1657,6 +1657,773 @@ void run_bench_q3(const FormatCase& fc, std::mt19937& rng, cudaStream_t st) {
 }
 #endif
 
+struct HybridTcGuard {
+    explicit HybridTcGuard(int mode) { p::poly_moe_hybrid_tc_set(mode); }
+    ~HybridTcGuard() { p::poly_moe_hybrid_tc_set(-1); }
+};
+
+void test_hybrid_tc_default_off() {
+    p::poly_moe_hybrid_tc_set(-1);
+    const char* env = std::getenv("STRATA_POLY_CUDA_MOE_HYBRID_TC");
+    const bool env_is_one = (env != nullptr && std::strcmp(env, "1") == 0);
+    const bool got_default = p::poly_moe_hybrid_tc_enabled();
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+    const bool want_default = env_is_one;
+    if (got_default != want_default) {
+        std::printf("%-58s got=%d want=%d  FAIL\n", "hybrid_tc default-off env check",
+                    got_default ? 1 : 0, want_default ? 1 : 0);
+        ++g_failures;
+    } else {
+        std::printf("%-58s got=%d (env=%s)  ok\n", "hybrid_tc default-off env check",
+                    got_default ? 1 : 0, env ? env : "<unset>");
+    }
+    bool got_on = false, got_off = true;
+    {
+        HybridTcGuard g1(1);
+        got_on = p::poly_moe_hybrid_tc_enabled();
+        p::poly_moe_hybrid_tc_set(0);
+        got_off = p::poly_moe_hybrid_tc_enabled();
+    }
+    const bool got_restored = p::poly_moe_hybrid_tc_enabled();
+    if (!got_on || got_off || got_restored != want_default) {
+        std::printf("%-58s on=%d off=%d restored=%d  FAIL\n", "hybrid_tc override guard (-1/0/1)",
+                    got_on ? 1 : 0, got_off ? 1 : 0, got_restored ? 1 : 0);
+        ++g_failures;
+    } else {
+        std::printf("%-58s on=1 off=0 restored=%d  ok\n", "hybrid_tc override guard (-1/0/1)",
+                    got_restored ? 1 : 0);
+    }
+#else
+    (void) env_is_one;
+    bool got_on = false;
+    {
+        HybridTcGuard g1(1);
+        got_on = p::poly_moe_hybrid_tc_enabled();
+    }
+    if (got_default || got_on) {
+        std::printf("%-58s got=%d on=%d want=0 (non-CUDA)  FAIL\n", "hybrid_tc default-off non-CUDA check",
+                    got_default ? 1 : 0, got_on ? 1 : 0);
+        ++g_failures;
+    } else {
+        std::printf("%-58s got=0 on=0 (non-CUDA)  ok\n", "hybrid_tc default-off non-CUDA check");
+    }
+#endif
+}
+
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+void check_compare_hybrid_tc(const std::string& label, const std::vector<float>& ref, const std::vector<float>& got) {
+    size_t non_finite = 0;
+    double max_abs = 0.0;
+    double max_ref = 0.0;
+    double sq_diff = 0.0;
+    double sq_ref = 0.0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        if (!std::isfinite(ref[i]) || !std::isfinite(got[i])) {
+            ++non_finite;
+            continue;
+        }
+        const double r = static_cast<double>(ref[i]);
+        const double g = static_cast<double>(got[i]);
+        const double ad = std::fabs(r - g);
+        max_abs = std::max(max_abs, ad);
+        max_ref = std::max(max_ref, std::fabs(r));
+        sq_diff += ad * ad;
+        sq_ref += r * r;
+    }
+    const double l2_rel = (sq_ref > 0.0) ? std::sqrt(sq_diff / sq_ref) : std::sqrt(sq_diff);
+    const double max_norm = (max_ref > 1e-6) ? (max_abs / max_ref) : max_abs;
+    const bool bad = (non_finite > 0) || (l2_rel >= 1e-3) || (max_norm > 5e-2 && max_abs > 5e-3);
+    std::printf("%-58s max_abs=%.3e l2_rel=%.3e  %s\n",
+                label.c_str(), max_abs, l2_rel, bad ? "FAIL" : "ok");
+    if (bad) ++g_failures;
+}
+
+void run_hybrid_tc_parity_suite(std::mt19937& rng, cudaStream_t st) {
+    const int n_embd = 2048, n_ff = 512, n_used = 8, n_expert = 600, n_pool = 32;
+    const int max_n = 64;
+    const int max_rr = max_n * n_used;
+    const float inf = std::numeric_limits<float>::infinity();
+    const FormatCase kFmts[] = {
+        {12, 14, "Q4_K+Q6_K"},
+        {13, 13, "Q5_K+Q5_K"},
+        {14, 14, "Q6_K+Q6_K"},
+        {8,  8,  "Q8_0+Q8_0"},
+    };
+
+    std::normal_distribution<float> nd(0.0f, 0.7f);
+    std::vector<float> h_x(static_cast<size_t>(max_n) * n_embd);
+    for (float& v : h_x) v = nd(rng);
+    float* d_x = upload(h_x);
+
+    std::uniform_real_distribution<float> sd(0.5f, 1.5f);
+    std::vector<float> h_gs(static_cast<size_t>(n_expert)), h_us(static_cast<size_t>(n_expert));
+    for (int e = 0; e < n_expert; ++e) {
+        h_gs[static_cast<size_t>(e)] = sd(rng);
+        h_us[static_cast<size_t>(e)] = sd(rng);
+    }
+    float* d_gs = upload(h_gs);
+    float* d_us = upload(h_us);
+
+    const size_t xq_row = k::native_q8_1_bytes(n_embd);
+    const size_t hq_row = k::native_q8_1_bytes(n_ff);
+    const size_t grp_cap = std::max(k::kMmvqIdsGroupBytes, p::kPolyMoeGroupBytes);
+    void *d_xq = nullptr, *d_hq = nullptr, *d_grp_ref = nullptr, *d_grp_hyb = nullptr;
+    float *d_out_ref = nullptr, *d_out_hyb = nullptr;
+    int32_t* d_ids = nullptr;
+    ck(cudaMalloc(&d_xq, static_cast<size_t>(max_n) * xq_row), "hyb xq");
+    ck(cudaMalloc(&d_hq, static_cast<size_t>(max_rr) * hq_row), "hyb hq");
+    ck(cudaMalloc(&d_grp_ref, grp_cap), "hyb grp_ref");
+    ck(cudaMalloc(&d_grp_hyb, grp_cap), "hyb grp_hyb");
+    ck(cudaMalloc(&d_out_ref, static_cast<size_t>(max_rr) * n_embd * sizeof(float)), "hyb out_ref");
+    ck(cudaMalloc(&d_out_hyb, static_cast<size_t>(max_rr) * n_embd * sizeof(float)), "hyb out_hyb");
+    ck(cudaMalloc(&d_ids, static_cast<size_t>(max_rr) * sizeof(int32_t)), "hyb ids");
+    quantize_q8_1_rows(d_x, d_xq, n_embd, max_n, xq_row, st);
+
+    HybridTcGuard hguard(0);
+    p::poly_moe_fused_set_nt512(-1);
+    p::poly_moe_fused_set_force_group(-1);
+    p::poly_moe_fused_set_tiled(1);
+
+    for (const FormatCase& fc : kFmts) {
+        const size_t gu_bytes = k::native_mmvq_weight_bytes(fc.gu_type, n_embd, n_ff);
+        const size_t gu2 = 2 * gu_bytes;
+        const size_t d_bytes = k::native_mmvq_weight_bytes(fc.d_type, n_ff, n_embd);
+        std::vector<void*> d_blobs(static_cast<size_t>(n_pool), nullptr);
+        for (int b = 0; b < n_pool; ++b) {
+            auto wg = make_random_weights(fc.gu_type, n_embd, n_ff, rng);
+            auto wu = make_random_weights(fc.gu_type, n_embd, n_ff, rng);
+            auto wd = make_random_weights(fc.d_type, n_ff, n_embd, rng);
+            std::vector<uint8_t> blob(gu2 + d_bytes);
+            std::memcpy(blob.data(), wg.data(), gu_bytes);
+            std::memcpy(blob.data() + gu_bytes, wu.data(), gu_bytes);
+            std::memcpy(blob.data() + gu2, wd.data(), d_bytes);
+            d_blobs[static_cast<size_t>(b)] = upload(blob);
+        }
+        std::vector<void*> h_table(static_cast<size_t>(n_expert));
+        for (int e = 0; e < n_expert; ++e) h_table[static_cast<size_t>(e)] = d_blobs[static_cast<size_t>(e % n_pool)];
+        const void* const* d_table = reinterpret_cast<const void* const*>(upload(h_table));
+
+        auto run_one = [&](int n_tok, const std::string& dist_name, const std::vector<int32_t>& h_ids,
+                           float clamp_limit, bool with_scales) {
+            const int rr = n_tok * n_used;
+            ck(cudaMemcpyAsync(d_ids, h_ids.data(), static_cast<size_t>(rr) * sizeof(int32_t),
+                               cudaMemcpyHostToDevice, st),
+               "h2d hyb ids");
+            p::PolyMoeFusedArgs fa;
+            fa.table = d_table;
+            fa.ids = d_ids;
+            fa.up_off = gu_bytes;
+            fa.down_off = gu2;
+            fa.xq = d_xq;
+            fa.hq = d_hq;
+            fa.grp_bytes = grp_cap;
+            fa.gate_scale = with_scales ? d_gs : nullptr;
+            fa.up_scale = with_scales ? d_us : nullptr;
+            fa.clamp_limit = clamp_limit;
+            fa.n_tok = n_tok;
+            fa.n_used = n_used;
+            fa.n_embd = n_embd;
+            fa.n_ff = n_ff;
+
+            // Baseline: #1156 tiled SIMT (hybrid_tc = 0)
+            p::poly_moe_hybrid_tc_set(0);
+            fa.out = d_out_ref;
+            fa.grp_buf = d_grp_ref;
+            ck(cudaMemsetAsync(d_out_ref, 0, static_cast<size_t>(rr) * n_embd * sizeof(float), st), "zero hyb ref");
+            if (!p::poly_moe_fused_run(fc.gu_type, fc.d_type, fa, st)) {
+                std::fprintf(stderr, "poly_moe_fused_run(hyb=0) returned false for %s\n", fc.name);
+                ++g_failures;
+                return;
+            }
+            const auto ref = download(d_out_ref, static_cast<size_t>(rr) * n_embd);
+
+            // Candidate: hybrid TC (hybrid_tc = 1)
+            p::poly_moe_hybrid_tc_set(1);
+            fa.out = d_out_hyb;
+            fa.grp_buf = d_grp_hyb;
+            ck(cudaMemsetAsync(d_out_hyb, 0, static_cast<size_t>(rr) * n_embd * sizeof(float), st), "zero hyb got");
+            if (!p::poly_moe_fused_run(fc.gu_type, fc.d_type, fa, st)) {
+                std::fprintf(stderr, "poly_moe_fused_run(hyb=1) returned false for %s\n", fc.name);
+                ++g_failures;
+                return;
+            }
+            const auto got = download(d_out_hyb, static_cast<size_t>(rr) * n_embd);
+
+            const std::string tag = std::string("HYB_TC ") + fc.name + " R=" + std::to_string(n_tok) + " " + dist_name;
+            if (n_tok <= 32) {
+                // R <= 32 must return false from poly_moe_hybrid_tc_run and stay 0-ULP bit-exact on SIMT/tiled.
+                if (p::detail::poly_moe_hybrid_tc_run(fc.gu_type, fc.d_type, fa, st)) {
+                    std::printf("%-58s unexpected hybrid TC dispatch for R<=32  FAIL\n", tag.c_str());
+                    ++g_failures;
+                }
+                check_compare(tag + " (R<=32 fallback 0-ULP)", ref, got, true);
+            } else {
+                check_compare_hybrid_tc(tag, ref, got);
+            }
+        };
+
+        // 0) R <= 32 gate: verify R=16 and R=32 cleanly fall back 0-ULP bit-exact to SIMT/tiled even when enabled
+        for (int R : {16, 32}) {
+            const auto skew = make_skew_ids(R, n_used, rng);
+            run_one(R, "skew", skew, inf, false);
+        }
+
+        // 1..4) Active hybrid TC regime (n_tok > 32, HOT_MIN=8, TILE_CN=32) at R = 33, 48, 64
+        for (int R : {33, 48, 64}) {
+            const int rr = R * n_used;
+            // 1) Skewed mix of hot (multi-tile) and cold experts
+            const auto skew = make_skew_ids(R, n_used, rng);
+            run_one(R, "skew", skew, inf, false);
+
+            // 2) All-hot (every expert has cnt == R >= 33 >= 8 -> cold_out->n_groups == 0)
+            std::vector<int32_t> all_hot(static_cast<size_t>(rr));
+            for (int t = 0; t < R; ++t) {
+                for (int u = 0; u < n_used; ++u) all_hot[static_cast<size_t>(t * n_used + u)] = u * 3;
+            }
+            run_one(R, "all_hot", all_hot, inf, false);
+
+            // 3) All-cold (every slot has cnt == 1 -> hot_out->n_groups == 0)
+            std::vector<int32_t> all_cold(static_cast<size_t>(rr));
+            for (int i = 0; i < rr; ++i) all_cold[static_cast<size_t>(i)] = i;
+            run_one(R, "all_cold", all_cold, inf, false);
+
+            // 4) Finite clamp_limit=7.0f + non-null gate_scale / up_scale
+            if (R == 33 || R == 64) {
+                run_one(R, "clamp7+sc", skew, 7.0f, true);
+            }
+        }
+
+        // 5) Hostile expert IDs >= 512 (OOB split-grouper fallback) at R=64
+        if (fc.gu_type == 12 || fc.gu_type == 8) {
+            const int R = 64, rr = R * n_used;
+            std::vector<int32_t> oob(static_cast<size_t>(rr));
+            for (int t = 0; t < R; ++t) {
+                oob[static_cast<size_t>(t * n_used + 0)] = 599;                   // hot OOB (cnt=64)
+                oob[static_cast<size_t>(t * n_used + 1)] = (t < 20) ? 512 : 555;  // hot OOB boundary 512 + 555
+                oob[static_cast<size_t>(t * n_used + 2)] = (t < 10) ? 7 : (520 + (t % 70));
+                for (int u = 3; u < n_used; ++u) {
+                    oob[static_cast<size_t>(t * n_used + u)] = (t * 13 + u * 71) % n_expert;
+                }
+            }
+            run_one(R, "oob600", oob, 7.0f, true);
+        }
+
+        cudaFree(const_cast<void**>(d_table));
+        for (void* b : d_blobs) cudaFree(b);
+    }
+
+    // 6) Non-default shapes & tight/unaligned buffers:
+    //    - Q8_0 with n_ff=128 (nb=4, (nb & 7) != 0) & 384x128 (nb=12/4) & 512x160 (nb=5): !aligned16 Q8_0 fallback
+    //    - Tight exact-size Q6_K & Q8_0 buffers at R=48/64: right-edge cp_async16_z OOB guard at last row & block
+    //    - 2B-unaligned Q6_K buffer at R=48: !aligned16 Q6_K fallback on both GU and Down
+    auto run_small_shape = [&](const FormatCase& fc, int embd_s, int ff_s, int R, size_t unalign_bytes) {
+        const int rr = R * n_used, nexp_s = 64;
+        const size_t gu_b = k::native_mmvq_weight_bytes(fc.gu_type, embd_s, ff_s);
+        const size_t d_b = k::native_mmvq_weight_bytes(fc.d_type, ff_s, embd_s);
+        std::vector<void*> raw_blobs_s(static_cast<size_t>(nexp_s), nullptr);
+        std::vector<void*> tab_ptrs(static_cast<size_t>(nexp_s), nullptr);
+        for (int e = 0; e < nexp_s; ++e) {
+            auto wg = make_random_weights(fc.gu_type, embd_s, ff_s, rng);
+            auto wu = make_random_weights(fc.gu_type, embd_s, ff_s, rng);
+            auto wd = make_random_weights(fc.d_type, ff_s, embd_s, rng);
+            std::vector<uint8_t> blob(unalign_bytes + 2 * gu_b + d_b, 0);
+            std::memcpy(blob.data() + unalign_bytes, wg.data(), gu_b);
+            std::memcpy(blob.data() + unalign_bytes + gu_b, wu.data(), gu_b);
+            std::memcpy(blob.data() + unalign_bytes + 2 * gu_b, wd.data(), d_b);
+            raw_blobs_s[static_cast<size_t>(e)] = upload(blob);
+            tab_ptrs[static_cast<size_t>(e)] =
+                static_cast<uint8_t*>(raw_blobs_s[static_cast<size_t>(e)]) + unalign_bytes;
+        }
+        const void* const* tab_s = reinterpret_cast<const void* const*>(upload(tab_ptrs));
+        std::vector<int32_t> h_ids_s(static_cast<size_t>(rr));
+        for (int t = 0; t < R; ++t) {
+            h_ids_s[static_cast<size_t>(t * n_used + 0)] = 0;  // cnt=R multi-tile hot (>32)
+            h_ids_s[static_cast<size_t>(t * n_used + 1)] = (t < 12) ? 1 : (2 + (t % 40));
+            for (int u = 2; u < n_used; ++u) h_ids_s[static_cast<size_t>(t * n_used + u)] = (t * 5 + u) % nexp_s;
+        }
+        ck(cudaMemcpyAsync(d_ids, h_ids_s.data(), static_cast<size_t>(rr) * sizeof(int32_t),
+                           cudaMemcpyHostToDevice, st),
+           "h2d small ids");
+        void* d_xq_s = nullptr;
+        ck(cudaMalloc(&d_xq_s, static_cast<size_t>(R) * k::native_q8_1_bytes(embd_s)), "small xq");
+        quantize_q8_1_rows(d_x, d_xq_s, embd_s, R, k::native_q8_1_bytes(embd_s), st);
+
+        p::PolyMoeFusedArgs fa;
+        fa.table = tab_s; fa.ids = d_ids; fa.up_off = gu_b; fa.down_off = 2 * gu_b;
+        fa.xq = d_xq_s; fa.hq = d_hq; fa.grp_bytes = grp_cap;
+        fa.gate_scale = d_gs; fa.up_scale = d_us; fa.clamp_limit = 7.0f;
+        fa.n_tok = R; fa.n_used = n_used; fa.n_embd = embd_s; fa.n_ff = ff_s;
+
+        p::poly_moe_hybrid_tc_set(0);
+        fa.out = d_out_ref; fa.grp_buf = d_grp_ref;
+        ck(cudaMemsetAsync(d_out_ref, 0, static_cast<size_t>(rr) * embd_s * sizeof(float), st), "zero sref");
+        p::poly_moe_fused_run(fc.gu_type, fc.d_type, fa, st);
+        const auto ref = download(d_out_ref, static_cast<size_t>(rr) * embd_s);
+
+        p::poly_moe_hybrid_tc_set(1);
+        fa.out = d_out_hyb; fa.grp_buf = d_grp_hyb;
+        ck(cudaMemsetAsync(d_out_hyb, 0, static_cast<size_t>(rr) * embd_s * sizeof(float), st), "zero shyb");
+        p::poly_moe_fused_run(fc.gu_type, fc.d_type, fa, st);
+        const auto got = download(d_out_hyb, static_cast<size_t>(rr) * embd_s);
+
+        check_compare_hybrid_tc(std::string("HYB_TC ") + fc.name + " " + std::to_string(embd_s) + "x" +
+                                std::to_string(ff_s) + " R=" + std::to_string(R) +
+                                (unalign_bytes ? " unal" : " tight"),
+                                ref, got);
+        cudaFree(d_xq_s);
+        cudaFree(const_cast<void**>(tab_s));
+        for (void* b : raw_blobs_s) cudaFree(b);
+    };
+    run_small_shape({8,  8,  "Q8_0+Q8_0"}, 512, 128, 48, 0);
+    run_small_shape({8,  8,  "Q8_0+Q8_0"}, 384, 128, 48, 0);
+    run_small_shape({8,  8,  "Q8_0+Q8_0"}, 512, 160, 48, 0);
+    run_small_shape({8,  8,  "Q8_0+Q8_0"}, 512, 256, 64, 0);
+    run_small_shape({14, 14, "Q6_K+Q6_K"}, 512, 256, 48, 0);
+    run_small_shape({14, 14, "Q6_K+Q6_K"}, 512, 256, 64, 0);
+    run_small_shape({14, 14, "Q6_K+Q6_K"}, 512, 256, 48, 2);
+
+    p::poly_moe_fused_set_tiled(-1);
+    p::poly_moe_fused_set_nt512(-1);
+    p::poly_moe_fused_set_force_group(-1);
+    cudaFree(d_x); cudaFree(d_gs); cudaFree(d_us); cudaFree(d_xq); cudaFree(d_hq);
+    cudaFree(d_grp_ref); cudaFree(d_grp_hyb); cudaFree(d_out_ref); cudaFree(d_out_hyb); cudaFree(d_ids);
+}
+
+void run_hybrid_tc_cuda_graph_test(std::mt19937& rng) {
+    const int n_embd = 2048, n_ff = 512, n_used = 8, n_expert = 600, n_pool = 32;
+    const int max_n = 64;
+    const int max_rr = max_n * n_used;
+    const float inf = std::numeric_limits<float>::infinity();
+    const FormatCase kFmts[] = {
+        {12, 14, "Q4_K+Q6_K"},
+        {13, 13, "Q5_K+Q5_K"},
+        {14, 14, "Q6_K+Q6_K"},
+        {8,  8,  "Q8_0+Q8_0"},
+    };
+
+    cudaStream_t gst = nullptr;
+    ck(cudaStreamCreateWithFlags(&gst, cudaStreamNonBlocking), "hyb graph stream");
+
+    std::normal_distribution<float> nd(0.0f, 0.7f);
+    std::vector<float> h_x(static_cast<size_t>(max_n) * n_embd);
+    for (float& v : h_x) v = nd(rng);
+    float* d_x = upload(h_x);
+
+    const size_t xq_row = k::native_q8_1_bytes(n_embd);
+    const size_t hq_row = k::native_q8_1_bytes(n_ff);
+    const size_t grp_cap = std::max(k::kMmvqIdsGroupBytes, p::kPolyMoeGroupBytes);
+    void *d_xq = nullptr, *d_hq = nullptr, *d_grp_g = nullptr, *d_grp_e = nullptr;
+    float *d_out_g0 = nullptr, *d_out_g1 = nullptr, *d_out_e0 = nullptr, *d_out_e1 = nullptr;
+    int32_t *d_ids0 = nullptr, *d_ids1 = nullptr;
+    ck(cudaMalloc(&d_xq, static_cast<size_t>(max_n) * xq_row), "hg xq");
+    ck(cudaMalloc(&d_hq, static_cast<size_t>(max_rr) * hq_row), "hg hq");
+    ck(cudaMalloc(&d_grp_g, grp_cap), "hg grp_g");
+    ck(cudaMalloc(&d_grp_e, grp_cap), "hg grp_e");
+    ck(cudaMalloc(&d_out_g0, static_cast<size_t>(max_rr) * n_embd * sizeof(float)), "hg out_g0");
+    ck(cudaMalloc(&d_out_g1, static_cast<size_t>(max_rr) * n_embd * sizeof(float)), "hg out_g1");
+    ck(cudaMalloc(&d_out_e0, static_cast<size_t>(max_rr) * n_embd * sizeof(float)), "hg out_e0");
+    ck(cudaMalloc(&d_out_e1, static_cast<size_t>(max_rr) * n_embd * sizeof(float)), "hg out_e1");
+    ck(cudaMalloc(&d_ids0, static_cast<size_t>(max_rr) * sizeof(int32_t)), "hg ids0");
+    ck(cudaMalloc(&d_ids1, static_cast<size_t>(max_rr) * sizeof(int32_t)), "hg ids1");
+    quantize_q8_1_rows(d_x, d_xq, n_embd, max_n, xq_row, gst);
+
+    HybridTcGuard hguard(1);
+    p::poly_moe_fused_set_nt512(-1);
+    p::poly_moe_fused_set_force_group(-1);
+    p::poly_moe_fused_set_tiled(1);
+    // Pre-allocate side stream, events, and cold scratch for (dev, gst) outside capture.
+    p::poly_moe_hybrid_tc_prepare(p::kPolyMoeMaxGroupSlots, n_ff, gst);
+
+    const cudaStreamCaptureMode kModes[2] = {
+        cudaStreamCaptureModeThreadLocal,
+        cudaStreamCaptureModeGlobal,
+    };
+    const char* kModeNames[2] = {"ThreadLocal", "Global"};
+
+    for (const FormatCase& fc : kFmts) {
+        const size_t gu_bytes = k::native_mmvq_weight_bytes(fc.gu_type, n_embd, n_ff);
+        const size_t gu2 = 2 * gu_bytes;
+        const size_t d_bytes = k::native_mmvq_weight_bytes(fc.d_type, n_ff, n_embd);
+        std::vector<void*> d_blobs(static_cast<size_t>(n_pool), nullptr);
+        for (int b = 0; b < n_pool; ++b) {
+            auto wg = make_random_weights(fc.gu_type, n_embd, n_ff, rng);
+            auto wu = make_random_weights(fc.gu_type, n_embd, n_ff, rng);
+            auto wd = make_random_weights(fc.d_type, n_ff, n_embd, rng);
+            std::vector<uint8_t> blob(gu2 + d_bytes);
+            std::memcpy(blob.data(), wg.data(), gu_bytes);
+            std::memcpy(blob.data() + gu_bytes, wu.data(), gu_bytes);
+            std::memcpy(blob.data() + gu2, wd.data(), d_bytes);
+            d_blobs[static_cast<size_t>(b)] = upload(blob);
+        }
+        std::vector<void*> h_table(static_cast<size_t>(n_expert));
+        for (int e = 0; e < n_expert; ++e) h_table[static_cast<size_t>(e)] = d_blobs[static_cast<size_t>(e % n_pool)];
+        const void* const* d_table = reinterpret_cast<const void* const*>(upload(h_table));
+
+        for (int R : {33, 48, 64}) {
+            const int rr = R * n_used;
+            std::vector<std::vector<int32_t>> replays;
+            replays.push_back(make_skew_ids(R, n_used, rng));
+            {
+                std::vector<int32_t> all_hot(static_cast<size_t>(rr));
+                for (int t = 0; t < R; ++t)
+                    for (int u = 0; u < n_used; ++u) all_hot[static_cast<size_t>(t * n_used + u)] = u * 2;
+                replays.push_back(std::move(all_hot));
+            }
+            {
+                std::vector<int32_t> all_cold(static_cast<size_t>(rr));
+                for (int i = 0; i < rr; ++i) all_cold[static_cast<size_t>(i)] = i;
+                replays.push_back(std::move(all_cold));
+            }
+            {
+                std::vector<int32_t> oob(static_cast<size_t>(rr));
+                for (int t = 0; t < R; ++t) {
+                    oob[static_cast<size_t>(t * n_used + 0)] = 599;
+                    oob[static_cast<size_t>(t * n_used + 1)] = 512;
+                    for (int u = 2; u < n_used; ++u) oob[static_cast<size_t>(t * n_used + u)] = (t * 17 + u * 53) % n_expert;
+                }
+                replays.push_back(std::move(oob));
+            }
+
+            for (int m = 0; m < 2; ++m) {
+                ck(cudaMemcpyAsync(d_ids0, replays[0].data(), static_cast<size_t>(rr) * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, gst),
+                   "seed hg ids0");
+                ck(cudaMemcpyAsync(d_ids1, replays[1].data(), static_cast<size_t>(rr) * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, gst),
+                   "seed hg ids1");
+                ck(cudaStreamSynchronize(gst), "sync pre-capture hg");
+
+                p::PolyMoeFusedArgs fa0{};
+                fa0.table = d_table; fa0.ids = d_ids0; fa0.up_off = gu_bytes; fa0.down_off = gu2;
+                fa0.xq = d_xq; fa0.hq = d_hq; fa0.out = d_out_g0; fa0.grp_buf = d_grp_g;
+                fa0.grp_bytes = grp_cap; fa0.clamp_limit = inf;
+                fa0.n_tok = R; fa0.n_used = n_used; fa0.n_embd = n_embd; fa0.n_ff = n_ff;
+                p::PolyMoeFusedArgs fa1 = fa0;
+                fa1.ids = d_ids1;
+                fa1.out = d_out_g1;
+
+                // Capture two back-to-back hybrid TC calls into one CUDA Graph to test event & scratch reuse.
+                cudaGraph_t graph = nullptr;
+                cudaGraphExec_t exec = nullptr;
+                ck(cudaStreamBeginCapture(gst, kModes[m]), "hg begin capture");
+                const bool ok0 = p::poly_moe_fused_run(fc.gu_type, fc.d_type, fa0, gst);
+                const bool ok1 = p::poly_moe_fused_run(fc.gu_type, fc.d_type, fa1, gst);
+                ck(cudaStreamEndCapture(gst, &graph), "hg end capture");
+                if (!ok0 || !ok1) {
+                    std::fprintf(stderr, "hybrid TC capture returned false (%s %s R=%d)\n", fc.name, kModeNames[m], R);
+                    ++g_failures;
+                    if (graph) cudaGraphDestroy(graph);
+                    continue;
+                }
+                ck(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "hg instantiate");
+
+                const char* kRNames[4] = {"skew", "all_hot", "all_cold", "oob600"};
+                for (size_t r = 0; r < replays.size(); ++r) {
+                    const size_t r2 = (r + 1) % replays.size();
+                    ck(cudaMemsetAsync(d_out_g0, 0, static_cast<size_t>(rr) * n_embd * sizeof(float), gst), "zero g0");
+                    ck(cudaMemsetAsync(d_out_g1, 0, static_cast<size_t>(rr) * n_embd * sizeof(float), gst), "zero g1");
+                    ck(cudaMemcpyAsync(d_ids0, replays[r].data(), static_cast<size_t>(rr) * sizeof(int32_t),
+                                       cudaMemcpyHostToDevice, gst),
+                       "h2d replay ids0");
+                    ck(cudaMemcpyAsync(d_ids1, replays[r2].data(), static_cast<size_t>(rr) * sizeof(int32_t),
+                                       cudaMemcpyHostToDevice, gst),
+                       "h2d replay ids1");
+                    ck(cudaGraphLaunch(exec, gst), "hg launch");
+                    const auto g0 = download(d_out_g0, static_cast<size_t>(rr) * n_embd);
+                    const auto g1 = download(d_out_g1, static_cast<size_t>(rr) * n_embd);
+
+                    // Eager hybrid TC on the exact same inputs -> must match bit-for-bit (0-ULP).
+                    p::PolyMoeFusedArgs fe0 = fa0; fe0.out = d_out_e0; fe0.grp_buf = d_grp_e;
+                    p::PolyMoeFusedArgs fe1 = fa1; fe1.out = d_out_e1; fe1.grp_buf = d_grp_e;
+                    ck(cudaMemsetAsync(d_out_e0, 0, static_cast<size_t>(rr) * n_embd * sizeof(float), gst), "zero e0");
+                    ck(cudaMemsetAsync(d_out_e1, 0, static_cast<size_t>(rr) * n_embd * sizeof(float), gst), "zero e1");
+                    p::poly_moe_fused_run(fc.gu_type, fc.d_type, fe0, gst);
+                    p::poly_moe_fused_run(fc.gu_type, fc.d_type, fe1, gst);
+                    const auto e0 = download(d_out_e0, static_cast<size_t>(rr) * n_embd);
+                    const auto e1 = download(d_out_e1, static_cast<size_t>(rr) * n_embd);
+
+                    const std::string tag = std::string("HYB_GRAPH(") + kModeNames[m] + ") " + fc.name +
+                                            " R=" + std::to_string(R) + " " + kRNames[r];
+                    check_compare(tag + " L0", e0, g0, true);
+                    check_compare(tag + " L1", e1, g1, true);
+                }
+
+                ck(cudaGraphExecDestroy(exec), "hg destroy exec");
+                ck(cudaGraphDestroy(graph), "hg destroy graph");
+            }
+        }
+
+        cudaFree(const_cast<void**>(d_table));
+        for (void* b : d_blobs) cudaFree(b);
+    }
+
+    // Verify capture-time fallback safety when hq_need > prepared d_hq_cold capacity (must NOT call cudaMalloc in capture).
+    // Prepared capacity above is 512 * (512/32) * 36 = 294,912 B; R=64, ff_big=1024 needs 512 * 32 * 36 = 589,824 B.
+    {
+        const int ff_big = 1024, R = 64, rr = R * n_used;
+        const size_t gu_b = k::native_mmvq_weight_bytes(12, n_embd, ff_big);
+        const size_t d_b = k::native_mmvq_weight_bytes(14, ff_big, n_embd);
+        auto wg = make_random_weights(12, n_embd, ff_big, rng);
+        auto wu = make_random_weights(12, n_embd, ff_big, rng);
+        auto wd = make_random_weights(14, ff_big, n_embd, rng);
+        std::vector<uint8_t> blob(2 * gu_b + d_b);
+        std::memcpy(blob.data(), wg.data(), gu_b);
+        std::memcpy(blob.data() + gu_b, wu.data(), gu_b);
+        std::memcpy(blob.data() + 2 * gu_b, wd.data(), d_b);
+        void* d_blob = upload(blob);
+        std::vector<void*> h_tab(static_cast<size_t>(n_expert), d_blob);
+        const void* const* d_tab = reinterpret_cast<const void* const*>(upload(h_tab));
+        void* d_hq_big = nullptr;
+        ck(cudaMalloc(&d_hq_big, static_cast<size_t>(rr) * k::native_q8_1_bytes(ff_big)), "hq_big");
+        const auto h_ids = make_skew_ids(R, n_used, rng);
+        ck(cudaMemcpyAsync(d_ids0, h_ids.data(), static_cast<size_t>(rr) * sizeof(int32_t),
+                           cudaMemcpyHostToDevice, gst),
+           "h2d big ids");
+        ck(cudaStreamSynchronize(gst), "sync big pre-cap");
+
+        p::PolyMoeFusedArgs fa{};
+        fa.table = d_tab; fa.ids = d_ids0; fa.up_off = gu_b; fa.down_off = 2 * gu_b;
+        fa.xq = d_xq; fa.hq = d_hq_big; fa.out = d_out_g0; fa.grp_buf = d_grp_g;
+        fa.grp_bytes = grp_cap; fa.clamp_limit = inf;
+        fa.n_tok = R; fa.n_used = n_used; fa.n_embd = n_embd; fa.n_ff = ff_big;
+
+        // Capture without preparing for ff_big -> must cleanly fall back to #1156 without cudaMalloc error.
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        ck(cudaStreamBeginCapture(gst, cudaStreamCaptureModeGlobal), "hg fallback begin capture");
+        const bool ok = p::poly_moe_fused_run(12, 14, fa, gst);
+        ck(cudaStreamEndCapture(gst, &graph), "hg fallback end capture");
+        if (!ok) {
+            std::printf("%-58s returned false  FAIL\n", "HYB_GRAPH capture unready-scratch fallback");
+            ++g_failures;
+        } else {
+            ck(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "hg fallback instantiate");
+            ck(cudaMemsetAsync(d_out_g0, 0, static_cast<size_t>(rr) * n_embd * sizeof(float), gst), "zero fb g");
+            ck(cudaGraphLaunch(exec, gst), "hg fallback launch");
+            const auto got = download(d_out_g0, static_cast<size_t>(rr) * n_embd);
+
+            p::poly_moe_hybrid_tc_set(0);
+            fa.out = d_out_e0; fa.grp_buf = d_grp_e;
+            ck(cudaMemsetAsync(d_out_e0, 0, static_cast<size_t>(rr) * n_embd * sizeof(float), gst), "zero fb ref");
+            p::poly_moe_fused_run(12, 14, fa, gst);
+            const auto ref = download(d_out_e0, static_cast<size_t>(rr) * n_embd);
+            check_compare("HYB_GRAPH capture unready-scratch fallback (0-ULP)", ref, got, true);
+            ck(cudaGraphExecDestroy(exec), "hg fallback destroy exec");
+        }
+        if (graph) ck(cudaGraphDestroy(graph), "hg fallback destroy graph");
+        cudaFree(d_hq_big);
+        cudaFree(const_cast<void**>(d_tab));
+        cudaFree(d_blob);
+    }
+
+    p::poly_moe_fused_set_tiled(-1);
+    p::poly_moe_fused_set_nt512(-1);
+    p::poly_moe_fused_set_force_group(-1);
+    cudaFree(d_x); cudaFree(d_xq); cudaFree(d_hq);
+    cudaFree(d_grp_g); cudaFree(d_grp_e);
+    cudaFree(d_out_g0); cudaFree(d_out_g1); cudaFree(d_out_e0); cudaFree(d_out_e1);
+    cudaFree(d_ids0); cudaFree(d_ids1);
+    ck(cudaStreamDestroy(gst), "hyb graph stream destroy");
+}
+
+// Exercise 2 distinct non-blocking streams concurrently calling poly_moe_hybrid_tc_run on the same GPU
+// (both eager interleaved and concurrent CUDA Graph replay), verifying per-(dev, stream) isolation.
+void run_hybrid_tc_multi_stream_test(std::mt19937& rng) {
+    const int n_embd = 2048, n_ff = 512, n_used = 8, n_expert = 600, n_pool = 16;
+    const int R1 = 64, rr1 = R1 * n_used;
+    const int R2 = 48, rr2 = R2 * n_used;
+    const float inf = std::numeric_limits<float>::infinity();
+
+    cudaStream_t s1 = nullptr, s2 = nullptr;
+    ck(cudaStreamCreateWithFlags(&s1, cudaStreamNonBlocking), "ms stream s1");
+    ck(cudaStreamCreateWithFlags(&s2, cudaStreamNonBlocking), "ms stream s2");
+
+    std::normal_distribution<float> nd(0.0f, 0.7f);
+    std::vector<float> h_x1(static_cast<size_t>(R1) * n_embd);
+    std::vector<float> h_x2(static_cast<size_t>(R2) * n_embd);
+    for (float& v : h_x1) v = nd(rng);
+    for (float& v : h_x2) v = nd(rng);
+    float* d_x1 = upload(h_x1);
+    float* d_x2 = upload(h_x2);
+
+    std::uniform_real_distribution<float> sd(0.5f, 1.5f);
+    std::vector<float> h_gs(static_cast<size_t>(n_expert)), h_us(static_cast<size_t>(n_expert));
+    for (int e = 0; e < n_expert; ++e) {
+        h_gs[static_cast<size_t>(e)] = sd(rng);
+        h_us[static_cast<size_t>(e)] = sd(rng);
+    }
+    float* d_gs = upload(h_gs);
+    float* d_us = upload(h_us);
+
+    auto make_table = [&](int gu_type, int d_type, std::vector<void*>& out_blobs, size_t& out_gu_b) {
+        const size_t gu_b = k::native_mmvq_weight_bytes(gu_type, n_embd, n_ff);
+        const size_t d_b = k::native_mmvq_weight_bytes(d_type, n_ff, n_embd);
+        out_gu_b = gu_b;
+        out_blobs.resize(static_cast<size_t>(n_pool), nullptr);
+        for (int b = 0; b < n_pool; ++b) {
+            auto wg = make_random_weights(gu_type, n_embd, n_ff, rng);
+            auto wu = make_random_weights(gu_type, n_embd, n_ff, rng);
+            auto wd = make_random_weights(d_type, n_ff, n_embd, rng);
+            std::vector<uint8_t> blob(2 * gu_b + d_b);
+            std::memcpy(blob.data(), wg.data(), gu_b);
+            std::memcpy(blob.data() + gu_b, wu.data(), gu_b);
+            std::memcpy(blob.data() + 2 * gu_b, wd.data(), d_b);
+            out_blobs[static_cast<size_t>(b)] = upload(blob);
+        }
+        std::vector<void*> h_tab(static_cast<size_t>(n_expert));
+        for (int e = 0; e < n_expert; ++e) h_tab[static_cast<size_t>(e)] = out_blobs[static_cast<size_t>(e % n_pool)];
+        return reinterpret_cast<const void* const*>(upload(h_tab));
+    };
+
+    std::vector<void*> blobs1, blobs2;
+    size_t gu_b1 = 0, gu_b2 = 0;
+    const void* const* d_tab1 = make_table(12, 14, blobs1, gu_b1);  // Q4_K + Q6_K on s1
+    const void* const* d_tab2 = make_table(8,  8,  blobs2, gu_b2);  // Q8_0 + Q8_0 on s2
+
+    auto h_ids1 = make_skew_ids(R1, n_used, rng);
+    h_ids1[0] = 599;
+    h_ids1[1] = 512;
+    const auto h_ids2 = make_skew_ids(R2, n_used, rng);
+    int32_t* d_ids1 = upload(h_ids1);
+    int32_t* d_ids2 = upload(h_ids2);
+
+    const size_t xq_row = k::native_q8_1_bytes(n_embd);
+    const size_t hq_row = k::native_q8_1_bytes(n_ff);
+    const size_t grp_cap = std::max(k::kMmvqIdsGroupBytes, p::kPolyMoeGroupBytes);
+    void *d_xq1 = nullptr, *d_xq2 = nullptr, *d_hq1 = nullptr, *d_hq2 = nullptr;
+    void *d_grp1 = nullptr, *d_grp2 = nullptr;
+    float *d_out1 = nullptr, *d_out2 = nullptr;
+    ck(cudaMalloc(&d_xq1, static_cast<size_t>(R1) * xq_row), "ms xq1");
+    ck(cudaMalloc(&d_xq2, static_cast<size_t>(R2) * xq_row), "ms xq2");
+    ck(cudaMalloc(&d_hq1, static_cast<size_t>(rr1) * hq_row), "ms hq1");
+    ck(cudaMalloc(&d_hq2, static_cast<size_t>(rr2) * hq_row), "ms hq2");
+    ck(cudaMalloc(&d_grp1, grp_cap), "ms grp1");
+    ck(cudaMalloc(&d_grp2, grp_cap), "ms grp2");
+    ck(cudaMalloc(&d_out1, static_cast<size_t>(rr1) * n_embd * sizeof(float)), "ms out1");
+    ck(cudaMalloc(&d_out2, static_cast<size_t>(rr2) * n_embd * sizeof(float)), "ms out2");
+    quantize_q8_1_rows(d_x1, d_xq1, n_embd, R1, xq_row, s1);
+    quantize_q8_1_rows(d_x2, d_xq2, n_embd, R2, xq_row, s2);
+    ck(cudaStreamSynchronize(s1), "ms sync q1");
+    ck(cudaStreamSynchronize(s2), "ms sync q2");
+
+    p::PolyMoeFusedArgs fa1{};
+    fa1.table = d_tab1; fa1.ids = d_ids1; fa1.up_off = gu_b1; fa1.down_off = 2 * gu_b1;
+    fa1.xq = d_xq1; fa1.hq = d_hq1; fa1.out = d_out1; fa1.grp_buf = d_grp1; fa1.grp_bytes = grp_cap;
+    fa1.clamp_limit = inf; fa1.n_tok = R1; fa1.n_used = n_used; fa1.n_embd = n_embd; fa1.n_ff = n_ff;
+
+    p::PolyMoeFusedArgs fa2{};
+    fa2.table = d_tab2; fa2.ids = d_ids2; fa2.up_off = gu_b2; fa2.down_off = 2 * gu_b2;
+    fa2.xq = d_xq2; fa2.hq = d_hq2; fa2.out = d_out2; fa2.grp_buf = d_grp2; fa2.grp_bytes = grp_cap;
+    fa2.gate_scale = d_gs; fa2.up_scale = d_us; fa2.clamp_limit = 7.0f;
+    fa2.n_tok = R2; fa2.n_used = n_used; fa2.n_embd = n_embd; fa2.n_ff = n_ff;
+
+    HybridTcGuard hguard(0);
+    p::poly_moe_fused_set_nt512(-1);
+    p::poly_moe_fused_set_force_group(-1);
+    p::poly_moe_fused_set_tiled(1);
+
+    // 1) Sequential #1156 SIMT references
+    ck(cudaMemsetAsync(d_out1, 0, static_cast<size_t>(rr1) * n_embd * sizeof(float), s1), "ms zero ref1");
+    p::poly_moe_fused_run(12, 14, fa1, s1);
+    const auto simt1 = download(d_out1, static_cast<size_t>(rr1) * n_embd);
+
+    ck(cudaMemsetAsync(d_out2, 0, static_cast<size_t>(rr2) * n_embd * sizeof(float), s2), "ms zero ref2");
+    p::poly_moe_fused_run(8, 8, fa2, s2);
+    const auto simt2 = download(d_out2, static_cast<size_t>(rr2) * n_embd);
+
+    // 2) Sequential hybrid TC references (prepare s1 explicitly; verify unprepared s2 falls back in capture,
+    //    then let s2 lazily allocate in eager mode)
+    p::poly_moe_hybrid_tc_set(1);
+    p::poly_moe_hybrid_tc_prepare(p::kPolyMoeMaxGroupSlots, n_ff, s1);
+
+    // Capturing on unprepared s2 while s1 is prepared must NOT touch s1's state or allocate inside capture.
+    {
+        cudaGraph_t gu = nullptr;
+        cudaGraphExec_t eu = nullptr;
+        ck(cudaStreamBeginCapture(s2, cudaStreamCaptureModeGlobal), "ms unprep cap s2");
+        const bool ok_u = p::poly_moe_fused_run(8, 8, fa2, s2);
+        ck(cudaStreamEndCapture(s2, &gu), "ms unprep end s2");
+        if (!ok_u) {
+            std::printf("%-58s returned false  FAIL\n", "HYB_GRAPH unprepared-stream capture fallback");
+            ++g_failures;
+        } else {
+            ck(cudaGraphInstantiate(&eu, gu, nullptr, nullptr, 0), "ms unprep inst");
+            ck(cudaMemsetAsync(d_out2, 0, static_cast<size_t>(rr2) * n_embd * sizeof(float), s2), "ms unprep zero");
+            ck(cudaGraphLaunch(eu, s2), "ms unprep launch");
+            const auto u2 = download(d_out2, static_cast<size_t>(rr2) * n_embd);
+            check_compare("HYB_GRAPH unprepared-stream capture fallback (0-ULP)", simt2, u2, true);
+            ck(cudaGraphExecDestroy(eu), "ms unprep destroy exec");
+        }
+        if (gu) ck(cudaGraphDestroy(gu), "ms unprep destroy graph");
+    }
+
+    ck(cudaMemsetAsync(d_out1, 0, static_cast<size_t>(rr1) * n_embd * sizeof(float), s1), "ms zero seq1");
+    p::poly_moe_fused_run(12, 14, fa1, s1);
+    const auto seq1 = download(d_out1, static_cast<size_t>(rr1) * n_embd);
+
+    ck(cudaMemsetAsync(d_out2, 0, static_cast<size_t>(rr2) * n_embd * sizeof(float), s2), "ms zero seq2");
+    p::poly_moe_fused_run(8, 8, fa2, s2);
+    const auto seq2 = download(d_out2, static_cast<size_t>(rr2) * n_embd);
+
+    // 3) Interleaved concurrent eager runs on s1 and s2 with zero inter-stream synchronization
+    ck(cudaMemsetAsync(d_out1, 0, static_cast<size_t>(rr1) * n_embd * sizeof(float), s1), "ms zero conc1");
+    ck(cudaMemsetAsync(d_out2, 0, static_cast<size_t>(rr2) * n_embd * sizeof(float), s2), "ms zero conc2");
+    for (int it = 0; it < 6; ++it) {
+        p::poly_moe_fused_run(12, 14, fa1, s1);
+        p::poly_moe_fused_run(8, 8, fa2, s2);
+    }
+    const auto conc1 = download(d_out1, static_cast<size_t>(rr1) * n_embd);
+    const auto conc2 = download(d_out2, static_cast<size_t>(rr2) * n_embd);
+
+    check_compare("HYB_TC multi-stream s1 Q4K+Q6K R=64 conc vs seq (0-ULP)", seq1, conc1, true);
+    check_compare("HYB_TC multi-stream s2 Q80+Q80 R=48 conc vs seq (0-ULP)", seq2, conc2, true);
+    check_compare_hybrid_tc("HYB_TC multi-stream s1 Q4K+Q6K R=64 vs SIMT", simt1, conc1);
+    check_compare_hybrid_tc("HYB_TC multi-stream s2 Q80+Q80 R=48 vs SIMT", simt2, conc2);
+
+    // 4) Concurrent CUDA Graph replay on s1 and s2 simultaneously
+    cudaGraph_t g1 = nullptr, g2 = nullptr;
+    cudaGraphExec_t e1 = nullptr, e2 = nullptr;
+    ck(cudaStreamBeginCapture(s1, cudaStreamCaptureModeThreadLocal), "ms cap s1");
+    p::poly_moe_fused_run(12, 14, fa1, s1);
+    ck(cudaStreamEndCapture(s1, &g1), "ms end s1");
+    ck(cudaStreamBeginCapture(s2, cudaStreamCaptureModeThreadLocal), "ms cap s2");
+    p::poly_moe_fused_run(8, 8, fa2, s2);
+    ck(cudaStreamEndCapture(s2, &g2), "ms end s2");
+    ck(cudaGraphInstantiate(&e1, g1, nullptr, nullptr, 0), "ms inst g1");
+    ck(cudaGraphInstantiate(&e2, g2, nullptr, nullptr, 0), "ms inst g2");
+
+    ck(cudaMemsetAsync(d_out1, 0, static_cast<size_t>(rr1) * n_embd * sizeof(float), s1), "ms zero cg1");
+    ck(cudaMemsetAsync(d_out2, 0, static_cast<size_t>(rr2) * n_embd * sizeof(float), s2), "ms zero cg2");
+    for (int it = 0; it < 4; ++it) {
+        ck(cudaGraphLaunch(e1, s1), "ms launch e1");
+        ck(cudaGraphLaunch(e2, s2), "ms launch e2");
+    }
+    const auto cg1 = download(d_out1, static_cast<size_t>(rr1) * n_embd);
+    const auto cg2 = download(d_out2, static_cast<size_t>(rr2) * n_embd);
+    check_compare("HYB_GRAPH multi-stream s1 concurrent replay (0-ULP)", seq1, cg1, true);
+    check_compare("HYB_GRAPH multi-stream s2 concurrent replay (0-ULP)", seq2, cg2, true);
+
+    ck(cudaGraphExecDestroy(e1), "ms destroy e1");
+    ck(cudaGraphExecDestroy(e2), "ms destroy e2");
+    ck(cudaGraphDestroy(g1), "ms destroy g1");
+    ck(cudaGraphDestroy(g2), "ms destroy g2");
+
+    p::poly_moe_fused_set_tiled(-1);
+    p::poly_moe_fused_set_nt512(-1);
+    p::poly_moe_fused_set_force_group(-1);
+    cudaFree(const_cast<void**>(d_tab1));
+    cudaFree(const_cast<void**>(d_tab2));
+    for (void* b : blobs1) cudaFree(b);
+    for (void* b : blobs2) cudaFree(b);
+    cudaFree(d_ids1); cudaFree(d_ids2);
+    cudaFree(d_x1); cudaFree(d_x2); cudaFree(d_gs); cudaFree(d_us);
+    cudaFree(d_xq1); cudaFree(d_xq2); cudaFree(d_hq1); cudaFree(d_hq2);
+    cudaFree(d_grp1); cudaFree(d_grp2); cudaFree(d_out1); cudaFree(d_out2);
+    ck(cudaStreamDestroy(s1), "ms destroy s1");
+    ck(cudaStreamDestroy(s2), "ms destroy s2");
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1681,10 +2448,15 @@ int main(int argc, char** argv) {
 
     test_tiled_default_off();
     test_q3_opt_default_off();
+    test_hybrid_tc_default_off();
 
     if (!bench_only) {
 
-    const FormatCase kCases[] = {
+    // Isolate legacy SIMT & tiled 0-ULP suites from STRATA_POLY_CUDA_MOE_HYBRID_TC=1 in the environment.
+    {
+        HybridTcGuard force_simt(0);
+
+        const FormatCase kCases[] = {
         {16, 16, "IQ2_XXS"},
         {17, 17, "IQ2_XS"},
         {22, 22, "IQ2_S"},
@@ -1804,12 +2576,19 @@ int main(int argc, char** argv) {
     run_exact8x8({13, 13, "Q5_K(8x8)"});
 
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
-    run_tiled_parity_suite(rng, st);
-    run_tiled_hostile_600_test(rng, st);
-    run_tiled_cuda_graph_test(rng, st);
-    run_tiled_wide4096_test(rng, st);
-    run_tiled_max_smem_sgrid_test(rng, st);
-    run_q3_opt_parity_suite(rng, st);
+        run_tiled_parity_suite(rng, st);
+        run_tiled_hostile_600_test(rng, st);
+        run_tiled_cuda_graph_test(rng, st);
+        run_tiled_wide4096_test(rng, st);
+        run_tiled_max_smem_sgrid_test(rng, st);
+        run_q3_opt_parity_suite(rng, st);
+#endif
+    }
+
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+    run_hybrid_tc_parity_suite(rng, st);
+    run_hybrid_tc_cuda_graph_test(rng);
+    run_hybrid_tc_multi_stream_test(rng);
 #endif
     }  // !bench_only
 
