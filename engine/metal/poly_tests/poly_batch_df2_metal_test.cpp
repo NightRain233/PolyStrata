@@ -634,8 +634,10 @@ int test_dflash2_batch_slots(const std::string& model_dir, p::DFlash2Drafter::We
     }
 
     float* landing = batched.batch_landing(err);
-    if (!landing || batched.batch_landing_rows() != 32) {
-        std::printf("FAIL %s: batch_landing: %s\n", tag, err.c_str());
+    const int want_landing = p::metal_step_r256_enabled() ? 256 : (p::metal_step_r64_enabled() ? 64 : 32);
+    if (!landing || batched.batch_landing_rows() != want_landing) {
+        std::printf("FAIL %s: batch_landing (got=%d want=%d): %s\n",
+                    tag, batched.batch_landing_rows(), want_landing, err.c_str());
         return 1;
     }
 
@@ -2322,6 +2324,7 @@ int test_dflash2_batch_early_commit_parity(g::Stream s, const std::string& model
                         ++qbad;
                         return;
                     }
+                    const float solo_tol = (use_opt && md::df2_attn_mpp_enabled()) ? 5e-4f : 1e-4f;
                     for (int j = 0; j < nd; ++j) {
                         const float pe = std::fabs(b_probs[size_t(i * nd + j)] - r_probs[j]);
                         max_perr = std::max(max_perr, pe);
@@ -2329,7 +2332,7 @@ int test_dflash2_batch_early_commit_parity(g::Stream s, const std::string& model
                             ++tok_mm;
                             ++qbad;
                         }
-                        if (!std::isfinite(b_probs[size_t(i * nd + j)]) || pe > 1e-4f) ++qbad;
+                        if (!std::isfinite(b_probs[size_t(i * nd + j)]) || pe > solo_tol) ++qbad;
                     }
                 }
                 pos[i] += kept[i];
@@ -2436,11 +2439,12 @@ int test_dflash2_batch_early_commit_parity(g::Stream s, const std::string& model
                         std::printf("FAIL early_commit(%s) post-reset ref[%d]: %s\n", qtag, i, err.c_str());
                         ++qbad;
                     }
+                    const float solo_tol = (use_opt && md::df2_attn_mpp_enabled()) ? 5e-4f : 1e-4f;
                     for (int j = 0; j < nd; ++j) {
                         const float pe = std::fabs(b_probs[size_t(i * nd + j)] - r_probs[j]);
                         max_perr = std::max(max_perr, pe);
                         if (b_toks[size_t(i * nd + j)] != r_toks[j]) { ++tok_mm; ++qbad; }
-                        if (!std::isfinite(b_probs[size_t(i * nd + j)]) || pe > 1e-4f) ++qbad;
+                        if (!std::isfinite(b_probs[size_t(i * nd + j)]) || pe > solo_tol) ++qbad;
                     }
                 }
             }
@@ -3028,8 +3032,14 @@ int test_dflash2_step_r64_batch16(const std::string& model_dir) {
     }
 
     struct OverrideGuard {
-        OverrideGuard() { p::metal_step_r64_set_override(0); }
-        ~OverrideGuard() { p::metal_step_r64_set_override(-1); }
+        OverrideGuard() {
+            p::metal_step_r64_set_override(0);
+            p::metal_step_r256_set_override(0);
+        }
+        ~OverrideGuard() {
+            p::metal_step_r256_set_override(-1);
+            p::metal_step_r64_set_override(-1);
+        }
     } r64_guard;
 
     ScopedEnv ec0("STRATA_METAL_DF2_BATCH_EARLY_COMMIT", "0");
@@ -3489,14 +3499,21 @@ int test_gdn_step_adjoint_policy_and_parity(g::Stream s) {
         }
     }
 
-    const bool env_expected = p::parse_gdn_step_adjoint_env(std::getenv("STRATA_METAL_GDN_STEP_ADJOINT"));
-    check(p::gdn_step_adjoint_enabled() == env_expected, "initial gdn_step_adjoint_enabled() must match env (default OFF)");
+    const int env_tri = md::parse_optional_bool_env("STRATA_METAL_GDN_STEP_ADJOINT");
+    const bool expect_active = (env_tri >= 0) ? (env_tri != 0) : md::metal_tier_defaults_now().gdn_step_adjoint;
+    check(p::gdn_step_adjoint_enabled() == expect_active,
+          "initial gdn_step_adjoint_enabled() must match explicit env or tier default");
+    if (env_tri < 0) {
+        md::set_metal_autotune_override_for_test(0);
+        check(!p::gdn_step_adjoint_enabled(), "autotune=0 must roll gdn_step_adjoint_enabled() back to OFF");
+        md::set_metal_autotune_override_for_test(-1);
+    }
     p::set_gdn_step_adjoint_for_test(1);
     check(p::gdn_step_adjoint_enabled(), "override(1) must enable gdn_step_adjoint_enabled()");
     p::set_gdn_step_adjoint_for_test(0);
     check(!p::gdn_step_adjoint_enabled(), "override(0) must disable gdn_step_adjoint_enabled()");
     p::set_gdn_step_adjoint_for_test(-1);
-    check(p::gdn_step_adjoint_enabled() == env_expected, "override(-1) must roll back to env");
+    check(p::gdn_step_adjoint_enabled() == expect_active, "override(-1) must roll back to env/tier default");
 
     // --- 14b. Eligibility predicate truth table ---
     check(p::gdn_step_adjoint_wo_eligible(true, true, false, false, true, 1.0f, 4096, 2048, 4096, 2048, false, true, true),
@@ -4006,11 +4023,13 @@ int test_dflash2_ring_snapshot_and_policy(const std::string& model_dir) {
         }
     };
 
-    // 1) Policy tests: strictly Default-OFF, fail-closed < 64 GiB RAM (0 B allocated), opt-in >= 64 GiB.
+    // 1) Policy tests: tier-aware default (apple10-ultra-96g+ ON, non-Ultra/baseline OFF), autotune=0 rollback,
+    //    fail-closed < 64 GiB RAM (0 B allocated), explicit env=1 opt-in on >= 64 GiB.
     {
         struct PolicyGuard {
             ~PolicyGuard() {
                 md::set_metal_df2_ring_cache_for_test(-1);
+                md::set_metal_autotune_override_for_test(-1);
                 md::set_hw_topo_override_for_test(nullptr);
             }
         } guard;
@@ -4021,13 +4040,29 @@ int test_dflash2_ring_snapshot_and_policy(const std::string& model_dir) {
         topo_63g.host_ram_bytes = (uint64_t(64) << 30) - 1u;
         md::MetalHwTopo topo_64g{};
         topo_64g.host_ram_bytes = uint64_t(64) << 30;
+        md::MetalHwTopo topo_ultra{};
+        topo_ultra.is_apple10 = true;
+        topo_ultra.gpu_gen = 17;
+        topo_ultra.gpu_cores = 64;
+        topo_ultra.host_ram_bytes = uint64_t(256) << 30;
 
         md::set_hw_topo_override_for_test(&topo_64g);
         {
             ScopedEnv unset_env("STRATA_METAL_DF2_RING_CACHE", nullptr);
             md::set_metal_df2_ring_cache_for_test(-1);
-            check(!md::metal_df2_ring_cache_enabled(), "default-OFF when env unset on >= 64 GiB");
+            check(!md::metal_df2_ring_cache_enabled(), "default-OFF when env unset on non-Ultra 64 GiB");
         }
+        md::set_hw_topo_override_for_test(&topo_ultra);
+        {
+            ScopedEnv unset_env("STRATA_METAL_DF2_RING_CACHE", nullptr);
+            md::set_metal_df2_ring_cache_for_test(-1);
+            md::set_metal_autotune_override_for_test(1);
+            check(md::metal_df2_ring_cache_enabled(), "default-ON when env unset on apple10-ultra-96g+");
+            md::set_metal_autotune_override_for_test(0);
+            check(!md::metal_df2_ring_cache_enabled(), "autotune=0 rolls DF2_RING_CACHE back to OFF on apple10-ultra-96g+");
+            md::set_metal_autotune_override_for_test(-1);
+        }
+        md::set_hw_topo_override_for_test(&topo_64g);
         {
             ScopedEnv off_env("STRATA_METAL_DF2_RING_CACHE", "0");
             md::set_metal_df2_ring_cache_for_test(-1);

@@ -114,13 +114,24 @@ int test_policy() {
 
     const char* env_raw = std::getenv("STRATA_METAL_DENSE_I8_WCACHE");
     if (!env_raw || !*env_raw) {
-        if (md::metal_dense_i8_wcache_enabled()) {
-            std::printf("FAIL policy: default should be OFF when STRATA_METAL_DENSE_I8_WCACHE is unset\n");
+        const auto td = md::metal_tier_defaults_now();
+        const bool expect_wcache = td.dense_i8_wcache &&
+                                   md::hw_topo().is_apple10 &&
+                                   md::hw_topo().host_ram_bytes >= (uint64_t(96) << 30);
+        if (md::metal_dense_i8_wcache_enabled() != expect_wcache) {
+            std::printf("FAIL policy: STRATA_METAL_DENSE_I8_WCACHE default mismatch (got=%d exp=%d)\n",
+                        int(md::metal_dense_i8_wcache_enabled()), int(expect_wcache));
             ++bad;
         }
+        md::set_metal_autotune_override_for_test(0);
+        if (md::metal_dense_i8_wcache_enabled()) {
+            std::printf("FAIL policy: STRATA_METAL_DENSE_I8_WCACHE autotune=0 must roll back to OFF\n");
+            ++bad;
+        }
+        md::set_metal_autotune_override_for_test(-1);
         const md::DqCacheStats st = md::metal_dense_i8_wcache_stats();
         if (st.arena_bytes != 0 || st.active) {
-            std::printf("FAIL policy: default OFF allocated arena_bytes=%zu active=%d\n",
+            std::printf("FAIL policy: policy check allocated arena_bytes=%zu active=%d\n",
                         st.arena_bytes, int(st.active));
             ++bad;
         }
@@ -173,13 +184,21 @@ int test_policy() {
     md::set_hw_topo_override_for_test(nullptr);
     md::metal_dense_i8_wcache_set_override(-1);
 
-    // R256_OPT default-OFF policy gate
+    // R256_OPT tier-aware policy gate & autotune=0 rollback
     const char* r256_env = std::getenv("STRATA_METAL_DENSE_I8_R256_OPT");
     if (!r256_env || !*r256_env) {
-        if (md::metal_dense_i8_r256_opt_enabled()) {
-            std::printf("FAIL policy: STRATA_METAL_DENSE_I8_R256_OPT must default to OFF\n");
+        const bool expect_r256 = md::metal_tier_defaults_now().dense_i8_r256_opt;
+        if (md::metal_dense_i8_r256_opt_enabled() != expect_r256) {
+            std::printf("FAIL policy: STRATA_METAL_DENSE_I8_R256_OPT default mismatch (got=%d exp=%d)\n",
+                        int(md::metal_dense_i8_r256_opt_enabled()), int(expect_r256));
             ++bad;
         }
+        md::set_metal_autotune_override_for_test(0);
+        if (md::metal_dense_i8_r256_opt_enabled()) {
+            std::printf("FAIL policy: STRATA_METAL_DENSE_I8_R256_OPT autotune=0 must roll back to OFF\n");
+            ++bad;
+        }
+        md::set_metal_autotune_override_for_test(-1);
     }
     md::set_dense_i8_r256_opt_for_test(1);
     if (!md::metal_dense_i8_r256_opt_enabled()) {

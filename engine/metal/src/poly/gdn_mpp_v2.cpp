@@ -95,7 +95,8 @@ bool gdn_wy_batch_selected() noexcept {
     const int ov = g_override_wy_batch.load(std::memory_order_acquire);
     if (ov >= 0) return ov != 0;
     const int env = gdn_wy_batch_env();
-    return (env >= 0) ? (env != 0) : false;  // Strictly opt-in default OFF.
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().gdn_wy_batch;
 }
 
 bool gdn_mpp_v2_ready() noexcept {

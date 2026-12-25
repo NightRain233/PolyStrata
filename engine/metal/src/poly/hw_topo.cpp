@@ -387,6 +387,41 @@ MetalTierDefaults metal_tier_defaults(const MetalHwTopo& topo, bool autotune) no
         d.batch_mini_tree = true;
         d.batch_mini_tree_m = 4;
         d.batch_idx_seqs = true;
+
+        // Apple10 Phase 4B Verified Suite (apple10-64g+ and apple10-ultra-96g+)
+        d.dense_a10_widem = true;
+        d.gr_a10_widem = true;
+        d.gr_a10_sk_fuse = true;
+        d.gr_a10_b32 = true;
+        d.dense_a10_b32 = true;
+        d.moe_a10_b64 = true;
+        d.gdn_wy_batch = true;
+        d.bf16_gemv_wide = true;
+        d.tree16_overlap = true;
+        d.df2_attn_mpp = true;
+        d.df2_select_fast = true;
+        d.df2_batch_a10_mpp = true;
+        d.qsa_v3_cow = true;
+        d.qsa_a10_solo_cow = true;
+        d.qsa_tree_shared_pfx = true;
+        d.gdn_step_adjoint = true;
+        d.qsa_a10_nvfp4_seqs = true;
+        d.qsa_a10_nvfp4_mpp = true;
+        d.pack_head_nvfp4 = true;
+        d.pack_head_cow_par = true;
+        d.copy_seq_df2_batch = true;
+        d.batch_df2_in_prefill = true;
+        d.batch_df2_single_in_prefill = true;
+
+        if (is_apple10_ultra_96g_tier(topo)) {
+            d.tree16_adapt = true;
+            d.step_r64 = true;
+            d.step_r256 = true;
+            d.dense_i8_wcache = true;
+            d.dense_i8_r256_opt = true;
+            d.df2_large_m = true;
+            d.df2_ring_cache = true;
+        }
         return d;
     }
 
@@ -399,6 +434,7 @@ MetalTierDefaults metal_tier_defaults_now() noexcept {
 
 const char* metal_tier_profile_name(const MetalHwTopo& topo, bool autotune) noexcept {
     if (!autotune) return "off";
+    if (is_apple10_ultra_96g_tier(topo)) return "apple10-ultra-96g+";
     if (is_apple10_verified_tier(topo)) return "apple10-64g+";
     if (is_apple9_m4_tier(topo)) return "apple9-m4-16g";
     if (is_apple9_m3_24g_tier(topo)) return "apple9-m3-24g";

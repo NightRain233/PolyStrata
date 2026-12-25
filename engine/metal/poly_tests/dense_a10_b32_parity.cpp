@@ -140,25 +140,35 @@ int test_default_off_and_gates(g::Stream s, bool is_a10) {
         }
     };
 
-    const bool env_on = (md::parse_optional_bool_env("STRATA_METAL_DENSE_A10_B32") == 1);
-    if (!env_on) {
-        expect(!md::dense_a10_b32_flag_on(), "default env must be OFF");
+    const int env_b32 = md::parse_optional_bool_env("STRATA_METAL_DENSE_A10_B32");
+    const bool expect_on = (env_b32 >= 0) ? (env_b32 != 0) : md::metal_tier_defaults_now().dense_a10_b32;
+    expect(md::dense_a10_b32_flag_on() == expect_on,
+           "default flag must match explicit env or metal_tier_defaults_now().dense_a10_b32");
+    if (env_b32 < 0) {
+        md::set_metal_autotune_override_for_test(0);
+        expect(!md::dense_a10_b32_flag_on(), "autotune=0 must roll flag back to OFF");
+        expect(!p::metal_dense_a10_b32_enabled(), "autotune=0 must disable enabled()");
+        p::warm_dense_a10_b32_pipelines();
+        expect(!md::dense_a10_b32_pipelines_probed(), "autotune=0 warm must compile 0 pipelines");
+        expect(md::dense_a10_b32_scratch_allocated_bytes() == 0, "autotune=0 warm must allocate 0 bytes");
+        md::set_metal_autotune_override_for_test(-1);
+    }
+    if (!expect_on) {
+        expect(!md::dense_a10_b32_flag_on(), "default flag must be OFF on non-Apple10/baseline tiers");
         expect(!p::metal_dense_a10_b32_enabled(), "enabled() must be false when default OFF");
         p::warm_dense_a10_b32_pipelines();
         expect(!md::dense_a10_b32_pipelines_probed(), "default OFF warm must compile 0 pipelines");
         expect(md::dense_a10_b32_scratch_allocated_bytes() == 0, "default OFF warm must allocate 0 bytes");
     }
 
-    // Explicit override(0) always OFF with 0 allocations / 0 probes (when env wasn't pre-enabled).
+    // Explicit override(0) always OFF with 0 allocations / 0 probes (before any warm_dense_a10_b32_pipelines).
     {
         ScopedB32Override ov0(0);
         expect(!md::dense_a10_b32_flag_on(), "override(0) must turn flag OFF");
         expect(!p::metal_dense_a10_b32_enabled(), "override(0) must disable enabled()");
         p::warm_dense_a10_b32_pipelines();
-        if (!env_on) {
-            expect(!md::dense_a10_b32_pipelines_probed(), "override(0) must compile 0 pipelines");
-            expect(md::dense_a10_b32_scratch_allocated_bytes() == 0, "override(0) must allocate 0 bytes");
-        }
+        expect(!md::dense_a10_b32_pipelines_probed(), "override(0) must compile 0 pipelines");
+        expect(md::dense_a10_b32_scratch_allocated_bytes() == 0, "override(0) must allocate 0 bytes");
     }
 
     // optimize=false must keep b32 OFF even with override=1.
@@ -167,10 +177,8 @@ int test_default_off_and_gates(g::Stream s, bool is_a10) {
         g::metal::set_optimize(false);
         expect(!p::metal_dense_a10_b32_enabled(), "optimize=false must disable dense_a10_b32");
         p::warm_dense_a10_b32_pipelines();
-        if (!env_on) {
-            expect(!md::dense_a10_b32_pipelines_probed(), "optimize=false must compile 0 pipelines");
-            expect(md::dense_a10_b32_scratch_allocated_bytes() == 0, "optimize=false must allocate 0 bytes");
-        }
+        expect(!md::dense_a10_b32_pipelines_probed(), "optimize=false must compile 0 pipelines");
+        expect(md::dense_a10_b32_scratch_allocated_bytes() == 0, "optimize=false must allocate 0 bytes");
         g::metal::set_optimize(true);
     }
 
@@ -182,10 +190,8 @@ int test_default_off_and_gates(g::Stream s, bool is_a10) {
         md::set_mm_backend_for_test(1);  // Metal3Simdgroup
         expect(!p::metal_dense_a10_b32_enabled(), "MmBackend::Metal3Simdgroup must disable dense_a10_b32");
         md::set_mm_backend_for_test(-1);
-        if (!env_on) {
-            expect(!md::dense_a10_b32_pipelines_probed(), "non-Metal4Mpp must compile 0 pipelines");
-            expect(md::dense_a10_b32_scratch_allocated_bytes() == 0, "non-Metal4Mpp must allocate 0 bytes");
-        }
+        expect(!md::dense_a10_b32_pipelines_probed(), "non-Metal4Mpp must compile 0 pipelines");
+        expect(md::dense_a10_b32_scratch_allocated_bytes() == 0, "non-Metal4Mpp must allocate 0 bytes");
     }
 
     // Non-Apple10 must stay OFF even with override=1 (real non-Apple10 OR simulated via hw_topo override on Apple10).
@@ -206,10 +212,8 @@ int test_default_off_and_gates(g::Stream s, bool is_a10) {
             fake.is_apple10 = false;
             md::set_hw_topo_override_for_test(&fake);
             expect(!p::metal_dense_a10_b32_enabled(), "simulated non-Apple10 must stay OFF with override=1");
-            if (!env_on) {
-                expect(!md::dense_a10_b32_pipelines_probed(), "simulated non-Apple10 must compile 0 pipelines");
-                expect(md::dense_a10_b32_scratch_allocated_bytes() == 0, "simulated non-Apple10 must allocate 0 bytes");
-            }
+            expect(!md::dense_a10_b32_pipelines_probed(), "simulated non-Apple10 must compile 0 pipelines");
+            expect(md::dense_a10_b32_scratch_allocated_bytes() == 0, "simulated non-Apple10 must allocate 0 bytes");
             md::set_hw_topo_override_for_test(nullptr);
         }
     }

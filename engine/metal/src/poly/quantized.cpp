@@ -1240,7 +1240,9 @@ void set_dense_i8_splitk_small_n_for_test(int mode) noexcept {
 bool metal_dense_i8_r256_opt_enabled() noexcept {
     const int ov = dense_i8_r256_opt_override.load(std::memory_order_acquire);
     if (ov >= 0) return ov != 0;
-    return dense_i8_r256_opt_env() == 1;
+    const int env = dense_i8_r256_opt_env();
+    if (env >= 0) return env != 0;
+    return metal_tier_defaults_now().dense_i8_r256_opt;
 }
 void set_dense_i8_r256_opt_for_test(int mode) noexcept {
     dense_i8_r256_opt_override.store(mode, std::memory_order_release);
@@ -3997,7 +3999,14 @@ void dq_cache_reset_stats() { layer_dq_cache().reset_stats(); }
 bool metal_dense_i8_wcache_enabled() noexcept {
     static const int env = parse_optional_bool_env("STRATA_METAL_DENSE_I8_WCACHE");
     const int ov = g_dense_i8_wcache_override.load(std::memory_order_relaxed);
-    const bool requested = (ov >= 0) ? (ov != 0) : (env == 1);
+    bool requested = false;
+    if (ov >= 0) {
+        requested = (ov != 0);
+    } else if (env >= 0) {
+        requested = (env != 0);
+    } else {
+        requested = metal_tier_defaults_now().dense_i8_wcache;
+    }
     if (!requested) return false;
     if (!dense_i8_wcache_hw_allowed()) {
         static std::atomic<bool> warned{false};

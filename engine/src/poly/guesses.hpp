@@ -18,6 +18,9 @@
 
 #include "poly_tree.hpp"
 #include "strata/spec/draft_policy.hpp"
+#if defined(STRATA_GPU_METAL)
+#include "../../metal/src/poly/hw_topo.hpp"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -605,11 +608,9 @@ public:
         const int ov = tree16_adapt_override_();
         if (ov >= 0) return ov != 0;
 #if defined(STRATA_GPU_METAL)
-        static const bool on = [] {
-            const char* v = std::getenv("STRATA_METAL_TREE16_ADAPT");
-            return v != nullptr && v[0] == '1';
-        }();
-        return on;
+        static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_TREE16_ADAPT");
+        if (env >= 0) return env != 0;
+        return metal_detail::metal_tier_defaults_now().tree16_adapt;
 #else
         return false;
 #endif

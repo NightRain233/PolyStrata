@@ -6385,10 +6385,25 @@ int serve(Session& ss) {
             }
         }
 #endif
+#if defined(STRATA_GPU_METAL)
+        static const int batch_df2_in_prefill_env =
+            strata::poly::metal_detail::parse_optional_bool_env("STRATA_POLY_BATCH_DF2_IN_PREFILL");
+        static const int batch_df2_single_in_prefill_env =
+            strata::poly::metal_detail::parse_optional_bool_env("STRATA_POLY_BATCH_DF2_SINGLE_IN_PREFILL");
+        const bool batch_df2_in_prefill =
+            (batch_df2_in_prefill_env >= 0)
+                ? (batch_df2_in_prefill_env != 0)
+                : strata::poly::metal_detail::metal_tier_defaults_now().batch_df2_in_prefill;
+        const bool batch_df2_single_in_prefill =
+            (batch_df2_single_in_prefill_env >= 0)
+                ? (batch_df2_single_in_prefill_env != 0)
+                : strata::poly::metal_detail::metal_tier_defaults_now().batch_df2_single_in_prefill;
+#else
         static const bool batch_df2_in_prefill =
             strata::poly::batch_df2_env_truthy(std::getenv("STRATA_POLY_BATCH_DF2_IN_PREFILL"));
         static const bool batch_df2_single_in_prefill =
             strata::poly::batch_df2_env_truthy(std::getenv("STRATA_POLY_BATCH_DF2_SINGLE_IN_PREFILL"));
+#endif
         const size_t batch_df2_min_seqs = strata::poly::batch_df2_min_decode_seqs(
             prefill_seq, batch_df2_in_prefill, batch_df2_single_in_prefill);
         const int bdf2_max_seqs = (engine.metal_step_r256_enabled() || engine.metal_step_r64_enabled())

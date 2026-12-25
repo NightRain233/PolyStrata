@@ -9,6 +9,7 @@
 #include "../src/poly/launch.hpp"
 #include "../src/poly/qsa_a10.hpp"
 #include "../src/poly/qsa_a10_nvfp4_mpp.hpp"
+#include "../src/poly/quantized.hpp"
 #include "qwen4_kernels.hpp"
 #include "qwen4_kv_nvfp4.hpp"
 #include "strata/gpu/metal.hpp"
@@ -429,7 +430,9 @@ int test_policy_and_guards(g::Stream s, bool is_a10) {
                "QSA_A10_COW default must match tier default");
     }
     if (!std::getenv("STRATA_METAL_QSA_A10_SOLO_COW")) {
-        expect(!p::metal_qsa_a10_solo_cow_enabled(), "QSA_A10_SOLO_COW must default OFF");
+        expect(p::metal_qsa_a10_solo_cow_enabled() ==
+                   (p::metal_qsa_a10_fast_enabled() && p::metal_qsa_a10_cow_enabled() && td.qsa_a10_solo_cow),
+               "QSA_A10_SOLO_COW default must match tier default");
     }
     if (!std::getenv("STRATA_METAL_QSA_SEQS_SPLIT_BOOST")) {
         const int want_boost = (p::metal_qsa_a10_fast_enabled() && p::metal_qsa_a10_merge_v2_enabled())
@@ -448,6 +451,7 @@ int test_policy_and_guards(g::Stream s, bool is_a10) {
     if (!std::getenv("STRATA_METAL_QSA_A10_FEXP")) expect(!p::metal_qsa_a10_fexp_enabled(), "QSA_A10_FEXP autotune=0 OFF");
     if (!std::getenv("STRATA_METAL_QSA_A10_MERGE_V2")) expect(!p::metal_qsa_a10_merge_v2_enabled(), "QSA_A10_MERGE_V2 autotune=0 OFF");
     if (!std::getenv("STRATA_METAL_QSA_A10_COW")) expect(!p::metal_qsa_a10_cow_enabled(), "QSA_A10_COW autotune=0 OFF");
+    if (!std::getenv("STRATA_METAL_QSA_A10_SOLO_COW")) expect(!p::metal_qsa_a10_solo_cow_enabled(), "QSA_A10_SOLO_COW autotune=0 OFF");
     if (!std::getenv("STRATA_METAL_QSA_SEQS_SPLIT_BOOST")) expect(p::metal_qsa_seqs_split_boost() == 0, "QSA_SEQS_SPLIT_BOOST autotune=0 -> 0");
     if (!std::getenv("STRATA_METAL_QSA_DECODE_SHARED_PFX")) expect(!p::metal_qsa_decode_shared_pfx_enabled(), "QSA_DECODE_SHARED_PFX autotune=0 OFF");
     md::set_metal_autotune_override_for_test(-1);
@@ -2745,10 +2749,18 @@ int test_nvfp4_mpp_parity(g::Stream s, std::mt19937& rng, bool is_a10) {
         }
     };
 
-    // Policy check: STRATA_METAL_QSA_A10_NVFP4_MPP defaults OFF and fails closed with 0 B alloc on non-Apple10.
+    // Policy check: STRATA_METAL_QSA_A10_NVFP4_MPP matches tier default, rolls back on autotune=0,
+    // and fails closed with 0 B alloc on non-Apple10.
     p::metal_qsa_a10_nvfp4_mpp_set_override(-1);
     if (!std::getenv("STRATA_METAL_QSA_A10_NVFP4_MPP")) {
-        expect(!p::metal_qsa_a10_nvfp4_mpp_enabled(), "STRATA_METAL_QSA_A10_NVFP4_MPP must default OFF");
+        const bool expect_on = is_a10 && md::mm_backend() == md::MmBackend::Metal4Mpp &&
+                               g::metal::optimize() && md::metal_tier_defaults_now().qsa_a10_nvfp4_mpp;
+        expect(p::metal_qsa_a10_nvfp4_mpp_enabled() == expect_on,
+               "STRATA_METAL_QSA_A10_NVFP4_MPP default must match tier default");
+        md::set_metal_autotune_override_for_test(0);
+        expect(!p::metal_qsa_a10_nvfp4_mpp_enabled(),
+               "STRATA_METAL_QSA_A10_NVFP4_MPP autotune=0 must roll back to OFF");
+        md::set_metal_autotune_override_for_test(-1);
     }
     if (!is_a10) {
         p::metal_qsa_a10_nvfp4_mpp_set_override(1);

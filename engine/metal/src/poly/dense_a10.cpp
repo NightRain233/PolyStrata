@@ -260,10 +260,9 @@ bool widem_verify_flag_on_impl() noexcept {
 bool dense_a10_widem_flag_on_impl() noexcept {
     const int ov = g_override_widem.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
-        return metal_detail::parse_optional_bool_env("STRATA_METAL_DENSE_A10_WIDEM") == 1;
-    }();
-    return env_on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_DENSE_A10_WIDEM");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().dense_a10_widem;
 }
 
 constexpr const char* kCoopPipeKernel = "poly_a10_ksg_coop_pipe_q8_0_k8_16_k8_d";
@@ -1569,7 +1568,7 @@ bool metal_step_r64_enabled() noexcept {
         want = (ov != 0);
     } else {
         static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_STEP_R64");
-        want = (env == 1);
+        want = (env >= 0) ? (env != 0) : metal_detail::metal_tier_defaults_now().step_r64;
     }
     if (!want) return false;
     const auto& topo = metal_detail::hw_topo();
@@ -1596,7 +1595,7 @@ bool metal_step_r256_enabled() noexcept {
         want = (ov != 0);
     } else {
         static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_STEP_R256");
-        want = (env == 1);
+        want = (env >= 0) ? (env != 0) : metal_detail::metal_tier_defaults_now().step_r256;
     }
     if (!want) return false;
     const auto& topo = metal_detail::hw_topo();

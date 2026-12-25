@@ -140,19 +140,17 @@ bool gr_a10_down_inj_simt_k8_explicit_on_impl() noexcept {
 bool gr_a10_widem_flag_on_impl() noexcept {
     const int ov = g_override_gr_a10_widem.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
-        return metal_detail::parse_optional_bool_env("STRATA_METAL_GR_A10_WIDEM") == 1;
-    }();
-    return env_on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_GR_A10_WIDEM");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().gr_a10_widem;
 }
 
 bool gr_a10_sk_fuse_flag_on_impl() noexcept {
     const int ov = g_override_gr_a10_sk_fuse.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
-        return metal_detail::parse_optional_bool_env("STRATA_METAL_GR_A10_SK_FUSE") == 1;
-    }();
-    return env_on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_GR_A10_SK_FUSE");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().gr_a10_sk_fuse;
 }
 
 struct GrA10NormArgs {
