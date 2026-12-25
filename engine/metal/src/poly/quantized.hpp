@@ -326,6 +326,28 @@ void prewarm_gr_mpp();
 bool metal_gdn_wy_m3_enabled() noexcept;
 /// Test hook: mode -1 = env/default, 0 = off, 1 = on for STRATA_METAL_GDN_WY_M3.
 void set_metal_gdn_wy_m3_for_test(int mode) noexcept;
+/// Selected chunkwise WY GDN prefill backend (Metal 4 matmul2d > pure Metal 3 simdgroup > legacy 4-kernel).
+enum class GdnWyBackend : int { Legacy = 0, Metal4Mpp = 1, Metal3Wy = 2 };
+/// Pure routing predicate for Metal 4 gdn_mpp enablement given architecture and STRATA_METAL_GDN_MPP env mode
+/// (mpp_env_mode: -1 = unset/default -> is_apple10, 0 = explicit off, 1 = explicit on).
+inline constexpr bool gdn_mpp_enabled_for(bool is_apple10, int mpp_env_mode) noexcept {
+    return (mpp_env_mode < 0) ? is_apple10 : (mpp_env_mode != 0);
+}
+/// Pure routing predicate for opt-in Metal 3 gdn_wy_m3 fallback: only eligible when Metal 4 gdn_mpp
+/// did not run (unavailable, disabled, or failed workspace init) and gdn_wy_m3 is both enabled and ready.
+inline constexpr bool should_try_gdn_wy_m3(bool gdn_mpp_ran, bool wy_m3_enabled,
+                                           bool wy_m3_ready) noexcept {
+    return !gdn_mpp_ran && wy_m3_enabled && wy_m3_ready;
+}
+/// Pure routing priority selector for chunkwise WY GDN prefill:
+/// Metal 4 matmul2d (gdn_mpp) first -> opt-in Metal 3 simdgroup (gdn_wy_m3) fallback -> legacy 4-kernel fallback.
+inline constexpr GdnWyBackend select_gdn_wy_backend(bool is_apple10, int mpp_env_mode, bool mpp_ready,
+                                                    bool wy_m3_enabled, bool wy_m3_ready) noexcept {
+    const bool mpp_will_run = gdn_mpp_enabled_for(is_apple10, mpp_env_mode) && mpp_ready;
+    if (mpp_will_run) return GdnWyBackend::Metal4Mpp;
+    if (should_try_gdn_wy_m3(mpp_will_run, wy_m3_enabled, wy_m3_ready)) return GdnWyBackend::Metal3Wy;
+    return GdnWyBackend::Legacy;
+}
 /// MSL 3.1 source for gdn_wy_m3.metal (FP32 state and BF16 state variants), for runtime dispatch and compile gates.
 const std::string& gdn_wy_m3_source();
 const std::string& gdn_wy_m3_bf16_source();
