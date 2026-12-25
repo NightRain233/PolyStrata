@@ -580,6 +580,54 @@ std::vector<float> ref_moe_combined_f32(const ExpertBank& bank, const std::vecto
     return fo;
 }
 
+std::vector<float> ref_moe_gu_f32(const ExpertBank& bank, const std::vector<float>& x_f32,
+                                  const HostGroup512& grp, int count, int n_used,
+                                  float clamp_limit) {
+    const auto* gu_tr = ggml_get_type_traits(static_cast<ggml_type>(bank.gu_type));
+    const size_t gu_rb = q::row_bytes(bank.gu_type, bank.n_embd);
+    std::vector<std::vector<float>> wg_f(size_t(bank.n_tpl),
+                                         std::vector<float>(size_t(bank.n_ff) * size_t(bank.n_embd)));
+    std::vector<std::vector<float>> wu_f(size_t(bank.n_tpl),
+                                         std::vector<float>(size_t(bank.n_ff) * size_t(bank.n_embd)));
+    for (int t = 0; t < bank.n_tpl; ++t) {
+        const uint8_t* slot = bank.host_slots[size_t(t)].data();
+        for (int o = 0; o < bank.n_ff; ++o) {
+            gu_tr->to_float(slot + size_t(o) * gu_rb,
+                            wg_f[size_t(t)].data() + size_t(o) * size_t(bank.n_embd), bank.n_embd);
+            gu_tr->to_float(slot + bank.gu_bytes + size_t(o) * gu_rb,
+                            wu_f[size_t(t)].data() + size_t(o) * size_t(bank.n_embd), bank.n_embd);
+        }
+    }
+
+    const bool do_clamp = (std::isfinite(clamp_limit) && clamp_limit > 0.0f);
+    std::vector<float> out(size_t(count) * size_t(bank.n_ff), 0.0f);
+    for (int grp_i = 0; grp_i < grp.n_groups; ++grp_i) {
+        const int tpl = grp.expert_id[grp_i] % bank.n_tpl;
+        for (int c = grp.start[grp_i]; c < grp.start[grp_i + 1]; ++c) {
+            const int tok = grp.member[c] / n_used;
+            const float* xr = x_f32.data() + size_t(tok) * size_t(bank.n_embd);
+            float* hr = out.data() + size_t(c) * size_t(bank.n_ff);
+            for (int f = 0; f < bank.n_ff; ++f) {
+                const float* gr = wg_f[size_t(tpl)].data() + size_t(f) * size_t(bank.n_embd);
+                const float* ur = wu_f[size_t(tpl)].data() + size_t(f) * size_t(bank.n_embd);
+                double ag = 0.0, au = 0.0;
+                for (int j = 0; j < bank.n_embd; ++j) {
+                    ag += double(gr[j]) * double(xr[j]);
+                    au += double(ur[j]) * double(xr[j]);
+                }
+                if (do_clamp) {
+                    ag = std::min(ag, double(clamp_limit));
+                    au = std::clamp(au, -double(clamp_limit), double(clamp_limit));
+                }
+                const double sig = (ag > -80.0) ? (ag / (1.0 + std::exp(-ag))) : 0.0;
+                const float clamped = std::clamp(float(sig * au), -65504.0f, 65504.0f);
+                hr[f] = ggml_fp16_to_fp32(ggml_fp32_to_fp16(clamped));
+            }
+        }
+    }
+    return out;
+}
+
 std::vector<float> ref_moe_dn_f32(const DownBank& bank, const std::vector<float>& mid_f32,
                                   const HostGroup512& grp, int count) {
     const auto* d_tr = ggml_get_type_traits(static_cast<ggml_type>(bank.d_type));
@@ -898,6 +946,170 @@ int test_apple10_dn_tail_parity(g::Stream s) {
     return bad;
 }
 
+int test_apple10_q5k_m1_outlier_parity(g::Stream s) {
+    // Regression test for Q5_K (FMT==3) m==1 unscaled partial products overflowing half:
+    // - GU b64_dot_k45_8lane_h4<3>: sums 4 terms (up to 124*|x|), overflows half at |x|>=529.
+    // - Down b64_dn_m1_body<3>: sums 2 terms (up to 62*|x|), overflows half at |x|>=1057.
+    constexpr int kGuNi = 1024, kGuNo = 512, kDnNi = 512, kDnNo = 512;
+    constexpr int kNExp = 64, kCount = 32, kNUsed = 1;
+    constexpr float kRelTol = 1e-2f;
+
+    auto gu_bank = ExpertBank::build(13, 13, kGuNi, kGuNo, kNExp, 4, false, s, 9401);
+    auto dn_bank = DownBank::build(13, kDnNi, kDnNo, kNExp, 4, false, s, 9402);
+
+    auto make_m1234_ids = [&]() {
+        const int sizes[] = {4, 4, 3, 3, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+        std::vector<int32_t> ids;
+        ids.reserve(size_t(kCount));
+        int eid = 0;
+        for (int sz : sizes) {
+            for (int r = 0; r < sz; ++r) ids.push_back(eid % kNExp);
+            ++eid;
+        }
+        return ids;
+    };
+
+    struct RouteCase {
+        const char* name;
+        std::vector<int32_t> ids;
+    };
+    const RouteCase routes[] = {
+        {"pure_m1",     make_pure_m_ids(kCount, 1, kNExp)},
+        {"mixed_m1234", make_m1234_ids()},
+    };
+
+    // GU input: 24 outlier rows (+/-1000.0f on 8 matching lanes inside p_{sub} -> +/-124,000 in half
+    // while keeping total FP32 dot moderate so SwiGLU outputs stay largely non-saturated) + 8 pure 1e-3f rows.
+    std::vector<float> gu_x(size_t(kCount) * size_t(kGuNi), 1e-3f);
+    for (int t = 0; t < 24; ++t) {
+        const int ib = t & 3;
+        const int iq = (t >> 2) & 1;
+        const int ir = (t >> 3) & 3;
+        const int sub = t & 3;
+        const int base = ib * 256 + ((sub >> 1) & 1) * 128 + iq * 64 + (sub & 1) * 32 + ir * 8;
+        const size_t ro = size_t(t) * size_t(kGuNi);
+        gu_x[ro + size_t(base + 0)] =  1000.0f;
+        gu_x[ro + size_t(base + 1)] =  1000.0f;
+        gu_x[ro + size_t(base + 4)] =  1000.0f;
+        gu_x[ro + size_t(base + 5)] =  1000.0f;
+        gu_x[ro + size_t(base + 2)] = -1000.0f;
+        gu_x[ro + size_t(base + 3)] = -1000.0f;
+        gu_x[ro + size_t(base + 6)] = -1000.0f;
+        gu_x[ro + size_t(base + 7)] = -1000.0f;
+    }
+
+    // Down input: 16 rows with +/-2000.0f (up to +/-124,000 in half) + 8 rows with +/-1000.0f + 8 pure 1e-3f rows.
+    std::vector<float> dn_mid(size_t(kCount) * size_t(kDnNi), 1e-3f);
+    for (int c = 0; c < 24; ++c) {
+        const int ib = c & 1;
+        const int iq = (c >> 1) & 1;
+        const int ir = (c >> 2) & 7;
+        const int sub = c & 3;
+        const int base = ib * 256 + ((sub >> 1) & 1) * 128 + iq * 64 + (sub & 1) * 32 + ir * 4;
+        const float mag = ((c % 3) != 2) ? 2000.0f : 1000.0f;
+        const size_t ro = size_t(c) * size_t(kDnNi);
+        dn_mid[ro + size_t(base + 0)] =  mag;
+        dn_mid[ro + size_t(base + 1)] =  mag;
+        dn_mid[ro + size_t(base + 2)] = -mag;
+        dn_mid[ro + size_t(base + 3)] = -mag;
+    }
+
+    Buffer d_grp512(md::kMoeA10B64Group512Bytes);
+    Buffer d_gu_x(gu_x);
+    Buffer d_gu_xh(size_t(kCount) * size_t(kGuNi) * sizeof(uint16_t));
+    Buffer d_gu_out_h(size_t(kCount) * size_t(kGuNo) * sizeof(uint16_t));
+    Buffer d_dn_mid_f(dn_mid);
+    Buffer d_dn_mid_h(size_t(kCount) * size_t(kDnNi) * sizeof(uint16_t));
+    Buffer d_dn_out(size_t(kCount) * size_t(kDnNo) * sizeof(float));
+
+    md::moe_a10_b64_f32_to_f16_raw(d_gu_x.as(), d_gu_xh.ptr, kCount * kGuNi, s);
+    md::moe_a10_b64_f32_to_f16_raw(d_dn_mid_f.as(), d_dn_mid_h.ptr, kCount * kDnNi, s);
+
+    int bad = 0, total_checks = 0;
+    float worst_rel = 0.0f;
+    float min_gu_nonsat_pct = 100.0f;
+
+    for (const auto& rc : routes) {
+        Buffer d_ids(size_t(kCount) * sizeof(int32_t));
+        d_ids.put(rc.ids.data(), size_t(kCount) * sizeof(int32_t));
+        ck(g::memset_async(d_grp512.ptr, 0xFF, md::kMoeA10B64Group512Bytes, s));
+        md::moe_a10_b64_group512_raw(d_ids.as<int32_t>(), kCount, kNExp, d_grp512.ptr, s);
+        ck(g::stream_synchronize(s));
+
+        HostGroup512 got_grp{};
+        ck(g::memcpy_sync(&got_grp, d_grp512.ptr, sizeof(HostGroup512), g::kDeviceToHost));
+
+        // GU Q5_K outlier parity (clamp_limit = 0.0f).
+        {
+            auto ref = ref_moe_gu_f32(gu_bank, gu_x, got_grp, kCount, kNUsed, 0.0f);
+            size_t nonsat = 0;
+            for (float v : ref) {
+                if (std::fabs(v) > 1e-2f && std::fabs(v) < 60000.0f) ++nonsat;
+            }
+            const float nonsat_pct = 100.0f * float(nonsat) / float(ref.size());
+            min_gu_nonsat_pct = std::min(min_gu_nonsat_pct, nonsat_pct);
+
+            ck(g::memset_async(d_gu_out_h.ptr, 0xFF, size_t(kCount) * size_t(kGuNo) * sizeof(uint16_t), s));
+            const bool ok = md::moe_a10_b64_gu_raw(
+                13, gu_bank.table_ptr(), 0ULL, gu_bank.gu_bytes,
+                d_grp512.ptr, d_gu_xh.ptr, d_gu_out_h.ptr,
+                kGuNi, kGuNo, kCount, kCount, kNUsed, 0.0f, kNExp, s);
+            ++total_checks;
+            if (!ok) {
+                std::printf("FAIL q5k_m1_outlier GU %s: dispatch returned false\n", rc.name);
+                ++bad;
+            } else {
+                ck(g::stream_synchronize(s));
+                auto got_h = d_gu_out_h.read<uint16_t>(size_t(kCount) * size_t(kGuNo));
+                std::vector<float> got(got_h.size());
+                for (size_t i = 0; i < got_h.size(); ++i) got[i] = ggml_fp16_to_fp32(got_h[i]);
+                auto st = eval_l2_err(got, ref);
+                worst_rel = std::max(worst_rel, st.rel_err);
+                if (!st.finite || st.rel_err >= kRelTol || nonsat_pct < 10.0f) {
+                    std::printf("FAIL q5k_m1_outlier GU %s: finite=%d max_abs=%g rel_err=%.3e nonsat=%.1f%%\n",
+                                rc.name, int(st.finite), st.max_abs, st.rel_err, nonsat_pct);
+                    ++bad;
+                }
+            }
+        }
+
+        // Down Q5_K outlier parity.
+        {
+            auto ref = ref_moe_dn_f32(dn_bank, dn_mid, got_grp, kCount);
+            float max_ref = 0.0f;
+            for (float v : ref) max_ref = std::max(max_ref, std::fabs(v));
+
+            ck(g::memset_async(d_dn_out.ptr, 0xFF, size_t(kCount) * size_t(kDnNo) * sizeof(float), s));
+            const bool ok = md::moe_a10_b64_down_raw(
+                13, dn_bank.table_ptr(), 0ULL,
+                d_grp512.ptr, d_dn_mid_h.ptr, d_dn_out.as(),
+                kDnNi, kDnNo, kCount, kNUsed, kNExp, s, false);
+            ++total_checks;
+            if (!ok) {
+                std::printf("FAIL q5k_m1_outlier Down %s: dispatch returned false\n", rc.name);
+                ++bad;
+            } else {
+                ck(g::stream_synchronize(s));
+                auto got = d_dn_out.read(size_t(kCount) * size_t(kDnNo));
+                auto st = eval_l2_err(got, ref);
+                worst_rel = std::max(worst_rel, st.rel_err);
+                if (!st.finite || st.rel_err >= kRelTol || max_ref <= 1e-2f) {
+                    std::printf("FAIL q5k_m1_outlier Down %s: finite=%d max_abs=%g rel_err=%.3e max_ref=%g\n",
+                                rc.name, int(st.finite), st.max_abs, st.rel_err, max_ref);
+                    ++bad;
+                }
+            }
+        }
+    }
+
+    if (bad == 0) {
+        std::printf("PASS Apple10 Q5_K m==1 outlier FP32 parity (GU+Down, pure_m1+mixed_m1234): "
+                    "%d/%d cases, worst rel_err=%.3e, min gu_nonsat=%.1f%%\n",
+                    total_checks, total_checks, worst_rel, min_gu_nonsat_pct);
+    }
+    return bad;
+}
+
 int test_apple10_graph_replay(g::Stream s) {
     int bad = 0;
     p::metal_moe_a10_b64_set_override(1);
@@ -1208,6 +1420,7 @@ int main(int argc, char** argv) {
         p::warm_moe_a10_pipelines();
         bad += test_apple10_batched_parity(s);
         bad += test_apple10_dn_tail_parity(s);
+        bad += test_apple10_q5k_m1_outlier_parity(s);
         bad += test_apple10_graph_replay(s);
         if (do_bench) run_apple10_bench(s);
         p::metal_dense_a10_set_override(-1);
