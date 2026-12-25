@@ -66,6 +66,7 @@
 #include "../../metal/src/poly/router_a10.hpp"
 #include "../../metal/src/poly/qsa_a10.hpp"
 #include "../../metal/src/poly/qsa_a10_nvfp4_mpp.hpp"
+#include "../../metal/src/poly/qsa_score_r256.hpp"
 #endif
 #ifdef STRATA_POLY_GDN_MMA
 #include "gdn_mma.hpp"
@@ -7173,6 +7174,7 @@ void Qwen4::on_loaded() {
 #if defined(STRATA_GPU_METAL)
     q4_qsa_a10_warm_pipelines();
     q4_qsa_a10_nvfp4_mpp_warm_pipelines();
+    q4_qsa_score_r256_warm_pipelines();
     poly::warm_gr_a10_b32_pipelines();
     prewarm_metal_qsa_topk_dp();
 #endif
@@ -10592,6 +10594,7 @@ void Qwen4::on_before_capture() {
 #if defined(STRATA_GPU_METAL)
     q4_qsa_a10_warm_pipelines();
     q4_qsa_a10_nvfp4_mpp_warm_pipelines();
+    q4_qsa_score_r256_warm_pipelines();
     poly::warm_gr_a10_b32_pipelines();
     prewarm_metal_qsa_topk_dp();
 #endif
@@ -12407,7 +12410,31 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
                                         use_qsa_sel ? nullptr : qsa_tree_spec_pool_, tdesc,
                                         idx_dim_, B.idx_block, n_rot_, theta_scale_, sections_, n, rms_eps_, st_);
         } else if (n <= Q4IdxSeqs::kMax || (opt_.metal_optimize && batch_idx_seqs_en)) {
-            for (int off = 0; off < n; ) {
+            bool idx_r256_done = false;
+            if (opt_.metal_optimize && batch_idx_seqs_en && metal_qsa_score_r256_enabled() &&
+                n > Q4IdxSeqs::kMax && n <= kQsaScoreR256MaxRows) {
+                float* raw_rings_r256[kQsaScoreR256MaxRows]{};
+                void* pools_r256[kQsaScoreR256MaxRows]{};
+                int32_t pfx_blks_r256[kQsaScoreR256MaxRows]{};
+                bool any_pfx_r256 = false;
+                for (int r = 0; r < n; ++r) {
+                    const int seq = rows_of_[r].seq;
+                    raw_rings_r256[r] = (float*) seq_buf(seq, S.idx_raw_ring);
+                    if (S.idx_pool_buf_idx != SIZE_MAX) {
+                        const auto iv = kv_cow_buf_view(seq, S.idx_pool_buf_idx);
+                        pools_r256[r] = iv.sfx;
+                        pfx_blks_r256[r] = iv.pfx_blocks;
+                        if (iv.pfx_blocks > 0) any_pfx_r256 = true;
+                    } else {
+                        pools_r256[r] = seq_buf(seq, idx_pool_ptr(S));
+                    }
+                }
+                idx_r256_done = q4_idx_store_pool_seqs_r256(
+                    idx_kraw_, fp(B.idx_k_norm), raw_rings_r256, pools_r256,
+                    any_pfx_r256 ? pfx_blks_r256 : nullptr, idx_pool_fp16(),
+                    at, idx_dim_, B.idx_block, n_rot_, theta_scale_, sections_, n, rms_eps_, st_);
+            }
+            for (int off = idx_r256_done ? n : 0; off < n; ) {
                 int end = (n <= Q4IdxSeqs::kMax) ? n : off;
                 if (end == off) {
                     while (end < n) {
@@ -12639,6 +12666,118 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
         metal_detail::QsaA10SeqsDevDesc nvfp4_mpp_descs[metal_detail::QsaA10SeqsDevDesc::kMaxRows];
         bool nvfp4_mpp_any_pfx_kv = false;
         int nvfp4_mpp_max_room = 1;
+        bool r256_kv_stored = false;
+        bool r256_score_done = false;
+        if (metal_qsa_score_r256_enabled() && !ro_step_verify_tree_ &&
+            n > Q4MetalKvSeqs::kMax && n <= kQsaScoreR256MaxRows && n <= buf_rows_) {
+            QsaKvStoreR256Desc kv_r256{};
+            kv_r256.n_rows = n;
+            kv_r256.is_q8 = q8 ? 1 : 0;
+            kv_r256.is_nvfp4 = nv4 ? 1 : 0;
+            int32_t max_blocks_all_r256 = 1;
+            int32_t max_blocks_row_r256[kQsaScoreR256MaxRows]{};
+            for (int r = 0; r < n; ++r) {
+                const int seq = rows_of_[r].seq;
+                if (nv4) {
+                    if (S.knv4_buf_idx != SIZE_MAX) {
+                        const auto knv = kv_cow_buf_view(seq, S.knv4_buf_idx);
+                        const auto vnv = kv_cow_buf_view(seq, S.vnv4_buf_idx);
+                        kv_r256.k_data[r] = knv.sfx;
+                        kv_r256.v_data[r] = vnv.sfx;
+                        kv_r256.pfx_len[r] = knv.pfx_len;
+                    } else {
+                        kv_r256.k_data[r] = seq_buf(seq, S.k_nvfp4);
+                        kv_r256.v_data[r] = seq_buf(seq, S.v_nvfp4);
+                    }
+                } else if (q8) {
+                    if (S.kc_buf_idx != SIZE_MAX) {
+                        const auto kc = kv_cow_buf_view(seq, S.kc_buf_idx);
+                        const auto ks = kv_cow_buf_view(seq, S.ks_buf_idx);
+                        const auto vc = kv_cow_buf_view(seq, S.vc_buf_idx);
+                        const auto vs = kv_cow_buf_view(seq, S.vs_buf_idx);
+                        kv_r256.k_data[r] = kc.sfx;
+                        kv_r256.k_scales[r] = ks.sfx;
+                        kv_r256.v_data[r] = vc.sfx;
+                        kv_r256.v_scales[r] = vs.sfx;
+                        kv_r256.pfx_len[r] = kc.pfx_len;
+                    } else {
+                        kv_r256.k_data[r] = seq_buf(seq, S.k_codes);
+                        kv_r256.k_scales[r] = seq_buf(seq, S.k_scales);
+                        kv_r256.v_data[r] = seq_buf(seq, S.v_codes);
+                        kv_r256.v_scales[r] = seq_buf(seq, S.v_scales);
+                    }
+                } else {
+                    kv_r256.k_data[r] = seq_buf(seq, S.keys);
+                    kv_r256.v_data[r] = seq_buf(seq, S.vals);
+                }
+                if (!store_only && any_sparse) {
+                    const int64_t keep = pos_;
+                    pos_ = rows_of_[r].pos;
+                    const int rm = room(1);
+                    pos_ = keep;
+                    const int mb = (B.idx_block > 0) ? std::max(1, rm / B.idx_block) : 1;
+                    max_blocks_row_r256[r] = mb;
+                    if (mb > max_blocks_all_r256) max_blocks_all_r256 = mb;
+                }
+            }
+            r256_kv_stored = q4_kv_store_seqs_r256(k_, v_, kv_r256, at, (int) kv, st_, head_dim_);
+            if (store_only && r256_kv_stored) return;
+            if (!store_only && any_sparse) {
+                const int top_blocks = qsa_top_blocks(B.idx_block);
+                const int aligned_stride = (max_blocks_all_r256 + 3) & ~3;
+                const int score_stride = (score_floats_ >= (size_t) aligned_stride)
+                                             ? aligned_stride
+                                             : max_blocks_all_r256;
+                const int max_score_rows = (score_stride > 0)
+                    ? std::min(n, (int) (score_floats_ / (size_t) score_stride))
+                    : 0;
+                if (max_score_rows > Q4MetalKvSeqs::kMax) {
+                    const void* pools_r256[kQsaScoreR256MaxRows]{};
+                    const void* pfx_pools_r256[kQsaScoreR256MaxRows]{};
+                    int32_t pfx_blocks_r256[kQsaScoreR256MaxRows]{};
+                    bool any_pfx_r256 = false;
+                    for (int r = 0; r < n; ++r) {
+                        const int seq = rows_of_[r].seq;
+                        if (S.idx_pool_buf_idx != SIZE_MAX) {
+                            const auto iv = kv_cow_buf_view(seq, S.idx_pool_buf_idx);
+                            pools_r256[r] = iv.sfx;
+                            pfx_pools_r256[r] = iv.pfx;
+                            pfx_blocks_r256[r] = iv.pfx_blocks;
+                            if (iv.pfx_blocks > 0) any_pfx_r256 = true;
+                        } else {
+                            pools_r256[r] = seq_buf(seq, idx_pool_ptr(S));
+                        }
+                    }
+                    bool all_r256_ok = true;
+                    for (int off = 0; off < n; ) {
+                        int end = std::min(n, off + max_score_rows);
+                        if (end < n && rows_of_[end - 1].seq == rows_of_[end].seq) {
+                            int back = end;
+                            while (back > off && rows_of_[back - 1].seq == rows_of_[end].seq) --back;
+                            if (back > off) end = back;
+                        }
+                        const int chunk = end - off;
+                        if (!q4_qsa_score_seqs_r256(
+                                idx_q_ + (size_t) off * iq, pools_r256 + off,
+                                any_pfx_r256 ? (pfx_pools_r256 + off) : nullptr,
+                                any_pfx_r256 ? (pfx_blocks_r256 + off) : nullptr,
+                                max_blocks_row_r256 + off, score_, score_stride, max_blocks_all_r256,
+                                idx_heads_, idx_dim_, B.idx_block, at + 2 * off, chunk,
+                                idx_pool_fp16(), st_) ||
+                            !q4_qsa_topk_seqs_r256(
+                                score_, score_stride,
+                                qsa_sel_ids_ + (size_t) off * (size_t) qsa_sel_cap_,
+                                qsa_sel_cap_, qsa_sel_count_ + off, top_blocks, B.idx_block,
+                                at + 2 * off, chunk, st_)) {
+                            all_r256_ok = false;
+                            break;
+                        }
+                        off = end;
+                    }
+                    r256_score_done = all_r256_ok;
+                }
+            }
+        }
         bool all_chunks_ok = true;
         for (int blk_off = 0; blk_off < n; ) {
             int blk_end = (n <= Q4MetalKvSeqs::kMax) ? n : blk_off;
@@ -12738,8 +12877,10 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
                 nvfp4_mpp_any_pfx_kv = nvfp4_mpp_any_pfx_kv || any_pfx_kv;
                 if (max_room > nvfp4_mpp_max_room) nvfp4_mpp_max_room = max_room;
             }
-            q4_kv_store_seqs_metal(k_ + (size_t) blk_off * kv, v_ + (size_t) blk_off * kv, kv_seqs,
-                                   (ro_step_verify_tree_ ? d_kv_at_ : at) + 2 * blk_off, (int) kv, st_, head_dim_);
+            if (!r256_kv_stored) {
+                q4_kv_store_seqs_metal(k_ + (size_t) blk_off * kv, v_ + (size_t) blk_off * kv, kv_seqs,
+                                       (ro_step_verify_tree_ ? d_kv_at_ : at) + 2 * blk_off, (int) kv, st_, head_dim_);
+            }
             if (store_only) {
                 blk_off = blk_end;
                 continue;
@@ -12791,6 +12932,7 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
                     }
                 }
             } else {
+                if (!r256_score_done) {
                 const int top_blocks = qsa_top_blocks(B.idx_block);
                 const int aligned_stride = (max_blocks_all + 3) & ~3;
                 const int score_stride = (score_floats_ >= (size_t) aligned_stride) ? aligned_stride : max_blocks_all;
@@ -12975,22 +13117,29 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
                     }
                     off = end;
                 }
+                }
                 if (use_nvfp4_mpp_full) {
                     blk_off = blk_end;
                     continue;
                 }
+                const int32_t* sel_ids_blk = r256_score_done
+                    ? (qsa_sel_ids_ + (size_t) blk_off * (size_t) qsa_sel_cap_)
+                    : qsa_sel_ids_;
+                const int32_t* sel_cnt_blk = r256_score_done
+                    ? (qsa_sel_count_ + blk_off)
+                    : qsa_sel_count_;
                 bool a10_done = false;
                 if ((!nv4 || metal_qsa_a10_nvfp4_seqs_enabled()) &&
                     (!ro_step_verify_tree_ || metal_qsa_a10_cow_enabled()) && metal_qsa_a10_fast_enabled() &&
                     (!any_pfx_kv || metal_qsa_a10_cow_enabled())) {
                     if (q_wo) {
                         a10_done = q4_qsa_a10_attend_seqs(q_ + (size_t) blk_off * hq, kv_seqs,
-                                                          qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
+                                                          sel_ids_blk, qsa_sel_cap_, sel_cnt_blk,
                                                           qg_sub, nullptr, nullptr, q8_sub, score_, score_floats_,
                                                           head_dim_, n_head_, n_kv_, attn_scale_, st_);
                     } else {
                         a10_done = q4_qsa_a10_attend_seqs(q_ + (size_t) blk_off * hq, kv_seqs,
-                                                          qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
+                                                          sel_ids_blk, qsa_sel_cap_, sel_cnt_blk,
                                                           nullptr, nullptr, out_sub, nullptr, score_, score_floats_,
                                                           head_dim_, n_head_, n_kv_, attn_scale_, st_);
                         if (a10_done) {
@@ -13001,8 +13150,8 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
                 }
                 if (!a10_done) {
                     const int max_sel = std::min(max_room, qsa_sel_cap_);
-                    if (!q4_attend_seqs_256_qsa_metal(q_ + (size_t) blk_off * hq, kv_seqs, qsa_sel_ids_, qsa_sel_cap_,
-                                                      qsa_sel_count_, max_sel, out_sub, qg_sub, q8_sub,
+                    if (!q4_attend_seqs_256_qsa_metal(q_ + (size_t) blk_off * hq, kv_seqs, sel_ids_blk, qsa_sel_cap_,
+                                                      sel_cnt_blk, max_sel, out_sub, qg_sub, q8_sub,
                                                       n_head_, n_kv_, attn_scale_, st_)) {
                         if (ro_step_verify_tree_)
                             throw std::runtime_error("Qwen4::attn_rows mini-tree sparse: q4_attend_seqs_256_qsa_metal failed");
