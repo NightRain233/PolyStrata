@@ -70,6 +70,7 @@
 #include "runtime.hpp"
 #include "strata/kernels/cvec.hpp"
 
+#include "split_batch_mtp.hpp"
 #include "split_plan.hpp"
 #include "wide_cap.hpp"
 #include "guesses.hpp"
@@ -10150,10 +10151,12 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
     if (const char* v = std::getenv("STRATA_POLY_CARDS"); v && !o.layer_split.empty()) cards = std::max(1, std::atoi(v));
     std::vector<int> starts;
     bool swap = false;   // "auto" put the first layers on the second device (layer_starts())
+    bool file_has_nextn = false;
     if (cards > 1) {
         const MetaValue* blocks = file.get(name + ".block_count");
         const MetaValue* nextn = file.get(name + ".nextn_predict_layers");
         if (!blocks) throw std::runtime_error("the GGUF has no " + name + ".block_count");
+        file_has_nextn = nextn != nullptr && nextn->u > 0;
         // Inkling 2's loop runs on one card: a later pass of it runs the core's layers again (Inkling2::next_layer())
         int keep_lo = 0, keep_hi = 0, loop_runs = 1;
         if (inkling) {
@@ -10213,6 +10216,9 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
         Options so = o;
         if (!last) {
             if (o.draft && (o.cold_lut || o.cold_q2_lut)) e->cold_lut_split_draft_ = o.draft_model;
+            e->split_has_draft_ = o.draft && o.window != 1 && !o.dump &&
+                                  std::min(o.prompt_batch, o.max_context) > 1 &&
+                                  (file_has_nextn || !o.draft_model.empty());
             so.draft = false;
             if (!inkling) so.draft_model.clear();
         }
@@ -18956,8 +18962,13 @@ void Engine::alloc() {
                                (!block_guess_ || (hybrid_df2_enabled() && own_blocks())) &&
                                (!own_blocks() || hybrid_df2_enabled()) && !next_ && !pass_ && batch_heads() &&
                                (rec_dev_n_ == 0 || rows_snaps());
+    const bool split_stage_snap =
+        split_stage_needs_step_snap(split_, end_ >= 0, split_batch_mtp_enabled(), split_has_draft_,
+                                    mtp_mode != BatchMtpMode::kOff, opt_.batch, batch_heads(),
+                                    rec_dev_n_ == 0 || rows_snaps());
+    const bool step_has_guesses = use_batch_mtp || split_stage_snap;
     step_snap_slots_ = 0;
-    if (use_batch_mtp && rec_dev_n_ > 0) {
+    if (step_has_guesses && rec_dev_n_ > 0) {
         int slots = opt_.batch + 1;
 #if defined(STRATA_GPU_METAL)
         if (mtp_mode == BatchMtpMode::kAuto && metal_small_ram_cap() != SIZE_MAX) {
@@ -19122,7 +19133,7 @@ void Engine::alloc() {
     // The scratch in two layouts where the prompt's buffers are lent (below) and the architecture can: the one for
     // a prompt's batch is lent with them, and a call of a few tokens has a layout of its own.  At a prompt batch of
     // 2,048 Qwen3.6's scratch is 450 MB, of which the few tokens' layout keeps some 70 (the attention's scores).
-    const int most_step = (opt_.batch + 1) * (use_batch_mtp ? 2 : 1);
+    const int most_step = (opt_.batch + 1) * (step_has_guesses ? 2 : 1);
     // Whether the prompt's buffers are lent (prompt_lends_, below).  Not on HIP (STRATA_VMM_NO_PROMPT_LEND, below):
     // there nothing is lent, so the scratch keeps one layout, and a call of a few tokens never finds the prompt's
     // layout left in place (which kept graph replay off for every later step).
@@ -33943,9 +33954,25 @@ void Engine::run(const int32_t* tokens, int n) {
 void Engine::step(const int* seqs, const int32_t* tokens, int n) { step(seqs, tokens, n, nullptr); }
 
 bool Engine::steps_guesses() const {
-    return batch_mtp_enabled() && draft_ && block_layer_ && step_h_ &&
-           (!block_guess_ || (hybrid_df2_enabled() && own_blocks())) && !next_ && !pass_ && batch_heads() &&
-           (rec_dev_n_ == 0 || (rows_snaps() && step_snap_));
+    if (!split_) {
+        return batch_mtp_enabled() && draft_ && block_layer_ && step_h_ &&
+               (!block_guess_ || (hybrid_df2_enabled() && own_blocks())) && !next_ && !pass_ && batch_heads() &&
+               (rec_dev_n_ == 0 || (rows_snaps() && step_snap_));
+    }
+    if (!split_batch_mtp_enabled()) return false;
+    const bool rec_snap_ok = (rec_dev_n_ == 0 || (rows_snaps() && step_snap_ != nullptr));
+    if (next_) {
+        const bool stage_ready = split_has_draft_ && opt_.batch > 0 &&
+                                 h_at_stride_ >= (size_t) (opt_.batch + 1) * 4u && rec_snap_ok;
+        return split_steps_guesses_eligible(/*split_batch_mtp_on=*/true, /*has_next=*/true, batch_mtp_enabled(),
+                                            batch_heads(), stage_ready, next_->steps_guesses(),
+                                            /*draft=*/false, /*block_layer=*/false, /*has_step_h=*/false,
+                                            /*block_guess_ok=*/false);
+    }
+    return split_steps_guesses_eligible(/*split_batch_mtp_on=*/true, /*has_next=*/false, batch_mtp_enabled(),
+                                        batch_heads(), rec_snap_ok, /*downstream_eligible=*/false, draft_,
+                                        block_layer_, step_h_ != nullptr,
+                                        !block_guess_ || (hybrid_df2_enabled() && own_blocks()));
 }
 
 bool Engine::steps_multi_mtp() const {
@@ -34146,6 +34173,20 @@ bool Engine::should_draft_step(int active_seqs) {
     if (mode == BatchMtpMode::kOff) return false;
     if (mode == BatchMtpMode::kOn) return true;
     // kAuto: all experts in VRAM makes batch speculation essentially free.
+    if (split_) {
+        bool all_stages_cached = all_cached();
+        if (all_stages_cached && split_root_) {
+            for (const Engine* e = split_root_; e; e = e->next_.get()) {
+                if (!e->all_cached()) {
+                    all_stages_cached = false;
+                    break;
+                }
+            }
+        }
+        // Under --layer-split, kAuto enables batch speculation only when every stage is all_cached();
+        // partial-cache split auto-gating fails closed (use explicit --batch-mtp on to override).
+        return all_stages_cached;
+    }
     if (all_cached()) return true;
     // Hard partial-cache preconditions: without defer_rank >= 0 or above max_seqs, skip drafting cleanly
     // without mutating hysteresis state so dropping back to <= max_seqs resumes immediately.
@@ -34896,6 +34937,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
     bool any_guess = false;
     int total_rows_check = 0;
     int max_m = 1;
+    int n_spec_seqs = 0;
     if (is_multi && n > 16) throw std::logic_error("step_multi: at most 16 sequences supported");
     for (int i = 0; i < n; ++i) {
         if (seqs[i] < 0 || seqs[i] >= sequences() || std::count(seqs, seqs + i, seqs[i]))
@@ -34907,10 +34949,29 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
         if (is_multi_mtp && m > rows_)
             throw std::logic_error("step_multi: per-sequence rows exceed state capacity");
         if (m > 1) any_guess = true;
+        if (!is_multi && m == 2) ++n_spec_seqs;
         if (m > max_m) max_m = m;
         total_rows_check += m;
         if (s_pos + m > opt_.max_context)
             throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
+    }
+    if (!pass_ && next_ && guesses) {
+        // Preflight-validate every stage before Stage 0 mutates recurrent or KV state.
+        for (const Engine* e = this; e; e = e->next_.get()) {
+            if (!e->step_seqs_.empty() || !e->step_batch_seqs_.empty())
+                throw std::logic_error("step: the rows of the step before are not kept yet (keep_step())");
+            if (e->win_ > 0) throw std::logic_error("step: a window's tokens are not kept yet (keep())");
+            if (total_rows_check > e->rows_) throw std::logic_error("step: more rows than a call takes");
+            if (n_spec_seqs > 0 && e->rec_dev_n_ > 0 && (!e->step_snap_ || n_spec_seqs > e->step_snap_slots_))
+                throw std::logic_error("step: more speculating sequences than allocated rollback snapshot slots");
+            for (int i = 0; i < n; ++i) {
+                const int64_t e_pos = (seqs[i] == e->bound_) ? e->pos_ : e->seqs_[(size_t) seqs[i]].pos;
+                const int m = guesses[i] >= 0 ? 2 : 1;
+                if (e_pos + m > e->opt_.max_context)
+                    throw std::runtime_error("the context is full (" + std::to_string(e->opt_.max_context) +
+                                             " tokens)");
+            }
+        }
     }
     if (is_multi) {
         if (total_rows_check > std::min(rows_, wlogits_rows_) ||
@@ -34978,6 +35039,17 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
         if (!ensure_vram_for_kv(total_kv_more, /*allow_reclaim=*/true, /*protect_seq=*/-1))
             throw KvFull("not enough VRAM for concurrent batch attention caches; existing rows are preserved");
     }
+    if (!pass_ && next_ && guesses) {
+        for (Engine* e = next_.get(); e; e = e->next_.get()) {
+            OnCard ec(e->device_, e->split_);
+            const size_t e_kv_more = e->projected_step_kv_bytes(seqs, n, guesses, nullptr);
+            if (e_kv_more > 0 && !e->ensure_vram_for_kv(e_kv_more, /*allow_reclaim=*/true, /*protect_seq=*/-1)) {
+                e->end_read(/*allow_refill=*/false);
+                if (!e->ensure_vram_for_kv(e_kv_more, /*allow_reclaim=*/true, /*protect_seq=*/-1))
+                    throw KvFull("not enough VRAM for concurrent batch attention caches; existing rows are preserved");
+            }
+        }
+    }
 #endif
 #if defined(STRATA_GPU_METAL)
     if (total_rows_check >= kStageRows) take_prompt(total_rows_check);
@@ -35015,6 +35087,28 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
         for (Engine* e = this; e; e = e->next_.get()) {
             OnCard c(e->device_, e->split_);
             e->hold(home);
+        }
+    } else if (!pass_ && next_ && guesses) {
+        // Without split_elastic_, cover_all() is skipped above; pre-cover every downstream stage before
+        // Stage 0 mutates recurrent/KV state so a downstream KvFull throws cleanly with zero partial mutation.
+        for (Engine* e = next_.get(); e; e = e->next_.get()) {
+            OnCard c(e->device_, e->split_);
+            const int e_home = e->bound_;
+            struct RestoreStageBound {
+                Engine& eng;
+                int home;
+                ~RestoreStageBound() {
+                    if (eng.bound_ != home) {
+                        try { eng.hold(home); } catch (...) {}
+                    }
+                }
+            } restore_stage{*e, e_home};
+            for (int i = 0; i < n; ++i) {
+                e->hold(seqs[i]);
+                const int m = guesses[i] >= 0 ? 2 : 1;
+                e->cover(e->pos_ + m);
+            }
+            e->hold(e_home);
         }
     }
     std::vector<int> rseq;
@@ -36075,13 +36169,17 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
     }
 
     if (next_) {
-        float* h = pass_rows_for(R, /*mtp_window=*/false);
+        float* h = pass_rows_for(R, /*mtp_window=*/guesses != nullptr);
         ck(cudaMemcpyAsync(h, r_, (size_t) R * r_row * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)), "the next card");
         carry_out(h, R);
         sync_st("the next card");
         if (split_elastic_) fold_stage_use_and_rank(R);
+        struct ClearNextPass {
+            Engine* next;
+            ~ClearNextPass() { next->pass_ = nullptr; }
+        } clear_next_pass{next_.get()};
         next_->pass_ = h;
-        next_->step(seqs, tokens, n);
+        next_->step(seqs, tokens, n, guesses);
     } else {
         if (!(out_done[0] && out_done[1])) logits_rows(0, R);
         const bool folded_use = queue_fold_use();
@@ -36091,7 +36189,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
         async_rank_last_written_ = R;
         kick_async_rank(R);
         if (timed_step_way && !recorded_ && !freeze_experts_) step_way_took(this, R, halved, ms_since(step_way_t0));
-        if (effective_batch_mtp_mode() == BatchMtpMode::kAuto) {
+        if (!split_ && effective_batch_mtp_mode() == BatchMtpMode::kAuto) {
             record_gate_step_stats(stats_.gpu_experts - gate_gpu0, stats_.cpu_experts - gate_cpu0,
                                    stats_.cpu_ms - gate_cpu_ms0, ms_since(gate_t0));
         }
@@ -36301,6 +36399,26 @@ void Engine::keep_step(const int* kept, const PolyCommitPath* paths) {
 #endif
         return;
     }
+    if (!kept) throw std::logic_error("keep_step: null kept counts");
+    if (next_) {
+        const size_t n_seq = step_seqs_.size();
+        for (const Engine* e = this; e; e = e->next_.get()) {
+            if (e->step_seqs_.size() != n_seq || e->step_rows_.size() != n_seq)
+                throw std::logic_error("keep_step: stage pending step mismatch");
+            for (size_t i = 0; i < n_seq; ++i) {
+                const int k = kept[i], m = e->step_rows_[i];
+                if (k < 1 || k > m) throw std::logic_error("keep_step keeps 1 to the sequence's rows");
+                if (k < m && e->rec_dev_n_ > 0) {
+                    const int slot = i < e->step_snap_idx_.size() ? e->step_snap_idx_[i] : -1;
+                    if (slot < 0) throw std::logic_error("keep_step: missing rollback snapshot slot");
+                }
+            }
+        }
+        // Settle downstream stages (including the last stage's draft_rows_of()) before mutating this stage's
+        // state, positions, or step_seqs_. If a downstream stage fails, this stage remains untouched for
+        // abandon_pending() cleanup.
+        next_->keep_step(kept, paths);
+    }
     const size_t dh = (size_t) draft_h_floats();
     // The draft block's rows of the kept tokens, every sequence's in one pass: token j at the sequence's position
     // + j, with the model's output for the token before it (hn_'s row j).  draft() wrote the first token's already
@@ -36351,7 +36469,7 @@ void Engine::keep_step(const int* kept, const PolyCommitPath* paths) {
     }
     step_seqs_.clear();
     step_snap_idx_.clear();
-    if (effective_batch_mtp_mode() == BatchMtpMode::kAuto && gate_offered > 0) {
+    if (!next_ && !split_ && effective_batch_mtp_mode() == BatchMtpMode::kAuto && gate_offered > 0) {
         record_gate_accept(gate_offered, gate_accepted);
     }
     check_snap_overflow_and_fallback();
@@ -37020,9 +37138,19 @@ void Engine::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeli
 }
 
 void Engine::draft_many(const int* seqs, const int32_t* tokens, int n, int32_t* guesses) {
-    if (!steps_guesses() || !step_h_ || n < 1 || n > opt_.batch + 1)
+    if (!steps_guesses() || (!next_ && !step_h_) || n < 1 || n > opt_.batch + 1)
         throw std::logic_error("draft_many: guesses need --batch-mtp and a draft block");
     if (!step_seqs_.empty()) throw std::logic_error("draft_many: the rows of the step before are not kept yet");
+    if (next_) {
+        for (Engine* e = this; e; e = e->next_.get()) {
+            OnCard ec(e->device_, e->split_);
+            if (e->stage_lent_ || e->stage_cut_ > 0) e->narrow_stage();
+            if (e->carry_lent_ || e->carry_cut_ > 0) e->carry_give();
+            if (e->two_scratch_ && e->prompt_scratch_) e->use_scratch(false);
+        }
+        next_->draft_many(seqs, tokens, n, guesses);
+        return;
+    }
     for (int i = 0; i < n; ++i) guesses[i] = -1;
     if (!should_draft_step(n)) {
         ++gate_skip_steps_;
@@ -37048,7 +37176,12 @@ void Engine::draft_many(const int* seqs, const int32_t* tokens, int n, int32_t* 
         }
     } restore_bound{*this, home};
     const size_t dh = (size_t) draft_h_floats();
-    const int max_spec = (rec_dev_n_ > 0 && step_snap_slots_ > 0) ? step_snap_slots_ : n;
+    int max_spec = (rec_dev_n_ > 0 && step_snap_slots_ > 0) ? step_snap_slots_ : n;
+    if (split_ && split_root_) {
+        for (const Engine* e = split_root_; e; e = e->next_.get()) {
+            if (e->rec_dev_n_ > 0 && e->step_snap_slots_ > 0) max_spec = std::min(max_spec, e->step_snap_slots_);
+        }
+    }
     // a sequence with no room for its token and a guess after it gets no guess
     std::vector<Row> rows;
     std::vector<int32_t> toks;
