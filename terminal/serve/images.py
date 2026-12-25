@@ -68,6 +68,7 @@ VAE_BACKEND = ("Image generation is set to use PolyStrata's own picture decoder 
                "for {backend}. Set \"vae_decoder\" to \"sdcpp\" in the images settings.")   # {backend}: as setup prints it
 SIZE_STEP = 32                     # sd.cpp's Qwen-Image-2.1 docs: dimensions divisible by 32
 MIN_SIDE = 256
+VISION_UNLOAD_WAIT_S = 60.0
 FILE_NAME = re.compile(r"^[0-9a-f]{32}\.png$")
 STEP_LINE = re.compile(r"\|\s*(\d+)/(\d+)\s*-")      # sd.cpp's progress bar: "|====    | 3/8 - 14.1s/it"
 
@@ -666,9 +667,15 @@ def _make_room(svc, gen: ImageGen, policy: str, need: int, cancel: threading.Eve
         store = getattr(svc.vision, "frame_store", None)
         acquired = False
         if store is not None:
-            while not store.worker.acquire(timeout=0.25):
+            wait_s = max(0.05, float(VISION_UNLOAD_WAIT_S))
+            deadline = time.monotonic() + wait_s
+            while not store.worker.acquire(timeout=min(0.25, max(0.01, deadline - time.monotonic()))):
                 if cancel is not None and cancel.is_set():
                     raise _client_gone(svc)
+                if time.monotonic() >= deadline:
+                    msg = "timed out waiting for vision preencode worker before unload"
+                    gen._say(f"image job: {msg}")
+                    raise ImageJobFailed(msg)
             acquired = True
         try:
             saved = None

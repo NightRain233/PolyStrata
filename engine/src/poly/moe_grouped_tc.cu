@@ -32,6 +32,7 @@
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace strata::poly {
@@ -42,7 +43,7 @@ using strata::kernels::pdl_trigger;
 using strata::kernels::pdl_wait;
 
 constexpr int kMaxDevs = 16;
-constexpr int kMaxStreamStates = 8;
+constexpr size_t kMaxStreamStates = 64;
 
 struct TcQ81Block {
     half2 ds;
@@ -88,7 +89,6 @@ struct MoeHybridTcSnapshot {
 };
 
 struct MoeHybridTcState {
-    bool in_use = false;
     bool ready = false;
     cudaStream_t key_stream = nullptr;
     size_t hq_cap_bytes = 0;
@@ -97,12 +97,12 @@ struct MoeHybridTcState {
     cudaEvent_t ev_join = nullptr;
     void* d_grp_cold = nullptr;
     void* d_hq_cold = nullptr;
-    // Retired d_hq_cold buffers kept alive for the CUDA context lifetime so captured graphs never dangle.
+    // Retired d_hq_cold buffers kept alive until stream release so captured graphs never dangle.
     std::vector<void*> retired_hq;
 };
 
 struct MoeHybridTcDeviceTable {
-    MoeHybridTcState slots[kMaxStreamStates];
+    std::vector<MoeHybridTcState> slots;
 };
 
 MoeHybridTcDeviceTable g_dev_tables[kMaxDevs];
@@ -123,9 +123,8 @@ bool try_get_state(int dev, cudaStream_t key_stream, size_t hq_need_bytes, MoeHy
     if (dev < 0 || dev >= kMaxDevs) return false;
     std::lock_guard<std::mutex> lk(g_state_mu);
     const MoeHybridTcDeviceTable& tbl = g_dev_tables[dev];
-    for (int i = 0; i < kMaxStreamStates; ++i) {
-        const MoeHybridTcState& st = tbl.slots[i];
-        if (st.in_use && st.key_stream == key_stream) {
+    for (const MoeHybridTcState& st : tbl.slots) {
+        if (st.key_stream == key_stream) {
             if (st.ready && st.hq_cap_bytes >= hq_need_bytes) {
                 out.s_cold = st.s_cold;
                 out.ev_grp = st.ev_grp;
@@ -146,21 +145,8 @@ bool ensure_state(int dev, cudaStream_t key_stream, size_t hq_need_bytes,
     std::lock_guard<std::mutex> lk(g_state_mu);
     MoeHybridTcDeviceTable& tbl = g_dev_tables[dev];
 
-    int found = -1;
-    int free_idx = -1;
-    for (int i = 0; i < kMaxStreamStates; ++i) {
-        if (tbl.slots[i].in_use) {
-            if (tbl.slots[i].key_stream == key_stream) {
-                found = i;
-                break;
-            }
-        } else if (free_idx < 0) {
-            free_idx = i;
-        }
-    }
-
-    if (found >= 0) {
-        MoeHybridTcState& st = tbl.slots[found];
+    for (MoeHybridTcState& st : tbl.slots) {
+        if (st.key_stream != key_stream) continue;
         if (st.ready && st.hq_cap_bytes >= hq_need_bytes) {
             if (out) {
                 out->s_cold = st.s_cold;
@@ -197,7 +183,7 @@ bool ensure_state(int dev, cudaStream_t key_stream, size_t hq_need_bytes,
         return true;
     }
 
-    if (free_idx < 0) return false;
+    if (tbl.slots.size() >= kMaxStreamStates) return false;
 
     cudaStream_t s_cold = nullptr;
     cudaEvent_t ev_grp = nullptr;
@@ -222,8 +208,7 @@ bool ensure_state(int dev, cudaStream_t key_stream, size_t hq_need_bytes,
         return false;
     }
 
-    MoeHybridTcState& st = tbl.slots[free_idx];
-    st.in_use = true;
+    MoeHybridTcState st{};
     st.ready = true;
     st.key_stream = key_stream;
     st.hq_cap_bytes = hq_need_bytes;
@@ -232,6 +217,12 @@ bool ensure_state(int dev, cudaStream_t key_stream, size_t hq_need_bytes,
     st.ev_join = ev_join;
     st.d_grp_cold = d_grp_cold;
     st.d_hq_cold = d_hq_cold;
+    try {
+        tbl.slots.push_back(std::move(st));
+    } catch (...) {
+        cleanup();
+        return false;
+    }
     if (out) {
         out->s_cold = s_cold;
         out->ev_grp = ev_grp;
@@ -2082,6 +2073,44 @@ void poly_moe_hybrid_tc_prepare(int max_rr, int n_ff, void* stream) noexcept {
     const int rr = std::min(max_rr, kPolyMoeMaxGroupSlots);
     const size_t hq_need = static_cast<size_t>(rr) * static_cast<size_t>(n_ff / 32) * sizeof(TcQ81Block);
     (void) ensure_state(dev, s, hq_need);
+}
+
+void poly_moe_hybrid_tc_release(void* stream) noexcept {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxDevs) {
+        (void) cudaGetLastError();
+        return;
+    }
+    const cudaStream_t key_stream = cs(stream);
+    MoeHybridTcState removed{};
+    bool found = false;
+    try {
+        std::lock_guard<std::mutex> lk(g_state_mu);
+        auto& slots = g_dev_tables[dev].slots;
+        for (auto it = slots.begin(); it != slots.end(); ++it) {
+            if (it->key_stream == key_stream) {
+                removed = std::move(*it);
+                slots.erase(it);
+                found = true;
+                break;
+            }
+        }
+    } catch (...) {
+        return;
+    }
+    if (!found) return;
+    // Synchronize outside g_state_mu so other devices/streams are never blocked.
+    (void) cudaStreamSynchronize(key_stream);
+    if (removed.s_cold) (void) cudaStreamSynchronize(removed.s_cold);
+    for (void* p : removed.retired_hq) {
+        if (p) (void) cudaFree(p);
+    }
+    if (removed.d_hq_cold) (void) cudaFree(removed.d_hq_cold);
+    if (removed.d_grp_cold) (void) cudaFree(removed.d_grp_cold);
+    if (removed.ev_join) (void) cudaEventDestroy(removed.ev_join);
+    if (removed.ev_grp) (void) cudaEventDestroy(removed.ev_grp);
+    if (removed.s_cold) (void) cudaStreamDestroy(removed.s_cold);
+    (void) cudaGetLastError();
 }
 
 namespace detail {

@@ -266,14 +266,6 @@ std::atomic<int>& vram_physical_owners() {
     return count;
 }
 
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
-    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
-std::atomic<int>& cuda_tier_active_engines() {
-    static std::atomic<int> count{0};
-    return count;
-}
-#endif
-
 // pdl_scope() for a whole pass's recording: CUDA's and HIP's (verify_kernels.cu); the Metal build has no PDL launches
 // and does not build that file, so there it is a flag nothing reads
 bool& whole_pdl_scope() {
@@ -2152,9 +2144,7 @@ Engine::~Engine() {
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
     if (owns_cuda_tier_defaults_) {
         owns_cuda_tier_defaults_ = false;
-        if (cuda_tier_active_engines().fetch_sub(1, std::memory_order_acq_rel) == 1) {
-            cuda_detail::reset_active_cuda_tier_defaults();
-        }
+        cuda_detail::unregister_cuda_tier_owner(this);
     }
 #endif
     for (void* p : host_allocs_) cudaFreeHost(p);
@@ -2238,7 +2228,12 @@ Engine::~Engine() {
 #endif
     if (up_) cudaStreamDestroy(cs(up_));
     if (rs_) cudaStreamDestroy(cs(rs_));
-    if (st_) cudaStreamDestroy(cs(st_));
+    if (st_) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        poly_moe_hybrid_tc_release(st_);
+#endif
+        cudaStreamDestroy(cs(st_));
+    }
 }
 
 void* Engine::dmalloc(size_t bytes, const char* what) {
@@ -7872,6 +7867,84 @@ uint64_t Engine::capture_kv_cow_prefix_keep_live(int64_t at) {
             next.push_back(r);
         }
 
+        size_t peak_bytes = 0;
+        for (const Replacement& r : next) {
+            const size_t add = (r.new_pfx_cap > SIZE_MAX - r.cap) ? SIZE_MAX : (r.new_pfx_cap + r.cap);
+            peak_bytes = (add > SIZE_MAX - peak_bytes) ? SIZE_MAX : (peak_bytes + add);
+        }
+        if (peak_bytes > 0) {
+            const auto query_headroom = [&]() -> MetalHeadroomBreakdown {
+                size_t free_b = 0, total_b = 0;
+                ck(cudaMemGetInfo(&free_b, &total_b), "capturing Metal KV CoW prefix");
+                const size_t reserve = size_t(std::max(reserve_mib_, 256)) << 20;
+                MetalHeadroomBreakdown hb = metal_host_headroom_breakdown();
+                hb.vram_room = free_b > reserve ? free_b - reserve : 0;
+                hb.room = std::min(hb.vram_room, hb.room);
+                return hb;
+            };
+            MetalHeadroomBreakdown hb = query_headroom();
+            if (hb.room < peak_bytes && agg_work_ != nullptr) {
+                free_agg_work();
+                hb = query_headroom();
+            }
+            std::optional<MetalPendingFreeGuard> kv_free_guard;
+            if (hb.room < peak_bytes && has_kv_reclaim_hook() && !in_kv_reclaim_hook_ && win_ == 0 &&
+                pipeline_root().win_ == 0 && seqs_.size() > 1) {
+                const std::optional<uint64_t> kv_pre_file_backed = metal_host_available();
+                const MetalVmStats kv_pre_vm = metal_vm_stats();
+                const MetalPendingFreeSnapshot kv_base_pending = metal_pending_free_;
+                const size_t kv_freed = invoke_kv_reclaim_hook(peak_bytes - hb.room, bound_);
+                if (kv_freed > 0) {
+                    metal_sync_memory();
+                    const MetalPendingFreeSnapshot snap = metal_compose_pending_free_snapshot(
+                        kv_base_pending, kv_freed, /*pageable_freed_bytes=*/0, kv_pre_file_backed, kv_pre_vm);
+                    kv_free_guard.emplace(metal_pending_free_, snap);
+                    hb = query_headroom();
+                }
+            }
+            std::optional<MetalPendingFreeGuard> wired_free_guard;
+            if (hb.room < peak_bytes && (peak_bytes - hb.room) <= metal_cache_bytes_ && exp_ && !freeze_experts_) {
+                const std::optional<uint64_t> pre_file_backed = metal_host_available();
+                const MetalVmStats pre_vm = metal_vm_stats();
+                const MetalPendingFreeSnapshot base_pending = metal_pending_free_;
+                const size_t before_cache = metal_cache_bytes_;
+                const size_t min_cut = metal_cache_bytes_ > kMetalShrinkHysteresisBytes ? kMetalShrinkHysteresisBytes : 0;
+                const size_t budget_target = metal_compute_target_cache_bytes(/*for_runtime_mind=*/true);
+                const size_t target =
+                    compute_metal_cover_shrink_target(metal_cache_bytes_, hb.room, peak_bytes, min_cut, budget_target);
+                metal_resize_cache(target);
+                const auto update_wired_pending = [&]() {
+                    const size_t cache_freed = before_cache > metal_cache_bytes_ ? before_cache - metal_cache_bytes_ : 0;
+                    if (cache_freed == 0) return;
+                    const MetalPendingFreeSnapshot snap = metal_compose_pending_free_snapshot(
+                        base_pending, cache_freed, /*pageable_freed_bytes=*/0, pre_file_backed, pre_vm);
+                    if (!wired_free_guard) {
+                        wired_free_guard.emplace(metal_pending_free_, snap);
+                    } else {
+                        metal_pending_free_ = snap;
+                    }
+                };
+                update_wired_pending();
+                hb = query_headroom();
+                for (int tries = 0; tries < 4 && hb.room < peak_bytes &&
+                                    (peak_bytes - hb.room) <= metal_cache_bytes_ && metal_cache_bytes_ > 0;
+                     ++tries) {
+                    const size_t prev = metal_cache_bytes_;
+                    const size_t need_more = peak_bytes - hb.room;
+                    const size_t next_target = prev > need_more ? prev - need_more : 0;
+                    metal_resize_cache(next_target);
+                    if (metal_cache_bytes_ >= prev) break;
+                    update_wired_pending();
+                    hb = query_headroom();
+                }
+                metal_refresh_vm_baseline();
+                metal_last_shrink_ms_ = metal_now_ms();
+            }
+            wired_free_guard.reset();
+            kv_free_guard.reset();
+            if (hb.room < peak_bytes) return 0;
+        }
+
         slab = init_kv_cow_slab(at, idx_blk, promoting ? at : saved_pos);
         old_ptrs.reserve(next.size());
         old_caps.reserve(next.size());
@@ -8003,8 +8076,11 @@ uint64_t Engine::capture_kv_cow_prefix_keep_live(int64_t at) {
         draft_pos_ = saved_draft_pos;
         ahead_pos_ = saved_ahead_pos;
         try {
-            AgainGuard guard(again_);
-            alloc_caches();
+            {
+                AgainGuard guard(again_);
+                alloc_caches();
+            }
+            on_kv_cow_changed();
         } catch (...) {
             std::terminate();
         }
@@ -13860,7 +13936,7 @@ void Engine::ensure_stage() {
         vmm_map(stage_map_, stage_map_.reserved, kArenaPiece, "the expert staging buffer");
         stage_ = (uint8_t*) stage_map_.base;
     } else if (stage_wide_ > stage_narrow_) {
-        vmm_reserve(stage_map_, stage_wide_ + 256 + kTail);
+        if (!stage_map_.base) vmm_reserve(stage_map_, stage_wide_ + 256 + kTail);
         // with the pool the buffer comes out of it, and out of the expert cache when the pool lacks the room
         if (pool_on_ && pool_claimed_ && exp_) {
             const size_t need = up_to(stage_narrow_ + 256 + kTail, pg_);
@@ -18055,21 +18131,26 @@ void Engine::load(const Options& o) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
     cuda_detail::cuda_autotune_validate_env();
-    // Only the root (non-split-child) engine owns process-global active CUDA tier defaults.
-    // RAII guard rolls back to the previous defaults if Engine::load() throws before completing.
+    // Only the root (non-split-child) engine owns an entry on the active CUDA tier owner stack.
+    // RAII guard rolls back this owner's registration if Engine::load() throws before completing.
     const bool cuda_tier_is_root = !(split_ && (workers_ != nullptr || lo_ > 0));
     struct CudaTierRollbackGuard {
+        const void* owner = nullptr;
         bool armed = false;
+        bool had_prev = false;
         cuda_detail::CudaTierDefaults prev{};
-        void arm() noexcept {
+        void arm(const void* o, bool already_owned) noexcept {
             if (!armed) {
-                prev = cuda_detail::active_cuda_tier_defaults();
+                owner = o;
+                had_prev = already_owned && cuda_detail::find_cuda_tier_owner(o, prev);
                 armed = true;
             }
         }
         void dismiss() noexcept { armed = false; }
         ~CudaTierRollbackGuard() {
-            if (armed) cuda_detail::set_active_cuda_tier_defaults(prev);
+            if (!armed || !owner) return;
+            if (had_prev) cuda_detail::register_cuda_tier_owner(owner, prev);
+            else cuda_detail::unregister_cuda_tier_owner(owner);
         }
     } cuda_tier_guard;
 #endif
@@ -18211,6 +18292,16 @@ void Engine::load(const Options& o) {
     gg_ = std::make_unique<Shards>(opt_.model, opt_.shards, !opt_.ple_gguf.empty());
     if (!opt_.draft_model.empty() && opt_.draft && opt_.window != 1 && !is_external_draft(opt_.draft_model))
         dg_ = std::make_unique<Shards>(opt_.draft_model);
+    if (const char* v = std::getenv("STRATA_GPU_EXPERTS"); v && *v) {
+        char* end = nullptr;
+        const long n = std::strtol(v, &end, 10);
+        if (*end || n < 0 || n > (1L << 24))
+            throw std::runtime_error(std::string("STRATA_GPU_EXPERTS=") + v + " is not a number of experts");
+        if (split_ || opt_.expert_gpu >= 0)
+            throw std::runtime_error("STRATA_GPU_EXPERTS is for one card's expert cache: not with --layer-split or "
+                                     "--expert-gpu");
+        expert_cap_ = (int) n;
+    }
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
     if (cuda_tier_is_root) {
@@ -18226,11 +18317,19 @@ void Engine::load(const Options& o) {
             const MetaValue* exp_cnt = meta_in(*gg_, "expert_count");
             if (exp_cnt && exp_cnt->u > 0) {
                 uint64_t gpu_weight_bytes = 0;
+                uint64_t moe_layers = 0;
+                const auto has_suffix = [](const std::string& s, const char* suf) -> bool {
+                    const size_t n = std::strlen(suf);
+                    return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
+                };
                 gg_->each([&](const TensorInfo& t) {
                     if (t.name == "token_embd.weight") return;
                     if (t.name.find("per_layer_token_embd") != std::string::npos ||
                         t.name.find("ple_") != std::string::npos) return;
                     gpu_weight_bytes += tensor_payload_bytes(t);
+                    if (has_suffix(t.name, ".ffn_down_exps.weight")) {
+                        ++moe_layers;
+                    }
                 });
                 size_t early_free = 0, early_total = 0;
                 if (cudaMemGetInfo(&early_free, &early_total) != cudaSuccess) {
@@ -18239,14 +18338,20 @@ void Engine::load(const Options& o) {
                 }
                 const uint64_t reserve_bytes =
                     opt_.vram_reserve_mib > 0 ? (static_cast<uint64_t>(opt_.vram_reserve_mib) << 20) : 0u;
+                uint64_t total_moe_experts = 0;
+                if (moe_layers > 0) {
+                    total_moe_experts =
+                        (exp_cnt->u <= (~uint64_t(0)) / moe_layers) ? (moe_layers * exp_cnt->u) : (~uint64_t(0));
+                }
                 partial_cache_expected = cuda_detail::estimate_partial_cache_expected(
-                    topo, gpu_weight_bytes, static_cast<uint64_t>(early_free), reserve_bytes);
+                    topo, gpu_weight_bytes, static_cast<uint64_t>(early_free), reserve_bytes, expert_cap_,
+                    total_moe_experts);
             }
         }
         const bool is_multi_gpu = cuda_detail::is_cuda_multi_gpu(split_, opt_.expert_gpu);
-        cuda_tier_guard.arm();
-        cuda_detail::set_active_cuda_tier_defaults(
-            cuda_detail::cuda_tier_defaults_early(topo, is_multi_gpu, partial_cache_expected, autotune));
+        cuda_tier_guard.arm(this, owns_cuda_tier_defaults_);
+        cuda_detail::register_cuda_tier_owner(
+            this, cuda_detail::cuda_tier_defaults_early(topo, is_multi_gpu, partial_cache_expected, autotune));
         demote_reclaim_ = resolve_demote_reclaim_enabled();
     }
 #endif
@@ -18645,15 +18750,7 @@ void Engine::load(const Options& o) {
     // records more launches) cache different numbers of experts, and their sums differ wherever the split does; with
     // the same N (and the same --expert-profile, or none) they hold the same set, so that their logits can be
     // compared byte for byte.  An N the card cannot hold is an error, not a smaller set.
-    if (const char* v = std::getenv("STRATA_GPU_EXPERTS"); v && *v) {
-        char* end = nullptr;
-        const long n = std::strtol(v, &end, 10);
-        if (*end || n < 0 || n > (1L << 24))
-            throw std::runtime_error(std::string("STRATA_GPU_EXPERTS=") + v + " is not a number of experts");
-        if (split_ || opt_.expert_gpu >= 0)
-            throw std::runtime_error("STRATA_GPU_EXPERTS is for one card's expert cache: not with --layer-split or "
-                                     "--expert-gpu");
-        expert_cap_ = (int) n;
+    if (expert_cap_ >= 0) {
         freeze_experts_ = freeze_experts_asked_ = true;
         opt_.expert_swaps = 0;
         std::fprintf(stderr, "strata-poly: STRATA_GPU_EXPERTS=%d: the expert cache holds the first %d experts of its "
@@ -19131,12 +19228,22 @@ void Engine::load(const Options& o) {
         const bool autotune = cuda_detail::cuda_autotune_enabled();
         cuda_detail::CudaTierDefaults final_d = cuda_detail::cuda_tier_defaults(topo, ctx, autotune);
         if (autotune) cuda_detail::reconcile_latched_idx_pool_fp16_tc(final_d, latched_idx_pool_fp16_tc());
-        cuda_tier_guard.arm();
-        cuda_detail::set_active_cuda_tier_defaults(final_d);
+        cuda_tier_guard.arm(this, owns_cuda_tier_defaults_);
+        cuda_detail::register_cuda_tier_owner(this, final_d);
         demote_reclaim_ = resolve_demote_reclaim_enabled();
 #if !defined(STRATA_VMM_RELEASE_WITH_ADDRESSES)
+        const bool prev_stage_lend = stage_lend_decode_;
         stage_lend_decode_ = resolve_stage_lend_decode_enabled();
-        if (!stage_lend_decode_) stage_decode_floor_ = 0;
+        if (!stage_lend_decode_) {
+            stage_decode_floor_ = 0;
+        } else if (stage_decode_floor_ == 0 && stage_wide_ > stage_narrow_ && stage_one_expert_ > 0) {
+            const size_t unit = pool_on_ ? pg_ : grain_;
+            stage_decode_floor_ = compute_stage_decode_floor_bytes(stage_narrow_, stage_one_expert_, 256 + kTail, unit);
+            if (!prev_stage_lend && stage_decode_floor_ > 0 && stage_map_.base && stage_map_.mapped > 0) {
+                vmm_unmap(stage_map_, 0);
+                stage_ = nullptr;
+            }
+        }
 #endif
         {
             const char* agg_env = std::getenv("STRATA_POLY_CUDA_MOE_AGG");
@@ -19149,7 +19256,7 @@ void Engine::load(const Options& o) {
         bell_prearm_ = resolve_bell_prearm_enabled();
         ensure_gpu_topk_buffers();
         poly::cuda_bf16_tc_decode_warm();
-        cuda_detail::log_cuda_hw_topo(device_, ctx);
+        cuda_detail::log_cuda_hw_topo(device_, ctx, latched_idx_pool_fp16_tc());
     }
 #endif
 #if !defined(STRATA_GPU_METAL)
@@ -19669,10 +19776,7 @@ void Engine::load(const Options& o) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
     if (cuda_tier_is_root) {
-        if (!owns_cuda_tier_defaults_) {
-            cuda_tier_active_engines().fetch_add(1, std::memory_order_acq_rel);
-            owns_cuda_tier_defaults_ = true;
-        }
+        owns_cuda_tier_defaults_ = true;
         cuda_tier_guard.dismiss();
     }
 #endif
@@ -20175,6 +20279,7 @@ void Engine::alloc() {
         mixed_tiles = mixed_tiles || (L.mmq && L.mixed());
         one_expert = std::max(one_expert, L.gu_step + L.d_bytes);
     }
+    stage_one_expert_ = one_expert;
     if (tiles) mmq_ = std::make_unique<Mmq>();
 #if defined(STRATA_GPU_METAL)
     if (opt_.metal_optimize) {

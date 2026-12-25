@@ -23451,6 +23451,115 @@ void kv_cow_review_fixes_test() {
         }
         check(st.slabs.empty(), "fix2b metal: 0 leaked slabs");
     }
+
+    // Audit hardening: can_admit_kv_cow_capture(at) enforces auto_prefix_mib and auto_prefix_admit / admit,
+    // and clearing split_mark_at(-1) after split preserves prefix_ under --prompt-cache 2.
+    {
+        FixState st;
+        {
+            CacheOptions o = options(64, 4);
+            o.park_min = 64;
+            o.every = 0;
+            o.checkpoints = 4;
+            o.auto_prefix_mib = 1;  // 1 MiB budget
+            o.auto_prefix_min = 256;
+            o.auto_prefix_slots = 4;
+            bool allow_admit = true;
+            bool allow_auto_admit = true;
+            o.admit = [&](size_t) { return allow_admit; };
+            o.auto_prefix_admit = [&](size_t) { return allow_auto_admit; };
+
+            ChatT<FixFake> c(o);
+            c.e.st = &st;
+            c.e.promote_on = true;
+            // Fresh capture path (bound_id == 0) uses override_slab_bytes.
+            c.e.override_slab_bytes = size_t(512) << 10;  // 512 KiB <= 1 MiB
+            check(c.kept.can_admit_kv_cow_capture(512), "can_admit_kv_cow_capture: fresh within budget & admitted");
+
+            allow_auto_admit = false;
+            check(!c.kept.can_admit_kv_cow_capture(512), "can_admit_kv_cow_capture: auto_prefix_admit rejects");
+            allow_auto_admit = true;
+
+            c.e.override_slab_bytes = size_t(2) << 20;  // 2 MiB > 1 MiB
+            check(!c.kept.can_admit_kv_cow_capture(512), "can_admit_kv_cow_capture: fresh exceeds auto_prefix_mib");
+
+            // Promotion path (bound_id != 0) passes target `at` to kv_cow_capture_bytes(at).
+            c.e.bound_id = 1;
+            c.e.override_at_capture_bytes = size_t(512) << 10;  // 512 KiB <= 1 MiB
+            check(c.kept.can_admit_kv_cow_capture(1024), "can_admit_kv_cow_capture: promote within budget");
+            check(st.last_capture_bytes_at == 1024, "can_admit_kv_cow_capture: passes at to kv_cow_capture_bytes");
+            c.e.override_at_capture_bytes = size_t(2) << 20;  // 2 MiB > 1 MiB
+            check(!c.kept.can_admit_kv_cow_capture(1024), "can_admit_kv_cow_capture: promote exceeds auto_prefix_mib");
+        }
+        {
+            // Fallback to o.admit when o.auto_prefix_admit is unset.
+            CacheOptions o = options(64, 4);
+            o.auto_prefix_mib = 1;
+            bool allow_admit = false;
+            o.admit = [&](size_t) { return allow_admit; };
+            ChatT<FixFake> c(o);
+            c.e.st = &st;
+            c.e.override_slab_bytes = size_t(256) << 10;
+            check(!c.kept.can_admit_kv_cow_capture(512), "can_admit_kv_cow_capture: falls back to admit when unset");
+            allow_admit = true;
+            check(c.kept.can_admit_kv_cow_capture(512), "can_admit_kv_cow_capture: admit allows within budget");
+        }
+        {
+            // auto_prefix_mib <= 0 always returns true.
+            CacheOptions o = options(64, 4);
+            o.auto_prefix_mib = 0;
+            o.admit = [](size_t) { return false; };
+            ChatT<FixFake> c(o);
+            c.e.st = &st;
+            c.e.override_slab_bytes = size_t(16) << 20;
+            check(c.kept.can_admit_kv_cow_capture(512), "can_admit_kv_cow_capture: auto_prefix_mib<=0 always true");
+        }
+    }
+    {
+        // --prompt-cache 2 (o.checkpoints = 2) with prefix_ < split_mark_ < prompt_end:
+        // clearing split_mark_at(-1) right after the split point preserves prefix_ when the end mark arrives.
+        CacheOptions o = options(64, 4);
+        o.every = 0;
+        o.checkpoints = 2;
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_min = 64;
+        o.radix_prefix = false;
+        Chat c(o);
+
+        const std::vector<int32_t> pfx = text(9980, 256);
+        const std::vector<int32_t> mid = text(9981, 256);
+        const std::vector<int32_t> tail = text(9982, 512);
+        const std::vector<int32_t> p1 = pfx + mid + tail;  // len 1024; prefix_=256, split_mark_=512
+
+        check(c.kept.resume(p1) == 0, "split_mark clear --prompt-cache 2: cold start");
+        c.kept.prefix_at(256);
+        c.kept.split_mark_at(512);
+
+        // Read [0, 256) and save prefix mark at 256.
+        c.e.eval(p1.data(), 256);
+        c.kept.read(p1.data(), 256);
+        c.kept.before(256, /*last=*/false);
+
+        // Read [256, 512), save split mark at 512, then clear split_mark_ immediately after split callback.
+        c.e.eval(p1.data() + 256, 256);
+        c.kept.read(p1.data() + 256, 256);
+        c.kept.before(512, /*last=*/false);
+        c.kept.split_mark_at(-1);
+
+        // Read [512, 1023) + final token mark at 1023 -> 3 marks (256, 512, 1023) trimmed to 2.
+        // With split_mark_ cleared, 512 is dropped and prefix_=256 is preserved!
+        c.e.eval(p1.data() + 512, 511);
+        c.kept.read(p1.data() + 512, 511);
+        c.kept.before(1023, /*last=*/true);
+        c.e.eval(p1.data() + 1023, 1);
+        c.kept.read(p1.data() + 1023, 1);
+        c.kept.prompt_was(1024);
+
+        const std::vector<int32_t> p2 = pfx + text(9983, 64);
+        const int64_t r2 = c.kept.resume(p2);
+        check(r2 == 256 && c.e.holds(pfx),
+              "split_mark clear --prompt-cache 2: prefix_=256 preserved after clearing split_mark_");
+    }
 }
 
 int main() {

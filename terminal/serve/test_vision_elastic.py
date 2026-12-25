@@ -1869,6 +1869,109 @@ class ElasticReleaseAfterEncode(unittest.TestCase):
         self.assertFalse(svc2.vision_held)
         self.assertEqual(eng2.calls, [2048, 0])
 
+    def test_deferred_release_idempotent_on_double_trigger_and_concurrent_shared_stub(self):
+        from types import SimpleNamespace
+
+        # 1) Triggering deferred release twice inside the same prepare() must NOT double-increment
+        #    _vision_deferred_depth; depth stays 1 and drops cleanly to 0 on release.
+        svc, eng, vis, _ = self._make_recording(release_after_encode=True)
+        observed: dict = {}
+        orig_encode_prompt = svc.encode_prompt
+
+        def spy_double_defer(*args, **kwargs):
+            observed["depth_after_first"] = svc._vision_deferred_depth
+            extra_tool_msgs = [
+                {"role": "tool", "tool_call_id": "t2", "content": [{"type": "image", "source": "tool_extra.png"}]},
+            ]
+            svc._note_unreadable_tool_images(extra_tool_msgs, release_after=False)
+            observed["depth_after_second"] = svc._vision_deferred_depth
+            return orig_encode_prompt(*args, **kwargs)
+
+        svc.encode_prompt = spy_double_defer
+        msgs = [
+            {"role": "user", "content": [{"type": "text", "text": "compare"}, {"type": "image", "source": "user_dup.png"}]},
+            {"role": "tool", "tool_call_id": "t1", "content": [{"type": "image", "source": "tool_dup.png"}]},
+        ]
+        ids, _, _ = svc.prepare(msgs, None, {})
+        self.assertGreater(len(ids), 0)
+        self.assertEqual(observed["depth_after_first"], 1)
+        self.assertEqual(observed["depth_after_second"], 1)
+        self.assertEqual(svc._vision_deferred_depth, 0)
+        self.assertFalse(vis.up)
+        self.assertFalse(svc.vision_held)
+        self.assertEqual(eng.calls, [2048, 0])
+
+        # 2a) Concurrent interleaved prepare() calls using a shared non-thread-local SimpleNamespace stub
+        #     for svc.embeddings must never leave _vision_deferred_depth stuck at 1 or double-decremented.
+        svc2, eng2, vis2, _ = self._make_recording(release_after_encode=True)
+        svc2.embeddings = SimpleNamespace()
+        barrier = threading.Barrier(2)
+        orig_ep2 = svc2.encode_prompt
+
+        def barrier_encode_prompt(*args, **kwargs):
+            barrier.wait(timeout=5.0)
+            return orig_ep2(*args, **kwargs)
+
+        svc2.encode_prompt = barrier_encode_prompt
+        errors: list[Exception] = []
+
+        def run_prepare(tag: str):
+            try:
+                m = [
+                    {"role": "user", "content": [{"type": "text", "text": tag}, {"type": "image", "source": f"u_{tag}.png"}]},
+                    {"role": "tool", "tool_call_id": tag, "content": [{"type": "image", "source": f"t_{tag}.png"}]},
+                ]
+                svc2.prepare(m, None, {})
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        t1 = threading.Thread(target=run_prepare, args=("a",))
+        t2 = threading.Thread(target=run_prepare, args=("b",))
+        t1.start()
+        t2.start()
+        t1.join(timeout=10.0)
+        t2.join(timeout=10.0)
+        self.assertEqual(errors, [])
+        self.assertEqual(svc2._vision_deferred_depth, 0)
+        self.assertFalse(vis2.up)
+        self.assertFalse(svc2.vision_held)
+
+        # 2b) Two threads sharing the exact same telemetry dict via SimpleNamespace interleaving
+        #     deferred-release set and release must never double-increment or double-decrement.
+        svc3, _, vis3, _ = self._make_recording(release_after_encode=True)
+        shared_tel: dict = {}
+        svc3.embeddings = SimpleNamespace(telemetry=shared_tel)
+        depths: list[int] = []
+        b_set = threading.Barrier(2)
+        b_rel = threading.Barrier(2)
+
+        def worker(tag: str):
+            try:
+                b_set.wait(timeout=5.0)
+                svc3._note_unreadable_tool_images(
+                    [{"role": "tool", "tool_call_id": tag, "content": [{"type": "image", "source": f"sh_{tag}.png"}]}],
+                    release_after=False,
+                )
+                depths.append(svc3._vision_deferred_depth)
+                b_rel.wait(timeout=5.0)
+                with svc3._turn():
+                    svc3._vision_release_after_encode()
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        t3 = threading.Thread(target=worker, args=("x",))
+        t4 = threading.Thread(target=worker, args=("y",))
+        t3.start()
+        t4.start()
+        t3.join(timeout=10.0)
+        t4.join(timeout=10.0)
+        self.assertEqual(errors, [])
+        self.assertTrue(all(d == 1 for d in depths), f"expected deferred depth 1, got {depths}")
+        self.assertEqual(svc3._vision_deferred_depth, 0)
+        self.assertFalse(shared_tel.get("deferred_release"))
+        self.assertFalse(vis3.up)
+        self.assertFalse(svc3.vision_held)
+
 
 class CudaVisionElasticOptions(unittest.TestCase):
     """Opt-in CUDA elastic vision budget (STRATA_VISION_CUDA_ELASTIC_BUDGET=1) and fast VRAM handoff

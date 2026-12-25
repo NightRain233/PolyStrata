@@ -990,6 +990,7 @@ private:
     bool ple_direct_ = false;        ///< the reader is open; ple_table_ stays null with it
     int8_t idx_pool_fp16_latched_ = -1;     ///< -1 = unlatched; 0 = FP32, 1 = FP16 (latched once in alloc_caches())
     int8_t idx_pool_fp16_tc_latched_ = -1;  ///< -1 = unlatched; 0 = off, 1 = TC latched alongside FP16 pool in alloc_caches()
+    int8_t gr_up_scratch_latched_ = -1;     ///< -1 = unlatched; 0 = omitted, 1 = allocated (latched at prompt scratch sizing)
     void* head2_ = nullptr;          ///< the output matrix's 2-bit copy for the draft block's guesses (pick_guess())
     void* head2_scratch_ = nullptr;
     int head2_rows_ = 0;

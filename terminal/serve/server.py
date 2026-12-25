@@ -5385,6 +5385,7 @@ class StrataEngine:
                     rel = getattr(self, "_release_preslot_locked", None)
                     if rel is not None:
                         rel(cancel)
+                    StrataEngine._clear_warm_hash_cache(cancel)
                 if ((previous_waiting > 1 and self.waiting <= 1) or (new and ADMIT_SHORT_FIRST > 0)
                         or StrataEngine._coalesce_wave_size_for(self) >= 2):
                     # a waiter that leaves (cancelled, closed) can make another one the next in turn: tell it
@@ -5507,8 +5508,19 @@ class StrataEngine:
                 st[3] = None
             self.slot_cv.notify_all()
 
+    @staticmethod
+    def _clear_warm_hash_cache(cancel) -> None:
+        """Drop cached compact warm-unread buffers from `cancel` so large token arrays cannot linger."""
+        if cancel is None or not hasattr(cancel, "_strata_warm_hash_cache"):
+            return
+        try:
+            cancel._strata_warm_hash_cache = None
+        except AttributeError:
+            pass
+
     def _release_preslot_locked(self, cancel):
         """STRATA_COALESCE_PREFILL: release a pre-assigned slot (caller holds slot_cv)."""
+        StrataEngine._clear_warm_hash_cache(cancel)
         slot = getattr(cancel, "_strata_preslot", None)
         if slot is None:
             return
@@ -5545,6 +5557,7 @@ class StrataEngine:
 
     def _release_preslot(self, cancel):
         """STRATA_COALESCE_PREFILL: the request that was given a slot ahead of its turn left before using it."""
+        StrataEngine._clear_warm_hash_cache(cancel)
         if getattr(cancel, "_strata_preslot", None) is None:
             return
         with self.slot_cv:
@@ -5616,6 +5629,127 @@ class StrataEngine:
             return max(1, min(plen, plen - lcp))
         return plen
 
+    def _lookup_warm_hash_cache(
+        self,
+        cache_obj,
+        prompt,
+        want: int,
+        need_blks: int,
+    ) -> tuple[memoryview, memoryview] | None:
+        """Atomically read and validate the single immutable `_strata_warm_hash_cache` tuple."""
+        if cache_obj is None:
+            return None
+        entry = getattr(cache_obj, "_strata_warm_hash_cache", None)
+        if entry is None:
+            return None
+        c_prompt, c_plen, c_blk, c_want, c_nblks, c_pmv, c_hashes = entry
+        if (
+            c_prompt is prompt
+            and c_plen == len(prompt)
+            and c_blk == self.LONG_RECENT_SEQ_BLOCK
+            and c_want >= want
+            and c_nblks >= need_blks
+        ):
+            return c_pmv[:want], memoryview(c_hashes)[:need_blks]
+        return None
+
+    def _warm_hash_cache_covers(self, cache_obj, prompt, want: int, need_blks: int) -> bool:
+        return self._lookup_warm_hash_cache(cache_obj, prompt, want, need_blks) is not None
+
+    def _compact_recent_bounds_locked(self) -> dict[int, tuple[int, int]]:
+        """Map `first_tok -> (max_seq_len, max_block_hashes)` across compact `_RecentSeqEntry` items (caller holds slot_cv)."""
+        recent = self.__dict__.get("_recent_seqs")
+        if not recent:
+            return {}
+        bounds: dict[int, tuple[int, int]] = {}
+        for item in recent:
+            if not isinstance(item, _RecentSeqEntry):
+                continue
+            if item.seq_len < self.WAIT_EST_MIN_LCP:
+                continue
+            ft = item.first_tok
+            nb = len(item.block_hashes)
+            prev = bounds.get(ft)
+            if prev is None:
+                bounds[ft] = (item.seq_len, nb)
+            else:
+                bounds[ft] = (
+                    item.seq_len if item.seq_len > prev[0] else prev[0],
+                    nb if nb > prev[1] else prev[1],
+                )
+        return bounds
+
+    def _get_prompt_compact_hashes(
+        self,
+        prompt,
+        max_tokens: int,
+        max_blocks: int,
+        cache_obj=None,
+    ) -> tuple[memoryview, memoryview] | None:
+        """Return `(pmv, prompt_hashes_mv)` for compact `_RecentSeqEntry` matching,
+        reusing or populating the cached buffers on `cache_obj` when provided."""
+        plen = len(prompt)
+        blk = self.LONG_RECENT_SEQ_BLOCK
+        want = min(plen, self.LONG_RECENT_SEQ_MAX_TOKENS, max_tokens)
+        if want <= 0:
+            return None
+        need_blks = min(want // blk, max(0, int(max_blocks)))
+        cached = self._lookup_warm_hash_cache(cache_obj, prompt, want, need_blks)
+        if cached is not None:
+            return cached
+        try:
+            if isinstance(prompt, array.array) and prompt.typecode == "i":
+                pmv = memoryview(prompt)[:want]
+            else:
+                pmv = memoryview(array.array("i", prompt[:want]))
+        except (OverflowError, TypeError):
+            return None
+        hashes = self._hash_token_blocks(pmv, blk, max_blocks=need_blks)
+        if cache_obj is not None:
+            try:
+                cache_obj._strata_warm_hash_cache = (prompt, plen, blk, want, len(hashes), pmv, hashes)
+            except AttributeError:
+                pass
+        return pmv, memoryview(hashes)
+
+    def _precompute_warm_unread_hashes(
+        self,
+        items,
+        *,
+        cvec: int | None = None,
+        skip_co_ok_slot: int | None = None,
+    ) -> None:
+        """Snapshot compact `_recent_seqs` bounds under `slot_cv`, then compute int32 arrays and
+        blake2b block hashes outside the lock and cache them on each item's `cache_obj`."""
+        todo: list[tuple[object, object, int, int]] = []
+        with self.slot_cv:
+            if skip_co_ok_slot is not None and skip_co_ok_slot in (self.__dict__.get("slot_co_ok") or ()):
+                return
+            if cvec is not None:
+                prev_cvec = self.__dict__.get("_last_cvec")
+                if prev_cvec is not None and prev_cvec != (0 if cvec == 0 else 1):
+                    return
+            bounds = self._compact_recent_bounds_locked()
+            if not bounds:
+                return
+            blk = self.LONG_RECENT_SEQ_BLOCK
+            for prompt, cache_obj in items:
+                if not prompt or cache_obj is None:
+                    continue
+                plen = len(prompt)
+                if plen < self.WAIT_EST_MIN_LCP or plen <= blk:
+                    continue
+                b = bounds.get(prompt[0])
+                if b is None:
+                    continue
+                max_seq, max_blks = b
+                want = min(plen, self.LONG_RECENT_SEQ_MAX_TOKENS, max_seq)
+                need_blks = min(want // blk, max_blks)
+                if not self._warm_hash_cache_covers(cache_obj, prompt, want, need_blks):
+                    todo.append((prompt, cache_obj, max_seq, max_blks))
+        for prompt, cache_obj, max_seq, max_blks in todo:
+            self._get_prompt_compact_hashes(prompt, max_seq, max_blks, cache_obj=cache_obj)
+
     def _estimate_coalesce_warm_unread_locked(
         self,
         prompt,
@@ -5623,6 +5757,7 @@ class StrataEngine:
         cvec: int | None = None,
         cand_slot: int | None = None,
         radix_prefix: bool = False,
+        cache_obj=None,
     ) -> int:
         """Strict BCO unread-token estimate under `slot_cv` using only verified linear continuations
         (`lcp >= full_len - WAIT_EST_TAIL_MARGIN`, or arbitrary `lcp >= WAIT_EST_MIN_LCP` when `radix_prefix`).
@@ -5713,15 +5848,10 @@ class StrataEngine:
             blk = self.LONG_RECENT_SEQ_BLOCK
             max_seq = max(c.seq_len for c in compact_cands)
             max_blks = max(len(c.block_hashes) for c in compact_cands)
-            want = min(plen, self.LONG_RECENT_SEQ_MAX_TOKENS, max_seq)
-            try:
-                if isinstance(prompt, array.array) and prompt.typecode == "i":
-                    pmv = memoryview(prompt)[:want]
-                else:
-                    pmv = memoryview(array.array("i", prompt[:want]))
-            except (OverflowError, TypeError):
+            got = self._get_prompt_compact_hashes(prompt, max_seq, max_blks, cache_obj=cache_obj)
+            if got is None:
                 return best_unread
-            prompt_hashes_mv = memoryview(self._hash_token_blocks(pmv, blk, max_blocks=max_blks))
+            pmv, prompt_hashes_mv = got
             for cand in compact_cands:
                 full_len = max(cand.seq_len, cand.prompt_len)
                 lim = min(len(pmv), cand.seq_len)
@@ -5786,10 +5916,15 @@ class StrataEngine:
             if isinstance(lead_unread, int) and not isinstance(lead_unread, bool) and 0 < lead_unread <= lead_eff:
                 lead_eff = lead_unread
             else:
-                with self.slot_cv:
-                    lead_eff = self._estimate_coalesce_warm_unread_locked(
-                        lead_prompt, cvec=lead_cvec, cand_slot=None, radix_prefix=radix_prefix,
-                    )
+                try:
+                    self._precompute_warm_unread_hashes([(lead_prompt, cancel)], cvec=lead_cvec)
+                    with self.slot_cv:
+                        lead_eff = self._estimate_coalesce_warm_unread_locked(
+                            lead_prompt, cvec=lead_cvec, cand_slot=None, radix_prefix=radix_prefix,
+                            cache_obj=cancel,
+                        )
+                finally:
+                    StrataEngine._clear_warm_hash_cache(cancel)
         co_tok_lim = COALESCE_TOKENS
         if COALESCE_DECODE_CAP > 0:
             with self.slot_cv:
@@ -5929,6 +6064,55 @@ class StrataEngine:
         shared_min_lcp: int | None = None
         shared_followers_suffix = 0
         non_shared_followers = 0
+        if warm_unread:
+            todo_hashes: list[tuple[object, object, int, int]] = []
+            with self.slot_cv:
+                bounds = self._compact_recent_bounds_locked()
+                if bounds:
+                    cur_epoch_snap = self.__dict__.get("_slot_hint_epoch", 0)
+                    prev_cvec = self.__dict__.get("_last_cvec")
+                    co_ok_slots_snap = self.__dict__.get("slot_co_ok") or ()
+                    blk = self.LONG_RECENT_SEQ_BLOCK
+                    for e in self.wait_lens:
+                        if len(e) <= 4:
+                            continue
+                        prompt, rq = e[3], e[4]
+                        if prompt is None or rq is None or rq is cancel or rq.is_set() or len(prompt) < 32:
+                            continue
+                        if getattr(getattr(rq, "_strata_decision", None), "field", None) is not None:
+                            continue
+                        rq_cvec = getattr(rq, "_strata_cvec", None)
+                        if lead_cvec is not None and rq_cvec is not None and rq_cvec != lead_cvec:
+                            continue
+                        f_cvec = rq_cvec if rq_cvec is not None else lead_cvec
+                        if f_cvec is not None and prev_cvec is not None and prev_cvec != (0 if f_cvec == 0 else 1):
+                            continue
+                        if getattr(rq, "_strata_preslot", None) is not None:
+                            if can_retry_preslot(rq, co_ok_slots_snap) is None:
+                                continue
+                            prev_est = getattr(rq, "_strata_warm_unread_est", None)
+                            prev_ep = getattr(rq, "_strata_warm_unread_epoch", None)
+                            if (
+                                prev_ep == cur_epoch_snap
+                                and isinstance(prev_est, int) and not isinstance(prev_est, bool)
+                                and 0 < prev_est <= len(prompt)
+                            ):
+                                continue
+                        elif getattr(rq, "_strata_co", False):
+                            continue
+                        plen = len(prompt)
+                        if plen < self.WAIT_EST_MIN_LCP or plen <= blk:
+                            continue
+                        b = bounds.get(prompt[0])
+                        if b is None:
+                            continue
+                        max_seq, max_blks = b
+                        want = min(plen, self.LONG_RECENT_SEQ_MAX_TOKENS, max_seq)
+                        need_blks = min(want // blk, max_blks)
+                        if not self._warm_hash_cache_covers(rq, prompt, want, need_blks):
+                            todo_hashes.append((prompt, rq, max_seq, max_blks))
+            for prompt, rq, max_seq, max_blks in todo_hashes:
+                self._get_prompt_compact_hashes(prompt, max_seq, max_blks, cache_obj=rq)
         with self.slot_cv:
             cur_epoch = self.__dict__.get("_slot_hint_epoch", 0)
             cap = self._effective_max_active_decode()
@@ -5998,6 +6182,7 @@ class StrataEngine:
                             continue
                         f_unread = self._estimate_coalesce_warm_unread_locked(
                             prompt, cvec=f_cvec, cand_slot=cand_slot, radix_prefix=radix_prefix,
+                            cache_obj=rq,
                         )
                     else:
                         prev_est = getattr(rq, "_strata_warm_unread_est", None)
@@ -6005,13 +6190,16 @@ class StrataEngine:
                         if (
                             prev_ep == cur_epoch
                             and isinstance(prev_est, int) and not isinstance(prev_est, bool)
-                            and 0 < prev_est < len(prompt)
+                            and 0 < prev_est <= len(prompt)
                         ):
                             f_unread = prev_est
                         else:
                             f_unread = self._estimate_coalesce_warm_unread_locked(
                                 prompt, cvec=f_cvec, cand_slot=retry_slot, radix_prefix=radix_prefix,
+                                cache_obj=rq,
                             )
+                            rq._strata_warm_unread_est = f_unread
+                            rq._strata_warm_unread_epoch = cur_epoch
                 if is_shared:
                     cand_min_lcp = lcp if shared_min_lcp is None else min(shared_min_lcp, lcp)
                     if warm_unread:
@@ -7506,6 +7694,10 @@ class StrataEngine:
                         and self._coalesce_warm_unread_enabled()
                     )
                     lead_held_unread: int | None = None
+                    if warm_unread_on:
+                        self._precompute_warm_unread_hashes(
+                            [(prompt, cancel)], cvec=my_cvec, skip_co_ok_slot=slot,
+                        )
                     with self.slot_cv:
                         co_ok_slots = self.__dict__.setdefault("slot_co_ok", set())
                         co_ok_ts = self.__dict__.setdefault("slot_co_ok_ts", {})
@@ -7554,6 +7746,7 @@ class StrataEngine:
                             radix_prefix = bool((self.info or {}).get("radix_prefix"))
                             lead_held_unread = self._estimate_coalesce_warm_unread_locked(
                                 prompt, cvec=my_cvec, cand_slot=slot, radix_prefix=radix_prefix,
+                                cache_obj=cancel,
                             )
                             if (
                                 pre_warm_unread_epoch == cur_epoch
@@ -7563,6 +7756,8 @@ class StrataEngine:
                                 lead_held_unread = pre_warm_unread_est
                         pre_warm_unread_est = None
                         pre_warm_unread_epoch = None
+                    if warm_unread_on:
+                        StrataEngine._clear_warm_hash_cache(cancel)
                     if self._co_n() > 1 and not embeddings and not out and not co_confirmed:
                         if warm_unread_on:
                             self._coalesce(cancel, prompt, skip_wait=already_waited_co, lead_unread=lead_held_unread)
@@ -8153,6 +8348,7 @@ class StrataEngine:
             # Solo path, no slot, or an early exit: nothing owns a background release, so close the gate here.
             if cvec_done_cb is not None and not cvec_gate_handled:
                 cvec_done_cb()
+            StrataEngine._clear_warm_hash_cache(cancel)
 
     slot_groups = 1         # --batch-groups (set when the engine starts)
     SLOT_PREFIX_MIN = 512   # a held prefix shorter than this is not worth unbalancing the pipeline's groups
@@ -12953,11 +13149,18 @@ class Service:
             return tuple(str(a) for a in args)
         return ()
 
+    def _decision_engine_cwd(self) -> str | Path | None:
+        spawn = getattr(self.engine, "spawn", None)
+        if isinstance(spawn, tuple) and len(spawn) >= 3 and isinstance(spawn[2], (str, Path)) and str(spawn[2]):
+            return spawn[2]
+        return None
+
     def decision_calibration(self):
         """Resolve the active model-quant's Decision Mode calibration, failing closed if absent."""
         engine_args = self._decision_engine_args()
+        engine_cwd = self._decision_engine_cwd()
         try:
-            profile = decision_cal.resolve_calibration(self.model, engine_args)
+            profile = decision_cal.resolve_calibration(self.model, engine_args, cwd=engine_cwd)
         except ValueError as err:
             raise decision_api.DecisionError(f"invalid decision calibration registry: {err}") from err
         if profile is not None:
@@ -13301,15 +13504,17 @@ class Service:
         elif note:
             print(f"[strata] images: the expert cache did not make room for the image encoder{note}; starting it anyway", flush=True)
 
-    def _vision_release_after_encode(self):
+    def _vision_release_after_encode(self, telemetry=None):
         """Immediately unload an elastic encoder and restore engine VRAM right after encoding while the caller still
         holds self.fifo and _quiesce_batch().  Used on <= 24 GiB macOS so the image encoder's memory and VRAM
         reservation are freed before prompt prefill starts."""
         v = self.vision
         if not (getattr(v, "elastic", False) and getattr(v, "elastic_release_after_encode", False)):
             return
-        telemetry = getattr(self.embeddings, "telemetry", None)
-        with self.status_lock:
+        if telemetry is None:
+            telemetry = getattr(self.embeddings, "telemetry", None)
+        status_lock = getattr(self, "status_lock", None) or contextlib.nullcontext()
+        with status_lock:
             if isinstance(telemetry, dict) and telemetry.get("deferred_release"):
                 telemetry["deferred_release"] = False
                 self._vision_deferred_depth = max(0, getattr(self, "_vision_deferred_depth", 0) - 1)
@@ -15671,7 +15876,7 @@ class Service:
                     finally:
                         self.last_image_at = time.time()
                 finally:
-                    self._vision_release_after_encode()
+                    self._vision_release_after_encode(telemetry=telemetry)
 
     def _materialize_full_embeddings(self, lazy_fallback: dict, cancel, telemetry: dict,
                                      holding_fifo: bool = False):
@@ -15714,13 +15919,14 @@ class Service:
         finally:
             self._release_held_vision(held_shm, held_temps)
 
-    def _note_unreadable_tool_images(self, messages, cancel=None, *, release_after: bool = True):
+    def _note_unreadable_tool_images(self, messages, cancel=None, *, release_after: bool = True, telemetry=None):
         """A picture a tool returned (Claude Code's Read of an image file) that this server cannot read - it has no
         image encoder, or the encoder refuses that picture - becomes a short note in its place instead of a 400.
         Clients resend the whole history every turn, so one unreadable tool picture would fail every later request of
         the conversation; a picture the user sends keeps the 400.  A picture that encodes stays in the cache, so the
         prompt's own encode below finds it."""
-        telemetry = getattr(self.embeddings, "telemetry", None)
+        if telemetry is None:
+            telemetry = getattr(self.embeddings, "telemetry", None)
         encoded_keys_out = getattr(self.embeddings, "tool_encoded_keys", None)
         fetched = {}                     # a URL's bytes, so prepare() does not download the same picture again
         uncached: list[tuple[list, int, str | bytes]] = []
@@ -15825,13 +16031,15 @@ class Service:
                                 exited_cleanly = True
                             finally:
                                 if release_after or not exited_cleanly:
-                                    self._vision_release_after_encode()
+                                    self._vision_release_after_encode(telemetry=telemetry)
                                 elif (isinstance(telemetry, dict)
                                       and getattr(self.vision, "elastic", False)
                                       and getattr(self.vision, "elastic_release_after_encode", False)):
-                                    telemetry["deferred_release"] = True
-                                    with self.status_lock:
-                                        self._vision_deferred_depth = getattr(self, "_vision_deferred_depth", 0) + 1
+                                    status_lock = getattr(self, "status_lock", None) or contextlib.nullcontext()
+                                    with status_lock:
+                                        if not telemetry.get("deferred_release"):
+                                            telemetry["deferred_release"] = True
+                                            self._vision_deferred_depth = getattr(self, "_vision_deferred_depth", 0) + 1
             finally:
                 if telemetry is not None:
                     telemetry["vision_ms"] = telemetry.get("vision_ms", 0.0) + (time.perf_counter() - t0) * 1000.0
@@ -15929,19 +16137,22 @@ class Service:
                 vision_telemetry=vision_telemetry, tool_encoded_keys=tool_encoded_keys,
             )
         finally:
-            if vision_telemetry.get("deferred_release"):
+            status_lock = getattr(self, "status_lock", None) or contextlib.nullcontext()
+            with status_lock:
+                still_deferred = bool(vision_telemetry.get("deferred_release"))
+            if still_deferred:
                 use_quiesce = not getattr(self.vision, "cpu_only", False)
                 try:
                     with self._turn():
                         quiesce_ctx = self._quiesce_batch() if use_quiesce else contextlib.nullcontext()
                         with quiesce_ctx:
-                            self._vision_release_after_encode()
+                            self._vision_release_after_encode(telemetry=vision_telemetry)
                 except Exception as e:  # noqa: BLE001 - cleanup must not mask primary prepare error
                     print(f"[strata] images: deferred post-encode release skipped ({e})", flush=True)
                 finally:
-                    if vision_telemetry.get("deferred_release"):
-                        vision_telemetry["deferred_release"] = False
-                        with self.status_lock:
+                    with status_lock:
+                        if vision_telemetry.get("deferred_release"):
+                            vision_telemetry["deferred_release"] = False
                             self._vision_deferred_depth = max(0, getattr(self, "_vision_deferred_depth", 0) - 1)
 
     def _prepare_inner(self, messages, tools, kwargs, *, max_new, force, req, cancel,
@@ -16002,7 +16213,7 @@ class Service:
                 if has_uncached_non_tool_images:
                     break
         fetched = (
-            self._note_unreadable_tool_images(messages, cancel, release_after=False)
+            self._note_unreadable_tool_images(messages, cancel, release_after=False, telemetry=vision_telemetry)
             if has_uncached_non_tool_images
             else self._note_unreadable_tool_images(messages, cancel)
         )
@@ -16271,7 +16482,7 @@ class Service:
                                         finally:
                                             self.last_image_at = time.time()
                                     finally:
-                                        self._vision_release_after_encode()
+                                        self._vision_release_after_encode(telemetry=vision_telemetry)
                         vision_telemetry["vision_miss"] += len(encoded)
                     ids, _ = expand_pads([e[1] for e in encoded])
                 vision_telemetry["vision_ms"] += (time.perf_counter() - vision_t0) * 1000.0
@@ -20451,6 +20662,8 @@ def make_handler(svc: Service):
                 if path == "/v1/vision/preencode":
                     if not vision_preencode.enabled():
                         return self._json(404, {"error": {"message": "preencode disabled"}})
+                    if not getattr(svc, "api_key", ""):
+                        return self._json(403, {"error": {"message": "vision preencode requires --api-key"}})
                     model_err = svc.check_model(req)
                     if model_err is not None:
                         return self._json(404, {"error": model_err})
@@ -20500,6 +20713,8 @@ def make_handler(svc: Service):
                     if self._ephemeral_skip is None and vision_preencode._header(headers, "x-skydive-frames") == "1":
                         if not vision_preencode.enabled() or svc.vision is None:
                             return self._json(409, {"missingKeys": [], "error": "frame cache unavailable"})
+                        if not getattr(svc, "api_key", ""):
+                            return self._json(409, {"missingKeys": [], "error": "frame cache requires --api-key"})
                         missing = svc.vision.frame_store.hydrate(vision_preencode.scope(headers), req.get("messages"))
                         if missing:
                             return self._json(409, {"missingKeys": missing})

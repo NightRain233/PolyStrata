@@ -4,6 +4,7 @@
 
 #include "cuda_hw_topo.hpp"
 
+#include <atomic>
 #include <cstdlib>
 
 namespace strata::poly {
@@ -31,7 +32,18 @@ constexpr bool gr_norm_q8_is_supported_type(int ggml_type) noexcept {
     return ggml_type == kGrNormQ8TypeQ8_0 || ggml_type == kGrNormQ8TypeQ8Planes;
 }
 
+inline std::atomic<int>& gr_norm_q8_fused_override_slot() noexcept {
+    static std::atomic<int> mode{-1};
+    return mode;
+}
+
 }  // namespace detail
+
+/// Test-only override for gr_norm_q8_fused_enabled():
+/// -1 = normal (env -> CudaTierDefaults), 0 = force off, 1 = force on, 2 = bypass cached env (follow CudaTierDefaults).
+inline void set_gr_norm_q8_fused_override_for_test(int mode) noexcept {
+    detail::gr_norm_q8_fused_override_slot().store(mode, std::memory_order_release);
+}
 
 /// Strict ASCII case-insensitive env parser: accepts "1", "true", "on", "yes" only; default false.
 constexpr bool parse_gr_norm_q8_fused_env(const char* val) noexcept {
@@ -45,12 +57,17 @@ constexpr bool parse_gr_norm_q8_fused_env(const char* val) noexcept {
 inline bool gr_norm_q8_fused_enabled() noexcept {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
     !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
-    static const int env = []() noexcept {
-        const char* v = std::getenv("STRATA_POLY_GR_NORM_Q8_FUSED");
-        if (!v || !*v) return -1;
-        return parse_gr_norm_q8_fused_env(v) ? 1 : 0;
-    }();
-    if (env >= 0) return env != 0;
+    const int ov = detail::gr_norm_q8_fused_override_slot().load(std::memory_order_acquire);
+    if (ov == 0) return false;
+    if (ov == 1) return true;
+    if (ov != 2) {
+        static const int env = []() noexcept {
+            const char* v = std::getenv("STRATA_POLY_GR_NORM_Q8_FUSED");
+            if (!v || !*v) return -1;
+            return parse_gr_norm_q8_fused_env(v) ? 1 : 0;
+        }();
+        if (env >= 0) return env != 0;
+    }
     return cuda_detail::active_cuda_tier_defaults().gr_norm_q8_fused;
 #else
     return false;

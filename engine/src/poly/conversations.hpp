@@ -1041,6 +1041,18 @@ public:
         split_mark_ = (at > 0) ? at : -1;
     }
 
+    /// True iff capturing/promoting a KV CoW prefix at `at` fits `o_.auto_prefix_mib` and the host admission gate.
+    /// Always true when `o_.auto_prefix_mib <= 0`.
+    bool can_admit_kv_cow_capture(int64_t at) const {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        if (o_.auto_prefix_mib <= 0) return true;
+        const size_t est_cow = cow2_capture_bytes(at);
+        const size_t budget = (size_t) o_.auto_prefix_mib << 20;
+        if (est_cow > budget) return false;
+        const auto& auto_admit = o_.auto_prefix_admit ? o_.auto_prefix_admit : o_.admit;
+        return !auto_admit || auto_admit(est_cow);
+    }
+
     /// Non-destructively capture `[0, at)` of `cur()` into an immutable Metal 2-segment KV CoW prefix slab while
     /// keeping `cur()` live at its current position, binding `cur().kv_cow_id` / `cur().kv_cow_len = at` so
     /// `Conversations` owns ref #1 and releases it automatically on drop/reset/eviction/destruction.

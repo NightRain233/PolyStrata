@@ -9,7 +9,9 @@
 // Builds tiny synthetic GGUF v3 files in a temporary directory and deletes them on exit; no model downloads needed.
 // Exit 0: all checks passed; 77: no GPU device available.
 #include "basinkv.hpp"
+#include "cuda_hw_topo.hpp"
 #include "engine.hpp"
+#include "gr_norm_q8_policy.hpp"
 #include "guesses.hpp"
 #include "basinkv_paged.hpp"
 #include "runtime.hpp"
@@ -20,7 +22,9 @@
 #include "qwen4_kv_nvfp4.hpp"
 #include "sampler.hpp"
 #include "inkling2_kernels.hpp"
+#include "ttrace.hpp"
 #include "vram_physical.hpp"
+#include "wide_mmvq.hpp"
 #include "strata/poly/cpu_topology.hpp"
 #include "strata/poly/kernels.hpp"
 #include "poly_stack_limit_decl.hpp"
@@ -175,6 +179,38 @@ struct Qwen4RoVerifyTestAccess {
             }
         }
         return true;
+    }
+#endif
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    static int8_t gr_up_scratch_latched(const Qwen4& e) noexcept { return e.gr_up_scratch_latched_; }
+    static bool has_gr_up_scratch(const Qwen4& e) noexcept {
+        return e.gr_inv_ != nullptr || e.gr_lob_ != nullptr || e.gr_wup_ != nullptr;
+    }
+    static size_t recheck_prompt_scratch_floats(Qwen4& e) {
+        const bool was_prompt = e.prompt_scratch_;
+        const int saved_rows = e.buf_rows_;
+        const size_t saved_at = e.scratch_at_;
+        float* saved_scratch = e.scratch_;
+        e.buf_rows_ = e.rows_;
+        e.scratch_ = nullptr;
+        e.scratch_at_ = 0;
+        e.shared_scratch();
+        e.assign_scratch();
+        const size_t need = e.scratch_at_;
+        e.scratch_ = saved_scratch;
+        e.buf_rows_ = saved_rows;
+        e.scratch_at_ = saved_at;
+        if (e.two_scratch_) {
+            e.use_scratch(was_prompt);
+        } else {
+            e.scratch_at_ = 0;
+            e.shared_scratch();
+            e.assign_scratch();
+        }
+        return need;
+    }
+    static void collect_dispatch_paths(const Qwen4& e, std::vector<DispatchPathState>& out) {
+        e.collect_arch_dispatch_paths(out);
     }
 #endif
 };
@@ -11285,6 +11321,94 @@ int main(int argc, char** argv) {
         test_qwen4_k8v4(tmp.path);
     }
 #endif
+
+    // 30. Review-audit regressions: wide_mmvq::type_supported() guard & Qwen4 gr_up_scratch_latched_ early=false->final=true.
+    if (!only_26) {
+        expect(wide_mmvq::type_supported(8) && wide_mmvq::type_supported(12) &&
+                   wide_mmvq::type_supported(13) && wide_mmvq::type_supported(14),
+               "wide_mmvq::type_supported accepts Q8_0(8), Q4_K(12), Q5_K(13), Q6_K(14)");
+        expect(!wide_mmvq::type_supported(30) && !wide_mmvq::type_supported(0) &&
+                   !wide_mmvq::type_supported(1) && !wide_mmvq::type_supported(11) &&
+                   !wide_mmvq::type_supported(23),
+               "wide_mmvq::type_supported rejects BF16(30), F32(0), F16(1), Q3_K(11), IQ4_XS(23)");
+
+        // Early partial-cache estimator honors expert_cap < total_moe_experts even when VRAM fits all weights.
+        {
+            cuda_detail::CudaHwTopo w8{};
+            w8.sm_major = 12;
+            w8.sm_minor = 0;
+            w8.total_vram_bytes = uint64_t(8) << 30;
+            w8.host_ram_bytes = uint64_t(32) << 30;
+            w8.is_windows = true;
+            w8.is_wddm = true;
+            expect(!cuda_detail::estimate_partial_cache_expected(w8, uint64_t(1) << 30, uint64_t(7) << 30, 0, -1, 16),
+                   "early partial-cache: small model with no expert_cap predicts all_cached");
+            expect(cuda_detail::estimate_partial_cache_expected(w8, uint64_t(1) << 30, uint64_t(7) << 30, 0, 2, 16),
+                   "early partial-cache: STRATA_GPU_EXPERTS=2 < 16 predicts partial cache");
+            expect(!cuda_detail::estimate_partial_cache_expected(w8, uint64_t(1) << 30, uint64_t(7) << 30, 0, 16, 16),
+                   "early partial-cache: STRATA_GPU_EXPERTS=16 == 16 predicts all_cached");
+        }
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+        // Verify Qwen4::assign_scratch() latches gr_up_scratch_latched_ at Engine::alloc() so an
+        // early=false -> final=true transition never grows prompt scratch past prompt_map_.reserved.
+        {
+            const fs::path q4_path = tmp.path / "qwen4_gr_latch.gguf";
+            write_synthetic_qwen4_nvfp4(q4_path, /*idx_top_k=*/16, /*with_draft=*/false);
+            ScopedEnv no_fp8("STRATA_POLY_HC_FP8", nullptr);
+            ScopedEnv no_cap("STRATA_GPU_EXPERTS", nullptr);
+            struct AutotuneOffGuard {
+                AutotuneOffGuard() {
+                    cuda_detail::set_cuda_autotune_override_for_test(0);
+                    set_gr_norm_q8_fused_override_for_test(2);
+                }
+                ~AutotuneOffGuard() {
+                    set_gr_norm_q8_fused_override_for_test(-1);
+                    cuda_detail::set_cuda_autotune_override_for_test(-1);
+                    cuda_detail::reset_active_cuda_tier_defaults();
+                }
+            } at_guard;
+            Options o;
+            o.model = q4_path.string();
+            o.max_context = 64;
+            o.prompt_batch = 64;
+            o.window = 1;
+            auto eng = Engine::open(o);
+            auto* q4 = dynamic_cast<Qwen4*>(eng.get());
+            expect(q4 != nullptr, "gr_up_scratch_latched: synthetic Qwen4 loaded");
+            if (q4) {
+                const size_t initial_floats = Qwen4RoVerifyTestAccess::recheck_prompt_scratch_floats(*q4);
+                expect(Qwen4RoVerifyTestAccess::gr_up_scratch_latched(*q4) == 0,
+                       "gr_up_scratch_latched: latched 0 when disabled during alloc()");
+                expect(!Qwen4RoVerifyTestAccess::has_gr_up_scratch(*q4),
+                       "gr_up_scratch_latched: gr_inv_/gr_lob_/gr_wup_ stay null when latched 0");
+
+                // Flip active_cuda_tier_defaults().gr_norm_q8_fused ON post-alloc (simulating early=false -> final=true).
+                cuda_detail::CudaTierDefaults d{};
+                d.gr_norm_q8_fused = true;
+                cuda_detail::set_active_cuda_tier_defaults(d);
+                expect(gr_norm_q8_fused_enabled(),
+                       "gr_up_scratch_latched: flipped tier default enables gr_norm_q8_fused_enabled()");
+                const size_t after_floats = Qwen4RoVerifyTestAccess::recheck_prompt_scratch_floats(*q4);
+                expect(after_floats == initial_floats,
+                       "gr_up_scratch_latched: prompt scratch size unchanged after early=false -> final=true flip");
+                expect(!Qwen4RoVerifyTestAccess::has_gr_up_scratch(*q4),
+                       "gr_up_scratch_latched: gr_inv_/gr_lob_/gr_wup_ remain null after flip");
+                std::vector<DispatchPathState> dpaths;
+                Qwen4RoVerifyTestAccess::collect_dispatch_paths(*q4, dpaths);
+                bool saw_gr_inactive = false;
+                for (const DispatchPathState& st : dpaths) {
+                    if (st.name == "gr_norm_q8_fused") {
+                        saw_gr_inactive = !st.active;
+                    }
+                }
+                expect(saw_gr_inactive,
+                       "gr_up_scratch_latched: collect_arch_dispatch_paths reports gr_norm_q8_fused inactive");
+                cuda_detail::reset_active_cuda_tier_defaults();
+            }
+        }
+#endif
+    }
 
     std::printf("%d checks, %d failed\n", checks, failed);
     return failed ? 1 : 0;

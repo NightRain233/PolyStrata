@@ -58,6 +58,11 @@ inline void wide_fast_n64_override(int mode) noexcept {
 }
 #endif
 
+/// True iff `ggml_type` is supported by wide_mmvq's wide MMA kernels: Q8_0 (8), Q4_K (12), Q5_K (13), Q6_K (14).
+constexpr bool type_supported(int ggml_type) noexcept {
+    return ggml_type == 8 || ggml_type == 12 || ggml_type == 13 || ggml_type == 14;
+}
+
 /// True when the active CUDA GPU is SM80+ and has wide masked-MMA kernels compiled for SM80+.
 bool device_supported() noexcept;
 

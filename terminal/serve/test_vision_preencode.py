@@ -210,6 +210,69 @@ class VisionPreencodeTest(unittest.TestCase):
             self.assertEqual(code, 409)
             self.assertEqual(body["missingKeys"], [KEY2])
 
+    def test_http_routes_fail_closed_without_api_key(self):
+        tok = ByteTokenizer()
+        eng = UnloadableEngine(tok, "</think>\n\nok", max_context=CTX)
+        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"), model_name="qwen4-35b")
+        svc.api_key = ""
+        svc.strict_model = True
+        store = FrameStore()
+        store.remember(scope({"X-Linger-Skydive-Session-Id": "sess1"}), KEY, URL)
+        svc.vision = SimpleNamespace(
+            frame_store=store,
+            alive=lambda: True,
+            prepare_keys=Mock(return_value=[(b"0", "k", "m")]),
+            lookup_emb_cached=Mock(return_value=None),
+            unload=Mock(),
+        )
+        svc._encode_vision_items = Mock(return_value={0: (object(), 748)})
+        httpd = serve(svc, port=0)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+
+        def post(path, body, headers):
+            req = urllib.request.Request(
+                base + path,
+                data=json.dumps(body).encode(),
+                headers={"Content-Type": "application/json", **headers},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    return resp.status, json.loads(resp.read())
+            except urllib.error.HTTPError as e:
+                with e:
+                    return e.code, json.loads(e.read())
+
+        with patch.dict(os.environ, {"STRATA_VISION_PREENCODE": "1"}):
+            code, body = post("/v1/vision/preencode", {"model": "qwen4-35b", "image_url": URL},
+                              {"X-Linger-Skydive-Session-Id": "sess1"})
+            self.assertEqual(code, 403)
+            self.assertEqual(body, {"error": {"message": "vision preencode requires --api-key"}})
+            svc._encode_vision_items.assert_not_called()
+
+            # Even when an entry exists in frame_store, unauthenticated X-Skydive-Frames returns 409 with empty
+            # missingKeys so clients fall back to inline images without probing key existence.
+            code, body = post("/v1/chat/completions",
+                              {"model": "qwen4-35b", "messages": wire(dict(url=PREFIX + KEY))},
+                              {"X-Linger-Skydive-Session-Id": "sess1", "X-Skydive-Frames": "1"})
+            self.assertEqual(code, 409)
+            self.assertEqual(body, {"missingKeys": [], "error": "frame cache requires --api-key"})
+
+            # Configuring svc.api_key restores both routes cleanly.
+            svc.api_key = "secret"
+            code, body = post("/v1/vision/preencode", {"model": "qwen4-35b", "image_url": URL},
+                              {"Authorization": "Bearer secret", "X-Linger-Skydive-Session-Id": "sess1"})
+            self.assertEqual(code, 200)
+            self.assertEqual(body, {"status": "ready", "image_id": KEY, "tokens": 748, "cached": False})
+
+            code, body = post("/v1/chat/completions",
+                              {"model": "qwen4-35b", "messages": wire(dict(url=PREFIX + KEY), dict(url=PREFIX + KEY2))},
+                              {"x-api-key": "secret", "X-Linger-Skydive-Session-Id": "sess1", "X-Skydive-Frames": "1"})
+            self.assertEqual(code, 409)
+            self.assertEqual(body["missingKeys"], [KEY2])
+
     def test_elastic_reader_is_rejected_with_503(self):
         svc = service()
         svc.vision.elastic = True
@@ -366,6 +429,66 @@ class VisionPreencodeTest(unittest.TestCase):
         eng.session_file.assert_not_called()
         svc.vision.unload.assert_not_called()
         self.assertTrue(eng.alive())
+
+    def test_gpu_turn_and_make_room_timeout_waiting_preencode_worker_cleans_up_state(self):
+        tok = ByteTokenizer()
+        eng = UnloadableEngine(tok, "</think>\n\nok", max_context=CTX)
+        eng.batch = 2
+        eng.ctl = threading.Lock()
+        eng.session_file = Mock(return_value={"tokens": 10})
+        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc.vision = SimpleNamespace(frame_store=FrameStore(), alive=lambda: True, unload=Mock())
+        notes: list[str] = []
+        gen = SimpleNamespace(
+            cfg={"gpu_policy": "unload", "max_n": 1, "max_side": 1024},
+            policy="unload",
+            reload="lazy",
+            dir=Path(tempfile.gettempdir()),
+            _say=notes.append,
+        )
+        svc.vision.frame_store.worker.acquire()
+        try:
+            with patch.object(images_api, "VISION_UNLOAD_WAIT_S", 0.1):
+                t0 = time.monotonic()
+                with self.assertRaisesRegex(images_api.ImageJobFailed, "timed out waiting for vision preencode worker"):
+                    with images_api.gpu_turn(svc, gen, {"width": 512, "height": 512}):
+                        self.fail("gpu_turn should have timed out while worker lock was held")
+                elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 2.0)
+            self.assertTrue(any("timed out waiting for vision preencode worker" in m for m in notes))
+            self.assertFalse(svc.status["busy"])
+            self.assertEqual(svc.status["queued"], 0)
+            self.assertFalse(svc.fifo.locked())
+            self.assertFalse(eng.ctl.locked())
+            self.assertTrue(svc.vision.frame_store.worker.locked())
+            eng.session_file.assert_not_called()
+            svc.vision.unload.assert_not_called()
+            self.assertTrue(eng.alive())
+
+            # Over HTTP, /v1/images/generations maps ImageJobFailed cleanly to 500 JSON and leaves busy=False.
+            svc.images = gen
+            httpd = serve(svc, port=0)
+            self.addCleanup(httpd.server_close)
+            self.addCleanup(httpd.shutdown)
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{httpd.server_address[1]}/v1/images/generations",
+                data=json.dumps({"prompt": "a red fox", "size": "512x512"}).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with patch.object(images_api, "VISION_UNLOAD_WAIT_S", 0.1):
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(req, timeout=10)
+            with ctx.exception as err:
+                self.assertEqual(err.code, 500)
+                payload = json.loads(err.read())
+            self.assertEqual(payload["error"]["code"], "image_generation_failed")
+            self.assertIn("timed out waiting for vision preencode worker", payload["error"]["message"])
+            self.assertFalse(svc.status["busy"])
+            self.assertFalse(svc.fifo.locked())
+            self.assertFalse(eng.ctl.locked())
+        finally:
+            svc.vision.frame_store.worker.release()
 
     def test_concurrent_preencode_never_acquires_fifo_if_reader_dies_mid_call(self):
         tok = ByteTokenizer()

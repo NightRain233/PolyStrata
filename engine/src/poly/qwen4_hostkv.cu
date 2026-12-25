@@ -440,6 +440,12 @@ __device__ __forceinline__ uint32_t hk_pack_i8x4(int8_t a, int8_t b, int8_t c, i
            ((uint32_t) (uint8_t) c << 16) | ((uint32_t) (uint8_t) d << 24);
 }
 
+__device__ __forceinline__ uint8_t hk_k8v4_v_nibble(float val, float id) {
+    if (!isfinite(val)) return 8u;
+    const float s = fminf(fmaxf(val * id + 8.5f, 0.0f), 15.0f);
+    return (uint8_t) __float2int_rz(s);
+}
+
 __device__ __forceinline__ void hk_k8v4_quant_row(const float* k_row, const float* v_row, int nb,
                                                   int8_t* k_codes_row, uint16_t* k_scales_row,
                                                   int8_t* v_codes_row, uint16_t* v_scales_row,
@@ -486,24 +492,33 @@ __device__ __forceinline__ void hk_k8v4_quant_row(const float* k_row, const floa
 #pragma unroll
             for (int j = 0; j < 32; ++j) {
                 const float val = xr[j];
+                if (!isfinite(val)) continue;
                 const float a = fabsf(val);
                 if (a > amax || (a == amax && val > mval)) {
                     amax = a;
                     mval = val;
                 }
             }
-            const float d = mval / -8.0f;
-            const float id = d != 0.0f ? 1.0f / d : 0.0f;
+            float d = mval / -8.0f;
+            float id = 0.0f;
+            if (!isfinite(d)) {
+                d = 0.0f;
+            } else {
+                if (fabsf(d) > 65504.0f) d = d > 0.0f ? 65504.0f : -65504.0f;
+                if (d != 0.0f) {
+                    const float inv = 1.0f / d;
+                    if (isfinite(inv)) id = inv;
+                    else d = 0.0f;
+                }
+            }
             const uint16_t d_bits = __half_as_ushort(__float2half(d));
             v_scales_row[blk] = d_bits;
             int8_t vc[32];
             uint8_t nib[16];
 #pragma unroll
             for (int j = 0; j < 16; ++j) {
-                const int q0 = __float2int_rz(xr[j] * id + 8.5f);
-                const int q1 = __float2int_rz(xr[j + 16] * id + 8.5f);
-                const uint8_t c0 = (uint8_t) (q0 < 0 ? 0 : (q0 > 15 ? 15 : q0));
-                const uint8_t c1 = (uint8_t) (q1 < 0 ? 0 : (q1 > 15 ? 15 : q1));
+                const uint8_t c0 = hk_k8v4_v_nibble(xr[j], id);
+                const uint8_t c1 = hk_k8v4_v_nibble(xr[j + 16], id);
                 vc[j] = (int8_t) ((int) c0 - 8);
                 vc[j + 16] = (int8_t) ((int) c1 - 8);
                 nib[j] = (uint8_t) (c0 | (c1 << 4));
