@@ -48936,6 +48936,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_CUDA_MOE_Q3_OPT",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/moe_grouped.cu",
+     "line": 2112,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "1: CUDA-only Q3/K-quant MoE kernel optimizations for poly_moe_fused_run (SM89 adaptive NT=256/512 dispatch, sequential rw0/rw1 spill-free gate+up loops, zero-array use_sub16 down loop, branchless SWAR sign negation with halved SMEM for IQ3_XXS/IQ3_S, and 8-lane warp-cooperative hmask/qs loads for Q3_K; 0-ULP bit-exact; default OFF; always inactive on HIP/Metal/SYCL; engine/src/poly/moe_grouped.cu)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_CUDA_MOE_TILED",
    "backends": [
     "cuda"
@@ -48943,7 +48971,7 @@
    "reads": [
     {
      "file": "engine/src/poly/moe_grouped.cu",
-     "line": 1788,
+     "line": 2098,
      "backend": "cuda",
      "fn": "getenv"
     }
