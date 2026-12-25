@@ -175,7 +175,7 @@ static_assert(sizeof(QsaIdxStoreR256Args) == 64);
 class DescRing {
 public:
     static constexpr int kSlots = 128;
-    static constexpr size_t kSlotBytes = 12288u;  // 12 KiB/slot >= max(10,240 B KV, 6,144 B score/idx, 5,120 B pfx)
+    static constexpr size_t kSlotBytes = 12288u;  // 12 KiB/slot >= max(10,240 B KV, 6,144 B score/idx, 5,632 B pfx)
     static constexpr size_t kTotalBytes = size_t(kSlots) * kSlotBytes;  // 1.50 MiB total
 
     static_assert(kSlotBytes >= sizeof(QsaKvStoreR256RowDesc) * size_t(kQsaScoreR256MaxRows));
@@ -533,6 +533,8 @@ bool launch_score_mpp_group(const float* idx_q, const void* shared_pfx, int32_t 
     const size_t q_b = 4ULL * size_t(span_rows) * size_t(idx_heads) * 128ULL;
     const size_t sc_b = 4ULL * size_t(span_rows) * size_t(score_stride);
     const size_t at_b = 16ULL * size_t(span_rows);
+    const size_t prof_q_b = 4ULL * size_t(rows) * size_t(idx_heads) * 128ULL;
+    const size_t prof_sc_b = 4ULL * size_t(rows) * size_t(score_stride);
     const size_t slot_b = sizeof(QsaScoreSharedPfxR256Slot);
     const uint64_t k_elem_b = f16_idx ? 2ULL : 4ULL;
     const bool use_dev_k = dev_k && f16_idx;
@@ -599,7 +601,7 @@ bool launch_score_mpp_group(const float* idx_q, const void* shared_pfx, int32_t 
         if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
             const uint64_t kb = k_elem_b * uint64_t(eff_pfx_blocks) * 128ULL;
             const uint64_t fl = 2ULL * uint64_t(rows) * uint64_t(eff_pfx_blocks) * uint64_t(idx_heads) * 128ULL;
-            gpu::metal::prof_push_hint({gpu::metal::ProfCat::Attention, q_b + kb + sc_b, fl});
+            gpu::metal::prof_push_hint({gpu::metal::ProfCat::Attention, prof_q_b + kb + prof_sc_b, fl});
         }
         metal_detail::dispatch(kMppLibName, metal_detail::qsa_score_r256_mpp_source(), k_pfx, a, stream,
                                {grid_div(size_t(eff_pfx_blocks), 64u), grid_div(size_t(rows), uint32_t(tm)), 1u}, 128u,
@@ -614,7 +616,7 @@ bool launch_score_mpp_group(const float* idx_q, const void* shared_pfx, int32_t 
         if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
             const uint64_t kb = k_elem_b * uint64_t(n_segs) * uint64_t(sfx_blocks) * 128ULL;
             const uint64_t fl = 2ULL * uint64_t(rows) * uint64_t(sfx_blocks) * uint64_t(idx_heads) * 128ULL;
-            gpu::metal::prof_push_hint({gpu::metal::ProfCat::Attention, q_b + kb + sc_b, fl});
+            gpu::metal::prof_push_hint({gpu::metal::ProfCat::Attention, prof_q_b + kb + prof_sc_b, fl});
         }
         metal_detail::dispatch(kMppLibName, metal_detail::qsa_score_r256_mpp_source(), k_sfx, a, stream,
                                {grid_div(size_t(sfx_blocks), 64u), uint32_t(n_segs), 1u}, 128u,
@@ -832,8 +834,9 @@ bool qsa_score_seqs_r256_impl(const float* idx_q, const void* const* pools,
 
     if (allow_grouped) {
         // Non-contiguous multi-room grouping on stack (zero heap allocs).
-        // Keep total DescRing leases (MPP groups + coalesced SIMT spans) <= kSlots / 2
-        // so one call can never block on uncommitted same-stream event waits.
+        // Cap single-call leases at kSlots / 2 to avoid wrapping onto uncommitted slots within one
+        // call (event_synchronize flushes the owner CB rather than deadlocking, so cross-layer wraps
+        // over 10 QSA layers simply trigger a mid-CB flush instead of deadlock).
         constexpr int kMaxGroupedLeases = DescRing::kSlots / 2;
         struct GroupPlan {
             int off = 0;
@@ -897,13 +900,33 @@ bool qsa_score_seqs_r256_impl(const float* idx_q, const void* const* pools,
             while (r < rows && !assigned[r]) ++r;
         }
 
-        if (n_plans > 0) {
+        bool all_pb0 = true;
+        bool all_contig = true;
+        for (int pi = 0; pi < n_plans; ++pi) {
+            const auto& pl = plans[pi];
+            if (pl.run_sfx || (pfx_blocks && pfx_blocks[packed_rows[pl.off]] != 0)) {
+                all_pb0 = false;
+                break;
+            }
+            const int g0 = int(packed_rows[pl.off]);
+            for (int k = 1; k < pl.count; ++k) {
+                if (int(packed_rows[pl.off + k]) != g0 + k) {
+                    all_contig = false;
+                    break;
+                }
+            }
+            if (!all_contig) break;
+        }
+        const bool prefer_contig_sfx = (all_pb0 && all_contig && n_plans >= 2 && range_aligned16(0, rows, false));
+
+        if (n_plans > 0 && !prefer_contig_sfx) {
             if ((n_plans + n_simt_spans) > kMaxGroupedLeases) {
-                // High room count: single SIMT lease avoids any DescRing wraparound deadlock.
+                // High room count: single SIMT lease avoids mid-call DescRing slot wraparound.
                 return launch_score_simt_sub(idx_q, pools, pfx_pools, pfx_blocks, max_blocks_row,
                                              score, score_stride, max_blocks, idx_heads, idx_dim, idx_block,
                                              at, rows, f16_idx, stream, /*skip_pfx=*/false);
             }
+            gpu::metal::ParallelScope grp_par(static_cast<gpu::Stream>(stream), (n_plans + n_simt_spans) > 1);
             const void* packed_sfx[kQsaScoreR256MaxRows]{};
             for (int pi = 0; pi < n_plans; ++pi) {
                 const auto& pl = plans[pi];
