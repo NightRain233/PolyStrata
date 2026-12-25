@@ -53,6 +53,9 @@ MOE_AGG_FLAG=""
 WINDOW_OVERRIDE=""
 DFLASH2_INPUT=""
 MMPROJ_INPUT=""
+VISION_TOKENS="1024"
+VISION_CPU="0"
+VISION_FAST_WARMUP="0"
 SAVE_PROFILE=""
 USE_DRAFT_VOCAB="${USE_DRAFT_VOCAB:-}"
 USE_QSA="1"
@@ -112,7 +115,10 @@ usage() {
   --basinkv                  显式启用 BasinKV 稀疏 KV 卸载（覆盖 <48 GB 默认的 --kv nvfp4，也可在 >=48 GB Mac 上启用）
   --no-basinkv               强制使用稠密 Q8_0 KV（在 <48 GB 多路或 >=32K 上下文下跳过默认的 --kv nvfp4 / BasinKV）
   --dflash2 <PATH>           启用 DFlash2 草稿模型（透传 --dflash2 <PATH>；未显式指定 --batch 或 --batch 0 时自动切为单路以释放 7-draft 窗口）
-  --mmproj <PATH>            启用视觉编码器（写入 server.py vision 配置；默认自动查找同目录 strata-vision，可用 POLYSTRATA_VISION_BIN 覆盖）
+  --mmproj <PATH>            启用视觉编码器（写入 server.py vision 配置；默认自动查找同目录或 engine/build-vision/bin/strata-vision，可用 POLYSTRATA_VISION_BIN 覆盖）
+  --vision-tokens <N>        视觉编码器单图最大 token 数（正整数，默认 1024；仅在传 --mmproj 时生效）
+  --vision-cpu               视觉编码器在 CPU 上运行（写入 gpu=false 与性能核线程数；仅在传 --mmproj 时生效）
+  --vision-fast-warmup       开启视觉编码器快速预热（opt-in，写入 fast_warmup=true 透传 --fast-warmup；仅在传 --mmproj 时生效）
   --save-profile <PATH>      指定并持续记录热点专家统计文件（透传给 strata-poly --expert-profile，如 expert-profile-linger.txt）
   --effort-position <POS>    server JSON effort_position：Qwen4 仅支持 start（默认，使用原生模板 Turn-0 思考强度头；不支持 end，#913）
   --reasoning-budget <N>     覆盖未指定预算时的默认思考上限 reasoning_budget_tokens（默认 0，交由 server answer_room 动态为回答预留 25% max_tokens；可显式指定正整数硬上限如 2048）
@@ -195,6 +201,9 @@ while [ $# -gt 0 ]; do
     --no-basinkv) DISABLE_BASINKV="1"; FORCE_BASINKV="0"; shift;;
     --dflash2) need_val "$@"; DFLASH2_INPUT="$2"; shift 2;;
     --mmproj) need_val "$@"; MMPROJ_INPUT="$2"; shift 2;;
+    --vision-tokens) need_val "$@"; VISION_TOKENS="$2"; shift 2;;
+    --vision-cpu) VISION_CPU="1"; shift;;
+    --vision-fast-warmup) VISION_FAST_WARMUP="1"; shift;;
     --save-profile) need_val "$@"; SAVE_PROFILE="$2"; shift 2;;
     --effort-position) need_val "$@"; EFFORT_POSITION="$2"; shift 2;;
     --reasoning-budget) need_val "$@"; REASONING_BUDGET_OVERRIDE="$2"; shift 2;;
@@ -289,6 +298,11 @@ if [ -n "$SHARED_PREFIX_MIB_OVERRIDE" ]; then
   esac
 fi
 
+if ! [[ "$VISION_TOKENS" =~ ^[0-9]*[1-9][0-9]*$ ]]; then
+  echo "错误: --vision-tokens 必须是正整数，收到 '$VISION_TOKENS'" >&2
+  exit 2
+fi
+
 if [ -z "$PREFIX_DIR" ]; then
   PREFIX_DIR="$CACHE_DIR/shared-prefix"
 fi
@@ -339,6 +353,7 @@ fi
 
 MMPROJ_PATH=""
 VISION_EXE=""
+VISION_THREADS=""
 if [ -n "$MMPROJ_INPUT" ]; then
   MMPROJ_PATH="$(python3 -c 'import os, sys; print(os.path.realpath(os.path.expanduser(sys.argv[1])))' "$MMPROJ_INPUT")"
   if [ "$DRY_RUN" != "1" ] && [ ! -f "$MMPROJ_PATH" ]; then
@@ -346,11 +361,23 @@ if [ -n "$MMPROJ_INPUT" ]; then
     exit 2
   fi
   if [ -n "${POLYSTRATA_VISION_BIN:-}" ]; then
-    VISION_EXE="$POLYSTRATA_VISION_BIN"
+    VISION_EXE="$(python3 -c 'import os, sys; print(os.path.abspath(os.path.expanduser(sys.argv[1])))' "$POLYSTRATA_VISION_BIN")"
   elif [ -x "$(dirname "$EXE_PATH")/strata-vision" ]; then
-    VISION_EXE="$(dirname "$EXE_PATH")/strata-vision"
+    VISION_EXE="$(cd "$(dirname "$EXE_PATH")" && pwd)/strata-vision"
+  elif [ -x "$(cd "$TERMINAL_DIR/.." && pwd)/engine/build-vision/bin/strata-vision" ]; then
+    VISION_EXE="$(cd "$TERMINAL_DIR/.." && pwd)/engine/build-vision/bin/strata-vision"
   else
-    VISION_EXE="$PKG_DIR/bin/strata-vision"
+    VISION_EXE="$(python3 -c 'import os, sys; print(os.path.abspath(os.path.expanduser(sys.argv[1])))' "$PKG_DIR/bin/strata-vision")"
+  fi
+  if [ "$DRY_RUN" != "1" ] && [ ! -x "$VISION_EXE" ]; then
+    echo "错误: 未找到可执行的视觉编码器 '$VISION_EXE'（可用 POLYSTRATA_VISION_BIN 指定，或运行 tools/packaging/build_vision_mac.sh 编译）" >&2
+    exit 2
+  fi
+  if [ "$VISION_CPU" = "1" ]; then
+    VISION_THREADS="$(sysctl -n hw.perflevel0.physicalcpu 2>/dev/null || true)"
+    case "$VISION_THREADS" in
+      ''|*[!0-9]*|0) VISION_THREADS="4" ;;
+    esac
   fi
 fi
 
@@ -851,11 +878,13 @@ render_config_json() {
   python3 - "$EXE_PATH" "$TERMINAL_DIR" "$TOKENIZER_DIR" "$MODEL_NAME" "$EFFECTIVE_MODE" "$RAM_GB" "$PORT" \
     "$PARALLEL" "$DECODE_QUANTUM" "$SHARED_PREFIX_MIB" "$PREFIX_DIR" "$PIN_DIR" "$USE_API_MONITOR" "$LOG_FILE" "$EFFORT_POSITION" \
     "$REASONING_BUDGET" "$DFLASH2_PATH" "$MMPROJ_PATH" "$VISION_EXE" "$MODEL_FILE" \
+    "$VISION_TOKENS" "$VISION_CPU" "$VISION_THREADS" "$VISION_FAST_WARMUP" \
     "${ARGS[@]}" <<'PY'
 import json, sys
 (exe_path, term_dir, tok_dir, model_name, mode, ram_gb, port,
  parallel, decode_quantum, sp_mib, sp_dir, pin_dir, api_monitor, log_file, effort_pos,
- budget_toks, dflash2_path, mmproj_path, vision_exe, model_file, *args) = sys.argv[1:]
+ budget_toks, dflash2_path, mmproj_path, vision_exe, model_file,
+ vision_tokens, vision_cpu, vision_threads, vision_fast_warmup, *args) = sys.argv[1:]
 cfg = {
     "exe": exe_path,
     "args": args,
@@ -888,13 +917,18 @@ if dflash2_path:
 if pin_dir:
     cfg["pin_dir"] = pin_dir
 if mmproj_path:
-    cfg["vision"] = {
+    vision_cfg = {
         "exe": vision_exe,
         "mmproj": mmproj_path,
         "model": model_file,
-        "gpu": True,
-        "max_tokens": 1024,
+        "gpu": vision_cpu != "1",
+        "max_tokens": int(vision_tokens),
     }
+    if vision_cpu == "1" and vision_threads:
+        vision_cfg["threads"] = int(vision_threads)
+    if vision_fast_warmup == "1" and vision_cpu != "1":
+        vision_cfg["fast_warmup"] = True
+    cfg["vision"] = vision_cfg
 print(json.dumps(cfg, indent=2, ensure_ascii=False))
 PY
 }
@@ -920,7 +954,11 @@ fi
 
 if [ "$DRY_RUN" = "1" ]; then
   echo "=== DRY RUN ==="
-  echo "Detected RAM: ${RAM_GB} GiB | Mode: ${EFFECTIVE_MODE}${LINGER_TIER:+ | Tier: ${LINGER_TIER}} | Ctx: ${CTX} | Slots: ${PARALLEL:-1} | BasinKV: ${BASINKV_ACTIVE} | Partial-Cache Opts: ${USE_PARTIAL_OPT} | Profile: ${PROFILE_FILE:-none}${DFLASH2_PATH:+ | DFlash2: ${DFLASH2_PATH}}${MMPROJ_PATH:+ | MMProj: ${MMPROJ_PATH}}"
+  VISION_SUMMARY=""
+  if [ -n "$MMPROJ_PATH" ]; then
+    VISION_SUMMARY=" | MMProj: ${MMPROJ_PATH} | Vision: ${VISION_EXE} ($([ "$VISION_CPU" = "1" ] && echo "cpu, threads=${VISION_THREADS}" || echo "gpu"), max_tokens=${VISION_TOKENS}$([ "$VISION_FAST_WARMUP" = "1" ] && [ "$VISION_CPU" != "1" ] && echo ", fast_warmup" || true))"
+  fi
+  echo "Detected RAM: ${RAM_GB} GiB | Mode: ${EFFECTIVE_MODE}${LINGER_TIER:+ | Tier: ${LINGER_TIER}} | Ctx: ${CTX} | Slots: ${PARALLEL:-1} | BasinKV: ${BASINKV_ACTIVE} | Partial-Cache Opts: ${USE_PARTIAL_OPT} | Profile: ${PROFILE_FILE:-none}${DFLASH2_PATH:+ | DFlash2: ${DFLASH2_PATH}}${VISION_SUMMARY}"
   printf 'ENV:'
   for name in STRATA_METAL_IQ3S_K1 STRATA_NEON_DOT_ROWS STRATA_METAL_GR_FUSED \
               STRATA_METAL_STAGE_SORT STRATA_METAL_STAGERS STRATA_METAL_AUTOTUNE \

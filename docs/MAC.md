@@ -65,8 +65,9 @@ The engine uses the shared PolyStrata architecture code, expert cache, CPU exper
 speculative decoding. It speaks the existing server protocol; OpenAI and Anthropic APIs and the web app remain
 in `serve/server.py`. `--parallel`, `--conversation-cache-mib` and `--vram-reserve-mib` can be written by setup.
 `--vision yes` builds the picture reader, PolyStrata's own vision tower with Metal kernels (no llama.cpp in it),
-and uses the family's projector. It reads Qwen3.6's, Gemma 4's and MiniCPM-V 4.7's pictures on the GPU
-([Local validation](#local-validation) has what was measured). GLM uses native KDA,
+and uses the family's projector. It reads Qwen3.6's, Qwen4's (`qwen4`, `qwen4-gsq`, `qwen4-gsq-swift`), Gemma 4's and
+MiniCPM-V 4.7's pictures on the GPU ([Local validation](#local-validation) and [docs/models/qwen4.md](models/qwen4.md)
+have what was measured). GLM uses native KDA,
 hyper-connections and sparse latent attention. DeepSeek uses native compression, indexer and attention kernels.
 
 The native implementation is in `engine/metal/src/poly/`. It covers floating-point projections, quantized GGUF
@@ -133,7 +134,8 @@ Compatible Qwen35MoE models automatically use Q8 KV caching. No optimization fla
 - Automatic KV selection uses Q8 when the model is Qwen35MoE with compatible head geometry,
   otherwise FP16. `--poly-kv q8_0` explicitly selects Q8; `--poly-kv fp16` selects FP16.
   Direct engine launches use `--kv` for these overrides.
-  Q8 is supported for the Qwen35MoE families `qwen36`, `ornith`, `tiel` and `minicpmv`, and for `qwen4` (Qwen4-35B-A3B).
+  Q8 is supported for the Qwen35MoE families `qwen36`, `ornith`, `tiel` and `minicpmv`, and for `qwen4` (`qwen4`,
+  `qwen4-gsq`, `qwen4-gsq-swift`).
   Other architectures reject Q8 rather than silently substituting a format.
 
 Setup uses explicit command-line choices first, then saved explicit settings, then these defaults.
@@ -205,7 +207,8 @@ memory keep the 2560 MiB default. Set `--conversation-cache-min-free-mib N` to o
 Options that change the choice: `--batch N` (0 or 1: one slot), `--context N`, `--prompt-batch N`, `--window N`,
 `--ple-direct` / `--ple-mmap`, `--basinkv` (BasinKV on any Mac), `--lossless` (no speed-ups that change answers),
 `--force-fast` (the speed-ups on 48 GB and more too), `--dflash2 PATH` (the DFlash2 drafter; one slot unless `--batch`
-is given), `--mmproj PATH` (pictures, with `strata-vision` next to `strata-poly` or `POLYSTRATA_VISION_BIN`),
+is given), `--mmproj PATH` (pictures, with `strata-vision` next to `strata-poly`, `engine/build-vision/bin/strata-vision`,
+or `POLYSTRATA_VISION_BIN`; optional `--vision-tokens N`, `--vision-cpu`, `--vision-fast-warmup`),
 `--snap-dtype`, `--conv-cache-mib`, `--shared-prefix-mib`, `--reasoning-budget` and `--trace` (TTRACE events for
 `GET /v1/trace`). `--mode multi`, `linger-batch2`, `single` and `single-lossless` are fixed presets; `--help` says
 what each one passes.
