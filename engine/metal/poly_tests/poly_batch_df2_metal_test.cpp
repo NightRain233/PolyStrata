@@ -2932,9 +2932,22 @@ int test_dflash2_batch_q6k_compact_head_a10() {
             DFlash2Drafter::BatchSlotReq r1{1, 0, 0, pos[0], 311};
             std::vector<int32_t> t1_on(2, 0), t1_off(2, 0), rt_solo(size_t(nd_solo), 0);
             std::vector<float> p1_on(2, 0.0f), p1_off(2, 0.0f), rp_solo(size_t(nd_solo), 0.0f);
-            if (!b_on.draft_batch(nullptr, &r1, 1, t1_on.data(), p1_on.data(), 2, err, 2) ||
-                !b_off.draft_batch(nullptr, &r1, 1, t1_off.data(), p1_off.data(), 2, err, 2) ||
-                !refs[0].draft(nullptr, 0, pos[0], 311, rt_solo.data(), rp_solo.data(), err)) {
+            // When compact raw Q6_K head does not fit D=2 (requires rows >= 4), b_on/b_off intentionally fall
+            // back to native_mmvq (Q8_1 activations), whereas solo refs[0].draft() runs nd_solo=7 >= 4 and
+            // would take FP16 dense_a10 head. Match refs[0]'s head path to native_mmvq (leaving df2_a10 FFN
+            // untouched) so the parity comparison is apples-to-apples.
+            const bool match_mmvq_head =
+                !enable_tile_q6k_n8 && enable_dense_a10 && !p::metal_dense_a10_head_fits(14, N, n_dvocab, 2);
+            const bool batch_ok =
+                b_on.draft_batch(nullptr, &r1, 1, t1_on.data(), p1_on.data(), 2, err, 2) &&
+                b_off.draft_batch(nullptr, &r1, 1, t1_off.data(), p1_off.data(), 2, err, 2);
+            bool solo_ok = false;
+            if (batch_ok) {
+                if (match_mmvq_head) p::metal_dense_a10_set_override(0);
+                solo_ok = refs[0].draft(nullptr, 0, pos[0], 311, rt_solo.data(), rp_solo.data(), err);
+                if (match_mmvq_head) p::metal_dense_a10_set_override(enable_dense_a10 ? 1 : 0);
+            }
+            if (!batch_ok || !solo_ok) {
                 std::printf("FAIL %s small-D(1x2): %s\n", cname, err.c_str());
                 ++cbad;
             } else {
@@ -2943,8 +2956,14 @@ int test_dflash2_batch_q6k_compact_head_a10() {
                     const float pe_r = std::fabs(p1_on[size_t(j)] - rp_solo[size_t(j)]);
                     max_perr = std::max({max_perr, pe_g, pe_r});
                     if (t1_on[size_t(j)] != t1_off[size_t(j)] || t1_on[size_t(j)] != rt_solo[size_t(j)] ||
-                        pe_g > 1e-5f || pe_r > 5e-3f) {
-                        ++tok_mismatch;
+                        !std::isfinite(p1_on[size_t(j)]) || pe_g > 1e-5f || pe_r > 5e-3f) {
+                        std::printf("  FAIL %s small-D(1x2) j=%d on=%d(%.5f) off=%d(%.5f) ref=%d(%.5f) pe_g=%.3e pe_r=%.3e\n",
+                                    cname, j, t1_on[size_t(j)], p1_on[size_t(j)],
+                                    t1_off[size_t(j)], p1_off[size_t(j)],
+                                    rt_solo[size_t(j)], rp_solo[size_t(j)], pe_g, pe_r);
+                        if (t1_on[size_t(j)] != t1_off[size_t(j)] || t1_on[size_t(j)] != rt_solo[size_t(j)]) {
+                            ++tok_mismatch;
+                        }
                         ++cbad;
                     }
                 }
