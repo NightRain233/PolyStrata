@@ -22752,6 +22752,12 @@
      "line": 240,
      "backend": "metal",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/cpu_experts_sme.cpp",
+     "line": 796,
+     "backend": "metal",
+     "fn": "getenv"
     }
    ],
    "parse": "string",
@@ -55902,7 +55908,7 @@
    "reads": [
     {
      "file": "engine/src/poly/cpu_experts_sme.cpp",
-     "line": 795,
+     "line": 791,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -55921,9 +55927,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "metal/poly",
-   "note": "Opt-in direct ARM SME2 FMOPA (FP16 x FP16 -> FP32) matmul backend for Apple Silicon CPU MoE prefill (0=off [default, existing Accelerate BNNS path], 1=on; requires FEAT_SME, FEAT_SME2, SME_F16F32, and SVL == 64 bytes, failing closed to BNNS otherwise).",
+   "note": "Tri-state direct ARM SME2 FMOPA (FP16 x FP16 -> FP32) matmul backend for Apple Silicon CPU MoE prefill (unset/empty/auto=auto policy, 0/off/false/no=off [Accelerate BNNS path], 1/on/true/yes=on; unrecognized values fail closed to 0). In auto mode, enables FMOPA only on macOS >= 27 when STRATA_METAL_AUTOTUNE is enabled and FEAT_SME, FEAT_SME2, SME_F16F32, and SVL == 64 bytes are supported (keeping macOS < 27 default-OFF and failing closed to BNNS otherwise). Set STRATA_POLY_SME_FMOPA=0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },

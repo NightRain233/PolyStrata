@@ -776,27 +776,32 @@ void apply_activation_rows(const InT* gu, OutT* a_out, int m_rows, int n_ff,
 
 std::atomic<int> g_fmopa_override{-1};
 
-bool parse_fmopa_bool(const char* v) noexcept {
-    if (!v || !*v) return false;
-    auto eq = [&](const char* lit) noexcept {
-        for (size_t i = 0;; ++i) {
-            unsigned char a = static_cast<unsigned char>(v[i]);
-            unsigned char b = static_cast<unsigned char>(lit[i]);
-            if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
-            if (a != b) return false;
-            if (b == 0) return true;
-        }
-    };
-    return eq("1") || eq("on") || eq("true") || eq("yes");
+bool eq_ci(const char* v, const char* lit) noexcept {
+    for (size_t i = 0;; ++i) {
+        unsigned char a = static_cast<unsigned char>(v[i]);
+        unsigned char b = static_cast<unsigned char>(lit[i]);
+        if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+        if (a != b) return false;
+        if (b == 0) return true;
+    }
 }
 
 #if defined(__APPLE__)
-bool sme_fmopa_env_on() noexcept {
-    static const bool on = parse_fmopa_bool(std::getenv("STRATA_POLY_SME_FMOPA"));
+int sme_fmopa_env_tri() noexcept {
+    static const int tri = parse_sme_fmopa_env(std::getenv("STRATA_POLY_SME_FMOPA"));
+    return tri;
+}
+
+bool sme_autotune_env_on() noexcept {
+    static const bool on = parse_sme_autotune_env(std::getenv("STRATA_METAL_AUTOTUNE"));
     return on;
 }
 #else
-bool sme_fmopa_env_on() noexcept {
+int sme_fmopa_env_tri() noexcept {
+    return 0;
+}
+
+bool sme_autotune_env_on() noexcept {
     return false;
 }
 #endif
@@ -989,11 +994,67 @@ bool sme_fmopa_supported() noexcept {
 #endif
 }
 
+int parse_sme_fmopa_env(const char* raw) noexcept {
+    if (!raw || !*raw || eq_ci(raw, "auto")) return -1;
+    if (eq_ci(raw, "1") || eq_ci(raw, "on") || eq_ci(raw, "true") || eq_ci(raw, "yes")) return 1;
+    if (eq_ci(raw, "0") || eq_ci(raw, "off") || eq_ci(raw, "false") || eq_ci(raw, "no")) return 0;
+    return 0;  // fail-closed to legacy BNNS path on unrecognized values
+}
+
+bool parse_sme_autotune_env(const char* raw) noexcept {
+    if (!raw || !*raw) return true;
+    if (eq_ci(raw, "1") || eq_ci(raw, "on") || eq_ci(raw, "true") || eq_ci(raw, "yes") ||
+        eq_ci(raw, "auto") || eq_ci(raw, "refresh")) {
+        return true;
+    }
+    if (eq_ci(raw, "0") || eq_ci(raw, "off") || eq_ci(raw, "false") || eq_ci(raw, "no")) return false;
+    return false;  // fail-closed on invalid input, matching metal_autotune_enabled()
+}
+
+int parse_macos_major_version(const char* raw) noexcept {
+    if (!raw || !*raw) return 0;
+    const unsigned char first = static_cast<unsigned char>(raw[0]);
+    if (first < '0' || first > '9') return 0;
+    int major = 0;
+    for (size_t i = 0; raw[i] != '\0' && raw[i] != '.'; ++i) {
+        const unsigned char ch = static_cast<unsigned char>(raw[i]);
+        if (ch < '0' || ch > '9') return 0;
+        major = major * 10 + static_cast<int>(ch - '0');
+        if (major >= 1000) return 0;
+    }
+    return (major > 0 && major < 1000) ? major : 0;
+}
+
+bool resolve_sme_fmopa_enabled(int env_tri, bool supported, bool autotune_on, int macos_major) noexcept {
+    if (!supported) return false;
+    if (env_tri == 0) return false;
+    if (env_tri == 1) return true;
+    if (env_tri < 0) return autotune_on && macos_major >= 27;
+    return false;
+}
+
+int sme_macos_major_version() noexcept {
+#if defined(__APPLE__)
+    static const int major = []() noexcept -> int {
+        char buf[64]{};
+        size_t sz = sizeof(buf);
+        if (sysctlbyname("kern.osproductversion", buf, &sz, nullptr, 0) != 0 || sz == 0 || sz >= sizeof(buf)) {
+            return 0;
+        }
+        buf[sz] = '\0';
+        return parse_macos_major_version(buf);
+    }();
+    return major;
+#else
+    return 0;
+#endif
+}
+
 bool sme_fmopa_enabled() noexcept {
     if (!sme_fmopa_supported()) return false;
     const int ov = g_fmopa_override.load(std::memory_order_acquire);
     if (ov >= 0) return ov != 0;
-    return sme_fmopa_env_on();
+    return resolve_sme_fmopa_enabled(sme_fmopa_env_tri(), true, sme_autotune_env_on(), sme_macos_major_version());
 }
 
 void sme_set_fmopa_override_for_test(int mode) noexcept {
