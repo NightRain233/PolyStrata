@@ -20,9 +20,32 @@ void dequant_rows_f16(int quant_type, const void* src, size_t row_bytes, __fp16*
 /// FEAT_SME, FEAT_SME2, SME_F16F32, and SVL == 64 bytes.
 bool sme_fmopa_supported() noexcept;
 
-/// Returns true if the opt-in direct ARM SME2 FMOPA (FP16 x FP16 -> FP32) matmul backend is active.
-/// Strictly Default-OFF: honors sme_set_fmopa_override_for_test() first, then STRATA_POLY_SME_FMOPA,
-/// and always requires sme_fmopa_supported().
+/// Parses tri-state STRATA_POLY_SME_FMOPA: nullptr/empty/"auto" (case-insensitive) -> -1 (auto policy),
+/// 1/on/true/yes -> 1, 0/off/false/no or any unrecognized value -> 0 (fail-closed to BNNS).
+int parse_sme_fmopa_env(const char* raw) noexcept;
+
+/// Parses STRATA_METAL_AUTOTUNE (noexcept, matching metal_autotune_enabled()):
+/// nullptr/empty/1/on/true/yes/auto/refresh (case-insensitive) -> true;
+/// 0/off/false/no or any unrecognized value -> false (fail-closed).
+bool parse_sme_autotune_env(const char* raw) noexcept;
+
+/// Parses a macOS product version prefix (e.g. "27.2.1" -> 27, "26.7.3" -> 26, "27" -> 27).
+/// Fails closed to 0 on null/empty, leading whitespace/sign, non-digit characters, or out-of-range values.
+int parse_macos_major_version(const char* raw) noexcept;
+
+/// Resolves whether direct ARM SME2 FMOPA should be active for the given inputs:
+/// unsupported -> false; env_tri == 0 -> false; env_tri == 1 -> true;
+/// env_tri < 0 (auto) -> autotune_on && macos_major >= 27; any other value -> false.
+bool resolve_sme_fmopa_enabled(int env_tri, bool supported, bool autotune_on, int macos_major) noexcept;
+
+/// Returns the cached macOS major version from sysctlbyname("kern.osproductversion"), or 0 on error/non-Apple.
+int sme_macos_major_version() noexcept;
+
+/// Returns true if the direct ARM SME2 FMOPA (FP16 x FP16 -> FP32) matmul backend is active.
+/// Honors sme_set_fmopa_override_for_test() first, then tri-state STRATA_POLY_SME_FMOPA
+/// (-1=auto [unset/empty/auto], 0=off, 1=on; invalid fails closed to 0). In auto mode, enables
+/// FMOPA only on macOS >= 27 when STRATA_METAL_AUTOTUNE is enabled (unset/empty/on by default;
+/// invalid fails closed to off), keeping macOS < 27 default-OFF. Always requires sme_fmopa_supported().
 bool sme_fmopa_enabled() noexcept;
 
 /// Test-only runtime override for sme_fmopa_enabled(): -1 = follow env, 0 = force off, 1 = force on.
@@ -56,8 +79,9 @@ struct SmeTimings {
     double scatter_ms = 0.0;
 };
 
-/// Runs routed MoE experts on Apple Silicon CPU using parallel NEON dequant-to-FP16 and cached Accelerate BNNS
-/// FP16 SME2 BroadcastMatMul filters (with clean cblas_sgemm FP32 fallback).
+/// Runs routed MoE experts on Apple Silicon CPU using parallel NEON dequant-to-FP16 with either cached Accelerate
+/// BNNS FP16 SME2 BroadcastMatMul filters (with clean cblas_sgemm FP32 fallback) or direct ARM SME2 FMOPA when
+/// sme_fmopa_enabled() is true.
 class SmePrefillRunner {
 public:
     SmePrefillRunner();
