@@ -5938,6 +5938,21 @@ class StrataEngine:
             decode_room = max(0, cap - len(active_decode))
             total_cap = want_followers
             new_picked = 0
+            pick_turn_cache = {}
+            pick_fn = self.pick_slot
+            pass_turn_cache = getattr(pick_fn, "__func__", None) is StrataEngine.pick_slot
+            if not pass_turn_cache:
+                target = getattr(pick_fn, "side_effect", None)
+                if callable(target):
+                    sig_fn = target
+                elif callable(getattr(pick_fn, "_mock_wraps", None)):
+                    sig_fn = pick_fn._mock_wraps
+                else:
+                    sig_fn = pick_fn
+                try:
+                    pass_turn_cache = "_turn_cache" in inspect.signature(sig_fn).parameters
+                except (TypeError, ValueError):
+                    pass_turn_cache = False
             for e in list(self.wait_lens):
                 if len(picked) >= total_cap:
                     break
@@ -5974,7 +5989,11 @@ class StrataEngine:
                 if warm_unread:
                     f_cvec = rq_cvec if rq_cvec is not None else lead_cvec
                     if retry_slot is None:
-                        cand_slot = self.pick_slot(prompt)
+                        cand_slot = (
+                            self.pick_slot(prompt, _turn_cache=pick_turn_cache)
+                            if pass_turn_cache
+                            else self.pick_slot(prompt)
+                        )
                         if cand_slot is None:
                             continue
                         f_unread = self._estimate_coalesce_warm_unread_locked(
@@ -6023,7 +6042,15 @@ class StrataEngine:
                         co_ok_slots.discard(slot)
                         self.slot_cv.notify_all()
                 else:
-                    slot = cand_slot if warm_unread else self.pick_slot(prompt)
+                    slot = (
+                        cand_slot
+                        if warm_unread
+                        else (
+                            self.pick_slot(prompt, _turn_cache=pick_turn_cache)
+                            if pass_turn_cache
+                            else self.pick_slot(prompt)
+                        )
+                    )
                     if slot is None:
                         continue
                     self.slot_busy[slot] = True
@@ -6034,6 +6061,7 @@ class StrataEngine:
                         co_ok_slots.discard(slot)
                         self.slot_cv.notify_all()
                     self.slot_held[slot] = []
+                    pick_turn_cache.pop(slot, None)
                     active_prompts = self.__dict__.get("slot_active_prompt")
                     if active_prompts is not None and slot < len(active_prompts):
                         active_prompts[slot] = []
@@ -8139,7 +8167,7 @@ class StrataEngine:
             agreed[b] = self._lcp_len(self.slot_held[b], prompt)
         return agreed[b]
 
-    def _slot_prefix(self, b: int, prompt: list[int], agreed: dict) -> int:
+    def _slot_prefix(self, b: int, prompt: list[int], agreed: dict, _turn_cache: dict | None = None) -> int:
         """What of `prompt` slot b's cache serves (the caller holds slot_cv): the slot's whole held stream (the prompt
         and what it decoded) when this prompt continues it, else its turn checkpoint - the engine takes one at the
         last <|im_start|> of a prompt (the next request of the chat renders the history again, but not the reply it
@@ -8149,14 +8177,28 @@ class StrataEngine:
         h = self.slot_held[b]
         if not h:
             return 0
-        if len(h) < len(prompt) and prompt[:len(h)] == h:
-            return len(h)
+        lh = len(h)
+        if lh < len(prompt):
+            if b in agreed:
+                if agreed[b] == lh:
+                    return lh
+            elif h[-1] == prompt[lh - 1] and h[0] == prompt[0] and prompt[:lh] == h:
+                agreed[b] = lh
+                return lh
         turn_id = self.TURN_ID
-        last = -1
-        for idx in range(len(h) - 1, -1, -1):
-            if h[idx] == turn_id:
-                last = idx
-                break
+        entry = _turn_cache.get(b) if _turn_cache is not None else None
+        if entry is not None and entry[0] is h and entry[1] == len(h):
+            last = entry[2]
+            branch_turns = entry[3]
+        else:
+            last = -1
+            for idx in range(len(h) - 1, -1, -1):
+                if h[idx] == turn_id:
+                    last = idx
+                    break
+            branch_turns = None
+            if _turn_cache is not None:
+                _turn_cache[b] = (h, len(h), last, None)
         if last < 0:
             return 0
         lo = self._slot_agree(b, prompt, agreed)
@@ -8169,11 +8211,18 @@ class StrataEngine:
         i = min(lo, len(prompt) - 1, last - 1)
         if i < self.BRANCH_BOUNDARY_MIN:
             return 0
-        found_branch = -1
-        for idx in range(i, self.BRANCH_BOUNDARY_MIN - 1, -1):
-            if h[idx] == turn_id:
-                found_branch = idx
-                break
+        if _turn_cache is not None:
+            if branch_turns is None:
+                branch_turns = [idx for idx in range(self.BRANCH_BOUNDARY_MIN, last) if h[idx] == turn_id]
+                _turn_cache[b] = (h, len(h), last, branch_turns)
+            pos = bisect.bisect_right(branch_turns, i) - 1
+            found_branch = branch_turns[pos] if pos >= 0 else -1
+        else:
+            found_branch = -1
+            for idx in range(i, self.BRANCH_BOUNDARY_MIN - 1, -1):
+                if h[idx] == turn_id:
+                    found_branch = idx
+                    break
         if found_branch < 0:
             return 0
         i = found_branch
@@ -8183,7 +8232,7 @@ class StrataEngine:
             return 0
         return i
 
-    def pick_slot(self, prompt: list[int]) -> int | None:
+    def pick_slot(self, prompt: list[int], _turn_cache: dict | None = None) -> int | None:
         """A free slot for `prompt` (the caller holds slot_cv): the one whose held tokens are the longest start of the
         prompt (the engine then reads only the rest), else an empty one, else the one used longest ago - so the
         conversations other slots hold stay for their next turns.  None: every slot is busy."""
@@ -8202,10 +8251,21 @@ class StrataEngine:
                 return any(self.slot_busy[x] for x in range(b + 1, g0 + gs))
             return min(free, key=lambda b: (not fills_hole(b), self.slot_order.index(b)))
         agreed = {}
-        held_prefix = lambda b: self._slot_prefix(b, prompt, agreed)
-        best = max(free, key=held_prefix)
+        best = free[0]
+        if _turn_cache is None:
+            best_pfx = self._slot_prefix(best, prompt, agreed)
+            for b in free[1:]:
+                pfx = self._slot_prefix(b, prompt, agreed)
+                if pfx > best_pfx:
+                    best, best_pfx = b, pfx
+        else:
+            best_pfx = self._slot_prefix(best, prompt, agreed, _turn_cache=_turn_cache)
+            for b in free[1:]:
+                pfx = self._slot_prefix(b, prompt, agreed, _turn_cache=_turn_cache)
+                if pfx > best_pfx:
+                    best, best_pfx = b, pfx
         # without --batch-groups a held prefix of any length is taken, as before
-        if held_prefix(best) >= (self.SLOT_PREFIX_MIN if self.slot_groups > 1 else 1):
+        if best_pfx >= (self.SLOT_PREFIX_MIN if self.slot_groups > 1 else 1):
             return best
         # with --batch-groups: the group with the fewest busy slots first, so the requests spread over the
         # pipeline's stages (two requests in one group leave the other stage idle); then empty, then least recent
@@ -11686,6 +11746,7 @@ class Service:
         self.counter = None                               # counter_for(): ((config, mtime), its counting Service)
         self.family = None                              # the model family: set_family() below (None: the Qwen form)
         self._prompt_cache_lock = threading.Lock()
+        self._sp_encode_lock = threading.Lock()
         self._exact_prompt_cache: collections.OrderedDict = collections.OrderedDict()
         self._shared_prefix_tok_cache: collections.OrderedDict = collections.OrderedDict()
         self._shared_prefix_tok_bytes: int = 0
@@ -15251,6 +15312,35 @@ class Service:
                 return got
         return None, None
 
+    def _try_shared_prefix_encode_serialized(
+        self, prompt: str, plain, head_hash: int | None = None, cancel=None
+    ) -> tuple[list[int] | None, tuple[int, int, bool] | None]:
+        """Serialize shared-prefix incremental encodes to avoid Python GIL convoying under concurrent bursts.
+
+        Short-circuits lock-free when the shared-prefix cache is empty or `prompt` is shorter than the cache minimum.
+        Never held across single-flight waits or cold-miss full tokenization.
+        """
+        cache = getattr(self, "_shared_prefix_tok_cache", None)
+        if cache is None or not cache or len(prompt) < _PREFIX_TOK_CACHE_MIN_CHARS:
+            return None, None
+        sp_lock = getattr(self, "_sp_encode_lock", None)
+        if sp_lock is None:
+            return self._try_shared_prefix_encode(prompt, plain, head_hash=head_hash)
+        if cancel is not None:
+            if cancel.is_set():
+                raise ClientGone()
+            while not sp_lock.acquire(timeout=0.05):
+                if cancel.is_set():
+                    raise ClientGone()
+            try:
+                if cancel.is_set():
+                    raise ClientGone()
+                return self._try_shared_prefix_encode(prompt, plain, head_hash=head_hash)
+            finally:
+                sp_lock.release()
+        with sp_lock:
+            return self._try_shared_prefix_encode(prompt, plain, head_hash=head_hash)
+
     def encode_prompt(self, messages, tools, kwargs, store: bool = True, cancel=None) -> list[int]:
         """The request's prompt: the template rendered and tokenized.  #537: a <think> / </think> written inside a
         message's text is encoded as the text it is, not as the model's reasoning markers (the template's own are).
@@ -15301,7 +15391,7 @@ class Service:
         hit_meta = None
         gen_before = getattr(self, "_shared_prefix_tok_gen", 0) if use_sp_cache else 0
         if use_sp_cache:
-            ids, hit_meta = self._try_shared_prefix_encode(prompt, plain, head_hash=prefix_sig)
+            ids, hit_meta = self._try_shared_prefix_encode_serialized(prompt, plain, head_hash=prefix_sig, cancel=cancel)
         leader_ev = None
         sf_key = None
         if ids is None and use_sp_cache:
@@ -15329,9 +15419,9 @@ class Service:
                         existing_ev.wait(min(0.02, rem))
                     if cancel is not None and cancel.is_set():
                         raise ClientGone()
-                    ids, hit_meta = self._try_shared_prefix_encode(prompt, plain, head_hash=prefix_sig)
+                    ids, hit_meta = self._try_shared_prefix_encode_serialized(prompt, plain, head_hash=prefix_sig, cancel=cancel)
                 elif cache_grew:
-                    ids, hit_meta = self._try_shared_prefix_encode(prompt, plain, head_hash=prefix_sig)
+                    ids, hit_meta = self._try_shared_prefix_encode_serialized(prompt, plain, head_hash=prefix_sig, cancel=cancel)
         try:
             if ids is None:
                 if self.prompts is not None:    # #567: only what follows the last special shared with a recent prompt
