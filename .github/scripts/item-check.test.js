@@ -252,3 +252,209 @@ test('bot links point at this repository', () => {
   assert.ok(m.includes('simplexai-labs/PolyStrata'));
   assert.ok(!m.includes('Niko1221/Strata'));
 });
+
+test('PR Validation with ### Passed / Failed / Not run subheadings passes in intake and reopen', () => {
+  const body = prBody({
+    validation: [
+      '### Passed',
+      '`ctest -R decode`, commit abcdef1, RTX 4070, 12 of 12.',
+      '',
+      '### Failed',
+      'None observed.',
+      '',
+      '### Not run',
+      'HIP build (no AMD GPU on this host).',
+    ].join('\n'),
+  });
+  for (const mode of ['intake', 'reopen']) {
+    const r = c.checkPull({ title: '[Engine] fix stop', body, mode });
+    assert.deepStrictEqual(r.missing, []);
+    assert.ok(r.ok);
+  }
+  const sections = c.parseSections(body);
+  const keys = Object.keys(sections);
+  assert.ok(keys.indexOf('Validation') < keys.indexOf('Passed'));
+  assert.ok(sections.Validation.includes('abcdef1'));
+  assert.ok(!sections.Validation.includes('### Passed'));
+
+  const noRev = prBody({
+    validation: '### Passed\nRan the local decode check and all assertions succeeded.\n\n### Failed\nNone observed.\n\n### Not run\nHIP build.',
+  });
+  assert.ok(c.checkPull({ title: '[Engine] fix stop', body: noRev, mode: 'intake' }).ok);
+  assert.ok(!c.checkPull({ title: '[Engine] fix stop', body: noRev, mode: 'reopen' }).ok);
+});
+
+test('PR nested L1-L4 Validation and Problem and result subheadings with #### depth pass', () => {
+  const body = [
+    '## Problem and result',
+    '### Context',
+    'Nested headings in pull request descriptions emptied the parent section.',
+    '### Result',
+    '#### Before',
+    'Any heading reset the active section, leaving parent sections blank.',
+    '#### After',
+    'Nested subheading text stays attached to open ancestor sections.',
+    '',
+    '## Approach',
+    'Track open sections on a heading-level stack.',
+    '',
+    '## Validation',
+    '### L1 unit tests',
+    '`node --test .github/scripts/item-check.test.js` passed all cases.',
+    '### L2 kernel parity',
+    'Checked on commit 9876543 with clean results.',
+    '### L3 integration',
+    'Settings register and dropped-path checks passed.',
+    '### L4 stress',
+    'Not applicable for pure CI script change.',
+    '',
+    '## Limits',
+    'None.',
+  ].join('\n');
+  for (const mode of ['intake', 'reopen']) {
+    const r = c.checkPull({ title: '[Other] preserve nested PR headings', body, mode });
+    assert.deepStrictEqual(r.missing, []);
+    assert.ok(r.ok);
+  }
+  const sections = c.parseSections(body);
+  const keys = Object.keys(sections);
+  assert.ok(keys.indexOf('Problem and result') < keys.indexOf('Result'));
+  assert.ok(keys.indexOf('Validation') < keys.indexOf('L1 unit tests'));
+  assert.ok(sections['Problem and result'].includes('Nested headings'));
+  assert.ok(sections['Problem and result'].includes('Any heading reset'));
+  assert.ok(sections['Problem and result'].includes('open ancestor sections'));
+  assert.ok(sections.Validation.includes('9876543'));
+  assert.ok(!sections.Validation.includes('### L1 unit tests'));
+});
+
+test('empty nested subheadings and HTML comments do not satisfy PR sections', () => {
+  const body = [
+    '## Problem and result',
+    '<!-- What triggered this change. -->',
+    '### Context and motivation with a long heading name',
+    '<!-- fill in context -->',
+    '### Result before and after with another long heading',
+    '<!-- fill in result -->',
+    '',
+    '## Validation',
+    '<!-- Exact commands and observed output. -->',
+    '### Passed',
+    '<!-- command, revision, result -->',
+    '### Failed',
+    '<!-- failure or none -->',
+    '### Not run',
+    '<!-- skipped checks -->',
+  ].join('\n');
+  const sections = c.parseSections(body);
+  assert.strictEqual(sections['Problem and result'], '');
+  assert.strictEqual(sections.Validation, '');
+
+  const r = c.checkPull({ title: '[Other] empty nested template', body });
+  assert.ok(!r.ok);
+  assert.ok(r.missing.some((m) => m.includes('Problem and result')));
+  assert.ok(r.missing.some((m) => m.includes('Validation')));
+});
+
+test('fenced code blocks containing # comments and ## headings do not split parent sections', () => {
+  const prWithFence = [
+    '## Problem and result',
+    'Fixed parser truncation when fenced shell snippets contain hash comments or fake headings.',
+    '',
+    '## Validation',
+    '```bash',
+    '# comment inside backtick fence',
+    '## fake heading inside backtick fence',
+    'node --test .github/scripts/item-check.test.js',
+    '```',
+    '~~~sh',
+    '# comment inside tilde fence',
+    '### fake subheading inside tilde fence',
+    '~~~~',
+    '````markdown',
+    '```',
+    '## fake heading inside longer fence',
+    '```',
+    '````',
+    'Inline ```ctest -R decode``` passed on commit deadbeef.',
+    '',
+    '## Limits',
+    'None.',
+  ].join('\n');
+  for (const mode of ['intake', 'reopen']) {
+    const r = c.checkPull({ title: '[Other] ignore headings in fenced code', body: prWithFence, mode });
+    assert.deepStrictEqual(r.missing, []);
+    assert.ok(r.ok);
+  }
+  const prSections = c.parseSections(prWithFence);
+  assert.strictEqual(prSections['fake heading inside backtick fence'], undefined);
+  assert.strictEqual(prSections['fake subheading inside tilde fence'], undefined);
+  assert.strictEqual(prSections['fake heading inside longer fence'], undefined);
+  assert.ok(prSections.Validation.includes('commit deadbeef'));
+  assert.strictEqual(prSections.Limits, 'None.');
+
+  const issueWithFence = bugForm({
+    'What happened': [
+      '```bash',
+      '# comment',
+      '## fake heading',
+      'strata --version',
+      '```',
+      'Decode stops after two minutes with CUDA error 700.',
+    ].join('\n'),
+  });
+  for (const mode of ['intake', 'reopen']) {
+    const r = c.checkIssue({ title: '[Engine] decode stops', body: issueWithFence, labels: ['bug'], mode });
+    assert.deepStrictEqual(r.missing, []);
+    assert.strictEqual(r.kind, 'bug');
+  }
+  const issueSections = c.parseSections(issueWithFence);
+  assert.strictEqual(issueSections['fake heading'], undefined);
+  assert.ok(issueSections['What happened'].includes('CUDA error 700'));
+  assert.strictEqual(issueSections['Reproduction status'], 'Reproduced locally');
+});
+
+test('issue forms compatibility: all forms pass and #### inside What happened preserves sibling fields', () => {
+  const feature = '### Area\n\n[GUI]\n\n### What do you want to do?\n\nLet me pin a model to the top of the list on the page.';
+  const question = '### Area\n\n[Other]\n\n### Your question\n\nHow do I move the model folder to another drive?';
+  const cases = [
+    [{ title: '[Engine] decode stops', body: bugForm(), labels: ['bug'] }, 'bug'],
+    [{ title: '[GUI] pin models', body: feature }, 'feature'],
+    [{ title: '[Other] model folder', body: question }, 'question'],
+    [{ title: '[Engine] AMD split: 2x RX 7900 XTX', body: amdSplitForm(), labels: ['amd-split-report'] }, 'amd_split'],
+    [{ title: '[Model] Acme-7B', body: modelRequestForm(), labels: ['enhancement'] }, 'model_request'],
+  ];
+  for (const [item, expectedKind] of cases) {
+    const r = c.checkIssue(item);
+    assert.deepStrictEqual(r.missing, []);
+    assert.strictEqual(r.kind, expectedKind);
+  }
+
+  const nestedBug = bugForm({
+    'What happened': [
+      '#### Expected',
+      'Decode continues until the stop token.',
+      '',
+      '#### Actual',
+      'Decode stops after two minutes with "CUDA error 700".',
+    ].join('\n'),
+  });
+  for (const mode of ['intake', 'reopen']) {
+    const r = c.checkIssue({ title: '[Engine] decode stops', body: nestedBug, labels: ['bug'], mode });
+    assert.deepStrictEqual(r.missing, []);
+    assert.strictEqual(r.kind, 'bug');
+  }
+  const sections = c.parseSections(nestedBug);
+  assert.ok(sections['What happened'].includes('Decode continues'));
+  assert.ok(sections['What happened'].includes('CUDA error 700'));
+  assert.ok(!sections['What happened'].includes('#### Expected'));
+  assert.ok(!sections['What happened'].includes('Reproduced locally'));
+  assert.strictEqual(sections['Reproduction status'], 'Reproduced locally');
+
+  const missingSibling = bugForm({
+    'What happened': '#### Details\nDecode stops after two minutes with "CUDA error 700".',
+    'Reproduction status': '_No response_',
+  });
+  const r = c.checkIssue({ title: '[Engine] decode stops', body: missingSibling, labels: ['bug'] });
+  assert.ok(!r.ok);
+  assert.ok(r.missing.some((m) => m.includes('Reproduction status')));
+});
