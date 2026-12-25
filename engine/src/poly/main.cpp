@@ -10972,7 +10972,8 @@ void usage() {
                  "                         the conversation grows, the expert cache having the rest until then)\n"
                  "  --kv-resident N        attention-cache cells kept resident in VRAM, streaming the rest from host\n"
                  "                         RAM (default: 0 = all of them in VRAM; with --kv-whole, fully resident)\n"
-                 "  --kv-block-cache [N]   Qwen4, --kv fp16, q8_0, q4_0, k8v4 or nvfp4, CUDA or HIP: keep the attention cache in pinned RAM behind a VRAM cache of\n"
+                 "  --kv-block-cache [N]   Qwen4 (CUDA/HIP: --kv fp16, q8_0, q4_0, k8v4 or nvfp4; Metal: --kv fp16, q8_0 or nvfp4):\n"
+                 "                         keep the attention cache in pinned RAM (file-backed on Metal) behind a VRAM/GPU cache of\n"
                  "                         N 4-cell blocks a layer (a multiple of 32, default 4096; the ring is 4096 rows). A\n"
                  "                         prompt is read with the whole cache in VRAM and the cache is cut when it ends, so decode\n"
                  "                         leaves VRAM to the experts: the same bits as the same --kv format without it\n"
@@ -12153,19 +12154,6 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata-poly: --kv-block-stage-above N needs --kv-block-cache\n");
             return 2;
         }
-#if defined(STRATA_GPU_METAL)
-        if (o.kv_format != KvFmt::kNvfp4 && o.kv_format != KvFmt::kQ8_0 && o.kv_format != KvFmt::kFp16) {
-            std::fprintf(stderr, "strata-poly: --kv-block-cache on Metal needs --kv nvfp4, q8_0 or fp16 "
-                                 "(k8v4 and q4_0 block-cache offload are CUDA/HIP only)\n");
-            return 2;
-        }
-#else
-        if (o.kv_format != KvFmt::kQ8_0 && o.kv_format != KvFmt::kQ4_0 && o.kv_format != KvFmt::kK8V4 &&
-            o.kv_format != KvFmt::kFp16 && o.kv_format != KvFmt::kNvfp4) {
-            std::fprintf(stderr, "strata-poly: --kv-block-cache needs --kv fp16, q8_0, q4_0, k8v4 or nvfp4 (the other KV formats are not supported)\n");
-            return 2;
-        }
-#endif
         if (o.kv_block_cache < 1024 || o.kv_block_cache % 32 != 0 || o.kv_block_cache > (1 << 20)) {
             std::fprintf(stderr, "strata-poly: --kv-block-cache N needs N to be a multiple of 32, at least 1,024 and at most 1,048,576 (default %d)\n",
                          kDefaultBlockCache);
@@ -12176,14 +12164,39 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata-poly: --kv-whole takes precedence over --kv-block-cache (caches fully resident in VRAM); "
                                  "--kv-block-cache and --kv-block-stage-above are off\n");
             o.kv_block_cache = o.kv_stage_above = 0;
-        } else if (o.batch > 0) {
-            // Multi-sequence host-KV runs permanently in ring + shared block cache mode (no staged demote/promote);
-            // Engine::load() validates architecture/backend support via supports_batch_hostkv().
-            o.kv_stage_above = 0;
-            o.kv_resident = Engine::kBatchBlockRing;
         } else {
-            // kv_resident counts every row the attention arrays hold in VRAM: the ring, then the cache and its bypass
-            o.kv_resident = kBlockRing + 4 * (o.kv_block_cache + o.kv_block_bypass);
+#if defined(STRATA_GPU_METAL)
+            const bool metal_fmt_ok =
+                o.kv_format == KvFmt::kNvfp4 || o.kv_format == KvFmt::kQ8_0 || o.kv_format == KvFmt::kFp16 ||
+                (o.batch > 0 && o.kv_format == KvFmt::kAuto);
+            if (!metal_fmt_ok) {
+                if (o.kv_format == KvFmt::kAuto) {
+                    std::fprintf(stderr, "strata-poly: --kv-block-cache on Metal requires an explicit --kv format (fp16, q8_0 or nvfp4)\n");
+                } else if (o.kv_format == KvFmt::kK8V4 || o.kv_format == KvFmt::kQ4_0) {
+                    std::fprintf(stderr, "strata-poly: --kv-block-cache on Metal needs --kv nvfp4, q8_0 or fp16 "
+                                         "(k8v4 and q4_0 block-cache offload are CUDA/HIP only)\n");
+                } else {
+                    std::fprintf(stderr, "strata-poly: --kv-block-cache on Metal needs --kv nvfp4, q8_0 or fp16 "
+                                         "(the other KV formats are not supported)\n");
+                }
+                return 2;
+            }
+#else
+            if (o.kv_format != KvFmt::kQ8_0 && o.kv_format != KvFmt::kQ4_0 && o.kv_format != KvFmt::kK8V4 &&
+                o.kv_format != KvFmt::kFp16 && o.kv_format != KvFmt::kNvfp4) {
+                std::fprintf(stderr, "strata-poly: --kv-block-cache needs --kv fp16, q8_0, q4_0, k8v4 or nvfp4 (the other KV formats are not supported)\n");
+                return 2;
+            }
+#endif
+            if (o.batch > 0) {
+                // Multi-sequence host-KV runs permanently in ring + shared block cache mode (no staged demote/promote);
+                // Engine::load() validates architecture/backend support via supports_batch_hostkv().
+                o.kv_stage_above = 0;
+                o.kv_resident = Engine::kBatchBlockRing;
+            } else {
+                // kv_resident counts every row the attention arrays hold in VRAM: the ring, then the cache and its bypass
+                o.kv_resident = kBlockRing + 4 * (o.kv_block_cache + o.kv_block_bypass);
+            }
         }
     }
     if (!o.kv_grow && o.kv_resident > 0) {

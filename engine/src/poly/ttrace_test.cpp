@@ -537,14 +537,17 @@ void test_format_pin_restore_json() {
               "\"copy_seq_ms\":4.11,\"kv_trim_ms\":2.30,\"req_id\":\"req-99\"}",
           "pin_restore: exact JSON layout with separate dur_ms and total_dur_ms");
 
-    // Empty req_id omits req_id field; negative durations clamp to 0.00.
+    // Empty req_id omits req_id field; negative, NaN, and +/-Inf durations sanitize to 0.00.
     PinRestoreTrace pr_min{};
     pr_min.dur_ms = -1.5;
-    pr_min.total_dur_ms = -0.2;
+    pr_min.total_dur_ms = std::nan("");
     pr_min.reused = 64;
     pr_min.prompt_tokens = 128;
+    pr_min.branch_ms = INFINITY;
+    pr_min.cut_ms = -INFINITY;
     pr_min.queue_wait_ms = -3.0;
-    pr_min.copy_seq_ms = -4.0;
+    pr_min.gdn_restore_ms = std::nan("");
+    pr_min.copy_seq_ms = INFINITY;
     pr_min.kv_trim_ms = -5.0;
     const std::string j_min = format_pin_restore_json(pr_min, 1000LL);
     check(j_min ==
@@ -553,7 +556,19 @@ void test_format_pin_restore_json() {
               "\"branch_ms\":0.00,\"cut_ms\":0.00,\"kv_cow_hit\":0,"
               "\"queue_wait_ms\":0.00,\"gdn_restore_ms\":0.00,"
               "\"copy_seq_ms\":0.00,\"kv_trim_ms\":0.00}",
-          "pin_restore: clamps negatives and omits empty req_id");
+          "pin_restore: sanitizes negative/NaN/Inf durations across all 8 fields and omits empty req_id");
+
+    // Large finite floats forcing >512-byte snprintf dynamic resize produce complete, untruncated JSON.
+    PinRestoreTrace pr_big{};
+    pr_big.dur_ms = 1e200;
+    pr_big.total_dur_ms = 2e200;
+    pr_big.branch_ms = 3e200;
+    pr_big.req_id = "big-req";
+    const std::string j_big = format_pin_restore_json(pr_big, 2000LL);
+    check(j_big.size() > 512u, "pin_restore: large floats exercise >512-byte dynamic resize path");
+    check(j_big.find("{\"kind\":\"pin_restore\"") == 0u, "pin_restore: dynamic resize starts cleanly");
+    check(j_big.rfind(",\"req_id\":\"big-req\"}") == j_big.size() - std::string(",\"req_id\":\"big-req\"}").size(),
+          "pin_restore: dynamic resize preserves full suffix and closing brace");
 }
 
 void test_sample_process_memory() {

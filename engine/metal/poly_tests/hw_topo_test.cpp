@@ -1618,7 +1618,7 @@ void test_metal_tier_precision_flags_and_log() {
 
     const std::string kExpectedA10 =
         "dense_a10_fast_math,df2_kv_fp16,qsa_a10_fexp,qsa_decode_u16,"
-        "prefill_a10_i8,gr_prefill_i8,gdn_v2_fp16_out,qsa_score_v3_u16";
+        "prefill_a10_i8,gr_prefill_i8,gdn_v2_fp16_out,qsa_score_v3_u16,df2_ctx_mpp";
 
     // Baseline / unmeasured / autotune=off -> empty string
     CHECK(format_metal_tier_precision_flags(MetalTierDefaults{}).empty());
@@ -1635,15 +1635,20 @@ void test_metal_tier_precision_flags_and_log() {
     // apple9-m4-16g: df2_q4 + df2_cb_q4 only
     CHECK(format_metal_tier_precision_flags(metal_tier_defaults(m4_16g, true)) == "df2_q4,df2_cb_q4");
 
-    // apple10-64g+ and apple10-ultra-96g+: exact precision-affecting Apple10 suite
+    // apple10-64g+ and apple10-ultra-96g+: exact precision-affecting Apple10 suite (including df2_ctx_mpp)
     CHECK(format_metal_tier_precision_flags(metal_tier_defaults(m5_pro_64g, true)) == kExpectedA10);
     CHECK(format_metal_tier_precision_flags(metal_tier_defaults(m5_ultra_256g, true)) == kExpectedA10);
 
-    // Single-flag isolation check for every tracked precision field
+    // Single-flag isolation check including df2_ctx_mpp
     {
         MetalTierDefaults d{};
         d.df2_q4 = true;
         CHECK(format_metal_tier_precision_flags(d) == "df2_q4");
+    }
+    {
+        MetalTierDefaults d{};
+        d.df2_ctx_mpp = true;
+        CHECK(format_metal_tier_precision_flags(d) == "df2_ctx_mpp");
     }
     {
         MetalTierDefaults d{};
@@ -1652,17 +1657,93 @@ void test_metal_tier_precision_flags_and_log() {
         CHECK(format_metal_tier_precision_flags(d) == "dense_a10_fast_math,qsa_a10_fexp");
     }
 
-    // Exercise log_metal_hw_topo() across baseline, M3, M4, Pro, Ultra, and autotune=off (must not throw/crash).
+    // Effective runtime precision flags: honor metal_optimize=false, force_m3=true, and env overrides.
+    {
+        const char* kEnvVars[] = {
+            "STRATA_POLY_DF2_QUANT", "STRATA_POLY_DF2_CB_Q4", "STRATA_POLY_DF2_KV_FP16",
+            "STRATA_METAL_DENSE_A10", "STRATA_METAL_DENSE_A10_FAST_MATH",
+            "STRATA_METAL_QSA_A10_FAST", "STRATA_METAL_QSA_A10_FEXP",
+            "STRATA_METAL_QSA_DECODE_U16", "STRATA_METAL_PREFILL_A10",
+            "STRATA_METAL_GR_PREFILL_I8", "STRATA_METAL_GDN_V2_FP16_OUT",
+            "STRATA_METAL_QSA_SCORE_V3", "STRATA_METAL_DF2_CTX_MPP",
+        };
+        struct EnvGuard {
+            const char* const* vars;
+            size_t n;
+            bool had[13]{};
+            std::string saved[13];
+            EnvGuard(const char* const* v, size_t cnt) : vars(v), n(cnt) {
+                for (size_t i = 0; i < n; ++i) {
+                    if (const char* cur = std::getenv(vars[i])) {
+                        had[i] = true;
+                        saved[i] = cur;
+                    }
+                    unsetenv(vars[i]);
+                }
+            }
+            ~EnvGuard() {
+                for (size_t i = 0; i < n; ++i) {
+                    if (had[i]) setenv(vars[i], saved[i].c_str(), 1);
+                    else unsetenv(vars[i]);
+                }
+            }
+        } env_guard(kEnvVars, sizeof(kEnvVars) / sizeof(kEnvVars[0]));
+
+        const MetalTierDefaults d_m4 = metal_tier_defaults(m4_16g, true);
+        const MetalTierDefaults d_a10 = metal_tier_defaults(m5_pro_64g, true);
+
+        // Clean env + metal_optimize=true + force_m3=false -> matches tier defaults
+        CHECK(format_effective_metal_precision_flags(d_m4, /*metal_optimize=*/true, /*force_m3=*/false) ==
+              "df2_q4,df2_cb_q4");
+        CHECK(format_effective_metal_precision_flags(d_a10, /*metal_optimize=*/true, /*force_m3=*/false) ==
+              kExpectedA10);
+
+        // metal_optimize=false (--no-metal-optimize) -> empty on all tiers
+        CHECK(format_effective_metal_precision_flags(d_m4, /*metal_optimize=*/false, /*force_m3=*/false).empty());
+        CHECK(format_effective_metal_precision_flags(d_a10, /*metal_optimize=*/false, /*force_m3=*/false).empty());
+
+        // force_m3=true (STRATA_METAL_FORCE_M3=1): suppresses all Apple10 Metal 4 MPP flags; keeps Metal 3 DF2 flags
+        CHECK(format_effective_metal_precision_flags(d_m4, /*metal_optimize=*/true, /*force_m3=*/true) ==
+              "df2_q4,df2_cb_q4");
+        CHECK(format_effective_metal_precision_flags(d_a10, /*metal_optimize=*/true, /*force_m3=*/true) ==
+              "df2_kv_fp16");
+
+        // Explicit M4 env rollback: STRATA_POLY_DF2_QUANT=q8_0 and STRATA_POLY_DF2_CB_Q4=0
+        setenv("STRATA_POLY_DF2_QUANT", "q8_0", 1);
+        CHECK(format_effective_metal_precision_flags(d_m4, true, false) == "df2_cb_q4");
+        setenv("STRATA_POLY_DF2_CB_Q4", "0", 1);
+        CHECK(format_effective_metal_precision_flags(d_m4, true, false).empty());
+        setenv("STRATA_POLY_DF2_QUANT", "q4_0", 1);
+        CHECK(format_effective_metal_precision_flags(d_m4, true, false) == "df2_q4");
+        unsetenv("STRATA_POLY_DF2_QUANT");
+        unsetenv("STRATA_POLY_DF2_CB_Q4");
+
+        // Explicit Apple10 env overrides: STRATA_POLY_DF2_KV_FP16=0, STRATA_METAL_DF2_CTX_MPP=0, STRATA_METAL_PREFILL_A10=0
+        setenv("STRATA_POLY_DF2_KV_FP16", "0", 1);
+        CHECK(format_effective_metal_precision_flags(d_a10, true, /*force_m3=*/true).empty());
+        setenv("STRATA_METAL_DF2_CTX_MPP", "0", 1);
+        setenv("STRATA_METAL_PREFILL_A10", "0", 1);
+        CHECK(format_effective_metal_precision_flags(d_a10, true, /*force_m3=*/false) ==
+              "dense_a10_fast_math,qsa_a10_fexp,qsa_decode_u16,qsa_score_v3_u16");
+    }
+
+    // Exercise log_metal_hw_topo() across baseline, M3, M4, Pro, Ultra, optimize=off, force_m3=on, and autotune=off.
     const MetalHwTopo orig = hw_topo();
     for (const MetalHwTopo* t : {&m1_16g, &m3_10c_24g, &m4_16g, &m5_pro_64g, &m5_ultra_256g}) {
         set_hw_topo_override_for_test(t);
         set_metal_autotune_override_for_test(1);
-        log_metal_hw_topo();
+        set_metal_force_m3_override_for_test(0);
+        log_metal_hw_topo(/*metal_optimize=*/true);
+        log_metal_hw_topo(/*metal_optimize=*/false);
+        set_metal_force_m3_override_for_test(1);
+        log_metal_hw_topo(/*metal_optimize=*/true);
+        set_metal_force_m3_override_for_test(-1);
         set_metal_autotune_override_for_test(0);
-        log_metal_hw_topo();
+        log_metal_hw_topo(/*metal_optimize=*/true);
     }
     set_hw_topo_override_for_test(nullptr);
     set_metal_autotune_override_for_test(-1);
+    set_metal_force_m3_override_for_test(-1);
     CHECK(hw_topo().gpu_cores == orig.gpu_cores);
 }
 

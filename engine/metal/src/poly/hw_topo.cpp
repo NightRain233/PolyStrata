@@ -472,7 +472,47 @@ std::string format_metal_tier_precision_flags(const MetalTierDefaults& d) {
     if (d.gr_prefill_i8) add("gr_prefill_i8");
     if (d.gdn_v2_fp16_out) add("gdn_v2_fp16_out");
     if (d.qsa_score_v3) add("qsa_score_v3_u16");
+    if (d.df2_ctx_mpp) add("df2_ctx_mpp");
     return out;
+}
+
+std::string format_effective_metal_precision_flags(const MetalTierDefaults& d,
+                                                   bool metal_optimize,
+                                                   bool force_m3) {
+    if (!metal_optimize) return {};
+    auto eff_bool = [](bool tier_default, const char* env_name) noexcept -> bool {
+        if (!tier_default) return false;
+        const int ev = parse_optional_bool_env(env_name);
+        return (ev >= 0) ? (ev != 0) : tier_default;
+    };
+    MetalTierDefaults eff{};
+    if (d.df2_q4) {
+        if (const char* e = std::getenv("STRATA_POLY_DF2_QUANT"); e && *e) {
+            eff.df2_q4 = (std::strcmp(e, "q4_0") == 0 || std::strcmp(e, "Q4_0") == 0 || std::strcmp(e, "q4") == 0);
+        } else {
+            eff.df2_q4 = true;
+        }
+    }
+    eff.df2_cb_q4 = eff_bool(d.df2_cb_q4, "STRATA_POLY_DF2_CB_Q4");
+    eff.df2_kv_fp16 = eff_bool(d.df2_kv_fp16, "STRATA_POLY_DF2_KV_FP16");
+    if (!force_m3) {
+        const bool dense_a10_allowed = (parse_optional_bool_env("STRATA_METAL_DENSE_A10") != 0);
+        const bool qsa_fast_allowed = (parse_optional_bool_env("STRATA_METAL_QSA_A10_FAST") != 0);
+        const bool prefill_a10_allowed = (parse_optional_bool_env("STRATA_METAL_PREFILL_A10") != 0);
+        eff.dense_a10_fast_math =
+            dense_a10_allowed && eff_bool(d.dense_a10_fast_math, "STRATA_METAL_DENSE_A10_FAST_MATH");
+        eff.qsa_a10_fexp =
+            qsa_fast_allowed && eff_bool(d.qsa_a10_fexp, "STRATA_METAL_QSA_A10_FEXP");
+        eff.qsa_decode_u16 = eff_bool(d.qsa_decode_u16, "STRATA_METAL_QSA_DECODE_U16");
+        eff.prefill_a10 = eff_bool(d.prefill_a10, "STRATA_METAL_PREFILL_A10");
+        eff.gr_prefill_i8 =
+            prefill_a10_allowed && eff_bool(d.gr_prefill_i8, "STRATA_METAL_GR_PREFILL_I8");
+        eff.gdn_v2_fp16_out =
+            prefill_a10_allowed && eff_bool(d.gdn_v2_fp16_out, "STRATA_METAL_GDN_V2_FP16_OUT");
+        eff.qsa_score_v3 = eff_bool(d.qsa_score_v3, "STRATA_METAL_QSA_SCORE_V3");
+        eff.df2_ctx_mpp = eff_bool(d.df2_ctx_mpp, "STRATA_METAL_DF2_CTX_MPP");
+    }
+    return format_metal_tier_precision_flags(eff);
 }
 
 bool metal_batch_df2_enabled() noexcept {
@@ -481,7 +521,7 @@ bool metal_batch_df2_enabled() noexcept {
     return metal_tier_defaults_now().batch_df2;
 }
 
-void log_metal_hw_topo() {
+void log_metal_hw_topo(bool metal_optimize) {
     const MetalHwTopo& t = hw_topo();
     gpu::DeviceProp prop{};
     const bool ok = (gpu::get_device_properties(&prop, 0) == gpu::kSuccess);
@@ -497,15 +537,16 @@ void log_metal_hw_topo() {
     const bool fm3 = metal_force_m3_enabled();
     const char* profile = metal_tier_profile_name(t, at);
     std::fprintf(stderr,
-                 "strata-poly: Metal topology: %s (%s, %d GPU cores%s, %d mGPUs, gen=%d, var=%c, RAM=%.1f GiB, autotune=%s, profile=%s%s)\n",
+                 "strata-poly: Metal topology: %s (%s, %d GPU cores%s, %d mGPUs, gen=%d, var=%c, RAM=%.1f GiB, autotune=%s, profile=%s%s%s)\n",
                  name, arch, t.gpu_cores, src_note, t.num_mgpus, t.gpu_gen, var_ch,
                  double(t.host_ram_bytes) / double(uint64_t(1) << 30),
                  at ? "on" : "off",
                  profile,
+                 metal_optimize ? "" : ", optimize=off",
                  fm3 ? ", force_m3=on" : "");
-    if (at && std::strcmp(profile, "off") != 0 && std::strcmp(profile, "baseline") != 0) {
+    if (at && metal_optimize && std::strcmp(profile, "off") != 0 && std::strcmp(profile, "baseline") != 0) {
         const MetalTierDefaults d = metal_tier_defaults(t, at);
-        const std::string prec = format_metal_tier_precision_flags(d);
+        const std::string prec = format_effective_metal_precision_flags(d, metal_optimize, fm3);
         std::fprintf(stderr,
                      "strata-poly: Metal autotune (%s): precision=[%s] (STRATA_METAL_AUTOTUNE=0 to roll back)\n",
                      profile, prec.empty() ? "none" : prec.c_str());

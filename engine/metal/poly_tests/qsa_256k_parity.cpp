@@ -166,8 +166,10 @@ int test_policy_and_zero_alloc(g::Stream s, bool is_a10) {
         make_topo(false, 16, 10, 0),   // unknown RAM
     };
     const md::MetalHwTopo a10_tiers[] = {
-        make_topo(true, 17, 10, 16),
-        make_topo(true, 17, 40, 64),
+        make_topo(true, 17, 10, 16),   // unmeasured Apple10 Base (<16c, <64 GiB)
+        make_topo(true, 17, 20, 64),   // verified Apple10 Pro (apple10-64g+)
+        make_topo(true, 17, 40, 64),   // unmeasured Apple10 Max (40c)
+        make_topo(true, 17, 64, 256),  // verified Apple10 Ultra (apple10-ultra-96g+)
     };
 
     // apple10_mode: 0 = OFF on all Apple10, 1 = ON on all Apple10 when m5_decode=1,

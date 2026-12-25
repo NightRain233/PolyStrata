@@ -298,14 +298,21 @@ MetalTierDefaults metal_tier_defaults_now() noexcept;
 const char* metal_tier_profile_name(const MetalHwTopo& topo, bool autotune) noexcept;
 
 /// Comma-separated list of precision/quantization-affecting tier defaults enabled in `d`
-/// (empty string when none are enabled). Pure/deterministic helper for startup logging and tests.
+/// (empty string when none are enabled). Pure/deterministic helper for unit tests.
 std::string format_metal_tier_precision_flags(const MetalTierDefaults& d);
+
+/// Effective precision/quantization-affecting tier defaults after applying `metal_optimize`,
+/// `force_m3` (STRATA_METAL_FORCE_M3=1 disables Metal 4 / Apple10 MPP paths), and explicit
+/// per-flag environment overrides.
+std::string format_effective_metal_precision_flags(const MetalTierDefaults& d,
+                                                   bool metal_optimize = true,
+                                                   bool force_m3 = false);
 
 /// Unified Metal STRATA_POLY_BATCH_DF2 resolver: explicit env > metal_tier_defaults_now().batch_df2.
 bool metal_batch_df2_enabled() noexcept;
 
-/// Print one concise startup topology summary line to stderr.
-void log_metal_hw_topo();
+/// Print one concise startup topology summary line (and active autotune precision flags) to stderr.
+void log_metal_hw_topo(bool metal_optimize = true);
 
 // ---- Pure closed-form occupancy scaling equations (parameterized by physical GPU core count) ----
 
