@@ -3726,10 +3726,28 @@ int main() {
                 require(!eng.test_in_step_bell_on(2, /*defer_rank=*/-1),
                         "autotune=0 must roll back m4_16g step_bell default");
 
+                md::MetalHwTopo m3_pro_14c_24g{};
+                m3_pro_14c_24g.is_apple10 = false;
+                m3_pro_14c_24g.gpu_gen = 15;
+                m3_pro_14c_24g.gpu_cores = 14;
+                m3_pro_14c_24g.host_ram_bytes = 24 * kGiB;
+
                 md::set_hw_topo_override_for_test(&m3_24g);
                 md::set_metal_autotune_override_for_test(1);
+                require(eng.test_in_step_bell_on(2, /*defer_rank=*/-1),
+                        "m3_24g tier default step_bell must enable non-deferred in_step_ bell_on(2) for < 12 workers");
+                setenv("STRATA_METAL_STEP_BELL", "0", 1);
                 require(!eng.test_in_step_bell_on(2, /*defer_rank=*/-1),
-                        "m3_24g must keep step_bell OFF when STRATA_METAL_STEP_BELL is unset");
+                        "STRATA_METAL_STEP_BELL=0 must roll back m3_24g step_bell default");
+                unsetenv("STRATA_METAL_STEP_BELL");
+                md::set_metal_autotune_override_for_test(0);
+                require(!eng.test_in_step_bell_on(2, /*defer_rank=*/-1),
+                        "autotune=0 must roll back m3_24g step_bell default");
+
+                md::set_hw_topo_override_for_test(&m3_pro_14c_24g);
+                md::set_metal_autotune_override_for_test(1);
+                require(!eng.test_in_step_bell_on(2, /*defer_rank=*/-1),
+                        "unmeasured m3_pro_14c_24g must keep step_bell OFF when STRATA_METAL_STEP_BELL is unset");
 
                 md::set_hw_topo_override_for_test(nullptr);
                 md::set_metal_autotune_override_for_test(-1);

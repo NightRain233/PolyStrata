@@ -299,13 +299,19 @@ bool bco_no_split_mark_enabled() {
 }
 
 bool bco_warm_resume_enabled() {
+#if defined(STRATA_GPU_METAL)
+    const int env = strata::poly::metal_detail::parse_optional_bool_env("STRATA_POLY_BCO_WARM_RESUME");
+    return strata::poly::metal_detail::resolve_metal_bool_override(
+        env, strata::poly::metal_detail::metal_tier_defaults_now().bco_warm_resume);
+#else
     const char* raw = std::getenv("STRATA_POLY_BCO_WARM_RESUME");
     if (raw && *raw) return strata::poly::cuda_detail::parse_optional_bool_str(raw) == 1;
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
     return strata::poly::cuda_detail::active_cuda_tier_defaults().bco_warm_resume;
 #else
     return false;
+#endif
 #endif
 }
 
