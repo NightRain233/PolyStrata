@@ -22838,14 +22838,14 @@
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 5143,
+     "line": 761,
      "backend": "metal",
      "fn": "getenv"
     }
    ],
-   "parse": "int",
-   "default_state": "off",
-   "code_default": "0",
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
@@ -22857,9 +22857,9 @@
    "since": null,
    "last_commit": "",
    "last_date": "",
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "poly/metal",
-   "note": "Opt-in total row budget cap (1..64; 0/unset = disabled) for Metal multi-slot batched DFlash2 step_multi() verification. Dynamically clamps per-slot draft depth k_batch = min(k_want, floor(min(step_multi_max_rows(), max_rows)/active_slots) - 1, block_cap, kMaxDrafts).",
+   "note": "Total row budget cap (1..64; 0 = uncapped) for Metal multi-slot batched DFlash2 step_multi() verification. Dynamically clamps per-slot draft depth k_batch = min(k_want, floor(min(step_multi_max_rows(), max_rows)/active_slots) - 1, block_cap, kMaxDrafts). Default 6 on verified Apple9 M4 <= 24 GiB (apple9-m4-16g) under STRATA_METAL_AUTOTUNE (bypassed when STRATA_METAL_BATCH_DF2_K is set explicitly and this var is unset); 0 (uncapped) on other Metal tiers (including apple9-m3-24g and apple10-64g+) and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -46659,13 +46659,13 @@
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 5146,
+     "line": 5449,
      "backend": "metal",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -46680,7 +46680,7 @@
    "last_date": "",
    "status": "opt-in",
    "owner": "poly/metal",
-   "note": "Default OFF (0); set =1 to apply per-slot cumulative-probability confidence-cut pruning (using Engine::effective_dflash2_conf_cut()) to Metal multi-slot batched DFlash2 drafts before grammar pruning and step_multi() verification.",
+   "note": "Default OFF (0); set =1 to apply per-slot cumulative-probability confidence-cut pruning (using Engine::effective_dflash2_conf_cut(), falling back to Engine::auto_dflash2_conf_cut() when solo conf-cut is unset or 0) to Metal multi-slot batched DFlash2 drafts before grammar pruning and step_multi() verification.",
    "retire_after": "",
    "retired_in": ""
   },

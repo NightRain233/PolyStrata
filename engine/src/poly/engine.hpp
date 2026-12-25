@@ -981,6 +981,8 @@ public:
     virtual bool solo_df2_chain_tuned() const { return false; }
     /// Default dcut minimum marginal slope (fraction of one_ per extra token) when STRATA_POLY_DCUT_MIN_SLOPE is unset.
     double default_dcut_min_slope() const noexcept;
+    /// Hardware-tier auto DFlash2 cumulative confidence cutoff (same value used by `--dflash2-conf-cut auto`).
+    float auto_dflash2_conf_cut() const noexcept;
     /// Effective DFlash2 cumulative confidence cutoff (0 = off, (0, 1] = threshold).
     /// Explicit CLI (--dflash2-conf-cut) wins over STRATA_POLY_DF2_CONF_CUT; default off.
     float effective_dflash2_conf_cut() const noexcept;
