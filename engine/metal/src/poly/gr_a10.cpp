@@ -44,7 +44,6 @@ std::atomic<int> g_override_gr_a10{-1};
 std::atomic<int> g_override_gr_a10_v3{-1};
 std::atomic<int> g_override_gr_a10_v3_norm{-1};
 std::atomic<int> g_override_gr_a10_v5{-1};
-std::atomic<int> g_override_gr_a10_v5_sk{-1};
 std::atomic<int> g_override_gr_a10_pad_arrive{-1};
 std::atomic<int> g_override_gr_a10_v5_gz2{-1};
 std::atomic<int> g_override_gr_a10_down_inj_simt_k8{-1};
@@ -91,20 +90,6 @@ bool gr_a10_v5_flag_on() noexcept {
     static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_GR_A10_V5");
     if (env >= 0) return env != 0;
     return metal_detail::metal_tier_defaults_now().gr_a10_v5;
-}
-
-int gr_a10_v5_sk_pref() noexcept {
-    const int ov = g_override_gr_a10_v5_sk.load(std::memory_order_relaxed);
-    if (ov == 4 || ov == 8) return ov;
-    static const int env_sk = [] {
-        int sk = 8;
-        if (const char* raw = std::getenv("STRATA_METAL_GR_A10_V5_SK")) {
-            const int v = std::atoi(raw);
-            if (v == 4 || v == 8) sk = v;
-        }
-        return sk;
-    }();
-    return env_sk;
 }
 
 bool gr_a10_pad_arrive_flag_on_impl() noexcept {
@@ -749,9 +734,9 @@ int select_down_sk(int hc_dim) noexcept {
     return 1;
 }
 
-int select_down_v5_sk(int hc_dim, int sk_pref) noexcept {
+int select_down_v5_sk(int hc_dim) noexcept {
     const int nsb = hc_dim / 256;
-    if (sk_pref == 8 && nsb >= 8) return 8;
+    if (nsb >= 8) return 8;
     if (nsb >= 4) return 4;
     return 1;
 }
@@ -1428,14 +1413,6 @@ void metal_gr_a10_set_v5_override(int v) noexcept {
     g_override_gr_a10_v5.store(v, std::memory_order_relaxed);
 }
 
-int metal_gr_a10_v5_sk() noexcept {
-    return gr_a10_v5_sk_pref();
-}
-
-void metal_gr_a10_set_v5_sk_override(int v) noexcept {
-    g_override_gr_a10_v5_sk.store(v, std::memory_order_relaxed);
-}
-
 bool metal_gr_a10_pad_arrive_enabled() noexcept {
     return metal_gr_a10_enabled() && gr_a10_pad_arrive_flag_on_impl();
 }
@@ -1559,7 +1536,7 @@ void warm_gr_a10_pipelines() {
     if (gr_a10_v5_flag_on() || gr_a10_down_inj_simt_k8_flag_on_impl() ||
         gr_a10_widem_flag_on_impl() ||
         gr_a10_bf16_up_flag_on_impl() ||
-        metal_planar_pack_enabled() || metal_planar_pack_registry_active()) {
+        metal_planar_pack_registry_active()) {
         (void) gr_a10_v5_ready();
     }
     if (gr_a10_sk_fuse_flag_on_impl()) {
@@ -1740,7 +1717,7 @@ bool metal_gr_a10_read(int w_down_type, const void* w_down,
 
     const int n_out = need_inj ? (hc_lr + hc) : hc_lr;
     const int n_tiles = use_v5 ? (hc_lr / 16) : ((n_out + 15) / 16);
-    const int sk = use_v5 ? select_down_v5_sk(hc_dim, gr_a10_v5_sk_pref()) : select_down_sk(hc_dim);
+    const int sk = use_v5 ? select_down_v5_sk(hc_dim) : select_down_sk(hc_dim);
     if (n_tiles < 1 || n_tiles > kMaxDownNTiles || sk < 1 || sk > kMaxDownSK) {
         return false;
     }

@@ -23,31 +23,19 @@ constexpr const char* kLibNameV3 = "poly_router_a10_v3";
 constexpr int kMaxRouterTiles = 32;  // Up to 512 experts (32 * 16)
 constexpr int kMaxRouterMTiles = 2;  // Up to 32 rows (2 * 16)
 constexpr int kMaxRouterSk = 4;
-constexpr size_t kTileArriveStrideU32 = 32ULL;  // 128 B cache-line stride per tile (zero false sharing in v2)
+constexpr size_t kTileArriveStrideU32 = 32ULL;  // 128 B cache-line alignment per tile (4 KiB / 16-row tile)
 constexpr size_t kPartSkTileBytes = size_t(kMaxRouterTiles) * size_t(kMaxRouterSk) * 256ULL * 4ULL; // 128 KiB / 16-row tile
 constexpr size_t kTileArriveTileBytes = size_t(kMaxRouterTiles) * kTileArriveStrideU32 * 4ULL;      // 4 KiB / 16-row tile
 
 std::atomic<int> g_override_router_a10{-1};
-std::atomic<int> g_override_bitmap_sort{-1};
 std::atomic<int> g_override_route_desc_v3{-1};
-std::atomic<int> g_override_router_v2{-1};
 std::atomic<int> g_override_router_v3{-1};
-std::atomic<int> g_override_router_sk{-1};
 
 bool router_a10_flag_on() noexcept {
     const int ov = g_override_router_a10.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
     static const bool env_on = [] {
         return metal_detail::parse_optional_bool_env("STRATA_METAL_ROUTER_A10") != 0;
-    }();
-    return env_on;
-}
-
-bool router_a10_bitmap_sort_flag_on() noexcept {
-    const int ov = g_override_bitmap_sort.load(std::memory_order_relaxed);
-    if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
-        return metal_detail::parse_optional_bool_env("STRATA_METAL_ROUTER_A10_BITMAP_SORT") != 0;
     }();
     return env_on;
 }
@@ -60,40 +48,12 @@ bool router_a10_route_desc_v3_flag_on() noexcept {
     return metal_detail::metal_tier_defaults_now().route_desc_v3;
 }
 
-bool router_a10_v2_flag_on() noexcept {
-    const int ov = g_override_router_v2.load(std::memory_order_relaxed);
-    if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
-        return metal_detail::parse_optional_bool_env("STRATA_METAL_ROUTER_A10_V2") == 1;
-    }();
-    return env_on;
-}
-
 bool router_a10_v3_flag_on() noexcept {
     const int ov = g_override_router_v3.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
     static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_ROUTER_A10_V3");
     if (env >= 0) return env != 0;
     return metal_detail::metal_tier_defaults_now().router_a10_v3;
-}
-
-int parse_router_a10_sk_val(long v) noexcept {
-    if (v == 1 || v == 2 || v == 4) return int(v);
-    return 0;
-}
-
-int router_a10_sk_flag_val() noexcept {
-    const int ov = g_override_router_sk.load(std::memory_order_relaxed);
-    if (ov >= 0) return parse_router_a10_sk_val(long(ov));
-    static const int env_sk = [] {
-        const char* raw = std::getenv("STRATA_METAL_ROUTER_A10_SK");
-        if (!raw || !*raw) return 0;
-        char* end = nullptr;
-        const long v = std::strtol(raw, &end, 10);
-        if (end == raw || (end && *end != '\0')) return 0;
-        return parse_router_a10_sk_val(v);
-    }();
-    return env_sk;
 }
 
 struct RouterA10Args {
@@ -587,13 +547,6 @@ bool router_a10_read_tile_arrive(uint32_t* out, size_t count, size_t stride_u32)
     return true;
 }
 
-bool router_a10_route_group_desc_raw(const float* logits, int experts, int used, int rows,
-                                     float in_scale, float w_scale,
-                                     int32_t* d_ids, float* d_wts, void* group_buf, void* stream) {
-    return dispatch_route_group_desc("poly_a10_route_group_desc", logits, experts, used, rows,
-                                     in_scale, w_scale, d_ids, d_wts, group_buf, stream);
-}
-
 bool router_a10_route_group_desc_v2_raw(const float* logits, int experts, int used, int rows,
                                         float in_scale, float w_scale,
                                         int32_t* d_ids, float* d_wts, void* group_buf, void* stream) {
@@ -699,116 +652,6 @@ bool router_a10_shgate_sk_raw(const void* w_gate, bool gate_is_bf16, const float
     dispatch(kLibName, router_a10_source(), kname, a, stream,
              {uint32_t(n_tiles + (has_sh ? 1 : 0)), uint32_t(sk), m_tiles}, 128u,
              {ptrs, nres, true, nullptr, modes, sizes});
-    return true;
-}
-
-bool router_a10_shgate_v2_sk_raw(const void* w_gate, bool gate_is_bf16, const float* w_sh_gate,
-                                 const void* x_h, const float* xn, float* rl_out, float* sg_out,
-                                 int n_embd, int n_expert, int rows, int sk, void* stream) {
-    if (!metal_router_a10_enabled()) return false;
-    if (!w_gate || !x_h || !rl_out) return false;
-    if ((w_sh_gate != nullptr) != (sg_out != nullptr)) return false;
-    if (rows < 1 || rows > metal_a10_max_decode_rows()) return false;
-    if (n_expert < 1 || n_expert > kMaxRouterTiles * 16) return false;
-    if (sk != 1 && sk != 2 && sk != 4) return false;
-    if (n_embd < 128 * sk || (n_embd % (128 * sk)) != 0) return false;
-
-    const int n_tiles = (n_expert + 15) / 16;
-    const bool tm32 = (rows > 16);
-    const uint32_t m_tiles = tm32 ? 2u : 1u;
-    if (n_tiles > kMaxRouterTiles) return false;
-    const bool has_sh = (w_sh_gate != nullptr && sg_out != nullptr);
-    const bool use_sk = (sk > 1);
-    const int k_sg = (!use_sk && (n_embd % 256) == 0) ? 8 : 4;
-
-    void* part_sk = nullptr;
-    void* tile_arrive = nullptr;
-    if (use_sk) {
-        auto& sc = router_a10_scratch();
-        RouterScratchSnap snap{};
-        if (!sc.ensure(m_tiles, stream, &snap) || !snap.part_sk || !snap.tile_arrive) return false;
-        part_sk = snap.part_sk;
-        tile_arrive = snap.tile_arrive;
-    }
-
-    RouterA10Args a{};
-    a.w_gate = w_gate;
-    a.w_sh_gate = has_sh ? w_sh_gate : nullptr;
-    a.x_h = x_h;
-    a.xn = has_sh ? xn : nullptr;
-    a.rl_out = rl_out;
-    a.sg_out = has_sh ? sg_out : nullptr;
-    a.part_sk = part_sk;
-    a.tile_arrive = tile_arrive;
-    a.n_embd = n_embd;
-    a.n_expert = n_expert;
-    a.rows = rows;
-    a.sk = sk;
-
-    const void* ptrs[8]{};
-    gpu::metal::Access modes[8]{};
-    size_t sizes[8]{};
-    size_t nres = 0;
-
-    const size_t wg_b = (gate_is_bf16 ? 2ULL : 4ULL) * size_t(n_expert) * size_t(n_embd);
-    const size_t xh_b = 2ULL * size_t(rows) * size_t(n_embd);
-    const size_t rl_b = 4ULL * size_t(rows) * size_t(n_expert);
-    ptrs[nres] = w_gate; modes[nres] = gpu::metal::Access::R; sizes[nres++] = wg_b;
-    ptrs[nres] = x_h;    modes[nres] = gpu::metal::Access::R; sizes[nres++] = xh_b;
-    ptrs[nres] = rl_out; modes[nres] = gpu::metal::Access::W; sizes[nres++] = rl_b;
-
-    uint64_t prof_bytes = uint64_t(wg_b + xh_b + rl_b);
-    if (has_sh) {
-        const size_t wsh_b = 4ULL * size_t(n_embd);
-        const size_t sg_b = 4ULL * size_t(rows);
-        ptrs[nres] = w_sh_gate; modes[nres] = gpu::metal::Access::R; sizes[nres++] = wsh_b;
-        ptrs[nres] = sg_out;    modes[nres] = gpu::metal::Access::W; sizes[nres++] = sg_b;
-        prof_bytes += uint64_t(wsh_b + sg_b);
-        if (xn != nullptr) {
-            const size_t xn_b = 4ULL * size_t(rows) * size_t(n_embd);
-            ptrs[nres] = xn; modes[nres] = gpu::metal::Access::R; sizes[nres++] = xn_b;
-            prof_bytes += uint64_t(xn_b);
-        }
-    }
-    if (use_sk) {
-        const size_t part_b = size_t(m_tiles) * size_t(n_tiles) * size_t(sk) * 256ULL * 4ULL;
-        const size_t arrive_b = size_t(n_tiles) * kTileArriveStrideU32 * 4ULL;
-        ptrs[nres] = part_sk;     modes[nres] = gpu::metal::Access::RW; sizes[nres++] = part_b;
-        ptrs[nres] = tile_arrive; modes[nres] = gpu::metal::Access::RW; sizes[nres++] = arrive_b;
-    }
-
-    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
-        strata::poly::metal_prof_hint(
-            gpu::metal::ProfCat::GemvDecode,
-            prof_bytes,
-            2ULL * uint64_t(rows) * uint64_t(n_expert + (has_sh ? 1 : 0)) * uint64_t(n_embd));
-    }
-
-    const char* kname = nullptr;
-    if (use_sk) {
-        if (gate_is_bf16) {
-            kname = tm32 ? "poly_a10_router_shgate_v2_bf16_k4_r32_sk" : "poly_a10_router_shgate_v2_bf16_k4_r16_sk";
-        } else {
-            kname = tm32 ? "poly_a10_router_shgate_v2_f32_k4_r32_sk" : "poly_a10_router_shgate_v2_f32_k4_r16_sk";
-        }
-    } else if (k_sg == 8) {
-        if (gate_is_bf16) {
-            kname = tm32 ? "poly_a10_router_shgate_v2_bf16_k8_r32" : "poly_a10_router_shgate_v2_bf16_k8_r16";
-        } else {
-            kname = tm32 ? "poly_a10_router_shgate_v2_f32_k8_r32" : "poly_a10_router_shgate_v2_f32_k8_r16";
-        }
-    } else {
-        if (gate_is_bf16) {
-            kname = tm32 ? "poly_a10_router_shgate_v2_bf16_k4_r32" : "poly_a10_router_shgate_v2_bf16_k4_r16";
-        } else {
-            kname = tm32 ? "poly_a10_router_shgate_v2_f32_k4_r32" : "poly_a10_router_shgate_v2_f32_k4_r16";
-        }
-    }
-
-    const uint32_t sh_tgs = has_sh ? (tm32 ? 2u : 1u) : 0u;
-    dispatch(kLibName, router_a10_source(), kname, a, stream,
-             {uint32_t(n_tiles) + sh_tgs, uint32_t(sk), 1u}, uint32_t(k_sg * 32),
-             {ptrs, nres, true, nullptr, modes, sizes}, /*threadgroup_bytes=*/0, /*fast_math=*/true);
     return true;
 }
 
@@ -928,28 +771,12 @@ void metal_router_a10_set_override(int v) noexcept {
     g_override_router_a10.store(v, std::memory_order_relaxed);
 }
 
-bool metal_router_a10_bitmap_sort_enabled() noexcept {
-    return metal_router_a10_enabled() && router_a10_bitmap_sort_flag_on();
-}
-
-void metal_router_a10_set_bitmap_sort_override(int v) noexcept {
-    g_override_bitmap_sort.store(v, std::memory_order_relaxed);
-}
-
 bool metal_router_a10_route_desc_v3_enabled() noexcept {
     return metal_router_a10_enabled() && router_a10_route_desc_v3_flag_on();
 }
 
 void metal_router_a10_route_desc_v3_set_override(int v) noexcept {
     g_override_route_desc_v3.store(v, std::memory_order_relaxed);
-}
-
-bool metal_router_a10_v2_enabled() noexcept {
-    return metal_router_a10_enabled() && router_a10_v2_flag_on();
-}
-
-void metal_router_a10_set_v2_override(int v) noexcept {
-    g_override_router_v2.store(v, std::memory_order_relaxed);
 }
 
 bool metal_router_a10_v3_enabled() noexcept {
@@ -960,26 +787,12 @@ void metal_router_a10_v3_set_override(int v) noexcept {
     g_override_router_v3.store(v, std::memory_order_relaxed);
 }
 
-int metal_router_a10_sk_setting() noexcept {
-    return router_a10_sk_flag_val();
-}
-
-void metal_router_a10_set_sk_override(int v) noexcept {
-    g_override_router_sk.store(v, std::memory_order_relaxed);
-}
-
 void warm_router_a10_pipelines() {
     if (!metal_router_a10_enabled()) return;
     static const bool warmed_route = [] {
         const auto& src = metal_detail::router_a10_source();
         std::string err;
-        static constexpr const char* kRouteKernels[] = {
-            "poly_a10_route_group_desc",
-            "poly_a10_route_group_desc_v2",
-        };
-        for (const char* k : kRouteKernels) {
-            strata::poly::metal_detail::pipeline(kLibName, src.c_str(), k, err);
-        }
+        strata::poly::metal_detail::pipeline(kLibName, src.c_str(), "poly_a10_route_group_desc_v2", err);
         return true;
     }();
     (void) warmed_route;
@@ -1031,47 +844,9 @@ void warm_router_a10_pipelines() {
         return true;
     }();
     (void) warmed_v1;
-    if (metal_router_a10_v2_enabled()) {
-        static const bool warmed_v2 = [] {
-            const auto& src = metal_detail::router_a10_source();
-            std::string err;
-            static constexpr const char* kV2Kernels[] = {
-                "poly_a10_router_shgate_v2_bf16_k8_r16",
-                "poly_a10_router_shgate_v2_f32_k8_r16",
-                "poly_a10_router_shgate_v2_bf16_k8_r32",
-                "poly_a10_router_shgate_v2_f32_k8_r32",
-                "poly_a10_router_shgate_v2_bf16_k4_r16",
-                "poly_a10_router_shgate_v2_f32_k4_r16",
-                "poly_a10_router_shgate_v2_bf16_k4_r32",
-                "poly_a10_router_shgate_v2_f32_k4_r32",
-                "poly_a10_router_shgate_v2_bf16_k4_r16_sk",
-                "poly_a10_router_shgate_v2_f32_k4_r16_sk",
-                "poly_a10_router_shgate_v2_bf16_k4_r32_sk",
-                "poly_a10_router_shgate_v2_f32_k4_r32_sk",
-            };
-            for (const char* k : kV2Kernels) {
-                strata::poly::metal_detail::pipeline(kLibName, src.c_str(), k, err, /*fast_math=*/true);
-            }
-            return true;
-        }();
-        (void) warmed_v2;
-    }
 }
 
 int metal_router_a10_select_sk(int n_embd) noexcept {
-    const int sk_cfg = router_a10_sk_flag_val();
-    if (router_a10_v2_flag_on()) {
-        if (sk_cfg == 0 || sk_cfg == 1) return 1;
-        if (sk_cfg == 2) return (n_embd > 0 && (n_embd % 256) == 0) ? 2 : 1;
-        if (sk_cfg == 4) {
-            if (n_embd > 0 && (n_embd % 512) == 0) return 4;
-            if (n_embd > 0 && (n_embd % 256) == 0) return 2;
-            return 1;
-        }
-        return 1;
-    }
-    if (sk_cfg == 1) return 1;
-    if (sk_cfg == 2) return (n_embd > 0 && (n_embd % 256) == 0) ? 2 : 1;
     if (n_embd > 0 && (n_embd % 512) == 0) return 4;
     if (n_embd > 0 && (n_embd % 256) == 0) return 2;
     return 1;
@@ -1096,10 +871,6 @@ bool metal_router_a10_shgate(const void* w_gate, bool gate_is_bf16, const float*
                                                       rl_out, sg_out, n_embd, n_expert, rows, stream, /*variant=*/0);
     }
     const int sk = metal_router_a10_select_sk(n_embd);
-    if (router_a10_v2_flag_on()) {
-        return metal_detail::router_a10_shgate_v2_sk_raw(w_gate, gate_is_bf16, w_sh_gate, x_h, xn,
-                                                         rl_out, sg_out, n_embd, n_expert, rows, sk, stream);
-    }
     return metal_detail::router_a10_shgate_sk_raw(w_gate, gate_is_bf16, w_sh_gate, x_h, xn,
                                                   rl_out, sg_out, n_embd, n_expert, rows, sk, stream);
 }
@@ -1128,12 +899,8 @@ bool metal_router_a10_route_group_desc(const float* logits, int experts, int use
             return true;
         }
     }
-    if (router_a10_bitmap_sort_flag_on()) {
-        return metal_detail::router_a10_route_group_desc_v2_raw(logits, experts, used, rows, in_scale, w_scale,
-                                                                d_ids, d_wts, group_buf, stream);
-    }
-    return metal_detail::router_a10_route_group_desc_raw(logits, experts, used, rows, in_scale, w_scale,
-                                                         d_ids, d_wts, group_buf, stream);
+    return metal_detail::router_a10_route_group_desc_v2_raw(logits, experts, used, rows, in_scale, w_scale,
+                                                            d_ids, d_wts, group_buf, stream);
 }
 
 }  // namespace strata::poly

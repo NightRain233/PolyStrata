@@ -1,13 +1,13 @@
 // metal/poly_tests/router_a10_parity.cpp - Unit parity, Split-K coherence stress, Metal ICB Graph
 // capture/replay, and A/B micro-benchmark for Apple10 Metal 4 Router + Shared-Gate and Fused Route+Group
-// (router_a10: poly_a10_router_shgate_{bf16,f32} + poly_a10_route_group_desc).
+// (router_a10: poly_a10_router_shgate_{bf16,f32} + poly_a10_route_group_desc_v2 / v3_{r16,r32}).
 //
 // Runs on all Macs:
 //  - On non-Apple10 (e.g. M4): verifies metal_router_a10_enabled() == false, 0 GPU scratch bytes
-//    allocated, live GPU parity for poly_a10_route_group_desc vs route_rows + poly_a10_moe_group_sort_desc,
-//    and compile-checks all 3 router_a10.metal pipelines.
+//    allocated, live GPU parity for poly_a10_route_group_desc_v2 / v3_{r16,r32} vs route_rows +
+//    poly_a10_moe_group_sort_desc, and compile-checks all 5 v1/route + 14 v3 router_a10.metal pipelines.
 //  - On Apple10: runs disabled zero-VRAM gate checks (A10=0 and ROUTER_A10=0), eligibility/SK policy
-//    checks, live GPU parity for poly_a10_route_group_desc, full BF16/F32 parity for
+//    checks, live GPU parity for poly_a10_route_group_desc_v2 / v3_{r16,r32}, full BF16/F32 parity for
 //    poly_a10_router_shgate_{bf16,f32} vs exact FP32 CPU reference and q4_router_plus_shgate across
 //    rows={4,8,12,15,16}, n_expert={64,70,256}, n_embd={384,768,2048,4096}, SK={1,2,4}, 0xFF NaN
 //    poisoning, 1000-iteration back-to-back Split-K coherence stress test + tile_arrive==0 check,
@@ -47,25 +47,9 @@ namespace {
 constexpr const char* kAllPipelines[] = {
     "poly_a10_router_shgate_bf16",
     "poly_a10_router_shgate_f32",
-    "poly_a10_route_group_desc",
     "poly_a10_route_group_desc_v2",
     "poly_a10_route_group_desc_v3_r16",
     "poly_a10_route_group_desc_v3_r32",
-};
-
-constexpr const char* kAllV2Pipelines[] = {
-    "poly_a10_router_shgate_v2_bf16_k8_r16",
-    "poly_a10_router_shgate_v2_f32_k8_r16",
-    "poly_a10_router_shgate_v2_bf16_k8_r32",
-    "poly_a10_router_shgate_v2_f32_k8_r32",
-    "poly_a10_router_shgate_v2_bf16_k4_r16",
-    "poly_a10_router_shgate_v2_f32_k4_r16",
-    "poly_a10_router_shgate_v2_bf16_k4_r32",
-    "poly_a10_router_shgate_v2_f32_k4_r32",
-    "poly_a10_router_shgate_v2_bf16_k4_r16_sk",
-    "poly_a10_router_shgate_v2_f32_k4_r16_sk",
-    "poly_a10_router_shgate_v2_bf16_k4_r32_sk",
-    "poly_a10_router_shgate_v2_f32_k4_r32_sk",
 };
 
 constexpr const char* kAllV3Pipelines[] = {
@@ -126,13 +110,6 @@ int check_compile_all_pipelines() {
             ++bad;
         }
     }
-    for (const char* fn : kAllV2Pipelines) {
-        std::string err;
-        if (!g::metal::pipeline("poly_router_a10", src.c_str(), fn, err, /*fast_math=*/true)) {
-            std::printf("FAIL compile %s (fast_math=true): %s\n", fn, err.c_str());
-            ++bad;
-        }
-    }
     const auto& src_v3 = md::router_a10_v3_source();
     for (const char* fn : kAllV3Pipelines) {
         std::string err;
@@ -142,8 +119,8 @@ int check_compile_all_pipelines() {
         }
     }
     if (bad == 0) {
-        std::printf("PASS compile-check: %zu v1/route (fast_math=false) + %zu v2 (fast_math=true) + %zu v3 (poly_router_a10_v3 fast_math=true) pipelines compiled\n",
-                    std::size(kAllPipelines), std::size(kAllV2Pipelines), std::size(kAllV3Pipelines));
+        std::printf("PASS compile-check: %zu v1/route (fast_math=false) + %zu v3 (poly_router_a10_v3 fast_math=true) pipelines compiled\n",
+                    std::size(kAllPipelines), std::size(kAllV3Pipelines));
     }
     return bad;
 }
@@ -216,9 +193,8 @@ ErrStat eval_l2_err(const std::vector<float>& got, const std::vector<float>& ref
     return r;
 }
 
-// Live GPU parity for BOTH poly_a10_route_group_desc (v1) and poly_a10_route_group_desc_v2 (bitmap v2)
-// vs route_rows + poly_a10_moe_group_sort_desc, AND strict BIT-FOR-BIT match between v2 and v1!
-// Runs on both M4 (non-Apple10) and Apple10.
+// Live GPU parity for poly_a10_route_group_desc_v2 (bitmap sort) vs route_rows +
+// poly_a10_moe_group_sort_desc. Runs on both M4 (non-Apple10) and Apple10.
 int test_route_group_desc_parity(g::Stream s) {
     struct Case {
         std::string name;
@@ -348,7 +324,6 @@ int test_route_group_desc_parity(g::Stream s) {
     int bad = 0;
     float worst_w_rel = 0.0f;
     Buffer d_grp_ref(k::kMmvqIdsGroupBytes);
-    Buffer d_grp_v1(k::kMmvqIdsGroupBytes);
     Buffer d_grp_v2(k::kMmvqIdsGroupBytes);
 
     for (const auto& c : cases) {
@@ -356,18 +331,13 @@ int test_route_group_desc_parity(g::Stream s) {
         Buffer d_logits(c.logits);
         Buffer d_ids_ref(size_t(count) * sizeof(int32_t));
         Buffer d_wts_ref(size_t(count) * sizeof(float));
-        Buffer d_ids_v1(size_t(count) * sizeof(int32_t));
-        Buffer d_wts_v1(size_t(count) * sizeof(float));
         Buffer d_ids_v2(size_t(count) * sizeof(int32_t));
         Buffer d_wts_v2(size_t(count) * sizeof(float));
 
-        // 0xFF poison all outputs before running reference, v1, and v2 kernels.
+        // 0xFF poison all outputs before running reference and v2 kernels.
         ck(g::memset_async(d_ids_ref.ptr, 0xFF, size_t(count) * sizeof(int32_t), s));
         ck(g::memset_async(d_wts_ref.ptr, 0xFF, size_t(count) * sizeof(float), s));
         ck(g::memset_async(d_grp_ref.ptr, 0xFF, k::kMmvqIdsGroupBytes, s));
-        ck(g::memset_async(d_ids_v1.ptr, 0xFF, size_t(count) * sizeof(int32_t), s));
-        ck(g::memset_async(d_wts_v1.ptr, 0xFF, size_t(count) * sizeof(float), s));
-        ck(g::memset_async(d_grp_v1.ptr, 0xFF, k::kMmvqIdsGroupBytes, s));
         ck(g::memset_async(d_ids_v2.ptr, 0xFF, size_t(count) * sizeof(int32_t), s));
         ck(g::memset_async(d_wts_v2.ptr, 0xFF, size_t(count) * sizeof(float), s));
         ck(g::memset_async(d_grp_v2.ptr, 0xFF, k::kMmvqIdsGroupBytes, s));
@@ -377,52 +347,40 @@ int test_route_group_desc_parity(g::Stream s) {
                       d_ids_ref.as<int32_t>(), d_wts_ref.as(), s);
         md::moe_a10_group_sort_desc_raw(d_ids_ref.as<int32_t>(), count, d_grp_ref.ptr, s);
 
-        const bool ok1 = md::router_a10_route_group_desc_raw(
-            d_logits.as(), c.experts, c.used, c.rows, c.in_scale, c.w_scale,
-            d_ids_v1.as<int32_t>(), d_wts_v1.as(), d_grp_v1.ptr, s);
         const bool ok2 = md::router_a10_route_group_desc_v2_raw(
             d_logits.as(), c.experts, c.used, c.rows, c.in_scale, c.w_scale,
             d_ids_v2.as<int32_t>(), d_wts_v2.as(), d_grp_v2.ptr, s);
         ck(g::stream_synchronize(s));
-        if (!ok1 || !ok2) {
-            std::printf("FAIL route_group_desc(%s): launcher failed (ok1=%d ok2=%d)\n",
-                        c.name.c_str(), int(ok1), int(ok2));
+        if (!ok2) {
+            std::printf("FAIL route_group_desc(%s): launcher failed\n", c.name.c_str());
             ++bad;
             continue;
         }
 
         auto ids_ref = d_ids_ref.read<int32_t>(size_t(count));
-        auto ids_v1 = d_ids_v1.read<int32_t>(size_t(count));
         auto ids_v2 = d_ids_v2.read<int32_t>(size_t(count));
         auto wts_ref = d_wts_ref.read<float>(size_t(count));
-        auto wts_v1 = d_wts_v1.read<float>(size_t(count));
         auto wts_v2 = d_wts_v2.read<float>(size_t(count));
-        HostMmvqIdsGroup grp_ref{}, grp_v1{}, grp_v2{};
+        HostMmvqIdsGroup grp_ref{}, grp_v2{};
         ck(g::memcpy_sync(&grp_ref, d_grp_ref.ptr, sizeof(HostMmvqIdsGroup), g::kDeviceToHost));
-        ck(g::memcpy_sync(&grp_v1, d_grp_v1.ptr, sizeof(HostMmvqIdsGroup), g::kDeviceToHost));
         ck(g::memcpy_sync(&grp_v2, d_grp_v2.ptr, sizeof(HostMmvqIdsGroup), g::kDeviceToHost));
 
-        const bool ids_ref_ok = (ids_ref == ids_v1) && (ids_ref == ids_v2);
-        const bool grp_ref_ok = (std::memcmp(&grp_ref, &grp_v1, sizeof(HostMmvqIdsGroup)) == 0);
-        const bool v2_bitexact_ids = (ids_v1 == ids_v2);
-        const bool v2_bitexact_wts = (std::memcmp(wts_v1.data(), wts_v2.data(), size_t(count) * sizeof(float)) == 0);
-        const bool v2_bitexact_grp = (std::memcmp(&grp_v1, &grp_v2, sizeof(HostMmvqIdsGroup)) == 0);
+        const bool ids_ref_ok = (ids_ref == ids_v2);
+        const bool grp_ref_ok = (std::memcmp(&grp_ref, &grp_v2, sizeof(HostMmvqIdsGroup)) == 0);
         const std::string inv_v2 = verify_group_invariants(grp_v2, ids_v2);
         const ErrStat ws = eval_l2_err(wts_v2, wts_ref);
         worst_w_rel = std::max(worst_w_rel, ws.rel_err);
 
-        if (!ids_ref_ok || !grp_ref_ok || !v2_bitexact_ids || !v2_bitexact_wts || !v2_bitexact_grp ||
-            inv_v2 != "OK" || !ws.finite || ws.rel_err >= 1e-5f) {
-            std::printf("FAIL route_group_desc_v2(%s): ref_ids=%d ref_grp=%d bit_ids=%d bit_wts=%d bit_grp=%d inv=%s w_rel=%.3e\n",
+        if (!ids_ref_ok || !grp_ref_ok || inv_v2 != "OK" || !ws.finite || ws.rel_err >= 1e-5f) {
+            std::printf("FAIL route_group_desc_v2(%s): ref_ids=%d ref_grp=%d inv=%s w_rel=%.3e\n",
                         c.name.c_str(), int(ids_ref_ok), int(grp_ref_ok),
-                        int(v2_bitexact_ids), int(v2_bitexact_wts), int(v2_bitexact_grp),
                         inv_v2.c_str(), ws.rel_err);
             ++bad;
         }
     }
 
     if (bad == 0) {
-        std::printf("PASS poly_a10_route_group_desc_v2 BIT-FOR-BIT parity vs v1 & ref "
+        std::printf("PASS poly_a10_route_group_desc_v2 BIT-FOR-BIT parity vs ref "
                     "(%zu cases: rows=1..32, e=16/64/128/256, k=2/4/8, c=32/ties/extreme/NaN/Inf), worst w_rel=%.3e\n",
                     cases.size(), worst_w_rel);
     }
@@ -739,22 +697,19 @@ int test_apple10_policy() {
         }
     };
 
-    // 1) A10=0 disables router_a10 & bitmap_sort with 0 scratch bytes.
+    // 1) A10=0 disables router_a10 with 0 scratch bytes.
     p::metal_dense_a10_set_override(0);
     p::metal_router_a10_set_override(-1);
-    p::metal_router_a10_set_bitmap_sort_override(-1);
     expect(!p::metal_router_a10_enabled(), "dense_a10 override(0) must disable router_a10");
-    expect(!p::metal_router_a10_bitmap_sort_enabled(), "dense_a10 override(0) must disable bitmap_sort");
     expect(!p::metal_router_a10_fits(30, 2048, 256, 8), "fits must be false when dense_a10 disabled");
     p::warm_router_a10_pipelines();
     expect(md::router_a10_scratch_allocated_bytes() == 0, "A10=0 warm_router_a10_pipelines must allocate 0 bytes");
 
-    // 2) A10=1, ROUTER_A10=0 disables ONLY router_a10 (& bitmap_sort) with 0 scratch bytes.
+    // 2) A10=1, ROUTER_A10=0 disables ONLY router_a10 with 0 scratch bytes.
     p::metal_dense_a10_set_override(1);
     p::metal_router_a10_set_override(0);
     expect(p::metal_dense_a10_enabled(), "dense_a10 override(1) must enable dense_a10");
     expect(!p::metal_router_a10_enabled(), "router_a10 override(0) must disable router_a10");
-    expect(!p::metal_router_a10_bitmap_sort_enabled(), "router_a10 override(0) must disable bitmap_sort");
     expect(!p::metal_router_a10_fits(30, 2048, 256, 8), "fits must be false when router_a10 disabled");
     expect(!p::metal_router_a10_route_group_fits(256, 8, 8, 0, true, false, false),
            "route_group_fits must be false when router_a10 disabled");
@@ -762,29 +717,22 @@ int test_apple10_policy() {
     expect(md::router_a10_scratch_allocated_bytes() == 0,
            "ROUTER_A10=0 warm_router_a10_pipelines must allocate 0 bytes");
 
-    // 3) A10=1, ROUTER_A10=1 enables router_a10; BITMAP_SORT and V3 overrides toggle independently; optimize=false disables all.
+    // 3) A10=1, ROUTER_A10=1 enables router_a10; V3 override toggles independently; optimize=false disables all.
     p::metal_router_a10_set_override(1);
-    p::metal_router_a10_set_bitmap_sort_override(0);
     p::metal_router_a10_v3_set_override(0);
     expect(p::metal_router_a10_enabled(), "override(1) must enable router_a10 on Apple10");
-    expect(!p::metal_router_a10_bitmap_sort_enabled(), "bitmap_sort override(0) must disable bitmap_sort");
     expect(!p::metal_router_a10_v3_enabled(), "v3 override(0) must disable router_a10 v3");
     p::metal_router_a10_v3_set_override(1);
     expect(p::metal_router_a10_v3_enabled(), "v3 override(1) must enable router_a10 v3 on Apple10");
     p::warm_router_a10_pipelines();
     expect(md::router_a10_scratch_allocated_bytes() == 0,
            "v3=1 warm_router_a10_pipelines must allocate 0 scratch bytes");
-    p::metal_router_a10_set_bitmap_sort_override(1);
-    expect(p::metal_router_a10_bitmap_sort_enabled(), "bitmap_sort override(1) must enable bitmap_sort");
     g::metal::set_optimize(false);
     expect(!p::metal_router_a10_enabled(), "optimize=false must disable router_a10");
-    expect(!p::metal_router_a10_bitmap_sort_enabled(), "optimize=false must disable bitmap_sort");
     expect(!p::metal_router_a10_v3_enabled(), "optimize=false must disable router_a10 v3");
     g::metal::set_optimize(true);
     expect(p::metal_router_a10_enabled(), "optimize=true must re-enable router_a10");
-    expect(p::metal_router_a10_bitmap_sort_enabled(), "optimize=true must re-enable bitmap_sort");
     expect(p::metal_router_a10_v3_enabled(), "optimize=true must re-enable router_a10 v3");
-    p::metal_router_a10_set_bitmap_sort_override(-1);
     p::metal_router_a10_v3_set_override(-1);
     p::metal_router_a10_route_desc_v3_set_override(-1);
     {
@@ -801,31 +749,13 @@ int test_apple10_policy() {
         md::set_metal_autotune_override_for_test(-1);
     }
 
-    // 4) Split-K selection & eligibility boundaries (v1 default & v2 + SK override)
-    p::metal_router_a10_set_v2_override(0);
-    p::metal_router_a10_set_sk_override(0);
-    expect(!p::metal_router_a10_v2_enabled(), "v2 override(0) must disable v2");
-    expect(p::metal_router_a10_sk_setting() == 0, "sk override(0) must return 0");
+    // 4) Split-K selection & eligibility boundaries (v1 auto heuristic)
     expect(p::metal_router_a10_select_sk(2048) == 4, "n_embd=2048 -> SK=4");
     expect(p::metal_router_a10_select_sk(4096) == 4, "n_embd=4096 -> SK=4");
     expect(p::metal_router_a10_select_sk(768) == 2, "n_embd=768 -> SK=2");
     expect(p::metal_router_a10_select_sk(256) == 2, "n_embd=256 -> SK=2");
     expect(p::metal_router_a10_select_sk(384) == 1, "n_embd=384 -> SK=1");
     expect(p::metal_router_a10_select_sk(128) == 1, "n_embd=128 -> SK=1");
-
-    p::metal_router_a10_set_v2_override(1);
-    expect(p::metal_router_a10_v2_enabled(), "v2 override(1) must enable v2 on Apple10");
-    expect(p::metal_router_a10_select_sk(2048) == 1, "v2 auto SK must select 1");
-    p::metal_router_a10_set_sk_override(2);
-    expect(p::metal_router_a10_sk_setting() == 2, "sk override(2) must return 2");
-    expect(p::metal_router_a10_select_sk(2048) == 2, "v2 SK=2 n_embd=2048 -> SK=2");
-    expect(p::metal_router_a10_select_sk(384) == 1, "v2 SK=2 n_embd=384 -> fallback SK=1");
-    p::metal_router_a10_set_sk_override(4);
-    expect(p::metal_router_a10_select_sk(2048) == 4, "v2 SK=4 n_embd=2048 -> SK=4");
-    p::metal_router_a10_set_sk_override(99);
-    expect(p::metal_router_a10_sk_setting() == 0, "invalid SK override must clamp to 0");
-    p::metal_router_a10_set_v2_override(-1);
-    p::metal_router_a10_set_sk_override(-1);
 
     p::metal_a10_batch_r32_set_override(1);
     expect(p::metal_router_a10_fits(30, 2048, 256, 4), "BF16 2048x256 M=4 must fit");
@@ -885,15 +815,11 @@ int test_apple10_policy() {
     return bad;
 }
 
-struct ScopedRouterV2Sk {
-    ScopedRouterV2Sk(int v2, int sk, int v3 = 0) {
-        p::metal_router_a10_set_v2_override(v2);
-        p::metal_router_a10_set_sk_override(sk);
+struct ScopedRouterV3 {
+    explicit ScopedRouterV3(int v3 = 0) {
         p::metal_router_a10_v3_set_override(v3);
     }
-    ~ScopedRouterV2Sk() {
-        p::metal_router_a10_set_v2_override(-1);
-        p::metal_router_a10_set_sk_override(-1);
+    ~ScopedRouterV3() {
         p::metal_router_a10_v3_set_override(-1);
     }
 };
@@ -1230,7 +1156,7 @@ int test_router_shgate_v3_parity(g::Stream s, bool is_a10) {
 }
 
 int test_apple10_router_shgate_parity(g::Stream s) {
-    ScopedRouterV2Sk v1_guard(0, 0);
+    ScopedRouterV3 v1_guard(0);
     struct Shape {
         int n_embd;
         int n_expert;
@@ -1453,15 +1379,11 @@ int test_apple10_small_n_router_parity(g::Stream s) {
 
     struct PathCfg {
         const char* name;
-        int v2;
-        int sk;
         int v3;
     };
     const PathCfg cfgs[] = {
-        {"v1_auto", 0, 0, 0},
-        {"v2_sk1",  1, 1, 0},
-        {"v2_sk2",  1, 2, 0},
-        {"v3_simt", 0, 0, 1},
+        {"v1_auto", 0},
+        {"v3_simt", 1},
     };
 
     // Verify mode=2 rejects rows=1 while mode=3 accepts rows=1..3 through metal_router_a10_shgate.
@@ -1480,7 +1402,7 @@ int test_apple10_small_n_router_parity(g::Stream s) {
 
     p::metal_a10_small_n_set_override(3);
     for (const auto& cfg : cfgs) {
-        ScopedRouterV2Sk path_guard(cfg.v2, cfg.sk, cfg.v3);
+        ScopedRouterV3 path_guard(cfg.v3);
         for (bool is_bf16 : {true, false}) {
             for (int rows : {1, 2, 3}) {
                 auto x_host = make_unit_rms_x(rows, n_embd, uint32_t(62000 + total_checks));
@@ -1521,7 +1443,7 @@ int test_apple10_small_n_router_parity(g::Stream s) {
     p::metal_a10_small_n_set_override(-1);
 
     if (bad == 0) {
-        std::printf("PASS Apple10 router_a10 small_n parity (M=1..3 across v1/v2/v3, bf16/f32): "
+        std::printf("PASS Apple10 router_a10 small_n parity (M=1..3 across v1/v3, bf16/f32): "
                     "%d cases, worst rl_rel=%.3e sg_rel=%.3e\n",
                     total_checks, worst_rl_rel, worst_sg_rel);
     }
@@ -1529,7 +1451,7 @@ int test_apple10_small_n_router_parity(g::Stream s) {
 }
 
 int test_apple10_splitk_stress_1000(g::Stream s) {
-    ScopedRouterV2Sk v1_guard(0, 0);
+    ScopedRouterV3 v1_guard(0);
     constexpr int kNi = 2048, kNExp = 256, kSlots = 4, kIters = 1000;
     std::mt19937 rng(77701u);
     std::normal_distribution<float> wdist(0.0f, 0.25f);
@@ -1618,7 +1540,7 @@ int test_apple10_splitk_stress_1000(g::Stream s) {
 }
 
 int test_apple10_graph_replay(g::Stream s) {
-    ScopedRouterV2Sk v1_guard(0, 0);
+    ScopedRouterV3 v1_guard(0);
     constexpr int kNi = 2048, kNExp = 256, kNUsed = 8, kRows = 12, kCount = kRows * kNUsed;
     std::mt19937 rng(55501u);
     std::normal_distribution<float> wdist(0.0f, 0.25f);
@@ -1731,466 +1653,6 @@ int test_apple10_graph_replay(g::Stream s) {
     return bad;
 }
 
-int test_apple10_router_shgate_v2_parity(g::Stream s) {
-    ScopedRouterV2Sk v2_guard(1, 0);
-    int bad = 0;
-    int total_checks = 0;
-    float worst_rl_rel = 0.0f;
-    float worst_sg_rel = 0.0f;
-
-    p::warm_router_a10_pipelines();
-
-    struct Shape {
-        int n_embd;
-        int n_expert;
-    };
-    const Shape shapes[] = {
-        {2048, 256},  // primary Qwen4 shape (K_SG=8 when sk=1, K_SG=4 when sk=2)
-        {2048, 70},   // non-multiple-of-16 experts
-        {384, 64},    // n_embd % 256 != 0 -> K_SG=4 sk=1 fallback
-    };
-
-    for (size_t si = 0; si < std::size(shapes); ++si) {
-        const auto& sh = shapes[si];
-        std::mt19937 rng(61000u + uint32_t(si * 97));
-        std::normal_distribution<float> wdist(0.0f, 0.25f);
-
-        std::vector<float> w_f32(size_t(sh.n_expert) * size_t(sh.n_embd));
-        std::vector<uint16_t> w_bf16(w_f32.size());
-        std::vector<float> w_bf16_as_f32(w_f32.size());
-        for (size_t i = 0; i < w_f32.size(); ++i) {
-            w_f32[i] = wdist(rng);
-            w_bf16[i] = f32_to_bf16_rne(w_f32[i]);
-            w_bf16_as_f32[i] = bf16_to_f32(w_bf16[i]);
-        }
-        std::vector<float> w_sh(static_cast<size_t>(sh.n_embd));
-        for (float& v : w_sh) v = wdist(rng);
-
-        Buffer d_w_f32(w_f32);
-        Buffer d_w_bf16(w_bf16.size() * sizeof(uint16_t));
-        d_w_bf16.put(w_bf16.data(), w_bf16.size() * sizeof(uint16_t));
-        Buffer d_w_sh(w_sh);
-
-        for (bool is_bf16 : {true, false}) {
-            for (int rows : {4, 8, 12, 16, 17, 24, 31, 32}) {
-                if (rows > p::metal_a10_max_decode_rows()) continue;
-                if (si > 0 && rows != 8 && rows != 17 && rows != 24 && rows != 32) continue;
-
-                auto x_host = make_unit_rms_x(rows, sh.n_embd, uint32_t(62000 + total_checks));
-                std::vector<float> rl_ref, sg_ref;
-                ref_router_shgate_f32(is_bf16 ? w_bf16_as_f32 : w_f32, w_sh, x_host,
-                                      sh.n_embd, sh.n_expert, rows, rl_ref, sg_ref);
-
-                Buffer d_x(x_host);
-                Buffer d_rl1(size_t(rows) * size_t(sh.n_expert) * sizeof(float));
-                Buffer d_sg1(size_t(rows) * sizeof(float));
-                Buffer d_rl2(size_t(rows) * size_t(sh.n_expert) * sizeof(float));
-                Buffer d_sg2(size_t(rows) * sizeof(float));
-                Buffer d_rl4(size_t(rows) * size_t(sh.n_expert) * sizeof(float));
-                Buffer d_sg4(size_t(rows) * sizeof(float));
-                Buffer d_rl_v1(size_t(rows) * size_t(sh.n_expert) * sizeof(float));
-                Buffer d_sg_v1(size_t(rows) * sizeof(float));
-
-                void* xh = p::metal_dense_a10_to_half(d_x.as(), sh.n_embd, rows, s, false);
-                const void* wg_ptr = is_bf16 ? d_w_bf16.ptr : d_w_f32.ptr;
-
-                // v1 reference
-                ck(g::memset_async(d_rl_v1.ptr, 0xFF, size_t(rows) * size_t(sh.n_expert) * sizeof(float), s));
-                ck(g::memset_async(d_sg_v1.ptr, 0xFF, size_t(rows) * sizeof(float), s));
-                const bool ok_v1 = xh && md::router_a10_shgate_sk_raw(
-                    wg_ptr, is_bf16, d_w_sh.as(), xh, d_x.as(), d_rl_v1.as(), d_sg_v1.as(),
-                    sh.n_embd, sh.n_expert, rows, 1, s);
-
-                // v2 sk=1 (primary K_SG=8, or K_SG=4 for n_embd=384)
-                ck(g::memset_async(d_rl1.ptr, 0xFF, size_t(rows) * size_t(sh.n_expert) * sizeof(float), s));
-                ck(g::memset_async(d_sg1.ptr, 0xFF, size_t(rows) * sizeof(float), s));
-                p::metal_router_a10_set_sk_override(1);
-                const bool ok1 = xh && p::metal_router_a10_shgate(
-                    wg_ptr, is_bf16, d_w_sh.as(), xh, d_x.as(), d_rl1.as(), d_sg1.as(),
-                    sh.n_embd, sh.n_expert, rows, s);
-
-                // v2 sk=2 (128B-padded Split-K A/B) when n_embd % 256 == 0
-                const bool run_sk2 = (sh.n_embd % 256) == 0;
-                bool ok2 = true;
-                if (run_sk2) {
-                    ck(g::memset_async(d_rl2.ptr, 0xFF, size_t(rows) * size_t(sh.n_expert) * sizeof(float), s));
-                    ck(g::memset_async(d_sg2.ptr, 0xFF, size_t(rows) * sizeof(float), s));
-                    p::metal_router_a10_set_sk_override(2);
-                    ok2 = xh && p::metal_router_a10_shgate(
-                        wg_ptr, is_bf16, d_w_sh.as(), xh, d_x.as(), d_rl2.as(), d_sg2.as(),
-                        sh.n_embd, sh.n_expert, rows, s);
-                }
-
-                // v2 sk=4 (128B-padded Split-K) when n_embd % 512 == 0
-                const bool run_sk4 = (sh.n_embd % 512) == 0;
-                bool ok4 = true;
-                if (run_sk4) {
-                    ck(g::memset_async(d_rl4.ptr, 0xFF, size_t(rows) * size_t(sh.n_expert) * sizeof(float), s));
-                    ck(g::memset_async(d_sg4.ptr, 0xFF, size_t(rows) * sizeof(float), s));
-                    p::metal_router_a10_set_sk_override(4);
-                    ok4 = xh && p::metal_router_a10_shgate(
-                        wg_ptr, is_bf16, d_w_sh.as(), xh, d_x.as(), d_rl4.as(), d_sg4.as(),
-                        sh.n_embd, sh.n_expert, rows, s);
-                }
-                ck(g::stream_synchronize(s));
-                ++total_checks;
-
-                if (!ok_v1 || !ok1 || !ok2 || !ok4) {
-                    std::printf("FAIL router_shgate_v2(%s %dx%d M=%d): launch failed (v1=%d sk1=%d sk2=%d sk4=%d)\n",
-                                is_bf16 ? "bf16" : "f32", sh.n_embd, sh.n_expert, rows,
-                                int(ok_v1), int(ok1), int(ok2), int(ok4));
-                    ++bad;
-                    continue;
-                }
-
-                const auto rl1 = d_rl1.read(size_t(rows) * size_t(sh.n_expert));
-                const auto sg1 = d_sg1.read(size_t(rows));
-                const auto sg_v1 = d_sg_v1.read(size_t(rows));
-                const auto st_rl1 = eval_l2_err(rl1, rl_ref);
-                const auto st_sg1 = eval_l2_err(sg1, sg_ref);
-                const auto st_sg_v1 = eval_l2_err(sg1, sg_v1);
-                worst_rl_rel = std::max(worst_rl_rel, st_rl1.rel_err);
-                worst_sg_rel = std::max(worst_sg_rel, std::max(st_sg1.rel_err, st_sg_v1.rel_err));
-
-                // For TM32 (rows > 16), verify 0-ULP identical sg_out[0..15] vs 1-TG rows=16 v2.
-                bool tm32_sg_0ulp = true;
-                if (rows > 16) {
-                    Buffer d_rl16(16ULL * size_t(sh.n_expert) * sizeof(float));
-                    Buffer d_sg16(16ULL * sizeof(float));
-                    ck(g::memset_async(d_sg16.ptr, 0xFF, 16ULL * sizeof(float), s));
-                    p::metal_router_a10_set_sk_override(1);
-                    const bool ok16 = xh && p::metal_router_a10_shgate(
-                        wg_ptr, is_bf16, d_w_sh.as(), xh, d_x.as(), d_rl16.as(), d_sg16.as(),
-                        sh.n_embd, sh.n_expert, 16, s);
-                    ck(g::stream_synchronize(s));
-                    const auto sg16 = d_sg16.read(16ULL);
-                    tm32_sg_0ulp = ok16 && (std::memcmp(sg1.data(), sg16.data(), 16ULL * sizeof(float)) == 0);
-                }
-
-                if (!st_rl1.finite || st_rl1.rel_err >= 1e-3f || !st_sg1.finite || st_sg1.rel_err >= 1e-5f ||
-                    !st_sg_v1.finite || st_sg_v1.rel_err >= 1e-5f || !tm32_sg_0ulp) {
-                    std::printf("FAIL router_shgate_v2 sk=1 (%s %dx%d M=%d): rl_rel=%.3e sg_rel=%.3e sg_vs_v1=%.3e tm32_0ulp=%d\n",
-                                is_bf16 ? "bf16" : "f32", sh.n_embd, sh.n_expert, rows,
-                                st_rl1.rel_err, st_sg1.rel_err, st_sg_v1.rel_err, int(tm32_sg_0ulp));
-                    ++bad;
-                }
-
-                if (run_sk2) {
-                    const auto rl2 = d_rl2.read(size_t(rows) * size_t(sh.n_expert));
-                    const auto sg2 = d_sg2.read(size_t(rows));
-                    const auto st_rl2 = eval_l2_err(rl2, rl_ref);
-                    const auto st_sg2 = eval_l2_err(sg2, sg_ref);
-                    const bool sg2_bitexact = (std::memcmp(sg2.data(), sg1.data(), size_t(rows) * sizeof(float)) == 0);
-                    worst_rl_rel = std::max(worst_rl_rel, st_rl2.rel_err);
-                    worst_sg_rel = std::max(worst_sg_rel, st_sg2.rel_err);
-
-                    uint32_t counters[32]{};
-                    const size_t n_tiles = size_t((sh.n_expert + 15) / 16);
-                    bool arrive_ok = md::router_a10_read_tile_arrive(counters, n_tiles, /*stride_u32=*/32);
-                    for (size_t t = 0; arrive_ok && t < n_tiles; ++t) {
-                        if (counters[t] != 0u) arrive_ok = false;
-                    }
-                    if (!st_rl2.finite || st_rl2.rel_err >= 1e-3f || !st_sg2.finite || st_sg2.rel_err >= 1e-5f ||
-                        !sg2_bitexact || !arrive_ok) {
-                        std::printf("FAIL router_shgate_v2 sk=2 (%s %dx%d M=%d): rl_rel=%.3e sg_rel=%.3e sg_0ulp=%d arrive=%d\n",
-                                    is_bf16 ? "bf16" : "f32", sh.n_embd, sh.n_expert, rows,
-                                    st_rl2.rel_err, st_sg2.rel_err, int(sg2_bitexact), int(arrive_ok));
-                        ++bad;
-                    }
-                }
-
-                if (run_sk4) {
-                    const auto rl4 = d_rl4.read(size_t(rows) * size_t(sh.n_expert));
-                    const auto sg4 = d_sg4.read(size_t(rows));
-                    const auto st_rl4 = eval_l2_err(rl4, rl_ref);
-                    const auto st_sg4 = eval_l2_err(sg4, sg_ref);
-                    const bool sg4_bitexact = (std::memcmp(sg4.data(), sg1.data(), size_t(rows) * sizeof(float)) == 0);
-                    worst_rl_rel = std::max(worst_rl_rel, st_rl4.rel_err);
-                    worst_sg_rel = std::max(worst_sg_rel, st_sg4.rel_err);
-
-                    uint32_t counters[32]{};
-                    const size_t n_tiles = size_t((sh.n_expert + 15) / 16);
-                    bool arrive_ok = md::router_a10_read_tile_arrive(counters, n_tiles, /*stride_u32=*/32);
-                    for (size_t t = 0; arrive_ok && t < n_tiles; ++t) {
-                        if (counters[t] != 0u) arrive_ok = false;
-                    }
-                    if (!st_rl4.finite || st_rl4.rel_err >= 1e-3f || !st_sg4.finite || st_sg4.rel_err >= 1e-5f ||
-                        !sg4_bitexact || !arrive_ok) {
-                        std::printf("FAIL router_shgate_v2 sk=4 (%s %dx%d M=%d): rl_rel=%.3e sg_rel=%.3e sg_0ulp=%d arrive=%d\n",
-                                    is_bf16 ? "bf16" : "f32", sh.n_embd, sh.n_expert, rows,
-                                    st_rl4.rel_err, st_sg4.rel_err, int(sg4_bitexact), int(arrive_ok));
-                        ++bad;
-                    }
-                }
-            }
-        }
-    }
-
-    // Nullable w_sh_gate == nullptr (router-only) and xn == nullptr (FP16-only sh_gate) across rows={8,24} & sk={1,2}.
-    {
-        constexpr int kNi = 2048, kNExp = 256;
-        std::mt19937 rng(62901u);
-        std::normal_distribution<float> wdist(0.0f, 0.25f);
-        std::vector<uint16_t> w_bf16(size_t(kNExp) * size_t(kNi));
-        std::vector<float> w_f32(w_bf16.size());
-        std::vector<float> w_sh(static_cast<size_t>(kNi));
-        for (size_t i = 0; i < w_bf16.size(); ++i) {
-            w_bf16[i] = f32_to_bf16_rne(wdist(rng));
-            w_f32[i] = bf16_to_f32(w_bf16[i]);
-        }
-        for (float& v : w_sh) v = wdist(rng);
-        Buffer d_w(w_bf16.size() * sizeof(uint16_t));
-        d_w.put(w_bf16.data(), w_bf16.size() * sizeof(uint16_t));
-        Buffer d_wsh(w_sh);
-
-        for (int rows : {8, 24}) {
-            if (rows > p::metal_a10_max_decode_rows()) continue;
-            auto x_host = make_unit_rms_x(rows, kNi, uint32_t(62950 + rows));
-            std::vector<float> rl_ref, sg_ref;
-            ref_router_shgate_f32(w_f32, w_sh, x_host, kNi, kNExp, rows, rl_ref, sg_ref);
-            Buffer d_x(x_host);
-            Buffer d_rl(size_t(rows) * size_t(kNExp) * sizeof(float));
-            Buffer d_sg(size_t(rows) * sizeof(float));
-            void* xh = p::metal_dense_a10_to_half(d_x.as(), kNi, rows, s, false);
-
-            for (int sk : {1, 2}) {
-                p::metal_router_a10_set_sk_override(sk);
-
-                // Router-only (w_sh_gate == nullptr, sg_out == nullptr)
-                ck(g::memset_async(d_rl.ptr, 0xFF, size_t(rows) * size_t(kNExp) * sizeof(float), s));
-                const bool ok_ro = xh && p::metal_router_a10_shgate(
-                    d_w.ptr, true, nullptr, xh, nullptr, d_rl.as(), nullptr, kNi, kNExp, rows, s);
-                ck(g::stream_synchronize(s));
-                const auto st_ro = eval_l2_err(d_rl.read(rl_ref.size()), rl_ref);
-                if (!ok_ro || !st_ro.finite || st_ro.rel_err >= 1e-3f) {
-                    std::printf("FAIL v2 router-only (M=%d sk=%d): ok=%d rel=%.3e\n", rows, sk, int(ok_ro), st_ro.rel_err);
-                    ++bad;
-                }
-
-                // FP16-only sh_gate (xn == nullptr)
-                ck(g::memset_async(d_rl.ptr, 0xFF, size_t(rows) * size_t(kNExp) * sizeof(float), s));
-                ck(g::memset_async(d_sg.ptr, 0xFF, size_t(rows) * sizeof(float), s));
-                const bool ok_fp16 = xh && p::metal_router_a10_shgate(
-                    d_w.ptr, true, d_wsh.as(), xh, nullptr, d_rl.as(), d_sg.as(), kNi, kNExp, rows, s);
-                ck(g::stream_synchronize(s));
-                const auto st_rl = eval_l2_err(d_rl.read(rl_ref.size()), rl_ref);
-                const auto st_sg = eval_l2_err(d_sg.read(sg_ref.size()), sg_ref);
-                if (!ok_fp16 || !st_rl.finite || st_rl.rel_err >= 1e-3f || !st_sg.finite || st_sg.rel_err >= 2e-3f) {
-                    std::printf("FAIL v2 fp16-only shgate (M=%d sk=%d): ok=%d rl_rel=%.3e sg_rel=%.3e\n",
-                                rows, sk, int(ok_fp16), st_rl.rel_err, st_sg.rel_err);
-                    ++bad;
-                }
-
-                if (sk > 1) {
-                    uint32_t counters[32]{};
-                    if (!md::router_a10_read_tile_arrive(counters, 16, /*stride_u32=*/32)) {
-                        std::printf("FAIL v2 nullable test (M=%d sk=%d): read_tile_arrive failed\n", rows, sk);
-                        ++bad;
-                    } else {
-                        for (int t = 0; t < 16; ++t) {
-                            if (counters[t] != 0u) {
-                                std::printf("FAIL v2 nullable test (M=%d sk=%d): tile_arrive[%d*32]=%u\n",
-                                            rows, sk, t, counters[t]);
-                                ++bad;
-                            }
-                        }
-                    }
-                }
-                ++total_checks;
-            }
-        }
-    }
-
-    // 1000-iter back-to-back v2 sk=2 Split-K coherence stress (0 host syncs, stride-32 tile_arrive == 0).
-    {
-        constexpr int kNi = 2048, kNExp = 256, kSlots = 4, kIters = 1000;
-        std::mt19937 rng(64001u);
-        std::normal_distribution<float> wdist(0.0f, 0.25f);
-        std::vector<uint16_t> w_bf16(size_t(kNExp) * size_t(kNi));
-        for (uint16_t& b : w_bf16) b = f32_to_bf16_rne(wdist(rng));
-        std::vector<float> w_sh(static_cast<size_t>(kNi));
-        for (float& v : w_sh) v = wdist(rng);
-        Buffer d_w(w_bf16.size() * sizeof(uint16_t));
-        d_w.put(w_bf16.data(), w_bf16.size() * sizeof(uint16_t));
-        Buffer d_wsh(w_sh);
-
-        p::metal_router_a10_set_sk_override(2);
-        for (int kRows : {12, 24}) {
-            if (kRows > p::metal_a10_max_decode_rows()) continue;
-            std::vector<std::unique_ptr<Buffer>> d_x(kSlots), d_xh(kSlots), d_rl(kSlots), d_sg(kSlots);
-            std::vector<std::vector<float>> ref_rl(kSlots), ref_sg(kSlots);
-            for (int i = 0; i < kSlots; ++i) {
-                auto xh_host = make_unit_rms_x(kRows, kNi, uint32_t(64100 + kRows * 16 + i));
-                d_x[size_t(i)] = std::make_unique<Buffer>(xh_host);
-                d_xh[size_t(i)] = std::make_unique<Buffer>(size_t(kRows) * size_t(kNi) * sizeof(uint16_t));
-                d_rl[size_t(i)] = std::make_unique<Buffer>(size_t(kRows) * size_t(kNExp) * sizeof(float));
-                d_sg[size_t(i)] = std::make_unique<Buffer>(size_t(kRows) * sizeof(float));
-                md::dense_a10_f32_to_half_raw(d_x[size_t(i)]->as(), d_xh[size_t(i)]->ptr, kRows * kNi, s);
-
-                ck(g::memset_async(d_rl[size_t(i)]->ptr, 0xFF, size_t(kRows) * size_t(kNExp) * sizeof(float), s));
-                ck(g::memset_async(d_sg[size_t(i)]->ptr, 0xFF, size_t(kRows) * sizeof(float), s));
-                if (!p::metal_router_a10_shgate(d_w.ptr, true, d_wsh.as(), d_xh[size_t(i)]->ptr, d_x[size_t(i)]->as(),
-                                                d_rl[size_t(i)]->as(), d_sg[size_t(i)]->as(), kNi, kNExp, kRows, s)) {
-                    std::printf("FAIL v2 sk=2 stress_1000(rows=%d): baseline failed\n", kRows);
-                    return 1;
-                }
-                ck(g::stream_synchronize(s));
-                ref_rl[size_t(i)] = d_rl[size_t(i)]->read(size_t(kRows) * size_t(kNExp));
-                ref_sg[size_t(i)] = d_sg[size_t(i)]->read(size_t(kRows));
-            }
-            for (int i = 0; i < kSlots; ++i) {
-                ck(g::memset_async(d_rl[size_t(i)]->ptr, 0xFF, size_t(kRows) * size_t(kNExp) * sizeof(float), s));
-                ck(g::memset_async(d_sg[size_t(i)]->ptr, 0xFF, size_t(kRows) * sizeof(float), s));
-            }
-            for (int it = 0; it < kIters; ++it) {
-                const size_t sl = size_t(it % kSlots);
-                if (!p::metal_router_a10_shgate(d_w.ptr, true, d_wsh.as(), d_xh[sl]->ptr, d_x[sl]->as(),
-                                                d_rl[sl]->as(), d_sg[sl]->as(), kNi, kNExp, kRows, s)) {
-                    std::printf("FAIL v2 sk=2 stress_1000(rows=%d): iter %d failed\n", kRows, it);
-                    return 1;
-                }
-            }
-            ck(g::stream_synchronize(s));
-            for (int i = 0; i < kSlots; ++i) {
-                const auto got_rl = d_rl[size_t(i)]->read(size_t(kRows) * size_t(kNExp));
-                const auto got_sg = d_sg[size_t(i)]->read(size_t(kRows));
-                if (std::memcmp(got_rl.data(), ref_rl[size_t(i)].data(), got_rl.size() * sizeof(float)) != 0 ||
-                    std::memcmp(got_sg.data(), ref_sg[size_t(i)].data(), got_sg.size() * sizeof(float)) != 0) {
-                    std::printf("FAIL v2 sk=2 stress_1000(rows=%d): slot %d diverged\n", kRows, i);
-                    ++bad;
-                }
-            }
-            uint32_t counters[32]{};
-            if (!md::router_a10_read_tile_arrive(counters, 16, /*stride_u32=*/32)) {
-                std::printf("FAIL v2 sk=2 stress_1000(rows=%d): read_tile_arrive failed\n", kRows);
-                ++bad;
-            } else {
-                for (int t = 0; t < 16; ++t) {
-                    if (counters[t] != 0u) {
-                        std::printf("FAIL v2 sk=2 stress_1000(rows=%d): tile_arrive[%d*32]=%u\n",
-                                    kRows, t, counters[t]);
-                        ++bad;
-                    }
-                }
-            }
-        }
-    }
-
-    // 3x ICB Graph replay for v2 (sk=1 and sk=2, M=12 and M=24)
-    constexpr int kNi = 2048, kNExp = 256, kNUsed = 8;
-    std::mt19937 rng(63001u);
-    std::normal_distribution<float> wdist(0.0f, 0.25f);
-    std::vector<uint16_t> w_bf16(size_t(kNExp) * size_t(kNi));
-    for (uint16_t& b : w_bf16) b = f32_to_bf16_rne(wdist(rng));
-    std::vector<float> w_sh(static_cast<size_t>(kNi));
-    for (float& v : w_sh) v = wdist(rng);
-    Buffer d_w(w_bf16.size() * sizeof(uint16_t));
-    d_w.put(w_bf16.data(), w_bf16.size() * sizeof(uint16_t));
-    Buffer d_wsh(w_sh);
-
-    for (int rows : {12, 24}) {
-        if (rows > p::metal_a10_max_decode_rows()) continue;
-        const int count = rows * kNUsed;
-        auto x_host = make_unit_rms_x(rows, kNi, uint32_t(63100 + rows));
-        Buffer d_x(x_host);
-        Buffer d_rl(size_t(rows) * size_t(kNExp) * sizeof(float));
-        Buffer d_sg(size_t(rows) * sizeof(float));
-        Buffer d_ids(size_t(count) * sizeof(int32_t));
-        Buffer d_wts(size_t(count) * sizeof(float));
-        Buffer d_grp(k::kMmvqIdsGroupBytes);
-
-        for (int sk : {1, 2}) {
-            p::metal_router_a10_set_sk_override(sk);
-            auto poison = [&]() {
-                ck(g::memset_async(d_rl.ptr, 0xFF, size_t(rows) * size_t(kNExp) * sizeof(float), s));
-                ck(g::memset_async(d_sg.ptr, 0xFF, size_t(rows) * sizeof(float), s));
-                ck(g::memset_async(d_ids.ptr, 0xFF, size_t(count) * sizeof(int32_t), s));
-                ck(g::memset_async(d_wts.ptr, 0xFF, size_t(count) * sizeof(float), s));
-                ck(g::memset_async(d_grp.ptr, 0xFF, k::kMmvqIdsGroupBytes, s));
-            };
-            auto run_chain = [&]() -> bool {
-                void* xh = p::metal_dense_a10_to_half(d_x.as(), kNi, rows, s, false);
-                if (!xh) return false;
-                if (!p::metal_router_a10_shgate(d_w.ptr, true, d_wsh.as(), xh, d_x.as(),
-                                                d_rl.as(), d_sg.as(), kNi, kNExp, rows, s)) {
-                    return false;
-                }
-                return p::metal_router_a10_route_group_desc(d_rl.as(), kNExp, kNUsed, rows, 1.0f, 0.0f,
-                                                            d_ids.as<int32_t>(), d_wts.as(), d_grp.ptr, s);
-            };
-            poison();
-            const bool eager_ok = run_chain();
-            ck(g::stream_synchronize(s));
-            if (!eager_ok) {
-                std::printf("FAIL v2 graph_replay(M=%d, sk=%d): eager failed\n", rows, sk);
-                ++bad;
-                continue;
-            }
-            const auto eager_rl = d_rl.read(size_t(rows) * size_t(kNExp));
-            const auto eager_sg = d_sg.read(size_t(rows));
-            const auto eager_ids = d_ids.read<int32_t>(size_t(count));
-            const auto eager_wts = d_wts.read(size_t(count));
-            HostMmvqIdsGroup eager_grp{};
-            ck(g::memcpy_sync(&eager_grp, d_grp.ptr, sizeof(HostMmvqIdsGroup), g::kDeviceToHost));
-
-            ck(g::begin_capture(s));
-            const bool cap_ok = run_chain();
-            g::Graph gr{};
-            ck(g::end_capture(s, &gr));
-            if (!cap_ok) {
-                g::graph_destroy(gr);
-                std::printf("FAIL v2 graph_replay(M=%d, sk=%d): capture failed\n", rows, sk);
-                ++bad;
-                continue;
-            }
-            g::GraphExec ex{};
-            ck(g::graph_instantiate(&ex, gr));
-            for (int rep = 0; rep < 3; ++rep) {
-                poison();
-                ck(g::graph_launch(ex, s));
-                ck(g::stream_synchronize(s));
-                const auto got_rl = d_rl.read(size_t(rows) * size_t(kNExp));
-                const auto got_sg = d_sg.read(size_t(rows));
-                const auto got_ids = d_ids.read<int32_t>(size_t(count));
-                const auto got_wts = d_wts.read(size_t(count));
-                HostMmvqIdsGroup got_grp{};
-                ck(g::memcpy_sync(&got_grp, d_grp.ptr, sizeof(HostMmvqIdsGroup), g::kDeviceToHost));
-                if (std::memcmp(got_rl.data(), eager_rl.data(), eager_rl.size() * sizeof(float)) != 0 ||
-                    std::memcmp(got_sg.data(), eager_sg.data(), eager_sg.size() * sizeof(float)) != 0 ||
-                    got_ids != eager_ids ||
-                    std::memcmp(got_wts.data(), eager_wts.data(), eager_wts.size() * sizeof(float)) != 0 ||
-                    std::memcmp(&got_grp, &eager_grp, sizeof(HostMmvqIdsGroup)) != 0) {
-                    std::printf("FAIL v2 graph_replay(M=%d, sk=%d) rep=%d: diverged from eager\n", rows, sk, rep);
-                    ++bad;
-                }
-            }
-            if (sk > 1) {
-                uint32_t counters[32]{};
-                if (!md::router_a10_read_tile_arrive(counters, 16, /*stride_u32=*/32)) {
-                    std::printf("FAIL v2 graph_replay(M=%d, sk=%d): read_tile_arrive failed\n", rows, sk);
-                    ++bad;
-                } else {
-                    for (int t = 0; t < 16; ++t) {
-                        if (counters[t] != 0u) {
-                            std::printf("FAIL v2 graph_replay(M=%d, sk=%d): tile_arrive[%d*32]=%u\n",
-                                        rows, sk, t, counters[t]);
-                            ++bad;
-                        }
-                    }
-                }
-            }
-            g::graph_exec_destroy(ex);
-            g::graph_destroy(gr);
-        }
-    }
-
-    if (bad == 0) {
-        std::printf("PASS Apple10 router_shgate_v2 parity, 1000-iter sk=2 stress, nullable/FP16-only shgate & 3x ICB replay (%d cases, M=4..32, sk=1/2/4, 0-ULP sg_out, worst rl_rel=%.3e sg_rel=%.3e, tile_arrive==0)\n",
-                    total_checks, worst_rl_rel, worst_sg_rel);
-    }
-    return bad;
-}
-
 void run_apple10_bench(g::Stream s) {
     constexpr int kNi = 2048, kNExp = 256, kNUsed = 8;
     constexpr int kCopies = 64;  // 64 * 1 MiB = 64 MiB rotation to stay cold in L2/SLC
@@ -2255,15 +1717,11 @@ void run_apple10_bench(g::Stream s) {
                                      d_rl.as(), d_sg.as(), kNi, kNExp, rows, s);
         });
         p::metal_router_a10_v3_set_override(0);
-        p::metal_router_a10_set_v2_override(0);
-        p::metal_router_a10_set_sk_override(4);
         const double v1_us = measure_us([&](int it) {
             const size_t c = size_t(it % kCopies);
             p::metal_router_a10_shgate(w_rot[c]->ptr, true, wsh_rot[c]->as(), d_xh.ptr, d_x.as(),
                                        d_rl.as(), d_sg.as(), kNi, kNExp, rows, s);
         });
-        p::metal_router_a10_set_v2_override(-1);
-        p::metal_router_a10_set_sk_override(-1);
         p::metal_router_a10_v3_set_override(-1);
 
         const double v3_r4 = measure_us([&](int it) {
@@ -2288,7 +1746,7 @@ void run_apple10_bench(g::Stream s) {
     std::printf("\n=== Apple10 router_a10 full route+group vs baseline A/B (n_embd=%d, n_expert=%d, n_used=%d, BF16) ===\n",
                 kNi, kNExp, kNUsed);
     std::printf("%4s | %10s | %10s | %10s | %8s | %11s | %11s\n",
-                "rows", "base_us", "v2_us", "v3_us", "v3_spdup", "40L_base_ms", "40L_v3_ms");
+                "rows", "base_us", "v1_us", "v3_us", "v3_spdup", "40L_base_ms", "40L_v3_ms");
 
     for (int rows : {4, 8, 12, 16, 24, 32}) {
         if (rows > p::metal_a10_max_decode_rows()) continue;
@@ -2310,17 +1768,13 @@ void run_apple10_bench(g::Stream s) {
         };
 
         const double base_us = measure_us(run_base);
-        p::metal_router_a10_set_bitmap_sort_override(1);
         p::metal_router_a10_v3_set_override(0);
-        p::metal_router_a10_set_v2_override(1);
-        const double v2_us = measure_us(run_a10);
-        p::metal_router_a10_set_v2_override(-1);
+        const double v1_full_us = measure_us(run_a10);
         p::metal_router_a10_v3_set_override(1);
         const double v3_us = measure_us(run_a10);
         p::metal_router_a10_v3_set_override(-1);
-        p::metal_router_a10_set_bitmap_sort_override(-1);
         std::printf("%4d | %10.2f | %10.2f | %10.2f | %7.2fx | %11.3f | %11.3f\n",
-                    rows, base_us, v2_us, v3_us, base_us / v3_us, base_us * 40.0 / 1000.0, v3_us * 40.0 / 1000.0);
+                    rows, base_us, v1_full_us, v3_us, base_us / v3_us, base_us * 40.0 / 1000.0, v3_us * 40.0 / 1000.0);
     }
 }
 
@@ -2351,23 +1805,6 @@ int main(int argc, char** argv) {
             std::printf("FAIL non-Apple10: metal_router_a10_enabled() returned true\n");
             ++bad;
         }
-        p::metal_router_a10_set_bitmap_sort_override(1);
-        if (p::metal_router_a10_bitmap_sort_enabled()) {
-            std::printf("FAIL non-Apple10: metal_router_a10_bitmap_sort_enabled() returned true under override(1)\n");
-            ++bad;
-        }
-        p::metal_router_a10_set_bitmap_sort_override(0);
-        if (p::metal_router_a10_bitmap_sort_enabled()) {
-            std::printf("FAIL non-Apple10: metal_router_a10_bitmap_sort_enabled() returned true under override(0)\n");
-            ++bad;
-        }
-        p::metal_router_a10_set_bitmap_sort_override(-1);
-        p::metal_router_a10_set_v2_override(1);
-        if (p::metal_router_a10_v2_enabled()) {
-            std::printf("FAIL non-Apple10: metal_router_a10_v2_enabled() returned true under override(1)\n");
-            ++bad;
-        }
-        p::metal_router_a10_set_v2_override(-1);
         p::metal_router_a10_v3_set_override(1);
         if (p::metal_router_a10_v3_enabled()) {
             std::printf("FAIL non-Apple10: metal_router_a10_v3_enabled() returned true under override(1)\n");
@@ -2469,7 +1906,6 @@ int main(int argc, char** argv) {
             bad += test_apple10_small_n_router_parity(s);
             bad += test_apple10_splitk_stress_1000(s);
             bad += test_apple10_graph_replay(s);
-            bad += test_apple10_router_shgate_v2_parity(s);
             if (do_bench) run_apple10_bench(s);
         } else {
             bad += test_route_group_desc_v3_parity(s);

@@ -1,13 +1,12 @@
 // metal/src/poly/moe_a10.metal - Apple10 Metal 4 Routed MoE (Q4_K, Q5_K, Q6_K; opt-in Q3_K,
 // IQ3_XXS, IQ3_S, IQ4_XS via STRATA_METAL_MOE_A10_Q3=1):
 //   - poly_a10_moe_group_sort_desc: 1-TG 256-thread descending-m MmvqIdsGroup builder (ascending expert_id tie-break)
-//   - poly_a10_moe_gather_x_f16: legacy coalesced FP16 input gather ordered by grp->member
-//   - poly_a10_moe_gu[_direct]_{q4_K,q5_K,q6_K,q3_K,iq3_xxs,iq3_s,iq4_xs}: unified 0-TGSM native half4 m==1 +
+//   - poly_a10_moe_gu_direct_{q4_K,q5_K,q6_K,q3_K,iq3_xxs,iq3_s,iq4_xs}: unified 0-TGSM native half4 m==1 +
 //     superblock-hoisted Dual-SG (8 SGs, 4 gate + 4 up, 1 acc/SG, 1 epilogue barrier) COOP_K4 matmul2d<16, 16, 32>
-//     m>=2 + SwiGLU -> FP16; direct variant reads x_h[n_tok, ni] directly
-//   - poly_a10_moe_dn[_w32|_w64]_{q4_K,q5_K,q6_K,q3_K,iq3_xxs,iq3_s,iq4_xs}: unified 0-TGSM native half4 m==1 +
-//     superblock-hoisted K_SG=2 COOP_K4 matmul2d<16, 16, 32> m>=2 down projection -> FP32 scattered by grp->member
-//     across NW in {1, 2, 4} tiles
+//     m>=2 + SwiGLU -> FP16 reading x_h[n_tok, ni] directly
+//   - poly_a10_moe_dn_{q4_K,q5_K,q6_K,q3_K,iq3_xxs,iq3_s,iq4_xs} (+ poly_a10_moe_dn_n8_q6_K):
+//     unified 0-TGSM native half4 m==1 + superblock-hoisted K_SG=2 COOP_K4 matmul2d<16, 16, 32> m>=2
+//     down projection -> FP32 scattered by grp->member (16 cols/TG)
 #include <metal_stdlib>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
@@ -28,17 +27,8 @@ struct MoeA10GroupArgs {
 };
 static_assert(sizeof(MoeA10GroupArgs) == 24, "MoeA10GroupArgs size mismatch");
 
-struct MoeA10GatherArgs {
-    device void* p[3];   // 0: x_h [n_tok, ni], 1: grp, 2: x_grp_h [count, ni]
-    int ni;
-    int count;
-    int n_used;
-    int pad;
-};
-static_assert(sizeof(MoeA10GatherArgs) == 40, "MoeA10GatherArgs size mismatch");
-
 struct MoeA10Args {
-    device void* p[4];   // 0: table, 1: grp, 2: x_in (x_h, x_grp_h, or mid_h), 3: y_out (mid_h or d_out)
+    device void* p[4];   // 0: table, 1: grp, 2: x_in (x_h or mid_h), 3: y_out (mid_h or d_out)
     ulong row_bytes;
     ulong w_off;         // gu: gate_off (0), down: down_off (L.gu2())
     ulong up_off;        // gu: up_off (L.gu_bytes), down: 0
@@ -1420,205 +1410,10 @@ kernel void poly_a10_moe_group_sort_desc(constant MoeA10GroupArgs& a [[buffer(0)
     }
 }
 
-// ---- Kernel 2: Coalesced FP16 Input Gather ordered by grp->member ----
-kernel void poly_a10_moe_gather_x_f16(constant MoeA10GatherArgs& a [[buffer(0)]],
-                                      uint tg [[threadgroup_position_in_grid]],
-                                      ushort tid [[thread_index_in_threadgroup]]) {
-    const int c = int(tg);
-    if (c >= a.count) return;
-    device const MmvqIdsGroup* grp = static_cast<device const MmvqIdsGroup*>(a.p[1]);
-    const int total = grp->start[grp->n_groups];
-    if (c >= total) return;
-    const int slot = grp->member[c];
-    const int tok = slot / a.n_used;
-    const uint n8 = uint(a.ni >> 3);
-    device const uint4* src = static_cast<device const uint4*>(a.p[0]) + ulong(tok) * ulong(n8);
-    device uint4* dst = static_cast<device uint4*>(a.p[2]) + ulong(c) * ulong(n8);
-    for (uint j = uint(tid); j < n8; j += 256u) {
-        dst[j] = src[j];
-    }
-}
-
-// ---- m==2 0-TGSM Register Path for Direct Gate+Up (Segmented x Loading, 0 Barriers) ----
-// Processes each superblock in 4 sub-segments (1 sub-block per segment) to cap live activations
-// (Q6_K: 4 regs, Q4_K/Q5_K: 8 regs) while decoding weights once across both rows.
-template <int FMT>
-static inline void moe_a10_k45_seg_pair_m2(device const uchar* bl,
-                                           uint q_off_s, uint l0, uint sh_h,
-                                           uint sub_idx, bool hi,
-                                           uint sc_byte, uint mn_byte,
-                                           half4 x0a, half4 x0b, half4 x1a, half4 x1b,
-                                           float sy0, float sy1,
-                                           thread float& acc0, thread float& acc1) {
-    constexpr uint QS_OFF = (FMT == 2) ? 16u : 48u;
-    const uint2 qw = *reinterpret_cast<device const uint2*>(bl + QS_OFF + q_off_s);
-    uint qa = hi ? ((qw.x >> 4u) & 0x0F0F0F0Fu) : (qw.x & 0x0F0F0F0Fu);
-    uint qb = hi ? ((qw.y >> 4u) & 0x0F0F0F0Fu) : (qw.y & 0x0F0F0F0Fu);
-    if constexpr (FMT == 3) {
-        const uint2 hw = (*reinterpret_cast<device const uint2*>(bl + 16u + l0)) >> sh_h;
-        if (sub_idx == 0u) {
-            qa |= (hw.x << 4u) & 0x10101010u;
-            qb |= (hw.y << 4u) & 0x10101010u;
-        } else if (sub_idx == 1u) {
-            qa |= (hw.x << 3u) & 0x10101010u;
-            qb |= (hw.y << 3u) & 0x10101010u;
-        } else if (sub_idx == 2u) {
-            qa |= hw.x & 0x10101010u;
-            qb |= hw.y & 0x10101010u;
-        } else {
-            qa |= (hw.x >> 1u) & 0x10101010u;
-            qb |= (hw.y >> 1u) & 0x10101010u;
-        }
-    }
-    const half4 wa = half4(as_type<uchar4>(qa));
-    const half4 wb = half4(as_type<uchar4>(qb));
-    const half4 p0 = fma(wb, x0b, wa * x0a);
-    const half4 p1 = fma(wb, x1b, wa * x1a);
-    const float av0 = float(p0.x + p0.y) + float(p0.z + p0.w);
-    const float av1 = float(p1.x + p1.y) + float(p1.z + p1.w);
-    const float ds = float(*reinterpret_cast<device const half*>(bl)) * float(sc_byte);
-    const float dm = float(*reinterpret_cast<device const half*>(bl + 2u)) * float(mn_byte);
-    acc0 += ds * av0 - dm * sy0;
-    acc1 += ds * av1 - dm * sy1;
-}
-
-static inline void moe_a10_q6k_seg_m2(device const uchar* bl,
-                                      uint n6, uint l0, uint is, uint seg,
-                                      half4 x0, half4 x1,
-                                      thread float& acc0, thread float& acc1) {
-    const uint ql = moe_a10_rd32(bl + 64u * n6 + ((seg & 1u) ? 32u : 0u) + l0);
-    const uint qh = moe_a10_rd32(bl + 128u + 32u * n6 + l0);
-    uint q;
-    if (seg == 0u)      q = (ql & 0x0F0F0F0Fu)         | ((qh << 4u) & 0x30303030u);
-    else if (seg == 1u) q = (ql & 0x0F0F0F0Fu)         | ((qh << 2u) & 0x30303030u);
-    else if (seg == 2u) q = ((ql >> 4u) & 0x0F0F0F0Fu) | (qh & 0x30303030u);
-    else                q = ((ql >> 4u) & 0x0F0F0F0Fu) | ((qh >> 2u) & 0x30303030u);
-    const char sc = *reinterpret_cast<device const char*>(bl + 192u + 8u * n6 + 2u * seg + is);
-    const float ds = float(*reinterpret_cast<device const half*>(bl + 208u)) * float(sc);
-    const half4 w = half4(as_type<uchar4>(q)) - 32.0h;
-    const half4 p0 = w * x0;
-    const half4 p1 = w * x1;
-    acc0 += ds * (float(p0.x + p0.y) + float(p0.z + p0.w));
-    acc1 += ds * (float(p1.x + p1.y) + float(p1.z + p1.w));
-}
-
-template <int FMT>
-static inline void moe_a10_gu_m2_reg_compute(device const uchar* wg_base,
-                                             device const uchar* wu_base,
-                                             ulong row_bytes,
-                                             device const half* x_row0,
-                                             device const half* x_row1,
-                                             int ni, int n_ff, int n0,
-                                             ushort sg, ushort lane,
-                                             thread float& g0_r0, thread float& g0_r1,
-                                             thread float& u0_r0, thread float& u0_r1,
-                                             thread float& g1_r0, thread float& g1_r1,
-                                             thread float& u1_r0, thread float& u1_r1,
-                                             thread int& o0_out, thread bool& v0_out, thread bool& v1_out) {
-    const int nb = ni >> 8;
-    const int o0 = n0 + int(sg) * 2;
-    const int o1 = o0 + 1;
-    const bool v0 = (o0 < n_ff);
-    const bool v1 = (o1 < n_ff);
-    o0_out = o0;
-    v0_out = v0;
-    v1_out = v1;
-
-    device const half4* xr0 = reinterpret_cast<device const half4*>(x_row0);
-    device const half4* xr1 = reinterpret_cast<device const half4*>(x_row1);
-
-    float ag0_0 = 0.0f, ag0_1 = 0.0f, au0_0 = 0.0f, au0_1 = 0.0f;
-    float ag1_0 = 0.0f, ag1_1 = 0.0f, au1_0 = 0.0f, au1_1 = 0.0f;
-
-    if constexpr (FMT == 1) {
-        const uint ix   = uint(lane & 1u);
-        const uint ltid = uint(lane >> 1);
-        const uint n6   = ltid >> 3;
-        const uint l4   = ltid & 7u;
-        const uint l0   = 4u * l4;
-        const uint is   = l4 >> 2;
-        for (int ib = int(ix); ib < nb; ib += 2) {
-            device const half4* xb0 = xr0 + ulong(ib) * 64ul;
-            device const half4* xb1 = xr1 + ulong(ib) * 64ul;
-#pragma clang loop unroll(full)
-            for (uint seg = 0u; seg < 4u; ++seg) {
-                const uint idx = 32u * n6 + seg * 8u + l4;
-                const half4 x0 = xb0[idx];
-                const half4 x1 = xb1[idx];
-                if (v0) {
-                    const ulong ro = ulong(o0) * row_bytes + ulong(ib) * 210ul;
-                    moe_a10_q6k_seg_m2(wg_base + ro, n6, l0, is, seg, x0, x1, ag0_0, ag0_1);
-                    moe_a10_q6k_seg_m2(wu_base + ro, n6, l0, is, seg, x0, x1, au0_0, au0_1);
-                }
-                if (v1) {
-                    const ulong ro = ulong(o1) * row_bytes + ulong(ib) * 210ul;
-                    moe_a10_q6k_seg_m2(wg_base + ro, n6, l0, is, seg, x0, x1, ag1_0, ag1_1);
-                    moe_a10_q6k_seg_m2(wu_base + ro, n6, l0, is, seg, x0, x1, au1_0, au1_1);
-                }
-            }
-        }
-    } else {
-        constexpr ulong SB_BYTES = (FMT == 2) ? 144ul : 176ul;
-        const uint ltid  = uint(lane >> 2);
-        const uint ix    = uint(lane & 3u);
-        const uint iq    = ltid >> 2;
-        const uint ir    = ltid & 3u;
-        const uint l0    = 8u * ir;
-        const uint q_off = 32u * iq + l0;
-        const uint sh_h  = 2u * iq;
-        for (int ib = int(ix); ib < nb; ib += 4) {
-            device const half4* xb0 = xr0 + ulong(ib) * 64ul;
-            device const half4* xb1 = xr1 + ulong(ib) * 64ul;
-#pragma clang loop unroll(full)
-            for (uint seg = 0u; seg < 4u; ++seg) {
-                const uint idx = ((seg >= 2u) ? 32u : 0u) + 16u * iq + ((seg & 1u) ? 8u : 0u) + 2u * ir;
-                const half4 x0a = xb0[idx], x0b = xb0[idx + 1u];
-                const half4 x1a = xb1[idx], x1b = xb1[idx + 1u];
-                const half4 s0 = x0a + x0b;
-                const half4 s1 = x1a + x1b;
-                const float sy0 = float(s0.x + s0.y) + float(s0.z + s0.w);
-                const float sy1 = float(s1.x + s1.y) + float(s1.z + s1.w);
-                const uint q_off_s = q_off + ((seg >= 2u) ? 64u : 0u);
-                const bool hi = (seg & 1u) != 0u;
-                const uint sh_sc = seg * 8u;
-                if (v0) {
-                    const ulong ro = ulong(o0) * row_bytes + ulong(ib) * SB_BYTES;
-                    uint sc_u, mn_u;
-                    moe_a10_unpack_k45_iq_u(wg_base + ro, iq, sc_u, mn_u);
-                    moe_a10_k45_seg_pair_m2<FMT>(wg_base + ro, q_off_s, l0, sh_h, seg, hi,
-                                                 (sc_u >> sh_sc) & 0xFFu, (mn_u >> sh_sc) & 0xFFu,
-                                                 x0a, x0b, x1a, x1b, sy0, sy1, ag0_0, ag0_1);
-                    moe_a10_unpack_k45_iq_u(wu_base + ro, iq, sc_u, mn_u);
-                    moe_a10_k45_seg_pair_m2<FMT>(wu_base + ro, q_off_s, l0, sh_h, seg, hi,
-                                                 (sc_u >> sh_sc) & 0xFFu, (mn_u >> sh_sc) & 0xFFu,
-                                                 x0a, x0b, x1a, x1b, sy0, sy1, au0_0, au0_1);
-                }
-                if (v1) {
-                    const ulong ro = ulong(o1) * row_bytes + ulong(ib) * SB_BYTES;
-                    uint sc_u, mn_u;
-                    moe_a10_unpack_k45_iq_u(wg_base + ro, iq, sc_u, mn_u);
-                    moe_a10_k45_seg_pair_m2<FMT>(wg_base + ro, q_off_s, l0, sh_h, seg, hi,
-                                                 (sc_u >> sh_sc) & 0xFFu, (mn_u >> sh_sc) & 0xFFu,
-                                                 x0a, x0b, x1a, x1b, sy0, sy1, ag1_0, ag1_1);
-                    moe_a10_unpack_k45_iq_u(wu_base + ro, iq, sc_u, mn_u);
-                    moe_a10_k45_seg_pair_m2<FMT>(wu_base + ro, q_off_s, l0, sh_h, seg, hi,
-                                                 (sc_u >> sh_sc) & 0xFFu, (mn_u >> sh_sc) & 0xFFu,
-                                                 x0a, x0b, x1a, x1b, sy0, sy1, au1_0, au1_1);
-                }
-            }
-        }
-    }
-    g0_r0 = simd_sum(ag0_0); g0_r1 = simd_sum(ag0_1);
-    u0_r0 = simd_sum(au0_0); u0_r1 = simd_sum(au0_1);
-    g1_r0 = simd_sum(ag1_0); g1_r1 = simd_sum(ag1_1);
-    u1_r0 = simd_sum(au1_0); u1_r1 = simd_sum(au1_1);
-}
-
-// ---- Kernel 3: Unified Dual-SG COOP_K4 (m>=2) + 0-TGSM Native half4 (m==1) Gate+Up+SwiGLU -> FP16 ----
+// ---- Kernel 2: Unified Dual-SG COOP_K4 (m>=2) + 0-TGSM Native half4 (m==1) Gate+Up+SwiGLU -> FP16 ----
 // 8 SGs (256 threads/TG): SGs 0..3 compute gate, SGs 4..7 compute up (1 acc/SG, 1 epilogue barrier).
-// DIRECT_X=false reads pre-gathered x_grp_h[count, ni]; DIRECT_X=true reads x_h[n_tok, ni] directly.
-// M2_REG=true (with DIRECT_X=true) routes m==2 through the opt-in 0-TGSM segmented register path.
-template <int FMT, bool DIRECT_X, bool M2_REG = false>
+// Reads FP16 x_h[n_tok, ni] directly via grp->member.
+template <int FMT>
 kernel void poly_a10_moe_gu(constant MoeA10Args& a [[buffer(0)]],
                             uint2 tg [[threadgroup_position_in_grid]],
                             ushort sg [[simdgroup_index_in_threadgroup]],
@@ -1641,42 +1436,15 @@ kernel void poly_a10_moe_gu(constant MoeA10Args& a [[buffer(0)]],
     device half* h_ptr = static_cast<device half*>(a.p[3]) + ulong(s0) * ulong(a.no);
 
     if (m == 1) {
-        device const half* x_row = DIRECT_X
-            ? (x_base + ulong(grp->member[s0] / a.n_used) * ulong(a.ni))
-            : (x_base + ulong(s0) * ulong(a.ni));
+        device const half* x_row = x_base + ulong(grp->member[s0] / a.n_used) * ulong(a.ni);
         moe_a10_gu_m1_body<FMT>(wg_base, wu_base, a.row_bytes, x_row, h_ptr, a.ni, a.no, n0, sg, lane);
         return;
-    }
-    if constexpr (DIRECT_X && M2_REG) {
-        if (m == 2) {
-            device const half* x_row0 = x_base + ulong(grp->member[s0] / a.n_used) * ulong(a.ni);
-            device const half* x_row1 = x_base + ulong(grp->member[s0 + 1] / a.n_used) * ulong(a.ni);
-            float g0_0, g0_1, u0_0, u0_1, g1_0, g1_1, u1_0, u1_1;
-            int o0 = 0;
-            bool v0 = false, v1 = false;
-            moe_a10_gu_m2_reg_compute<FMT>(wg_base, wu_base, a.row_bytes, x_row0, x_row1,
-                                           a.ni, a.no, n0, sg, lane,
-                                           g0_0, g0_1, u0_0, u0_1, g1_0, g1_1, u1_0, u1_1,
-                                           o0, v0, v1);
-            if (lane == 0u) {
-                device half* h_row1 = h_ptr + ulong(a.no);
-                if (v0) {
-                    h_ptr[ulong(o0)]  = half(clamp((g0_0 / (1.0f + exp(-g0_0))) * u0_0, -65504.0f, 65504.0f));
-                    h_row1[ulong(o0)] = half(clamp((g0_1 / (1.0f + exp(-g0_1))) * u0_1, -65504.0f, 65504.0f));
-                }
-                if (v1) {
-                    h_ptr[ulong(o0 + 1)]  = half(clamp((g1_0 / (1.0f + exp(-g1_0))) * u1_0, -65504.0f, 65504.0f));
-                    h_row1[ulong(o0 + 1)] = half(clamp((g1_1 / (1.0f + exp(-g1_1))) * u1_1, -65504.0f, 65504.0f));
-                }
-            }
-            return;
-        }
     }
 
     constexpr int K_HALF = 4;
     // 16-byte aligned 8 KiB reduction buffer (aliased per-SG as 1 KiB half sX tile during DIRECT_X K-loop).
     threadgroup uint4 red_raw[2 * K_HALF][64];
-    threadgroup int s_tok[DIRECT_X ? 16 : 1];
+    threadgroup int s_tok[16];
     const bool is_up = (int(sg) >= K_HALF);
     const int ksg = is_up ? (int(sg) - K_HALF) : int(sg);
     const int n_sb = a.ni >> 8;
@@ -1690,16 +1458,13 @@ kernel void poly_a10_moe_gu(constant MoeA10Args& a [[buffer(0)]],
     for (int r0 = 0; r0 < m; r0 += 16) {
         const int rm = min(16, m - r0);
         if (r0 > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
-        if constexpr (DIRECT_X) {
-            if (tid < rm) {
-                s_tok[tid] = grp->member[s0 + r0 + tid] / a.n_used;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < rm) {
+            s_tok[tid] = grp->member[s0 + r0 + tid] / a.n_used;
         }
-        moe_a10_coop_1acc_run<FMT, DIRECT_X, (FMT >= 4)>(
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        moe_a10_coop_1acc_run<FMT, true, (FMT >= 4)>(
             w_src, a.row_bytes, a.no, n0, a.ni, rm, sb_start, sb_end,
-            DIRECT_X ? x_base : (x_base + ulong(s0 + r0) * ulong(a.ni)),
-            s_tok, red_sg, lane, true);
+            x_base, s_tok, red_sg, lane, true);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         const int tot_el = rm * 16;
@@ -1721,10 +1486,9 @@ kernel void poly_a10_moe_gu(constant MoeA10Args& a [[buffer(0)]],
     }
 }
 
-// ---- Kernel 4: Unified K_SG=2 COOP_K4 (m>=2) + 0-TGSM Native half4 (m==1) Down Projection -> FP32 ----
-// NW in {1, 2, 4} independent 16-col K_SG=2 pairs (64, 128, or 256 threads/TG; 16, 32, or 64 output cols/TG).
-// Scatters output rows back to d_out[grp->member[s0 + r]].
-template <int FMT, int NW>
+// ---- Kernel 3: Unified K_SG=2 COOP_K4 (m>=2) + 0-TGSM Native half4 (m==1) Down Projection -> FP32 ----
+// Fixed 16 output cols/TG (2 SGs = 64 threads/TG). Scatters output rows back to d_out[grp->member[s0 + r]].
+template <int FMT>
 kernel void poly_a10_moe_dn(constant MoeA10Args& a [[buffer(0)]],
                             uint2 tg [[threadgroup_position_in_grid]],
                             ushort sg [[simdgroup_index_in_threadgroup]],
@@ -1737,61 +1501,53 @@ kernel void poly_a10_moe_dn(constant MoeA10Args& a [[buffer(0)]],
     if (m <= 0) return;
     const int eid = grp->expert_id[g];
     if (eid < 0) return;
-    const int n_base = int(tg.x) * (NW * 16);
-    if (n_base >= a.no) return;
-
-    const int pair = int(sg) >> 1;      // 0 .. NW-1
-    const int ksg  = int(sg) & 1;       // 0 .. 1
-    const int n0   = n_base + pair * 16;
-    const bool pair_active = (n0 < a.no);
+    const int n0 = int(tg.x) * 16;
+    if (n0 >= a.no) return;
 
     device const uchar* w_base = static_cast<device const uchar* device const*>(a.p[0])[eid] + a.w_off;
     device half* h_ptr = static_cast<device half*>(a.p[2]) + ulong(s0) * ulong(a.ni);
     device float* d_out = static_cast<device float*>(a.p[3]);
 
     if (m == 1) {
-        if (pair_active) {
-            const int slot = grp->member[s0];
-            moe_a10_dn_m1_body<FMT>(w_base, a.row_bytes, h_ptr,
-                                    d_out + ulong(slot) * ulong(a.no),
-                                    a.ni, a.no, n0, ushort(ksg), lane);
-        }
+        const int slot = grp->member[s0];
+        moe_a10_dn_m1_body<FMT>(w_base, a.row_bytes, h_ptr,
+                                d_out + ulong(slot) * ulong(a.no),
+                                a.ni, a.no, n0, sg, lane);
         return;
     }
 
-    threadgroup float red[NW][2][256];  // 2 KiB (NW=1), 4 KiB (NW=2), 8 KiB (NW=4)
+    threadgroup float red[2][256];  // 2 KiB
+    const int ksg = int(sg);
     const int n_sb = a.ni >> 8;
     const int sb_start = (ksg * n_sb) / 2;
     const int sb_end   = ((ksg + 1) * n_sb) / 2;
-    const int pair_tid = ksg * 32 + int(lane);
+    const int tid = ksg * 32 + int(lane);
 
     for (int r0 = 0; r0 < m; r0 += 16) {
         const int rm = min(16, m - r0);
         if (r0 > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
         moe_a10_coop_1acc_run<FMT, false, (FMT >= 4)>(
             w_base, a.row_bytes, a.no, n0, a.ni, rm, sb_start, sb_end,
-            h_ptr + ulong(r0) * ulong(a.ni), nullptr, red[pair][ksg], lane, pair_active);
+            h_ptr + ulong(r0) * ulong(a.ni), nullptr, red[ksg], lane, true);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (pair_active) {
-            const int tot_el = rm * 16;
-            for (int it = pair_tid; it < tot_el; it += 64) {
-                const int r = it >> 4;
-                const int f = it & 15;
-                if (n0 + f < a.no) {
-                    const float sum = red[pair][0][it] + red[pair][1][it];
-                    const int slot = grp->member[s0 + r0 + r];
-                    d_out[ulong(slot) * ulong(a.no) + ulong(n0 + f)] = sum;
-                }
+        const int tot_el = rm * 16;
+        for (int it = tid; it < tot_el; it += 64) {
+            const int r = it >> 4;
+            const int f = it & 15;
+            if (n0 + f < a.no) {
+                const float sum = red[0][it] + red[1][it];
+                const int slot = grp->member[s0 + r0 + r];
+                d_out[ulong(slot) * ulong(a.no) + ulong(n0 + f)] = sum;
             }
         }
     }
 }
 
-// ---- Kernel 5: TileQ6K_N8 Routed MoE Down Projection -> FP32 (NW in {1, 2, 4}; 16/32/64 cols/TG) ----
+// ---- Kernel 4: TileQ6K_N8 Routed MoE Down Projection -> FP32 (16 cols/TG) ----
 // Matches TileQ6K_N8 layout produced by repack_q6_k_to_n8_inplace_gpu (0 B extra VRAM).
-//   m == 1: 2*NW SGs each own 1 full 8-row stripe (2*NW*8 = 16*NW cols/TG), 0 TGSM, 0 barriers.
-//   m >= 2: NW pairs of K_SG=2 COOP_K4 matmul2d<16,16,32> with uint4 aligned loads, r0 += 16 loop.
+//   m == 1: 2 SGs each own 1 full 8-row stripe (16 cols/TG), 0 TGSM, 0 barriers.
+//   m >= 2: K_SG=2 COOP_K4 matmul2d<16,16,32> with uint4 aligned loads, r0 += 16 loop.
 static inline void moe_a10_q6_n8_row_setup(device const uchar* base, int row, int no_full, int nb, int sb0,
                                            thread device const uchar*& body_ptr, thread ulong& body_step,
                                            thread device const uchar*& d_ptr, thread ulong& d_step) {
@@ -1855,11 +1611,10 @@ static inline float moe_a10_dot_q6k_n8_16lane(device const uint4* body, half d_h
     return float(d_h) * dot(sc_f, av);
 }
 
-template <int NW>
-kernel void poly_a10_moe_dn_n8(constant MoeA10Args& a [[buffer(0)]],
-                               uint2 tg [[threadgroup_position_in_grid]],
-                               ushort sg [[simdgroup_index_in_threadgroup]],
-                               ushort lane [[thread_index_in_simdgroup]]) {
+kernel void poly_a10_moe_dn_n8_q6_K(constant MoeA10Args& a [[buffer(0)]],
+                                    uint2 tg [[threadgroup_position_in_grid]],
+                                    ushort sg [[simdgroup_index_in_threadgroup]],
+                                    ushort lane [[thread_index_in_simdgroup]]) {
     device const MmvqIdsGroup* grp = static_cast<device const MmvqIdsGroup*>(a.p[1]);
     const int g = int(tg.y);
     if (g >= grp->n_groups) return;
@@ -1868,17 +1623,17 @@ kernel void poly_a10_moe_dn_n8(constant MoeA10Args& a [[buffer(0)]],
     if (m <= 0) return;
     const int eid = grp->expert_id[g];
     if (eid < 0) return;
-    const int n_base = int(tg.x) * (NW * 16);
-    if (n_base >= a.no) return;
+    const int n0 = int(tg.x) * 16;
+    if (n0 >= a.no) return;
 
     device const uchar* w_base = static_cast<device const uchar* device const*>(a.p[0])[eid] + a.w_off;
     device half* h_ptr = static_cast<device half*>(a.p[2]) + ulong(s0) * ulong(a.ni);
     device float* d_out = static_cast<device float*>(a.p[3]);
     const int nb = a.ni >> 8;
 
-    // m == 1: each of the 2*NW SGs owns 1 full 8-row TileQ6K_N8 stripe (16*NW cols/TG).
+    // m == 1: each of the 2 SGs owns 1 full 8-row TileQ6K_N8 stripe (16 cols/TG).
     if (m == 1) {
-        const int stripe_row0 = n_base + int(sg) * 8;
+        const int stripe_row0 = n0 + int(sg) * 8;
         if (stripe_row0 >= a.no) return;
         const int slot = grp->member[s0];
         device float* y_row = d_out + ulong(slot) * ulong(a.no) + ulong(stripe_row0);
@@ -1941,17 +1696,14 @@ kernel void poly_a10_moe_dn_n8(constant MoeA10Args& a [[buffer(0)]],
         return;
     }
 
-    // m >= 2: NW pairs of K_SG=2 COOP_K4 matmul2d<16,16,32>.
-    const int pair = int(sg) >> 1;
-    const int ksg  = int(sg) & 1;
-    const int n0   = n_base + pair * 16;
-    const bool pair_active = (n0 < a.no);
+    // m >= 2: K_SG=2 COOP_K4 matmul2d<16,16,32> (16 cols/TG).
+    const int ksg = int(sg);
     const int sb_start = (ksg * nb) / 2;
     const int sb_end   = ((ksg + 1) * nb) / 2;
-    const int pair_tid = ksg * 32 + int(lane);
+    const int tid = ksg * 32 + int(lane);
     const int full_rows = a.no & ~7;
 
-    threadgroup float red[NW][2][256];
+    threadgroup float red[2][256];
 
     constexpr auto desc = matmul2d_descriptor(16, 16, 32, false, true, false,
                                               matmul2d_descriptor::mode::multiply_accumulate);
@@ -1962,183 +1714,152 @@ kernel void poly_a10_moe_dn_n8(constant MoeA10Args& a [[buffer(0)]],
     for (int r0 = 0; r0 < m; r0 += 16) {
         const int rm = min(16, m - r0);
         if (r0 > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (pair_active) {
-            tensor<device half, dextents<int32_t, 2>, tensor_inline> tX(
-                h_ptr + ulong(r0) * ulong(a.ni), dextents<int32_t, 2>(a.ni, rm));
-            auto mA0 = tX.slice(0, 0);
-            auto acc = op.template get_destination_cooperative_tensor<
-                __tensor_ops_detail::__remove_addrspace_t<decltype(mA0)>,
-                __tensor_ops_detail::__remove_addrspace_t<decltype(rw)>, float>();
-            for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
-                if (acc.is_valid_element(i)) acc[i] = 0.0f;
-            }
+        tensor<device half, dextents<int32_t, 2>, tensor_inline> tX(
+            h_ptr + ulong(r0) * ulong(a.ni), dextents<int32_t, 2>(a.ni, rm));
+        auto mA0 = tX.slice(0, 0);
+        auto acc = op.template get_destination_cooperative_tensor<
+            __tensor_ops_detail::__remove_addrspace_t<decltype(mA0)>,
+            __tensor_ops_detail::__remove_addrspace_t<decltype(rw)>, float>();
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+            if (acc.is_valid_element(i)) acc[i] = 0.0f;
+        }
 
-            if (half_cap == 8 && (n0 + 16 <= full_rows)) {
-                const auto ix0 = rw.get_multidimensional_index(uint16_t(0));
-                const auto ix1 = rw.get_multidimensional_index(uint16_t(4));
-                const int wrow0 = n0 + ix0[1];
-                const int wrow1 = n0 + ix1[1];
-                const uint q0 = uint(ix0[0]) >> 2u;
-                const uint q1 = uint(ix1[0]) >> 2u;
-                const uint tr0 = uint(wrow0 & 7);
-                const uint tr1 = uint(wrow1 & 7);
-                device const uchar* tile0 = w_base + (ulong(wrow0 >> 3) * ulong(nb) + ulong(sb_start)) * 1680ul;
-                device const uchar* tile1 = w_base + (ulong(wrow1 >> 3) * ulong(nb) + ulong(sb_start)) * 1680ul;
+        if (half_cap == 8 && (n0 + 16 <= full_rows)) {
+            const auto ix0 = rw.get_multidimensional_index(uint16_t(0));
+            const auto ix1 = rw.get_multidimensional_index(uint16_t(4));
+            const int wrow0 = n0 + ix0[1];
+            const int wrow1 = n0 + ix1[1];
+            const uint q0 = uint(ix0[0]) >> 2u;
+            const uint q1 = uint(ix1[0]) >> 2u;
+            const uint tr0 = uint(wrow0 & 7);
+            const uint tr1 = uint(wrow1 & 7);
+            device const uchar* tile0 = w_base + (ulong(wrow0 >> 3) * ulong(nb) + ulong(sb_start)) * 1680ul;
+            device const uchar* tile1 = w_base + (ulong(wrow1 >> 3) * ulong(nb) + ulong(sb_start)) * 1680ul;
 
 #define MOE_A10_Q6N8_STEP(N6, QD, QL0A, QL0B, QH0A, QH0B, QL1A, QL1B, QH1A, QH1B, DS0A, DS0B, DS1A, DS1B) \
-                { \
-                    half4 w0a, w0b, w1a, w1b; \
-                    moe_a10_decode_q6_pair_n8_f<QD>(QL0A, QL0B, QH0A, QH0B, DS0A, DS0B, w0a, w0b); \
-                    moe_a10_decode_q6_pair_n8_f<QD>(QL1A, QL1B, QH1A, QH1B, DS1A, DS1B, w1a, w1b); \
-                    rw[0] = w0a.x; rw[1] = w0a.y; rw[2] = w0a.z; rw[3] = w0a.w; \
-                    rw[8] = w0b.x; rw[9] = w0b.y; rw[10] = w0b.z; rw[11] = w0b.w; \
-                    rw[4] = w1a.x; rw[5] = w1a.y; rw[6] = w1a.z; rw[7] = w1a.w; \
-                    rw[12] = w1b.x; rw[13] = w1b.y; rw[14] = w1b.z; rw[15] = w1b.w; \
-                    auto mA = tX.slice((sb << 8) + ((N6) << 7) + ((QD) << 5), 0); \
-                    op.run(mA, rw, acc); \
-                }
+            { \
+                half4 w0a, w0b, w1a, w1b; \
+                moe_a10_decode_q6_pair_n8_f<QD>(QL0A, QL0B, QH0A, QH0B, DS0A, DS0B, w0a, w0b); \
+                moe_a10_decode_q6_pair_n8_f<QD>(QL1A, QL1B, QH1A, QH1B, DS1A, DS1B, w1a, w1b); \
+                rw[0] = w0a.x; rw[1] = w0a.y; rw[2] = w0a.z; rw[3] = w0a.w; \
+                rw[8] = w0b.x; rw[9] = w0b.y; rw[10] = w0b.z; rw[11] = w0b.w; \
+                rw[4] = w1a.x; rw[5] = w1a.y; rw[6] = w1a.z; rw[7] = w1a.w; \
+                rw[12] = w1b.x; rw[13] = w1b.y; rw[14] = w1b.z; rw[15] = w1b.w; \
+                auto mA = tX.slice((sb << 8) + ((N6) << 7) + ((QD) << 5), 0); \
+                op.run(mA, rw, acc); \
+            }
 
-                for (int sb = sb_start; sb < sb_end; ++sb) {
-                    const float d0_f = float(*reinterpret_cast<device const half*>(tile0 + 1664ul + ulong(tr0) * 2ul));
-                    const float d1_f = float(*reinterpret_cast<device const half*>(tile1 + 1664ul + ulong(tr1) * 2ul));
-                    device const uint4* body0 = reinterpret_cast<device const uint4*>(tile0 + ulong(tr0) * 208ul);
-                    device const uint4* body1 = reinterpret_cast<device const uint4*>(tile1 + ulong(tr1) * 208ul);
-                    const uint4 sc0 = body0[12];
-                    const uint4 sc1 = body1[12];
-                    const uint4 qh0 = body0[8u + q0];
-                    const uint4 qh1 = body1[8u + q1];
-                    {
-                        const uint4 ql0 = body0[q0];
-                        const uint4 ql1 = body1[q1];
-                        const float4 ds0_lo = float4(as_type<char4>(sc0.x)) * d0_f;
-                        const float4 ds0_hi = float4(as_type<char4>(sc0.y)) * d0_f;
-                        const float4 ds1_lo = float4(as_type<char4>(sc1.x)) * d1_f;
-                        const float4 ds1_hi = float4(as_type<char4>(sc1.y)) * d1_f;
-                        MOE_A10_Q6N8_STEP(0, 0, ql0.x, ql0.y, qh0.x, qh0.y, ql1.x, ql1.y, qh1.x, qh1.y, ds0_lo.x, ds0_lo.y, ds1_lo.x, ds1_lo.y)
-                        MOE_A10_Q6N8_STEP(0, 1, ql0.z, ql0.w, qh0.x, qh0.y, ql1.z, ql1.w, qh1.x, qh1.y, ds0_lo.z, ds0_lo.w, ds1_lo.z, ds1_lo.w)
-                        MOE_A10_Q6N8_STEP(0, 2, ql0.x, ql0.y, qh0.x, qh0.y, ql1.x, ql1.y, qh1.x, qh1.y, ds0_hi.x, ds0_hi.y, ds1_hi.x, ds1_hi.y)
-                        MOE_A10_Q6N8_STEP(0, 3, ql0.z, ql0.w, qh0.x, qh0.y, ql1.z, ql1.w, qh1.x, qh1.y, ds0_hi.z, ds0_hi.w, ds1_hi.z, ds1_hi.w)
-                    }
-                    {
-                        const uint4 ql0 = body0[4u + q0];
-                        const uint4 ql1 = body1[4u + q1];
-                        const float4 ds0_lo = float4(as_type<char4>(sc0.z)) * d0_f;
-                        const float4 ds0_hi = float4(as_type<char4>(sc0.w)) * d0_f;
-                        const float4 ds1_lo = float4(as_type<char4>(sc1.z)) * d1_f;
-                        const float4 ds1_hi = float4(as_type<char4>(sc1.w)) * d1_f;
-                        MOE_A10_Q6N8_STEP(1, 0, ql0.x, ql0.y, qh0.z, qh0.w, ql1.x, ql1.y, qh1.z, qh1.w, ds0_lo.x, ds0_lo.y, ds1_lo.x, ds1_lo.y)
-                        MOE_A10_Q6N8_STEP(1, 1, ql0.z, ql0.w, qh0.z, qh0.w, ql1.z, ql1.w, qh1.z, qh1.w, ds0_lo.z, ds0_lo.w, ds1_lo.z, ds1_lo.w)
-                        MOE_A10_Q6N8_STEP(1, 2, ql0.x, ql0.y, qh0.z, qh0.w, ql1.x, ql1.y, qh1.z, qh1.w, ds0_hi.x, ds0_hi.y, ds1_hi.x, ds1_hi.y)
-                        MOE_A10_Q6N8_STEP(1, 3, ql0.z, ql0.w, qh0.z, qh0.w, ql1.z, ql1.w, qh1.z, qh1.w, ds0_hi.z, ds0_hi.w, ds1_hi.z, ds1_hi.w)
-                    }
-                    tile0 += 1680ul;
-                    tile1 += 1680ul;
+            for (int sb = sb_start; sb < sb_end; ++sb) {
+                const float d0_f = float(*reinterpret_cast<device const half*>(tile0 + 1664ul + ulong(tr0) * 2ul));
+                const float d1_f = float(*reinterpret_cast<device const half*>(tile1 + 1664ul + ulong(tr1) * 2ul));
+                device const uint4* body0 = reinterpret_cast<device const uint4*>(tile0 + ulong(tr0) * 208ul);
+                device const uint4* body1 = reinterpret_cast<device const uint4*>(tile1 + ulong(tr1) * 208ul);
+                const uint4 sc0 = body0[12];
+                const uint4 sc1 = body1[12];
+                const uint4 qh0 = body0[8u + q0];
+                const uint4 qh1 = body1[8u + q1];
+                {
+                    const uint4 ql0 = body0[q0];
+                    const uint4 ql1 = body1[q1];
+                    const float4 ds0_lo = float4(as_type<char4>(sc0.x)) * d0_f;
+                    const float4 ds0_hi = float4(as_type<char4>(sc0.y)) * d0_f;
+                    const float4 ds1_lo = float4(as_type<char4>(sc1.x)) * d1_f;
+                    const float4 ds1_hi = float4(as_type<char4>(sc1.y)) * d1_f;
+                    MOE_A10_Q6N8_STEP(0, 0, ql0.x, ql0.y, qh0.x, qh0.y, ql1.x, ql1.y, qh1.x, qh1.y, ds0_lo.x, ds0_lo.y, ds1_lo.x, ds1_lo.y)
+                    MOE_A10_Q6N8_STEP(0, 1, ql0.z, ql0.w, qh0.x, qh0.y, ql1.z, ql1.w, qh1.x, qh1.y, ds0_lo.z, ds0_lo.w, ds1_lo.z, ds1_lo.w)
+                    MOE_A10_Q6N8_STEP(0, 2, ql0.x, ql0.y, qh0.x, qh0.y, ql1.x, ql1.y, qh1.x, qh1.y, ds0_hi.x, ds0_hi.y, ds1_hi.x, ds1_hi.y)
+                    MOE_A10_Q6N8_STEP(0, 3, ql0.z, ql0.w, qh0.x, qh0.y, ql1.z, ql1.w, qh1.x, qh1.y, ds0_hi.z, ds0_hi.w, ds1_hi.z, ds1_hi.w)
                 }
+                {
+                    const uint4 ql0 = body0[4u + q0];
+                    const uint4 ql1 = body1[4u + q1];
+                    const float4 ds0_lo = float4(as_type<char4>(sc0.z)) * d0_f;
+                    const float4 ds0_hi = float4(as_type<char4>(sc0.w)) * d0_f;
+                    const float4 ds1_lo = float4(as_type<char4>(sc1.z)) * d1_f;
+                    const float4 ds1_hi = float4(as_type<char4>(sc1.w)) * d1_f;
+                    MOE_A10_Q6N8_STEP(1, 0, ql0.x, ql0.y, qh0.z, qh0.w, ql1.x, ql1.y, qh1.z, qh1.w, ds0_lo.x, ds0_lo.y, ds1_lo.x, ds1_lo.y)
+                    MOE_A10_Q6N8_STEP(1, 1, ql0.z, ql0.w, qh0.z, qh0.w, ql1.z, ql1.w, qh1.z, qh1.w, ds0_lo.z, ds0_lo.w, ds1_lo.z, ds1_lo.w)
+                    MOE_A10_Q6N8_STEP(1, 2, ql0.x, ql0.y, qh0.z, qh0.w, ql1.x, ql1.y, qh1.z, qh1.w, ds0_hi.x, ds0_hi.y, ds1_hi.x, ds1_hi.y)
+                    MOE_A10_Q6N8_STEP(1, 3, ql0.z, ql0.w, qh0.z, qh0.w, ql1.z, ql1.w, qh1.z, qh1.w, ds0_hi.z, ds0_hi.w, ds1_hi.z, ds1_hi.w)
+                }
+                tile0 += 1680ul;
+                tile1 += 1680ul;
+            }
 #undef MOE_A10_Q6N8_STEP
-            } else {
-                for (int sb = sb_start; sb < sb_end; ++sb) {
-                    for (int n6 = 0; n6 < 2; ++n6) {
-                        for (int qd = 0; qd < 4; ++qd) {
-                            const int k0 = (sb << 8) + (n6 << 7) + (qd << 5);
+        } else {
+            for (int sb = sb_start; sb < sb_end; ++sb) {
+                for (int n6 = 0; n6 < 2; ++n6) {
+                    for (int qd = 0; qd < 4; ++qd) {
+                        const int k0 = (sb << 8) + (n6 << 7) + (qd << 5);
 #pragma clang loop unroll(full)
-                            for (uint16_t i = 0; i < half_cap; i += 4) {
-                                const auto ix = rw.get_multidimensional_index(i);
-                                const int col = n0 + ix[1];
-                                half4 w0 = half4(0.0h), w1 = half4(0.0h);
-                                if (col < a.no) {
-                                    device const uchar* bp = nullptr;
-                                    device const uchar* dp = nullptr;
-                                    ulong bs = 0ul, ds = 0ul;
-                                    moe_a10_q6_n8_row_setup(w_base, col, a.no, nb, sb, bp, bs, dp, ds);
-                                    device const uint4* body = reinterpret_cast<device const uint4*>(bp);
-                                    const float d_f = float(*reinterpret_cast<device const half*>(dp));
-                                    const uint q = uint(ix[0]) >> 2u;
-                                    const uint4 ql = body[4u * uint(n6) + q];
-                                    const uint4 qhp = body[8u + q];
-                                    const uint4 sc = body[12];
-                                    const uint qla = (qd & 1) ? ql.z : ql.x;
-                                    const uint qlb = (qd & 1) ? ql.w : ql.y;
-                                    const uint qha = n6 ? qhp.z : qhp.x;
-                                    const uint qhb = n6 ? qhp.w : qhp.y;
-                                    const char4 sc4 = as_type<char4>(n6 ? ((qd >= 2) ? sc.w : sc.z) : ((qd >= 2) ? sc.y : sc.x));
-                                    const float dsa = float((qd & 1) ? sc4.z : sc4.x) * d_f;
-                                    const float dsb = float((qd & 1) ? sc4.w : sc4.y) * d_f;
-                                    const uint sl = (qd >= 2) ? 4u : 0u;
-                                    const uint shh = uint(2 * qd);
-                                    const uint qa = ((qla >> sl) & 0x0F0F0F0Fu) | (((qha >> shh) & 0x03030303u) << 4u);
-                                    const uint qb = ((qlb >> sl) & 0x0F0F0F0Fu) | (((qhb >> shh) & 0x03030303u) << 4u);
-                                    w0 = half4((float4(as_type<uchar4>(qa)) - 32.0f) * dsa);
-                                    w1 = half4((float4(as_type<uchar4>(qb)) - 32.0f) * dsb);
-                                }
-                                rw[i] = w0.x; rw[i + 1] = w0.y; rw[i + 2] = w0.z; rw[i + 3] = w0.w;
-                                const uint16_t j2 = i + half_cap;
-                                rw[j2] = w1.x; rw[j2 + 1] = w1.y; rw[j2 + 2] = w1.z; rw[j2 + 3] = w1.w;
+                        for (uint16_t i = 0; i < half_cap; i += 4) {
+                            const auto ix = rw.get_multidimensional_index(i);
+                            const int col = n0 + ix[1];
+                            half4 w0 = half4(0.0h), w1 = half4(0.0h);
+                            if (col < a.no) {
+                                device const uchar* bp = nullptr;
+                                device const uchar* dp = nullptr;
+                                ulong bs = 0ul, ds = 0ul;
+                                moe_a10_q6_n8_row_setup(w_base, col, a.no, nb, sb, bp, bs, dp, ds);
+                                device const uint4* body = reinterpret_cast<device const uint4*>(bp);
+                                const float d_f = float(*reinterpret_cast<device const half*>(dp));
+                                const uint q = uint(ix[0]) >> 2u;
+                                const uint4 ql = body[4u * uint(n6) + q];
+                                const uint4 qhp = body[8u + q];
+                                const uint4 sc = body[12];
+                                const uint qla = (qd & 1) ? ql.z : ql.x;
+                                const uint qlb = (qd & 1) ? ql.w : ql.y;
+                                const uint qha = n6 ? qhp.z : qhp.x;
+                                const uint qhb = n6 ? qhp.w : qhp.y;
+                                const char4 sc4 = as_type<char4>(n6 ? ((qd >= 2) ? sc.w : sc.z) : ((qd >= 2) ? sc.y : sc.x));
+                                const float dsa = float((qd & 1) ? sc4.z : sc4.x) * d_f;
+                                const float dsb = float((qd & 1) ? sc4.w : sc4.y) * d_f;
+                                const uint sl = (qd >= 2) ? 4u : 0u;
+                                const uint shh = uint(2 * qd);
+                                const uint qa = ((qla >> sl) & 0x0F0F0F0Fu) | (((qha >> shh) & 0x03030303u) << 4u);
+                                const uint qb = ((qlb >> sl) & 0x0F0F0F0Fu) | (((qhb >> shh) & 0x03030303u) << 4u);
+                                w0 = half4((float4(as_type<uchar4>(qa)) - 32.0f) * dsa);
+                                w1 = half4((float4(as_type<uchar4>(qb)) - 32.0f) * dsb);
                             }
-                            auto mA = tX.slice(k0, 0);
-                            op.run(mA, rw, acc);
+                            rw[i] = w0.x; rw[i + 1] = w0.y; rw[i + 2] = w0.z; rw[i + 3] = w0.w;
+                            const uint16_t j2 = i + half_cap;
+                            rw[j2] = w1.x; rw[j2 + 1] = w1.y; rw[j2 + 2] = w1.z; rw[j2 + 3] = w1.w;
                         }
+                        auto mA = tX.slice(k0, 0);
+                        op.run(mA, rw, acc);
                     }
                 }
             }
-            tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tRed(
-                red[pair][ksg], dextents<int32_t, 2>(16, 16));
-            acc.store(tRed);
         }
+        tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tRed(
+            red[ksg], dextents<int32_t, 2>(16, 16));
+        acc.store(tRed);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (pair_active) {
-            const int tot_el = rm * 16;
-            for (int it = pair_tid; it < tot_el; it += 64) {
-                const int r = it >> 4;
-                const int f = it & 15;
-                if (n0 + f < a.no) {
-                    const float sum = red[pair][0][it] + red[pair][1][it];
-                    const int slot = grp->member[s0 + r0 + r];
-                    d_out[ulong(slot) * ulong(a.no) + ulong(n0 + f)] = sum;
-                }
+        const int tot_el = rm * 16;
+        for (int it = tid; it < tot_el; it += 64) {
+            const int r = it >> 4;
+            const int f = it & 15;
+            if (n0 + f < a.no) {
+                const float sum = red[0][it] + red[1][it];
+                const int slot = grp->member[s0 + r0 + r];
+                d_out[ulong(slot) * ulong(a.no) + ulong(n0 + f)] = sum;
             }
         }
     }
 }
 
-template [[host_name("poly_a10_moe_gu_q6_K")]]        kernel decltype(poly_a10_moe_gu<1, false>) poly_a10_moe_gu<1, false>;
-template [[host_name("poly_a10_moe_gu_q4_K")]]        kernel decltype(poly_a10_moe_gu<2, false>) poly_a10_moe_gu<2, false>;
-template [[host_name("poly_a10_moe_gu_q5_K")]]        kernel decltype(poly_a10_moe_gu<3, false>) poly_a10_moe_gu<3, false>;
-template [[host_name("poly_a10_moe_gu_direct_q6_K")]]     kernel decltype(poly_a10_moe_gu<1, true>)        poly_a10_moe_gu<1, true>;
-template [[host_name("poly_a10_moe_gu_direct_q4_K")]]     kernel decltype(poly_a10_moe_gu<2, true>)        poly_a10_moe_gu<2, true>;
-template [[host_name("poly_a10_moe_gu_direct_q5_K")]]     kernel decltype(poly_a10_moe_gu<3, true>)        poly_a10_moe_gu<3, true>;
-template [[host_name("poly_a10_moe_gu_direct_m2r_q6_K")]] kernel decltype(poly_a10_moe_gu<1, true, true>)  poly_a10_moe_gu<1, true, true>;
-template [[host_name("poly_a10_moe_gu_direct_m2r_q4_K")]] kernel decltype(poly_a10_moe_gu<2, true, true>)  poly_a10_moe_gu<2, true, true>;
-template [[host_name("poly_a10_moe_gu_direct_m2r_q5_K")]] kernel decltype(poly_a10_moe_gu<3, true, true>)  poly_a10_moe_gu<3, true, true>;
-template [[host_name("poly_a10_moe_dn_q6_K")]]        kernel decltype(poly_a10_moe_dn<1, 1>)     poly_a10_moe_dn<1, 1>;
-template [[host_name("poly_a10_moe_dn_q4_K")]]        kernel decltype(poly_a10_moe_dn<2, 1>)     poly_a10_moe_dn<2, 1>;
-template [[host_name("poly_a10_moe_dn_q5_K")]]        kernel decltype(poly_a10_moe_dn<3, 1>)     poly_a10_moe_dn<3, 1>;
-template [[host_name("poly_a10_moe_dn_w32_q6_K")]]    kernel decltype(poly_a10_moe_dn<1, 2>)     poly_a10_moe_dn<1, 2>;
-template [[host_name("poly_a10_moe_dn_w32_q4_K")]]    kernel decltype(poly_a10_moe_dn<2, 2>)     poly_a10_moe_dn<2, 2>;
-template [[host_name("poly_a10_moe_dn_w32_q5_K")]]    kernel decltype(poly_a10_moe_dn<3, 2>)     poly_a10_moe_dn<3, 2>;
-template [[host_name("poly_a10_moe_dn_w64_q6_K")]]    kernel decltype(poly_a10_moe_dn<1, 4>)     poly_a10_moe_dn<1, 4>;
-template [[host_name("poly_a10_moe_dn_w64_q4_K")]]    kernel decltype(poly_a10_moe_dn<2, 4>)     poly_a10_moe_dn<2, 4>;
-template [[host_name("poly_a10_moe_dn_w64_q5_K")]]    kernel decltype(poly_a10_moe_dn<3, 4>)     poly_a10_moe_dn<3, 4>;
-template [[host_name("poly_a10_moe_dn_n8_q6_K")]]     kernel decltype(poly_a10_moe_dn_n8<1>)     poly_a10_moe_dn_n8<1>;
-template [[host_name("poly_a10_moe_dn_n8_w32_q6_K")]] kernel decltype(poly_a10_moe_dn_n8<2>)     poly_a10_moe_dn_n8<2>;
-template [[host_name("poly_a10_moe_dn_n8_w64_q6_K")]] kernel decltype(poly_a10_moe_dn_n8<4>)     poly_a10_moe_dn_n8<4>;
-template [[host_name("poly_a10_moe_gu_q3_K")]]           kernel decltype(poly_a10_moe_gu<4, false>) poly_a10_moe_gu<4, false>;
-template [[host_name("poly_a10_moe_gu_iq3_xxs")]]        kernel decltype(poly_a10_moe_gu<5, false>) poly_a10_moe_gu<5, false>;
-template [[host_name("poly_a10_moe_gu_iq3_s")]]          kernel decltype(poly_a10_moe_gu<6, false>) poly_a10_moe_gu<6, false>;
-template [[host_name("poly_a10_moe_gu_iq4_xs")]]         kernel decltype(poly_a10_moe_gu<7, false>) poly_a10_moe_gu<7, false>;
-template [[host_name("poly_a10_moe_gu_direct_q3_K")]]    kernel decltype(poly_a10_moe_gu<4, true>)  poly_a10_moe_gu<4, true>;
-template [[host_name("poly_a10_moe_gu_direct_iq3_xxs")]] kernel decltype(poly_a10_moe_gu<5, true>)  poly_a10_moe_gu<5, true>;
-template [[host_name("poly_a10_moe_gu_direct_iq3_s")]]   kernel decltype(poly_a10_moe_gu<6, true>)  poly_a10_moe_gu<6, true>;
-template [[host_name("poly_a10_moe_gu_direct_iq4_xs")]]  kernel decltype(poly_a10_moe_gu<7, true>)  poly_a10_moe_gu<7, true>;
-template [[host_name("poly_a10_moe_dn_q3_K")]]           kernel decltype(poly_a10_moe_dn<4, 1>)     poly_a10_moe_dn<4, 1>;
-template [[host_name("poly_a10_moe_dn_iq3_xxs")]]        kernel decltype(poly_a10_moe_dn<5, 1>)     poly_a10_moe_dn<5, 1>;
-template [[host_name("poly_a10_moe_dn_iq3_s")]]          kernel decltype(poly_a10_moe_dn<6, 1>)     poly_a10_moe_dn<6, 1>;
-template [[host_name("poly_a10_moe_dn_iq4_xs")]]         kernel decltype(poly_a10_moe_dn<7, 1>)     poly_a10_moe_dn<7, 1>;
-template [[host_name("poly_a10_moe_dn_w32_q3_K")]]       kernel decltype(poly_a10_moe_dn<4, 2>)     poly_a10_moe_dn<4, 2>;
-template [[host_name("poly_a10_moe_dn_w32_iq3_xxs")]]    kernel decltype(poly_a10_moe_dn<5, 2>)     poly_a10_moe_dn<5, 2>;
-template [[host_name("poly_a10_moe_dn_w32_iq3_s")]]      kernel decltype(poly_a10_moe_dn<6, 2>)     poly_a10_moe_dn<6, 2>;
-template [[host_name("poly_a10_moe_dn_w32_iq4_xs")]]     kernel decltype(poly_a10_moe_dn<7, 2>)     poly_a10_moe_dn<7, 2>;
-template [[host_name("poly_a10_moe_dn_w64_q3_K")]]       kernel decltype(poly_a10_moe_dn<4, 4>)     poly_a10_moe_dn<4, 4>;
-template [[host_name("poly_a10_moe_dn_w64_iq3_xxs")]]    kernel decltype(poly_a10_moe_dn<5, 4>)     poly_a10_moe_dn<5, 4>;
-template [[host_name("poly_a10_moe_dn_w64_iq3_s")]]      kernel decltype(poly_a10_moe_dn<6, 4>)     poly_a10_moe_dn<6, 4>;
-template [[host_name("poly_a10_moe_dn_w64_iq4_xs")]]     kernel decltype(poly_a10_moe_dn<7, 4>)     poly_a10_moe_dn<7, 4>;
+template [[host_name("poly_a10_moe_gu_direct_q6_K")]]    kernel decltype(poly_a10_moe_gu<1>) poly_a10_moe_gu<1>;
+template [[host_name("poly_a10_moe_gu_direct_q4_K")]]    kernel decltype(poly_a10_moe_gu<2>) poly_a10_moe_gu<2>;
+template [[host_name("poly_a10_moe_gu_direct_q5_K")]]    kernel decltype(poly_a10_moe_gu<3>) poly_a10_moe_gu<3>;
+template [[host_name("poly_a10_moe_dn_q6_K")]]           kernel decltype(poly_a10_moe_dn<1>) poly_a10_moe_dn<1>;
+template [[host_name("poly_a10_moe_dn_q4_K")]]           kernel decltype(poly_a10_moe_dn<2>) poly_a10_moe_dn<2>;
+template [[host_name("poly_a10_moe_dn_q5_K")]]           kernel decltype(poly_a10_moe_dn<3>) poly_a10_moe_dn<3>;
+template [[host_name("poly_a10_moe_gu_direct_q3_K")]]    kernel decltype(poly_a10_moe_gu<4>) poly_a10_moe_gu<4>;
+template [[host_name("poly_a10_moe_gu_direct_iq3_xxs")]] kernel decltype(poly_a10_moe_gu<5>) poly_a10_moe_gu<5>;
+template [[host_name("poly_a10_moe_gu_direct_iq3_s")]]   kernel decltype(poly_a10_moe_gu<6>) poly_a10_moe_gu<6>;
+template [[host_name("poly_a10_moe_gu_direct_iq4_xs")]]  kernel decltype(poly_a10_moe_gu<7>) poly_a10_moe_gu<7>;
+template [[host_name("poly_a10_moe_dn_q3_K")]]           kernel decltype(poly_a10_moe_dn<4>) poly_a10_moe_dn<4>;
+template [[host_name("poly_a10_moe_dn_iq3_xxs")]]        kernel decltype(poly_a10_moe_dn<5>) poly_a10_moe_dn<5>;
+template [[host_name("poly_a10_moe_dn_iq3_s")]]          kernel decltype(poly_a10_moe_dn<6>) poly_a10_moe_dn<6>;
+template [[host_name("poly_a10_moe_dn_iq4_xs")]]         kernel decltype(poly_a10_moe_dn<7>) poly_a10_moe_dn<7>;
