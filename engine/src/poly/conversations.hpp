@@ -5335,16 +5335,37 @@ private:
         return b;
     }
 
+    // True when the last two checkpoints form a tight tail pair (e.g. `turn_at` right before `prompt_end`,
+    // separated by <= 64 tokens and much closer to each other than to `pos[size - 3]`), and enough checkpoints
+    // remain (`pos.size() >= 5`, i.e. `checkpoints >= 4`) to spare `pos[size - 3]` as the previous turn's
+    // recovery mark without starving earlier history or misfiring on uniform small `every` intervals.
+    static bool has_tight_tail_pair(const std::vector<int64_t>& pos) noexcept {
+        const size_t n = pos.size();
+        if (n < 5) return false;
+        const int64_t tail_gap = pos[n - 1] - pos[n - 2];
+        const int64_t prev_gap = pos[n - 2] - pos[n - 3];
+        return tail_gap > 0 && tail_gap <= 64 && prev_gap >= tail_gap * 4;
+    }
+
     // Of more checkpoints than are kept, the one that goes: the one whose neighbours are closest together.  The
-    // last two stay, the end of this prompt and of the one before being where a client most often comes back to.
-    // An active `protect` position (prefix_at) is spared whenever another droppable intermediate checkpoint exists.
+    // last two stay, the end of this prompt and of the one before being where a client most often comes back to;
+    // when the last two form a tight tail pair (`turn_at` right before `prompt_end`), the third from the end is
+    // also spared as the previous turn's recovery mark whenever enough earlier checkpoints remain (`size >= 5`).
+    // Active `protect` / `protect2` positions are spared whenever another droppable checkpoint exists.
     static size_t drop_of(const std::vector<int64_t>& pos, int64_t protect = -1, int64_t protect2 = -1) {
+        const size_t tail_keep = has_tight_tail_pair(pos) ? 3 : 2;
         size_t drop = 0;
         int64_t gap = INT64_MAX;
-        for (size_t k = 0; k + 2 < pos.size(); ++k) {
+        for (size_t k = 0; k + tail_keep < pos.size(); ++k) {
             if ((protect > 0 && pos[k] == protect) || (protect2 > 0 && pos[k] == protect2)) continue;
             const int64_t g = pos[k + 1] - (k ? pos[k - 1] : 0);
             if (g < gap) gap = g, drop = k;
+        }
+        if (gap == INT64_MAX && tail_keep == 3) {
+            const size_t third = pos.size() - 3;
+            const int64_t p3 = pos[third];
+            const bool p3_protected = (protect > 0 && p3 == protect) || (protect2 > 0 && p3 == protect2);
+            if (!p3_protected) return third;
         }
         if (gap == INT64_MAX && pos.size() >= 3) {
             const int64_t penult = pos[pos.size() - 2];
@@ -5368,13 +5389,20 @@ private:
                 if (q > 0 && p == q) return true;
             return false;
         };
+        const size_t tail_keep = has_tight_tail_pair(pos) ? 3 : 2;
         size_t drop = 0;
         int64_t gap = INT64_MAX;
         // Pass 1: drop unprotected intermediate checkpoint (neither Tier 1 nor Tier 2)
-        for (size_t k = 0; k + 2 < pos.size(); ++k) {
+        for (size_t k = 0; k + tail_keep < pos.size(); ++k) {
             if (in_vec(tier1, pos[k]) || in_vec(tier2, pos[k])) continue;
             const int64_t g = pos[k + 1] - (k ? pos[k - 1] : 0);
             if (g < gap) gap = g, drop = k;
+        }
+        // Pass 1a: spare protected Tier-1/Tier-2 checkpoints over an unprotected 3rd-from-end mark
+        if (gap == INT64_MAX && tail_keep == 3) {
+            const size_t third = pos.size() - 3;
+            const int64_t p3 = pos[third];
+            if (!in_vec(tier1, p3) && !in_vec(tier2, p3)) return third;
         }
         // Pass 1b: spare protected Tier-1/Tier-2 checkpoints over an unprotected penultimate mark (e.g. `--prompt-cache 2`)
         if (gap == INT64_MAX && pos.size() >= 3) {
@@ -5383,11 +5411,14 @@ private:
         }
         // Pass 2: if all intermediates are protected, drop a Tier-2 (extra_marks_) checkpoint before Tier 1
         if (gap == INT64_MAX) {
-            for (size_t k = 0; k + 2 < pos.size(); ++k) {
+            for (size_t k = 0; k + tail_keep < pos.size(); ++k) {
                 if (in_vec(tier1, pos[k])) continue;
                 const int64_t g = pos[k + 1] - (k ? pos[k - 1] : 0);
                 if (g < gap) gap = g, drop = k;
             }
+        }
+        if (gap == INT64_MAX && tail_keep == 3 && !in_vec(tier1, pos[pos.size() - 3])) {
+            return pos.size() - 3;
         }
         if (gap == INT64_MAX && pos.size() >= 3 && !in_vec(tier1, pos[pos.size() - 2])) {
             return pos.size() - 2;
@@ -5403,11 +5434,13 @@ private:
     }
 
     size_t drop_for_current(const std::vector<int64_t>& pos) const {
-        if (!o_.radix_prefix) return drop_of(pos, prefix_, o_.park_checkpoints > 0 ? turn_ : -1);
+        const bool protect_turn =
+            turn_ > 0 && (o_.park_checkpoints > 0 || (pos.size() >= 5 && turn_ != pos[pos.size() - 2]));
+        if (!o_.radix_prefix) return drop_of(pos, prefix_, protect_turn ? turn_ : -1);
         std::vector<int64_t> tier1;
         tier1.reserve(6);
         if (prefix_ > 0) tier1.push_back(prefix_);
-        if (o_.park_checkpoints > 0 && turn_ > 0) tier1.push_back(turn_);
+        if (protect_turn) tier1.push_back(turn_);
         if (fork_ > 0) tier1.push_back(fork_);
         if (reused_branch_ > 0) tier1.push_back(reused_branch_);
         if (radix_tail_mark_active()) {
