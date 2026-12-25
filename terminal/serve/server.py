@@ -8907,6 +8907,30 @@ class Vision:
             need = mm_mib + 320 + extra_mib
             rounded = ((need + 63) // 64) * 64
             return max(1024, rounded)
+        if _cuda_elastic_budget_enabled() and cfg.get("gpu") is True:
+            exe_name = re.split(r"[\\/:]", str(cfg.get("exe") or ""))[-1].lower()
+            q8_expand = os.environ.get("STRATA_VIT_Q8_EXPAND") not in (None, "", "0")
+            if not q8_expand and exe_name in (vision_reader.CPU_READER, vision_reader.CPU_READER + ".exe"):
+                mmproj = cfg.get("mmproj")
+                try:
+                    mm_bytes = os.path.getsize(mmproj) if mmproj else 0
+                except (OSError, TypeError):
+                    mm_bytes = 0
+                mm_mib = math.ceil(mm_bytes / (1 << 20)) if mm_bytes > 0 else 0
+                if mm_mib >= 512:
+                    eff_tokens = 16384 if max_tokens <= 0 else int(max_tokens)
+                    # Measured on CUDA (BF16 861 MiB -> 1,702 MiB @ 1024 tok; Q8_0 586 MiB -> 1,498 MiB @ 1024 tok):
+                    # weights + ~680 MiB CUDA ctx/cuBLAS + ~200 MiB base work buffers + 80 MiB per extra 1K tokens
+                    # (without the dead 1 GiB score buffer when STRATA_VIT_CUDA_FAST=1; otherwise keep legacy cap).
+                    fast_vit = os.environ.get("STRATA_VIT_CUDA_FAST") == "1"
+                    extra_per_1k = 80 if fast_vit else 96
+                    extra_mib = max(0, math.ceil((eff_tokens - 1024) / 1024.0)) * extra_per_1k
+                    if not fast_vit and eff_tokens > 4096:
+                        extra_mib += 1024
+                    need = mm_mib + 680 + 200 + extra_mib
+                    rounded = ((need + 63) // 64) * 64
+                    cap = max(2048, math.ceil(reader_room.reader_needs_mib(max_tokens)))
+                    return min(cap, max(1536, rounded))
         return max(2048, math.ceil(reader_room.reader_needs_mib(max_tokens)))
 
     @staticmethod
@@ -12814,15 +12838,16 @@ class Service:
         with self._quiesce_batch(cancel):
             if self.loaded() and not self._engine_has_vram_command():
                 self.vision_no_shrink = self.vision_no_shrink_said = True      # the Qwen3.6 engine: no VRAM command (it would answer with its usage text)
+            vram_out = None
             if not getattr(v, "on_cpu", False) and hasattr(self.engine, "vram") and self.loaded() and not self.vision_no_shrink:
                 try:
                     base_res = self._engine_reserve()
                     if base_res is None:
                         base_res = self._poly_startup_reserve()
-                    out = self.engine.vram(base_res + v.elastic_mib)
+                    vram_out = self.engine.vram(base_res + v.elastic_mib)
                     self.vision_held = True
                     print(f"[strata] images: the expert cache keeps {v.elastic_mib} MiB free for the image encoder "
-                          f"({out.get('expert_cache_mib')} of {out.get('expert_cache_full_mib')} MiB left)", flush=True)
+                          f"({vram_out.get('expert_cache_mib')} of {vram_out.get('expert_cache_full_mib')} MiB left)", flush=True)
                 except ValueError as e:
                     self.vision_no_shrink = "--vram-elastic" in str(e)     # an engine that never shrinks: not asked again
                     note = "" if self.vision_no_shrink and self.vision_no_shrink_said else f" ({e})"
@@ -12830,7 +12855,14 @@ class Service:
                     self._vision_room_check(v, note)
             elif self.vision_no_shrink:
                 self._vision_room_check(v, "")
-            if self.vision_held:
+            skip_sleep = (
+                os.environ.get("STRATA_VISION_CUDA_FAST_HANDOFF") == "1"
+                and isinstance(vram_out, dict)
+                and isinstance(vram_out.get("vram_free_mib"), (int, float))
+                and not isinstance(vram_out.get("vram_free_mib"), bool)
+                and vram_out["vram_free_mib"] >= v.elastic_mib
+            )
+            if self.vision_held and not skip_sleep:
                 time.sleep(0.2)          # the driver's free-VRAM counter shows the cache's release a moment later
             free0, t0 = self.free_vram_mib(), time.time()
             try:
@@ -21308,6 +21340,55 @@ def _darwin_total_ram_bytes() -> int | None:
     return None
 
 
+def _cuda_elastic_budget_enabled() -> bool:
+    """Opt-in flag enabling tighter CUDA elastic vision sizing and 24 GiB strata-poly on-demand coexistence."""
+    return os.environ.get("STRATA_VISION_CUDA_ELASTIC_BUDGET") == "1"
+
+
+def _cuda_visible_devices(cfg: dict) -> tuple[bool, list[str]]:
+    """Effective CUDA_VISIBLE_DEVICES matching child_env(cfg) precedence (cfg['env'] over os.environ)."""
+    cfg_env = cfg.get("env") if isinstance(cfg.get("env"), dict) else {}
+    if "CUDA_VISIBLE_DEVICES" in cfg_env:
+        raw = str(cfg_env["CUDA_VISIBLE_DEVICES"] or "").strip()
+        return True, [t.strip() for t in raw.split(",") if t.strip()]
+    if "CUDA_VISIBLE_DEVICES" in os.environ:
+        raw = str(os.environ.get("CUDA_VISIBLE_DEVICES") or "").strip()
+        return True, [t.strip() for t in raw.split(",") if t.strip()]
+    return False, []
+
+
+def _cuda_gpu_total_mib(cfg: dict) -> int | None:
+    """Total VRAM in MiB of the configured NVIDIA GPU via nvidia-smi, or None when unavailable."""
+    if sys.platform == "darwin":
+        return None
+    try:
+        gpus = gpu_list(cfg)
+        if gpus:
+            selector = str(gpus[0])
+        else:
+            cvd_set, cvd_tokens = _cuda_visible_devices(cfg)
+            if cvd_set:
+                if not cvd_tokens or cvd_tokens[0].lower() in ("-1", "none"):
+                    return None
+                selector = cvd_tokens[0]
+            else:
+                selector = "0"
+        r = subprocess.run(
+            ["nvidia-smi", "-i", selector, "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True, stdin=subprocess.DEVNULL, text=True, errors="replace", timeout=5,
+            **windows_no_window_kwargs(),
+        )
+        if r.returncode != 0:
+            return None
+        lines = (r.stdout or "").strip().splitlines()
+        if not lines:
+            return None
+        val = int(round(float(lines[0].strip())))
+        return val if val > 0 else None
+    except Exception:
+        return None
+
+
 def vision_on_demand_by_default(cfg: dict) -> bool:
     """True when this config's GPU reader should start on demand without the config saying so: a GPU reader (vision.gpu) of the NVIDIA
     kind (or AMD's, with its CPU reader) on one GPU, no batch slots, no --kv-grow, no helper caches, and nothing in the vision section that says otherwise;
@@ -21330,6 +21411,25 @@ def vision_on_demand_by_default(cfg: dict) -> bool:
     if backend not in (None, "cuda", "hip"):
         return False
     args = [str(a) for a in (cfg.get("args") or [])]
+    if (
+        _cuda_elastic_budget_enabled()
+        and backend in (None, "cuda")
+        and len(gpu_list(cfg)) <= 1
+        and not vision_reader.shared_memory_nvidia_host()
+        and name in (vision_reader.CPU_READER, vision_reader.CPU_READER + ".exe")
+    ):
+        if cfg.get("replicas") or cfg.get("split_serve"):
+            return False
+        if not gpu_list(cfg):
+            cvd_set, cvd_tokens = _cuda_visible_devices(cfg)
+            if cvd_set and len(cvd_tokens) > 1:
+                return False
+        if any(a.split("=", 1)[0] in ("--peer-device", "--expert-cache-device1", "--expert-cache-device2", "--expert-cache-device3", "--layer-split") for a in args):
+            return False
+        if poly_engine(cfg):
+            total_mib = _cuda_gpu_total_mib(cfg)
+            if total_mib is not None and total_mib <= 25 * 1024:
+                return True
     if len(gpu_list(cfg)) > 1 or parallel_slots(cfg) or any(a in args for a in _ON_DEMAND_NOT_WITH):
         return False
     if backend == "hip":       # AMD: the HIP reader, with the CPU reader setup wrote beside it to read when the card has no room
