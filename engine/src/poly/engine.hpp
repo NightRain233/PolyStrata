@@ -797,6 +797,17 @@ public:
                                            int64_t n_embd, int64_t n_ff_exp, int64_t gu_rows) noexcept;
     static bool prefer_metal_agg_over_mpp(int all_tokens, uint64_t total_ram_bytes,
                                           bool is_apple10, bool moe_mpp_explicit, bool autotune_on) noexcept;
+    /// Resolve whether long-context Metal aggregation (prefer_agg_long) stays enabled given MoE layer A10 readiness.
+    /// When require_all_a10 is false (default), preserves legacy behavior (!any_a10_moe && want_agg_long).
+    /// When require_all_a10 is true, returns false if any MoE layer uses TileQ6K_N8 repacking (planar_q6_n8, which
+    /// moe_rows_agg() does not support), and otherwise keeps aggregation enabled unless at least one MoE layer exists
+    /// and ALL MoE layers in [lo_, hi_) are A10-ready (alignment checked via metal_moe_mpp_a10_off_aligned()).
+    /// Covers {Q4_K, Q5_K, Q6_K, Q8_0} and opt-in {Q3_K, IQ3_XXS, IQ3_S, IQ4_XS} (STRATA_METAL_PREFILL_A10_MOE_Q3=1),
+    /// preventing packs mixing A10-ready non-planar_q6_n8 layers with non-A10 layers (e.g. IQ3_S + IQ2_S) from
+    /// dropping non-A10 layers onto unaggregated mmq.
+    static bool prefer_metal_agg_over_mpp_layers(bool want_agg_long, bool require_all_a10,
+                                                 bool saw_moe, bool all_a10_moe, bool any_a10_moe,
+                                                 bool any_planar_q6_n8 = false) noexcept;
     static int effective_metal_agg_window(int configured_window, bool explicit_env, bool all_cached,
                                           uint64_t total_ram_bytes, bool is_apple10, bool autotune_on) noexcept;
     static int default_metal_moe_dq_min_rows(int configured_min_rows, bool explicit_env, bool all_cached,
