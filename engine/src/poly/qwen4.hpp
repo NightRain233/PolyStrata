@@ -1402,9 +1402,14 @@ private:
     bool step_multi_seg_max_room_ok(int R) const noexcept;
     Q4StepIndirectMeta* d_step_indirect_meta_ = nullptr;
     Q4StepIndirectMeta* h_step_meta_ = nullptr;
+    QsaSegRowMap* d_draft_row_map_ = nullptr;
+    QsaSegRowMap* h_draft_row_map_ = nullptr;
     const QsaSegRowMap* d_active_row_map_ = nullptr;
     bool step_indirect_meta_active_ = false;
     int step_indirect_meta_rows_ = 0;
+    int64_t draft_rows_graph_hits_ = 0;
+    int64_t draft_rows_graph_captures_ = 0;
+    int64_t draft_rows_graph_evictions_ = 0;
 #elif !defined(STRATA_GPU_SYCL)
     bool step_multi_seg_max_room_ok(int R) const noexcept;
 #endif
