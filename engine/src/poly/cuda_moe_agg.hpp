@@ -81,6 +81,12 @@ constexpr bool parse_cuda_agg_async_return_env(const char* v) noexcept {
     return detail::cuda_agg_parse_bool_env(v);
 }
 
+/// Strict ASCII case-insensitive opt-in parser for STRATA_POLY_CUDA_AGG_ASYNC_STAGE:
+/// accepts "1", "true", "on", "yes" only; nullptr/empty/"0"/"false"/"off"/"no"/other -> false.
+constexpr bool parse_cuda_agg_async_stage_env(const char* v) noexcept {
+    return detail::cuda_agg_parse_bool_env(v);
+}
+
 /// True iff Engine::end_read() must synchronously drain async loan_ret_ after reclaiming cuda_agg_map_.
 /// Default-OFF (async_return_opt == false) or freeze_experts == true: always true when cuda_agg_reclaimed.
 constexpr bool cuda_agg_end_read_drains_loan_ret(bool cuda_agg_reclaimed, bool async_return_opt,
@@ -251,6 +257,12 @@ inline std::vector<CudaAggRingChunk> plan_cuda_agg_ring_chunks(int n_ahead, int 
         off += cnt;
     }
     return out;
+}
+
+/// True iff RingStagePipe should submit at most one lookahead chunk to Aside right now.
+constexpr bool cuda_agg_ring_can_kick_async(bool async_eligible, bool async_pending, int in_flight,
+                                            int max_in_flight) noexcept {
+    return async_eligible && !async_pending && in_flight < max_in_flight;
 }
 
 struct CudaAggWindow {

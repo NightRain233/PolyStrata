@@ -854,6 +854,50 @@ WinReadAheadMode win_read_ahead_mode() {
 }
 #endif
 
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+// Opt-in Windows PrefetchVirtualMemory read-ahead for unpinned cold experts (default OFF = 0).
+// 1: stage_rest() batched hint; 2: cross-layer step_win_ahead() hint; 3/on/true/auto: both.
+int win_pvm_stage_mode() noexcept {
+    static const int mode = parse_win_pvm_stage_mode(std::getenv("STRATA_POLY_WIN_PVM_STAGE"));
+    return mode;
+}
+
+// Best-effort PrefetchVirtualMemory hint resolved dynamically so compilation succeeds on any _WIN32_WINNT.
+void win_prefetch_virtual_ranges(const std::vector<std::pair<const uint8_t*, size_t>>& ranges,
+                                 const std::atomic<bool>* cancel = nullptr) noexcept {
+    if (ranges.empty()) return;
+    struct WinMemRange {
+        void* VirtualAddress;
+        size_t NumberOfBytes;
+    };
+    static_assert(sizeof(WinMemRange) == sizeof(void*) + sizeof(size_t));
+    using PrefetchFn = BOOL(WINAPI*)(HANDLE, ULONG_PTR, WinMemRange*, ULONG);
+    static const PrefetchFn fn = []() noexcept -> PrefetchFn {
+        HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+        if (!k32) return nullptr;
+        return (PrefetchFn) (void*) GetProcAddress(k32, "PrefetchVirtualMemory");
+    }();
+    if (!fn) return;
+    constexpr size_t kBatch = 32;
+    WinMemRange batch[kBatch];
+    size_t n = 0;
+    const HANDLE proc = GetCurrentProcess();
+    for (const auto& [ptr, bytes] : ranges) {
+        if (cancel && cancel->load(std::memory_order_relaxed)) return;
+        if (!ptr || bytes == 0) continue;
+        batch[n++] = {const_cast<void*>(static_cast<const void*>(ptr)), bytes};
+        if (n == kBatch) {
+            (void) fn(proc, (ULONG_PTR) n, batch, 0);
+            n = 0;
+        }
+    }
+    if (n > 0 && !(cancel && cancel->load(std::memory_order_relaxed))) {
+        (void) fn(proc, (ULONG_PTR) n, batch, 0);
+    }
+}
+#endif
+
 bool resolve_demote_reclaim_enabled() noexcept {
     const char* v = std::getenv("STRATA_POLY_DEMOTE_RECLAIM");
     if (v && *v) return demote_reclaim_flag_on(v);
@@ -929,6 +973,12 @@ bool resolve_cuda_agg_async_return() noexcept {
 #else
     return false;
 #endif
+}
+
+// Opt-in default-OFF async RingStagePipe staging on Aside + stagers_ (scoped to RingStagePipe only).
+bool resolve_cuda_agg_async_stage() noexcept {
+    const char* v = std::getenv("STRATA_POLY_CUDA_AGG_ASYNC_STAGE");
+    return v && *v ? parse_cuda_agg_async_stage_env(v) : false;
 }
 
 bool resolve_bell_prearm_enabled() noexcept {
@@ -21778,6 +21828,327 @@ void Engine::load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t 
     if (next_) next_->load_rows(src + (size_t) count * card_row_bytes(), from, count, first, n);
 }
 
+bool Engine::parse_cuda_opt_in_bool_env(const char* raw) noexcept {
+    if (!raw) return false;
+    const auto is_ws = [](char c) noexcept {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+    };
+    while (*raw && is_ws(*raw)) ++raw;
+    if (!*raw) return false;
+    const char* tok = raw;
+    size_t len = 0;
+    while (raw[len] && !is_ws(raw[len])) ++len;
+    const char* end = raw + len;
+    while (*end && is_ws(*end)) ++end;
+    if (*end != '\0') return false;
+    const auto eq_ci = [&](const char* lit, size_t lit_len) noexcept {
+        if (len != lit_len) return false;
+        for (size_t i = 0; i < lit_len; ++i) {
+            if (std::tolower(static_cast<unsigned char>(tok[i])) != lit[i]) return false;
+        }
+        return true;
+    };
+    return eq_ci("1", 1) || eq_ci("true", 4) || eq_ci("on", 2) || eq_ci("yes", 3);
+}
+
+bool Engine::cuda_pinned_park_enabled() noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    return parse_cuda_opt_in_bool_env(std::getenv("STRATA_POLY_CUDA_PINNED_PARK"));
+#else
+    return false;
+#endif
+}
+
+int64_t Engine::parse_cuda_pinned_park_mib_env(const char* raw) noexcept {
+    if (!raw) return 0;
+    const auto is_ws = [](char c) noexcept {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+    };
+    while (*raw && is_ws(*raw)) ++raw;
+    if (!*raw || *raw < '0' || *raw > '9') return 0;
+    errno = 0;
+    char* end = nullptr;
+    const long long val = std::strtoll(raw, &end, 10);
+    if (end == raw || errno == ERANGE || val <= 0) return 0;
+    while (*end && is_ws(*end)) ++end;
+    if (*end != '\0') return 0;
+    return std::min<int64_t>(static_cast<int64_t>(val), 131072);
+}
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+struct Engine::PinnedParkPool {
+    struct Interval {
+        size_t off = 0;
+        size_t len = 0;
+    };
+    static constexpr size_t kAlign = 4096u;
+
+    std::mutex mu;
+    uint8_t* arena_ptr_ = nullptr;
+    size_t arena_bytes_ = 0;
+    std::vector<Interval> free_intervals_;   // sorted by off, disjoint, always coalesced
+    size_t live_bytes_ = 0;
+    size_t live_count_ = 0;
+    std::atomic<int64_t> default_budget_mib{0};
+
+    ~PinnedParkPool() noexcept {
+        uint8_t* p = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            p = arena_ptr_;
+            arena_ptr_ = nullptr;
+            arena_bytes_ = 0;
+            free_intervals_.clear();
+        }
+        if (p) {
+            if (cudaFreeHost(p) != cudaSuccess) (void) cudaGetLastError();
+        }
+    }
+
+    size_t budget_bytes() const noexcept {
+        const char* raw = std::getenv("STRATA_POLY_CUDA_PINNED_PARK_MIB");
+        int64_t cap_mib = 0;
+        const auto is_ws = [](char c) noexcept {
+            return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+        };
+        const auto use_default = [&]() noexcept -> int64_t {
+            const int64_t def = default_budget_mib.load(std::memory_order_relaxed);
+            return def > 0 ? std::min<int64_t>(def, 4096) : 0;
+        };
+        if (!raw) {
+            cap_mib = use_default();
+        } else {
+            const char* p = raw;
+            while (*p && is_ws(*p)) ++p;
+            if (!*p) {
+                cap_mib = use_default();
+            } else {
+                const int64_t parsed = Engine::parse_cuda_pinned_park_mib_env(raw);
+                if (parsed > 0) {
+                    cap_mib = parsed;
+                } else {
+                    // Explicit "0" uses the engine default budget; invalid/negative values fail closed (0).
+                    const char* q = p;
+                    while (*q == '0') ++q;
+                    const bool has_zero = (q > p);
+                    while (*q && is_ws(*q)) ++q;
+                    cap_mib = (has_zero && *q == '\0') ? use_default() : 0;
+                }
+            }
+        }
+        if (cap_mib <= 0) return 0;
+        const size_t cap_u = static_cast<size_t>(cap_mib);
+        return (cap_u <= (SIZE_MAX >> 20)) ? (cap_u << 20) : SIZE_MAX;
+    }
+
+    // Pre-allocate or resize the contiguous pinned arena outside the hot path (startup / budget update only).
+    // Never mutates or frees an arena that still has live allocations.
+    void ensure_arena(size_t cap_bytes, size_t min_free_bytes) noexcept {
+        cap_bytes &= ~(kAlign - 1u);
+        uint8_t* old_ptr = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (cap_bytes == 0) {
+                if (arena_ptr_ && live_bytes_ == 0) {
+                    old_ptr = arena_ptr_;
+                    arena_ptr_ = nullptr;
+                    arena_bytes_ = 0;
+                    free_intervals_.clear();
+                }
+            } else if (arena_ptr_ && arena_bytes_ == cap_bytes) {
+                return;
+            } else if (arena_ptr_ && live_bytes_ > 0) {
+                return;
+            } else if (arena_ptr_) {
+                old_ptr = arena_ptr_;
+                arena_ptr_ = nullptr;
+                arena_bytes_ = 0;
+                free_intervals_.clear();
+            }
+        }
+        if (old_ptr) {
+            if (cudaFreeHost(old_ptr) != cudaSuccess) (void) cudaGetLastError();
+        }
+        if (cap_bytes == 0) return;
+        const size_t avail = ram_available();
+        if (avail <= min_free_bytes || (avail - min_free_bytes) < cap_bytes) return;
+        void* p = nullptr;
+        if (cudaHostAlloc(&p, cap_bytes, cudaHostAllocDefault) != cudaSuccess || !p) {
+            (void) cudaGetLastError();
+            return;
+        }
+        bool free_dup = false;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (arena_ptr_ != nullptr) {
+                free_dup = true;
+            } else {
+                try {
+                    free_intervals_.clear();
+                    free_intervals_.reserve(64);
+                    free_intervals_.push_back({0u, cap_bytes});
+                    arena_ptr_ = static_cast<uint8_t*>(p);
+                    arena_bytes_ = cap_bytes;
+                    live_bytes_ = 0;
+                    live_count_ = 0;
+                } catch (...) {
+                    free_intervals_.clear();
+                    free_dup = true;
+                }
+            }
+        }
+        if (free_dup) {
+            if (cudaFreeHost(p) != cudaSuccess) (void) cudaGetLastError();
+        }
+    }
+
+    // Hot-path allocation: zero cudaHostAlloc/cudaFreeHost calls. Best-fit 4 KiB-aligned slice from arena_.
+    uint8_t* alloc(size_t need, size_t& alloc_bytes_out) noexcept {
+        alloc_bytes_out = 0;
+        if (need == 0 || need > SIZE_MAX - (kAlign - 1u)) return nullptr;
+        const size_t want = (need + (kAlign - 1u)) & ~(kAlign - 1u);
+        const size_t cap = budget_bytes();
+        if (cap == 0 || want > cap) return nullptr;
+        std::lock_guard<std::mutex> lk(mu);
+        if (!arena_ptr_ || arena_bytes_ == 0) return nullptr;
+        const size_t eff_cap = std::min(cap, arena_bytes_);
+        if (want > eff_cap || live_bytes_ > eff_cap - want) return nullptr;
+        size_t best_idx = free_intervals_.size();
+        for (size_t i = 0; i < free_intervals_.size(); ++i) {
+            const size_t len = free_intervals_[i].len;
+            if (len >= want && (best_idx == free_intervals_.size() || len < free_intervals_[best_idx].len)) {
+                best_idx = i;
+            }
+        }
+        if (best_idx >= free_intervals_.size()) return nullptr;
+        // Reserve capacity before handing out this interval so release() can always reinsert without throwing
+        // (L live blocks + F free intervals can produce at most L + F + 1 disjoint intervals after this alloc).
+        try {
+            if (free_intervals_.size() > SIZE_MAX - 2u || live_count_ > SIZE_MAX - free_intervals_.size() - 2u)
+                return nullptr;
+            const size_t need_cap = live_count_ + free_intervals_.size() + 2u;
+            if (free_intervals_.capacity() < need_cap) free_intervals_.reserve(need_cap);
+        } catch (...) {
+            return nullptr;
+        }
+        Interval& iv = free_intervals_[best_idx];
+        const size_t off = iv.off;
+        if (iv.len == want) {
+            free_intervals_.erase(free_intervals_.begin() + static_cast<std::ptrdiff_t>(best_idx));
+        } else {
+            iv.off += want;
+            iv.len -= want;
+        }
+        live_bytes_ += want;
+        ++live_count_;
+        alloc_bytes_out = want;
+        return arena_ptr_ + off;
+    }
+
+    // Hot-path release: zero cudaFreeHost calls, immediate left/right interval coalescing, allocation-free.
+    void release(uint8_t* ptr, size_t bytes) noexcept {
+        if (!ptr || bytes == 0) return;
+        std::lock_guard<std::mutex> lk(mu);
+        if (!arena_ptr_ || ptr < arena_ptr_) return;
+        const size_t off = static_cast<size_t>(ptr - arena_ptr_);
+        if (off > arena_bytes_ || bytes > arena_bytes_ - off) return;
+        if (live_bytes_ >= bytes) live_bytes_ -= bytes;
+        else live_bytes_ = 0;
+        if (live_count_ > 0) --live_count_;
+
+        size_t pos = 0;
+        while (pos < free_intervals_.size() && free_intervals_[pos].off < off) ++pos;
+
+        const bool merge_left =
+            (pos > 0) && (free_intervals_[pos - 1].off + free_intervals_[pos - 1].len == off);
+        const bool merge_right =
+            (pos < free_intervals_.size()) && (off + bytes == free_intervals_[pos].off);
+
+        if (merge_left && merge_right) {
+            free_intervals_[pos - 1].len += bytes + free_intervals_[pos].len;
+            free_intervals_.erase(free_intervals_.begin() + static_cast<std::ptrdiff_t>(pos));
+        } else if (merge_left) {
+            free_intervals_[pos - 1].len += bytes;
+        } else if (merge_right) {
+            free_intervals_[pos].off = off;
+            free_intervals_[pos].len += bytes;
+        } else {
+            // Guaranteed not to reallocate by alloc()'s pre-reservation invariant.
+            free_intervals_.insert(free_intervals_.begin() + static_cast<std::ptrdiff_t>(pos), {off, bytes});
+        }
+    }
+};
+#endif
+
+void Engine::set_pinned_park_budget_mib(int64_t park_mib) noexcept {
+    const int64_t clamped = park_mib > 0 ? park_mib : 0;
+    pinned_park_budget_mib_.store(clamped, std::memory_order_relaxed);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    const bool park_on = cuda_pinned_park_enabled();
+    std::shared_ptr<PinnedParkPool> pool;
+    {
+        std::lock_guard<std::mutex> lk(pinned_park_pool_mu_);
+        if (pinned_park_pool_) {
+            pinned_park_pool_->default_budget_mib.store(clamped, std::memory_order_relaxed);
+            pool = pinned_park_pool_;
+        } else if (!next_ && park_on) {
+            try {
+                pinned_park_pool_ = std::make_shared<PinnedParkPool>();
+                pinned_park_pool_->default_budget_mib.store(clamped, std::memory_order_relaxed);
+                pool = pinned_park_pool_;
+            } catch (...) {
+                pinned_park_pool_.reset();
+            }
+        }
+    }
+    if (!next_ && pool) {
+        OnCard here(device_, split_);
+        pool->ensure_arena(park_on ? pool->budget_bytes() : 0u, host_min_free_bytes_);
+    }
+    if (!next_ && parse_cuda_opt_in_bool_env(std::getenv("STRATA_POLY_CUDA_COW_PINNED_RING"))) {
+        const size_t ring_bytes = pinned_row_ring_bytes();
+        if (ring_bytes > 0) {
+            OnCard here(device_, split_);
+            (void) ensure_row_ring(ring_bytes);
+        }
+    }
+#endif
+}
+
+Engine::PinnedParkAlloc Engine::alloc_cuda_pinned_park_buffer(size_t bytes) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    if (next_ || bytes == 0 || !cuda_pinned_park_enabled()) return {};
+    std::shared_ptr<PinnedParkPool> pool;
+    {
+        std::lock_guard<std::mutex> lk(pinned_park_pool_mu_);
+        pool = pinned_park_pool_;
+    }
+    if (!pool) return {};
+    size_t alloc_bytes = 0;
+    uint8_t* ptr = pool->alloc(bytes, alloc_bytes);
+    if (!ptr) return {};
+    PinnedParkAlloc out;
+    out.ptr = ptr;
+    out.bytes = bytes;
+    try {
+        out.deleter = [pool, alloc_bytes](uint8_t* p, size_t) noexcept {
+            pool->release(p, alloc_bytes);
+        };
+    } catch (...) {
+        pool->release(ptr, alloc_bytes);
+        return {};
+    }
+    return out;
+#else
+    (void) bytes;
+    return {};
+#endif
+}
+
 size_t Engine::parse_pinned_row_ring_env(const char* raw) noexcept {
     if (!raw) return 0;
     const auto is_ws = [](char c) noexcept {
@@ -22087,7 +22458,9 @@ bool Engine::save_q8_interleaved_pinned(const void* base_codes, const void* base
                                         size_t kv_rs, size_t crow, size_t srow,
                                         const std::vector<InterleavedQ8Layer>& layers,
                                         int64_t first, int64_t n, uint8_t* dst,
-                                        size_t stage_override) {
+                                        size_t stage_override,
+                                        int64_t total_n,
+                                        int64_t dst_row_offset) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
     !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
     const size_t eff_override = stage_override > 0 ? stage_override : row_ring_stage_override_;
@@ -22095,21 +22468,29 @@ bool Engine::save_q8_interleaved_pinned(const void* base_codes, const void* base
     if (cfg_bytes == 0 && stage_override == 0) return false;
     const size_t stage_bytes = eff_override > 0 ? eff_override : cfg_bytes;
     if (stage_bytes == 0 || !st_ || !dst || !base_codes || !base_scales) return false;
-    if (first < 0 || n <= 0 || layers.empty() || crow == 0 || srow == 0 || kv_rs == 0 || (kv_rs % 32u) != 0)
+    if (first < 0 || n <= 0 || total_n < 0 || dst_row_offset < 0 ||
+        layers.empty() || crow == 0 || srow == 0 || kv_rs == 0 || (kv_rs % 32u) != 0)
         return false;
+    if (n > INT64_MAX - first) return false;
+    const int64_t eff_total_n = (total_n > 0) ? total_n : n;
+    if (dst_row_offset > eff_total_n || n > eff_total_n - dst_row_offset) return false;
 
     const size_t ps = (kv_rs / 32u) * sizeof(uint16_t);
     if (ps == 0 || ps > SIZE_MAX - kv_rs) return false;
     const size_t row_packed = kv_rs + ps;
-    const size_t n_u = static_cast<size_t>(n);
-    if (n_u > SIZE_MAX / row_packed) return false;
-    const size_t total_copy_bytes = n_u * row_packed;
+    const size_t tot_u = static_cast<size_t>(eff_total_n);
+    const size_t dst_off_u = static_cast<size_t>(dst_row_offset);
+    if (tot_u > SIZE_MAX / row_packed) return false;
+    const size_t total_copy_bytes = tot_u * row_packed;
     if (eff_override == 0 && total_copy_bytes < (size_t(4) << 20)) return false;
+
+    const size_t src_end_u = static_cast<size_t>(first + n);
+    if (src_end_u > SIZE_MAX / kv_rs || src_end_u > SIZE_MAX / ps) return false;
 
     if (crow > SIZE_MAX - srow) return false;
     const size_t plane_pair = crow + srow;
-    if (plane_pair > SIZE_MAX / 2u || n_u > SIZE_MAX / (2u * plane_pair)) return false;
-    const size_t layer_stride = n_u * (2u * plane_pair);
+    if (plane_pair > SIZE_MAX / 2u || tot_u > SIZE_MAX / (2u * plane_pair)) return false;
+    const size_t layer_stride = tot_u * (2u * plane_pair);
     if (layers.size() > SIZE_MAX / layer_stride) return false;
 
     for (const InterleavedQ8Layer& L : layers) {
@@ -22151,9 +22532,9 @@ bool Engine::save_q8_interleaved_pinned(const void* base_codes, const void* base
         ck(cudaEventRecord(guard.ev[b], cs(st_)), "save_q8_interleaved_pinned record");
     };
 
-    const size_t ks_rel = n_u * crow;
-    const size_t vc_rel = n_u * plane_pair;
-    const size_t vs_rel = n_u * (plane_pair + crow);
+    const size_t ks_rel = tot_u * crow;
+    const size_t vc_rel = tot_u * plane_pair;
+    const size_t vs_rel = tot_u * (plane_pair + crow);
     const int n_threads = std::max(1, threads());
 
     guard.need_sync_on_exit = true;
@@ -22174,13 +22555,14 @@ bool Engine::save_q8_interleaved_pinned(const void* base_codes, const void* base
             constexpr int64_t kTile = 64;
             for (int64_t rt = rl; rt < rh; rt += kTile) {
                 const int64_t re = std::min<int64_t>(rt + kTile, rh);
+                const size_t dst_r = dst_off_u + static_cast<size_t>(r0 + rt);
                 for (size_t li = 0; li < layers.size(); ++li) {
                     const InterleavedQ8Layer& L = layers[li];
                     uint8_t* lb = dst + li * layer_stride;
-                    uint8_t* d_kc = lb + static_cast<size_t>(r0 + rt) * crow;
-                    uint8_t* d_ks = lb + ks_rel + static_cast<size_t>(r0 + rt) * srow;
-                    uint8_t* d_vc = lb + vc_rel + static_cast<size_t>(r0 + rt) * crow;
-                    uint8_t* d_vs = lb + vs_rel + static_cast<size_t>(r0 + rt) * srow;
+                    uint8_t* d_kc = lb + dst_r * crow;
+                    uint8_t* d_ks = lb + ks_rel + dst_r * srow;
+                    uint8_t* d_vc = lb + vc_rel + dst_r * crow;
+                    uint8_t* d_vs = lb + vs_rel + dst_r * srow;
                     for (int64_t r = rt; r < re; ++r) {
                         const uint8_t* rc = ring_c + static_cast<size_t>(r) * kv_rs;
                         const uint8_t* rs = ring_s + static_cast<size_t>(r) * ps;
@@ -22212,6 +22594,8 @@ bool Engine::save_q8_interleaved_pinned(const void* base_codes, const void* base
     (void) n;
     (void) dst;
     (void) stage_override;
+    (void) total_n;
+    (void) dst_row_offset;
     return false;
 #endif
 }
@@ -22221,7 +22605,8 @@ bool Engine::load_q8_interleaved_pinned(void* base_codes, void* base_scales,
                                         const std::vector<InterleavedQ8Layer>& layers,
                                         const uint8_t* src, int64_t from, int64_t count,
                                         int64_t first, int64_t n,
-                                        size_t stage_override) {
+                                        size_t stage_override,
+                                        int64_t dev_row_base) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
     !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
     const size_t eff_override = stage_override > 0 ? stage_override : row_ring_stage_override_;
@@ -22229,9 +22614,12 @@ bool Engine::load_q8_interleaved_pinned(void* base_codes, void* base_scales,
     if (cfg_bytes == 0 && stage_override == 0) return false;
     const size_t stage_bytes = eff_override > 0 ? eff_override : cfg_bytes;
     if (stage_bytes == 0 || !st_ || !src || !base_codes || !base_scales) return false;
-    if (from < 0 || first < from || n <= 0 || count < n || first + n > from + count ||
+    if (from < 0 || first < from || n <= 0 || count < n || dev_row_base < -1 ||
+        count > INT64_MAX - from || n > INT64_MAX - first || first + n > from + count ||
         layers.empty() || crow == 0 || srow == 0 || kv_rs == 0 || (kv_rs % 32u) != 0)
         return false;
+    const int64_t eff_dev_row = (dev_row_base >= 0) ? dev_row_base : first;
+    if (n > INT64_MAX - eff_dev_row) return false;
 
     const size_t ps = (kv_rs / 32u) * sizeof(uint16_t);
     if (ps == 0 || ps > SIZE_MAX - kv_rs) return false;
@@ -22241,6 +22629,8 @@ bool Engine::load_q8_interleaved_pinned(void* base_codes, void* base_scales,
     if (n_u > SIZE_MAX / row_packed) return false;
     const size_t total_copy_bytes = n_u * row_packed;
     if (eff_override == 0 && total_copy_bytes < (size_t(4) << 20)) return false;
+    const size_t dev_end_u = static_cast<size_t>(eff_dev_row + n);
+    if (dev_end_u > SIZE_MAX / kv_rs || dev_end_u > SIZE_MAX / ps) return false;
 
     // H2D uploads full contiguous rows [0, kv_rs) and [0, ps), so verify exact full non-overlapping coverage.
     if (crow > SIZE_MAX / 2u || srow > SIZE_MAX / 2u) return false;
@@ -22327,10 +22717,10 @@ bool Engine::load_q8_interleaved_pinned(void* base_codes, void* base_scales,
         if (workers_ && n_slices > 1) workers_->run(n_slices, gather);
         else gather(0);
 
-        ck(cudaMemcpyAsync(dev_codes + static_cast<size_t>(first + r0) * kv_rs, ring_c, c_bytes,
+        ck(cudaMemcpyAsync(dev_codes + static_cast<size_t>(eff_dev_row + r0) * kv_rs, ring_c, c_bytes,
                            cudaMemcpyHostToDevice, cs(st_)),
            "load_q8_interleaved_pinned codes");
-        ck(cudaMemcpyAsync(dev_scales + static_cast<size_t>(first + r0) * ps, ring_s, s_bytes,
+        ck(cudaMemcpyAsync(dev_scales + static_cast<size_t>(eff_dev_row + r0) * ps, ring_s, s_bytes,
                            cudaMemcpyHostToDevice, cs(st_)),
            "load_q8_interleaved_pinned scales");
         ck(cudaEventRecord(guard.ev[b], cs(st_)), "load_q8_interleaved_pinned record");
@@ -22352,6 +22742,7 @@ bool Engine::load_q8_interleaved_pinned(void* base_codes, void* base_scales,
     (void) first;
     (void) n;
     (void) stage_override;
+    (void) dev_row_base;
     return false;
 #endif
 }
@@ -22901,7 +23292,7 @@ size_t Engine::win_reclaim_mapped_cold(bool require_kept, uint64_t desired_phys_
     if (!met_after_pass1) {
         (void) drop_pass(refault_cands);
     }
-    if (dropped_any > 0) host_pages_dropped_ = true;
+    if (dropped_any > 0) host_pages_dropped_.store(true, std::memory_order_relaxed);
     const size_t phys_after = ram_available_phys();
     return (phys_before > 0 && phys_after > phys_before) ? (phys_after - phys_before) : 0;
 }
@@ -22957,8 +23348,8 @@ void Engine::set_paged_kv_reclaim_hook(PagedKvReclaimHook hook) {
 }
 
 void Engine::note_host_ram_ok() {
-    if (host_pages_dropped_) win_cold_pass_warmed_ = false;
-    host_pages_dropped_ = false;
+    if (host_pages_dropped_.load(std::memory_order_relaxed)) win_cold_pass_warmed_ = false;
+    host_pages_dropped_.store(false, std::memory_order_relaxed);
     host_dropped_.clear();
     if (next_) next_->note_host_ram_ok();
 }
@@ -23188,7 +23579,7 @@ size_t Engine::shrink_host_ram(size_t target_bytes) {
                     }
                 }
                 if (dropped > 0) {
-                    host_pages_dropped_ = true;
+                    host_pages_dropped_.store(true, std::memory_order_relaxed);
                     freed += dropped;
                 }
             } else {
@@ -23201,7 +23592,7 @@ size_t Engine::shrink_host_ram(size_t target_bytes) {
                     handled_win_phys = true;
                 }
 #endif
-                if (!handled_win_phys && !host_pages_dropped_) {
+                if (!handled_win_phys && !host_pages_dropped_.load(std::memory_order_relaxed)) {
                     std::vector<DropCand> cands;
                     for (size_t il = 0; il < layers_.size(); ++il) {
                         const Layer& L = layers_[il];
@@ -23229,7 +23620,7 @@ size_t Engine::shrink_host_ram(size_t target_bytes) {
                         ++dropped_cnt;
                     }
                     if (!cands.empty() && dropped_cnt == cands.size()) {
-                        host_pages_dropped_ = true;
+                        host_pages_dropped_.store(true, std::memory_order_relaxed);
                     }
                 }
             }
@@ -28762,8 +29153,8 @@ bool Engine::moe_rows_ahead(int n) const {
 
 bool Engine::read_cross_layer_prefetch(int all) const {
     const bool suppress_prefetch = prefill_bias_active(all) && opt_.cache_bias_from_rank <= 0;
-    return opt_.prefill_prefetch && !host_pages_dropped_ && !stage_uncached_ && !suppress_prefetch &&
-           !skips_engine_prefetch();
+    return opt_.prefill_prefetch && !host_pages_dropped_.load(std::memory_order_relaxed) && !stage_uncached_ &&
+           !suppress_prefetch && !skips_engine_prefetch();
 }
 
 void Engine::sync_prefill_bias() {
@@ -28942,7 +29333,8 @@ void Engine::prefetch_expert_pages(const Layer& L, const int32_t* experts, int m
 }
 
 void Engine::prefetch_layer_cold_experts(int il) const {
-    if (!opt_.prefill_prefetch || host_pages_dropped_ || pool_uncached_ || stage_uncached_ || views_.empty()) return;
+    if (!opt_.prefill_prefetch || host_pages_dropped_.load(std::memory_order_relaxed) || pool_uncached_ ||
+        stage_uncached_ || views_.empty()) return;
     if (il < 0 || il >= n_layer_ || (size_t) il >= layers_.size()) return;
     const Layer& L = layers_[(size_t) il];
     if (!L.moe_cache || L.slot.empty() || !L.exp_gate || !L.exp_up || !L.exp_down) return;
@@ -28963,7 +29355,7 @@ void Engine::prefetch_layer_cold_experts(int il) const {
     prefetch_expert_pages(L, cold.data(), cap);
 }
 
-std::vector<std::pair<const uint8_t*, size_t>> Engine::win_cold_expert_spans(int target_il) const {
+std::vector<std::pair<const uint8_t*, size_t>> Engine::win_cold_expert_spans(int target_il, size_t max_gap) const {
     std::vector<std::pair<const uint8_t*, size_t>> spans;
 #if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
     if (!gg_ || target_il < 0 || target_il >= n_layer_ || (size_t) target_il >= layers_.size()) return spans;
@@ -28978,13 +29370,12 @@ std::vector<std::pair<const uint8_t*, size_t>> Engine::win_cold_expert_spans(int
         },
         [&](const uint8_t* p, size_t bytes) { runs.emplace_back(p, bytes); });
     std::sort(runs.begin(), runs.end());
-    constexpr size_t kGap = size_t(1) << 20;
     int last_file = -1;
     for (const auto& [p, bytes] : runs) {
         const int cur_file = gg_->place(p).first;
         if (cur_file < 0) continue;
         const uint8_t* end = spans.empty() ? nullptr : spans.back().first + spans.back().second;
-        if (end && cur_file == last_file && p >= end && (size_t) (p - end) <= kGap) {
+        if (end && cur_file == last_file && p >= end && (size_t) (p - end) <= max_gap) {
             spans.back().second = (size_t) (p + bytes - spans.back().first);
         } else {
             spans.emplace_back(p, bytes);
@@ -28993,6 +29384,7 @@ std::vector<std::pair<const uint8_t*, size_t>> Engine::win_cold_expert_spans(int
     }
 #else
     (void) target_il;
+    (void) max_gap;
 #endif
     return spans;
 }
@@ -29012,7 +29404,7 @@ bool Engine::win_prefill_read_ahead_on() const {
     uint64_t total_outside = 0;
     for (const Engine* e = root; e; e = e->next_.get()) {
         if (!e->mapper_done_.load(std::memory_order_acquire)) all_mappers_done = false;
-        if (e->host_pages_dropped_) any_pages_dropped = true;
+        if (e->host_pages_dropped_.load(std::memory_order_relaxed)) any_pages_dropped = true;
         const uint64_t ob = effective_read_ahead_outside_bytes(host_ram_guard_opt_enabled(),
                                                                (uint64_t) e->outside_bytes_,
                                                                (uint64_t) e->pinned_mirror_bytes());
@@ -29288,7 +29680,21 @@ void Engine::metal_stage_copy(const Layer& L, int il, const int32_t* experts, in
 // m experts from the mapped file into the staging buffer: gate and up of each back to back from the start, the
 // downs after them.  The two pinned buffers take turns, so the workers fill one while the other uploads.  `alone`:
 // stagers_ fill them, while the workers compute experts.
-void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, bool alone, size_t at) {
+void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, bool alone, size_t at,
+                   StageStatsDelta* stats_delta) {
+    const auto add_htod = [&](int64_t bytes, int64_t cnt) {
+        if (stats_delta) {
+            stats_delta->htod_bytes += bytes;
+            stats_delta->htod_count += cnt;
+        } else {
+            stats_.htod_bytes += bytes;
+            stats_.htod_count += cnt;
+        }
+    };
+    const auto add_stage_wait = [&](double ms) {
+        if (stats_delta) stats_delta->stage_wait_ms += ms;
+        else stats_.stage_wait_ms += ms;
+    };
 #if defined(STRATA_GPU_METAL)
     if (!stage_) ensure_stage();
 #endif
@@ -29350,7 +29756,7 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
         } else {
             ck(cudaStreamSynchronize(cs(stream)), "expert staging");
         }
-        stats_.stage_wait_ms += ms_since(tw);
+        add_stage_wait(ms_since(tw));
         const int il = (int) (&L - layers_.data());
         if (!host_dropped_.empty())
             for (int j = 0; j < m; ++j) clear_host_dropped(il, (size_t) experts[j]);
@@ -29370,18 +29776,16 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
                 const size_t bytes = (size_t) r.count * step;
                 ck(cudaMemcpyAsync(sb + (size_t) r.j0 * step, r.src, bytes, cudaMemcpyHostToDevice, cs(stream)),
                    "expert staging");
-                stats_.htod_bytes += (int64_t) bytes;
-                ++stats_.htod_count;
+                add_htod((int64_t) bytes, 1);
             }
             for (const BulkPinDmaRun& r : bulk_pin_d_runs_) {
                 const size_t bytes = (size_t) r.count * L.d_bytes;
                 ck(cudaMemcpyAsync(sb + down_at + (size_t) r.j0 * L.d_bytes, r.src, bytes, cudaMemcpyHostToDevice,
                                    cs(stream)),
                    "expert staging");
-                stats_.htod_bytes += (int64_t) bytes;
-                ++stats_.htod_count;
+                add_htod((int64_t) bytes, 1);
             }
-            if (!stage_rest_.empty()) stage_rest(L, experts, stage_rest_, m, stream, alone, at);
+            if (!stage_rest_.empty()) stage_rest(L, experts, stage_rest_, m, stream, alone, at, stats_delta);
             ck(cudaMemsetAsync(sb + down_at + (size_t) m * L.d_bytes, 0, kTail, cs(stream)), "expert staging");
             return;
         }
@@ -29400,8 +29804,7 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
         const auto piece = [&](const void* src, void* dst, size_t n) {
             if (!dma && (((uintptr_t) src | (uintptr_t) dst) % 16) == 0 && n % 16 == 0) q[k++] = {src, dst, n, 0};
             else ck(cudaMemcpyAsync(dst, src, n, cudaMemcpyHostToDevice, cs(stream)), "expert staging");
-            stats_.htod_bytes += (int64_t) n;
-            ++stats_.htod_count;
+            add_htod((int64_t) n, 1);
         };
         stage_rest_.clear();
         for (int j = 0; j < m; ++j) {
@@ -29418,7 +29821,7 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
             ck(cudaGetLastError(), "expert staging");
             ck(cudaEventRecord((cudaEvent_t) gather_ev_[gather_at_], cs(stream)), "expert staging");
         }
-        if (!stage_rest_.empty()) stage_rest(L, experts, stage_rest_, m, stream, alone, at);
+        if (!stage_rest_.empty()) stage_rest(L, experts, stage_rest_, m, stream, alone, at, stats_delta);
         ck(cudaMemsetAsync(sb + down_at + (size_t) m * L.d_bytes, 0, kTail, cs(stream)), "expert staging");
         return;
     }
@@ -29436,7 +29839,7 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
         const cudaEvent_t left = (cudaEvent_t) ev_stage_[stage_turn_];
         const Clock::time_point tw = Clock::now();
         ck(cudaEventSynchronize(left), "expert staging");
-        stats_.stage_wait_ms += ms_since(tw);
+        add_stage_wait(ms_since(tw));
         // A pool slot stays stable throughout a prompt batch. Soft budgets copy from the mapping.
         const int il = (int) (&L - layers_.data());
         const auto put = [&](void* dst, const void* src, size_t bytes) {
@@ -29466,8 +29869,7 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
         ck(cudaMemcpyAsync(sb + down_at + (size_t) j0 * L.d_bytes, h + c * step, c * L.d_bytes,
                            cudaMemcpyHostToDevice, cs(stream)),
            "expert staging");
-        stats_.htod_bytes += (int64_t) (c * (step + L.d_bytes));
-        stats_.htod_count += 2;
+        add_htod((int64_t) (c * (step + L.d_bytes)), 2);
         ck(cudaEventRecord(left, cs(stream)), "expert staging");
     }
     ck(cudaMemsetAsync(sb + down_at + (size_t) m * L.d_bytes, 0, kTail, cs(stream)), "expert staging");
@@ -29487,7 +29889,20 @@ void Engine::ring_stage(const Layer& L, const int32_t* experts, int m, void* str
 // stage()'s experts `which` (their places in experts[0..m)) that the mirror lacks: through the pinned buffers one by
 // one, each to its place.
 void Engine::stage_rest(const Layer& L, const int32_t* experts, const std::vector<int>& which, int m, void* stream,
-                        bool alone, size_t at) {
+                        bool alone, size_t at, StageStatsDelta* stats_delta) {
+    const auto add_htod = [&](int64_t bytes, int64_t cnt) {
+        if (stats_delta) {
+            stats_delta->htod_bytes += bytes;
+            stats_delta->htod_count += cnt;
+        } else {
+            stats_.htod_bytes += bytes;
+            stats_.htod_count += cnt;
+        }
+    };
+    const auto add_stage_wait = [&](double ms) {
+        if (stats_delta) stats_delta->stage_wait_ms += ms;
+        else stats_.stage_wait_ms += ms;
+    };
     uint8_t* const sb = stage_ + at;
     const size_t step = L.gu_step, down_at = pad((size_t) m * step), one = L.gu2() + L.d_bytes;
     if (!host_dropped_.empty()) {
@@ -29495,6 +29910,29 @@ void Engine::stage_rest(const Layer& L, const int32_t* experts, const std::vecto
         for (int idx : which) clear_host_dropped(il, (size_t) experts[idx]);
     }
     stage_pins();
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+    const bool win_pvm_stage = (win_pvm_stage_mode() & 1) != 0;
+    const auto pvm_prefetch_chunk = [&](size_t i0, size_t c) noexcept {
+        if (!win_pvm_stage || c == 0) return;
+        try {
+            std::vector<std::pair<const uint8_t*, size_t>> pvm_ranges;
+            pvm_ranges.reserve(c * 3);
+            for (size_t ui = 0; ui < c; ++ui) {
+                const size_t e = (size_t) experts[which[i0 + ui]];
+                if (L.exp_gate && L.gu_bytes > 0)
+                    pvm_ranges.emplace_back(L.exp_gate + e * L.gu_stride, L.gu_bytes);
+                if (L.exp_up && L.u_bytes > 0)
+                    pvm_ranges.emplace_back(L.exp_up + e * L.u_stride, L.u_bytes);
+                if (L.exp_down && L.d_bytes > 0)
+                    pvm_ranges.emplace_back(L.exp_down + e * L.d_bytes, L.d_bytes);
+            }
+            win_prefetch_virtual_ranges(pvm_ranges);
+        } catch (...) {
+            // Best-effort hint only: never fail staging if hint vector allocation throws.
+        }
+    };
+#endif
     if (stage_rest_coalesce_enabled()) {
         const size_t gu2 = L.gu2();
         const size_t per_planar = stage_rest_planar_chunk_cap(chunk_bytes_, step, L.d_bytes);
@@ -29508,11 +29946,16 @@ void Engine::stage_rest(const Layer& L, const int32_t* experts, const std::vecto
                         throw std::logic_error("stage_rest: coalesced run slot index out of range");
                     }
                 }
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+                // Hint before waiting on ev_stage_ so OS read-ahead overlaps the previous chunk's H2D DMA.
+                pvm_prefetch_chunk(i0, c);
+#endif
                 stage_turn_ ^= 1;
                 uint8_t* h = h_stage_[stage_turn_];
                 const Clock::time_point tw = Clock::now();
                 ck(cudaEventSynchronize((cudaEvent_t) ev_stage_[stage_turn_]), "expert staging");
-                stats_.stage_wait_ms += ms_since(tw);
+                add_stage_wait(ms_since(tw));
                 (alone ? *stagers_ : *workers_).run((int) c, [&](int i) {
                     const size_t ui = (size_t) i;
                     const size_t e = (size_t) experts[which[i0 + ui]];
@@ -29531,8 +29974,7 @@ void Engine::stage_rest(const Layer& L, const int32_t* experts, const std::vecto
                     ck(cudaMemcpyAsync(sb + down_at + (size_t) r.j0 * L.d_bytes,
                                        h + c * step + r.k0 * L.d_bytes, d_bytes, cudaMemcpyHostToDevice, cs(stream)),
                        "expert staging");
-                    stats_.htod_bytes += (int64_t) (gu_bytes + d_bytes);
-                    stats_.htod_count += 2;
+                    add_htod((int64_t) (gu_bytes + d_bytes), 2);
                 }
                 ck(cudaEventRecord((cudaEvent_t) ev_stage_[stage_turn_], cs(stream)), "expert staging");
             }
@@ -29542,11 +29984,15 @@ void Engine::stage_rest(const Layer& L, const int32_t* experts, const std::vecto
     const int per = (int) std::max<size_t>(chunk_bytes_ / one, 1);
     for (size_t i0 = 0; i0 < which.size(); i0 += (size_t) per) {
         const size_t c = std::min((size_t) per, which.size() - i0);
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+        pvm_prefetch_chunk(i0, c);
+#endif
         stage_turn_ ^= 1;
         uint8_t* h = h_stage_[stage_turn_];
         const Clock::time_point tw = Clock::now();
         ck(cudaEventSynchronize((cudaEvent_t) ev_stage_[stage_turn_]), "expert staging");
-        stats_.stage_wait_ms += ms_since(tw);
+        add_stage_wait(ms_since(tw));
         (alone ? *stagers_ : *workers_).run((int) c, [&](int i) {
             const size_t e = (size_t) experts[which[i0 + (size_t) i]];
             uint8_t* d = h + (size_t) i * one;
@@ -29561,8 +30007,7 @@ void Engine::stage_rest(const Layer& L, const int32_t* experts, const std::vecto
                                cs(stream)),
                "expert staging");
         }
-        stats_.htod_bytes += (int64_t) (c * one);
-        stats_.htod_count += (int64_t) (2 * c);
+        add_htod((int64_t) (c * one), (int64_t) (2 * c));
         ck(cudaEventRecord((cudaEvent_t) ev_stage_[stage_turn_], cs(stream)), "expert staging");
     }
 }
@@ -31836,7 +32281,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     const int rc = bounds[n_cached];   // the rows of the cached experts
     stats_.batch_cached += rc;
     stats_.batch_staged += rg - rc;
-    if (opt_.prefill_prefetch && n_round > 0 && !host_pages_dropped_ && !ring) {
+    if (opt_.prefill_prefetch && n_round > 0 && !host_pages_dropped_.load(std::memory_order_relaxed) && !ring) {
         // Mirror card()'s round staging order so we prefetch the exact next round card() will actually stage.
         // When early==true, round 0 was already staged ahead; still prefetch round 1 when n_round > 1.
         int pf_kept = -1;
@@ -36802,7 +37247,7 @@ void Engine::run(const int32_t* tokens, int n) {
 #endif
     }
 #if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
-    if (win_run_ahead && !host_pages_dropped_) win_cold_pass_warmed_ = true;
+    if (win_run_ahead && !host_pages_dropped_.load(std::memory_order_relaxed)) win_cold_pass_warmed_ = true;
 #endif
     if (pending.active) {
         defer_finish(pending);
@@ -42145,6 +42590,22 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     // layer il+1 behind layer il's multi-pack GPU compute with periodic cudaEventQuery WDDM kicks while waiting,
     // then VirtualUnlock layer il's non-kept cold pages back to Windows Standby RAM so working set stays bounded.
     const bool win_layer_ahead = (n_packs >= 2) && gg_ != nullptr && win_prefill_read_ahead_on();
+#if !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+    const int win_pvm_mode = win_pvm_stage_mode();
+    const uint64_t pvm_min_free_2x =
+        host_min_free_bytes_ <= (UINT64_MAX / 2u) ? (host_min_free_bytes_ * 2u) : UINT64_MAX;
+    const uint64_t pvm_base_floor =
+        std::max<uint64_t>(uint64_t(4) << 30, win_release_cold_keep_floor(host_min_free_bytes_));
+    const uint64_t pvm_keep_floor =
+        (cuda_agg_ok && cuda_agg_win_outer) ? std::max<uint64_t>(pvm_base_floor, pvm_min_free_2x) : pvm_base_floor;
+    const bool win_layer_pvm =
+        (n_packs >= 2) && gg_ != nullptr && (win_pvm_mode & 2) != 0 && !all_cached() && !pool_uncached_ &&
+        !stage_uncached_ &&
+        should_win_pvm_cross_layer(win_pvm_mode, all_cached(), pool_uncached_, stage_uncached_,
+                                   (uint64_t) ram_available_phys(), pvm_keep_floor);
+#else
+    const bool win_layer_pvm = false;
+#endif
     const bool win_layer_release = (n_packs >= 2) && soft_mmap_ && !all_cached();
     struct WinLayerAhead {
         std::mutex m;
@@ -42161,6 +42622,62 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         }
         ~WinLayerAhead() { cancel_and_join(); }
     } win_ahead;
+    // Non-blocking fire-and-hint PrefetchVirtualMemory read-ahead for the next MoE layer's cold experts.
+    // Takes priority over win_layer_ahead so we never run throwaway ReadFile copies on top of PVM hints.
+#if !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+    auto step_win_pvm_ahead = [&](int il, bool moe_cache_only) {
+        if (!win_layer_pvm || il >= n_layer_) return;
+        const auto has_moe = [&](int idx) {
+            const Layer& ly = layers_[(size_t) idx];
+            return moe_cache_only ? ly.moe_cache : ly.moe;
+        };
+        if (!has_moe(il)) return;
+        const uint64_t avail = (uint64_t) ram_available_phys();
+        if (avail == 0 || avail < pvm_keep_floor) {
+            if (win_ahead.il >= 0) win_ahead.cancel.store(true, std::memory_order_relaxed);
+            return;
+        }
+        if (win_ahead.il >= 0) {
+            if (!win_ahead.done.load(std::memory_order_acquire)) {
+                if (win_ahead.il <= il) win_ahead.cancel.store(true, std::memory_order_relaxed);
+                return;
+            }
+            if (win_ahead.thr.joinable()) win_ahead.thr.join();
+            win_ahead.il = -1;
+        }
+        const int lim = std::min(hi_, n_layer_);
+        for (int next_il = il + 1; next_il < lim; ++next_il) {
+            if (!has_moe(next_il)) continue;
+            auto next_spans = win_cold_expert_spans(next_il, /*max_gap=*/0);
+            if (!next_spans.empty()) {
+                win_ahead.cancel.store(false, std::memory_order_relaxed);
+                win_ahead.done.store(false, std::memory_order_release);
+                win_ahead.il = next_il;
+                try {
+                    win_ahead.thr = std::jthread([spans = std::move(next_spans), &win_ahead]() {
+                        struct SignalDone {
+                            WinLayerAhead& w;
+                            ~SignalDone() {
+                                {
+                                    std::lock_guard<std::mutex> lk(w.m);
+                                    w.done.store(true, std::memory_order_release);
+                                }
+                                w.cv.notify_all();
+                            }
+                        } sig{win_ahead};
+                        win_prefetch_virtual_ranges(spans, &win_ahead.cancel);
+                    });
+                } catch (...) {
+                    win_ahead.done.store(true, std::memory_order_release);
+                    win_ahead.il = -1;
+                }
+            }
+            break;
+        }
+    };
+#else
+    auto step_win_pvm_ahead = [](int, bool) noexcept {};
+#endif
 #endif
 #if defined(STRATA_GPU_METAL)
     if (!all_cached() && mmq_) ensure_stage();
@@ -42705,6 +43222,10 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
 
 #if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
             auto step_win_ahead = [&](int il) {
+                if (win_layer_pvm) {
+                    step_win_pvm_ahead(il, /*moe_cache_only=*/false);
+                    return;
+                }
                 if (!win_layer_ahead || il >= n_layer_ || !layers_[(size_t) il].moe) return;
                 if (win_ahead.il == il) {
                     wddm_wait_with_kick(win_ahead.m, win_ahead.cv, win_ahead.done, "WDDM prefill sync");
@@ -42901,6 +43422,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
 
                     const bool win_ring_on = win_is_agg && cuda_agg_ring_stage_ >= 2 && !all_cached() &&
                                              stage_ != nullptr && up_ != nullptr && cuda_agg_ring_nonblocking_stage();
+                    const bool win_ring_async_opt = win_ring_on && resolve_cuda_agg_async_stage();
                     const size_t ring_slot_stride =
                         win_ring_on ? cuda_agg_ring_slot_stride(stage_bytes_, cuda_agg_ring_stage_) : 0;
 
@@ -42909,6 +43431,11 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                         int K = 0;
                         size_t slot_stride = 0;
                         int n_layers = 0;
+                        bool async_opt = false;
+                        std::function<void()> async_task{};   // kept alive until aside_->finish() (Aside::start stores &fn)
+                        StageStatsDelta async_stats{};        // kept alive until aside_->finish()
+                        bool async_pending = false;
+                        int async_slot = -1;
                         int next_slot = 0;
                         int in_flight = 0;
                         bool slot_used[kCudaAggRingStageMax] = {};
@@ -42920,15 +43447,61 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                         std::vector<int> layer_enqueued;
                         std::vector<std::vector<CudaAggRingSlotChunk>> queued;
 
-                        RingStagePipe(Engine& eng, int k_slots, size_t stride, int n_lay)
+                        RingStagePipe(Engine& eng, int k_slots, size_t stride, int n_lay, bool use_async = false)
                             : e(eng),
                               K(k_slots),
                               slot_stride(stride),
                               n_layers(n_lay),
+                              async_opt(use_async),
                               planned((size_t) std::max(0, n_lay), 0u),
                               layer_chunks((size_t) std::max(0, n_lay)),
                               layer_enqueued((size_t) std::max(0, n_lay), 0),
                               queued((size_t) std::max(0, n_lay)) {}
+
+                        bool async_eligible() const noexcept {
+                            if (!async_opt || e.aside_ == nullptr || e.stagers_ == nullptr || e.stage_decode_lent_) {
+                                return false;
+                            }
+                            for (const Ahead& g : e.ahead_) {
+                                if (g.il >= 0) return false;
+                            }
+                            return true;
+                        }
+
+                        void fold_async_stats() noexcept {
+                            e.stats_.htod_bytes += async_stats.htod_bytes;
+                            e.stats_.htod_count += async_stats.htod_count;
+                            e.stats_.stage_wait_ms += async_stats.stage_wait_ms;
+                            async_stats = {};
+                        }
+
+                        void finish_async() {
+                            if (!async_pending) return;
+                            async_pending = false;
+                            const int s = async_slot;
+                            async_slot = -1;
+                            try {
+                                e.aside_->finish();
+                            } catch (...) {
+                                fold_async_stats();
+                                if (s >= 0 && s < K && slot_busy[s]) {
+                                    slot_busy[s] = false;
+                                    if (in_flight > 0) --in_flight;
+                                }
+                                throw;
+                            }
+                            fold_async_stats();
+                        }
+
+                        void finish_async_nothrow() noexcept {
+                            if (!async_pending) return;
+                            async_pending = false;
+                            async_slot = -1;
+                            try {
+                                e.aside_->finish();
+                            } catch (...) {}
+                            fold_async_stats();
+                        }
 
                         int per_slot_for(int il) const noexcept {
                             if (K < 2 || slot_stride == 0 || il < 0 || il >= n_layers) return 0;
@@ -42959,7 +43532,8 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                             return !slot_busy[s];
                         }
 
-                        void enqueue_chunk(int target_il, int chunk_off, int chunk_cnt) {
+                        void enqueue_chunk(int target_il, int chunk_off, int chunk_cnt, bool allow_async = false) {
+                            if (async_pending) finish_async();
                             if (K < 2 || in_flight >= K) {
                                 throw std::logic_error("cuda_agg ring stage: ring full");
                             }
@@ -42967,10 +43541,69 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                             if (slot_busy[s]) {
                                 throw std::logic_error("cuda_agg ring stage: slot still busy");
                             }
-                            if (slot_used[s]) {
+                            const bool do_wait_free = slot_used[s];
+                            const bool do_wait_fresh = (!do_wait_free && need_ev_free_on_fresh && e.ev_free_);
+                            Layer& target_L = e.layers_[(size_t) target_il];
+                            const int32_t* const exp_ptr = target_L.ahead.data() + chunk_off;
+                            const bool run_async = allow_async && async_eligible();
+                            if (run_async) {
+                                Engine* const ep = &e;
+                                Layer* const lp = &target_L;
+                                const size_t dst_off = (size_t) s * slot_stride;
+                                async_stats = {};
+                                StageStatsDelta* const ds = &async_stats;
+                                async_task = [ep, lp, exp_ptr, chunk_cnt, dst_off, s, do_wait_free, do_wait_fresh, ds]() {
+                                    ck(cudaSetDevice(ep->device_), "cuda_agg ring stage");
+                                    if (do_wait_free) {
+                                        ck(cudaStreamWaitEvent(cs(ep->up_), (cudaEvent_t) ep->ev_agg_ring_free_[s], 0),
+                                           "cuda_agg ring free wait");
+                                    } else if (do_wait_fresh) {
+                                        ck(cudaStreamWaitEvent(cs(ep->up_), (cudaEvent_t) ep->ev_free_, 0),
+                                           "cuda_agg ring ev_free wait");
+                                    }
+                                    struct RingFlagGuard {
+                                        bool& flag;
+                                        bool prev;
+                                        explicit RingFlagGuard(bool& f) : flag(f), prev(f) { flag = true; }
+                                        ~RingFlagGuard() { flag = prev; }
+                                    } ring_guard(ep->ring_staging_);
+                                    ep->ring_il_ = -1;
+                                    ep->stage(*lp, exp_ptr, chunk_cnt, ep->up_, /*alone=*/true, dst_off, ds);
+                                    ck(cudaEventRecord((cudaEvent_t) ep->ev_agg_ring_ready_[s], cs(ep->up_)),
+                                       "cuda_agg ring ready");
+                                };
+                                const bool prev_need_ev_free = need_ev_free_on_fresh;
+                                const bool prev_any_up_work = any_up_work;
+                                if (do_wait_fresh) need_ev_free_on_fresh = false;
+                                any_up_work = true;
+                                ++next_slot;
+                                ++in_flight;
+                                slot_busy[s] = true;
+                                queued[(size_t) target_il].push_back({s, chunk_off, chunk_cnt});
+                                ++layer_enqueued[(size_t) target_il];
+                                async_pending = true;
+                                async_slot = s;
+                                try {
+                                    e.aside_->start(async_task);
+                                } catch (...) {
+                                    async_pending = false;
+                                    async_slot = -1;
+                                    async_stats = {};
+                                    slot_busy[s] = false;
+                                    if (in_flight > 0) --in_flight;
+                                    if (next_slot > 0) --next_slot;
+                                    if (!queued[(size_t) target_il].empty()) queued[(size_t) target_il].pop_back();
+                                    if (layer_enqueued[(size_t) target_il] > 0) --layer_enqueued[(size_t) target_il];
+                                    need_ev_free_on_fresh = prev_need_ev_free;
+                                    any_up_work = prev_any_up_work;
+                                    throw;
+                                }
+                                return;
+                            }
+                            if (do_wait_free) {
                                 ck(cudaStreamWaitEvent(cs(e.up_), (cudaEvent_t) e.ev_agg_ring_free_[s], 0),
                                    "cuda_agg ring free wait");
-                            } else if (need_ev_free_on_fresh && e.ev_free_) {
+                            } else if (do_wait_fresh) {
                                 ck(cudaStreamWaitEvent(cs(e.up_), (cudaEvent_t) e.ev_free_, 0),
                                    "cuda_agg ring ev_free wait");
                                 need_ev_free_on_fresh = false;
@@ -42983,8 +43616,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                             } ring_guard(e.ring_staging_);
                             e.ring_il_ = -1;
                             any_up_work = true;
-                            Layer& target_L = e.layers_[(size_t) target_il];
-                            e.stage(target_L, target_L.ahead.data() + chunk_off, chunk_cnt, e.up_, /*alone=*/false,
+                            e.stage(target_L, exp_ptr, chunk_cnt, e.up_, /*alone=*/false,
                                     (size_t) s * slot_stride);
                             ck(cudaEventRecord((cudaEvent_t) e.ev_agg_ring_ready_[s], cs(e.up_)),
                                "cuda_agg ring ready");
@@ -42995,19 +43627,63 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                             ++layer_enqueued[(size_t) target_il];
                         }
 
-                        bool enqueue_next_for(int target_il) {
+                        bool chunk_needs_stage_rest(int target_il, int chunk_off, int chunk_cnt) const noexcept {
+                            if (target_il < 0 || target_il >= n_layers || chunk_off < 0 || chunk_cnt < 0) return true;
+                            const Layer& target_L = e.layers_[(size_t) target_il];
+                            if ((size_t) chunk_off > target_L.ahead.size() ||
+                                (size_t) chunk_cnt > target_L.ahead.size() - (size_t) chunk_off) {
+                                return true;
+                            }
+                            if (!e.bulk_pin_empty()) {
+                                for (int i = 0; i < chunk_cnt; ++i) {
+                                    const int32_t e_id = target_L.ahead[(size_t) (chunk_off + i)];
+                                    if (e_id < 0 || e_id >= e.n_expert_ || !e.bulk_pin_has(target_il, e_id)) {
+                                        return true;
+                                    }
+                                }
+                                return false;
+                            }
+                            if (!e.mirror_of_.empty()) {
+                                for (int i = 0; i < chunk_cnt; ++i) {
+                                    const int32_t e_id = target_L.ahead[(size_t) (chunk_off + i)];
+                                    if (e_id < 0 || e_id >= e.n_expert_ || !e.mirror(target_il, e_id)) {
+                                        return true;
+                                    }
+                                }
+                                return false;
+                            }
+                            return true;
+                        }
+
+                        bool enqueue_next_for(int target_il, bool allow_async = false) {
                             if (target_il < 0 || target_il >= n_layers) return false;
                             ensure_planned(target_il);
                             const int idx = layer_enqueued[(size_t) target_il];
                             const auto& ch = layer_chunks[(size_t) target_il];
                             if (idx >= (int) ch.size() || !can_enqueue()) return false;
-                            enqueue_chunk(target_il, ch[(size_t) idx].offset, ch[(size_t) idx].count);
+                            enqueue_chunk(target_il, ch[(size_t) idx].offset, ch[(size_t) idx].count, allow_async);
                             return true;
                         }
 
                         void prepare_layer(int il) {
                             ensure_planned(il);
-                            const int want_init = std::min((int) layer_chunks[(size_t) il].size(), K - 1);
+                            const auto& ch = layer_chunks[(size_t) il];
+                            const int want_init = std::min((int) ch.size(), K - 1);
+                            if (async_eligible()) {
+                                if (async_pending) return;
+                                while (layer_enqueued[(size_t) il] < want_init && can_enqueue()) {
+                                    const int idx = layer_enqueued[(size_t) il];
+                                    const CudaAggRingChunk& c = ch[(size_t) idx];
+                                    if (chunk_needs_stage_rest(il, c.offset, c.count)) {
+                                        if (cuda_agg_ring_can_kick_async(true, async_pending, in_flight, K)) {
+                                            enqueue_chunk(il, c.offset, c.count, /*allow_async=*/true);
+                                        }
+                                        return;
+                                    }
+                                    enqueue_chunk(il, c.offset, c.count, /*allow_async=*/false);
+                                }
+                                return;
+                            }
                             while (layer_enqueued[(size_t) il] < want_init && can_enqueue()) {
                                 enqueue_next_for(il);
                             }
@@ -43015,6 +43691,38 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
 
                         void fill_lookahead(int cur_il, int next_il, int max_in_flight) {
                             const int cap = std::min(K, max_in_flight);
+                            if (async_eligible()) {
+                                if (async_pending) return;
+                                while (in_flight < cap && can_enqueue()) {
+                                    int target_il = -1;
+                                    if (cur_il >= 0 && cur_il < n_layers) {
+                                        ensure_planned(cur_il);
+                                        if (layer_enqueued[(size_t) cur_il] <
+                                            (int) layer_chunks[(size_t) cur_il].size()) {
+                                            target_il = cur_il;
+                                        }
+                                    }
+                                    if (target_il < 0 && next_il >= 0 && next_il < n_layers &&
+                                        layer_eligible(next_il)) {
+                                        ensure_planned(next_il);
+                                        if (layer_enqueued[(size_t) next_il] <
+                                            (int) layer_chunks[(size_t) next_il].size()) {
+                                            target_il = next_il;
+                                        }
+                                    }
+                                    if (target_il < 0) break;
+                                    const int idx = layer_enqueued[(size_t) target_il];
+                                    const CudaAggRingChunk& c = layer_chunks[(size_t) target_il][(size_t) idx];
+                                    if (chunk_needs_stage_rest(target_il, c.offset, c.count)) {
+                                        if (cuda_agg_ring_can_kick_async(true, async_pending, in_flight, cap)) {
+                                            enqueue_chunk(target_il, c.offset, c.count, /*allow_async=*/true);
+                                        }
+                                        return;
+                                    }
+                                    enqueue_chunk(target_il, c.offset, c.count, /*allow_async=*/false);
+                                }
+                                return;
+                            }
                             while (in_flight < cap && can_enqueue()) {
                                 if (enqueue_next_for(cur_il)) continue;
                                 if (next_il >= 0 && layer_eligible(next_il) && enqueue_next_for(next_il)) continue;
@@ -43024,13 +43732,15 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
 
                         CudaAggRingSlotChunk acquire_chunk(int il, int ci, int next_il, bool has_overflow) {
                             const int la_il = has_overflow ? -1 : next_il;
+                            if (async_pending) finish_async();
                             while (layer_enqueued[(size_t) il] <= ci) {
-                                if (!enqueue_next_for(il)) {
+                                if (!enqueue_next_for(il, /*allow_async=*/false)) {
                                     throw std::logic_error("cuda_agg ring stage: failed to enqueue current chunk");
                                 }
                             }
+                            const CudaAggRingSlotChunk out = queued[(size_t) il][(size_t) ci];
                             fill_lookahead(il, la_il, K);
-                            return queued[(size_t) il][(size_t) ci];
+                            return out;
                         }
 
                         void release_chunk(int il, int slot, int next_il, bool has_overflow) {
@@ -43048,6 +43758,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                         void mark_up_drained() noexcept { any_up_work = false; }
 
                         void reset_for_overflow() {
+                            finish_async();
                             if (in_flight > 0 && e.up_) {
                                 ck(cudaStreamSynchronize(cs(e.up_)), "cuda_agg ring overflow drain");
                                 any_up_work = false;
@@ -43057,6 +43768,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
 
                         void drain_for_non_ring() {
                             if (K < 2) return;
+                            finish_async();
                             if ((in_flight > 0 || any_up_work) && e.up_) {
                                 ck(cudaStreamSynchronize(cs(e.up_)), "cuda_agg ring drain");
                                 any_up_work = false;
@@ -43066,6 +43778,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
 
                         ~RingStagePipe() {
                             if (K < 2) return;
+                            finish_async_nothrow();
                             e.ring_staging_ = false;
                             e.ring_il_ = -1;
                             e.staged_il_ = -1;
@@ -43096,7 +43809,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                             need_ev_free_on_fresh = true;
                         }
                     } ring_pipe{*this, win_ring_on ? cuda_agg_ring_stage_ : 0, ring_slot_stride,
-                                win_ring_on ? n_layer_ : 0};
+                                win_ring_on ? n_layer_ : 0, win_ring_async_opt};
 
                     bool prev_deferred = false;
                     for (int k = 0; k < turns; ++k) {
@@ -43108,6 +43821,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                             defer_save_flush.flush(/*sync_stream=*/true);
 #endif
                             if (up_) {
+                                ring_pipe.finish_async();
                                 ck(cudaStreamSynchronize(cs(up_)), "read");
                                 ring_pipe.mark_up_drained();
                             }
@@ -43169,6 +43883,8 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                             const uint64_t keep_floor = std::max<uint64_t>(uint64_t(4) << 30, min_free_2x);
                             if (!(cuda_agg_ring_stage_ > 0 &&
                                   static_cast<uint64_t>(ram_available_phys()) >= keep_floor)) {
+                                ring_pipe.finish_async();
+                                if (win_layer_pvm && win_ahead.il == il) win_ahead.cancel_and_join();
                                 win_release_cold_layer_pages(il);
                             }
                         }
@@ -43181,6 +43897,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                         defer_save_flush.flush();
 #endif
                         if (up_) {
+                            ring_pipe.finish_async();
                             ck(cudaStreamSynchronize(cs(up_)), "read");
                             ring_pipe.mark_up_drained();
                         }
@@ -43303,6 +44020,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                     }
 #if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
                     if (win_layer_release && il < n_layer_ && layers_[(size_t) il].moe) {
+                        if (win_layer_pvm && win_ahead.il == il) win_ahead.cancel_and_join();
                         win_release_cold_layer_pages(il);
                     }
 #endif
@@ -43478,7 +44196,9 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 return false;
             }
 #if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
-            if (win_layer_ahead && il < n_layer_ && layers_[(size_t) il].moe_cache) {
+            if (win_layer_pvm && il < n_layer_ && layers_[(size_t) il].moe_cache) {
+                step_win_pvm_ahead(il, /*moe_cache_only=*/true);
+            } else if (win_layer_ahead && il < n_layer_ && layers_[(size_t) il].moe_cache) {
                 if (win_ahead.il == il) {
                     wddm_wait_with_kick(win_ahead.m, win_ahead.cv, win_ahead.done, "WDDM prefill sync");
                     if (win_ahead.thr.joinable()) win_ahead.thr.join();
@@ -43700,12 +44420,13 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             }
 #if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
             if (win_layer_release && il < n_layer_ && layers_[(size_t) il].moe_cache) {
+                if (win_layer_pvm && win_ahead.il == il) win_ahead.cancel_and_join();
                 win_release_cold_layer_pages(il);
             }
 #endif
         }
 #if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
-        if (win_layer_ahead && !host_pages_dropped_) win_cold_pass_warmed_ = true;
+        if (win_layer_ahead && !win_layer_pvm && !host_pages_dropped_.load(std::memory_order_relaxed)) win_cold_pass_warmed_ = true;
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
         if ((cuda_agg_ok ? cuda_agg_host_res : host) && !uma_res) ck(cudaStreamSynchronize(cs(rs_)), "read");
@@ -43767,6 +44488,10 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     for (int j = 0; j < n_co; ++j) stats_.tokens += co[j].n;
     r_ = r0;
     pos_ = pos0;
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+    if (win_layer_pvm) win_ahead.cancel_and_join();
+#endif
     if (next_) {
         next_->pass_ = host ? h_res_buf_.ptr : h_pass_;
         next_->pass_at_ = pos0;
