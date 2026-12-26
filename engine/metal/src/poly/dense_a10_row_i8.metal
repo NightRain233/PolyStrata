@@ -136,18 +136,16 @@ kernel decltype(poly_a10_row_i8_quant_impl<false>) poly_a10_row_i8_quant_impl<fa
 template [[host_name("poly_a10_row_i8_h_to_i8")]]
 kernel decltype(poly_a10_row_i8_quant_impl<true>) poly_a10_row_i8_quant_impl<true>;
 
-// Row-INT8 matmul2d<32, 16, 128, mode::multiply_accumulate> into int32_t across all K.
-// Grid: {total_tiles_16, 1, ceil(rows / 32)}, Threads: 128 (K_SG=4).
+// Row-INT8 matmul2d<TM, TN, TK, mode::multiply_accumulate> into int32_t across all K.
+// Grid: {total_tiles_TN, 1, ceil(rows / TM)}, Threads: K_SG * 32.
 // Single sa*sw scale multiply at final write. Handles arbitrary row/no tails.
-kernel void poly_a10_row_i8_32x16_tk128_k4(constant DenseA10RowI8Args& a [[buffer(0)]],
-                                           uint3 tg [[threadgroup_position_in_grid]],
-                                           ushort sg [[simdgroup_index_in_threadgroup]],
-                                           ushort lane [[thread_index_in_simdgroup]]) {
+template <int TM, int TN, int TK, int K_SG>
+kernel void poly_a10_row_i8_gemm_impl(constant DenseA10RowI8Args& a [[buffer(0)]],
+                                      uint3 tg [[threadgroup_position_in_grid]],
+                                      ushort sg [[simdgroup_index_in_threadgroup]],
+                                      ushort lane [[thread_index_in_simdgroup]]) {
     (void) lane;
-    constexpr int TM = 32;
-    constexpr int TN = 16;
-    constexpr int TK = 128;
-    constexpr int K_SG = 4;
+    static_assert(K_SG >= 2, "K_SG must be >= 2 for s_red");
 
     int j = 0;
     int n0 = int(tg.x) * TN;
@@ -212,3 +210,7 @@ kernel void poly_a10_row_i8_32x16_tk128_k4(constant DenseA10RowI8Args& a [[buffe
         }
     }
 }
+template [[host_name("poly_a10_row_i8_32x16_tk128_k4")]]
+kernel decltype(poly_a10_row_i8_gemm_impl<32, 16, 128, 4>) poly_a10_row_i8_gemm_impl<32, 16, 128, 4>;
+template [[host_name("poly_a10_row_i8_32x32_tk128_k2")]]
+kernel decltype(poly_a10_row_i8_gemm_impl<32, 32, 128, 2>) poly_a10_row_i8_gemm_impl<32, 32, 128, 2>;

@@ -14568,7 +14568,7 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
                  router_uses_bf16_a10)) {
                 ffn_xh = poly::metal_dense_a10_to_half(xn_, n_embd_, n, st_, /*use_sh_slot=*/false);
             }
-            if (!ffn_xh && router_no_a10 && want_sh_b32) {
+            if (!ffn_xh && router_no_a10 && want_sh_b32 && !want_sh_row_i8) {
                 ffn_xh = poly::metal_dense_a10_b32_to_half(xn_, n_embd_, n, st_);
             }
             ffn_xh_ = ffn_xh;
