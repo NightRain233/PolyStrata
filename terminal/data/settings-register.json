@@ -49229,6 +49229,45 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_CUDA_COW_PINNED_RING",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 22061,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 24685,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "cuda/poly",
+   "note": "Default OFF (0); set =1/true/on/yes on CUDA to accelerate Qwen4 KV CoW (2-segment interleaved Q8_0 slab) save_card_rows/load_card_rows via the pinned staging row ring (fails closed to legacy paths when disabled or unsupported; engine/src/poly/qwen4.cpp, engine.cpp).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_CUDA_DRAFT_GRAPH",
    "backends": [
     "cuda"
@@ -49734,6 +49773,72 @@
    "status": "rollback",
    "owner": "poly",
    "note": "Tiled grouped MoE decode GEMM on CUDA. Default ON on verified sm120-96g-linux under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_CUDA_PINNED_PARK",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 21807,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "cuda/poly",
+   "note": "Default OFF (0); set =1/true/on/yes on single-card CUDA to park/restore full Qwen4 KV rows directly via externally-owned flat pinned host buffers from PinnedParkPool instead of chunked row-ring copies (falls back cleanly when disabled, over budget, or unsupported; engine/src/poly/engine.cpp, qwen4.cpp, conversations.hpp).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_CUDA_PINNED_PARK_MIB",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 21861,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "cuda/poly",
+   "note": "Optional per-engine PinnedParkPool pinned host arena budget override in MiB for STRATA_POLY_CUDA_PINNED_PARK=1 (0/unset=use engine default budget min(park_mib, 4096); positive values clamped to [1, 131072] MiB; invalid/negative values fail closed; engine/src/poly/engine.cpp).",
    "retire_after": "",
    "retired_in": ""
   },

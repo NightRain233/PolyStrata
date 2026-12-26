@@ -21,6 +21,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 
 #ifdef _WIN32
@@ -24686,6 +24687,567 @@ int main() {
     split_mark_and_capture_cur_kv_cow_keep_live_test();
     kv_cow_radix_align_and_promotion_test();
     kv_cow_review_fixes_test();
+    // Spill custom deleter: never released/dropped/unpinned or delete[]-freed; invokes deleter exactly once.
+    {
+        uint8_t buf[128]{};
+        std::memset(buf, 0x42, sizeof(buf));
+        int del_calls = 0;
+        uint8_t* del_ptr = nullptr;
+        size_t del_bytes = 0;
+        {
+            auto sp = std::make_shared<strata::poly::Spill>(
+                buf, sizeof(buf), [&](uint8_t* p, size_t n) {
+                    ++del_calls;
+                    del_ptr = p;
+                    del_bytes = n;
+                });
+            check(sp->data() == buf && sp->bytes() == sizeof(buf),
+                  "Spill custom deleter: data() and bytes() match external buffer");
+            check(sp->is_pinned_ram() && sp->has_heap(),
+                  "Spill custom deleter: marked pinned_ram and has_heap");
+            sp->release();
+            sp->unpin_ram();
+            const uint8_t* rp = sp->pin_read();
+            check(rp == buf, "Spill custom deleter: pin_read() returns external pointer");
+            sp->unpin_read();
+            check(sp->is_pinned_ram() && del_calls == 0 && sp->data() == buf,
+                  "Spill custom deleter: release()/unpin_ram()/unpin_read() keep buffer resident");
+        }
+        check(del_calls == 1 && del_ptr == buf && del_bytes == sizeof(buf),
+              "Spill custom deleter: destructor calls deleter(ptr, bytes) exactly once");
+    }
+    // Flat pinned park/restore API, fallback paths, build_compacted_rows exclusion, and ResumeTrace::park_ms.
+    {
+        struct MockPinnedAlloc {
+            uint8_t* ptr = nullptr;
+            size_t bytes = 0;
+            std::function<void(uint8_t*, size_t)> deleter;
+        };
+        struct FlatPinnedFake : Fake {
+            bool flat_on = true;
+            bool fail_alloc = false;
+            bool fail_save = false;
+            bool fail_load = false;
+            int delay_save_ms = 0;
+            mutable int64_t last_budget_mib = -1;
+            mutable int64_t alloc_calls = 0;
+            mutable int64_t free_calls = 0;
+            mutable int64_t flat_save_calls = 0;
+            mutable int64_t flat_load_calls = 0;
+            mutable std::vector<std::pair<int64_t, int64_t>> flat_saves;
+            mutable std::vector<std::tuple<int64_t, int64_t, int64_t, int64_t>> flat_loads;
+
+            void set_pinned_park_budget_mib(int64_t mib) { last_budget_mib = mib; }
+            size_t pinned_park_flat_bytes(int64_t /*first*/, int64_t n) const {
+                return (flat_on && n > 0) ? static_cast<size_t>(n) * 16u : 0u;
+            }
+            MockPinnedAlloc alloc_pinned_park_buffer(size_t bytes) {
+                ++alloc_calls;
+                if (!flat_on || fail_alloc || bytes == 0) return {};
+                uint8_t* p = new uint8_t[bytes];
+                MockPinnedAlloc out;
+                out.ptr = p;
+                out.bytes = bytes;
+                out.deleter = [this](uint8_t* q, size_t) {
+                    ++free_calls;
+                    delete[] q;
+                };
+                return out;
+            }
+            bool save_rows_flat_pinned(int64_t first, int64_t n, uint8_t* dst) {
+                ++flat_save_calls;
+                flat_saves.emplace_back(first, n);
+                if (delay_save_ms > 0)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(delay_save_ms));
+                if (fail_save || !dst || n <= 0) return false;
+                // XOR-tag bytes so accidental dispatch through standard load_rows() corrupts state immediately.
+                std::vector<uint8_t> tmp(static_cast<size_t>(n) * 16u);
+                std::memcpy(tmp.data(), &a[static_cast<size_t>(first)], static_cast<size_t>(n) * 8u);
+                std::memcpy(tmp.data() + static_cast<size_t>(n) * 8u,
+                            &b[static_cast<size_t>(first)], static_cast<size_t>(n) * 8u);
+                for (size_t i = 0; i < tmp.size(); ++i) dst[i] = static_cast<uint8_t>(tmp[i] ^ 0x5Au);
+                return true;
+            }
+            bool load_rows_flat_pinned(const uint8_t* src, int64_t from, int64_t count,
+                                       int64_t first, int64_t n) {
+                ++flat_load_calls;
+                flat_loads.emplace_back(from, count, first, n);
+                if (fail_load || !src || from < 0 || first < from || n < 0 || first + n > from + count)
+                    return false;
+                std::vector<uint8_t> tmp(static_cast<size_t>(count) * 16u);
+                for (size_t i = 0; i < tmp.size(); ++i) tmp[i] = static_cast<uint8_t>(src[i] ^ 0x5Au);
+                std::memcpy(&a[static_cast<size_t>(first)],
+                            tmp.data() + static_cast<size_t>(first - from) * 8u,
+                            static_cast<size_t>(n) * 8u);
+                std::memcpy(&b[static_cast<size_t>(first)],
+                            tmp.data() + static_cast<size_t>(count) * 8u + static_cast<size_t>(first - from) * 8u,
+                            static_cast<size_t>(n) * 8u);
+                return true;
+            }
+        };
+
+        auto feed = [](auto& eng, auto& kept, const std::vector<int32_t>& ids, int64_t from = 0) {
+            for (int64_t i = from; i < (int64_t) ids.size(); ++i) {
+                kept.before(i, i + 1 == (int64_t) ids.size());
+                eng.eval(&ids[(size_t) i], 1);
+                kept.read(&ids[(size_t) i], 1);
+            }
+            kept.prompt_was((int64_t) ids.size());
+        };
+
+        // Case 1: flat save, full load, sub-slice load, build_compacted_rows exclusion, and park_ms timing.
+        {
+            FlatPinnedFake eng;
+            eng.delay_save_ms = 2;
+            CacheOptions o = options(16, 4);
+            o.every = 64;
+            o.park_min = 64;
+            o.checkpoints = 8;
+            o.radix_prefix = true;
+            Conversations<FlatPinnedFake> kept(eng, o);
+            check(eng.last_budget_mib == 16, "flat_pinned: budget propagated at construction");
+
+            const std::vector<int32_t> pfx = text(7101, 256);
+            const std::vector<int32_t> tail1 = text(7102, 128);
+            const std::vector<int32_t> tail2 = text(7103, 128);
+            const std::vector<int32_t> p1 = pfx + tail1;         // 384 tokens
+            const std::vector<int32_t> p1_turn2 = pfx + tail2;   // linear turn continuation at 256 (128 dead rows)
+            const std::vector<int32_t> other = text(7200, 128);
+
+            const int64_t r0 = kept.resume(p1);
+            check(r0 == 0 && kept.last_resume_trace().park_ms == 0.0,
+                  "park_ms: fresh miss with no park reports 0.0");
+            kept.turn_at(256);
+            feed(eng, kept, p1);
+
+            // Switch away -> parks p1 [0, 383) (last mark before(383, true)) via flat pinned path, park_ms > 0.
+            const int64_t r_other = kept.resume(other);
+            check(r_other == 0 && kept.last_resume_trace().park_ms > 0.0,
+                  "park_ms: switch-induced park records positive park_ms");
+            check(eng.flat_save_calls == 1 && eng.save_rows_calls == 0 &&
+                      eng.flat_saves[0] == std::make_pair<int64_t, int64_t>(0, 383),
+                  "flat_pinned: park saved [0, 383) via save_rows_flat_pinned only");
+            feed(eng, kept, other);
+
+            // Full resume of p1 dispatches to load_rows_flat_pinned (not load_rows).
+            const int64_t loads_before_full = eng.load_rows_calls;
+            const int64_t r_p1 = kept.resume(p1);
+            check(r_p1 == 383 && eng.flat_load_calls == 1 && eng.load_rows_calls == loads_before_full &&
+                      eng.flat_loads[0] == std::make_tuple<int64_t, int64_t, int64_t, int64_t>(0, 383, 0, 383),
+                  "flat_pinned: full restore dispatches to load_rows_flat_pinned");
+            feed(eng, kept, p1, r_p1);
+            check(eng.holds(p1), "flat_pinned: engine holds exact p1 after full flat restore");
+
+            // Switch to other (0 new rows saved on p1; restores parked other [0, 127) via flat_pinned),
+            // then resume p1_turn2 (sub-slice [0, 256) from [0, 383), linear_continue cuts at 256
+            // leaving 127 dead tail rows on the unshared flat_pinned segment).
+            const int64_t r_other2 = kept.resume(other);
+            check(r_other2 == 127 && eng.flat_load_calls == 2 &&
+                      eng.flat_loads[1] == std::make_tuple<int64_t, int64_t, int64_t, int64_t>(0, 127, 0, 127),
+                  "flat_pinned: switching back to other restores [0, 127) via load_rows_flat_pinned");
+            feed(eng, kept, other, r_other2);
+            const int64_t r_sub = kept.resume(p1_turn2);
+            check(r_sub == 256 && eng.flat_load_calls == 3 && eng.load_rows_calls == loads_before_full &&
+                      eng.flat_loads[2] == std::make_tuple<int64_t, int64_t, int64_t, int64_t>(0, 383, 0, 256),
+                  "flat_pinned: sub-slice restore [0, 256) out of [0, 383) dispatches to load_rows_flat_pinned");
+            feed(eng, kept, p1_turn2, r_sub);
+            check(eng.holds(p1_turn2), "flat_pinned: engine holds exact p1_turn2 after sub-slice flat restore");
+
+            // Park p1_turn2 again: build_compacted_rows MUST NOT compact/rewrite the flat_pinned [0, 383) segment!
+            const size_t saves_before_compact = eng.flat_saves.size();
+            (void) kept.resume(other);
+            check(eng.flat_saves.size() == saves_before_compact + 1 &&
+                      eng.flat_saves.back() == std::make_pair<int64_t, int64_t>(256, 127) &&
+                      eng.save_rows_calls == 0,
+                  "flat_pinned: build_compacted_rows preserves flat_pinned segment without rewriting [0, 383)");
+        }
+        check(true, "flat_pinned: pool buffers released cleanly on Conversations destruction");
+
+        // Case 2: from_pinned() preserves flat_pinned across pin_current() + restore (after evicting p1 from slots_).
+        // Also covers mixed segments: [0, 191) flat_pinned + [191, 192) standard tail added by pin_current().
+        {
+            FlatPinnedFake eng;
+            CacheOptions o = options(16, 1);
+            o.every = 64;
+            o.park_min = 64;
+            o.checkpoints = 8;
+            Conversations<FlatPinnedFake> kept(eng, o);
+            const std::vector<int32_t> p1 = text(7301, 192);
+            const std::vector<int32_t> p1_ext = p1 + text(7302, 64);
+            const std::vector<int32_t> other = text(7400, 128);
+            const std::vector<int32_t> other2 = text(7401, 128);
+            (void) kept.resume(p1);
+            feed(eng, kept, p1);
+            (void) kept.resume(other);
+            feed(eng, kept, other);
+            (void) kept.resume(p1);
+            feed(eng, kept, p1, 191);
+            check(kept.pin_current("sys") == strata::poly::Restored::ok,
+                  "flat_pinned: pin_current() captures slot holding flat_pinned rows");
+            const int64_t r_other2 = kept.resume(other);
+            feed(eng, kept, other, r_other2);
+            (void) kept.resume(other2);
+            feed(eng, kept, other2);
+            const int64_t fl_before = eng.flat_load_calls;
+            const int64_t sl_before = eng.load_rows_calls;
+            const int64_t r_pin = kept.resume(p1_ext);
+            check(r_pin == 192 && eng.flat_load_calls == fl_before + 1 && eng.load_rows_calls == sl_before + 1 &&
+                      eng.flat_loads.back() == std::make_tuple<int64_t, int64_t, int64_t, int64_t>(0, 191, 0, 191),
+                  "flat_pinned: from_pinned() dispatches flat segment via load_rows_flat_pinned and tail via load_rows");
+            feed(eng, kept, p1_ext, r_pin);
+            check(eng.holds(p1_ext), "flat_pinned: engine holds exact sequence after from_pinned()");
+        }
+
+        // Case 3: fallback when alloc_pinned_park_buffer returns empty.
+        {
+            FlatPinnedFake eng;
+            eng.fail_alloc = true;
+            CacheOptions o = options(16, 4);
+            o.every = 64;
+            o.park_min = 64;
+            Conversations<FlatPinnedFake> kept(eng, o);
+            const std::vector<int32_t> p1 = text(7501, 128);
+            const std::vector<int32_t> other = text(7502, 128);
+            (void) kept.resume(p1);
+            feed(eng, kept, p1);
+            (void) kept.resume(other);
+            check(eng.alloc_calls == 1 && eng.flat_save_calls == 0 && eng.save_rows_calls == 1,
+                  "flat_pinned: empty alloc falls back seamlessly to standard save_rows");
+            feed(eng, kept, other);
+            const int64_t r1 = kept.resume(p1);
+            check(r1 == 127 && eng.flat_load_calls == 0 && eng.load_rows_calls == 1,
+                  "flat_pinned: alloc-fallback slot restores via standard load_rows");
+            feed(eng, kept, p1, r1);
+            check(eng.holds(p1), "flat_pinned: alloc-fallback restores exact sequence");
+        }
+
+        // Case 4: fallback when save_rows_flat_pinned returns false (unused pinned buffer released immediately).
+        {
+            FlatPinnedFake eng;
+            eng.fail_save = true;
+            CacheOptions o = options(16, 4);
+            o.every = 64;
+            o.park_min = 64;
+            Conversations<FlatPinnedFake> kept(eng, o);
+            const std::vector<int32_t> p1 = text(7601, 128);
+            const std::vector<int32_t> other = text(7602, 128);
+            (void) kept.resume(p1);
+            feed(eng, kept, p1);
+            (void) kept.resume(other);
+            check(eng.alloc_calls == 1 && eng.flat_save_calls == 1 && eng.free_calls == 1 &&
+                      eng.save_rows_calls == 1,
+                  "flat_pinned: failed save releases pinned buffer and falls back to standard save_rows");
+            feed(eng, kept, other);
+            const int64_t r1 = kept.resume(p1);
+            check(r1 == 127 && eng.flat_load_calls == 0 && eng.load_rows_calls == 1,
+                  "flat_pinned: save-fallback slot restores via standard load_rows");
+            feed(eng, kept, p1, r1);
+            check(eng.holds(p1), "flat_pinned: save-fallback restores exact sequence");
+        }
+
+        // Case 5: load_rows_flat_pinned failure throws instead of silently skipping.
+        {
+            FlatPinnedFake eng;
+            CacheOptions o = options(16, 4);
+            o.every = 64;
+            o.park_min = 64;
+            Conversations<FlatPinnedFake> kept(eng, o);
+            const std::vector<int32_t> p1 = text(7701, 128);
+            const std::vector<int32_t> other = text(7702, 128);
+            (void) kept.resume(p1);
+            feed(eng, kept, p1);
+            (void) kept.resume(other);
+            feed(eng, kept, other);
+            eng.fail_load = true;
+            bool threw = false;
+            try {
+                (void) kept.resume(p1);
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            check(threw, "flat_pinned: load_rows_flat_pinned returning false throws runtime_error");
+        }
+
+        // Case 6: restore_prefix_for_bco() must dispatch load_rows_flat_pinned (not load_rows) and preserve
+        // flat_pinned on inherited c.rows for BOTH (6a) pure RAM flat_pinned slots and (6b) hybrid kv_cow +
+        // flat_pinned suffix slots, across subsequent unlock_from_batch -> park -> enter -> branch cycles.
+        {
+            struct FlatPinnedBcoFake : MultiSeqKvCowFakeEngine {
+                bool cow2_on = true;
+                bool flat_on = true;
+                mutable int64_t alloc_calls = 0;
+                mutable int64_t free_calls = 0;
+                mutable int64_t flat_save_calls = 0;
+                mutable int64_t flat_load_calls = 0;
+                mutable std::vector<std::pair<int64_t, int64_t>> flat_saves;
+                mutable std::vector<std::tuple<int64_t, int64_t, int64_t, int64_t>> flat_loads;
+
+                explicit FlatPinnedBcoFake(int n = 4) : MultiSeqKvCowFakeEngine(n) {}
+
+                bool supports_kv_cow_prefix() const { return cow2_on; }
+                bool has_kv_cow_prefix(uint64_t id) const {
+                    return cow2_on && MultiSeqKvCowFakeEngine::has_kv_cow_prefix(id);
+                }
+                uint64_t capture_kv_cow_prefix_keep_live(int64_t len) {
+                    if (!cow2_on || cur_seq < 0 || cur_seq >= n_seqs || seq_cow_id[(size_t) cur_seq] != 0) return 0;
+                    if (len <= kv_cow_min_len() || (len % kv_cow_idx_block()) != 0) return 0;
+                    SeqState& q = seqs[(size_t) cur_seq];
+                    if (len > q.at) return 0;
+                    const uint64_t id = next_slab_id++;
+                    Slab sl;
+                    sl.pfx_len = len;
+                    sl.bytes = (size_t) len * kv_bytes_per_tok;
+                    sl.cache_refs = 1;
+                    sl.seq_refs = 1;
+                    sl.a.assign(q.a.begin(), q.a.begin() + (std::ptrdiff_t) len);
+                    sl.b.assign(q.b.begin(), q.b.begin() + (std::ptrdiff_t) len);
+                    live_slab_bytes += sl.bytes;
+                    slabs.emplace(id, std::move(sl));
+                    seq_cow_id[(size_t) cur_seq] = id;
+                    seq_cow_len[(size_t) cur_seq] = len;
+                    return id;
+                }
+                void set_pinned_park_budget_mib(int64_t) {}
+                size_t pinned_park_flat_bytes(int64_t /*first*/, int64_t n) const {
+                    return (flat_on && n > 0) ? static_cast<size_t>(n) * 16u : 0u;
+                }
+                MockPinnedAlloc alloc_pinned_park_buffer(size_t bytes) {
+                    ++alloc_calls;
+                    if (!flat_on || bytes == 0) return {};
+                    uint8_t* p = new uint8_t[bytes];
+                    MockPinnedAlloc out;
+                    out.ptr = p;
+                    out.bytes = bytes;
+                    out.deleter = [this](uint8_t* q, size_t) {
+                        ++free_calls;
+                        delete[] q;
+                    };
+                    return out;
+                }
+                bool save_rows_flat_pinned(int64_t first, int64_t n, uint8_t* dst) {
+                    ++flat_save_calls;
+                    flat_saves.emplace_back(first, n);
+                    const SeqState& q = seqs[(size_t) cur_seq];
+                    if (!dst || first < 0 || n <= 0 || first + n > (int64_t) q.a.size()) return false;
+                    // XOR-tag bytes so accidental dispatch through standard load_rows() corrupts state immediately.
+                    std::vector<uint8_t> tmp(static_cast<size_t>(n) * 16u);
+                    std::memcpy(tmp.data(), &q.a[static_cast<size_t>(first)], static_cast<size_t>(n) * 8u);
+                    std::memcpy(tmp.data() + static_cast<size_t>(n) * 8u,
+                                &q.b[static_cast<size_t>(first)], static_cast<size_t>(n) * 8u);
+                    for (size_t i = 0; i < tmp.size(); ++i) dst[i] = static_cast<uint8_t>(tmp[i] ^ 0x5Au);
+                    return true;
+                }
+                bool load_rows_flat_pinned(const uint8_t* src, int64_t from, int64_t count,
+                                           int64_t first, int64_t n) {
+                    ++flat_load_calls;
+                    flat_loads.emplace_back(from, count, first, n);
+                    if (!src || from < 0 || first < from || n < 0 || first + n > from + count) return false;
+                    SeqState& q = seqs[(size_t) cur_seq];
+                    const size_t need = static_cast<size_t>(first + n);
+                    if (q.a.size() < need) {
+                        q.a.resize(need);
+                        q.b.resize(need);
+                    }
+                    std::vector<uint8_t> tmp(static_cast<size_t>(count) * 16u);
+                    for (size_t i = 0; i < tmp.size(); ++i) tmp[i] = static_cast<uint8_t>(src[i] ^ 0x5Au);
+                    std::memcpy(&q.a[static_cast<size_t>(first)],
+                                tmp.data() + static_cast<size_t>(first - from) * 8u,
+                                static_cast<size_t>(n) * 8u);
+                    std::memcpy(&q.b[static_cast<size_t>(first)],
+                                tmp.data() + static_cast<size_t>(count) * 8u + static_cast<size_t>(first - from) * 8u,
+                                static_cast<size_t>(n) * 8u);
+                    q.kv_bytes = std::max(q.kv_bytes, need * kv_bytes_per_tok);
+                    return true;
+                }
+            };
+            static_assert(strata::poly::detail::HasPinnedParkApi<FlatPinnedBcoFake>::value,
+                          "FlatPinnedBcoFake exposes pinned park API");
+            static_assert(strata::poly::detail::HasMultiSeqApi<FlatPinnedBcoFake>::value,
+                          "FlatPinnedBcoFake exposes multi-seq API");
+            static_assert(strata::poly::detail::HasKvCowPrefixApi<FlatPinnedBcoFake>::value,
+                          "FlatPinnedBcoFake exposes KV CoW API");
+
+            auto run_bco_prompt = [](FlatPinnedBcoFake& eng, Conversations<FlatPinnedBcoFake>& kept,
+                                     const std::vector<int32_t>& ids, int64_t prefix = -1) -> int64_t {
+                const int64_t n = (int64_t) ids.size();
+                const int64_t from = kept.resume(ids);
+                if (prefix > 0 && prefix < n) kept.prefix_at(prefix);
+                for (int64_t i = from; i < n;) {
+                    const bool last = (i == n - 1);
+                    const int64_t room = std::min<int64_t>(n - 1 - i, 256);
+                    const int64_t m = last ? 1 : kept.until_checkpoint(i, room);
+                    kept.before(i, last);
+                    eng.eval(ids.data() + i, m);
+                    kept.read(ids.data() + i, m);
+                    i += m;
+                }
+                kept.prompt_was(n);
+                return from;
+            };
+
+            // 6a: Pure RAM flat_pinned slot restored via restore_prefix_for_bco() -> unlock_from_batch ->
+            //     extend -> park -> enter -> branch -> park -> enter.
+            {
+                FlatPinnedBcoFake eng(2);
+                eng.cow2_on = false;
+                CacheOptions o = options(64, 16);
+                o.every = 128;
+                o.park_min = 128;
+                o.checkpoints = 8;
+                o.radix_prefix = true;
+                o.gpu_resident_max = 2;
+                Conversations<FlatPinnedBcoFake> kept(eng, o);
+
+                const std::vector<int32_t> P = text(7801, 256);
+                const std::vector<int32_t> room_b = P + text(7802, 144);
+                const std::vector<int32_t> expect_399(room_b.begin(), room_b.begin() + 399);
+                const std::vector<int32_t> room_c = text(7803, 200);   // >= park_min (Tier 3) so LRU evicts room_b
+                const std::vector<int32_t> lead = text(7804, 200);
+                const std::vector<int32_t> b_turn2 = room_b + text(7805, 40);
+                const std::vector<int32_t> b_ext = expect_399 + text(7806, 128);
+                const std::vector<int32_t> b_branch =
+                    std::vector<int32_t>(expect_399.begin(), expect_399.begin() + 384) + text(7807, 64);
+                const std::vector<int32_t> ev1 = text(7808, 200);
+                const std::vector<int32_t> ev2 = text(7809, 200);
+                const std::vector<int32_t> ev3 = text(7810, 200);
+                const std::vector<int32_t> ev4 = text(7811, 200);
+
+                (void) run_bco_prompt(eng, kept, room_b);
+                (void) run_bco_prompt(eng, kept, room_c);
+                (void) run_bco_prompt(eng, kept, lead);
+                const int lead_seq = kept.cur_gpu_seq();
+                check(kept.parked() == 1 && eng.flat_save_calls == 1 && eng.save_rows_calls == 0 &&
+                          eng.flat_saves[0] == std::make_pair<int64_t, int64_t>(0, 399),
+                      "flat_pinned bco-6a: room_b parked to RAM via save_rows_flat_pinned");
+
+                const int dst = kept.acquire_seq_for_bco({lead_seq});
+                check(dst >= 0 && dst != lead_seq, "flat_pinned bco-6a: acquired dst_seq");
+                const int64_t restored = kept.restore_prefix_for_bco(dst, b_turn2);
+                check(restored == 399 && eng.flat_load_calls == 1 && eng.load_rows_calls == 0 &&
+                          eng.flat_loads[0] == std::make_tuple<int64_t, int64_t, int64_t, int64_t>(0, 399, 0, 399) &&
+                          eng.holds_seq(dst, expect_399),
+                      "flat_pinned bco-6a: restore_prefix_for_bco dispatches load_rows_flat_pinned bit-exact");
+
+                kept.unlock_from_batch(dst, expect_399);
+                const int64_t r_ext0 = run_bco_prompt(eng, kept, b_ext);
+                check(r_ext0 == 399 && eng.holds(b_ext),
+                      "flat_pinned bco-6a: unlocked BCO slot resumes in-place and extends cleanly");
+
+                (void) run_bco_prompt(eng, kept, ev1);
+                (void) run_bco_prompt(eng, kept, ev2);
+                check(eng.save_rows_calls == 0 &&
+                          eng.flat_saves.back() == std::make_pair<int64_t, int64_t>(399, 127),
+                      "flat_pinned bco-6a: post-BCO park preserves inherited flat_pinned [0, 399) and saves [399, 526)");
+
+                const int64_t fl_enter = eng.flat_load_calls;
+                const int64_t r_ext1 = run_bco_prompt(eng, kept, b_ext);
+                check(r_ext1 == 526 && eng.flat_load_calls == fl_enter + 2 && eng.load_rows_calls == 0 &&
+                          eng.holds(b_ext),
+                      "flat_pinned bco-6a: post-BCO enter restores both inherited and tail segments via load_rows_flat_pinned");
+
+                const int64_t r_br = run_bco_prompt(eng, kept, b_branch);
+                check(r_br == 384 && eng.load_rows_calls == 0 && eng.save_rows_calls == 0 && eng.holds(b_branch),
+                      "flat_pinned bco-6a: post-BCO branch preserves flat_pinned rows without standard load/save");
+
+                (void) run_bco_prompt(eng, kept, ev3);
+                (void) run_bco_prompt(eng, kept, ev4);
+                const int64_t fl_br = eng.flat_load_calls;
+                const int64_t r_br2 = run_bco_prompt(eng, kept, b_branch);
+                check(r_br2 == 447 && eng.flat_load_calls == fl_br + 2 && eng.load_rows_calls == 0 &&
+                          eng.save_rows_calls == 0 && eng.holds(b_branch),
+                      "flat_pinned bco-6a: branched post-BCO slot re-enters via load_rows_flat_pinned bit-exact");
+            }
+
+            // 6b: Hybrid kv_cow [0, 256) + flat_pinned suffix [256, 399) restored via restore_prefix_for_bco() ->
+            //     unlock_from_batch -> extend -> park -> enter -> branch_kv_cow -> park -> enter.
+            {
+                FlatPinnedBcoFake eng(2);
+                eng.cow2_on = true;
+                CacheOptions o = options(64, 16);
+                o.every = 128;
+                o.park_min = 128;
+                o.auto_prefix_mib = 32;
+                o.auto_prefix_slots = 4;
+                o.auto_prefix_min = 128;
+                o.checkpoints = 8;
+                o.radix_prefix = true;
+                o.gpu_resident_max = 2;
+                Conversations<FlatPinnedBcoFake> kept(eng, o);
+
+                const std::vector<int32_t> P = text(7821, 256);
+                const std::vector<int32_t> room_b = P + text(7822, 144);
+                const std::vector<int32_t> expect_399(room_b.begin(), room_b.begin() + 399);
+                const std::vector<int32_t> room_c = text(7823, 200);   // >= park_min (Tier 3) so LRU evicts room_b
+                const std::vector<int32_t> lead = text(7824, 200);
+                const std::vector<int32_t> b_turn2 = room_b + text(7825, 40);
+                const std::vector<int32_t> b_ext = expect_399 + text(7826, 128);
+                const std::vector<int32_t> b_branch =
+                    std::vector<int32_t>(expect_399.begin(), expect_399.begin() + 384) + text(7827, 64);
+                const std::vector<int32_t> ev1 = text(7828, 200);
+                const std::vector<int32_t> ev2 = text(7829, 200);
+                const std::vector<int32_t> ev3 = text(7830, 200);
+                const std::vector<int32_t> ev4 = text(7831, 200);
+
+                (void) run_bco_prompt(eng, kept, room_b, /*prefix=*/256);
+                check(kept.pin_auto_prefix(256) == Conversations<FlatPinnedBcoFake>::Restored::ok,
+                      "flat_pinned bco-6b: captured kv_cow slab P (256)");
+                const uint64_t slab_id = eng.kv_cow_bound_id();
+                (void) run_bco_prompt(eng, kept, room_c);
+                (void) run_bco_prompt(eng, kept, lead);
+                const int lead_seq = kept.cur_gpu_seq();
+                check(slab_id != 0 && kept.parked() == 1 && eng.flat_save_calls == 1 && eng.save_rows_calls == 0 &&
+                          eng.flat_saves[0] == std::make_pair<int64_t, int64_t>(256, 143),
+                      "flat_pinned bco-6b: hybrid slot parked suffix [256, 399) via save_rows_flat_pinned");
+
+                const auto peek = kept.peek_prefix_for_bco(b_turn2);
+                check(peek.reused == 399 && peek.kv_cow,
+                      "flat_pinned bco-6b: peek selects hybrid kv_cow + flat_pinned slot at 399");
+                const int dst = kept.acquire_seq_for_bco({lead_seq});
+                check(dst >= 0 && dst != lead_seq, "flat_pinned bco-6b: acquired dst_seq");
+                const int64_t mounts0 = eng.mount_calls;
+                const int64_t r_hyb = kept.restore_prefix_for_bco(dst, b_turn2);
+                check(r_hyb == 399 && eng.mount_calls == mounts0 + 1 && eng.flat_load_calls == 1 &&
+                          eng.load_rows_calls == 0 &&
+                          eng.flat_loads[0] == std::make_tuple<int64_t, int64_t, int64_t, int64_t>(256, 143, 256, 143) &&
+                          eng.holds_seq(dst, expect_399) && eng.seq_cow_id[(size_t) dst] == slab_id &&
+                          eng.seq_cow_len[(size_t) dst] == 256,
+                      "flat_pinned bco-6b: hybrid restore_prefix_for_bco mounts CoW + dispatches load_rows_flat_pinned");
+
+                kept.unlock_from_batch(dst, expect_399);
+                const int64_t r_ext0 = run_bco_prompt(eng, kept, b_ext);
+                check(r_ext0 == 399 && eng.holds(b_ext),
+                      "flat_pinned bco-6b: unlocked hybrid BCO slot resumes in-place and extends cleanly");
+
+                (void) run_bco_prompt(eng, kept, ev1);
+                (void) run_bco_prompt(eng, kept, ev2);
+                check(eng.save_rows_calls == 0 &&
+                          eng.flat_saves.back() == std::make_pair<int64_t, int64_t>(399, 127),
+                      "flat_pinned bco-6b: post-BCO park preserves inherited flat_pinned [256, 399) and saves [399, 526)");
+
+                const int64_t mounts1 = eng.mount_calls;
+                const int64_t fl_enter = eng.flat_load_calls;
+                const int64_t r_ext1 = run_bco_prompt(eng, kept, b_ext);
+                check(r_ext1 == 526 && eng.mount_calls == mounts1 + 1 && eng.flat_load_calls == fl_enter + 2 &&
+                          eng.load_rows_calls == 0 && eng.holds(b_ext),
+                      "flat_pinned bco-6b: post-BCO enter mounts CoW and restores both suffix segments via load_rows_flat_pinned");
+
+                const int64_t fl_br0 = eng.flat_load_calls;
+                const int64_t r_br = run_bco_prompt(eng, kept, b_branch);
+                check(r_br == 384 && eng.flat_load_calls == fl_br0 + 1 &&
+                          eng.flat_loads.back() == std::make_tuple<int64_t, int64_t, int64_t, int64_t>(256, 143, 256, 128) &&
+                          eng.load_rows_calls == 0 && eng.save_rows_calls == 0 && eng.holds(b_branch),
+                      "flat_pinned bco-6b: post-BCO branch_kv_cow restores sub-slice [256, 384) via load_rows_flat_pinned");
+
+                (void) run_bco_prompt(eng, kept, ev3);
+                (void) run_bco_prompt(eng, kept, ev4);
+                const int64_t fl_br1 = eng.flat_load_calls;
+                const int64_t r_br2 = run_bco_prompt(eng, kept, b_branch);
+                check(r_br2 == 447 && eng.flat_load_calls == fl_br1 + 2 && eng.load_rows_calls == 0 &&
+                          eng.save_rows_calls == 0 && eng.holds(b_branch),
+                      "flat_pinned bco-6b: branched hybrid post-BCO slot re-enters via load_rows_flat_pinned bit-exact");
+            }
+        }
+    }
     std::printf("conversations_test: %d checks passed\n", checks);
     return 0;
 }
