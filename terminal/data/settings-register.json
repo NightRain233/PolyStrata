@@ -27070,7 +27070,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/gr_a10_b32.cpp",
-     "line": 35,
+     "line": 48,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
@@ -27092,6 +27092,39 @@
    "status": "rollback",
    "owner": "metal/poly",
    "note": "Opt-in Apple10 Metal 4 atomic-free Split-K=8 TM=32 Gated Residual (HC) path for rows 17..64 on TileQ8_0_K8 weights (off by default; =1 enables on Apple10; requires STRATA_METAL_PLANAR_Q8_K8=1). Default ON on Metal verified Apple10 >= 64 GiB (apple10-64g+ and apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_GR_A10_B32_DEVLO",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/gr_a10_b32.cpp",
+     "line": 56,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Apple10 Metal 4 fast path for gr_a10_b32 (off by default; =1 enables; requires STRATA_METAL_GR_A10_B32=1). Uses a self-resetting last-TG lo_h reduction in down_sk8_devlo_k8 to eliminate redundant down_part reads in the gr_a10_b32 up projection. Single-stream serial scratch contract (cross-stream callers must synchronize). Allocates strictly 0 bytes when disabled or on non-Apple10.",
    "retire_after": "",
    "retired_in": ""
   },
