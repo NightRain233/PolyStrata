@@ -1110,6 +1110,296 @@ int test_apple10_q5k_m1_outlier_parity(g::Stream s) {
     return bad;
 }
 
+double eval_cos(const std::vector<float>& got, const std::vector<float>& ref) {
+    double dot = 0.0, ng = 0.0, nr = 0.0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        if (!std::isfinite(got[i]) || !std::isfinite(ref[i])) return 0.0;
+        dot += double(got[i]) * double(ref[i]);
+        ng += double(got[i]) * double(got[i]);
+        nr += double(ref[i]) * double(ref[i]);
+    }
+    return (ng > 0.0 && nr > 0.0) ? (dot / std::sqrt(ng * nr)) : 0.0;
+}
+
+int test_apple10_m1_mid_sat_parity(g::Stream s) {
+    // Regression test for m==1 heavy mid_sat (+/-65504.0h consecutive SwiGLU outputs) and GU s0h overflow:
+    // - b64_dn_m1_body sy_f: half x0.x + x0.y overflows at |x|>32752 (>=2 adjacent +/-65504.0h),
+    //   which combine_f32 (isfinite ? v : 0.0f) silently turns into 0.00.
+    // - b64_dn_m1_body p0..p3: Q4_K overflows half at |x|>=2184, Q5_K at |x|>=1057;
+    //   b64_dot_q6k_16lane_h4 overflows half at |x|>=1024.
+    // - b64_gu_m1_body<3> sy_f: half s0h sums overflow at |x|>16376.
+    constexpr int kNi = 1024, kNFf = 512, kNExp = 64, kCount = 32, kNUsed = 1;
+    constexpr float kRelTol = 1e-2f;
+    constexpr double kMinCos = 0.999;
+
+    auto make_m1234_ids = [&]() {
+        const int sizes[] = {4, 4, 3, 3, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+        std::vector<int32_t> ids;
+        ids.reserve(size_t(kCount));
+        int eid = 0;
+        for (int sz : sizes) {
+            for (int r = 0; r < sz; ++r) ids.push_back(eid % kNExp);
+            ++eid;
+        }
+        return ids;
+    };
+
+    struct RouteCase {
+        const char* name;
+        std::vector<int32_t> ids;
+    };
+    const RouteCase routes[] = {
+        {"pure_m1",     make_pure_m_ids(kCount, 1, kNExp)},
+        {"mixed_m1234", make_m1234_ids()},
+    };
+
+    struct FmtCase {
+        const char* name;
+        int type;
+    };
+    const FmtCase fmts[] = {
+        {"Q5_K", 13},
+        {"Q4_K", 12},
+        {"Q6_K", 14},
+    };
+
+    // 1. Direct Down heavy mid_sat input (exact in half):
+    // - rows 0..7:  [+65504 x 8, -65504 x 8] (consecutive +/-65504.0h inside each half4)
+    // - rows 8..15: [+65504, +65504, -65504, -65504] x 4 (inf + (-inf) = NaN in old half sy_f)
+    // - rows 16..23: [+65504, +100, -65504, -100] x 4 (neighbor >=16 overflows +/-65504.0h in half)
+    // - rows 24..31: pure 1e-3f
+    std::vector<float> dn_mid(size_t(kCount) * size_t(kNFf), 1e-3f);
+    for (int r = 0; r < 24; ++r) {
+        const int base = (r & 1) * 256 + (r & 6) * 16;
+        const size_t ro = size_t(r) * size_t(kNFf) + size_t(base);
+        if (r < 8) {
+            for (int j = 0; j < 8; ++j) {
+                dn_mid[ro + size_t(j)]     =  65504.0f;
+                dn_mid[ro + size_t(j + 8)] = -65504.0f;
+            }
+        } else if (r < 16) {
+            for (int j = 0; j < 16; j += 4) {
+                dn_mid[ro + size_t(j + 0)] =  65504.0f;
+                dn_mid[ro + size_t(j + 1)] =  65504.0f;
+                dn_mid[ro + size_t(j + 2)] = -65504.0f;
+                dn_mid[ro + size_t(j + 3)] = -65504.0f;
+            }
+        } else {
+            for (int j = 0; j < 16; j += 4) {
+                dn_mid[ro + size_t(j + 0)] =  65504.0f;
+                dn_mid[ro + size_t(j + 1)] =    100.0f;
+                dn_mid[ro + size_t(j + 2)] = -65504.0f;
+                dn_mid[ro + size_t(j + 3)] =   -100.0f;
+            }
+        }
+    }
+
+    // 2. Q5_K GU s0h overflow input: +/-20480.0f (exact in half; 4 * 20480 = 81920 > 65504).
+    std::vector<float> gu_s0h_x(size_t(kCount) * size_t(kNi), 1e-3f);
+    for (int t = 0; t < 24; ++t) {
+        const int ib = t & 3;
+        const int iq = (t >> 2) & 1;
+        const int ir = (t >> 3) & 3;
+        const int sub = t & 3;
+        const int base = ib * 256 + ((sub >> 1) & 1) * 128 + iq * 64 + (sub & 1) * 32 + ir * 8;
+        const size_t ro = size_t(t) * size_t(kNi) + size_t(base);
+        gu_s0h_x[ro + 0] =  20480.0f;
+        gu_s0h_x[ro + 1] =  20480.0f;
+        gu_s0h_x[ro + 4] =  20480.0f;
+        gu_s0h_x[ro + 5] =  20480.0f;
+        gu_s0h_x[ro + 2] = -20480.0f;
+        gu_s0h_x[ro + 3] = -20480.0f;
+        gu_s0h_x[ro + 6] = -20480.0f;
+        gu_s0h_x[ro + 7] = -20480.0f;
+    }
+
+    // 3. End-to-end sp=16 +/-1000.0f input (produces heavy mid_sat in SwiGLU across all 3 formats
+    // while keeping Q4_K GU p0..p3 within half range: 60 * 1000 = 60,000 <= 65,504).
+    std::vector<float> e2e_x(size_t(kCount) * size_t(kNi), 1e-3f);
+    for (int t = 0; t < 24; ++t) {
+        const int ib0 = t & 3;
+        const int ib1 = (t + 2) & 3;
+        const int iq0 = (t >> 2) & 1;
+        const int iq1 = iq0 ^ 1;
+        const int ir = (t >> 3) & 3;
+        const int sub = t & 3;
+        const int bases[2] = {
+            ib0 * 256 + ((sub >> 1) & 1) * 128 + iq0 * 64 + (sub & 1) * 32 + ir * 8,
+            ib1 * 256 + ((sub >> 1) & 1) * 128 + iq1 * 64 + (sub & 1) * 32 + ir * 8,
+        };
+        for (int b : bases) {
+            const size_t ro = size_t(t) * size_t(kNi) + size_t(b);
+            e2e_x[ro + 0] =  1000.0f;
+            e2e_x[ro + 1] =  1000.0f;
+            e2e_x[ro + 4] =  1000.0f;
+            e2e_x[ro + 5] =  1000.0f;
+            e2e_x[ro + 2] = -1000.0f;
+            e2e_x[ro + 3] = -1000.0f;
+            e2e_x[ro + 6] = -1000.0f;
+            e2e_x[ro + 7] = -1000.0f;
+        }
+    }
+    std::vector<float> wts(static_cast<size_t>(kCount));
+    for (int t = 0; t < kCount; ++t) wts[size_t(t)] = 0.15f + 0.02f * float(t % 10);
+    std::vector<float> fo_zero(size_t(kCount) * size_t(kNi), 0.0f);
+
+    Buffer d_grp512(md::kMoeA10B64Group512Bytes);
+    Buffer d_dn_mid_f(dn_mid);
+    Buffer d_dn_mid_h(size_t(kCount) * size_t(kNFf) * sizeof(uint16_t));
+    Buffer d_dn_out(size_t(kCount) * size_t(kNi) * sizeof(float));
+    Buffer d_gu_s0h_x(gu_s0h_x);
+    Buffer d_gu_s0h_xh(size_t(kCount) * size_t(kNi) * sizeof(uint16_t));
+    Buffer d_gu_s0h_out_h(size_t(kCount) * size_t(kNFf) * sizeof(uint16_t));
+    Buffer d_e2e_x(e2e_x);
+    Buffer d_wts(wts);
+    Buffer d_fo(size_t(kCount) * size_t(kNi) * sizeof(float));
+
+    md::moe_a10_b64_f32_to_f16_raw(d_dn_mid_f.as(), d_dn_mid_h.ptr, kCount * kNFf, s);
+    md::moe_a10_b64_f32_to_f16_raw(d_gu_s0h_x.as(), d_gu_s0h_xh.ptr, kCount * kNi, s);
+
+    int bad = 0, total_checks = 0;
+    float worst_rel = 0.0f;
+    double min_cos = 1.0;
+
+    auto check_result = [&](const char* label, const std::vector<float>& got, const std::vector<float>& ref) {
+        auto st = eval_l2_err(got, ref);
+        const double cos = eval_cos(got, ref);
+        float max_ref = 0.0f, max_gpu = 0.0f;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            max_ref = std::max(max_ref, std::fabs(ref[i]));
+            if (std::isfinite(got[i])) max_gpu = std::max(max_gpu, std::fabs(got[i]));
+        }
+        worst_rel = std::max(worst_rel, st.rel_err);
+        min_cos = std::min(min_cos, cos);
+        if (!st.finite || st.rel_err >= kRelTol || cos <= kMinCos || max_ref <= 1e-2f || max_gpu <= 1e-2f) {
+            std::printf("FAIL %s: finite=%d cos=%.6f max_abs=%g max_ref=%g max_gpu=%g rel_err=%.3e\n",
+                        label, int(st.finite), cos, st.max_abs, max_ref, max_gpu, st.rel_err);
+            ++bad;
+        }
+    };
+
+    // Direct Down heavy mid_sat checks (Q5_K, Q4_K, Q6_K raw).
+    for (size_t fi = 0; fi < std::size(fmts); ++fi) {
+        const auto& fc = fmts[fi];
+        auto dn_bank = DownBank::build(fc.type, kNFf, kNi, kNExp, 4, false, s, uint32_t(9500 + fi * 17));
+        for (const auto& rc : routes) {
+            Buffer d_ids(size_t(kCount) * sizeof(int32_t));
+            d_ids.put(rc.ids.data(), size_t(kCount) * sizeof(int32_t));
+            ck(g::memset_async(d_grp512.ptr, 0xFF, md::kMoeA10B64Group512Bytes, s));
+            md::moe_a10_b64_group512_raw(d_ids.as<int32_t>(), kCount, kNExp, d_grp512.ptr, s);
+            ck(g::stream_synchronize(s));
+
+            HostGroup512 got_grp{};
+            ck(g::memcpy_sync(&got_grp, d_grp512.ptr, sizeof(HostGroup512), g::kDeviceToHost));
+            auto ref = ref_moe_dn_f32(dn_bank, dn_mid, got_grp, kCount);
+
+            ck(g::memset_async(d_dn_out.ptr, 0xFF, size_t(kCount) * size_t(kNi) * sizeof(float), s));
+            const bool ok = md::moe_a10_b64_down_raw(
+                fc.type, dn_bank.table_ptr(), 0ULL,
+                d_grp512.ptr, d_dn_mid_h.ptr, d_dn_out.as(),
+                kNFf, kNi, kCount, kNUsed, kNExp, s, false);
+            ++total_checks;
+            if (!ok) {
+                std::printf("FAIL m1_mid_sat Down %s %s: dispatch returned false\n", fc.name, rc.name);
+                ++bad;
+                continue;
+            }
+            ck(g::stream_synchronize(s));
+            auto got = d_dn_out.read(size_t(kCount) * size_t(kNi));
+            char label[96];
+            std::snprintf(label, sizeof(label), "m1_mid_sat Down %s %s", fc.name, rc.name);
+            check_result(label, got, ref);
+        }
+    }
+
+    // Direct Q5_K GU s0h overflow check (+/-20480.0f).
+    {
+        auto gu_bank = ExpertBank::build(13, 13, kNi, kNFf, kNExp, 4, false, s, 9601);
+        for (const auto& rc : routes) {
+            Buffer d_ids(size_t(kCount) * sizeof(int32_t));
+            d_ids.put(rc.ids.data(), size_t(kCount) * sizeof(int32_t));
+            ck(g::memset_async(d_grp512.ptr, 0xFF, md::kMoeA10B64Group512Bytes, s));
+            md::moe_a10_b64_group512_raw(d_ids.as<int32_t>(), kCount, kNExp, d_grp512.ptr, s);
+            ck(g::stream_synchronize(s));
+
+            HostGroup512 got_grp{};
+            ck(g::memcpy_sync(&got_grp, d_grp512.ptr, sizeof(HostGroup512), g::kDeviceToHost));
+            auto ref = ref_moe_gu_f32(gu_bank, gu_s0h_x, got_grp, kCount, kNUsed, 0.0f);
+
+            ck(g::memset_async(d_gu_s0h_out_h.ptr, 0xFF, size_t(kCount) * size_t(kNFf) * sizeof(uint16_t), s));
+            const bool ok = md::moe_a10_b64_gu_raw(
+                13, gu_bank.table_ptr(), 0ULL, gu_bank.gu_bytes,
+                d_grp512.ptr, d_gu_s0h_xh.ptr, d_gu_s0h_out_h.ptr,
+                kNi, kNFf, kCount, kCount, kNUsed, 0.0f, kNExp, s);
+            ++total_checks;
+            if (!ok) {
+                std::printf("FAIL m1_mid_sat GU_s0h Q5_K %s: dispatch returned false\n", rc.name);
+                ++bad;
+                continue;
+            }
+            ck(g::stream_synchronize(s));
+            auto got_h = d_gu_s0h_out_h.read<uint16_t>(size_t(kCount) * size_t(kNFf));
+            std::vector<float> got(got_h.size());
+            for (size_t i = 0; i < got_h.size(); ++i) got[i] = ggml_fp16_to_fp32(got_h[i]);
+            char label[96];
+            std::snprintf(label, sizeof(label), "m1_mid_sat GU_s0h Q5_K %s", rc.name);
+            if (std::strcmp(rc.name, "mixed_m1234") == 0) {
+                // s0h only runs in m==1; m>=2 uses half matmul2d where +/-20480.0f cancellation can flip g near 0.
+                for (float v : got) if (!std::isfinite(v)) { ++bad; std::printf("FAIL %s: non-finite\n", label); break; }
+                std::vector<float> got_m1, ref_m1;
+                for (int g = 0; g < got_grp.n_groups; ++g) {
+                    const int s0 = got_grp.start[g];
+                    if (got_grp.start[g + 1] - s0 != 1) continue;
+                    const size_t off = size_t(s0) * size_t(kNFf);
+                    got_m1.insert(got_m1.end(), got.begin() + ptrdiff_t(off), got.begin() + ptrdiff_t(off + size_t(kNFf)));
+                    ref_m1.insert(ref_m1.end(), ref.begin() + ptrdiff_t(off), ref.begin() + ptrdiff_t(off + size_t(kNFf)));
+                }
+                check_result(label, got_m1, ref_m1);
+            } else {
+                check_result(label, got, ref);
+            }
+        }
+    }
+
+    // End-to-end GU + Down + combine_f32 with sp=16 +/-1000.0f (heavy mid_sat).
+    p::metal_moe_a10_b64_set_override(1);
+    for (size_t fi = 0; fi < std::size(fmts); ++fi) {
+        const auto& fc = fmts[fi];
+        auto bank = ExpertBank::build(fc.type, fc.type, kNi, kNFf, kNExp, 4, false, s, uint32_t(9700 + fi * 19));
+        for (const auto& rc : routes) {
+            Buffer d_ids(size_t(kCount) * sizeof(int32_t));
+            d_ids.put(rc.ids.data(), size_t(kCount) * sizeof(int32_t));
+            auto ref = ref_moe_combined_f32(bank, e2e_x, rc.ids, wts, fo_zero, kCount, kNUsed, 0.0f, false);
+
+            ck(g::memset_async(d_fo.ptr, 0xFF, size_t(kCount) * size_t(kNi) * sizeof(float), s));
+            const bool ok = p::metal_moe_a10_b64_run(
+                bank.table_ptr(), fc.type, fc.type, bank.gu_bytes, bank.down_off,
+                kNExp, kNUsed, kNi, kNFf, kCount, 0.0f,
+                d_e2e_x.as(), d_ids.as<int32_t>(), d_wts.as(), d_fo.as(), s,
+                /*add_to_out=*/false, /*planar_q6_n8=*/false);
+            ++total_checks;
+            if (!ok) {
+                std::printf("FAIL m1_mid_sat E2E %s/%s %s: run returned false\n", fc.name, fc.name, rc.name);
+                ++bad;
+                continue;
+            }
+            ck(g::stream_synchronize(s));
+            auto got = d_fo.read(size_t(kCount) * size_t(kNi));
+            char label[96];
+            std::snprintf(label, sizeof(label), "m1_mid_sat E2E %s/%s %s", fc.name, fc.name, rc.name);
+            check_result(label, got, ref);
+        }
+    }
+    p::metal_moe_a10_b64_set_override(-1);
+
+    if (bad == 0) {
+        std::printf("PASS Apple10 m==1 heavy mid_sat (+/-65504h) + sp=16 E2E parity (Q5_K/Q4_K/Q6_K): "
+                    "%d/%d cases, worst rel_err=%.3e, min cos=%.6f\n",
+                    total_checks, total_checks, worst_rel, min_cos);
+    }
+    return bad;
+}
+
 int test_apple10_graph_replay(g::Stream s) {
     int bad = 0;
     p::metal_moe_a10_b64_set_override(1);
@@ -1421,6 +1711,7 @@ int main(int argc, char** argv) {
         bad += test_apple10_batched_parity(s);
         bad += test_apple10_dn_tail_parity(s);
         bad += test_apple10_q5k_m1_outlier_parity(s);
+        bad += test_apple10_m1_mid_sat_parity(s);
         bad += test_apple10_graph_replay(s);
         if (do_bench) run_apple10_bench(s);
         p::metal_dense_a10_set_override(-1);
