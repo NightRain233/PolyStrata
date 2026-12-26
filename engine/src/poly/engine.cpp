@@ -7771,7 +7771,7 @@ uint64_t Engine::capture_kv_cow_prefix(int64_t at, int64_t tail_end, uint8_t* ta
 }
 
 bool Engine::supports_kv_cow_promote() const noexcept {
-#if defined(STRATA_GPU_METAL)
+#if defined(STRATA_POLY_HAS_KV_COW) && defined(STRATA_GPU_METAL)
     return supports_kv_cow_prefix();
 #else
     return false;
@@ -7803,8 +7803,41 @@ size_t Engine::kv_cow_capture_bytes(int64_t at) const noexcept {
             if (b.kv_cow) total += b.capacity;
         return total;
 #else
-        (void) at;
-        return 0;
+        if (!supports_kv_cow_promote()) return 0;
+        const int64_t idx_blk = kv_cow_idx_block();
+        const size_t align = pool_on_ ? pg_ : grain_;
+        if (at > 0 && at > kv_cow_pfx_len_ && at <= opt_.max_context && idx_blk > 0 && (at % idx_blk) == 0 &&
+            align > 0) {
+            size_t exact = 0;
+            bool exact_ok = true;
+            bool any_kv_cow = false;
+            for (const Buf& b : bufs_) {
+                if (!b.kv_cow) continue;
+                any_kv_cow = true;
+                if (b.per <= 0 || (at % b.per) != 0 || b.kv_idx >= kv_.size()) {
+                    exact_ok = false;
+                    break;
+                }
+                const size_t slots = size_t(at / b.per);
+                if (b.bytes > 0 && slots > SIZE_MAX / b.bytes) {
+                    exact_ok = false;
+                    break;
+                }
+                const size_t raw = slots * b.bytes;
+                const size_t aligned = (raw > SIZE_MAX - (align - 1)) ? SIZE_MAX : up_to(raw, align);
+                const size_t need = std::min(aligned, kv_[b.kv_idx].reserved);
+                exact = (need > SIZE_MAX - exact) ? SIZE_MAX : (exact + need);
+            }
+            if (exact_ok && any_kv_cow) return exact;
+        }
+        size_t total = kv_cow_pfx_->bytes;
+        for (const Buf& b : bufs_) {
+            if (b.kv_cow && b.kv_idx < kv_.size()) {
+                const size_t m = kv_[b.kv_idx].mapped;
+                total = (m > SIZE_MAX - total) ? SIZE_MAX : (total + m);
+            }
+        }
+        return total;
 #endif
     }
     (void) at;
@@ -7826,17 +7859,14 @@ size_t Engine::kv_cow_capture_bytes(int64_t at) const noexcept {
 
 uint64_t Engine::capture_kv_cow_prefix_keep_live(int64_t at) {
 #if defined(STRATA_POLY_HAS_KV_COW)
-#if defined(STRATA_GPU_METAL)
     if (bound_ < 0 || bound_ >= sequences() || !supports_kv_cow_prefix()) return 0;
-#else
-    if (bound_ < 0 || bound_ >= sequences() || kv_cow_pfx_ || !supports_kv_cow_prefix()) return 0;
-#endif
     const int64_t idx_blk = kv_cow_idx_block();
     if (idx_blk <= 0 || at <= 0 || (at % idx_blk) != 0 || at <= kv_cow_min_len()) return 0;
     if (at > pos_ || pos_ > opt_.max_context) return 0;
 
     const bool promoting = (kv_cow_pfx_ != nullptr);
     if (promoting) {
+        if (!supports_kv_cow_promote()) return 0;
         if (kv_cow_pfx_len_ <= 0 || (kv_cow_pfx_len_ % idx_blk) != 0 || at <= kv_cow_pfx_len_) return 0;
         if (!validate_kv_cow_bufs(pos_ - kv_cow_pfx_len_, at)) return 0;
     } else {
@@ -8143,6 +8173,10 @@ uint64_t Engine::capture_kv_cow_prefix_keep_live(int64_t at) {
     }
 #else
     OnCard here(device_, split_);
+    const int orig_bound = bound_;
+    const std::shared_ptr<PfxSlab> orig_pfx = kv_cow_pfx_;
+    const int64_t orig_pfx_len = kv_cow_pfx_len_;
+    const int64_t orig_pfx_blocks = kv_cow_pfx_blocks_;
     int64_t saved_kv_rows = kv_rows_;
     int64_t saved_kv_reach = kv_reach_;
     int64_t saved_pos = pos_;
@@ -8155,7 +8189,11 @@ uint64_t Engine::capture_kv_cow_prefix_keep_live(int64_t at) {
         size_t map_bytes = 0;
         size_t off = 0;
         size_t copy_bytes = 0;
+        size_t old_pfx_bytes = 0;
+        size_t add_bytes = 0;
+        size_t new_pfx_map_bytes = 0;
         Kv kv;
+        Kv new_pfx_kv;
     };
     std::vector<FreshKv> fresh;
 
@@ -8183,55 +8221,158 @@ uint64_t Engine::capture_kv_cow_prefix_keep_live(int64_t at) {
             if (s) ck(cudaStreamSynchronize(cs(s)), "capture_kv_cow_keep_live");
         sync_kv_stream_for_cow();
 
+        if (bound_ != orig_bound) return 0;
+        if (promoting) {
+            if (kv_cow_pfx_.get() != orig_pfx.get() || kv_cow_pfx_len_ != orig_pfx_len ||
+                kv_cow_pfx_blocks_ != orig_pfx_blocks)
+                return 0;
+        } else if (kv_cow_pfx_) {
+            return 0;
+        }
+
         saved_kv_rows = kv_rows_;
         saved_kv_reach = kv_reach_;
         saved_pos = pos_;
         saved_draft_pos = draft_pos_;
         saved_ahead_pos = ahead_pos_;
+        if (at > saved_pos || saved_pos > opt_.max_context) return 0;
 
         const int64_t rem_ctx = std::max<int64_t>(0, opt_.max_context - at);
         const int64_t sfx_rows = (saved_pos > at && rem_ctx > 0)
             ? std::min<int64_t>(rem_ctx, kv_rows_for(saved_pos - at))
             : 0;
+        const size_t align = pool_on_ ? pg_ : grain_;
+        if (align == 0) return 0;
+        const auto align_need = [&](size_t raw, size_t reserved) -> size_t {
+            const size_t aligned = (raw > SIZE_MAX - (align - 1)) ? SIZE_MAX : up_to(raw, align);
+            return std::min(aligned, reserved);
+        };
 
         size_t more = 0;
         for (size_t i = 0; i < bufs_.size(); ++i) {
             const Buf& b = bufs_[i];
             if (!b.kv_cow) continue;
+            if (b.kv_idx >= kv_.size() || !kv_[b.kv_idx].base || b.per <= 0) return 0;
             const Kv& old_k = kv_[b.kv_idx];
             FreshKv f;
             f.buf_idx = i;
             f.kv_idx = b.kv_idx;
-            f.map_bytes = sfx_rows > 0 ? size_t((sfx_rows + b.per - 1) / b.per) * b.bytes : 0;
-            if (saved_pos > at) {
-                f.off = size_t(at / b.per) * b.bytes;
-                f.copy_bytes = size_t((saved_pos - at + b.per - 1) / b.per) * b.bytes;
+            if (sfx_rows > 0) {
+                const size_t sfx_slots = size_t((sfx_rows + b.per - 1) / b.per);
+                if (b.bytes > 0 && sfx_slots > SIZE_MAX / b.bytes) return 0;
+                f.map_bytes = sfx_slots * b.bytes;
+            }
+            if (promoting) {
+                if (i >= kv_cow_pfx_->p.size() || !kv_cow_pfx_->p[i] || i >= kv_cow_pfx_->cap.size()) return 0;
+                if ((kv_cow_pfx_len_ % b.per) != 0 || (at % b.per) != 0) return 0;
+                const size_t old_slots = size_t(kv_cow_pfx_len_ / b.per);
+                const size_t add_slots = size_t((at - kv_cow_pfx_len_) / b.per);
+                if (b.bytes > 0 && (old_slots > SIZE_MAX / b.bytes || add_slots > SIZE_MAX / b.bytes)) return 0;
+                f.old_pfx_bytes = old_slots * b.bytes;
+                f.add_bytes = add_slots * b.bytes;
+                if (f.old_pfx_bytes > SIZE_MAX - f.add_bytes) return 0;
+                f.new_pfx_map_bytes = f.old_pfx_bytes + f.add_bytes;
+                if (f.old_pfx_bytes > kv_cow_pfx_->cap[i] || f.add_bytes > old_k.mapped ||
+                    f.new_pfx_map_bytes > old_k.reserved)
+                    return 0;
+                if (saved_pos > at) {
+                    f.off = f.add_bytes;
+                    const size_t copy_slots = size_t((saved_pos - at + b.per - 1) / b.per);
+                    if (b.bytes > 0 && copy_slots > SIZE_MAX / b.bytes) return 0;
+                    f.copy_bytes = copy_slots * b.bytes;
+                    if (f.off > old_k.mapped || f.copy_bytes > old_k.mapped - f.off || f.copy_bytes > f.map_bytes)
+                        return 0;
+                }
+                if (f.new_pfx_map_bytes > 0) {
+                    const size_t need = align_need(f.new_pfx_map_bytes, old_k.reserved);
+                    more = (need > SIZE_MAX - more) ? SIZE_MAX : (more + need);
+                }
+            } else if (saved_pos > at) {
+                const size_t off_slots = size_t(at / b.per);
+                const size_t copy_slots = size_t((saved_pos - at + b.per - 1) / b.per);
+                if (b.bytes > 0 && (off_slots > SIZE_MAX / b.bytes || copy_slots > SIZE_MAX / b.bytes)) return 0;
+                f.off = off_slots * b.bytes;
+                f.copy_bytes = copy_slots * b.bytes;
                 if (f.off > old_k.mapped || f.copy_bytes > old_k.mapped - f.off || f.copy_bytes > f.map_bytes)
                     return 0;
             }
             if (f.map_bytes > 0) {
-                more += std::min(up_to(f.map_bytes, pool_on_ ? pg_ : grain_), old_k.reserved);
+                if (f.map_bytes > old_k.reserved) return 0;
+                const size_t need = align_need(f.map_bytes, old_k.reserved);
+                more = (need > SIZE_MAX - more) ? SIZE_MAX : (more + need);
             }
             fresh.push_back(std::move(f));
         }
 
         if (more > 0 && !ensure_vram_for_kv(more, /*allow_reclaim=*/true, bound_)) return 0;
-        if (kv_cow_pfx_ || pos_ != saved_pos) return 0;
+        if (bound_ != orig_bound) return 0;
+        if (promoting) {
+            if (kv_cow_pfx_.get() != orig_pfx.get() || kv_cow_pfx_len_ != orig_pfx_len ||
+                kv_cow_pfx_blocks_ != orig_pfx_blocks || pos_ != saved_pos)
+                return 0;
+            for (const FreshKv& f : fresh) {
+                if (f.buf_idx >= bufs_.size() || !bufs_[f.buf_idx].kv_cow || bufs_[f.buf_idx].kv_idx != f.kv_idx ||
+                    f.kv_idx >= kv_.size() || kv_[f.kv_idx].base == 0 || f.buf_idx >= kv_cow_pfx_->p.size() ||
+                    kv_cow_pfx_->p[f.buf_idx] == nullptr || f.buf_idx >= kv_cow_pfx_->cap.size() ||
+                    f.old_pfx_bytes > kv_cow_pfx_->cap[f.buf_idx] || f.add_bytes > kv_[f.kv_idx].mapped ||
+                    f.new_pfx_map_bytes > kv_[f.kv_idx].reserved || f.map_bytes > kv_[f.kv_idx].reserved)
+                    return 0;
+                if (f.copy_bytes > 0 &&
+                    (f.off > kv_[f.kv_idx].mapped || f.copy_bytes > kv_[f.kv_idx].mapped - f.off))
+                    return 0;
+            }
+        } else {
+            if (kv_cow_pfx_ || pos_ != saved_pos) return 0;
+            for (const FreshKv& f : fresh) {
+                if (f.buf_idx >= bufs_.size() || !bufs_[f.buf_idx].kv_cow || bufs_[f.buf_idx].kv_idx != f.kv_idx ||
+                    f.kv_idx >= kv_.size() || kv_[f.kv_idx].base == 0 || f.map_bytes > kv_[f.kv_idx].reserved)
+                    return 0;
+                if (f.copy_bytes > 0 &&
+                    (f.off > kv_[f.kv_idx].mapped || f.copy_bytes > kv_[f.kv_idx].mapped - f.off))
+                    return 0;
+            }
+        }
 
-        slab = init_kv_cow_slab(at, idx_blk, saved_pos);
+        slab = init_kv_cow_slab(at, idx_blk, promoting ? at : saved_pos);
         kv_cow_slabs_.reserve(kv_cow_slabs_.size() + 1);
 
         bool any_gpu_work = false;
         for (FreshKv& f : fresh) {
             const Buf& b = bufs_[f.buf_idx];
             const Kv& old_k = kv_[f.kv_idx];
+            const size_t piece = (size_t) ((kv_grow() + old_k.per - 1) / old_k.per) * old_k.bytes;
+            if (promoting) {
+                f.new_pfx_kv.bytes = old_k.bytes;
+                f.new_pfx_kv.per = old_k.per;
+                f.new_pfx_kv.kv_cow = true;
+                vmm_reserve(f.new_pfx_kv, old_k.reserved);
+                if (f.new_pfx_map_bytes > 0) {
+                    vmm_map(f.new_pfx_kv, f.new_pfx_map_bytes, piece, "promoting KV CoW prefix");
+                    if (f.old_pfx_bytes > 0) {
+                        ck(cudaMemcpyAsync((void*) f.new_pfx_kv.base, kv_cow_pfx_->p[f.buf_idx], f.old_pfx_bytes,
+                                           cudaMemcpyDeviceToDevice, cs(st_)),
+                           "promoting KV CoW prefix");
+                        any_gpu_work = true;
+                    }
+                    if (f.add_bytes > 0) {
+                        ck(cudaMemcpyAsync((uint8_t*) f.new_pfx_kv.base + f.old_pfx_bytes, (const void*) old_k.base,
+                                           f.add_bytes, cudaMemcpyDeviceToDevice, cs(st_)),
+                           "promoting KV CoW prefix");
+                        any_gpu_work = true;
+                    }
+                    if (b.draft && f.new_pfx_kv.mapped > f.new_pfx_map_bytes) {
+                        zero_vram((uint8_t*) f.new_pfx_kv.base + f.new_pfx_map_bytes,
+                                  f.new_pfx_kv.mapped - f.new_pfx_map_bytes);
+                        any_gpu_work = true;
+                    }
+                }
+            }
             f.kv.bytes = old_k.bytes;
             f.kv.per = old_k.per;
             f.kv.kv_cow = true;
             vmm_reserve(f.kv, old_k.reserved);
             if (f.map_bytes > 0) {
-                vmm_map(f.kv, f.map_bytes, (size_t) ((kv_grow() + f.kv.per - 1) / f.kv.per) * f.kv.bytes,
-                        "capturing KV CoW suffix");
+                vmm_map(f.kv, f.map_bytes, piece, "capturing KV CoW suffix");
                 if (f.copy_bytes > 0) {
                     ck(cudaMemcpyAsync((void*) f.kv.base, (const uint8_t*) old_k.base + f.off, f.copy_bytes,
                                        cudaMemcpyDeviceToDevice, cs(st_)),
@@ -8250,30 +8391,46 @@ uint64_t Engine::capture_kv_cow_prefix_keep_live(int64_t at) {
             (void) cudaStreamSynchronize(cs(st_));
             (void) cudaGetLastError();
         }
-        for (FreshKv& f : fresh) release_fresh(f.kv);
-        kv_rows_ = saved_kv_rows;
-        kv_reach_ = saved_kv_reach;
-        pos_ = saved_pos;
-        draft_pos_ = saved_draft_pos;
-        ahead_pos_ = saved_ahead_pos;
+        for (FreshKv& f : fresh) {
+            release_fresh(f.kv);
+            release_fresh(f.new_pfx_kv);
+        }
         return 0;
     }
 
     const uint64_t slab_id = slab->id;
     bool swapped = false;
     bool bytes_added = false;
+    std::shared_ptr<PfxSlab> old_pfx = kv_cow_pfx_;
+    const int64_t old_pfx_len = kv_cow_pfx_len_;
+    const int64_t old_pfx_blocks = kv_cow_pfx_blocks_;
+    std::vector<Kv> old_sfx_kvs;
     try {
+        if (promoting) old_sfx_kvs.reserve(fresh.size());
         drop_non_indirect_recordings();
         size_t added = 0;
+        size_t old_sfx_mapped = 0;
         for (FreshKv& f : fresh) {
-            added += f.kv.mapped;
             Kv& slot_kv = kv_[f.kv_idx];
-            slab->vmm_kv[f.buf_idx] = std::move(slot_kv);
-            slab->p[f.buf_idx] = (void*) slab->vmm_kv[f.buf_idx].base;
-            slab->cap[f.buf_idx] = slab->vmm_kv[f.buf_idx].mapped;
-            slab->bytes += slab->vmm_kv[f.buf_idx].mapped;
-            slot_kv = std::move(f.kv);
-            bufs_[f.buf_idx].p = (void*) slot_kv.base;
+            if (promoting) {
+                added += f.new_pfx_kv.mapped + f.kv.mapped;
+                old_sfx_mapped += slot_kv.mapped;
+                slab->vmm_kv[f.buf_idx] = std::move(f.new_pfx_kv);
+                slab->p[f.buf_idx] = (void*) slab->vmm_kv[f.buf_idx].base;
+                slab->cap[f.buf_idx] = slab->vmm_kv[f.buf_idx].mapped;
+                slab->bytes += slab->vmm_kv[f.buf_idx].mapped;
+                old_sfx_kvs.push_back(std::move(slot_kv));
+                slot_kv = std::move(f.kv);
+                bufs_[f.buf_idx].p = (void*) slot_kv.base;
+            } else {
+                added += f.kv.mapped;
+                slab->vmm_kv[f.buf_idx] = std::move(slot_kv);
+                slab->p[f.buf_idx] = (void*) slab->vmm_kv[f.buf_idx].base;
+                slab->cap[f.buf_idx] = slab->vmm_kv[f.buf_idx].mapped;
+                slab->bytes += slab->vmm_kv[f.buf_idx].mapped;
+                slot_kv = std::move(f.kv);
+                bufs_[f.buf_idx].p = (void*) slot_kv.base;
+            }
         }
         swapped = true;
         kv_cow_slabs_.emplace(slab_id, slab);
@@ -8292,23 +8449,44 @@ uint64_t Engine::capture_kv_cow_prefix_keep_live(int64_t at) {
         kv_cow_live_bytes_ += slab->bytes;
         bytes_added = true;
         on_kv_cow_changed();
-        if (added > 0 && (!pool_on_ || !pool_claimed_)) {
-            dxgi_reclaim_.note_alloc(added);
+        size_t freed_vram = 0;
+        if (promoting) {
+            if (old_pfx) {
+                if (old_pfx->seq_refs > 0) --old_pfx->seq_refs;
+                if (old_pfx->seq_refs == 0 && old_pfx->cache_refs == 0) {
+                    const auto it = kv_cow_slabs_.find(old_pfx->id);
+                    if (it != kv_cow_slabs_.end() && it->second.get() == old_pfx.get()) kv_cow_slabs_.erase(it);
+                    freed_vram += old_pfx->bytes;
+                    free_kv_cow_slab(*old_pfx);
+                }
+            }
+            for (Kv& old_k : old_sfx_kvs) release_fresh(old_k);
+            freed_vram += old_sfx_mapped;
+        }
+        const size_t os_freed = pool_on_ ? 0 : freed_vram;
+        if ((!pool_on_ || !pool_claimed_) && added > os_freed) {
+            dxgi_reclaim_.note_alloc(added - os_freed);
         }
         return slab_id;
     } catch (const std::exception&) {
         kv_cow_slabs_.erase(slab_id);
-        kv_cow_pfx_.reset();
-        kv_cow_pfx_len_ = 0;
-        kv_cow_pfx_blocks_ = 0;
+        kv_cow_pfx_ = old_pfx;
+        kv_cow_pfx_len_ = old_pfx_len;
+        kv_cow_pfx_blocks_ = old_pfx_blocks;
         if (bytes_added) {
             kv_cow_live_bytes_ -= std::min(kv_cow_live_bytes_, slab->bytes);
         }
         if (swapped) {
-            for (FreshKv& f : fresh) {
+            for (size_t k = 0; k < fresh.size(); ++k) {
+                FreshKv& f = fresh[k];
                 Kv& slot_kv = kv_[f.kv_idx];
                 f.kv = std::move(slot_kv);
-                slot_kv = std::move(slab->vmm_kv[f.buf_idx]);
+                if (promoting) {
+                    f.new_pfx_kv = std::move(slab->vmm_kv[f.buf_idx]);
+                    slot_kv = std::move(old_sfx_kvs[k]);
+                } else {
+                    slot_kv = std::move(slab->vmm_kv[f.buf_idx]);
+                }
                 bufs_[f.buf_idx].p = (void*) slot_kv.base;
                 slab->p[f.buf_idx] = nullptr;
                 slab->cap[f.buf_idx] = 0;
@@ -8329,7 +8507,10 @@ uint64_t Engine::capture_kv_cow_prefix_keep_live(int64_t at) {
         } catch (...) {
             std::terminate();
         }
-        for (FreshKv& f : fresh) release_fresh(f.kv);
+        for (FreshKv& f : fresh) {
+            release_fresh(f.kv);
+            release_fresh(f.new_pfx_kv);
+        }
         return 0;
     }
 #endif
