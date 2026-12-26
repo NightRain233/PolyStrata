@@ -324,6 +324,7 @@ struct MetalTierDefaults {
     bool end_read_unclamp = false;        // STRATA_METAL_END_READ_UNCLAMP (bypasses <=18 GiB cap on verified tiers)
     bool fast_topp = false;               // STRATA_POLY_FAST_TOPP (Metal tier default)
     bool bco_warm_resume = false;         // STRATA_POLY_BCO_WARM_RESUME (Metal tier default)
+    bool grow_fast_load = false;          // STRATA_METAL_GROW_FAST_LOAD (apple9-m4-16g and apple10-64g+)
 
     // Apple10 Phase 4B Verified Suite (apple10-64g+ and apple10-ultra-96g+)
     bool gr_a10_widem = false;            // STRATA_METAL_GR_A10_WIDEM
@@ -348,6 +349,13 @@ struct MetalTierDefaults {
     bool copy_seq_df2_batch = false;      // STRATA_METAL_COPY_SEQ_DF2_BATCH
     bool batch_df2_in_prefill = false;    // STRATA_POLY_BATCH_DF2_IN_PREFILL
     bool batch_df2_single_in_prefill = false; // STRATA_POLY_BATCH_DF2_SINGLE_IN_PREFILL
+    bool df2_batch_early_commit = false;  // STRATA_METAL_DF2_BATCH_EARLY_COMMIT
+
+    // Apple10 Pro >= 64 GiB Verified Suite (apple10-64g+ only: 16..24c, >= 64 GiB)
+    bool moe_slc4_echunk_auto = false;    // STRATA_METAL_MOE_SLC4_ECHUNK (< 96 GiB 24 MiB SLC window)
+    bool gr_a10_b32_devlo = false;        // STRATA_METAL_GR_A10_B32_DEVLO
+    bool bco_no_split_mark = false;       // STRATA_POLY_BCO_NO_SPLIT_MARK
+    bool gr_a10_down_inj_simt_k8_cap8 = false; // cap gr_a10_down_inj_simt_k8 to rows <= 8 on apple10-64g+
 
     // Apple10 Phase 4B Ultra-only High-RAM Suite (apple10-ultra-96g+ only: >= 48c, >= 96 GiB)
     bool dense_a10_widem = false;         // STRATA_METAL_DENSE_A10_WIDEM
@@ -358,7 +366,7 @@ struct MetalTierDefaults {
     bool dense_i8_r256_opt = false;       // STRATA_METAL_DENSE_I8_R256_OPT
     bool df2_large_m = false;             // STRATA_METAL_DF2_LARGE_M
     bool df2_ring_cache = false;          // STRATA_METAL_DF2_RING_CACHE
-    bool df2_batch_early_commit = false;  // STRATA_METAL_DF2_BATCH_EARLY_COMMIT
+    bool gdn_ro_seqs_p8 = false;          // STRATA_METAL_GDN_RO_SEQS_P8
 };
 
 /// Resolve tier defaults for a given hardware topology and autotune state.
@@ -366,6 +374,11 @@ MetalTierDefaults metal_tier_defaults(const MetalHwTopo& topo, bool autotune) no
 
 /// Resolve tier defaults dynamically for the active hw_topo() and metal_autotune_enabled().
 MetalTierDefaults metal_tier_defaults_now() noexcept;
+
+/// Resolve Metal STRATA_POLY_BCO_WARM_RESUME for a raw env value: explicit env > metal_tier_defaults_now().bco_warm_resume.
+inline bool metal_bco_warm_resume_enabled_for_env(const char* raw) noexcept {
+    return resolve_metal_bool_override(parse_optional_bool_str(raw), metal_tier_defaults_now().bco_warm_resume);
+}
 
 /// Human-readable tier profile label: "off", "apple10-ultra-96g+", "apple10-64g+", "apple10-base-64g+",
 /// "apple10-m5-16g", "apple10-stream-base", "apple9-m4-16g", "apple9-m3-24g", "apple9-stream-base",

@@ -78,7 +78,7 @@ bool gr_a10_b32_flag_on() noexcept;
 /// Pure env/override check for STRATA_METAL_GR_A10_B32_R256 (default false; for policy unit tests on all Macs).
 bool gr_a10_b32_r256_flag_on() noexcept;
 
-/// Pure env/override check for STRATA_METAL_GR_A10_B32_DEVLO (default false; for policy unit tests).
+/// Pure env/override/tier-default check for STRATA_METAL_GR_A10_B32_DEVLO (for policy unit tests).
 bool gr_a10_b32_devlo_flag_on() noexcept;
 
 /// Relaxed count of encoded poly_a10_gr_b32_down_sk8_devlo_k8 dispatches (for parity verification).

@@ -193,6 +193,9 @@ bool gr_a10_v5_gz2_flag_on() noexcept;
 /// Pure env/override check for STRATA_METAL_GR_A10_DOWN_INJ_SIMT_K8 (for policy tests on all Macs).
 bool gr_a10_down_inj_simt_k8_flag_on() noexcept;
 
+/// Pure row-cap policy check for the Apple10 GR down+inj SIMT-K8 path (used by metal_gr_a10_read() and policy tests).
+bool gr_a10_down_inj_simt_k8_row_allowed(int rows) noexcept;
+
 /// Pure env/override check for STRATA_METAL_GR_A10_WIDEM (for policy tests on all Macs).
 bool gr_a10_widem_flag_on() noexcept;
 

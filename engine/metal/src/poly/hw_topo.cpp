@@ -450,8 +450,11 @@ void apply_apple10_highram_base(MetalTierDefaults& d) noexcept {
 
 void apply_exact_apple9_m4_16g(MetalTierDefaults& d) noexcept {
     d.bell_card_rows = true;
+    d.mmq_sized_alloc = true;
     d.partial_auto_window = 3;
     d.batch_df2_max_rows = 6;
+    d.bco_warm_resume = true;
+    d.grow_fast_load = true;
 }
 
 void apply_exact_apple9_m3_24g(MetalTierDefaults& d) noexcept {
@@ -472,6 +475,17 @@ void apply_exact_apple10_verified_64g(MetalTierDefaults& d) noexcept {
     d.dense_a10_simt_k8 = true;
     d.gr_a10_down_inj_simt_k8 = true;
     d.batch_mini_tree_m = 4;
+    d.df2_batch_early_commit = true;
+}
+
+void apply_exact_apple10_pro_64g(MetalTierDefaults& d, uint64_t host_ram_bytes) noexcept {
+    if (host_ram_bytes < (uint64_t(96) << 30)) {
+        d.moe_slc4_echunk_auto = true;
+    }
+    d.gr_a10_b32_devlo = true;
+    d.grow_fast_load = true;
+    d.bco_no_split_mark = true;
+    d.gr_a10_down_inj_simt_k8_cap8 = true;
 }
 
 void apply_exact_apple10_ultra_96g(MetalTierDefaults& d) noexcept {
@@ -483,7 +497,7 @@ void apply_exact_apple10_ultra_96g(MetalTierDefaults& d) noexcept {
     d.dense_i8_r256_opt = true;
     d.df2_large_m = true;
     d.df2_ring_cache = true;
-    d.df2_batch_early_commit = true;
+    d.gdn_ro_seqs_p8 = true;
 }
 
 }  // namespace
@@ -496,6 +510,7 @@ MetalTierDefaults metal_tier_defaults(const MetalHwTopo& topo, bool autotune) no
         apply_common_zero_vram(d);
         apply_apple10_highram_base(d);
         if (is_apple10_verified_tier(topo)) apply_exact_apple10_verified_64g(d);
+        if (is_apple10_pro_64g_tier(topo)) apply_exact_apple10_pro_64g(d, topo.host_ram_bytes);
         if (is_apple10_ultra_96g_tier(topo)) apply_exact_apple10_ultra_96g(d);
         return d;
     }
