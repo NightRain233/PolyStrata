@@ -103,6 +103,7 @@
 #include "../../metal/src/poly/bell_compat.hpp"
 #include "../../metal/src/poly/quantized.hpp"
 #include "../../metal/src/poly/hw_topo.hpp"
+#include "../../metal/src/poly/a10_16g_policy.hpp"
 #include "../../metal/src/poly/pipeline_cache.hpp"
 #include "../../metal/src/poly/poly_prof.hpp"
 #include "../../metal/src/poly/moe_mpp.hpp"
@@ -2304,10 +2305,16 @@ bool Engine::metal_skip_unused_mmq_enabled() noexcept {
 bool Engine::metal_scratch_shrink_enabled(bool* explicit_on) noexcept {
     const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_SCRATCH_SHRINK");
     if (explicit_on) *explicit_on = (env == 1);
-    if (env >= 0) return env != 0;
-    return metal_detail::metal_autotune_enabled() &&
-           metal_detail::is_apple9_verified_tier(metal_detail::hw_topo());
+    return metal_detail::metal_scratch_shrink_policy(
+        env, metal_detail::metal_autotune_enabled(), metal_detail::hw_topo());
 }
+
+namespace {
+inline bool metal_router_flush_enabled() noexcept {
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_ROUTER_FLUSH");
+    return metal_detail::metal_router_flush_policy(env);
+}
+}  // namespace
 
 int Engine::metal_short_read_no_stage_max() const noexcept {
     if (metal_short_read_no_stage_max_env_ >= 0) return metal_short_read_no_stage_max_env_;
@@ -35830,6 +35837,13 @@ void Engine::run(const int32_t* tokens, int n) {
         // the picks straight into the pinned memory moe() reads: a launch less than d_ids_ and copy2()
         card_picks = like_alone && picks_like_alone(L) && route_card(il, m, h_ids_, h_wts_);
         ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+#if defined(STRATA_GPU_METAL)
+        // Metal record_event tracks whole-command-buffer completion; flush here so event_synchronize(ev_)
+        // wakes when attention/router complete while moe_shared runs concurrently with CPU experts.
+        if (metal_router_flush_enabled() && !will_bell && !all_cached()) {
+            ck(gpu::metal::submit(cs(st_)), "router submit");
+        }
+#endif
         if (replay && shared_recorded()) replayed(L.shared, rec, [&] { moe_shared(L, il, m); });
         else moe_shared(L, il, m);
     };

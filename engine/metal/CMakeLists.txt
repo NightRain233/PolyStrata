@@ -457,6 +457,11 @@ if(STRATA_METAL_POLY)
     target_link_libraries(poly_online_tune_test PRIVATE strata_poly_metal_kernels)
     add_test(NAME poly_online_tune_test COMMAND poly_online_tune_test)
     set_tests_properties(poly_online_tune_test PROPERTIES LABELS "metal;poly;cpu")
+    add_executable(poly_a10_16g_policy_test poly_tests/a10_16g_policy_test.cpp)
+    target_include_directories(poly_a10_16g_policy_test PRIVATE ${S}/poly ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+    target_link_libraries(poly_a10_16g_policy_test PRIVATE strata_poly_metal_kernels)
+    add_test(NAME poly_a10_16g_policy_test COMMAND poly_a10_16g_policy_test)
+    set_tests_properties(poly_a10_16g_policy_test PROPERTIES LABELS "metal;poly;cpu")
     add_test(NAME poly_quantized_parity_iq3s_k1 COMMAND poly_quantized_parity)
     set_tests_properties(poly_quantized_parity_iq3s_k1 PROPERTIES
       LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120
