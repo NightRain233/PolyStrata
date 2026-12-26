@@ -173,6 +173,14 @@ bool metal_q6n8_wide_head_enabled() noexcept;
 /// Test-only runtime override for STRATA_METAL_Q6N8_WIDE_HEAD (-1 = env default, 0 = off, 1 = on).
 void metal_q6n8_wide_head_set_override(int v) noexcept;
 
+/// Opt-in gate (STRATA_METAL_Q6N8_WIDE_HEAD_R256, default false; requires
+/// metal_q6n8_wide_head_enabled()): splits non-indexed planar Q6_K rows in [129, 256] (when r256
+/// enabled) into [0, 128) + [128, rows) so both chunks use wide-N sm128/wt64 kernels.
+bool metal_q6n8_wide_head_r256_enabled() noexcept;
+
+/// Test-only runtime override for STRATA_METAL_Q6N8_WIDE_HEAD_R256 (-1 = env default, 0 = off, 1 = on).
+void metal_q6n8_wide_head_r256_set_override(int v) noexcept;
+
 /// Load-time gating & mutual exclusion for STRATA_METAL_PLANAR_Q6K.
 /// Intentionally allows opt_.metal_balanced when big_ram_ok (metal_small_ram_cap() == SIZE_MAX);
 /// shrink_cache() and D2H copies guard planar_q6_n8 layers directly.
@@ -272,6 +280,9 @@ bool planar_q6k_tm32_ft1_flag_on() noexcept;
 
 /// Pure env/override check for STRATA_METAL_Q6N8_WIDE_HEAD (for policy tests on all Macs).
 bool q6n8_wide_head_flag_on() noexcept;
+
+/// Pure env/override check for STRATA_METAL_Q6N8_WIDE_HEAD_R256 (for policy tests on all Macs).
+bool q6n8_wide_head_r256_flag_on() noexcept;
 
 /// Compile-only verification of all Apple10 MPP matmul2d planar pipelines (Safe + Fast).
 /// Used by unit tests on macOS 26+ (including non-Apple10 M1-M4); never called on production paths.

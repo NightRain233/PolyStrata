@@ -1422,8 +1422,10 @@ int test_q6_n8_wide_head_parity(g::Stream stream) {
             p::metal_step_r64_set_override(1);
             p::metal_step_r256_set_override(1);
             p::metal_q6n8_wide_head_set_override(0);
+            p::metal_q6n8_wide_head_r256_set_override(0);
         }
         ~OverrideGuard() {
+            p::metal_q6n8_wide_head_r256_set_override(-1);
             p::metal_q6n8_wide_head_set_override(-1);
             p::metal_step_r256_set_override(-1);
             p::metal_step_r64_set_override(-1);
@@ -1615,6 +1617,297 @@ int test_q6_n8_wide_head_parity(g::Stream stream) {
     return bad;
 }
 
+int test_q6_n8_wide_head_r256_parity(g::Stream stream) {
+    int bad = 0;
+    auto expect = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("FAIL q6_n8_wide_head_r256 policy: %s\n", msg);
+            ++bad;
+        }
+    };
+
+    // Unconditional policy checks (run on all Macs, including non-Apple10 M1-M4).
+    const bool expect_wh = (p::metal_detail::parse_optional_bool_env("STRATA_METAL_Q6N8_WIDE_HEAD") == 1);
+    const bool expect_r256 = (p::metal_detail::parse_optional_bool_env("STRATA_METAL_Q6N8_WIDE_HEAD_R256") == 1);
+    p::metal_q6n8_wide_head_set_override(-1);
+    p::metal_q6n8_wide_head_r256_set_override(-1);
+    expect(p::metal_detail::q6n8_wide_head_r256_flag_on() == expect_r256,
+           "default R256 flag must be OFF unless STRATA_METAL_Q6N8_WIDE_HEAD_R256=1");
+    if (!expect_r256) {
+        expect(!p::metal_q6n8_wide_head_r256_enabled(),
+               "metal_q6n8_wide_head_r256_enabled() must be OFF by default");
+    }
+
+    // Override toggle 0/1/-1 and strict dependency on metal_q6n8_wide_head_enabled().
+    p::metal_q6n8_wide_head_r256_set_override(0);
+    expect(!p::metal_detail::q6n8_wide_head_r256_flag_on(), "override(0) must clear R256 flag");
+    expect(!p::metal_q6n8_wide_head_r256_enabled(), "override(0) must disable wide_head_r256");
+
+    p::metal_q6n8_wide_head_set_override(0);
+    p::metal_q6n8_wide_head_r256_set_override(1);
+    expect(p::metal_detail::q6n8_wide_head_r256_flag_on(), "override(1) must set R256 flag");
+    expect(!p::metal_q6n8_wide_head_r256_enabled(),
+           "wide_head=0 + wide_head_r256=1 must keep metal_q6n8_wide_head_r256_enabled() false");
+
+    p::metal_q6n8_wide_head_set_override(1);
+    const bool a10_avail = p::metal_planar_pack_a10_available();
+    expect(p::metal_q6n8_wide_head_r256_enabled() == a10_avail,
+           "wide_head=1 + wide_head_r256=1 must match metal_planar_pack_a10_available()");
+
+    p::metal_q6n8_wide_head_set_override(-1);
+    p::metal_q6n8_wide_head_r256_set_override(-1);
+    expect(p::metal_detail::q6n8_wide_head_flag_on() == expect_wh,
+           "wide_head override(-1) must restore env default");
+    expect(p::metal_detail::q6n8_wide_head_r256_flag_on() == expect_r256,
+           "wide_head_r256 override(-1) must restore env default");
+
+    if (bad == 0) {
+        std::printf("PASS q6_n8_wide_head_r256 policy (default-OFF, requires wide_head, override 0/1/-1, a10_avail=%d)\n",
+                    int(a10_avail));
+    }
+
+    if (!a10_avail || p::metal_detail::hw_topo().host_ram_bytes < (uint64_t(96) << 30)) {
+        std::printf("SKIP q6_n8_wide_head_r256_parity GPU cases (requires Apple10 and >= 96 GiB RAM)\n");
+        return bad;
+    }
+
+    struct R256OverrideGuard {
+        R256OverrideGuard() {
+            p::metal_step_r64_set_override(1);
+            p::metal_step_r256_set_override(1);
+            p::metal_q6n8_wide_head_set_override(1);
+            p::metal_q6n8_wide_head_r256_set_override(0);
+        }
+        ~R256OverrideGuard() {
+            p::metal_q6n8_wide_head_r256_set_override(-1);
+            p::metal_q6n8_wide_head_set_override(-1);
+            p::metal_step_r256_set_override(-1);
+            p::metal_step_r64_set_override(-1);
+        }
+    } guard;
+
+    auto cpu_ref_q6_f16 = [](const std::vector<float>& w_deq, const std::vector<uint16_t>& xh,
+                             int rows, int ni, int no) -> std::vector<float> {
+        std::vector<float> xf(size_t(rows) * size_t(ni));
+        for (size_t i = 0; i < xf.size(); ++i) xf[i] = ggml_fp16_to_fp32(xh[i]);
+        std::vector<float> y(size_t(rows) * size_t(no), 0.0f);
+        for (int r = 0; r < rows; ++r) {
+            const float* xr = xf.data() + size_t(r) * size_t(ni);
+            float* yr = y.data() + size_t(r) * size_t(no);
+            for (int c = 0; c < no; ++c) {
+                const float* wc = w_deq.data() + size_t(c) * size_t(ni);
+                double acc = 0.0;
+                for (int k = 0; k < ni; ++k) acc += double(xr[k]) * double(wc[k]);
+                yr[c] = float(acc);
+            }
+        }
+        return y;
+    };
+
+    auto check_vs_ref = [&](const std::vector<float>& got, const std::vector<float>& ref,
+                            int rows, int no, bool require_top1, double min_cos, float max_abs_tol,
+                            float rel_tol, const char* lbl) -> int {
+        double dot = 0.0, ng = 0.0, nr = 0.0, sq_diff = 0.0;
+        float max_abs = 0.0f;
+        int ok_top1 = 0;
+        int non_finite = 0;
+        for (int r = 0; r < rows; ++r) {
+            const size_t base = size_t(r) * size_t(no);
+            float bg = -INFINITY, br = -INFINITY;
+            int ig = 0, ir = 0;
+            for (int c = 0; c < no; ++c) {
+                const float gv = got[base + size_t(c)];
+                const float rv = ref[base + size_t(c)];
+                if (!std::isfinite(gv) || !std::isfinite(rv)) {
+                    ++non_finite;
+                    continue;
+                }
+                const double d = double(gv) - double(rv);
+                const float diff = float(std::fabs(d));
+                if (diff > max_abs) max_abs = diff;
+                sq_diff += d * d;
+                dot += double(gv) * double(rv);
+                ng += double(gv) * double(gv);
+                nr += double(rv) * double(rv);
+                if (gv > bg) { bg = gv; ig = c; }
+                if (rv > br) { br = rv; ir = c; }
+            }
+            if (ig == ir) ++ok_top1;
+        }
+        const double cos_sim = (ng > 0.0 && nr > 0.0) ? (dot / (std::sqrt(ng) * std::sqrt(nr))) : 0.0;
+        const float rel_err = float(std::sqrt(sq_diff) / (1e-12 + std::sqrt(nr)));
+        const bool pass = (non_finite == 0) && cos_sim >= min_cos &&
+                          (!require_top1 || ok_top1 == rows) &&
+                          (max_abs_tol <= 0.0f || max_abs <= max_abs_tol) &&
+                          (rel_tol <= 0.0f || rel_err <= rel_tol);
+        if (!pass) {
+            std::printf("FAIL %s: non_finite=%d cos=%.7f top1=%d/%d max_abs=%.6g rel=%.3e\n",
+                        lbl, non_finite, cos_sim, ok_top1, rows, double(max_abs), double(rel_err));
+            return 1;
+        }
+        std::printf("PASS %s: cos=%.6f top1=%d/%d max_abs=%.6g rel=%.3e\n",
+                    lbl, cos_sim, ok_top1, rows, double(max_abs), double(rel_err));
+        return 0;
+    };
+
+    const struct Shape { const char* name; int ni; int no; bool full_cpu; } shapes[] = {
+        {"fast128_256",   2048,  256, true},
+        {"tail_no70",     2048,   70, true},
+        {"fast128_4096",  2048, 4096, false},
+    };
+    // Covers Chunk-2 paths: 1 (gemv), 8 (tm16+SK), 32 (tm32), 48 (partial wt64), 64 (wt64),
+    // 75/112 (partial sm128), and 128 (full sm128[_fast]).
+    const int row_cases[] = {129, 136, 160, 176, 192, 203, 240, 256};
+
+    for (const auto& s : shapes) {
+        auto wf = values(size_t(s.ni) * size_t(s.no), 0.25f);
+        auto gguf = quantize_q6_k(wf, s.ni, s.no);
+        std::vector<float> w_deq;
+        if (s.full_cpu) {
+            w_deq.resize(size_t(s.ni) * size_t(s.no));
+            ggml_get_type_traits(GGML_TYPE_Q6_K)->to_float(gguf.data(), w_deq.data(), w_deq.size());
+        }
+        Buffer dw_n8(gguf.size());
+        dw_n8.put(gguf.data(), gguf.size());
+        p::repack_q6_k_to_n8_inplace_gpu(dw_n8.ptr, s.ni, s.no, stream);
+        ck(g::stream_synchronize(stream));
+
+        constexpr int kMaxR = 256;
+        auto xf = values(size_t(kMaxR) * size_t(s.ni), 0.7f);
+        std::vector<uint16_t> xh(xf.size());
+        for (size_t i = 0; i < xf.size(); ++i) xh[i] = ggml_fp32_to_fp16(xf[i]);
+        Buffer dx_h(xh.size() * sizeof(uint16_t));
+        dx_h.put(xh.data(), xh.size() * sizeof(uint16_t));
+
+        Buffer y_base(size_t(kMaxR) * size_t(s.no) * sizeof(float));
+        Buffer y_got(size_t(kMaxR) * size_t(s.no) * sizeof(float));
+        const uint16_t* dx_ptr = static_cast<const uint16_t*>(dx_h.ptr);
+
+        for (int rows : row_cases) {
+            const size_t n = size_t(rows) * size_t(s.no);
+            ck(g::memset_async(y_base.ptr, 0xFF, n * sizeof(float), stream));
+            ck(g::memset_async(y_got.ptr, 0xFF, n * sizeof(float), stream));
+
+            p::metal_q6n8_wide_head_r256_set_override(0);
+            p::planar_q6_n8_gemm_f16(dw_n8.ptr, dx_ptr, y_base.as(), s.ni, s.no, rows, stream, false);
+
+            p::metal_q6n8_wide_head_r256_set_override(1);
+            p::planar_q6_n8_gemm_f16(dw_n8.ptr, dx_ptr, y_got.as(), s.ni, s.no, rows, stream, false);
+            ck(g::stream_synchronize(stream));
+
+            auto got = y_got.read(n);
+            auto base = y_base.read(n);
+            char lbl[128];
+            std::snprintf(lbl, sizeof(lbl), "q6_n8_wide_head_r256 vs_r256_off %s (%dx%d r=%d)",
+                          s.name, s.ni, s.no, rows);
+            bad += check_vs_ref(got, base, rows, s.no, /*require_top1=*/true, 0.999999, 5e-4f, 1e-3f, lbl);
+
+            if (s.full_cpu) {
+                auto cpu_ref = cpu_ref_q6_f16(w_deq, xh, rows, s.ni, s.no);
+                std::snprintf(lbl, sizeof(lbl), "q6_n8_wide_head_r256 vs_cpu %s (%dx%d r=%d)",
+                              s.name, s.ni, s.no, rows);
+                // GPU FP16 dequant vs FP64 CPU reference: check tight numerical parity without
+                // requiring exact top1 on random near-tie rows (exact top1 parity vs r256=0 is above).
+                bad += check_vs_ref(got, cpu_ref, rows, s.no, /*require_top1=*/false, 0.99999, 5e-2f, 3e-3f, lbl);
+            }
+        }
+
+        // 4B-aligned non-16B-aligned y_f32 (+1 float offset) at rows={240, 256}: exercises fast128
+        // 16B alignment guard on both [0, 128) and [128, rows) chunks.
+        if (s.full_cpu) {
+            Buffer y_unaligned_buf((size_t(kMaxR) * size_t(s.no) + 4u) * sizeof(float));
+            float* y_unaligned = y_unaligned_buf.as() + 1;
+            for (int rows : {240, 256}) {
+                const size_t n = size_t(rows) * size_t(s.no);
+                ck(g::memset_async(y_base.ptr, 0xFF, n * sizeof(float), stream));
+                ck(g::memset_async(y_unaligned_buf.ptr, 0xFF, (n + 4u) * sizeof(float), stream));
+                p::metal_q6n8_wide_head_r256_set_override(0);
+                p::planar_q6_n8_gemm_f16(dw_n8.ptr, dx_ptr, y_base.as(), s.ni, s.no, rows, stream, false);
+                p::metal_q6n8_wide_head_r256_set_override(1);
+                p::planar_q6_n8_gemm_f16(dw_n8.ptr, dx_ptr, y_unaligned, s.ni, s.no, rows, stream, false);
+                ck(g::stream_synchronize(stream));
+                std::vector<float> got(n);
+                ck(g::memcpy_sync(got.data(), y_unaligned, n * sizeof(float), g::kDeviceToHost));
+                char lbl[128];
+                std::snprintf(lbl, sizeof(lbl), "q6_n8_wide_head_r256 unaligned_y %s (%dx%d r=%d)",
+                              s.name, s.ni, s.no, rows);
+                bad += check_vs_ref(got, y_base.read(n), rows, s.no, /*require_top1=*/true,
+                                    0.999999, 5e-4f, 1e-3f, lbl);
+            }
+        }
+
+        // Outlier |x|=1000 stress at rows=240 and rows=256: 0 NaN/Inf + tight parity vs baseline & CPU ref.
+        if (s.full_cpu) {
+            std::vector<uint16_t> xh_out = xh;
+            for (size_t i = 0; i < xh_out.size(); i += 31) {
+                xh_out[i] = ggml_fp32_to_fp16((i & 1) ? 1000.0f : -1000.0f);
+            }
+            Buffer dx_out(xh_out.size() * sizeof(uint16_t));
+            dx_out.put(xh_out.data(), xh_out.size() * sizeof(uint16_t));
+            for (int rows : {240, 256}) {
+                const size_t n = size_t(rows) * size_t(s.no);
+                ck(g::memset_async(y_base.ptr, 0xFF, n * sizeof(float), stream));
+                ck(g::memset_async(y_got.ptr, 0xFF, n * sizeof(float), stream));
+                p::metal_q6n8_wide_head_r256_set_override(0);
+                p::planar_q6_n8_gemm_f16(dw_n8.ptr, dx_out.ptr, y_base.as(), s.ni, s.no, rows, stream, false);
+                p::metal_q6n8_wide_head_r256_set_override(1);
+                p::planar_q6_n8_gemm_f16(dw_n8.ptr, dx_out.ptr, y_got.as(), s.ni, s.no, rows, stream, false);
+                ck(g::stream_synchronize(stream));
+                auto got = y_got.read(n);
+                auto base = y_base.read(n);
+                auto cpu_ref = cpu_ref_q6_f16(w_deq, xh_out, rows, s.ni, s.no);
+                char lbl[128];
+                std::snprintf(lbl, sizeof(lbl), "q6_n8_wide_head_r256 outlier_vs_base %s (%dx%d r=%d)",
+                              s.name, s.ni, s.no, rows);
+                bad += check_vs_ref(got, base, rows, s.no, /*require_top1=*/true, 0.999999, 0.0f, 1e-3f, lbl);
+                std::snprintf(lbl, sizeof(lbl), "q6_n8_wide_head_r256 outlier_vs_cpu %s (%dx%d r=%d)",
+                              s.name, s.ni, s.no, rows);
+                bad += check_vs_ref(got, cpu_ref, rows, s.no, /*require_top1=*/false, 0.99999, 2.0f, 3e-3f, lbl);
+            }
+        }
+    }
+
+    // Verify rows > 256 (prefill) and step_r256=0 for rows in [129, 256] are rejected cleanly even
+    // when wide_head=1 and wide_head_r256=1.
+    {
+        const int ni = 256, no = 64;
+        auto wf = values(size_t(ni) * size_t(no), 0.25f);
+        auto gguf = quantize_q6_k(wf, ni, no);
+        Buffer dw_n8(gguf.size());
+        dw_n8.put(gguf.data(), gguf.size());
+        Buffer dx(size_t(257) * size_t(ni) * sizeof(uint16_t));
+        Buffer dy(size_t(257) * size_t(no) * sizeof(float));
+        p::metal_q6n8_wide_head_r256_set_override(1);
+        bool threw = false;
+        try {
+            p::planar_q6_n8_gemm_f16(dw_n8.ptr, dx.ptr, dy.as(), ni, no, 257, stream, false);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        if (!threw) {
+            std::printf("FAIL q6_n8_wide_head_r256 accepted rows=257\n");
+            ++bad;
+        }
+
+        p::metal_step_r256_set_override(0);
+        for (int bad_rows : {129, 176, 240, 256}) {
+            bool threw_step = false;
+            try {
+                p::planar_q6_n8_gemm_f16(dw_n8.ptr, dx.ptr, dy.as(), ni, no, bad_rows, stream, false);
+            } catch (const std::invalid_argument&) {
+                threw_step = true;
+            }
+            if (!threw_step) {
+                std::printf("FAIL q6_n8_wide_head_r256 accepted rows=%d with step_r256=0\n", bad_rows);
+                ++bad;
+            }
+        }
+        p::metal_step_r256_set_override(1);
+    }
+
+    return bad;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1682,6 +1975,7 @@ int main(int argc, char** argv) {
     bad += test_q6_n8_tm64_parity(stream);
     bad += test_q6_n8_tm64_gy_parity(stream);
     bad += test_q6_n8_wide_head_parity(stream);
+    bad += test_q6_n8_wide_head_r256_parity(stream);
     bad += test_mutual_exclusion();
     bad += test_q8_k8_policy();
     bad += spawn_expect_sigabrt(argv[0], "--test-abort-slots");

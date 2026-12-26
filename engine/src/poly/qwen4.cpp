@@ -5931,7 +5931,7 @@ bool Qwen4::try_gr_a10(const GrWeights& w, float* r_io, const float* block_out, 
     if (out_xh) *out_xh = nullptr;
     if (opt_.metal_optimize && !use_cached_part_ss &&
         (out_xq == nullptr || (poly::metal_gr_a10_allow_xq_enabled() && (n_embd_ % 32) == 0)) &&
-        n >= 17 && n <= 64 && poly::metal_gr_a10_b32_enabled() &&
+        n >= 17 && n <= poly::metal_gr_a10_b32_max_rows() && poly::metal_gr_a10_b32_enabled() &&
         w.norm.p && w.up.p && w.up.scale == 1.0f) {
         const bool hm = (w.down_inject.p != nullptr);
         const Dev& wd0 = hm ? w.down_inject : w.down;

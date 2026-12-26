@@ -27137,7 +27137,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/gr_a10_b32.cpp",
-     "line": 48,
+     "line": 42,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
@@ -27170,7 +27170,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/gr_a10_b32.cpp",
-     "line": 56,
+     "line": 57,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
@@ -27192,6 +27192,39 @@
    "status": "opt-in",
    "owner": "metal/poly",
    "note": "Opt-in Apple10 Metal 4 fast path for gr_a10_b32 (off by default; =1 enables; requires STRATA_METAL_GR_A10_B32=1). Uses a self-resetting last-TG lo_h reduction in down_sk8_devlo_k8 to eliminate redundant down_part reads in the gr_a10_b32 up projection. Single-stream serial scratch contract (cross-stream callers must synchronize). Allocates strictly 0 bytes when disabled or on non-Apple10.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_GR_A10_B32_R256",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/gr_a10_b32.cpp",
+     "line": 50,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in (=1, default OFF) Apple10 Metal 4 row-ceiling unlock raising gr_a10_b32 from rows <= 64 to rows <= 256 (requires STRATA_METAL_GR_A10_B32=1). Uses a separate lazy process-lifetime R256 scratch (~7.03 MiB main + ~145 KiB devlo) and allocates strictly 0 bytes when disabled or on non-Apple10.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -31499,7 +31532,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/repack.cpp",
-     "line": 1068,
+     "line": 1046,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
@@ -31521,6 +31554,39 @@
    "status": "research",
    "owner": "metal/poly",
    "note": "Opt-in (=1, default OFF) wide-N (TN=32) cooperative row-major [rows, no] TileQ6K_N8 kernels for non-indexed planar Q6_K rows 33..64 (r64/r256) and rows 65..128 (r256) on Apple10.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_Q6N8_WIDE_HEAD_R256",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/repack.cpp",
+     "line": 1053,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in (=1, default OFF; requires STRATA_METAL_Q6N8_WIDE_HEAD=1) Apple10 chunked wide-head dispatch for non-indexed planar Q6_K rows in [129, 256] (under STRATA_METAL_STEP_R256). Splits into disjoint [0, 128) + [128, rows) calls so both chunks use sm128/wt64 wide-N kernels.",
    "retire_after": "",
    "retired_in": ""
   },
