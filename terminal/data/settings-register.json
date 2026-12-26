@@ -24949,6 +24949,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_DF2_LARGE_M_SK",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/df2_batch_a10.cpp",
+     "line": 95,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Default OFF (0); set =1 on Apple10 Metal 4 with STRATA_METAL_DF2_LARGE_M enabled to use in-threadgroup Split-K INT8 MPP GEMM tiles (ksg4_32_32 and ksg2_64_32) for M >= 64 (keeping M < 64 on native FP16 df2_a10; 0 extra VRAM/pipelines when OFF; fail-closed on non-Apple10 / non-Metal4).",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null
+  },
+  {
    "name": "STRATA_METAL_DF2_MMA",
    "backends": [
     "metal"
@@ -25178,6 +25211,39 @@
    "note": "Rollback switch for cross-TG Split-K inside STRATA_METAL_DF2_A10=1 (default ON =1 when DF2_A10 is enabled, =0 forces sk=1; inactive when DF2_A10=0).",
    "retire_after": "",
    "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_DF2_TOPK_VEC4",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/dflash2_poly.cpp",
+     "line": 626,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Default OFF (0); set =1 on Metal to dispatch register-first float4 Top-16 draft-head partition (df2_topk_part_vec4, 64 blocks) and merge (df2_topk_merge_b64) kernels with bit-exact tie/NaN/-INF parity (0 extra VRAM/pipelines when OFF).",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null
   },
   {
    "name": "STRATA_METAL_DF2_ZERO_BLIT",

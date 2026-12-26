@@ -103,6 +103,12 @@ bool df2_select_fast_enabled() noexcept;
 void df2_select_fast_set_override(int v) noexcept;
 const char* df2_select_tree16_kernel_name(bool codebook_q4, int n4, int n5, int n6, int n7) noexcept;
 
+/// Opt-in vectorized float4 Top-16 partition/merge toggle & test hook (STRATA_METAL_DF2_TOPK_VEC4, default OFF = 0).
+bool df2_topk_vec4_enabled() noexcept;
+void df2_topk_vec4_set_override(int v) noexcept;
+void df2_test_topk_raw(const float* logits, int n, int stride, int rows, const int32_t* idx_map,
+                       void* topscratch, float* topval, int32_t* toptok, bool use_vec4, void* stream);
+
 /// Direct solo FP16 KV attention partition dispatchers (Apple10 MPP vs legacy reference, with optional n_spec/tag).
 bool df2_test_attn_part_f16_mpp(const float* q, const void* kring, const void* vring,
                                 const float* kblk, const float* vblk,

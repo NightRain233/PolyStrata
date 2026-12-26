@@ -146,8 +146,20 @@ bool metal_df2_large_m_enabled() noexcept;
 /// True when the dedicated Metal 4 library "poly_dflash2_large_m_a10" compiled on Apple10 Metal 4 (>= 96 GiB RAM).
 bool metal_df2_large_m_ready() noexcept;
 
-/// Test/bench tile override for Large-M DF2 INT8 GEMM: 0 = auto, 1 = 64x32_4, 2 = 64x64_4, 3 = 128x64_4.
+/// Test/bench tile override for Large-M DF2 INT8 GEMM:
+/// 0 = auto, 1 = 64x32_4, 2 = 64x64_4, 3 = 128x64_4,
+/// 4 = ksg4_32_32 (In-TG Split-K, requires SK enabled), 5 = ksg2_64_32 (In-TG Split-K, requires SK enabled).
 void metal_df2_large_m_tile_set_override(int tile_id) noexcept;
+
+/// Test override for STRATA_METAL_DF2_LARGE_M_SK: -1 = env (default OFF), 0 = force off, 1 = force on.
+void metal_df2_large_m_sk_set_override(int mode) noexcept;
+
+/// True when the two In-TG Split-K pipelines in "poly_dflash2_large_m_a10" compiled on Apple10 Metal 4 (>= 96 GiB).
+bool metal_df2_large_m_sk_ready() noexcept;
+
+/// True when opt-in In-TG Split-K Large-M INT8 MPP DF2 GEMM is enabled (requires metal_df2_large_m_enabled()
+/// and successful compilation of the two Split-K Metal 4 pipelines).
+bool metal_df2_large_m_sk_enabled() noexcept;
 
 /// Convert one split-planar Q8_0 DF2 weight matrix [n_out, n_in] -> per-row INT8 [n_out, n_in] + FP32 scale [n_out].
 bool metal_df2_q8_to_i8_row(const void* w_q, const void* w_d, void* w_i8_out, float* w_s_out,
@@ -158,7 +170,7 @@ bool metal_df2_large_m_half_to_i8(const void* x_h, void* x_i8_out, float* x_s_ou
                                   int ncols, int n_in, void* stream);
 
 /// Dispatch Large-M INT8 MPP GEMM (quantizes x_h -> x_i8/x_s then runs single INT8 MPP GEMM for n_mats in [1,3];
-/// caller supplies reusable device scratch x_i8 [>= ncols * n_in bytes] and x_s [>= ncols floats]).
+/// ncols >= 64; caller supplies reusable device scratch x_i8 [>= ncols * n_in bytes] and x_s [>= ncols floats]).
 /// Precondition: emits two dependent dispatches (half_to_i8 -> gemm_i8) and MUST NOT be called inside
 /// gpu::metal::ParallelScope (which disables inter-dispatch barriers).
 bool metal_df2_large_m_gemm_i8(const void* const* w_i8, const void* const* w_s,

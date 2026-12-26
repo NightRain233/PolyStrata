@@ -40,6 +40,10 @@ constexpr const char* kDf2LargeMPipelines[] = {
     "df2_large_m_gemm_i8_64_64_4",
     "df2_large_m_gemm_i8_128_64_4",
 };
+constexpr const char* kDf2LargeMSkPipelines[] = {
+    "df2_large_m_gemm_i8_ksg4_32_32",
+    "df2_large_m_gemm_i8_ksg2_64_32",
+};
 
 std::atomic<int> g_override_df2_batch_a10_mpp{-1};
 std::atomic<int> g_override_df2_batch_m32_nosk{-1};
@@ -47,6 +51,7 @@ std::atomic<int> g_override_df2_attn_1pass{-1};
 std::atomic<int> g_override_df2_ring_cow{-1};
 std::atomic<int> g_override_df2_large_m{-1};
 std::atomic<int> g_override_df2_large_m_tile{0};
+std::atomic<int> g_override_df2_large_m_sk{-1};
 
 bool df2_batch_a10_mpp_flag_on() noexcept {
     const int ov = g_override_df2_batch_a10_mpp.load(std::memory_order_relaxed);
@@ -82,6 +87,13 @@ bool df2_large_m_flag_on() noexcept {
     static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_LARGE_M");
     if (env >= 0) return env != 0;
     return metal_detail::metal_tier_defaults_now().df2_large_m;
+}
+
+bool df2_large_m_sk_flag_on() noexcept {
+    const int ov = g_override_df2_large_m_sk.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov == 1;
+    static const bool env_on = (metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_LARGE_M_SK") == 1);
+    return env_on;
 }
 
 bool df2_large_m_hw_capable() noexcept {
@@ -1362,6 +1374,135 @@ template [[host_name("df2_large_m_gemm_i8_64_64_4")]]
 kernel decltype(df2_large_m_gemm_i8<64, 64, 4>) df2_large_m_gemm_i8<64, 64, 4>;
 template [[host_name("df2_large_m_gemm_i8_128_64_4")]]
 kernel decltype(df2_large_m_gemm_i8<128, 64, 4>) df2_large_m_gemm_i8<128, 64, 4>;
+
+// Opt-in In-TG 4-way K-split INT8 MPP GEMM (TM=32, TN=32, 4 SGs/TG, 16 KiB TGSM, 0 atomics).
+// Dispatcher guarantees a.ni % 128 == 0, a.no[j] % 32 == 0, and 16-byte aligned w_s[j] & y[j].
+kernel void df2_large_m_gemm_i8_ksg4_32_32(constant Df2LargeMGemmArgs& a [[buffer(0)]],
+                                           uint3 tg [[threadgroup_position_in_grid]],
+                                           ushort tid [[thread_index_in_threadgroup]],
+                                           ushort sg [[simdgroup_index_in_threadgroup]]) {
+    const int r0 = int(tg.y) * 32;
+    if (r0 >= a.ncols) return;
+    int j = 0;
+    int f0 = int(tg.x) * 32;
+    if (a.n_mats > 1) {
+        for (; j + 1 < a.n_mats && tg.x >= a.tile_off[j + 1]; ++j) {}
+        f0 = int(tg.x - a.tile_off[j]) * 32;
+    }
+    const int cur_no = int(a.no[j]);
+    if (f0 >= cur_no) return;
+
+    const int k_slice = a.ni >> 2;
+    const int k0 = int(sg) * k_slice;
+    tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tA(
+        static_cast<device int8_t*>(a.x) + ulong(k0),
+        dextents<int32_t, 2>(k_slice, a.ncols), array<int32_t, 2>{1, a.ni});
+    tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tB(
+        static_cast<device int8_t*>(a.w[j]) + ulong(k0),
+        dextents<int32_t, 2>(k_slice, cur_no), array<int32_t, 2>{1, a.ni});
+    constexpr auto desc = matmul2d_descriptor(32, 32, dynamic_length_v<int>, false, true, false);
+    matmul2d<desc, execution_simdgroup> op;
+    auto mA = tA.slice(0, r0);
+    auto mB = tB.slice(0, f0);
+    auto ci = op.template get_destination_cooperative_tensor<
+        __tensor_ops_detail::__remove_addrspace_t<decltype(mA)>,
+        __tensor_ops_detail::__remove_addrspace_t<decltype(mB)>, int32_t>();
+    op.run(mA, mB, ci);
+
+    alignas(16) threadgroup int32_t sRed[4][32 * 32];
+    for (uint16_t i = 0; i < ci.get_capacity(); ++i) {
+        if (ci.is_valid_element(i)) {
+            const auto ix = ci.get_multidimensional_index(i);
+            sRed[sg][int(ix[1]) * 32 + int(ix[0])] = ci[i];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const threadgroup int4* s0 = reinterpret_cast<const threadgroup int4*>(sRed[0]);
+    const threadgroup int4* s1 = reinterpret_cast<const threadgroup int4*>(sRed[1]);
+    const threadgroup int4* s2 = reinterpret_cast<const threadgroup int4*>(sRed[2]);
+    const threadgroup int4* s3 = reinterpret_cast<const threadgroup int4*>(sRed[3]);
+    device const float* As = static_cast<device const float*>(a.x_s);
+    device const float* Bs = static_cast<device const float*>(a.w_s[j]);
+    device float* C = static_cast<device float*>(a.y[j]);
+    for (int it = int(tid); it < 256; it += 128) {
+        const int r = it >> 3;
+        const int c4 = it & 7;
+        const int row = r0 + r;
+        const int col = f0 + (c4 << 2);
+        if (row < a.ncols && col < cur_no) {
+            const int4 sum = (s0[it] + s1[it]) + (s2[it] + s3[it]);
+            *reinterpret_cast<device float4*>(C + ulong(row) * ulong(cur_no) + ulong(col)) =
+                float4(sum) * (As[row] * (*reinterpret_cast<device const float4*>(Bs + col)));
+        }
+    }
+}
+
+// Opt-in In-TG 2M x 2K-split INT8 MPP GEMM (TM=64, TN=32, 4 SGs/TG, 16 KiB TGSM, 0 atomics).
+// Dispatcher guarantees a.ni % 128 == 0, a.no[j] % 32 == 0, and 16-byte aligned w_s[j] & y[j].
+kernel void df2_large_m_gemm_i8_ksg2_64_32(constant Df2LargeMGemmArgs& a [[buffer(0)]],
+                                           uint3 tg [[threadgroup_position_in_grid]],
+                                           ushort tid [[thread_index_in_threadgroup]],
+                                           ushort sg [[simdgroup_index_in_threadgroup]]) {
+    const int r0 = int(tg.y) * 64;
+    if (r0 >= a.ncols) return;
+    int j = 0;
+    int f0 = int(tg.x) * 32;
+    if (a.n_mats > 1) {
+        for (; j + 1 < a.n_mats && tg.x >= a.tile_off[j + 1]; ++j) {}
+        f0 = int(tg.x - a.tile_off[j]) * 32;
+    }
+    const int cur_no = int(a.no[j]);
+    if (f0 >= cur_no) return;
+
+    const int sgm = int(sg) >> 1;
+    const int sgk = int(sg) & 1;
+    const int r_sg = r0 + sgm * 32;
+    alignas(16) threadgroup int32_t sRed[4][32 * 32];
+    if (r_sg < a.ncols) {
+        const int kh = a.ni >> 1;
+        const int k0 = sgk * kh;
+        tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tA(
+            static_cast<device int8_t*>(a.x) + ulong(k0),
+            dextents<int32_t, 2>(kh, a.ncols), array<int32_t, 2>{1, a.ni});
+        tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tB(
+            static_cast<device int8_t*>(a.w[j]) + ulong(k0),
+            dextents<int32_t, 2>(kh, cur_no), array<int32_t, 2>{1, a.ni});
+        constexpr auto desc = matmul2d_descriptor(32, 32, dynamic_length_v<int>, false, true, false);
+        matmul2d<desc, execution_simdgroup> op;
+        auto mA = tA.slice(0, r_sg);
+        auto mB = tB.slice(0, f0);
+        auto ci = op.template get_destination_cooperative_tensor<
+            __tensor_ops_detail::__remove_addrspace_t<decltype(mA)>,
+            __tensor_ops_detail::__remove_addrspace_t<decltype(mB)>, int32_t>();
+        op.run(mA, mB, ci);
+        for (uint16_t i = 0; i < ci.get_capacity(); ++i) {
+            if (ci.is_valid_element(i)) {
+                const auto ix = ci.get_multidimensional_index(i);
+                sRed[sg][int(ix[1]) * 32 + int(ix[0])] = ci[i];
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device const float* As = static_cast<device const float*>(a.x_s);
+    device const float* Bs = static_cast<device const float*>(a.w_s[j]);
+    device float* C = static_cast<device float*>(a.y[j]);
+    for (int it = int(tid); it < 512; it += 128) {
+        const int rl = it >> 3;
+        const int c4 = it & 7;
+        const int mh = rl >> 5;
+        const int idx4 = ((rl & 31) << 3) | c4;
+        const int row = r0 + rl;
+        const int col = f0 + (c4 << 2);
+        if (row < a.ncols && col < cur_no) {
+            const threadgroup int4* a4 = reinterpret_cast<const threadgroup int4*>(sRed[mh * 2]);
+            const threadgroup int4* b4 = reinterpret_cast<const threadgroup int4*>(sRed[mh * 2 + 1]);
+            *reinterpret_cast<device float4*>(C + ulong(row) * ulong(cur_no) + ulong(col)) =
+                float4(a4[idx4] + b4[idx4]) * (As[row] * (*reinterpret_cast<device const float4*>(Bs + col)));
+        }
+    }
+}
 )MSL";
 
 const std::string& df2_large_m_source() {
@@ -1372,6 +1513,7 @@ const std::string& df2_large_m_source() {
 struct Df2LargeMTile {
     int tm = 64;
     int tn = 64;
+    const char* kname = nullptr;
 };
 
 Df2LargeMTile select_df2_large_m_tile(const int* n_outs, int n_mats, int ncols) noexcept {
@@ -1763,6 +1905,10 @@ void metal_df2_large_m_tile_set_override(int tile_id) noexcept {
     g_override_df2_large_m_tile.store(tile_id, std::memory_order_relaxed);
 }
 
+void metal_df2_large_m_sk_set_override(int mode) noexcept {
+    g_override_df2_large_m_sk.store(mode, std::memory_order_relaxed);
+}
+
 bool metal_df2_large_m_ready() noexcept {
     const auto& topo = metal_detail::hw_topo();
     if (!topo.is_apple10 ||
@@ -1788,10 +1934,39 @@ bool metal_df2_large_m_ready() noexcept {
     return ok;
 }
 
+bool metal_df2_large_m_sk_ready() noexcept {
+    const auto& topo = metal_detail::hw_topo();
+    if (!topo.is_apple10 ||
+        metal_detail::mm_backend() != metal_detail::MmBackend::Metal4Mpp ||
+        topo.host_ram_bytes < kDf2LargeMMinRamBytes) {
+        return false;
+    }
+    static const bool ok = []() noexcept {
+        try {
+            std::string err;
+            const auto& src = df2_large_m_source();
+            for (const char* k : kDf2LargeMSkPipelines) {
+                auto* p = metal_detail::pipeline(kDf2LargeMLibName, src.c_str(), k, err, /*fast_math=*/false);
+                if (!p || gpu::metal::max_threads(p) < 128u) return false;
+            }
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }();
+    return ok;
+}
+
 bool metal_df2_large_m_enabled() noexcept {
     if (!df2_large_m_flag_on()) return false;
     if (!df2_large_m_hw_capable()) return false;
     return metal_df2_large_m_ready();
+}
+
+bool metal_df2_large_m_sk_enabled() noexcept {
+    if (!df2_large_m_sk_flag_on()) return false;
+    if (!metal_df2_large_m_enabled()) return false;
+    return metal_df2_large_m_sk_ready();
 }
 
 bool metal_df2_q8_to_i8_row(const void* w_q, const void* w_d, void* w_i8_out, float* w_s_out,
@@ -1854,16 +2029,53 @@ bool metal_df2_large_m_gemm_i8(const void* const* w_i8, const void* const* w_s,
                                int n_in, int ncols, void* stream) {
     if (!metal_df2_large_m_enabled()) return false;
     if (!w_i8 || !w_s || !x_h || !x_i8_scratch || !x_s_scratch || !ys || !n_outs) return false;
+    const bool sk_on = metal_df2_large_m_sk_enabled();
     if (n_mats < 1 || n_mats > 3 || ncols < 64 || n_in <= 0 || (n_in & 63) != 0) return false;
+    int total_no = 0;
+    bool all_no_mult32 = true;
+    bool all_aligned16 = true;
     for (int j = 0; j < n_mats; ++j) {
         if (!w_i8[j] || !w_s[j] || !ys[j] || n_outs[j] <= 0) return false;
+        total_no += n_outs[j];
+        if ((n_outs[j] & 31) != 0) all_no_mult32 = false;
+        if (((reinterpret_cast<uintptr_t>(w_s[j]) | reinterpret_cast<uintptr_t>(ys[j])) & 15u) != 0u) {
+            all_aligned16 = false;
+        }
     }
 
     if (!metal_df2_large_m_half_to_i8(x_h, x_i8_scratch, x_s_scratch, ncols, n_in, stream)) {
         return false;
     }
 
-    const Df2LargeMTile tile = select_df2_large_m_tile(n_outs, n_mats, ncols);
+    const int tile_ov = g_override_df2_large_m_tile.load(std::memory_order_relaxed);
+    const bool sk_shape_ok = ((n_in & 127) == 0) && all_no_mult32 && all_aligned16;
+    Df2LargeMTile tile{};
+    if (sk_on && tile_ov == 4 && sk_shape_ok) {
+        tile = {32, 32, "df2_large_m_gemm_i8_ksg4_32_32"};
+    } else if (sk_on && tile_ov == 5 && sk_shape_ok) {
+        tile = {64, 32, "df2_large_m_gemm_i8_ksg2_64_32"};
+    } else if (sk_on && tile_ov == 0) {
+        if (!sk_shape_ok) {
+            tile = {64, 32, "df2_large_m_gemm_i8_64_32_4"};
+        } else if (ncols <= 128) {
+            if (!(ncols >= 96 && total_no >= 6144)) {
+                tile = {32, 32, "df2_large_m_gemm_i8_ksg4_32_32"};
+            } else {
+                tile = {64, 32, "df2_large_m_gemm_i8_64_32_4"};
+            }
+        } else {
+            if (total_no <= 2048) {
+                tile = {32, 32, "df2_large_m_gemm_i8_ksg4_32_32"};
+            } else if (total_no < 6144) {
+                tile = {64, 32, "df2_large_m_gemm_i8_ksg2_64_32"};
+            } else {
+                tile = {64, 32, "df2_large_m_gemm_i8_64_32_4"};
+            }
+        }
+    } else {
+        tile = select_df2_large_m_tile(n_outs, n_mats, ncols);
+    }
+
     Df2LargeMGemmArgs a{};
     a.x = x_i8_scratch;
     a.x_s = x_s_scratch;
@@ -1913,8 +2125,12 @@ bool metal_df2_large_m_gemm_i8(const void* const* w_i8, const void* const* w_s,
         strata::poly::metal_prof_hint(gpu::metal::ProfCat::DraftDs, total_w_bytes,
                                     2ULL * uint64_t(ncols) * total_rows * uint64_t(n_in));
     }
-    char kname[48];
-    std::snprintf(kname, sizeof kname, "df2_large_m_gemm_i8_%d_%d_4", tile.tm, tile.tn);
+    char kname_buf[48];
+    const char* kname = tile.kname;
+    if (!kname) {
+        std::snprintf(kname_buf, sizeof kname_buf, "df2_large_m_gemm_i8_%d_%d_4", tile.tm, tile.tn);
+        kname = kname_buf;
+    }
     const uint32_t gy = uint32_t((size_t(ncols) + size_t(tile.tm) - 1u) / size_t(tile.tm));
     metal_detail::dispatch(kDf2LargeMLibName, df2_large_m_source(), kname, a, stream,
                            {total_tiles, gy, 1u}, 128u, {ptrs, nres, true, nullptr, modes, sizes},

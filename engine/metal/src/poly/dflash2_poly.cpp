@@ -562,6 +562,7 @@ std::atomic<int> g_override_df2_conv_vec{-1};
 std::atomic<int> g_override_df2_kv_fp16{-1};
 std::atomic<int> g_override_df2_attn_mpp{-1};
 std::atomic<int> g_override_df2_select_fast{-1};
+std::atomic<int> g_override_df2_topk_vec4{-1};
 std::atomic<int> g_override_df2_ring_cache{-1};
 std::atomic<bool> g_df2_ring_cache_ram_warned{false};
 
@@ -617,6 +618,50 @@ bool df2_select_fast_enabled_impl() noexcept {
     const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_SELECT_FAST");
     if (env >= 0) return env != 0;
     return metal_detail::metal_tier_defaults_now().df2_select_fast;
+}
+
+bool df2_topk_vec4_enabled_impl() noexcept {
+    const int ov = g_override_df2_topk_vec4.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov == 1;
+    static const bool env_on = (metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_TOPK_VEC4") == 1);
+    return env_on;
+}
+
+void launch_df2_topk_impl(const float* logits, int64_t n_dvocab, int64_t lcols, int stride_arg,
+                          const int32_t* dvocab, uint32_t* topscratch, float* topval, int32_t* toptok,
+                          int rows, bool use_vec4, void* st) {
+    float* cval = reinterpret_cast<float*>(topscratch);
+    int32_t* cidx = reinterpret_cast<int32_t*>(topscratch + size_t(rows) * size_t(kTopBlocks) * size_t(kTopK));
+    const size_t top_tmp_b = size_t(rows) * size_t(kTopBlocks) * size_t(kTopK) * 4u;
+    const bool vec4_ok =
+        use_vec4 && (((reinterpret_cast<uintptr_t>(cval) | reinterpret_cast<uintptr_t>(cidx)) & 15u) == 0u);
+    {
+        Df2Args a;
+        a.p[0] = logits;
+        a.p[1] = cval;
+        a.p[2] = cidx;
+        a.n[0] = (int) n_dvocab;
+        a.n[1] = stride_arg;
+        a.n[2] = vec4_ok ? int((reinterpret_cast<uintptr_t>(logits) >> 2) & 3u) : 0;
+        const gpu::metal::Access modes[3] = {gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::W};
+        const size_t sizes[3] = {size_t(rows) * size_t(lcols) * 4u, top_tmp_b, top_tmp_b};
+        run_df2(vec4_ok ? "df2_topk_part_vec4" : "df2_topk_part", a, st,
+                {uint32_t(rows), uint32_t(kTopBlocks), 1}, 256, {a.p, 3, true, nullptr, modes, sizes});
+    }
+    {
+        Df2Args a;
+        a.p[0] = cval;
+        a.p[1] = cidx;
+        a.p[2] = dvocab;
+        a.p[3] = topval;
+        a.p[4] = toptok;
+        const gpu::metal::Access modes[5] = {gpu::metal::Access::R, gpu::metal::Access::R,
+                                             gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::W};
+        const size_t sizes[5] = {top_tmp_b, top_tmp_b, dvocab ? size_t(n_dvocab) * 4u : 0u,
+                                 size_t(rows) * size_t(kTopK) * 4u, size_t(rows) * size_t(kTopK) * 4u};
+        run_df2(vec4_ok ? "df2_topk_merge_b64" : "df2_topk_merge", a, st, {uint32_t(rows), 1, 1}, 256,
+                {a.p, 5, true, nullptr, modes, sizes});
+    }
 }
 
 bool df2_select_fast_eligible(const Df2Args& a) noexcept {
@@ -2646,10 +2691,12 @@ struct DFlash2Drafter::Impl {
         bool df2_splitk = false;
         int df2_q8_v2 = 0;
         bool df2_large_m = false;
+        bool df2_large_m_sk = false;
         bool df2_conv_vec = false;
         bool kv_fp16 = false;
         bool df2_attn_mpp = false;
         bool df2_select_fast = false;
+        bool df2_topk_vec4 = false;
         bool tree16_on = false;
         int tree16_max_nodes = 8;
         int tree16_width_d0 = 0;
@@ -2659,9 +2706,11 @@ struct DFlash2Drafter::Impl {
         bool operator==(const RuntimeModeKey& o) const noexcept {
             return df2_a10 == o.df2_a10 && df2_splitk == o.df2_splitk &&
                    df2_q8_v2 == o.df2_q8_v2 && df2_large_m == o.df2_large_m &&
+                   df2_large_m_sk == o.df2_large_m_sk &&
                    df2_conv_vec == o.df2_conv_vec &&
                    kv_fp16 == o.kv_fp16 && df2_attn_mpp == o.df2_attn_mpp &&
                    df2_select_fast == o.df2_select_fast &&
+                   df2_topk_vec4 == o.df2_topk_vec4 &&
                    tree16_on == o.tree16_on && tree16_max_nodes == o.tree16_max_nodes &&
                    tree16_width_d0 == o.tree16_width_d0 &&
                    tree16_width_d1 == o.tree16_width_d1 &&
@@ -2893,7 +2942,9 @@ struct DFlash2Drafter::Impl {
         bool dense_a10 = false;
         int df2_q8_v2 = 0;
         bool df2_large_m = false;
+        bool df2_large_m_sk = false;
         bool df2_conv_vec = false;
+        bool df2_topk_vec4 = false;
         bool df2_ctx_mpp = false;
         bool par_sel_head = false;
         bool df2_mini_tree = false;
@@ -2915,7 +2966,9 @@ struct DFlash2Drafter::Impl {
                 df2_attn_1pass != o.df2_attn_1pass || df2_ring_cow != o.df2_ring_cow ||
                 df2_a10 != o.df2_a10 || dense_a10 != o.dense_a10 ||
                 df2_q8_v2 != o.df2_q8_v2 || df2_large_m != o.df2_large_m ||
+                df2_large_m_sk != o.df2_large_m_sk ||
                 df2_conv_vec != o.df2_conv_vec ||
+                df2_topk_vec4 != o.df2_topk_vec4 ||
                 df2_ctx_mpp != o.df2_ctx_mpp || par_sel_head != o.par_sel_head ||
                 df2_mini_tree != o.df2_mini_tree || step_r64 != o.step_r64 ||
                 step_r256 != o.step_r256 || tree_m != o.tree_m)
@@ -2944,6 +2997,7 @@ struct DFlash2Drafter::Impl {
         bool df2_a10 = false;
         int df2_q8_v2 = 0;
         bool df2_large_m = false;
+        bool df2_large_m_sk = false;
         bool df2_batch_m32_nosk = false;
         bool df2_ctx_mpp = false;
         int slots[kMaxBatchReqs] = {};
@@ -2952,6 +3006,7 @@ struct DFlash2Drafter::Impl {
             if (taps_dev != o.taps_dev || n_reqs != o.n_reqs || total_ctx != o.total_ctx ||
                 kv_fp16 != o.kv_fp16 || df2_a10 != o.df2_a10 ||
                 df2_q8_v2 != o.df2_q8_v2 || df2_large_m != o.df2_large_m ||
+                df2_large_m_sk != o.df2_large_m_sk ||
                 df2_batch_m32_nosk != o.df2_batch_m32_nosk ||
                 df2_ctx_mpp != o.df2_ctx_mpp)
                 return false;
@@ -3937,10 +3992,12 @@ struct DFlash2Drafter::Impl {
         k.df2_splitk = k.df2_a10 && df2_splitk_flag_on();
         k.df2_q8_v2 = k.df2_a10 ? df2_q8_v2_mode_impl() : 0;
         k.df2_large_m = k.df2_a10 && metal_df2_large_m_enabled() && large_m_cached;
+        k.df2_large_m_sk = k.df2_large_m && metal_df2_large_m_sk_enabled();
         k.df2_conv_vec = df2_conv_vec_enabled_impl();
         k.kv_fp16 = kv_fp16;
         k.df2_attn_mpp = can_attn_mpp_f16();
         k.df2_select_fast = df2_select_fast_enabled_impl();
+        k.df2_topk_vec4 = df2_topk_vec4_enabled_impl();
         k.tree16_on = tree16_on && d_tree16 != nullptr;
         k.tree16_max_nodes = k.tree16_on ? tree16_max_nodes : 0;
         k.tree16_width_d0 = k.tree16_on ? tree16_width_d0 : 0;
@@ -3962,6 +4019,7 @@ struct DFlash2Drafter::Impl {
         large_m_vram_bytes = 0;
         large_m_cached = false;
         graph_mode.df2_large_m = false;
+        graph_mode.df2_large_m_sk = false;
         fc_w.lm_valid = false;
         sel_proj_w.lm_valid = false;
         for (auto& L : layers) {
@@ -4087,7 +4145,9 @@ struct DFlash2Drafter::Impl {
         if (cs && cs != st) (void) cudaStreamSynchronize(cs);
         drop_graphs();
         if (graph_mode_valid) {
-            graph_mode.df2_large_m = current_runtime_mode().df2_large_m;
+            const RuntimeModeKey cur_m = current_runtime_mode();
+            graph_mode.df2_large_m = cur_m.df2_large_m;
+            graph_mode.df2_large_m_sk = cur_m.df2_large_m_sk;
         }
         return true;
     }
@@ -5264,35 +5324,8 @@ struct DFlash2Drafter::Impl {
             }
             if (head_scale != 1.0f) axpy(logits, head_scale, logits, (int) (ndraft * lcols), false, st);
 
-            float* cval = reinterpret_cast<float*>(topscratch);
-            int32_t* cidx = reinterpret_cast<int32_t*>(topscratch + (size_t) ndraft * kTopBlocks * kTopK);
-            const size_t top_tmp_b = size_t(ndraft) * size_t(kTopBlocks) * size_t(kTopK) * 4u;
-            {
-                Df2Args a;
-                a.p[0] = logits;
-                a.p[1] = cval;
-                a.p[2] = cidx;
-                a.n[0] = (int) n_dvocab;
-                a.n[1] = head_tile_q6k_n8 ? (int) head_pad_rows : 0;
-                const gpu::metal::Access modes[3] = {gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::W};
-                const size_t sizes[3] = {size_t(ndraft) * size_t(lcols) * 4u, top_tmp_b, top_tmp_b};
-                run_df2("df2_topk_part", a, st, {uint32_t(ndraft), uint32_t(kTopBlocks), 1}, 256,
-                        {a.p, 3, true, nullptr, modes, sizes});
-            }
-            {
-                Df2Args a;
-                a.p[0] = cval;
-                a.p[1] = cidx;
-                a.p[2] = dvocab;
-                a.p[3] = topval;
-                a.p[4] = toptok;
-                const gpu::metal::Access modes[5] = {gpu::metal::Access::R, gpu::metal::Access::R,
-                                                     gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::W};
-                const size_t sizes[5] = {top_tmp_b, top_tmp_b, dvocab ? size_t(n_dvocab) * 4u : 0u,
-                                         size_t(ndraft) * size_t(kTopK) * 4u, size_t(ndraft) * size_t(kTopK) * 4u};
-                run_df2("df2_topk_merge", a, st, {uint32_t(ndraft), 1, 1}, 256,
-                        {a.p, 5, true, nullptr, modes, sizes});
-            }
+            launch_df2_topk_impl(logits, n_dvocab, lcols, head_tile_q6k_n8 ? (int) head_pad_rows : 0,
+                                 dvocab, topscratch, topval, toptok, ndraft, df2_topk_vec4_enabled_impl(), st);
             {
                 Df2Args a;
                 a.p[0] = hsel;
@@ -6076,35 +6109,8 @@ struct DFlash2Drafter::Impl {
             }
             if (head_scale != 1.0f) axpy(ms_logits, head_scale, ms_logits, (int) (H_all * lcols), false, st);
 
-            float* cval = reinterpret_cast<float*>(ms_topscratch);
-            int32_t* cidx = reinterpret_cast<int32_t*>(ms_topscratch + (size_t) H_all * kTopBlocks * kTopK);
-            const size_t top_tmp_b = size_t(H_all) * size_t(kTopBlocks) * size_t(kTopK) * 4u;
-            {
-                Df2Args a;
-                a.p[0] = ms_logits;
-                a.p[1] = cval;
-                a.p[2] = cidx;
-                a.n[0] = (int) n_dvocab;
-                a.n[1] = head_tile_q6k_n8 ? (int) head_pad_rows : 0;
-                const gpu::metal::Access modes[3] = {gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::W};
-                const size_t sizes[3] = {size_t(H_all) * size_t(lcols) * 4u, top_tmp_b, top_tmp_b};
-                run_df2("df2_topk_part", a, st, {uint32_t(H_all), uint32_t(kTopBlocks), 1}, 256,
-                        {a.p, 3, true, nullptr, modes, sizes});
-            }
-            {
-                Df2Args a;
-                a.p[0] = cval;
-                a.p[1] = cidx;
-                a.p[2] = dvocab;
-                a.p[3] = ms_topval;
-                a.p[4] = ms_toptok;
-                const gpu::metal::Access modes[5] = {gpu::metal::Access::R, gpu::metal::Access::R,
-                                                     gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::W};
-                const size_t sizes[5] = {top_tmp_b, top_tmp_b, dvocab ? size_t(n_dvocab) * 4u : 0u,
-                                         size_t(H_all) * size_t(kTopK) * 4u, size_t(H_all) * size_t(kTopK) * 4u};
-                run_df2("df2_topk_merge", a, st, {uint32_t(H_all), 1, 1}, 256,
-                        {a.p, 5, true, nullptr, modes, sizes});
-            }
+            launch_df2_topk_impl(ms_logits, n_dvocab, lcols, head_tile_q6k_n8 ? (int) head_pad_rows : 0,
+                                 dvocab, ms_topscratch, ms_topval, ms_toptok, H_all, df2_topk_vec4_enabled_impl(), st);
             {
                 Df2Args a;
                 a.p[0] = ms_hsel;
@@ -6797,6 +6803,12 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
     }
     if (impl_->wquant == WeightQuant::kQ8_0 && df2_a10_enabled_impl()) {
         (void) metal_df2_large_m_enabled();
+        (void) metal_df2_large_m_sk_enabled();
+    }
+    if (df2_topk_vec4_enabled_impl()) {
+        std::string warm_err;
+        (void) metal_detail::pipeline("poly_dflash2", df2_source().c_str(), "df2_topk_part_vec4", warm_err);
+        (void) metal_detail::pipeline("poly_dflash2", df2_source().c_str(), "df2_topk_merge_b64", warm_err);
     }
     impl_->graph_ctx_mpp = (impl_->wquant == WeightQuant::kQ8_0 && df2_ctx_mpp_enabled_impl()) ? 1 : 0;
     impl_->loaded = true;
@@ -9148,6 +9160,7 @@ bool DFlash2Drafter::commit_batch_after(void* ev_after, const float* batch_taps_
             key.df2_a10 = (impl_->wquant == WeightQuant::kQ8_0) && df2_a10_enabled_impl();
             key.df2_q8_v2 = key.df2_a10 ? df2_q8_v2_mode_impl() : 0;
             key.df2_large_m = key.df2_a10 && metal_df2_large_m_enabled() && impl_->large_m_cached;
+            key.df2_large_m_sk = key.df2_large_m && metal_df2_large_m_sk_enabled();
             key.df2_batch_m32_nosk = (key.df2_q8_v2 > 0) && metal_df2_batch_m32_nosk_enabled();
             key.df2_ctx_mpp = (impl_->wquant == WeightQuant::kQ8_0) && df2_ctx_mpp_enabled_impl();
             for (int i = 0; i < n_reqs; ++i) {
@@ -9920,35 +9933,8 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
                 axpy(bw->logits, head_scale, bw->logits, (int) (D * lcols), false, st);
             }
 
-            float* cval = reinterpret_cast<float*>(bw->topscratch);
-            int32_t* cidx = reinterpret_cast<int32_t*>(bw->topscratch + size_t(D) * size_t(kTopBlocks) * size_t(kTopK));
-            const size_t top_tmp_b = size_t(D) * size_t(kTopBlocks) * size_t(kTopK) * 4u;
-            {
-                Df2Args a;
-                a.p[0] = bw->logits;
-                a.p[1] = cval;
-                a.p[2] = cidx;
-                a.n[0] = (int) n_dvocab;
-                a.n[1] = head_tile_q6k_n8 ? (int) head_pad_rows : 0;
-                const gpu::metal::Access modes[3] = {gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::W};
-                const size_t sizes[3] = {size_t(D) * size_t(lcols) * 4u, top_tmp_b, top_tmp_b};
-                run_df2("df2_topk_part", a, st, {uint32_t(D), uint32_t(kTopBlocks), 1}, 256,
-                        {a.p, 3, true, nullptr, modes, sizes});
-            }
-            {
-                Df2Args a;
-                a.p[0] = cval;
-                a.p[1] = cidx;
-                a.p[2] = dvocab;
-                a.p[3] = bw->topval;
-                a.p[4] = bw->toptok;
-                const gpu::metal::Access modes[5] = {gpu::metal::Access::R, gpu::metal::Access::R,
-                                                     gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::W};
-                const size_t sizes[5] = {top_tmp_b, top_tmp_b, dvocab ? size_t(n_dvocab) * 4u : 0u,
-                                         size_t(D) * size_t(kTopK) * 4u, size_t(D) * size_t(kTopK) * 4u};
-                run_df2("df2_topk_merge", a, st, {uint32_t(D), 1, 1}, 256,
-                        {a.p, 5, true, nullptr, modes, sizes});
-            }
+            launch_df2_topk_impl(bw->logits, n_dvocab, lcols, head_tile_q6k_n8 ? (int) head_pad_rows : 0,
+                                 dvocab, bw->topscratch, bw->topval, bw->toptok, D, df2_topk_vec4_enabled_impl(), st);
             {
                 const size_t cb_b = cb_q4 ? size_t(C.vocab_size) * size_t(R >> 5) * 18u
                                           : size_t(C.vocab_size) * size_t(R) * 2u;
@@ -10037,7 +10023,9 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
             key.dense_a10 = poly::metal_dense_a10_enabled();
             key.df2_q8_v2 = q8_v2_mode;
             key.df2_large_m = lm_on && large_m_cached;
+            key.df2_large_m_sk = key.df2_large_m && metal_df2_large_m_sk_enabled();
             key.df2_conv_vec = df2_conv_vec_enabled_impl();
+            key.df2_topk_vec4 = df2_topk_vec4_enabled_impl();
             key.df2_ctx_mpp = (wquant == WeightQuant::kQ8_0) && df2_ctx_mpp_enabled_impl();
             key.par_sel_head = allow_par_sel_head;
             key.df2_mini_tree = mini_tree;
@@ -11248,6 +11236,24 @@ const char* df2_select_tree16_kernel_name(bool codebook_q4, int n4, int n5, int 
     a.n[6] = n6;
     a.n[7] = n7;
     return df2_select_tree16_kernel_name_impl(codebook_q4, a);
+}
+
+bool df2_topk_vec4_enabled() noexcept {
+    return df2_topk_vec4_enabled_impl();
+}
+
+void df2_topk_vec4_set_override(int v) noexcept {
+    g_override_df2_topk_vec4.store(v, std::memory_order_relaxed);
+}
+
+void df2_test_topk_raw(const float* logits, int n, int stride, int rows, const int32_t* idx_map,
+                       void* topscratch, float* topval, int32_t* toptok, bool use_vec4, void* stream) {
+    if (!logits || !topscratch || !topval || !toptok || n <= 0 || rows <= 0) {
+        throw std::invalid_argument("df2_test_topk_raw: invalid args");
+    }
+    const int eff_stride = (stride > 0) ? stride : n;
+    launch_df2_topk_impl(logits, n, eff_stride, stride, idx_map,
+                         static_cast<uint32_t*>(topscratch), topval, toptok, rows, use_vec4, stream);
 }
 
 bool df2_test_attn_part_f16_mpp(const float* q, const void* kring, const void* vring,
