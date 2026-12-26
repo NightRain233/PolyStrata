@@ -630,19 +630,19 @@ def _should_skip_sibling_put(
 
 
 def _shared_prefix_tok_cache_enabled() -> bool:
-    """Opt-in STRATA_SHARED_PREFIX_TOK_CACHE toggle (default off; 1/true/on/yes enables)."""
+    """STRATA_SHARED_PREFIX_TOK_CACHE toggle (default on; 0/false/off/no disables)."""
     raw = os.environ.get("STRATA_SHARED_PREFIX_TOK_CACHE")
     if raw is None or raw.strip() == "":
-        return False
-    return raw.strip().lower() in ("1", "true", "on", "yes")
+        return True
+    return raw.strip().lower() not in ("0", "false", "off", "no")
 
 
 def _shared_prefix_lockfree_hit_enabled() -> bool:
-    """Opt-in STRATA_SHARED_PREFIX_LOCKFREE_HIT toggle (default off; 1/true/on/yes enables)."""
+    """STRATA_SHARED_PREFIX_LOCKFREE_HIT toggle (default on; 0/false/off/no disables)."""
     raw = os.environ.get("STRATA_SHARED_PREFIX_LOCKFREE_HIT")
     if raw is None or raw.strip() == "":
-        return False
-    return raw.strip().lower() in ("1", "true", "on", "yes")
+        return True
+    return raw.strip().lower() not in ("0", "false", "off", "no")
 
 
 def _lcp_chars(a: str, b: str) -> int:
@@ -898,9 +898,9 @@ def _ensure_entry_byte_index(
                 cum_bytes = None
                 utf8_bytes = None
                 is_ascii = False
-        entry.cum_bytes = cum_bytes
         entry.utf8_bytes = utf8_bytes
         entry.is_ascii = is_ascii
+        entry.cum_bytes = cum_bytes
         entry.offset_checked = True
         return cum_bytes, utf8_bytes, is_ascii
     finally:
@@ -5590,6 +5590,10 @@ class StrataEngine:
         cancel._strata_co = False
         cancel._strata_warm_unread_est = None
         cancel._strata_warm_unread_epoch = None
+        try:
+            cancel._strata_has_hold = False
+        except AttributeError:
+            pass
         if preslot_gen is not None and preslot_gen != self.gen:
             return
         if 0 <= slot < len(self.slot_busy):
@@ -5674,21 +5678,39 @@ class StrataEngine:
             return ()
         return slot_held[slot]
 
+    def _warm_unread_from_lcp(
+        self,
+        plen: int,
+        lcp: int,
+        full_len: int,
+        *,
+        radix_prefix: bool,
+    ) -> int | None:
+        """Convert a verified `lcp` into a warm-unread estimate, or `None` when not eligible.
+        Strict linear continuations (`lcp >= full_len - WAIT_EST_TAIL_MARGIN`) always qualify;
+        mid-sequence radix branches only qualify up to `COALESCE_WARM_RADIX_BRANCH_MAX_UNREAD`."""
+        if lcp < self.WAIT_EST_MIN_LCP:
+            return None
+        unread = max(1, min(plen, plen - lcp))
+        if lcp >= full_len - self.WAIT_EST_TAIL_MARGIN:
+            return unread
+        if radix_prefix and unread <= self.COALESCE_WARM_RADIX_BRANCH_MAX_UNREAD:
+            return unread
+        return None
+
     def _estimate_held_slot_unread_locked(self, prompt, held, *, radix_prefix: bool) -> int:
         """Strict BCO unread-token estimate for `prompt` reusing `held` (caller holds slot_cv).
-        Only discounts `lcp` on a true linear continuation (`lcp >= len(held) - WAIT_EST_TAIL_MARGIN`)
-        or when `radix_prefix` is enabled; mid-sequence branches conservatively budget full `len(prompt)`."""
+        Discounts `lcp` on a true linear continuation (`lcp >= len(held) - WAIT_EST_TAIL_MARGIN`),
+        or on short mid-sequence radix branches (`unread <= COALESCE_WARM_RADIX_BRANCH_MAX_UNREAD`);
+        longer branches conservatively budget full `len(prompt)`."""
         if not prompt:
             return 0
         plen = len(prompt)
         if not held or plen < self.WAIT_EST_MIN_LCP or len(held) < self.WAIT_EST_MIN_LCP or held[0] != prompt[0]:
             return plen
         lcp = self._lcp_len_seq(held, prompt, min(len(held), plen))
-        if lcp < self.WAIT_EST_MIN_LCP:
-            return plen
-        if lcp >= len(held) - self.WAIT_EST_TAIL_MARGIN or radix_prefix:
-            return max(1, min(plen, plen - lcp))
-        return plen
+        est = self._warm_unread_from_lcp(plen, lcp, len(held), radix_prefix=radix_prefix)
+        return est if est is not None else plen
 
     def _lookup_warm_hash_cache(
         self,
@@ -5821,8 +5843,9 @@ class StrataEngine:
         cache_obj=None,
     ) -> int:
         """Strict BCO unread-token estimate under `slot_cv` using only verified linear continuations
-        (`lcp >= full_len - WAIT_EST_TAIL_MARGIN`, or arbitrary `lcp >= WAIT_EST_MIN_LCP` when `radix_prefix`).
-        Never applies `WAIT_EST_CHECKPOINT_STEP` rounding so mid-sequence branches budget full `len(prompt)`."""
+        (`lcp >= full_len - WAIT_EST_TAIL_MARGIN`), or short mid-sequence radix branches
+        (`unread <= COALESCE_WARM_RADIX_BRANCH_MAX_UNREAD` when `radix_prefix`).
+        Never applies `WAIT_EST_CHECKPOINT_STEP` rounding so longer mid-sequence branches budget full `len(prompt)`."""
         if not prompt:
             return 0
         plen = len(prompt)
@@ -5846,9 +5869,12 @@ class StrataEngine:
                     held = self._valid_slot_held_locked(b)
                     if not held or len(held) < self.WAIT_EST_MIN_LCP or held[0] != p0:
                         continue
-                    if not radix_prefix and plen < len(held) - self.WAIT_EST_TAIL_MARGIN:
+                    lim = min(plen, len(held))
+                    if lim < len(held) - self.WAIT_EST_TAIL_MARGIN and (
+                        not radix_prefix or plen - lim > self.COALESCE_WARM_RADIX_BRANCH_MAX_UNREAD
+                    ):
                         continue
-                    if max(1, plen - min(plen, len(held))) >= best_unread:
+                    if max(1, plen - lim) >= best_unread:
                         continue
                     est = self._estimate_held_slot_unread_locked(prompt, held, radix_prefix=radix_prefix)
                     if est < best_unread:
@@ -5866,7 +5892,9 @@ class StrataEngine:
                     continue
                 full_len = max(seq_len, item.prompt_len)
                 lim = min(plen, seq_len)
-                if not radix_prefix and lim < full_len - self.WAIT_EST_TAIL_MARGIN:
+                if lim < full_len - self.WAIT_EST_TAIL_MARGIN and (
+                    not radix_prefix or plen - lim > self.COALESCE_WARM_RADIX_BRANCH_MAX_UNREAD
+                ):
                     continue
                 if max(1, plen - lim) >= best_unread:
                     continue
@@ -5874,14 +5902,11 @@ class StrataEngine:
                 hb_lim = min(len(hb), plen)
                 head_lcp = self._lcp_len_seq(hb, prompt, hb_lim)
                 if head_lcp < len(hb) or plen <= len(hb):
-                    if head_lcp >= self.WAIT_EST_MIN_LCP and (
-                        head_lcp >= full_len - self.WAIT_EST_TAIL_MARGIN or radix_prefix
-                    ):
-                        est = max(1, min(plen, plen - head_lcp))
-                        if est < best_unread:
-                            best_unread = est
-                            if best_unread <= 1:
-                                return best_unread
+                    est = self._warm_unread_from_lcp(plen, head_lcp, full_len, radix_prefix=radix_prefix)
+                    if est is not None and est < best_unread:
+                        best_unread = est
+                        if best_unread <= 1:
+                            return best_unread
                 else:
                     compact_cands.append(item)
             elif isinstance(item, tuple) and len(item) == 2:
@@ -5894,17 +5919,18 @@ class StrataEngine:
                     int(seq_plen) if isinstance(seq_plen, int) and not isinstance(seq_plen, bool) else 0,
                 )
                 lim = min(plen, seq_len)
-                if not radix_prefix and lim < full_len - self.WAIT_EST_TAIL_MARGIN:
+                if lim < full_len - self.WAIT_EST_TAIL_MARGIN and (
+                    not radix_prefix or plen - lim > self.COALESCE_WARM_RADIX_BRANCH_MAX_UNREAD
+                ):
                     continue
                 if max(1, plen - lim) >= best_unread:
                     continue
                 lcp = self._lcp_len_seq(seq, prompt, lim)
-                if lcp >= self.WAIT_EST_MIN_LCP and (lcp >= full_len - self.WAIT_EST_TAIL_MARGIN or radix_prefix):
-                    est = max(1, min(plen, plen - lcp))
-                    if est < best_unread:
-                        best_unread = est
-                        if best_unread <= 1:
-                            return best_unread
+                est = self._warm_unread_from_lcp(plen, lcp, full_len, radix_prefix=radix_prefix)
+                if est is not None and est < best_unread:
+                    best_unread = est
+                    if best_unread <= 1:
+                        return best_unread
         if compact_cands:
             blk = self.LONG_RECENT_SEQ_BLOCK
             max_seq = max(c.seq_len for c in compact_cands)
@@ -5916,7 +5942,9 @@ class StrataEngine:
             for cand in compact_cands:
                 full_len = max(cand.seq_len, cand.prompt_len)
                 lim = min(len(pmv), cand.seq_len)
-                if not radix_prefix and lim < full_len - self.WAIT_EST_TAIL_MARGIN:
+                if lim < full_len - self.WAIT_EST_TAIL_MARGIN and (
+                    not radix_prefix or plen - lim > self.COALESCE_WARM_RADIX_BRANCH_MAX_UNREAD
+                ):
                     continue
                 if max(1, plen - lim) >= best_unread:
                     continue
@@ -5941,12 +5969,11 @@ class StrataEngine:
                                 )
                                 if blk_lcp + extra > lcp:
                                     lcp = blk_lcp + extra
-                if lcp >= self.WAIT_EST_MIN_LCP and (lcp >= full_len - self.WAIT_EST_TAIL_MARGIN or radix_prefix):
-                    est = max(1, min(plen, plen - lcp))
-                    if est < best_unread:
-                        best_unread = est
-                        if best_unread <= 1:
-                            return best_unread
+                est = self._warm_unread_from_lcp(plen, lcp, full_len, radix_prefix=radix_prefix)
+                if est is not None and est < best_unread:
+                    best_unread = est
+                    if best_unread <= 1:
+                        return best_unread
         return best_unread
 
     def _co_n(self) -> int:
@@ -5971,6 +5998,7 @@ class StrataEngine:
             return 0
         warm_unread = self._coalesce_warm_unread_enabled()
         radix_prefix = bool((self.info or {}).get("radix_prefix")) if warm_unread else False
+        lead_radix = radix_prefix and not bool(getattr(cancel, "_strata_has_hold", False))
         lead_cvec = getattr(cancel, "_strata_cvec", None)
         lead_eff = len(lead_prompt)
         if warm_unread and lead_eff > 0:
@@ -5981,7 +6009,7 @@ class StrataEngine:
                     self._precompute_warm_unread_hashes([(lead_prompt, cancel)], cvec=lead_cvec)
                     with self.slot_cv:
                         lead_eff = self._estimate_coalesce_warm_unread_locked(
-                            lead_prompt, cvec=lead_cvec, cand_slot=None, radix_prefix=radix_prefix,
+                            lead_prompt, cvec=lead_cvec, cand_slot=None, radix_prefix=lead_radix,
                             cache_obj=cancel,
                         )
                 finally:
@@ -6246,8 +6274,11 @@ class StrataEngine:
                     continue
                 cand_slot: int | None = None
                 f_unread = len(prompt)
+                f_raw_unread = len(prompt)
                 if warm_unread:
                     f_cvec = rq_cvec if rq_cvec is not None else lead_cvec
+                    rq_has_hold = bool(getattr(rq, "_strata_has_hold", False))
+                    rq_radix = radix_prefix and not rq_has_hold
                     if retry_slot is None:
                         cand_slot = (
                             self.pick_slot(prompt, _turn_cache=pick_turn_cache)
@@ -6257,7 +6288,7 @@ class StrataEngine:
                         if cand_slot is None:
                             continue
                         f_unread = self._estimate_coalesce_warm_unread_locked(
-                            prompt, cvec=f_cvec, cand_slot=cand_slot, radix_prefix=radix_prefix,
+                            prompt, cvec=f_cvec, cand_slot=cand_slot, radix_prefix=rq_radix,
                             cache_obj=rq,
                         )
                     else:
@@ -6271,11 +6302,32 @@ class StrataEngine:
                             f_unread = prev_est
                         else:
                             f_unread = self._estimate_coalesce_warm_unread_locked(
-                                prompt, cvec=f_cvec, cand_slot=retry_slot, radix_prefix=radix_prefix,
+                                prompt, cvec=f_cvec, cand_slot=retry_slot, radix_prefix=rq_radix,
                                 cache_obj=rq,
                             )
                             rq._strata_warm_unread_est = f_unread
                             rq._strata_warm_unread_epoch = cur_epoch
+                    f_raw_unread = f_unread
+                    if f_unread < len(prompt) and len(prompt) > self.COALESCE_WARM_UNREAD_MAX_NONSHARED_PROMPT:
+                        leader_fork_safe = False
+                        if not rq_has_hold and len(lead_prompt) >= COALESCE_SHARED_PREFIX_MIN_LCP:
+                            lead_lcp_f = lcp if shared_sp else _lead_lcp(prompt)
+                            lead_resume_est = max(0, len(lead_prompt) - lead_eff)
+                            if len(prompt) == len(lead_prompt) and lead_lcp_f == len(prompt):
+                                # Exact duplicate matches C++ `c.ids == ids` (0 suffix read).
+                                leader_fork_safe = True
+                            elif (
+                                lead_resume_est >= COALESCE_SHARED_PREFIX_MIN_LCP
+                                and lead_resume_est <= lead_lcp_f
+                                and lead_resume_est < len(prompt)
+                                and (len(prompt) - lead_resume_est) <= self.COALESCE_WARM_RADIX_BRANCH_MAX_UNREAD
+                            ):
+                                # Strict C++ `can_fork`: `fork_pos > 0`, `lcp >= fork_pos`, `len >= fork_pos + 1`,
+                                # and actual fork suffix (`len - fork_pos`) stays bounded <= 512.
+                                leader_fork_safe = True
+                                f_unread = max(f_unread, len(prompt) - lead_resume_est)
+                        if not leader_fork_safe:
+                            f_unread = len(prompt)
                 if is_shared:
                     cand_min_lcp = lcp if shared_min_lcp is None else min(shared_min_lcp, lcp)
                     if warm_unread:
@@ -6342,7 +6394,7 @@ class StrataEngine:
                     rq._strata_preslot_gen = self.gen
                     rq._strata_co = True
                     if warm_unread:
-                        rq._strata_warm_unread_est = f_unread
+                        rq._strata_warm_unread_est = f_raw_unread
                         rq._strata_warm_unread_epoch = cur_epoch
                     f_tracker = getattr(rq, "_strata_progress", None)
                     if f_tracker is not None:
@@ -6540,6 +6592,8 @@ class StrataEngine:
     WAIT_EST_MIN_LCP = 128                    # ignore short incidental prefix overlaps
     WAIT_EST_TAIL_MARGIN = 16                 # tolerate minor assistant-header/template delta on same-room turns
     WAIT_EST_CHECKPOINT_STEP = 2048           # conservative checkpoint floor for cross-room hits on non-radix engines
+    COALESCE_WARM_RADIX_BRANCH_MAX_UNREAD = 512
+    COALESCE_WARM_UNREAD_MAX_NONSHARED_PROMPT = 16384
 
     @staticmethod
     def _lcp_len(a, b) -> int:
@@ -7214,6 +7268,10 @@ class StrataEngine:
         # (or empty) batch before taking the control lines, so we never hold ctl or a slot while parked.
         my_cvec = 0 if " cvec=0" in keys0 else 1
         cancel._strata_cvec = my_cvec
+        try:
+            cancel._strata_has_hold = hold is not None
+        except AttributeError:
+            pass
         with self.slot_cv:
             self._cvec_next_id = getattr(self, "_cvec_next_id", 0) + 1
             cvec_gen_id = self._cvec_next_id             # monotonic, never reused
@@ -7238,6 +7296,10 @@ class StrataEngine:
                 born = self.gen
                 if not self._cvec_try(my_cvec, born, cvec_gen_id):   # different batch slipped in between wait and ctl
                     self._release_preslot(cancel)
+                    try:
+                        cancel._strata_has_hold = hold is not None
+                    except AttributeError:
+                        pass
                     self.ctl.release()
                     continue                                # back to _cvec_wait, without ctl or slot
                 self._note_cvec(my_cvec)
@@ -7250,6 +7312,10 @@ class StrataEngine:
                     end_tok(cancel)
                 self._cvec_unwait(self.gen, cvec_gen_id)
                 self._release_preslot(cancel)
+                try:
+                    cancel._strata_has_hold = False
+                except AttributeError:
+                    pass
         holding = True                                  # (the engine it now has the control lines of)
         lines_q, sq = self.lines, self.slot_q           # #4451: ... and its queues; a restart makes new ones, and a request
         #                                                 of the old process must never read (or answer on) the new ones
@@ -7829,8 +7895,9 @@ class StrataEngine:
                                 held_snap.append(p)
                         if warm_unread_on and not co_confirmed:
                             radix_prefix = bool((self.info or {}).get("radix_prefix"))
+                            lead_radix = radix_prefix and not bool(getattr(cancel, "_strata_has_hold", False))
                             lead_held_unread = self._estimate_coalesce_warm_unread_locked(
-                                prompt, cvec=my_cvec, cand_slot=slot, radix_prefix=radix_prefix,
+                                prompt, cvec=my_cvec, cand_slot=slot, radix_prefix=lead_radix,
                                 cache_obj=cancel,
                             )
                             if (
@@ -8433,6 +8500,10 @@ class StrataEngine:
             # Solo path, no slot, or an early exit: nothing owns a background release, so close the gate here.
             if cvec_done_cb is not None and not cvec_gate_handled:
                 cvec_done_cb()
+            try:
+                cancel._strata_has_hold = False
+            except AttributeError:
+                pass
             StrataEngine._clear_warm_hash_cache(cancel)
 
     slot_groups = 1         # --batch-groups (set when the engine starts)
@@ -15673,9 +15744,10 @@ class Service:
         """Serialize shared-prefix incremental encodes to avoid Python GIL convoying under concurrent bursts.
 
         Short-circuits lock-free when the shared-prefix cache is empty or `prompt` is shorter than the cache minimum.
-        When STRATA_SHARED_PREFIX_LOCKFREE_HIT=1, concurrent hits bypass `_sp_encode_lock` once a matching cached
-        entry has `cum_bytes is not None` (relying on `entry.index_lock`, `_prompt_cache_lock`, and
-        `self.prompts.lock`). Un-indexed first hits and generic fallback entries serialize on `_sp_encode_lock`.
+        When STRATA_SHARED_PREFIX_LOCKFREE_HIT is enabled (default on; 0/false/off/no disables), concurrent hits
+        bypass `_sp_encode_lock` once a matching cached entry has `cum_bytes is not None` (relying on
+        `entry.index_lock`, `_prompt_cache_lock`, and `self.prompts.lock`). Un-indexed first hits and generic
+        fallback entries serialize on `_sp_encode_lock`.
         Never held across single-flight waits or cold-miss full tokenization.
         """
         cache = getattr(self, "_shared_prefix_tok_cache", None)

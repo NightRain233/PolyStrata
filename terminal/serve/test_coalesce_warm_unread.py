@@ -1017,6 +1017,473 @@ class CoalesceWarmUnreadUnitTests(unittest.TestCase):
         StrataEngine._clear_warm_hash_cache(shared)
         self.assertIsNone(shared._strata_warm_hash_cache)
 
+    def test_4way_32k_turn1_radix_long_branch_not_coalesced_with_and_without_hold(self):
+        """4-way 32K Turn 1 (--radix-prefix + 32,750 shared + 1,701..2,009 unique suffix):
+        long mid-branch suffixes (>512 tok) must NOT coalesce into checkpoint-less BCO followers."""
+        e_bound = _make_engine(n=4, co_read=1, radix_prefix=1)
+        self.assertEqual(e_bound._warm_unread_from_lcp(32750 + 512, 32750, 34750, radix_prefix=True), 512)
+        self.assertIsNone(e_bound._warm_unread_from_lcp(32750 + 513, 32750, 34750, radix_prefix=True))
+        self.assertIsNone(e_bound._warm_unread_from_lcp(32750 + 512, 32750, 34750, radix_prefix=False))
+        self.assertEqual(e_bound._warm_unread_from_lcp(34750 + 1701, 34750, 34750, radix_prefix=False), 1701)
+
+        shared_32750 = [100 + (i % 500) for i in range(32750)]
+        suffix_lens = (1701, 1815, 1920, 2009)
+        prompts = [
+            shared_32750 + [200000 + r * 5000 + j for j in range(slen)]
+            for r, slen in enumerate(suffix_lens)
+        ]
+        prev_branch_seq = shared_32750 + [990000 + j for j in range(1850)]
+
+        for warm_mode in ("mid_branch_slot", "exact_prefix_recent"):
+            for has_hold in (False, True):
+                with self.subTest(warm_mode=warm_mode, has_hold=has_hold):
+                    e = _make_engine(n=4, co_read=1, radix_prefix=1)
+                    if warm_mode == "mid_branch_slot":
+                        for r in range(4):
+                            _seed_warm_slot(e, r, prev_branch_seq)
+                        e._record_recent_seq(prev_branch_seq, len(prev_branch_seq))
+                    else:
+                        for r in range(4):
+                            _seed_warm_slot(e, r, shared_32750)
+                        e._record_recent_seq(shared_32750, len(shared_32750))
+                    saved_held = [list(e.slot_held[r]) for r in range(4)]
+
+                    e.slot_busy[0] = True
+                    e.slot_claims.add(0)
+                    e.active_decode_slots.add(0)
+                    now = time.monotonic()
+                    e.arrivals.extend([now] * 4)
+                    lead_cancel = threading.Event()
+                    lead_cancel._strata_has_hold = has_hold
+                    cancels = [threading.Event() for _ in range(3)]
+                    for idx, c in enumerate(cancels, start=1):
+                        c._strata_has_hold = has_hold
+                        e.wait_lens.append([len(prompts[idx]), now, True, prompts[idx], c])
+
+                    sent = []
+                    e._send_bco = lambda slot, prompt, payload_bytes=None: sent.append((slot, len(prompt)))
+
+                    with mock.patch.dict(os.environ, {"STRATA_COALESCE_WARM_UNREAD": "1"}), \
+                         mock.patch.object(server, "COALESCE_TOKENS", 16384), \
+                         mock.patch.object(server, "COALESCE_WAIT_MS", 0), \
+                         mock.patch.object(server, "COALESCE_MIN_REQS", 3):
+                        picked = e._coalesce(lead_cancel, prompts[0], skip_wait=True)
+
+                    self.assertEqual(picked, 0)
+                    self.assertEqual(sent, [])
+                    for idx, c in enumerate(cancels, start=1):
+                        self.assertIsNone(getattr(c, "_strata_preslot", None))
+                        self.assertFalse(getattr(c, "_strata_co", False))
+                        self.assertFalse(e.slot_busy[idx])
+                        self.assertNotIn(idx, e.slot_claims)
+                        self.assertNotIn(idx, e.active_decode_slots)
+                        self.assertEqual(e.slot_held[idx], saved_held[idx])
+
+    def test_4way_32k_turn2_long_non_forkable_followers_not_coalesced_with_and_without_hold(self):
+        """4-way 32K Turn 2 (~35,064 linear +50 unread; leader resumes at 34,799 while diverging at 32,750):
+        followers cannot fork from leader (lead_resume_est > lead_lcp) and must NOT enter Pass-0-only BCO."""
+        shared_32750 = [100 + (i % 500) for i in range(32750)]
+        lead_held = shared_32750 + [300000 + j for j in range(2049)]  # 34,799
+        lead_prompt = lead_held + [399000 + j for j in range(50)]    # 34,849 (lead_unread=50, resume=34,799)
+        f_helds = [
+            shared_32750 + [310000 + r * 5000 + j for j in range(2264)]  # 35,014
+            for r in range(1, 4)
+        ]
+        f_prompts = [
+            h + [390000 + r * 100 + j for j in range(50)]  # 35,064 (+50 linear unread)
+            for r, h in enumerate(f_helds, start=1)
+        ]
+
+        for radix_prefix in (0, 1):
+            for has_hold in (False, True):
+                with self.subTest(radix_prefix=radix_prefix, has_hold=has_hold):
+                    e = _make_engine(n=4, co_read=1, radix_prefix=radix_prefix)
+                    _seed_warm_slot(e, 0, lead_held)
+                    e._record_recent_seq(lead_held, len(lead_held))
+                    for r, h in enumerate(f_helds, start=1):
+                        _seed_warm_slot(e, r, h)
+                        e._record_recent_seq(h, len(h))
+
+                    e.slot_busy[0] = True
+                    e.slot_claims.add(0)
+                    e.active_decode_slots.add(0)
+                    now = time.monotonic()
+                    e.arrivals.extend([now] * 4)
+                    lead_cancel = threading.Event()
+                    lead_cancel._strata_has_hold = has_hold
+                    cancels = [threading.Event() for _ in range(3)]
+                    for idx, (fp, c) in enumerate(zip(f_prompts, cancels), start=1):
+                        c._strata_has_hold = has_hold
+                        e.wait_lens.append([len(fp), now, True, fp, c])
+
+                    sent = []
+                    e._send_bco = lambda slot, prompt, payload_bytes=None: sent.append((slot, len(prompt)))
+
+                    with mock.patch.dict(os.environ, {"STRATA_COALESCE_WARM_UNREAD": "1"}), \
+                         mock.patch.object(server, "COALESCE_TOKENS", 16384), \
+                         mock.patch.object(server, "COALESCE_WAIT_MS", 0), \
+                         mock.patch.object(server, "COALESCE_MIN_REQS", 3):
+                        picked = e._coalesce(lead_cancel, lead_prompt, skip_wait=True, lead_unread=50)
+
+                    self.assertEqual(picked, 0)
+                    self.assertEqual(sent, [])
+                    for idx, (h, c) in enumerate(zip(f_helds, cancels), start=1):
+                        self.assertIsNone(getattr(c, "_strata_preslot", None))
+                        self.assertFalse(getattr(c, "_strata_co", False))
+                        self.assertFalse(e.slot_busy[idx])
+                        self.assertNotIn(idx, e.slot_claims)
+                        self.assertNotIn(idx, e.active_decode_slots)
+                        self.assertEqual(e.slot_held[idx], h)
+
+    def test_16x32k_and_8x64k_shared_prefix_short_suffix_coalesce_in_one_wave(self):
+        """16x32K (32,813 tok) and 8x64K (65,580 tok) shared-prefix short-suffix (~45 tok, no HOLD_KEY)
+        must still coalesce all 15 / 7 followers in a single wave."""
+        cases = (
+            ("16x32k_warm_base", 16, 32768, 45, False, False),
+            ("16x32k_warm_sibling", 16, 32768, 45, True, False),
+            ("8x64k_warm_base", 8, 65536, 44, False, False),
+            ("8x64k_warm_sibling_compact", 8, 65536, 44, True, True),
+        )
+        for name, n, pfx_len, suf_len, warm_sibling, long_est in cases:
+            with self.subTest(case=name):
+                shared = [200 + (i % 600) for i in range(pfx_len)]
+                prompts = [
+                    shared + [500000 + r * 100 + j for j in range(suf_len)]
+                    for r in range(n)
+                ]
+                warm_seq = shared + ([999000 + j for j in range(suf_len)] if warm_sibling else [])
+
+                e = _make_engine(n=n, co_read=1, radix_prefix=1)
+                with mock.patch.object(server, "ADMIT_LONG_PREFIX_EST", long_est):
+                    e._record_recent_seq(warm_seq, len(warm_seq))
+                    e.slot_busy[0] = True
+                    e.slot_claims.add(0)
+                    e.active_decode_slots.add(0)
+
+                    now = time.monotonic()
+                    e.arrivals.extend([now] * n)
+                    cancels = [threading.Event() for _ in range(n - 1)]
+                    for idx, c in enumerate(cancels, start=1):
+                        e.wait_lens.append([len(prompts[idx]), now, True, prompts[idx], c])
+
+                    sent = []
+                    e._send_bco = lambda slot, prompt, payload_bytes=None: sent.append((slot, len(prompt)))
+
+                    with mock.patch.dict(os.environ, {"STRATA_COALESCE_WARM_UNREAD": "1"}), \
+                         mock.patch.object(server, "COALESCE_TOKENS", 16384), \
+                         mock.patch.object(server, "COALESCE_WAIT_MS", 0), \
+                         mock.patch.object(server, "COALESCE_MIN_REQS", 3):
+                        picked = e._coalesce(threading.Event(), prompts[0], skip_wait=True)
+
+                self.assertEqual(picked, n - 1)
+                self.assertEqual(len(sent), n - 1)
+                for c in cancels:
+                    self.assertIsNotNone(getattr(c, "_strata_preslot", None))
+                    self.assertTrue(getattr(c, "_strata_co", False))
+
+    def test_long_prompt_with_hold_key_blocks_bco_and_short_medium_64x1600_with_hold_preserved(self):
+        """HOLD_KEY blocks >16K short-suffix shared-prefix BCO followers while preserving 64x1.6K linear waves."""
+        # Part A: >16K short-suffix shared prefix with HOLD_KEY is blocked; non-hold sibling still coalesces.
+        shared = [200 + (i % 600) for i in range(32768)]
+        prompts_32k = [shared + [550000 + r * 100 + j for j in range(45)] for r in range(4)]
+
+        e = _make_engine(n=4, co_read=1, radix_prefix=1)
+        e._record_recent_seq(shared, len(shared))
+        e.slot_busy[0] = True
+        e.slot_claims.add(0)
+        e.active_decode_slots.add(0)
+        now = time.monotonic()
+        e.arrivals.extend([now] * 4)
+        c1, c2, c3 = threading.Event(), threading.Event(), threading.Event()
+        c1._strata_has_hold = True
+        c2._strata_has_hold = True
+        c3._strata_has_hold = False
+        e.wait_lens = [
+            [len(prompts_32k[1]), now, True, prompts_32k[1], c1],
+            [len(prompts_32k[2]), now, True, prompts_32k[2], c2],
+            [len(prompts_32k[3]), now, True, prompts_32k[3], c3],
+        ]
+        sent = []
+        e._send_bco = lambda slot, prompt, payload_bytes=None: sent.append((slot, len(prompt)))
+
+        with mock.patch.dict(os.environ, {"STRATA_COALESCE_WARM_UNREAD": "1"}), \
+             mock.patch.object(server, "COALESCE_TOKENS", 16384), \
+             mock.patch.object(server, "COALESCE_WAIT_MS", 0), \
+             mock.patch.object(server, "COALESCE_MIN_REQS", 3):
+            picked = e._coalesce(threading.Event(), prompts_32k[0], skip_wait=True)
+
+        self.assertEqual(picked, 1)
+        self.assertEqual(len(sent), 1)
+        self.assertIsNone(getattr(c1, "_strata_preslot", None))
+        self.assertIsNone(getattr(c2, "_strata_preslot", None))
+        self.assertIsNotNone(getattr(c3, "_strata_preslot", None))
+
+        # Part B: 64x1.6K linear warm continuation (<=16384) WITH HOLD_KEY still coalesces all 63 followers in 1 wave.
+        n = 64
+        helds = [_conv_tokens(r, 1565) for r in range(n)]
+        prompts_1600 = [helds[r] + [560000 + r * 100 + j for j in range(35)] for r in range(n)]
+        for radix_prefix in (0, 1):
+            with self.subTest(short_medium_radix=radix_prefix):
+                e64 = _make_engine(n=n, co_read=1, radix_prefix=radix_prefix)
+                for r in range(n):
+                    _seed_warm_slot(e64, r, helds[r])
+                e64.slot_busy[0] = True
+                e64.slot_claims.add(0)
+                e64.active_decode_slots.add(0)
+                now = time.monotonic()
+                e64.arrivals.extend([now] * n)
+                lead_c = threading.Event()
+                lead_c._strata_has_hold = True
+                f_cancels = [threading.Event() for _ in range(n - 1)]
+                for idx, c in enumerate(f_cancels, start=1):
+                    c._strata_has_hold = True
+                    e64.wait_lens.append([len(prompts_1600[idx]), now, True, prompts_1600[idx], c])
+                sent64 = []
+                e64._send_bco = lambda slot, prompt, payload_bytes=None: sent64.append((slot, len(prompt)))
+
+                with mock.patch.dict(os.environ, {"STRATA_COALESCE_WARM_UNREAD": "1"}), \
+                     mock.patch.object(server, "COALESCE_TOKENS", 16384), \
+                     mock.patch.object(server, "COALESCE_WAIT_MS", 0), \
+                     mock.patch.object(server, "COALESCE_MIN_REQS", 3):
+                    picked64 = e64._coalesce(lead_c, prompts_1600[0], skip_wait=True, lead_unread=35)
+
+                self.assertEqual(picked64, 63)
+                self.assertEqual(len(sent64), 63)
+
+    def test_retry_slot_reevaluates_leader_fork_safe_across_different_leaders(self):
+        """Wave 1 leader at 32,768 caches _strata_warm_unread_est=45 on unconfirmed retry_slot followers;
+        Wave 2 leader at 34,799 (lead_resume_est > lead_lcp) MUST re-check leader_fork_safe and reject them
+        without corrupting the cached leader-independent estimate."""
+        e = _make_engine(n=4, co_read=1, radix_prefix=1)
+        shared_32k = [200 + (i % 600) for i in range(32768)]
+        e._record_recent_seq(shared_32k, len(shared_32k))
+
+        lead_a = shared_32k + [610000 + j for j in range(45)]  # 32,813; resume=32,768
+        f1 = shared_32k + [611000 + j for j in range(45)]      # 32,813
+        f2 = shared_32k + [612000 + j for j in range(45)]      # 32,813
+        # Different leader forked at 32,750 and continued to 34,799 (+50 Turn 2 -> 34,849, resume=34,799).
+        lead_b = shared_32k[:32750] + [620000 + j for j in range(2099)]
+        lead_c = shared_32k + [630000 + j for j in range(45)]  # 32,813; resume=32,768
+
+        e.slot_busy[0] = True
+        e.slot_claims.add(0)
+        e.active_decode_slots.add(0)
+        now = time.monotonic()
+        e.arrivals.extend([now] * 4)
+        c1, c2 = threading.Event(), threading.Event()
+        e.wait_lens = [
+            [len(f1), now, True, f1, c1],
+            [len(f2), now, True, f2, c2],
+        ]
+        sent = []
+        e._send_bco = lambda slot, prompt, payload_bytes=None: sent.append((slot, len(prompt)))
+
+        # Wave 1: leader A (resume=32,768 <= lcp=32,768) picks f1 & f2 and caches est=45; no BCOK arrives.
+        with mock.patch.dict(os.environ, {"STRATA_COALESCE_WARM_UNREAD": "1"}), \
+             mock.patch.object(server, "COALESCE_TOKENS", 16384), \
+             mock.patch.object(server, "COALESCE_WAIT_MS", 0), \
+             mock.patch.object(server, "COALESCE_MIN_REQS", 3):
+            picked_w1 = e._coalesce(threading.Event(), lead_a, skip_wait=True, lead_unread=45)
+        self.assertEqual(picked_w1, 2)
+        self.assertEqual([s for s, _ in sent], [1, 2])
+        self.assertEqual(c1._strata_warm_unread_est, 45)
+        self.assertEqual(c2._strata_warm_unread_est, 45)
+        self.assertEqual(c1._strata_warm_unread_epoch, 0)
+        self.assertEqual(c2._strata_warm_unread_epoch, 0)
+
+        # Wave 2: leader B (resume=34,799 > lcp=32,750) at the SAME epoch must reject retry_slot f1 & f2!
+        sent.clear()
+        with mock.patch.dict(os.environ, {"STRATA_COALESCE_WARM_UNREAD": "1"}), \
+             mock.patch.object(server, "COALESCE_TOKENS", 16384), \
+             mock.patch.object(server, "COALESCE_WAIT_MS", 0), \
+             mock.patch.object(server, "COALESCE_MIN_REQS", 3):
+            picked_w2 = e._coalesce(threading.Event(), lead_b, skip_wait=True, lead_unread=50)
+        self.assertEqual(picked_w2, 0)
+        self.assertEqual(sent, [])
+        # Cached leader-independent estimates remain intact (45), not overwritten with leader-specific clamp.
+        self.assertEqual(c1._strata_warm_unread_est, 45)
+        self.assertEqual(c2._strata_warm_unread_est, 45)
+
+        # Wave 3: leader C (resume=32,768 <= lcp=32,768) at the SAME epoch re-coalesces f1 & f2 using cache.
+        sent.clear()
+        est_calls = 0
+        orig_est = e._estimate_coalesce_warm_unread_locked
+
+        def spy_est(*args, **kwargs):
+            nonlocal est_calls
+            est_calls += 1
+            return orig_est(*args, **kwargs)
+
+        with mock.patch.object(e, "_estimate_coalesce_warm_unread_locked", side_effect=spy_est), \
+             mock.patch.dict(os.environ, {"STRATA_COALESCE_WARM_UNREAD": "1"}), \
+             mock.patch.object(server, "COALESCE_TOKENS", 16384), \
+             mock.patch.object(server, "COALESCE_WAIT_MS", 0), \
+             mock.patch.object(server, "COALESCE_MIN_REQS", 3):
+            picked_w3 = e._coalesce(threading.Event(), lead_c, skip_wait=True, lead_unread=45)
+        self.assertEqual(picked_w3, 2)
+        self.assertEqual([s for s, _ in sent], [1, 2])
+        self.assertEqual(est_calls, 0)
+
+    def test_cold_or_hold_suppressed_and_early_resume_leader_block_long_follower(self):
+        """P1-1a/1b: cold or HOLD_KEY-suppressed leader (lead_resume_est == 0) and early-resume leader
+        (len(prompt) - lead_resume_est > 512) must block >16K followers from entering BCO."""
+        # P1-1a (cold leader): lead=16,000 cold (resume=0), follower=16,400 warm (unread=300, lcp=15,950).
+        shared_15950 = [100 + (i % 500) for i in range(15950)]
+        lead_16k = shared_15950 + [800000 + j for j in range(50)]      # 16,000
+        f_held = shared_15950 + [810000 + j for j in range(150)]       # 16,100
+        f_16400 = f_held + [820000 + j for j in range(300)]            # 16,400 (>16,384), linear unread=300
+
+        for mode in ("cold_leader_non_radix", "cold_leader_radix_slot", "hold_suppressed_leader"):
+            with self.subTest(mode=mode):
+                e = _make_engine(n=4, co_read=1, radix_prefix=0 if mode == "cold_leader_non_radix" else 1)
+                if mode == "hold_suppressed_leader":
+                    # Warm mid-branch entry would discount lead_16k to 50 unread when radix_prefix=True,
+                    # but leader HOLD_KEY disables lead_radix -> lead_eff=16,000 -> lead_resume_est=0.
+                    lead_branch_seed = shared_15950 + [900000 + j for j in range(1000)]
+                    _seed_warm_slot(e, 0, lead_branch_seed)
+                    e._record_recent_seq(lead_branch_seed, len(lead_branch_seed))
+                _seed_warm_slot(e, 1, f_held)
+                e.slot_busy[0] = True
+                e.slot_claims.add(0)
+                e.active_decode_slots.add(0)
+                now = time.monotonic()
+                e.arrivals.extend([now] * 4)
+                lead_c = threading.Event()
+                lead_c._strata_has_hold = (mode == "hold_suppressed_leader")
+                fc = threading.Event()
+                e.wait_lens = [[len(f_16400), now, True, f_16400, fc]]
+                sent = []
+                e._send_bco = lambda slot, prompt, payload_bytes=None: sent.append((slot, len(prompt)))
+
+                with mock.patch.dict(os.environ, {"STRATA_COALESCE_WARM_UNREAD": "1"}), \
+                     mock.patch.object(server, "COALESCE_TOKENS", 16384), \
+                     mock.patch.object(server, "COALESCE_WAIT_MS", 0), \
+                     mock.patch.object(server, "COALESCE_MIN_REQS", 3):
+                    # In cold_leader_radix_slot, generate_batched() evaluates cand_slot=0 (empty) + empty _recent_seqs
+                    # and passes lead_unread=len(lead_16k) (=16,000, lead_resume_est=0).
+                    lu = len(lead_16k) if mode == "cold_leader_radix_slot" else None
+                    picked = e._coalesce(lead_c, lead_16k, skip_wait=True, lead_unread=lu)
+
+                self.assertEqual(picked, 0)
+                self.assertEqual(sent, [])
+                self.assertIsNone(getattr(fc, "_strata_preslot", None))
+                self.assertFalse(e.slot_busy[1])
+                self.assertEqual(e.slot_held[1], f_held)
+
+        # P1-1b (early-resume leader): lead=32,813 resumes at 20,000 (lead_eff=12,813);
+        # follower=32,813 shares 32,768 (f_unread=45), but actual fork suffix 32,813-20,000=12,813 > 512.
+        shared_32768 = [200 + (i % 600) for i in range(32768)]
+        lead_32k = shared_32768 + [830000 + j for j in range(45)]
+        f_32k = shared_32768 + [840000 + j for j in range(45)]
+        e_early = _make_engine(n=4, co_read=1, radix_prefix=1)
+        e_early._record_recent_seq(shared_32768, len(shared_32768))
+        e_early.slot_busy[0] = True
+        e_early.slot_claims.add(0)
+        e_early.active_decode_slots.add(0)
+        now = time.monotonic()
+        e_early.arrivals.extend([now] * 4)
+        fc_early = threading.Event()
+        e_early.wait_lens = [[len(f_32k), now, True, f_32k, fc_early]]
+        sent_early = []
+        e_early._send_bco = lambda slot, prompt, payload_bytes=None: sent_early.append((slot, len(prompt)))
+
+        with mock.patch.dict(os.environ, {"STRATA_COALESCE_WARM_UNREAD": "1"}), \
+             mock.patch.object(server, "COALESCE_TOKENS", 16384), \
+             mock.patch.object(server, "COALESCE_WAIT_MS", 0), \
+             mock.patch.object(server, "COALESCE_MIN_REQS", 3):
+            picked_early = e_early._coalesce(threading.Event(), lead_32k, skip_wait=True, lead_unread=12813)
+
+        self.assertEqual(picked_early, 0)
+        self.assertEqual(sent_early, [])
+        self.assertIsNone(getattr(fc_early, "_strata_preslot", None))
+        self.assertFalse(e_early.slot_busy[1])
+
+    def test_strict_prefix_follower_rejected_and_exact_duplicate_obeys_hold_gate(self):
+        """P1-2: strict-prefix follower (len == lead_resume_est) is rejected; exact duplicate (no HOLD_KEY)
+        is allowed to coalesce, while exact duplicate >16K with HOLD_KEY remains blocked."""
+        lead_prompt = [300 + (i % 600) for i in range(32860)]  # resume at 32,800 (lead_unread=60)
+        strict_prefix = lead_prompt[:32800]
+
+        def run_case(follower_prompt, *, has_hold: bool):
+            e = _make_engine(n=4, co_read=1, radix_prefix=1)
+            e._record_recent_seq(strict_prefix, len(strict_prefix))
+            e.slot_busy[0] = True
+            e.slot_claims.add(0)
+            e.active_decode_slots.add(0)
+            now = time.monotonic()
+            e.arrivals.extend([now] * 4)
+            fc = threading.Event()
+            fc._strata_has_hold = has_hold
+            e.wait_lens = [[len(follower_prompt), now, True, follower_prompt, fc]]
+            sent = []
+            e._send_bco = lambda slot, prompt, payload_bytes=None: sent.append((slot, len(prompt)))
+            with mock.patch.dict(os.environ, {"STRATA_COALESCE_WARM_UNREAD": "1"}), \
+                 mock.patch.object(server, "COALESCE_TOKENS", 16384), \
+                 mock.patch.object(server, "COALESCE_WAIT_MS", 0), \
+                 mock.patch.object(server, "COALESCE_MIN_REQS", 3):
+                picked = e._coalesce(threading.Event(), lead_prompt, skip_wait=True, lead_unread=60)
+            return picked, sent, fc, e
+
+        # 1) Strict prefix follower (len == lead_resume_est == 32,800): violates C++ `len >= fork_pos + 1`.
+        p_pref, sent_pref, fc_pref, e_pref = run_case(strict_prefix, has_hold=False)
+        self.assertEqual(p_pref, 0)
+        self.assertEqual(sent_pref, [])
+        self.assertIsNone(getattr(fc_pref, "_strata_preslot", None))
+        self.assertFalse(e_pref.slot_busy[1])
+
+        # 2) Exact duplicate without HOLD_KEY: matches C++ `c.ids == ids` -> coalesces cleanly.
+        p_dup, sent_dup, fc_dup, _ = run_case(list(lead_prompt), has_hold=False)
+        self.assertEqual(p_dup, 1)
+        self.assertEqual(len(sent_dup), 1)
+        self.assertIsNotNone(getattr(fc_dup, "_strata_preslot", None))
+
+        # 3) Exact duplicate >16K WITH HOLD_KEY: still blocked by `not rq_has_hold`.
+        p_hold, sent_hold, fc_hold, e_hold = run_case(list(lead_prompt), has_hold=True)
+        self.assertEqual(p_hold, 0)
+        self.assertEqual(sent_hold, [])
+        self.assertIsNone(getattr(fc_hold, "_strata_preslot", None))
+        self.assertFalse(e_hold.slot_busy[1])
+
+    def test_leader_fork_safe_charges_actual_fork_suffix_without_polluting_raw_est(self):
+        """P2: when leader resumes earlier than lead_lcp (e.g. compact block alignment at 32,512),
+        follower budget must charge actual fork suffix (301), not optimistic f_raw_unread (45),
+        while preserving leader-independent f_raw_unread=45 in _strata_warm_unread_est."""
+        shared_32768 = [200 + (i % 600) for i in range(32768)]
+        lead_prompt = shared_32768 + [850000 + j for j in range(45)]  # 32,813; lead_unread=301 -> resume=32,512
+        f_prompt = shared_32768 + [860000 + j for j in range(45)]     # 32,813; f_raw_unread=45; fork suffix=301
+        lead_eff = 301
+
+        def run_budget(tok_limit: int):
+            e = _make_engine(n=4, co_read=1, radix_prefix=1)
+            e._record_recent_seq(shared_32768, len(shared_32768))
+            e.slot_busy[0] = True
+            e.slot_claims.add(0)
+            e.active_decode_slots.add(0)
+            now = time.monotonic()
+            e.arrivals.extend([now] * 4)
+            fc = threading.Event()
+            e.wait_lens = [[len(f_prompt), now, True, f_prompt, fc]]
+            sent = []
+            e._send_bco = lambda slot, prompt, payload_bytes=None: sent.append((slot, len(prompt)))
+            with mock.patch.dict(os.environ, {"STRATA_COALESCE_WARM_UNREAD": "1"}), \
+                 mock.patch.object(server, "COALESCE_TOKENS", tok_limit), \
+                 mock.patch.object(server, "COALESCE_WAIT_MS", 0), \
+                 mock.patch.object(server, "COALESCE_MIN_REQS", 3):
+                picked = e._coalesce(threading.Event(), lead_prompt, skip_wait=True, lead_unread=lead_eff)
+            return picked, sent, fc
+
+        # Under tight budget (lead_eff + 200): actual fork suffix 301 overflows (301 + 301 > 501) -> rejected!
+        p_tight, sent_tight, fc_tight = run_budget(lead_eff + 200)
+        self.assertEqual(p_tight, 0)
+        self.assertEqual(sent_tight, [])
+        self.assertIsNone(getattr(fc_tight, "_strata_preslot", None))
+
+        # Under exact budget (lead_eff + 301): 301 + 301 == 602 fits -> accepted, and raw est stays 45!
+        p_exact, sent_exact, fc_exact = run_budget(lead_eff + 301)
+        self.assertEqual(p_exact, 1)
+        self.assertEqual(len(sent_exact), 1)
+        self.assertEqual(fc_exact._strata_warm_unread_est, 45)
+
 
 class CoalesceWarmUnreadProtocolTests(FakeEngineCase):
     """End-to-end generate_batched() tests verifying lead_held_unread capture and Default-OFF spy compatibility."""
@@ -1225,6 +1692,210 @@ class CoalesceWarmUnreadProtocolTests(FakeEngineCase):
         self.assertFalse(any(hash_under_lock), f"_hash_token_blocks called while holding slot_cv: {hash_under_lock}")
         for c in cancels:
             self.assertIsNone(getattr(c, "_strata_warm_hash_cache", None))
+
+    def test_generate_batched_hold_key_blocks_long_bco_and_cleans_up_for_reused_cancel_pass2(self):
+        """End-to-end generate_batched(): HOLD_KEY on >16K short-suffix shared prefix sets _strata_has_hold
+        (blocking BCO follower coalescing) and cleans it up in finally so reusing the same cancel in Pass 2
+        does not leak a stale True flag."""
+        self.start(slots=4, more=("--co-read", "--radix-prefix", "--ctx", "65536", "--bintok"))
+
+        shared = [200 + (i % 600) for i in range(32768)]
+        prompts = [shared + [720000 + r * 100 + j for j in range(45)] for r in range(3)]
+        self.engine._record_recent_seq(shared, len(shared))
+
+        reused_cancel = threading.Event()
+        orig_coalesce = self.engine._coalesce
+
+        # Pass 1: all 3 requests carry HOLD_KEY (including reused_cancel) -> _strata_has_hold=True blocks BCO.
+        pass1_obs: list[tuple[bool, list[bool], int]] = []
+
+        def spy_pass1(cancel, lead_prompt, skip_wait=False, lead_unread=None):
+            with self.engine.slot_cv:
+                waiter_holds = [bool(getattr(e[4], "_strata_has_hold", False)) for e in self.engine.wait_lens if len(e) > 4]
+            picked = orig_coalesce(cancel, lead_prompt, skip_wait=skip_wait, lead_unread=lead_unread)
+            pass1_obs.append((bool(getattr(cancel, "_strata_has_hold", False)), waiter_holds, picked))
+            return picked
+
+        p1_cancels = [reused_cancel, threading.Event(), threading.Event()]
+        p1_out, p1_errs = {}, []
+        self.engine.ctl.acquire()
+
+        def run_p1(idx: int):
+            try:
+                p1_out[idx] = [
+                    t for t in self.engine.generate_batched(
+                        prompts[idx], 4, {server.HOLD_KEY: (16, 257)}, p1_cancels[idx]
+                    )
+                    if t is not None
+                ]
+            except Exception as exc:  # noqa: BLE001
+                p1_errs.append((idx, repr(exc)))
+
+        with mock.patch.dict(os.environ, {"STRATA_COALESCE_WARM_UNREAD": "1"}), \
+             mock.patch.object(self.engine, "_coalesce", side_effect=spy_pass1), \
+             mock.patch.object(server, "COALESCE_TOKENS", 16384), \
+             mock.patch.object(server, "COALESCE_WAIT_MS", 0), \
+             mock.patch.object(server, "COALESCE_MIN_REQS", 3):
+            ts = [threading.Thread(target=run_p1, args=(i,)) for i in range(3)]
+            for t in ts:
+                t.start()
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                with self.engine.slot_cv:
+                    if len(self.engine.wait_lens) == 3:
+                        break
+                time.sleep(0.005)
+            self.engine.ctl.release()
+            for t in ts:
+                t.join(30)
+
+        self.assertEqual(p1_errs, [])
+        self.assertEqual(len(p1_out), 3)
+        self.assertTrue(pass1_obs)
+        self.assertTrue(pass1_obs[0][0], "leader should carry _strata_has_hold=True during Pass 1")
+        self.assertEqual(pass1_obs[0][1], [True, True], "waiters should carry _strata_has_hold=True during Pass 1")
+        self.assertEqual(pass1_obs[0][2], 0, "HOLD_KEY followers >16K must not coalesce in Pass 1")
+        for c in p1_cancels:
+            self.assertFalse(getattr(c, "_strata_has_hold", False), "Pass 1 finally must clear _strata_has_hold")
+
+        # Pass 2: reuse the exact same `reused_cancel` WITHOUT HOLD_KEY -> flag stays False and wave coalesces!
+        self.engine._clear_recent_seqs()
+        self.engine._record_recent_seq(shared, len(shared))
+        pass2_obs: list[tuple[bool, list[bool], int]] = []
+
+        def spy_pass2(cancel, lead_prompt, skip_wait=False, lead_unread=None):
+            with self.engine.slot_cv:
+                waiter_holds = [bool(getattr(e[4], "_strata_has_hold", False)) for e in self.engine.wait_lens if len(e) > 4]
+            picked = orig_coalesce(cancel, lead_prompt, skip_wait=skip_wait, lead_unread=lead_unread)
+            pass2_obs.append((bool(getattr(cancel, "_strata_has_hold", False)), waiter_holds, picked))
+            return picked
+
+        p2_cancels = [reused_cancel, threading.Event(), threading.Event()]
+        p2_out, p2_errs = {}, []
+        self.engine.ctl.acquire()
+
+        def run_p2(idx: int):
+            try:
+                p2_out[idx] = [
+                    t for t in self.engine.generate_batched(prompts[idx], 4, {}, p2_cancels[idx])
+                    if t is not None
+                ]
+            except Exception as exc:  # noqa: BLE001
+                p2_errs.append((idx, repr(exc)))
+
+        with mock.patch.dict(os.environ, {"STRATA_COALESCE_WARM_UNREAD": "1"}), \
+             mock.patch.object(self.engine, "_coalesce", side_effect=spy_pass2), \
+             mock.patch.object(server, "COALESCE_TOKENS", 16384), \
+             mock.patch.object(server, "COALESCE_WAIT_MS", 0), \
+             mock.patch.object(server, "COALESCE_MIN_REQS", 3):
+            ts = [threading.Thread(target=run_p2, args=(i,)) for i in range(3)]
+            for t in ts:
+                t.start()
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                with self.engine.slot_cv:
+                    if len(self.engine.wait_lens) == 3:
+                        break
+                time.sleep(0.005)
+            self.engine.ctl.release()
+            for t in ts:
+                t.join(30)
+
+        self.assertEqual(p2_errs, [])
+        self.assertEqual(len(p2_out), 3)
+        self.assertTrue(pass2_obs)
+        self.assertFalse(pass2_obs[0][0])
+        self.assertEqual(pass2_obs[0][1], [False, False])
+        self.assertEqual(pass2_obs[0][2], 2, "Pass 2 without HOLD_KEY must coalesce both >16K short-suffix followers")
+        for c in p2_cancels:
+            self.assertFalse(getattr(c, "_strata_has_hold", False))
+
+        # Early cancel before _take_control returns must also clear _strata_has_hold.
+        early_cancel = threading.Event()
+        early_cancel.set()
+        early_out = [
+            t for t in self.engine.generate_batched(prompts[0], 4, {server.HOLD_KEY: (16, 257)}, early_cancel)
+            if t is not None
+        ]
+        self.assertEqual(early_out, [])
+        self.assertFalse(getattr(early_cancel, "_strata_has_hold", False))
+
+    def test_generate_batched_cvec_retry_preserves_has_hold_after_preslot_release_and_clears_on_exit(self):
+        """P2: if _cvec_try returns False once and _release_preslot_locked runs before re-entering _cvec_wait,
+        generate_batched() must keep cancel._strata_has_hold=True for the retry and clear it to False on exit."""
+        self.start(slots=4, more=("--co-read", "--radix-prefix", "--ctx", "32768", "--bintok"))
+
+        prompt = _conv_tokens(1, 512)
+        cancel = threading.Event()
+        take_ctrl_holds: list[bool] = []
+        coalesce_holds: list[bool] = []
+        release_locked_calls = 0
+        cvec_try_calls = 0
+
+        orig_take_ctrl = self.engine._take_control
+        orig_cvec_try = self.engine._cvec_try
+        orig_rel_locked = self.engine._release_preslot_locked
+        orig_coalesce = self.engine._coalesce
+
+        def spy_take_ctrl(c, *args, **kwargs):
+            if c is cancel:
+                take_ctrl_holds.append(bool(getattr(c, "_strata_has_hold", False)))
+            return (yield from orig_take_ctrl(c, *args, **kwargs))
+
+        def spy_rel_locked(c):
+            nonlocal release_locked_calls
+            if c is cancel and getattr(c, "_strata_preslot", None) is not None:
+                release_locked_calls += 1
+            return orig_rel_locked(c)
+
+        def flaky_cvec_try(my_cvec, born, cvec_gen_id):
+            nonlocal cvec_try_calls
+            cvec_try_calls += 1
+            if cvec_try_calls == 1:
+                # Simulate a preslot assigned while waiting so _release_preslot_locked actually executes.
+                with self.engine.slot_cv:
+                    self.engine.slot_busy[1] = True
+                    self.engine.slot_claims.add(1)
+                    self.engine.active_decode_slots.add(1)
+                    cancel._strata_preslot = 1
+                    cancel._strata_preslot_gen = born
+                    cancel._strata_co = True
+                return False
+            return orig_cvec_try(my_cvec, born, cvec_gen_id)
+
+        def spy_coalesce(c, lead_prompt, skip_wait=False, lead_unread=None):
+            if c is cancel:
+                coalesce_holds.append(bool(getattr(c, "_strata_has_hold", False)))
+            return orig_coalesce(c, lead_prompt, skip_wait=skip_wait, lead_unread=lead_unread)
+
+        # Keep slot 2 briefly marked busy so generate_batched takes the batched path and invokes _coalesce.
+        with self.engine.slot_cv:
+            self.engine.slot_busy[2] = True
+            self.engine.slot_claims.add(2)
+        try:
+            with mock.patch.dict(os.environ, {"STRATA_COALESCE_WARM_UNREAD": "1"}), \
+                 mock.patch.object(self.engine, "_take_control", side_effect=spy_take_ctrl), \
+                 mock.patch.object(self.engine, "_cvec_try", side_effect=flaky_cvec_try), \
+                 mock.patch.object(self.engine, "_release_preslot_locked", side_effect=spy_rel_locked), \
+                 mock.patch.object(self.engine, "_coalesce", side_effect=spy_coalesce), \
+                 mock.patch.object(server, "COALESCE_WAIT_MS", 0):
+                out = [
+                    t for t in self.engine.generate_batched(prompt, 4, {server.HOLD_KEY: (16, 257)}, cancel)
+                    if t is not None
+                ]
+        finally:
+            with self.engine.slot_cv:
+                self.engine.slot_busy[2] = False
+                self.engine.slot_claims.discard(2)
+
+        self.assertTrue(len(out) > 0)
+        self.assertEqual(cvec_try_calls, 2)
+        self.assertEqual(release_locked_calls, 1)
+        self.assertEqual(take_ctrl_holds, [True, True], "_strata_has_hold must remain True across _cvec_try retry")
+        self.assertEqual(coalesce_holds, [True], "_coalesce must observe _strata_has_hold=True after retry")
+        self.assertFalse(getattr(cancel, "_strata_has_hold", False), "finally must clear _strata_has_hold on exit")
+        self.assertFalse(self.engine.slot_busy[1])
+        self.assertNotIn(1, self.engine.slot_claims)
 
 
 if __name__ == "__main__":
