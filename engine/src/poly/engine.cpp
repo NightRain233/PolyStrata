@@ -116,6 +116,7 @@
 #include "../../metal/src/poly/moe_i8.hpp"
 #include "../../metal/src/poly/dense_a10.hpp"
 #include "../../metal/src/poly/dense_a10_b32.hpp"
+#include "../../metal/src/poly/dense_a10_b64.hpp"
 #include "../../metal/src/poly/dense_a10_row_i8.hpp"
 #include "../../metal/src/poly/gdn_a10.hpp"
 #include "../../metal/src/poly/moe_a10.hpp"
@@ -20836,6 +20837,7 @@ void Engine::alloc() {
     if (opt_.metal_optimize) {
         poly::warm_dense_a10_pipelines();
         poly::warm_dense_a10_b32_pipelines();
+        poly::warm_dense_a10_b64_pipelines();
         poly::warm_dense_a10_row_i8_pipelines();
         poly::warm_gdn_a10_pipelines();
         poly::warm_moe_a10_pipelines();
@@ -24158,11 +24160,44 @@ const void* Engine::prepare_a10_half_x(const float* x, int ni, int n) {
 }
 
 const void* Engine::prepare_a10_b32_half_x(const float* x, int ni, int n) {
-    if (!x || (same_x_ > 0 && held_x_ == x)) return nullptr;
+    // Never write shared DenseA10B32Scratch::xh inside an active ParallelScope (self-RAW / cross-dispatch WAR).
+    if (!x || metal_parallel_depth_ > 0 || (same_x_ > 0 && held_x_ == x)) return nullptr;
     if (same_x_ > 0 && a10_held_x_ == x && a10_held_cols_ == ni && a10_held_n_ == n && a10_held_xh_ != nullptr) {
         return a10_held_xh_;
     }
     void* xh = poly::metal_dense_a10_b32_to_half(x, ni, n, st_);
+    if (same_x_ > 0 && xh) {
+        a10_held_x_ = x;
+        a10_held_xh_ = xh;
+        a10_held_cols_ = ni;
+        a10_held_n_ = n;
+    } else {
+        a10_held_x_ = nullptr;
+        a10_held_xh_ = nullptr;
+        a10_held_cols_ = 0;
+        a10_held_n_ = 0;
+    }
+    return xh;
+}
+
+const void* Engine::prepare_a10_b64_half_x(const float* x, int ni, int n) {
+    if (!x) return nullptr;
+    if (same_x_ > 0 && held_x_ == x) {
+        // Every Metal writer of held_xq_ (q4_gr_*norm_half, norm_proj_in, gemm_bf16, Mmq::quantize)
+        // stores row-major FP16 [n, ni] iff mm_rows_active(ni) is true (otherwise Q8_1).
+        // Reuse held_xq_ directly as read-only FP16 without reading x (preserving gr_no_xn safety)
+        // and without touching mqx_ or DenseA10B64Scratch::xh.
+        if (held_xq_ != nullptr && held_cols_ == ni && held_n_ == n && mm_rows_active(ni)) {
+            return held_xq_;
+        }
+        return nullptr;
+    }
+    // Never write shared DenseA10B64Scratch::xh inside an active ParallelScope (self-RAW / cross-dispatch WAR).
+    if (metal_parallel_depth_ > 0) return nullptr;
+    if (same_x_ > 0 && a10_held_x_ == x && a10_held_cols_ == ni && a10_held_n_ == n && a10_held_xh_ != nullptr) {
+        return a10_held_xh_;
+    }
+    void* xh = poly::metal_dense_a10_b64_to_half(x, ni, n, st_);
     if (same_x_ > 0 && xh) {
         a10_held_x_ = x;
         a10_held_xh_ = xh;
@@ -24358,6 +24393,23 @@ void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, f
             }
         }
     }
+    if (opt_.metal_optimize && dense_a10_b64_rows_ok(n) &&
+        w1.p && w2.p && w1.type == w2.type && w1.n_in == w2.n_in &&
+        w1.scale == 1.0f && w2.scale == 1.0f &&
+        !poly::metal_planar_q8_is_registered(w1.p) && !poly::metal_planar_q8_is_registered(w2.p) &&
+        poly::metal_dense_a10_b64_enabled()) {
+        const void* ws[2] = {w1.p, w2.p};
+        const int n_outs[2] = {w1.n_out, w2.n_out};
+        if (poly::metal_dense_a10_b64_many_fits((int) w1.type, ws, w1.n_in, n_outs, 2, n)) {
+            const void* const b64_eff_xh = xh_in ? xh_in : ((xq_is_half && xq != nullptr) ? xq : nullptr);
+            if (const void* xh = b64_eff_xh ? b64_eff_xh : prepare_a10_b64_half_x(x, w1.n_in, n)) {
+                float* ys[2] = {y1, y2};
+                if (poly::metal_dense_a10_b64_mul_many_f16((int) w1.type, ws, xh, ys, n_outs, 2, w1.n_in, n, st_)) {
+                    return;
+                }
+            }
+        }
+    }
     if (metal_detail::metal_dense_i8_r256_opt_enabled() && n >= 128 && n <= 256 && mmq_ && !prompt_lent_ &&
         !work_lent_ && w1.type == w2.type && w1.n_in == w2.n_in && w1.n_out == w2.n_out &&
         w1.scale == 1.0f && w2.scale == 1.0f && !(half_sum_guard_ && Mmq::half_sums((int) w1.type))) {
@@ -24451,13 +24503,14 @@ void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, f
             }
         }
     }
-    if (eff_xh && opt_.metal_optimize && n >= 17 && n <= 64) {
-        auto b32_ok = [&](const Dev& w) {
+    if (eff_xh && opt_.metal_optimize && dense_a10_b64_rows_ok(n)) {
+        auto b64_or_b32_ok = [&](const Dev& w) {
             return w.p && w.scale == 1.0f && !poly::metal_planar_q8_is_registered(w.p) &&
-                   poly::metal_dense_a10_b32_fits((int) w.type, w.p, w.n_in, w.n_out, n);
+                   (poly::metal_dense_a10_b64_fits((int) w.type, w.p, w.n_in, w.n_out, n) ||
+                    (n <= 64 && poly::metal_dense_a10_b32_fits((int) w.type, w.p, w.n_in, w.n_out, n)));
         };
-        const bool b1 = b32_ok(w1);
-        const bool b2 = b32_ok(w2);
+        const bool b1 = b64_or_b32_ok(w1);
+        const bool b2 = b64_or_b32_ok(w2);
         if (b1 || b2) {
             if (b1) lin_half(w1, x, y1, n, eff_xh);
             else lin(w1, x, y1, n, xq);
@@ -24846,6 +24899,17 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
         const void* x_ptr = use_half ? xq : static_cast<const void*>(x);
         if (poly::metal_dense_a10_row_i8_mul((int) w.type, w.p, x_ptr, use_half, y,
                                              w.n_in, w.n_out, n, st_)) {
+            return;
+        }
+    }
+    if (opt_.metal_optimize && dense_a10_b64_rows_ok(n) &&
+        (xq == nullptr || xq_is_half || (xq == xq_ && x == xn_)) &&
+        (rows_per_x == 0 || rows_per_x == w.n_out) &&
+        w.scale == 1.0f && w.p != nullptr &&
+        !poly::metal_planar_q8_is_registered(w.p) &&
+        poly::metal_dense_a10_b64_fits((int) w.type, w.p, w.n_in, w.n_out, n)) {
+        const void* xh = (xq_is_half && xq) ? xq : prepare_a10_b64_half_x(x, w.n_in, n);
+        if (xh && poly::metal_dense_a10_b64_mul_f16((int) w.type, w.p, xh, y, w.n_in, w.n_out, n, st_)) {
             return;
         }
     }

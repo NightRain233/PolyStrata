@@ -64,6 +64,7 @@
 #include "strata/poly/metal_repack.hpp"
 #include "../../metal/src/poly/dense_a10.hpp"
 #include "../../metal/src/poly/dense_a10_b32.hpp"
+#include "../../metal/src/poly/dense_a10_b64.hpp"
 #include "../../metal/src/poly/dense_a10_row_i8.hpp"
 #include "../../metal/src/poly/gdn_a10.hpp"
 #include "../../metal/src/poly/moe_a10.hpp"
@@ -2099,7 +2100,10 @@ bool Qwen4::mat_uses_q8_1(const Dev& d, int n) const noexcept {
 #if defined(STRATA_GPU_METAL)
     if (opt_.metal_optimize && d.scale == 1.0f && !poly::metal_planar_q8_is_registered(d.p) &&
         ((poly::metal_dense_a10_enabled() && poly::metal_dense_a10_fits((int) d.type, d.n_in, d.n_out, n)) ||
-         poly::metal_dense_a10_b32_fits((int) d.type, d.p, d.n_in, d.n_out, n) ||
+         (metal_parallel_depth_ == 0 && dense_a10_b64_rows_ok(n) &&
+          poly::metal_dense_a10_b64_fits((int) d.type, d.p, d.n_in, d.n_out, n)) ||
+         (metal_parallel_depth_ == 0 &&
+          poly::metal_dense_a10_b32_fits((int) d.type, d.p, d.n_in, d.n_out, n)) ||
          (metal_parallel_depth_ == 0 &&
           poly::metal_dense_a10_row_i8_fits((int) d.type, d.p, d.n_in, d.n_out, n)) ||
          poly::metal_dense_simt_k8_fits((int) d.type, d.p, d.n_in, d.n_out, n))) {
@@ -7848,6 +7852,30 @@ bool Qwen4::lin_mixed(const Dev* const* ws, float* const* ys, int count, int n, 
             }
         }
     }
+    if (opt_.metal_optimize && xn_ && dense_a10_b64_rows_ok(n) && count >= 2 && count <= 8 &&
+        ws && ys && ws[0] && ws[0]->p && poly::metal_dense_a10_b64_enabled()) {
+        const int n_in = ws[0]->n_in;
+        const int t0 = (int) ws[0]->type;
+        const void* wps[8]{};
+        int n_outs[8]{};
+        bool ok = true;
+        for (int i = 0; i < count; ++i) {
+            if (!ws[i] || !ws[i]->p || ws[i]->scale != 1.0f || ws[i]->n_in != n_in ||
+                (int) ws[i]->type != t0 || poly::metal_planar_q8_is_registered(ws[i]->p)) {
+                ok = false;
+                break;
+            }
+            wps[i] = ws[i]->p;
+            n_outs[i] = ws[i]->n_out;
+        }
+        if (ok && poly::metal_dense_a10_b64_many_fits(t0, wps, n_in, n_outs, count, n)) {
+            if (const void* xh = (xh_in && n_in == n_embd_) ? xh_in : prepare_a10_b64_half_x(xn_, n_in, n)) {
+                if (poly::metal_dense_a10_b64_mul_many_f16(t0, wps, xh, ys, n_outs, count, n_in, n, st_)) {
+                    return true;
+                }
+            }
+        }
+    }
     if (opt_.metal_optimize && xn_ && n >= 17 && n <= 64 && count >= 2 && count <= 8 &&
         ws && ys && ws[0] && ws[0]->p && poly::metal_dense_a10_b32_enabled()) {
         const int n_in = ws[0]->n_in;
@@ -8148,18 +8176,56 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
                 q4_mat_uses_dense_a10(opt_.metal_optimize, B.wqkv_gate, n, mat_uses_q8_1(B.wqkv_gate, n));
             const bool ba_a10 =
                 q4_mat_uses_dense_a10(opt_.metal_optimize, B.beta_alpha, n, mat_uses_q8_1(B.beta_alpha, n));
+            auto uses_gdn_row_i8 = [&](const Dev& d) {
+                return d.p && d.scale == 1.0f && !poly::metal_planar_q8_is_registered(d.p) &&
+                       poly::metal_dense_a10_row_i8_fits((int) d.type, d.p, d.n_in, d.n_out, n);
+            };
+            const bool any_gdn_row_i8 =
+                opt_.metal_optimize && n >= 24 && n <= 128 && poly::metal_dense_a10_row_i8_enabled() &&
+                (uses_gdn_row_i8(B.wqkv_gate) || uses_gdn_row_i8(B.beta_alpha));
+            auto uses_gdn_b64 = [&](const Dev& d) {
+                return d.p && d.scale == 1.0f && !poly::metal_planar_q8_is_registered(d.p) &&
+                       poly::metal_dense_a10_b64_fits((int) d.type, d.p, d.n_in, d.n_out, n);
+            };
+            const bool any_gdn_b64 =
+                opt_.metal_optimize && dense_a10_b64_rows_ok(n) && poly::metal_dense_a10_b64_enabled() &&
+                (uses_gdn_b64(B.wqkv_gate) || uses_gdn_b64(B.beta_alpha));
+            auto uses_gdn_b32 = [&](const Dev& d) {
+                return d.p && d.scale == 1.0f && !poly::metal_planar_q8_is_registered(d.p) &&
+                       poly::metal_dense_a10_b32_fits((int) d.type, d.p, d.n_in, d.n_out, n);
+            };
+            const bool any_gdn_b32 =
+                opt_.metal_optimize && n >= 17 && n <= 64 && poly::metal_dense_a10_b32_enabled() &&
+                (uses_gdn_b32(B.wqkv_gate) || uses_gdn_b32(B.beta_alpha));
             if (!gdn_xh && (wqkv_a10 || ba_a10)) {
                 gdn_xh = prepare_a10_half_x(xn_, n_embd_, n);
+            }
+            if (!gdn_xh && any_gdn_b64 && !any_gdn_row_i8) {
+                gdn_xh = prepare_a10_b64_half_x(xn_, n_embd_, n);
+            }
+            if (!gdn_xh && any_gdn_b32 && !any_gdn_row_i8) {
+                gdn_xh = prepare_a10_b32_half_x(xn_, n_embd_, n);
             }
             const bool par_gdn = q4_metal_parallel_waves_enabled() && n < kStageRows &&
                                  xq_ != nullptr &&
                                  B.wqkv_gate.scale == 1.0f && B.beta_alpha.scale == 1.0f &&
-                                 (!wqkv_a10 || gdn_xh != nullptr) && (!ba_a10 || gdn_xh != nullptr);
+                                 (!wqkv_a10 || gdn_xh != nullptr) && (!ba_a10 || gdn_xh != nullptr) &&
+                                 (!any_gdn_b64 || gdn_xh != nullptr) &&
+                                 (!any_gdn_b32 || gdn_xh != nullptr) &&
+                                 !any_gdn_row_i8;
             MetalParallelScope par(*this, par_gdn);
-            if (wqkv_a10 && gdn_xh) lin_half(B.wqkv_gate, xn_, qkv_gate_, n, gdn_xh);
-            else lin(B.wqkv_gate, xn_, qkv_gate_, n, mat_uses_q8_1(B.wqkv_gate, n) ? attn_xq : nullptr);
-            if (ba_a10 && gdn_xh) lin_half(B.beta_alpha, xn_, beta_alpha_, n, gdn_xh);
-            else lin(B.beta_alpha, xn_, beta_alpha_, n, mat_uses_q8_1(B.beta_alpha, n) ? attn_xq : nullptr);
+            if (gdn_xh && (wqkv_a10 || (any_gdn_b64 && uses_gdn_b64(B.wqkv_gate)) ||
+                           (any_gdn_b32 && uses_gdn_b32(B.wqkv_gate)))) {
+                lin_half(B.wqkv_gate, xn_, qkv_gate_, n, gdn_xh);
+            } else {
+                lin(B.wqkv_gate, xn_, qkv_gate_, n, mat_uses_q8_1(B.wqkv_gate, n) ? attn_xq : nullptr);
+            }
+            if (gdn_xh && (ba_a10 || (any_gdn_b64 && uses_gdn_b64(B.beta_alpha)) ||
+                           (any_gdn_b32 && uses_gdn_b32(B.beta_alpha)))) {
+                lin_half(B.beta_alpha, xn_, beta_alpha_, n, gdn_xh);
+            } else {
+                lin(B.beta_alpha, xn_, beta_alpha_, n, mat_uses_q8_1(B.beta_alpha, n) ? attn_xq : nullptr);
+            }
 #else
             const void* const gdn_xq = attn_xq_skipped_ ? nullptr : xq_;
             lin(B.wqkv_gate, xn_, qkv_gate_, n, gdn_xq);
@@ -11530,17 +11596,6 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
                 attn_xh = prepare_a10_half_x(xn_, n_embd_, n);
             }
         }
-        auto uses_b32 = [&](const Dev& d) {
-            return d.p && d.scale == 1.0f && !poly::metal_planar_q8_is_registered(d.p) &&
-                   poly::metal_dense_a10_b32_fits((int) d.type, d.p, d.n_in, d.n_out, n);
-        };
-        const bool any_attn_b32 =
-            opt_.metal_optimize && n >= 17 && n <= 64 && poly::metal_dense_a10_b32_enabled() &&
-            (uses_b32(B.wq) || uses_b32(B.wk) || uses_b32(B.wv) ||
-             (B.idx_block > 0 && (uses_b32(B.idx_k_proj) || (use_qsa && uses_b32(B.idx_q_proj)))));
-        if (!attn_xh && any_attn_b32) {
-            attn_xh = prepare_a10_b32_half_x(xn_, n_embd_, n);
-        }
         auto row_i8_can_fuse_list = [&](const Dev* const* ws, int cnt) {
             if (cnt < 2 || cnt > 8 || !ws || !ws[0] || !ws[0]->p) return false;
             const int n_in = ws[0]->n_in;
@@ -11574,8 +11629,32 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
              (B.idx_block > 0 && use_qsa && row_i8_can_fuse_list(r_ws_idx, 2)) ||
              uses_row_i8(B.wq) || uses_row_i8(B.wk) || uses_row_i8(B.wv) ||
              (B.idx_block > 0 && (uses_row_i8(B.idx_k_proj) || (use_qsa && uses_row_i8(B.idx_q_proj)))));
+        auto uses_b64 = [&](const Dev& d) {
+            return d.p && d.scale == 1.0f && !poly::metal_planar_q8_is_registered(d.p) &&
+                   poly::metal_dense_a10_b64_fits((int) d.type, d.p, d.n_in, d.n_out, n);
+        };
+        const bool any_attn_b64 =
+            opt_.metal_optimize && dense_a10_b64_rows_ok(n) && poly::metal_dense_a10_b64_enabled() &&
+            (uses_b64(B.wq) || uses_b64(B.wk) || uses_b64(B.wv) ||
+             (B.idx_block > 0 && (uses_b64(B.idx_k_proj) || (use_qsa && uses_b64(B.idx_q_proj)))));
+        if (!attn_xh && any_attn_b64 && !any_attn_row_i8) {
+            attn_xh = prepare_a10_b64_half_x(xn_, n_embd_, n);
+        }
+        auto uses_b32 = [&](const Dev& d) {
+            return d.p && d.scale == 1.0f && !poly::metal_planar_q8_is_registered(d.p) &&
+                   poly::metal_dense_a10_b32_fits((int) d.type, d.p, d.n_in, d.n_out, n);
+        };
+        const bool any_attn_b32 =
+            opt_.metal_optimize && n >= 17 && n <= 64 && poly::metal_dense_a10_b32_enabled() &&
+            (uses_b32(B.wq) || uses_b32(B.wk) || uses_b32(B.wv) ||
+             (B.idx_block > 0 && (uses_b32(B.idx_k_proj) || (use_qsa && uses_b32(B.idx_q_proj)))));
+        if (!attn_xh && any_attn_b32 && !any_attn_row_i8) {
+            attn_xh = prepare_a10_b32_half_x(xn_, n_embd_, n);
+        }
         {
-            MetalParallelScope par(*this, (!any_attn_b32 || attn_xh != nullptr) && !any_attn_row_i8);
+            MetalParallelScope par(*this, (!any_attn_b64 || attn_xh != nullptr) &&
+                                          (!any_attn_b32 || attn_xh != nullptr) &&
+                                          !any_attn_row_i8);
             if (B.idx_block > 0) {
                 if (use_qsa) {
                     const Dev* ws5[5] = {&B.wq, &B.wk, &B.wv, &B.idx_q_proj, &B.idx_k_proj};
@@ -11593,7 +11672,9 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
                 qkv_proj_done = lin_mixed(ws3, ys3, 3, n, attn_xh);
             }
             if (!qkv_proj_done) {
-                if (attn_xh && q4_mat_uses_dense_a10(opt_.metal_optimize, B.wq, n, mat_uses_q8_1(B.wq, n))) {
+                if (attn_xh && (q4_mat_uses_dense_a10(opt_.metal_optimize, B.wq, n, mat_uses_q8_1(B.wq, n)) ||
+                                (any_attn_b64 && uses_b64(B.wq)) ||
+                                (any_attn_b32 && uses_b32(B.wq)))) {
                     lin_half(B.wq, xn_, qg_, n, attn_xh);
                 } else {
                     lin(B.wq, xn_, qg_, n, mat_uses_q8_1(B.wq, n) ? attn_xq : nullptr);
@@ -11611,8 +11692,10 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
                     if (use_qsa) {
                         lin_pair(B.idx_q_proj, B.idx_k_proj, xn_, idx_qraw_, idx_kraw_, n, attn_xq, false, attn_xh);
                     } else if (attn_xh &&
-                               q4_mat_uses_dense_a10(opt_.metal_optimize, B.idx_k_proj, n,
-                                                     mat_uses_q8_1(B.idx_k_proj, n))) {
+                               (q4_mat_uses_dense_a10(opt_.metal_optimize, B.idx_k_proj, n,
+                                                      mat_uses_q8_1(B.idx_k_proj, n)) ||
+                                (any_attn_b64 && uses_b64(B.idx_k_proj)) ||
+                                (any_attn_b32 && uses_b32(B.idx_k_proj)))) {
                         lin_half(B.idx_k_proj, xn_, idx_kraw_, n, attn_xh);
                     } else {
                         lin(B.idx_k_proj, xn_, idx_kraw_, n, attn_xq);
@@ -14653,6 +14736,13 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
                 (a10_can_fuse_list(sh_ws, 2, n) ||
                  q4_mat_uses_dense_a10(opt_.metal_optimize, L.sh_gate, n, mat_uses_q8_1(L.sh_gate, n)) ||
                  q4_mat_uses_dense_a10(opt_.metal_optimize, L.sh_up, n, mat_uses_q8_1(L.sh_up, n)));
+            auto uses_sh_b64 = [&](const Dev& d) {
+                return d.p && d.n_in == n_embd_ && d.scale == 1.0f && !poly::metal_planar_q8_is_registered(d.p) &&
+                       poly::metal_dense_a10_b64_fits((int) d.type, d.p, d.n_in, d.n_out, n);
+            };
+            const bool want_sh_b64 = !use_fused_sh && opt_.metal_optimize && dense_a10_b64_rows_ok(n) &&
+                                     poly::metal_dense_a10_b64_enabled() &&
+                                     (uses_sh_b64(L.sh_gate) || uses_sh_b64(L.sh_up));
             auto uses_sh_b32 = [&](const Dev& d) {
                 return d.p && d.n_in == n_embd_ && d.scale == 1.0f && !poly::metal_planar_q8_is_registered(d.p) &&
                        poly::metal_dense_a10_b32_fits((int) d.type, d.p, d.n_in, d.n_out, n);
@@ -14674,7 +14764,10 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
                  router_uses_bf16_a10)) {
                 ffn_xh = poly::metal_dense_a10_to_half(xn_, n_embd_, n, st_, /*use_sh_slot=*/false);
             }
-            if (!ffn_xh && router_no_a10 && want_sh_b32) {
+            if (!ffn_xh && router_no_a10 && want_sh_b64 && !want_sh_row_i8) {
+                ffn_xh = poly::metal_dense_a10_b64_to_half(xn_, n_embd_, n, st_);
+            }
+            if (!ffn_xh && router_no_a10 && want_sh_b32 && !want_sh_row_i8) {
                 ffn_xh = poly::metal_dense_a10_b32_to_half(xn_, n_embd_, n, st_);
             }
             ffn_xh_ = ffn_xh;
@@ -14682,7 +14775,8 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
             {
                 const bool router_safe = router_no_a10 || (router_uses_bf16_a10 && ffn_xh != nullptr);
                 const bool par_ffn_w1 =
-                    (router_safe || (!want_sh_a10 && !want_sh_b32)) &&
+                    (router_safe || (!want_sh_a10 && !want_sh_b64 && !want_sh_b32)) &&
+                    (!want_sh_b64 || ffn_xh != nullptr) &&
                     (!want_sh_b32 || ffn_xh != nullptr) &&
                     !want_sh_row_i8;
                 MetalParallelScope par(*this, par_ffn_w1);
@@ -21504,19 +21598,22 @@ void Qwen4::maybe_repack_planar_q8_k8() {
         poly::metal_gr_simt_k8_standalone_enabled() ||
         poly::metal_gr_a10_sk_fuse_enabled();
     const bool want_hc_bf16_up = poly::metal_gr_a10_bf16_up_enabled();
+    const bool want_dense_b64 = poly::metal_dense_a10_b64_enabled();
     const bool want_dense_row_i8 = poly::metal_dense_a10_row_i8_enabled();
-    if (mode == poly::kPlanarQ8K8Off && !want_hc_simt_k8 && !want_hc_bf16_up && !want_dense_row_i8) return;
+    if (mode == poly::kPlanarQ8K8Off && !want_hc_simt_k8 && !want_hc_bf16_up && !want_dense_b64 && !want_dense_row_i8) return;
     if (!poly::metal_planar_q8_k8_env_allowed(opt_.metal_optimize, !opt_.dense_requant.empty(), /*warn=*/true)) {
         return;
     }
     const bool do_hc_q8_up = ((mode & poly::kPlanarQ8K8Hc) != 0) || want_hc_simt_k8;
     const bool do_hc = do_hc_q8_up || want_hc_bf16_up;
-    const bool do_dense = ((mode & (poly::kPlanarQ8K8Dense | poly::kPlanarQ8K8DenseNarrow)) != 0) || want_dense_row_i8;
+    const bool do_dense = ((mode & (poly::kPlanarQ8K8Dense | poly::kPlanarQ8K8DenseNarrow)) != 0) ||
+                          want_dense_b64 || want_dense_row_i8;
     const bool narrow_only = (mode == poly::kPlanarQ8K8DenseNarrow);
     const bool hc_ok = do_hc && (poly::metal_gr_a10_enabled() || poly::metal_gr_simt_k8_standalone_enabled() ||
                                  poly::metal_gr_a10_b32_enabled());
     const bool dense_ok = do_dense && (poly::metal_dense_a10_enabled() ||
                                        poly::metal_dense_simt_k8_standalone_enabled() ||
+                                       poly::metal_dense_a10_b64_enabled() ||
                                        poly::metal_dense_a10_b32_enabled() ||
                                        poly::metal_dense_a10_row_i8_enabled() ||
                                        (poly::metal_planar_q8_k8_explicit_on() &&
@@ -21530,7 +21627,7 @@ void Qwen4::maybe_repack_planar_q8_k8() {
     if (do_dense && !dense_ok) {
         std::fprintf(stderr,
                      "strata-poly: STRATA_METAL_PLANAR_Q8_K8 skipping dense "
-                     "(requires dense_a10, standalone SIMT-K8, dense_a10_b32, dense_a10_row_i8, or explicit STRATA_METAL_PLANAR_Q8_K8 on Apple9+ with metal_optimize)\n");
+                     "(requires dense_a10, standalone SIMT-K8, dense_a10_b64, dense_a10_b32, dense_a10_row_i8, or explicit STRATA_METAL_PLANAR_Q8_K8 on Apple9+ with metal_optimize)\n");
     }
     if (!hc_ok && !dense_ok) return;
 
@@ -22164,7 +22261,10 @@ void Qwen4::moe_shared(const Layer& L, int il, int n) {
             lin_half(L.sh_down, h_, sh_dst, n, sh_xh);
         } else {
             const bool sh_b32_ok = opt_.metal_optimize && L.sh_down.scale == 1.0f &&
-                                   (poly::metal_dense_a10_b32_fits((int) L.sh_down.type, L.sh_down.p,
+                                   ((dense_a10_b64_rows_ok(n) &&
+                                     poly::metal_dense_a10_b64_fits((int) L.sh_down.type, L.sh_down.p,
+                                                                    L.sh_down.n_in, L.sh_down.n_out, n)) ||
+                                    poly::metal_dense_a10_b32_fits((int) L.sh_down.type, L.sh_down.p,
                                                                    L.sh_down.n_in, L.sh_down.n_out, n) ||
                                     (metal_parallel_depth_ == 0 &&
                                      poly::metal_dense_a10_row_i8_fits((int) L.sh_down.type, L.sh_down.p,

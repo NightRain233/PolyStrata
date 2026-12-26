@@ -1,0 +1,65 @@
+// metal/src/poly/dense_a10_b64.hpp - Opt-in Apple10 Metal 4 pure-lossless FP16
+// (rows in [17, 256]) TileQ8_0_K8 dense decode GEMM (register-direct rw, sk=1,
+// zero atomics, multi-matrix count = 1..8).
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+
+namespace strata::poly {
+
+/// Opt-in gate (STRATA_METAL_DENSE_A10_B64, default 0). Returns true only when enabled AND
+/// running on Apple10 with Metal4Mpp, optimize(), !force_m3, and all 6 pipelines ready.
+/// When disabled or ineligible: allocates 0 bytes of scratch and compiles 0 pipelines.
+bool metal_dense_a10_b64_enabled() noexcept;
+
+/// Test-only runtime override for STRATA_METAL_DENSE_A10_B64 (-1 = env default, 0 = off, 1 = on).
+void metal_dense_a10_b64_set_override(int v) noexcept;
+
+/// Compile all 6 dense_a10_b64 Metal 4 pipelines and pre-allocate the 2.0 MiB FP16 activation
+/// scratch once on Apple10 when enabled so Metal ICB graph capture is lazy-free.
+/// Immediate no-op when disabled or ineligible.
+void warm_dense_a10_b64_pipelines();
+
+/// Eligibility check for single-matrix TileQ8_0_K8 pure-FP16 dense decode GEMM (rows in [17, 256]).
+bool metal_dense_a10_b64_fits(int type, const void* w, int ni, int no, int rows) noexcept;
+
+/// Eligibility check for multi-matrix single-dispatch TileQ8_0_K8 pure-FP16 dense decode GEMM
+/// (count = 1..8, rows in [17, 256], rows * ni <= 1048576).
+bool metal_dense_a10_b64_many_fits(int type, const void* const* ws, int ni, const int* n_outs,
+                                   int count, int rows) noexcept;
+
+/// Convert FP32 x[rows, ni] -> clamped FP16 in the shared 2.0 MiB scratch buffer.
+/// Returns nullptr cleanly (with 0 allocations) if disabled, ineligible, invalid args,
+/// or if scratch is not pre-warmed during Metal ICB graph capture.
+void* metal_dense_a10_b64_to_half(const float* x, int ni, int rows, void* stream);
+
+/// Single-matrix pure-FP16 GEMM over pre-converted FP16 x_h[rows, ni] -> FP32 y[rows, no].
+bool metal_dense_a10_b64_mul_f16(int type, const void* w, const void* x_h, float* y,
+                                 int ni, int no, int rows, void* stream);
+
+/// Multi-matrix single-dispatch pure-FP16 GEMM (count = 1..8) over shared FP16 x_h[rows, ni].
+bool metal_dense_a10_b64_mul_many_f16(int type, const void* const* ws, const void* x_h,
+                                      float* const* ys, const int* n_outs, int count,
+                                      int ni, int rows, void* stream);
+
+namespace metal_detail {
+
+/// Read MSL source for dense_a10_b64.metal (for compile-checks and parity tests).
+const std::string& dense_a10_b64_source();
+
+/// Bytes currently allocated in DenseA10B64Scratch (guaranteed 0 when OFF or ineligible).
+size_t dense_a10_b64_scratch_allocated_bytes() noexcept;
+
+/// Pure env/override flag state for STRATA_METAL_DENSE_A10_B64 (for policy tests on all Macs).
+bool dense_a10_b64_flag_on() noexcept;
+
+/// True iff dense_a10_b64 pipeline compilation has been triggered (false when OFF or ineligible).
+bool dense_a10_b64_pipelines_probed() noexcept;
+
+/// Deterministic kernel dispatch selector for (rows, sum_no); optionally outputs threadgroup width.
+const char* dense_a10_b64_pick_kernel(int rows, uint64_t sum_no, uint32_t* threads_out = nullptr) noexcept;
+
+}  // namespace metal_detail
+}  // namespace strata::poly
