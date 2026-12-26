@@ -7,6 +7,7 @@ import gzip
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -287,6 +288,69 @@ class TurnPrecommitConfigTests(unittest.TestCase):
         self.assertIs(svc.proactive_turn_precommit, True)
         svc.apply_settings(server.model_settings({"proactive_turn_precommit": False}))
         self.assertIs(svc.proactive_turn_precommit, False)
+
+    def test_server_runpy_run_path_imports_turn_precommit(self):
+        script = (
+            "import json, os, runpy, sys\n"
+            "root = os.path.realpath(sys.argv[1])\n"
+            "serve_dir = os.path.realpath(os.path.join(root, 'serve'))\n"
+            "server_py = os.path.join(serve_dir, 'server.py')\n"
+            "blocked = {\n"
+            "    os.path.normcase(serve_dir),\n"
+            "    os.path.normcase(root),\n"
+            "    os.path.normcase(os.path.dirname(root)),\n"
+            "}\n"
+            "sys.path[:] = [\n"
+            "    p for p in sys.path\n"
+            "    if p and os.path.normcase(os.path.realpath(p)) not in blocked\n"
+            "]\n"
+            "sys.path.insert(0, root)\n"
+            "assert '' not in sys.path\n"
+            "assert all(os.path.normcase(os.path.realpath(p)) != os.path.normcase(serve_dir) for p in sys.path)\n"
+            "ns = runpy.run_path(server_py, run_name='serve_runpy_import_test')\n"
+            "names = (\n"
+            "    'PrecommitContext',\n"
+            "    'ServiceTurnPrecommitBackend',\n"
+            "    'TurnPrecommitConfig',\n"
+            "    'TurnPrecommitScheduler',\n"
+            "    'add_proactive_turn_precommit_arg',\n"
+            "    'parse_proactive_turn_precommit',\n"
+            ")\n"
+            "tp_mod = sys.modules['serve.turn_precommit']\n"
+            "assert 'turn_precommit' not in sys.modules\n"
+            "out = {}\n"
+            "for name in names:\n"
+            "    obj = ns[name]\n"
+            "    assert obj is getattr(tp_mod, name), f'{name} identity mismatch'\n"
+            "    out[name] = getattr(obj, '__module__', None)\n"
+            "print(json.dumps(out))\n"
+        )
+        env = os.environ.copy()
+        env.pop("PYTHONPATH", None)
+        proc = subprocess.run(
+            [sys.executable, "-c", script, str(ROOT)],
+            cwd=str(ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"runpy.run_path(server.py) failed (rc={proc.returncode}):\n"
+            f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+        )
+        bound = json.loads(proc.stdout.strip().splitlines()[-1])
+        expected = {
+            "PrecommitContext": "serve.turn_precommit",
+            "ServiceTurnPrecommitBackend": "serve.turn_precommit",
+            "TurnPrecommitConfig": "serve.turn_precommit",
+            "TurnPrecommitScheduler": "serve.turn_precommit",
+            "add_proactive_turn_precommit_arg": "serve.turn_precommit",
+            "parse_proactive_turn_precommit": "serve.turn_precommit",
+        }
+        self.assertEqual(bound, expected)
 
 
 class TurnPrecommitDefaultOffTests(unittest.TestCase):
