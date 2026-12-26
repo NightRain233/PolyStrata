@@ -265,6 +265,7 @@ bool cpu_prof_enabled() noexcept {
 }
 
 std::atomic<int> g_cpu_iq8_override{-1};
+std::atomic<int> g_cpu_iq8_nr_override{-1};
 std::atomic<int> g_cpu_nvfp4_avx512_override{-1};
 
 // s[q][k] = weight row q of the nr rows at w (row_bytes apart) times activation row a[k], for k < m: four rows a call
@@ -408,6 +409,20 @@ void cpu_iq8_override(int mode) noexcept {
     g_cpu_iq8_override.store(mode, std::memory_order_relaxed);
 }
 
+bool cpu_iq8_nr_enabled() noexcept {
+    const int ov = g_cpu_iq8_nr_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool env_on = []() noexcept {
+        const char* v = std::getenv("STRATA_POLY_CPU_IQ8_NR");
+        return parse_cpu_nvfp4_avx512_env(v);
+    }();
+    return env_on;
+}
+
+void cpu_iq8_nr_override(int mode) noexcept {
+    g_cpu_iq8_nr_override.store(mode, std::memory_order_relaxed);
+}
+
 bool cpu_iq8_supported(int type) noexcept {
 #ifdef STRATA_POLY_HAVE_CPU_IQ8
     if (!Q::isa_ok(Q::Isa::Avx2)) return false;
@@ -451,6 +466,21 @@ void cpu_iq8_dot_rows(int type, int n, int m, float* out, const uint8_t* w_row, 
 #else
     (void) type; (void) n; (void) m; (void) out; (void) w_row; (void) act_rows;
 #endif
+}
+
+void cpu_iq8_dot_nr_rows(int type, int n, int nr, int m, float* out, int out_stride, const uint8_t* w_base,
+                         std::size_t row_bytes, const void* const* act_rows) noexcept {
+    if (nr <= 0 || m <= 0 || n <= 0 || (n % 256) != 0 || out_stride < m || !out || !w_base || !act_rows) return;
+#if defined(STRATA_POLY_HAVE_CPU_IQ8) && defined(STRATA_POLY_HAVE_CPU_IQ8_AVX512VNNI)
+    if (cpu_iq8_enabled() && cpu_iq8_nr_enabled() && (type == 21 || type == 18) && cpu_iq8_has_avx512vnni()) {
+        detail::cpu_iq8_dot_nr_rows_avx512vnni(type, n, nr, m, out, out_stride, w_base, row_bytes, act_rows);
+        return;
+    }
+#endif
+    for (int q = 0; q < nr; ++q) {
+        cpu_iq8_dot_rows(type, n, m, out + static_cast<size_t>(q) * out_stride,
+                         w_base + static_cast<size_t>(q) * row_bytes, act_rows);
+    }
 }
 
 void build_act_sparse_mask_q8_k(const void* q8_k_row, int n, ActSparseMask& out) noexcept {
@@ -1223,6 +1253,10 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
     const bool nvfp4_gu = nvfp4_on && (gu_type == 40) && (n_embd > 0) && ((n_embd % 64) == 0);
     const bool nvfp4_u = nvfp4_on && (u_type == 40) && (n_embd > 0) && ((n_embd % 64) == 0);
     const bool nvfp4_down = nvfp4_on && (d_type == 40) && (n_ff > 0) && ((n_ff % 64) == 0);
+    const bool iq8_nr_on = cpu_iq8_enabled() && cpu_iq8_nr_enabled() && cpu_iq8_has_avx512vnni();
+    const bool iq8_nr_gu = iq8_nr_on && (gu_type == 21 || gu_type == 18) && (n_embd > 0) && ((n_embd % 256) == 0);
+    const bool iq8_nr_u = iq8_nr_on && (u_type == 21 || u_type == 18) && (n_embd > 0) && ((n_embd % 256) == 0);
+    const bool iq8_nr_down = iq8_nr_on && (d_type == 21 || d_type == 18) && (n_ff > 0) && ((n_ff % 256) == 0);
     const int first = meanwhile ? 1 : 0;   // task 0, so it is taken at once
     workers.run(first + n_run * gu_tasks, [&](int t) {
         if (t < first) return (*meanwhile)();
@@ -1305,6 +1339,9 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                         if (nvfp4_gu) {
                             cpu_nvfp4_avx512_rows(n_embd, span, m, &gs_tile[0][0], kUses,
                                                   e.gate + (size_t) rb * gu_row, gu_row, as);
+                        } else if (iq8_nr_gu && m >= cpu_iq8_min_m(gu_type, tg.dots != nullptr)) {
+                            cpu_iq8_dot_nr_rows(gu_type, n_embd, span, m, &gs_tile[0][0], kUses,
+                                                e.gate + (size_t) rb * gu_row, gu_row, as);
                         } else {
                             for (int q = 0; q < span;) {
                                 const int nr = q + 4 <= span ? 4 : 1;
@@ -1318,6 +1355,9 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                     if (nvfp4_u) {
                         cpu_nvfp4_avx512_rows(n_embd, span, m, &us_tile[0][0], kUses, e.up + (size_t) rb * u_row,
                                               u_row, aus);
+                    } else if (iq8_nr_u && m >= cpu_iq8_min_m(u_type, tu.dots != nullptr)) {
+                        cpu_iq8_dot_nr_rows(u_type, n_embd, span, m, &us_tile[0][0], kUses,
+                                            e.up + (size_t) rb * u_row, u_row, aus);
                     } else {
                         for (int q = 0; q < span;) {
                             const int nr = q + 4 <= span ? 4 : 1;
@@ -1502,6 +1542,22 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
             const int i0 = runp[u], i1 = runp[u + 1];
             if (nvfp4_down) {
                 nvfp4_down_run(n_ff, n, r0, r1, i0, i1, down_base, d_row, hqp, h_bytes, byp, one.data());
+                continue;
+            }
+            if (iq8_nr_down && i1 - i0 >= cpu_iq8_min_m(d_type, td.dots != nullptr)) {
+                for (int i = i0; i < i1;) {
+                    const int m = std::min(kUses, i1 - i);
+                    const void* a[kUses];
+                    for (int k = 0; k < m; ++k) a[k] = hqp + (size_t) byp[i + k] * h_bytes;
+                    float o[kRowsPerDownTask][kUses];
+                    cpu_iq8_dot_nr_rows(d_type, n_ff, span, m, &o[0][0], kUses,
+                                        down_base + (size_t) r0 * d_row, d_row, a);
+                    for (int q = 0; q < span; ++q) {
+                        float* dst = one.data() + (size_t) q * n;
+                        for (int k = 0; k < m; ++k) dst[(size_t) byp[i + k]] = o[q][k];
+                    }
+                    i += m;
+                }
                 continue;
             }
             for (int r = r0; r < r1;) {
