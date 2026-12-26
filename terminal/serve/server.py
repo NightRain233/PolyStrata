@@ -603,6 +603,14 @@ def _shared_prefix_tok_cache_enabled() -> bool:
     return raw.strip().lower() in ("1", "true", "on", "yes")
 
 
+def _shared_prefix_lockfree_hit_enabled() -> bool:
+    """Opt-in STRATA_SHARED_PREFIX_LOCKFREE_HIT toggle (default off; 1/true/on/yes enables)."""
+    raw = os.environ.get("STRATA_SHARED_PREFIX_LOCKFREE_HIT")
+    if raw is None or raw.strip() == "":
+        return False
+    return raw.strip().lower() in ("1", "true", "on", "yes")
+
+
 def _lcp_chars(a: str, b: str) -> int:
     """Longest common character prefix length via doubling 4 KiB slices + bisect.
 
@@ -6014,6 +6022,16 @@ class StrataEngine:
                 return 0
         picked = []
         total = len(lead_prompt)
+        lead_lcp_cache: dict[int, tuple[object, int]] = {}
+
+        def _lead_lcp(prompt) -> int:
+            key = id(prompt)
+            cached = lead_lcp_cache.get(key)
+            if cached is not None and cached[0] is prompt:
+                return cached[1]
+            val = self._lcp_len(lead_prompt, prompt)
+            lead_lcp_cache[key] = (prompt, val)
+            return val
 
         def seen() -> int:
             now = time.monotonic()
@@ -6046,7 +6064,7 @@ class StrataEngine:
                         continue
                     snap.append(prompt)
             for prompt in snap:
-                if self._lcp_len(lead_prompt, prompt) >= COALESCE_SHARED_PREFIX_MIN_LCP:
+                if _lead_lcp(prompt) >= COALESCE_SHARED_PREFIX_MIN_LCP:
                     return True
             return False
 
@@ -6123,6 +6141,11 @@ class StrataEngine:
             total_cap = want_followers
             new_picked = 0
             pick_turn_cache = {}
+            pick_ref_slots: dict[int, tuple[object, int, int]] = {}
+            if shared_sp and len(lead_prompt) >= COALESCE_SHARED_PREFIX_MIN_LCP:
+                pick_turn_cache[self._TURN_CACHE_REF_KEY] = (
+                    lead_prompt, len(lead_prompt), pick_ref_slots, lead_lcp_cache
+                )
             pick_fn = self.pick_slot
             pass_turn_cache = getattr(pick_fn, "__func__", None) is StrataEngine.pick_slot
             if not pass_turn_cache:
@@ -6160,7 +6183,7 @@ class StrataEngine:
                 if retry_slot is None and new_picked >= decode_room:
                     continue
                 lcp = (
-                    self._lcp_len(lead_prompt, prompt)
+                    _lead_lcp(prompt)
                     if (shared_sp and len(lead_prompt) >= COALESCE_SHARED_PREFIX_MIN_LCP
                         and len(prompt) >= COALESCE_SHARED_PREFIX_MIN_LCP)
                     else 0
@@ -6250,6 +6273,7 @@ class StrataEngine:
                         self.slot_cv.notify_all()
                     self.slot_held[slot] = []
                     pick_turn_cache.pop(slot, None)
+                    pick_ref_slots.pop(slot, None)
                     active_prompts = self.__dict__.get("slot_active_prompt")
                     if active_prompts is not None and slot < len(active_prompts):
                         active_prompts[slot] = []
@@ -6492,15 +6516,21 @@ class StrataEngine:
         return StrataEngine._lcp_len_seq(a, b, n)
 
     @classmethod
-    def _lcp_len_seq(cls, a, b, lim: int) -> int:
+    def _lcp_len_seq(cls, a, b, lim: int, start: int = 0) -> int:
         """Exact LCP of two token sequences up to `lim` without converting beyond the divergence point."""
         lim = min(lim, len(a), len(b))
-        if lim <= 0 or a[0] != b[0]:
-            return 0
+        if start < 0:
+            start = 0
+        if start >= lim:
+            return lim
+        if a[start] != b[start]:
+            return start
         if isinstance(a, array.array) and isinstance(b, array.array) and a.typecode == b.typecode == "i":
-            return cls._lcp_len(memoryview(a)[:lim], memoryview(b)[:lim])
+            if start == 0:
+                return cls._lcp_len(memoryview(a)[:lim], memoryview(b)[:lim])
+            return start + cls._lcp_len(memoryview(a)[start:lim], memoryview(b)[start:lim])
         same_seq = type(a) is type(b) and isinstance(a, (list, tuple))
-        lo = 0
+        lo = start
         step = 256
         while lo < lim:
             hi = min(lim, lo + step)
@@ -8356,12 +8386,43 @@ class StrataEngine:
     BRANCH_BOUNDARY_MIN = 8192   # the engine's message-boundary checkpoint (STRATA_CACHE_MESSAGE_BOUNDARY) starts at this many tokens
     TURN_ID = 248045        # <|im_start|>: the engine's default --turn-token (its turn checkpoint sits at the last one)
 
+    _TURN_CACHE_REF_KEY = "__strata_ref_lcp__"
+
     def _slot_agree(self, b: int, prompt: list[int], agreed: dict) -> int:
         """How many leading tokens slot b's held stream and the prompt share; `agreed` keeps the answers
         of one decision."""
         if b not in agreed:
             agreed[b] = self._lcp_len(self.slot_held[b], prompt)
         return agreed[b]
+
+    def _slot_agree_cached(self, b: int, prompt: list[int], agreed: dict, _turn_cache: dict | None) -> int:
+        """Exact `_slot_agree` accelerated by a single-`_coalesce()` reference LCP table when present."""
+        if b in agreed:
+            return agreed[b]
+        if _turn_cache is not None:
+            ref_state = _turn_cache.get(self._TURN_CACHE_REF_KEY)
+            if ref_state is not None:
+                ref_prompt, ref_len, ref_slots, ref_prompts = ref_state
+                p_rec = ref_prompts.get(id(prompt))
+                if p_rec is not None and p_rec[0] is prompt and len(ref_prompt) == ref_len:
+                    d = p_rec[1]
+                    h = self.slot_held[b]
+                    s_rec = ref_slots.get(b)
+                    if s_rec is not None and s_rec[0] is h and s_rec[1] == len(h):
+                        a = s_rec[2]
+                    else:
+                        a = self._lcp_len(ref_prompt, h)
+                        ref_slots[b] = (h, len(h), a)
+                    if d != a:
+                        val = a if a < d else d
+                        agreed[b] = val
+                        return val
+                    if a > 0:
+                        lim = min(len(h), len(prompt))
+                        val = a if (a >= lim or h[a] != prompt[a]) else self._lcp_len_seq(h, prompt, lim, start=a)
+                        agreed[b] = val
+                        return val
+        return self._slot_agree(b, prompt, agreed)
 
     def _slot_prefix(self, b: int, prompt: list[int], agreed: dict, _turn_cache: dict | None = None) -> int:
         """What of `prompt` slot b's cache serves (the caller holds slot_cv): the slot's whole held stream (the prompt
@@ -8397,7 +8458,7 @@ class StrataEngine:
                 _turn_cache[b] = (h, len(h), last, None)
         if last < 0:
             return 0
-        lo = self._slot_agree(b, prompt, agreed)
+        lo = self._slot_agree_cached(b, prompt, agreed, _turn_cache)
         if 0 < last < len(prompt) and last <= lo:
             return last
         # a branch: the same history with the last question replaced agrees with the held stream only up to an
@@ -8424,7 +8485,8 @@ class StrataEngine:
         i = found_branch
         # a boundary every other held conversation shares as well (the system prompt and tools of one client) says
         # nothing about whose it is: the old order (an empty slot, then the least recent one) keeps all chats
-        if not any(self._slot_agree(c, prompt, agreed) < i for c in range(self.batch) if c != b and self.slot_held[c]):
+        if not any(self._slot_agree_cached(c, prompt, agreed, _turn_cache) < i
+                   for c in range(self.batch) if c != b and self.slot_held[c]):
             return 0
         return i
 
@@ -15332,7 +15394,12 @@ class Service:
                         cache.move_to_end(key)
                     self._shared_prefix_tok_hits += 1
                 if self.prompts is not None:
-                    self.prompts.last_reused = len(prompt)
+                    prompts_lock = getattr(self.prompts, "lock", None)
+                    if prompts_lock is not None:
+                        with prompts_lock:
+                            self.prompts.last_reused = len(prompt)
+                    else:
+                        self.prompts.last_reused = len(prompt)
                 return list(entry.ids), (len(prompt), len(entry.text), entry.cum_bytes is not None)
             lcp = _lcp_chars(entry.text, prompt)
             safe_lcp = _plain_spans_agree_until(entry.plain, plain_t, lcp)
@@ -15420,7 +15487,12 @@ class Service:
                     cache.move_to_end(best_key)
                 self._shared_prefix_tok_hits += 1
             if self.prompts is not None:
-                self.prompts.last_reused = cand
+                prompts_lock = getattr(self.prompts, "lock", None)
+                if prompts_lock is not None:
+                    with prompts_lock:
+                        self.prompts.last_reused = cand
+                else:
+                    self.prompts.last_reused = cand
             return cached_ids[:k_start] + tail_ids, (cand, len(cached_str), cum_bytes is not None)
 
         if cum_bytes is not None:
@@ -15517,30 +15589,54 @@ class Service:
                 return got
         return None, None
 
+    def _has_indexed_sp_candidate(self, cache, scope, head_hash: int) -> bool:
+        with self._prompt_cache_lock:
+            return any(
+                getattr(e, "scope", None) == scope
+                and getattr(e, "head_hash", None) == head_hash
+                and getattr(e, "offset_checked", False)
+                for e in cache.values()
+            )
+
     def _try_shared_prefix_encode_serialized(
         self, prompt: str, plain, head_hash: int | None = None, cancel=None
     ) -> tuple[list[int] | None, tuple[int, int, bool] | None]:
         """Serialize shared-prefix incremental encodes to avoid Python GIL convoying under concurrent bursts.
 
         Short-circuits lock-free when the shared-prefix cache is empty or `prompt` is shorter than the cache minimum.
+        When STRATA_SHARED_PREFIX_LOCKFREE_HIT=1, concurrent hits bypass `_sp_encode_lock` once a matching cached
+        entry has `offset_checked=True` (relying on `entry.index_lock`, `_prompt_cache_lock`, and
+        `self.prompts.lock`). Un-indexed first hits serialize on `_sp_encode_lock`.
         Never held across single-flight waits or cold-miss full tokenization.
         """
         cache = getattr(self, "_shared_prefix_tok_cache", None)
         if cache is None or not cache or len(prompt) < _PREFIX_TOK_CACHE_MIN_CHARS:
             return None, None
+        if cancel is not None and cancel.is_set():
+            raise ClientGone()
         sp_lock = getattr(self, "_sp_encode_lock", None)
         if sp_lock is None:
             return self._try_shared_prefix_encode(prompt, plain, head_hash=head_hash)
-        if cancel is not None:
-            if cancel.is_set():
-                raise ClientGone()
+        lockfree_hit = _shared_prefix_lockfree_hit_enabled()
+        if lockfree_hit:
+            scope = self._prompt_cache_scope()
+            hh = hash(prompt[:_PREFIX_TOK_CACHE_MIN_CHARS]) if head_hash is None else head_hash
+            if self._has_indexed_sp_candidate(cache, scope, hh):
+                if cancel is not None and cancel.is_set():
+                    raise ClientGone()
+                return self._try_shared_prefix_encode(prompt, plain, head_hash=hh)
+        if cancel is not None or lockfree_hit:
             while not sp_lock.acquire(timeout=0.05):
-                if cancel.is_set():
+                if cancel is not None and cancel.is_set():
                     raise ClientGone()
+                if lockfree_hit and self._has_indexed_sp_candidate(cache, scope, hh):
+                    if cancel is not None and cancel.is_set():
+                        raise ClientGone()
+                    return self._try_shared_prefix_encode(prompt, plain, head_hash=hh)
             try:
-                if cancel.is_set():
+                if cancel is not None and cancel.is_set():
                     raise ClientGone()
-                return self._try_shared_prefix_encode(prompt, plain, head_hash=head_hash)
+                return self._try_shared_prefix_encode(prompt, plain, head_hash=(hh if lockfree_hit else head_hash))
             finally:
                 sp_lock.release()
         with sp_lock:

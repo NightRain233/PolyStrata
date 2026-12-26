@@ -427,6 +427,263 @@ class SharedPrefixEncodeSerializationTests(unittest.TestCase):
             self.assertIsNotNone(meta)
             self.assertEqual(double._shared_prefix_tok_hits, 1)
 
+    def test_lockfree_hit_explicit_zero_preserves_serialization(self):
+        tok = _make_mini_bpe_tokenizer()
+        svc = _make_service(tok)
+        shared = "".join(
+            f"row_{i:04d}: the metric status on node_{i % 31} is ok value={(i * 17) % 997}\n"
+            for i in range(250)
+        )
+        n_threads = 32
+        active_inside = 0
+        max_inside = 0
+        in_lock = threading.Lock()
+        orig_try = svc._try_shared_prefix_encode
+
+        def spy_try(prompt, plain, head_hash=None):
+            nonlocal active_inside, max_inside
+            with in_lock:
+                active_inside += 1
+                if active_inside > max_inside:
+                    max_inside = active_inside
+            try:
+                return orig_try(prompt, plain, head_hash=head_hash)
+            finally:
+                with in_lock:
+                    active_inside -= 1
+
+        with mock.patch.dict(os.environ, {
+            "STRATA_SHARED_PREFIX_TOK_CACHE": "1",
+            "STRATA_SHARED_PREFIX_LOCKFREE_HIT": "0",
+        }):
+            svc.encode_prompt([{"role": "user", "content": shared + "PRIME"}], None, {})
+            # Build byte index on the primed entry so only the flag keeps serialization active.
+            prime_entry = next(iter(svc._shared_prefix_tok_cache.values()))
+            svc.encode_prompt([{"role": "user", "content": shared + "INDEX"}], None, {})
+            self.assertTrue(prime_entry.offset_checked)
+            barrier = threading.Barrier(n_threads)
+            errors: list[Exception] = []
+
+            def worker(idx: int):
+                try:
+                    barrier.wait(timeout=5.0)
+                    svc.encode_prompt([{"role": "user", "content": shared + f"w_{idx:02d}"}], None, {})
+                except Exception as exc:
+                    errors.append(exc)
+
+            with mock.patch.object(svc, "_try_shared_prefix_encode", side_effect=spy_try):
+                threads = [threading.Thread(target=worker, args=(i,)) for i in range(n_threads)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(timeout=30.0)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(max_inside, 1)
+
+    def test_lockfree_hit_enabled_32_threads_concurrent_bit_exact_and_safe(self):
+        for use_prompts in (True, False):
+            with self.subTest(use_prompts=use_prompts):
+                tok = _make_mini_bpe_tokenizer()
+                svc = _make_service(tok)
+                ref = _make_service(tok)
+                ref.prompts = None
+                if not use_prompts:
+                    svc.prompts = None
+
+                shared = "".join(
+                    f"row_{i:04d}: the metric status on node_{i % 31} is ok value={(i * 17) % 997}\n"
+                    for i in range(400)
+                )
+                n_threads = 32
+                suffixes = [f"lf_worker_{i:02d}: summarize shard {i * 13} metric={i * 7}\n" for i in range(n_threads)]
+
+                with mock.patch.dict(os.environ, {"STRATA_SHARED_PREFIX_TOK_CACHE": "0"}):
+                    expected = [
+                        ref.encode_prompt([{"role": "user", "content": shared + s}], None, {}, store=False)
+                        for s in suffixes
+                    ]
+
+                active_inside = 0
+                max_inside = 0
+                saw_concurrent = threading.Event()
+                in_lock = threading.Lock()
+                orig_try = svc._try_shared_prefix_encode
+
+                def spy_try(prompt, plain, head_hash=None):
+                    nonlocal active_inside, max_inside
+                    with in_lock:
+                        active_inside += 1
+                        if active_inside > max_inside:
+                            max_inside = active_inside
+                        if active_inside >= 2:
+                            saw_concurrent.set()
+                    if not saw_concurrent.is_set():
+                        saw_concurrent.wait(timeout=0.1)
+                    try:
+                        return orig_try(prompt, plain, head_hash=head_hash)
+                    finally:
+                        with in_lock:
+                            active_inside -= 1
+
+                with mock.patch.dict(os.environ, {
+                    "STRATA_SHARED_PREFIX_TOK_CACHE": "1",
+                    "STRATA_SHARED_PREFIX_LOCKFREE_HIT": "1",
+                }):
+                    svc.encode_prompt([{"role": "user", "content": shared + "PRIME"}], None, {})
+                    prime_entry = next(iter(svc._shared_prefix_tok_cache.values()))
+                    svc.encode_prompt([{"role": "user", "content": shared + "INDEX"}], None, {})
+                    self.assertTrue(prime_entry.offset_checked)
+
+                    barrier = threading.Barrier(n_threads)
+                    results: dict[int, list[int]] = {}
+                    errors: list[tuple[int, str]] = []
+
+                    def worker(idx: int):
+                        try:
+                            barrier.wait(timeout=5.0)
+                            results[idx] = svc.encode_prompt(
+                                [{"role": "user", "content": shared + suffixes[idx]}], None, {}
+                            )
+                        except Exception as exc:
+                            errors.append((idx, repr(exc)))
+
+                    with mock.patch.object(svc, "_try_shared_prefix_encode", side_effect=spy_try):
+                        threads = [threading.Thread(target=worker, args=(i,)) for i in range(n_threads)]
+                        for t in threads:
+                            t.start()
+                        for t in threads:
+                            t.join(timeout=30.0)
+
+                    # Pre-cancelled call must raise ClientGone promptly without touching _sp_encode_lock.
+                    pre_cancel = threading.Event()
+                    pre_cancel.set()
+                    prompt_c = svc.render_prompt([{"role": "user", "content": shared + "CANCEL"}], None, {})
+                    with svc._sp_encode_lock:
+                        with self.assertRaises(ClientGone):
+                            svc._try_shared_prefix_encode_serialized(prompt_c, (), cancel=pre_cancel)
+                    self.assertTrue(svc._sp_encode_lock.acquire(blocking=False))
+                    svc._sp_encode_lock.release()
+
+                    # Bare Service.__new__ double without _sp_encode_lock also works with flag=1.
+                    double = Service.__new__(Service)
+                    double.tok = tok
+                    double.prompts = None
+                    double._prompt_cache_lock = svc._prompt_cache_lock
+                    double._shared_prefix_tok_cache = svc._shared_prefix_tok_cache
+                    double._shared_prefix_tok_hits = 0
+                    double._shared_prefix_tok_gen = svc._shared_prefix_tok_gen
+                    double._prompt_cache_scope = svc._prompt_cache_scope
+                    got_d, meta_d = double._try_shared_prefix_encode_serialized(prompt_c, ())
+                    self.assertIsNotNone(meta_d)
+                    self.assertEqual(got_d, tok.encode(prompt_c, parse_special=True))
+
+                self.assertEqual(errors, [])
+                self.assertEqual(len(results), n_threads)
+                for i in range(n_threads):
+                    self.assertEqual(results[i], expected[i], f"thread {i} token mismatch")
+                self.assertGreater(max_inside, 1, "expected concurrent execution when LOCKFREE_HIT=1 on indexed entry")
+                self.assertGreaterEqual(svc._shared_prefix_tok_hits, n_threads)
+                if use_prompts:
+                    self.assertGreater(svc.prompts.last_reused, 0)
+
+    def test_lockfree_hit_unindexed_first_hit_serializes_and_wakes_on_index_ready(self):
+        tok = _make_mini_bpe_tokenizer()
+        svc = _make_service(tok)
+        shared = "".join(f"row_{i:04d}: metric status ok value={i * 11}\n" for i in range(250))
+
+        with mock.patch.dict(os.environ, {
+            "STRATA_SHARED_PREFIX_TOK_CACHE": "1",
+            "STRATA_SHARED_PREFIX_LOCKFREE_HIT": "1",
+        }):
+            svc.encode_prompt([{"role": "user", "content": shared + "PRIME"}], None, {})
+            entries = list(svc._shared_prefix_tok_cache.values())
+            self.assertEqual(len(entries), 1)
+            entry = entries[0]
+            self.assertFalse(entry.offset_checked)
+
+            # Part 1: Waiter starts while _sp_encode_lock is held and entry is un-indexed;
+            # once offset_checked flips True mid-wait, waiter proceeds without waiting for lock release.
+            prompt_w = svc.render_prompt([{"role": "user", "content": shared + "waiter"}], None, {})
+            want_w = tok.encode(prompt_w, parse_special=True)
+            waiter_res: list[list[int] | None] = []
+            waiter_err: list[Exception] = []
+
+            with svc._sp_encode_lock:
+                def run_waiter():
+                    try:
+                        ids, _ = svc._try_shared_prefix_encode_serialized(prompt_w, ())
+                        waiter_res.append(ids)
+                    except Exception as exc:
+                        waiter_err.append(exc)
+
+                tw = threading.Thread(target=run_waiter)
+                tw.start()
+                time.sleep(0.02)
+                self.assertTrue(tw.is_alive(), "un-indexed waiter must serialize on _sp_encode_lock")
+                server._ensure_entry_byte_index(tok, entry)
+                tw.join(timeout=1.0)
+                self.assertFalse(tw.is_alive(), "waiter must proceed promptly once offset_checked flips True")
+
+            self.assertEqual(waiter_err, [])
+            self.assertEqual(waiter_res, [want_w])
+            self.assertTrue(svc._sp_encode_lock.acquire(blocking=False))
+            svc._sp_encode_lock.release()
+
+            # Part 2: Reset offset_checked=False on a fresh entry and fire 16 concurrent threads;
+            # byte-index build (tok.token_bytes scan) must execute only ONCE for that entry.
+            svc._shared_prefix_tok_cache.clear()
+            svc._shared_prefix_tok_bytes = 0
+            svc.encode_prompt([{"role": "user", "content": shared + "PRIME2"}], None, {})
+            entry2 = next(iter(svc._shared_prefix_tok_cache.values()))
+            self.assertFalse(entry2.offset_checked)
+
+            orig_tb = tok.token_bytes
+            build_calls = 0
+            build_lock = threading.Lock()
+            orig_ensure = server._ensure_entry_byte_index
+
+            def spy_ensure(t, ent):
+                nonlocal build_calls
+                if ent is entry2 and not ent.offset_checked:
+                    with build_lock:
+                        build_calls += 1
+                return orig_ensure(t, ent)
+
+            # Spy inside index_lock by counting token_bytes calls while entry2.offset_checked is False
+            # (decode() overlap checks run only after offset_checked flips True).
+            tb_calls = 0
+
+            def spy_tb(i):
+                nonlocal tb_calls
+                if not entry2.offset_checked:
+                    with build_lock:
+                        tb_calls += 1
+                return orig_tb(i)
+
+            barrier = threading.Barrier(16)
+            errs: list[Exception] = []
+
+            def worker(idx: int):
+                try:
+                    barrier.wait(timeout=5.0)
+                    svc.encode_prompt([{"role": "user", "content": shared + f"init_{idx:02d}"}], None, {})
+                except Exception as exc:
+                    errs.append(exc)
+
+            with mock.patch.object(server, "_ensure_entry_byte_index", side_effect=spy_ensure), \
+                 mock.patch.object(tok, "token_bytes", side_effect=spy_tb):
+                threads = [threading.Thread(target=worker, args=(i,)) for i in range(16)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(timeout=30.0)
+
+            self.assertEqual(errs, [])
+            self.assertTrue(entry2.offset_checked)
+            self.assertEqual(build_calls, 1, f"expected 1 index build, saw {build_calls}")
+            self.assertEqual(tb_calls, len(entry2.ids), "token_bytes index scan must execute exactly once")
+
 
 class PickSlotAndSlotPrefixTests(unittest.TestCase):
     def test_exact_continuation_and_equal_length_and_no_turn_id(self):
@@ -830,6 +1087,201 @@ class PickSlotAndSlotPrefixTests(unittest.TestCase):
 
         self.assertEqual(sent, [1, 2])
         self.assertEqual(mock_pick.call_count, 2, "1-arg MagicMock side_effect must be invoked exactly once per follower")
+
+    def test_coalesce_26_identical_16k_followers_slashes_lcp_calls_and_preserves_order(self):
+        T = StrataEngine.TURN_ID
+        batch = 64
+        pfx_len = 16384
+        shared_pfx = [100 + (i % 500) for i in range(pfx_len)]
+        shared_pfx[9000] = T  # shared system/history boundary >= BRANCH_BOUNDARY_MIN
+        lead_prompt = shared_pfx + [2000 + i for i in range(25)]
+
+        e = _bare_engine(batch=batch, slot_groups=1, branch_min=8192, turn_id=T)
+        e.slot_cv = threading.Condition()
+        e.slot_claims = set()
+        e.slot_live = [None] * batch
+        e.slot_active_prompt = [[] for _ in range(batch)]
+        e.active_decode_slots = set()
+        e.slot_co_ok = set()
+        e.slot_co_ok_ts = {}
+        e.arrivals = []
+        e.wait_lens = []
+        e.gen = 1
+        e.info = {"batch_slots": batch, "co_read": 1, "radix_prefix": 1}
+        e.slot_busy[0] = True
+        e.active_decode_slots.add(0)
+
+        # 19 idle held slots sharing the 16K prefix with a later TURN_ID in the suffix (matches Wave 5 shape:
+        # every held slot enters _slot_agree + branch check and returns 0 because boundary 9000 is shared).
+        for b in range(1, 20):
+            e.slot_held[b] = shared_pfx + [3000 + b, 3100 + b, T, 3200 + b, 3300 + b]
+        # Slots 20..63 are empty.
+
+        n_followers = 26
+        now = time.monotonic()
+        followers = []
+        for i in range(n_followers):
+            p = shared_pfx + [4000 + i] + [5000 + j for j in range(24)]
+            rq = threading.Event()
+            followers.append([len(p), now, True, p, rq])
+        e.wait_lens = followers
+
+        # Compute reference slot picks on a clone of the initial slot state.
+        ref_e = _bare_engine(batch=batch, slot_groups=1, branch_min=8192, turn_id=T)
+        ref_e.slot_busy = list(e.slot_busy)
+        ref_e.slot_held = [list(h) for h in e.slot_held]
+        expected_slots = []
+        for entry in followers:
+            s = _ref_pick_slot(ref_e, entry[3])
+            expected_slots.append(s)
+            ref_e.slot_busy[s] = True
+            ref_e.slot_held[s] = []
+
+        sent: list[int] = []
+        e._send_bco = lambda slot, prompt, payload_bytes=None: sent.append(slot)
+
+        with mock.patch.dict(os.environ, {"STRATA_COALESCE_SHARED_PREFIX": "1"}), \
+             mock.patch.object(e, "_lcp_len", wraps=e._lcp_len) as spy_lcp, \
+             mock.patch.object(server, "COALESCE_WAIT_MS", 0), \
+             mock.patch.object(server, "COALESCE_MIN_REQS", 100), \
+             mock.patch.object(server, "COALESCE_TOKENS", 1 << 20), \
+             mock.patch.object(server, "COALESCE_DECODE_CAP", 0):
+            picked_n = e._coalesce(threading.Event(), lead_prompt, skip_wait=True)
+
+        self.assertEqual(picked_n, n_followers)
+        self.assertEqual(sent, expected_slots)
+        # 26 unique follower LCPs + 19 unique held-slot LCPs = 45 (<= 2 * 26 = 52, vs 520 before).
+        self.assertLessEqual(spy_lcp.call_count, 2 * n_followers,
+                             f"expected <= {2 * n_followers} _lcp_len calls, got {spy_lcp.call_count}")
+        self.assertEqual(spy_lcp.call_count, n_followers + 19)
+
+    def test_coalesce_memos_lead_lcp_across_has_shared_waiter_and_picked(self):
+        e = _bare_engine(batch=4, slot_groups=1)
+        e.slot_cv = threading.Condition()
+        e.slot_claims = set()
+        e.slot_live = [None] * 4
+        e.active_decode_slots = set()
+        e.slot_co_ok = set()
+        e.slot_co_ok_ts = {}
+        e.arrivals = []
+        e.gen = 1
+        e.info = {"batch_slots": 4, "co_read": 1, "radix_prefix": 1}
+        e.slot_busy[0] = True
+        sent = []
+        e._send_bco = lambda slot, prompt, payload_bytes=None: sent.append(slot)
+
+        shared = [7] * 1200
+        lead_prompt = shared + [1] * 16
+        f_prompt = shared + [2] * 16
+        now = time.monotonic()
+        e.wait_lens = [[len(f_prompt), now, True, f_prompt, threading.Event()]]
+
+        with mock.patch.dict(os.environ, {"STRATA_COALESCE_SHARED_PREFIX": "1"}), \
+             mock.patch.object(e, "_lcp_len", wraps=e._lcp_len) as spy_lcp, \
+             mock.patch.object(server, "COALESCE_WAIT_MS", 0), \
+             mock.patch.object(server, "COALESCE_MIN_REQS", 100), \
+             mock.patch.object(server, "COALESCE_TOKENS", 1 << 20), \
+             mock.patch.object(server, "COALESCE_DECODE_CAP", 0):
+            picked_n = e._coalesce(threading.Event(), lead_prompt, skip_wait=True)
+
+        self.assertEqual(picked_n, 1)
+        self.assertEqual(sent, [1])
+        self.assertEqual(spy_lcp.call_count, 1)
+
+    def test_slot_agree_cached_exact_parity_and_ref_slot_cleanup(self):
+        import array as _array
+
+        T = 248045
+        e = _bare_engine(batch=5, branch_min=16, turn_id=T)
+        # _lcp_len_seq start-offset edge cases (list and int32 array).
+        a_list = [1, 2, 3, 4, 5, 6, 7]
+        b_list = [1, 2, 3, 4, 9, 6, 7]
+        self.assertEqual(StrataEngine._lcp_len_seq(a_list, b_list, 7, start=-3), 4)
+        self.assertEqual(StrataEngine._lcp_len_seq(a_list, b_list, 7, start=2), 4)
+        self.assertEqual(StrataEngine._lcp_len_seq(a_list, b_list, 7, start=4), 4)
+        self.assertEqual(StrataEngine._lcp_len_seq(a_list, b_list, 5, start=7), 5)
+        self.assertEqual(StrataEngine._lcp_len_seq(a_list, a_list, 7, start=3), 7)
+        a_arr = _array.array("i", a_list)
+        b_arr = _array.array("i", b_list)
+        self.assertEqual(StrataEngine._lcp_len_seq(a_arr, b_arr, 7, start=2), 4)
+        self.assertEqual(StrataEngine._lcp_len_seq(a_arr, a_arr, 7, start=3), 7)
+
+        ref_prompt = list(range(100)) + [T] + [900] * 10
+        h0 = list(range(100)) + [T] + [800] * 30 + [T, 801]         # a == 101; diverges from ref at 101
+        h1 = list(range(80)) + [700] * 20                           # a == 80 (< d cases)
+        h2 = list(range(100)) + [T] + [900] * 5 + [750] * 20        # a == 106 (> d cases)
+        h3 = [555] * 40                                              # a == 0
+        e.slot_held = [h0, h1, h2, h3, []]
+
+        prompts = [
+            list(range(100)) + [T] + [800] * 20 + [600] * 5,  # d == a == 101, shares 20 extra tokens with h0!
+            list(range(100)) + [T] + [777] * 10,              # d == a == 101, h0[101] != p[101]
+            list(range(90)) + [666] * 20,                     # d == 90 (d > a for h1, d < a for h0/h2)
+            list(range(100)) + [T] + [900] * 10 + [611] * 5,  # d == 111 (> a for all)
+            [555] * 30 + [622] * 5,                           # d == 0, a == 0 for h3 (fallback to _slot_agree)
+        ]
+        ref_slots: dict = {}
+        ref_prompts = {id(p): (p, StrataEngine._lcp_len(ref_prompt, p)) for p in prompts}
+        turn_cache = {
+            StrataEngine._TURN_CACHE_REF_KEY: (ref_prompt, len(ref_prompt), ref_slots, ref_prompts),
+        }
+        for p in prompts:
+            for b in range(len(e.slot_held)):
+                got = e._slot_prefix(b, p, {}, _turn_cache=turn_cache)
+                want = _ref_slot_prefix(e, b, p)
+                self.assertEqual(got, want, (b, p[:5], p[-5:]))
+                if e.slot_held[b]:
+                    agreed_got = e._slot_agree_cached(b, p, {}, turn_cache)
+                    agreed_want = StrataEngine._lcp_len(e.slot_held[b], p)
+                    self.assertEqual(agreed_got, agreed_want, (b, p[:5], p[-5:]))
+
+        # Verify _coalesce clears both pick_turn_cache[slot] and pick_ref_slots[slot] when claiming a slot.
+        e2 = _bare_engine(batch=4, slot_groups=1, branch_min=16, turn_id=T)
+        e2.slot_cv = threading.Condition()
+        e2.slot_claims = set()
+        e2.slot_live = [None] * 4
+        e2.slot_active_prompt = [[] for _ in range(4)]
+        e2.active_decode_slots = set()
+        e2.slot_co_ok = set()
+        e2.slot_co_ok_ts = {}
+        e2.arrivals = []
+        e2.gen = 1
+        e2.info = {"batch_slots": 4, "co_read": 1, "radix_prefix": 1}
+        e2.slot_busy[0] = True
+        pfx = [10 + (i % 97) for i in range(1100)]
+        e2.slot_held[1] = pfx + [T, 200, 201]
+        e2.slot_held[2] = pfx + [T, 300, 301]
+        e2._send_bco = lambda slot, prompt, payload_bytes=None: None
+        seen_turn_caches = []
+        orig_pick = e2.pick_slot
+
+        def spy_pick(prompt, _turn_cache=None):
+            seen_turn_caches.append(_turn_cache)
+            return orig_pick(prompt, _turn_cache=_turn_cache)
+
+        now = time.monotonic()
+        lead = pfx + [T, 400, 401]
+        f1 = pfx + [T, 200, 999]
+        f2 = pfx + [T, 500, 501]
+        e2.arrivals.extend([now, now, now])
+        e2.wait_lens = [
+            [len(f1), now, True, f1, threading.Event()],
+            [len(f2), now, True, f2, threading.Event()],
+        ]
+        with mock.patch.dict(os.environ, {"STRATA_COALESCE_SHARED_PREFIX": "1"}), \
+             mock.patch.object(e2, "pick_slot", side_effect=spy_pick), \
+             mock.patch.object(server, "COALESCE_WAIT_MS", 0), \
+             mock.patch.object(server, "COALESCE_MIN_REQS", 2), \
+             mock.patch.object(server, "COALESCE_TOKENS", 1 << 20), \
+             mock.patch.object(server, "COALESCE_DECODE_CAP", 0):
+            e2._coalesce(threading.Event(), lead, skip_wait=True)
+
+        tc = seen_turn_caches[0]
+        ref_slots_used = tc[StrataEngine._TURN_CACHE_REF_KEY][2]
+        self.assertNotIn(1, tc)
+        self.assertNotIn(1, ref_slots_used)
+        self.assertNotIn(2, tc)
+        self.assertNotIn(2, ref_slots_used)
 
 
 if __name__ == "__main__":
