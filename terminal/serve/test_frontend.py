@@ -349,3 +349,264 @@ class EmptyConversation(unittest.TestCase):
         with self.assertRaises(ValueError):
             require_messages(openai_to_messages({})[0])
         require_messages(openai_to_messages({"messages": [{"role": "user", "content": "hi"}]})[0])
+
+
+class MarkUnmarkFastPathAndChunkCache(unittest.TestCase):
+    """Verify bit-exact parity, boundary handling, bounded LRU eviction, and thread safety."""
+
+    @staticmethod
+    def _ref_bundle(tags):
+        ordered = sorted(tags, key=len, reverse=True)
+        tag_re = re.compile("|".join(map(re.escape, ordered))) if ordered else re.compile(r"(?!)")
+        own = {t: v for t, v in tags.items() if t not in F.TOOL_LITERAL_TAGS}
+        own_ord = sorted(own, key=len, reverse=True)
+        own_re = re.compile("|".join(map(re.escape, own_ord))) if own_ord else re.compile(r"(?!)")
+        marks = F.THINK_MARKS if tags is F.LITERAL_TAGS else {v: k for k, v in tags.items()}
+
+        def pat(items):
+            seq = list(items)
+            if not seq:
+                return r"(?!)"
+            if all(len(c) == 1 for c in seq):
+                return "[" + "".join(re.escape(c) for c in seq) + "]"
+            return "|".join(map(re.escape, seq))
+
+        esc_re = re.compile(pat((F.PUA_ESCAPE, *marks)))
+        mark_pat = pat(marks)
+        unmark_re = re.compile(re.escape(F.PUA_ESCAPE) + r"(?s:.)|" + mark_pat) if marks else \
+            re.compile(re.escape(F.PUA_ESCAPE) + r"(?s:.)")
+        return tag_re, own, own_re, marks, unmark_re, esc_re
+
+    def _ref_mark_and_unmark(self, messages, tools, tags, keep_tool_wrap=True):
+        tag_re, own, own_re, marks, unmark_re, esc_re = self._ref_bundle(tags)
+
+        def esc(text):
+            return text if (not text or esc_re.search(text) is None) else esc_re.sub(lambda m: F.PUA_ESCAPE + m.group(0), text)
+
+        def mk(text, tmap, tre):
+            if not text:
+                return text
+            text = esc(text)
+            if tre.search(text) is None:
+                return text
+            for k, v in tmap.items():
+                if k in text:
+                    text = text.replace(k, v)
+            return text
+
+        def mk_deep(v, tmap, tre):
+            if isinstance(v, str):
+                return mk(v, tmap, tre)
+            if isinstance(v, dict):
+                return {k: mk_deep(x, tmap, tre) for k, x in v.items()}
+            if isinstance(v, list):
+                return [mk_deep(x, tmap, tre) for x in v]
+            return v
+
+        def has_t(v):
+            if isinstance(v, str):
+                return tag_re.search(v) is not None or esc_re.search(v) is not None
+            if isinstance(v, dict):
+                return any(has_t(x) for x in v.values())
+            if isinstance(v, list):
+                return any(has_t(x) for x in v)
+            return False
+
+        def unmk(prompt):
+            out, spans, pos, n = [], [], 0, 0
+            for m in unmark_re.finditer(prompt):
+                out.append(prompt[pos:m.start()])
+                n += m.start() - pos
+                tok = m.group(0)
+                if tok.startswith(F.PUA_ESCAPE):
+                    lit = tok[len(F.PUA_ESCAPE):]
+                    out.append(lit)
+                    n += len(lit)
+                else:
+                    tag = marks[tok]
+                    out.append(tag)
+                    spans.append((n, n + len(tag)))
+                    n += len(tag)
+                pos = m.end()
+            out.append(prompt[pos:])
+            return "".join(out), spans
+
+        if not has_t(messages) and not has_t(tools):
+            return messages, tools, False, None, None
+        out = []
+        for m in messages:
+            m = dict(m)
+            content = m.get("content")
+            is_asst = m.get("role") == "assistant"
+            mine, mine_re = (own, own_re) if is_asst else (tags, tag_re)
+            for k, v in m.items():
+                if k != "role":
+                    m[k] = mk_deep(v, mine, mine_re)
+            if keep_tool_wrap and m.get("role") == "user" and isinstance(content, str):
+                body = content.strip()
+                o, c = "<tool_response>", "</tool_response>"
+                if len(body) >= len(o) + len(c) and body.startswith(o) and body.endswith(c):
+                    i, j = content.index(o) + len(o), content.rindex(c)
+                    m["content"] = mk(content[:i - len(o)], tags, tag_re) + o + mk(content[i:j], tags, tag_re) + c + mk(content[j + len(c):], tags, tag_re)
+            if is_asst and isinstance(content, str) and content.lstrip().startswith("<think>") and "</think>" in content:
+                i, j = content.index("<think>") + len("<think>"), content.index("</think>")
+                m["content"] = esc(content[:i]) + mk(content[i:j], mine, mine_re) + "</think>" + mk(content[j + len("</think>"):], mine, mine_re)
+            out.append(m)
+        mt = mk_deep(tools, tags, tag_re)
+        joined = "\n".join(x["content"] for x in out if isinstance(x.get("content"), str))
+        up, sp = unmk(joined)
+        return out, mt, True, up, sp
+
+    def setUp(self):
+        global re, F
+        import re as _re
+        from serve import frontend as _F
+        re, F = _re, _F
+        self.controls = [
+            "<|endoftext|>", "<|im_start|>", "<|im_end|>", "<|vision_start|>",
+            "<|vision_end|>", "<|image_pad|>", "<|video_pad|>", "<|fim_prefix|>",
+            "<|fim_middle|>", "<|fim_suffix|>", "<|repo_name|>", "<|file_sep|>",
+        ]
+        self.tags = F.literal_tags(self.controls)
+
+    def _assert_parity(self, messages, tools=None, tags=None, keep_tool_wrap=True):
+        if tags is None:
+            tags = self.tags
+        rm, rt, rc, ru, rs = self._ref_mark_and_unmark(messages, tools, tags, keep_tool_wrap=keep_tool_wrap)
+        gm, gt, gc = F.mark_think_literals(messages, tools, tags, keep_tool_wrap=keep_tool_wrap)
+        self.assertEqual(gc, rc)
+        self.assertEqual(gm, rm)
+        self.assertEqual(gt, rt)
+        if gc:
+            joined = "\n".join(x["content"] for x in gm if isinstance(x.get("content"), str))
+            gu, gs = F.unmark_think_literals(joined, tags)
+            self.assertEqual(gu, ru)
+            self.assertEqual(gs, rs)
+
+    def test_clean_and_tagged_parity_across_encodings(self):
+        esc = F.PUA_ESCAPE
+        m_think = F.LITERAL_TAGS["<think>"]
+        m_tool_end = F.LITERAL_TAGS["</tool_call>"]
+        base_ascii = ("x < y && a > b; def f(z): return z + 1\n" * 600)[:20000]
+        base_cjk = ("你好世界，测试文本 <not_a_tag>\n" * 2000)[:20000]
+        base_emoji = ("😀🚀 " + base_ascii)[:20000]
+        cases = [
+            "",
+            "plain short",
+            esc,
+            esc + "\n" + esc + esc + m_think,
+            "a" * 300,
+            "你" * 300,
+            "😀" * 300,
+            base_ascii,
+            base_cjk,
+            base_emoji,
+            base_ascii + "<think>ok</think>" + "<tool_call>x</tool_call><tool_response>y</tool_response>",
+            base_cjk + "<|im_start|>system\n<|im_end|>" + esc + m_think,
+            base_emoji + f"raw {m_think} and {esc}{m_think} and {esc}",
+            "<tool_response>inner <think>a</think></tool_call></tool_response>",
+            "<think>reasoning with </tool_call> and " + m_tool_end + "</think>answer </tool_call> <think>q</think>",
+        ]
+        for role in ("user", "assistant", "system", "tool"):
+            for text in cases:
+                with self.subTest(role=role, text_len=len(text), head=text[:24]):
+                    self._assert_parity([{"role": role, "content": text}])
+
+    def test_chunk_boundaries_and_740kb_shared_prefix(self):
+        esc = F.PUA_ESCAPE
+        m_think = F.LITERAL_TAGS["<think>"]
+        cs = F._CHUNK_SIZE
+        # Place tags, odd/even PUA_ESCAPE runs, and trailing PUA_ESCAPE right across 65536-char boundaries.
+        prefix_clean = ("alpha beta gamma delta x < y;\n" * 25000)[:730000]
+        # Clean 740 KB prefix + unique 120 B tails (no tags, and tag in tail)
+        for i in range(2):
+            tail = f" unique tail #{i} " + ("q" * 100)
+            self._assert_parity([{"role": "user", "content": prefix_clean + tail}])
+            self._assert_parity([{"role": "user", "content": prefix_clean + tail + "<think>t</think>"}])
+        # Tag straddling cs boundary + odd/even PUA_ESCAPE runs straddling 2*cs, 3*cs, 4*cs
+        buf = list("a" * (cs * 4 + 200))
+        buf[cs - 3:cs + 4] = list("<think>")                     # tag crosses 1*cs
+        buf[cs + 1:cs + 1] = []
+        buf[2 * cs - 1] = esc                                     # odd run (1) crosses 2*cs
+        buf[2 * cs] = m_think
+        buf[3 * cs - 2:3 * cs] = [esc, esc]                       # even run (2) ends right at 3*cs
+        buf[3 * cs] = m_think
+        buf[4 * cs - 3:4 * cs] = [esc, esc, esc]                  # odd run (3) crosses 4*cs
+        buf[4 * cs] = m_think
+        buf[-1] = esc                                             # trailing PUA_ESCAPE at EOF
+        s = "".join(buf)
+        self._assert_parity([{"role": "user", "content": s}])
+        # Also test direct unmark across chunks with exact span offsets (and verify second call hits cache)
+        marked, _, chg = F.mark_think_literals([{"role": "user", "content": s}], None, self.tags)
+        self.assertTrue(chg)
+        u1, sp1 = F.unmark_think_literals(marked[0]["content"], self.tags)
+        u2, sp2 = F.unmark_think_literals(marked[0]["content"], self.tags)
+        self.assertEqual((u1, sp1), (u2, sp2))
+        for a, b in sp1:
+            self.assertIn(u1[a:b], self.tags)
+        # 740 KB prefix WITH embedded <think> + unique 120 B tails (hits chunk cache across requests)
+        prefix_tagged = (
+            prefix_clean[:cs - 2] + "</think>" + prefix_clean[cs + 6:2 * cs]
+            + esc + m_think + prefix_clean[2 * cs + 2:3 * cs]
+            + "<tool_call>x</tool_call>" + prefix_clean[3 * cs + 24:]
+        )
+        for i in range(4):
+            tail = f" req={i} <think>tail</think> " + ("z" * 90)
+            self._assert_parity([{"role": "user", "content": prefix_tagged + tail}])
+
+    def test_custom_tags_fallbacks_and_bundle_isolation(self):
+        # 1) BMP/ASCII marks (esc_all_ucs4 == False) + regex metacharacters forming contiguous ASCII range (',', '-', '.')
+        bmp_tags = {"<x>": ",", "<y>": "-", "<z>": "."}
+        self._assert_parity([{"role": "user", "content": "a <x> , - . <y> b <z> " + ("q" * 20000)}], tags=bmp_tags)
+        # 2) Multi-char marks (esc_all_len1 == False)
+        multi_tags = {"<a>": "\U000F0E01\U000F0E02", "<b>": "\U000F0E03\U000F0E04"}
+        self._assert_parity([{"role": "user", "content": "hi <a> \U000F0E01\U000F0E02 <b> " + ("q" * 1000)}], tags=multi_tags)
+        # 3) Overlapping / substring keys (sub_exact == False)
+        overlap_tags = {"aab": "\U000F0E01", "aa": "\U000F0E02", "ab": "\U000F0E03", "bc": "\U000F0E04"}
+        self._assert_parity([{"role": "user", "content": "aaab aabc " + ("x" * 20000) + " aaab"}], tags=overlap_tags)
+        # 4) Empty tags dict
+        self._assert_parity([{"role": "user", "content": "hello <think> " + F.PUA_ESCAPE + "x" + F.PUA_ESCAPE}], tags={})
+        # 5) Mark equal to PUA_ESCAPE (at EOF and followed by char)
+        pua_mark_tags = {"<p>": F.PUA_ESCAPE}
+        self._assert_parity([{"role": "user", "content": "<p> end <p>"}], tags=pua_mark_tags)
+        self._assert_parity([{"role": "user", "content": ("a" * 20000) + "<p>"}], tags=pua_mark_tags)
+        # 6) Direct helper calls with custom compiled regexes
+        custom_re = re.compile("<think>")
+        custom_esc = re.compile(re.escape(F.PUA_ESCAPE))
+        self.assertTrue(F._has_tag("a <think> b", F.LITERAL_TAGS, custom_re, custom_esc))
+        # custom_re triggers replacement, then all keys in F.LITERAL_TAGS are replaced (same as original _mark).
+        self.assertEqual(F._mark("a <think> </think> b", F.LITERAL_TAGS, custom_re, custom_esc),
+                         "a " + F.LITERAL_TAGS["<think>"] + " " + F.LITERAL_TAGS["</think>"] + " b")
+        self.assertEqual(F._escape_pua("x" + F.PUA_ESCAPE + "y", custom_esc), "x" + F.PUA_ESCAPE + F.PUA_ESCAPE + "y")
+        # 7) Cache isolation between LITERAL_TAGS and extended tags containing extra control token
+        msg = "a" * 20000 + "<|im_start|>hi"
+        m1, _, c1 = F.mark_think_literals([{"role": "user", "content": msg}], None, F.LITERAL_TAGS)
+        m2, _, c2 = F.mark_think_literals([{"role": "user", "content": msg}], None, self.tags)
+        self.assertFalse(c1)
+        self.assertTrue(c2)
+        self.assertEqual(m1[0]["content"], msg)
+        self.assertNotEqual(m2[0]["content"], msg)
+
+    def test_concurrent_burst_thread_safe_and_bounded(self):
+        import concurrent.futures
+        prefix = (("line <think>ok</think> " + F.PUA_ESCAPE + F.LITERAL_TAGS["</tool_call>"] + "\n") * 7000)[:256000]
+        expected_cache = {}
+        for i in range(32):
+            text = prefix + f" tail-{i} <tool_call>call{i}</tool_call>"
+            rm, _, rc, ru, rs = self._ref_mark_and_unmark([{"role": "user", "content": text}], None, self.tags)
+            expected_cache[i] = (rm, rc, ru, rs, text)
+
+        def worker(i):
+            rm, rc, ru, rs, text = expected_cache[i]
+            gm, _, gc = F.mark_think_literals([{"role": "user", "content": text}], None, self.tags)
+            gu, gs = F.unmark_think_literals(gm[0]["content"], self.tags)
+            return gc == rc and gm == rm and gu == ru and gs == rs
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=32) as ex:
+            results = list(ex.map(worker, range(32)))
+        self.assertTrue(all(results))
+        with F._CHUNK_CACHE_LOCK:
+            self.assertLessEqual(len(F._CHUNK_CACHE), F._CHUNK_CACHE_MAX_ENTRIES)
+            self.assertLessEqual(F._CHUNK_CACHE_BYTES, F._CHUNK_CACHE_MAX_BYTES)
+            self.assertEqual(F._CHUNK_CACHE_BYTES, sum(v[2] for v in F._CHUNK_CACHE.values()))
+
