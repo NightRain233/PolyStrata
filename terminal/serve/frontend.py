@@ -481,7 +481,7 @@ _CHUNK_SIZE = 65536
 _CHUNK_CACHE_MAX_ENTRIES = 128
 _CHUNK_CACHE_MAX_BYTES = 16 * 1024 * 1024
 _CHUNK_CACHE_LOCK = threading.Lock()
-_CHUNK_CACHE: OrderedDict[tuple[int, int, str], tuple[str, tuple[tuple[int, int], ...], int]] = OrderedDict()
+_CHUNK_CACHE: OrderedDict[tuple[int, int, str], tuple[str | None, tuple[tuple[int, int], ...], int]] = OrderedDict()
 _CHUNK_CACHE_BYTES = 0
 
 
@@ -524,7 +524,7 @@ def _can_sub_exact(tags: dict[str, str]) -> bool:
         return False
     key_chars = set("".join(keys))
     for mark in tags.values():
-        if any(c in key_chars for c in mark):
+        if not mark or any(c in key_chars for c in mark):
             return False
     for i, a in enumerate(keys):
         la = len(a)
@@ -555,6 +555,12 @@ def _str_bytes(text: str) -> int:
     return len(text) * (4 if _str_may_have_ucs4(text) else 2)
 
 
+def _retained_str_bytes(text: str) -> int:
+    if _IS_CPYTHON and type(text) is str:
+        return sys.getsizeof(text)
+    return _str_bytes(text)
+
+
 def _chunk_cache_get_many(keys: list[tuple[int, int, str]]) -> list:
     with _CHUNK_CACHE_LOCK:
         out = []
@@ -574,27 +580,30 @@ def _chunk_cache_put_many(items: list[tuple[tuple[int, int, str], str, tuple[tup
     max_item = _CHUNK_CACHE_MAX_BYTES // 4
     for k, out_chunk, spans in items:
         chunk = k[2]
-        eb = _str_bytes(chunk) + (0 if out_chunk is chunk else _str_bytes(out_chunk)) + len(spans) * 16 + 256
+        same = out_chunk is chunk
+        eb = (_retained_str_bytes(chunk) + (0 if same else _retained_str_bytes(out_chunk))
+              + len(spans) * 128 + 64 + 256)
         if eb <= max_item:
-            prepared.append((k, out_chunk, spans, eb))
+            prepared.append((k, None if same else out_chunk, spans, eb))
     if not prepared:
         return
     with _CHUNK_CACHE_LOCK:
-        for k, out_chunk, spans, eb in prepared:
+        for k, stored_out, spans, eb in prepared:
             old = _CHUNK_CACHE.pop(k, None)
             if old is not None:
                 _CHUNK_CACHE_BYTES -= old[2]
-            _CHUNK_CACHE[k] = (out_chunk, spans, eb)
+            _CHUNK_CACHE[k] = (stored_out, spans, eb)
             _CHUNK_CACHE_BYTES += eb
-        while len(_CHUNK_CACHE) > _CHUNK_CACHE_MAX_ENTRIES or _CHUNK_CACHE_BYTES > _CHUNK_CACHE_MAX_BYTES:
-            _, old = _CHUNK_CACHE.popitem(last=False)
-            _CHUNK_CACHE_BYTES -= old[2]
+            while len(_CHUNK_CACHE) > _CHUNK_CACHE_MAX_ENTRIES or _CHUNK_CACHE_BYTES > _CHUNK_CACHE_MAX_BYTES:
+                _, old = _CHUNK_CACHE.popitem(last=False)
+                _CHUNK_CACHE_BYTES -= old[2]
 
 
 def _tag_bundle(tags: dict[str, str]):
     key = id(tags)
+    tags_len = len(tags)
     ent = _TAG_CACHE.get(key)
-    if ent is not None and ent[0] is tags and len(ent[0]) == len(tags):
+    if ent is not None and ent[0] is tags and ent[16] == tags_len:
         return ent
     tag_re = _compile_tag_re(tags)
     own = {t: v for t, v in tags.items() if t not in TOOL_LITERAL_TAGS}
@@ -613,16 +622,16 @@ def _tag_bundle(tags: dict[str, str]):
     own_max_tag_len = max((len(k) for k in own), default=0)
     with _BUNDLE_SEQ_LOCK:
         ent = _TAG_CACHE.get(key)
-        if ent is not None and ent[0] is tags and len(ent[0]) == len(tags):
+        if ent is not None and ent[0] is tags and ent[16] == tags_len:
             return ent
         bundle_id = next(_BUNDLE_SEQ)
         own_bundle_id = next(_BUNDLE_SEQ)
         # Keep indices 0..6 unchanged: (tags, tag_re, own, own_re, marks, unmark_re, esc_re).
         # Extra metadata: (esc_needles, esc_all_len1, esc_all_ucs4, bundle_id, sub_exact, max_tag_len,
-        #                  own_bundle_id, own_sub_exact, own_max_tag_len).
+        #                  own_bundle_id, own_sub_exact, own_max_tag_len, tags_len).
         ent = (tags, tag_re, own, own_re, marks, unmark_re, esc_re,
                esc_needles, esc_all_len1, esc_all_ucs4, bundle_id, sub_exact, max_tag_len,
-               own_bundle_id, own_sub_exact, own_max_tag_len)
+               own_bundle_id, own_sub_exact, own_max_tag_len, tags_len)
         if len(_TAG_CACHE) > 32:
             _TAG_CACHE.clear()
         _TAG_CACHE[key] = ent
@@ -653,7 +662,7 @@ def _escape_pua_cached(text: str, bundle_id: int, esc_re: re.Pattern) -> str:
     for k, h in zip(keys, hits):
         chunk = k[2]
         if h is not None:
-            out_chunk = h[0]
+            out_chunk = chunk if h[0] is None else h[0]
         else:
             out_chunk = chunk if esc_re.search(chunk) is None else esc_re.sub(_esc_sub_char, chunk)
             misses.append((k, out_chunk, ()))
@@ -722,7 +731,7 @@ def _mark_body_cached(text: str, tags: dict[str, str], tag_re: re.Pattern,
     for k, h in zip(keys, hits):
         chunk = k[2]
         if h is not None:
-            out_chunk = h[0]
+            out_chunk = chunk if h[0] is None else h[0]
         else:
             out_chunk = chunk if tag_re.search(chunk) is None else tag_re.sub(lambda m: tags[m.group(0)], chunk)
             misses.append((k, out_chunk, ()))
@@ -993,7 +1002,8 @@ def _unmark_cached(prompt: str, bundle_id: int, marks: dict[str, str],
     for k, h in zip(keys, hits):
         chunk = k[2]
         if h is not None:
-            out_chunk, local_spans = h[0], h[1]
+            out_chunk = chunk if h[0] is None else h[0]
+            local_spans = h[1]
         else:
             out_chunk, raw_spans = _unmark_single_char(chunk, marks, esc_re)
             local_spans = tuple(raw_spans)
