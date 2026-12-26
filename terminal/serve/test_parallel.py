@@ -3387,6 +3387,283 @@ class SharedPrefixTokCacheTests(unittest.TestCase):
             svc.encode_prompt([{"role": "user", "content": other_body}], None, {})
             self.assertLessEqual(svc._shared_prefix_tok_bytes, server._PREFIX_TOK_CACHE_MAX_BYTES)
 
+    def test_sibling_burst_caps_per_head_and_preserves_other_rooms(self):
+        tok = _make_mini_bpe_tokenizer()
+        svc = self._make_service(tok)
+        doc_a = "room_a_header:\n" + "".join(
+            f"room_a_row_{i:04d}: the metric status ok value={i * 3}\n" for i in range(250)
+        )
+        doc_b = "room_b_header:\n" + "".join(
+            f"room_b_row_{i:04d}: the metric status ok value={i * 7}\n" for i in range(250)
+        )
+        with mock.patch.dict(os.environ, {"STRATA_SHARED_PREFIX_TOK_CACHE": "1"}):
+            msgs_a = [{"role": "user", "content": doc_a + "Room A task 000\n"}]
+            ids_a = svc.encode_prompt(msgs_a, None, {})
+            self.assertEqual(ids_a, tok.encode(svc.render_prompt(msgs_a, None, {}), parse_special=True))
+            self.assertEqual(len(svc._shared_prefix_tok_cache), 1)
+            room_a_key, room_a_entry = next(iter(svc._shared_prefix_tok_cache.items()))
+
+            room_b_prompt0 = svc.render_prompt(
+                [{"role": "user", "content": doc_b + "Task #00: summarize shard 00 status.\n"}], None, {}
+            )
+            room_b_head = hash(room_b_prompt0[:server._PREFIX_TOK_CACHE_MIN_CHARS])
+            self.assertNotEqual(room_a_entry.head_hash, room_b_head)
+
+            prompt_lens = set()
+            gen_after_second = None
+            for i in range(16):
+                msgs_b = [{"role": "user", "content": doc_b + f"Task #{i:02d}: summarize shard {i:02d} status.\n"}]
+                rendered = svc.render_prompt(msgs_b, None, {})
+                prompt_lens.add(len(rendered))
+                want = tok.encode(rendered, parse_special=True)
+                got = svc.encode_prompt(msgs_b, None, {})
+                self.assertEqual(got, want, f"sibling {i} ids mismatch")
+                # Mutating a returned list must never corrupt any cached entry.ids.
+                got.append(999999)
+                if i == 1:
+                    gen_after_second = svc._shared_prefix_tok_gen
+
+            self.assertEqual(len(prompt_lens), 1)
+            room_b_entries = [e for e in svc._shared_prefix_tok_cache.values() if e.head_hash == room_b_head]
+            self.assertEqual(len(room_b_entries), server._PREFIX_TOK_CACHE_MAX_SIBLINGS_PER_HEAD)
+            self.assertIn(room_a_key, svc._shared_prefix_tok_cache)
+            self.assertEqual(svc._shared_prefix_tok_gen, gen_after_second)
+            self.assertEqual(svc._shared_prefix_tok_hits, 15)
+            self.assertFalse(any(999999 in e.ids for e in svc._shared_prefix_tok_cache.values()))
+            for e in svc._shared_prefix_tok_cache.values():
+                self.assertEqual(e.ids, tok.encode(e.text, parse_special=True))
+
+            # After warmup+indexing, each subsequent sibling calls _lcp_chars at most once in the candidate scan
+            # (instead of scanning every cached entry for this head).
+            with mock.patch.object(svc, "prompts", None), \
+                 mock.patch.object(server, "_lcp_chars", wraps=server._lcp_chars) as lcp_spy:
+                for i in range(16, 20):
+                    lcp_spy.reset_mock()
+                    msgs_b = [{"role": "user", "content": doc_b + f"Task #{i:02d}: summarize shard {i:02d} status.\n"}]
+                    want = tok.encode(svc.render_prompt(msgs_b, None, {}), parse_special=True)
+                    got = svc.encode_prompt(msgs_b, None, {})
+                    self.assertEqual(got, want)
+                    self.assertLessEqual(
+                        lcp_spy.call_count, 1,
+                        f"expected <=1 _lcp_chars call after indexing, got {lcp_spy.call_count}",
+                    )
+
+    def test_growing_multiturn_past_grow_cap_advances_anchor(self):
+        tok = _make_mini_bpe_tokenizer()
+        svc = self._make_service(tok)
+        doc_c = "room_c_header:\n" + "".join(
+            f"room_c_row_{i:04d}: the metric status ok value={i * 11}\n" for i in range(400)
+        )
+        m0 = [{"role": "user", "content": doc_c + "Turn 0 seed.\n"}]
+        m1 = [{"role": "user", "content": doc_c + "Turn 1 sibling.\n"}]
+        extra_turn = "".join(
+            f"turn2_detail_{i:03d}: additional conversation context status ok\n" for i in range(60)
+        )
+        self.assertGreater(len(extra_turn), server._PREFIX_TOK_CACHE_SIBLING_GROW_CHARS)
+        m2 = [{"role": "user", "content": doc_c + "Turn 0 seed.\n" + extra_turn}]
+        m3 = [{"role": "user", "content": doc_c + "Turn 0 seed.\n" + extra_turn + "Turn 3 follow-up.\n"}]
+
+        with mock.patch.dict(os.environ, {"STRATA_SHARED_PREFIX_TOK_CACHE": "1"}):
+            svc.encode_prompt(m0, None, {})
+            svc.encode_prompt(m1, None, {})
+            p0 = svc.render_prompt(m0, None, {})
+            head_c = hash(p0[:server._PREFIX_TOK_CACHE_MIN_CHARS])
+            same_head = [e for e in svc._shared_prefix_tok_cache.values() if e.head_hash == head_c]
+            self.assertEqual(len(same_head), server._PREFIX_TOK_CACHE_MAX_SIBLINGS_PER_HEAD)
+            self.assertTrue(any(e.cum_bytes is not None for e in same_head))
+
+            p2 = svc.render_prompt(m2, None, {})
+            ids2 = svc.encode_prompt(m2, None, {})
+            self.assertEqual(ids2, tok.encode(p2, parse_special=True))
+            self.assertTrue(
+                any(e.text == p2 and e.ids == ids2 for e in svc._shared_prefix_tok_cache.values()),
+                "grown multi-turn prompt past _PREFIX_TOK_CACHE_SIBLING_GROW_CHARS must be inserted",
+            )
+
+            # Subsequent turn continues from the newly advanced anchor.
+            p3 = svc.render_prompt(m3, None, {})
+            ids3 = svc.encode_prompt(m3, None, {})
+            self.assertEqual(ids3, tok.encode(p3, parse_special=True))
+            self.assertGreater(svc.prompts.last_reused, len(doc_c) + server._PREFIX_TOK_CACHE_SIBLING_GROW_CHARS)
+
+    def test_divergent_growing_branch_same_head_advances_anchor_past_good_tail(self):
+        tok = _make_mini_bpe_tokenizer()
+        svc = self._make_service(tok)
+        shared_prefix = "shared_base:\n" + "".join(
+            f"base_row_{i:04d}: the metric status ok value={i * 7}\n" for i in range(480)
+        )
+        room_a_body = "".join(
+            f"room_a_turn_{i:04d}: alpha branch reasoning details ok\n" for i in range(200)
+        )
+        room_b_body = "".join(
+            f"room_b_turn_{i:04d}: beta divergent branch context ok\n" for i in range(100)
+        )
+        self.assertGreater(len(room_b_body), server._PREFIX_TOK_CACHE_GOOD_TAIL_CHARS)
+        self.assertLess(len(room_b_body), len(room_a_body))
+
+        m_a0 = [{"role": "user", "content": shared_prefix + room_a_body + "Room A turn 0.\n"}]
+        m_a1 = [{"role": "user", "content": shared_prefix + room_a_body + "Room A turn 1.\n"}]
+        m_b0 = [{"role": "user", "content": shared_prefix + "Room B turn 0.\n"}]
+        m_b1 = [{"role": "user", "content": shared_prefix + "Room B turn 0.\n" + room_b_body}]
+        m_b2 = [{"role": "user", "content": shared_prefix + "Room B turn 0.\n" + room_b_body + "Room B turn 2.\n"}]
+
+        p_a0 = svc.render_prompt(m_a0, None, {})
+        p_b0 = svc.render_prompt(m_b0, None, {})
+        p_b1 = svc.render_prompt(m_b1, None, {})
+        p_b2 = svc.render_prompt(m_b2, None, {})
+        head_hash = hash(p_a0[:server._PREFIX_TOK_CACHE_MIN_CHARS])
+        self.assertEqual(head_hash, hash(p_b0[:server._PREFIX_TOK_CACHE_MIN_CHARS]))
+        self.assertLess(len(p_b1), len(p_a0))
+
+        with mock.patch.dict(os.environ, {"STRATA_SHARED_PREFIX_TOK_CACHE": "1"}):
+            # Room A populates and indexes the shared head up to same_head_count == 2 with a longer base_len.
+            ids_a0 = svc.encode_prompt(m_a0, None, {})
+            ids_a1 = svc.encode_prompt(m_a1, None, {})
+            self.assertEqual(ids_a0, tok.encode(p_a0, parse_special=True))
+            self.assertEqual(ids_a1, tok.encode(svc.render_prompt(m_a1, None, {}), parse_special=True))
+            same_head = [e for e in svc._shared_prefix_tok_cache.values() if e.head_hash == head_hash]
+            self.assertEqual(len(same_head), server._PREFIX_TOK_CACHE_MAX_SIBLINGS_PER_HEAD)
+            self.assertTrue(any(e.cum_bytes is not None for e in same_head))
+
+            # Room B starts from the same head_hash with a short turn, then grows past _PREFIX_TOK_CACHE_GOOD_TAIL_CHARS
+            # while remaining shorter than Room A's base_len and still keeping reused_chars * 4 >= prompt_len * 3.
+            ids_b0 = svc.encode_prompt(m_b0, None, {})
+            self.assertEqual(ids_b0, tok.encode(p_b0, parse_special=True))
+
+            ids_b1 = svc.encode_prompt(m_b1, None, {})
+            self.assertEqual(ids_b1, tok.encode(p_b1, parse_special=True))
+            self.assertGreaterEqual(svc.prompts.last_reused * 4, len(p_b1) * 3)
+            self.assertGreater(len(p_b1) - svc.prompts.last_reused, server._PREFIX_TOK_CACHE_GOOD_TAIL_CHARS)
+            self.assertTrue(
+                any(e.text == p_b1 and e.ids == ids_b1 for e in svc._shared_prefix_tok_cache.values()),
+                "divergent branch with unreused tail > _PREFIX_TOK_CACHE_GOOD_TAIL_CHARS must be cached",
+            )
+
+            # Room B's next turn reuses its newly cached branch anchor instead of staying stuck at len(shared_prefix).
+            ids_b2 = svc.encode_prompt(m_b2, None, {})
+            self.assertEqual(ids_b2, tok.encode(p_b2, parse_special=True))
+            self.assertGreater(svc.prompts.last_reused, len(shared_prefix) + server._PREFIX_TOK_CACHE_GOOD_TAIL_CHARS)
+
+    def test_exact_match_hit_preserved_after_indexed_near_prefix_and_tail64_guard(self):
+        tok = _make_mini_bpe_tokenizer()
+        svc = self._make_service(tok)
+        shared = "".join(f"row_{i:04d}: the metric status ok value={i * 13}\n" for i in range(250))
+        common_tail = "COMMON_TAIL_" + ("0123456789abcdef" * 4) + "_END\n"
+        diff_tail = "DIFF_TAIL___" + ("fedcba9876543210" * 4) + "_XYZ\n"
+        self.assertEqual(len(common_tail), len(diff_tail))
+        self.assertGreater(len(common_tail), 64)
+
+        m_near = [{"role": "user", "content": shared + "MIDDLE_AAAA_" + common_tail}]
+        m_exact = [{"role": "user", "content": shared + "MIDDLE_BBBB_" + common_tail}]
+        m_same_len_diff_tail = [{"role": "user", "content": shared + "MIDDLE_AAAA_" + diff_tail}]
+        m_same_tail64_diff_mid = [{"role": "user", "content": shared + "MIDDLE_CCCC_" + common_tail}]
+
+        p_near = svc.render_prompt(m_near, None, {})
+        p_exact = svc.render_prompt(m_exact, None, {})
+        p_diff_tail = svc.render_prompt(m_same_len_diff_tail, None, {})
+        p_diff_mid = svc.render_prompt(m_same_tail64_diff_mid, None, {})
+
+        self.assertEqual({len(p_near), len(p_exact), len(p_diff_tail), len(p_diff_mid)}, {len(p_near)})
+        self.assertEqual(p_near[-64:], p_exact[-64:])
+        self.assertEqual(p_near[-64:], p_diff_mid[-64:])
+        self.assertNotEqual(p_near[-64:], p_diff_tail[-64:])
+
+        want_near = tok.encode(p_near, parse_special=True)
+        want_exact = tok.encode(p_exact, parse_special=True)
+        want_diff_tail = tok.encode(p_diff_tail, parse_special=True)
+        want_diff_mid = tok.encode(p_diff_mid, parse_special=True)
+        self.assertNotEqual(want_near, want_exact)
+        self.assertNotEqual(want_near, want_diff_mid)
+        self.assertNotEqual(want_exact, want_diff_mid)
+        self.assertNotEqual(want_near, want_diff_tail)
+
+        with mock.patch.dict(os.environ, {"STRATA_SHARED_PREFIX_TOK_CACHE": "1"}):
+            # 1) Insert p_near (base), then p_exact (indexes p_near and inserts p_exact as 2nd sibling).
+            svc.encode_prompt(m_near, None, {})
+            svc.encode_prompt(m_exact, None, {})
+            # 2) Encode p_diff_tail: hits indexed p_near, moves p_near to MRU end, skips insert (same_head == 2).
+            got_diff_tail = svc.encode_prompt(m_same_len_diff_tail, None, {})
+            self.assertEqual(got_diff_tail, want_diff_tail)
+
+            # Confirm candidate scan order (reversed cache): indexed p_near FIRST, exact p_exact LATER.
+            cand_entries = list(reversed(svc._shared_prefix_tok_cache.values()))
+            self.assertEqual(len(cand_entries), 2)
+            self.assertEqual(cand_entries[0].text, p_near)
+            self.assertIsNotNone(cand_entries[0].cum_bytes)
+            self.assertEqual(cand_entries[1].text, p_exact)
+
+            # 3) Exact-match hit on later candidate p_exact must still trigger even after indexed p_near
+            #    satisfies _PREFIX_TOK_CACHE_GOOD_TAIL_CHARS, with zero tok.encode calls.
+            svc._exact_prompt_cache.clear()
+            hits_before = svc._shared_prefix_tok_hits
+            with mock.patch.object(tok, "encode", wraps=tok.encode) as enc_spy:
+                got_exact = svc.encode_prompt(m_exact, None, {})
+                self.assertEqual(enc_spy.call_count, 0, "expected exact-match hit without tail re-encode")
+            self.assertEqual(got_exact, want_exact)
+            self.assertEqual(svc._shared_prefix_tok_hits, hits_before + 1)
+
+            # 4) Re-establish [p_near (indexed), p_exact] order, then verify a same-length prompt sharing
+            #    identical last 64 chars (but differing earlier) NEVER false-positives exact match.
+            svc._exact_prompt_cache.clear()
+            self.assertEqual(svc.encode_prompt(m_same_len_diff_tail, None, {}), want_diff_tail)
+            cand_entries = list(reversed(svc._shared_prefix_tok_cache.values()))
+            self.assertEqual(cand_entries[0].text, p_near)
+            self.assertEqual(cand_entries[1].text, p_exact)
+
+            got_diff_mid = svc.encode_prompt(m_same_tail64_diff_mid, None, {})
+            self.assertEqual(got_diff_mid, want_diff_mid)
+
+    def test_concurrent_32_threads_sibling_burst_race_safety_and_parity(self):
+        tok = _make_mini_bpe_tokenizer()
+        svc = self._make_service(tok)
+        shared = "".join(
+            f"row_{i:04d}: the metric status on node_{i % 29} is ok value={(i * 19) % 997}\n"
+            for i in range(400)
+        )
+        n_threads = 32
+        warmup_suffix = "Worker XX: evaluate shard XX metric=00 status.\n"
+        suffixes = [
+            f"Worker {w:02d}: evaluate shard {w:02d} metric={(w * 17) % 97:02d} status.\n"
+            for w in range(n_threads)
+        ]
+        self.assertEqual({len(warmup_suffix)} | {len(s) for s in suffixes}, {len(warmup_suffix)})
+        expected = [
+            tok.encode(svc.render_prompt([{"role": "user", "content": shared + s}], None, {}), parse_special=True)
+            for s in suffixes
+        ]
+
+        with mock.patch.dict(os.environ, {"STRATA_SHARED_PREFIX_TOK_CACHE": "1"}):
+            svc.encode_prompt([{"role": "user", "content": shared + warmup_suffix}], None, {})
+            self.assertEqual(len(svc._shared_prefix_tok_cache), 1)
+            head_hash = next(iter(svc._shared_prefix_tok_cache.values())).head_hash
+
+            barrier = threading.Barrier(n_threads)
+            results: dict[int, list[int]] = {}
+            errors: list[tuple[int, str]] = []
+
+            def worker(idx: int):
+                try:
+                    barrier.wait(timeout=5.0)
+                    msgs = [{"role": "user", "content": shared + suffixes[idx]}]
+                    results[idx] = svc.encode_prompt(msgs, None, {})
+                except Exception as exc:
+                    errors.append((idx, repr(exc)))
+
+            threads = [threading.Thread(target=worker, args=(i,)) for i in range(n_threads)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=30.0)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), n_threads)
+        for i in range(n_threads):
+            self.assertEqual(results[i], expected[i], f"thread {i} ids mismatch")
+        same_head = sum(1 for e in svc._shared_prefix_tok_cache.values() if e.head_hash == head_hash)
+        self.assertLessEqual(same_head, server._PREFIX_TOK_CACHE_MAX_SIBLINGS_PER_HEAD)
+        self.assertGreaterEqual(svc._shared_prefix_tok_hits, n_threads)
+        self.assertEqual(svc._shared_prefix_tok_bytes, sum(e.text_bytes for e in svc._shared_prefix_tok_cache.values()))
+
     def test_concurrent_4_threads_32k_shared_prefix_lock_safety_and_update_tokenizing(self):
         tok = _make_mini_bpe_tokenizer()
         svc = self._make_service(tok)
