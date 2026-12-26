@@ -20,23 +20,17 @@ namespace {
 
 constexpr const char* kLibName = "poly_gr_a10_b32";
 constexpr int kMinRows = 17;
-constexpr int kMaxRows = 64;
+constexpr int kMaxRows64 = 64;
+constexpr int kMaxRows256 = 256;
 constexpr int kHc = 4;
 constexpr int kHcLr = 256;
 constexpr int kMinEmbd = 512;
 constexpr int kMaxEmbd = 2048;
 
-constexpr size_t kXnHBytes      = size_t(kMaxRows) * size_t(kHc) * size_t(kMaxEmbd) * 2ULL;     // 1.0 MiB
-constexpr size_t kDownPartBytes = 8ULL * size_t(kMaxRows) * size_t(kHcLr + kHc) * 4ULL;         // 520 KiB
-constexpr size_t kOutXhBytes    = size_t(kMaxRows) * size_t(kMaxEmbd) * 2ULL;                   // 256 KiB
-constexpr size_t kDevloLoHBytes = size_t(kMaxRows) * size_t(kHcLr) * sizeof(uint16_t);          // 32 KiB
-constexpr size_t kDevloTileDoneCount = 2ULL * 17ULL;                                            // ceil(64/32) x (16 + inj)
-constexpr size_t kDevloTileDoneStride = 32ULL;                                                  // 128 B cache-line stride
-constexpr size_t kDevloTileDoneBytes =
-    kDevloTileDoneCount * kDevloTileDoneStride * sizeof(uint32_t);                              // 4,352 B
-static_assert(kDevloTileDoneBytes == 4352ULL);
+constexpr size_t kDevloTileDoneStride = 32ULL;  // 128 B cache-line stride
 
 std::atomic<int> g_override_gr_a10_b32{-1};
+std::atomic<int> g_override_gr_a10_b32_r256{-1};
 std::atomic<int> g_override_gr_a10_b32_devlo{-1};
 std::atomic<int> g_devlo_ready_state{-1};  // -1 = uncompiled, 0 = failed, 1 = ready
 std::atomic<uint64_t> g_devlo_dispatch_count{0};
@@ -48,6 +42,13 @@ bool gr_b32_flag_on_impl() noexcept {
     static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_GR_A10_B32");
     if (env >= 0) return env != 0;
     return metal_detail::metal_tier_defaults_now().gr_a10_b32;
+}
+
+bool gr_b32_r256_flag_on_impl() noexcept {
+    const int ov = g_override_gr_a10_b32_r256.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_GR_A10_B32_R256");
+    return env == 1;
 }
 
 bool gr_b32_devlo_flag_on_impl() noexcept {
@@ -132,10 +133,17 @@ struct GrB32UpDevloArgs {
 };
 static_assert(sizeof(GrB32UpDevloArgs) == 64);
 
-// Fixed, non-aliasing, process-lifetime device scratch (~1.76 MiB on Apple10 when enabled;
-// strictly 0 bytes on non-Apple10 or when disabled).
+// Fixed, non-aliasing, process-lifetime device scratch (~1.76 MiB for MaxRows=64, ~7.03 MiB for
+// MaxRows=256 on Apple10 when enabled; strictly 0 bytes on non-Apple10 or when disabled).
+// Separate singletons for 64-row and 256-row prevent mid-execution realloc/free across runtime flag
+// toggles and keep default-OFF (64-row) allocations byte-identical to legacy behavior.
 // Never allocates or frees inside Metal ICB graph capture.
+template <int MaxRows>
 struct GrB32Scratch {
+    static constexpr size_t kXnHBytes      = size_t(MaxRows) * size_t(kHc) * size_t(kMaxEmbd) * 2ULL;
+    static constexpr size_t kDownPartBytes = 8ULL * size_t(MaxRows) * size_t(kHcLr + kHc) * 4ULL;
+    static constexpr size_t kOutXhBytes    = size_t(MaxRows) * size_t(kMaxEmbd) * 2ULL;
+
     std::mutex mu;
     void* xn_h = nullptr;
     float* down_part = nullptr;
@@ -155,10 +163,13 @@ struct GrB32Scratch {
 
     bool ensure(void* stream = nullptr) {
         if (ready.load(std::memory_order_acquire)) return true;
+        if (gpu::stream_capturing(static_cast<gpu::Stream>(stream))) {
+            return false;
+        }
         std::lock_guard<std::mutex> lk(mu);
         if (ready.load(std::memory_order_relaxed)) return true;
         if (failed) return false;
-        if (stream != nullptr && gpu::stream_capturing(static_cast<gpu::Stream>(stream))) {
+        if (gpu::stream_capturing(static_cast<gpu::Stream>(stream))) {
             return false;
         }
         void* p_xn = nullptr;
@@ -184,18 +195,29 @@ struct GrB32Scratch {
     }
 };
 
-GrB32Scratch& gr_b32_scratch() {
-    static GrB32Scratch sc;
+GrB32Scratch<kMaxRows64>& gr_b32_scratch() {
+    static GrB32Scratch<kMaxRows64> sc;
+    return sc;
+}
+
+GrB32Scratch<kMaxRows256>& gr_b32_r256_scratch() {
+    static GrB32Scratch<kMaxRows256> sc;
     return sc;
 }
 
 // Separate process-lifetime scratch for opt-in STRATA_METAL_GR_A10_B32_DEVLO=1 (reuses down_part
-// from GrB32Scratch). Strictly 0 bytes when disabled or on non-Apple10; never allocates or syncs
-// inside Metal ICB graph capture.
+// from the matching GrB32Scratch). Strictly 0 bytes when disabled or on non-Apple10; never allocates
+// or syncs inside Metal ICB graph capture.
 // Contract: like GrB32Scratch, this singleton is single-stream serial only; cross-stream callers must
 // complete event/stream synchronization before invoking metal_gr_a10_b32_read on another stream, or
 // interleaved tile_done / scratch accesses will corrupt subsequent dispatches.
+template <int MaxRows>
 struct GrB32DevloScratch {
+    static constexpr size_t kLoHBytes       = size_t(MaxRows) * size_t(kHcLr) * sizeof(uint16_t);
+    static constexpr size_t kTileDoneCount  = size_t((MaxRows + 31) / 32) * 17ULL;
+    static constexpr size_t kTileDoneBytes  =
+        kTileDoneCount * kDevloTileDoneStride * sizeof(uint32_t);
+
     std::mutex mu;
     void* lo_h = nullptr;
     uint32_t* tile_done = nullptr;
@@ -217,20 +239,20 @@ struct GrB32DevloScratch {
 
     bool ensure(void* stream = nullptr) {
         if (ready.load(std::memory_order_acquire)) return true;
-        if (stream != nullptr && gpu::stream_capturing(static_cast<gpu::Stream>(stream))) {
+        if (gpu::stream_capturing(static_cast<gpu::Stream>(stream))) {
             return false;
         }
         std::lock_guard<std::mutex> lk(mu);
         if (ready.load(std::memory_order_relaxed)) return true;
         if (failed) return false;
-        if (stream != nullptr && gpu::stream_capturing(static_cast<gpu::Stream>(stream))) {
+        if (gpu::stream_capturing(static_cast<gpu::Stream>(stream))) {
             return false;
         }
         void* p_lo = nullptr;
         void* p_td = nullptr;
         const bool alloc_ok =
-            (gpu::malloc_device_raw(&p_lo, kDevloLoHBytes) == gpu::kSuccess && p_lo != nullptr) &&
-            (gpu::malloc_device_raw(&p_td, kDevloTileDoneBytes) == gpu::kSuccess && p_td != nullptr);
+            (gpu::malloc_device_raw(&p_lo, kLoHBytes) == gpu::kSuccess && p_lo != nullptr) &&
+            (gpu::malloc_device_raw(&p_td, kTileDoneBytes) == gpu::kSuccess && p_td != nullptr);
         if (!alloc_ok) {
             if (p_lo) gpu::free_device(p_lo);
             if (p_td) gpu::free_device(p_td);
@@ -239,10 +261,10 @@ struct GrB32DevloScratch {
         }
         bool zero_ok = false;
         if (void* hv = gpu::host_view(p_td)) {
-            std::memset(hv, 0, kDevloTileDoneBytes);
+            std::memset(hv, 0, kTileDoneBytes);
             zero_ok = true;
         } else {
-            zero_ok = (gpu::memset_device(p_td, 0, kDevloTileDoneBytes) == gpu::kSuccess);
+            zero_ok = (gpu::memset_device(p_td, 0, kTileDoneBytes) == gpu::kSuccess);
         }
         if (!zero_ok) {
             // Keep allocations until process exit rather than freeing after a failed device memset.
@@ -253,14 +275,22 @@ struct GrB32DevloScratch {
         }
         lo_h = p_lo;
         tile_done = static_cast<uint32_t*>(p_td);
-        alloc_bytes.store(kDevloLoHBytes + kDevloTileDoneBytes, std::memory_order_relaxed);
+        alloc_bytes.store(kLoHBytes + kTileDoneBytes, std::memory_order_relaxed);
         ready.store(true, std::memory_order_release);
         return true;
     }
 };
 
-GrB32DevloScratch& gr_b32_devlo_scratch() {
-    static GrB32DevloScratch sc;
+static_assert(GrB32DevloScratch<kMaxRows64>::kTileDoneBytes == 4352ULL);
+static_assert(GrB32DevloScratch<kMaxRows256>::kTileDoneBytes == 17408ULL);
+
+GrB32DevloScratch<kMaxRows64>& gr_b32_devlo_scratch() {
+    static GrB32DevloScratch<kMaxRows64> sc;
+    return sc;
+}
+
+GrB32DevloScratch<kMaxRows256>& gr_b32_r256_devlo_scratch() {
+    static GrB32DevloScratch<kMaxRows256> sc;
     return sc;
 }
 
@@ -271,14 +301,14 @@ bool gr_b32_devlo_ready(void* stream = nullptr) noexcept {
     }
     const int st = g_devlo_ready_state.load(std::memory_order_acquire);
     if (st >= 0) return st != 0;
-    if (stream != nullptr && gpu::stream_capturing(static_cast<gpu::Stream>(stream))) {
+    if (gpu::stream_capturing(static_cast<gpu::Stream>(stream))) {
         return false;
     }
     try {
         std::lock_guard<std::mutex> lk(g_devlo_ready_mu);
         const int st2 = g_devlo_ready_state.load(std::memory_order_relaxed);
         if (st2 >= 0) return st2 != 0;
-        if (stream != nullptr && gpu::stream_capturing(static_cast<gpu::Stream>(stream))) {
+        if (gpu::stream_capturing(static_cast<gpu::Stream>(stream))) {
             return false;
         }
         std::string err;
@@ -334,8 +364,17 @@ size_t gr_a10_b32_scratch_allocated_bytes() noexcept {
     return gr_b32_scratch().alloc_bytes.load(std::memory_order_relaxed);
 }
 
+size_t gr_a10_b32_r256_scratch_allocated_bytes() noexcept {
+    return gr_b32_r256_scratch().alloc_bytes.load(std::memory_order_relaxed) +
+           gr_b32_r256_devlo_scratch().alloc_bytes.load(std::memory_order_relaxed);
+}
+
 bool gr_a10_b32_flag_on() noexcept {
     return gr_b32_flag_on_impl();
+}
+
+bool gr_a10_b32_r256_flag_on() noexcept {
+    return gr_b32_r256_flag_on_impl();
 }
 
 bool gr_a10_b32_devlo_flag_on() noexcept {
@@ -360,6 +399,18 @@ void metal_gr_a10_b32_set_override(int v) noexcept {
     g_override_gr_a10_b32.store(v, std::memory_order_relaxed);
 }
 
+bool metal_gr_a10_b32_r256_enabled() noexcept {
+    return gr_b32_r256_flag_on_impl() && metal_gr_a10_b32_enabled();
+}
+
+void metal_gr_a10_b32_r256_set_override(int v) noexcept {
+    g_override_gr_a10_b32_r256.store(v, std::memory_order_relaxed);
+}
+
+int metal_gr_a10_b32_max_rows() noexcept {
+    return metal_gr_a10_b32_r256_enabled() ? kMaxRows256 : kMaxRows64;
+}
+
 void metal_gr_a10_b32_devlo_set_override(int v) noexcept {
     g_override_gr_a10_b32_devlo.store(v, std::memory_order_relaxed);
 }
@@ -370,6 +421,13 @@ size_t metal_gr_a10_b32_devlo_scratch_allocated_bytes() noexcept {
 
 void warm_gr_a10_b32_pipelines() {
     if (!metal_gr_a10_b32_enabled()) return;
+    if (metal_gr_a10_b32_r256_enabled()) {
+        (void) gr_b32_r256_scratch().ensure(nullptr);
+        if (gr_b32_devlo_flag_on_impl() && gr_b32_devlo_ready(nullptr)) {
+            (void) gr_b32_r256_devlo_scratch().ensure(nullptr);
+        }
+        return;
+    }
     (void) gr_b32_scratch().ensure(nullptr);
     if (gr_b32_devlo_flag_on_impl() && gr_b32_devlo_ready(nullptr)) {
         (void) gr_b32_devlo_scratch().ensure(nullptr);
@@ -391,7 +449,9 @@ bool metal_gr_a10_b32_read(int w_down_type, const void* w_down,
                            void* stream) {
     if (out_xh) *out_xh = nullptr;
     if (!metal_gr_a10_b32_enabled()) return false;
-    if (rows < kMinRows || rows > kMaxRows) return false;
+    const bool r256_on = metal_gr_a10_b32_r256_enabled();
+    const int eff_max_rows = r256_on ? kMaxRows256 : kMaxRows64;
+    if (rows < kMinRows || rows > eff_max_rows) return false;
     if (hc != kHc || hc_lr != kHcLr) return false;
     if (n_embd < kMinEmbd || n_embd > kMaxEmbd || (n_embd % 512) != 0) return false;
     if (w_down_type != 8 || w_up_type != 8 || !w_down || !w_up || !r_io || !w_norm || !out_mixed) return false;
@@ -445,11 +505,22 @@ bool metal_gr_a10_b32_read(int w_down_type, const void* w_down,
         }
     }
 
-    auto& sc = gr_b32_scratch();
-    if (!sc.ensure(stream)) return false;
-    void* const xn_h = sc.xn_h;
-    float* const down_part = sc.down_part;
-    void* const xh_buf = (out_xh != nullptr) ? sc.out_xh : nullptr;
+    void* xn_h = nullptr;
+    float* down_part = nullptr;
+    void* xh_buf = nullptr;
+    if (r256_on) {
+        auto& sc = gr_b32_r256_scratch();
+        if (!sc.ensure(stream)) return false;
+        xn_h = sc.xn_h;
+        down_part = sc.down_part;
+        xh_buf = (out_xh != nullptr) ? sc.out_xh : nullptr;
+    } else {
+        auto& sc = gr_b32_scratch();
+        if (!sc.ensure(stream)) return false;
+        xn_h = sc.xn_h;
+        down_part = sc.down_part;
+        xh_buf = (out_xh != nullptr) ? sc.out_xh : nullptr;
+    }
     if (!xn_h || !down_part || (out_xh != nullptr && !xh_buf)) return false;
 
     const auto& src = metal_detail::gr_a10_b32_source();
@@ -499,19 +570,35 @@ bool metal_gr_a10_b32_read(int w_down_type, const void* w_down,
     const size_t part_b = 8ULL * size_t(rows) * size_t(n_out_down) * 4ULL;
     const uint32_t m_tiles = uint32_t((rows + 31) / 32);
 
-    const bool devlo_try =
+    const bool devlo_want =
         gr_b32_devlo_flag_on_impl() &&
         metal_detail::hw_topo().is_apple10 &&
-        rows >= 1 && rows <= kMaxRows &&
+        rows >= 1 && rows <= eff_max_rows &&
         hc == kHc && hc_lr == kHcLr && n_embd > 0 &&
-        gr_b32_devlo_ready(stream) &&
-        gr_b32_devlo_scratch().ensure(stream);
-    auto& devlo_sc = gr_b32_devlo_scratch();
-    const bool use_devlo = devlo_try && devlo_sc.lo_h != nullptr && devlo_sc.tile_done != nullptr;
+        gr_b32_devlo_ready(stream);
+    void* lo_h = nullptr;
+    uint32_t* tile_done = nullptr;
+    size_t tile_done_bytes = 0;
+    if (devlo_want) {
+        if (r256_on) {
+            auto& dsc = gr_b32_r256_devlo_scratch();
+            if (dsc.ensure(stream)) {
+                lo_h = dsc.lo_h;
+                tile_done = dsc.tile_done;
+                tile_done_bytes = GrB32DevloScratch<kMaxRows256>::kTileDoneBytes;
+            }
+        } else {
+            auto& dsc = gr_b32_devlo_scratch();
+            if (dsc.ensure(stream)) {
+                lo_h = dsc.lo_h;
+                tile_done = dsc.tile_done;
+                tile_done_bytes = GrB32DevloScratch<kMaxRows64>::kTileDoneBytes;
+            }
+        }
+    }
+    const bool use_devlo = (lo_h != nullptr && tile_done != nullptr);
 
     if (use_devlo) {
-        void* const lo_h = devlo_sc.lo_h;
-        uint32_t* const tile_done = devlo_sc.tile_done;
         const size_t lo_b = 2ULL * size_t(rows) * size_t(hc_lr);
         const size_t wd_b = size_t(hc_lr + (do_inj && !eff_w_inj ? hc : 0)) * size_t(down_rb);
         const size_t wi_b = eff_w_inj ? (size_t(hc) * size_t(down_rb)) : 0ULL;
@@ -555,7 +642,7 @@ bool metal_gr_a10_b32_read(int w_down_type, const void* w_down,
             ptrs[nres] = xn_h;      modes[nres] = gpu::metal::Access::R;  sizes[nres++] = xn_b;
             ptrs[nres] = down_part; modes[nres] = gpu::metal::Access::RW; sizes[nres++] = part_b;
             ptrs[nres] = lo_h;      modes[nres] = gpu::metal::Access::W;  sizes[nres++] = lo_b;
-            ptrs[nres] = tile_done; modes[nres] = gpu::metal::Access::RW; sizes[nres++] = kDevloTileDoneBytes;
+            ptrs[nres] = tile_done; modes[nres] = gpu::metal::Access::RW; sizes[nres++] = tile_done_bytes;
             if (eff_out_inj) {
                 ptrs[nres] = eff_out_inj; modes[nres] = gpu::metal::Access::W; sizes[nres++] = inj_b;
             }

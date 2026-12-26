@@ -38,6 +38,11 @@ bool metal_moe_mpp_a10_q3_enabled() noexcept;
 /// Test-only runtime override for STRATA_METAL_PREFILL_A10_MOE_Q3 (-1 = env/default, 0 = off, 1 = on).
 void metal_moe_mpp_a10_set_q3_override(int v) noexcept;
 
+/// Opt-in Apple10 mode=2 FP16 GU 2-SG 4 KiB TN=16 + zero-VRAM indirect dispatch under STRATA_METAL_MOE_GU_F16_TN16=1.
+/// Strictly Default-OFF; flag-first short-circuits with 0 PSO compiles when OFF, and fails closed on
+/// non-Metal4Mpp, non-Apple10, mode=0/1, or pipeline unavailability.
+bool metal_moe_gu_f16_tn16_enabled() noexcept;
+
 /// Eligibility check for (gu_type, d_type, n_expert, n_embd, n_ff) under current gate state.
 /// When `planar_q6_n8` is true, also requires d_type == 14 and the active mode's q6_K_n8 Down kernel ready.
 bool metal_moe_mpp_a10_ready_for(int gu_type, int d_type, int n_expert, int n_embd, int n_ff,
@@ -93,6 +98,15 @@ size_t moe_mpp_a10_scratch_allocated_bytes() noexcept;
 
 /// Count of Q3/IQ4 pipelines warmed by warm_moe_mpp_a10_pipelines() (strictly 0 while Q3 gate is OFF).
 size_t moe_mpp_a10_warmed_q3_pipelines_for_test() noexcept;
+
+/// Pure env/override flag for STRATA_METAL_MOE_GU_F16_TN16 (before hardware/mode gating).
+bool moe_gu_f16_tn16_flag_on() noexcept;
+
+/// Test-only runtime override for STRATA_METAL_MOE_GU_F16_TN16 (-1 = env/default, 0 = off, 1 = on).
+void set_metal_moe_gu_f16_tn16_for_test(int mode) noexcept;
+
+/// Count of TN=16 GU pipelines warmed by warm_moe_mpp_a10_pipelines() (strictly 0 while TN16 gate is OFF).
+size_t moe_mpp_a10_warmed_tn16_pipelines_for_test() noexcept;
 
 /// Test-only override for mode=3/4 SLC-tiled minimum token count threshold (< 0 restores default 2560).
 void set_moe_mpp_a10_i8_min_n_for_test(int min_n) noexcept;

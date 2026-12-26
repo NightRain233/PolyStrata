@@ -1,6 +1,6 @@
 // metal/src/poly/gr_a10_b32.hpp - Opt-in Apple10 Metal 4 atomic-free Split-K=8 TM=32 Gated Residual
-// (TileQ8_0_K8, rows in [17, 64]). Default OFF; allocates 0 bytes and compiles 0 pipelines when disabled
-// or on non-Apple10 GPUs.
+// (TileQ8_0_K8, rows in [17, 64] by default, or [17, 256] when STRATA_METAL_GR_A10_B32_R256=1).
+// Default OFF; allocates 0 bytes and compiles 0 pipelines when disabled or on non-Apple10 GPUs.
 #pragma once
 
 #include <cstddef>
@@ -17,19 +17,32 @@ bool metal_gr_a10_b32_enabled() noexcept;
 /// Test-only runtime override for STRATA_METAL_GR_A10_B32 (-1 = env default, 0 = off, 1 = on).
 void metal_gr_a10_b32_set_override(int v) noexcept;
 
+/// Opt-in row-ceiling unlock (STRATA_METAL_GR_A10_B32_R256=1, default OFF; requires
+/// metal_gr_a10_b32_enabled()). Raises the gr_a10_b32 row ceiling from 64 to 256 using a separate
+/// lazy process-lifetime scratch (~7.03 MiB main + ~145 KiB devlo; strictly 0 bytes when disabled).
+bool metal_gr_a10_b32_r256_enabled() noexcept;
+
+/// Test-only runtime override for STRATA_METAL_GR_A10_B32_R256 (-1 = env default, 0 = off, 1 = on).
+void metal_gr_a10_b32_r256_set_override(int v) noexcept;
+
+/// Maximum rows accepted by metal_gr_a10_b32_read (256 when metal_gr_a10_b32_r256_enabled(), else 64).
+int metal_gr_a10_b32_max_rows() noexcept;
+
 /// Test-only runtime override for STRATA_METAL_GR_A10_B32_DEVLO (-1 = env default, 0 = off, 1 = on).
 void metal_gr_a10_b32_devlo_set_override(int v) noexcept;
 
-/// Bytes currently allocated in GrB32DevloScratch (guaranteed 0 when disabled or on non-Apple10).
+/// Bytes currently allocated in legacy 64-row GrB32DevloScratch (guaranteed 0 when disabled or on non-Apple10).
 size_t metal_gr_a10_b32_devlo_scratch_allocated_bytes() noexcept;
 
-/// Compile all 4 gr_a10_b32 Metal 4 pipelines and pre-allocate fixed scratch (~1.76 MiB) once on Apple10
-/// when enabled. When STRATA_METAL_GR_A10_B32_DEVLO is also enabled, compiles the 2 devlo pipelines and
-/// pre-allocates its separate scratch (~36.25 KiB: 32 KiB lo_h + 4,352 B padded tile_done). Safe to
-/// call before Metal ICB graph capture.
+/// Compile all 4 gr_a10_b32 Metal 4 pipelines and pre-allocate fixed scratch (~1.76 MiB for 64-row,
+/// or separate ~7.03 MiB when STRATA_METAL_GR_A10_B32_R256=1) once on Apple10 when enabled. When
+/// STRATA_METAL_GR_A10_B32_DEVLO is also enabled, compiles the 2 devlo pipelines and pre-allocates
+/// the matching devlo scratch (~36.25 KiB for 64-row, or ~145 KiB for R256). Safe to call before
+/// Metal ICB graph capture.
 void warm_gr_a10_b32_pipelines();
 
-/// Execute Apple10 atomic-free Split-K=8 TM=32 TileQ8_0_K8 Gated Residual read for rows in [17, 64].
+/// Execute Apple10 atomic-free Split-K=8 TM=32 TileQ8_0_K8 Gated Residual read for rows in
+/// [17, metal_gr_a10_b32_max_rows()] (64 by default; 256 with STRATA_METAL_GR_A10_B32_R256=1).
 /// Always initializes *out_xh = nullptr first when out_xh != nullptr.
 /// Returns false cleanly (with no GPU dispatch) when disabled, ineligible, or un-warmed inside capture.
 /// Contract: GrB32Scratch and GrB32DevloScratch are process-lifetime singletons; callers must serialize
@@ -53,11 +66,17 @@ namespace metal_detail {
 /// MSL source for gr_a10_b32.metal (for compile-check unit tests).
 const std::string& gr_a10_b32_source();
 
-/// Bytes currently allocated in GrB32Scratch (guaranteed 0 when disabled or on non-Apple10).
+/// Bytes currently allocated in legacy 64-row GrB32Scratch (guaranteed 0 when disabled or on non-Apple10).
 size_t gr_a10_b32_scratch_allocated_bytes() noexcept;
+
+/// Bytes currently allocated in R256 scratches (main + devlo; guaranteed 0 when R256 is disabled or non-Apple10).
+size_t gr_a10_b32_r256_scratch_allocated_bytes() noexcept;
 
 /// Pure env/override check for STRATA_METAL_GR_A10_B32 (for policy unit tests on all Macs).
 bool gr_a10_b32_flag_on() noexcept;
+
+/// Pure env/override check for STRATA_METAL_GR_A10_B32_R256 (default false; for policy unit tests on all Macs).
+bool gr_a10_b32_r256_flag_on() noexcept;
 
 /// Pure env/override check for STRATA_METAL_GR_A10_B32_DEVLO (default false; for policy unit tests).
 bool gr_a10_b32_devlo_flag_on() noexcept;

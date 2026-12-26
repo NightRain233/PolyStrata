@@ -1,5 +1,5 @@
 // metal/src/poly/gr_a10_b32.metal - Apple10 Metal 4 atomic-free Split-K=8 TM=32 Gated Residual
-// (TileQ8_0_K8, rows in [17, 64]):
+// (TileQ8_0_K8, rows in [17, 64] by default or [17, 256] with STRATA_METAL_GR_A10_B32_R256=1):
 //   - poly_a10_gr_b32_norm_write_h_{a0,a1}: single-pass register-resident RMSNorm (+optional in-place
 //     residual apply) -> FP16 xn_h
 //   - poly_a10_gr_b32_down_sk8_k8: atomic-free Split-K=8 TM=32 (acc0+acc1 sharing one rw load)
@@ -70,7 +70,7 @@ struct GrB32DownSk8DevloArgs {
     device half* xn_h;
     coherent(device) device float* down_part;   // [8, rows, hc_lr] + optional [8, rows, hc]
     device half* lo_h;                          // [rows, hc_lr]
-    device atomic_uint* tile_done;              // [2 * 17 * 32], 128 B stride, self-resetting
+    device atomic_uint* tile_done;              // [ceil(max_rows/32) * 17 * 32], 128 B stride, self-resetting
     device float* out_inj;                      // [rows, hc], nullable
     ulong row_bytes;
     int hc_dim;
@@ -474,7 +474,9 @@ kernel void poly_a10_gr_b32_down_sk8_devlo_k8(constant GrB32DownSk8DevloArgs& a 
                                               uint3 tg [[threadgroup_position_in_grid]],
                                               ushort sg [[simdgroup_index_in_threadgroup]],
                                               ushort lane [[thread_index_in_simdgroup]]) {
-    if (tg.x >= 17u || tg.z >= 2u || a.rows < 1 || a.rows > 64 ||
+    // Host guarantees m_tiles = ceil(rows/32) <= 2 for 64-row scratch (tile_id < 34) and <= 8 for
+    // R256 scratch (tile_id < 136).
+    if (tg.x >= 17u || tg.z >= 8u || a.rows < 1 || a.rows > 256 ||
         a.hc != 4 || a.hc_lr != 256 || a.hc_dim <= 0 || (a.hc_dim % 2048) != 0) {
         return;
     }
