@@ -846,6 +846,50 @@ WinReadAheadMode win_read_ahead_mode() {
 }
 #endif
 
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+// Opt-in Windows PrefetchVirtualMemory read-ahead for unpinned cold experts (default OFF = 0).
+// 1: stage_rest() batched hint; 2: cross-layer step_win_ahead() hint; 3/on/true/auto: both.
+int win_pvm_stage_mode() noexcept {
+    static const int mode = parse_win_pvm_stage_mode(std::getenv("STRATA_POLY_WIN_PVM_STAGE"));
+    return mode;
+}
+
+// Best-effort PrefetchVirtualMemory hint resolved dynamically so compilation succeeds on any _WIN32_WINNT.
+void win_prefetch_virtual_ranges(const std::vector<std::pair<const uint8_t*, size_t>>& ranges,
+                                 const std::atomic<bool>* cancel = nullptr) noexcept {
+    if (ranges.empty()) return;
+    struct WinMemRange {
+        void* VirtualAddress;
+        size_t NumberOfBytes;
+    };
+    static_assert(sizeof(WinMemRange) == sizeof(void*) + sizeof(size_t));
+    using PrefetchFn = BOOL(WINAPI*)(HANDLE, ULONG_PTR, WinMemRange*, ULONG);
+    static const PrefetchFn fn = []() noexcept -> PrefetchFn {
+        HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+        if (!k32) return nullptr;
+        return (PrefetchFn) (void*) GetProcAddress(k32, "PrefetchVirtualMemory");
+    }();
+    if (!fn) return;
+    constexpr size_t kBatch = 32;
+    WinMemRange batch[kBatch];
+    size_t n = 0;
+    const HANDLE proc = GetCurrentProcess();
+    for (const auto& [ptr, bytes] : ranges) {
+        if (cancel && cancel->load(std::memory_order_relaxed)) return;
+        if (!ptr || bytes == 0) continue;
+        batch[n++] = {const_cast<void*>(static_cast<const void*>(ptr)), bytes};
+        if (n == kBatch) {
+            (void) fn(proc, (ULONG_PTR) n, batch, 0);
+            n = 0;
+        }
+    }
+    if (n > 0 && !(cancel && cancel->load(std::memory_order_relaxed))) {
+        (void) fn(proc, (ULONG_PTR) n, batch, 0);
+    }
+}
+#endif
+
 bool resolve_demote_reclaim_enabled() noexcept {
     const char* v = std::getenv("STRATA_POLY_DEMOTE_RECLAIM");
     if (v && *v) return demote_reclaim_flag_on(v);
@@ -28403,7 +28447,7 @@ void Engine::prefetch_layer_cold_experts(int il) const {
     prefetch_expert_pages(L, cold.data(), cap);
 }
 
-std::vector<std::pair<const uint8_t*, size_t>> Engine::win_cold_expert_spans(int target_il) const {
+std::vector<std::pair<const uint8_t*, size_t>> Engine::win_cold_expert_spans(int target_il, size_t max_gap) const {
     std::vector<std::pair<const uint8_t*, size_t>> spans;
 #if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
     if (!gg_ || target_il < 0 || target_il >= n_layer_ || (size_t) target_il >= layers_.size()) return spans;
@@ -28418,13 +28462,12 @@ std::vector<std::pair<const uint8_t*, size_t>> Engine::win_cold_expert_spans(int
         },
         [&](const uint8_t* p, size_t bytes) { runs.emplace_back(p, bytes); });
     std::sort(runs.begin(), runs.end());
-    constexpr size_t kGap = size_t(1) << 20;
     int last_file = -1;
     for (const auto& [p, bytes] : runs) {
         const int cur_file = gg_->place(p).first;
         if (cur_file < 0) continue;
         const uint8_t* end = spans.empty() ? nullptr : spans.back().first + spans.back().second;
-        if (end && cur_file == last_file && p >= end && (size_t) (p - end) <= kGap) {
+        if (end && cur_file == last_file && p >= end && (size_t) (p - end) <= max_gap) {
             spans.back().second = (size_t) (p + bytes - spans.back().first);
         } else {
             spans.emplace_back(p, bytes);
@@ -28433,6 +28476,7 @@ std::vector<std::pair<const uint8_t*, size_t>> Engine::win_cold_expert_spans(int
     }
 #else
     (void) target_il;
+    (void) max_gap;
 #endif
     return spans;
 }
@@ -28935,6 +28979,29 @@ void Engine::stage_rest(const Layer& L, const int32_t* experts, const std::vecto
         for (int idx : which) clear_host_dropped(il, (size_t) experts[idx]);
     }
     stage_pins();
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+    const bool win_pvm_stage = (win_pvm_stage_mode() & 1) != 0;
+    const auto pvm_prefetch_chunk = [&](size_t i0, size_t c) noexcept {
+        if (!win_pvm_stage || c == 0) return;
+        try {
+            std::vector<std::pair<const uint8_t*, size_t>> pvm_ranges;
+            pvm_ranges.reserve(c * 3);
+            for (size_t ui = 0; ui < c; ++ui) {
+                const size_t e = (size_t) experts[which[i0 + ui]];
+                if (L.exp_gate && L.gu_bytes > 0)
+                    pvm_ranges.emplace_back(L.exp_gate + e * L.gu_stride, L.gu_bytes);
+                if (L.exp_up && L.u_bytes > 0)
+                    pvm_ranges.emplace_back(L.exp_up + e * L.u_stride, L.u_bytes);
+                if (L.exp_down && L.d_bytes > 0)
+                    pvm_ranges.emplace_back(L.exp_down + e * L.d_bytes, L.d_bytes);
+            }
+            win_prefetch_virtual_ranges(pvm_ranges);
+        } catch (...) {
+            // Best-effort hint only: never fail staging if hint vector allocation throws.
+        }
+    };
+#endif
     if (stage_rest_coalesce_enabled()) {
         const size_t gu2 = L.gu2();
         const size_t per_planar = stage_rest_planar_chunk_cap(chunk_bytes_, step, L.d_bytes);
@@ -28948,6 +29015,11 @@ void Engine::stage_rest(const Layer& L, const int32_t* experts, const std::vecto
                         throw std::logic_error("stage_rest: coalesced run slot index out of range");
                     }
                 }
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+                // Hint before waiting on ev_stage_ so OS read-ahead overlaps the previous chunk's H2D DMA.
+                pvm_prefetch_chunk(i0, c);
+#endif
                 stage_turn_ ^= 1;
                 uint8_t* h = h_stage_[stage_turn_];
                 const Clock::time_point tw = Clock::now();
@@ -28982,6 +29054,10 @@ void Engine::stage_rest(const Layer& L, const int32_t* experts, const std::vecto
     const int per = (int) std::max<size_t>(chunk_bytes_ / one, 1);
     for (size_t i0 = 0; i0 < which.size(); i0 += (size_t) per) {
         const size_t c = std::min((size_t) per, which.size() - i0);
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+        pvm_prefetch_chunk(i0, c);
+#endif
         stage_turn_ ^= 1;
         uint8_t* h = h_stage_[stage_turn_];
         const Clock::time_point tw = Clock::now();
@@ -41299,6 +41375,22 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     // layer il+1 behind layer il's multi-pack GPU compute with periodic cudaEventQuery WDDM kicks while waiting,
     // then VirtualUnlock layer il's non-kept cold pages back to Windows Standby RAM so working set stays bounded.
     const bool win_layer_ahead = (n_packs >= 2) && gg_ != nullptr && win_prefill_read_ahead_on();
+#if !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+    const int win_pvm_mode = win_pvm_stage_mode();
+    const uint64_t pvm_min_free_2x =
+        host_min_free_bytes_ <= (UINT64_MAX / 2u) ? (host_min_free_bytes_ * 2u) : UINT64_MAX;
+    const uint64_t pvm_base_floor =
+        std::max<uint64_t>(uint64_t(4) << 30, win_release_cold_keep_floor(host_min_free_bytes_));
+    const uint64_t pvm_keep_floor =
+        (cuda_agg_ok && cuda_agg_win_outer) ? std::max<uint64_t>(pvm_base_floor, pvm_min_free_2x) : pvm_base_floor;
+    const bool win_layer_pvm =
+        (n_packs >= 2) && gg_ != nullptr && (win_pvm_mode & 2) != 0 && !all_cached() && !pool_uncached_ &&
+        !stage_uncached_ &&
+        should_win_pvm_cross_layer(win_pvm_mode, all_cached(), pool_uncached_, stage_uncached_,
+                                   (uint64_t) ram_available_phys(), pvm_keep_floor);
+#else
+    const bool win_layer_pvm = false;
+#endif
     const bool win_layer_release = (n_packs >= 2) && soft_mmap_ && !all_cached();
     struct WinLayerAhead {
         std::mutex m;
@@ -41315,6 +41407,62 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         }
         ~WinLayerAhead() { cancel_and_join(); }
     } win_ahead;
+    // Non-blocking fire-and-hint PrefetchVirtualMemory read-ahead for the next MoE layer's cold experts.
+    // Takes priority over win_layer_ahead so we never run throwaway ReadFile copies on top of PVM hints.
+#if !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+    auto step_win_pvm_ahead = [&](int il, bool moe_cache_only) {
+        if (!win_layer_pvm || il >= n_layer_) return;
+        const auto has_moe = [&](int idx) {
+            const Layer& ly = layers_[(size_t) idx];
+            return moe_cache_only ? ly.moe_cache : ly.moe;
+        };
+        if (!has_moe(il)) return;
+        const uint64_t avail = (uint64_t) ram_available_phys();
+        if (avail == 0 || avail < pvm_keep_floor) {
+            if (win_ahead.il >= 0) win_ahead.cancel.store(true, std::memory_order_relaxed);
+            return;
+        }
+        if (win_ahead.il >= 0) {
+            if (!win_ahead.done.load(std::memory_order_acquire)) {
+                if (win_ahead.il <= il) win_ahead.cancel.store(true, std::memory_order_relaxed);
+                return;
+            }
+            if (win_ahead.thr.joinable()) win_ahead.thr.join();
+            win_ahead.il = -1;
+        }
+        const int lim = std::min(hi_, n_layer_);
+        for (int next_il = il + 1; next_il < lim; ++next_il) {
+            if (!has_moe(next_il)) continue;
+            auto next_spans = win_cold_expert_spans(next_il, /*max_gap=*/0);
+            if (!next_spans.empty()) {
+                win_ahead.cancel.store(false, std::memory_order_relaxed);
+                win_ahead.done.store(false, std::memory_order_release);
+                win_ahead.il = next_il;
+                try {
+                    win_ahead.thr = std::jthread([spans = std::move(next_spans), &win_ahead]() {
+                        struct SignalDone {
+                            WinLayerAhead& w;
+                            ~SignalDone() {
+                                {
+                                    std::lock_guard<std::mutex> lk(w.m);
+                                    w.done.store(true, std::memory_order_release);
+                                }
+                                w.cv.notify_all();
+                            }
+                        } sig{win_ahead};
+                        win_prefetch_virtual_ranges(spans, &win_ahead.cancel);
+                    });
+                } catch (...) {
+                    win_ahead.done.store(true, std::memory_order_release);
+                    win_ahead.il = -1;
+                }
+            }
+            break;
+        }
+    };
+#else
+    auto step_win_pvm_ahead = [](int, bool) noexcept {};
+#endif
 #endif
 #if defined(STRATA_GPU_METAL)
     if (!all_cached() && mmq_) ensure_stage();
@@ -41859,6 +42007,10 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
 
 #if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
             auto step_win_ahead = [&](int il) {
+                if (win_layer_pvm) {
+                    step_win_pvm_ahead(il, /*moe_cache_only=*/false);
+                    return;
+                }
                 if (!win_layer_ahead || il >= n_layer_ || !layers_[(size_t) il].moe) return;
                 if (win_ahead.il == il) {
                     wddm_wait_with_kick(win_ahead.m, win_ahead.cv, win_ahead.done, "WDDM prefill sync");
@@ -42323,6 +42475,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                             const uint64_t keep_floor = std::max<uint64_t>(uint64_t(4) << 30, min_free_2x);
                             if (!(cuda_agg_ring_stage_ > 0 &&
                                   static_cast<uint64_t>(ram_available_phys()) >= keep_floor)) {
+                                if (win_layer_pvm && win_ahead.il == il) win_ahead.cancel_and_join();
                                 win_release_cold_layer_pages(il);
                             }
                         }
@@ -42457,6 +42610,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                     }
 #if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
                     if (win_layer_release && il < n_layer_ && layers_[(size_t) il].moe) {
+                        if (win_layer_pvm && win_ahead.il == il) win_ahead.cancel_and_join();
                         win_release_cold_layer_pages(il);
                     }
 #endif
@@ -42632,7 +42786,9 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 return false;
             }
 #if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
-            if (win_layer_ahead && il < n_layer_ && layers_[(size_t) il].moe_cache) {
+            if (win_layer_pvm && il < n_layer_ && layers_[(size_t) il].moe_cache) {
+                step_win_pvm_ahead(il, /*moe_cache_only=*/true);
+            } else if (win_layer_ahead && il < n_layer_ && layers_[(size_t) il].moe_cache) {
                 if (win_ahead.il == il) {
                     wddm_wait_with_kick(win_ahead.m, win_ahead.cv, win_ahead.done, "WDDM prefill sync");
                     if (win_ahead.thr.joinable()) win_ahead.thr.join();
@@ -42823,12 +42979,13 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             }
 #if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
             if (win_layer_release && il < n_layer_ && layers_[(size_t) il].moe_cache) {
+                if (win_layer_pvm && win_ahead.il == il) win_ahead.cancel_and_join();
                 win_release_cold_layer_pages(il);
             }
 #endif
         }
 #if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
-        if (win_layer_ahead && !host_pages_dropped_) win_cold_pass_warmed_ = true;
+        if (win_layer_ahead && !win_layer_pvm && !host_pages_dropped_) win_cold_pass_warmed_ = true;
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
         if ((cuda_agg_ok ? cuda_agg_host_res : host) && !uma_res) ck(cudaStreamSynchronize(cs(rs_)), "read");
@@ -42890,6 +43047,10 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     for (int j = 0; j < n_co; ++j) stats_.tokens += co[j].n;
     r_ = r0;
     pos_ = pos0;
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+    if (win_layer_pvm) win_ahead.cancel_and_join();
+#endif
     if (next_) {
         next_->pass_ = host ? h_res_buf_.ptr : h_pass_;
         next_->pass_at_ = pos0;

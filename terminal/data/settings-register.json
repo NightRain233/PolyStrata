@@ -56793,6 +56793,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_WIN_PVM_STAGE",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 854,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "poly",
+   "note": "Opt-in Windows PrefetchVirtualMemory read-ahead for unpinned cold experts (default 0/off; 1: batched hint in stage_rest(); 2: cross-layer non-blocking hint in Engine::read(); 3/on/true/auto: both; engine/src/poly/win_read_ahead.hpp, engine/src/poly/engine.cpp).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POOL_CORES",
    "backends": [
     "cuda-hip",

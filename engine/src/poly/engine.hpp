@@ -1884,7 +1884,8 @@ protected:
                                     float threshold = -1.f) const;
     void prefetch_expert_pages(const Layer& L, const int32_t* experts, int m) const;
     void prefetch_layer_cold_experts(int il) const;
-    std::vector<std::pair<const uint8_t*, size_t>> win_cold_expert_spans(int target_il) const;
+    std::vector<std::pair<const uint8_t*, size_t>> win_cold_expert_spans(int target_il,
+                                                                         size_t max_gap = size_t(1) << 20) const;
     bool win_prefill_read_ahead_on() const;
     void win_release_cold_layer_pages(int il) const;
     int wddm_prefill_kick_ms() const noexcept;
