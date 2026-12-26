@@ -127,6 +127,13 @@ bool gr_a10_down_inj_simt_k8_explicit_on_impl() noexcept {
     return gr_a10_down_inj_simt_k8_env() > 0;
 }
 
+bool gr_a10_down_inj_simt_k8_row_allowed_impl(int rows) noexcept {
+    if (!gr_a10_down_inj_simt_k8_flag_on_impl()) return false;
+    return !metal_detail::metal_tier_defaults_now().gr_a10_down_inj_simt_k8_cap8 ||
+           gr_a10_down_inj_simt_k8_explicit_on_impl() ||
+           rows <= 8;
+}
+
 bool gr_a10_widem_flag_on_impl() noexcept {
     const int ov = g_override_gr_a10_widem.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
@@ -815,6 +822,10 @@ bool gr_a10_v5_gz2_flag_on() noexcept {
 
 bool gr_a10_down_inj_simt_k8_flag_on() noexcept {
     return gr_a10_down_inj_simt_k8_flag_on_impl();
+}
+
+bool gr_a10_down_inj_simt_k8_row_allowed(int rows) noexcept {
+    return gr_a10_down_inj_simt_k8_row_allowed_impl(rows);
 }
 
 bool gr_a10_widem_flag_on() noexcept {
@@ -1806,6 +1817,7 @@ bool metal_gr_a10_read(int w_down_type, const void* w_down,
 
     const bool use_simt_k8_down_inj =
         metal_gr_a10_down_inj_simt_k8_enabled() &&
+        gr_a10_down_inj_simt_k8_row_allowed_impl(rows) &&
         down_k8 && (!need_inj || inj_k8) &&
         hc_dim >= 256 && (hc_dim % 256) == 0 &&
         (reinterpret_cast<uintptr_t>(w_down) & 15ULL) == 0ULL &&

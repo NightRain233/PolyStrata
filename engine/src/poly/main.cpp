@@ -279,15 +279,21 @@ bool env_flag_truthy(const char* name) {
 }
 
 bool bco_no_split_mark_enabled() {
-    static const bool on = env_flag_truthy("STRATA_POLY_BCO_NO_SPLIT_MARK");
-    return on;
+#if defined(STRATA_GPU_METAL)
+    return strata::poly::metal_detail::resolve_metal_bool_override(
+        strata::poly::metal_detail::parse_optional_bool_str(std::getenv("STRATA_POLY_BCO_NO_SPLIT_MARK")),
+        strata::poly::metal_detail::metal_tier_defaults_now().bco_no_split_mark);
+#else
+    const char* raw = std::getenv("STRATA_POLY_BCO_NO_SPLIT_MARK");
+    if (raw && *raw) return strata::poly::cuda_detail::parse_optional_bool_str(raw) == 1;
+    return false;
+#endif
 }
 
 bool bco_warm_resume_enabled() {
 #if defined(STRATA_GPU_METAL)
-    const int env = strata::poly::metal_detail::parse_optional_bool_env("STRATA_POLY_BCO_WARM_RESUME");
-    return strata::poly::metal_detail::resolve_metal_bool_override(
-        env, strata::poly::metal_detail::metal_tier_defaults_now().bco_warm_resume);
+    return strata::poly::metal_detail::metal_bco_warm_resume_enabled_for_env(
+        std::getenv("STRATA_POLY_BCO_WARM_RESUME"));
 #else
     const char* raw = std::getenv("STRATA_POLY_BCO_WARM_RESUME");
     if (raw && *raw) return strata::poly::cuda_detail::parse_optional_bool_str(raw) == 1;

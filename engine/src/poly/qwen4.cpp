@@ -22593,6 +22593,8 @@ void Qwen4::draft_step(int32_t token, int i) {
                              kernels::native_mmvq_ids_supported((int) L.gu_type) &&
                              kernels::native_mmvq_ids_supported((int) L.u_type) &&
                              kernels::native_mmvq_ids_supported((int) L.d_type)) || draft_bell;
+    const bool draft_flush =
+        metal_router_flush_active_ && !all_cached() && !recording_ && !gpu::stream_capturing(cs(st_));
     if (draft_bell) {
         bell_ = true;
         bell_defer_ = false;
@@ -22613,7 +22615,13 @@ void Qwen4::draft_step(int32_t token, int i) {
             bell_ = false;
             draft_bell_pending_ = false;
             ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+            if (draft_flush && !draft_bell_pending_) {
+                ck(gpu::metal::submit(cs(st_)), "draft router submit");
+            }
             moe_shared(L, n_layer_, 1);
+            if (draft_flush && !draft_bell_pending_) {
+                ck(gpu::metal::submit(cs(st_)), "draft shared submit");
+            }
             tok_ = nullptr;
             if (moe(L, n_layer_, 1)) moe_add(1);
         }
@@ -22621,13 +22629,22 @@ void Qwen4::draft_step(int32_t token, int i) {
         if (!draft_card) {
             if (!router_rows_to_host(1)) copy2(rl_, h_rl_, n_expert_, xn_, h_x_, n_embd_, st_);
             ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+            if (draft_flush) {
+                ck(gpu::metal::submit(cs(st_)), "draft router submit");
+            }
         }
         moe_shared(L, n_layer_, 1);
+        if (!draft_card && draft_flush) {
+            ck(gpu::metal::submit(cs(st_)), "draft shared submit");
+        }
         tok_ = nullptr;
         if (!(draft_card && moe_card(L, n_layer_, 1))) {
             if (draft_card) {
                 if (!router_rows_to_host(1)) copy2(rl_, h_rl_, n_expert_, xn_, h_x_, n_embd_, st_);
                 ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+                if (draft_flush) {
+                    ck(gpu::metal::submit(cs(st_)), "draft router submit");
+                }
             }
             if (moe(L, n_layer_, 1)) moe_add(1);
         }

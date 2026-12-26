@@ -200,9 +200,11 @@ void test_dispatch_path_evaluators() {
     using strata::poly::BcoDispatchInputs;
     using strata::poly::DispatchSummary;
     using strata::poly::GrNormQ8DispatchInputs;
+    using strata::poly::MetalMoeAggDispatchInputs;
     using strata::poly::QsaCowFastDispatchInputs;
     using strata::poly::evaluate_bco_dispatch;
     using strata::poly::evaluate_gr_norm_q8_dispatch;
+    using strata::poly::evaluate_metal_moe_agg_dispatch;
     using strata::poly::evaluate_qsa_cow_fast_dispatch;
     using strata::poly::format_dispatch_summary_json;
     using strata::poly::parse_ttrace_bool_env;
@@ -521,6 +523,136 @@ void test_dispatch_path_evaluators() {
                      "{\"path\":\"gr_norm_q8_fused\",\"reason\":\"gr_up_tc_ineligible\",\"detail\":\"w_up_type=1002,q8_planes\"}]") !=
                   std::string::npos,
               "dispatch_summary_v2: downgrades includes bco and gr_norm_q8_fused only");
+    }
+
+    // 5. Metal moe_agg dispatch classification (all static Engine::read() gates, all-cached and partial-cache).
+    {
+        // Dense / unsupported model under auto-default (opt_moe_agg=true, explicit_req=false) -> ineligible, NO downgrade.
+        MetalMoeAggDispatchInputs in{};
+        in.total_experts = 0;
+        in.supports_moe_agg = true;
+        in.opt_moe_agg = true;
+        in.explicit_req = false;
+        auto st = evaluate_metal_moe_agg_dispatch(in);
+        check(st.name == "moe_agg" && !st.active && st.reason == "ineligible" && st.detail.empty() && !st.is_downgrade,
+              "metal_moe_agg: total_experts==0 under auto-default is ineligible without false downgrade");
+
+        // Explicit --moe-agg / STRATA_METAL_MOE_AGG=1 on dense/unsupported model -> downgrade.
+        in.explicit_req = true;
+        st = evaluate_metal_moe_agg_dispatch(in);
+        check(!st.active && st.reason == "ineligible" && st.detail.empty() && st.is_downgrade,
+              "metal_moe_agg: total_experts==0 with explicit_req=true flags downgrade");
+
+        in.total_experts = 128;
+        in.supports_moe_agg = false;
+        in.explicit_req = false;
+        st = evaluate_metal_moe_agg_dispatch(in);
+        check(!st.active && st.reason == "ineligible" && !st.is_downgrade,
+              "metal_moe_agg: !supports_moe_agg under auto-default is ineligible without downgrade");
+
+        in.explicit_req = true;
+        st = evaluate_metal_moe_agg_dispatch(in);
+        check(!st.active && st.reason == "ineligible" && st.is_downgrade,
+              "metal_moe_agg: !supports_moe_agg with explicit_req=true flags downgrade");
+
+        // Disabled by option (--no-moe-agg / AUTOTUNE=0 / STRATA_METAL_MOE_AGG=0).
+        in.supports_moe_agg = true;
+        in.opt_moe_agg = false;
+        in.explicit_req = false;
+        st = evaluate_metal_moe_agg_dispatch(in);
+        check(!st.active && st.reason == "disabled_by_option" && st.detail.empty() && !st.is_downgrade,
+              "metal_moe_agg: opt_moe_agg=false is disabled_by_option, not downgrade");
+
+        // --dump-layers disables moe_agg with downgrade.
+        in.opt_moe_agg = true;
+        in.opt_dump = true;
+        st = evaluate_metal_moe_agg_dispatch(in);
+        check(!st.active && st.reason == "disabled_by_option" && st.detail == "dump" && st.is_downgrade,
+              "metal_moe_agg: opt_dump=true disables moe_agg with downgrade");
+        in.opt_dump = false;
+
+        // split_gpu disables moe_agg with downgrade.
+        in.split_gpu = true;
+        st = evaluate_metal_moe_agg_dispatch(in);
+        check(!st.active && st.reason == "split_gpu" && st.detail.empty() && st.is_downgrade,
+              "metal_moe_agg: split_gpu=true flags split_gpu downgrade");
+        in.split_gpu = false;
+
+        // Static admission gates: reads_by_layer, mm_rows_ok (STRATA_METAL_MM=0 / --no-metal-optimize),
+        // has_mmq, read_rows_gt_rows (--max-context <= prompt_batch).
+        // Each reports active=false + exact detail; is_downgrade follows explicit_req.
+        in.reads_by_layer = false;
+        in.explicit_req = false;
+        st = evaluate_metal_moe_agg_dispatch(in);
+        check(!st.active && st.reason == "ineligible" && st.detail == "reads_by_layer" && !st.is_downgrade,
+              "metal_moe_agg: reads_by_layer=false (auto-default) -> reads_by_layer, no downgrade");
+        in.explicit_req = true;
+        st = evaluate_metal_moe_agg_dispatch(in);
+        check(!st.active && st.reason == "ineligible" && st.detail == "reads_by_layer" && st.is_downgrade,
+              "metal_moe_agg: reads_by_layer=false (explicit_req) -> reads_by_layer downgrade");
+        in.reads_by_layer = true;
+
+        in.mm_rows_ok = false;
+        in.explicit_req = false;
+        st = evaluate_metal_moe_agg_dispatch(in);
+        check(!st.active && st.reason == "ineligible" && st.detail == "mm_rows_off" && !st.is_downgrade,
+              "metal_moe_agg: mm_rows_ok=false (STRATA_METAL_MM=0, auto-default) -> mm_rows_off, no downgrade");
+        in.explicit_req = true;
+        st = evaluate_metal_moe_agg_dispatch(in);
+        check(!st.active && st.reason == "ineligible" && st.detail == "mm_rows_off" && st.is_downgrade,
+              "metal_moe_agg: mm_rows_ok=false (explicit_req) -> mm_rows_off downgrade");
+        in.mm_rows_ok = true;
+
+        in.has_mmq = false;
+        in.explicit_req = false;
+        st = evaluate_metal_moe_agg_dispatch(in);
+        check(!st.active && st.reason == "ineligible" && st.detail == "no_mmq" && !st.is_downgrade,
+              "metal_moe_agg: has_mmq=false (auto-default) -> no_mmq, no downgrade");
+        in.explicit_req = true;
+        st = evaluate_metal_moe_agg_dispatch(in);
+        check(!st.active && st.reason == "ineligible" && st.detail == "no_mmq" && st.is_downgrade,
+              "metal_moe_agg: has_mmq=false (explicit_req) -> no_mmq downgrade");
+        in.has_mmq = true;
+
+        in.read_rows_gt_rows = false;
+        in.explicit_req = false;
+        st = evaluate_metal_moe_agg_dispatch(in);
+        check(!st.active && st.reason == "ineligible" && st.detail == "read_rows_cap" && !st.is_downgrade,
+              "metal_moe_agg: read_rows_gt_rows=false (auto-default) -> read_rows_cap, no downgrade");
+        in.explicit_req = true;
+        st = evaluate_metal_moe_agg_dispatch(in);
+        check(!st.active && st.reason == "ineligible" && st.detail == "read_rows_cap" && st.is_downgrade,
+              "metal_moe_agg: read_rows_gt_rows=false (explicit_req) -> read_rows_cap downgrade");
+        in.read_rows_gt_rows = true;
+
+        // All gates satisfied: all-cached ok (no detail) and partial-cache ok (detail="partial_cache").
+        in.explicit_req = false;
+        in.all_cached = true;
+        st = evaluate_metal_moe_agg_dispatch(in);
+        check(st.active && st.reason == "ok" && st.detail.empty() && !st.is_downgrade,
+              "metal_moe_agg: all_cached active ok without detail");
+
+        in.all_cached = false;
+        st = evaluate_metal_moe_agg_dispatch(in);
+        check(st.active && st.reason == "ok" && st.detail == "partial_cache" && !st.is_downgrade,
+              "metal_moe_agg: partial_cache active ok without excluded_by_not_all_cached false downgrade");
+
+        DispatchSummary ds{};
+        ds.backend = "metal";
+        ds.device = "Apple M4";
+        ds.all_cached = false;
+        ds.cached_experts = 64;
+        ds.total_experts = 128;
+        ds.autotune_enabled = true;
+        ds.autotune_tier = "apple9-m4-16g";
+        ds.gpu_cores = 10;
+        ds.gpu_gen = 16;
+        ds.paths.push_back(st);
+        const std::string j = format_dispatch_summary_json(ds, 1700000010000LL);
+        check(j.find("\"moe_agg\":{\"active\":true,\"reason\":\"ok\",\"detail\":\"partial_cache\"}") != std::string::npos,
+              "metal_moe_agg: partial_cache JSON serializes active=true, reason=ok, detail=partial_cache");
+        check(j.find("\"downgrades\":[]") != std::string::npos,
+              "metal_moe_agg: partial_cache emits empty downgrades array");
     }
 }
 

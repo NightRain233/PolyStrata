@@ -36,13 +36,35 @@ int compare_q8_bytes(const Buffer& got_q, const Buffer& ref_q, size_t nbytes, co
     auto gv = got_q.read<uint8_t>(nbytes);
     auto rv = ref_q.read<uint8_t>(nbytes);
     int bad = 0;
-    for (size_t i = 0; i < nbytes; ++i) {
-        if (gv[i] != rv[i]) {
-            // Allow 1-LSB rounding difference in int8 code (bytes 4..35 of each 36-byte block) or half sum (bytes 2..3)
-            const size_t off = i % 36;
-            if (off >= 4 && std::abs(int(int8_t(gv[i])) - int(int8_t(rv[i]))) <= 1) continue;
+    size_t b = 0;
+    for (; b + 36 <= nbytes; b += 36) {
+        // Check FP16 scale d (bytes 0..1) and FP16 sum s (bytes 2..3) with tight tolerances
+        // to allow harmless 1-ULP / near-zero FP16 rounding from ~1e-8 FP32 associative diffs.
+        uint16_t gd_h = 0, gs_h = 0, rd_h = 0, rs_h = 0;
+        std::memcpy(&gd_h, gv.data() + b + 0, 2);
+        std::memcpy(&gs_h, gv.data() + b + 2, 2);
+        std::memcpy(&rd_h, rv.data() + b + 0, 2);
+        std::memcpy(&rs_h, rv.data() + b + 2, 2);
+        const float gd = ggml_fp16_to_fp32(gd_h), gs = ggml_fp16_to_fp32(gs_h);
+        const float rd = ggml_fp16_to_fp32(rd_h), rs = ggml_fp16_to_fp32(rs_h);
+        if (!std::isfinite(gd) || !std::isfinite(rd) ||
+            std::fabs(gd - rd) > 1e-5f + 1e-3f * std::fabs(rd)) {
             ++bad;
         }
+        if (!std::isfinite(gs) || !std::isfinite(rs) ||
+            std::fabs(gs - rs) > 1e-4f + 2e-3f * std::fabs(rs)) {
+            ++bad;
+        }
+        // Allow 1-LSB rounding difference in int8 codes (bytes 4..35).
+        for (size_t i = 4; i < 36; ++i) {
+            if (gv[b + i] != rv[b + i] &&
+                std::abs(int(int8_t(gv[b + i])) - int(int8_t(rv[b + i]))) > 1) {
+                ++bad;
+            }
+        }
+    }
+    for (; b < nbytes; ++b) {
+        if (gv[b] != rv[b]) ++bad;
     }
     std::printf("%s: %d byte mismatches out of %zu\n", label, bad, nbytes);
     return bad;

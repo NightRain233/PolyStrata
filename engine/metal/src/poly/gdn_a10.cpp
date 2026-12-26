@@ -711,10 +711,9 @@ kernel void q4_gdn_state_reg_ro_128_seqs_p8_f4(
 bool gdn_ro_seqs_p8_flag_on() noexcept {
     const int ov = g_override_gdn_ro_seqs_p8.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
-        return metal_detail::parse_optional_bool_env("STRATA_METAL_GDN_RO_SEQS_P8") == 1;
-    }();
-    return env_on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_GDN_RO_SEQS_P8");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().gdn_ro_seqs_p8;
 }
 
 bool gdn_a10_fused_ro_raw(int p_tiles, const float* qkv_gate, const float* beta_alpha, const float* conv_w,

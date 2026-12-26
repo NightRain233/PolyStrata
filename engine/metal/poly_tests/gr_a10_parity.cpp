@@ -3069,6 +3069,89 @@ int test_down_inj_simt_k8_parity(g::Stream s, bool is_a10) {
             std::printf("FAIL 32B policy: metal_planar_q8_k8_env_allowed mismatch\n");
             ++bad;
         }
+
+        // Verify gr_a10_down_inj_simt_k8_cap8 gating contract across synthetic Apple10 tiers:
+        // - 0-env apple10-64g+ (autotune=1): capped to rows <= 8
+        // - explicit override(1) on apple10-64g+: uncapped (rows <= 32)
+        // - override(0) or autotune=0 on apple10-64g+: disabled for all rows
+        // - 0-env apple10-base-64g+ (40c, 64 GiB): disabled for all rows (zero Layer 1 leakage)
+        // - 0-env apple10-ultra-96g+ (autotune=1): uncapped (rows <= 32)
+        if (!raw_env || !*raw_env) {
+            auto make_topo = [](int cores, uint64_t ram_gib) {
+                md::MetalHwTopo t{};
+                t.is_apple10 = true;
+                t.gpu_gen = 17;
+                t.gpu_cores = cores;
+                t.host_ram_bytes = ram_gib << 30;
+                return t;
+            };
+            const md::MetalHwTopo pro_64g = make_topo(20, 64);
+            const md::MetalHwTopo max_40c_64g = make_topo(40, 64);
+            const md::MetalHwTopo ultra_256g = make_topo(64, 256);
+
+            md::set_hw_topo_override_for_test(&pro_64g);
+            md::set_metal_autotune_override_for_test(1);
+            p::metal_gr_a10_set_down_inj_simt_k8_override(-1);
+            if (!md::metal_tier_defaults_now().gr_a10_down_inj_simt_k8_cap8 ||
+                !md::gr_a10_down_inj_simt_k8_row_allowed(1) ||
+                !md::gr_a10_down_inj_simt_k8_row_allowed(8) ||
+                md::gr_a10_down_inj_simt_k8_row_allowed(9) ||
+                md::gr_a10_down_inj_simt_k8_row_allowed(16) ||
+                md::gr_a10_down_inj_simt_k8_row_allowed(32)) {
+                std::printf("FAIL 32B policy: apple10-64g+ 0-env must cap down_inj_simt_k8 to rows <= 8\n");
+                ++bad;
+            }
+            p::metal_gr_a10_set_down_inj_simt_k8_override(1);
+            if (!md::gr_a10_down_inj_simt_k8_row_allowed(8) ||
+                !md::gr_a10_down_inj_simt_k8_row_allowed(9) ||
+                !md::gr_a10_down_inj_simt_k8_row_allowed(16) ||
+                !md::gr_a10_down_inj_simt_k8_row_allowed(32)) {
+                std::printf("FAIL 32B policy: explicit override(1) on apple10-64g+ must stay uncapped\n");
+                ++bad;
+            }
+            p::metal_gr_a10_set_down_inj_simt_k8_override(0);
+            if (md::gr_a10_down_inj_simt_k8_row_allowed(1) ||
+                md::gr_a10_down_inj_simt_k8_row_allowed(8) ||
+                md::gr_a10_down_inj_simt_k8_row_allowed(16)) {
+                std::printf("FAIL 32B policy: explicit override(0) on apple10-64g+ must disable all rows\n");
+                ++bad;
+            }
+            p::metal_gr_a10_set_down_inj_simt_k8_override(-1);
+            md::set_metal_autotune_override_for_test(0);
+            if (md::metal_tier_defaults_now().gr_a10_down_inj_simt_k8_cap8 ||
+                md::gr_a10_down_inj_simt_k8_row_allowed(1) ||
+                md::gr_a10_down_inj_simt_k8_row_allowed(8) ||
+                md::gr_a10_down_inj_simt_k8_row_allowed(16)) {
+                std::printf("FAIL 32B policy: autotune=0 on apple10-64g+ must disable down_inj_simt_k8\n");
+                ++bad;
+            }
+
+            md::set_hw_topo_override_for_test(&max_40c_64g);
+            md::set_metal_autotune_override_for_test(1);
+            p::metal_gr_a10_set_down_inj_simt_k8_override(-1);
+            if (md::metal_tier_defaults_now().gr_a10_down_inj_simt_k8 ||
+                md::metal_tier_defaults_now().gr_a10_down_inj_simt_k8_cap8 ||
+                md::gr_a10_down_inj_simt_k8_row_allowed(1) ||
+                md::gr_a10_down_inj_simt_k8_row_allowed(8)) {
+                std::printf("FAIL 32B policy: apple10-base-64g+ 0-env must keep down_inj_simt_k8 disabled\n");
+                ++bad;
+            }
+
+            md::set_hw_topo_override_for_test(&ultra_256g);
+            md::set_metal_autotune_override_for_test(1);
+            p::metal_gr_a10_set_down_inj_simt_k8_override(-1);
+            if (md::metal_tier_defaults_now().gr_a10_down_inj_simt_k8_cap8 ||
+                !md::gr_a10_down_inj_simt_k8_row_allowed(8) ||
+                !md::gr_a10_down_inj_simt_k8_row_allowed(9) ||
+                !md::gr_a10_down_inj_simt_k8_row_allowed(16) ||
+                !md::gr_a10_down_inj_simt_k8_row_allowed(32)) {
+                std::printf("FAIL 32B policy: apple10-ultra-96g+ 0-env must stay uncapped\n");
+                ++bad;
+            }
+
+            md::set_hw_topo_override_for_test(nullptr);
+            md::set_metal_autotune_override_for_test(-1);
+        }
         p::metal_gr_a10_set_down_inj_simt_k8_override(-1);
     }
 
