@@ -734,6 +734,9 @@ def _tok_has_special_near(tok, prompt: str, lo: int, hi: int) -> bool:
     hi = min(len(prompt), hi)
     if lo >= hi:
         return False
+    has_sp = getattr(tok, "has_special_in_range", None)
+    if has_sp is not None:
+        return has_sp(prompt, lo, hi)
     sp_re = getattr(tok, "_special_re", None)
     if sp_re is not None:
         return sp_re.search(prompt, lo, hi) is not None

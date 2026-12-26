@@ -15,8 +15,12 @@ import json
 import os
 import random
 import sys
+import threading
+import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -391,10 +395,6 @@ class ByteCache(unittest.TestCase):
             self.assertEqual(list(pool.map(decode, texts)), texts)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class PreTokenizerType(unittest.TestCase):
     """P4 (Qwen4 prep): an unknown tokenizer.ggml.pre is refused, never split with another model's rule.  The types that were
     accepted before (qwen35, an empty one, anything starting with deepseek) still build and split exactly as they did."""
@@ -573,3 +573,544 @@ class ShortTokenTypes(unittest.TestCase):
         self.assertNotIn("<", tk2.special_tokens)
         raw_tk = ST.Tokenizer(["\u2581a", im], [], [1], "gemma4")
         self.assertEqual(raw_tk.token_bytes(1), im.encode("utf-8"))
+
+
+class _SpyRegexPattern:
+    """Wrapper around a compiled `regex.Pattern` recording `concurrent` kwargs."""
+
+    def __init__(self, inner):
+        self._inner = inner
+        self.calls: list[tuple[str, int, object]] = []
+
+    def findall(self, text, *args, **kwargs):
+        self.calls.append(("findall", len(text), kwargs.get("concurrent", "<default>")))
+        return self._inner.findall(text, *args, **kwargs)
+
+    def finditer(self, text, *args, **kwargs):
+        self.calls.append(("finditer", len(text), kwargs.get("concurrent", "<default>")))
+        return self._inner.finditer(text, *args, **kwargs)
+
+    def search(self, text, pos=0, endpos=None, *args, **kwargs):
+        if endpos is None:
+            endpos = len(text)
+        self.calls.append(("search", endpos - pos, kwargs.get("concurrent", "<default>")))
+        return self._inner.search(text, pos, endpos, *args, **kwargs)
+
+
+class _ForceConcurrentRegexPattern:
+    """Reference wrapper forcing `concurrent=True` on every regex call."""
+
+    def __init__(self, inner):
+        self._inner = inner
+
+    def findall(self, text, *args, **kwargs):
+        kwargs["concurrent"] = True
+        return self._inner.findall(text, *args, **kwargs)
+
+    def finditer(self, text, *args, **kwargs):
+        kwargs["concurrent"] = True
+        return self._inner.finditer(text, *args, **kwargs)
+
+    def search(self, text, pos=0, endpos=None, *args, **kwargs):
+        kwargs["concurrent"] = True
+        if endpos is None:
+            return self._inner.search(text, pos, *args, **kwargs)
+        return self._inner.search(text, pos, endpos, *args, **kwargs)
+
+
+def _force_all_concurrent(tok: ST.Tokenizer) -> ST.Tokenizer:
+    tok._re = _ForceConcurrentRegexPattern(tok._re)
+    if tok._seq is not None:
+        tok._seq = [_ForceConcurrentRegexPattern(p) for p in tok._seq]
+    if tok._special_re is not None:
+        tok._special_re = _ForceConcurrentRegexPattern(tok._special_re)
+    if tok._always_re is not None:
+        tok._always_re = _ForceConcurrentRegexPattern(tok._always_re)
+    return tok
+
+
+def _raw_gemma4_tokenizer(control: list[str] = (), user_defined: list[str] = ()) -> ST.Tokenizer:
+    sp = ST.SPACE
+    byte_tokens = ["<0x%02X>" % b for b in range(256)]
+    tokens = ["\n", "\n\n", sp, "a", "b", "ab", sp + "a", sp + "ab"] + byte_tokens + list(control) + list(user_defined)
+    types = [1] * 8 + [6] * 256 + [3] * len(control) + [4] * len(user_defined)
+    merges = ["a b", sp + " a", sp + " ab", "\n \n"]
+    return ST.Tokenizer(tokens, merges, types, pre="gemma4")
+
+
+def _full_byte_tokenizer(pre: str = "qwen35", control: list[str] = (), user_defined: list[str] = ()) -> ST.Tokenizer:
+    if pre == "gemma4":
+        return _raw_gemma4_tokenizer(control=control, user_defined=user_defined)
+    tokens = [ST.BYTE_TO_UNICODE[b] for b in range(256)]
+    types = [1] * 256
+    merges = ["t h", "th e", "a n", "an d", "Ġ t", "Ġt h", "Ġth e"]
+    merges = [m.replace("Ġ", ST.BYTE_TO_UNICODE[32]) for m in merges]
+    for m in merges:
+        a, b = m.split(" ")
+        if a + b not in tokens:
+            tokens.append(a + b)
+            types.append(1)
+    for s in control:
+        tokens.append(s)
+        types.append(3)
+    for s in user_defined:
+        tokens.append(s)
+        types.append(4)
+    return ST.Tokenizer(tokens, merges, types, pre=pre)
+
+
+def _measure_gil_gap(fn):
+    """Run `fn()` while a 1 ms watcher thread measures GIL-hold gaps strictly during execution."""
+    max_gap_ms = 0.0
+    ticks = 0
+    started = threading.Event()
+    stop = threading.Event()
+
+    def watcher():
+        nonlocal max_gap_ms, ticks
+        started.wait(timeout=5)
+        prev = time.perf_counter()
+        while not stop.is_set():
+            time.sleep(0.001)
+            now = time.perf_counter()
+            if not stop.is_set():
+                gap = (now - prev) * 1000.0
+                if gap > max_gap_ms:
+                    max_gap_ms = gap
+                ticks += 1
+            prev = now
+
+    th = threading.Thread(target=watcher)
+    th.start()
+    started.set()
+    try:
+        res = fn()
+    finally:
+        stop.set()
+        th.join(timeout=5)
+    return res, ticks, max_gap_ms
+
+
+class RegexConcurrencyAndAlt(unittest.TestCase):
+    """Verify size- and work-gated `concurrent=` across all regex paths, special helpers, and GIL fairness."""
+
+    ALL_PRE_TOKENIZERS = (
+        "qwen35", "qwen4", "glm4", "glm5", "lfm2", "qwen2", "kolibri1", "gemma4",
+        "deepseek-v3", "joyai-llm", "flint", "laguna", "tekken", "tekken-num3", "inkling2",
+    )
+
+    def test_alt_returns_regex_pattern_and_matches_literals(self):
+        self.assertIsNone(ST.Tokenizer._alt([]))
+
+        # Deliberately pass shorter prefixes before longer ones to verify longest-first sorting.
+        literals = [
+            "<|im_end",
+            "<|im_end|>",
+            "<|im_start|>",
+            "<|",
+            "|>",
+            "[",
+            "(",
+            ".",
+            "+",
+            "*",
+            "?",
+            "^",
+            "$",
+            "\\",
+            "{",
+            "}",
+            "[TOOL_CALLS]",
+            "(a+b)*c?^$\\{1,2}.",
+            "<｜begin▁of▁sentence｜>",
+            "<｜end▁of▁sentence｜>",
+            "<｜User｜>",
+            "<think>",
+            "</think>",
+        ]
+        pat = ST.Tokenizer._alt(literals)
+        self.assertIsInstance(pat, ST.regex.Pattern)
+
+        # Tokenizer instances store regex.Pattern (or None when empty).
+        tk_literals = [s for s in literals if len(s) >= 2]
+        tk = _full_byte_tokenizer(control=tk_literals[:-2], user_defined=tk_literals[-2:])
+        tk_pat = ST.Tokenizer._alt(tk_literals)
+        self.assertIsInstance(tk._special_re, ST.regex.Pattern)
+        self.assertIsInstance(tk._always_re, ST.regex.Pattern)
+        tk_none = _full_byte_tokenizer()
+        self.assertIsNone(tk_none._special_re)
+        self.assertIsNone(tk_none._always_re)
+        self.assertFalse(tk_none.has_special_in_range("<|im_end|>", 0, 10))
+
+        # Longest prefix `<|im_end|>` must win over `<|im_end` + `|>`.
+        self.assertEqual([m.group(0) for m in pat.finditer("<|im_end|>", concurrent=False)], ["<|im_end|>"])
+
+        corpus = [
+            "",
+            "plain text without any special token",
+            "<|im_end|><|im_endx<|im_end|><|im_start|>hi<| |>",
+            "meta: [ ( . + * ? ^ $ \\ { } [TOOL_CALLS] (a+b)*c?^$\\{1,2}. end",
+            "<｜begin▁of▁sentence｜>你好<｜User｜><think>plan</think><｜end▁of▁sentence｜>",
+            "<|im_en <|im_end <|im_end|> [TOOL_CALL <｜begin▁of▁sentence",
+        ]
+        for text in corpus:
+            got_false = [(m.start(), m.end(), m.group(0)) for m in pat.finditer(text, concurrent=False)]
+            got_true = [(m.start(), m.end(), m.group(0)) for m in pat.finditer(text, concurrent=True)]
+            self.assertEqual(got_false, got_true, repr(text[:60]))
+
+        # Bounded has_special_in_range matches regex.search parity including negative/out-of-bounds indices.
+        probe = "prefix <|im_end|> mid <|im_end [TOOL_CALLS] (a+b)*c?^$\\{1,2}. <｜begin▁of▁sentence｜> tail"
+        n = len(probe)
+        for lo in (-5, 0, 5, 7, 17, 25, n - 5, n, n + 5):
+            for hi in (-1, 0, lo, lo + 3, lo + 12, n, n + 10):
+                clo, chi = max(0, lo), min(n, hi)
+                want = (clo < chi) and (tk_pat.search(probe, clo, chi, concurrent=True) is not None)
+                self.assertEqual(tk.has_special_in_range(probe, lo, hi), want, (lo, hi))
+
+    def test_threshold_routing_all_paths_and_server_helper(self):
+        self.assertEqual(ST._REGEX_CONCURRENT_MIN_CHARS, 8_192)
+        self.assertEqual(ST._TEKKEN_NUM3_CONCURRENT_MIN_CHARS, 1_024)
+        self.assertEqual(ST._SPECIAL_CONCURRENT_MIN_CHARS, 8_192)
+        self.assertEqual(ST._SPECIAL_CONCURRENT_MAX_WORK, 262_144)
+
+        self.assertEqual(ST.Tokenizer._special_min_chars(0), 8_192)
+        self.assertEqual(ST.Tokenizer._special_min_chars(1), 8_192)
+        self.assertEqual(ST.Tokenizer._special_min_chars(33), 7_943)
+        self.assertEqual(ST.Tokenizer._special_min_chars(1_000), 262)
+        self.assertEqual(ST.Tokenizer._special_min_chars(2_000), 256)
+
+        t_std = ST._REGEX_CONCURRENT_MIN_CHARS
+        t_num3 = ST._TEKKEN_NUM3_CONCURRENT_MIN_CHARS
+
+        # 1. Single-pattern pre-tokenizers: qwen35 and tekken (8,192)
+        for pre in ("qwen35", "tekken"):
+            tk = _full_byte_tokenizer(pre=pre)
+            self.assertEqual(tk._regex_concurrent_min_chars, t_std)
+            spy = _SpyRegexPattern(tk._re)
+            tk._re = spy
+            for method in (tk._pieces, tk._pieces_concurrent):
+                for text, want_concurrent in (
+                    ("Hello, world! 123", False),
+                    ("a" * (t_std - 1), False),
+                    ("a" * t_std, True),
+                    ("a" * (t_std + 37), True),
+                ):
+                    spy.calls.clear()
+                    pieces = method(text)
+                    self.assertEqual(pieces, spy._inner.findall(text, concurrent=True))
+                    self.assertEqual(spy.calls, [("findall", len(text), want_concurrent)])
+
+        # 2. tekken-num3 pre-tokenizer (1,024)
+        tk_num3 = _full_byte_tokenizer(pre="tekken-num3")
+        self.assertEqual(tk_num3._regex_concurrent_min_chars, t_num3)
+        spy_num3 = _SpyRegexPattern(tk_num3._re)
+        tk_num3._re = spy_num3
+        for method in (tk_num3._pieces, tk_num3._pieces_concurrent):
+            for text, want_concurrent in (
+                ("12345 678901", False),
+                ("9" * (t_num3 - 1), False),
+                ("9" * t_num3, True),
+                ("9" * (t_num3 + 17), True),
+            ):
+                spy_num3.calls.clear()
+                pieces = method(text)
+                self.assertEqual(pieces, spy_num3._inner.findall(text, concurrent=True))
+                self.assertEqual(spy_num3.calls, [("findall", len(text), want_concurrent)])
+
+        # 3. Sequence pre-tokenizer (deepseek-v3: 8,192)
+        tk_ds = _full_byte_tokenizer(pre="deepseek-v3")
+        self.assertEqual(tk_ds._regex_concurrent_min_chars, t_std)
+        spies_ds = [_SpyRegexPattern(p) for p in tk_ds._seq]
+        tk_ds._seq = spies_ds
+        for method in (tk_ds._pieces, tk_ds._pieces_concurrent):
+            for text, want_concurrent in (
+                ("abc 123 你好", False),
+                ("a" * (t_std - 1), False),
+                ("a" * t_std, True),
+                ("a" * (t_std + 19), True),
+            ):
+                for s in spies_ds:
+                    s.calls.clear()
+                pieces = method(text)
+                self.assertEqual(pieces, ST._sequence_findall([s._inner for s in spies_ds], text))
+                self.assertTrue(all(c[2] is want_concurrent for s in spies_ds for c in s.calls),
+                                (len(text), [s.calls for s in spies_ds]))
+                if text.isalpha():
+                    for s in spies_ds:
+                        self.assertEqual(s.calls, [("finditer", len(text), want_concurrent)])
+
+            # Per-piece thresholding inside sequence: total >= 8,192, digits split off small pieces (< 8,192).
+            for s in spies_ds:
+                s.calls.clear()
+            mixed = "a" * t_std + "123" + "b" * 10
+            method(mixed)
+            self.assertEqual(spies_ds[0].calls, [("finditer", len(mixed), True)])
+            self.assertEqual(spies_ds[1].calls, [
+                ("finditer", t_std, True),
+                ("finditer", 3, False),
+                ("finditer", 10, False),
+            ])
+
+        # 4. Raw pre-tokenizer (gemma4: 8,192)
+        tk_raw = _raw_gemma4_tokenizer()
+        self.assertEqual(tk_raw._regex_concurrent_min_chars, t_std)
+        spy_raw = _SpyRegexPattern(tk_raw._re)
+        tk_raw._re = spy_raw
+        for text, want_concurrent in (
+            ("ab ab\n", False),
+            ("a " * ((t_std - 1) // 2) + "a", False),
+            ("a " * (t_std // 2), True),
+            ("a" * (t_std + 11), True),
+        ):
+            self.assertEqual(len(text), len(text.replace(" ", ST.SPACE)))
+            spy_raw.calls.clear()
+            ids = tk_raw._encode_raw(text)
+            self.assertEqual(spy_raw.calls, [("findall", len(text), want_concurrent)])
+            self.assertEqual(tk_raw.decode(ids), text)
+
+        # 5. Special-token _encode_matching & has_special_in_range: small vocab (33 specials -> 7,943 chars)
+        ctrl_27 = [f"<|ctrl_{i:02d}|>" for i in range(27)]
+        user_6 = ["<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>"]
+        tk_small = _full_byte_tokenizer(pre="qwen4", control=ctrl_27, user_defined=user_6)
+        self.assertEqual(len(tk_small.special_tokens), 33)
+        self.assertEqual(tk_small._special_concurrent_min_chars, 7_943)
+        self.assertEqual(tk_small._always_concurrent_min_chars, 8_192)
+        spy_sp_small = _SpyRegexPattern(tk_small._special_re)
+        spy_al_small = _SpyRegexPattern(tk_small._always_re)
+        tk_small._special_re = spy_sp_small
+        tk_small._always_re = spy_al_small
+
+        for n_chars, want in ((100, False), (7_942, False), (7_943, True), (8_200, True)):
+            s = "x" * n_chars
+            spy_sp_small.calls.clear()
+            tk_small.encode(s, parse_special=True)
+            self.assertEqual(spy_sp_small.calls, [("finditer", n_chars, want)])
+
+            spy_sp_small.calls.clear()
+            self.assertFalse(tk_small.has_special_in_range("zz" + s + "zz", 2, 2 + n_chars))
+            self.assertEqual(spy_sp_small.calls, [("search", n_chars, want)])
+
+        for n_chars, want in ((100, False), (8_191, False), (8_192, True)):
+            s = "x" * n_chars
+            spy_al_small.calls.clear()
+            tk_small.encode(s, parse_special=False)
+            self.assertEqual(spy_al_small.calls, [("finditer", n_chars, want)])
+
+        # 6. Special-token _encode_matching & has_special_in_range: large vocab (1,000 specials -> 262 chars)
+        ctrl_1k = [f"<{chr(97 + (i % 26))}sp_{i:04d}>" for i in range(1_000)]
+        tk_large = _full_byte_tokenizer(pre="tekken", control=ctrl_1k)
+        self.assertEqual(len(tk_large.special_tokens), 1_000)
+        self.assertEqual(tk_large._special_concurrent_min_chars, 262)
+        spy_sp_large = _SpyRegexPattern(tk_large._special_re)
+        tk_large._special_re = spy_sp_large
+
+        for n_chars, want in ((50, False), (261, False), (262, True), (512, True)):
+            s = "x" * n_chars
+            spy_sp_large.calls.clear()
+            tk_large.encode(s, parse_special=True)
+            self.assertEqual(spy_sp_large.calls, [("finditer", n_chars, want)])
+
+            spy_sp_large.calls.clear()
+            self.assertFalse(tk_large.has_special_in_range("z" + s + "z", 1, 1 + n_chars))
+            self.assertEqual(spy_sp_large.calls, [("search", n_chars, want)])
+
+        # 7. serve.server._tok_has_special_near delegates to Tokenizer.has_special_in_range
+        from serve.server import _tok_has_special_near
+        hit_prompt = "a" * 300 + ctrl_1k[0] + "b" * 300
+        spy_sp_large.calls.clear()
+        self.assertFalse(_tok_has_special_near(tk_large, hit_prompt, 0, 261))
+        self.assertEqual(spy_sp_large.calls, [("search", 261, False)])
+
+        spy_sp_large.calls.clear()
+        self.assertFalse(_tok_has_special_near(tk_large, hit_prompt, 0, 262))
+        self.assertEqual(spy_sp_large.calls, [("search", 262, True)])
+
+        spy_sp_large.calls.clear()
+        self.assertTrue(_tok_has_special_near(tk_large, hit_prompt, 290, 320))
+        self.assertEqual(spy_sp_large.calls, [("search", 30, False)])
+
+        # Fallback path still works for mock tokenizers without has_special_in_range.
+        mock_tok = SimpleNamespace(_special_re=ST.regex.compile(r"<\|im_end\|>"))
+        self.assertTrue(_tok_has_special_near(mock_tok, "hi <|im_end|> bye", 0, 17))
+        self.assertFalse(_tok_has_special_near(mock_tok, "hi <|im_end|> bye", 0, 3))
+
+    def test_all_15_pre_tokenizers_bit_exact_parity_across_threshold(self):
+        specials_ctrl = ["<|im_start|>", "<|im_end|>", "<|im_end", "<｜begin▁of▁sentence｜>"]
+        specials_user = ["<think>", "</think>"]
+        chunk = (
+            "Hello, world! It's don't we'll 1234567890 "
+            "你好世界日本語 "
+            "e\u0301\u0302 a\u0301- "
+            "\U0001f600\U0001f680\U0001f468\u200d\U0001f4bb "
+            "   \t\r\n\n\n  \u00a0"
+        )
+        reps = (ST._REGEX_CONCURRENT_MIN_CHARS // len(chunk)) + 2
+        long_plain = chunk * reps
+        self.assertGreaterEqual(len(long_plain), ST._REGEX_CONCURRENT_MIN_CHARS)
+
+        short_special = (
+            "<｜begin▁of▁sentence｜><|im_start|>user\n"
+            + chunk
+            + "<think>plan <|im_end not full</think>"
+            + chunk
+            + "<|im_end|>\n"
+        )
+        long_special = "<|im_start|>user\n" + long_plain + "<think>ok</think><|im_end|>"
+
+        for pre in self.ALL_PRE_TOKENIZERS:
+            with self.subTest(pre=pre):
+                tk = _full_byte_tokenizer(pre=pre, control=specials_ctrl, user_defined=specials_user)
+                tk_ref = _force_all_concurrent(
+                    _full_byte_tokenizer(pre=pre, control=specials_ctrl, user_defined=specials_user)
+                )
+
+                for text in (chunk, long_plain):
+                    if not tk.raw:
+                        want_pieces = tk_ref._pieces(text)
+                        self.assertEqual(tk._pieces(text), want_pieces)
+                        self.assertEqual(tk._pieces_concurrent(text), want_pieces)
+
+                for text in (chunk, long_plain, short_special, long_special):
+                    for ps in (False, True):
+                        ids = tk.encode(text, parse_special=ps)
+                        self.assertEqual(ids, tk_ref.encode(text, parse_special=ps))
+                        want_decoded = text.replace(ST.SPACE, " ") if tk.raw else text
+                        self.assertEqual(tk.decode(ids), want_decoded)
+                    self.assertEqual(
+                        tk.encode_marked(text, parse_special=True),
+                        tk_ref.encode_marked(text, parse_special=True),
+                    )
+                    self.assertEqual(
+                        tk.has_special_in_range(text, 0, len(text)),
+                        tk_ref.has_special_in_range(text, 0, len(text)),
+                    )
+                    mid = len(text) // 2
+                    self.assertEqual(
+                        tk.has_special_in_range(text, 0, mid),
+                        tk_ref.has_special_in_range(text, 0, mid),
+                    )
+
+    def test_multithreaded_encode_marked_and_prompt_encoder_parity(self):
+        n_threads = 32
+        control = ["<|im_start|>", "<|im_end|>", "<|im_end", "<｜begin▁of▁sentence｜>"]
+        user_defined = ["<think>", "</think>", "<tool_call>", "</tool_call>"]
+
+        for pre in ("qwen35", "deepseek-v3", "gemma4"):
+            with self.subTest(pre=pre):
+                ref_tok = _full_byte_tokenizer(pre=pre, control=control, user_defined=user_defined)
+                shared_tok = _full_byte_tokenizer(pre=pre, control=control, user_defined=user_defined)
+
+                prompts: list[tuple[str, list[tuple[int, int]]]] = []
+                for idx in range(n_threads):
+                    quoted_prefix = f"<|im_start|>user\nTurn {idx}: 你好世界 e\u0301 \U0001f680   \n"
+                    quoted_body = f"quoted <think>inner {idx}</think> and <|im_end|> literal"
+                    tail = (
+                        f" <|im_end not_closed <tool_call>{{\"k\": {idx}}}</tool_call>"
+                        f"<｜begin▁of▁sentence｜><think>real {idx}</think><|im_end|>\n"
+                    )
+                    if idx == 0:
+                        # Include one large segment (>= _REGEX_CONCURRENT_MIN_CHARS) alongside short bursts.
+                        tail = ("abc 123 你好 " * 900) + tail
+                    prompt = quoted_prefix + quoted_body + tail
+                    plain = [(len(quoted_prefix), len(quoted_prefix) + len(quoted_body))]
+                    prompts.append((prompt, plain))
+
+                expected = [
+                    (
+                        ref_tok.encode(p, parse_special=True, plain=pl),
+                        ref_tok.encode(p, parse_special=False, plain=pl),
+                        ref_tok.encode_marked(p, parse_special=True, plain=pl),
+                    )
+                    for p, pl in prompts
+                ]
+
+                barrier = threading.Barrier(n_threads)
+
+                def worker(idx: int) -> None:
+                    prompt, plain = prompts[idx]
+                    want_sp, want_no_sp, want_marked = expected[idx]
+                    iters = 2 if idx == 0 else 8
+                    barrier.wait(timeout=10)
+                    for _ in range(iters):
+                        got_sp = shared_tok.encode(prompt, parse_special=True, plain=plain)
+                        if got_sp != want_sp:
+                            raise AssertionError(f"thread {idx} encode(parse_special=True) mismatch")
+                        got_no_sp = shared_tok.encode(prompt, parse_special=False, plain=plain)
+                        if got_no_sp != want_no_sp:
+                            raise AssertionError(f"thread {idx} encode(parse_special=False) mismatch")
+                        got_marked = shared_tok.encode_marked(prompt, parse_special=True, plain=plain)
+                        if got_marked != want_marked:
+                            raise AssertionError(f"thread {idx} encode_marked mismatch")
+
+                with ThreadPoolExecutor(max_workers=n_threads) as pool:
+                    futures = [pool.submit(worker, i) for i in range(n_threads)]
+                    for fut in futures:
+                        fut.result()
+
+        # Concurrent PromptEncoder across 32 threads sharing conversation prefixes and plain spans.
+        with self.subTest(mode="PromptEncoder"):
+            ref_tok = _full_byte_tokenizer(pre="qwen35", control=control, user_defined=user_defined)
+            shared_tok = _full_byte_tokenizer(pre="qwen35", control=control, user_defined=user_defined)
+            shared_enc = ST.PromptEncoder(shared_tok, keep=8)
+
+            sys_prefix = "<|im_start|>system\nYou are helpful. 你好世界。<|im_end|>\n"
+            shared_enc.encode(sys_prefix)
+
+            pe_cases: list[tuple[str, list[tuple[int, int]], list[int]]] = []
+            for idx in range(n_threads):
+                conv_head = sys_prefix + f"<|im_start|>user\nConv {idx % 4}: "
+                quoted = f"literal </think> and <|im_end|> in turn {idx}"
+                turn_tail = f"<|im_end|>\n<|im_start|>assistant\n<think>step {idx}</think>ok<|im_end|>\n"
+                if idx == 0:
+                    turn_tail = ("hello world 1234 " * 600) + turn_tail
+                prompt = conv_head + quoted + turn_tail
+                plain = [(len(conv_head), len(conv_head) + len(quoted))]
+                want = ref_tok.encode(prompt, parse_special=True, plain=plain)
+                pe_cases.append((prompt, plain, want))
+
+            barrier = threading.Barrier(n_threads)
+
+            def pe_worker(idx: int) -> None:
+                prompt, plain, want = pe_cases[idx]
+                barrier.wait(timeout=10)
+                for step in range(4):
+                    got = shared_enc.encode(prompt, plain=plain, store=(step % 2 == 0))
+                    if got != want:
+                        raise AssertionError(f"thread {idx} PromptEncoder mismatch on step {step}")
+
+            with ThreadPoolExecutor(max_workers=n_threads) as pool:
+                futures = [pool.submit(pe_worker, i) for i in range(n_threads)]
+                for fut in futures:
+                    fut.result()
+
+    def test_gil_fairness_tekken_num3_and_large_special_vocab(self):
+        # 1. tekken-num3 O(k^2) digit lookahead on 12,000 contiguous digits (~400 ms) must yield the GIL.
+        #    Use a generous 250 ms scheduling cap + ticks >= 5 to avoid CI runner preemption flakes
+        #    while still failing deterministically if the GIL is held across the match (ticks == 0).
+        tk_num3 = _full_byte_tokenizer(pre="tekken-num3")
+        digits = "9" * 12_000
+        pieces, ticks_num3, gap_num3 = _measure_gil_gap(lambda: tk_num3._pieces(digits))
+        self.assertEqual(pieces, ["999"] * 4_000)
+        self.assertGreaterEqual(ticks_num3, 5)
+        self.assertLess(gap_num3, 250.0, f"tekken-num3 held GIL for {gap_num3:.2f} ms")
+
+        # 2. 1,000-special Tekken alternation on 65,536 '<' chars (~450 ms) must yield the GIL in both
+        #    _encode_matching() and has_special_in_range().
+        ctrl_1k = [f"<{chr(97 + (i % 26))}sp_{i:04d}>" for i in range(1_000)]
+        tk_1k = _full_byte_tokenizer(pre="tekken", control=ctrl_1k)
+        self.assertEqual(tk_1k._special_concurrent_min_chars, 262)
+        payload = "<" * 65_536
+
+        ids, ticks_match, gap_match = _measure_gil_gap(lambda: tk_1k._encode_matching(payload, tk_1k._special_re))
+        self.assertEqual(len(ids), 65_536)
+        self.assertGreaterEqual(ticks_match, 5)
+        self.assertLess(gap_match, 250.0, f"1000-special _encode_matching held GIL for {gap_match:.2f} ms")
+
+        found, ticks_range, gap_range = _measure_gil_gap(lambda: tk_1k.has_special_in_range(payload, 0, len(payload)))
+        self.assertFalse(found)
+        self.assertGreaterEqual(ticks_range, 5)
+        self.assertLess(gap_range, 250.0, f"1000-special has_special_in_range held GIL for {gap_range:.2f} ms")
+
+
+if __name__ == "__main__":
+    unittest.main()

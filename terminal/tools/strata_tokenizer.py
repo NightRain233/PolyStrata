@@ -29,6 +29,19 @@ import threading
 
 import regex
 
+# `mrab-regex` defaults `concurrent=None` to `True`, releasing and reacquiring the GIL on every match iteration.
+# Below these character thresholds a scan finishes in < 4 ms (under CPython's 5 ms GIL switch interval), so
+# `concurrent=False` eliminates per-match GIL ping-pong under concurrent bursts while `concurrent=True` still
+# yields the GIL for larger inputs and high-backtracking / large-alternation scans.
+_REGEX_CONCURRENT_MIN_CHARS = 8_192
+# `tekken-num3`'s `(?=(?:\p{N}{3})*(?!\p{N}))` lookahead is O(k^2) on contiguous digits (1,023 digits ~2.8 ms).
+_TEKKEN_NUM3_CONCURRENT_MIN_CHARS = 1_024
+# Special-token alternation scans scale with `len(text) * len(literals)`: cap non-concurrent work at 262,144
+# char-literals (min 256 chars) so both 33-special Qwen4 (7,943 chars) and 1,000-special Tekken (262 chars)
+# stay < 4 ms while larger inputs yield the GIL.
+_SPECIAL_CONCURRENT_MIN_CHARS = 8_192
+_SPECIAL_CONCURRENT_MAX_WORK = 262_144
+
 _FAST_BPE_MOD = None
 _FAST_BPE_TRIED = False
 
@@ -325,6 +338,9 @@ class Tokenizer:
         self.ignore_merges = pre in IGNORE_MERGES
         self._re = regex.compile(self.pre_pattern)
         self._seq = [regex.compile(x) for x in self.pre_sequence] if self.pre_sequence else None
+        self._regex_concurrent_min_chars = (
+            _TEKKEN_NUM3_CONCURRENT_MIN_CHARS if pre == "tekken-num3" else _REGEX_CONCURRENT_MIN_CHARS
+        )
         self._split = self._pieces                       # the Strata project's name for it
 
         # The literals matched directly instead of being run through BPE.  GGUF token types: 3 = CONTROL,
@@ -373,6 +389,8 @@ class Tokenizer:
         # token containing regex metacharacters (several do: `<|`, `[`, `(`) is matched literally.
         self._always_re = self._alt(always)
         self._special_re = self._alt(list(self.special_tokens))
+        self._always_concurrent_min_chars = self._special_min_chars(len(always))
+        self._special_concurrent_min_chars = self._special_min_chars(len(self.special_tokens))
         # Initialize once, rather than allocating a default dict and looking it up
         # through __dict__.setdefault on each encoded segment or decoded token.
         self._piece_ids: dict[str, list[int]] = {}
@@ -420,7 +438,7 @@ class Tokenizer:
         try:
             for sample in samples:
                 want = self._encode_plain_py(sample)
-                got = fb.encode_pieces(self._pieces_concurrent(sample))
+                got = fb.encode_pieces(self._pieces(sample))
                 if got != want:
                     print(f"[strata] _fast_bpe canary mismatch on {sample[:32]!r} "
                           f"(got {len(got) if got is not None else None} ids vs {len(want)}); "
@@ -435,6 +453,12 @@ class Tokenizer:
         self._piece_ids.clear()
         fb.clear_cache()
         self._fast_bpe = fb
+
+    @staticmethod
+    def _special_min_chars(n_literals: int) -> int:
+        if n_literals <= 0:
+            return _SPECIAL_CONCURRENT_MIN_CHARS
+        return max(256, min(_SPECIAL_CONCURRENT_MIN_CHARS, _SPECIAL_CONCURRENT_MAX_WORK // n_literals))
 
     @staticmethod
     def _alt(literals: list[str]):
@@ -559,7 +583,8 @@ class Tokenizer:
         conversation that is sent again is mostly lines seen before: their ids are looked up, as below."""
         out: list[int] = []
         cache = self.__dict__.setdefault("_piece_ids", {})
-        for piece in self._re.findall(text.replace(" ", SPACE)):
+        raw_text = text.replace(" ", SPACE)
+        for piece in self._re.findall(raw_text, concurrent=len(raw_text) >= self._regex_concurrent_min_chars):
             got = cache.get(piece)
             if got is None:
                 if piece[0] == "\n" and piece in self.ids:
@@ -581,14 +606,15 @@ class Tokenizer:
     def _pieces(self, text: str) -> list[str]:
         """The pre-tokenizer's pieces: one pattern's matches, or a sequence's, where each pattern splits what the
         one before left into its matches and the text between them."""
+        min_chars = self._regex_concurrent_min_chars
         if not self._seq:
-            return self._re.findall(text)
+            return self._re.findall(text, concurrent=len(text) >= min_chars)
         pieces = [text]
         for pat in self._seq:
             out = []
             for piece in pieces:
                 at = 0
-                for m in pat.finditer(piece):
+                for m in pat.finditer(piece, concurrent=len(piece) >= min_chars):
                     if m.start() > at:
                         out.append(piece[at:m.start()])
                     if m.end() > m.start():
@@ -600,24 +626,9 @@ class Tokenizer:
         return pieces
 
     def _pieces_concurrent(self, text: str) -> list[str]:
-        """Same splitting rule as _pieces(), releasing the GIL inside `regex` via concurrent=True."""
-        if not self._seq:
-            return self._re.findall(text, concurrent=True)
-        pieces = [text]
-        for pat in self._seq:
-            out = []
-            for piece in pieces:
-                at = 0
-                for m in pat.finditer(piece, concurrent=True):
-                    if m.start() > at:
-                        out.append(piece[at:m.start()])
-                    if m.end() > m.start():
-                        out.append(m.group())
-                    at = m.end()
-                if at < len(piece):
-                    out.append(piece[at:])
-            pieces = out
-        return pieces
+        """Compatibility alias for _pieces(), which enables regex concurrent=True once a segment reaches
+        self._regex_concurrent_min_chars."""
+        return self._pieces(text)
 
     def _encode_plain_py(self, text: str) -> list[int]:
         out: list[int] = []
@@ -648,10 +659,21 @@ class Tokenizer:
             return self._encode_raw(text)
         fb = self._fast_bpe
         if fb is not None and _fast_bpe_enabled():
-            res = fb.encode_pieces(self._pieces_concurrent(text))
+            res = fb.encode_pieces(self._pieces(text))
             if res is not None:
                 return res
         return self._encode_plain_py(text)
+
+    def has_special_in_range(self, text: str, lo: int, hi: int) -> bool:
+        """True if any special token occurs within `text[lo:hi]`."""
+        pat = self._special_re
+        if pat is None:
+            return False
+        lo = max(0, lo)
+        hi = min(len(text), hi)
+        if lo >= hi:
+            return False
+        return pat.search(text, lo, hi, concurrent=(hi - lo) >= self._special_concurrent_min_chars) is not None
 
     def _encode_matching(self, text: str, pat, plain=(), marks: list | None = None) -> list[int]:
         """Encode `text`, emitting any literal `pat` matches as single tokens and BPE-ing the rest.
@@ -677,7 +699,8 @@ class Tokenizer:
             spans = iter(sorted(plain))
             upcoming = next(spans, None)
             plain_end = 0
-        for m in pat.finditer(text):
+        min_chars = self._always_concurrent_min_chars if pat is self._always_re else self._special_concurrent_min_chars
+        for m in pat.finditer(text, concurrent=len(text) >= min_chars):
             start = m.start()
             if span_sequence:
                 while upcoming is not None and upcoming[0] <= start:
