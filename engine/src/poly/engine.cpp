@@ -34893,6 +34893,26 @@ void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_car
     const bool nvfp4_down = nvfp4_fuse_on && !guard && Mmq::nvfp4(dt, ff);
     const bool use_nvfp4_scatter =
         nvfp4_down_scatter_eligible(nvfp4_down_scatter_enabled(), Mmq::nvfp4(dt, ff), n_embd_, ff, 1);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    const int ut = (int) L.u_type;
+    const bool gt_i8 = Mmq::int8(gt, n_embd_);
+    const bool iq3s_tc_on =
+        moe_iq3s_tc::enabled() && moe_iq3s_tc::device_supported() && cudaPeekAtLastError() == cudaSuccess;
+    const size_t exp_gu = (n_embd_ > 0 && ff > 0 && (n_embd_ % 256) == 0)
+                              ? (size_t) ff * (size_t) (n_embd_ / 256) * 110u
+                              : 0u;
+    const size_t exp_dn = (n_embd_ > 0 && ff > 0 && (ff % 256) == 0)
+                              ? (size_t) n_embd_ * (size_t) (ff / 256) * 110u
+                              : 0u;
+    // Matches Engine::scratch() / layout_prompt_buffers(): gu_ holds (cap_rows * n_used_ * 2 * n_ff_exp_) floats
+    // unless custom_moe_in_head() sets rr_buf = 0.
+    const size_t gu_cap_rows = prompt_lends_ ? (size_t) std::max(0, prompt_cap_rows_)
+                                             : (size_t) std::max(0, rows_);
+    const size_t scratch_cap_bytes =
+        (gu_ != nullptr && !custom_moe_in_head() && gu_cap_rows > 0 && n_used_ > 0 && ff2 > 0)
+            ? gu_cap_rows * (size_t) n_used_ * (size_t) ff2 * sizeof(float)
+            : 0u;
+#endif
     if (!use_nvfp4_scatter && (int) agg_tok_mark_.size() < win_tokens) {
         agg_tok_mark_.assign((size_t) win_tokens, 0u);
         agg_tok_pos_.assign((size_t) win_tokens, 0);
@@ -34952,6 +34972,38 @@ void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_car
                 dn_at_ok = (w_dn != nullptr) && (((uintptr_t) w_dn % 16) == 0) && ((stage_dn_step % 16) == 0);
             }
 
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+            const size_t iq3s_need_scratch =
+                iq3s_tc_on ? moe_iq3s_tc::required_scratch_bytes(m_sub, sub_rows) : 0u;
+            const bool iq3s_grid_ok =
+                ((size_t) m_sub + (size_t) (sub_rows / 64)) <= 65535u;
+            const bool iq3s_gu_sub_ok =
+                iq3s_tc_on && iq3s_grid_ok && gu_at_ok && !L.mixed() && !need_ex && !guard &&
+                gt_i8 && dt_i8 && gt == 21 && ut == 21 && L.gu_bytes == exp_gu && L.u_bytes == exp_gu &&
+                (L.gu_bytes & 15u) == 0 &&
+                (is_cached ? (gu2 == 2 * L.gu_bytes) : (stage_gu_step == 2 * L.gu_bytes)) &&
+                (n_embd_ % 256) == 0 && (ff % 256) == 0 && cuda_agg_xq_ != nullptr && mq2_ != nullptr &&
+                gu_ != nullptr && ((uintptr_t) gu_ & 3u) == 0 && win_tokens > 0 &&
+                ((uintptr_t) cuda_agg_xq_ & 15u) == 0 && ((uintptr_t) mq2_ & 15u) == 0 &&
+                scratch_cap_bytes >= iq3s_need_scratch && ((uintptr_t) w_gu & 15u) == 0 &&
+                cudaPeekAtLastError() == cudaSuccess;
+            const bool iq3s_dn_sub_ok =
+                iq3s_tc_on && iq3s_grid_ok && dn_at_ok && !L.mixed() && !guard && dt_i8 && dt == 21 &&
+                L.d_bytes == exp_dn && (L.d_bytes & 15u) == 0 &&
+                (is_cached ? ((gu2 & 15u) == 0 && ((uintptr_t) w_gu & 15u) == 0)
+                           : (((uintptr_t) w_dn & 15u) == 0)) &&
+                (n_embd_ % 256) == 0 && (ff % 256) == 0 && mq2_ != nullptr && gu_ != nullptr &&
+                ((uintptr_t) gu_ & 3u) == 0 && win_tokens > 0 &&
+                ((uintptr_t) mq2_ & 15u) == 0 && scratch_cap_bytes >= iq3s_need_scratch &&
+                cudaPeekAtLastError() == cudaSuccess;
+            const bool sub_use_iq3s_scatter = !use_nvfp4_scatter && iq3s_dn_sub_ok &&
+                                              win_tokens > 0 && cuda_agg_fo_ != nullptr &&
+                                              ((uintptr_t) cuda_agg_fo_ & 3u) == 0;
+#else
+            constexpr bool sub_use_iq3s_scatter = false;
+#endif
+            const bool sub_use_scatter = use_nvfp4_scatter || sub_use_iq3s_scatter;
+
             uint8_t* const h_base = cuda_agg_h_tab_ + (size_t) tab_slot * tab_slot_bytes;
             uint8_t* const d_base = cuda_agg_d_tab_ + (size_t) tab_slot * tab_slot_bytes;
             size_t pos = 0;
@@ -34995,7 +35047,7 @@ void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_car
             float* d_gather_w = nullptr;
             int sub_n_tok = 0;
 
-            if (use_nvfp4_scatter) {
+            if (sub_use_scatter) {
                 const size_t o_w = slot_off((size_t) sub_rows * sizeof(float));
                 float* const h_sub_w = reinterpret_cast<float*>(h_base + o_w);
                 d_sub_w = reinterpret_cast<float*>(d_base + o_w);
@@ -35107,30 +35159,61 @@ void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_car
                 ck(cudaMemcpyAsync(d_base, h_base, pos, cudaMemcpyHostToDevice, cs(st_)), "cuda_agg tab h2d");
             }
 
-            if (gu_at_ok) {
-                mmq_->mul_at(w_gu, d_sub_at_gu, gt, ff2, n_embd_, m_sub, cuda_agg_xq_, d_sub_bounds, iota_,
-                             win_tokens, most_sub, gu_, ff2, st_, d_sub_tok);
-            } else {
-                for (int j = 0; j < m_sub; ++j) {
-                    const CudaAggExpertSlice& sl = sb.slices[(size_t) j];
-                    const uint8_t* wj = is_cached ? L.slot[(size_t) sl.expert_id]
-                                                  : (stage_gu + (size_t) sl.aux_idx * stage_gu_step);
-                    mmq_->mul(wj, gt, ff2, n_embd_, 0, 1, cuda_agg_xq_, d_sub_bounds + j, iota_,
-                              win_tokens, sl.len, gu_, ff2, st_, d_sub_tok);
-                }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+            bool iq3s_tc_gu_done = false;
+            if (iq3s_gu_sub_ok) {
+                moe_iq3s_tc::Args iq3s_args{};
+                iq3s_args.slot0 = w_gu;
+                iq3s_args.slot_at = d_sub_at_gu;
+                iq3s_args.bounds = d_sub_bounds;
+                iq3s_args.tok_ids = d_sub_tok;
+                iq3s_args.xq = cuda_agg_xq_;
+                iq3s_args.hq = mq2_;
+                iq3s_args.scratch = gu_;
+                iq3s_args.scratch_bytes = scratch_cap_bytes;
+                iq3s_args.gu_bytes = L.gu_bytes;
+                iq3s_args.d_bytes = L.d_bytes;
+                iq3s_args.down_off = is_cached ? gu2 : 0;
+                iq3s_args.n_cached = m_sub;
+                iq3s_args.rc = sub_rows;
+                iq3s_args.q_rows = win_tokens;
+                iq3s_args.n_embd = n_embd_;
+                iq3s_args.n_ff = (int) ff;
+                iq3s_args.gu_type = gt;
+                iq3s_args.u_type = ut;
+                iq3s_args.d_type = dt;
+                iq3s_args.clamp_limit = limit;
+                iq3s_tc_gu_done = moe_iq3s_tc::run_gu(iq3s_args, st_, /*plan_groups=*/true);
             }
+#else
+            constexpr bool iq3s_tc_gu_done = false;
+#endif
+            if (!iq3s_tc_gu_done) {
+                if (gu_at_ok) {
+                    mmq_->mul_at(w_gu, d_sub_at_gu, gt, ff2, n_embd_, m_sub, cuda_agg_xq_, d_sub_bounds, iota_,
+                                 win_tokens, most_sub, gu_, ff2, st_, d_sub_tok);
+                } else {
+                    for (int j = 0; j < m_sub; ++j) {
+                        const CudaAggExpertSlice& sl = sb.slices[(size_t) j];
+                        const uint8_t* wj = is_cached ? L.slot[(size_t) sl.expert_id]
+                                                      : (stage_gu + (size_t) sl.aux_idx * stage_gu_step);
+                        mmq_->mul(wj, gt, ff2, n_embd_, 0, 1, cuda_agg_xq_, d_sub_bounds + j, iota_,
+                                  win_tokens, sl.len, gu_, ff2, st_, d_sub_tok);
+                    }
+                }
 
-            ExpertScales er = es;
-            er.ids = need_ex ? d_sub_ex : nullptr;
-            if (dt_i8) {
-                swiglu_clamp_i8_rows(gu_, mq2_, n_ff_exp_, sub_rows, limit, st_, &er);
-            } else if (nvfp4_swiglu_fuse_eligible(nvfp4_fuse_on, nvfp4_down, n_ff_exp_, sub_rows, gelu_, situ_beta_) &&
-                       Mmq::swiglu_nvfp4(gu_, mq2_, dt, n_ff_exp_, sub_rows, limit, 1.0f, 1.0f, er.ids, er.gate, er.up,
-                                         st_)) {
-                // Fused SwiGLU + clamp -> NVFP4-x2 activation quantization directly into mq2_.
-            } else {
-                swiglu_clamp_rows(gu_, hx_, n_ff_exp_, sub_rows, limit, st_, &er);
-                Mmq::quantize(hx_, nullptr, mq2_, dt, ff, ff, sub_rows, st_);
+                ExpertScales er = es;
+                er.ids = need_ex ? d_sub_ex : nullptr;
+                if (dt_i8) {
+                    swiglu_clamp_i8_rows(gu_, mq2_, n_ff_exp_, sub_rows, limit, st_, &er);
+                } else if (nvfp4_swiglu_fuse_eligible(nvfp4_fuse_on, nvfp4_down, n_ff_exp_, sub_rows, gelu_, situ_beta_) &&
+                           Mmq::swiglu_nvfp4(gu_, mq2_, dt, n_ff_exp_, sub_rows, limit, 1.0f, 1.0f, er.ids, er.gate, er.up,
+                                             st_)) {
+                    // Fused SwiGLU + clamp -> NVFP4-x2 activation quantization directly into mq2_.
+                } else {
+                    swiglu_clamp_rows(gu_, hx_, n_ff_exp_, sub_rows, limit, st_, &er);
+                    Mmq::quantize(hx_, nullptr, mq2_, dt, ff, ff, sub_rows, st_);
+                }
             }
 
             if (use_nvfp4_scatter) {
@@ -35151,6 +35234,35 @@ void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_car
                         }
                     }
                 }
+            } else if (sub_use_iq3s_scatter) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+                moe_iq3s_tc::Args dn_args{};
+                dn_args.slot0 = is_cached ? w_gu : w_dn;
+                dn_args.slot_at = is_cached ? d_sub_at_gu : d_sub_at_dn;
+                dn_args.bounds = d_sub_bounds;
+                dn_args.tok_ids = d_sub_tok;
+                dn_args.row_w = d_sub_w;
+                dn_args.hq = mq2_;
+                dn_args.out = cuda_agg_fo_;
+                dn_args.scratch = gu_;
+                dn_args.scratch_bytes = scratch_cap_bytes;
+                dn_args.gu_bytes = L.gu_bytes;
+                dn_args.d_bytes = L.d_bytes;
+                dn_args.down_off = is_cached ? gu2 : 0;
+                dn_args.n_cached = m_sub;
+                dn_args.rc = sub_rows;
+                dn_args.q_rows = win_tokens;
+                dn_args.acc_rows = win_tokens;
+                dn_args.n_embd = n_embd_;
+                dn_args.n_ff = (int) ff;
+                dn_args.gu_type = gt;
+                dn_args.u_type = ut;
+                dn_args.d_type = dt;
+                dn_args.clamp_limit = limit;
+                if (!moe_iq3s_tc::run_dn_scatter(dn_args, st_, /*plan_groups=*/!iq3s_tc_gu_done)) {
+                    throw std::logic_error("cuda_moe_rows_agg: run_dn_scatter rejected eligible IQ3_S down");
+                }
+#endif
             } else {
                 if (dn_at_ok) {
                     mmq_->mul_at(w_dn, d_sub_at_dn, dt, n_embd_, ff, m_sub, mq2_, d_sub_bounds, iota_,

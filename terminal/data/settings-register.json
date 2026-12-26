@@ -49649,7 +49649,7 @@
    "reads": [
     {
      "file": "engine/src/poly/moe_iq3s_tc.cu",
-     "line": 64,
+     "line": 66,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -49670,7 +49670,7 @@
    "last_date": null,
    "status": "opt-in",
    "owner": "poly",
-   "note": "1/true/on: CUDA SM80+ opt-in 0-ULP IQ3_S SWAR + mma.sync.m16n8k32 INT8 Tensor Core fused MoE prefill kernels (independent run_gu / run_dn for cached by_at path; default OFF; always inactive on HIP/Metal/SYCL/<sm_80; engine/src/poly/moe_iq3s_tc.cu)",
+   "note": "1/true/on: CUDA SM80+ opt-in 0-ULP IQ3_S SWAR + mma.sync.m16n8k32 INT8 Tensor Core fused MoE prefill kernels (independent run_gu / run_dn for cached by_at path, plus run_gu / run_dn_scatter fused weighted atomicAdd scatter in cuda_moe_rows_agg; default OFF; always inactive on HIP/Metal/SYCL/<sm_80; engine/src/poly/moe_iq3s_tc.cu)",
    "retire_after": "",
    "retired_in": ""
   },
