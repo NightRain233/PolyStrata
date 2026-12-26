@@ -922,9 +922,16 @@ int test_override_controls(bool is_a10) {
 
     p::metal_moe_a10_b64_set_override(-1);
     const int env_ind = md::parse_optional_bool_env("STRATA_METAL_MOE_A10_B64_INDIRECT");
+    const bool expect_ind = (env_ind >= 0) ? (env_ind != 0) : md::metal_tier_defaults_now().moe_a10_b64_indirect;
     p::metal_moe_a10_b64_indirect_set_override(-1);
-    expect(md::moe_a10_b64_indirect_flag_enabled() == (env_ind == 1),
-           "indirect default flag must match STRATA_METAL_MOE_A10_B64_INDIRECT (default OFF)");
+    expect(md::moe_a10_b64_indirect_flag_enabled() == expect_ind,
+           "indirect default flag must match explicit env or metal_tier_defaults_now().moe_a10_b64_indirect");
+    if (env_ind < 0) {
+        md::set_metal_autotune_override_for_test(0);
+        expect(!md::moe_a10_b64_indirect_flag_enabled(), "autotune=0 must roll indirect flag back to OFF");
+        expect(!md::moe_a10_b64_indirect_enabled(), "autotune=0 must disable indirect enabled()");
+        md::set_metal_autotune_override_for_test(-1);
+    }
     p::metal_moe_a10_b64_indirect_set_override(0);
     expect(!md::moe_a10_b64_indirect_flag_enabled(), "indirect override=0 must disable flag");
     expect(!md::moe_a10_b64_indirect_enabled(), "indirect override=0 enabled must be false");
@@ -932,8 +939,30 @@ int test_override_controls(bool is_a10) {
     expect(md::moe_a10_b64_indirect_flag_enabled(), "indirect override=1 must enable flag");
     if (!is_a10) {
         expect(!md::moe_a10_b64_indirect_enabled(), "non-Apple10 indirect must fail closed");
+    } else {
+        // Force parent gates ON so non-Apple10 and b64=0 checks are non-vacuous on <64 GiB Apple10 and AUTOTUNE=0.
+        p::metal_dense_a10_set_override(1);
+        p::metal_moe_a10_b64_set_override(1);
+        if (!md::metal_force_m3_enabled() && md::mm_backend() == md::MmBackend::Metal4Mpp) {
+            expect(md::moe_a10_b64_indirect_enabled(),
+                   "Apple10 with dense_a10=1, b64=1, indirect=1 must enable indirect");
+        }
+
+        md::MetalHwTopo fake_a9 = md::hw_topo();
+        fake_a9.is_apple10 = false;
+        fake_a9.gpu_gen = 16;
+        md::set_hw_topo_override_for_test(&fake_a9);
+        expect(!md::moe_a10_b64_indirect_enabled(), "simulated non-Apple10 indirect must fail closed");
+        md::set_hw_topo_override_for_test(nullptr);
+
+        p::metal_moe_a10_b64_set_override(0);
+        expect(!md::moe_a10_b64_indirect_enabled(), "b64 override=0 must disable indirect enabled()");
+        p::metal_moe_a10_b64_set_override(-1);
+        p::metal_dense_a10_set_override(-1);
     }
     p::metal_moe_a10_b64_indirect_set_override(-1);
+    expect(md::moe_a10_b64_indirect_flag_enabled() == expect_ind,
+           "indirect reset override=-1 must restore default flag");
     if (bad == 0) {
         std::printf("PASS moe_a10_b64 override controls (is_apple10=%d)\n", int(is_a10));
     }

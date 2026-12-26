@@ -498,6 +498,11 @@ void apply_exact_apple10_ultra_96g(MetalTierDefaults& d) noexcept {
     d.df2_large_m = true;
     d.df2_ring_cache = true;
     d.gdn_ro_seqs_p8 = true;
+    d.qsa_score_r256 = true;
+    d.qsa_score_r256_grouped = true;
+    d.df2_attn_1pass = true;
+    d.df2_ring_cow = true;
+    d.moe_a10_b64_indirect = true;
 }
 
 }  // namespace

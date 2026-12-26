@@ -1,8 +1,10 @@
-// metal/src/poly/df2_batch_a10.hpp - Opt-in Apple10 Metal 4 batched DFlash2 shared-KV MPP attention
-// (up to 64 reqs), adaptive 1-pass / 4-chunk MPP attention (STRATA_METAL_DF2_ATTN_1PASS, default OFF),
-// 2-segment CoW shared-prefix DF2 KV ring (STRATA_METAL_DF2_RING_COW, default OFF),
-// zero-atomic M=17..32 Q8_0 GEMM (STRATA_METAL_DF2_BATCH_A10_MPP, default OFF),
-// and Large-M (>=64) cached INT8 MPP GEMM (STRATA_METAL_DF2_LARGE_M, default OFF).
+// metal/src/poly/df2_batch_a10.hpp - Apple10 Metal 4 batched DFlash2 shared-KV MPP attention
+// (up to 64 reqs), adaptive 1-pass / 4-chunk MPP attention (STRATA_METAL_DF2_ATTN_1PASS,
+// default ON on apple10-ultra-96g+ under STRATA_METAL_AUTOTUNE, OFF elsewhere),
+// 2-segment CoW shared-prefix DF2 KV ring (STRATA_METAL_DF2_RING_COW,
+// default ON on apple10-ultra-96g+ under STRATA_METAL_AUTOTUNE, OFF elsewhere),
+// zero-atomic M=17..32 Q8_0 GEMM (STRATA_METAL_DF2_BATCH_A10_MPP),
+// and Large-M (>=64) cached INT8 MPP GEMM (STRATA_METAL_DF2_LARGE_M).
 #pragma once
 
 #include "strata/gpu/metal.hpp"
@@ -59,8 +61,8 @@ bool metal_df2_batch_attn_mpp_ready() noexcept;
 /// Returns false cleanly (without dispatching) when disabled or any shape/pointer guard fails.
 bool metal_df2_batch_attn_mpp_try(const Df2BatchAttnMppArgs& args, void* stream, gpu::metal::Resources res);
 
-// ---- Opt-in Adaptive 1-Pass / 4-Chunk Attention (STRATA_METAL_DF2_ATTN_1PASS, default OFF)
-//      and 2-Segment Shared-Prefix CoW DF2 KV Ring (STRATA_METAL_DF2_RING_COW, default OFF) ----
+// ---- Adaptive 1-Pass / 4-Chunk Attention (STRATA_METAL_DF2_ATTN_1PASS)
+//      and 2-Segment Shared-Prefix CoW DF2 KV Ring (STRATA_METAL_DF2_RING_COW) ----
 
 /// Argument block for adaptive N-chunk / 1-pass direct-out + optional 2-segment CoW batched MPP attention.
 /// Fits within Metal's 4096-byte setBytes / ICB argument limit.
@@ -102,16 +104,18 @@ struct Df2BatchAttnAdaptArgs {
 static_assert(sizeof(Df2BatchAttnAdaptArgs) == 3728, "Df2BatchAttnAdaptArgs size mismatch");
 static_assert(sizeof(Df2BatchAttnAdaptArgs) <= 4096, "Df2BatchAttnAdaptArgs must fit Metal 4 KiB setBytes/ICB limit");
 
-/// Test override for STRATA_METAL_DF2_ATTN_1PASS: -1 = env (default OFF), 0 = force off, 1 = force on.
+/// Test override for STRATA_METAL_DF2_ATTN_1PASS: -1 = env/tier default, 0 = force off, 1 = force on.
 void metal_df2_attn_1pass_set_override(int mode) noexcept;
 
-/// True when opt-in adaptive 1-pass / 4-chunk DF2 batch attention is enabled on Apple10 Metal 4.
+/// True when adaptive 1-pass / 4-chunk DF2 batch attention is enabled on Apple10 Metal 4
+/// (default ON on apple10-ultra-96g+ under STRATA_METAL_AUTOTUNE; OFF on all other tiers; explicit =0/1 wins).
 bool metal_df2_attn_1pass_enabled() noexcept;
 
-/// Test override for STRATA_METAL_DF2_RING_COW: -1 = env (default OFF), 0 = force off, 1 = force on.
+/// Test override for STRATA_METAL_DF2_RING_COW: -1 = env/tier default, 0 = force off, 1 = force on.
 void metal_df2_ring_cow_set_override(int mode) noexcept;
 
-/// True when opt-in 2-segment Shared-Prefix CoW DF2 KV ring is enabled on Apple10 Metal 4.
+/// True when 2-segment Shared-Prefix CoW DF2 KV ring is enabled on Apple10 Metal 4
+/// (default ON on apple10-ultra-96g+ under STRATA_METAL_AUTOTUNE; OFF on all other tiers; explicit =0/1 wins).
 bool metal_df2_ring_cow_enabled() noexcept;
 
 /// True when the dedicated Metal 4 library "poly_dflash2_batch_attn_adapt_mpp" compiled on Apple10 Metal 4.
@@ -165,5 +169,19 @@ bool metal_df2_large_m_gemm_i8(const void* const* w_i8, const void* const* w_s,
                                const void* x_h, void* x_i8_scratch, float* x_s_scratch,
                                float* const* ys, const int* n_outs, int n_mats,
                                int n_in, int ncols, void* stream);
+
+namespace metal_detail {
+
+/// Flag helper for STRATA_METAL_DF2_ATTN_1PASS (override > explicit env > metal_tier_defaults_now().df2_attn_1pass):
+/// default ON on apple10-ultra-96g+ when STRATA_METAL_AUTOTUNE=1; OFF on all other tiers and under
+/// STRATA_METAL_AUTOTUNE=0; explicit STRATA_METAL_DF2_ATTN_1PASS=0/1 always wins.
+bool df2_attn_1pass_flag_on() noexcept;
+
+/// Flag helper for STRATA_METAL_DF2_RING_COW (override > explicit env > metal_tier_defaults_now().df2_ring_cow):
+/// default ON on apple10-ultra-96g+ when STRATA_METAL_AUTOTUNE=1; OFF on all other tiers and under
+/// STRATA_METAL_AUTOTUNE=0; explicit STRATA_METAL_DF2_RING_COW=0/1 always wins.
+bool df2_ring_cow_flag_on() noexcept;
+
+}  // namespace metal_detail
 
 }  // namespace strata::poly

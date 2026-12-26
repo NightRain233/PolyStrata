@@ -54,6 +54,7 @@ struct ResetOverrides {
         p::metal_df2_ring_cow_set_override(-1);
         p::metal_df2_large_m_set_override(-1);
         p::metal_df2_large_m_tile_set_override(0);
+        md::set_metal_autotune_override_for_test(-1);
         md::set_hw_topo_override_for_test(nullptr);
         md::df2_a10_set_override(-1);
         md::df2_splitk_set_override(-1);
@@ -140,11 +141,27 @@ int test_policy_and_guards(g::Stream s, bool is_a10_m4) {
         expect(!p::metal_df2_large_m_enabled(), "DF2_LARGE_M autotune=0 must roll back to OFF");
         md::set_metal_autotune_override_for_test(-1);
     }
-    if (!std::getenv("STRATA_METAL_DF2_ATTN_1PASS")) {
-        expect(!p::metal_df2_attn_1pass_enabled(), "DF2_ATTN_1PASS must default OFF");
+    if (md::parse_optional_bool_env("STRATA_METAL_DF2_ATTN_1PASS") < 0) {
+        const bool expect_1pass = is_a10_m4 && td.df2_attn_1pass;
+        expect(md::df2_attn_1pass_flag_on() == td.df2_attn_1pass,
+               "DF2_ATTN_1PASS flag default must match tier default");
+        expect(p::metal_df2_attn_1pass_enabled() == expect_1pass,
+               "DF2_ATTN_1PASS default must match tier default");
+        md::set_metal_autotune_override_for_test(0);
+        expect(!md::df2_attn_1pass_flag_on(), "DF2_ATTN_1PASS flag autotune=0 must roll back to OFF");
+        expect(!p::metal_df2_attn_1pass_enabled(), "DF2_ATTN_1PASS autotune=0 must roll back to OFF");
+        md::set_metal_autotune_override_for_test(-1);
     }
-    if (!std::getenv("STRATA_METAL_DF2_RING_COW")) {
-        expect(!p::metal_df2_ring_cow_enabled(), "DF2_RING_COW must default OFF");
+    if (md::parse_optional_bool_env("STRATA_METAL_DF2_RING_COW") < 0) {
+        const bool expect_cow = is_a10_m4 && td.df2_ring_cow;
+        expect(md::df2_ring_cow_flag_on() == td.df2_ring_cow,
+               "DF2_RING_COW flag default must match tier default");
+        expect(p::metal_df2_ring_cow_enabled() == expect_cow,
+               "DF2_RING_COW default must match tier default");
+        md::set_metal_autotune_override_for_test(0);
+        expect(!md::df2_ring_cow_flag_on(), "DF2_RING_COW flag autotune=0 must roll back to OFF");
+        expect(!p::metal_df2_ring_cow_enabled(), "DF2_RING_COW autotune=0 must roll back to OFF");
+        md::set_metal_autotune_override_for_test(-1);
     }
 
     // Adaptive chunk selection boundaries
@@ -364,6 +381,10 @@ int test_policy_and_guards(g::Stream s, bool is_a10_m4) {
         expect(!p::metal_df2_large_m_ready(), "non-Apple10/non-M4: large_m_ready() must remain false");
         expect(!p::metal_df2_large_m_enabled(), "non-Apple10/non-M4: large_m_enabled() must remain false");
     } else {
+        p::metal_df2_attn_1pass_set_override(0);
+        p::metal_df2_ring_cow_set_override(0);
+        expect(!p::metal_df2_attn_1pass_enabled(), "Apple10 M4: 1pass override=0 must disable");
+        expect(!p::metal_df2_ring_cow_enabled(), "Apple10 M4: ring_cow override=0 must disable");
         p::metal_df2_attn_1pass_set_override(1);
         p::metal_df2_ring_cow_set_override(1);
         expect(p::metal_df2_batch_attn_adapt_ready(), "Apple10 M4: adapt_ready() must succeed");
@@ -375,6 +396,14 @@ int test_policy_and_guards(g::Stream s, bool is_a10_m4) {
         expect(!p::metal_df2_ring_cow_enabled(), "Apple10 M4: invalid override=2 must disable ring_cow");
         p::metal_df2_attn_1pass_set_override(-1);
         p::metal_df2_ring_cow_set_override(-1);
+        if (md::parse_optional_bool_env("STRATA_METAL_DF2_ATTN_1PASS") < 0) {
+            expect(p::metal_df2_attn_1pass_enabled() == td.df2_attn_1pass,
+                   "Apple10 M4: 1pass reset override=-1 must restore tier default");
+        }
+        if (md::parse_optional_bool_env("STRATA_METAL_DF2_RING_COW") < 0) {
+            expect(p::metal_df2_ring_cow_enabled() == td.df2_ring_cow,
+                   "Apple10 M4: ring_cow reset override=-1 must restore tier default");
+        }
         p::metal_df2_batch_a10_mpp_set_override(1);
         p::metal_df2_batch_m32_nosk_set_override(-1);
         expect(p::metal_df2_batch_attn_mpp_ready(), "Apple10 M4: ready() must succeed");

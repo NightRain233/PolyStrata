@@ -56,19 +56,29 @@ bool df2_batch_a10_mpp_flag_on() noexcept {
     return metal_detail::metal_tier_defaults_now().df2_batch_a10_mpp;
 }
 
+}  // namespace
+
+namespace metal_detail {
+
 bool df2_attn_1pass_flag_on() noexcept {
     const int ov = g_override_df2_attn_1pass.load(std::memory_order_relaxed);
     if (ov >= 0) return ov == 1;
-    static const bool env_on = (metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_ATTN_1PASS") == 1);
-    return env_on;
+    static const int env = parse_optional_bool_env("STRATA_METAL_DF2_ATTN_1PASS");
+    if (env >= 0) return env != 0;
+    return metal_tier_defaults_now().df2_attn_1pass;
 }
 
 bool df2_ring_cow_flag_on() noexcept {
     const int ov = g_override_df2_ring_cow.load(std::memory_order_relaxed);
     if (ov >= 0) return ov == 1;
-    static const bool env_on = (metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_RING_COW") == 1);
-    return env_on;
+    static const int env = parse_optional_bool_env("STRATA_METAL_DF2_RING_COW");
+    if (env >= 0) return env != 0;
+    return metal_tier_defaults_now().df2_ring_cow;
 }
+
+}  // namespace metal_detail
+
+namespace {
 
 bool df2_batch_a10_hw_capable() noexcept {
     return gpu::metal::optimize() &&
@@ -1504,13 +1514,13 @@ bool metal_df2_batch_attn_adapt_ready() noexcept {
 }
 
 bool metal_df2_attn_1pass_enabled() noexcept {
-    if (!df2_attn_1pass_flag_on()) return false;
+    if (!metal_detail::df2_attn_1pass_flag_on()) return false;
     if (!df2_batch_a10_hw_capable()) return false;
     return metal_df2_batch_attn_adapt_ready();
 }
 
 bool metal_df2_ring_cow_enabled() noexcept {
-    if (!df2_ring_cow_flag_on()) return false;
+    if (!metal_detail::df2_ring_cow_flag_on()) return false;
     if (!df2_batch_a10_hw_capable()) return false;
     return metal_df2_batch_attn_adapt_ready();
 }
