@@ -20775,6 +20775,1005 @@ void multi_resident_bco_warm_resume_tests() {
     }
 }
 
+void bco_pass1_prefix_restore_tests() {
+    struct BcoPrefixKvCowFakeEngine : MultiSeqKvCowFakeEngine {
+        bool cow2_on = true;
+        bool fail_mount = false;
+        bool fail_retain = false;
+        bool materialize_on_mount = false;
+        bool throw_on_load_rows = false;
+        bool bad_pos_on_load_state = false;
+        int64_t keep_live_calls = 0;
+        std::vector<std::pair<int64_t, int64_t>> load_ranges;
+        std::function<void()> on_load_rows_hook;
+
+        explicit BcoPrefixKvCowFakeEngine(int n = 4) : MultiSeqKvCowFakeEngine(n) {}
+
+        bool supports_kv_cow_prefix() const { return cow2_on; }
+        bool has_kv_cow_prefix(uint64_t id) const {
+            return cow2_on && MultiSeqKvCowFakeEngine::has_kv_cow_prefix(id);
+        }
+        bool retain_kv_cow_prefix(uint64_t id) {
+            if (fail_retain) return false;
+            return MultiSeqKvCowFakeEngine::retain_kv_cow_prefix(id);
+        }
+        bool mount_kv_cow_prefix(uint64_t id, int64_t len) {
+            if (fail_mount) return false;
+            if (materialize_on_mount) {
+                auto it = slabs.find(id);
+                if (it == slabs.end() || it->second.cache_refs <= 0 || len < 0 || len > it->second.pfx_len)
+                    return false;
+                ++mount_calls;
+                detach_seq_cow(cur_seq);
+                SeqState& q = seqs[(size_t) cur_seq];
+                q.a.assign(it->second.a.begin(), it->second.a.begin() + (std::ptrdiff_t) len);
+                q.b.assign(it->second.b.begin(), it->second.b.begin() + (std::ptrdiff_t) len);
+                q.kv_bytes = (size_t) len * kv_bytes_per_tok;
+                q.at = len;
+                return true;
+            }
+            return MultiSeqKvCowFakeEngine::mount_kv_cow_prefix(id, len);
+        }
+        uint64_t capture_kv_cow_prefix_keep_live(int64_t len) {
+            if (!cow2_on || cur_seq < 0 || cur_seq >= n_seqs || seq_cow_id[(size_t) cur_seq] != 0) return 0;
+            if (len <= kv_cow_min_len() || (len % kv_cow_idx_block()) != 0) return 0;
+            SeqState& q = seqs[(size_t) cur_seq];
+            if (len > q.at) return 0;
+            ++keep_live_calls;
+            const uint64_t id = next_slab_id++;
+            Slab sl;
+            sl.pfx_len = len;
+            sl.bytes = (size_t) len * kv_bytes_per_tok;
+            sl.cache_refs = 1;
+            sl.seq_refs = 1;
+            sl.a.assign(q.a.begin(), q.a.begin() + (std::ptrdiff_t) len);
+            sl.b.assign(q.b.begin(), q.b.begin() + (std::ptrdiff_t) len);
+            live_slab_bytes += sl.bytes;
+            slabs.emplace(id, std::move(sl));
+            seq_cow_id[(size_t) cur_seq] = id;
+            seq_cow_len[(size_t) cur_seq] = len;
+            return id;
+        }
+        void load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
+            if (on_load_rows_hook) on_load_rows_hook();
+            if (throw_on_load_rows) throw std::runtime_error("injected load_rows error");
+            load_ranges.push_back({first, n});
+            MultiSeqKvCowFakeEngine::load_rows(src, from, count, first, n);
+        }
+        void load_state(const uint8_t* src, int64_t pos) {
+            MultiSeqKvCowFakeEngine::load_state(src, pos);
+            if (bad_pos_on_load_state) seqs[(size_t) cur_seq].at = std::max<int64_t>(0, pos - 1);
+        }
+    };
+    static_assert(strata::poly::detail::HasKvCowKeepLiveApi<BcoPrefixKvCowFakeEngine>::value,
+                  "BcoPrefixKvCowFakeEngine exposes keep-live KV CoW");
+
+    auto ask_pfx = [](BcoPrefixKvCowFakeEngine& eng, Conversations<BcoPrefixKvCowFakeEngine>& kept,
+                      std::vector<int32_t>& ids, int reply = 2, int64_t prefix = -1, int64_t turn = -1) -> int64_t {
+        const int64_t n = (int64_t) ids.size();
+        const int64_t from = kept.resume(ids);
+        if (prefix > 0 && prefix < n) kept.prefix_at(prefix);
+        if (turn > 0 && turn < n) kept.turn_at(turn);
+        for (int64_t i = from; i < n;) {
+            const bool last = (i == n - 1);
+            const int64_t room = std::min<int64_t>(n - 1 - i, 256);
+            const int64_t m = last ? 1 : kept.until_checkpoint(i, room);
+            kept.before(i, last);
+            eng.eval(ids.data() + i, m);
+            kept.read(ids.data() + i, m);
+            i += m;
+        }
+        kept.prompt_was(n);
+        for (int r = 0; r < reply; ++r) {
+            const int32_t tok = 71000 + r;
+            eng.eval(&tok, 1);
+            kept.read(&tok, 1);
+            ids.push_back(tok);
+        }
+        return from;
+    };
+
+    // 1. Exact bug reproduction: shared prefix P captured as kv_cow slab in auto_prefixes_; leader holds Turn-2
+    //    private history (lead_resumed = len(P) + turn1 > len(P)); follower missed Pass 0 warm-resident (fresh /
+    //    post-cancel). peek_prefix_for_bco finds P (kv_cow=true), restore_prefix_for_bco mounts CoW slab onto
+    //    dst_seq with mount_calls==1, pos()==len(P), exact cache_refs/seq_refs, cur_ untouched, unlock_from_batch
+    //    does NOT double-retain kv_cow_id, and drop_gpu_seq releases cleanly to 0 leaked refs.
+    {
+        BcoPrefixKvCowFakeEngine eng(4);
+        CacheOptions o = options(64, 4);
+        o.every = 128;
+        o.park_min = 128;
+        o.auto_prefix_mib = 32;
+        o.auto_prefix_slots = 4;
+        o.auto_prefix_min = 128;
+        o.gpu_resident_max = 4;
+        Conversations<BcoPrefixKvCowFakeEngine> kept(eng, o);
+
+        const std::vector<int32_t> P = text(3001, 256);
+        std::vector<int32_t> lead = P + text(3002, 128);
+        check(ask_pfx(eng, kept, lead, 2, /*prefix=*/256) == 0, "bco-pfx-1: leader Turn 1 prefilled");
+        check(kept.pin_auto_prefix(256) == Conversations<BcoPrefixKvCowFakeEngine>::Restored::ok,
+              "bco-pfx-1: shared prefix P captured as kv_cow slab in auto_prefixes_");
+        const int lead_seq = kept.cur_gpu_seq();
+        const uint64_t slab_id = eng.kv_cow_bound_id();
+        check(slab_id != 0 && eng.slabs[slab_id].cache_refs == 2 && eng.slabs[slab_id].seq_refs == 1,
+              "bco-pfx-1: slab held by leader slot + auto_prefixes_ (cache_refs=2, seq_refs=1)");
+
+        // Leader advances into Turn 2 with private history beyond P (lead_resumed = 386 > 256).
+        const int64_t lead_t1_len = (int64_t) lead.size();
+        lead = lead + text(3003, 32);
+        const int64_t lead_resumed = kept.resume(lead);
+        check(lead_resumed == lead_t1_len && kept.cur_gpu_seq() == lead_seq,
+              "bco-pfx-1: leader Turn 2 resumed past shared prefix P");
+
+        // Fresh/post-cancel follower shares P then diverges (misses Pass 0 warm-resident and Pass 1 leader-fork).
+        const std::vector<int32_t> follower = P + text(3004, 80);
+        check(kept.peek_warm_resident_for_bco(follower, {lead_seq}).gpu_seq == -1,
+              "bco-pfx-1: follower misses Pass 0 warm-resident");
+        const auto peek = kept.peek_prefix_for_bco(follower);
+        check(peek.reused == 256 && peek.kv_cow,
+              "bco-pfx-1: peek_prefix_for_bco finds auto_prefixes_ kv_cow slab P");
+        check(eng.bound() == lead_seq && kept.cur_gpu_seq() == lead_seq,
+              "bco-pfx-1: peek_prefix_for_bco does not mutate cur_ or binding");
+
+        const int dst_seq = kept.acquire_seq_for_bco({lead_seq});
+        check(dst_seq >= 0 && dst_seq != lead_seq, "bco-pfx-1: acquired distinct dst_seq for follower");
+        const uint64_t gen_before = kept.gpu_seq_lock_gen(dst_seq);
+        const int64_t mounts0 = eng.mount_calls;
+        const int64_t load_rows0 = eng.load_rows_calls;
+        const int64_t restored = kept.restore_prefix_for_bco(dst_seq, follower);
+        check(restored == 256, "bco-pfx-1: restore_prefix_for_bco returned len(P)=256");
+        check(eng.mount_calls == mounts0 + 1 && eng.load_rows_calls == load_rows0,
+              "bco-pfx-1: mounted kv_cow slab in 1 mount call with 0 host load_rows");
+        check(eng.bound() == lead_seq && kept.cur_gpu_seq() == lead_seq && eng.pos() == lead_resumed,
+              "bco-pfx-1: cur_ (lead_seq) binding and pos completely untouched");
+        check(kept.gpu_seq_lock_gen(dst_seq) == gen_before && gen_before != 0,
+              "bco-pfx-1: dst_seq kept batch_locked with identical lock_gen");
+        check(eng.seqs[(size_t) dst_seq].at == 256 && eng.holds_seq(dst_seq, P),
+              "bco-pfx-1: dst_seq holds bit-exact shared prefix P at pos 256");
+        check(eng.seq_cow_id[(size_t) dst_seq] == slab_id && eng.seq_cow_len[(size_t) dst_seq] == 256,
+              "bco-pfx-1: dst_seq mounted slab_id at len 256");
+        check(eng.slabs[slab_id].cache_refs == 3 && eng.slabs[slab_id].seq_refs == 2,
+              "bco-pfx-1: exact refcounts after restore (cache_refs=3: lead+auto+bco, seq_refs=2: lead+bco)");
+
+        // Simulate BCO suffix prefill + BCOK + decode + unlock_from_batch -> MUST NOT double-retain kv_cow_id!
+        eng.bind(dst_seq);
+        eng.eval(follower.data() + 256, (int64_t) follower.size() - 256);
+        eng.bind(lead_seq);
+        kept.mark_bco_pending(dst_seq, follower);
+        kept.activate_bco_slot(dst_seq);
+        kept.unlock_from_batch(dst_seq, follower, /*incomplete=*/false);
+        check(eng.slabs[slab_id].cache_refs == 3 && eng.slabs[slab_id].seq_refs == 2,
+              "bco-pfx-1: unlock_from_batch did NOT double-retain kv_cow_id");
+        check(eng.holds_seq(dst_seq, follower), "bco-pfx-1: follower sequence bit-exact after BCO suffix");
+
+        // Drop follower, leader, and clear auto_prefixes_ -> 0 leaked slab refs!
+        kept.drop_gpu_seq(dst_seq);
+        eng.bind(dst_seq);
+        eng.reset();
+        kept.drop_gpu_seq(lead_seq);
+        eng.bind(lead_seq);
+        eng.reset();
+        kept.clear_auto_prefixes();
+        check(eng.live_slabs() == 0 && eng.kv_cow_total_prefix_bytes() == 0,
+              "bco-pfx-1: drop_gpu_seq + reset + clear_auto_prefixes released all refs to 0 leaks");
+    }
+
+    // 2. Evicted-to-RAM follower: follower's Turn-1 [P, B_turn1] was evicted from GPU to RAM slots_
+    //    (2a: pure RAM rows; 2b: hybrid kv_cow + tail rows). restore_prefix_for_bco restores deeper
+    //    [P, B_turn1] over shorter [P] while leaving RAM-parked slots_ intact!
+    {
+        // 2a: pure RAM rows (cow2 disabled)
+        BcoPrefixKvCowFakeEngine eng(3);
+        eng.cow2_on = false;
+        CacheOptions o = options(64, 4);
+        o.every = 128;
+        o.park_min = 128;
+        o.auto_prefix_mib = 32;
+        o.auto_prefix_slots = 4;
+        o.auto_prefix_min = 128;
+        o.gpu_resident_max = 2;
+        Conversations<BcoPrefixKvCowFakeEngine> kept(eng, o);
+
+        const std::vector<int32_t> P = text(3010, 256);
+        std::vector<int32_t> room_b = P + text(3011, 144);   // prompt len 400 -> mark at 399
+        check(ask_pfx(eng, kept, room_b, 2, /*prefix=*/256) == 0, "bco-pfx-2a: room B Turn 1");
+        check(kept.pin_auto_prefix(256) == Conversations<BcoPrefixKvCowFakeEngine>::Restored::ok,
+              "bco-pfx-2a: plain host auto_prefix P (256) captured");
+
+        // Evict room_b from GPU to RAM by loading 2 other conversations (gpu_resident_max = 2).
+        std::vector<int32_t> room_c = text(3012, 200);
+        ask_pfx(eng, kept, room_c, 2);
+        std::vector<int32_t> lead = P + text(3013, 128);
+        ask_pfx(eng, kept, lead, 2);
+        const int lead_seq = kept.cur_gpu_seq();
+        check(kept.parked() == 1, "bco-pfx-2a: room B evicted to RAM slot (parked=1)");
+
+        const std::vector<int32_t> b_turn2 = room_b + text(3014, 40);
+        const auto peek = kept.peek_prefix_for_bco(b_turn2);
+        check(peek.reused == 399 && !peek.kv_cow,
+              "bco-pfx-2a: peek picks deeper RAM-parked [P, B_turn1] (399) over shorter auto_prefix P (256)");
+        const int dst_seq = kept.acquire_seq_for_bco({lead_seq});
+        check(dst_seq >= 0 && dst_seq != lead_seq, "bco-pfx-2a: acquired dst_seq");
+        const size_t parked_before = kept.parked();
+        const int64_t restored = kept.restore_prefix_for_bco(dst_seq, b_turn2);
+        check(restored == 399, "bco-pfx-2a: restored full 399 tokens from RAM-parked slot");
+        std::vector<int32_t> expect_399(room_b.begin(), room_b.begin() + 399);
+        check(eng.holds_seq(dst_seq, expect_399) && eng.bound() == lead_seq && kept.cur_gpu_seq() == lead_seq,
+              "bco-pfx-2a: dst_seq holds bit-exact 399-token prefix and cur_ untouched");
+        check(kept.parked() == parked_before && kept.peek_prefix_for_bco(b_turn2).reused == 399,
+              "bco-pfx-2a: RAM-parked slot remains completely intact after BCO restore");
+        kept.drop_gpu_seq(dst_seq);
+    }
+    {
+        // 2b: hybrid kv_cow [0, 256) + host tail rows [256, 399) in RAM-parked slots_ AND partial truncation
+        //     (at = 128 < kv_cow_len = 256)!
+        BcoPrefixKvCowFakeEngine eng(4);
+        CacheOptions o = options(64, 4);
+        o.every = 128;   // marks at 128, 256, 384, 399
+        o.park_min = 128;
+        o.auto_prefix_mib = 32;
+        o.auto_prefix_slots = 4;
+        o.auto_prefix_min = 128;
+        o.gpu_resident_max = 3;
+        Conversations<BcoPrefixKvCowFakeEngine> kept(eng, o);
+
+        const std::vector<int32_t> P = text(3020, 256);
+        std::vector<int32_t> room_b = P + text(3021, 144);   // prompt 400 -> mark at 128, 256, 384, 399
+        ask_pfx(eng, kept, room_b, 2, /*prefix=*/256);
+        check(kept.pin_auto_prefix(256) == Conversations<BcoPrefixKvCowFakeEngine>::Restored::ok,
+              "bco-pfx-2b: auto_prefix P (256) captured as kv_cow slab");
+        const uint64_t slab_id = eng.kv_cow_bound_id();
+
+        // Branch on room_b via sibling prompt -> branch_kv_cow parks room_b into RAM with hybrid kv_cow(256) + tail[256, 399)!
+        std::vector<int32_t> lead = P + text(3022, 160);
+        check(ask_pfx(eng, kept, lead, 2) == 256 && kept.last_resume_trace().kv_cow_hit,
+              "bco-pfx-2b: room B parked to RAM with hybrid kv_cow(256) + tail[256, 399)");
+        const int lead_seq = kept.cur_gpu_seq();
+        check(kept.parked() == 1, "bco-pfx-2b: room B is parked in RAM");
+
+        // Hybrid restore at 399: mounts slab [0, 256) + loads ONLY host tail rows [256, 399)!
+        const std::vector<int32_t> b_turn2 = room_b + text(3023, 30);
+        const auto p_hyb = kept.peek_prefix_for_bco(b_turn2);
+        check(p_hyb.reused == 399 && p_hyb.kv_cow,
+              "bco-pfx-2b: peek finds hybrid RAM slot at 399 (kv_cow=true) over auto_prefix 256");
+        const int dst_hyb = kept.acquire_seq_for_bco({lead_seq});
+        check(dst_hyb >= 0 && dst_hyb != lead_seq, "bco-pfx-2b: acquired dst_hyb");
+        eng.load_ranges.clear();
+        const int64_t mounts0 = eng.mount_calls;
+        const int64_t r_hyb = kept.restore_prefix_for_bco(dst_hyb, b_turn2);
+        check(r_hyb == 399 && eng.mount_calls == mounts0 + 1,
+              "bco-pfx-2b: hybrid restore mounted kv_cow slab and returned 399");
+        check(eng.load_ranges.size() == 1 && eng.load_ranges[0].first == 256 &&
+                  eng.load_ranges[0].second == 399 - 256,
+              "bco-pfx-2b: hybrid restore loaded ONLY tail rows [256, 399), zero rows in [0, 256)");
+        std::vector<int32_t> expect_399(room_b.begin(), room_b.begin() + 399);
+        check(eng.holds_seq(dst_hyb, expect_399) && eng.seq_cow_id[(size_t) dst_hyb] == slab_id &&
+                  eng.seq_cow_len[(size_t) dst_hyb] == 256,
+              "bco-pfx-2b: hybrid restored dst_hyb bit-exact at 399 with CoW len 256");
+        check(kept.parked() == 1 && eng.bound() == lead_seq, "bco-pfx-2b: RAM-parked slot intact and binding restored");
+
+        // Partial prefix truncation (at = 128 < kv_cow_len = 256): mounts mount_len=128, 0 host rows loaded!
+        std::vector<int32_t> partial(P.begin(), P.begin() + 128);
+        partial = partial + text(3024, 50);
+        const auto p_trunc = kept.peek_prefix_for_bco(partial);
+        check(p_trunc.reused == 128 && p_trunc.kv_cow,
+              "bco-pfx-2b: partial truncation peek matches at 128 < kv_cow_len (256)");
+        const int dst_trunc = kept.acquire_seq_for_bco({lead_seq, dst_hyb});
+        check(dst_trunc >= 0, "bco-pfx-2b: acquired dst_trunc");
+        eng.load_ranges.clear();
+        const int64_t mounts1 = eng.mount_calls;
+        const int64_t r_trunc = kept.restore_prefix_for_bco(dst_trunc, partial);
+        check(r_trunc == 128 && eng.mount_calls == mounts1 + 1 && eng.load_ranges.empty(),
+              "bco-pfx-2b: partial truncation mounted mount_len=128 with 0 host load_rows");
+        std::vector<int32_t> expect_128(P.begin(), P.begin() + 128);
+        check(eng.holds_seq(dst_trunc, expect_128) && eng.seq_cow_id[(size_t) dst_trunc] == slab_id &&
+                  eng.seq_cow_len[(size_t) dst_trunc] == 128,
+              "bco-pfx-2b: partial truncation bit-exact at 128 with seq_cow_len=128");
+
+        kept.drop_gpu_seq(dst_hyb);
+        eng.bind(dst_hyb);
+        eng.reset();
+        kept.drop_gpu_seq(dst_trunc);
+        eng.bind(dst_trunc);
+        eng.reset();
+        eng.bind(lead_seq);
+    }
+
+    // 3. Tie-breaking:
+    //    (3a) kv_cow beats plain RAM at equal length;
+    //    (3b) longer match strictly beats shorter kv_cow;
+    //    (3c) pinned_ (2) > auto_prefixes_ (1) > RAM-parked slots_ (0) at equal length/kv_cow.
+    {
+        BcoPrefixKvCowFakeEngine eng(4);
+        CacheOptions o = options(64, 4);
+        o.every = 128;
+        o.park_min = 128;
+        o.pin_mib = 32;
+        o.auto_prefix_mib = 32;
+        o.auto_prefix_slots = 4;
+        o.auto_prefix_min = 128;
+        o.gpu_resident_max = 2;
+        Conversations<BcoPrefixKvCowFakeEngine> kept(eng, o);
+
+        const std::vector<int32_t> P = text(3030, 256);
+        // First capture kv_cow auto_prefix at 256 (tier 1, older stamp).
+        std::vector<int32_t> with_cow = P + text(3031, 64);
+        ask_pfx(eng, kept, with_cow, 2, /*prefix=*/256);
+        check(kept.pin_auto_prefix(256) == Conversations<BcoPrefixKvCowFakeEngine>::Restored::ok,
+              "bco-pfx-3a: captured kv_cow auto_prefix at 256");
+        const uint64_t slab_256 = eng.kv_cow_bound_id();
+        check(slab_256 != 0, "bco-pfx-3a: auto_prefix holds live kv_cow slab");
+
+        // Now capture a plain-RAM named pin "plain_pin" at the SAME length 256 (tier 2, newer stamp!).
+        // Temporarily fail CoW mount during resume so `p_exact` cold-prefills without binding slab_256.
+        std::vector<int32_t> p_exact = P;
+        kept.leave();
+        eng.reset();
+        eng.fail_mount = true;
+        check(ask_pfx(eng, kept, p_exact, 0) == 0, "bco-pfx-3a: cold-prefilled p_exact without CoW");
+        eng.fail_mount = false;
+        check(eng.kv_cow_bound_id() == 0, "bco-pfx-3a: p_exact holds plain KV (no CoW slab)");
+        check(kept.pin_current("plain_pin", /*resident=*/true) == Conversations<BcoPrefixKvCowFakeEngine>::Restored::ok,
+              "bco-pfx-3a: captured plain-RAM named pin at 256 (higher tier + newer stamp)");
+
+        // 3a: Equal length (256): kv_cow auto_prefix MUST beat plain-RAM pinned_ despite lower tier & older stamp!
+        const std::vector<int32_t> q_256 = P + text(3032, 30);
+        const auto m_cow = kept.peek_prefix_for_bco(q_256);
+        check(m_cow.reused == 256 && m_cow.kv_cow,
+              "bco-pfx-3a: kv_cow beats plain-RAM pinned_ at equal length 256");
+
+        // 3b: Longer plain-RAM match (384) strictly beats shorter kv_cow (256)!
+        std::vector<int32_t> longer = P + text(3033, 128);   // len 384
+        kept.leave();
+        eng.reset();
+        eng.fail_mount = true;
+        ask_pfx(eng, kept, longer, 0);
+        eng.fail_mount = false;
+        check(eng.kv_cow_bound_id() == 0, "bco-pfx-3b: longer holds plain KV (no CoW slab)");
+        check(kept.pin_current("longer_plain", /*resident=*/true) ==
+                  Conversations<BcoPrefixKvCowFakeEngine>::Restored::ok,
+              "bco-pfx-3b: captured longer 384-token plain-RAM pin");
+        const std::vector<int32_t> q_long = longer + text(3034, 20);
+        const auto m_long = kept.peek_prefix_for_bco(q_long);
+        check(m_long.reused == 384 && !m_long.kv_cow,
+              "bco-pfx-3b: longer plain match (384) strictly beats shorter kv_cow (256)");
+        // 3c: Tie-break between two kv_cow entries at equal length (384): larger cow_cover (384 pure CoW) MUST beat
+        //     smaller cow_cover (256 CoW + 128 host tail rows), loading 0 host rows!
+        {
+            BcoPrefixKvCowFakeEngine eng2(4);
+            CacheOptions o2 = options(64, 4);
+            o2.every = 128;
+            o2.park_min = 128;
+            o2.auto_prefix_mib = 32;
+            o2.auto_prefix_slots = 4;
+            o2.auto_prefix_min = 128;
+            o2.gpu_resident_max = 3;
+            Conversations<BcoPrefixKvCowFakeEngine> kept2(eng2, o2);
+
+            const std::vector<int32_t> P384 = text(3035, 384);
+            // First create RAM-parked hybrid entry (kv_cow_len=256 + tail[256, 384), cow_cover=256) via branch_kv_cow!
+            std::vector<int32_t> conv_hyb = P384 + text(3036, 64);
+            check(ask_pfx(eng2, kept2, conv_hyb, 2, /*prefix=*/256) == 0,
+                  "bco-pfx-3c-cow: cold-prefilled conv_hyb");
+            std::vector<int32_t> sib(P384.begin(), P384.begin() + 256);
+            sib = sib + text(3037, 128);
+            check(ask_pfx(eng2, kept2, sib, 2) == 256 && kept2.parked() == 1,
+                  "bco-pfx-3c-cow: RAM-parked hybrid entry (cow_cover=256 + tail[256,384)) ready");
+
+            // Now cold-prefill conv_full without mounting slab_256 and capture pure kv_cow auto_prefix at len 384!
+            kept2.leave();
+            eng2.reset();
+            std::vector<int32_t> conv_full = P384 + text(3038, 64);
+            eng2.fail_mount = true;
+            check(ask_pfx(eng2, kept2, conv_full, 2, /*prefix=*/384) == 0,
+                  "bco-pfx-3c-cow: cold-prefilled conv_full without slab_256");
+            eng2.fail_mount = false;
+            check(kept2.pin_auto_prefix(384) == Conversations<BcoPrefixKvCowFakeEngine>::Restored::ok,
+                  "bco-pfx-3c-cow: captured pure kv_cow auto_prefix at len 384");
+            const uint64_t slab_384 = eng2.kv_cow_bound_id();
+            check(slab_384 != 0, "bco-pfx-3c-cow: 384-tok CoW slab live");
+
+            const int lead_seq2 = kept2.cur_gpu_seq();
+            const int dst2 = kept2.acquire_seq_for_bco({lead_seq2});
+            check(dst2 >= 0, "bco-pfx-3c-cow: acquired dst2");
+            eng2.load_ranges.clear();
+            const std::vector<int32_t> q384 = P384 + text(3039, 32);
+            const int64_t got384 = kept2.restore_prefix_for_bco(dst2, q384);
+            check(got384 == 384 && eng2.seq_cow_id[(size_t) dst2] == slab_384 &&
+                      eng2.seq_cow_len[(size_t) dst2] == 384 && eng2.load_ranges.empty(),
+                  "bco-pfx-3c-cow: larger cow_cover (384) strictly beat hybrid (cow_cover=256) with 0 host load_rows");
+            kept2.drop_gpu_seq(dst2);
+            eng2.bind(dst2);
+            eng2.reset();
+            eng2.bind(lead_seq2);
+        }
+    }
+    {
+        // 3d-1: Source tier tie-break pinned_ (2) > auto_prefixes_ (1) at equal length & non-CoW, even when pinned_
+        //       has an OLDER stamp than auto_prefixes_, verified directly via auto_prefix LRU eviction!
+        BcoPrefixKvCowFakeEngine eng(3);
+        eng.cow2_on = false;
+        CacheOptions o = options(0, 2);   // park_mib=0 -> no RAM slots
+        o.every = 256;
+        o.pin_mib = 32;
+        o.auto_prefix_mib = 32;
+        o.auto_prefix_slots = 2;          // 3rd auto_prefix evicts LRU auto_prefix!
+        o.auto_prefix_min = 128;
+        o.gpu_resident_max = 2;
+        Conversations<BcoPrefixKvCowFakeEngine> kept(eng, o);
+
+        const std::vector<int32_t> P = text(3040, 256);
+        const std::vector<int32_t> Q = text(3045, 256);
+        const std::vector<int32_t> R = text(3046, 256);
+
+        // pinned_("tier_pin") has len=256 (OLDEST stamp); auto_prefixes_(P + extra) has len=320 with mark at 256
+        // (newer stamp, distinct length so pin_auto_prefix does not dedup against pinned_); auto_prefixes_(Q) is newest.
+        std::vector<int32_t> s_pin = P;
+        ask_pfx(eng, kept, s_pin, 0);
+        check(kept.pin_current("tier_pin", /*resident=*/true) == Conversations<BcoPrefixKvCowFakeEngine>::Restored::ok,
+              "bco-pfx-3d1: pinned_ P at 256 (oldest stamp)");
+        std::vector<int32_t> s_ap = P + text(3041, 96);
+        ask_pfx(eng, kept, s_ap, 0, /*prefix=*/320);
+        check(kept.pin_auto_prefix(320) == Conversations<BcoPrefixKvCowFakeEngine>::Restored::ok,
+              "bco-pfx-3d1: auto_prefixes_ P+extra at 320 (with mark at 256, older auto stamp)");
+        std::vector<int32_t> s_aq = Q + text(3047, 64);
+        ask_pfx(eng, kept, s_aq, 0, /*prefix=*/256);
+        check(kept.pin_auto_prefix(256) == Conversations<BcoPrefixKvCowFakeEngine>::Restored::ok,
+              "bco-pfx-3d1: auto_prefixes_ Q at 256 (newer auto stamp)");
+        check(kept.auto_prefix_count() == 2, "bco-pfx-3d1: both auto_prefixes (P+extra and Q) live");
+
+        const int lead_seq = kept.cur_gpu_seq();
+        const int dst = kept.acquire_seq_for_bco({lead_seq});
+        const std::vector<int32_t> qP = P + text(3044, 24);
+        const std::vector<int32_t> qQ = Q + text(3049, 24);
+        check(dst >= 0 && kept.restore_prefix_for_bco(dst, qP) == 256 && eng.holds_seq(dst, P),
+              "bco-pfx-3d1: restored P via pinned_ (leaving auto_prefixes_(P+extra) stamp unbumped)");
+        kept.drop_gpu_seq(dst);
+        eng.bind(dst);
+        eng.reset();
+        eng.bind(lead_seq);
+
+        // Insert 3rd auto_prefix R -> evicts LRU auto_prefix, which MUST be P+extra (NOT Q!) because pinned_ won!
+        std::vector<int32_t> s_ar = R + text(3048, 64);
+        ask_pfx(eng, kept, s_ar, 0, /*prefix=*/256);
+        check(kept.pin_auto_prefix(256) == Conversations<BcoPrefixKvCowFakeEngine>::Restored::ok,
+              "bco-pfx-3d1: inserted 3rd auto_prefix R");
+        check(kept.unpin_named("tier_pin"), "bco-pfx-3d1: unpinned tier_pin");
+        check(kept.peek_prefix_for_bco(qP).reused == 0 && kept.peek_prefix_for_bco(qQ).reused == 256,
+              "bco-pfx-3d1: auto_prefixes_(P+extra) was LRU-evicted while Q survived, proving pinned_ beat auto_prefixes_");
+    }
+    {
+        // 3d-2: Source tier tie-break auto_prefixes_ (1) > RAM-parked slots_ (0) at equal length & non-CoW, even when
+        //       RAM-parked slot has a NEWER stamp, verified directly via auto_prefix LRU survival + tier 0 fallback!
+        BcoPrefixKvCowFakeEngine eng(3);
+        eng.cow2_on = false;
+        CacheOptions o = options(64, 4);
+        o.every = 256;
+        o.park_min = 128;
+        o.auto_prefix_mib = 32;
+        o.auto_prefix_slots = 2;          // 3rd auto_prefix evicts LRU auto_prefix!
+        o.auto_prefix_min = 128;
+        o.gpu_resident_max = 2;
+        Conversations<BcoPrefixKvCowFakeEngine> kept(eng, o);
+
+        const std::vector<int32_t> P = text(3140, 256);
+        const std::vector<int32_t> Q = text(3145, 256);
+        const std::vector<int32_t> R = text(3146, 256);
+
+        // auto_prefixes_(P) gets older stamp; auto_prefixes_(Q) gets newer stamp (and Q leaves without parking).
+        std::vector<int32_t> s_ap = P + text(3141, 64);
+        ask_pfx(eng, kept, s_ap, 0, /*prefix=*/256);
+        check(kept.pin_auto_prefix(256) == Conversations<BcoPrefixKvCowFakeEngine>::Restored::ok,
+              "bco-pfx-3d2: auto_prefixes_ P at 256 (older auto stamp)");
+        std::vector<int32_t> s_aq = Q + text(3147, 64);
+        ask_pfx(eng, kept, s_aq, 0, /*prefix=*/256);
+        check(kept.pin_auto_prefix(256) == Conversations<BcoPrefixKvCowFakeEngine>::Restored::ok,
+              "bco-pfx-3d2: auto_prefixes_ Q at 256 (newer auto stamp)");
+        kept.mark_cur_ephemeral(true);    // Q will NOT park to RAM when evicted
+
+        // Evict s_ap (P) to RAM by loading filler -> RAM-parked slot holds P with NEWER stamp than auto_prefixes_(P)!
+        std::vector<int32_t> filler1 = text(3142, 160);
+        ask_pfx(eng, kept, filler1, 2);
+        std::vector<int32_t> filler2 = text(3143, 160);
+        ask_pfx(eng, kept, filler2, 2);
+        const int lead_seq = kept.cur_gpu_seq();
+        check(kept.parked() >= 1, "bco-pfx-3d2: P parked in RAM with newer stamp");
+
+        const std::vector<int32_t> qP = P + text(3144, 24);
+        const std::vector<int32_t> qQ = Q + text(3149, 24);
+        const int dst = kept.acquire_seq_for_bco({lead_seq});
+        check(dst >= 0 && kept.restore_prefix_for_bco(dst, qP) == 256 && eng.holds_seq(dst, P),
+              "bco-pfx-3d2: restored P via auto_prefixes_ (bumping auto_prefixes_(P) stamp above Q)");
+        kept.drop_gpu_seq(dst);
+        eng.bind(dst);
+        eng.reset();
+        eng.bind(lead_seq);
+
+        // Insert 3rd auto_prefix R -> evicts LRU auto_prefix, which MUST be Q (NOT P!) proving tier 1 beat tier 0!
+        std::vector<int32_t> s_ar = R + text(3148, 64);
+        ask_pfx(eng, kept, s_ar, 0, /*prefix=*/256);
+        check(kept.pin_auto_prefix(256) == Conversations<BcoPrefixKvCowFakeEngine>::Restored::ok,
+              "bco-pfx-3d2: inserted 3rd auto_prefix R");
+        check(kept.peek_prefix_for_bco(qQ).reused == 0 && kept.peek_prefix_for_bco(qP).reused == 256,
+              "bco-pfx-3d2: Q was LRU-evicted while P survived, proving auto_prefixes_ beat RAM-parked slot");
+
+        // Clear auto_prefixes_ -> RAM-parked slot (tier 0) still restores P cleanly!
+        kept.clear_auto_prefixes();
+        const int lead_seq2 = kept.cur_gpu_seq();
+        const int dst2 = kept.acquire_seq_for_bco({lead_seq2});
+        check(dst2 >= 0 && kept.restore_prefix_for_bco(dst2, qP) == 256 && eng.holds_seq(dst2, P),
+              "bco-pfx-3d2: tier 0 RAM-parked slot restored bit-exact 256 after clearing auto_prefixes_");
+        kept.drop_gpu_seq(dst2);
+        eng.bind(dst2);
+        eng.reset();
+        eng.bind(lead_seq2);
+    }
+
+    // 4. Fail-closed cases:
+    //    (4a) disk_lazy entries ignored (0 disk I/O);
+    //    (4b) stable_decision auto_prefix ignored;
+    //    (4c) multimodal RAM slot refused, negative token IDs / ids.size()<2 refused;
+    //    (4d) invalid/unaligned dst_seq refused;
+    //    (4e) cow2_mount returning false rolls back dst_seq with 0 ref leaks and restores binding;
+    //    (4f) injected exception in load_state AND load_rows rolls back dst_seq with 0 ref leaks and restores binding;
+    //    (4g) bad engine pos() after load_state rolls back cleanly;
+    //    (4h) !multi_gpu_enabled() restores plain & kv_cow prefixes WITHOUT calling cow2_retain (0 leaked cache_refs).
+    {
+        // 4a & 4b: disk_lazy (both pinned_ and auto_prefixes_) + stable_decision auto_prefix ignored with 0 disk I/O!
+        BcoPrefixKvCowFakeEngine eng(4);
+        int disk_loader_calls = 0;
+        CacheOptions o = options(64, 4);
+        o.every = 128;
+        o.pin_mib = 32;
+        o.auto_prefix_mib = 32;
+        o.auto_prefix_slots = 4;
+        o.auto_prefix_min = 128;
+        o.gpu_resident_max = 4;
+        o.load_disk_prefix = [&](const std::string&, const strata::poly::PrefixStreamLoader&) {
+            ++disk_loader_calls;
+            return strata::poly::DiskPrefixLoad::corrupt;
+        };
+        o.load_disk_pin = [&](const std::string&, const strata::poly::PrefixStreamLoader&) {
+            ++disk_loader_calls;
+            return strata::poly::DiskPrefixLoad::corrupt;
+        };
+        Conversations<BcoPrefixKvCowFakeEngine> kept(eng, o);
+
+        const std::vector<int32_t> lazy_pin_toks = text(3050, 256);
+        std::vector<int32_t> p_tmp = lazy_pin_toks;
+        ask_pfx(eng, kept, p_tmp, 0);
+        check(kept.pin_current("lazy_pin", /*resident=*/true) == Conversations<BcoPrefixKvCowFakeEngine>::Restored::ok,
+              "bco-pfx-4a: created named pin before dehydrate");
+        check(kept.dehydrate_pinned("lazy_pin", "/nonexistent/lazy_pin.bin", 4096, 1, true),
+              "bco-pfx-4a: dehydrated named pin to disk_lazy=true");
+
+        const std::vector<int32_t> lazy_auto_toks = text(3051, 256);
+        check(kept.register_disk_auto_prefix(lazy_auto_toks, "/nonexistent/lazy_auto.bin", 4096),
+              "bco-pfx-4a: registered disk_lazy auto_prefix");
+
+        // 4b: stable_decision auto_prefix MUST be ignored!
+        std::vector<int32_t> dec_toks = text(3052, 256) + text(3053, 32);
+        ask_pfx(eng, kept, dec_toks, 0, /*prefix=*/256);
+        check(kept.pin_auto_prefix(256, nullptr, nullptr, nullptr, true, /*stable_decision=*/true) ==
+                  Conversations<BcoPrefixKvCowFakeEngine>::Restored::ok,
+              "bco-pfx-4b: captured stable_decision auto_prefix");
+
+        const int lead_seq = kept.cur_gpu_seq();
+        const int dst_seq = kept.acquire_seq_for_bco({lead_seq});
+        check(dst_seq >= 0, "bco-pfx-4a: acquired dst_seq");
+
+        const std::vector<int32_t> q_lpin = lazy_pin_toks + text(3054, 16);
+        const std::vector<int32_t> q_lauto = lazy_auto_toks + text(3055, 16);
+        const std::vector<int32_t> q_dec = std::vector<int32_t>(dec_toks.begin(), dec_toks.begin() + 256) + text(3056, 16);
+        check(kept.peek_prefix_for_bco(q_lpin).reused == 0 && kept.restore_prefix_for_bco(dst_seq, q_lpin) == 0,
+              "bco-pfx-4a: disk_lazy pinned_ ignored");
+        check(kept.peek_prefix_for_bco(q_lauto).reused == 0 && kept.restore_prefix_for_bco(dst_seq, q_lauto) == 0,
+              "bco-pfx-4a: disk_lazy auto_prefixes_ ignored");
+        check(kept.peek_prefix_for_bco(q_dec).reused == 0 && kept.restore_prefix_for_bco(dst_seq, q_dec) == 0,
+              "bco-pfx-4b: stable_decision auto_prefixes_ ignored");
+        check(disk_loader_calls == 0, "bco-pfx-4a: zero disk I/O performed by peek/restore_prefix_for_bco");
+        kept.drop_gpu_seq(dst_seq);
+    }
+    {
+        // 4c: multimodal RAM slot refused, negative token IDs and ids.size() < 2 refused!
+        BcoPrefixKvCowFakeEngine eng(4);
+        eng.cow2_on = false;
+        CacheOptions o = options(64, 4);
+        o.every = 64;
+        o.park_min = 64;
+        o.gpu_resident_max = 2;
+        Conversations<BcoPrefixKvCowFakeEngine> kept(eng, o);
+
+        std::vector<int32_t> mm = text(3060, 128);
+        mm.push_back(-1);
+        mm.push_back(-2);
+        mm = mm + text(3061, 64);
+        ask_pfx(eng, kept, mm, 2);
+        // Evict mm to RAM!
+        std::vector<int32_t> f1 = text(3062, 128);
+        ask_pfx(eng, kept, f1, 2);
+        std::vector<int32_t> f2 = text(3063, 128);
+        ask_pfx(eng, kept, f2, 2);
+        const int lead_seq = kept.cur_gpu_seq();
+        check(kept.parked() == 1, "bco-pfx-4c: multimodal conversation parked in RAM");
+
+        // Pure text matching mm's text prefix [0, 128) MUST NOT match multimodal RAM slot!
+        std::vector<int32_t> mm_text_pfx(mm.begin(), mm.begin() + 128);
+        mm_text_pfx = mm_text_pfx + text(3064, 20);
+        check(kept.peek_prefix_for_bco(mm_text_pfx).reused == 0,
+              "bco-pfx-4c: multimodal RAM slot refused even on pure-text prefix match");
+        // Negative token ID in query refused; ids.size() < 2 refused!
+        std::vector<int32_t> neg_q = f1;
+        neg_q.push_back(-5);
+        check(kept.peek_prefix_for_bco(neg_q).reused == 0, "bco-pfx-4c: negative token ID in query refused");
+        check(kept.peek_prefix_for_bco({}).reused == 0 && kept.peek_prefix_for_bco({42}).reused == 0,
+              "bco-pfx-4c: ids.size() < 2 refused");
+        const int dst_seq = kept.acquire_seq_for_bco({lead_seq});
+        check(kept.restore_prefix_for_bco(dst_seq, mm_text_pfx) == 0 &&
+                  kept.restore_prefix_for_bco(dst_seq, neg_q) == 0 &&
+                  kept.restore_prefix_for_bco(dst_seq, {42}) == 0,
+              "bco-pfx-4c: restore fails closed on multimodal RAM / negative tokens / short ids");
+        kept.drop_gpu_seq(dst_seq);
+    }
+    {
+        // 4d, 4e, 4f, 4g: invalid dst_seq, fail_mount, throw_on_load_rows, throw_on_load_state, bad pos() rollback!
+        BcoPrefixKvCowFakeEngine eng(4);
+        CacheOptions o = options(64, 4);
+        o.every = 128;
+        o.park_min = 128;
+        o.auto_prefix_mib = 32;
+        o.auto_prefix_slots = 4;
+        o.auto_prefix_min = 128;
+        o.gpu_resident_max = 4;
+        Conversations<BcoPrefixKvCowFakeEngine> kept(eng, o);
+
+        const std::vector<int32_t> P = text(3070, 256);
+        std::vector<int32_t> room_b = P + text(3071, 144);
+        ask_pfx(eng, kept, room_b, 2, /*prefix=*/256);
+        check(kept.pin_auto_prefix(256) == Conversations<BcoPrefixKvCowFakeEngine>::Restored::ok,
+              "bco-pfx-4e: captured kv_cow auto_prefix P");
+        const uint64_t slab_id = eng.kv_cow_bound_id();
+        std::vector<int32_t> lead = P + text(3072, 160);
+        check(ask_pfx(eng, kept, lead, 2) == 256, "bco-pfx-4e: parked hybrid room_b in RAM (256 CoW + [256, 399) rows)");
+        const int lead_seq = kept.cur_gpu_seq();
+        const int base_cache_refs = eng.slabs[slab_id].cache_refs;
+        const int base_seq_refs = eng.slabs[slab_id].seq_refs;
+        const std::vector<int32_t> q_hyb = room_b + text(3073, 20);
+        const std::vector<int32_t> q_cow = P + text(3074, 20);
+
+        // 4d: invalid dst_seq (negative, out-of-range, cur_seq, unlocked free seq)
+        check(kept.restore_prefix_for_bco(-1, q_cow) == 0 && kept.restore_prefix_for_bco(99, q_cow) == 0 &&
+                  kept.restore_prefix_for_bco(lead_seq, q_cow) == 0 &&
+                  kept.restore_prefix_for_bco((lead_seq + 1) % 4, q_cow) == 0,
+              "bco-pfx-4d: invalid/unowned/unlocked/cur dst_seq fails closed");
+        check(eng.bound() == lead_seq && eng.slabs[slab_id].cache_refs == base_cache_refs &&
+                  eng.slabs[slab_id].seq_refs == base_seq_refs,
+              "bco-pfx-4d: binding and refcounts unchanged after invalid dst_seq");
+
+        const int dst_seq = kept.acquire_seq_for_bco({lead_seq});
+        const uint64_t lock_gen = kept.gpu_seq_lock_gen(dst_seq);
+        check(dst_seq >= 0 && lock_gen != 0, "bco-pfx-4e: acquired locked dst_seq");
+
+        // 4e: cow2_mount returning false rolls back cleanly with 0 ref leaks and restores binding!
+        eng.fail_mount = true;
+        check(kept.restore_prefix_for_bco(dst_seq, q_cow) == 0,
+              "bco-pfx-4e: fail_mount returns 0 cleanly");
+        eng.fail_mount = false;
+        check(eng.bound() == lead_seq && kept.cur_gpu_seq() == lead_seq &&
+                  kept.gpu_seq_lock_gen(dst_seq) == lock_gen && eng.seqs[(size_t) dst_seq].at == 0 &&
+                  eng.slabs[slab_id].cache_refs == base_cache_refs && eng.slabs[slab_id].seq_refs == base_seq_refs,
+              "bco-pfx-4e: fail_mount rolled back dst_seq with 0 ref leaks, preserved lock_gen, restored binding");
+
+        // 4e2: cow2_retain returning false rolls back mount (seq_refs back to base) cleanly!
+        eng.fail_retain = true;
+        check(kept.restore_prefix_for_bco(dst_seq, q_cow) == 0,
+              "bco-pfx-4e2: fail_retain returns 0 cleanly");
+        eng.fail_retain = false;
+        check(eng.bound() == lead_seq && kept.gpu_seq_lock_gen(dst_seq) == lock_gen &&
+                  eng.seqs[(size_t) dst_seq].at == 0 && eng.seq_cow_id[(size_t) dst_seq] == 0 &&
+                  eng.slabs[slab_id].cache_refs == base_cache_refs && eng.slabs[slab_id].seq_refs == base_seq_refs,
+              "bco-pfx-4e2: fail_retain rolled back mounted slab (0 seq_ref/cache_ref leaks) and restored binding");
+
+        // 4f-1: injected exception in load_rows (on hybrid CoW + tail rows!) rolls back BOTH seq_refs AND cache_refs!
+        eng.throw_on_load_rows = true;
+        bool threw_rows = false;
+        try {
+            (void) kept.restore_prefix_for_bco(dst_seq, q_hyb);
+        } catch (const std::runtime_error&) {
+            threw_rows = true;
+        }
+        eng.throw_on_load_rows = false;
+        check(threw_rows, "bco-pfx-4f1: load_rows exception propagated");
+        check(eng.bound() == lead_seq && kept.cur_gpu_seq() == lead_seq &&
+                  kept.gpu_seq_lock_gen(dst_seq) == lock_gen && eng.seqs[(size_t) dst_seq].at == 0 &&
+                  eng.seq_cow_id[(size_t) dst_seq] == 0 &&
+                  eng.slabs[slab_id].cache_refs == base_cache_refs && eng.slabs[slab_id].seq_refs == base_seq_refs,
+              "bco-pfx-4f1: load_rows throw rolled back dst_seq + retained CoW slab with 0 ref leaks and restored binding");
+
+        // 4f-2: injected exception in load_state rolls back BOTH seq_refs AND cache_refs!
+        eng.throw_on_load_state = true;
+        bool threw_state = false;
+        try {
+            (void) kept.restore_prefix_for_bco(dst_seq, q_cow);
+        } catch (const std::runtime_error&) {
+            threw_state = true;
+        }
+        eng.throw_on_load_state = false;
+        check(threw_state, "bco-pfx-4f2: load_state exception propagated");
+        check(eng.bound() == lead_seq && kept.cur_gpu_seq() == lead_seq &&
+                  kept.gpu_seq_lock_gen(dst_seq) == lock_gen && eng.seqs[(size_t) dst_seq].at == 0 &&
+                  eng.seq_cow_id[(size_t) dst_seq] == 0 &&
+                  eng.slabs[slab_id].cache_refs == base_cache_refs && eng.slabs[slab_id].seq_refs == base_seq_refs,
+              "bco-pfx-4f2: load_state throw rolled back dst_seq + retained CoW slab with 0 ref leaks and restored binding");
+
+        // 4g: bad e_.pos() != r after load_state rolls back cleanly!
+        eng.bad_pos_on_load_state = true;
+        check(kept.restore_prefix_for_bco(dst_seq, q_cow) == 0,
+              "bco-pfx-4g: pos mismatch after load_state returns 0 cleanly");
+        eng.bad_pos_on_load_state = false;
+        check(eng.bound() == lead_seq && kept.gpu_seq_lock_gen(dst_seq) == lock_gen &&
+                  eng.seqs[(size_t) dst_seq].at == 0 && eng.seq_cow_id[(size_t) dst_seq] == 0 &&
+                  eng.slabs[slab_id].cache_refs == base_cache_refs && eng.slabs[slab_id].seq_refs == base_seq_refs,
+              "bco-pfx-4g: pos mismatch rolled back dst_seq and CoW refs cleanly");
+
+        // Retry succeeds cleanly after all rollbacks!
+        check(kept.restore_prefix_for_bco(dst_seq, q_hyb) == 399,
+              "bco-pfx-4g: retry after rollbacks succeeds cleanly");
+        kept.drop_gpu_seq(dst_seq);
+        eng.bind(dst_seq);
+        eng.reset();
+        eng.bind(lead_seq);
+        check(eng.slabs[slab_id].cache_refs == base_cache_refs && eng.slabs[slab_id].seq_refs == base_seq_refs,
+              "bco-pfx-4g: post-retry drop_gpu_seq returned refs to exact baseline");
+    }
+    {
+        // 4h: !multi_gpu_enabled() mode restores BOTH kv_cow and plain host-row prefixes onto dst_seq
+        //     WITHOUT calling cow2_retain (0 leaked cache_refs, seq_refs drops to 0 on engine.reset()),
+        //     and rejects dst_seq == active_seq_ or dst_seq >= sequences().
+        BcoPrefixKvCowFakeEngine eng(4);
+        CacheOptions o = options(64, 4);
+        o.every = 128;
+        o.park_min = 128;
+        o.auto_prefix_mib = 32;
+        o.auto_prefix_slots = 4;
+        o.auto_prefix_min = 128;
+        o.gpu_resident_max = 1;   // !multi_gpu_enabled()!
+        Conversations<BcoPrefixKvCowFakeEngine> kept(eng, o);
+        check(!kept.multi_gpu_enabled(), "bco-pfx-4h: !multi_gpu_enabled() confirmed");
+
+        const std::vector<int32_t> P = text(3080, 256);
+        std::vector<int32_t> lead = P + text(3081, 128);
+        ask_pfx(eng, kept, lead, 2, /*prefix=*/256);
+        check(kept.pin_auto_prefix(256) == Conversations<BcoPrefixKvCowFakeEngine>::Restored::ok,
+              "bco-pfx-4h: kv_cow auto_prefix captured under !multi_gpu_enabled()");
+        const uint64_t slab_id = eng.kv_cow_bound_id();
+        const int refs0 = eng.slabs[slab_id].cache_refs;
+        const int seq_refs0 = eng.slabs[slab_id].seq_refs;
+
+        const std::vector<int32_t> follower = P + text(3082, 48);
+        // Invalid dst_seq (active_seq_=0, negative, >= sequences()) fails closed!
+        check(kept.restore_prefix_for_bco(0, follower) == 0 && kept.restore_prefix_for_bco(-1, follower) == 0 &&
+                  kept.restore_prefix_for_bco(4, follower) == 0,
+              "bco-pfx-4h: !multi_gpu_enabled() rejects active_seq_ and out-of-range dst_seq");
+
+        // Restore onto dst_seq = 1: mounts slab (seq_refs +1) WITHOUT incrementing cache_refs!
+        const int64_t got = kept.restore_prefix_for_bco(1, follower);
+        check(got == 256 && eng.bound() == 0 && eng.holds_seq(1, P),
+              "bco-pfx-4h: !multi_gpu_enabled() restored kv_cow prefix onto seq 1 and restored binding to seq 0");
+        check(eng.slabs[slab_id].cache_refs == refs0 && eng.slabs[slab_id].seq_refs == seq_refs0 + 1,
+              "bco-pfx-4h: !multi_gpu_enabled() did NOT call cow2_retain (cache_refs unchanged, seq_refs +1)");
+
+        // Caller binds seq 1 and resets it -> seq_refs returns to seq_refs0!
+        eng.bind(1);
+        eng.reset();
+        eng.bind(0);
+        check(eng.slabs[slab_id].cache_refs == refs0 && eng.slabs[slab_id].seq_refs == seq_refs0,
+              "bco-pfx-4h: resetting seq 1 released seq_ref cleanly with 0 leaks");
+
+        // Also verify detaching a stale kv_cow slab on dst_seq = 1 when restoring a non-CoW prefix!
+        check(kept.restore_prefix_for_bco(1, follower) == 256 && eng.seq_cow_id[1] == slab_id,
+              "bco-pfx-4h: mounted slab on seq 1 before non-CoW restore");
+        eng.cow2_on = false;
+        std::vector<int32_t> plain = text(3083, 256) + text(3084, 64);
+        ask_pfx(eng, kept, plain, 0, /*prefix=*/256);
+        check(kept.pin_auto_prefix(256) == Conversations<BcoPrefixKvCowFakeEngine>::Restored::ok,
+              "bco-pfx-4h: captured non-CoW auto_prefix");
+        eng.cow2_on = true;
+        const std::vector<int32_t> plain_q =
+            std::vector<int32_t>(plain.begin(), plain.begin() + 256) + text(3085, 24);
+        const int64_t got_plain = kept.restore_prefix_for_bco(1, plain_q);
+        std::vector<int32_t> expect_plain(plain.begin(), plain.begin() + 256);
+        check(got_plain == 256 && eng.seq_cow_id[1] == 0 && eng.holds_seq(1, expect_plain) && eng.bound() == 0,
+              "bco-pfx-4h: non-CoW restore detached stale CoW slab on seq 1 and restored plain host rows bit-exact");
+
+        // Also verify calling restore_prefix_for_bco while caller already bound dst_seq externally
+        // (as main.cpp does with engine.bind(dst_seq); engine.images(nullptr, 0);) does NOT corrupt active_seq_!
+        eng.bind(2);
+        check(kept.restore_prefix_for_bco(2, plain_q) == 256 && eng.bound() == 2 && eng.holds_seq(2, expect_plain),
+              "bco-pfx-4h: restore_prefix_for_bco with caller-bound dst_seq=2 succeeds and restores caller bound=2");
+        eng.bind(0);
+        check(kept.restore_prefix_for_bco(0, plain_q) == 0 && kept.restore_prefix_for_bco(2, plain_q) == 256,
+              "bco-pfx-4h: active_seq_ remained 0 (not corrupted to 2) after caller-bound restore");
+    }
+
+    // 5a. Reentrant evict_for_kv_growth() + evict_idle_gpu_for_vram() during restore_prefix_for_bco() WITHOUT an
+    //     outer ScopedProtectGpuSeq: cur_ stays resident & intact, source RAM slot is protected, and
+    //     last_resume_trace().gdn_restore_ms is unchanged!
+    {
+        BcoPrefixKvCowFakeEngine eng(4);
+        eng.cow2_on = false;
+        CacheOptions o = options(64, 4);
+        o.every = 128;
+        o.park_min = 128;
+        o.gpu_resident_max = 3;
+        Conversations<BcoPrefixKvCowFakeEngine> kept(eng, o);
+
+        std::vector<int32_t> room_a = text(3090, 400);        // mark at 399; will be parked in RAM
+        std::vector<int32_t> room_ram_vic = text(3091, 300);  // will be parked in RAM and evicted reentrantly
+        std::vector<int32_t> room_gpu_vic = text(3092, 200);  // idle on GPU; evicted reentrantly
+        std::vector<int32_t> lead = text(3093, 250);          // cur_; MUST survive without outer ScopedProtectGpuSeq!
+        std::vector<int32_t> room_gpu_vic2 = text(3094, 220);
+
+        ask_pfx(eng, kept, room_a, 2);
+        ask_pfx(eng, kept, room_ram_vic, 2);
+        ask_pfx(eng, kept, room_gpu_vic, 2);
+        ask_pfx(eng, kept, lead, 2);             // parks room_a (LRU)
+        ask_pfx(eng, kept, room_gpu_vic2, 2);    // parks room_ram_vic (LRU)
+        // Re-touch lead so cur_ is lead on GPU while room_gpu_vic & room_gpu_vic2 are idle on GPU.
+        lead = lead + text(3095, 16);
+        ask_pfx(eng, kept, lead, 2);
+        const int lead_seq = kept.cur_gpu_seq();
+        check(kept.parked() == 2, "bco-pfx-5a: 2 slots parked in RAM (target room_a + victim room_ram_vic)");
+
+        const int dst_seq = kept.acquire_seq_for_bco({lead_seq});
+        check(dst_seq >= 0 && dst_seq != lead_seq, "bco-pfx-5a: acquired dst_seq");
+
+        const double gdn_ms0 = kept.last_resume_trace().gdn_restore_ms;
+        const int64_t ls0 = eng.load_state_calls;
+        bool hook_ran = false;
+        size_t ram_freed = 0;
+        size_t vram_freed = 0;
+        eng.on_load_rows_hook = [&]() {
+            if (hook_ran) return;
+            hook_ran = true;
+            ram_freed = kept.evict_for_kv_growth(1u << 20);
+            vram_freed = kept.evict_idle_gpu_for_vram(1u << 20, /*protect_seq=*/dst_seq, /*release_kv=*/true,
+                                                      /*allow_park_to_ram=*/false);
+        };
+        const std::vector<int32_t> q_a = room_a + text(3096, 20);
+        const int64_t restored = kept.restore_prefix_for_bco(dst_seq, q_a);
+        eng.on_load_rows_hook = nullptr;
+
+        std::vector<int32_t> expect_399(room_a.begin(), room_a.begin() + 399);
+        check(hook_ran && ram_freed > 0 && vram_freed > 0,
+              "bco-pfx-5a: reentrant evict_for_kv_growth + evict_idle_gpu_for_vram fired during load_rows");
+        check(restored == 399 && eng.holds_seq(dst_seq, expect_399),
+              "bco-pfx-5a: restore succeeded bit-exact despite reentrant RAM + VRAM eviction");
+        check(kept.cur_gpu_seq() == lead_seq && eng.bound() == lead_seq && eng.holds_seq(lead_seq, lead),
+              "bco-pfx-5a: cur_ (lead_seq) stayed resident and intact without outer ScopedProtectGpuSeq");
+        check(kept.parked() == 1 && kept.peek_prefix_for_bco(q_a).reused == 399,
+              "bco-pfx-5a: matched RAM source slot survived evict_for_kv_growth while unrelated RAM victim was freed");
+        check(eng.load_state_calls == ls0 + 1 && kept.last_resume_trace().gdn_restore_ms == gdn_ms0,
+              "bco-pfx-5a: e_.load_state ran directly without mutating last_resume_trace().gdn_restore_ms");
+        kept.drop_gpu_seq(dst_seq);
+    }
+
+    // 5b. Materializing cow2_mount (cow2_bound_id() == 0 after mount_kv_cow_prefix returns true):
+    //     restores bit-exact with 0 retained cache_refs/seq_refs and does NOT inherit partial tail-only rows!
+    {
+        BcoPrefixKvCowFakeEngine eng(4);
+        CacheOptions o = options(64, 4);
+        o.every = 128;
+        o.park_min = 128;
+        o.auto_prefix_mib = 32;
+        o.auto_prefix_slots = 4;
+        o.auto_prefix_min = 128;
+        o.gpu_resident_max = 2;
+        Conversations<BcoPrefixKvCowFakeEngine> kept(eng, o);
+
+        const std::vector<int32_t> P = text(3100, 256);
+        std::vector<int32_t> room_b = P + text(3101, 144);   // marks at 128, 256, 384, 399
+        ask_pfx(eng, kept, room_b, 2, /*prefix=*/256);
+        check(kept.pin_auto_prefix(256) == Conversations<BcoPrefixKvCowFakeEngine>::Restored::ok,
+              "bco-pfx-5b: captured kv_cow auto_prefix P");
+        const uint64_t slab_id = eng.kv_cow_bound_id();
+        // Branch so room_b is parked in RAM with hybrid kv_cow(256) + tail rows [256, 399).
+        std::vector<int32_t> lead = P + text(3102, 160);
+        check(ask_pfx(eng, kept, lead, 2) == 256 && kept.parked() == 1,
+              "bco-pfx-5b: parked hybrid room_b in RAM");
+        const int lead_seq = kept.cur_gpu_seq();
+        const int refs0 = eng.slabs[slab_id].cache_refs;
+        const int srefs0 = eng.slabs[slab_id].seq_refs;
+
+        const int dst_seq = kept.acquire_seq_for_bco({lead_seq});
+        check(dst_seq >= 0 && dst_seq != lead_seq, "bco-pfx-5b: acquired dst_seq");
+        eng.materialize_on_mount = true;
+        const std::vector<int32_t> q_hyb = room_b + text(3103, 24);
+        const int64_t restored = kept.restore_prefix_for_bco(dst_seq, q_hyb);
+        eng.materialize_on_mount = false;
+        std::vector<int32_t> expect_399(room_b.begin(), room_b.begin() + 399);
+        check(restored == 399 && eng.holds_seq(dst_seq, expect_399) && eng.seq_cow_id[(size_t) dst_seq] == 0,
+              "bco-pfx-5b: materializing cow2_mount restored hybrid 399 bit-exact with cow2_bound_id == 0");
+        check(eng.slabs[slab_id].cache_refs == refs0 && eng.slabs[slab_id].seq_refs == srefs0,
+              "bco-pfx-5b: materializing mount retained 0 cache_refs and 0 seq_refs");
+
+        // Unlock dst_seq with a unique suffix, clear original parked room_b & auto_prefixes_, then force dst_seq
+        // to park into RAM: because partial tail-only rows were NOT inherited, park() saves full [0, 399) rows!
+        std::vector<int32_t> mat_conv = expect_399 + text(3104, 16);
+        eng.bind(dst_seq);
+        eng.eval(mat_conv.data() + 399, 16);
+        eng.bind(lead_seq);
+        kept.unlock_from_batch(dst_seq, mat_conv, /*incomplete=*/false);
+        check(eng.slabs[slab_id].cache_refs == refs0 && eng.slabs[slab_id].seq_refs == srefs0,
+              "bco-pfx-5b: unlock_from_batch preserved exact refcounts for materialized seq");
+        kept.clear_auto_prefixes();
+        // Evict materialized dst_seq to RAM (with cow2 off so slab_id cannot be used), then restore from RAM!
+        eng.cow2_on = false;
+        std::vector<int32_t> bump1 = text(3105, 160);
+        ask_pfx(eng, kept, bump1, 2);
+        std::vector<int32_t> bump2 = text(3106, 160);
+        ask_pfx(eng, kept, bump2, 2);
+        const int lead_after = kept.cur_gpu_seq();
+        const int dst2 = kept.acquire_seq_for_bco({lead_after});
+        const std::vector<int32_t> q_mat = mat_conv + text(3107, 12);
+        const auto p_mat = kept.peek_prefix_for_bco(q_mat);
+        check(p_mat.reused == 399 && !p_mat.kv_cow && dst2 >= 0 &&
+                  kept.restore_prefix_for_bco(dst2, q_mat) == 399 && eng.holds_seq(dst2, expect_399),
+              "bco-pfx-5b: parked materialized slot had full [0, 399) host rows (no missing [0, 256) gap)");
+        kept.drop_gpu_seq(dst2);
+    }
+
+    // 5c. Stateless-KV (state_bytes() == 0) arbitrary unmarked truncation restore from RAM-parked slot!
+    {
+        BcoPrefixKvCowFakeEngine eng(4);
+        eng.state_sz = 0;
+        eng.cow2_on = false;
+        CacheOptions o = options(64, 4);
+        o.checkpoints = 4;
+        o.every = 2048;   // no periodic mark at 180!
+        o.park_min = 128;
+        o.gpu_resident_max = 2;
+        Conversations<BcoPrefixKvCowFakeEngine> kept(eng, o);
+
+        std::vector<int32_t> conv_s = text(3110, 300);
+        ask_pfx(eng, kept, conv_s, 2);
+        // Evict conv_s to RAM (rows [0, 299) saved; mark only at 299).
+        std::vector<int32_t> f1 = text(3111, 160);
+        ask_pfx(eng, kept, f1, 2);
+        std::vector<int32_t> lead = text(3112, 160);
+        ask_pfx(eng, kept, lead, 2);
+        const int lead_seq = kept.cur_gpu_seq();
+        check(kept.parked() == 1, "bco-pfx-5c: stateless-KV conversation parked in RAM");
+
+        // Truncate at arbitrary unmarked position 180 (>= kStatelessMinMatch = 128).
+        std::vector<int32_t> q_trunc(conv_s.begin(), conv_s.begin() + 180);
+        q_trunc = q_trunc + text(3113, 40);
+        const auto peek = kept.peek_prefix_for_bco(q_trunc);
+        check(peek.reused == 180 && !peek.kv_cow,
+              "bco-pfx-5c: stateless-KV peek finds arbitrary unmarked truncation at 180");
+
+        const int dst_seq = kept.acquire_seq_for_bco({lead_seq});
+        check(dst_seq >= 0 && dst_seq != lead_seq, "bco-pfx-5c: acquired dst_seq");
+        eng.load_ranges.clear();
+        const int64_t restored = kept.restore_prefix_for_bco(dst_seq, q_trunc);
+        std::vector<int32_t> expect_180(conv_s.begin(), conv_s.begin() + 180);
+        check(restored == 180 && eng.holds_seq(dst_seq, expect_180) && eng.bound() == lead_seq,
+              "bco-pfx-5c: stateless-KV truncation restored bit-exact 180 and restored binding");
+        check(eng.load_ranges.size() == 1 && eng.load_ranges[0].first == 0 && eng.load_ranges[0].second == 180,
+              "bco-pfx-5c: loaded exact truncated range [0, 180)");
+
+        // Finish BCO suffix + unlock_from_batch -> ensure_stateless_mark materialized mark at 180 and Turn 2 works!
+        eng.bind(dst_seq);
+        eng.eval(q_trunc.data() + 180, (int64_t) q_trunc.size() - 180);
+        eng.bind(lead_seq);
+        kept.unlock_from_batch(dst_seq, q_trunc, /*incomplete=*/false);
+        std::vector<int32_t> q_next = q_trunc + text(3114, 10);
+        check(kept.resume(q_next) == (int64_t) q_trunc.size() && kept.cur_gpu_seq() == dst_seq,
+              "bco-pfx-5c: unlocked stateless-KV BCO seq resumes seamlessly on next turn");
+    }
+}
+
 void cached_logits_exact_resume_cases() {
     constexpr size_t kVocab = 256;
     auto make_logits = [](uint64_t seed) {
@@ -23645,6 +24644,7 @@ int main() {
     multi_resident_gpu_seq_pool_tests();
     multi_resident_kv_cow_seam_tests();
     multi_resident_bco_warm_resume_tests();
+    bco_pass1_prefix_restore_tests();
 #if STRATA_POLY_HAVE_DISK_STORE
     multi_resident_disk_store_flush_and_teardown_test();
 #endif

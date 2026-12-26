@@ -16743,6 +16743,12 @@ void Qwen4::on_co_read_done() {
 #endif
 }
 
+void Qwen4::flush_co_read_deferred() {
+#if defined(STRATA_GPU_METAL)
+    launch_co_df2_deferred_async();
+#endif
+}
+
 void Qwen4::on_co_read_abort() {
 #if defined(STRATA_GPU_METAL)
     co_df2_active_ = false;
