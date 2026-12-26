@@ -286,6 +286,7 @@ struct MetalTierDefaults {
     bool df2_large_m = false;             // STRATA_METAL_DF2_LARGE_M
     bool df2_ring_cache = false;          // STRATA_METAL_DF2_RING_CACHE
     bool df2_batch_early_commit = false;  // STRATA_METAL_DF2_BATCH_EARLY_COMMIT
+    bool gdn_ro_seqs_p8 = false;          // STRATA_METAL_GDN_RO_SEQS_P8
 };
 
 /// Resolve tier defaults for a given hardware topology and autotune state.

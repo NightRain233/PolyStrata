@@ -437,6 +437,7 @@ MetalTierDefaults metal_tier_defaults(const MetalHwTopo& topo, bool autotune) no
             d.df2_large_m = true;
             d.df2_ring_cache = true;
             d.df2_batch_early_commit = true;
+            d.gdn_ro_seqs_p8 = true;
         }
         return d;
     }

@@ -26422,13 +26422,13 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/gdn_a10.cpp",
-     "line": 772,
+     "line": 714,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -26436,9 +26436,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "metal/poly",
-   "note": "Opt-in (=1, default OFF) Apple10 vectorized P=8 float4 strict (fast_math=false) multi-sequence read-only GDN state kernel (q4_gdn_state_reg_ro_128_seqs_p8_f4, FP32 state, s_dim=128). Active only when --metal-optimize and Apple10; fails closed on non-Apple10 with 0 compiled pipelines and 0 B extra VRAM.",
+   "note": "Vectorized P=8 float4 strict (fast_math=false) multi-sequence read-only GDN state kernel (q4_gdn_state_reg_ro_128_seqs_p8_f4, FP32 state, s_dim=128, 0 B extra VRAM). Default ON on Metal verified Apple10 high-RAM Ultra (gpu_gen == 17, >= 48 GPU cores, >= 96 GiB RAM, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE when --metal-optimize is active; OFF on <= 64 GiB / <= 40-core Apple10, future Apple11, other Metal tiers, and non-Metal backends (0 compiled pipelines, 0 B extra VRAM). Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },

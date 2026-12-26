@@ -37,6 +37,7 @@ struct PolicyStateGuard {
     ~PolicyStateGuard() {
         p::metal_gdn_ro_seqs_p8_set_override(-1);
         p::metal_gdn_a10_set_override(-1);
+        md::set_metal_autotune_override_for_test(-1);
         md::set_hw_topo_override_for_test(nullptr);
         g::metal::set_optimize(prev_opt);
     }
@@ -175,33 +176,88 @@ int test_policy_and_compile() {
         }
     };
 
-    // 1) Default-OFF check when env var is unset or empty.
+    auto make_topo = [](int cores, uint64_t ram_gib, int gen, bool is_a10) {
+        md::MetalHwTopo t{};
+        t.gpu_cores = cores;
+        t.host_ram_bytes = ram_gib << 30;
+        t.gpu_gen = gen;
+        t.is_apple10 = is_a10;
+        return t;
+    };
+    const md::MetalHwTopo a10_ultra_256g = make_topo(64, 256, 17, true);
+    const md::MetalHwTopo a10_pro_64g    = make_topo(20,  64, 17, true);
+    const md::MetalHwTopo a10_40c_64g    = make_topo(40,  64, 17, true);
+    const md::MetalHwTopo a9_m4_16g      = make_topo(10,  16, 16, false);
+
+    // 1) Tier-default matrix when STRATA_METAL_GDN_RO_SEQS_P8 env var is unset or empty.
     const char* env_raw = std::getenv("STRATA_METAL_GDN_RO_SEQS_P8");
     if (!env_raw || !*env_raw) {
-        expect(!md::gdn_ro_seqs_p8_flag_on(), "default-OFF: gdn_ro_seqs_p8_flag_on() must be false when env unset");
-        expect(!p::metal_gdn_ro_seqs_p8_enabled(), "default-OFF: metal_gdn_ro_seqs_p8_enabled() must be false when env unset");
+        p::metal_gdn_ro_seqs_p8_set_override(-1);
+        g::metal::set_optimize(true);
+
+        // Verified apple10-ultra-96g+ + autotune=1 + optimize=true -> default ON.
+        md::set_hw_topo_override_for_test(&a10_ultra_256g);
+        md::set_metal_autotune_override_for_test(1);
+        expect(md::is_apple10_ultra_96g_tier(a10_ultra_256g), "test fixture a10_ultra_256g must match ultra tier");
+        expect(md::gdn_ro_seqs_p8_flag_on(),
+               "apple10-ultra-96g+ + autotune=1 must enable gdn_ro_seqs_p8_flag_on()");
+        expect(p::metal_gdn_ro_seqs_p8_enabled(),
+               "apple10-ultra-96g+ + autotune=1 + optimize=true must enable metal_gdn_ro_seqs_p8_enabled()");
+
+        // apple10-ultra-96g+ + autotune=0 -> rolls back to OFF.
+        md::set_metal_autotune_override_for_test(0);
+        expect(!md::gdn_ro_seqs_p8_flag_on(),
+               "apple10-ultra-96g+ + autotune=0 must roll back gdn_ro_seqs_p8_flag_on() to false");
+        expect(!p::metal_gdn_ro_seqs_p8_enabled(),
+               "apple10-ultra-96g+ + autotune=0 must roll back metal_gdn_ro_seqs_p8_enabled() to false");
+
+        // apple10-ultra-96g+ + autotune=1 + optimize=false -> fail closed.
+        md::set_metal_autotune_override_for_test(1);
+        g::metal::set_optimize(false);
+        expect(!p::metal_gdn_ro_seqs_p8_enabled(),
+               "apple10-ultra-96g+ + autotune=1 + optimize=false must fail closed");
+        g::metal::set_optimize(true);
+
+        // Verified apple10-64g+ (20c, 64 GiB) + autotune=1 -> strictly OFF.
+        md::set_hw_topo_override_for_test(&a10_pro_64g);
+        expect(md::is_apple10_pro_64g_tier(a10_pro_64g), "test fixture a10_pro_64g must match apple10-64g+ tier");
+        expect(!md::gdn_ro_seqs_p8_flag_on(),
+               "apple10-64g+ + autotune=1 must keep gdn_ro_seqs_p8_flag_on() false");
+        expect(!p::metal_gdn_ro_seqs_p8_enabled(),
+               "apple10-64g+ + autotune=1 must keep metal_gdn_ro_seqs_p8_enabled() false");
+
+        // Unmeasured Apple10 40c / 64 GiB + autotune=1 -> strictly OFF.
+        md::set_hw_topo_override_for_test(&a10_40c_64g);
+        expect(!md::gdn_ro_seqs_p8_flag_on(),
+               "Apple10 40c 64 GiB + autotune=1 must keep gdn_ro_seqs_p8_flag_on() false");
+        expect(!p::metal_gdn_ro_seqs_p8_enabled(),
+               "Apple10 40c 64 GiB + autotune=1 must keep metal_gdn_ro_seqs_p8_enabled() false");
+
+        // apple9-m4-16g (10c, 16 GiB) + autotune=1 -> strictly OFF.
+        md::set_hw_topo_override_for_test(&a9_m4_16g);
+        expect(!md::gdn_ro_seqs_p8_flag_on(),
+               "apple9-m4-16g + autotune=1 must keep gdn_ro_seqs_p8_flag_on() false");
+        expect(!p::metal_gdn_ro_seqs_p8_enabled(),
+               "apple9-m4-16g + autotune=1 must keep metal_gdn_ro_seqs_p8_enabled() false");
     }
 
-    // 2) Override(0) disables unconditionally.
+    // 2) Explicit override(0) wins even on apple10-ultra-96g+ + autotune=1 + optimize=true.
+    md::set_hw_topo_override_for_test(&a10_ultra_256g);
+    md::set_metal_autotune_override_for_test(1);
+    g::metal::set_optimize(true);
     p::metal_gdn_ro_seqs_p8_set_override(0);
-    expect(!md::gdn_ro_seqs_p8_flag_on(), "override(0) must disable flag");
-    expect(!p::metal_gdn_ro_seqs_p8_enabled(), "override(0) must disable metal_gdn_ro_seqs_p8_enabled()");
+    expect(!md::gdn_ro_seqs_p8_flag_on(), "override(0) on apple10-ultra-96g+ must disable flag");
+    expect(!p::metal_gdn_ro_seqs_p8_enabled(), "override(0) on apple10-ultra-96g+ must disable metal_gdn_ro_seqs_p8_enabled()");
 
     // 3) Fail-closed on non-Apple10 even when override(1) and optimize(true).
-    md::MetalHwTopo fake_a9 = md::hw_topo();
-    fake_a9.is_apple10 = false;
-    fake_a9.gpu_gen = 16;
-    md::set_hw_topo_override_for_test(&fake_a9);
+    md::set_hw_topo_override_for_test(&a9_m4_16g);
     g::metal::set_optimize(true);
     p::metal_gdn_ro_seqs_p8_set_override(1);
     expect(md::gdn_ro_seqs_p8_flag_on(), "override(1) must set flag_on");
     expect(!p::metal_gdn_ro_seqs_p8_enabled(), "non-Apple10 must fail closed even with override(1)");
 
     // 4) Fail-closed when gpu::metal::optimize() is false even on Apple10.
-    md::MetalHwTopo fake_a10 = md::hw_topo();
-    fake_a10.is_apple10 = true;
-    fake_a10.gpu_gen = 17;
-    md::set_hw_topo_override_for_test(&fake_a10);
+    md::set_hw_topo_override_for_test(&a10_pro_64g);
     g::metal::set_optimize(false);
     expect(!p::metal_gdn_ro_seqs_p8_enabled(), "optimize=false must fail closed even on Apple10");
 
@@ -228,8 +284,8 @@ int test_policy_and_compile() {
     }
 
     if (bad == 0) {
-        std::printf("PASS policy & compile: default-OFF, non-Apple10/optimize=false fail-closed, "
-                    "0B scratch, strict (fast_math=false) max_threads>=128\n");
+        std::printf("PASS policy & compile: apple10-ultra-96g+ default-ON, autotune=0/non-ultra/override(0) OFF, "
+                    "non-Apple10/optimize=false fail-closed, 0B scratch, strict (fast_math=false) max_threads>=128\n");
     }
     return bad;
 }
