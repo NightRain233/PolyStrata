@@ -426,6 +426,17 @@ MetalTierDefaults metal_tier_defaults(const MetalHwTopo& topo, bool autotune) no
         d.copy_seq_df2_batch = true;
         d.batch_df2_in_prefill = true;
         d.batch_df2_single_in_prefill = true;
+        d.df2_batch_early_commit = true;
+
+        if (is_apple10_pro_64g_tier(topo)) {
+            if (topo.host_ram_bytes < (uint64_t(96) << 30)) {
+                d.moe_slc4_echunk_auto = true;
+            }
+            d.gr_a10_b32_devlo = true;
+            d.grow_fast_load_auto = true;
+            d.bco_no_split_mark = true;
+            d.gr_a10_down_inj_simt_k8_cap8 = true;
+        }
 
         if (is_apple10_ultra_96g_tier(topo)) {
             d.dense_a10_widem = true;
@@ -436,7 +447,6 @@ MetalTierDefaults metal_tier_defaults(const MetalHwTopo& topo, bool autotune) no
             d.dense_i8_r256_opt = true;
             d.df2_large_m = true;
             d.df2_ring_cache = true;
-            d.df2_batch_early_commit = true;
         }
         return d;
     }

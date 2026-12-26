@@ -5715,9 +5715,13 @@ int Engine::metal_grow_cache(size_t target_bytes, int max_slabs, const std::func
                      [](const Cand& a, const Cand& b) { return a.value != b.value ? a.value > b.value : a.e < b.e; });
 
     const char* grow_fast_env = std::getenv("STRATA_METAL_GROW_FAST_LOAD");
-    const MetalFastLoadConfig grow_fast_cfg =
+    const char* grow_fast_spec =
         (grow_fast_env && *grow_fast_env)
-            ? parse_metal_fast_load_env(grow_fast_env, std::thread::hardware_concurrency())
+            ? grow_fast_env
+            : (metal_detail::metal_tier_defaults_now().grow_fast_load_auto ? "auto" : nullptr);
+    const MetalFastLoadConfig grow_fast_cfg =
+        grow_fast_spec
+            ? parse_metal_fast_load_env(grow_fast_spec, std::thread::hardware_concurrency())
             : MetalFastLoadConfig{};
     const bool grow_fast_small_ram = grow_fast_cfg.threads > 0 && metal_small_ram_cap() != SIZE_MAX;
     const bool grow_fast_madvise_safe =

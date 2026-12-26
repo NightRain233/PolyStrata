@@ -1680,16 +1680,22 @@ namespace metal_detail {
 Slc4ChunkLimits resolve_slc4_chunk_limits(const MetalHwTopo& topo, bool autotune_on,
                                           const char* echunk_raw, const char* dn_k_raw) noexcept {
     Slc4ChunkLimits out{};
-    if (!echunk_raw || !*echunk_raw) return out;
+    const int dn_k_ov = parse_strict_range_int(dn_k_raw, 1, 16);
+    if (!echunk_raw || !*echunk_raw) {
+        if (metal_tier_defaults(topo, autotune_on).moe_slc4_echunk_auto) {
+            out.max_ec_gu = 3;
+            out.want_dn_k = (dn_k_ov > 0) ? dn_k_ov : 2;
+        }
+        return out;
+    }
     if (iequals_ascii(echunk_raw, "0") || iequals_ascii(echunk_raw, "off") ||
         iequals_ascii(echunk_raw, "false") || iequals_ascii(echunk_raw, "no")) {
         return out;
     }
-    const int dn_k_ov = parse_strict_range_int(dn_k_raw, 1, 16);
     if (iequals_ascii(echunk_raw, "auto") || iequals_ascii(echunk_raw, "on") ||
         iequals_ascii(echunk_raw, "true") || iequals_ascii(echunk_raw, "yes") ||
         iequals_ascii(echunk_raw, "slc")) {
-        if (autotune_on && is_apple10_pro_64g_tier(topo) && topo.host_ram_bytes < (uint64_t(96) << 30)) {
+        if (metal_tier_defaults(topo, autotune_on).moe_slc4_echunk_auto) {
             out.max_ec_gu = 3;
             out.want_dn_k = (dn_k_ov > 0) ? dn_k_ov : 2;
         }

@@ -347,6 +347,7 @@ int test_default_off_and_policy_gates(g::Stream s, bool is_a10, bool has_m4) {
 
 int test_invalid_and_hostile_guards(g::Stream s, bool is_a10, bool has_m4) {
     int bad = 0;
+    ScopedDevloOverride force_stock(0);
     auto expect = [&](bool cond, const char* msg) {
         if (!cond) {
             std::printf("FAIL guard: %s\n", msg);
@@ -896,12 +897,52 @@ int test_devlo_policy_gates(bool is_a10, bool has_m4) {
     };
 
     const int env_devlo = md::parse_optional_bool_env("STRATA_METAL_GR_A10_B32_DEVLO");
-    const bool expect_devlo = (env_devlo > 0);
+    const bool expect_devlo =
+        (env_devlo >= 0) ? (env_devlo != 0) : md::metal_tier_defaults_now().gr_a10_b32_devlo;
     p::metal_gr_a10_b32_devlo_set_override(-1);
     expect(md::gr_a10_b32_devlo_flag_on() == expect_devlo,
-           "default DEVLO flag must be false unless STRATA_METAL_GR_A10_B32_DEVLO=1");
+           "default DEVLO flag must match explicit env or metal_tier_defaults_now().gr_a10_b32_devlo");
     expect(p::metal_gr_a10_b32_devlo_scratch_allocated_bytes() == 0,
            "initial DEVLO scratch must be 0 bytes");
+
+    // Synthetic hw_topo tier policy checks when STRATA_METAL_GR_A10_B32_DEVLO is unset.
+    if (env_devlo < 0) {
+        auto make_topo = [](bool a10, int gen, int cores, uint64_t ram_gib) {
+            md::MetalHwTopo t{};
+            t.is_apple10 = a10;
+            t.gpu_gen = gen;
+            t.gpu_cores = cores;
+            t.host_ram_bytes = ram_gib << 30;
+            return t;
+        };
+        const md::MetalHwTopo pro_64g = make_topo(true, 17, 20, 64);
+        const md::MetalHwTopo ultra_256g = make_topo(true, 17, 64, 256);
+        const md::MetalHwTopo m4_16g = make_topo(false, 16, 10, 16);
+
+        // Keep stock B32 override(0) during synthetic warm checks so stock un-warmed capture test stays intact.
+        p::metal_gr_a10_b32_set_override(0);
+
+        md::set_hw_topo_override_for_test(&pro_64g);
+        md::set_metal_autotune_override_for_test(1);
+        expect(md::gr_a10_b32_devlo_flag_on(), "apple10-64g+ with autotune=1 must enable DEVLO by default");
+
+        md::set_metal_autotune_override_for_test(0);
+        expect(!md::gr_a10_b32_devlo_flag_on(), "apple10-64g+ with autotune=0 must roll DEVLO back to OFF");
+        p::warm_gr_a10_b32_pipelines();
+        expect(p::metal_gr_a10_b32_devlo_scratch_allocated_bytes() == 0,
+               "apple10-64g+ autotune=0 warm must allocate 0 devlo bytes");
+
+        md::set_metal_autotune_override_for_test(1);
+        md::set_hw_topo_override_for_test(&ultra_256g);
+        expect(!md::gr_a10_b32_devlo_flag_on(), "apple10-ultra-96g+ must keep DEVLO OFF by default");
+
+        md::set_hw_topo_override_for_test(&m4_16g);
+        expect(!md::gr_a10_b32_devlo_flag_on(), "apple9-m4-16g must keep DEVLO OFF by default");
+
+        md::set_hw_topo_override_for_test(nullptr);
+        md::set_metal_autotune_override_for_test(-1);
+        p::metal_gr_a10_b32_set_override(-1);
+    }
 
     // Keep stock override=0 during warm checks here so stock un-warmed capture test stays intact.
     p::metal_gr_a10_b32_set_override(0);
@@ -959,7 +1000,7 @@ int test_devlo_policy_gates(bool is_a10, bool has_m4) {
            "DEVLO override(-1) must restore env default");
 
     if (bad == 0) {
-        std::printf("PASS devlo policy gates (default-OFF, B32=0/optimize=0/non-Metal4Mpp/non-Apple10, override 0/1/-1, 0-byte scratch)\n");
+        std::printf("PASS devlo policy gates (tier defaults, autotune=0, B32=0/optimize=0/non-Metal4Mpp/non-Apple10, override 0/1/-1, 0-byte scratch)\n");
     }
     return bad;
 }
@@ -977,7 +1018,7 @@ int test_apple10_devlo_parity_stress_and_icb(g::Stream s) {
 
     p::metal_gr_a10_b32_set_override(1);
 
-    // 1. After stock tests ran with DEVLO default-OFF, devlo scratch must still be 0 bytes.
+    // 1. After stock tests ran with ScopedDevloOverride(0), devlo scratch must still be 0 bytes.
     if (md::parse_optional_bool_env("STRATA_METAL_GR_A10_B32_DEVLO") <= 0 &&
         p::metal_gr_a10_b32_devlo_scratch_allocated_bytes() != 0) {
         std::printf("FAIL devlo: expected 0 bytes before enabling DEVLO, got %zu\n",

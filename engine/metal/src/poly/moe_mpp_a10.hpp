@@ -76,8 +76,9 @@ struct Slc4ChunkLimits {
 };
 
 /// Pure resolver for STRATA_METAL_MOE_SLC4_ECHUNK and STRATA_METAL_MOE_SLC4_DN_K.
-/// Default-OFF: null/empty/"0"/"off"/"false"/"no" (or invalid strings) -> {16, 1}
-/// (ignoring dn_k_raw so OFF guarantees baseline {16, 1}).
+/// Unset/empty follows metal_tier_defaults(topo, autotune_on).moe_slc4_echunk_auto -> {3, dn_k_override > 0 ?
+/// dn_k_override : 2} on Apple10 Pro 16..24c 64..<96 GiB with autotune on, else {16, 1}.
+/// Explicit "0"/"off"/"false"/"no" (or invalid strings) always return {16, 1} (ignoring dn_k_raw).
 /// "auto"/"on"/"true"/"yes"/"slc" -> {3, dn_k_override > 0 ? dn_k_override : 2} ONLY when
 /// autotune_on && is_apple10_pro_64g_tier(topo) && topo.host_ram_bytes < 96 GiB, else {16, 1}.
 /// Explicit integer "1".."64" -> {ec, dn_k} where dn_k defaults to 1 (or explicit "1".."16").

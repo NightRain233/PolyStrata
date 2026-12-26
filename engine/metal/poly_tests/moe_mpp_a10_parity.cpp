@@ -333,23 +333,51 @@ int test_resolve_slc4_chunk_limits() {
         return t;
     };
 
+    const md::MetalHwTopo pro_16c_64g   = make_topo(true, 17, 16, 64);
     const md::MetalHwTopo pro_20c_64g   = make_topo(true, 17, 20, 64);
+    const md::MetalHwTopo pro_24c_64g   = make_topo(true, 17, 24, 64);
     const md::MetalHwTopo pro_20c_32g   = make_topo(true, 17, 20, 32);
+    const md::MetalHwTopo pro_20c_96g   = make_topo(true, 17, 20, 96);
     const md::MetalHwTopo ultra_64c_256 = make_topo(true, 17, 64, 256);
     const md::MetalHwTopo ultra_80c_256 = make_topo(true, 17, 80, 256);
     const md::MetalHwTopo max_32c_64g   = make_topo(true, 17, 32, 64);
     const md::MetalHwTopo pro_24c_96g   = make_topo(true, 17, 24, 96);
     const md::MetalHwTopo a11_20c_64g   = make_topo(true, 18, 20, 64);
     const md::MetalHwTopo m4_10c_16g    = make_topo(false, 16, 10, 16);
+    const md::MetalHwTopo m3_10c_24g    = make_topo(false, 15, 10, 24);
 
-    // Default-OFF / falsy / invalid strings always return baseline {16, 1} even if dn_k is set.
-    for (const char* off : {static_cast<const char*>(nullptr), "", "0", "off", "OFF", "false", "no",
+    // Unset / empty follows metal_tier_defaults(topo, autotune).moe_slc4_echunk_auto:
+    // {3, 2} (or {3, dn_k}) ONLY on Apple10 Pro 16..24c 64..<96 GiB with autotune=true; {16, 1} elsewhere.
+    for (const char* unset_tok : {static_cast<const char*>(nullptr), ""}) {
+        check_eq(pro_16c_64g, true, unset_tok, nullptr, 3, 2, "pro16-unset-auto");
+        check_eq(pro_20c_64g, true, unset_tok, nullptr, 3, 2, "pro20-unset-auto");
+        check_eq(pro_24c_64g, true, unset_tok, nullptr, 3, 2, "pro24-unset-auto");
+        check_eq(pro_20c_64g, true, unset_tok, "3", 3, 3, "pro20-unset-dk3");
+        check_eq(pro_20c_64g, true, unset_tok, "0", 3, 2, "pro20-unset-dk-zero");
+        check_eq(pro_20c_64g, true, unset_tok, "17", 3, 2, "pro20-unset-dk-oob");
+        check_eq(pro_20c_64g, true, unset_tok, "2x", 3, 2, "pro20-unset-dk-garbage");
+        check_eq(pro_20c_64g, false, unset_tok, nullptr, 16, 1, "pro20-unset-autotune-off");
+        check_eq(pro_20c_64g, false, unset_tok, "3", 16, 1, "pro20-unset-autotune-off-ignores-dk");
+        check_eq(pro_20c_32g, true, unset_tok, nullptr, 16, 1, "pro-32g-unset-blocked");
+        check_eq(pro_20c_96g, true, unset_tok, nullptr, 16, 1, "pro-20c-96g-unset-blocked");
+        check_eq(pro_20c_96g, true, unset_tok, "3", 16, 1, "pro-20c-96g-unset-ignores-dk");
+        check_eq(pro_24c_96g, true, unset_tok, nullptr, 16, 1, "pro-24c-96g-unset-blocked");
+        check_eq(ultra_64c_256, true, unset_tok, nullptr, 16, 1, "ultra-64c-unset-blocked");
+        check_eq(ultra_80c_256, true, unset_tok, nullptr, 16, 1, "ultra-80c-unset-blocked");
+        check_eq(max_32c_64g, true, unset_tok, nullptr, 16, 1, "max-32c-unset-blocked");
+        check_eq(a11_20c_64g, true, unset_tok, nullptr, 16, 1, "a11-20c-64g-unset-blocked");
+        check_eq(m4_10c_16g, true, unset_tok, nullptr, 16, 1, "m4-unset-blocked");
+        check_eq(m3_10c_24g, true, unset_tok, nullptr, 16, 1, "m3-24g-unset-blocked");
+    }
+
+    // Explicit falsy / invalid strings ALWAYS roll back to baseline {16, 1} even on apple10-64g+ and even if dn_k is set.
+    for (const char* off : {"0", "off", "OFF", "false", "no",
                             "abc", "-2", "+3", " 3", "999", "65", "4x", "99999999999999999999999999"}) {
         check_eq(pro_20c_64g, true, off, nullptr, 16, 1, "pro-off-or-invalid");
         check_eq(pro_20c_64g, true, off, "2", 16, 1, "pro-off-ignores-dk");
     }
 
-    // Symbolic auto/on/true/yes/slc enables {3, 2} ONLY on Pro 20c 64G with autotune=true.
+    // Symbolic auto/on/true/yes/slc enables {3, 2} ONLY on Pro 16..24c 64..<96 GiB with autotune=true.
     for (const char* tok : {"auto", "AUTO", "on", "true", "yes", "slc", "SLC"}) {
         check_eq(pro_20c_64g, true, tok, nullptr, 3, 2, "pro-auto-default");
         check_eq(pro_20c_64g, true, tok, "4", 3, 4, "pro-auto-dk-override");
@@ -358,12 +386,14 @@ int test_resolve_slc4_chunk_limits() {
         check_eq(pro_20c_64g, true, tok, "2x", 3, 2, "pro-auto-dk-garbage");
         check_eq(pro_20c_64g, false, tok, nullptr, 16, 1, "pro-autotune-off");
         check_eq(pro_20c_32g, true, tok, nullptr, 16, 1, "pro-32g-blocked");
+        check_eq(pro_20c_96g, true, tok, nullptr, 16, 1, "pro-20c-96g-blocked");
         check_eq(ultra_64c_256, true, tok, nullptr, 16, 1, "ultra-64c-blocked");
         check_eq(ultra_80c_256, true, tok, nullptr, 16, 1, "ultra-80c-blocked");
         check_eq(max_32c_64g, true, tok, nullptr, 16, 1, "max-32c-blocked");
         check_eq(pro_24c_96g, true, tok, nullptr, 16, 1, "pro-96g-blocked");
         check_eq(a11_20c_64g, true, tok, nullptr, 16, 1, "a11-20c-64g-blocked");
         check_eq(m4_10c_16g, true, tok, nullptr, 16, 1, "m4-blocked");
+        check_eq(m3_10c_24g, true, tok, nullptr, 16, 1, "m3-24g-blocked");
     }
 
     // Literal "1" means ec_gu=1 (NOT boolean true).

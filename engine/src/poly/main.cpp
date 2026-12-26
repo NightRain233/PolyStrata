@@ -295,8 +295,13 @@ bool bco_chunk_enabled() {
 }
 
 bool bco_no_split_mark_enabled() {
-    static const bool on = env_flag_truthy("STRATA_POLY_BCO_NO_SPLIT_MARK");
-    return on;
+    const char* raw = std::getenv("STRATA_POLY_BCO_NO_SPLIT_MARK");
+    if (raw && *raw) return strata::poly::cuda_detail::parse_optional_bool_str(raw) == 1;
+#if defined(STRATA_GPU_METAL)
+    return strata::poly::metal_detail::metal_tier_defaults_now().bco_no_split_mark;
+#else
+    return false;
+#endif
 }
 
 bool bco_warm_resume_enabled() {
