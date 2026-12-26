@@ -9143,7 +9143,9 @@ void Engine::drop_all_recordings() {
 }
 
 void Engine::drop_non_indirect_recordings() {
-#if !defined(STRATA_GPU_METAL)
+#if defined(STRATA_GPU_SYCL)
+    drop_all_recordings();
+#elif !defined(STRATA_GPU_METAL)
     std::vector<void*> preserved;
     size_t preserved_step_entries = 0;
     for (const auto& [k, g] : step_passes_) {
