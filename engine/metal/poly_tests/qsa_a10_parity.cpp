@@ -560,32 +560,29 @@ int test_policy_and_guards(g::Stream s, bool is_a10) {
                 make_topo(false, 16, 8, 16),
                 make_topo(false, 16, 10, 16),
                 make_topo(false, 16, 16, 24),
-                make_topo(false, 15, 8, 24),   // verified Apple9 M3 8c 24 GiB
-                make_topo(false, 15, 10, 24),  // verified Apple9 M3 10c 24 GiB
+                make_topo(false, 16, 20, 48),  // Apple9 M4 Pro (apple9-base)
+                make_topo(false, 15, 8, 24),   // Apple9 M3 8c 24 GiB
+                make_topo(false, 15, 10, 24),  // Apple9 M3 10c 24 GiB
+                make_topo(false, 15, 10, 16),  // Apple9 M3 16 GiB (apple9-base)
+                make_topo(false, 15, 14, 18),  // Apple9 M3 Pro 14c (apple9-base)
+                make_topo(false, 15, 40, 128), // Apple9 M3 Max (apple9-base)
             };
             for (const auto& t : on_tiers) {
                 md::set_hw_topo_override_for_test(&t);
-                expect(p::metal_qsa_nvfp4_fast_enabled(), "nvfp4_fast: verified Apple9 tier must default ON");
+                expect(p::metal_qsa_nvfp4_fast_enabled(), "nvfp4_fast: Apple9 base tier must default ON");
             }
             const md::MetalHwTopo off_tiers[] = {
-                make_topo(false, 15, 10, 16),  // M3 16 GiB (<= 18 GiB)
-                make_topo(false, 15, 10, 18),  // M3 18 GiB (<= 18 GiB boundary)
-                make_topo(false, 15, 14, 18),  // M3 Pro 14c 18 GiB (unmeasured)
-                make_topo(false, 15, 14, 24),  // M3 Pro 14c 24 GiB (> 10 cores)
-                make_topo(false, 15, 16, 24),  // M3 16c 24 GiB (> 10 cores)
-                make_topo(false, 15, 10, 32),  // M3 32 GiB (> 24 GiB)
                 make_topo(false, 15, 7, 24),   // M3 < 8 cores
                 make_topo(false, 14, 10, 24),  // M2 24 GiB (gen == 14)
-                make_topo(false, 16, 10, 32),  // M4 32G (> 24 GiB)
-                make_topo(false, 16, 20, 24),  // M4 20c (> 16 cores)
-                make_topo(false, 16, 7, 16),   // < 8 cores
-                make_topo(false, 16, 10, 0),   // unknown RAM
+                make_topo(false, 13, 32, 64),  // M1 Max (gen == 13)
+                make_topo(false, 16, 7, 16),   // M4 < 8 cores
                 make_topo(true, 17, 10, 16),   // Apple10
                 make_topo(true, 17, 40, 64),   // Apple10 Max
+                make_topo(true, 18, 20, 64),   // Apple11
             };
             for (const auto& t : off_tiers) {
                 md::set_hw_topo_override_for_test(&t);
-                expect(!p::metal_qsa_nvfp4_fast_enabled(), "nvfp4_fast: unmeasured Apple9 / Apple10 must default OFF");
+                expect(!p::metal_qsa_nvfp4_fast_enabled(), "nvfp4_fast: non-Apple9 / <8c / Apple10 / Apple11 must default OFF");
             }
             const md::MetalHwTopo m4_16g = make_topo(false, 16, 10, 16);
             const md::MetalHwTopo m3_24g = make_topo(false, 15, 10, 24);

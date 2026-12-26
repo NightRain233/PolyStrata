@@ -1141,38 +1141,36 @@ int test_df2_gemm_q8_mma32_and_policy(g::Stream s, std::mt19937& rng) {
     check_pick(m3_24g, k24G, 0, true, true, 8, 2048, 2048, true, "df2_gemm_q8_2", 2u, 64u, "m3_24g_env0_2048");
     check_pick(m3_24g, k24G, 0, true, true, 8, 2048, 8192, true, "df2_gemm_q8_2", 2u, 64u, "m3_24g_env0_8192");
     check_pick(m3_24g, k24G, 1, false, true, 8, 2048, 2048, true, "df2_gemm_q8_mma32", 32u, 128u, "m3_24g_env1_override");
-    // Synthetic ram_bytes argument overrides topo.host_ram_bytes in both directions.
-    {
-        auto t = m3_24g;
-        t.host_ram_bytes = k16G;
-        check_pick(t, k24G, -1, true, true, 8, 2048, 2048, true, "df2_gemm_q8_mma32", 32u, 128u, "m3_synth_ram24g");
-        check_pick(m3_24g, k16G, -1, true, true, 8, 2048, 2048, true, "df2_gemm_q8_2", 2u, 64u, "m3_synth_ram16g");
-        check_pick(m3_24g, k18G, -1, true, true, 8, 2048, 2048, true, "df2_gemm_q8_2", 2u, 64u, "m3_synth_ram18g");
+    // Layer 1 Apple9 base tiers (gen 15/16, >= 8 cores, any RAM): default ON (mma32/mma64) with autotune=1.
+    for (const auto& t_on : {
+             [&] { auto t = m4; t.gpu_gen = 15; t.gpu_cores = 8; t.host_ram_bytes = k16G; return t; }(),
+             [&] { auto t = m4; t.gpu_gen = 15; t.gpu_cores = 10; t.host_ram_bytes = k16G; return t; }(),
+             [&] { auto t = m3_24g; t.host_ram_bytes = k18G; return t; }(),
+             [&] { auto t = m3_24g; t.gpu_cores = 14; t.host_ram_bytes = k18G; return t; }(),
+             [&] { auto t = m3_24g; t.gpu_cores = 14; return t; }(),
+             [&] { auto t = m3_24g; t.gpu_cores = 18; return t; }(),
+             [&] { auto t = m3_24g; t.host_ram_bytes = k32G; return t; }(),
+             [&] { auto t = m4; t.gpu_cores = 20; t.host_ram_bytes = k64G; return t; }(),
+             [&] { auto t = m4; t.host_ram_bytes = k32G; return t; }(),
+         }) {
+        check_pick(t_on, t_on.host_ram_bytes, -1, true, true, 8, 2048, 2048, true, "df2_gemm_q8_mma32", 32u, 128u, "a9_base_mma32");
+        check_pick(t_on, t_on.host_ram_bytes, -1, true, true, 8, 2048, 4096, true, "df2_gemm_q8_mma64", 64u, 128u, "a9_base_mma64");
+        check_pick(t_on, t_on.host_ram_bytes, -1, false, true, 8, 2048, 2048, true, "df2_gemm_q8_2", 2u, 64u, "a9_base_at0");
     }
 
-    // Unmeasured Apple9 tiers: default OFF (_2), explicit env=1 -> mma32/mma64
-    auto check_unmeasured_a9 = [&](md::MetalHwTopo t, uint64_t ram, const char* tag) {
+    // Excluded tiers (Apple7/8 gen < 15, < 8 cores, Apple11): default OFF (_2), explicit env=1 -> mma
+    auto check_excluded_non_a10 = [&](md::MetalHwTopo t, uint64_t ram, const char* tag) {
         check_pick(t, ram, -1, true, true, 8, 2048, 2048, true, "df2_gemm_q8_2", 2u, 64u, tag);
         check_pick(t, ram, -1, true, true, 8, 2048, 8192, true, "df2_gemm_q8_2", 2u, 64u, tag);
         check_pick(t, ram, 1, true, true, 8, 2048, 2048, true, "df2_gemm_q8_mma32", 32u, 128u, tag);
         check_pick(t, ram, 1, true, true, 8, 2048, 4096, true, "df2_gemm_q8_mma64", 64u, 128u, tag);
     };
-    { auto t = m4; t.gpu_gen = 15; t.gpu_cores = 8; check_unmeasured_a9(t, k16G, "a9_gen15_8c_16g"); }
-    { auto t = m4; t.gpu_gen = 15; t.gpu_cores = 10; check_unmeasured_a9(t, k16G, "a9_gen15_10c_16g"); }
-    { auto t = m3_24g; t.host_ram_bytes = k18G; check_unmeasured_a9(t, k18G, "a9_gen15_10c_18g"); }
-    { auto t = m3_24g; t.gpu_cores = 14; t.host_ram_bytes = k18G; check_unmeasured_a9(t, k18G, "a9_gen15_14c_18g"); }
-    { auto t = m3_24g; t.gpu_cores = 14; check_unmeasured_a9(t, k24G, "a9_gen15_14c_24g"); }
-    { auto t = m3_24g; t.gpu_cores = 16; check_unmeasured_a9(t, k24G, "a9_gen15_16c_24g"); }
-    { auto t = m3_24g; t.gpu_cores = 18; check_unmeasured_a9(t, k24G, "a9_gen15_18c_24g"); }
-    { auto t = m3_24g; t.gpu_cores = 7; check_unmeasured_a9(t, k24G, "a9_gen15_7c_24g"); }
-    { auto t = m3_24g; t.host_ram_bytes = k32G; check_unmeasured_a9(t, k32G, "a9_gen15_10c_32g"); }
-    { auto t = m3_24g; t.gpu_gen = 14; check_unmeasured_a9(t, k24G, "a9_gen14_10c_24g"); }
-    { auto t = m4; t.gpu_cores = 7; check_unmeasured_a9(t, k16G, "a9_7c"); }
-    { auto t = m4; t.gpu_cores = 20; check_unmeasured_a9(t, k16G, "a9_20c"); }
-    { auto t = m4; t.host_ram_bytes = k32G; check_unmeasured_a9(t, k32G, "a9_32g"); }
-    { auto t = m4; t.host_ram_bytes = 0; check_unmeasured_a9(t, 0, "a9_ram0"); }
+    { auto t = m3_24g; t.gpu_cores = 7; check_excluded_non_a10(t, k24G, "a9_gen15_7c_24g"); }
+    { auto t = m3_24g; t.gpu_gen = 14; check_excluded_non_a10(t, k24G, "a8_gen14_10c_24g"); }
+    { auto t = m4; t.gpu_cores = 7; check_excluded_non_a10(t, k16G, "a9_gen16_7c"); }
+    { auto t = m4; t.gpu_gen = 13; check_excluded_non_a10(t, k16G, "a7_gen13_10c"); }
 
-    // Apple10: byte-identical to origin/main (2048/4096 -> _2, 8192 -> mma64, never mma32)
+    // Apple10 gen17: 2048/4096 -> _2, 8192 -> mma64, never mma32; Apple11 stays OFF when unset
     md::MetalHwTopo a10{};
     a10.is_apple10 = true;
     a10.gpu_gen = 17;
@@ -1184,6 +1182,13 @@ int test_df2_gemm_q8_mma32_and_policy(g::Stream s, std::mt19937& rng) {
     check_pick(a10, k64G, 1, true, true, 8, 2048, 2048, true, "df2_gemm_q8_2", 2u, 64u, "a10_env1_no_mma32");
     check_pick(a10, k64G, -1, false, true, 8, 2048, 8192, true, "df2_gemm_q8_2", 2u, 64u, "a10_autotune0");
     check_pick(a10, k64G, 0, true, true, 8, 2048, 8192, true, "df2_gemm_q8_2", 2u, 64u, "a10_env0");
+    {
+        md::MetalHwTopo a11 = a10;
+        a11.is_apple11 = true;
+        a11.gpu_gen = 18;
+        check_pick(a11, k64G, -1, true, true, 8, 2048, 8192, true, "df2_gemm_q8_2", 2u, 64u, "a11_default_off");
+        check_pick(a11, k64G, 1, false, true, 8, 2048, 8192, true, "df2_gemm_q8_mma64", 64u, 128u, "a11_env1");
+    }
 
     // 2) Live GPU numerical parity: df2_gemm_q8_mma32 vs df2_gemm_q8_2 (runs on both Apple9 and Apple10!)
     std::uniform_int_distribution<int> cdist(-127, 127);

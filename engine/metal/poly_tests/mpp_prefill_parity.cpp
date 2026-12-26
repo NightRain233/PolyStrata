@@ -1096,6 +1096,8 @@ int test_gemm_splitk_and_autotile(g::Stream s) {
     a9_topo.gpu_cores = 10;
     p::metal_detail::MetalHwTopo a10_topo = orig_topo;
     a10_topo.is_apple10 = true;
+    a10_topo.is_apple11 = false;
+    a10_topo.gpu_gen = 17;
     a10_topo.gpu_cores = 64;
 
     struct Shape { int m, n, k; bool sentinel; };

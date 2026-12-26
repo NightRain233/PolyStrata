@@ -2330,11 +2330,23 @@ int test_qsa_policy_and_cpu_invariants() {
         if (p::q4_metal_qsa_topk_part_release_enabled()) { std::printf("[FAIL] QSA_TOPK_PART_RELEASE M3-24G AUTOTUNE=0 rollback\n"); ++bad; }
         md::set_metal_autotune_override_for_test(1);
 
-        for (const md::MetalHwTopo* off_t : {&m3_16, &m3_10c_18, &m3_pro_14c_18, &m3_14c_24, &m3_16c_24,
-                                             &m3_32, &m3_7c_24, &m2_24, &m4_32, &m4_pro, &a10_48}) {
+        for (const md::MetalHwTopo* on_t : {&m3_16, &m3_10c_18, &m3_pro_14c_18, &m3_14c_24, &m3_16c_24,
+                                            &m3_32, &m4_32, &m4_pro}) {
+            md::set_hw_topo_override_for_test(on_t);
+            if (!p::q4_metal_qsa_topk_part_release_enabled()) {
+                std::printf("[FAIL] QSA_TOPK_PART_RELEASE Layer 1 Apple9 base default ON (gen=%d c=%d ram=%lluG)\n",
+                            on_t->gpu_gen, on_t->gpu_cores,
+                            static_cast<unsigned long long>(on_t->host_ram_bytes >> 30));
+                ++bad;
+            }
+        }
+        md::MetalHwTopo a11_24_mut = make_topo(true, 18, 12, 24);
+        a11_24_mut.is_apple11 = true;
+        const md::MetalHwTopo& a11_24 = a11_24_mut;
+        for (const md::MetalHwTopo* off_t : {&m3_7c_24, &m2_24, &a10_48, &a11_24}) {
             md::set_hw_topo_override_for_test(off_t);
             if (p::q4_metal_qsa_topk_part_release_enabled()) {
-                std::printf("[FAIL] QSA_TOPK_PART_RELEASE unmeasured default OFF (a10=%d gen=%d c=%d ram=%lluG)\n",
+                std::printf("[FAIL] QSA_TOPK_PART_RELEASE excluded default OFF (a10=%d gen=%d c=%d ram=%lluG)\n",
                             int(off_t->is_apple10), off_t->gpu_gen, off_t->gpu_cores,
                             static_cast<unsigned long long>(off_t->host_ram_bytes >> 30));
                 ++bad;

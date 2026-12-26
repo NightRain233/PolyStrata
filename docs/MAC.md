@@ -696,8 +696,6 @@ omitted; passing `--prompt-batch 1024` or setting `STRATA_METAL_AUTOTUNE=0` keep
   autotuned default. Use `0` for eight rows or `all` to test every supported shape.
 - On Apple10, `STRATA_METAL_SMALL_N_MMVQ` selects vector products for small outputs during batched steps.
   With autotune the output limit is 4096. Set it to `0` to disable it or supply a limit from 256 to 16384.
-- `STRATA_METAL_STEP_MOE_CARD=1` lets a 32-row step route experts on the GPU when all experts are cached
-  and the buffers fit. This option is off by default.
 - For tests, `STRATA_METAL_TEST_GPU_CORES` overrides the detected core count. Use a positive integer up to 512.
 
 ### Long prompts on Metal

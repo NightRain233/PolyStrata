@@ -103,7 +103,6 @@ bool defaults_equal(const CudaTierDefaults& a, const CudaTierDefaults& b) noexce
            a.q8_tma_bk64 == b.q8_tma_bk64 &&
            a.nvfp4_fast == b.nvfp4_fast &&
            a.fast_topp == b.fast_topp &&
-           a.bco_chunk == b.bco_chunk &&
            a.pinned_row_ring_mib == b.pinned_row_ring_mib &&
            a.cuda_gr_planes_mma == b.cuda_gr_planes_mma &&
            a.q8p_wide_tc == b.q8p_wide_tc &&
@@ -310,7 +309,6 @@ void test_tier_whitelist_matrix() {
         CHECK(d.cuda_canon_wkey);
 
         // Hard anti-traps / non-Win8G fields must remain strictly OFF on Win8G.
-        CHECK(!d.bco_chunk);
         CHECK(d.pinned_row_ring_mib == 0);
         CHECK(!d.cuda_gr_planes_mma);
         CHECK(!d.q8p_wide_tc);
@@ -380,7 +378,7 @@ void test_tier_whitelist_matrix() {
         CHECK(!de.cuda_agg_async_return);
         CHECK(!de.cuda_agg_defer_save);
         CHECK(de.ple_win_stride == 0);
-        CHECK(!de.bco_chunk && !de.cuda_gr_planes_mma && !de.cuda_indirect_graph);
+        CHECK(!de.cuda_gr_planes_mma && !de.cuda_indirect_graph);
         CHECK(defaults_equal(cuda_tier_defaults_early(topo, false, true, false), baseline));
         // Zero leak onto small all_cached models (partial_cache_expected == false).
         CHECK(defaults_equal(cuda_tier_defaults_early(topo, false, false, true), baseline));
@@ -404,8 +402,6 @@ void test_tier_whitelist_matrix() {
         CHECK(std::strcmp(cuda_tier_profile_name(topo, ctx, true), "sm120-96g-linux") == 0);
 
         const CudaTierDefaults d = cuda_tier_defaults(topo, ctx, true);
-        // Hard redline: bco_chunk MUST be false!
-        CHECK(!d.bco_chunk);
         CHECK(d.pinned_row_ring_mib == 64);
         CHECK(d.cuda_gr_planes_mma);
         CHECK(d.q8p_wide_tc);
@@ -544,7 +540,6 @@ void test_tier_whitelist_matrix() {
         CHECK(!d.q8_tma_bk64);
         CHECK(!d.nvfp4_swiglu_fuse);
         CHECK(!d.qsa_pair_nvfp4);
-        CHECK(!d.bco_chunk);
         CHECK(!d.cuda_indirect_graph);
         CHECK(!d.cuda_bf16_tc_decode);
         CHECK(!d.hc_fp8_gr_opt);
@@ -602,7 +597,6 @@ void test_tier_whitelist_matrix() {
         CHECK(!d.cuda_moe_tiled);
         CHECK(!d.cuda_gpu_embed);
         CHECK(!d.q8_tma_bk64);
-        CHECK(!d.bco_chunk);
         CHECK(!d.cuda_gr_planes_mma);
         CHECK(!d.cuda_step_r64);
         CHECK(!d.cuda_indirect_graph);
@@ -835,7 +829,7 @@ void test_active_defaults_roundtrip() {
         CHECK(defaults_equal(active_cuda_tier_defaults(), s89p));
     }
 
-    // Exercise EVERY single one of the 52 boolean flags independently (no bit collision or missing pack/unpack).
+    // Exercise EVERY single one of the 51 boolean flags independently (no bit collision or missing pack/unpack).
     bool CudaTierDefaults::*const kBoolFields[] = {
         &CudaTierDefaults::bell_spin_backoff,
         &CudaTierDefaults::idx_pool_fp16,
@@ -850,7 +844,6 @@ void test_active_defaults_roundtrip() {
         &CudaTierDefaults::q8_tma_bk64,
         &CudaTierDefaults::nvfp4_fast,
         &CudaTierDefaults::fast_topp,
-        &CudaTierDefaults::bco_chunk,
         &CudaTierDefaults::cuda_gr_planes_mma,
         &CudaTierDefaults::q8p_wide_tc,
         &CudaTierDefaults::cuda_bf16_wide_gemv,
@@ -890,7 +883,7 @@ void test_active_defaults_roundtrip() {
         &CudaTierDefaults::cuda_fuse_sh_gate_wide,
         &CudaTierDefaults::wide_fast_n64,
     };
-    static_assert(sizeof(kBoolFields) / sizeof(kBoolFields[0]) == 52, "all 52 boolean fields must be tested");
+    static_assert(sizeof(kBoolFields) / sizeof(kBoolFields[0]) == 51, "all 51 boolean fields must be tested");
     for (auto mem : kBoolFields) {
         CudaTierDefaults d{};
         d.*mem = !(d.*mem);

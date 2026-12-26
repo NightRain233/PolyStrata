@@ -414,10 +414,6 @@ bool metal_gr_a10_b32_read(int w_down_type, const void* w_down,
     if (w_inj != nullptr && (reinterpret_cast<uintptr_t>(w_inj) & 15ULL) != 0ULL) {
         return false;
     }
-    if (metal_planar_q8_is_registered(w_down) || metal_planar_q8_is_registered(w_up) ||
-        (w_inj != nullptr && metal_planar_q8_is_registered(w_inj))) {
-        return false;
-    }
     const int hc_dim = hc * n_embd;
     int64_t wd_in = 0, wd_out = 0;
     int64_t wu_in = 0, wu_out = 0;
@@ -444,8 +440,7 @@ bool metal_gr_a10_b32_read(int w_down_type, const void* w_down,
     if (do_inj && eff_w_inj == nullptr) {
         const void* merged_inj =
             static_cast<const uint8_t*>(w_down) + size_t(hc_lr) * size_t(down_rb);
-        if (metal_planar_q8_is_registered(merged_inj) ||
-            metal_planar_pack_query(merged_inj) != PlanarPackFormat::Q8_0_K8) {
+        if (metal_planar_pack_query(merged_inj) != PlanarPackFormat::Q8_0_K8) {
             return false;
         }
     }

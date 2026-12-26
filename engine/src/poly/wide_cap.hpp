@@ -48,15 +48,15 @@ inline int parse_metal_partial_auto_window_env(const char* raw) noexcept {
 }
 
 /// Resolve the effective STRATA_METAL_PARTIAL_AUTO_WINDOW cap from the parsed env value,
-/// hardware generation, and partial-cache state.
+/// wide-partial allowance (Apple10 High-RAM base tier under autotune), and partial-cache state.
 /// - env_cap < 2 -> 2 (legacy default)
 /// - clamped to [2, kPartialWindowMax]
-/// - on Apple9 (!is_apple10) partial-cache streaming, further capped to kApple9PartialAutoWindowSafeMax (4)
-///   while leaving Apple10 and all-cached regimes unclamped up to kPartialWindowMax.
-inline int resolve_metal_partial_auto_window_cap(int env_cap, bool is_apple10, bool partial_cache) noexcept {
+/// - when !allow_wide_partial in partial-cache streaming, further capped to kApple9PartialAutoWindowSafeMax (4)
+///   while leaving Apple10 High-RAM and all-cached regimes unclamped up to kPartialWindowMax.
+inline int resolve_metal_partial_auto_window_cap(int env_cap, bool allow_wide_partial, bool partial_cache) noexcept {
     if (env_cap < 2) return 2;
     int cap = std::clamp(env_cap, 2, kPartialWindowMax);
-    if (!is_apple10 && partial_cache && cap > kApple9PartialAutoWindowSafeMax) {
+    if (!allow_wide_partial && partial_cache && cap > kApple9PartialAutoWindowSafeMax) {
         cap = kApple9PartialAutoWindowSafeMax;
     }
     return cap;

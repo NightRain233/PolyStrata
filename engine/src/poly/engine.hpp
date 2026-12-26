@@ -395,7 +395,6 @@ struct Dev {
     uint32_t type = 0;
     int n_in = 0, n_out = 0;
     float scale = 1.0f;   ///< on the product: an NVFP4 matrix's global scale (Engine::global_scale())
-    bool planar = false;  ///< Metal opt-in: repacked in-place to 128-bit aligned Planar Q8_0 (STRATA_METAL_PLANAR_Q8=1)
 };
 
 /// What a layer has in every architecture.  Its attention's weights, and a dense FFN's, are the architecture's.
@@ -779,7 +778,7 @@ public:
     static constexpr size_t kDefaultReadBytes = size_t(2048) << 20;   ///< matches runtime.hpp's kReadBytes
     static size_t compute_metal_read_bytes_cap(const char* env_raw, uint64_t total_ram_bytes,
                                                size_t default_read_bytes = kDefaultReadBytes,
-                                               bool is_apple10 = false);
+                                               bool allow_wide_read = false);
     static int compute_read_rows(int rows, int max_context, size_t r_bytes, size_t read_bytes_cap) noexcept;
     static int parse_stage_uncached_env(const char* raw);
     static bool compute_stage_uncached(int env_mode, bool has_nocache, bool is_unified_metal, bool all_cached,
@@ -832,8 +831,6 @@ public:
     static bool parse_metal_bool_env(const char* raw, const char* name);
     static int parse_metal_end_read_stage_free_env(const char* raw);
     static int parse_metal_end_read_unclamp_env(const char* raw);
-    static int parse_metal_end_read_reseed_env(const char* raw);
-    static int parse_metal_end_read_reseed_max_env(const char* raw);
     static int parse_metal_pool_reseed_inplace_env(const char* raw);
     static constexpr int kMetalShortReadNoStageMaxLimit = 256;
     static int parse_metal_short_read_no_stage_max_env(const char* raw);
@@ -1946,8 +1943,6 @@ protected:
     const float* moe_left_scale_ = nullptr;
     /// Opt-in single whole-model graph for full-VRAM decode/window (STRATA_POLY_FULL_GRAPH=1, default OFF on Metal/HIP/SYCL).
     static bool full_graph_enabled() noexcept;
-    /// Opt-in prefill speedup & Windows pinned-mirror fast path (STRATA_POLY_PREFILL_FAST=1, default OFF).
-    static bool prefill_fast_enabled() noexcept;
     /// Opt-in Hybrid DFlash2 (active=1 DFlash2 / active>=2 --batch-mtp, STRATA_POLY_HYBRID_DF2=1, default OFF).
     static bool hybrid_df2_enabled() noexcept;
     /// Whether Engine::load_shape() should load the model's embedded MTP draft block.
@@ -1969,6 +1964,8 @@ protected:
 #if defined(STRATA_GPU_METAL)
     /// Opt-in zero-copy GPU token_embd gather on >=32 GiB Metal Macs (STRATA_METAL_GPU_EMBED=1, default OFF).
     static bool metal_gpu_embed_enabled() noexcept;
+    /// Small-N MMVQ output-row cutoff on Metal (STRATA_METAL_SMALL_N_MMVQ; unset defaults to 4096 on Apple10 gen17 under autotune).
+    static int metal_small_n_mmvq_max_no() noexcept;
     /// Opt-in batch overlap: pre-record ev_df2_tap_ before keep_step commit + async commit submit
     /// + extend st_host_srcs_idle_ across step_windows()/keep_step() (STRATA_METAL_BATCH_OVERLAP=1, default OFF).
     static bool metal_batch_overlap_enabled() noexcept;
@@ -2003,19 +2000,11 @@ protected:
     bool whole_chunk_end_ = false;   ///< last layer run of a split whole-pass chunk (blocks cross-layer fusion)
     bool step_wave_pass_ = false;    ///< contiguous single-pass step()/step_multi()/step_windows() calling moe_parallel_wave() without per-layer graph splits
 #if defined(STRATA_GPU_METAL)
-    bool planar_q8_ok_ = false;
-    int planar_repack_tensors_ = 0;
-    size_t planar_repack_bytes_ = 0;
     bool output_planar_q6_n8_ = false;
     int saved_expert_swaps_ = -1;
     virtual bool head_slices_aligned_8() const { return true; }
     void maybe_repack_planar_q6k(bool allow_head = true);
     virtual void maybe_repack_planar_q8_k8() {}
-    /// Opt-in per architecture: returns true if a dense Q8_0 tensor `name` may be repacked to Planar Q8_0 at load.
-    virtual bool allow_planar_q8_tensor(const std::string& name) const {
-        (void) name;
-        return false;
-    }
     /// Opt-in per architecture: run moe_shared() + moe_card() as concurrent ParallelScope waves inside whole_rec_.
     /// Returning false falls through to stock moe_shared() + moe_card().
     virtual bool moe_parallel_wave(Layer& L, int il, int n) {
@@ -3076,11 +3065,8 @@ protected:
     bool metal_end_read_stage_free_enabled() const noexcept;
     size_t release_metal_temp_stage();
     bool metal_end_read_unclamp_enabled() const noexcept;
-    bool metal_end_read_reseed_enabled() const noexcept;
     bool metal_end_read_swap_reclaim_enabled() const noexcept;
     bool metal_pool_reseed_inplace_enabled() const noexcept;
-    void clear_end_read_prompt_use() noexcept;
-    int metal_end_read_reseed();
     std::vector<MetalExpertSlab> metal_slabs_;
     std::vector<std::vector<uint8_t*>> metal_free_slots_; // indexed by L.trade (size class), recycled empty slots inside kept slabs
     size_t metal_cache_limit_ = SIZE_MAX;
@@ -3108,14 +3094,9 @@ protected:
     bool metal_prompt_active_ = false;
     size_t metal_prompt_shrunk_bytes_ = 0;
     int metal_end_read_unclamp_env_ = -1;
-    int metal_end_read_reseed_env_ = -1;
-    int metal_end_read_reseed_max_ = kMetalEndReadReseedDefaultMax;
     int metal_pool_reseed_inplace_env_ = -1;
     int metal_short_read_no_stage_max_env_ = -1;
     int metal_scratch_sized_regrow_env_ = -1;
-    std::vector<float> end_read_prompt_use_;
-    int64_t end_read_prompt_rows_ = 0;
-    int64_t metal_end_read_reseed_swaps_ = 0;
     struct StageCopyItem {
         int32_t expert = 0;
         int32_t j = 0;
@@ -4152,7 +4133,6 @@ protected:
     bool metal_zero_copy_res_ = false;
     bool metal_uma_swap_ = false;
     size_t q8_bytes_ = 0;
-    bool metal_step_moe_card() const;
     void pool_drain();
 #endif
     int64_t *d_slot_at_ = nullptr, *h_slot_at_ = nullptr;   ///< the cached experts' offsets, VRAM and pinned

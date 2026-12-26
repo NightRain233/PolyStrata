@@ -438,12 +438,13 @@ int test_b6_ten_boundaries() {
             std::printf("PASS %s: deferral disabled -> falls back to materialized r_\n", c.name);
         }
     }
-    // Confirm env flag getters match explicit env overrides or the apple10 default.
-    const bool default_on = p::metal_detail::hw_topo().is_apple10;
-    const char* env_pw = std::getenv("STRATA_METAL_PARALLEL_WAVES");
-    const char* env_fe = std::getenv("STRATA_METAL_FUSED_EPILOGUE");
-    const bool expect_pw = (env_pw && *env_pw) ? (std::strcmp(env_pw, "1") == 0) : default_on;
-    const bool expect_fe = (env_fe && *env_fe) ? (std::strcmp(env_fe, "1") == 0) : default_on;
+    // Confirm env flag getters match explicit env overrides or the sealed Apple10 gen17 + autotune default.
+    const bool default_on = p::metal_detail::metal_autotune_enabled() &&
+                            p::metal_detail::is_apple10_gen17(p::metal_detail::hw_topo());
+    const int pw_tri = p::metal_detail::parse_optional_bool_env("STRATA_METAL_PARALLEL_WAVES");
+    const int fe_tri = p::metal_detail::parse_optional_bool_env("STRATA_METAL_FUSED_EPILOGUE");
+    const bool expect_pw = (pw_tri >= 0) ? (pw_tri != 0) : default_on;
+    const bool expect_fe = (fe_tri >= 0) ? (fe_tri != 0) : default_on;
     if (p::q4_metal_parallel_waves_enabled() != expect_pw || p::q4_metal_fused_epilogue_enabled() != expect_fe) {
         std::printf("FAIL opt-in env flag getters mismatch\n");
         ++bad;

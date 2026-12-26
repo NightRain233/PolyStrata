@@ -24679,7 +24679,7 @@
    "last_date": "2026-12-22",
    "status": "opt-in",
    "owner": "metal/poly",
-   "note": "Opt-in compact gathered LM head for DFlash2 drafter (=1 enables, =0 disables; default off unless STRATA_METAL_DENSE_A10=1 or STRATA_METAL_DF2_HEAD_TILE_Q6K_N8=1; Apple10 8-core <= 18 GiB streaming tier defaults off under STRATA_METAL_AUTOTUNE unless explicitly set or STRATA_METAL_DF2_HEAD_TILE_Q6K_N8=1).",
+   "note": "Opt-in compact gathered LM head for DFlash2 drafter controlled by MetalTierDefaults::df2_compact_head (=1 enables, =0 disables; Apple10 high-RAM >= 64 GiB defaults on under STRATA_METAL_AUTOTUNE when STRATA_METAL_DENSE_A10 is active, Apple10 streaming <= 36 GiB defaults off unless explicitly set or STRATA_METAL_DF2_HEAD_TILE_Q6K_N8=1, other tiers follow STRATA_METAL_DENSE_A10).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -25338,72 +25338,6 @@
    "status": "research",
    "owner": "metal/engine",
    "note": "[auto] not documented for users; code default not readable from the call",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_METAL_END_READ_RESEED",
-   "backends": [
-    "metal"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/engine.cpp",
-     "line": 16445,
-     "backend": "metal",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "string",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "c360932c1d",
-   "first_date": "2026-12-23",
-   "since": null,
-   "last_commit": "c360932c1d",
-   "last_date": "2026-12-23",
-   "status": "opt-in",
-   "owner": "metal/poly",
-   "note": "Opt-in: swap document-hot cold experts into cold VRAM cache slots in-place at end_read() after long prompts (>= 4096 rows) on balanced Metal when partial-cache (0/1, off/on, false/true). Default off on all hardware tiers; =1 enables.",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_METAL_END_READ_RESEED_MAX",
-   "backends": [
-    "metal"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/engine.cpp",
-     "line": 16447,
-     "backend": "metal",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "string",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "c360932c1d",
-   "first_date": "2026-12-23",
-   "since": null,
-   "last_commit": "c360932c1d",
-   "last_date": "2026-12-23",
-   "status": "opt-in",
-   "owner": "metal/poly",
-   "note": "Maximum in-place expert replacements per end_read() warm-reseed on balanced Metal (0..16384, default 512).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -28275,39 +28209,6 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_METAL_KV_COLD_NOCACHE",
-   "backends": [
-    "metal"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/qwen4.cpp",
-     "line": 14801,
-     "backend": "metal",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "d3f7217562",
-   "first_date": "2026-12-23",
-   "since": null,
-   "last_commit": "4ebd48f476",
-   "last_date": "2026-12-24",
-   "status": "opt-in",
-   "owner": "poly/metal",
-   "note": "Set 1/on/true to enable F_NOCACHE on the unlinked Metal cold-KV offload temp file (default 0/off/false uses clean UBC page cache with F_RDAHEAD=0; invalid values fail fast via parse_metal_bool_env in engine/src/poly/qwen4.cpp).",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
    "name": "STRATA_METAL_KV_COW",
    "backends": [
     "metal"
@@ -28655,22 +28556,10 @@
    ],
    "reads": [
     {
-     "file": "engine/metal/src/poly/basic.cpp",
-     "line": 157,
-     "backend": "metal",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 1646,
+     "file": "engine/metal/src/poly/hw_topo.cpp",
+     "line": 282,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
-    },
-    {
-     "file": "engine/metal/src/poly/qwen4.cpp",
-     "line": 3679,
-     "backend": "metal",
-     "fn": "getenv"
     }
    ],
    "parse": "flag",
@@ -28689,7 +28578,7 @@
    "last_date": "2026-12-16",
    "status": "opt-in",
    "owner": "metal/poly",
-   "note": "Opt-in Metal M5 Ultra decode fast kernels (q8_0_fast1, mma256_32, k4r4/k4r8, fast_r8_4, IQ k1s/k1gs, gemv_v4_sg, route_256, likeliest_v4, shexp_gate_mul_v4; off by default, =1 enables).",
+   "note": "Unified Apple10 decode fast kernels gate (q8_0_fast1, mma256_32, k4r4/k4r8, fast_r8_4, IQ k1s/k1gs, gemv_v4_sg, route_256, likeliest_v4, shexp_gate_mul_v4; explicit env overrides, unset defaults to STRATA_METAL_AUTOTUNE && is_apple10_gen17; =0 disables, =1 forces on).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -30457,51 +30346,6 @@
    "status": "rollback",
    "owner": "metal/poly",
    "note": "Opt-in (=1, default OFF) full-tile overlap TM=32 TileQ6K_N8 kernel for non-indexed rows 17..32. Default ON on Metal verified Apple10 >= 64 GiB (apple10-64g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_METAL_PLANAR_Q8",
-   "backends": [
-    "metal"
-   ],
-   "reads": [
-    {
-     "file": "engine/metal/src/poly/repack.cpp",
-     "line": 373,
-     "backend": "metal",
-     "fn": "env_is_one"
-    },
-    {
-     "file": "engine/metal/src/poly/repack.cpp",
-     "line": 697,
-     "backend": "metal",
-     "fn": "env_is_one"
-    },
-    {
-     "file": "engine/metal/src/poly/repack.cpp",
-     "line": 1063,
-     "backend": "metal",
-     "fn": "env_is_one"
-    }
-   ],
-   "parse": "flag",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "d8b88499d1",
-   "first_date": "2026-12-11",
-   "since": null,
-   "last_commit": "05d8e1f8c6",
-   "last_date": "2026-12-22",
-   "status": "opt-in",
-   "owner": "metal/poly",
-   "note": "Opt-in load-time in-place 128-bit aligned Planar Q8_0 repack and dispatch for eligible dense Metal weights (off by default, =1 enables).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -33643,47 +33487,6 @@
    "status": "rollback",
    "owner": "poly/metal",
    "note": "1: lifts only the low-worker (< 12) non-deferred step() gate in Metal Engine::bell_on(n) while keeping metal_bell_cache_ok() and graph-recording or direct-doorbell guards intact (engine/src/poly/engine.cpp). Default ON on verified Apple9 tiers (apple9-m4-16g and apple9-m3-24g) and verified Apple10 M5 16 GiB (apple10-m5-16g) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers (including apple10-64g+) and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_METAL_STEP_MOE_CARD",
-   "backends": [
-    "metal"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/engine.cpp",
-     "line": 18083,
-     "backend": "metal",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/src/poly/engine.cpp",
-     "line": 32028,
-     "backend": "metal",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [
-    "docs/MAC.md:696"
-   ],
-   "first_commit": "de76c21920",
-   "first_date": "2026-12-16",
-   "since": null,
-   "last_commit": "a61cd93547",
-   "last_date": "2026-12-23",
-   "status": "opt-in",
-   "owner": "metal/poly",
-   "note": "Set to 1 to dispatch 32-row steps to the GPU with all experts cached, at most eight experts per token and sufficient scratch space.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -47360,39 +47163,6 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_POLY_BCO_CHUNK",
-   "backends": [
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/main.cpp",
-     "line": 282,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "cf9758e395",
-   "first_date": "2026-12-25",
-   "since": null,
-   "last_commit": "cf9758e395",
-   "last_date": "2026-12-25",
-   "status": "retire-candidate",
-   "owner": "poly-engine",
-   "note": "Falsified on concurrent agent soak (3.22x ITL p95 regression and -9.4% burst throughput; hard-disabled in CudaHwTopo; engine/src/poly/main.cpp:282).",
-   "retire_after": "0.2.21",
-   "retired_in": ""
-  },
-  {
    "name": "STRATA_POLY_BCO_COLD_PREFIX_SPLIT",
    "backends": [
     "cuda",
@@ -55018,42 +54788,6 @@
    "owner": "poly-engine",
    "note": "Default 0 (off; >0 clamped to [20, 10000] ms); target decode-to-decode gap in ms for adaptive prefill chunk sizing during concurrent decode.",
    "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_POLY_PREFILL_FAST",
-   "backends": [
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/engine.cpp",
-     "line": 38440,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": "off",
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [
-    "docs/bench-results/2026-12-13-community-rx-7800-xt-qwen4-35b-a3b-ud-iq3-xxs/README.md:64",
-    "docs/bench-results/2026-12-13-community-rx-7800-xt-qwen4-35b-a3b-ud-iq3-xxs/README.md:72"
-   ],
-   "first_commit": "28450f27af",
-   "first_date": "2026-12-08",
-   "since": null,
-   "last_commit": "2e565cfb69",
-   "last_date": "2026-12-09",
-   "status": "retire-candidate",
-   "owner": "poly",
-   "note": "Falsified on 8 GiB WDDM partial-cache prefill; superseded by STRATA_POLY_CUDA_MOE_AGG (engine/src/poly/engine.cpp:38440).",
-   "retire_after": "0.2.21",
    "retired_in": ""
   },
   {

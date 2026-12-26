@@ -708,7 +708,7 @@ bool qsa_decode_u16_ready() noexcept {
 bool qsa_mpp_enabled() {
     const char* v = std::getenv("STRATA_METAL_QSA_MPP");
     if (v && *v) return std::string_view(v) != "0";
-    return metal_detail::hw_topo().is_apple10;
+    return metal_detail::metal_autotune_enabled() && metal_detail::is_apple10_gen17(metal_detail::hw_topo());
 }
 
 std::atomic<int> g_qsa_topk_part_release_override{-1};
@@ -2365,12 +2365,13 @@ void q4_qsa_topk(const float* score, int score_stride, int32_t* sel_ids, int sel
 }
 
 static bool qsa_a10_fast_allowed_for_rows(int rows) noexcept {
-    // On 8c Apple10 <= 18 GiB (apple10-m5-16g), rows=17..32 prefill slices hit n_splits=1
-    // in the decode-oriented qsa_a10_attend kernel (-27.6% 64K PP); keep <= 16 for decode
+    // On Apple10 streaming SKUs <= 12 GPU cores (e.g. 8c/10c base Apple10), rows=17..32 prefill
+    // slices hit n_splits=1 in the decode-oriented qsa_a10_attend kernel; keep <= 16 for decode
     // unless STRATA_METAL_AUTOTUNE=0 or STRATA_METAL_QSA_A10_FAST is set explicitly.
     if (rows <= 16) return true;
     if (!metal_detail::metal_autotune_enabled()) return true;
-    if (!metal_detail::is_apple10_m5_16g_tier(metal_detail::hw_topo())) return true;
+    const auto& topo = metal_detail::hw_topo();
+    if (!(metal_detail::is_apple10_stream_base_tier(topo) && topo.gpu_cores <= 12)) return true;
     return metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_A10_FAST") >= 0;
 }
 
@@ -4035,12 +4036,7 @@ void q4_shexp_gate_mul(const float* w_gate, const float* xn, float* fo, int n_em
         strata::poly::metal_prof_hint(gpu::metal::ProfCat::NormElem, w_b + row_b * 3ULL,
                                     3ULL * uint64_t(rows) * uint64_t(n_embd));
     }
-    static const int m5_decode_env = [] {
-        const char* v = std::getenv("STRATA_METAL_M5_DECODE");
-        if (v != nullptr && *v) return std::strcmp(v, "1") == 0 ? 1 : 0;
-        return -1;
-    }();
-    const bool m5_decode = m5_decode_env >= 0 ? (m5_decode_env != 0) : metal_detail::hw_topo().is_apple10;
+    const bool m5_decode = metal_detail::metal_m5_decode_enabled();
     const gpu::metal::Access modes[3] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::RW};
     const size_t sizes[3] = {w_b, row_b, row_b};
     const char* kname = (m5_decode && gpu::metal::optimize() && (n_embd & 3) == 0)
@@ -4052,7 +4048,6 @@ void q4_shexp_gate_mul(const float* w_gate, const float* xn, float* fo, int n_em
 bool q4_gr_up_gate_mean_quant(int w_type, const void* w_up, const void* lo_xq, const float* lo_f32,
                               const float* gr_xn, float* out, void* out_xq, unsigned* /*q8_cnt*/,
                               int n_embd, int hc, int hc_lr, int rows, void* stream) {
-    metal_planar_q8_guard("q4_gr_up_gate_mean_quant", w_type, w_up);
     if (__builtin_expect(metal_planar_pack_registry_active(), 0)) {
         const auto fmt = metal_planar_pack_query(w_up);
         if (fmt == PlanarPackFormat::Q8_0_K8 || fmt == PlanarPackFormat::Q6_K_N8) return false;
@@ -4136,7 +4131,6 @@ bool q4_gr_up_gate_mean_quant(const void* w_up, int w_type, const void* lo_q8, c
 bool q4_gr_down_silu_quant(int w_type, const void* w, const void* xn_xq, const float* /*xn_f32*/,
                            float* lo, void* lo_xq, float* inject, unsigned* /*q8_cnt*/,
                            int hc_dim, int hc_lr, int hc, bool has_inject, int rows, void* stream) {
-    metal_planar_q8_guard("q4_gr_down_silu_quant", w_type, w);
     if (__builtin_expect(metal_planar_pack_registry_active(), 0)) {
         const auto fmt = metal_planar_pack_query(w);
         if (fmt == PlanarPackFormat::Q8_0_K8 || fmt == PlanarPackFormat::Q6_K_N8) return false;
@@ -4305,30 +4299,21 @@ bool fused_up_type_info(int w_type, int hc_lr, const char*& name, size_t& row_by
 }  // namespace
 
 bool q4_metal_gr_fused_enabled() noexcept {
-    static const int env = [] {
-        const char* v = std::getenv("STRATA_METAL_GR_FUSED");
-        if (v != nullptr && *v) return std::strcmp(v, "1") == 0 ? 1 : 0;
-        return -1;
-    }();
-    return env >= 0 ? (env != 0) : metal_detail::hw_topo().is_apple10;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_GR_FUSED");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_autotune_enabled() && metal_detail::is_apple10_gen17(metal_detail::hw_topo());
 }
 
 bool q4_metal_parallel_waves_enabled() noexcept {
-    static const int env = [] {
-        const char* v = std::getenv("STRATA_METAL_PARALLEL_WAVES");
-        if (v != nullptr && *v) return std::strcmp(v, "1") == 0 ? 1 : 0;
-        return -1;
-    }();
-    return env >= 0 ? (env != 0) : metal_detail::hw_topo().is_apple10;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_PARALLEL_WAVES");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_autotune_enabled() && metal_detail::is_apple10_gen17(metal_detail::hw_topo());
 }
 
 bool q4_metal_fused_epilogue_enabled() noexcept {
-    static const int env = [] {
-        const char* v = std::getenv("STRATA_METAL_FUSED_EPILOGUE");
-        if (v != nullptr && *v) return std::strcmp(v, "1") == 0 ? 1 : 0;
-        return -1;
-    }();
-    return env >= 0 ? (env != 0) : metal_detail::hw_topo().is_apple10;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_FUSED_EPILOGUE");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_autotune_enabled() && metal_detail::is_apple10_gen17(metal_detail::hw_topo());
 }
 
 namespace {
@@ -4381,7 +4366,7 @@ bool q4_metal_qsa_merge_gate_q8_enabled() noexcept {
     if (env >= 0) return env != 0;
     return metal_detail::metal_autotune_enabled() &&
            (metal_detail::metal_m5_decode_enabled() ||
-            metal_detail::is_apple9_verified_tier(metal_detail::hw_topo()));
+            metal_detail::is_apple9_base_tier(metal_detail::hw_topo()));
 }
 
 bool q4_metal_qsa_topk_decode_par_enabled() noexcept {
@@ -4407,7 +4392,7 @@ bool q4_metal_qsa_score_simt_r_enabled() noexcept {
     static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_SCORE_SIMT_R");
     if (env >= 0) return env != 0;
     return metal_detail::metal_autotune_enabled() &&
-           metal_detail::is_apple9_verified_tier(metal_detail::hw_topo());
+           metal_detail::is_apple9_base_tier(metal_detail::hw_topo());
 }
 
 bool q4_metal_qsa_decode_u16_enabled() noexcept {
@@ -4450,9 +4435,6 @@ bool q4_gr_fused_read(int w_down_type, const void* w_down,
                       int n_embd, int hc, int hc_lr, int rows, float eps,
                       void* stream,
                       const Q4GrMoeCombine* moe_combine) {
-    metal_planar_q8_guard("q4_gr_fused_read(w_down)", w_down_type, w_down);
-    if (w_inj) metal_planar_q8_guard("q4_gr_fused_read(w_inj)", w_inj_type, w_inj);
-    metal_planar_q8_guard("q4_gr_fused_read(w_up)", w_up_type, w_up);
     if (__builtin_expect(metal_planar_pack_registry_active(), 0)) {
         auto is_packed_tile = [](const void* ptr) noexcept {
             if (!ptr) return false;

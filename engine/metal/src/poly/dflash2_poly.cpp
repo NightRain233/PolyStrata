@@ -5217,7 +5217,6 @@ struct DFlash2Drafter::Impl {
                 bool head_done = false;
                 if (poly::metal_dense_a10_enabled() && df2_a10_solo_head_enabled() && !head_indexed &&
                     xh_head != nullptr && size_t(ndraft) * size_t(N) <= xh_head_elems &&
-                    !(head_type == 8u && poly::metal_planar_q8_is_registered(head_w)) &&
                     n_dvocab >= 4096 &&
                     poly::metal_dense_a10_head_fits((int) head_type, N, (int) n_dvocab, ndraft)) {
                     poly::metal_detail::dense_a10_f32_to_half_raw(mask_rows, xh_head, ndraft * N, st);
@@ -6003,7 +6002,6 @@ struct DFlash2Drafter::Impl {
                 bool head_done = false;
                 if (poly::metal_dense_a10_enabled() && !head_indexed && ms_xh_head != nullptr &&
                     H_all <= kMsMaxHeadRows &&
-                    !(head_type == 8u && poly::metal_planar_q8_is_registered(head_w)) &&
                     n_dvocab >= 4096) {
                     const int max_r = poly::metal_a10_max_decode_rows();
                     bool all_chunks_ok = true;
@@ -7000,8 +6998,7 @@ bool DFlash2Drafter::bind_head(const void* head_w_dev, uint32_t head_type, int64
 
         const bool is_f32_bf16 = (head_type == 0u || head_type == 30u);
         const bool is_compact_quant =
-            (head_type == 8u || head_type == 12u || head_type == 13u || head_type == 14u) &&
-            !(head_type == 8u && poly::metal_planar_q8_is_registered(head_w_dev));
+            (head_type == 8u || head_type == 12u || head_type == 13u || head_type == 14u);
         const int compact_env = metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_COMPACT_HEAD");
         const bool want_tile_q6k_n8_env = df2_head_tile_q6k_n8_enabled();
         const bool want_compact =
@@ -9755,7 +9752,6 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
             } else if (!head_indexed && head_type != 0u && head_type != 30u &&
                        poly::metal_dense_a10_enabled() && bw->xh != nullptr &&
                        size_t(D) * size_t(N) <= bw->xh_elems &&
-                       !(head_type == 8u && poly::metal_planar_q8_is_registered(head_w)) &&
                        n_dvocab >= 4096) {
                 bool all_ok = (head_max_r > 0);
                 for (int c0 = 0; all_ok && c0 < D;) {
@@ -11202,15 +11198,17 @@ const char* df2_gemm_q8_kernel_name(const MetalHwTopo& topo, uint64_t ram_bytes,
         if (threads_out) *threads_out = threads;
         return name;
     };
+    (void) ram_bytes;
     if (!optimize || (n_in & 31) != 0) return emit("df2_gemm_q8", 4u, 128u);
-    const bool a9_verified_tier = is_apple9_verified_tier(topo, ram_bytes);
-    const bool df2_mma = (env >= 0) ? (env != 0) : (autotune && (topo.is_apple10 || a9_verified_tier));
+    const bool a10_g17 = is_apple10_gen17(topo);
+    const bool a9_base = is_apple9_base_tier(topo);
+    const bool df2_mma = (env >= 0) ? (env != 0) : (autotune && (a10_g17 || a9_base));
     if (df2_mma && ncols >= 4 && ncols <= 8 && n_in >= 256 && (n_in & 255) == 0 && all_mult8) {
         if (topo.is_apple10) {
             // Apple10 keeps mma64 >= 8192 only, avoiding mma32's 32B/row strided cache-line bottleneck.
             if (total_rows >= 8192) return emit("df2_gemm_q8_mma64", 64u, 128u);
         } else {
-            // Verified Apple9 (M4 <= 24 GiB / M3 24 GiB): mma64 >= 4096, mma32 for 512..4095 vs scalar _2.
+            // Apple9 base tier (gen 15/16, >= 8 cores): mma64 >= 4096, mma32 for 512..4095 vs scalar _2.
             if (total_rows >= 4096) return emit("df2_gemm_q8_mma64", 64u, 128u);
             if (total_rows >= 512) return emit("df2_gemm_q8_mma32", 32u, 128u);
         }

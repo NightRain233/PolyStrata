@@ -132,8 +132,6 @@ struct CudaTierDefaults {
     bool fast_topp = false;            // STRATA_POLY_FAST_TOPP
 
     // 96G Linux & cross-tier Bucket A fields
-    // Hard redline: bco_chunk stays false on all tiers (falsified on concurrent soak).
-    bool bco_chunk = false;            // STRATA_POLY_BCO_CHUNK
     int pinned_row_ring_mib = 0;       // STRATA_POLY_PINNED_ROW_RING (64 on sm120-96g-linux)
     bool cuda_gr_planes_mma = false;   // STRATA_POLY_CUDA_GR_PLANES_MMA
     bool q8p_wide_tc = false;          // STRATA_POLY_Q8P_WIDE_TC
@@ -276,7 +274,6 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
     }
 
     if (is_cuda_sm120_96g_linux_tier(topo, ctx)) {
-        d.bco_chunk = false;  // Hard redline: falsified on concurrent soak.
         d.pinned_row_ring_mib = 64;
         d.cuda_gr_planes_mma = true;
         d.q8p_wide_tc = true;
@@ -673,7 +670,6 @@ inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
     if (d.q8_tma_bk64 != base.q8_tma_bk64) ++n;
     if (d.nvfp4_fast != base.nvfp4_fast) ++n;
     if (d.fast_topp != base.fast_topp) ++n;
-    if (d.bco_chunk != base.bco_chunk) ++n;
     if (d.pinned_row_ring_mib != base.pinned_row_ring_mib) ++n;
     if (d.cuda_gr_planes_mma != base.cuda_gr_planes_mma) ++n;
     if (d.q8p_wide_tc != base.q8p_wide_tc) ++n;
@@ -742,7 +738,6 @@ inline uint64_t pack_cuda_tier_flags(const CudaTierDefaults& d) noexcept {
     if (d.q8_tma_bk64) f |= (uint64_t(1) << 10);
     if (d.nvfp4_fast) f |= (uint64_t(1) << 11);
     if (d.fast_topp) f |= (uint64_t(1) << 12);
-    if (d.bco_chunk) f |= (uint64_t(1) << 13);
     if (d.cuda_gr_planes_mma) f |= (uint64_t(1) << 14);
     if (d.q8p_wide_tc) f |= (uint64_t(1) << 15);
     if (d.cuda_bf16_wide_gemv) f |= (uint64_t(1) << 16);
@@ -798,7 +793,6 @@ inline void unpack_cuda_tier_flags(uint64_t f, CudaTierDefaults& d) noexcept {
     d.q8_tma_bk64 = (f & (uint64_t(1) << 10)) != 0;
     d.nvfp4_fast = (f & (uint64_t(1) << 11)) != 0;
     d.fast_topp = (f & (uint64_t(1) << 12)) != 0;
-    d.bco_chunk = (f & (uint64_t(1) << 13)) != 0;
     d.cuda_gr_planes_mma = (f & (uint64_t(1) << 14)) != 0;
     d.q8p_wide_tc = (f & (uint64_t(1) << 15)) != 0;
     d.cuda_bf16_wide_gemv = (f & (uint64_t(1) << 16)) != 0;

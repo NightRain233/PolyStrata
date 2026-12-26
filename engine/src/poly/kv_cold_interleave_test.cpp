@@ -993,15 +993,18 @@ void test_tier_and_env_policy() {
         return t;
     };
 
-    // Verified Apple9 M4 tier: gpu_gen >= 16, 8..16 GPU cores, 0 < RAM <= 24 GiB, !is_apple10.
+    // Exact Layer 2 Apple9 M4 tier: gpu_gen == 16, 8..16 GPU cores, 0 < RAM <= 18 GiB, !is_apple10, !is_apple11.
     const MetalHwTopo m4_8c_16g  = make_topo(false, 16,  8, uint64_t(16) << 30);
     const MetalHwTopo m4_10c_16g = make_topo(false, 16, 10, uint64_t(16) << 30);
+    const MetalHwTopo m4_16c_18g = make_topo(false, 16, 16, uint64_t(18) << 30);
     const MetalHwTopo m4_16c_24g = make_topo(false, 16, 16, uint64_t(24) << 30);
     CHECK(is_apple9_m4_tier(m4_8c_16g));
     CHECK(is_apple9_m4_tier(m4_10c_16g));
-    CHECK(is_apple9_m4_tier(m4_16c_24g));
+    CHECK(is_apple9_m4_tier(m4_16c_18g));
+    CHECK(!is_apple9_m4_tier(m4_16c_24g));
+    CHECK(is_apple9_stream_base_tier(m4_16c_24g));
 
-    // Verified Apple9 M3 24 GiB tier: gpu_gen == 15, 8..10 GPU cores, 18 GiB < RAM <= 24 GiB, !is_apple10.
+    // Exact Layer 2 Apple9 M3 24 GiB tier: gpu_gen == 15, 8..10 GPU cores, 18 GiB < RAM <= 24 GiB, !is_apple10.
     const MetalHwTopo m3_8c_24g  = make_topo(false, 15,  8, uint64_t(24) << 30);
     const MetalHwTopo m3_10c_24g = make_topo(false, 15, 10, uint64_t(24) << 30);
     for (const MetalHwTopo& t : {m3_8c_24g, m3_10c_24g}) {
@@ -1010,18 +1013,24 @@ void test_tier_and_env_policy() {
         CHECK(is_apple9_verified_tier(t));
     }
 
-    // Verified Apple10 M5 16 GiB (8c) streaming tier enables auto cold KV interleave without joining Apple9.
+    // Apple10 streaming tiers (<= 16c, <= 36 GiB) enable auto cold KV interleave via Layer 1 apple10-stream-base.
     const MetalHwTopo m5_8c_16g      = make_topo(true,  17,  8, uint64_t(16) << 30);
+    const MetalHwTopo m5_10c_16g     = make_topo(true,  17, 10, uint64_t(16) << 30);
+    const MetalHwTopo m5_16c_36g     = make_topo(true,  17, 16, uint64_t(36) << 30);
     CHECK(is_apple10_m5_16g_tier(m5_8c_16g));
     CHECK(!is_apple9_verified_tier(m5_8c_16g));
-    CHECK(metal_kv_cold_interleave_policy(-1, true,  m5_8c_16g));    // M5 8c 16 GiB default ON
-    CHECK(!metal_kv_cold_interleave_policy(-1, false, m5_8c_16g));   // STRATA_METAL_AUTOTUNE=0 rollback
-    CHECK(!metal_kv_cold_interleave_policy(0,  true,  m5_8c_16g));   // explicit off overrides
-    CHECK(metal_kv_cold_interleave_policy(1,  false, m5_8c_16g));    // explicit on overrides autotune=0
+    for (const MetalHwTopo& t : {m5_8c_16g, m5_10c_16g, m5_16c_36g}) {
+        CHECK(is_apple10_stream_base_tier(t));
+        CHECK(metal_kv_cold_interleave_policy(-1, true,  t));
+        CHECK(!metal_kv_cold_interleave_policy(-1, false, t));
+        CHECK(!metal_kv_cold_interleave_policy(0,  true,  t));
+        CHECK(metal_kv_cold_interleave_policy(1,  false, t));
+    }
 
-    // Unmeasured tiers & Apple10 SKUs other than apple10-m5-16g (8c, <=18 GiB) MUST return false (byte-identical default baseline).
-    const MetalHwTopo m5_10c_16g     = make_topo(true,  17, 10, uint64_t(16) << 30);
+    // Layer 2 Apple9 non-matches & Layer 1 vs non-streaming boundary SKUs.
+    const MetalHwTopo m5_20c_48g     = make_topo(true,  17, 20, uint64_t(48) << 30);
     const MetalHwTopo m5_max_64g     = make_topo(true,  17, 40, uint64_t(64) << 30);
+    const MetalHwTopo m6_12c_24g     = make_topo(true,  18, 12, uint64_t(24) << 30);
     const MetalHwTopo m3_10c_16g     = make_topo(false, 15, 10, uint64_t(16) << 30);
     const MetalHwTopo m3_10c_18g     = make_topo(false, 15, 10, uint64_t(18) << 30);
     const MetalHwTopo m3_pro_14c_18g = make_topo(false, 15, 14, uint64_t(18) << 30);
@@ -1036,9 +1045,9 @@ void test_tier_and_env_policy() {
     const MetalHwTopo m4_over_24g    = make_topo(false, 16, 10, (uint64_t(24) << 30) + 1);
     const MetalHwTopo m4_7c_16g      = make_topo(false, 16,  7, uint64_t(16) << 30);
     const MetalHwTopo m4_zero_ram    = make_topo(false, 16, 10, 0);
-    for (const MetalHwTopo& t : {m5_10c_16g, m5_max_64g, m3_10c_16g, m3_10c_18g, m3_pro_14c_18g, m3_14c_24g,
-                                 m3_16c_24g, m3_18c_24g, m3_7c_24g, m3_10c_32g, m2_10c_24g, m4_pro_20c_24g,
-                                 m4_10c_32g, m4_over_24g, m4_7c_16g, m4_zero_ram}) {
+    for (const MetalHwTopo& t : {m5_10c_16g, m5_20c_48g, m5_max_64g, m6_12c_24g, m3_10c_16g, m3_10c_18g,
+                                 m3_pro_14c_18g, m3_14c_24g, m3_16c_24g, m3_18c_24g, m3_7c_24g, m3_10c_32g,
+                                 m2_10c_24g, m4_pro_20c_24g, m4_10c_32g, m4_over_24g, m4_7c_16g, m4_zero_ram}) {
         CHECK(!is_apple9_m4_tier(t));
         CHECK(!is_apple9_m3_24g_tier(t));
         CHECK(!is_apple9_verified_tier(t));
@@ -1054,33 +1063,30 @@ void test_tier_and_env_policy() {
         CHECK(parse_optional_bool_str(f) == 0);
     }
 
-    // Policy matrix: auto (-1), rollback (0), force-on (1), and STRATA_METAL_AUTOTUNE=0 rollback.
-    CHECK(metal_kv_cold_interleave_policy(-1, true,  m4_10c_16g));
-    CHECK(!metal_kv_cold_interleave_policy(-1, false, m4_10c_16g));  // STRATA_METAL_AUTOTUNE=0 rollback
-    CHECK(metal_kv_cold_interleave_policy(-1, true,  m3_8c_24g));    // M3 24 GiB (8c) default ON
-    CHECK(metal_kv_cold_interleave_policy(-1, true,  m3_10c_24g));   // M3 24 GiB (10c) default ON
-    CHECK(!metal_kv_cold_interleave_policy(-1, false, m3_10c_24g));  // M3 24 GiB STRATA_METAL_AUTOTUNE=0 rollback
-    CHECK(!metal_kv_cold_interleave_policy(-1, true,  m5_10c_16g));  // Apple10 10c (not apple10-m5-16g) default OFF
-    CHECK(!metal_kv_cold_interleave_policy(-1, true,  m3_10c_16g));  // M3 16 GiB unmeasured default OFF
-    CHECK(!metal_kv_cold_interleave_policy(-1, true,  m3_10c_18g));  // M3 18 GiB boundary default OFF
-    CHECK(!metal_kv_cold_interleave_policy(-1, true,  m3_pro_14c_18g)); // M3 Pro 14c 18 GiB unmeasured default OFF
-    CHECK(!metal_kv_cold_interleave_policy(-1, true,  m3_14c_24g));  // M3 Pro 14c 24 GiB unmeasured default OFF
-    CHECK(!metal_kv_cold_interleave_policy(-1, true,  m3_16c_24g));  // M3 16c 24 GiB unmeasured default OFF
-    CHECK(!metal_kv_cold_interleave_policy(-1, true,  m3_18c_24g));  // M3 Pro 18c unmeasured default OFF
-    CHECK(!metal_kv_cold_interleave_policy(-1, true,  m3_10c_32g));  // M3 >24 GiB unmeasured default OFF
-    CHECK(!metal_kv_cold_interleave_policy(-1, true,  m2_10c_24g));  // M2 24 GiB unmeasured default OFF
-    CHECK(!metal_kv_cold_interleave_policy(-1, true,  m4_10c_32g));  // >24 GiB unmeasured tier default OFF
+    // Policy matrix: Layer 1 streaming tiers default ON, non-streaming / baseline tiers default OFF,
+    // and STRATA_METAL_AUTOTUNE=0 rolls all streaming tiers back to OFF.
+    for (const MetalHwTopo& on_t : {m4_10c_16g, m4_16c_24g, m3_8c_24g, m3_10c_24g,
+                                    m3_10c_16g, m3_10c_18g, m3_pro_14c_18g, m3_14c_24g, m3_16c_24g,
+                                    m5_8c_16g, m5_10c_16g, m5_16c_36g}) {
+        CHECK(metal_kv_cold_interleave_policy(-1, true,  on_t));
+        CHECK(!metal_kv_cold_interleave_policy(-1, false, on_t));
+    }
+    for (const MetalHwTopo& off_t : {m3_18c_24g, m3_7c_24g, m3_10c_32g, m2_10c_24g,
+                                     m4_pro_20c_24g, m4_10c_32g, m4_over_24g, m4_7c_16g, m4_zero_ram,
+                                     m5_20c_48g, m5_max_64g, m6_12c_24g}) {
+        CHECK(!metal_kv_cold_interleave_policy(-1, true, off_t));
+    }
 
-    // Explicit =0 rollback overrides verified Apple9 tiers
+    // Explicit =0 rollback overrides streaming tiers
     CHECK(!metal_kv_cold_interleave_policy(0, true, m4_10c_16g));
     CHECK(!metal_kv_cold_interleave_policy(0, true, m3_10c_24g));
     CHECK(!metal_kv_cold_interleave_policy(0, true, m5_10c_16g));
 
-    // Explicit =1 overrides non-apple10-m5-16g Apple10, unmeasured Apple9, and autotune=0
+    // Explicit =1 overrides non-streaming tiers and autotune=0
     CHECK(metal_kv_cold_interleave_policy(1, false, m4_10c_16g));
     CHECK(metal_kv_cold_interleave_policy(1, false, m3_10c_24g));
-    CHECK(metal_kv_cold_interleave_policy(1, true,  m5_10c_16g));
-    CHECK(metal_kv_cold_interleave_policy(1, false, m3_10c_16g));
+    CHECK(metal_kv_cold_interleave_policy(1, true,  m5_max_64g));
+    CHECK(metal_kv_cold_interleave_policy(1, false, m3_10c_32g));
     CHECK(metal_kv_cold_interleave_policy(1, true,  m4_10c_32g));
 
     // Live env round-trip (save/restore caller env cleanly).
@@ -1091,13 +1097,13 @@ void test_tier_and_env_policy() {
 
     set_env_var(env_key, nullptr);
     CHECK(metal_kv_cold_interleave_policy(parse_optional_bool_str(std::getenv(env_key)), true, m4_10c_16g));
-    CHECK(!metal_kv_cold_interleave_policy(parse_optional_bool_str(std::getenv(env_key)), true, m5_10c_16g));
+    CHECK(!metal_kv_cold_interleave_policy(parse_optional_bool_str(std::getenv(env_key)), true, m5_max_64g));
 
     set_env_var(env_key, "0");
     CHECK(!metal_kv_cold_interleave_policy(parse_optional_bool_str(std::getenv(env_key)), true, m4_10c_16g));
 
     set_env_var(env_key, "1");
-    CHECK(metal_kv_cold_interleave_policy(parse_optional_bool_str(std::getenv(env_key)), false, m5_10c_16g));
+    CHECK(metal_kv_cold_interleave_policy(parse_optional_bool_str(std::getenv(env_key)), false, m5_max_64g));
 
     if (had_prev) set_env_var(env_key, saved.c_str());
     else set_env_var(env_key, nullptr);

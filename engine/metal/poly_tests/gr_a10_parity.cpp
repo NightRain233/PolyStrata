@@ -3065,7 +3065,7 @@ int test_down_inj_simt_k8_parity(g::Stream s, bool is_a10) {
         }
         if (p::metal_planar_q8_k8_env_allowed(false, false, false) ||
             p::metal_planar_q8_k8_env_allowed(true, true, false) ||
-            (p::metal_planar_q8_k8_env_allowed(true, false, false) != !p::metal_planar_q8_enabled())) {
+            !p::metal_planar_q8_k8_env_allowed(true, false, false)) {
             std::printf("FAIL 32B policy: metal_planar_q8_k8_env_allowed mismatch\n");
             ++bad;
         }

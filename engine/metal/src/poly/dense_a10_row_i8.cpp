@@ -264,7 +264,6 @@ bool metal_dense_a10_row_i8_many_fits(int type, const void* const* ws, int ni, c
         if (!ws[j] || (reinterpret_cast<uintptr_t>(ws[j]) & 15ULL) != 0ULL) return false;
         if (n_outs[j] < 16) return false;
         if (metal_planar_pack_query(ws[j]) != PlanarPackFormat::Q8_0_K8) return false;
-        if (metal_planar_q8_is_registered(ws[j])) return false;
         sum_no += uint64_t(n_outs[j]);
     }
     const uint64_t min_sum_no = (rows <= 64) ? 2048ULL : 512ULL;

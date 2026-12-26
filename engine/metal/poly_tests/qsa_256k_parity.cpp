@@ -136,9 +136,10 @@ int test_policy_and_zero_alloc(g::Stream s, bool is_a10) {
     p::q4_metal_qsa_score_simt_r_set_override(-1);
     p::set_qsa_decode_u16_for_test(-1);
 
-    auto make_topo = [](bool a10, int gen, int cores, uint64_t ram_gib) {
+    auto make_topo = [](bool a10, int gen, int cores, uint64_t ram_gib, bool a11 = false) {
         md::MetalHwTopo t{};
         t.is_apple10 = a10;
+        t.is_apple11 = a11;
         t.gpu_gen = gen;
         t.gpu_cores = cores;
         t.host_ram_bytes = ram_gib << 30;
@@ -148,32 +149,31 @@ int test_policy_and_zero_alloc(g::Stream s, bool is_a10) {
         make_topo(false, 16, 8, 16),
         make_topo(false, 16, 10, 16),
         make_topo(false, 16, 16, 24),
-        make_topo(false, 15, 8, 24),   // verified Apple9 M3 8c 24 GiB
-        make_topo(false, 15, 10, 24),  // verified Apple9 M3 10c 24 GiB
+        make_topo(false, 16, 20, 48),  // Apple9 M4 Pro (apple9-base)
+        make_topo(false, 15, 8, 24),   // Apple9 M3 8c 24 GiB
+        make_topo(false, 15, 10, 24),  // Apple9 M3 10c 24 GiB
+        make_topo(false, 15, 10, 16),  // Apple9 M3 16 GiB (apple9-stream-base)
+        make_topo(false, 15, 14, 18),  // Apple9 M3 Pro 14c (apple9-stream-base)
+        make_topo(false, 15, 40, 128), // Apple9 M3 Max (apple9-base)
     };
     const md::MetalHwTopo a9_unmeasured[] = {
-        make_topo(false, 15, 10, 16),  // M3 16 GiB (<= 18 GiB)
-        make_topo(false, 15, 10, 18),  // M3 18 GiB (<= 18 GiB boundary)
-        make_topo(false, 15, 14, 18),  // M3 Pro 14c 18 GiB (unmeasured)
-        make_topo(false, 15, 14, 24),  // M3 Pro 14c 24 GiB (> 10 cores)
-        make_topo(false, 15, 16, 24),  // M3 16c 24 GiB (> 10 cores)
-        make_topo(false, 15, 10, 32),  // M3 32 GiB (> 24 GiB)
-        make_topo(false, 15, 7, 24),   // M3 < 8 cores
-        make_topo(false, 14, 10, 24),  // M2 24 GiB (gen == 14)
-        make_topo(false, 16, 10, 32),  // M4 32G (> 24 GiB)
-        make_topo(false, 16, 20, 24),  // M4 20c (> 16 cores)
-        make_topo(false, 16, 7, 16),   // < 8 cores
-        make_topo(false, 16, 10, 0),   // unknown RAM
+        make_topo(false, 15, 7, 24),         // M3 < 8 cores
+        make_topo(false, 14, 10, 24),        // M2 24 GiB (gen == 14)
+        make_topo(false, 13, 32, 64),        // M1 Max (gen == 13)
+        make_topo(false, 16, 7, 16),         // M4 < 8 cores
+        make_topo(false, 16, 10, 16, true),  // is_apple11=true
     };
     const md::MetalHwTopo a10_tiers[] = {
-        make_topo(true, 17, 10, 16),   // unmeasured Apple10 Base (<16c, <64 GiB)
-        make_topo(true, 17, 20, 64),   // verified Apple10 Pro (apple10-64g+)
-        make_topo(true, 17, 40, 64),   // unmeasured Apple10 Max (40c)
-        make_topo(true, 17, 64, 256),  // verified Apple10 Ultra (apple10-ultra-96g+)
+        make_topo(true, 17, 10, 16),         // Apple10 Stream Base (apple10-stream-base)
+        make_topo(true, 17, 20, 48),         // Apple10 48 GiB (baseline)
+        make_topo(true, 17, 20, 64),         // Apple10 Pro (apple10-64g+)
+        make_topo(true, 17, 40, 64),         // Apple10 Max (apple10-base-64g+)
+        make_topo(true, 17, 64, 256),        // Apple10 Ultra (apple10-ultra-96g+)
+        make_topo(true, 18, 20, 64, true),   // Apple11 (baseline)
     };
 
-    // apple10_mode: 0 = OFF on all Apple10, 1 = ON on all Apple10 when m5_decode=1,
-    //               2 = ON only on verified Apple10 >= 64 GiB (is_apple10_verified_tier).
+    // apple10_mode: 0 = OFF on all Apple10, 1 = ON on Apple10 gen17 when m5_decode=1,
+    //               2 = ON on Layer 1/2 Apple10 tiers (metal_tier_defaults(t, true).qsa_topk_decode_par).
     auto check_a9_verified_policy = [&](const char* env_name, auto set_ov, auto fn, int apple10_mode) {
         const bool env_unset = (md::parse_optional_bool_env(env_name) < 0);
         const bool m5_unset = (md::parse_optional_bool_env("STRATA_METAL_M5_DECODE") < 0);
@@ -184,7 +184,7 @@ int test_policy_and_zero_alloc(g::Stream s, bool is_a10) {
             for (const auto& t : a9_verified_on) {
                 md::set_hw_topo_override_for_test(&t);
                 if (!fn()) {
-                    std::printf("FAIL policy %s: expected ON on verified Apple9 (gen=%d c=%d ram=%lluG)\n",
+                    std::printf("FAIL policy %s: expected ON on Apple9 base (gen=%d c=%d ram=%lluG)\n",
                                 env_name, t.gpu_gen, t.gpu_cores,
                                 static_cast<unsigned long long>(t.host_ram_bytes >> 30));
                     ++bad;
@@ -193,7 +193,7 @@ int test_policy_and_zero_alloc(g::Stream s, bool is_a10) {
             for (const auto& t : a9_unmeasured) {
                 md::set_hw_topo_override_for_test(&t);
                 if (fn()) {
-                    std::printf("FAIL policy %s: expected OFF on unmeasured Apple9 (gen=%d c=%d ram=%lluG)\n",
+                    std::printf("FAIL policy %s: expected OFF on excluded non-Apple9 (gen=%d c=%d ram=%lluG)\n",
                                 env_name, t.gpu_gen, t.gpu_cores,
                                 static_cast<unsigned long long>(t.host_ram_bytes >> 30));
                     ++bad;
@@ -201,17 +201,17 @@ int test_policy_and_zero_alloc(g::Stream s, bool is_a10) {
             }
             for (const auto& t : a10_tiers) {
                 md::set_hw_topo_override_for_test(&t);
-                const bool want_a10 = (apple10_mode == 1) ||
-                                      (apple10_mode == 2 && md::is_apple10_verified_tier(t));
+                const bool want_a10 = (apple10_mode == 1 && md::is_apple10_gen17(t)) ||
+                                      (apple10_mode == 2 && md::metal_tier_defaults(t, true).qsa_topk_decode_par);
                 if (fn() != want_a10) {
-                    std::printf("FAIL policy %s: expected %s on Apple10 (c=%d ram=%lluG)\n",
-                                env_name, want_a10 ? "ON" : "OFF", t.gpu_cores,
+                    std::printf("FAIL policy %s: expected %s on Apple10/11 (gen=%d c=%d ram=%lluG)\n",
+                                env_name, want_a10 ? "ON" : "OFF", t.gpu_gen, t.gpu_cores,
                                 static_cast<unsigned long long>(t.host_ram_bytes >> 30));
                     ++bad;
                 }
             }
             if (apple10_mode == 1) {
-                md::set_hw_topo_override_for_test(&a10_tiers[1]);
+                md::set_hw_topo_override_for_test(&a10_tiers[2]);
                 md::set_m5_decode_for_test(0);
                 if (fn()) {
                     std::printf("FAIL policy %s: expected OFF on Apple10 when m5_decode=0\n", env_name);

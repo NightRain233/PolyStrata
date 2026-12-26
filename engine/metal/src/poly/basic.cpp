@@ -154,13 +154,7 @@ static void gemv(const void* w, const float* x, float* y, int ni, int no, int gr
                              4ULL * size_t(ni) * size_t(rows) * size_t(no / group), 4ULL * size_t(no) * size_t(rows)};
     const uintptr_t w_mask = kind ? 7u : 15u;
     const bool aligned = (reinterpret_cast<uintptr_t>(w) & w_mask) == 0 && (reinterpret_cast<uintptr_t>(x) & 15u) == 0;
-    const bool is_a10 = metal_detail::hw_topo().is_apple10;
-    static const int m5_decode_env = [] {
-        const char* v = std::getenv("STRATA_METAL_M5_DECODE");
-        if (v && *v) return std::string_view(v) == "1" ? 1 : 0;
-        return -1;
-    }();
-    const bool m5_decode = m5_decode_env >= 0 ? (m5_decode_env != 0) : is_a10;
+    const bool m5_decode = metal_detail::metal_m5_decode_enabled();
     if (m5_decode && group == no && (ni & 3) == 0 && rows <= 8 && gpu::metal::optimize() &&
         ((ni >= 128 && no >= 512) || (ni >= 128 && ni < 512 && no >= 256))) {
         a.count = uint64_t(rows);
@@ -172,7 +166,7 @@ static void gemv(const void* w, const float* x, float* y, int ni, int no, int gr
         return;
     }
     if (group == no && (ni & 3) == 0 && ni >= 512 && rows <= 8 && aligned && gpu::metal::optimize() &&
-        (rows > 1 || no < 8 || is_a10)) {
+        (rows > 1 || no < 8 || m5_decode)) {
         a.count = uint64_t(rows);
         const char* kname = rows == 1 ? "poly_gemv_v4_1" :
                             (rows == 2 ? "poly_gemv_v4_r2" :

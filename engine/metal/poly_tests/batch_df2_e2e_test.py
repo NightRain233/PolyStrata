@@ -283,7 +283,11 @@ def read_until_ready(q, timeout=60):
 
 
 def is_verified_apple10_profile(stderr_txt: str) -> bool:
-    return ("profile=apple10-64g+" in stderr_txt) or ("profile=apple10-ultra-96g+" in stderr_txt)
+    return (
+        ("profile=apple10-64g+" in stderr_txt)
+        or ("profile=apple10-ultra-96g+" in stderr_txt)
+        or ("profile=apple10-base-64g+" in stderr_txt)
+    )
 
 
 def run_shared_prefix_batch(

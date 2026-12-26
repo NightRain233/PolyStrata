@@ -10,7 +10,6 @@
 #include "batch_budget.hpp"
 #include "batch_df2_buckets.hpp"
 #include "batch_df2_policy.hpp"
-#include "bco_chunk.hpp"
 #include "bco_cold_split.hpp"
 #include "bco_fold_last.hpp"
 #include "bell_obs.hpp"
@@ -277,21 +276,6 @@ bool env_flag_truthy(const char* name) {
     std::string v(raw);
     for (char& c : v) c = (char) std::tolower((unsigned char) c);
     return v == "1" || v == "true" || v == "yes" || v == "on";
-}
-
-bool bco_chunk_enabled() {
-    static const int env = []() noexcept {
-        const char* v = std::getenv("STRATA_POLY_BCO_CHUNK");
-        if (!v || !*v) return -1;
-        return (v[0] == '1' && v[1] == '\0') ? 1 : 0;
-    }();
-    if (env >= 0) return env != 0;
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
-    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
-    return strata::poly::cuda_detail::active_cuda_tier_defaults().bco_chunk;
-#else
-    return false;
-#endif
 }
 
 bool bco_no_split_mark_enabled() {
@@ -1012,8 +996,6 @@ struct Session {
     bool bco_fold_last_armed = false;              // opt-in STRATA_POLY_BCO_FOLD_LAST=1 armed for this generate()
     std::vector<float> lead_folded_logits;         // lead final-token FP32 logits from folded read()
     std::vector<std::vector<float>> co_folded_logits;   // per-co_read final-token FP32 logits from folded read()
-    int64_t co_piece_toks = 0;            // BCO follower tokens committed since the last between() call (STRATA_POLY_BCO_CHUNK=1)
-    int64_t co_done_toks = 0;             // total BCO follower tokens committed in this generate() call (STRATA_POLY_BCO_CHUNK=1)
     int64_t bco_split_at = 0;             // two-stage cold/partial-warm shared-prefix BCO split position (STRATA_POLY_BCO_COLD_PREFIX_SPLIT=1)
     bool trace_events = false;            // --trace-events / STRATA_TRACE_EVENTS=1: opt-in TTRACE control lines
     double slow_step_ms = 0.0;            // STRATA_TRACE_SLOW_STEP_MS: opt-in slow-step threshold in ms (0 = off)
@@ -1555,24 +1537,18 @@ struct Session {
                     bool commit_end = false,
                     const std::function<void(int64_t)>* on_bco_split = nullptr) {
         Result r;
-        co_piece_toks = 0;
-        co_done_toks = 0;
         bco_split_at = 0;
         bco_fold_last_armed = false;
         bco_logits_pool.recycle(lead_folded_logits);
         bco_logits_pool.recycle_all(co_folded_logits);
-        struct ResetCoToks {
-            int64_t& piece;
-            int64_t& done;
+        struct ResetBcoState {
             int64_t& split_at;
             bool& fold_armed;
-            ~ResetCoToks() {
-                piece = 0;
-                done = 0;
+            ~ResetBcoState() {
                 split_at = 0;
                 fold_armed = false;
             }
-        } reset_co_toks{co_piece_toks, co_done_toks, bco_split_at, bco_fold_last_armed};
+        } reset_bco_state{bco_split_at, bco_fold_last_armed};
         Conversations<Engine>::ScopedSuppressKvReclaim suppress_kv_reclaim(kept, ephemeral);
         const int64_t n = (int64_t) ids.size();
         Clock::time_point t0 = Clock::now(), shown = t0;   // bringing a parked conversation back is prompt time
@@ -1665,10 +1641,6 @@ struct Session {
             (bco_split_at > r.resume && bco_split_at < n && !pictures_any && on_bco_split && *on_bco_split);
         if (!bco_split_active) bco_split_at = 0;
         if (bco_split_active) kept.split_mark_at(bco_split_at);
-        const bool chunk_co_eligible = bco_chunk_enabled() && between != nullptr &&
-                                       !engine.batch_df2_active() && !engine.supports_batch_df2() &&
-                                       !engine.basinkv_paged();
-        bool chunk_co = chunk_co_eligible && !co_read.empty();
         const int64_t bco_fold_most =
             between ? (piece_max_tokens > 0 ? piece_max_tokens : (int64_t) piece_calls * engine.max_rows())
                     : INT64_MAX;
@@ -1681,7 +1653,7 @@ struct Session {
             bco_co_sum += cr.n;
         }
         bool bco_fold_this =
-            was_bco_fold_armed && bco_all_co_nonempty && !chunk_co && !bco_split_active && !stable &&
+            was_bco_fold_armed && bco_all_co_nonempty && !bco_split_active && !stable &&
             !decision && !prefill_only && !ephemeral && !pictures_any && max_new == 1 && n >= 2 &&
             r.resume >= 0 && r.resume < n &&
             (n - r.resume) <= std::min<int64_t>(engine.max_read(), bco_fold_most) &&
@@ -1768,94 +1740,12 @@ struct Session {
         bool fused_last_done = false;
         bool bco_split_fired = false;
         bool bco_folded_done = false;
-        std::vector<Engine::CoRead> co_rem;
-        if (chunk_co) {
-            co_rem = std::move(co_read);
-            co_read.clear();
-            co_done = false;
-        }
-        std::vector<Engine::CoRead> co_piece;
-        std::vector<size_t> co_idx;
-        const auto drain_co_only = [&](int64_t at) -> bool {
-            const std::function<bool(int, int)> co_turn = [&](int, int) {
-                return !stop.load() && g_sig_quit == 0;
-            };
-            const int32_t* const tok_ptr = (at < n) ? (ids.data() + at) : ids.data();
-            while (!co_rem.empty()) {
-                if (stop.load() || g_sig_quit != 0) {
-                    co_rem.clear();
-                    co_done = false;
-                    r.finish = "cancel";
-                    return false;
-                }
-                const int64_t iter_most =
-                    between ? (piece_max_tokens > 0 ? piece_max_tokens
-                                                    : (int64_t) piece_calls * engine.max_rows())
-                            : INT64_MAX;
-                const int64_t budget =
-                    (iter_most < INT64_MAX && iter_most > 0) ? iter_most : (int64_t) engine.max_read();
-                int64_t dummy_lead = 0;
-                co_piece.clear();
-                co_idx.clear();
-                strata::poly::plan_bco_piece(0, co_rem, budget, engine.max_read(), dummy_lead, co_piece, co_idx);
-                if (co_piece.empty()) {
-                    co_rem.clear();
-                    co_done = false;
-                    return true;
-                }
-                if (!engine.read(tok_ptr, 0, nullptr, 0, &co_turn, co_piece.data(), (int) co_piece.size())) {
-                    co_rem.clear();
-                    co_done = false;
-                    r.finish = "cancel";
-                    return false;
-                }
-                strata::poly::commit_bco_piece(co_rem, co_piece, co_idx);
-                for (const auto& cp : co_piece) {
-                    co_piece_toks += cp.n;
-                    co_done_toks += cp.n;
-                }
-                if (co_rem.empty()) co_done = true;
-                if (between) engine.sync_stream("prefill_piece");
-                if (ms_since(shown) >= 500.0) {
-                    on_progress(at, n, ms_since(t0), false);
-                    shown = Clock::now();
-                }
-                if (!ephemeral) maybe_shrink_host_ram(false);
-                if (engine.rebalance_memory(/*allow_grow=*/false, /*mid_gen=*/true)) {
-                    sync_policy_all_cached();
-                    if (on_cache_change && *on_cache_change) (*on_cache_change)();
-                }
-                if (stop.load() || g_sig_quit != 0) {
-                    co_rem.clear();
-                    r.finish = "cancel";
-                    return false;
-                }
-                if (between && !co_rem.empty() && !(*between)(at)) {
-                    co_rem.clear();
-                    co_done = false;
-                    r.gave_way = at;
-                    r.finish = "cancel";
-                    return false;
-                }
-            }
-            return true;
-        };
-        bool co_aborted = false;
-        if (chunk_co) {
-            if (r.resume == n && !co_rem.empty()) {
-                if (!drain_co_only(r.resume)) {
-                    co_aborted = true;
-                    co_done = false;
-                    r.finish = "cancel";
-                }
-            }
-        } else if (r.resume == n && !co_read.empty() && !stop.load()) {
+        if (r.resume == n && !co_read.empty() && !stop.load()) {
             co_done = engine.read(ids.data(), 0, nullptr, 0, nullptr, co_read.data(), (int) co_read.size());
             co_read.clear();
         }
-        for (int64_t i = r.resume; !co_aborted && i < n;) {
+        for (int64_t i = r.resume; i < n;) {
             if (stop.load() || g_sig_quit != 0) {
-                co_rem.clear();
                 r.finish = "cancel";
                 break;
             }
@@ -1880,12 +1770,6 @@ struct Session {
                         int64_t co_toks = lead_unread;
                         for (const auto& c : co_read) co_toks += c.n;
                         if (co_toks <= (int64_t) engine.max_rows()) kept.suppress_tail_mark();
-                    }
-                    if (chunk_co_eligible) {
-                        chunk_co = true;
-                        co_rem = std::move(co_read);
-                        co_read.clear();
-                        co_done = false;
                     }
                 }
             }
@@ -1913,14 +1797,7 @@ struct Session {
             // Make an uncached score perform the same two reads as prepare + resume.
             int64_t m = last ? 1 : stable && i < prefix_at ? std::min(room, prefix_at - i)
                              : text ? room : engine.whole(i, kept.until_checkpoint(i, room));
-            co_piece.clear();
-            co_idx.clear();
-            if (chunk_co && !stable && text && !last && !co_rem.empty() && most < INT64_MAX && most > 0) {
-                int64_t m_lead = 0;
-                strata::poly::plan_bco_piece(std::min<int64_t>(text_run, (int64_t) engine.max_read()), co_rem, most,
-                                             engine.max_read(), m_lead, co_piece, co_idx);
-                m = m_lead;
-            } else if (!chunk_co && text && !last && !co_read.empty()) {
+            if (text && !last && !co_read.empty()) {
                 int64_t co_sum = 0;
                 for (const auto& cr : co_read) co_sum += cr.n;
                 const int64_t max_lead = std::max<int64_t>(0, (int64_t) engine.max_read() - co_sum);
@@ -1933,7 +1810,6 @@ struct Session {
                 last,
                 bco_split_active,
                 stable,
-                chunk_co,
                 !co_read.empty() && engine.can_bco_read_with_logits(1 + (int) co_read.size()),
                 i,
                 m,
@@ -1965,75 +1841,38 @@ struct Session {
                     }
                     return true;
                 };
-                if (chunk_co) {
-                    if (!engine.read(ids.data() + i, (int) m, marks.data(), (int) marks.size(), &turn,
-                                     co_piece.empty() ? nullptr : co_piece.data(), (int) co_piece.size(),
-                                     piece_ends_prompt)) {
-                        if (!co_rem.empty()) {
-                            co_rem.clear();
-                            co_done = false;
-                        }
-                        kept.rewind();
-                        r.finish = "cancel";
-                        break;
-                    }
-                    if (!co_piece.empty()) {
-                        strata::poly::commit_bco_piece(co_rem, co_piece, co_idx);
-                        for (const auto& cp : co_piece) {
-                            co_piece_toks += cp.n;
-                            co_done_toks += cp.n;
-                        }
-                        if (co_rem.empty()) co_done = true;
-                    }
-                } else {
-                    // the prompts co_read holds go in the same pass as this request's first read (Strata's BCO)
-                    const bool with_co = !co_read.empty();
-                    const bool do_bco_fold = (fold_action == strata::poly::BcoFoldChunkAction::fold_execute);
-                    if (!engine.read(ids.data() + i, (int) m, marks.data(), (int) marks.size(), &turn,
-                                     with_co ? co_read.data() : nullptr, (int) co_read.size(),
-                                     piece_ends_prompt, do_bco_fold)) {
-                        co_read.clear();
-                        co_done = false;
-                        kept.rewind();
-                        r.finish = "cancel";
-                        break;
-                    }
-                    if (do_bco_fold) {
-                        const size_t nv = (size_t) engine.n_vocab();
-                        lead_folded_logits = bco_logits_pool.acquire_copy(engine.logits_of(0), nv);
-                        co_folded_logits.resize(co_read.size());
-                        for (size_t j = 0; j < co_read.size(); ++j) {
-                            co_folded_logits[j] = bco_logits_pool.acquire_copy(engine.logits_of(1 + (int) j), nv);
-                        }
-                        bco_folded_done = true;
-                        r.bco_folded_logits = true;
-                    }
-                    if (with_co) co_done = true;
+                // the prompts co_read holds go in the same pass as this request's first read (Strata's BCO)
+                const bool with_co = !co_read.empty();
+                const bool do_bco_fold = (fold_action == strata::poly::BcoFoldChunkAction::fold_execute);
+                if (!engine.read(ids.data() + i, (int) m, marks.data(), (int) marks.size(), &turn,
+                                 with_co ? co_read.data() : nullptr, (int) co_read.size(),
+                                 piece_ends_prompt, do_bco_fold)) {
                     co_read.clear();
+                    co_done = false;
+                    kept.rewind();
+                    r.finish = "cancel";
+                    break;
                 }
+                if (do_bco_fold) {
+                    const size_t nv = (size_t) engine.n_vocab();
+                    lead_folded_logits = bco_logits_pool.acquire_copy(engine.logits_of(0), nv);
+                    co_folded_logits.resize(co_read.size());
+                    for (size_t j = 0; j < co_read.size(); ++j) {
+                        co_folded_logits[j] = bco_logits_pool.acquire_copy(engine.logits_of(1 + (int) j), nv);
+                    }
+                    bco_folded_done = true;
+                    r.bco_folded_logits = true;
+                }
+                if (with_co) co_done = true;
+                co_read.clear();
                 if (piece_ends_prompt) fused_last_done = true;
             } else {
-                if (chunk_co) {
-                    if (last && !co_rem.empty()) {
-                        if (!drain_co_only(i)) {
-                            co_aborted = true;
-                            co_done = false;
-                            r.finish = "cancel";
-                            break;
-                        }
-                    } else if (!last && !co_rem.empty()) {
-                        // Defensive fallback: co_read requires pictures.at.empty() so !text should not occur.
-                        co_rem.clear();
-                        co_done = false;
-                    }
-                } else {
-                    // A request with nothing to read but its last token (the server's: one that wrote alone and goes on
-                    // in a slot, its prompt in the conversation) reads the BCO prompts on their own first.
-                    if (last && !co_read.empty()) {
-                        co_done =
-                            engine.read(ids.data() + i, 0, nullptr, 0, nullptr, co_read.data(), (int) co_read.size());
-                        co_read.clear();
-                    }
+                // A request with nothing to read but its last token (the server's: one that wrote alone and goes on
+                // in a slot, its prompt in the conversation) reads the BCO prompts on their own first.
+                if (last && !co_read.empty()) {
+                    co_done =
+                        engine.read(ids.data() + i, 0, nullptr, 0, nullptr, co_read.data(), (int) co_read.size());
+                    co_read.clear();
                 }
                 if (last && defer_first_token && co_done && !stop.load() && !pictures_any && !prefill_only &&
                     n > r.resume && max_new == 1) {
@@ -2052,7 +1891,7 @@ struct Session {
             // `(*between)(i)` so PP/TTRACE report true GPU piece latency, active decode bursts see
             // real prefill time (piece_ms) without absorbing queued prefill in their first step(),
             // and batched prefills don't enqueue back-to-back GPU pieces ahead of BYIELD.
-            const bool more_prefill = i < end_target || !co_rem.empty() || (bco_split_active && !bco_split_fired);
+            const bool more_prefill = i < end_target || (bco_split_active && !bco_split_fired);
             if (between && more_prefill) engine.sync_stream("prefill_piece");
             if (ms_since(shown) >= 500.0 || last || piece_ends_prompt || bco_folded_done ||
                 (prefill_commit_end && i == n)) {
@@ -2065,18 +1904,16 @@ struct Session {
                 if (on_cache_change && *on_cache_change) (*on_cache_change)();
             }
             if (stop.load() || g_sig_quit != 0) {
-                co_rem.clear();
                 r.finish = "cancel";
                 break;
             }
             if (between && more_prefill && !(*between)(i)) {
                 r.gave_way = i;
                 r.finish = "cancel";
-                co_rem.clear();
                 break;
             }
         }
-        const bool cancelled = co_aborted || std::strcmp(r.finish, "cancel") == 0;
+        const bool cancelled = std::strcmp(r.finish, "cancel") == 0;
         finish_read(/*allow_refill=*/!cancelled && !stop.load() && g_sig_quit == 0);
         if (fused_last_done && !cancelled && !stop.load() && g_sig_quit == 0) {
             kept.after_prompt(n, engine.logits(), (size_t) engine.n_vocab());
@@ -8273,8 +8110,8 @@ int serve(Session& ss) {
         if (piece_was_no_preempt && std::isfinite(piece_ms) && piece_ms > 0.0) {
             req_no_preempt_ms += piece_ms;
         }
-        const int64_t piece_toks = std::max<int64_t>(0, at - piece_start_at) + std::exchange(ss.co_piece_toks, 0);
-        const int64_t done_total = std::max<int64_t>(0, at - resume) + ss.co_done_toks;
+        const int64_t piece_toks = std::max<int64_t>(0, at - piece_start_at);
+        const int64_t done_total = std::max<int64_t>(0, at - resume);
         if (writing() && !piece_was_no_preempt) {
             ss.prefill_slice.observe_chunk(piece_toks, piece_ms, engine.max_rows(), cached);
         }
@@ -9367,9 +9204,6 @@ int serve(Session& ss) {
                                     : INT64_MAX;
                             const bool any_co_non_exact_res = std::any_of(
                                 co_set.begin(), co_set.end(), [&](const CoReq& c) { return c.ids != ids; });
-                            const bool chunk_co_active =
-                                bco_chunk_enabled() && !slots.empty() && !req_prefill_only &&
-                                !engine.batch_df2_active() && !engine.supports_batch_df2() && !engine.basinkv_paged();
                             strata::poly::BcoFoldLastPrereqs fold_p{};
                             fold_p.env_enabled = bco_fold_last_enabled();
                             fold_p.decision_empty = decision.ids.empty();
@@ -9381,7 +9215,6 @@ int serve(Session& ss) {
                             fold_p.any_co_non_exact = any_co_non_exact_res;
                             fold_p.engine_co_reads = engine.co_reads();
                             fold_p.basinkv_paged = engine.basinkv_paged();
-                            fold_p.chunk_co = chunk_co_active;
                             fold_p.stable = decision.stable;
                             fold_p.bco_split_active = is_split_stage;
                             fold_p.max_new = max_new;

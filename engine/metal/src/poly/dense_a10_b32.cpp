@@ -188,7 +188,6 @@ bool metal_dense_a10_b32_many_fits(int type, const void* const* ws, int ni, cons
         if (!ws[j] || (reinterpret_cast<uintptr_t>(ws[j]) & 15ULL) != 0ULL) return false;
         if (n_outs[j] < 32) return false;
         if (metal_planar_pack_query(ws[j]) != PlanarPackFormat::Q8_0_K8) return false;
-        if (metal_planar_q8_is_registered(ws[j])) return false;
     }
     return true;
 }

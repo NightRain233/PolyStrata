@@ -443,7 +443,6 @@ int test_registry_and_guards() {
     };
 
     check_cond(!p::metal_planar_pack_registry_active(), "initially inactive");
-    check_cond(!p::metal_planar_q8_registry_active(), "legacy initially inactive");
 
     const void* p0 = reinterpret_cast<const void*>(uintptr_t(0x10000000ULL));
     const void* p1 = reinterpret_cast<const void*>(uintptr_t(0x10010000ULL));
@@ -474,10 +473,8 @@ int test_registry_and_guards() {
                 else unsetenv(name);
             }
         };
-        EnvGuard g_q8("STRATA_METAL_PLANAR_Q8");
         EnvGuard g_mpp("STRATA_METAL_MPP_VERIFY");
 
-        unsetenv("STRATA_METAL_PLANAR_Q8");
         unsetenv("STRATA_METAL_MPP_VERIFY");
 
         // STRATA_METAL_PLANAR_Q6K parsing & gating checks
@@ -520,10 +517,6 @@ int test_registry_and_guards() {
                        p::kPlanarQ6KHead, "q6k clears moe when moe_mpp_a10_ok=false");
             check_cond(p::metal_planar_q6k_allowed(true, true, false, false, true, true, true, true, false) ==
                        p::kPlanarQ6KHead, "q6k clears moe when has_sme_runner=true");
-            setenv("STRATA_METAL_PLANAR_Q8", "1", 1);
-            check_cond(p::metal_planar_q6k_allowed(true, true, false, false, true, true, true, false, false) ==
-                       p::kPlanarQ6KOff, "q6k blocked with STRATA_METAL_PLANAR_Q8=1");
-            unsetenv("STRATA_METAL_PLANAR_Q8");
             setenv("STRATA_METAL_MPP_VERIFY", "1", 1);
             check_cond(p::metal_planar_q6k_allowed(true, true, false, false, true, true, true, false, false) ==
                        p::kPlanarQ6KOff, "q6k blocked with STRATA_METAL_MPP_VERIFY=1");
@@ -546,10 +539,6 @@ int test_registry_and_guards() {
                        p::kPlanarQ6KOff, "q6k=head blocked on apple9+ when has_dense_requant=true");
             check_cond(p::metal_planar_q6k_allowed(true, true, false, true, true, true, true, false, false) ==
                        p::kPlanarQ6KOff, "q6k=head blocked on apple9+ when is_split=true");
-            setenv("STRATA_METAL_PLANAR_Q8", "1", 1);
-            check_cond(p::metal_planar_q6k_allowed(true, true, false, false, true, true, true, false, false) ==
-                       p::kPlanarQ6KOff, "q6k=head blocked on apple9+ with STRATA_METAL_PLANAR_Q8=1");
-            unsetenv("STRATA_METAL_PLANAR_Q8");
             setenv("STRATA_METAL_MPP_VERIFY", "1", 1);
             check_cond(p::metal_planar_q6k_allowed(true, true, false, false, true, true, true, false, false) ==
                        p::kPlanarQ6KOff, "q6k=head blocked on apple9+ with STRATA_METAL_MPP_VERIFY=1");
@@ -587,27 +576,17 @@ int test_registry_and_guards() {
         check_cond(!p::metal_planar_pack_registry_active(), "strided range unregistered cleanly");
     }
 
-    // Register Q8_0_K8, Q6_K_N8 & Q8_0_Legacy
+    // Register Q8_0_K8 & Q6_K_N8
     p::metal_planar_pack_register(p0, 4096, p::PlanarPackFormat::Q8_0_K8, 256, 16);
     p::metal_planar_pack_register(p1, 8192, p::PlanarPackFormat::Q6_K_N8, 512, 16);
-    p::metal_planar_pack_register(p2, 4096, p::PlanarPackFormat::Q8_0_Legacy, 256, 16);
+    p::metal_planar_pack_register(p2, 4096, p::PlanarPackFormat::Q8_0_K8, 256, 16);
 
     check_cond(p::metal_planar_pack_registry_active(), "pack registry active");
-    check_cond(p::metal_planar_q8_registry_active(), "legacy registry active when legacy present");
     check_cond(p::metal_planar_pack_query(p0) == p::PlanarPackFormat::Q8_0_K8, "query p0 == Q8_0_K8");
     check_cond(p::metal_planar_pack_query(reinterpret_cast<const void*>(uintptr_t(p0) + 128)) ==
                p::PlanarPackFormat::Q8_0_K8, "query interior p0+128 == Q8_0_K8");
     check_cond(p::metal_planar_pack_query(p1) == p::PlanarPackFormat::Q6_K_N8, "query p1 == Q6_K_N8");
-    check_cond(p::metal_planar_pack_query(p2) == p::PlanarPackFormat::Q8_0_Legacy, "query p2 == Q8_0_Legacy");
-    check_cond(!p::metal_planar_q8_is_registered(p0), "legacy is_registered false for Q8_0_K8");
-    check_cond(!p::metal_planar_q8_is_registered(p1), "legacy is_registered false for Q6_K_N8");
-    check_cond(p::metal_planar_q8_is_registered(p2), "legacy is_registered true for Q8_0_Legacy");
-
-    // Legacy metal_planar_q8_unregister must NOT delete Q8_0_K8 or Q6_K_N8 entries!
-    p::metal_planar_q8_unregister(p0);
-    p::metal_planar_q8_unregister(p1);
-    check_cond(p::metal_planar_pack_query(p0) == p::PlanarPackFormat::Q8_0_K8, "q8_unregister preserves Q8_0_K8");
-    check_cond(p::metal_planar_pack_query(p1) == p::PlanarPackFormat::Q6_K_N8, "q8_unregister preserves Q6_K_N8");
+    check_cond(p::metal_planar_pack_query(p2) == p::PlanarPackFormat::Q8_0_K8, "query p2 == Q8_0_K8");
 
     // Idempotent re-register must succeed
     bool threw = false;
@@ -637,26 +616,18 @@ int test_registry_and_guards() {
     }
     check_cond(threw, "overlapping range register must throw");
 
-    // Legacy metal_planar_q8_register overflow & next-entry overlap guards
+    // Overflow & next-entry overlap guards
     const void* hi_ptr = reinterpret_cast<const void*>(std::numeric_limits<uintptr_t>::max() - 15ULL);
     threw = false;
     try {
-        p::metal_planar_q8_register(hi_ptr, 64, 256, 16);
+        p::metal_planar_pack_register(hi_ptr, 64, p::PlanarPackFormat::Q8_0_K8, 256, 16);
     } catch (const std::invalid_argument&) {
         threw = true;
     }
-    check_cond(threw, "q8_register rejects address overflow");
+    check_cond(threw, "pack_register rejects address overflow");
 
     const void* p3 = reinterpret_cast<const void*>(uintptr_t(0x20002000ULL));
     p::metal_planar_pack_register(p3, 4096, p::PlanarPackFormat::Q6_K_N8, 256, 16);
-    threw = false;
-    try {
-        // Updating legacy p2 (0x20000000) to size 0x3000 overlaps p3 (0x20002000) -> must throw!
-        p::metal_planar_q8_register(p2, 0x3000, 256, 32);
-    } catch (const std::invalid_argument&) {
-        threw = true;
-    }
-    check_cond(threw, "q8_register update overlapping next entry must throw");
 
     // Unregister range overflow guard
     threw = false;
@@ -671,13 +642,12 @@ int test_registry_and_guards() {
     p::metal_planar_pack_unregister_range(p0, 0x20000);
     check_cond(p::metal_planar_pack_query(p0) == p::PlanarPackFormat::None, "p0 unregistered");
     check_cond(p::metal_planar_pack_query(p1) == p::PlanarPackFormat::None, "p1 unregistered");
-    check_cond(p::metal_planar_pack_query(p2) == p::PlanarPackFormat::Q8_0_Legacy, "p2 preserved");
+    check_cond(p::metal_planar_pack_query(p2) == p::PlanarPackFormat::Q8_0_K8, "p2 preserved");
     check_cond(p::metal_planar_pack_query(p3) == p::PlanarPackFormat::Q6_K_N8, "p3 preserved");
 
-    // Unregister p2 and p3 -> both active flags become false
+    // Unregister p2 and p3 -> active flag becomes false
     p::metal_planar_pack_unregister_range(p2, 0x10000);
     check_cond(!p::metal_planar_pack_registry_active(), "pack registry inactive after full unregister");
-    check_cond(!p::metal_planar_q8_registry_active(), "legacy registry inactive after full unregister");
 
     // Host alignment validation in all 6 planar consumer APIs (unaligned ptr + 2 must throw invalid_argument)
     {

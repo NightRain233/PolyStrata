@@ -79,6 +79,8 @@ public:
     int step_multi_max_rows() const override;
     void draft_batch_slots(const int* seqs, const int32_t* anchors, int n, int max_drafts,
                            int32_t* out_toks, float* out_probs) override;
+    static bool metal_gpu_ple_enabled() noexcept;
+    static bool metal_df2_fuse_next_enabled() noexcept;
 #elif !defined(STRATA_GPU_SYCL)
     static bool cuda_idx_pool_fp16_enabled() noexcept;
     static void cuda_idx_pool_fp16_override(int mode) noexcept;
@@ -420,7 +422,6 @@ protected:
 #endif
     }
 #if defined(STRATA_GPU_METAL)
-    bool allow_planar_q8_tensor(const std::string& name) const override;
     void maybe_repack_planar_q8_k8() override;
     bool moe_parallel_wave(Layer& L, int il, int n) override;
 #endif
@@ -897,10 +898,8 @@ private:
 #if defined(STRATA_GPU_METAL)
     static bool metal_idx_pool_fp16_enabled() noexcept;
     static bool metal_kv_cold_interleave_enabled() noexcept;
-    static bool metal_gpu_ple_enabled() noexcept;
     static bool metal_mtp_chain_enabled() noexcept;
     static int metal_mtp_chain_k() noexcept;
-    static bool metal_df2_fuse_next_enabled() noexcept;
     static int metal_kv_cold_io_threads() noexcept;
     static bool metal_qsa_hk_qkv_overlap_enabled() noexcept;
     void drop_qwen4_metal_graphs();
@@ -1125,10 +1124,9 @@ private:
     void hk_clear_all();                                       ///< empties every layer's cache
 #if defined(STRATA_GPU_METAL)
     // Unlinked sparse temp file backing cold KV rows on Metal (0 anonymous RSS, 0 GPU residency; clean UBC page cache
-    // with F_RDAHEAD=0 by default, or opt-in F_NOCACHE=1 via STRATA_METAL_KV_COLD_NOCACHE=1; compact row-interleaved
-    // [K_row, V_row] layout + 16 KiB VM-page gap coalescing controlled by STRATA_METAL_KV_COLD_INTERLEAVE).
+    // with F_RDAHEAD=0; compact row-interleaved [K_row, V_row] layout + 16 KiB VM-page gap coalescing controlled by
+    // STRATA_METAL_KV_COLD_INTERLEAVE).
     int kv_cold_fd_ = -1;
-    bool kv_cold_nocache_ = false;
     mutable bool kv_cold_dirty_fsync_ = false;
     int n_kv_cold_layers_ = 0;
     KvColdLayout kv_cold_layout_;
