@@ -98,6 +98,58 @@ void cpu_pack_patches_qwen(const PreparedImage& prep, int P, std::vector<float>&
     }
 }
 
+void test_cuda_fast_tier_whitelist() {
+    constexpr uint64_t kGiB = uint64_t(1) << 30;
+    constexpr uint64_t kMiB = uint64_t(1) << 20;
+    const uint64_t vram_8g = 8151ULL * kMiB;
+    const uint64_t ram_32g = 32ULL * kGiB;
+
+    // Exact tier match: Windows 11 single discrete sm_120 8 GiB WDDM with >= 28 GiB host RAM -> default ON.
+    CHECK(vit_gpu_cuda_fast_enabled(true, true, true, 12, 0, vram_8g, ram_32g, nullptr, nullptr));
+    CHECK(vit_gpu_cuda_fast_enabled(true, true, true, 12, 0, vram_8g, ram_32g, "", ""));
+    CHECK(vit_gpu_cuda_fast_enabled(true, true, true, 12, 0, vram_8g, ram_32g, "   ", "1"));
+    CHECK(vit_gpu_cuda_fast_enabled(true, true, true, 12, 0, vram_8g, ram_32g, nullptr, "auto"));
+
+    // Inclusive VRAM (7..10 GiB) and host RAM (>= 28 GiB) bounds.
+    CHECK(vit_gpu_cuda_fast_enabled(true, true, true, 12, 0, 7ULL * kGiB, 28ULL * kGiB, nullptr, nullptr));
+    CHECK(vit_gpu_cuda_fast_enabled(true, true, true, 12, 0, 10ULL * kGiB, ram_32g, nullptr, nullptr));
+    CHECK(!vit_gpu_cuda_fast_enabled(true, true, true, 12, 0, 7ULL * kGiB - 1, ram_32g, nullptr, nullptr));
+    CHECK(!vit_gpu_cuda_fast_enabled(true, true, true, 12, 0, 6ULL * kGiB, ram_32g, nullptr, nullptr));
+    CHECK(!vit_gpu_cuda_fast_enabled(true, true, true, 12, 0, 10ULL * kGiB + 1, ram_32g, nullptr, nullptr));
+    CHECK(!vit_gpu_cuda_fast_enabled(true, true, true, 12, 0, 12ULL * kGiB, ram_32g, nullptr, nullptr));
+    CHECK(!vit_gpu_cuda_fast_enabled(true, true, true, 12, 0, 16ULL * kGiB, ram_32g, nullptr, nullptr));
+    CHECK(!vit_gpu_cuda_fast_enabled(true, true, true, 12, 0, 24ULL * kGiB, ram_32g, nullptr, nullptr));
+    CHECK(!vit_gpu_cuda_fast_enabled(true, true, true, 12, 0, vram_8g, 28ULL * kGiB - 1, nullptr, nullptr));
+    CHECK(!vit_gpu_cuda_fast_enabled(true, true, true, 12, 0, vram_8g, 16ULL * kGiB, nullptr, nullptr));
+    CHECK(!vit_gpu_cuda_fast_enabled(true, true, true, 12, 0, vram_8g, 0ULL, nullptr, nullptr));
+
+    // Multi-GPU / integrated, TCC, non-Windows (Linux), and non-sm_120 architectures stay default OFF.
+    CHECK(!vit_gpu_cuda_fast_enabled(true, true, false, 12, 0, vram_8g, ram_32g, nullptr, nullptr));
+    CHECK(!vit_gpu_cuda_fast_enabled(true, false, true, 12, 0, vram_8g, ram_32g, nullptr, nullptr));
+    CHECK(!vit_gpu_cuda_fast_enabled(false, false, true, 12, 0, vram_8g, ram_32g, nullptr, nullptr));
+    CHECK(!vit_gpu_cuda_fast_enabled(false, true, true, 12, 0, vram_8g, ram_32g, nullptr, nullptr));
+    CHECK(!vit_gpu_cuda_fast_enabled(false, false, true, 12, 0, 96ULL * kGiB, 128ULL * kGiB, nullptr, nullptr));
+    CHECK(!vit_gpu_cuda_fast_enabled(true, true, true, 8, 9, vram_8g, ram_32g, nullptr, nullptr));
+    CHECK(!vit_gpu_cuda_fast_enabled(true, true, true, 8, 6, vram_8g, ram_32g, nullptr, nullptr));
+    CHECK(!vit_gpu_cuda_fast_enabled(true, true, true, 12, 1, vram_8g, ram_32g, nullptr, nullptr));
+
+    // Global STRATA_CUDA_AUTOTUNE rollback turns tier default OFF.
+    for (const char* off : {"0", "off", "OFF", "false", "False", "no", "NO", " off "}) {
+        CHECK(!vit_gpu_cuda_fast_enabled(true, true, true, 12, 0, vram_8g, ram_32g, nullptr, off));
+    }
+
+    // Explicit STRATA_VIT_CUDA_FAST always wins over tier default, multi-GPU/integrated, and STRATA_CUDA_AUTOTUNE=0.
+    for (const char* off : {"0", "off", "false", "no"}) {
+        CHECK(!vit_gpu_cuda_fast_enabled(true, true, true, 12, 0, vram_8g, ram_32g, off, nullptr));
+    }
+    for (const char* on : {"1", "on", "true", "yes", "TRUE", "2"}) {
+        CHECK(vit_gpu_cuda_fast_enabled(false, false, true, 8, 9, 24ULL * kGiB, 64ULL * kGiB, on, nullptr));
+        CHECK(vit_gpu_cuda_fast_enabled(true, true, false, 12, 0, vram_8g, ram_32g, on, nullptr));
+        CHECK(vit_gpu_cuda_fast_enabled(true, true, true, 12, 0, vram_8g, ram_32g, on, "0"));
+    }
+    std::printf("cuda_fast tier whitelist: ok\n");
+}
+
 void test_bicubic_weights_invariants() {
     const std::pair<int, int> cases[] = {
         {1, 1}, {16, 16}, {333, 336}, {64, 128}, {1280, 720}, {1920, 1024}, {3840, 1280}, {90, 1000}, {1000, 90},
@@ -395,6 +447,7 @@ void test_mmproj_end_to_end(const std::string& mmproj_path) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    test_cuda_fast_tier_whitelist();
     test_bicubic_weights_invariants();
     std::string why;
     if (!VitGpu::available(why)) {

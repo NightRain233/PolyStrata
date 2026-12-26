@@ -71,10 +71,10 @@ public:
     bool encode(const PreparedImage& img, std::vector<float>& rows, int& nx, int& ny, std::string& err);
 
 #ifdef STRATA_VIT_CUDA
-    // True when STRATA_VIT_CUDA_FAST=1 is active on a supported Qwen3/4 tower and RGB8 can be prepared on the GPU.
+    // True when the CUDA vision fast path (STRATA_VIT_CUDA_FAST) is active on a supported Qwen3/4 tower and RGB8 can be prepared on the GPU.
     bool supports_fast_u8() const;
 
-    // Fused GPU bicubic resize + pad + normalise + 2x2-merge patchify + encode (opt-in STRATA_VIT_CUDA_FAST=1).
+    // Fused GPU bicubic resize + pad + normalise + 2x2-merge patchify + encode (CUDA vision fast path).
     bool encode_u8(const ImageU8& src, int min_tokens, int max_tokens, std::vector<float>& rows, int& nx, int& ny, std::string& err);
 #endif
 
@@ -86,6 +86,12 @@ private:
 };
 
 #ifdef STRATA_VIT_CUDA
+// Pure tier-whitelist resolver for STRATA_VIT_CUDA_FAST (default ON strictly on verified Windows 8 GiB sm_120 WDDM).
+bool vit_gpu_cuda_fast_enabled(bool is_windows, bool is_wddm, bool is_single_discrete_gpu,
+                               int major, int minor, uint64_t total_vram_bytes,
+                               uint64_t host_ram_bytes, const char* fast_env,
+                               const char* autotune_env);
+
 // Standalone unit-test entry points for CUDA vision fast-path kernels (test_vit_cuda_fast.cu).
 bool vit_cuda_test_prep_patches(const ImageU8& src, const VitGeometry& g, int min_tokens, int max_tokens, std::vector<float>& patches_out, int& pw, int& ph,
                                 std::string& err);
