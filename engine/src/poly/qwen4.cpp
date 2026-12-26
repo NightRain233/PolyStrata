@@ -4742,6 +4742,11 @@ void Qwen4::assign_scratch() {
                          "strata-poly: Qwen4 host-KV prefill batch: up to %d rows/sync (STRATA_QWEN4_HK_PREFILL_ROWS=0 to disable)\n",
                          hk_rows_alloc);
         }
+        if (q4_metal_hk_claim_tx_enabled()) {
+            std::fprintf(stderr,
+                         "strata-poly: Qwen4 host-KV claim_tx: transactional lossless v2 + AIMD active "
+                         "(STRATA_METAL_HK_CLAIM_TX=0 to disable)\n");
+        }
 #endif
         if ((kv_staged_ ? kv_stage_resident_ - 4 * (hk_cache() + opt_.kv_block_bypass) : kv_ring()) < 2 * kHkSlack || !hk_rows_ok())
             throw std::runtime_error("--kv-block-cache needs a ring of at least 128 rows and K/V rows of a multiple of 16 bytes");
@@ -10380,6 +10385,8 @@ void Qwen4::attn_stream_qsa(Block& B, CacheSlot& CS, int slot_idx, int64_t pos, 
     bool try_metal_gated = (qg_sub != nullptr && q8_sub != nullptr && q4_metal_qsa_merge_gate_q8_enabled());
     bool all_metal_gated = try_metal_gated;
     bool mid_fallback_gate = false;
+    const bool use_hk_aimd = q4_metal_hk_claim_tx_enabled();
+    Qwen4HkAimdState hk_aimd = Qwen4HkAimdState::init(in_read_, hk_prefill_rows_, std::min(n, q_chunk), kHkRows);
 #endif
 
     for (int off = 0; off < n; off += q_chunk) {
@@ -10442,10 +10449,11 @@ void Qwen4::attn_stream_qsa(Block& B, CacheSlot& CS, int slot_idx, int64_t pos, 
             if (!hk_ready_cur()) hk_clear_all();   // seq_alloc() memory is not zeroed
             // Adjacent QSA rows share ~90-98% of their selected blocks, so start optimistically at up to kHkRows (32)
             // rows per call (or up to hk_prefill_rows_ during prefill when STRATA_QWEN4_HK_PREFILL_ROWS is set)
-            // and halve cleanly on rare overflow.
+            // and halve cleanly on rare overflow (with AIMD recovery when STRATA_METAL_HK_CLAIM_TX=1).
             int cur_step = resolve_qwen4_hk_step_rows(in_read_, hk_prefill_rows_, m, kHkRows);
             for (int sub = 0; sub < m;) {
-                int sm = std::min(cur_step, m - sub);
+                const int sm = use_hk_aimd ? std::max(1, std::min(hk_aimd.cur_step, m - sub))
+                                           : std::min(cur_step, m - sub);
                 const int32_t* ids_s = qsa_sel_ids_ + (size_t) sub * (size_t) qsa_sel_cap_;
                 const int32_t* cnt_s = qsa_sel_count_ + sub;
                 const float* q_s = q + (size_t) (off + sub) * hq;
@@ -10454,11 +10462,19 @@ void Qwen4::attn_stream_qsa(Block& B, CacheSlot& CS, int slot_idx, int64_t pos, 
                 void* q8_p = try_metal_gated ? (static_cast<uint8_t*>(q8_sub) + (size_t) (off + sub) * (hq >> 5) * 36) : nullptr;
                 bool g_ok = false;
                 bool overflow = false;
+                int used_bypass = 0;
                 const bool done = hk_attend(CS, q_s, out_s, sm, pos, n, nullptr, ids_s, cnt_s, qg_p, q8_p, &g_ok,
-                                            sm > 1 ? &overflow : nullptr);
+                                            sm > 1 ? &overflow : nullptr, nullptr, use_hk_aimd ? &used_bypass : nullptr);
                 if (!done && overflow) {
-                    cur_step = std::max(1, sm / 2);
+                    if (use_hk_aimd) {
+                        hk_aimd.on_overflow(sm);
+                    } else {
+                        cur_step = std::max(1, sm / 2);
+                    }
                     continue;
+                }
+                if (use_hk_aimd) {
+                    hk_aimd.on_success(sm, used_bypass, opt_.kv_block_bypass);
                 }
                 if (try_metal_gated && !g_ok) {
                     try_metal_gated = false;
@@ -17830,14 +17846,15 @@ void Qwen4::kv_cold_zero_rows(const CacheSlot& S, int64_t from, int64_t to) cons
 bool Qwen4::hk_attend(CacheSlot& CS, const float* q, float* out, int m, int64_t pos, int n, const long long* at,
                       const int32_t* sel_ids, const int32_t* sel_count,
                       const float* qg_sub, void* q8_sub, bool* gated_done, bool* overflow_out,
-                      const std::function<void(bool do_submit)>* after_claim) {
+                      const std::function<void(bool do_submit)>* after_claim, int* used_bypass_out) {
     if (gated_done) *gated_done = false;
     if (overflow_out) *overflow_out = false;
+    if (used_bypass_out) *used_bypass_out = 0;
     const int32_t* ids_in = sel_ids ? sel_ids : qsa_sel_ids_;
     const int32_t* cnt_in = sel_count ? sel_count : qsa_sel_count_;
 #if defined(STRATA_GPU_SYCL)
     (void) CS, (void) q, (void) out, (void) m, (void) pos, (void) n, (void) at;
-    (void) ids_in, (void) cnt_in, (void) qg_sub, (void) q8_sub, (void) after_claim;
+    (void) ids_in, (void) cnt_in, (void) qg_sub, (void) q8_sub, (void) after_claim, (void) used_bypass_out;
     return true;
 #elif defined(STRATA_GPU_METAL)
     const int ring = kv_ring();
@@ -17845,7 +17862,7 @@ bool Qwen4::hk_attend(CacheSlot& CS, const float* q, float* out, int m, int64_t 
     bool ovf = false;
     const int n_miss = q4_hk_probe_claim(ids_in, qsa_sel_cap_, cnt_in, m, hk_ids_, ring_lo, at, n,
                                          kHkSlack, ring, hk_cache(), opt_.kv_block_bypass, CS.hk_ent, hk_scratch_,
-                                         st_, overflow_out ? &ovf : nullptr);
+                                         st_, overflow_out ? &ovf : nullptr, used_bypass_out);
     if (ovf) {
         *overflow_out = true;
         return false;
@@ -18059,7 +18076,7 @@ bool Qwen4::hk_attend(CacheSlot& CS, const float* q, float* out, int m, int64_t 
                       head_dim_, n_head_, n_kv_, m, attn_scale_, 0, st_, nullptr, merge_keys);
     return true;
 #else
-    (void) qg_sub, (void) q8_sub, (void) after_claim;
+    (void) qg_sub, (void) q8_sub, (void) after_claim, (void) used_bypass_out;
     // The selected cells become rows of the VRAM arrays: the ring's, or a block cache slot's (a miss is copied from the pinned
     // rows first), and the attend kernels run on them as they do on a full cache: the same bits.
     const int ring = kv_ring();

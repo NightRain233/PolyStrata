@@ -27742,6 +27742,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_HK_CLAIM_TX",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/qwen4.cpp",
+     "line": 8471,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in transactional lossless host-KV block-cache claim (deferred ent[] commit via q4_hk_claim_only_v2_kernel + UMA host commit / q4_hk_commit_kernel fallback with zero ent[] wipe on overflow) and AIMD prefill row stepping for Metal --kv-block-cache. Default OFF (unset/0 keeps baseline path byte-identical); =1 enables.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_HK_CLAIM_V2",
    "backends": [
     "metal"
@@ -27749,7 +27777,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/qwen4.cpp",
-     "line": 8458,
+     "line": 8460,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
@@ -27782,7 +27810,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/qwen4.cpp",
-     "line": 8469,
+     "line": 8486,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
@@ -64266,6 +64294,34 @@
    "status": "opt-in",
    "owner": "poly",
    "note": "PATH: Qwen4 (qwen4exp) loads a raw little-endian int32 curated draft vocabulary (such as terminal/data/draft_vocab.bin, 106,299 EN+CJK tokens covering all Han tokens in 99K-151K+ and control tokens >=248000) and remaps MTP/DFlash2 draft predictions back to full token IDs while leaving target output.weight untouched (same as --draft-vocab-file; works on CUDA/HIP for MTP+DFlash2 and Metal for DFlash2; mutually exclusive with --draft-vocab, STRATA_POLY_DF2_VOCAB, STRATA_QWEN4_DRAFT_HEAD2=1, and --batch-mtp). Off by default (engine/src/poly/qwen4.cpp, draft_head_q4.hpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_QWEN4_HK_BYPASS",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 12582,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly/metal",
+   "note": "Opt-in Metal Qwen4 --kv-block-cache bypass slot count per layer (0/off/false=default OFF at 512; 1/on/auto/true=1024; 512..4096=explicit count, values 2..511 clamp to 512 and >4096 clamp to 4096). Non-Metal backends remain untouched (engine/src/poly/main.cpp, qwen4_hk_prefill.hpp).",
    "retire_after": "",
    "retired_in": ""
   },

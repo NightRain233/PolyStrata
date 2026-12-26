@@ -31,6 +31,7 @@
 #include "conv_disk_writer.hpp"
 #include "prefill_slice.hpp"
 #include "poly_memory_defaults.hpp"
+#include "qwen4_hk_prefill.hpp"
 #include "shared_prefix_writer.hpp"
 #include "ttrace.hpp"
 #include "vision_pictures.hpp"
@@ -12575,6 +12576,10 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata-poly: --kv-block-cache needs --kv fp16, q8_0, q4_0, k8v4 or nvfp4 (the other KV formats are not supported)\n");
                 return 2;
             }
+#endif
+#if defined(STRATA_GPU_METAL)
+            o.kv_block_bypass = strata::poly::parse_qwen4_hk_bypass_env(
+                std::getenv("STRATA_QWEN4_HK_BYPASS"), o.kv_block_bypass);
 #endif
             if (o.batch > 0) {
                 // Multi-sequence host-KV runs permanently in ring + shared block cache mode (no staged demote/promote);
