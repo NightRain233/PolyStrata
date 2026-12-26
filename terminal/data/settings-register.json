@@ -23168,7 +23168,7 @@
    "last_date": "2026-12-24",
    "status": "rollback",
    "owner": "poly/metal",
-   "note": "1: enables separating the token-row buf_rows_ check from the routed expert-job card_rows() check in Metal Engine::bell_on(n) so shrunk decode scratch does not drop multi-row decode steps off the Metal doorbell (engine/src/poly/engine.cpp). Default ON on verified Apple9 tiers (apple9-m4-16g and apple9-m3-24g) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers (including apple10-64g+) and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "1: enables separating the token-row buf_rows_ check from the routed expert-job card_rows() check in Metal Engine::bell_on(n) so shrunk decode scratch does not drop multi-row decode steps off the Metal doorbell (engine/src/poly/engine.cpp). Default ON on verified Apple9 M4 <= 24 GiB (apple9-m4-16g) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers (including apple9-m3-24g and apple10-64g+) and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },

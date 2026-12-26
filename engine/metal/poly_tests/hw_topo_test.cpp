@@ -1006,7 +1006,7 @@ void test_gate1_tier_defaults_matrix() {
     }
     check_all_tier_defaults_baseline(metal_tier_defaults(m4_16g, false));
 
-    // Verified Apple9 M3 24 GiB tier (8c/10c): 3 shared Apple9 fields + 18 M3-24G graduated fields ON;
+    // Verified Apple9 M3 24 GiB tier (8c/10c): 3 shared Apple9 fields + 17 M3-24G graduated fields ON;
     // zero Apple10 flags; autotune=false -> "off" and all baseline OFF.
     for (const MetalHwTopo& t : {m3_8c_24g, m3_10c_24g}) {
         CHECK(!is_apple9_m4_tier(t));
@@ -1020,7 +1020,7 @@ void test_gate1_tier_defaults_matrix() {
         CHECK(d.qsa_topk_part_release);
         CHECK(d.qsa_topk_decode_par);
         CHECK(d.end_read_swap_reclaim);
-        CHECK(d.bell_card_rows);
+        CHECK(!d.bell_card_rows);
         CHECK(d.kv_cold_io_threads == 24);
         CHECK(d.qsa_hk_qkv_overlap);
         CHECK(d.short_read_no_stage_max == 31);
@@ -1041,7 +1041,6 @@ void test_gate1_tier_defaults_matrix() {
         d.qsa_topk_part_release = false;
         d.qsa_topk_decode_par = false;
         d.end_read_swap_reclaim = false;
-        d.bell_card_rows = false;
         d.kv_cold_io_threads = 0;
         d.qsa_hk_qkv_overlap = false;
         d.short_read_no_stage_max = 0;
@@ -1189,7 +1188,7 @@ void test_gate1_tier_defaults_matrix() {
     if (!std::getenv("STRATA_METAL_PLANAR_Q8_K8")) CHECK(strata::poly::metal_planar_q8_k8_mode() == strata::poly::kPlanarQ8K8Off);
     if (parse_optional_bool_env("STRATA_POLY_BATCH_DF2") < 0) CHECK(!metal_batch_df2_enabled());
 
-    // Flip topology to M3 10c 24 GiB with autotune=1: 3 shared Apple9 + 18 M3-24G graduated fields + IQ4XS_FAST ON,
+    // Flip topology to M3 10c 24 GiB with autotune=1: 3 shared Apple9 + 17 M3-24G graduated fields + IQ4XS_FAST ON,
     // zero Apple10 / weight-duplicating flags; autotune=0 rolls all back cleanly.
     set_hw_topo_override_for_test(&m3_10c_24g);
     set_metal_autotune_override_for_test(1);
@@ -1199,7 +1198,7 @@ void test_gate1_tier_defaults_matrix() {
         CHECK(d.qsa_topk_part_release);
         CHECK(d.qsa_topk_decode_par);
         CHECK(d.end_read_swap_reclaim);
-        CHECK(d.bell_card_rows);
+        CHECK(!d.bell_card_rows);
         CHECK(d.kv_cold_io_threads == 24);
         CHECK(d.qsa_hk_qkv_overlap);
         CHECK(d.short_read_no_stage_max == 31);
@@ -1220,7 +1219,6 @@ void test_gate1_tier_defaults_matrix() {
         d.qsa_topk_part_release = false;
         d.qsa_topk_decode_par = false;
         d.end_read_swap_reclaim = false;
-        d.bell_card_rows = false;
         d.kv_cold_io_threads = 0;
         d.qsa_hk_qkv_overlap = false;
         d.short_read_no_stage_max = 0;
@@ -1352,7 +1350,7 @@ void test_apple9_m4_phase4_dynamic_override_and_rollback() {
     CHECK(std::strcmp(metal_tier_profile_name(hw_topo(), metal_autotune_enabled()), "off") == 0);
     check_all_tier_defaults_baseline(metal_tier_defaults_now());
 
-    // 3. Dynamic switch to M3 24 GiB + autotune=1 enables the exact 3 shared Apple9 + 18 M3-24G graduated fields.
+    // 3. Dynamic switch to M3 24 GiB + autotune=1 enables the exact 3 shared Apple9 + 17 M3-24G graduated fields.
     set_hw_topo_override_for_test(&m3_10c_24g);
     set_metal_autotune_override_for_test(1);
     {
@@ -1362,7 +1360,7 @@ void test_apple9_m4_phase4_dynamic_override_and_rollback() {
         CHECK(d.qsa_topk_part_release);
         CHECK(d.qsa_topk_decode_par);
         CHECK(d.end_read_swap_reclaim);
-        CHECK(d.bell_card_rows);
+        CHECK(!d.bell_card_rows);
         CHECK(d.kv_cold_io_threads == 24);
         CHECK(d.qsa_hk_qkv_overlap);
         CHECK(d.short_read_no_stage_max == 31);
@@ -1383,7 +1381,6 @@ void test_apple9_m4_phase4_dynamic_override_and_rollback() {
         d.qsa_topk_part_release = false;
         d.qsa_topk_decode_par = false;
         d.end_read_swap_reclaim = false;
-        d.bell_card_rows = false;
         d.kv_cold_io_threads = 0;
         d.qsa_hk_qkv_overlap = false;
         d.short_read_no_stage_max = 0;

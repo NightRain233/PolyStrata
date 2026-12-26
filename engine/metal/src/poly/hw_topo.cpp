@@ -315,7 +315,6 @@ MetalTierDefaults metal_tier_defaults(const MetalHwTopo& topo, bool autotune) no
             d.df2_cb_q4 = true;
         } else if (is_apple9_m3_24g_tier(topo)) {
             d.end_read_swap_reclaim = true;
-            d.bell_card_rows = true;
             d.kv_cold_io_threads = 24;
             d.qsa_hk_qkv_overlap = true;
             d.short_read_no_stage_max = 31;

@@ -4635,7 +4635,7 @@ void test_metal_temp_stage_reclaim_and_reseed() {
             require(!env_eng.test_scratch_sized_regrow_enabled(),
                     "m3_pro_14c_24g unset (-1) scratch_sized_regrow stays false");
 
-            // Bell card-rows & step-bell tier defaults + explicit rollback + m3_24g graduation + m3_pro_14c_24g isolation.
+            // Bell card-rows (m4_16g only; m3_24g stays default OFF) & step-bell (m4_16g + m3_24g) tier defaults + explicit rollback + m3_pro_14c_24g isolation.
             unsetenv("STRATA_METAL_BELL_CARD_ROWS");
             unsetenv("STRATA_METAL_STEP_BELL");
             md::set_hw_topo_override_for_test(&m4_16g);
@@ -4661,15 +4661,18 @@ void test_metal_temp_stage_reclaim_and_reseed() {
                     "m4_16g autotune=0 rolls back STRATA_METAL_STEP_BELL");
             md::set_hw_topo_override_for_test(&m3_24g);
             md::set_metal_autotune_override_for_test(1);
-            require(MetalEndReadTestEngine::test_bell_card_rows_enabled(),
-                    "m3_24g unset STRATA_METAL_BELL_CARD_ROWS resolves to true");
+            require(!MetalEndReadTestEngine::test_bell_card_rows_enabled(),
+                    "m3_24g unset STRATA_METAL_BELL_CARD_ROWS stays false");
             require(MetalEndReadTestEngine::test_step_bell_enabled(),
                     "m3_24g unset STRATA_METAL_STEP_BELL resolves to true");
+            setenv("STRATA_METAL_BELL_CARD_ROWS", "1", 1);
+            require(MetalEndReadTestEngine::test_bell_card_rows_enabled(),
+                    "m3_24g explicit =1 enables STRATA_METAL_BELL_CARD_ROWS");
             for (const char* off_v : {"0", "invalid"}) {
                 setenv("STRATA_METAL_BELL_CARD_ROWS", off_v, 1);
                 setenv("STRATA_METAL_STEP_BELL", off_v, 1);
                 require(!MetalEndReadTestEngine::test_bell_card_rows_enabled(),
-                        "m3_24g explicit 0/invalid rolls back STRATA_METAL_BELL_CARD_ROWS");
+                        "m3_24g explicit 0/invalid disables STRATA_METAL_BELL_CARD_ROWS");
                 require(!MetalEndReadTestEngine::test_step_bell_enabled(),
                         "m3_24g explicit 0/invalid rolls back STRATA_METAL_STEP_BELL");
             }
@@ -4677,7 +4680,7 @@ void test_metal_temp_stage_reclaim_and_reseed() {
             unsetenv("STRATA_METAL_STEP_BELL");
             md::set_metal_autotune_override_for_test(0);
             require(!MetalEndReadTestEngine::test_bell_card_rows_enabled(),
-                    "m3_24g autotune=0 rolls back STRATA_METAL_BELL_CARD_ROWS");
+                    "m3_24g autotune=0 keeps STRATA_METAL_BELL_CARD_ROWS false");
             require(!MetalEndReadTestEngine::test_step_bell_enabled(),
                     "m3_24g autotune=0 rolls back STRATA_METAL_STEP_BELL");
             md::set_hw_topo_override_for_test(&m3_pro_14c_24g);
