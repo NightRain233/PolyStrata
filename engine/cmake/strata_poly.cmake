@@ -559,14 +559,15 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
         set_source_files_properties(src/poly/cpu_mxfp4_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
       endif()
       target_sources(strata_poly_cpu_iq8 PRIVATE src/poly/cpu_iq_avxvnni_8row.cpp src/poly/cpu_nemo_avxvnni.cpp
-                                                 src/poly/cpu_iq_avx512vnni_8row.cpp)
+                                                 src/poly/cpu_iq_avx512vnni_8row.cpp
+                                                 src/poly/cpu_iq3_fast_avx512.cpp)
       target_compile_definitions(strata_poly_cpu_iq8 PUBLIC STRATA_POLY_HAVE_CPU_IQ8_VNNI=1 STRATA_POLY_HAVE_CPU_IQ8_AVX512VNNI=1)
       if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
         set_source_files_properties(src/poly/cpu_iq_avxvnni_8row.cpp src/poly/cpu_nemo_avxvnni.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2;/clang:-mavxvnni")
-        set_source_files_properties(src/poly/cpu_iq_avx512vnni_8row.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512;/clang:-mavx512vnni;/clang:-mavx512vbmi")
+        set_source_files_properties(src/poly/cpu_iq_avx512vnni_8row.cpp src/poly/cpu_iq3_fast_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512;/clang:-mavx512vnni;/clang:-mavx512vbmi")
       else()
         set_source_files_properties(src/poly/cpu_iq_avxvnni_8row.cpp src/poly/cpu_nemo_avxvnni.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
-        set_source_files_properties(src/poly/cpu_iq_avx512vnni_8row.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+        set_source_files_properties(src/poly/cpu_iq_avx512vnni_8row.cpp src/poly/cpu_iq3_fast_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
       endif()
     else()
       set_source_files_properties(src/poly/cpu_iq_avx2_8row.cpp src/poly/cpu_iq2xs_avx2.cpp
@@ -587,9 +588,10 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
       check_cxx_compiler_flag(-mavx512vbmi STRATA_POLY_HAS_MAVX512VBMI)
       if(STRATA_POLY_HAS_MAVX512F AND STRATA_POLY_HAS_MAVX512DQ AND STRATA_POLY_HAS_MAVX512BW AND
          STRATA_POLY_HAS_MAVX512VL AND STRATA_POLY_HAS_MAVX512VNNI AND STRATA_POLY_HAS_MAVX512VBMI)
-        target_sources(strata_poly_cpu_iq8 PRIVATE src/poly/cpu_iq_avx512vnni_8row.cpp)
+        target_sources(strata_poly_cpu_iq8 PRIVATE src/poly/cpu_iq_avx512vnni_8row.cpp
+                                                   src/poly/cpu_iq3_fast_avx512.cpp)
         target_compile_definitions(strata_poly_cpu_iq8 PUBLIC STRATA_POLY_HAVE_CPU_IQ8_AVX512VNNI=1)
-        set_source_files_properties(src/poly/cpu_iq_avx512vnni_8row.cpp PROPERTIES COMPILE_OPTIONS
+        set_source_files_properties(src/poly/cpu_iq_avx512vnni_8row.cpp src/poly/cpu_iq3_fast_avx512.cpp PROPERTIES COMPILE_OPTIONS
           "-mavx512f;-mavx512dq;-mavx512bw;-mavx512vl;-mavx512vnni;-mavx512vbmi;-mavx2;-mfma;-mf16c")
       endif()
     endif()

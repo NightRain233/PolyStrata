@@ -48537,6 +48537,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_CPU_IQ3_FAST_VBMI",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/cpu_experts.cpp",
+     "line": 435,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Default OFF opt-in (exploratory, Gate-0-measured): enable AVX-512 VNNI+VBMI fast 2-plane/4-plane register-resident LUT and parallel sign parity kernels for IQ3_XXS (m>=1) and IQ3_S (m>=2) in engine/src/poly/cpu_iq3_fast_avx512.cpp (0-ULP parity vs cpu_iq8_dot_rows_avx2; also disabled by STRATA_POLY_CPU_IQ8=0).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_CPU_IQ8",
    "backends": [
     "cuda-hip"
@@ -48613,7 +48646,7 @@
    "reads": [
     {
      "file": "engine/src/poly/cpu_experts.cpp",
-     "line": 416,
+     "line": 489,
      "backend": "cuda-hip",
      "fn": "getenv"
     }

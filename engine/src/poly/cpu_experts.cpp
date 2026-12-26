@@ -1,5 +1,6 @@
 // src/poly/cpu_experts.cpp - see the header.
 #include "cpu_experts.hpp"
+#include "cpu_iq3_fast_avx512.hpp"
 #include "cpu_iq_avx2_8row.hpp"
 #include "cpu_nemo_avx2.hpp"
 #include "cpu_nvfp4_avx512.hpp"
@@ -266,6 +267,7 @@ bool cpu_prof_enabled() noexcept {
 
 std::atomic<int> g_cpu_iq8_override{-1};
 std::atomic<int> g_cpu_iq8_nr_override{-1};
+std::atomic<int> g_cpu_iq3_fast_vbmi_override{-1};
 std::atomic<int> g_cpu_nvfp4_avx512_override{-1};
 
 // s[q][k] = weight row q of the nr rows at w (row_bytes apart) times activation row a[k], for k < m: four rows a call
@@ -324,6 +326,36 @@ void products(const Rows& t, int n, int nr, int m, float (*s)[kUses], const uint
         if (m > 1 && scaled) t.dots_sc(n, m, s[q], row, a, dy);
         else if (m > 1 && t.dots) t.dots(n, m, s[q], row, a);
         else for (int k = 0; k < m; ++k) t.dot(n, s[q] + k, row, a[k]);
+    }
+}
+
+bool is_sparse_act(const ActSparseMask* hmaskp, int j) noexcept {
+    if (!hmaskp || !hmaskp[j].valid) return false;
+    const ActSparseMask& mk = hmaskp[j];
+    if (mk.is_q8_0) return mk.nb_nz < mk.nb_total;
+    // Q8_K: only take sparse 32-val loop when whole 256-val super-blocks are zero
+    // or >=37.5% of 32-val groups are zero (avoids bit-loop overhead when 90%+ active).
+    return (mk.nb_nz < mk.nb_total) || (mk.nz32_count <= mk.nb_total * 5);
+}
+
+void iq3_fast_down_run(int d_type, int n_ff, int n, int r0, int r1, int i0, int i1, const uint8_t* down_base,
+                       size_t d_row, const uint8_t* hqp, size_t h_bytes, const int* byp, float* tile_out) noexcept {
+    for (int i = i0; i < i1;) {
+        const int m = std::min(kUses, i1 - i);
+        const void* a[kUses];
+        for (int k = 0; k < m; ++k) a[k] = hqp + (size_t) byp[i + k] * h_bytes;
+        for (int r = r0; r < r1;) {
+            const int nr = std::min(kRowsPerTask, r1 - r);
+            float d_tile[kRowsPerTask][kUses];
+            cpu_iq3_fast_vbmi_rows(d_type, n_ff, nr, m, &d_tile[0][0], kUses, down_base + (size_t) r * d_row, d_row,
+                                   a);
+            for (int q = 0; q < nr; ++q) {
+                float* dst = tile_out + (size_t) (r - r0 + q) * n;
+                for (int k = 0; k < m; ++k) dst[(size_t) byp[i + k]] = d_tile[q][k];
+            }
+            r += nr;
+        }
+        i += m;
     }
 }
 
@@ -392,6 +424,47 @@ bool cpu_iq8_has_avx512vnni() noexcept {
     return Q::isa_ok(Q::Isa::Avx2) && Q::isa_ok(Q::Isa::Avx512Vbmi);
 #else
     return false;
+#endif
+}
+
+bool cpu_iq3_fast_vbmi_enabled() noexcept {
+    if (!cpu_iq8_enabled()) return false;
+    const int ov = g_cpu_iq3_fast_vbmi_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool env_on = []() noexcept {
+        const char* v = std::getenv("STRATA_POLY_CPU_IQ3_FAST_VBMI");
+        return parse_cpu_iq3_fast_vbmi_env(v);
+    }();
+    return env_on;
+}
+
+void cpu_iq3_fast_vbmi_override(int mode) noexcept {
+    g_cpu_iq3_fast_vbmi_override.store(mode, std::memory_order_relaxed);
+}
+
+bool cpu_iq3_fast_vbmi_available() noexcept {
+#ifdef STRATA_POLY_HAVE_CPU_IQ8_AVX512VNNI
+    return cpu_iq8_has_avx512vnni();
+#else
+    return false;
+#endif
+}
+
+bool cpu_iq3_fast_vbmi_supported(int type, int m) noexcept {
+    if (!cpu_iq3_fast_vbmi_available()) return false;
+    if (type == 18) return m >= 1;
+    if (type == 21) return m >= 2;
+    return false;
+}
+
+void cpu_iq3_fast_vbmi_rows(int type, int n, int nr, int m, float* out, int out_row_stride, const uint8_t* w,
+                            size_t row_bytes, const void* const* act_rows) noexcept {
+#ifdef STRATA_POLY_HAVE_CPU_IQ8_AVX512VNNI
+    if (!cpu_iq3_fast_vbmi_available()) return;
+    detail::cpu_iq3_fast_vbmi_rows_impl(type, n, nr, m, out, out_row_stride, w, row_bytes, act_rows);
+#else
+    (void) type; (void) n; (void) nr; (void) m; (void) out; (void) out_row_stride; (void) w; (void) row_bytes;
+    (void) act_rows;
 #endif
 }
 
@@ -1257,6 +1330,13 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
     const bool iq8_nr_gu = iq8_nr_on && (gu_type == 21 || gu_type == 18) && (n_embd > 0) && ((n_embd % 256) == 0);
     const bool iq8_nr_u = iq8_nr_on && (u_type == 21 || u_type == 18) && (n_embd > 0) && ((n_embd % 256) == 0);
     const bool iq8_nr_down = iq8_nr_on && (d_type == 21 || d_type == 18) && (n_ff > 0) && ((n_ff % 256) == 0);
+    const bool iq3_fast_on = cpu_iq3_fast_vbmi_enabled() && cpu_iq3_fast_vbmi_available();
+    const bool iq3_fast_gu = iq3_fast_on && (gu_type == 18 || gu_type == 21) && (n_embd > 0) &&
+                             ((n_embd % 256) == 0);
+    const bool iq3_fast_u = iq3_fast_on && (u_type == 18 || u_type == 21) && (n_embd > 0) &&
+                            ((n_embd % 256) == 0);
+    const bool iq3_fast_down = iq3_fast_on && (d_type == 18 || d_type == 21) && (n_ff > 0) &&
+                               ((n_ff % 256) == 0);
     const int first = meanwhile ? 1 : 0;   // task 0, so it is taken at once
     workers.run(first + n_run * gu_tasks, [&](int t) {
         if (t < first) return (*meanwhile)();
@@ -1339,6 +1419,9 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                         if (nvfp4_gu) {
                             cpu_nvfp4_avx512_rows(n_embd, span, m, &gs_tile[0][0], kUses,
                                                   e.gate + (size_t) rb * gu_row, gu_row, as);
+                        } else if (iq3_fast_gu && cpu_iq3_fast_vbmi_supported(gu_type, m)) {
+                            cpu_iq3_fast_vbmi_rows(gu_type, n_embd, span, m, &gs_tile[0][0], kUses,
+                                                   e.gate + (size_t) rb * gu_row, gu_row, as);
                         } else if (iq8_nr_gu && m >= cpu_iq8_min_m(gu_type, tg.dots != nullptr)) {
                             cpu_iq8_dot_nr_rows(gu_type, n_embd, span, m, &gs_tile[0][0], kUses,
                                                 e.gate + (size_t) rb * gu_row, gu_row, as);
@@ -1355,6 +1438,9 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                     if (nvfp4_u) {
                         cpu_nvfp4_avx512_rows(n_embd, span, m, &us_tile[0][0], kUses, e.up + (size_t) rb * u_row,
                                               u_row, aus);
+                    } else if (iq3_fast_u && cpu_iq3_fast_vbmi_supported(u_type, m)) {
+                        cpu_iq3_fast_vbmi_rows(u_type, n_embd, span, m, &us_tile[0][0], kUses,
+                                               e.up + (size_t) rb * u_row, u_row, aus);
                     } else if (iq8_nr_u && m >= cpu_iq8_min_m(u_type, tu.dots != nullptr)) {
                         cpu_iq8_dot_nr_rows(u_type, n_embd, span, m, &us_tile[0][0], kUses,
                                             e.up + (size_t) rb * u_row, u_row, aus);
@@ -1476,6 +1562,9 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                     }
                 } else if (nvfp4_down) {
                     nvfp4_down_run(n_ff, n, r0, r1, i0, i1, e.down, d_row, hqp, h_bytes, byp, tile_one.data());
+                } else if (iq3_fast_down && cpu_iq3_fast_vbmi_supported(d_type, i1 - i0)) {
+                    iq3_fast_down_run(d_type, n_ff, n, r0, r1, i0, i1, e.down, d_row, hqp, h_bytes, byp,
+                                      tile_one.data());
                 } else {
                     const int run_len = i1 - i0;
                     for (int r = r0; r < r1;) {
@@ -1542,6 +1631,11 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
             const int i0 = runp[u], i1 = runp[u + 1];
             if (nvfp4_down) {
                 nvfp4_down_run(n_ff, n, r0, r1, i0, i1, down_base, d_row, hqp, h_bytes, byp, one.data());
+                continue;
+            }
+            if (iq3_fast_down && cpu_iq3_fast_vbmi_supported(d_type, i1 - i0) &&
+                !((i1 - i0) == 1 && is_sparse_act(hmaskp, byp[i0]))) {
+                iq3_fast_down_run(d_type, n_ff, n, r0, r1, i0, i1, down_base, d_row, hqp, h_bytes, byp, one.data());
                 continue;
             }
             if (iq8_nr_down && i1 - i0 >= cpu_iq8_min_m(d_type, td.dots != nullptr)) {
@@ -1623,17 +1717,7 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                 for (int i = i0; i < i1; ++i) {
                     const int j = byp[i];
                     const uint8_t* hj = hqp + (size_t) j * h_bytes;
-                    bool do_sparse = false;
-                    if (hmaskp && hmaskp[j].valid) {
-                        const ActSparseMask& mk = hmaskp[j];
-                        if (mk.is_q8_0) {
-                            do_sparse = mk.nb_nz < mk.nb_total;
-                        } else {
-                            // Q8_K: only take sparse 32-val loop when whole 256-val super-blocks are zero
-                            // or >=37.5% of 32-val groups are zero (avoids bit-loop overhead when 90%+ active).
-                            do_sparse = (mk.nb_nz < mk.nb_total) || (mk.nz32_count <= mk.nb_total * 5);
-                        }
-                    }
+                    const bool do_sparse = is_sparse_act(hmaskp, j);
                     if (do_sparse) {
                         if (nr == 4) {
                             float o[4];
