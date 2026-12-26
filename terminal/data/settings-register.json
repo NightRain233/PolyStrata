@@ -22436,6 +22436,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_A10_SERIAL_FUSE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/gr_a10_b32.cpp",
+     "line": 101,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in (default OFF = 0) Apple10 Metal 4 pure-serial critical-path fusions (=1/on/true/yes/all enables all 3 bits; qsa=1 enables QSA merge-gate-half direct FP16 B.wo, gdn=2 enables GDN RO-seqs out-sigmoid direct FP16 B.wo, gr=4 enables MoE-combine/GR-write fused into gr_a10_b32 norm). Allocates 0 bytes and compiles 0 pipelines when disabled or on non-Apple10.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_A10_SMALL_N",
    "backends": [
     "metal"

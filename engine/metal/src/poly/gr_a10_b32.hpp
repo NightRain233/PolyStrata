@@ -9,6 +9,23 @@
 
 namespace strata::poly {
 
+struct Q4GrMoeCombine;
+
+/// Opt-in Apple10 Metal 4 pure-serial critical-path fusions (STRATA_METAL_A10_SERIAL_FUSE, default OFF = 0).
+/// Bitmask: bit 0 (1) = QSA merge-gate-half direct FP16 B.wo, bit 1 (2) = GDN RO-seqs out-sigmoid direct
+/// FP16 B.wo, bit 2 (4) = MoE-combine/GR-write fused into gr_a10_b32 norm.
+/// Env values: unset/0/off/false/no -> 0, 1/on/true/yes/all -> 7, qsa -> 1, gdn -> 2, gr -> 4.
+/// Returns 0 unless gpu::metal::optimize() && hw_topo().is_apple10 && !metal_force_m3_enabled() &&
+/// mm_backend() == MmBackend::Metal4Mpp. Allocates 0 bytes and compiles 0 pipelines when 0 or non-Apple10.
+int metal_a10_serial_fuse_mask() noexcept;
+bool metal_a10_serial_fuse_enabled() noexcept;
+bool metal_a10_serial_fuse_qsa_enabled() noexcept;
+bool metal_a10_serial_fuse_gdn_enabled() noexcept;
+bool metal_a10_serial_fuse_gr_enabled() noexcept;
+
+/// Test-only runtime override for STRATA_METAL_A10_SERIAL_FUSE (-1 = env default, 0..7 = explicit bitmask).
+void metal_a10_serial_fuse_set_override(int mask) noexcept;
+
 /// Opt-in gate (default OFF: requires STRATA_METAL_GR_A10_B32=1, gpu::metal::optimize(),
 /// Apple10 Metal 4 MPP backend, and ready TM=32 pipelines).
 /// When disabled or on non-Apple10 GPUs: allocates 0 bytes and compiles 0 pipelines.
@@ -59,7 +76,8 @@ bool metal_gr_a10_b32_read(int w_down_type, const void* w_down,
                            float* out_inj,
                            void** out_xh,
                            int n_embd, int hc, int hc_lr, int rows, float eps,
-                           void* stream);
+                           void* stream,
+                           const Q4GrMoeCombine* moe_combine = nullptr);
 
 namespace metal_detail {
 
@@ -83,6 +101,15 @@ bool gr_a10_b32_devlo_flag_on() noexcept;
 
 /// Relaxed count of encoded poly_a10_gr_b32_down_sk8_devlo_k8 dispatches (for parity verification).
 uint64_t gr_a10_b32_devlo_dispatch_count() noexcept;
+
+/// Relaxed count of encoded poly_a10_gr_b32_norm_write_h_mc_{c4,c1} dispatches (for parity verification).
+uint64_t gr_a10_b32_mc_dispatch_count() noexcept;
+
+/// Pure string parser for STRATA_METAL_A10_SERIAL_FUSE (for policy unit tests on all Macs).
+int parse_a10_serial_fuse_str(const char* raw) noexcept;
+
+/// Pure env/override bitmask for STRATA_METAL_A10_SERIAL_FUSE (for policy unit tests on all Macs).
+int a10_serial_fuse_flag_mask() noexcept;
 
 }  // namespace metal_detail
 }  // namespace strata::poly

@@ -5,11 +5,13 @@
 #include "launch.hpp"
 #include "poly_prof.hpp"
 #include "quantized.hpp"
+#include "qwen4_kernels.hpp"
 #include "repack.hpp"
 #include "strata/quant/types.hpp"
 
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -32,9 +34,73 @@ constexpr size_t kDevloTileDoneStride = 32ULL;  // 128 B cache-line stride
 std::atomic<int> g_override_gr_a10_b32{-1};
 std::atomic<int> g_override_gr_a10_b32_r256{-1};
 std::atomic<int> g_override_gr_a10_b32_devlo{-1};
+std::atomic<int> g_override_a10_serial_fuse{-1};
 std::atomic<int> g_devlo_ready_state{-1};  // -1 = uncompiled, 0 = failed, 1 = ready
+std::atomic<int> g_mc_ready_state{-1};     // -1 = uncompiled, 0 = failed, 1 = ready
 std::atomic<uint64_t> g_devlo_dispatch_count{0};
+std::atomic<uint64_t> g_mc_dispatch_count{0};
 std::mutex g_devlo_ready_mu;
+std::mutex g_mc_ready_mu;
+
+int parse_a10_serial_fuse_token(const char* beg, size_t len) noexcept {
+    auto eq = [&](const char* lit) noexcept {
+        size_t i = 0;
+        for (; i < len && lit[i] != '\0'; ++i) {
+            unsigned char a = static_cast<unsigned char>(beg[i]);
+            unsigned char b = static_cast<unsigned char>(lit[i]);
+            if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+            if (a != b) return false;
+        }
+        return i == len && lit[i] == '\0';
+    };
+    if (eq("qsa")) return 1;
+    if (eq("gdn")) return 2;
+    if (eq("gr")) return 4;
+    if (eq("all")) return 7;
+    return -1;
+}
+
+int parse_a10_serial_fuse_str_impl(const char* raw) noexcept {
+    if (!raw || !*raw) return 0;
+    const size_t n = std::strlen(raw);
+    auto eq = [&](const char* lit) noexcept {
+        size_t i = 0;
+        for (; i < n && lit[i] != '\0'; ++i) {
+            unsigned char a = static_cast<unsigned char>(raw[i]);
+            unsigned char b = static_cast<unsigned char>(lit[i]);
+            if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+            if (a != b) return false;
+        }
+        return i == n && lit[i] == '\0';
+    };
+    if (eq("0") || eq("off") || eq("false") || eq("no")) return 0;
+    if (eq("1") || eq("on") || eq("true") || eq("yes") || eq("all")) return 7;
+    if (eq("qsa")) return 1;
+    if (eq("gdn")) return 2;
+    if (eq("gr")) return 4;
+
+    int mask = 0;
+    size_t pos = 0;
+    while (pos < n) {
+        size_t end = pos;
+        while (end < n && raw[end] != ',' && raw[end] != '+') ++end;
+        if (end == pos) return 0;
+        const int bit = parse_a10_serial_fuse_token(raw + pos, end - pos);
+        if (bit < 0) return 0;
+        mask |= bit;
+        if (end == n) break;
+        pos = end + 1;
+        if (pos == n) return 0;  // trailing separator
+    }
+    return mask;
+}
+
+int a10_serial_fuse_flag_mask_impl() noexcept {
+    const int ov = g_override_a10_serial_fuse.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov & 7;
+    static const int env = parse_a10_serial_fuse_str_impl(std::getenv("STRATA_METAL_A10_SERIAL_FUSE"));
+    return env;
+}
 
 bool gr_b32_flag_on_impl() noexcept {
     const int ov = g_override_gr_a10_b32.load(std::memory_order_relaxed);
@@ -71,6 +137,22 @@ struct GrB32NormArgs {
     int32_t pad = 0;
 };
 static_assert(sizeof(GrB32NormArgs) == 56);
+
+struct GrB32NormMcArgs {
+    float* r_io = nullptr;
+    const float* sh_fo = nullptr;
+    const float* sg = nullptr;
+    const float* moe_d = nullptr;
+    const float* moe_w = nullptr;
+    const float* prev_inj = nullptr;
+    const float* w_norm = nullptr;
+    void* xn_h = nullptr;
+    int32_t n_embd = 0;
+    int32_t n_used = 0;
+    int32_t rows = 0;
+    float eps = 0.0f;
+};
+static_assert(sizeof(GrB32NormMcArgs) == 80);
 
 struct GrB32DownSk8Args {
     const void* w_down = nullptr;
@@ -327,6 +409,39 @@ bool gr_b32_devlo_ready(void* stream = nullptr) noexcept {
     }
 }
 
+bool gr_b32_mc_ready(void* stream = nullptr) noexcept {
+    if (!metal_detail::hw_topo().is_apple10 ||
+        metal_detail::metal_force_m3_enabled() ||
+        metal_detail::mm_backend() != metal_detail::MmBackend::Metal4Mpp) {
+        return false;
+    }
+    const int st = g_mc_ready_state.load(std::memory_order_acquire);
+    if (st >= 0) return st != 0;
+    if (gpu::stream_capturing(static_cast<gpu::Stream>(stream))) {
+        return false;
+    }
+    try {
+        std::lock_guard<std::mutex> lk(g_mc_ready_mu);
+        const int st2 = g_mc_ready_state.load(std::memory_order_relaxed);
+        if (st2 >= 0) return st2 != 0;
+        if (gpu::stream_capturing(static_cast<gpu::Stream>(stream))) {
+            return false;
+        }
+        std::string err;
+        const auto& src = metal_detail::gr_a10_b32_source();
+        auto* p0 = metal_detail::pipeline(kLibName, src.c_str(), "poly_a10_gr_b32_norm_write_h_mc_c4", err, false);
+        auto* p1 = metal_detail::pipeline(kLibName, src.c_str(), "poly_a10_gr_b32_norm_write_h_mc_c1", err, false);
+        const bool ok = p0 != nullptr && p1 != nullptr &&
+                        gpu::metal::max_threads(p0) >= 256u &&
+                        gpu::metal::max_threads(p1) >= 256u;
+        g_mc_ready_state.store(ok ? 1 : 0, std::memory_order_release);
+        return ok;
+    } catch (...) {
+        g_mc_ready_state.store(0, std::memory_order_release);
+        return false;
+    }
+}
+
 bool gr_b32_ready() noexcept {
     if (!metal_detail::hw_topo().is_apple10 ||
         metal_detail::mm_backend() != metal_detail::MmBackend::Metal4Mpp) {
@@ -386,7 +501,49 @@ uint64_t gr_a10_b32_devlo_dispatch_count() noexcept {
     return g_devlo_dispatch_count.load(std::memory_order_relaxed);
 }
 
+uint64_t gr_a10_b32_mc_dispatch_count() noexcept {
+    return g_mc_dispatch_count.load(std::memory_order_relaxed);
+}
+
+int parse_a10_serial_fuse_str(const char* raw) noexcept {
+    return parse_a10_serial_fuse_str_impl(raw);
+}
+
+int a10_serial_fuse_flag_mask() noexcept {
+    return a10_serial_fuse_flag_mask_impl();
+}
+
 }  // namespace metal_detail
+
+int metal_a10_serial_fuse_mask() noexcept {
+    const int mask = a10_serial_fuse_flag_mask_impl();
+    if (mask == 0) return 0;
+    if (!gpu::metal::optimize()) return 0;
+    if (!metal_detail::hw_topo().is_apple10) return 0;
+    if (metal_detail::metal_force_m3_enabled()) return 0;
+    if (metal_detail::mm_backend() != metal_detail::MmBackend::Metal4Mpp) return 0;
+    return mask;
+}
+
+bool metal_a10_serial_fuse_enabled() noexcept {
+    return metal_a10_serial_fuse_mask() != 0;
+}
+
+bool metal_a10_serial_fuse_qsa_enabled() noexcept {
+    return (metal_a10_serial_fuse_mask() & 1) != 0;
+}
+
+bool metal_a10_serial_fuse_gdn_enabled() noexcept {
+    return (metal_a10_serial_fuse_mask() & 2) != 0;
+}
+
+bool metal_a10_serial_fuse_gr_enabled() noexcept {
+    return (metal_a10_serial_fuse_mask() & 4) != 0;
+}
+
+void metal_a10_serial_fuse_set_override(int mask) noexcept {
+    g_override_a10_serial_fuse.store(mask, std::memory_order_relaxed);
+}
 
 bool metal_gr_a10_b32_enabled() noexcept {
     if (!gr_b32_flag_on_impl()) return false;
@@ -422,6 +579,9 @@ size_t metal_gr_a10_b32_devlo_scratch_allocated_bytes() noexcept {
 
 void warm_gr_a10_b32_pipelines() {
     if (!metal_gr_a10_b32_enabled()) return;
+    if (metal_a10_serial_fuse_gr_enabled()) {
+        (void) gr_b32_mc_ready(nullptr);
+    }
     if (metal_gr_a10_b32_r256_enabled()) {
         (void) gr_b32_r256_scratch().ensure(nullptr);
         if (gr_b32_devlo_flag_on_impl() && gr_b32_devlo_ready(nullptr)) {
@@ -447,7 +607,8 @@ bool metal_gr_a10_b32_read(int w_down_type, const void* w_down,
                            float* out_inj,
                            void** out_xh,
                            int n_embd, int hc, int hc_lr, int rows, float eps,
-                           void* stream) {
+                           void* stream,
+                           const Q4GrMoeCombine* moe_combine) {
     if (out_xh) *out_xh = nullptr;
     if (!metal_gr_a10_b32_enabled()) return false;
     const bool r256_on = metal_gr_a10_b32_r256_enabled();
@@ -457,15 +618,32 @@ bool metal_gr_a10_b32_read(int w_down_type, const void* w_down,
     if (n_embd < kMinEmbd || n_embd > kMaxEmbd || (n_embd % 512) != 0) return false;
     if (w_down_type != 8 || w_up_type != 8 || !w_down || !w_up || !r_io || !w_norm || !out_mixed) return false;
     if (w_inj != nullptr && w_inj_type != 8) return false;
-    if ((block_out != nullptr) != (prev_inj != nullptr)) return false;
+
+    const bool do_mc = (moe_combine != nullptr);
+    if (do_mc) {
+        if (block_out != nullptr || prev_inj == nullptr) return false;
+        if (!moe_combine->sh_fo || !moe_combine->sg || !moe_combine->moe_d || !moe_combine->moe_w ||
+            moe_combine->n_used <= 0) {
+            return false;
+        }
+        if (!gr_b32_mc_ready(stream)) return false;
+    } else {
+        if ((block_out != nullptr) != (prev_inj != nullptr)) return false;
+    }
 
     const bool apply = (block_out != nullptr);
     const bool do_inj = has_inj && (out_inj != nullptr);
     const void* eff_w_inj = do_inj ? w_inj : nullptr;
     float* eff_out_inj = do_inj ? out_inj : nullptr;
 
-    if (apply && do_inj && eff_out_inj == prev_inj) return false;
+    if ((apply || do_mc) && do_inj && eff_out_inj == prev_inj) return false;
     if (out_mixed == r_io || (apply && (out_mixed == block_out || r_io == block_out))) return false;
+    if (do_mc && (r_io == moe_combine->sh_fo || r_io == moe_combine->moe_d ||
+                  r_io == moe_combine->sg || r_io == moe_combine->moe_w ||
+                  r_io == prev_inj || r_io == w_norm ||
+                  out_mixed == moe_combine->sh_fo || out_mixed == moe_combine->moe_d)) {
+        return false;
+    }
 
     // Require 16B-aligned TileQ8_0_K8 weights and reject legacy Planar Q8_0.
     if ((reinterpret_cast<uintptr_t>(w_down) & 15ULL) != 0ULL ||
@@ -527,8 +705,54 @@ bool metal_gr_a10_b32_read(int w_down_type, const void* w_down,
     const auto& src = metal_detail::gr_a10_b32_source();
     const size_t xn_b = 2ULL * size_t(rows) * size_t(hc_dim);
 
-    // 1. RMSNorm (+ optional in-place residual write) -> FP16 xn_h
-    {
+    // 1. RMSNorm (+ optional in-place residual write or fused MoE combine + write) -> FP16 xn_h
+    if (do_mc) {
+        GrB32NormMcArgs a{};
+        a.r_io = r_io;
+        a.sh_fo = moe_combine->sh_fo;
+        a.sg = moe_combine->sg;
+        a.moe_d = moe_combine->moe_d;
+        a.moe_w = moe_combine->moe_w;
+        a.prev_inj = prev_inj;
+        a.w_norm = w_norm;
+        a.xn_h = xn_h;
+        a.n_embd = n_embd;
+        a.n_used = moe_combine->n_used;
+        a.rows = rows;
+        a.eps = eps;
+
+        const size_t r_b = 4ULL * size_t(rows) * size_t(hc_dim);
+        const size_t sh_b = 4ULL * size_t(rows) * size_t(n_embd);
+        const size_t sg_b = 4ULL * size_t(rows);
+        const size_t md_b = 4ULL * size_t(rows) * size_t(moe_combine->n_used) * size_t(n_embd);
+        const size_t mw_b = 4ULL * size_t(rows) * size_t(moe_combine->n_used);
+        const size_t pi_b = 4ULL * size_t(rows) * size_t(hc);
+        const size_t wn_b = 4ULL * size_t(hc_dim);
+
+        if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+            const uint64_t bytes = 2ULL * r_b + sh_b + sg_b + md_b + mw_b + pi_b + wn_b + xn_b;
+            const uint64_t flops = uint64_t(rows) * uint64_t(n_embd) *
+                                   (2ULL * uint64_t(moe_combine->n_used) + 6ULL * uint64_t(hc));
+            strata::poly::metal_prof_hint(gpu::metal::ProfCat::NormElem, bytes, flops);
+        }
+
+        const void* ptrs[8] = {
+            r_io, moe_combine->sh_fo, moe_combine->sg, moe_combine->moe_d,
+            moe_combine->moe_w, prev_inj, w_norm, xn_h,
+        };
+        const gpu::metal::Access modes[8] = {
+            gpu::metal::Access::RW, gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+            gpu::metal::Access::R,  gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W,
+        };
+        const size_t sizes[8] = {r_b, sh_b, sg_b, md_b, mw_b, pi_b, wn_b, xn_b};
+        const bool use_c1 = (rows >= 64 && n_embd <= 2048);
+        const char* kname = use_c1 ? "poly_a10_gr_b32_norm_write_h_mc_c1"
+                                   : "poly_a10_gr_b32_norm_write_h_mc_c4";
+        metal_detail::dispatch(kLibName, src, kname, a, stream,
+                               {uint32_t(rows), use_c1 ? 1u : 4u, 1u}, 256u,
+                               {ptrs, 8u, true, nullptr, modes, sizes}, 0u, /*fast_math=*/false);
+        g_mc_dispatch_count.fetch_add(1u, std::memory_order_relaxed);
+    } else {
         GrB32NormArgs a{};
         a.r_io = r_io;
         a.block_out = block_out;
