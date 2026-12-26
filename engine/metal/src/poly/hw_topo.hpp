@@ -80,6 +80,11 @@ inline int parse_optional_bool_str(const char* v) noexcept {
 /// Shared tri-state boolean env helper: -1 = unset/empty, 1 = truthy (1/on/true/yes), 0 = falsy.
 int parse_optional_bool_env(const char* name) noexcept;
 
+/// Resolve a tri-state boolean env override (-1 = unset/empty, 0 = off, 1 = on) against a tier default.
+inline bool resolve_metal_bool_override(int env_state, bool tier_default) noexcept {
+    return (env_state >= 0) ? (env_state != 0) : tier_default;
+}
+
 /// Unified master prefill-fusion switch (STRATA_METAL_PREFILL_FUSE): explicit env > metal_autotune_enabled().
 bool metal_prefill_fuse_enabled() noexcept;
 
@@ -263,6 +268,9 @@ struct MetalTierDefaults {
     int batch_df2_max_rows = 0;           // STRATA_METAL_BATCH_DF2_MAX_ROWS (0 = uncapped)
     bool df2_q4 = false;                  // STRATA_POLY_DF2_QUANT (false = kQ8_0, true = kQ4_0)
     bool df2_cb_q4 = false;               // STRATA_POLY_DF2_CB_Q4 (false = BF16, true = Q4_0)
+    bool fast_topp = false;               // STRATA_POLY_FAST_TOPP (Metal tier default)
+    bool bco_warm_resume = false;         // STRATA_POLY_BCO_WARM_RESUME (Metal tier default)
+    bool grow_fast_load = false;          // STRATA_METAL_GROW_FAST_LOAD
 
     // Apple10 Phase 4B Verified Suite (apple10-64g+ and apple10-ultra-96g+)
     bool gr_a10_widem = false;            // STRATA_METAL_GR_A10_WIDEM
@@ -305,6 +313,11 @@ MetalTierDefaults metal_tier_defaults(const MetalHwTopo& topo, bool autotune) no
 
 /// Resolve tier defaults dynamically for the active hw_topo() and metal_autotune_enabled().
 MetalTierDefaults metal_tier_defaults_now() noexcept;
+
+/// Resolve Metal STRATA_POLY_BCO_WARM_RESUME for a raw env value: explicit env > metal_tier_defaults_now().bco_warm_resume.
+inline bool metal_bco_warm_resume_enabled_for_env(const char* raw) noexcept {
+    return resolve_metal_bool_override(parse_optional_bool_str(raw), metal_tier_defaults_now().bco_warm_resume);
+}
 
 /// Human-readable tier profile label: "off", "apple10-ultra-96g+", "apple10-64g+", "apple10-m5-16g",
 /// "apple9-m4-16g", "apple9-m3-24g", or "baseline".

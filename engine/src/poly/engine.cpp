@@ -5714,11 +5714,9 @@ int Engine::metal_grow_cache(size_t target_bytes, int max_slabs, const std::func
     std::stable_sort(cands.begin(), cands.end(),
                      [](const Cand& a, const Cand& b) { return a.value != b.value ? a.value > b.value : a.e < b.e; });
 
-    const char* grow_fast_env = std::getenv("STRATA_METAL_GROW_FAST_LOAD");
-    const MetalFastLoadConfig grow_fast_cfg =
-        (grow_fast_env && *grow_fast_env)
-            ? parse_metal_fast_load_env(grow_fast_env, std::thread::hardware_concurrency())
-            : MetalFastLoadConfig{};
+    const MetalFastLoadConfig grow_fast_cfg = resolve_metal_grow_fast_load_config(
+        std::getenv("STRATA_METAL_GROW_FAST_LOAD"), std::thread::hardware_concurrency(),
+        metal_detail::metal_tier_defaults_now().grow_fast_load);
     const bool grow_fast_small_ram = grow_fast_cfg.threads > 0 && metal_small_ram_cap() != SIZE_MAX;
     const bool grow_fast_madvise_safe =
         grow_fast_cfg.threads > 0 && !grow_fast_cfg.force_msync && !grow_fast_small_ram &&
@@ -23797,23 +23795,22 @@ DispatchSummary Engine::collect_dispatch_summary(int batch_slots) {
         DispatchPathState st{};
         st.name = "moe_agg";
 #if defined(STRATA_GPU_METAL)
-        const bool eligible = (ds.total_experts > 0 && supports_moe_agg());
-        if (!eligible) {
-            st.reason = "ineligible";
-            st.is_downgrade = opt_.moe_agg;
-        } else if (!opt_.moe_agg) {
-            st.reason = "disabled_by_option";
-        } else if (opt_.dump) {
-            st.reason = "disabled_by_option";
-            st.detail = "dump";
-            st.is_downgrade = true;
-        } else if (!ds.all_cached) {
-            st.reason = "excluded_by_not_all_cached";
-            st.is_downgrade = true;
-        } else {
-            st.active = true;
-            st.reason = "ok";
-        }
+        MetalMoeAggDispatchInputs in{};
+        in.total_experts = ds.total_experts;
+        in.supports_moe_agg = supports_moe_agg();
+        in.opt_moe_agg = opt_.moe_agg;
+        const char* agg_env = std::getenv("STRATA_METAL_MOE_AGG");
+        const bool agg_env_set = (agg_env != nullptr && *agg_env != '\0');
+        in.explicit_req = (agg_env_set || opt_.moe_agg_explicit) && opt_.moe_agg;
+        in.opt_dump = opt_.dump;
+        in.split_gpu = (split_ || next_ != nullptr);
+        in.reads_by_layer = reads_by_layer();
+        in.mm_rows_ok = mm_rows_active(n_embd_) && mm_rows_active(n_ff_exp_) && (n_embd_ % 64 == 0);
+        const bool mq_avail = (mq_ != nullptr) || metal_moe_mmq_deferred_.load(std::memory_order_acquire);
+        in.has_mmq = (mmq_ != nullptr && mq_avail);
+        in.read_rows_gt_rows = (read_rows_ > rows_);
+        in.all_cached = ds.all_cached;
+        st = evaluate_metal_moe_agg_dispatch(in);
 #elif defined(STRATA_USE_HIP) || defined(STRATA_GPU_SYCL)
         st.reason = "unsupported_backend";
 #else
@@ -23848,15 +23845,21 @@ DispatchSummary Engine::collect_dispatch_summary(int batch_slots) {
         in.co_reads_ok = co_reads();
         in.split_gpu = (next_ != nullptr || split_);
         in.reads_by_layer_ok = reads_by_layer();
+#if defined(STRATA_GPU_METAL)
+        const char* wr_raw = std::getenv("STRATA_POLY_BCO_WARM_RESUME");
+        in.warm_resume_req = (metal_detail::parse_optional_bool_str(wr_raw) == 1);
+        in.warm_resume_active = metal_detail::metal_bco_warm_resume_enabled_for_env(wr_raw);
+#else
         const char* wr_raw = std::getenv("STRATA_POLY_BCO_WARM_RESUME");
         const bool wr_env_set = (wr_raw != nullptr && *wr_raw != '\0');
         in.warm_resume_req = wr_env_set && parse_ttrace_bool_env(wr_raw);
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
         in.warm_resume_active =
             wr_env_set ? in.warm_resume_req : cuda_detail::active_cuda_tier_defaults().bco_warm_resume;
 #else
         in.warm_resume_active = in.warm_resume_req;
+#endif
 #endif
         const char* chunk_raw = std::getenv("STRATA_POLY_BCO_CHUNK");
         const bool chunk_env_set = (chunk_raw != nullptr && *chunk_raw != '\0');

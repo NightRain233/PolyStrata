@@ -4,6 +4,7 @@
 #include "strata/poly/kernels.hpp"
 #include "temp_mmap_buf.hpp"
 #if defined(STRATA_GPU_METAL)
+#include "sampler.hpp"
 #include "strata/gpu/metal.hpp"
 #include "../../metal/src/poly/gr_mpp_i8.hpp"
 #include "../../metal/src/poly/hw_topo.hpp"
@@ -4790,11 +4791,12 @@ void test_metal_temp_stage_reclaim_and_reseed() {
         }
     }
 
-    // 8. Opt-in proportional Metal deferred MMQ/mqx sizing (STRATA_METAL_MMQ_SIZED_ALLOC, Default-OFF):
-    //    (a) env parser + Default-OFF tier policy matrix across all tiers,
+    // 8. Proportional Metal deferred MMQ/mqx sizing (STRATA_METAL_MMQ_SIZED_ALLOC; default ON on apple9-m4-16g
+    //    and apple10-m5-16g under STRATA_METAL_AUTOTUNE, OFF on ungraduated tiers):
+    //    (a) env parser + tier policy matrix across graduated & ungraduated tiers,
     //    (b) compute_metal_moe_mmq_layout exact byte proportionality & flag combinations,
     //    (c) metal_mmq_target_rows bucketing & independence from scratch_sized_regrow,
-    //    (d) Default-OFF invariance (always allocates full rows_),
+    //    (d) Default-OFF invariance on ungraduated tiers (always allocates full rows_),
     //    (e) Sized materialize (64 -> 128, exact 1/8 full & mqx_bytes_),
     //    (f) In-prompt safe regrow (64 -> 200 -> 600 => 128 -> 256 -> 1024, drops held_xq_, 0 leak),
     //    (g) Release + re-materialize smaller on next turn (1024 -> release -> 64 -> 128),
@@ -4804,7 +4806,7 @@ void test_metal_temp_stage_reclaim_and_reseed() {
     {
         namespace md = strata::poly::metal_detail;
 
-        // (a) Env parser + Default-OFF tier policy matrix
+        // (a) Env parser + tier policy matrix across graduated & ungraduated tiers
         require(Engine::parse_metal_mmq_sized_alloc_env(nullptr) == -1,
                 "8a: unset STRATA_METAL_MMQ_SIZED_ALLOC returns -1");
         require(Engine::parse_metal_mmq_sized_alloc_env("") == -1,
@@ -4836,11 +4838,26 @@ void test_metal_temp_stage_reclaim_and_reseed() {
             m4_16g.gpu_gen = 16;
             m4_16g.gpu_cores = 10;
             m4_16g.host_ram_bytes = 16 * GiB;
+            md::MetalHwTopo m4_32g{};
+            m4_32g.is_apple10 = false;
+            m4_32g.gpu_gen = 16;
+            m4_32g.gpu_cores = 10;
+            m4_32g.host_ram_bytes = 32 * GiB;
+            md::MetalHwTopo m3_16g{};
+            m3_16g.is_apple10 = false;
+            m3_16g.gpu_gen = 15;
+            m3_16g.gpu_cores = 10;
+            m3_16g.host_ram_bytes = 16 * GiB;
             md::MetalHwTopo m3_24g{};
             m3_24g.is_apple10 = false;
             m3_24g.gpu_gen = 15;
             m3_24g.gpu_cores = 10;
             m3_24g.host_ram_bytes = 24 * GiB;
+            md::MetalHwTopo m3_pro_14c_24g{};
+            m3_pro_14c_24g.is_apple10 = false;
+            m3_pro_14c_24g.gpu_gen = 15;
+            m3_pro_14c_24g.gpu_cores = 14;
+            m3_pro_14c_24g.host_ram_bytes = 24 * GiB;
             md::MetalHwTopo a10_64g{};
             a10_64g.is_apple10 = true;
             a10_64g.gpu_gen = 17;
@@ -4859,7 +4876,7 @@ void test_metal_temp_stage_reclaim_and_reseed() {
 
             MetalEndReadTestEngine env_eng;
             env_eng.set_mmq_sized_alloc_env(-1);
-            for (const md::MetalHwTopo& t : {m4_16g, m3_24g, a10_64g, m5_10c_16g}) {
+            for (const md::MetalHwTopo& t : {m3_16g, m3_24g, m3_pro_14c_24g, m4_32g, a10_64g, m5_10c_16g}) {
                 md::set_hw_topo_override_for_test(&t);
                 md::set_metal_autotune_override_for_test(1);
                 require(!env_eng.test_mmq_sized_alloc_enabled(),
@@ -4882,10 +4899,46 @@ void test_metal_temp_stage_reclaim_and_reseed() {
             env_eng.set_mmq_sized_alloc_env(-1);
             md::set_hw_topo_override_for_test(&m4_16g);
             md::set_metal_autotune_override_for_test(1);
+            require(env_eng.test_mmq_sized_alloc_enabled(),
+                    "8a: unset STRATA_METAL_MMQ_SIZED_ALLOC resolves to true on m4_16g (autotune=1)");
+            md::set_metal_autotune_override_for_test(0);
+            require(!env_eng.test_mmq_sized_alloc_enabled(),
+                    "8a: autotune=0 rolls back STRATA_METAL_MMQ_SIZED_ALLOC on m4_16g");
+            md::set_metal_autotune_override_for_test(1);
+            env_eng.set_mmq_sized_alloc_env(0);
+            require(!env_eng.test_mmq_sized_alloc_enabled(), "8a: explicit =0 disables mmq_sized_alloc on m4_16g");
             env_eng.set_mmq_sized_alloc_env(1);
-            require(env_eng.test_mmq_sized_alloc_enabled(), "8a: explicit =1 enables mmq_sized_alloc");
+            md::set_hw_topo_override_for_test(&m3_24g);
+            require(env_eng.test_mmq_sized_alloc_enabled(), "8a: explicit =1 enables mmq_sized_alloc on non-graduated tier");
             env_eng.set_mmq_sized_alloc_env(0);
             require(!env_eng.test_mmq_sized_alloc_enabled(), "8a: explicit =0 disables mmq_sized_alloc");
+
+            // Direct Metal runtime branch matrix for STRATA_POLY_FAST_TOPP and STRATA_POLY_BCO_WARM_RESUME
+            // exercising the exact shared production resolvers.
+            auto check_fast_and_bco_matrix = [&](const char* label, const md::MetalHwTopo& topo, int at_mode,
+                                                 bool expect_default) {
+                md::set_hw_topo_override_for_test(&topo);
+                md::set_metal_autotune_override_for_test(at_mode);
+                for (const char* unset_v : {(const char*) nullptr, ""}) {
+                    require(strata::poly::Sampler::fast_topp_enabled_for_env(unset_v) == expect_default, label);
+                    require(md::metal_bco_warm_resume_enabled_for_env(unset_v) == expect_default, label);
+                }
+                for (const char* on_v : {"1", "on", "ON", "true", "TRUE", "yes", "YES"}) {
+                    require(strata::poly::Sampler::fast_topp_enabled_for_env(on_v), label);
+                    require(md::metal_bco_warm_resume_enabled_for_env(on_v), label);
+                }
+                for (const char* off_v : {"0", "off", "OFF", "false", "FALSE", "no", "NO", "invalid", "2", "trueish"}) {
+                    require(!strata::poly::Sampler::fast_topp_enabled_for_env(off_v), label);
+                    require(!md::metal_bco_warm_resume_enabled_for_env(off_v), label);
+                }
+            };
+            check_fast_and_bco_matrix("8a: m4_16g autotune=1", m4_16g, 1, true);
+            check_fast_and_bco_matrix("8a: m4_16g autotune=0", m4_16g, 0, false);
+            check_fast_and_bco_matrix("8a: m3_16g autotune=1", m3_16g, 1, false);
+            check_fast_and_bco_matrix("8a: m3_24g autotune=1", m3_24g, 1, false);
+            check_fast_and_bco_matrix("8a: m4_32g autotune=1", m4_32g, 1, false);
+            check_fast_and_bco_matrix("8a: a10_64g autotune=1", a10_64g, 1, false);
+            check_fast_and_bco_matrix("8a: m5_8c_16g autotune=1", m5_8c_16g, 1, false);
         }
 
         // (b) compute_metal_moe_mmq_layout proportionality & flag matrix
@@ -4984,19 +5037,18 @@ void test_metal_temp_stage_reclaim_and_reseed() {
                                                  /*custom_moe=*/false, /*mixed_tiles=*/true, /*has_mqx=*/true);
             const uint64_t dev_base = eng.tracked_dev_bytes();
 
-            // (d) Default-OFF invariance on non-graduated tier (m4_16g: unset -1 and explicit 0 both allocate
+            // (d) Default-OFF invariance on non-graduated tier (m3_pro_14c_24g: unset -1 and explicit 0 both allocate
             //     full rows_=1024 even for min_rows=64)
             {
-                namespace md = strata::poly::metal_detail;
-                md::MetalHwTopo m4_16g{};
-                m4_16g.is_apple10 = false;
-                m4_16g.gpu_gen = 16;
-                m4_16g.gpu_cores = 10;
-                m4_16g.host_ram_bytes = uint64_t(16) << 30;
+                md::MetalHwTopo m3_pro_14c_24g{};
+                m3_pro_14c_24g.is_apple10 = false;
+                m3_pro_14c_24g.gpu_gen = 15;
+                m3_pro_14c_24g.gpu_cores = 14;
+                m3_pro_14c_24g.host_ram_bytes = 24 * GiB;
                 struct TopoReset {
                     ~TopoReset() { md::set_hw_topo_override_for_test(nullptr); }
                 } topo_reset;
-                md::set_hw_topo_override_for_test(&m4_16g);
+                md::set_hw_topo_override_for_test(&m3_pro_14c_24g);
                 for (int off_env : {-1, 0}) {
                     eng.set_mmq_sized_alloc_env(off_env);
                     eng.call_ensure_deferred_mmq(64);

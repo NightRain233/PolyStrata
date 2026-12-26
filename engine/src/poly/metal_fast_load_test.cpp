@@ -90,6 +90,71 @@ void test_parse_explicit_threads() {
     }
 }
 
+void test_resolve_grow_fast_load_config() {
+    struct AutoCase {
+        unsigned hw;
+        int expected;
+    };
+    const AutoCase cases[] = {
+        {0u, 1},
+        {1u, 1},
+        {2u, 2},
+        {4u, 2},
+        {8u, 4},
+        {10u, 5},
+        {14u, 7},
+        {16u, 8},
+        {32u, 8},
+    };
+    const char* unset_vals[] = {nullptr, "", " ", "\t\r\n", "  \t \n "};
+    const char* explicit_off_vals[] = {"0", "00", "off", "OFF", "Off", "false", "FALSE", " false "};
+    const char* invalid_vals[] = {
+        "garbage", "-1", "-4", "+4", "4x", "1.5", "msync2",
+        "0123456789012345678901234567890123456789",
+    };
+
+    for (const AutoCase& tc : cases) {
+        // Unset / whitespace-only follows tier_default.
+        for (const char* v : unset_vals) {
+            CHECK((resolve_metal_grow_fast_load_config(v, tc.hw, /*tier_default=*/false) ==
+                   MetalFastLoadConfig{0, false}));
+            CHECK((resolve_metal_grow_fast_load_config(v, tc.hw, /*tier_default=*/true) ==
+                   MetalFastLoadConfig{tc.expected, false}));
+        }
+        // Explicit off forces off even when tier_default=true.
+        for (const char* v : explicit_off_vals) {
+            CHECK((resolve_metal_grow_fast_load_config(v, tc.hw, /*tier_default=*/false) ==
+                   MetalFastLoadConfig{0, false}));
+            CHECK((resolve_metal_grow_fast_load_config(v, tc.hw, /*tier_default=*/true) ==
+                   MetalFastLoadConfig{0, false}));
+        }
+        // Invalid values fail safe to off even when tier_default=true.
+        for (const char* v : invalid_vals) {
+            CHECK((resolve_metal_grow_fast_load_config(v, tc.hw, /*tier_default=*/false) ==
+                   MetalFastLoadConfig{0, false}));
+            CHECK((resolve_metal_grow_fast_load_config(v, tc.hw, /*tier_default=*/true) ==
+                   MetalFastLoadConfig{0, false}));
+        }
+        // Explicit on / msync / thread count override both tier_default=false and tier_default=true.
+        for (bool td : {false, true}) {
+            CHECK((resolve_metal_grow_fast_load_config("1", tc.hw, td) == MetalFastLoadConfig{tc.expected, false}));
+            CHECK((resolve_metal_grow_fast_load_config("auto", tc.hw, td) == MetalFastLoadConfig{tc.expected, false}));
+            CHECK((resolve_metal_grow_fast_load_config("msync", tc.hw, td) == MetalFastLoadConfig{tc.expected, true}));
+            CHECK((resolve_metal_grow_fast_load_config(" STRICT ", tc.hw, td) ==
+                   MetalFastLoadConfig{tc.expected, true}));
+            CHECK((resolve_metal_grow_fast_load_config("4", tc.hw, td) == MetalFastLoadConfig{4, false}));
+            CHECK((resolve_metal_grow_fast_load_config(" 8 ", tc.hw, td) == MetalFastLoadConfig{8, false}));
+            CHECK((resolve_metal_grow_fast_load_config("99", tc.hw, td) == MetalFastLoadConfig{16, false}));
+        }
+    }
+
+    // Verified 16 GiB M4 tier default resolves to auto threads + PerSlabMsync drop mode.
+    const MetalFastLoadConfig m4_cfg = resolve_metal_grow_fast_load_config(nullptr, 10u, /*tier_default=*/true);
+    CHECK((m4_cfg == MetalFastLoadConfig{5, false}));
+    CHECK(resolve_metal_fast_load_drop_mode(m4_cfg, /*is_small_ram=*/true, /*madvise_safe=*/false) ==
+          MetalFastLoadDropMode::PerSlabMsync);
+}
+
 void test_madvise_safe() {
     constexpr size_t GiB = size_t(1) << 30;
     constexpr size_t kMax = std::numeric_limits<size_t>::max();
@@ -428,6 +493,7 @@ int main() {
     test_parse_off_and_invalid();
     test_parse_auto_and_msync();
     test_parse_explicit_threads();
+    test_resolve_grow_fast_load_config();
     test_madvise_safe();
     test_resolve_drop_mode();
     test_coalesce_basic_and_subpage();

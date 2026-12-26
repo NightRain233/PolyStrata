@@ -537,6 +537,64 @@ inline DispatchPathState evaluate_gr_norm_q8_dispatch(const GrNormQ8DispatchInpu
     return st;
 }
 
+/// Pure inputs for Metal startup moe_agg dispatch classification.
+struct MetalMoeAggDispatchInputs {
+    int total_experts = 0;
+    bool supports_moe_agg = false;
+    bool opt_moe_agg = false;
+    bool explicit_req = false;
+    bool opt_dump = false;
+    bool split_gpu = false;
+    bool reads_by_layer = true;
+    bool mm_rows_ok = true;
+    bool has_mmq = true;
+    bool read_rows_gt_rows = true;
+    bool all_cached = false;
+};
+
+/// Pure classification of Metal moe_agg dispatch state and downgrades.
+/// Whole-layer token-aggregated streaming MoE runs on both all-cached and partial-cache Metal Macs
+/// whenever the static Engine::read() admission gates hold.
+inline DispatchPathState evaluate_metal_moe_agg_dispatch(const MetalMoeAggDispatchInputs& in) {
+    DispatchPathState st{};
+    st.name = "moe_agg";
+    const bool eligible = (in.total_experts > 0 && in.supports_moe_agg);
+    if (!eligible) {
+        st.reason = "ineligible";
+        st.is_downgrade = in.explicit_req;
+    } else if (!in.opt_moe_agg) {
+        st.reason = "disabled_by_option";
+    } else if (in.opt_dump) {
+        st.reason = "disabled_by_option";
+        st.detail = "dump";
+        st.is_downgrade = true;
+    } else if (in.split_gpu) {
+        st.reason = "split_gpu";
+        st.is_downgrade = true;
+    } else if (!in.reads_by_layer) {
+        st.reason = "ineligible";
+        st.detail = "reads_by_layer";
+        st.is_downgrade = in.explicit_req;
+    } else if (!in.mm_rows_ok) {
+        st.reason = "ineligible";
+        st.detail = "mm_rows_off";
+        st.is_downgrade = in.explicit_req;
+    } else if (!in.has_mmq) {
+        st.reason = "ineligible";
+        st.detail = "no_mmq";
+        st.is_downgrade = in.explicit_req;
+    } else if (!in.read_rows_gt_rows) {
+        st.reason = "ineligible";
+        st.detail = "read_rows_cap";
+        st.is_downgrade = in.explicit_req;
+    } else {
+        st.active = true;
+        st.reason = "ok";
+        if (!in.all_cached) st.detail = "partial_cache";
+    }
+    return st;
+}
+
 /// Engine-wide startup dispatch summary emitted once under --trace-events / STRATA_TRACE_EVENTS=1.
 struct DispatchSummary {
     std::string backend;

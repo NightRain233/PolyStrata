@@ -90,6 +90,20 @@ inline MetalFastLoadConfig parse_metal_fast_load_env(const char* raw, unsigned h
     return {};
 }
 
+// Resolve STRATA_METAL_GROW_FAST_LOAD against a Metal tier default:
+//   - unset / whitespace-only: follow `tier_default` (auto threads + RAM-tier drop policy when true, else off)
+//   - any non-empty env value: delegate to parse_metal_fast_load_env() (explicit 0/off/false or invalid -> off;
+//     1/on/auto/true/msync/strict/2..16 explicitly override).
+inline MetalFastLoadConfig resolve_metal_grow_fast_load_config(
+    const char* raw, unsigned hw_threads, bool tier_default) noexcept {
+    if (raw) {
+        while (*raw == ' ' || *raw == '\t' || *raw == '\r' || *raw == '\n') ++raw;
+        if (*raw != '\0') return parse_metal_fast_load_env(raw, hw_threads);
+    }
+    return tier_default ? MetalFastLoadConfig{metal_fast_load_auto_threads(hw_threads), false}
+                        : MetalFastLoadConfig{};
+}
+
 constexpr size_t kMetalFastLoadMadviseMinRamBytes = size_t(96) << 30;
 constexpr size_t kMetalFastLoadMadviseHeadroomBytes = size_t(16) << 30;
 

@@ -6,6 +6,9 @@
 #ifndef STRATA_POLY_SAMPLER_STANDALONE
 #include "engine.hpp"
 #endif
+#if defined(STRATA_GPU_METAL) && !defined(STRATA_POLY_SAMPLER_STANDALONE)
+#include "../../metal/src/poly/hw_topo.hpp"
+#endif
 #include "gpu_topk.hpp"
 
 #if defined(_MSC_VER)
@@ -211,19 +214,13 @@ public:
     NonFiniteLogitStats nonfinite_stats() const noexcept { return nonfinite_stats_; }
     void reset_nonfinite_stats() noexcept { nonfinite_stats_ = {}; }
 
+    static bool fast_topp_enabled_for_env(const char* raw) noexcept {
+        return fast_topp_enabled_for_state(parse_fast_topp_env_str(raw));
+    }
+
     static bool fast_topp_enabled() noexcept {
-        static const int env = []() noexcept {
-            const char* v = std::getenv("STRATA_POLY_FAST_TOPP");
-            if (!v || !*v) return -1;
-            return (v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y') ? 1 : 0;
-        }();
-        if (env >= 0) return env != 0;
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
-    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
-        return cuda_detail::active_cuda_tier_defaults().fast_topp;
-#else
-        return false;
-#endif
+        static const int env = parse_fast_topp_env_str(std::getenv("STRATA_POLY_FAST_TOPP"));
+        return fast_topp_enabled_for_state(env);
     }
 
     void set_fast_topp(bool on) noexcept { fast_topp_mode_ = on ? 1 : 0; }
@@ -488,6 +485,29 @@ private:
         if (v == -INFINITY) return -INFINITY;
         ++bad_count;
         return -INFINITY;
+    }
+
+    static int parse_fast_topp_env_str(const char* raw) noexcept {
+#if defined(STRATA_GPU_METAL) && !defined(STRATA_POLY_SAMPLER_STANDALONE)
+        return metal_detail::parse_optional_bool_str(raw);
+#else
+        if (!raw || !*raw) return -1;
+        return (raw[0] == '1' || raw[0] == 't' || raw[0] == 'T' || raw[0] == 'y' || raw[0] == 'Y') ? 1 : 0;
+#endif
+    }
+
+    static bool fast_topp_enabled_for_state(int env) noexcept {
+#if defined(STRATA_GPU_METAL) && !defined(STRATA_POLY_SAMPLER_STANDALONE)
+        return metal_detail::resolve_metal_bool_override(env, metal_detail::metal_tier_defaults_now().fast_topp);
+#else
+        if (env >= 0) return env != 0;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+        return cuda_detail::active_cuda_tier_defaults().fast_topp;
+#else
+        return false;
+#endif
+#endif
     }
 
     bool use_fast_topp() const noexcept {

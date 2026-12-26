@@ -306,6 +306,7 @@ MetalTierDefaults metal_tier_defaults(const MetalHwTopo& topo, bool autotune) no
             d.qsa_hk_qkv_overlap = true;
             d.short_read_no_stage_max = 31;
             d.scratch_sized_regrow = true;
+            d.mmq_sized_alloc = true;
             d.stream_warmup_rounds = 4;
             d.partial_auto_window = 3;
             d.step_bell = true;
@@ -313,6 +314,9 @@ MetalTierDefaults metal_tier_defaults(const MetalHwTopo& topo, bool autotune) no
             d.radix_tail_mark = true;
             d.df2_q4 = true;
             d.df2_cb_q4 = true;
+            d.fast_topp = true;
+            d.bco_warm_resume = true;
+            d.grow_fast_load = true;
         }
         return d;
     }

@@ -27062,9 +27062,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "poly/metal",
-   "note": "Opt-in parallel Metal expert cache slab and recycled-slot growth in metal_grow_cache() with per-batch/per-slab coalesced page release (0/off/false=default sequential, 1/on/auto=parallel with madvise only on >=96 GiB Macs with >=2x+16 GiB headroom else msync, msync/strict=parallel+forced msync, 2..16=explicit thread count; default OFF on all hardware tiers).",
+   "note": "Parallel Metal expert cache slab and recycled-slot growth in metal_grow_cache() with per-batch/per-slab coalesced page release (0/off/false=sequential, 1/on/auto=parallel with madvise only on >=96 GiB Macs with >=2x+16 GiB headroom else msync, msync/strict=parallel+forced msync, 2..16=explicit thread count). Default ON (auto threads) on verified Apple9 M4 <= 24 GiB (apple9-m4-16g) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers (including apple9-m3-24g and apple10-64g+). Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back; =1/auto/msync/2..16 to opt in on other tiers.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -28895,7 +28895,7 @@
    "last_date": "",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Proportional Metal deferred MoE MMQ/mqx allocation buckets ({128, 256, 512, rows_}) instead of materializing full prompt-batch rows_ on short prompts, with safe in-prompt regrow on larger batches. Default ON on verified Apple10 M5 16 GiB (apple10-m5-16g) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back; =1 to opt in on other tiers.",
+   "note": "Proportional Metal deferred MoE MMQ/mqx allocation buckets ({128, 256, 512, rows_}) instead of materializing full prompt-batch rows_ on short prompts, with safe in-prompt regrow on larger batches. Default ON on verified Apple9 M4 <= 24 GiB (apple9-m4-16g) and verified Apple10 M5 16 GiB (apple10-m5-16g) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers (including apple9-m3-24g and apple10-64g+). Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back; =1 to opt in on other tiers.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -47659,7 +47659,7 @@
    "last_date": null,
    "status": "rollback",
    "owner": "poly-engine",
-   "note": "Pass-0 warm GPU-resident follower resumption in batch co_read scheduling. Default ON on verified sm120-96g-linux and sm89-24g-linux-resident under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
+   "note": "Pass-0 warm GPU-resident follower resumption in batch co_read scheduling. Default ON on verified CUDA tiers (sm120-96g-linux and sm89-24g-linux-resident under STRATA_CUDA_AUTOTUNE) and Metal verified Apple9 M4 <= 24 GiB (apple9-m4-16g under STRATA_METAL_AUTOTUNE); OFF on other tiers. Set =0 (or STRATA_CUDA_AUTOTUNE=0 / STRATA_METAL_AUTOTUNE=0) to roll back; =1 to opt in on other tiers.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -51868,7 +51868,7 @@
    "last_date": "2026-12-24",
    "status": "rollback",
    "owner": "poly",
-   "note": "Fast top-p/top-k host sampler shortlist path. Default ON on verified sm120-8g-wddm-32g, sm120-96g-linux, sm89-24g-linux-resident, and sm89-24g-linux-partial under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
+   "note": "Fast top-p/top-k host sampler shortlist path (exact O(V) interval-certified top_p nucleus reduction). Default ON on verified CUDA tiers (sm120-8g-wddm-32g, sm120-96g-linux, sm89-24g-linux-resident, and sm89-24g-linux-partial under STRATA_CUDA_AUTOTUNE) and Metal verified Apple9 M4 <= 24 GiB (apple9-m4-16g under STRATA_METAL_AUTOTUNE); OFF on other Metal/CUDA tiers (including apple9-m3-24g and apple10-64g+), HIP, and SYCL. Set =0 (or STRATA_CUDA_AUTOTUNE=0 / STRATA_METAL_AUTOTUNE=0) to roll back; =1 to opt in on other tiers.",
    "retire_after": "",
    "retired_in": ""
   },
