@@ -756,20 +756,140 @@ int test_expert_e2e_parity(bool fmopa_mode) {
 }
 
 int test_fmopa_policy_and_edge_cases() {
-    std::printf("\n=== Test 1b: Opt-in Direct ARM SME2 FMOPA Policy & Edge Cases ===\n");
+    std::printf("\n=== Test 1b: Direct ARM SME2 FMOPA Tri-State Policy & Edge Cases ===\n");
     int failures = 0;
 
-    // Policy check 1 (before touching any override): Default-OFF when STRATA_POLY_SME_FMOPA is unset/empty.
-    const char* raw_env = std::getenv("STRATA_POLY_SME_FMOPA");
-    if (!raw_env || !*raw_env) {
-        if (p::sme_fmopa_enabled()) {
-            std::printf("  FAIL: Default-OFF violation: sme_fmopa_enabled() returned true with unset env\n");
-            ++failures;
-        } else {
-            std::printf("  %-52s: [PASS]\n", "Policy: Default-OFF (env unset, fresh state)");
+    // (a) parse_sme_fmopa_env: nullptr/empty/auto -> -1; truthy -> 1; falsy/invalid -> 0 (fail-closed)
+    {
+        struct EnvCase {
+            const char* raw;
+            int want;
+        };
+        const EnvCase cases[] = {
+            {nullptr, -1}, {"", -1},      {"auto", -1},  {"AUTO", -1},
+            {"1", 1},      {"on", 1},     {"TRUE", 1},   {"yes", 1},
+            {"0", 0},      {"off", 0},    {"FALSE", 0},  {"no", 0},
+            {"invalid", 0},{" 1", 0},     {"2", 0},
+        };
+        int bad = 0;
+        for (const EnvCase& c : cases) {
+            const int got = p::parse_sme_fmopa_env(c.raw);
+            if (got != c.want) {
+                std::printf("  FAIL: parse_sme_fmopa_env(%s) got=%d want=%d\n",
+                            c.raw ? c.raw : "<null>", got, c.want);
+                ++bad;
+            }
         }
+        failures += bad;
+        std::printf("  %-52s: %s\n", "Policy: parse_sme_fmopa_env (15 cases)", bad == 0 ? "[PASS]" : "[FAIL]");
+    }
+
+    // (a2) parse_sme_autotune_env: nullptr/empty/truthy/auto/refresh -> true; falsy/invalid -> false (fail-closed)
+    {
+        struct AutoCase {
+            const char* raw;
+            bool want;
+        };
+        const AutoCase cases[] = {
+            {nullptr, true},   {"", true},        {"1", true},       {"on", true},
+            {"TRUE", true},    {"yes", true},     {"auto", true},    {"AUTO", true},
+            {"refresh", true}, {"REFRESH", true}, {"0", false},      {"off", false},
+            {"FALSE", false},  {"no", false},     {"invalid", false},{" 1", false},
+            {"2", false},
+        };
+        int bad = 0;
+        for (const AutoCase& c : cases) {
+            const bool got = p::parse_sme_autotune_env(c.raw);
+            if (got != c.want) {
+                std::printf("  FAIL: parse_sme_autotune_env(%s) got=%d want=%d\n",
+                            c.raw ? c.raw : "<null>", (int) got, (int) c.want);
+                ++bad;
+            }
+        }
+        failures += bad;
+        std::printf("  %-52s: %s\n", "Policy: parse_sme_autotune_env (17 cases)", bad == 0 ? "[PASS]" : "[FAIL]");
+    }
+
+    // (b) parse_macos_major_version: valid prefixes vs fail-closed malformed/out-of-range inputs
+    {
+        struct VerCase {
+            const char* raw;
+            int want;
+        };
+        const VerCase cases[] = {
+            {"27.2.1", 27}, {"26.7.3", 26}, {"15.0", 15},   {"27", 27},
+            {"", 0},        {nullptr, 0},   {"27abc", 0},   {"-27", 0},
+            {" 27.0", 0},   {"99999", 0},   {"0.1", 0},     {".27", 0},
+            {"+27", 0},     {"1000.0", 0},  {"999.0", 999},
+        };
+        int bad = 0;
+        for (const VerCase& c : cases) {
+            const int got = p::parse_macos_major_version(c.raw);
+            if (got != c.want) {
+                std::printf("  FAIL: parse_macos_major_version(%s) got=%d want=%d\n",
+                            c.raw ? c.raw : "<null>", got, c.want);
+                ++bad;
+            }
+        }
+        failures += bad;
+        std::printf("  %-52s: %s\n", "Policy: parse_macos_major_version (15 cases)", bad == 0 ? "[PASS]" : "[FAIL]");
+    }
+
+    // (c) resolve_sme_fmopa_enabled: full truth table
+    {
+        int bad = 0;
+        for (int env_tri : {-1, 0, 1}) {
+            for (bool supported : {false, true}) {
+                for (bool autotune_on : {false, true}) {
+                    for (int macos_major : {0, 15, 26, 27, 28}) {
+                        const bool want =
+                            supported && (env_tri == 1 || (env_tri < 0 && autotune_on && macos_major >= 27));
+                        const bool got = p::resolve_sme_fmopa_enabled(env_tri, supported, autotune_on, macos_major);
+                        if (got != want) {
+                            std::printf(
+                                "  FAIL: resolve(env=%d, sup=%d, auto=%d, os=%d) got=%d want=%d\n",
+                                env_tri, (int) supported, (int) autotune_on, macos_major, (int) got, (int) want);
+                            ++bad;
+                        }
+                    }
+                }
+            }
+        }
+        if (p::resolve_sme_fmopa_enabled(2, true, true, 27)) {
+            std::printf("  FAIL: resolve(env=2, sup=1, auto=1, os=27) expected false\n");
+            ++bad;
+        }
+        failures += bad;
+        std::printf("  %-52s: %s\n", "Policy: resolve_sme_fmopa_enabled truth table", bad == 0 ? "[PASS]" : "[FAIL]");
+    }
+
+    // (d) Live host check (before touching any override)
+    const int host_os_major = p::sme_macos_major_version();
+    const bool host_default = p::sme_fmopa_enabled();
+    const bool host_supported = p::sme_fmopa_supported();
+    std::printf("  (host macos_major=%d, sme_fmopa_supported=%d, sme_fmopa_enabled=%d)\n",
+                host_os_major, (int) host_supported, (int) host_default);
+#if defined(__APPLE__)
+    if (host_os_major < 11) {
+        std::printf("  FAIL: host macos_major=%d < 11 (sysctlbyname kern.osproductversion failed?)\n",
+                    host_os_major);
+        ++failures;
     } else {
-        std::printf("  (env STRATA_POLY_SME_FMOPA='%s' set externally; verifying explicit overrides)\n", raw_env);
+        std::printf("  %-52s: [PASS]\n", "Policy: host macos_major >= 11 on Apple");
+    }
+#endif
+    const char* raw_env = std::getenv("STRATA_POLY_SME_FMOPA");
+    const char* raw_auto = std::getenv("STRATA_METAL_AUTOTUNE");
+    const bool want = p::resolve_sme_fmopa_enabled(
+        p::parse_sme_fmopa_env(raw_env), host_supported, p::parse_sme_autotune_env(raw_auto), host_os_major);
+    if (host_default != want) {
+        std::printf(
+            "  FAIL: host sme_fmopa_enabled()=%d != resolved policy %d (env='%s', auto='%s', os=%d, sup=%d)\n",
+            (int) host_default, (int) want, raw_env ? raw_env : "", raw_auto ? raw_auto : "",
+            host_os_major, (int) host_supported);
+        ++failures;
+    } else {
+        std::printf("  %-52s: [PASS]\n", "Policy: live host default matches env+OS matrix");
     }
 
     // Policy check 2: override=0 always forces OFF.
