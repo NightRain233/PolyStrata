@@ -96,6 +96,7 @@
 #include "kv_restore_clear.hpp"
 #if defined(STRATA_GPU_METAL)
 #include "metal_fast_load.hpp"
+#include "metal_uma_swap.hpp"
 #include "qwen4_ple_mtp.hpp"
 #include "strata/gpu/metal.hpp"
 #include "strata/poly/metal_repack.hpp"
@@ -1775,6 +1776,7 @@ struct Engine::Swap {
     cudaEvent_t done = nullptr;    // marks its upload
     int32_t from = -1;             // the pool_ slot it is copied from, held (pool_pin_) until it has arrived
     bool mapped = true;            // else read from the files
+    bool uncached = false;         // Metal UMA: snapshotted before kept_ mutation (stage_expert_uncached || pool_uncached_)
     int64_t takes = -1;            // the expert (layer * n_expert + expert) given its place in kept_, or -1
     int64_t gets = -1;             // the expert given `from` once it has arrived, or -1
     const uint8_t* mirror = nullptr;   // its slot in the mirror, uploaded from there; given back once it has arrived
@@ -1782,6 +1784,7 @@ struct Engine::Swap {
     int64_t out = -1;              // that expert (layer * n_expert + expert)
     cudaEvent_t freed = nullptr;   // card_far_: the expert it replaces is in its spare already, copied on st_
     bool wait_freed = false;
+    bool uma_done = false;         // Metal UMA direct host write completed without swap_st_ GPU events
 };
 
 struct Engine::AsyncRank {
@@ -5492,6 +5495,8 @@ size_t Engine::metal_shrink_cache(size_t target_bytes) {
         s.takes = -1;
         s.adds = false;
         s.wait_freed = false;
+        s.uma_done = false;
+        s.uncached = false;
     }
     std::fill(coming_.begin(), coming_.end(), (uint8_t) 0);
     refill_.clear();
@@ -10448,7 +10453,8 @@ void Engine::settle_swaps(bool drain_loan) {
         return !swap_error_.empty();
     };
     for (int j = 0; j < n_swap_; ++j)
-        while (swap_[(size_t) j].at.load() == Swap::kAsked && !failed()) std::this_thread::yield();
+        while (swap_[(size_t) j].at.load(std::memory_order_acquire) == Swap::kAsked && !failed())
+            std::this_thread::yield();
     if (failed()) {
         std::string err;
         {
@@ -14291,6 +14297,12 @@ void Engine::start_swaps() {
     }
     recent_.assign(use_.size(), 0.f);
     coming_.assign(use_.size(), 0);
+#if defined(STRATA_GPU_METAL)
+    if (metal_uma_swap_enabled()) {
+        std::fprintf(stderr,
+                     "strata-poly: Metal UMA direct expert swap active (STRATA_METAL_UMA_SWAP=0 to disable)\n");
+    }
+#endif
     follower_ = std::thread([this] { follow_loop(); });
     start_async_ranker();
 }
@@ -14877,6 +14889,8 @@ void Engine::resize_card_cache(int mib) {
         s.takes = -1;
         s.adds = false;
         s.wait_freed = false;
+        s.uma_done = false;
+        s.uncached = false;
     }
     const int new_reserve_opt = mib < 0 ? asked_reserve_mib_ : mib;
     if (slab_experts_enabled()) {
@@ -17865,7 +17879,7 @@ void Engine::follow_loop() {
         swap_cv_.notify_all();
         swap_cv_.wait(lk, [&] {
             for (int j = 0; j < n_swap_ && !s; ++j)
-                if (swap_[(size_t) j].at.load() == Swap::kAsked) s = &swap_[(size_t) j];
+                if (swap_[(size_t) j].at.load(std::memory_order_acquire) == Swap::kAsked) s = &swap_[(size_t) j];
             return swap_quit_ || s;
         });
         if (swap_quit_) return;
@@ -17876,6 +17890,9 @@ void Engine::follow_loop() {
         // more experts.
         const int32_t from = s->from;
         const bool mapped = s->mapped;
+#if defined(STRATA_GPU_METAL)
+        const bool use_uncached = s->uncached;
+#endif
         const int64_t takes = s->takes;
         const uint8_t* const warm = warm_pin_.empty() ? nullptr : warm_pin_[(size_t) s->il * n_expert_ + s->e];
         const bool from_warm = !s->mirror && warm;
@@ -17885,8 +17902,96 @@ void Engine::follow_loop() {
         lk.unlock();
         const Layer& L = layers_[(size_t) s->il];
         const size_t e = (size_t) s->e, gu = L.gu_bytes, gu2 = L.gu2();
-        uint8_t* const h = swap_pin_[b];
+        const auto enqueue_takes = [&] {
+            // Its pages are copied: they go, and those of the expert that takes its place come, by the read
+            // threads.  Here they held the uploads up while the cache was busiest, in the first answer.
+            const Layer& T = layers_[(size_t) takes / (size_t) n_expert_];
+            const int te = (int) (takes % n_expert_);
+            std::vector<PoolJob> jobs;
+            const auto as = [&](int32_t k) {
+                return [&jobs, k](const uint8_t* p, size_t n) { jobs.push_back({nullptr, p, n, k}); };
+            };
+            if (!L.exp_owned_mem) expert_bytes(L, (int) e, (int) e + 1, as(kDrop));
+            if (!T.exp_owned_mem) expert_bytes(T, te, te + 1, as(kTouch));
+            if (!jobs.empty()) {
+                {
+                    std::lock_guard<std::mutex> l(pool_m_);
+                    pool_pages_.insert(pool_pages_.end(), jobs.begin(), jobs.end());
+                    pool_n_.fetch_add((int) jobs.size(), std::memory_order_release);
+                }
+                pool_cv_.notify_all();
+            }
+        };
         cudaError_t err = cudaSuccess;
+#if defined(STRATA_GPU_METAL)
+        uint8_t* const slot_hv =
+            (metal_uma_swap_enabled() && !spare) ? static_cast<uint8_t*>(gpu::host_view(s->slot)) : nullptr;
+        uint8_t* const uma_dst =
+            should_use_metal_uma_swap(metal_uma_swap_enabled(), slot_hv != nullptr, spare != nullptr) ? slot_hv
+                                                                                                      : nullptr;
+        if (uma_dst != nullptr) {
+            {
+                PhaseProfScope prof_swap(ProfPhase::AuxOverlap, ProfQueue::Transfer, 0, true);
+                if (wait_freed) err = cudaEventSynchronize(s->freed);
+                if (err == cudaSuccess) {
+                    const size_t total_bytes = gu2 + L.d_bytes;
+                    if (mirrored) {
+                        std::memcpy(uma_dst, mirrored, total_bytes);
+                        prof_swap.add_bytes(uint64_t(total_bytes));
+                        swap_htod_bytes_.fetch_add((int64_t) total_bytes, std::memory_order_relaxed);
+                        swap_htod_count_.fetch_add(1, std::memory_order_relaxed);
+                        if (from_warm) warm_pin_swaps_.fetch_add(1, std::memory_order_relaxed);
+                    } else if (bulk_pin_has(s->il, s->e)) {
+                        std::memcpy(uma_dst, bulk_pin_gu(s->il, s->e), gu2);
+                        std::memcpy(uma_dst + gu2, bulk_pin_d(s->il, s->e), L.d_bytes);
+                        prof_swap.add_bytes(uint64_t(total_bytes));
+                        swap_htod_bytes_.fetch_add((int64_t) total_bytes, std::memory_order_relaxed);
+                        swap_htod_count_.fetch_add(2, std::memory_order_relaxed);
+                    } else if (from >= 0) {
+                        std::memcpy(uma_dst, pool_at((size_t) from), total_bytes);
+                        prof_swap.add_bytes(uint64_t(total_bytes));
+                        swap_htod_bytes_.fetch_add((int64_t) total_bytes, std::memory_order_relaxed);
+                        swap_htod_count_.fetch_add(1, std::memory_order_relaxed);
+                    } else {
+                        const auto get_uma = [&](uint8_t* dst, const uint8_t* src, size_t n) {
+                            if (use_uncached) {
+                                if (!read_file(dst, src, n, /*copy=*/false, /*uncached=*/true))
+                                    std::memcpy(dst, src, n);
+                            } else if (mapped || !read_file(dst, src, n)) {
+                                std::memcpy(dst, src, n);
+                            }
+                        };
+                        if (L.fused_gate_up()) {
+                            get_uma(uma_dst, L.exp_gate + e * L.gu_stride, gu2);
+                        } else {
+                            get_uma(uma_dst, L.exp_gate + e * L.gu_stride, gu);
+                            get_uma(uma_dst + gu, L.exp_up + e * L.u_stride, L.u_bytes);
+                        }
+                        get_uma(uma_dst + gu2, L.exp_down + e * L.d_bytes, L.d_bytes);
+                        prof_swap.add_bytes(uint64_t(total_bytes));
+                        swap_htod_bytes_.fetch_add((int64_t) total_bytes, std::memory_order_relaxed);
+                        swap_htod_count_.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    metal_detail::metal_dense_i8_wcache_invalidate_range(s->slot, total_bytes);
+                    if (takes >= 0) enqueue_takes();
+                    std::atomic_thread_fence(std::memory_order_release);
+                    s->uma_done = true;
+                } else {
+                    prof_swap.cancel();
+                }
+            }
+            lk.lock();
+            if (err != cudaSuccess) {
+                swap_error_ = cudaGetErrorString(err);
+                swap_busy_ = false;
+                swap_cv_.notify_all();
+                return;
+            }
+            s->at.store(Swap::kSent, std::memory_order_release);
+            continue;
+        }
+#endif
+        uint8_t* const h = swap_pin_[b];
         {
         PhaseProfScope prof_swap(ProfPhase::AuxOverlap, ProfQueue::Transfer, 0, true);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
@@ -17952,28 +18057,7 @@ void Engine::follow_loop() {
                 swap_htod_count_.fetch_add(1, std::memory_order_relaxed);
             }
         }
-        if (err == cudaSuccess) {
-            if (takes >= 0) {
-                // Its pages are copied: they go, and those of the expert that takes its place come, by the read
-                // threads.  Here they held the uploads up while the cache was busiest, in the first answer.
-                const Layer& T = layers_[(size_t) takes / (size_t) n_expert_];
-                const int te = (int) (takes % n_expert_);
-                std::vector<PoolJob> jobs;
-                const auto as = [&](int32_t k) {
-                    return [&jobs, k](const uint8_t* p, size_t n) { jobs.push_back({nullptr, p, n, k}); };
-                };
-                if (!L.exp_owned_mem) expert_bytes(L, (int) e, (int) e + 1, as(kDrop));
-                if (!T.exp_owned_mem) expert_bytes(T, te, te + 1, as(kTouch));
-                if (!jobs.empty()) {
-                    {
-                        std::lock_guard<std::mutex> l(pool_m_);
-                        pool_pages_.insert(pool_pages_.end(), jobs.begin(), jobs.end());
-                        pool_n_.fetch_add((int) jobs.size(), std::memory_order_release);
-                    }
-                    pool_cv_.notify_all();
-                }
-            }
-        }
+        if (err == cudaSuccess && takes >= 0) enqueue_takes();
         if (err == cudaSuccess) err = cudaEventRecord(s->done, cs(swap_st_));
         if (err == cudaSuccess) err = cudaEventRecord((cudaEvent_t) swap_pin_ev_[b], cs(swap_st_));
         if (err != cudaSuccess) prof_swap.cancel();
@@ -17985,7 +18069,8 @@ void Engine::follow_loop() {
             swap_cv_.notify_all();
             return;
         }
-        s->at.store(Swap::kSent);
+        s->uma_done = false;
+        s->at.store(Swap::kSent, std::memory_order_release);
     }
 }
 
@@ -18181,10 +18266,14 @@ void Engine::follow(int written) {
     int n_free = 0;
     for (int j = 0; j < n_swap_; ++j) {
         Swap& s = swap_[(size_t) j];
-        if (s.at.load() == Swap::kSent) {
-            const cudaError_t arrived = cudaEventQuery(s.done);
-            if (arrived == cudaErrorNotReady) continue;
-            ck(arrived, "expert upload");
+        if (s.at.load(std::memory_order_acquire) == Swap::kSent) {
+            if (!s.uma_done) {
+                const cudaError_t arrived = cudaEventQuery(s.done);
+                if (arrived == cudaErrorNotReady) continue;
+                ck(arrived, "expert upload");
+            } else {
+                s.uma_done = false;
+            }
             layers_[(size_t) s.il].slot[(size_t) s.e] = s.slot;
             set_direct_uploaded(s.il, s.e, false);
             invalidate_trim_dropped(s.il, s.e);
@@ -18219,13 +18308,13 @@ void Engine::follow(int written) {
             }
             cached_ += s.adds;
             s.adds = false;
-            s.at.store(Swap::kFree);
+            s.at.store(Swap::kFree, std::memory_order_release);
             ++stats_.swapped_experts;
             staged_il_ = -1;   // the staging buffer holds what was not cached
             ring_il_ = -1;
             drop_ring_next();
         }
-        n_free += s.at.load() == Swap::kFree;
+        n_free += s.at.load(std::memory_order_acquire) == Swap::kFree;
     }
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     // Opt-in STRATA_POLY_CUDA_AGG_ASYNC_RETURN=1: while loan_ret_ streams returned experts on up_,
@@ -18260,11 +18349,15 @@ void Engine::follow(int written) {
         s.out = -1;
         s.gets = -1;
         s.wait_freed = false;
+        s.uma_done = false;
         from_pool(s);
         s.mirror = mirror(s.il, s.e);
         s.mapped = soft_mmap_ || (mapped_expert(s.il, (size_t) s.e) && !has_cold_lut(s.il, s.e));
+#if defined(STRATA_GPU_METAL)
+        s.uncached = metal_uma_swap_use_uncached_read(stage_expert_uncached(s.il, (size_t) s.e), pool_uncached_);
+#endif
         s.takes = -1;
-        s.at.store(Swap::kAsked);
+        s.at.store(Swap::kAsked, std::memory_order_release);
         asked = true;
         --n_free;
     }
@@ -18298,16 +18391,52 @@ void Engine::follow(int written) {
     }
 
     // Dispatch helper: launches one (in, out) swap pair on a free Swap slot.
+#if defined(STRATA_GPU_METAL)
+    bool metal_batch_freed_recorded = false;
+    std::vector<Swap*> metal_uma_pending_asked;
+    if (metal_uma_swap_enabled()) metal_uma_pending_asked.reserve((size_t) std::min(n_free, 64));
+    struct UmaPendingGuard {
+        std::vector<Swap*>& pending;
+        std::mutex& mu;
+        std::condition_variable& cv;
+        void flush() {
+            if (pending.empty()) return;
+            {
+                std::lock_guard<std::mutex> l(mu);
+                for (Swap* ps : pending) ps->at.store(Swap::kAsked, std::memory_order_release);
+            }
+            pending.clear();
+            cv.notify_one();
+        }
+        ~UmaPendingGuard() { flush(); }
+    } metal_uma_pending_guard{metal_uma_pending_asked, swap_m_, swap_cv_};
+    int metal_uma_dispatch_scan = 0;
+#endif
     const auto dispatch_pair = [&](int in_il, int in_e, int out_il, int out_e) {
         Swap* s = nullptr;
+#if defined(STRATA_GPU_METAL)
+        int picked_j = -1;
+        const int scan_start = metal_uma_swap_enabled() ? metal_uma_dispatch_scan : 0;
+        for (int j = scan_start; j < n_swap_ && !s; ++j) {
+            if (swap_[(size_t) j].at.load(std::memory_order_acquire) == Swap::kFree) {
+                s = &swap_[(size_t) j];
+                picked_j = j;
+            }
+        }
+#else
         for (int j = 0; j < n_swap_ && !s; ++j)
-            if (swap_[(size_t) j].at.load() == Swap::kFree) s = &swap_[(size_t) j];
+            if (swap_[(size_t) j].at.load(std::memory_order_acquire) == Swap::kFree) s = &swap_[(size_t) j];
+#endif
         if (!s) return;
         uint8_t*& given = layers_[(size_t) out_il].slot[(size_t) out_e];
         if (!given) return;
+#if defined(STRATA_GPU_METAL)
+        if (metal_uma_swap_enabled()) metal_uma_dispatch_scan = picked_j + 1;
+#endif
         s->il = in_il;
         s->e = in_e;
         s->slot = given;
+        s->uma_done = false;
         given = nullptr;
         invalidate_trim_dropped(out_il, out_e);
         slots_table_dirty_ = true;
@@ -18323,7 +18452,8 @@ void Engine::follow(int written) {
         }
         // card_far_: the outgoing expert goes to its spare now, on st_, and is the mirror's at once, so that a call
         // routed on the card while the swap is on its way finds it there; the upload waits for that copy
-        if (card_far_ && s->spare) {
+        const bool queued_st_d2h = card_far_ && s->spare != nullptr;
+        if (queued_st_d2h) {
 #if defined(STRATA_GPU_METAL)
             if (layers_[(size_t) out_il].planar_q6_n8) {
                 std::fprintf(stderr,
@@ -18349,12 +18479,30 @@ void Engine::follow(int written) {
             if (q == cudaSuccess) st_busy = false;
             else if (q != cudaErrorNotReady) ck(q, "expert upload");
 #endif
+#if defined(STRATA_GPU_METAL)
+            // Batch-deduplicated freed fence (#573 & #1066): dispatch_pair allocates free slots in strictly ascending
+            // j order and publishes the batch's kAsked flags atomically under swap_m_, while follower_ scans from j=0
+            // upward under swap_m_ and completes cudaEventSynchronize(s0->freed) before touching j1..jk.
+            // If this pair just queued a card_far_ D2H copy on st_, an earlier pair's event does not fence it.
+            const bool uma_pair =
+                metal_uma_swap_enabled() &&
+                should_use_metal_uma_swap(true, gpu::host_view(s->slot) != nullptr, s->spare != nullptr);
+            if (st_busy && should_record_metal_uma_freed_fence(uma_pair, s->freed != nullptr,
+                                                               metal_batch_freed_recorded && !queued_st_d2h)) {
+                ck(cudaEventRecord(s->freed, cs(st_)), "expert upload");
+                s->wait_freed = true;
+                if (uma_pair) metal_batch_freed_recorded = true;
+            } else {
+                s->wait_freed = false;
+            }
+#else
             if (st_busy) {
                 ck(cudaEventRecord(s->freed, cs(st_)), "expert upload");
                 s->wait_freed = true;
             } else {
                 s->wait_freed = false;
             }
+#endif
         }
         // Under the RAM budget the expert the cache gives up is the CPU's from now on.  The one that comes in leaves
         // kept_, and the one that goes out takes its place there, of the same size: the follower drops the first
@@ -18363,6 +18511,11 @@ void Engine::follow(int written) {
         // 194 experts with every other one in RAM.
         const size_t xi = (size_t) in_il * ne + (size_t) in_e, xo = (size_t) out_il * ne + (size_t) out_e;
         s->mapped = soft_mmap_ || (mapped_expert(in_il, (size_t) in_e) && !has_cold_lut(in_il, in_e));
+#if defined(STRATA_GPU_METAL)
+        // Snapshot on the main thread before kept_[xi] is cleared below so follow_loop() never races on kept_
+        // and already-resident kept_ RAM pages are not bypassed by unnecessary F_NOCACHE disk reads.
+        s->uncached = metal_uma_swap_use_uncached_read(stage_expert_uncached(in_il, (size_t) in_e), pool_uncached_);
+#endif
         s->takes = -1;
         s->gets = -1;
         // One that comes from a slot leaves it to the outgoing one, read into it once the upload has arrived.  With
@@ -18376,7 +18529,15 @@ void Engine::follow(int written) {
                 if (pool_) s->takes = (int64_t) xo;
             }
         }
-        s->at.store(Swap::kAsked);
+#if defined(STRATA_GPU_METAL)
+        if (metal_uma_swap_enabled()) {
+            metal_uma_pending_asked.push_back(s);
+        } else {
+            s->at.store(Swap::kAsked, std::memory_order_release);
+        }
+#else
+        s->at.store(Swap::kAsked, std::memory_order_release);
+#endif
         asked = true;
     };
 
@@ -18447,10 +18608,19 @@ void Engine::follow(int written) {
             dispatch_pair(in.il, in.e, out.il, out.e);
         }
     }
+#if defined(STRATA_GPU_METAL)
+    const bool flushed_uma = !metal_uma_pending_asked.empty();
+    metal_uma_pending_guard.flush();
+    if (asked && !flushed_uma) {
+        { std::lock_guard<std::mutex> l(swap_m_); }
+        swap_cv_.notify_one();
+    }
+#else
     if (asked) {
         { std::lock_guard<std::mutex> l(swap_m_); }
         swap_cv_.notify_one();
     }
+#endif
 }
 
 void Engine::load(const Options& o) {
@@ -18885,6 +19055,7 @@ void Engine::load(const Options& o) {
     metal_zero_copy_res_ = metal_auto;
     if (const char* v = std::getenv("STRATA_METAL_ZERO_COPY_RES"); v && *v)
         metal_zero_copy_res_ = parse_metal_bool_env(v, "STRATA_METAL_ZERO_COPY_RES");
+    metal_uma_swap_ = parse_metal_uma_swap_env(std::getenv("STRATA_METAL_UMA_SWAP"));
     metal_stage_sort_ = parse_metal_stage_sort_env(std::getenv("STRATA_METAL_STAGE_SORT"));
     metal_stagers_ = parse_metal_stagers_env(std::getenv("STRATA_METAL_STAGERS"));
     metal_batch_mtp_k_ = parse_metal_batch_mtp_k_env(std::getenv("STRATA_METAL_BATCH_MTP_K"));

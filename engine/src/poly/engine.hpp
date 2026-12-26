@@ -1973,6 +1973,8 @@ protected:
     /// + extend st_host_srcs_idle_ across step_windows()/keep_step() (STRATA_METAL_BATCH_OVERLAP=1, default OFF).
     static bool metal_batch_overlap_enabled() noexcept;
     bool metal_zero_blit_picks() const noexcept;
+    /// Opt-in zero-blit direct UMA host writes for Metal expert swaps (STRATA_METAL_UMA_SWAP=1, default OFF).
+    bool metal_uma_swap_enabled() const noexcept { return metal_uma_swap_; }
 #endif
     /// True: route_card() always succeeds for this architecture, so full-VRAM passes may pre-arm Layer::card=1
     /// before token 0 instead of recording throwaway per-layer graphs.
@@ -4147,6 +4149,7 @@ protected:
     bool metal_mul_at_ = false;   ///< collapse non-contiguous cached slots into one launch per class
 #if defined(STRATA_GPU_METAL)
     bool metal_zero_copy_res_ = false;
+    bool metal_uma_swap_ = false;
     size_t q8_bytes_ = 0;
     bool metal_step_moe_card() const;
     void pool_drain();
