@@ -1926,10 +1926,12 @@ void test_apple10_m5_16g_tier_matrix() {
         CHECK(d.qsa_a10_fast);
         CHECK(d.qsa_a10_fexp);
         CHECK(d.qsa_a10_merge_v2);
+        // Verified Apple10 M5 16 GiB elastic-vision refill & row-bell defaults
+        CHECK(d.bell_card_rows);
+        CHECK(d.grow_fast_load);
 
         // Explicit assertions for excluded flags before exhaustive baseline check.
         CHECK(!d.df2_compact_head);
-        CHECK(!d.bell_card_rows);
         CHECK(d.short_read_no_stage_max == 0);
         CHECK(!d.scratch_sized_regrow);
         CHECK(!d.gr_a10_v5);
@@ -1945,7 +1947,7 @@ void test_apple10_m5_16g_tier_matrix() {
         CHECK(d.prefill_a10_moe_mode == 2);
         CHECK(d.batch_df2_max_rows == 0);
 
-        // Clear the exact 37 enabled fields and confirm every other field (incl. all >= 64G / >= 96G) is baseline.
+        // Clear the exact 39 enabled fields and confirm every other field (incl. all >= 64G / >= 96G) is baseline.
         d.skip_unused_mmq = false;
         d.qsa_topk_part_release = false;
         d.qsa_topk_decode_par = false;
@@ -1983,6 +1985,8 @@ void test_apple10_m5_16g_tier_matrix() {
         d.qsa_a10_fast = false;
         d.qsa_a10_fexp = false;
         d.qsa_a10_merge_v2 = false;
+        d.bell_card_rows = false;
+        d.grow_fast_load = false;
         check_all_tier_defaults_baseline(d);
     }
 

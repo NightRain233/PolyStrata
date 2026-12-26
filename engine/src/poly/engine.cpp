@@ -5462,7 +5462,9 @@ void Engine::metal_release_all_slabs() {
     }
 }
 
-size_t Engine::metal_compute_target_cache_bytes(bool for_runtime_mind, bool force_refill_cushion) {
+size_t Engine::metal_compute_target_cache_bytes(bool for_runtime_mind,
+                                                bool force_refill_cushion,
+                                                bool skip_refill_cushion) {
     size_t free_b = 0, total_b = 0;
     ck(cudaMemGetInfo(&free_b, &total_b), "balanced Metal budget");
     reserve_mib_ = opt_.vram_reserve_mib >= 0 ? std::max(opt_.vram_reserve_mib, 256) : 256;
@@ -5501,11 +5503,8 @@ size_t Engine::metal_compute_target_cache_bytes(bool for_runtime_mind, bool forc
         const size_t cap_target = eff_small_cap > used_non_cache ? eff_small_cap - used_non_cache : 0;
         target = std::min(target, cap_target);
     }
-    if (metal_cache_limit_ != SIZE_MAX) {
-        target = std::min(target, metal_cache_limit_);
-    } else if (target > held && (target > (size_t(512) << 20) || force_refill_cushion)) {
-        target = std::max(held, target > kMetalRefillCushion ? target - kMetalRefillCushion : 0);
-    }
+    target = metal_apply_refill_cushion_calc(
+        target, held, metal_cache_limit_, force_refill_cushion, skip_refill_cushion);
     return target;
 }
 
@@ -14626,11 +14625,11 @@ bool Engine::take_async_rank(int written, int n_free, std::vector<SwapPair>& out
 
 // The cache gives up what it has and is filled again for another reserve.  The experts on their way into it
 // arrive first: their slots are about to go.
-void Engine::resize_cache(int mib) {
-    for (Engine* e = this; e; e = e->next_.get()) e->resize_card_cache(mib);
+void Engine::resize_cache(int mib, bool vision_return) {
+    for (Engine* e = this; e; e = e->next_.get()) e->resize_card_cache(mib, vision_return);
 }
 
-void Engine::resize_card_cache(int mib) {
+void Engine::resize_card_cache(int mib, bool vision_return) {
     if (!opt_.gpu_experts || n_moe_ == 0) return;
     // As shrink_cache(): a frozen answer's cache does not change under it (the vram API resizes between
     // requests; unfreeze_experts() ends the freeze before one begins).  STRATA_GPU_EXPERTS holds it for the run.
@@ -14650,14 +14649,57 @@ void Engine::resize_card_cache(int mib) {
     };
 #if defined(STRATA_GPU_METAL)
     if (opt_.metal_balanced && (!metal_slabs_.empty() || !exp_)) {
+        const size_t old_ext = metal_external_reserve_bytes();
         opt_.vram_reserve_mib = mib < 0 ? asked_reserve_mib_ : mib;
+        const size_t new_ext = metal_external_reserve_bytes();
+        const bool is_small = metal_small_ram_cap() != SIZE_MAX;
+        const bool has_pre = (old_ext > new_ext && vision_return) && metal_has_pre_vision_vm_;
+        const MetalVmStats saved_pre = has_pre ? metal_pre_vision_vm_ : MetalVmStats{};
+        if ((old_ext > new_ext && vision_return) || new_ext > old_ext || new_ext == 0) {
+            metal_has_pre_vision_vm_ = false;
+            metal_pre_vision_vm_ = {};
+        }
         const size_t held = metal_cache_bytes_;
-        const size_t new_target = metal_compute_target_cache_bytes(/*for_runtime_mind=*/false);
-        const Clock::time_point t0 = Clock::now();
-        const int before_exp = cached_;
-        const size_t before_slabs = metal_slabs_.size();
-        if (new_target < held) metal_shrink_cache(new_target);
-        else if (new_target > held) metal_grow_cache(new_target);
+        size_t returned_ext = 0;
+        bool skip_cushion = false;
+        size_t new_target = 0;
+        int before_exp = cached_;
+        size_t before_slabs = metal_slabs_.size();
+        Clock::time_point t0{};
+        {
+            std::optional<MetalPendingFreeGuard> ext_free_guard;
+            if (old_ext > new_ext && vision_return && is_small) {
+                const MetalVmStats pre_vm = metal_vm_stats();
+                skip_cushion = metal_elastic_vision_skip_cushion_calc(
+                    old_ext, new_ext, is_small, vision_return, pre_vm.valid,
+                    pre_vm.pressure_level, pre_vm.swap_used_bytes);
+                returned_ext = metal_elastic_vision_return_bytes_calc(
+                    old_ext, new_ext, is_small, vision_return, pre_vm.valid,
+                    pre_vm.pressure_level, pre_vm.swap_used_bytes,
+                    has_pre && saved_pre.valid, saved_pre.wired_bytes, pre_vm.wired_bytes);
+                if (returned_ext > 0) {
+                    const MetalPendingFreeSnapshot snap = metal_compose_pending_free_snapshot(
+                        metal_pending_free_, returned_ext, /*pageable_freed_bytes=*/0,
+                        metal_host_available(), pre_vm);
+                    if (snap.has_pending()) ext_free_guard.emplace(metal_pending_free_, snap);
+                }
+            }
+            new_target = metal_compute_target_cache_bytes(
+                /*for_runtime_mind=*/false, /*force_refill_cushion=*/false,
+                /*skip_refill_cushion=*/skip_cushion);
+            t0 = Clock::now();
+            before_exp = cached_;
+            before_slabs = metal_slabs_.size();
+            if (new_target < held) metal_shrink_cache(new_target);
+            else if (new_target > held) metal_grow_cache(new_target);
+        }
+        if (new_ext > old_ext && is_small) {
+            const MetalVmStats post_shrink = metal_vm_stats();
+            if (post_shrink.valid) {
+                metal_pre_vision_vm_ = post_shrink;
+                metal_has_pre_vision_vm_ = true;
+            }
+        }
         const double elapsed_ms = ms_since(t0);
         metal_refresh_vm_baseline();
         const uint64_t post_ms = metal_now_ms();

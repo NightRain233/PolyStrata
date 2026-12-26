@@ -149,6 +149,50 @@ inline size_t metal_external_reserve_bytes_calc(int vram_reserve_mib, int asked_
     return size_t(delta_mib) << 20;
 }
 
+inline bool metal_elastic_vision_skip_cushion_calc(size_t old_ext,
+                                                   size_t new_ext,
+                                                   bool is_small_ram_tier,
+                                                   bool vision_return,
+                                                   bool vm_valid,
+                                                   uint32_t pressure_level,
+                                                   uint64_t swap_used_bytes) noexcept {
+    return vision_return && is_small_ram_tier && old_ext > new_ext && vm_valid &&
+           metal_pressure_is_non_critical(pressure_level) &&
+           swap_used_bytes < metal_calm_swap_ceiling(pressure_level);
+}
+
+inline size_t metal_elastic_vision_return_bytes_calc(size_t old_ext,
+                                                     size_t new_ext,
+                                                     bool is_small_ram_tier,
+                                                     bool vision_return,
+                                                     bool vm_valid,
+                                                     uint32_t pressure_level,
+                                                     uint64_t swap_used_bytes,
+                                                     bool has_pre_vision_vm,
+                                                     uint64_t pre_vision_wired_bytes,
+                                                     uint64_t post_exit_wired_bytes) noexcept {
+    if (!metal_elastic_vision_skip_cushion_calc(
+            old_ext, new_ext, is_small_ram_tier, vision_return, vm_valid, pressure_level, swap_used_bytes)) {
+        return 0;
+    }
+    if (!has_pre_vision_vm || post_exit_wired_bytes <= pre_vision_wired_bytes) return 0;
+    const uint64_t wired_delta = post_exit_wired_bytes - pre_vision_wired_bytes;
+    const size_t max_return = old_ext - new_ext;
+    return wired_delta < uint64_t(max_return) ? size_t(wired_delta) : max_return;
+}
+
+inline size_t metal_apply_refill_cushion_calc(size_t target,
+                                              size_t held,
+                                              size_t cache_limit,
+                                              bool force_refill_cushion,
+                                              bool skip_refill_cushion) noexcept {
+    if (cache_limit != SIZE_MAX) return std::min(target, cache_limit);
+    if (!skip_refill_cushion && target > held && (target > (size_t(512) << 20) || force_refill_cushion)) {
+        return std::max(held, target > kMetalRefillCushionBytes ? target - kMetalRefillCushionBytes : size_t(0));
+    }
+    return target;
+}
+
 inline size_t metal_effective_small_cap_calc(size_t small_cap, size_t external_reserve_bytes) noexcept {
     if (small_cap == SIZE_MAX) return SIZE_MAX;
     return small_cap > external_reserve_bytes ? small_cap - external_reserve_bytes : 0;

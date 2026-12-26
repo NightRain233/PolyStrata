@@ -3988,11 +3988,13 @@ class StrataEngine:
                     self.ctl_waiters = max(0, getattr(self, "ctl_waiters", 0) - 1)
                     slot_cv.notify_all()
 
-    def vram(self, reserve_mib: int | None, timeout: float = 120.0, device: int | None = None) -> dict:
+    def vram(self, reserve_mib: int | None, timeout: float = 120.0, device: int | None = None,
+             vision_return: bool = False) -> dict:
         with self._exclusive_control():
-            return self._vram(reserve_mib, timeout, device)
+            return self._vram(reserve_mib, timeout, device, vision_return=vision_return)
 
-    def _vram(self, reserve_mib: int | None, timeout: float = 120.0, device: int | None = None) -> dict:
+    def _vram(self, reserve_mib: int | None, timeout: float = 120.0, device: int | None = None,
+              vision_return: bool = False) -> dict:
         """#533: `VRAM <reserve_mib>` between requests (the caller holds the service's FIFO): the engine shrinks its
         expert cache until that much VRAM is free, or grows it back when more is free; None: back to the reserve it
         started with.  -> the engine's figures (expert_slots, expert_cache_mib, vram_free_mib, ...); raises ValueError
@@ -4002,6 +4004,8 @@ class StrataEngine:
         if device is not None and reserve_mib is None:   # per-GPU (#533): a device only makes sense with an explicit reserve.
             raise ValueError("VRAM with a device needs an explicit reserve_mib")
         cmd = "VRAM" + ("" if reserve_mib is None else f" {int(reserve_mib)}" + (f" {int(device)}" if device is not None else ""))
+        if vision_return and device is None:
+            cmd += " vision-return"
         proc, lines = self.proc, self.lines
         proc.stdin.write(cmd + "\n")
         proc.stdin.flush()
@@ -9810,11 +9814,13 @@ class Vision:
         vision_reader.retry_gpu_start): a new spawn may start while less than CONTEXT_RETRY_BUDGET_S have passed since the first one started, at most CONTEXT_RETRIES
         times, CONTEXT_RETRY_WAIT_S apart.  Every other start, and the last failure, are `_start_reader`'s as before (the CPU reader follows in `_start`).
         STRATA_VIT_PROF=1 (the reader's diagnostic switch) prints the retry count and the time of a start that needed one."""
-        args, log, _env = self.spawn
+        args, log, env = self.spawn
         retries = 0
+        tried_no_fast_warmup = False
         first = time.monotonic()                      # the first spawn's start: a new spawn may start only within vision_reader.CONTEXT_RETRY_BUDGET_S of it
         prof = bool(os.environ.get("STRATA_VIT_PROF"))
         while True:
+            args, log, env = self.spawn
             since = vision_log_size(log)
             try:
                 res = self._start_reader()
@@ -9823,6 +9829,16 @@ class Vision:
                 return res
             except (RuntimeError, OSError) as e:
                 text = str(e) + chr(10) + vision_log_tail(log, since=since)
+                if (not tried_no_fast_warmup and "--fast-warmup" in args
+                        and "unknown argument --fast-warmup" in text):
+                    tried_no_fast_warmup = True
+                    new_spawn = ([a for a in args if a != "--fast-warmup"], log, env)
+                    if getattr(self, "gpu_spawn", None) == self.spawn:
+                        self.gpu_spawn = new_spawn
+                    self.spawn = new_spawn
+                    print("[strata] images: reader does not support --fast-warmup; retrying GPU start without it",
+                          flush=True)
+                    continue
                 if not vision_reader.retry_gpu_start(linux=sys.platform.startswith("linux"), arm=platform.machine().lower() in ("aarch64", "arm64"),
                                                      hip="hip" in Path(str(args[0])).name.lower(), text=text, retries_done=retries,
                                                      next_start_s=time.monotonic() - first + vision_reader.CONTEXT_RETRY_WAIT_S):
@@ -12098,6 +12114,7 @@ class Service:
         self.vram_reserve = None                         # #533: the last POST /v1/vram reserve (None: the start's)
         self.vram_reserve_asked = False                  # a POST /v1/vram was made (vram_reserve None is then asked)
         self.vision_held = False                         # an elastic encoder holds VRAM the expert cache gave it
+        self._vision_stuck_proc = None                   # unreaped encoder child blocking VRAM restore until it exits
         self.vision_no_shrink = False                    # the engine said its cache never shrinks (no --vram-elastic)
         self.vision_no_shrink_said = False
         self.last_image_at = 0.0                         # when an image turn last ended (the elastic encoder's idle)
@@ -13696,12 +13713,20 @@ class Service:
                 # the CPU reader needs no VRAM: the cache takes back what it made room for
                 if hasattr(self.engine, "vram") and self.loaded():
                     try:
-                        self.engine.vram(self._engine_reserve())
+                        self._restore_vision_vram()
                         self.vision_held = False
                     except ValueError as e:
                         print(f"[strata] images: the expert cache did not grow back ({e})", flush=True)
                 else:
                     self.vision_held = False
+
+    def _restore_vision_vram(self):
+        """Restore the engine reserve after releasing an elastic image encoder, opting into `vision-return`
+        only when the engine advertised support in INFO."""
+        reserve = self._engine_reserve()
+        if (getattr(self.engine, "info", None) or {}).get("vram_vision_return"):
+            return self.engine.vram(reserve, vision_return=True)
+        return self.engine.vram(reserve)
 
     def _vision_room_check(self, v, note: str):
         """The expert cache cannot make room: the GPU reader goes into the VRAM that is free, if that is READER_NEEDS_MIB, else the
@@ -13732,14 +13757,35 @@ class Service:
                 return
         needs_unload = False
         still_alive = False
+        old_proc = getattr(v, "proc", None)
         try:
             was_alive = bool(v.alive())
-            needs_unload = (was_alive or getattr(v, "proc", None) is not None
+            needs_unload = (was_alive or old_proc is not None
                             or getattr(v, "_in_shm", None) is not None
                             or (not getattr(v, "cpu_only", False) and getattr(v, "on_cpu", False)))
             if needs_unload:
                 v.unload()
             still_alive = bool(v.alive())
+            poll_fn = getattr(old_proc, "poll", None) if old_proc is not None else None
+            if not still_alive and callable(poll_fn) and poll_fn() is None:
+                wait_fn = getattr(old_proc, "wait", None)
+                if callable(wait_fn):
+                    try:
+                        wait_fn(timeout=2.0)
+                    except (subprocess.TimeoutExpired, OSError):
+                        pass
+                if poll_fn() is None:
+                    self._vision_stuck_proc = old_proc
+                    still_alive = True
+                    print("[strata] images: deferring VRAM restore; the image encoder has not exited yet", flush=True)
+            stuck = getattr(self, "_vision_stuck_proc", None)
+            if not still_alive and stuck is not None:
+                stuck_poll = getattr(stuck, "poll", None)
+                if callable(stuck_poll) and stuck_poll() is None:
+                    still_alive = True
+                    print("[strata] images: deferring VRAM restore; the image encoder has not exited yet", flush=True)
+                else:
+                    self._vision_stuck_proc = None
         except Exception as e:  # noqa: BLE001 - cleanup must not mask a primary encode error
             still_alive = True
             print(f"[strata] images: failed to unload the image encoder after encoding ({e})", flush=True)
@@ -13748,8 +13794,9 @@ class Service:
         if self.vision_held and not still_alive:
             if hasattr(self.engine, "vram") and self.loaded():
                 try:
-                    out = self.engine.vram(self._engine_reserve())
+                    out = self._restore_vision_vram()
                     self.vision_held = False
+                    self._vision_stuck_proc = None
                     restored = True
                     if isinstance(out, dict) and out.get("expert_cache_mib") is not None:
                         back = (f"; the expert cache took its VRAM back ({out.get('expert_cache_mib')} of "
@@ -13757,9 +13804,11 @@ class Service:
                 except Exception as e:  # noqa: BLE001 - leave vision_held=True so _vision_idle_down can retry
                     if not self.loaded():
                         self.vision_held = False
+                        self._vision_stuck_proc = None
                     print(f"[strata] images: failed to restore engine VRAM after encoding ({e})", flush=True)
             else:
                 self.vision_held = False
+                self._vision_stuck_proc = None
                 restored = True
         if (needs_unload and not still_alive) or restored:
             print(f"[strata] images: released the image encoder after encoding{back}", flush=True)
@@ -13803,13 +13852,20 @@ class Service:
             was_alive = v.alive()
             if was_alive or getattr(v, "proc", None) is not None or getattr(v, "_in_shm", None) is not None:
                 v.unload()
+            stuck = getattr(self, "_vision_stuck_proc", None)
+            if stuck is not None:
+                stuck_poll = getattr(stuck, "poll", None)
+                if callable(stuck_poll) and stuck_poll() is None:
+                    return "busy"
+                self._vision_stuck_proc = None
             back = ""
             if self.vision_held:
                 if hasattr(self.engine, "vram") and self.loaded():
-                    out = self.engine.vram(self._engine_reserve())
+                    out = self._restore_vision_vram()
                     back = (f"; the expert cache took its VRAM back ({out.get('expert_cache_mib')} of "
                             f"{out.get('expert_cache_full_mib')} MiB)")
                 self.vision_held = False
+                self._vision_stuck_proc = None
             # also when the cache never made room (a layer split, an engine without --vram-elastic): the stop happened
             if was_alive:
                 if getattr(v, "elastic_release_after_encode", False) and not force:
@@ -22444,8 +22500,8 @@ def vision_on_demand_by_default(cfg: dict) -> bool:
 
 def apply_vision_defaults(cfg: dict) -> dict:
     """cfg with the on-demand reader switched on (vision.elastic) where vision_on_demand_by_default says so; the same dict.
-    macOS <= 24 GiB: turns on vision.elastic and vision.elastic_release_after_encode (unless already set) without injecting
-    --vram-reserve-mib or vram_elastic (strata-poly on Metal already supports VRAM natively).
+    macOS <= 24 GiB: turns on vision.elastic, vision.elastic_release_after_encode and vision.fast_warmup (unless already
+    set) without injecting --vram-reserve-mib or vram_elastic (strata-poly on Metal already supports VRAM natively).
     NVIDIA (owner 11-11, "picture reader loaded on demand with no memory reserve": Ok): no room is held back for the reader before the first
     picture.  The expert cache is started in segments ("vram_elastic": the engine's --vram-elastic) and makes the reader's room when a picture
     arrives, then takes it back after vision.elastic_idle_s; the reserve setup wrote (700 MiB, or none) stays as it is.  Measured on an RTX A6000
@@ -22459,6 +22515,7 @@ def apply_vision_defaults(cfg: dict) -> dict:
         vis = {**cfg["vision"], "elastic": True}
         if "elastic_release_after_encode" not in vis:
             vis["elastic_release_after_encode"] = True
+        vis.setdefault("fast_warmup", True)
         cfg["vision"] = vis
         return cfg
     cfg["vision"] = {**cfg["vision"], "elastic": True}

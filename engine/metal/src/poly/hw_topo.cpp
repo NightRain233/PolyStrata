@@ -469,6 +469,8 @@ void apply_exact_apple9_m3_24g(MetalTierDefaults& d) noexcept {
 void apply_exact_apple10_m5_16g(MetalTierDefaults& d) noexcept {
     d.mmq_sized_alloc = true;
     d.partial_auto_window = 3;
+    d.bell_card_rows = true;
+    d.grow_fast_load = true;
 }
 
 void apply_exact_apple10_verified_64g(MetalTierDefaults& d) noexcept {
