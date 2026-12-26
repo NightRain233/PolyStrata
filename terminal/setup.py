@@ -73,6 +73,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+from collections.abc import Iterable
 from pathlib import Path
 
 from strata_control import acquisition
@@ -9516,6 +9517,19 @@ def own_path_config(cfg: dict) -> bool:
 def choices_from_config(cfg_path: Path) -> dict:
     """The setup answers a config was written with (family, size, context, KV, images, projection, network)."""
     cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+    bkv = poly_basinkv_from_config(cfg)
+    bkv_choices = {
+        "basinkv": bool(bkv.get("basinkv", False)),
+        "basinkv_resident": bkv.get("basinkv_resident"),
+        "basinkv_cap": bkv.get("basinkv_cap"),
+        "basinkv_index": bkv.get("basinkv_index"),
+        "basinkv_kv_quant": bkv.get("basinkv_kv_quant"),
+        "basinkv_hot_quant": bkv.get("basinkv_hot_quant"),
+        "basinkv_qsa": bool(bkv.get("basinkv_qsa", False)),
+        "basinkv_pool_mib": bkv.get("basinkv_pool_mib"),
+        "basinkv_alpha": bkv.get("basinkv_alpha"),
+        "basinkv_beta": bkv.get("basinkv_beta"),
+    }
     tag = cfg_path.stem[len("strata-"):]
     special_fams = {**OWN_PATH_FAMILIES, **HY4_FAMILIES, **QWEN4_FAMILIES}
     all_tagged = [(len(d["tag"]), f) for f, d in {**FAMILIES, **special_fams}.items()
@@ -9534,7 +9548,8 @@ def choices_from_config(cfg_path: Path) -> dict:
                 "vision": ("yes" if "--vision" in a else "none") if d.get("hy4") else (("gpu" if vis.get("gpu") else "cpu") if isinstance(vis, dict) else "none"),
                 "esp": "off", "host": cfg.get("host"), "api_key": cfg.get("api_key"),
                 "port": cfg.get("port"), "gpu": cfg.get("gpu"), "layer_split": cfg.get("layer_split"),
-                "cuda": 12 if config_toolkit(cfg) == 12 else None, "vram_reserve_mib": None}
+                "cuda": 12 if config_toolkit(cfg) == 12 else None, "vram_reserve_mib": None,
+                **bkv_choices}
     family = best if best in FAMILIES else "qwen"
     model = (tag[len(FAMILIES[family]["tag"]):] if tag.startswith(FAMILIES[family]["tag"]) else tag).upper()
     sizes = FAMILIES[family].get("models", MODELS)     # a family's own sizes, where it has them
@@ -9557,7 +9572,8 @@ def choices_from_config(cfg_path: Path) -> dict:
             "layer_split": cfg.get("layer_split"), "cuda": 12 if config_toolkit(cfg) == 12 else None,
             # #493: --vram-reserve-mib given at setup (images write the default 700 themselves)
             "vram_reserve_mib": int(val("--vram-reserve-mib")) if (val("--vram-reserve-mib") or "").isdigit() and (
-                vis is None or int(val("--vram-reserve-mib")) != VISION["gpu"]["reserve_mib"]) else None}
+                vis is None or int(val("--vram-reserve-mib")) != VISION["gpu"]["reserve_mib"]) else None,
+            **bkv_choices}
 
 
 def _calibration_match(ch: dict, model: str | None, family: str | None) -> bool:
@@ -11302,13 +11318,84 @@ def is_uma_igpu(gpu) -> bool:
     return poly_hip_family(gpu) == "igpu"
 
 
-def poly_basinkv_args(family: str, a, *, is_mac: bool | None = None, gpu=None) -> list[str]:
-    """Return opt-in strata-poly CLI flags for BasinKV when explicitly enabled on a supported discrete GPU & family.
+BASINKV_CLI_FLAGS = frozenset({
+    "--basinkv", "--kv-sparse", "--basinkv-resident", "--basinkv-cap", "--basinkv-index",
+    "--basinkv-kv-quant", "--basinkv-hot-quant", "--basinkv-qsa", "--basinkv-pool-mib",
+    "--basinkv-paged", "--basinkv-alpha", "--basinkv-beta",
+})
+BASINKV_CONFIG_KEYS = (
+    "basinkv",
+    "basinkv_resident",
+    "basinkv_cap",
+    "basinkv_index",
+    "basinkv_kv_quant",
+    "basinkv_hot_quant",
+    "basinkv_qsa",
+    "basinkv_pool_mib",
+    "basinkv_alpha",
+    "basinkv_beta",
+)
+
+
+def _reconcile_basinkv_carried(done: dict, bkv_args: list[str], *, clear_basinkv: bool) -> None:
+    """Reconcile carried BasinKV flags and top-level config keys locally in poly_setup / install_qwen4."""
+    if not bkv_args and not clear_basinkv:
+        return
+    drop = BASINKV_CLI_FLAGS | ({"--kv"} if bkv_args else frozenset())
+
+    def _strip(lst: list) -> list[str]:
+        return user_args.flat([
+            g for g in user_args.groups(lst)
+            if user_args.flag_of(g).split("=", 1)[0] not in drop
+        ])
+
+    if isinstance(done.get("args"), list):
+        done["args"] = _strip(done["args"])
+        if bkv_args:
+            done["args"] += list(bkv_args)
+    if isinstance(done.get(user_args.USER_KEY), list):
+        kept = _strip(done[user_args.USER_KEY])
+        if kept:
+            done[user_args.USER_KEY] = kept
+        else:
+            done.pop(user_args.USER_KEY, None)
+    for k in BASINKV_CONFIG_KEYS:
+        done.pop(k, None)
+
+
+def _parse_basinkv_pool_mib(value) -> str:
+    """Validate and normalize --basinkv-pool-mib (matching engine/src/poly/basinkv.cpp::basinkv_parse_pool_mib)."""
+    err = "--basinkv-pool-mib must be 0, off, auto, or a positive integer of MiB"
+    if value is None or isinstance(value, bool) or isinstance(value, float):
+        raise ValueError(err)
+    if isinstance(value, int):
+        if 0 <= value <= 999_999_999_999:
+            return str(value)
+        raise ValueError(err)
+    if isinstance(value, str):
+        s = value.strip().lower()
+        if s == "auto":
+            return "auto"
+        if s in ("0", "off", "none"):
+            return "0"
+        if s.isascii() and s.isdigit() and 1 <= len(s) <= 12:
+            return str(int(s))
+    raise ValueError(err)
+
+
+def poly_basinkv_args(family: str, a, *, is_mac: bool | None = None, gpu=None, hip: bool = False) -> list[str]:
+    """Return opt-in strata-poly CLI flags for BasinKV when explicitly enabled on a supported GPU & family.
     Default path (a.basinkv is False / absent) always returns []."""
     if not getattr(a, "basinkv", False):
         return []
     mac = (sys.platform == "darwin") if is_mac is None else bool(is_mac)
-    if mac or is_uma_igpu(gpu) or family not in POLY_BASINKV:
+    qsa = bool(getattr(a, "basinkv_qsa", False))
+    if family not in POLY_BASINKV:
+        return []
+    if mac:
+        if family not in QWEN4_FAMILIES or not qsa:
+            return []
+    elif is_uma_igpu(gpu):
         return []
     res = getattr(a, "basinkv_resident", None)
     if res is not None and (res < 256 or res % 256 != 0):
@@ -11322,6 +11409,31 @@ def poly_basinkv_args(family: str, a, *, is_mac: bool | None = None, gpu=None) -
     kvq = getattr(a, "basinkv_kv_quant", None)
     if kvq is not None and kvq not in ("int8", "wht_int4"):
         raise ValueError("--basinkv-kv-quant must be int8 or wht_int4")
+    hotq = getattr(a, "basinkv_hot_quant", None)
+    if hotq is not None:
+        if not isinstance(hotq, str) or hotq not in ("fp16", "q8_0"):
+            raise ValueError("--basinkv-hot-quant must be fp16 or q8_0")
+        if hotq == "q8_0" and family == "inkling":
+            raise ValueError("--basinkv-hot-quant q8_0 is not supported for inkling")
+    if qsa and family not in QWEN4_FAMILIES:
+        raise ValueError("--basinkv-qsa is supported only for Qwen4 families (qwen4, qwen4-gsq, qwen4-gsq-swift)")
+    pool_raw = getattr(a, "basinkv_pool_mib", None)
+    pool_val = None
+    if pool_raw is not None:
+        pool_val = _parse_basinkv_pool_mib(pool_raw)
+        pool_active = pool_val == "auto" or (pool_val.isdigit() and int(pool_val) > 0)
+        is_hip = bool(hip) or (
+            isinstance(gpu, dict)
+            and (
+                str(gpu.get("vendor") or "").lower() == "amd"
+                or str(gpu.get("arch") or "").lower().startswith("gfx")
+                or any(str(x).lower().startswith("gfx") for x in (gpu.get("archs") or ()))
+            )
+        )
+        if pool_active and family == "inkling":
+            raise ValueError("--basinkv-pool-mib is not supported for inkling")
+        if pool_active and is_hip and not mac:
+            raise ValueError("--basinkv-pool-mib is supported only on CUDA and Metal")
     alpha = getattr(a, "basinkv_alpha", None)
     if alpha is not None and (math.isnan(alpha) or math.isinf(alpha) or (alpha >= 0.0 and alpha > 1.0)):
         raise ValueError("--basinkv-alpha must be < 0 (auto) or in [0, 1]")
@@ -11337,6 +11449,12 @@ def poly_basinkv_args(family: str, a, *, is_mac: bool | None = None, gpu=None) -
         out += ["--basinkv-index", idx]
     if kvq is not None:
         out += ["--basinkv-kv-quant", kvq]
+    if hotq is not None:
+        out += ["--basinkv-hot-quant", hotq]
+    if qsa:
+        out.append("--basinkv-qsa")
+    if pool_val is not None:
+        out += ["--basinkv-pool-mib", pool_val]
     if alpha is not None:
         out += ["--basinkv-alpha", str(alpha)]
     if beta is not None:
@@ -11355,6 +11473,100 @@ def poly_saved_kv(paths) -> str | None:
             continue
         return flag_value(args, "--kv") if isinstance(args, list) else None
     return None
+
+
+def poly_basinkv_from_config(cfg: dict) -> dict:
+    """Extract BasinKV settings from a run config dict (reading both `args` and top-level keys, preferring `args`)."""
+    if not isinstance(cfg, dict):
+        return {}
+    args = cfg.get("args") if isinstance(cfg.get("args"), list) else []
+
+    def _arg_has(flag: str) -> bool:
+        return any(x == flag or (isinstance(x, str) and x.startswith(flag + "=")) for x in args)
+
+    def _arg_val(flag: str) -> str | None:
+        prefix = flag + "="
+        for i, x in enumerate(args):
+            if x == flag and i + 1 < len(args):
+                return str(args[i + 1])
+            if isinstance(x, str) and x.startswith(prefix):
+                return x[len(prefix):]
+        return None
+
+    if not (_arg_has("--basinkv") or _arg_has("--kv-sparse") or cfg.get("basinkv") is True):
+        return {}
+
+    def _parse_int(v) -> int | None:
+        if v is None or isinstance(v, bool):
+            return None
+        if isinstance(v, int):
+            return v
+        if isinstance(v, str):
+            try:
+                return int(v.strip())
+            except ValueError:
+                return None
+        return None
+
+    def _parse_float(v) -> float | None:
+        if v is None or isinstance(v, bool):
+            return None
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            return None
+        return None if (math.isnan(f) or math.isinf(f)) else f
+
+    def _parse_str(v) -> str | None:
+        if isinstance(v, str) and v.strip():
+            return v.strip().lower()
+        return None
+
+    raw_res = _arg_val("--basinkv-resident")
+    raw_cap = _arg_val("--basinkv-cap")
+    raw_idx = _arg_val("--basinkv-index")
+    raw_kvq = _arg_val("--basinkv-kv-quant")
+    raw_hotq = _arg_val("--basinkv-hot-quant")
+    raw_pool = _arg_val("--basinkv-pool-mib")
+    if raw_pool is None and _arg_has("--basinkv-paged"):
+        raw_pool = "auto"
+    if raw_pool is None:
+        raw_pool = cfg.get("basinkv_pool_mib")
+    pool_mib: str | None = None
+    if raw_pool is not None:
+        try:
+            pool_mib = _parse_basinkv_pool_mib(raw_pool)
+        except ValueError:
+            pool_mib = None
+    raw_alpha = _arg_val("--basinkv-alpha")
+    raw_beta = _arg_val("--basinkv-beta")
+
+    return {
+        "basinkv": True,
+        "basinkv_resident": _parse_int(raw_res if raw_res is not None else cfg.get("basinkv_resident")),
+        "basinkv_cap": _parse_int(raw_cap if raw_cap is not None else cfg.get("basinkv_cap")),
+        "basinkv_index": _parse_str(raw_idx if raw_idx is not None else cfg.get("basinkv_index")),
+        "basinkv_kv_quant": _parse_str(raw_kvq if raw_kvq is not None else cfg.get("basinkv_kv_quant")),
+        "basinkv_hot_quant": _parse_str(raw_hotq if raw_hotq is not None else cfg.get("basinkv_hot_quant")),
+        "basinkv_qsa": _arg_has("--basinkv-qsa") or (cfg.get("basinkv_qsa") is True),
+        "basinkv_pool_mib": pool_mib,
+        "basinkv_alpha": _parse_float(raw_alpha if raw_alpha is not None else cfg.get("basinkv_alpha")),
+        "basinkv_beta": _parse_float(raw_beta if raw_beta is not None else cfg.get("basinkv_beta")),
+    }
+
+
+def poly_saved_basinkv(paths) -> dict:
+    """BasinKV settings of an earlier run config of this model (the first of `paths` there is), or {}."""
+    for p in paths:
+        if p is None or not p.is_file():
+            continue
+        try:
+            cfg = json.loads(p.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(cfg, dict):
+            return poly_basinkv_from_config(cfg)
+    return {}
 
 
 def poly_saved_conv(paths) -> int | str | None:
@@ -12193,7 +12405,19 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
         ("--vision-tokens", not sees and a.vision_tokens is not None),
         ("--kv", a.kv and a.kv != "fp16" and family not in POLY_KV.get(a.kv, ())),
         ("--kv-streaming", a.kv_streaming != "auto" and family not in POLY_KV_STREAMING),
-        ("--basinkv", getattr(a, "basinkv", False) and (family not in POLY_BASINKV or sys.platform == "darwin")),
+        ("--basinkv", getattr(a, "basinkv", False) and (
+            family not in POLY_BASINKV
+            or (sys.platform == "darwin" and not (family in QWEN4_FAMILIES and getattr(a, "basinkv_qsa", False)))
+        )),
+        ("--basinkv-qsa", bool(getattr(a, "basinkv_qsa", False)) and (
+            not getattr(a, "basinkv", False) or family not in POLY_BASINKV
+        )),
+        ("--basinkv-hot-quant", getattr(a, "basinkv_hot_quant", None) is not None and (
+            not getattr(a, "basinkv", False) or family not in POLY_BASINKV
+        )),
+        ("--basinkv-pool-mib", getattr(a, "basinkv_pool_mib", None) is not None and (
+            not getattr(a, "basinkv", False) or family not in POLY_BASINKV
+        )),
         ("--inkling-small-card", getattr(a, "inkling_small_card", None) and not fam.get("small_card_args")),
         ("--rope-scaling", a.rope_scaling),
         ("--rope-scale", a.rope_scale is not None), ("--low-ram", a.low_ram != "auto"),
@@ -12203,6 +12427,11 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
          (a.experimental_speed_projection or "off").strip().lower() not in ("off", "no", "n", "0"))) if given]
     if unused:
         warn(f"not used with {title} (its engine has no such setting): " + ", ".join(unused))
+    if getattr(a, "basinkv", False):
+        try:
+            poly_basinkv_args(family, a, gpu=gpu, hip=hip)
+        except ValueError as e:
+            fail(str(e))
     if a.kv == "fp8" and family in POLY_KV["fp8"] and not poly_kv_card("fp8", gpu, hip):
         warn(f"--kv fp8 needs an NVIDIA card from Ampere on ({gpu_name(gpu)} is not one): the attention caches stay "
              "fp16 (--kv q8_0 saves about the same without FP8 hardware)")
@@ -12544,15 +12773,31 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
     elif part:
         ok(f"this card holds part of {model}'s experts: high-accuracy mode, without the small-card settings "
            "(--inkling-small-card off; slower here; --inkling-small-card on puts them back)")
+    saved_bkv = {} if (getattr(a, "basinkv", False) or a.kv) else poly_saved_basinkv([cfg_path, earlier])
+    used_saved_bkv = False
+    if getattr(a, "basinkv", False):
+        bkv_ns = a
+    elif saved_bkv.get("basinkv"):
+        bkv_ns = argparse.Namespace(**saved_bkv)
+        used_saved_bkv = True
+    else:
+        bkv_ns = a
     try:
-        bkv_args = poly_basinkv_args(family, a, gpu=gpu)
+        bkv_args = poly_basinkv_args(family, bkv_ns, gpu=gpu, hip=hip)
     except ValueError as e:
-        fail(str(e))
-    if not bkv_args and getattr(a, "basinkv", False) and is_uma_igpu(gpu):
-        warn("skipping --basinkv on AMD UMA iGPU (shared system DRAM; BasinKV slows prefill without freeing discrete VRAM)")
+        if used_saved_bkv:
+            warn(f"ignoring invalid saved BasinKV settings ({e})")
+            bkv_args = []
+        else:
+            fail(str(e))
+    if not bkv_args and getattr(bkv_ns, "basinkv", False):
+        if sys.platform == "darwin":
+            warn("skipping --basinkv on Apple Silicon Metal (--basinkv on Metal requires --basinkv-qsa for Qwen4)")
+        elif is_uma_igpu(gpu):
+            warn("skipping --basinkv on AMD UMA iGPU (shared system DRAM; BasinKV slows prefill without freeing discrete VRAM)")
     if bkv_args:
         if kv and kv != "fp16":
-            warn(f"--basinkv uses its own FP16 hot slab + quantized host tier; omitting --kv {kv}")
+            warn(f"--basinkv uses its own hot slab + quantized host tier; omitting --kv {kv}")
         if a.kv_streaming == "on":
             warn("--basinkv supersedes --kv-streaming on; omitting --kv-resident")
         args += bkv_args
@@ -12647,6 +12892,7 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
         # The config as written ("parallel" asked now or kept from the one before, the person's own options in its
         # args): --tail-skip is decided over a step's rows, which are several chats' tokens (docs/BATCHING.md).  Not
         # on a Mac for a family that answers one request at a time there ("one_request": "mac").
+        _reconcile_basinkv_carried(done, bkv_args, clear_basinkv=bool(a.kv or getattr(bkv_ns, "basinkv", False)))
         if draft_choice:
             done.pop("mtp", None)
         if family == "inkling" and "reasoning_effort" not in done:
@@ -13949,6 +14195,178 @@ def qwen4_wddm_reserve_floor_mib(vram_gb: float) -> int | None:
     return None
 
 
+_QWEN4_3BIT_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:ud[-_])?(?:iq3(?:_(?:xxs|xs|s|m|l))?|q3_k(?:_(?:xs|s|m|l|xl))?|q3_[01])(?=$|[^a-z0-9])",
+    re.IGNORECASE,
+)
+_QWEN4_NON_3BIT_QUANT_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:ud[-_])?(?:iq[12](?:_(?:xxs|xs|s|m|l))?|q[12](?:_k(?:_(?:xs|s|m|l|xl))?|_[01])|iq4(?:_(?:xxs|xs|s|m|nl))?|q[4568](?:_k(?:_(?:xs|s|m|l|xl))?|_[01])|bf16|fp16|f16|f32|nvfp4|fp8)(?=$|[^a-z0-9])",
+    re.IGNORECASE,
+)
+_QWEN4_4BIT_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:ud[-_])?(?:iq4(?:_(?:xxs|xs|s|m|nl))?|q4(?:_k(?:_(?:xs|s|m|l|xl))?|_[01]))(?=$|[^a-z0-9])",
+    re.IGNORECASE,
+)
+_QWEN4_GSQ_FAMILIES = frozenset({"qwen4-gsq", "qwen4-gsq-swift"})
+
+
+def qwen4_is_3bit_quant(model: str | None = None, shards: Iterable[Path] = (), family: str | None = None) -> bool:
+    """True when `model`, `shards` filenames, or `family` indicates a 3-bit Qwen4 quantization."""
+    if isinstance(model, str) and _QWEN4_3BIT_RE.search(model):
+        return True
+    if shards is None:
+        shard_list: Iterable[object] = ()
+    elif isinstance(shards, (str, os.PathLike)):
+        shard_list = (shards,)
+    else:
+        shard_list = shards
+    shard_names = [Path(s).name for s in shard_list if isinstance(s, (str, os.PathLike)) and str(s)]
+    for name in shard_names:
+        if _QWEN4_3BIT_RE.search(name):
+            return True
+    if isinstance(model, str) and _QWEN4_NON_3BIT_QUANT_RE.search(model):
+        return False
+    for name in shard_names:
+        if "ngram" in name.lower():
+            continue
+        if _QWEN4_NON_3BIT_QUANT_RE.search(name):
+            return False
+    fam_low = family.strip().lower() if isinstance(family, str) else ""
+    mod_low = model.strip().lower() if isinstance(model, str) else ""
+    if fam_low in _QWEN4_GSQ_FAMILIES or mod_low in _QWEN4_GSQ_FAMILIES:
+        return True
+    return False
+
+
+def _qwen4_is_4bit_quant(model: str | None = None, shards: Iterable[Path] = ()) -> bool:
+    """True when `model` or `shards` filenames indicate a 4-bit Qwen4 quantization (and not 3-bit)."""
+    if shards is None:
+        shard_tuple: tuple[object, ...] = ()
+    elif isinstance(shards, (str, os.PathLike)):
+        shard_tuple = (shards,)
+    else:
+        shard_tuple = tuple(shards)
+    if qwen4_is_3bit_quant(model, shards=shard_tuple):
+        return False
+    if isinstance(model, str) and _QWEN4_4BIT_RE.search(model):
+        return True
+    for s in shard_tuple:
+        if isinstance(s, (str, os.PathLike)) and str(s):
+            if _QWEN4_4BIT_RE.search(Path(s).name):
+                return True
+    return False
+
+
+def qwen4_recommended_kv(
+    model,
+    *,
+    family=None,
+    shards=(),
+    gpu=None,
+    ram_gb=None,
+    is_mac=None,
+    hip: bool = False,
+) -> dict | None:
+    """Advisory hardware-measured KV recommendation for Qwen4 (never alters default cfg['args']).
+    Only returns a recommendation for hardware tiers measured directly; unmeasured tiers return None."""
+    if shards is None:
+        shard_tuple: tuple[object, ...] = ()
+    elif isinstance(shards, (str, os.PathLike)):
+        shard_tuple = (shards,)
+    else:
+        shard_tuple = tuple(shards)
+    mac = (sys.platform == "darwin") if is_mac is None else bool(is_mac)
+    is_3bit = qwen4_is_3bit_quant(model, shards=shard_tuple, family=family)
+    if hip:
+        return None
+
+    def _finite_float(v) -> float | None:
+        if v is None or isinstance(v, bool):
+            return None
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            return None
+        return None if (math.isnan(f) or math.isinf(f)) else f
+
+    if mac:
+        chip = str((gpu or {}).get("chip") or (gpu or {}).get("name") or "") if isinstance(gpu, dict) else ""
+        mem = ram_gb if ram_gb is not None else (
+            ((gpu or {}).get("unified_gb") or (gpu or {}).get("vram_gb")) if isinstance(gpu, dict) else None
+        )
+        mem_f = _finite_float(mem)
+        if (
+            is_3bit
+            and re.search(r"\bapple\s+m4\b(?!\s+(?:pro|max|ultra)\b)", chip, re.IGNORECASE)
+            and mem_f is not None
+            and 14.0 <= mem_f <= 18.0
+        ):
+            return {
+                "tier": "apple_m4_16gb",
+                "kv": None,
+                "basinkv": True,
+                "args": [
+                    "--basinkv",
+                    "--basinkv-index", "sphere",
+                    "--basinkv-kv-quant", "wht_int4",
+                    "--basinkv-hot-quant", "q8_0",
+                    "--basinkv-qsa",
+                    "--basinkv-pool-mib", "384",
+                ],
+                "note": (
+                    "Measured on 16 GB Apple M4 with 3-bit Qwen4: --basinkv --basinkv-index sphere "
+                    "--basinkv-kv-quant wht_int4 --basinkv-hot-quant q8_0 --basinkv-qsa --basinkv-pool-mib 384 "
+                    "keeps higher long-context coding accuracy and faster decode than --kv nvfp4 or --kv q8_0."
+                ),
+            }
+        return None
+
+    if not isinstance(gpu, dict) or is_uma_igpu(gpu) or str(gpu.get("vendor") or "").lower() == "amd":
+        return None
+
+    raw_arch = gpu.get("arch")
+    arch: int | None = None
+    if isinstance(raw_arch, int) and not isinstance(raw_arch, bool):
+        arch = raw_arch
+    elif isinstance(raw_arch, str):
+        s = raw_arch.strip().lower()
+        if s.startswith("sm_"):
+            s = s[3:]
+        if s.isascii() and s.isdigit():
+            arch = int(s)
+
+    vram = _finite_float(gpu.get("vram_gb"))
+    if is_3bit and arch == 120 and vram is not None and 7.0 <= vram <= 9.0:
+        return {
+            "tier": "cuda_sm120_8gb",
+            "kv": "q8_0",
+            "basinkv": False,
+            "args": ["--kv", "q8_0"],
+            "note": (
+                "Measured on 8 GB RTX 5060 Laptop (SM120) with 3-bit Qwen4: --kv q8_0 avoids "
+                "the 3-bit weight + 4-bit KV coding accuracy drop (add --kv-block-cache for 128K-256K contexts)."
+            ),
+        }
+    if (
+        (not is_3bit)
+        and _qwen4_is_4bit_quant(model, shards=shard_tuple)
+        and arch == 89
+        and vram is not None
+        and 22.0 <= vram <= 26.0
+    ):
+        return {
+            "tier": "cuda_sm89_24gb",
+            "kv": "nvfp4",
+            "basinkv": False,
+            "args": ["--kv", "nvfp4"],
+            "note": (
+                "Measured on 24 GB RTX 4090 D (SM89) with 4-bit Qwen4: --kv nvfp4 cuts KV VRAM "
+                "and speeds up long-context prefill while preserving coding accuracy."
+            ),
+        }
+    return None
+
+
 def install_qwen4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, adopted):
     """Steps 2-7 for Qwen4-35B-A3B (--family qwen4) and ISTA-DASLab's GSQ-RCO builds (--family qwen4-gsq,
     qwen4-gsq-swift) on
@@ -13967,6 +14385,21 @@ def install_qwen4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, por
     if cuda_tk == 12:
         warn(f"{title}'s engine with CUDA 12 is compiled here (the ready-made one is CUDA 13)" +
              (": on Pascal / Volta it is untested" if int(gpu.get("arch", 100)) < CUDA13_MIN_ARCH else ""))
+    bkv_orphan = [
+        flag for flag, given in (
+            ("--basinkv-qsa", bool(getattr(a, "basinkv_qsa", False))),
+            ("--basinkv-hot-quant", getattr(a, "basinkv_hot_quant", None) is not None),
+            ("--basinkv-pool-mib", getattr(a, "basinkv_pool_mib", None) is not None),
+        ) if given
+    ]
+    if not getattr(a, "basinkv", False) and bkv_orphan:
+        verb = "requires --basinkv and is ignored" if len(bkv_orphan) == 1 else "require --basinkv and are ignored"
+        warn(", ".join(bkv_orphan) + " " + verb)
+    if getattr(a, "basinkv", False):
+        try:
+            poly_basinkv_args(family, a, gpu=gpu, hip=hip)
+        except ValueError as e:
+            fail(str(e))
     names = list(fam["models"])
     if a.model and a.model not in names:
         fail(f"{title} has no {a.model} model file", "choose one of: " + ", ".join(names))
@@ -14213,19 +14646,45 @@ def install_qwen4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, por
         args.append("--no-draft")
     if conv:
         args += ["--conversation-cache-mib", str(conv)]
+    saved_bkv = {} if (getattr(a, "basinkv", False) or a.kv) else poly_saved_basinkv([cfg_path, earlier])
+    used_saved_bkv = False
+    if getattr(a, "basinkv", False):
+        bkv_ns = a
+    elif saved_bkv.get("basinkv"):
+        bkv_ns = argparse.Namespace(**saved_bkv)
+        used_saved_bkv = True
+    else:
+        bkv_ns = a
     try:
-        bkv_args = poly_basinkv_args(family, a, gpu=gpu)
+        bkv_args = poly_basinkv_args(family, bkv_ns, gpu=gpu, hip=hip)
     except ValueError as e:
-        fail(str(e))
-    if not bkv_args and getattr(a, "basinkv", False) and is_uma_igpu(gpu):
-        warn("skipping --basinkv on AMD UMA iGPU (shared system DRAM; BasinKV slows prefill without freeing discrete VRAM)")
+        if used_saved_bkv:
+            warn(f"ignoring invalid saved BasinKV settings ({e})")
+            bkv_args = []
+        else:
+            fail(str(e))
+    if not bkv_args and getattr(bkv_ns, "basinkv", False):
+        if sys.platform == "darwin":
+            warn("skipping --basinkv on Apple Silicon Metal (--basinkv on Metal requires --basinkv-qsa for Qwen4)")
+        elif is_uma_igpu(gpu):
+            warn("skipping --basinkv on AMD UMA iGPU (shared system DRAM; BasinKV slows prefill without freeing discrete VRAM)")
     if bkv_args:
         if kv:
-            warn(f"--basinkv uses its own FP16 hot slab + quantized host tier; omitting --kv {kv}")
+            warn(f"--basinkv uses its own hot slab + quantized host tier; omitting --kv {kv}")
         args += bkv_args
         ok(f"BasinKV sparse KV offload enabled ({' '.join(bkv_args)})")
     elif kv:
+        if kv == "nvfp4" and qwen4_is_3bit_quant(model, shards=shards, family=family):
+            warn(
+                f"--kv nvfp4 with 3-bit Qwen4 weights ({model}) can drop long-context coding accuracy "
+                "(measured on CUDA and Metal); honoring --kv nvfp4 as requested "
+                "(consider --kv q8_0 on CUDA, or --basinkv --basinkv-qsa on 16 GB Apple Silicon Metal; see docs/Q8_KV.md)"
+            )
         args += ["--kv", kv]
+    elif not multi:
+        rec_kv = qwen4_recommended_kv(model, family=family, shards=shards, gpu=gpu, ram_gb=ram, hip=hip)
+        if rec_kv is not None:
+            say(f"  Tip: {rec_kv['note']}")
     if a.vram_reserve_mib is not None:
         args += ["--vram-reserve-mib", str(a.vram_reserve_mib)]
     elif sys.platform.startswith("win") and not (
@@ -14288,6 +14747,7 @@ def install_qwen4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, por
     def _after_carry(done: dict) -> None:
         if draft_choice:
             done.pop("mtp", None)
+        _reconcile_basinkv_carried(done, bkv_args, clear_basinkv=bool(a.kv or getattr(bkv_ns, "basinkv", False)))
 
     write_setup_config(cfg_path, cfg, earlier, after_carry=_after_carry)
     script = write_run_script(tag, cfg_path, port, cfg.get("open_browser") is True)
@@ -15036,7 +15496,7 @@ def main() -> int:
                          "experts fit on the GPU); auto: when the RAM has room for it")
     ap.add_argument("--basinkv", action="store_true",
                     help="opt-in BasinKV sparse KV-cache offload & lookahead prefetch on strata-poly (qwen36, qwen4, "
-                         "qwen4-gsq, qwen4-gsq-swift, groot, ornith, ornith122, tiel, clover, inkling; CUDA/HIP only; default off")
+                         "qwen4-gsq, qwen4-gsq-swift, groot, ornith, ornith122, tiel, clover, inkling; default off)")
     ap.add_argument("--basinkv-resident", type=int, default=None, metavar="N",
                     help="BasinKV GPU hot-slab budget in tokens (multiple of 256, >= 256; engine default 2048)")
     ap.add_argument("--basinkv-cap", type=int, default=None, metavar="N",
@@ -15045,6 +15505,12 @@ def main() -> int:
                     help="BasinKV GPU block index mode: quest (INT8 shrunk-box, default) or sphere (INT4 WHT)")
     ap.add_argument("--basinkv-kv-quant", choices=["int8", "wht_int4"], default=None,
                     help="BasinKV pinned host KV storage format: int8 (default) or wht_int4")
+    ap.add_argument("--basinkv-hot-quant", choices=["fp16", "q8_0"], default=None,
+                    help="BasinKV GPU hot-slab format: fp16 (default) or q8_0 (~47%% less hot VRAM; not for inkling)")
+    ap.add_argument("--basinkv-qsa", action="store_true",
+                    help="pick BasinKV blocks with Qwen4's own QSA indexer (Qwen4 families only; requires --basinkv)")
+    ap.add_argument("--basinkv-pool-mib", default=None, metavar="X",
+                    help="shared paged BasinKV cold-block pool in MiB: 0, off, auto, or a positive integer (CUDA and Metal only; not for inkling)")
     ap.add_argument("--basinkv-alpha", type=float, default=None, metavar="F",
                     help="BasinKV Quest shrunk-box radius weight in [0, 1] (< 0 = auto)")
     ap.add_argument("--basinkv-beta", type=float, default=None, metavar="F",

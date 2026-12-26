@@ -427,3 +427,52 @@ no arithmetic.
 - `src/poly/main.cpp` — `--kv int8` / `--kv int8k` parsing and the help text.
 - `src/poly/kv_int8_test.cpp` (new) — the kernel unit test.
 - `CMakeLists.txt` — the `poly_kv_int8_test` target and its `add_test`.
+
+## Qwen4-35B-A3B: 4-bit vs 3-bit weights (NVFP4, Q8_0, and BasinKV-QSA)
+
+Do not assume `--kv nvfp4` behaves the same on 3-bit weights (`IQ3_S`, `IQ3_XXS`, `Q3_K`) as on 4-bit weights
+(`UD-Q4_K_XL`). Stacking 4-bit KV quantization onto 3-bit weights lowers long-context coding accuracy on both
+CUDA and Apple Silicon Metal.
+
+### What was measured
+
+- **RTX 4090 D (24 GB, CUDA SM89) + 4-bit `UD-Q4_K_XL`:** `--kv nvfp4` passed **12/12** at `T=0` and
+  **27/36** at `T=0.6` on the 10K-prefix coding suite (5/36 truncations versus 10/36 with plain `--basinkv`).
+  It read 128K prompts at **4,146 tok/s** versus **2,319 tok/s** (+78.8%).
+- **Windows 11 RTX 5060 Laptop (8 GB, CUDA SM120, 32 GB RAM) + 3-bit `GSQ-RCO-IQ3_S`:** `--kv q8_0`
+  (**9/12** at `T=0`, **53/72 = 73.6%** at `T=0.6`) and `--kv q8_0 --kv-block-cache` (**10/12** at `T=0`,
+  **47/72 = 65.3%** at `T=0.6`) beat `--kv nvfp4` (**6/12** at `T=0`, **44/72 = 61.1%** at `T=0.6`) and
+  `--kv nvfp4 --kv-block-cache` (**43/72 = 59.7%** at `T=0.6`). Combined across the runs, the Q8_0 family
+  scored **119/168 (70.8%)** against the NVFP4 family's **93/156 (59.6%)**, a **+11.2 pp** gap (two-sided
+  Fisher exact `p = 0.0361`). Both Q8_0 configurations passed **16/16** 64K and 128K recall checks with zero
+  OOM. `--kv q8_0` reached **1,005.9 tok/s** on 128K prefill; adding `--kv-block-cache` raised 128K decode
+  from **77.4** to **86.4 tok/s** (prefill **844.9 tok/s**).
+- **Apple M4 (16 GB unified memory, Metal) + 3-bit `GSQ-RCO-IQ3_XXS`:**
+
+  | setting | 10K coding (`T=0`) | draft accept | coding decode | 64K decode | 64K prefill | coding swap growth |
+  | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+  | `--basinkv --basinkv-index sphere --basinkv-kv-quant wht_int4 --basinkv-hot-quant q8_0 --basinkv-qsa --basinkv-pool-mib 384` | **11/12 (91.7%)** | **85.96%** | **19.56 tok/s** | **15.85 tok/s** | 244.4 tok/s | 0 |
+  | `--kv q8_0` | 10/12 (83.3%) | 69.92% | 15.33 tok/s | 10.10 tok/s | 391.9 tok/s | +29.3 MiB |
+  | `--kv nvfp4` | 9/12 (75.0%) | 66.30% | 16.85 tok/s | 9.60 tok/s | 393.2 tok/s | +238.9 MiB |
+
+  The trade-off on 16 GB Apple M4 is 64K prompt prefill speed: `--basinkv-qsa` reads 64K prompts at
+  **244.4 tok/s** against **391.9 tok/s** (`--kv q8_0`) and **393.2 tok/s** (`--kv nvfp4`).
+
+### Setup flags and guardrail
+
+On CUDA and HIP (Linux and Windows), `terminal/setup.py` exposes the opt-in BasinKV flags `--basinkv-qsa`
+(Qwen4 families only; requires `--basinkv`), `--basinkv-hot-quant fp16|q8_0` (not for Inkling), and
+`--basinkv-pool-mib 0|off|auto|N` (CUDA and Metal only; not for Inkling). Re-running setup keeps the saved
+BasinKV flags cleanly, and passing `--kv` (including `--kv fp16`) replaces them. When you pass `--kv nvfp4`
+(or `--kv fp4`) with a 3-bit Qwen4 model, setup prints a warning about the measured coding-accuracy drop and
+still honors `--kv nvfp4` in the run config. On the measured CUDA tiers above, setup prints an advisory tip
+without altering default `cfg["args"]`.
+
+On Apple Silicon Macs, `./setup.sh` dispatches to `engine/metal/setup_mac.py`, which does not yet expose
+`--basinkv*` CLI flags. Mac users can enable BasinKV-QSA in `strata-*.json` using top-level keys
+(`"basinkv": true`, `"basinkv_index": "sphere"`, `"basinkv_kv_quant": "wht_int4"`,
+`"basinkv_hot_quant": "q8_0"`, `"basinkv_qsa": true`, `"basinkv_pool_mib": 384`, forwarded by
+`serve/server.py`), by adding the flags to `"args"`, or by passing them directly to `strata-poly`.
+
+Default setup output stays unchanged (byte-identical to baseline). Unmeasured tiers (such as Apple M5 16 GB,
+Apple M3 24 GB, or 48 GB+ GPUs) keep their existing baseline with no automatic KV changes.

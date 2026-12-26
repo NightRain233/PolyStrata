@@ -1333,5 +1333,538 @@ class Qwen4WindowsReserveGuardTests(unittest.TestCase):
             self.assertNotIn("--vram-reserve-mib", cfg["args"])
 
 
+class Qwen4ThreeBitKvGuardrailAndBasinKvQsaTests(unittest.TestCase):
+    """3-bit weight KV guardrail, hardware-tier advisory recommendations, and opt-in BasinKV-QSA wiring."""
+
+    GPU_SM89_24G = {"index": 0, "name": "RTX 4090 D", "vram_gb": 24.0, "arch": 89, "driver": "580.0", "count": 1}
+    GPU_SM120_8G = {"index": 0, "name": "RTX 5060 Laptop", "vram_gb": 8.0, "arch": "120", "driver": "595.0", "count": 1}
+    GPU_APPLE_M4_16G = {
+        "index": 0, "name": "Apple M4", "chip": "Apple M4", "vram_gb": 16.0, "unified_gb": 16.0,
+        "arch": None, "driver": "Metal", "vendor": "apple", "uma": True, "count": 1,
+    }
+
+    def _base_args(self, t: Path, **overrides) -> argparse.Namespace:
+        defaults = dict(
+            basinkv=False,
+            basinkv_resident=None,
+            basinkv_cap=None,
+            basinkv_index=None,
+            basinkv_kv_quant=None,
+            basinkv_hot_quant=None,
+            basinkv_qsa=False,
+            basinkv_pool_mib=None,
+            basinkv_alpha=None,
+            basinkv_beta=None,
+        )
+        defaults.update(overrides)
+        return InstallQwen4OnStrataPoly._base_args(self, t, **defaults)
+
+    def _run_install(self, t: Path, a: argparse.Namespace, *, gpu=None, hip: bool = False, ram: float = 64.0, adopted=None):
+        gpu = gpu or self.GPU_SM89_24G
+        stage_shipped_profile(t)
+        eng = t / setup.ENGINE_POLY_DIR
+        eng.mkdir(parents=True, exist_ok=True)
+        (eng / setup.POLY_EXE).write_text("strata-poly", encoding="utf-8")
+        (eng / setup.VEXE).write_text("strata-vision", encoding="utf-8")
+        (eng / "BUILD.json").write_text(json.dumps({
+            "source": "release", "backend": "hip" if hip else "cuda", "archs": [89], "version": "0.1.66",
+        }), encoding="utf-8")
+
+        def fake_download(url, dst, what=None):
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(b"stub")
+            setup.mark(dst)
+
+        def fake_run(cmd, **kw):
+            if any("strata_tokenizer.py" in str(c) for c in cmd):
+                out_dir = Path(cmd[cmd.index("--out") + 1])
+                (out_dir / "tokenizer").mkdir(parents=True, exist_ok=True)
+                (out_dir / "tokenizer" / "vocab.json").write_text("{}", encoding="utf-8")
+
+        with mock.patch.object(setup, "ROOT", t), \
+                mock.patch.object(setup, "home", lambda: t), \
+                mock.patch.object(setup, "free_gb", lambda p: 500.0), \
+                mock.patch.object(setup, "pip_install", lambda *a, **k: None), \
+                mock.patch.object(setup, "get_llama_cpp", lambda: None), \
+                mock.patch.object(setup, "get_poly_prebuilt", lambda g: True), \
+                mock.patch.object(setup, "get_poly_prebuilt_hip", lambda g: True), \
+                mock.patch.object(setup, "build_engine_poly", lambda *a, **k: eng), \
+                mock.patch.object(setup, "build_engine_poly_hip", lambda *a, **k: eng), \
+                mock.patch.object(setup, "engine_lib_dirs", lambda e: []), \
+                mock.patch.object(setup, "download", fake_download), \
+                mock.patch.object(setup, "check_shards", lambda shards: None), \
+                mock.patch.object(setup, "verify_sha256", lambda *a, **k: None), \
+                mock.patch.object(setup, "run", fake_run), \
+                mock.patch.object(setup, "write_run_script", lambda tag, cfg, port, *_: t / f"run-{tag}.bat"):
+            rc, out = quiet(setup.install_qwen4, a, a.family, gpu, hip, 13, [], ram, t / "data", [], 8080, adopted)
+        return rc, out
+
+    def test_qwen4_is_3bit_quant_positive_and_negative_cases(self):
+        positives = [
+            ("IQ3_XXS", (), None),
+            ("IQ3_XS", (), None),
+            ("IQ3_S", (), None),
+            ("IQ3_M", (), None),
+            ("Q3_K", (), None),
+            ("Q3_K_S", (), None),
+            ("Q3_K_M", (), None),
+            ("Q3_K_L", (), None),
+            ("UD-Q3_K_XL", (), None),
+            ("iq3_s", (), None),
+            ("ud-q3_k_xl", (), None),
+            ("qwen4-gsq", (), None),
+            ("qwen4-gsq-swift", (), None),
+            ("QWEN4-GSQ", (), None),
+            (None, (), "qwen4-gsq"),
+            (None, (), "qwen4-gsq-swift"),
+            ("custom", (Path("/tmp/Qwen4-35B-A3B-IQ3_S.gguf"),), None),
+            ("custom", [
+                Path("/tmp/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"),
+                Path("/tmp/Qwen4-35B-A3B-ngram-Q8_0.gguf"),
+            ], None),
+            ("custom", [
+                Path("/tmp/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"),
+                Path("/tmp/Qwen4-35B-A3B-ngram-Q8_0.gguf"),
+            ], "qwen4-gsq"),
+            ("custom", Path("/tmp/Qwen4-35B-A3B-Q3_K_M.gguf"), None),
+        ]
+        for model, shards, fam in positives:
+            with self.subTest(case="pos", model=model, shards=shards, fam=fam):
+                self.assertTrue(setup.qwen4_is_3bit_quant(model, shards=shards, family=fam))
+
+        negatives = [
+            ("UD-Q4_K_XL", (), None),
+            ("UD-Q4_K_XL", (), "qwen4-gsq"),
+            ("IQ2_S", (), "qwen4-gsq"),
+            ("Q2_K_XL", (), "qwen4-gsq"),
+            ("IQ2_S", (), "qwen4-gsq-swift"),
+            ("Q2_K_XL", (), "qwen4-gsq-swift"),
+            ("UD-IQ2_XS", (), "qwen4"),
+            ("custom", [Path("/tmp/Qwen4-35B-A3B-UD-Q4_K_XL.gguf")], "qwen4-gsq"),
+            ("UD-IQ4_XS", (), None),
+            ("Q4_K_M", (), None),
+            ("Q6_K", (), None),
+            ("Q8_0", (), None),
+            ("BF16", (), None),
+            ("NVFP4", (), None),
+            ("Qwen4-35B-A3B.gguf", (), None),
+            ("custom", [Path("/models/IQ3_S/Qwen4-35B-A3B-UD-Q4_K_XL.gguf")], None),
+            ("custom", [Path("/models/Q3_K_M/Qwen4-35B-A3B-Q8_0.gguf")], None),
+            (None, (), None),
+            ("", (), ""),
+            (None, None, None),
+        ]
+        for model, shards, fam in negatives:
+            with self.subTest(case="neg", model=model, shards=shards, fam=fam):
+                self.assertFalse(setup.qwen4_is_3bit_quant(model, shards=shards, family=fam))
+
+    def test_qwen4_recommended_kv_invariant_verified_tiers_and_unmeasured_none(self):
+        # Hard invariant: NEVER recommend nvfp4 for any 3-bit quant on any tier
+        three_bit_models = ("IQ3_XXS", "IQ3_XS", "IQ3_S", "IQ3_M", "Q3_K", "Q3_K_S", "Q3_K_M", "Q3_K_L", "UD-Q3_K_XL")
+        tiers = [
+            (self.GPU_SM89_24G, 64.0, False, False),
+            (self.GPU_SM120_8G, 32.0, False, False),
+            (self.GPU_APPLE_M4_16G, 16.0, True, False),
+            ({"name": "Apple M5", "chip": "Apple M5", "unified_gb": 16.0, "uma": True}, 16.0, True, False),
+            ({"name": "RTX 5090", "arch": 120, "vram_gb": 32.0}, 64.0, False, False),
+            (GPU_AMD, 64.0, False, True),
+        ]
+        for m in three_bit_models:
+            for gpu, ram, mac, hip in tiers:
+                rec = setup.qwen4_recommended_kv(m, gpu=gpu, ram_gb=ram, is_mac=mac, hip=hip)
+                if rec is not None:
+                    self.assertNotEqual(rec["kv"], "nvfp4", (m, gpu))
+                    self.assertNotIn("nvfp4", rec["args"], (m, gpu))
+
+        # Verified Tier 1: Apple M4 16 GB Metal + 3-bit
+        rec_m4 = setup.qwen4_recommended_kv("IQ3_XXS", family="qwen4-gsq", gpu=self.GPU_APPLE_M4_16G, ram_gb=16.0, is_mac=True)
+        self.assertIsNotNone(rec_m4)
+        self.assertEqual(rec_m4["tier"], "apple_m4_16gb")
+        self.assertIsNone(rec_m4["kv"])
+        self.assertTrue(rec_m4["basinkv"])
+        self.assertEqual(
+            rec_m4["args"],
+            [
+                "--basinkv",
+                "--basinkv-index", "sphere",
+                "--basinkv-kv-quant", "wht_int4",
+                "--basinkv-hot-quant", "q8_0",
+                "--basinkv-qsa",
+                "--basinkv-pool-mib", "384",
+            ],
+        )
+
+        # Verified Tier 2: CUDA SM120 8 GB + 3-bit (supports both int and "sm_120" arch forms)
+        for arch_val in (120, "120", "sm_120"):
+            rec_5060 = setup.qwen4_recommended_kv(
+                "IQ3_S", family="qwen4-gsq", gpu={**self.GPU_SM120_8G, "arch": arch_val}, ram_gb=32.0, is_mac=False,
+            )
+            self.assertIsNotNone(rec_5060)
+            self.assertEqual(rec_5060["tier"], "cuda_sm120_8gb")
+            self.assertEqual(rec_5060["kv"], "q8_0")
+            self.assertFalse(rec_5060["basinkv"])
+            self.assertEqual(rec_5060["args"], ["--kv", "q8_0"])
+
+        # Verified Tier 3: CUDA SM89 24 GB + 4-bit (supports int and "sm_89")
+        for arch_val in (89, "89", "sm_89"):
+            rec_4090 = setup.qwen4_recommended_kv(
+                "UD-Q4_K_XL", family="qwen4", gpu={**self.GPU_SM89_24G, "arch": arch_val}, ram_gb=64.0, is_mac=False,
+            )
+            self.assertIsNotNone(rec_4090)
+            self.assertEqual(rec_4090["tier"], "cuda_sm89_24gb")
+            self.assertEqual(rec_4090["kv"], "nvfp4")
+            self.assertFalse(rec_4090["basinkv"])
+            self.assertEqual(rec_4090["args"], ["--kv", "nvfp4"])
+
+        # Unmeasured tiers and wrong quants MUST return None (zero extrapolation)
+        unmeasured = [
+            # Apple Silicon unmeasured chips / RAM bands / wrong quant
+            ("IQ3_XXS", "qwen4-gsq", {"chip": "Apple M5", "unified_gb": 16.0, "uma": True}, 16.0, True, False),
+            ("IQ3_XXS", "qwen4-gsq", {"chip": "Apple M4 Pro", "unified_gb": 16.0, "uma": True}, 16.0, True, False),
+            ("IQ3_XXS", "qwen4-gsq", {"chip": "Apple M4 Max", "unified_gb": 16.0, "uma": True}, 16.0, True, False),
+            ("IQ3_XXS", "qwen4-gsq", {"chip": "Apple M4 Ultra", "unified_gb": 16.0, "uma": True}, 16.0, True, False),
+            ("IQ3_XXS", "qwen4-gsq", {"chip": "Apple M3", "unified_gb": 24.0, "uma": True}, 24.0, True, False),
+            ("IQ3_XXS", "qwen4-gsq", {"chip": "Apple M4", "unified_gb": 24.0, "uma": True}, 24.0, True, False),
+            ("IQ3_XXS", "qwen4-gsq", {"name": "Apple Silicon", "vram_gb": 16.0}, 16.0, True, False),
+            ("UD-Q4_K_XL", "qwen4", self.GPU_APPLE_M4_16G, 16.0, True, False),
+            ("IQ2_S", "qwen4-gsq", self.GPU_APPLE_M4_16G, 16.0, True, False),
+            ("Q2_K_XL", "qwen4-gsq", self.GPU_APPLE_M4_16G, 16.0, True, False),
+            # Unmeasured CUDA VRAM / arch / wrong quant
+            ("UD-Q4_K_XL", "qwen4", {"arch": 89, "vram_gb": 48.0}, 64.0, False, False),
+            ("UD-Q4_K_XL", "qwen4", {"arch": 89, "vram_gb": 16.0}, 64.0, False, False),
+            ("UD-Q4_K_XL", "qwen4", {"arch": 86, "vram_gb": 24.0}, 64.0, False, False),
+            ("IQ3_S", "qwen4-gsq", {"arch": 86, "vram_gb": 8.0}, 32.0, False, False),
+            ("IQ3_S", "qwen4-gsq", self.GPU_SM89_24G, 64.0, False, False),
+            ("IQ2_S", "qwen4-gsq", self.GPU_SM120_8G, 32.0, False, False),
+            ("Q2_K_XL", "qwen4-gsq", self.GPU_SM120_8G, 32.0, False, False),
+            ("UD-Q4_K_XL", "qwen4", self.GPU_SM120_8G, 32.0, False, False),
+            ("UD-Q8_K_XL", "qwen4", self.GPU_SM89_24G, 64.0, False, False),
+            # AMD HIP & UMA iGPUs
+            ("IQ3_S", "qwen4-gsq", GPU_AMD, 64.0, False, True),
+            ("UD-Q4_K_XL", "qwen4", {"arch": 89, "vram_gb": 24.0}, 64.0, False, True),
+            ("IQ3_S", "qwen4-gsq", {"arch": "gfx1151", "archs": ["gfx1151"], "vram_gb": 64.0, "uma": True}, 64.0, False, False),
+            ("UD-Q4_K_XL", "qwen4", {"arch": 89, "vram_gb": 24.0, "uma": True}, 64.0, False, False),
+            # Malformed arch / memory values
+            ("UD-Q4_K_XL", "qwen4", {"arch": True, "vram_gb": 24.0}, 64.0, False, False),
+            ("UD-Q4_K_XL", "qwen4", {"arch": 89, "vram_gb": float("nan")}, 64.0, False, False),
+        ]
+        for model, fam, gpu, ram, mac, hip in unmeasured:
+            with self.subTest(model=model, fam=fam, gpu=gpu, ram=ram, mac=mac, hip=hip):
+                self.assertIsNone(setup.qwen4_recommended_kv(model, family=fam, gpu=gpu, ram_gb=ram, is_mac=mac, hip=hip))
+
+    def test_guardrail1_warns_on_3bit_nvfp4_honors_flag_and_silent_on_4bit(self):
+        with mock.patch.object(setup.sys, "platform", "linux"):
+            for fam, model, cli_kv, cfg_name in (
+                ("qwen4", "UD-Q3_K_XL", "nvfp4", "strata-qwen4-ud-q3_k_xl.json"),
+                ("qwen4-gsq", "IQ3_S", "fp4", "strata-qwen4-gsq-iq3_s.json"),
+            ):
+                with self.subTest(fam=fam, model=model, kv=cli_kv), tempfile.TemporaryDirectory() as tmp:
+                    t = Path(tmp)
+                    a = self._base_args(t, family=fam, model=model, vision="no", kv=cli_kv)
+                    rc, out = self._run_install(t, a, gpu=self.GPU_SM120_8G)
+                    self.assertEqual(rc, 0, out)
+                    self.assertIn("3-bit Qwen4 weights", out)
+                    self.assertIn("--kv q8_0", out)
+                    self.assertIn("--basinkv --basinkv-qsa", out)
+                    self.assertNotIn("keeping fp16", out)
+                    cfg_path = t / cfg_name
+                    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                    self.assertEqual(cfg["args"][cfg["args"].index("--kv") + 1], "nvfp4")
+
+                    # Re-run with saved --kv nvfp4 also emits the guardrail warning and keeps --kv nvfp4
+                    a_rerun = self._base_args(t, family=fam, model=model, vision="no", kv=None)
+                    rc2, out2 = self._run_install(t, a_rerun, gpu=self.GPU_SM120_8G)
+                    self.assertEqual(rc2, 0, out2)
+                    self.assertIn("3-bit Qwen4 weights", out2)
+                    self.assertNotIn("keeping fp16", out2)
+                    cfg2 = json.loads(cfg_path.read_text(encoding="utf-8"))
+                    self.assertEqual(cfg2["args"][cfg2["args"].index("--kv") + 1], "nvfp4")
+
+            # 4-bit UD-Q4_K_XL emits NO 3-bit warning
+            with tempfile.TemporaryDirectory() as tmp:
+                t = Path(tmp)
+                a4 = self._base_args(t, family="qwen4", model="UD-Q4_K_XL", vision="no", kv="nvfp4")
+                rc4, out4 = self._run_install(t, a4, gpu=self.GPU_SM89_24G)
+                self.assertEqual(rc4, 0, out4)
+                self.assertNotIn("3-bit Qwen4 weights", out4)
+                cfg4 = json.loads((t / "strata-qwen4-ud-q4_k_xl.json").read_text(encoding="utf-8"))
+                self.assertEqual(cfg4["args"][cfg4["args"].index("--kv") + 1], "nvfp4")
+
+    def test_install_qwen4_basinkv_qsa_macos_idempotency_update_and_switch_to_kv(self):
+        with mock.patch.object(setup.sys, "platform", "darwin"), tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            cfg_path = t / "strata-qwen4-gsq-iq3_xxs.json"
+            # 1. Opt-in BasinKV-QSA on Apple M4 16 GB Metal (with uma=True)
+            a1 = self._base_args(
+                t,
+                family="qwen4-gsq",
+                model="IQ3_XXS",
+                vision="no",
+                basinkv=True,
+                basinkv_index="sphere",
+                basinkv_kv_quant="wht_int4",
+                basinkv_hot_quant="q8_0",
+                basinkv_qsa=True,
+                basinkv_pool_mib="384",
+            )
+            rc1, out1 = self._run_install(t, a1, gpu=self.GPU_APPLE_M4_16G, ram=16.0)
+            self.assertEqual(rc1, 0, out1)
+            self.assertNotIn("AMD UMA iGPU", out1)
+            cfg1 = json.loads(cfg_path.read_text(encoding="utf-8"))
+            want_bkv = [
+                "--basinkv",
+                "--basinkv-index", "sphere",
+                "--basinkv-kv-quant", "wht_int4",
+                "--basinkv-hot-quant", "q8_0",
+                "--basinkv-qsa",
+                "--basinkv-pool-mib", "384",
+            ]
+            for tok in want_bkv:
+                self.assertIn(tok, cfg1["args"])
+            self.assertEqual(cfg1["args"].count("--basinkv"), 1)
+            self.assertEqual(cfg1["args"].count("--basinkv-pool-mib"), 1)
+
+            # 2. Re-run without BasinKV CLI args: idempotent, no duplicate flags
+            a2 = self._base_args(t, family="qwen4-gsq", model="IQ3_XXS", vision="no")
+            rc2, out2 = self._run_install(t, a2, gpu=self.GPU_APPLE_M4_16G, ram=16.0)
+            self.assertEqual(rc2, 0, out2)
+            cfg2 = json.loads(cfg_path.read_text(encoding="utf-8"))
+            self.assertEqual(cfg2["args"], cfg1["args"])
+
+            # 3. Clean update changing --basinkv-pool-mib to 512
+            a3 = self._base_args(
+                t,
+                family="qwen4-gsq",
+                model="IQ3_XXS",
+                vision="no",
+                basinkv=True,
+                basinkv_index="sphere",
+                basinkv_kv_quant="wht_int4",
+                basinkv_hot_quant="q8_0",
+                basinkv_qsa=True,
+                basinkv_pool_mib="512",
+            )
+            rc3, out3 = self._run_install(t, a3, gpu=self.GPU_APPLE_M4_16G, ram=16.0)
+            self.assertEqual(rc3, 0, out3)
+            cfg3 = json.loads(cfg_path.read_text(encoding="utf-8"))
+            self.assertEqual(cfg3["args"].count("--basinkv-pool-mib"), 1)
+            self.assertEqual(cfg3["args"][cfg3["args"].index("--basinkv-pool-mib") + 1], "512")
+
+            # Seed stale top-level basinkv* keys, then switch to --kv q8_0: both args and top-level keys cleared
+            cfg3.update({"basinkv": True, "basinkv_qsa": True, "basinkv_pool_mib": 512, "basinkv_hot_quant": "q8_0"})
+            cfg_path.write_text(json.dumps(cfg3), encoding="utf-8")
+            a4 = self._base_args(t, family="qwen4-gsq", model="IQ3_XXS", vision="no", kv="q8_0")
+            rc4, out4 = self._run_install(t, a4, gpu=self.GPU_APPLE_M4_16G, ram=16.0)
+            self.assertEqual(rc4, 0, out4)
+            cfg4 = json.loads(cfg_path.read_text(encoding="utf-8"))
+            self.assertEqual(cfg4["args"][cfg4["args"].index("--kv") + 1], "q8_0")
+            self.assertFalse(any(str(x).startswith("--basinkv") for x in cfg4["args"]), cfg4["args"])
+            for k in setup.BASINKV_CONFIG_KEYS:
+                self.assertNotIn(k, cfg4)
+
+            # Orphan --basinkv-qsa without --basinkv warns (singular grammar) and is ignored
+            a5 = self._base_args(t, family="qwen4-gsq", model="IQ3_XXS", vision="no", kv="fp16", basinkv_qsa=True)
+            rc5, out5 = self._run_install(t, a5, gpu=self.GPU_APPLE_M4_16G, ram=16.0)
+            self.assertEqual(rc5, 0, out5)
+            self.assertIn("--basinkv-qsa requires --basinkv and is ignored", out5)
+            cfg5 = json.loads(cfg_path.read_text(encoding="utf-8"))
+            self.assertFalse(any(str(x).startswith("--basinkv") for x in cfg5["args"]))
+
+            # Multiple orphan flags use plural grammar
+            a6 = self._base_args(
+                t, family="qwen4-gsq", model="IQ3_XXS", vision="no", kv="fp16",
+                basinkv_qsa=True, basinkv_pool_mib="384",
+            )
+            rc6, out6 = self._run_install(t, a6, gpu=self.GPU_APPLE_M4_16G, ram=16.0)
+            self.assertEqual(rc6, 0, out6)
+            self.assertIn("--basinkv-qsa, --basinkv-pool-mib require --basinkv and are ignored", out6)
+
+    def test_reconcile_legacy_user_args_equals_form_and_stale_top_level_basinkv(self):
+        with mock.patch.object(setup.sys, "platform", "linux"), tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            cfg_path = t / "strata-qwen4-gsq-iq3_s.json"
+            # Initial install to get a baseline config
+            a0 = self._base_args(t, family="qwen4-gsq", model="IQ3_S", vision="no")
+            rc0, out0 = self._run_install(t, a0, gpu=self.GPU_SM89_24G)
+            self.assertEqual(rc0, 0, out0)
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            legacy_bkv = ["--basinkv", "--basinkv-qsa", "--basinkv-hot-quant", "q8_0", "--basinkv-pool-mib", "384"]
+
+            # 1a. Legacy user_args with --basinkv* must NOT revert an updated --basinkv-pool-mib 512 back to 384
+            cfg["args"] = list(cfg["args"]) + legacy_bkv
+            cfg["user_args"] = list(legacy_bkv)
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+            a_upd = self._base_args(
+                t, family="qwen4-gsq", model="IQ3_S", vision="no",
+                basinkv=True, basinkv_qsa=True, basinkv_hot_quant="q8_0", basinkv_pool_mib="512",
+            )
+            rc_upd, out_upd = self._run_install(t, a_upd, gpu=self.GPU_SM89_24G)
+            self.assertEqual(rc_upd, 0, out_upd)
+            cfg_upd = json.loads(cfg_path.read_text(encoding="utf-8"))
+            self.assertEqual(cfg_upd["args"].count("--basinkv-pool-mib"), 1)
+            self.assertEqual(cfg_upd["args"][cfg_upd["args"].index("--basinkv-pool-mib") + 1], "512")
+            self.assertNotIn("user_args", cfg_upd)
+
+            # 1b. Legacy user_args with --basinkv* must NOT survive switching to --kv q8_0 or --kv fp16
+            from strata_control import user_args as UA
+            for target_kv in ("q8_0", "fp16"):
+                cfg_seed = json.loads(cfg_path.read_text(encoding="utf-8"))
+                cfg_seed["user_args"] = list(legacy_bkv)
+                stripped = UA.flat([g for g in UA.groups(cfg_seed["args"])
+                                    if UA.flag_of(g).split("=", 1)[0] not in setup.BASINKV_CLI_FLAGS])
+                cfg_seed["args"] = stripped + legacy_bkv
+                cfg_path.write_text(json.dumps(cfg_seed), encoding="utf-8")
+                a_sw = self._base_args(t, family="qwen4-gsq", model="IQ3_S", vision="no", kv=target_kv)
+                rc_sw, out_sw = self._run_install(t, a_sw, gpu=self.GPU_SM89_24G)
+                self.assertEqual(rc_sw, 0, out_sw)
+                cfg_sw = json.loads(cfg_path.read_text(encoding="utf-8"))
+                self.assertFalse(any(str(x).startswith("--basinkv") for x in cfg_sw["args"]), cfg_sw["args"])
+                self.assertNotIn("user_args", cfg_sw)
+                if target_kv == "q8_0":
+                    self.assertEqual(cfg_sw["args"][cfg_sw["args"].index("--kv") + 1], "q8_0")
+                else:
+                    self.assertNotIn("--kv", cfg_sw["args"])
+
+            # 1c. Legacy user_args with --kv q8_0 must NOT survive switching to --basinkv --basinkv-qsa
+            cfg_kv = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg_kv["user_args"] = ["--kv", "q8_0", "--spec", "4"]
+            cfg_kv["args"] = list(cfg_kv["args"]) + ["--kv", "q8_0", "--spec", "4"]
+            cfg_path.write_text(json.dumps(cfg_kv), encoding="utf-8")
+            a_bkv = self._base_args(t, family="qwen4-gsq", model="IQ3_S", vision="no", basinkv=True, basinkv_qsa=True)
+            rc_bkv, out_bkv = self._run_install(t, a_bkv, gpu=self.GPU_SM89_24G)
+            self.assertEqual(rc_bkv, 0, out_bkv)
+            cfg_bkv = json.loads(cfg_path.read_text(encoding="utf-8"))
+            self.assertNotIn("--kv", cfg_bkv["args"])
+            self.assertIn("--basinkv", cfg_bkv["args"])
+            self.assertIn("--basinkv-qsa", cfg_bkv["args"])
+            self.assertEqual(cfg_bkv.get("user_args"), ["--spec", "4"])
+
+            # 2. Hand-edited '='-form --basinkv-pool-mib=384 is deduplicated on re-run and removed on --kv q8_0
+            cfg_eq = json.loads(cfg_path.read_text(encoding="utf-8"))
+            stripped_eq = UA.flat([g for g in UA.groups(cfg_eq["args"])
+                                   if UA.flag_of(g).split("=", 1)[0] not in setup.BASINKV_CLI_FLAGS])
+            cfg_eq["args"] = stripped_eq + ["--basinkv", "--basinkv-qsa", "--basinkv-pool-mib=384"]
+            cfg_path.write_text(json.dumps(cfg_eq), encoding="utf-8")
+            a_rerun = self._base_args(t, family="qwen4-gsq", model="IQ3_S", vision="no")
+            rc_rr, out_rr = self._run_install(t, a_rerun, gpu=self.GPU_SM89_24G)
+            self.assertEqual(rc_rr, 0, out_rr)
+            cfg_rr = json.loads(cfg_path.read_text(encoding="utf-8"))
+            self.assertFalse(any(str(x).startswith("--basinkv-pool-mib=") for x in cfg_rr["args"]), cfg_rr["args"])
+            self.assertEqual(cfg_rr["args"].count("--basinkv-pool-mib"), 1)
+            self.assertEqual(cfg_rr["args"][cfg_rr["args"].index("--basinkv-pool-mib") + 1], "384")
+
+            cfg_rr["args"].append("--basinkv-pool-mib=384")
+            cfg_path.write_text(json.dumps(cfg_rr), encoding="utf-8")
+            a_q8 = self._base_args(t, family="qwen4-gsq", model="IQ3_S", vision="no", kv="q8_0")
+            rc_q8, out_q8 = self._run_install(t, a_q8, gpu=self.GPU_SM89_24G)
+            self.assertEqual(rc_q8, 0, out_q8)
+            cfg_q8 = json.loads(cfg_path.read_text(encoding="utf-8"))
+            self.assertFalse(any(str(x).startswith("--basinkv") for x in cfg_q8["args"]), cfg_q8["args"])
+            self.assertEqual(S.poly_basinkv_args(cfg_q8, cfg_q8["args"]), [])
+
+            # 4a. Stale top-level basinkv=True + invalid basinkv_hot_quant="bad" is cleared cleanly
+            cfg_bad = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg_bad.update({"basinkv": True, "basinkv_hot_quant": "bad"})
+            cfg_path.write_text(json.dumps(cfg_bad), encoding="utf-8")
+            rc_bad, out_bad = self._run_install(t, self._base_args(t, family="qwen4-gsq", model="IQ3_S", vision="no"),
+                                                gpu=self.GPU_SM89_24G)
+            self.assertEqual(rc_bad, 0, out_bad)
+            self.assertIn("ignoring invalid saved BasinKV settings", out_bad)
+            cfg_bad_after = json.loads(cfg_path.read_text(encoding="utf-8"))
+            for k in setup.BASINKV_CONFIG_KEYS:
+                self.assertNotIn(k, cfg_bad_after)
+            self.assertEqual(S.poly_basinkv_args(cfg_bad_after, cfg_bad_after["args"]), [])
+
+            # 4b. Stale top-level basinkv=True on AMD UMA iGPU is skipped AND cleared so server never injects --basinkv
+            uma_gpu = {"index": 0, "name": "Radeon 8060S", "vram_gb": 64.0, "arch": "gfx1151",
+                       "archs": ["gfx1151"], "vendor": "amd", "uma": True, "count": 1}
+            cfg_uma = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg_uma.update({"basinkv": True, "basinkv_qsa": True})
+            cfg_path.write_text(json.dumps(cfg_uma), encoding="utf-8")
+            rc_uma, out_uma = self._run_install(t, self._base_args(t, family="qwen4-gsq", model="IQ3_S", vision="no"),
+                                                gpu=uma_gpu, hip=True)
+            self.assertEqual(rc_uma, 0, out_uma)
+            self.assertIn("skipping --basinkv on AMD UMA iGPU", out_uma)
+            cfg_uma_after = json.loads(cfg_path.read_text(encoding="utf-8"))
+            for k in setup.BASINKV_CONFIG_KEYS:
+                self.assertNotIn(k, cfg_uma_after)
+            self.assertEqual(S.poly_basinkv_args(cfg_uma_after, cfg_uma_after["args"]), [])
+
+        # 4c. Stale top-level basinkv=True without QSA on macOS is skipped AND cleared
+        with mock.patch.object(setup.sys, "platform", "darwin"), tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            cfg_path = t / "strata-qwen4-gsq-iq3_xxs.json"
+            cfg_path.write_text(json.dumps({
+                "args": ["--max-context", "65536", "--kv", "q8_0"],
+                "basinkv": True,
+            }), encoding="utf-8")
+            a_mac = self._base_args(t, family="qwen4-gsq", model="IQ3_XXS", vision="no")
+            rc_mac, out_mac = self._run_install(t, a_mac, gpu=self.GPU_APPLE_M4_16G, ram=16.0)
+            self.assertEqual(rc_mac, 0, out_mac)
+            self.assertIn("skipping --basinkv on Apple Silicon Metal", out_mac)
+            cfg_mac_after = json.loads(cfg_path.read_text(encoding="utf-8"))
+            for k in setup.BASINKV_CONFIG_KEYS:
+                self.assertNotIn(k, cfg_mac_after)
+            self.assertEqual(S.poly_basinkv_args(cfg_mac_after, cfg_mac_after["args"]), [])
+
+    def test_adopted_cross_backend_basinkv_warns_and_succeeds_and_cli_fails_fast(self):
+        with mock.patch.object(setup.sys, "platform", "linux"), tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            old_dir = t / "earlier"
+            old_dir.mkdir()
+            adopted = old_dir / "strata-qwen4-gsq-iq3_s.json"
+            adopted.write_text(json.dumps({
+                "args": ["--max-context", "65536", "--basinkv", "--basinkv-qsa", "--basinkv-pool-mib", "384"],
+                "basinkv": True,
+                "basinkv_pool_mib": 384,
+            }), encoding="utf-8")
+            # Cross-backend adoption onto AMD HIP: gracefully warns & ignores invalid saved BasinKV pool
+            a = self._base_args(t, family="qwen4-gsq", model="IQ3_S", vision="no")
+            rc, out = self._run_install(t, a, gpu=GPU_AMD, hip=True, adopted=adopted)
+            self.assertEqual(rc, 0, out)
+            self.assertIn("ignoring invalid saved BasinKV settings", out)
+            cfg = json.loads((t / "strata-qwen4-gsq-iq3_s.json").read_text(encoding="utf-8"))
+            self.assertFalse(any(str(x).startswith("--basinkv") for x in cfg["args"]), cfg["args"])
+            for k in setup.BASINKV_CONFIG_KEYS:
+                self.assertNotIn(k, cfg)
+            self.assertEqual(S.poly_basinkv_args(cfg, cfg["args"]), [])
+
+            # Explicit CLI --basinkv --basinkv-pool-mib 384 on AMD HIP fails fast in Step 2 before download
+            a_bad = self._base_args(
+                t, family="qwen4-gsq", model="IQ3_S", vision="no", basinkv=True, basinkv_pool_mib="384",
+            )
+            dl_mock = mock.Mock(side_effect=AssertionError("download must not be called"))
+            out_bad = io.StringIO()
+            with mock.patch.object(setup, "ROOT", t), \
+                    mock.patch.object(setup, "home", lambda: t), \
+                    mock.patch.object(setup, "free_gb", lambda p: 500.0), \
+                    mock.patch.object(setup, "download", dl_mock), \
+                    contextlib.redirect_stdout(out_bad), \
+                    self.assertRaises(SystemExit) as cm:
+                setup.install_qwen4(a_bad, "qwen4-gsq", GPU_AMD, True, 13, [], 64.0, t / "data", [], 8080, None)
+            self.assertNotEqual(cm.exception.code, 0)
+            dl_mock.assert_not_called()
+            self.assertIn("--basinkv-pool-mib is supported only on CUDA and Metal", out_bad.getvalue())
+
+    def test_default_non_interactive_install_qwen4_args_byte_identical_with_advisory_tip(self):
+        cases = [
+            ("sm89_24gb_4bit", "linux", "qwen4", "UD-Q4_K_XL", self.GPU_SM89_24G, 64.0, "strata-qwen4-ud-q4_k_xl.json", "--kv nvfp4"),
+            ("sm120_8gb_3bit", "linux", "qwen4-gsq", "IQ3_S", self.GPU_SM120_8G, 32.0, "strata-qwen4-gsq-iq3_s.json", "--kv q8_0"),
+            ("apple_m4_16gb_3bit", "darwin", "qwen4-gsq", "IQ3_XXS", self.GPU_APPLE_M4_16G, 16.0, "strata-qwen4-gsq-iq3_xxs.json", "--basinkv-qsa"),
+        ]
+        for label, plat, fam, model, gpu, ram, cfg_name, tip_needle in cases:
+            with self.subTest(label=label), mock.patch.object(setup.sys, "platform", plat), \
+                    tempfile.TemporaryDirectory() as tmp:
+                t = Path(tmp)
+                a = self._base_args(t, family=fam, model=model, vision="no", kv=None)
+                rc, out = self._run_install(t, a, gpu=gpu, ram=ram)
+                self.assertEqual(rc, 0, out)
+                self.assertIn("Tip:", out)
+                self.assertIn(tip_needle, out)
+                cfg = json.loads((t / cfg_name).read_text(encoding="utf-8"))
+                self.assertNotIn("--kv", cfg["args"])
+                self.assertFalse(any(str(x).startswith("--basinkv") for x in cfg["args"]), cfg["args"])
+
+
 if __name__ == "__main__":
     unittest.main()
