@@ -153,6 +153,7 @@ bool env_is_one(const char* name) noexcept {
 }
 
 std::atomic<int> g_override_planar_q6k_tm32_ft1{-1};
+std::atomic<int> g_override_q6n8_wide_head{-1};
 
 uint32_t planar_fast_grid_x(const PlanarQ8Args& a, uint32_t nr, uint32_t nsg) {
     uint32_t total_sg = 0;
@@ -1037,6 +1038,23 @@ void metal_planar_q6k_tm32_ft1_set_override(int v) noexcept {
     g_override_planar_q6k_tm32_ft1.store(v, std::memory_order_relaxed);
 }
 
+namespace metal_detail {
+bool q6n8_wide_head_flag_on() noexcept {
+    const int ov = g_override_q6n8_wide_head.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const int env = parse_optional_bool_env("STRATA_METAL_Q6N8_WIDE_HEAD");
+    return env == 1;
+}
+}  // namespace metal_detail
+
+bool metal_q6n8_wide_head_enabled() noexcept {
+    return metal_planar_pack_a10_available() && metal_detail::q6n8_wide_head_flag_on();
+}
+
+void metal_q6n8_wide_head_set_override(int v) noexcept {
+    g_override_q6n8_wide_head.store(v, std::memory_order_relaxed);
+}
+
 int metal_planar_q6k_allowed(bool metal_optimize, bool all_cached, bool has_dense_requant,
                              bool is_split, bool big_ram_ok, bool moe_a10_ok, bool moe_mpp_a10_ok,
                              bool has_sme_runner, bool warn) noexcept {
@@ -1510,7 +1528,23 @@ void dispatch_q6_f16_impl(bool is_planar, bool is_indexed, const void* w,
     }
 
     if (use_a10) {
+        const bool use_a10_wide_head =
+            is_planar && !is_indexed && (use_a10_tm64 || (use_a10_tm64_gy && rows <= 128)) &&
+            metal_q6n8_wide_head_enabled();
         if (use_a10_tm64_gy) {
+            if (use_a10_wide_head) {
+                const uint32_t gx_wt = uint32_t((no + 31) / 32);
+                const bool fast128 = (rows == 128) && (no >= 32) && ((no & 31) == 0) &&
+                                     (no == no_full) &&
+                                     ((reinterpret_cast<uintptr_t>(y_f32) & 15ULL) == 0ULL);
+                a.grid_x = int32_t(gx_wt);
+                metal_detail::dispatch("poly_repack_a10", repack_a10_source(),
+                                       fast128 ? "poly_a10_q6_k_n8_gemm_sm128_tn32_fast_k4"
+                                               : "poly_a10_q6_k_n8_gemm_sm128_tn32_k4",
+                                       a, stream, {gx_wt, 1u, 1u}, 128u,
+                                       {refs, nres, true, nullptr, modes, sizes}, 0, fast_math);
+                return;
+            }
             constexpr int ksg = 2;
             const int full_blocks = rows / 64;
             const int rem = rows % 64;
@@ -1533,6 +1567,15 @@ void dispatch_q6_f16_impl(bool is_planar, bool is_indexed, const void* w,
             return;
         }
         if (use_a10_tm64) {
+            if (use_a10_wide_head) {
+                const uint32_t gx_wt = uint32_t((no + 31) / 32);
+                a.grid_x = int32_t(gx_wt);
+                metal_detail::dispatch("poly_repack_a10", repack_a10_source(),
+                                       "poly_a10_q6_k_n8_gemm_wt64_32x32_k2", a, stream,
+                                       {gx_wt, 1u, 1u}, 64u,
+                                       {refs, nres, true, nullptr, modes, sizes}, 0, fast_math);
+                return;
+            }
             constexpr int ksg = 2;
             metal_detail::dispatch("poly_repack_a10", repack_a10_source(),
                                    "poly_a10_q6_k_n8_gemm_tm64_k2", a, stream,
@@ -1996,7 +2039,7 @@ bool verify_planar_pack_a10_pipelines_compile(std::string* err_out) {
     }
 #if defined(__APPLE__)
     if (__builtin_available(macOS 26.0, *)) {
-        static constexpr const char* kKernels[23] = {
+        static constexpr const char* kKernels[26] = {
             "poly_a10_q8_0_k8_gemm_k2",
             "poly_a10_q8_0_k8_gemm_k4",
             "poly_a10_q8_0_k8_gemm_k8",
@@ -2016,6 +2059,9 @@ bool verify_planar_pack_a10_pipelines_compile(std::string* err_out) {
             "poly_a10_q6_k_n8_gemm_tm32_ft1_k2",
             "poly_a10_q6_k_n8_gemm_tm64_k2",
             "poly_a10_q6_k_n8_gemm_tm64_gy_k2",
+            "poly_a10_q6_k_n8_gemm_wt64_32x32_k2",
+            "poly_a10_q6_k_n8_gemm_sm128_tn32_k4",
+            "poly_a10_q6_k_n8_gemm_sm128_tn32_fast_k4",
             "poly_a10_raw_q6_k_gemm_k2",
             "poly_a10_raw_q6_k_gemm_k4",
             "poly_a10_raw_q6_k_gemm_moe_k2",

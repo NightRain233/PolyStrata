@@ -1401,6 +1401,220 @@ int test_q6_n8_tm64_gy_parity(g::Stream stream) {
     return bad;
 }
 
+int test_q6_n8_wide_head_parity(g::Stream stream) {
+    int bad = 0;
+    // Unconditional default-OFF policy check (runs on all Macs including non-Apple10).
+    if (p::metal_detail::q6n8_wide_head_flag_on()) {
+        const char* env = std::getenv("STRATA_METAL_Q6N8_WIDE_HEAD");
+        if (!env || std::strcmp(env, "1") != 0) {
+            std::printf("FAIL q6_n8_wide_head default flag must be OFF when unset/non-1\n");
+            ++bad;
+        }
+    }
+    if (!p::metal_planar_pack_a10_available() ||
+        p::metal_detail::hw_topo().host_ram_bytes < (uint64_t(96) << 30)) {
+        std::printf("SKIP q6_n8_wide_head_parity GPU cases (requires Apple10 and >= 96 GiB RAM)\n");
+        return bad;
+    }
+
+    struct OverrideGuard {
+        OverrideGuard() {
+            p::metal_step_r64_set_override(1);
+            p::metal_step_r256_set_override(1);
+            p::metal_q6n8_wide_head_set_override(0);
+        }
+        ~OverrideGuard() {
+            p::metal_q6n8_wide_head_set_override(-1);
+            p::metal_step_r256_set_override(-1);
+            p::metal_step_r64_set_override(-1);
+        }
+    } guard;
+
+    auto check_cos_top1 = [&](const std::vector<float>& got, const std::vector<float>& ref,
+                              int rows, int no, const char* lbl) -> int {
+        double dot = 0.0, ng = 0.0, nr = 0.0;
+        float max_abs = 0.0f;
+        int ok_top1 = 0;
+        bool finite = true;
+        for (int r = 0; r < rows; ++r) {
+            const size_t base = size_t(r) * size_t(no);
+            float bg = -INFINITY, br = -INFINITY;
+            int ig = 0, ir = 0;
+            for (int c = 0; c < no; ++c) {
+                const float gv = got[base + size_t(c)];
+                const float rv = ref[base + size_t(c)];
+                if (!std::isfinite(gv) || !std::isfinite(rv)) {
+                    finite = false;
+                    continue;
+                }
+                const float diff = std::fabs(gv - rv);
+                if (diff > max_abs) max_abs = diff;
+                dot += double(gv) * double(rv);
+                ng += double(gv) * double(gv);
+                nr += double(rv) * double(rv);
+                if (gv > bg) { bg = gv; ig = c; }
+                if (rv > br) { br = rv; ir = c; }
+            }
+            if (ig == ir) ++ok_top1;
+        }
+        const double cos_sim = (ng > 0.0 && nr > 0.0) ? (dot / (std::sqrt(ng) * std::sqrt(nr))) : 0.0;
+        const bool pass = finite && cos_sim >= 0.999999 && ok_top1 == rows && max_abs <= 5e-4f;
+        if (!pass) {
+            std::printf("FAIL %s: finite=%d cos=%.7f top1=%d/%d max_abs=%.6g\n",
+                        lbl, int(finite), cos_sim, ok_top1, rows, double(max_abs));
+            return 1;
+        }
+        std::printf("PASS %s: cos=%.6f top1=%d/%d max_abs=%.6g\n",
+                    lbl, cos_sim, ok_top1, rows, double(max_abs));
+        return 0;
+    };
+
+    const struct Shape { const char* name; int ni; int no; } shapes[] = {
+        {"nb1_64",      256,     64},
+        {"tail_5",      512,      5},
+        {"tail_13",     512,     13},
+        {"tail_259",    512,    259},
+        {"tail_4112",  2048,   4112},
+        {"df2_106k",   2048, 106304},
+        {"head_248k",  2048, 248320},
+    };
+    const int row_cases[] = {33, 48, 56, 63, 64, 65, 96, 112, 127, 128};
+
+    for (const auto& s : shapes) {
+        auto wf = values(size_t(s.ni) * size_t(s.no), 0.25f);
+        auto gguf = quantize_q6_k(wf, s.ni, s.no);
+        Buffer dw_n8(gguf.size());
+        dw_n8.put(gguf.data(), gguf.size());
+        p::repack_q6_k_to_n8_inplace_gpu(dw_n8.ptr, s.ni, s.no, stream);
+        ck(g::stream_synchronize(stream));
+
+        const int max_r = 176;
+        auto xf = values(size_t(max_r) * size_t(s.ni), 0.7f);
+        std::vector<uint16_t> xh(xf.size());
+        for (size_t i = 0; i < xf.size(); ++i) xh[i] = ggml_fp32_to_fp16(xf[i]);
+        Buffer dx_h(xh.size() * sizeof(uint16_t));
+        dx_h.put(xh.data(), xh.size() * sizeof(uint16_t));
+
+        Buffer y_ref(size_t(max_r) * size_t(s.no) * sizeof(float));
+        Buffer y_got(size_t(max_r) * size_t(s.no) * sizeof(float));
+        const uint16_t* dx_ptr = static_cast<const uint16_t*>(dx_h.ptr);
+
+        for (int rows : row_cases) {
+            const size_t n = size_t(rows) * size_t(s.no);
+            ck(g::memset_async(y_ref.ptr, 0xFF, n * sizeof(float), stream));
+            ck(g::memset_async(y_got.ptr, 0xFF, n * sizeof(float), stream));
+            p::metal_q6n8_wide_head_set_override(0);
+            if (rows == 65) {
+                // Match test_q6_n8_tm64_gy_parity: evaluate row 64 with 2-row A10 matmul2d rather than scalar GEMV.
+                p::planar_q6_n8_gemm_f16(dw_n8.ptr, dx_ptr, y_ref.as(), s.ni, s.no, 64, stream, false);
+                std::vector<uint16_t> x2(size_t(2) * size_t(s.ni));
+                std::memcpy(x2.data(), xh.data() + size_t(64) * size_t(s.ni), size_t(s.ni) * sizeof(uint16_t));
+                std::memcpy(x2.data() + size_t(s.ni), xh.data() + size_t(64) * size_t(s.ni),
+                            size_t(s.ni) * sizeof(uint16_t));
+                Buffer dx2(x2.size() * sizeof(uint16_t));
+                Buffer dy2(size_t(2) * size_t(s.no) * sizeof(float));
+                dx2.put(x2.data(), x2.size() * sizeof(uint16_t));
+                p::planar_q6_n8_gemm_f16(dw_n8.ptr, dx2.ptr, dy2.as(), s.ni, s.no, 2, stream, false);
+                ck(g::memcpy_async(y_ref.as() + size_t(64) * size_t(s.no), dy2.as(),
+                                   size_t(s.no) * sizeof(float), g::kDeviceToDevice, stream));
+            } else {
+                p::planar_q6_n8_gemm_f16(dw_n8.ptr, dx_ptr, y_ref.as(), s.ni, s.no, rows, stream, false);
+            }
+            p::metal_q6n8_wide_head_set_override(1);
+            p::planar_q6_n8_gemm_f16(dw_n8.ptr, dx_ptr, y_got.as(), s.ni, s.no, rows, stream, false);
+            ck(g::stream_synchronize(stream));
+            char lbl[128];
+            std::snprintf(lbl, sizeof(lbl), "q6_n8_wide_head %s (%dx%d r=%d)", s.name, s.ni, s.no, rows);
+            bad += check_cos_top1(y_got.read(n), y_ref.read(n), rows, s.no, lbl);
+        }
+
+        if (s.no == 4112) {
+            const int rows = 176;
+            const size_t n = size_t(rows) * size_t(s.no);
+            ck(g::memset_async(y_ref.ptr, 0xFF, n * sizeof(float), stream));
+            ck(g::memset_async(y_got.ptr, 0xFF, n * sizeof(float), stream));
+            p::metal_q6n8_wide_head_set_override(0);
+            p::planar_q6_n8_gemm_f16(dw_n8.ptr, dx_ptr, y_ref.as(), s.ni, s.no, rows, stream, false);
+            p::metal_q6n8_wide_head_set_override(1);
+            p::planar_q6_n8_gemm_f16(dw_n8.ptr, dx_ptr, y_got.as(), s.ni, s.no, rows, stream, false);
+            ck(g::stream_synchronize(stream));
+            bad += check_cos_top1(y_got.read(n), y_ref.read(n), rows, s.no, "q6_n8_wide_head fallback_176 (2048x4112)");
+        }
+    }
+
+    // Unaligned y_got (4B-aligned, not 16B-aligned) exercises cooperative element store fallback.
+    for (int no : {64, 4112}) {
+        const int ni = 2048;
+        auto wf = values(size_t(ni) * size_t(no), 0.25f);
+        auto gguf = quantize_q6_k(wf, ni, no);
+        Buffer dw_n8(gguf.size());
+        dw_n8.put(gguf.data(), gguf.size());
+        p::repack_q6_k_to_n8_inplace_gpu(dw_n8.ptr, ni, no, stream);
+        ck(g::stream_synchronize(stream));
+
+        auto xf = values(size_t(128) * size_t(ni), 0.7f);
+        std::vector<uint16_t> xh(xf.size());
+        for (size_t i = 0; i < xf.size(); ++i) xh[i] = ggml_fp32_to_fp16(xf[i]);
+        Buffer dx_h(xh.size() * sizeof(uint16_t));
+        dx_h.put(xh.data(), xh.size() * sizeof(uint16_t));
+
+        Buffer y_ref(size_t(128) * size_t(no) * sizeof(float));
+        Buffer y_unaligned_buf((size_t(128) * size_t(no) + 4u) * sizeof(float));
+        float* y_unaligned = y_unaligned_buf.as() + 1;
+        const uint16_t* dx_ptr = static_cast<const uint16_t*>(dx_h.ptr);
+        for (int rows : {33, 48, 64, 65, 112, 128}) {
+            const size_t n = size_t(rows) * size_t(no);
+            ck(g::memset_async(y_ref.ptr, 0xFF, n * sizeof(float), stream));
+            ck(g::memset_async(y_unaligned_buf.ptr, 0xFF, (n + 4u) * sizeof(float), stream));
+            p::metal_q6n8_wide_head_set_override(0);
+            if (rows == 65) {
+                p::planar_q6_n8_gemm_f16(dw_n8.ptr, dx_ptr, y_ref.as(), ni, no, 64, stream, false);
+                std::vector<uint16_t> x2(size_t(2) * size_t(ni));
+                std::memcpy(x2.data(), xh.data() + size_t(64) * size_t(ni), size_t(ni) * sizeof(uint16_t));
+                std::memcpy(x2.data() + size_t(ni), xh.data() + size_t(64) * size_t(ni),
+                            size_t(ni) * sizeof(uint16_t));
+                Buffer dx2(x2.size() * sizeof(uint16_t));
+                Buffer dy2(size_t(2) * size_t(no) * sizeof(float));
+                dx2.put(x2.data(), x2.size() * sizeof(uint16_t));
+                p::planar_q6_n8_gemm_f16(dw_n8.ptr, dx2.ptr, dy2.as(), ni, no, 2, stream, false);
+                ck(g::memcpy_async(y_ref.as() + size_t(64) * size_t(no), dy2.as(),
+                                   size_t(no) * sizeof(float), g::kDeviceToDevice, stream));
+            } else {
+                p::planar_q6_n8_gemm_f16(dw_n8.ptr, dx_ptr, y_ref.as(), ni, no, rows, stream, false);
+            }
+            p::metal_q6n8_wide_head_set_override(1);
+            p::planar_q6_n8_gemm_f16(dw_n8.ptr, dx_ptr, y_unaligned, ni, no, rows, stream, false);
+            ck(g::stream_synchronize(stream));
+            std::vector<float> got(n);
+            ck(g::memcpy_sync(got.data(), y_unaligned, n * sizeof(float), g::kDeviceToHost));
+            char lbl[128];
+            std::snprintf(lbl, sizeof(lbl), "q6_n8_wide_head unaligned_y (%dx%d r=%d)", ni, no, rows);
+            bad += check_cos_top1(got, y_ref.read(n), rows, no, lbl);
+        }
+
+        // Verify r64=0, r256=0 still rejects rows > 32 even when wide_head=1.
+        p::metal_step_r64_set_override(0);
+        p::metal_step_r256_set_override(0);
+        p::metal_q6n8_wide_head_set_override(1);
+        for (int bad_rows : {48, 128}) {
+            bool threw = false;
+            try {
+                p::planar_q6_n8_gemm_f16(dw_n8.ptr, dx_ptr, y_ref.as(), ni, no, bad_rows, stream, false);
+            } catch (const std::invalid_argument&) {
+                threw = true;
+            }
+            if (!threw) {
+                std::printf("FAIL q6_n8_wide_head accepted rows=%d with r64=0,r256=0\n", bad_rows);
+                ++bad;
+            }
+        }
+        p::metal_step_r64_set_override(1);
+        p::metal_step_r256_set_override(1);
+    }
+
+    return bad;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1467,6 +1681,7 @@ int main(int argc, char** argv) {
     bad += test_q6_n8_mmvq_and_slots_parity(stream);
     bad += test_q6_n8_tm64_parity(stream);
     bad += test_q6_n8_tm64_gy_parity(stream);
+    bad += test_q6_n8_wide_head_parity(stream);
     bad += test_mutual_exclusion();
     bad += test_q8_k8_policy();
     bad += spawn_expect_sigabrt(argv[0], "--test-abort-slots");
