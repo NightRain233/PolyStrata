@@ -1647,12 +1647,14 @@ kernel decltype(q4_qsa_attend_union_mpp_kernel<2, true, true>) q4_qsa_attend_uni
 //   any_changed rescale skip, and single cO[16, 256] PV accumulator.
 
 template <bool HAS_RING = true>
-inline int merge_tile_pmerge_warp0(device const int* ids0, thread int& p0, int e0,
-                                   device const int* ids1, thread int& p1, int e1,
-                                   int eff_ring, uint lane,
+inline int merge_tile_pmerge_warp0(device const int* keys0, device const int* ids0, thread int& p0, int e0,
+                                   device const int* keys1, device const int* ids1, thread int& p1, int e1,
+                                   bool has_merge_keys, int eff_ring, uint lane,
                                    threadgroup int* dst_cells, threadgroup uchar* dst_qmask) {
-    const int x = (p0 + int(lane) < e0) ? ids0[p0 + int(lane)] : INT_MAX;
-    const int y = (p1 + int(lane) < e1) ? ids1[p1 + int(lane)] : INT_MAX;
+    const int i0 = p0 + int(lane);
+    const int i1 = p1 + int(lane);
+    const int x = (i0 < e0) ? keys0[i0] : INT_MAX;
+    const int y = (i1 < e1) ? keys1[i1] : INT_MAX;
     const int x0 = simd_shuffle(x, 0u);
     const int y0 = simd_shuffle(y, 0u);
     if (x0 == INT_MAX && y0 == INT_MAX) return 0;
@@ -1697,7 +1699,7 @@ inline int merge_tile_pmerge_warp0(device const int* ids0, thread int& p0, int e
     p1 += int(popcount(uint(simd_vote::vote_t(simd_ballot(y <= last_val)))));
 
     if (emit_a) {
-        int tok = x;
+        int tok = has_merge_keys ? ids0[i0] : x;
         if constexpr (HAS_RING) {
             if (eff_ring > 0) tok %= eff_ring;
         }
@@ -1705,7 +1707,7 @@ inline int merge_tile_pmerge_warp0(device const int* ids0, thread int& p0, int e
         dst_qmask[out_a] = dup_b ? uchar(3u) : uchar(1u);
     }
     if (emit_b) {
-        int tok = y;
+        int tok = has_merge_keys ? ids1[i1] : y;
         if constexpr (HAS_RING) {
             if (eff_ring > 0) tok %= eff_ring;
         }
@@ -1716,16 +1718,17 @@ inline int merge_tile_pmerge_warp0(device const int* ids0, thread int& p0, int e
 }
 
 template <bool HAS_RING = true>
-inline int next_tile_v3_warp0(bool use_merge,
+inline int next_tile_v3_warp0(bool use_merge, bool has_merge_keys,
                               device const int* sel_ids, int sel_cap, int qi0, int qt_here,
                               threadgroup const int* s_n_ids,
-                              device const int* ids0, thread int& p0, int e0,
-                              device const int* ids1, thread int& p1, int e1,
+                              device const int* keys0, device const int* ids0, thread int& p0, int e0,
+                              device const int* keys1, device const int* ids1, thread int& p1, int e1,
                               thread int& fb_q, thread int& fb_pos,
                               int eff_ring, uint lane,
                               threadgroup int* dst_cells, threadgroup uchar* dst_qmask) {
     if (use_merge) {
-        return merge_tile_pmerge_warp0<HAS_RING>(ids0, p0, e0, ids1, p1, e1, eff_ring, lane, dst_cells, dst_qmask);
+        return merge_tile_pmerge_warp0<HAS_RING>(keys0, ids0, p0, e0, keys1, ids1, p1, e1,
+                                                 has_merge_keys, eff_ring, lane, dst_cells, dst_qmask);
     }
     while (fb_q < qt_here && fb_pos >= s_n_ids[fb_q]) {
         ++fb_q;
@@ -1736,7 +1739,7 @@ inline int next_tile_v3_warp0(bool use_merge,
     if (int(lane) < n_sub) {
         device const int* ids_q = sel_ids + ulong(qi0 + fb_q) * ulong(sel_cap);
         int cell = ids_q[fb_pos + int(lane)];
-        if (cell >= 0) {
+        if (cell >= 0 && cell != INT_MAX) {
             if constexpr (HAS_RING) {
                 if (eff_ring > 0) cell %= eff_ring;
             }
@@ -1928,16 +1931,31 @@ kernel void q4_qsa_attend_batch_v3_mpp_kernel(constant Q4Args& a [[buffer(0)]],
     float m_run[2] = {-FLT_MAX, -FLT_MAX};
     float l_run[2] = {0.0f, 0.0f};
 
+    device const int* merge_keys = (!HAS_COW) ? static_cast<device const int*>(a.p[14]) : nullptr;
+    const bool has_merge_keys = (merge_keys != nullptr);
+
     {
         bool local_ok = true;
         for (int q = 0; q < qt_here && local_ok; ++q) {
             const int ni = s_n_ids[q];
             device const int* ids_q = sel_ids + ulong(qi0 + q) * ulong(sel_cap);
-            for (int j = int(tid); j < ni; j += NTH) {
-                const int v = ids_q[j];
-                if (v < 0 || v == INT_MAX || (j + 1 < ni && v >= ids_q[j + 1])) {
-                    local_ok = false;
-                    break;
+            if (has_merge_keys) {
+                device const int* keys_q = merge_keys + ulong(qi0 + q) * ulong(sel_cap);
+                for (int j = int(tid); j < ni; j += NTH) {
+                    const int k = keys_q[j];
+                    const int v = ids_q[j];
+                    if (k < 0 || k == INT_MAX || (j + 1 < ni && k >= keys_q[j + 1]) || v < 0 || v == INT_MAX) {
+                        local_ok = false;
+                        break;
+                    }
+                }
+            } else {
+                for (int j = int(tid); j < ni; j += NTH) {
+                    const int v = ids_q[j];
+                    if (v < 0 || v == INT_MAX || (j + 1 < ni && v >= ids_q[j + 1])) {
+                        local_ok = false;
+                        break;
+                    }
                 }
             }
         }
@@ -1950,6 +1968,10 @@ kernel void q4_qsa_attend_batch_v3_mpp_kernel(constant Q4Args& a [[buffer(0)]],
 
     device const int* ids0 = sel_ids + ulong(qi0) * ulong(sel_cap);
     device const int* ids1 = (qt_here > 1) ? (sel_ids + ulong(qi0 + 1) * ulong(sel_cap)) : nullptr;
+    device const int* keys0 = has_merge_keys ? (merge_keys + ulong(qi0) * ulong(sel_cap)) : ids0;
+    device const int* keys1 = has_merge_keys
+        ? ((qt_here > 1) ? (merge_keys + ulong(qi0 + 1) * ulong(sel_cap)) : nullptr)
+        : ids1;
     const int e0 = s_n_ids[0];
     const int e1 = s_n_ids[1];
     int p0 = 0;
@@ -1958,8 +1980,8 @@ kernel void q4_qsa_attend_batch_v3_mpp_kernel(constant Q4Args& a [[buffer(0)]],
     int fb_pos = 0;
 
     if (warp == 0u) {
-        const int n0 = next_tile_v3_warp0<HAS_RING>(use_merge, sel_ids, sel_cap, qi0, qt_here, s_n_ids,
-                                                    ids0, p0, e0, ids1, p1, e1, fb_q, fb_pos,
+        const int n0 = next_tile_v3_warp0<HAS_RING>(use_merge, has_merge_keys, sel_ids, sel_cap, qi0, qt_here, s_n_ids,
+                                                    keys0, ids0, p0, e0, keys1, ids1, p1, e1, fb_q, fb_pos,
                                                     eff_ring, lane, s_cells[0], s_qmask[0]);
         if (lane == 0u) s_n_sub[0] = n0;
     }
@@ -1993,8 +2015,8 @@ kernel void q4_qsa_attend_batch_v3_mpp_kernel(constant Q4Args& a [[buffer(0)]],
                                                  q8_buf, f16_buf, nv4_buf);
         const int nxt = cur ^ 1;
         if (warp == 0u) {
-            const int nn = next_tile_v3_warp0<HAS_RING>(use_merge, sel_ids, sel_cap, qi0, qt_here, s_n_ids,
-                                                        ids0, p0, e0, ids1, p1, e1, fb_q, fb_pos,
+            const int nn = next_tile_v3_warp0<HAS_RING>(use_merge, has_merge_keys, sel_ids, sel_cap, qi0, qt_here, s_n_ids,
+                                                        keys0, ids0, p0, e0, keys1, ids1, p1, e1, fb_q, fb_pos,
                                                         eff_ring, lane, s_cells[nxt], s_qmask[nxt]);
             if (lane == 0u) s_n_sub[nxt] = nn;
         }

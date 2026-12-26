@@ -12942,6 +12942,103 @@ kernel void q4_hk_claim_only_kernel(constant Q4Args& a [[buffer(0)]],
     }
 }
 
+kernel void q4_hk_claim_only_v2_kernel(constant Q4Args& a [[buffer(0)]],
+                                       uint3 tg [[threadgroup_position_in_grid]],
+                                       uint lane [[thread_index_in_threadgroup]]) {
+    device uint* ent32 = static_cast<device uint*>(a.p[0]);
+    device const int* miss_blk = static_cast<device const int*>(a.p[1]);
+    device int* miss_slot = static_cast<device int*>(a.p[2]);
+    device atomic_int* counters_base = static_cast<device atomic_int*>(a.p[3]);
+
+    const int slots = a.n[0];
+    const int sets = a.n[1];
+    const int bypass = a.n[2];
+    const int miss_cap = a.n[3];
+
+    const int set_id = int(tg.x);
+    if (set_id >= sets) return;
+
+    // Broadcast control counters from lane 0 so all 32 lanes take identical early-exit branches
+    // even if another threadgroup concurrently writes counters[2] = 2 on bypass overflow.
+    const uint clk = simd_broadcast(
+        lane == 0u ? uint(atomic_load_explicit(&counters_base[12], memory_order_relaxed)) : 0u, ushort(0));
+    device atomic_int* counters = counters_base + 4 * int(clk & 1u);
+    const int err0 = simd_broadcast(
+        lane == 0u ? atomic_load_explicit(&counters[2], memory_order_relaxed) : 0, ushort(0));
+    if (err0 != 0) return;
+    const int raw_miss = simd_broadcast(
+        lane == 0u ? atomic_load_explicit(&counters[0], memory_order_relaxed) : 0, ushort(0));
+    const int n_miss = min(max(raw_miss, 0), miss_cap);
+    if (n_miss <= 0) return;
+
+    const ulong set_base = ulong(set_id) * 32ul;
+    const ulong my_slot = set_base + ulong(lane);
+    uint my_tag = ent32[2ul * my_slot];
+    uint my_age = ent32[2ul * my_slot + 1ul];
+    bool dirty = false;
+
+    const bool sets_pow2 = (sets & (sets - 1)) == 0;
+    const int sets_mask = sets - 1;
+
+    for (int base = 0; base < n_miss; base += 32) {
+        const int idx = base + int(lane);
+        const int b = (idx < n_miss) ? miss_blk[idx] : -1;
+        const bool in_set = (b >= 0) && ((sets_pow2 ? (b & sets_mask) : (b % sets)) == set_id);
+        uint mask = uint(static_cast<simd_vote::vote_t>(simd_ballot(in_set)));
+        while (mask != 0u) {
+            const uint k = ctz(mask);
+            mask &= (mask - 1u);
+            const int m_idx = base + int(k);
+            const int blk = simd_shuffle(b, ushort(k));
+            const uint want = uint(blk) + 1u;
+
+            // Defensive duplicate check (probe deduplicates via mark[], so dup_mask is normally 0).
+            const uint dup_mask = uint(static_cast<simd_vote::vote_t>(simd_ballot(my_tag == want)));
+            if (dup_mask != 0u) {
+                const uint hit_lane = ctz(dup_mask);
+                if (lane == hit_lane) {
+                    if (my_age < clk) {
+                        my_age = clk;
+                        dirty = true;
+                    }
+                    miss_slot[m_idx] = int(my_slot);
+                }
+                continue;
+            }
+
+            const bool evictable = (my_age < clk);
+            if (!simd_any(evictable)) {
+                if (lane == 0u) {
+                    const int bp = atomic_fetch_add_explicit(&counters[1], 1, memory_order_relaxed);
+                    if (bp >= bypass) {
+                        atomic_store_explicit(&counters[2], 2, memory_order_relaxed);
+                        miss_slot[m_idx] = 0;
+                    } else {
+                        miss_slot[m_idx] = slots + bp;
+                    }
+                }
+                continue;
+            }
+
+            const uint cand_age = evictable ? my_age : 0xFFFFFFFFu;
+            const uint min_age = simd_min(cand_age);
+            const uint win_mask = uint(static_cast<simd_vote::vote_t>(simd_ballot(evictable && (my_age == min_age))));
+            const uint win_lane = ctz(win_mask);
+            if (lane == win_lane) {
+                my_tag = want;
+                my_age = clk;
+                dirty = true;
+                miss_slot[m_idx] = int(my_slot);
+            }
+        }
+    }
+
+    if (dirty) {
+        ent32[2ul * my_slot] = my_tag;
+        ent32[2ul * my_slot + 1ul] = my_age;
+    }
+}
+
 kernel void q4_hk_resolve_kernel(constant Q4Args& a [[buffer(0)]],
                                  uint3 tg [[threadgroup_position_in_grid]],
                                  uint tid [[thread_index_in_threadgroup]]) {

@@ -2520,6 +2520,10 @@ protected:
 #if defined(STRATA_GPU_METAL)
     const void* prepare_a10_half_x(const float* x, int ni, int n);
     const void* prepare_a10_b32_half_x(const float* x, int ni, int n);
+    const void* prepare_a10_b64_half_x(const float* x, int ni, int n);
+    bool dense_a10_b64_rows_ok(int n) const noexcept {
+        return (n >= 17 && n <= 64) || (!in_read_ && n >= 65 && n <= 256);
+    }
     bool in_metal_parallel_scope() const noexcept { return metal_parallel_depth_ > 0; }
     /// Tracks active gpu::metal::ParallelScope depth on st_ so lazy xh_main writes are forbidden inside concurrent waves.
     struct MetalParallelScope {

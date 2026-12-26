@@ -144,6 +144,7 @@ bool env_is_one(const char* name) noexcept {
 
 std::atomic<int> g_override_planar_q6k_tm32_ft1{-1};
 std::atomic<int> g_override_q6n8_wide_head{-1};
+std::atomic<int> g_override_q6n8_wide_head_r256{-1};
 
 inline uint32_t cpu_rd32(const uint8_t* p) noexcept {
     uint32_t v = 0;
@@ -717,14 +718,29 @@ bool q6n8_wide_head_flag_on() noexcept {
     static const int env = parse_optional_bool_env("STRATA_METAL_Q6N8_WIDE_HEAD");
     return env == 1;
 }
+
+bool q6n8_wide_head_r256_flag_on() noexcept {
+    const int ov = g_override_q6n8_wide_head_r256.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const int env = parse_optional_bool_env("STRATA_METAL_Q6N8_WIDE_HEAD_R256");
+    return env == 1;
+}
 }  // namespace metal_detail
 
 bool metal_q6n8_wide_head_enabled() noexcept {
-    return metal_planar_pack_a10_available() && metal_detail::q6n8_wide_head_flag_on();
+    return metal_detail::q6n8_wide_head_flag_on() && metal_planar_pack_a10_available();
 }
 
 void metal_q6n8_wide_head_set_override(int v) noexcept {
     g_override_q6n8_wide_head.store(v, std::memory_order_relaxed);
+}
+
+bool metal_q6n8_wide_head_r256_enabled() noexcept {
+    return metal_detail::q6n8_wide_head_r256_flag_on() && metal_q6n8_wide_head_enabled();
+}
+
+void metal_q6n8_wide_head_r256_set_override(int v) noexcept {
+    g_override_q6n8_wide_head_r256.store(v, std::memory_order_relaxed);
 }
 
 int metal_planar_q6k_allowed(bool metal_optimize, bool all_cached, bool has_dense_requant,
@@ -1203,6 +1219,19 @@ void dispatch_q6_f16_impl(bool is_planar, bool is_indexed, const void* w,
             is_planar && !is_indexed && (use_a10_tm64 || (use_a10_tm64_gy && rows <= 128)) &&
             metal_q6n8_wide_head_enabled();
         if (use_a10_tm64_gy) {
+            if (is_planar && !is_indexed && rows > 128 && rows <= 256 &&
+                metal_q6n8_wide_head_r256_enabled()) {
+                // Chunked wide-head dispatch across disjoint [0, 128) and [128, rows) row ranges:
+                // first 128 rows hit sm128_tn32[_fast]_k4; remaining rows (1..128) recurse to
+                // sm128 / wt64 / tm32 / tm16 / gemv.
+                dispatch_q6_f16_impl(is_planar, is_indexed, w, row_ids, no, no_full,
+                                     x_f16, y_f32, ni, 128, stream, fast_math);
+                dispatch_q6_f16_impl(is_planar, is_indexed, w, row_ids, no, no_full,
+                                     static_cast<const uint16_t*>(x_f16) + size_t(128) * size_t(ni),
+                                     y_f32 + size_t(128) * size_t(no),
+                                     ni, rows - 128, stream, fast_math);
+                return;
+            }
             if (use_a10_wide_head) {
                 const uint32_t gx_wt = uint32_t((no + 31) / 32);
                 const bool fast128 = (rows == 128) && (no >= 32) && ((no & 31) == 0) &&

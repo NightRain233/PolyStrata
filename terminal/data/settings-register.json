@@ -23585,6 +23585,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_DENSE_A10_B64",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/dense_a10_b64.cpp",
+     "line": 32,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in (=1, default OFF) Apple10 Metal 4 pure-lossless FP16 TileQ8_0_K8 dense decode GEMM for rows in [17, 256] (register-direct cooperative rw, zero sB TGSM, sk=1, zero atomics; dispatches 2x32_k8 for rows<=32, 1x64_k64_sg1 for rows>=33 & sum_no>2048, and 1x64_k8/1x64_k64_sg4/1x64_k2 for sum_no<=2048 across rows 33..64/65..128/129..256). Active for rows in [17, 64] and decode (!in_read_) rows in [65, 256]; leaves prefill (>64) untouched and fails closed (0 B scratch, 0 PSOs) when disabled or on non-Apple10.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_DENSE_A10_BF16",
    "backends": [
     "metal"
@@ -27071,7 +27099,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/gr_a10_b32.cpp",
-     "line": 48,
+     "line": 42,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
@@ -27104,7 +27132,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/gr_a10_b32.cpp",
-     "line": 56,
+     "line": 57,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
@@ -27126,6 +27154,39 @@
    "status": "opt-in",
    "owner": "metal/poly",
    "note": "Opt-in Apple10 Metal 4 fast path for gr_a10_b32 (off by default; =1 enables; requires STRATA_METAL_GR_A10_B32=1). Uses a self-resetting last-TG lo_h reduction in down_sk8_devlo_k8 to eliminate redundant down_part reads in the gr_a10_b32 up projection. Single-stream serial scratch contract (cross-stream callers must synchronize). Allocates strictly 0 bytes when disabled or on non-Apple10.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_GR_A10_B32_R256",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/gr_a10_b32.cpp",
+     "line": 50,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in (=1, default OFF) Apple10 Metal 4 row-ceiling unlock raising gr_a10_b32 from rows <= 64 to rows <= 256 (requires STRATA_METAL_GR_A10_B32=1). Uses a separate lazy process-lifetime R256 scratch (~7.03 MiB main + ~145 KiB devlo) and allocates strictly 0 bytes when disabled or on non-Apple10.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -27638,6 +27699,72 @@
    "status": "research",
    "owner": "metal/engine",
    "note": "[reviewed] Metal HC load experiment; evidence concerns related rejected variants, not clearly this switch. [phaseA-tests/round0215/RESULTS-MAC-OUT.md:91]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_HK_CLAIM_V2",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/qwen4.cpp",
+     "line": 8458,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in (graduation-candidate) 1-TG-per-set register-resident 32-way host-KV block-cache claim kernel (q4_hk_claim_only_v2_kernel, zero CAS) for Metal --kv-block-cache. Default OFF (unset/0 keeps q4_hk_claim_only_kernel byte-identical); =1 enables.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_HK_MERGE_KEYS",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/qwen4.cpp",
+     "line": 8469,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in (graduation-candidate) sorted logical merge_keys for Metal 4 QSA prefill V3 MPP under --kv-block-cache (m > 16, mutually exclusive with 2-segment KV CoW): compares/merges adjacent queries on sorted logical ids_in while loading physical KV rows from translated hk_ids_. Default OFF (unset/0 keeps baseline path byte-identical); =1 enables.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -29200,6 +29327,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_MOE_GU_F16_TN16",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/moe_mpp_a10.cpp",
+     "line": 76,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Apple10 pure-FP16 routed MoE GU 2-SG 4 KiB TN=16 kernel (q4_K/q5_K/q6_K/q8_0) with zero-VRAM indirect gy dispatch for GU and Down whenever eff_mode == 2 (both explicit mode=2 and mode=3/4 small-batch fallback when n < 2560; default 0=off; flag-first short-circuit compiles 0 PSOs when OFF; Metal ICB capture is excluded by execute_mode() with a defensive capture guard in a10_dispatch_maybe_indirect).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_MOE_I8",
    "backends": [
     "metal"
@@ -29423,7 +29583,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/moe_mpp_a10.cpp",
-     "line": 623,
+     "line": 657,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -29456,7 +29616,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/moe_mpp_a10.cpp",
-     "line": 619,
+     "line": 653,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -30711,7 +30871,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/moe_mpp_a10.cpp",
-     "line": 34,
+     "line": 39,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -30744,7 +30904,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/moe_mpp_a10.cpp",
-     "line": 52,
+     "line": 57,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -31343,7 +31503,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/repack.cpp",
-     "line": 1068,
+     "line": 718,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
@@ -31365,6 +31525,39 @@
    "status": "research",
    "owner": "metal/poly",
    "note": "Opt-in (=1, default OFF) wide-N (TN=32) cooperative row-major [rows, no] TileQ6K_N8 kernels for non-indexed planar Q6_K rows 33..64 (r64/r256) and rows 65..128 (r256) on Apple10.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_Q6N8_WIDE_HEAD_R256",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/repack.cpp",
+     "line": 725,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in (=1, default OFF; requires STRATA_METAL_Q6N8_WIDE_HEAD=1) Apple10 chunked wide-head dispatch for non-indexed planar Q6_K rows in [129, 256] (under STRATA_METAL_STEP_R256). Splits into disjoint [0, 128) + [128, rows) calls so both chunks use sm128/wt64 wide-N kernels.",
    "retire_after": "",
    "retired_in": ""
   },
