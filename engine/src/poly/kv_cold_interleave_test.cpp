@@ -1010,7 +1010,16 @@ void test_tier_and_env_policy() {
         CHECK(is_apple9_verified_tier(t));
     }
 
-    // Unmeasured tiers & Apple10 MUST return false (byte-identical default baseline).
+    // Verified Apple10 M5 16 GiB (8c) streaming tier enables auto cold KV interleave without joining Apple9.
+    const MetalHwTopo m5_8c_16g      = make_topo(true,  17,  8, uint64_t(16) << 30);
+    CHECK(is_apple10_m5_16g_tier(m5_8c_16g));
+    CHECK(!is_apple9_verified_tier(m5_8c_16g));
+    CHECK(metal_kv_cold_interleave_policy(-1, true,  m5_8c_16g));    // M5 8c 16 GiB default ON
+    CHECK(!metal_kv_cold_interleave_policy(-1, false, m5_8c_16g));   // STRATA_METAL_AUTOTUNE=0 rollback
+    CHECK(!metal_kv_cold_interleave_policy(0,  true,  m5_8c_16g));   // explicit off overrides
+    CHECK(metal_kv_cold_interleave_policy(1,  false, m5_8c_16g));    // explicit on overrides autotune=0
+
+    // Unmeasured tiers & Apple10 SKUs other than apple10-m5-16g (8c, <=18 GiB) MUST return false (byte-identical default baseline).
     const MetalHwTopo m5_10c_16g     = make_topo(true,  17, 10, uint64_t(16) << 30);
     const MetalHwTopo m5_max_64g     = make_topo(true,  17, 40, uint64_t(64) << 30);
     const MetalHwTopo m3_10c_16g     = make_topo(false, 15, 10, uint64_t(16) << 30);
@@ -1051,7 +1060,7 @@ void test_tier_and_env_policy() {
     CHECK(metal_kv_cold_interleave_policy(-1, true,  m3_8c_24g));    // M3 24 GiB (8c) default ON
     CHECK(metal_kv_cold_interleave_policy(-1, true,  m3_10c_24g));   // M3 24 GiB (10c) default ON
     CHECK(!metal_kv_cold_interleave_policy(-1, false, m3_10c_24g));  // M3 24 GiB STRATA_METAL_AUTOTUNE=0 rollback
-    CHECK(!metal_kv_cold_interleave_policy(-1, true,  m5_10c_16g));  // Apple10 default OFF
+    CHECK(!metal_kv_cold_interleave_policy(-1, true,  m5_10c_16g));  // Apple10 10c (not apple10-m5-16g) default OFF
     CHECK(!metal_kv_cold_interleave_policy(-1, true,  m3_10c_16g));  // M3 16 GiB unmeasured default OFF
     CHECK(!metal_kv_cold_interleave_policy(-1, true,  m3_10c_18g));  // M3 18 GiB boundary default OFF
     CHECK(!metal_kv_cold_interleave_policy(-1, true,  m3_pro_14c_18g)); // M3 Pro 14c 18 GiB unmeasured default OFF
@@ -1067,7 +1076,7 @@ void test_tier_and_env_policy() {
     CHECK(!metal_kv_cold_interleave_policy(0, true, m3_10c_24g));
     CHECK(!metal_kv_cold_interleave_policy(0, true, m5_10c_16g));
 
-    // Explicit =1 overrides Apple10, unmeasured Apple9, and autotune=0
+    // Explicit =1 overrides non-apple10-m5-16g Apple10, unmeasured Apple9, and autotune=0
     CHECK(metal_kv_cold_interleave_policy(1, false, m4_10c_16g));
     CHECK(metal_kv_cold_interleave_policy(1, false, m3_10c_24g));
     CHECK(metal_kv_cold_interleave_policy(1, true,  m5_10c_16g));

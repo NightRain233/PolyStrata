@@ -4846,18 +4846,40 @@ void test_metal_temp_stage_reclaim_and_reseed() {
             a10_64g.gpu_gen = 17;
             a10_64g.gpu_cores = 20;
             a10_64g.host_ram_bytes = 64 * GiB;
+            md::MetalHwTopo m5_8c_16g{};
+            m5_8c_16g.is_apple10 = true;
+            m5_8c_16g.gpu_gen = 17;
+            m5_8c_16g.gpu_cores = 8;
+            m5_8c_16g.host_ram_bytes = 16 * GiB;
+            md::MetalHwTopo m5_10c_16g{};
+            m5_10c_16g.is_apple10 = true;
+            m5_10c_16g.gpu_gen = 17;
+            m5_10c_16g.gpu_cores = 10;
+            m5_10c_16g.host_ram_bytes = 16 * GiB;
 
             MetalEndReadTestEngine env_eng;
             env_eng.set_mmq_sized_alloc_env(-1);
-            for (const md::MetalHwTopo& t : {m4_16g, m3_24g, a10_64g}) {
+            for (const md::MetalHwTopo& t : {m4_16g, m3_24g, a10_64g, m5_10c_16g}) {
                 md::set_hw_topo_override_for_test(&t);
                 md::set_metal_autotune_override_for_test(1);
                 require(!env_eng.test_mmq_sized_alloc_enabled(),
-                        "8a: unset STRATA_METAL_MMQ_SIZED_ALLOC must stay strictly Default-OFF on all tiers");
+                        "8a: unset STRATA_METAL_MMQ_SIZED_ALLOC must stay strictly Default-OFF on non-graduated tiers");
                 md::set_metal_autotune_override_for_test(0);
                 require(!env_eng.test_mmq_sized_alloc_enabled(),
                         "8a: autotune=0 keeps STRATA_METAL_MMQ_SIZED_ALLOC OFF");
             }
+            md::set_hw_topo_override_for_test(&m5_8c_16g);
+            md::set_metal_autotune_override_for_test(1);
+            require(env_eng.test_mmq_sized_alloc_enabled(),
+                    "8a: unset STRATA_METAL_MMQ_SIZED_ALLOC resolves to true on m5_8c_16g (autotune=1)");
+            md::set_metal_autotune_override_for_test(0);
+            require(!env_eng.test_mmq_sized_alloc_enabled(),
+                    "8a: autotune=0 rolls back STRATA_METAL_MMQ_SIZED_ALLOC on m5_8c_16g");
+            md::set_metal_autotune_override_for_test(1);
+            env_eng.set_mmq_sized_alloc_env(0);
+            require(!env_eng.test_mmq_sized_alloc_enabled(),
+                    "8a: explicit =0 disables STRATA_METAL_MMQ_SIZED_ALLOC on m5_8c_16g");
+            env_eng.set_mmq_sized_alloc_env(-1);
             md::set_hw_topo_override_for_test(&m4_16g);
             md::set_metal_autotune_override_for_test(1);
             env_eng.set_mmq_sized_alloc_env(1);
@@ -4962,24 +4984,37 @@ void test_metal_temp_stage_reclaim_and_reseed() {
                                                  /*custom_moe=*/false, /*mixed_tiles=*/true, /*has_mqx=*/true);
             const uint64_t dev_base = eng.tracked_dev_bytes();
 
-            // (d) Default-OFF invariance (unset -1 and explicit 0 both allocate full rows_=1024 even for min_rows=64)
-            for (int off_env : {-1, 0}) {
-                eng.set_mmq_sized_alloc_env(off_env);
-                eng.call_ensure_deferred_mmq(64);
-                require(!eng.deferred_mmq_flag() && eng.deferred_mmq_base() != nullptr &&
-                            eng.deferred_mmq_ptrs_populated(),
-                        "8d: Default-OFF materializes deferred MMQ");
-                require(eng.deferred_mmq_cap_rows() == kRows &&
-                            eng.deferred_mmq_cur_bytes() == l1024.total &&
-                            eng.mqx_bytes_val() == l1024.mqx_bytes,
-                        "8d: Default-OFF allocates full rows_=1024 even when min_rows=64");
-                require(eng.tracked_dev_bytes() == dev_base + (uint64_t) l1024.total,
-                        "8d: Default-OFF tracks exact full allocation bytes");
-                eng.end_read(/*allow_refill=*/false);
-                require(eng.deferred_mmq_flag() && eng.deferred_mmq_base() == nullptr &&
-                            eng.deferred_mmq_cap_rows() == 0 && eng.deferred_mmq_cur_bytes() == 0 &&
-                            eng.tracked_dev_bytes() == dev_base,
-                        "8d: Default-OFF end_read() frees back to dev_base");
+            // (d) Default-OFF invariance on non-graduated tier (m4_16g: unset -1 and explicit 0 both allocate
+            //     full rows_=1024 even for min_rows=64)
+            {
+                namespace md = strata::poly::metal_detail;
+                md::MetalHwTopo m4_16g{};
+                m4_16g.is_apple10 = false;
+                m4_16g.gpu_gen = 16;
+                m4_16g.gpu_cores = 10;
+                m4_16g.host_ram_bytes = uint64_t(16) << 30;
+                struct TopoReset {
+                    ~TopoReset() { md::set_hw_topo_override_for_test(nullptr); }
+                } topo_reset;
+                md::set_hw_topo_override_for_test(&m4_16g);
+                for (int off_env : {-1, 0}) {
+                    eng.set_mmq_sized_alloc_env(off_env);
+                    eng.call_ensure_deferred_mmq(64);
+                    require(!eng.deferred_mmq_flag() && eng.deferred_mmq_base() != nullptr &&
+                                eng.deferred_mmq_ptrs_populated(),
+                            "8d: Default-OFF materializes deferred MMQ");
+                    require(eng.deferred_mmq_cap_rows() == kRows &&
+                                eng.deferred_mmq_cur_bytes() == l1024.total &&
+                                eng.mqx_bytes_val() == l1024.mqx_bytes,
+                            "8d: Default-OFF allocates full rows_=1024 even when min_rows=64");
+                    require(eng.tracked_dev_bytes() == dev_base + (uint64_t) l1024.total,
+                            "8d: Default-OFF tracks exact full allocation bytes");
+                    eng.end_read(/*allow_refill=*/false);
+                    require(eng.deferred_mmq_flag() && eng.deferred_mmq_base() == nullptr &&
+                                eng.deferred_mmq_cap_rows() == 0 && eng.deferred_mmq_cur_bytes() == 0 &&
+                                eng.tracked_dev_bytes() == dev_base,
+                            "8d: Default-OFF end_read() frees back to dev_base");
+                }
             }
 
             // (e) Sized materialize (min_rows=64 -> cap_rows=128, exact 1/8 full & mqx_bytes_)

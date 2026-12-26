@@ -874,11 +874,12 @@ static bool qsa_a10_attend_impl(QsaA10KvFmt fmt,
     const size_t ml_b = 4ULL * ml_floats;
 
     if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
-        const uint64_t kv_b = (fmt == QsaA10KvFmt::Q8)
-            ? (2ULL * uint64_t(sel_cap) * uint64_t(n_kv) * 272ULL)
-            : (fmt == QsaA10KvFmt::Nvfp4)
-                  ? (2ULL * uint64_t(sel_cap) * uint64_t(n_kv) * 144ULL)
-                  : (4ULL * uint64_t(sel_cap) * uint64_t(n_kv) * 256ULL);
+        const uint64_t kv_b = uint64_t(rows) * (
+            (fmt == QsaA10KvFmt::Q8)
+                ? (2ULL * uint64_t(sel_cap) * uint64_t(n_kv) * 272ULL)
+                : (fmt == QsaA10KvFmt::Nvfp4)
+                      ? (2ULL * uint64_t(sel_cap) * uint64_t(n_kv) * 144ULL)
+                      : (4ULL * uint64_t(sel_cap) * uint64_t(n_kv) * 256ULL));
         strata::poly::metal_prof_hint(gpu::metal::ProfCat::Attention,
                                     q_b + ids_b + cnt_b + acc_b + 2ULL * ml_b + kv_b,
                                     4ULL * uint64_t(rows) * uint64_t(n_head) * uint64_t(sel_cap) * 256ULL);
