@@ -94,8 +94,10 @@ void test_madvise_safe() {
     constexpr size_t GiB = size_t(1) << 30;
     constexpr size_t kMax = std::numeric_limits<size_t>::max();
 
-    // Below 96 GiB total unified RAM: always false (16/32/64 GiB Macs must use msync).
+    // Below 96 GiB total unified RAM: always false (16/24/32/64 GiB Macs must use msync).
     CHECK(!metal_fast_load_madvise_safe(16 * GiB, 12 * GiB, 4 * GiB));
+    CHECK(!metal_fast_load_madvise_safe(24 * GiB, 18 * GiB, 6 * GiB));
+    CHECK(!metal_fast_load_madvise_safe(24 * GiB, 20 * GiB, 4 * GiB));
     CHECK(!metal_fast_load_madvise_safe(32 * GiB, 24 * GiB, 6 * GiB));
     CHECK(!metal_fast_load_madvise_safe(64 * GiB, 56 * GiB, 20 * GiB));
     CHECK(!metal_fast_load_madvise_safe(64 * GiB, 60 * GiB, 10 * GiB));
@@ -142,6 +144,20 @@ void test_resolve_drop_mode() {
           MetalFastLoadDropMode::PerSlabMsync);
     CHECK(resolve_metal_fast_load_drop_mode(on_auto, /*is_small_ram=*/false, /*madvise_safe=*/true) ==
           MetalFastLoadDropMode::PerSlabMadvise);
+
+    // 24 GiB small-RAM Mac with "auto" must enforce PerSlabMsync (never PerSlabMadvise).
+    {
+        constexpr size_t GiB = size_t(1) << 30;
+        const MetalFastLoadConfig cfg_24g_auto = parse_metal_fast_load_env("auto", 10u);
+        const bool madvise_24g = metal_fast_load_madvise_safe(24 * GiB, 18 * GiB, 6 * GiB);
+        CHECK(cfg_24g_auto.threads == 5);
+        CHECK(!cfg_24g_auto.force_msync);
+        CHECK(!madvise_24g);
+        CHECK(resolve_metal_fast_load_drop_mode(cfg_24g_auto, /*is_small_ram=*/true, madvise_24g) ==
+              MetalFastLoadDropMode::PerSlabMsync);
+        CHECK(resolve_metal_fast_load_drop_mode(cfg_24g_auto, /*is_small_ram=*/true, /*madvise_safe=*/true) ==
+              MetalFastLoadDropMode::PerSlabMsync);
+    }
 
     CHECK(std::strcmp(metal_fast_load_drop_mode_name(MetalFastLoadDropMode::Off), "off") == 0);
     CHECK(std::strcmp(metal_fast_load_drop_mode_name(MetalFastLoadDropMode::PerSlabMsync), "msync") == 0);
@@ -286,6 +302,126 @@ void test_coalesce_unsorted_overlapping_and_overflow() {
     }
 }
 
+void test_chunk_size() {
+    static_assert(metal_fast_load_chunk_size(0, 4) == 1);
+    static_assert(metal_fast_load_chunk_size(15, 4) == 1);
+    static_assert(metal_fast_load_chunk_size(16, 4) == 4);
+    static_assert(metal_fast_load_chunk_size(100, 0) == 1);
+    static_assert(metal_fast_load_chunk_size(100, -4) == 1);
+
+    // Zero / single items always chunk by 1 across all thread counts.
+    for (int t : {-8, -1, 0, 1, 2, 4, 8, 16}) {
+        CHECK(metal_fast_load_chunk_size(0, t) == 1);
+        CHECK(metal_fast_load_chunk_size(1, t) == 1);
+    }
+
+    // Non-positive threads always return 1 regardless of item count.
+    for (size_t n : {size_t(0), size_t(1), size_t(4), size_t(16), size_t(1024)}) {
+        CHECK(metal_fast_load_chunk_size(n, 0) == 1);
+        CHECK(metal_fast_load_chunk_size(n, -1) == 1);
+        CHECK(metal_fast_load_chunk_size(n, -16) == 1);
+    }
+
+    // Boundary < 4 * threads vs >= 4 * threads.
+    for (int t : {1, 2, 4, 5, 8, 16}) {
+        const size_t threshold = static_cast<size_t>(t) * 4;
+        CHECK(metal_fast_load_chunk_size(threshold - 1, t) == 1);
+        CHECK(metal_fast_load_chunk_size(threshold, t) == 4);
+        CHECK(metal_fast_load_chunk_size(threshold + 1, t) == 4);
+        CHECK(metal_fast_load_chunk_size(threshold * 3, t) == 4);
+    }
+}
+
+void test_copy_metal_fast_item() {
+    constexpr uint8_t kGuard = 0xEE;
+    constexpr uint8_t kFill = 0xAA;
+
+    // 1. Separate gate / up / down with unaligned sizes + tail zeroing + guard bytes untouched.
+    {
+        std::vector<uint8_t> g(13), u(7), d(11);
+        for (size_t i = 0; i < g.size(); ++i) g[i] = static_cast<uint8_t>(0x10 + i);
+        for (size_t i = 0; i < u.size(); ++i) u[i] = static_cast<uint8_t>(0x40 + i);
+        for (size_t i = 0; i < d.size(); ++i) d[i] = static_cast<uint8_t>(0x80 + i);
+
+        constexpr size_t kPad = 8;
+        constexpr size_t kSlotBytes = 40;  // used = 13 + 7 + 11 = 31, tail = 9
+        std::vector<uint8_t> buf(kPad + kSlotBytes + kPad, kGuard);
+        std::memset(buf.data() + kPad, kFill, kSlotBytes);
+
+        const MetalFastCopyItem it{
+            buf.data() + kPad, g.data(), u.data(), d.data(),
+            g.size(), u.size(), g.size() + u.size(), d.size(), kSlotBytes,
+        };
+        copy_metal_fast_item(it);
+
+        for (size_t i = 0; i < kPad; ++i) {
+            CHECK(buf[i] == kGuard);
+            CHECK(buf[kPad + kSlotBytes + i] == kGuard);
+        }
+        const uint8_t* dst = buf.data() + kPad;
+        CHECK(std::memcmp(dst, g.data(), g.size()) == 0);
+        CHECK(std::memcmp(dst + 13, u.data(), u.size()) == 0);
+        CHECK(std::memcmp(dst + 20, d.data(), d.size()) == 0);
+        for (size_t i = 31; i < kSlotBytes; ++i) CHECK(dst[i] == 0);
+    }
+
+    // 2. Fused gate+up (u_bytes == 0, u_src == nullptr) + tail zeroing.
+    {
+        std::vector<uint8_t> gu(19), d(9);
+        for (size_t i = 0; i < gu.size(); ++i) gu[i] = static_cast<uint8_t>(0x21 + i);
+        for (size_t i = 0; i < d.size(); ++i) d[i] = static_cast<uint8_t>(0x91 + i);
+
+        constexpr size_t kSlotBytes = 32;  // used = 28, tail = 4
+        std::vector<uint8_t> dst(kSlotBytes, kFill);
+        const MetalFastCopyItem it{
+            dst.data(), gu.data(), nullptr, d.data(),
+            gu.size(), 0, gu.size(), d.size(), kSlotBytes,
+        };
+        copy_metal_fast_item(it);
+
+        CHECK(std::memcmp(dst.data(), gu.data(), gu.size()) == 0);
+        CHECK(std::memcmp(dst.data() + gu.size(), d.data(), d.size()) == 0);
+        for (size_t i = 28; i < kSlotBytes; ++i) CHECK(dst[i] == 0);
+    }
+
+    // 3. Explicit gu2 offset (> gu_bytes + u_bytes) places down at dst + gu2 and zeros tail after gu2 + d_bytes.
+    {
+        std::vector<uint8_t> g(5, 0x33), u(3, 0x44), d(5, 0x55);
+        std::vector<uint8_t> dst(20, kFill);
+        const MetalFastCopyItem it{
+            dst.data(), g.data(), u.data(), d.data(),
+            g.size(), u.size(), 12, d.size(), dst.size(),
+        };
+        copy_metal_fast_item(it);
+
+        CHECK(std::memcmp(dst.data(), g.data(), 5) == 0);
+        CHECK(std::memcmp(dst.data() + 5, u.data(), 3) == 0);
+        for (size_t i = 8; i < 12; ++i) CHECK(dst[i] == kFill);
+        CHECK(std::memcmp(dst.data() + 12, d.data(), 5) == 0);
+        for (size_t i = 17; i < 20; ++i) CHECK(dst[i] == 0);
+    }
+
+    // 4. Exact fit (no tail) and zero-length slices (null src pointers safely skipped).
+    {
+        std::vector<uint8_t> g(7, 0x61), d(5, 0x62);
+        std::vector<uint8_t> dst(12, kFill);
+        copy_metal_fast_item({dst.data(), g.data(), nullptr, d.data(), 7, 0, 7, 5, 12});
+        CHECK(std::memcmp(dst.data(), g.data(), 7) == 0);
+        CHECK(std::memcmp(dst.data() + 7, d.data(), 5) == 0);
+
+        std::vector<uint8_t> zero_dst(16, kFill);
+        copy_metal_fast_item({zero_dst.data(), nullptr, nullptr, nullptr, 0, 0, 0, 0, 16});
+        for (uint8_t b : zero_dst) CHECK(b == 0);
+
+        std::vector<uint8_t> untouched(8, kFill);
+        copy_metal_fast_item({untouched.data(), nullptr, nullptr, nullptr, 0, 0, 0, 0, 0});
+        for (uint8_t b : untouched) CHECK(b == kFill);
+
+        // Null dst is a safe no-op.
+        copy_metal_fast_item({nullptr, g.data(), nullptr, d.data(), 7, 0, 7, 5, 12});
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -298,6 +434,8 @@ int main() {
     test_coalesce_contiguous_shared_boundary();
     test_coalesce_disjoint_gaps_never_bridged();
     test_coalesce_unsorted_overlapping_and_overflow();
+    test_chunk_size();
+    test_copy_metal_fast_item();
 
     std::printf("poly_metal_fast_load_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
