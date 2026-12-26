@@ -47967,6 +47967,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_BUDGET_EMPIRICAL",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 4769,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly-engine",
+   "note": "Default OFF (0); set =1 with STRATA_POLY_BATCH_ADAPT_BUDGET=1 to enable the empirical per-bucket verify_ms EMA + shared draft_ms + weighted PAVA + upper-hull concave step cost model and adjacent-bucket probing.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_BULK_PIN_CAP_MIB",
    "backends": [
     "cuda"
