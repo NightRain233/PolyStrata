@@ -17915,16 +17915,17 @@ bool Qwen4::hk_attend(CacheSlot& CS, const float* q, float* out, int m, int64_t 
             return true;
         }
     }
+    const int32_t* merge_keys = (m > 16 && q4_metal_hk_merge_keys_enabled()) ? ids_in : nullptr;
     if (nvfp4_kv())
         q4_qsa_attend_nvfp4(q, CS.k_nvfp4, CS.v_nvfp4, hk_ids_, qsa_sel_cap_, cnt_in, out, score_, score_floats_,
-                            head_dim_, n_head_, n_kv_, m, attn_scale_, 0, st_);
+                            head_dim_, n_head_, n_kv_, m, attn_scale_, 0, st_, nullptr, merge_keys);
     else if (codes_read())
         q4_qsa_attend(q, nullptr, nullptr, Kvq8{CS.k_codes, CS.k_scales}, Kvq8{CS.v_codes, CS.v_scales}, hk_ids_,
                       qsa_sel_cap_, cnt_in, out, score_, score_floats_, head_dim_, n_head_, n_kv_, m, attn_scale_, 0,
-                      st_);
+                      st_, nullptr, merge_keys);
     else
         q4_qsa_attend(q, CS.keys, CS.vals, Kvq8{}, Kvq8{}, hk_ids_, qsa_sel_cap_, cnt_in, out, score_, score_floats_,
-                      head_dim_, n_head_, n_kv_, m, attn_scale_, 0, st_);
+                      head_dim_, n_head_, n_kv_, m, attn_scale_, 0, st_, nullptr, merge_keys);
     return true;
 #else
     (void) qg_sub, (void) q8_sub, (void) after_claim;

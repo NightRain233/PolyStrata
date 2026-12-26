@@ -481,12 +481,18 @@ void q4_qsa_topk(const float* score, int score_stride, int32_t* sel_ids, int sel
 /// Supports FP16 caches (keys/vals) or Q8_0 caches (kq8/vq8 with codes != nullptr; also used by Q4_0 via Q8 unpack).
 /// Uses split-K chunked decode + merge when rows <= 16 and part_buf fits, else single-pass batched online softmax.
 /// `ring` > 0 indexes cache rows modulo `ring` (for resident ring caches when all selected cells lie in VRAM).
+/// On Metal, optional `merge_keys` [rows, sel_cap] supplies strictly ascending logical keys for QSA prefill V3 MPP
+/// merging while loading physical KV rows from `sel_ids` (mutually exclusive with 2-segment CoW `pfx`); callers must
+/// guarantee that equal `merge_keys` across queries in a batch map to identical `sel_ids`.
 void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
                    const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                    float* out, float* part_buf, size_t part_floats,
                    int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream
 #if defined(STRATA_POLY_HAS_KV_COW)
                    , const QsaKv2Seg* pfx = nullptr
+#endif
+#if defined(STRATA_GPU_METAL)
+                   , const int32_t* merge_keys = nullptr
 #endif
                    );
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
@@ -1099,16 +1105,19 @@ bool q4_qsa_score_v3_raw(const float* idx_q, const void* idx_pool, bool pool_f16
                          int64_t pos, int rows, void* stream, const long long* at = nullptr,
                          bool uniform_committed = false, void* idx_qh_scratch = nullptr,
                          size_t idx_qh_scratch_bytes = 0, int force_path = 0);
+/// Optional `merge_keys` [rows, sel_cap] (mutually exclusive with 2-segment CoW `pfx`) merges adjacent queries on
+/// strictly ascending logical keys while loading physical KV rows from `sel_ids`; callers must guarantee that equal
+/// `merge_keys` across queries in a batch map to identical `sel_ids`.
 bool q4_qsa_attend_v3_raw(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
                           const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                           float* out, float* part_buf, size_t part_floats,
                           int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
-                          const QsaKv2Seg* pfx = nullptr);
+                          const QsaKv2Seg* pfx = nullptr, const int32_t* merge_keys = nullptr);
 bool q4_qsa_attend_v3_nvfp4_raw(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
                                 const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                                 float* out, float* part_buf, size_t part_floats,
                                 int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
-                                const QsaKv2Seg* pfx = nullptr);
+                                const QsaKv2Seg* pfx = nullptr, const int32_t* merge_keys = nullptr);
 void set_qsa_prefill_v3_for_test(int mode) noexcept;
 void set_qsa_prefill_v3_fast_for_test(int mode) noexcept;
 void set_qsa_v3_cow_for_test(int mode) noexcept;
@@ -1240,12 +1249,18 @@ void q4_kv_store_nvfp4_at(const float* k, const float* v, uint8_t* k_nvfp4, uint
 /// Sparse QSA GQA attention directly over native NVFP4-G16 K/V pools.
 /// Uses split-K fused decode when rows <= 16 and part_buf fits, FP16 MMA/Tensor Core prompt attention
 /// (exact E2M1 x UE4M3 -> FP16) when rows > 16 and dim == 256, and fused SIMT batch fallback otherwise.
+/// On Metal, optional `merge_keys` [rows, sel_cap] supplies strictly ascending logical keys for QSA prefill V3 MPP
+/// merging while loading physical KV rows from `sel_ids` (mutually exclusive with 2-segment CoW `pfx`); callers must
+/// guarantee that equal `merge_keys` across queries in a batch map to identical `sel_ids`.
 void q4_qsa_attend_nvfp4(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
                          const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                          float* out, float* part_buf, size_t part_floats,
                          int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream
 #if defined(STRATA_POLY_HAS_KV_COW)
                          , const QsaKv2Seg* pfx = nullptr
+#endif
+#if defined(STRATA_GPU_METAL)
+                         , const int32_t* merge_keys = nullptr
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
                          , bool sel_sorted = true
@@ -2141,6 +2156,17 @@ void q4_hk_k8v4_store_chunked(const float* k, const float* v, const long long* a
 void q4_hk_set_epoch(uint32_t* d_epoch, uint32_t val, void* stream);
 
 #if defined(STRATA_GPU_METAL)
+/// Opt-in Metal host-KV block-cache claim v2 (1 TG per set, register-resident 32 ways, zero CAS;
+/// STRATA_METAL_HK_CLAIM_V2=1, default OFF).
+bool q4_metal_hk_claim_v2_enabled() noexcept;
+/// Test override for STRATA_METAL_HK_CLAIM_V2: -1 = read env (default OFF), 0 = force OFF, 1 = force ON.
+void set_metal_hk_claim_v2_override_for_test(int mode) noexcept;
+
+/// Opt-in Metal host-KV sorted merge keys for QSA prefill V3 MPP (STRATA_METAL_HK_MERGE_KEYS=1, default OFF).
+bool q4_metal_hk_merge_keys_enabled() noexcept;
+/// Test override for STRATA_METAL_HK_MERGE_KEYS: -1 = read env (default OFF), 0 = force OFF, 1 = force ON.
+void set_metal_hk_merge_keys_override_for_test(int mode) noexcept;
+
 /// Stage 1 of Metal hybrid file-backed host-KV block cache: probes 32-way set-associative `ent`, records misses in
 /// `S.miss_blk`, claims cache/bypass slots into `S.miss_slot`, synchronizes `stream`, checks overflow/error flags,
 /// and returns the number of missing 4-row blocks `n_miss` for the host to fill from the cold file.

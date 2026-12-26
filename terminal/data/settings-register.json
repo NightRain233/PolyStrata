@@ -27708,6 +27708,72 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_HK_CLAIM_V2",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/qwen4.cpp",
+     "line": 8461,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in (graduation-candidate) 1-TG-per-set register-resident 32-way host-KV block-cache claim kernel (q4_hk_claim_only_v2_kernel, zero CAS) for Metal --kv-block-cache. Default OFF (unset/0 keeps q4_hk_claim_only_kernel byte-identical); =1 enables.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_HK_MERGE_KEYS",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/qwen4.cpp",
+     "line": 8472,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in (graduation-candidate) sorted logical merge_keys for Metal 4 QSA prefill V3 MPP under --kv-block-cache (m > 16, mutually exclusive with 2-segment KV CoW): compares/merges adjacent queries on sorted logical ids_in while loading physical KV rows from translated hk_ids_. Default OFF (unset/0 keeps baseline path byte-identical); =1 enables.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_HOST_RESERVE_MIB",
    "backends": [
     "metal"

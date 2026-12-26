@@ -2368,7 +2368,7 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
                    const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                    float* out, float* part_buf, size_t part_floats,
                    int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
-                   const QsaKv2Seg* pfx) {
+                   const QsaKv2Seg* pfx, const int32_t* merge_keys) {
     if (rows <= 0) return;
     const int G = n_head / n_kv;
     if (dim <= 0 || dim > 256 || (dim % 32) != 0 || G < 1 || G > 16 || n_head % n_kv != 0)
@@ -2377,7 +2377,7 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
     const bool has_pfx = (is_q8 && pfx != nullptr && pfx->pfx_len > 0);
     if (has_pfx && (!pfx->k.codes || !pfx->k.scales || !pfx->v.codes || !pfx->v.scales))
         throw std::invalid_argument("q4_qsa_attend: null pfx Q8 plane with pfx_len > 0");
-    if (!has_pfx && metal_qsa_a10_fast_enabled()) {
+    if (!has_pfx && (merge_keys == nullptr || rows <= 16) && metal_qsa_a10_fast_enabled()) {
         if (q4_qsa_a10_attend(q, keys, vals, kq8, vq8, sel_ids, sel_cap, sel_count,
                               nullptr, nullptr, out, nullptr, part_buf, part_floats,
                               dim, n_head, n_kv, rows, scale, ring, stream)) {
@@ -2433,8 +2433,16 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
         ((uintptr_t(q) & 15u) == 0u) && ((uintptr_t(sel_ids) & 3u) == 0u) &&
         metal_detail::q4_qsa_attend_v3_raw(q, keys, vals, kq8, vq8, sel_ids, sel_cap, sel_count,
                                            out, part_buf, part_floats, dim, n_head, n_kv, rows,
-                                           scale, ring, stream, has_pfx ? pfx : nullptr)) {
+                                           scale, ring, stream, has_pfx ? pfx : nullptr, merge_keys)) {
         return;
+    }
+
+    if (!has_pfx && merge_keys != nullptr && rows > 16 && metal_qsa_a10_fast_enabled()) {
+        if (q4_qsa_a10_attend(q, keys, vals, kq8, vq8, sel_ids, sel_cap, sel_count,
+                              nullptr, nullptr, out, nullptr, part_buf, part_floats,
+                              dim, n_head, n_kv, rows, scale, ring, stream)) {
+            return;
+        }
     }
 
     if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
@@ -2777,7 +2785,7 @@ void q4_qsa_attend_nvfp4(const float* q, const uint8_t* k_nvfp4, const uint8_t* 
                          const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                          float* out, float* part_buf, size_t part_floats,
                          int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
-                         const QsaKv2Seg* pfx) {
+                         const QsaKv2Seg* pfx, const int32_t* merge_keys) {
     if (rows <= 0) return;
     if (!q || !out || !sel_count || sel_cap < 0 || (sel_cap > 0 && !sel_ids))
         throw std::invalid_argument("q4_qsa_attend_nvfp4: null pointer or negative sel_cap");
@@ -2794,7 +2802,8 @@ void q4_qsa_attend_nvfp4(const float* q, const uint8_t* k_nvfp4, const uint8_t* 
         throw std::invalid_argument("q4_qsa_attend_nvfp4: null NVFP4 pools");
     }
 
-    if (!has_cow && (metal_qsa_a10_fast_enabled() || (rows <= 16 && metal_qsa_nvfp4_fast_enabled())) &&
+    if (!has_cow && (merge_keys == nullptr || rows <= 16) &&
+        (metal_qsa_a10_fast_enabled() || (rows <= 16 && metal_qsa_nvfp4_fast_enabled())) &&
         q4_qsa_a10_attend_nvfp4_try(q, k_nvfp4, v_nvfp4, sel_ids, sel_cap, sel_count,
                                     nullptr, nullptr, out, nullptr, part_buf, part_floats,
                                     dim, n_head, n_kv, rows, scale, ring, stream)) {
@@ -2959,7 +2968,14 @@ void q4_qsa_attend_nvfp4(const float* q, const uint8_t* k_nvfp4, const uint8_t* 
         qsa_prefill_v3_enabled() && metal_detail::mm_backend() == metal_detail::MmBackend::Metal4Mpp &&
         metal_detail::q4_qsa_attend_v3_nvfp4_raw(q, k_nvfp4, v_nvfp4, sel_ids, sel_cap, sel_count,
                                                  out, part_buf, part_floats, dim, n_head, n_kv, rows,
-                                                 scale, ring, stream, has_cow ? pfx : nullptr)) {
+                                                 scale, ring, stream, has_cow ? pfx : nullptr, merge_keys)) {
+        return;
+    }
+
+    if (!has_cow && merge_keys != nullptr && rows > 16 && metal_qsa_a10_fast_enabled() &&
+        q4_qsa_a10_attend_nvfp4_try(q, k_nvfp4, v_nvfp4, sel_ids, sel_cap, sel_count,
+                                    nullptr, nullptr, out, nullptr, part_buf, part_floats,
+                                    dim, n_head, n_kv, rows, scale, ring, stream)) {
         return;
     }
 
@@ -7751,7 +7767,7 @@ bool q4_qsa_attend_v3_impl(const float* q, QsaV3KvFmt fmt,
                            const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                            float* out, float* part_buf, size_t part_floats,
                            int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
-                           const QsaKv2Seg* pfx = nullptr) {
+                           const QsaKv2Seg* pfx = nullptr, const int32_t* merge_keys = nullptr) {
     if (rows <= 0) return true;
     if (!q || !sel_ids || !sel_count || !out || sel_cap < 0 || n_kv <= 0 || n_head <= 0 || (n_head % n_kv) != 0) {
         return false;
@@ -7880,6 +7896,8 @@ bool q4_qsa_attend_v3_impl(const float* q, QsaV3KvFmt fmt,
     const size_t pfx_nv4_b = (has_cow && fmt == QsaV3KvFmt::Nvfp4)
         ? size_t(pfx->pfx_len) * kv_nvfp4_bytes_per_row(n_kv, dim)
         : 0ULL;
+    const int32_t* eff_merge_keys =
+        (!has_cow && merge_keys != nullptr && sel_cap > 0 && ((uintptr_t(merge_keys) & 3u) == 0u)) ? merge_keys : nullptr;
 
     for (int row_off = 0; row_off < rows; row_off += chunk_cap) {
         const int m_chunk = std::min(chunk_cap, rows - row_off);
@@ -7888,6 +7906,7 @@ bool q4_qsa_attend_v3_impl(const float* q, QsaV3KvFmt fmt,
         const float* q_sub = q + size_t(row_off) * size_t(n_head) * size_t(dim);
         float* out_sub = out + size_t(row_off) * size_t(n_head) * size_t(dim);
         const int32_t* ids_sub = sel_ids + size_t(row_off) * size_t(sel_cap);
+        const int32_t* mkeys_sub = eff_merge_keys ? (eff_merge_keys + size_t(row_off) * size_t(sel_cap)) : nullptr;
         const int32_t* cnt_sub = sel_count + size_t(row_off);
         const size_t q_sub_b = 4ULL * size_t(m_chunk) * size_t(n_head) * size_t(dim);
         const size_t ids_sub_b = 4ULL * size_t(m_chunk) * size_t(sel_cap);
@@ -7902,6 +7921,7 @@ bool q4_qsa_attend_v3_impl(const float* q, QsaV3KvFmt fmt,
         ac.p[11] = nullptr;
         ac.p[12] = nullptr;
         ac.p[13] = qh;
+        ac.p[14] = mkeys_sub;
         ac.n[6] = m_chunk;
 
         if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
@@ -7945,6 +7965,9 @@ bool q4_qsa_attend_v3_impl(const float* q, QsaV3KvFmt fmt,
         if (sel_cap > 0) {
             append_unique_ref(refs, modes, sizes, nr, ac.p[7], gpu::metal::Access::R, ids_sub_b);
         }
+        if (mkeys_sub != nullptr) {
+            append_unique_ref(refs, modes, sizes, nr, ac.p[14], gpu::metal::Access::R, ids_sub_b);
+        }
         append_unique_ref(refs, modes, sizes, nr, ac.p[8], gpu::metal::Access::R, cnt_sub_b);
         append_unique_ref(refs, modes, sizes, nr, ac.p[9], gpu::metal::Access::W, q_sub_b);
         append_unique_ref(refs, modes, sizes, nr, ac.p[13], gpu::metal::Access::R, qh_b);
@@ -7960,20 +7983,21 @@ bool q4_qsa_attend_v3_raw(const float* q, const uint16_t* keys, const uint16_t* 
                           const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                           float* out, float* part_buf, size_t part_floats,
                           int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
-                          const QsaKv2Seg* pfx) {
+                          const QsaKv2Seg* pfx, const int32_t* merge_keys) {
     const QsaV3KvFmt fmt = (kq8.codes != nullptr && vq8.codes != nullptr) ? QsaV3KvFmt::Q8 : QsaV3KvFmt::F16;
     return q4_qsa_attend_v3_impl(q, fmt, keys, vals, kq8, vq8, nullptr, nullptr, sel_ids, sel_cap, sel_count,
-                                 out, part_buf, part_floats, dim, n_head, n_kv, rows, scale, ring, stream, pfx);
+                                 out, part_buf, part_floats, dim, n_head, n_kv, rows, scale, ring, stream, pfx,
+                                 merge_keys);
 }
 
 bool q4_qsa_attend_v3_nvfp4_raw(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
                                 const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                                 float* out, float* part_buf, size_t part_floats,
                                 int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
-                                const QsaKv2Seg* pfx) {
+                                const QsaKv2Seg* pfx, const int32_t* merge_keys) {
     return q4_qsa_attend_v3_impl(q, QsaV3KvFmt::Nvfp4, nullptr, nullptr, {}, {}, k_nvfp4, v_nvfp4,
                                  sel_ids, sel_cap, sel_count, out, part_buf, part_floats,
-                                 dim, n_head, n_kv, rows, scale, ring, stream, pfx);
+                                 dim, n_head, n_kv, rows, scale, ring, stream, pfx, merge_keys);
 }
 
 void set_qsa_prefill_v3_for_test(int mode) noexcept {
@@ -8426,7 +8450,32 @@ void launch_hk_unmark(const Q4HkScratch& S, int unmark_n, int miss_cap, void* st
         {a.p, 3u, true, nullptr, modes, sizes});
 }
 
+std::atomic<int> g_metal_hk_claim_v2_override{-1};
+std::atomic<int> g_metal_hk_merge_keys_override{-1};
+
 }  // namespace
+
+bool q4_metal_hk_claim_v2_enabled() noexcept {
+    const int ov = g_metal_hk_claim_v2_override.load(std::memory_order_acquire);
+    if (__builtin_expect(ov >= 0, 0)) return ov != 0;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_HK_CLAIM_V2");
+    return env == 1;
+}
+
+void set_metal_hk_claim_v2_override_for_test(int mode) noexcept {
+    g_metal_hk_claim_v2_override.store(mode, std::memory_order_release);
+}
+
+bool q4_metal_hk_merge_keys_enabled() noexcept {
+    const int ov = g_metal_hk_merge_keys_override.load(std::memory_order_acquire);
+    if (__builtin_expect(ov >= 0, 0)) return ov != 0;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_HK_MERGE_KEYS");
+    return env == 1;
+}
+
+void set_metal_hk_merge_keys_override_for_test(int mode) noexcept {
+    g_metal_hk_merge_keys_override.store(mode, std::memory_order_release);
+}
 
 int q4_hk_probe_claim(const int32_t* sel_ids, int sel_cap, const int32_t* sel_count, int rows, int32_t* out_ids,
                       long long ring_lo, const long long* at, int n_call, int slack, int ring, int slots, int bypass,
@@ -8486,8 +8535,13 @@ int q4_hk_probe_claim(const int32_t* sel_ids, int sel_cap, const int32_t* sel_co
         const gpu::metal::Access modes[4] = {
             gpu::metal::Access::RW, gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::RW};
         const size_t sizes[4] = {ent_b, miss_b, miss_b, 64ULL};
-        run("q4_hk_claim_only_kernel", a, stream, {uint32_t(effective_miss_cap), 1u, 1u}, 32u,
-            {a.p, 4u, true, nullptr, modes, sizes});
+        if (q4_metal_hk_claim_v2_enabled() && sets > 0) {
+            run("q4_hk_claim_only_v2_kernel", a, stream, {uint32_t(sets), 1u, 1u}, 32u,
+                {a.p, 4u, true, nullptr, modes, sizes});
+        } else {
+            run("q4_hk_claim_only_kernel", a, stream, {uint32_t(effective_miss_cap), 1u, 1u}, 32u,
+                {a.p, 4u, true, nullptr, modes, sizes});
+        }
     }
     const auto rc = gpu::stream_synchronize(static_cast<gpu::Stream>(stream));
     if (rc != gpu::kSuccess) {
