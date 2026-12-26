@@ -166,7 +166,10 @@ class SharedPrefixEncodeSerializationTests(unittest.TestCase):
                 with in_lock:
                     active_inside -= 1
 
-        with mock.patch.dict(os.environ, {"STRATA_SHARED_PREFIX_TOK_CACHE": "1"}):
+        with mock.patch.dict(os.environ, {
+            "STRATA_SHARED_PREFIX_TOK_CACHE": "1",
+            "STRATA_SHARED_PREFIX_LOCKFREE_HIT": "0",
+        }):
             # Prime the shared prefix cache with one request.
             svc.encode_prompt([{"role": "user", "content": shared + "READY"}], None, {})
             self.assertGreater(len(svc._shared_prefix_tok_cache), 0)
@@ -977,6 +980,286 @@ class SharedPrefixEncodeSerializationTests(unittest.TestCase):
 
             self.assertEqual(g_errs, [])
             self.assertEqual(g_max, 1, "cum_bytes=None generic fallback must stay serialized on _sp_encode_lock")
+
+    def test_default_zero_env_enables_both_toggles_and_independent_disable(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("STRATA_SHARED_PREFIX_TOK_CACHE", None)
+            os.environ.pop("STRATA_SHARED_PREFIX_LOCKFREE_HIT", None)
+            self.assertTrue(server._shared_prefix_tok_cache_enabled())
+            self.assertTrue(server._shared_prefix_lockfree_hit_enabled())
+
+        for blank in ("", "   "):
+            with mock.patch.dict(os.environ, {
+                "STRATA_SHARED_PREFIX_TOK_CACHE": blank,
+                "STRATA_SHARED_PREFIX_LOCKFREE_HIT": blank,
+            }):
+                self.assertTrue(server._shared_prefix_tok_cache_enabled())
+                self.assertTrue(server._shared_prefix_lockfree_hit_enabled())
+
+        for off_val in ("0", "false", "FALSE", "off", "OFF", "no", "NO"):
+            with mock.patch.dict(os.environ, {"STRATA_SHARED_PREFIX_TOK_CACHE": off_val}, clear=False):
+                os.environ.pop("STRATA_SHARED_PREFIX_LOCKFREE_HIT", None)
+                self.assertFalse(server._shared_prefix_tok_cache_enabled())
+                self.assertTrue(server._shared_prefix_lockfree_hit_enabled())
+            with mock.patch.dict(os.environ, {"STRATA_SHARED_PREFIX_LOCKFREE_HIT": off_val}, clear=False):
+                os.environ.pop("STRATA_SHARED_PREFIX_TOK_CACHE", None)
+                self.assertTrue(server._shared_prefix_tok_cache_enabled())
+                self.assertFalse(server._shared_prefix_lockfree_hit_enabled())
+
+        for on_val in ("1", "true", "TRUE", "on", "ON", "yes", "Yes"):
+            with mock.patch.dict(os.environ, {
+                "STRATA_SHARED_PREFIX_TOK_CACHE": on_val,
+                "STRATA_SHARED_PREFIX_LOCKFREE_HIT": on_val,
+            }):
+                self.assertTrue(server._shared_prefix_tok_cache_enabled())
+                self.assertTrue(server._shared_prefix_lockfree_hit_enabled())
+
+    def test_default_zero_env_32_thread_burst_runs_lockfree_and_bit_exact(self):
+        tok = _make_mini_bpe_tokenizer()
+        svc = _make_service(tok)
+        ref = _make_service(tok)
+        ref.prompts = None
+
+        shared = "".join(
+            f"row_{i:04d}: the metric status on node_{i % 31} is ok value={(i * 17) % 997}\n"
+            for i in range(400)
+        )
+        n_threads = 32
+        suffixes = [f"zero_env_{i:02d}: summarize shard {i * 19} metric={i * 11}\n" for i in range(n_threads)]
+
+        with mock.patch.dict(os.environ, {
+            "STRATA_SHARED_PREFIX_TOK_CACHE": "0",
+            "STRATA_SHARED_PREFIX_LOCKFREE_HIT": "0",
+        }):
+            expected = [
+                ref.encode_prompt([{"role": "user", "content": shared + s}], None, {}, store=False)
+                for s in suffixes
+            ]
+
+        active_inside = 0
+        max_inside = 0
+        saw_concurrent = threading.Event()
+        in_lock = threading.Lock()
+        orig_try = svc._try_shared_prefix_encode
+
+        def spy_try(prompt, plain, head_hash=None, cancel=None):
+            nonlocal active_inside, max_inside
+            with in_lock:
+                active_inside += 1
+                if active_inside > max_inside:
+                    max_inside = active_inside
+                if active_inside >= 2:
+                    saw_concurrent.set()
+            if not saw_concurrent.is_set():
+                saw_concurrent.wait(timeout=0.1)
+            try:
+                return orig_try(prompt, plain, head_hash=head_hash, cancel=cancel)
+            finally:
+                with in_lock:
+                    active_inside -= 1
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("STRATA_SHARED_PREFIX_TOK_CACHE", None)
+            os.environ.pop("STRATA_SHARED_PREFIX_LOCKFREE_HIT", None)
+
+            # Prime and index entry under 0-env default.
+            svc.encode_prompt([{"role": "user", "content": shared + "PRIME"}], None, {})
+            prime_entry = next(iter(svc._shared_prefix_tok_cache.values()))
+            svc.encode_prompt([{"role": "user", "content": shared + "INDEX"}], None, {})
+            self.assertTrue(prime_entry.offset_checked)
+            self.assertIsNotNone(prime_entry.cum_bytes)
+
+            barrier = threading.Barrier(n_threads)
+            results: dict[int, list[int]] = {}
+            errors: list[tuple[int, str]] = []
+
+            def worker(idx: int):
+                try:
+                    barrier.wait(timeout=5.0)
+                    results[idx] = svc.encode_prompt(
+                        [{"role": "user", "content": shared + suffixes[idx]}], None, {}
+                    )
+                except Exception as exc:
+                    errors.append((idx, repr(exc)))
+
+            with mock.patch.object(svc, "_try_shared_prefix_encode", side_effect=spy_try):
+                threads = [threading.Thread(target=worker, args=(i,)) for i in range(n_threads)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(timeout=30.0)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), n_threads)
+        for i in range(n_threads):
+            self.assertEqual(results[i], expected[i], f"thread {i} token mismatch")
+        self.assertGreater(max_inside, 1, "expected lock-free concurrent hits under 0-env default")
+        self.assertGreaterEqual(svc._shared_prefix_tok_hits, n_threads)
+
+        # Defensive publication order: utf8_bytes and is_ascii must be published before cum_bytes and offset_checked.
+        write_order: list[str] = []
+
+        class OrderTrackingEntry(server._SharedPrefixTokEntry):
+            def __setattr__(self, name, value):
+                if name in ("utf8_bytes", "is_ascii", "cum_bytes", "offset_checked"):
+                    write_order.append(name)
+                super().__setattr__(name, value)
+
+        utf8_text = "你好，世界！" + shared[:2048]
+        utf8_ids = tok.encode(utf8_text, parse_special=True)
+        tracked = OrderTrackingEntry(("s",), hash(utf8_text[:1024]), utf8_text, (), utf8_ids, sys.getsizeof(utf8_text))
+        write_order.clear()
+        cum_b, utf8_b, is_asc = server._ensure_entry_byte_index(tok, tracked)
+        self.assertIsNotNone(cum_b)
+        self.assertIsNotNone(utf8_b)
+        self.assertFalse(is_asc)
+        self.assertLess(write_order.index("utf8_bytes"), write_order.index("cum_bytes"))
+        self.assertLess(write_order.index("is_ascii"), write_order.index("cum_bytes"))
+        self.assertLess(write_order.index("cum_bytes"), write_order.index("offset_checked"))
+
+    def test_default_zero_env_multi_room_branch_cancel_forget_clear_and_caps(self):
+        tok = _make_mini_bpe_tokenizer()
+        svc = _make_service(tok)
+        ref = _make_service(tok)
+        ref.prompts = None
+
+        room_a = "room_alpha_hdr:\n" + "".join(
+            f"alpha_row_{i:04d}: metric status ok value={i * 3}\n" for i in range(280)
+        )
+        room_b = "room_beta_hdr:\n" + "".join(
+            f"beta_row_{i:04d}: metric status ok value={i * 5}\n" for i in range(280)
+        )
+        room_c = "room_gamma_hdr:\n" + "".join(
+            f"gamma_row_{i:04d}: metric status ok value={i * 7}\n" for i in range(280)
+        )
+        branch1_extra = "".join(f"branch1_step_{i:03d}: reasoning details ok\n" for i in range(110))
+        branch2_extra = "".join(f"branch2_step_{i:03d}: alternative path details ok\n" for i in range(110))
+        self.assertGreater(len(branch1_extra), server._PREFIX_TOK_CACHE_GOOD_TAIL_CHARS)
+
+        def ref_encode(content: str) -> list[int]:
+            with mock.patch.dict(os.environ, {
+                "STRATA_SHARED_PREFIX_TOK_CACHE": "0",
+                "STRATA_SHARED_PREFIX_LOCKFREE_HIT": "0",
+            }):
+                return ref.encode_prompt([{"role": "user", "content": content}], None, {}, store=False)
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("STRATA_SHARED_PREFIX_TOK_CACHE", None)
+            os.environ.pop("STRATA_SHARED_PREFIX_LOCKFREE_HIT", None)
+
+            # 1) Multi-room A -> B -> C -> A: returning to Room A hits cache bit-exact.
+            for content in (room_a + "turn 0", room_b + "turn 0", room_c + "turn 0"):
+                got = svc.encode_prompt([{"role": "user", "content": content}], None, {})
+                self.assertEqual(got, ref_encode(content))
+            hits_before = svc._shared_prefix_tok_hits
+            got_a1 = svc.encode_prompt([{"role": "user", "content": room_a + "turn 1"}], None, {})
+            self.assertEqual(got_a1, ref_encode(room_a + "turn 1"))
+            self.assertGreater(svc._shared_prefix_tok_hits, hits_before)
+
+            # 2) Forked branches off Room A both stay bit-exact and advance branch anchors.
+            for content in (
+                room_a + branch1_extra + "b1_q0",
+                room_a + branch1_extra + "b1_q1",
+                room_a + branch2_extra + "b2_q0",
+                room_a + branch2_extra + "b2_q1",
+            ):
+                got = svc.encode_prompt([{"role": "user", "content": content}], None, {})
+                self.assertEqual(got, ref_encode(content))
+
+            # 3) Mid-wait cancel (ClientGone) on un-indexed _sp_encode_lock and entry.index_lock without lock leaks.
+            room_cancel = "room_cancel_hdr:\n" + "".join(
+                f"cancel_row_{i:04d}: metric status ok value={i * 11}\n" for i in range(250)
+            )
+            svc.encode_prompt([{"role": "user", "content": room_cancel + "prime"}], None, {})
+            cancel_prompt = svc.render_prompt([{"role": "user", "content": room_cancel + "wait"}], None, {})
+            cancel_hh = hash(cancel_prompt[:server._PREFIX_TOK_CACHE_MIN_CHARS])
+            cancel_entry = next(
+                e for e in svc._shared_prefix_tok_cache.values() if e.head_hash == cancel_hh
+            )
+            self.assertFalse(cancel_entry.offset_checked)
+
+            c_sp = threading.Event()
+            sp_errs: list[Exception] = []
+            sp_dt: list[float] = []
+            with svc._sp_encode_lock:
+                def wait_sp():
+                    t0 = time.monotonic()
+                    try:
+                        svc._try_shared_prefix_encode_serialized(cancel_prompt, (), cancel=c_sp)
+                    except Exception as exc:
+                        sp_errs.append(exc)
+                    finally:
+                        sp_dt.append(time.monotonic() - t0)
+
+                t_sp = threading.Thread(target=wait_sp)
+                t_sp.start()
+                time.sleep(0.02)
+                c_sp.set()
+                t_sp.join(timeout=1.0)
+            self.assertEqual(len(sp_errs), 1)
+            self.assertIsInstance(sp_errs[0], ClientGone)
+            self.assertLess(sp_dt[0], 0.25)
+            self.assertTrue(svc._sp_encode_lock.acquire(blocking=False))
+            svc._sp_encode_lock.release()
+
+            c_idx = threading.Event()
+            idx_errs: list[Exception] = []
+            idx_dt: list[float] = []
+            with cancel_entry.index_lock:
+                def wait_idx():
+                    t0 = time.monotonic()
+                    try:
+                        svc._try_shared_prefix_encode(cancel_prompt, (), cancel=c_idx)
+                    except Exception as exc:
+                        idx_errs.append(exc)
+                    finally:
+                        idx_dt.append(time.monotonic() - t0)
+
+                t_idx = threading.Thread(target=wait_idx)
+                t_idx.start()
+                time.sleep(0.02)
+                c_idx.set()
+                t_idx.join(timeout=1.0)
+            self.assertEqual(len(idx_errs), 1)
+            self.assertIsInstance(idx_errs[0], ClientGone)
+            self.assertLess(idx_dt[0], 0.25)
+            self.assertTrue(cancel_entry.index_lock.acquire(blocking=False))
+            cancel_entry.index_lock.release()
+
+            # 4) Strict entry, byte, and per-head sibling caps under room + sibling churn.
+            for r in range(12):
+                body = f"cap_room_{r:02d}:\n" + (f"cap_row_{r:02d} status ok\n" * 240)
+                svc.encode_prompt([{"role": "user", "content": body + "seed"}], None, {})
+            sib_base = "cap_sib_room:\n" + ("cap_sib_row status ok\n" * 240)
+            sib_p0 = svc.render_prompt([{"role": "user", "content": sib_base + "s_00"}], None, {})
+            sib_hh = hash(sib_p0[:server._PREFIX_TOK_CACHE_MIN_CHARS])
+            for s in range(8):
+                svc.encode_prompt([{"role": "user", "content": sib_base + f"s_{s:02d}"}], None, {})
+
+            self.assertLessEqual(len(svc._shared_prefix_tok_cache), server._PREFIX_TOK_CACHE_MAX_ENTRIES)
+            self.assertLessEqual(svc._shared_prefix_tok_bytes, server._PREFIX_TOK_CACHE_MAX_BYTES)
+            self.assertEqual(
+                svc._shared_prefix_tok_bytes,
+                sum(e.text_bytes for e in svc._shared_prefix_tok_cache.values()),
+            )
+            sib_count = sum(1 for e in svc._shared_prefix_tok_cache.values() if e.head_hash == sib_hh)
+            self.assertLessEqual(sib_count, server._PREFIX_TOK_CACHE_MAX_SIBLINGS_PER_HEAD)
+
+            # 5) forget_prompt evicts matching entry and updates byte accounting.
+            forgot_content = "forget_room:\n" + ("forget_row status ok\n" * 240) + "refused"
+            forgot_ids = svc.encode_prompt([{"role": "user", "content": forgot_content}], None, {})
+            self.assertTrue(any(e.ids == forgot_ids for e in svc._shared_prefix_tok_cache.values()))
+            svc.forget_prompt(forgot_ids)
+            self.assertFalse(any(e.ids == forgot_ids for e in svc._shared_prefix_tok_cache.values()))
+            self.assertEqual(
+                svc._shared_prefix_tok_bytes,
+                sum(e.text_bytes for e in svc._shared_prefix_tok_cache.values()),
+            )
+
+            # 6) _read_tokenizer clears the cache completely.
+            svc._read_tokenizer(tok)
+            self.assertEqual(len(svc._shared_prefix_tok_cache), 0)
+            self.assertEqual(svc._shared_prefix_tok_bytes, 0)
 
 
 class PickSlotAndSlotPrefixTests(unittest.TestCase):

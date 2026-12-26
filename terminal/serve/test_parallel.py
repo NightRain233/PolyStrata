@@ -3294,38 +3294,46 @@ class SharedPrefixTokCacheTests(unittest.TestCase):
         bpe_svc.forget_prompt(d2)
         self.assertFalse(any(e.ids == d2 for e in bpe_svc._shared_prefix_tok_cache.values()))
 
-    def test_opt_in_env_var_defaults_off_and_toggles_cache(self):
+    def test_env_var_defaults_on_and_toggles_cache(self):
         tok = _make_mini_bpe_tokenizer()
-        svc = self._make_service(tok)
         shared = "".join(f"row_{i:04d}: the metric status ok\n" for i in range(200))
         m1 = [{"role": "user", "content": shared + "one"}]
         m2 = [{"role": "user", "content": shared + "two"}]
 
-        # Unset MUST default to OFF (False) and preserve baseline tokenization path.
-        with mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("STRATA_SHARED_PREFIX_TOK_CACHE", None)
-            self.assertFalse(server._shared_prefix_tok_cache_enabled())
-            id1 = svc.encode_prompt(m1, None, {})
-            id2 = svc.encode_prompt(m2, None, {})
-            self.assertEqual(len(svc._shared_prefix_tok_cache), 0)
-            self.assertEqual(svc._shared_prefix_tok_hits, 0)
-            self.assertEqual(id1, tok.encode(svc.render_prompt(m1, None, {}), parse_special=True))
-            self.assertEqual(id2, tok.encode(svc.render_prompt(m2, None, {}), parse_special=True))
+        # Unset and blank MUST default to ON (True) and activate shared-prefix cache hits.
+        for default_val in (None, "", "   "):
+            with self.subTest(default_val=default_val):
+                svc = self._make_service(tok)
+                with mock.patch.dict(os.environ, {}, clear=False):
+                    if default_val is None:
+                        os.environ.pop("STRATA_SHARED_PREFIX_TOK_CACHE", None)
+                    else:
+                        os.environ["STRATA_SHARED_PREFIX_TOK_CACHE"] = default_val
+                    self.assertTrue(server._shared_prefix_tok_cache_enabled())
+                    id1 = svc.encode_prompt(m1, None, {})
+                    id2 = svc.encode_prompt(m2, None, {})
+                    self.assertGreater(len(svc._shared_prefix_tok_cache), 0)
+                    self.assertEqual(svc._shared_prefix_tok_hits, 1)
+                    self.assertEqual(id1, tok.encode(svc.render_prompt(m1, None, {}), parse_special=True))
+                    self.assertEqual(id2, tok.encode(svc.render_prompt(m2, None, {}), parse_special=True))
 
-        for off_val in ("", "0", "false", "OFF", "no"):
+        for off_val in ("0", "false", "FALSE", "OFF", "off", "no", "NO"):
             with mock.patch.dict(os.environ, {"STRATA_SHARED_PREFIX_TOK_CACHE": off_val}):
                 self.assertFalse(server._shared_prefix_tok_cache_enabled())
         for on_val in ("1", "true", "TRUE", "yes", "on", "ON"):
             with mock.patch.dict(os.environ, {"STRATA_SHARED_PREFIX_TOK_CACHE": on_val}):
                 self.assertTrue(server._shared_prefix_tok_cache_enabled())
 
-        with mock.patch.dict(os.environ, {"STRATA_SHARED_PREFIX_TOK_CACHE": "0"}):
-            id1 = svc.encode_prompt(m1, None, {})
-            id2 = svc.encode_prompt(m2, None, {})
-            self.assertEqual(len(svc._shared_prefix_tok_cache), 0)
-            self.assertEqual(svc._shared_prefix_tok_hits, 0)
-            self.assertEqual(id1, tok.encode(svc.render_prompt(m1, None, {}), parse_special=True))
-            self.assertEqual(id2, tok.encode(svc.render_prompt(m2, None, {}), parse_special=True))
+        for off_val in ("0", "false", "OFF", "no"):
+            with self.subTest(off_val=off_val):
+                svc_off = self._make_service(tok)
+                with mock.patch.dict(os.environ, {"STRATA_SHARED_PREFIX_TOK_CACHE": off_val}):
+                    id1 = svc_off.encode_prompt(m1, None, {})
+                    id2 = svc_off.encode_prompt(m2, None, {})
+                    self.assertEqual(len(svc_off._shared_prefix_tok_cache), 0)
+                    self.assertEqual(svc_off._shared_prefix_tok_hits, 0)
+                    self.assertEqual(id1, tok.encode(svc_off.render_prompt(m1, None, {}), parse_special=True))
+                    self.assertEqual(id2, tok.encode(svc_off.render_prompt(m2, None, {}), parse_special=True))
 
     def test_bounded_lru_memory_cap_forget_store_false_and_clear(self):
         tok = _make_mini_bpe_tokenizer()
