@@ -371,7 +371,7 @@ except ImportError:
     _FAST_STREAM_MOD = None
 
 try:
-    from .turn_precommit import (
+    from serve.turn_precommit import (
         PrecommitContext,
         ServiceTurnPrecommitBackend,
         TurnPrecommitConfig,
@@ -380,14 +380,24 @@ try:
         parse_proactive_turn_precommit,
     )
 except ImportError:
-    from turn_precommit import (
-        PrecommitContext,
-        ServiceTurnPrecommitBackend,
-        TurnPrecommitConfig,
-        TurnPrecommitScheduler,
-        add_proactive_turn_precommit_arg,
-        parse_proactive_turn_precommit,
-    )
+    try:
+        from .turn_precommit import (
+            PrecommitContext,
+            ServiceTurnPrecommitBackend,
+            TurnPrecommitConfig,
+            TurnPrecommitScheduler,
+            add_proactive_turn_precommit_arg,
+            parse_proactive_turn_precommit,
+        )
+    except ImportError:
+        from turn_precommit import (
+            PrecommitContext,
+            ServiceTurnPrecommitBackend,
+            TurnPrecommitConfig,
+            TurnPrecommitScheduler,
+            add_proactive_turn_precommit_arg,
+            parse_proactive_turn_precommit,
+        )
 
 
 _RAW_SSE_BATCH = object()
@@ -593,6 +603,30 @@ _PREFIX_TOK_CACHE_ANCHOR_TOKS = 8
 _PREFIX_TOK_CACHE_MIN_MARGIN_CHARS = 128
 _PREFIX_TOK_CACHE_PE_GAP_CHARS = 1024
 _PREFIX_TOK_CACHE_INFLIGHT_WAIT_S = 0.5
+_PREFIX_TOK_CACHE_MAX_SIBLINGS_PER_HEAD = 2
+_PREFIX_TOK_CACHE_SIBLING_GROW_CHARS = 2048
+_PREFIX_TOK_CACHE_GOOD_TAIL_CHARS = 4096
+
+
+def _should_skip_sibling_put(
+    hit_meta: tuple[int, int, bool] | None,
+    prompt_len: int,
+    text_bytes: int,
+    cache_bytes: int,
+    same_head_count: int,
+) -> bool:
+    if hit_meta is None:
+        return False
+    reused_chars, base_len, base_indexed = hit_meta
+    if not (base_indexed and reused_chars * 4 >= prompt_len * 3):
+        return False
+    if prompt_len <= base_len + 16384 and cache_bytes + text_bytes > _PREFIX_TOK_CACHE_MAX_BYTES:
+        return True
+    if (prompt_len <= base_len + _PREFIX_TOK_CACHE_SIBLING_GROW_CHARS
+            and (prompt_len - reused_chars) <= _PREFIX_TOK_CACHE_GOOD_TAIL_CHARS
+            and same_head_count >= _PREFIX_TOK_CACHE_MAX_SIBLINGS_PER_HEAD):
+        return True
+    return False
 
 
 def _shared_prefix_tok_cache_enabled() -> bool:
@@ -15357,16 +15391,19 @@ class Service:
         scope = self._prompt_cache_scope()
         if head_hash is None:
             head_hash = hash(prompt[:_PREFIX_TOK_CACHE_MIN_CHARS])
+        prompt_len = len(prompt)
+        if hit_meta is not None:
+            with self._prompt_cache_lock:
+                same_head = sum(1 for e in cache.values() if e.scope == scope and e.head_hash == head_hash)
+                if _should_skip_sibling_put(hit_meta, prompt_len, text_bytes, self._shared_prefix_tok_bytes, same_head):
+                    return
         plain_t = tuple(sorted(plain)) if plain else ()
-        key = (scope, head_hash, len(prompt), hash(prompt), plain_t)
+        key = (scope, head_hash, prompt_len, hash(prompt), plain_t)
         entry = _SharedPrefixTokEntry(scope, head_hash, prompt, plain_t, list(ids), text_bytes)
         with self._prompt_cache_lock:
             if hit_meta is not None and key not in cache:
-                reused_chars, base_len, base_indexed = hit_meta
-                if (base_indexed
-                        and reused_chars * 4 >= len(prompt) * 3
-                        and len(prompt) <= base_len + 16384
-                        and self._shared_prefix_tok_bytes + text_bytes > _PREFIX_TOK_CACHE_MAX_BYTES):
+                same_head = sum(1 for e in cache.values() if e.scope == scope and e.head_hash == head_hash)
+                if _should_skip_sibling_put(hit_meta, prompt_len, text_bytes, self._shared_prefix_tok_bytes, same_head):
                     return
             prev = cache.pop(key, None)
             if prev is not None:
@@ -15409,7 +15446,10 @@ class Service:
         best_lcp = 0
         best_indexed = False
         for key, entry in candidates:
-            if entry.text == prompt and entry.plain == plain_t:
+            if (len(entry.text) == len(prompt)
+                    and entry.plain == plain_t
+                    and entry.text[-64:] == prompt[-64:]
+                    and entry.text == prompt):
                 with self._prompt_cache_lock:
                     if key in cache:
                         cache.move_to_end(key)
@@ -15422,6 +15462,8 @@ class Service:
                     else:
                         self.prompts.last_reused = len(prompt)
                 return list(entry.ids), (len(prompt), len(entry.text), entry.cum_bytes is not None)
+            if best_entry is not None and best_indexed and (len(prompt) - best_lcp) <= _PREFIX_TOK_CACHE_GOOD_TAIL_CHARS:
+                continue
             lcp = _lcp_chars(entry.text, prompt)
             safe_lcp = _plain_spans_agree_until(entry.plain, plain_t, lcp)
             if safe_lcp < _PREFIX_TOK_CACHE_MIN_CHARS:
@@ -15518,7 +15560,9 @@ class Service:
                         self.prompts.last_reused = cand
                 else:
                     self.prompts.last_reused = cand
-            return cached_ids[:k_start] + tail_ids, (cand, len(cached_str), cum_bytes is not None)
+            out_ids = cached_ids[:k_start]
+            out_ids.extend(tail_ids)
+            return out_ids, (cand, len(cached_str), cum_bytes is not None)
 
         if cum_bytes is not None:
             hi_byte = hi_start if is_ascii else len(prompt[:hi_start].encode("utf-8"))
