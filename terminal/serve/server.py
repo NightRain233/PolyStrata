@@ -2331,8 +2331,13 @@ def poly_basinkv_args(cfg: dict, args: list[str]) -> list[str]:
     """Optional strata-poly BasinKV sparse KV-cache flags from run config (strictly opt-in; off by default)."""
     if cfg.get("basinkv") is not True:
         return []
+
+    def _has_flag(flag: str) -> bool:
+        prefix = flag + "="
+        return any(x == flag or (isinstance(x, str) and x.startswith(prefix)) for x in args)
+
     out: list[str] = []
-    if "--basinkv" not in args and "--kv-sparse" not in args:
+    if not _has_flag("--basinkv") and not _has_flag("--kv-sparse"):
         out.append("--basinkv")
     specs = (
         ("basinkv_resident", "--basinkv-resident"),
@@ -2344,8 +2349,25 @@ def poly_basinkv_args(cfg: dict, args: list[str]) -> list[str]:
     )
     for key, flag in specs:
         val = cfg.get(key)
-        if val is not None and flag not in args:
+        if val is not None and not _has_flag(flag):
             out += [flag, str(val)]
+    hotq = cfg.get("basinkv_hot_quant")
+    if isinstance(hotq, str) and hotq.strip().lower() in ("fp16", "q8_0") and not _has_flag("--basinkv-hot-quant"):
+        out += ["--basinkv-hot-quant", hotq.strip().lower()]
+    if cfg.get("basinkv_qsa") is True and not _has_flag("--basinkv-qsa"):
+        out.append("--basinkv-qsa")
+    if not _has_flag("--basinkv-pool-mib") and not _has_flag("--basinkv-paged"):
+        pool = cfg.get("basinkv_pool_mib")
+        if isinstance(pool, int) and not isinstance(pool, bool) and 0 <= pool <= 999_999_999_999:
+            out += ["--basinkv-pool-mib", str(pool)]
+        elif isinstance(pool, str):
+            s = pool.strip().lower()
+            if s == "auto":
+                out += ["--basinkv-pool-mib", "auto"]
+            elif s in ("0", "off", "none"):
+                out += ["--basinkv-pool-mib", "0"]
+            elif s.isascii() and s.isdigit() and 1 <= len(s) <= 12:
+                out += ["--basinkv-pool-mib", str(int(s))]
     return out
 
 
