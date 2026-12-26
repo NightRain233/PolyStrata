@@ -884,8 +884,10 @@ private:
 #endif
                         ) const;
 #if defined(STRATA_POLY_HAS_KV_COW)
-    static bool kv_cow_env_enabled() noexcept;
-    bool kv_cow_env_on_ = kv_cow_env_enabled();
+    static int kv_cow_env_state() noexcept;  // -1 = unset/empty (CUDA), 0 = explicit off, 1 = explicit on
+    int kv_cow_env_state_ = kv_cow_env_state();
+    int8_t kv_cow_alloc_latched_ = -1;       // -1 = unlatched, 0 = off, 1 = allocated with KV CoW enabled (CUDA)
+    bool kv_cow_on() const noexcept;
     bool kv_cow_eligible_at_alloc() const noexcept;
     int64_t uniform_qsa_idx_block() const noexcept;
     QsaKv2Seg kv2seg_of(int seq, const CacheSlot& S) const noexcept;

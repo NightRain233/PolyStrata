@@ -8,6 +8,8 @@
 // CUDA Graph capture (satisfies Blackwell sm_120 1 KiB reserved SMEM rule).
 #pragma once
 
+#include "cuda_hw_topo.hpp"
+
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -39,17 +41,20 @@ inline std::atomic<int>& wide_fast_n64_override_ref() noexcept {
 }
 }  // namespace detail
 
-/// True when STRATA_POLY_WIDE_FAST_N64 is set to a truthy value (non-empty and not "0") on CUDA
-/// (or overridden via wide_fast_n64_override for tests). Enables 1-pass 64-col K-quant MMA (NTILES=8),
-/// 1-pass 16-col indexed draft head (NTILES=2), and 64-row MTP d_proj_ in draft_rows_of() (default OFF).
+/// True when STRATA_POLY_WIDE_FAST_N64 is set to a truthy value (non-empty and not "0") on CUDA,
+/// or auto-promoted by the active CUDA tier default when unset/empty (or overridden via
+/// wide_fast_n64_override for tests). Enables 1-pass 64-col K-quant MMA (NTILES=8),
+/// 1-pass 16-col indexed draft head (NTILES=2), and 64-row MTP d_proj_ in draft_rows_of().
 inline bool wide_fast_n64_enabled() noexcept {
     const int ov = detail::wide_fast_n64_override_ref().load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
-        const char* v = std::getenv("STRATA_POLY_WIDE_FAST_N64");
-        return v != nullptr && v[0] != '\0' && v[0] != '0';
-    }();
-    return env_on;
+    const char* v = std::getenv("STRATA_POLY_WIDE_FAST_N64");
+    if (v != nullptr && *v != '\0') return v[0] != '0';
+#if !defined(STRATA_HIP_GFX906)
+    return cuda_detail::active_cuda_tier_defaults().wide_fast_n64;
+#else
+    return false;
+#endif
 }
 
 /// Test override for STRATA_POLY_WIDE_FAST_N64: -1 = read env (default OFF), 0 = force OFF, 1 = force ON.

@@ -4926,11 +4926,13 @@ void cuda_bf16_wide_gemv_override(int mode) noexcept {
 bool cuda_fuse_sh_gate_wide_enabled() noexcept {
     const int ov = g_fuse_sh_gate_wide_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
-        const char* v = std::getenv("STRATA_POLY_CUDA_FUSE_SH_GATE_WIDE");
-        return v != nullptr && v[0] != '\0' && v[0] != '0';
-    }();
-    return env_on;
+    const char* v = std::getenv("STRATA_POLY_CUDA_FUSE_SH_GATE_WIDE");
+    if (v != nullptr && *v != '\0') return v[0] != '0';
+#if !defined(STRATA_HIP_GFX906)
+    return cuda_detail::active_cuda_tier_defaults().cuda_fuse_sh_gate_wide;
+#else
+    return false;
+#endif
 }
 
 void cuda_fuse_sh_gate_wide_override(int mode) noexcept {
