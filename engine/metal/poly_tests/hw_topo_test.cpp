@@ -718,7 +718,7 @@ void check_all_tier_defaults_baseline(const MetalTierDefaults& d) {
     CHECK(d.batch_df2_max_rows == 0);
     CHECK(!d.df2_q4);
     CHECK(!d.df2_cb_q4);
-    // Apple10 Phase 4B Verified Suite (22 shared Apple10 + 8 Ultra-only)
+    // Apple10 Phase 4B Verified Suite (22 shared Apple10 + 9 Ultra-only)
     CHECK(!d.dense_a10_widem);
     CHECK(!d.gr_a10_widem);
     CHECK(!d.gr_a10_sk_fuse);
@@ -749,6 +749,7 @@ void check_all_tier_defaults_baseline(const MetalTierDefaults& d) {
     CHECK(!d.dense_i8_r256_opt);
     CHECK(!d.df2_large_m);
     CHECK(!d.df2_ring_cache);
+    CHECK(!d.df2_batch_early_commit);
 }
 
 void check_all_tier_defaults_apple10_64g(const MetalTierDefaults& d, bool ultra_96g = false) {
@@ -878,6 +879,7 @@ void check_all_tier_defaults_apple10_64g(const MetalTierDefaults& d, bool ultra_
     CHECK(d.dense_i8_r256_opt == ultra_96g);
     CHECK(d.df2_large_m == ultra_96g);
     CHECK(d.df2_ring_cache == ultra_96g);
+    CHECK(d.df2_batch_early_commit == ultra_96g);
 }
 
 void test_gate1_tier_defaults_matrix() {
@@ -1319,6 +1321,9 @@ void test_apple10_phase4b_tier_defaults_and_rollback() {
     const MetalHwTopo a10_10c_16g = make_topo(10,  16, 17, true);
     const MetalHwTopo a9_m4_16g = make_topo(10,  16, 16, false);
     const MetalHwTopo a9_m3_24g = make_topo(10,  24, 15, false);
+    const MetalHwTopo m1_max_64g = make_topo(32,  64, 13, false);
+    const MetalHwTopo m2_max_96g = make_topo(38,  96, 14, false);
+    const MetalHwTopo m3_max_128g = make_topo(40, 128, 15, false);
 
     // 1. Predicate boundaries for verified Apple10 tiers:
     //    - Ultra: gen==17, >= 48 cores, >= 96 GiB -> "apple10-ultra-96g+"
@@ -1361,9 +1366,10 @@ void test_apple10_phase4b_tier_defaults_and_rollback() {
         CHECK(std::strcmp(metal_tier_profile_name(just_under_64, true), "baseline") == 0);
         check_all_tier_defaults_baseline(metal_tier_defaults(just_under_64, true));
     }
-    // Unmeasured M5 Max (32c/40c/47c), 48c < 96 GiB, Apple10 base, and Apple11 (gen=18) stay baseline
+    // Unmeasured M5 Max (32c/40c/47c), 48c < 96 GiB, Apple10 base, Apple11 (gen=18), and M1-M3 Max stay baseline
     for (const MetalHwTopo& t : {a10_32c_64g, a10_32c_128g, a10_40c_128g, a10_48c_64g, a10_47c_96g,
-                                 a11_12c_24g, a11_20c_64g, a11_64c_256g, a10_10c_16g}) {
+                                 a11_12c_24g, a11_20c_64g, a11_64c_256g, a10_10c_16g,
+                                 m1_max_64g, m2_max_96g, m3_max_128g}) {
         CHECK(!is_apple10_pro_64g_tier(t));
         CHECK(!is_apple10_verified_tier(t));
         CHECK(!is_apple10_ultra_96g_tier(t));
@@ -1381,7 +1387,7 @@ void test_apple10_phase4b_tier_defaults_and_rollback() {
         CHECK(!d.pack_head_nvfp4 && !d.pack_head_cow_par && !d.copy_seq_df2_batch);
         CHECK(!d.batch_df2_in_prefill && !d.batch_df2_single_in_prefill);
         CHECK(!d.tree16_adapt && !d.step_r64 && !d.step_r256 && !d.dense_i8_wcache && !d.dense_i8_r256_opt);
-        CHECK(!d.df2_large_m && !d.df2_ring_cache);
+        CHECK(!d.df2_large_m && !d.df2_ring_cache && !d.df2_batch_early_commit);
     }
 
     // 2. Dynamic runtime getter verification across apple10-ultra-96g+, apple10-64g+, apple9-m4-16g, and autotune=0
@@ -1420,6 +1426,7 @@ void test_apple10_phase4b_tier_defaults_and_rollback() {
             CHECK(metal_dense_i8_r256_opt_enabled() == expect_ultra);
         if (parse_optional_bool_env("STRATA_METAL_DF2_RING_CACHE") < 0)
             CHECK(metal_df2_ring_cache_enabled() == expect_ultra);
+        CHECK(metal_tier_defaults_now().df2_batch_early_commit == expect_ultra);
     };
 
     set_hw_topo_override_for_test(&a10_ultra_256g);

@@ -24624,9 +24624,9 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 13809,
+     "line": 16251,
      "backend": "metal",
-     "fn": "getenv"
+     "fn": "parse_optional_bool_env"
     }
    ],
    "parse": "flag",
@@ -24643,9 +24643,9 @@
    "since": null,
    "last_commit": "fc8f857a4a",
    "last_date": "2026-12-23",
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "metal/poly",
-   "note": "Default OFF (0); set =1 to commit Metal batched DFlash2 KV context asynchronously after the final tap layer.",
+   "note": "Default OFF (0); set =1 to commit Metal batched DFlash2 KV context asynchronously after the final tap layer. Default ON on Metal verified Apple10 high-RAM Ultra (gpu_gen == 17, >= 48 GPU cores, >= 96 GiB RAM, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE; OFF on <= 64 GiB / <= 40-core Apple10, future Apple11, other Metal tiers, and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
