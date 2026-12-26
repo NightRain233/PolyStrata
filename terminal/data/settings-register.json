@@ -32049,6 +32049,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_QSA_TOPK_BS1024",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/qwen4.cpp",
+     "line": 4449,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "metal/poly",
+   "note": "Opt-in 1-dispatch 1024-thread zero-scratch QSA top-K kernel on Apple10 Metal (score_stride in 4097..65536, top_blocks in 1..1024, sel_cap >= top_blocks * idx_block + idx_block - 1; preserves dp_fast for rows <= 16 && score_stride <= 16384 when STRATA_METAL_QSA_TOPK_DECODE_PAR is enabled). Default OFF (=0/unset); =1 enables.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_QSA_TOPK_DECODE_PAR",
    "backends": [
     "metal"

@@ -4425,6 +4425,667 @@ kernel void q4_qsa_topk_dp_select_kernel(constant Q4Args& a [[buffer(0)]],
     if (tid == 0u) sel_count[qi] = out_cnt;
 }
 
+// Opt-in 1-dispatch 1024-thread zero-scratch QSA top-K for large contexts (STRATA_METAL_QSA_TOPK_BS1024=1).
+// Uses qsa_dp_bucket11 zero-skip histogram with 2x float4 unroll, zero-sort 2048-word bitset tie-break,
+// and int4 coalesced ascending emit (no 512-element bitonic sort, no / or % scalar emit, 0 B global scratch,
+// 0 global atomics, 0 device fences).
+// Requires score_stride in (4096, 65536], top_blocks in [1, 1024], idx_block > 0,
+// and sel_cap >= top_blocks * idx_block + (idx_block - 1).
+// Grid: {rows, 1, 1}, Threads: 1024 (32 warps). TGSM: 25,760 B (< 32 KiB).
+kernel void q4_qsa_topk_large_bitset_1024(constant Q4Args& a [[buffer(0)]],
+                                          uint qi [[threadgroup_position_in_grid]],
+                                          uint tid [[thread_index_in_threadgroup]]) {
+    constexpr int THREADS = 1024;
+    constexpr int WARPS = 32;
+    constexpr uint PER_TH = 2u;  // 1024 * 2 = 2048 words = 65536 block bits
+
+    threadgroup uint s_cand_key_raw[2048];  // 8,192 B (aliased as s_eq_bits or h8_fb[8][256])
+    threadgroup int  s_cand_id[2048];       // 8,192 B
+    threadgroup uint s_bits_raw[2048];      // 8,192 B (aliased as s_hist_s1 in Pass 1)
+    threadgroup atomic_uint s_hist[256];    // 1,024 B
+    threadgroup int  s_wt[WARPS];           //   128 B
+    threadgroup int  s_target_bin;
+    threadgroup int  s_above;
+    threadgroup int  s_bkt_cnt;
+    threadgroup int  s_total_nz;
+    threadgroup int  s_digit;
+    threadgroup int  s_exact;
+    threadgroup atomic_int  s_cand_cnt;
+    threadgroup atomic_uint s_has_sub;
+
+    const int score_stride = a.n[0];
+    const int sel_cap      = a.n[1];
+    const int top_blocks   = a.n[2];
+    const int idx_block    = a.n[3];
+    const bool aligned4    = ((ulong(score_stride) & 3ul) == 0ul) && (a.n[5] != 0);
+    const uint warp = tid >> 5u;
+    const uint lane = tid & 31u;
+
+    device const float* score = static_cast<device const float*>(a.p[0]);
+    device int* sel_ids       = static_cast<device int*>(a.p[1]);
+    device int* sel_count     = static_cast<device int*>(a.p[2]);
+    device const long* at     = static_cast<device const long*>(a.p[3]);
+
+    const long p = at ? (a.n[4] != 0 ? at[2 * int(qi)] : (at[0] + long(qi))) : (a.pos + long(qi));
+    const int n_kv = max(0, int(p + 1l));
+    const int nv = n_kv / idx_block;
+    const int n_tail = n_kv - nv * idx_block;
+    device int* out = sel_ids + ulong(qi) * ulong(sel_cap);
+
+    if (nv <= top_blocks) {
+        const int out_cnt = max(0, min(n_kv, sel_cap));
+        if (tid == 0u) sel_count[qi] = out_cnt;
+        for (int j = int(tid); j < out_cnt; j += THREADS) out[j] = j;
+        return;
+    }
+
+    const int nv_eff = min(nv, score_stride);
+    if (nv_eff <= top_blocks) {
+        const int total_full = nv_eff * idx_block;
+        const int out_cnt = max(0, min(total_full + n_tail, sel_cap));
+        const int full_emit = min(total_full, out_cnt);
+        for (int j = int(tid); j < full_emit; j += THREADS) out[j] = j;
+        for (int t = int(tid); full_emit + t < out_cnt; t += THREADS) out[full_emit + t] = nv * idx_block + t;
+        if (tid == 0u) sel_count[qi] = out_cnt;
+        return;
+    }
+
+    // ---- Pass 1: 11-bit zero-skip histogram in s_bits_raw (aliased as s_hist_s1) ----
+    threadgroup atomic_uint* s_hist_s1 = reinterpret_cast<threadgroup atomic_uint*>(s_bits_raw);
+#pragma clang loop unroll(full)
+    for (uint j = 0u; j < PER_TH; ++j) {
+        const uint bin = tid + j * uint(THREADS);
+        if (bin != 0u) atomic_store_explicit(&s_hist_s1[bin], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device const float* sc_row = score + ulong(qi) * ulong(score_stride);
+    const int nv4 = nv_eff >> 2;
+    if (aligned4) {
+        device const float4* sc4 = reinterpret_cast<device const float4*>(sc_row);
+        int i = int(tid);
+        for (; i + THREADS < nv4; i += 2 * THREADS) {
+            const float4 v0 = sc4[i];
+            const float4 v1 = sc4[i + THREADS];
+            const uint a0 = order_key_safe(v0.x), a1 = order_key_safe(v0.y);
+            const uint a2 = order_key_safe(v0.z), a3 = order_key_safe(v0.w);
+            const uint b0 = order_key_safe(v1.x), b1 = order_key_safe(v1.y);
+            const uint b2 = order_key_safe(v1.z), b3 = order_key_safe(v1.w);
+            if (a0 >= 0xBD800000u) atomic_fetch_add_explicit(&s_hist_s1[qsa_dp_bucket11(a0)], 1u, memory_order_relaxed);
+            if (a1 >= 0xBD800000u) atomic_fetch_add_explicit(&s_hist_s1[qsa_dp_bucket11(a1)], 1u, memory_order_relaxed);
+            if (a2 >= 0xBD800000u) atomic_fetch_add_explicit(&s_hist_s1[qsa_dp_bucket11(a2)], 1u, memory_order_relaxed);
+            if (a3 >= 0xBD800000u) atomic_fetch_add_explicit(&s_hist_s1[qsa_dp_bucket11(a3)], 1u, memory_order_relaxed);
+            if (b0 >= 0xBD800000u) atomic_fetch_add_explicit(&s_hist_s1[qsa_dp_bucket11(b0)], 1u, memory_order_relaxed);
+            if (b1 >= 0xBD800000u) atomic_fetch_add_explicit(&s_hist_s1[qsa_dp_bucket11(b1)], 1u, memory_order_relaxed);
+            if (b2 >= 0xBD800000u) atomic_fetch_add_explicit(&s_hist_s1[qsa_dp_bucket11(b2)], 1u, memory_order_relaxed);
+            if (b3 >= 0xBD800000u) atomic_fetch_add_explicit(&s_hist_s1[qsa_dp_bucket11(b3)], 1u, memory_order_relaxed);
+        }
+        for (; i < nv4; i += THREADS) {
+            const float4 v = sc4[i];
+            const uint k0 = order_key_safe(v.x), k1 = order_key_safe(v.y);
+            const uint k2 = order_key_safe(v.z), k3 = order_key_safe(v.w);
+            if (k0 >= 0xBD800000u) atomic_fetch_add_explicit(&s_hist_s1[qsa_dp_bucket11(k0)], 1u, memory_order_relaxed);
+            if (k1 >= 0xBD800000u) atomic_fetch_add_explicit(&s_hist_s1[qsa_dp_bucket11(k1)], 1u, memory_order_relaxed);
+            if (k2 >= 0xBD800000u) atomic_fetch_add_explicit(&s_hist_s1[qsa_dp_bucket11(k2)], 1u, memory_order_relaxed);
+            if (k3 >= 0xBD800000u) atomic_fetch_add_explicit(&s_hist_s1[qsa_dp_bucket11(k3)], 1u, memory_order_relaxed);
+        }
+        const int tail = (nv4 << 2) + int(tid);
+        if (tail < nv_eff) {
+            const uint k = order_key_safe(sc_row[tail]);
+            if (k >= 0xBD800000u) atomic_fetch_add_explicit(&s_hist_s1[qsa_dp_bucket11(k)], 1u, memory_order_relaxed);
+        }
+    } else {
+        for (int b = int(tid); b < nv_eff; b += THREADS) {
+            const uint k = order_key_safe(sc_row[b]);
+            if (k >= 0xBD800000u) atomic_fetch_add_explicit(&s_hist_s1[qsa_dp_bucket11(k)], 1u, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        s_target_bin = 0;
+        s_above = 0;
+        s_bkt_cnt = 0;
+        s_total_nz = 0;
+        atomic_store_explicit(&s_cand_cnt, 0, memory_order_relaxed);
+        atomic_store_explicit(&s_has_sub, 0u, memory_order_relaxed);
+    }
+
+    const uint rev_base = tid * PER_TH;
+    uint h_loc[PER_TH];
+    int t_sum = 0;
+#pragma clang loop unroll(full)
+    for (uint j = 0u; j < PER_TH; ++j) {
+        const int bin = 2047 - int(rev_base + j);
+        const uint c = (bin > 0) ? atomic_load_explicit(&s_hist_s1[uint(bin)], memory_order_relaxed) : 0u;
+        h_loc[j] = c;
+        t_sum += int(c);
+    }
+    const int wp = simd_prefix_exclusive_sum(t_sum);
+    if (lane == 31u) s_wt[warp] = wp + t_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (warp == 0u) {
+        const int wt = (int(lane) < WARPS) ? s_wt[lane] : 0;
+        const int wpp = simd_prefix_exclusive_sum(wt);
+        if (int(lane) < WARPS) s_wt[lane] = wpp;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    int cur = s_wt[warp] + wp;
+    if (tid == uint(THREADS - 1)) s_total_nz = cur + t_sum;
+    if (cur < top_blocks && cur + t_sum >= top_blocks) {
+        for (uint j = 0u; j < PER_TH; ++j) {
+            const int c = int(h_loc[j]);
+            const int nxt = cur + c;
+            const int bin = 2047 - int(rev_base + j);
+            if (bin > 0 && cur < top_blocks && nxt >= top_blocks) {
+                s_target_bin = bin;
+                s_above = cur;
+                s_bkt_cnt = c;
+                break;
+            }
+            cur = nxt;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int total_nz = s_total_nz;
+    int target_bin = s_target_bin;
+    int above_b = s_above;
+    int bkt_cnt = s_bkt_cnt;
+    if (total_nz < top_blocks) {
+        target_bin = 0;
+        above_b = total_nz;
+        bkt_cnt = nv_eff - total_nz;
+    }
+    const uint tbin = uint(target_bin);
+    const int eq_need_total = top_blocks - above_b;
+    const int n_words = (nv_eff + 31) >> 5;
+    threadgroup atomic_uint* s_bits = reinterpret_cast<threadgroup atomic_uint*>(s_bits_raw);
+    for (int w = int(tid); w < n_words; w += THREADS) {
+        atomic_store_explicit(&s_bits[w], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    threadgroup atomic_uint* s_eq_bits = reinterpret_cast<threadgroup atomic_uint*>(s_cand_key_raw);
+    bool exact_cut = false;
+    int eq_budget = 0;
+
+    if (bkt_cnt == eq_need_total) {
+        exact_cut = true;
+        if (aligned4) {
+            device const float4* sc4 = reinterpret_cast<device const float4*>(sc_row);
+            int i = int(tid);
+            for (; i + THREADS < nv4; i += 2 * THREADS) {
+                const float4 v0 = sc4[i], v1 = sc4[i + THREADS];
+                const int b0 = i << 2, b1 = (i + THREADS) << 2;
+                const uint ks0[4] = {order_key_safe(v0.x), order_key_safe(v0.y), order_key_safe(v0.z), order_key_safe(v0.w)};
+                const uint ks1[4] = {order_key_safe(v1.x), order_key_safe(v1.y), order_key_safe(v1.z), order_key_safe(v1.w)};
+#pragma clang loop unroll(full)
+                for (int l4 = 0; l4 < 4; ++l4) {
+                    const uint k = ks0[l4];
+                    if (tbin == 0u || (k >= 0xBD800000u && qsa_dp_bucket11(k) >= tbin)) {
+                        const uint id = uint(b0 + l4);
+                        atomic_fetch_or_explicit(&s_bits[id >> 5u], 1u << (id & 31u), memory_order_relaxed);
+                    }
+                }
+#pragma clang loop unroll(full)
+                for (int l4 = 0; l4 < 4; ++l4) {
+                    const uint k = ks1[l4];
+                    if (tbin == 0u || (k >= 0xBD800000u && qsa_dp_bucket11(k) >= tbin)) {
+                        const uint id = uint(b1 + l4);
+                        atomic_fetch_or_explicit(&s_bits[id >> 5u], 1u << (id & 31u), memory_order_relaxed);
+                    }
+                }
+            }
+            for (; i < nv4; i += THREADS) {
+                const float4 v = sc4[i];
+                const int b0 = i << 2;
+                const uint ks[4] = {order_key_safe(v.x), order_key_safe(v.y), order_key_safe(v.z), order_key_safe(v.w)};
+#pragma clang loop unroll(full)
+                for (int l4 = 0; l4 < 4; ++l4) {
+                    const uint k = ks[l4];
+                    if (tbin == 0u || (k >= 0xBD800000u && qsa_dp_bucket11(k) >= tbin)) {
+                        const uint id = uint(b0 + l4);
+                        atomic_fetch_or_explicit(&s_bits[id >> 5u], 1u << (id & 31u), memory_order_relaxed);
+                    }
+                }
+            }
+            const int b_tail = (nv4 << 2) + int(tid);
+            if (b_tail < nv_eff) {
+                const uint k = order_key_safe(sc_row[b_tail]);
+                if (tbin == 0u || (k >= 0xBD800000u && qsa_dp_bucket11(k) >= tbin)) {
+                    const uint id = uint(b_tail);
+                    atomic_fetch_or_explicit(&s_bits[id >> 5u], 1u << (id & 31u), memory_order_relaxed);
+                }
+            }
+        } else {
+            for (int b = int(tid); b < nv_eff; b += THREADS) {
+                const uint k = order_key_safe(sc_row[b]);
+                if (tbin == 0u || (k >= 0xBD800000u && qsa_dp_bucket11(k) >= tbin)) {
+                    const uint id = uint(b);
+                    atomic_fetch_or_explicit(&s_bits[id >> 5u], 1u << (id & 31u), memory_order_relaxed);
+                }
+            }
+        }
+    } else if (tbin != 0u && bkt_cnt <= 2048) {
+        if (aligned4) {
+            device const float4* sc4 = reinterpret_cast<device const float4*>(sc_row);
+            int i = int(tid);
+            for (; i + THREADS < nv4; i += 2 * THREADS) {
+                const float4 v0 = sc4[i], v1 = sc4[i + THREADS];
+                const int b0 = i << 2, b1 = (i + THREADS) << 2;
+                const uint ks0[4] = {order_key_safe(v0.x), order_key_safe(v0.y), order_key_safe(v0.z), order_key_safe(v0.w)};
+                const uint ks1[4] = {order_key_safe(v1.x), order_key_safe(v1.y), order_key_safe(v1.z), order_key_safe(v1.w)};
+#pragma clang loop unroll(full)
+                for (int l4 = 0; l4 < 4; ++l4) {
+                    const uint k = ks0[l4];
+                    if (k >= 0xBD800000u) {
+                        const uint bin = qsa_dp_bucket11(k);
+                        if (bin > tbin) {
+                            const uint id = uint(b0 + l4);
+                            atomic_fetch_or_explicit(&s_bits[id >> 5u], 1u << (id & 31u), memory_order_relaxed);
+                        } else if (bin == tbin) {
+                            const int idx = atomic_fetch_add_explicit(&s_cand_cnt, 1, memory_order_relaxed);
+                            s_cand_key_raw[idx] = (tbin == 2047u) ? k : (k - 0xBD800000u);
+                            s_cand_id[idx] = b0 + l4;
+                        }
+                    }
+                }
+#pragma clang loop unroll(full)
+                for (int l4 = 0; l4 < 4; ++l4) {
+                    const uint k = ks1[l4];
+                    if (k >= 0xBD800000u) {
+                        const uint bin = qsa_dp_bucket11(k);
+                        if (bin > tbin) {
+                            const uint id = uint(b1 + l4);
+                            atomic_fetch_or_explicit(&s_bits[id >> 5u], 1u << (id & 31u), memory_order_relaxed);
+                        } else if (bin == tbin) {
+                            const int idx = atomic_fetch_add_explicit(&s_cand_cnt, 1, memory_order_relaxed);
+                            s_cand_key_raw[idx] = (tbin == 2047u) ? k : (k - 0xBD800000u);
+                            s_cand_id[idx] = b1 + l4;
+                        }
+                    }
+                }
+            }
+            for (; i < nv4; i += THREADS) {
+                const float4 v = sc4[i];
+                const int b0 = i << 2;
+                const uint ks[4] = {order_key_safe(v.x), order_key_safe(v.y), order_key_safe(v.z), order_key_safe(v.w)};
+#pragma clang loop unroll(full)
+                for (int l4 = 0; l4 < 4; ++l4) {
+                    const uint k = ks[l4];
+                    if (k >= 0xBD800000u) {
+                        const uint bin = qsa_dp_bucket11(k);
+                        if (bin > tbin) {
+                            const uint id = uint(b0 + l4);
+                            atomic_fetch_or_explicit(&s_bits[id >> 5u], 1u << (id & 31u), memory_order_relaxed);
+                        } else if (bin == tbin) {
+                            const int idx = atomic_fetch_add_explicit(&s_cand_cnt, 1, memory_order_relaxed);
+                            s_cand_key_raw[idx] = (tbin == 2047u) ? k : (k - 0xBD800000u);
+                            s_cand_id[idx] = b0 + l4;
+                        }
+                    }
+                }
+            }
+            const int b_tail = (nv4 << 2) + int(tid);
+            if (b_tail < nv_eff) {
+                const uint k = order_key_safe(sc_row[b_tail]);
+                if (k >= 0xBD800000u) {
+                    const uint bin = qsa_dp_bucket11(k);
+                    if (bin > tbin) {
+                        const uint id = uint(b_tail);
+                        atomic_fetch_or_explicit(&s_bits[id >> 5u], 1u << (id & 31u), memory_order_relaxed);
+                    } else if (bin == tbin) {
+                        const int idx = atomic_fetch_add_explicit(&s_cand_cnt, 1, memory_order_relaxed);
+                        s_cand_key_raw[idx] = (tbin == 2047u) ? k : (k - 0xBD800000u);
+                        s_cand_id[idx] = b_tail;
+                    }
+                }
+            }
+        } else {
+            for (int b = int(tid); b < nv_eff; b += THREADS) {
+                const uint k = order_key_safe(sc_row[b]);
+                if (k >= 0xBD800000u) {
+                    const uint bin = qsa_dp_bucket11(k);
+                    if (bin > tbin) {
+                        const uint id = uint(b);
+                        atomic_fetch_or_explicit(&s_bits[id >> 5u], 1u << (id & 31u), memory_order_relaxed);
+                    } else if (bin == tbin) {
+                        const int idx = atomic_fetch_add_explicit(&s_cand_cnt, 1, memory_order_relaxed);
+                        s_cand_key_raw[idx] = (tbin == 2047u) ? k : (k - 0xBD800000u);
+                        s_cand_id[idx] = b;
+                    }
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const int n_cand = atomic_load_explicit(&s_cand_cnt, memory_order_relaxed);
+        const int start_shift = (tbin == 2047u) ? 24 : 8;
+        uint prefix = (tbin == 2047u) ? 0u : ((tbin - 1u) << 16u);
+        int above_c = 0;
+        for (int shift = start_shift; shift >= 0; shift -= 8) {
+            if (tid < 256u) atomic_store_explicit(&s_hist[tid], 0u, memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const uint hi_mask = (shift == start_shift) ? 0u : (0xffffffffu << uint(shift + 8));
+            const uint p_hi = prefix & hi_mask;
+            for (int i = int(tid); i < n_cand; i += THREADS) {
+                const uint rel = s_cand_key_raw[i];
+                if ((rel & hi_mask) == p_hi) {
+                    atomic_fetch_add_explicit(&s_hist[(rel >> uint(shift)) & 255u], 1u, memory_order_relaxed);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            int h_val = 0, w_inc = 0;
+            if (warp < 8u) {
+                const uint rev = 255u - tid;
+                h_val = int(atomic_load_explicit(&s_hist[rev], memory_order_relaxed));
+                w_inc = simd_prefix_inclusive_sum(h_val);
+                if (lane == 31u) s_wt[warp] = w_inc;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (warp < 8u) {
+                int w_off = 0;
+                for (uint w = 0u; w < warp; ++w) w_off += s_wt[w];
+                const int cum_inc = above_c + w_off + w_inc;
+                const int cum_exc = cum_inc - h_val;
+                if (cum_exc < eq_need_total && (cum_inc >= eq_need_total || tid == 255u)) {
+                    s_digit = 255 - int(tid);
+                    s_above = cum_exc;
+                    s_exact = (cum_inc == eq_need_total) ? 1 : 0;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            prefix |= uint(s_digit) << uint(shift);
+            above_c = s_above;
+            exact_cut = (s_exact != 0);
+            if (exact_cut) break;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        const uint thr = prefix;
+        eq_budget = exact_cut ? 0 : (eq_need_total - above_c);
+        for (int i = int(tid); i < n_cand; i += THREADS) {
+            const uint rel = s_cand_key_raw[i];
+            if (exact_cut ? (rel >= thr) : (rel > thr)) {
+                const uint id = uint(s_cand_id[i]);
+                atomic_fetch_or_explicit(&s_bits[id >> 5u], 1u << (id & 31u), memory_order_relaxed);
+                s_cand_id[i] = -1;
+            } else if (exact_cut || rel != thr) {
+                s_cand_id[i] = -1;
+            }
+        }
+        if (!exact_cut && eq_budget > 0) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int w = int(tid); w < n_words; w += THREADS) {
+                atomic_store_explicit(&s_eq_bits[w], 0u, memory_order_relaxed);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int i = int(tid); i < n_cand; i += THREADS) {
+                const int id = s_cand_id[i];
+                if (id >= 0) {
+                    atomic_fetch_or_explicit(&s_eq_bits[uint(id) >> 5u], 1u << (uint(id) & 31u), memory_order_relaxed);
+                }
+            }
+        }
+    } else {
+        // Exact fallback for tbin == 0 or bkt_cnt > 2048 (matches dp_select bitset fallback byte-for-byte).
+        bool skip_radix = false;
+        uint thr = 0u;
+        if (tbin == 0u) {
+            uint sub_mask = 0u;
+            if (aligned4) {
+                device const float4* sc4 = reinterpret_cast<device const float4*>(sc_row);
+                for (int i = int(tid); i < nv4; i += THREADS) {
+                    const float4 v = sc4[i];
+                    const uint ks[4] = {order_key_safe(v.x), order_key_safe(v.y), order_key_safe(v.z), order_key_safe(v.w)};
+#pragma clang loop unroll(full)
+                    for (int l4 = 0; l4 < 4; ++l4) {
+                        const uint k = ks[l4];
+                        if (k < 0xBD800000u) sub_mask |= (k == 0u) ? 1u : ((k == 0x007FFFFFu) ? 2u : 4u);
+                    }
+                }
+                const int b_tail = (nv4 << 2) + int(tid);
+                if (b_tail < nv_eff) {
+                    const uint k = order_key_safe(sc_row[b_tail]);
+                    if (k < 0xBD800000u) sub_mask |= (k == 0u) ? 1u : ((k == 0x007FFFFFu) ? 2u : 4u);
+                }
+            } else {
+                for (int b = int(tid); b < nv_eff; b += THREADS) {
+                    const uint k = order_key_safe(sc_row[b]);
+                    if (k < 0xBD800000u) sub_mask |= (k == 0u) ? 1u : ((k == 0x007FFFFFu) ? 2u : 4u);
+                }
+            }
+            if (sub_mask != 0u) atomic_fetch_or_explicit(&s_has_sub, sub_mask, memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const uint all_sub = atomic_load_explicit(&s_has_sub, memory_order_relaxed);
+            if ((all_sub & 4u) == 0u && popcount(all_sub) == 1u) {
+                skip_radix = true;
+                thr = (all_sub == 2u) ? 0x007FFFFFu : 0u;
+                exact_cut = false;
+                eq_budget = eq_need_total;
+            }
+        }
+        if (!skip_radix) {
+            threadgroup atomic_uint* h8_fb = reinterpret_cast<threadgroup atomic_uint*>(s_cand_key_raw);
+            const uint hbank = warp & 7u;
+            uint prefix = 0u;
+            int above_fb = 0;
+            for (int shift = 24; shift >= 0; shift -= 8) {
+#pragma clang loop unroll(full)
+                for (uint j = 0u; j < PER_TH; ++j) {
+                    atomic_store_explicit(&h8_fb[tid + j * uint(THREADS)], 0u, memory_order_relaxed);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                const uint hi_mask = (shift == 24) ? 0u : (0xffffffffu << uint(shift + 8));
+                if (aligned4) {
+                    device const float4* sc4 = reinterpret_cast<device const float4*>(sc_row);
+                    for (int i = int(tid); i < nv4; i += THREADS) {
+                        const float4 v = sc4[i];
+                        const uint k0 = order_key_safe(v.x), k1 = order_key_safe(v.y);
+                        const uint k2 = order_key_safe(v.z), k3 = order_key_safe(v.w);
+                        if (shift == 24) {
+                            atomic_fetch_add_explicit(&h8_fb[hbank * 256u + (k0 >> 24u)], 1u, memory_order_relaxed);
+                            atomic_fetch_add_explicit(&h8_fb[hbank * 256u + (k1 >> 24u)], 1u, memory_order_relaxed);
+                            atomic_fetch_add_explicit(&h8_fb[hbank * 256u + (k2 >> 24u)], 1u, memory_order_relaxed);
+                            atomic_fetch_add_explicit(&h8_fb[hbank * 256u + (k3 >> 24u)], 1u, memory_order_relaxed);
+                        } else {
+                            if ((k0 & hi_mask) == prefix) atomic_fetch_add_explicit(&h8_fb[hbank * 256u + ((k0 >> uint(shift)) & 255u)], 1u, memory_order_relaxed);
+                            if ((k1 & hi_mask) == prefix) atomic_fetch_add_explicit(&h8_fb[hbank * 256u + ((k1 >> uint(shift)) & 255u)], 1u, memory_order_relaxed);
+                            if ((k2 & hi_mask) == prefix) atomic_fetch_add_explicit(&h8_fb[hbank * 256u + ((k2 >> uint(shift)) & 255u)], 1u, memory_order_relaxed);
+                            if ((k3 & hi_mask) == prefix) atomic_fetch_add_explicit(&h8_fb[hbank * 256u + ((k3 >> uint(shift)) & 255u)], 1u, memory_order_relaxed);
+                        }
+                    }
+                    const int b_tail = (nv4 << 2) + int(tid);
+                    if (b_tail < nv_eff) {
+                        const uint k = order_key_safe(sc_row[b_tail]);
+                        if (shift == 24 || (k & hi_mask) == prefix) {
+                            atomic_fetch_add_explicit(&h8_fb[hbank * 256u + ((k >> uint(shift)) & 255u)], 1u, memory_order_relaxed);
+                        }
+                    }
+                } else {
+                    for (int b = int(tid); b < nv_eff; b += THREADS) {
+                        const uint k = order_key_safe(sc_row[b]);
+                        if (shift == 24 || (k & hi_mask) == prefix) {
+                            atomic_fetch_add_explicit(&h8_fb[hbank * 256u + ((k >> uint(shift)) & 255u)], 1u, memory_order_relaxed);
+                        }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                int h_val = 0, w_inc = 0;
+                if (warp < 8u) {
+                    const uint rev = 255u - tid;
+                    uint h_sum = 0u;
+#pragma clang loop unroll(full)
+                    for (uint hb = 0u; hb < 8u; ++hb) {
+                        h_sum += atomic_load_explicit(&h8_fb[hb * 256u + rev], memory_order_relaxed);
+                    }
+                    h_val = int(h_sum);
+                    w_inc = simd_prefix_inclusive_sum(h_val);
+                    if (lane == 31u) s_wt[warp] = w_inc;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (warp < 8u) {
+                    int w_off = 0;
+                    for (uint w = 0u; w < warp; ++w) w_off += s_wt[w];
+                    const int cum_inc = above_fb + w_off + w_inc;
+                    const int cum_exc = cum_inc - h_val;
+                    if (cum_exc < top_blocks && (cum_inc >= top_blocks || tid == 255u)) {
+                        s_digit = 255 - int(tid);
+                        s_above = cum_exc;
+                        s_exact = (cum_inc == top_blocks) ? 1 : 0;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                prefix |= uint(s_digit) << uint(shift);
+                above_fb = s_above;
+                exact_cut = (s_exact != 0);
+                if (exact_cut) break;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            thr = prefix;
+            eq_budget = exact_cut ? 0 : (top_blocks - above_fb);
+        }
+        if (!exact_cut && eq_budget > 0) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int w = int(tid); w < n_words; w += THREADS) {
+                atomic_store_explicit(&s_eq_bits[w], 0u, memory_order_relaxed);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        const bool need_eq = (!exact_cut && eq_budget > 0);
+        if (aligned4) {
+            device const float4* sc4 = reinterpret_cast<device const float4*>(sc_row);
+            for (int i = int(tid); i < nv4; i += THREADS) {
+                const float4 v = sc4[i];
+                const int b0 = i << 2;
+                const uint ks[4] = {order_key_safe(v.x), order_key_safe(v.y), order_key_safe(v.z), order_key_safe(v.w)};
+#pragma clang loop unroll(full)
+                for (int l4 = 0; l4 < 4; ++l4) {
+                    const uint k = ks[l4];
+                    const uint id = uint(b0 + l4);
+                    if (exact_cut ? (k >= thr) : (k > thr)) {
+                        atomic_fetch_or_explicit(&s_bits[id >> 5u], 1u << (id & 31u), memory_order_relaxed);
+                    } else if (need_eq && k == thr) {
+                        atomic_fetch_or_explicit(&s_eq_bits[id >> 5u], 1u << (id & 31u), memory_order_relaxed);
+                    }
+                }
+            }
+            const int b_tail = (nv4 << 2) + int(tid);
+            if (b_tail < nv_eff) {
+                const uint k = order_key_safe(sc_row[b_tail]);
+                const uint id = uint(b_tail);
+                if (exact_cut ? (k >= thr) : (k > thr)) {
+                    atomic_fetch_or_explicit(&s_bits[id >> 5u], 1u << (id & 31u), memory_order_relaxed);
+                } else if (need_eq && k == thr) {
+                    atomic_fetch_or_explicit(&s_eq_bits[id >> 5u], 1u << (id & 31u), memory_order_relaxed);
+                }
+            }
+        } else {
+            for (int b = int(tid); b < nv_eff; b += THREADS) {
+                const uint k = order_key_safe(sc_row[b]);
+                const uint id = uint(b);
+                if (exact_cut ? (k >= thr) : (k > thr)) {
+                    atomic_fetch_or_explicit(&s_bits[id >> 5u], 1u << (id & 31u), memory_order_relaxed);
+                } else if (need_eq && k == thr) {
+                    atomic_fetch_or_explicit(&s_eq_bits[id >> 5u], 1u << (id & 31u), memory_order_relaxed);
+                }
+            }
+        }
+    }
+
+    // ---- Zero-sort 2-word/thread tie-break + int4 coalesced ascending emit ----
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int w0 = int(tid) * int(PER_TH);
+    uint w_bits[PER_TH];
+#pragma clang loop unroll(full)
+    for (uint j = 0u; j < PER_TH; ++j) {
+        w_bits[j] = (w0 + int(j) < n_words) ? atomic_load_explicit(&s_bits[w0 + int(j)], memory_order_relaxed) : 0u;
+    }
+    if (!exact_cut && eq_budget > 0) {
+        uint w_eq[PER_TH];
+        int ec_sum = 0;
+#pragma clang loop unroll(full)
+        for (uint j = 0u; j < PER_TH; ++j) {
+            const uint ew = (w0 + int(j) < n_words) ? atomic_load_explicit(&s_eq_bits[w0 + int(j)], memory_order_relaxed) : 0u;
+            w_eq[j] = ew;
+            ec_sum += int(popcount(ew));
+        }
+        const int ewp = simd_prefix_exclusive_sum(ec_sum);
+        if (lane == 31u) s_wt[warp] = ewp + ec_sum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (warp == 0u) {
+            const int wt = (int(lane) < WARPS) ? s_wt[lane] : 0;
+            const int wpp = simd_prefix_exclusive_sum(wt);
+            if (int(lane) < WARPS) s_wt[lane] = wpp;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        int eq_rem_base = eq_budget - (s_wt[warp] + ewp);
+#pragma clang loop unroll(full)
+        for (uint j = 0u; j < PER_TH; ++j) {
+            const int ecj = int(popcount(w_eq[j]));
+            const int take = clamp(eq_rem_base, 0, ecj);
+            if (take == ecj) {
+                w_bits[j] |= w_eq[j];
+            } else if (take > 0) {
+                uint keep = 0u;
+                uint tmp = w_eq[j];
+                for (int t = 0; t < take; ++t) {
+                    const uint lsb = tmp & (~tmp + 1u);
+                    keep |= lsb;
+                    tmp ^= lsb;
+                }
+                w_bits[j] |= keep;
+            }
+            eq_rem_base -= ecj;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    int bc_sum = 0;
+#pragma clang loop unroll(full)
+    for (uint j = 0u; j < PER_TH; ++j) bc_sum += int(popcount(w_bits[j]));
+    const int bwp = simd_prefix_exclusive_sum(bc_sum);
+    if (lane == 31u) s_wt[warp] = bwp + bc_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (warp == 0u) {
+        const int wt = (int(lane) < WARPS) ? s_wt[lane] : 0;
+        const int wpp = simd_prefix_exclusive_sum(wt);
+        if (int(lane) < WARPS) s_wt[lane] = wpp;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    int slot = s_wt[warp] + bwp;
+
+    const int total_full = top_blocks * idx_block;
+    const int out_cnt = max(0, min(total_full + n_tail, sel_cap));
+    const int full_emit = min(total_full, out_cnt);
+    const bool out_aligned4 = (idx_block == 4) && ((ulong(out) & 15ul) == 0ul);
+#pragma clang loop unroll(full)
+    for (uint j = 0u; j < PER_TH; ++j) {
+        uint w = w_bits[j];
+        const int blk_base = (w0 + int(j)) * 32;
+        while (w != 0u) {
+            const uint bit = ctz(w);
+            w &= (w - 1u);
+            const int base_idx = slot * idx_block;
+            if (base_idx >= full_emit) break;
+            const int b = blk_base + int(bit);
+            if (out_aligned4 && base_idx + 4 <= full_emit) {
+                const int b4 = b * 4;
+                *reinterpret_cast<device int4*>(out + base_idx) = int4(b4, b4 + 1, b4 + 2, b4 + 3);
+            } else {
+                const int tok_base = b * idx_block;
+                for (int c = 0; c < idx_block && base_idx + c < full_emit; ++c) {
+                    out[base_idx + c] = tok_base + c;
+                }
+            }
+            ++slot;
+        }
+    }
+    for (int t = int(tid); full_emit + t < out_cnt; t += THREADS) {
+        out[full_emit + t] = nv * idx_block + t;
+    }
+    if (tid == 0u) sel_count[qi] = out_cnt;
+}
+
 // ---- Opt-in 2-Stage 8-Bank Zero-Bitset Parallel U16 Top-K (STRATA_METAL_QSA_DECODE_U16=1, stride > 16384) ----
 
 inline uint qsa_pack_clamp_u16x2(uint raw) {

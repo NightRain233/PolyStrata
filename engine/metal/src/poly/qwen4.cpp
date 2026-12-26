@@ -639,6 +639,12 @@ const QsaTopkDpCaps& qsa_topk_dp_caps() noexcept {
     return caps;
 }
 
+bool qsa_topk_bs1024_ready() noexcept {
+    // Only called after q4_metal_qsa_topk_bs1024_enabled() returns true (0 startup PSO cost when OFF).
+    static const bool ok = qwen4_pipe_max_threads("q4_qsa_topk_large_bitset_1024") >= 1024u;
+    return ok;
+}
+
 struct QsaScoreSimtRCaps {
     bool r2_ready = false;
 };
@@ -2230,10 +2236,66 @@ bool q4_qsa_topk_decode_par_try(const float* score, int score_stride, int32_t* s
     return true;
 }
 
+bool q4_metal_qsa_topk_bs1024_enabled() noexcept;
+
+bool q4_qsa_topk_bs1024_try(const float* score, int score_stride, int32_t* sel_ids, int sel_cap,
+                            int32_t* sel_count, int top_blocks, int idx_block, int64_t pos, int rows,
+                            void* stream, const long long* at, bool per_row_at) {
+    if (!q4_metal_qsa_topk_bs1024_enabled()) return false;
+    if (rows < 1 || score_stride <= 4096 || score_stride > 65536 ||
+        top_blocks < 1 || top_blocks > 1024 || idx_block <= 0) {
+        return false;
+    }
+    if (per_row_at && !at) return false;
+    const int64_t min_cap = int64_t(top_blocks) * int64_t(idx_block) + int64_t(idx_block - 1);
+    if (int64_t(sel_cap) < min_cap) return false;
+    // Preserve register-cached 1-dispatch dp_fast_{8,16} for rows<=16 && stride<=16384 when DECODE_PAR is on.
+    if (rows <= 16 && score_stride <= 16384 && q4_metal_qsa_topk_decode_par_enabled() &&
+        qsa_topk_dp_caps().ready) {
+        return false;
+    }
+    if (!qsa_topk_bs1024_ready()) return false;
+
+    const size_t score_b = 4ULL * size_t(rows) * size_t(score_stride);
+    const size_t sel_b = 4ULL * size_t(rows) * size_t(sel_cap);
+    const size_t cnt_b = 4ULL * size_t(rows);
+    const size_t at_b = at ? (per_row_at ? (16ULL * size_t(rows)) : 8ULL) : 0ULL;
+    const int aligned4 = (((uintptr_t(score) & 15u) == 0u) && ((score_stride & 3) == 0)) ? 1 : 0;
+
+    Q4Args a;
+    a.p[0] = score;
+    a.p[1] = sel_ids;
+    a.p[2] = sel_count;
+    a.p[3] = at;
+    a.pos = pos;
+    a.n[0] = score_stride;
+    a.n[1] = sel_cap;
+    a.n[2] = top_blocks;
+    a.n[3] = idx_block;
+    a.n[4] = per_row_at ? 1 : 0;
+    a.n[5] = aligned4;
+
+    const gpu::metal::Access modes[4] = {
+        gpu::metal::Access::R, gpu::metal::Access::W,
+        gpu::metal::Access::W, gpu::metal::Access::R
+    };
+    const size_t sizes[4] = {score_b, sel_b, cnt_b, at_b};
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::Attention, score_b + sel_b + cnt_b, 0ULL);
+    }
+    run("q4_qsa_topk_large_bitset_1024", a, stream, {uint32_t(rows), 1u, 1u}, 1024u,
+        {a.p, at ? 4u : 3u, true, nullptr, modes, sizes});
+    return true;
+}
+
 void q4_qsa_topk_seqs_metal(const float* score, int score_stride, int32_t* sel_ids, int sel_cap, int32_t* sel_count,
                             int top_blocks, int idx_block, const long long* at, int rows, void* stream) {
     if (rows <= 0) return;
     if (!score || !sel_ids || !sel_count || !at) throw std::invalid_argument("q4_qsa_topk_seqs_metal: null arg");
+    if (q4_qsa_topk_bs1024_try(score, score_stride, sel_ids, sel_cap, sel_count,
+                               top_blocks, idx_block, 0, rows, stream, at, /*per_row_at=*/true)) {
+        return;
+    }
     if (q4_qsa_topk_decode_par_try(score, score_stride, sel_ids, sel_cap, sel_count,
                                    top_blocks, idx_block, 0, rows, stream, at, /*per_row_at=*/true)) {
         return;
@@ -2298,6 +2360,10 @@ bool q4_qsa_score_pool_is_single_dispatch(int rows, int max_blocks, bool has_pfx
 void q4_qsa_topk(const float* score, int score_stride, int32_t* sel_ids, int sel_cap, int32_t* sel_count,
                  int top_blocks, int idx_block, int64_t pos, int rows, void* stream, const long long* at) {
     if (rows <= 0) return;
+    if (q4_qsa_topk_bs1024_try(score, score_stride, sel_ids, sel_cap, sel_count,
+                               top_blocks, idx_block, pos, rows, stream, at, /*per_row_at=*/false)) {
+        return;
+    }
     if (q4_qsa_topk_decode_par_try(score, score_stride, sel_ids, sel_cap, sel_count,
                                    top_blocks, idx_block, pos, rows, stream, at, /*per_row_at=*/false)) {
         return;
@@ -4315,6 +4381,7 @@ std::atomic<int> g_gr_v2_override{-1};
 std::atomic<int> g_qsa_topk_small_override{-1};
 std::atomic<int> g_qsa_merge_gate_q8_override{-1};
 std::atomic<int> g_qsa_topk_decode_par_override{-1};
+std::atomic<int> g_qsa_topk_bs1024_override{-1};
 std::atomic<int> g_qsa_decode_u16_override{-1};
 std::atomic<int> g_qsa_score_simt_r_override{-1};
 }  // namespace
@@ -4328,6 +4395,9 @@ void set_qsa_merge_gate_q8_for_test(int mode) noexcept {
 }
 void set_qsa_topk_decode_par_for_test(int mode) noexcept {
     g_qsa_topk_decode_par_override.store(mode, std::memory_order_release);
+}
+void set_qsa_topk_bs1024_for_test(int mode) noexcept {
+    g_qsa_topk_bs1024_override.store(mode, std::memory_order_release);
 }
 void set_qsa_decode_u16_for_test(int mode) noexcept {
     g_qsa_decode_u16_override.store(mode, std::memory_order_release);
@@ -4370,6 +4440,14 @@ bool q4_metal_qsa_topk_decode_par_enabled() noexcept {
     static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_TOPK_DECODE_PAR");
     if (env >= 0) return env != 0;
     return metal_detail::metal_tier_defaults_now().qsa_topk_decode_par;
+}
+
+bool q4_metal_qsa_topk_bs1024_enabled() noexcept {
+    if (!gpu::metal::optimize() || !metal_detail::hw_topo().is_apple10) return false;
+    const int ov = g_qsa_topk_bs1024_override.load(std::memory_order_acquire);
+    if (__builtin_expect(ov >= 0, 0)) return ov != 0;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_TOPK_BS1024");
+    return env > 0;
 }
 
 void q4_metal_qsa_topk_dp_prewarm(void* stream) {
