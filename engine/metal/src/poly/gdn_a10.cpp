@@ -42,7 +42,6 @@ std::atomic<int> g_override_gdn_a10{-1};
 std::atomic<int> g_override_gdn_a10_seqs{-1};
 std::atomic<int> g_override_gdn_commit_v2{-1};
 std::atomic<int> g_override_gdn_a10_pad_head_done{-1};
-std::atomic<int> g_override_gdn_a10_tree16_compact{-1};
 std::atomic<int> g_override_gdn_a10_tree_adjoint{-1};
 std::atomic<int> g_override_gdn_a10_seqs_adjoint{-1};
 std::atomic<int> g_override_gdn_state_bf16{-1};
@@ -461,54 +460,6 @@ bool gdn_a10_tree16_ready(bool state_bf16 = false) noexcept {
     return ok;
 }
 
-bool gdn_a10_tree16_compact_ready(int mode, bool state_bf16 = false) noexcept {
-    auto compile_one = [](const char* kname, bool bf16) -> bool {
-        try {
-            std::string err;
-            const char* lib = bf16 ? kLibNameBf16 : kLibName;
-            const auto& src = bf16 ? metal_detail::gdn_a10_bf16_source() : metal_detail::gdn_a10_source();
-            auto* p = strata::poly::metal_detail::pipeline(lib, src.c_str(), kname, err);
-            return p != nullptr && gpu::metal::max_threads(p) >= 128u;
-        } catch (...) {
-            return false;
-        }
-    };
-    if (state_bf16) {
-        switch (mode) {
-        case 1: {
-            static const bool ok1b = compile_one("poly_a10_gdn_state_out_h_ro_tree16_p16_b2_bf16", true);
-            return ok1b;
-        }
-        case 2: {
-            static const bool ok2b = compile_one("poly_a10_gdn_state_out_h_ro_tree16_p32_b2_bf16", true);
-            return ok2b;
-        }
-        case 3: {
-            static const bool ok3b = compile_one("poly_a10_gdn_state_out_h_ro_tree16_p16_b4_bf16", true);
-            return ok3b;
-        }
-        default:
-            return false;
-        }
-    }
-    switch (mode) {
-    case 1: {
-        static const bool ok1 = compile_one("poly_a10_gdn_state_out_h_ro_tree16_p16_b2", false);
-        return ok1;
-    }
-    case 2: {
-        static const bool ok2 = compile_one("poly_a10_gdn_state_out_h_ro_tree16_p32_b2", false);
-        return ok2;
-    }
-    case 3: {
-        static const bool ok3 = compile_one("poly_a10_gdn_state_out_h_ro_tree16_p16_b4", false);
-        return ok3;
-    }
-    default:
-        return false;
-    }
-}
-
 bool gdn_a10_seqs_tree_ready(bool state_bf16 = false) noexcept {
     auto compile = [](bool bf16) -> bool {
         try {
@@ -630,15 +581,6 @@ int parse_gdn_a10_mode_str(const char* raw) noexcept {
     if (sv == "2") return 2;
     if (sv == "16") return 16;
     if (sv == "1" || sv == "on" || sv == "true" || sv == "yes") return 1;
-    return 0;
-}
-
-int parse_gdn_a10_tree16_compact_str(const char* raw) noexcept {
-    if (!raw || !*raw) return 0;
-    const std::string_view sv(raw);
-    if (sv == "1") return 1;
-    if (sv == "2") return 2;
-    if (sv == "3") return 3;
     return 0;
 }
 
@@ -1312,88 +1254,6 @@ bool gdn_a10_state_out_h_ro_tree16_raw(const float* qkv_gate, const float* qkv,
     return true;
 }
 
-bool gdn_a10_state_out_h_ro_tree16_compact_raw(int compact_mode, const float* qkv_gate, const float* qkv,
-                                               const float* alpha, const float* beta, const float* state,
-                                               const float* o_norm, float* gated_io, void* out_xh, uint32_t* head_done,
-                                               const PolyTreeSpec16* d_tree,
-                                               int s_dim, int v_heads, int k_heads, int rows, float eps, void* stream,
-                                               uint32_t head_done_stride, bool state_bf16) {
-    if (compact_mode < 1 || compact_mode > 3) return false;
-    if (head_done_stride < 1u || head_done_stride > 64u) return false;
-    if (!gdn_a10_shape_fits(s_dim, v_heads, k_heads, rows) || rows > 16) return false;
-    if (!qkv_gate || !qkv || !alpha || !beta || !state || !o_norm || !gated_io || !out_xh || !head_done || !d_tree) {
-        return false;
-    }
-    if (state_bf16 && !gdn_a10_tree16_compact_ready(compact_mode, true)) return false;
-
-    int kP = 16;
-    const char* kname = state_bf16 ? "poly_a10_gdn_state_out_h_ro_tree16_p16_b2_bf16"
-                                   : "poly_a10_gdn_state_out_h_ro_tree16_p16_b2";
-    if (compact_mode == 2) {
-        kP = 32;
-        kname = state_bf16 ? "poly_a10_gdn_state_out_h_ro_tree16_p32_b2_bf16"
-                           : "poly_a10_gdn_state_out_h_ro_tree16_p32_b2";
-    } else if (compact_mode == 3) {
-        kP = 16;
-        kname = state_bf16 ? "poly_a10_gdn_state_out_h_ro_tree16_p16_b4_bf16"
-                           : "poly_a10_gdn_state_out_h_ro_tree16_p16_b4";
-    }
-
-    const int conv_heads = 2 * k_heads + v_heads;
-    const int conv_dim = conv_heads * s_dim;
-    const int d_inner = v_heads * s_dim;
-
-    GdnA10Args a{};
-    a.qkv_gate = qkv_gate;
-    a.ro_qkv = const_cast<float*>(qkv);
-    a.ro_alpha = const_cast<float*>(alpha);
-    a.ro_beta = const_cast<float*>(beta);
-    a.state = const_cast<float*>(state);
-    a.o_norm = o_norm;
-    a.gated_io = gated_io;
-    a.out_xh = out_xh;
-    a.head_done = head_done;
-    a.d_tree = d_tree;
-    a.v_heads = v_heads;
-    a.k_heads = k_heads;
-    a.rows = rows;
-    a.conv_dim = conv_dim;
-    a.eps = eps;
-    a.head_done_stride = head_done_stride;
-
-    const size_t qg_b = 4ULL * size_t(rows) * size_t(conv_dim + d_inner);
-    const size_t qkv_b = 4ULL * size_t(rows) * size_t(conv_dim);
-    const size_t ab_b = 4ULL * size_t(rows) * size_t(v_heads);
-    const size_t st_b = (state_bf16 ? 2ULL : 4ULL) * size_t(v_heads) * size_t(s_dim) * size_t(s_dim);
-    const size_t on_b = 4ULL * size_t(s_dim);
-    const size_t gated_b = 4ULL * size_t(rows) * size_t(d_inner);
-    const size_t xh_b = 2ULL * size_t(rows) * size_t(d_inner);
-    const size_t hd_b = 4ULL * size_t(v_heads) * size_t(head_done_stride);
-    const size_t tree_b = sizeof(PolyTreeSpec16);
-
-    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
-        const uint64_t bytes = st_b + qkv_b + 2ULL * ab_b + qg_b + on_b + 2ULL * gated_b + xh_b + tree_b;
-        const uint64_t flops = 6ULL * uint64_t(rows) * uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim) +
-                               6ULL * uint64_t(rows) * uint64_t(d_inner);
-        strata::poly::metal_prof_hint(gpu::metal::ProfCat::GdnScan, bytes, flops);
-    }
-
-    const void* ptrs[10] = {qkv_gate, qkv, alpha, beta, state, o_norm, gated_io, out_xh, head_done, d_tree};
-    const gpu::metal::Access modes[10] = {
-        gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
-        gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::RW, gpu::metal::Access::W,
-        gpu::metal::Access::RW, gpu::metal::Access::R,
-    };
-    const size_t sizes[10] = {qg_b, qkv_b, ab_b, ab_b, st_b, on_b, gated_b, xh_b, hd_b, tree_b};
-
-    const char* lib = state_bf16 ? kLibNameBf16 : kLibName;
-    const auto& src = state_bf16 ? gdn_a10_bf16_source() : gdn_a10_source();
-    dispatch(lib, src, kname, a, stream,
-             {uint32_t(v_heads * kP), 1u, 1u}, 128u,
-             {ptrs, 10u, true, nullptr, modes, sizes});
-    return true;
-}
-
 bool gdn_a10_commit_all_layers_v2_dispatch(const void* dev_layers, uint64_t path_lo, uint64_t path_hi,
                                            int n_layers, int s_dim, int v_heads, int k_heads, int n_keep,
                                            bool use_path, const void* const* refs, const uint8_t* modes,
@@ -1838,19 +1698,6 @@ void metal_gdn_a10_set_pad_head_done_override_for_test(int v) noexcept {
     g_override_gdn_a10_pad_head_done.store(v, std::memory_order_relaxed);
 }
 
-int metal_gdn_a10_tree16_compact_mode() noexcept {
-    const int ov = g_override_gdn_a10_tree16_compact.load(std::memory_order_relaxed);
-    if (ov >= 0) return (ov >= 1 && ov <= 3) ? ov : 0;
-    static const int env_mode = [] {
-        return metal_detail::parse_gdn_a10_tree16_compact_str(std::getenv("STRATA_METAL_GDN_A10_TREE16_COMPACT"));
-    }();
-    return env_mode;
-}
-
-void metal_gdn_a10_set_tree16_compact_override(int v) noexcept {
-    g_override_gdn_a10_tree16_compact.store(v, std::memory_order_relaxed);
-}
-
 bool metal_gdn_a10_tree_adjoint_enabled() noexcept {
     if (!metal_detail::gdn_a10_tree_adjoint_flag_on()) return false;
     if (!metal_gdn_a10_enabled()) return false;
@@ -1955,11 +1802,6 @@ void warm_gdn_a10_pipelines() {
             (void) sc.ensure_padded(nullptr);
         } else {
             (void) sc.ensure(nullptr);
-        }
-        const int compact_mode = metal_gdn_a10_tree16_compact_mode();
-        if (compact_mode != 0) {
-            (void) gdn_a10_tree16_compact_ready(compact_mode, false);
-            if (warm_bf16) (void) gdn_a10_tree16_compact_ready(compact_mode, true);
         }
         if (metal_gdn_a10_tree_adjoint_enabled()) {
             (void) gdn_a10_adjoint_ready(false);
@@ -2123,15 +1965,6 @@ void* metal_gdn_a10_decode_ro_tree16(const float* qkv_gate, const float* beta_al
     metal_detail::q4_gdn_conv_l2_gates_ro_tree16_launch(qkv_gate, beta_alpha, conv_w, past,
                                                         ro_raw_qkv, ro_qkv, ro_alpha, ro_beta,
                                                         dt, a_vec, d_tree, s_dim, v_heads, k_heads, rows, eps, stream);
-    const int compact_mode = metal_gdn_a10_tree16_compact_mode();
-    if (compact_mode != 0 && gdn_a10_tree16_compact_ready(compact_mode, state_bf16)) {
-        if (metal_detail::gdn_a10_state_out_h_ro_tree16_compact_raw(
-                compact_mode, qkv_gate, ro_qkv, ro_alpha, ro_beta,
-                state, o_norm, gated_io, out_xh, head_done, d_tree,
-                s_dim, v_heads, k_heads, rows, eps, stream, hd_stride, state_bf16)) {
-            return out_xh;
-        }
-    }
     if (!metal_detail::gdn_a10_state_out_h_ro_tree16_raw(qkv_gate, ro_qkv, ro_alpha, ro_beta,
                                                          state, o_norm, gated_io, out_xh, head_done, d_tree,
                                                          s_dim, v_heads, k_heads, rows, eps, stream, hd_stride,

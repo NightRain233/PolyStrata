@@ -76,13 +76,6 @@ enum class PlanarPackFormat : uint8_t {
     Q6_K_N8 = 3,
 };
 
-/// Returns true iff STRATA_METAL_PLANAR_PACK=1 is set in the environment (default false, opt-in).
-bool metal_planar_pack_enabled() noexcept;
-
-/// Load-time mutual exclusion guard for STRATA_METAL_PLANAR_PACK=1.
-bool metal_planar_pack_allowed(bool metal_optimize, bool all_cached, bool has_dense_requant,
-                               bool warn = true) noexcept;
-
 /// Alignment (16B) and shape (n_in >= 256, n_in % 256 == 0, n_out >= 1) eligibility checks.
 bool metal_planar_q8_k8_eligible(const void* ptr, int64_t n_in, int64_t n_out) noexcept;
 bool metal_planar_q6_n8_eligible(const void* ptr, int64_t n_in, int64_t n_out) noexcept;

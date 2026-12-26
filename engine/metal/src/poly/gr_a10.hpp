@@ -45,12 +45,6 @@ inline bool metal_gr_a10_v5_enabled() noexcept { return gr_a10_v5_enabled(); }
 /// Test-only runtime override for STRATA_METAL_GR_A10_V5 (-1 = env default, 0 = off, 1 = on).
 void metal_gr_a10_set_v5_override(int v) noexcept;
 
-/// Preferred Split-K factor for gr_a10 v5 down kernel (STRATA_METAL_GR_A10_V5_SK in {4, 8}, default 8).
-int metal_gr_a10_v5_sk() noexcept;
-
-/// Test-only runtime override for STRATA_METAL_GR_A10_V5_SK (-1 = env default, 4 or 8 = forced SK).
-void metal_gr_a10_set_v5_sk_override(int v) noexcept;
-
 /// Opt-in gate (STRATA_METAL_GR_A10_PAD_ARRIVE, default 0): 128B cacheline-padded down_arrive
 /// stride (32 u32s/tile, 2 KiB total) in poly_a10_gr_down_v5 (0 extra bytes when OFF or non-Apple10).
 bool metal_gr_a10_pad_arrive_enabled() noexcept;

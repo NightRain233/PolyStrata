@@ -17,8 +17,8 @@
 //  10) BatchDraftCapTracker state machine
 //  11) commit_batch_after() Layer-36 early batch commit + df2_kv_ring_batch_f16 parity (partial accepts, wrap, abort)
 //  12) draft_batch_mini_tree() parity vs graph-OFF + BatchGraphKey isolation (mini_tree, tree_m, df2_attn_batch)
-//  13) Q6_K compact head (N=2048, non-multiple-of-8 draft_vocab=4099): Planar Q6_K + DF2_A10/Q8_V2 + orig_head_w
-//      fallback + TileQ6K_N8 (head_pad_rows=4104) parity for draft_batch() & draft_batch_mini_tree() vs solo draft()
+//  13) Q6_K compact head (N=2048, non-multiple-of-8 draft_vocab=4099): compact raw Q6_K + DF2_A10/Q8_V2 +
+//      dense_a10=0 fallback + TileQ6K_N8 (head_pad_rows=4104) parity for draft_batch() & draft_batch_mini_tree() vs solo draft()
 //  14) Opt-in step-verify GDN adjoint (STRATA_METAL_GDN_STEP_ADJOINT): env/override/eligibility policy checks,
 //      non-Apple10 fail-closed 0-alloc check, and live Metal GPU parity (linear & branching mini-tree, FP32 & BF16,
 //      including commit staging outputs and subsequent q4_gdn_commit_all_layers_seqs[_path] parity)
@@ -2670,8 +2670,8 @@ int test_df2_mini_tree_and_graph_key_isolation(const std::string& model_dir) {
 
 // ============================================================================
 // 13. Q6_K Compact Head (N=2048, draft_vocab=4099) Batch Parity:
-//     Case 1: STRATA_METAL_DENSE_A10=1 (head_planar_q6k=true) + DF2_A10=1 + DF2_Q8_V2=1
-//             (n_reqs=4, nd=4 + D=2 + dense_a10=0 orig_head_w fallback + mini-tree)
+//     Case 1: STRATA_METAL_DENSE_A10=1 (compact raw Q6_K head) + DF2_A10=1 + DF2_Q8_V2=1
+//             (n_reqs=4, nd=4 + D=2 + dense_a10=0 fallback + mini-tree)
 //     Case 2: STRATA_METAL_DF2_HEAD_TILE_Q6K_N8=1 (head_tile_q6k_n8=true, head_pad_rows=4104)
 //             (non-multiple-of-8 padding, df2_topk_part stride, draft_batch + mini-tree)
 // ============================================================================
@@ -2787,7 +2787,6 @@ int test_dflash2_batch_q6k_compact_head_a10() {
                                     bool enable_tile_q6k_n8, bool test_dense_fallback) -> int {
         int cbad = 0;
         ScopedEnv e_tile("STRATA_METAL_DF2_HEAD_TILE_Q6K_N8", enable_tile_q6k_n8 ? "1" : "0");
-        ScopedEnv e_plan("STRATA_METAL_DF2_PLANAR_HEAD", "1");
         ScopedEnv e_solo("STRATA_METAL_DF2_A10_SOLO_HEAD", "1");
         ScopedEnv e_kv16("STRATA_POLY_DF2_KV_FP16", "1");
         ScopedEnv e_ab("STRATA_METAL_DF2_ATTN_BATCH", "1");
@@ -2928,14 +2927,27 @@ int test_dflash2_batch_q6k_compact_head_a10() {
             }
         }
 
-        // Small-D check (n_reqs=1, nd=2 -> D=2 < 4) + dense_a10=0 fallback on planar-repacked head (orig_head_w!)
+        // Small-D check (n_reqs=1, nd=2 -> D=2 < 4) + dense_a10=0 fallback on compact raw Q6_K head
         {
             DFlash2Drafter::BatchSlotReq r1{1, 0, 0, pos[0], 311};
             std::vector<int32_t> t1_on(2, 0), t1_off(2, 0), rt_solo(size_t(nd_solo), 0);
             std::vector<float> p1_on(2, 0.0f), p1_off(2, 0.0f), rp_solo(size_t(nd_solo), 0.0f);
-            if (!b_on.draft_batch(nullptr, &r1, 1, t1_on.data(), p1_on.data(), 2, err, 2) ||
-                !b_off.draft_batch(nullptr, &r1, 1, t1_off.data(), p1_off.data(), 2, err, 2) ||
-                !refs[0].draft(nullptr, 0, pos[0], 311, rt_solo.data(), rp_solo.data(), err)) {
+            // When compact raw Q6_K head does not fit D=2 (requires rows >= 4), b_on/b_off intentionally fall
+            // back to native_mmvq (Q8_1 activations), whereas solo refs[0].draft() runs nd_solo=7 >= 4 and
+            // would take FP16 dense_a10 head. Match refs[0]'s head path to native_mmvq (leaving df2_a10 FFN
+            // untouched) so the parity comparison is apples-to-apples.
+            const bool match_mmvq_head =
+                !enable_tile_q6k_n8 && enable_dense_a10 && !p::metal_dense_a10_head_fits(14, N, n_dvocab, 2);
+            const bool batch_ok =
+                b_on.draft_batch(nullptr, &r1, 1, t1_on.data(), p1_on.data(), 2, err, 2) &&
+                b_off.draft_batch(nullptr, &r1, 1, t1_off.data(), p1_off.data(), 2, err, 2);
+            bool solo_ok = false;
+            if (batch_ok) {
+                if (match_mmvq_head) p::metal_dense_a10_set_override(0);
+                solo_ok = refs[0].draft(nullptr, 0, pos[0], 311, rt_solo.data(), rp_solo.data(), err);
+                if (match_mmvq_head) p::metal_dense_a10_set_override(enable_dense_a10 ? 1 : 0);
+            }
+            if (!batch_ok || !solo_ok) {
                 std::printf("FAIL %s small-D(1x2): %s\n", cname, err.c_str());
                 ++cbad;
             } else {
@@ -2944,19 +2956,25 @@ int test_dflash2_batch_q6k_compact_head_a10() {
                     const float pe_r = std::fabs(p1_on[size_t(j)] - rp_solo[size_t(j)]);
                     max_perr = std::max({max_perr, pe_g, pe_r});
                     if (t1_on[size_t(j)] != t1_off[size_t(j)] || t1_on[size_t(j)] != rt_solo[size_t(j)] ||
-                        pe_g > 1e-5f || pe_r > 5e-3f) {
-                        ++tok_mismatch;
+                        !std::isfinite(p1_on[size_t(j)]) || pe_g > 1e-5f || pe_r > 5e-3f) {
+                        std::printf("  FAIL %s small-D(1x2) j=%d on=%d(%.5f) off=%d(%.5f) ref=%d(%.5f) pe_g=%.3e pe_r=%.3e\n",
+                                    cname, j, t1_on[size_t(j)], p1_on[size_t(j)],
+                                    t1_off[size_t(j)], p1_off[size_t(j)],
+                                    rt_solo[size_t(j)], rp_solo[size_t(j)], pe_g, pe_r);
+                        if (t1_on[size_t(j)] != t1_off[size_t(j)] || t1_on[size_t(j)] != rt_solo[size_t(j)]) {
+                            ++tok_mismatch;
+                        }
                         ++cbad;
                     }
                 }
             }
 
             if (test_dense_fallback) {
-                // Disable dense_a10 AFTER bind_head(head_planar_q6k=true): forces !a10_head fallback onto orig_head_w
-                // via mmvq_rows_indexed (must NOT feed planar head_w to native_mmvq) and verifies BatchGraphKey::dense_a10!
+                // Disable dense_a10 AFTER bind_head(compact raw Q6_K): forces !a10_head fallback onto native_mmvq
+                // and verifies BatchGraphKey::dense_a10 recapture!
                 p::metal_dense_a10_set_override(0);
                 DFlash2Drafter ref_fb;
-                if (!setup_drafter(ref_fb, wq, false, "q6k_planar_fallback_ref") ||
+                if (!setup_drafter(ref_fb, wq, false, "q6k_compact_fallback_ref") ||
                     !ref_fb.context(d_pref.as(), pref_len, 0, err)) {
                     ++cbad;
                 } else {
@@ -2971,7 +2989,7 @@ int test_dflash2_batch_q6k_compact_head_a10() {
                         std::vector<float> pfb(2, 0.0f), rpf(size_t(nd_solo), 0.0f);
                         if (!b_on.draft_batch(nullptr, &rfb, 1, tfb.data(), pfb.data(), 2, err, 2) ||
                             !ref_fb.draft(nullptr, 0, pref_len, 409, rtf.data(), rpf.data(), err)) {
-                            std::printf("FAIL %s orig_head_w fallback: %s\n", cname, err.c_str());
+                            std::printf("FAIL %s dense_a10=0 fallback: %s\n", cname, err.c_str());
                             ++cbad;
                         } else {
                             if (b_on.ms_capture <= cap_before) {
@@ -2982,7 +3000,7 @@ int test_dflash2_batch_q6k_compact_head_a10() {
                                 const float pe = std::fabs(pfb[size_t(j)] - rpf[size_t(j)]);
                                 max_perr = std::max(max_perr, pe);
                                 if (tfb[size_t(j)] != rtf[size_t(j)] || !std::isfinite(pfb[size_t(j)]) || pe > 5e-3f) {
-                                    std::printf("FAIL %s orig_head_w fallback j=%d got=%d(%.5f) ref=%d(%.5f)\n",
+                                    std::printf("FAIL %s dense_a10=0 fallback j=%d got=%d(%.5f) ref=%d(%.5f)\n",
                                                 cname, j, tfb[size_t(j)], pfb[size_t(j)], rtf[size_t(j)], rpf[size_t(j)]);
                                     ++cbad;
                                 }
@@ -3000,14 +3018,14 @@ int test_dflash2_batch_q6k_compact_head_a10() {
     };
 
     if (has_dense_a10) {
-        bad += verify_batch_vs_solo("planar_q6k_head_only", DFlash2Drafter::WeightQuant::kBF16,
+        bad += verify_batch_vs_solo("compact_q6k_head_only", DFlash2Drafter::WeightQuant::kBF16,
                                     /*dense_a10=*/true, /*df2_a10=*/false,
                                     /*tile_q6k_n8=*/false, /*test_dense_fallback=*/false);
-        bad += verify_batch_vs_solo("planar_q6k_a10_v2", DFlash2Drafter::WeightQuant::kQ8_0,
+        bad += verify_batch_vs_solo("compact_q6k_a10_v2", DFlash2Drafter::WeightQuant::kQ8_0,
                                     /*dense_a10=*/true, /*df2_a10=*/true,
                                     /*tile_q6k_n8=*/false, /*test_dense_fallback=*/true);
     } else {
-        std::printf("[SKIP] Q6_K compact head Case 1 (planar_q6k requires Apple10 dense_a10)\n");
+        std::printf("[SKIP] Q6_K compact head Case 1 (compact raw Q6_K requires Apple10 dense_a10)\n");
     }
     if (has_tile_q6k_n8) {
         bad += verify_batch_vs_solo("tile_q6k_n8_head_only", DFlash2Drafter::WeightQuant::kBF16,
