@@ -494,6 +494,9 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
 #if defined(STRATA_GPU_METAL)
                    , const int32_t* merge_keys = nullptr
 #endif
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+                   , bool sel_sorted = true
+#endif
                    );
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 /// Split-K sparse GQA decode attention with fused sigmoid output gate (`qg`) and Q8_1 quantization (`q8_out`).
@@ -1404,6 +1407,12 @@ bool q4_qsa_pair_nvfp4_enabled() noexcept;
 
 /// Test override for STRATA_POLY_QSA_PAIR_NVFP4: -1 = read env, 0 = force off, 1 = force on.
 void q4_qsa_pair_nvfp4_override(int mode) noexcept;
+
+/// Returns true when opt-in 2-query paired Q8_0 QSA prompt attention (STRATA_POLY_QSA_PAIR_Q8=1) is enabled.
+bool q4_qsa_pair_q8_enabled() noexcept;
+
+/// Test override for STRATA_POLY_QSA_PAIR_Q8: -1 = read env, 0 = force off, 1 = force on.
+void q4_qsa_pair_q8_override(int mode) noexcept;
 
 /// Opt-in v3 sparse QSA attention over FP16, Kvq8, or unrotated NVFP4-G16 pools with optional fused sigmoid gate
 /// (`qg != nullptr`) and fused Q8_1 quantization (`q8_out != nullptr`). Supports 2-segment KV CoW (`pfx`) for Q8_0

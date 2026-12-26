@@ -7,6 +7,7 @@
 //   - ALL4_1sync GU epilogue reusing s_raw[0]/s_raw[1] as float[64][33]
 //   - Zero host sync, zero cudaMalloc (plans 64-row GroupDesc tiles on GPU into caller scratch)
 #include "moe_iq3s_tc.hpp"
+#include "cuda_hw_topo.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -61,13 +62,24 @@ bool parse_env_on(const char* v) noexcept {
     return eq_ci(v, "true") || eq_ci(v, "on");
 }
 
-bool env_enabled() noexcept {
-    static const bool on = [] {
-        const bool e = parse_env_on(std::getenv("STRATA_POLY_CUDA_MOE_IQ3S_TC"));
-        if (e) std::fprintf(stderr, "[strata-poly] moe_iq3s_tc: enabled (opt-in, exact 0-ULP)\n");
-        return e;
-    }();
-    return on;
+bool tier_or_env_enabled() noexcept {
+    const char* v = std::getenv("STRATA_POLY_CUDA_MOE_IQ3S_TC");
+    if (v && *v) {
+        const bool on = parse_env_on(v);
+        if (on) {
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true, std::memory_order_relaxed)) {
+                std::fprintf(stderr, "[strata-poly] moe_iq3s_tc: enabled (opt-in, exact 0-ULP)\n");
+            }
+        }
+        return on;
+    }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    return cuda_detail::active_cuda_tier_defaults().cuda_moe_iq3s_tc;
+#else
+    return false;
+#endif
 }
 
 bool report_cuda_err(const char* where) noexcept {
@@ -742,7 +754,7 @@ __global__ void __launch_bounds__(128) dn_iq3s_tc_k(
 bool enabled() noexcept {
     const int ov = g_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    return env_enabled();
+    return tier_or_env_enabled();
 }
 
 void set_override(int mode) noexcept {

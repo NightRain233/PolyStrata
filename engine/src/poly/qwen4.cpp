@@ -18079,10 +18079,24 @@ bool Qwen4::hk_attend(CacheSlot& CS, const float* q, float* out, int m, int64_t 
                             );
     else if (codes_read())
         q4_qsa_attend(q, nullptr, nullptr, Kvq8{CS.k_codes, CS.k_scales}, Kvq8{CS.v_codes, CS.v_scales}, hk_ids_, qsa_sel_cap_,
-                      cnt_in, out, score_, score_floats_, head_dim_, n_head_, n_kv_, m, attn_scale_, 0, st_);
+                      cnt_in, out, score_, score_floats_, head_dim_, n_head_, n_kv_, m, attn_scale_, 0, st_
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+#if defined(STRATA_POLY_HAS_KV_COW)
+                      , nullptr
+#endif
+                      , /*sel_sorted=*/false
+#endif
+                      );
     else
         q4_qsa_attend(q, CS.keys, CS.vals, Kvq8{}, Kvq8{}, hk_ids_, qsa_sel_cap_, cnt_in, out, score_, score_floats_,
-                      head_dim_, n_head_, n_kv_, m, attn_scale_, 0, st_);
+                      head_dim_, n_head_, n_kv_, m, attn_scale_, 0, st_
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+#if defined(STRATA_POLY_HAS_KV_COW)
+                      , nullptr
+#endif
+                      , /*sel_sorted=*/false
+#endif
+                      );
     return true;
 #endif
 }
@@ -18354,10 +18368,24 @@ void Qwen4::hk_attend_seq(CacheSlot& CS, int seq, const float* q, float* out, in
     else if (codes_read())
         q4_qsa_attend(q, nullptr, nullptr, Kvq8{CS.k_codes, CS.k_scales}, Kvq8{CS.v_codes, CS.v_scales}, hk_ids_,
                       qsa_sel_cap_, cnt_in, out, score_, score_floats_, head_dim_, n_head_, n_kv_, m, attn_scale_, 0,
-                      st_);
+                      st_
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+#if defined(STRATA_POLY_HAS_KV_COW)
+                      , nullptr
+#endif
+                      , /*sel_sorted=*/false
+#endif
+                      );
     else
         q4_qsa_attend(q, CS.keys, CS.vals, Kvq8{}, Kvq8{}, hk_ids_, qsa_sel_cap_, cnt_in, out, score_, score_floats_,
-                      head_dim_, n_head_, n_kv_, m, attn_scale_, 0, st_);
+                      head_dim_, n_head_, n_kv_, m, attn_scale_, 0, st_
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+#if defined(STRATA_POLY_HAS_KV_COW)
+                      , nullptr
+#endif
+                      , /*sel_sorted=*/false
+#endif
+                      );
 #else
     (void) CS; (void) seq; (void) q; (void) out; (void) m; (void) pos; (void) n; (void) at;
     (void) sel_ids; (void) sel_count;

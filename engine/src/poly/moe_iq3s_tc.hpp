@@ -1,6 +1,7 @@
 // src/poly/moe_iq3s_tc.hpp - Opt-in CUDA SM80+ SWAR IQ3_S + mma.sync.m16n8k32 fused MoE prefill kernels.
 //
-// Default OFF (STRATA_POLY_CUDA_MOE_IQ3S_TC=1). Zero edits to upstream Strata core.
+// Opt-in (STRATA_POLY_CUDA_MOE_IQ3S_TC=1); auto-promoted on verified sm120-8g-wddm-32g tier under
+// STRATA_CUDA_AUTOTUNE (set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back). Zero edits to upstream Strata core.
 // Fuses cached IQ3_S (type 21) gate + up + SwiGLU + clamp + Q8_1 (exact 0-ULP expf) and down projection:
 // moe_rows() uses run_gu / run_dn (place_ids store); cuda_moe_rows_agg() uses run_gu / run_dn_scatter
 // (fused weighted atomicAdd into tok_ids).
@@ -44,7 +45,8 @@ struct Args {
     float clamp_limit = 0.0f;             ///< SwiGLU clamp limit (+inf for unclamped)
 };
 
-/// True when STRATA_POLY_CUDA_MOE_IQ3S_TC is enabled ("1", "true", "on", case-insensitive; default false).
+/// True when STRATA_POLY_CUDA_MOE_IQ3S_TC is enabled ("1", "true", "on", case-insensitive), or auto-promoted
+/// on verified sm120-8g-wddm-32g tier when unset (STRATA_CUDA_AUTOTUNE=0 or =0 rolls back; default false elsewhere).
 bool enabled() noexcept;
 
 /// Test override: -1 = read env, 0 = force OFF, 1 = force ON.

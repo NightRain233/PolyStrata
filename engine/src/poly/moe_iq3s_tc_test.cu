@@ -9,6 +9,7 @@
 //     n_embd % 256 != 0, n_cached == 0, rc == 0, gu_bytes mismatch.
 //   - Repeated replay + CUDA Graph capture/replay idempotency (byte-identical).
 //   - Optional --bench: E=256, n_tok=1024 Zipf comparison vs gemm_iq_i8_grouped + swiglu_clamp_i8_rows.
+#include "cuda_hw_topo.hpp"
 #include "moe_iq3s_tc.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/poly/kernels.hpp"
@@ -675,6 +676,89 @@ void test_parity_independent_dn(int n_embd, int n_ff, const char* label) {
     CK(cudaFree(d_bounds));
     CK(cudaFree(d_slot_at));
     CK(cudaFree(d_slots));
+}
+
+void test_set_env(const char* name, const char* value) {
+#if defined(_WIN32)
+    _putenv_s(name, value ? value : "");
+#else
+    if (value) setenv(name, value, 1);
+    else unsetenv(name);
+#endif
+}
+
+struct ScopedEnv {
+    std::string name;
+    bool had = false;
+    std::string prev;
+    explicit ScopedEnv(const char* n) : name(n) {
+        if (const char* v = std::getenv(n)) {
+            had = true;
+            prev = v;
+        }
+    }
+    ~ScopedEnv() {
+        if (had) test_set_env(name.c_str(), prev.c_str());
+        else test_set_env(name.c_str(), nullptr);
+    }
+};
+
+void test_enabled_precedence() {
+    auto assert_en = [](const char* label, bool want) {
+        if (tc::enabled() != want) {
+            std::fprintf(stderr, "FAIL [enabled_precedence:%s]: got %d, want %d\n",
+                         label, tc::enabled() ? 1 : 0, want ? 1 : 0);
+            std::exit(1);
+        }
+    };
+
+    ScopedEnv guard("STRATA_POLY_CUDA_MOE_IQ3S_TC");
+    tc::set_override(-1);
+    strata::poly::cuda_detail::reset_active_cuda_tier_defaults();
+
+    // Baseline tier (cuda_moe_iq3s_tc = false): unset / empty / falsy env -> false; 1/true/on -> true.
+    test_set_env("STRATA_POLY_CUDA_MOE_IQ3S_TC", nullptr);
+    assert_en("baseline_unset", false);
+    test_set_env("STRATA_POLY_CUDA_MOE_IQ3S_TC", "");
+    assert_en("baseline_empty", false);
+    for (const char* off_v : {"0", "off", "OFF", "false", "FALSE", "yes", "YES"}) {
+        test_set_env("STRATA_POLY_CUDA_MOE_IQ3S_TC", off_v);
+        assert_en(off_v, false);
+    }
+    for (const char* on_v : {"1", "true", "TRUE", "on", "ON"}) {
+        test_set_env("STRATA_POLY_CUDA_MOE_IQ3S_TC", on_v);
+        assert_en(on_v, true);
+    }
+
+    // Active tier default ON (cuda_moe_iq3s_tc = true): unset / empty -> true; explicit falsy env rolls back.
+    strata::poly::cuda_detail::CudaTierDefaults d_on{};
+    d_on.cuda_moe_iq3s_tc = true;
+    strata::poly::cuda_detail::set_active_cuda_tier_defaults(d_on);
+    test_set_env("STRATA_POLY_CUDA_MOE_IQ3S_TC", nullptr);
+    assert_en("tier_on_unset", true);
+    test_set_env("STRATA_POLY_CUDA_MOE_IQ3S_TC", "");
+    assert_en("tier_on_empty", true);
+    for (const char* off_v : {"0", "off", "false", "yes"}) {
+        test_set_env("STRATA_POLY_CUDA_MOE_IQ3S_TC", off_v);
+        assert_en(off_v, false);
+    }
+    for (const char* on_v : {"1", "true", "on"}) {
+        test_set_env("STRATA_POLY_CUDA_MOE_IQ3S_TC", on_v);
+        assert_en(on_v, true);
+    }
+
+    // Explicit test override takes highest precedence over both env and tier.
+    tc::set_override(0);
+    assert_en("override_0_over_env1", false);
+    test_set_env("STRATA_POLY_CUDA_MOE_IQ3S_TC", "0");
+    tc::set_override(1);
+    assert_en("override_1_over_env0", true);
+
+    tc::set_override(-1);
+    strata::poly::cuda_detail::reset_active_cuda_tier_defaults();
+    test_set_env("STRATA_POLY_CUDA_MOE_IQ3S_TC", nullptr);
+    assert_en("restored_baseline", false);
+    std::printf("[PASS] enabled_precedence       (tier default ON/OFF + live env + override)\n");
 }
 
 void test_negative_guards() {
@@ -1699,6 +1783,7 @@ int main(int argc, char** argv) {
     CK(cudaGetDeviceProperties(&prop, 0));
     std::printf("Device: %s (SM %d%d, %d SMs)\n", prop.name, prop.major, prop.minor, prop.multiProcessorCount);
 
+    test_enabled_precedence();
     test_negative_guards();
     test_parity_shape(2048, 512, 7.0f, "qwen4_lim7");
     test_parity_shape(2048, 512, std::numeric_limits<float>::infinity(), "qwen4_inf");

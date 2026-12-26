@@ -19521,6 +19521,14 @@ void Engine::load(const Options& o) {
         cuda_agg_async_return_ = resolve_cuda_agg_async_return();
         bell_prearm_ = resolve_bell_prearm_enabled();
         ensure_gpu_topk_buffers();
+        if (!d_slot_at_ && !h_slot_at_ && n_moe_ > 0 && mmq_ && n_expert_ > 0 &&
+            moe_iq3s_tc::enabled() && moe_iq3s_tc::device_supported()) {
+            const size_t slot_at_n = (size_t) n_expert_;
+            int64_t* dev = (int64_t*) dmalloc(slot_at_n * sizeof(int64_t), "scratch");
+            int64_t* host = (int64_t*) hmalloc(slot_at_n * sizeof(int64_t), "pinned memory");
+            d_slot_at_ = dev;
+            h_slot_at_ = host;
+        }
         poly::cuda_bf16_tc_decode_warm();
         if (poly_moe_fused_enabled() && poly_moe_hybrid_tc_enabled() && n_ff_exp_ > 0) {
             poly_moe_hybrid_tc_prepare(kPolyMoeMaxGroupSlots, n_ff_exp_, st_);

@@ -8527,6 +8527,9 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
 #if defined(STRATA_POLY_HAS_KV_COW)
                    , const QsaKv2Seg* pfx
 #endif
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+                   , bool sel_sorted
+#endif
                    ) {
     if (rows <= 0) return;
     const bool is_q8 = (kq8.codes != nullptr && vq8.codes != nullptr);
@@ -8546,7 +8549,7 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
 #if defined(STRATA_POLY_HAS_KV_COW)
                          , has_cow ? pfx : nullptr
 #endif
-                         )) {
+                         , sel_sorted)) {
         return;
     }
 #elif defined(STRATA_USE_HIP) || defined(__HIPCC__)
